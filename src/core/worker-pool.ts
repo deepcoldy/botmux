@@ -29533,7 +29533,11 @@ function setupWorkerHandlers(
       });
     },
     acknowledge: key => worker.send({ type: 'cli_launch_notice_ack', key }),
-    log: line => logger.warn(`[${t}] ${line}`),
+    // Resolution/report traces are informational; a supported launch used to
+    // log at WARN and look like the upgrade notice itself in CI. Genuine
+    // ACK/delivery failures still go through warn().
+    log: line => logger.info(`[${t}] ${line}`),
+    warn: line => logger.warn(`[${t}] ${line}`),
   };
   const flushVisibleCliLaunchNotices = (turnId: string, dispatchAttempt?: number): void => {
     if (managedAuxUiSuppressed(turnId, dispatchAttempt)) return;

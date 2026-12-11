@@ -356,6 +356,7 @@ import {
   automaticScheduledInputTask, coalesceAutomaticScheduledInputs, scheduledRecoveryInputTask, shouldDeferScheduledInitialPrompt,
 } from './utils/pending-input-queue.js';
 import { parseScheduledTurnId } from './core/scheduled-turn-provenance.js';
+import { decideArgvFirstTurnGate, effectiveArgvStartDeadlineMs, type ArgvSubmissionProbeState } from './core/argv-first-turn-gate.js';
 import { recordSessionTurnInput, updateSessionTurnNativeAnchor } from './services/session-turns.js';
 import { remoteWorkerShutdownInputBlocker } from './core/remote-worker-shutdown-readiness.js';
 import { remoteRunnerPassthroughReplyKey } from './core/remote-runner-passthrough.js';
@@ -423,9 +424,19 @@ import {
   writeBridgeTurnJournal,
 } from './services/bridge-turn-journal.js';
 import {
+  deleteScheduledTaskAnchor,
   readScheduledTaskAnchors,
   upsertScheduledTaskAnchor,
 } from './services/bridge-scheduled-anchors.js';
+import {
+  ANTIGRAVITY_SCHEDULED_FRONTIER_TURN_ID,
+  antigravityScheduledRecoveryEntries,
+  clearAntigravityScheduledRecovery,
+  readAntigravityScheduledRecovery,
+  writeAntigravityScheduledRecovery,
+  type AntigravityScheduledFireEntry,
+  type AntigravityScheduledFrontierEntry,
+} from './services/antigravity-scheduled-recovery.js';
 import {
   normalizeBackgroundTranscriptPath,
   normalizeBackgroundTranscriptSegments,
@@ -560,7 +571,7 @@ import {
   SESSION_ID_FILENAME_RE,
   type PidFollowResult,
 } from './services/bridge-rotation-policy.js';
-import { CodexBridgeQueue, CodexMidTurnReplyCollector, CURSOR_BUSY_REFRESH_MAX_MS, preStartAttributionLeaseRemainingMs, pruneExpiredPreStartHeadsAndEmit, selectStaleRestoredJournalTurns, wholeInputHash, type CodexPendingTurn } from './services/codex-bridge-queue.js';
+import { CodexBridgeQueue, CodexMidTurnReplyCollector, CURSOR_BUSY_REFRESH_MAX_MS, codexBridgeEventRolloutOffset, preStartAttributionLeaseRemainingMs, pruneExpiredPreStartHeadsAndEmit, selectStaleRestoredJournalTurns, wholeInputHash, type CodexPendingTurn } from './services/codex-bridge-queue.js';
 import { uncollectedTurnsNeedingNotice } from './services/structured-uncollected-notice.js';
 import { StructuredMissingFinalWatchdog } from './services/structured-missing-final.js';
 import {
@@ -689,6 +700,7 @@ import {
   drainAntigravityTranscriptForRestartScan,
   findCompletedAntigravityTurnIdsPaired,
   readAntigravitySideAnswer,
+  reconcileAntigravityDaemonHistory,
   resolveAntigravityCandidateMinByteOffset,
   resolveAntigravityTranscriptPath,
   type AntigravityCompletedTurnCandidate,
@@ -4417,6 +4429,10 @@ let spawnArgvNeedsWorkingSeed = false;
  * markPromptReady holds ready + re-arms instead of seeding working→idle.
  */
 let spawnArgvTurnStartEvidenceSeen = false;
+/** cliSessionId carried by the store row that latched the argv start evidence,
+ *  so a later consumer (the submit-warning chain) can finalize the submission
+ *  even when its own earlier receipt read missed the row commit. Reset per spawn. */
+let spawnArgvTurnStartRecordedCliSessionId: string | undefined;
 /** Real native input evidence, not a quiescence/timeout-derived ready edge. */
 let startupNativeInputSeen = false;
 /** Rolling ANSI-stripped PTY tail scanned for busyPattern while the argv
@@ -15052,7 +15068,7 @@ function antigravityFooterTaskEvidenceForActiveTurn(): boolean {
  */
 function accountedAntigravityFooterDaemons(
   rawFooterTasks: number,
-  opts: { observe?: boolean; screenBusy?: boolean } = {},
+  opts: { observe?: boolean; screenBusy?: boolean; allowScheduledOwnerCredit?: boolean } = {},
 ): number {
   const observe = opts.observe !== false;
   const baseline = antigravityFooterTurnBaseline;
@@ -15070,12 +15086,20 @@ function accountedAntigravityFooterDaemons(
     }
     return 0;
   }
-  if ((backend as (SessionBackend & { isReattach?: boolean }) | undefined)?.isReattach === true) {
-    return 0;
-  }
   const bridgeState = typeof antigravityBridgeState === 'function' ? antigravityBridgeState() : undefined;
   const currentBridgeDaemons = bridgeState?.activeDaemonTaskIds ?? [];
   const currentTurnBridgeDaemons = bridgeState?.currentTurnDaemonTaskIds ?? [];
+  const scheduledOwnerLiveDaemonIds = (): ReadonlySet<string> | undefined => {
+    if (opts.allowScheduledOwnerCredit !== true || active?.started === true) return undefined;
+    // Disk anchors prove only historical routing. Liveness comes from the
+    // transcript's reconciled activeDaemonTaskIds (including the current wake),
+    // never from the mere presence of an ID in the durable anchor store.
+    return new Set(currentBridgeDaemons);
+  };
+  if ((backend as (SessionBackend & { isReattach?: boolean }) | undefined)?.isReattach === true) {
+    const scheduledLive = scheduledOwnerLiveDaemonIds();
+    return scheduledLive ? Math.min(rawFooterTasks, scheduledLive.size) : 0;
+  }
   if (baselineMatchesCurrent) {
     const bridgeActive = typeof codexBridgeFallbackActive === 'function' && codexBridgeFallbackActive();
     const preCap = baseline.preExistingDaemonCap ?? baseline.count;
@@ -15095,7 +15119,14 @@ function accountedAntigravityFooterDaemons(
       const survivingNew = baseline.newDaemonCap !== undefined
         ? Math.min(baseline.newDaemonCap, survivingNewRaw)
         : survivingNewRaw;
-      const preExistingLive = currentBridgeDaemons.filter(id => !newIds.has(id)).length;
+      const scheduledLive = scheduledOwnerLiveDaemonIds();
+      const preExistingIds = new Set(currentBridgeDaemons.filter(id => !newIds.has(id)));
+      if (scheduledLive) {
+        for (const id of scheduledLive) {
+          if (!newIds.has(id)) preExistingIds.add(id);
+        }
+      }
+      const preExistingLive = preExistingIds.size;
       const survivingPreExisting = Math.min(preCap, preExistingLive);
       baseAccounted = Math.min(rawFooterTasks, survivingPreExisting + survivingNew);
       trackedCommands = bridgeState && typeof antigravityPendingCommandCount === 'function'
@@ -15201,9 +15232,11 @@ function accountedAntigravityFooterDaemons(
   }
   // Without a matching baseline: active turns (e.g. reattach) must fail closed.
   // Non-active /adopt turns may credit only daemons proven launched in the
-  // current turn, never stale pre-existing IDs from prior turns.
+  // current turn; autonomous scheduled turns (explicitly opted in) also credit
+  // known live standing daemons so restored crons do not self-deadlock.
   if (active?.started === true) return 0;
-  return Math.min(rawFooterTasks, currentTurnBridgeDaemons.length);
+  const scheduledLive = scheduledOwnerLiveDaemonIds();
+  return Math.min(rawFooterTasks, Math.max(currentTurnBridgeDaemons.length, scheduledLive?.size ?? 0));
 }
 
 function observeAntigravityFooterBackgroundTasks(screen: string | undefined): void {
@@ -17164,6 +17197,16 @@ codexBridgeQueue.setCotObserver((entries, turn) => {
 codexBridgeQueue.setTurnStartObserver((turn, evidence) => {
   observeAuthoritativeStructuredTurnStart(turn, evidence);
 });
+codexBridgeQueue.setScheduledTaskAnchorObserver(
+  (taskId, anchor) => {
+    persistScheduledTaskAnchor(taskId, anchor);
+    syncCronTaskAnchorsToDaemon();
+  },
+  (taskId) => {
+    removePersistedScheduledTaskAnchor(taskId);
+    syncCronTaskAnchorsToDaemon();
+  },
+);
 // Codex mid-turn replies: whenever the model says something to a Lark turn and
 // goes back to work, post it under that message — progress, or for a same-turn
 // steer first the answer to the steered message. The final answer still comes
@@ -17777,6 +17820,163 @@ function persistScheduledTaskAnchor(taskId: string, anchor: string | undefined):
   }
 }
 
+function removePersistedScheduledTaskAnchor(taskId: string): void {
+  const path = scheduledTaskAnchorsFilePath();
+  if (!path) return;
+  try {
+    deleteScheduledTaskAnchor(path, taskId);
+  } catch (err: any) {
+    log(`Scheduled task anchor delete failed (${err.message}) for task ${taskId.substring(0, 8)}`);
+  }
+}
+
+function antigravityScheduledRecoveryFilePath(): string | undefined {
+  if (!process.env.SESSION_DATA_DIR || !sessionId) return undefined;
+  return join(process.env.SESSION_DATA_DIR, 'turn-marks', `${sessionId}.cron-recovery.json`);
+}
+
+let scheduledRecoveryMissingFrontierLogged = false;
+
+/** Read only the Antigravity scheduled sidecar, never an ordinary business
+ *  journal. V2 is mandatory because replay after a crash is intentionally
+ *  idempotent through the daemon's stable output identity. */
+function antigravityScheduledEntriesForAttach(rolloutPath: string): ReturnType<typeof antigravityScheduledRecoveryEntries> {
+  if (!structuredBridgeIs('antigravity') || lastInitConfig?.adoptMode || !universalOutputHandoff) return [];
+  const path = antigravityScheduledRecoveryFilePath();
+  if (!path) return [];
+  try {
+    return antigravityScheduledRecoveryEntries(readAntigravityScheduledRecovery(path), rolloutPath);
+  } catch (error) {
+    log(`Antigravity scheduled recovery sidecar unreadable: ${String(error)}`);
+    send({
+      type: 'user_notify',
+      message: '⚠️ Antigravity 定时回合恢复记录不可读；本次无法补投 detach 窗口内的定时汇报，请核对终端。后续新的定时回合仍会正常处理。',
+    });
+    return [];
+  }
+}
+
+/** Persist the last fully handled scheduled boundary. An open fire deliberately
+ *  keeps the previous frontier: the wake itself must remain inside the replay
+ *  window until its final is durably staged through V2 (or deliberately silent). */
+function checkpointAntigravityScheduledRecovery(): void {
+  if (!structuredBridgeIs('antigravity') || lastInitConfig?.adoptMode || !universalOutputHandoff) return;
+  const path = antigravityScheduledRecoveryFilePath();
+  if (!path || !codexBridgeRolloutPath || !codexBridgeBaselineDone) return;
+  try {
+    const previous = readAntigravityScheduledRecovery(path);
+    const scheduledTurns = codexBridgeQueue.peek().filter(turn => turn.isScheduled === true);
+    if (scheduledTurns.length > 0) {
+      const frontier = previous.frontier;
+      if (!frontier) {
+        if (!scheduledRecoveryMissingFrontierLogged) {
+          scheduledRecoveryMissingFrontierLogged = true;
+          log('Antigravity scheduled recovery has no pre-wake frontier; keeping the current turn live but restart replay unavailable');
+        }
+        return;
+      }
+      const openFires: AntigravityScheduledFireEntry[] = scheduledTurns.map(turn => {
+        const fireId = turn.turnId.startsWith('scheduled-') ? turn.turnId.slice('scheduled-'.length) : turn.turnId;
+        return {
+          turnId: turn.turnId,
+          scheduledFire: {
+            fireId,
+            ...(turn.scheduledTaskId ? { taskId: turn.scheduledTaskId } : {}),
+            ...(turn.replyAnchorTurnId ? { replyAnchorTurnId: turn.replyAnchorTurnId } : {}),
+            ...(turn.replyContextTurnId ? { replyContextTurnId: turn.replyContextTurnId } : {}),
+          },
+          markTimeMs: turn.markTimeMs ?? frontier.markTimeMs,
+          jsonlPath: turn.recoveryJsonlPathAtMark ?? frontier.jsonlPath,
+          offsetAtMark: turn.recoveryOffsetAtMark ?? frontier.offsetAtMark,
+          // This is deliberately the frontier's PRE-wake cursor, not the
+          // post-ingest driver cursor (which already consumed the wake).
+          antigravityCursor: frontier.antigravityCursor,
+        };
+      });
+      writeAntigravityScheduledRecovery(path, { frontier, openFires });
+      return;
+    }
+
+    if (codexBridgeQueue.scheduledTaskIds().size === 0) {
+      if (previous.frontier || previous.openFires.length) clearAntigravityScheduledRecovery(path);
+      return;
+    }
+    const state = structuredBridgeDriverState as AntigravityTranscriptState | undefined;
+    // Never promote a frontier through an unfinished ordinary wait, a pending
+    // launch/kill, or a held final. The next quiet settled tick will retry.
+    if (!state || state.hasOpenTurn || state.provisionalFinal || state.pendingDaemonKills?.length
+      || state.pendingDaemonHints || hasAntigravityPendingTasks(state)) return;
+    const cursor = state.transcriptPath && state.transcriptFileIdentity
+      && state.transcriptCursorComplete === true
+      && state.transcriptTail?.endOffset === codexBridgeOffset
+      ? {
+          transcriptPath: state.transcriptPath,
+          transcriptFileIdentity: state.transcriptFileIdentity,
+          ...(state.transcriptMaxStepIndex !== undefined ? { transcriptMaxStepIndex: state.transcriptMaxStepIndex } : {}),
+          ...(state.transcriptConsumedSteps ? { transcriptConsumedSteps: state.transcriptConsumedSteps } : {}),
+          ...(state.transcriptConsumedRecordIds ? { transcriptConsumedRecordIds: state.transcriptConsumedRecordIds } : {}),
+          transcriptTail: state.transcriptTail,
+          transcriptCursorComplete: true as const,
+          ...(state.transcriptGeneration !== undefined ? { transcriptGeneration: state.transcriptGeneration } : {}),
+        }
+      : undefined;
+    if (!cursor || !isSameAntigravityConversation(cursor.transcriptPath, codexBridgeRolloutPath)) return;
+    scheduledRecoveryMissingFrontierLogged = false;
+    const frontier: AntigravityScheduledFrontierEntry = {
+      turnId: ANTIGRAVITY_SCHEDULED_FRONTIER_TURN_ID,
+      scheduledFrontier: {
+        ...(state.activeDaemonTaskIds?.length ? { activeDaemonTaskIds: [...new Set(state.activeDaemonTaskIds)] } : {}),
+        ...(state.scheduleDaemonTaskIds?.length ? { scheduleDaemonTaskIds: [...new Set(state.scheduleDaemonTaskIds)] } : {}),
+        ...(state.ignoredDaemonTaskIds?.length ? { ignoredDaemonTaskIds: [...new Set(state.ignoredDaemonTaskIds)] } : {}),
+      },
+      markTimeMs: Date.now(),
+      jsonlPath: codexBridgeRolloutPath,
+      offsetAtMark: codexBridgeOffset,
+      antigravityCursor: cursor,
+    };
+    writeAntigravityScheduledRecovery(path, { frontier, openFires: [] });
+  } catch (error) {
+    log(`Antigravity scheduled recovery checkpoint failed: ${String(error)}`);
+  }
+}
+
+/** One-time migration for anchors written before a scheduled frontier existed
+ *  (and for a legacy daemon without V2). Rebuild daemon liveness from native
+ *  creation/retirement evidence, never from the anchor IDs alone. Historical
+ *  outputs are absorbed, not emitted; ordinary recovery state stays intact. */
+function reconcileAntigravityDaemonStateAfterAttach(rolloutPath: string): void {
+  if (!structuredBridgeIs('antigravity') || lastInitConfig?.adoptMode
+    || codexBridgeQueue.scheduledTaskIds().size === 0) return;
+  try {
+    const baseline = codexBridgeOffset;
+    const reconciled = reconcileAntigravityDaemonHistory(
+      rolloutPath, codexBridgeQueue.scheduledTaskIds(),
+    );
+    // The scan can observe appends after the committed baseline. Absorb ONLY
+    // the older prefix: post-baseline UUIDs must remain unseen so the normal
+    // live drain can still open and deliver their scheduled turns.
+    const historical = reconciled.events.filter(event => {
+      const offset = codexBridgeEventRolloutOffset(event);
+      return offset !== undefined && offset < baseline;
+    });
+    codexBridgeQueue.absorb(historical);
+    const current = (structuredBridgeDriverState as AntigravityTranscriptState | undefined) ?? {};
+    structuredBridgeDriverState = {
+      ...current,
+      activeDaemonTaskIds: [...(reconciled.state.activeDaemonTaskIds ?? [])],
+      scheduleDaemonTaskIds: [...(reconciled.state.scheduleDaemonTaskIds ?? [])],
+      ignoredDaemonTaskIds: [...(reconciled.state.ignoredDaemonTaskIds ?? [])],
+    };
+    log(`Antigravity daemon reconciliation restored ${reconciled.state.activeDaemonTaskIds?.length ?? 0} live daemon(s)`);
+  } catch (error) {
+    log(`Antigravity daemon reconciliation failed: ${String(error)}`);
+    send({
+      type: 'user_notify',
+      message: '⚠️ Antigravity 定时任务存活状态对账失败；常驻任务较多时回复可能暂缓，请核对终端。',
+    });
+  }
+}
+
 /** Push the worker's full task→turnId anchor snapshot to the daemon, which
  *  mirrors it onto the session and pins the referenced replyTargets records
  *  against its 32-entry eviction. Full snapshot (not deltas) keeps the two
@@ -17784,7 +17984,15 @@ function persistScheduledTaskAnchor(taskId: string, anchor: string | undefined):
  *  only loses the eviction exemption; the worker file stays authoritative. */
 function syncCronTaskAnchorsToDaemon(): void {
   try {
-    send({ type: 'cron_task_anchors_sync', anchors: bridgeQueue.scheduledTaskAnchorsSnapshot() });
+    const merged = new Map<string, string | null>();
+    for (const entry of bridgeQueue.scheduledTaskAnchorsSnapshot()) {
+      merged.set(entry.taskId, entry.turnId);
+    }
+    for (const entry of codexBridgeQueue.scheduledTaskAnchorsSnapshot()) {
+      merged.set(entry.taskId, entry.turnId);
+    }
+    const anchors = [...merged.entries()].map(([taskId, turnId]) => ({ taskId, turnId }));
+    send({ type: 'cron_task_anchors_sync', anchors });
   } catch (err: any) {
     log(`Cron task anchor sync failed (${err.message})`);
   }
@@ -17792,16 +18000,21 @@ function syncCronTaskAnchorsToDaemon(): void {
 
 /** One-shot: seed the queue's task→anchor map from disk before any live
  *  transcript events are ingested, so a worker re-attaching to a long-lived
- *  Claude process keeps the create-time topic for every surviving cron task. */
+ *  CLI process keeps the create-time topic for every surviving cron task. */
 let scheduledAnchorsRestored = false;
-function restoreScheduledTaskAnchorsOnce(): void {
+function restoreScheduledTaskAnchorsOnce(target?: 'claude' | 'structured'): void {
   if (scheduledAnchorsRestored) return;
   scheduledAnchorsRestored = true;
   const path = scheduledTaskAnchorsFilePath();
   if (!path) return;
   const restored = readScheduledTaskAnchors(path);
   if (restored.size > 0) {
-    bridgeQueue.restoreScheduledTaskAnchors(restored);
+    const resolvedTarget = target ?? (lastInitConfig?.cliId === 'claude' ? 'claude' : 'structured');
+    if (resolvedTarget === 'claude') {
+      bridgeQueue.restoreScheduledTaskAnchors(restored);
+    } else {
+      codexBridgeQueue.restoreScheduledTaskAnchors(restored);
+    }
     log(`Bridge restored ${restored.size} scheduled task anchor(s) from disk`);
   }
   // Re-assert the pins on the daemon even when the file is empty: a fresh
@@ -17961,6 +18174,10 @@ function clearBridgeTurnJournalFile(): void {
   try { clearBridgeTurnJournal(path); } catch { /* best-effort — session is closing */ }
   try { clearBridgeTurnJournal(`${path}.codex-adopt`); } catch { /* best-effort */ }
   try { clearBridgeTurnJournal(`${path}.structured`); } catch { /* best-effort */ }
+  const scheduledRecoveryPath = antigravityScheduledRecoveryFilePath();
+  if (scheduledRecoveryPath) {
+    try { clearAntigravityScheduledRecovery(scheduledRecoveryPath); } catch { /* best-effort */ }
+  }
   const unsentPath = unsentInputJournalPath();
   if (unsentPath) {
     try { clearBridgeTurnJournal(unsentPath); } catch { /* best-effort */ }
@@ -18611,7 +18828,7 @@ function bridgeAbsorbBaseline(backgroundTasksCursor?: JsonlCursor | null): void 
   // Restore CronCreate task→topic anchors before ANY transcript ingest on
   // every attach path (journal-restore below, normal baseline, /adopt), so a
   // re-attached worker keeps routing surviving scheduled jobs correctly.
-  restoreScheduledTaskAnchorsOnce();
+  restoreScheduledTaskAnchorsOnce('claude');
   if (!lastInitConfig?.adoptMode) {
     scanRestartInterruption(bridgeJsonlPath, 'claude');
     // Before any ingest (the restore below ingests too): the first turn after a
@@ -23150,6 +23367,9 @@ function structuredBridgeIngestPath(
       // under its own structuredBridgeIs('oh-my-pi' | 'antigravity') guard.
       flushTrailingFinal: opts.flushOmpTrailingFinal || opts.flushAntigravityTrailingFinal,
       expectedTrailingFinal: opts.expectedAntigravityTrailingFinal,
+      ...(typeof codexBridgeQueue?.scheduledTaskIds === 'function' && codexBridgeQueue.scheduledTaskIds().size > 0
+        ? { knownScheduledTaskIds: codexBridgeQueue.scheduledTaskIds() }
+        : {}),
     });
     if (spec.stateCommit === 'drain') structuredBridgeDriverState = result.state;
     if ((nativeGoalSourcePath !== path || nativeGoalGeneration !== cliSpawnGeneration) && nativeGoalCardEnabled()) {
@@ -23753,6 +23973,8 @@ function mtrBridgeIngest(): void {
 
 function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'baseline-existing-skip-tail' | 'fresh-empty' | 'split-live', freshOffset = 0): void {
   if (nativeSessionForkPending()) return;
+  let scheduledRecoveryUsed = false;
+  if (typeof restoreScheduledTaskAnchorsOnce === 'function') restoreScheduledTaskAnchorsOnce('structured');
   structuredBridgeDriverState = undefined;
   ompQuietCandidateKey = undefined;
   ompQuietCandidateCompleteOffset = undefined;
@@ -23830,7 +24052,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
     codexBridgeQueue.absorb(history);
     codexBridgeQueue.ingest(live);
     if (traexSplit) codexBridgeQueue.setLocalTurns(true, codexAdoptStartMs ?? Date.now());
-    if (antigravity && live.some(event => event.kind === 'user')) {
+    if (antigravity && live.some(event => event.kind === 'user' || event.kind === 'scheduled_turn_start')) {
       // The submit and its provisional final can both precede late binding.
       structuredBridgeDriverState = result.state;
     }
@@ -23986,11 +24208,18 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
     // timestamp-cutoff replay cannot partition Cursor history, so Cursor stays on the offset EOF baseline.
     const canRecover = journalPath && !structuredBridgeRecoveryAttempted && !structuredBridgeIs('cursor');
     const restorable = canRecover ? selectRestorableBridgeTurns(readBridgeTurnJournal(journalPath), { currentJsonlPath: rolloutPath }) : [];
+    const scheduledRecoveryEntries = canRecover ? antigravityScheduledEntriesForAttach(rolloutPath) : [];
+    scheduledRecoveryUsed = scheduledRecoveryEntries.length > 0;
+    const recoveryEntries = [...restorable, ...scheduledRecoveryEntries];
+    const scheduledFrontierEntry = scheduledRecoveryEntries.find(entry => entry.scheduledFrontier !== undefined);
     const cursorCandidates = structuredBridgeIs('antigravity')
-      ? restorable.flatMap(entry => entry.antigravityCursor?.transcriptPath === rolloutPath
+      ? recoveryEntries.flatMap(entry => entry.antigravityCursor
+        && (entry.antigravityCursor.transcriptPath === rolloutPath
+          || (scheduledRecoveryEntries.some(candidate => candidate === entry)
+            && isSameAntigravityConversation(entry.antigravityCursor.transcriptPath, rolloutPath)))
         ? [entry.antigravityCursor] : [])
       : [];
-    const completeCursorCandidates = cursorCandidates.length === restorable.length && restorable.length > 0;
+    const completeCursorCandidates = cursorCandidates.length === recoveryEntries.length && recoveryEntries.length > 0;
     const cursorGenerations = new Set(cursorCandidates.map(cursor => cursor.transcriptGeneration ?? 0));
     const cursorIdentities = new Set(cursorCandidates.map(cursor =>
       `${cursor.transcriptPath}\n${cursor.transcriptFileIdentity}`));
@@ -24019,13 +24248,21 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
           ? { transcriptCursorComplete: earliestCursor.transcriptCursorComplete } : {}),
         ...(earliestCursor.transcriptGeneration !== undefined
           ? { transcriptGeneration: earliestCursor.transcriptGeneration } : {}),
+        // Only the scheduled frontier carries reconciled daemon liveness. The
+        // ordinary cursor remains byte/replay evidence, never liveness proof.
+        ...(scheduledFrontierEntry?.scheduledFrontier?.activeDaemonTaskIds?.length
+          ? { activeDaemonTaskIds: [...scheduledFrontierEntry.scheduledFrontier.activeDaemonTaskIds] } : {}),
+        ...(scheduledFrontierEntry?.scheduledFrontier?.scheduleDaemonTaskIds?.length
+          ? { scheduleDaemonTaskIds: [...scheduledFrontierEntry.scheduledFrontier.scheduleDaemonTaskIds] } : {}),
+        ...(scheduledFrontierEntry?.scheduledFrontier?.ignoredDaemonTaskIds?.length
+          ? { ignoredDaemonTaskIds: [...scheduledFrontierEntry.scheduledFrontier.ignoredDaemonTaskIds] } : {}),
       }
       : undefined;
     if (journalPath) structuredBridgeRecoveryAttempted = true;
-    if (restorable.length > 0 && journalPath) {
+    if (recoveryEntries.length > 0 && journalPath) {
       let rolloutSize = Number.NaN;
       try { rolloutSize = statSync(rolloutPath).size; } catch { /* plan fails closed below */ }
-      const offsets = restorable.map(entry => entry.offsetAtMark);
+      const offsets = recoveryEntries.map(entry => entry.offsetAtMark);
       const maxPersistedOffset = Math.max(...offsets);
       const canReanchorShrunkTranscript = persistedAntigravityCursor?.transcriptCursorComplete === true
         && Number.isSafeInteger(rolloutSize) && rolloutSize >= 0
@@ -24036,16 +24273,16 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
       // from zero and applies the persisted exact consumed identities.
       const recoveryPlan: ReturnType<typeof planBridgeTurnRecovery> = canReanchorShrunkTranscript
         ? { kind: 'recover', fromOffset: maxPersistedOffset, recoveryBytes: 0 }
-        : planBridgeTurnRecovery(restorable, rolloutSize);
+        : planBridgeTurnRecovery(recoveryEntries, rolloutSize);
       const skipRecovery = (reason: string): void => {
         const cursor = baselineJsonlCursor(rolloutPath);
         codexBridgeOffset = cursor.newOffset;
         codexBridgePendingTail = cursor.pendingTail;
         codexBridgeBaselineDone = true;
-        log(`Structured bridge recovery skipped ${restorable.length} pending turn(s): ${reason}; baselined at offset=${codexBridgeOffset}`);
+        log(`Structured bridge recovery skipped ${restorable.length} ordinary + ${scheduledRecoveryEntries.length} scheduled record(s): ${reason}; baselined at offset=${codexBridgeOffset}`);
         send({
           type: 'user_notify',
-          message: `⚠️ BotMux 跳过了 ${restorable.length} 条中断回合的历史输出补投，因为可恢复历史范围无效、过大或读取失败。原 CLI 输入没有重放；请先核对终端或已有回复，再按需重发。`,
+          message: '⚠️ BotMux 跳过了中断回合/定时汇报的历史输出补投，因为可恢复范围无效、过大或读取失败。原 CLI 输入没有重放；请核对终端或已有回复，再按需重发。',
         });
       };
       if (recoveryPlan.kind === 'skip') {
@@ -24060,7 +24297,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
           // fabricate a false turnOpen=true. Warm reattaches keep the candidate
           // provisional in driver state.
           let verifiedColdResumeFinal: { uuid: string; offset: number } | undefined;
-          if (structuredBridgeIs('antigravity')
+          if (restorable.length > 0 && structuredBridgeIs('antigravity')
             && restartInterruptionScanEligible
             && !pendingRestartInterruption
             && preRestartBeforeMs !== undefined
@@ -24084,23 +24321,40 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
               expectedAntigravityTrailingFinal: verifiedColdResumeFinal,
             } : {},
           );
-          const minMarkTime = Math.min(...restorable.map(e => e.markTimeMs));
-          const cutoff = minMarkTime - 5_000;
-          const { history, live, restored } = restoreCodexAdoptTurns(
+          const scheduledRecoveryFromOffset = scheduledRecoveryEntries.length > 0
+            ? Math.min(...scheduledRecoveryEntries.map(entry => entry.offsetAtMark))
+            : undefined;
+          const minMarkTime = Math.min(...recoveryEntries.map(e => e.markTimeMs));
+          // A cursor-complete re-anchor has already removed every consumed row.
+          // Do not discard an unconsumed scheduled wake merely because its
+          // native timestamp predates the local checkpoint clock.
+          const cutoff = result.reanchored && scheduledRecoveryFromOffset !== undefined
+            ? Number.NEGATIVE_INFINITY
+            : minMarkTime - 5_000;
+          const { history, live, restored, recoveredScheduledTurnUuids } = restoreCodexAdoptTurns(
             journalPath, rolloutPath, codexBridgeQueue, result.events, cutoff, undefined,
-            { transcriptReanchored: result.reanchored === true },
+            {
+              transcriptReanchored: result.reanchored === true,
+              ...(scheduledRecoveryFromOffset !== undefined ? { scheduledRecoveryFromOffset } : {}),
+            },
           );
           codexBridgeQueue.absorb(history);
-          codexBridgeQueue.ingest(live);
+          codexBridgeQueue.ingest(
+            live,
+            recoveredScheduledTurnUuids ? { recoveredScheduledTurnUuids } : undefined,
+          );
           // agy's last reply is held as a provisional final in driver state
           // until a quiet tick confirms it. A turn that finished while no worker
           // was attached (a daemon restart) ends in exactly that state, and the
           // offset already moved past it: dropping the state dropped the reply,
           // for a re-attached botmux-launched agy as for an adopted pane.
-          if (restored > 0 && structuredBridgeIs('antigravity')) {
+          if ((restored > 0 || scheduledRecoveryEntries.length > 0) && structuredBridgeIs('antigravity')) {
             structuredBridgeDriverState = result.state;
           }
           if (restored > 0) log(`Structured bridge baseline-existing restored ${restored} pending turn(s) without re-submitting input`);
+          if (scheduledRecoveryEntries.length > 0) {
+            log(`Antigravity scheduled recovery replayed ${live.length} unconsumed event(s) from offset ${recoveryPlan.fromOffset}`);
+          }
           // The restart-interruption scan only reads the transcript's final
           // 16MB. When the dead turn's user/start boundary (or a boundary at
           // all) sits outside that window — large mid-turn tool output — the
@@ -24220,6 +24474,9 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
     && mode !== 'split-live'
   ) {
     publishActiveRuntime(readLatestTraexRuntime(rolloutPath));
+  }
+  if (mode === 'baseline-existing' && !scheduledRecoveryUsed && existsSync(rolloutPath)) {
+    reconcileAntigravityDaemonStateAfterAttach(rolloutPath);
   }
   try {
     codexBridgeWatcher = fsWatch(rolloutPath, { persistent: false }, () => {
@@ -25825,6 +26082,7 @@ function codexBridgeIngest(opts: {
     && typeof flushPending === 'function') {
     queueMicrotask(() => { void flushPending(); });
   }
+  checkpointAntigravityScheduledRecovery();
   return true;
 }
 
@@ -26123,14 +26381,21 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   const hasSubagentHold = antigravityFooterSubagents > 0 || antigravityHeldForFooterSubagents;
   const rawFooterTaskCount = footerCounts?.tasks
     ?? (footerTotal !== undefined ? Math.max(0, footerTotal - (parsedSubagents ?? 0)) : undefined);
+  const allowScheduledOwnerCredit = owner?.isScheduled === true;
   const footerTaskCount = rawFooterTaskCount !== undefined
     ? (typeof accountedAntigravityFooterDaemons === 'function'
-      ? Math.max(0, rawFooterTaskCount - accountedAntigravityFooterDaemons(rawFooterTaskCount, { screenBusy: busy }))
+      ? Math.max(0, rawFooterTaskCount - accountedAntigravityFooterDaemons(rawFooterTaskCount, {
+        screenBusy: busy,
+        ...(allowScheduledOwnerCredit ? { allowScheduledOwnerCredit: true } : {}),
+      }))
       : rawFooterTaskCount)
     : undefined;
   const effectiveInconclusiveTasks = inconclusiveVisibleCounts
     ? (typeof accountedAntigravityFooterDaemons === 'function'
-      ? Math.max(0, inconclusiveVisibleCounts.tasks - accountedAntigravityFooterDaemons(inconclusiveVisibleCounts.tasks, { observe: false }))
+      ? Math.max(0, inconclusiveVisibleCounts.tasks - accountedAntigravityFooterDaemons(inconclusiveVisibleCounts.tasks, {
+        observe: false,
+        ...(allowScheduledOwnerCredit ? { allowScheduledOwnerCredit: true } : {}),
+      }))
       : inconclusiveVisibleCounts.tasks)
     : 0;
   const effectiveFooterTotal = footerTotal !== undefined
@@ -27398,6 +27663,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     const gateReady = ready.map(turn => bridgeGateInputForTurn(sessionId, turn, {
       markTimeMs: turn.markTimeMs,
       isLocal: turn.isLocal,
+      isScheduled: turn.isScheduled,
       forwardLocalFinal: zeroPromptTerminalSync(),
       finalText: turn.finalText,
       terminalStatus: turn.terminalStatus,
@@ -27482,7 +27748,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     // no pending Lark fingerprint and must be forwarded like terminal
     // `/adopt`, including both the App prompt and its final reply.
     const adoptMode = terminalAdoptMode
-      || (sharedAppServerBridge && turn.isLocal === true && !zeroPromptTerminalSync());
+      || (sharedAppServerBridge && turn.isLocal === true && !turn.isScheduled && !zeroPromptTerminalSync());
     const replyRuntime = adoptMode && turn.replyModel
       ? { replyModel: turn.replyModel, ...(turn.replyReasoningEffort ? { replyReasoningEffort: turn.replyReasoningEffort } : {}) }
       : {};
@@ -27496,6 +27762,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     const gateInput = bridgeGateInputForTurn(sessionId, turn, {
       markTimeMs: turn.markTimeMs,
       isLocal: turn.isLocal,
+      isScheduled: turn.isScheduled,
       forwardLocalFinal: zeroPromptTerminalSync(),
       finalText: turn.finalText,
       terminalStatus: removalAbort ? 'failed' : turn.terminalStatus,
@@ -27670,7 +27937,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       usageLimitTracker.noteTurnCompleted(turnOutcome);
       continue;
     }
-    if (turn.isLocal && !zeroPromptTerminalSync()) {
+    if (turn.isLocal && !turn.isScheduled && !zeroPromptTerminalSync()) {
       // Local turn (adopt only): user typed in iTerm. Surface both sides
       // so the Lark thread sees a complete exchange instead of an orphan
       // reply. formatLocalTurnFields caps both texts to keep within
@@ -27708,7 +27975,11 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       ...replyRuntime,
       lastUuid: turn.turnId,
       turnId: turn.turnId,
-      ...(turn.isLocal && zeroPromptTerminalSync() ? { terminalLocal: true } : {}),
+      // Built-in scheduled turns (`scheduled-*`) route back to the originating
+      // topic captured at task creation and omit `terminalLocal` (daemon treats
+      // `scheduled-*` as non-zeroPromptReply and would drop `terminalLocal`).
+      ...(turn.isScheduled && turn.replyAnchorTurnId ? { replyTurnId: turn.replyAnchorTurnId } : {}),
+      ...(turn.isLocal && !turn.isScheduled && zeroPromptTerminalSync() ? { terminalLocal: true } : {}),
       ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
       // Failure-fallback notice (not a model answer): lets the daemon add a
       // human @mention so e.g. a model-gateway outage doesn't scroll by
@@ -27728,6 +27999,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
   checkpointCodexAdoptRecovery();
   checkpointStructuredBridgeRecovery();
   for (const turn of ready) {
+    if (turn.isScheduled) continue;
     releaseInputDeliveryQuarantineForStructuredTerminal(
       turn.turnId,
       turn.dispatchAttempt,
@@ -27797,7 +28069,9 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     // for an older attempt cannot remove a newer attempt's receipt.
     modelRemovalReceipts.delete(modelRemovalReceiptKey(turn.turnId, turn.dispatchAttempt, cliSpawnGeneration));
   }
-  retireStructuredTurnAttribution(ready.flatMap(turn => [...(turn.supersededTurns ?? []), turn]));
+  retireStructuredTurnAttribution(
+    ready.filter(turn => !turn.isScheduled).flatMap(turn => [...(turn.supersededTurns ?? []), turn]),
+  );
 }
 
 function stopCodexBridge(): void {
@@ -35694,29 +35968,136 @@ function scheduleStructuredStartGraceRecheck(remainingMs: number): void {
  *  keeping a never-consumed argv prompt from parking the card at 工作中
  *  forever. */
 const SPAWN_ARGV_TURN_START_EVIDENCE_GRACE_MS = parseTestMsEnv('BOTMUX_TEST_SPAWN_ARGV_TURN_START_EVIDENCE_GRACE_MS') ?? 90_000;
+/**
+ * Durable store-backed argv prompts (OpenCode/MiMoCode) can cold-start for
+ * several minutes on a saturated host (plugin dependency install + model
+ * relay). The fixed grace is therefore extended by live PTY progress: the
+ * gate keeps holding while output arrives within this window, and fails open
+ * only once the CLI has been silent for this long with no store row. This is
+ * a stall bound, not a startup sleep — the store row is the real release.
+ */
+const SPAWN_ARGV_DURABLE_QUIET_FAILOPEN_MS = parseTestMsEnv('BOTMUX_TEST_ARGV_DURABLE_QUIET_FAILOPEN_MS') ?? 90_000;
+
+/** Probe the durable argv store for this spawn's --prompt row. Returns null
+ *  when this spawn has no durable store confirmation (non-durable / adapter
+ *  without the seam), so the gate falls through to the Pi/hidden policies. */
+function probeDurableArgvSubmission(): { state: ArgvSubmissionProbeState; cliSessionId?: string } | null {
+  const submission = lastSpawnArgvDurableInitialPromptSubmission;
+  // The boolean is the authoritative "this spawn still uses the durable argv
+  // path" flag: a late reattach correction clears it while leaving the object
+  // behind. Without this guard the gate would probe a reattached, already
+  // running CLI against a baseline that excludes its original row.
+  if (!lastSpawnArgvDurableInitialPrompt || !submission || submission.baseline === null || !cliAdapter?.findInitialPromptArgSubmission) return null;
+  try {
+    const result = cliAdapter.findInitialPromptArgSubmission(submission.baseline, submission.content);
+    if (!result || (result as { unreadable?: boolean }).unreadable) return { state: 'unreadable' };
+    if (!result.submitted) return { state: 'absent' };
+    return {
+      state: 'recorded',
+      ...(typeof result.cliSessionId === 'string' ? { cliSessionId: result.cliSessionId } : {}),
+    };
+  } catch {
+    return { state: 'unreadable' };
+  }
+}
+
+function spawnArgvTurnStartEffectiveDeadlineMs(nowMs: number = Date.now()): number {
+  return effectiveArgvStartDeadlineMs({
+    fixedDeadlineMs: spawnArgvTurnStartEvidenceDeadlineMs,
+    lastPtyOutputAtMs: lastPtyOutputAtMs,
+    nowMs,
+    quietFailOpenMs: SPAWN_ARGV_DURABLE_QUIET_FAILOPEN_MS,
+    durableStoreBacked: !!lastSpawnArgvDurableInitialPromptSubmission,
+  });
+}
 
 /** True while markPromptReady must hold the argv-baked first prompt's ready:
  *  no "turn started" evidence yet and the bounded grace has not expired.
- *  Scoped to Pi — the only quiescence-argv adapter with BOTH evidence channels
- *  (busyPattern + always-on structured transcript) — and to hidden schedule
- *  runs whose CLI store can confirm the submit (spawnArgvSubmissionEvidence);
- *  OpenCode/MTR otherwise keep their historical first-idle behavior.
+ *
+ *  Three evidence tiers (see decideArgvFirstTurnGate):
+ *   - Durable store-backed argv (OpenCode/MiMoCode): the CLI store's user row
+ *     is deterministic proof that `--prompt` was consumed. Applies to ordinary
+ *     Feishu turns too — not only hidden schedule runs. A progress-aware
+ *     fail-open bound survives multi-minute cold starts.
+ *   - Hidden schedule runs with a store probe: fixed grace (plus the
+ *     undelivered-run report in the fail-open timer).
+ *   - Pi: the only quiescence-argv adapter with BOTH a busy marker and an
+ *     always-on structured transcript.
  *  Never applies to the Grok-class busy arm, whose first ready is handled by
  *  spawnArgvInitialPromptBusy. */
-function spawnArgvTurnStartGateHolds(): boolean {
-  if (!spawnArgvNeedsWorkingSeed || spawnArgvInitialPromptBusy) return false;
-  if (spawnArgvTurnStartEvidenceSeen) return false;
-  if (spawnArgvSubmissionEvidence) {
-    // Read lazily: every hold re-arms the idle detector, and a submit redraws
-    // the TUI, so the next idle edge after the store records it asks again.
-    if (argvSubmissionRecorded(spawnArgvSubmissionEvidence)) {
-      spawnArgvTurnStartEvidenceSeen = true;
-      return false;
-    }
-    return Date.now() < spawnArgvTurnStartEvidenceDeadlineMs;
+export interface ArgvStartGateVerdict {
+  /** True while the first idle / submit warning must stay held (no start evidence yet). */
+  holds: boolean;
+  /**
+   * Present when the deterministic store probe positively proved `--prompt`
+   * consumption (the user row was recorded, now or on an earlier evaluation).
+   * The submit-warning chain must finalize the submission instead of warning,
+   * even if its own slightly earlier receipt read missed the row commit.
+   */
+  confirmed?: { cliSessionId?: string };
+}
+
+function evaluateSpawnArgvTurnStartGate(): ArgvStartGateVerdict {
+  // A latched start is authoritative and must be answered BEFORE the
+  // needsWorkingSeed/busy early returns: accepted-ready clears
+  // needsWorkingSeed (the working→idle seed) while the submit chain can still
+  // poll afterwards. If the latch check sat behind that guard, a chain armed
+  // without a recheck (confirm threw) would get `{holds:false}` with no
+  // confirmed and still emit submit_unconfirmed after the row was proven.
+  if (spawnArgvTurnStartEvidenceSeen) {
+    return {
+      holds: false,
+      // Report confirmed only on the durable argv path that owns this chain.
+      ...(lastSpawnArgvDurableInitialPrompt
+        ? {
+            confirmed: {
+              ...(spawnArgvTurnStartRecordedCliSessionId
+                ? { cliSessionId: spawnArgvTurnStartRecordedCliSessionId }
+                : {}),
+            },
+          }
+        : {}),
+    };
   }
-  if (!structuredBridgeIs('pi')) return false;
-  return Date.now() < spawnArgvTurnStartEvidenceDeadlineMs;
+  if (!spawnArgvNeedsWorkingSeed || spawnArgvInitialPromptBusy) return { holds: false };
+  const durable = probeDurableArgvSubmission();
+  const hiddenEvidence = spawnArgvSubmissionEvidence;
+  // Read lazily via the same helper the fail-open timer / harness tests use:
+  // every hold re-arms the idle detector, so the next idle edge re-probes.
+  // The gate only distinguishes recorded from not (absent/unreadable both
+  // hold to the grace); the timer keeps the absent-vs-unreadable report split.
+  const hiddenState: ArgvSubmissionProbeState | undefined = hiddenEvidence
+    ? (argvSubmissionRecorded(hiddenEvidence) ? 'recorded' : 'absent')
+    : undefined;
+  const decision = decideArgvFirstTurnGate({
+    needsWorkingSeed: spawnArgvNeedsWorkingSeed,
+    busyArm: spawnArgvInitialPromptBusy,
+    evidenceSeen: spawnArgvTurnStartEvidenceSeen,
+    nowMs: Date.now(),
+    graceDeadlineMs: spawnArgvTurnStartEffectiveDeadlineMs(),
+    piStructuredBridge: structuredBridgeIs('pi'),
+    durableSubmission: durable ? { state: durable.state } : null,
+    hiddenSubmission: hiddenState ? { state: hiddenState } : null,
+    quietMs: Date.now() - lastPtyOutputAtMs,
+    durableQuietFailOpenMs: SPAWN_ARGV_DURABLE_QUIET_FAILOPEN_MS,
+  });
+  if (!decision.hold && decision.latchEvidence) {
+    spawnArgvTurnStartEvidenceSeen = true;
+    // Publish the native session id the store row already carries so the
+    // DB-busy guard and completion watcher resolve the exact session without
+    // waiting for the deferred submit chain's next poll.
+    const cliSessionId = durable?.state === 'recorded' ? durable.cliSessionId : undefined;
+    if (cliSessionId) {
+      spawnArgvTurnStartRecordedCliSessionId = cliSessionId;
+      persistCliSessionId(cliSessionId);
+    }
+    return { holds: false, ...(durable?.state === 'recorded' ? { confirmed: { ...(cliSessionId ? { cliSessionId } : {}) } } : {}) };
+  }
+  return { holds: decision.hold };
+}
+
+function spawnArgvTurnStartGateHolds(): boolean {
+  return evaluateSpawnArgvTurnStartGate().holds;
 }
 
 /** What a spawn's first idle waits on (spawnArgvSubmissionEvidence): only a
@@ -35853,10 +36234,11 @@ const SPAWN_ARGV_FAIL_OPEN_QUIET_MS = 2_000;
  *  only as good as busyPattern, and a Pi release that renamed its busy line
  *  once already turned this branch into "idle while running". */
 function scheduleSpawnArgvTurnStartFailOpen(
-  delayMs = spawnArgvTurnStartEvidenceDeadlineMs - Date.now(),
+  delayMs?: number,
   heldForOutput = false,
 ): void {
   if (spawnArgvTurnStartFailOpenTimer) return;
+  const effectiveDelay = delayMs ?? Math.max(1, spawnArgvTurnStartEffectiveDeadlineMs() - Date.now());
   const backendAtSchedule = backend;
   const cliGenerationAtSchedule = cliSpawnGeneration;
   spawnArgvTurnStartFailOpenTimer = setTimeout(() => {
@@ -35886,7 +36268,7 @@ function scheduleSpawnArgvTurnStartFailOpen(
     }
     log('Argv-baked first prompt showed no start evidence within grace — failing open to quiescence idle');
     idleDetector?.fireIdle();
-  }, Math.max(1, delayMs));
+  }, Math.max(1, effectiveDelay));
   spawnArgvTurnStartFailOpenTimer.unref?.();
 }
 
@@ -37183,6 +37565,21 @@ function scheduleSubmitFailureNotify(
   durableTerminalStatus: 'failed' | 'ambiguous' = 'failed',
   structuredTarget = false,
   onConfirmed?: (cliSessionId?: string, unprovenCliSessionId?: string) => void,
+  options?: {
+    /**
+     * Durable argv-baked prompt policy. The verdict is authoritative about
+     * whether `--prompt` has been consumed:
+     *  - `holds`: the store has not recorded the row yet (e.g. a multi-minute
+     *    cold start), so a missing receipt is not evidence of a lost submit —
+     *    keep polling silently instead of emitting submit_unconfirmed.
+     *  - `confirmed`: the deterministic store probe positively recorded the
+     *    user row (possibly after this callback's own receipt read missed the
+     *    commit in the read gap) — finalize the submission, never warn.
+     *  - neither: the progress-aware fail-open expired, so run the historical
+     *    diagnosis/warning path for a genuinely stalled CLI.
+     */
+    argvStartGate?: () => ArgvStartGateVerdict;
+  },
 ): SubmitFailureChainKey | undefined {
   const preview = buildSubmitMessagePreview(msg);
   const emitDurableTerminal = (errorCode: string): void => {
@@ -37763,6 +38160,36 @@ function scheduleSubmitFailureNotify(
       log(`Deferred recheck still sees fresh CLI activity (${submitDiagnosis.evidence}) — silencing submit card once more. preview="${preview}"`);
       armDeferredRecheck();
       return;
+    }
+    // Durable argv-baked first prompt (OpenCode/MiMoCode): the argv start gate
+    // is the authority for "has --prompt been consumed yet". While it still
+    // holds (store row absent during a slow cold start), do not drop bridge
+    // marks, emit submit_unconfirmed or surface the user warning — re-arm the
+    // read-only receipt poll. If the gate itself positively recorded the row
+    // (its read landed after this callback's own receipt read missed the
+    // commit, or the chain was armed without a recheck), finalize as confirmed
+    // instead of warning. The gate's progress-aware fail-open otherwise releases
+    // to the historical diagnosis/warning path for a genuinely stalled CLI.
+    if (options?.argvStartGate) {
+      // A gate/probe failure must never silence the chain or leave it un-armed:
+      // fail open to the normal diagnosis/warning path (the pre-fix behavior).
+      let verdict: ArgvStartGateVerdict = { holds: false };
+      try {
+        verdict = options.argvStartGate();
+      } catch {
+        verdict = { holds: false };
+      }
+      if (verdict.holds) {
+        log(`Deferred recheck missing but the argv first-turn start gate still holds (cold start) — deferring submit warning. preview="${preview}"`);
+        armDeferredRecheck();
+        return;
+      }
+      if (verdict.confirmed) {
+        log(`Deferred recheck missed the receipt but the argv first-turn gate recorded the user row — confirming submission. preview="${preview}"`);
+        onConfirmed?.(verdict.confirmed.cliSessionId);
+        redriveRejectedStructuredReady();
+        return;
+      }
     }
     log(`Submit failure diagnosis: ${submitDiagnosis.reason} (${submitDiagnosis.evidence})${submitDiagnosis.matched ? ` match=${submitDiagnosis.matched}` : ''} preview="${preview}"`);
 
@@ -46606,6 +47033,7 @@ async function spawnCliBody(
   // generation must not inherit a previous spawn's latch or fail-open timer.
   stopSpawnArgvTurnStartFailOpen();
   spawnArgvTurnStartEvidenceSeen = false;
+  spawnArgvTurnStartRecordedCliSessionId = undefined;
   spawnArgvTurnStartBusyScanTail = '';
   spawnArgvTurnStartEvidenceDeadlineMs = spawnArgvNeedsWorkingSeed
     ? Date.now() + SPAWN_ARGV_TURN_START_EVIDENCE_GRACE_MS
@@ -57550,9 +57978,10 @@ function send(msg: WorkerToDaemon, origin?: CapturedSessionOrigin): void {
       : msg;
   const payload = sessionEventMetadata(workerIpcPayload(outboundMsg), origin);
   if (payload.type === 'final_output' && universalOutputHandoff
-    && (lastInitConfig?.finalOutputHandoff?.frozenImOnly
-      ? frozenImReplyTurn(payload.turnId)
-      : lastInitConfig?.finalOutputHandoff?.admitNew === true)) universalOutputHandoff.publish(payload);
+    && ((lastInitConfig?.cliId === 'antigravity' && payload.turnId.startsWith('scheduled-'))
+      || (lastInitConfig?.finalOutputHandoff?.frozenImOnly
+        ? frozenImReplyTurn(payload.turnId)
+        : lastInitConfig?.finalOutputHandoff?.admitNew === true))) universalOutputHandoff.publish(payload);
   else process.send?.(payload);
   if (isWorkflowWorker() && payload.type === 'final_output') workflowFinalOutputSent = true;
 }
@@ -59757,6 +60186,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
                   'failed',
                   false,
                   cliSessionId => finalizeArgvSubmission(cliSessionId),
+                  { argvStartGate: () => evaluateSpawnArgvTurnStartGate() },
                 );
               }
             };
