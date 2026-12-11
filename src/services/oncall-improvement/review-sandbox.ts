@@ -35,8 +35,26 @@ export function canonicalReviewPath(path: string): string {
 
 const cliHomes = ['.claude', '.claude.json', '.codex', '.trae', '.qoder', '.atomcode'];
 
+// Review evidence never needs host authentication material. These roots are
+// ceilings for user grants (including an ancestor grant such as /etc), and the
+// certificate-private subtrees also need masks below the default CA baselines.
+const systemCredentialPaths = [
+  '/etc/ssh',
+  '/etc/ssl/private',
+  '/etc/pki/tls/private',
+  '/etc/pki/CA/private',
+  '/etc/ipsec.d',
+  '/etc/letsencrypt',
+  '/etc/wireguard',
+  '/etc/openvpn',
+  '/etc/krb5.keytab',
+  '/etc/shadow',
+  '/etc/gshadow',
+];
+
 function protectedReviewPaths(home: string, botmuxRoot: string): string[] {
-  return [...baselineDeniedHostPaths('linux', home), botmuxRoot, join(home, '.botmux')].map(canonicalReviewPath);
+  return [...baselineDeniedHostPaths('linux', home), ...systemCredentialPaths, botmuxRoot, join(home, '.botmux')]
+    .map(canonicalReviewPath);
 }
 
 export async function reviewSandboxArgs(input: ReviewSandboxInput): Promise<string[]> {
@@ -120,6 +138,9 @@ export async function reviewSandboxArgs(input: ReviewSandboxInput): Promise<stri
   }
   if (!isolated) add(work, 'readWrite', 'internal');
   if (catalog) add(catalog, 'readOnly', 'internal');
+  // protectedPaths drops overlapping USER grants, but the default /etc/ssl and
+  // /etc/pki mounts still need deeper mandatory masks for their private roots.
+  for (const path of systemCredentialPaths) add(canonicalReviewPath(path), 'deny', 'mandatory');
   for (const raw of input.paths?.deny ?? []) {
     const expanded = raw.replace(/^~(?=\/|$)/, home);
     if (!isAbsolute(expanded)) continue;
