@@ -38305,6 +38305,13 @@ function scheduleSubmitFailureNotify(
             replayState.inFlight = false;
           }
           if (!chainIsCurrent() || !deferredAttemptIsCurrent() || closeRequested) return;
+          // The fence above dropped the flush that carried a successor while
+          // this replay write was in flight. Re-issue one now that the write
+          // settled and inFlight is clear; the normal flush gates (readiness,
+          // type-ahead, batch stop) still decide how it is delivered. Without
+          // this, an already-latched prompt-ready would not re-fire and the
+          // successor could wait for an unrelated later edge.
+          void flushPending();
           log(`Deferred recheck: one-shot first-input replay returned; verifying the receipt before any verdict. preview="${preview}"`);
           armDeferredRecheck();
           return;

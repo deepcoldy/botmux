@@ -347,4 +347,35 @@ describe('swallowed first input after timeout fallback and late startup SessionS
       vi.useRealTimers();
     }
   });
+
+  it('re-drives the queue once the one replay write settles, so a held successor is not stranded', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const { h } = lateSessionStartHarness('claude-code');
+    primeSwallowedFirstInput(h);
+    let finishReplay!: () => void;
+    const writeInput = vi.fn(() => new Promise<{ submitted: boolean; recheck: typeof h.recheck }>(resolve => {
+      finishReplay = () => resolve({ submitted: false, recheck: h.recheck });
+    }));
+    h.scope.cliAdapter.writeInput = writeInput;
+    const flushSpy = vi.fn(h.flush);
+    h.scope.flushPending = flushSpy;
+    try {
+      h.schedule('payload', h.recheck, 'history', undefined, undefined, 1, IDENTITY);
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(writeInput).toHaveBeenCalledTimes(1);
+
+      h.scope.pendingMessages.push({ turnId: 'next', dispatchAttempt: 2, content: 'next' });
+      await h.flush();
+      expect(writeInput).toHaveBeenCalledTimes(1);
+
+      finishReplay();
+      await vi.advanceTimersByTimeAsync(20_000);
+      // The fence dropped the enqueue-time flush; the settled replay must re-kick.
+      expect(flushSpy).toHaveBeenCalled();
+    } finally {
+      h.submitFailureChains.clear();
+      vi.useRealTimers();
+    }
+  });
 });
