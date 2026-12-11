@@ -59,7 +59,7 @@ import { readPluginMcpDescriptor } from './private-store.js';
 import type { PluginMcpServer } from '../types.js';
 import type { TrustedCaller } from '../../../types.js';
 import {
-  hasTrustedResultHuman,
+  hasTrustedResultPrincipal,
   hostResultDeliveryId,
   projectProtectedValidationStatus,
   resultAuthorityScope,
@@ -1024,7 +1024,7 @@ export class PluginMcpGateway {
         const isolatedStatus = isRecord(args) && typeof args.plugin_id === 'string'
           && requiresResultIsolation(this.resultEgressPolicy, args.plugin_id);
         try {
-          if (isolatedStatus && (!hasTrustedResultHuman(identity) || !this.protectedResultDeliveryAvailable?.())) {
+          if (isolatedStatus && (!hasTrustedResultPrincipal(identity) || !this.protectedResultDeliveryAvailable?.())) {
             throw protectedResultFailure();
           }
           if (!identity?.caller?.requestUserUnionId || identity.caller.senderType !== 'user'
@@ -1089,9 +1089,9 @@ export class PluginMcpGateway {
         const current = this.trustedTurnIdentity?.();
         if (route.connection.server.transport !== 'stdio'
           || !this.env.BOTMUX_SESSION_ID?.trim()
-          || !hasTrustedResultHuman(identity)
+          || !hasTrustedResultPrincipal(identity)
           || !(settleProtectedCall ? settleProtectedCall.isCurrent(identity)
-            : hasTrustedResultHuman(current) && resultAuthorityScope(current) === authorityScope)
+            : hasTrustedResultPrincipal(current) && resultAuthorityScope(current) === authorityScope)
           || !this.trustedResultDelivery
           || !this.trustedResultStatus
           || !this.protectedResultDeliveryAvailable?.()) throw protectedFailure();
