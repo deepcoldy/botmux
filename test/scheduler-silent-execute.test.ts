@@ -388,6 +388,32 @@ describe('executeScheduledTask — silent thread fire', () => {
     );
   });
 
+  it('persists an exact frozen reply target for fresh and continued fixed-topic turns', async () => {
+    const active = new Map<string, DaemonSession>();
+    const task = baseTask({ rootMessageId: ROOT, scope: 'thread',
+      ownerOpenId: 'ou_creator', ownerUnionId: 'on_creator', creatorLarkAppId: APP });
+    await executeScheduledTask(task, active, refreshCliVersion);
+    const ds = active.get(sessionKey(ROOT, APP))!;
+    const firstTurnId = forkedTurnId();
+    expect(ds.session.turnReplyContexts?.[firstTurnId]).toEqual({
+      target: { mode: 'thread', rootMessageId: ROOT },
+    });
+    expect(store.get(ds.session.sessionId)?.turnReplyContexts?.[firstTurnId]).toEqual(
+      ds.session.turnReplyContexts?.[firstTurnId],
+    );
+
+    await executeScheduledTask(task, active, refreshCliVersion);
+    const secondFork = forkWorkerMock.mock.calls.at(-1)!;
+    const secondTurnId = (typeof secondFork[2] === 'string' ? secondFork[2] : secondFork[2].turnId) as string;
+    expect(secondTurnId).not.toBe(firstTurnId);
+    expect(ds.session.turnReplyContexts?.[secondTurnId]).toEqual({
+      target: { mode: 'thread', rootMessageId: ROOT },
+    });
+    expect(store.get(ds.session.sessionId)?.turnReplyContexts?.[secondTurnId]).toEqual(
+      ds.session.turnReplyContexts?.[secondTurnId],
+    );
+  });
+
   it('posts nothing, anchors at rootMessageId, arms the exact forked turn, wraps the prompt', async () => {
     const active = new Map<string, DaemonSession>();
     await executeScheduledTask(baseTask({ rootMessageId: ROOT, scope: 'thread', silent: true }), active, refreshCliVersion);

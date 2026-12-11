@@ -4462,6 +4462,13 @@ async function promoteMaterializedTaskPositionSession(
   );
 }
 
+function onProtectedResultDeliverySettled(ds: DaemonSession, turnId: string): void {
+  if (!parseScheduledTurnId(turnId)) return;
+  // The receipt store is already durable. Reuse the normal exact-turn accounting
+  // path so current-run/superseded checks and execution-log repair stay atomic.
+  settleScheduledDeliveryLater({ ds, session: ds.session, turnId }, 0, {});
+}
+
 /** Account a scheduled turn's send on its task row and execution log, then hand
  *  the outcome to `settled`. Re-arms while a sender is still delivering the turn
  *  and while the execution-log row is not writable yet. */
@@ -4489,9 +4496,11 @@ function settleScheduledDeliveryLater(
           && Date.now() - wait.inFlightSince >= SCHEDULED_SEND_IN_FLIGHT_LIMIT_MS,
       }, {
         recordFailure: (taskId, runId, error, code) => scheduler.recordDeliveryFailure(taskId, runId, error, larkAppId, code, chatId),
-        recordDelivered: (taskId, runId) => scheduler.recordDeliverySuccess(taskId, runId, larkAppId, chatId),
+        recordDelivered: (taskId, runId, targetChatId) =>
+          scheduler.recordDeliverySuccess(taskId, runId, larkAppId, targetChatId ?? chatId),
         markRunLogFailed: (taskId, runId, failure) => markScheduleRunLogFailed(taskId, runId, { ...failure, chatId }, larkAppId),
-        markRunLogDelivered: (taskId, runId) => markScheduleRunLogDelivered(taskId, runId, chatId, larkAppId),
+        markRunLogDelivered: (taskId, runId, targetChatId) =>
+          markScheduleRunLogDelivered(taskId, runId, targetChatId ?? chatId, larkAppId),
       });
     } catch (error) {
       logger.warn(`[scheduler] Delivery settlement failed for ${sessionId.slice(0, 8)}: ${error instanceof Error ? error.message : String(error)}`);
@@ -6572,6 +6581,7 @@ export const __testOnly_sessionReply = sessionReply;
 export const __testOnly_activeSessions = activeSessions;
 export const __testOnly_promoteMaterializedTaskPositionSession = promoteMaterializedTaskPositionSession;
 export const __testOnly_scheduleDeferredScheduleSettlement = scheduleDeferredScheduleSettlement;
+export const __testOnly_onProtectedResultDeliverySettled = onProtectedResultDeliverySettled;
 export const __testOnly_reconcileScheduledDeliveriesAfterRestart = reconcileScheduledDeliveriesAfterRestart;
 export const __testOnly_scheduleRestoredStreamingCardPinRecovery = scheduleRestoredStreamingCardPinRecovery;
 export const __testOnly_restoreSessionsAndScheduleStartupRecovery = restoreSessionsAndScheduleStartupRecovery;
@@ -39915,6 +39925,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     },
     onMemoryAdmissionBlocked: (ds, decision) =>
       memoryAdmissionOwnerAlerts.report(ds.larkAppId, ds.session.sessionId, decision),
+    onProtectedResultDeliverySettled,
     sessionReply,
     onZeroPromptFinal: reportZeroPromptFinal,
     getSessionWorkingDir,
