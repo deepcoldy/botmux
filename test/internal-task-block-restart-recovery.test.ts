@@ -171,6 +171,41 @@ describe('restart convergence of durable internal-task blocks', () => {
     expect(r.inbox.pendingReports().filter(e => e.kind === 'STOPPED')).toHaveLength(1);
   });
 
+  it('waiting confirmation with a durable approved decision is converged after restart', async () => {
+    const f = setup();
+    const begun = await f.runtime.handle(f.executor, { action: 'begin', request: REQUEST });
+    const id = begun.id;
+    const confirmation = { version: 1 as const, eventId: 'confirmation', kind: 'CONFIRMATION' as const, sourceAppId: 'main',
+      targetAppId: 'worker', taskId: 'task', parentTaskId: 'parent', planRevision: 1, attempt: 1, seq: 5,
+      executionChatId: 'oc_internal', executionRootId: 'om_internal', payload: { blockId: id, outcome: 'approved' as const } };
+    expect(f.inbox.acceptControl(confirmation, 'b'.repeat(64))).toBe('processed');
+
+    const r = restart(f, { current: () => false });
+    await r.runtime.recoverRestart();
+
+    // No live executor/durable terminal boundary post-restart: park and
+    // reconcile rather than replaying the approved operation.
+    expect(r.runtime.store.read(id)?.phase).toBe('needs_recovery');
+    expect(r.inbox.occupiedSlots()).toBe(1); // no terminal proof yet: retained for precise reconciliation
+    expect(r.inbox.pendingReports().some(e => e.kind === 'RESULT')).toBe(true);
+  });
+
+  it('waiting confirmation with a durable denied decision is cancelled after restart', async () => {
+    const f = setup();
+    const begun = await f.runtime.handle(f.executor, { action: 'begin', request: REQUEST });
+    const id = begun.id;
+    const confirmation = { version: 1 as const, eventId: 'confirmation-deny', kind: 'CONFIRMATION' as const, sourceAppId: 'main',
+      targetAppId: 'worker', taskId: 'task', parentTaskId: 'parent', planRevision: 1, attempt: 1, seq: 5,
+      executionChatId: 'oc_internal', executionRootId: 'om_internal', payload: { blockId: id, outcome: 'denied' as const } };
+    expect(f.inbox.acceptControl(confirmation, 'c'.repeat(64))).toBe('processed');
+
+    const r = restart(f, { current: () => false });
+    const result = await r.runtime.recoverRestart();
+    expect(result.recovered).toContain(id);
+    expect(r.runtime.store.read(id)?.phase).toBe('cancelled');
+    expect(r.inbox.occupiedSlots()).toBe(1);
+  });
+
   it('live executor without durable terminal proof still parks and retains the slot for precise reconciliation', async () => {
     const f = setup();
     const block = f.readyBlock();

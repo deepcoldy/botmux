@@ -76,7 +76,15 @@ export class InternalTaskBlockedRuntime {
   const result={continued:[] as string[],recovered:[] as string[],reconciled:[] as string[],deferred:[] as string[]};
   for(const record of this.store.listActive((_id,error)=>this.options.onError?.(error))){
    try{
-    const r=this.store.read(record.id)??record;
+    let r=this.store.read(record.id)??record;
+    if(r.phase==='waiting'&&r.request.kind==='confirmation'){
+     // A durable human decision may already be recorded even if the block had
+     // not been check()ed before the crash. It is host-attested, so it must not
+     // keep pinning capacity after restart; denied is terminal like check().
+     const decision=this.options.inbox.confirmation(r.executor.sessionId,r.id);
+     if(decision==='denied'){this.store.transition(r.id,'cancelled');result.recovered.push(r.id);continue;}
+     if(decision==='approved'){this.store.transition(r.id,'ready');r=this.store.read(r.id)??r;}
+    }
     if(r.phase==='waiting'){result.deferred.push(r.id);continue;}
     if(r.phase==='needs_recovery'){if(this.reconcileCapacity(r))result.reconciled.push(r.id);continue;}
     if(r.phase!=='ready')continue;
@@ -117,10 +125,12 @@ export class InternalTaskBlockedRuntime {
   const slot=this.options.inbox.slotExecution(sessionId);
   if(!slot||slot.workerGeneration===null||slot.turnId===null)return false;
   // Idempotent uncertain outcome for the parent; deterministic event identity.
+  // Best-effort: a report-write failure must not block a proof-verified slot
+  // release below (the pump replays the report independently).
   if(!this.options.inbox.hasReport(sessionId,'RESULT')
     &&!this.options.inbox.hasReport(sessionId,'RESULT',':recovery')
     &&!this.options.inbox.hasReport(sessionId,'RESULT',':output-exception')){
-    this.options.inbox.queueUnknownExecution(sessionId);
+   try{this.options.inbox.queueUnknownExecution(sessionId);}catch(error){this.options.onError?.(error);}
   }
   const terminalProof=this.options.inbox.findDurableTerminalProof(sessionId,slot.turnId,slot.workerGeneration);
   if(terminalProof){
