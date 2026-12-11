@@ -21,9 +21,10 @@ import {
   findCodexSessionIdByBotmuxSessionId,
   type CodexDrainState,
 } from '../../services/codex-transcript.js';
-import { bindCodexSessionFromCorrelatedInput, CODEX_ACTIVE_BUSY_PATTERN, codexComposerFooterRows, codexFooterSessionId, codexNativeComposerState, codexNativeFooterRows, codexSessionRenameSurface, refreshCodexTerminalSession } from '../../services/codex-terminal-session.js';
+import { bindCodexSessionFromCorrelatedInput, CODEX_ACTIVE_BUSY_PATTERN, codexComposerFooterRows, codexComposerHoldsParkedPaste, codexFooterSessionId, codexNativeComposerState, codexNativeFooterRows, codexSessionRenameSurface, refreshCodexTerminalSession } from '../../services/codex-terminal-session.js';
 import { discoverRolloutSessions } from '../../services/resumable-session-discovery.js';
 import { delay, scaleMs } from '../../utils/timing.js';
+import { logger } from '../../utils/logger.js';
 import { codexTranscriptCloseable, prepareCodexTranscriptInput, settleCodexInputBox } from '../../services/codex-transcript-input.js';
 
 /** First codex-cli release that emits OSC 7501 program status (see the
@@ -518,10 +519,8 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
       const blocked = await prepareCodexTranscriptInput(pty);
       if (blocked) return { submitted: false, submissionDisposition: 'untouched', failureReason: blocked };
       const terminalSession = await refreshCodexTerminalSession(pty);
-      // Paste frame and Enter go out back to back: no timer window in which a
-      // human can submit/replace the draft or open backtrack before a delayed
-      // Enter. Receipt checks below are read-only, including after an
-      // ambiguous transport result.
+      // The initial paste and Enter go out back to back. The one optional
+      // recovery key requires a still-owned pane and an identifiable draft.
       const historyPath = join(dataHome(), 'history.jsonl');
       const baseByte = currentFileSize(historyPath);
 
@@ -582,24 +581,51 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
           }
           : undefined;
 
+      let recoverDraft: ReturnType<NonNullable<PtyHandle['prepareUnattendedDraftSubmit']>>;
+      try {
+        if (cliPid && !pty.expectedCodexSessionId && context?.canRecoverParkedDraft?.()) {
+          recoverDraft = pty.prepareUnattendedDraftSubmit?.(
+            state => codexNativeComposerState(state, { allowCodex0146Hints: true }) === 'empty',
+          );
+        }
+      } catch { /* Optional recovery evidence must not affect the initial write. */ }
+      let pasteAcknowledged = false;
       try {
         // Enter is a separate write right after the frame (see the tmux
         // backend's submitBracketedPaste): in one write it can be stranded in
         // the tty when the frame fills Codex's 1024-byte read exactly.
         if (pty.submitBracketedPaste) {
-          if (pty.submitBracketedPaste(content) === true) context?.onPasteAcknowledged?.();
+          pasteAcknowledged = pty.submitBracketedPaste(content) === true;
+          if (pasteAcknowledged) context?.onPasteAcknowledged?.();
         } else if (pty.write(wrapBracketedPaste(content)) !== false) pty.write('\r');
       } catch { /* The frame may have landed before acknowledgement failed. */ }
       const match = await waitForHistoryAppend(historyPath, baseByte, content, 3200, acceptSid, proveSid);
       if (match.found) return historyMatchResult(match, cliPid !== undefined);
-      // In-band budget exhausted. Hand the worker a recheck closure: a
-      // slow-startup Codex (or one whose first turn is delayed by a heavy
-      // initial prompt) may still append our marker after the wait expires,
-      // and the worker re-scans on a delay before warning the user.
       const recheck = () => {
         const late = matchHistoryDelta(historyPath, baseByte, content, acceptSid, proveSid);
         return late.found ? historyMatchResult(late, cliPid !== undefined) : false;
       };
+      if (pasteAcknowledged && recoverDraft) {
+        const canRecover = () => pty.cliPid === cliPid && context?.canRecoverParkedDraft?.() === true;
+        let lateReceipt: ReturnType<typeof recheck> = false;
+        let pressed = false;
+        try {
+          if (canRecover()) {
+            pressed = recoverDraft(state => {
+              if (!codexComposerHoldsParkedPaste(state, content)) return false;
+              lateReceipt = recheck();
+              return !lateReceipt && canRecover();
+            });
+          }
+        } catch { /* A possibly issued recovery key is never retried. */ }
+        if (lateReceipt) return lateReceipt;
+        if (pressed) {
+          logger.info('Codex opening draft still in its original composer; pressed Enter once');
+          const recovered = await waitForHistoryAppend(historyPath, baseByte, content, 3200, acceptSid, proveSid);
+          if (recovered.found) return historyMatchResult(recovered, cliPid !== undefined);
+        }
+      }
+      // All subsequent confirmation is read-only, even after an ambiguous key.
       return { submitted: false, recheck };
     },
 

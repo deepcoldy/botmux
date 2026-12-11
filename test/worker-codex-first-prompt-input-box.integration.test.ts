@@ -62,6 +62,7 @@ interface Scenario {
   commandClearDelayMs?: number | null;
   /** Frame drawn on each signal() call, in order (labelled `signal-N`). */
   onSignal?: string[];
+  parkFirstPaste?: boolean;
   /** Deliberately miss the first paint to exercise the backend-screen fallback. */
   pipeAttachDelayS?: number;
   legacyTmux?: boolean;
@@ -99,6 +100,7 @@ async function withWorker(
   writeFileSync(fakeCli, `#!/usr/bin/env node
 const fs = require('node:fs');
 const path = require('node:path');
+const decoder = new (require('node:string_decoder').StringDecoder)('utf8');
 const codexDir = process.env.CODEX_HOME || path.join(require('node:os').homedir(), '.codex');
 fs.mkdirSync(path.join(codexDir, 'sessions'), {recursive:true});
 const sid = ${JSON.stringify(SID)};
@@ -106,14 +108,23 @@ const rolloutFd = fs.openSync(path.join(codexDir, 'sessions', 'rollout-2026-09-1
 const event = (type, payload) => JSON.stringify({ timestamp: new Date().toISOString(), type, payload }) + '\\n';
 fs.writeSync(rolloutFd, event('session_meta', { id: sid, cwd: process.cwd() }));
 fs.writeFileSync(${JSON.stringify(cliPidFile)}, String(process.pid));
-let input = '', recorded = 0, commandHandled = false;
+let input = '', recorded = 0, commandHandled = false, parked = false;
 process.stdout.write('\\x1b[?2004h');
 process.stdin.setRawMode(true);
 process.stdin.on('data', b => {
-  input += b.toString();
+  input += decoder.write(b);
   fs.appendFileSync(${JSON.stringify(inputFile)}, b);
-  const frames = [...input.matchAll(/\\x1b\\[200~([\\s\\S]*?)\\x1b\\[201~\\r/g)];
+  const frames = [...input.matchAll(/\\x1b\\[200~([\\s\\S]*?)\\x1b\\[201~(\\r+)/g)];
   for (const m of frames.slice(recorded)) {
+    if (${scenario.parkFirstPaste === true} && !recorded && m[2].length === 1) {
+      if (!parked) {
+        parked = true;
+        const chip = '[Pasted Content ' + Array.from(m[1]).length + ' chars]';
+        draw('parked', ${JSON.stringify(READY)}.replace('Ask Codex to do anything', chip)
+          .replace('[7;3H', '[7;' + (3 + chip.length) + 'H'));
+      }
+      break;
+    }
     recorded++;
     fs.appendFileSync(path.join(codexDir, 'history.jsonl'), JSON.stringify({session_id:sid, text:m[1], ts:Date.now()/1000})+'\\n');
     // Each submit is one short turn that ends back at the empty input box.
@@ -242,6 +253,26 @@ const committed = (messages: WorkerToDaemon[], turnId: string) =>
   messages.some(m => m.type === 'turn_input_committed' && m.turnId === turnId);
 const activationAcked = (messages: WorkerToDaemon[], token: string) =>
   messages.some(m => m.type === 'queued_activation_submitted' && m.activationToken === token);
+
+it.skipIf(!tmuxAvailable)('submits the parked Codex opening once and releases the queued follow-up', async () => {
+  const prompt = '测试首条消息😀\n'.repeat(400);
+  const token = 'qa-parked-codex';
+  const steps = [0, 200, 500, 1000].map(atMs => ({ atMs, frame: READY }));
+  await withWorker({ steps, parkFirstPaste: true, init: { prompt, queuedActivationToken: token } }, async h => {
+    await h.waitFor(() => h.pastesWhenDrawn('parked') !== undefined, 30_000);
+    expect(activationAcked(h.messages, token)).toBe(false);
+    h.send({ type: 'message', content: 'follow-up', turnId: 'om_second' });
+    await h.waitFor(() => activationAcked(h.messages, token)
+      && committed(h.messages, 'om_first') && committed(h.messages, 'om_second'), 12_000);
+
+    const submissions = [...h.input().matchAll(/\x1b\[200~([\s\S]*?)\x1b\[201~(\r+)/g)];
+    expect(submissions.map(match => match[2].length)).toEqual([2, 1]);
+    expect(submissions[0]?.[1]).toContain(prompt.trim());
+    expect(submissions[1]?.[1]).toContain('follow-up');
+    expect(h.messages.filter(m => m.type === 'queued_activation_submitted')).toHaveLength(1);
+    expect(h.messages.filter(m => m.type === 'user_notify')).toEqual([]);
+  });
+}, 60_000);
 
 const tmuxVersions = [['modern tmux', false], ['legacy tmux', true]] as const;
 

@@ -6,6 +6,11 @@ import type { BackgroundTaskSignals, CodexBridgeEvent } from '../../services/cod
 import type { BackendType } from '../backend/types.js';
 import type { ProgramStatusEvent } from '../../utils/idle-detector.js';
 
+export interface TerminalInputState {
+  viewport: string;
+  cursor: { x: number; y: number };
+}
+
 export interface PtyHandle {
   /** `false` means the backend rejected the write before it could confirm
    * delivery. Callers must not silently promote that result to success. */
@@ -35,6 +40,11 @@ export interface PtyHandle {
    * adapter delay or separate transport call may separate them. false/throw is
    * ambiguous and must never cause an automatic replay. Used by Codex's terminal submit path. */
   submitBracketedPaste?(text: string): void | boolean;
+  /** Arm a single supplementary Enter from an empty, owned composer. The
+   * backend requires this paste to be the only intervening terminal write. */
+  prepareUnattendedDraftSubmit?(
+    isEmpty: (state: TerminalInputState) => boolean,
+  ): ((confirmDraft: (state: TerminalInputState) => boolean) => boolean) | undefined;
   /** Send multiple lines separated by a special soft-newline key in a single batch (tmux mode only). */
   sendLines?(lines: string[], softNewlineKey: string): void | boolean;
   /**
@@ -59,10 +69,7 @@ export interface PtyHandle {
   captureCurrentScreen?(): string;
   /** Fresh viewport read without blocking the worker on a cursor query. */
   captureViewportAsync?(): Promise<string>;
-  captureInputState?(): {
-    viewport: string;
-    cursor: { x: number; y: number };
-  } | null;
+  captureInputState?(): TerminalInputState | null;
   /**
    * An explicitly selected remote Codex App Server thread. When set, Codex
    * history-submit verification accepts only this session id instead of
@@ -119,6 +126,9 @@ export interface WriteInputContext {
   onInputPrepared?: (content: string) => void;
   /** Transport acknowledged both paste and submit key; not a native receipt. */
   onPasteAcknowledged?: () => void;
+  /** This opening input still owns the composer and has no native receipt,
+   * competing user input, or other evidence that it already started. */
+  canRecoverParkedDraft?: () => boolean;
   /** Durable replay identity. Runner adapters may forward this with turnId so
    * late output from an older attempt cannot settle its successor. */
   dispatchAttempt?: number;
