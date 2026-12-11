@@ -80,6 +80,46 @@ describe('Antigravity native quota log reader and correlation', () => {
     // Identical resend bumps inputSequence and invalidates the older refusal.
     ingestAntigravityNativeLogLine(state, INPUT_LINE('do work\nline 2', 'I1123 20:53:00.000000'));
     expect(currentAntigravityNativeQuota(state, 'do work\nline 2')).toBeUndefined();
+
+    // Generic 429 without a quota reached/exceeded sentence MUST stay ignored (fail-closed).
+    ingestAntigravityNativeLogLine(
+      state,
+      'E1207 13:35:01.000000 727 errorreport.go:282] agent executor error: generating and executing: transport error (ResourceExhausted, HTTP 429): Resource has been exhausted (e.g. check quota).: RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).',
+    );
+    expect(currentAntigravityNativeQuota(state, 'do work\nline 2')).toBeUndefined();
+
+    // Third-party model quota refusals (e.g. Claude on Antigravity) MUST correlate just like Individual quota.
+    ingestAntigravityNativeLogLine(
+      state,
+      'E1207 13:35:04.331374 727 errorreport.go:282] agent executor error: generating and executing: transport error (ResourceExhausted, HTTP 429): Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 24h56m14s.: RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 24h56m14s.',
+    );
+    const thirdParty = currentAntigravityNativeQuota(state, 'do work\nline 2');
+    expect(thirdParty).toMatchObject({
+      nativeEpisodeKey: 'log:E1207 13:35:04.331374',
+      inputSequence: 2,
+    });
+    expect(thirdParty?.text).toMatch(/^Third-party quota reached\./);
+    expect(thirdParty?.text).toContain('Resets in 24h56m14s.');
+  });
+
+  it('matches the quota sentence regardless of its order relative to the transport marker', () => {
+    // agy error-chain wrapping order is not guaranteed: the quota sentence can
+    // precede `transport error (ResourceExhausted, HTTP 429)`. The pre-PR
+    // matcher searched the whole line; narrowing to the post-transport slice
+    // dropped this shape. The three structural guards still gate the line.
+    const state: AntigravityNativeLogState = { inputSequence: 0 };
+    ingestAntigravityNativeLogLine(state, INPUT_LINE('do work'));
+    ingestAntigravityNativeLogLine(
+      state,
+      'E1207 13:35:04.331374 727 errorreport.go:282] agent executor error: '
+      + 'Individual quota reached. Resets in 2h39m35s.: generating and executing: '
+      + 'transport error (ResourceExhausted, HTTP 429): upstream detail: '
+      + 'RESOURCE_EXHAUSTED (code 429): upstream detail',
+    );
+    const quota = currentAntigravityNativeQuota(state, 'do work');
+    expect(quota).toBeDefined();
+    expect(quota?.text).toMatch(/^Individual quota reached\./);
+    expect(quota?.text).toContain('Resets in 2h39m35s.');
   });
 
   it('drains >256 KiB logs from byte 0 on initial read and large incremental appends without truncation', () => {
