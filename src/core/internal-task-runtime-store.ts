@@ -184,16 +184,25 @@ export class InternalTaskRuntimeStore {
       if (!row.delivered) { row.delivered = true; this.write(document); }
     });
   }
-  hasProcessedReport(envelope: InternalTaskEnvelope, fingerprint: string): boolean {
+  /** Find the execution that already recorded an event key. Conflict replays
+   * may rewrite taskId/revision/attempt while keeping source/target/eventId;
+   * the durable fact list is the surviving event→execution link even after the
+   * inbox payload is compacted. */
+  private findExecutionByEvent(document: RuntimeDocument, eventKey: string): ExecutionRecord | undefined {
+    return Object.values(document.executions).find(execution => execution.facts.some(fact => fact.eventKey === eventKey));
+  }
+  hasProcessedReport(envelope: InternalTaskEnvelope, fingerprint: string, options: { originalEventKey?: string } = {}): boolean {
     if (!isInternalTaskEnvelope(envelope) || envelope.targetAppId !== this.receiverAppId || !/^[a-f0-9]{64}$/.test(fingerprint)) return false;
     const document = this.read(envelope.parentTaskId);
-    const execution = document && own(document.executions, executionKey(envelope.taskId, envelope.planRevision, envelope.attempt));
-    if (!document || !execution || execution.producerId !== envelope.sourceAppId
+    if (!document) return false;
+    let execution = own(document.executions, executionKey(envelope.taskId, envelope.planRevision, envelope.attempt));
+    if (!execution && options.originalEventKey) execution = this.findExecutionByEvent(document, options.originalEventKey);
+    if (!execution || execution.producerId !== envelope.sourceAppId
       || execution.route?.chatId !== envelope.executionChatId || execution.route?.rootId !== envelope.executionRootId) return false;
     const key = internalTaskEventKey(envelope);
     return own(document.inbound, key) === fingerprint || execution.facts.some(fact => fact.eventKey === key && fact.fingerprint === fingerprint);
   }
-  acceptReport(envelope: InternalTaskEnvelope, fingerprint: string): 'processed' | 'duplicate' | 'deferred' | 'rejected' {
+  acceptReport(envelope: InternalTaskEnvelope, fingerprint: string, options: { originalEventKey?: string } = {}): 'processed' | 'duplicate' | 'deferred' | 'rejected' {
     if (!isInternalTaskEnvelope(envelope) || envelope.targetAppId !== this.receiverAppId || !/^[a-f0-9]{64}$/.test(fingerprint)) return 'rejected';
     if (!['ACK', 'STARTED', 'HEARTBEAT', 'PROGRESS', 'RESULT'].includes(envelope.kind)) return 'deferred';
     let result: TaskResult | undefined;
@@ -208,7 +217,13 @@ export class InternalTaskRuntimeStore {
       const document = this.read(envelope.parentTaskId);
       if (!document) return 'deferred';
       const key = executionKey(envelope.taskId, envelope.planRevision, envelope.attempt);
-      const execution = own(document.executions, key);
+      let execution = own(document.executions, key);
+      if (!execution && options.originalEventKey) {
+        // Conflict replay with a rewritten task identity: attribute to the
+        // execution that owns the original event, so the altered fact reconciles
+        // the original operation/downstream instead of being rejected.
+        execution = this.findExecutionByEvent(document, options.originalEventKey);
+      }
       if (!execution) return 'rejected';
       if (execution.producerId !== envelope.sourceAppId) return 'rejected';
       if (!execution.route) return 'deferred';

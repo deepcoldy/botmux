@@ -190,3 +190,47 @@ it('persists reconciliation for downstream operations and never clears it on lat
   expect(actions.some(action => action.kind === 'offer')).toBe(false);
   expect(h.state.tasks['renamed-b'].result?.sideEffect).toBe('unknown');
 });
+
+describe('plan revisions preserve durable terminal outcomes', () => {
+  it('keeps a failed side-effect-free task failed across an unchanged higher revision until explicit retry', () => {
+    const h = harness();
+    h.send({ kind: 'plan', planRevision: 1, tasks: [contract('a')] });
+    h.send({ kind: 'failed', planRevision: 1, taskId: 'a', attempt: 1, result });
+    expect(h.state.tasks.a.status).toBe('failed');
+    const r2 = h.send({ kind: 'plan', planRevision: 2, tasks: [contract('a')] });
+    expect(h.state.tasks.a.status).toBe('failed');
+    expect(h.state.tasks.a.executionRevision).toBe(1);
+    expect(r2.some(action => action.kind === 'offer' && action.taskId === 'a')).toBe(false);
+    // Explicit retry is still the only safe resume path and remains honoured.
+    const retry = h.send({ kind: 'retry', planRevision: 1, taskId: 'a', attempt: 1 });
+    expect(h.state.tasks.a.attempt).toBe(2);
+    expect(['pending', 'offered']).toContain(h.state.tasks.a.status);
+    expect(retry.some(action => action.kind === 'offer' && action.taskId === 'a')).toBe(true);
+  });
+
+  it('does not resurrect a pre-offer cancelled dependency-blocked task on an unchanged revision', () => {
+    const h = harness();
+    h.send({ kind: 'plan', planRevision: 1, tasks: [contract('a'), contract('b', ['a'])] });
+    expect(h.state.tasks.b.status).toBe('pending');
+    h.send({ kind: 'cancel', planRevision: 1, taskId: 'b' });
+    expect(h.state.tasks.b.status).toBe('cancelled');
+    // Upstream completes later; the offer loop must not revive the cancelled task.
+    h.send({ kind: 'result', planRevision: 1, taskId: 'a', attempt: 1, result });
+    expect(h.state.tasks.b.status).toBe('cancelled');
+    // An unrelated higher revision with identical contracts must keep it cancelled.
+    const r2 = h.send({ kind: 'plan', planRevision: 2, tasks: [contract('a'), contract('b', ['a'])] });
+    expect(h.state.tasks.b.status).toBe('cancelled');
+    expect(r2.some(action => action.kind === 'offer' && action.taskId === 'b')).toBe(false);
+  });
+
+  it('still replans a terminal task when its contract changes', () => {
+    const h = harness();
+    h.send({ kind: 'plan', planRevision: 1, tasks: [contract('a')] });
+    h.send({ kind: 'failed', planRevision: 1, taskId: 'a', attempt: 1, result });
+    const changed = { ...contract('a'), inputDigest: 'new-input' };
+    const r2 = h.send({ kind: 'plan', planRevision: 2, tasks: [changed] });
+    // A changed contract is a new planning intent; it is rebuilt (and offered).
+    expect(h.state.tasks.a.executionRevision).toBe(2);
+    expect(r2.some(action => action.kind === 'offer' && action.taskId === 'a')).toBe(true);
+  });
+});

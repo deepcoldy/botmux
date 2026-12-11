@@ -186,6 +186,15 @@ export function transitionInternalTask(previous: InternalTaskState, event: Inter
         if (!old || reuse.fromRevision !== old.executionRevision || reuse.fromAttempt !== old.attempt || old.status !== 'completed' || !old.result || !old.resultIdentity || old.result.sideEffect === 'unknown' || !sameContract(old, contract)
           || affected.has(taskId) || contract.dependencies.some(id => !state.tasks[id].resultIdentity || state.tasks[id].resultIdentity !== old.dependencyResults[id])) throw new Error('Unverified result reuse');
         task = structuredClone(old);
+      } else if (old && sameContract(old, contract) && (old.status === 'failed' || old.status === 'cancelled')) {
+        // Durable terminal outcomes survive a merely newer plan revision with
+        // the same contract: an unrelated plan refresh must not silently
+        // re-offer a failed-safe (sideEffect none) or cancelled task. Resuming
+        // requires the explicit retry event or a changed/new contract. This is
+        // intentionally independent of the dependency-identity `affected`
+        // heuristic, which can otherwise mark a pre-offer cancelled task changed
+        // once its dependencies settle.
+        task = structuredClone(old);
       } else if (old && !affected.has(taskId) && (old.status === 'pending' || old.status === 'offered' || old.status === 'running' || (old.status === 'completed' && old.resultIdentity && old.result?.sideEffect !== 'unknown' && contract.dependencies.every(id => state.tasks[id].resultIdentity === old.dependencyResults[id])))) {
         task = structuredClone(old);
       } else if (previous.replayBarriers.includes(taskId)) {

@@ -1,8 +1,8 @@
 import type { InternalTaskInboxStore } from '../core/internal-task-inbox-store.js';
 import type { InternalTaskEnvelope } from './internal-task-protocol.js';
 export interface InternalTaskReportConsumer {
-  acceptReport(envelope:InternalTaskEnvelope,fingerprint:string):'processed'|'duplicate'|'deferred'|'rejected';
-  hasProcessedReport?(envelope:InternalTaskEnvelope,fingerprint:string):boolean;
+  acceptReport(envelope:InternalTaskEnvelope,fingerprint:string,options?:{originalEventKey?:string}):'processed'|'duplicate'|'deferred'|'rejected';
+  hasProcessedReport?(envelope:InternalTaskEnvelope,fingerprint:string,options?:{originalEventKey?:string}):boolean;
   listReadyParents?():Array<{parentTaskId:string;epoch:number}>;
 }
 export interface InternalTaskConsumerOptions {
@@ -67,7 +67,8 @@ export class InternalTaskConsumer {
           // The last execution may already have committed. Never call the
           // mutating consumer again after its attempt limit just to find out.
           let recorded:boolean;
-          try{recorded=runtime.hasProcessedReport?.(claim.envelope,claim.fingerprint)??false;}
+          const attribution={originalEventKey:claim.conflictOriginalKey};
+          try{recorded=runtime.hasProcessedReport?.(claim.envelope,claim.fingerprint,attribution)??false;}
           catch(error){
             this.options.onError?.(error);
             const count=claim.reconcileAttempts??1;
@@ -78,7 +79,8 @@ export class InternalTaskConsumer {
           continue;
         }
         let outcome:ReturnType<InternalTaskReportConsumer['acceptReport']>|'retryable';
-        try{outcome=runtime.acceptReport(claim.envelope,claim.fingerprint);}
+        const attribution={originalEventKey:claim.conflictOriginalKey};
+        try{outcome=runtime.acceptReport(claim.envelope,claim.fingerprint,attribution);}
         catch(error){outcome='retryable';this.options.onError?.(error);}
         if(outcome==='processed'||outcome==='duplicate')inbox.settle(claim,'processed',0);
         else if(outcome==='rejected')inbox.settle(claim,'quarantined',0,'runtime_rejected');

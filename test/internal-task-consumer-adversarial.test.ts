@@ -225,4 +225,37 @@ describe('independent consumer crash and cancellation attacks', () => {
     expect(readySpy.mock.calls.length).toBeGreaterThan(1);
     expect(new InternalTaskInboxStore(dir, 'main').receipt(report())?.status).toBe('processed');
   });
+  it('attributes a conflict RESULT with rewritten task identity to the original execution and freezes the downstream', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'internal-conflict-attr-')); dirs.push(dir);
+    const runtime = new InternalTaskRuntimeStore(dir, 'main');
+    const inbox = new InternalTaskInboxStore(dir, 'main');
+    const up = { taskId: 'a', operationId: 'op-a', dependencies: [], inputDigest: 'i', contractDigest: 'c', producerId: 'w' };
+    const down = { taskId: 'b', operationId: 'op-b', dependencies: ['a'], inputDigest: 'i', contractDigest: 'c', producerId: 'w' };
+    runtime.transition({ kind: 'plan', parentTaskId: 'parent', eventId: 'plan', planRevision: 1, tasks: [up, down] });
+    runtime.bindExecutionRoute('parent', 'a', 1, 1, { producerId: 'w', chatId: 'group', rootId: 'root-a' });
+    const original: InternalTaskEnvelope = { version: 1, eventId: 'E', kind: 'RESULT', taskId: 'a', parentTaskId: 'parent', attempt: 1, planRevision: 1, seq: 1, sourceAppId: 'w', targetAppId: 'main', executionChatId: 'group', executionRootId: 'root-a', payload: { outcome: 'completed', evidence: ['e1'], output: 'v1', sideEffect: 'none' } };
+    inbox.accept(original, 'a'.repeat(64));
+    const first = run({ getResources: () => ({ inbox, runtime }), baseDelayMs: 10 });
+    await vi.advanceTimersByTimeAsync(50); first.stop();
+    expect(runtime.snapshot('parent')?.tasks.a.status).toBe('completed');
+    expect(runtime.pendingActions('parent').some(action => action.taskId === 'b' && action.kind === 'offer')).toBe(true);
+
+    // Same eventId/source/target but rewritten task identity and stronger effect.
+    const rewritten: InternalTaskEnvelope = { ...original, taskId: 'missing', payload: { outcome: 'completed', evidence: ['e2'], output: 'v2', sideEffect: 'confirmed' } };
+    expect(inbox.accept(rewritten, 'b'.repeat(64))).toBe('conflict');
+    const second = run({ getResources: () => ({ inbox: new InternalTaskInboxStore(dir, 'main'), runtime: new InternalTaskRuntimeStore(dir, 'main') }), baseDelayMs: 10 });
+    await vi.advanceTimersByTimeAsync(200); second.stop();
+
+    const restored = new InternalTaskRuntimeStore(dir, 'main');
+    expect(restored.snapshot('parent')?.reconciledOperations).toContain('op-a');
+    expect(restored.snapshot('parent')?.reconciledOperations).toContain('op-b');
+    expect(restored.pendingActions('parent').some(action => action.taskId === 'b' && action.kind === 'offer')).toBe(false);
+    expect(restored.pendingActions('parent').some(action => action.taskId === 'b' && action.kind === 'cancel')).toBe(true);
+    // The altered fact is retained on the original execution as audit evidence.
+    expect(restored.executionFacts('parent').find(e => e.taskId === 'a')?.facts).toHaveLength(2);
+    // The conflict inbox row is quarantined after reconciliation.
+    const conflictRow = inbox.conflicts(original);
+    expect(conflictRow).toHaveLength(1);
+    expect(conflictRow[0]?.status).toBe('quarantined');
+  });
 });
