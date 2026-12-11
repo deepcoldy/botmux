@@ -18,7 +18,8 @@ import { createHash } from 'node:crypto';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 import { ProtectedMcpTurnLifetime } from '../src/core/plugins/mcp/protected-turn-lifetime.js';
 import { trustedCallerForScheduledTask } from '../src/core/scheduled-turn-provenance.js';
-import type { ScheduledTask } from '../src/types.js';
+import type { ScheduledTask, Session } from '../src/types.js';
+import { recordScheduledProtectedHandoffUnknown, settleScheduledSend } from '../src/core/scheduled-send.js';
 
 const CANARY = 'PRIVATE_RESULT_CANARY_82719';
 const SUBMITTED = { content: [{ type: 'text', text: '{"status":"submitted"}' }] };
@@ -185,6 +186,51 @@ describe('host-required MCP result isolation', () => {
     expect(delivered.mock.calls[0]![0].delivery).toMatchObject({ readPolicy: 'receipt-only', responseKind: 'final' });
     expect(delivered.mock.calls[0]![0].delivery.markdown).not.toContain(CANARY);
     expect(notifications).toEqual([]);
+  });
+
+  it('keeps a rejected scheduled host handoff unknown instead of reporting delivery', async () => {
+    const { client } = await setup({
+      resultEgressPolicy: protectedResultEgressPolicy(true), trustedTurnIdentity: () => scheduledIdentity(),
+      trustedResultDelivery: async () => { throw new Error('missing_frozen_reply_context'); },
+    }, ['data-mcp']);
+    expect(await client.callTool({ name: 'deliver_query_result_for_user' })).toEqual(SUBMITTED);
+    expect(await client.callTool({ name: 'get_query_delivery_status_for_user' })).toEqual({
+      content: [{ type: 'text', text: '{"status":"unknown"}' }],
+    });
+  });
+
+  it('accounts revocation before the first scheduled host handoff as durable unknown', async () => {
+    const scheduled = scheduledIdentity();
+    const work = new ProtectedMcpTurnLifetime({ currentIdentity: () => scheduled });
+    const { client, delivered } = await setup({
+      resultEgressPolicy: protectedResultEgressPolicy(true), trustedTurnIdentity: () => scheduled,
+      protectedCallLifetime: call => work.begin(call),
+      observeScheduledHandoffUnknown: observed => recordScheduledProtectedHandoffUnknown(home, {
+        sessionId: process.env.BOTMUX_SESSION_ID!, larkAppId: 'cli_host',
+      }, observed!.turnId!),
+    }, ['data-mcp']);
+    const directory = pluginHome('data-mcp');
+    let entered!: () => void;
+    const downstream = new Promise<void>(resolve => { entered = resolve; });
+    const watcher = watch(directory, (_event, filename) => {
+      if (filename?.toString() === 'executed') entered();
+    });
+    const pending = client.callTool({ name: 'deliver_query_result_for_user', arguments: { mode: 'wait' } });
+    try {
+      await downstream;
+      work.clear(); // Revoke after downstream execution but before its result returns.
+      writeFileSync(join(directory, 'release'), 'release');
+      expect(await pending).toEqual(SUBMITTED);
+      expect(delivered).not.toHaveBeenCalled();
+      const session = { sessionId: process.env.BOTMUX_SESSION_ID!, larkAppId: 'cli_host', chatId: 'oc_chat',
+        scheduledRun: { taskId: 'synthetic_task', runId: 'run_revoked', turnId: scheduled.turnId! } } as Session;
+      expect(settleScheduledSend(home, session, scheduled.turnId!)).toMatchObject({
+        state: 'failed', runId: 'run_revoked', errorCode: 'schedule_send_unknown',
+      });
+    } finally {
+      watcher.close(); writeFileSync(join(directory, 'release'), 'release');
+      await pending.catch(() => undefined); work.clear();
+    }
   });
 
   it('hands protected Excel bytes to the host while returning only a submission receipt', async () => {

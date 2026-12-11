@@ -219,7 +219,11 @@ export class ProtectedResultStore {
       record.updatedAt = this.options.now?.() ?? Date.now();
     });
   }
-  private indices(): ChatIndex[] {
+  private indices(chatId?: string): ChatIndex[] {
+    if (chatId !== undefined) {
+      const index = this.readPath(this.path(chatId));
+      return index ? [index] : [];
+    }
     let names: string[];
     try {
       const root = lstatSync(this.root);
@@ -367,13 +371,15 @@ export class ProtectedResultStore {
   }
   /** One consistent snapshot for callers whose settlement depends on both
    * completed and uncertain state (a writer may commit between separate reads). */
-  finalDeliveryStatus(appId: string, sessionId: string, turnId: string): {
+  finalDeliveryStatus(appId: string, sessionId: string, turnId: string, chatId?: string): {
     completed: string[] | undefined;
     uncertain: boolean;
   } {
     let completed: string[] | undefined;
     let uncertain = false;
-    for (const record of this.indices().flatMap(index => Object.values(index.deliveries))) {
+    // Scheduled settlement already knows its host-owned chat. Reading only that
+    // index keeps an unrelated chat's corruption from blocking every bot's runs.
+    for (const record of this.indices(chatId).flatMap(index => Object.values(index.deliveries))) {
       if (record.context.appId !== appId || record.context.sessionId !== sessionId
         || !record.acknowledgedTurns.includes(turnId) || record.context.responseKind === 'auxiliary') continue;
       if (!completed && record.status === 'delivered' && record.messages.some(message => message.kind === 'primary')) {

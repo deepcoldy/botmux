@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -7,6 +7,7 @@ import {
   feedbackPolicyForScheduledSend,
   reconcileScheduledDelivery,
   recordScheduledSessionRun,
+  recordScheduledProtectedHandoffUnknown,
   ScheduleSendAttempt,
   scheduledTurnsOfCurrentRuns,
   settleScheduledSessionRun,
@@ -168,6 +169,16 @@ describe('scheduled send settlement', () => {
     });
   });
 
+  it('accounts an unacknowledged worker protected handoff as unknown without requiring runId in the worker', () => {
+    const dataDir = dir();
+    recordScheduledProtectedHandoffUnknown(dataDir, {
+      sessionId: session.sessionId, larkAppId: session.larkAppId!,
+    }, turnId);
+    expect(settleScheduledSend(dataDir, session, turnId)).toMatchObject({
+      state: 'failed', taskId: 'abcdef12', runId: 'run-1', errorCode: 'schedule_send_unknown',
+    });
+  });
+
   it('prefers an ordinary final receipt over protected settlement records', async () => {
     const dataDir = dir();
     const protectedResult = protectedDelivery(dataDir);
@@ -219,6 +230,50 @@ describe('scheduled send settlement', () => {
     });
   });
 
+  it.each(['rejected', 'publication', 'inflight'] as const)('prefers a completed protected final over an earlier %s ordinary outcome', async mode => {
+    const dataDir = dir();
+    if (mode === 'rejected') new ScheduleSendAttempt(dataDir, session, turnId).fail(new Error('earlier rejection'));
+    if (mode === 'publication') {
+      await new TurnSendLedger(dataDir).execute(key, 'final', 'uncertain ordinary final',
+        async () => { throw new Error('provider outcome lost'); }, { fenced: true }).catch(() => undefined);
+    }
+    const protectedResult = protectedDelivery(dataDir);
+    protectedResult.store.update(protectedResult.context, protectedResult.deliveryId,
+      { message: { messageId: 'om_protected_completed', kind: 'primary' } });
+    protectedResult.store.update(protectedResult.context, protectedResult.deliveryId, { status: 'delivered' });
+    expect(settleScheduledSend(dataDir, session, turnId,
+      mode === 'inflight' ? { daemonDelivering: true, expired: true } : {})).toEqual({
+      state: 'delivered', messageId: 'om_protected_completed',
+    });
+  });
+
+  it('does not turn an earlier definite rejection into success while a protected final is uncertain', () => {
+    const dataDir = dir();
+    new ScheduleSendAttempt(dataDir, session, turnId).fail(new Error('ordinary preflight rejected'));
+    const protectedResult = protectedDelivery(dataDir);
+    protectedResult.store.update(protectedResult.context, protectedResult.deliveryId, { status: 'unknown' });
+    expect(settleScheduledSend(dataDir, session, turnId)).toMatchObject({
+      state: 'failed', errorCode: 'schedule_send_unknown',
+    });
+  });
+
+  it('ignores a corrupt protected index belonging to an unrelated chat', () => {
+    const dataDir = dir();
+    mkdirSync(join(dataDir, 'protected-results-v1'), { mode: 0o700 });
+    writeFileSync(join(dataDir, 'protected-results-v1', `${'0'.repeat(64)}.json`), 'not json');
+    expect(settleScheduledSend(dataDir, session, turnId)).toEqual({ state: 'silent' });
+  });
+
+  it('settles unknown rather than abandoning accounting when the current chat protected index is unreadable', () => {
+    const dataDir = dir();
+    protectedDelivery(dataDir);
+    const indexDirectory = join(dataDir, 'protected-results-v1');
+    for (const name of readdirSync(indexDirectory)) writeFileSync(join(indexDirectory, name), 'not json');
+    expect(settleScheduledSend(dataDir, session, turnId)).toMatchObject({
+      state: 'failed', errorCode: 'schedule_send_unknown',
+    });
+  });
+
   it('does not let another turn protected unknown change ordinary silence', () => {
     const dataDir = dir();
     const otherTurn = 'schedule:abcdef12:aaaaaaaa-1234-1234-1234-123456789abc';
@@ -248,6 +303,35 @@ describe('scheduled send settlement', () => {
       .toEqual({ removed: 0, retained: 1 });
     expect(settleScheduledSend(dataDir, session, turnId)).toEqual({
       state: 'delivered', messageId: 'om_ordinary_final',
+    });
+  });
+
+  it('prunes an expired human ordinary final whose protected uncertainty cannot affect scheduled settlement', async () => {
+    const dataDir = dir();
+    const humanTurn = 'om_human_turn';
+    const protectedResult = protectedDelivery(dataDir, humanTurn);
+    protectedResult.store.update(protectedResult.context, protectedResult.deliveryId, { status: 'unknown' });
+    const ledger = new TurnSendLedger(dataDir);
+    await ledger.execute({ ...key, turnId: humanTurn }, 'final', 'ordinary human final', async () => 'om_human_final');
+    expect(await ledger.pruneCompleted(Date.now() + TURN_SEND_LEDGER_COMPLETED_RETENTION_MS + 1))
+      .toEqual({ removed: 1, retained: 0 });
+    expect(settleScheduledSend(dataDir, session, humanTurn)).toEqual({ state: 'ignored' });
+  });
+
+  it('prunes an ordinary final when a completed protected primary already settles delivered despite another uncertain arm', async () => {
+    const dataDir = dir();
+    const completed = protectedDelivery(dataDir);
+    completed.store.update(completed.context, completed.deliveryId,
+      { message: { messageId: 'om_protected_complete', kind: 'primary' } });
+    completed.store.update(completed.context, completed.deliveryId, { status: 'delivered' });
+    completed.store.begin(completed.context, 'delivery_schedule_uncertain', 'b'.repeat(64));
+    completed.store.update(completed.context, 'delivery_schedule_uncertain', { status: 'unknown' });
+    const ledger = new TurnSendLedger(dataDir);
+    await ledger.execute(key, 'final', 'ordinary final', async () => 'om_ordinary_final');
+    expect(await ledger.pruneCompleted(Date.now() + TURN_SEND_LEDGER_COMPLETED_RETENTION_MS + 1))
+      .toEqual({ removed: 1, retained: 0 });
+    expect(settleScheduledSend(dataDir, session, turnId)).toEqual({
+      state: 'delivered', messageId: 'om_protected_complete',
     });
   });
 });

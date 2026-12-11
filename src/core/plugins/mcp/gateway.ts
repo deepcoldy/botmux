@@ -406,6 +406,7 @@ export class PluginMcpGateway {
   private readonly trustedResultDelivery?: GatewayTrustedResultDeliveryHandler;
   private readonly trustedResultStatus?: GatewayTrustedResultStatusHandler;
   private readonly protectedCallLifetime?: ProtectedMcpCallLifetimeHandler;
+  private readonly observeScheduledHandoffUnknown?: (identity: GatewayTrustedTurnIdentity | undefined) => void;
   private readonly protectedResultDeliveryAvailable?: () => boolean;
   private readonly resultEgressPolicy: GatewayResultEgressPolicy;
   private readonly linkRefRegistration?: GatewayLinkRefRegistrationHandler;
@@ -441,6 +442,8 @@ export class PluginMcpGateway {
       trustedResultDelivery?: GatewayTrustedResultDeliveryHandler;
       trustedResultStatus?: GatewayTrustedResultStatusHandler;
       protectedCallLifetime?: ProtectedMcpCallLifetimeHandler;
+      /** Observe only a scheduled handoff that could not reach the worker. */
+      observeScheduledHandoffUnknown?: (identity: GatewayTrustedTurnIdentity | undefined) => void;
       protectedResultDeliveryAvailable?: () => boolean;
       resultEgressPolicy?: GatewayResultEgressPolicy;
       linkRefRegistration?: GatewayLinkRefRegistrationHandler;
@@ -457,6 +460,7 @@ export class PluginMcpGateway {
     this.trustedResultDelivery = opts.readOnly ? undefined : opts.trustedResultDelivery;
     this.trustedResultStatus = opts.readOnly ? undefined : opts.trustedResultStatus;
     this.protectedCallLifetime = opts.readOnly ? undefined : opts.protectedCallLifetime;
+    this.observeScheduledHandoffUnknown = opts.observeScheduledHandoffUnknown;
     this.protectedResultDeliveryAvailable = opts.protectedResultDeliveryAvailable;
     this.linkRefRegistration = opts.linkRefRegistration;
     this.requestProtectedSecretChannel = opts.requestProtectedSecretChannel;
@@ -1280,7 +1284,12 @@ export class PluginMcpGateway {
                   || !failureReceipt.messageIds?.length) throw protectedFailure();
                 if (operation) { operation.status = 'failed'; delete operation.current; }
               });
-            } catch {}
+            } catch {
+              // The result may never have reached the worker (for example,
+              // revocation before the first handoff). Preserve durable schedule
+              // accounting without weakening the failed authority fence.
+              try { this.observeScheduledHandoffUnknown?.(identity); } catch {}
+            }
           }
           if (operation) process.stderr.write(`[botmux-mcp] protected delivery status=${operation.status} turn=${identity?.turnId?.slice(0, 20) ?? '-'} attempt=${identity?.dispatchAttempt ?? '-'} phase=${hostDeliveryStarted ? 'handoff' : 'authority'}\n`);
           return protectedExecutionSubmission();

@@ -2004,6 +2004,8 @@ export interface WorkerPoolCallbacks {
   /** Host memory diagnostics go to the bot owner, independently of turn replies. */
   onMemoryAdmissionBlocked?: (ds: DaemonSession, decision: WorkerAdmissionDecision) => void;
   onTurnResult?: (result: Readonly<TurnResult>) => void | Promise<void>;
+  /** Rearm exact-run accounting when a protected final receipt arrives late. */
+  onProtectedResultDeliverySettled?: (ds: DaemonSession, turnId: string) => void;
   /** A Remote Runner's accepted turn needs the requesting actor's external
    * authorization. The daemon owns card delivery and the durable continuation. */
   onExternalAuthorizationRequested?: (ds: DaemonSession, turnId: string) => void | Promise<void>;
@@ -29254,7 +29256,11 @@ function setupWorkerHandlers(
   };
   /** Auxiliary worker UI is never an authorized output channel for a dedicated
    * VC receiver. Dashboard/audit state is still updated before these guards. */
-  const managedAuxUiSuppressed = (turnId?: string, dispatchAttempt?: number): boolean => {
+  const managedAuxUiSuppressed = (
+    turnId?: string,
+    dispatchAttempt?: number,
+    opts?: { allowExplicitScheduledFinal?: boolean },
+  ): boolean => {
     if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return true;
     if (isSilentMessageListenerSession(ds.session)) return true;
     // No-transport session (apiOnly bot or HTTP virtual chat): there is no real
@@ -29265,7 +29271,11 @@ function setupWorkerHandlers(
     // → updateMessage would still dial Feishu). Dashboard/web-terminal state is
     // still updated before these guards, so the terminal view is unaffected.
     if (!larkTransportEnabled({ chatId: ds.chatId, apiOnly: getBot(ds.larkAppId).config.apiOnly })) return true;
-    if (isSilentScheduledTurn(ds, turnId)) return true;
+    // An explicit protected final is the receipt-only equivalent of `botmux
+    // send`, not automatic terminal UI. Silent fixed-topic/chat runs may deliver
+    // it; an unmaterialized deferred topic must never degrade to a top-level post.
+    if (isSilentScheduledTurn(ds, turnId)
+      && (!opts?.allowExplicitScheduledFinal || ds.session.deferredScheduleRun)) return true;
     // Plan B: a VC meeting agent is an ordinary chat-scope session, so the live
     // STREAMING CARD is no longer gated here at all — it surfaces through the
     // normal post/patch path like any group session (that was the "看不到流式
@@ -36940,12 +36950,15 @@ function setupWorkerHandlers(
           error,
           });
         };
+        const deliverySuppressed = () => managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt, {
+          allowExplicitScheduledFinal: msg.readPolicy === 'receipt-only' && msg.responseKind === 'final',
+        });
         if (!ownsWorkerSession() || msg.sessionId !== ds.session.sessionId) {
           logger.warn(`[${t}] Rejected plugin result delivery from stale worker`);
           reject('stale_worker');
           break;
         }
-        if (managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) {
+        if (deliverySuppressed()) {
           reject('delivery_suppressed_for_turn');
           break;
         }
@@ -37003,7 +37016,7 @@ function setupWorkerHandlers(
             if (manifest.readPolicy !== 'receipt-only') throw new Error('protected_result_artifact_policy_mismatch');
             const assertAuthority = async () => {
               if (ds.session.protectedResults !== true || !ownsWorkerSession() || msg.sessionId !== ds.session.sessionId
-                || managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
+                || deliverySuppressed()
                 || currentGatewayCallerOpenId(ds, msg.turnId) !== msg.callerOpenId) {
                 throw new Error('protected_result_stale_authority');
               }
@@ -37043,6 +37056,12 @@ function setupWorkerHandlers(
               }),
             });
             const { messageIds } = delivery;
+            if (msg.responseKind === 'final' && parseScheduledTurnId(msg.turnId)) {
+              try { callbacks?.onProtectedResultDeliverySettled?.(ds, msg.turnId); }
+              catch (error) {
+                logger.warn(`[${t}] Could not rearm scheduled protected delivery reconciliation: ${String(error)}`);
+              }
+            }
             observeDelivery('delivered', messageIds, undefined, delivery.messages);
             reply({ type: 'plugin_result_delivery_result', requestId: msg.requestId, ok: true, messageIds });
             break;

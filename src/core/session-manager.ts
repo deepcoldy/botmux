@@ -6361,6 +6361,16 @@ export async function executeScheduledTask(
   }
 
   const key = sessionKey(anchor, larkAppId);
+  const freezeScheduledReplyTarget = (selected: DaemonSession): void => {
+    // Receipt-only host delivery requires an exact frozen target for EVERY
+    // scheduled turn, not only a shared-chat banner. Thread scope resolves the
+    // already-selected session anchor; an unshared chat-scope fire stays plain.
+    // Do not add senderOpenId here: gateway caller recovery must remain bound to
+    // the exact scheduledTurnCallers/managed-origin lifetime, not a durable
+    // reply-target fallback after that schedule authority has been retired.
+    beginReplyTargetTurn(selected, sharedTopicRootId, scheduledTurnId);
+    sessionStore.updateSession(selected.session);
+  };
   const settleFollowActiveSession = (): void => {
     if (!followActiveSessionPending) return;
     try {
@@ -6485,10 +6495,7 @@ export async function executeScheduledTask(
           else delete existing.session.deferredScheduleRun.runId;
           sessionStore.updateSession(existing.session);
         }
-        if (sharedTopicRootId) {
-          beginReplyTargetTurn(existing, sharedTopicRootId, scheduledTurnId);
-          sessionStore.updateSession(existing.session);
-        }
+        freezeScheduledReplyTarget(existing);
         const input = buildFollowUpCliInput(firePrompt, existing.session.sessionId, {
           isAdoptMode: false,
           cliId: existing.session.cliLaunchSnapshot?.cliId ?? existing.session.cliId ?? bot.config.cliId,
@@ -6638,10 +6645,7 @@ export async function executeScheduledTask(
       ...(modelOverride.model ? { spawnModelOverride: modelOverride.model } : {}),
     };
     noteTurnStarted(ds, scheduledTurnId);
-    if (sharedTopicRootId) {
-      beginReplyTargetTurn(ds, sharedTopicRootId, scheduledTurnId);
-      sessionStore.updateSession(ds.session);
-    }
+    freezeScheduledReplyTarget(ds);
     ensureSessionWhiteboard(ds);
     // Keep the candidate out of the live registry until authorization succeeds.
     // On rejection there is no worker or activation journal to recover: close

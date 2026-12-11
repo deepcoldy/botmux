@@ -29,7 +29,7 @@ import * as scheduler from '../src/core/scheduler.js';
 import * as scheduleStore from '../src/services/schedule-store.js';
 import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
 import * as runLogs from '../src/services/schedule-run-log-store.js';
-import { SCHEDULED_SEND_IN_FLIGHT_LIMIT_MS, ScheduleSendAttempt, recordScheduledSessionRun, settleScheduledSend } from '../src/core/scheduled-send.js';
+import { SCHEDULED_SEND_IN_FLIGHT_LIMIT_MS, ScheduleSendAttempt, recordScheduledProtectedHandoffUnknown, recordScheduledSessionRun, settleScheduledSend } from '../src/core/scheduled-send.js';
 import { beginFinalOutputDelivery } from '../src/core/final-output-delivery-drain.js';
 import { assertScheduledAuthorityCurrent, isManualScheduledTurn, parseScheduledTurnId } from '../src/core/scheduled-turn-provenance.js';
 import { authorizeDelegatedScheduleRun } from '../src/core/schedule-delegated-runtime.js';
@@ -39,6 +39,7 @@ import { SCHEDULE_FAILING_THRESHOLD } from '../src/services/schedule-until-done.
 import {
   __testOnly_reconcileScheduledDeliveriesAfterRestart as reconcileAfterRestart,
   __testOnly_scheduleDeferredScheduleSettlement as settleLater,
+  __testOnly_onProtectedResultDeliverySettled as protectedReceiptSettled,
 } from '../src/daemon.js';
 import { initWorkerPool, __testOnly_setupWorkerHandlers } from '../src/core/worker-pool.js';
 
@@ -634,6 +635,38 @@ describe('scheduled send settlement for in-flight sends, restarts and superseded
       runStats: { failed: 1, consecutiveFailures: SCHEDULE_FAILING_THRESHOLD } });
     expect(currentLog()).toEqual(firstLog);
     expect(new ProtectedResultStore(isolated.dataDir).status(context, deliveryId).status).toBe('unknown');
+  });
+
+  it('rearms exact-run accounting when a protected final completes after ACK-timeout unknown settlement', async () => {
+    const appId = enrollProtectedApp();
+    const s = { ...session(), larkAppId: appId };
+    const task = add({ schedule: 'every 6h', larkAppId: appId });
+    const run = await dispatched(s, task);
+    const ds = { ...daemonSession(s), larkAppId: appId };
+    recordScheduledProtectedHandoffUnknown(isolated.dataDir, {
+      sessionId: s.sessionId, larkAppId: appId,
+    }, run.turnId);
+    settleLater(ds, { turnId: run.turnId, source: 'terminal' });
+    await pumpUntil(() => expect(taskRow(task.id, appId)).toMatchObject({
+      lastStatus: 'error', lastDeliveryErrorCode: 'schedule_send_unknown', runStats: { failed: 1 },
+    }), 30_000, 500);
+    expect(logFor(run, appId)).toMatchObject({ outcome: 'error', errorCode: 'schedule_send_unknown' });
+
+    const context: ProtectedResultContext = { appId, pluginId: 'synthetic-plugin',
+      sessionId: s.sessionId, turnId: run.turnId, ownerUnionId: 'on_owner', chatId: CHAT };
+    const deliveryId = 'protected_late_after_ack_timeout';
+    const protectedStore = new ProtectedResultStore(isolated.dataDir);
+    protectedStore.begin(context, deliveryId, 'a'.repeat(64));
+    protectedStore.update(context, deliveryId, { message: { messageId: 'om_late_protected', kind: 'primary' } });
+    protectedStore.update(context, deliveryId, { status: 'delivered' });
+    protectedReceiptSettled(ds, run.turnId);
+    await pumpUntil(() => expect(taskRow(task.id, appId)).toMatchObject({
+      lastStatus: 'ok', runStats: { failed: 0 },
+    }), 30_000, 500);
+    expect(logFor(run, appId)).toMatchObject({ outcome: 'model_dispatched' });
+    expect(settleScheduledSend(isolated.dataDir, s, run.turnId)).toEqual({
+      state: 'delivered', messageId: 'om_late_protected',
+    });
   });
 
   it('does not rewrite an ordinary final as protected unknown after receipt retention and restart', async () => {
