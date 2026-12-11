@@ -107,13 +107,12 @@ export function createDashboardAutostartController(input: {
             '当前平台不支持开机自启',
           );
         }
-        // Disabling when already off is a safe no-op. Enabling must ALWAYS run
-        // the CLI even when inspect reports enabled: a partial install (e.g. a
-        // watchdog-only plist left by a failed disable) makes the OR-based
-        // inspect report enabled=true, and the CLI `enable` reconciles both the
-        // daemon and watchdog plists, rebuilding a missing primary item.
-        if (before.enabled === enabled && !enabled) return before;
-
+        // Always run the CLI for an explicit toggle. The file-based `inspect`
+        // cannot see an orphaned launchd registration (e.g. both plists removed
+        // but the watchdog still loaded), so an equality short-circuit would skip
+        // the idempotent cleanup; likewise Enable must reconcile a partial
+        // watchdog-only install. The CLI commands are idempotent and verify the
+        // result themselves.
         await run(enabled);
         const after = await inspect();
         if (after.enabled !== enabled) {

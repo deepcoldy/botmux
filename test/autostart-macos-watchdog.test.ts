@@ -295,7 +295,10 @@ describe('macOS autostart enable/disable/status', () => {
       .some((c) => c.args[1] === `gui/${UID}/${WATCHDOG_LABEL}`)).toBe(true);
   });
 
-  it('enable reloads both agents when they are already loaded', () => {
+  it('enable reconciles the watchdog but leaves the RunAtLoad daemon registration untouched', () => {
+    // The RunAtLoad=true daemon is write-only on enable (reloading it would
+    // run `botmux start` and can revive a stopped fleet); only the
+    // RunAtLoad=false watchdog is bootout+bootstrap verified.
     state.loaded.add(DAEMON_LABEL);
     state.loaded.add(WATCHDOG_LABEL);
     enableAutostart(opts());
@@ -307,9 +310,8 @@ describe('macOS autostart enable/disable/status', () => {
       (c) => c.cmd === 'launchctl' && c.args[0] === 'bootout' && c.args[1] === `gui/${UID}/${DAEMON_LABEL}`,
     );
     expect(bootoutWd).toBeGreaterThanOrEqual(0);
-    expect(bootoutDaemon).toBeGreaterThanOrEqual(0);
-    // Watchdog is installed/loaded after the daemon write, but each agent is
-    // bootout+bootstrap as a pair; both end loaded.
+    expect(bootoutDaemon).toBe(-1);
+    // The daemon registration is left as-is; the watchdog ends loaded.
     expect(state.loaded.has(WATCHDOG_LABEL)).toBe(true);
     expect(state.loaded.has(DAEMON_LABEL)).toBe(true);
     expect(logSpy.mock.calls.some((c: unknown[]) => String(c[0]).includes('崩溃守护'))).toBe(true);
@@ -448,14 +450,15 @@ describe('macOS autostart enable/disable/status', () => {
     expect(state.loaded.has(WATCHDOG_LABEL)).toBe(true);
   });
 
-  it('P2-1g: post-bootout unknown with a no-op legacy load must not claim reload success', () => {
-    // Exact combo: initial loaded; the print right after bootout
-    // is unknown; modern bootstrap fails; legacy `load -w` exits 0 but leaves
-    // the OLD registration (final print loaded). Strict post-bootout absent
-    // requirement must stop before bootstrap and warn, never log "路径已更新".
+  it('P2-1g: post-bootout unknown with a no-op legacy load must not claim watchdog reload success', () => {
+    // Exact combo for the RunAtLoad=false watchdog: initial loaded; the print
+    // right after bootout is unknown; modern bootstrap fails; legacy
+    // `load -w` exits 0 but leaves the OLD registration (final print loaded).
+    // Strict post-bootout absent requirement must stop and warn, never log
+    // "路径已更新".
     mkdirSync(agentsDir(), { recursive: true });
     writeFileSync(daemonPlist(), '<plist/>');
-    state.loaded.add(DAEMON_LABEL);
+    state.loaded.add(WATCHDOG_LABEL);
     state.staleReload = true;
 
     enableAutostart(opts());
@@ -520,23 +523,6 @@ describe('macOS autostart enable/disable/status', () => {
     expect(existsSync(daemonPlist())).toBe(false);
     // The un-removable watchdog path is retained and surfaced.
     expect(existsSync(watchdogPlist())).toBe(true);
-  });
-
-  it('P2-1: a failed bootout that leaves the old daemon loaded is not reported as reloaded', () => {
-    // The old reload path ignored bootout's result and trusted a legacy
-    // `load -w` exit 0 even though the old label stayed registered. The
-    // verified helper must detect the surviving registration and warn instead
-    // of printing "路径已更新".
-    mkdirSync(agentsDir(), { recursive: true });
-    writeFileSync(daemonPlist(), '<plist/>');
-    state.loaded.add(DAEMON_LABEL);
-    state.failBootout = true;
-
-    enableAutostart(opts());
-
-    const out = logSpy.mock.calls.map((c: unknown[]) => c.join(' ')).join('\n');
-    expect(out).not.toContain('路径已更新');
-    expect(warnSpy.mock.calls.some((c: unknown[]) => String(c[0]).includes('重新加载未确认'))).toBe(true);
   });
 
   it('does not reload the RunAtLoad daemon on Enable while a stop marker is present', () => {

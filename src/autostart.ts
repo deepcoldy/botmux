@@ -933,29 +933,13 @@ function enableMac(opts: AutostartOpts): void {
     }),
   }));
   console.log(`✅ 已写入 LaunchAgent: ${path}`);
-  // We deliberately do NOT bootstrap the daemon here — bootstrap on a
-  // RunAtLoad=true plist would immediately fire `botmux start`, which
-  // surprises users who just wanted to register autostart. launchd reads
-  // ~/Library/LaunchAgents/*.plist at the next login and starts the agent then.
-  const daemonState = launchctlPrintState(launchctlCall(['print', `gui/${userInfo().uid}/${LABEL}`]));
-  if (daemonState === 'loaded' && !watchdogStopRequested(opts.configDir)) {
-    // If a previous version was already loaded, reload it so the freshly
-    // written plist (with possibly updated paths) takes effect immediately.
-    // Skip while an intentional `botmux stop` marker is present: reloading the
-    // RunAtLoad=true daemon would run `botmux start`, clear the marker and
-    // revive the fleet (e.g. a repeated Dashboard Enable after stop).
-    if (reloadMacAgent(LABEL, path) === 'reloaded') {
-      console.log(`✅ 已重新加载到 launchd (路径已更新)`);
-    } else {
-      console.warn(`⚠️  daemon 启动项重新加载未确认，旧注册可能仍在运行，将在下次登录时生效: ${path}`);
-    }
-  } else if (daemonState === 'loaded') {
-    console.warn(`ℹ️  存在主动停止标记，跳过 daemon 启动项即时重载，下次 start/login 生效: ${path}`);
-  } else if (daemonState === 'absent') {
-    console.log(`   下次登录时自动启动。立即启动: botmux start`);
-  } else {
-    console.warn(`⚠️  无法确认 daemon 启动项的 launchd 状态；plist 已写入，将在下次登录时生效: ${path}`);
-  }
+  // The daemon plist is RunAtLoad=true. We intentionally do NOT bootout/
+  // bootstrap it here: reloading would immediately run `botmux start` (which
+  // clears the stop marker and can revive a fleet an intentional `stop` is
+  // shutting down, including a stop arriving mid-reload). The plist is the
+  // login-time configuration and is picked up at the next login or by the next
+  // explicit `botmux start`/`restart`, which already uses the current paths.
+  console.log(`   下次登录或运行 botmux start 时生效`);
   enableMacWatchdog(opts);
 }
 

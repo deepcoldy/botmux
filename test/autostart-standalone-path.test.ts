@@ -317,6 +317,21 @@ describe('Dashboard autostart toggle — the same __dirname bug, second call sit
     expect(run).toHaveBeenCalledTimes(1);
   });
 
+  it('runs `disable` even when inspect reports disabled (cleans an orphaned launchd registration)', async () => {
+    // File-based inspect can be false while launchd still has the agent loaded
+    // (both plists removed, registration orphaned). Explicit Disable must still
+    // run the idempotent CLI cleanup instead of short-circuiting.
+    const run = vi.fn(async () => {});
+    const controller = createDashboardAutostartController({
+      opts: opts({ execPath: '/opt/botmux/bin/botmux' }),
+      inspect: async () => ({ supported: true, enabled: false }),
+      run,
+    });
+
+    await controller.setEnabled(false);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
   it('Node: still invokes `node <pkgRoot>/dist/cli.js autostart enable`', async () => {
     // The path that already worked must keep working — the fix must not "succeed"
     // by breaking it.
