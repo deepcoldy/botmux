@@ -695,6 +695,7 @@ describe('requireBoundBot guard (unbound daemon)', () => {
     ['PUT', '/api/chat-group-grant'], ['PUT', '/api/group-idle-close/:chatId'], ['PUT', '/api/group-serial-input/:chatId'],
     ['PUT', '/api/group-default-models/:chatId'], ['PUT', '/api/groups/:chatId/name'], ['PUT', '/api/groups/:chatId/feed-groups'],
     ['POST', '/api/groups/:chatId/messages'], ['GET', '/api/groups/:chatId/messages/:messageId'],
+    ['POST', '/api/groups/:chatId/dismiss'],
     ['POST', '/api/groups/:chatId/top-notice'], ['POST', '/api/groups/:chatId/share-link'],
     ['POST', '/api/message-listeners/:chatId/preview'], ['POST', '/api/message-listeners/:chatId/run-preview'],
     ['GET', '/api/message-listeners/:chatId/run-preview/:runId'], ['PUT', '/api/bot-quota-fallback'],

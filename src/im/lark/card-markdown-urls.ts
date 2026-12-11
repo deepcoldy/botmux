@@ -8,16 +8,22 @@ import type Token from 'markdown-it/lib/token.mjs';
  * turning into italics):
  *
  *   1. Explicit Markdown links `[title](url)` whose HTTP(S) destination
- *      contains Markdown-special or link-breaking characters (`_`, `*`, `~`,
- *      `[`, `]`, `(`, `)`, `{`, `}`, `\`, `|`, `^`, `<`, `>`, `"`, `` ` ``,
+ *      contains Markdown-special or link-breaking characters (`*`, `[`, `]`,
+ *      `(`, `)`, `{`, `}`, `\`, `|`, `^`, `<`, `>`, `"`, `` ` ``,
  *      whitespace): percent-encode only the non-authority part of `url` and
- *      leave `title` verbatim (never inserting backslashes).
+ *      leave `title` verbatim (never inserting backslashes). RFC 3986
+ *      unreserved characters `_` and `~` stay raw: percent-encoding them as
+ *      `%5F`/`%7E` breaks code-hosting and SPA sites that do not reverse the
+ *      encoding (#4989), and emphasis/strikethrough parsing never applies
+ *      inside a parsed link destination.
  *   2. Bare HTTP(S) URLs containing Markdown-special or autolink-breaking
- *      characters: rewrite into `[shortLabel](encodedUrl)` where `shortLabel`
- *      is a readable, syntax-safe title derived from host + last path segment
- *      (e.g. `example.com/…/metrics`) with zero backslashes, and `encodedUrl`
- *      percent-encodes the non-authority part so opening the link reaches the
- *      exact original URL.
+ *      characters (including `_`/`~`, which can make Feishu render a bare
+ *      URL segment as italics/strikethrough): rewrite into
+ *      `[shortLabel](url)` where `shortLabel` is a readable, syntax-safe title
+ *      derived from host + last path segment (e.g. `example.com/…/metrics`)
+ *      with zero backslashes, and the destination keeps `_`/`~` raw while
+ *      percent-encoding the remaining special characters so opening the link
+ *      reaches the exact original URL.
  *   3. Fenced/indented code blocks, inline code spans (including multi-line),
  *      Markdown images, reference links/definitions, angle-bracket autolinks,
  *      HTML/Lark tags, and plain URLs without special characters stay
@@ -27,13 +33,23 @@ import type Token from 'markdown-it/lib/token.mjs';
 const md = new MarkdownIt({ html: false, linkify: false });
 
 /** Characters in a bare URL that can trigger Markdown parsing or prematurely
- *  terminate Feishu's autolinker. */
+ *  terminate Feishu's autolinker. `_`/`~` stay in this trigger set even though
+ *  they are left raw in the destination: a bare autolink can still let Feishu
+ *  render `_..._` / `~...~` as emphasis, so such URLs are wrapped into a safe
+ *  `[shortLabel](url)` (see DEST_ENCODE_RE for why the href keeps them raw). */
 const BARE_URL_SPECIAL_RE = /[_*~[\](){}|\\^]/;
 
 /** Characters percent-encoded in the path/query/fragment of a Markdown link
  *  destination (never applied to `scheme://authority`, so IPv6 hosts stay
- *  intact and existing `%XX` sequences are never double-encoded). */
-const DEST_ENCODE_RE = /[_*~()[\]{}\\|^\s<>"`]/g;
+ *  intact and existing `%XX` sequences are never double-encoded).
+ *
+ *  `_` and `~` are deliberately NOT encoded: RFC 3986 §2.3 lists them as
+ *  unreserved, and code-hosting / SPA route sites do not decode `%5F`/`%7E`
+ *  back to `_`/`~`, so encoding them makes links 404 (#4989). Inside a parsed
+ *  link destination CommonMark/markdown-it never runs emphasis or
+ *  strikethrough, so raw `_`/`~` cannot mangle the link; bare URLs carrying
+ *  them are still rewritten via BARE_URL_SPECIAL_RE. */
+const DEST_ENCODE_RE = /[*()[\]{}\\|^\s<>"`]/g;
 
 /** Markdown-link-breaking characters encoded inside the authority component.
  *  The square brackets that delimit an IPv6 literal host (`http://[::1]:8080`)
@@ -41,8 +57,9 @@ const DEST_ENCODE_RE = /[_*~()[\]{}\\|^\s<>"`]/g;
  *  because a bare-URL candidate can absorb an unmatched `(`/`{` sitting in the
  *  authority region (e.g. a clipped token `https://host(`); leaving it raw
  *  makes the generated `[label](href)` swallow the link's own closing paren on
- *  the next parse and breaks idempotency. */
-const AUTHORITY_ENCODE_RE = /[\s_*~(){}|\\^<>"`]/g;
+ *  the next parse and breaks idempotency. `_`/`~` stay raw as RFC 3986
+ *  unreserved characters (#4989). */
+const AUTHORITY_ENCODE_RE = /[\s*(){}|\\^<>"`]/g;
 
 function percentEncodeChar(ch: string): string {
   const code = ch.charCodeAt(0);
@@ -643,10 +660,12 @@ function trimTrailingWrapperAndPunctuation(text: string, start: number, rawUrl: 
 
 /**
  * Protect HTTP(S) URLs in Feishu Card 2.0 Markdown:
- * - Percent-encodes Markdown-special characters in explicit `[title](url)`
- *   destinations while preserving `title` untouched.
+ * - Percent-encodes Markdown-breaking characters in explicit `[title](url)`
+ *   destinations while preserving `title` untouched; RFC 3986 unreserved
+ *   `_`/`~` remain raw so code-hosting links keep working (#4989).
  * - Rewrites bare URLs containing Markdown-special characters into
- *   `[shortLabel](encodedUrl)` with a clean, backslash-free display title.
+ *   `[shortLabel](url)` with a clean, backslash-free display title; the href
+ *   likewise keeps `_`/`~` raw and encodes only the link-breaking chars.
  * - Leaves code blocks, inline code, images, tags, reference links/defs, and
  *   plain URLs byte-for-byte untouched.
  */

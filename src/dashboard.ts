@@ -1,4 +1,5 @@
 import { parseByteRange } from './core/decision-board/files.js';
+import { resolveBotLoopBreaker } from './core/bot-loop-breaker-config.js';
 import { WecomDashboard } from './dashboard/wecom/index.js';
 import { DingtalkDashboard } from './dashboard/dingtalk/index.js';
 import { DingtalkDashboardError } from './dashboard/dingtalk/config.js';
@@ -1681,6 +1682,9 @@ interface ResolvedDashboardSettings {
    *  only an explicit stored false shows the switch off. Per-bot tri-state
    *  `botToBotSerialInput` overrides it. */
   botToBotSerialInput: boolean;
+  /** Machine-wide bot↔bot loop breaker effective config (sender-isolated cap).
+   *  Default ON, limit 100/30min; per-bot overrides are resolved in the dispatcher. */
+  botLoopBreaker: { enabled: boolean; limit: number };
   /** Machine-wide directory for new botmux-created worktrees; '' = next to the repo. */
   worktreeRoot: string;
   /** Machine-wide backing root for session scratch; '' = ~/.cache default. */
@@ -2466,6 +2470,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
     // Default ON — only an explicit stored false disables (matches the resolver
     // core/bot-to-bot-serial-input.ts and the settings-write storage convention).
     botToBotSerialInput: global.botToBotSerialInput !== false,
+    botLoopBreaker: resolveBotLoopBreaker({ global: global.botLoopBreaker }),
     worktreeRoot: global.worktreeRoot ?? '',
     sessionTmpRoot: global.sessionTmpRoot ?? '',
     sessionTmpIdleMaxDays: global.sessionTmpIdleMaxDays ?? 0,
