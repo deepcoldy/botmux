@@ -48,7 +48,9 @@ import { BoundedMap } from '../../utils/bounded-map.js';
 import { serializeByAnchor } from '../../utils/anchor-serializer.js';
 import { expandHomePath } from '../../utils/working-dir.js';
 import { parseSlashCommandInvocation, resolvePassthroughCommands } from '../../core/command-handler.js';
-import { commandSpec, isBuiltinMentionlessInvocation, DAEMON_COMMANDS } from '../../core/command-schema.js';
+import { classifySlash } from '../../core/command-router.js';
+import { commandSpec, isBuiltinMentionlessInvocation, isBuiltinSlashCommandName, DAEMON_COMMANDS } from '../../core/command-schema.js';
+import { pluginCommandGateway } from '../../core/plugins/commands/runtime.js';
 import { isTopicHeader, parseTopicHeader } from '../../core/topic-header.js';
 import { commandTriggerArgs, matchCommandTrigger, type CommandTriggerMatch } from '../../services/command-trigger.js';
 import { shouldAutoStartOnNewTopic } from '../../core/auto-start.js';
@@ -4950,6 +4952,27 @@ export async function recoverIngressGapOnce(input: {
   const signal = input.signal ?? new AbortController().signal;
   const pacer = input.pacer ?? newPrimaryRecoveryPacer();
   const doneChats = input.doneChats ?? new Set<string>();
+  const cliId = getBot(larkAppId).config.cliId;
+  const passthrough = resolvePassthroughCommands(larkAppId, cliId, true);
+  const coldStartPassthrough: ReadonlySet<string> = new Set();
+  const pluginCommands = pluginCommandGateway.table(larkAppId);
+  const isExecutedSlashCommand = (text: string): boolean => {
+    // /t、/summary、/grant 等在 classifySlash 之前就被入口消费，也绝不能历史补跑。
+    // 对多行内置命令同样保守跳过；路径和未知斜杠不在这张 schema 表里。
+    const token = text.trim().split(/\s+/, 1)[0];
+    if (token && isBuiltinSlashCommandName(token)) return true;
+    return classifySlash({
+      cliId,
+      text,
+      context: 'new-topic',
+      phase: 'none',
+      passthrough,
+      coldStartPassthrough,
+      senderIsBot: false,
+      acceptSlashFromBots: true,
+      pluginCommands,
+    }).kind !== 'forward';
+  };
   let p2pCoverage: IngressGapScanAudit['p2pCoverage'] = 'known-sessions';
   let p2pChatIds: string[] = [];
   try {
@@ -5018,12 +5041,19 @@ export async function recoverIngressGapOnce(input: {
     onChatRecovered: async chatId => {
       const events = buffers.get(chatId) ?? [];
       buffers.delete(chatId);
+      // 500 条上限只保留最新片段时，这个群没有任何完整判定依据：不派发片段，也绝不
+      // 记 done；否则下一轮 skipChat 会绕过 truncatedChats，把未扫描的最老缺口洗成成功。
+      if (truncatedChats.includes(chatId)) {
+        doneChats.delete(chatId);
+        return;
+      }
       const classified = classifyIngressGapMessages({
         larkAppId,
         botOpenId: getBot(larkAppId).botOpenId!,
         window,
         events,
         isDeduped,
+        isExecutedSlashCommand,
         dedupRetainedSince: claimTimes(larkAppId).retainedSince,
       });
       // 历史接口的发送者没有 union_id，长连接事件有；按 union 授权的真人缺了它会被准入误拒。
@@ -5171,6 +5201,14 @@ function startIngressGapTracker(input: {
           pacer,
         });
         if (run !== controller) return;
+        // 截断群已在 recoverIngressGapOnce 中保持未 done；这里失败关闭并保留断点，
+        // 每轮告警给出群 ID，不能把“只看了最新 500 条”记成完整补收。
+        if (audit.truncatedChats.length > 0) {
+          throw new Error(
+            `history scan limit reached in ${audit.truncatedChats.length} chat(s): `
+            + `${audit.truncatedChats.join(', ')}; oldest messages remain unscanned`,
+          );
+        }
         // 私聊清单读不到时这一遍不算补齐：保留断点重试，已补完的群不重扫。
         if (audit.p2pCoverage === 'unavailable') throw new Error('known p2p chats unavailable');
         outageFrom = undefined;

@@ -40,7 +40,15 @@ vi.mock('../src/im/lark/client.js', async (importOriginal) => {
       if (gate) await gate;
       const failure = net.historyFailure.get(chatId);
       if (failure) throw failure;
-      return [...(net.history.get(chatId) ?? [])];
+      const chronological = [...(net.history.get(chatId) ?? [])];
+      if (!options.stopAfter) return chronological;
+      // 与真实 helper 一致：最新向最旧扫描，stopAfter 命中的那条也包含在结果里。
+      const scanned: any[] = [];
+      for (const message of chronological.reverse()) {
+        scanned.push(message);
+        if (options.stopAfter(message, scanned.length)) return scanned.reverse();
+      }
+      return scanned.reverse();
     },
     getMessageDetail: async (_app: string, messageId: string) => {
       throw new Error(`unexpected message detail lookup ${messageId}`);
@@ -821,6 +829,33 @@ describe('断线、重试、关闭与在途补收交叠', () => {
     expect(checkpoint(bot).lastScan?.handedToEntry).toBe(0);
   });
 
+  it('单群超过扫描上限：不派发不完整片段、不记已补完，重试后仍保留断点', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_scan_limit';
+    net.chats.set(bot.appId, [{ chatId }]);
+    await online(bot);
+    disconnect(bot, T0 + 30_000);
+    net.history.set(chatId, Array.from({ length: 505 }, (_, index) => row({
+      id: `om_gap_limit_${index}`,
+      chatId,
+      at: T0 + HOUR + index * 1_000,
+      text: index < 5 ? '最老缺口里的问题' : index === 504 ? '最新问题' : '闲聊',
+      mentions: index < 5 || index === 504 ? [bot.openId] : [],
+    })));
+
+    await reconnect(bot, T0 + 7 * HOUR);
+    expect(turnIds(bot)).toEqual([]);
+    expect(checkpoint(bot).outageFrom).toBe(T0 + 30_000);
+    expect(net.historyCalls.filter(call => call.chatId === chatId)).toHaveLength(1);
+
+    // 截断群不能进入 doneChats，否则第二遍会把它跳过后误清断点。
+    await vi.advanceTimersByTimeAsync(61_000);
+    await drain();
+    expect(turnIds(bot)).toEqual([]);
+    expect(checkpoint(bot).outageFrom).toBe(T0 + 30_000);
+    expect(net.historyCalls.filter(call => call.chatId === chatId)).toHaveLength(2);
+  });
+
   it('60 秒重试到点前断开再重连：不会并发跑两遍，消息只处理一次', async () => {
     const bot = newBot();
     const chatId = 'oc_gap_retry_overlap';
@@ -1087,6 +1122,24 @@ describe('补收消息的判定口径', () => {
     ]);
     await reconnect(bot, T0 + 7 * HOUR);
     expect(turnIds(bot)).toEqual(['om_gap_cmd_path']);
+  });
+
+  it('句首路径和未知斜杠正文交给原入口，daemon 与 CLI 透传命令仍不补跑', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_slash_body';
+    net.chats.set(bot.appId, [{ chatId }]);
+    await online(bot);
+    disconnect(bot, T0 + 30_000);
+    net.history.set(chatId, [
+      row({ id: 'om_gap_tmp', chatId, at: T0 + HOUR, mentions: [bot.openId], text: '/tmp/x 这个目录为什么满了' }),
+      row({ id: 'om_gap_data', chatId, at: T0 + HOUR + 1, mentions: [bot.openId], text: '/data00/worktrees/a 看下这个 worktree' }),
+      row({ id: 'om_gap_env', chatId, at: T0 + HOUR + 2, mentions: [bot.openId], text: '/usr/bin/env bun run build 这句有错吗' }),
+      row({ id: 'om_gap_unknown', chatId, at: T0 + HOUR + 3, mentions: [bot.openId], text: '/not_a_botmux_command 只是讨论这行文本' }),
+      row({ id: 'om_gap_daemon', chatId, at: T0 + HOUR + 4, mentions: [bot.openId], text: '/close' }),
+      row({ id: 'om_gap_passthrough', chatId, at: T0 + HOUR + 5, mentions: [bot.openId], text: '/compact' }),
+    ]);
+    await reconnect(bot, T0 + 7 * HOUR);
+    expect(turnIds(bot)).toEqual(['om_gap_tmp', 'om_gap_data', 'om_gap_env', 'om_gap_unknown']);
   });
 });
 

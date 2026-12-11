@@ -175,8 +175,11 @@ function sentByThisBot(event: any, larkAppId: string, botOpenId: string): boolea
   return sentByBot(event) && (id.app_id === larkAppId || id.open_id === botOpenId);
 }
 
-/** 去掉开头的 @ 后以 `/` 开头：斜杠命令、话题指令头一律不补跑。 */
-function isControlCommand(message: any): boolean {
+/**
+ * 去掉开头的 @ 后，只跳过入口确实会当作控制指令消费的文本。全角斜杠不是路由器命令，
+ * 但保留作者的保守口径；普通绝对路径和未知斜杠正文必须交回原入口。
+ */
+function isControlCommand(message: any, isExecutedSlashCommand: (text: string) => boolean): boolean {
   let text = extractListenerMessageText(message).trimStart();
   const tags = (Array.isArray(message?.mentions) ? message.mentions : [])
     .flatMap((mention: any) => [mention?.key, typeof mention?.name === 'string' ? `@${mention.name}` : undefined])
@@ -187,7 +190,8 @@ function isControlCommand(message: any): boolean {
     if (!tag) break;
     text = text.slice(tag.length).trimStart();
   }
-  return text.startsWith('/') || text.startsWith('／');
+  if (text.startsWith('／')) return true;
+  return text.startsWith('/') && isExecutedSlashCommand(text);
 }
 
 /**
@@ -202,6 +206,8 @@ export function classifyIngressGapMessages(input: {
   window: IngressGapWindow;
   events: readonly any[];
   isDeduped: (messageId: string) => boolean;
+  /** 与原入口共用路由分类；只有会执行 daemon/topic/CLI/plugin 指令的文本才返回 true。 */
+  isExecutedSlashCommand: (text: string) => boolean;
   /** 去重库从这个时刻起收到的消息一定还有记录。 */
   dedupRetainedSince: number;
 }): IngressGapVerdict[] {
@@ -227,7 +233,7 @@ export function classifyIngressGapMessages(input: {
     if (message.chat_type !== 'p2p' && !messageMentionsBot(message, input.larkAppId, input.botOpenId)) {
       return verdict('not-mentioned');
     }
-    if (isControlCommand(message)) return verdict('control-command');
+    if (isControlCommand(message, input.isExecutedSlashCommand)) return verdict('control-command');
     const reply = repliedBy.get(messageId);
     if (reply) return { ...verdict('already-replied'), repliedBy: reply };
     if (input.isDeduped(messageId)) return verdict('deduped');
