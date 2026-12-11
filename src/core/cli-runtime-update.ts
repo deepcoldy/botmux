@@ -22,6 +22,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   renameSync,
   statSync,
@@ -31,7 +32,7 @@ import {
 import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { isCanonicalStableVersion, parseVersion } from './update-check.js';
 import {
-  cliUpdateIsNewer, fetchNativeCliLatest, updateCliId, validCliUpdateVersion,
+  cliUpdateIsNewer, cursorSameReleaseDay, fetchNativeCliLatest, updateCliId, validCliUpdateVersion,
   vendorSelfUpdateCommand, VENDOR_CLI_NAMES, type CliUpdateId,
 } from './cli-runtime-vendors.js';
 import { localeForBot, t, type Locale } from '../i18n/index.js';
@@ -1058,7 +1059,12 @@ export async function runCliRuntimeUpdateAudit(deps: CliRuntimeUpdateAuditDeps):
     store.entries[key] = next;
     deps.writeStore(store);
 
-    const needsActionNotice = !!noticeKey && noticeKey !== next.lastNotifiedUpgradeKey;
+    // Re-notify when the notice key is new, OR when the same key previously had
+    // no card binding (e.g. one audit tick could not build an install plan and
+    // dropped upgradeCard while retaining the watermark). Otherwise the owner
+    // would keep an expired card and never receive a fresh actionable one.
+    const needsActionNotice = !!noticeKey
+      && (noticeKey !== next.lastNotifiedUpgradeKey || !next.upgradeCard);
     if (!next.updateAvailable || !next.latest || !deps.notify
       || (next.lastNotifiedVersion === next.latest && !needsActionNotice)) continue;
     try {
@@ -1238,85 +1244,155 @@ function installerLockPath(dataDir: string): string {
   return join(dataDir, 'cli-runtime-installer.lock');
 }
 
-function upgradeJobPath(dataDir: string): string {
-  return join(dataDir, 'cli-runtime-upgrade-job.json');
+const UPGRADE_JOB_NONCE_PATTERN = /^[a-f0-9]{48}$/;
+
+function upgradeJobsDir(dataDir: string): string {
+  return join(dataDir, 'cli-runtime-upgrade-jobs');
 }
 
-function writeUpgradeJob(dataDir: string, entry: CliRuntimeUpdateEntry, binPath: string): void {
-  const path = upgradeJobPath(dataDir);
+/** Each card/nonce owns its own recovery journal so two CLIs' installs can be
+ * in flight without one overwriting the other's un-delivered terminal result. */
+export function cliRuntimeUpgradeJobPathIn(dataDir: string, nonce: string): string {
+  if (!UPGRADE_JOB_NONCE_PATTERN.test(nonce)) throw new Error('invalid CLI upgrade job nonce');
+  return join(upgradeJobsDir(dataDir), `${nonce}.json`);
+}
+
+function writeUpgradeJob(dataDir: string, nonce: string, entry: CliRuntimeUpdateEntry, binPath: string): void {
+  const dir = upgradeJobsDir(dataDir);
+  mkdirSync(dir, { recursive: true });
+  const path = cliRuntimeUpgradeJobPathIn(dataDir, nonce);
   const tmp = `${path}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify({ entry, binPath }), { mode: 0o600 });
   renameSync(tmp, path);
 }
 
-function clearUpgradeJob(dataDir: string): void {
-  try { unlinkSync(upgradeJobPath(dataDir)); } catch (error) {
+function clearUpgradeJob(dataDir: string, nonce: string): void {
+  try { unlinkSync(cliRuntimeUpgradeJobPathIn(dataDir, nonce)); } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
+}
+
+function listUpgradeJobFiles(dataDir: string): string[] {
+  const dir = upgradeJobsDir(dataDir);
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter((name) => UPGRADE_JOB_NONCE_PATTERN.test(name.slice(0, -5)) && name.endsWith('.json'))
+    .map((name) => join(dir, name));
 }
 
 function reachedCliVersion(id: CliUpdateId, installed: string | null, expected: string): installed is string {
   return !!installed && (installed === expected || cliUpdateIsNewer(id, installed, expected));
 }
 
-/** Repaint a card left running by a daemon restart. Both the daemon-side
- * job lock and the lock inherited by the actual installer must be idle.
- * Returns the terminal state it painted, or null when no job was actionable
- * (absent/invalid job, lock busy, or the card patch failed). */
+type InstallVerdict = 'done' | 'same-day' | 'behind';
+
+/** Classify a post-install/reconcile launcher version against the advertised
+ * target. Cursor same-release-day different-hash builds are unorderable and are
+ * not failures: the official updater succeeded, but the card's exact target is
+ * stale and a forced re-probe refreshes the advertised release. */
+function classifyInstalledVersion(id: CliUpdateId, installed: string | null, expected: string): InstallVerdict {
+  if (reachedCliVersion(id, installed, expected)) return 'done';
+  if (cursorSameReleaseDay(installed, expected)) return 'same-day';
+  return 'behind';
+}
+
+export interface CliUpgradeReconcileOutcome {
+  status: 'done' | 'failed' | 'stale';
+  nonce: string;
+  messageId: string;
+  entry: CliRuntimeUpdateEntry;
+}
+
+/** Repaint cards left in a terminal-but-unpatched state (daemon restart or a
+ * failed result-card patch). Both the daemon-side job lock and the lock
+ * inherited by the actual installer must be idle.
+ *
+ * With `scopeNonce` only that card's journal is reconciled (used by a click so
+ * another CLI's job cannot be mistaken for this click's result); otherwise all
+ * journals are reconciled (15s timer / hourly tick). Returns one outcome per
+ * job whose terminal card was repainted and whose journal was cleared. */
 export async function reconcileCliRuntimeUpgrade(
   wiring: CliRuntimeUpdateMonitorWiring,
   locale: Locale,
   readVersion = readCliInstallVersion,
-): Promise<'done' | 'failed' | null> {
-  const { cardUpgrade, dataDir, primaryLarkAppId } = wiring;
-  if (!cardUpgrade || !existsSync(upgradeJobPath(dataDir))) return null;
+  scopeNonce?: string,
+): Promise<CliUpgradeReconcileOutcome[]> {
+  const { cardUpgrade, dataDir } = wiring;
+  if (!cardUpgrade) return [];
+  const files = scopeNonce
+    ? [cliRuntimeUpgradeJobPathIn(dataDir, scopeNonce)]
+    : listUpgradeJobFiles(dataDir);
+  const pending = files.filter((file) => existsSync(file));
+  if (!pending.length) return [];
+  const outcomes: CliUpgradeReconcileOutcome[] = [];
   try {
-    return await withFileLock(globalInstallUpdateLockTargetIn(dataDir), async () => {
-      if (!existsSync(upgradeJobPath(dataDir))) return null;
-      let raw: { entry?: unknown; binPath?: unknown };
-      try {
-        raw = JSON.parse(readFileSync(upgradeJobPath(dataDir), 'utf8'));
-        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid CLI upgrade job');
-      } catch {
-        clearUpgradeJob(dataDir);
-        return null;
-      }
-      const entry = validEntry(raw.entry)?.entry;
-      const binding = entry?.upgradeCard;
-      if (!entry?.latest || !binding || binding.appId !== primaryLarkAppId
-        || binding.ownerOpenId !== wiring.ownerOpenId() || !cardUpgrade.isAdmin(binding.ownerOpenId)
-        || typeof raw.binPath !== 'string' || !isAbsolute(raw.binPath)) {
-        clearUpgradeJob(dataDir);
-        return null;
-      }
-      const { binPath } = raw;
-      const { latest } = entry;
-      const flockResult = await withExclusiveFileLockAsync(installerLockPath(dataDir), 100, async () => {
-        const installed = await readVersion(binPath);
-        const done = reachedCliVersion(entry.cliId, installed, latest);
-        const opts = {
-          status: done ? 'done' as const : 'failed' as const,
-          installedVersion: installed ?? undefined,
-          locale, dashboardUrl: wiring.dashboardUrl?.(),
-        };
+    await withFileLock(globalInstallUpdateLockTargetIn(dataDir), async () => {
+      for (const file of pending) {
+        if (!existsSync(file)) continue;
         try {
-          await cardUpgrade.updateCard(binding.messageId, buildCliRuntimeUpdateCard(entry, { ...opts, nonce: binding.nonce }));
-        } catch (error) {
-          if (!cardUpgrade.isCardGone?.(error)) throw error;
-          await wiring.sendCard(binding.ownerOpenId, buildCliRuntimeUpdateCard(entry, opts));
+          const outcome = await reconcileOneUpgradeJob(wiring, locale, readVersion, file);
+          if (outcome) outcomes.push(outcome);
+        } catch {
+          // One corrupt/busy job must not block the others. The 15s timer
+          // retries retained journals; an invalid job is removed inside.
         }
-        clearUpgradeJob(dataDir);
-        return done ? 'done' as const : 'failed' as const;
-      });
-      // The installer flock was busy: another installer is still writing, so
-      // nothing was repainted and the job must remain for a later pass.
-      return flockResult.acquired ? flockResult.value : null;
+      }
     }, { maxWaitMs: 0 });
   } catch {
-    // Lock busy (another daemon/installer owns it) or the terminal card patch
-    // failed. The 15s timer / the next retry re-evaluates the retained job.
+    // Lock busy (an active installer owns it): nothing was repainted; the
+    // journals remain for the next pass.
+  }
+  return outcomes;
+}
+
+async function reconcileOneUpgradeJob(
+  wiring: CliRuntimeUpdateMonitorWiring,
+  locale: Locale,
+  readVersion: typeof readCliInstallVersion,
+  file: string,
+): Promise<CliUpgradeReconcileOutcome | null> {
+  const { cardUpgrade, dataDir, primaryLarkAppId } = wiring;
+  if (!cardUpgrade) return null;
+  let raw: { entry?: unknown; binPath?: unknown };
+  try {
+    raw = JSON.parse(readFileSync(file, 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid CLI upgrade job');
+  } catch {
+    try { unlinkSync(file); } catch { /* best effort */ }
     return null;
   }
+  const entry = validEntry(raw.entry)?.entry;
+  const binding = entry?.upgradeCard;
+  if (!entry?.latest || !binding || binding.appId !== primaryLarkAppId
+    || binding.ownerOpenId !== wiring.ownerOpenId() || !cardUpgrade.isAdmin(binding.ownerOpenId)
+    || typeof raw.binPath !== 'string' || !isAbsolute(raw.binPath)) {
+    try { unlinkSync(file); } catch { /* best effort */ }
+    return null;
+  }
+  const nonce = binding.nonce;
+  const { binPath } = raw;
+  const { latest } = entry;
+  const flockResult = await withExclusiveFileLockAsync(installerLockPath(dataDir), 100, async () => {
+    const installed = await readVersion(binPath);
+    const verdict = classifyInstalledVersion(entry.cliId, installed, latest);
+    const status: CliUpgradeReconcileOutcome['status'] = verdict === 'done' ? 'done' : verdict === 'same-day' ? 'stale' : 'failed';
+    const opts = {
+      status,
+      installedVersion: installed ?? undefined,
+      locale, dashboardUrl: wiring.dashboardUrl?.(),
+    };
+    try {
+      await cardUpgrade.updateCard(binding.messageId, buildCliRuntimeUpdateCard(entry, { ...opts, nonce: binding.nonce }));
+    } catch (error) {
+      if (!cardUpgrade.isCardGone?.(error)) throw error;
+      await wiring.sendCard(binding.ownerOpenId, buildCliRuntimeUpdateCard(entry, opts));
+    }
+    clearUpgradeJob(dataDir, nonce);
+    return { status, nonce, messageId: binding.messageId, entry };
+  });
+  // The installer flock was busy: another installer is still writing, so
+  // nothing was repainted and the journal must remain for a later pass.
+  return flockResult.acquired ? flockResult.value : null;
 }
 
 export function createCliRuntimeUpgradeHandler(
@@ -1379,39 +1455,60 @@ export function createCliRuntimeUpgradeHandler(
           return !!liveEntry && matchesCard(liveEntry)
             && operatorOpenId === wiring.ownerOpenId() && cardUpgrade.isAdmin(operatorOpenId);
         };
-        // A previous attempt may already have finished the install but lost
-        // its result-card patch. Reconcile repaints that terminal state and
-        // clears the journal; a green card there is final and must not be
-        // overwritten by the drift check below.
-        const reconciled = await reconcileCliRuntimeUpgrade(wiring, locale, readVersion);
-        if (reconciled === 'done') return;
+        // Recover THIS card's own previous attempt only. Reconcile is scoped by
+        // nonce so another CLI's journal can never be mistaken for this click.
+        // A green/stale terminal card is final; a failed recovery means the
+        // install did not reach the target and this click is a retry.
+        const outcomes = await reconcileCliRuntimeUpgrade(wiring, locale, readVersion, nonce);
+        const recovered = outcomes.find((o) => o.nonce === nonce && o.messageId === messageId);
+        if (recovered?.status === 'done' || recovered?.status === 'stale') {
+          deps.refresh?.(recovered.entry);
+          return;
+        }
         await withFileLock(globalInstallUpdateLockTargetIn(wiring.dataDir), async lease => {
           if (!await stillCurrent()) {
             // The baseline moved: distinguish an already-reached target (a
             // prior successful install whose card patch failed) from a real
             // drift to another version. The former is a verified success.
             const installed = await readVersion(plan.binPath);
-            if (reachedCliVersion(plan.cliId, installed, plan.version)) {
-              if (await paint('done', installed ?? undefined)) clearUpgradeJob(wiring.dataDir);
+            const verdict = classifyInstalledVersion(plan.cliId, installed, plan.version);
+            if (verdict === 'done') {
+              if (await paint('done', installed ?? undefined)) clearUpgradeJob(wiring.dataDir, nonce);
+              deps.refresh?.(entry);
+              return;
+            }
+            if (verdict === 'same-day') {
+              // Cursor landed on another same-day build: not a failure; the
+              // advertised hash is stale and a forced re-probe refreshes it.
+              if (await paint('stale', installed ?? undefined)) clearUpgradeJob(wiring.dataDir, nonce);
+              deps.refresh?.(entry);
               return;
             }
             return paint('stale');
           }
-          writeUpgradeJob(wiring.dataDir, entry, plan.binPath);
+          writeUpgradeJob(wiring.dataDir, nonce, entry, plan.binPath);
           await paint('running');
           let status: 'done' | 'failed' | 'stale' = 'failed';
           let installed: string | null = null;
           try {
             const ok = await (deps.install ?? installCliRuntime)(plan, stillCurrent, installerLockPath(wiring.dataDir), lease);
             installed = await readVersion(plan.binPath);
-            if (reachedCliVersion(plan.cliId, installed, plan.version)) {
+            const verdict = classifyInstalledVersion(plan.cliId, installed, plan.version);
+            if (verdict === 'done') {
               status = 'done';
               deps.refresh?.(entry);
-            } else if (!ok) status = 'stale';
+            } else if (verdict === 'same-day') {
+              // Official updater succeeded but installed a different
+              // same-release-day Cursor hash: do not report failed/retry.
+              status = 'stale';
+              deps.refresh?.(entry);
+            } else if (!ok) {
+              status = 'stale';
+            }
           } catch {
             wiring.log?.(`CLI installer failed for ${entry.runtimeId}`);
           }
-          if (await paint(status, installed ?? undefined)) clearUpgradeJob(wiring.dataDir);
+          if (await paint(status, installed ?? undefined)) clearUpgradeJob(wiring.dataDir, nonce);
         });
       } catch (error) {
         // Another process owns the shared install lock (e.g. a second daemon
@@ -1454,7 +1551,11 @@ export function startCliRuntimeUpdateMonitor(wiring: CliRuntimeUpdateMonitorWiri
     const forceProbes = new Set(refreshAfterUpgrade);
     refreshAfterUpgrade.clear();
     try {
-      await reconcileCliRuntimeUpgrade(wiring, localeForBot(wiring.primaryLarkAppId));
+      // A reconcile that repainted a terminal card means the launcher changed
+      // outside the audit's TTL window; force a fresh probe this pass so the
+      // persisted version and Dashboard badge converge immediately.
+      const recovered = await reconcileCliRuntimeUpgrade(wiring, localeForBot(wiring.primaryLarkAppId));
+      for (const outcome of recovered) forceProbes.add(entryKey(outcome.entry));
       await runCliRuntimeUpdateAudit({
         now: () => Date.now(),
         targets: wiring.targets,
@@ -1486,7 +1587,15 @@ export function startCliRuntimeUpdateMonitor(wiring: CliRuntimeUpdateMonitorWiri
   monitorTimer.unref?.();
   if (wiring.cardUpgrade) {
     reconcileTimer = setInterval(() => {
-      void reconcileCliRuntimeUpgrade(wiring, localeForBot(wiring.primaryLarkAppId));
+      void reconcileCliRuntimeUpgrade(wiring, localeForBot(wiring.primaryLarkAppId))
+        .then((outcomes) => {
+          if (!outcomes.length) return;
+          // A terminal repaint means the launcher changed: force a probe so
+          // the store/Dashboard converge instead of waiting out the 24h TTL.
+          for (const outcome of outcomes) refreshAfterUpgrade.add(entryKey(outcome.entry));
+          void tick();
+        })
+        .catch(() => {});
     }, 15_000);
     reconcileTimer.unref?.();
   }

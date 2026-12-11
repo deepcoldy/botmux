@@ -40,6 +40,16 @@ export function cliUpdateIsNewer(id: CliUpdateId, latest: string, current: strin
   return !!(latestDate && currentDate && latestDate > currentDate);
 }
 
+/** Two Cursor release strings that carry the same release day but different
+ * commit hashes. The product deliberately does not order same-day builds; after
+ * a successful official updater this must not be reported as a failed update. */
+export function cursorSameReleaseDay(current: string | null | undefined, expected: string): boolean {
+  if (!current) return false;
+  const currentDate = CURSOR_RELEASE.exec(current)?.[1];
+  const expectedDate = CURSOR_RELEASE.exec(expected)?.[1];
+  return !!currentDate && !!expectedDate && currentDate === expectedDate;
+}
+
 function nativeExecutable(path: string): boolean {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {

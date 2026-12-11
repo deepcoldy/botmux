@@ -4,7 +4,8 @@ import { dirname, join } from 'node:path';
 import { handleCardAction, type CardHandlerDeps } from '../src/im/lark/card-handler.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  CLI_RUNTIME_UPGRADE_ACTION, CLI_RUNTIME_UPDATE_CHECK_INTERVAL_MS, sendCliRuntimeUpgradeNotice,
+  CLI_RUNTIME_UPGRADE_ACTION, CLI_RUNTIME_UPDATE_CHECK_INTERVAL_MS, cliRuntimeUpgradeJobPathIn,
+  sendCliRuntimeUpgradeNotice,
   createCliRuntimeUpgradeHandler, getCliRuntimeUpgradeNoticeKey,
   readCliRuntimeUpdateStoreFrom, reconcileCliRuntimeUpgrade, runCliRuntimeUpdateAudit, writeCliRuntimeUpdateStoreTo,
   startCliRuntimeUpdateMonitor, stopCliRuntimeUpdateMonitor,
@@ -73,6 +74,13 @@ describe('CLI update owner card', () => {
     expect(button.value.action).toBe(CLI_RUNTIME_UPGRADE_ACTION);
     return { larkAppId: 'cli_primary', operatorOpenId: 'ou_owner', messageId: 'om_notice', nonce: button.value.nonce };
   }
+
+  const jobFile = (nonce: string) => cliRuntimeUpgradeJobPathIn(dataDir, nonce);
+  const writeJob = (nonce: string, entry: unknown, binPath: string) => {
+    const path = jobFile(nonce);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify({ entry, binPath }));
+  };
 
   it('patches the original card while the approved, pinned install runs and verifies the live launcher', async () => {
     const click = approvedClick();
@@ -161,7 +169,7 @@ describe('CLI update owner card', () => {
     expect(doneCard.elements.some((el: { tag?: string; content?: string }) =>
       el.tag === 'markdown' && el.content?.includes('0.178.0'))).toBe(true);
     expect(actions(patch.mock.calls[0]![1])).toHaveLength(0);
-    expect(existsSync(join(dataDir, 'cli-runtime-upgrade-job.json'))).toBe(false);
+    expect(existsSync(jobFile(click.nonce))).toBe(false);
   });
 
   it('routes the Lark action envelope and defers installation until after acknowledgment', async () => {
@@ -244,7 +252,7 @@ describe('CLI update owner card', () => {
     });
     await createCliRuntimeUpgradeHandler(wiring, { install, readVersion })(click, 'en').afterAck?.();
     await vi.waitFor(() => expect(patch).toHaveBeenCalledTimes(2));
-    const journal = join(dataDir, 'cli-runtime-upgrade-job.json');
+    const journal = jobFile(click.nonce);
     expect(existsSync(journal)).toBe(true);
     await vi.waitFor(async () => {
       await reconcileCliRuntimeUpgrade(wiring, 'en', readVersion);
@@ -262,7 +270,7 @@ describe('CLI update owner card', () => {
     const handle = createCliRuntimeUpgradeHandler(wiring, { install, readVersion: async () => '0.172.0' });
     await handle(click, 'en').afterAck?.();
     expect(install).toHaveBeenCalledOnce();
-    expect(existsSync(join(dataDir, 'cli-runtime-upgrade-job.json'))).toBe(true);
+    expect(existsSync(jobFile(click.nonce))).toBe(true);
     await handle(click, 'en').afterAck?.();
     expect(install).toHaveBeenCalledTimes(2);
   });
@@ -286,7 +294,7 @@ describe('CLI update owner card', () => {
     const handle = createCliRuntimeUpgradeHandler(wiring, { install, readVersion: async () => version });
     await handle(click, 'en').afterAck?.();
     expect(install).toHaveBeenCalledOnce();
-    const journal = join(dataDir, 'cli-runtime-upgrade-job.json');
+    const journal = jobFile(click.nonce);
     expect(existsSync(journal)).toBe(true);
 
     await handle(click, 'en').afterAck?.();
@@ -305,5 +313,96 @@ describe('CLI update owner card', () => {
     await handle(click, 'en').afterAck?.();
     await vi.waitFor(() => expect(patch).toHaveBeenCalledTimes(2));
     expect(actions(patch.mock.calls[1]![1])[0].value.nonce).toBe(click.nonce);
+  });
+
+  it('keeps each card journal separate and scopes reconcile by nonce', async () => {
+    const click = approvedClick();
+    const [ownEntry] = Object.values(readCliRuntimeUpdateStoreFrom(dataDir).entries);
+    expect(ownEntry?.upgradeCard?.nonce).toBe(click.nonce);
+    // A second CLI's card (distinct nonce/message) with its own recovery journal.
+    const foreignNonce = 'b'.repeat(48);
+    const foreignEntry = {
+      ...ownEntry,
+      runtimeId: 'claude-code',
+      cliId: 'claude-code' as const,
+      upgradeCard: { ...ownEntry!.upgradeCard, nonce: foreignNonce, messageId: 'om_claude_other' },
+    };
+    const ownJob = jobFile(click.nonce);
+    const foreignJob = cliRuntimeUpgradeJobPathIn(dataDir, foreignNonce);
+    writeJob(click.nonce, ownEntry, target.binPath);
+    writeJob(foreignNonce, foreignEntry, target.binPath);
+    const readVersion = async () => '0.177.1';
+
+    // A click-scoped reconcile only resolves this card's journal and must not
+    // repaint/consume the other CLI's card.
+    const scoped = await reconcileCliRuntimeUpgrade(wiring, 'en', readVersion, click.nonce);
+    expect(scoped.map((o) => o.nonce)).toEqual([click.nonce]);
+    // The outcome carries the entry so the monitor can force a re-probe (#6).
+    expect(scoped[0]?.entry.cliId).toBe(ownEntry.cliId);
+    expect(existsSync(ownJob)).toBe(false);
+    expect(existsSync(foreignJob)).toBe(true);
+    expect(patch.mock.calls.some(([id]) => id === 'om_claude_other')).toBe(false);
+
+    // The full timer/tick reconcile settles the foreign journal too.
+    const all = await reconcileCliRuntimeUpgrade(wiring, 'en', readVersion);
+    expect(all.map((o) => o.nonce)).toContain(foreignNonce);
+    expect(existsSync(foreignJob)).toBe(false);
+    expect(patch.mock.calls.some(([id]) => id === 'om_claude_other')).toBe(true);
+  });
+
+  it('re-issues an actionable card when eligibility returns after dropping the binding', async () => {
+    const initial = Object.values(readCliRuntimeUpdateStoreFrom(dataDir).entries)[0]!;
+    // Simulate a tick that could not build an install plan: the binding is
+    // dropped while the notification watermark survives.
+    const gapped = { ...initial, upgradeCard: undefined };
+    writeCliRuntimeUpdateStoreTo(dataDir, { entries: { [Object.keys(readCliRuntimeUpdateStoreFrom(dataDir).entries)[0]!]: gapped } });
+    const notify = vi.fn(async (_entry: unknown, _target: unknown) =>
+      sendCliRuntimeUpgradeNotice(initial, target, wiring, 'ou_owner'));
+    const before = notify.mock.calls.length;
+    await runCliRuntimeUpdateAudit({
+      now: () => initial.lastCheckedAt + CLI_RUNTIME_UPDATE_CHECK_INTERVAL_MS + 1,
+      targets: () => [target],
+      probe: async () => ({ current: '0.172.0', latest: '0.177.1', managed: true, updateCommand: null }),
+      upgradeNoticeKey: (entry, runtime) => getCliRuntimeUpgradeNoticeKey(entry, runtime, wiring, 'ou_owner'),
+      notify,
+      readStore: () => readCliRuntimeUpdateStoreFrom(dataDir),
+      writeStore: store => writeCliRuntimeUpdateStoreTo(dataDir, store),
+    });
+    expect(notify.mock.calls.length).toBeGreaterThan(before);
+    const refreshed = Object.values(readCliRuntimeUpdateStoreFrom(dataDir).entries)[0]!;
+    expect(refreshed.upgradeCard?.nonce).toBeTruthy();
+    expect(refreshed.upgradeCard?.nonce).not.toBe(initial.upgradeCard?.nonce);
+  });
+
+  it('does not paint a Cursor same-release-day different hash as a failed retry', async () => {
+    const nonce = 'c'.repeat(48);
+    const cursorEntry = {
+      cliId: 'cursor' as const,
+      runtimeId: 'cursor',
+      displayName: 'Cursor CLI',
+      binPath: '/root/.local/bin/cursor-agent',
+      installationPath: '/root/.local/share/cursor-agent/versions/2026.12.10-bbbbbbb/cursor-agent',
+      provider: 'vendor' as const,
+      sourceFingerprint: JSON.stringify(['vendor', '']),
+      managed: true,
+      current: '2026.12.09-aaaaaaaa',
+      latest: '2026.12.10-bbbbbbb',
+      updateAvailable: true,
+      lastCheckedAt: Date.now(),
+      upgradeCard: { nonce, messageId: 'om_cursor', appId: 'cli_primary', ownerOpenId: 'ou_owner' },
+    };
+    const job = cliRuntimeUpgradeJobPathIn(dataDir, nonce);
+    writeJob(nonce, cursorEntry, cursorEntry.binPath);
+    // The official updater landed on another build of the same release day.
+    const outcomes = await reconcileCliRuntimeUpgrade(
+      wiring, 'en', async () => '2026.12.10-ccccccc',
+    );
+    expect(outcomes).toHaveLength(1);
+    expect(outcomes[0]?.status).toBe('stale');
+    expect(existsSync(job)).toBe(false);
+    const lastCard = JSON.parse(patch.mock.lastCall![1]);
+    expect(lastCard.header.template).not.toBe('green');
+    // A stale card offers no retry button.
+    expect(actions(patch.mock.lastCall![1])).toHaveLength(0);
   });
 });
