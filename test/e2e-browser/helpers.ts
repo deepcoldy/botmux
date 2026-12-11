@@ -1,3 +1,4 @@
+import { boundedCleanup, registerScenarioResource, scenarioSignal } from './scenario-lifecycle.js';
 import {
   chromium,
   type Browser,
@@ -120,7 +121,14 @@ export function checkPrerequisites(): void {
 // ---------------------------------------------------------------------------
 
 export async function createBrowser(headless = true): Promise<Browser> {
-  return chromium.launch({ headless });
+  scenarioSignal()?.throwIfAborted();
+  const browser = await chromium.launch({ headless });
+  const close = browser.close.bind(browser);
+  let closing: Promise<void> | undefined;
+  browser.close = (...args) => closing ??= boundedCleanup('Browser close', () => close(...args));
+  registerScenarioResource(() => browser.close());
+  scenarioSignal()?.throwIfAborted();
+  return browser;
 }
 
 export async function createPage(
@@ -149,13 +157,25 @@ export async function createPage(
     };
   }
   const context = await browser.newContext(contextOpts);
+  const closeContext = context.close.bind(context);
+  let closingContext: Promise<void> | undefined;
+  context.close = (...args) => closingContext ??= boundedCleanup('Context close', () => closeContext(...args));
+  registerScenarioResource(() => context.close());
+  scenarioSignal()?.throwIfAborted();
   const page = await context.newPage();
+  registerScenarioResource(() => page.close());
+  scenarioSignal()?.throwIfAborted();
   return { context, page };
 }
 
 export function createAgent(page: Page): PlaywrightAgent {
   const agent = new PlaywrightAgent(page);
   attachAgentToReportScope(agent);
+  const destroy = agent.destroy.bind(agent);
+  let destroying: Promise<void> | undefined;
+  agent.destroy = () => destroying ??= boundedCleanup('Agent destroy', () => destroy());
+  registerScenarioResource(() => agent.destroy());
+  scenarioSignal()?.throwIfAborted();
   return agent;
 }
 
@@ -182,7 +202,12 @@ function messengerShellReady({ requireChatList, names }: { requireChatList: bool
 
 /** Navigate to the messenger page and wait until its chat list has loaded. */
 export async function navigateToMessenger(page: Page, url = getMessengerUrl()): Promise<void> {
-  const load = messengerLoadQueue.then(() => loadMessenger(page, url));
+  const signal = scenarioSignal();
+  signal?.throwIfAborted();
+  const load = messengerLoadQueue.then(() => {
+    signal?.throwIfAborted();
+    return loadMessenger(page, url, signal);
+  });
   messengerLoadQueue = load.catch(() => {});
   await load;
 }
@@ -193,11 +218,13 @@ export async function navigateToMessenger(page: Page, url = getMessengerUrl()): 
 const MESSENGER_LOAD_ATTEMPTS = 4;
 const MESSENGER_LOAD_WAIT_MS = 60_000;
 
-async function loadMessenger(page: Page, url: string): Promise<void> {
+async function loadMessenger(page: Page, url: string, signal?: AbortSignal): Promise<void> {
   // The saved account can render either the English ("Messenger - Feishu",
   // "Search"/"Messenger") or Chinese ("消息 - 飞书", "搜索"/"消息") UI, so do
   // not gate on a single language.
   for (let attempt = 1; attempt <= MESSENGER_LOAD_ATTEMPTS; attempt++) {
+    signal?.throwIfAborted();
+    if (page.isClosed?.()) throw new Error('Feishu page closed while loading Messenger');
     // A fresh navigation each time: a reload keeps a stalled app's state.
     await page.goto(url, { waitUntil: 'domcontentloaded' }).catch((error: Error) => {
       console.warn(`[e2e] Opening Feishu Messenger failed: ${error.message.split('\n')[0]}`);
@@ -211,6 +238,8 @@ async function loadMessenger(page: Page, url: string): Promise<void> {
       );
       return;
     } catch {
+      signal?.throwIfAborted();
+      if (page.isClosed?.()) throw new Error('Feishu page closed while loading Messenger');
       console.warn(`[e2e] Feishu Messenger chat list not loaded (attempt ${attempt}/${MESSENGER_LOAD_ATTEMPTS}); reopening`);
     }
   }

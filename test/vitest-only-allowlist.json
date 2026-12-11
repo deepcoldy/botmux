@@ -259,6 +259,7 @@
   "test/message-read-context.test.ts",
   "test/message-recalled-subscription.test.ts",
   "test/message-updated-subscription.test.ts",
+  "test/midscene-abort-adversarial.test.ts",
   "test/midscene-session-leak.test.ts",
   "test/migrate-to-chat-endpoint.test.ts",
   "test/minimax-usage.test.ts",

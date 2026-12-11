@@ -1,0 +1,210 @@
+/** 验证场景取消、并行资源归属与浏览器/聊天锁半步清理。 */
+import './helpers/require-fenced-data-dir.js';
+import { EventEmitter } from 'node:events';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+const fake = vi.hoisted(() => ({
+  launch: vi.fn(), agents: [] as any[], destroyNever: false,
+  streaming: undefined as undefined | (() => Promise<void>), setup: undefined as undefined | (() => Promise<void>), body: vi.fn(), teardown: vi.fn(),
+}));
+vi.mock('node:fs', async original => { const fs = await original<typeof import('node:fs')>(); const existsSync = (p: any) => String(p).endsWith('storageState.json') || fs.existsSync(p); return { ...fs, existsSync, default: { ...fs, existsSync } }; });
+vi.mock('./e2e-browser/e2e-video.js', () => ({ E2E_VIDEO_DIR: '/tmp/midscene-test-video', e2eVideoRecordingEnabled: () => false, publishPageVideo: async () => {}, publishLabeledPageVideo: async () => {} }));
+vi.mock('./e2e-browser/helpers.js', async original => ({ ...(await original<typeof import('./e2e-browser/helpers.js')>()), checkPrerequisites: () => {}, navigateToMessenger: async () => {}, openChat: async () => {}, sendMessage: async () => {}, closeSession: async () => {}, waitForStreamingCard: async () => { await fake.streaming?.(); } }));
+vi.mock('playwright', () => ({ chromium: { launch: fake.launch } }));
+vi.mock('@midscene/web/playwright', () => ({ PlaywrightAgent: class {
+  listeners = new Set<(dump: string, execution?: { id: string }) => void>();
+  destroyMock = vi.fn(async () => { if (fake.destroyNever) await new Promise<void>(() => {}); });
+  destroy = this.destroyMock;
+  _prepareForTestRunner() {}
+  addDumpUpdateListener(listener: (dump: string, execution?: { id: string }) => void) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
+  constructor() { fake.agents.push(this); }
+} }));
+vi.mock('./e2e-browser/feishu-bot-claude.e2e.ts', () => ({ registerMidsceneSuites() {
+  suiteDescribe('Claude basic flow', () => {
+    suiteBeforeAll(async () => { await fake.setup?.(); }, 20);
+    suiteAfterAll(async () => { await fake.teardown(); }, 20);
+    suiteIt('sends hello, receives streaming card and actual reply from Claude', async () => { await fake.body(); }, 20);
+  });
+} }));
+import { createBrowser, createPage, createAgent } from './e2e-browser/helpers.js';
+import { runWithScenarioLifecycle, registerScenarioResource, scenarioSignal } from './e2e-browser/scenario-lifecycle.js';
+import { acquireLease, holdLeaseForPage } from './e2e-browser/chat-lease.js';
+import { runWithReportScope } from './e2e-browser/report-scope.js';
+import { runFeishuScenario, describe as suiteDescribe, beforeAll as suiteBeforeAll, afterAll as suiteAfterAll, it as suiteIt } from './e2e-browser/midscene-suite.js';
+
+const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+function browserRig(failBrowserClose = false) {
+  const page = new EventEmitter() as any;
+  page.closed = false;
+  page.isClosed = () => page.closed;
+  page.close = vi.fn(async () => { if (!page.closed) { page.closed = true; page.emit('close'); } });
+  const context = { close: vi.fn(async () => { await page.close(); }), newPage: vi.fn(async () => page) };
+  const browser = { newContext: vi.fn(async () => context), close: vi.fn(async () => {
+    if (failBrowserClose) throw new Error('browser close failed');
+    await context.close();
+  }) };
+  return { browser, context, page, closeSpy: browser.close };
+}
+beforeEach(() => { vi.useFakeTimers(); fake.launch.mockReset(); fake.agents.length = 0; fake.destroyNever = false; fake.setup = undefined; fake.streaming = undefined; fake.body.mockReset(); fake.teardown.mockReset(); });
+afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
+
+describe('Midscene abort resource boundaries', () => {
+  it('bounds the report-scope onTeardown finalizer even without an active scenario scope', async () => {
+    const teardowns: Array<() => unknown> = [];
+    await runWithReportScope({ case: { runId: 'report-finalizer-hang' }, report: { addTrace: vi.fn() }, onTeardown: hook => teardowns.push(hook) }, async () => {
+      createAgent({} as any); fake.agents[0].flushReport = async () => new Promise<void>(() => {});
+    });
+    let finished = false;
+    const teardown = Promise.resolve().then(() => teardowns[0]()).catch(() => {}).finally(() => { finished = true; });
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(finished).toBe(true); if (finished) await teardown;
+  });
+
+  it.each(['flushReport', '_createReportSource'])('bounds phased case teardown when %s never settles before resource destruction', async blocked => {
+    const rig = browserRig(); fake.launch.mockResolvedValue(rig.browser);
+    const { openAndSend } = await import('./e2e-browser/feishu-report-phases.js');
+    const controller = new AbortController(), teardowns: Array<() => unknown> = [];
+    const ctx: any = { input: { scenario: 'bot-claude-basic' }, signal: controller.signal, case: { runId: 'phase-report-hang-' + blocked, name: 'phase report bound' }, scope: 'case', report: { addTrace: vi.fn() }, onTeardown: (cb: () => unknown) => teardowns.push(cb) };
+    await runWithScenarioLifecycle(ctx.signal, () => openAndSend(ctx), true);
+    fake.agents[0][blocked] = async () => new Promise<void>(() => {});
+    controller.abort(new Error('case cancelled'));
+    let finished = false;
+    const teardown = Promise.resolve().then(() => teardowns[0]()).catch(() => {}).finally(() => { finished = true; });
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(rig.page.isClosed()).toBe(true); expect(finished).toBe(true);
+    if (finished) await teardown;
+  });
+
+  it('does not pass when cancellation arrives while successful body cleanup is still running', async () => {
+    const rig = browserRig();
+    rig.browser.close = vi.fn(async () => { await new Promise(resolve => setTimeout(resolve, 100)); await rig.context.close(); });
+    fake.launch.mockResolvedValue(rig.browser);
+    const controller = new AbortController(), reason = new Error('cancel during cleanup');
+    const result = runWithScenarioLifecycle(controller.signal, async () => { await createBrowser(); return 'passed'; }).then(value => ({ value }), error => ({ error }));
+    await flush(); controller.abort(reason); await vi.advanceTimersByTimeAsync(101);
+    expect(await result).toEqual({ error: reason });
+  });
+
+  it('bounds a phased case teardown when the retained agent destroy never settles', async () => {
+    const rig = browserRig(); fake.launch.mockResolvedValue(rig.browser);
+    const { openAndSend } = await import('./e2e-browser/feishu-report-phases.js');
+    const controller = new AbortController(), teardowns: Array<() => unknown> = [];
+    const ctx: any = { input: { scenario: 'bot-claude-basic' }, signal: controller.signal, case: { runId: 'phase-teardown-hang', name: 'phase cleanup bound' }, scope: 'case', report: { addTrace: vi.fn() }, onTeardown: (cb: () => unknown) => teardowns.push(cb) };
+    await runWithScenarioLifecycle(ctx.signal, () => openAndSend(ctx), true);
+    fake.destroyNever = true; controller.abort(new Error('case cancelled'));
+    let finished = false;
+    const teardown = Promise.resolve().then(() => teardowns[0]()).catch(() => {}).finally(() => { finished = true; });
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(rig.page.isClosed()).toBe(true); expect(finished).toBe(true);
+    if (finished) await teardown;
+  });
+
+  it('fails a successful body if resource cleanup throws instead of publishing a passed result', async () => {
+    const rig = browserRig(true); fake.launch.mockResolvedValue(rig.browser);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await expect(runWithScenarioLifecycle(undefined, async () => { const browser = await createBrowser(); await createPage(browser); return 'passed'; })).rejects.toBeInstanceOf(AggregateError);
+    expect(rig.page.isClosed()).toBe(true);
+  });
+
+  it('retains context and page abort cleanup across successful phase boundaries', async () => {
+    const rig = browserRig(true); fake.launch.mockResolvedValue(rig.browser);
+    const { openAndSend, waitForStreamingCardPhase } = await import('./e2e-browser/feishu-report-phases.js');
+    const controller = new AbortController(), teardowns: Array<() => unknown> = [];
+    const ctx: any = { input: { scenario: 'bot-claude-basic' }, signal: controller.signal, case: { runId: 'phase-abort-fallback', name: 'phase fallback' }, scope: 'case', report: { addTrace: vi.fn() }, onTeardown: (cb: () => unknown) => teardowns.push(cb) };
+    await runWithScenarioLifecycle(ctx.signal, () => openAndSend(ctx), true);
+    fake.streaming = async () => { await new Promise<void>(() => {}); };
+    const second = runWithScenarioLifecycle(ctx.signal, () => waitForStreamingCardPhase(ctx), true).catch(error => error);
+    await flush(); controller.abort(new Error('cancel second phase')); await second;
+    try { expect(rig.page.isClosed()).toBe(true); }
+    finally { for (const cleanup of teardowns) await cleanup(); }
+  });
+
+  it('closes only the aborted parallel lane and leaves another lane signal and lease intact', async () => {
+    const a = browserRig(), b = browserRig();
+    fake.launch.mockResolvedValueOnce(a.browser).mockResolvedValueOnce(b.browser);
+    const ca = new AbortController(), cb = new AbortController();
+    let endB!: () => void;
+    const runA = runWithScenarioLifecycle(ca.signal, async () => { await createBrowser(); await new Promise<void>(() => {}); }).catch(error => error);
+    const runB = runWithScenarioLifecycle(cb.signal, async () => {
+      await createBrowser(); await holdLeaseForPage(b.page, 'chat:parallel-abort-b', 'exclusive');
+      await new Promise<void>(resolve => { endB = resolve; });
+      expect(scenarioSignal()?.aborted).toBe(false);
+    });
+    await flush(); ca.abort(new Error('A cancelled')); await runA;
+    expect(a.closeSpy).toHaveBeenCalledOnce(); expect(b.closeSpy).not.toHaveBeenCalled();
+    endB(); await runB;
+    expect(b.closeSpy).toHaveBeenCalledOnce();
+    (await acquireLease('chat:parallel-abort-b', 'exclusive', 30))();
+  });
+
+  it('closes a browser whose launch finishes after its aborted attempt returned', async () => {
+    const late = browserRig(); let finishLaunch!: (browser: any) => void;
+    fake.launch.mockImplementationOnce(() => new Promise(resolve => { finishLaunch = resolve; }));
+    const controller = new AbortController();
+    const run = runWithScenarioLifecycle(controller.signal, async () => { await createBrowser(); fake.body(); }).catch(error => error);
+    await flush(); controller.abort(new Error('launch cancelled')); await run;
+    finishLaunch(late.browser); await flush();
+    expect(late.closeSpy).toHaveBeenCalledOnce(); expect(fake.body).not.toHaveBeenCalled();
+  });
+
+  it('preserves registered setup timeout and gives the retry fresh resource ownership', async () => {
+    const old = browserRig(), retry = browserRig(); fake.launch.mockResolvedValueOnce(old.browser).mockResolvedValueOnce(retry.browser);
+    fake.setup = async () => { await createBrowser(); await new Promise<void>(() => {}); };
+    const first = runFeishuScenario('bot-claude-basic').catch(error => error);
+    await vi.waitFor(() => expect(fake.launch).toHaveBeenCalledOnce(), { interval: 1 });
+    await vi.advanceTimersByTimeAsync(21);
+    expect(await first).toBeInstanceOf(Error); expect(old.closeSpy).toHaveBeenCalledOnce();
+    expect(fake.body).not.toHaveBeenCalled(); expect(fake.teardown).not.toHaveBeenCalled();
+    fake.setup = async () => { await createBrowser(); };
+    await runFeishuScenario('bot-claude-basic');
+    expect(fake.body).toHaveBeenCalledOnce(); expect(fake.teardown).toHaveBeenCalledOnce(); expect(retry.closeSpy).toHaveBeenCalledOnce();
+  });
+
+  it('cancels duplicate page waiters without retaining a FIFO writer or timeout timer', async () => {
+    const holder = await acquireLease('chat:duplicate-close', 'exclusive', 1000);
+    const waiting = browserRig().page;
+    const a = holdLeaseForPage(waiting, 'chat:duplicate-close', 'exclusive');
+    const b = holdLeaseForPage(waiting, 'chat:duplicate-close', 'exclusive');
+    expect(a).toBe(b); const rejected = Promise.allSettled([a, b]);
+    await waiting.close(); expect((await rejected).map(r => r.status)).toEqual(['rejected', 'rejected']);
+    holder(); (await acquireLease('chat:duplicate-close', 'exclusive', 1000))();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('releases a page lease even when its parent browser close rejects', async () => {
+    const rig = browserRig(true); fake.launch.mockResolvedValue(rig.browser);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const controller = new AbortController();
+    const run = runWithScenarioLifecycle(controller.signal, async () => {
+      const browser = await createBrowser(); const { page } = await createPage(browser);
+      createAgent(page); await holdLeaseForPage(page, 'chat:throwing-browser-close', 'exclusive');
+      await new Promise<void>(() => {});
+    }).catch(error => error);
+    await flush(); controller.abort(new Error('cancelled')); await run;
+    expect(rig.page.isClosed()).toBe(true);
+    (await acquireLease('chat:throwing-browser-close', 'exclusive', 20))();
+    expect(fake.agents[0].destroyMock).toHaveBeenCalledOnce(); expect(error).toHaveBeenCalled();
+  });
+
+  it('finishes cancellation even if an agent cleanup promise never settles', async () => {
+    const rig = browserRig(); fake.launch.mockResolvedValue(rig.browser); fake.destroyNever = true;
+    const controller = new AbortController(); let finished = false;
+    const run = runWithScenarioLifecycle(controller.signal, async () => {
+      const browser = await createBrowser(); const { page } = await createPage(browser); createAgent(page);
+      await new Promise<void>(() => {});
+    }).catch(() => {}).finally(() => { finished = true; });
+    await flush(); controller.abort(new Error('cancel hung agent')); await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(rig.page.isClosed()).toBe(true); expect(finished).toBe(true);
+    if (finished) await run;
+  });
+
+  it('ignores delayed report callbacks after the owning scope has returned or aborted', async () => {
+    const traces = vi.fn(), teardowns: Array<() => unknown> = [], controller = new AbortController();
+    let stale!: (dump: string, execution?: { id: string }) => void;
+    await runWithReportScope({ signal: controller.signal, case: { runId: 'report-abort' }, report: { addTrace: traces }, onTeardown: hook => teardowns.push(hook) }, async () => {
+      createAgent({} as any); stale = [...fake.agents[0].listeners][0] as typeof stale;
+      stale('', { id: 'current' }); controller.abort(); stale('', { id: 'late-abort' });
+    });
+    stale('', { id: 'late-return' }); expect(traces).toHaveBeenCalledTimes(1);
+    await teardowns[0]();
+  });
+});

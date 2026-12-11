@@ -1,3 +1,4 @@
+import { runWithScenarioLifecycle } from './scenario-lifecycle.js';
 import { defineNode, z } from '@midscene/test';
 import { defineTestProject } from '@midscene/test/config';
 import { runWithE2EVideoLabel } from './e2e-video.js';
@@ -28,14 +29,14 @@ const runScenario = defineNode({
   }),
   async execute(ctx) {
     if (ctx.scope !== 'case') {
-      await runFeishuScenario(ctx.input.scenario);
+      await runFeishuScenario(ctx.input.scenario, ctx.signal);
       return;
     }
     // The report scope gives the Pages index and Summary this step's
     // screenshots and deep link; the video label names its recording.
     await runWithReportScope(ctx as ReportScopeContext, () =>
       runWithE2EVideoLabel(ctx.case.name, ctx.input.scenario, () =>
-        runFeishuScenario(ctx.input.scenario),
+        runFeishuScenario(ctx.input.scenario, ctx.signal),
       ),
     );
   },
@@ -46,7 +47,7 @@ const openAndSendNode = defineNode({
   description: 'Open Feishu Messenger and send the case prompt. Codex also opens the thread and clicks 直接开启会话 before any streaming-card wait.',
   inputSchema: phaseInput,
   async execute(ctx) {
-    return openAndSend(ctx);
+    return runWithScenarioLifecycle(ctx.signal, () => openAndSend(ctx), true);
   },
 });
 
@@ -55,7 +56,7 @@ const waitForStreamingCardNode = defineNode({
   description: 'Wait until the current session streaming card is visible. Codex cases skip this.',
   inputSchema: phaseInput,
   async execute(ctx) {
-    return waitForStreamingCardPhase(ctx);
+    return runWithScenarioLifecycle(ctx.signal, () => waitForStreamingCardPhase(ctx), true);
   },
 });
 
@@ -64,7 +65,7 @@ const waitForBotResponseNode = defineNode({
   description: 'Wait for the Claude ACK reply bubble, or a Codex-side response. The card title 等待输入 is not the success gate.',
   inputSchema: phaseInput,
   async execute(ctx) {
-    return waitForBotResponse(ctx);
+    return runWithScenarioLifecycle(ctx.signal, () => waitForBotResponse(ctx), true);
   },
 });
 
@@ -73,7 +74,7 @@ const showStreamingOutputNode = defineNode({
   description: 'Unfold 更多操作 on the streaming card and turn 显示输出 on. Codex cases skip this.',
   inputSchema: phaseInput,
   async execute(ctx) {
-    return showStreamingOutputPhase(ctx);
+    return runWithScenarioLifecycle(ctx.signal, () => showStreamingOutputPhase(ctx), true);
   },
 });
 
@@ -82,7 +83,7 @@ const closeNode = defineNode({
   description: 'Click 关闭会话. The screen recording is published when the browser context closes.',
   inputSchema: phaseInput,
   async execute(ctx) {
-    return closeFeishuPhase(ctx);
+    return runWithScenarioLifecycle(ctx.signal, () => closeFeishuPhase(ctx), true);
   },
 });
 
@@ -99,13 +100,13 @@ const closeNode = defineNode({
 // Lane selection (FEISHU_E2E_CASES) lives in lanes.ts; `--project
 // feishu-<stem>` also works through `bun run test:e2e-browser`.
 //
-// Each lane holds one Chromium context and polls the vision model; 4 keeps a
-// 4-vCPU runner and a rate-limited model endpoint comfortable.
+// Each lane owns Chromium and CLI processes. Four concurrent lanes exhausted
+// the hosted runner (0.8 GiB available) and stalled Messenger; default to two.
 const concurrency = Number.parseInt(process.env.FEISHU_E2E_CONCURRENCY ?? '', 10);
 
 export default defineTestProject({
   test: {
-    maxConcurrency: Number.isInteger(concurrency) && concurrency > 0 ? concurrency : 4,
+    maxConcurrency: Number.isInteger(concurrency) && concurrency > 0 ? concurrency : 2,
     // Mode cases may wait for a chat lease (chat-lease.ts) before they start.
     testTimeout: 30 * 60_000,
   },

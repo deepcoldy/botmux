@@ -1,17 +1,20 @@
+import { runWithScenarioLifecycle, runScenarioStage, scenarioSignal } from './scenario-lifecycle.js';
 import { CHAT_MODE_SCENARIOS, type ChatModeScenario } from './chat-mode-scenarios.js';
 
 type Hook = () => void | Promise<void>;
+interface RegisteredHook { run: Hook; timeoutMs: number }
 type TestBody = () => void | Promise<void>;
 
 interface RegisteredTest {
   name: string;
   run: TestBody;
+  timeoutMs: number;
 }
 
 interface RegisteredSuite {
   name: string;
-  beforeAll: Hook[];
-  afterAll: Hook[];
+  beforeAll: RegisteredHook[];
+  afterAll: RegisteredHook[];
   tests: RegisteredTest[];
 }
 
@@ -224,16 +227,16 @@ export function describe(name: string, register: () => void): void {
   }
 }
 
-export function beforeAll(hook: Hook, _timeout?: number): void {
-  requireActiveSuite().beforeAll.push(hook);
+export function beforeAll(hook: Hook, timeoutMs = 120_000): void {
+  requireActiveSuite().beforeAll.push({ run: hook, timeoutMs });
 }
 
-export function afterAll(hook: Hook, _timeout?: number): void {
-  requireActiveSuite().afterAll.push(hook);
+export function afterAll(hook: Hook, timeoutMs = 60_000): void {
+  requireActiveSuite().afterAll.push({ run: hook, timeoutMs });
 }
 
-export function it(name: string, run: TestBody, _timeout?: number): void {
-  requireActiveSuite().tests.push({ name, run });
+export function it(name: string, run: TestBody, timeoutMs = 360_000): void {
+  requireActiveSuite().tests.push({ name, run, timeoutMs });
 }
 
 function requireActiveSuite(): RegisteredSuite {
@@ -260,19 +263,24 @@ async function loadSuites(moduleName: string): Promise<RegisteredSuite[]> {
   return suites;
 }
 
-export async function runFeishuScenario(scenario: FeishuScenario): Promise<void> {
+export async function runFeishuScenario(scenario: FeishuScenario, signal?: AbortSignal): Promise<void> {
   const { suite, test } = await resolveScenario(scenario);
-
-  try {
-    for (const hook of suite.beforeAll) await hook();
-    await test.run();
-  } finally {
-    // Match test-runner teardown semantics: a partially completed beforeAll may
-    // already have created a browser, context, page, or agent. Always execute
-    // cleanup so a setup failure cannot leave Chromium handles alive and keep
-    // the Midscene CLI process running after it has printed the final summary.
-    for (const hook of [...suite.afterAll].reverse()) await hook();
-  }
+  await runWithScenarioLifecycle(signal, async () => {
+    try {
+      for (const hook of suite.beforeAll) {
+        await runScenarioStage(`${scenario} setup`, hook.timeoutMs, async () => { await hook.run(); });
+      }
+      await runScenarioStage(scenario, test.timeoutMs, async () => { await test.run(); });
+    } finally {
+      // Cancellation already closes attempt-owned resources. Never run UI
+      // teardown on a page whose ownership has ended or after a retry starts.
+      if (!scenarioSignal()?.aborted) {
+        for (const hook of [...suite.afterAll].reverse()) {
+          await runScenarioStage(`${scenario} teardown`, hook.timeoutMs, async () => { await hook.run(); });
+        }
+      }
+    }
+  });
 }
 
 async function resolveScenario(scenario: FeishuScenario): Promise<{

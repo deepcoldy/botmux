@@ -1,0 +1,113 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+interface ScenarioScope {
+  controller: AbortController;
+  resources: Set<() => Promise<void>>;
+  finished: boolean;
+}
+const scopes = new AsyncLocalStorage<ScenarioScope>();
+export const SCENARIO_CLEANUP_TIMEOUT_MS = 30_000;
+
+/** Bound teardown even when called by the runner outside a scenario scope.
+ * The original promise keeps a rejection handler after the deadline. */
+export async function boundedCleanup<T>(label: string, run: () => Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(run),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${SCENARIO_CLEANUP_TIMEOUT_MS}ms`)), SCENARIO_CLEANUP_TIMEOUT_MS);
+      }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+
+export function scenarioSignal(): AbortSignal | undefined {
+  return scopes.getStore()?.controller.signal;
+}
+
+/** Register immediately after acquisition, including a late launch that
+ * resolves after cancellation. Resource closure must be idempotent. */
+export function registerScenarioResource(close: () => Promise<void>): () => void {
+  const scope = scopes.getStore();
+  if (!scope) return () => {};
+  let closing: Promise<void> | undefined;
+  const release = () => closing ??= Promise.resolve().then(close).catch(error => {
+    console.error('[e2e] Scenario resource cleanup failed:', error);
+    throw error;
+  });
+  scope.resources.add(release);
+  if (scope.controller.signal.aborted || scope.finished) void release().catch(() => {});
+  return () => scope.resources.delete(release);
+}
+
+function untilAborted<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted();
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    Promise.resolve().then(() => { signal.throwIfAborted(); return run(); })
+      .then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
+}
+
+/** A runner timeout must close its browsers before retries or other lanes
+ * inherit their memory and chat leases. Phase nodes retain resources on normal
+ * return because their following steps share the same case session. */
+export async function runWithScenarioLifecycle<T>(signal: AbortSignal | undefined,
+  run: () => Promise<T>, retainOnSuccess = false): Promise<T> {
+  const controller = new AbortController();
+  const scope: ScenarioScope = { controller, resources: new Set(), finished: false };
+  const abort = () => controller.abort(signal?.reason);
+  let closing: Promise<unknown[]> | undefined;
+  const close = () => closing ??= (async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        Promise.allSettled([...scope.resources].map(release => release())).then(results =>
+          results.filter((result): result is PromiseRejectedResult => result.status === 'rejected').map(result => result.reason)),
+        new Promise<unknown[]>(resolve => {
+          timer = setTimeout(() => {
+            const error = new Error(`Scenario resource cleanup timed out after ${SCENARIO_CLEANUP_TIMEOUT_MS}ms`);
+            console.error('[e2e]', error.message);
+            resolve([error]);
+          }, SCENARIO_CLEANUP_TIMEOUT_MS);
+        }),
+      ]);
+    } finally { clearTimeout(timer); }
+  })();
+  const onAbort = () => { void close(); };
+  if (signal?.aborted) abort();
+  else signal?.addEventListener('abort', abort, { once: true });
+  controller.signal.addEventListener('abort', onAbort, { once: true });
+  let succeeded = false;
+  try {
+    return await scopes.run(scope, async () => {
+      const result = await untilAborted(controller.signal, run);
+      succeeded = true;
+      return result;
+    });
+  } catch (error) {
+    controller.abort(error);
+    throw error;
+  } finally {
+    scope.finished = true;
+    const failures = !succeeded || !retainOnSuccess ? await close() : [];
+    scope.resources.clear();
+    signal?.removeEventListener('abort', abort);
+    controller.signal.removeEventListener('abort', onAbort);
+    // Cancellation during cleanup must not turn a timed-out attempt green.
+    if (succeeded) controller.signal.throwIfAborted();
+    if (succeeded && failures.length) throw new AggregateError(failures, 'Scenario resource cleanup failed');
+  }
+}
+
+/** Preserve the timeout declared by the migrated suite; its expiration aborts
+ * the entire attempt, so the runner cannot start its retry beside old UI work. */
+export async function runScenarioStage(label: string, timeoutMs: number, run: () => Promise<void>): Promise<void> {
+  const scope = scopes.getStore();
+  if (!scope) throw new Error('Scenario stage requires a lifecycle scope');
+  const timer = setTimeout(() => scope.controller.abort(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+  try { await untilAborted(scope.controller.signal, run); }
+  finally { clearTimeout(timer); }
+}
