@@ -336,9 +336,9 @@ export async function readImDeliveryRecoveryEvidence(query: ImDeliveryRecoveryEv
     for (const fact of native?.facts ?? []) {
       observations.push({ kind: 'verified_result', sourceTurnId: query.turnId, receipt: { scope: 'partial_result', finding: queryFacts[fact] } });
     }
-    if (native && native.succeeded + native.failed > 0) observations.push({ kind: 'verified_result', sourceTurnId: query.turnId, receipt: {
-      scope: 'partial_result', finding: '原轮有 ' + native.succeeded + ' 次命令成功返回，' + native.failed + ' 次命令返回错误。',
-    } });
+    // Command exit counts describe transport activity, not progress on the
+    // user's request. Keep them out of user-facing recovery evidence: otherwise
+    // an empty turn can manufacture a misleading partial answer from counts alone.
     // A complete original answer stands alone; merging it with statistics or
     // a model summary would change what the original author intended to send.
     const approvedFacts: ImDeliveryRecoveryFact[] = native?.finalText
