@@ -288,6 +288,10 @@ describe('Antigravity native scheduled turn forwarding', () => {
       antigravityPendingCommandCount: () => 0,
       antigravityFooterTaskEvidenceForActiveTurn: () => true,
       hasAntigravityPendingTasks: () => false,
+      // master added an unacknowledged-preview gate to the quiet-flush path;
+      // this footer-accounting test has no preview receipt to await.
+      antigravityBackgroundReplyPreview: { hasUnacknowledgedText: () => false },
+      publishAntigravityBackgroundReply: vi.fn(),
       activeTurnAuthority: { snapshot: () => ({ started: false }) },
       antigravityObservedWorkingOwner: undefined,
       antigravityInterruptedViewport: undefined,
