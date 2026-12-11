@@ -29,7 +29,7 @@ import { turnRepository, wecomTurnEnvelope, wecomTurnRequest } from './turn-requ
 import type { TriggerRequest, TriggerResponse } from '../../../../services/trigger-types.js';
 import type { WecomInboundMessage } from '../../protocol/types.js';
 import type { Task, WecomBridgePolicy } from './types.js';
-import type { WecomBridge } from '../bridge.js';
+import type { WecomBridge, WecomInflightMentionAdmission } from '../bridge.js';
 
 /** The hand-over's peer no longer accepts this connection, or the record predates the current trust rule. */
 export class WecomPeerAuthorityChangedError extends Error {
@@ -471,22 +471,30 @@ async function acceptMention(bridge: WecomBridge, input: NativePeerRequest): Pro
   if (early) {
     return refuseMention(early);
   }
-  bridge.mentionAdmissions.add(input.requestId);
+  // A `/stop` for this chat+user may arrive while the repository lookup is
+  // awaited and the task does not exist yet: the stop fast path marks this
+  // entry (bridge/inbound.ts stopBesideTheLane), and the post-wait section
+  // cancels instead of writing the task. Nothing between that check and the
+  // task write awaits, so a marked admission never becomes a task.
+  const admission: WecomInflightMentionAdmission = {
+    userId: message.userId,
+    chatType: message.chatType,
+    conversationId: message.conversationId,
+    receipt: { hash, sourceId: input.sourceId, sourceUser: input.sourceUser },
+  };
+  bridge.mentionAdmissions.set(input.requestId, admission);
   try {
     const policy = bridge.policy();
-    // A `/stop` for this chat+user may arrive while the repository lookup is
-    // awaited and the task does not exist yet; remember the generation so the
-    // post-wait section can cancel instead of writing the task.
-    const stopGenBefore = bridge.routeStopGen(message.chatType, message.conversationId, message.userId);
     const repository = await turnRepository.call(bridge, { route, message, key, policy, sessionId });
     if (bridge.halted || bridge.poisoned) {
       throw new Error('wecom_gateway_unavailable');
     }
-    if (bridge.routeStopGen(message.chatType, message.conversationId, message.userId) !== stopGenBefore) {
-      // The initiator stopped this conversation while we waited: persist the
-      // cancellation as the request id's terminal receipt so a lost response,
-      // a retry or a restart replays the same refusal instead of accepting.
-      (native.peerReceipts ??= {})[input.requestId] = {
+    if (admission.stopKey) {
+      // The initiator stopped this conversation while we waited. The stop
+      // fast path already saved the request id's terminal `cancelled` receipt
+      // (so a lost response, a retry or a restart replays the same refusal);
+      // written here too only if it is somehow missing.
+      (native.peerReceipts ??= {})[input.requestId] ??= {
         hash,
         sourceId: input.sourceId,
         sourceUser: input.sourceUser,

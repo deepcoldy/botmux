@@ -33,6 +33,16 @@ export function sessionLastActivityAt(row: Record<string, any>): number | undefi
   return times.length ? Math.max(...times) : undefined;
 }
 
+/** Browser-local date and time, to the minute, for session list timestamps. */
+export function formatSessionTime(value: number | string | null | undefined): string {
+  if (value === null || value === undefined || value === '') return '-';
+  const numeric = Number(value);
+  const date = new Date(Number.isFinite(numeric) ? numeric : value);
+  if (!Number.isFinite(date.getTime()) || date.getTime() <= 0) return '-';
+  const pad = (part: number) => String(part).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 export function sessionSupportReason(row: Record<string, any>, translate: typeof t = t): string {
   if (typeof row.agentAttention?.reason === 'string' && row.agentAttention.reason.trim()) return row.agentAttention.reason;
   if (row.agentAttention) return translate('sessions.board.signalAgent');

@@ -1871,6 +1871,11 @@ tr[data-chat]:hover { background: var(--surface-muted); cursor: pointer; }
   max-width: 100%;
 }
 
+.session-table-time {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
 #sessions-table .sessions-table-text-cell,
 #sessions-table .sessions-table-path-cell {
   max-width: 220px;
