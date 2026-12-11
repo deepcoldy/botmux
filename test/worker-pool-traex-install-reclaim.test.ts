@@ -857,7 +857,15 @@ describe('launch provenance', () => {
   }
 
   async function finishSnapshotContentCheck(ds: DaemonSession) {
-    await vi.waitFor(() => expect(observeTraexInstall(ds, 'traex').state).not.toBe('unknown'));
+    // The async content check hashes real release/snapshot files; under a
+    // saturated bun shard its event-loop/IO chain can exceed vitest's 1000ms
+    // waitFor default (the #4954 ~1003ms failures). Polling the state is the
+    // deterministic readiness barrier; give it the same bound as every other
+    // waitFor in this file instead of the tight default.
+    await vi.waitFor(
+      () => expect(observeTraexInstall(ds, 'traex').state).not.toBe('unknown'),
+      { timeout: 15_000 },
+    );
   }
 
   it('reclaims an idle reattached snapshot after the selected install advances', async () => {
@@ -1440,7 +1448,10 @@ describe('launch provenance', () => {
       for (let n = 0; n < 4; n++) expect(sweepTraexInstallChanges([ds], { cliId: 'traex' }, initial + n)).toBe(0);
       expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
       expect(observeTraexInstall(ds, 'traex', initial + 60000).state).toBe('unknown');
-      await vi.waitFor(() => expect(observeTraexInstall(ds, 'traex', initial + 60000).state).toBe('stale'));
+      await vi.waitFor(
+        () => expect(observeTraexInstall(ds, 'traex', initial + 60000).state).toBe('stale'),
+        { timeout: 15_000 },
+      );
       expect(sweepTraexInstallChanges([ds], { cliId: 'traex' }, initial + 60000)).toBe(1);
       expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
       ds.lastScreenStatus = 'idle';
@@ -2341,7 +2352,10 @@ describe.skipIf(process.platform !== 'linux' || !sleepBin.path)('launch provenan
     } });
     const worker = ds.worker as any;
     expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(0);
-    await vi.waitFor(() => expect(observeTraexInstall(ds, 'traex').state).toBe('stale'));
+    await vi.waitFor(
+      () => expect(observeTraexInstall(ds, 'traex').state).toBe('stale'),
+      { timeout: 15_000 },
+    );
     expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(1);
     await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' }), { timeout: 15_000 });
     expect(ds.worker).toBeNull();
