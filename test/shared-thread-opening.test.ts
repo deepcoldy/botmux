@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { SharedThreadClient, openSharedThread } from '../src/core/shared-thread-opening.js';
+import { SharedThreadClient, openSharedThread, isUnsupportedAppServerMethodError } from '../src/core/shared-thread-opening.js';
 import { WebSocketServer } from 'ws';
 import { once } from 'node:events';
 import type { Session } from '../src/types.js';
@@ -216,4 +216,35 @@ it('uses JSON-RPC 2.0 for requests, notifications and bootstrap error responses'
     client.close();
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
+});
+
+describe('isUnsupportedAppServerMethodError', () => {
+  const method = 'thread/turns/list';
+  const withCode = (code: number | undefined, message: string) =>
+    Object.assign(new Error(message), code === undefined ? {} : { code });
+
+  it('recognizes the standard JSON-RPC method-not-found code', () => {
+    expect(isUnsupportedAppServerMethodError(withCode(-32601, 'Method not found'), method)).toBe(true);
+  });
+
+  it('recognizes Codex decoder unknown-variant rejection (-32600)', () => {
+    const mapped = withCode(-32600, 'thread/turns/list: Invalid request: unknown variant `thread/turns/list`, expected one of `initialize`');
+    expect(isUnsupportedAppServerMethodError(mapped, method)).toBe(true);
+  });
+
+  it('does not treat an unknown parameter enum as a missing method', () => {
+    const mapped = withCode(-32600, 'thread/turns/list: Invalid request: unknown variant `definitelyUnknown`, expected one of `notLoaded`, `summary`, `full`');
+    expect(isUnsupportedAppServerMethodError(mapped, method)).toBe(false);
+  });
+
+  it('does not treat an arbitrary -32600 invalid-request error as a missing method', () => {
+    expect(isUnsupportedAppServerMethodError(withCode(-32600, 'Invalid request: missing field `threadId`'), method)).toBe(false);
+  });
+
+  it('does not treat non-RPC / transport errors as unsupported methods', () => {
+    expect(isUnsupportedAppServerMethodError(new Error('Shared server disconnected'), method)).toBe(false);
+    expect(isUnsupportedAppServerMethodError(withCode(-32603, 'Internal error'), method)).toBe(false);
+    expect(isUnsupportedAppServerMethodError(null, method)).toBe(false);
+    expect(isUnsupportedAppServerMethodError(undefined, method)).toBe(false);
+  });
 });

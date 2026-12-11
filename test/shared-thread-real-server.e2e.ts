@@ -4,7 +4,7 @@ import { mkdtempSync, existsSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { once } from 'node:events';
-import { SharedThreadClient, openSharedThread } from '../src/core/shared-thread-opening.js';
+import { SharedThreadClient, openSharedThread, isUnsupportedAppServerMethodError } from '../src/core/shared-thread-opening.js';
 import type { Session } from '../src/types.js';
 import { spawnLoadedSourceWorker } from './helpers/source-worker-boot.js';
 import { MockLlmServer } from './helpers/mock-llm-server/index.js';
@@ -86,7 +86,17 @@ it.skipIf(!codexBin)('hands the persisted thread to the real remote worker and e
     const read = await client.request('thread/read', { threadId, includeTurns: true });
     expect(read.thread.id).toBe(threadId);
     expect(JSON.stringify(read.thread.turns)).toContain('ACK-e2e-shared-worker');
-    const boundary = read.thread.turns.at(-1).id;
+    const latest = await client.request('thread/turns/list', {
+      threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded',
+    });
+    expect(latest.data).toEqual([expect.objectContaining({ id: read.thread.turns.at(-1).id, status: 'completed' })]);
+    const invalidEnum = await client.request('thread/turns/list', {
+      threadId, limit: 1, sortDirection: 'desc', itemsView: 'definitelyUnknown',
+    }).then(() => undefined, (error: unknown) => error);
+    expect(invalidEnum).toMatchObject({ code: -32600 });
+    expect(String((invalidEnum as Error).message)).toContain('unknown variant `definitelyUnknown`');
+    expect(isUnsupportedAppServerMethodError(invalidEnum, 'thread/turns/list')).toBe(false);
+    const boundary = latest.data[0].id;
     await client.request('turn/start', { threadId,
       input: [{ type: 'text', text: 'Reply with ACK-after-fork-boundary' }] });
     const sourceDeadline = Date.now() + 30000;

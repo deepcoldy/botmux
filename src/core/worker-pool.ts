@@ -42,7 +42,7 @@ import { cascadeTiming } from './cli-idle-wait.js';
 export { ensureClaudeFolderTrust } from './claude-folder-trust.js';
 import { clearWebhookToolCredential, forgetWebhookGitPreDispatchProcesses } from './webhook-tool-credential.js';
 import { configuredCliExecutionMode, isWorkerCliExecution, type WorkerCliExecution } from './cli-execution-mode.js';
-import { SharedThreadClient, openSharedThread } from './shared-thread-opening.js';
+import { SharedThreadClient, openSharedThread, isUnsupportedAppServerMethodError } from './shared-thread-opening.js';
 import { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
 export { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
 
@@ -22383,11 +22383,22 @@ async function forkFromSource(
       try {
         client = new SharedThreadClient(sourceEndpoint);
         await client.initialize();
-        const read = await client.request('thread/read', { threadId: lockedCliSessionId, includeTurns: true });
-        if (read?.thread?.id !== lockedCliSessionId || !Array.isArray(read.thread.turns)) {
-          return { ok: false, error: 'fork_source_unavailable' };
+        let last: { id?: string; status?: string } | undefined;
+        try {
+          const page = await client.request('thread/turns/list', {
+            threadId: lockedCliSessionId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded',
+          });
+          if (!Array.isArray(page?.data)) return { ok: false, error: 'fork_source_unavailable' };
+          last = page.data[0];
+        } catch (error) {
+          // Older shared App Servers may not support paginated turn reads.
+          if (!isUnsupportedAppServerMethodError(error, 'thread/turns/list')) throw error;
+          const read = await client.request('thread/read', { threadId: lockedCliSessionId, includeTurns: true });
+          if (read?.thread?.id !== lockedCliSessionId || !Array.isArray(read.thread.turns)) {
+            return { ok: false, error: 'fork_source_unavailable' };
+          }
+          last = read.thread.turns.at(-1);
         }
-        const last = read.thread.turns.at(-1);
         if (!last?.id) return { ok: false, error: 'not_started_yet' };
         // This is a SERVER-reported turn state (the shared App Server may be
         // driven by another client such as Codex Desktop/CLI while the local
@@ -22397,7 +22408,7 @@ async function forkFromSource(
         // strand the queued fork forever. The distinct code maps to a typed
         // "wait and resend" notice without entering that queue.
         if (last?.status === 'inProgress') return { ok: false, error: 'fork_source_turn_in_progress' };
-        sourceLastTurnId = last?.id;
+        sourceLastTurnId = last.id;
       } catch (error) {
         logger.warn(`Shared fork source read failed: ${String(error)}`);
         return { ok: false, error: 'fork_source_unavailable' };
