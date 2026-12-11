@@ -9,6 +9,7 @@ import {
   type IpcServerHandle,
 } from '../src/core/dashboard-ipc-server.js';
 import { daemonIpcAuthHeaders } from '../src/core/daemon-ipc-auth.js';
+import { withBotTurnAdmission } from '../src/core/bot-turn-mutation-gate.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import * as sessionStore from '../src/services/session-store.js';
 
@@ -32,6 +33,8 @@ async function postClose(sessionId: string, opts: {
   authRequired?: boolean;
   capability?: string;
   rootId?: string;
+  scheduledIdleCleanup?: boolean;
+  signal?: AbortSignal;
 } = {}): Promise<Response> {
   if (!handle) {
     if (opts.authRequired) setIpcAuthSecret(HOST_SECRET);
@@ -46,6 +49,10 @@ async function postClose(sessionId: string, opts: {
   const body: Record<string, unknown> = {};
   if (auth === 'capability') body.originCapability = opts.capability ?? CAP;
   if (opts.rootId) body.rootId = opts.rootId;
+  if (opts.scheduledIdleCleanup) {
+    body.idleCleanup = true;
+    body.idleCleanupSource = 'scheduled';
+  }
   const headers: HeadersInit = auth === 'signed'
     ? daemonIpcAuthHeaders({
       secret: HOST_SECRET,
@@ -59,10 +66,49 @@ async function postClose(sessionId: string, opts: {
     method: 'POST',
     headers,
     body: JSON.stringify(body),
+    signal: opts.signal,
   });
 }
 
 describe('POST /api/sessions/:sessionId/close', () => {
+  it('lets new turns through after a scheduled idle close cannot drain an earlier admission', async () => {
+    const larkAppId = 'app-idle-cleanup';
+    const sessionId = 's-idle-cleanup';
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({
+      session: { sessionId },
+      larkAppId,
+    } as any);
+    const closeSpy = vi.spyOn(workerPool, 'closeSession')
+      .mockResolvedValue({ ok: true, outcome: 'closed', alreadyClosed: false });
+    const hold = Promise.withResolvers<void>();
+    const admitted = Promise.withResolvers<void>();
+    const earlier = withBotTurnAdmission(larkAppId, async () => {
+      admitted.resolve();
+      await hold.promise;
+    });
+    await admitted.promise;
+    const cleanup = { auth: 'signed', authRequired: true, scheduledIdleCleanup: true } as const;
+
+    try {
+      const response = await postClose(sessionId, { ...cleanup, signal: AbortSignal.timeout(3_000) });
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({ ok: false, error: 'idle_cleanup_admission_busy' });
+      const next = vi.fn();
+      await withBotTurnAdmission(larkAppId, next);
+      expect(next).toHaveBeenCalledOnce();
+      expect(closeSpy).not.toHaveBeenCalled();
+    } finally {
+      hold.resolve();
+      await earlier;
+    }
+
+    const retried = await postClose(sessionId, cleanup);
+    expect(retried.status).toBe(200);
+    expect(closeSpy).toHaveBeenCalledExactlyOnceWith(sessionId, expect.objectContaining({
+      backgroundExecutionCleanup: true,
+    }));
+  });
+
   it('routes a trusted-host close through durable lifecycle control in primary mode', async () => {
     process.env.BOTMUX_COORDINATION_MODE = 'primary';
     vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({

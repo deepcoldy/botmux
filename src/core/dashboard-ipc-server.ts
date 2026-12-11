@@ -3933,6 +3933,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/close', async (req, res, params) => {
   }
   const initial = findSessionRecord(params.sessionId);
   const initiallyClosed = initial?.status === 'closed';
+  const scheduledIdleCleanup = isTrustedHostIpcRequest(req)
+    && body.idleCleanup === true && body.idleCleanupSource === 'scheduled';
   let codexArchiveReleaseTicket: CodexCleanupReleaseTicket | undefined;
   let archiveCodex = false;
   const closeCurrentGeneration = () => {
@@ -3940,8 +3942,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/close', async (req, res, params) => {
     archiveCodex = codexCleanupArchiveEnabled(findActiveBySessionId(params.sessionId)?.larkAppId ?? current?.larkAppId);
     return closeSession(params.sessionId, {
       archiveCodex,
-      ...(isTrustedHostIpcRequest(req) && body.idleCleanup === true && body.idleCleanupSource === 'scheduled'
-        ? { backgroundExecutionCleanup: true } : {}),
+      ...(scheduledIdleCleanup ? { backgroundExecutionCleanup: true } : {}),
       // Dashboard "close" and `botmux delete` are human closes (empty body); only
       // idle/auto cleanup (idleCleanup: true) stays resumable.
       ...(body.idleCleanup === true ? {} : { userClosed: true }),
@@ -3974,7 +3975,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/close', async (req, res, params) => {
     const archiveError = r.ok && (!initiallyClosed || initial?.codexCleanupArchive) ? await cleanupArchive() : undefined;
     return jsonRes(res, r.ok ? 200 : 502, { ...r, ...(archiveError ? { archiveError } : {}) });
   }
-  return withBotTurnMutation(larkAppId, async () => {
+  const closeAfterDrain = async () => {
     // Re-resolve only after every earlier admitted turn has drained. Explicit
     // close is the abandon boundary and may clear accepted FIFO, but it must
     // never clear a stale pre-drain snapshot while a turn is still preparing.
@@ -3984,7 +3985,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/close', async (req, res, params) => {
       // Manual re-close must revoke jobs preserved by automatic cleanup. Do
       // not return before the canonical durable close clears that marker.
       if (current.backgroundExecutionCleanupClosedAt
-        && !(isTrustedHostIpcRequest(req) && body.idleCleanup === true && body.idleCleanupSource === 'scheduled')) {
+        && !scheduledIdleCleanup) {
         await closeCurrentGeneration();
       }
       // A human re-close of a row that idle cleanup already closed is still the
@@ -4011,7 +4012,15 @@ ipcRoute('POST', '/api/sessions/:sessionId/close', async (req, res, params) => {
     const r = await closeCurrentGeneration();
     const archiveError = r.ok ? await cleanupArchive() : undefined;
     jsonRes(res, r.ok ? 200 : 502, { ...r, ...(archiveError ? { archiveError } : {}) });
+  };
+  if (!scheduledIdleCleanup) return withBotTurnMutation(larkAppId, closeAfterDrain);
+  // A long-running admission must not block new turns while a background sweep waits.
+  const mutation = await tryWithBotTurnMutation(larkAppId, 1_000, () => {
+    if (!req.aborted && !res.destroyed) return closeAfterDrain();
   });
+  if (!mutation.acquired && !res.destroyed) {
+    return jsonRes(res, 409, { ok: false, error: 'idle_cleanup_admission_busy' });
+  }
 });
 
 // Intentionally not proxied through the public Dashboard or the core-only
