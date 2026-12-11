@@ -71,9 +71,14 @@ export class InternalTaskInboxStore {
         if(replay==='conflict') {
           // Preserve the conflicting facts separately. RESULT must reach runtime
           // reconciliation even when its original event was already consumed.
+          // Schedule the conflict row under the IMMUTABLE original parent so a
+          // parent-ready epoch for the original task revives it; a rewritten
+          // parent in the replacement envelope is audit-only.
+          const identityRow=db.prepare('SELECT parent_task_id FROM internal_event_identity WHERE event_key=?').get(key) as {parent_task_id:string}|undefined;
+          const schedulingParent=identityRow?.parent_task_id ?? envelope.parentTaskId;
           const conflictKey=JSON.stringify(['conflict',key,fingerprint]);
           db.prepare('INSERT OR IGNORE INTO internal_inbox (event_key,fingerprint,payload,received_at,parent_id,status,reason,conflict_original_key) VALUES (?,?,?,?,?,?,?,?)')
-            .run(conflictKey,fingerprint,JSON.stringify(envelope),now,envelope.parentTaskId,envelope.kind==='RESULT'?'pending':'quarantined','event_fingerprint_conflict',key);
+            .run(conflictKey,fingerprint,JSON.stringify(envelope),now,schedulingParent,envelope.kind==='RESULT'?'pending':'quarantined','event_fingerprint_conflict',key);
         }
         db.exec('COMMIT');
         return replay;
@@ -100,7 +105,7 @@ export class InternalTaskInboxStore {
     return this.use(db=>{
       db.exec('BEGIN IMMEDIATE');
       try {
-        const rows=db.prepare("SELECT i.event_key,i.fingerprint,i.payload,i.attempts,i.conflict_original_key,i.status,i.reconcile_only,i.reconcile_attempts,(SELECT epoch FROM internal_inbox_ready r WHERE r.parent_id=i.parent_id) AS ready_epoch,ie.parent_task_id AS oi_parent,ie.task_id AS oi_task,ie.plan_revision AS oi_rev,ie.attempt AS oi_attempt,ie.source_app_id AS oi_source,ie.chat_id AS oi_chat,ie.root_id AS oi_root FROM internal_inbox i LEFT JOIN internal_event_identity ie ON ie.event_key=i.conflict_original_key WHERE i.status IN ('pending','deferred','retryable','processing') AND i.next_at<=? ORDER BY i.next_at,i.received_at,i.rowid LIMIT ?").all(now,limit) as Array<{event_key:string;fingerprint:string;payload:string;attempts:number;conflict_original_key:string|null;status:InternalInboxStatus;reconcile_only:number;reconcile_attempts:number;ready_epoch:number|null;oi_parent:string|null;oi_task:string|null;oi_rev:number|null;oi_attempt:number|null;oi_source:string|null;oi_chat:string|null;oi_root:string|null}>;
+        const rows=db.prepare("SELECT i.event_key,i.fingerprint,i.payload,i.attempts,i.conflict_original_key,i.status,i.reconcile_only,i.reconcile_attempts,(SELECT epoch FROM internal_inbox_ready r WHERE r.parent_id=COALESCE(ie.parent_task_id,i.parent_id)) AS ready_epoch,ie.parent_task_id AS oi_parent,ie.task_id AS oi_task,ie.plan_revision AS oi_rev,ie.attempt AS oi_attempt,ie.source_app_id AS oi_source,ie.chat_id AS oi_chat,ie.root_id AS oi_root FROM internal_inbox i LEFT JOIN internal_event_identity ie ON ie.event_key=i.conflict_original_key WHERE i.status IN ('pending','deferred','retryable','processing') AND i.next_at<=? ORDER BY i.next_at,i.received_at,i.rowid LIMIT ?").all(now,limit) as Array<{event_key:string;fingerprint:string;payload:string;attempts:number;conflict_original_key:string|null;status:InternalInboxStatus;reconcile_only:number;reconcile_attempts:number;ready_epoch:number|null;oi_parent:string|null;oi_task:string|null;oi_rev:number|null;oi_attempt:number|null;oi_source:string|null;oi_chat:string|null;oi_root:string|null}>;
         const claims:InternalInboxClaim[]=[];
         for(const row of rows){
           let envelope:InternalTaskEnvelope;
@@ -116,8 +121,11 @@ export class InternalTaskInboxStore {
           }
           const token=randomUUID();
           const claimEpoch=row.ready_epoch ?? 0;
+          // Conflict rows are scheduled under the immutable original parent;
+          // self-heal any row still carrying a replacement parent.
+          const schedulingParent=row.oi_parent ?? envelope.parentTaskId;
           db.prepare("UPDATE internal_inbox SET status='processing',attempts=attempts+?,reconcile_only=?,next_at=?,claim_token=?,parent_id=?,claim_epoch=? WHERE event_key=?")
-            .run(reconcileOnly?0:1,reconcileOnly?1:0,now+leaseMs,token,envelope.parentTaskId,claimEpoch,row.event_key);
+            .run(reconcileOnly?0:1,reconcileOnly?1:0,now+leaseMs,token,schedulingParent,claimEpoch,row.event_key);
           const originalIdentity: InternalEventIdentity | undefined = row.oi_parent
             ? { parentTaskId: row.oi_parent, taskId: row.oi_task!, planRevision: row.oi_rev!, attempt: row.oi_attempt!, sourceAppId: row.oi_source!, chatId: row.oi_chat, rootId: row.oi_root }
             : undefined;
@@ -143,7 +151,8 @@ export class InternalTaskInboxStore {
         // not revive a suspended row. Requeue it with a fresh budget instead of
         // stranding it; the mutation path is idempotent via inbound/fact markers.
         if(status==='suspended' && typeof claim.epoch==='number'){
-          const epochRow=db.prepare('SELECT epoch FROM internal_inbox_ready WHERE parent_id=?').get(claim.envelope.parentTaskId) as {epoch:number}|undefined;
+          const fenceParent=claim.originalIdentity?.parentTaskId ?? claim.envelope.parentTaskId;
+          const epochRow=db.prepare('SELECT epoch FROM internal_inbox_ready WHERE parent_id=?').get(fenceParent) as {epoch:number}|undefined;
           const currentEpoch=epochRow?.epoch ?? 0;
           if(currentEpoch>claim.epoch){
             const requeue=db.prepare("UPDATE internal_inbox SET status='pending',attempts=0,reconcile_attempts=0,reconcile_only=0,next_at=0,reason=NULL,claim_token=NULL WHERE event_key=? AND fingerprint=? AND status='processing' AND claim_token=?")
@@ -170,7 +179,10 @@ export class InternalTaskInboxStore {
         const previous=db.prepare('SELECT epoch FROM internal_inbox_ready WHERE parent_id=?').get(parentTaskId) as {epoch:number}|undefined;
         if(!previous||epoch>previous.epoch){
           db.prepare('INSERT INTO internal_inbox_ready(parent_id,epoch) VALUES (?,?) ON CONFLICT(parent_id) DO UPDATE SET epoch=excluded.epoch').run(parentTaskId,epoch);
-          db.prepare("UPDATE internal_inbox SET status='pending',attempts=0,reconcile_attempts=0,reconcile_only=0,next_at=?,reason=NULL WHERE parent_id=? AND status IN ('deferred','retryable','suspended')").run(now,parentTaskId);
+          // Revive rows scheduled under this parent, plus conflict rows whose
+          // immutable original identity belongs to this parent even if a
+          // rewritten replacement parent was recorded at intake/claim time.
+          db.prepare("UPDATE internal_inbox SET status='pending',attempts=0,reconcile_attempts=0,reconcile_only=0,next_at=?,reason=NULL WHERE status IN ('deferred','retryable','suspended') AND (parent_id=? OR EXISTS (SELECT 1 FROM internal_event_identity ie WHERE ie.event_key=internal_inbox.conflict_original_key AND ie.parent_task_id=?))").run(now,parentTaskId,parentTaskId);
         }
         db.exec('COMMIT');
       }catch(error){db.exec('ROLLBACK');throw error;}

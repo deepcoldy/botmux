@@ -100,4 +100,28 @@ describe('conflict attribution always prefers immutable intake identity', () => 
     expect(freshRuntime.hasProcessedReport(conflict, 'b'.repeat(64), { originalEventKey: JSON.stringify(['main', 'w', 'E']), originalIdentity: { parentTaskId: 'p', taskId: 'a', planRevision: 1, attempt: 1, sourceAppId: 'w', chatId: 'g', rootId: 'root-a' } })).toBe(true);
     expect(claim).toBeUndefined();
   });
+
+  it('parent-rewritten conflict row is revived by the original parent ready and reconciles', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'internal-conflict-parent-')); dirs.push(dir);
+    const runtime = new InternalTaskRuntimeStore(dir, 'main');
+    const inbox = new InternalTaskInboxStore(dir, 'main');
+    runtime.transition({ kind: 'plan', parentTaskId: 'p', eventId: 'plan', planRevision: 1, tasks: [a] });
+    // Route deliberately not bound yet: both reports park.
+    const original: InternalTaskEnvelope = envelope({});
+    inbox.accept(original, 'a'.repeat(64));
+    const rewrittenParent: InternalTaskEnvelope = envelope({ parentTaskId: 'Q' });
+    expect(inbox.accept(rewrittenParent, 'b'.repeat(64))).toBe('conflict');
+
+    const parked = new InternalTaskConsumer({ getResources: () => ({ inbox, runtime }), baseDelayMs: 10, maxAttempts: 1 });
+    parked.start(); await vi.advanceTimersByTimeAsync(100); parked.stop();
+    expect(inbox.receipt(original)).toMatchObject({ status: 'suspended' });
+
+    // Bind the ORIGINAL parent route, bumping its ready epoch, then restart.
+    runtime.bindExecutionRoute('p', 'a', 1, 1, { producerId: 'w', chatId: 'g', rootId: 'root-a' });
+    const resumed = new InternalTaskConsumer({ getResources: () => ({ inbox: new InternalTaskInboxStore(dir, 'main'), runtime: new InternalTaskRuntimeStore(dir, 'main') }), baseDelayMs: 10 });
+    resumed.start(); await vi.advanceTimersByTimeAsync(400); resumed.stop();
+
+    const restored = new InternalTaskRuntimeStore(dir, 'main');
+    expect(restored.snapshot('p')?.reconciledOperations).toContain('op-a');
+  });
 });
