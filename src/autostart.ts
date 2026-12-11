@@ -75,6 +75,11 @@ const WATCHDOG_SERVICE_NAME = 'botmux-watchdog.service';
 const WATCHDOG_TIMER_NAME = 'botmux-watchdog.timer';
 const WATCHDOG_INTERVAL_SEC = 30;
 const WATCHDOG_STOP_INTENT_FILE = 'watchdog-stopped';
+// Separate, mac `autostart disable`-scoped suppression. Unlike
+// watchdog-stopped (an explicit `botmux stop` intent cleared by start/restart),
+// this survives a disable whose launchd unload could not be positively
+// confirmed and is cleared only by an explicit `autostart enable` re-arm.
+const WATCHDOG_DISABLE_INTENT_FILE = 'watchdog-disabled';
 const WINDOWS_FALLBACK_PATH = '%SystemRoot%\\System32;%SystemRoot%;%SystemRoot%\\System32\\Wbem';
 
 /**
@@ -191,6 +196,30 @@ export function markWatchdogStopped(configDir: string): void {
 
 export function clearWatchdogStopped(configDir: string): void {
   const path = watchdogStopIntentPath(configDir);
+  if (existsSync(path)) unlinkSync(path);
+}
+
+function watchdogDisableIntentPath(configDir: string): string {
+  return join(configDir, WATCHDOG_DISABLE_INTENT_FILE);
+}
+
+/**
+ * Whether the macOS `autostart disable` path armed watchdog suppression. The
+ * periodic `__watchdog` tick checks this so an agent that survives an
+ * inconclusive launchd unload (or a `print` false-negative) cannot resurrect
+ * the fleet until the user explicitly re-enables autostart.
+ */
+export function watchdogDisableRequested(configDir: string): boolean {
+  return existsSync(watchdogDisableIntentPath(configDir));
+}
+
+export function markWatchdogDisabled(configDir: string): void {
+  mkdirSync(configDir, { recursive: true });
+  writeFileSync(watchdogDisableIntentPath(configDir), `${new Date().toISOString()}\n`, { mode: 0o600 });
+}
+
+export function clearWatchdogDisabled(configDir: string): void {
+  const path = watchdogDisableIntentPath(configDir);
   if (existsSync(path)) unlinkSync(path);
 }
 
@@ -797,6 +826,14 @@ function withMacAutostartLock<T>(configDir: string, fn: () => T): T {
 }
 
 function enableMac(opts: AutostartOpts): void {
+  // Re-enabling lifts any disable-scoped watchdog suppression left by a prior
+  // `autostart disable` (including one whose unload was inconclusive). It does
+  // NOT touch watchdog-stopped, which belongs to an explicit `botmux stop`.
+  try {
+    clearWatchdogDisabled(opts.configDir);
+  } catch {
+    /* best-effort; the freshly bootstrapped watchdog is authoritative */
+  }
   const path = plistPath();
   mkdirSync(dirname(path), { recursive: true });
   mkdirSync(opts.logDir, { recursive: true });
@@ -881,37 +918,33 @@ function enableMacWatchdog(opts: AutostartOpts): void {
 }
 
 /**
- * Remove the watchdog agent. Returns an Error when the label is still
- * registered after the unload attempt. In that case the plist is deliberately
- * KEPT: the periodic job is still live this session, so deleting the file and
- * reporting success would be a false "disabled" — the survivor keeps ticking
- * and can resurrect the fleet. Keeping the plist keeps inspectAutostart()
- * honest (still enabled) and lets a retry finish.
+ * Remove the watchdog agent. Returns an Error when the label is positively
+ * still registered after the unload attempt; in that case the plist is
+ * deliberately KEPT so inspectAutostart() stays honest and a retry can finish.
  *
- * `launchctl print` is treated as advisory rather than authoritative: it can
- * false-negative on a transient launchd/domain error while the job is loaded.
- * We therefore always make one best-effort bootout/unload and re-check. On a
- * confirmed survivor we also write the stop-intent marker so even the orphaned
- * tick no-ops until an explicit `start`/`restart` clears it.
+ * `launchctl print` is advisory and can false-negative on a transient
+ * launchd/domain error. To make the safety invariant independent of probe
+ * reliability, arm the dedicated `watchdog-disabled` suppression marker FIRST:
+ * every surviving/racing tick then no-ops until an explicit `autostart enable`
+ * clears it. This is separate from `watchdog-stopped` (an explicit `botmux
+ * stop` intent) so re-enable never erases a real stop.
  */
 function removeMacWatchdog(configDir: string): Error | undefined {
   const path = watchdogPlistPath();
-  // Remove the watchdog FIRST so a periodic tick cannot resurrect the fleet
-  // while (or right after) the daemon plist is being removed. Always attempt
-  // the unload: on a genuinely absent label bootout/unload just fail with
-  // not-found and are harmless (stdio is piped).
+  try {
+    markWatchdogDisabled(configDir);
+  } catch {
+    /* best-effort neutralization; the loud error + manual command remain */
+  }
+  // Always attempt the unload: on a genuinely absent label bootout/unload just
+  // fail with not-found and are harmless (stdio is piped).
   const wasLoaded = launchctlIsLoadedLabel(WATCHDOG_LABEL);
   launchctlBootoutLabel(WATCHDOG_LABEL, path);
   const stillLoaded = launchctlIsLoadedLabel(WATCHDOG_LABEL);
   if (stillLoaded) {
-    console.warn(`⚠️  launchctl 卸载崩溃守护失败；保留 plist 以便重试，本会话内该守护可能仍在运行。可手动执行:`);
+    console.warn(`⚠️  launchctl 卸载崩溃守护失败；保留 plist 以便重试，本会话内该守护可能仍在运行（已临时抑制其自动拉起）。可手动执行:`);
     console.warn(`     launchctl bootout gui/${userInfo().uid}/${WATCHDOG_LABEL}`);
     console.warn(`     rm -f ${path}`);
-    try {
-      markWatchdogStopped(configDir);
-    } catch {
-      /* best-effort neutralization; the loud error + manual command remain */
-    }
     return new Error(
       `launchctl 无法卸载崩溃守护 ${WATCHDOG_LABEL}（bootout 与 unload 均失败）；已保留 ${path}，请按上面的命令处理后重试`,
     );

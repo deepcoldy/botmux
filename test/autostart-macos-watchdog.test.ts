@@ -361,8 +361,46 @@ describe('macOS autostart enable/disable/status', () => {
 
     expect(existsSync(watchdogPlist())).toBe(true);
     expect(state.loaded.has(WATCHDOG_LABEL)).toBe(true);
-    expect(existsSync(join(home, '.botmux', 'watchdog-stopped'))).toBe(true);
+    // The disable-scoped suppression marker is armed (NOT the botmux-stop marker).
+    expect(existsSync(join(home, '.botmux', 'watchdog-disabled'))).toBe(true);
+    expect(existsSync(join(home, '.botmux', 'watchdog-stopped'))).toBe(false);
     expect(warnSpy.mock.calls.some((c: unknown[]) => String(c[0]).includes('bootout'))).toBe(true);
+  });
+
+  it('P2-2c: print false-negative + unload failure combo is neutralized by the disable marker', () => {
+    // Every launchctl probe/command fails while the registry still holds the
+    // label. The code cannot positively confirm survival, but it must not leave
+    // a resurrecting watchdog: the watchdog-disabled marker is armed and the
+    // tick gate honors it. (The command may report success once print lies
+    // "absent"; the marker is what guarantees safety.)
+    mkdirSync(agentsDir(), { recursive: true });
+    writeFileSync(watchdogPlist(), '<plist/>');
+    state.loaded.add(WATCHDOG_LABEL);
+    state.printFail = true;
+    state.failBootout = true;
+
+    expect(() => disableAutostart(opts())).not.toThrow();
+    expect(existsSync(join(home, '.botmux', 'watchdog-disabled'))).toBe(true);
+  });
+
+  it('P2-3: a successful re-enable clears the disable marker so the watchdog is armed again', () => {
+    // Recovery sequence from the review: failed disable arms marker → retry
+    // disable succeeds after launchd recovers → enable re-arms and clears it.
+    mkdirSync(agentsDir(), { recursive: true });
+    writeFileSync(watchdogPlist(), '<plist/>');
+    state.loaded.add(WATCHDOG_LABEL);
+    state.failBootout = true;
+    expect(() => disableAutostart(opts())).toThrow();
+    expect(existsSync(join(home, '.botmux', 'watchdog-disabled'))).toBe(true);
+
+    state.failBootout = false;
+    expect(() => disableAutostart(opts())).not.toThrow();
+    // A successful disable does not itself clear the suppression (a lying print
+    // must not reopen the hole); only an explicit enable re-arm clears it.
+    expect(existsSync(join(home, '.botmux', 'watchdog-disabled'))).toBe(true);
+
+    enableAutostart(opts());
+    expect(existsSync(join(home, '.botmux', 'watchdog-disabled'))).toBe(false);
   });
 
   it('P2-2b: a `print` false-negative still attempts unload and succeeds once bootout works', () => {

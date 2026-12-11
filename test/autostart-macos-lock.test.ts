@@ -14,13 +14,14 @@
  * absent on Linux); only the lock timing/ordering is asserted.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir, userInfo } from 'node:os';
+import { delimiter, join } from 'node:path';
 import { disableAutostart, refreshAutostart } from '../src/autostart.js';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
 let home: string;
+let fakeLaunchctlLog: string;
 
 function opts() {
   return {
@@ -81,6 +82,25 @@ describe('macOS autostart lock serializes across processes', () => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
     vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // Isolate launchctl: a temp PATH-first fake NEVER talks to the host launchd
+    // GUI domain (critical on real macOS, where the real command would
+    // bootout/bootstrap the user's actual com.botmux.* agents). `print`
+    // reports absent (exit 3); mutating commands succeed.
+    const fakeBin = join(home, 'fake-bin');
+    mkdirSync(fakeBin, { recursive: true });
+    fakeLaunchctlLog = join(home, 'launchctl-calls.log');
+    const fake = join(fakeBin, 'launchctl');
+    writeFileSync(fake, `#!/bin/sh
+echo "$@" >> "${fakeLaunchctlLog}"
+case "$1" in
+  print) exit 3 ;;
+  *) exit 0 ;;
+esac
+`);
+    chmodSync(fake, 0o755);
+    vi.stubEnv('PATH', `${fakeBin}${delimiter}${process.env.PATH ?? ''}`);
+    vi.stubEnv('FAKE_LAUNCHCTL_LOG', fakeLaunchctlLog);
   });
 
   afterEach(() => {
@@ -88,6 +108,10 @@ describe('macOS autostart lock serializes across processes', () => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
   });
+
+  function launchctlCallLog(): string {
+    return existsSync(fakeLaunchctlLog) ? readFileSync(fakeLaunchctlLog, 'utf8') : '';
+  }
 
   it('refresh waits for a lock held by another process instead of racing', async () => {
     mkdirSync(agentsDir(), { recursive: true });
@@ -129,5 +153,10 @@ describe('macOS autostart lock serializes across processes', () => {
     expect(elapsed).toBeGreaterThanOrEqual(800);
     expect(existsSync(watchdogPlist)).toBe(false);
     expect(existsSync(daemonPlist)).toBe(false);
+    // Guardrail: every launchctl invocation was intercepted by the PATH-first
+    // fake and addressed the temp GUI domain label, never the host's launchd.
+    const log = launchctlCallLog();
+    expect(log).toContain(`gui/${userInfo().uid}/com.botmux.watchdog`);
+    expect(log).toContain('bootout');
   }, 30_000);
 });
