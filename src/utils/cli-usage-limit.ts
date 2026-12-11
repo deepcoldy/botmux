@@ -56,7 +56,7 @@ export type CliUsageLimitDetection = CliUsageLimitState | CliUsageLimitNotDetect
 const USAGE_LIMIT_PATTERNS = [
   /\bhit (?:your )?(?:usage )?limits?\b/i,
   /\busage limits?.*(?:reached|exceeded|try again)\b/i,
-  /\b(?:quota|limit) (?:reached|exceeded)\b/i,
+  /\b(?:quota|limit)[ \t]+(?:reached|exceeded)\b/i,
   /\b(?:reached|exceeded) (?:your )?(?:usage )?(?:limit|quota)\b/i,
 ];
 

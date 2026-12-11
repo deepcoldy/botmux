@@ -52,6 +52,7 @@ import { messageMentionsBot } from './message-parser.js';
 import { validateModelPin } from '../../core/model-pin.js';
 import { canOperate, canTalk, canRunDaemonCommand, humanCanRunDaemonCommand } from './event-dispatcher.js';
 import { isBotAdmin } from './grant-owner.js';
+import { CLI_RUNTIME_UPGRADE_ACTION, handleCliRuntimeUpgradeClick } from '../../core/cli-runtime-update.js';
 import { handleTmuxUpgradeCardAction, isTmuxUpgradeAction } from '../../core/tmux-upgrade.js';
 import { updateMessage, deleteMessage, replyMessage, sendMessage, sendUserMessage, sendEphemeralCard, deleteEphemeralCard, getMessageDetail, getChatModeStrict, getCachedChatModeStrict, isHumanOpenId, resolveUserUnionId as defaultResolveUserUnionId } from './client.js';
 import { buildSessionCard, buildStreamingCard, buildTuiPromptCard, buildTuiPromptProcessingCard, buildGrantResultCard, buildGrantRequesterNoticeCard, getCliDisplayName, truncateContent, buildConfigCard, buildConfigQuotaCard, buildConfigTextCard, CONFIG_UNSET, buildRepoSelectCard, frozenIdleLabel, STREAMING_CARD_PATCH_VERSION } from './card-builder.js';
@@ -2101,6 +2102,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     st.restartedBrowsers = [...new Set([...(st.restartedBrowsers ?? []), bundleId])];
     logger.info(`[overload] browser ${label} restarted by owner ${operatorOpenId} (relaunched=${result.relaunched})`);
     return JSON.parse(buildOverloadAlertCard(st));
+  }
+  if (value?.action === CLI_RUNTIME_UPGRADE_ACTION && larkAppId) {
+    return handleCliRuntimeUpgradeClick({
+      larkAppId, operatorOpenId, messageId: cardMessageId, nonce: value.nonce,
+    }, localeForBot(larkAppId));
   }
   // ─── tmux 升级提醒卡（tmux_upgrade_*）────────────────────────────────────
   // 不绑 session。管理员闸门 + 卡片 nonce + 同时只跑一个任务都在 advisor 里；

@@ -2,6 +2,7 @@ import { createHmac, randomBytes } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { GatewayTrustedTurnIdentity } from './gateway.js';
+import { parseScheduledTurnId } from '../../scheduled-turn-id.js';
 
 export type GatewayResultEgressPolicy = Record<string, readonly string[]>;
 
@@ -14,6 +15,7 @@ export function resultAuthorityScope(identity: GatewayTrustedTurnIdentity | unde
     identity?.turnId, identity?.identityTurnId, identity?.dispatchAttempt,
     identity?.caller?.requestUserOpenId, identity?.caller?.requestUserUnionId,
     identity?.caller?.requestLarkAppId, identity?.caller?.senderType, identity?.caller?.source,
+    identity?.caller?.taskId,
     identity?.sessionOrigin?.bindingId, identity?.sessionOrigin?.runtime?.runtimeId,
     identity?.sessionOrigin?.runtime?.epoch, identity?.sessionOrigin?.execution,
     identity?.sessionOrigin?.operationId,
@@ -121,7 +123,7 @@ export function hostResultDeliveryId(input: {
   identity: GatewayTrustedTurnIdentity;
   originalDeliveryId: string;
 }): string {
-  if (!input.sessionId || !hasTrustedResultHuman(input.identity)
+  if (!input.sessionId || !hasTrustedResultPrincipal(input.identity)
     || typeof input.originalDeliveryId !== 'string'
     || !/^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/.test(input.originalDeliveryId.trim())) {
     throw new Error('invalid_protected_result_delivery_scope');
@@ -153,11 +155,19 @@ export function requiresResultIsolation(
   return !!tools?.length && (toolName === undefined || tools.includes(toolName));
 }
 
-export function hasTrustedResultHuman(identity: GatewayTrustedTurnIdentity | undefined): boolean {
+/** The provider is host-owned: this validates its admitted execution identity,
+ * never tool arguments or a model-supplied schedule marker. A scheduled run may
+ * submit protected work, but this is not an original-message read grant. */
+export function hasTrustedResultPrincipal(identity: GatewayTrustedTurnIdentity | undefined): boolean {
   return typeof identity?.turnId === 'string' && /^[A-Za-z0-9._:-]{1,200}$/.test(identity.turnId)
     && (!identity.identityTurnId || identity.identityTurnId === identity.turnId)
     && identity.caller?.senderType === 'user'
-    && identity.caller.source === undefined
+    && (identity.caller.source === 'schedule_creator'
+      ? typeof identity.caller.taskId === 'string'
+        && parseScheduledTurnId(identity.turnId) === identity.caller.taskId
+        && typeof identity.caller.requestUserOpenId === 'string'
+      : identity.caller.source === undefined && identity.caller.taskId === undefined
+        && !identity.turnId.startsWith('schedule:'))
     && typeof identity.caller.requestUserUnionId === 'string'
     && /^on_[A-Za-z0-9_-]{1,200}$/.test(identity.caller.requestUserUnionId)
     && typeof identity.caller.requestLarkAppId === 'string'

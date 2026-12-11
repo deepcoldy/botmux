@@ -3,6 +3,7 @@ import {
   localJumpTargets, prepareLocalAddressContent, sanitizeLocalAddressNode, sanitizeLocalAddressText,
 } from '../src/im/lark/local-address-policy.js';
 import { isHostCapabilityLink } from '../src/core/host-capability-link.js';
+import { INLINE_LABEL_SCAN_WORK_BUDGET } from '../src/services/link-ref-extractor.js';
 
 // Construct UNC paths with ordinary escapes rather than String.raw templates:
 // the Bun test engine re-escapes a non-ASCII character that directly follows a
@@ -443,5 +444,241 @@ describe('local address presentation policy', () => {
     expect(output).toContain('完整报告');
     expect(output).not.toMatch(/\]\(|https?:/);
     expect(sanitizeLocalAddressText(output)).toBe(output);
+  });
+
+  describe('dense bracket input (#5033)', () => {
+    const remote = '](https://example.test/path)';
+    const timed = (text: string): string => {
+      const started = Date.now();
+      const output = sanitizeLocalAddressText(text);
+      expect(Date.now() - started).toBeLessThan(1000);
+      return output;
+    };
+
+    // Past the label-scan budget the rest of the text is not read as links:
+    // every destination is replaced and remaining ']' become spaces, so
+    // nothing left can close a link.
+    it('keeps a 1MB consecutive bracket run with a remote link fast and readable', () => {
+      const text = '['.repeat(1024 * 1024) + remote;
+      expect(timed(text)).toBe('['.repeat(1024 * 1024) + ' （未提供可访问链接）');
+    });
+
+    it('bounds the escaped pseudo-close and escaped opener variants', () => {
+      const closers = '['.repeat(349_000) + String.raw`\]`.repeat(349_000) + remote;
+      expect(timed(closers)).toBe('['.repeat(349_000) + String.raw`\]`.repeat(349_000) + ' （未提供可访问链接）');
+      const openers = String.raw`\[`.repeat(500_000) + ']';
+      expect(timed(openers)).toBe(String.raw`\[`.repeat(500_000) + ' ');
+    });
+
+    it('charges titles that fail late behind many escaped openers', () => {
+      // Every escaped opener starts a candidate that shares one label end, one
+      // destination and one long title that only fails at its inner '('. The
+      // label scans alone stay under the budget, so only the title charge
+      // makes the walk stop and leave the rest as plain text.
+      const output = timed('[' + String.raw`\[`.repeat(2_000) + '](x (' + 'a'.repeat(600_000) + '(');
+      expect(output).not.toContain('](');
+    });
+
+    it('charges a destination that fails early only for what it read', () => {
+      const text = '[x](<<example>)\n'.repeat(10) + 'notes '.repeat(150_000) + '\n\n[docs](https://example.test/a)';
+      expect(timed(text)).toBe(text);
+    });
+
+    const dense = '['.repeat(5_000) + ' ';
+    it.each([
+      ['inline link', '[技能](./SKILL.md)', './SKILL.md'],
+      ['image title with brackets inside a label', '[outer ![img](./p.png "' + '['.repeat(4_120) + '")](./SKILL.md)', './'],
+      ['bracket pair inside a label', '[outer [inner] text](./local.txt)', './local.txt'],
+      ['unfinished destination', '[a](./folder/SKILL.md', './folder'],
+      ['unfinished angle destination', '[a](</tmp/My Skills/a.md', 'Skills/a.md'],
+      ['destination with escaped parentheses', String.raw`[a](./dr\)aft.md)`, 'aft.md'],
+      ['angle destination with an escaped >', String.raw`[a](<./dr\>aft.md>)`, 'aft.md'],
+      ['angle destination containing a link tail', '[a](<./dir/[x](https://example.com/sub.md>)', 'sub.md'],
+      ['link to an image key', '![k](img_v3_02aa_1234)', 'img_v3_02aa_1234'],
+      ['remote destination', '[a](https://example.com/x)', 'https://example.com/x'],
+      ['remote destination with quoted brackets', String.raw`[a](<https://example.test/q?filter='[status]'>)`, 'example.test'],
+      ['remote link glued to a local one', '[r](https://example.com/p)[l](/home/someone/a.txt)', '/home/someone'],
+      ['path glued after a remote link', '[r](https://example.com/p)/home/someone/a.txt', '/home/someone'],
+      ['link inside a remote destination', '[a](https://example.com/[b](./secret.md)', 'secret.md'],
+      ['workspace destination running into later links', '[x](' + process.cwd() + '/src/a.ts([a](https://example.com/[b](./secret.md)', 'secret.md'],
+      ['endpoint with wide bracket padding', '[          ::1   ]:8080', '8080'],
+      ['local reference definition', '[a][x]\n\n[x]: ./draft.md', './draft.md'],
+    ])('masks a local %s after the budget engages', (_name, tail, secret) => {
+      expect(timed(dense + tail)).not.toContain(secret);
+    });
+
+    it.each([
+      ['an inline link', '[a](./x.md)'],
+      ['a reference link inside a blockquote', '> see [link][x]\n>\n> [x]: ./draft.md'],
+      ['a shortcut reference', '[x]\n\n[x]: https://example.com/a'],
+      ['an escaped closer', String.raw`[a\\](./x.md)`],
+      ['a URL bracket pair naming a local definition', 'see https://example.com/q?[x] end\n\n> [x]: ./draft.md'],
+      ['an empty inline link inside a URL', 'see https://example.com/[x]() end'],
+    ])('leaves no closing bracket for %s after the budget engages', (_name, tail) => {
+      expect(timed(dense + tail)).not.toMatch(/(?<!\\)(?:\\\\)*\]/);
+    });
+
+    it.each([
+      ['the label of a remote link', '[docs](https://example.com/x) tail', 'docs （未提供可访问链接） tail'],
+      ['brackets in a bare remote URL', 'see https://example.com/q?a[0]=1&b[x][y]=2 end', 'https://example.com/q?a[0]=1&b[x][y]=2 end'],
+      ['brackets in a protocol-relative URL', 'see //example.com/q?filter[status]=open end', '//example.com/q?filter[status]=open end'],
+    ])('keeps the text of %s after the budget engages', (_name, tail, kept) => {
+      expect(timed(dense + tail)).toContain(kept);
+    });
+
+    it('keeps a local IPv6 URL whole so it is still masked after the budget engages', () => {
+      const output = timed(dense + 'see http://[::1]:3000/home/someone/x and [::1]:8080');
+      expect(output).not.toMatch(/::1|someone|8080/);
+      // A local endpoint line is also a local definition named "::1".
+      const defined = timed(dense + '\n\n[::1]:8080\n\nsee http://[::1]:3000/home/someone/x');
+      expect(defined).not.toMatch(/::1|someone|8080/);
+    });
+
+    it('does not keep an IPv6 label that names a local definition after the budget engages', () => {
+      const output = timed(dense + '> see [2001:db8::1]\n>\n> [2001:db8::1]: ./draft.md');
+      expect(output).not.toContain('[2001:db8::1]');
+    });
+
+    it('masks a local image whose opener is where the label walk stops', () => {
+      // Opener i of an unclosed run is charged (text length - i). Pick a run
+      // length and trailing padding so the budget is first exceeded right
+      // after the last opener of the run, i.e. the walk stops at the image.
+      const image = ' ![x](./p.png)';
+      const charged = (openers: number, length: number) => openers * length - (openers * (openers - 1)) / 2;
+      let text = '';
+      for (let run = 1; !text; run++) {
+        for (let pad = 0; pad < 4_000 && !text; pad++) {
+          const length = run + image.length + pad;
+          if (charged(run - 1, length) <= INLINE_LABEL_SCAN_WORK_BUDGET
+            && charged(run, length) > INLINE_LABEL_SCAN_WORK_BUDGET) text = '['.repeat(run) + image + ' '.repeat(pad);
+        }
+      }
+      expect(timed(text)).not.toContain('./p.png');
+    });
+
+    it('keeps a remote URL whole when the label walk stops inside it', () => {
+      // Same search as above: the walk stops at the '[' of the query.
+      const url = ' see https://example.com/q?filter[status]=open end';
+      const charged = (openers: number, length: number) => openers * length - (openers * (openers - 1)) / 2;
+      let text = '';
+      for (let run = 1; !text; run++) {
+        for (let pad = 0; pad < 4_000 && !text; pad++) {
+          const length = run + url.length + pad;
+          if (charged(run - 1, length) <= INLINE_LABEL_SCAN_WORK_BUDGET
+            && charged(run, length) > INLINE_LABEL_SCAN_WORK_BUDGET) text = '['.repeat(run) + url + ' '.repeat(pad);
+        }
+      }
+      expect(timed(text)).toContain('https://example.com/q?filter[status]=open end');
+    });
+
+    it('replaces a kept remote destination when the walk stops right after it', () => {
+      // A run of openers leaves the walk just under the budget; reading the
+      // remote link then crosses it, so the walk stops at the '[' inside its
+      // query. Opener i of the run is charged (length - i); the link is charged
+      // 2 for its label plus the distance from its label end to its ')'.
+      const link = (pad: number) => ` [a](<https://example.test/q?${'x'.repeat(pad)}&filter='[status]'>)`;
+      const budget = INLINE_LABEL_SCAN_WORK_BUDGET;
+      let text = '';
+      // Long runs keep the URL short; a very long URL is slow for reasons
+      // unrelated to this walk.
+      for (let run = 300; !text && run < 2_000; run++) {
+        const base = run + link(0).length;
+        const pad = Math.floor((budget - 2 + (run * (run - 1)) / 2) / run) - base;
+        if (pad < 0 || pad > 30_000) continue;
+        const before = run * (base + pad) - (run * (run - 1)) / 2 + 2;
+        const after = before + link(pad).indexOf('>)') + 1 - 3;
+        if (before <= budget && after > budget) text = '['.repeat(run) + link(pad);
+      }
+      expect(text).not.toBe('');
+      // This input is constructed to land exactly on the work budget, so its
+      // wall time can approach the timing guard on a loaded runner. The point
+      // here is the boundary replacement; the DoS timing is covered by the
+      // 1 MiB cases above with a wide margin.
+      expect(sanitizeLocalAddressText(text)).not.toContain('example.test');
+    });
+
+    it('replaces a kept remote destination when openers inside it use up the budget', () => {
+      const text = ' [a](<https://example.test/' + '['.repeat(200) + "?filter='[status]'>)" + 'y'.repeat(100_000);
+      expect(timed(text)).not.toContain('example.test');
+    });
+
+    it('replaces a kept link that starts inside another kept link and ends past it', () => {
+      // The second label opens inside the first angle destination and closes
+      // after it; the walk then stops inside the second destination.
+      const text = ' [a](<https://example.test/x[y>) tail](<https://example.org/' + '['.repeat(200) + "?filter='[status]'>)" + 'y'.repeat(100_000);
+      expect(timed(text)).toBe(' [a （未提供可访问链接） tail （未提供可访问链接）' + 'y'.repeat(100_000));
+    });
+
+    it.each([
+      ['a local link the walk already rewrote', '[b](./secret.md)'],
+      ['a remote link the walk kept', '[b](https://example.org/c)'],
+    ])('replaces a kept remote destination whole when it holds %s', (_name, inner) => {
+      const text = ' [a](<https://example.test/' + inner + '['.repeat(200) + '>)' + 'y'.repeat(100_000);
+      expect(timed(text)).toBe(' [a （未提供可访问链接）' + 'y'.repeat(100_000));
+    });
+
+    it('bounds deeply nested bracket pairs inside a URL when local definitions exist', () => {
+      const text = '[x]: ./draft.md\n\nsee https://example.com/' + '['.repeat(200_000) + ']'.repeat(200_000) + ' end';
+      expect(timed(text)).toContain('https://example.com/' + '['.repeat(200_000) + ']'.repeat(200_000) + ' end');
+    });
+
+    it('masks 1MB of short local links after the budget engages', () => {
+      const output = timed(dense + '[a](./x)'.repeat(127_500));
+      expect(output).not.toContain('./x');
+    });
+
+    // A spurious outer '](' parses as a short plain destination that stops at a
+    // space inside a nested angle destination (angle targets allow spaces). The
+    // single-pass tail scan must enter the nested angle frame instead of
+    // stopping there and skipping the inner link, otherwise the space-split
+    // path suffix survives the address regex.
+    it.each([
+      ['closed inner angle', 'x](ignored[a](</home/alice/My Skills/UNIQUE_LOCAL_SECRET>)\n'],
+      ['unclosed inner angle', 'x](ignored[a](</home/alice/My Skills/UNIQUE_LOCAL_SECRET'],
+      ['closed after a real first link', '[ok](https://example.test/a) x](ignored[a](</tmp/My Dir/UNIQUE_LOCAL_SECRET>)'],
+      ['deeply nested angle', 'o](p[q](r[s](</home/alice/My Deep Dir/UNIQUE_LOCAL_SECRET>))'],
+    ])('keeps a nested space-bearing angle destination safe (%s)', (_name, tail) => {
+      const output = timed(dense + tail);
+      expect(output).not.toContain('UNIQUE_LOCAL_SECRET');
+      expect(output).not.toMatch(/(?<!\\)\]\(</);
+    });
+
+    // Repeated `]((` candidates used to be re-parsed to the end of the text for
+    // every nested opener (quadratic: ~3 s at 32k pairs). The disjoint
+    // single-pass scan must stay fast as the input grows.
+    it('stays linear on dense repeated opener pairs', () => {
+      for (const n of [8_000, 16_000, 32_000]) {
+        const text = dense + '](('.repeat(n);
+        const started = Date.now();
+        const output = sanitizeLocalAddressText(text);
+        const elapsed = Date.now() - started;
+        expect(output).not.toContain(']((');
+        // The linear pass scans ~100 KB in a few ms; the quadratic overlap
+        // scan exceeds 3000 ms at 32k, so 1000 ms keeps a wide load margin.
+        expect(elapsed).toBeLessThan(1000);
+      }
+    });
+
+    // An unfinished angle destination with no '>' after the opener must be
+    // consumed to end of input even across LF/CRLF, so the path suffix on the
+    // next line cannot lose its absolute prefix and escape masking.
+    it.each([
+      ['LF', '\n'],
+      ['CRLF', '\r\n'],
+    ])('consumes an unfinished angle target across %s', (_name, eol) => {
+      const tail = '[a](</home/alice/My' + eol + 'Skills/UNIQUE_LOCAL_SECRET';
+      const output = timed(dense + tail);
+      expect(output).not.toContain('UNIQUE_LOCAL_SECRET');
+      expect(output).not.toContain('Skills/');
+    });
+
+    it('does not skip a later angle after an escaped > and a nested opener', () => {
+      // A prefix angle whose '>' is escaped and a nested '<' must not make the
+      // scan jump over the later unfinished CRLF angle target.
+      const tail = String.raw`b[](<\>x](b\)b[/]([a](</home/u/Dir` + '\r\n' + 'Sub/UNIQUE_LOCAL_SECRET.txt)x)xx';
+      const output = timed(dense + tail);
+      expect(output).not.toContain('UNIQUE_LOCAL_SECRET');
+      expect(output).not.toContain('Sub/');
+    });
   });
 });

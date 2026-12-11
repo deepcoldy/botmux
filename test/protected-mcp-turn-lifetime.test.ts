@@ -11,6 +11,23 @@ const identity = (): GatewayTrustedTurnIdentity => ({
 afterEach(() => vi.useRealTimers());
 
 describe('host-observed protected MCP turn work', () => {
+  it('cannot reuse a scheduled lease under a different task binding', () => {
+    vi.useFakeTimers();
+    const turnId = 'schedule:synthetic_task:00000000-0000-4000-8000-000000000001';
+    const current = { ...identity(), turnId, identityTurnId: turnId,
+      caller: { ...identity().caller!, source: 'schedule_creator' as const, taskId: 'synthetic_task' } };
+    const original = structuredClone(current);
+    const work = new ProtectedMcpTurnLifetime({ currentIdentity: () => current });
+    const finish = work.begin({ identity: original, deadlineMs: Date.now() + 1000,
+      signal: new AbortController().signal });
+    expect(finish.isCurrent(original)).toBe(true);
+    current.caller.taskId = 'different_task';
+    expect(work.holds(turnId)).toBe(false);
+    expect(finish.isCurrent(original)).toBe(false);
+    expect(() => work.begin({ identity: original, deadlineMs: Date.now() + 1000,
+      signal: new AbortController().signal })).toThrow('protected_mcp_call_stale');
+    work.clear();
+  });
   it('waits for every call, coalesces terminal edges and settles each call once', async () => {
     vi.useFakeTimers();
     const current = identity();

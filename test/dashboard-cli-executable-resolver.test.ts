@@ -34,16 +34,18 @@ describe('Dashboard asynchronous executable discovery', () => {
   it('resolves a shared default only once and keeps unavailable targets isolated', async () => {
     const resolve = vi.fn(async command => {
       if (command === 'broken') throw new Error('not found');
-      return command === 'codex' ? '/test/bin/codex' : command;
+      return '/test/bin/' + command;
     });
     const targets = await resolveDashboardRuntimeUpdateTargets([
       { cliId: 'codex' }, { cliId: 'codex-app' },
       { cliId: 'codex', cliPathOverride: 'broken' },
       { cliId: 'claude-code' },
     ], resolve);
-    expect(resolve.mock.calls.map(([command]) => command).sort()).toEqual(['broken', 'codex']);
-    expect(targets).toHaveLength(1);
-    expect(targets[0]).toMatchObject({ runtimeId: 'codex', binPath: '/test/bin/codex' });
+    expect(resolve.mock.calls.map(([command]) => command).sort()).toEqual(['broken', 'claude', 'codex']);
+    expect(targets).toMatchObject([
+      { runtimeId: 'codex', binPath: '/test/bin/codex' },
+      { runtimeId: 'claude-code', binPath: '/test/bin/claude' },
+    ]);
   });
 
   it('keeps relative update targets and normalizes a blank legacy override to the default', async () => {
