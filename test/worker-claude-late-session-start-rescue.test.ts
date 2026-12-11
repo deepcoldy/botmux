@@ -10,6 +10,7 @@ import {
 
 const RULE = '─'.repeat(60);
 const PARKED_SCREEN = ['Claude Code', '', RULE, '❯ payload', RULE, '  ? for shortcuts'].join('\n');
+const EMPTY_SCREEN = ['Claude Code', '', RULE, '❯ ', RULE, '  ? for shortcuts'].join('\n');
 const IDENTITY = { turnId: 'delivery', dispatchAttempt: 1 };
 
 /** The real deferred recheck of a write made before the spawn's first
@@ -36,6 +37,26 @@ function lateSessionStartHarness(cliId: string) {
     SUBMIT_DIAG_ACTIVE_SILENCE_MAX_EXTRA: 1,
   });
   return { h, pressComposerSubmit };
+}
+
+/** Exact swallowed-input shape: the only managed write in this generation was
+ *  made after the ready-gate timeout, startup SessionStart followed that write,
+ *  and the composer is empty because the startup selector consumed the paste. */
+function primeSwallowedFirstInput(h: ReturnType<typeof workerSubmitHarness>) {
+  h.scope.pendingMessages.length = 0;
+  h.scope.captureBackendScreen = () => EMPTY_SCREEN;
+  Object.assign(h.scope, {
+    cliGenerationTurnWrites: 1,
+    lateStartupSessionStartAfterFallbackWrite: true,
+    sessionStartSignalAtMs: 15_000,
+    currentBotmuxTurnId: IDENTITY.turnId,
+    currentBotmuxDispatchAttempt: IDENTITY.dispatchAttempt,
+  });
+  h.inputDeliveryEvidence.start({
+    turnId: IDENTITY.turnId,
+    dispatchAttempt: IDENTITY.dispatchAttempt,
+    cliGeneration: h.scope.cliSpawnGeneration,
+  }, 0, h.scope.webTerminalInputGeneration, h.scope.cliInterruptGeneration);
 }
 
 describe('late SessionStart re-submit in the deferred submit recheck', () => {
@@ -154,6 +175,173 @@ describe('late SessionStart re-submit in the deferred submit recheck', () => {
       expect(pressComposerSubmit).not.toHaveBeenCalled();
       expect(h.scope.pressBackendEnter).not.toHaveBeenCalled();
       expect(h.scope.emitTurnTerminal).toHaveBeenCalledWith('delivery', 'failed', 'submit_unconfirmed', 1);
+    } finally {
+      h.submitFailureChains.clear();
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('swallowed first input after timeout fallback and late startup SessionStart', () => {
+  it('rewrites the first input once and settles through the original receipt chain', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const { h, pressComposerSubmit } = lateSessionStartHarness('claude-code');
+    primeSwallowedFirstInput(h);
+    const writeInput = h.scope.cliAdapter.writeInput;
+    h.recheck.mockImplementation(async () => writeInput.mock.calls.length > 0);
+    try {
+      h.schedule('payload', h.recheck, 'history', undefined, undefined, 1, IDENTITY);
+
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(writeInput).toHaveBeenCalledTimes(1);
+      expect(writeInput).toHaveBeenCalledWith(h.scope.backend, 'payload', IDENTITY);
+      expect(pressComposerSubmit).not.toHaveBeenCalled();
+      expect(h.scope.emitTurnTerminal).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(writeInput).toHaveBeenCalledTimes(1);
+      expect(h.scope.emitTurnTerminal).not.toHaveBeenCalled();
+    } finally {
+      h.submitFailureChains.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not rewrite when the deterministic store receipt already exists', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const { h } = lateSessionStartHarness('claude-code');
+    primeSwallowedFirstInput(h);
+    h.recheck.mockResolvedValue(true);
+    try {
+      h.schedule('payload', h.recheck, 'history', undefined, undefined, 1, IDENTITY);
+
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+      expect(h.scope.emitTurnTerminal).not.toHaveBeenCalled();
+    } finally {
+      h.submitFailureChains.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it('warns normally without a second rewrite when the replay still has no receipt', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const { h } = lateSessionStartHarness('claude-code');
+    primeSwallowedFirstInput(h);
+    try {
+      h.schedule('payload', h.recheck, 'history', undefined, undefined, 1, IDENTITY);
+
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+      expect(h.scope.emitTurnTerminal).toHaveBeenCalledTimes(1);
+      expect(h.scope.emitTurnTerminal).toHaveBeenCalledWith('delivery', 'failed', 'submit_unconfirmed', 1);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+      expect(h.scope.emitTurnTerminal).toHaveBeenCalledTimes(1);
+    } finally {
+      h.submitFailureChains.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not rewrite when the receipt lands between the verdict and the final pre-write probe', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const { h } = lateSessionStartHarness('claude-code');
+    primeSwallowedFirstInput(h);
+    h.recheck
+      .mockResolvedValueOnce(false) // 20s: still waiting through the grace period
+      .mockResolvedValueOnce(false) // 40s settlement: verdict becomes record-missing
+      .mockResolvedValueOnce(true)  // final pre-write probe: a manual/slow submit landed
+      .mockResolvedValue(true);
+    try {
+      h.schedule('payload', h.recheck, 'history', undefined, undefined, 1, IDENTITY);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+      expect(h.scope.emitTurnTerminal).not.toHaveBeenCalled();
+    } finally {
+      h.submitFailureChains.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  const interventions: {
+    name: string;
+    interfere: (h: ReturnType<typeof workerSubmitHarness>) => void;
+  }[] = [
+    {
+      name: 'a normal SessionStart that did not follow the timeout-fallback write',
+      interfere: h => { h.scope.lateStartupSessionStartAfterFallbackWrite = false; },
+    },
+    {
+      name: 'a queued successor input',
+      interfere: h => { h.scope.pendingMessages.push({ turnId: 'next', dispatchAttempt: 1, content: 'next' }); },
+    },
+    {
+      name: 'Web terminal input since the original write',
+      interfere: h => { h.scope.webTerminalInputGeneration += 1; },
+    },
+    {
+      name: 'an interrupt since the original write',
+      interfere: h => { h.scope.cliInterruptGeneration += 1; },
+    },
+    {
+      name: 'a closed session',
+      interfere: h => { h.scope.closeRequested = true; },
+    },
+    {
+      name: 'a later managed write',
+      interfere: h => { h.scope.cliGenerationTurnWrites = 2; },
+    },
+  ];
+  it.each(interventions)('does not rewrite after $name', async ({ interfere }) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const { h } = lateSessionStartHarness('claude-code');
+    primeSwallowedFirstInput(h);
+    interfere(h);
+    try {
+      h.schedule('payload', h.recheck, 'history', undefined, undefined, 1, IDENTITY);
+
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+      expect(h.scope.emitTurnTerminal).toHaveBeenCalledWith('delivery', 'failed', 'submit_unconfirmed', 1);
+    } finally {
+      h.submitFailureChains.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it('blocks a queued successor from flushing while the one replay write is in flight', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const { h } = lateSessionStartHarness('claude-code');
+    primeSwallowedFirstInput(h);
+    let finishReplay!: () => void;
+    const writeInput = vi.fn(() => new Promise<{ submitted: boolean; recheck: typeof h.recheck }>(resolve => {
+      finishReplay = () => resolve({ submitted: false, recheck: h.recheck });
+    }));
+    h.scope.cliAdapter.writeInput = writeInput;
+    try {
+      h.schedule('payload', h.recheck, 'history', undefined, undefined, 1, IDENTITY);
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(writeInput).toHaveBeenCalledTimes(1);
+
+      h.scope.pendingMessages.push({ turnId: 'next', dispatchAttempt: 1, content: 'next' });
+      await h.flush();
+      expect(writeInput).toHaveBeenCalledTimes(1);
+      expect(h.scope.pendingMessages.map((item: { turnId?: string }) => item.turnId)).toEqual(['next']);
+
+      finishReplay();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(writeInput).toHaveBeenCalledTimes(1);
     } finally {
       h.submitFailureChains.clear();
       vi.useRealTimers();

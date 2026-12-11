@@ -370,7 +370,7 @@ import {
 import { runRemoteRunnerSessionTool } from './services/remote-runner-session-tool.js';
 import { shouldSuppressRemoteRunnerFailureNotice } from './services/bridge-fallback-gate.js';
 import type { ActiveTurnInterruptResult } from './adapters/backend/types.js';
-import { ReadyGate, shouldArmReadyGate } from './utils/ready-gate.js';
+import { ReadyGate, lateStartupSessionStartFollowsFallbackWrite, shouldArmReadyGate } from './utils/ready-gate.js';
 import {
   PI_SUBMIT_READY_NONCE_ENV,
   PiSubmitReadyGate,
@@ -5578,6 +5578,20 @@ let piSubmitReadyMarkerStream: ProgramStatusFramingStream | null = null;
 /** Per-spawn: when the real SessionStart hook signal arrived (not the gate's
  *  timeout fallback, which also marks readyGate received); undefined = not yet. */
 let sessionStartSignalAtMs: number | undefined;
+/** The fallback and first-write ordering cannot be reconstructed from the gate:
+ *  receive() deliberately has the same terminal state for a real signal and a
+ *  timeout. Remember that exact sequence for the bounded swallowed-input rescue. */
+let readyGateTimeoutFallbackReleased = false;
+let lateStartupSessionStartAfterFallbackWrite = false;
+/** Per-spawn one-shot. A swallowed first input is physically rewritten through
+ *  the same adapter and receipt chain, never requeued as a second logical turn.
+ *  Keep the completed state too: another failure chain for this generation must
+ *  not earn a second rewrite. inFlight also fences queued flushers. */
+let lateStartupFirstInputReplay: {
+  generation: number;
+  backend: SessionBackend;
+  inFlight: boolean;
+} | null = null;
 /** Fallback timer: if the SessionStart signal never arrives (hook injection
  *  failed / old CLI / launcher didn't pass --settings / adopt) release the gate
  *  and fall back to readyPattern + quiescence. */
@@ -6850,7 +6864,17 @@ function handleSessionReadySignal(msg: { source?: string; requestId?: string }):
   // finish. Clear selector-era evidence and require a fresh PTY prompt after
   // the signal. Hermes keeps its authoritative ready-command behavior.
   log(`SessionStart ready signal received (source=${msg.source ?? '?'})`);
-  sessionStartSignalAtMs ??= Date.now();
+  if (sessionStartSignalAtMs === undefined) {
+    lateStartupSessionStartAfterFallbackWrite = lateStartupSessionStartFollowsFallbackWrite({
+      timeoutFallbackReleased: readyGateTimeoutFallbackReleased,
+      source: msg.source,
+      managedWrites: cliGenerationTurnWrites,
+    });
+    sessionStartSignalAtMs = Date.now();
+    if (lateStartupSessionStartAfterFallbackWrite) {
+      log('Late startup SessionStart arrived after the timeout-fallback first write; receipt recheck may authorize one replay');
+    }
+  }
   const waitForPostHookPrompt = shouldWaitForPostSessionStartPromptEvidence({
     isClaudeFamily: !!cliAdapter?.claudeDataDir,
     hasReadyPattern: !!cliAdapter?.readyPattern,
@@ -37592,7 +37616,7 @@ function scheduleSubmitFailureNotify(
   bridgeTurnId?: string,
   failureReason?: string,
   turnSeq = usageLimitTracker.currentTurn(),
-  turnIdentity?: Pick<PendingCliInput, 'turnId' | 'dispatchAttempt' | 'nativeSessionTitle' | 'queuedActivationToken' | 'skillCatalogFingerprint'>,
+  turnIdentity?: Pick<PendingCliInput, 'turnId' | 'dispatchAttempt' | 'nativeSessionTitle' | 'queuedActivationToken' | 'skillCatalogFingerprint' | 'noReplay'>,
   durableTerminalStatus: 'failed' | 'ambiguous' = 'failed',
   structuredTarget = false,
   onConfirmed?: (cliSessionId?: string, unprovenCliSessionId?: string) => void,
@@ -37644,6 +37668,8 @@ function scheduleSubmitFailureNotify(
     return undefined;
   }
   const cliGenerationAtSchedule = cliSpawnGeneration;
+  const adapterAtSchedule = cliAdapter;
+  const firstGenerationWriteAtSchedule = cliGenerationTurnWrites === 1;
   const evidenceTurnId = turnIdentity?.turnId ?? bridgeTurnId;
   const allowStandaloneSendMarker = cliGenerationTurnWrites <= 1;
   // A successful botmux send can precede writeInput's submitted:false return.
@@ -37704,6 +37730,45 @@ function scheduleSubmitFailureNotify(
     && backendAtSchedule !== null
     && backend === backendAtSchedule
     && !cliRestartInProgress
+  );
+  /** A late startup signal is not blanket permission to replay. The original
+   *  receipt must still be missing, this must remain the generation's ONLY
+   *  managed write, and neither a queued/successor input nor a human interrupt
+   *  may have touched the session since the first write. Fail closed on missing
+   *  evidence generations: an unattributed write never earns automatic replay. */
+  const lateStartupReplayEligible = (): boolean => (
+    firstGenerationWriteAtSchedule
+    && lateStartupSessionStartAfterFallbackWrite
+    && lastInitConfig?.cliId === 'claude-code'
+    && lastInitConfig.adoptMode !== true
+    && turnIdentity?.noReplay !== true
+    && turnIdentity?.queuedActivationToken === undefined
+    && !!recheck
+    && !!adapterAtSchedule
+    && cliAdapter === adapterAtSchedule
+    && cliGenerationTurnWrites === 1
+    && deferredAttemptIsCurrent()
+    && !closeRequested
+    && externalInputGenerationAtWrite !== undefined
+    && externalInputGenerationAtWrite === webTerminalInputGeneration
+    && interruptGenerationAtWrite !== undefined
+    && interruptGenerationAtWrite === cliInterruptGeneration
+    && (!turnIdentity?.turnId || (
+      currentBotmuxTurnId === turnIdentity.turnId
+      && currentBotmuxDispatchAttempt === turnIdentity.dispatchAttempt
+      && !retiredTurnIds.has(turnIdentity.turnId)
+      && !turnTerminalEmitted(turnIdentity.turnId, turnIdentity.dispatchAttempt)
+    ))
+    && !isFlushing
+    && !injectionFlushing
+    && commandLineWritesPending === 0
+    && !cliSubmissionInFlight
+    && pendingMessages.length === 0
+    && pendingRawInputs.length === 0
+    && pendingInjections.length === 0
+    && pendingSessionRename === null
+    && !currentInputDeliveryQuarantine()
+    && lateStartupFirstInputReplay?.generation !== cliGenerationAtSchedule
   );
   const confirmDeferredSkillCatalogDelivery = (): void => {
     if (turnIdentity?.skillCatalogFingerprint) {
@@ -38176,6 +38241,74 @@ function scheduleSubmitFailureNotify(
         log(`Deferred recheck: no ${transcriptLabel} record yet (${gated.reason}) — waiting for the record or SessionStart before warning. preview="${preview}"`);
         armDeferredRecheck();
         return;
+      }
+      // A startup selector can swallow the pasted payload rather than parking it
+      // in the composer. The established Enter rescue above cannot recover that
+      // shape. Only the exact timeout-fallback-write → late startup SessionStart
+      // sequence earns ONE full rewrite, after the deterministic receipt gate has
+      // concluded the record is missing. Screen gates still veto: SessionStart
+      // proves one startup boundary, not that a later login/menu page is safe.
+      if (
+        gated.reason === 'record-missing-after-session-start'
+        && lateStartupReplayEligible()
+        && submitDiagnosis.reason !== 'logged_out'
+        && submitDiagnosis.reason !== 'interactive_menu'
+        && submitDiagnosis.reason !== 'session_locked'
+        && submitDiagnosis.reason !== 'draft_parked'
+      ) {
+        // Close the receipt-to-write race: an external/manual submit may have
+        // landed since the settlement at the top of this callback. Re-read the
+        // same idempotent receipt, then re-check every intervention fence after
+        // the await. A positive receipt gets normal confirmation bookkeeping on
+        // the next pass; it must never be followed by a duplicate paste.
+        let receiptBeforeReplay: SubmitRecheckResult | undefined;
+        let receiptBeforeReplayFailed = false;
+        try {
+          receiptBeforeReplay = await recheck!();
+        } catch {
+          receiptBeforeReplayFailed = true;
+        }
+        if (!chainIsCurrent() || !deferredAttemptIsCurrent()) return;
+        if (receiptBeforeReplayFailed) {
+          log(`Deferred recheck: first-input replay receipt probe threw — leaving the normal warning in place. preview="${preview}"`);
+        } else if (receiptBeforeReplay === true
+          || (typeof receiptBeforeReplay === 'object' && receiptBeforeReplay.submitted)) {
+          log(`Deferred recheck: first input appeared before replay — confirming without rewriting. preview="${preview}"`);
+          armDeferredRecheck();
+          return;
+        } else if (lateStartupReplayEligible() && !probeStartupBlocker('Late SessionStart first-input replay')) {
+          const replayState = {
+            generation: cliGenerationAtSchedule,
+            backend: backendAtSchedule!,
+            inFlight: true,
+          };
+          // Consume the per-generation one-shot BEFORE any adapter await. Even a
+          // throwing write or a replaced deferred chain cannot authorize another.
+          lateStartupFirstInputReplay = replayState;
+          let replayResult: Awaited<ReturnType<NonNullable<typeof adapterAtSchedule>['writeInput']>> | undefined;
+          try {
+            log(`Deferred recheck: record-missing-after-late-startup — rewriting the first input once. preview="${preview}"`);
+            replayResult = await adapterAtSchedule!.writeInput(
+              adapterInputHandle(backendAtSchedule!),
+              msg,
+              {
+                turnId: turnIdentity?.turnId,
+                dispatchAttempt: turnIdentity?.dispatchAttempt,
+              },
+            );
+            // Prefer the fresh write's receipt closure when it has one. The old
+            // closure remains a valid fallback for the same exact input/path.
+            if (replayResult?.recheck) recheck = replayResult.recheck;
+          } catch (err: any) {
+            log(`Deferred recheck: one-shot first-input replay threw (${err?.message ?? err}); the normal warning remains. preview="${preview}"`);
+          } finally {
+            replayState.inFlight = false;
+          }
+          if (!chainIsCurrent() || !deferredAttemptIsCurrent() || closeRequested) return;
+          log(`Deferred recheck: one-shot first-input replay returned; verifying the receipt before any verdict. preview="${preview}"`);
+          armDeferredRecheck();
+          return;
+        }
       }
       log(`Deferred recheck: ${gated.reason} — PTY activity is not submit evidence. preview="${preview}"`);
     }
@@ -39085,6 +39218,14 @@ async function flushPending(): Promise<void> {
   // that a recovered runner has republished its signed engine identity. Keep
   // input outside the runner until this connection's state is authenticated.
   if (isCodexAppCliId(lastInitConfig?.cliId) && !codexAppRuntimeTypeAheadReady()) return;
+  // The late-startup rescue reuses the original turn/receipt rather than the
+  // pending queue. While its adapter write is awaiting submit confirmation, hold
+  // every queued successor here instead of allowing type-ahead to overtake or
+  // merge with the one physical replay. The original receipt/idle path re-drives
+  // this queue after the write settles.
+  if (lateStartupFirstInputReplay?.inFlight
+    && lateStartupFirstInputReplay.generation === cliSpawnGeneration
+    && lateStartupFirstInputReplay.backend === backend) return;
   if (isFlushing) return;  // while loop in active flush will pick up new messages
   if (!backend) {
     requestMissingBackendRecovery();
@@ -51953,6 +52094,9 @@ async function spawnCliBody(
   // instead of blindly waiting READY_SIGNAL_TIMEOUT_MS.
   readyGate = new ReadyGate();
   sessionStartSignalAtMs = undefined;
+  readyGateTimeoutFallbackReleased = false;
+  lateStartupSessionStartAfterFallbackWrite = false;
+  lateStartupFirstInputReplay = null;
   if (readySignalTimer) { clearTimeout(readySignalTimer); readySignalTimer = null; }
   if (readyFlushSettleTimer) { clearTimeout(readyFlushSettleTimer); readyFlushSettleTimer = null; }
   isSettlingFirstFlush = false;
@@ -52020,6 +52164,7 @@ async function spawnCliBody(
     log(`Ready gate armed — holding first prompt until ready signal (fallback ${Math.round(readySignalTimeoutMs / 1000)}s)`);
     readySignalTimer = setTimeout(() => {
       readySignalTimer = null;
+      readyGateTimeoutFallbackReleased = true;
       releaseReadyGate('signal timeout fallback');
     }, readySignalTimeoutMs);
     readySignalTimer.unref?.();
