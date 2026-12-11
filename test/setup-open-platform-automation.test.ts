@@ -45,6 +45,8 @@ import {
   mapFeishuQrPollingStatus,
   mapManifestScopesToOpenPlatformIds,
   readDefaultScopeManifest,
+  readFeishuOpenPlatformAppCredential,
+  listFeishuOpenPlatformApps,
   missingRedirectUrls,
   OpenPlatformApiError,
   parseSetupOpenPlatformAutoFlag,
@@ -2097,6 +2099,63 @@ describe('prepareFeishuWebSession', () => {
 
     expect(result.ok && result.source).toBe('bytedcli_fallback');
     expect(readStoredCookiesFromSessionFile(sessionFile)?.map(c => c.name)).toContain('session');
+  });
+});
+
+describe('existing Open Platform app credential helpers', () => {
+  it('reads a TSP-only existing app without creating or modifying an application', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-open-platform-existing-tsp-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, [cookie()]);
+    const calls: string[] = [];
+    const fetchImpl = (async (url: string | URL | Request) => {
+      const href = String(url);
+      if (href === 'https://ask.feishu.cn/') return new Response('ask home', { status: 200 });
+      if (href === 'https://open.feishu.cn/app') return new Response(openPlatformPage(), { status: 200 });
+      const path = new URL(href).pathname;
+      calls.push(path);
+      if (path === '/developers/v1/secret/cli_existing') return Response.json({ code: 0, data: {} });
+      throw new Error(`unexpected write or endpoint: ${path}`);
+    }) as typeof fetch;
+    try {
+      const result = await readFeishuOpenPlatformAppCredential({
+        appId: 'cli_existing', sessionFilePath: sessionFile,
+        disableQrLogin: true, disableBytedcliFallback: true,
+        expectedIdentity: { userId: 'u_1', tenantId: 't_1' }, fetchImpl,
+      });
+      expect(result).toMatchObject({
+        ok: true, appId: 'cli_existing', appSecret: '', authMode: 'keyless_tsp', keylessTspRequired: true,
+        sessionIdentity: { userId: 'u_1', tenantId: 't_1' },
+      });
+      expect(calls).toEqual(['/developers/v1/secret/cli_existing']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('lists only non-secret existing-app summaries using the cached session', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-open-platform-existing-list-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, [cookie()]);
+    const fetchImpl = (async (url: string | URL | Request) => {
+      const href = String(url);
+      if (href === 'https://ask.feishu.cn/') return new Response('ask home', { status: 200 });
+      if (href === 'https://open.feishu.cn/app') return new Response(openPlatformPage(), { status: 200 });
+      if (new URL(href).pathname === '/developers/v1/app/list') {
+        return Response.json({ code: 0, data: { apps: [{ clientId: 'cli_existing', name: 'Existing' }] } });
+      }
+      throw new Error(`unexpected endpoint: ${href}`);
+    }) as typeof fetch;
+    try {
+      const result = await listFeishuOpenPlatformApps({ sessionFilePath: sessionFile, fetchImpl });
+      expect(result).toMatchObject({
+        ok: true, apps: [{ clientId: 'cli_existing', name: 'Existing' }],
+        identity: { userId: 'u_1', tenantId: 't_1' },
+      });
+      expect(JSON.stringify(result)).not.toContain('secret-cookie-value');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
