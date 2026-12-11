@@ -2311,6 +2311,8 @@ const BOTMUX_INTERNAL_CARD_ACTIONS: ReadonlySet<string> = new Set([
   // tmux upgrade owner card
   'tmux_upgrade_run', 'tmux_upgrade_switch_now', 'tmux_upgrade_switch_idle',
   'tmux_upgrade_switch_idle_cancel', 'tmux_upgrade_noop',
+  // host CLI runtime upgrade owner card
+  'cli_runtime_upgrade_run',
 ]);
 
 /** True when the button is one of botmux's own callback buttons. Primary

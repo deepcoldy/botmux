@@ -142,6 +142,28 @@ describe('CLI update owner card', () => {
     expect(actions(patch.mock.calls[1]![1])).toHaveLength(0);
   });
 
+  it('aborts without installing when the live launcher already moved past the card baseline', async () => {
+    const click = approvedClick();
+    const install = vi.fn<Install>(async () => true);
+    // The host launcher reports a version newer than the card's recorded
+    // current (e.g. the CLI was updated outside botmux after the notice).
+    const handle = createCliRuntimeUpgradeHandler(wiring, {
+      install,
+      readVersion: async () => '0.178.0',
+    });
+    await handle(click, 'en').afterAck?.();
+    await vi.waitFor(() => expect(patch).toHaveBeenCalledTimes(1));
+    // Never reinstall/downgrade; the already-ahead launcher is a verified
+    // success, so the card converges to a green done state rather than stale.
+    expect(install).not.toHaveBeenCalled();
+    const doneCard = JSON.parse(patch.mock.calls[0]![1]);
+    expect(doneCard.header.template).toBe('green');
+    expect(doneCard.elements.some((el: { tag?: string; content?: string }) =>
+      el.tag === 'markdown' && el.content?.includes('0.178.0'))).toBe(true);
+    expect(actions(patch.mock.calls[0]![1])).toHaveLength(0);
+    expect(existsSync(join(dataDir, 'cli-runtime-upgrade-job.json'))).toBe(false);
+  });
+
   it('routes the Lark action envelope and defers installation until after acknowledgment', async () => {
     startCliRuntimeUpdateMonitor(wiring);
     const click = approvedClick();
@@ -243,6 +265,37 @@ describe('CLI update owner card', () => {
     expect(existsSync(join(dataDir, 'cli-runtime-upgrade-job.json'))).toBe(true);
     await handle(click, 'en').afterAck?.();
     expect(install).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not overwrite the recovered green card with stale on a same-card retry', async () => {
+    const click = approvedClick();
+    let version = '0.172.0';
+    const install = vi.fn<Install>(async () => {
+      version = '0.177.1';
+      return true;
+    });
+    // The handler's final green patch fails once (transient API error), so the
+    // job stays; the reconcile green patch on the retry must then win.
+    let greenPatches = 0;
+    patch.mockImplementation(async (_id: string, card: string) => {
+      if (JSON.parse(card).header.template === 'green') {
+        greenPatches += 1;
+        if (greenPatches === 1) throw new Error('transient patch failure');
+      }
+    });
+    const handle = createCliRuntimeUpgradeHandler(wiring, { install, readVersion: async () => version });
+    await handle(click, 'en').afterAck?.();
+    expect(install).toHaveBeenCalledOnce();
+    const journal = join(dataDir, 'cli-runtime-upgrade-job.json');
+    expect(existsSync(journal)).toBe(true);
+
+    await handle(click, 'en').afterAck?.();
+    await vi.waitFor(() => expect(greenPatches).toBe(2));
+    expect(install).toHaveBeenCalledOnce();
+    expect(existsSync(journal)).toBe(false);
+    const lastCard = JSON.parse(patch.mock.lastCall![1]);
+    expect(lastCard.header.template).toBe('green');
+    expect(actions(patch.mock.lastCall![1])).toHaveLength(0);
   });
 
   it('leaves a retry when the installer fails or reports success without changing the live version', async () => {

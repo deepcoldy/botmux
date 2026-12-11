@@ -1539,6 +1539,24 @@ describe('botmux internal callback buttons (🔊 语音总结 …) dropped from 
     expect(result.content).toContain('[🖥️ 打开终端]');
   });
 
+  it('drops the CLI runtime upgrade owner button on unstamped legacy cards', () => {
+    const card = {
+      body: { elements: [
+        { tag: 'markdown', content: 'Codex 0.177.1 可用' },
+        { tag: 'action', actions: [
+          { tag: 'button', text: { tag: 'plain_text', content: '一键更新' },
+            value: { action: 'cli_runtime_upgrade_run', nonce: 'abc' } },
+          { tag: 'button', text: { tag: 'plain_text', content: '外部按钮' },
+            value: { action: 'third_party_action' } },
+        ] },
+      ] },
+    };
+    const result = parseApiMessage(makeMsg('interactive', card));
+    expect(result.content).toContain('Codex 0.177.1 可用');
+    expect(result.content).not.toContain('一键更新');
+    expect(result.content).toContain('[外部按钮]');
+  });
+
   it('Format B: real buildReplyCardFooter + real voice button — neither chrome leaks', () => {
     // End-to-end sanity with the REAL builders: footer signature strip (master)
     // and callback-button strip (this change) must jointly leave only the body.

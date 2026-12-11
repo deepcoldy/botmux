@@ -15,7 +15,7 @@ import { randomBytes } from 'node:crypto';
 import { redactChildEnv } from '../utils/child-env.js';
 import { isRemoteBackendId } from './remote-cli-ids.js';
 import { withExclusiveFileLockAsync } from '../utils/file-flock.js';
-import { withFileLock } from '../utils/file-lock.js';
+import { withFileLock, FileLockTimeoutError } from '../utils/file-lock.js';
 import { globalInstallUpdateLockTargetIn } from './global-install-lock.js';
 import { installCliRuntime, npmGlobalPrefix, readCliInstallVersion, type CliRuntimeInstallPlan } from './cli-runtime-install.js';
 import {
@@ -268,7 +268,10 @@ function validEntry(raw: unknown): ValidatedStoreEntry | null {
   const persistedUpdateCommand = typeof v.updateCommand === 'string' && v.updateCommand.trim()
     ? v.updateCommand.trim()
     : null;
-  const upgradeCard = validUpgradeBinding(v.upgradeCard);
+  // An unmanaged auto row can never carry a clickable upgrade (updateAvailable
+  // is forced false below); drop any binding that a corrupted/older store may
+  // have retained so it cannot survive validation as a stale approval.
+  const upgradeCard = autoUnmanaged ? undefined : validUpgradeBinding(v.upgradeCard);
   const updateCommand = provider !== 'auto' && !autoUnmanaged
     ? normalizeUpdateCommand(persistedUpdateCommand)
     : null;
@@ -1257,51 +1260,63 @@ function reachedCliVersion(id: CliUpdateId, installed: string | null, expected: 
 }
 
 /** Repaint a card left running by a daemon restart. Both the daemon-side
- * job lock and the lock inherited by the actual installer must be idle. */
+ * job lock and the lock inherited by the actual installer must be idle.
+ * Returns the terminal state it painted, or null when no job was actionable
+ * (absent/invalid job, lock busy, or the card patch failed). */
 export async function reconcileCliRuntimeUpgrade(
   wiring: CliRuntimeUpdateMonitorWiring,
   locale: Locale,
   readVersion = readCliInstallVersion,
-): Promise<void> {
+): Promise<'done' | 'failed' | null> {
   const { cardUpgrade, dataDir, primaryLarkAppId } = wiring;
-  if (!cardUpgrade || !existsSync(upgradeJobPath(dataDir))) return;
-  await withFileLock(globalInstallUpdateLockTargetIn(dataDir), async () => {
-    if (!existsSync(upgradeJobPath(dataDir))) return;
-    let raw: { entry?: unknown; binPath?: unknown };
-    try {
-      raw = JSON.parse(readFileSync(upgradeJobPath(dataDir), 'utf8'));
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid CLI upgrade job');
-    } catch {
-      clearUpgradeJob(dataDir);
-      return;
-    }
-    const entry = validEntry(raw.entry)?.entry;
-    const binding = entry?.upgradeCard;
-    if (!entry?.latest || !binding || binding.appId !== primaryLarkAppId
-      || binding.ownerOpenId !== wiring.ownerOpenId() || !cardUpgrade.isAdmin(binding.ownerOpenId)
-      || typeof raw.binPath !== 'string' || !isAbsolute(raw.binPath)) {
-      clearUpgradeJob(dataDir);
-      return;
-    }
-    const { binPath } = raw;
-    const { latest } = entry;
-    await withExclusiveFileLockAsync(installerLockPath(dataDir), 100, async () => {
-      const installed = await readVersion(binPath);
-      const done = reachedCliVersion(entry.cliId, installed, latest);
-      const opts = {
-        status: done ? 'done' as const : 'failed' as const,
-        installedVersion: installed ?? undefined,
-        locale, dashboardUrl: wiring.dashboardUrl?.(),
-      };
+  if (!cardUpgrade || !existsSync(upgradeJobPath(dataDir))) return null;
+  try {
+    return await withFileLock(globalInstallUpdateLockTargetIn(dataDir), async () => {
+      if (!existsSync(upgradeJobPath(dataDir))) return null;
+      let raw: { entry?: unknown; binPath?: unknown };
       try {
-        await cardUpgrade.updateCard(binding.messageId, buildCliRuntimeUpdateCard(entry, { ...opts, nonce: binding.nonce }));
-      } catch (error) {
-        if (!cardUpgrade.isCardGone?.(error)) throw error;
-        await wiring.sendCard(binding.ownerOpenId, buildCliRuntimeUpdateCard(entry, opts));
+        raw = JSON.parse(readFileSync(upgradeJobPath(dataDir), 'utf8'));
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid CLI upgrade job');
+      } catch {
+        clearUpgradeJob(dataDir);
+        return null;
       }
-      clearUpgradeJob(dataDir);
-    });
-  }, { maxWaitMs: 0 }).catch(() => {});
+      const entry = validEntry(raw.entry)?.entry;
+      const binding = entry?.upgradeCard;
+      if (!entry?.latest || !binding || binding.appId !== primaryLarkAppId
+        || binding.ownerOpenId !== wiring.ownerOpenId() || !cardUpgrade.isAdmin(binding.ownerOpenId)
+        || typeof raw.binPath !== 'string' || !isAbsolute(raw.binPath)) {
+        clearUpgradeJob(dataDir);
+        return null;
+      }
+      const { binPath } = raw;
+      const { latest } = entry;
+      const flockResult = await withExclusiveFileLockAsync(installerLockPath(dataDir), 100, async () => {
+        const installed = await readVersion(binPath);
+        const done = reachedCliVersion(entry.cliId, installed, latest);
+        const opts = {
+          status: done ? 'done' as const : 'failed' as const,
+          installedVersion: installed ?? undefined,
+          locale, dashboardUrl: wiring.dashboardUrl?.(),
+        };
+        try {
+          await cardUpgrade.updateCard(binding.messageId, buildCliRuntimeUpdateCard(entry, { ...opts, nonce: binding.nonce }));
+        } catch (error) {
+          if (!cardUpgrade.isCardGone?.(error)) throw error;
+          await wiring.sendCard(binding.ownerOpenId, buildCliRuntimeUpdateCard(entry, opts));
+        }
+        clearUpgradeJob(dataDir);
+        return done ? 'done' as const : 'failed' as const;
+      });
+      // The installer flock was busy: another installer is still writing, so
+      // nothing was repainted and the job must remain for a later pass.
+      return flockResult.acquired ? flockResult.value : null;
+    }, { maxWaitMs: 0 });
+  } catch {
+    // Lock busy (another daemon/installer owns it) or the terminal card patch
+    // failed. The 15s timer / the next retry re-evaluates the retained job.
+    return null;
+  }
 }
 
 export function createCliRuntimeUpgradeHandler(
@@ -1364,11 +1379,24 @@ export function createCliRuntimeUpgradeHandler(
           return !!liveEntry && matchesCard(liveEntry)
             && operatorOpenId === wiring.ownerOpenId() && cardUpgrade.isAdmin(operatorOpenId);
         };
-        await reconcileCliRuntimeUpgrade(wiring, locale, readVersion);
+        // A previous attempt may already have finished the install but lost
+        // its result-card patch. Reconcile repaints that terminal state and
+        // clears the journal; a green card there is final and must not be
+        // overwritten by the drift check below.
+        const reconciled = await reconcileCliRuntimeUpgrade(wiring, locale, readVersion);
+        if (reconciled === 'done') return;
         await withFileLock(globalInstallUpdateLockTargetIn(wiring.dataDir), async lease => {
-          // Taking the shared lease proves a prior installer is no longer
-          // writing. A failed card patch must not block a new installation.
-          if (!await stillCurrent()) return paint('stale');
+          if (!await stillCurrent()) {
+            // The baseline moved: distinguish an already-reached target (a
+            // prior successful install whose card patch failed) from a real
+            // drift to another version. The former is a verified success.
+            const installed = await readVersion(plan.binPath);
+            if (reachedCliVersion(plan.cliId, installed, plan.version)) {
+              if (await paint('done', installed ?? undefined)) clearUpgradeJob(wiring.dataDir);
+              return;
+            }
+            return paint('stale');
+          }
           writeUpgradeJob(wiring.dataDir, entry, plan.binPath);
           await paint('running');
           let status: 'done' | 'failed' | 'stale' = 'failed';
@@ -1385,9 +1413,16 @@ export function createCliRuntimeUpgradeHandler(
           }
           if (await paint(status, installed ?? undefined)) clearUpgradeJob(wiring.dataDir);
         });
-      } catch {
-        wiring.log?.(`CLI upgrade failed for ${entry.runtimeId}`);
-        await paint('failed');
+      } catch (error) {
+        // Another process owns the shared install lock (e.g. a second daemon
+        // received the same callback). Do not clobber its running card with a
+        // failure: the active installer or the 15s reconcile converges it.
+        if (error instanceof FileLockTimeoutError) {
+          wiring.log?.(`CLI upgrade lock busy for ${entry.runtimeId}; leaving card to the active installer`);
+        } else {
+          wiring.log?.(`CLI upgrade failed for ${entry.runtimeId}`);
+          await paint('failed');
+        }
       } finally {
         upgrading = false;
       }
