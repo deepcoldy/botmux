@@ -10,7 +10,7 @@ This table lists all available Nodes. See [Node Details](#node-details) below fo
 
 | Node | Description |
 | --- | --- |
-| feishu.close | Click 关闭会话. The screen recording is published when the browser context closes. |
+| feishu.close | Click 关闭会话. The page recording is published when its case page closes. |
 | feishu.openAndSend | Open Feishu Messenger and send the case prompt. Codex also opens the thread and clicks 直接开启会话 before any streaming-card wait. |
 | feishu.runScenario | Run one migrated Botmux Feishu browser scenario |
 | feishu.showStreamingOutput | Unfold 更多操作 on the streaming card and turn 显示输出 on. Codex cases skip this. |
@@ -70,7 +70,7 @@ Each Node's returned `data` is saved on that Step's result. Results are not name
 
 ### `feishu.close`
 
-Click 关闭会话. The screen recording is published when the browser context closes.
+Click 关闭会话. The page recording is published when its case page closes.
 
 **String shorthand:** Not supported by this Node.
 
