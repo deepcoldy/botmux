@@ -5124,7 +5124,21 @@ function startIngressGapTracker(input: {
     if (retryTimer) clearTimeout(retryTimer);
     retryTimer = undefined;
     const now = Date.now();
-    pendingWindow = pendingWindow ? capIngressGapWindow(pendingWindow, now) : planIngressGapWindow(outageFrom, now, liveSince);
+    // 本次断线第一次连上的时刻必须在规划窗口**之前**确定：窗口右边缘靠它判断
+    // 「重连前后可能已实时送达」。若先 plan（此时 liveSince 还是 undefined）再赋值，
+    // 首遍窗口及其后的 60s 重试都不带 liveSince；长重试越过 8h 去重 TTL（或认领被
+    // 条数上限淘汰）后，右边缘那条其实已实时处理过的消息会被再次派发。
+    let assignedLiveSince = false;
+    if (outageFrom !== undefined && liveSince === undefined) {
+      liveSince = now;
+      assignedLiveSince = true;
+    }
+    pendingWindow = pendingWindow
+      ? capIngressGapWindow(pendingWindow, now)
+      : planIngressGapWindow(outageFrom, now, liveSince);
+    if (pendingWindow && liveSince !== undefined && pendingWindow.liveSince === undefined) {
+      pendingWindow = { ...pendingWindow, liveSince };
+    }
     if (!pendingWindow) {
       if (outageFrom !== undefined) {
         outageFrom = undefined;
@@ -5134,10 +5148,7 @@ function startIngressGapTracker(input: {
       return;
     }
     // 从现在起消息会实时送达；这一遍没补齐又断时，下一遍据此判断哪些可能已经送达过。
-    if (liveSince === undefined) {
-      liveSince = now;
-      save();
-    }
+    if (assignedLiveSince) save();
     const window = pendingWindow;
     const controller = new AbortController();
     run = controller;

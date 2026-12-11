@@ -78,7 +78,7 @@ import {
   __resetEventClaimsForTest,
   type EventHandlers,
 } from '../src/im/lark/event-dispatcher.js';
-import { readIngressGapCheckpoint, planIngressGapWindow, INGRESS_GAP_MAX_WINDOW_MS } from '../src/im/lark/ingress-gap-recovery.js';
+import { readIngressGapCheckpoint, planIngressGapWindow, INGRESS_GAP_MAX_WINDOW_MS, INGRESS_GAP_THRESHOLD_MS } from '../src/im/lark/ingress-gap-recovery.js';
 import { registerLarkConnectionHealth } from '../src/im/lark/transport/connection-health.js';
 import { _resetCacheForTest as resetSeen, claimMessageOnce, hasClaimedMessage } from '../src/services/seen-message-store.js';
 import { _resetCacheForTest as resetTriggered } from '../src/services/triggered-message-store.js';
@@ -785,6 +785,42 @@ describe('断线、重试、关闭与在途补收交叠', () => {
     expect(checkpoint(bot).lastScan).toMatchObject({ capped: true });
   });
 
+  it('首遍窗口即携带 liveSince：长重试越过 8h 去重 TTL 后，重连瞬间已实时处理的边界消息不重复派发', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_livesince_retry';
+    net.chats.set(bot.appId, [{ chatId }]);
+    start(bot);
+    bot.link.lastInboundAt = T0;
+    lifecycle(bot).onReady();
+    await drain();
+    disconnect(bot, T0 + 30_000);
+
+    const t1 = T0 + 7 * HOUR;
+    const edgeAt = t1 - 30_000;
+    net.history.set(chatId, [row({ id: 'om_gap_ls_edge', chatId, at: edgeAt, mentions: [bot.openId] })]);
+    // 历史持续失败：首遍与后续 60s 重试都不成，直到认领 TTL 过期。
+    net.historyFailure.set(chatId, new Error('socket hang up'));
+    await reconnectPartly(bot, t1);
+
+    // 重连瞬间这条边界消息已被实时入口处理一次并认领。
+    await receive(bot, wsEvent({ id: 'om_gap_ls_edge', chatId, at: edgeAt, mentions: [bot.openId] }));
+    await drain();
+    expect(turnIds(bot)).toEqual(['om_gap_ls_edge']);
+
+    for (let hour = 0; hour < 9; hour++) {
+      await vi.advanceTimersByTimeAsync(HOUR);
+      await drain(10);
+    }
+    net.historyFailure.clear();
+    await vi.advanceTimersByTimeAsync(61_000);
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_gap_ls_edge']);
+    // 右边缘、且去重已无法确认：按未知跳过，而不是再派发。
+    expect(checkpoint(bot).lastScan?.skipped).toMatchObject({ 'dedup-expired': 1 });
+    expect(checkpoint(bot).lastScan?.handedToEntry).toBe(0);
+  });
+
   it('60 秒重试到点前断开再重连：不会并发跑两遍，消息只处理一次', async () => {
     const bot = newBot();
     const chatId = 'oc_gap_retry_overlap';
@@ -1051,5 +1087,13 @@ describe('补收消息的判定口径', () => {
     ]);
     await reconnect(bot, T0 + 7 * HOUR);
     expect(turnIds(bot)).toEqual(['om_gap_cmd_path']);
+  });
+});
+
+describe('补收窗口阈值边界', () => {
+  it('断线恰好 2 分钟不补，超过 2 分钟才规划窗口', () => {
+    const now = 1_000_000_000_000;
+    expect(planIngressGapWindow(now - INGRESS_GAP_THRESHOLD_MS, now)).toBeUndefined();
+    expect(planIngressGapWindow(now - INGRESS_GAP_THRESHOLD_MS - 1, now)).toBeDefined();
   });
 });

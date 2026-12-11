@@ -11,7 +11,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { claimMessageOnce, hasClaimedMessage, hasListenerPreflightRejection, hasPendingListenerPreflight, markListenerPreflightPending, markListenerPreflightRejected, _resetCacheForTest } from '../src/services/seen-message-store.js';
+import { claimMessageOnce, claimTimes, hasClaimedMessage, hasListenerPreflightRejection, hasPendingListenerPreflight, markListenerPreflightPending, markListenerPreflightRejected, _resetCacheForTest } from '../src/services/seen-message-store.js';
 
 const APP = 'app-test';
 const HOUR = 60 * 60_000;
@@ -89,6 +89,36 @@ describe('seen-message-store', () => {
     const t0 = 1_000_000_000_000;
     expect(claimMessageOnce(APP, 'om_ttl', t0)).toBe(true);
     expect(claimMessageOnce(APP, 'om_ttl', t0 + 8 * HOUR + 1)).toBe(true);
+  });
+
+  it('claimTimes bounds retention by the oldest live claim once the entry cap is reached', () => {
+    const file = join(dataDir, 'dedup', `seen-messages-${APP}.json`);
+    const at = Date.now();
+    // Derive the real TTL from one claim instead of copying the constant.
+    claimMessageOnce(APP, 'om_ttl_probe', at);
+    const ttl = (JSON.parse(readFileSync(file, 'utf8')) as Record<string, number>)['om_ttl_probe']! - at;
+    // 5001 live delivery claims (the cap is 5000), oldest `span` ms before `at`.
+    const span = 5000_000;
+    const snapshot = Object.fromEntries(
+      Array.from({ length: 5001 }, (_, index) => [`om_cap_${index}`, at - span + index * 1000 + ttl]),
+    );
+    writeFileSync(file, JSON.stringify(snapshot));
+    _resetCacheForTest();
+    const times = claimTimes(APP, at);
+    // The oldest surviving claim is om_cap_0; cap eviction makes that the
+    // retention boundary rather than at-TTL (which would be much older).
+    expect(times.retainedSince).toBe(at - span);
+    expect(times.latestAt).toBe(at);
+  });
+
+  it('claimTimes uses the TTL floor below the entry cap', () => {
+    const at = Date.now();
+    claimMessageOnce(APP, 'om_recent_a', at - HOUR);
+    claimMessageOnce(APP, 'om_recent_b', at - 30 * 60_000);
+    _resetCacheForTest();
+    const times = claimTimes(APP, at);
+    expect(times.retainedSince).toBe(at - 8 * HOUR);
+    expect(times.latestAt).toBe(at - 30 * 60_000);
   });
 
   it('expired entries are dropped on reload, not resurrected', () => {
