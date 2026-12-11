@@ -112,13 +112,13 @@ describe('terminal Ask failures preserve blocked execution and wake exactly once
  });
 });
 
-describe('expired Ask rebind uses the same business block, not new authority',()=>{
  function replacement(f:ReturnType<typeof fixture>,requestId='explicit-2',deliveredAt=102){
   const next=structuredClone(f.receipt);delete next.result;next.input.requestId=requestId;next.card={askId:requestId,cardMessageId:`card-${requestId}`,cardDeliveredAt:deliveredAt};
   const key=createHash('sha256').update(askKeyFor('main','main-session','host_explicit',requestId)).digest('hex');
   const path=join(f.dir,'explicit-ask-receipts',`${key}.json`);writeFileSync(path,JSON.stringify(next));
   return{binding:{...f.binding,requestId},receipt:next,path};
  }
+describe('expired Ask rebind uses the same business block, not new authority',()=>{
  it('retains old receipt audit, rejects a racing pending replacement, and can wake again after restart and second expiry',()=>{
   const f=fixture();f.store.bind(f.binding);f.receipt.result={kind:'timedOut',selected:null,by:null,comment:null,timedOut:true};f.write();
   const issue1=f.store.failures()[0];const second=replacement(f);f.store.bind(second.binding);
@@ -158,4 +158,30 @@ describe('expired Ask rebind uses the same business block, not new authority',()
   if(scenario==='requester'){next.binding.requesterOpenId='different-user';next.receipt.input.answererOpenId='different-user';}
   writeFileSync(next.path,JSON.stringify(next.receipt));expect(()=>f.store.bind(next.binding)).toThrow('confirmation_binding_conflict');
  });
+});
+
+it('compacts sent confirmations without regranting a block or depending on expired Ask history',()=>{
+ const f=fixture();f.store.bind(f.binding);f.store.sent(f.binding.blockId);
+ const base=join(f.dir,'internal-task-confirmation-v1'),dir=join(base,readdirSync(base)[0]);
+ expect(f.store.compactTerminals()).toBe(1);
+ expect(readdirSync(dir).filter(n=>n.endsWith('.json'))).toHaveLength(0);
+ const restarted=new InternalTaskConfirmationStore(f.dir,'main');
+ restarted.sent(f.binding.blockId);restarted.bind(f.binding);
+ expect(restarted.pending()).toEqual([]);
+ expect(()=>restarted.bind(replacement(f).binding)).toThrow(/conflict/);
+ expect(readdirSync(dir).filter(n=>n.endsWith('.json'))).toHaveLength(0);
+});
+it('retires cancelled confirmations, never guessing from missing state or an expired Ask',async()=>{
+ const f=fixture();f.store.bind(f.binding);
+ const {createInternalTaskState,transitionInternalTask}=await import('../src/core/internal-task-state.js');
+ const initial=createInternalTaskState('parent');
+ const plan=transitionInternalTask(initial,{kind:'plan',eventId:'plan',parentTaskId:'parent',planRevision:1,tasks:[{taskId:'task',operationId:'operation',dependencies:[],inputDigest:'input',contractDigest:'contract',producerId:'remote'}]}).state;
+ const state=transitionInternalTask(plan,{kind:'block',eventId:'block',parentTaskId:'parent',planRevision:1,taskId:'task',attempt:1,blockId:f.binding.blockId,reason:'confirmation_needed',request:{kind:'confirmation',question:f.binding.question},receivedAt:100}).state;
+ f.receipt.result={kind:'timedOut',selected:null,by:null,comment:null,timedOut:true};f.write();
+ for(const snapshot of [undefined,initial,state]){expect(f.store.compactTerminals(()=>snapshot)).toBe(0);expect(f.store.failures()).toHaveLength(1);}
+ const cancelled=transitionInternalTask(state,{kind:'cancel',eventId:'cancel',parentTaskId:'parent',planRevision:1}).state;
+ expect(f.store.compactTerminals(()=>cancelled)).toBe(1);
+ const after=new InternalTaskConfirmationStore(f.dir,'main');
+ expect(after.failures()).toEqual([]);expect(()=>after.bind(replacement(f).binding)).toThrow(/conflict/);
+ expect(()=>after.sent(f.binding.blockId)).toThrow(/retired/);
 });

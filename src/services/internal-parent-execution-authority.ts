@@ -29,7 +29,7 @@ export class InternalParentExecutionAuthority {
   }
   private proof(executor: InternalTaskExecutor): { parentTaskId: string; planRevision: number; origin: InternalTaskOrigin } {
     if (executor.appId !== this.options.appId) throw new Error('parent_wake_app_mismatch');
-    const records = this.options.wait.list(this.options.onCorruptRecord ?? (() => {}));
+    const records = this.options.wait.listActive(this.options.onCorruptRecord ?? (() => {}), true);
     const matches = records.filter(r => r.turn.larkAppId === executor.appId
       && r.wake?.execution?.sessionId === executor.sessionId && r.wake?.stableTurnId === executor.turnId);
     if (matches.length !== 1) throw new Error('parent_wake_unverified');

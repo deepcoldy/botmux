@@ -41841,7 +41841,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         // queued outbox intent is an accepted model input.
         wake: async action => {
           const coordinator = internalParentWaitRuntime();
-          const waiting = coordinator.store.list((path, error) => logger.warn(`[internal-parent] corrupt record retained ${path}: ${error}`)).filter(r => r.parentTaskId === action.parentTaskId && r.turn.larkAppId === cfg.larkAppId && r.planRevision === action.planRevision
+          const waiting = coordinator.store.listActive((path, error) => logger.warn(`[internal-parent] corrupt record retained ${path}: ${error}`), true).filter(r => r.parentTaskId === action.parentTaskId && r.turn.larkAppId === cfg.larkAppId && r.planRevision === action.planRevision
             && coordinator.store.isCurrentWakeOwner(r.turn) && !['delivered', 'aborted'].includes(r.phase)).sort((a, b) => b.preparedAt - a.preparedAt)[0];
           if (!waiting) throw new Error('internal_parent_wait_not_prepared');
           coordinator.store.queueWake(waiting.turn, action.id);
@@ -41851,7 +41851,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         onError: () => logger.warn('[internal-task] outbox remains pending; no user notification or model poll'),
       });
       internalTaskOutbox.start();
-      let recoveringInternalParents = false;
+      let recoveringInternalParents = false, lastInternalCompaction: number | undefined;
       const recoverInternalParents = async () => {
         if (recoveringInternalParents) return;
         recoveringInternalParents = true;
@@ -41869,6 +41869,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           await recoverInternalTaskParents(cfg.larkAppId);
           reconcileInternalParentDeliveries(config.session.dataDir, cfg.larkAppId,
             () => logger.warn('[internal-parent] final receipt reconciliation remains pending'));
+          const now = Date.now();
+          if (lastInternalCompaction === undefined || now < lastInternalCompaction || now - lastInternalCompaction >= 60_000) {
+            lastInternalCompaction = now;
+            const failed = () => logger.warn('[internal-task] terminal receipt maintenance deferred');
+            try { internalParentWaitRuntime().store.compactTerminals(now, failed, cfg.larkAppId); } catch { failed(); }
+            try { confirmations.compactTerminals(id => internalTaskResources().runtime.snapshot(id), failed); } catch { failed(); }
+          }
         } catch { logger.warn('[internal-parent] durable recovery deferred'); }
         finally { recoveringInternalParents = false; }
       };
@@ -41913,14 +41920,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           const dispatchAttempt = ds.managedTurnOrigin?.dispatchAttempt
             ?? (ds.turnDispatchAttemptHighWater?.turnId === turnId ? ds.turnDispatchAttemptHighWater?.dispatchAttempt : undefined);
           if (!turnId || !ds.workerGeneration) throw new Error('internal_cancel_delivery_executor_unverified');
-          for (const wait of waitStore.list((path,error)=>logger.warn(`[internal-parent] corrupt cancellation record retained ${path}: ${error}`))) {
+          for (const wait of waitStore.listActive((path,error)=>logger.warn(`[internal-parent] corrupt cancellation record retained ${path}: ${error}`), true)) {
             if (wait.turn.larkAppId !== cfg.larkAppId || wait.parentTaskId !== parsed.parentTaskId) continue;
             waitStore.markCancelled(wait.turn, { turn: { larkAppId: cfg.larkAppId, sessionId: ds.session.sessionId, turnId, dispatchAttempt }, workerGeneration: ds.workerGeneration });
           }
         }
         if (continuation && parsed.action === 'plan' && parsed.revision !== continuation.planRevision) {
           const waitStore = new InternalParentWaitStore(config.session.dataDir), stableTurnId = ds.managedTurnOrigin?.turnId ?? ds.currentTurnId;
-          const rows = waitStore.list((path, error) => logger.warn(`[internal-parent] corrupt replan record retained ${path}: ${error}`))
+          const rows = waitStore.listActive((path, error) => logger.warn(`[internal-parent] corrupt replan record retained ${path}: ${error}`), true)
             .filter(r => r.parentTaskId === continuation.parentTaskId && r.turn.larkAppId === cfg.larkAppId && r.wake?.stableTurnId === stableTurnId);
           if (rows.length !== 1 || !stableTurnId || !ds.workerGeneration) throw new Error('internal_replan_continuation_unavailable');
           waitStore.advanceContinuationRevision(rows[0].turn, stableTurnId,

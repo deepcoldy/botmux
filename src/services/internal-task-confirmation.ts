@@ -1,6 +1,7 @@
+import { compactInternalRecords, readHotRecord, terminalReceipt } from './internal-task-terminal-records.js';
 import {listInternalActiveRecords,updateInternalActiveRecord} from './internal-task-active-records.js';
 import { createHash } from 'node:crypto';
-import { existsSync,mkdirSync,readFileSync,readdirSync } from 'node:fs';
+import { existsSync,mkdirSync,readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { isAskResult } from '../core/ask-types.js';
 import { readExplicitAskReceipt,type ExplicitAskReceipt } from '../core/explicit-ask-continuation.js';
@@ -39,6 +40,11 @@ export class InternalTaskConfirmationStore {
   if(b.appId!==this.appId||!Number.isSafeInteger(b.blockedAt)||b.blockedAt<0)throw new Error('invalid_confirmation_binding');
   const r=readAsk(this.dataDir,b),next:StoredBinding={...structuredClone(b),version:1,receiptIdentity:receiptIdentity(r)};
   mkdirSync(this.dir,{recursive:true,mode:0o700});withFileLockSync(this.path(b.blockId),()=>{
+   const closed = this.closed(b.blockId);
+   if (closed) {
+    if (closed.status === 'sent' && closed.fingerprint === hash(next)) return;
+    throw new Error('confirmation_binding_conflict');
+   }
    const old=this.read(b.blockId);if(old){
     const{sent:_sent,previousReceipts:_history,...identity}=old;
     if(canonicalJson(identity)===canonicalJson(next))return;
@@ -68,7 +74,7 @@ export class InternalTaskConfirmationStore {
    updateInternalActiveRecord(this.dir,next.blockId,!next.sent);
   });
  }
- private read(id:string):StoredBinding|undefined{const path=this.path(id);if(!existsSync(path))return;const r=JSON.parse(readFileSync(path,'utf8')) as StoredBinding;if(r.version!==1||r.blockId!==id||r.appId!==this.appId)throw new Error('corrupt_confirmation_binding');return r;}
+ private read(id:string):StoredBinding|undefined{const json=readHotRecord(this.path(id));if(json===undefined)return;const r=JSON.parse(json) as StoredBinding;if(r.version!==1||r.blockId!==id||r.appId!==this.appId)throw new Error('corrupt_confirmation_binding');return r;}
  private active(onError:(error:unknown,blockId:string)=>void):StoredBinding[]{
   return listInternalActiveRecords({directory:this.dir,scan:()=>{
    if(!existsSync(this.dir))return[];const rows:StoredBinding[]=[];
@@ -105,7 +111,47 @@ export class InternalTaskConfirmationStore {
     planRevision:b.planRevision,taskId:b.taskId,attempt:b.attempt,blockId:b.blockId,issue});
   }catch(error){onError(error,b.blockId);}}return events;
  }
- sent(blockId:string):void{withFileLockSync(this.path(blockId),()=>{const r=this.read(blockId);if(!r)throw new Error('confirmation_binding_missing');if(!r.sent)atomicWriteFileSync(this.path(blockId),JSON.stringify({...r,sent:true}),{mode:0o600,durable:true,followTargetSymlink:false});updateInternalActiveRecord(this.dir,blockId,false);});}
+ private closed(blockId: string): {status: 'sent'|'retired'; fingerprint: string} | undefined {
+  const raw = terminalReceipt(this.dir, blockId);
+  if (raw === undefined) return;
+  const row = JSON.parse(raw);
+  if (row.blockId !== blockId || row.appId !== this.appId || !['sent','retired'].includes(row.status)
+    || !/^[a-f0-9]{64}$/.test(row.fingerprint)) throw new Error('invalid_confirmation_receipt');
+  return row;
+ }
+ /** A timed-out Ask is repairable. Only a sent decision or positive
+  * evidence of a permanent execution transition can retire the binding. */
+ compactTerminals(snapshot?: (parentId: string) => InternalTaskState | undefined,
+   onError: (path: string, error: unknown) => void = () => {}): number {
+  return compactInternalRecords(this.dir, (blockId, json) => {
+   const row = JSON.parse(json) as StoredBinding;
+   if (row.version !== 1 || row.appId !== this.appId || row.blockId !== blockId
+     || !/^[a-f0-9]{64}$/.test(row.receiptIdentity)) throw new Error('corrupt_confirmation_binding');
+   const {sent, previousReceipts: _history, ...binding} = row;
+   if (sent !== true) {
+    const state = snapshot?.(row.parentTaskId);
+    if (!state || state.parentTaskId !== row.parentTaskId || state.planRevision < row.planRevision) return;
+    const task = state.tasks[row.taskId];
+    const retired = state.phase === 'cancelled' || (task && (
+     task.executionRevision > row.planRevision || task.executionRevision === row.planRevision && (
+      task.attempt > row.attempt || task.attempt === row.attempt && task.producerId === row.executorAppId && (
+       task.resumedBlocks?.includes(blockId) || ['cancelled','failed','completed'].includes(task.status)))));
+    if (!retired) return;
+   }
+   return JSON.stringify({appId:this.appId, blockId, status:sent === true ? 'sent' : 'retired', fingerprint:hash(binding)});
+  }, onError);
+ }
+ sent(blockId:string):void {
+  withFileLockSync(this.path(blockId),()=>{
+   const closed=this.closed(blockId);
+   if(closed?.status==='retired')throw new Error('confirmation_binding_retired');
+   if(closed)return;
+   const r=this.read(blockId);
+   if(!r)throw new Error('confirmation_binding_missing');
+   if(!r.sent)atomicWriteFileSync(this.path(blockId),JSON.stringify({...r,sent:true}),{mode:0o600,durable:true,followTargetSymlink:false});
+   updateInternalActiveRecord(this.dir,blockId,false);
+  });
+ }
 }
 
 /** A genuine historical approval is not permission to release a cancelled,

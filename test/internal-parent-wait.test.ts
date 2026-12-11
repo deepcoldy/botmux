@@ -120,3 +120,64 @@ it('production empty-reply recovery exits before evidence collection, model summ
   expect(outcome).toEqual({ kind: 'ineligible' });
   expect(claim).not.toHaveBeenCalled(); expect(publishFinal).not.toHaveBeenCalled();
 });
+
+it('ages only proven terminal waits out of recovery and preserves replay protection, usage and the final receipt',async()=>{
+  const {store,dir,coordinator,host}=fixture();
+  store.prepare(request,1);
+  store.markDelivered(request.turn,{chatId:request.origin.chatId,rootMessageId:request.origin.rootMessageId,messageId:'proof'},2);
+  const other={...request,parentTaskId:'cancelled',turn:{...request.turn,sessionId:'cancelled'}};
+  store.prepare(other,3);store.markCancelled(other.turn,undefined,4);
+  const pending={...other,parentTaskId:'pending',turn:{...request.turn,sessionId:'pending'}};
+  store.prepare(pending,5);
+  const fresh={...other,parentTaskId:'recent',turn:{...request.turn,sessionId:'recent'}};
+  store.prepare(fresh);store.abortBeforeStop(fresh.turn,'refused');
+  const {readdirSync}=await import('node:fs');
+  const count=()=>readdirSync(join(dir,'internal-parent-wait-v1')).filter(n=>n.endsWith('.json')).length;
+  expect(count()).toBe(4);
+  expect(store.compactTerminals()).toBe(1);
+  expect(count()).toBe(3);
+  const after=new InternalParentWaitStore(dir);
+  expect(after.read(request.turn)?.delivery?.messageId).toBe('proof');
+  expect(after.list().filter(w=>w.phase==='delivered')).toHaveLength(1);
+  expect(after.prepare(request).phase).toBe('delivered');
+  expect(after.currentOwner(request)?.phase).toBe('delivered');
+  expect(()=>after.markDelivered(request.turn,{...request.origin,messageId:'duplicate'})).toThrow(/conflicting/);
+  expect(after.ownsDelivery(other.turn)).toBe(true);
+  expect(after.sessionWaiting('app','pending')).toBe(true);
+  expect(after.compactTerminals()).toBe(0);
+  await coordinator.recover();expect(host.dispatchWake).not.toHaveBeenCalled();
+});
+it('ordinary worker session predicates never revisit completed wait files after the initial scan',()=>{
+ const {store}=fixture();store.prepare(request);store.markDelivered(request.turn,{...request.origin,messageId:'proof'});
+ expect(store.sessionWaiting('app','other')).toBe(false);const reads=vi.spyOn(store,'read');
+ for(let i=0;i<100;i++)expect(store.sessionWaiting('app','other')).toBe(false);
+ expect(reads).not.toHaveBeenCalled();
+});
+it('sees independent publications and retains a known live key after transient read failure',async()=>{
+ const {store,dir}=fixture();
+ expect(store.sessionWaiting('app','session')).toBe(false);
+ // Two paths onto the same physical directory hold independent index maps.
+ const {symlinkSync}=await import('node:fs');
+ const alias=join(dir,'second-process');
+ symlinkSync(dir,alias,process.platform==='win32'?'junction':'dir');
+ const writer=new InternalParentWaitStore(alias);
+ writer.prepare(request);writer.confirmTerminal(request.turn,request.execution);
+ expect(store.sessionWaiting('app','session')).toBe(true);
+ const failure=vi.spyOn(store,'read').mockImplementationOnce(()=>{throw new Error('EIO');});
+ const errors=vi.fn();expect(store.listActive(errors)).toEqual([]);expect(errors).toHaveBeenCalledOnce();
+ failure.mockRestore();expect(store.sessionWaiting('app','session')).toBe(true);
+ writer.markDelivered(request.turn,{...request.origin,messageId:'verified'});
+ expect(store.sessionWaiting('app','session')).toBe(false);
+});
+it('recovers interrupted initial archive creation but refuses loss of a committed receipt store',async()=>{
+ const {store,dir}=fixture();store.prepare(request,1);store.markDelivered(request.turn,{...request.origin,messageId:'proof'},2);
+ const path=join(dir,'internal-parent-wait-v1','terminal-v1.sqlite');
+ const {openDatabaseSyncOrThrow}=await import('../src/services/sqlite-compat.js');
+ openDatabaseSyncOrThrow(path).close();
+ const second={...request,parentTaskId:'second',turn:{...request.turn,sessionId:'second'}};
+ expect(store.prepare(second).phase).toBe('stopping');
+ expect(store.compactTerminals()).toBe(1);
+ writeFileSync(path,'');
+ expect(()=>store.prepare(request)).toThrow(/missing terminal receipt/);
+ expect(store.read(second.turn)?.phase).toBe('stopping');
+});

@@ -1,6 +1,7 @@
+import { compactInternalRecords, readHotRecord, terminalReceipt, visitTerminalReceipts } from '../services/internal-task-terminal-records.js';
 import {listInternalActiveRecords,updateInternalActiveRecord} from '../services/internal-task-active-records.js';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
@@ -68,8 +69,16 @@ export class InternalParentWaitStore {
   private path(key: InternalWaitTurn): string { validateKey(key); return join(this.directory, `${hash(tuple(key))}.json`); }
   read(key: InternalWaitTurn): InternalParentWaitRecord | undefined {
     const path = this.path(key);
-    if (!existsSync(path)) return undefined;
-    const record = JSON.parse(readFileSync(path, 'utf8')) as InternalParentWaitRecord;
+    const hot = readHotRecord(path);
+    if (hot !== undefined) return this.decode(hot, key);
+    const receipt = terminalReceipt(this.directory, hash(tuple(key)));
+    if (receipt === undefined) return undefined;
+    const record = this.decode(receipt, key);
+    if (!['delivered', 'aborted'].includes(record.phase)) throw new Error('invalid wait receipt');
+    return record;
+  }
+  private decode(raw: string, key: InternalWaitTurn): InternalParentWaitRecord {
+    const record = JSON.parse(raw) as InternalParentWaitRecord;
     validateRequest(record);
     if (record.format !== 1 || JSON.stringify(tuple(record.turn)) !== JSON.stringify(tuple(key)) || !Number.isSafeInteger(record.version)
       || !['stopping', 'waiting', 'wake_pending', 'issuing', 'resumed', 'delivered', 'aborted', 'cancelled_waiting_delivery'].includes(record.phase)) throw new Error('corrupt internal parent wait; refusing reset');
@@ -369,19 +378,48 @@ export class InternalParentWaitStore {
     this.mutate(key, previous => {
       if (!previous || receipt.chatId !== previous.origin.chatId || receipt.rootMessageId !== previous.origin.rootMessageId || !receipt.messageId) throw new Error('original delivery receipt mismatch');
       if (previous.delivery && previous.delivery.messageId !== receipt.messageId) throw new Error('conflicting delivery receipt');
+      if (previous.phase === 'delivered' && previous.delivery) return previous;
       return { ...previous, phase: 'delivered', updatedAt: now, delivery: { messageId: receipt.messageId, deliveredAt: now } };
     });
   }
   ownsDelivery(key: InternalWaitTurn): boolean {
     const row = this.read(key); return !!row && row.phase !== 'aborted' && row.phase !== 'delivered';
   }
+  /** Keep recent receipts available for direct inspection. A rejected park
+   * can still own inherited delivery; the archive remains addressable by turn. */
+  compactTerminals(now = Date.now(), onError: (path: string, error: unknown) => void = () => {}, appId?: string): number {
+    return compactInternalRecords(this.directory, (id, json) => {
+      const key = JSON.parse(json).turn as InternalWaitTurn;
+      const row = this.decode(json, key);
+      if (hash(tuple(key)) !== id) throw new Error('internal wait path mismatch');
+      if (appId && key.larkAppId !== appId) return;
+      if (!Number.isSafeInteger(row.updatedAt) || row.updatedAt < 0 || now - row.updatedAt < 7 * 86400_000) return;
+      if (row.phase === 'delivered' && row.delivery?.messageId && row.delivery.deliveredAt === row.updatedAt
+        || row.phase === 'aborted' && row.stopFailure) return json;
+    }, onError);
+  }
   list(onCorrupt?: (path: string, error: unknown) => void): InternalParentWaitRecord[] {
+    const result = this.listHot(onCorrupt);
+    const seen = new Set(result.map(row => hash(tuple(row.turn))));
+    visitTerminalReceipts(this.directory, (id, read) => {
+      if (seen.has(id)) return;
+      try {
+        const json = read(), row = this.decode(json, JSON.parse(json).turn);
+        if (id !== hash(tuple(row.turn)) || !['delivered', 'aborted'].includes(row.phase)) throw new Error('invalid wait receipt');
+        result.push(row);
+      } catch (error) { if (onCorrupt) onCorrupt(join(this.directory, id), error); else throw error; }
+    });
+    return result;
+  }
+  listHot(onCorrupt?: (path: string, error: unknown) => void): InternalParentWaitRecord[] {
     if (!existsSync(this.directory)) return [];
     const result: InternalParentWaitRecord[] = [];
     for (const name of readdirSync(this.directory).filter(name => /^[a-f0-9]{64}\.json$/.test(name))) {
       const path = join(this.directory, name);
       try {
-        const raw = JSON.parse(readFileSync(path, 'utf8')) as InternalParentWaitRecord;
+        const json = readHotRecord(path);
+        if (json === undefined) continue;
+        const raw = JSON.parse(json) as InternalParentWaitRecord;
         const record = this.read(raw.turn);
         if (!record || `${hash(tuple(record.turn))}.json` !== name) throw new Error('internal wait path mismatch');
         result.push(record);
@@ -389,12 +427,21 @@ export class InternalParentWaitStore {
     }
     return result;
   }
-  listActive(onCorrupt?:(path:string,error:unknown)=>void):InternalParentWaitRecord[]{
-    return listInternalActiveRecords({directory:this.directory,scan:()=>this.list(onCorrupt),read:key=>this.read(JSON.parse(key)),
+  // Atomic file publication changes the directory's metadata across processes.
+  // Safety-critical predicates cannot rely on a five-minute watchdog. Capture
+  // the stamp before scanning so a concurrent publication forces another pass.
+  private directoryRevision(): string {
+    try {
+      const stat = statSync(this.directory, {bigint:true});
+      return [stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs].join(':');
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; return 'absent'; }
+  }
+  listActive(onCorrupt?:(path:string,error:unknown)=>void, strong=false):InternalParentWaitRecord[]{
+    return listInternalActiveRecords({directory:this.directory,strong,revision:()=>this.directoryRevision(),scan:()=>this.listHot(onCorrupt),read:key=>this.read(JSON.parse(key)),
       key:r=>JSON.stringify(r.turn),active:r=>!['delivered','aborted'].includes(r.phase),onError:onCorrupt});
   }
   sessionWaiting(larkAppId: string, sessionId: string): boolean {
-    return this.list().some(r => r.turn.larkAppId === larkAppId && r.turn.sessionId === sessionId
+    return this.listActive(undefined, true).some(r => r.turn.larkAppId === larkAppId && r.turn.sessionId === sessionId
       && ['stopping', 'waiting', 'wake_pending', 'issuing'].includes(r.phase) && this.isCurrentWakeOwner(r.turn));
   }
 }
@@ -461,7 +508,7 @@ export class InternalParentWaitCoordinator {
   }
   async recover(): Promise<Array<{ turn?: InternalWaitTurn; recordPath?: string; error: string }>> {
     const errors: Array<{ turn?: InternalWaitTurn; recordPath?: string; error: string }> = [];
-    const records = this.store.list((recordPath, error) => errors.push({ recordPath, error: error instanceof Error ? error.message : String(error) }));
+    const records = this.store.listActive((recordPath, error) => errors.push({ recordPath, error: error instanceof Error ? error.message : String(error) }), true);
     for (const record of records) {
       try { await this.tick(record.turn); }
       catch (error) { errors.push({ turn: record.turn, error: error instanceof Error ? error.message : String(error) }); }
