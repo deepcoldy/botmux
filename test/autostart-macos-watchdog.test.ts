@@ -662,24 +662,35 @@ describe('macOS autostart refresh / upgrade', () => {
     expect(state.loaded.has(WATCHDOG_LABEL)).toBe(true);
   });
 
-  it('round-7: an intentional stop marker suppresses the RunAtLoad daemon reload (no resurrection)', () => {
+  it('round-8: refresh never actively reloads the RunAtLoad daemon (no start side effect / stop TOCTOU)', () => {
+    // Even with the daemon loaded and an intentional stop marker present, a
+    // maintenance refresh must only rewrite the plist: it must not
+    // bootout/bootstrap the RunAtLoad=true daemon (which would run
+    // `botmux start`, clear the marker and revive the fleet).
     mkdirSync(agentsDir(), { recursive: true });
     writeFileSync(daemonPlist(), '<plist/>');
     state.loaded.add(DAEMON_LABEL);
-    // `botmux stop` wrote the marker before taking the fleet lock.
     mkdirSync(opts().configDir, { recursive: true });
     writeFileSync(join(opts().configDir, 'watchdog-stopped'), new Date().toISOString());
 
     const changed = refreshAutostart(opts());
-    expect(changed).toBe(true); // plist content is still updated on disk
-    // But the RunAtLoad=true daemon must NOT be bootout/bootstrap-reloaded,
-    // which would run `botmux start`, clear the marker and revive the fleet.
+    expect(changed).toBe(true); // plist content is updated on disk
     const daemonMutation = state.calls.filter((c) =>
       c.cmd === 'launchctl'
       && (c.args[0] === 'bootout' || c.args[0] === 'bootstrap' || c.args[0] === 'load')
       && c.args.join(' ').includes(DAEMON_LABEL));
     expect(daemonMutation).toHaveLength(0);
-    expect(vi.mocked(console.warn).mock.calls.some((c: unknown[]) => String(c[0]).includes('主动停止标记'))).toBe(true);
+
+    // The same holds WITHOUT a stop marker: refresh still does not reload the
+    // daemon, so a concurrent stop cannot land inside a reload window.
+    state.calls.length = 0;
+    const changedAgain = refreshAutostart(opts({ environmentPath: '/some/new/path:/usr/bin' }));
+    expect(changedAgain).toBe(true);
+    const daemonMutation2 = state.calls.filter((c) =>
+      c.cmd === 'launchctl'
+      && (c.args[0] === 'bootout' || c.args[0] === 'bootstrap' || c.args[0] === 'load')
+      && c.args.join(' ').includes(DAEMON_LABEL));
+    expect(daemonMutation2).toHaveLength(0);
   });
 
   it('P2-1a: refresh tolerates an unreadable watchdog plist (path is a directory) and warns', () => {

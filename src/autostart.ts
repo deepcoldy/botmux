@@ -1565,18 +1565,14 @@ function refreshMacAutostart(opts: AutostartOpts): boolean {
     if (prev !== next) {
       writeFileSync(path, next);
       changed = true;
-      // Reloading the RunAtLoad=true daemon bootstraps it and immediately runs
-      // `botmux start`, which clears the stop marker. When an intentional stop
-      // is pending, do not trigger that resurrection; the updated plist applies
-      // on the next explicit start / login.
-      if (watchdogStopRequested(opts.configDir)) {
-        console.warn(`ℹ️  存在主动停止标记，跳过 daemon 启动项即时重载，下次 start 生效: ${path}`);
-      } else {
-        const daemonState = launchctlPrintState(launchctlCall(['print', `gui/${userInfo().uid}/${LABEL}`]));
-        if (daemonState === 'loaded' && reloadMacAgent(LABEL, path) !== 'reloaded') {
-          console.warn(`⚠️  daemon 启动项重新加载未确认，旧注册可能仍在运行，将在下次登录时生效: ${path}`);
-        }
-      }
+      // The daemon plist is RunAtLoad=true, so actively bootout/bootstrap-
+      // reloading it from a maintenance refresh would immediately run
+      // `botmux start`, which clears the stop marker and can revive a fleet
+      // that an intentional `stop` is concurrently shutting down (including a
+      // stop arriving mid-reload — an entry-time marker check cannot close that
+      // TOCTOU). Refresh therefore only updates the on-disk plist; the new
+      // launch target is picked up by the next explicit start/restart or at
+      // login. The detached running supervisor is unaffected by the rewrite.
     }
   }
 
