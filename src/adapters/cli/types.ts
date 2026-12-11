@@ -406,6 +406,9 @@ export interface CliAdapter {
     /** Qoder only: true when an inherited preference may be omitted on an
      * incompatible model; explicit topic pin effort must fail observably. */
     reasoningEffortOptional?: boolean;
+    /** Claude Code only: this session's live-card Advisor choice
+     *  (services/claude-advisor-session.ts). Other adapters ignore it. */
+    claudeAdvisor?: import('../../services/claude-advisor-session.js').ClaudeAdvisorLaunch;
     /** Codex App only: whether its runner may use the bare local
      * `codex debug models` catalogue when a missing-thread resume falls back to
      * a fresh thread/start. False for wrappers, Codex profiles and remote

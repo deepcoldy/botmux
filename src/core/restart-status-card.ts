@@ -22,7 +22,7 @@ import type { Locale } from '../i18n/index.js';
 import { logger } from '../utils/logger.js';
 import type { RestartObserver, RestartObserverStatus } from './restart-coordinator.js';
 
-export type RestartCardSource = 'slash' | 'card' | 'dashboard' | 'effort';
+export type RestartCardSource = 'slash' | 'card' | 'dashboard' | 'effort' | 'advisor';
 
 const HEADER_TEMPLATE: Record<RestartObserverStatus, string> = {
   in_progress: 'blue',
