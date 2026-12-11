@@ -1,6 +1,7 @@
 import {createHash,randomUUID} from 'node:crypto';
-import {readFileSync,mkdirSync,statSync,realpathSync,lstatSync,openSync,closeSync,fstatSync,readSync,renameSync,rmSync,constants} from 'node:fs';
-import {join,relative,isAbsolute} from 'node:path';
+import {mkdirSync,realpathSync,lstatSync,openSync,closeSync,fstatSync,readSync,renameSync,rmSync,constants} from 'node:fs';
+import {join,relative,isAbsolute,sep} from 'node:path';
+import {assertOpenedInsideTree} from '../core/context-rewind.js';
 import {isInternalTaskEnvelope,type InternalTaskEnvelope} from './internal-task-protocol.js';
 import type {InternalTaskTransport,InternalTaskArtifact} from './internal-task-transport.js';
 import type {InternalTaskRuntimeStore} from '../core/internal-task-runtime-store.js';
@@ -8,6 +9,50 @@ import {canonicalJson} from '../utils/canonical-input-hash.js';
 import type {TaskResult} from '../core/internal-task-state.js';
 import type {LarkAttachment} from '../types.js';
 export type InternalVerifiedArtifact=InternalTaskArtifact & {sha256:string;size:number};
+const MAX_WORKSPACE_ARTIFACT_BYTES=50*1024*1024;
+/**
+ * Read a worker-referenced artifact through a single O_NOFOLLOW descriptor and
+ * pin it to the workspace tree. The old realpath/stat then readFileSync(path)
+ * sequence reopened the path, so a concurrent swap of the final component or an
+ * ancestor directory to a symlink to a host secret could be read between the
+ * checks and the read (TOCTOU). Here the open object is identity-checked via
+ * /proc/self/fd (or per-component lstat+inode fallback), bounded-read from the
+ * same fd, and re-stat'ed before close. External bytes can never reach the
+ * transport: any redirect/identity change throws before bytes are returned.
+ */
+function readPinnedWorkspaceArtifact(resolvedPath:string,rootReal:string):Buffer {
+ const fd=openSync(resolvedPath,constants.O_RDONLY|constants.O_NOFOLLOW);
+ let before:ReturnType<typeof fstatSync>|undefined;
+ try {
+  before=fstatSync(fd);
+  if(!before.isFile())throw new Error('internal_result_artifact_not_file');
+  if(before.size>MAX_WORKSPACE_ARTIFACT_BYTES)throw new Error('internal_artifact_too_large');
+  // Reject a final-symlink swap and an ancestor-directory swap that redirected
+  // the open to an object outside root, before reading any byte.
+  assertOpenedInsideTree(fd,resolvedPath,rootReal);
+  const buffer=Buffer.alloc(before.size);
+  let count=0;
+  while(count<buffer.length){
+   const n=readSync(fd,buffer,count,buffer.length-count,null);
+   if(!n)break;
+   count+=n;
+  }
+  if(count!==before.size)throw new Error('internal_artifact_read_truncated');
+  const after=fstatSync(fd);
+  if(after.dev!==before.dev||after.ino!==before.ino||after.size!==before.size)
+   throw new Error('internal_artifact_identity_changed');
+  assertOpenedInsideTree(fd,resolvedPath,rootReal);
+  return buffer;
+ } finally { closeSync(fd); }
+}
+/** Validate a realpath-resolved candidate stays inside rootReal. */
+function assertResolvedInsideRoot(resolvedPath:string,rootReal:string):string {
+ const rel=relative(rootReal,resolvedPath);
+ if(!rel||rel===`..`||rel.startsWith(`..${sep}`)||isAbsolute(rel))
+  throw new Error('internal_result_artifact_outside_workspace');
+ return rel;
+}
+
 export function validateInternalArtifact(value:unknown):asserts value is InternalVerifiedArtifact {
  if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('invalid_internal_artifact');
  const v=value as Record<string,unknown>;
@@ -69,6 +114,7 @@ export async function publishInternalTaskAttachments(input:{
   download:async(appId:string,messageId:string,key:string,type:'image'|'file',path:string)=>{const api=await import('../im/lark/client.js');await api.downloadMessageResource(appId,messageId,key,type,path,undefined,{allowUserTokenFallback:false,quiet:true});},
  };
  mkdirSync(input.stagingDir,{recursive:true,mode:0o700});const output:InternalVerifiedArtifact[]=[];
+ const stagingRoot=realpathSync(input.stagingDir);
  for(const ref of input.references){
   if(!input.isCurrent())throw new Error('internal_offer_cancelled');
   const response=await native.detail(input.appId,ref.messageId);
@@ -78,8 +124,10 @@ export async function publishInternalTaskAttachments(input:{
     ||(input.origin.replyMode==='thread'&&message.message_id!==input.origin.rootId&&message.root_id!==input.origin.rootId))throw new Error('internal_source_artifact_origin_mismatch');
   const key=createHash('sha256').update(JSON.stringify(ref)).digest('hex'),path=join(input.stagingDir,key);
   await native.download(input.appId,ref.messageId,ref.key,ref.type,path);
-  const size=statSync(path).size;if(size>50*1024*1024)throw new Error('internal_artifact_too_large');
-  const bytes=readFileSync(path),sha256=createHash('sha256').update(bytes).digest('hex');
+  const resolved=realpathSync(path);assertResolvedInsideRoot(resolved,stagingRoot);
+  const bytes=readPinnedWorkspaceArtifact(resolved,stagingRoot);
+  const size=bytes.length;if(size>50*1024*1024)throw new Error('internal_artifact_too_large');
+  const sha256=createHash('sha256').update(bytes).digest('hex');
   if(ref.sha256!==undefined&&(ref.sha256!==sha256||ref.size!==size))throw new Error('internal_input_digest_mismatch');
   if(!input.isCurrent())throw new Error('internal_offer_cancelled');
   const artifact=await input.transport.publishArtifact(input.rootId,`input_${key}`,{type:ref.type,name:ref.name,bytes},{isCurrent:input.isCurrent});
@@ -111,10 +159,10 @@ export async function publishInternalWorkerResultArtifacts(report:Record<string,
   const item=value as Record<string,unknown>;
   if(Object.keys(item).some(k=>!['path','type','name'].includes(k))||typeof item.path!=='string'||!isAbsolute(item.path)
     ||(item.type!=='image'&&item.type!=='file')||typeof item.name!=='string'||!item.name)throw new Error('invalid_internal_result_artifact');
-  const path=realpathSync(item.path),rel=relative(root,path);
-  if(!rel||rel.startsWith('..')||isAbsolute(rel))throw new Error('internal_result_artifact_outside_workspace');
-  const stat=statSync(path);if(!stat.isFile()||stat.size>50*1024*1024)throw new Error('internal_artifact_too_large');
-  const bytes=readFileSync(path),sha256=createHash('sha256').update(bytes).digest('hex');
+  const path=realpathSync(item.path),rel=assertResolvedInsideRoot(path,root);
+  // Pin via a single O_NOFOLLOW descriptor and verify the opened object is
+  // still the workspace file; never reopen by path after the checks.
+  const bytes=readPinnedWorkspaceArtifact(path,root),sha256=createHash('sha256').update(bytes).digest('hex');
   const id=createHash('sha256').update(`${offer.eventId}:${rel}`).digest('hex');
   const ref=await transport.publishArtifact(offer.executionRootId,`result_${id}`,{type:item.type,name:item.name,bytes});refs.push({...ref,sha256,size:bytes.length});
  }
