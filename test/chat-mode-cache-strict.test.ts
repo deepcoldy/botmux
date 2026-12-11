@@ -74,6 +74,33 @@ describe('chat mode cache provenance', () => {
     await expect(getChatMode(APP, staleTopicChat)).resolves.toBe('topic');
   });
 
+  it('recognizes a transport error from its message alone (no error code) and reuses strict topic', async () => {
+    // Production log shape from #5021: the code is embedded in the message text
+    // and the thrown value carries no enumerable `.code`.
+    const staleTopicChat = 'oc_mode_cache_message_only';
+    mockLarkGet.mockResolvedValueOnce({ code: 0, data: { chat_mode: 'topic' } });
+    await getChatModeStrict(APP, staleTopicChat);
+
+    vi.advanceTimersByTime(5 * 60 * 1000 + 1);
+    mockLarkGet.mockRejectedValueOnce(new Error('ETIMEDOUT: connection timed out, read'));
+
+    await expect(getChatMode(APP, staleTopicChat)).resolves.toBe('topic');
+  });
+
+  it('re-confirms a converted topology on recovery instead of keeping the stale mode', async () => {
+    const staleTopicChat = 'oc_mode_cache_recovery';
+    mockLarkGet.mockResolvedValueOnce({ code: 0, data: { chat_mode: 'topic' } });
+    await getChatModeStrict(APP, staleTopicChat);
+
+    vi.advanceTimersByTime(5 * 60 * 1000 + 1);
+    mockLarkGet.mockRejectedValueOnce(new Error('timeout of 15000ms exceeded'));
+    await expect(getChatMode(APP, staleTopicChat)).resolves.toBe('topic');
+
+    mockLarkGet.mockResolvedValueOnce({ code: 0, data: { chat_mode: 'group' } });
+    await expect(getChatMode(APP, staleTopicChat)).resolves.toBe('group');
+    expect(getCachedChatModeStrict(APP, staleTopicChat)).toBe('group');
+  });
+
   it('does not reuse an expired strict mode for a non-transport API failure', async () => {
     const staleTopicChat = 'oc_mode_cache_api_failure';
     mockLarkGet.mockResolvedValueOnce({ code: 0, data: { chat_mode: 'topic' } });

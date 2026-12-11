@@ -1455,23 +1455,14 @@ function isTransientChatModeTransportError(error: unknown): boolean {
 const chatModeCache = new BoundedMap<string, { mode: ChatMode; cachedAt: number; strict: boolean }>(1000);
 const CHAT_MODE_TTL_MS = 5 * 60 * 1000; // 5 min — chat_mode can change when a group is converted to topic mode
 
-/** Resolve the conversational topology of a chat (话题群 vs 普通群 vs p2p).
- *
- *  Cached per (appId, chatId) for 5 minutes. Errors fall back to 'group' so a
- *  flaky Lark API doesn't break message routing — chat-scope is the safer
- *  default than incorrectly forcing a thread, since users can always reply
- *  in-thread to escape it. A transport failure may reuse a previously confirmed
- *  strict topology even after its TTL.
- *
- *  Calling this with a chat that's already known to be p2p (from
- *  message.chat_type === 'p2p') is fine but wasteful — prefer skipping the
- *  call in that case. */
 /**
- * Resolve a chat's mode by hitting the API directly. Returns `'unknown'` when
- * the chat type can't be confirmed (non-zero code or thrown) — it does NOT guess
- * `'group'`. Use this for privacy-critical gates that must fail closed (private
- * `/card`). Always queries the API (no cache read), but populates the shared
- * cache on success so a following {@link getChatMode} hits it.
+ * Hit chat.get directly and classify the outcome. Returns `'unknown'` with a
+ * failure category (`api` / `unrecognized` / `transport` / `unexpected`) when
+ * the chat type can't be confirmed — it does NOT guess `'group'`. Always
+ * queries the API (no cache read), but populates the shared cache on success so
+ * a following {@link getChatMode} hits it. The category lets the lenient
+ * {@link getChatMode} distinguish a reusable transport failure from a definitive
+ * API/parse rejection.
  */
 async function resolveChatModeStrict(larkAppId: string, chatId: string): Promise<ChatModeResolveResult> {
   try {
@@ -1517,6 +1508,12 @@ async function resolveChatModeStrict(larkAppId: string, chatId: string): Promise
   }
 }
 
+/**
+ * Public strict entry point: the classified mode from a direct chat.get, or
+ * `'unknown'` when it can't be confirmed. Use for privacy-critical gates that
+ * must fail closed (private `/card`). Never guesses `'group'`; always hits the
+ * API and refreshes the shared cache on success.
+ */
 export async function getChatModeStrict(larkAppId: string, chatId: string): Promise<ChatMode | 'unknown'> {
   return (await resolveChatModeStrict(larkAppId, chatId)).mode;
 }
@@ -1546,6 +1543,20 @@ export function getLastKnownChatMode(
   return { mode: cached.mode, fresh: Date.now() - cached.cachedAt < CHAT_MODE_TTL_MS };
 }
 
+/** Resolve the conversational topology of a chat (话题群 vs 普通群 vs p2p).
+ *
+ *  Cached per (appId, chatId) for 5 minutes. Any unconfirmed lookup falls back
+ *  to 'group' so a flaky Lark API doesn't break message routing — chat-scope is
+ *  the safer default than incorrectly forcing a thread, since users can always
+ *  reply in-thread to escape it. That fallback is deliberately NOT cached, so
+ *  the next message re-confirms. A transport failure may instead reuse the last
+ *  previously confirmed strict topology, even past its TTL; other failure kinds
+ *  (non-zero API code, unrecognized mode, unexpected error) keep the cold
+ *  'group' default.
+ *
+ *  Calling this with a chat that's already known to be p2p (from
+ *  message.chat_type === 'p2p') is fine but wasteful — prefer skipping the
+ *  call in that case. */
 export async function getChatMode(
   larkAppId: string,
   chatId: string,
