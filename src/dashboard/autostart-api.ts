@@ -9,7 +9,10 @@ import {
 } from '../autostart.js';
 
 const execFileAsync = promisify(execFile);
-const AUTOSTART_TIMEOUT_MS = 15_000;
+// Must exceed the CLI's own autostart-lock wait (10s) plus process startup and
+// the critical-section launchctl calls, so the Dashboard timer never SIGTERMs
+// the child while it holds the lock / is mid-write.
+const AUTOSTART_TIMEOUT_MS = 30_000;
 
 export type DashboardAutostartErrorCode =
   | 'command_failed'

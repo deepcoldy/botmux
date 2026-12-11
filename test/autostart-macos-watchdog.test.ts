@@ -10,7 +10,7 @@
  * the Linux watchdog unit tests.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { basename, join } from 'node:path';
 
@@ -22,10 +22,14 @@ const state: {
   loaded: Set<string>;
   calls: { cmd: string; args: string[] }[];
   failLoad: boolean;
+  failBootout: boolean;
+  printFail: boolean;
 } = {
   loaded: new Set(),
   calls: [],
   failLoad: false,
+  failBootout: false,
+  printFail: false,
 };
 
 vi.mock('node:child_process', () => ({
@@ -35,6 +39,7 @@ vi.mock('node:child_process', () => ({
     if (cmd === 'launchctl') {
       if (a[0] === 'print') {
         const label = a[1]?.split('/').pop() ?? '';
+        if (state.printFail) return { status: 1, stdout: '', stderr: 'print failed transiently' };
         return { status: state.loaded.has(label) ? 0 : 3, stdout: '', stderr: '' };
       }
       if (a[0] === 'bootstrap') {
@@ -44,6 +49,7 @@ vi.mock('node:child_process', () => ({
         return { status: 0, stdout: '', stderr: '' };
       }
       if (a[0] === 'bootout') {
+        if (state.failBootout) return { status: 1, stdout: '', stderr: 'bootout denied' };
         const label = a[1]?.split('/').pop() ?? '';
         state.loaded.delete(label);
         return { status: 0, stdout: '', stderr: '' };
@@ -55,6 +61,7 @@ vi.mock('node:child_process', () => ({
         return { status: 0, stdout: '', stderr: '' };
       }
       if (a[0] === 'unload') {
+        if (state.failBootout) return { status: 1, stdout: '', stderr: 'unload denied' };
         const plist = a[a.length - 1] ?? '';
         state.loaded.delete(basename(plist).replace(/\.plist$/, ''));
         return { status: 0, stdout: '', stderr: '' };
@@ -119,6 +126,8 @@ describe('macOS watchdog plist rendering', () => {
     state.loaded.clear();
     state.calls.length = 0;
     state.failLoad = false;
+    state.failBootout = false;
+    state.printFail = false;
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
   });
@@ -201,6 +210,8 @@ describe('macOS autostart enable/disable/status', () => {
     state.loaded.clear();
     state.calls.length = 0;
     state.failLoad = false;
+    state.failBootout = false;
+    state.printFail = false;
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
   });
@@ -317,8 +328,10 @@ describe('macOS autostart enable/disable/status', () => {
 
     expect(existsSync(daemonPlist())).toBe(false);
     expect(existsSync(watchdogPlist())).toBe(false);
-    // Nothing was loaded in the mock, so no bootout is attempted for either.
-    expect(state.calls.some((c) => c.args[0] === 'bootout')).toBe(false);
+    // The daemon was not loaded, so no daemon bootout is attempted. The
+    // watchdog now always gets one best-effort unload probe to cover a
+    // `print` false-negative; that is allowed here.
+    expect(launchCalls((c) => c.args[0] === 'bootout' && c.args[1] === `gui/${UID}/${DAEMON_LABEL}`)).toHaveLength(0);
   });
 
   it('disable still boots out a registered watchdog even when its plist is already gone', () => {
@@ -331,6 +344,40 @@ describe('macOS autostart enable/disable/status', () => {
     expect(state.loaded.has(WATCHDOG_LABEL)).toBe(false);
     expect(launchCalls((c) => c.cmd === 'launchctl' && c.args[0] === 'bootout')
       .some((c) => c.args[1] === `gui/${UID}/${WATCHDOG_LABEL}`)).toBe(true);
+  });
+
+  it('P2-2: disable fails loudly and keeps the watchdog plist when bootout+unload both fail', () => {
+    // The agent is registered but launchd refuses to unload it. Deleting the
+    // plist and returning success would leave a live periodic job the user
+    // believes is disabled. The command must throw (CLI maps this to exit 1),
+    // retain the plist so inspectAutostart() stays honest, and write the
+    // stop-intent marker so the orphaned tick cannot resurrect the fleet.
+    mkdirSync(agentsDir(), { recursive: true });
+    writeFileSync(watchdogPlist(), '<plist/>');
+    state.loaded.add(WATCHDOG_LABEL);
+    state.failBootout = true;
+
+    expect(() => disableAutostart(opts())).toThrow(/launchctl/);
+
+    expect(existsSync(watchdogPlist())).toBe(true);
+    expect(state.loaded.has(WATCHDOG_LABEL)).toBe(true);
+    expect(existsSync(join(home, '.botmux', 'watchdog-stopped'))).toBe(true);
+    expect(warnSpy.mock.calls.some((c: unknown[]) => String(c[0]).includes('bootout'))).toBe(true);
+  });
+
+  it('P2-2b: a `print` false-negative still attempts unload and succeeds once bootout works', () => {
+    // print transiently fails (status 1) even though the job is registered.
+    // The old code skipped bootout and deleted the plist, leaving the survivor
+    // live. The new conservative path always attempts bootout and re-checks.
+    mkdirSync(agentsDir(), { recursive: true });
+    writeFileSync(watchdogPlist(), '<plist/>');
+    state.loaded.add(WATCHDOG_LABEL);
+    state.printFail = true;
+
+    expect(() => disableAutostart(opts())).not.toThrow();
+    expect(existsSync(watchdogPlist())).toBe(false);
+    expect(launchCalls((c) => c.cmd === 'launchctl' && c.args[0] === 'bootout'
+      && c.args[1] === `gui/${UID}/${WATCHDOG_LABEL}`)).toHaveLength(1);
   });
 
   it('status reports both plists and their loaded state', () => {
@@ -363,6 +410,8 @@ describe('macOS autostart refresh / upgrade', () => {
     state.loaded.clear();
     state.calls.length = 0;
     state.failLoad = false;
+    state.failBootout = false;
+    state.printFail = false;
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
   });
@@ -449,6 +498,37 @@ describe('macOS autostart refresh / upgrade', () => {
       (c) => c.cmd === 'launchctl' && c.args[0] === 'bootout' && c.args[1] === `gui/${UID}/${WATCHDOG_LABEL}`,
     )).toBe(true);
     expect(state.loaded.has(WATCHDOG_LABEL)).toBe(true);
+  });
+
+  it('P2-1a: refresh tolerates an unreadable watchdog plist (path is a directory) and warns', () => {
+    mkdirSync(agentsDir(), { recursive: true });
+    writeFileSync(daemonPlist(), '<plist/>');
+    // A directory occupying the plist path makes readFileSync throw EISDIR.
+    mkdirSync(watchdogPlist(), { recursive: true });
+
+    expect(() => refreshAutostart(opts())).not.toThrow();
+    expect(vi.mocked(console.warn).mock.calls.some((c: unknown[]) => String(c[0]).includes('崩溃守护刷新失败'))).toBe(true);
+    // The primary daemon install is still maintained.
+    expect(existsSync(daemonPlist())).toBe(true);
+  });
+
+  it('P2-1b: refresh tolerates a watchdog write failure (dangling symlink into a missing dir)', () => {
+    mkdirSync(agentsDir(), { recursive: true });
+    writeFileSync(daemonPlist(), '<plist/>');
+    // The symlink target's parent does not exist, so writeFileSync fails ENOENT.
+    symlinkSync(join(home, 'does-not-exist-dir', 'watchdog.plist'), watchdogPlist());
+
+    expect(() => refreshAutostart(opts())).not.toThrow();
+    expect(vi.mocked(console.warn).mock.calls.some((c: unknown[]) => String(c[0]).includes('崩溃守护刷新失败'))).toBe(true);
+  });
+
+  it('advisory: refresh warns when arming the watchdog bootstrap fails', () => {
+    mkdirSync(agentsDir(), { recursive: true });
+    writeFileSync(daemonPlist(), '<plist/>');
+    state.failLoad = true;
+
+    expect(() => refreshAutostart(opts())).not.toThrow();
+    expect(vi.mocked(console.warn).mock.calls.some((c: unknown[]) => String(c[0]).includes('崩溃守护加载失败'))).toBe(true);
   });
 
   it('autostartHookFileExists and inspectAutostart see watchdog-only installs', () => {
