@@ -52,6 +52,19 @@ export class InternalTaskBlockedRuntime {
   }
   const r=this.store.read(command.id);if(!r)throw new Error('internal_block_not_found');return this.check(r,executor);
  }
+ /** Best-effort uncertain-RESULT record. A report-write failure must never
+  * block a proof-verified slot release: the pump replays the report
+  * independently, while the exact terminal/close proof is the capacity
+  * authority. Failures are reported via onError and swallowed here. */
+ private queueUncertainBestEffort(sessionId:string):void {
+  try {
+   const inbox=this.options.inbox;
+   if(!inbox.hasReport(sessionId,'RESULT')&&!inbox.hasReport(sessionId,'RESULT',':recovery')
+     &&!inbox.hasReport(sessionId,'RESULT',':output-exception')){
+    inbox.queueUnknownExecution(sessionId);
+   }
+  } catch(error) { this.options.onError?.(error); }
+ }
  /** Called only by the native terminal policy after checking the durable
   * stop journal. A cold daemon cannot reconstruct a proven native tool call
   * from a user's approval. Report the uncertain outcome once, never replay
@@ -65,8 +78,7 @@ export class InternalTaskBlockedRuntime {
   if(this.store.hasOutgoingContinuation(executor,inbox.usesIndexedContinuations(sessionId))){
    // A reserved send may be in flight. Report uncertainty, keep physical
    // occupancy, and never dispatch the instruction again.
-   if(!inbox.hasReport(sessionId,'RESULT')&&!inbox.hasReport(sessionId,'RESULT',':output-exception')
-      &&!inbox.hasReport(sessionId,'RESULT',':recovery'))inbox.queueUnknownExecution(sessionId);
+   this.queueUncertainBestEffort(sessionId);
    return false;
   }
   const rows=this.store.activeForSession(sessionId,inbox.usesIndexedContinuations(sessionId));
@@ -86,8 +98,7 @@ export class InternalTaskBlockedRuntime {
    }
    if(this.store.transition(row.id,'needs_recovery').phase!=='needs_recovery')return false;
   }
-  if(!inbox.hasReport(sessionId,'RESULT')&&!inbox.hasReport(sessionId,'RESULT',':output-exception')
-    &&!inbox.hasReport(sessionId,'RESULT',':recovery'))inbox.queueUnknownExecution(sessionId);
+  this.queueUncertainBestEffort(sessionId);
   return true;
  }
  /** Background provider checks never invoke a model while pending. A finished
@@ -182,11 +193,7 @@ export class InternalTaskBlockedRuntime {
   const closed=this.options.inbox.hasNativeClose(sessionId,slot.workerGeneration,slot.turnId);
   // A running successor with no stop evidence has no known failure.
   if(slot.turnId===r.continuation?.turnId&&!terminalProof&&!closed)return false;
-  if(!this.options.inbox.hasReport(sessionId,'RESULT')
-    &&!this.options.inbox.hasReport(sessionId,'RESULT',':recovery')
-    &&!this.options.inbox.hasReport(sessionId,'RESULT',':output-exception')){
-   this.options.inbox.queueUnknownExecution(sessionId);
-  }
+  this.queueUncertainBestEffort(sessionId);
   if(outgoing)return false;
   if(r.continuation?.turnId===slot.turnId&&terminalProof&&r.phase==='ready'){
    this.store.finishContinuation(r.id,'submitted');

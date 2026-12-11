@@ -245,4 +245,40 @@ describe('restart convergence of durable internal-task blocks', () => {
     expect(f.inbox.pendingReports().some(e=>e.kind==='RESULT'||e.kind==='STOPPED')).toBe(false);
   });
 
+  it('restart reconciliation still releases on exact proof when uncertain RESULT write fails', async () => {
+    const f = setup();
+    const block = f.readyBlock();
+    f.inbox.observeTerminal(f.sid, 'offer', 1, () => false); // durable proof journal
+    const r = restart(f, { current: () => false });
+    // The report store fails (disk/IO) before the proof-verified release.
+    vi.spyOn(r.inbox, 'queueUnknownExecution').mockImplementation(() => { throw new Error('report disk full'); });
+
+    const result = await r.runtime.recoverRestart();
+
+    expect(result.recovered).toContain(block.id);
+    expect(f.onError).toHaveBeenCalled(); // best-effort failure is observed, not fatal
+    // The exact durable proof still releases the slot with one real STOPPED.
+    expect(r.inbox.occupiedSlots()).toBe(0);
+    expect(r.inbox.pendingReports().filter(e => e.kind === 'STOPPED')).toHaveLength(1);
+  });
+
+  it('cold orphan terminal reconciliation survives a failing uncertain RESULT write and proof release still runs', () => {
+    const f = setup();
+    f.readyBlock();
+    f.inbox.observeTerminal(f.sid, 'offer', 1, () => false);
+    vi.spyOn(f.inbox, 'queueUnknownExecution').mockImplementation(() => { throw new Error('report disk full'); });
+
+    // Cold daemon (restored, no attached live executor): policy calls the
+    // orphan reconciliation, which must not throw on the report-write fault.
+    expect(() => f.runtime.reconcileOrphanedTerminal(f.executor, { restored: true, attached: false })).not.toThrow();
+    expect(f.onError).toHaveBeenCalled();
+    expect(f.inbox.occupiedSlots()).toBe(1); // orphan policy does not release itself
+
+    // The subsequent exact proof-verified release is independent of the failed
+    // uncertain report and still finalizes one STOPPED.
+    expect(f.inbox.releaseSlot(f.sid, { reason: 'native_terminal', workerGeneration: 1, turnId: 'offer' })).toBe(true);
+    expect(f.inbox.occupiedSlots()).toBe(0);
+    expect(f.inbox.pendingReports().filter(e => e.kind === 'STOPPED')).toHaveLength(1);
+  });
+
 });
