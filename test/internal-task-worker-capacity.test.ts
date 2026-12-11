@@ -1,3 +1,4 @@
+import { recordInternalNativeClose } from '../src/core/internal-task-native-close.js';
 import {mkdtempSync,rmSync} from 'node:fs';import {join} from 'node:path';import {tmpdir} from 'node:os';
 import {createHash} from 'node:crypto';
 import {openDatabaseSyncOrThrow} from '../src/services/sqlite-compat.js';
@@ -89,7 +90,14 @@ it('native close ACK alone leaves durable reconciliation; restart/readback recov
  expect(w.cancellationReconciliation(a.sessionId)).toMatchObject({reason:'native_close_unconfirmed'});
  const restored=new InternalTaskWorkerInbox(root,'worker'),retryAt=restored.cancellationReconciliation(a.sessionId)!.nextAt;
  expect(restored.pendingCancelledSessions(retryAt)).toEqual([a.sessionId]);
- expect(await reconcileInternalWorkerCancellation(restored,a.sessionId,async proof=>{proof();return{ok:true,outcome:'closed'};},retryAt)).toBe('stopped');
+ expect(await reconcileInternalWorkerCancellation(restored,a.sessionId,async proof=>{proof();return{ok:true,outcome:'closed'};},retryAt)).toBe('reconcile');
+ expect(restored.occupiedSlots()).toBe(1);
+ const slot=restored.slotExecution(a.sessionId)!;
+ const next=restored.cancellationReconciliation(a.sessionId)!.nextAt;
+ expect(await reconcileInternalWorkerCancellation(restored,a.sessionId,async proof=>{
+   recordInternalNativeClose(root,'worker',a.sessionId,{eventId:a.envelope.eventId,workerGeneration:slot.workerGeneration!,turnId:slot.turnId!});
+   proof();return{ok:true,outcome:'closed'};
+ },next)).toBe('stopped');
  expect(restored.occupiedSlots()).toBe(0);expect(restored.pendingCancelledSessions()).toEqual([]);expect(restored.pendingReports().filter(e=>e.kind==='STOPPED')).toHaveLength(1);
  expect(restored.pendingReports().find(e=>e.kind==='STOPPED')?.payload.reason).toBe('native_close');expect(restored.claimOffers().map(c=>c.envelope.taskId)).toEqual(['b']);
 });

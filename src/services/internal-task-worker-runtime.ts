@@ -55,12 +55,33 @@ export async function reconcileInternalWorkerCancellation(controls:InternalTaskW
  controls.deferCancellation(sessionId,'native_close_pending',now);
  const slot=controls.slotExecution(sessionId);
  if(!slot){controls.cancellationHandled(sessionId);return 'stopped';}
- let proven=false,timer:ReturnType<typeof setTimeout>|undefined;
- try{
-  const result=await Promise.race([close(()=>{proven=true;}),new Promise<{ok:boolean;outcome?:string}>(resolve=>{timer=setTimeout(()=>resolve({ok:false}),timeoutMs);timer.unref?.();})]);
-  if(result.ok&&result.outcome==='closed'&&proven&&slot.workerGeneration!==null&&slot.turnId!==null){
-   controls.releaseSlot(sessionId,{reason:'native_close',...slot});controls.cancellationHandled(sessionId);return 'stopped';
-  }
+ let timer:ReturnType<typeof setTimeout>|undefined;
+ try {
+   const { workerGeneration, turnId } = slot;
+   if (workerGeneration !== null && turnId !== null) {
+     // A joined or delayed callback may belong to a previous execution.
+     // Require a host-persisted receipt matching this exact slot both when
+     // recovering and after close returns. releaseSlot also checks the current
+     // binding inside its write transaction.
+     const hasReceipt = () => controls.hasNativeClose(sessionId, workerGeneration, turnId);
+     let confirmed = hasReceipt();
+     if (!confirmed) {
+       let notified = false;
+       const result = await Promise.race([
+         close(() => { notified = true; }),
+         new Promise<{ok:boolean;outcome?:string}>(resolve => {
+           timer = setTimeout(() => resolve({ ok: false }), timeoutMs);
+           timer.unref?.();
+         }),
+       ]);
+       confirmed = result.ok && result.outcome === 'closed' && notified && hasReceipt();
+     }
+     if (confirmed) {
+       controls.releaseSlot(sessionId, { reason:'native_close', workerGeneration, turnId });
+       controls.cancellationHandled(sessionId);
+       return 'stopped';
+     }
+   }
  }catch{/* Exact native outcome may be unknown; never fabricate a stop proof. */}
  finally{if(timer)clearTimeout(timer);}
  controls.deferCancellation(sessionId,'native_close_unconfirmed',now);

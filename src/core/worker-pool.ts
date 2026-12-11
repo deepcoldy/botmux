@@ -236,6 +236,7 @@ import { MarginalAdmissionRescue } from './admission-reclaim.js';
 import { reclaimIdleWorkersForAdmissionAfterTurnDrain, unsettledReplyHoldUntil } from './idle-worker-sweeper.js';
 import { createWorkerStderrRing, WORKER_ERROR_MARKER, type WorkerStderrRing } from './worker-stderr-ring.js';
 import * as sessionStore from '../services/session-store.js';
+import { recordInternalNativeClose } from './internal-task-native-close.js';
 import { nativeStatusRelayProcessRetired, nativeStatusRelayWitnessMatchesTarget } from './native-status-relay-witness.js';
 import * as asyncTriggerStore from '../services/async-trigger-store.js';
 import { noteProjectAssociationChanged, markProjectImportPending } from './project-session-association-events.js';
@@ -18342,14 +18343,51 @@ async function recoverCapacityWithClose(sessionId: string, opts: NonNullable<Par
   attempt.pending=work();
   return attempt.pending;
 }
-const contractCloseInFlight = new Map<string, Promise<CloseSessionResult>>();
+// A close is shared by its controller. Joiners need the very same teardown
+// observation, not a second close against an already-closed durable row.
+interface ContractCloseFlight {
+  work: Promise<CloseSessionResult>;
+  observers: Set<() => void>;
+  stopped: boolean;
+  retired?: Promise<void>;
+  owner: DaemonSession;
+  generation: number;
+}
+const retiringInternalCloses = new Map<string, ContractCloseFlight>();
+function observeContractClose(flight: ContractCloseFlight, observer?: () => void): Promise<CloseSessionResult> {
+  if (!observer) return flight.work;
+  if (flight.stopped) observer();
+  else flight.observers.add(observer);
+  // UI close may return as soon as the durable row closes. An internal
+  // observer needs the teardown fence even when the first caller did not.
+  return flight.work.then(async result => { await flight.retired; return result; });
+}
+const contractCloseInFlight = new Map<string, ContractCloseFlight>();
 export function closeSession(sessionId: string, opts?: Parameters<typeof closeSessionBody>[1]): Promise<CloseSessionResult> {
   if (opts?.executionCapacityRecovery) return recoverCapacityWithClose(sessionId, opts);
   const ds = findActiveBySessionId(sessionId);
+  const row = ds?.session ?? (opts?.onExecutionStopped ? sessionStore.getOwnedSession(sessionId) : undefined);
+  const marker = (row as sessionStore.InternalTaskSession | undefined)?.internalTask;
+  const retirementKey = marker && JSON.stringify([row!.larkAppId, sessionId, marker.eventId]);
+  const retiring = retirementKey && retiringInternalCloses.get(retirementKey);
+  if (retiring && opts?.onExecutionStopped && (!ds || (ds === retiring.owner && closeFenceGeneration(ds) === retiring.generation))) {
+    return observeContractClose(retiring, opts.onExecutionStopped);
+  }
   const controller = ds ? controllerForSession(ds) : undefined;
-  if (!controller || controller.store.read(controller.ref)!.lifecycle === 'closed') return closeSessionBody(sessionId, opts);
+  if (!ds || !controller || controller.store.read(controller.ref)!.lifecycle === 'closed') return closeSessionBody(sessionId, opts);
   const key = JSON.stringify(controller.ref);
-  const pending = contractCloseInFlight.get(key); if (pending) return pending;
+  const pending = contractCloseInFlight.get(key);
+  if (pending) return observeContractClose(pending, opts?.onExecutionStopped);
+  const observers = new Set<() => void>();
+  if (opts?.onExecutionStopped) observers.add(opts.onExecutionStopped);
+  const onStopped = () => {
+    if (flight.stopped) return;
+    flight.stopped = true;
+    for (const observer of observers) {
+      try { observer(); } catch { logger.warn('[close] stop observer failed; retain reconciliation'); }
+    }
+    observers.clear();
+  };
   // Snapshot before beginControl: any active non-close operation (cancel/
   // suspend/restart/resume) is about to be superseded by this close. The
   // contract retires it as `uncertain`, and its side effects are unproven, so
@@ -18361,7 +18399,12 @@ export function closeSession(sessionId: string, opts?: Parameters<typeof closeSe
   // run, so this attempt's pre-dispatch failure cannot prove "no effect". The
   // same holds when this close superseded another unsettled operation.
   const freshAttempt = !joined && !supersededUnsettledOperation;
-  const work = controller.flushPrimary().then(() => closeSessionBody(sessionId, opts)).then(async result => {
+  const work: Promise<CloseSessionResult> = controller.flushPrimary().then(() => closeSessionBody(sessionId, {
+    ...opts,
+    // Preserve the ordinary close path when no internal observer has joined.
+    get onExecutionStopped() { return observers.size || marker ? onStopped : undefined; },
+    trackRetirement: retired => { flight.retired = retired; },
+  })).then(async result => {
     controller.controlResult(operation.operationId, result.ok ? 'confirmed'
       : result.effect === 'not_dispatched' && freshAttempt ? 'failed_before_effect'
       : result.effect === 'rejected' && freshAttempt ? 'rejected'
@@ -18369,14 +18412,20 @@ export function closeSession(sessionId: string, opts?: Parameters<typeof closeSe
     await controller.flushPrimary();
     return result;
   }, error => { controller.controlResult(operation.operationId, 'uncertain', undefined, String(error)); throw error; });
-  contractCloseInFlight.set(key, work);
-  void work.finally(() => { if (contractCloseInFlight.get(key) === work) contractCloseInFlight.delete(key); }).catch(() => {});
+  const flight: ContractCloseFlight = { work, observers, stopped: false, owner: ds, generation: closeFenceGeneration(ds) };
+  if (retirementKey) {
+    retiringInternalCloses.set(retirementKey, flight);
+    const clear = () => { if (retiringInternalCloses.get(retirementKey) === flight) retiringInternalCloses.delete(retirementKey); };
+    void work.finally(() => flight.retired).then(clear, clear);
+  }
+  contractCloseInFlight.set(key, flight);
+  void work.finally(() => { if (contractCloseInFlight.get(key) === flight) contractCloseInFlight.delete(key); }).catch(() => {});
   return work;
 }
 
 async function closeSessionBody(
   sessionId: string,
-  opts?: { onExecutionStopped?: () => void; executionCapacityRecovery?: { token: string; timeoutMs?: number }; awaitWorkerExit?: boolean; workspaceRetirement?: Session['workspaceRetirement']; cardVisibility?: 'private' | 'public'; explicitClose?: boolean; userClosed?: boolean; backgroundExecutionCleanup?: boolean; archiveCodex?: boolean; remoteOrphanProof?: true; onArchiveError?: (error: string) => Promise<unknown>; onCodexCleanupRelease?: (ticket: CodexCleanupReleaseTicket) => void; onClosedCardQueued?: (receipt: Promise<boolean>, replyTargetKey?: string) => void },
+  opts?: { onExecutionStopped?: () => void; trackRetirement?: (retired: Promise<void>) => void; executionCapacityRecovery?: { token: string; timeoutMs?: number }; awaitWorkerExit?: boolean; workspaceRetirement?: Session['workspaceRetirement']; cardVisibility?: 'private' | 'public'; explicitClose?: boolean; userClosed?: boolean; backgroundExecutionCleanup?: boolean; archiveCodex?: boolean; remoteOrphanProof?: true; onArchiveError?: (error: string) => Promise<unknown>; onCodexCleanupRelease?: (ticket: CodexCleanupReleaseTicket) => void; onClosedCardQueued?: (receipt: Promise<boolean>, replyTargetKey?: string) => void },
 ): Promise<CloseSessionResult> {
   // `awaitWorkerExit` (default true): whether to block on the worker process
   // actually exiting before returning. A busy CLI wedges in node-pty teardown
@@ -18443,11 +18492,17 @@ async function closeSessionBody(
     ? teardownAuthoritativePersistentBackingBeforeCloseImpl(teardownTarget, true)
     : false;
   let killedLive = false;
-  const hadWorkerReference = !!ds?.worker;
-  const hadLiveWorker = !!ds?.worker && !ds.worker.killed;
-  const closingWorker = ds?.worker ?? undefined;
-  const internalClosePidSnapshot = opts?.onExecutionStopped ? closingWorker?.pid ?? stored?.pid : undefined;
-  const closeWorkerGeneration = ds ? closeFenceGeneration(ds) : undefined;
+  let hadWorkerReference = !!ds?.worker;
+  let hadLiveWorker = !!ds?.worker && !ds.worker.killed;
+  let closingWorker = ds?.worker ?? undefined;
+  let internalClosePidSnapshot = closingWorker?.pid ?? stored?.pid;
+  let closeWorkerGeneration = ds ? closeFenceGeneration(ds) : undefined;
+  const internalMarker = ((stored ?? ds?.session) as sessionStore.InternalTaskSession | undefined)?.internalTask;
+  const nativeExecution = internalMarker && {
+    eventId: internalMarker.eventId,
+    workerGeneration: closeWorkerGeneration ?? stored?.workerGeneration,
+    turnId: ds?.currentTurnId ?? internalMarker.eventId,
+  };
   const capacityAppId = ds?.larkAppId ?? stored?.larkAppId ?? '';
   const capacityRecord = (ds?.session.executionCapacity ?? stored?.executionCapacity)
     ? sessionStore.readExecutionCapacityState(capacityAppId)?.records[sessionId] : undefined;
@@ -18528,6 +18583,23 @@ async function closeSessionBody(
   const preparedRemoteRequestId = ds?.remoteCloseState?.phase === 'prepared'
     ? ds.remoteCloseState.requestId
     : undefined;
+  // A dormant runner may spawn a control worker during prepare. Its
+  // retirement has a different lifetime from the original turn.
+  if (isOwnedRemoteRunnerClose && preparedRemoteRequestId && ds?.worker && !hadLiveWorker) {
+    closingWorker = ds.worker;
+    closeWorkerGeneration = closeFenceGeneration(ds);
+    hadWorkerReference = true;
+    hadLiveWorker = !closingWorker.killed;
+    internalClosePidSnapshot = closingWorker.pid ?? internalClosePidSnapshot;
+  }
+  // Logical close can succeed on a closed replay, a purged runner or a
+  // worker-less row without lineage. None is a remote cancellation receipt.
+  // Snapshot the provider proof before close_commit clears the runtime state.
+  const remoteExecutionStopped = isOwnedRemoteRunnerClose
+    ? wasOpen && !opts?.remoteOrphanProof && !!preparedRemoteRequestId
+    : isOwnedRiffClose || isOwnedMojoClose
+      ? wasOpen && (!!preparedRemoteRequestId || !!prepared.taskId)
+      : !stored?.remoteBackendState && !ds?.session.remoteBackendState;
 
   // 会话关闭即可回收其崩溃重启计数；否则每个曾崩溃过的 session 会在 daemon
   // 生命周期内永久占位（restartCounts 此前无任何 delete）。
@@ -18823,7 +18895,7 @@ async function closeSessionBody(
     // Internal delegation needs the SAME backend readback even when ordinary
     // per-user execution capacity is not configured. Neither a closed row nor
     // the supervisor exit alone proves the native execution stopped.
-    if (opts?.onExecutionStopped && workerExitProven && isOwnedClose && !prepared.residual
+    if ((opts?.onExecutionStopped || nativeExecution) && workerExitProven && isOwnedClose && remoteExecutionStopped && !prepared.residual
         && !mojoCloseResidualForRow(sessionStore.getOwnedSession(sessionId))
         && !findActiveBySessionId(sessionId)) {
       const target = persistentBackendTargetForSession(ds ?? {session:closedSnapshot,larkAppId:capacityAppId} as DaemonSession);
@@ -18835,7 +18907,18 @@ async function closeSessionBody(
       const row = sessionStore.getOwnedSession(sessionId);
       const executorIdentified = !!closingWorker || !!pid || !!target || !!prepared.taskId;
       if (executorIdentified && backingAbsent && workers.every(w=>w.exitCode!=null||w.signalCode!=null)
-          && (!pid || !defaultPidLiveness(pid)) && row?.status==='closed') opts.onExecutionStopped();
+          && (!pid || !defaultPidLiveness(pid)) && row?.status === 'closed') {
+        if (nativeExecution && nativeExecution.workerGeneration !== undefined
+            && (row as sessionStore.InternalTaskSession).internalTask?.eventId === nativeExecution.eventId) {
+          try {
+            recordInternalNativeClose(config.session.dataDir, capacityAppId, sessionId,
+              { ...nativeExecution, workerGeneration: nativeExecution.workerGeneration });
+          } catch {
+            logger.warn('[internal-task] teardown receipt unavailable; retain cancellation reconciliation');
+          }
+        }
+        opts?.onExecutionStopped?.();
+      }
     }
     if (workerExitProven && closeCapacity && isOwnedClose && !prepared.residual) {
       const target = persistentBackendTargetForSession(ds ?? { session: closedSnapshot, larkAppId: capacityAppId } as DaemonSession);
@@ -18882,7 +18965,7 @@ async function closeSessionBody(
     }
   };
 
-  if ((closedSnapshot?.executionCapacity || opts?.onExecutionStopped) && !hadLiveWorker) {
+  if ((closedSnapshot?.executionCapacity || opts?.onExecutionStopped || nativeExecution) && !hadLiveWorker) {
     cancelWaitingExecutionCapacity(capacityAppId, sessionId);
     // `.killed` only records a sent signal, and a cleared pointer may have a
     // retirement still in flight. Neither is proof that execution has ended.
@@ -18915,13 +18998,16 @@ async function closeSessionBody(
           `[${sessionId.slice(0, 8)}] close fence missing; refusing XPI shared-cwd coordinator migration`,
         );
         await runClosedLifecycle(false);
-      } else void closeFence.then(() => runClosedLifecycle(true), (error) => {
-        logger.error(
-          `[${sessionId.slice(0, 8)}] close fence rejected before XPI shared-cwd migration: `
-          + `${error instanceof Error ? error.message : String(error)}`,
-        );
-        return runClosedLifecycle(false);
-      });
+      } else {
+        const retired = closeFence.then(() => runClosedLifecycle(true), (error) => {
+          logger.error(
+            `[${sessionId.slice(0, 8)}] close fence rejected before XPI shared-cwd migration: `
+            + `${error instanceof Error ? error.message : String(error)}`,
+          );
+          return runClosedLifecycle(false);
+        });
+        opts?.trackRetirement?.(retired);
+      }
     }
   }
 

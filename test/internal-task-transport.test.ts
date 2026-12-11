@@ -101,10 +101,34 @@ describe('native Lark adapter boundaries', () => {
     await expect(provider.write(input)).rejects.toThrow('mismatched');
     expect(native.create).not.toHaveBeenCalled(); expect(native.reply).toHaveBeenCalledTimes(1);
   });
-  it('reads cross-app artifacts under receiver bot identity, never user-token fallback', async () => {
-    native.detail.mockResolvedValue({ items: [{ message_id: 'om_file', root_id: 'om_topic', chat_id: 'oc_internal', deleted: false }] });
-    await createLarkInternalTaskProvider().download!({ appId: 'cli_remote', chatId: 'oc_internal', rootId: 'om_topic', messageId: 'om_file', key: 'file_key', type: 'file', savePath: '/tmp/remote-context' });
-    expect(native.download).toHaveBeenCalledWith('cli_remote', 'om_file', 'file_key', 'file', '/tmp/remote-context', undefined, { allowUserTokenFallback: false, quiet: true });
+  it.each(['file', 'image'] as const)('uses the receiving app’s own %s resource key', async type => {
+    const content = JSON.stringify({ [type + '_key']: 'receiver_key' });
+    native.detail.mockResolvedValue({ items: [{
+      message_id: 'om_file', root_id: 'om_topic', chat_id: 'oc_internal', deleted: false,
+      msg_type: type, body: { content },
+    }] });
+    await createLarkInternalTaskProvider().download!({
+      appId: 'cli_remote', chatId: 'oc_internal', rootId: 'om_topic', messageId: 'om_file',
+      key: 'sender_key', type, savePath: '/tmp/remote-context',
+    });
+    expect(native.download).toHaveBeenCalledWith('cli_remote', 'om_file', 'receiver_key', type,
+      '/tmp/remote-context', undefined, { allowUserTokenFallback: false, quiet: true });
+  });
+  it.each([
+    { msg_type: 'image', body: { content: '{"file_key":"wrong_type"}' } },
+    { msg_type: 'file', body: { content: '{}' } },
+    { msg_type: 'file', body: { content: 'not json' } },
+    { msg_type: 'file', body: { content: '{"file_key":"invalid key"}' } },
+    { msg_type: 'file', body: { content: '{"file_key":"valid_key"}' }, root_id: 'om_other' },
+  ])('rejects missing, misplaced or corrupt recipient resources before download %#', async detail => {
+    native.detail.mockResolvedValue({items:[{
+      message_id: 'om_file', root_id: 'om_topic', chat_id: 'oc_internal', deleted: false, ...detail,
+    }]});
+    await expect(createLarkInternalTaskProvider().download!({
+      appId: 'cli_remote', chatId: 'oc_internal', rootId: 'om_topic', messageId: 'om_file',
+      key: 'sender_key', type:'file', savePath: '/tmp/remote-context',
+    })).rejects.toThrow();
+    expect(native.download).not.toHaveBeenCalled();
   });
 });
 

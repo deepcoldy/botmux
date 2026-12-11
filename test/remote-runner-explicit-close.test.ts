@@ -1,3 +1,8 @@
+import { InternalTaskWorkerInbox } from '../src/services/internal-task-transport.js';
+import { internalTaskFingerprint } from '../src/services/internal-task-protocol.js';
+import { reconcileInternalWorkerCancellation } from '../src/services/internal-task-worker-runtime.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -266,6 +271,36 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       remoteSessionId: 'remote-1',
       agentThreadId: 'thread-1',
     });
+  });
+
+  it('delivers a single stop proof to a joining close only after the owned remote prepare and worker exit', async () => {
+    vi.useFakeTimers();
+    try {
+      const { ds, worker } = canonicalFixture();
+      const stopped = vi.fn();
+      const first = closeSession(ds.session.sessionId);
+      const second = closeSession(ds.session.sessionId, { onExecutionStopped: stopped });
+      expect(stopped).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(100);
+      for (const result of await Promise.all([first, second])) expect(result).toMatchObject({ ok: true, outcome: 'closed' });
+      expect(worker!.send.mock.calls.filter(([m]) => m.type === 'close')).toHaveLength(1);
+      expect(stopped).toHaveBeenCalledTimes(1);
+      // A later replay sees a closed row, not this attempt's receipt.
+      await closeSession(ds.session.sessionId, { onExecutionStopped: stopped });
+      expect(stopped).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('does not attest a remote close when the provider rejected it', async () => {
+    const { ds, worker } = createFixture(true);
+    const stopped = vi.fn();
+    worker!.send.mockImplementation((message: {type:string;requestId?:string}) => {
+      if (message.type === 'close') queueMicrotask(() => worker!.emit('message', {
+        type: 'close_result', requestId: message.requestId, ok: false, effect: 'not_dispatched', error: 'offline',
+      }));
+    });
+    await expect(closeSession(ds.session.sessionId, { onExecutionStopped: stopped })).resolves.toMatchObject({ ok: false });
+    expect(stopped).not.toHaveBeenCalled();
   });
 
   it('allows a live pre-ready worker to close before backend state is persisted', async () => {
@@ -659,5 +694,219 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     });
     expect(ds.remoteCloseState).toBeUndefined();
     expect(sessionStore.getSession(ds.session.sessionId)?.status).toBe('active');
+  });
+});
+
+function liveCancellation() {
+  const w = new InternalTaskWorkerInbox(dataDir, 'app', { capacity: 1 });
+  const e = {
+    version: 1,
+    eventId: 'offer-a',
+    kind: 'OFFER',
+    taskId: 'a',
+    parentTaskId: 'p-a',
+    attempt: 1,
+    planRevision: 1,
+    seq: 1,
+    sourceAppId: 'main',
+    targetAppId: 'app',
+    executionChatId: 'oc_remote',
+    executionRootId: 'om_remote',
+    payload: {},
+  } as const;
+  w.acceptControl(e, internalTaskFingerprint(e));
+  const a = w.claimOffers()[0];
+  w.completeStart(a);
+  w.bindSlotExecution(a.sessionId, a.envelope.eventId, 1);
+  const cancel = { ...e, eventId: 'cancel-a', kind: 'CANCEL' } as const;
+  w.acceptControl(cancel, internalTaskFingerprint(cancel));
+  sessionStore.init('app');
+  const id = a.sessionId,
+    session = sessionStore.createInternalTaskSession({
+      sessionId: id,
+      larkAppId: 'app',
+      chatId: 'oc_remote',
+      rootMessageId: 'om_remote',
+      title: 'a',
+      workingDir: dataDir,
+      binding: {
+        sourceAppId: 'main',
+        parentTaskId: 'p-a',
+        taskId: 'a',
+        planRevision: 1,
+        attempt: 1,
+        eventId: 'offer-a',
+      },
+    });
+  session.backendType = 'remote-runner';
+  session.workerGeneration = 1;
+  session.internalTask.phase = 'submitted';
+  session.remoteBackendState = {
+    version: 1,
+    provider: 'test-provider',
+    generation: 1,
+    remoteSessionId: 'remote-1',
+    agentThreadId: 'thread-1',
+  };
+  sessionStore.updateSession(session);
+  const worker = createFakeWorker();
+  const ds = {
+    larkAppId: 'app',
+    chatId: 'oc_remote',
+    chatType: 'group',
+    scope: 'thread',
+    worker,
+    workerReady: true,
+    session,
+    workerGeneration: 1,
+    currentTurnId: 'offer-a',
+    initConfig: { backendType: 'remote-runner' },
+  } as unknown as DaemonSession;
+  __testOnly_setupWorkerHandlers(ds, worker as never, undefined, 1);
+  setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+  const controller = controllerForSession(ds, true)!;
+  const bootstrap = controller.bindWorker(1);
+  controller.store.apply(controller.ref, { type: 'worker_online', worker: bootstrap.worker });
+  const proof = vi.fn();
+  const run = (inbox = w, timeout = 35000) =>
+    reconcileInternalWorkerCancellation(
+      inbox,
+      id,
+      (cb) =>
+        closeSession(id, {
+          awaitWorkerExit: true,
+          onExecutionStopped: () => {
+            proof();
+            cb();
+          },
+        }),
+      Date.now(),
+      timeout,
+    );
+  const db = () =>
+    openDatabaseSyncOrThrow(
+      join(dataDir, 'internal-task-transport-v1', createHash('sha256').update('app').digest('hex') + '.sqlite'),
+    );
+  const delayExit = (ms: number) => {
+    const send = worker.send.getMockImplementation()!;
+    worker.send.mockImplementation((m: any) =>
+      m.type === 'close_commit' ? setTimeout(() => send(m), ms) : send(m),
+    );
+  };
+  return { w, id, worker, ds, run, db, proof, delayExit };
+}
+describe('internal cancellation and remote teardown', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+  it('settles the exact turn after a confirmed live close', async () => {
+    const { w, run, proof } = liveCancellation();
+    const pending = run();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await pending).toBe('stopped');
+    expect(proof).toHaveBeenCalledOnce();
+    expect(w.occupiedSlots()).toBe(0);
+  });
+  it('continues an earlier close after the session left the registry', async () => {
+    const { id, w, run, proof, delayExit } = liveCancellation();
+    delayExit(200);
+    const manual = closeSession(id);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(findActiveBySessionId(id)).toBeUndefined();
+    const pending = run();
+    await vi.advanceTimersByTimeAsync(300);
+    const outcome = await pending;
+    expect((await manual).ok).toBe(true);
+    expect(w.occupiedSlots()).toBe(0);
+    expect(proof).toHaveBeenCalledOnce();
+    expect(outcome).toBe('stopped');
+  });
+  it('waits for proof even if the first close returned early for UI acknowledgement', async () => {
+    const { id, w, run, proof, delayExit } = liveCancellation();
+    delayExit(200);
+    const manual = closeSession(id, { awaitWorkerExit: false });
+    const pending = run();
+    await vi.advanceTimersByTimeAsync(300);
+    const outcome = await pending;
+    expect((await manual).ok).toBe(true);
+    expect(w.occupiedSlots()).toBe(0);
+    expect(proof).toHaveBeenCalledOnce();
+    expect(outcome).toBe('stopped');
+  });
+  it('replays the native receipt after a pending-stop write fails across restart', async () => {
+    const { id, w, run, proof, db } = liveCancellation();
+    const conn = db();
+    conn.exec(
+      "CREATE TRIGGER fail BEFORE INSERT ON worker_slot_stop_pending BEGIN SELECT RAISE(ABORT,'blocked'); END",
+    );
+    conn.close();
+    const pending = run();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await pending).toBe('reconcile');
+    expect(proof).toHaveBeenCalledOnce();
+    const fix = db();
+    fix.exec('DROP TRIGGER fail');
+    fix.close();
+    const restored = new InternalTaskWorkerInbox(dataDir, 'app', { capacity: 1 });
+    restored.recoverSlotStops();
+    for (let i = 0; i < 3; i++) {
+      const retry = restored.cancellationReconciliation(id)!.nextAt;
+      vi.setSystemTime(retry);
+      const p = run(restored);
+      await vi.advanceTimersByTimeAsync(100);
+      const result = await p;
+
+      if (result === 'stopped') break;
+    }
+    expect(w.occupiedSlots()).toBe(0);
+  });
+  it('timeout, late proof then reentry', async () => {
+    const { id, w, run, proof, delayExit } = liveCancellation();
+    delayExit(200);
+    const pending = run(w, 100);
+    await vi.advanceTimersByTimeAsync(101);
+    expect(await pending).toBe('reconcile');
+    expect(proof).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(proof).toHaveBeenCalledOnce();
+    vi.setSystemTime(w.cancellationReconciliation(id)!.nextAt);
+    const p = run();
+    await vi.advanceTimersByTimeAsync(100);
+    const result = await p;
+    expect(result).toBe('stopped');
+  });
+  it.each([
+    [2, 'offer-a', false],
+    [1, 'new-turn', false],
+    [2, 'new-turn', true],
+  ] as const)('never credits the old receipt to generation %i, turn %s, timeout %s', async (generation, turn, timedOut) => {
+    const { id, w, run, delayExit } = liveCancellation();
+    delayExit(200);
+    const first = timedOut ? run(w, 100) : closeSession(id);
+    await vi.advanceTimersByTimeAsync(timedOut ? 101 : 50);
+    if (timedOut) expect(await first).toBe('reconcile');
+    w.bindSlotExecution(id, turn, generation);
+    const pending = run();
+    await vi.advanceTimersByTimeAsync(300);
+    await first;
+    expect(await pending).toBe('reconcile');
+    expect(w.hasNativeClose(id, 1, 'offer-a')).toBe(true);
+    expect(w.hasNativeClose(id, generation, turn)).toBe(false);
+    expect(w.occupiedSlots()).toBe(1);
+    expect(w.pendingReports().some(r => r.kind === 'STOPPED')).toBe(false);
+  });
+
+  it('waits for exit of the control worker created by a dormant remote close', async () => {
+    const { ds } = createFixture(false);
+    const proof = vi.fn();
+    __testOnly_setRemoteRunnerExplicitCloseWake(async (target) => {
+      const worker = createFakeWorker();
+      target.worker = worker as never;
+      target.workerReady = true;
+      __testOnly_setupWorkerHandlers(target, worker as never);
+      return true;
+    });
+    const p = closeSession(ds.session.sessionId, { awaitWorkerExit: true, onExecutionStopped: proof });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(proof).toHaveBeenCalledOnce();
   });
 });

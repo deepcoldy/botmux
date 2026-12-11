@@ -1,3 +1,4 @@
+import { hasInternalNativeClose } from '../core/internal-task-native-close.js';
 import {validInternalHostUsageSummary,type InternalHostUsageSummary} from './internal-task-usage-summary.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync, existsSync } from 'node:fs';
@@ -227,6 +228,7 @@ export function createLarkInternalTaskProvider(): InternalTaskWireProvider {
     const item = matches.length === 1 ? matches[0] : undefined;
     if (!item || item.deleted !== false || item.chat_id !== chatId || (messageId !== rootId && item.root_id !== rootId)
       || (messageId === rootId && item.root_id && item.root_id !== rootId)) throw new Error('internal task destination unavailable or mismatched');
+    return item;
   };
   return {
     async write(input) {
@@ -249,9 +251,19 @@ export function createLarkInternalTaskProvider(): InternalTaskWireProvider {
       return type === 'image' ? uploadImage(appId, bytes, { sensitive: true }) : uploadFile(appId, { name, bytes }, { sensitive: true });
     },
     async download(input) {
-      await verify(input.appId, input.chatId, input.messageId, input.rootId);
+      const item = await verify(input.appId, input.chatId, input.messageId, input.rootId);
+      // File/image keys are scoped to the app reading the message. A sender's
+      // upload key is not usable by the receiver, even in the same thread.
+      if (item.msg_type !== input.type || typeof item.body?.content !== 'string') {
+        throw new Error('internal artifact message type mismatch');
+      }
+      const content: unknown = JSON.parse(item.body.content);
+      const key = content && typeof content === 'object' && !Array.isArray(content)
+        ? (content as Record<string, unknown>)[input.type === 'image' ? 'image_key' : 'file_key']
+        : undefined;
+      if (!validId(key)) throw new Error('internal artifact receiver key unavailable');
       const { downloadMessageResource } = await import('../im/lark/client.js');
-      await downloadMessageResource(input.appId, input.messageId, input.key, input.type, input.savePath, undefined,
+      await downloadMessageResource(input.appId, input.messageId, key, input.type, input.savePath, undefined,
         { allowUserTokenFallback: false, quiet: true });
     },
   };
@@ -262,7 +274,7 @@ export interface InternalTaskWorkerClaim { id: string; token: string; sessionId:
  * no ACK/worker launch is inferred just from an inbound message being received. */
 export class InternalTaskWorkerInbox {
   private readonly store: TransportDatabase;
-  constructor(dataDir:string,private readonly appId:string,private readonly options:{capacity?:number}={}){
+  constructor(private readonly dataDir:string,private readonly appId:string,private readonly options:{capacity?:number}={}){
     if(options.capacity!==undefined&&(!Number.isSafeInteger(options.capacity)||options.capacity<1))throw new Error('invalid_internal_worker_capacity');
     this.store=new TransportDatabase(dataDir,appId);
   }
@@ -507,6 +519,11 @@ export class InternalTaskWorkerInbox {
   recoverSlotStops(onError:(error:unknown)=>void=()=>{}):void{
     const pending=this.store.use(db=>db.prepare('SELECT session_id FROM worker_slot_stop_pending').all() as Array<{session_id:string}>);
     for(const row of pending){try{this.finishSlotStop(row.session_id);}catch(error){onError(error);}}
+  }
+  hasNativeClose(sessionId: string, workerGeneration: number, turnId: string): boolean {
+    const offer = this.sessionOffer(sessionId);
+    if (!offer || !isInternalTaskEnvelope(offer) || offer.kind !== 'OFFER' || offer.targetAppId !== this.appId) return false;
+    return hasInternalNativeClose(this.dataDir, this.appId, sessionId, { eventId: offer.eventId, workerGeneration, turnId });
   }
   slotExecution(sessionId:string):{workerGeneration:number|null;turnId:string|null}|undefined{return this.store.use(db=>{
     const r=db.prepare('SELECT worker_generation,turn_id FROM worker_slots WHERE session_id=?').get(sessionId) as {worker_generation:number|null;turn_id:string|null}|undefined;

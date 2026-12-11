@@ -130,3 +130,11 @@ it('an already-closed remote row plus dead local supervisor PID is not a remote-
  const proof=vi.fn();await closeSession(a.session.sessionId,{awaitWorkerExit:true,onExecutionStopped:proof});
  expect(proof).not.toHaveBeenCalled();
 });
+
+it.each(['mojo','riff'] as const)('does not infer a %s cancellation from a cold closed row and a dead local pid',async backend=>{
+ configure({enabled:false});const a=make(305);
+ a.session.backendType=backend;a.session.pid=99999999;
+ store.updateSession(a.session);store.closeSession(a.session.sessionId);sessions.delete(activeSessionKey(a));
+ const proof=vi.fn();await closeSession(a.session.sessionId,{awaitWorkerExit:true,onExecutionStopped:proof});
+ expect(proof).not.toHaveBeenCalled();
+});
