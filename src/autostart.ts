@@ -797,6 +797,18 @@ function launchctlLooksAbsent(r: LaunchctlCall): boolean {
   return /could not find service|no such process|no such service|service not found|not found in domain|Boot-out failed:\s*3\b/i.test(r.output);
 }
 
+type LabelState = 'loaded' | 'absent' | 'unknown';
+
+// Classify a `launchctl print` result. A zero exit is unambiguously loaded; a
+// non-zero exit carrying launchd's not-registered wording is absent; anything
+// else (transient launchd/domain error, empty output) is unknown and must not
+// be read as absent.
+function launchctlPrintState(r: LaunchctlCall): LabelState {
+  if (r.status === 0) return 'loaded';
+  if (launchctlLooksAbsent(r)) return 'absent';
+  return 'unknown';
+}
+
 // Serializes the macOS enable/disable/refresh read-modify-write sequences
 // across processes (`botmux autostart disable` vs the refresh that `start` /
 // `restart` runs in another CLI invocation). Without it a refresh that snapshotted
@@ -921,15 +933,14 @@ function removeMacWatchdog(): Error | undefined {
 
   const boot = launchctlCall(['bootout', domain]);
   let unloaded = boot.status === 0;
-  let unloadEvidence: LaunchctlCall = boot;
   if (!unloaded) {
     const legacy = launchctlCall(['unload', '-w', path]);
     if (legacy.status === 0) unloaded = true;
-    unloadEvidence = legacy;
   }
 
   const after = launchctlCall(['print', domain]);
-  if (after.status === 0) {
+  const afterState = launchctlPrintState(after);
+  if (afterState === 'loaded') {
     console.warn(`⚠️  launchctl 卸载崩溃守护失败；保留 plist 以便重试，本会话内该守护可能仍在运行。可手动执行:`);
     console.warn(`     launchctl bootout gui/${uid}/${WATCHDOG_LABEL}`);
     console.warn(`     rm -f ${path}`);
@@ -937,12 +948,10 @@ function removeMacWatchdog(): Error | undefined {
       `launchctl 无法卸载崩溃守护 ${WATCHDOG_LABEL}（复核仍为已加载）；已保留 ${path}，请按上面的命令处理后重试`,
     );
   }
-
-  const absent = launchctlLooksAbsent(after)
-    || launchctlLooksAbsent(unloadEvidence)
-    || launchctlLooksAbsent(before);
-  if (!unloaded && !absent) {
-    console.warn(`⚠️  无法确认崩溃守护已卸载（launchctl 状态不确定）；保留 plist 以免假成功。可手动执行:`);
+  if (afterState === 'unknown') {
+    // A successful bootout / not-found wording on an earlier probe must not
+    // override an inconclusive re-check: the registry may still hold the label.
+    console.warn(`⚠️  无法确认崩溃守护已卸载（launchctl 复核状态不确定）；保留 plist 以免假成功。可手动执行:`);
     console.warn(`     launchctl bootout gui/${uid}/${WATCHDOG_LABEL}`);
     console.warn(`     rm -f ${path}`);
     return new Error(
@@ -950,10 +959,19 @@ function removeMacWatchdog(): Error | undefined {
     );
   }
 
+  // afterState === 'absent' is the necessary positive evidence the agent is gone.
   if (beforeLoaded || unloaded) console.log(`✅ 已从 launchd 卸载 ${WATCHDOG_LABEL}`);
   if (existsSync(path)) {
-    unlinkSync(path);
-    console.log(`✅ 已删除 ${path}`);
+    try {
+      unlinkSync(path);
+      console.log(`✅ 已删除 ${path}`);
+    } catch (err) {
+      // Return rather than throw so disableMac still removes the primary daemon
+      // plist; the companion leftover is reported as the command failure.
+      return new Error(
+        `崩溃守护 plist 无法删除 ${path}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   } else {
     console.log(`ℹ️  ${path} 不存在，无需删除`);
   }

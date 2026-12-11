@@ -24,6 +24,8 @@ const state: {
   failLoad: boolean;
   failBootout: boolean;
   printFail: boolean;
+  printFailBeforeOnly: boolean;
+  printCount: number;
   bootoutKeepsLoaded: boolean;
 } = {
   loaded: new Set(),
@@ -31,6 +33,8 @@ const state: {
   failLoad: false,
   failBootout: false,
   printFail: false,
+  printFailBeforeOnly: false,
+  printCount: 0,
   bootoutKeepsLoaded: false,
 };
 
@@ -41,8 +45,15 @@ vi.mock('node:child_process', () => ({
     if (cmd === 'launchctl') {
       if (a[0] === 'print') {
         const label = a[1]?.split('/').pop() ?? '';
+        state.printCount += 1;
+        const notFound = `Could not find service "${label}" in domain for user gui: ${UID}`;
         if (state.printFail) return { status: 1, stdout: '', stderr: 'print failed transiently' };
-        return { status: state.loaded.has(label) ? 0 : 3, stdout: '', stderr: '' };
+        if (state.printFailBeforeOnly && state.printCount === 1) {
+          return { status: 1, stdout: '', stderr: 'print failed transiently' };
+        }
+        return state.loaded.has(label)
+          ? { status: 0, stdout: 'service = ...', stderr: '' }
+          : { status: 3, stdout: '', stderr: notFound };
       }
       if (a[0] === 'bootstrap') {
         if (state.failLoad) return { status: 1, stdout: '', stderr: 'boom' };
@@ -132,6 +143,8 @@ describe('macOS watchdog plist rendering', () => {
     state.failLoad = false;
     state.failBootout = false;
     state.printFail = false;
+    state.printFailBeforeOnly = false;
+    state.printCount = 0;
     state.bootoutKeepsLoaded = false;
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
@@ -217,6 +230,8 @@ describe('macOS autostart enable/disable/status', () => {
     state.failLoad = false;
     state.failBootout = false;
     state.printFail = false;
+    state.printFailBeforeOnly = false;
+    state.printCount = 0;
     state.bootoutKeepsLoaded = false;
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
@@ -414,19 +429,45 @@ describe('macOS autostart enable/disable/status', () => {
     expect(state.loaded.has(WATCHDOG_LABEL)).toBe(false);
   });
 
-  it('P2-2b: a `print` false-negative still attempts unload and succeeds once bootout works', () => {
-    // print transiently fails (status 1) even though the job is registered.
-    // The old code skipped bootout and deleted the plist, leaving the survivor
-    // live. The new conservative path always attempts bootout and re-checks.
+  it('P2-2b: persistent unknown re-check fails closed even if bootout reported success', () => {
+    // Round-5 review: bootout exiting 0 must not override an inconclusive
+    // post-print. With print failing generically on every call the state is
+    // unknown, so deletion is withheld and the command fails loudly.
     mkdirSync(agentsDir(), { recursive: true });
     writeFileSync(watchdogPlist(), '<plist/>');
     state.loaded.add(WATCHDOG_LABEL);
     state.printFail = true;
 
-    expect(() => disableAutostart(opts())).not.toThrow();
-    expect(existsSync(watchdogPlist())).toBe(false);
+    expect(() => disableAutostart(opts())).toThrow(/未能确认/);
+    expect(existsSync(watchdogPlist())).toBe(true);
     expect(launchCalls((c) => c.cmd === 'launchctl' && c.args[0] === 'bootout'
       && c.args[1] === `gui/${UID}/${WATCHDOG_LABEL}`)).toHaveLength(1);
+  });
+
+  it('P2-2e: a transient failure of the BEFORE probe does not block when AFTER confirms absent', () => {
+    // before is diagnostic only: the first print is a generic error, but after
+    // a successful bootout the re-check returns the standard not-found wording.
+    mkdirSync(agentsDir(), { recursive: true });
+    writeFileSync(watchdogPlist(), '<plist/>');
+    state.loaded.add(WATCHDOG_LABEL);
+    state.printFailBeforeOnly = true;
+
+    expect(() => disableAutostart(opts())).not.toThrow();
+    expect(existsSync(watchdogPlist())).toBe(false);
+  });
+
+  it('P2-2f: a watchdog plist that is a directory fails its removal but still cleans the daemon plist', () => {
+    // unlinkSync on a directory throws EISDIR. The companion error must be
+    // reported AFTER the primary daemon plist is removed, not abort disableMac.
+    mkdirSync(agentsDir(), { recursive: true });
+    mkdirSync(watchdogPlist(), { recursive: true });
+    writeFileSync(daemonPlist(), '<plist/>');
+
+    expect(() => disableAutostart(opts())).toThrow(/watchdog|崩溃守护/i);
+    // Primary daemon cleanup completed despite the watchdog unlink failure.
+    expect(existsSync(daemonPlist())).toBe(false);
+    // The un-removable watchdog path is retained and surfaced.
+    expect(existsSync(watchdogPlist())).toBe(true);
   });
 
   it('status reports both plists and their loaded state', () => {
@@ -461,6 +502,8 @@ describe('macOS autostart refresh / upgrade', () => {
     state.failLoad = false;
     state.failBootout = false;
     state.printFail = false;
+    state.printFailBeforeOnly = false;
+    state.printCount = 0;
     state.bootoutKeepsLoaded = false;
     vi.restoreAllMocks();
     vi.unstubAllEnvs();

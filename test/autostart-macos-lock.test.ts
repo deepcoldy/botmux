@@ -94,7 +94,7 @@ describe('macOS autostart lock serializes across processes', () => {
     writeFileSync(fake, `#!/bin/sh
 echo "$@" >> "${fakeLaunchctlLog}"
 case "$1" in
-  print) exit 3 ;;
+  print) echo 'Could not find service "com.botmux" in domain for user gui: 0' >&2; exit 3 ;;
   *) exit 0 ;;
 esac
 `);
