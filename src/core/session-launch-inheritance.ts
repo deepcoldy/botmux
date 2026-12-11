@@ -9,6 +9,11 @@ export function inheritSessionLaunchConfiguration(source: Session, target: Sessi
     'cliId', 'cliInstanceBinding', 'cliRuntime', 'cliPathOverride', 'cliConfigDir',
     'wrapperCli', 'cliLaunchMode', 'agentFrozen', 'cliLaunchSnapshot', 'backendType',
     'codexProfile', 'codexProfileHome', 'model', 'modelBackendVariant', 'reasoningEffort', 'serviceTier', 'quotaFallback',
+    // Per-session Claude Code Advisor choice is a launch decision; fork and
+    // clean failed-turn recovery must relaunch with it. The runtime report
+    // `claudeAdvisorLaunch` is deliberately absent: the child reports its own
+    // process after it starts.
+    'claudeAdvisor',
     'sandbox', 'sandboxPaths', 'sandboxScratch', 'sandboxHidePaths',
     'bytecloudBrokerStrict', 'bytecloudBrokerColdStart',
     'sandboxReadonlyPaths', 'sandboxNetwork', 'sandboxNetworkPolicy', 'sandboxWithholdBotSecret', 'protectedResults', 'protectedResultTools', 'autoWorktreeFallbackDir',

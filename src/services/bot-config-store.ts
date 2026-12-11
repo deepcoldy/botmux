@@ -31,7 +31,8 @@ import type { BackendType } from '../adapters/backend/types.js';
 import { resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { isSessionGroup } from './session-groups-store.js';
 import type { BotConfig } from '../bot-registry.js';
-import { getBot, getOwnerOpenId, readBotSkillPolicy, refreshBotOpenApiTransport } from '../bot-registry.js';
+import { getBot, getOwnerOpenId, loadBotConfigsCached, readBotSkillPolicy, refreshBotOpenApiTransport } from '../bot-registry.js';
+import { syncAntigravityBoardSyncHooks } from '../adapters/hook-installer.js';
 import { normalizeOpenApiBaseUrl } from '../im/lark/open-api-base-url.js';
 import { assertEffectiveClientAssertionCombo, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 import { normalizeLarkClientAssertionConfig } from '../im/lark/client-assertion.js';
@@ -197,8 +198,8 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'streamingCardFoldedLayout', configKey: 'streamingCardFoldedLayout', kind: 'boolean', effect: 'immediate', clearable: true, defaultOn: true, hint: '实时卡片折叠布局 on|off（默认 on）：on 保留「更多操作」折叠面板；off 恢复经典按钮排列及终端按键' },
   { key: 'streamingCardCommandButtons', configKey: 'streamingCardCommandButtons', kind: 'json', effect: 'immediate', clearable: true, hint: '实时卡片命令按钮 JSON 数组，仅 Claude Code 会话显示：[{"label":"📊 Context","command":"/context"}]，最多 4 个；点击 = 在会话里输入该命令，会话忙时排队、空闲后再发；unset 清空' },
   { key: 'claudeEffortApplyNow', configKey: 'claudeEffortApplyNow', kind: 'boolean', effect: 'immediate', clearable: false, hint: 'Claude Code：卡片改思考强度后，空闲会话原地重载立即生效（对话保留）on|off，默认关闭（只保存，下次启动生效）' },
-  { key: 'claudeAdvisorButton', configKey: 'claudeAdvisorButton', kind: 'boolean', effect: 'immediate', clearable: false, hint: 'Claude Code：实时卡片 Advisor 按钮 on|off，默认关闭；点击 = 输入 /advisor <claudeAdvisorButtonModel>，会话忙时排队；Claude Code 回报设置成功后卡片显示「Advisor 已开启」' },
-  { key: 'claudeAdvisorButtonModel', configKey: 'claudeAdvisorButtonModel', kind: 'string', effect: 'immediate', clearable: true, maxLen: 64, hint: 'Advisor 按钮传给 /advisor 的模型（如 fable、opus、sonnet 或完整模型 id），默认 opus；unset 回默认' },
+  { key: 'claudeAdvisorButton', configKey: 'claudeAdvisorButton', kind: 'boolean', effect: 'immediate', clearable: false, hint: 'Claude Code：实时卡片 Advisor 下拉框 on|off，默认关闭；跟随默认 / 开 / 关，只对当前会话生效、不改 Claude Code 全局设置，选完原地重载会话（对话保留）' },
+  { key: 'claudeAdvisorButtonModel', configKey: 'claudeAdvisorButtonModel', kind: 'string', effect: 'immediate', clearable: true, maxLen: 64, hint: 'Advisor 下拉框里「开」用的模型（如 fable、opus、sonnet 或完整模型 id），默认 opus；unset 回默认' },
   { key: 'streamingCardAutoTitle', configKey: 'streamingCardAutoTitle', kind: 'boolean', effect: 'immediate', clearable: false, hint: '实时卡片标题优先展示 CLI 自动总结标题 on|off（默认 off）：开启后优先显示手动重命名标题或 CLI 原生自动总结标题（Antigravity / Claude Code / Codex），并随 CLI 最新总结动态更新；尚未生成时回退本轮用户输入。立即生效' },
   { key: 'pinStreamingCard', configKey: 'pinStreamingCard', kind: 'boolean', effect: 'immediate', clearable: false, hint: '置顶当前公开实时卡片 on|off（失败不影响会话）' },
   { key: 'cotEnabled', configKey: 'cotEnabled', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '思考过程消息 on|off（默认 on）：turn 进行中把模型思考过程以飞书原生 CoT 消息（message_cot）流式展示（客户端需 PC ≥7.70 / 移动端 ≥7.74；支持 claude-code / codex / traex / pi 等适配器）。动态单卡中控制卡内执行过程，默认模式中控制原生 CoT；单个群可用 /cot off 关闭' },
@@ -229,7 +230,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'autoInviteOwnerOnGroupAdd', configKey: 'autoInviteOwnerOnGroupAdd', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: 'bot 被拉进新群时自动把 owner 拉进群 on|off（默认 on）；off 适用于告警/oncall 批量事件群' },
   { key: 'autoStartOnNewTopic', configKey: 'autoStartOnNewTopic', kind: 'boolean', effect: 'immediate', clearable: false, hint: '话题群每个新话题自动开工 on|off' },
   { key: 'ownerGroupFollow', configKey: 'ownerGroupFollow', kind: 'json', effect: 'immediate', clearable: true, hint: '主人进新群时自动邀请本机器人，默认关闭；JSON 支持 enabled、excludeChatIds、按群名或描述匹配的 includeRules / excludeRules、pollIntervalSeconds、默认 Oncall 启用时的人数上限 maxOncallChatMembers。仅使用主人本人的用户授权，首次扫描只建立基线；被移出后不再补拉；unset 关闭' },
-  { key: 'steward', configKey: 'steward', kind: 'json', effect: 'immediate', clearable: true, hint: '管家（决策看板）JSON：{"enabled":true,"chatId":"oc_…","guideMode":"append|replace","guideText":"自定义规则","autoJoinNewGroups":false,"autoJoinSoloGroups":true,"closeHints":true,"decisionCards":false,"taskHints":true,"taskBoardCard":true,"vars":{"键":"值"}}；默认关闭；autoJoinNewGroups=拉新群时带上管家，默认开，只在关掉时写 false；autoJoinSoloGroups=只有你和一个 bot 的新群也带，默认关；closeHints=后台巡检提示可以关 / 可以推进 / 过了复查时间的事项（只提示不改状态），默认关；decisionCards=待拍板时往管家群发拍板卡片，默认开，只在关掉时写 false；taskHints=关联群里一轮交付、举手或中断时提醒管家（只提示不改状态），默认关，只在打开时写 true；taskBoardCard=私聊任务看板卡片，默认关；vars=规则模板变量；unset 关闭（看板数据保留）' },
+  { key: 'steward', configKey: 'steward', kind: 'json', effect: 'immediate', clearable: true, hint: '管家（决策看板）JSON：{"enabled":true,"chatId":"oc_…","guideMode":"append|replace","guideText":"自定义规则","autoJoinNewGroups":false,"autoJoinSoloGroups":true,"closeHints":true,"decisionCards":false,"taskHints":true,"boardSyncHook":true,"taskBoardCard":true,"vars":{"键":"值"}}；默认关闭；autoJoinNewGroups=拉新群时带上管家，默认开，只在关掉时写 false；autoJoinSoloGroups=只有你和一个 bot 的新群也带，默认关；closeHints=后台巡检提示可以关 / 可以推进 / 过了复查时间的事项（只提示不改状态），默认关；decisionCards=待拍板时往管家群发拍板卡片，默认开，只在关掉时写 false；taskHints=关联群里一轮交付、举手或中断时提醒管家（只提示不改状态），默认关，只在打开时写 true；boardSyncHook=Antigravity 重派同步与回合结束补漏，默认关；taskBoardCard=私聊任务看板卡片，默认关；vars=规则模板变量；unset 关闭（看板数据保留）' },
   { key: 'taskRouting', configKey: 'taskRouting', kind: 'json', effect: 'immediate', clearable: true, hint: '任务分配画像 JSON：{"enabled":true,"costTier":"low|medium|high","strengths":"擅长说明","limitations":"不擅长与限制"}；默认不参与分配（enabled 须显式为 true），管家与 apiOnly Bot 默认排除；unset 清除' },
   { key: 'chatManagerEnabled', configKey: 'chatManagerEnabled', kind: 'boolean', effect: 'immediate', clearable: false, hint: '允许本 bot 被设为普通群负责人（默认接待者）on|off（默认 off）：开启后才提供会话内群负责人工具并允许 set，关闭后不免 @ 接话；clear/status 不受影响' },
   { key: 'chatManagerSharedTopic', configKey: 'chatManagerSharedTopic', kind: 'boolean', effect: 'immediate', clearable: false, hint: '群负责人免 @ 接的顶层消息也开话题 on|off（默认 off）：仅在共享回复模式（/reply-mode shared）的普通群生效，回复挂到那条消息下面、和 @ 本 bot 一样，仍是群级同一个会话；需同时开 chatManagerEnabled' },
@@ -1086,6 +1087,9 @@ async function applyConfigFieldInternal(
     } catch (error) {
       logger.warn(`[config:${larkAppId}] failed to refresh sandbox feedback policy: ${error instanceof Error ? error.message : String(error)}`);
     }
+  }
+  if (spec.configKey === 'steward' || spec.configKey === 'cliId') {
+    syncAntigravityBoardSyncHooks(() => loadBotConfigsCached({ strictRead: true }));
   }
   if (spec.configKey === 'ownerGroupFollow') {
     try { notifyOwnerGroupFollowChanged(larkAppId); } catch { logger.warn('[owner-group-follow] config reconciliation failed'); }

@@ -1108,153 +1108,169 @@ export class DecisionBoardStore {
 
   updateItem(appId: string, seq: number, patch: ItemPatch, actorRef?: string, now = Date.now(), locale: Locale = 'zh'): BoardItem {
     this.validatePatch(patch);
+    return this.tx(() => this.updateItemInTransaction(appId, seq, patch, actorRef, now, locale));
+  }
+
+  /** Recheck every linked item under the same write lock as the native state/history update. */
+  activateReassignedTarget(appId: string, links: BoardLink[], actorRef: string, now = Date.now(), locale: Locale = 'zh'): BoardItem | undefined {
+    if (!links.length || links.length > 64 || links.some(link => link.kind !== 'session' && link.kind !== 'thread')) return undefined;
     return this.tx(() => {
-      const row = this.itemRow(appId, seq);
-      if (!row) throw new BoardError('item_not_found', `没有 #${seq}`);
-      const before = rowToItem(row);
-      const sets: string[] = [];
-      const params: unknown[] = [];
-      const set = (col: string, value: unknown) => { sets.push(`${col} = ?`); params.push(value); };
-      let contentChanged = false;
-      const textField = (col: string, next: string | null | undefined, prev: string | undefined) => {
-        if (next === undefined) return false;
-        const value = next === null || next.trim() === '' ? null : next;
-        if ((value ?? undefined) === prev) return false;
-        set(col, value);
-        contentChanged = true;
-        return true;
-      };
-      if (patch.title !== undefined && patch.title.trim() && patch.title.trim() !== before.title) {
-        set('title', patch.title.trim()); contentChanged = true;
-      }
-      if (patch.key !== undefined && patch.key !== before.key) {
-        const clash = this.resolveSeq(appId, { key: patch.key });
-        if (clash !== undefined && clash !== seq) throw new BoardError('key_conflict', `key 已被 #${clash} 使用`);
-        set('item_key', patch.key || null);
-      }
-      textField('stage', patch.stage, before.stage);
-      textField('kind', patch.kind, before.kind);
-      textField('repo', patch.repo, before.repo);
-      textField('summary', patch.summary, before.summary);
-      const progressChanged = textField('progress', patch.progress, before.progress);
-      const questionChanged = textField('question', patch.question, before.question);
-      let optionsChanged = false;
-      if (patch.options !== undefined && JSON.stringify(patch.options) !== JSON.stringify(before.options)) {
-        set('options_json', JSON.stringify(patch.options)); contentChanged = true; optionsChanged = true;
-      }
-      const recommendChanged = textField('recommend', patch.recommend, before.recommend);
-      textField('recommend_reason', patch.recommendReason, before.recommendReason);
-      let stepsChanged = false;
-      let nextSteps: BoardStep[] = before.steps ?? [];
-      if (patch.steps !== undefined) {
-        const parsed = normalizeBoardSteps(patch.steps);
-        if (!parsed.ok) throw new BoardError('invalid_steps', parsed.error);
-        nextSteps = parsed.value ?? [];
-      }
-      if (patch.stepUpdates?.length) {
-        const updated = applyBoardStepUpdates(nextSteps, patch.stepUpdates);
-        if (!updated.ok) throw new BoardError('step_not_found', updated.error);
-        nextSteps = updated.value;
-      }
-      if ((patch.steps !== undefined || patch.stepUpdates !== undefined)
-        && JSON.stringify(nextSteps) !== JSON.stringify(before.steps ?? [])) {
-        set('steps_json', nextSteps.length ? JSON.stringify(nextSteps) : null);
-        contentChanged = true;
-        stepsChanged = true;
-      }
-      let stateChanged = false;
-      if (patch.state !== undefined && patch.state !== before.state) {
-        set('state', patch.state); set('state_at', now); contentChanged = true; stateChanged = true;
-      }
-      // 关闭条件 / 依赖 / 复查时间：不算待拍板内容（不升 rev），改了记一句历史。
-      this.checkItemRefs(appId, seq, patch);
-      const trackEdits: string[] = [];
-      if (stepsChanged) trackEdits.push(stepsEditText(nextSteps));
-      let conditionChanged = false;
-      if (patch.closeWhen !== undefined) {
-        const value = patch.closeWhen ? JSON.stringify(patch.closeWhen) : null;
-        if (value !== (row.close_when ?? null)) {
-          set('close_when', value);
-          conditionChanged = true;
-          trackEdits.push(`关闭条件：${patch.closeWhen ? formatCloseWhen(patch.closeWhen) : '默认（挂的 PR 全部合入）'}`);
-        }
-      }
-      if (patch.dependsOn !== undefined) {
-        const value = patch.dependsOn.length ? JSON.stringify(patch.dependsOn) : null;
-        if (value !== (row.depends_on ?? null)) {
-          set('depends_on', value);
-          conditionChanged = true;
-          trackEdits.push(`依赖：${patch.dependsOn.length ? patch.dependsOn.map(n => `#${n}`).join('、') : '无'}`);
-        }
-      }
-      if (patch.nextCheckAt !== undefined && patch.nextCheckAt !== (row.next_check_at ?? null)) {
-        set('next_check_at', patch.nextCheckAt);
-        trackEdits.push(`复查时间：${patch.nextCheckAt === null ? '无' : new Date(patch.nextCheckAt).toISOString()}`);
-      }
-      // 上级 / 在等谁：和依赖一样不算待拍板内容（不升 rev），改了记一句历史。
-      const parentNow = typeof row.parent_seq === 'number' ? row.parent_seq : null;
-      const parentNext = patch.parentSeq === undefined ? parentNow : patch.parentSeq;
-      if (patch.parentSeq !== undefined || patch.dependsOn !== undefined) {
-        if (parentNext !== null || patch.dependsOn !== undefined) {
-          this.checkTree(appId, seq, { parentSeq: parentNext, parentChanged: parentNext !== parentNow,
-            ...(patch.dependsOn ? { dependsOn: patch.dependsOn } : {}) });
-        }
-      }
-      if (parentNext !== parentNow) {
-        set('parent_seq', parentNext);
-        trackEdits.push(parentNext === null ? `上级：无（原 #${parentNow}）` : `上级：#${parentNext} ${this.getItem(appId, parentNext)!.title}`);
-      }
-      // 「在等谁」跟着等待中走：改成别的状态时一并清掉（同一条命令里另写了 --waiting-on 的照写），不留过期的「在等：…」。
-      const waitingNext = patch.waitingOn !== undefined ? (patch.waitingOn?.trim() || null)
-        : patch.state !== undefined && patch.state !== 'waiting' && patch.state !== before.state ? null
-          : (row.waiting_on ?? null);
-      if (waitingNext !== (row.waiting_on ?? null)) {
-        set('waiting_on', waitingNext);
-        trackEdits.push(`在等：${waitingNext ?? '无'}`);
-      }
-      if (sets.length) {
-        if (contentChanged) { sets.push('rev = rev + 1'); }
-        set('updated_at', now);
-        this.stmt(`UPDATE board_items SET ${sets.join(', ')} WHERE app_id = ? AND seq = ?`).run(...params, appId, seq);
-      }
-      // 状态和待拍板内容的变化自动进历史，管家不用再手写一遍。状态名按管家自己的界面语言。
-      if (stateChanged) {
-        const labels = BOARD_STATE_LABELS[locale];
-        this.insertEvent(appId, seq, now, 'steward', actorRef, 'state', `${labels[before.state]} → ${labels[patch.state!]}`);
-      }
-      if (questionChanged || optionsChanged || recommendChanged) {
-        this.insertEvent(appId, seq, now, 'steward', actorRef, 'edit', '更新了待拍板的问题 / 选项');
-      } else if (progressChanged) {
-        this.insertEvent(appId, seq, now, 'steward', actorRef, 'edit', '更新了当前进展');
-      }
-      if (trackEdits.length) this.insertEvent(appId, seq, now, 'steward', actorRef, 'edit', trackEdits.join('；'));
-      if (patch.unlinks?.length) this.removeLinks(appId, seq, patch.unlinks, now, actorRef);
-      if (patch.links?.length) this.addLinks(appId, seq, patch.links, now, actorRef);
-      this.applyChatFields(appId, seq, patch, now, actorRef);
-      if (patch.note?.trim()) this.insertEvent(appId, seq, now, 'steward', actorRef, 'note', patch.note.trim());
-      // 提示：改了状态 = 管家已经处理了这条提示（收起，同一条不再出现）；--dismiss-hint 同理并记一句；
-      // 其它改动只让「该看一眼」失效。
-      if (stateChanged || patch.dismissHint) {
-        const dismissed = this.dismissCurrentHint(appId, seq, this.itemRow(appId, seq)!);
-        if (dismissed && patch.dismissHint) {
-          this.insertEvent(appId, seq, now, 'steward', actorRef, 'hint', `收起提示：${hintEventText(dismissed, locale)}`);
-        }
-      } else if (conditionChanged) {
-        // 条件换了，原来的提示不再作数：清掉（不算收起），下一轮巡检按新条件重算。
-        this.stmt('UPDATE board_items SET hint_json = NULL WHERE app_id = ? AND seq = ?').run(appId, seq);
-      } else if (sets.length || trackEdits.length) {
-        this.clearStaleHint(appId, seq);
-      }
-      // 子任务的状态或上级变了：新旧上级的「子任务都结束了，可以收尾」不再成立的话立刻清掉（不算收起），不等下一轮巡检。
-      if (stateChanged || parentNext !== parentNow) {
-        for (const p of new Set([parentNow, parentNext].filter((x): x is number => x !== null))) this.refreshWrapUpHint(appId, p);
-      }
-      // 这一项离开了待拍板、结束了，或问题 / 选项换了：写给原来那一轮的草稿不再算待提交，同一事务里收进历史。
-      if (stateChanged || questionChanged || optionsChanged) {
-        this.archiveStaleDrafts(appId, { seq, locale, now, before });
-      }
-      return rowToItem(this.itemRow(appId, seq)!);
+      const matches = this.stmt(`SELECT DISTINCT i.* FROM board_items i JOIN board_links l USING (app_id, seq)
+        WHERE i.app_id = ? AND (${links.map(() => '(l.kind = ? AND l.ref = ?)').join(' OR ')})`)
+        .all(appId, ...links.flatMap(link => [link.kind, link.ref])) as ItemRow[];
+      if (matches.length !== 1 || !['accept', 'waiting'].includes(matches[0]!.state)) return undefined;
+      return this.updateItemInTransaction(appId, matches[0]!.seq, {
+        state: 'active', nextCheckAt: now + 60 * 60_000, note: 'hook自动联动：原话题重派任务',
+      }, actorRef, now, locale);
     });
+  }
+
+  private updateItemInTransaction(appId: string, seq: number, patch: ItemPatch, actorRef: string | undefined, now: number, locale: Locale): BoardItem {
+    const row = this.itemRow(appId, seq);
+    if (!row) throw new BoardError('item_not_found', `没有 #${seq}`);
+    const before = rowToItem(row);
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    const set = (col: string, value: unknown) => { sets.push(`${col} = ?`); params.push(value); };
+    let contentChanged = false;
+    const textField = (col: string, next: string | null | undefined, prev: string | undefined) => {
+      if (next === undefined) return false;
+      const value = next === null || next.trim() === '' ? null : next;
+      if ((value ?? undefined) === prev) return false;
+      set(col, value);
+      contentChanged = true;
+      return true;
+    };
+    if (patch.title !== undefined && patch.title.trim() && patch.title.trim() !== before.title) {
+      set('title', patch.title.trim()); contentChanged = true;
+    }
+    if (patch.key !== undefined && patch.key !== before.key) {
+      const clash = this.resolveSeq(appId, { key: patch.key });
+      if (clash !== undefined && clash !== seq) throw new BoardError('key_conflict', `key 已被 #${clash} 使用`);
+      set('item_key', patch.key || null);
+    }
+    textField('stage', patch.stage, before.stage);
+    textField('kind', patch.kind, before.kind);
+    textField('repo', patch.repo, before.repo);
+    textField('summary', patch.summary, before.summary);
+    const progressChanged = textField('progress', patch.progress, before.progress);
+    const questionChanged = textField('question', patch.question, before.question);
+    let optionsChanged = false;
+    if (patch.options !== undefined && JSON.stringify(patch.options) !== JSON.stringify(before.options)) {
+      set('options_json', JSON.stringify(patch.options)); contentChanged = true; optionsChanged = true;
+    }
+    const recommendChanged = textField('recommend', patch.recommend, before.recommend);
+    textField('recommend_reason', patch.recommendReason, before.recommendReason);
+    let stepsChanged = false;
+    let nextSteps: BoardStep[] = before.steps ?? [];
+    if (patch.steps !== undefined) {
+      const parsed = normalizeBoardSteps(patch.steps);
+      if (!parsed.ok) throw new BoardError('invalid_steps', parsed.error);
+      nextSteps = parsed.value ?? [];
+    }
+    if (patch.stepUpdates?.length) {
+      const updated = applyBoardStepUpdates(nextSteps, patch.stepUpdates);
+      if (!updated.ok) throw new BoardError('step_not_found', updated.error);
+      nextSteps = updated.value;
+    }
+    if ((patch.steps !== undefined || patch.stepUpdates !== undefined)
+      && JSON.stringify(nextSteps) !== JSON.stringify(before.steps ?? [])) {
+      set('steps_json', nextSteps.length ? JSON.stringify(nextSteps) : null);
+      contentChanged = true;
+      stepsChanged = true;
+    }
+    let stateChanged = false;
+    if (patch.state !== undefined && patch.state !== before.state) {
+      set('state', patch.state); set('state_at', now); contentChanged = true; stateChanged = true;
+    }
+    // 关闭条件 / 依赖 / 复查时间：不算待拍板内容（不升 rev），改了记一句历史。
+    this.checkItemRefs(appId, seq, patch);
+    const trackEdits: string[] = [];
+    if (stepsChanged) trackEdits.push(stepsEditText(nextSteps));
+    let conditionChanged = false;
+    if (patch.closeWhen !== undefined) {
+      const value = patch.closeWhen ? JSON.stringify(patch.closeWhen) : null;
+      if (value !== (row.close_when ?? null)) {
+        set('close_when', value);
+        conditionChanged = true;
+        trackEdits.push(`关闭条件：${patch.closeWhen ? formatCloseWhen(patch.closeWhen) : '默认（挂的 PR 全部合入）'}`);
+      }
+    }
+    if (patch.dependsOn !== undefined) {
+      const value = patch.dependsOn.length ? JSON.stringify(patch.dependsOn) : null;
+      if (value !== (row.depends_on ?? null)) {
+        set('depends_on', value);
+        conditionChanged = true;
+        trackEdits.push(`依赖：${patch.dependsOn.length ? patch.dependsOn.map(n => `#${n}`).join('、') : '无'}`);
+      }
+    }
+    if (patch.nextCheckAt !== undefined && patch.nextCheckAt !== (row.next_check_at ?? null)) {
+      set('next_check_at', patch.nextCheckAt);
+      trackEdits.push(`复查时间：${patch.nextCheckAt === null ? '无' : new Date(patch.nextCheckAt).toISOString()}`);
+    }
+    // 上级 / 在等谁：和依赖一样不算待拍板内容（不升 rev），改了记一句历史。
+    const parentNow = typeof row.parent_seq === 'number' ? row.parent_seq : null;
+    const parentNext = patch.parentSeq === undefined ? parentNow : patch.parentSeq;
+    if (patch.parentSeq !== undefined || patch.dependsOn !== undefined) {
+      if (parentNext !== null || patch.dependsOn !== undefined) {
+        this.checkTree(appId, seq, { parentSeq: parentNext, parentChanged: parentNext !== parentNow,
+          ...(patch.dependsOn ? { dependsOn: patch.dependsOn } : {}) });
+      }
+    }
+    if (parentNext !== parentNow) {
+      set('parent_seq', parentNext);
+      trackEdits.push(parentNext === null ? `上级：无（原 #${parentNow}）` : `上级：#${parentNext} ${this.getItem(appId, parentNext)!.title}`);
+    }
+    // 「在等谁」跟着等待中走：改成别的状态时一并清掉（同一条命令里另写了 --waiting-on 的照写），不留过期的「在等：…」。
+    const waitingNext = patch.waitingOn !== undefined ? (patch.waitingOn?.trim() || null)
+      : patch.state !== undefined && patch.state !== 'waiting' && patch.state !== before.state ? null
+        : (row.waiting_on ?? null);
+    if (waitingNext !== (row.waiting_on ?? null)) {
+      set('waiting_on', waitingNext);
+      trackEdits.push(`在等：${waitingNext ?? '无'}`);
+    }
+    if (sets.length) {
+      if (contentChanged) { sets.push('rev = rev + 1'); }
+      set('updated_at', now);
+      this.stmt(`UPDATE board_items SET ${sets.join(', ')} WHERE app_id = ? AND seq = ?`).run(...params, appId, seq);
+    }
+    // 状态和待拍板内容的变化自动进历史，管家不用再手写一遍。状态名按管家自己的界面语言。
+    if (stateChanged) {
+      const labels = BOARD_STATE_LABELS[locale];
+      this.insertEvent(appId, seq, now, 'steward', actorRef, 'state', `${labels[before.state]} → ${labels[patch.state!]}`);
+    }
+    if (questionChanged || optionsChanged || recommendChanged) {
+      this.insertEvent(appId, seq, now, 'steward', actorRef, 'edit', '更新了待拍板的问题 / 选项');
+    } else if (progressChanged) {
+      this.insertEvent(appId, seq, now, 'steward', actorRef, 'edit', '更新了当前进展');
+    }
+    if (trackEdits.length) this.insertEvent(appId, seq, now, 'steward', actorRef, 'edit', trackEdits.join('；'));
+    if (patch.unlinks?.length) this.removeLinks(appId, seq, patch.unlinks, now, actorRef);
+    if (patch.links?.length) this.addLinks(appId, seq, patch.links, now, actorRef);
+    this.applyChatFields(appId, seq, patch, now, actorRef);
+    if (patch.note?.trim()) this.insertEvent(appId, seq, now, 'steward', actorRef, 'note', patch.note.trim());
+    // 提示：改了状态 = 管家已经处理了这条提示（收起，同一条不再出现）；--dismiss-hint 同理并记一句；
+    // 其它改动只让「该看一眼」失效。
+    if (stateChanged || patch.dismissHint) {
+      const dismissed = this.dismissCurrentHint(appId, seq, this.itemRow(appId, seq)!);
+      if (dismissed && patch.dismissHint) {
+        this.insertEvent(appId, seq, now, 'steward', actorRef, 'hint', `收起提示：${hintEventText(dismissed, locale)}`);
+      }
+    } else if (conditionChanged) {
+      // 条件换了，原来的提示不再作数：清掉（不算收起），下一轮巡检按新条件重算。
+      this.stmt('UPDATE board_items SET hint_json = NULL WHERE app_id = ? AND seq = ?').run(appId, seq);
+    } else if (sets.length || trackEdits.length) {
+      this.clearStaleHint(appId, seq);
+    }
+    // 子任务的状态或上级变了：新旧上级的「子任务都结束了，可以收尾」不再成立的话立刻清掉（不算收起），不等下一轮巡检。
+    if (stateChanged || parentNext !== parentNow) {
+      for (const p of new Set([parentNow, parentNext].filter((x): x is number => x !== null))) this.refreshWrapUpHint(appId, p);
+    }
+    // 这一项离开了待拍板、结束了，或问题 / 选项换了：写给原来那一轮的草稿不再算待提交，同一事务里收进历史。
+    if (stateChanged || questionChanged || optionsChanged) {
+      this.archiveStaleDrafts(appId, { seq, locale, now, before });
+    }
+    return rowToItem(this.itemRow(appId, seq)!);
   }
 
   /** Owner marks an unfinished task done from the task board, without creating a batch. */

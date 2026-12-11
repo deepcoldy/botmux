@@ -214,16 +214,26 @@ The live card of a Claude Code session can carry up to 4 extra buttons. Clicking
 - The command is typed into the CLI as is: botmux's own commands (such as `/close` or `/restart`) are not run, and a command that opens a picker (such as `/model` without arguments) stops at the picker, so give it its arguments.
 - Shown only on local Claude Code sessions that botmux launched itself, not on adopted terminals, remote backends or headless sessions. Like **Close session**, the buttons need operate permission.
 - Without configuration there are no buttons and the card is unchanged.
-- The advisor has its own switch and needs no entry here; see **Advisor button** below.
+- The advisor has its own switch and needs no entry here; see **Advisor picker** below.
 
-### Advisor button
+### Advisor picker
 
-With `claudeAdvisorButton` on (**Advisor button** under the Dashboard's live card buttons, or `/botconfig set claudeAdvisorButton on`), the live card of a Claude Code session gets a **🧠 Advisor** button that types `/advisor <model>` into the session. Set the model with `claudeAdvisorButtonModel`, for example `/botconfig set claudeAdvisorButtonModel fable`; the default is `opus`. Off by default, and without it there is no such button.
+With `claudeAdvisorButton` on (**Advisor picker** under the Dashboard's live card buttons, or `/botconfig set claudeAdvisorButton on`), the live card of a Claude Code session gets an Advisor dropdown that applies to that session only. Off by default, and without it there is no such dropdown.
 
-- Sending, queueing and permission work as for the command buttons above; it does not count toward their 4.
-- Once Claude Code reports `Advisor set to <model>`, a line under the buttons says **🧠 Advisor on: <model>**. When Claude Code saves the pick but will not use it yet (for example the main model does not support an advisor, or the advisor is less capable than the main model), the line shows Claude Code's own message instead. A refused command (a mistyped model name, say) shows Claude Code's message too, until the next `/advisor`; the advisor setting itself is unchanged. After `/advisor off` the line goes away. An `/advisor` sent by hand from IM updates the line too; one run straight in the terminal, including the picker, shows at the card's next refresh.
-- The line only reflects an `/advisor` recorded in this session. Claude Code saves the `/advisor` pick as its default, so later sessions start with the advisor on but without the line until the button is clicked there; after `/clear` the line goes away while the advisor stays on. When the card reads the session record afresh, after a daemon restart for example, it looks for the latest `/advisor` at most 64 MB back from the end; in a long conversation with more written since, the line goes away until the button is clicked again.
-- Because `/advisor` changes Claude Code's default, the card has no "turn off" button; type `/advisor off` in the session when needed.
+| Option | Effect |
+|--------|--------|
+| Follow default | No change: Claude Code's own setting applies (including a default saved by `/advisor`) |
+| On · <model> | This session uses that model as its advisor. Set the model with `claudeAdvisorButtonModel`, for example `/botconfig set claudeAdvisorButtonModel fable`; the default is `opus` |
+| Off | This session runs without the advisor, even when Claude Code's default has it on |
+
+- The choice is saved on the session and carried by every later launch of it (**On** as the launch flag `--advisor <model>`, **Off** as the environment variable `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1`). It never touches Claude Code's global settings, so other sessions are unaffected. A session where nothing was ever picked stays on **Follow default**, as before.
+- An idle session reloads in place right after the pick (`--resume`, conversation kept). While a turn is running, background tasks are running or input is still waiting to be sent, the pick is saved and the session reloads automatically when the turn ends; a session with no running process applies it at its next start. The note under the dropdown says which one it is waiting for.
+- Each pick gets one automatic reload. If that reload could not start or did not take, the note changes to applying at the next start; to try again now, send `/restart` in the thread or pick the same option once more.
+- If Claude Code refuses the **On** model (a mistyped model name, say), the process fails to start; botmux then switches the session back to **Follow default**, starts it once more resuming the same conversation (conversation kept) and says so in the thread.
+- With `claudeAdvisorButton` turned off, the card has no dropdown and running processes are left as they are. `/restart`, the automatic restart after a CLI crash, and new or restored sessions then launch with the default; in-place reloads such as a reasoning-effort change, and botmux's own repair restarts, keep what the process already runs. Choices already made stay on the session record and come back when the switch is turned on again: a session whose process does not run its choice reloads at its next idle moment.
+- Shown only for local Claude Code sessions botmux launched itself, on Claude Code 2.1.300 or later; adopted panes, remote backends, headless sessions and older versions get none. It is also hidden when the bot env or the launch environment already sets `CLAUDE_CODE_DISABLE_ADVISOR_TOOL`, which wins over the card. The dropdown needs the same permission as closing the session.
+- Typing `/advisor` in the session is still Claude Code's own command and changes its global default. While the dropdown is on **Follow default**, the card shows the latest `/advisor` result recorded in this session (**🧠 Advisor on: <model>**, or Claude Code's own message); once something is picked in the dropdown, the dropdown is what counts and that line goes away. When the card reads the session record afresh, after a daemon restart for example, it looks for the latest `/advisor` at most 64 MB back from the end.
+- The **🧠 Advisor** button of earlier versions is gone; clicking it on an old card only says the button is out of date and no longer types `/advisor`.
 
 ### Apply effort changes now
 

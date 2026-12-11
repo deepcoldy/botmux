@@ -442,6 +442,40 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(existsSync(traceDir)).toBe(true);
   });
 
+  it('reconciles Antigravity board hooks immediately after a steward PUT', async () => {
+    const originalHome = process.env.HOME;
+    process.env.HOME = dir;
+    try {
+      const hooksPath = join(dir, '.gemini', 'config', 'hooks.json');
+      writeFileSync(configPath, JSON.stringify([{ ...persistedBot(), cliId: 'antigravity' }]));
+      const save = (steward: unknown) => put('/api/bot-steward', JSON.stringify({ steward }));
+      const privateBoard = { enabled: true, taskBoardCard: true };
+      expect((await save(privateBoard)).status).toBe(200);
+      expect(persistedBot().steward).toEqual(privateBoard);
+      expect(existsSync(hooksPath)).toBe(false);
+
+      const on = { ...privateBoard, boardSyncHook: true };
+      const enabled = await save(on);
+      expect(enabled.status).toBe(200);
+      expect(await enabled.json()).toEqual({ ok: true, steward: on });
+      expect(loadBotConfigs()[0]!.steward).toEqual(on);
+      const registered = JSON.parse(readFileSync(hooksPath, 'utf8')).botmux;
+      expect(Object.keys(registered)).toEqual(['PreToolUse', 'PostToolUse', 'Stop']);
+
+      const invalid = await save({ ...privateBoard, boardSyncHook: 'true' });
+      expect(invalid.status).toBe(400);
+      expect(persistedBot().steward).toEqual(on);
+      const off = await save({ ...privateBoard, boardSyncHook: false });
+      expect(off.status).toBe(200);
+      expect(await off.json()).toEqual({ ok: true, steward: privateBoard });
+      expect(persistedBot().steward).toEqual(privateBoard);
+      expect(JSON.parse(readFileSync(hooksPath, 'utf8')).botmux).toEqual({ PreToolUse: registered.PreToolUse });
+    } finally {
+      if (originalHome === undefined) delete process.env.HOME;
+      else process.env.HOME = originalHome;
+    }
+  });
+
   it('persists board card settings and refreshes the existing card after a successful steward PUT', async () => {
     const now = vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
     const sendCard = vi.fn(async (_chatId: string, _cardJson: string) => 'om_task_board');

@@ -68,4 +68,22 @@ describe('inheritSessionLaunchConfiguration', () => {
     inheritSessionLaunchConfiguration({ sandbox: 'oncall' } as Session, target);
     expect(target.protectedResults).toBeUndefined();
   });
+
+  it('carries the per-session Advisor choice into fork/recovery children but not the runtime launch report', () => {
+    const choice = { mode: 'off' as const, setAt: '2026-12-10T00:00:00.000Z', setBy: 'ou_a' };
+    const source = { claudeAdvisor: choice, claudeAdvisorLaunch: 'off' } as unknown as Session;
+    const fork = {} as Session;
+    const recovery = {} as Session;
+    inheritSessionLaunchConfiguration(source, fork);
+    inheritSessionLaunchConfiguration(source, recovery);
+    // Deep copy, not a shared reference.
+    expect(fork.claudeAdvisor).toEqual(choice);
+    expect(recovery.claudeAdvisor).toEqual(choice);
+    expect(fork.claudeAdvisor).not.toBe(source.claudeAdvisor);
+    (fork.claudeAdvisor as { setBy?: string }).setBy = 'mutated';
+    expect(source.claudeAdvisor?.setBy).toBe('ou_a');
+    // The report describes the source process and must be re-reported by the child.
+    expect(fork.claudeAdvisorLaunch).toBeUndefined();
+    expect(recovery.claudeAdvisorLaunch).toBeUndefined();
+  });
 });
