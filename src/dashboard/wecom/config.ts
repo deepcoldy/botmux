@@ -174,6 +174,7 @@ export class WecomDashboardConfig {
       // credential source) is not probed, and a CLI profile directory is read
       // instead of the host's default one. Trying out another selection keeps
       // probing in the sanitized environment, as before.
+      canProbe: context.canProbe || !savedSelection,
       supportsModelDiscovery: () => context.canProbe || !savedSelection,
       adapterFactory: (cliId, pathOverride) => createCliAdapterSync(cliId, pathOverride, { configDir: context.configDir }),
     });

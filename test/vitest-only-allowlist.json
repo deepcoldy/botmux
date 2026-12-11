@@ -1,6 +1,7 @@
 [
   "test/adopt-live-enrich-confirm.test.ts",
   "test/adopt-picker-cache.test.ts",
+  "test/antigravity-background-handoff-adversarial.test.ts",
   "test/antigravity-bridge-rebind.test.ts",
   "test/antigravity-models.test.ts",
   "test/antigravity-submit-baseline-io.test.ts",
@@ -375,6 +376,7 @@
   "test/session-sandbox-hints.test.ts",
   "test/session-store.test.ts",
   "test/session-tag-config-store.test.ts",
+  "test/session-temp-readonly.test.ts",
   "test/setup-pickers.test.ts",
   "test/setup-wecom-handoff.test.ts",
   "test/setup-wecom-source-menu.test.ts",

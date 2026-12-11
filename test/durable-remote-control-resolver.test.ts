@@ -148,6 +148,166 @@ describe('durable remote control resolver (handoff & terminalize_orphan)', () =>
     await store.close();
   });
 
+  it('does not terminalize a newer remote generation after an orphan card await', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-remote-ctrl-stale-card-'));
+    dirs.push(dir);
+    const nowMs = 1_700_000_000_000;
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coord.sqlite'), { now: () => nowMs });
+    const canonical = makeRemoteSession({ streamCardId: 'om_card' });
+    await seedRemoteControlSession(store, canonical, nowMs);
+    const peerFacade = createDurableSessionFacade({ store, ownerId: 'peer-2' });
+    let releaseCard!: () => void;
+    let markCardStarted!: () => void;
+    const cardStarted = new Promise<void>(resolve => { markCardStarted = resolve; });
+    const card = new Promise<string>(resolve => { releaseCard = () => resolve('closed'); });
+    const buildOrphanedCard = vi.fn(() => { markCardStarted(); return card; });
+    const terminalizeOrphanSession = vi.fn(async () => ({ ok: true }));
+    const precheckRemoteOrphan = vi.fn(async () => undefined);
+    const resolver = createDurableRemoteControlResolver({
+      larkAppId: 'cli_app', privateCard: false, store, facade: () => peerFacade,
+      findActiveSession: () => undefined, getPersistedSession: () => undefined,
+      materializeClosedSession: s => s,
+      takeOverActiveSession: vi.fn(), abandonOrphanTakeover: vi.fn(async () => {}),
+      terminalizeOrphanSession, precheckRemoteOrphan, buildOrphanedCard,
+      isResumeReady: () => true, now: () => nowMs,
+    });
+    const event = durableDirectSessionControlEvent({
+      source: 'trusted-host', larkAppId: 'cli_app',
+      operationId: durableRemoteOrphanOperationId({
+        larkAppId: 'cli_app', sessionId: canonical.sessionId, generation: 1,
+        epoch: durableRemoteOrphanScanEpoch(nowMs, canonical.sessionId),
+      }),
+      action: 'terminalize_orphan', sessionId: canonical.sessionId, rootId: 'om_root_1', now: nowMs,
+    });
+    const claim = { event, workerId: 'ctrl', claimEpoch: 1, claimUntil: nowMs + 30_000, attempts: 1 };
+    const control = parseDurableSessionControlClaim(claim);
+    const resolved = await resolver.resolve(control, { claim, signal: new AbortController().signal });
+    expect(buildOrphanedCard).not.toHaveBeenCalled();
+    if (resolved.kind !== 'target') throw new Error(`unexpected resolution: ${resolved.kind}`);
+
+    const executing = resolved.target.execute(new AbortController().signal);
+    await cardStarted;
+    const otherFacade = createDurableSessionFacade({ store, ownerId: 'other-owner' });
+    await admitDurableLarkSession({
+      facade: otherFacade,
+      session: makeRemoteSession({
+        streamCardId: 'om_card',
+        remoteBackendState: { version: 1, provider: 'demo', generation: 2, remoteSessionId: 'rs-2' },
+      }),
+      message: {
+        eventId: 'im.message.receive_v1:cli_app:om_newer', partitionKey: 'lark-message-routing:cli_app:om_root_1',
+        larkAppId: 'cli_app', messageId: 'om_newer', chatId: 'oc_chat', data: {}, attempts: 1,
+      },
+    });
+    releaseCard();
+
+    await expect(executing).resolves.toEqual({ kind: 'not_applied', error: 'orphan target changed before effect' });
+    expect(terminalizeOrphanSession).not.toHaveBeenCalled();
+    expect(precheckRemoteOrphan).not.toHaveBeenCalled();
+    await otherFacade.stop(1_000);
+    await peerFacade.stop(1_000);
+    await store.close();
+  });
+
+  it('aborts orphan control without takeover when the claim dies during card building', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-remote-ctrl-abort-card-'));
+    dirs.push(dir);
+    const nowMs = 1_700_000_000_000;
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coord.sqlite'), { now: () => nowMs });
+    const canonical = makeRemoteSession({ streamCardId: 'om_card' });
+    await seedRemoteControlSession(store, canonical, nowMs);
+    const peerFacade = createDurableSessionFacade({ store, ownerId: 'peer-2' });
+    let releaseCard!: () => void;
+    let markCardStarted!: () => void;
+    const cardStarted = new Promise<void>(resolve => { markCardStarted = resolve; });
+    const card = new Promise<string>(resolve => { releaseCard = () => resolve('closed'); });
+    const buildOrphanedCard = vi.fn(() => { markCardStarted(); return card; });
+    const takeOverActiveSession = vi.fn();
+    const precheckRemoteOrphan = vi.fn(async () => undefined);
+    const resolver = createDurableRemoteControlResolver({
+      larkAppId: 'cli_app', privateCard: false, store, facade: () => peerFacade,
+      findActiveSession: () => undefined, getPersistedSession: () => undefined,
+      materializeClosedSession: s => s, takeOverActiveSession,
+      abandonOrphanTakeover: vi.fn(async () => {}), terminalizeOrphanSession: vi.fn(async () => ({ ok: true })),
+      precheckRemoteOrphan, buildOrphanedCard, isResumeReady: () => true, now: () => nowMs,
+    });
+    const event = durableDirectSessionControlEvent({
+      source: 'trusted-host', larkAppId: 'cli_app',
+      operationId: durableRemoteOrphanOperationId({
+        larkAppId: 'cli_app', sessionId: canonical.sessionId, generation: 1,
+        epoch: durableRemoteOrphanScanEpoch(nowMs, canonical.sessionId),
+      }),
+      action: 'terminalize_orphan', sessionId: canonical.sessionId, rootId: 'om_root_1', now: nowMs,
+    });
+    const claim = { event, workerId: 'ctrl', claimEpoch: 1, claimUntil: nowMs + 30_000, attempts: 1 };
+    const resolved = await resolver.resolve(parseDurableSessionControlClaim(claim), {
+      claim, signal: new AbortController().signal,
+    });
+    if (resolved.kind !== 'target') throw new Error(`unexpected resolution: ${resolved.kind}`);
+    const controller = new AbortController();
+    const executing = resolved.target.execute(controller.signal);
+    await cardStarted;
+    controller.abort(new Error('lease lost'));
+    releaseCard();
+
+    await expect(executing).resolves.toEqual({ kind: 'not_applied', error: 'control claim aborted before effect' });
+    expect(takeOverActiveSession).not.toHaveBeenCalled();
+    expect(precheckRemoteOrphan).not.toHaveBeenCalled();
+    await expect(resolved.target.reconcile(controller.signal)).rejects.toThrow('lease lost');
+    await peerFacade.stop(1_000);
+    await store.close();
+  });
+
+  it('aborts orphan control during the post-card canonical read without takeover', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-remote-ctrl-abort-read-'));
+    dirs.push(dir);
+    const nowMs = 1_700_000_000_000;
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coord.sqlite'), { now: () => nowMs });
+    const canonical = makeRemoteSession({ streamCardId: 'om_card' });
+    await seedRemoteControlSession(store, canonical, nowMs);
+    const peerFacade = createDurableSessionFacade({ store, ownerId: 'peer-2' });
+    const takeOverActiveSession = vi.fn();
+    const precheckRemoteOrphan = vi.fn(async () => undefined);
+    const resolver = createDurableRemoteControlResolver({
+      larkAppId: 'cli_app', privateCard: false, store, facade: () => peerFacade,
+      findActiveSession: () => undefined, getPersistedSession: () => undefined,
+      materializeClosedSession: s => s, takeOverActiveSession,
+      abandonOrphanTakeover: vi.fn(async () => {}), terminalizeOrphanSession: vi.fn(async () => ({ ok: true })),
+      precheckRemoteOrphan, buildOrphanedCard: () => 'closed', isResumeReady: () => true, now: () => nowMs,
+    });
+    const event = durableDirectSessionControlEvent({
+      source: 'trusted-host', larkAppId: 'cli_app',
+      operationId: durableRemoteOrphanOperationId({
+        larkAppId: 'cli_app', sessionId: canonical.sessionId, generation: 1,
+        epoch: durableRemoteOrphanScanEpoch(nowMs, canonical.sessionId),
+      }),
+      action: 'terminalize_orphan', sessionId: canonical.sessionId, rootId: 'om_root_1', now: nowMs,
+    });
+    const claim = { event, workerId: 'ctrl', claimEpoch: 1, claimUntil: nowMs + 30_000, attempts: 1 };
+    const resolved = await resolver.resolve(parseDurableSessionControlClaim(claim), {
+      claim, signal: new AbortController().signal,
+    });
+    if (resolved.kind !== 'target') throw new Error(`unexpected resolution: ${resolved.kind}`);
+    let releaseRead!: (record: Awaited<ReturnType<typeof store.readSession>>) => void;
+    let markReadStarted!: () => void;
+    const readStarted = new Promise<void>(resolve => { markReadStarted = resolve; });
+    const read = new Promise<Awaited<ReturnType<typeof store.readSession>>>(resolve => { releaseRead = resolve; });
+    const readSpy = vi.spyOn(store, 'readSession').mockImplementationOnce(() => { markReadStarted(); return read; });
+    const controller = new AbortController();
+    const executing = resolved.target.execute(controller.signal);
+    await readStarted;
+    controller.abort(new Error('lease lost during canonical read'));
+    const canonicalRecord = await store.readSession(sessionKey('om_root_1', 'cli_app'));
+    readSpy.mockRestore();
+    releaseRead(canonicalRecord);
+
+    await expect(executing).resolves.toEqual({ kind: 'not_applied', error: 'control claim aborted before effect' });
+    expect(takeOverActiveSession).not.toHaveBeenCalled();
+    expect(precheckRemoteOrphan).not.toHaveBeenCalled();
+    await peerFacade.stop(1_000);
+    await store.close();
+  });
+
   it('abandons orphan-reconcile proof owner when the control claim aborts mid-proof', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-remote-ctrl-abort-'));
     dirs.push(dir);

@@ -14124,7 +14124,18 @@ describe('folded-turn reply relay', () => {
   };
   const adopted = { adoptedFrom: { tmuxTarget: 'adopt-folded:0.0', originalCliPid: 23456, cliId: 'claude-code', cwd: REPO } };
   const claudeSession = { session: { ...makeDs().session, cliId: 'claude-code' } } as Partial<DaemonSession>;
-  beforeEach(() => vi.mocked(getBot).mockImplementation(() => defaultBot({ followUpReply: true })));
+  let backgroundDataDir: string;
+  let previousDataDir: string;
+  beforeEach(() => {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ followUpReply: true }));
+    previousDataDir = config.session.dataDir;
+    backgroundDataDir = mkdtempSync(join(REPO, 'background-delivery-'));
+    config.session.dataDir = backgroundDataDir;
+  });
+  afterEach(() => {
+    config.session.dataDir = previousDataDir;
+    rmSync(backgroundDataDir, { recursive: true, force: true });
+  });
   const reply = (turnId: string, answer: string, source: 'text' | 'thinking' = 'text', replyUuid = `${turnId}-a1`) =>
     ({ type: 'absorbed_reply', turnId, answer, replyUuid, source });
   const settle = () => new Promise(resolveTick => setTimeout(resolveTick, 20));

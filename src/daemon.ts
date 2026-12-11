@@ -737,7 +737,7 @@ import { resolveIdleAutoCompactPolicy, type IdleAutoCompactConfig, type Resolved
 import { ensureServerThenReapOrphanTmuxServers, orphanTmuxReaperEnabled, reaperCandidateSocketNames } from './core/orphan-tmux-reaper.js';
 import { runPeriodicOrphanSessionSweep, loadRichProcsLinux, enumerateThreadLockHolders, enumerateOrphanPanes, readProcEnviron } from './core/orphan-session-reaper.js';
 import { listeningServersOnPath, probeTmuxOwner, tmuxSocketPath, procIsBotmuxListener } from './core/tmux-server-guard.js';
-import { buildClosedSessionCard } from './core/closed-session-card.js';
+import { buildClosedSessionCardAsync } from './core/closed-session-card.js';
 import { waitAllWithin, trackProducerQuiet, trackProcessExited } from './core/producer-quiescence.js';
 import {
   allFinalOutputDeliveryCount,
@@ -41577,7 +41577,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
               cfg.larkAppId,
             ),
             isResumeReady: ds => !!ds.worker && !ds.worker.killed && ds.workerReady === true,
-            buildClosedCard: ds => buildClosedSessionCard(ds, localeForBot(cfg.larkAppId)),
+            buildClosedCard: ds => buildClosedSessionCardAsync(ds, localeForBot(cfg.larkAppId)),
             buildActiveCard: ds => buildStreamingCardJson(
               ds,
               ds.session.suspendedColdResume ? 'idle' : undefined,
@@ -41716,7 +41716,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
               Date.now() + ORPHAN_PROOF_FINAL_ACK_WAIT_MS,
             ),
             isResumeReady: ds => !!ds.worker && !ds.worker.killed && ds.workerReady === true,
-            buildOrphanedCard: ds => buildClosedSessionCard(ds, localeForBot(cfg.larkAppId)),
+            buildOrphanedCard: ds => buildClosedSessionCardAsync(ds, localeForBot(cfg.larkAppId)),
             orphanedNoticeText: () => tr('worker.remote_orphan_terminalized', undefined, localeForBot(cfg.larkAppId)),
           });
           primaryRuntime = startDurableLarkPrimaryRuntime({
