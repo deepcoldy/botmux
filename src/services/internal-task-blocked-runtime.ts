@@ -8,6 +8,13 @@ export type InternalTaskBlockCommand={action:'begin';request:InternalTaskBlockRe
 type Handler=(executor:InternalTaskExecutor,command:InternalTaskBlockCommand)=>Promise<InternalTaskBlockStatus>;
 const handlers=new Map<string,Handler>();
 export function setInternalTaskBlockHandler(appId:string,handler:Handler):()=>void{handlers.set(appId,handler);return()=>{if(handlers.get(appId)===handler)handlers.delete(appId);};}
+/** Capacity settlement may be deferred only while a checkpoint is still
+ * resumable (waiting for a decision/readiness or ready to continue). A
+ * needs_recovery checkpoint is parked for uncertain reconciliation and must
+ * not pin the worker slot forever after a host restart. */
+export function internalBlockSettlementDefers(store:InternalTaskBlockedStore,sessionId:string,indexed=false):boolean{
+ return store.activeForSession(sessionId,indexed).some(r=>r.phase==='waiting'||r.phase==='ready');
+}
 export async function handleInternalTaskBlock(executor:InternalTaskExecutor,command:InternalTaskBlockCommand):Promise<InternalTaskBlockStatus>{const handler=handlers.get(executor.appId);if(!handler)throw new Error('internal_block_host_unavailable');return handler(executor,command);}
 /** Used by verified tool-identity routes; failure to register is a hard denial,
  * never permission to request authentication as the child Bot or its owner. */
@@ -67,7 +74,9 @@ export class InternalTaskBlockedRuntime {
     ||(r.executor.turnId!==turnId&&r.continuation?.turnId!==turnId)
     ||r.taskId!==offer.taskId||r.parentTaskId!==offer.parentTaskId
     ||r.attempt!==offer.attempt||r.planRevision!==offer.planRevision))return false;
+  if(rows.some(row=>row.phase==='waiting'&&(row.request.kind!=='confirmation'||!inbox.confirmation(sessionId,row.id))))return false;
   for(const row of rows){
+   if(row.phase==='waiting'&&row.request.kind==='confirmation'&&inbox.confirmation(sessionId,row.id)==='denied'){this.store.transition(row.id,'cancelled');continue;}
    if(row.continuation?.turnId===turnId){
     // A matching successor native terminal proves IPC submission, including
     // a crash after send but before finishContinuation. Never send it again.
@@ -91,6 +100,105 @@ export class InternalTaskBlockedRuntime {
    if(status.status==='ready')await this.options.continueTerminal?.(this.store.read(r.id)!);
    }catch(error){this.options.onError?.(error);}
   }
+ }
+ /** Boot-only convergence of durable active checkpoints after a host restart.
+  * The in-memory terminal marker is gone, so admission must be re-derived from
+  * durable evidence: an exact write-ahead terminal proof plus a live matching
+  * executor and still-valid authority. Approved ready checkpoints without that
+  * evidence, or with an already-claimed continuation whose dispatch outcome is
+  * unknown, are parked in needs_recovery and their session capacity is
+  * reconciled through the exact durable proof / unknown RESULT path. No
+  * business input is replayed. The continuation claim CAS and phase
+  * transitions make this safe to overlap with the live tick. */
+ private restartInFlight?:Promise<{continued:string[];recovered:string[];reconciled:string[];deferred:string[]}>;
+ recoverRestart(){
+  return this.restartInFlight??=this.recoverRestartOnce().finally(()=>{this.restartInFlight=undefined;});
+ }
+ private async recoverRestartOnce():Promise<{continued:string[];recovered:string[];reconciled:string[];deferred:string[]}>{
+  const result={continued:[] as string[],recovered:[] as string[],reconciled:[] as string[],deferred:[] as string[]};
+  for(const record of this.store.listActive((_id,error)=>this.options.onError?.(error))){
+   try{
+    let r=this.store.read(record.id)??record;
+    if(r.phase==='waiting'&&r.request.kind==='confirmation'){
+     // A durable human decision may already be recorded even if the block had
+     // not been check()ed before the crash. It is host-attested, so it must not
+     // keep pinning capacity after restart; denied is terminal like check().
+     const decision=this.options.inbox.confirmation(r.executor.sessionId,r.id);
+     if(decision==='denied'){this.store.transition(r.id,'cancelled');result.recovered.push(r.id);continue;}
+     if(decision==='approved'){this.store.transition(r.id,'ready');r=this.store.read(r.id)??r;}
+    }
+    if(r.phase==='waiting'){result.deferred.push(r.id);continue;}
+    if(r.phase==='needs_recovery'){if(this.reconcileCapacity(r))result.reconciled.push(r.id);continue;}
+    if(r.phase!=='ready')continue;
+    if(r.continuation){
+     // A reserved input could be running even if its predecessor has stopped.
+     // Preserve the reservation for successor authentication and never resend.
+     if(this.reconcileCapacity(r))result.reconciled.push(r.id);
+     result.deferred.push(r.id);continue;
+    }
+    const durableTerminal=this.options.inbox.findDurableTerminalProof(r.executor.sessionId,r.executor.turnId,r.executor.workerGeneration);
+    const siblings=this.store.activeForSession(r.executor.sessionId,this.options.inbox.usesIndexedContinuations(r.executor.sessionId)).filter(other=>other.id!==r.id);
+    const safeToContinue=!siblings.length&&!r.continuation&&!!durableTerminal&&this.live(r.executor,r.request)&&!!this.options.continueTerminal;
+    if(safeToContinue){
+     // The claim CAS inside continueTerminal arbitrates against the live tick
+     // and any concurrent recovery pass; a lost claim never dispatches twice.
+     await this.options.continueTerminal!(this.store.read(r.id)??r);
+     const after=this.store.read(r.id);
+     if(after&&after.phase==='ready'&&!after.continuation){
+      // The continuation admission declined before claiming (e.g. the live
+      // worker became unready). Never retry blindly from the boot-only pass:
+      // park for uncertain reconciliation rather than leaving a wedged ready
+      // checkpoint that the memory-gated tick can no longer reach.
+      this.store.transition(r.id,'needs_recovery');
+      const parked=this.store.read(r.id)??after;
+      if(this.reconcileCapacity(parked))result.reconciled.push(r.id);
+      result.recovered.push(r.id);
+     }else result.continued.push(r.id);
+     continue;
+    }
+    this.store.transition(r.id,'needs_recovery');
+    const parked=this.store.read(r.id)??r;
+    if(this.reconcileCapacity(parked))result.reconciled.push(r.id);
+    result.recovered.push(r.id);
+   }catch(error){this.options.onError?.(error);}
+  }
+  return result;
+ }
+ /** Complete capacity accounting for a checkpoint that can no longer be safely
+  * auto-resumed. An exact durable terminal/close proof releases the slot through
+  * the existing proof-verified path (one STOPPED, never synthesized). Without a
+  * precise proof the uncertain RESULT is recorded and the bound slot is left
+  * for exact native-close/terminal reconciliation; it is never force-released. */
+ private reconcileCapacity(r:InternalTaskBlockRecord):boolean{
+  const sessionId=r.executor.sessionId;
+  const slot=this.options.inbox.slotExecution(sessionId);
+  if(!slot||slot.workerGeneration===null||slot.turnId===null)return false;
+  if(slot.workerGeneration!==r.executor.workerGeneration||(slot.turnId!==r.executor.turnId&&slot.turnId!==r.continuation?.turnId))return false;
+  const indexed=this.options.inbox.usesIndexedContinuations(sessionId);
+  if(this.store.activeForSession(sessionId,indexed).some(other=>other.id!==r.id&&(other.phase==='waiting'||other.phase==='ready')))return false;
+  const bound={...r.executor,turnId:slot.turnId};
+  const outgoing=this.store.hasOutgoingContinuation(bound,indexed);
+  const terminalProof=this.options.inbox.findDurableTerminalProof(sessionId,slot.turnId,slot.workerGeneration);
+  const closed=this.options.inbox.hasNativeClose(sessionId,slot.workerGeneration,slot.turnId);
+  // A running successor with no stop evidence has no known failure.
+  if(slot.turnId===r.continuation?.turnId&&!terminalProof&&!closed)return false;
+  if(!this.options.inbox.hasReport(sessionId,'RESULT')
+    &&!this.options.inbox.hasReport(sessionId,'RESULT',':recovery')
+    &&!this.options.inbox.hasReport(sessionId,'RESULT',':output-exception')){
+   this.options.inbox.queueUnknownExecution(sessionId);
+  }
+  if(outgoing)return false;
+  if(r.continuation?.turnId===slot.turnId&&terminalProof&&r.phase==='ready'){
+   this.store.finishContinuation(r.id,'submitted');
+   if(this.store.read(r.id)?.phase!=='consumed')return false;
+  }
+  if(terminalProof){
+   return this.options.inbox.releaseSlot(sessionId,{reason:'native_terminal',workerGeneration:terminalProof.workerGeneration,turnId:terminalProof.turnId});
+  }
+  if(closed){
+   return this.options.inbox.releaseSlot(sessionId,{reason:'native_close',workerGeneration:slot.workerGeneration,turnId:slot.turnId});
+  }
+  return false;
  }
  private async check(record:InternalTaskBlockRecord,executor:InternalTaskExecutor,consume=true):Promise<InternalTaskBlockStatus>{
   if(canonicalJson(record.executor)!==canonicalJson(executor))throw new Error('internal_block_executor_changed');
