@@ -214,7 +214,18 @@ describe('findLiveProcessReferences', () => {
     children.push(child);
     await new Promise<void>((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
 
-    const found = await findLiveProcessReferences([scratch, other]);
+    // The `spawn` event can fire before the child's /proc evidence is readable,
+    // and under heavy bun-shard parallelism the probe may fail closed to null on
+    // a transient same-user read denial (#5044). Wait for a definitive hit
+    // instead of asserting on the first scan; the two behavioral assertions
+    // below are unchanged.
+    const deadline = Date.now() + 15_000;
+    let found: Set<string> | null = null;
+    while (Date.now() < deadline) {
+      found = await findLiveProcessReferences([scratch, other]);
+      if (found?.has(scratch)) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
 
     expect(found?.has(scratch)).toBe(true);
     expect(found?.has(other)).toBe(false);
