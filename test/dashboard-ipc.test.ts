@@ -6777,6 +6777,7 @@ describe('POST /api/sessions/:sessionId/durable-send', () => {
 
   it('fails closed when the durable handler is unavailable', async () => {
     const active = {
+      larkAppId: 'cli_test',
       session: { sessionId: 'session-durable-send', status: 'active' },
     } as any;
     const findSpy = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(active);

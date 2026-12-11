@@ -13,9 +13,10 @@ export function assertInternalWorkerImAllowed(dataDir:string, appId:string, sess
 export function recordInternalWorkerOutputException(dataDir:string, appId:string, session:InternalOutputSession,
  turnId:string, code:string, detail?:string):void {
  if(!internalWorkerOwnsSession(dataDir,appId,session))return;
- if(new InternalTaskBlockedStore(dataDir,appId).activeForSession(session.sessionId).some(r=>r.executor.turnId===turnId&&(r.phase==='waiting'||r.phase==='ready')))return;
- const inbox=new InternalTaskWorkerInbox(dataDir,appId),offer=inbox.sessionOffer(session.sessionId);
- if(!offer || (offer.eventId!==turnId&&!new InternalTaskBlockedStore(dataDir,appId).continuationFor(session.sessionId,turnId)))throw new Error('internal_output_offer_unverified');
+ const inbox=new InternalTaskWorkerInbox(dataDir,appId),blocked=new InternalTaskBlockedStore(dataDir,appId);
+ if(blocked.activeForSession(session.sessionId,inbox.usesIndexedContinuations(session.sessionId)).some(r=>r.executor.turnId===turnId&&(r.phase==='waiting'||r.phase==='ready')))return;
+ const offer=inbox.sessionOffer(session.sessionId);
+ if(!offer || (offer.eventId!==turnId&&!blocked.continuationFor(session.sessionId,turnId)))throw new Error('internal_output_offer_unverified');
  if(inbox.hasReport(session.sessionId,'RESULT'))return;
  inbox.queueOutputException(session.sessionId,code,detail);
 }

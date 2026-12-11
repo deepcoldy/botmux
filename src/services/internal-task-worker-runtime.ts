@@ -40,7 +40,7 @@ export function reconcileInternalWorkerExecutions(controls: InternalTaskWorkerIn
     controls.queueReport(accepted.sessionId,'ACK',{});
     if (controls.hasReport(accepted.sessionId,'RESULT') || controls.hasReport(accepted.sessionId,'RESULT',':recovery')) continue;
     const state = inspect(accepted.sessionId,accepted.offer.eventId);
-    if (state.live && blocked?.activeForSession(accepted.sessionId).some(r=>r.phase==='waiting'||r.phase==='ready')) { controls.queueHeartbeat(accepted.sessionId,now); continue; }
+    if (state.live && blocked?.activeForSession(accepted.sessionId,controls.usesIndexedContinuations(accepted.sessionId)).some(r=>r.phase==='waiting'||r.phase==='ready')) { controls.queueHeartbeat(accepted.sessionId,now); continue; }
     if (state.terminal || (!state.live && !state.preparing)) controls.queueUnknownExecution(accepted.sessionId);
     else if (controls.hasReport(accepted.sessionId,'STARTED')) controls.queueHeartbeat(accepted.sessionId,now);
     }catch(error){onError?.(error);}

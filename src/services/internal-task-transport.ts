@@ -59,6 +59,7 @@ class TransportDatabase {
         CREATE TABLE IF NOT EXISTS worker_slot_stop_pending (session_id TEXT PRIMARY KEY,control_id TEXT NOT NULL,proof TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS worker_stopped (control_id TEXT PRIMARY KEY,proof TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS worker_quarantine (kind TEXT NOT NULL,id TEXT NOT NULL,reason TEXT NOT NULL,PRIMARY KEY(kind,id));
+        CREATE TABLE IF NOT EXISTS worker_indexed_admissions (control_id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS worker_active (session_id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS worker_cancel_pending (session_id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS worker_cancel_reconcile (session_id TEXT PRIMARY KEY,next_at INTEGER NOT NULL,attempts INTEGER NOT NULL,reason TEXT NOT NULL);
@@ -328,6 +329,8 @@ export class InternalTaskWorkerInbox {
           db.prepare('DELETE FROM worker_active WHERE session_id IN (SELECT session_id FROM controls WHERE id=?)').run(id);
         }
         else if (!existing.envelope) db.prepare('UPDATE controls SET envelope=? WHERE id=?').run(JSON.stringify(envelope), id);
+        // Atomic with first OFFER. A duplicate or a legacy row must never be upgraded by replay.
+        if(envelope.kind==='OFFER'&&!existing?.envelope)db.prepare('INSERT OR IGNORE INTO worker_indexed_admissions(control_id) VALUES(?)').run(id);
         if(envelope.kind==='CANCEL'){
           const control=db.prepare('SELECT session_id FROM controls WHERE id=?').get(id) as {session_id:string|null};
           if(control.session_id===null){
@@ -403,6 +406,9 @@ export class InternalTaskWorkerInbox {
     return this.store.transaction(db=>{const changed=Number(db.prepare("UPDATE controls SET status='started',session_id=?,token=NULL,lease_until=0 WHERE id=? AND token=? AND status='starting'").run(sessionId,claim.id,claim.token).changes)===1;if(changed)db.prepare('INSERT OR IGNORE INTO worker_active(session_id) VALUES(?)').run(sessionId);return changed;});
   }
   /** Host recovery/report lookup, never a worker-supplied dispatch-root guess. */
+  usesIndexedContinuations(sessionId:string):boolean {
+    return this.store.use(db=>!!db.prepare('SELECT 1 FROM controls JOIN worker_indexed_admissions ON control_id=controls.id WHERE controls.session_id=?').get(sessionId));
+  }
   sessionOffer(sessionId: string): InternalTaskEnvelope | undefined {
     return this.store.use(db => {
       const row = db.prepare('SELECT envelope FROM controls WHERE session_id=?').get(sessionId) as { envelope: string | null } | undefined;
@@ -706,8 +712,9 @@ export class InternalTaskWorkerInbox {
 /** Host launch classification reads durable inbox state without creating a new
  * store for ordinary apps. Corruption is an error, never proof of ordinary work. */
 export function hasInternalTaskWorkerSession(dataDir: string, appId: string, sessionId: string): boolean {
-  if (!validId(appId) || !validId(sessionId)) throw new Error('invalid_internal_execution_lookup');
+  if (!validId(appId)) throw new Error('invalid_internal_execution_lookup');
   if (!existsSync(join(dataDir, 'internal-task-transport-v1', `${hash(appId)}.sqlite`))) return false;
+  if (!validId(sessionId)) throw new Error('invalid_internal_execution_lookup');
   return new InternalTaskWorkerInbox(dataDir, appId).sessionOffer(sessionId) !== undefined;
 }
 

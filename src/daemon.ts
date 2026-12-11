@@ -41690,7 +41690,19 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         if(ds&&(ds.workerGeneration!==generation||(ds.currentTurnId&&ds.currentTurnId!==turnId)))return false;
         if(turnId!==offer.eventId&&!internalBlocks.store.continuationFor(sessionId,turnId))return false;
         const final=controls.hasReport(sessionId,'RESULT')||controls.hasReport(sessionId,'RESULT',':recovery')||controls.hasReport(sessionId,'RESULT',':output-exception');
-        if(!final&&!controls.isCancelled(sessionId)&&internalBlocks.store.activeForSession(sessionId).length)return false;
+        const executor={appId:cfg.larkAppId,sessionId,turnId,workerGeneration:generation};
+        if(internalBlocks.store.hasOutgoingContinuation(executor,controls.usesIndexedContinuations(sessionId))){
+          if(!ds&&sessionsRestored&&!final)controls.queueUnknownExecution(sessionId);
+          return false;
+        }
+        if(!controls.isCancelled(sessionId)&&internalBlocks.store.activeForSession(sessionId,controls.usesIndexedContinuations(sessionId)).length){
+          if(!ds){
+            return internalBlocks.reconcileOrphanedTerminal(
+              {appId:cfg.larkAppId,sessionId,turnId,workerGeneration:generation},
+              {restored:sessionsRestored,attached:false});
+          }
+          if(!final)return false;
+        }
         if(!final)controls.queueUnknownExecution(sessionId);
         return true;
       };
@@ -41776,7 +41788,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           reconcileInternalWorkerExecutions(controls,(sessionId,turnId)=>{
             const ds = [...activeSessions.values()].find(v=>v.larkAppId === cfg.larkAppId && v.session.sessionId === sessionId);
             return {live:!!ds?.worker && !ds.worker.killed && ds.worker.connected !== false,
-              terminal:ds?.lastTurnTerminalTurnId === (ds?.currentTurnId ?? turnId), preparing:ds?.initialStartPending === true};
+              terminal:ds?.lastTurnTerminalTurnId === (ds?.currentTurnId ?? turnId), preparing:ds?.initialStartPending === true || (!ds&&!sessionsRestored)};
           },Date.now(),internalBlocks.store,()=>logger.warn('[internal-task] worker execution record recovery deferred'));
           try {
             const presenceRoot=await transport.ensureTopic('presence',cfg.larkAppId,1,1);

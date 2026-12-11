@@ -37904,8 +37904,10 @@ function setupWorkerHandlers(
         }
         // Host-owned durable park evidence, never a worker-supplied JSON flag.
         // A stale generation cannot hide another executor's missing delivery.
+        // The initial ordinary attempt can be encoded as zero. Internal
+        // park identity omits it; both refer to the same original turn.
         const internalWait = new InternalParentWaitStore(config.session.dataDir).read({
-          larkAppId: ds.larkAppId, sessionId: msg.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt,
+          larkAppId: ds.larkAppId, sessionId: msg.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt === 0 ? undefined : msg.dispatchAttempt,
         });
         const internalDelegatedWait = !!internalWait && !['aborted', 'delivered'].includes(internalWait.phase)
           && internalWait.execution.workerGeneration === workerGeneration;

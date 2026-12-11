@@ -45,6 +45,42 @@ export class InternalTaskBlockedRuntime {
   }
   const r=this.store.read(command.id);if(!r)throw new Error('internal_block_not_found');return this.check(r,executor);
  }
+ /** Called only by the native terminal policy after checking the durable
+  * stop journal. A cold daemon cannot reconstruct a proven native tool call
+  * from a user's approval. Report the uncertain outcome once, never replay
+  * the OFFER or treat the approval as evidence that a write succeeded. */
+ reconcileOrphanedTerminal(executor:InternalTaskExecutor, host:{restored:boolean;attached:boolean}):boolean {
+  if(!host.restored||host.attached||executor.appId!==this.options.appId)return false;
+  const {sessionId,turnId,workerGeneration}=executor;
+  const inbox=this.options.inbox,slot=inbox.slotExecution(sessionId),offer=inbox.sessionOffer(sessionId);
+  if(!offer||offer.targetAppId!==executor.appId||slot?.turnId!==turnId||slot.workerGeneration!==workerGeneration
+    ||inbox.isCancelled(sessionId))return false;
+  if(this.store.hasOutgoingContinuation(executor,inbox.usesIndexedContinuations(sessionId))){
+   // A reserved send may be in flight. Report uncertainty, keep physical
+   // occupancy, and never dispatch the instruction again.
+   if(!inbox.hasReport(sessionId,'RESULT')&&!inbox.hasReport(sessionId,'RESULT',':output-exception')
+      &&!inbox.hasReport(sessionId,'RESULT',':recovery'))inbox.queueUnknownExecution(sessionId);
+   return false;
+  }
+  const rows=this.store.activeForSession(sessionId,inbox.usesIndexedContinuations(sessionId));
+  if(!rows.length||rows.some(r=>r.executor.appId!==executor.appId||r.executor.workerGeneration!==workerGeneration
+    ||(r.executor.turnId!==turnId&&r.continuation?.turnId!==turnId)
+    ||r.taskId!==offer.taskId||r.parentTaskId!==offer.parentTaskId
+    ||r.attempt!==offer.attempt||r.planRevision!==offer.planRevision))return false;
+  for(const row of rows){
+   if(row.continuation?.turnId===turnId){
+    // A matching successor native terminal proves IPC submission, including
+    // a crash after send but before finishContinuation. Never send it again.
+    this.store.finishContinuation(row.id,'submitted');
+    if(this.store.read(row.id)?.phase!=='consumed')return false;
+    continue;
+   }
+   if(this.store.transition(row.id,'needs_recovery').phase!=='needs_recovery')return false;
+  }
+  if(!inbox.hasReport(sessionId,'RESULT')&&!inbox.hasReport(sessionId,'RESULT',':output-exception')
+    &&!inbox.hasReport(sessionId,'RESULT',':recovery'))inbox.queueUnknownExecution(sessionId);
+  return true;
+ }
  /** Background provider checks never invoke a model while pending. A finished
   * native turn resumes once, in its existing context, only after readiness. */
  async tick():Promise<void>{
