@@ -3,14 +3,18 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { FleetSupervisor, pidAlive } from '../src/core/fleet-supervisor.js';
+import { FleetSupervisor, pidAlive, type FleetBotSpec } from '../src/core/fleet-supervisor.js';
 import { waitFleetOnline } from '../src/core/fleet-runtime.js';
 import { freshProc, type FleetState } from '../src/core/fleet-supervisor-policy.js';
 import { readFleetState, writeFleetState } from '../src/core/fleet-state-store.js';
 import { readFleetDurableProcessIdentity } from '../src/utils/process-identity.js';
+import { fleetProcessIdentityRuntime } from '../src/core/fleet-process-identity.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
 
-const fault = vi.hoisted(() => ({ path: '', pid: 0, otherPid: 0, transition: '', failed: false }));
+const fault = vi.hoisted(() => ({
+  path: '', pid: 0, otherPid: 0, transition: '', failed: false,
+  calls: 0, failOnCall: 0, capture: false, captured: [] as string[],
+}));
 // Inject one write failure at the real store's atomic-write boundary. The rest
 // of locking, persistence, process identity and supervision remains real.
 vi.mock('../src/utils/atomic-write.js', async importOriginal => {
@@ -19,6 +23,14 @@ vi.mock('../src/utils/atomic-write.js', async importOriginal => {
     ...actual,
     atomicWriteFileSync: (...args: Parameters<typeof actual.atomicWriteFileSync>) => {
       if (args[0] === fault.path && !fault.failed) {
+        fault.calls += 1;
+        if (fault.capture) fault.captured.push(String(args[1]));
+        if (fault.transition === 'stop-last' && fault.failOnCall > 0 && fault.calls >= fault.failOnCall) {
+          fault.failed = true;
+          throw Object.assign(new Error('injected final stop write failure'), { code: 'ENOSPC' });
+        }
+        // Capture-only mode: record payloads but never inject a fault.
+        if (fault.transition === 'p3-capture') return actual.atomicWriteFileSync(...args);
         const state = JSON.parse(String(args[1])) as FleetState;
         const launched = state.procs.find(p => p.name === 'fixture-member' && p.status === 'online' && p.pid > 1);
         if (launched && fault.transition.startsWith('spawn-')) {
@@ -36,7 +48,10 @@ vi.mock('../src/utils/atomic-write.js', async importOriginal => {
           ? state.procs.length === 0
           : state.procs.some(p => fault.transition === 'admission'
             ? p.pid === fault.pid && p.status === 'launching'
-            : p.name === 'botmux-old' && p.pid === 0 && p.status === 'stopped')) {
+            // The completion write clears the old pid. A configured member is
+            // kept 'launching' (respawn pending) after #4865; accept both so the
+            // fault still binds to this pid-0 completion write.
+            : p.name === 'botmux-old' && p.pid === 0 && (p.status === 'stopped' || p.status === 'launching'))) {
           fault.failed = true;
           throw Object.assign(new Error('injected ENOSPC'), { code: 'ENOSPC' });
         }
@@ -128,6 +143,164 @@ describe('fleet orphan retirement with a failed durable write', () => {
       }
       if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(2000);
       vi.useRealTimers();
+      await sup.stopAll();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps an explicit stop terminal as stopped when the final re-assert write fails (#4996 R2)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-stop-final-write-'));
+    const statePath = join(root, 'fleet.json');
+    const distDir = join(root, 'dist'); mkdirSync(distDir);
+    const script = join(distDir, 'hold.js');
+    writeFileSync(script, 'setInterval(() => {}, 1000);\n');
+    const orphan = spawnTsScript(script, [], { stdio: 'ignore' });
+    const name = 'botmux-stop-final';
+    const spec: FleetBotSpec = {
+      name, appId: '', botIndex: -1,
+      external: { command: process.execPath, args: [script] },
+    };
+    const sup = new FleetSupervisor({ statePath, distDir, cwd: root, daemonEnv: {}, log: () => {} });
+    try {
+      const deadline = Date.now() + 3000;
+      while (!pidAlive(orphan.pid!) && Date.now() < deadline) await new Promise(r => setTimeout(r, 20));
+      expect(pidAlive(orphan.pid!)).toBe(true);
+      writeFleetState(statePath, {
+        supervisorPid: 999_999, supervisorStartedAt: 'prior',
+        procs: [freshProc(name, '', orphan.pid!, 'T')],
+      });
+      // Register the spec without running start() so the live pid is an untracked
+      // orphan that stopOneBot retires directly.
+      (sup as unknown as { knownSpecs: Map<string, FleetBotSpec> }).knownSpecs.set(name, spec);
+
+      // The explicit-stop path writes state three times: retire first (launching,
+      // pid kept), retire completion (terminal), stopOneBot re-assert (stopped).
+      // Fail the LAST write: retire's completion must already be 'stopped'.
+      Object.assign(fault, { path: statePath, transition: 'stop-last', failed: false, calls: 0, failOnCall: 3 });
+      await expect(sup.stopOneBot(name)).rejects.toThrow('injected final stop write failure');
+
+      const row = readFleetState(statePath)!.procs.find(p => p.name === name);
+      expect(row?.status).toBe('stopped');
+      expect(row?.pid ?? 0).toBe(0);
+      const gone = await new Promise<boolean>((resolve) => {
+        const t0 = Date.now();
+        const tick = () => (pidAlive(orphan.pid!) ? (Date.now() - t0 < 5000 ? setTimeout(tick, 30) : resolve(false)) : resolve(true));
+        tick();
+      });
+      expect(gone).toBe(true);
+    } finally {
+      fault.path = '';
+      if (orphan.pid && pidAlive(orphan.pid)) { try { process.kill(orphan.pid, 'SIGKILL'); } catch { /* gone */ } }
+      orphan.kill('SIGKILL');
+      await sup.stopAll();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('shares a later explicit-stop intent with an in-flight start retirement so completion is stopped even if the final write fails (#4996 R3)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-dedup-intent-'));
+    const statePath = join(root, 'fleet.json');
+    const distDir = join(root, 'dist'); mkdirSync(distDir);
+    // SIGTERM-trapped orphan: the start-path retirement stays in its poll loop
+    // until the test SIGKILLs it after stopOneBot has joined the shared promise.
+    const script = join(distDir, 'trap.js');
+    writeFileSync(script, "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);\n");
+    const name = 'botmux-dedup-intent';
+    const spec: FleetBotSpec = {
+      name, appId: '', botIndex: -1,
+      external: { command: process.execPath, args: [script], killTimeoutMs: 60_000 },
+    };
+    const orphan = spawnTsScript(script, [], { stdio: 'ignore' });
+    const orphanPid = orphan.pid!;
+    const sup = new FleetSupervisor({
+      statePath, distDir, cwd: root, daemonEnv: {}, log: () => {}, killTimeoutMs: 60_000,
+    });
+    try {
+      const aliveDeadline = Date.now() + 3000;
+      while (Date.now() < aliveDeadline) {
+        try { process.kill(orphanPid, 0); break; } catch { await new Promise(r => setTimeout(r, 20)); }
+      }
+      writeFleetState(statePath, {
+        supervisorPid: 0, supervisorStartedAt: 'prior',
+        procs: [freshProc(name, '', orphanPid, 'T')],
+      });
+      // Writes after this arming point: claim(1), retire first(2), reconcile(3),
+      // retire completion(4), stopOneBot re-assert(5). Fail the last one.
+      Object.assign(fault, {
+        path: statePath, transition: 'stop-last', failed: false, calls: 0, failOnCall: 5,
+        capture: false, captured: [],
+      });
+      sup.start([spec]);
+      // Joins the in-flight start-intent retirement and records explicit intent.
+      const stopP = sup.stopOneBot(name);
+      await Promise.resolve();
+      try { process.kill(orphanPid, 'SIGKILL'); } catch { /* already gone */ }
+      await expect(stopP).rejects.toThrow('injected final stop write failure');
+
+      // The shared retirement's completion write must already be 'stopped'
+      // thanks to the joined explicit-stop intent, so the failed re-assert does
+      // not leave a false 'launching' with no pending timer.
+      const row = readFleetState(statePath)!.procs.find(p => p.name === name);
+      expect(row?.status).toBe('stopped');
+      expect(row?.pid ?? 0).toBe(0);
+    } finally {
+      fault.path = '';
+      if (orphan.pid && pidAlive(orphan.pid)) { try { process.kill(orphan.pid, 'SIGKILL'); } catch { /* gone */ } }
+      orphan.kill('SIGKILL');
+      await sup.stopAll();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 20000);
+
+  it('pins the reconcile dead-PID call site to launching for a configured row (#4996 P3)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-reconcile-write-'));
+    const statePath = join(root, 'fleet.json');
+    const distDir = join(root, 'dist'); mkdirSync(distDir);
+    const script = join(distDir, 'hold.js');
+    writeFileSync(script, 'setInterval(() => {}, 1000);\n');
+    const name = 'botmux-p3-reconcile';
+    const targetPid = 999_997; // nonexistent, but the runtime lies on the first probe
+    const spec: FleetBotSpec = {
+      name, appId: 'cli_p3', botIndex: 0,
+      external: { command: process.execPath, args: [script] },
+    };
+    writeFleetState(statePath, {
+      supervisorPid: 0, supervisorStartedAt: 'prior',
+      procs: [freshProc(name, 'cli_p3', targetPid, 'T')],
+    });
+    let targetCalls = 0;
+    const runtime = {
+      ...fleetProcessIdentityRuntime,
+      pidExists: (pid: number) => {
+        if (pid === targetPid) {
+          targetCalls += 1;
+          // Retire's inspection probes first: report present-but-unverifiable so
+          // it aborts before its terminal write. The reconcile liveness probe is
+          // the second call and sees the pid gone, exercising line 431 itself.
+          return targetCalls === 1;
+        }
+        return fleetProcessIdentityRuntime.pidExists(pid);
+      },
+    };
+    const sup = new FleetSupervisor({
+      statePath, distDir, cwd: root, daemonEnv: {}, log: () => {}, processIdentityRuntime: runtime,
+    });
+    Object.assign(fault, {
+      path: statePath, transition: 'p3-capture', failed: false, calls: 0, failOnCall: 0,
+      capture: true, captured: [] as string[],
+    });
+    try {
+      sup.start([spec]);
+      const reconcileWrite = fault.captured
+        .map((raw) => JSON.parse(raw) as FleetState)
+        .map((s) => s.procs.find((p) => p.name === name))
+        .find((p) => p && p.pid === 0);
+      expect(reconcileWrite).toBeDefined();
+      expect(reconcileWrite?.status).toBe('launching');
+    } finally {
+      fault.path = '';
+      fault.capture = false;
+      fault.captured = [];
       await sup.stopAll();
       rmSync(root, { recursive: true, force: true });
     }
