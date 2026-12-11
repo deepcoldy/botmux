@@ -107,23 +107,32 @@ export class InternalTaskInboxStore {
   settle(claim:InternalInboxClaim,status:'processed'|'quarantined'|'deferred'|'retryable'|'suspended',nextAt:number,reason?:string):void {
     if(claim.conflictOriginalKey && status==='processed'){status='quarantined';reason='conflict_reconciled';}
     this.use(db=>{
-      // Epoch fence: a readiness epoch advanced while this claim was in flight
-      // (e.g. the route was bound after claimDue but before settle). Recording
-      // the newer epoch means a following same-epoch ready()/restart sweep will
-      // not revive a suspended row. Requeue it with a fresh budget instead of
-      // stranding it; the mutation path is idempotent via inbound/fact markers.
-      if(status==='suspended' && typeof claim.epoch==='number'){
-        const epochRow=db.prepare('SELECT epoch FROM internal_inbox_ready WHERE parent_id=?').get(claim.envelope.parentTaskId) as {epoch:number}|undefined;
-        const currentEpoch=epochRow?.epoch ?? 0;
-        if(currentEpoch>claim.epoch){
-          const requeue=db.prepare("UPDATE internal_inbox SET status='pending',attempts=0,reconcile_attempts=0,reconcile_only=0,next_at=0,reason=NULL,claim_token=NULL WHERE event_key=? AND fingerprint=? AND status='processing' AND claim_token=?")
-            .run(claim.eventKey,claim.fingerprint,claim.token);
-          if(Number(requeue.changes)===1)return;
+      // Serialize the epoch check and the terminal write against concurrent
+      // ready()/claimDue() connections. BEGIN IMMEDIATE takes the write lock so
+      // an epoch advance cannot commit in the gap between the fence read and
+      // the suspended UPDATE; whichever commits first makes the other revive or
+      // requeue correctly.
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        // Epoch fence: a readiness epoch advanced while this claim was in flight
+        // (e.g. the route was bound after claimDue but before settle). Recording
+        // the newer epoch means a following same-epoch ready()/restart sweep will
+        // not revive a suspended row. Requeue it with a fresh budget instead of
+        // stranding it; the mutation path is idempotent via inbound/fact markers.
+        if(status==='suspended' && typeof claim.epoch==='number'){
+          const epochRow=db.prepare('SELECT epoch FROM internal_inbox_ready WHERE parent_id=?').get(claim.envelope.parentTaskId) as {epoch:number}|undefined;
+          const currentEpoch=epochRow?.epoch ?? 0;
+          if(currentEpoch>claim.epoch){
+            const requeue=db.prepare("UPDATE internal_inbox SET status='pending',attempts=0,reconcile_attempts=0,reconcile_only=0,next_at=0,reason=NULL,claim_token=NULL WHERE event_key=? AND fingerprint=? AND status='processing' AND claim_token=?")
+              .run(claim.eventKey,claim.fingerprint,claim.token);
+            if(Number(requeue.changes)===1){db.exec('COMMIT');return;}
+          }
         }
-      }
-      const result=db.prepare("UPDATE internal_inbox SET status=?,next_at=?,reason=?,reconcile_attempts=CASE WHEN ? THEN ? ELSE reconcile_attempts END,claim_token=NULL,payload=CASE WHEN ?='processed' THEN NULL ELSE payload END WHERE event_key=? AND fingerprint=? AND status='processing' AND claim_token=?")
-        .run(status,nextAt,reason?.slice(0,256)??null,claim.reconcileOnly && (reason==='reconciliation_retry'||reason==='reconciliation_limit')?1:0,claim.reconcileAttempts??0,status,claim.eventKey,claim.fingerprint,claim.token);
-      if(Number(result.changes)!==1)throw new Error('internal inbox claim lost');
+        const result=db.prepare("UPDATE internal_inbox SET status=?,next_at=?,reason=?,reconcile_attempts=CASE WHEN ? THEN ? ELSE reconcile_attempts END,claim_token=NULL,payload=CASE WHEN ?='processed' THEN NULL ELSE payload END WHERE event_key=? AND fingerprint=? AND status='processing' AND claim_token=?")
+          .run(status,nextAt,reason?.slice(0,256)??null,claim.reconcileOnly && (reason==='reconciliation_retry'||reason==='reconciliation_limit')?1:0,claim.reconcileAttempts??0,status,claim.eventKey,claim.fingerprint,claim.token);
+        if(Number(result.changes)!==1)throw new Error('internal inbox claim lost');
+        db.exec('COMMIT');
+      } catch(error) { db.exec('ROLLBACK'); throw error; }
     });
   }
   nextDueAt():number|undefined {

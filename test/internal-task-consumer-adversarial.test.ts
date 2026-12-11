@@ -206,4 +206,23 @@ describe('independent consumer crash and cancellation attacks', () => {
     expect(new InternalTaskInboxStore(dir, 'main').receipt(report())?.status).toBe('processed');
     expect(new InternalTaskRuntimeStore(dir, 'main').executionFacts('parent')[0].facts).toHaveLength(1);
   });
+  it('reschedules the ready-epoch sweep with backoff when it fails and no row is currently due', async () => {
+    const { dir, inbox, runtime } = fixture();
+    inbox.accept(report(), 'a'.repeat(64));
+    // Park the row as suspended (all recoverable work paused; nextDueAt empty).
+    const parked = inbox.claimDue(Date.now(), 1, 1)[0]!;
+    inbox.settle(parked, 'suspended', 0, 'attempt_limit');
+    expect(inbox.receipt(report())?.status).toBe('suspended');
+    // The missing route is now bound, so the next epoch sweep could revive it.
+    route(runtime);
+    const inbox2 = new InternalTaskInboxStore(dir, 'main');
+    const readySpy = vi.spyOn(inbox2, 'ready').mockImplementationOnce(() => { throw new Error('one-shot ready write failure'); });
+    const onError = vi.fn();
+    const consumer = run({ getResources: () => ({ inbox: inbox2, runtime: new InternalTaskRuntimeStore(dir, 'main') }), onError, baseDelayMs: 10, maxDelayMs: 20 });
+    await vi.advanceTimersByTimeAsync(500);
+    consumer.stop();
+    expect(onError).toHaveBeenCalled();
+    expect(readySpy.mock.calls.length).toBeGreaterThan(1);
+    expect(new InternalTaskInboxStore(dir, 'main').receipt(report())?.status).toBe('processed');
+  });
 });

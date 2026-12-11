@@ -24,6 +24,7 @@ export class InternalTaskConsumer {
   private recoveryAt=0;
   private readonly readyParents=new Map<string,number>();
   private syncReadyEpochs=true;
+  private sweepFailures=0;
   constructor(private readonly options:InternalTaskConsumerOptions){}
   private now():number{return (this.options.now??Date.now)();}
   private delay(attempt:number):number{return Math.min(this.options.maxDelayMs??60_000,(this.options.baseDelayMs??1000)*2**Math.min(Math.max(attempt-1,0),16));}
@@ -51,11 +52,12 @@ export class InternalTaskConsumer {
           // One corrupt/unreadable parent must not abort the sweep before
           // other parents' epochs or the due-claim loop run.
           try { inbox.ready(entry.parentTaskId,entry.epoch,this.now()); }
-          catch(error){ readySweepFailed=true; this.options.onError?.(error); }
+          catch(error){ readySweepFailed=true; this.sweepFailures++; this.options.onError?.(error); }
         }
         // Retry the sweep on the next tick if a parent's epoch could not be
         // persisted; a fatal inbox error will also be caught by the outer handler.
         this.syncReadyEpochs=readySweepFailed;
+        if(!readySweepFailed)this.sweepFailures=0;
       }
       for(const [parent,epoch] of this.readyParents){inbox.ready(parent,epoch,this.now());this.readyParents.delete(parent);}
       const maximum=this.options.maxAttempts??8;
@@ -83,7 +85,17 @@ export class InternalTaskConsumer {
         else inbox.settle(claim,claim.attempts>=maximum?'suspended':outcome,this.now()+this.delay(claim.attempts),claim.attempts>=maximum?'attempt_limit':outcome);
       }
       this.failures=0;this.recoveryAt=0;
-      const next=inbox.nextDueAt();if(next!==undefined)this.schedule(Math.max(0,next-this.now()));
+      const next=inbox.nextDueAt();
+      const dueDelay=next!==undefined?Math.max(0,next-this.now()):undefined;
+      if(this.syncReadyEpochs){
+        // A soft sweep failure must still schedule a bounded retry even when no
+        // row is currently due (all paused/suspended): otherwise the consumer
+        // idles forever and the epoch that would revive them is never retried.
+        const sweepDelay=this.delay(Math.max(1,this.sweepFailures));
+        this.schedule(dueDelay===undefined?sweepDelay:Math.min(dueDelay,sweepDelay));
+      }else if(dueDelay!==undefined){
+        this.schedule(dueDelay);
+      }
     }catch(error){this.syncReadyEpochs=true;this.failures++;this.recoveryAt=this.now()+this.delay(this.failures);this.options.onError?.(error);this.schedule(this.delay(this.failures));}
   }
 }
