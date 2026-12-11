@@ -246,19 +246,21 @@ export async function runStewardBoardSyncHook(payload: unknown, env: NodeJS.Proc
       }, { maxWaitMs: LOCK_WAIT_MS });
       return {};
     }
-    // Stop's SQLite evaluation is read-only and can scan several app stores; run
-    // it from an atomic snapshot OUTSIDE the lock so it never extends the critical
-    // section. The one-shot `continued` claim is then taken under the lock and
-    // re-checked against the latest ledger to prevent a double continuation.
-    const snapshot = readLedger(path);
-    const reason = stopReason(data, app, chat, stewardChat, session, turn, record, snapshot.get(key) ?? {}, env);
-    if (!reason) return {};
+    // The full Stop decision stays inside the bounded lock: the ledger read,
+    // the SQLite evaluation and the one-shot `continued` claim must be
+    // linearizable with concurrent PostToolUse flag writes in the same
+    // workspace. Evaluating from a snapshot taken before acquiring the lock
+    // let a concurrent Post land between the read and the claim, producing a
+    // missed or stale continuation. The 3s daemon IPC is the only slow step
+    // and already runs outside the lock; these are local read-only queries.
     return await withFileLock(path, async () => {
       const states = readLedger(path);
-      const latest = states.get(key) ?? {};
-      if (latest.continued === true) return {};
-      latest.continued = true;
-      states.delete(key); states.set(key, latest);
+      const current = states.get(key) ?? {};
+      if (current.continued === true) return {};
+      const reason = stopReason(data, app, chat, stewardChat, session, turn, record, current, env);
+      if (!reason) return {};
+      current.continued = true;
+      states.delete(key); states.set(key, current);
       writeLedger(path, states);
       return { decision: 'continue', reason };
     }, { maxWaitMs: LOCK_WAIT_MS });

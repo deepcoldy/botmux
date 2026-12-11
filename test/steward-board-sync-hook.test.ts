@@ -295,6 +295,35 @@ describe('native runtime board synchronization', () => {
     expect(recovered.decision).toBe('continue');
     expect(await stop()).toEqual({});
   });
+
+  it('does not miss a signal written while Stop waits on the lock (atomic read)', async () => {
+    bind();
+    mkdirSync(join(artifacts, 'scratch'), { recursive: true });
+    writeFileSync(statePath(), '{}');
+    const key = `${APP}/target-session/conversation/turn_a`;
+    const lease = acquireFileLockSync(statePath(), { maxWaitMs: 5000 });
+    const stopPromise = stop();
+    // A concurrent Post writes its signal before the queued Stop enters the lock.
+    writeFileSync(statePath(), JSON.stringify({ [key]: { substantiveAction: true } }));
+    lease.release();
+    const result = await stopPromise;
+    expect(result.decision).toBe('continue');
+  });
+
+  it('does not emit a stale continuation after a concurrent Post already recorded boardUpdated', async () => {
+    bind();
+    await post('lark-cli docs +update --doc x');
+    const key = `${APP}/target-session/conversation/turn_a`;
+    const lease = acquireFileLockSync(statePath(), { maxWaitMs: 5000 });
+    const stopPromise = stop();
+    // Concurrent Post completes the board update while Stop is queued.
+    const ledger = JSON.parse(readFileSync(statePath(), 'utf8'));
+    ledger[key] = { ...ledger[key], boardUpdated: true };
+    writeFileSync(statePath(), JSON.stringify(ledger));
+    lease.release();
+    const result = await stopPromise;
+    expect(result).toEqual({});
+  });
 });
 
 describe('Stop lifecycle decisions', () => {
