@@ -756,7 +756,7 @@ function sessionCliDisplayName(row: any): string {
   return String(row.runtimeDisplayName ?? row.cliId ?? 'unknown');
 }
 
-function compareRows(a: any, b: any, sortKey: string, sortDir: 'asc' | 'desc'): number {
+export function compareRows(a: any, b: any, sortKey: string, sortDir: 'asc' | 'desc'): number {
   const av = sortValue(a, sortKey);
   const bv = sortValue(b, sortKey);
   let cmp = 0;
