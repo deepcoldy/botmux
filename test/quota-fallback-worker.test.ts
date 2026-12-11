@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   resolveCurrent: vi.fn(),
   updateMessage: vi.fn(),
   deleteMessage: vi.fn(),
+  replyMessage: vi.fn(async () => 'om_reply'),
 }));
 
 const lifecycleHooks = vi.hoisted(() => vi.fn());
@@ -61,6 +62,7 @@ vi.mock('../src/im/lark/client.js', async () => {
     resolveCurrentChatBotOpenIdsByLarkAppIds: mocks.resolveCurrent,
     updateMessage: mocks.updateMessage,
     deleteMessage: mocks.deleteMessage,
+    replyMessage: mocks.replyMessage,
   };
 });
 
@@ -69,19 +71,30 @@ import {
   __testOnly_setupWorkerHandlers,
   clearUsageLimitState,
   initWorkerPool,
+  interruptCodexAppTurn,
+  interruptExactWorkerTurn,
   sendWorkerSessionInput,
+  setActiveSessionsRegistry,
 } from '../src/core/worker-pool.js';
 import * as sessionStore from '../src/services/session-store.js';
-import type { DaemonSession } from '../src/core/types.js';
+import { sessionKey, type DaemonSession } from '../src/core/types.js';
+import { handleCommand } from '../src/core/command-handler.js';
+import { handleCardAction, noteCardStopBeforeAdmission } from '../src/im/lark/card-handler.js';
+import { __testOnly_activeSessions as daemonActiveSessions, __testOnly_handleThreadReply as daemonHandleThreadReply } from '../src/daemon.js';
+import { t } from '../src/i18n/index.js';
 import { resolveSessionReplyTarget } from '../src/core/reply-target.js';
 import { armSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
 import type { CliUsageLimitState } from '../src/utils/cli-usage-limit.js';
 import { __testOnly_resetQuotaFallbackEvents } from '../src/services/quota-fallback.js';
 import { startQuotaFallbackChainSwitch } from '../src/core/quota-fallback-chain-switch.js';
-import { withBotTurnMutation } from '../src/core/bot-turn-mutation-gate.js';
+import { withBotTurnAdmission, withBotTurnMutation } from '../src/core/bot-turn-mutation-gate.js';
 import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
 import { replyCardKey } from '../src/core/turn-reply-card.js';
 import { config } from '../src/config.js';
+import { buildInitialCollabGate, writeCollabGate } from '../src/services/collab-gate-store.js';
+import { placeCollabGroupInit } from '../src/services/collab-init-store.js';
+import { collabCreatorAdmissionOperationId, collabSourceKey } from '../src/services/collab-group-config.js';
+import { checkCollabGateAdmission } from '../src/core/collab-gate-admission.js';
 
 const SOURCE = 'cli_qfsource';
 const TARGET = 'cli_qftarget';
@@ -1000,5 +1013,579 @@ describe('same-bot quota fallback chain wiring', () => {
     await vi.waitFor(() => expect((ds as any).asyncTriggerResults.get(TURN).status).toBe('failed'), { timeout: 5_000, interval: 5 });
     expect(chain).not.toHaveBeenCalled();
     expect((ds as any).asyncTriggerResults.get(TURN)).toMatchObject({ status: 'failed', terminalErrorCode: 'provider_invalid_request' });
+  });
+
+  describe('stop cancels uncommitted quota fallback switch', () => {
+    afterEach(() => {
+      setActiveSessionsRegistry(undefined);
+    });
+
+    function registerSwitchBot(cliId: 'claude-code' | 'codex-app' = 'claude-code'): void {
+      registerBot({
+        larkAppId: SOURCE,
+        larkAppSecret: 'source-secret',
+        cliId,
+        model: cliId === 'claude-code' ? 'claude-opus-5-5' : 'gpt-5-codex',
+        allowedUsers: ['ou_owner'],
+        disableStreamingCard: true,
+        quotaFallbackBot: { enabled: true, targetAppId: TARGET, kinds: ['usage', 'rate'], message: 'Fixed daemon handoff.' },
+        quotaFallbackChain: {
+          enabled: true,
+          kinds: cliId === 'claude-code' ? ['usage', 'rate', 'refusal'] : ['usage', 'rate'],
+          steps: [{ cliId, model: 'gateway-model-a' }],
+        },
+      } as any);
+    }
+
+    function setupSwitchSession(sessionReply: ReturnType<typeof vi.fn>, cliId: 'claude-code' | 'codex-app' = 'claude-code') {
+      registerSwitchBot(cliId);
+      const prepareRawInputTurn = vi.fn(async () => {});
+      initWorkerPool({
+        sessionReply,
+        getSessionWorkingDir: () => '/repo',
+        getActiveCount: () => 1,
+        closeSession: vi.fn(),
+        prepareRawInputTurn,
+        startQuotaFallbackChainSwitch,
+      });
+      const worker = fakeWorker();
+      worker.connected = true;
+      const ds = makeDs({ worker, workerPort: 9999, scope: 'thread' });
+      Object.assign(ds.session, {
+        cliId,
+        model: cliId === 'claude-code' ? 'claude-opus-5-5' : 'gpt-5-codex',
+        cliSessionId: 'native-1',
+        agentFrozen: true,
+      });
+      ds.lastUserPrompt = 'interrupted task';
+      ds.lastCliInput = 'interrupted task';
+      ds.lastCliInputTurnId = TURN;
+      ds.activeInteractiveTurn = {
+        turnId: TURN,
+        caller: { requestUserOpenId: HUMAN, requestLarkAppId: SOURCE, senderType: 'user' },
+        userPrompt: 'interrupted task',
+      };
+      const activeMap = new Map([[sessionKey(ds.session.rootMessageId, SOURCE), ds]]);
+      setActiveSessionsRegistry(activeMap);
+      __testOnly_setupWorkerHandlers(ds, worker);
+      return { ds, worker, activeMap, prepareRawInputTurn };
+    }
+
+    it.each(['ctrlc', 'esc'] as const)(
+      'admitted term_action %s through sendWorkerSessionInput cancels a waiting quota switch and runs fallThrough',
+      async key => {
+        const sessionReply = vi.fn(async () => 'om_reply');
+        const { ds, worker, prepareRawInputTurn } = setupSwitchSession(sessionReply);
+        let releaseGate!: () => void;
+        const holding = withBotTurnMutation(SOURCE, () => new Promise<void>(resolve => { releaseGate = resolve; }));
+        await flush();
+
+        worker.emit('message', { type: 'screen_update', content: 'quota hit', status: 'limited', usageLimit: limit('usage'), turnId: TURN });
+        await flush();
+        expect(ds.quotaFallbackChainSwitching).toBe(true);
+
+        expect(sendWorkerSessionInput(ds, { type: 'term_action', key })).toBe(true);
+        expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'term_action', key }));
+
+        releaseGate();
+        await holding;
+        await vi.waitFor(() => expect(ds.quotaFallbackChainSwitching).toBe(false), { timeout: 5_000, interval: 5 });
+
+        expect(prepareRawInputTurn).not.toHaveBeenCalled();
+        expect(worker.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'close' }));
+        expect(worker.kill).not.toHaveBeenCalled();
+        expect(fallbackReplies(sessionReply)).toHaveLength(1);
+      },
+    );
+
+    it('admitted /stop cancels a waiting refusal switch and replays the held failure once', async () => {
+      const sessionReply = vi.fn(async () => 'om_reply');
+      const { ds, worker, activeMap, prepareRawInputTurn } = setupSwitchSession(sessionReply);
+      lifecycleHooks.mockClear();
+      recoveryTerminals.mockClear();
+
+      let releaseAdmission!: () => void;
+      const admissionGate = new Promise<void>(resolve => { releaseAdmission = resolve; });
+      const stopCmd = withBotTurnAdmission(SOURCE, async () => {
+        await admissionGate;
+        await handleCommand(
+          '/stop',
+          ds.session.rootMessageId,
+          {
+            messageId: 'om_stop_cmd',
+            rootId: ds.session.rootMessageId,
+            chatId: ds.chatId,
+            chatType: ds.chatType,
+            senderId: HUMAN,
+            senderType: 'user',
+            content: '/stop',
+            createTime: String(Date.now()),
+            mentions: [],
+          } as any,
+          { activeSessions: activeMap, findSession: () => ds, sessionReply } as any,
+          SOURCE,
+        );
+      });
+      await flush();
+
+      refusalTerminal(ds, worker);
+      await flush();
+      expect(ds.quotaFallbackChainSwitching).toBe(true);
+      expect(failureTrace(ds, sessionReply)).toMatchObject({ cards: 0, lastTurn: undefined, hooks: [] });
+
+      releaseAdmission();
+      await stopCmd;
+      await vi.waitFor(() => expect(ds.quotaFallbackChainSwitching).toBe(false), { timeout: 5_000, interval: 5 });
+      const after = await settledTrace(ds, sessionReply, failedUsually('legacy'));
+
+      expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'term_action', key: 'ctrlc' }));
+      expect(prepareRawInputTurn).not.toHaveBeenCalled();
+      expect(worker.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'close' }));
+      expect(worker.kill).not.toHaveBeenCalled();
+      expect(after).toMatchObject({ cards: 1, attention: 'blocked', recoveryTerminals: 1, hooks: ['claude_terminal_failure_unrecovered'] });
+    });
+
+    it('cancels on IPC backpressure (send() returning false) but not on non-stop keys, send throws, or disconnected worker', async () => {
+      const sessionReply = vi.fn(async () => 'om_reply');
+      const { ds, worker, prepareRawInputTurn } = setupSwitchSession(sessionReply);
+      let releaseGate!: () => void;
+      const holding = withBotTurnMutation(SOURCE, () => new Promise<void>(resolve => { releaseGate = resolve; }));
+      await flush();
+
+      worker.emit('message', { type: 'screen_update', content: 'quota hit', status: 'limited', usageLimit: limit('usage'), turnId: TURN });
+      await flush();
+      expect(ds.quotaFallbackChainSwitch?.cancelled).toBe(false);
+
+      // Non-stop key must not cancel.
+      expect(sendWorkerSessionInput(ds, { type: 'term_action', key: 'enter' })).toBe(true);
+      expect(ds.quotaFallbackChainSwitch?.cancelled).toBe(false);
+
+      // Synchronous IPC throw must not cancel.
+      worker.send.mockImplementationOnce(() => { throw new Error('ERR_IPC_CHANNEL_CLOSED'); });
+      expect(() => sendWorkerSessionInput(ds, { type: 'term_action', key: 'ctrlc' })).toThrow('ERR_IPC_CHANNEL_CLOSED');
+      expect(ds.quotaFallbackChainSwitch?.cancelled).toBe(false);
+
+      // Disconnected worker aborts delivery and must not cancel.
+      worker.connected = false;
+      expect(sendWorkerSessionInput(ds, { type: 'term_action', key: 'ctrlc' })).toBe(false);
+      expect(ds.quotaFallbackChainSwitch?.cancelled).toBe(false);
+
+      // IPC backpressure (send() returning false) still delivers the message and MUST cancel.
+      worker.connected = true;
+      worker.send.mockReturnValueOnce(false);
+      expect(sendWorkerSessionInput(ds, { type: 'term_action', key: 'ctrlc' })).toBe(true);
+      expect(ds.quotaFallbackChainSwitch?.cancelled).toBe(true);
+
+      releaseGate();
+      await holding;
+      await vi.waitFor(() => expect(ds.quotaFallbackChainSwitching).toBe(false), { timeout: 5_000, interval: 5 });
+      expect(prepareRawInputTurn).not.toHaveBeenCalled();
+      expect(worker.kill).not.toHaveBeenCalled();
+      expect(fallbackReplies(sessionReply)).toHaveLength(1);
+    });
+
+    it('settles both held refusal failure and overlapping usage handoff when refusal switch is cancelled', async () => {
+      const sessionReply = vi.fn(async () => 'om_reply');
+      const { ds, worker, prepareRawInputTurn } = setupSwitchSession(sessionReply);
+      lifecycleHooks.mockClear();
+      recoveryTerminals.mockClear();
+
+      let releaseGate!: () => void;
+      const holding = withBotTurnMutation(SOURCE, () => new Promise<void>(resolve => { releaseGate = resolve; }));
+      await flush();
+
+      refusalTerminal(ds, worker);
+      await flush();
+      expect(ds.quotaFallbackChainSwitching).toBe(true);
+
+      expect(sendWorkerSessionInput(ds, { type: 'term_action', key: 'ctrlc' })).toBe(true);
+      // Overlapping usage limit absorbed while the refusal switch still holds the in-flight latch.
+      worker.emit('message', { type: 'screen_update', content: 'quota hit', status: 'limited', usageLimit: limit('usage'), turnId: TURN });
+      await flush();
+
+      releaseGate();
+      await holding;
+      await vi.waitFor(() => expect(ds.quotaFallbackChainSwitching).toBe(false), { timeout: 5_000, interval: 5 });
+      const after = await settledTrace(ds, sessionReply, failedUsually('legacy'));
+
+      expect(prepareRawInputTurn).not.toHaveBeenCalled();
+      expect(worker.kill).not.toHaveBeenCalled();
+      expect(after).toMatchObject({ cards: 1, attention: 'blocked', recoveryTerminals: 1 });
+      expect(fallbackReplies(sessionReply)).toHaveLength(1);
+    });
+
+    it('cancels a switch already inside mutation preparation when /stop arrives late via daemon thread route, but ignores unauthorized senders', async () => {
+      const sessionReply = vi.fn(async () => 'om_reply');
+      const { ds, worker } = setupSwitchSession(sessionReply);
+      const rootKey = sessionKey(ds.session.rootMessageId, SOURCE);
+      let releasePrepare!: () => void;
+      const prepareStarted = new Promise<void>(resolve => {
+        initWorkerPool({
+          sessionReply,
+          getSessionWorkingDir: () => '/repo',
+          getActiveCount: () => 1,
+          closeSession: vi.fn(),
+          prepareRawInputTurn: () => {
+            resolve();
+            return new Promise<void>(done => { releasePrepare = done; });
+          },
+          startQuotaFallbackChainSwitch,
+        });
+      });
+      daemonActiveSessions.set(rootKey, ds);
+      try {
+        worker.emit('message', { type: 'screen_update', content: 'quota hit', status: 'limited', usageLimit: limit('usage'), turnId: TURN });
+        await prepareStarted;
+        expect(ds.quotaFallbackChainSwitching).toBe(true);
+        expect(ds.quotaFallbackChainSwitch?.committed).toBe(false);
+
+        const makeEvent = (senderOpenId: string, msgId: string) => ({
+          sender: { sender_type: 'user', sender_id: { open_id: senderOpenId } },
+          message: {
+            message_id: msgId,
+            root_id: ds.session.rootMessageId,
+            chat_id: ds.chatId,
+            chat_type: ds.chatType,
+            message_type: 'text',
+            content: JSON.stringify({ text: '/stop' }),
+            create_time: String(Date.now()),
+          },
+        });
+        const makeCtx = (msgId: string) => ({
+          larkAppId: SOURCE,
+          chatId: ds.chatId,
+          chatType: ds.chatType,
+          scope: 'thread',
+          anchor: ds.session.rootMessageId,
+          replyRootId: ds.session.rootMessageId,
+          messageId: msgId,
+        } as any);
+
+        // Unauthorized sender (not in allowedUsers) must NOT pre-cancel while mutation gate is held.
+        const unauthPromise = daemonHandleThreadReply(makeEvent('ou_stranger', 'om_unauth_stop'), makeCtx('om_unauth_stop'));
+        await flush();
+        expect(ds.quotaFallbackChainSwitch?.cancelled).toBe(false);
+
+        // Authorized operator (/stop) arrives while runSwitch is still paused inside mutation preparation:
+        // must pre-cancel BEFORE commit instead of queuing behind forkWorker.
+        const authPromise = daemonHandleThreadReply(makeEvent('ou_owner', 'om_auth_stop'), makeCtx('om_auth_stop'));
+        await flush();
+        expect(ds.quotaFallbackChainSwitch?.cancelled).toBe(true);
+
+        releasePrepare();
+        await vi.waitFor(() => expect(ds.quotaFallbackChainSwitching).toBe(false), { timeout: 5_000, interval: 5 });
+        await Promise.allSettled([unauthPromise, authPromise]);
+
+        expect(worker.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'close' }));
+        expect(worker.kill).not.toHaveBeenCalled();
+        expect(ds.session.quotaFallback).toBeUndefined();
+      } finally {
+        daemonActiveSessions.delete(rootKey);
+      }
+    });
+
+    it('does not pre-cancel when the collaboration admission gate rejects the /stop', async () => {
+      const sessionReply = vi.fn(async () => 'om_reply');
+      const { ds, worker } = setupSwitchSession(sessionReply);
+      const rootKey = sessionKey(ds.session.rootMessageId, SOURCE);
+      let releasePrepare!: () => void;
+      const prepareStarted = new Promise<void>(resolve => {
+        initWorkerPool({
+          sessionReply,
+          getSessionWorkingDir: () => '/repo',
+          getActiveCount: () => 1,
+          closeSession: vi.fn(),
+          prepareRawInputTurn: () => {
+            resolve();
+            return new Promise<void>(done => { releasePrepare = done; });
+          },
+          startQuotaFallbackChainSwitch,
+        });
+      });
+      // Active collaboration gate whose frozen policy rejects user tasks: the
+      // real thread entry blocks this /stop with gate_not_open before it runs.
+      const initId = 'c'.repeat(64);
+      await placeCollabGroupInit({
+        dataDir: config.session.dataDir,
+        creatorAppId: SOURCE,
+        dmChatId: ds.chatId,
+        sourceKey: collabSourceKey(SOURCE, ds.chatId, 'om_collab_init'),
+        initId,
+        sourceMessageId: 'om_collab_init',
+        configVersion: 'cv',
+        configSnapshot: { gatePolicy: 'reject' } as any,
+        sourceSenderOpenId: HUMAN,
+        creatorAdmissionOperationId: collabCreatorAdmissionOperationId(initId),
+        createAttempt: 0,
+        now: Date.now(),
+      });
+      writeCollabGate(config.session.dataDir, buildInitialCollabGate({
+        initId,
+        configVersion: 'cv',
+        creatorAppId: SOURCE,
+        chatId: ds.chatId,
+        participantAppIds: [SOURCE],
+      }));
+      // The seeded gate really denies an otherwise-authorized /stop.
+      const gate = checkCollabGateAdmission({
+        dataDir: config.session.dataDir,
+        chatId: ds.chatId,
+        botAppId: SOURCE,
+        talk: { allowed: true } as any,
+        slashDecision: { kind: 'daemon', cmd: '/stop', sessionPolicy: 'existingOnly' } as any,
+        sourceMessageId: 'om_collab_stop',
+      });
+      expect(gate).toMatchObject({ kind: 'reject', reason: 'gate_not_open' });
+      daemonActiveSessions.set(rootKey, ds);
+      try {
+        worker.emit('message', { type: 'screen_update', content: 'quota hit', status: 'limited', usageLimit: limit('usage'), turnId: TURN });
+        await prepareStarted;
+        expect(ds.quotaFallbackChainSwitch?.committed).toBe(false);
+
+        const event = {
+          sender: { sender_type: 'user', sender_id: { open_id: 'ou_owner' } },
+          message: {
+            message_id: 'om_collab_stop',
+            root_id: ds.session.rootMessageId,
+            chat_id: ds.chatId,
+            chat_type: ds.chatType,
+            message_type: 'text',
+            content: JSON.stringify({ text: '/stop' }),
+            create_time: String(Date.now()),
+          },
+        };
+        const ctx = {
+          larkAppId: SOURCE,
+          chatId: ds.chatId,
+          chatType: ds.chatType,
+          scope: 'thread',
+          anchor: ds.session.rootMessageId,
+          replyRootId: ds.session.rootMessageId,
+          messageId: 'om_collab_stop',
+        } as any;
+        const stopPromise = daemonHandleThreadReply(event, ctx);
+        await flush();
+        // The collab gate denies this /stop in the real entry; the pre-admission
+        // hook must not mutate the switch even though canRunDaemonCommand passes.
+        expect(ds.quotaFallbackChainSwitch?.cancelled).toBe(false);
+
+        releasePrepare();
+        await vi.waitFor(() => expect(ds.quotaFallbackChainSwitching).toBe(false), { timeout: 5_000, interval: 5 });
+        await Promise.allSettled([stopPromise]);
+      } finally {
+        daemonActiveSessions.delete(rootKey);
+      }
+    });
+
+    it('cancels a switch already inside mutation preparation when an authorized stop_turn card arrives late, but ignores unauthorized or stale cards', async () => {
+      const sessionReply = vi.fn(async () => 'om_reply');
+      const { ds, worker, activeMap } = setupSwitchSession(sessionReply);
+      let releasePrepare!: () => void;
+      const prepareStarted = new Promise<void>(resolve => {
+        initWorkerPool({
+          sessionReply,
+          getSessionWorkingDir: () => '/repo',
+          getActiveCount: () => 1,
+          closeSession: vi.fn(),
+          prepareRawInputTurn: () => {
+            resolve();
+            return new Promise<void>(done => { releasePrepare = done; });
+          },
+          startQuotaFallbackChainSwitch,
+        });
+      });
+
+      worker.emit('message', { type: 'screen_update', content: 'quota hit', status: 'limited', usageLimit: limit('usage'), turnId: TURN });
+      await prepareStarted;
+      expect(ds.quotaFallbackChainSwitching).toBe(true);
+
+      const cardEvent = (operatorOpenId: string, extraValue: Record<string, unknown> = {}) => ({
+        operator: { open_id: operatorOpenId },
+        context: { open_message_id: 'om_stream_card' },
+        action: {
+          value: {
+            action: 'stop_turn',
+            cli_id: 'claude-code',
+            root_id: ds.session.rootMessageId,
+            session_id: ds.session.sessionId,
+            ...extraValue,
+          },
+        },
+      });
+
+      // Unauthorized operator must NOT cancel.
+      expect(noteCardStopBeforeAdmission(cardEvent('ou_stranger'), activeMap, SOURCE)).toBe(false);
+      expect(ds.quotaFallbackChainSwitch?.cancelled).toBe(false);
+
+      // Stale card from a previous CLI along the chain must NOT cancel the current CLI's switch.
+      expect(noteCardStopBeforeAdmission(cardEvent('ou_owner', { cli_id: 'traex' }), activeMap, SOURCE)).toBe(false);
+      expect(noteCardStopBeforeAdmission(cardEvent('ou_owner', { action: 'term_action', key: 'ctrlc', cli_id: 'traex' }), activeMap, SOURCE)).toBe(false);
+      expect(ds.quotaFallbackChainSwitch?.cancelled).toBe(false);
+
+      // Stale reply card (no matching TurnReplyCardStore record) must NOT cancel.
+      expect(noteCardStopBeforeAdmission(cardEvent('ou_owner', { reply_card_turn_id: 'om_stale_turn' }), activeMap, SOURCE)).toBe(false);
+      expect(ds.quotaFallbackChainSwitch?.cancelled).toBe(false);
+
+      // Authorized live stop_turn card arriving while prepareRawInputTurn holds the mutation gate:
+      // pre-cancels immediately, then runs handleCardAction once runSwitch declines and releases the gate.
+      const stopEvent = cardEvent('ou_owner');
+      expect(noteCardStopBeforeAdmission(stopEvent, activeMap, SOURCE)).toBe(true);
+      expect(ds.quotaFallbackChainSwitch?.cancelled).toBe(true);
+      const cardPromise = withBotTurnAdmission(SOURCE, () => handleCardAction(stopEvent, {
+        activeSessions: activeMap,
+        lastRepoScan: new Map(),
+        sessionReply,
+      } as any, SOURCE));
+
+      releasePrepare();
+      await vi.waitFor(() => expect(ds.quotaFallbackChainSwitching).toBe(false), { timeout: 5_000, interval: 5 });
+      await cardPromise;
+
+      expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'term_action', key: 'ctrlc' }));
+      expect(worker.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'close' }));
+      expect(worker.kill).not.toHaveBeenCalled();
+    });
+
+    it('cancels a waiting switch only when interruptExactWorkerTurn confirms delivery for the matching turn', async () => {
+      const sessionReply = vi.fn(async () => 'om_reply');
+      const { ds, worker } = setupSwitchSession(sessionReply);
+      let releaseGate!: () => void;
+      const holding = withBotTurnMutation(SOURCE, () => new Promise<void>(resolve => { releaseGate = resolve; }));
+      await flush();
+
+      worker.emit('message', { type: 'screen_update', content: 'quota hit', status: 'limited', usageLimit: limit('usage'), turnId: TURN });
+      await flush();
+
+      // Rejected interrupt does not cancel.
+      worker.send.mockImplementationOnce((msg: any) => {
+        queueMicrotask(() => worker.emit('message', {
+          type: 'turn_interrupt_result', requestId: msg.requestId, turnId: msg.turnId, delivered: false, reason: 'stale_turn',
+        }));
+        return true;
+      });
+      const rejected = await interruptExactWorkerTurn(ds, TURN, 1_000);
+      expect(rejected.ok).toBe(false);
+      expect(ds.quotaFallbackChainSwitch?.cancelled).toBe(false);
+
+      // Confirmed interrupt for a different turnId does not cancel.
+      worker.send.mockImplementationOnce((msg: any) => {
+        queueMicrotask(() => worker.emit('message', {
+          type: 'turn_interrupt_result', requestId: msg.requestId, turnId: msg.turnId, delivered: true,
+        }));
+        return true;
+      });
+      const wrongTurn = await interruptExactWorkerTurn(ds, 'om_other_turn', 1_000);
+      expect(wrongTurn.ok).toBe(true);
+      expect(ds.quotaFallbackChainSwitch?.cancelled).toBe(false);
+
+      // Confirmed interrupt for the matching turnId cancels the waiting switch.
+      worker.send.mockImplementationOnce((msg: any) => {
+        queueMicrotask(() => worker.emit('message', {
+          type: 'turn_interrupt_result', requestId: msg.requestId, turnId: msg.turnId, delivered: true,
+        }));
+        return true;
+      });
+      const matched = await interruptExactWorkerTurn(ds, TURN, 1_000);
+      expect(matched.ok).toBe(true);
+      expect(ds.quotaFallbackChainSwitch?.cancelled).toBe(true);
+
+      releaseGate();
+      await holding;
+      await vi.waitFor(() => expect(ds.quotaFallbackChainSwitching).toBe(false), { timeout: 5_000, interval: 5 });
+      expect(worker.kill).not.toHaveBeenCalled();
+    });
+
+    it('cancels a waiting codex-app switch on delivered interruptCodexAppTurn or /stop, reports cancellation truthfully, and ignores stale card clicks', async () => {
+      const sessionReply = vi.fn(async () => 'om_reply');
+      const { ds, worker, activeMap } = setupSwitchSession(sessionReply, 'codex-app');
+      let releaseGate!: () => void;
+      const holding = withBotTurnMutation(SOURCE, () => new Promise<void>(resolve => { releaseGate = resolve; }));
+      await flush();
+
+      worker.emit('message', { type: 'screen_update', content: 'quota hit', status: 'limited', usageLimit: limit('usage'), turnId: TURN });
+      await flush();
+
+      // Stale codex-app card click (wrong nonce / missing target) must not cancel.
+      ds.streamCardId = 'om_codex_card';
+      ds.streamCardNonce = 'nonce-live';
+      const staleCardEvent = {
+        operator: { open_id: 'ou_owner' },
+        context: { open_message_id: 'om_codex_card' },
+        action: {
+          value: {
+            action: 'stop_turn',
+            root_id: ds.session.rootMessageId,
+            session_id: ds.session.sessionId,
+            card_nonce: 'nonce-stale',
+            codex_app_stop_target: 'gen-1:1',
+          },
+        },
+      };
+      expect(noteCardStopBeforeAdmission(staleCardEvent, activeMap, SOURCE)).toBe(false);
+      await handleCardAction(staleCardEvent, { activeSessions: activeMap, lastRepoScan: new Map(), sessionReply } as any, SOURCE);
+      expect(ds.quotaFallbackChainSwitch?.cancelled).toBe(false);
+
+      // Matching delivered codex-app interrupt cancels the switch.
+      const target: NonNullable<DaemonSession['codexAppInterruptTarget']> = {
+        generation: 'gen-1',
+        turnEpoch: 1,
+        replyTurnId: TURN,
+      };
+      ds.codexAppInterruptTarget = target;
+      worker.send.mockImplementationOnce((msg: any) => {
+        queueMicrotask(() => worker.emit('message', {
+          type: 'codex_app_interrupt_result', requestId: msg.requestId, status: 'delivered',
+        }));
+        return true;
+      });
+      expect(await interruptCodexAppTurn(ds, target)).toBe('delivered');
+      expect(ds.quotaFallbackChainSwitch?.cancelled).toBe(true);
+
+      releaseGate();
+      await holding;
+      await vi.waitFor(() => expect(ds.quotaFallbackChainSwitching).toBe(false), { timeout: 5_000, interval: 5 });
+      expect(worker.kill).not.toHaveBeenCalled();
+
+      // Topic /stop on codex-app cancels even when codexAppInterruptTarget is already cleared,
+      // and replies with the fallback-cancelled copy instead of stale_turn retry copy.
+      ds.codexAppInterruptTarget = undefined;
+      clearUsageLimitState(ds);
+      ds.lastScreenStatus = 'working';
+      sessionReply.mockClear();
+      let releaseGate2!: () => void;
+      const holding2 = withBotTurnMutation(SOURCE, () => new Promise<void>(resolve => { releaseGate2 = resolve; }));
+      await flush();
+
+      worker.emit('message', { type: 'screen_update', content: 'quota hit 2', status: 'limited', usageLimit: limit('rate'), turnId: TURN });
+      await flush();
+      expect(ds.quotaFallbackChainSwitching).toBe(true);
+
+      await handleCommand(
+        '/stop',
+        ds.session.rootMessageId,
+        {
+          messageId: 'om_stop_codex',
+          rootId: ds.session.rootMessageId,
+          chatId: ds.chatId,
+          chatType: ds.chatType,
+          senderId: HUMAN,
+          senderType: 'user',
+          content: '/stop',
+          createTime: String(Date.now()),
+          mentions: [],
+        } as any,
+        { activeSessions: activeMap, findSession: () => ds, sessionReply } as any,
+        SOURCE,
+      );
+      expect(ds.quotaFallbackChainSwitch?.cancelled).toBe(true);
+      const stopReplies = sessionReply.mock.calls.map(c => String(c[1]));
+      expect(stopReplies).toContain(t('worker.quota_chain.stop_cancelled', undefined, 'zh'));
+      expect(stopReplies).not.toContain(t('cmd.stop.app_stale_turn', undefined, 'zh'));
+
+      releaseGate2();
+      await holding2;
+      await vi.waitFor(() => expect(ds.quotaFallbackChainSwitching).toBe(false), { timeout: 5_000, interval: 5 });
+      expect(worker.kill).not.toHaveBeenCalled();
+    });
   });
 });

@@ -1948,6 +1948,2162 @@ it('R6 P2: whitespace before the assignment separator may cross LF/CRLF', () => 
   expect(scrubTraceArtifactText(dense)).toBe(dense);
 });
 
+it('#4810: scrubs cookie headers, arbitrary-scheme userinfo and PEM private keys', () => {
+  expect(scrubTraceArtifactText('Cookie: sessionid=abc123; sid=sid-secret; token=tok'))
+    .toBe('Cookie: <redacted>');
+  expect(scrubTraceArtifactText('Set-Cookie: session_id=abc; Path=/; HttpOnly'))
+    .toBe('Set-Cookie: <redacted>');
+  // A quoted JSON-style Cookie key is handled by the balanced generic assignment
+  // scrub, which keeps the value quotes (so a later JSON sibling is not swallowed).
+  expect(scrubTraceArtifactText('"Cookie": "sessionid=abc; sid=sid-secret"'))
+    .toBe('"Cookie": "<redacted>"');
+  for (const key of ['cookie', 'set-cookie', 'sessionid', 'session_id', 'sid']) {
+    expect(isTraceSecretKey(key)).toBe(true);
+  }
+
+  expect(scrubTraceArtifactText('ssh://user:pass-secret@example.com/repo.git'))
+    .toBe('ssh://user:<redacted>@example.com/repo.git');
+  expect(scrubTraceArtifactText('git://user:token-secret@host/path'))
+    .toBe('git://user:<redacted>@host/path');
+  expect(scrubTraceArtifactText('ftp://alice:secret@ftp.example/file'))
+    .toBe('ftp://alice:<redacted>@ftp.example/file');
+  expect(scrubTraceArtifactText('git@github.com:org/repo.git')).toBe('git@github.com:org/repo.git');
+  expect(scrubTraceArtifactText('https://user:pass@host/path'))
+    .toBe('https://<redacted>@host/path');
+  // A port colon after the '@' is not a password separator; username-only URIs
+  // (no password segment) are left intact.
+  expect(scrubTraceArtifactText('ssh://user@host:22/repo')).toBe('ssh://user@host:22/repo');
+  expect(scrubTraceArtifactText('ssh://user:pass@host:22/repo')).toBe('ssh://user:<redacted>@host:22/repo');
+
+  const pem = [
+    'before',
+    '-----BEGIN RSA PRIVATE KEY-----',
+    'MIIEpAIBAAKCAQEAexamplekey',
+    '-----END RSA PRIVATE KEY-----',
+    'after',
+  ].join('\n');
+  expect(scrubTraceArtifactText(pem)).toBe('before\n<redacted>\nafter');
+
+  const openSshPem = '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH PRIVATE KEY-----';
+  expect(scrubTraceArtifactText(openSshPem)).toBe('<redacted>');
+  expect(scrubTraceArtifactText('-----BEGIN EC PRIVATE KEY-----\nMHcCAQEE\n-----END EC PRIVATE KEY-----'))
+    .toBe('<redacted>');
+  expect(scrubTraceArtifactText('-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMG\n-----END PRIVATE KEY-----'))
+    .toBe('<redacted>');
+  expect(scrubTraceArtifactText('-----BEGIN PRIVATE KEY-----\nsecret\n-----END NOT A KEY-----\n-----END PRIVATE KEY-----'))
+    .toBe('<redacted>');
+  // PGP armor carries an extra "BLOCK" label; lowercased markers are still key material.
+  expect(scrubTraceArtifactText('-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQdGsecret\n-----END PGP PRIVATE KEY BLOCK-----'))
+    .toBe('<redacted>');
+  expect(scrubTraceArtifactText('-----begin rsa private key-----\nSECRETMATERIAL\n-----end rsa private key-----'))
+    .toBe('<redacted>');
+
+  expect(scrubTraceArtifactText('I like cookies and cookie dough')).toBe('I like cookies and cookie dough');
+  expect(scrubTraceArtifactText('cookie recipe: flour and sugar')).toBe('cookie recipe: flour and sugar');
+  expect(scrubTraceArtifactText('ordinary text mentions BEGIN but no key block')).toBe('ordinary text mentions BEGIN but no key block');
+
+  const danglingPem = `-----BEGIN PRIVATE KEY-----\n${'A'.repeat(200_000)}`;
+  expect(scrubTraceArtifactText(danglingPem)).toBe('<redacted>');
+});
+
+it('#4810: arbitrary-scheme userinfo scan stays linear on many @-less URLs', () => {
+  // The userinfo pass used text.lastIndexOf('@', authorityEnd-1), which scans
+  // back to index 0 on every scheme match when the text has no '@'; across many
+  // URLs that is O(n^2) (~11s at 800KB on Node). Keep the fixture unchanged
+  // (no credentials) and a generous budget that only a quadratic regression trips.
+  const hostile = 'git://host/path?x=1 '.repeat(20_000); // ~400KB, no '@'
+  const t0 = Date.now();
+  const out = scrubTraceArtifactText(hostile);
+  const ms = Date.now() - t0;
+  expect(out).toBe(hostile);
+  expect(ms).toBeLessThan(1500);
+});
+
+it('#4810 R1: PEM nesting/mismatch/malformed headers fail closed, Cookie= and escaped JSON are fully scrubbed', () => {
+  // Nested BEGIN: the first END belongs to the inner block; the trailing outer
+  // segment must not survive. The whole ambiguous region converges to redacted.
+  const nested = [
+    '-----BEGIN PRIVATE KEY-----',
+    'outer1',
+    '-----BEGIN PRIVATE KEY-----',
+    'inner',
+    '-----END PRIVATE KEY-----',
+    'outer2',
+    '-----END PRIVATE KEY-----',
+  ].join('\n');
+  expect(scrubTraceArtifactText(nested)).toBe('<redacted>');
+
+  // A different private-key label on END does not close the active BEGIN.
+  const mismatched = [
+    '-----BEGIN RSA PRIVATE KEY-----',
+    'secret1',
+    '-----END EC PRIVATE KEY-----',
+    'secret2',
+    '-----END RSA PRIVATE KEY-----',
+  ].join('\n');
+  expect(scrubTraceArtifactText(mismatched)).toBe('<redacted>');
+
+  // A recognizable private declaration with a malformed/oversized header is
+  // untrustworthy and must redact through EOF rather than be ignored.
+  expect(scrubTraceArtifactText('-----BEGIN PRIVATE KEY----\nsecret')).toBe('<redacted>');
+  expect(scrubTraceArtifactText(`-----BEGIN ${'A'.repeat(80)} PRIVATE KEY-----\nsecret`)).toBe('<redacted>');
+  expect(scrubTraceArtifactText('-----BEGIN RSA PRIVATE KEY-----\nsecret\n-----END EC PRIVATE KEY')).toBe('<redacted>');
+
+  // Equals-form cookie assignments must consume every ';'-separated pair.
+  expect(scrubTraceArtifactText('Cookie=foo=secret; bar=hidden')).toBe('Cookie=<redacted>');
+  expect(scrubTraceArtifactText('Set-Cookie=foo=secret; Path=/; HttpOnly')).toBe('Set-Cookie=<redacted>');
+
+  // Double-serialized JSON keeps backslashes around the quotes; the value still
+  // has to be erased (behavior assertion; escaping of the key is not pinned).
+  const escapedJson = String.raw`{\"Cookie\":\"foo=secret; bar=hidden\"}`;
+  const escapedOut = scrubTraceArtifactText(escapedJson);
+  expect(escapedOut).toContain('Cookie');
+  expect(escapedOut).not.toContain('foo=secret');
+  expect(escapedOut).not.toContain('bar=hidden');
+
+  // Cookie/session-id/sid compounds normalize into the secret family.
+  for (const key of ['requestCookie', 'cookieHeader', 'requestSetCookie', 'requestSessionId', 'requestSid']) {
+    expect(isTraceSecretKey(key)).toBe(true);
+  }
+  expect(scrubTraceArtifactText('requestCookie=session=secret')).toBe('requestCookie=<redacted>');
+  expect(scrubTraceArtifactText('requestSessionId=secretval123')).toBe('requestSessionId=<redacted>');
+  expect(scrubTraceArtifactText('requestSid=siddsecret')).toBe('requestSid=<redacted>');
+
+  // Precision: ordinary session/id compounds must not be classified as secrets.
+  for (const key of ['sessionName', 'sessionCount', 'sessionDuration', 'sessionTitle', 'userId', 'chatId', 'messageId', 'requestId', 'outside', 'resid']) {
+    expect(isTraceSecretKey(key)).toBe(false);
+  }
+});
+
+it('#4810 R2: same-line markers, END trailing token, apostrophe passwords, compound cookies and plural IDs', () => {
+  // Same-line nested BEGIN: the whole ambiguous region fails closed.
+  const sameLineNested = '-----BEGIN PRIVATE KEY----- -----BEGIN PRIVATE KEY-----\nouter1\n-----END PRIVATE KEY-----\nouter2\n-----END PRIVATE KEY-----';
+  for (const secret of ['outer1', 'outer2']) expect(scrubTraceArtifactText(sameLineNested)).not.toContain(secret);
+
+  // A later complete block whose BEGIN shares the previous END line is scrubbed.
+  const adjacentBlocks = '-----BEGIN PRIVATE KEY-----\nfirst-secret\n-----END PRIVATE KEY----- -----BEGIN PRIVATE KEY-----\nsecond-secret\n-----END PRIVATE KEY-----';
+  const adjacentOut = scrubTraceArtifactText(adjacentBlocks);
+  expect(adjacentOut).not.toContain('first-secret');
+  expect(adjacentOut).not.toContain('second-secret');
+
+  // A private BEGIN on the same line after a non-private decoy END is still found.
+  const decoySameLine = '-----END CERTIFICATE----- -----BEGIN PRIVATE KEY-----\nsecret-after-decoy\n-----END PRIVATE KEY-----';
+  expect(scrubTraceArtifactText(decoySameLine)).not.toContain('secret-after-decoy');
+
+  // Trailing material directly appended to a private END is malformed -> fail closed.
+  const endTrailing = '-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----SECRETMATERIAL';
+  const endTrailingOut = scrubTraceArtifactText(endTrailing);
+  expect(endTrailingOut).not.toContain('secret');
+  expect(endTrailingOut).not.toContain('SECRETMATERIAL');
+
+  // Apostrophe is a legal RFC 3986 userinfo character and may be in a password.
+  expect(scrubTraceArtifactText("ssh://user:pa'ss@example.com/repo")).toBe("ssh://user:<redacted>@example.com/repo");
+  expect(scrubTraceArtifactText("ssh://user:'pass@example.com/repo")).toBe("ssh://user:<redacted>@example.com/repo");
+
+  // Compound cookie keys span every ';'-separated pair (raw and escaped JSON).
+  expect(scrubTraceArtifactText('requestCookie=foo=secret; bar=hidden')).toBe('requestCookie=<redacted>');
+  expect(scrubTraceArtifactText('setCookie=foo=secret; bar=hidden')).toBe('setCookie=<redacted>');
+  expect(scrubTraceArtifactText('--cookie=foo=secret; bar=hidden')).toBe('--cookie=<redacted>');
+  const escapedCompound = String.raw`{\"requestCookie\":\"foo=secret; bar=hidden\"}`;
+  const escapedCompoundOut = scrubTraceArtifactText(escapedCompound);
+  expect(escapedCompoundOut).not.toContain('foo=secret');
+  expect(escapedCompoundOut).not.toContain('bar=hidden');
+  const escapedFlag = String.raw`{\"--cookie\":\"foo=secret; bar=hidden\"}`;
+  expect(scrubTraceArtifactText(escapedFlag)).not.toContain('bar=hidden');
+
+  // Plural session/SID keys classify and their comma lists are fully redacted.
+  for (const key of ['sessionIds', 'sessionIDs', 'requestSessionIds', 'sids', 'requestSids']) {
+    expect(isTraceSecretKey(key)).toBe(true);
+  }
+  expect(scrubTraceArtifactText('sessionIds=opaque-a,opaque-b')).toBe('sessionIds=<redacted>');
+  expect(scrubTraceArtifactText('sid=opaque-a,opaque-b')).toBe('sid=<redacted>');
+  // Precision preserved.
+  expect(isTraceSecretKey('resid')).toBe(false);
+  expect(isTraceSecretKey('sessionName')).toBe(false);
+});
+
+it('#4810 R2: PEM marker and scheme scans stay linear on long separator/token runs', () => {
+  // The old `-{3,}*(BEGIN|END)` and unbounded scheme regex were quadratic
+  // (~2.3s / ~0.7s at 32KB). The rewritten scanners stay linear with a wide
+  // margin; generous budgets only trip a quadratic regression.
+  for (const hostile of ['-'.repeat(64_000), 'a'.repeat(64_000)]) {
+    const t0 = Date.now();
+    const out = scrubTraceArtifactText(hostile);
+    const ms = Date.now() - t0;
+    expect(out).toBe(hostile);
+    expect(ms).toBeLessThan(1500);
+  }
+  // Many markers on one line must not trigger per-marker line rescans.
+  const manySameLine = Array.from({ length: 3000 }, () =>
+    '-----BEGIN PRIVATE KEY-----body-----END PRIVATE KEY-----').join(' ');
+  const t0 = Date.now();
+  const out = scrubTraceArtifactText(manySameLine + ' ZZSECRETZZ');
+  expect(Date.now() - t0).toBeLessThan(1500);
+  expect(out).not.toContain('ZZSECRETZZ');
+});
+
+it('#4810 R3: escaped JSON values, underscore/digit PEM adjacency and plural SID acronyms', () => {
+  // Double-serialized JSON: escaped opening/closing value quotes must be paired
+  // and the full value redacted while the `\"` delimiters survive.
+  expect(scrubTraceArtifactText(String.raw`{\"password\":\"secret-value\"}`))
+    .toBe(String.raw`{\"password\":\"<redacted>\"}`);
+  expect(scrubTraceArtifactText(String.raw`{\"accessToken\":\"opaque-access\"}`))
+    .toBe(String.raw`{\"accessToken\":\"<redacted>\"}`);
+  expect(scrubTraceArtifactText(String.raw`{\"api_key\":\"abc123key\"}`))
+    .toBe(String.raw`{\"api_key\":\"<redacted>\"}`);
+
+  // Malformed private declarations with `_`/digit adjacency still fail closed.
+  expect(scrubTraceArtifactText('-----BEGIN_PRIVATE KEY-----\nsecret-material\n-----END_PRIVATE KEY-----'))
+    .toBe('<redacted>');
+  expect(scrubTraceArtifactText('-----BEGIN2 PRIVATE KEY-----\nsecret-digit\n-----END2 PRIVATE KEY-----'))
+    .toBe('<redacted>');
+  // A hyphen directly attached to BEGIN is an intra-label run, not the close.
+  expect(scrubTraceArtifactText('-----BEGIN-PRIVATE KEY-----\nsecret-hyphen\n-----END PRIVATE KEY-----'))
+    .not.toContain('secret-hyphen');
+
+  // Plural SID acronyms and trailing List suffix classify and redact comma lists.
+  for (const key of ['SIDs', 'requestSIDs', 'sessionIDsList', 'requestSIDsList']) {
+    expect(isTraceSecretKey(key)).toBe(true);
+    expect(scrubTraceArtifactText(`${key}=opaque-a,opaque-b`)).toBe(`${key}=<redacted>`);
+  }
+
+  // P3 boundary precision: words merely containing "session" are not session ids.
+  for (const key of ['obsessionId', 'nonsessionIds']) {
+    expect(isTraceSecretKey(key)).toBe(false);
+    expect(scrubTraceArtifactText(`${key}=public-value`)).toBe(`${key}=public-value`);
+  }
+});
+
+it('#4810 R4: double-serialized values with inner quotes and overlapping dash-keyword stay linear', () => {
+  // Real double JSON serialization: an inner quote is escaped one layer deeper
+  // (three backslashes + quote) than the value delimiter (one backslash + quote),
+  // so the scanner must not stop at the inner quote and leak the tail.
+  for (const key of ['password', 'accessToken', 'api_key']) {
+    const input = JSON.stringify(JSON.stringify({ [key]: 'SECRETBEFORE"SECRETAFTER' }));
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain('SECRETBEFORE');
+    expect(out).not.toContain('SECRETAFTER');
+    expect(out).toContain('<redacted>');
+  }
+  // Backslashes inside the value are handled too.
+  const bsInput = JSON.stringify(JSON.stringify({ password: 'BEFORE\\AFTER' }));
+  const bsOut = scrubTraceArtifactText(bsInput);
+  expect(bsOut).not.toContain('BEFORE');
+  expect(bsOut).not.toContain('AFTER');
+  // The ordinary single-layer escaped form keeps its exact shape.
+  expect(scrubTraceArtifactText(String.raw`{\"password\":\"secret-value\"}`))
+    .toBe(String.raw`{\"password\":\"<redacted>\"}`);
+
+  // Overlapping `---BEGIN` runs must be linear (was O(n^2), ~2.4s at 64KB).
+  const overlap = '-----BEGIN' + '---BEGIN'.repeat(8000) + ' CERTIFICATE-----';
+  const t0 = Date.now();
+  const out = scrubTraceArtifactText(overlap);
+  expect(Date.now() - t0).toBeLessThan(2000);
+  expect(out).toBe(overlap); // non-private certificate-shaped input is preserved
+});
+
+it('#4810 R5: lowercase sessionids, compact list keys and leading PEM adjacency', () => {
+  // All-lowercase plural compact form is classified in raw text and structured
+  // artifacts alike.
+  expect(isTraceSecretKey('sessionids')).toBe(true);
+  expect(scrubTraceArtifactText('sessionids=opaque-a,opaque-b')).toBe('sessionids=<redacted>');
+  const encoded = encodeTraceArtifact(
+    { schemaVersion: 1, turnId: 'om_r5' },
+    { input: { sessionids: ['opaque-a', 'opaque-b'] } },
+  );
+  expect(encoded).not.toContain('opaque-a');
+  expect(encoded).toContain('<redacted>');
+
+  // Compact keys already classified by the exact regex must also span list items.
+  expect(isTraceSecretKey('sessionid')).toBe(true);
+  expect(isTraceSecretKey('setcookie')).toBe(true);
+  expect(scrubTraceArtifactText('sessionid=one,two')).toBe('sessionid=<redacted>');
+  expect(scrubTraceArtifactText('sessionid=abc; tail=KEEPSECRET')).not.toContain('KEEPSECRET');
+  expect(scrubTraceArtifactText('setcookie=a=1; bar=HIDDEN')).not.toContain('HIDDEN');
+
+  // Leading adjacency between dashes and keyword still enters the PEM pass.
+  expect(scrubTraceArtifactText('-----_BEGIN PRIVATE KEY-----\nSECRET-U\n-----END PRIVATE KEY-----'))
+    .not.toContain('SECRET-U');
+  expect(scrubTraceArtifactText('-----2BEGIN PRIVATE KEY-----\nSECRET-2\n-----END PRIVATE KEY-----'))
+    .not.toContain('SECRET-2');
+
+  // Boundary precision: compact session regex stays anchored (no obsession match).
+  expect(isTraceSecretKey('obsessionid')).toBe(false);
+  expect(isTraceSecretKey('nonsessionids')).toBe(false);
+  expect(scrubTraceArtifactText('obsessionid=public-value')).toBe('obsessionid=public-value');
+});
+
+it('#4810 R6: an outside END must not swallow an adjacent private BEGIN', () => {
+  // No whitespace between the CERT END run and the glued private BEGIN.
+  const noSpace = '-----END CERTIFICATE----------BEGIN PRIVATE KEY-----\n\nSECRET-ADJACENT\n\n-----END PRIVATE KEY-----';
+  expect(scrubTraceArtifactText(noSpace)).not.toContain('SECRET-ADJACENT');
+  // A space before the END run but none between the run and BEGIN.
+  const malformed = '-----END CERTIFICATE -----BEGIN PRIVATE KEY-----\n\nSECRET-MALFORMED\n\n-----END PRIVATE KEY-----';
+  expect(scrubTraceArtifactText(malformed)).not.toContain('SECRET-MALFORMED');
+  // Glued keyword suffixes (`2BEGIN`/`_BEGIN`) must not be swallowed either.
+  expect(scrubTraceArtifactText('-----END CERT-----2BEGIN PRIVATE KEY-----\nSECRET-2\n-----END PRIVATE KEY-----'))
+    .not.toContain('SECRET-2');
+  expect(scrubTraceArtifactText('-----END CERT-----_BEGIN PRIVATE KEY-----\nSECRET-U\n-----END PRIVATE KEY-----'))
+    .not.toContain('SECRET-U');
+  // Legitimate whitespace-separated adjacent markers still redact the private block
+  // while keeping the non-private CERT prefix.
+  const legit = '-----END CERTIFICATE----- -----BEGIN PRIVATE KEY-----\nSECRET-OK\n-----END PRIVATE KEY-----';
+  const legitOut = scrubTraceArtifactText(legit);
+  expect(legitOut).not.toContain('SECRET-OK');
+  expect(legitOut).toContain('CERTIFICATE');
+});
+
+it('#4810 R7: forged glued END cannot close, arbitrary lead glue recognized, compact cookie classified', () => {
+  // A glued fake END (`XEND`/`_END`/`2END`/space-glue) is non-canonical and
+  // must not close the real block; material after it is still redacted.
+  for (const fakeEnd of ['XEND', '_END', '2END', ' END']) {
+    const input = `-----BEGIN PRIVATE KEY-----\nSECRET-BEFORE\n-----${fakeEnd} PRIVATE KEY-----\nSECRET-AFTER\n-----END PRIVATE KEY-----`;
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain('SECRET-BEFORE');
+    expect(out).not.toContain('SECRET-AFTER');
+  }
+  // Long alphabetic glue and punctuation glue before BEGIN are still recognized.
+  expect(scrubTraceArtifactText('-----ABCDEFGHIJKLMNOPQBEGIN PRIVATE KEY-----\nSECRET-LONG\n-----END PRIVATE KEY-----'))
+    .not.toContain('SECRET-LONG');
+  expect(scrubTraceArtifactText('-----!BEGIN PRIVATE KEY-----\nSECRET-BANG\n-----END PRIVATE KEY-----'))
+    .not.toContain('SECRET-BANG');
+
+  // Compact lowercase cookie forms are sensitive keys (raw + structured).
+  for (const key of ['requestcookie', 'httpcookie', 'setcookies', 'setcookie']) {
+    expect(isTraceSecretKey(key)).toBe(true);
+  }
+  expect(scrubTraceArtifactText('requestcookie=abc=1; bar=HIDDEN')).not.toContain('HIDDEN');
+  const encoded = encodeTraceArtifact(
+    { schemaVersion: 1, turnId: 'om_r7' },
+    { input: { requestcookie: 'a=1; b=secret' } },
+  );
+  expect(encoded).not.toContain('secret');
+});
+
+it('#4810 R8: prefix-glued END, one/two-dash declarations and request* compact SID keys', () => {
+  // A non-space char directly before the lead dash run makes the END malformed;
+  // it must not close the real block and leak material after it.
+  for (const prefix of ['X', '_', '2', '!', ' ']) {
+    const input = `-----BEGIN PRIVATE KEY-----\nBEFORE\n${prefix}-----END PRIVATE KEY-----\nAFTER-${prefix}\n-----END PRIVATE KEY-----`;
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain('BEFORE');
+    expect(out).not.toContain(`AFTER-${prefix}`);
+  }
+  // One/two-dash explicit PRIVATE KEY declarations still enter fail-closed.
+  expect(scrubTraceArtifactText('--BEGIN PRIVATE KEY--\nSECRET-TWO\n--END PRIVATE KEY--')).not.toContain('SECRET-TWO');
+  expect(scrubTraceArtifactText('-BEGIN PRIVATE KEY-\nSECRET-ONE\n-END PRIVATE KEY-')).not.toContain('SECRET-ONE');
+
+  // Compact request-prefixed session/SID compounds classify (raw + structured),
+  // while the embedded-morpheme negatives stay non-secret.
+  for (const key of ['requestsessionid', 'REQUESTSESSIONID', 'requestsessionids', 'requestsid', 'REQUESTSID']) {
+    expect(isTraceSecretKey(key)).toBe(true);
+  }
+  for (const key of ['obsessionid', 'nonsessionids', 'resid']) {
+    expect(isTraceSecretKey(key)).toBe(false);
+  }
+  expect(scrubTraceArtifactText('requestsessionid=OPAQUE-SECRET')).toBe('requestsessionid=<redacted>');
+  const enc = encodeTraceArtifact(
+    { schemaVersion: 1, turnId: 'om_r8' },
+    { input: { requestsessionid: 'OPAQUE-SECRET', requestsid: 'OPAQUE-SID' } },
+  );
+  expect(enc).not.toContain('OPAQUE-SECRET');
+  expect(enc).not.toContain('OPAQUE-SID');
+});
+
+it('#4810 R9: a historical long dash run must not hide a later short-dash block', () => {
+  // A `---` divider on a previous line must not make the lead lookup return
+  // null before considering the immediate `--BEGIN` run.
+  const divider = '---\n\n--BEGIN PRIVATE KEY--\n\nSECRET-AFTER-DIVIDER\n\n--END PRIVATE KEY--';
+  expect(scrubTraceArtifactText(divider)).not.toContain('SECRET-AFTER-DIVIDER');
+  // A prior canonical block followed by a one/two-dash block is also scrubbed.
+  const prior = '-----BEGIN PRIVATE KEY-----\nFIRST\n-----END PRIVATE KEY-----\n\n-BEGIN PRIVATE KEY-\nSECOND\n-END PRIVATE KEY-';
+  const priorOut = scrubTraceArtifactText(prior);
+  expect(priorOut).not.toContain('FIRST');
+  expect(priorOut).not.toContain('SECOND');
+});
+
+it('#4810 R10: bare nested private declaration, compact/glued labels and boundary-aware SID keys', () => {
+  // A dash-less nested BEGIN inside an active block must converge closed; the
+  // first ordinary END must not close the outer block early and leave material
+  // after it unredacted.
+  const bareNested = [
+    '-----BEGIN PRIVATE KEY-----',
+    'outer',
+    'BEGIN PRIVATE KEY-----',
+    'inner',
+    '-----END PRIVATE KEY-----',
+    'LEAK-AFTER',
+    '-----END PRIVATE KEY-----',
+  ].join('\n');
+  const bareNestedOut = scrubTraceArtifactText(bareNested);
+  for (const secret of ['outer', 'inner', 'LEAK-AFTER']) {
+    expect(bareNestedOut).not.toContain(secret);
+  }
+  // A dash-less private declaration while idle is a malformed private header.
+  const bareIdle = 'prefix\nBEGIN PRIVATE KEY-----\nSECRET-BARE\n-----END PRIVATE KEY-----';
+  expect(scrubTraceArtifactText(bareIdle)).not.toContain('SECRET-BARE');
+  // Separator punctuation between PRIVATE and KEY must still be recognized.
+  expect(scrubTraceArtifactText('BEGIN PRIVATE- KEY-----\nX')).not.toContain('X');
+
+  // Compact label without the space is a recognizable private block and is wiped.
+  const compact = '-----BEGIN PRIVATEKEY-----\nSECRET-NOSPACE\n-----END PRIVATEKEY-----';
+  const compactOut = scrubTraceArtifactText(compact);
+  expect(compactOut).not.toContain('SECRET-NOSPACE');
+  // A 1-2 dash run inside the label is punctuation, not the closing delimiter;
+  // the malformed header fails closed instead of truncating the label to PRIVATE.
+  const dashLabel = '-----BEGIN PRIVATE- KEY-----\nSECRET-DASHSP\n-----END PRIVATE KEY-----';
+  expect(scrubTraceArtifactText(dashLabel)).not.toContain('SECRET-DASHSP');
+  const underLabel = '-----BEGIN PRIVATE_KEY-----\nSECRET-US\n-----END PRIVATE_KEY-----';
+  expect(scrubTraceArtifactText(underLabel)).not.toContain('SECRET-US');
+
+  // Negative controls: certificates, public keys and ordinary prose survive.
+  const cert = '-----BEGIN CERTIFICATE-----\nMIIBfakeCERT\n-----END CERTIFICATE-----\n';
+  expect(scrubTraceArtifactText(cert)).toBe(cert);
+  const pub = '-----BEGIN PUBLIC KEY-----\nMFkwEwYH\n-----END PUBLIC KEY-----\n';
+  expect(scrubTraceArtifactText(pub)).toBe(pub);
+  expect(scrubTraceArtifactText('ordinary text mentions BEGIN but no key block'))
+    .toBe('ordinary text mentions BEGIN but no key block');
+
+  // Boundary-aware compact SID classification: camelCase already splits these,
+  // so the stem's final `s` must not be re-glued into a fake `sid` morpheme.
+  // The same holds for the all-lowercase compact forms, where an arbitrary
+  // `*sid` suffix would otherwise accept every `<stem>s+id` word.
+  for (const key of [
+    'hasId', 'hasID', 'thisId', 'statusId', 'possessionId', 'possessionIds',
+    'hasid', 'hasids', 'thisid', 'thisids', 'statusid', 'statusids',
+    'possessionid', 'possessionids', 'obsessionid', 'nonsessionids', 'resid',
+  ]) {
+    expect(isTraceSecretKey(key)).toBe(false);
+  }
+  // The explicitly supported compact session/SID carriers stay classified,
+  // including when a separator prefix reaches the compact carrier segment.
+  for (const key of [
+    'requestsessionid', 'REQUESTSESSIONID', 'requestsessionids', 'requestsid',
+    'REQUESTSID', 'requestsids', 'x-requestsid',
+  ]) {
+    expect(isTraceSecretKey(key)).toBe(true);
+  }
+  // Raw assignment values for ordinary IDs are preserved verbatim.
+  expect(scrubTraceArtifactText('hasId=false next=public')).toBe('hasId=false next=public');
+  expect(scrubTraceArtifactText('statusId=public-value')).toBe('statusId=public-value');
+  // Structured encoding must not replace these ordinary fields wholesale.
+  const enc = encodeTraceArtifact(
+    { schemaVersion: 1, turnId: 'om_r10' },
+    { input: { hasId: false, statusId: 'public-value', possessionId: 42, requestsid: 'OPAQUE-SID' } },
+  );
+  const parsed = JSON.parse(enc.replace(/\n$/, '')) as { input: Record<string, unknown> };
+  expect(parsed.input.hasId).toBe(false);
+  expect(parsed.input.statusId).toBe('public-value');
+  expect(parsed.input.possessionId).toBe(42);
+  expect(parsed.input.requestsid).toBe('<redacted>');
+  expect(enc).not.toContain('OPAQUE-SID');
+
+  // Cross-line lead resolution must stay linear: the old per-keyword slice of
+  // the long preceding line was O(n^2) (~2.3s at ~960KB). Generous budget only
+  // trips a quadratic regression.
+  const crossLine = '---' + 'A'.repeat(480_000) + '\n' + 'BEGIN '.repeat(80_000);
+  const t0 = Date.now();
+  scrubTraceArtifactText(crossLine);
+  expect(Date.now() - t0).toBeLessThan(2000);
+});
+
+it('#4810 R11: a private label behind an arbitrarily long bare-BEGIN glue prefix is still nested fail-closed', () => {
+  // review 6276249977: the R10 fixed 96-char bare window missed PRIVATE KEY once
+  // the glue prefix pushed it past the cap; the bare nested BEGIN was ignored and
+  // the first ordinary END closed the outer block early, leaking LEAK-AFTER.
+  // The per-line full declaration cache removes the cap.
+  for (const pad of [64, 88, 89, 96, 120, 256, 1000, 4000]) {
+    const bareLine = `BEGIN ${'A'.repeat(pad)} PRIVATE KEY`;
+    const input = [
+      '-----BEGIN PRIVATE KEY-----',
+      'outer',
+      bareLine,
+      'inner',
+      '-----END PRIVATE KEY-----',
+      `LEAK-AFTER-${pad}`,
+      '-----END PRIVATE KEY-----',
+    ].join('\n');
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain('outer');
+    expect(out).not.toContain('inner');
+    expect(out).not.toContain(`LEAK-AFTER-${pad}`);
+  }
+  // Same bypass with compact/glued label forms behind a long prefix.
+  for (const label of ['PRIVATEKEY', 'PRIVATE- KEY', 'PRIVATE_KEY']) {
+    const input = `-----BEGIN PRIVATE KEY-----\nouter\nBEGIN ${'B'.repeat(200)} ${label}\ninner\n-----END PRIVATE KEY-----\nLEAK-X\n-----END PRIVATE KEY-----`;
+    expect(scrubTraceArtifactText(input)).not.toContain('LEAK-X');
+  }
+  // Ordinary prose on a long line without a private declaration stays intact.
+  const prose = `BEGIN ${"z".repeat(4000)} nothing secret here`;
+  expect(scrubTraceArtifactText(prose)).toBe(prose);
+
+  // Dense bare keywords on one very long non-private line must stay linear:
+  // the declaration test is cached per line, not rescanned per keyword.
+  const dense = `BEGIN ${"A".repeat(4000)}\n` + 'BEGIN '.repeat(40_000);
+  const t0 = Date.now();
+  const out = scrubTraceArtifactText(dense);
+  expect(Date.now() - t0).toBeLessThan(2000);
+  expect(out).toBe(dense);
+});
+
+it('#4810 R12: bare-path keyword boundaries and declaration position avoid prose over-redaction', () => {
+  // review 6276375021: the line-level PRIVATEKEY cache plus an unanchored
+  // BEGIN match swallowed ordinary sentences whose BEGIN is inside a word
+  // (BEGINNING/beginner) or whose PRIVATE KEY mention is prose, not the label.
+  const proseNegatives = [
+    'BEGINNING notes about a private key\n\nstatus=ok\n',
+    'A BEGINNING note about a private key',
+    'beginner guide to a private key',
+    'the BEGINNING of a private key story',
+    'BEGIN NOTE: the private key was rotated',
+    'BEGIN the private key migration notes',
+    'BEGINNING a private-key review is scheduled',
+    'mention BEGINNER and a public key in the same line',
+  ];
+  for (const text of proseNegatives) {
+    expect(scrubTraceArtifactText(text)).toBe(text);
+  }
+  // Public-key material is never a private declaration for the bare path.
+  const pubProse = 'BEGIN PUBLIC KEY notes for the rotation run';
+  expect(scrubTraceArtifactText(pubProse)).toBe(pubProse);
+  const pubBlock = '-----BEGIN PUBLIC KEY-----\nMFkwEwYH\n-----END PUBLIC KEY-----\n';
+  expect(scrubTraceArtifactText(pubBlock)).toBe(pubBlock);
+
+  // True bare private declarations still fail closed, including long label glue
+  // and digit/underscore adjacency (only *letter* adjacency is in-word).
+  const barePositives = [
+    'BEGIN PRIVATE KEY',
+    `BEGIN ${'A'.repeat(1000)} PRIVATE KEY`,
+    'BEGIN PRIVATEKEY',
+    'BEGIN PRIVATE- KEY',
+    'BEGIN PRIVATE_KEY',
+    'BEGIN2 PRIVATE KEY',
+    'BEGIN_PRIVATE KEY',
+  ];
+  for (const bare of barePositives) {
+    const input = [
+      '-----BEGIN PRIVATE KEY-----',
+      'outer',
+      `${bare}-----`,
+      'inner',
+      '-----END PRIVATE KEY-----',
+      'LEAK-AFTER',
+      '-----END PRIVATE KEY-----',
+    ].join('\n');
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain('LEAK-AFTER');
+    expect(out).not.toContain('inner');
+  }
+  // A terminal KEY is required: trailing label words mean prose even when BEGIN
+  // is standalone and the label charset matches.
+  expect(scrubTraceArtifactText('BEGIN PRIVATE KEY migration notes')).toBe('BEGIN PRIVATE KEY migration notes');
+});
+
+it('#4810 R13: bare marker with closing dashes plus trailing comment fails closed; KEY suffix is cached per line', () => {
+  // review 6276634211 P2-1: `BEGIN PRIVATE KEY----- trailing-comment` is marker
+  // form (a closing dash run) with malformed trailing content; it must be treated
+  // as a nested malformed declaration and converge closed, not be dismissed as
+  // prose and leak material after the first END.
+  for (const tail of ['trailing-comment', 'was rotated', 'x']) {
+    const input = [
+      '-----BEGIN PRIVATE KEY-----',
+      'outer',
+      `BEGIN PRIVATE KEY----- ${tail}`,
+      'inner',
+      '-----END PRIVATE KEY-----',
+      `LEAK-${tail}`,
+      '-----END PRIVATE KEY-----',
+    ].join('\n');
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain(`LEAK-${tail}`);
+    expect(out).not.toContain('inner');
+  }
+  // A space before the closing run is still marker form.
+  const spacedClose = '-----BEGIN PRIVATE KEY-----\no\nBEGIN PRIVATE KEY ----- note\ni\n-----END PRIVATE KEY-----\nLEAK-SPACE\n-----END PRIVATE KEY-----';
+  expect(scrubTraceArtifactText(spacedClose)).not.toContain('LEAK-SPACE');
+  // Dash-less prose with trailing words stays intact (the R12 precision bound).
+  for (const text of [
+    'BEGIN the private key was rotated',
+    'BEGIN PRIVATE KEY migration notes',
+    'BEGINNING notes about a private key',
+  ]) {
+    expect(scrubTraceArtifactText(text)).toBe(text);
+  }
+
+  // P2-2: with many bare keywords before a late KEY and a long non-alphanumeric
+  // tail whose first letter is far away, the KEY-suffix scan must be computed
+  // once per line, not sliced/scanned per keyword (the old inline regex was
+  // quadratic on Node: ~3.1s at ~216KB). The trailing X makes the line
+  // non-terminal prose, so the fixed result is the input unchanged.
+  const quadraticShape = 'BEGIN '.repeat(16_000) + 'PRIVATE KEY' + ' '.repeat(120_000) + 'X';
+  const t0 = Date.now();
+  const out = scrubTraceArtifactText(quadraticShape);
+  expect(Date.now() - t0).toBeLessThan(2000);
+  expect(out).toBe(quadraticShape);
+
+  // A long tail AFTER a closing run must not rescale either; marker form wins and
+  // the whole nested region converges closed.
+  const markerPerf = 'BEGIN '.repeat(40_000) + 'PRIVATE KEY----- ' + 'C'.repeat(240_000);
+  const t1 = Date.now();
+  const markerOut = scrubTraceArtifactText('-----BEGIN PRIVATE KEY-----\n' + markerPerf + '\n-----END PRIVATE KEY-----');
+  expect(Date.now() - t1).toBeLessThan(2000);
+  expect(markerOut).not.toContain('C'.repeat(64));
+});
+
+it('#4810 R14: letter-glued BEGIN is prose while idle but a nested declaration inside an active block closes', () => {
+  // review 6276762045: the word-boundary guard must be state-aware. Outside a
+  // block the NO-dash glued phrase `XBEGIN PRIVATE KEY` and `BEGINNING …` are
+  // prose and stay intact. A glued marker WITH a closing dash run is marker
+  // evidence (see R16) and is not exempted here.
+  const idleProse = [
+    'XBEGIN PRIVATE KEY',
+    'BEGINX PRIVATE KEY',
+    'BEGINNING notes about a private key',
+    'ABEGIN PRIVATE KEY at end',
+  ];
+  for (const text of idleProse) {
+    expect(scrubTraceArtifactText(text)).toBe(text);
+  }
+  const activeGlued: Array<[string, string]> = [
+    ['XBEGIN PRIVATE KEY', 'LEAK-A'],
+    ['BEGINX PRIVATE KEY', 'LEAK-B'],
+    ['XBEGIN PRIVATE KEY-----', 'LEAK-C'],
+    ['BEGINX PRIVATE KEY----- trailing', 'LEAK-D'],
+  ];
+  for (const [bare, secret] of activeGlued) {
+    const input = [
+      '-----BEGIN PRIVATE KEY-----',
+      'outer',
+      bare,
+      'inner',
+      '-----END PRIVATE KEY-----',
+      secret,
+      '-----END PRIVATE KEY-----',
+    ].join('\n');
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain(secret);
+    expect(out).not.toContain('inner');
+  }
+  // Digit/underscore adjacency is not a letter word: still malformed markers in
+  // both states (already covered in R12, pinned here against the state split).
+  expect(scrubTraceArtifactText('BEGIN2 PRIVATE KEY')).not.toContain('PRIVATE KEY');
+});
+
+it('#4810 R15: a non-eligible first KEY must not preempt a later marker-closed KEY', () => {
+  // review 6276929164: binding the first PRIVATEKEY after the keyword leaked when
+  // that first KEY was prose (not terminal, no closing dash) but a later KEY had a
+  // clear closing run. The cache keeps the precomputed ELIGIBLE sequence and the
+  // parser binary-searches it, so the later closed KEY binds.
+  const forms = [
+    'BEGIN PRIVATE KEY migration PRIVATE KEY----- trailing',
+    'BEGIN PRIVATE KEY; PRIVATE KEY-----',
+    'BEGIN PRIVATE KEY PRIVATE KEY-----',
+  ];
+  forms.forEach((bare, i) => {
+    const secret = `LEAK-R15-${i}`;
+    const input = [
+      '-----BEGIN PRIVATE KEY-----',
+      'outer',
+      bare,
+      'inner',
+      '-----END PRIVATE KEY-----',
+      secret,
+      '-----END PRIVATE KEY-----',
+    ].join('\n');
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain(secret);
+    expect(out).not.toContain('inner');
+  });
+  // Idle dash-less prose with a non-eligible first KEY stays intact.
+  expect(scrubTraceArtifactText('BEGIN PRIVATE KEY migration notes')).toBe('BEGIN PRIVATE KEY migration notes');
+
+  // Many non-eligible KEYs before one eligible closed KEY stay linear: the parser
+  // binary-searches the eligible sequence instead of skipping each occurrence.
+  const many = 'BEGIN ' + 'PRIVATE KEY words '.repeat(20_000) + 'PRIVATE KEY-----';
+  const t0 = Date.now();
+  const out = scrubTraceArtifactText('-----BEGIN PRIVATE KEY-----\n' + many + '\n-----END PRIVATE KEY-----');
+  expect(Date.now() - t0).toBeLessThan(2000);
+  expect(out).not.toContain('words');
+});
+
+it('#4810 R16: marker-form evidence overrides the idle glued exemption; 1-2 dash closes are malformed markers', () => {
+  // review 6277087507 P2-1: a letter-glued BEGIN with a closing dash run plus a
+  // body and matching END is a complete block, not prose; the idle wordGlued
+  // exemption must yield to markerForm evidence.
+  const gluedBlocks: Array<[string, string]> = [
+    ['XBEGIN PRIVATE KEY-----', 'SECRET-MATERIAL-X'],
+    ['BEGINX PRIVATE KEY-----', 'SECRET-MATERIAL-Y'],
+  ];
+  for (const [head, secret] of gluedBlocks) {
+    const input = `${head}\n\n${secret}\n\n-----END PRIVATE KEY-----\n`;
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain(secret);
+    expect(out).not.toContain('PRIVATE KEY-----');
+  }
+  // The no-dash glued phrase and word-internal prose remain preserved idle.
+  expect(scrubTraceArtifactText('XBEGIN PRIVATE KEY')).toBe('XBEGIN PRIVATE KEY');
+  expect(scrubTraceArtifactText('BEGINNING notes about a private key')).toBe('BEGINNING notes about a private key');
+
+  // P2-2: any non-empty closing dash run (1/2/3) followed by trailing text is a
+  // malformed marker and must converge closed in an active nested template.
+  for (const dashes of [1, 2, 3, 5]) {
+    const bare = `BEGIN PRIVATE KEY${'-'.repeat(dashes)} trailing`;
+    const secret = `SHORT-D${dashes}`;
+    const input = [
+      '-----BEGIN PRIVATE KEY-----',
+      'outer',
+      bare,
+      'inner',
+      '-----END PRIVATE KEY-----',
+      secret,
+      '-----END PRIVATE KEY-----',
+    ].join('\n');
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain(secret);
+  }
+  // Dash-less trailing prose stays preserved (the precision bound).
+  expect(scrubTraceArtifactText('BEGIN PRIVATE KEY trailing words')).toBe('BEGIN PRIVATE KEY trailing words');
+});
+
+it('#4810 R17: strict END whitespace, active non-private nesting, and idle END confirmation', () => {
+  // review 6277482049 P2-1: whitespace-structural differences must not fold a
+  // malformed END into a clean label match.
+  const malformedEnds = [
+    '-----END PRIVATE KEY -----', // space before closing dashes
+    '-----END  PRIVATE KEY-----', // double space after keyword
+  ];
+  malformedEnds.forEach((end, i) => {
+    const secret = `LEAK-WS-${i}`;
+    const input = `-----BEGIN PRIVATE KEY-----\ninner\n${end}\n${secret}\n`;
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain(secret);
+    expect(out).not.toContain('inner');
+  });
+
+  // P2-2: a bare non-private nested BEGIN inside an active block must close.
+  for (const nested of ['BEGIN PUBLIC KEY', 'BEGIN CERTIFICATE']) {
+    const secret = `LEAK-NP-${nested.replace(/\s/g, '')}`;
+    const input = [
+      '-----BEGIN PRIVATE KEY-----', 'outer', nested, 'inner',
+      '-----END PRIVATE KEY-----', secret,
+    ].join('\n');
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain(secret);
+    expect(out).not.toContain('inner');
+  }
+  // Crammed non-private adjacent marker must not bypass the active guard.
+  const cram = '-----BEGIN PRIVATE KEY-----\nouter\n-----END CERTIFICATE-----BEGIN PUBLIC KEY-----\ninner\n-----END PRIVATE KEY-----\nLEAK-CRAM';
+  expect(scrubTraceArtifactText(cram)).not.toContain('LEAK-CRAM');
+
+  // P2-3: a later canonical matching END confirms a loose idle BEGIN.
+  const idleCases = [
+    'XBEGIN PRIVATE KEY\n\nLEAK-IDLE-GLUED\n\n-----END PRIVATE KEY-----',
+    'BEGIN PRIVATE KEY migration\n\nLEAK-IDLE-TRAILING\n\n-----END PRIVATE KEY-----',
+  ];
+  for (const input of idleCases) {
+    expect(scrubTraceArtifactText(input)).not.toContain('LEAK-IDLE');
+  }
+  // Without the confirming END the same loose phrases stay prose.
+  expect(scrubTraceArtifactText('XBEGIN PRIVATE KEY')).toBe('XBEGIN PRIVATE KEY');
+  expect(scrubTraceArtifactText('BEGIN PRIVATE KEY migration notes')).toBe('BEGIN PRIVATE KEY migration notes');
+  expect(scrubTraceArtifactText('BEGINNING notes about a private key')).toBe('BEGINNING notes about a private key');
+});
+
+it('#4810 R18: active glued non-private nesting and earliest idle pending anchor', () => {
+  // review 6277768936 P2-1: letter-glued non-private markers with dash form
+  // inside an active block must still converge.
+  for (const nested of ['XBEGIN PUBLIC KEY-----', 'BEGINX CERTIFICATE-----', 'XBEGIN PUBLIC KEY']) {
+    const secret = `LEAK-GLUED-${nested.replace(/[^A-Z]/g, '').slice(0, 8)}`;
+    const input = [
+      '-----BEGIN PRIVATE KEY-----', 'outer', nested, 'inner',
+      '-----END PRIVATE KEY-----', secret,
+    ].join('\n');
+    expect(scrubTraceArtifactText(input)).not.toContain(secret);
+  }
+  // Idle glued prose without block evidence stays intact.
+  expect(scrubTraceArtifactText('XBEGIN PUBLIC KEY')).toBe('XBEGIN PUBLIC KEY');
+
+  // P2-2a: two loose candidates then one END must redact from the EARLIEST
+  // anchor, so the first candidate's secret cannot survive.
+  const twoPending = [
+    'XBEGIN PRIVATE KEY',
+    'FIRST-PENDING-SECRET',
+    'BEGIN PRIVATE KEY migration',
+    'SECOND-STUFF',
+    '-----END PRIVATE KEY-----',
+  ].join('\n');
+  const twoOut = scrubTraceArtifactText(twoPending);
+  expect(twoOut).not.toContain('FIRST-PENDING-SECRET');
+  expect(twoOut).not.toContain('SECOND-STUFF');
+
+  // P2-2b: a loose candidate followed by a new canonical block must not drop
+  // the earlier anchor when the canonical BEGIN opens.
+  const pendingThenBlock = [
+    'XBEGIN PRIVATE KEY',
+    'OLD-PENDING-SECRET',
+    '-----BEGIN PRIVATE KEY-----',
+    'NEWBLOCK',
+    '-----END PRIVATE KEY-----',
+    'AFTER',
+  ].join('\n');
+  expect(scrubTraceArtifactText(pendingThenBlock)).not.toContain('OLD-PENDING-SECRET');
+});
+
+it('#4810 R19: pending ordering, split/CR/PGP markers, and newline-dense memory', () => {
+  // review 6278163720 P2-1: an abnormal private marker after a pending anchor
+  // must still redact from the earliest anchor (ordering must not depend on the
+  // canonical branch).
+  const pendingThenNonCanon = [
+    'XBEGIN PRIVATE KEY',
+    'OLD-PENDING-SECRET',
+    'BEGIN PRIVATE KEY-----',
+    'X',
+    '-----END PRIVATE KEY-----',
+  ].join('\n');
+  expect(scrubTraceArtifactText(pendingThenNonCanon)).not.toContain('OLD-PENDING-SECRET');
+  const pendingThenAdjacent = [
+    'XBEGIN PRIVATE KEY',
+    'OLD-PENDING-SECRET2',
+    '-----END CERTIFICATE-----BEGIN PRIVATE KEY-----',
+    'X',
+    '-----END PRIVATE KEY-----',
+  ].join('\n');
+  expect(scrubTraceArtifactText(pendingThenAdjacent)).not.toContain('OLD-PENDING-SECRET2');
+
+  // P2-2a: split header with the label on the next line.
+  const split = '-----BEGIN\nPRIVATE KEY-----\nSPLIT-BODY-SECRET\n-----END PRIVATE KEY-----\n';
+  expect(scrubTraceArtifactText(split)).not.toContain('SPLIT-BODY-SECRET');
+
+  // P2-2b: CR-only line endings delimit the declaration from its body.
+  expect(scrubTraceArtifactText('BEGIN PRIVATE KEY\rSECRET-CR-ONLY\r')).not.toContain('SECRET-CR-ONLY');
+  // CRLF still works.
+  expect(scrubTraceArtifactText('BEGIN PRIVATE KEY\r\nSECRET-CRLF\r\n')).not.toContain('SECRET-CRLF');
+
+  // P2-2c: multi-word PGP label whose close run follows BLOCK.
+  const pgp = 'BEGIN PGP PRIVATE KEY BLOCK-----\nPGP-BODY-SECRET\n';
+  expect(scrubTraceArtifactText(pgp)).not.toContain('PGP-BODY-SECRET');
+
+  // Controls remain prose.
+  expect(scrubTraceArtifactText('BEGINNING notes about a private key')).toBe('BEGINNING notes about a private key');
+  expect(scrubTraceArtifactText('XBEGIN PRIVATE KEY')).toBe('XBEGIN PRIVATE KEY');
+  expect(scrubTraceArtifactText('BEGIN PRIVATE KEY migration notes')).toBe('BEGIN PRIVATE KEY migration notes');
+
+  // P2-3: newline-dense input must stay linear and unchanged (sparse per-line
+  // caches must not retain an array per line). Generous budget only trips a
+  // quadratic/allocation regression.
+  const dense = '\n'.repeat(500_000);
+  const t0 = Date.now();
+  const denseOut = scrubTraceArtifactText(dense);
+  expect(Date.now() - t0).toBeLessThan(2000);
+  expect(denseOut).toBe(dense);
+});
+
+it('#4810 R20: cross-line PARTIAL private labels continue across line boundaries', () => {
+  // review 6278500135: continuation must trigger on a partial first-line label,
+  // not only an empty one. Prefix x line-break x completion, across LF/CRLF/CR.
+  const eols = ['\n', '\r\n', '\r'];
+  const templates: Array<[string, string]> = [
+    ['-----BEGIN PRIVATE{E}KEY-----{E}SECRET-DASH{E}-----END PRIVATE KEY-----', 'SECRET-DASH'],
+    ['-----BEGIN PRIVATE{E}{E}KEY-----{E}SECRET-BLANK{E}-----END PRIVATE KEY-----', 'SECRET-BLANK'],
+    ['BEGIN PRIVATE{E}KEY{E}SECRET-BARE', 'SECRET-BARE'],
+    ['BEGIN PGP{E}PRIVATE KEY BLOCK-----{E}SECRET-PGP1', 'SECRET-PGP1'],
+    ['BEGIN PGP PRIVATE{E}KEY BLOCK-----{E}SECRET-PGP2', 'SECRET-PGP2'],
+  ];
+  for (const [tmpl, secret] of templates) {
+    for (const e of eols) {
+      const input = tmpl.split('{E}').join(e);
+      expect(scrubTraceArtifactText(input)).not.toContain(secret);
+    }
+  }
+  // Prose controls without a completing KEY stay intact.
+  expect(scrubTraceArtifactText('BEGINNING notes about a private key')).toBe('BEGINNING notes about a private key');
+  expect(scrubTraceArtifactText('XBEGIN PRIVATE KEY')).toBe('XBEGIN PRIVATE KEY');
+  expect(scrubTraceArtifactText('BEGIN PRIVATE NOTE migration')).toBe('BEGIN PRIVATE NOTE migration');
+});
+
+it('#4810 R21: same-line converging private BEGIN anchors to earliest pending start', () => {
+  // review 6278595705: a glued loose candidate followed on the SAME line by a
+  // second eligible bare BEGIN must redact the whole span from the earliest
+  // pending anchor, not from the second BEGIN (which left `LEAKME`).
+  const sameLine = 'XBEGIN PRIVATE KEY LEAKME BEGIN PRIVATE KEY';
+  const out = scrubTraceArtifactText(sameLine);
+  expect(out).not.toContain('LEAKME');
+  expect(out).not.toContain('PRIVATE KEY');
+
+  // With a closing dash run the earlier key itself is marker-closed and converges.
+  expect(scrubTraceArtifactText('XBEGIN PRIVATE KEY LEAKME2 BEGIN PRIVATE KEY-----')).not.toContain('LEAKME2');
+
+  // The dense same-line repeated deferred BEGIN words stay prose (R13/R18 guard).
+  const dense = 'BEGIN '.repeat(16_000) + 'PRIVATE KEY' + ' '.repeat(120_000) + 'X';
+  const t0 = Date.now();
+  expect(scrubTraceArtifactText(dense)).toBe(dense);
+  expect(Date.now() - t0).toBeLessThan(2000);
+
+  // A later-line overlap still anchors earliest.
+  const laterLine = ['XBEGIN PRIVATE KEY', 'FIRST-SECRET', 'BEGIN PRIVATE KEY-----'].join('\n');
+  expect(scrubTraceArtifactText(laterLine)).not.toContain('FIRST-SECRET');
+  // Pure prose controls remain.
+  expect(scrubTraceArtifactText('XBEGIN PRIVATE KEY')).toBe('XBEGIN PRIVATE KEY');
+});
+
+it('#4810 R22: recognized split at EOF truncates; continuation cap exhaustion fails closed', () => {
+  // review 6278757022 P2-1: a word-glued cross-line split with no close/END is a
+  // truncated private declaration, not pending prose that survives to EOF.
+  expect(scrubTraceArtifactText('XBEGIN PRIVATE\nKEY\nSECRET-GLUED-EOF')).not.toContain('SECRET-GLUED-EOF');
+  expect(scrubTraceArtifactText('BEGINNING PRIVATE\nKEY\nSECRET-BEGINNING-EOF')).not.toContain('SECRET-BEGINNING-EOF');
+  // The single-line glued prose control is still preserved.
+  expect(scrubTraceArtifactText('XBEGIN PRIVATE KEY')).toBe('XBEGIN PRIVATE KEY');
+
+  // P2-2: more than the continuation line budget between BEGIN and PRIVATE KEY
+  // must fail closed at the recognizable dash-led start.
+  const dashCap = '-----BEGIN\n' + 'GLUELINE\n'.repeat(12) + 'PRIVATE KEY-----\nSECRET-DASH-CAP\n-----END PRIVATE KEY-----';
+  expect(scrubTraceArtifactText(dashCap)).not.toContain('SECRET-DASH-CAP');
+
+  // Long cross-line glue past the lookahead budget after a private prefix must
+  // truncate -> fail closed (the bound is exhausted on a private-shaped label).
+  const bareLongGlue = 'BEGIN PRIVATE\n' + 'A'.repeat(3000) + '\nKEY\nSECRET-BARE-LONG';
+  expect(scrubTraceArtifactText(bareLongGlue)).not.toContain('SECRET-BARE-LONG');
+
+  // Dense non-private BEGIN keywords stay linear and unchanged (no per-keyword
+  // whole-line slice / helper storm).
+  const dense = 'BEGIN ' + 'A'.repeat(4000) + '\n' + 'BEGIN '.repeat(40_000);
+  const t0 = Date.now();
+  expect(scrubTraceArtifactText(dense)).toBe(dense);
+  expect(Date.now() - t0).toBeLessThan(2000);
+});
+
+it('#4810 R23: base64 BEGIN substring is not nested; cross-line trailing prose defers', () => {
+  // review 6279045986 P2-1: an unclassified BEGIN inside legal base64 body must
+  // not trigger fail-closed-to-EOF; the real END closes and AFTER survives.
+  const base64 = '-----BEGIN PRIVATE KEY-----\n\nAAABEGINCCC\n\n-----END PRIVATE KEY-----\n\nAFTER';
+  expect(scrubTraceArtifactText(base64)).toBe('<redacted>\n\nAFTER');
+  // A glued marker that DOES carry label/dash evidence still converges in active.
+  const gluedDecl = '-----BEGIN PRIVATE KEY-----\nouter\nXBEGIN PUBLIC KEY-----\ninner\n-----END PRIVATE KEY-----\nLEAK-GLUE';
+  expect(scrubTraceArtifactText(gluedDecl)).not.toContain('LEAK-GLUE');
+  // A base64-style glued substring with no label evidence does not.
+  const b64 = '-----BEGIN PRIVATE KEY-----\nAAABEGINCCC\n-----END PRIVATE KEY-----\nKEEP';
+  expect(scrubTraceArtifactText(b64)).toBe('<redacted>\nKEEP');
+
+  // P2-2: cross-line completion followed by trailing label prose is the split
+  // analogue of the single-line deferred case and stays preserved.
+  expect(scrubTraceArtifactText('BEGIN PRIVATE\n\nKEY migration notes')).toBe('BEGIN PRIVATE\n\nKEY migration notes');
+  // A clean cross-line label (KEY ends the line) still redacts.
+  expect(scrubTraceArtifactText('XBEGIN PRIVATE\nKEY\nSECRET-CLEAN-SPLIT')).not.toContain('SECRET-CLEAN-SPLIT');
+});
+
+it('#4810 R24: structural index fixes long glue, base64 adjacency, CR canonical and dotted keys', () => {
+  // review 6279717424 P2-1: glued label evidence beyond the old 96-char window.
+  const beyond = [
+    '-----BEGIN PRIVATE KEY-----', 'outer', `XBEGIN ${'A'.repeat(200)} PUBLIC KEY`,
+    'inner', '-----END PRIVATE KEY-----', 'LEAK-BEYOND-WINDOW', '-----END PRIVATE KEY-----',
+  ].join('\n');
+  expect(scrubTraceArtifactText(beyond)).not.toContain('LEAK-BEYOND-WINDOW');
+
+  // P2-2: non-empty ordinary glue on the bare split first line still continues.
+  const nonblank = 'BEGIN ' + 'A'.repeat(100) + '\nPRIVATE\nKEY\nSECRET-NONBLANK-SPLIT\n-----END PRIVATE KEY-----';
+  expect(scrubTraceArtifactText(nonblank)).not.toContain('SECRET-NONBLANK-SPLIT');
+
+  // P2-3: base64 variants with incidental EC / digit adjacency keep AFTER.
+  for (const body of ['AAABEGINECCC', '1BEGIN0=', 'AAABEGINCCC']) {
+    const o = scrubTraceArtifactText(`-----BEGIN PRIVATE KEY-----\n\n${body}\n\n-----END PRIVATE KEY-----\n\nAFTER`);
+    expect(o.endsWith('\nAFTER')).toBe(true);
+    expect(o).not.toContain(body);
+  }
+
+  // P2-4: non-private PUBLIC split is preserved with trailing public text.
+  const pub = '-----BEGIN PUBLIC KEY\nMFkwEwYH\n-----END PUBLIC KEY-----\nAFTER-PUBLIC';
+  expect(scrubTraceArtifactText(pub)).toBe(pub);
+
+  // P2-5: CR-only complete canonical PEM closes and keeps post-block text.
+  const cr = '-----BEGIN PRIVATE KEY-----\rSECRET-CR\r-----END PRIVATE KEY-----\rAFTER-CR';
+  const crOut = scrubTraceArtifactText(cr);
+  expect(crOut).not.toContain('SECRET-CR');
+  expect(crOut).toContain('AFTER-CR');
+
+  // P2-6: flattened dotted session/SID keys classify; ordinary status.id stays.
+  expect(isTraceSecretKey('session.id')).toBe(true);
+  expect(isTraceSecretKey('request.sid')).toBe(true);
+  expect(isTraceSecretKey('status.id')).toBe(false);
+  const enc = encodeTraceArtifact({ schemaVersion: 1, turnId: 'om_r24' }, {
+    input: { 'session.id': 'DOT-A', 'request.sid': 'DOT-B', 'status.id': 'KEEP' },
+  });
+  expect(enc).not.toContain('DOT-A');
+  expect(enc).not.toContain('DOT-B');
+  expect(enc).toContain('KEEP');
+
+  // P2-7: dense repeated glued BEGIN stays linear and unchanged.
+  const repeated = 'XBEGIN '.repeat(16_000);
+  const t0 = Date.now();
+  expect(scrubTraceArtifactText(repeated)).toBe(repeated);
+  expect(Date.now() - t0).toBeLessThan(2000);
+  const dense = 'BEGIN '.repeat(16_000) + 'PRIVATE';
+  const t1 = Date.now();
+  expect(scrubTraceArtifactText(dense)).toBe(dense);
+  expect(Date.now() - t1).toBeLessThan(2000);
+});
+
+it('#4810 R25: per-candidate split resolution, marker exclusion, truncation contract and multiline escaped quotes', () => {
+  // review 6282723377 P2-1: a leading base64/prose BEGIN on the same line must
+  // not mask the later real split BEGIN (resolution is per candidate offset).
+  const multiBegin = [
+    '1BEGIN0= BEGIN \nPRIVATE\nKEY\nSECRET-FIRST-STRICT-B64\n-----END PRIVATE KEY-----',
+    'BEGINNING BEGIN \nPRIVATE\nKEY\nSECRET-BEGINNING-FIRST\n-----END PRIVATE KEY-----',
+    'AAABEGINCCC BEGIN \nPRIVATE\nKEY\nSECRET-AAA-FIRST\n-----END PRIVATE KEY-----',
+    // An earlier same-line PRIVATE KEY phrase must not suppress a later BEGIN's
+    // cross-line completion.
+    'PRIVATE KEY reference BEGIN PRIVATE\nKEY\nSECRET-SPLIT-REFERENCE\n-----END PRIVATE KEY-----',
+  ];
+  for (const input of multiBegin) {
+    expect(scrubTraceArtifactText(input)).not.toContain('SECRET-');
+  }
+  // No closing END: these pin the per-candidate resolver itself (the orphan-END
+  // backstop is absent), so a first-BEGIN-only cache would leak.
+  expect(scrubTraceArtifactText('1BEGIN0= BEGIN \nPRIVATE\nKEY\nSECRET-1A-NOEND')).not.toContain('SECRET-1A-NOEND');
+  expect(scrubTraceArtifactText('PRIVATE KEY reference BEGIN PRIVATE\nKEY\nSECRET-1B-NOEND')).not.toContain('SECRET-1B-NOEND');
+
+  // P2-2: a cross-line BEGIN scan must not borrow the real END's PRIVATE KEY to
+  // complete its label. `/BEGIN/A` is valid 8-char base64; the clean block must
+  // close at its real END and keep the post-block tail.
+  const slashB64 = '-----BEGIN PRIVATE KEY-----\n/BEGIN/A\n-----END PRIVATE KEY-----\nAFTER-SLASH-BASE64';
+  expect(scrubTraceArtifactText(slashB64)).toBe('<redacted>\nAFTER-SLASH-BASE64');
+  // Positive control: the same shape with a non-slash base64 token is unchanged
+  // in the precision expectation (tail kept).
+  const slashControl = '-----BEGIN PRIVATE KEY-----\n/AAAAA/A\n-----END PRIVATE KEY-----\nAFTER-CTRL';
+  expect(scrubTraceArtifactText(slashControl)).toBe('<redacted>\nAFTER-CTRL');
+
+  // P2-3: compact PUBLICKEY and a single-dash unknown declaration inside an
+  // active block converge closed; the secret after the first END cannot survive.
+  for (const nested of ['XBEGIN PUBLICKEY', 'XBEGIN UNKNOWN-']) {
+    const input = [
+      '-----BEGIN PRIVATE KEY-----', 'outer', nested, 'inner',
+      '-----END PRIVATE KEY-----', 'LEAK-COMPACT', '-----END PRIVATE KEY-----',
+    ].join('\n');
+    expect(scrubTraceArtifactText(input)).not.toContain('LEAK-COMPACT');
+  }
+  // Isolated forms with NO second/orphan END: the nested structural marker must
+  // itself converge (these pin the compact-label / short-dash fallback without
+  // the orphan-END rule rescuing the post-close secret).
+  expect(scrubTraceArtifactText(
+    '-----BEGIN PRIVATE KEY-----\nouter\nXBEGIN PUBLICKEY\ninner\n-----END PRIVATE KEY-----\nLEAK-PUBKEY-SOLO',
+  )).not.toContain('LEAK-PUBKEY-SOLO');
+  expect(scrubTraceArtifactText(
+    '-----BEGIN PRIVATE KEY-----\nouter\nXBEGIN UNKNOWN-\ninner\n-----END PRIVATE KEY-----\nLEAK-DASH-SOLO',
+  )).not.toContain('LEAK-DASH-SOLO');
+  // Base64 negative controls with no dash/label still keep AFTER.
+  for (const body of ['AAABEGINCCC', '1BEGIN0=', 'AAABEGINECCC']) {
+    const out = scrubTraceArtifactText(`-----BEGIN PRIVATE KEY-----\n\n${body}\n\n-----END PRIVATE KEY-----\n\nAFTER`);
+    expect(out.endsWith('\nAFTER')).toBe(true);
+  }
+
+  // P2-4: a letter-glued BEGIN whose NEXT line is an explicit PRIVATE/PUBLIC KEY
+  // continuation converges inside an active block (without borrowing an END).
+  const gluedSplit = [
+    '-----BEGIN PRIVATE KEY-----', 'outer', 'XBEGIN', 'PRIVATE KEY', 'inner',
+    '-----END PRIVATE KEY-----', 'LEAK-X-GLUED-PRIVATE-SPLIT', '-----END PRIVATE KEY-----',
+  ].join('\n');
+  expect(scrubTraceArtifactText(gluedSplit)).not.toContain('LEAK-X-GLUED-PRIVATE-SPLIT');
+  const b64Split = [
+    '-----BEGIN PRIVATE KEY-----', 'outer', 'AAABEGINCCC', 'PRIVATE KEY', 'inner',
+    '-----END PRIVATE KEY-----', 'LEAK-B64-SPLIT', '-----END PRIVATE KEY-----',
+  ].join('\n');
+  expect(scrubTraceArtifactText(b64Split)).not.toContain('LEAK-B64-SPLIT');
+  const publicNext = [
+    '-----BEGIN PRIVATE KEY-----', 'outer', 'XBEGIN', 'PUBLIC KEY', 'inner',
+    '-----END PRIVATE KEY-----', 'LEAK-PUB-NEXT', '-----END PRIVATE KEY-----',
+  ].join('\n');
+  expect(scrubTraceArtifactText(publicNext)).not.toContain('LEAK-PUB-NEXT');
+  // Solo active forms with no second END pin the candidate-adjacent continuation
+  // recognition itself (the orphan-END rule cannot rescue these).
+  expect(scrubTraceArtifactText(
+    '-----BEGIN PRIVATE KEY-----\nouter\nXBEGIN\nPRIVATE KEY\ninner\n-----END PRIVATE KEY-----\nLEAK-4-SOLO',
+  )).not.toContain('LEAK-4-SOLO');
+  expect(scrubTraceArtifactText(
+    '-----BEGIN PRIVATE KEY-----\nouter\nAAABEGINCCC\nPRIVATE KEY\ninner\n-----END PRIVATE KEY-----\nLEAK-4B64-SOLO',
+  )).not.toContain('LEAK-4B64-SOLO');
+
+  // P2-5: truncated private prefixes at EOF fail closed (dash-led and bare).
+  expect(scrubTraceArtifactText('-----BEGIN PRIVATE\nSECRET-PARTIAL-DASH')).not.toContain('SECRET-PARTIAL-DASH');
+  expect(scrubTraceArtifactText('BEGIN PRIVATE\nSECRET-PARTIAL-BARE')).not.toContain('SECRET-PARTIAL-BARE');
+  // An orphan private END at trace start redacts the preceding suspected
+  // material but keeps the tail after the marker.
+  expect(scrubTraceArtifactText('SECRET-KEY-MATERIAL\n-----END PRIVATE KEY-----\nAFTER'))
+    .toBe('<redacted>\nAFTER');
+  // Ordinary non-private orphan ENDs are precision controls and stay verbatim.
+  for (const end of ['-----END CERTIFICATE-----', '-----END PUBLIC KEY-----']) {
+    const input = `ORDINARY-PREFIX\n${end}\nAFTER-KEEP`;
+    expect(scrubTraceArtifactText(input)).toBe(input);
+  }
+
+  // P2-6: an escaped quoted password spanning a literal CR/LF/CRLF is erased to
+  // the matching closing delimiter, including the post-newline half.
+  const eols = ['\n', '\r\n', '\r'];
+  for (const eol of eols) {
+    const input = String.raw`{\"password\":\"BEFORE` + eol + String.raw`AFTER-SECRET\"`;
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain('AFTER-SECRET');
+    expect(out).not.toContain('BEFORE');
+  }
+
+  // P2-7: a truncated but definite PUBLIC split must be preserved verbatim
+  // (no deep PRIVATE label is present), rather than erased to EOF.
+  const publicTrunc = '-----BEGIN PUBLIC\n' + 'ordinary\n'.repeat(9) + 'PUBLIC-TAIL';
+  expect(scrubTraceArtifactText(publicTrunc)).toBe(publicTrunc);
+  // The same budget shape with an unresolved empty/unknown dash-led label still
+  // fails closed (a deep PRIVATE KEY could hide past the window).
+  const dashCap = '-----BEGIN\n' + 'GLUELINE\n'.repeat(12) + 'PRIVATE KEY-----\nSECRET-DASH-CAP-R25\n-----END PRIVATE KEY-----';
+  expect(scrubTraceArtifactText(dashCap)).not.toContain('SECRET-DASH-CAP-R25');
+
+  // Perf: per-candidate resolution over a dense multi-BEGIN line stays linear
+  // and leaves the no-label storm unchanged.
+  const denseMulti = ('1BEGIN0= BEGIN ').repeat(8_000);
+  const t0 = Date.now();
+  expect(scrubTraceArtifactText(denseMulti)).toBe(denseMulti);
+  expect(Date.now() - t0).toBeLessThan(2000);
+});
+
+it('#4810 R26: boundary-aware labels, barriers, structured values and quote layers', () => {
+  // review 6283609406 P2-1: compact PRIVATEKEY inside strict base64 is not a label.
+  expect(scrubTraceArtifactText(
+    '-----BEGIN PRIVATE KEY-----\nAAABEGINCCCPRIVATEKEYAAA\n-----END PRIVATE KEY-----\nAFTER-COMPACT-B64',
+  )).toBe('<redacted>\nAFTER-COMPACT-B64');
+
+  // P2-2A: a following base64 line must not complete the slash-BEGIN label.
+  expect(scrubTraceArtifactText(
+    '-----BEGIN PRIVATE KEY-----\n/BEGIN/A\nPRIVATEKEYAA\n-----END PRIVATE KEY-----\nAFTER-CROSSLABEL-B64',
+  )).toBe('<redacted>\nAFTER-CROSSLABEL-B64');
+  expect(scrubTraceArtifactText(
+    '-----BEGIN PRIVATE KEY-----\nAAABEGINCCC\nPRIVATEKEYAA\n-----END PRIVATE KEY-----\nAFTER2',
+  )).toBe('<redacted>\nAFTER2');
+
+  // P2-2B: the embedded base64 candidate must not anchor past the real BEGIN;
+  // the common token `1BEGIN0=` stays intact.
+  const multiPrefix = '1BEGIN0= BEGIN \nPRIVATE\nKEY\nSECRET-MULTI-PREFIX-NOEND';
+  const multiOut = scrubTraceArtifactText(multiPrefix);
+  expect(multiOut).not.toContain('SECRET-MULTI-PREFIX-NOEND');
+  expect(multiOut.startsWith('1BEGIN0=')).toBe(true);
+
+  // P2-3: a standalone bare BEGIN line inside an active block closes even with
+  // no second END (length-5 `BEGIN` is not valid base64).
+  expect(scrubTraceArtifactText(
+    '-----BEGIN PRIVATE KEY-----\nBEGIN\ninner\n-----END PRIVATE KEY-----\nLEAK-BARE-BEGIN',
+  )).not.toContain('LEAK-BARE-BEGIN');
+  // Glued base64 controls still keep the post-block tail.
+  for (const body of ['/BEGIN/A', 'AAABEGINCCC', 'BEGINNING', '/BEGIN/CERT/']) {
+    const out = scrubTraceArtifactText(`-----BEGIN PRIVATE KEY-----\n${body}\n-----END PRIVATE KEY-----\nAFTER-KEEP`);
+    expect(out.endsWith('\nAFTER-KEEP')).toBe(true);
+  }
+
+  // P2-4: PUBLICFOO/PUBLICLY/CERTAIN are unknown labels; a deep PRIVATE KEY past
+  // the continuation budget must still fail closed (no orphan END).
+  for (const word of ['PUBLICFOO', 'PUBLICLY', 'CERTAIN']) {
+    const input = `-----BEGIN ${word}\n${'GLUELINE\n'.repeat(12)}PRIVATE KEY-----\nSECRET-DEEP-${word}`;
+    expect(scrubTraceArtifactText(input)).not.toContain(`SECRET-DEEP-${word}`);
+  }
+  // The genuine bounded PUBLIC truncation control is preserved verbatim.
+  const publicTrunc = '-----BEGIN PUBLIC\n' + 'ordinary\n'.repeat(9) + 'PUBLIC-TAIL-R26';
+  expect(scrubTraceArtifactText(publicTrunc)).toBe(publicTrunc);
+
+  // Supplementary 6283802294 #8: escaped Cookie with a literal multi-line value.
+  const cookieMulti = String.raw`{\"Cookie\":\"foo=FIRST` + '\n' + String.raw`bar=SECOND-R26\"`;
+  expect(scrubTraceArtifactText(cookieMulti)).not.toContain('SECOND-R26');
+  expect(scrubTraceArtifactText(cookieMulti)).toContain('Cookie');
+
+  // #9: keyed multi-line sessionIds array (unindented and indented) is consumed
+  // to its matching close.
+  for (const arr of [
+    'sessionIds=[\nopaque-a-r26,\nopaque-b-r26\n]',
+    'sessionIds = [\n  opaque-a-r26,\n  opaque-b-r26,\n]',
+  ]) {
+    const out = scrubTraceArtifactText(arr);
+    expect(out).not.toContain('opaque-a-r26');
+    expect(out).not.toContain('opaque-b-r26');
+  }
+
+  // #10: raw dotted assignment uses the full path classifier.
+  expect(scrubTraceArtifactText('session.id=OPAQUE-DOT')).toBe('session.id=<redacted>');
+  expect(scrubTraceArtifactText('request.sid=OPAQUE-SID')).not.toContain('OPAQUE-SID');
+  expect(scrubTraceArtifactText('status.id=KEEP-ID')).toBe('status.id=KEEP-ID');
+
+  // #11: malformed orphan private END fails closed to EOF; canonical keeps tail.
+  const malformedOrphan = 'KEY-BEFORE\n-----END PRIVATE KEY----- trailing\nKEY-AFTER-R26';
+  const malformedOut = scrubTraceArtifactText(malformedOrphan);
+  expect(malformedOut).not.toContain('KEY-AFTER-R26');
+  expect(malformedOut).not.toContain('KEY-BEFORE');
+  const canonicalOrphan = 'SECRET-MID\n-----END PRIVATE KEY-----\nKEY-AFTER-CANON';
+  const canonicalOut = scrubTraceArtifactText(canonicalOrphan);
+  expect(canonicalOut).not.toContain('SECRET-MID');
+  expect(canonicalOut).toContain('KEY-AFTER-CANON');
+
+  // #12: exactly two JSON.stringify layers with a trailing content backslash.
+  const bsSecret = JSON.stringify(JSON.stringify({ password: 'SECRET-BS\\' })) + '\nPUBLIC-AFTER-R26';
+  const bsOut = scrubTraceArtifactText(bsSecret);
+  expect(bsOut).not.toContain('SECRET-BS');
+  expect(bsOut).toContain('PUBLIC-AFTER-R26');
+  // No-trailing-backslash control keeps the same shape and the tail.
+  const plainSecret = JSON.stringify(JSON.stringify({ password: 'SECRET-PLAIN' })) + '\nPUBLIC-AFTER-R26B';
+  const plainOut = scrubTraceArtifactText(plainSecret);
+  expect(plainOut).not.toContain('SECRET-PLAIN');
+  expect(plainOut).toContain('PUBLIC-AFTER-R26B');
+
+  // Perf #5: many candidates sharing one huge continuation line stay linear and
+  // leave the non-eligible storm unchanged.
+  const perfInput = 'BEGIN '.repeat(100) + '\n' + ('PRIVATEKEY' + ' '.repeat(8000)).repeat(100) + 'A';
+  const t0 = Date.now();
+  expect(scrubTraceArtifactText(perfInput)).toBe(perfInput);
+  expect(Date.now() - t0).toBeLessThan(2000);
+});
+
+it('#4810 R27: glue-prefixed real phrases, punctuated base64 sole tokens, all secret structured values', () => {
+  // review 6284434771 P2-1: / + = glue before a genuine separated PRIVATE/PUBLIC
+  // KEY phrase must still converge inside an active block (the required
+  // separator rules out compact base64).
+  for (const [glue, label, secret] of [
+    ['/', 'PRIVATE', 'LEAK-SLASH-PRIVATE'],
+    ['+', 'PRIVATE', 'LEAK-PLUS-PRIVATE'],
+    ['=', 'PRIVATE', 'LEAK-EQ-PRIVATE'],
+    ['/', 'PUBLIC', 'LEAK-SLASH-PUBLIC'],
+  ] as const) {
+    const input = [
+      '-----BEGIN PRIVATE KEY-----', 'outer',
+      `XBEGIN ${glue}${label} KEY`, 'inner',
+      '-----END PRIVATE KEY-----', secret,
+    ].join('\n');
+    expect(scrubTraceArtifactText(input)).not.toContain(secret);
+  }
+  // Underscore / plain-space controls still converge.
+  for (const line of ['XBEGIN _PRIVATE KEY', 'XBEGIN PRIVATE KEY']) {
+    const input = `-----BEGIN PRIVATE KEY-----\nouter\n${line}\ninner\n-----END PRIVATE KEY-----\nLEAK-CTRL`;
+    expect(scrubTraceArtifactText(input)).not.toContain('LEAK-CTRL');
+  }
+
+  // P2-2: punctuated strict-base64 sole BEGIN tokens are not bare BEGIN lines;
+  // the real END closes the outer block and AFTER survives.
+  for (const body of ['/BEGIN//', '+BEGIN++']) {
+    const out = scrubTraceArtifactText(
+      `-----BEGIN PRIVATE KEY-----\n${body}\n-----END PRIVATE KEY-----\nAFTER-SOLE-B64`,
+    );
+    expect(out).toBe('<redacted>\nAFTER-SOLE-B64');
+  }
+  // A genuine bare BEGIN still converges (length 5, not valid base64).
+  expect(scrubTraceArtifactText(
+    '-----BEGIN PRIVATE KEY-----\nBEGIN\ninner\n-----END PRIVATE KEY-----\nLEAK-BARE-R27',
+  )).not.toContain('LEAK-BARE-R27');
+
+  // P2-3: every classified secret key consumes a multi-line object/array body,
+  // not only list-valued keys.
+  expect(scrubTraceArtifactText('password={\nfoo=SECRET-PW-OBJ\n}')).not.toContain('SECRET-PW-OBJ');
+  expect(scrubTraceArtifactText('password=[\nSECRET-PW-ARR\n]')).not.toContain('SECRET-PW-ARR');
+  expect(scrubTraceArtifactText('apiKey={\nfoo=SECRET-API-OBJ\n}')).not.toContain('SECRET-API-OBJ');
+  // Ordinary non-secret structured keys stay verbatim.
+  expect(scrubTraceArtifactText('note={\nfoo=KEEP-NOTE-R27\n}')).toBe('note={\nfoo=KEEP-NOTE-R27\n}');
+
+  // P2-4: unquoted structured Cookie value balances across lines.
+  const cookieObj = 'Cookie={\nfoo=SECRET-COOKIE-OBJ\n}';
+  expect(scrubTraceArtifactText(cookieObj)).not.toContain('SECRET-COOKIE-OBJ');
+});
+
+it('#4810 R28: later private event behind PUBLIC trunc, precise list grammar, dotted flags and index infix', () => {
+  // review 6284680791 P2-1: a bounded PUBLIC/CERT truncation with a deep
+  // PRIVATE KEY event later must fail closed; the ordinary PUBLIC trunc without
+  // a private event is preserved.
+  for (const head of ['PUBLIC', 'PUBLIC KEY', 'CERTIFICATE']) {
+    const input = `-----BEGIN ${head}\n${'GLUELINE\n'.repeat(12)}PRIVATE KEY-----\nSECRET-DEEP-${head.replace(/ /g, '')}`;
+    expect(scrubTraceArtifactText(input)).not.toContain(`SECRET-DEEP-${head.replace(/ /g, '')}`);
+  }
+  const publicOrdinary = '-----BEGIN PUBLIC\n' + 'ordinary\n'.repeat(9) + 'PUBLIC-TAIL-R28';
+  expect(scrubTraceArtifactText(publicOrdinary)).toBe(publicOrdinary);
+
+  // P2-2A: quoted list items all erased.
+  expect(scrubTraceArtifactText('sessionIds="opaque-a", "opaque-b"')).not.toContain('opaque-b');
+  expect(scrubTraceArtifactText('requestCookie="foo=secret"; bar=HIDDEN')).not.toContain('HIDDEN');
+  // P2-2B: trailing comma/semicolon continues onto a non-indented next line.
+  expect(scrubTraceArtifactText('sessionIds=opaque-a,\nopaque-b')).not.toContain('opaque-b');
+  expect(scrubTraceArtifactText('requestCookie=foo=secret;\nbar=HIDDEN')).not.toContain('HIDDEN');
+  // P2-2C: a scalar with no list delimiter stops at whitespace; public fields survive.
+  expect(scrubTraceArtifactText('sessionId=abc user=alice status=ok'))
+    .toBe('sessionId=<redacted> user=alice status=ok');
+  expect(scrubTraceArtifactText('sessionIds=one,two next=public'))
+    .toBe('sessionIds=<redacted> next=public');
+  // P2-2D: lone CR is a line boundary, not EOF.
+  expect(scrubTraceArtifactText('Cookie: a=b\rstatus=ok')).toBe('Cookie: <redacted>\rstatus=ok');
+  expect(scrubTraceArtifactText('sessionId=abc\rstatus=ok')).toBe('sessionId=<redacted>\rstatus=ok');
+
+  // P2-3: dotted CLI flags classify the full path; ordinary dotted flags stay.
+  expect(scrubTraceArtifactText('--session.id=OPAQUE-FLAG')).toBe('--session.id=<redacted>');
+  expect(scrubTraceArtifactText('--session.id OPAQUE-FLAG2')).not.toContain('OPAQUE-FLAG2');
+  expect(scrubTraceArtifactText('--request.sid OPAQUE-SID-FLAG')).not.toContain('OPAQUE-SID-FLAG');
+  expect(scrubTraceArtifactText('--status.id=KEEP-FLAG')).toContain('KEEP-FLAG');
+
+  // P2-4: bounded numeric index infix inside session keys.
+  expect(isTraceSecretKey('session2Id')).toBe(true);
+  expect(scrubTraceArtifactText('session2Id=SECRET-NUM-INFIX')).toBe('session2Id=<redacted>');
+  expect(isTraceSecretKey('status2Id')).toBe(false);
+  expect(isTraceSecretKey('possession2Id')).toBe(false);
+
+  // P2-5: cross-line bridge must not accept base64 `KEY=` padding.
+  const b64Bridge = '-----BEGIN PRIVATE KEY-----\nAAABEGINCCCAA\nPRIVATE\nKEY=\n-----END PRIVATE KEY-----\nAFTER-KEY-BRIDGE';
+  expect(scrubTraceArtifactText(b64Bridge)).toContain('AFTER-KEY-BRIDGE');
+  // A real KEY----- cross-line close still converges.
+  expect(scrubTraceArtifactText('BEGIN PRIVATE\nKEY-----\nSECRET-KEYDASH')).not.toContain('SECRET-KEYDASH');
+
+  // P2-6: strong complete phrase wins over strict partial at the same start.
+  expect(scrubTraceArtifactText('BEGIN PRIVATE KEY/\nSECRET-IDLE-SLASH')).not.toContain('SECRET-IDLE-SLASH');
+  expect(scrubTraceArtifactText('BEGIN PRIVATE KEY+\nSECRET-IDLE-PLUS')).not.toContain('SECRET-IDLE-PLUS');
+  expect(scrubTraceArtifactText('BEGIN PRIVATE KEY-\nSECRET-IDLE-DASH')).not.toContain('SECRET-IDLE-DASH');
+});
+
+it('#4810 R29: structured comments/templates, PGP BLOCK label, JSON cookie siblings and single-layer trailing backslash', () => {
+  // review 6284866686 P2-7: braces inside comments/templates are not closes.
+  expect(scrubTraceArtifactText('password={\n// }\nSECRET-COMMENT\n}')).not.toContain('SECRET-COMMENT');
+  expect(scrubTraceArtifactText('password={\n/* } */\nSECRET-BLOCKCOMMENT\n}')).not.toContain('SECRET-BLOCKCOMMENT');
+  expect(scrubTraceArtifactText('password={\nconst x = `}`;\nSECRET-TEMPLATE\n}')).not.toContain('SECRET-TEMPLATE');
+  expect(scrubTraceArtifactText('note={\n// }\nKEEP-NOTE-R29\n}')).toContain('KEEP-NOTE-R29');
+
+  // P2-8: bare terminal PGP PRIVATE KEY BLOCK (no dash/END) is a private label.
+  expect(scrubTraceArtifactText('BEGIN PGP PRIVATE KEY BLOCK\nPGP-SECRET-R29')).not.toContain('PGP-SECRET-R29');
+  expect(scrubTraceArtifactText('BEGIN PGP PRIVATE KEY BLOCK\r\nPGP-CRLF-R29')).not.toContain('PGP-CRLF-R29');
+  expect(scrubTraceArtifactText('BEGIN PGP PRIVATE KEY BLOCK-----\nPGP-DASH-R29')).not.toContain('PGP-DASH-R29');
+  expect(scrubTraceArtifactText('BEGIN RSA PRIVATE KEY\nRSA-SECRET-R29')).not.toContain('RSA-SECRET-R29');
+
+  // P2-9: a plain JSON Cookie key is scrubbed without eating JSON siblings.
+  const cookieJson = JSON.stringify({ Cookie: 'SECRET-COOKIE-R29', after: 'PUBLIC-R29' });
+  const cookieOut = scrubTraceArtifactText(cookieJson);
+  expect(cookieOut).not.toContain('SECRET-COOKIE-R29');
+  expect(cookieOut).toContain('PUBLIC-R29');
+  expect(cookieOut).toContain('after');
+  // JSON scalar siblings of a session key survive too.
+  expect(scrubTraceArtifactText('{"sessionId":null,"after":"PUBLIC-SIB"}')).toContain('PUBLIC-SIB');
+  expect(scrubTraceArtifactText('{"sid":false,"after":"PUBLIC-SIB2"}')).toContain('PUBLIC-SIB2');
+
+  // P2-10: exactly one JSON.stringify with a trailing value backslash still
+  // closes at the real quote and keeps the following public line.
+  const bsSingle = JSON.stringify({ Cookie: 'SECRET-BS-R29\\' }) + '\nPUBLICLINE-R29';
+  const bsOut = scrubTraceArtifactText(bsSingle);
+  expect(bsOut).not.toContain('SECRET-BS-R29');
+  expect(bsOut).toContain('PUBLICLINE-R29');
+});
+
+it('#4810 R30: bounded later-private barrier, KEY /+ cross, regex literal, double-stringify cookie and cross-line PGP', () => {
+  // review 6285141466 P2-1: a later INDEPENDENT canonical private block must
+  // not pollute the preceding PUBLIC truncation; its own secret is redacted
+  // but PUBLIC-TAIL and AFTER-LATER-BLOCK survive.
+  const independent = '-----BEGIN PUBLIC\n' + 'ordinary\n'.repeat(9) + 'PUBLIC-TAIL\n'
+    + '-----BEGIN PRIVATE KEY-----\nSECRET-LATER-BLOCK\n-----END PRIVATE KEY-----\nAFTER-LATER-BLOCK';
+  const indOut = scrubTraceArtifactText(independent);
+  expect(indOut).toContain('PUBLIC-TAIL');
+  expect(indOut).toContain('AFTER-LATER-BLOCK');
+  expect(indOut).not.toContain('SECRET-LATER-BLOCK');
+  // The deep PRIVATE KEY inside the same truncated region still fails closed.
+  const deep = `-----BEGIN PUBLIC\n${'GLUELINE\n'.repeat(12)}PRIVATE KEY-----\nSECRET-DEEP-R30`;
+  expect(scrubTraceArtifactText(deep)).not.toContain('SECRET-DEEP-R30');
+
+  // P2-2: cross-line KEY/ KEY+ converge; only KEY= (base64 padding) is exempt.
+  expect(scrubTraceArtifactText('BEGIN PRIVATE\nKEY/\nSECRET-CROSS-SLASH')).not.toContain('SECRET-CROSS-SLASH');
+  expect(scrubTraceArtifactText('BEGIN PRIVATE\nKEY+\nSECRET-CROSS-PLUS')).not.toContain('SECRET-CROSS-PLUS');
+  expect(scrubTraceArtifactText(
+    '-----BEGIN PRIVATE KEY-----\nAAABEGINCCCAA\nPRIVATE\nKEY=\n-----END PRIVATE KEY-----\nAFTER-EQ-R30',
+  )).toContain('AFTER-EQ-R30');
+
+  // P2-3: regex literal braces are not structural closes.
+  expect(scrubTraceArtifactText('password={\nconst r=/}/;\nSECRET-REGEX-R30\n}')).not.toContain('SECRET-REGEX-R30');
+  expect(scrubTraceArtifactText('note={\nconst r=/}/;\nKEEP-REGEX-R30\n}')).toContain('KEEP-REGEX-R30');
+
+  // P2-4: double-stringified escaped Cookie keeps siblings.
+  const dblCookie = JSON.stringify(JSON.stringify({ Cookie: 'SECRET-DC-R30', after: 'PUBLIC-DC-R30' }));
+  const dcOut = scrubTraceArtifactText(dblCookie);
+  expect(dcOut).not.toContain('SECRET-DC-R30');
+  expect(dcOut).toContain('PUBLIC-DC-R30');
+  expect(dcOut).toContain('after');
+
+  // P2-5: cross-line PGP BLOCK is part of the label (LF and CR-only).
+  expect(scrubTraceArtifactText('BEGIN PGP PRIVATE\nKEY BLOCK\nPGP-CROSS-R30')).not.toContain('PGP-CROSS-R30');
+  expect(scrubTraceArtifactText('BEGIN PGP PRIVATE\rKEY BLOCK\rPGP-CROSS-CR-R30')).not.toContain('PGP-CROSS-CR-R30');
+  expect(scrubTraceArtifactText('BEGIN PGP PRIVATE\nKEY BLOCK-----\nPGP-DASH-R30')).not.toContain('PGP-DASH-R30');
+});
+
+it('#4810 R31: numeric JSON closers preserved, escaped numeric siblings, dotted ordinary words', () => {
+  // review 6285392151 P2-1: a numeric scalar keeps the JSON closing brace.
+  for (const t of ['{"sessionId":123}', '{"Cookie":123}', '{"sessionIds":123}']) {
+    const out = scrubTraceArtifactText(t);
+    expect(out.endsWith('}')).toBe(true);
+    expect(out).not.toContain('123');
+  }
+
+  // P2-2: double-stringified escaped numeric siblings keep after/PUBLIC.
+  for (const key of ['sessionId', 'Cookie', 'sessionIds']) {
+    const t = JSON.stringify(JSON.stringify({ [key]: 123, after: 'PUBLIC-R31' }));
+    const out = scrubTraceArtifactText(t);
+    expect(out).toContain('PUBLIC-R31');
+    expect(out).toContain('after');
+    expect(out).not.toContain('123');
+  }
+
+  // P3: a dotted ordinary word inherits the ordinary-word exemption.
+  expect(isTraceSecretKey('monkey')).toBe(false);
+  expect(isTraceSecretKey('zoo.monkey')).toBe(false);
+  expect(scrubTraceArtifactText('monkey=banana')).toBe('monkey=banana');
+  expect(scrubTraceArtifactText('zoo.monkey=banana')).toBe('zoo.monkey=banana');
+  // Dotted secret paths remain classified.
+  expect(isTraceSecretKey('session.id')).toBe(true);
+  expect(isTraceSecretKey('request.sid')).toBe(true);
+  expect(scrubTraceArtifactText('session.id=SECRET-DOT')).toBe('session.id=<redacted>');
+});
+
+it('#4810 R32: structural closers only in JSON context; raw opaque closers consumed', () => {
+  // review 6285605828: the R31 unconditional `}])` stop truncated raw tokens.
+  // Quoted JSON numeric scalars keep the closing brace...
+  for (const t of ['{"sessionId":123}', '{"Cookie":123}', '{"sessionIds":123}']) {
+    const out = scrubTraceArtifactText(t);
+    expect(out.endsWith('}')).toBe(true);
+    expect(out).not.toContain('123');
+  }
+  // ...but in a raw `key=value` token those chars are opaque and the secret
+  // after the closer must still be erased, with the following field kept.
+  expect(scrubTraceArtifactText('sessionId=abc)SECRET-PAREN user=alice'))
+    .toBe('sessionId=<redacted> user=alice');
+  expect(scrubTraceArtifactText('sessionId=abc]SECRET-BRACKET user=alice'))
+    .toBe('sessionId=<redacted> user=alice');
+  expect(scrubTraceArtifactText('sessionId=abc}SECRET-BRACE user=alice'))
+    .toBe('sessionId=<redacted> user=alice');
+  expect(scrubTraceArtifactText('sessionIds=abc)SECRET-LIST')).not.toContain('SECRET-LIST');
+  expect(scrubTraceArtifactText('Cookie=abc}SECRET-COOKIE')).not.toContain('SECRET-COOKIE');
+});
+
+it('#4810 R33: cross-line cookie value, prose END, in-string cookie, siblings, dash keys and JSON.parse', () => {
+  // review 6286194877 P2-1: cookie value on the next line must be scrubbed.
+  expect(scrubTraceArtifactText('Cookie:\nSESSION-SECRET')).not.toContain('SESSION-SECRET');
+  expect(scrubTraceArtifactText('Cookie:\r\nSESSION-SECRET-CRLF')).not.toContain('SESSION-SECRET-CRLF');
+
+  // P2-2: END inside prose words is not an orphan marker.
+  for (const t of [
+    'we recommend private key rotation',
+    'my friend private key rotation notes',
+    'amend private key notes',
+  ]) {
+    expect(scrubTraceArtifactText(t)).toBe(t);
+  }
+
+  // P2-3: Cookie text inside a JSON string/array preserves quotes/siblings.
+  const obj = '{"header":"Cookie: a=b","after":"PUBLIC-R33"}';
+  const objOut = scrubTraceArtifactText(obj);
+  expect(objOut).toContain('"after":"PUBLIC-R33"');
+  expect(objOut.endsWith('}')).toBe(true);
+  const arrOut = scrubTraceArtifactText('["Cookie: a=b", "PUBLIC-R33"]');
+  expect(arrOut).toContain('"PUBLIC-R33"');
+  expect(arrOut.endsWith(']')).toBe(true);
+
+  // P2-4: unquoted comma sibling and ampersand fields preserved.
+  expect(scrubTraceArtifactText('sessionId="secret",after="PUBLIC-R33"')).toContain('after="PUBLIC-R33"');
+  expect(scrubTraceArtifactText('sessionId=abc&user=alice')).toBe('sessionId=<redacted>&user=alice');
+  expect(scrubTraceArtifactText('Cookie=foo=bar&user=alice')).toBe('Cookie=<redacted>&user=alice');
+
+  // P2-5A: dash-prefixed quoted JSON keys keep the closing brace.
+  for (const t of ['{"--sessionId":123}', '{"-sessionId":123}', '{"--cookie":123}']) {
+    const out = scrubTraceArtifactText(t);
+    expect(() => JSON.parse(out)).not.toThrow();
+  }
+  // P2-5B: JSON scalar redaction is a balanced quoted placeholder (parseable).
+  for (const k of ['sessionId', 'Cookie', 'sessionIds']) {
+    for (const v of ['123', 'true', 'false', 'null']) {
+      const out = scrubTraceArtifactText(`{"${k}":${v},"after":"P"}`);
+      expect(() => JSON.parse(out)).not.toThrow();
+    }
+  }
+  // Double-stringified inner JSON is also parseable after one outer parse.
+  const dbl = JSON.stringify(JSON.stringify({ sessionId: 123 }));
+  const dblOut = scrubTraceArtifactText(dbl);
+  expect(() => JSON.parse(JSON.parse(dblOut))).not.toThrow();
+});
+
+it('#4810 R34: comma list items with =value stay sealed; ampersand only splits key= siblings', () => {
+  // review 6286491395 P2-1: an arbitrary `,identifier=` must not release the
+  // following list item for list-valued keys (raw unquoted `=` context).
+  expect(scrubTraceArtifactText('sessionIds=one,two=SECRET-R34')).not.toContain('SECRET-R34');
+  expect(scrubTraceArtifactText('sessionIds="one",two=SECRET-R34B')).not.toContain('SECRET-R34B');
+  expect(scrubTraceArtifactText('sessionIds=one,opaque=SECRET-R34C')).not.toContain('SECRET-R34C');
+  expect(scrubTraceArtifactText('requestCookie=foo=secret,bar=HIDDEN-R34')).not.toContain('HIDDEN-R34');
+  // A quoted-value sibling after a comma still survives (raw assignment context).
+  expect(scrubTraceArtifactText('sessionId="secret",after="PUBLIC-R34"')).toContain('after="PUBLIC-R34"');
+  // JSON colon quoted-value sibling is preserved and parseable.
+  const jsonOut = scrubTraceArtifactText('{"sessionId":"S","after":"P-R34"}');
+  expect(jsonOut).toContain('"after":"P-R34"');
+  expect(() => JSON.parse(jsonOut)).not.toThrow();
+
+  // P2-2: `&` without a key= sibling is an opaque token char and must not cut
+  // the secret; a real `&user=alice` sibling is preserved.
+  expect(scrubTraceArtifactText('sessionId=abc&SECRET-R34-PLAIN')).not.toContain('SECRET-R34-PLAIN');
+  expect(scrubTraceArtifactText('Cookie=abc&SECRET-R34-COOKIE')).not.toContain('SECRET-R34-COOKIE');
+  expect(scrubTraceArtifactText('sessionId=abc&user=alice')).toBe('sessionId=<redacted>&user=alice');
+  expect(scrubTraceArtifactText('Cookie=foo=bar&user=alice')).toBe('Cookie=<redacted>&user=alice');
+});
+
+it('#4810 R35: list-key comma assignment items stay sealed when quoted; scalar siblings survive', () => {
+  // review 6286755333 P2: `two="SECRET"` and scalar sibling `after="PUBLIC"`
+  // are raw-syntax identical. The decision must bind the CURRENT key's
+  // list/scalar semantics rather than the presence of quotes alone.
+  // Exact Kimi counter-examples (quoted second assignment item).
+  expect(scrubTraceArtifactText('sessionIds=one,two="SECRET-QUOTED-ITEM"'))
+    .toBe('sessionIds=<redacted>');
+  expect(scrubTraceArtifactText('sessionIds="one",two="SECRET-QUOTED-SECOND"'))
+    .not.toContain('SECRET-QUOTED-SECOND');
+  expect(scrubTraceArtifactText('sessionIds=one,opaque="SECRET-QUOTED-PADDING"'))
+    .toBe('sessionIds=<redacted>');
+  expect(scrubTraceArtifactText('requestCookie=foo=secret,bar="HIDDEN-QUOTED-COOKIE"'))
+    .toBe('requestCookie=<redacted>');
+
+  // Bidirectional matrix: list carriers consume assignment-shaped items whether
+  // the value is quoted or unquoted and whether the FIRST item is quoted.
+  const listKeys = ['sessionIds', 'sessionIDs', 'sids', 'sessionids', 'requestSessionIds'];
+  for (const key of listKeys) {
+    expect(scrubTraceArtifactText(`${key}=one,two="SECRET-Q-${key}"`)).not.toContain(`SECRET-Q-${key}`);
+    expect(scrubTraceArtifactText(`${key}="one",two="SECRET-Q2-${key}"`)).not.toContain(`SECRET-Q2-${key}`);
+    expect(scrubTraceArtifactText(`${key}=one,two=SECRET-U-${key}`)).not.toContain(`SECRET-U-${key}`);
+    expect(scrubTraceArtifactText(`${key}="one",two=SECRET-U2-${key}`)).not.toContain(`SECRET-U2-${key}`);
+    expect(scrubTraceArtifactText(`${key}=one,opaque="SECRET-OP-${key}"`)).not.toContain(`SECRET-OP-${key}`);
+  }
+
+  // Cookie headers (colon / equals / quoted first item / mixed ; and ,).
+  expect(scrubTraceArtifactText('Cookie: foo=secret,bar="HIDDEN-HDR-Q"')).not.toContain('HIDDEN-HDR-Q');
+  expect(scrubTraceArtifactText('Cookie=foo=secret,bar="HIDDEN-EQ-Q"')).not.toContain('HIDDEN-EQ-Q');
+  expect(scrubTraceArtifactText('Cookie: "foo=secret",bar="HIDDEN-FQ"')).not.toContain('HIDDEN-FQ');
+  expect(scrubTraceArtifactText('Set-Cookie: foo=secret,bar="HIDDEN-SC"')).not.toContain('HIDDEN-SC');
+  expect(scrubTraceArtifactText('cookie: a=1; b=2, c="HIDDEN-MIX"')).not.toContain('HIDDEN-MIX');
+
+  // Scalar carriers still release the quoted common sibling (the discriminator
+  // must not over-merge singular sessionId/sid).
+  expect(scrubTraceArtifactText('sessionId="secret",after="PUBLIC-R35"'))
+    .toBe('sessionId="<redacted>",after="PUBLIC-R35"');
+  expect(scrubTraceArtifactText('sid="secret",after="PUBLIC-R35B"')).toContain('after="PUBLIC-R35B"');
+  expect(scrubTraceArtifactText('sessionid="secret",after="PUBLIC-R35C"')).toContain('after="PUBLIC-R35C"');
+
+  // Bare comma items on a singular compact carrier are still a list and seal.
+  expect(scrubTraceArtifactText('sessionid=one,two,SECRET-BARE-R35'))
+    .toBe('sessionid=<redacted>');
+  // A whitespace-separated public field after the list survives.
+  expect(scrubTraceArtifactText('sessionIds=one,two next=public-r35'))
+    .toBe('sessionIds=<redacted> next=public-r35');
+
+  // JSON structural colon siblings keep the existing path and parse.
+  for (const t of ['{"sessionIds":"S","after":"P-R35"}', '{"sessionId":"S","after":"P-R35"}']) {
+    const out = scrubTraceArtifactText(t);
+    expect(out).toContain('"after":"P-R35"');
+    expect(() => JSON.parse(out)).not.toThrow();
+  }
+
+  // A generic non-credential `ids` key is not classified as secret at all.
+  expect(scrubTraceArtifactText('ids=one,two=PUBLIC-IDS-R35')).toBe('ids=one,two=PUBLIC-IDS-R35');
+});
+
+it('#4810 R36: base64 fake PEM barriers, serialized-string Cookie/PEM layers, non-list opaque suffix', () => {
+  // review 6286911314 P2-2: a BEGIN/END keyword glued inside a base64 token
+  // (`AAABEGINCCC`/`AAABENDCCC`) is not a structural barrier and must not hide
+  // a later provable PRIVATE KEY fragment. Both exact counter-examples converge.
+  const fakeBegin = '-----BEGIN PUBLIC\nAAABEGINCCC\n' + 'ordinary\n'.repeat(12)
+    + 'PRIVATE KEY-----\nSECRET-DEEP-BARRIER-R36';
+  const fakeEnd = '-----BEGIN PUBLIC\nAAABENDCCC\n' + 'ordinary\n'.repeat(12)
+    + 'PRIVATE KEY-----\nSECRET-DEEP-END-BARRIER-R36';
+  expect(scrubTraceArtifactText(fakeBegin)).toBe('<redacted>');
+  expect(scrubTraceArtifactText(fakeEnd)).toBe('<redacted>');
+  // The same region without the fake keyword is the documented fail-closed control.
+  const noFake = '-----BEGIN PUBLIC\n' + 'ordinary\n'.repeat(12)
+    + 'PRIVATE KEY-----\nSECRET-NOBAR-R36';
+  expect(scrubTraceArtifactText(noFake)).toBe('<redacted>');
+  // A well-formed PUBLIC + independent PRIVATE block keeps the public tail.
+  const wellFormed = '-----BEGIN PUBLIC KEY-----\nPUBBODY-R36\n-----END PUBLIC KEY-----\n'
+    + '-----BEGIN PRIVATE KEY-----\nPRIV-R36\n-----END PRIVATE KEY-----\nTAIL-OK-R36';
+  const wf = scrubTraceArtifactText(wellFormed);
+  expect(wf).toContain('PUBBODY-R36');
+  expect(wf).toContain('TAIL-OK-R36');
+  expect(wf).not.toContain('PRIV-R36');
+
+  // P2-3: a double-serialized Cookie inside a JSON string must stop at the
+  // matching escaping-layer close and preserve the sibling + structure.
+  const cookieDbl = JSON.stringify(JSON.stringify({ header: 'Cookie: a=SECRET-COOKIE-DBL-R36', after: 'PUBLIC-DBL-R36' }));
+  const cookieDblOut = scrubTraceArtifactText(cookieDbl);
+  expect(cookieDblOut).not.toContain('SECRET-COOKIE-DBL-R36');
+  expect(cookieDblOut).toContain('PUBLIC-DBL-R36');
+  const cookieOuter = JSON.parse(cookieDblOut) as string;
+  expect(() => JSON.parse(cookieOuter)).not.toThrow();
+  expect(JSON.parse(cookieOuter)).toMatchObject({ after: 'PUBLIC-DBL-R36' });
+  // Single-layer object + array controls.
+  const cookieOne = JSON.stringify({ header: 'Cookie: a=SECRET-COOKIE-ONE-R36', after: 'PUBLIC-ONE-R36' });
+  const cookieOneOut = scrubTraceArtifactText(cookieOne);
+  expect(cookieOneOut).not.toContain('SECRET-COOKIE-ONE-R36');
+  expect(cookieOneOut).toContain('PUBLIC-ONE-R36');
+  expect(() => JSON.parse(cookieOneOut)).not.toThrow();
+  const cookieArr = JSON.stringify(['Cookie: a=SECRET-COOKIE-ARR-R36', 'PUBLIC-ARR-R36']);
+  const cookieArrOut = scrubTraceArtifactText(cookieArr);
+  expect(cookieArrOut).not.toContain('SECRET-COOKIE-ARR-R36');
+  expect(cookieArrOut).toContain('PUBLIC-ARR-R36');
+
+  // P2-4: a PEM block whose newlines are JSON-escaped (`\n` / `\\n`) must be
+  // neutralized as a whole string value without swallowing the sibling.
+  const pemOne = JSON.stringify({ pem: '-----BEGIN PRIVATE KEY-----\nSECRET-PEM-ONE-R36\n-----END PRIVATE KEY-----', after: 'PUBLIC-PEM-ONE-R36' });
+  const pemOneOut = scrubTraceArtifactText(pemOne);
+  expect(pemOneOut).not.toContain('SECRET-PEM-ONE-R36');
+  expect(pemOneOut).toContain('PUBLIC-PEM-ONE-R36');
+  expect(() => JSON.parse(pemOneOut)).not.toThrow();
+  const pemDbl = JSON.stringify(JSON.stringify({ pem: '-----BEGIN PRIVATE KEY-----\nSECRET-PEM-DBL-R36\n-----END PRIVATE KEY-----', after: 'PUBLIC-PEM-DBL-R36' }));
+  const pemDblOut = scrubTraceArtifactText(pemDbl);
+  expect(pemDblOut).not.toContain('SECRET-PEM-DBL-R36');
+  expect(pemDblOut).toContain('PUBLIC-PEM-DBL-R36');
+  const pemOuter = JSON.parse(pemDblOut) as string;
+  const pemInner = JSON.parse(pemOuter) as { after: string };
+  expect(pemInner.after).toBe('PUBLIC-PEM-DBL-R36');
+  // Real-newline PEM is unaffected by the escaped pre-pass and still keeps tail.
+  const realPem = '-----BEGIN PRIVATE KEY-----\nREAL-PEM-R36\n-----END PRIVATE KEY-----\nAFTER-REAL-R36';
+  const realPemOut = scrubTraceArtifactText(realPem);
+  expect(realPemOut).not.toContain('REAL-PEM-R36');
+  expect(realPemOut).toContain('AFTER-REAL-R36');
+
+  // P2-5: non-list sensitive assignments apply the same sibling-vs-opaque boundary.
+  expect(scrubTraceArtifactText('password=abc&SECRET-AMP-R36')).toBe('password=<redacted>');
+  expect(scrubTraceArtifactText('password=abc}SECRET-CLOSER-R36')).toBe('password=<redacted>');
+  expect(scrubTraceArtifactText('password=abc]SECRET-BRACKET-R36')).toBe('password=<redacted>');
+  expect(scrubTraceArtifactText('password=abc)SECRET-PAREN-R36')).toBe('password=<redacted>');
+  expect(scrubTraceArtifactText('password=abc,SECRET-COMMA-R36')).toBe('password=<redacted>');
+  expect(scrubTraceArtifactText('apiKey=abc&SECRET-API-AMP-R36')).toBe('apiKey=<redacted>');
+  // A confidently quoted raw sibling after a comma is preserved; a real `&key=`
+  // sibling is preserved too.
+  expect(scrubTraceArtifactText('password=abc,after="PUBLIC-COMMA-R36"')).toContain('after="PUBLIC-COMMA-R36"');
+  expect(scrubTraceArtifactText('password=abc&user=alice')).toBe('password=<redacted>&user=alice');
+  const jsonScalar = scrubTraceArtifactText('{"password":abc}');
+  expect(() => JSON.parse(jsonScalar)).not.toThrow();
+  expect(jsonScalar).toBe('{"password":"<redacted>"}');
+});
+
+it('#4810 R37: escaped-PEM close must validate label/nesting and be case-insensitive', () => {
+  // review 6287322055 P2: the escaped-PEM pre-pass must not settle on the first
+  // case-sensitive `-----END`. A mismatched PUBLIC/CERT END or an inner END in a
+  // nested block leaves the outer private region unresolved -> fail closed so
+  // the tail cannot be released; a lowercase matching END is a proven close
+  // and keeps the JSON sibling.
+
+  // A: PRIVATE BEGIN closed by a non-private END — everything after it is part
+  // of the unresolved private region and must be sealed.
+  const mismatchPublic = JSON.stringify({
+    pem: '-----BEGIN PRIVATE KEY-----\nR37-INNER-SECRET\n-----END PUBLIC KEY-----\nR37-LEAK-AFTER-PUBLIC',
+    after: 'R37-PUBLIC',
+  });
+  const outPub = scrubTraceArtifactText(mismatchPublic);
+  expect(outPub).not.toContain('R37-INNER-SECRET');
+  expect(outPub).not.toContain('R37-LEAK-AFTER-PUBLIC');
+
+  const mismatchCert = JSON.stringify({
+    pem: '-----BEGIN PRIVATE KEY-----\nR37-CERT-INNER\n-----END CERTIFICATE-----\nR37-LEAK-AFTER-CERT',
+  });
+  const outCert = scrubTraceArtifactText(mismatchCert);
+  expect(outCert).not.toContain('R37-CERT-INNER');
+  expect(outCert).not.toContain('R37-LEAK-AFTER-CERT');
+
+  // B: nested BEGIN/END — the first END closes only the inner block; the
+  // truncated outer tail is still inside the unresolved outer block.
+  const nested = JSON.stringify({
+    pem: '-----BEGIN PRIVATE KEY-----\nR37-OUTER\n-----BEGIN PRIVATE KEY-----\nR37-INNER\n-----END PRIVATE KEY-----\nR37-LEAK-OUTER',
+    after: 'R37-NESTED-PUBLIC',
+  });
+  const outNested = scrubTraceArtifactText(nested);
+  expect(outNested).not.toContain('R37-OUTER');
+  expect(outNested).not.toContain('R37-INNER');
+  expect(outNested).not.toContain('R37-LEAK-OUTER');
+
+  // A fully nested block that DOES get an outer matching END is provably closed
+  // and the sibling survives + parses.
+  const nestedClosed = JSON.stringify({
+    pem: '-----BEGIN PRIVATE KEY-----\nR37-NO-OUTER\n-----BEGIN PRIVATE KEY-----\nR37-NO-INNER\n-----END PRIVATE KEY-----\nR37-NO-OUTER2\n-----END PRIVATE KEY-----',
+    after: 'R37-NESTED-CLOSED-PUBLIC',
+  });
+  const outNestedClosed = scrubTraceArtifactText(nestedClosed);
+  expect(outNestedClosed).not.toContain('R37-NO-');
+  expect(outNestedClosed).toContain('R37-NESTED-CLOSED-PUBLIC');
+  expect(() => JSON.parse(outNestedClosed)).not.toThrow();
+
+  // C: lowercase matching END (and BEGIN) is accepted as a proven close and the
+  // public sibling + JSON structure survive, single and double serialization.
+  const lower = JSON.stringify({
+    pem: '-----BEGIN PRIVATE KEY-----\nR37-LOWER-SECRET\n-----end private key-----',
+    after: 'R37-LOWER-PUBLIC',
+  });
+  const outLower = scrubTraceArtifactText(lower);
+  expect(outLower).not.toContain('R37-LOWER-SECRET');
+  expect(outLower).toContain('R37-LOWER-PUBLIC');
+  expect(() => JSON.parse(outLower)).not.toThrow();
+
+  const lowerBoth = JSON.stringify({
+    pem: '-----begin private key-----\nR37-LOWBOTH-SECRET\n-----end private key-----',
+    after: 'R37-LOWBOTH-PUBLIC',
+  });
+  const outLowerBoth = scrubTraceArtifactText(lowerBoth);
+  expect(outLowerBoth).not.toContain('R37-LOWBOTH-SECRET');
+  expect(outLowerBoth).toContain('R37-LOWBOTH-PUBLIC');
+
+  const lowerDbl = JSON.stringify(JSON.stringify({
+    pem: '-----BEGIN PRIVATE KEY-----\nR37-LOWER-DBL-SECRET\n-----end private key-----',
+    after: 'R37-LOWER-DBL-PUBLIC',
+  }));
+  const outLowerDbl = scrubTraceArtifactText(lowerDbl);
+  expect(outLowerDbl).not.toContain('R37-LOWER-DBL-SECRET');
+  expect(outLowerDbl).toContain('R37-LOWER-DBL-PUBLIC');
+  const parsedOuter = JSON.parse(outLowerDbl) as string;
+  expect(() => JSON.parse(parsedOuter)).not.toThrow();
+
+  // Regression control: the canonical uppercase matching block still settles.
+  const upper = JSON.stringify({
+    pem: '-----BEGIN PRIVATE KEY-----\nR37-UPPER-SECRET\n-----END PRIVATE KEY-----',
+    after: 'R37-UPPER-PUBLIC',
+  });
+  const outUpper = scrubTraceArtifactText(upper);
+  expect(outUpper).not.toContain('R37-UPPER-SECRET');
+  expect(outUpper).toContain('R37-UPPER-PUBLIC');
+});
+
+it('#4810 R38: escaped-PEM END must exactly match the normalized BEGIN label stack', () => {
+  // review 6287557178 P2: a depth-0 END that merely contains PRIVATE/PGP is not
+  // a safe close. Cross-family mismatches and the NOTPRIVATE substring must
+  // fail closed so the tail secret is never released; exact family matches
+  // settle and preserve the public sibling.
+  const mismatches: Array<[string, string, string]> = [
+    ['PRIVATE KEY', 'RSA PRIVATE KEY', 'R38-RSA'],
+    ['RSA PRIVATE KEY', 'EC PRIVATE KEY', 'R38-EC'],
+    ['EC PRIVATE KEY', 'PRIVATE KEY', 'R38-GENERIC'],
+    ['PGP PRIVATE KEY BLOCK', 'PRIVATE KEY', 'R38-PGP'],
+    ['PRIVATE KEY', 'NOTPRIVATE KEY', 'R38-NOTPRIVATE'],
+  ];
+  for (const [beginLabel, endLabel, tag] of mismatches) {
+    const input = JSON.stringify({
+      pem: `-----BEGIN ${beginLabel}-----\n${tag}-SECRET\n-----END ${endLabel}-----\n${tag}-LEAK`,
+      after: `${tag}-PUBLIC`,
+    });
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain(`${tag}-SECRET`);
+    expect(out).not.toContain(`${tag}-LEAK`);
+  }
+
+  // Exact normalized-label matches settle precisely and keep the sibling.
+  const exact: Array<[string, string]> = [
+    ['RSA PRIVATE KEY', 'R38-RSA-MATCH'],
+    ['EC PRIVATE KEY', 'R38-EC-MATCH'],
+    ['PGP PRIVATE KEY BLOCK', 'R38-PGP-MATCH'],
+    ['PRIVATE KEY', 'R38-GENERIC-MATCH'],
+  ];
+  for (const [label, tag] of exact) {
+    const input = JSON.stringify({
+      pem: `-----BEGIN ${label}-----\n${tag}-SECRET\n-----END ${label}-----`,
+      after: `${tag}-PUBLIC`,
+    });
+    const out = scrubTraceArtifactText(input);
+    expect(out).not.toContain(`${tag}-SECRET`);
+    expect(out).toContain(`${tag}-PUBLIC`);
+    expect(() => JSON.parse(out)).not.toThrow();
+  }
+
+  // A nested block whose END matches its own BEGIN while the outer label differs
+  // still resolves only when the outer END matches the outer label.
+  const nestedCross = JSON.stringify({
+    pem: '-----BEGIN RSA PRIVATE KEY-----\nR38-OUT\n-----BEGIN EC PRIVATE KEY-----\nR38-IN\n-----END EC PRIVATE KEY-----\nR38-OUT2\n-----END RSA PRIVATE KEY-----',
+    after: 'R38-NESTED-CROSS-PUBLIC',
+  });
+  const outNestedCross = scrubTraceArtifactText(nestedCross);
+  expect(outNestedCross).not.toContain('R38-OUT');
+  expect(outNestedCross).not.toContain('R38-IN');
+  expect(outNestedCross).toContain('R38-NESTED-CROSS-PUBLIC');
+  expect(() => JSON.parse(outNestedCross)).not.toThrow();
+});
+
+it('#4810 R39: IdList carriers, return-keyword regex, and escaped PGP PUBLIC', () => {
+  // review 6287726902 P2-1: `sessionIdList` / `requestSidList` are sensitive
+  // list carriers; a quoted assignment-shaped second item is a list member, not
+  // a scalar sibling.
+  expect(scrubTraceArtifactText('sessionIdList=one,two="SECRET-ID-LIST-R39"'))
+    .not.toContain('SECRET-ID-LIST-R39');
+  expect(scrubTraceArtifactText('requestSidList=one,two="SECRET-SID-LIST-R39"'))
+    .not.toContain('SECRET-SID-LIST-R39');
+  expect(scrubTraceArtifactText('sessionIdList="one",two="SECRET-ID-LIST2-R39"'))
+    .not.toContain('SECRET-ID-LIST2-R39');
+  expect(scrubTraceArtifactText('sessionIdList=one,two=SECRET-ID-UQ-R39'))
+    .not.toContain('SECRET-ID-UQ-R39');
+  // Singular scalar sessionId still releases the quoted common sibling.
+  expect(scrubTraceArtifactText('sessionId="secret",after="PUBLIC-R39"'))
+    .toContain('after="PUBLIC-R39"');
+  // A bare non-credential `idList` is not classified as a secret key.
+  expect(scrubTraceArtifactText('idList=one,two=PUBLIC-IDLIST-R39'))
+    .toBe('idList=one,two=PUBLIC-IDLIST-R39');
+
+  // P2-2: `/}/` after `return` is a regex literal, so its `}` must not close
+  // the object early; the secret field and the independent PUBLIC line are
+  // handled correctly.
+  const fnObj = 'password={f: function(){ return /}/; }, foo: "SECRET-FOO-R39"}\nPUBLIC-LINE-R39';
+  const outFn = scrubTraceArtifactText(fnObj);
+  expect(outFn).not.toContain('SECRET-FOO-R39');
+  expect(outFn).toContain('PUBLIC-LINE-R39');
+  // Arrow function already worked; keep it as a control.
+  const arrowObj = 'password={f: ()=> /}/, foo:"SECRET-ARROW-R39"}\nPUBLIC-ARROW-R39';
+  const outArrow = scrubTraceArtifactText(arrowObj);
+  expect(outArrow).not.toContain('SECRET-ARROW-R39');
+  expect(outArrow).toContain('PUBLIC-ARROW-R39');
+  // Genuine division (including a member-access `obj.in / 2`) still balances
+  // and keeps the trailing public line.
+  const divObj = 'password={v: obj.in / 2, z:"SECRET-DIV-R39"}\nPUBLIC-DIV-R39';
+  const outDiv = scrubTraceArtifactText(divObj);
+  expect(outDiv).not.toContain('SECRET-DIV-R39');
+  expect(outDiv).toContain('PUBLIC-DIV-R39');
+  // Other regex-introducing keywords.
+  for (const kw of ['throw', 'typeof', 'case', 'yield', 'await']) {
+    const t = `password={f: function(){ ${kw} /}/; }, z:"SECRET-KW-R39"}\nPUB-KW-R39`;
+    const o = scrubTraceArtifactText(t);
+    expect(o).not.toContain('SECRET-KW-R39');
+    expect(o).toContain('PUB-KW-R39');
+  }
+
+  // P2-3: escaped PGP PUBLIC KEY BLOCK is public material and must survive in
+  // single and double JSON serialization; PGP PRIVATE is still scrubbed.
+  const pgpPublic = '-----BEGIN PGP PUBLIC KEY BLOCK-----\nPUBLICKEYMATERIAL-R39\n-----END PGP PUBLIC KEY BLOCK-----';
+  const pubOne = JSON.stringify({ pem: pgpPublic, after: 'PUBLIC-PGP-R39' });
+  const outPubOne = scrubTraceArtifactText(pubOne);
+  expect(outPubOne).toContain('PUBLICKEYMATERIAL-R39');
+  expect(outPubOne).toContain('PUBLIC-PGP-R39');
+  expect(() => JSON.parse(outPubOne)).not.toThrow();
+  const pubDbl = JSON.stringify(JSON.stringify({ pem: pgpPublic, after: 'P2-R39' }));
+  const outPubDbl = scrubTraceArtifactText(pubDbl);
+  expect(outPubDbl).toContain('PUBLICKEYMATERIAL-R39');
+  const pubOuter = JSON.parse(outPubDbl) as string;
+  expect(() => JSON.parse(pubOuter)).not.toThrow();
+  const pgpPrivate = '-----BEGIN PGP PRIVATE KEY BLOCK-----\nPGPSECRET-R39\n-----END PGP PRIVATE KEY BLOCK-----';
+  const privOne = JSON.stringify({ pem: pgpPrivate, after: 'P-PRIV-R39' });
+  expect(scrubTraceArtifactText(privOne)).not.toContain('PGPSECRET-R39');
+});
+
+it('#4810 R40: regex-keyword context survives block/line comments', () => {
+  // review 6287949430: `return` then a comment then `/}/` must still be parsed as
+  // a regex so the brace inside it does not close the object early and swallow
+  // the independent PUBLIC line.
+  const blockComment = 'password={f: function(){ return /*c*/ /}/; }, foo: "SEC-BC-R40"}\nPUBLIC-BC-R40';
+  const outBlock = scrubTraceArtifactText(blockComment);
+  expect(outBlock).not.toContain('SEC-BC-R40');
+  expect(outBlock).toContain('PUBLIC-BC-R40');
+
+  const lineComment = 'password={f: function(){ return //c\n\n/}/; }, foo: "SEC-LC-R40"}\nPUBLIC-LC-R40';
+  const outLine = scrubTraceArtifactText(lineComment);
+  expect(outLine).not.toContain('SEC-LC-R40');
+  expect(outLine).toContain('PUBLIC-LC-R40');
+
+  // Multiple / nested comments between keyword and regex.
+  const multi = 'password={f: ()=>{ return /*a*/ /*b*/ /}/; }, z:"SEC-MC-R40"}\nPUBLIC-MC-R40';
+  const outMulti = scrubTraceArtifactText(multi);
+  expect(outMulti).not.toContain('SEC-MC-R40');
+  expect(outMulti).toContain('PUBLIC-MC-R40');
+
+  // A variable token after the keyword still makes the slash division even with
+  // a comment in between; structure and the trailing line survive.
+  const divAfterIdent = 'password={v: return?0: a /* c */ / b, z:"SEC-DI-R40"}\nPUBLIC-DI-R40';
+  const outDiv = scrubTraceArtifactText(divAfterIdent);
+  expect(outDiv).not.toContain('SEC-DI-R40');
+  expect(outDiv).toContain('PUBLIC-DI-R40');
+
+  // Member access across a comment stays division.
+  const member = 'password={v: obj.in /*x*/ / 2, z:"SEC-MA-R40"}\nPUBLIC-MA-R40';
+  const outMember = scrubTraceArtifactText(member);
+  expect(outMember).not.toContain('SEC-MA-R40');
+  expect(outMember).toContain('PUBLIC-MA-R40');
+
+  // A string containing `//` earlier on the same line must not be mistaken for a
+  // line comment that drops the `return` keyword context.
+  const stringSlash = 'password={u:"http://x", f:function(){ return /}/; }, z:"SEC-SS-R40"}\nPUBLIC-SS-R40';
+  const outString = scrubTraceArtifactText(stringSlash);
+  expect(outString).not.toContain('SEC-SS-R40');
+  expect(outString).toContain('PUBLIC-SS-R40');
+
+  // No-comment control still works.
+  const plain = 'password={f:function(){ return /}/; }, z:"SEC-PL-R40"}\nPUBLIC-PL-R40';
+  const outPlain = scrubTraceArtifactText(plain);
+  expect(outPlain).not.toContain('SEC-PL-R40');
+  expect(outPlain).toContain('PUBLIC-PL-R40');
+});
+
+it('#4810 R41: spaced JSON keys, malformed escaped END, control-paren regex, fake PEM barriers', () => {
+  // review 6288148355 P1: a quoted JSON key with spaces/punctuation is a real
+  // sibling key, not a list item; output must stay parseable and its secret scrubbed.
+  const spacedKey = '{"sessionId":123,"api key":"SECRET-JSON-SIBLING-R41"}';
+  const outSpaced = scrubTraceArtifactText(spacedKey);
+  expect(outSpaced).not.toContain('SECRET-JSON-SIBLING-R41');
+  expect(() => JSON.parse(outSpaced)).not.toThrow();
+  // Escaped (double-serialized) spaced key also works.
+  const spacedDbl = JSON.stringify(JSON.stringify({ sessionId: 123, 'api key': 'SECRET-DBL-R41' }));
+  const outSpacedDbl = scrubTraceArtifactText(spacedDbl);
+  expect(outSpacedDbl).not.toContain('SECRET-DBL-R41');
+  expect(() => JSON.parse(JSON.parse(outSpacedDbl))).not.toThrow();
+
+  // P2: an escaped END with trailing glued token or an extra dash is not a
+  // proven close; the tail must be sealed (fail closed), while a canonical END
+  // still settles and preserves the sibling.
+  const endTail = JSON.stringify({
+    pem: '-----BEGIN PRIVATE KEY-----\nSECRET-ET-R41\n-----END PRIVATE KEY-----SECRET-TAIL-R41',
+    after: 'PUBLIC-ET-R41',
+  });
+  expect(scrubTraceArtifactText(endTail)).not.toContain('SECRET-TAIL-R41');
+  const endExtraDash = JSON.stringify({
+    pem: '-----BEGIN PRIVATE KEY-----\nSECRET-ED-R41\n-----END PRIVATE KEY------\nLEAK-EXTRA-DASH-R41',
+  });
+  expect(scrubTraceArtifactText(endExtraDash)).not.toContain('LEAK-EXTRA-DASH-R41');
+  const endOk = JSON.stringify({
+    pem: '-----BEGIN PRIVATE KEY-----\nSECRET-EO-R41\n-----END PRIVATE KEY-----',
+    after: 'PUBLIC-EO-R41',
+  });
+  const outEndOk = scrubTraceArtifactText(endOk);
+  expect(outEndOk).not.toContain('SECRET-EO-R41');
+  expect(outEndOk).toContain('PUBLIC-EO-R41');
+
+  // P3: regex statement after a control-statement paren closes correctly; a
+  // call/grouping paren still means division.
+  const controlRe = 'password={f:function(){if(ok) /}X/.test(x);},z:"SECRET-CR-R41"}\nPUBLIC-CR-R41';
+  const outControl = scrubTraceArtifactText(controlRe);
+  expect(outControl).not.toContain('SECRET-CR-R41');
+  expect(outControl).toContain('PUBLIC-CR-R41');
+  for (const kw of ['while', 'for', 'switch']) {
+    const t = `password={f:function(){${kw}(ok) /}X/.test(x);},z:"SECRET-${kw}-R41"}\nPUB-${kw}-R41`;
+    const o = scrubTraceArtifactText(t);
+    expect(o).not.toContain(`SECRET-${kw}-R41`);
+    expect(o).toContain(`PUB-${kw}-R41`);
+  }
+  const callDiv = 'password={v: foo() / 2, z:"SECRET-CD-R41"}\nPUBLIC-CD-R41';
+  const outCall = scrubTraceArtifactText(callDiv);
+  expect(outCall).not.toContain('SECRET-CD-R41');
+  expect(outCall).toContain('PUBLIC-CD-R41');
+
+  // P4: alnum-glued base64 keyword substrings on a bare declaration line must
+  // not forge a barrier over the real PRIVATE KEY event.
+  for (const [line, tag] of [
+    ['BEGIN AAABENDCCC PRIVATE KEY', 'END'],
+    ['BEGIN AAABEGINCCC PRIVATE KEY', 'BEGIN'],
+  ] as const) {
+    const t = `${line}\nSECRET-BARE-${tag}-R41`;
+    expect(scrubTraceArtifactText(t)).not.toContain(`SECRET-BARE-${tag}-R41`);
+  }
+  // The ordinary-glue control still converges.
+  expect(scrubTraceArtifactText('BEGIN ORDINARY PRIVATE KEY\nSECRET-ORD-R41')).toBe('<redacted>');
+
+  // P5: an unrelated `---` run glued to a base64-looking END token is not a
+  // marker line and must not hide the deeper PRIVATE KEY event.
+  const fakeDash = '-----BEGIN PUBLIC\n' + 'ordinary\n'.repeat(9)
+    + 'AAABENDCCC---\nPRIVATE KEY-----\nSECRET-DEEP-DASHED-R41';
+  expect(scrubTraceArtifactText(fakeDash)).not.toContain('SECRET-DEEP-DASHED-R41');
+  const noFake = '-----BEGIN PUBLIC\n' + 'ordinary\n'.repeat(9)
+    + 'PRIVATE KEY-----\nSECRET-NOFAKE-R41';
+  expect(scrubTraceArtifactText(noFake)).not.toContain('SECRET-NOFAKE-R41');
+});
+
+it('#4810 R42: escaped JSON keys, END tails, BEGIN glue/nesting, prose barriers, serialized breaks, regex edges', () => {
+  // reviews 6288402862 + 6288448435.
+  // 1: quoted JSON key with escaped quote / apostrophe.
+  const escQ = JSON.stringify({ sessionId: 123, 'api"key': 'SECRET-ESCQ-R42' });
+  const outEscQ = scrubTraceArtifactText(escQ);
+  expect(outEscQ).not.toContain('SECRET-ESCQ-R42');
+  expect(() => JSON.parse(outEscQ)).not.toThrow();
+  const apos = JSON.stringify({ sessionId: 123, "api'key": 'SECRET-APOS-R42' });
+  const outApos = scrubTraceArtifactText(apos);
+  expect(outApos).not.toContain('SECRET-APOS-R42');
+  expect(() => JSON.parse(outApos)).not.toThrow();
+
+  // 2: punctuation / spaced END tails are malformed -> fail closed.
+  for (const tail of ['!LEAK-BANG-R42', '_LEAK-UND-R42', ' LEAK-SPC-R42', '.LEAK-DOT-R42']) {
+    const t = JSON.stringify({ pem: `-----BEGIN PRIVATE KEY-----\nSEC-R42\n-----END PRIVATE KEY-----${tail}` });
+    expect(scrubTraceArtifactText(t)).not.toContain(tail.trim());
+  }
+  // Canonical END still precise.
+  const endOk = JSON.stringify({ pem: '-----BEGIN PRIVATE KEY-----\nSEC-OK-R42\n-----END PRIVATE KEY-----', after: 'PUB-END-R42' });
+  expect(scrubTraceArtifactText(endOk)).toContain('PUB-END-R42');
+
+  // 3: BEGIN prefix glue + bare nested BEGIN.
+  const prefix = JSON.stringify({ pem: 'X-----BEGIN PRIVATE KEY-----\nIN-R42\n-----END PRIVATE KEY-----\nLEAK-PREFIX-R42' });
+  expect(scrubTraceArtifactText(prefix)).not.toContain('LEAK-PREFIX-R42');
+  const bareNested = JSON.stringify({ pem: '-----BEGIN PRIVATE KEY-----\nOUTER-R42\nBEGIN PRIVATE KEY\nINNER-R42\n-----END PRIVATE KEY-----\nLEAK-BARE-R42' });
+  expect(scrubTraceArtifactText(bareNested)).not.toContain('LEAK-BARE-R42');
+
+  // 4: remaining fake barriers.
+  const fakeDash = '-----BEGIN PUBLIC\nAAABEGIN---CCC\n' + 'ordinary\n'.repeat(12) + 'PRIVATE KEY-----\nLEAK-FAKE-DASH-R42';
+  expect(scrubTraceArtifactText(fakeDash)).not.toContain('LEAK-FAKE-DASH-R42');
+  for (const prose of ['recommend', 'friend']) {
+    const t = `BEGIN\n${prose}\nPRIVATE KEY\nLEAK-PROSE-R42`;
+    expect(scrubTraceArtifactText(t)).not.toContain('LEAK-PROSE-R42');
+  }
+
+  // 5: serialized line-break escapes act as assignment boundaries.
+  const nlAssign = JSON.stringify({ text: 'first line\nsessionId=LEAK-SESSION-R42' });
+  expect(scrubTraceArtifactText(nlAssign)).not.toContain('LEAK-SESSION-R42');
+  const crlfAuth = JSON.stringify({ text: 'first\r\nauthorization=LEAK-AUTH-R42' });
+  expect(scrubTraceArtifactText(crlfAuth)).not.toContain('LEAK-AUTH-R42');
+  const cookieLine = JSON.stringify({ headers: '\nCookie: a=SECRET-COOKIE-R42', after: 'KEEP-R42' });
+  const outCookie = scrubTraceArtifactText(cookieLine);
+  expect(outCookie).not.toContain('SECRET-COOKIE-R42');
+  expect(outCookie).toContain('KEEP-R42');
+  expect(() => JSON.parse(outCookie)).not.toThrow();
+  const crlfHeaders = JSON.stringify({ headers: 'Accept: x\r\nCookie: a=SECRET-CRLF-R42\r\nX: KEEP-HEADER-R42' });
+  const outCrlf = scrubTraceArtifactText(crlfHeaders);
+  expect(outCrlf).not.toContain('SECRET-CRLF-R42');
+  expect(outCrlf).toContain('KEEP-HEADER-R42');
+  expect(() => JSON.parse(outCrlf)).not.toThrow();
+
+  // 6: extends regex + property-control call stays division.
+  const ext = 'password={f: class extends /}/ {}, z:"LEAK-EXT-R42"}\nPUBLIC-EXT-R42';
+  const outExt = scrubTraceArtifactText(ext);
+  expect(outExt).not.toContain('LEAK-EXT-R42');
+  expect(outExt).toContain('PUBLIC-EXT-R42');
+  const propIf = 'password={v:obj.if(x) / 2,z:"SECRET-IFCALL-R42"}\nPUBLIC-IFCALL-R42';
+  const outIf = scrubTraceArtifactText(propIf);
+  expect(outIf).not.toContain('SECRET-IFCALL-R42');
+  expect(outIf).toContain('PUBLIC-IFCALL-R42');
+});
+
+it('#4810 R43: double-layer weird keys kept, END structural chars are content, strict BEGIN prefix', () => {
+  // review 6288829241.
+  // 1: double-serialized escaped quote / apostrophe sibling keys survive (field
+  // retained, outer+inner JSON parse).
+  const dblEscQ = JSON.stringify(JSON.stringify({ sessionId: 123, 'api"key': 'SECRET-DQ-R43' }));
+  const outDq = scrubTraceArtifactText(dblEscQ);
+  expect(outDq).not.toContain('SECRET-DQ-R43');
+  expect(outDq).toContain('api');
+  expect(() => { const outer = JSON.parse(outDq) as string; JSON.parse(outer); }).not.toThrow();
+
+  const dblApos = JSON.stringify(JSON.stringify({ sessionId: 123, "api'key": 'SECRET-DA-R43' }));
+  const outDa = scrubTraceArtifactText(dblApos);
+  expect(outDa).not.toContain('SECRET-DA-R43');
+  expect(outDa).toContain('api');
+  expect(() => { const outer = JSON.parse(outDa) as string; JSON.parse(outer); }).not.toThrow();
+
+  // 2: `, } ]` directly after the END run are still string content, not outer
+  // structural punctuation; the tail secret must be sealed.
+  for (const [tail, tag] of [[',LEAK-C-R43', 'C'], ['}LEAK-B-R43', 'B'], [']LEAK-K-R43', 'K']] as const) {
+    const t = JSON.stringify({ pem: `-----BEGIN PRIVATE KEY-----\nS-R43\n-----END PRIVATE KEY-----${tail}` });
+    expect(scrubTraceArtifactText(t)).not.toContain(`LEAK-${tag}-R43`);
+  }
+  // Canonical END + real closing quote still preserves the sibling.
+  const canon = JSON.stringify({ pem: '-----BEGIN PRIVATE KEY-----\nS-R43\n-----END PRIVATE KEY-----', after: 'PUB-R43' });
+  expect(scrubTraceArtifactText(canon)).toContain('PUB-R43');
+
+  // 3: space / dot / slash immediately before the lead dash run are not a
+  // canonical line/string start -> fail closed.
+  for (const [pre, tag] of [[' ', 'SP'], ['X.', 'DT'], ['/', 'SL']] as const) {
+    const t = JSON.stringify({ pem: `${pre}-----BEGIN PRIVATE KEY-----\nIN-R43\n-----END PRIVATE KEY-----\nLEAK-${tag}-R43` });
+    expect(scrubTraceArtifactText(t)).not.toContain(`LEAK-${tag}-R43`);
+  }
+  // Canonical start (right after the opening quote) settles and keeps sibling.
+  const canonBegin = JSON.stringify({ pem: '-----BEGIN PRIVATE KEY-----\nIN-R43\n-----END PRIVATE KEY-----', after: 'PUBB-R43' });
+  expect(scrubTraceArtifactText(canonBegin)).toContain('PUBB-R43');
+});
+
+it('#4810 R44: escaped backslash/quote content after END is not the string close', () => {
+  // review 6289041249: in single-layer JSON these escaped sequences are string
+  // CONTENT before the real closing quote; the tail secret must be sealed.
+  const cases: Array<[string, string]> = [
+    ['-----BEGIN PRIVATE KEY-----\nSECRET-A\n-----END PRIVATE KEY-----\\LEAK-BACKSLASH-R44', 'LEAK-BACKSLASH-R44'],
+    ["-----BEGIN PRIVATE KEY-----\nSECRET-B\n-----END PRIVATE KEY-----\\'LEAK-APOSTROPHE-R44", 'LEAK-APOSTROPHE-R44'],
+    ['-----BEGIN PRIVATE KEY-----\nSECRET-C\n-----END PRIVATE KEY-----\\"LEAK-QUOTE-R44', 'LEAK-QUOTE-R44'],
+  ];
+  for (const [pem, leak] of cases) {
+    const t = JSON.stringify({ pem, after: 'PUB-R44' });
+    const out = scrubTraceArtifactText(t);
+    expect(out).not.toContain(leak);
+  }
+  // A genuine close (optionally after a trailing escaped newline) still settles
+  // precisely and keeps the sibling.
+  const ok = JSON.stringify({ pem: '-----BEGIN PRIVATE KEY-----\nS-R44\n-----END PRIVATE KEY-----', after: 'PUBOK-R44' });
+  const outOk = scrubTraceArtifactText(ok);
+  expect(outOk).toContain('PUBOK-R44');
+  expect(outOk).not.toContain('S-R44');
+  const okNl = JSON.stringify({ pem: '-----BEGIN PRIVATE KEY-----\nS-R44\n-----END PRIVATE KEY-----\n', after: 'PUB-NL-R44' });
+  expect(scrubTraceArtifactText(okNl)).toContain('PUB-NL-R44');
+});
+
+it('#4810 R45: long JSON gap, cookie literal break run, double newline cookie, quoted-literal division', () => {
+  // review 6289133555.
+  // 1: a long run of JSON whitespace before the next key must not exceed the
+  // comma lookahead and release the sibling secret.
+  const longGap = '{"sessionIds":123,' + ' '.repeat(170) + '"password":"SECRET-LONG-R45"}';
+  const outLong = scrubTraceArtifactText(longGap);
+  expect(outLong).not.toContain('SECRET-LONG-R45');
+  expect(() => JSON.parse(outLong)).not.toThrow();
+  expect(scrubTraceArtifactText('{"sessionIds":123, "password":"SECRET-SHORT-R45"}'))
+    .not.toContain('SECRET-SHORT-R45');
+
+  // 2: a literal backslash-n inside a cookie value (doubled run after JSON
+  // encoding) is content, not a serialized line end; single + double layer.
+  const litSingle = JSON.stringify({ headers: '\nCookie: a=SECRET\\nSTILL-R45', after: 'PUB-LIT-R45' });
+  expect(scrubTraceArtifactText(litSingle)).not.toContain('STILL-R45');
+  const litDouble = JSON.stringify(JSON.stringify({ headers: '\nCookie: a=SECRET\\nSTILL-DBL-R45', after: 'P2' }));
+  expect(scrubTraceArtifactText(litDouble)).not.toContain('STILL-DBL-R45');
+
+  // 3: double-serialized leading-newline Cookie pairs the correct layer quote
+  // and preserves the after sibling + outer/inner JSON.
+  const dblNl = JSON.stringify(JSON.stringify({ headers: '\nCookie: a=SECRET-DNL-R45', after: 'PUBLIC-DNL-R45' }));
+  const outDblNl = scrubTraceArtifactText(dblNl);
+  expect(outDblNl).not.toContain('SECRET-DNL-R45');
+  expect(outDblNl).toContain('PUBLIC-DNL-R45');
+  expect(() => { const o = JSON.parse(outDblNl) as string; JSON.parse(o); }).not.toThrow();
+  const singleNl = JSON.stringify({ headers: '\nCookie: a=SECRET-SNL-R45', after: 'PUBLIC-SNL-R45' });
+  expect(scrubTraceArtifactText(singleNl)).toContain('PUBLIC-SNL-R45');
+
+  // 4: division after a completed quoted/template literal is not a regex.
+  const quotedDiv = 'password={v:"x" / 2,z:"SECRET-QD-R45"}\nPUBLIC-QD-R45';
+  const outQd = scrubTraceArtifactText(quotedDiv);
+  expect(outQd).not.toContain('SECRET-QD-R45');
+  expect(outQd).toContain('PUBLIC-QD-R45');
+  const templDiv = 'password={v:`x` / 2,z:"SECRET-TD-R45"}\nPUBLIC-TD-R45';
+  const outTd = scrubTraceArtifactText(templDiv);
+  expect(outTd).not.toContain('SECRET-TD-R45');
+  expect(outTd).toContain('PUBLIC-TD-R45');
+  expect(scrubTraceArtifactText('password={v:2 / 2,z:"SEC-NUM-R45"}\nPUBLIC-NUM-R45'))
+    .toContain('PUBLIC-NUM-R45');
+});
+
+it('#4810 R46: close-after-END guard, prefixed-header cookie opener, keyword literal division', () => {
+  // review 6289421583.
+  // 1: a body quote BEFORE the END must not pair as the enclosing close.
+  const beforeEnd = 'prefix="PUBLIC";\\n-----BEGIN PRIVATE KEY-----\\nSECRET-BEFORE-END " still\\n-----END PRIVATE KEY-----\\nLEAK-CLOSE-BEFORE-R46';
+  expect(scrubTraceArtifactText(JSON.stringify({ pem: beforeEnd }))).not.toContain('LEAK-CLOSE-BEFORE-R46');
+
+  // 2: a Cookie preceded by other headers must keep the following header name,
+  // single and double serialization.
+  const headers = 'X-Test: PUBLIC-BEFORE\nCookie: a=SECRET-PREFIXED-R46\nX-After: PUBLIC-AFTER-R46';
+  const outH = scrubTraceArtifactText(JSON.stringify({ headers, after: 'SIB-R46' }));
+  expect(outH).not.toContain('SECRET-PREFIXED-R46');
+  expect(outH).toContain('X-After: PUBLIC-AFTER-R46');
+  const outHd = scrubTraceArtifactText(JSON.stringify(JSON.stringify({ headers, after: 'SIB2' })));
+  expect(outHd).not.toContain('SECRET-PREFIXED-R46');
+  expect(outHd).toContain('X-After');
+  expect(outHd).toContain('PUBLIC-AFTER-R46');
+  expect(() => { const o = JSON.parse(outHd) as string; JSON.parse(o); }).not.toThrow();
+
+  // 3: keyword followed by a closed string/template then division stays division.
+  for (const lit of ['"x"', '`x`']) {
+    const t = `password={v:typeof ${lit} / 2,z:"SEC-KD-R46"}\nPUBLIC-KD-R46`;
+    const o = scrubTraceArtifactText(t);
+    expect(o).not.toContain('SEC-KD-R46');
+    expect(o).toContain('PUBLIC-KD-R46');
+  }
+  // The regex-after-keyword control still works.
+  const re = 'password={f:function(){ return /}/; },z:"SEC-RE-R46"}\nPUBLIC-RE-R46';
+  const outRe = scrubTraceArtifactText(re);
+  expect(outRe).not.toContain('SEC-RE-R46');
+  expect(outRe).toContain('PUBLIC-RE-R46');
+});
+
+it('#4810 R47: many repeated serialized cookies stay correct and linear', () => {
+  // review 6289603842: the per-Cookie backward opener scan was quadratic.
+  // Correctness for a long repeated header block (the index-based lookup keeps
+  // this fast); every cookie secret must be removed and the tail preserved.
+  const count = 400;
+  const block = ('X-Test: PUBLIC-BEFORE\\nCookie: a=SECRET-REP-R47\\n').repeat(count);
+  const input = JSON.stringify({ headers: block + 'X-After: PUBLIC-AFTER-R47' });
+  const t0 = Date.now();
+  const out = scrubTraceArtifactText(input);
+  const elapsed = Date.now() - t0;
+  expect(out).not.toContain('SECRET-REP-R47');
+  expect(out).toContain('PUBLIC-AFTER-R47');
+  expect(out.match(/<redacted>/g)?.length).toBeGreaterThanOrEqual(count);
+  // Generous ceiling; the old quadratic implementation took >1s at 2k cookies.
+  expect(elapsed).toBeLessThan(2000);
+});
+
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
   const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
   scrubSessionTurnMarkerEnv(env);

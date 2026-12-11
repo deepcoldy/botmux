@@ -300,6 +300,21 @@ export function planStart(
   return toStart;
 }
 
+/**
+ * Durable status for a row the start pass is clearing because its old pid is
+ * gone/recycled or its orphan retirement completed. A row that still names a
+ * configured member is relaunched by this same pass, so it must be persisted as
+ * 'launching' (pid 0) rather than briefly flashed as 'stopped': a concurrent
+ * stop-bot classifies an all-stopped/errored member as already-stopped and would
+ * skip enqueueing the stop (#4865). This applies both to start()'s reconcile
+ * dead-PID clear and to retireUnowned's completion write, which can land first
+ * for a dead orphan. Rows no longer configured (retired/removed members) are
+ * honestly marked 'stopped' (and then dropped by the caller).
+ */
+export function statusForDeadProcAtStart(namedSpec: boolean): FleetProcStatus {
+  return namedSpec ? 'launching' : 'stopped';
+}
+
 /** Fresh state entry for a newly-spawned proc (generation 1, online). */
 export function freshProc(name: string, appId: string, pid: number, now: string, configHash?: string): FleetProcState {
   const proc: FleetProcState = { name, appId, pid, generation: 1, status: 'online', restarts: 0, lastExitCode: null, startedAt: now };

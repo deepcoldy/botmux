@@ -1244,6 +1244,18 @@ export interface DaemonSession {
   quotaFallbackAttemptToken?: string;
   /** A same-bot quota fallback chain switch is in flight. In-memory only. */
   quotaFallbackChainSwitching?: boolean;
+  /** Per-attempt handle for the in-flight same-bot quota fallback chain switch,
+   *  used to cancel before the commit point without releasing the in-flight
+   *  ownership latch early. In-memory only. */
+  quotaFallbackChainSwitch?: {
+    sourceTurnId: string;
+    worker: ChildProcess;
+    cancelled: boolean;
+    committed: boolean;
+  };
+  /** Inbound `/stop` message id that pre-cancelled an in-flight quota fallback
+   *  switch before admission, consumed when `handleCommand('/stop')` replies. */
+  quotaFallbackChainSwitchCancelledMessageId?: string;
   /** Latest swallowed limit episode's guarded fallback, settled if the switch declines. */
   quotaFallbackChainSwitchFallThrough?: () => void;
   /** Same-CLI retries spent on one logical turn's transient rate limits before

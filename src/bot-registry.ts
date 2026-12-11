@@ -1,5 +1,6 @@
 import { parseAgentAliases, type AgentAlias } from './core/agent-template-selector.js';
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
+import { normalizeBotLoopBreakerConfig, type BotLoopBreakerConfig } from './core/bot-loop-breaker-config.js';
 import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from './services/oncall-improvement/policy.js';
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from './core/core-only-bot-profile.js';
 import { coreOnlyBotProfileJson, isCoreOnlyEnv } from './core/runtime-mode.js';
@@ -34,7 +35,7 @@ import {
   type SandboxMode,
 } from './adapters/cli/sandbox-mode.js';
 import type { BackendType, HerdrBackendConfig } from './adapters/backend/types.js';
-import { normalizeHerdrBackendConfig } from './adapters/backend/types.js';
+import { normalizeHerdrBackendConfig, normalizeHerdrIdlePollMaxMs, MIN_HERDR_IDLE_POLL_MAX_MS, MAX_HERDR_IDLE_POLL_MAX_MS, DEFAULT_HERDR_IDLE_POLL_MAX_MS } from './adapters/backend/types.js';
 import { normalizeMojoConfig, type MojoConfig } from './adapters/backend/mojo-types.js';
 import type { RiffBackendConfig } from './adapters/backend/riff-backend.js';
 import {
@@ -1080,6 +1081,17 @@ function sandboxPathList(raw: unknown, field: string, i: number): string[] {
   return normalizeStringList(raw);
 }
 
+/** bots.json `herdrIdlePollMaxMs`: a bad value must not stop the daemon, so it
+ *  is dropped with a warning and the backend keeps its default cap. */
+function parseHerdrIdlePollMaxMs(raw: unknown, i: number): number | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const value = normalizeHerdrIdlePollMaxMs(raw);
+  if (value === undefined) {
+    logger.warn(`Bot config [${i}]: herdrIdlePollMaxMs ignored, expected an integer ${MIN_HERDR_IDLE_POLL_MAX_MS}-${MAX_HERDR_IDLE_POLL_MAX_MS}, got ${JSON.stringify(raw)}; using default ${DEFAULT_HERDR_IDLE_POLL_MAX_MS}`);
+  }
+  return value;
+}
+
 function normalizeSummaryRange(raw: unknown): SummaryRangeConfig | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const entry = raw as Record<string, unknown>;
@@ -2071,6 +2083,12 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * specific tabs or workspaces.
    */
   herdr?: HerdrBackendConfig;
+  /**
+   * Cap (ms) of the herdr backend's idle poll backoff, 500–120000. Unset keeps
+   * the 5000 ms default; an invalid value is ignored with a warning. Separate
+   * from `herdr` so it does not depend on placement or `chatTypes`.
+   */
+  herdrIdlePollMaxMs?: number;
 
   /**
    * Configuration for the mojo backend (@byted/mojo headless CLI). Optional
@@ -2733,6 +2751,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * Toggled from the dashboard Bot Defaults tab; persisted via card-prefs-store.
    */
   botToBotSameDir?: boolean;
+  /**
+   * 单个 Bot 的 Bot↔Bot 互@熔断覆盖。字段缺省逐字段回退到全局
+   * config.json `botLoopBreaker`，再回退默认（开启、100 条/30 分钟）。
+   * `enabled:false` 关闭该 Bot 的接收端计数；`limit` 为按发送方隔离的上限。
+   * 关闭只用 enabled，不用 limit:0。Dashboard Bot 设置可配。
+   */
+  botLoopBreaker?: BotLoopBreakerConfig;
   /**
    * 平台团队页是否展示这个 bot. When false, this bot is hidden from the central
    * platform's team roster (人→机器→bot view). Default ON (undefined = shown);
@@ -5457,6 +5482,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       hcHerdrTabs: entry.hcHerdrTabs === true ? true : undefined,
       riff: entry.riff && typeof entry.riff === 'object' ? entry.riff : undefined,
       herdr: normalizeHerdrBackendConfig(entry.herdr),
+      herdrIdlePollMaxMs: parseHerdrIdlePollMaxMs(entry.herdrIdlePollMaxMs, i),
       mojo: entry.mojo && typeof entry.mojo === 'object' ? entry.mojo : undefined,
       // Positive integer only; ≤0 / non-int / absent → undefined (= no cap).
       maxLiveWorkers: typeof entry.maxLiveWorkers === 'number'
@@ -5699,6 +5725,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         : undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
       botToBotSameDir: entry.botToBotSameDir === false ? false : undefined,
+      // Per-bot bot↔bot loop breaker override; invalid/garbage block → undefined
+      // (inherit global config.json / built-in defaults).
+      botLoopBreaker: normalizeBotLoopBreakerConfig(entry.botLoopBreaker),
       // 平台团队展示默认 ON：只有显式 false 有意义/落盘（undefined = 展示）。
       showInTeam: entry.showInTeam === false ? false : undefined,
       autoStartOnGroupJoin: entry.autoStartOnGroupJoin === true || undefined,

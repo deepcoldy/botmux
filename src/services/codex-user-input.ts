@@ -25,6 +25,46 @@ export class CodexAskAnswerInvalidError extends Error {
     this.name = 'CodexAskAnswerInvalidError';
   }
 }
+
+/**
+ * The broker settled the ask without an answer (`timedOut`, `invalidated`,
+ * `cancelled`, or `expired`), or rejected disallowed free-text input on an
+ * `allowCustom: false` permission question.
+ *
+ * ACP form/permission bridges map this to a protocol-level cancellation
+ * instead of letting it tear down the resident ACP connection; transport
+ * (`ask broker HTTP …`) and card delivery (`card_delivery_failed`) failures
+ * stay plain errors and propagate.
+ */
+export class CodexAskCancelledError extends Error {
+  readonly reason: string;
+  readonly detail?: string;
+  constructor(reason: string, detail?: string) {
+    super(`ask not answered (${detail !== undefined ? `${reason}: ${detail}` : reason})`);
+    this.name = 'CodexAskCancelledError';
+    this.reason = reason;
+    if (detail !== undefined) this.detail = detail;
+  }
+}
+
+const ASK_CANCELLATION_KINDS = new Set(['timedOut', 'invalidated', 'cancelled', 'expired']);
+const ASK_CANCELLATION_MESSAGE_RE = /^ask not answered \((?:timedOut|invalidated|cancelled|expired)\b/i;
+
+/**
+ * Recognize terminal ask cancellations (`timedOut`, `invalidated`, `cancelled`,
+ * `expired`) without misclassifying wrapped transport or card delivery errors.
+ *
+ * Prefers the typed `CodexAskCancelledError` thrown by `codexUserInputAnswer`,
+ * and falls back to an anchored prefix match for test doubles and alternate ask
+ * bridges. Wrapped HTTP (`ask broker HTTP …`) and delivery (`Confirmation card
+ * could not be delivered: …`) errors never match even if remote detail text
+ * contains the cancellation phrase.
+ */
+export function isAskCancellationError(error: unknown): boolean {
+  if (error instanceof CodexAskCancelledError) return true;
+  if (!(error instanceof Error)) return false;
+  return ASK_CANCELLATION_MESSAGE_RE.test(error.message);
+}
 export interface CodexUserInputContext {
   sessionId: string;
   larkAppId: string;
@@ -99,7 +139,11 @@ export function codexUserInputAnswer(
     throw new Error(`Confirmation card could not be delivered: ${result.reason}`);
   }
   if (result.kind !== 'answered') {
-    throw new Error(`ask not answered (${result.kind}${result.kind === 'invalidated' ? `: ${result.reason}` : ''})`);
+    const detail = result.kind === 'invalidated' ? result.reason : undefined;
+    if (ASK_CANCELLATION_KINDS.has(result.kind)) {
+      throw new CodexAskCancelledError(result.kind, detail);
+    }
+    throw new Error(`ask not answered (${result.kind})`);
   }
   if (!Array.isArray(result.answers) || result.answers.length !== questions.length) {
     throw new CodexAskAnswerInvalidError('ask returned an incomplete answer batch');
@@ -126,7 +170,7 @@ export function codexUserInputAnswer(
         || note
         || (!selected.length && !entry.question.multiSelect)
       ) {
-        throw new Error('ask not answered (cancelled: custom input disallowed)');
+        throw new CodexAskCancelledError('cancelled', 'custom input disallowed');
       }
       return [entry.id, { answers: [...selected] }];
     }

@@ -29,7 +29,7 @@ import type { LarkClientAssertionConfig } from './client-assertion.js';
 import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, getConfiguredOwnerOpenId, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
-import { getChatInfo, findCurrentChatUserMembers, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage } from './client.js';
+import { getChatInfo, findCurrentChatUserMembers, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage, type ChatModeEventAttempt } from './client.js';
 import { rememberVisibleThreadMessage } from './visible-thread-fallback.js';
 import { threadPositionCache } from './thread-position-cache.js';
 import { buildMarkdownCard } from './md-card.js';
@@ -197,7 +197,14 @@ import {
   isLarkFrequencyLimited,
   PrimaryRecoveryPacer,
 } from './primary-recovery-pacer.js';
-import { BOT_LOOP_WINDOW_MS, BotLoopBreaker, botLoopKey, resolveBotLoopLimit } from '../../services/bot-loop-breaker.js';
+import {
+  BOT_LOOP_WINDOW_MS,
+  BotLoopBreaker,
+  botLoopKey,
+  botLoopTopicKey,
+} from '../../services/bot-loop-breaker.js';
+import { resolveBotLoopBreaker } from '../../core/bot-loop-breaker-config.js';
+import { readGlobalConfig } from '../../global-config.js';
 
 function vcMeetingEventPayloadForLog(data: any): string {
   try {
@@ -3013,11 +3020,15 @@ function decideSubstituteMessageRoute(
   return { kind: 'trigger', trigger: mention, chatMode };
 }
 
-async function resolveSubstituteMessageRoute(input: SubstituteMessageRouteInput): Promise<SubstituteMessageRoute> {
+async function resolveSubstituteMessageRoute(
+  input: SubstituteMessageRouteInput,
+  chatModeAttempt?: ChatModeEventAttempt,
+): Promise<SubstituteMessageRoute> {
   const route = decideSubstituteMessageRoute(input);
   if (route.kind !== 'needs-chat-mode') return route;
   // Re-run every gate on the config current after the live lookup.
-  const current = decideSubstituteMessageRoute(input, await getChatMode(input.larkAppId, input.message.chat_id));
+  const mode = await resolveEventChatMode(input.larkAppId, input.message.chat_id, chatModeAttempt);
+  const current = decideSubstituteMessageRoute(input, mode);
   return current.kind === 'needs-chat-mode' ? { kind: 'skip' } : current;
 }
 
@@ -6786,9 +6797,22 @@ function privateIntakeDeliveryLane(appId: string, ownerOpenId: string): string {
   return 'oncall-private-intake:' + appId + ':' + ownerOpenId;
 }
 
+function resolveEventChatMode(
+  larkAppId: string,
+  chatId: string,
+  attempt: ChatModeEventAttempt | undefined,
+) {
+  // A missing or mismatched context is expected after restart/failover and must
+  // never borrow another chat's result. Fall back to the ordinary shared cache.
+  return attempt?.larkAppId === larkAppId && attempt.chatId === chatId
+    ? attempt.resolveLenient()
+    : getChatMode(larkAppId, chatId);
+}
+
 async function decideRoutingWithSource(
   larkAppId: string,
   message: any,
+  chatModeAttempt?: ChatModeEventAttempt,
 ): Promise<RoutingDecision> {
   const threadId: string | undefined = message.thread_id;
   const chatType: string = message.chat_type ?? 'group';
@@ -6823,7 +6847,7 @@ async function decideRoutingWithSource(
   }
 
   // Group chat — fetch chat_mode (cached) to disambiguate 话题群 from 普通群.
-  const mode = await getChatMode(larkAppId, chatId);
+  const mode = await resolveEventChatMode(larkAppId, chatId, chatModeAttempt);
   if (mode === 'topic') {
     return { scope: 'thread', anchor: messageId, source: 'topic-chat' };
   }
@@ -7474,8 +7498,9 @@ export interface LarkEventDispatcherRuntimeOptions {
       waitForReceiveRow?: boolean;
     },
   ) => Promise<{ orderingKey?: string; reason?: string }>;
-  /** Wait (bounded) for the chat's topology before a receive row is keyed. */
-  awaitPrimaryOrderingChatMode?: (chatId: string | undefined) => Promise<void> | undefined;
+  /** Wait (bounded) for the chat's topology before a receive row is keyed. The
+   * durable eventId lets serial ingress/consumer stages share one raw attempt. */
+  awaitPrimaryOrderingChatMode?: (chatId: string | undefined, eventId?: string) => Promise<void> | undefined;
   /** Leader-fenced history recovery ingress. Defaults to enqueuePrimary for
    * backward compatibility with single-replica callers and tests. */
   enqueuePrimaryRecovery?: (input: {
@@ -8113,9 +8138,9 @@ export function createLarkEventDispatcherRuntime(
       // 日志。
       const senderType = sender?.sender_type;
       const isBotSenderType = senderType === 'app' || senderType === 'bot';
-      // 接收端防乒乓：真人在这个话题发的新消息（非历史回放、非合并转发）清零 Bot↔Bot 计数。
+      // 接收端防乒乓：真人在这个话题发的新消息（非历史回放、非合并转发）清零该话题所有发送方计数与提示冷却。
       if (senderType === 'user' && !data.__durableRecovery && message.message_type !== 'merge_forward') {
-        try { BotLoopBreaker.open(config.session.dataDir, larkAppId).humanMessage(botLoopKey(chatId, message.root_id)); }
+        try { BotLoopBreaker.open(config.session.dataDir, larkAppId).humanMessage(chatId, message.root_id); }
         catch (err) { logger.warn(`[bot-loop:${larkAppId}] reset failed: ${err}`); }
       }
       const appTargets = getBot(larkAppId).config.substituteMode;
@@ -8269,13 +8294,13 @@ export function createLarkEventDispatcherRuntime(
         }
         const substituteDecision = !explicitlyMentionedThisBot && chatType === 'group'
             && resolveSubstituteMention(getBot(larkAppId).config.substituteMode, message, true)
-          ? await decideRoutingWithSource(larkAppId, message)
+          ? await decideRoutingWithSource(larkAppId, message, primary?.context.chatModeAttempt)
           : undefined;
         const substituteRoute = substituteDecision
           ? await resolveSubstituteMessageRoute({
               larkAppId, message, chatType,
               ownsSession: () => handlers.isSessionOwner?.(substituteDecision.anchor, larkAppId) ?? false,
-            })
+            }, primary?.context.chatModeAttempt)
           : undefined;
         if (substituteRoute?.kind === 'drop') {
           logger.info(
@@ -8304,7 +8329,7 @@ export function createLarkEventDispatcherRuntime(
         // 只有满足形态门才免 @ 自动开工；否则保持原有「未 @ 即忽略」语义。
         if (!explicitlyMentionedThisBot && !substituteTrigger) {
           if (getBot(larkAppId).config.autoStartOnNewTopic === true && !getBot(larkAppId).config.autoStartExcludedChats?.includes(chatId) && chatType === 'group') {
-            const seedDecision = await decideRoutingWithSource(larkAppId, message);
+            const seedDecision = await decideRoutingWithSource(larkAppId, message, primary?.context.chatModeAttempt);
             // P3 — 镜像人分支「话题群 → 普通群 (reverse conversion)」那道 forceRefresh
             // 守卫：decideRoutingWithSource 判 topic-chat 种子靠的是**缓存** chat_mode
             //（5min TTL）。管理员把话题群翻回普通群后缓存可能仍是 'topic'，于是一条本该
@@ -8396,7 +8421,7 @@ export function createLarkEventDispatcherRuntime(
           }
           return;
         }
-        const decision = substituteDecision ?? await decideRoutingWithSource(larkAppId, message);
+        const decision = substituteDecision ?? await decideRoutingWithSource(larkAppId, message, primary?.context.chatModeAttempt);
         const ctx = { scope: decision.scope, anchor: decision.anchor };
         // Legacy /t provenance backfill reads an immutable root message and may
         // persist a marker. Keep that state mutation behind the same talk gate
@@ -8551,25 +8576,33 @@ export function createLarkEventDispatcherRuntime(
         if (chatType === 'p2p' && forcedTopic) {
           recordP2pForceTopicRoot(larkAppId, messageId, chatId);
         }
-        // 接收端熔断（放在授权闸门之后：只有真正会唤醒本 Bot 的消息计数，未授权/黑名单 Bot 耗不掉额度）：同一话题自上次真人发言以来，30 分钟内点名本 Bot 的 Bot 消息超过上限就丢弃。
+        // 接收端熔断（放在授权闸门之后：只有真正会唤醒本 Bot 的消息计数，未授权/黑名单 Bot 耗不掉额度）：
+        // 按「发送方身份 × 群 × 话题」计数，多个协作 Bot 各用各的额度；超过生效上限就丢弃。
+        // enabled=false 时完全不计数、不拦截。
         if (!substituteTrigger && !data.__durableRecovery && isBotMentioned(larkAppId, message, sender?.sender_id?.open_id)) {
-          let admitted = true;
-          let notify = false;
-          try {
-            const breaker = BotLoopBreaker.open(config.session.dataDir, larkAppId);
-            const key = botLoopKey(chatId, message.root_id);
-            admitted = breaker.admitBotMessage(key, messageId);
-            // 先落盘再发提示：发送失败宁可这个窗口少一次提示，也不重复刷屏。多副本 primary 不发提示。
-            notify = !admitted && !primary && breaker.claimDropNotice(key);
-          }
-          catch (err) { logger.warn(`[bot-loop:${larkAppId}] breaker unavailable: ${err}`); }
-          if (!admitted) {
-            logger.warn(`[bot-loop:${larkAppId}] dropped bot message ${messageId.substring(0, 12)} in ${chatId.substring(0, 12)}/${String(message.root_id ?? '-').substring(0, 12)}: too many bot-to-bot turns since the last human message`);
-            if (notify) {
-              const notice = t('bot_loop.dropped_notice', { limit: resolveBotLoopLimit(), minutes: BOT_LOOP_WINDOW_MS / 60_000 }, localeForBot(larkAppId));
-              void replyMessage(larkAppId, messageId, notice).catch(err => logger.warn(`[bot-loop:${larkAppId}] drop notice failed: ${err}`));
+          const loopCfg = resolveBotLoopBreaker({
+            global: readGlobalConfig().botLoopBreaker,
+            bot: getBot(larkAppId).config.botLoopBreaker,
+          });
+          if (loopCfg.enabled) {
+            let admitted = true;
+            let notify = false;
+            try {
+              const breaker = BotLoopBreaker.open(config.session.dataDir, larkAppId);
+              const key = botLoopKey(chatId, message.root_id, senderOpenId);
+              admitted = breaker.admitBotMessage(key, messageId, loopCfg.limit);
+              // 提示按话题去重：先落盘再发送，发送失败宁可这个窗口少一次提示，也不重复刷屏。多副本 primary 不发提示。
+              notify = !admitted && !primary && breaker.claimDropNotice(botLoopTopicKey(chatId, message.root_id));
             }
-            return;
+            catch (err) { logger.warn(`[bot-loop:${larkAppId}] breaker unavailable: ${err}`); }
+            if (!admitted) {
+              logger.warn(`[bot-loop:${larkAppId}] dropped bot message ${messageId.substring(0, 12)} in ${chatId.substring(0, 12)}/${String(message.root_id ?? '-').substring(0, 12)}: too many bot-to-bot turns from one sender since the last human message`);
+              if (notify) {
+                const notice = t('bot_loop.dropped_notice', { limit: loopCfg.limit, minutes: BOT_LOOP_WINDOW_MS / 60_000 }, localeForBot(larkAppId));
+                void replyMessage(larkAppId, messageId, notice).catch(err => logger.warn(`[bot-loop:${larkAppId}] drop notice failed: ${err}`));
+              }
+              return;
+            }
           }
         }
         logger.info(`Bot-to-bot @mention detected (scope=${ctx.scope}): routing to handleThreadReply`);
@@ -8801,7 +8834,7 @@ export function createLarkEventDispatcherRuntime(
         );
       }
 
-      const decision = await decideRoutingWithSource(larkAppId, message);
+      const decision = await decideRoutingWithSource(larkAppId, message, primary?.context.chatModeAttempt);
       const routing: { scope: 'thread' | 'chat'; anchor: string } = {
         scope: decision.scope,
         anchor: decision.anchor,
@@ -8876,7 +8909,7 @@ export function createLarkEventDispatcherRuntime(
       // chats 白名单在 getChatMode 之前（纯内存判断走在 API roundtrip 前），
       // 对普通群与话题群统一生效：白名单是「替身可触发的群」清单，与群形态无关。
       if (substituteCfg?.enabled === true && chatType === 'group' && isSubstituteAllowedChat(substituteCfg, chatId)) {
-        const chatMode = await getChatMode(larkAppId, chatId);
+        const chatMode = await resolveEventChatMode(larkAppId, chatId, primary?.context.chatModeAttempt);
         const modeSupported = chatMode === 'group'
           // 话题群支持默认开（缺省=开，normalize 只在显式 false 时关）。
           || (chatMode === 'topic' && substituteCfg.topicGroups !== false);
@@ -10811,7 +10844,7 @@ export function createLarkEventDispatcherRuntime(
       const ingressAnchor = rawMessageIngressAnchor(larkAppId, rawMessage);
       if (runtimeOptions.enqueuePrimary && !isTraeLoginCallbackEvent(data)) {
         const chatModeReady = rawMessage?.chat_type === 'group'
-          ? runtimeOptions.awaitPrimaryOrderingChatMode?.(rawMessage?.chat_id)
+          ? runtimeOptions.awaitPrimaryOrderingChatMode?.(rawMessage?.chat_id, eventKey)
           : undefined;
         return enqueuePrimaryInArrivalOrder(async () => {
           if (chatModeReady) await chatModeReady;
