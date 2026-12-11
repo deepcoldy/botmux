@@ -132,10 +132,17 @@ export class InternalTaskConfirmationStore {
     const state = snapshot?.(row.parentTaskId);
     if (!state || state.parentTaskId !== row.parentTaskId || state.planRevision < row.planRevision) return;
     const task = state.tasks[row.taskId];
+    // NOTE: a bare `failed` at the same revision/attempt is intentionally NOT a
+    // retirement condition for an unsent binding: release_no_effect can revive
+    // such a task back to pending (clearing blocks) and the same business block
+    // is then re-asked with a new physical card. Archiving it as `retired` would
+    // make bind() reject the legitimate same-blockId rebind forever. A failed
+    // binding is still retired once the revision/attempt advances, the task
+    // completes/is cancelled, or the block is resumed.
     const retired = state.phase === 'cancelled' || (task && (
      task.executionRevision > row.planRevision || task.executionRevision === row.planRevision && (
       task.attempt > row.attempt || task.attempt === row.attempt && task.producerId === row.executorAppId && (
-       task.resumedBlocks?.includes(blockId) || ['cancelled','failed','completed'].includes(task.status)))));
+       task.resumedBlocks?.includes(blockId) || ['cancelled','completed'].includes(task.status)))));
     if (!retired) return;
    }
    return JSON.stringify({appId:this.appId, blockId, status:sent === true ? 'sent' : 'retired', fingerprint:hash(binding)});
