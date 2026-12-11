@@ -12,6 +12,9 @@ function validSlotStopProof(value:unknown):value is InternalSlotStopProof{
  return Object.keys(p).length===3&&Object.keys(p).every(k=>['reason','workerGeneration','turnId'].includes(k))
   &&(p.reason==='never_started'?p.workerGeneration===null&&p.turnId===null:(p.reason==='native_terminal'||p.reason==='native_close')&&Number.isSafeInteger(p.workerGeneration)&&Number(p.workerGeneration)>=1&&isInternalTaskId(p.turnId));
 }
+function parseSlotStopProof(raw:string):InternalSlotStopProof|undefined{
+ try{const value:unknown=JSON.parse(raw);return validSlotStopProof(value)?value:undefined;}catch{return undefined;}
+}
 export interface InternalTransportPeer { appId: string; openId: string }
 export interface InternalTaskTransportConfig { appId: string; fixedChatId: string; peers: InternalTransportPeer[] }
 export interface InternalTaskWireWrite {
@@ -489,6 +492,15 @@ export class InternalTaskWorkerInbox {
       if(!row)throw new Error('internal_worker_slot_missing');
       if(row.worker_generation!==null&&row.worker_generation>workerGeneration)throw new Error('stale_internal_slot_executor');
       db.prepare('UPDATE worker_slots SET worker_generation=?,turn_id=? WHERE session_id=?').run(workerGeneration,turnId,sessionId);
+      // A successful bind proves the worker started and supersedes any
+      // speculative never-started stop intent recorded in the release gap.
+      // Remove it in the same write transaction so a later precise native-close
+      // proof is not rejected as conflicting and recoverSlotStops() does not
+      // resurrect a no-start STOPPED after restart.
+      const pending=db.prepare('SELECT proof FROM worker_slot_stop_pending WHERE session_id=?').get(sessionId) as {proof:string}|undefined;
+      if(pending&&parseSlotStopProof(pending.proof)?.reason==='never_started'){
+        db.prepare('DELETE FROM worker_slot_stop_pending WHERE session_id=?').run(sessionId);
+      }
     });
   }
   releaseSlot(sessionId:string,proof:{reason:'native_terminal'|'native_close'|'never_started';workerGeneration:number|null;turnId:string|null}):boolean{
@@ -499,7 +511,18 @@ export class InternalTaskWorkerInbox {
       if(proof.reason==='never_started'&&(row.worker_generation!==null||row.status!=='cancelled'))throw new Error('internal_slot_may_have_started');
       if(proof.reason!=='never_started'&&(row.worker_generation===null||row.worker_generation!==proof.workerGeneration||row.turn_id!==proof.turnId))throw new Error('stale_internal_slot_stop');
       const previous=db.prepare('SELECT proof FROM worker_slot_stop_pending WHERE session_id=?').get(sessionId) as {proof:string}|undefined;
-      if(previous&&previous.proof!==JSON.stringify(proof))throw new Error('conflicting_internal_slot_stop');
+      if(previous&&previous.proof!==JSON.stringify(proof)){
+        // A speculative never-started intent can race a startup that bound a
+        // generation between the intent's first transaction and finalization.
+        // Once a real binding exists, the binding wins: revoke the stale
+        // never_started intent and let the precise generation-bound proof
+        // supersede it instead of wedging with conflicting_internal_slot_stop.
+        const previousProof=parseSlotStopProof(previous.proof);
+        const supersededNeverStarted=previousProof?.reason==='never_started'
+          && row.worker_generation!==null && row.turn_id!==null;
+        if(!supersededNeverStarted)throw new Error('conflicting_internal_slot_stop');
+        db.prepare('DELETE FROM worker_slot_stop_pending WHERE session_id=?').run(sessionId);
+      }
       db.prepare('INSERT OR IGNORE INTO worker_slot_stop_pending(session_id,control_id,proof) VALUES(?,?,?)').run(sessionId,row.control_id,JSON.stringify(proof));return true;
     });
     return recorded?this.finishSlotStop(sessionId):false;
@@ -507,8 +530,16 @@ export class InternalTaskWorkerInbox {
   private finishSlotStop(sessionId:string):boolean{return this.store.transaction(db=>{
     const row=db.prepare('SELECT p.control_id,p.proof,s.worker_generation,s.turn_id,c.status,c.envelope FROM worker_slot_stop_pending p JOIN worker_slots s ON s.control_id=p.control_id AND s.session_id=p.session_id JOIN controls c ON c.id=s.control_id WHERE p.session_id=?').get(sessionId) as {control_id:string;proof:string;worker_generation:number|null;turn_id:string|null;status:string;envelope:string}|undefined;
     if(!row)return false;const proof:unknown=JSON.parse(row.proof);
-    if(!validSlotStopProof(proof)||proof.reason==='never_started'&&(row.worker_generation!==null||row.status!=='cancelled'))throw new Error('corrupt_internal_slot_stop_proof');
-    if(proof.reason!=='never_started'&&(row.worker_generation===null||row.worker_generation!==proof.workerGeneration||row.turn_id!==proof.turnId))throw new Error('stale_internal_slot_stop');
+    if(!validSlotStopProof(proof))throw new Error('corrupt_internal_slot_stop_proof');
+    if(proof.reason==='never_started'&&(row.worker_generation!==null||row.turn_id!==null||row.status!=='cancelled')){
+      // The binding/state moved after the speculative no-start intent was
+      // recorded (the bind-vs-finalize race, including recovery after restart).
+      // The start wins: drop the stale intent without emitting a never-started
+      // STOPPED and keep the slot for the precise native-close proof.
+      db.prepare('DELETE FROM worker_slot_stop_pending WHERE session_id=?').run(sessionId);
+      return false;
+    }
+    if(proof.reason!=='never_started'&&(row.worker_generation===null||row.worker_generation!==(proof as {workerGeneration:number}).workerGeneration||row.turn_id!==(proof as {turnId:string}).turnId))throw new Error('stale_internal_slot_stop');
     const offer=JSON.parse(row.envelope) as InternalTaskEnvelope;if(!isInternalTaskEnvelope(offer)||offer.kind!=='OFFER')throw new Error('corrupt_internal_slot_offer');
     const envelope:InternalTaskEnvelope={...offer,eventId:hash(`${row.control_id}:STOPPED`),kind:'STOPPED',seq:6,sourceAppId:this.appId,targetAppId:offer.sourceAppId,payload:{...proof}};
     db.prepare('INSERT OR IGNORE INTO worker_stopped(control_id,proof) VALUES(?,?)').run(row.control_id,row.proof);
