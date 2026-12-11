@@ -9,11 +9,17 @@ import { minimaxQuestionnaireCursor, pendingMinimaxQuestionnaires, readMinimaxCo
 import { setTimeout as delay } from 'node:timers/promises';
 
 type Json = Record<string, any>;
+export type MinimaxUserInputMethod = 'elicitation/create' | 'session/request_permission';
+
 export interface MinimaxAcpOptions extends Omit<McodeExecOptions, 'onEvent'> {
   onSession?: (sessionId: string) => void;
   onUpdate?: (update: Json) => void;
-  onUserInput: (method: 'elicitation/create' | 'session/request_permission', params: Json, signal: AbortSignal) => Promise<unknown>;
+  onUserInput: (method: MinimaxUserInputMethod, params: Json, signal: AbortSignal) => Promise<unknown>;
   onInteractionPending?: (waiting: boolean) => void;
+  /** Optional low-level observer invoked for each raw chunk written to the ACP
+   *  subprocess's `stdin.write()`. Intended for diagnostics/tests asserting exact
+   *  write boundaries; zero overhead when omitted. */
+  onStdinWrite?: (chunk: string) => void;
 }
 
 const object = (v: unknown): v is Json => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -70,6 +76,36 @@ export function createMinimaxFrameReader(onLine: (line: string) => void | boolea
   };
 }
 
+/** Coalesce all pending interaction-cancel responses and `session/cancel`
+ *  into a single `stdin.write` call so mcode cannot act on an unparked
+ *  interaction before `session/cancel` reaches the pipe. */
+export function writeMinimaxCoalescedCancel(
+  stdin: { destroyed: boolean; writableEnded: boolean; write: (chunk: string) => unknown },
+  sessionId: string | undefined,
+  incoming: Map<number | string, MinimaxUserInputMethod>,
+  onStdinWrite?: (chunk: string) => void,
+): boolean {
+  const frames: string[] = [];
+  for (const [reqId, reqMethod] of incoming) {
+    const cancelResult = reqMethod === 'session/request_permission'
+      ? { outcome: { outcome: 'cancelled' } }
+      : { action: 'cancel' };
+    frames.push(`${JSON.stringify({ jsonrpc: '2.0', id: reqId, result: cancelResult })}\n`);
+  }
+  incoming.clear();
+  if (sessionId) {
+    // `session/cancel` is a JSON-RPC notification (MUST have no `id`).
+    frames.push(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } })}\n`);
+  }
+  if (!frames.length || stdin.destroyed || stdin.writableEnded) return false;
+  const payload = frames.join('');
+  stdin.write(payload);
+  if (onStdinWrite) {
+    try { onStdinWrite(payload); } catch { /* non-fatal diagnostic */ }
+  }
+  return true;
+}
+
 /** Wire client for mcode's ACP v1 NDJSON surface, with no new SDK dependency.
  * One owned process per Botmux turn; exact native session/resume preserves the
  * existing runner's queue and restart semantics. Model-only invocations keep
@@ -100,7 +136,9 @@ export async function runMinimaxAcp(opts: MinimaxAcpOptions, signal: AbortSignal
   let nextMessage = false;
   let hardKill: ReturnType<typeof setTimeout> | undefined;
   const pending = new Map<number, { method: string; resolve: (value: Json) => void; reject: (error: Error) => void; timer?: ReturnType<typeof setTimeout> }>();
-  const incoming = new Set<number | string>();
+  const incoming = new Map<number | string, MinimaxUserInputMethod>();
+  let interactionPending = false;
+  let cancelSent = false;
   const nativeQuestions = new Set<string>();
   let questionnaireCursor: number | undefined;
   const dbPath = join(minimaxDataDir(env), 'v2', 'sqlite', 'runtime-state.sqlite');
@@ -121,9 +159,29 @@ export async function runMinimaxAcp(opts: MinimaxAcpOptions, signal: AbortSignal
     kill('SIGTERM');
     hardKill ??= setTimeout(() => kill('SIGKILL'), 1000);
   };
+  const clearInteractionPending = () => {
+    if (!interactionPending) return;
+    interactionPending = false;
+    try { opts.onInteractionPending?.(false); } catch { /* non-fatal during teardown */ }
+  };
+  const writeStdin = (chunk: string) => {
+    child.stdin.write(chunk);
+    if (opts.onStdinWrite) {
+      try { opts.onStdinWrite(chunk); } catch { /* non-fatal diagnostic */ }
+    }
+  };
+  const writeCoalescedCancel = () => {
+    if (cancelSent || !sessionId || !prompting || failure || closing) return;
+    cancelSent = true;
+    try {
+      writeMinimaxCoalescedCancel(child.stdin, sessionId, incoming, opts.onStdinWrite);
+    } catch { /* process group below */ }
+    clearInteractionPending();
+  };
   const write = (message: Json) => {
     if (failure || closing || inputSignal.aborted) throw failure ?? new Error('mcode_acp_closed');
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
+    if (child.stdin.destroyed || child.stdin.writableEnded) throw new Error('mcode_acp_transport_closed');
+    writeStdin(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
   };
   const request = (method: string, params: Json, timed = true): Promise<Json> => new Promise((resolve, reject) => {
     const id = nextId++;
@@ -144,27 +202,38 @@ export async function runMinimaxAcp(opts: MinimaxAcpOptions, signal: AbortSignal
           return;
         }
         if (incoming.size >= 8) throw new Error('mcode_acp_too_many_questions');
+        const method = message.method as MinimaxUserInputMethod;
         publishSession();
-        incoming.add(id);
-        if (message.method === 'elicitation/create') {
+        incoming.set(id, method);
+        if (method === 'elicitation/create') {
           if (nativeRuntime && questionnaireCursor === undefined) throw new Error('mcode ACP 本轮问卷启动边界不可读');
           const questions = pendingMinimaxQuestionnaires(dbPath, sessionId, questionnaireCursor, nativeRuntime);
           if (nativeRuntime && !questions.length) throw new Error('mcode ACP 缺少本轮原生问卷记录');
           for (const requestId of questions) nativeQuestions.add(requestId);
           if (nativeQuestions.size > 32) throw new Error('mcode_acp_too_many_native_questions');
         }
-        if (incoming.size === 1) opts.onInteractionPending?.(true);
-        void Promise.resolve().then(() => opts.onUserInput(message.method, params, inputSignal)).then(result => {
-          if (inputSignal.aborted || failure || closing || !prompting) return;
+        if (incoming.size === 1 && !interactionPending) {
+          interactionPending = true;
+          opts.onInteractionPending?.(true);
+        }
+        void Promise.resolve().then(() => opts.onUserInput(method, params, inputSignal)).then(result => {
+          if (inputSignal.aborted || failure || closing || !prompting || !incoming.has(id)) return;
           write({ id, result });
         }, error => {
+          if (inputSignal.aborted || failure || closing || cancelSent) return;
           // A failed/missing human answer must stop the turn. mcode may fall
           // back to a permission picker after an RPC error; never answer empty.
           fail(error instanceof Error ? error : new Error('mcode_acp_user_input_failed'));
         }).finally(() => {
-          incoming.delete(id);
-          if (!incoming.size) opts.onInteractionPending?.(false);
-        }).catch(error => fail(error instanceof Error ? error : new Error('mcode_acp_user_input_failed')));
+          if (incoming.delete(id) && !incoming.size && interactionPending) {
+            interactionPending = false;
+            opts.onInteractionPending?.(false);
+          }
+        }).catch(error => {
+          if (!inputSignal.aborted && !failure && !closing && !cancelSent) {
+            fail(error instanceof Error ? error : new Error('mcode_acp_user_input_failed'));
+          }
+        });
         return;
       }
       if (message.method !== 'session/update') return;
@@ -222,9 +291,7 @@ export async function runMinimaxAcp(opts: MinimaxAcpOptions, signal: AbortSignal
   child.on('error', () => fail(new Error('mcode_acp_spawn_failed')));
   child.once('close', () => { if (!closing) fail(new Error('mcode_acp_process_exited')); });
   const abort = () => {
-    if (sessionId && prompting && !failure && !closing) {
-      try { child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } })}\n`); } catch { /* process group below */ }
-    }
+    writeCoalescedCancel();
     fail(new Error('mcode_acp_aborted'));
   };
   signal.addEventListener('abort', abort, { once: true });
@@ -287,6 +354,8 @@ export async function runMinimaxAcp(opts: MinimaxAcpOptions, signal: AbortSignal
   } finally {
     signal.removeEventListener('abort', abort);
     closing = true;
+    incoming.clear();
+    clearInteractionPending();
     lifetime.abort();
     rejectPending(new Error('mcode_acp_closed'));
     // Closing this transport detaches ACP, not the persisted native session.
