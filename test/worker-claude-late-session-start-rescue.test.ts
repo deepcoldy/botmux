@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { canStartInjectionFlush } from '../src/core/inject-queue-policy.js';
 import {
   claudeComposerHoldsInput,
   decideSessionStartGatedSubmitWarning,
@@ -319,6 +321,42 @@ describe('swallowed first input after timeout fallback and late startup SessionS
     }
   });
 
+  it('does not rewrite when the screen capture fails or returns blank (cannot prove an empty composer)', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const { h } = lateSessionStartHarness('claude-code');
+    primeSwallowedFirstInput(h);
+    h.scope.captureBackendScreen = () => '';
+    try {
+      h.schedule('payload', h.recheck, 'history', undefined, undefined, 1, IDENTITY);
+
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+      expect(h.scope.emitTurnTerminal).toHaveBeenCalledWith('delivery', 'failed', 'submit_unconfirmed', 1);
+    } finally {
+      h.submitFailureChains.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not rewrite on a non-authoritative snapshot backend such as ZMX', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const { h } = lateSessionStartHarness('claude-code');
+    primeSwallowedFirstInput(h);
+    h.scope.backendScreenEvidenceIsAuthoritativeForMutation = () => false;
+    try {
+      h.schedule('payload', h.recheck, 'history', undefined, undefined, 1, IDENTITY);
+
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+      expect(h.scope.emitTurnTerminal).toHaveBeenCalledWith('delivery', 'failed', 'submit_unconfirmed', 1);
+    } finally {
+      h.submitFailureChains.clear();
+      vi.useRealTimers();
+    }
+  });
+
   it('blocks a queued successor from flushing while the one replay write is in flight', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(0);
@@ -377,5 +415,30 @@ describe('swallowed first input after timeout fallback and late startup SessionS
       h.submitFailureChains.clear();
       vi.useRealTimers();
     }
+  });
+});
+
+describe('late-startup replay fence covers all PTY writers', () => {
+  it('holds pending injections while the one replay write is in flight', async () => {
+    const { h } = lateSessionStartHarness('claude-code');
+    h.scope.pendingMessages.length = 0;
+    h.scope.pendingInjections.push({ command: '/compact', barrier: false });
+    h.scope.webTerminalInputWireDirty = () => false;
+    h.scope.recoverSessionRenameAfterPersistentReattach = () => false;
+    const rawWriter = vi.fn(async (_target: unknown, _command: string, beforeWrite?: () => void) => {
+      beforeWrite?.();
+    });
+    h.scope.sendRawCommandLineWithRecoveryFence = rawWriter;
+    h.scope.lateStartupFirstInputReplay = {
+      generation: h.scope.cliSpawnGeneration,
+      backend: h.scope.backend,
+      inFlight: true,
+    };
+    const flushInjections = loadWorkerFunction<() => Promise<void>>('flushPendingInjections', h.scope);
+
+    await flushInjections();
+
+    expect(rawWriter).not.toHaveBeenCalled();
+    expect(h.scope.pendingInjections).toHaveLength(1);
   });
 });

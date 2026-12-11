@@ -31640,6 +31640,12 @@ async function flushPendingInjections(): Promise<void> {
   // 不跨 restart 边界写入（与 flushPending 同款守卫）：destroySession 异步期间
   // backend 可能仍指向旧 CLI。
   if (cliRestartInProgress) return;
+  // 迟到 SessionStart 的首条重投在 flush 循环外直写 adapter，不持
+  // isFlushing；注入同为 PTY 写入方，必须等这一次重写 settle，否则注入可能
+  // 拼进 replay 的 paste/Enter 窗口。注入留存队列，settle 后由重驱补发。
+  if (lateStartupFirstInputReplay?.inFlight
+    && lateStartupFirstInputReplay.generation === cliSpawnGeneration
+    && lateStartupFirstInputReplay.backend === backend) return;
   // 与其它 PTY 写入方的互斥判定收敛在 canStartInjectionFlush（纯函数，可单测）：
   // - 用户消息 flush 持锁中（isFlushing）：markPromptReady 没有 isFlushing 守卫，
   //   可能在 flush 中途被误 idle 触发（startup-command 的 quiescence 等待、慢
@@ -38248,9 +38254,18 @@ function scheduleSubmitFailureNotify(
       // sequence earns ONE full rewrite, after the deterministic receipt gate has
       // concluded the record is missing. Screen gates still veto: SessionStart
       // proves one startup boundary, not that a later login/menu page is safe.
+      //
+      // The rewrite is an irreversible second physical paste, so the screen
+      // evidence must be POSITIVE and usable: an authoritative backend (tmux/
+      // pty, not the snapshot-only ZMX) and a non-empty captured screen. A
+      // capture failure, an empty/blank read, or a non-authoritative backend is
+      // "cannot see the composer", not "the composer is empty" — failing open
+      // here could paste a second copy over an actually parked draft.
       if (
         gated.reason === 'record-missing-after-session-start'
         && lateStartupReplayEligible()
+        && backendScreenEvidenceIsAuthoritativeForMutation()
+        && submitDiagnosisScreen.trim().length > 0
         && submitDiagnosis.reason !== 'logged_out'
         && submitDiagnosis.reason !== 'interactive_menu'
         && submitDiagnosis.reason !== 'session_locked'
@@ -38310,8 +38325,10 @@ function scheduleSubmitFailureNotify(
           // settled and inFlight is clear; the normal flush gates (readiness,
           // type-ahead, batch stop) still decide how it is delivered. Without
           // this, an already-latched prompt-ready would not re-fire and the
-          // successor could wait for an unrelated later edge.
-          void flushPending();
+          // successor could wait for an unrelated later edge. Kick the
+          // injection queue after the user flush settles so the symmetric
+          // isFlushing/injectionFlushing mutex never overlaps the two drains.
+          void Promise.resolve(flushPending()).finally(() => { void flushPendingInjections(); });
           log(`Deferred recheck: one-shot first-input replay returned; verifying the receipt before any verdict. preview="${preview}"`);
           armDeferredRecheck();
           return;
@@ -61449,7 +61466,15 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         || startupCommandsInProgress || startupCommandAckHold !== null || nativeSessionForkPending();
       // A busy native turn can accept passthrough, but an adapter's pending
       // paste/Enter/receipt owns the composer until its flush releases it.
+      // The late-startup first-input replay writes the adapter directly (outside
+      // flushPending) and does not hold isFlushing/cliSubmissionInFlight; its
+      // inFlight fence must therefore block raw passthrough too, or a slash
+      // command / keystroke could interleave with the replay's paste/submit.
+      const lateStartupReplayActive = !!lateStartupFirstInputReplay?.inFlight
+        && lateStartupFirstInputReplay.generation === cliSpawnGeneration
+        && lateStartupFirstInputReplay.backend === backend;
       if (isFlushing || cliSubmissionInFlight || commandLineWritesPending > 0
+        || lateStartupReplayActive
         || cliRestartInProgress || rawInputRestartGate || recoverSessionRenameAfterPersistentReattach() || sessionRenameInFlight()
         || (codexRpcEngine && hybridRpcTurnBlocksAdministrativeInput())
         || shouldHoldCodexRunnerInput(codexRunnerFreshness)
