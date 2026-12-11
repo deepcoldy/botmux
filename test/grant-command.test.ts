@@ -158,6 +158,24 @@ describe('parseGrantTargets (multi)', () => {
     expect(parseGrantTargets(postMsg, 'ou_bot')).toEqual([{ openId: 'ou_t', name: '张三' }]);
   });
 
+  // 实测回归：飞书 post 的 at.user_id 是占位 key（@_user_N），真实 open_id 只在 mentions 里。
+  // 曾把占位 key 当身份写进全局授权（卡片显示成功、真实 bot 匹配不上）。
+  it('post: maps placeholder at.user_id to the real open_id via mentions key', () => {
+    const postMsg = {
+      content: JSON.stringify({ title: '', content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Codex' },
+        { tag: 'text', text: ' /grant ' },
+        { tag: 'at', user_id: '@_user_2', user_name: '张三' },
+        { tag: 'at', user_id: '@_user_3', user_name: '无映射' },
+      ]] }),
+      mentions: [
+        { key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Codex' },
+        { key: '@_user_2', id: { open_id: 'ou_t' }, name: '张三' },
+      ],
+    };
+    expect(parseGrantTargets(postMsg, 'ou_bot')).toEqual([{ openId: 'ou_t', name: '张三' }]);
+  });
+
   it('post fallback: bare /grant (only the bot @ed) → empty (whole-chat)', () => {
     const barePost = {
       content: JSON.stringify({ zh_cn: { content: [[

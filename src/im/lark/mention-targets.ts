@@ -87,6 +87,15 @@ function parseTextTargetsAfterCommand(
   return out;
 }
 
+/** post `at` 节点 user_id → 真实 open_id / app_id：占位 key 经 mentions 按 key 精确映射。 */
+function resolvePostAtId(userId: string, mentions: any[] | undefined): string | undefined {
+  if (!userId.startsWith('@_')) return userId;
+  const m = (mentions ?? []).find(x => x?.key === userId);
+  if (!m) return undefined;
+  const { openId, appId } = mentionIdentity(m);
+  return openId || appId || undefined;
+}
+
 /** 从 post inline `at` 节点取非本 bot 的目标（user_name 兜 name），按 user_id 去重、保持顺序。
  *  同 text 形态：只收「命令词文本节点之后」的 `at` 节点（前导 @ 是操作 bot 点名，剔除）。 */
 function parsePostAtMentions(message: any, botOpenId: string | undefined, cmdPattern: CommandPattern): MentionTarget[] {
@@ -103,7 +112,12 @@ function parsePostAtMentions(message: any, botOpenId: string | undefined, cmdPat
     if (!Array.isArray(para)) continue;
     for (const node of para) {
       if (cmdSeq < 0 && node?.tag === 'text' && cmdPattern.test(node.text ?? '')) cmdSeq = seq;
-      if (node?.tag === 'at' && node.user_id) ats.push({ id: node.user_id, name: node.user_name ?? node.user_id, seq });
+      if (node?.tag === 'at' && node.user_id) {
+        // post 的 at.user_id 常是 mention 占位 key（@_user_N），真实身份在 message.mentions 里；
+        // 查不到对应 mention 时丢弃，绝不把占位 key 当身份写入授权。
+        const id = resolvePostAtId(node.user_id, message?.mentions);
+        if (id) ats.push({ id, name: node.user_name ?? id, seq });
+      }
       seq++;
     }
   }
