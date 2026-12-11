@@ -671,5 +671,14 @@ describe('local address presentation policy', () => {
       expect(output).not.toContain('UNIQUE_LOCAL_SECRET');
       expect(output).not.toContain('Skills/');
     });
+
+    it('does not skip a later angle after an escaped > and a nested opener', () => {
+      // A prefix angle whose '>' is escaped and a nested '<' must not make the
+      // scan jump over the later unfinished CRLF angle target.
+      const tail = String.raw`b[](<\>x](b\)b[/]([a](</home/u/Dir` + '\r\n' + 'Sub/UNIQUE_LOCAL_SECRET.txt)x)xx';
+      const output = timed(dense + tail);
+      expect(output).not.toContain('UNIQUE_LOCAL_SECRET');
+      expect(output).not.toContain('Sub/');
+    });
   });
 });
