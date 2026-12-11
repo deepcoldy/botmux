@@ -770,6 +770,26 @@ describe('CodexRpcEngine — happy-path lifecycle against a fake app-server', ()
     engine.stop();
   }, 20_000);
 
+  it('parks only the exact acknowledged native turn without another turn/start', async () => {
+    const path = join(tmpdir(), `botmux-native-park-${process.pid}-${Date.now()}.jsonl`);
+    const terminals: unknown[] = [];
+    const engine = makeEngine({ env: { ...process.env, FAKE_WAIT_INTERRUPT: '1', FAKE_RPC_REQUESTS_FILE: path },
+      onTurnTerminal: terminal => terminals.push(terminal) });
+    try {
+      await engine.start(); await engine.startThread();
+      const native = await engine.sendTurn('plan then park', owner('park-parent', 1));
+      expect(await engine.interruptExactNativeTurn('wrong-thread', native.nativeTurnId)).toBe('refused');
+      expect(await engine.interruptExactNativeTurn(engine.activeThreadId!, 'wrong-turn')).toBe('refused');
+      expect(await engine.interruptExactNativeTurn(engine.activeThreadId!, native.nativeTurnId)).toBe('sent');
+      await vi.waitFor(() => expect(terminals).toHaveLength(1));
+      expect(terminals[0]).toMatchObject({ identity: { turnId: 'park-parent', dispatchAttempt: 1 }, status: 'aborted' });
+      expect(await engine.interruptExactNativeTurn(engine.activeThreadId!, native.nativeTurnId)).toBe('refused');
+      const messages = readFileSync(path, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      expect(messages.filter(message => message.method === 'turn/start')).toHaveLength(1);
+      expect(messages.filter(message => message.method === 'turn/interrupt')).toHaveLength(1);
+    } finally { engine.stop(); rmSync(path, { force: true }); }
+  }, 20_000);
+
   it('bridges requestUserInput server requests to the host callback', async () => {
     let received: unknown;
     let resolveReceived!: () => void;

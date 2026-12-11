@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { assertInternalWorkerImAllowed, internalWorkerOwnsSession } from './services/internal-task-output-policy.js';
 import { hasDutyPublishPermission, isDutyTurn } from './utils/duty-turn.js';
 import { dutyPublicationTextHash, dutyPublicationUuid } from './services/duty-publication.js';
 import { scheduleCreatePlacement, scheduleSupportLines } from './core/schedule-followup.js';
@@ -3882,7 +3883,7 @@ async function startConfiguredFleet(
         // from the unit. Reuse the login-shell PATH already probed before lock.
         loginShellPath: autostartHookFileExists() ? startLoginShellPath : undefined,
       })) {
-    console.log(`   autostart 主 unit 已同步到当前启动路径`);
+    console.log(`   autostart 启动项已同步到当前启动路径`);
   }
   // NOT UNDER systemd. Nobody reads a dashboard link at boot, and this poll waits
   // up to DASHBOARD_READY_WAIT_MS (90s) — exactly the DefaultTimeoutStartUSec on a
@@ -4306,6 +4307,13 @@ async function cmdRestart(): Promise<void> {
     }, { maxWaitMs: 5_000 });
 
     await reconcilePluginServicesForCli(undefined, { autoOnly: true });
+    console.log('✅ daemon 已重启');
+    // Keep the boot-hook refresh INSIDE the fleet mutation lock (the base
+    // ordering): this serializes it against concurrent `restart`/`stop` so a
+    // stale older restart cannot write its old launch path last and a delayed
+    // refresh cannot race an intentional `stop`. refresh takes the separate
+    // autostart lock with a BOUNDED wait and skips on contention, so it cannot
+    // extend the fleet-lock hold enough to make a concurrent `stop` time out.
     if (refreshAutostart({
       pkgRoot: PKG_ROOT,
       configDir: CONFIG_DIR,
@@ -4315,9 +4323,8 @@ async function cmdRestart(): Promise<void> {
       // Probed above, outside this lock.
       loginShellPath: autostartHookFileExists() ? restartLoginShellPath : undefined,
     })) {
-      console.log(`autostart 主 unit 已同步到当前启动路径`);
+      console.log(`autostart 启动项已同步到当前启动路径`);
     }
-    console.log('✅ daemon 已重启');
   }, { maxWaitMs: 5_000 });
   // WeCom members, after the health gate above and outside the lock (it waits,
   // and reads nothing the lock protects). Silent without WeCom members.
@@ -9782,6 +9789,8 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
               返回当前 BotMux turn 的已验证企业用户名，不暴露 open_id/邮箱；脱离当前进程树时拒绝
   workspace-recycle discover|prepare|finish|status|hook
                          按精确工作区发现、回收会话并读取资源验证结果
+  execution internal --json
+    查询可信内部执行原身份（不改变普通 current 协议）。
   execution current --json [--cli]
               --cli 另返回实际启动模式、系统执行账号与原生操作权限；只读核验当前进程所属的 bot/session/turn、执行尝试和 Worker 代次
   execution background [--ttl-seconds <秒>] -- <命令> [参数...]
@@ -13316,6 +13325,8 @@ async function cmdSend(
     return;
   }
   const ancestorCtx = findAncestorSessionContext();
+  const internalSource = ancestorCtx && [...loadSessions().values()].find(row => row.sessionId === ancestorCtx.sessionId);
+  if (internalSource?.larkAppId) assertInternalWorkerImAllowed(resolveDataDir(), internalSource.larkAppId, internalSource);
   // Workflow subagents cannot own chat-facing effects: those belong to a
   // hostExecutor so retries/resumes can reconcile them. Keep this gate ahead
   // of both the sandbox relay and VC-origin store reads; neither path may turn
@@ -19002,6 +19013,17 @@ async function cmdAuth(rest: string[]): Promise<void> {
   }
   try {
     const { sid, larkAppId } = await resolveSessionAppId(undefined);
+    const authSource = [...loadSessions().values()].find(row => row.sessionId === sid);
+    if (authSource && internalWorkerOwnsSession(resolveDataDir(), larkAppId, authSource)) {
+      const { waitInternalTaskBlock } = await import('./cli/internal-task-block.js');
+      const result = await waitInternalTaskBlock(parsed.command === 'wait' ? { action: 'check', id: parsed.requestId }
+        : { action: parsed.command === 'check' ? 'probe' : 'begin', request: { kind: 'authentication',
+          provider: parsed.command === 'request' ? parsed.provider ?? 'lark-cli' : 'lark-cli', scopes: parsed.scopes,
+          ...(parsed.command === 'request' && parsed.tenant ? { tenant: parsed.tenant } : {}) } });
+      console.log(JSON.stringify({ ok: result.status === 'ready', status: result.status, requestId: result.id }));
+      process.exitCode = result.status === 'ready' ? 0 : 1;
+      return;
+    }
     const { readLarkToolBinding } = await import('./core/lark-tool-binding.js');
     const toolBindingPath = process.env.BOTMUX_LARK_TOOL_BINDING;
     const toolBinding = toolBindingPath ? readLarkToolBinding(toolBindingPath) : undefined;
@@ -26112,7 +26134,18 @@ switch (command) {
     process.exitCode = await cmdDeployment(process.argv.slice(3), join(PKG_ROOT, 'dist', 'cli.js'));
     break;
   }
+  case 'internal-task': {
+    const { cmdInternalTask } = await import('./cli/internal-task-command.js');
+    process.exitCode = await cmdInternalTask(process.argv.slice(3));
+    break;
+  }
   case 'execution': {
+    if (process.argv[3] === 'internal') {
+      const { cmdCurrentInternalExecution } = await import('./cli/current-execution.js');
+      const { resolveBotmuxAncestorContext } = await import('./cli/current-actor.js');
+      process.exitCode = await cmdCurrentInternalExecution(process.argv.slice(3), resolveBotmuxAncestorContext);
+      break;
+    }
     const { parseBackgroundExecutionArgs, launchBackgroundExecution, revokeBackgroundExecution } = await import('./cli/background-execution.js');
     const background = parseBackgroundExecutionArgs(process.argv.slice(3));
     if (background) {
@@ -26924,9 +26957,23 @@ switch (command) {
       // the user's tool dirs from the unit.
       loginShellPath: resolveLoginShellPath(),
     };
-    if (sub === 'enable' || sub === 'install') enableAutostart(opts);
-    else if (sub === 'disable' || sub === 'uninstall') disableAutostart(opts);
-    else autostartStatus(opts);
+    if (sub === 'enable' || sub === 'install') {
+      try {
+        enableAutostart(opts);
+      } catch (error) {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exitCode = 1;
+      }
+    } else if (sub === 'disable' || sub === 'uninstall') {
+      try {
+        disableAutostart(opts);
+      } catch (error) {
+        // A failed launchd unload must be a non-zero exit so the Dashboard
+        // toggle reports command_failed instead of a false "disabled".
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exitCode = 1;
+      }
+    } else autostartStatus(opts);
     break;
   }
   case 'env-policy': {

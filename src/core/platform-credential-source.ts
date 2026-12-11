@@ -36,7 +36,7 @@ import type { TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import type { LarkCliIdentity, BytedCliIdentity, BytedcliRegion } from './cli-identity.js';
 
 export type PlatformIdentityResolution =
-  | { state: 'granted'; identity: LarkCliIdentity | BytedCliIdentity; expiresAt: number; unionId: string; bindingKey: string }
+  | { state: 'granted'; identity: LarkCliIdentity | BytedCliIdentity; expiresAt: number; unionId: string; bindingKey: string; grantedScopes?:string[] }
   /** This machine is not bound to a platform; nothing was asked. */
   | { state: 'unbound' }
   /** The platform knows the person but has no usable credential for this tool
@@ -336,7 +336,7 @@ export async function resolvePlatformIdentity(args: ResolvePlatformIdentityArgs)
       logger.warn(`[trigger-user-auth] platform ${args.tool} grant malformed: required variable missing`);
       return { state: 'unavailable', detail: 'malformed grant' };
     }
-    return { state: 'granted', identity, expiresAt: result.value.expiresAt, unionId, bindingKey: platformBindingKey(binding) };
+    return { state: 'granted', identity, expiresAt: result.value.expiresAt, unionId, bindingKey: platformBindingKey(binding), ...(result.value.grantedScopes!==undefined?{grantedScopes:result.value.grantedScopes}:{}) };
   }
   const detail = describeCredentialGrantFailure(result);
   switch (result.reason) {

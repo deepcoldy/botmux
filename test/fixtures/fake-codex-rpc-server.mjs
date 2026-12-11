@@ -260,6 +260,10 @@ wss.on('connection', (ws) => {
           pendingNativeTurnId = undefined;
           pendingThreadId = undefined;
         }
+        if (process.env.FAKE_WAIT_INTERRUPT === '1' && pendingNativeTurnId) {
+          emitTurnCompleted(pendingThreadId, pendingNativeTurnId, 'interrupted');
+          pendingNativeTurnId = undefined; pendingThreadId = undefined;
+        }
         return reply({});
       }
       case 'turn/start': {
@@ -271,6 +275,12 @@ wss.on('connection', (ws) => {
         }
         if (HANG_TURN) {
           if (HANG_TURN_NOTIFY) emitTurnLifecycle(threadId, nativeTurnId);
+          return;
+        }
+        if (process.env.FAKE_WAIT_INTERRUPT === '1') {
+          pendingNativeTurnId = nativeTurnId; pendingThreadId = threadId;
+          reply({ turn: { id: nativeTurnId } });
+          emitTurnStarted(threadId, nativeTurnId);
           return;
         }
         if (REQUEST_USER_INPUT) {

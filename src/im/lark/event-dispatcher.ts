@@ -1,4 +1,4 @@
-import { extractInternalTaskProtocolText, isUnsupportedInternalTaskWire, type InternalTaskIngressHandler } from '../../services/internal-task-protocol.js';
+import { extractInternalTaskProtocolText, isUnsupportedInternalTaskWire, type InternalTaskIngressHandler, type InternalTaskProviderInput } from '../../services/internal-task-protocol.js';
 import { agentCommand } from './mention-entry-agent.js';
 import { ProtectedResultReadError, redactProtectedLarkEvent } from './protected-event.js';
 import { OwnerGroupFollowStore } from '../../services/owner-group-follow-store.js';
@@ -6173,6 +6173,8 @@ export interface EventHandlers {
   /** Program-only reserved protocol ingress, before ordinary routing and loop budgets. */
   internalTaskIngressChatId?: string;
   handleInternalTaskMessage?: InternalTaskIngressHandler;
+  /** Host provider-ID mapping only; never infer peer trust from artifact text. */
+  isInternalTaskArtifactPeer?: (input: Omit<InternalTaskProviderInput, 'text'>) => boolean;
   /** Exact host-installed capture. Must synchronously persist before returning
    * true; thrown persistence errors must not fall through to ordinary routing. */
   captureHumanInput?: (data: any) => boolean;
@@ -7901,19 +7903,26 @@ export function createLarkEventDispatcherRuntime(
     const message = data?.message;
     if (!handlers.internalTaskIngressChatId || message?.chat_id !== handlers.internalTaskIngressChatId
       || !['app', 'bot'].includes(data?.sender?.sender_type)) return undefined;
+    const sender = data?.sender;
+    const providerInput = {
+      receiverAppId: larkAppId, messageId: message.message_id,
+      chatId: message.chat_id, rootId: message.root_id || message.message_id,
+      sender: { type: sender?.sender_type, appId: sender?.sender_id?.app_id,
+        openId: sender?.sender_id?.open_id, unionId: sender?.sender_id?.union_id },
+    };
+    if (['image', 'file', 'audio', 'media'].includes(message.message_type)
+      && handlers.isInternalTaskArtifactPeer?.(providerInput) === true) {
+      // Artifact manifests arrive in durable envelopes. Attachment bytes remain
+      // on Lark and are read through the receiver's own authorized bot identity.
+      return Promise.resolve({ kind: 'consumed' as const });
+    }
     if (isUnsupportedInternalTaskWire(message)) {
       logger.warn('[internal-task] unsupported protocol wire quarantined');
       return Promise.resolve({ kind: 'consumed' as const });
     }
     const text = extractInternalTaskProtocolText(message);
     if (text === undefined) return undefined;
-    const sender = data?.sender;
-    return handlers.handleInternalTaskMessage({
-      text, receiverAppId: larkAppId, messageId: message.message_id,
-      chatId: message.chat_id, rootId: message.root_id || message.message_id,
-      sender: { type: sender?.sender_type, appId: sender?.sender_id?.app_id,
-        openId: sender?.sender_id?.open_id, unionId: sender?.sender_id?.union_id },
-    });
+    return handlers.handleInternalTaskMessage({ text, ...providerInput });
   }
 
   async function processMessageEvent(

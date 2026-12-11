@@ -142,3 +142,33 @@ describe('external authorization continuation submission', () => {
     expect(ds.authorizationContinuation).toBeUndefined();
   });
 });
+
+describe('internal task terminal authorization native resume',()=>{
+ it.each(['submitted','dispatch_unknown'] as const)('binds stable turn, uses native context and no human fallback: %s',async outcome=>{
+  const {mkdtempSync,rmSync}=await import('node:fs');const {tmpdir}=await import('node:os');const {join}=await import('node:path');
+  const {InternalTaskBlockedStore}=await import('../src/services/internal-task-blocked-store.js');
+  const {continueInternalTaskAuthorization}=await import('../src/core/internal-task-authorization-continuation.js');
+  const dir=mkdtempSync(join(tmpdir(),'internal-native-resume-'));
+  try{
+   const ds=session();Object.assign(ds,{workerGeneration:4,lastTurnTerminalTurnId:'offer'});
+   Object.assign(ds.session,{cliSessionId:'native-existing',internalTask:{authorityMode:'original-user',authorityBindingId:'old'}});
+   const executor={appId:'cli_app',sessionId:'session',turnId:'offer',workerGeneration:4};
+   const store=new InternalTaskBlockedStore(dir,'cli_app');
+   const r=store.create({executor,parentTaskId:'parent',taskId:'task',planRevision:2,attempt:3,request:{kind:'authentication',provider:'lark-cli'}});store.transition(r.id,'ready');
+   const origin={appId:'source-app',userOpenId:'ou_original',sessionId:'original-session',turnId:'original-turn'};
+   const authority={resolve:vi.fn(()=>({status:'verified',origin})),prepare:vi.fn(()=>({mode:'original-user',bindingId:'continued'}))};
+   const inbox={cancelledSessions:()=>[],queueResumed:vi.fn()};
+   mocks.send.mockImplementation(()=>{if(outcome==='dispatch_unknown')throw new Error('unknown');return true;});
+   const options={session:()=>ds,store,authority:authority as any,inbox:inbox as any};
+   expect(await continueInternalTaskAuthorization(store.read(r.id)!,options)).toBe(outcome);
+   expect(mocks.prepare).not.toHaveBeenCalled();expect(mocks.send).toHaveBeenCalledOnce();
+   expect(mocks.send.mock.calls[0][2]).toBe(`bmx-internal-authorized-${r.id}`);
+   expect(mocks.send.mock.calls[0][3].trustedCaller).toMatchObject({senderType:'bot',requestLarkAppId:'source-app',requestUserOpenId:'ou_original'});
+   expect(mocks.send.mock.calls[0][1].content).not.toContain('original-session');
+   expect(store.read(r.id)).toMatchObject({phase:'consumed',attempt:3,continuation:{phase:outcome}});
+   expect(inbox.queueResumed).toHaveBeenCalledWith('session',r.id);
+   expect(ds.session.cliSessionId).toBe('native-existing');
+   await continueInternalTaskAuthorization(store.read(r.id)!,options);expect(mocks.send).toHaveBeenCalledOnce();
+  }finally{rmSync(dir,{recursive:true,force:true});}
+ });
+});

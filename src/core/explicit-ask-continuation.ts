@@ -82,6 +82,17 @@ function explicitReceiptKey(input: Pick<CreateAskInput, 'larkAppId' | 'sessionId
   return createHash('sha256').update(askKeyFor(input.larkAppId, input.sessionId, 'host_explicit', input.requestId!)).digest('hex');
 }
 
+/** Exact host receipt lookup for policy consumers. Uses the same scoped key as
+ * registration, never a caller-selected path or scan of unrelated approvals. */
+export function readExplicitAskReceipt(dir: string, identity: Pick<CreateAskInput, 'larkAppId' | 'sessionId' | 'requestId'>): ExplicitAskReceipt | undefined {
+  let value: ExplicitAskReceipt;
+  try { value = JSON.parse(readFileSync(join(dir, `${explicitReceiptKey(identity)}.json`), 'utf8')) as ExplicitAskReceipt; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
+  if (value.version !== 1 || !value.input || value.input.larkAppId !== identity.larkAppId
+    || value.input.sessionId !== identity.sessionId || value.input.requestId !== identity.requestId) throw new Error('Invalid explicit Ask receipt identity');
+  return value;
+}
+
 /** Display recovery only: a receipt owns the outcome after the broker handoff
  * was released. It never grants answer authority or creates another Ask. */
 export function readExplicitAskCardResult(dir: string, ask: PendingAsk, messageId?: string): AskResult | undefined {

@@ -1,8 +1,11 @@
+import { INTERNAL_TASK_BLOCK_ROUTE } from '../services/internal-task-blocked-runtime.js';
+import { INTERNAL_TASK_REPORT_ROUTE } from '../services/internal-task-worker-runtime.js';
 import type { IncomingMessage } from 'node:http';
 import { isLoopbackPeer } from '../utils/loopback-peers.js';
 import { BYTEDCLI_EXEC_ROUTE, BYTEDCLI_EXEC_LIMITS } from '../cli/bytedcli-exec-protocol.js';
-import { CURRENT_EXECUTION_ROUTE, CURRENT_EXECUTION_IDENTITY_ROUTE } from '../cli/current-execution.js';
+import { CURRENT_EXECUTION_ROUTE, CURRENT_EXECUTION_IDENTITY_ROUTE, CURRENT_INTERNAL_TASK_AUTHORITY_ROUTE } from '../cli/current-execution.js';
 import { CURRENT_ACTOR_ROUTE } from '../cli/current-actor.js';
+import { INTERNAL_TASK_CONTROL_ROUTE } from './internal-task-control.js';
 import { MANAGED_ORIGIN_ATTEST_ROUTE } from './managed-origin-attestation.js';
 import { SCHEDULE_DELEGATED_ADD_ROUTE, SCHEDULE_MANAGED_MUTATE_ROUTE } from './dispatch-user-delegation.js';
 import { GRANT_ROUTE_CLIENT_TIMEOUT_MS } from '../platform/credential-grant-budget.js';
@@ -15,8 +18,12 @@ export function bytedcliLoopbackServices(port: number): ProtectedLoopbackService
   const routes: Array<[string, string, number]> = [
     ['bytedcli-exec', BYTEDCLI_EXEC_ROUTE, 180_000],
     ['current-execution', CURRENT_EXECUTION_ROUTE, 30_000],
+    ['current-internal-task-authority', CURRENT_INTERNAL_TASK_AUTHORITY_ROUTE, 30_000],
     ['current-execution-identity', CURRENT_EXECUTION_IDENTITY_ROUTE, GRANT_ROUTE_CLIENT_TIMEOUT_MS],
     ['current-actor', CURRENT_ACTOR_ROUTE, GRANT_ROUTE_CLIENT_TIMEOUT_MS],
+    ['internal-task-control', INTERNAL_TASK_CONTROL_ROUTE, 30_000],
+    ['internal-task-report', INTERNAL_TASK_REPORT_ROUTE, 30_000],
+    ['internal-task-block', INTERNAL_TASK_BLOCK_ROUTE, 30_000],
   ];
   return routes.map(([id, path, timeout]) => ({
     id, path, upstreamTimeoutMs: timeout,

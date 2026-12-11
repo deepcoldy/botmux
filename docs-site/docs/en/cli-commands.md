@@ -286,7 +286,7 @@ botmux autostart status   # Show status
 
 | OS | How it's done |
 |------|------|
-| macOS | `~/Library/LaunchAgents/com.botmux.daemon.plist` (launchd) |
+| macOS | `~/Library/LaunchAgents/com.botmux.daemon.plist` (launchd), plus the crash watchdog `com.botmux.watchdog.plist` |
 | Linux | `~/.config/systemd/user/botmux.service` (user systemd), plus the crash watchdog `botmux-watchdog.timer` |
 | Windows | A per-user scheduled task; falls back to the Startup folder if registering the task is denied |
 
@@ -295,7 +295,9 @@ Keep in mind:
 - **On Linux servers, logging out stops the service.** To keep it running, run `sudo loginctl enable-linger <username>` once.
 - The entry records the current Node (or single-file binary) path. After switching Node versions with nvm / fnm, run `enable` again; `start` / `restart` also detect and refresh it automatically.
 - `enable` / `disable` **only manage start-on-boot; they never start or stop the running daemon**.
-- On Linux, `enable` also turns on `botmux-watchdog.timer`: it checks every 30 seconds and brings the daemon back if it dies unexpectedly; `disable` turns it off too. After you run `botmux stop` on purpose, the watchdog won't bring it back; normal watching resumes on the next `start` / `restart`. `botmux autostart status` shows whether the watchdog is enabled.
+- `enable` also turns on the crash watchdog: `botmux-watchdog.timer` on Linux and `com.botmux.watchdog.plist` on macOS. Both run `botmux __watchdog` every 30 seconds — a no-op while the fleet is healthy, and they bring the daemon back if it dies unexpectedly or is killed externally; `disable` unloads and removes the watchdog too. After you run `botmux stop` on purpose, the watchdog won't bring it back (the `watchdog-stopped` marker is kept); normal watching resumes on the next `start` / `restart`, which clears the marker. `botmux autostart status` shows the watchdog's file and load state.
+- On older macOS installs that only have `com.botmux.daemon.plist`, the first `botmux start` / `botmux restart` after upgrading installs and loads `com.botmux.watchdog.plist` automatically — no need to run `enable` again.
+- On macOS, run `botmux autostart enable` from a **normal terminal**, not from inside an AI/CLI agent session; alternatively run `botmux start` / `botmux restart` once from a normal terminal to trigger the automatic install. When `launchctl bootstrap` is issued from an agent session — including the refresh auto-load on the first `start`/`restart` after upgrading — macOS Background Task Management may attribute the watchdog to that session's app, so force-quitting the app can take the watchdog with it; after logout/login launchd loads it as a proper login item.
 
 ## In-session commands (for the AI)
 

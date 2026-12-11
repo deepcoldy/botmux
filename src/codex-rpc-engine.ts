@@ -373,6 +373,18 @@ export class CodexRpcEngine {
   get activeThreadId(): string | undefined { return this.threadId; }
   get activeNativeTurnId(): string | undefined { return this.turnOwners.keys().next().value; }
   get canSteer(): boolean { return this.canSteerTurn(this.activeNativeTurnId); }
+  /** Internal delegation park: send only to the exact live native turn. RPC
+   * acceptance alone is NOT stop proof; the worker waits for native terminal. */
+  async interruptExactNativeTurn(threadId: string, nativeTurnId: string): Promise<'sent' | 'refused' | 'unknown'> {
+    if (this.closed || this.deadNotified || threadId !== this.threadId || !this.turnOwners.has(nativeTurnId)
+      || this.terminalNativeTurns.has(nativeTurnId)) return 'refused';
+    this.steeringClosedNativeTurns.add(nativeTurnId);
+    try {
+      await this.request('turn/interrupt', { threadId, turnId: nativeTurnId }, { timeoutMs: 10_000, fatalOnTimeout: false });
+      return 'sent';
+    } catch { return 'unknown'; }
+  }
+
   get appServerPid(): number | undefined { return this.child?.pid; }
 
   canSteerTurn(expectedTurnId: string | undefined = this.activeNativeTurnId): boolean {

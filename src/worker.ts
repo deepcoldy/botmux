@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+import { InternalParentParkControl, type InternalParkControlRequest } from './core/internal-parent-park-control.js';
+import { resolveCurrentInternalTaskAuthority, type CurrentInternalTaskAuthorityDocument } from './cli/current-execution.js';
+import { INTERNAL_TASK_AUTHORITY_SCHEMA } from './services/internal-task-authority.js';
 import { AntigravityBackgroundReplyPreview } from './services/antigravity-background-reply.js';
 import { antigravityBackgroundDeliveryPath } from './services/antigravity-background-delivery.js';
 import { hasDutyPublishPermission, isDutyTurn } from './utils/duty-turn.js';
@@ -2683,6 +2686,28 @@ function armRpcStartupDialogDismiss(): void {
  * callbacks capture it and must re-check after every await before touching
  * transcript lifecycle or user-visible state. */
 let workerSessionEventScope: WorkerSessionEventScope | undefined;
+const internalParkNativeReceipts = new Map<string, Omit<InternalParkControlRequest, 'requestId'>>();
+const internalParkReceiptKey = (turnId: string, attempt?: number) => JSON.stringify([turnId, attempt ?? null]);
+const internalParentParkControl = new InternalParentParkControl(() => {
+  if (!currentBotmuxTurnId || !workerSessionEventScope || nativeSessionForkPending() || turnTerminalEmitted(currentBotmuxTurnId, currentBotmuxDispatchAttempt)) return undefined;
+  const receipt = internalParkNativeReceipts.get(internalParkReceiptKey(currentBotmuxTurnId, currentBotmuxDispatchAttempt));
+  const binding = workerSessionEventScope.currentBinding();
+  return receipt && binding?.bindingId === receipt.execution.runtimeBindingId
+    && workerSessionEventScope.worker.generation === receipt.execution.workerGeneration ? receipt : undefined;
+}, async request => {
+  if (codexRpcEngine) return codexRpcEngine.interruptExactNativeTurn(request.execution.nativeSessionId, request.execution.nativeTurnId);
+  if (isCodexAppCliId(lastInitConfig?.cliId)) {
+    const target = codexAppInterruptTarget;
+    if (!target || target.replyTurnId !== request.turnId || target.dispatchAttempt !== request.dispatchAttempt) return 'refused';
+    await handleContractDaemonMessage({ type: 'codex_app_interrupt', requestId: request.requestId, generation: target.generation, turnEpoch: target.turnEpoch }, undefined);
+    return 'sent';
+  }
+  if (!backend || isRemoteBackendType(effectiveBackendType) || lastInitConfig?.codexRpcInput) return 'refused';
+  await handleExactTurnInterrupt(request.requestId, request.turnId);
+  return 'sent';
+}, request => send({ type: 'internal_parent_park_result', requestId: request.requestId, turnId: request.turnId,
+  dispatchAttempt: request.dispatchAttempt, outcome: 'confirmed' }));
+
 const pendingRuntimeReservations = new Map<string, (mayStart: boolean, refusal?: import('./services/runtime-reservation.js').RuntimeStartRefusal) => void>();
 const contractWriteBackends = new WeakSet<SessionBackend>();
 function hasCurrentSessionRuntime(): boolean { return !workerSessionEventScope || workerSessionEventScope.isCurrentContext(); }
@@ -3834,6 +3859,7 @@ async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<v
     sessionId,
     dataDir: config.session.dataDir,
     trustedTurnIdentity: currentGatewayTrustedTurnIdentity,
+    refreshTrustedTurnIdentity: refreshGatewayInternalTaskIdentity,
     ...(strictConfig ? { readOnly: {
       tools: strictConfig.hostReadOnlyMcpTools ?? {},
       authorize: (pluginId: string, toolName: string, identity: GatewayTrustedTurnIdentity): boolean => {
@@ -11473,6 +11499,29 @@ function releaseActiveTurnAuthority(
   return true;
 }
 
+let currentInternalTaskAuthority: CurrentInternalTaskAuthorityDocument | undefined;
+function workerHasInternalTaskExecution(): boolean {
+  // Trusted init marks child execution. The live reserved wake namespace only
+  // requires a host proof lookup; a prefix by itself never grants identity.
+  return !!lastInitConfig && ((lastInitConfig as typeof lastInitConfig & { internalTaskExecution?: true }).internalTaskExecution === true
+    || activeTurnAuthority.identity().turnId?.startsWith('trg_runas_internal_') === true);
+}
+async function refreshGatewayInternalTaskIdentity(): Promise<GatewayTrustedTurnIdentity> {
+  if (!workerHasInternalTaskExecution()) return currentGatewayTrustedTurnIdentity();
+  const cfg = lastInitConfig!, before = activeTurnAuthority.identity();
+  currentInternalTaskAuthority = undefined;
+  const port = parseDaemonIpcPort(process.env.BOTMUX_DAEMON_IPC_PORT);
+  if (!port || !before.turnId) throw new Error('internal_task_authority_unverified');
+  const document = await resolveCurrentInternalTaskAuthority({ ipcPort: port, sessionId: cfg.sessionId, larkAppId: cfg.larkAppId });
+  const after = activeTurnAuthority.identity();
+  if (lastInitConfig !== cfg || !workerHasInternalTaskExecution() || before.turnId !== after.turnId
+    || before.dispatchAttempt !== after.dispatchAttempt || document.turnId !== after.turnId || document.status !== 'internal') {
+    throw new Error('internal_task_authority_unverified');
+  }
+  currentInternalTaskAuthority = document;
+  return currentGatewayTrustedTurnIdentity();
+}
+
 function currentGatewayTrustedTurnIdentity(): GatewayTrustedTurnIdentity {
   const identity = activeTurnAuthority.identity();
   const binding = workerSessionEventScope?.currentBinding();
@@ -11481,8 +11530,17 @@ function currentGatewayTrustedTurnIdentity(): GatewayTrustedTurnIdentity {
       ? { bindingId: binding.bindingId, runtime: binding.runtime, execution: workerSessionEventScope?.executionForTurn(identity.turnId, identity.dispatchAttempt) } : undefined);
   const protectedExecutionActive = !lastInitConfig?.bytedcliContainment
     || isCurrentReadOnlyMcpExecution({ ...identity, sessionOrigin }, workerSessionEventScope);
+  const internal = workerHasInternalTaskExecution();
+  const current = currentInternalTaskAuthority;
+  const internalContext = internal && current?.status === 'internal' && current.turnId === identity.turnId
+    && current.sessionId === lastInitConfig?.sessionId ? current : undefined;
   return {
     ...identity,
+    ...(internal ? { internalTask: true as const,
+      internalAuthority: internalContext?.authority ?? { schema: INTERNAL_TASK_AUTHORITY_SCHEMA, status: 'blocked' as const, reason: 'not_issued' as const },
+      ...(internalContext ? { internalExecution: { appId: internalContext.larkAppId, sessionId: internalContext.sessionId,
+        turnId: internalContext.turnId, workerGeneration: internalContext.workerGeneration } } : {}),
+    } : {}),
     protectedMcpContainmentActiveCapabilityIds: [
       ...(protectedExecutionActive ? localProtectedMcpContainmentActiveCapabilityIds : []),
     ],
@@ -26936,6 +26994,9 @@ function handleRpcTurnTerminal(
     return;
   }
   settleRpcTurnTerminal(terminal, generation);
+  const parkReceipt = internalParkNativeReceipts.get(internalParkReceiptKey(terminal.identity.turnId, terminal.identity.dispatchAttempt));
+  if (parkReceipt && parkReceipt.execution.nativeTurnId === terminal.nativeTurnId
+    && ['completed', 'failed', 'aborted'].includes(terminal.status)) internalParentParkControl.terminal(parkReceipt);
 }
 
 /** Install the exact bridge mark + rpcActive hand-off after turn/start is known
@@ -34785,6 +34846,9 @@ async function handleTrustedCodexAppMarker(
     emitTurnTerminal(turnId, outcome.status, outcome.errorCode, dispatchAttempt, appRunnerSilenceDisposition({
       finalContent, status: outcome.status, nativeGatewayCore: isNativeGatewayCoreProcess(), cliId: lastInitConfig?.cliId,
     }), undefined, completedAtMs);
+    const parkReceipt = internalParkNativeReceipts.get(internalParkReceiptKey(turnId, dispatchAttempt));
+    if (parkReceipt && control && !isSuperseded && isCodexAppCliId(lastInitConfig?.cliId)
+      && parkReceipt.execution.nativeTurnId === nativeTurnId) internalParentParkControl.terminal(parkReceipt);
     return true;
   }
   rejectCodexAppControlMarker(`unsupported signed ${kind}`);
@@ -58066,6 +58130,10 @@ function emitTurnTerminal(
       return true;
     });
   } else send(terminal);
+  const parkReceipt = internalParkNativeReceipts.get(internalParkReceiptKey(turnId, dispatchAttempt));
+  if (parkReceipt && !codexRpcEngine && !isCodexAppCliId(lastInitConfig?.cliId)
+    && workerSessionEventScope?.contextBinding()?.bindingId === parkReceipt.execution.runtimeBindingId
+    && !continuationFailure && status !== 'ambiguous' && codexBridgeQueue.hasTerminalTurn(turnId, dispatchAttempt)) internalParentParkControl.terminal(parkReceipt);
   // Publish authority retirement only after terminal acceptance. A stale
   // terminal from a superseded same-principal steer still cannot clear the
   // newer turn's authority, while an IPC failure leaves the exact turn held.
@@ -58376,6 +58444,11 @@ function acknowledgeNativeInputConsumed(
   absorbedHost?: { hostTurnId: string; hostDispatchAttempt?: number },
 ): void {
   if (!turnId) return;
+  const parkBinding = workerSessionEventScope?.contextBinding();
+  if (nativeSessionId && nativeTurnId && parkBinding && workerSessionEventScope) {
+    internalParkNativeReceipts.set(internalParkReceiptKey(turnId, dispatchAttempt), { turnId, dispatchAttempt,
+      execution: { workerGeneration: workerSessionEventScope.worker.generation, nativeSessionId, nativeTurnId, runtimeBindingId: parkBinding.bindingId } });
+  }
   let agyReceiptKey: string | undefined;
   if (proofKind === 'antigravity_transcript_user_input') {
     agyReceiptKey = `${cliSpawnGeneration}\0${turnId}\0${dispatchAttempt ?? ''}`;
@@ -62290,6 +62363,12 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       break;
     }
 
+    case 'internal_parent_park': {
+      const result = await internalParentParkControl.request(msg);
+      send({ type: 'internal_parent_park_result', requestId: msg.requestId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, ...result });
+      break;
+    }
+
     case 'interrupt_turn': {
       if (!msg.modelRemoval) {
         cliInterruptGeneration++;
@@ -62917,6 +62996,7 @@ function dispatchDaemonMessage(raw: unknown, handle: unknown): unknown {
       const reject = () => {
         if (msg.type === 'cancel_queued_turn') send({ type: 'queued_turn_cancel_result', requestId: msg.requestId, turnId: msg.turnId, status: 'restart_required' });
         if (msg.type === 'interrupt_turn') send({ type: 'turn_interrupt_result', requestId: msg.requestId, turnId: msg.turnId, delivered: false, reason: 'stale_turn' });
+        if (msg.type === 'internal_parent_park') send({ type: 'internal_parent_park_result', requestId: msg.requestId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, outcome: 'refused', reason: 'stale_runtime_target' });
         if (msg.type === 'atomcode_effort') send({ type: 'atomcode_effort_result', requestId: msg.requestId, status: 'unavailable' });
         if (msg.type === 'atomcode_config') send({ type: 'atomcode_config_result', requestId: msg.requestId, status: 'unavailable' });
         if (msg.type === 'codex_app_interrupt' || msg.type === 'codex_app_guide_queue') send({ type: 'codex_app_interrupt_result', requestId: msg.requestId, status: 'stale_turn' });

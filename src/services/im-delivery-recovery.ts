@@ -1,3 +1,4 @@
+import { InternalParentWaitStore } from '../core/internal-parent-wait.js';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { readBridgeTurnJournal } from './bridge-turn-journal.js';
@@ -69,6 +70,9 @@ export function existingImDeliveryOutput(
 
 async function runRecovery(options: RecoveryOptions): Promise<ImRecoveryOutcome> {
   const { key, sink, journal, dataDir } = options;
+  // A persisted delegation obligation is not an empty answer. Check before
+  // evidence gathering, claiming recovery or calling a summary model.
+  if (new InternalParentWaitStore(dataDir).ownsDelivery(key)) return { kind: 'ineligible' };
   if (!sink.recoverEmptyReply || !sink.answerRequired || sink.context.requesterIsBot !== false ||
       !sink.context.requesterOpenId || sink.context.sourceMessageId !== key.turnId ||
       sink.context.crossChatOrigin || !key.turnId.startsWith('om_')) return {kind: 'ineligible'};
@@ -87,12 +91,14 @@ async function runRecovery(options: RecoveryOptions): Promise<ImRecoveryOutcome>
     if (observed) return observed;
     if (!journal.claimEmptyReplyRecovery(key.sessionId, key.turnId)) return {kind: 'unavailable'};
     const evidence = await readImDeliveryRecoveryEvidence(query, origin);
+    if (new InternalParentWaitStore(dataDir).ownsDelivery(key)) return { kind: 'ineligible' };
     options.assertCurrent();
     const afterRead = existingImDeliveryOutput(options, ledger);
     if (afterRead) return afterRead;
     if (!evidence) return {kind: 'unavailable'};
     const profile = evidence.model ? { sourceBotId: key.larkAppId, model: evidence.model, dataDir } : undefined;
     const summary = await generateDeliveryRecoverySummary(evidence.summaryInput, profile, AbortSignal.timeout(15_000));
+    if (new InternalParentWaitStore(dataDir).ownsDelivery(key)) return { kind: 'ineligible' };
     options.assertCurrent();
     const afterSummary = existingImDeliveryOutput(options, ledger);
     if (afterSummary) return afterSummary;

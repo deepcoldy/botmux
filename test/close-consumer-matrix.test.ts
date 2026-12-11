@@ -341,6 +341,16 @@ const CONSUMERS: Record<string, Rule> = {
       + 'the proof owner is abandoned/retried. The user-facing orphaned card is emitted '
       + 'by the resolver through the control outbox, not by this close call itself.',
   },
+  'daemon.ts::workerPump::closeSession': {
+    category: 'background',
+    why: 'Programmatic internal-task cancellation sweep with no user surface. The '
+      + 'lifecycle closeSession is invoked with awaitWorkerExit plus the exact '
+      + 'onExecutionStopped generation fence so native protocol teardown is owned '
+      + 'before row removal; an unconfirmed outcome returns "reconcile" and is '
+      + 'logged while durable reconciliation keeps the stop pending for recovery, '
+      + 'and a rejection is logged by the catch. The never-started reserved branch '
+      + 'only calls sessionStore.closeSession (the store row, not the lifecycle sink).',
+  },
 };
 
 function walk(dir: string): string[] {

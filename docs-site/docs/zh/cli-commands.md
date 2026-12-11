@@ -292,7 +292,7 @@ botmux autostart status   # 查看状态
 
 | 系统 | 实现方式 |
 |------|------|
-| macOS | `~/Library/LaunchAgents/com.botmux.daemon.plist`（launchd） |
+| macOS | `~/Library/LaunchAgents/com.botmux.daemon.plist`（launchd），另加崩溃守护 `com.botmux.watchdog.plist` |
 | Linux | `~/.config/systemd/user/botmux.service`（用户级 systemd），另加崩溃守护 `botmux-watchdog.timer` |
 | Windows | 当前用户的计划任务；没有权限注册时改用「启动」文件夹 |
 
@@ -301,7 +301,9 @@ botmux autostart status   # 查看状态
 - **Linux 服务器登出后服务会停**。想一直跑，执行一次 `sudo loginctl enable-linger <用户名>`。
 - 启动项里记录的是当前 Node（或单文件二进制）路径。用 nvm / fnm 换了 Node 版本后，再跑一次 `enable` 即可；`start` / `restart` 也会自动检测并刷新。
 - `enable` / `disable` **只管开机自启，不会启停正在运行的 daemon**。
-- Linux 上 `enable` 会同时启用 `botmux-watchdog.timer`：每 30 秒检查一次，daemon 意外挂掉时自动拉起；`disable` 会一并关掉它。你主动执行 `botmux stop` 后守护不会把它拉回来，下次 `start` / `restart` 恢复正常守护。`botmux autostart status` 能看到守护是否启用。
+- `enable` 会同时启用崩溃守护：Linux 是 `botmux-watchdog.timer`，macOS 是 `com.botmux.watchdog.plist`，两者都每 30 秒执行一次 `botmux __watchdog`——fleet 健康时 no-op，daemon 意外退出或被外部强杀时自动拉起；`disable` 会一并卸载并删除守护。你主动执行 `botmux stop` 后守护不会把它拉回来（停止标记 `watchdog-stopped` 会被保留），下次 `start` / `restart` 清除标记后恢复守护。`botmux autostart status` 能看到守护的文件与加载状态。
+- 老版本 macOS 只装了 `com.botmux.daemon.plist`、没有守护 plist：升级后首次 `botmux start` / `botmux restart` 会自动补装并加载 `com.botmux.watchdog.plist`，无需重新 `enable`。
+- macOS 上建议在**普通终端**（而非 AI/CLI agent 会话内部）执行 `botmux autostart enable`，或在普通终端里跑一次 `botmux start` / `botmux restart` 来触发自动补装。从 agent 会话里 `launchctl bootstrap`（包括升级后首次 start/restart 的 refresh 自动加载）时，macOS 后台任务管理可能把该守护归属到发起会话的 App，强退那个 App 时守护可能一并被带走；注销重新登录后 launchd 会按登录项正常加载它。
 
 ## 会话内命令（给 AI 用）
 

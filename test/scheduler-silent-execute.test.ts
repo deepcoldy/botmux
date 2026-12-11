@@ -48,6 +48,7 @@ vi.mock('../src/services/schedule-store.js', async (importOriginal) => ({
   getTask: (...a: any[]) => scheduleStoreGetTaskMock(...a),
 }));
 vi.mock('../src/services/session-store.js', () => ({
+  hasInternalTaskSessionBinding: (s: Session) => Object.hasOwn(s, 'internalTask'),
   findActiveThreadSessionsByChat: (chatId: string) => findActiveThreadSessionsByChatMock(chatId),
   registerSessionBridgeSendMarkerCleanupFence: vi.fn(),
   cleanupSessionBridgeSendMarkers: vi.fn(),

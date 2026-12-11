@@ -99,31 +99,57 @@ function isCompactBoundary(ev: TranscriptEvent): boolean {
 }
 
 /**
+ * 调用方在打开窗口之前一次性钉住的可信根身份。rootReal 是当时的 canonical
+ * 绝对路径；dev/ino 来自对该根目录的 O_DIRECTORY fd fstat。
+ */
+export interface OpenedTreeRootPin {
+  rootReal: string;
+  dev: number;
+  ino: number;
+}
+
+/**
  * 证明描述符 `fd` 就是 `path` 在 `root` 之下、一路没有经过链接所指的那个文件。
  * O_NOFOLLOW 只管路径最后一段，所以要在打开之后、读写之前核对实际打开的对象：
  * 有 /proc 时由内核给出它的位置，必须正好是「root 的真实位置 + 路径的后缀」；
  * 没有时逐级 lstat，root 之下每一级都得是目录本身、末级是普通文件且与 fd 同 inode。
+ *
+ * 传入 `pin` 时，root 必须用调用方在竞态窗口前捕获的 canonical 路径与 inode：
+ * 这里绝不能再对 root 做一次 realpath——否则 root 自身或其上层在检查时被换成
+ * 指向外部的 symlink，期望值会跟着攻击者的链接走，核对反而通过。pin 还会让无
+ * /proc 的逐级回退先确认 root 自身仍是原来那个目录 inode（旧实现漏了这一级，
+ * root 被换时回退会 fail-open）。
+ *
+ * 边界：本证明只约束「路径解析到的对象就是树内那个 inode」。硬链接或 bind mount
+ * 把树外同一 inode 别名进树内时，/proc 路径与 dev/ino 都自洽，路径检查无法识别；
+ * 这类 inode 别名以及「调用前上层祖先已被换」只能靠 worker 文件系统隔离
+ * （mount namespace / 非特权执行）或会话启动即钉住 root fd/openat2 来闭环。
  */
 export function assertOpenedInsideTree(
   fd: number,
   path: string,
   root: string,
   openedPath: (fd: number) => string = descriptor => readlinkSync(`/proc/self/fd/${descriptor}`),
+  pin?: OpenedTreeRootPin,
 ): void {
-  const rel = relative(resolve(root), resolve(path));
+  const rootAnchor = pin?.rootReal ?? resolve(root);
+  const rel = relative(rootAnchor, resolve(path));
   if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     throw new Error(`refusing to use ${path}: not under ${root}`);
   }
+  if (pin) assertPinnedRootIdentity(rootAnchor, pin, path);
   let opened: string | undefined;
   try { opened = openedPath(fd); } catch { opened = undefined; }
   if (opened !== undefined) {
-    if (opened !== join(realpathSync(root), rel)) {
+    // With a pin, join the verbatim captured root: never re-realpath it.
+    const expected = pin ? join(rootAnchor, rel) : join(realpathSync(root), rel);
+    if (opened !== expected) {
       throw new Error(`refusing to use ${path}: the opened file is not the one under ${root}`);
     }
     return;
   }
   const parts = rel.split(sep);
-  let current = resolve(root);
+  let current = rootAnchor;
   for (let i = 0; i < parts.length; i++) {
     current = join(current, parts[i]!);
     const st = lstatSync(current);
@@ -132,6 +158,17 @@ export function assertOpenedInsideTree(
       throw new Error(`refusing to use ${path}: ${current} is not a ${leaf ? 'regular file' : 'directory'}`);
     }
     if (leaf) assertSameInode(st, fstatSync(fd), path);
+  }
+}
+
+/** Ensure the root path still names the exact directory inode the caller pinned. */
+function assertPinnedRootIdentity(rootAnchor: string, pin: OpenedTreeRootPin, path: string): void {
+  let st;
+  try { st = lstatSync(rootAnchor); } catch {
+    throw new Error(`refusing to use ${path}: pinned root ${rootAnchor} vanished`);
+  }
+  if (st.dev !== pin.dev || st.ino !== pin.ino || !st.isDirectory()) {
+    throw new Error(`refusing to use ${path}: the workspace root was replaced`);
   }
 }
 
