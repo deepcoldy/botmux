@@ -82,6 +82,49 @@ describe('selectSessionBackend with Herdr placement config', () => {
     expect((selected.backend as any).opts?.herdrConfig).toBeUndefined();
   });
 
+  it('passes the bot idle poll cap to the backend with or without a placement config', () => {
+    const plain = selectSessionBackend({
+      sessionId: 'test-session-1234',
+      backendType: 'herdr',
+      herdrIdlePollMaxMs: 30_000,
+    });
+    expect((plain.backend as any).opts?.idlePollMaxMs).toBe(30_000);
+    expect((plain.backend as any).opts?.herdrConfig).toBeUndefined();
+
+    const placed = selectSessionBackend({
+      sessionId: 'test-session-1234',
+      backendType: 'herdr',
+      herdrConfig: { sessionName: 'default', placement: 'split', tab: '3' },
+      herdrIdlePollMaxMs: 60_000,
+    });
+    expect((placed.backend as any).opts?.idlePollMaxMs).toBe(60_000);
+
+    const recorded = selectSessionBackend({
+      sessionId: 'test-session-1234',
+      backendType: 'herdr',
+      persistentBackendTarget: { backendType: 'herdr', sessionName: 'botmux', agentName: 'botmux-recorded' },
+      herdrIdlePollMaxMs: 60_000,
+    });
+    expect((recorded.backend as any).opts?.agentName).toBe('botmux-recorded');
+    expect((recorded.backend as any).opts?.idlePollMaxMs).toBe(60_000);
+
+    const unset = selectSessionBackend({ sessionId: 'test-session-1234', backendType: 'herdr' });
+    expect((unset.backend as any).opts).not.toHaveProperty('idlePollMaxMs');
+  });
+
+  it('passes the bot idle poll cap when reattaching a live owned bmx-<sid8> host', () => {
+    mockHerdrState.sessions.add('bmx-test-ses');
+    mockHerdrState.agents.add('bmx-test-ses/botmux');
+    const owned = selectSessionBackend({
+      sessionId: 'test-session-1234',
+      backendType: 'herdr',
+      herdrIdlePollMaxMs: 30_000,
+    });
+    expect(owned.persistentSessionName).toBe('bmx-test-ses');
+    expect((owned.backend as any).sessionName).toBe('bmx-test-ses');
+    expect((owned.backend as any).opts).toMatchObject({ isReattach: true, idlePollMaxMs: 30_000 });
+  });
+
   it('selects custom running session (e.g. "default") when herdrConfig specifies sessionName', () => {
     const selected = selectSessionBackend({
       sessionId: 'test-session-1234',
