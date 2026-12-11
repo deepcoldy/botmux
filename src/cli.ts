@@ -3882,7 +3882,7 @@ async function startConfiguredFleet(
         // from the unit. Reuse the login-shell PATH already probed before lock.
         loginShellPath: autostartHookFileExists() ? startLoginShellPath : undefined,
       })) {
-    console.log(`   autostart 主 unit 已同步到当前启动路径`);
+    console.log(`   autostart 启动项已同步到当前启动路径`);
   }
   // NOT UNDER systemd. Nobody reads a dashboard link at boot, and this poll waits
   // up to DASHBOARD_READY_WAIT_MS (90s) — exactly the DefaultTimeoutStartUSec on a
@@ -4306,6 +4306,13 @@ async function cmdRestart(): Promise<void> {
     }, { maxWaitMs: 5_000 });
 
     await reconcilePluginServicesForCli(undefined, { autoOnly: true });
+    console.log('✅ daemon 已重启');
+    // Keep the boot-hook refresh INSIDE the fleet mutation lock (the base
+    // ordering): this serializes it against concurrent `restart`/`stop` so a
+    // stale older restart cannot write its old launch path last and a delayed
+    // refresh cannot race an intentional `stop`. refresh takes the separate
+    // autostart lock with a BOUNDED wait and skips on contention, so it cannot
+    // extend the fleet-lock hold enough to make a concurrent `stop` time out.
     if (refreshAutostart({
       pkgRoot: PKG_ROOT,
       configDir: CONFIG_DIR,
@@ -4315,9 +4322,8 @@ async function cmdRestart(): Promise<void> {
       // Probed above, outside this lock.
       loginShellPath: autostartHookFileExists() ? restartLoginShellPath : undefined,
     })) {
-      console.log(`autostart 主 unit 已同步到当前启动路径`);
+      console.log(`autostart 启动项已同步到当前启动路径`);
     }
-    console.log('✅ daemon 已重启');
   }, { maxWaitMs: 5_000 });
   // WeCom members, after the health gate above and outside the lock (it waits,
   // and reads nothing the lock protects). Silent without WeCom members.
@@ -26924,9 +26930,23 @@ switch (command) {
       // the user's tool dirs from the unit.
       loginShellPath: resolveLoginShellPath(),
     };
-    if (sub === 'enable' || sub === 'install') enableAutostart(opts);
-    else if (sub === 'disable' || sub === 'uninstall') disableAutostart(opts);
-    else autostartStatus(opts);
+    if (sub === 'enable' || sub === 'install') {
+      try {
+        enableAutostart(opts);
+      } catch (error) {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exitCode = 1;
+      }
+    } else if (sub === 'disable' || sub === 'uninstall') {
+      try {
+        disableAutostart(opts);
+      } catch (error) {
+        // A failed launchd unload must be a non-zero exit so the Dashboard
+        // toggle reports command_failed instead of a false "disabled".
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exitCode = 1;
+      }
+    } else autostartStatus(opts);
     break;
   }
   case 'env-policy': {

@@ -2,7 +2,9 @@
  * Boot-time autostart integration for the botmux daemon.
  *
  * macOS  — installs a LaunchAgent at ~/Library/LaunchAgents/com.botmux.daemon.plist
- *          and bootstraps it into the GUI domain (no sudo).
+ *          and bootstraps it into the GUI domain (no sudo). A companion
+ *          com.botmux.watchdog.plist ticks `botmux __watchdog` every 30s so a
+ *          fleet killed externally self-heals (parity with the Linux timer).
  * Linux  — installs a user systemd unit at ~/.config/systemd/user/botmux.service
  *          and enables it (no sudo). Reminds the user to run
  *          `loginctl enable-linger` if the unit needs to survive logout.
@@ -18,11 +20,13 @@
  * starts us with a minimal environment.
  */
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync, unlinkSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { basename, join, dirname } from 'node:path';
 import { isStandaloneBinary } from './core/self-spawn.js';
 import { isCliIdentityPath } from './utils/child-env.js';
+import { withFileLockSync, FileLockTimeoutError } from './utils/file-lock.js';
 
 export interface AutostartOpts {
   /** Absolute path to the botmux package root (one level up from dist/). */
@@ -58,13 +62,16 @@ export interface AutostartState {
 }
 
 const LABEL = 'com.botmux.daemon';
+// Companion crash watchdog labels: a user systemd timer on Linux and a
+// periodic LaunchAgent on macOS. The boot unit below is
+// Type=oneshot + RemainAfterExit on Linux / RunAtLoad + KeepAlive=false on
+// macOS: it launches the daemon once at login and never restarts it. If the
+// detached built-in supervisor dies (or is stopped) the fleet stays down until
+// someone manually re-runs `start`. The watchdog runs a lightweight local
+// liveness check every 30s, so a dead fleet self-heals without doing full
+// startup work while it is healthy.
+const WATCHDOG_LABEL = 'com.botmux.watchdog';
 const SERVICE_NAME = 'botmux.service';
-// Companion crash watchdog (Linux user systemd only). The boot unit below is
-// Type=oneshot + RemainAfterExit: it launches the daemon once at login and
-// never restarts it. If the detached built-in supervisor dies (or is
-// stopped) the fleet stays down until someone manually re-runs `start`. This
-// timer runs a lightweight local liveness check every 30s, so a dead fleet
-// self-heals without doing full startup work while it is healthy.
 const WATCHDOG_SERVICE_NAME = 'botmux-watchdog.service';
 const WATCHDOG_TIMER_NAME = 'botmux-watchdog.timer';
 const WATCHDOG_INTERVAL_SEC = 30;
@@ -117,8 +124,29 @@ function escapeXml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
+/**
+ * Decode exactly ONE XML text-entity level — the inverse of {@link escapeXml}.
+ *
+ * A single pass matters: chaining `replace('&amp;', …)` then `replace('&lt;', …)`
+ * would decode a doubly-encoded value (`&amp;lt;`) two levels in one call.
+ * Reading a plist's already-escaped PATH back through this keeps the
+ * render → extract → re-render round trip idempotent; without it every refresh
+ * double-escaped `& < >` in the persisted PATH and accumulated corrupt copies.
+ */
+function decodeXmlText(s: string): string {
+  return s.replace(/&(amp|lt|gt);/g, (_match, entity: string) => {
+    if (entity === 'amp') return '&';
+    if (entity === 'lt') return '<';
+    return '>';
+  });
+}
+
 function plistPath(): string {
   return join(homedir(), 'Library', 'LaunchAgents', `${LABEL}.plist`);
+}
+
+function watchdogPlistPath(): string {
+  return join(homedir(), 'Library', 'LaunchAgents', `${WATCHDOG_LABEL}.plist`);
 }
 
 function unitPath(): string {
@@ -165,6 +193,31 @@ export function markWatchdogStopped(configDir: string): void {
 export function clearWatchdogStopped(configDir: string): void {
   const path = watchdogStopIntentPath(configDir);
   if (existsSync(path)) unlinkSync(path);
+}
+
+/**
+ * PATH entries the macOS watchdog should inherit from the legacy daemon plist
+ * when its own plist does not yet carry them. An upgraded daemon-only install
+ * has its CLI tool dirs persisted in com.botmux.daemon.plist; the new watchdog
+ * must see them too or `botmux start` under the tick could miss the CLIs.
+ */
+function macWatchdogExistingPath(watchdogPlistFile: string, daemonPlistFile: string): string | undefined {
+  const parts: string[] = [];
+  for (const file of [watchdogPlistFile, daemonPlistFile]) {
+    let raw: string;
+    try {
+      raw = readFileSync(file, 'utf-8');
+    } catch (err) {
+      // A missing plist is the normal upgrade case. Any other read failure
+      // (EACCES/EISDIR/...) must not be swallowed: dropping the persisted PATH
+      // would overwrite the plist and lose unique tool directories.
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+      throw err;
+    }
+    const p = plistPathFromContent(raw);
+    if (p) parts.push(p);
+  }
+  return parts.length > 0 ? parts.join(':') : undefined;
 }
 
 /**
@@ -426,7 +479,7 @@ export function unitPathFromContent(content: string): string | undefined {
 export function plistPathFromContent(content: string): string | undefined {
   const match = content.match(/<key>PATH<\/key>\s*<string>([^<]*)<\/string>/);
   const value = match?.[1]?.trim();
-  return value || undefined;
+  return value ? decodeXmlText(value) : undefined;
 }
 
 const LOGIN_PATH_MARKER = 'BOTMUX_LOGIN_PATH=';
@@ -670,7 +723,66 @@ ${program}
 `;
 }
 
-function launchctlBootstrap(plist: string): boolean {
+/**
+ * The macOS companion watchdog plist: a periodic LaunchAgent running the same
+ * `__watchdog` entry the Linux systemd service runs. `__watchdog` is
+ * idempotent and platform-independent — it no-ops while the supervisor is
+ * live, returns quietly on the {@link WATCHDOG_STOP_INTENT_FILE} stop-intent
+ * marker (written by `botmux stop`, cleared by an explicit `start`), and only
+ * starts the fleet after a verified unexpected outage; the fleet mutation lock
+ * plus the supervisor's atomic ownership claim make overlapping ticks safe.
+ *
+ * `RunAtLoad` is intentionally false. The daemon plist already fires `start`
+ * at login, and the Linux timer's first tick is one `OnActiveSec` interval
+ * after activation; delaying the watchdog's first tick by one interval avoids
+ * two fleet-start paths racing during login. `StartInterval` alone still
+ * schedules the first run one interval after the agent is loaded.
+ *
+ * Logs go to separate `watchdog-*.log` files: two LaunchAgents sharing one
+ * StandardOutPath would interleave short tick output in the same file.
+ */
+export function watchdogPlistContent(opts: AutostartOpts): string {
+  const program = launchProgram(opts)
+    .map((p) => `        <string>${escapeXml(p)}</string>`)
+    .join('\n');
+  const cwd = escapeXml(opts.configDir);
+  const path = escapeXml(autostartPath(opts.environmentPath, 'darwin'));
+  const outLog = escapeXml(join(opts.logDir, 'watchdog-out.log'));
+  const errLog = escapeXml(join(opts.logDir, 'watchdog-err.log'));
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>${WATCHDOG_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+${program}
+        <string>__watchdog</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>${WATCHDOG_INTERVAL_SEC}</integer>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>WorkingDirectory</key>
+    <string>${cwd}</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>${path}</string>
+        <key>${AUTOSTART_UNIT_ENV}</key>
+        <string>1</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>${outLog}</string>
+    <key>StandardErrorPath</key>
+    <string>${errLog}</string>
+</dict>
+</plist>
+`;
+}
+
+function launchctlBootstrapPlist(plist: string): boolean {
   // `launchctl bootstrap` is the modern replacement for `launchctl load -w`.
   // Falls back to the legacy form on older macOS where bootstrap is missing.
   const uid = userInfo().uid;
@@ -680,18 +792,135 @@ function launchctlBootstrap(plist: string): boolean {
   return r2.status === 0;
 }
 
-function launchctlBootout(): boolean {
+function launchctlBootoutLabel(label: string, fallbackPlist: string): boolean {
   const uid = userInfo().uid;
-  const r = spawnSync('launchctl', ['bootout', `gui/${uid}/${LABEL}`], { stdio: 'pipe' });
+  const r = spawnSync('launchctl', ['bootout', `gui/${uid}/${label}`], { stdio: 'pipe' });
   if (r.status === 0) return true;
-  const r2 = spawnSync('launchctl', ['unload', '-w', plistPath()], { stdio: 'pipe' });
+  const r2 = spawnSync('launchctl', ['unload', '-w', fallbackPlist], { stdio: 'pipe' });
   return r2.status === 0;
 }
 
-function launchctlIsLoaded(): boolean {
+function launchctlIsLoadedLabel(label: string): boolean {
   const uid = userInfo().uid;
-  const r = spawnSync('launchctl', ['print', `gui/${uid}/${LABEL}`], { stdio: 'pipe' });
+  const r = spawnSync('launchctl', ['print', `gui/${uid}/${label}`], { stdio: 'pipe' });
   return r.status === 0;
+}
+
+interface LaunchctlCall {
+  status: number | null;
+  output: string;
+}
+
+function launchctlCall(args: string[]): LaunchctlCall {
+  const r = spawnSync('launchctl', args, { stdio: 'pipe', encoding: 'utf8' });
+  return { status: r.status, output: `${r.stdout ?? ''}${r.stderr ?? ''}` };
+}
+
+// launchd phrases used when a label is not registered (wording varies by macOS
+// release). Recognising these lets us treat a failed unload as "absent" instead
+// of an inconclusive launchd state.
+function launchctlLooksAbsent(r: LaunchctlCall): boolean {
+  return /could not find service|no such process|no such service|service not found|not found in domain|Boot-out failed:\s*3\b/i.test(r.output);
+}
+
+type LabelState = 'loaded' | 'absent' | 'unknown';
+
+// Classify a `launchctl print` result. A zero exit is unambiguously loaded; a
+// non-zero exit carrying launchd's not-registered wording is absent; anything
+// else (transient launchd/domain error, empty output) is unknown and must not
+// be read as absent.
+function launchctlPrintState(r: LaunchctlCall): LabelState {
+  if (r.status === 0) return 'loaded';
+  if (launchctlLooksAbsent(r)) return 'absent';
+  return 'unknown';
+}
+
+// Cache of the plist content hash whose reload/bootstrap was last CONFIRMED.
+// It is only an optimisation skip-cache: a missing/corrupt/unwritable hash is
+// treated as "not confirmed" and triggers a safe reconcile, so a write failure
+// can never suppress a needed retry (unlike an intent marker).
+const WATCHDOG_APPLIED_HASH_FILE = 'watchdog-applied.sha256';
+
+function watchdogAppliedHashPath(configDir: string): string {
+  return join(configDir, WATCHDOG_APPLIED_HASH_FILE);
+}
+
+function watchdogContentHash(content: string): string {
+  return createHash('sha256').update(content).digest('hex');
+}
+
+function readWatchdogAppliedHash(configDir: string): string | undefined {
+  try {
+    const v = readFileSync(watchdogAppliedHashPath(configDir), 'utf-8').trim();
+    return v || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function writeWatchdogAppliedHash(configDir: string, hash: string): void {
+  try {
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(watchdogAppliedHashPath(configDir), hash, { mode: 0o600 });
+  } catch {
+    /* best effort: the next refresh conservatively reconciles */
+  }
+}
+
+function clearWatchdogAppliedHash(configDir: string): void {
+  try {
+    const p = watchdogAppliedHashPath(configDir);
+    if (existsSync(p)) unlinkSync(p);
+  } catch {
+    /* best effort */
+  }
+}
+
+type MacReloadResult = 'reloaded' | 'failed' | 'not-loaded';
+
+// Strict verified reload for an agent confirmed loaded before the call. The
+// post-bootout state must be explicitly `absent` (a bare non-zero print is not
+// enough) and the post-bootstrap state must be `loaded`; otherwise the caller
+// must not claim the new registration is live.
+function reloadMacAgent(label: string, plist: string): MacReloadResult {
+  const uid = userInfo().uid;
+  const domain = `gui/${uid}/${label}`;
+  if (launchctlPrintState(launchctlCall(['print', domain])) !== 'loaded') return 'not-loaded';
+  launchctlBootoutLabel(label, plist);
+  if (launchctlPrintState(launchctlCall(['print', domain])) !== 'absent') return 'failed';
+  if (!launchctlBootstrapPlist(plist)) return 'failed';
+  if (launchctlPrintState(launchctlCall(['print', domain])) !== 'loaded') return 'failed';
+  return 'reloaded';
+}
+
+// Fresh bootstrap only when the label is positively absent. Bootstrapping over
+// an unknown/already-registered label can make legacy `load -w` exit 0 as a
+// no-op while the old configuration keeps running.
+function bootstrapMacAgentVerified(label: string, plist: string): boolean {
+  const domain = `gui/${userInfo().uid}/${label}`;
+  if (launchctlPrintState(launchctlCall(['print', domain])) !== 'absent') return false;
+  if (!launchctlBootstrapPlist(plist)) return false;
+  return launchctlPrintState(launchctlCall(['print', domain])) === 'loaded';
+}
+
+// Serializes the macOS enable/disable/refresh read-modify-write sequences
+// across processes (`botmux autostart disable` vs the refresh that `start` /
+// `restart` runs in another CLI invocation). Without it a refresh that snapshotted
+// "watchdog present" can write/bootstrap the plist back AFTER a concurrent
+// disable finished, silently undoing the user's disable. The critical sections
+// are a few file writes plus fast launchctl calls, so a bounded wait is plenty.
+// Keep this below the Dashboard child-process timeout (30s) so a contended CLI
+// gives up waiting BEFORE the Dashboard timer can SIGTERM it mid-critical-section.
+const MAC_AUTOSTART_LOCK_WAIT_MS = 10_000;
+// Refresh runs on the restart/start hot path (and, for restart, INSIDE the
+// fleet mutation lock). It must not extend that hold on a contended autostart
+// lock; skip the pass instead and retry on the next start/restart.
+const MAC_REFRESH_LOCK_WAIT_MS = 2_000;
+function withMacAutostartLock<T>(configDir: string, fn: () => T, maxWaitMs: number = MAC_AUTOSTART_LOCK_WAIT_MS): T {
+  mkdirSync(configDir, { recursive: true });
+  // withFileLockSync appends '.lock' itself, so target 'autostart' yields the
+  // real lock file `<configDir>/autostart.lock`.
+  return withFileLockSync(join(configDir, 'autostart'), fn, { maxWaitMs });
 }
 
 function enableMac(opts: AutostartOpts): void {
@@ -710,31 +939,179 @@ function enableMac(opts: AutostartOpts): void {
     }),
   }));
   console.log(`✅ 已写入 LaunchAgent: ${path}`);
-  // We deliberately do NOT bootstrap here — bootstrap on a RunAtLoad=true plist
-  // would immediately fire `botmux start`, which surprises users who just
-  // wanted to register autostart. launchd reads ~/Library/LaunchAgents/*.plist
-  // at the next login and starts the agent then.
-  if (launchctlIsLoaded()) {
-    // If a previous version was already loaded, reload it so the freshly
-    // written plist (with possibly updated paths) takes effect immediately.
-    launchctlBootout();
-    if (launchctlBootstrap(path)) {
-      console.log(`✅ 已重新加载到 launchd (路径已更新)`);
+  // The daemon plist is RunAtLoad=true. We intentionally do NOT bootout/
+  // bootstrap it here: reloading would immediately run `botmux start` (which
+  // clears the stop marker and can revive a fleet an intentional `stop` is
+  // shutting down, including a stop arriving mid-reload). The plist is the
+  // login-time configuration and is picked up at the next login or by the next
+  // explicit `botmux start`/`restart`, which already uses the current paths.
+  console.log(`   下次登录或运行 botmux start 时生效`);
+  enableMacWatchdog(opts);
+}
+
+/**
+ * Write and load the macOS crash-watchdog LaunchAgent. Independent best-effort
+ * companion: a watchdog failure must never undo the daemon autostart plist or
+ * make `autostart enable` exit non-zero (the Dashboard toggle would then report
+ * command_failed even though the daemon plist is live), mirroring the Linux
+ * timer's warn-but-continue semantics.
+ */
+function enableMacWatchdog(opts: AutostartOpts): void {
+  const path = watchdogPlistPath();
+  let content: string;
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    // Inherit the daemon plist's persisted tool PATH on a legacy daemon-only
+    // install so the new watchdog can still find the CLIs. A non-ENOENT read
+    // error must abort the rewrite rather than silently drop the PATH.
+    const existing = macWatchdogExistingPath(path, plistPath());
+    content = watchdogPlistContent({
+      ...opts,
+      environmentPath: bootHookPath({
+        callerPath: opts.environmentPath,
+        existingPath: existing,
+        loginPath: opts.loginShellPath,
+        targetPlatform: 'darwin',
+      }),
+    });
+    writeFileSync(path, content);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code && code !== 'ENOENT') {
+      console.warn(`⚠️  读取已有启动项 PATH 失败（${err instanceof Error ? err.message : String(err)}），为避免丢失工具目录，跳过崩溃守护重写: ${path}`);
+    } else {
+      console.warn(`⚠️  崩溃守护 plist 写入失败（不影响开机自启）: ${err instanceof Error ? err.message : String(err)}`);
     }
-  } else {
-    console.log(`   下次登录时自动启动。立即启动: botmux start`);
+    return;
+  }
+  console.log(`✅ 已写入崩溃守护 LaunchAgent: ${path}`);
+  const contentHash = watchdogContentHash(content);
+  try {
+    const state = launchctlPrintState(launchctlCall(['print', `gui/${userInfo().uid}/${WATCHDOG_LABEL}`]));
+    if (state === 'loaded') {
+      // Repeated Enable on an already-current healthy watchdog must not do a
+      // destructive bootout (a transient bootstrap failure could unload it).
+      if (readWatchdogAppliedHash(opts.configDir) === contentHash) {
+        return;
+      }
+      const reloaded = reloadMacAgent(WATCHDOG_LABEL, path) === 'reloaded';
+      if (reloaded) {
+        writeWatchdogAppliedHash(opts.configDir, contentHash);
+        console.log(`✅ 崩溃守护已重新加载到 launchd (路径已更新)`);
+        return;
+      }
+      // A destructive reload was attempted. If the label is no longer loaded we
+      // created a protection gap and must report it explicitly rather than
+      // claim success from the plist's existence alone.
+      const finalState = launchctlPrintState(launchctlCall(['print', `gui/${userInfo().uid}/${WATCHDOG_LABEL}`]));
+      if (finalState !== 'loaded') {
+        throw new Error(`崩溃守护重载后未在 launchd 中确认运行；plist 已写入 ${path}，请运行 botmux autostart enable 重试或重新登录`);
+      }
+      console.warn(`⚠️  崩溃守护重新加载未确认，旧注册可能仍在运行，将在下次 start/restart 重试: ${path}`);
+      return;
+    }
+    if (state === 'unknown') {
+      // Do not blindly bootstrap: a legacy `load -w` could no-op over an
+      // unconfirmed registration and report a false success.
+      console.warn(`⚠️  无法确认崩溃守护的 launchd 状态，本次不加载；plist 已写入，下次 start/restart 重试: ${path}`);
+      return;
+    }
+    // State is explicitly absent. Load it now (parity with
+    // `systemctl enable --now` for the Linux timer). RunAtLoad=false means the
+    // first tick is one interval out and does not start the fleet immediately.
+    if (bootstrapMacAgentVerified(WATCHDOG_LABEL, path)) {
+      writeWatchdogAppliedHash(opts.configDir, contentHash);
+      console.log(`✅ 崩溃守护已启用：每 ${WATCHDOG_INTERVAL_SEC}s 检查一次，fleet 意外退出自动拉起`);
+    } else {
+      console.warn(`⚠️  崩溃守护加载未确认，将在下次 start/restart 重试: ${path}`);
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('重载后未在 launchd')) throw err;
+    console.warn(`⚠️  崩溃守护加载 launchd 失败，plist 已写入、下次 start/restart 重试: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
+/**
+ * Remove the watchdog agent. Returns an Error whenever it cannot POSITIVELY
+ * confirm the agent is gone; in that case the plist is deliberately KEPT so
+ * inspectAutostart() stays honest and a retry/manual step can finish. We never
+ * treat a bare non-zero `launchctl print` as "absent", because print can
+ * false-negative on a transient launchd/domain error. The decision combines
+ * the pre/post `print` state with the bootout/unload exit codes and not-found
+ * wording:
+ *   - post print exits 0            -> still registered (fail closed);
+ *   - an unload command exits 0     -> unloaded (safe to delete);
+ *   - errors say not-found/absent   -> never registered (safe to delete);
+ *   - anything else                 -> inconclusive launchd state (fail closed).
+ * No persistent suppression marker is used: the loud failure + retained plist
+ * + printed manual command is the contract for the degraded-launchd case.
+ */
+function removeMacWatchdog(): Error | undefined {
+  const path = watchdogPlistPath();
+  const uid = userInfo().uid;
+  const domain = `gui/${uid}/${WATCHDOG_LABEL}`;
+  const before = launchctlCall(['print', domain]);
+  const beforeLoaded = before.status === 0;
+
+  const boot = launchctlCall(['bootout', domain]);
+  let unloaded = boot.status === 0;
+  if (!unloaded) {
+    const legacy = launchctlCall(['unload', '-w', path]);
+    if (legacy.status === 0) unloaded = true;
+  }
+
+  const after = launchctlCall(['print', domain]);
+  const afterState = launchctlPrintState(after);
+  if (afterState === 'loaded') {
+    console.warn(`⚠️  launchctl 卸载崩溃守护失败；保留 plist 以便重试，本会话内该守护可能仍在运行。可手动执行:`);
+    console.warn(`     launchctl bootout gui/${uid}/${WATCHDOG_LABEL}`);
+    console.warn(`     rm -f ${path}`);
+    return new Error(
+      `launchctl 无法卸载崩溃守护 ${WATCHDOG_LABEL}（复核仍为已加载）；已保留 ${path}，请按上面的命令处理后重试`,
+    );
+  }
+  if (afterState === 'unknown') {
+    // A successful bootout / not-found wording on an earlier probe must not
+    // override an inconclusive re-check: the registry may still hold the label.
+    console.warn(`⚠️  无法确认崩溃守护已卸载（launchctl 复核状态不确定）；保留 plist 以免假成功。可手动执行:`);
+    console.warn(`     launchctl bootout gui/${uid}/${WATCHDOG_LABEL}`);
+    console.warn(`     rm -f ${path}`);
+    return new Error(
+      `launchctl 未能确认崩溃守护 ${WATCHDOG_LABEL} 已卸载；已保留 ${path}，请按上面的命令处理后重试`,
+    );
+  }
+
+  // afterState === 'absent' is the necessary positive evidence the agent is gone.
+  if (beforeLoaded || unloaded) console.log(`✅ 已从 launchd 卸载 ${WATCHDOG_LABEL}`);
+  if (existsSync(path)) {
+    try {
+      unlinkSync(path);
+      console.log(`✅ 已删除 ${path}`);
+    } catch (err) {
+      // Return rather than throw so disableMac still removes the primary daemon
+      // plist; the companion leftover is reported as the command failure.
+      return new Error(
+        `崩溃守护 plist 无法删除 ${path}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  } else {
+    console.log(`ℹ️  ${path} 不存在，无需删除`);
+  }
+  return undefined;
+}
+
 function disableMac(): void {
+  // Surface a watchdog unload failure AFTER the primary daemon removal is
+  // attempted, so `autostart disable` exits non-zero instead of claiming success.
+  const watchdogError = removeMacWatchdog();
   const path = plistPath();
   // bootout removes the agent from launchd's registry. Because the LaunchAgent's
   // ExecStart (`botmux start`) is fire-and-forget — pm2 forks away and the
   // launched process exits immediately — there is no live process for bootout
   // to kill. The pm2 daemon keeps running. To stop the daemon, the user runs
   // `botmux stop` explicitly.
-  if (launchctlIsLoaded()) {
-    if (launchctlBootout()) console.log(`✅ 已从 launchd 卸载 ${LABEL}`);
+  if (launchctlIsLoadedLabel(LABEL)) {
+    if (launchctlBootoutLabel(LABEL, path)) console.log(`✅ 已从 launchd 卸载 ${LABEL}`);
     else console.warn(`⚠️  launchctl 卸载失败，继续删除 plist`);
   }
   if (existsSync(path)) {
@@ -744,17 +1121,27 @@ function disableMac(): void {
   } else {
     console.log(`ℹ️  ${path} 不存在，无需删除`);
   }
+  if (watchdogError) throw watchdogError;
 }
 
 function statusMac(): void {
   const path = plistPath();
-  const loaded = launchctlIsLoaded();
+  const watchdogPath = watchdogPlistPath();
+  const loaded = launchctlIsLoadedLabel(LABEL);
+  const watchdogLoaded = launchctlIsLoadedLabel(WATCHDOG_LABEL);
   console.log(`平台: macOS (launchd)`);
   console.log(`Plist 路径: ${path}`);
   console.log(`Plist 存在: ${existsSync(path) ? 'yes' : 'no'}`);
   console.log(`launchd 已加载: ${loaded ? 'yes' : 'no'}`);
   if (existsSync(path) && !loaded) {
     console.log(`提示: plist 已注册，将在下次登录时由 launchd 加载`);
+  }
+  console.log(`崩溃守护 Plist 路径: ${watchdogPath}`);
+  console.log(`崩溃守护 Plist 存在: ${existsSync(watchdogPath) ? 'yes' : 'no'}`);
+  console.log(`崩溃守护已加载: ${watchdogLoaded ? 'yes' : 'no'}`);
+  console.log(`崩溃守护检查间隔: ${WATCHDOG_INTERVAL_SEC}s`);
+  if (existsSync(watchdogPath) && !watchdogLoaded) {
+    console.log(`提示: 崩溃守护 plist 已注册，将在下次登录时由 launchd 加载`);
   }
 }
 
@@ -894,17 +1281,44 @@ function enableLinux(opts: AutostartOpts): void {
 }
 
 function disableLinux(): void {
+  const path = unitPath();
+  const timerPath = watchdogTimerPath();
+  const servicePath = watchdogServicePath();
+  // Capture whether any unit/timer files were installed BEFORE any removal:
+  // the no-bus idempotent success is only valid when there was nothing to
+  // disable, and the incomplete-cleanup failure must stay observable across
+  // retries (the files are the durable evidence that a resident unit may remain).
+  const hadAnyUnit = existsSync(path) || existsSync(timerPath) || existsSync(servicePath);
+
   if (!userSystemdAvailable()) {
-    console.error(`❌ 当前会话连不上 user systemd。`);
-    console.error(`   如曾手工创建过 unit，请手动 rm: ${unitPath()}`);
+    // No reachable user manager (container / ssh-without-DBus). When nothing
+    // was installed this is already the target state: a safe idempotent no-op
+    // (the Dashboard may invoke Disable while file-based inspect reports off).
+    if (!hadAnyUnit) {
+      console.log(`   当前会话无 user systemd，且本就没有开机自启 unit。`);
+      return;
+    }
+    // Unit/timer files existed but we could not ask the manager to disable the
+    // in-memory units. Deleting the files is NOT proof a resident timer is gone;
+    // deleting them here would also make a later retry see "nothing installed"
+    // and report success while the timer is still active. Keep every file as
+    // evidence of incomplete cleanup and fail closed on every retry until a
+    // manager-reachable run confirms the disable.
+    console.error(`❌ 当前会话连不上 user systemd，无法确认已加载的 timer 已停止。`);
+    console.error(`   请在可连接 user systemd 的会话中重新运行 botmux autostart disable，或手动执行:`);
+    console.error(`     systemctl --user disable --now botmux-watchdog.timer botmux.service`);
+    console.error(`   确认 timer/service 已停止后，再删除以下 unit 文件：`);
+    console.error(`     ${path}`);
+    console.error(`     ${timerPath}`);
+    console.error(`     ${servicePath}`);
     process.exit(1);
+    return; // unreachable in production; keeps the mock-based test from falling through
   }
 
-  // Remove the crash watchdog first so it does not resurrect the fleet while
-  // (or right after) we disable the boot hook.
+  // Bus is reachable: remove the crash watchdog first so it does not resurrect
+  // the fleet while (or right after) we disable the boot hook.
   removeWatchdogUnits();
 
-  const path = unitPath();
   // No `--now`: only undo the boot hook. Without --now systemd skips ExecStop,
   // so the running pm2 daemon is left untouched. To stop it, the user runs
   // `botmux stop` (or `systemctl --user stop botmux.service` for a clean
@@ -1149,7 +1563,10 @@ function statusWindows(): void {
 export function inspectAutostart(): AutostartState {
   switch (platform()) {
     case 'macos':
-      return { supported: true, enabled: existsSync(plistPath()) };
+      // Either companion plist counts: an interrupted/partial install can leave
+      // the watchdog behind without the daemon plist (or vice versa), and the
+      // Dashboard toggle must reflect that autostart is registered.
+      return { supported: true, enabled: existsSync(plistPath()) || existsSync(watchdogPlistPath()) };
     case 'linux': {
       if (!userSystemdAvailable()) {
         return { supported: true, enabled: existsSync(unitPath()) };
@@ -1173,7 +1590,7 @@ export function inspectAutostart(): AutostartState {
 
 export function enableAutostart(opts: AutostartOpts): void {
   switch (platform()) {
-    case 'macos': return enableMac(opts);
+    case 'macos': return withMacAutostartLock(opts.configDir, () => enableMac(opts));
     case 'linux': return enableLinux(opts);
     case 'windows': return enableWindows(opts);
     default:
@@ -1182,9 +1599,12 @@ export function enableAutostart(opts: AutostartOpts): void {
   }
 }
 
-export function disableAutostart(_opts: AutostartOpts): void {
+export function disableAutostart(opts: AutostartOpts): void {
   switch (platform()) {
-    case 'macos': return disableMac();
+    case 'macos': return withMacAutostartLock(opts.configDir, () => {
+      disableMac();
+      clearWatchdogAppliedHash(opts.configDir);
+    });
     case 'linux': return disableLinux();
     case 'windows': return disableWindows();
     default:
@@ -1217,7 +1637,7 @@ export function autostartStatus(_opts: AutostartOpts): void {
 export function autostartHookFileExists(): boolean {
   switch (platform()) {
     case 'macos':
-      return existsSync(plistPath());
+      return existsSync(plistPath()) || existsSync(watchdogPlistPath());
     case 'linux':
       return existsSync(unitPath());
     case 'windows':
@@ -1231,28 +1651,134 @@ export function autostartHookFileExists(): boolean {
   }
 }
 
-/** Re-render the unit/plist file from the current paths without touching enable/disable state. */
-export function refreshAutostart(opts: AutostartOpts): boolean {
-  switch (platform()) {
-    case 'macos': {
-      const path = plistPath();
-      if (!existsSync(path)) return false;
-      // Only rewrite if content changed, to avoid unnecessary launchctl reload.
-      const prev = readFileSync(path, 'utf-8');
-      const next = plistContent({
+function refreshMacAutostart(opts: AutostartOpts): boolean {
+  const path = plistPath();
+  const watchdogPath = watchdogPlistPath();
+  // Re-read existence inside the caller-held lock so a concurrent disable that
+  // ran before us is observed here rather than overwritten from a stale snapshot.
+  const daemonExists = existsSync(path);
+  const watchdogExists = existsSync(watchdogPath);
+  if (!daemonExists && !watchdogExists) return false;
+  let changed = false;
+  // Set only when a reconcile was ATTEMPTED and the watchdog is afterwards
+  // positively absent (a real protection gap). Unknown pre-state takes no
+  // action and must not flip the file-change result (e.g. launchctl absent on a
+  // non-macOS CI host that only renders plists).
+  let watchdogGap = false;
+
+  if (daemonExists) {
+    // Only rewrite if content changed, to avoid unnecessary launchctl reload.
+    const prev = readFileSync(path, 'utf-8');
+    const next = plistContent({
+      ...opts,
+      environmentPath: bootHookPath({
+        callerPath: opts.environmentPath,
+        existingPath: plistPathFromContent(prev),
+        loginPath: opts.loginShellPath,
+        targetPlatform: 'darwin',
+      }),
+    });
+    if (prev !== next) {
+      writeFileSync(path, next);
+      changed = true;
+      // The daemon plist is RunAtLoad=true, so actively bootout/bootstrap-
+      // reloading it from a maintenance refresh would immediately run
+      // `botmux start`, which clears the stop marker and can revive a fleet
+      // that an intentional `stop` is concurrently shutting down (including a
+      // stop arriving mid-reload — an entry-time marker check cannot close that
+      // TOCTOU). Refresh therefore only updates the on-disk plist; the new
+      // launch target is picked up by the next explicit start/restart or at
+      // login. The detached running supervisor is unaffected by the rewrite.
+    }
+  }
+
+  // The watchdog is a companion of the daemon boot item. It is installed and
+  // reconciled only while the daemon plist exists: a legacy daemon-only machine
+  // is upgraded here (watchdog absent -> created + armed). A watchdog-only
+  // plist left behind by a failed `disable` (daemon removed, companion kept)
+  // must NOT be re-armed by a normal start refresh, or the user's manual
+  // bootout would be undone; that state is resolved by explicit `enable`.
+  if (daemonExists) {
+    try {
+      const prevWatchdog = watchdogExists ? readFileSync(watchdogPath, 'utf-8') : '';
+      // Inherit the daemon plist's persisted tool PATH on a legacy daemon-only
+      // upgrade so the watchdog can locate the CLIs.
+      const existingPath = macWatchdogExistingPath(watchdogPath, path);
+      const nextWatchdog = watchdogPlistContent({
         ...opts,
         environmentPath: bootHookPath({
           callerPath: opts.environmentPath,
-          existingPath: plistPathFromContent(prev),
+          existingPath,
           loginPath: opts.loginShellPath,
           targetPlatform: 'darwin',
         }),
       });
-      if (prev === next) return false;
-      writeFileSync(path, next);
-      if (launchctlIsLoaded()) { launchctlBootout(); launchctlBootstrap(path); }
-      return true;
+      const contentChanged = prevWatchdog !== nextWatchdog;
+      if (contentChanged) {
+        writeFileSync(watchdogPath, nextWatchdog);
+        changed = true;
+      }
+      // Reconcile a loaded watchdog only when the on-disk content is not known
+      // to be the last confirmed registration. The hash cache avoids a needless
+      // destructive bootout of a healthy agent (a transient bootstrap failure
+      // could open a protection gap); a missing/stale/unwritable hash conservatively
+      // reloads, which also retries a previous failed reload once content matches.
+      const contentHash = watchdogContentHash(nextWatchdog);
+      const appliedHash = readWatchdogAppliedHash(opts.configDir);
+      const confirmed = !contentChanged && appliedHash === contentHash;
+      const wdState = launchctlPrintState(launchctlCall(['print', `gui/${userInfo().uid}/${WATCHDOG_LABEL}`]));
+      if (wdState === 'loaded') {
+        if (confirmed) {
+          // Healthy and the applied content hash matches: leave it untouched.
+        } else if (reloadMacAgent(WATCHDOG_LABEL, watchdogPath) === 'reloaded') {
+          writeWatchdogAppliedHash(opts.configDir, contentHash);
+        } else if (launchctlPrintState(launchctlCall(['print', `gui/${userInfo().uid}/${WATCHDOG_LABEL}`])) === 'absent') {
+          // bootout removed the agent but bootstrap did not restore it: gap.
+          watchdogGap = true;
+          console.warn(`⚠️  崩溃守护已卸载但重载失败，存在保护空窗；请运行 botmux autostart enable 或重新登录: ${watchdogPath}`);
+        } else {
+          console.warn(`⚠️  崩溃守护重新加载未确认，旧注册可能仍在运行，将在下次 start/restart 重试: ${watchdogPath}`);
+        }
+      } else if (wdState === 'absent' && existsSync(watchdogPath)) {
+        // Arm the watchdog for upgraded installs / after an unconfirmed load,
+        // equivalent to `systemctl enable --now` for the Linux timer.
+        if (bootstrapMacAgentVerified(WATCHDOG_LABEL, watchdogPath)) {
+          writeWatchdogAppliedHash(opts.configDir, contentHash);
+        } else {
+          watchdogGap = true;
+          console.warn(`⚠️  崩溃守护加载未确认，存在保护空窗；请运行 botmux autostart enable: ${watchdogPath}`);
+        }
+      } else if (wdState === 'unknown') {
+        // No destructive action taken; the file is still updated for next login.
+        console.warn(`⚠️  无法确认崩溃守护的 launchd 状态，本次不重载，下次 start/restart 重试: ${watchdogPath}`);
+      }
+    } catch (err) {
+      console.warn(`⚠️  崩溃守护刷新失败（不影响开机自启主项）: ${err instanceof Error ? err.message : String(err)}`);
     }
+  } else if (watchdogExists) {
+    console.warn(`⚠️  检测到孤立的崩溃守护启动项（缺少主 daemon plist），本次不自动加载；如需恢复请运行 botmux autostart enable`);
+  }
+  return changed && !watchdogGap;
+}
+
+/** Re-render the unit/plist file from the current paths without touching enable/disable state. */
+export function refreshAutostart(opts: AutostartOpts): boolean {
+  switch (platform()) {
+    case 'macos':
+      // Same cross-process lock as enable/disable so a concurrent disable cannot
+      // be undone by this refresh's stale snapshot/write (see P2 overlap).
+      // A lock timeout means another autostart operation is still in progress;
+      // skip this maintenance pass rather than racing unlocked or breaking
+      // start/restart. The next start/restart refreshes again.
+      try {
+        return withMacAutostartLock(opts.configDir, () => refreshMacAutostart(opts), MAC_REFRESH_LOCK_WAIT_MS);
+      } catch (err) {
+        if (err instanceof FileLockTimeoutError) {
+          console.warn('⚠️  autostart 状态正被另一个操作占用，本次跳过启动项刷新，下次 start/restart 重试');
+          return false;
+        }
+        throw err;
+      }
     case 'linux': {
       let changed = false;
       const path = unitPath();
