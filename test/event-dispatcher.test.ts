@@ -6665,6 +6665,121 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
   });
 
+  it('consumes reserved internal protocol before capture, grants and bot-loop admission', async () => {
+    const consume = vi.fn(async () => ({ kind: 'consumed' as const }));
+    const capture = vi.fn(() => false);
+    Object.assign(handlers, { internalTaskIngressChatId: 'chat-internal', handleInternalTaskMessage: consume, captureHumanInput: capture });
+    breakerAdmit.fn.mockClear();
+    mockReplyMessage.mockClear();
+    const event = makeBotMessageEvent({ senderOpenId: OTHER_BOT_OPEN_ID, senderAppId: OTHER_BOT_APP_ID,
+      senderType: 'bot', chatId: 'chat-internal', rootId: 'om_internal', messageId: 'om_protocol',
+      content: JSON.stringify({ text: '@_user_1 BOTMUX_INTERNAL_TASK:{"version":999}' }),
+      mentions: [{ key: '@_user_1', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(consume).toHaveBeenCalledWith(expect.objectContaining({
+      text: 'BOTMUX_INTERNAL_TASK:{"version":999}', receiverAppId: MY_APP_ID,
+      chatId: 'chat-internal', rootId: 'om_internal',
+      sender: expect.objectContaining({ type: 'bot', appId: OTHER_BOT_APP_ID, openId: OTHER_BOT_OPEN_ID }),
+    }));
+    expect(capture).not.toHaveBeenCalled();
+    expect(breakerAdmit.fn).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+  });
+
+  it('quarantines a real unsupported protocol post without admitting it as text', async () => {
+    const consume = vi.fn(async () => ({ kind: 'consumed' as const }));
+    const capture = vi.fn(() => true);
+    Object.assign(handlers, { internalTaskIngressChatId: 'chat-internal', handleInternalTaskMessage: consume, captureHumanInput: capture });
+    const content = JSON.stringify({ zh_cn: { title: 'internal', content: [[
+      { tag: 'at', user_id: MY_OPEN_ID }, { tag: 'text', text: 'BOTMUX_INTERNAL_TASK:{"version":1}' },
+    ]] } });
+    await capturedHandlers['im.message.receive_v1'](makeBotMessageEvent({ chatId: 'chat-internal', messageId: 'om_protocol_post',
+      messageType: 'post', content }));
+    expect(consume).not.toHaveBeenCalled();
+    expect(capture).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
+  it('keeps ordinary bot post on its existing path', async () => {
+    const consume = vi.fn(async () => ({ kind: 'consumed' as const }));
+    const capture = vi.fn(() => true);
+    Object.assign(handlers, { internalTaskIngressChatId: 'chat-internal', handleInternalTaskMessage: consume, captureHumanInput: capture });
+    await capturedHandlers['im.message.receive_v1'](makeBotMessageEvent({ chatId: 'chat-internal', messageId: 'om_ordinary_post',
+      messageType: 'post', content: JSON.stringify({ zh_cn: { content: [[{ tag: 'text', text: 'external consultation' }]] } }) }));
+    expect(consume).not.toHaveBeenCalled();
+    expect(capture).toHaveBeenCalledOnce();
+  });
+
+  it('preserves protocol JSON bytes after header addressing, including repeated mentions and code', async () => {
+    const consume = vi.fn(async (_input: { text: string }) => ({ kind: 'consumed' as const }));
+    Object.assign(handlers, { internalTaskIngressChatId: 'chat-internal', handleInternalTaskMessage: consume });
+    const body = 'BOTMUX_INTERNAL_TASK:' + JSON.stringify({ version: 1, payload: {
+      instruction: '请 @BotA 确认; @_user_1; 请 @BotA 再确认',
+      code: 'const x = "@_user_1"; // @BotA', multilingual: '日本語 @BotA العربية @_user_1 🚀',
+    } }) + '  \n';
+    await capturedHandlers['im.message.receive_v1'](makeBotMessageEvent({
+      senderAppId: OTHER_BOT_APP_ID, chatId: 'chat-internal', messageId: 'om_protocol_bytes', rootId: 'om_internal',
+      content: JSON.stringify({ text: '@_user_1 @_user_1 ' + body }),
+      mentions: [{ key: '@_user_1', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    }));
+    expect(consume).toHaveBeenCalledOnce();
+    expect(consume.mock.calls[0][0].text).toBe(body);
+  });
+
+  it('persists internal protocol through primary Inbox before program consumption, without capture', async () => {
+    const consume = vi.fn(async () => ({ kind: 'consumed' as const }));
+    const capture = vi.fn(() => true);
+    const enqueuePrimary = vi.fn(async () => ({ kind: 'inserted' as const }));
+    const runtime = createLarkEventDispatcherRuntime(MY_APP_ID, 'secret', {
+      ...handlers, internalTaskIngressChatId: 'chat-internal', handleInternalTaskMessage: consume, captureHumanInput: capture,
+    }, 'feishu', undefined, { enqueuePrimary });
+    runtime.connect();
+    const data = makeBotMessageEvent({ chatId: 'chat-internal', messageId: 'om_primary_internal', rootId: 'om_internal',
+      content: JSON.stringify({ text: 'BOTMUX_INTERNAL_TASK:{}' }) });
+    try {
+      await capturedHandlers['im.message.receive_v1'](data);
+      expect(enqueuePrimary).toHaveBeenCalledOnce();
+      expect(consume).not.toHaveBeenCalled();
+      const result = await runtime.processDurableMessage({
+        eventType: 'lark.im.message.receive_v1', eventId: 'primary-internal',
+        partitionKey: 'internal-partition', larkAppId: MY_APP_ID, messageId: 'om_primary_internal', attempts: 1, data,
+      }, {
+        claim: { event: { eventId: 'primary-internal', partitionKey: 'internal-partition', payload: {}, visibleAt: 1, createdAt: 1 },
+          workerId: 'primary-worker', claimEpoch: 1, claimUntil: Date.now() + 60_000, attempts: 1 },
+        signal: new AbortController().signal, queuePostAdmissionOutput: () => undefined,
+      });
+      expect(result).toMatchObject({ kind: 'ignored', reason: 'internal task protocol persisted' });
+      expect(consume).toHaveBeenCalledOnce();
+      expect(capture).not.toHaveBeenCalled();
+      expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    } finally { runtime.close(); }
+  });
+
+  it('does not intercept reserved text outside fixed group or from a human', async () => {
+    const consume = vi.fn(async () => ({ kind: 'consumed' as const }));
+    const capture = vi.fn(() => true);
+    Object.assign(handlers, { internalTaskIngressChatId: 'chat-internal', handleInternalTaskMessage: consume, captureHumanInput: capture });
+    await capturedHandlers['im.message.receive_v1'](makeBotMessageEvent({ chatId: 'chat-other', messageId: 'om_other_group',
+      content: JSON.stringify({ text: 'BOTMUX_INTERNAL_TASK:{}' }) }));
+    await capturedHandlers['im.message.receive_v1'](makeBotMessageEvent({ chatId: 'chat-internal', senderType: 'user', messageId: 'om_human_protocol',
+      content: JSON.stringify({ text: 'BOTMUX_INTERNAL_TASK:{}' }) }));
+    expect(consume).not.toHaveBeenCalled();
+    expect(capture).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not ACK internal protocol when program persistence requests retry', async () => {
+    Object.assign(handlers, { internalTaskIngressChatId: 'chat-internal', handleInternalTaskMessage: vi.fn(async () => ({ kind: 'retry', reason: 'disk unavailable' })) });
+    const event = makeBotMessageEvent({ chatId: 'chat-internal', messageId: 'om_protocol_retry',
+      content: JSON.stringify({ text: 'BOTMUX_INTERNAL_TASK:{}' }) });
+    await expect(capturedHandlers['im.message.receive_v1'](event)).rejects.toThrow('disk unavailable');
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
   it('delegated grant: a bot @ hands its Lark-stamped identity to applyDelegatedGrants after the defaultOncall bind', async () => {
     // 删掉 dispatcher 里那次调用、丢掉 union_id，或把它挪到 ensureDefaultOncallBound 之前
     // （会给 oncall 群里本就能说话的人白落授权），本用例都要变红。

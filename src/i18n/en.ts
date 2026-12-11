@@ -1355,6 +1355,7 @@ export const messages: Record<string, string> = {
   'cmd.config.unset_ok': '✅ Cleared {field} (was {old}), reverted to default.\n{effect}',
   'cmd.config.effect_immediate': '↳ Takes effect immediately (next message/event reads the new value).',
   'cmd.config.effect_next_session': '↳ Applies to new sessions; running sessions pick it up after /restart.',
+  'cmd.config.effect_daemon_restart': '↳ Read only at daemon startup; new sessions or a session /restart do not apply it, restart the daemon.',
   'cmd.config.effect_mixed_follow_up': '↳ Takes effect immediately for Antigravity and adopted Claude Code sessions; Codex applies to new sessions or after /restart. Turning it off stops ordinary mid-turn narration; Antigravity background-task/subagent waiting reports are unaffected and still delivered automatically.',
   'cmd.config.write_failed': '⚠️ Write failed: {reason}',
   'cmd.config.cli_effort_incompatible': 'The current model and reasoning effort are incompatible with the target CLI. Configuration was kept. Run /botconfig unset reasoningEffort, then retry switching the CLI.',
