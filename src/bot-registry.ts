@@ -2559,10 +2559,10 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   /** Claude Code: a card effort pick reloads the idle session in place (conversation kept)
    *  instead of waiting for the next restart. Default off. */
   claudeEffortApplyNow?: boolean;
-  /** Claude Code: live-card Advisor button typing `/advisor <claudeAdvisorButtonModel>`,
-   *  plus a note once the CLI reports the result. Default off. */
+  /** Claude Code: live-card Advisor picker (follow default / on / off) for that
+   *  session only, never Claude Code's global setting. Default off. */
   claudeAdvisorButton?: boolean;
-  /** Model the Advisor button passes to `/advisor` (one alias or id). Default `opus`. */
+  /** Model the Advisor picker's "on" uses (one alias or id). Default `opus`. */
   claudeAdvisorButtonModel?: string;
   /**
    * Opt-in (default off): prefer the manual session title or the CLI's native
