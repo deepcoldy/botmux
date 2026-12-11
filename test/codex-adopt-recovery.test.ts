@@ -503,3 +503,77 @@ describe('adopted Codex recovery around a passed mark', () => {
       .toEqual([{ turnId: 'om_ask', local: false, finalText: 'downloaded' }]);
   });
 });
+
+describe('Antigravity scheduled frontier replay', () => {
+  it('recovers a pre-attach scheduled chain without releasing older ordinary output', () => {
+    const queue = new CodexBridgeQueue(() => 5_000);
+    queue.restoreScheduledTaskAnchors(new Map([['cid/task-1', 'om_origin']]));
+    const oldUser = { ...event('user', 100, 'ordinary old'), rolloutOffset: 10 };
+    const oldFinal = { ...event('assistant_final', 200, 'ordinary old answer'), rolloutOffset: 20 };
+    const wake: CodexBridgeEvent = {
+      kind: 'scheduled_turn_start', timestampMs: 1_000, text: '', uuid: 'scheduled-wake-old',
+      scheduledTaskId: 'cid/task-1', scheduledFireId: 'cid/task-1@step-4', rolloutOffset: 100,
+    };
+    const scheduledFinal = { ...event('assistant_final', 1_100, 'missed cron report'), rolloutOffset: 110 };
+    const result = restoreCodexAdoptTurns(path, rollout, queue,
+      [oldUser, oldFinal, wake, scheduledFinal], 5_000, 5_000,
+      { scheduledRecoveryFromOffset: 100 });
+
+    expect(result.history).toEqual([oldUser, oldFinal]);
+    expect(result.live).toEqual([wake, scheduledFinal]);
+    queue.absorb(result.history);
+    queue.ingest(result.live);
+    expect(queue.drainEmittable()).toMatchObject([{
+      turnId: 'scheduled-cid/task-1@step-4', isScheduled: true,
+      replyAnchorTurnId: 'om_origin', finalText: 'missed cron report',
+    }]);
+  });
+
+  it('recovers a detached scheduled turn older than localLowerBoundMs - 5s while keeping pre-frontier scheduled turns in history', () => {
+    const queue = new CodexBridgeQueue(() => 100_000);
+    // Simulate zero-prompt worker boot 60s after the detached cron fired.
+    queue.setLocalTurns(true, 100_000);
+    queue.restoreScheduledTaskAnchors(new Map([['cid/task-1', 'om_origin']]));
+
+    // An older pre-frontier scheduled turn (already delivered before detach, pulled in
+    // because an earlier ordinary mark lowered fromOffset/cutoff) must stay in history.
+    const preFrontierWake: CodexBridgeEvent = {
+      kind: 'scheduled_turn_start', timestampMs: 35_000, text: '', uuid: 'wake-pre-frontier',
+      scheduledTaskId: 'cid/task-1', scheduledFireId: 'cid/task-1@step-2', rolloutOffset: 50,
+    };
+    const preFrontierFinal = { ...event('assistant_final', 35_100, 'already delivered report'), rolloutOffset: 60 };
+
+    // A detached post-frontier scheduled turn fired 60s before Worker 2 booted.
+    const postFrontierWake: CodexBridgeEvent = {
+      kind: 'scheduled_turn_start', timestampMs: 40_000, text: '', uuid: 'wake-post-frontier',
+      scheduledTaskId: 'cid/task-1', scheduledFireId: 'cid/task-1@step-4', rolloutOffset: 100,
+    };
+    const postFrontierFinal = { ...event('assistant_final', 40_100, 'detached report 60s before boot'), rolloutOffset: 110 };
+
+    const result = restoreCodexAdoptTurns(
+      path,
+      rollout,
+      queue,
+      [preFrontierWake, preFrontierFinal, postFrontierWake, postFrontierFinal],
+      30_000,
+      100_000,
+      { scheduledRecoveryFromOffset: 100 },
+    );
+
+    expect(result.history).toEqual([preFrontierWake, preFrontierFinal]);
+    expect(result.live).toEqual([postFrontierWake, postFrontierFinal]);
+    expect([...(result.recoveredScheduledTurnUuids ?? [])]).toEqual(['wake-post-frontier']);
+
+    queue.absorb(result.history);
+    queue.ingest(
+      result.live,
+      result.recoveredScheduledTurnUuids ? { recoveredScheduledTurnUuids: result.recoveredScheduledTurnUuids } : undefined,
+    );
+    expect(queue.drainEmittable()).toMatchObject([{
+      turnId: 'scheduled-cid/task-1@step-4',
+      isScheduled: true,
+      replyAnchorTurnId: 'om_origin',
+      finalText: 'detached report 60s before boot',
+    }]);
+  });
+});
