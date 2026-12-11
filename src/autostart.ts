@@ -809,6 +809,31 @@ function launchctlPrintState(r: LaunchctlCall): LabelState {
   return 'unknown';
 }
 
+export type MacReloadResult = 'reloaded' | 'failed' | 'not-loaded';
+
+/**
+ * Re-register an already-loaded LaunchAgent from `plist` and VERIFY the new
+ * registration is live. A plain legacy `launchctl load -w` can exit 0 as a
+ * no-op while the OLD label is still registered (e.g. bootout failed), which
+ * would make callers log "path updated" while launchd still runs the old
+ * ProgramArguments. We therefore confirm the old registration is gone before
+ * bootstrap and the label is loaded afterwards.
+ *
+ * Returns 'not-loaded' when the label was not registered to begin with (the
+ * caller should bootstrap it fresh); 'failed' when the reload cannot be
+ * confirmed (the plist on disk is still correct and loads at next login).
+ */
+function reloadMacAgent(label: string, plist: string): MacReloadResult {
+  const uid = userInfo().uid;
+  const domain = `gui/${uid}/${label}`;
+  if (launchctlPrintState(launchctlCall(['print', domain])) !== 'loaded') return 'not-loaded';
+  launchctlBootoutLabel(label, plist);
+  if (launchctlPrintState(launchctlCall(['print', domain])) === 'loaded') return 'failed';
+  if (!launchctlBootstrapPlist(plist)) return 'failed';
+  if (launchctlPrintState(launchctlCall(['print', domain])) !== 'loaded') return 'failed';
+  return 'reloaded';
+}
+
 // Serializes the macOS enable/disable/refresh read-modify-write sequences
 // across processes (`botmux autostart disable` vs the refresh that `start` /
 // `restart` runs in another CLI invocation). Without it a refresh that snapshotted
@@ -848,9 +873,10 @@ function enableMac(opts: AutostartOpts): void {
   if (launchctlIsLoadedLabel(LABEL)) {
     // If a previous version was already loaded, reload it so the freshly
     // written plist (with possibly updated paths) takes effect immediately.
-    launchctlBootoutLabel(LABEL, path);
-    if (launchctlBootstrapPlist(path)) {
+    if (reloadMacAgent(LABEL, path) === 'reloaded') {
       console.log(`✅ 已重新加载到 launchd (路径已更新)`);
+    } else {
+      console.warn(`⚠️  daemon 启动项重新加载未确认，旧注册可能仍在运行，将在下次登录时生效: ${path}`);
     }
   } else {
     console.log(`   下次登录时自动启动。立即启动: botmux start`);
@@ -888,11 +914,10 @@ function enableMacWatchdog(opts: AutostartOpts): void {
   console.log(`✅ 已写入崩溃守护 LaunchAgent: ${path}`);
   try {
     if (launchctlIsLoadedLabel(WATCHDOG_LABEL)) {
-      launchctlBootoutLabel(WATCHDOG_LABEL, path);
-      if (launchctlBootstrapPlist(path)) {
+      if (reloadMacAgent(WATCHDOG_LABEL, path) === 'reloaded') {
         console.log(`✅ 崩溃守护已重新加载到 launchd (路径已更新)`);
       } else {
-        console.warn(`⚠️  崩溃守护重新加载失败，将在下次登录时生效: ${path}`);
+        console.warn(`⚠️  崩溃守护重新加载未确认，旧注册可能仍在运行，将在下次登录时生效: ${path}`);
       }
       return;
     }
@@ -1525,9 +1550,8 @@ function refreshMacAutostart(opts: AutostartOpts): boolean {
       writeFileSync(path, next);
       changed = true;
       if (launchctlIsLoadedLabel(LABEL)) {
-        launchctlBootoutLabel(LABEL, path);
-        if (!launchctlBootstrapPlist(path)) {
-          console.warn(`⚠️  daemon 启动项重新加载失败，将在下次登录时生效: ${path}`);
+        if (reloadMacAgent(LABEL, path) !== 'reloaded') {
+          console.warn(`⚠️  daemon 启动项重新加载未确认，旧注册可能仍在运行，将在下次登录时生效: ${path}`);
         }
       }
     }
@@ -1558,11 +1582,9 @@ function refreshMacAutostart(opts: AutostartOpts): boolean {
         changed = true;
       }
       if (launchctlIsLoadedLabel(WATCHDOG_LABEL)) {
-        if (prevWatchdog !== nextWatchdog) {
-          launchctlBootoutLabel(WATCHDOG_LABEL, watchdogPath);
-          if (!launchctlBootstrapPlist(watchdogPath)) {
-            console.warn(`⚠️  崩溃守护重新加载失败，将在下次登录时生效: ${watchdogPath}`);
-          }
+        if (prevWatchdog !== nextWatchdog
+          && reloadMacAgent(WATCHDOG_LABEL, watchdogPath) !== 'reloaded') {
+          console.warn(`⚠️  崩溃守护重新加载未确认，旧注册可能仍在运行，将在下次登录时生效: ${watchdogPath}`);
         }
       } else if (existsSync(watchdogPath)) {
         // Arm the watchdog immediately for upgraded installs, equivalent to

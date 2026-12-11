@@ -470,6 +470,23 @@ describe('macOS autostart enable/disable/status', () => {
     expect(existsSync(watchdogPlist())).toBe(true);
   });
 
+  it('P2-1: a failed bootout that leaves the old daemon loaded is not reported as reloaded', () => {
+    // The old reload path ignored bootout's result and trusted a legacy
+    // `load -w` exit 0 even though the old label stayed registered. The
+    // verified helper must detect the surviving registration and warn instead
+    // of printing "路径已更新".
+    mkdirSync(agentsDir(), { recursive: true });
+    writeFileSync(daemonPlist(), '<plist/>');
+    state.loaded.add(DAEMON_LABEL);
+    state.failBootout = true;
+
+    enableAutostart(opts());
+
+    const out = logSpy.mock.calls.map((c: unknown[]) => c.join(' ')).join('\n');
+    expect(out).not.toContain('路径已更新');
+    expect(warnSpy.mock.calls.some((c: unknown[]) => String(c[0]).includes('重新加载未确认'))).toBe(true);
+  });
+
   it('status reports both plists and their loaded state', () => {
     autostartStatus(opts());
     let out = logSpy.mock.calls.map((c: unknown[]) => c.join(' ')).join('\n');
