@@ -214,7 +214,16 @@ describe('findLiveProcessReferences', () => {
     children.push(child);
     await new Promise<void>((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
 
-    const found = await findLiveProcessReferences([scratch, other]);
+    // The 'spawn' event precedes /proc/<pid>/cwd and environ becoming readable;
+    // under high bun-shard parallelism the first scan can race the evidence
+    // (#5044). Poll until the child is observable instead of asserting once.
+    const deadline = Date.now() + 5_000;
+    let found: Awaited<ReturnType<typeof findLiveProcessReferences>> | null = null;
+    do {
+      found = await findLiveProcessReferences([scratch, other]);
+      if (found?.has(scratch)) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    } while (Date.now() < deadline);
 
     expect(found?.has(scratch)).toBe(true);
     expect(found?.has(other)).toBe(false);

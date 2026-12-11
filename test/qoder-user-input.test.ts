@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { CodexAskCancelledError } from '../src/services/codex-user-input.js';
 import { MinimaxTurnBudget } from '../src/services/minimax-turn-budget.js';
 import {
   bindQoderTurnBudget,
@@ -409,6 +410,57 @@ describe('bridgeQoderForm', () => {
     }));
     expect(originalSuffixRes).toEqual({ action: 'accept', content: { pick: 'alpha_suffix' } });
   });
+
+  it('folds typed and anchored cancellations to cancel, but propagates HTTP and card-delivery wrapped errors', async () => {
+    const choiceForm = {
+      mode: 'form',
+      message: 'Pick one',
+      requestedSchema: {
+        type: 'object',
+        properties: { choice: { type: 'string', enum: ['A', 'B'] } },
+        required: ['choice'],
+      },
+    };
+    const optionalTextForm = {
+      mode: 'form',
+      message: 'Optional note',
+      requestedSchema: {
+        type: 'object',
+        properties: { note: { type: 'string', title: 'Note' } },
+      },
+    };
+    const requiredTextForm = {
+      mode: 'form',
+      message: 'Required note',
+      requestedSchema: {
+        type: 'object',
+        properties: { note: { type: 'string', title: 'Note' } },
+        required: ['note'],
+      },
+    };
+
+    for (const err of [
+      new CodexAskCancelledError('timedOut'),
+      new Error('ask not answered (timedOut)'),
+    ]) {
+      for (const formParams of [choiceForm, optionalTextForm, requiredTextForm]) {
+        await expect(bridgeQoderForm(ctx, formParams, new AbortController().signal, async () => {
+          throw err;
+        })).resolves.toEqual({ action: 'cancel' });
+      }
+    }
+
+    for (const wrapped of [
+      new Error('ask broker HTTP 502: ask not answered (timedOut)'),
+      new Error('Confirmation card could not be delivered: ask not answered (cancelled)'),
+    ]) {
+      for (const formParams of [choiceForm, optionalTextForm, requiredTextForm]) {
+        await expect(bridgeQoderForm(ctx, formParams, new AbortController().signal, async () => {
+          throw wrapped;
+        })).rejects.toBe(wrapped);
+      }
+    }
+  });
 });
 
 describe('formatQoderPermissionPrompt & bridgeQoderPermission', () => {
@@ -570,6 +622,36 @@ describe('formatQoderPermissionPrompt & bridgeQoderPermission', () => {
 
     expect(secondAskCalls).toBe(1);
     expect(resOriginalSuffix).toEqual({ outcome: { outcome: 'selected', optionId: 'opt_c' } });
+  });
+
+  it('folds typed and anchored cancellations to cancelled, but propagates HTTP and card-delivery wrapped errors', async () => {
+    const permParams = {
+      sessionId: 'q-1',
+      toolCall: { toolCallId: 'tc-wrap', title: 'Run bash' },
+      options: [
+        { optionId: 'proceed_once', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'cancel', name: 'Reject', kind: 'reject_once' },
+      ],
+    };
+
+    for (const err of [
+      new CodexAskCancelledError('timedOut'),
+      new CodexAskCancelledError('cancelled', 'custom input disallowed'),
+      new Error('ask not answered (timedOut)'),
+    ]) {
+      await expect(bridgeQoderPermission(ctx, permParams, new AbortController().signal, async () => {
+        throw err;
+      })).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+    }
+
+    for (const wrapped of [
+      new Error('ask broker HTTP 502: ask not answered (timedOut)'),
+      new Error('Confirmation card could not be delivered: ask not answered (cancelled)'),
+    ]) {
+      await expect(bridgeQoderPermission(ctx, permParams, new AbortController().signal, async () => {
+        throw wrapped;
+      })).rejects.toBe(wrapped);
+    }
   });
 });
 
