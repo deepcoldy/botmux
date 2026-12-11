@@ -1,4 +1,7 @@
 import './helpers/require-fenced-data-dir.js';
+import { recordInternalNativeClose } from '../src/core/internal-task-native-close.js';
+import { createHash } from 'node:crypto';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -63,4 +66,72 @@ it('does not release a null slot whose control is not cancelled', async () => {
   expect(outcome).toBe('reconcile');
   expect(w.occupiedSlots()).toBe(1);
   expect(w.pendingReports().some(e => e.kind === 'STOPPED')).toBe(false);
+});
+
+it.each(['bind', 'refused', 'missing', 'native'] as const)(
+  'retains cancellation until a durable stop across a %s release and restart', async order => {
+    const dir = root();
+    const w = new InternalTaskWorkerInbox(dir, 'worker', { capacity: 1 });
+    const other = new InternalTaskWorkerInbox(dir, 'worker', { capacity: 1 });
+    const e = offer('a');
+    admit(w, e);
+    const sid = w.claimOffers(1000)[0].sessionId;
+    const bind = () => other.bindSlotExecution(sid, 'turn-2', 2);
+    if (order === 'native') bind();
+    admit(w, { ...e, eventId: 'cancel', kind: 'CANCEL' });
+    if (order === 'bind') {
+      // Interleave two real SQLite writers after committing the intent.
+      const store = w as unknown as { finishSlotStop(id: string): boolean };
+      const finish = store.finishSlotStop.bind(w);
+      store.finishSlotStop = id => { bind(); return finish(id); };
+    } else if (order === 'missing') {
+      w.slotExecution = () => undefined;
+    } else {
+      w.releaseSlot = () => false;
+    }
+    const receipt = () => recordInternalNativeClose(dir, 'worker', sid, {
+      eventId: e.eventId, turnId: 'turn-2', workerGeneration: 2,
+    });
+    if (order === 'native') receipt();
+    const close = vi.fn(async () => ({ ok: false }));
+    expect(await reconcileInternalWorkerCancellation(w, sid, close, 1000)).toBe('reconcile');
+    expect(close).toHaveBeenCalledTimes(order === 'bind' ? 1 : 0);
+    expect(w.occupiedSlots()).toBe(1);
+    expect(w.pendingReports().some(r => r.kind === 'STOPPED')).toBe(false);
+    const restored = new InternalTaskWorkerInbox(dir, 'worker', { capacity: 1 });
+    restored.recoverActiveIndexes();
+    const next = restored.cancellationReconciliation(sid)!.nextAt;
+    expect(restored.pendingCancelledSessions(next)).toEqual([sid]);
+    if (order !== 'bind' && order !== 'native') bind();
+    expect(await reconcileInternalWorkerCancellation(restored, sid, async notify => {
+      receipt();
+      notify();
+      return { ok: true, outcome: 'closed' };
+    }, next)).toBe('stopped');
+    expect(restored.occupiedSlots()).toBe(0);
+    other.deferCancellation(sid, 'native_close_unconfirmed', next + 1);
+    expect(restored.cancellationReconciliation(sid)).toBeUndefined();
+    expect(restored.pendingCancelledSessions(Number.MAX_SAFE_INTEGER)).toEqual([]);
+    expect(restored.pendingReports().filter(r => r.kind === 'STOPPED').map(r => r.payload))
+      .toEqual([{ reason: 'native_close', workerGeneration: 2, turnId: 'turn-2' }]);
+  },
+);
+
+it('recovers a legacy handled cancellation that still owns a bound slot', () => {
+  const dir = root();
+  const w = new InternalTaskWorkerInbox(dir, 'worker', { capacity: 1 });
+  admit(w, offer('a'));
+  const sid = w.claimOffers(1000)[0].sessionId;
+  w.bindSlotExecution(sid, 'turn-2', 2);
+  admit(w, { ...offer('a'), eventId: 'cancel', kind: 'CANCEL' });
+  // Simulate a database from a binary that consumed the cancellation too early.
+  const db = openDatabaseSyncOrThrow(join(dir, 'internal-task-transport-v1',
+    createHash('sha256').update('worker').digest('hex') + '.sqlite'));
+  db.prepare('INSERT INTO worker_cancel_handled(session_id) VALUES(?)').run(sid);
+  db.prepare('DELETE FROM worker_cancel_pending WHERE session_id=?').run(sid);
+  db.close();
+  const restored = new InternalTaskWorkerInbox(dir, 'worker', { capacity: 1 });
+  restored.recoverActiveIndexes();
+  expect(restored.pendingCancelledSessions()).toEqual([sid]);
+  expect(restored.occupiedSlots()).toBe(1);
 });

@@ -41718,12 +41718,12 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                 try { released=controls.releaseSlot(sessionId,{reason:'never_started',workerGeneration:null,turnId:null})===true; }
                 catch { released=false; }
                 const rebound=controls.slotExecution(sessionId);
-                if(released||!rebound){
+                if(released||(!rebound&&controls.hasStoppedCancellation(sessionId))){
                   if(row)sessionStore.closeSession(sessionId);
                   if(ds){ds.initialStartPending=false;for(const[key,value]of activeSessions)if(value===ds)activeSessions.delete(key);}
                   controls.cancellationHandled(sessionId);continue;
                 }
-                if(rebound.workerGeneration===null){
+                if(!rebound||rebound.workerGeneration===null){
                   // Release not confirmed and still unbound: keep the durable
                   // cancellation pending instead of dropping it.
                   controls.deferCancellation(sessionId,'reserved_release_unconfirmed');

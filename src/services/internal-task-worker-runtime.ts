@@ -54,7 +54,11 @@ export async function reconcileInternalWorkerCancellation(controls:InternalTaskW
  close:(onStopped:()=>void)=>Promise<{ok:boolean;outcome?:string}>,now=Date.now(),timeoutMs=35000):Promise<'stopped'|'reconcile'> {
  controls.deferCancellation(sessionId,'native_close_pending',now);
  const slot=controls.slotExecution(sessionId);
- if(!slot){controls.cancellationHandled(sessionId);return 'stopped';}
+ if (!slot) {
+   // Disappearance alone is not evidence of a successful stop. Keep the
+   // deferred request until the durable receipt or active index recovers.
+   return controls.settleStoppedCancellation(sessionId) ? 'stopped' : 'reconcile';
+ }
  let timer:ReturnType<typeof setTimeout>|undefined;
  try {
    let { workerGeneration, turnId } = slot;

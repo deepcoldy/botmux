@@ -636,6 +636,10 @@ export class InternalTaskWorkerInbox {
     return r?{workerGeneration:r.worker_generation,turnId:r.turn_id}:undefined;
   });}
   deferCancellation(sessionId:string,reason:string,now=Date.now()):void{this.store.transaction(db=>{
+    // A late timeout must not recreate retry state after a different process
+    // committed STOPPED and consumed the cancellation.
+    if(db.prepare('SELECT 1 FROM worker_cancel_handled WHERE session_id=?').get(sessionId)
+        &&this.stoppedCancellation(db,sessionId))return;
     const old=db.prepare('SELECT attempts FROM worker_cancel_reconcile WHERE session_id=?').get(sessionId) as {attempts:number}|undefined;
     const attempts=(old?.attempts??0)+1,next=now+Math.min(300000,60000*attempts);
     db.prepare('INSERT INTO worker_cancel_reconcile(session_id,next_at,attempts,reason) VALUES(?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET next_at=excluded.next_at,attempts=excluded.attempts,reason=excluded.reason').run(sessionId,next,attempts,reason);
@@ -650,17 +654,29 @@ export class InternalTaskWorkerInbox {
     if(now<this.activeRecoveryAt)return;
     this.store.transaction(db=>{
       this.restoreSlots(db,true);
+      // A pre-fix "handled" marker may predate a successful native bind.
+      // Repair it in the same transaction that reconstructs pending work.
+      db.exec(`DELETE FROM worker_cancel_handled WHERE session_id IN (
+        SELECT s.session_id FROM worker_slots s JOIN controls c ON c.id=s.control_id
+        WHERE c.status='cancelled' AND NOT EXISTS (
+          SELECT 1 FROM worker_stopped w WHERE w.control_id=c.id))`);
+
       db.exec("DELETE FROM worker_active; INSERT OR IGNORE INTO worker_active SELECT session_id FROM controls WHERE status='started' AND NOT EXISTS (SELECT 1 FROM worker_terminal t WHERE t.session_id=controls.session_id); DELETE FROM worker_cancel_pending; INSERT OR IGNORE INTO worker_cancel_pending SELECT session_id FROM controls WHERE status='cancelled' AND session_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM worker_cancel_handled h WHERE h.session_id=controls.session_id); DELETE FROM worker_usage_pending; INSERT OR IGNORE INTO worker_usage_pending SELECT t.session_id,COALESCE(u.last_at+60000,0) FROM worker_terminal t LEFT JOIN worker_usage_checks u ON u.session_id=t.session_id WHERE u.session_id IS NULL OR u.checks<4;");
     });this.activeRecoveryAt=now+300_000;
   }
-  // STOPPED may win the race with CANCEL (including journal replay on
-  // restart). Only consume cancellation when a committed proof exists.
+  // Only a committed STOPPED proof with no live slot permits cleanup
+  // after restart. Recheck it transactionally when consuming cancellation.
+  private stoppedCancellation(db:DatabaseSyncLike,sessionId:string):boolean {
+    return !!db.prepare(`SELECT 1 FROM controls c JOIN worker_stopped w ON w.control_id=c.id
+      WHERE c.session_id=? AND c.status='cancelled'
+        AND NOT EXISTS (SELECT 1 FROM worker_slots s WHERE s.session_id=c.session_id)`).get(sessionId);
+  }
+  hasStoppedCancellation(sessionId:string):boolean {
+    return this.store.use(db=>this.stoppedCancellation(db,sessionId));
+  }
   settleStoppedCancellation(sessionId:string):boolean {
     return this.store.transaction(db=>{
-      const stopped=db.prepare(`SELECT 1 FROM controls c JOIN worker_stopped w ON w.control_id=c.id
-        WHERE c.session_id=? AND c.status='cancelled'
-          AND NOT EXISTS (SELECT 1 FROM worker_slots s WHERE s.session_id=c.session_id)`).get(sessionId);
-      if(!stopped)return false;
+      if(!this.stoppedCancellation(db,sessionId))return false;
       db.prepare('INSERT OR IGNORE INTO worker_cancel_handled(session_id) VALUES(?)').run(sessionId);
       db.prepare('DELETE FROM worker_cancel_pending WHERE session_id=?').run(sessionId);
       db.prepare('DELETE FROM worker_cancel_reconcile WHERE session_id=?').run(sessionId);
@@ -668,7 +684,9 @@ export class InternalTaskWorkerInbox {
     });
   }
   pendingCancelledSessions(now=Date.now()):string[]{return this.store.use(db=>(db.prepare("SELECT p.session_id FROM worker_cancel_pending p LEFT JOIN worker_cancel_reconcile r ON r.session_id=p.session_id WHERE r.next_at IS NULL OR r.next_at<=?").all(now) as Array<{session_id:string}>).map(r=>r.session_id));}
-  cancellationHandled(sessionId:string):void{this.store.use(db=>{db.prepare('INSERT OR IGNORE INTO worker_cancel_handled(session_id) VALUES(?)').run(sessionId);db.prepare('DELETE FROM worker_cancel_pending WHERE session_id=?').run(sessionId);db.prepare('DELETE FROM worker_cancel_reconcile WHERE session_id=?').run(sessionId);});}
+  cancellationHandled(sessionId:string):void {
+    if(!this.settleStoppedCancellation(sessionId))this.deferCancellation(sessionId,'stop_not_proven');
+  }
   dueUsageSessions(now=Date.now()):string[]{return this.store.use(db=>(db.prepare('SELECT session_id FROM worker_usage_pending WHERE next_at<=?').all(now) as Array<{session_id:string}>).map(r=>r.session_id));}
   nextWorkAt(now=Date.now()):number|undefined{return this.store.use(db=>{
     const due:number[]=[];
