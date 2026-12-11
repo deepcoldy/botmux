@@ -1,13 +1,21 @@
-import type { InternalTaskInboxStore, InternalEventIdentity } from '../core/internal-task-inbox-store.js';
+import type { InternalTaskInboxStore,InternalEventIdentity } from '../core/internal-task-inbox-store.js';
 import type { InternalTaskEnvelope } from './internal-task-protocol.js';
-export interface InternalTaskReportAttribution { originalEventKey?: string; originalIdentity?: InternalEventIdentity }
+export interface InternalTaskReportAttribution {originalEventKey?:string;originalParentTaskId?:string;originalIdentity?:InternalEventIdentity}
 export interface InternalTaskReportConsumer {
   acceptReport(envelope:InternalTaskEnvelope,fingerprint:string,options?:InternalTaskReportAttribution):'processed'|'duplicate'|'deferred'|'rejected';
   hasProcessedReport?(envelope:InternalTaskEnvelope,fingerprint:string,options?:InternalTaskReportAttribution):boolean;
   listReadyParents?():Array<{parentTaskId:string;epoch:number}>;
 }
+export interface InternalTaskControlConsumer {
+  /** Persist worker-side control before returning; never perform a model call here. */
+  acceptControl(envelope:InternalTaskEnvelope,fingerprint:string,options?:InternalTaskReportAttribution):'processed'|'duplicate'|'deferred'|'rejected';
+  hasProcessedControl(envelope:InternalTaskEnvelope,fingerprint:string,options?:InternalTaskReportAttribution):boolean;
+}
 export interface InternalTaskConsumerOptions {
-  getResources():{inbox:InternalTaskInboxStore;runtime:InternalTaskReportConsumer};
+  getResources():{inbox:InternalTaskInboxStore;runtime:InternalTaskReportConsumer;controls?:InternalTaskControlConsumer};
+  /** Schedule a host worker pump only after durable control consumption. */
+  onControlProcessed?:(envelope:InternalTaskEnvelope)=>void;
+  hydrateReport?:(envelope:InternalTaskEnvelope)=>Promise<InternalTaskEnvelope>;
   now?:()=>number;
   baseDelayMs?:number;
   maxDelayMs?:number;
@@ -22,6 +30,8 @@ export class InternalTaskConsumer {
   private dueAt=Infinity;
   private stopped=true;
   private failures=0;
+  private running=false;
+  private rerun=false;
   private recoveryAt=0;
   private readonly readyParents=new Map<string,number>();
   private syncReadyEpochs=true;
@@ -35,28 +45,28 @@ export class InternalTaskConsumer {
   notifyReady(parentTaskId:string,epoch:number):void{if(!Number.isSafeInteger(epoch)||epoch<1)return;this.readyParents.set(parentTaskId,Math.max(epoch,this.readyParents.get(parentTaskId)??0));this.schedule(0);}
   private schedule(delay:number):void {
     if(this.stopped)return;
+    if(this.running){this.rerun=true;return;}
     delay=Math.max(0,delay,this.recoveryAt-this.now());
     const due=this.now()+delay;
     if(this.timer && this.dueAt<=due)return;
     if(this.timer)clearTimeout(this.timer);
     this.dueAt=due;
-    this.timer=setTimeout(()=>{this.timer=undefined;this.dueAt=Infinity;this.tick();},Math.max(0,delay));
+    this.timer=setTimeout(()=>{this.timer=undefined;this.dueAt=Infinity;void this.tick();},Math.max(0,delay));
     this.timer.unref?.();
   }
-  private tick():void {
-    if(this.stopped)return;
+  private async tick():Promise<void> {
+    if(this.stopped||this.running)return;
+    this.running=true;
+    let nextDelay:number|undefined;
     try {
-      const {inbox,runtime}=this.options.getResources();
+      const {inbox,runtime,controls}=this.options.getResources();
       if(this.syncReadyEpochs){
         let readySweepFailed=false;
         for(const entry of runtime.listReadyParents?.()??[]){
-          // One corrupt/unreadable parent must not abort the sweep before
-          // other parents' epochs or the due-claim loop run.
+          // Isolate a corrupt epoch; other parents and due claims still progress.
           try { inbox.ready(entry.parentTaskId,entry.epoch,this.now()); }
           catch(error){ readySweepFailed=true; this.sweepFailures++; this.options.onError?.(error); }
         }
-        // Retry the sweep on the next tick if a parent's epoch could not be
-        // persisted; a fatal inbox error will also be caught by the outer handler.
         this.syncReadyEpochs=readySweepFailed;
         if(!readySweepFailed)this.sweepFailures=0;
       }
@@ -64,12 +74,20 @@ export class InternalTaskConsumer {
       const maximum=this.options.maxAttempts??8;
       const claims=inbox.claimDue(this.now(),this.options.batchSize??32,maximum);
       for(const claim of claims){
+        const attribution={originalEventKey:claim.conflictOriginalKey,originalParentTaskId:claim.conflictOriginalParentId,originalIdentity:claim.originalIdentity};
+        const isControl=['OFFER','CANCEL','RECEIPT','PRESENCE','CONFIRMATION'].includes(claim.envelope.kind);
+        const accept=async()=>{
+          if(isControl&&controls)return controls.acceptControl(claim.envelope,claim.fingerprint);
+          if(runtime.hasProcessedReport?.(claim.envelope,claim.fingerprint,attribution))return 'duplicate' as const;
+          const hydrated=this.options.hydrateReport && !claim.conflictOriginalKey ? await this.options.hydrateReport(claim.envelope) : claim.envelope;
+          return runtime.acceptReport(hydrated,claim.fingerprint,attribution);
+        };
+        const recordedControl=()=>isControl&&controls?controls.hasProcessedControl(claim.envelope,claim.fingerprint):runtime.hasProcessedReport?.(claim.envelope,claim.fingerprint,attribution)??false;
         if(claim.reconcileOnly){
           // The last execution may already have committed. Never call the
           // mutating consumer again after its attempt limit just to find out.
           let recorded:boolean;
-          const attribution={originalEventKey:claim.conflictOriginalKey,originalIdentity:claim.originalIdentity};
-          try{recorded=runtime.hasProcessedReport?.(claim.envelope,claim.fingerprint,attribution)??false;}
+          try{recorded=recordedControl();}
           catch(error){
             this.options.onError?.(error);
             const count=claim.reconcileAttempts??1;
@@ -77,13 +95,16 @@ export class InternalTaskConsumer {
             continue;
           }
           inbox.settle(claim,recorded?'processed':'suspended',0,recorded?undefined:'execution_not_recorded');
+          if(recorded&&isControl)this.options.onControlProcessed?.(claim.envelope);
           continue;
         }
         let outcome:ReturnType<InternalTaskReportConsumer['acceptReport']>|'retryable';
-        const attribution={originalEventKey:claim.conflictOriginalKey,originalIdentity:claim.originalIdentity};
-        try{outcome=runtime.acceptReport(claim.envelope,claim.fingerprint,attribution);}
+        try{outcome=await accept();}
         catch(error){outcome='retryable';this.options.onError?.(error);}
-        if(outcome==='processed'||outcome==='duplicate')inbox.settle(claim,'processed',0);
+        if(outcome==='processed'||outcome==='duplicate'){
+          inbox.settle(claim,'processed',0);
+          if(isControl)this.options.onControlProcessed?.(claim.envelope);
+        }
         else if(outcome==='rejected')inbox.settle(claim,'quarantined',0,'runtime_rejected');
         else inbox.settle(claim,claim.attempts>=maximum?'suspended':outcome,this.now()+this.delay(claim.attempts),claim.attempts>=maximum?'attempt_limit':outcome);
       }
@@ -91,14 +112,12 @@ export class InternalTaskConsumer {
       const next=inbox.nextDueAt();
       const dueDelay=next!==undefined?Math.max(0,next-this.now()):undefined;
       if(this.syncReadyEpochs){
-        // A soft sweep failure must still schedule a bounded retry even when no
-        // row is currently due (all paused/suspended): otherwise the consumer
-        // idles forever and the epoch that would revive them is never retried.
+        // Preserve the retry even when every row is suspended; a failed ready
+        // sweep must not leave the consumer permanently idle after restart.
         const sweepDelay=this.delay(Math.max(1,this.sweepFailures));
-        this.schedule(dueDelay===undefined?sweepDelay:Math.min(dueDelay,sweepDelay));
-      }else if(dueDelay!==undefined){
-        this.schedule(dueDelay);
-      }
-    }catch(error){this.syncReadyEpochs=true;this.failures++;this.recoveryAt=this.now()+this.delay(this.failures);this.options.onError?.(error);this.schedule(this.delay(this.failures));}
+        nextDelay=dueDelay===undefined?sweepDelay:Math.min(dueDelay,sweepDelay);
+      }else if(dueDelay!==undefined)nextDelay=dueDelay;
+    }catch(error){this.syncReadyEpochs=true;this.failures++;this.recoveryAt=this.now()+this.delay(this.failures);this.options.onError?.(error);nextDelay=this.delay(this.failures);}
+    finally{this.running=false;if(this.rerun){this.rerun=false;this.schedule(0);}else if(nextDelay!==undefined)this.schedule(nextDelay);}
   }
 }

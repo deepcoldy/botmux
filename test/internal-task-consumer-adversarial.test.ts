@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -258,4 +258,67 @@ describe('independent consumer crash and cancellation attacks', () => {
     expect(conflictRow).toHaveLength(1);
     expect(conflictRow[0]?.status).toBe('quarantined');
   });
+});
+
+describe('original protocol event ownership survives hostile rewrites',()=>{
+ it.each(['existing-execution','parent','progress-to-result','root','context-wrapper'] as const)('attributes %s conflicts to the original operation after compaction and restart',async attack=>{
+  const {dir,inbox,runtime}=fixture();route(runtime);
+  runtime.transition({kind:'plan',parentTaskId:'other-parent',eventId:'other-plan',planRevision:1,tasks:[{taskId:'other',operationId:'other-op',dependencies:[],inputDigest:'i',contractDigest:'c',producerId:'worker'}]});
+  runtime.bindExecutionRoute('other-parent','other',1,1,{producerId:'worker',chatId:'group',rootId:'other-root'});
+  // A second valid execution exists in the original parent too.
+  runtime.transition({kind:'plan',parentTaskId:'parent',eventId:'plan-2',planRevision:2,tasks:[
+   {taskId:'task',operationId:'business-write',dependencies:[],inputDigest:'input',contractDigest:'contract',producerId:'worker'},
+   {taskId:'other',operationId:'independent-op',dependencies:[],inputDigest:'i',contractDigest:'c',producerId:'worker'}]});
+  runtime.bindExecutionRoute('parent','other',2,1,{producerId:'worker',chatId:'group',rootId:'other-root'});
+  const original=report('same-event');if(attack==='progress-to-result'){original.kind='PROGRESS';original.payload={message:'working'};}
+  inbox.accept(original,'a'.repeat(64));const first=run({getResources:()=>({inbox,runtime})});await vi.advanceTimersByTimeAsync(1);first.stop();
+  expect(inbox.receipt(original)?.status).toBe('processed');
+  const altered=report('same-event','confirmed');
+  if(attack==='existing-execution'){altered.taskId='other';altered.planRevision=2;altered.executionRootId='other-root';}
+  if(attack==='parent'){altered.parentTaskId='other-parent';altered.taskId='other';altered.executionRootId='other-root';}
+  if(attack==='root')altered.executionRootId='unrelated-root';
+  if(attack==='context-wrapper')altered.payload={contextArtifact:{messageId:'untrusted'}};
+  inbox.accept(altered,'b'.repeat(64));
+  const restored=new InternalTaskRuntimeStore(dir,'main'),reopened=new InternalTaskInboxStore(dir,'main');
+  const hydrate=vi.fn(async(e:InternalTaskEnvelope)=>{throw new Error('must not download a conflicting route');});
+  const second=run({getResources:()=>({inbox:reopened,runtime:restored}),hydrateReport:hydrate});await vi.advanceTimersByTimeAsync(1);second.stop();
+  expect(restored.snapshot('parent')?.reconciledOperations).toContain('business-write');
+  expect(restored.snapshot('parent')?.reconciledOperations).not.toContain('independent-op');
+  expect(restored.snapshot('other-parent')?.reconciledOperations).toEqual([]);
+  expect(restored.executionFacts('parent').find(e=>e.taskId==='other')?.facts).toEqual([]);
+  expect(restored.executionFacts('parent').find(e=>e.taskId==='task')?.facts).toHaveLength(attack==='progress-to-result'?1:2);
+  expect(reopened.conflicts(original)[0]).toMatchObject({status:'quarantined',reason:'conflict_reconciled'});expect(hydrate).not.toHaveBeenCalled();
+ });
+});
+it('reconciles a cross-parent conflict commit with lost inbox receipt without a second mutation',async()=>{
+ const {dir,inbox,runtime}=fixture();route(runtime);
+ const original=report('cross-parent-lost');inbox.accept(original,'a'.repeat(64));
+ const first=run({getResources:()=>({inbox,runtime})});await vi.advanceTimersByTimeAsync(1);first.stop();
+ const altered={...report('cross-parent-lost','confirmed'),parentTaskId:'fabricated-parent',executionRootId:'fabricated-root'};
+ inbox.accept(altered,'b'.repeat(64));
+ vi.spyOn(inbox,'settle').mockImplementationOnce(()=>{throw new Error('receipt lost after original operation committed');});
+ const second=run({getResources:()=>({inbox,runtime}),maxAttempts:1});await vi.advanceTimersByTimeAsync(1);second.stop();
+ expect(runtime.executionFacts('parent')[0].facts).toHaveLength(2);
+ const restored=new InternalTaskRuntimeStore(dir,'main'),reopened=new InternalTaskInboxStore(dir,'main'),mutate=vi.spyOn(restored,'acceptReport');
+ const third=run({getResources:()=>({inbox:reopened,runtime:restored}),maxAttempts:1});await vi.advanceTimersByTimeAsync(120_000);third.stop();
+ expect(mutate).not.toHaveBeenCalled();expect(reopened.conflicts(original)[0]).toMatchObject({status:'quarantined',reason:'conflict_reconciled'});
+ expect(restored.snapshot('fabricated-parent')).toBeUndefined();expect(restored.executionFacts('parent')[0].facts).toHaveLength(2);
+});
+
+it('legacy compact PROGRESS without an execution link freezes its trusted parent rather than silently suspending',async()=>{
+ const {dir,inbox,runtime}=fixture();route(runtime);
+ const original={...report('legacy-progress'),kind:'PROGRESS' as const,payload:{message:'working'}};
+ inbox.accept(original,'a'.repeat(64));const first=run({getResources:()=>({inbox,runtime})});await vi.advanceTimersByTimeAsync(1);first.stop();
+ const path=join(dir,'internal-task-runtime-v1',createHash('sha256').update('main').digest('hex'),`${createHash('sha256').update('parent').digest('hex')}.json`);
+ const old=JSON.parse(readFileSync(path,'utf8'));delete old.eventExecutions;writeFileSync(path,JSON.stringify(old));
+ const oldInbox=openDatabaseSyncOrThrow(join(dir,'internal-task-inbox-v1',`${createHash('sha256').update('main').digest('hex')}.sqlite`));
+ try{oldInbox.prepare('DELETE FROM internal_event_identity WHERE event_key=?').run(internalTaskEventKey(original));}finally{oldInbox.close();}
+ expect(old.inbound[internalTaskEventKey(original)]).toBe('a'.repeat(64));expect(old.executions[JSON.stringify(['task',1,1])].facts).toEqual([]);
+ const altered={...report('legacy-progress','confirmed'),parentTaskId:'attacker-parent',taskId:'guessed-task'};inbox.accept(altered,'b'.repeat(64));
+ const restored=new InternalTaskRuntimeStore(dir,'main'),reopened=new InternalTaskInboxStore(dir,'main');
+ const second=run({getResources:()=>({inbox:reopened,runtime:restored})});await vi.advanceTimersByTimeAsync(1);second.stop();
+ expect(restored.snapshot('parent')?.reconciledOperations).toContain('business-write');expect(restored.snapshot('parent')?.tasks.task.result?.sideEffect).toBe('unknown');
+ expect(restored.pendingActions('parent').some(a=>a.kind==='offer')).toBe(false);expect(reopened.conflicts(original)[0].reason).toBe('conflict_reconciled');
+ const after=JSON.parse(readFileSync(path,'utf8'));expect(Object.values(after.unattributedConflicts)).toEqual([expect.objectContaining({reason:'legacy_event_execution_unproven_parent_frozen'})]);
+ expect(restored.hasProcessedReport(altered,'b'.repeat(64),{originalEventKey:internalTaskEventKey(original),originalParentTaskId:'parent'})).toBe(true);
 });

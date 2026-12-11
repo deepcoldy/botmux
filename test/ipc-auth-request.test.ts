@@ -2060,3 +2060,24 @@ esac
     expect(meegoAuth.requestMeegoLogin).not.toHaveBeenCalled();
   });
 });
+
+describe('internal parent original authorization projection',()=>{
+ it('preserves native=false config but requests as verified original human, never the bot owner',async()=>{
+  const {setInternalTaskAuthorityResolver}=await import('../src/core/dashboard-ipc-server.js');
+  promoteBotOwnerAuth({enabled:false,tools:[]});
+  const originalConfig=botRegistry.getBot('cli_test').config;
+  setInternalTaskAuthorityResolver('cli_test',executor=>({schema:'botmux.internal-task-authority.v1',status:'verified',mode:'original_local',authorityId:'38e81c83-ae73-43fe-b81d-e2f5e6d849eb',executor,taskId:'task',parentTaskId:'parent',attempt:1,planRevision:1,
+   origin:{appId:'cli_test',userOpenId:'ou_original',sessionId:'origin',turnId:'original-turn',chatId:'original-chat'},purpose:'execute',liveness:'active',expiresAt:Date.now()+60000}));
+  try{
+   const response=await post();expect(response.status).toBe(200);const body=await response.json();expect(body.ok).toBe(true);
+   expect(tokens.requestUserAuthorization).toHaveBeenCalled();
+   expect(JSON.stringify(vi.mocked(tokens.requestUserAuthorization).mock.calls)).toContain('ou_original');
+   expect(JSON.stringify(vi.mocked(tokens.requestUserAuthorization).mock.calls)).not.toContain('ou_boundowner');
+   expect(originalConfig.triggerUserAuth?.enabled).toBe(false);
+  }finally{setInternalTaskAuthorityResolver('cli_test',undefined);}
+ });
+ it('an internal proof missing on auth route refuses before owner/native fallback',async()=>{
+  promoteBotOwnerAuth({enabled:false,tools:[]});session.initConfig={internalTaskExecution:true};
+  const response=await post();expect(response.status).toBe(403);expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+ });
+});

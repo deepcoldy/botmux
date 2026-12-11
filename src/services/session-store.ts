@@ -2674,6 +2674,72 @@ export function createSession(
   return session;
 }
 
+/** Internal execution birth never inherits a conversational owner or chat merge.
+ * Only the host control ledger supplies this binding, not a model RPC body. */
+export interface InternalTaskSessionBinding {
+  sourceAppId: string; parentTaskId: string; taskId: string; planRevision: number; attempt: number; eventId: string;
+}
+export interface InternalTaskSessionMarker extends InternalTaskSessionBinding {
+  phase: 'reserved' | 'dispatching' | 'submitted'; dispatchToken?: string;
+  authorityMode?: 'independent' | 'original-user'; authorityBindingId?: string;
+}
+export type InternalTaskSession = Session & { internalTask: InternalTaskSessionMarker };
+export function hasInternalTaskSessionBinding(session: Session): boolean {
+  return Object.hasOwn(session, 'internalTask');
+}
+export function createInternalTaskSession(input: {
+  sessionId: string; larkAppId: string; chatId: string; rootMessageId: string; title: string;
+  workingDir: string; binding: InternalTaskSessionBinding;
+}): InternalTaskSession {
+  if (currentAppId !== input.larkAppId || !/^[a-f0-9-]{36}$/.test(input.sessionId)
+    || !input.chatId || !input.rootMessageId || !input.workingDir || !input.binding.sourceAppId
+    || !input.binding.parentTaskId || !input.binding.taskId || !input.binding.eventId
+    || !Number.isSafeInteger(input.binding.planRevision) || input.binding.planRevision < 1
+    || !Number.isSafeInteger(input.binding.attempt) || input.binding.attempt < 1) throw new Error('invalid_internal_session_birth');
+  loadForWrite();
+  const session = runOwnedWriteTransaction(ownStore!, false, () => {
+    const existing = ownStore!.selectRow.get(input.sessionId) as { row: string } | undefined;
+    if (existing) {
+      const stored = JSON.parse(existing.row) as InternalTaskSession;
+      if (stored.larkAppId !== input.larkAppId || stored.chatId !== input.chatId || stored.rootMessageId !== input.rootMessageId
+        || stored.workingDir !== input.workingDir || !stored.internalTask
+        || Object.entries(input.binding).some(([key, value]) => stored.internalTask[key as keyof InternalTaskSessionBinding] !== value)) throw new Error('internal_session_identity_conflict');
+      return stored;
+    }
+    const created = buildNewSession(input.chatId, input.rootMessageId, input.title, 'group', 'thread', {
+      source: 'other', freezeCreator: true,
+      creatorFacts: { receiverBot: input.larkAppId, kind: 'connector/service', stableId: `internal:${input.binding.sourceAppId}`,
+        source: 'service', evidenceId: input.binding.eventId },
+    }) as InternalTaskSession;
+    created.sessionId = input.sessionId; created.larkAppId = input.larkAppId;
+    created.workingDir = input.workingDir; created.promptInjection = 'none';
+    created.internalTask = { ...input.binding, phase: 'reserved' };
+    persistRow(created); return created;
+  });
+  sessions.set(session.sessionId, session); return session;
+}
+/** The launch boundary is irreversible without native receipt reconciliation. */
+export function claimInternalTaskSessionStart(sessionId: string, dispatchToken: string,
+  authority: { mode: 'independent' | 'original-user'; bindingId?: string }): boolean {
+  if (typeof dispatchToken !== 'string' || !dispatchToken || !authority || !['independent', 'original-user'].includes(authority.mode)
+    || (authority.mode === 'original-user' && (typeof authority.bindingId !== 'string' || !authority.bindingId))) throw new Error('internal_session_authority_missing');
+  return mutateOwnedSessionsAtomically([sessionId], rows => {
+    const session = rows.get(sessionId) as InternalTaskSession;
+    if (!session.internalTask || session.status !== 'active' || session.internalTask.phase !== 'reserved') return false;
+    session.internalTask.phase = 'dispatching'; session.internalTask.dispatchToken = dispatchToken;
+    session.internalTask.authorityMode = authority.mode;
+    if (authority.bindingId) session.internalTask.authorityBindingId = authority.bindingId;
+    return true;
+  }).result;
+}
+export function markInternalTaskSessionSubmitted(sessionId: string, dispatchToken: string): void {
+  mutateOwnedSessionsAtomically([sessionId], rows => {
+    const session = rows.get(sessionId) as InternalTaskSession;
+    if (!session.internalTask || session.internalTask.phase !== 'dispatching' || session.internalTask.dispatchToken !== dispatchToken) throw new Error('internal_session_dispatch_claim_lost');
+    session.internalTask.phase = 'submitted';
+  });
+}
+
 /**
  * Create one session and mutate a fixed set of existing owned sessions in the
  * same transaction. The new row is invisible to the cache until COMMIT.

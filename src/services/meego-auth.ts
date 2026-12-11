@@ -237,6 +237,14 @@ async function loginStatus(ctx: Ctx): Promise<'authorized' | 'missing' | 'unavai
   return authenticated ? 'authorized' : 'missing';
 }
 
+/** Existing provider status, read-only: no challenge creation or login polling.
+ * Tenant is explicit so another tenant's saved login cannot resume this tool. */
+export async function describeMeegoAuth(openId: string, tenant?: MeegoTenant): Promise<'authorized' | 'missing' | 'unavailable'> {
+  if (tenant !== undefined && !MEEGO_TENANTS.includes(tenant)) return 'unavailable';
+  try { return await loginStatus({ home: meegoHomeFor(openId), ...(tenant ? { tenant } : {}) }); }
+  catch { return 'unavailable'; }
+}
+
 /** One poll of a saved challenge; never waits for the person. */
 async function completeOnce(ctx: Ctx, token: string): Promise<'success' | 'pending' | 'gone' | 'error'> {
   // A deadline shorter than the poll interval: one poll, then MEEGO_LOGIN_TIMEOUT.

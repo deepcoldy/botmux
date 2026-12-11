@@ -1,3 +1,4 @@
+import { INTERNAL_TASK_AUTHORITY_SCHEMA, type InternalTaskAuthorityContext } from '../src/services/internal-task-authority.js';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,6 +28,23 @@ const read=parseBytedcliOperation(['codebase','repo','list']);
 const write=parseBytedcliOperation(['codebase','mr','create','--repo','ns/repo','--head','feature','--base','master','--title','demo']);
 const resolve=(f:ReturnType<typeof setup>,op=read)=>resolveBytedcliAuthority(f.deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},op);
 describe('frozen peer business authority',()=>{
+  it('internal broker uses source-app original actor for both reads/writes, not group speaker or machine',async()=>{
+    const f=setup();f.change('acl');
+    let authority:InternalTaskAuthorityContext={schema:INTERNAL_TASK_AUTHORITY_SCHEMA,status:'verified',mode:'original_local',authorityId:'47b428da-a62e-477e-b9ac-81da2ba16f29',taskId:'task',parentTaskId:'parent',attempt:1,planRevision:1,
+      executor:{appId:f.ds.larkAppId,sessionId:'s-authority',turnId:'arrival-B',workerGeneration:7},
+      origin:{appId:'source-app',userOpenId:'ou_original',userUnionId:'on_original',sessionId:'source-session',turnId:'om_original',chatId:'oc_original'},purpose:'execute',liveness:'active',expiresAt:Date.now()+60_000};
+    const requested:Array<[string,string]>=[];
+    const deps={...f.deps,internalAuthority:()=>authority,internalSourcePolicy:()=>({enabled:false,tools:[],credentialSource:'local' as const}),
+      identity:async(app:string,id:string)=>{requested.push([app,id]);return{openId:id,type:'user' as const,email:'original@example.test'};}};
+    for(const op of [read,write]) {
+      const result=await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},op);
+      expect(result).toMatchObject({ok:true,authority:{executionIdentity:'actor',actor:{credentialOpenId:'ou_original',verifiedEmail:'original@example.test'}}});
+      if(result.ok){expect(result.authority.personalAuthOpenId).toBeUndefined();expect(await result.authority.recheck()).toBeUndefined();}
+    }
+    expect(requested).toEqual([['source-app','ou_original'],['source-app','ou_original']]);
+    authority={schema:INTERNAL_TASK_AUTHORITY_SCHEMA,status:'blocked',reason:'inactive'};
+    expect(await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},write)).toMatchObject({ok:false,errorCode:'execution_unverified'});
+  });
   it('rejects a person-wide machine revocation even when its open_id epoch is unchanged', async () => {
     const f = setup();
     f.ds.managedTurnOrigin.trustedCaller = { senderType: 'bot' };

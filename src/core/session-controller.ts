@@ -1,3 +1,4 @@
+import { InternalParentWaitStore } from './internal-parent-wait.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -498,7 +499,7 @@ export class SessionController {
     if (message.type === 'restart_result' && context.scope.operationId !== message.attemptId) return { kind: 'reject', reason: 'restart_operation_mismatch' };
     // Turn authority must refer to an existing admission. Origin publication
     // and revocation cannot create an attempt through the legacy inference path.
-    if (['turn_input_received', 'turn_input_committed', 'turn_input_rejected', 'turn_interrupt_result', 'managed_turn_origin', 'managed_turn_origin_revoked'].includes(message.type)
+    if (['turn_input_received', 'turn_input_committed', 'turn_input_rejected', 'turn_interrupt_result', 'internal_parent_park_result', 'managed_turn_origin', 'managed_turn_origin_revoked'].includes(message.type)
       && message.turnId && !context.scope.execution) return { kind: 'reject', reason: 'execution_scope_missing' };
     if (message.type === 'screen_update' && context.scope.execution) {
       const stored = this.store.execution(this.ref, context.scope.execution.executionId);
@@ -606,6 +607,17 @@ export class SessionController {
     if (['turn_terminal', 'final_output', 'turn_execution_started', 'native_input_consumed'].includes(message.type) && !context.scope.execution) return { kind: 'reject', reason: 'execution_scope_missing' };
     const admission = this.gateway.admit(message.type, context, channel, recoveredOrigin, isStructuredNoticeProtocolMessage(message));
     if (admission.kind === 'reject' || admission.kind === 'defer') return admission;
+    if (message.type === 'internal_parent_park_result') {
+      if (typeof message.turnId !== 'string' || !['confirmed', 'refused', 'unknown'].includes(String(message.outcome))) return { kind: 'reject', reason: 'invalid_internal_park_result' };
+      const key = { larkAppId: this.ref.appId, sessionId: this.ref.sessionId, turnId: message.turnId, dispatchAttempt: message.dispatchAttempt };
+      const waitStore = new InternalParentWaitStore(config.session.dataDir), wait = waitStore.read(key);
+      if (!wait || wait.stopRequestId !== message.requestId || wait.execution.workerGeneration !== channel.generation
+        || (context.bindingId && context.bindingId !== wait.execution.runtimeBindingId)) return { kind: 'reject', reason: 'internal_park_authority_mismatch' };
+      // This dedicated receipt follows an exact native terminal; ordinary
+      // execution cancellation remains truthful while IM delivery stays owned.
+      if (message.outcome === 'confirmed') { waitStore.recordNativeTerminal(key, wait.execution); waitStore.confirmTerminal(key, wait.execution); }
+      return admission;
+    }
     const runtime = context.scope.runtime; const execution = context.scope.execution;
     if (execution && runtime && !recoveredOrigin && !uncertainTerminal && ['turn_execution_started', 'native_input_consumed', 'turn_terminal', 'final_output'].includes(message.type)) {
       try { this.store.bindQueuedExecution(this.ref, execution, runtime); }

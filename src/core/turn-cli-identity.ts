@@ -123,6 +123,8 @@ export function publishDelegationRefusal(args: {
 }
 
 export interface PublishTurnIdentityArgs {
+  /** Host-selected necessary tools; omitted preserves ordinary publication. */
+  tools?: readonly TriggerUserAuthTool[];
   currentPolicy?: () => TriggerUserAuthConfig | undefined;
   botConfig: BotConfig;
   sessionDataDir: string;
@@ -254,7 +256,7 @@ async function publishTurnCliIdentityNow(
   // outcomes keep the TRIGGER_USER_AUTH_TOOLS order, each tool still fails
   // closed on its own, and this settles only after every tool has settled, so
   // a turn is never released with one identity still being written.
-  const settled = await Promise.allSettled(TRIGGER_USER_AUTH_TOOLS.map(tool => publishToolIdentity(tool, args, privateChat)));
+  const settled = await Promise.allSettled((args.tools ?? TRIGGER_USER_AUTH_TOOLS).map(tool => publishToolIdentity(tool, args, privateChat)));
   // Only an initially eligible personal publication is revoked here. A turn
   // that started with owner credentials disabled keeps its ordinary denial.
   if (personalIdentityAllowedAtStart && args.validateBeforeWrite && !publicationValid(args.validateBeforeWrite)) {

@@ -52,6 +52,8 @@ export interface CredentialGrantRequest {
 }
 
 export interface CredentialGrant {
+  /** Optional actual scopes of the returned Lark token, never requested scopes. */
+  grantedScopes?: string[];
   tool: TriggerUserAuthTool;
   unionId: string;
   /** Env entries the identity wrapper publishes for this turn. Keys are
@@ -412,12 +414,18 @@ async function requestCredentialGrantInner(
   const expiresAt = Math.min(rawExpiresAt, now + MAX_GRANT_TTL_MS);
   const variables = pickVariables(req.tool, rec.variables);
   if (typeof variables === 'string') return { ok: false, reason: 'invalid_response', error: variables };
+  let grantedScopes:string[]|undefined;
+  if(req.tool==='lark-cli'&&rec.grantedScopes!==undefined){
+    if(!Array.isArray(rec.grantedScopes)||rec.grantedScopes.length>1024||rec.grantedScopes.some(s=>typeof s!=='string'||!/^[A-Za-z0-9_.:-]{1,256}$/.test(s)))return{ok:false,reason:'invalid_response',error:'invalid grantedScopes'};
+    grantedScopes=[...new Set(rec.grantedScopes as string[])].sort();
+  }
   const cloudJwtRegions = req.tool === 'bytedcli' ? pickRegions(rec[CLOUD_JWT_REGIONS_FIELD]) : undefined;
   const cloudJwtRegionStates = req.tool === 'bytedcli' ? pickRegionStates(rec.cloudJwtRegionStates) : undefined;
   return {
     ok: true,
     value: {
       tool: req.tool, unionId: req.unionId, variables, expiresAt,
+      ...(grantedScopes!==undefined?{grantedScopes}:{}),
       ...(cloudJwtRegions ? { cloudJwtRegions } : {}),
       ...(cloudJwtRegionStates ? { cloudJwtRegionStates } : {}),
     },

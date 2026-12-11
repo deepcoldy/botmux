@@ -122,6 +122,7 @@ interface SetupOptions {
   dshRuntime?: 'official' | 'tui';
   backendType?: 'tmux' | 'remote-runner';
   scratch?: boolean;
+  onTurnTerminal?: (...args: any[]) => Promise<void>;
 }
 
 function setup(opts: SetupOptions = {}) {
@@ -166,14 +167,16 @@ function setup(opts: SetupOptions = {}) {
     activeDispatchAttempt: 1,
     ...(opts.adopted ? { adoptedFrom: { source: 'tmux', paneId: '%1' } } : {}),
   } as unknown as DaemonSession;
+  const sessionReply = vi.fn(async () => 'om_reply');
   initWorkerPool({
-    sessionReply: vi.fn(async () => 'om_reply'),
+    sessionReply,
+    onTurnTerminal: opts.onTurnTerminal,
     getSessionWorkingDir: () => '/repo',
     getActiveCount: () => 1,
     closeSession: vi.fn(),
   } as any);
   __testOnly_setupWorkerHandlers(ds, worker as any);
-  return { ds, worker };
+  return { ds, worker, sessionReply };
 }
 
 function terminal(worker: EventEmitter, extra: Record<string, unknown> = {}): void {
@@ -802,4 +805,47 @@ describe('CoT message of a turn that ended with background tasks running', () =>
     killWorker(s2.ds);
     expect(s2.ds.activeInteractiveTurn).toBeUndefined();
   });
+});
+
+
+describe('host-owned internal parent park terminal', () => {
+  it('real worker handler releases exact authority but keeps delivery pending without a failure reply', async () => {
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { config } = await import('../src/config.js');
+    const { InternalParentWaitStore } = await import('../src/core/internal-parent-wait.js');
+    const dataDir = mkdtempSync(join(tmpdir(), 'internal-park-terminal-'));
+    const priorDataDir = config.session.dataDir; config.session.dataDir = dataDir;
+    try {
+      const onTurnTerminal = vi.fn(async () => {});
+      const { ds, worker, sessionReply } = setup({ cliId: 'claude-code', onTurnTerminal });
+      noteTurnDispatchAttempt(ds, 'om_turn', 1);
+      ds.managedTurnOrigin = { turnId: 'om_turn', dispatchAttempt: 1, capability: 'park-exact-capability' };
+      const store = new InternalParentWaitStore(dataDir);
+      const turn = { larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_turn', dispatchAttempt: 1 };
+      store.prepare({ parentTaskId: 'parent', planRevision: 1, turn,
+        origin: { chatId: 'oc_chat', sourceMessageId: 'om_turn', requesterOpenId: 'user', authContextRef: 'host-reference' },
+        execution: { workerGeneration: ds.workerGeneration!, nativeSessionId: 'native', nativeTurnId: 'exact', runtimeBindingId: 'binding' } });
+      await Promise.all(worker.listeners('message').map(listener => listener.call(worker, {
+        type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: 'om_turn', dispatchAttempt: 1, status: 'cancelled',
+      })));
+      expect(store.ownsDelivery(turn)).toBe(true);
+      expect(onTurnTerminal).toHaveBeenCalledWith(ds, expect.objectContaining({ status: 'cancelled' }), expect.objectContaining({ deliveryStatus: 'pending' }));
+      expect(ds.managedTurnOrigin).toBeUndefined();
+      expect(sessionReply).not.toHaveBeenCalled();
+    } finally { config.session.dataDir = priorDataDir; rmSync(dataDir, { recursive: true, force: true }); }
+  });
+});
+
+it('an internal child terminal does not publish user failure/empty-reply recovery', async()=>{
+ const onTurnTerminal=vi.fn(async()=>{});
+ const {ds,worker,sessionReply}=setup({cliId:'claude-code',onTurnTerminal});
+ Object.assign(ds.session,{internalTask:{eventId:'om_turn'}});
+ noteTurnDispatchAttempt(ds,'om_turn',1);
+ await Promise.all(worker.listeners('message').map(listener=>listener.call(worker,{
+  type:'turn_terminal',sessionId:ds.session.sessionId,turnId:'om_turn',dispatchAttempt:1,status:'failed',errorCode:'authorization_required',
+ })));
+ expect(sessionReply).not.toHaveBeenCalled();
+ expect(onTurnTerminal).toHaveBeenCalledWith(ds,expect.objectContaining({status:'failed'}),expect.objectContaining({deliveryStatus:'pending'}));
 });

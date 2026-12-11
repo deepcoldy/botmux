@@ -66,6 +66,7 @@ export async function startSessionMcpGatewayHost(opts: {
   sessionId: string;
   dataDir: string;
   trustedTurnIdentity?: GatewayTrustedTurnIdentityProvider;
+  refreshTrustedTurnIdentity?: () => Promise<GatewayTrustedTurnIdentity | undefined>;
   trustedResultDelivery?: GatewayTrustedResultDeliveryHandler;
   trustedResultStatus?: GatewayTrustedResultStatusHandler;
   protectedCallLifetime?: ProtectedMcpCallLifetimeHandler;
@@ -116,6 +117,7 @@ export async function startSessionMcpGatewayHost(opts: {
         BOTMUX_SESSION_ID: opts.sessionId,
       }, {
         trustedTurnIdentity: opts.trustedTurnIdentity,
+        refreshTrustedTurnIdentity: opts.refreshTrustedTurnIdentity,
         trustedResultDelivery: opts.trustedResultDelivery,
         trustedResultStatus: opts.trustedResultStatus,
         protectedCallLifetime: opts.protectedCallLifetime,

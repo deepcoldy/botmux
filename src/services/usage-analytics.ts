@@ -238,9 +238,15 @@ function resolveCandidateDirs(options: { ledgerDir?: string; ledgerDirs?: readon
   return dirs;
 }
 
+/** Validated, time-filtered, deduplicated ledger settlement sample. Not an
+ * upstream model request: one delta may aggregate several calls. */
+export interface UsageLedgerSample {
+ recordId:string;ts:number;sessionId:string;bot:string;model:string;
+ inputTokens:number;outputTokens:number;cacheReadTokens:number;cacheCreateTokens:number;costCny:number|null;
+}
 export async function queryUsageLedger(
   queryInput: UsageQuery,
-  options: { ledgerDir?: string; ledgerDirs?: readonly string[]; now?: Date } = {},
+  options: { ledgerDir?: string; ledgerDirs?: readonly string[]; now?: Date; onSample?:(sample:UsageLedgerSample)=>void } = {},
 ): Promise<UsageReport> {
   const query = validateUsageQuery(queryInput);
   const from = instant(query.from), to = instant(query.to);
@@ -347,6 +353,8 @@ export async function queryUsageLedger(
           : attributed;
         if (matchedParts.length === 0) continue;
         const selected = matchedParts.length === attributed.length ? delta : combineParts(delta, matchedParts);
+        options.onSample?.({recordId:selected.recordId,ts:selected.ts,sessionId:selected.sessionId,bot:selected.bot,model:selected.model,
+          inputTokens:selected.inputTokens,outputTokens:selected.outputTokens,cacheReadTokens:selected.cacheReadTokens,cacheCreateTokens:selected.cacheCreateTokens,costCny:selected.costCny});
         add(report.summary, selected);
         metrics.add(selected);
         add(group(trend, dateBucket(formatter, delta.ts)), selected);

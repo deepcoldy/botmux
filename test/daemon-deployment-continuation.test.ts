@@ -48,6 +48,17 @@ const receive = callback({ recordDeploymentContinuation, failedTurnCaller, deplo
   logger: { warn: vi.fn(), error: (message: string) => { throw new Error(message); } },
   trustedSessionController: () => undefined, ensureAutomaticTaskContinuationLease: () => {},
   confirmNativeGroupContextInput: () => {}, workflowMainWake: { onInputAccepted: () => {} },
+  // The extracted receipt callback now also touches the internal-parent wait
+  // store; this suite keeps continuation/SQLite routing real but stubs the
+  // unrelated parent-wait and native-receipt notification seams.
+  config,
+  getBot: () => ({ config: { cliId: 'claude-code' } }),
+  InternalParentWaitStore: class {
+    listActive(): unknown[] { return []; }
+    recordNativeAcceptance(): void {}
+    recordWakeAcceptance(): void {}
+  },
+  notifyInternalWorkerNativeReceipt: () => {},
 });
 function receipt(turnId: string) {
   receive(ds, { type: 'native_input_consumed', ordinaryInteractive: true, turnId,
