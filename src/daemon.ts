@@ -183,10 +183,10 @@ import { startOwnerGroupFollow } from './services/owner-group-follow-runtime.js'
 import { startMaintenance, stopMaintenance, globalInstallUpdateLockTarget } from './core/maintenance.js';
 import { createBotmuxUpdateNotifier, buildBotmuxUpdateNoticeCard } from './core/botmux-update-notify.js';
 import {
-  selectCodexRuntimeUpdateTargets,
   startCliRuntimeUpdateMonitor,
   stopCliRuntimeUpdateMonitor,
 } from './core/cli-runtime-update.js';
+import { resolveDashboardRuntimeUpdateTargets } from './dashboard/cli-executable-resolver.js';
 import { sendRestartReportIfPending } from './core/restart-report.js';
 import { botmuxVersion } from './utils/install-info.js';
 import { runtimeBuildIdentity } from './utils/runtime-build-id.js';
@@ -7533,14 +7533,9 @@ function refreshCliVersion(botCfg: Pick<BotConfig, 'cliId' | 'cliRuntime' | 'cli
   }
 }
 
-/** Host Codex binaries configured across every bot process. The probe is
- * read-only even for wrapper launchers; its notification names the exact path
- * so the owner remains in control of any update. Codex App shares this binary. */
-function configuredCodexUpdateTargets() {
-  return selectCodexRuntimeUpdateTargets(
-    loadBotConfigs(),
-    (cliPathOverride) => createCliAdapterSync('codex', cliPathOverride).resolvedBin,
-  );
+/** Host installations configured across the fleet. Codex App shares Codex's launcher. */
+function configuredCliUpdateTargets() {
+  return resolveDashboardRuntimeUpdateTargets(loadBotConfigs());
 }
 
 // ─── Helpers (local to daemon) ───────────────────────────────────────────────
@@ -43736,9 +43731,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       primaryLarkAppId: cfg.larkAppId,
       ownerOpenId: () => resolvePrimaryOwnerOpenId(cfg.larkAppId),
       dashboardUrl: () => dashboardUrlForReport().url,
-      targets: configuredCodexUpdateTargets,
+      targets: configuredCliUpdateTargets,
+      cardUpgrade: {
+        isAdmin: openId => isBotAdmin(cfg.larkAppId, openId),
+        isUpdateExpired: error => error instanceof MessageUpdateExpiredError,
+        updateCard: (messageId, card) => updateMessage(cfg.larkAppId, messageId, card).then(() => undefined),
+      },
       builtinCodexUpdateSource: readBuiltinCodexUpdateSource,
-      sendCard: (openId, card) => sendUserMessage(cfg.larkAppId, openId, card, 'interactive').then(() => undefined),
+      sendCard: (openId, card) => sendUserMessage(cfg.larkAppId, openId, card, 'interactive'),
       log: (m) => logger.info(`[cli-update] ${m}`),
     });
     // tmux below TMUX_RECOMMENDED_MIN → owner DM with one-click upgrade and an

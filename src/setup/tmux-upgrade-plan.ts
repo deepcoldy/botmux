@@ -385,6 +385,7 @@ export type UpgradeCommandRunner = (
   argv: string[],
   opts: {
     timeoutMs: number;
+    cwd?: string;
     /** SIGTERM → SIGKILL grace for the detached process group. */
     killGraceMs?: number;
     env: NodeJS.ProcessEnv;
@@ -685,6 +686,7 @@ export const spawnUpgradeCommand: UpgradeCommandRunner = (argv, opts) => new Pro
     child = spawn(argv[0]!, argv.slice(1), {
       stdio: ['ignore', fd, fd],
       env: opts.env,
+      cwd: opts.cwd,
       detached: process.platform !== 'win32',
     });
   } catch (err) {

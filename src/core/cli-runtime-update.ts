@@ -8,9 +8,16 @@
  * the Codex adapter.
  *
  * Every probe is read-only.  Botmux persists status and may notify the owner,
- * but never executes an update command.
+ * and never initiates installation. A separate owner card action can opt in.
  */
 import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { redactChildEnv } from '../utils/child-env.js';
+import { isRemoteBackendId } from './remote-cli-ids.js';
+import { withExclusiveFileLockAsync } from '../utils/file-flock.js';
+import { withFileLock } from '../utils/file-lock.js';
+import { globalInstallUpdateLockTargetIn } from './global-install-lock.js';
+import { installCliRuntime, npmGlobalPrefix, readCliInstallVersion, type CliRuntimeInstallPlan } from './cli-runtime-install.js';
 import {
   existsSync,
   mkdirSync,
@@ -18,10 +25,15 @@ import {
   realpathSync,
   renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, dirname, join, parse, resolve } from 'node:path';
-import { isNewerVersion, parseVersion } from './update-check.js';
+import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
+import { isCanonicalStableVersion, parseVersion } from './update-check.js';
+import {
+  cliUpdateIsNewer, fetchNativeCliLatest, updateCliId, validCliUpdateVersion,
+  vendorSelfUpdateCommand, VENDOR_CLI_NAMES, type CliUpdateId,
+} from './cli-runtime-vendors.js';
 import { localeForBot, t, type Locale } from '../i18n/index.js';
 import {
   isValidNpmPackageName,
@@ -33,10 +45,10 @@ export const CLI_RUNTIME_UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1_000;
 export const CLI_RUNTIME_UPDATE_TICK_MS = 60 * 60 * 1_000;
 export const CLI_RUNTIME_UPDATE_INITIAL_DELAY_MS = 20_000;
 
-export type CliRuntimeUpdateProvider = 'internal' | 'auto' | 'self' | 'npm';
+export type CliRuntimeUpdateProvider = 'internal' | 'auto' | 'self' | 'npm' | 'vendor';
 
 export interface CliRuntimeUpdateTarget {
-  cliId: 'codex';
+  cliId: CliUpdateId;
   runtimeId: string;
   displayName: string;
   binPath: string;
@@ -45,17 +57,19 @@ export interface CliRuntimeUpdateTarget {
   packageName?: string;
   /** Package root discovered for an auto target; never user-controlled. */
   packageRoot?: string;
+  wrapped?: true;
 }
 
 export interface ConfiguredCliRuntime {
   cliId: string;
   cliPathOverride?: string;
   wrapperCli?: string;
+  backendType?: string;
   cliRuntime?: CliRuntimeConfig;
 }
 
 export interface CliRuntimeUpdateEntry {
-  cliId: 'codex';
+  cliId: CliUpdateId;
   runtimeId: string;
   displayName: string;
   /** Executable path as discovered at probe time. Display-only: it may be a
@@ -81,6 +95,15 @@ export interface CliRuntimeUpdateEntry {
   installTarget?: string;
   lastCheckedAt: number;
   lastNotifiedVersion?: string;
+  upgradeCard?: CliRuntimeUpgradeCardBinding;
+  lastNotifiedUpgradeKey?: string;
+}
+
+interface CliRuntimeUpgradeCardBinding {
+  nonce: string;
+  messageId: string;
+  appId: string;
+  ownerOpenId: string;
 }
 
 export interface CliRuntimeUpdateStore {
@@ -110,6 +133,8 @@ export interface CodexUpdateProbeDeps {
   runFile?: (bin: string, args: string[], timeoutMs: number) => Promise<string>;
   /** Legacy official-Codex registry injection. */
   fetchLatest?: () => Promise<string | null>;
+  fetchNativeLatest?: typeof fetchNativeCliLatest;
+  resolveVendorCommand?: typeof vendorSelfUpdateCommand;
   fetchNpmLatest?: (packageName: string) => Promise<string | null>;
   resolveNpmPackage?: (binPath: string) => NpmPackageProvenance | null;
 }
@@ -130,13 +155,15 @@ export async function cliRuntimeUpdateEnabled(
 export interface CliRuntimeUpdateAuditDeps {
   builtinCodexUpdateSource?: ReadBuiltinCodexUpdateSource;
   now: () => number;
-  targets: () => CliRuntimeUpdateTarget[];
+  targets: () => CliRuntimeUpdateTarget[] | Promise<CliRuntimeUpdateTarget[]>;
   readStore: () => CliRuntimeUpdateStore;
   writeStore: (store: CliRuntimeUpdateStore) => void;
   probe: (target: CliRuntimeUpdateTarget) => Promise<CliRuntimeUpdateProbeResult>;
+  forceProbes?: ReadonlySet<string>;
   /** Cheap local provenance refresh used before applying the 24h network TTL. */
   resolveAutoPackage?: (binPath: string) => NpmPackageProvenance | null;
-  notify?: (entry: CliRuntimeUpdateEntry) => Promise<void>;
+  upgradeNoticeKey?: (entry: CliRuntimeUpdateEntry, target: CliRuntimeUpdateTarget) => string | undefined;
+  notify?: (entry: CliRuntimeUpdateEntry, target: CliRuntimeUpdateTarget) => Promise<CliRuntimeUpgradeCardBinding | void>;
   log?: (message: string) => void;
 }
 
@@ -146,9 +173,14 @@ export interface CliRuntimeUpdateMonitorWiring {
   primaryLarkAppId: string;
   ownerOpenId: () => string | undefined;
   dashboardUrl?: () => string | undefined;
-  targets: () => CliRuntimeUpdateTarget[];
-  sendCard: (openId: string, cardJson: string) => Promise<void>;
+  targets: () => CliRuntimeUpdateTarget[] | Promise<CliRuntimeUpdateTarget[]>;
+  sendCard: (openId: string, cardJson: string) => Promise<string | void>;
   log?: (message: string) => void;
+  cardUpgrade?: {
+    updateCard: (messageId: string, cardJson: string) => Promise<void>;
+    isAdmin: (openId: string) => boolean;
+    isUpdateExpired?: (error: unknown) => boolean;
+  };
 }
 
 const STORE_FILE = 'cli-runtime-updates.json';
@@ -183,10 +215,21 @@ export function cliRuntimeUpdateStorePathIn(dataDir: string): string {
   return join(dataDir, STORE_FILE);
 }
 
+function validUpgradeBinding(raw: unknown): CliRuntimeUpgradeCardBinding | undefined {
+  if (!raw || typeof raw !== 'object') return;
+  const { nonce, messageId, appId, ownerOpenId } = raw as Record<string, unknown>;
+  if (typeof nonce === 'string' && /^[a-f0-9]{48}$/.test(nonce)
+    && typeof messageId === 'string' && messageId.startsWith('om_')
+    && typeof appId === 'string' && typeof ownerOpenId === 'string') {
+    return { nonce, messageId, appId, ownerOpenId };
+  }
+}
+
 function validEntry(raw: unknown): ValidatedStoreEntry | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const v = raw as Record<string, unknown>;
-  if (v.cliId !== 'codex' || typeof v.binPath !== 'string' || !v.binPath) return null;
+  const cliId = typeof v.cliId === 'string' && updateCliId(v.cliId);
+  if (!cliId || cliId !== v.cliId || typeof v.binPath !== 'string' || !v.binPath) return null;
   if (typeof v.lastCheckedAt !== 'number' || !Number.isFinite(v.lastCheckedAt)) return null;
   // Entries written before stable-identity keying lack installationPath. Derive
   // it once from the persisted binPath: for a still-present install that is its
@@ -195,17 +238,18 @@ function validEntry(raw: unknown): ValidatedStoreEntry | null {
   const installationPath = typeof v.installationPath === 'string' && v.installationPath
     ? v.installationPath
     : canonicalInstallationPath(v.binPath);
-  const current = typeof v.current === 'string' && parseVersion(v.current) ? v.current : null;
-  const runtimeId = typeof v.runtimeId === 'string' && v.runtimeId ? v.runtimeId : 'codex';
-  const displayName = typeof v.displayName === 'string' && v.displayName ? v.displayName : 'Codex';
+  const current = typeof v.current === 'string' && validCliUpdateVersion(cliId, v.current) ? v.current : null;
+  const runtimeId = typeof v.runtimeId === 'string' && v.runtimeId ? v.runtimeId : cliId;
+  const displayName = typeof v.displayName === 'string' && v.displayName ? v.displayName : cliId === 'codex' ? 'Codex' : VENDOR_CLI_NAMES[cliId];
   const provider: CliRuntimeUpdateProvider = v.provider === 'auto'
     || v.provider === 'self'
     || v.provider === 'npm'
     || v.provider === 'internal'
+    || v.provider === 'vendor'
     ? v.provider
     // Missing fields are v1 official entries. Any non-official identity fails
     // safe to auto instead of inheriting the OpenAI registry.
-    : runtimeId === 'codex' ? 'internal' : 'auto';
+    : cliId !== 'codex' ? 'vendor' : runtimeId === 'codex' ? 'internal' : 'auto';
   const packageName = (provider === 'npm' || provider === 'auto')
     && typeof v.packageName === 'string'
     && isValidNpmPackageName(v.packageName)
@@ -215,7 +259,7 @@ function validEntry(raw: unknown): ValidatedStoreEntry | null {
   // fingerprints (or is corrupt). It cannot safely retain a latest version,
   // command, install target, or notification watermark from an unknown stream.
   const autoUnmanaged = provider === 'auto' && !packageName;
-  const latest = !autoUnmanaged && typeof v.latest === 'string' && parseVersion(v.latest)
+  const latest = !autoUnmanaged && typeof v.latest === 'string' && validCliUpdateVersion(cliId, v.latest)
     ? v.latest
     : null;
   // npm bin ownership identifies a release stream, not the package manager
@@ -224,13 +268,14 @@ function validEntry(raw: unknown): ValidatedStoreEntry | null {
   const persistedUpdateCommand = typeof v.updateCommand === 'string' && v.updateCommand.trim()
     ? v.updateCommand.trim()
     : null;
+  const upgradeCard = validUpgradeBinding(v.upgradeCard);
   const updateCommand = provider !== 'auto' && !autoUnmanaged
     ? normalizeUpdateCommand(persistedUpdateCommand)
     : null;
   return {
     needsRewrite: updateCommand !== persistedUpdateCommand,
     entry: {
-      cliId: 'codex',
+      cliId,
       runtimeId,
       displayName,
       binPath: v.binPath,
@@ -249,13 +294,15 @@ function validEntry(raw: unknown): ValidatedStoreEntry | null {
           : provider === 'internal' || provider === 'npm' || (provider === 'auto' && !!packageName),
       current,
       latest,
-      updateAvailable: !!current && !!latest && isNewerVersion(latest, current),
+      updateAvailable: !!current && !!latest && cliUpdateIsNewer(cliId, latest, current),
       updateCommand,
       ...(!autoUnmanaged && typeof v.installTarget === 'string' && v.installTarget
         ? { installTarget: v.installTarget }
         : {}),
       lastCheckedAt: v.lastCheckedAt,
-      ...(!autoUnmanaged && typeof v.lastNotifiedVersion === 'string' && parseVersion(v.lastNotifiedVersion)
+      ...(upgradeCard ? { upgradeCard } : {}),
+      ...(typeof v.lastNotifiedUpgradeKey === 'string' ? { lastNotifiedUpgradeKey: v.lastNotifiedUpgradeKey } : {}),
+      ...(!autoUnmanaged && typeof v.lastNotifiedVersion === 'string' && validCliUpdateVersion(cliId, v.lastNotifiedVersion)
         ? { lastNotifiedVersion: v.lastNotifiedVersion }
         : {}),
     },
@@ -302,7 +349,7 @@ export function listCliRuntimeUpdateEntries(dataDir: string): CliRuntimeUpdateEn
 
 function execFileText(bin: string, args: string[], timeoutMs: number): Promise<string> {
   return new Promise<string>((resolvePromise, reject) => {
-    execFile(bin, args, { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 }, (error, stdout) => {
+    execFile(bin, args, { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024, env: redactChildEnv(process.env) }, (error, stdout) => {
       const output = String(stdout ?? '').trim();
       // `doctor` may exit non-zero for an unrelated optional check while still
       // returning a complete machine-readable report.
@@ -471,7 +518,22 @@ export async function probeCliRuntimeUpdate(
   const fetchNpmLatest = deps.fetchNpmLatest ?? fetchLatestNpmVersion;
   const versionOutput = await runFile(target.binPath, ['--version'], 5_000);
   const current = versionFromText(versionOutput);
-  if (!current) throw new Error(`unrecognised ${target.displayName} version output: ${versionOutput.slice(0, 120)}`);
+  if (!current || !validCliUpdateVersion(target.cliId, current)) throw new Error(`unrecognised ${target.displayName} version output: ${versionOutput.slice(0, 120)}`);
+
+  if (target.provider === 'vendor') {
+    if (target.cliId === 'claude-code') {
+      const provenance = (deps.resolveNpmPackage ?? resolveNpmPackageForExecutable)(target.binPath);
+      const managed = provenance?.packageName === '@anthropic-ai/claude-code';
+      const latest = managed ? await fetchNpmLatest('@anthropic-ai/claude-code') : null;
+      return { current, latest, managed, updateCommand: null };
+    }
+    if (target.cliId === 'antigravity' || target.cliId === 'cursor') {
+      const command = (deps.resolveVendorCommand ?? vendorSelfUpdateCommand)(target.cliId, target.binPath);
+      const latest = command ? await (deps.fetchNativeLatest ?? fetchNativeCliLatest)(target.cliId) : null;
+      return { current, latest, managed: !!command, updateCommand: command ? `${command} update${target.cliId === 'cursor' ? ' --channel cursor' : ''}` : null };
+    }
+    return { current, latest: null, managed: false, updateCommand: null };
+  }
 
   // A doctor result is trustworthy only when it identifies the exact version
   // just read from this executable. Forks can retain an upstream Codex doctor;
@@ -623,6 +685,8 @@ function dedupeCandidates(targets: CliRuntimeUpdateCandidate[]): CliRuntimeUpdat
       || existing.sourceFingerprint !== sourceFingerprint
     ) {
       existing.conflicted = true;
+    } else if (existing.target.wrapped && !target.wrapped) {
+      existing.target = target;
     }
   }
 
@@ -665,7 +729,7 @@ export function filterCliRuntimeUpdateEntriesForTargets(
   ));
   const current = new Map(dedupeTargets(refreshedTargets).map((target) => [targetKey(target), target]));
   const visible: CliRuntimeUpdateEntry[] = [];
-  for (const entry of entries) {
+  for (const { upgradeCard: _upgradeCard, lastNotifiedUpgradeKey: _noticeKey, ...entry } of entries) {
     const target = current.get(entryKey(entry));
     if (!target) continue;
     if (updateSourceFingerprint(entry.provider, entry.packageName)
@@ -719,27 +783,39 @@ function configuredProvider(update: CliRuntimeUpdateConfig | undefined): {
  * configs preserve the official fallback.  A legacy/custom path is `auto` and
  * therefore must prove exact npm provenance; it can never inherit the official
  * release stream. */
-export function selectCodexRuntimeUpdateTargets(
+export function selectCliRuntimeUpdateTargets(
   configs: ConfiguredCliRuntime[],
-  resolveBin: (cliPathOverride?: string) => string,
+  resolveBin: (cliPathOverride: string | undefined, cliId: CliUpdateId) => string,
 ): CliRuntimeUpdateTarget[] {
   const targets: CliRuntimeUpdateCandidate[] = [];
   for (const cfg of configs) {
-    if (cfg.cliId !== 'codex' && cfg.cliId !== 'codex-app') continue;
+    const cliId = updateCliId(cfg.cliId);
+    if (!cliId || (cfg.backendType && isRemoteBackendId(cfg.backendType))) continue;
+    const wrapped = cfg.wrapperCli?.trim() ? { wrapped: true as const } : {};
     try {
+      if (cliId !== 'codex') {
+        // A wrapper may select a different distribution than the host launcher.
+        if (cfg.wrapperCli?.trim()) continue;
+        targets.push({
+          cliId, runtimeId: cliId, displayName: VENDOR_CLI_NAMES[cliId],
+          binPath: resolveBin(cfg.cliPathOverride, cliId), provider: 'vendor',
+        });
+        continue;
+      }
       if (cfg.cliRuntime) {
         const update = configuredProvider(cfg.cliRuntime.update);
         targets.push({
           cliId: 'codex',
           runtimeId: cfg.cliRuntime.id,
           displayName: cfg.cliRuntime.displayName ?? cfg.cliRuntime.id,
-          binPath: resolveBin(cfg.cliRuntime.executable),
+          binPath: resolveBin(cfg.cliRuntime.executable, cliId),
+          ...wrapped,
           provider: update.provider,
           ...(update.packageName ? { packageName: update.packageName } : {}),
         });
         continue;
       }
-      const binPath = resolveBin(cfg.cliPathOverride);
+      const binPath = resolveBin(cfg.cliPathOverride, cliId);
       const custom = !!cfg.cliPathOverride?.trim();
       targets.push({
         cliId: 'codex',
@@ -747,12 +823,24 @@ export function selectCodexRuntimeUpdateTargets(
         displayName: custom ? basename(cfg.cliPathOverride!.trim()) : 'Codex',
         binPath,
         provider: custom ? 'auto' : 'internal',
+        ...wrapped,
       });
     } catch {
       // A stale path for one bot must not prevent checks for other bots.
     }
   }
   return dedupeCandidates(targets);
+}
+
+/** Historical selector for callers that only request Codex distributions. */
+export function selectCodexRuntimeUpdateTargets(
+  configs: ConfiguredCliRuntime[],
+  resolveBin: (cliPathOverride?: string) => string,
+): CliRuntimeUpdateTarget[] {
+  return selectCliRuntimeUpdateTargets(
+    configs.filter(cfg => updateCliId(cfg.cliId) === 'codex'),
+    override => resolveBin(override),
+  );
 }
 
 /** One audit pass. Each runtime+binary has its own TTL and notification
@@ -776,7 +864,7 @@ export async function runCliRuntimeUpdateAudit(deps: CliRuntimeUpdateAuditDeps):
   // the 24h network TTL. This makes a symlink/package switch a new update source
   // immediately instead of inheriting stale latest/command/notification state.
   const refreshedTargets: CliRuntimeUpdateTarget[] = [];
-  for (const target of deps.targets()) {
+  for (const target of await deps.targets()) {
     if (!await cliRuntimeUpdateEnabled(target, deps.builtinCodexUpdateSource)) continue;
     refreshedTargets.push(refreshAutoTargetProvenance(target, resolveAutoPackage));
   }
@@ -894,7 +982,8 @@ export async function runCliRuntimeUpdateAudit(deps: CliRuntimeUpdateAuditDeps):
         ?? updateSourceFingerprint(previous.provider, previous.packageName)
       : undefined;
     const sameSource = previousSourceFingerprint === sourceFingerprint;
-    if (previous && sameSource && now - previous.lastCheckedAt < CLI_RUNTIME_UPDATE_CHECK_INTERVAL_MS) continue;
+    if (previous && sameSource && !deps.forceProbes?.has(key)
+      && now - previous.lastCheckedAt < CLI_RUNTIME_UPDATE_CHECK_INTERVAL_MS) continue;
     // Status and notification watermarks belong to one exact provider/package.
     // A source edit must start clean even when its first probe fails.
     const reusablePrevious = sameSource ? previous : undefined;
@@ -911,7 +1000,7 @@ export async function runCliRuntimeUpdateAudit(deps: CliRuntimeUpdateAuditDeps):
         }
       }
       next = {
-        cliId: 'codex',
+        cliId: target.cliId,
         runtimeId: target.runtimeId,
         displayName: target.displayName,
         binPath: target.binPath,
@@ -922,7 +1011,7 @@ export async function runCliRuntimeUpdateAudit(deps: CliRuntimeUpdateAuditDeps):
         managed: result.managed,
         current: result.current,
         latest: result.latest,
-        updateAvailable: !!result.latest && isNewerVersion(result.latest, result.current),
+        updateAvailable: !!result.latest && cliUpdateIsNewer(target.cliId, result.latest, result.current),
         updateCommand: target.provider === 'auto' ? null : result.updateCommand,
         ...(result.installTarget ? { installTarget: result.installTarget } : {}),
         lastCheckedAt: now,
@@ -931,7 +1020,7 @@ export async function runCliRuntimeUpdateAudit(deps: CliRuntimeUpdateAuditDeps):
       log(`checked ${target.displayName} (${target.binPath}): ${result.current}${result.latest ? ` → ${result.latest}` : result.managed ? ' (latest unavailable)' : ' (unmanaged)'}`);
     } catch (error) {
       next = {
-        cliId: 'codex',
+        cliId: target.cliId,
         runtimeId: target.runtimeId,
         displayName: target.displayName,
         binPath: target.binPath,
@@ -952,12 +1041,25 @@ export async function runCliRuntimeUpdateAudit(deps: CliRuntimeUpdateAuditDeps):
     }
     // A setting saved while a probe was in flight also applies to its result.
     if (await skipDisabled(target, key)) continue;
+    const noticeKey = next.updateAvailable ? deps.upgradeNoticeKey?.(next, target) : undefined;
+    if (next.updateAvailable && reusablePrevious?.lastNotifiedUpgradeKey) {
+      next.lastNotifiedUpgradeKey = reusablePrevious.lastNotifiedUpgradeKey;
+    }
+    if (noticeKey && noticeKey === reusablePrevious?.lastNotifiedUpgradeKey && reusablePrevious?.upgradeCard) {
+      next.upgradeCard = reusablePrevious.upgradeCard;
+    }
     store.entries[key] = next;
     deps.writeStore(store);
 
-    if (!next.updateAvailable || !next.latest || next.lastNotifiedVersion === next.latest || !deps.notify) continue;
+    const needsActionNotice = !!noticeKey && noticeKey !== next.lastNotifiedUpgradeKey;
+    if (!next.updateAvailable || !next.latest || !deps.notify
+      || (next.lastNotifiedVersion === next.latest && !needsActionNotice)) continue;
     try {
-      await deps.notify(next);
+      const card = await deps.notify(next, target);
+      if (card) {
+        next.upgradeCard = card;
+        next.lastNotifiedUpgradeKey = noticeKey;
+      }
       next.lastNotifiedVersion = next.latest;
       store.entries[key] = next;
       deps.writeStore(store);
@@ -991,65 +1093,340 @@ function escapeLarkMarkdown(value: string): string {
   return value.replace(/[*_~`\[\]\\<>]/g, (char) => `\\${char}`);
 }
 
+export const CLI_RUNTIME_UPGRADE_ACTION = 'cli_runtime_upgrade_run';
+
 export function buildCliRuntimeUpdateCard(
   entry: CliRuntimeUpdateEntry,
-  opts: { dashboardUrl?: string; locale?: Locale } = {},
+  opts: {
+    dashboardUrl?: string;
+    locale?: Locale;
+    nonce?: string;
+    status?: 'running' | 'done' | 'failed' | 'stale';
+    installedVersion?: string;
+  } = {},
 ): string {
   const locale = opts.locale;
   const markdownDisplayName = escapeLarkMarkdown(entry.displayName);
+  const titleKey = opts.status === 'done' ? 'cli_update.updated_title'
+    : opts.status === 'running' ? 'cli_update.running_title'
+    : opts.status === 'failed' ? 'cli_update.failed_title'
+    : 'cli_update.card_title';
+  const buttonKey = opts.status === 'running' ? 'cli_update.recheck'
+    : opts.status === 'failed' ? 'cli_update.retry' : 'cli_update.button';
   const lines = [
-    t('cli_update.available', { cli: markdownDisplayName }, locale),
+    ...(!opts.status ? [t('cli_update.available', { cli: markdownDisplayName }, locale)] : []),
     t('cli_update.version_delta', { current: entry.current ?? '?', latest: entry.latest ?? '?' }, locale),
     t('cli_update.binary', { path: `\`${inlineCode(entry.binPath)}\`` }, locale),
   ];
   if (entry.installTarget) lines.push(t('cli_update.install_target', { path: `\`${inlineCode(entry.installTarget)}\`` }, locale));
   const updateCommand = normalizeUpdateCommand(entry.updateCommand);
-  if (updateCommand) {
+  if (updateCommand && opts.status !== 'running' && opts.status !== 'done') {
     lines.push(t('cli_update.command', { command: `\`${inlineCode(updateCommand)}\`` }, locale));
-  } else {
+  } else if (!opts.nonce && !opts.status) {
     lines.push(t('cli_update.command_unknown', undefined, locale));
   }
-  lines.push(t('cli_update.manual_only', undefined, locale));
+  if (opts.status === 'done') {
+    lines.push(t('cli_update.done', { version: opts.installedVersion ?? entry.latest ?? '?' }, locale));
+  } else if (opts.status) {
+    lines.push(t(`cli_update.${opts.status}`, undefined, locale));
+  } else {
+    lines.push(t(opts.nonce ? 'cli_update.one_click' : 'cli_update.manual_only', undefined, locale));
+  }
   if (opts.dashboardUrl) lines.push(t('cli_update.dashboard', { url: opts.dashboardUrl }, locale));
   return JSON.stringify({
     config: { wide_screen_mode: true },
     header: {
-      template: 'orange',
+      template: opts.status === 'done' ? 'green' : 'orange',
       // A plain-text field does not parse Markdown; keep the user-facing name
       // byte-for-byte instead of exposing Markdown escape backslashes.
-      title: { tag: 'plain_text', content: t('cli_update.card_title', { cli: entry.displayName }, locale) },
+      title: {
+        tag: 'plain_text',
+        content: t(titleKey, { cli: entry.displayName }, locale),
+      },
     },
-    elements: [{ tag: 'markdown', content: lines.join('\n') }],
+    elements: [
+      { tag: 'markdown', content: lines.join('\n') },
+      ...(opts.nonce && opts.status !== 'done' && opts.status !== 'stale' ? [{
+        tag: 'action',
+        actions: [{
+          tag: 'button',
+          type: 'primary',
+          text: { tag: 'plain_text', content: t(buttonKey, undefined, locale) },
+          value: { action: CLI_RUNTIME_UPGRADE_ACTION, nonce: opts.nonce },
+        }],
+      }] : []),
+    ],
   });
 }
 
 let monitorTimer: NodeJS.Timeout | undefined;
 let initialTimer: NodeJS.Timeout | undefined;
+let reconcileTimer: NodeJS.Timeout | undefined;
 let monitorInFlight = false;
+let upgradeHandler: ReturnType<typeof createCliRuntimeUpgradeHandler> | undefined;
+const refreshAfterUpgrade = new Set<string>();
+
+function resolveCliRuntimeInstallPlan(
+  target: CliRuntimeUpdateTarget,
+  latest: string,
+): CliRuntimeInstallPlan | null {
+  if (target.wrapped || !isAbsolute(target.binPath) || !validCliUpdateVersion(target.cliId, latest)) return null;
+  const base = { binPath: target.binPath, cliId: target.cliId, version: latest };
+  const packageName = target.provider === 'internal' && target.cliId === 'codex' ? '@openai/codex'
+    : target.provider === 'vendor' && target.cliId === 'claude-code' ? '@anthropic-ai/claude-code' : null;
+  if (packageName && isCanonicalStableVersion(latest)) {
+    const owner = resolveNpmPackageForExecutable(target.binPath);
+    if (owner?.packageName !== packageName) return null;
+    const prefix = npmGlobalPrefix(target.binPath, owner.packageRoot, packageName);
+    return prefix ? { ...base, binPath: join(prefix, 'bin', basename(target.binPath)), kind: 'npm', prefix, packageName } : null;
+  }
+  if (target.provider === 'vendor' && vendorSelfUpdateCommand(target.cliId, target.binPath)) {
+    return { ...base, kind: 'self' };
+  }
+  return null;
+}
+
+export function getCliRuntimeUpgradeNoticeKey(
+  entry: CliRuntimeUpdateEntry,
+  target: CliRuntimeUpdateTarget,
+  wiring: CliRuntimeUpdateMonitorWiring,
+  owner: string | undefined,
+): string | undefined {
+  if (owner && wiring.cardUpgrade?.isAdmin(owner) && entry.latest
+    && resolveCliRuntimeInstallPlan(target, entry.latest)) {
+    return JSON.stringify([wiring.primaryLarkAppId, owner, entry.current, entry.latest]);
+  }
+}
+
+export async function sendCliRuntimeUpgradeNotice(
+  entry: CliRuntimeUpdateEntry,
+  target: CliRuntimeUpdateTarget,
+  wiring: CliRuntimeUpdateMonitorWiring,
+  owner: string,
+): Promise<CliRuntimeUpgradeCardBinding | void> {
+  const nonce = getCliRuntimeUpgradeNoticeKey(entry, target, wiring, owner)
+    ? randomBytes(24).toString('hex')
+    : undefined;
+  const card = buildCliRuntimeUpdateCard(entry, {
+    nonce,
+    dashboardUrl: wiring.dashboardUrl?.(),
+    locale: localeForBot(wiring.primaryLarkAppId),
+  });
+  const messageId = await wiring.sendCard(owner, card);
+  if (nonce && typeof messageId === 'string') {
+    return { nonce, messageId, appId: wiring.primaryLarkAppId, ownerOpenId: owner };
+  }
+}
+
+export interface CliRuntimeUpgradeClick {
+  larkAppId: string;
+  operatorOpenId?: string;
+  messageId?: string;
+  nonce?: unknown;
+}
+
+function installerLockPath(dataDir: string): string {
+  return join(dataDir, 'cli-runtime-installer.lock');
+}
+
+function upgradeJobPath(dataDir: string): string {
+  return join(dataDir, 'cli-runtime-upgrade-job.json');
+}
+
+function writeUpgradeJob(dataDir: string, entry: CliRuntimeUpdateEntry, binPath: string): void {
+  const path = upgradeJobPath(dataDir);
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify({ entry, binPath }), { mode: 0o600 });
+  renameSync(tmp, path);
+}
+
+function clearUpgradeJob(dataDir: string): void {
+  try { unlinkSync(upgradeJobPath(dataDir)); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+
+function reachedCliVersion(id: CliUpdateId, installed: string | null, expected: string): installed is string {
+  return !!installed && (installed === expected || cliUpdateIsNewer(id, installed, expected));
+}
+
+/** Repaint a card left running by a daemon restart. Both the daemon-side
+ * job lock and the lock inherited by the actual installer must be idle. */
+export async function reconcileCliRuntimeUpgrade(
+  wiring: CliRuntimeUpdateMonitorWiring,
+  locale: Locale,
+  readVersion = readCliInstallVersion,
+): Promise<void> {
+  const { cardUpgrade, dataDir, primaryLarkAppId } = wiring;
+  if (!cardUpgrade || !existsSync(upgradeJobPath(dataDir))) return;
+  await withFileLock(globalInstallUpdateLockTargetIn(dataDir), async () => {
+    if (!existsSync(upgradeJobPath(dataDir))) return;
+    let raw: { entry?: unknown; binPath?: unknown };
+    try {
+      raw = JSON.parse(readFileSync(upgradeJobPath(dataDir), 'utf8'));
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid CLI upgrade job');
+    } catch {
+      clearUpgradeJob(dataDir);
+      return;
+    }
+    const entry = validEntry(raw.entry)?.entry;
+    const binding = entry?.upgradeCard;
+    if (!entry?.latest || !binding || binding.appId !== primaryLarkAppId
+      || binding.ownerOpenId !== wiring.ownerOpenId() || !cardUpgrade.isAdmin(binding.ownerOpenId)
+      || typeof raw.binPath !== 'string' || !isAbsolute(raw.binPath)) {
+      clearUpgradeJob(dataDir);
+      return;
+    }
+    const { binPath } = raw;
+    const { latest } = entry;
+    await withExclusiveFileLockAsync(installerLockPath(dataDir), 0, async () => {
+      const installed = await readVersion(binPath);
+      const done = reachedCliVersion(entry.cliId, installed, latest);
+      const opts = {
+        status: done ? 'done' as const : 'failed' as const,
+        installedVersion: installed ?? undefined,
+        locale, dashboardUrl: wiring.dashboardUrl?.(),
+      };
+      try {
+        await cardUpgrade.updateCard(binding.messageId, buildCliRuntimeUpdateCard(entry, { ...opts, nonce: binding.nonce }));
+      } catch (error) {
+        if (!cardUpgrade.isUpdateExpired?.(error)) throw error;
+        await wiring.sendCard(binding.ownerOpenId, buildCliRuntimeUpdateCard(entry, opts));
+      }
+      clearUpgradeJob(dataDir);
+    });
+  }, { maxWaitMs: 0 }).catch(() => {});
+}
+
+export function createCliRuntimeUpgradeHandler(
+  wiring: CliRuntimeUpdateMonitorWiring,
+  deps: {
+    install?: typeof installCliRuntime;
+    readVersion?: typeof readCliInstallVersion;
+    refresh?: (entry: CliRuntimeUpdateEntry) => void;
+  } = {},
+) {
+  let upgrading = false;
+  return (click: CliRuntimeUpgradeClick, locale: Locale) => {
+    const reject = (key: 'stale' | 'running') => ({
+      toast: { type: 'warning', content: t(`cli_update.${key}`, undefined, locale) },
+    });
+    const { cardUpgrade } = wiring;
+    const { messageId, nonce, operatorOpenId } = click;
+    if (!cardUpgrade || click.larkAppId !== wiring.primaryLarkAppId || !messageId
+      || !operatorOpenId || operatorOpenId !== wiring.ownerOpenId() || !cardUpgrade.isAdmin(operatorOpenId) || typeof nonce !== 'string') {
+      return reject('stale');
+    }
+    if (upgrading) return reject('running');
+    const store = readCliRuntimeUpdateStoreFrom(wiring.dataDir);
+    const matchesCard = (item: CliRuntimeUpdateEntry) => item.updateAvailable
+      && item.upgradeCard?.nonce === nonce && item.upgradeCard.messageId === messageId
+      && item.upgradeCard.appId === click.larkAppId && item.upgradeCard.ownerOpenId === operatorOpenId;
+    const entry = Object.values(store.entries).find(matchesCard);
+    if (!entry?.latest || !entry.current) return reject('stale');
+    const findTarget = async () => (await wiring.targets()).find(target =>
+      targetKey(target) === entryKey(entry)
+      && updateSourceFingerprint(target.provider, target.packageName) === entry.sourceFingerprint);
+    upgrading = true;
+    const readVersion = deps.readVersion ?? readCliInstallVersion;
+    const paint = async (status: 'running' | 'done' | 'failed' | 'stale', installedVersion?: string) => {
+      try {
+        await cardUpgrade.updateCard(messageId, buildCliRuntimeUpdateCard(entry, {
+          status, installedVersion, nonce, locale, dashboardUrl: wiring.dashboardUrl?.(),
+        }));
+        return true;
+      } catch {
+        wiring.log?.(`could not update CLI upgrade card (${status})`);
+        return false;
+      }
+    };
+    void (async () => {
+      try {
+        const target = await findTarget();
+        const plan = target && entry.latest && resolveCliRuntimeInstallPlan(target, entry.latest);
+        if (!plan || !target) return await paint('stale');
+        const stillCurrent = async () => {
+          const liveTarget = await findTarget();
+          const livePlan = liveTarget && resolveCliRuntimeInstallPlan(liveTarget, plan.version);
+          if (!livePlan || livePlan.kind !== plan.kind || livePlan.binPath !== plan.binPath
+            || (livePlan.kind === 'npm' && (plan.kind !== 'npm'
+              || livePlan.prefix !== plan.prefix || livePlan.packageName !== plan.packageName))
+            || await readVersion(plan.binPath) !== entry.current
+            || !await cliRuntimeUpdateEnabled(target, wiring.builtinCodexUpdateSource)) return false;
+          const liveEntry = Object.values(readCliRuntimeUpdateStoreFrom(wiring.dataDir).entries)
+            .find(item => entryKey(item) === entryKey(entry));
+          return !!liveEntry && matchesCard(liveEntry)
+            && operatorOpenId === wiring.ownerOpenId() && cardUpgrade.isAdmin(operatorOpenId);
+        };
+        await reconcileCliRuntimeUpgrade(wiring, locale, readVersion);
+        await withFileLock(globalInstallUpdateLockTargetIn(wiring.dataDir), async () => {
+          // A different job may be finishing outside this daemon after a restart.
+          if (existsSync(upgradeJobPath(wiring.dataDir))) return;
+          if (!await stillCurrent()) return paint('stale');
+          writeUpgradeJob(wiring.dataDir, entry, plan.binPath);
+          await paint('running');
+          let status: 'done' | 'failed' | 'stale' = 'failed';
+          let installed: string | null = null;
+          try {
+            const ok = await (deps.install ?? installCliRuntime)(plan, stillCurrent, installerLockPath(wiring.dataDir));
+            installed = await readVersion(plan.binPath);
+            if (reachedCliVersion(plan.cliId, installed, plan.version)) {
+              status = 'done';
+              deps.refresh?.(entry);
+            } else if (!ok) status = 'stale';
+          } catch {
+            wiring.log?.(`CLI installer failed for ${entry.runtimeId}`);
+          }
+          if (await paint(status, installed ?? undefined)) clearUpgradeJob(wiring.dataDir);
+        });
+      } catch {
+        wiring.log?.(`CLI upgrade failed for ${entry.runtimeId}`);
+        await paint('failed');
+      } finally {
+        upgrading = false;
+      }
+    })();
+    return { toast: { type: 'info', content: t('cli_update.running', undefined, locale) } };
+  };
+}
+
+export function handleCliRuntimeUpgradeClick(click: CliRuntimeUpgradeClick, locale: Locale) {
+  return upgradeHandler?.(click, locale)
+    ?? { toast: { type: 'warning', content: t('cli_update.stale', undefined, locale) } };
+}
 
 /** Start the host monitor. Call only in the primary daemon. */
 export function startCliRuntimeUpdateMonitor(wiring: CliRuntimeUpdateMonitorWiring): void {
   if (monitorTimer || initialTimer) return;
   const log = wiring.log ?? (() => {});
+  if (wiring.cardUpgrade) {
+    upgradeHandler = createCliRuntimeUpgradeHandler(wiring, {
+      refresh: entry => {
+        refreshAfterUpgrade.add(entryKey(entry));
+        void tick();
+      },
+    });
+  }
   const tick = async () => {
     if (monitorInFlight) return;
     monitorInFlight = true;
+    const forceProbes = new Set(refreshAfterUpgrade);
+    refreshAfterUpgrade.clear();
     try {
+      await reconcileCliRuntimeUpgrade(wiring, localeForBot(wiring.primaryLarkAppId));
       await runCliRuntimeUpdateAudit({
         now: () => Date.now(),
         targets: wiring.targets,
+        forceProbes,
         builtinCodexUpdateSource: wiring.builtinCodexUpdateSource,
         readStore: () => readCliRuntimeUpdateStoreFrom(wiring.dataDir),
         writeStore: (store) => writeCliRuntimeUpdateStoreTo(wiring.dataDir, store),
         probe: (target) => probeCliRuntimeUpdate(target),
-        notify: async (entry) => {
+        upgradeNoticeKey: (entry, target) => getCliRuntimeUpgradeNoticeKey(entry, target, wiring, wiring.ownerOpenId()),
+        notify: async (entry, target) => {
           const owner = wiring.ownerOpenId();
           if (!owner) throw new Error('no primary owner configured');
-          const card = buildCliRuntimeUpdateCard(entry, {
-            dashboardUrl: wiring.dashboardUrl?.(),
-            locale: localeForBot(wiring.primaryLarkAppId),
-          });
-          await wiring.sendCard(owner, card);
+          return sendCliRuntimeUpgradeNotice(entry, target, wiring, owner);
         },
         log,
       });
@@ -1066,13 +1443,23 @@ export function startCliRuntimeUpdateMonitor(wiring: CliRuntimeUpdateMonitorWiri
   initialTimer.unref?.();
   monitorTimer = setInterval(() => { void tick(); }, CLI_RUNTIME_UPDATE_TICK_MS);
   monitorTimer.unref?.();
+  if (wiring.cardUpgrade) {
+    reconcileTimer = setInterval(() => {
+      void reconcileCliRuntimeUpgrade(wiring, localeForBot(wiring.primaryLarkAppId));
+    }, 15_000);
+    reconcileTimer.unref?.();
+  }
   log('timer started (primary daemon, read-only daily audit)');
 }
 
 export function stopCliRuntimeUpdateMonitor(): void {
   if (initialTimer) clearTimeout(initialTimer);
+  if (reconcileTimer) clearInterval(reconcileTimer);
+  reconcileTimer = undefined;
   if (monitorTimer) clearInterval(monitorTimer);
   initialTimer = undefined;
   monitorTimer = undefined;
   monitorInFlight = false;
+  upgradeHandler = undefined;
+  refreshAfterUpgrade.clear();
 }
