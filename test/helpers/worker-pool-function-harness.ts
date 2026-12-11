@@ -192,13 +192,11 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'untouchedRestartReadiness') return scope.untouchedRestartReadiness ??= new Map();
   if (key === 'collectSessionTurnGarbage') return () => {};
   // The sliced legacy message handler fans presentation-only waiting updates
-  // (Dashboard patch + card repaint) through this module-local function. Slice
-  // harnesses exercise contract/admission boundaries; the fan-out itself is
-  // covered by test/background-wait-card.test.ts against the real handler.
+  // (Dashboard patch + card repaint) through these helpers. Slice harnesses
+  // exercise contract/admission boundaries; the fan-out itself is covered by
+  // test/background-wait-card.test.ts against the real handler.
+  if (key === 'sessionWaiting') return () => undefined;
   if (key === 'publishWaitingStateChange') return () => {};
-  // PR #4766 R4 narrowed the native_input_consumed site to the Dashboard-only
-  // waiting projection (publishWaitingPatch) instead of the full card repaint;
-  // the sliced handler closure now references this module-local directly.
   if (key === 'publishWaitingPatch') return () => {};
   // Direct-submit recovery IDs are exercised against the full worker-pool
   // handler in rate-limit-notify. Unrelated source slices use a miss rather
