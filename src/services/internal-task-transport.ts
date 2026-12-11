@@ -635,6 +635,38 @@ export class InternalTaskWorkerInbox {
     const r=db.prepare('SELECT worker_generation,turn_id FROM worker_slots WHERE session_id=?').get(sessionId) as {worker_generation:number|null;turn_id:string|null}|undefined;
     return r?{workerGeneration:r.worker_generation,turnId:r.turn_id}:undefined;
   });}
+  /** Durable host-verified native-terminal evidence for one exact executor
+   * binding. Sources are the stop-pending row and the write-ahead stop-intent
+   * journal, both written only from a verified native terminal callback. This
+   * never reads in-memory turn state and never synthesizes a proof; restart
+   * convergence uses it to distinguish a real terminal edge from an unknown
+   * process so it can release a slot without emitting a fabricated STOPPED. */
+  findDurableTerminalProof(sessionId:string,turnId?:string,workerGeneration?:number):InternalSlotStopProof|undefined{
+    const current=this.slotExecution(sessionId);
+    const wantedTurn=turnId??current?.turnId;
+    const wantedGeneration=workerGeneration??current?.workerGeneration;
+    if(!validId(sessionId)||typeof wantedTurn!=='string'||!wantedTurn
+      ||typeof wantedGeneration!=='number'||!Number.isSafeInteger(wantedGeneration)||wantedGeneration<1)return undefined;
+    const turn:string=wantedTurn,generation:number=wantedGeneration;
+    const pending=this.store.use(db=>(db.prepare('SELECT proof FROM worker_slot_stop_pending WHERE session_id=?').get(sessionId) as {proof:string}|undefined)?.proof);
+    const pendingProof=pending?parseSlotStopProof(pending):undefined;
+    if(pendingProof?.reason==='native_terminal'&&pendingProof.turnId===turn&&pendingProof.workerGeneration===generation)return pendingProof;
+    let files:string[];
+    try{files=readdirSync(this.stopDirectory);}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return undefined;throw error;}
+    for(const name of files){
+      if(!/^[a-f0-9]{64}\.json$/.test(name))continue;
+      const path=join(this.stopDirectory,name);
+      try{
+        const raw=readFileSync(path,'utf8');
+        if(hash(raw)+'.json'!==name)continue;
+        const record=JSON.parse(raw) as {appId?:string;sessionId?:string;proof?:unknown};
+        if(record.appId!==this.appId||record.sessionId!==sessionId)continue;
+        if(validSlotStopProof(record.proof)&&record.proof.reason==='native_terminal'
+          &&record.proof.turnId===turn&&record.proof.workerGeneration===generation)return record.proof;
+      }catch{/* A torn/partial journal is ignored; the pending row or next pass owns it. */}
+    }
+    return undefined;
+  }
   deferCancellation(sessionId:string,reason:string,now=Date.now()):void{this.store.transaction(db=>{
     // A late timeout must not recreate retry state after a different process
     // committed STOPPED and consumed the cancellation.

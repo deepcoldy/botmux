@@ -8,6 +8,13 @@ export type InternalTaskBlockCommand={action:'begin';request:InternalTaskBlockRe
 type Handler=(executor:InternalTaskExecutor,command:InternalTaskBlockCommand)=>Promise<InternalTaskBlockStatus>;
 const handlers=new Map<string,Handler>();
 export function setInternalTaskBlockHandler(appId:string,handler:Handler):()=>void{handlers.set(appId,handler);return()=>{if(handlers.get(appId)===handler)handlers.delete(appId);};}
+/** Capacity settlement may be deferred only while a checkpoint is still
+ * resumable (waiting for a decision/readiness or ready to continue). A
+ * needs_recovery checkpoint is parked for uncertain reconciliation and must
+ * not pin the worker slot forever after a host restart. */
+export function internalBlockSettlementDefers(store:InternalTaskBlockedStore,sessionId:string):boolean{
+ return store.activeForSession(sessionId).some(r=>r.phase==='waiting'||r.phase==='ready');
+}
 export async function handleInternalTaskBlock(executor:InternalTaskExecutor,command:InternalTaskBlockCommand):Promise<InternalTaskBlockStatus>{const handler=handlers.get(executor.appId);if(!handler)throw new Error('internal_block_host_unavailable');return handler(executor,command);}
 /** Used by verified tool-identity routes; failure to register is a hard denial,
  * never permission to request authentication as the child Bot or its owner. */
@@ -55,6 +62,76 @@ export class InternalTaskBlockedRuntime {
    if(status.status==='ready')await this.options.continueTerminal?.(this.store.read(r.id)!);
    }catch(error){this.options.onError?.(error);}
   }
+ }
+ /** Boot-only convergence of durable active checkpoints after a host restart.
+  * The in-memory terminal marker is gone, so admission must be re-derived from
+  * durable evidence: an exact write-ahead terminal proof plus a live matching
+  * executor and still-valid authority. Approved ready checkpoints without that
+  * evidence, or with an already-claimed continuation whose dispatch outcome is
+  * unknown, are parked in needs_recovery and their session capacity is
+  * reconciled through the exact durable proof / unknown RESULT path. No
+  * business input is replayed. The continuation claim CAS and phase
+  * transitions make this safe to overlap with the live tick. */
+ async recoverRestart():Promise<{continued:string[];recovered:string[];reconciled:string[];deferred:string[]}>{
+  const result={continued:[] as string[],recovered:[] as string[],reconciled:[] as string[],deferred:[] as string[]};
+  for(const record of this.store.listActive((_id,error)=>this.options.onError?.(error))){
+   try{
+    const r=this.store.read(record.id)??record;
+    if(r.phase==='waiting'){result.deferred.push(r.id);continue;}
+    if(r.phase==='needs_recovery'){if(this.reconcileCapacity(r))result.reconciled.push(r.id);continue;}
+    if(r.phase!=='ready')continue;
+    const durableTerminal=this.options.inbox.findDurableTerminalProof(r.executor.sessionId,r.executor.turnId,r.executor.workerGeneration);
+    const safeToContinue=!r.continuation&&!!durableTerminal&&this.live(r.executor,r.request)&&!!this.options.continueTerminal;
+    if(safeToContinue){
+     // The claim CAS inside continueTerminal arbitrates against the live tick
+     // and any concurrent recovery pass; a lost claim never dispatches twice.
+     await this.options.continueTerminal!(this.store.read(r.id)??r);
+     const after=this.store.read(r.id);
+     if(after&&after.phase==='ready'&&!after.continuation){
+      // The continuation admission declined before claiming (e.g. the live
+      // worker became unready). Never retry blindly from the boot-only pass:
+      // park for uncertain reconciliation rather than leaving a wedged ready
+      // checkpoint that the memory-gated tick can no longer reach.
+      this.store.transition(r.id,'needs_recovery');
+      const parked=this.store.read(r.id)??after;
+      if(this.reconcileCapacity(parked))result.reconciled.push(r.id);
+      result.recovered.push(r.id);
+     }else result.continued.push(r.id);
+     continue;
+    }
+    this.store.transition(r.id,'needs_recovery');
+    const parked=this.store.read(r.id)??r;
+    if(this.reconcileCapacity(parked))result.reconciled.push(r.id);
+    result.recovered.push(r.id);
+   }catch(error){this.options.onError?.(error);}
+  }
+  return result;
+ }
+ /** Complete capacity accounting for a checkpoint that can no longer be safely
+  * auto-resumed. An exact durable terminal/close proof releases the slot through
+  * the existing proof-verified path (one STOPPED, never synthesized). Without a
+  * precise proof the uncertain RESULT is recorded and the bound slot is left
+  * for exact native-close/terminal reconciliation; it is never force-released. */
+ private reconcileCapacity(r:InternalTaskBlockRecord):boolean{
+  const sessionId=r.executor.sessionId;
+  const slot=this.options.inbox.slotExecution(sessionId);
+  if(!slot||slot.workerGeneration===null||slot.turnId===null)return false;
+  // Idempotent uncertain outcome for the parent; deterministic event identity.
+  if(!this.options.inbox.hasReport(sessionId,'RESULT')
+    &&!this.options.inbox.hasReport(sessionId,'RESULT',':recovery')
+    &&!this.options.inbox.hasReport(sessionId,'RESULT',':output-exception')){
+    this.options.inbox.queueUnknownExecution(sessionId);
+  }
+  const terminalProof=this.options.inbox.findDurableTerminalProof(sessionId,slot.turnId,slot.workerGeneration);
+  if(terminalProof){
+   this.options.inbox.releaseSlot(sessionId,{reason:'native_terminal',workerGeneration:terminalProof.workerGeneration,turnId:terminalProof.turnId});
+   return true;
+  }
+  if(this.options.inbox.hasNativeClose(sessionId,slot.workerGeneration,slot.turnId)){
+   this.options.inbox.releaseSlot(sessionId,{reason:'native_close',workerGeneration:slot.workerGeneration,turnId:slot.turnId});
+   return true;
+  }
+  return false;
  }
  private async check(record:InternalTaskBlockRecord,executor:InternalTaskExecutor,consume=true):Promise<InternalTaskBlockStatus>{
   if(canonicalJson(record.executor)!==canonicalJson(executor))throw new Error('internal_block_executor_changed');

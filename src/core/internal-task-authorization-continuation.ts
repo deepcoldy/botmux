@@ -10,10 +10,15 @@ import * as sessionStore from '../services/session-store.js';
 export async function continueInternalTaskAuthorization(record:InternalTaskBlockRecord,options:{
  session(id:string):DaemonSession|undefined;store:InternalTaskBlockedStore;
  authority:InternalTaskExecutionAuthority;inbox:InternalTaskWorkerInbox;
+ /** Restart path: the in-memory terminal marker is gone, so an exact durable
+  * native-terminal proof for this executor may substitute for it. Live
+  * generation/worker and authority fences below still apply. */
+ durableTerminal?(record:InternalTaskBlockRecord):boolean;
 }):Promise<string>{
  const ds=options.session(record.executor.sessionId);
- if(!ds||ds.workerGeneration!==record.executor.workerGeneration
-   ||ds.lastTurnTerminalTurnId!==record.executor.turnId)return'worker_not_ready';
+ const memoryTerminal=ds?.lastTurnTerminalTurnId===record.executor.turnId;
+ const durableTerminal=!memoryTerminal&&options.durableTerminal?.(record)===true;
+ if(!ds||ds.workerGeneration!==record.executor.workerGeneration||(!memoryTerminal&&!durableTerminal))return'worker_not_ready';
  if(!ds.session.cliSessionId){options.store.transition(record.id,'needs_recovery');return'worker_not_ready';}
  const initial=options.authority.resolve(record.executor);
  if(!initial||!['verified','independent_remote'].includes(initial.status)

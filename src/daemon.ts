@@ -8,7 +8,7 @@ import { recordInternalTaskScopeReceipt, internalTaskScopesReady } from './core/
 import { observePlatformAuthorizationReady } from './core/platform-authorization-request.js';
 import { continueInternalTaskAuthorization } from './core/internal-task-authorization-continuation.js';
 import { InternalTaskConfirmationStore, isCurrentInternalConfirmation } from './services/internal-task-confirmation.js';
-import { InternalTaskBlockedRuntime, setInternalTaskBlockHandler } from './services/internal-task-blocked-runtime.js';
+import { InternalTaskBlockedRuntime, internalBlockSettlementDefers, setInternalTaskBlockHandler } from './services/internal-task-blocked-runtime.js';
 import { probeInternalTaskAuthorization } from './core/internal-task-authorization-probe.js';
 import { exportInternalTaskUsage, collectInternalWorkerUsage } from './services/internal-task-usage.js';
 import { readInternalTaskRecoveryContext } from './core/internal-task-control.js';
@@ -41661,7 +41661,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         onError:()=>logger.warn('[internal-task] blocked record recovery deferred'),
         terminal: executor => findActiveBySessionId(executor.sessionId)?.lastTurnTerminalTurnId===executor.turnId,
         continueTerminal: async record => { await continueInternalTaskAuthorization(record,{
-          session:findActiveBySessionId,store:internalBlocks.store,authority:internalExecutionAuthority,inbox:internalTaskResources().controls!}); },
+          session:findActiveBySessionId,store:internalBlocks.store,authority:internalExecutionAuthority,inbox:internalTaskResources().controls!,
+          durableTerminal:r=>!!internalTaskResources().controls!.findDurableTerminalProof(r.executor.sessionId,r.executor.turnId,r.executor.workerGeneration)}); },
       });
       stopInternalTaskConsumers.push(setInternalTaskBlockHandler(cfg.larkAppId,(executor,command)=>internalBlocks.handle(executor,command)));
       stopInternalTaskConsumers.push(observePlatformAuthorizationReady(receipt=>{
@@ -41690,12 +41691,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         if(ds&&(ds.workerGeneration!==generation||(ds.currentTurnId&&ds.currentTurnId!==turnId)))return false;
         if(turnId!==offer.eventId&&!internalBlocks.store.continuationFor(sessionId,turnId))return false;
         const final=controls.hasReport(sessionId,'RESULT')||controls.hasReport(sessionId,'RESULT',':recovery')||controls.hasReport(sessionId,'RESULT',':output-exception');
-        if(!final&&!controls.isCancelled(sessionId)&&internalBlocks.store.activeForSession(sessionId).length)return false;
+        if(!final&&!controls.isCancelled(sessionId)&&internalBlockSettlementDefers(internalBlocks.store,sessionId))return false;
         if(!final)controls.queueUnknownExecution(sessionId);
         return true;
       };
       const cancellingInternalWorkers=new Set<string>();
       let workerPumpBusy = false, workerPumpStopped = false;
+      let internalBlocksRestartConverged = false;
       const workerPump = async () => {
         if (workerPumpBusy || workerPumpStopped) return;
         workerPumpBusy = true;
@@ -41772,6 +41774,20 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             } catch { logger.warn('[internal-task] worker start deferred; no default identity fallback'); }
           }
           await internalBlocks.tick();
+          // One-time boot convergence of durable checkpoints after the normal
+          // tick. It runs after this pump's recoverSlotStops so a safe
+          // continuation consumes its checkpoint only after the terminal
+          // policy pass (same ordering as the live tick); the continuation
+          // claim CAS arbitrates any overlap. Wait for session restore so a
+          // live re-attached executor is not classified as gone.
+          if (sessionsRestored && !internalBlocksRestartConverged) {
+            try {
+              await internalBlocks.recoverRestart();
+              internalBlocksRestartConverged = true;
+            } catch (error) {
+              logger.warn('[internal-task] restart block convergence deferred');
+            }
+          }
           // Complete acceptance can survive a crash immediately before ACK enqueue.
           reconcileInternalWorkerExecutions(controls,(sessionId,turnId)=>{
             const ds = [...activeSessions.values()].find(v=>v.larkAppId === cfg.larkAppId && v.session.sessionId === sessionId);
@@ -41804,7 +41820,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         } finally { workerPumpBusy = false; }
       };
       const workerProgram=new InternalTaskProgramPump({run:workerPump,recoveryMs:60_000,
-        nextDueAt:()=>{const deadlines=[internalTaskResources().controls!.nextWorkAt(),transport.nextRedeliveryAt()].filter((v):v is number=>v!==undefined);return deadlines.length?Math.min(...deadlines):undefined;},
+        nextDueAt:()=>{const deadlines=[internalTaskResources().controls!.nextWorkAt(),transport.nextRedeliveryAt()].filter((v):v is number=>v!==undefined);
+          // Until session restore finishes, re-arm shortly so the one-time
+          // block convergence runs against the restored registry promptly.
+          if(!sessionsRestored&&!internalBlocksRestartConverged)deadlines.push(Date.now()+2_000);
+          return deadlines.length?Math.min(...deadlines):undefined;},
         onError:()=>logger.warn('[internal-task] worker reconciliation deferred')});
       notifyInternalWorker=()=>workerProgram.notify();workerProgram.start();
       stopInternalTaskConsumers.push(()=>{workerPumpStopped=true;workerProgram.stop();});
