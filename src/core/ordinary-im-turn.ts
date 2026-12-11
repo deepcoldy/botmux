@@ -13,11 +13,14 @@
  *                      （handoff:<16 hex>），同一交回因 HTTP 超时/调用方重试重复
  *                      投递时必须被 worker 去重围栏认成同一回合，不能把交回命令
  *                      注入目标会话两次
+ *   - `sa-`            Super-Agent 直通/汇聚/Handback；id 按原始消息或 requestId
+ *                      稳定，崩溃租约恢复重投时由同一 Worker 幂等围栏去重
  */
 export function isOrdinaryImTurnId(turnId: string | undefined | null): turnId is string {
   return !!turnId
     && (turnId.startsWith('om_')
       || turnId.startsWith('bmx-recovery-')
       || turnId.startsWith('board:')
-      || turnId.startsWith('handoff:'));
+      || turnId.startsWith('handoff:')
+      || turnId.startsWith('sa-'));
 }

@@ -11,7 +11,7 @@ import {
   type AutoActiveInfo,
 } from '../src/dashboard/web/workspace-catalog.js';
 import {
-  CORE_NAV_IDS, WORKSPACE_PRESETS, createWorkspacePersonalizationStore, filterSidebarItemsForWorkspace,
+  CORE_NAV_IDS, WORKSPACE_PRESETS, CAPABILITY_CATALOG, createWorkspacePersonalizationStore, filterSidebarItemsForWorkspace,
   loadWorkspacePersonalization, type WorkspaceMode, type WorkspacePersonalizationState,
 } from '../src/dashboard/web/workspace-personalization.js';
 
@@ -84,7 +84,9 @@ describe('workspace capability catalog', () => {
   it('shows all permitted capabilities, the active schedule badge and live preset selection', () => {
     const root = mount(createElement(CatalogFixture));
     expect(root.findByType('dialog').props).toMatchObject({ role: 'dialog', 'aria-modal': 'true' });
-    expect(cards(root)).toHaveLength(21);
+    expect(cards(root)).toHaveLength(CAPABILITY_CATALOG.length);
+    expect(new Set(cards(root).map(node => node.props['data-capability-id'])))
+      .toEqual(new Set(CAPABILITY_CATALOG.map(capability => capability.id)));
     expect(card(root, 'schedules').findByProps({ className: 'wc-badge is-active' }).children).toEqual(['In use · 3']);
     expect(root.findByProps({ 'data-preset-id': 'minimal' }).props['aria-pressed']).toBe(false);
     for (const preset of WORKSPACE_PRESETS.filter(entry => entry.id !== 'minimal')) {

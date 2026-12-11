@@ -1,0 +1,164 @@
+import { describe, expect, it } from 'vitest';
+import {
+  isGlobalRouterSurface,
+  normalizeSuperAgentConfig,
+  normalizeTicketId,
+  parseExplicitTicketTag,
+} from '../src/core/superagent/model.js';
+import { formatSuperAgentResult, parseSuperAgentArgs } from '../src/cli/superagent-command.js';
+
+describe('superagent model & config normalization', () => {
+  it('默认关闭：null/undefined/enabled=false 返回 null（零副作用）', () => {
+    expect(normalizeSuperAgentConfig(undefined)).toEqual({ ok: true, value: null });
+    expect(normalizeSuperAgentConfig(null)).toEqual({ ok: true, value: null });
+    expect(normalizeSuperAgentConfig({ enabled: false })).toEqual({ ok: true, value: null });
+  });
+
+  it('开启时应用安全默认值并去重 globalChatIds', () => {
+    const res = normalizeSuperAgentConfig({
+      enabled: true,
+      globalChatIds: ['oc_hub_1', 'oc_hub_1', 'oc_hub_2'],
+      defaultWorkerChatId: 'oc_workers',
+      defaultWorkerAppId: 'cli_worker_a',
+      routerPrompt: '  优先派发给同仓库子线程  ',
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.value).toEqual({
+      enabled: true,
+      routerSessionMode: 'unified',
+      globalScope: 'allowlist',
+      globalChatIds: ['oc_hub_1', 'oc_hub_2'],
+      includeDm: true,
+      defaultWorkerChatId: 'oc_workers',
+      defaultWorkerAppId: 'cli_worker_a',
+      routerPrompt: '优先派发给同仓库子线程',
+      maxInlineTickets: 12,
+      maxHandbacksPerMessage: 2,
+      stickySingleActiveWindowMs: 0,
+    });
+    expect(normalizeSuperAgentConfig({ enabled: true, routerSessionMode: 'per_chat', routerHomeChatId: 'oc_home_1' })).toMatchObject({
+      ok: true,
+      value: { routerSessionMode: 'per_chat', routerHomeChatId: 'oc_home_1' },
+    });
+    expect(normalizeSuperAgentConfig({ enabled: true, routerSessionMode: 'invalid' }).ok).toBe(false);
+    expect(normalizeSuperAgentConfig({ enabled: true, routerHomeChatId: 'bad_chat' }).ok).toBe(false);
+  });
+
+  it('支持 globalScope=all_chats 与 excludedChatIds，并拒绝非法 globalScope', () => {
+    const res = normalizeSuperAgentConfig({
+      enabled: true,
+      globalScope: 'all_chats',
+      includeDm: false,
+      excludedChatIds: ['oc_oncall_1', 'oc_oncall_1'],
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.value?.globalScope).toBe('all_chats');
+    expect(res.value?.includeDm).toBe(false);
+    expect(res.value?.excludedChatIds).toEqual(['oc_oncall_1']);
+    expect(normalizeSuperAgentConfig({ enabled: true, globalScope: 'everyone' }).ok).toBe(false);
+    expect(normalizeSuperAgentConfig({ enabled: true, excludedChatIds: ['bad'] }).ok).toBe(false);
+    expect(normalizeSuperAgentConfig({ enabled: true, routerHomeChatId: 'oc_oncall_1', excludedChatIds: ['oc_oncall_1'] }).ok).toBe(false);
+  });
+
+  it('非法配置 fail-closed 拒绝（includeDm=false 且无群 / 非法 ID / 越界数值）', () => {
+    expect(normalizeSuperAgentConfig('bad').ok).toBe(false);
+    expect(normalizeSuperAgentConfig({ enabled: true, includeDm: false }).ok).toBe(false);
+    expect(normalizeSuperAgentConfig({ enabled: true, globalChatIds: ['not_a_chat'] }).ok).toBe(false);
+    expect(normalizeSuperAgentConfig({ enabled: true, defaultWorkerAppId: 'ou_wrong_prefix' }).ok).toBe(false);
+    expect(normalizeSuperAgentConfig({ enabled: true, maxInlineTickets: 0 }).ok).toBe(false);
+    expect(normalizeSuperAgentConfig({ enabled: true, maxHandbacksPerMessage: 99 }).ok).toBe(false);
+    expect(normalizeSuperAgentConfig({ enabled: true, stickySingleActiveWindowMs: -1 }).ok).toBe(false);
+  });
+
+  it('isGlobalRouterSurface 准确区分 DM、白名单群、all_chats 外部群 Owner 闸与 excludedChatIds', () => {
+    const cfg = { enabled: true, globalScope: 'allowlist' as const, includeDm: true, globalChatIds: ['oc_global'] };
+    // 默认白名单 bot 的私聊只可能来自授权者，按 Owner 入口处理。
+    expect(isGlobalRouterSurface(cfg, 'oc_dm_1', 'p2p')).toBe(true);
+    expect(isGlobalRouterSurface(cfg, 'oc_global', 'group')).toBe(true);
+    expect(isGlobalRouterSurface(cfg, 'oc_other_group', 'group', { isOwner: true })).toBe(false);
+    expect(isGlobalRouterSurface({ enabled: true, includeDm: false, globalChatIds: ['oc_global'] }, 'oc_dm_1', 'p2p')).toBe(false);
+    expect(isGlobalRouterSurface(undefined, 'oc_dm_1', 'p2p')).toBe(false);
+    // p2pOpen / 无白名单 open 模式把私聊开放给任意人：必须叠加 Owner 闸（fail-closed）。
+    expect(isGlobalRouterSurface(cfg, 'oc_stranger_dm', 'p2p', { dmOpen: true, isOwner: true })).toBe(true);
+    expect(isGlobalRouterSurface(cfg, 'oc_stranger_dm', 'p2p', { dmOpen: true, isOwner: false })).toBe(false);
+    expect(isGlobalRouterSurface(cfg, 'oc_stranger_dm', 'p2p', { dmOpen: true })).toBe(false);
+
+    const allChatsCfg = {
+      enabled: true,
+      globalScope: 'all_chats' as const,
+      includeDm: true,
+      excludedChatIds: ['oc_excluded'],
+    };
+    // all_chats 外部群：仅 Owner 生效，非 Owner 与缺省均为 false（fail-closed）
+    expect(isGlobalRouterSurface(allChatsCfg, 'oc_any_group', 'group', { isOwner: true })).toBe(true);
+    expect(isGlobalRouterSurface(allChatsCfg, 'oc_any_group', 'group', { isOwner: false })).toBe(false);
+    expect(isGlobalRouterSurface(allChatsCfg, 'oc_any_group', 'group')).toBe(false);
+    // excludedChatIds 即便 Owner 也不生效
+    expect(isGlobalRouterSurface(allChatsCfg, 'oc_excluded', 'group', { isOwner: true })).toBe(false);
+  });
+
+  it('parseExplicitTicketTag 支持 #T-N / #TN / [T-N] / T-N: 并拒绝空正文与代码块', () => {
+    expect(parseExplicitTicketTag('#T-3 帮我补一下单测')).toEqual({ ticketId: 'T-3', strippedText: '帮我补一下单测' });
+    expect(parseExplicitTicketTag('#t12 继续跑构建')).toEqual({ ticketId: 'T-12', strippedText: '继续跑构建' });
+    expect(parseExplicitTicketTag('[T-7] 查下日志')).toEqual({ ticketId: 'T-7', strippedText: '查下日志' });
+    expect(parseExplicitTicketTag('T-9：把 diff 发我')).toEqual({ ticketId: 'T-9', strippedText: '把 diff 发我' });
+    expect(parseExplicitTicketTag('#T-3')).toBeNull();
+    expect(parseExplicitTicketTag('/close #T-3')).toBeNull();
+    expect(parseExplicitTicketTag('```\n#T-3 code\n```')).toBeNull();
+    expect(normalizeTicketId('#t5')).toBe('T-5');
+    expect(normalizeTicketId('T-0')).toBeNull();
+  });
+
+  it('CLI 参数解析支持 route / relay / handback / subscribe / close', () => {
+    const r1 = parseSuperAgentArgs(['route', '--new', '--title', '修登录 bug', '--brief', '查 auth.ts', '--json']);
+    expect(r1.ok && !r1.help && r1.parsed).toMatchObject({
+      action: 'route',
+      json: true,
+      request: { action: 'route', isNew: true, title: '修登录 bug', brief: '查 auth.ts' },
+    });
+
+    const r2 = parseSuperAgentArgs(['relay', '--ticket', 'T-2', '--status', 'completed', '已修完并合并']);
+    expect(r2.ok && !r2.help && r2.parsed.request).toMatchObject({
+      action: 'relay',
+      ticketId: 'T-2',
+      status: 'completed',
+      message: '已修完并合并',
+    });
+
+    const r3 = parseSuperAgentArgs(['handback', '--ticket', 'T-2', '--reason', '属于前端需求', '--message', '改下按钮颜色', '--unsubscribe']);
+    expect(r3.ok && !r3.help && r3.parsed.request).toMatchObject({
+      action: 'handback',
+      ticketId: 'T-2',
+      reason: '属于前端需求',
+      message: '改下按钮颜色',
+      unsubscribe: true,
+    });
+
+    const rNewGrp = parseSuperAgentArgs([
+      'route', '--new', '--origin-chat', 'oc_origin_1', '--new-group', '--group-name', '支付超时专项群', '--group-mode', 'topic',
+      '--title', '排查支付超时', '--brief', '先看近 1h Argos 日志',
+    ]);
+    expect(rNewGrp.ok && !rNewGrp.help && rNewGrp.parsed.request).toMatchObject({
+      action: 'route',
+      isNew: true,
+      originChatId: 'oc_origin_1',
+      createGroup: true,
+      groupName: '支付超时专项群',
+      groupMode: 'topic',
+      title: '排查支付超时',
+    });
+    expect(parseSuperAgentArgs(['route', '--new', '--new-group', '--group-mode', 'invalid']).ok).toBe(false);
+
+    expect(parseSuperAgentArgs(['subscribe', '--kind', 'invalid']).ok).toBe(false);
+    expect(parseSuperAgentArgs(['--help'])).toEqual({ ok: true, help: true });
+    expect(formatSuperAgentResult('status', { enabled: false })).toContain('未开启');
+    expect(formatSuperAgentResult('route', {
+      mode: 'new',
+      createdGroup: true,
+      groupName: '支付超时专项群',
+      ticket: { ticketId: 'T-9', title: '排查支付超时', workerChatId: 'oc_new_9', workerThreadRoot: 'om_9' },
+    })).toContain('新建跟进群：支付超时专项群 (oc_new_9)');
+  });
+});

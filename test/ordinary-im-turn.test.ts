@@ -7,12 +7,15 @@ import { describe, expect, it } from 'vitest';
 import { isOrdinaryImTurnId } from '../src/core/ordinary-im-turn.js';
 
 describe('isOrdinaryImTurnId', () => {
-  it('认 om_ / bmx-recovery- / board: / handoff: 四种前缀', () => {
+  it('认 om_ / bmx-recovery- / board: / handoff: / sa- 稳定回合前缀', () => {
     expect(isOrdinaryImTurnId('om_abc123')).toBe(true);
     expect(isOrdinaryImTurnId('bmx-recovery-550e8400')).toBe(true);
     expect(isOrdinaryImTurnId('board:cli_steward:42')).toBe(true);
     // 跨会话派发交回的 turnId 按 root+命令行稳定，重投/超时重试必须被同一去重围栏认成同一回合。
     expect(isOrdinaryImTurnId('handoff:0123456789abcdef')).toBe(true);
+    // Super-Agent 崩溃恢复复用原始消息/requestId 生成的 turnId，必须由同一 Worker 围栏去重。
+    expect(isOrdinaryImTurnId('sa-pt:om_in_1:T-1')).toBe(true);
+    expect(isOrdinaryImTurnId('sa-ext:req_1')).toBe(true);
   });
 
   it('其它前缀（定时任务、schedule-run、queued 等）和空值都不认', () => {
@@ -22,6 +25,7 @@ describe('isOrdinaryImTurnId', () => {
     expect(isOrdinaryImTurnId('admitted-turn-uuid')).toBe(false);
     expect(isOrdinaryImTurnId('handoff')).toBe(false);
     expect(isOrdinaryImTurnId('handoffx:0123456789abcdef')).toBe(false);
+    expect(isOrdinaryImTurnId('sax:req_1')).toBe(false);
     expect(isOrdinaryImTurnId('')).toBe(false);
     expect(isOrdinaryImTurnId(undefined)).toBe(false);
     expect(isOrdinaryImTurnId(null)).toBe(false);
