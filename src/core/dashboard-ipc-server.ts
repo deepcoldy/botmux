@@ -64,6 +64,19 @@ import { REPLY_FOOTER_KEYS, normalizeReplyFooter, type ReplyFooterPreferences } 
 import { cliReportsStatuslineQuota } from '../services/statusline-snapshot.js';
 import { resumeSuccessMessage } from './resume-result-message.js';
 import { boardErrorStatus, type BoardCliRequest, type DecisionBoardService } from './decision-board/service.js';
+import {
+  SUPERAGENT_EXTERNAL_INBOUND_ROUTE,
+  SUPERAGENT_IPC_MAX_BYTES,
+  SUPERAGENT_ROUTER_CALLBACK_ROUTE,
+  SUPERAGENT_WORKER_DELIVER_ROUTE,
+  superAgentErrorStatus,
+  type SuperAgentExternalInboundPayload,
+  type SuperAgentRouterCallbackPayload,
+  type SuperAgentService,
+  type SuperAgentWorkerDeliverPayload,
+} from './superagent/service.js';
+import type { SuperAgentCliRequest } from './superagent/model.js';
+import { currentGatewayCallerOpenId } from './gateway-turn-caller.js';
 import { hasPendingSessionTurns } from './session-turn-queue.js';
 import { authorizeTaskRoutingSessionAction, type TaskRoutingSessionAction } from './task-routing/authority.js';
 import {
@@ -1781,7 +1794,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // 该会话的 rotating per-turn
   // capability 并绑定到 URL 里的 sessionId（同 /api/asks 姿势）——capability 只
   // 证明「我是这个会话当前这一轮的 CLI」，选不了别的会话。
-  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|task-routing|project-dispatch-policy|continuation|self-continue|dispatch-handoff|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status|auth-check|native-gateway-send)$/.test(pathname)) return true;
+  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|superagent|task-routing|project-dispatch-policy|continuation|self-continue|dispatch-handoff|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status|auth-check|native-gateway-send)$/.test(pathname)) return true;
   // UserPromptSubmit hook 的 envelope claim：沙箱内 hook 读不到 host secret，
   // 走 body 里的 per-turn capability；handler 内 sessionCliIpcAuth 绑定到 URL 的
   // sessionId + 按 managedTurnOrigin.turnId 权威取（同 /close 姿势）。
@@ -3071,6 +3084,10 @@ export function setCardClickTurnPoster(
 let decisionBoardService: DecisionBoardService | null = null;
 /** daemon 启动时注入（只有 daemon 进程会写看板；core-only / 测试缺省为 null → 503）。 */
 export function setDecisionBoardService(service: DecisionBoardService | null): void { decisionBoardService = service; }
+
+let superAgentService: SuperAgentService | null = null;
+/** daemon 启动时注入 Super-Agent 服务。 */
+export function setSuperAgentService(service: SuperAgentService | null): void { superAgentService = service; }
 
 ipcRoute('GET', '/api/sessions/:sessionId/turns/:turnId/result', (req, res, params) => {
   if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { status: 'unavailable', reason: 'trusted_host_required' });
@@ -8752,6 +8769,94 @@ ipcRoute('POST', '/api/sessions/:sessionId/decision-board', async (req, res, par
     return jsonRes(res, 200, { ok: true, ...result });
   } catch (error) {
     const mapped = boardErrorStatus(error);
+    return jsonRes(res, mapped.status, { ok: false, error: mapped.error, message: mapped.message });
+  }
+});
+
+/** `botmux superagent …`：会话内 CLI，用本会话轮换的 capability 鉴权（同 /decision-board）。 */
+ipcRoute('POST', '/api/sessions/:sessionId/superagent', async (req, res, params) => {
+  const body = await readJsonBody<Record<string, unknown>>(req, SUPERAGENT_IPC_MAX_BYTES).catch(() => undefined);
+  const ds = findActiveBySessionId(params.sessionId);
+  const auth = sessionCliIpcAuth(req, ds, params.sessionId, body);
+  if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
+  if (!ds) return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
+  if (ds.larkAppId !== cachedLarkAppId) return jsonRes(res, 403, { ok: false, error: 'session_bot_mismatch' });
+  if (ds.session.assistantOwnerOpenId) return jsonRes(res, 403, { ok: false, error: 'superagent_unavailable_in_assistant_mode' });
+  const service = superAgentService;
+  if (!service) return jsonRes(res, 503, { ok: false, error: 'superagent_unavailable' });
+  const callerOpenId = ds.managedTurnOrigin?.turnId
+    ? currentGatewayCallerOpenId(ds, ds.managedTurnOrigin.turnId)
+    : undefined;
+  try {
+    const result = await service.handleCli((body ?? {}) as unknown as SuperAgentCliRequest, {
+      sessionId: ds.session.sessionId,
+      larkAppId: ds.larkAppId,
+      chatId: ds.chatId,
+      ...(ds.session.chatType ? { chatType: ds.session.chatType } : {}),
+      ...(ds.scope ?? ds.session.scope ? { scope: ds.scope ?? ds.session.scope } : {}),
+      ...(ds.session.rootMessageId ? { rootMessageId: ds.session.rootMessageId } : {}),
+      ...(ds.session.ownerOpenId ? { ownerOpenId: ds.session.ownerOpenId } : {}),
+      ...(callerOpenId ? { callerOpenId } : {}),
+      ...(ds.managedTurnOrigin?.turnId ? { turnId: ds.managedTurnOrigin.turnId } : {}),
+      ...(ds.workingDir || ds.session.workingDir ? { workingDir: ds.workingDir || ds.session.workingDir } : {}),
+    });
+    return jsonRes(res, 200, { ok: true, ...result });
+  } catch (error) {
+    const mapped = superAgentErrorStatus(error);
+    return jsonRes(res, mapped.status, { ok: false, error: mapped.error, message: mapped.message });
+  }
+});
+
+/** 跨 daemon Worker 投递（host HMAC 鉴权，由同机 Router daemon 调用）。 */
+ipcRoute('POST', SUPERAGENT_WORKER_DELIVER_ROUTE, async (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  const body = await readJsonBody<SuperAgentWorkerDeliverPayload>(req, SUPERAGENT_IPC_MAX_BYTES).catch(() => undefined);
+  if (!body || !body.workerChatId || (!body.workerThreadRoot && !body.workerSessionId) || !body.prompt) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_worker_deliver_payload' });
+  }
+  const service = superAgentService;
+  if (!service) return jsonRes(res, 503, { ok: false, error: 'superagent_unavailable' });
+  try {
+    const result = await service.handleWorkerDeliver(body);
+    return jsonRes(res, 200, { ok: true, ...result });
+  } catch (error) {
+    const mapped = superAgentErrorStatus(error);
+    return jsonRes(res, mapped.status, { ok: false, error: mapped.error, message: mapped.message });
+  }
+});
+
+/** 跨 daemon Worker 回传给 Router（relay / handback，host HMAC 鉴权）。 */
+ipcRoute('POST', SUPERAGENT_ROUTER_CALLBACK_ROUTE, async (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  const body = await readJsonBody<SuperAgentRouterCallbackPayload>(req, SUPERAGENT_IPC_MAX_BYTES).catch(() => undefined);
+  if (!body || !body.routerAppId || (body.kind !== 'relay' && body.kind !== 'handback')) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_router_callback_payload' });
+  }
+  const service = superAgentService;
+  if (!service) return jsonRes(res, 503, { ok: false, error: 'superagent_unavailable' });
+  try {
+    const result = await service.handleRouterCallback(body);
+    return jsonRes(res, 200, { ok: true, ...result });
+  } catch (error) {
+    const mapped = superAgentErrorStatus(error);
+    return jsonRes(res, mapped.status, { ok: false, error: mapped.error, message: mapped.message });
+  }
+});
+
+/** 通用外部渠道入站路由（host HMAC 鉴权，由本机 Dashboard `/api/superagent/external/inbound` 转发）。 */
+ipcRoute('POST', SUPERAGENT_EXTERNAL_INBOUND_ROUTE, async (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  const body = await readJsonBody<SuperAgentExternalInboundPayload>(req, SUPERAGENT_IPC_MAX_BYTES).catch(() => undefined);
+  if (!body || !body.externalChatId || !body.externalThreadId) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_external_inbound_payload' });
+  }
+  const service = superAgentService;
+  if (!service) return jsonRes(res, 503, { ok: false, error: 'superagent_unavailable' });
+  try {
+    const result = await service.handleExternalInbound(body);
+    return jsonRes(res, 200, { ok: true, ...result });
+  } catch (error) {
+    const mapped = superAgentErrorStatus(error);
     return jsonRes(res, mapped.status, { ok: false, error: mapped.error, message: mapped.message });
   }
 });
@@ -17235,6 +17340,14 @@ botConfigPutRoute<{ taskRouting?: unknown }>('/api/bot-task-routing', 'taskRouti
     return parsed.ok ? fieldOk(parsed.value) : fieldInvalid(parsed.reason);
   },
   respond: value => ({ ok: true, taskRouting: value ?? null }),
+});
+
+botConfigPutRoute<{ superAgent?: unknown }>('/api/bot-super-agent', 'superAgent', {
+  normalize: (body, spec) => {
+    const parsed = coerceConfigValue(spec, JSON.stringify(body.superAgent ?? null));
+    return parsed.ok ? fieldOk(parsed.value) : fieldInvalid(parsed.reason);
+  },
+  respond: value => ({ ok: true, superAgent: value ?? null }),
 });
 
 async function oncallTargetPresentation() {

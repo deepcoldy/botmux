@@ -784,8 +784,88 @@ import {
   snapshotAllFinalOutputDeliveries,
 } from './core/final-output-delivery-drain.js';
 import { createProductionDraftLaunchDeps, createProductionWorkflowDraftService, installWorkflowDraftService } from './core/workflow-draft-daemon.js';
-import { AbortDeadlineError, hasExactSafeJsonKeys, ipcRoute, isTrustedHostIpcRequest, JsonBodyTooLargeError, jsonRes, readJsonBody, runWithAbortDeadline, setBotName, setLarkAppId, setDecisionBoardService, setProjectCardRuntimeObserver, startIpcServer, setBotRenamer, setBotAvatarChanger, setBotDescriptionManager, armCoreOnlyReadinessGate, setCoreOnlyReady, setSupervisorShutdownHandler, setCrossPrincipalInterruptionDisableHandler, setDurableSessionLifecycleHandler, setDurableSessionListHandler, setDurableSessionSendHandler, setInternalTaskControlHandler, setInternalTaskReportHandler, setInternalTaskAuthorityResolver, resolveRegisteredInternalTaskAuthority, setCardClickTurnPoster, productionWorkflowDraftClarifier, productionWorkflowDraftProjects, productionWorkflowDraftSessionBinder, sessionCliIpcAuth, type DurableSessionSendRequest, type DurableSessionSendResult } from './core/dashboard-ipc-server.js';
+import { AbortDeadlineError, hasExactSafeJsonKeys, ipcRoute, isTrustedHostIpcRequest, JsonBodyTooLargeError, jsonRes, readJsonBody, runWithAbortDeadline, setBotName, setLarkAppId, setDecisionBoardService, setSuperAgentService, setProjectCardRuntimeObserver, startIpcServer, setBotRenamer, setBotAvatarChanger, setBotDescriptionManager, armCoreOnlyReadinessGate, setCoreOnlyReady, setSupervisorShutdownHandler, setCrossPrincipalInterruptionDisableHandler, setDurableSessionLifecycleHandler, setDurableSessionListHandler, setDurableSessionSendHandler, setInternalTaskControlHandler, setInternalTaskReportHandler, setInternalTaskAuthorityResolver, resolveRegisteredInternalTaskAuthority, setCardClickTurnPoster, productionWorkflowDraftClarifier, productionWorkflowDraftProjects, productionWorkflowDraftSessionBinder, sessionCliIpcAuth, type DurableSessionSendRequest, type DurableSessionSendResult } from './core/dashboard-ipc-server.js';
 import { assertSelfContinueTurnCurrent, admitSelfContinueTurn, SelfContinueAdmissionController, normalizeSelfContinueKey, resolveSelfContinueDeliveryTarget } from './core/self-continue-budget.js';
+import {
+  SUPERAGENT_ROUTER_CALLBACK_ROUTE,
+  SUPERAGENT_WORKER_DELIVER_ROUTE,
+  createSuperAgentService,
+  type SuperAgentService,
+} from './core/superagent/service.js';
+import { botHasConfiguredAllowlist } from './core/bot-allowlist.js';
+import { isSuperAgentDmConversationMode } from './core/superagent/model.js';
+import { createChatWithUuid, transferChatOwner } from './services/groups-store.js';
+
+let activeSuperAgentService: SuperAgentService | null = null;
+
+/** Super-Agent 对话模式统一入站分流（Fast Path 直通 + 统一全局 Router 跨群汇聚，含延迟附件下载透传）。 */
+async function tryDispatchSuperAgentInbound(
+  ctx: Parameters<typeof markIngressAdmitted>[0],
+  input: {
+    larkAppId: string;
+    chatId: string;
+    chatType: 'group' | 'p2p';
+    scope: 'thread' | 'chat';
+    messageId: string;
+    rootId?: string;
+    parentId?: string;
+    text: string;
+    senderOpenId?: string;
+    resources?: MessageResource[];
+    preDownloadedAttachments?: LarkAttachment[];
+  },
+): Promise<boolean> {
+  if (!activeSuperAgentService) return false;
+  const formatResolved = (attachments: LarkAttachment[]) => {
+    if (attachments.length === 0) return undefined;
+    const block = formatAttachmentsHint(attachments, localeForBot(input.larkAppId));
+    if (!block) return undefined;
+    const summary = attachments
+      .map(a => (a.type === 'image' ? '图片' : a.type === 'video' ? '视频' : (a.name || '文件')))
+      .join('、');
+    return { count: attachments.length, block, summary };
+  };
+  const hasPreDownloaded = Boolean(input.preDownloadedAttachments && input.preDownloadedAttachments.length > 0);
+  const hasResources = Boolean(input.resources && input.resources.length > 0);
+  const resolveAttachments = hasPreDownloaded
+    ? async () => formatResolved(input.preDownloadedAttachments!)
+    : hasResources
+      ? async () => {
+          const assistantSpawn = resolveAssistantSpawn(input.larkAppId, input.chatId, input.chatType, input.senderOpenId);
+          const { attachments } = assistantSpawn.kind === 'owner'
+            ? await downloadResources(input.larkAppId, input.messageId, input.resources!, input.senderOpenId, assistantSpawn.openId)
+            : await downloadResources(input.larkAppId, input.messageId, input.resources!, input.senderOpenId);
+          return formatResolved(attachments);
+        }
+      : undefined;
+
+  // 斜杠形状的文本（含 classifySlash 判为 forward/未知、需透传给 CLI 的命令）绝不进
+  // Super-Agent 分流，避免被汇聚/直通劫持；注册的 daemon 命令在调用本钩子前已处理并 return。
+  const looksLikeSlashCommand = /^\s*\//.test(input.text ?? '');
+  let result: Awaited<ReturnType<NonNullable<typeof activeSuperAgentService>['tryHandleInbound']>>;
+  try {
+    result = await activeSuperAgentService.tryHandleInbound({
+      routerAppId: input.larkAppId,
+      chatId: input.chatId,
+      chatType: input.chatType,
+      routingScope: input.scope,
+      messageId: input.messageId,
+      ...(input.rootId ? { rootId: input.rootId } : {}),
+      ...(input.parentId ? { parentId: input.parentId } : {}),
+      text: input.text,
+      ...(input.senderOpenId ? { senderOpenId: input.senderOpenId } : {}),
+      ...(resolveAttachments ? { resolveAttachments } : {}),
+      isSlashCommand: looksLikeSlashCommand,
+    });
+  } catch (err) {
+    // Super-Agent 存储/编排异常不得拖垮普通会话管线：记录后按「未接管」回落原路径。
+    logger.warn(`[superagent] inbound dispatch failed for ${input.messageId} on ${input.larkAppId}, falling back to normal pipeline: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
+  if (!result.handled) return false;
+  markIngressAdmitted(ctx);
+  return true;
+}
 import { setDeviceIsolationDaemonIdentity } from './core/device-isolation-daemon.js';
 import { currentDeviceIsolationFreezeLease } from './core/device-isolation-activation.js';
 import { reconcileContainmentHandlesOnBoot } from './core/mojo-containment.js';
@@ -915,6 +995,7 @@ import {
   closeCliMismatchedSessionsForBot,
   resolveScheduledTaskExecutionPosition,
   promptHookRunsInCli,
+  setSuperAgentContextBlockProvider,
 } from './core/session-manager.js';
 import { refreshFederationHubRosters } from './services/federation-hub-roster.js';
 import { notifyHubIdentityConflicts } from './services/federation-membership-store.js';
@@ -1431,7 +1512,7 @@ import {
   markPassthroughActivity,
   stampHumanActivity,
 } from './core/session-activity.js';
-import { isTurnOutcomeExcluded, nextTurnInputOrder, noteHumanTurnBlockResolved, noteTurnBlockedAndSettle, noteTurnInputActivity, noteTurnStarted, turnDispatchedAt } from './core/turn-outcome.js';
+import { isTurnBlocked, isTurnOutcomeExcluded, nextTurnInputOrder, noteHumanTurnBlockResolved, noteTurnBlockedAndSettle, noteTurnInputActivity, noteTurnStarted, turnDispatchedAt, turnFinalText } from './core/turn-outcome.js';
 import { hasBlockingTurnDeliveryBlock } from './core/session-task-status.js';
 import { emitSessionLifecycleHook } from './services/session-lifecycle-hooks.js';
 import { botAutoWorktreeEnabled } from './services/default-worktree.js';
@@ -31186,6 +31267,14 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   if (
     chatType === 'p2p'
     && getBot(larkAppId).config.p2pMode === 'group'
+    && !isSuperAgentDmConversationMode(getBot(larkAppId).config.superAgent, {
+      chatId,
+      dmOpen: getBot(larkAppId).config.p2pOpen === true || !botHasConfiguredAllowlist(getBot(larkAppId)),
+      isOwner: (() => {
+        const senderOpenId = data?.sender?.sender_id?.open_id;
+        return !!senderOpenId && getDashboardAdminOpenIds(larkAppId).includes(senderOpenId);
+      })(),
+    })
     && !ctx.sessionGroupBirth
     && !ctx.oncallPrivateIntake
     && !substituteTrigger
@@ -31801,6 +31890,27 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     promptContent: content,
     promptAttachments: resources.map(r => ({ type: r.type, name: r.name })),
   })) {
+    return;
+  }
+  if (
+    !isBareForceTopic
+    && !newTopicCommandPrompt
+    && !workflowGrillPrompt
+    && !messageListener
+    && !ctx.completionProposalContinuation
+    && await tryDispatchSuperAgentInbound(ctx, {
+      larkAppId,
+      chatId,
+      chatType,
+      scope,
+      messageId,
+      rootId: parsed.rootId,
+      parentId: parsed.parentId,
+      text: content,
+      senderOpenId,
+      resources,
+    })
+  ) {
     return;
   }
   // 种子 = 闸刚校验的 content。纯 `/t` 与会话群出生轮不过 prompt 闸；免@ 命令模板、
@@ -35116,6 +35226,29 @@ async function handleThreadReplyAdmittedInner(
   }
   if (!crossChatFollowUpIsCurrent(ctx)) return;
   if (effortSessionIsCurrent && !effortSessionIsCurrent()) return;
+  if (
+    ctxChatId
+    && !workflowHandoff
+    && !ctx.completionProposalContinuation
+    && !ctx.crossChatThreadFollowUp
+    && !ctx.messageListener
+    && !threadCommandPrompt
+    && await tryDispatchSuperAgentInbound(ctx, {
+      larkAppId,
+      chatId: ctxChatId,
+      chatType: ctxChatType,
+      scope,
+      messageId: parsed.messageId,
+      rootId: parsed.rootId,
+      parentId: parsed.parentId,
+      text: parsed.content,
+      senderOpenId: quotaSenderOpenId,
+      resources,
+      ...(prepared?.attachments ? { preDownloadedAttachments: prepared.attachments } : {}),
+    })
+  ) {
+    return;
+  }
   // Topic session continuity (core/topic-session-continuity.ts). A topic whose
   // session was closed used to get a brand-new CLI session on the next message,
   // so a lead's `dispatch --into` follow-up reached an executor with no memory
@@ -44307,6 +44440,184 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   });
   setDecisionCardService(decisionBoard);
 
+  // Super-Agent 全局路由服务（默认关闭；只有 superAgent.enabled === true 时才激活入站拦截与懒建库）
+  const superAgent = createSuperAgentService({
+    larkAppId: cfg.larkAppId,
+    dataDir: config.session.dataDir,
+    getConfig: () => getBot(cfg.larkAppId).config.superAgent,
+    isOwnerOpenId: openId => !!openId && getDashboardAdminOpenIds(cfg.larkAppId).includes(openId),
+    getRouterOwnerOpenId: () => getDashboardAdminOpenIds(cfg.larkAppId)[0],
+    // 私聊对任意人开放（p2pOpen 或未配白名单的 open 模式）时，Super-Agent 的 DM 面
+    // 与管理 CLI 必须再叠加 Owner 闸，防止非 Owner 私聊看到/操作全局工单。
+    isDmOpenToEveryone: () => {
+      const bot = getBot(cfg.larkAppId);
+      return bot.config.p2pOpen === true || !botHasConfiguredAllowlist(bot);
+    },
+    sendText: (chatId, text, uuid) => sendMessage(cfg.larkAppId, chatId, text, 'text', uuid),
+    sendCard: (chatId, cardJson, uuid) => sendMessage(cfg.larkAppId, chatId, cardJson, 'interactive', uuid),
+    getBrand: () => getBotBrand(cfg.larkAppId),
+    getChatMode: chatId => getChatMode(cfg.larkAppId, chatId),
+    getRegularGroupMode: chatId => resolveRegularGroupMode(cfg.larkAppId, chatId),
+    createWorkerGroup: async input => {
+      const ownerOpenId = input.ownerOpenId || getDashboardAdminOpenIds(cfg.larkAppId)[0];
+      const created = await createChatWithUuid(cfg.larkAppId, {
+        name: input.name,
+        botIds: [input.workerAppId],
+        userIds: ownerOpenId ? [ownerOpenId] : [],
+        ...(input.chatMode ? { chatMode: input.chatMode } : {}),
+        uuid: input.uuid,
+      });
+      if (ownerOpenId && !created.invalidUserIds.includes(ownerOpenId)) {
+        const transferred = await transferChatOwner(cfg.larkAppId, created.chatId, ownerOpenId);
+        if (!transferred.ok) {
+          logger.warn(`[superagent:${cfg.larkAppId}] transferChatOwner(${created.chatId}) failed: ${transferred.error}`);
+        }
+      }
+      return { chatId: created.chatId };
+    },
+    resolveThreadId: async messageId => {
+      const detail = await getMessageDetail(cfg.larkAppId, messageId, { userCardContent: false, timeoutMs: 5_000 });
+      const tid = detail?.items?.[0]?.thread_id;
+      return typeof tid === 'string' && tid.startsWith('omt_') ? tid : undefined;
+    },
+    replyText: (targetMessageId, text, replyInThread, uuid) =>
+      replyMessage(cfg.larkAppId, targetMessageId, text, 'text', replyInThread ?? false, uuid),
+    replyCard: (targetMessageId, cardJson, replyInThread, uuid) =>
+      replyMessage(cfg.larkAppId, targetMessageId, cardJson, 'interactive', replyInThread ?? false, uuid),
+    deliverLocalWorkerTurn: input => withBotTurnAdmission(cfg.larkAppId, () => deliverOwnerBatchTurn({
+      larkAppId: cfg.larkAppId,
+      chatId: input.chatId,
+      turnId: input.turnId,
+      prompt: input.prompt,
+      announcement: { texts: [], images: [] },
+      attachments: [],
+      ...(input.ownerOpenId ? { ownerOpenId: input.ownerOpenId } : {}),
+      sessionTitle: input.sessionTitle ?? 'Super-Agent 子线程',
+      ...(input.threadRootId ? { threadRootId: input.threadRootId } : {}),
+      ...(input.resumeSessionId ? { resumeClosedSessionId: input.resumeSessionId } : {}),
+      ...(input.workingDir ? { workingDir: input.workingDir } : {}),
+    }, activeSessions, refreshCliVersion, {
+      prepareTurnIdentity: (session, turnId) => prepareTurnCliIdentity(session, turnId),
+    })),
+    deliverLocalRouterTurn: input => withBotTurnAdmission(cfg.larkAppId, () => deliverOwnerBatchTurn({
+      larkAppId: cfg.larkAppId,
+      chatId: input.chatId,
+      turnId: input.turnId,
+      prompt: input.prompt,
+      announcement: { texts: [], images: [] },
+      attachments: [],
+      ...(input.ownerOpenId ? { ownerOpenId: input.ownerOpenId } : {}),
+      sessionTitle: input.sessionTitle ?? 'Super-Agent 全局路由',
+    }, activeSessions, refreshCliVersion, {
+      prepareTurnIdentity: (session, turnId) => prepareTurnCliIdentity(session, turnId),
+    })),
+    deliverPeerWorkerTurn: async (targetAppId, payload) => {
+      const peer = findOnlineDaemon(targetAppId, config.session.dataDir);
+      if (!peer) return { ok: false, error: `目标子 Bot ${targetAppId} daemon 不在线` };
+      const resp = await fetchDaemonIpc(peer.ipcPort, SUPERAGENT_WORKER_DELIVER_ROUTE, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(15_000),
+      });
+      const body = await resp.json().catch(() => ({})) as { ok?: boolean; sessionId?: string; message?: string; error?: string };
+      return resp.ok && body.ok
+        ? { ok: true, ...(body.sessionId ? { sessionId: body.sessionId } : {}) }
+        : { ok: false, error: body.message ?? body.error ?? `HTTP ${resp.status}` };
+    },
+    forwardRouterCallback: async (routerAppId, payload) => {
+      const peer = findOnlineDaemon(routerAppId, config.session.dataDir);
+      if (!peer) return { ok: false, status: 503, body: { ok: false, error: 'router_daemon_offline', message: `Router Bot ${routerAppId} daemon 不在线` } };
+      const resp = await fetchDaemonIpc(peer.ipcPort, SUPERAGENT_ROUTER_CALLBACK_ROUTE, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(15_000),
+      });
+      const body = await resp.json().catch(() => ({})) as Record<string, unknown>;
+      return { ok: resp.ok && body.ok === true, status: resp.status, body };
+    },
+    listPeerSessions: async (opts) => {
+      const daemons = listOnlineDaemons(config.session.dataDir).filter(
+        d => !opts?.botAppId || d.larkAppId === opts.botAppId,
+      );
+      const settled = await Promise.allSettled(
+        daemons.map(async (d) => {
+          const resp = await fetchDaemonIpc(d.ipcPort, '/api/sessions', {
+            method: 'GET',
+            signal: AbortSignal.timeout(3_000),
+          });
+          if (!resp.ok) return [];
+          const body = await resp.json().catch(() => ({})) as { sessions?: Array<Record<string, unknown>> };
+          const rows = Array.isArray(body.sessions) ? body.sessions : [];
+          return rows
+            .filter(r => typeof r.sessionId === 'string' && typeof r.chatId === 'string')
+            // /api/sessions 行 status 是运行时态（working/idle/starting/dormant/closed），
+            // 没有字面 'active'；默认只排除终态 closed，--all 才包含已关闭会话。
+            .filter(r => opts?.includeClosed || r.status !== 'closed')
+            .map(r => {
+              const rawRoot = typeof r.rootMessageId === 'string' && /^om_[A-Za-z0-9_-]+$/.test(r.rootMessageId)
+                ? r.rootMessageId
+                : undefined;
+              const rawChatType: 'p2p' | 'group' | undefined = r.chatType === 'p2p'
+                ? 'p2p'
+                : (r.chatType === 'group' ? 'group' : undefined);
+              const rawScope: 'thread' | 'chat' | undefined = r.scope === 'thread'
+                ? 'thread'
+                : (r.scope === 'chat' ? 'chat' : undefined);
+              const lastActiveAt = typeof r.lastMessageAt === 'number'
+                ? r.lastMessageAt
+                : (typeof r.createdAt === 'number' ? r.createdAt : undefined);
+              return {
+                sessionId: String(r.sessionId),
+                larkAppId: typeof r.larkAppId === 'string' && r.larkAppId ? r.larkAppId : d.larkAppId,
+                botName: (typeof r.botName === 'string' && r.botName) || d.botName || undefined,
+                chatId: String(r.chatId),
+                chatName: typeof r.chatName === 'string' && r.chatName ? r.chatName : undefined,
+                chatType: rawChatType,
+                scope: rawScope,
+                rootMessageId: rawRoot,
+                title: typeof r.title === 'string' && r.title ? r.title : undefined,
+                workingDir: typeof r.workingDir === 'string' && r.workingDir ? r.workingDir : undefined,
+                status: typeof r.status === 'string' ? r.status : undefined,
+                lastActiveAt,
+              };
+            });
+        }),
+      );
+      return settled.flatMap(r => (r.status === 'fulfilled' ? r.value : []));
+    },
+    log: (level, message) => (level === 'warn' ? logger.warn(message) : logger.info(message)),
+  });
+  activeSuperAgentService = superAgent;
+  setSuperAgentService(superAgent);
+  superAgent.startRecovery();
+  setSuperAgentContextBlockProvider(input => (
+    input.larkAppId === cfg.larkAppId ? superAgent.renderContextBlock(input) : ''
+  ));
+  // Super-Agent 子 Worker 宿主兜底自动回传：若绑定活跃工单的 Worker 结束本轮（交付或举手），
+  // 但本轮未显式调用 `botmux superagent relay` / `handback`，则自动把最终答复同步回主入口。
+  onSessionTaskEvent(({ chatId, sessionId }) => {
+    const ds = findActiveBySessionId(sessionId);
+    if (!ds || ds.session.larkAppId !== cfg.larkAppId) return;
+    const lastTurn = ds.session.lastTurn;
+    if (!lastTurn) return;
+    const blocked = isTurnBlocked(ds, lastTurn.turnId, lastTurn.dispatchAttempt);
+    if (lastTurn.outcome !== 'delivered' && !blocked) return;
+    const text = turnFinalText(ds, lastTurn.turnId, config.session.dataDir) ?? lastTurn.summary;
+    if (!text?.trim()) return;
+    void superAgent.onWorkerTurnSettled({
+      sessionId,
+      chatId: ds.session.chatId ?? chatId,
+      rootMessageId: ds.session.rootMessageId,
+      turnId: lastTurn.turnId,
+      outcome: lastTurn.outcome,
+      startedAt: lastTurn.startedAt,
+      settledAt: lastTurn.at,
+      finalText: text,
+      blocked,
+    }).catch(err => logger.warn(`[superagent] auto-relay fallback failed: ${err instanceof Error ? err.message : String(err)}`));
+  });
 
   // 「自动发现可以关的项」：管家开了这个开关才真正干活（sweepHints 内部判断），没开的 bot 每轮只读一次配置。
   // 5 分钟一轮：PR 合入后十来分钟内出提示（开着的 PR 每 10 分钟最多查一次，见 github-pr-state.ts），

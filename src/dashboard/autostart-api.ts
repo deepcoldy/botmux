@@ -9,7 +9,10 @@ import {
 } from '../autostart.js';
 
 const execFileAsync = promisify(execFile);
-const AUTOSTART_TIMEOUT_MS = 15_000;
+// Must exceed the CLI's own autostart-lock wait (10s) plus process startup and
+// the critical-section launchctl calls, so the Dashboard timer never SIGTERMs
+// the child while it holds the lock / is mid-write.
+const AUTOSTART_TIMEOUT_MS = 30_000;
 
 export type DashboardAutostartErrorCode =
   | 'command_failed'
@@ -104,8 +107,12 @@ export function createDashboardAutostartController(input: {
             '当前平台不支持开机自启',
           );
         }
-        if (before.enabled === enabled) return before;
-
+        // Always run the CLI for an explicit toggle. The file-based `inspect`
+        // cannot see an orphaned launchd registration (e.g. both plists removed
+        // but the watchdog still loaded), so an equality short-circuit would skip
+        // the idempotent cleanup; likewise Enable must reconcile a partial
+        // watchdog-only install. The CLI commands are idempotent and verify the
+        // result themselves.
         await run(enabled);
         const after = await inspect();
         if (after.enabled !== enabled) {

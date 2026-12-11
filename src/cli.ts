@@ -3883,7 +3883,7 @@ async function startConfiguredFleet(
         // from the unit. Reuse the login-shell PATH already probed before lock.
         loginShellPath: autostartHookFileExists() ? startLoginShellPath : undefined,
       })) {
-    console.log(`   autostart 主 unit 已同步到当前启动路径`);
+    console.log(`   autostart 启动项已同步到当前启动路径`);
   }
   // NOT UNDER systemd. Nobody reads a dashboard link at boot, and this poll waits
   // up to DASHBOARD_READY_WAIT_MS (90s) — exactly the DefaultTimeoutStartUSec on a
@@ -4307,6 +4307,13 @@ async function cmdRestart(): Promise<void> {
     }, { maxWaitMs: 5_000 });
 
     await reconcilePluginServicesForCli(undefined, { autoOnly: true });
+    console.log('✅ daemon 已重启');
+    // Keep the boot-hook refresh INSIDE the fleet mutation lock (the base
+    // ordering): this serializes it against concurrent `restart`/`stop` so a
+    // stale older restart cannot write its old launch path last and a delayed
+    // refresh cannot race an intentional `stop`. refresh takes the separate
+    // autostart lock with a BOUNDED wait and skips on contention, so it cannot
+    // extend the fleet-lock hold enough to make a concurrent `stop` time out.
     if (refreshAutostart({
       pkgRoot: PKG_ROOT,
       configDir: CONFIG_DIR,
@@ -4316,9 +4323,8 @@ async function cmdRestart(): Promise<void> {
       // Probed above, outside this lock.
       loginShellPath: autostartHookFileExists() ? restartLoginShellPath : undefined,
     })) {
-      console.log(`autostart 主 unit 已同步到当前启动路径`);
+      console.log(`autostart 启动项已同步到当前启动路径`);
     }
-    console.log('✅ daemon 已重启');
   }, { maxWaitMs: 5_000 });
   // WeCom members, after the health gate above and outside the lock (it waits,
   // and reads nothing the lock protects). Silent without WeCom members.
@@ -7693,7 +7699,7 @@ async function noteTurnFinalOutsideReplyCard(
 async function postSessionCliIpc(
   ipcPort: number,
   sessionId: string,
-  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
+  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
   payload: Record<string, unknown>,
   signal?: AbortSignal,
   opts?: { originClaim?: RelayedTurnReplyClientClaim | null; relayHeaders?: Record<string, string> },
@@ -8474,6 +8480,50 @@ async function cmdBoard(argv: string[]): Promise<void> {
   }
   const { ok: _ok, ...result } = body;
   console.log(json ? JSON.stringify(result, null, 2) : formatBoardResult(action, result));
+}
+
+async function cmdSuperAgent(argv: string[]): Promise<void> {
+  const { SUPERAGENT_CLI_USAGE, formatSuperAgentResult, parseSuperAgentArgs } = await import('./cli/superagent-command.js');
+  const parsed = parseSuperAgentArgs(argv);
+  if (!parsed.ok) {
+    console.error(`botmux superagent: ${parsed.error}`);
+    console.error('运行 `botmux superagent --help` 查看用法。');
+    process.exitCode = 2;
+    return;
+  }
+  if (parsed.help) {
+    console.log(SUPERAGENT_CLI_USAGE);
+    return;
+  }
+  const { action, json, request } = parsed.parsed;
+  const sid = parsed.parsed.sessionId ?? findAncestorSessionId();
+  if (!sid) {
+    console.error('无法推断 session-id；请在 bot 会话内运行，或传 --session-id。');
+    process.exitCode = 1;
+    return;
+  }
+  const session = loadSessions().get(sid);
+  if (!session?.larkAppId) {
+    console.error(`未找到可用 session ${sid}`);
+    process.exitCode = 1;
+    return;
+  }
+  const daemon = findDaemon(session.larkAppId);
+  const ipcPort = resolveDaemonIpcPort(daemon?.ipcPort, process.env.BOTMUX_DAEMON_IPC_PORT);
+  if (!ipcPort) {
+    console.error('当前 Bot daemon 不在线。');
+    process.exitCode = 1;
+    return;
+  }
+  const response = await postSessionCliIpc(ipcPort, session.sessionId, 'superagent', request as unknown as Record<string, unknown>);
+  const body = await response.json().catch(() => ({})) as Record<string, unknown> & { ok?: boolean; error?: string; message?: string };
+  if (!response.ok || !body.ok) {
+    console.error(`botmux superagent ${action} 失败: ${body.message ?? body.error ?? `HTTP ${response.status}`}`);
+    process.exitCode = 1;
+    return;
+  }
+  const { ok: _ok, ...result } = body;
+  console.log(json ? JSON.stringify(result, null, 2) : formatSuperAgentResult(action, result));
 }
 
 async function cmdProject(argv: string[]): Promise<void> {
@@ -26833,6 +26883,7 @@ switch (command) {
   case 'manager':  await cmdChatManager(process.argv.slice(3)); break;
   case 'project':  await cmdProject(process.argv.slice(3)); break;
   case 'board':    await cmdBoard(process.argv.slice(3)); break;
+  case 'superagent': await cmdSuperAgent(process.argv.slice(3)); break;
   case 'owner-board': {
     const { runOwnerBoardCommand } = await import('./cli/owner-board-command.js');
     process.exitCode = await runOwnerBoardCommand(process.argv.slice(3));
@@ -26906,9 +26957,23 @@ switch (command) {
       // the user's tool dirs from the unit.
       loginShellPath: resolveLoginShellPath(),
     };
-    if (sub === 'enable' || sub === 'install') enableAutostart(opts);
-    else if (sub === 'disable' || sub === 'uninstall') disableAutostart(opts);
-    else autostartStatus(opts);
+    if (sub === 'enable' || sub === 'install') {
+      try {
+        enableAutostart(opts);
+      } catch (error) {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exitCode = 1;
+      }
+    } else if (sub === 'disable' || sub === 'uninstall') {
+      try {
+        disableAutostart(opts);
+      } catch (error) {
+        // A failed launchd unload must be a non-zero exit so the Dashboard
+        // toggle reports command_failed instead of a false "disabled".
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exitCode = 1;
+      }
+    } else autostartStatus(opts);
     break;
   }
   case 'env-policy': {

@@ -21,8 +21,9 @@ import {
 } from './transport/hosted-connection.js';
 import { createHostedFileCredentialProvider } from './hosted/hosted-credential.js';
 import type { LarkClientAssertionConfig } from './client-assertion.js';
-import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, getConfiguredOwnerOpenId, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
+import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, getConfiguredOwnerOpenId, getDashboardAdminOpenIds, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
+import { isSuperAgentDmConversationMode } from '../../core/superagent/model.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
 import { getChatInfo, findCurrentChatUserMembers, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage, type ChatModeEventAttempt } from './client.js';
 import { rememberVisibleThreadMessage } from './visible-thread-fallback.js';
@@ -6425,6 +6426,7 @@ function resolveEventChatMode(
 async function decideRoutingWithSource(
   larkAppId: string,
   message: any,
+  senderOpenId?: string,
   chatModeAttempt?: ChatModeEventAttempt,
 ): Promise<RoutingDecision> {
   const threadId: string | undefined = message.thread_id;
@@ -6443,8 +6445,16 @@ async function decideRoutingWithSource(
   // 显式 'group'（会话群模式）与 thread 同形路由——每条顶层 DM 都是新锚点，随后由
   // handleNewTopic 的会话群出生流程把会话改道进新建的专属群。群聊不受影响。
   {
-    const p2pModeForRouting = getBot(larkAppId)?.config?.p2pMode;
-    if (chatType === 'p2p' && p2pModeForRouting !== 'thread' && p2pModeForRouting !== 'group') {
+    const botCfgForRouting = getBot(larkAppId)?.config;
+    const p2pModeForRouting = botCfgForRouting?.p2pMode;
+    const superAgentDm = chatType === 'p2p' && (() => {
+      const dmOpen = botCfgForRouting?.p2pOpen === true || !botHasConfiguredAllowlist(getBot(larkAppId));
+      const senderIsOwner = !!senderOpenId && getDashboardAdminOpenIds(larkAppId).includes(senderOpenId);
+      return isSuperAgentDmConversationMode(botCfgForRouting?.superAgent, {
+        chatId, isOwner: senderIsOwner, dmOpen,
+      });
+    })();
+    if (chatType === 'p2p' && (superAgentDm || (p2pModeForRouting !== 'thread' && p2pModeForRouting !== 'group'))) {
       return { scope: 'chat', anchor: chatId, source: 'p2p' };
     }
   }
@@ -6489,8 +6499,9 @@ async function decideRoutingWithSource(
 export async function decideRouting(
   larkAppId: string,
   message: any,
+  senderOpenId?: string,
 ): Promise<{ scope: 'thread' | 'chat'; anchor: string }> {
-  const { scope, anchor } = await decideRoutingWithSource(larkAppId, message);
+  const { scope, anchor } = await decideRoutingWithSource(larkAppId, message, senderOpenId);
   return { scope, anchor };
 }
 
@@ -7943,7 +7954,7 @@ export function createLarkEventDispatcherRuntime(
         }
         const substituteDecision = !explicitlyMentionedThisBot && chatType === 'group'
             && resolveSubstituteMention(getBot(larkAppId).config.substituteMode, message, true)
-          ? await decideRoutingWithSource(larkAppId, message, primary?.context.chatModeAttempt)
+          ? await decideRoutingWithSource(larkAppId, message, sender?.sender_id?.open_id, primary?.context.chatModeAttempt)
           : undefined;
         const substituteRoute = substituteDecision
           ? await resolveSubstituteMessageRoute({
@@ -7978,7 +7989,7 @@ export function createLarkEventDispatcherRuntime(
         // 只有满足形态门才免 @ 自动开工；否则保持原有「未 @ 即忽略」语义。
         if (!explicitlyMentionedThisBot && !substituteTrigger) {
           if (getBot(larkAppId).config.autoStartOnNewTopic === true && !getBot(larkAppId).config.autoStartExcludedChats?.includes(chatId) && chatType === 'group') {
-            const seedDecision = await decideRoutingWithSource(larkAppId, message, primary?.context.chatModeAttempt);
+            const seedDecision = await decideRoutingWithSource(larkAppId, message, sender?.sender_id?.open_id, primary?.context.chatModeAttempt);
             // P3 — 镜像人分支「话题群 → 普通群 (reverse conversion)」那道 forceRefresh
             // 守卫：decideRoutingWithSource 判 topic-chat 种子靠的是**缓存** chat_mode
             //（5min TTL）。管理员把话题群翻回普通群后缓存可能仍是 'topic'，于是一条本该
@@ -8070,7 +8081,7 @@ export function createLarkEventDispatcherRuntime(
           }
           return;
         }
-        const decision = substituteDecision ?? await decideRoutingWithSource(larkAppId, message, primary?.context.chatModeAttempt);
+        const decision = substituteDecision ?? await decideRoutingWithSource(larkAppId, message, sender?.sender_id?.open_id, primary?.context.chatModeAttempt);
         const ctx = { scope: decision.scope, anchor: decision.anchor };
         // Legacy /t provenance backfill reads an immutable root message and may
         // persist a marker. Keep that state mutation behind the same talk gate
@@ -8483,7 +8494,7 @@ export function createLarkEventDispatcherRuntime(
         );
       }
 
-      const decision = await decideRoutingWithSource(larkAppId, message, primary?.context.chatModeAttempt);
+      const decision = await decideRoutingWithSource(larkAppId, message, sender?.sender_id?.open_id, primary?.context.chatModeAttempt);
       const routing: { scope: 'thread' | 'chat'; anchor: string } = {
         scope: decision.scope,
         anchor: decision.anchor,
