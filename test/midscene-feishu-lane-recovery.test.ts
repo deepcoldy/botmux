@@ -1,14 +1,15 @@
-// Fakes node:fs so the storage-state prerequisite passes without a real login
-// state; must stay the first mock/import for the same reason as
-// midscene-session-leak.test.ts.
+// Must be the first import: this file mocks node:fs, so it must run inside the
+// data-dir fence (same requirement as midscene-session-leak.test.ts).
+import './helpers/require-fenced-data-dir.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+// Fakes node:fs so the storage-state prerequisite passes without a real login state.
 vi.mock('node:fs', async (importOriginal) => {
   const fs = await importOriginal<typeof import('node:fs')>();
   const existsSync = (p: import('node:fs').PathLike) =>
     String(p).endsWith('storageState.json') || fs.existsSync(p);
   return { ...fs, existsSync, default: { ...fs, existsSync } };
 });
-
-import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const fake = vi.hoisted(() => ({
   browsers: [] as any[],
