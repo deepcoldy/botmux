@@ -224,17 +224,21 @@ export async function resolveLarkUpdatedOrderingWithin(
  */
 export function createOrderingChatModeWarmer(input: {
   lastKnownChatMode: (chatId: string) => { mode: ChatMode; fresh: boolean } | undefined;
-  fetchChatMode: (chatId: string) => Promise<unknown>;
+  fetchChatMode: (chatId: string, eventId?: string) => Promise<unknown>;
   timeoutMs: number;
-}): (chatId: string | undefined) => Promise<void> | undefined {
+}): (chatId: string | undefined, eventId?: string) => Promise<void> | undefined {
   const inFlight = new Map<string, Promise<void>>();
-  return chatId => {
+  return (chatId, eventId) => {
     if (!chatId || input.lastKnownChatMode(chatId)) return undefined;
-    let lookup = inFlight.get(chatId);
+    // Bind every event to its own raw attempt. Cross-event coalescing is still
+    // provided by the client's global single-flight; keying only by chat here
+    // would leave a later event with no Promise to carry into its consumer.
+    const lookupKey = eventId ?? chatId;
+    let lookup = inFlight.get(lookupKey);
     if (!lookup) {
-      lookup = input.fetchChatMode(chatId).then(() => undefined, () => undefined)
-        .finally(() => inFlight.delete(chatId));
-      inFlight.set(chatId, lookup);
+      lookup = input.fetchChatMode(chatId, eventId).then(() => undefined, () => undefined)
+        .finally(() => inFlight.delete(lookupKey));
+      inFlight.set(lookupKey, lookup);
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
     return Promise.race([

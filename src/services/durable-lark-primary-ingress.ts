@@ -90,6 +90,7 @@ export interface DurableLarkPrimaryIngressOptions {
   /** Per-topic ordering key for a message row. Errors and `undefined` keep the
    * row a barrier for its whole chat partition. */
   resolveOrderingKey?: (input: {
+    eventId: string;
     eventType: DurableLarkMessageEventType;
     data: unknown;
   }) => string | undefined;
@@ -484,7 +485,7 @@ export function startDurableLarkPrimaryIngress(
       orderingKey = input.orderingKey;
     } else {
       try {
-        orderingKey = options.resolveOrderingKey?.({ eventType, data: input.data });
+        orderingKey = options.resolveOrderingKey?.({ eventId, eventType, data: input.data });
       } catch {
         orderingKey = undefined;
       }

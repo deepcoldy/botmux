@@ -45,6 +45,15 @@ import {
 import { openFeishuSession, releaseFeishuSession } from './feishu-session.js';
 import { dmLeaseKey, holdLeaseForPage } from './chat-lease.js';
 import {
+  localTestDaemonEnabled,
+  readDmModeViaDaemon,
+  readGroupModeViaDaemon,
+  restoreDmModeViaDaemon,
+  restoreGroupModeViaDaemon,
+  testBotLarkAppIds,
+} from './feishu-test-daemon.js';
+import { cleanupE2ESessionGroups, resolveDismissSessionError } from './e2e-group-cleanup.js';
+import {
   CHAT_MODE_BOTS,
   CHAT_MODE_SCENARIOS,
   parseChatModeScenario,
@@ -209,6 +218,7 @@ async function withDmMode(
   await holdLeaseForPage(page, dmLeaseKey(bot), 'exclusive');
   await openChat(page, agent, bot);
   const original = await baselineMode(`dm:${bot}`, async () => {
+    if (localTestDaemonEnabled()) return readDmModeViaDaemon(bot);
     const [, label] = await sendAndAwaitReply(
       page,
       () => typeChatMessage(agent, page, '/reply-mode'),
@@ -222,6 +232,10 @@ async function withDmMode(
   await setDmMode(session, bot, mode);
   await withRestore(run, () =>
     restoreWithRetry(`${bot} DM mode ${original}`, async () => {
+      if (localTestDaemonEnabled()) {
+        await restoreDmModeViaDaemon(bot, original);
+        return;
+      }
       await reopenDm(session, bot);
       await setDmMode(session, bot, original);
     }),
@@ -271,9 +285,10 @@ async function dmGroupMode(session: BrowserSession, bot: ChatModeBot): Promise<v
     const p1 = probe('sg');
     const groupName = messageTag(p1);
     await typeChatMessage(agent, page, p1);
-    await openSessionGroup(session, groupName);
+    // From the first DM onward, every failure path owns the group cleanup.
     await withRestore(
       async () => {
+        await openSessionGroup(session, groupName);
         await waitForReplyLine(page, line(p1), { agent });
         await agent.aiAssert(
           `当前打开的是群聊"${groupName}"；群里有一条说明"从私聊发起了本次会话"的消息，` +
@@ -284,7 +299,7 @@ async function dmGroupMode(session: BrowserSession, bot: ChatModeBot): Promise<v
         await typeChatMessage(agent, page, p2);
         await waitForReplyLine(page, line(p2, p1), { agent });
       },
-      () => dismissSessionGroup(session),
+      () => dismissSessionGroup(session, bot, groupName),
     );
   });
 }
@@ -312,8 +327,10 @@ async function openSessionGroup({ agent, page }: BrowserSession, groupName: stri
   await openGroupChat(page, agent, groupName, { lease: false, timeoutMs: 90_000 });
 }
 
-/** `/dismiss` answers with a confirmation card; its button disbands the group. */
-async function dismissSessionGroup({ agent, page }: BrowserSession): Promise<void> {
+/** UI confirmation plus an exact-name OpenAPI sweep; either may be the one that succeeds. */
+async function dismissSessionGroup(session: BrowserSession, bot: ChatModeBot, groupName: string): Promise<void> {
+  const { agent, page } = session;
+  let uiError: unknown;
   try {
     await typeChatMessage(agent, page, '/dismiss');
     const confirm = page.getByText(DISMISS_CONFIRM_LABEL).last();
@@ -326,7 +343,24 @@ async function dismissSessionGroup({ agent, page }: BrowserSession): Promise<voi
     await confirm.click({ timeout: 10_000 });
     await page.waitForTimeout(5_000);
   } catch (error) {
-    console.warn('[chat-modes] Dismissing the session group failed; it is left behind:', error);
+    uiError = error;
+    console.warn('[chat-modes] UI dismiss did not complete; confirming cleanup through Bot OpenAPI:', error);
+  }
+
+  const appIds = testBotLarkAppIds(bot);
+  if (appIds.length === 0) {
+    if (uiError) throw uiError;
+    return;
+  }
+  const report = await cleanupE2ESessionGroups(appIds, {
+    exactName: groupName,
+    olderThanMs: 0,
+    maxDurationMs: 60_000,
+  });
+  const dismissalError = resolveDismissSessionError(uiError, report);
+  if (dismissalError) throw dismissalError;
+  if (report.errors.length > 0) {
+    console.warn(`[chat-modes] ${groupName} cleanup notes: ${report.errors.join(' | ')}`);
   }
 }
 
@@ -388,6 +422,9 @@ async function withGroupSetting(
       reopen,
     );
   const original = await baselineMode(`${kind}:${bot}`, async () => {
+    if (localTestDaemonEnabled()) {
+      return readGroupModeViaDaemon(bot, getGroupChatName(), kind);
+    }
     const [, label] = await sendAndAwaitReply(
       page,
       () => sendMentionMessage(page, agent, bot, setting.command),
@@ -401,6 +438,10 @@ async function withGroupSetting(
   await set(mode);
   await withRestore(run, () =>
     restoreWithRetry(`${bot} group ${kind} ${original}`, async () => {
+      if (localTestDaemonEnabled()) {
+        await restoreGroupModeViaDaemon(bot, getGroupChatName(), kind, original);
+        return;
+      }
       await backToGroup(session);
       await set(original);
     }),
