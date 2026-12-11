@@ -128,3 +128,65 @@ describe('independent durable recovery chain attacks',()=>{
   expect(()=>readInternalTaskRecoveryContext(f.dataDir,'worker',parentTaskId)).toThrow();
  });
 });
+
+it('a revised attachment recomputes a settled no-effect task and downstream with the same business keys through wire',async()=>{
+ const f=fixture();
+ const up={...spec,attachments:[{messageId:'om_attachment_a',key:'file_a',type:'file' as const,name:'input.txt'}]};
+ const down={...spec,taskId:'summary',dependencies:['task'],operationKey:'repo:summary',instruction:'summarize dependency'};
+ const {parentTaskId}=f.control.execute(f.caller,{action:'plan',revision:1,tasks:[up,down]}) as {parentTaskId:string};
+ await f.outbox.tick();const first=f.messages.find(m=>m.kind==='OFFER'&&m.taskId==='task')!;
+ f.report(first,{outcome:'completed',sideEffect:'none',evidence:['query-only tool receipt A'],output:'analysis A'}).accept();
+ await f.outbox.tick();const summary=f.messages.find(m=>m.kind==='OFFER'&&m.taskId==='summary')!;
+ f.report(summary,{outcome:'completed',sideEffect:'none',evidence:['summary A'],output:'summary A'}).accept();
+ const original=f.runtime.snapshot(parentTaskId)!,oldDependency=original.tasks.summary.dependencyResults.task;
+ const changed={...up,attachments:[{...up.attachments[0],messageId:'om_attachment_b',key:'file_b'}]};
+ f.control.execute(f.caller,{action:'plan',parentTaskId,revision:2,tasks:[changed,down]});
+ await f.outbox.tick();const second=f.messages.find(m=>m.kind==='OFFER'&&m.taskId==='task'&&m.planRevision===2);
+ expect(second).toBeDefined();expect(second!.payload.spec).toMatchObject({operationKey:up.operationKey,attachments:changed.attachments});
+ expect(f.runtime.snapshot(parentTaskId)!.tasks.task.operationId).toBe(original.tasks.task.operationId);
+ f.report(second!,{outcome:'completed',sideEffect:'none',evidence:['query-only tool receipt B'],output:'analysis B'},'RESULT',20).accept();
+ await f.outbox.tick();const next=f.messages.find(m=>m.kind==='OFFER'&&m.taskId==='summary'&&m.planRevision===2);
+ expect(next).toBeDefined();const current=f.runtime.snapshot(parentTaskId)!;
+ expect(current.tasks.summary.dependencyResults.task).toBe(current.tasks.task.resultIdentity);expect(current.tasks.summary.dependencyResults.task).not.toBe(oldDependency);
+ expect(f.errors).toEqual([]);f.outbox.stop();
+});
+
+it.each(['confirmed','unknown','conflicting'] as const)('revised read-only wording never releases a %s operation claim',async effect=>{
+ const f=fixture(),{parentTaskId}=f.create();await f.outbox.tick();const first=f.messages.find(m=>m.kind==='OFFER')!;
+ f.report(first,{outcome:'completed',sideEffect:effect==='conflicting'?'none':effect,evidence:['execution receipt'],output:'A'}).accept();
+ if(effect==='conflicting')f.report(first,{outcome:'completed',sideEffect:'none',evidence:['different fact'],output:'contradiction'},'RESULT',20).accept();
+ f.control.execute(f.caller,{action:'plan',parentTaskId,revision:2,tasks:[{...spec,instruction:'readonly: please just recompute',input:{changed:'B'}}]});
+ await f.outbox.tick();f.outbox.stop();expect(f.messages.filter(m=>m.kind==='OFFER')).toHaveLength(1);
+});
+
+it('completed no-effect recomputation cannot move to another parent or another task identity',async()=>{
+ for(const move of ['parent','task']){
+  const f=fixture(),{parentTaskId}=f.create();await f.outbox.tick();const first=f.messages.find(m=>m.kind==='OFFER')!;
+  f.report(first,{outcome:'completed',sideEffect:'none',evidence:['read receipt'],output:'A'}).accept();
+  if(move==='parent')f.create('another-parent',{...spec,input:'B'});
+  else f.control.execute(f.caller,{action:'plan',parentTaskId,revision:2,tasks:[{...spec,taskId:'renamed',input:'B'}]});
+  await f.outbox.tick();f.outbox.stop();expect(f.messages.filter(m=>m.kind==='OFFER')).toHaveLength(1);
+  expect(f.errors.some(e=>String(e).includes('operation_reconciliation_required'))).toBe(true);
+ }
+});
+
+it('a late effect fact between revised plan and dispatch revokes recomputation eligibility',async()=>{
+ const f=fixture(),{parentTaskId}=f.create();await f.outbox.tick();const first=f.messages.find(m=>m.kind==='OFFER')!;
+ f.report(first,{outcome:'completed',sideEffect:'none',evidence:['read receipt'],output:'A'}).accept();
+ f.control.execute(f.caller,{action:'plan',parentTaskId,revision:2,tasks:[{...spec,input:'B'}]});
+ f.report(first,{outcome:'completed',sideEffect:'confirmed',evidence:['late write receipt'],output:'written'},'RESULT',21).accept();
+ await f.outbox.tick();f.outbox.stop();
+ expect(f.messages.filter(m=>m.kind==='OFFER')).toHaveLength(1);
+ expect(f.runtime.executionFacts(parentTaskId).find(e=>e.revision===1)!.facts).toHaveLength(2);
+});
+
+it('a claimed but unacknowledged recomputation cannot be replayed via another plan after restart',async()=>{
+ const f=fixture(),{parentTaskId}=f.create();await f.outbox.tick();const first=f.messages.find(m=>m.kind==='OFFER')!;
+ f.report(first,{outcome:'completed',sideEffect:'none',evidence:['read receipt'],output:'A'}).accept();
+ f.control.execute(f.caller,{action:'plan',parentTaskId,revision:2,tasks:[{...spec,input:'B'}]});
+ const offer=f.runtime.pendingActions(parentTaskId).find(a=>a.kind==='offer')!;expect(offer).toBeDefined();
+ f.runtime.claimOperation(offer);
+ const restored=new InternalTaskControl(f.dataDir,'main',f.registry,new InternalTaskRuntimeStore(f.dataDir,'main'));
+ restored.execute(f.caller,{action:'plan',parentTaskId,revision:3,tasks:[{...spec,input:'C'}]});
+ await f.outbox.tick();f.outbox.stop();expect(f.messages.filter(m=>m.kind==='OFFER')).toHaveLength(1);
+});

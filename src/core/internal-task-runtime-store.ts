@@ -290,12 +290,14 @@ export class InternalTaskRuntimeStore {
    * no-effect evidence. Cross-parent reuse is deliberately reconciliation-only. */
   claimOperation(action: InternalAction): void {
     if (action.kind !== 'offer' || !action.taskId || !action.attempt) throw new Error('invalid operation claim');
+    const taskId=action.taskId,attempt=action.attempt;
+    withFileLockSync(this.path(action.parentTaskId),()=>{
     const document = this.read(action.parentTaskId);
-    const execution = document && own(document.executions, executionKey(action.taskId, action.planRevision, action.attempt));
+    const execution = document && own(document.executions, executionKey(taskId, action.planRevision, attempt));
     if (!document || !execution || !this.pendingActions(action.parentTaskId).some(a => a.id === action.id)) throw new Error('stale operation claim');
     const directory = join(this.directory, 'operations'); mkdirSync(directory, { recursive: true, mode: 0o700 });
     const path = join(directory, `${digest(execution.operationId)}.json`);
-    const binding = { parentTaskId: action.parentTaskId, taskId: action.taskId, revision: action.planRevision, attempt: action.attempt, producerId: execution.producerId };
+    const binding = { parentTaskId: action.parentTaskId, taskId, revision: action.planRevision, attempt, producerId: execution.producerId };
     withFileLockSync(path, () => {
       let claims: Array<typeof binding> = [];
       if (existsSync(path)) {
@@ -305,14 +307,23 @@ export class InternalTaskRuntimeStore {
         if (claims.some(old => canonicalJson(old) === canonicalJson(binding))) return;
         for (const old of claims) {
           const oldExecution = own(document.executions, executionKey(old.taskId, old.revision, old.attempt));
+          // A host-admitted new plan may recompute a settled no-effect task
+          // under the SAME original parent/task/operation. This is not a model
+          // 'readonly' declaration: every prior accepted execution fact must
+          // carry no-effect evidence. Completed results never authorize a retry
+          // in their own revision, nor a different parent/task claiming the key.
+          const revisedPlan=binding.revision>old.revision;
           if (old.parentTaskId !== binding.parentTaskId || old.taskId !== binding.taskId || !oldExecution?.facts.length
-            || oldExecution.facts.some(f => f.outcome !== 'failed' || f.result.sideEffect !== 'none' || !f.result.evidence.length)) {
+            || oldExecution.operationId!==execution.operationId || oldExecution.producerId!==old.producerId
+            || oldExecution.facts.some(f => (f.outcome !== 'failed' && !(revisedPlan && f.outcome==='completed'))
+              || f.result.sideEffect !== 'none' || !f.result.evidence.length)) {
             throw new Error('operation_reconciliation_required');
           }
         }
       }
       atomicWriteFileSync(path, `${JSON.stringify({ format: 1, operationId: execution.operationId, claims: [...claims, binding] })}\n`,
         { durable: true, mode: 0o600, followTargetSymlink: false });
+    });
     });
   }
   /** Program-only watchdog. Expiry proves loss of liveness, NOT no side effect.
