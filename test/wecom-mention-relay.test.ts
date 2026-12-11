@@ -770,7 +770,7 @@ describe('a hand-over when the peer, the trust or the conversation changes under
   });
 
   // K3 高危回归绊线：选仓等待期间真人 /stop 必须取消尚在 lane 外受理的转交，
-  // 否则停止后仍写任务、派发，且来源会重试。变异：删掉 acceptMention 的停止代际检查即变红。
+  // 否则停止后仍写任务、派发，且来源会重试。变异：删掉 acceptMention 的停止标记检查即变红。
   it('cancels a hand-over whose /stop arrived while acceptance waited on repository selection', async () => {
     const n = network();
     await n.greet(1);
@@ -803,6 +803,14 @@ describe('a hand-over when the peer, the trust or the conversation changes under
     expect(mentionCalls(n.events)).toHaveLength(1);
     const intent = n.tasks(0).flatMap(t => t.mentions ?? [])[0];
     expect(intent).toMatchObject({ status: 'rejected', reason: 'cancelled' });
+    // Mutation: dropping the cancelled-hand-over branch of the /stop command
+    // answers 「当前没有运行中的任务。」 here, as before.
+    const stopAnswers = n.events.filter(e => e.kind === 'reply' && e.bot === 'target bot').map(e => e.text);
+    expect(stopAnswers).toContain('已停止其他机器人转交过来的请求。');
+    expect(stopAnswers).not.toContain('当前没有运行中的任务。');
+    // Nothing about the stop or the hand-over outlives them.
+    expect(n.bot(1).mentionAdmissions.size).toBe(0);
+    expect(n.bot(1).stopCancelledMentions.size).toBe(0);
   });
 
   // K3：cancelled 必须是 requestId 的持久幂等终态——响应丢失后同 id 重试、
@@ -904,6 +912,151 @@ describe('a hand-over when the peer, the trust or the conversation changes under
   }
   it('still cancels when the group mode switches per-user to shared during the wait', () => stopDuringSessionModeSwitch(false));
   it('still cancels when the group mode switches shared to per-user during the wait', () => stopDuringSessionModeSwitch(true));
+
+  // Only the person the hand-over acts for can stop it while it is parked.
+  // Mutation: marking every parked hand-over of the group, whoever sent the /stop, turns this red.
+  it('does not cancel a parked hand-over on someone else\'s /stop in the same group', async () => {
+    const n = network();
+    await n.greet(1);
+    n.core(0).answer('@target bot 请看');
+    await n.bot(0).receive(groupMessage('m1'));
+    const lookup = gate();
+    let held = false;
+    n.channel.set('source bot', async body => {
+      if (body.operation === 'directory' && !held) {
+        held = true;
+        await lookup.wait();
+      }
+      return n.bot(0).receivePeer(body);
+    });
+    const relay = n.bot(0).tick();
+    await lookup.waiting;
+    await n.bot(1).receive(groupMessage('stop-bob', '/stop', 'bob', 'room'));
+    lookup.open();
+    await relay;
+    await n.tickAll(2);
+    expect(n.tasks(1).filter(t => t.relay)).toHaveLength(1);
+    expect(n.tasks(0).flatMap(t => t.mentions ?? [])[0]).toMatchObject({ status: 'accepted' });
+    const stopAnswers = n.events.filter(e => e.kind === 'reply' && e.bot === 'target bot').map(e => e.text);
+    expect(stopAnswers).toContain('当前没有运行中的任务。');
+    expect(n.bot(1).stopCancelledMentions.size).toBe(0);
+  });
+
+  // A /stop that cancels the requester's own parked hand-over while someone
+  // else's task holds the shared group route: that task is not stopped, the
+  // stop is answered as before, and the hand-over is cancelled all the same.
+  // Mutation: dropping the settle-time cleanup in receive() leaves the receipt
+  // of this /stop behind (the /stop command never ran to consume it).
+  it('cancels the hand-over but not the other member\'s task holding the shared route, leaving nothing behind', async () => {
+    const n = network();
+    setGroupMode(n, 1, true, EPOCH_A);
+    await n.greet(1);
+    n.core(0).answer('@target bot 请看');
+    await n.bot(0).receive(groupMessage('m1'));
+    const lookup = gate();
+    let held = false;
+    n.channel.set('source bot', async body => {
+      if (body.operation === 'directory' && !held) {
+        held = true;
+        await lookup.wait();
+      }
+      return n.bot(0).receivePeer(body);
+    });
+    const relay = n.bot(0).tick();
+    await lookup.waiting;
+    // Bob's own message takes the shared route while alice's hand-over is parked.
+    await n.bot(1).receive(groupMessage('bob-1', '帮我看看日志', 'bob', 'room'));
+    const bobTask = () => n.tasks(1).find(t => t.message.messageId === 'bob-1');
+    expect(bobTask()).toBeDefined();
+    await n.bot(1).receive(groupMessage('stop-other', '/stop', 'alice', 'room'));
+    lookup.open();
+    await relay;
+    await n.tickAll(2);
+    expect(n.tasks(1).filter(t => t.relay)).toEqual([]);
+    const receipts = Object.values(n.state(1).native.peerReceipts ?? {}).filter(r => r.operation === 'mention');
+    expect(receipts).toEqual([expect.objectContaining({ status: 'cancelled' })]);
+    expect(bobTask()!.stopRequested).toBeFalsy();
+    expect(n.core(1).core.interrupt).not.toHaveBeenCalled();
+    const stopAnswers = n.events.filter(e => e.kind === 'reply' && e.bot === 'target bot').map(e => e.text);
+    expect(stopAnswers).toContain('当前任务由其他成员发起，请由发起人停止任务。');
+    expect(n.bot(1).mentionAdmissions.size).toBe(0);
+    expect(n.bot(1).stopCancelledMentions.size).toBe(0);
+  });
+
+  // K3：/stop 一回复「已停止…」，取消就必须已经落盘。回复之后、受理醒来之前
+  // 网关重启，来源用同一个请求重试时不得被接手。
+  // 变异：/stop 快速路径不写 cancelled 回执（只留受理醒来时补写）即变红。
+  it('keeps the stop it already answered when the gateway restarts before the parked hand-over wakes', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const n = network();
+    await n.greet(1);
+    n.core(0).answer('@target bot 请看');
+    await n.bot(0).receive(groupMessage('m1'));
+    const lookup = gate();
+    let held = false;
+    n.channel.set('source bot', async body => {
+      if (body.operation === 'directory' && !held) {
+        held = true;
+        await lookup.wait();
+      }
+      return n.bot(0).receivePeer(body);
+    });
+    const relay = n.bot(0).tick();
+    await lookup.waiting;
+    await n.bot(1).receive(groupMessage('stop-restart', '/stop', 'alice', 'room'));
+    expect(n.events.filter(e => e.kind === 'reply' && e.bot === 'target bot').map(e => e.text))
+      .toContain('已停止其他机器人转交过来的请求。');
+    // The target restarts on the same state file before the parked admission wakes.
+    const old = n.bot(1);
+    old.halt();
+    n.restart(1);
+    lookup.open();
+    await relay;
+    vi.setSystemTime(Date.now() + WECOM_MENTION_RETRY_DELAYS_MS[0] + 1);
+    await n.bot(0).tick();
+    await n.tickAll(2);
+    expect(mentionCalls(n.events).length).toBeGreaterThanOrEqual(2);
+    expect(n.tasks(1).filter(t => t.relay)).toEqual([]);
+    expect(n.core(1).requests).toHaveLength(0);
+    expect(n.tasks(0).flatMap(t => t.mentions ?? [])[0]).toMatchObject({ status: 'rejected', reason: 'cancelled' });
+    const receipts = Object.values(n.state(1).native.peerReceipts ?? {}).filter(r => r.operation === 'mention');
+    expect(receipts).toEqual([expect.objectContaining({ status: 'cancelled' })]);
+  });
+
+  // A /stop the lane refuses (talk permission without /stop) cancels nothing.
+  // Mutation: marking the parked hand-over before the talk-command gate turns this red.
+  it('leaves the hand-over alone when the requester may talk but not /stop', async () => {
+    const n = network();
+    // Only bob may operate; alice talks in this group by a grant on both bots.
+    n.connections[0].write({ botToBotMention: true }, ['bob']);
+    n.connections[1].write({ botToBotMention: true }, ['bob']);
+    n.connections[1].override({ canTalkDaemonCommands: ['/status'] });
+    await n.greet(1);
+    await n.bot(0).receive(groupMessage('grant-0', '/grant alice talk', 'bob', 'room'));
+    await n.bot(1).receive(groupMessage('grant-1', '/grant alice talk', 'bob', 'room'));
+    n.core(0).answer('@target bot 请看');
+    await n.bot(0).receive(groupMessage('m1'));
+    const lookup = gate();
+    let held = false;
+    n.channel.set('source bot', async body => {
+      if (body.operation === 'directory' && !held) {
+        held = true;
+        await lookup.wait();
+      }
+      return n.bot(0).receivePeer(body);
+    });
+    const relay = n.bot(0).tick();
+    await lookup.waiting;
+    await n.bot(1).receive(groupMessage('stop-talk', '/stop', 'alice', 'room'));
+    lookup.open();
+    await relay;
+    await n.tickAll(2);
+    const stopAnswers = n.events.filter(e => e.kind === 'reply' && e.bot === 'target bot').map(e => e.text);
+    expect(stopAnswers).toContain('此操作需要管理权限。');
+    expect(n.tasks(1).filter(t => t.relay)).toHaveLength(1);
+    expect(n.tasks(0).flatMap(t => t.mentions ?? [])[0]).toMatchObject({ status: 'accepted' });
+    expect(n.bot(1).stopCancelledMentions.size).toBe(0);
+  });
 
   // Mutation: handing over only to the peers running when the reply is read (mentionablePeers) turns this red.
   it('hands over to a peer that was restarting when the reply named it, once it is back', async () => {

@@ -529,6 +529,25 @@ describe('企微入站媒体：复审回归（符号链接、/stop 归属、文�
     expect(f.trigger).not.toHaveBeenCalled();
     expect(f.replyTo('g-stop')).toEqual(['已停止该消息的处理。']);
   });
+  // 同一条 /stop 既拦下了正在下载的图片，又取消了同机机器人转交过来、还在受理的请求：
+  // 回复要两件事都说。转交受理在 lane 外、等选仓库时才在登记表里，这里直接放一条登记代替。
+  // 变异：媒体分支只回「已停止该消息的处理。」即变红。
+  it('/stop：同时拦下下载中的图片和在途的转交时，回复把两件事都说清楚', async () => {
+    const f = pendingDownloadBridge(() => ({ allowedUsers: ['alice'], disableStreamingCard: true }), ['alice']);
+    const mediaP = f.bridge.receive(groupImage('g-img', 'alice'));
+    await vi.waitFor(() => expect(f.download).toHaveBeenCalledTimes(1));
+    f.bridge.mentionAdmissions.set('peer-request', {
+      userId: 'alice', chatType: 'group', conversationId: 'g1',
+      receipt: { hash: 'h', sourceId: 'peer', sourceUser: 'alice' },
+    });
+    const stopP = f.bridge.receive(stopFrom('g-stop', 'alice', { chatType: 'group', conversationId: 'g1' }));
+    f.release();
+    await Promise.all([mediaP, stopP]);
+    expect(f.trigger).not.toHaveBeenCalled();
+    expect(f.replyTo('g-stop')).toEqual(['已停止该消息的处理，也停止了其他机器人转交过来的请求。']);
+    expect(f.bridge.state.native!.peerReceipts?.['peer-request']).toMatchObject({ status: 'cancelled', operation: 'mention' });
+    expect(f.bridge.stopCancelledMentions.size).toBe(0);
+  });
   it('/stop：全群共享会话下别人的 /stop 拦不住、也拿不走发图人的「已停止」回执', async () => {
     const f = pendingDownloadBridge(() => ({
       allowedUsers: ['alice', 'bob'], disableStreamingCard: true, sessionMode: { regularGroupReplyMode: 'chat' },

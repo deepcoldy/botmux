@@ -28,7 +28,8 @@ const codexEvents = [
 ].map(event => JSON.stringify(event)).join('\n');
 const claudeAnswer = JSON.stringify({ type: 'result', subtype: 'success', result: answer });
 const codexHelp = '--no-tools --ignore-user-config --ignore-rules --model';
-const claudeHelp = '--tools --strict-mcp-config --setting-sources --no-session-persistence --disable-slash-commands --system-prompt --model';
+const claudeHelp = '--print --tools --strict-mcp-config --mcp-config --setting-sources --settings --no-session-persistence '
+  + '--disable-slash-commands --system-prompt --model --output-format --permission-mode --verbose';
 
 function childReturning(value: string) {
   const stdin = new PassThrough();
@@ -47,15 +48,20 @@ function childReturning(value: string) {
 }
 
 let root: string;
+let reviewDataDir: string;
 let profile: string;
 let binary: string;
 const signal = new AbortController().signal;
 
 beforeEach(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'oncall-native-cli-')));
+  reviewDataDir = join(root, 'state', 'data');
   profile = join(root, 'own-profile');
   binary = join(root, 'native-cli');
   mkdirSync(profile);
+  writeFileSync(join(profile, '.credentials.json'), JSON.stringify({ claudeAiOauth: {
+    expiresAt: Date.now() + 360_000, accessToken: 'sk-ant-oat01-fixture',
+  } }));
   writeFileSync(binary, Buffer.from([0x7f, 0x45, 0x4c, 0x46]));
   vi.stubEnv('BOTMUX_SANDBOX', undefined);
   vi.stubEnv('HOME', root);
@@ -76,7 +82,7 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-function fixture(cliId: 'codex' | 'claude-code', overrides: Partial<BotConfig> = {}): BotConfig {
+function fixture(cliId: BotConfig['cliId'], overrides: Partial<BotConfig> = {}): BotConfig {
   return { larkAppId: 'cli_own', larkAppSecret: 'fixture', cliId,
     cliConfigDir: profile, model: 'fixture-model', ...overrides } as BotConfig;
 }
@@ -89,13 +95,13 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     deps.spawn.mockReturnValueOnce(childReturning(claudeHelp).child).mockReturnValueOnce(run.child);
     const bot = fixture('claude-code', { env: { BOTMUX_LARK_APP_ID: 'cli_other', BOTMUX_OWNER_OPEN_ID: 'ou_other' } });
 
-    await expect(analyzerFor(settings, bot, root).analyze('Review only', '{"evidence":[]}', signal)).resolves.toBe(answer);
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review only', '{"evidence":[]}', signal)).resolves.toBe(answer);
     expect(deps.locate).toHaveBeenCalledWith('claude', { PATH: process.env.PATH });
     expect(deps.spawn).toHaveBeenCalledTimes(2);
     const [program, argv, options] = deps.spawn.mock.calls[1]!;
     expect(program).toBe('/test/bwrap');
-    expect(argv).toEqual(expect.arrayContaining(['--ro-bind', binary, '/analyzer', '--chdir', '/work', '--model=fixture-model']));
-    expect(argv).not.toContain(profile);
+    expect(argv).toEqual(expect.arrayContaining(['--ro-bind', binary, '--chdir', '/work', '--model=fixture-model']));
+    expect(options.env.CLAUDE_CONFIG_DIR).toBe(profile);
     expect(options.env).not.toHaveProperty('BOTMUX_LARK_APP_ID');
     expect(options.env).not.toHaveProperty('BOTMUX_OWNER_OPEN_ID');
     expect(run.chunks.join('')).toBe('{"evidence":[]}');
@@ -105,7 +111,6 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
   });
 
   it.each([
-    [{ cliId: 'traex' }, 'isolated_cli_adapter'],
     [{ cliId: 'opencode' }, 'isolated_cli_adapter'],
     [{ cliId: 'antigravity' }, 'isolated_cli_adapter'],
     [{ wrapperCli: '/test/wrapper' }, 'isolated_cli_native_required'],
@@ -123,34 +128,89 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     [{ codexRpcInput: true }, 'isolated_cli_backend'],
   ] as const)('reports why a launch configuration is unsupported (%j)', (overrides, reason) => {
     const bot = fixture('codex', overrides as Partial<BotConfig>);
-    expect(currentBotCliUnavailableReason(bot, root)).toBe(reason);
-    expect(() => analyzerFor(settings, bot, root)).toThrow(reason);
+    expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBe(reason);
+    expect(() => analyzerFor(settings, bot, reviewDataDir)).toThrow(reason);
     expect(deps.spawn).not.toHaveBeenCalled();
+  });
+
+  it.each(['codex', 'claude-code', 'traex', 'qodercli', 'atomcode', 'pi'] as const)(
+    'makes the configured %s executable eligible without running it in Dashboard status', cliId => {
+      const bot = fixture(cliId, { cliPathOverride: binary });
+      expect(supportsCurrentBotCli(bot, reviewDataDir)).toBe(true);
+      expect(deps.spawn).not.toHaveBeenCalled();
+    });
+
+  it('does not fall back to another executable when the configured CLI is missing', () => {
+    deps.locate.mockReturnValue(null);
+    expect(currentBotCliUnavailableReason(fixture('qodercli'), reviewDataDir)).toBe('isolated_cli_unavailable');
+    expect(deps.spawn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { cli: 'qodercli', help: '--permission-mode --tools --no-session-persistence --strict-mcp-config --output-format --system-prompt --print --model',
+      output: claudeAnswer, flags: ['--tools', '', '--strict-mcp-config', '--no-session-persistence'], stdin: 'fixture evidence' },
+    { cli: 'atomcode', help: '--ephemeral --no-tools --no-telemetry --dev --output-format --prompt-file --model',
+      output: [JSON.stringify({ type: 'run.started', schema_version: 1 }), JSON.stringify({ type: 'message.delta', text: answer }),
+        JSON.stringify({ type: 'turn.completed', stop_reason: 'Stopped', exit_code: 0, tool_calls: 0 })].join('\n'),
+      flags: ['--ephemeral', '--no-tools', '--prompt-file', '--file', '3'], stdin: '' },
+    { cli: 'pi', help: '--print --mode --no-tools --no-extensions --no-skills --no-prompt-templates --no-themes --no-context-files --no-session --offline --system-prompt --model',
+      output: [JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: answer }] } }),
+        JSON.stringify({ type: 'agent_end' })].join('\n'),
+      flags: ['--no-tools', '--no-extensions', '--no-session'], stdin: 'fixture evidence' },
+  ] as const)('runs $cli only after its own flags are verified inside bwrap', async ({ cli, help, output, flags, stdin }) => {
+    const probe = childReturning(help);
+    const run = childReturning(output);
+    deps.spawn.mockReturnValueOnce(probe.child).mockReturnValueOnce(run.child);
+    const bot = fixture(cli, { cliPathOverride: binary });
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'fixture evidence', signal)).resolves.toBe(answer);
+    expect(deps.spawn.mock.calls[0]!.slice(0, 2)).toEqual(['/test/bwrap', expect.arrayContaining([binary, '--help'])]);
+    expect(deps.spawn.mock.calls[1]!.slice(0, 2)).toEqual(['/test/bwrap', expect.arrayContaining([...flags, '--model=fixture-model'])]);
+    expect(probe.chunks).toEqual([]);
+    expect(run.chunks.join('')).toBe(stdin);
+    expect(run.credentials.join('')).toBe(cli === 'atomcode' ? 'Review\n\nfixture evidence' : '');
+  });
+
+  it('refuses potential tools when only a longer, unrelated flag is listed', async () => {
+    const probe = childReturning(claudeHelp.replace('--tools', '--tools-config'));
+    deps.spawn.mockReturnValueOnce(probe.child);
+    await expect(analyzerFor(settings, fixture('claude-code'), reviewDataDir).analyze('Review', 'fixture evidence', signal))
+      .rejects.toThrow('isolated_cli_no_tool_mode_unverified');
+    expect(deps.spawn).toHaveBeenCalledTimes(1);
+    expect(probe.chunks).toEqual([]);
+  });
+
+  it('refuses inaccessible or unadvertised TraeX app-server isolation before model startup', async () => {
+    const probe = childReturning('');
+    deps.spawn.mockReturnValueOnce(probe.child);
+    await expect(analyzerFor(settings, fixture('traex'), reviewDataDir).analyze('Review', 'fixture evidence', signal))
+      .rejects.toThrow('isolated_cli_no_tool_mode_unverified');
+    expect(deps.spawn).toHaveBeenCalledTimes(1);
+    expect(deps.spawn.mock.calls[0]!.slice(0, 2)).toEqual(['/test/bwrap',
+      expect.arrayContaining(['app-server', 'generate-json-schema'])]);
+    expect(probe.chunks).toEqual([]);
   });
 
   it('reports the unsupported platform before checking the executable', () => {
     const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
     try {
       Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
-      expect(currentBotCliUnavailableReason(fixture('codex'), root)).toBe('isolated_cli_platform');
-      expect(() => analyzerFor(settings, fixture('codex'), root)).toThrow('isolated_cli_platform');
+      expect(currentBotCliUnavailableReason(fixture('codex'), reviewDataDir)).toBe('isolated_cli_platform');
+      expect(() => analyzerFor(settings, fixture('codex'), reviewDataDir)).toThrow('isolated_cli_platform');
     } finally { Object.defineProperty(process, 'platform', platform); }
     expect(deps.locate).not.toHaveBeenCalled();
   });
 
   it('reports the first blocker when a wrapper also has an active proxy', () => {
     vi.stubEnv('HTTPS_PROXY', 'http://proxy.example.test');
-    expect(currentBotCliUnavailableReason(fixture('codex', { wrapperCli: '/test/wrapper' }), root))
+    expect(currentBotCliUnavailableReason(fixture('codex', { wrapperCli: '/test/wrapper' }), reviewDataDir))
       .toBe('isolated_cli_native_required');
   });
 
-  it('allows the configured Codex shell wrapper and diagnoses the same wrapper for isolated Claude', async () => {
-    writeFileSync(binary, '#!/bin/sh\nexit 0\n');
-    expect(currentBotCliUnavailableReason(fixture('codex', { cliPathOverride: binary }), root)).toBeUndefined();
-    const claude = fixture('claude-code', { cliPathOverride: binary });
-    expect(currentBotCliUnavailableReason(claude, root)).toBe('isolated_cli_native_required');
-    await expect(analyzerFor(settings, claude, root).analyze('Review', 'fixture evidence', signal))
-      .rejects.toThrow('isolated_cli_native_required');
+  it('accepts a configured shell wrapper for both Codex and Claude', () => {
+    writeFileSync(binary, '#!/bin/sh\nexec /bin/false "$@"\n');
+    for (const cliId of ['codex', 'claude-code'] as const) {
+      expect(currentBotCliUnavailableReason(fixture(cliId, { cliPathOverride: binary }), reviewDataDir)).toBeUndefined();
+    }
     expect(deps.spawn).not.toHaveBeenCalled();
   });
 
@@ -236,42 +296,40 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
   });
 
   it.each([undefined, 'pty', 'tmux', 'herdr', 'zellij', 'zmx', 'hc'] as const)('keeps verified local native backend %s available', backendType => {
-    expect(() => analyzerFor(settings, fixture('codex', { cliConfigDir: undefined, backendType }), root)).not.toThrow();
+    expect(() => analyzerFor(settings, fixture('codex', { cliConfigDir: undefined, backendType }), reviewDataDir)).not.toThrow();
     expect(deps.spawn).not.toHaveBeenCalled();
   });
 
   it('does not fall back to native Claude OAuth for a Bot configured with Bedrock', () => {
     const bot = fixture('claude-code', { env: { CLAUDE_CODE_USE_BEDROCK: '1' } });
-    expect(() => analyzerFor(settings, bot, root)).toThrow('isolated_cli_custom_login');
+    expect(() => analyzerFor(settings, bot, reviewDataDir)).toThrow('isolated_cli_custom_login');
     expect(deps.spawn).not.toHaveBeenCalled();
   });
 
   it('refuses a Claude profile with an API key helper before sending anything', async () => {
     writeFileSync(join(profile, 'settings.json'), '{"apiKeyHelper":"/fixture/helper"}');
-    const probe = childReturning(claudeHelp);
-    deps.spawn.mockReturnValueOnce(probe.child);
-    expect(currentBotCliUnavailableReason(fixture('claude-code'), root)).toBe('isolated_cli_custom_login');
-    await expect(analyzerFor(settings, fixture('claude-code'), root).analyze('Review', 'fixture evidence', signal))
+    const bot = fixture('claude-code');
+    expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBe('isolated_cli_custom_login');
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'fixture evidence', signal))
       .rejects.toThrow('isolated_cli_custom_login');
-    expect(deps.spawn).toHaveBeenCalledTimes(1);
-    expect(probe.chunks).toEqual([]);
+    expect(deps.spawn).not.toHaveBeenCalled();
   });
 
-  it.each(['HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'NODE_EXTRA_CA_CERTS', 'NODE_OPTIONS', 'CLI_EXTRA_ARGS'])(
+  it.each(['NODE_EXTRA_CA_CERTS', 'NODE_OPTIONS', 'CLI_EXTRA_ARGS'])(
     'refuses and explains the effective Claude %s override', key => {
       vi.stubEnv('NO_PROXY', 'localhost');
       vi.stubEnv(key, '/fixture/network');
-      const reason = key.toLowerCase().endsWith('_proxy') ? 'isolated_cli_proxy' : 'isolated_cli_environment';
+      const reason = 'isolated_cli_environment';
       const bot = fixture('claude-code');
-      expect(currentBotCliUnavailableReason(bot, root)).toBe(reason);
-      expect(() => analyzerFor(settings, bot, root)).toThrow(reason);
+      expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBe(reason);
+      expect(() => analyzerFor(settings, bot, reviewDataDir)).toThrow(reason);
       expect(deps.spawn).not.toHaveBeenCalled();
     },
   );
 
-  it.each(['no_proxy', 'NO_PROXY'])('allows Claude with %s and no active proxy', key => {
+  it.each(['no_proxy', 'NO_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'])('allows Claude with %s', key => {
     vi.stubEnv(key, 'localhost,127.0.0.1');
-    expect(currentBotCliUnavailableReason(fixture('claude-code'), root)).toBeUndefined();
+    expect(currentBotCliUnavailableReason(fixture('claude-code'), reviewDataDir)).toBeUndefined();
   });
 
   it('diagnoses invalid Codex configuration before launching the sandboxed review', async () => {
@@ -288,7 +346,7 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     writeFileSync(join(root, '.credentials.json'), JSON.stringify({ claudeAiOauth: { expiresAt: Date.now() + 360_000,
       accessToken: 'sk-ant-oat01-fixture' } }));
     deps.spawn.mockReturnValueOnce(childReturning(claudeHelp).child).mockReturnValueOnce(childReturning(claudeAnswer).child);
-    await expect(analyzerFor(settings, fixture('claude-code', { cliConfigDir: '~' }), root).analyze('Review', 'fixture evidence', signal))
+    await expect(analyzerFor(settings, fixture('claude-code', { cliConfigDir: '~' }), reviewDataDir).analyze('Review', 'fixture evidence', signal))
       .resolves.toBe(answer);
   });
 
@@ -301,9 +359,9 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     const probe = childReturning(claudeHelp);
     deps.spawn.mockReturnValueOnce(probe.child);
     const bot = fixture('claude-code', { defaultOncall: { enabled: true, workingDir: checkout } });
-    await expect(analyzerFor(settings, bot, root).analyze('Review', 'fixture evidence', signal)).rejects.toThrow('isolated_cli_custom_login');
-    expect(deps.spawn).toHaveBeenCalledTimes(1);
-    expect(probe.chunks.join('')).toBe('');
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'fixture evidence', signal)).rejects.toThrow('isolated_cli_custom_login');
+    expect(deps.spawn).not.toHaveBeenCalled();
+    expect(probe.chunks).toEqual([]);
     expect(probe.credentials).toEqual([]);
   });
 
@@ -325,10 +383,10 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
       defaultWorkingDir: defaultCheckout,
       defaultOncall: { enabled: true, workingDir: oncallCheckout },
     });
-    await expect(analyzerFor(settings, bot, root).analyze('Review', 'fixture evidence', signal))
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'fixture evidence', signal))
       .rejects.toThrow('isolated_cli_custom_login');
-    expect(deps.spawn).toHaveBeenCalledTimes(1);
-    expect(probe.chunks.join('')).toBe('');
+    expect(deps.spawn).not.toHaveBeenCalled();
+    expect(probe.chunks).toEqual([]);
     expect(run.chunks).toEqual([]);
   });
 
@@ -338,22 +396,22 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
       vi.stubEnv('ANTHROPIC_AUTH_TOKEN', 'fixture.late.agent.identity');
       return probe.child;
     });
-    await expect(analyzerFor(settings, fixture('claude-code'), root).analyze('Review', 'fixture evidence', signal))
-      .rejects.toThrow('isolated_cli_custom_login');
+    await expect(analyzerFor(settings, fixture('claude-code'), reviewDataDir).analyze('Review', 'fixture evidence', signal))
+      .rejects.toThrow('authority_changed');
     expect(deps.spawn).toHaveBeenCalledTimes(1);
     expect(probe.chunks.join('')).toBe('');
     expect(probe.credentials).toEqual([]);
   });
 
   it('preserves the explicit network policy before CLI selection', () => {
-    expect(() => analyzerFor(settings, fixture('codex', { sandboxNetwork: false }), root)).toThrow('analyzer_network_policy_unsupported');
+    expect(() => analyzerFor(settings, fixture('codex', { sandboxNetwork: false }), reviewDataDir)).toThrow('analyzer_network_policy_unsupported');
     expect(deps.spawn).not.toHaveBeenCalled();
   });
 
   it('does not send evidence to Claude when its help lacks the required tools guard', async () => {
     const probe = childReturning(claudeHelp.replace('--tools', ''));
     deps.spawn.mockReturnValueOnce(probe.child);
-    await expect(analyzerFor(settings, fixture('claude-code'), root).analyze('Review', 'fixture evidence', signal))
+    await expect(analyzerFor(settings, fixture('claude-code'), reviewDataDir).analyze('Review', 'fixture evidence', signal))
       .rejects.toThrow('isolated_cli_no_tool_mode_unverified');
     expect(deps.spawn).toHaveBeenCalledTimes(1);
     expect(probe.chunks).toEqual([]);
@@ -394,12 +452,12 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
       const launched = new Promise<void>(resolve => {
         deps.spawn.mockReturnValueOnce(childReturning(claudeHelp).child).mockImplementationOnce((_bin, _argv, options) => {
           abortSignal = options.signal;
-          abortSignal.addEventListener('abort', () => waiting.child.emit('error', abortSignal.reason));
+          abortSignal.addEventListener('abort', () => waiting.child.emit('close', null));
           resolve();
           return waiting.child;
         });
       });
-      const result = analyzerFor(settings, bot, root).analyze('Review', 'fixture evidence', signal);
+      const result = analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'fixture evidence', signal);
       const assertion = result.then(
         () => { throw new Error('expected analyzer_timeout'); },
         error => { expect(error).toBeInstanceOf(Error); expect(error.message).toBe('analyzer_timeout'); },

@@ -69,6 +69,7 @@ import {
   resolveSessionScope,
   type SessionRowFilters,
   fetchPickerBots,
+  formatSessionTime,
   formatSessionRowUsage,
   isUnknownChatSession,
   lockActionLabel,
@@ -738,6 +739,11 @@ function SortHeader(props: {
 
 function sortValue(s: any, key: string): string | number | boolean {
   if (key === 'spawnedAt' || key === 'lastMessageAt') return Number(s[key] ?? 0);
+  if (key === 'spawnedAtLocal') {
+    const numeric = Number(s.spawnedAt ?? 0);
+    return Number.isFinite(numeric) ? numeric : Date.parse(s.spawnedAt) || 0;
+  }
+  if (key === 'lastActivityAtLocal') return sessionLastActivityAt(s) ?? 0;
   if (key === 'tokenIn') return tokenCount(s.tokenUsage?.in) ?? -1;
   if (key === 'tokenOut') return tokenCount(s.tokenUsage?.out) ?? -1;
   if (key === 'adopt') return !!s.adopt;
@@ -750,7 +756,7 @@ function sessionCliDisplayName(row: any): string {
   return String(row.runtimeDisplayName ?? row.cliId ?? 'unknown');
 }
 
-function compareRows(a: any, b: any, sortKey: string, sortDir: 'asc' | 'desc'): number {
+export function compareRows(a: any, b: any, sortKey: string, sortDir: 'asc' | 'desc'): number {
   const av = sortValue(a, sortKey);
   const bv = sortValue(b, sortKey);
   let cmp = 0;
@@ -1190,7 +1196,9 @@ export function SessionsTableBase(props: {
     { id: 'title', label: t('sessions.titleCol') },
     { id: 'workingDir', label: t('sessions.workingDir') },
     { id: 'spawnedAt', label: t('sessions.created') },
+    { id: 'spawnedAtLocal', label: t('sessions.createdTime') },
     { id: 'lastMessageAt', label: t('sessions.last') },
+    { id: 'lastActivityAtLocal', label: t('sessions.lastActivityTime') },
     { id: 'adopt', label: t('sessions.adopt') },
   ];
   const visibleColumns = allColumns.filter(c => !props.hiddenColumns.has(c.id));
@@ -1209,7 +1217,9 @@ export function SessionsTableBase(props: {
     title: t('sessions.titleCol'),
     workingDir: t('sessions.workingDir'),
     spawnedAt: t('sessions.created'),
+    spawnedAtLocal: t('sessions.createdTime'),
     lastMessageAt: t('sessions.last'),
+    lastActivityAtLocal: t('sessions.lastActivityTime'),
     adopt: t('sessions.adopt'),
     actions: t('sessions.actions'),
   };
@@ -1257,8 +1267,12 @@ export function SessionsTableBase(props: {
         return <td className="sessions-table-path-cell" data-label={labels.workingDir} title={row.workingDir ?? ''}>{String(row.workingDir ?? '').slice(-34)}</td>;
       case 'spawnedAt':
         return <td data-label={labels.spawnedAt}>{relTime(row.spawnedAt)}</td>;
+      case 'spawnedAtLocal':
+        return <td data-label={labels.spawnedAtLocal}><time className="session-table-time">{formatSessionTime(row.spawnedAt)}</time></td>;
       case 'lastMessageAt':
         return <td data-label={labels.lastMessageAt}>{relTime(sessionLastActivityAt(row) ?? 0)}</td>;
+      case 'lastActivityAtLocal':
+        return <td data-label={labels.lastActivityAtLocal}><time className="session-table-time">{formatSessionTime(sessionLastActivityAt(row))}</time></td>;
       case 'adopt':
         return <td data-label={labels.adopt}>{row.adopt ? <span className="badge">adopt</span> : null}</td>;
       default:
@@ -3356,7 +3370,7 @@ export function SessionsPage(): React.JSX.Element {
     if (sortKey === key) setSortDir(dir => (dir === 'asc' ? 'desc' : 'asc'));
     else {
       setSortKey(key);
-      setSortDir(key === 'spawnedAt' || key === 'lastMessageAt' ? 'desc' : 'asc');
+      setSortDir(['spawnedAt', 'lastMessageAt', 'spawnedAtLocal', 'lastActivityAtLocal'].includes(key) ? 'desc' : 'asc');
     }
   }, [sortKey]);
   const showDormantInTable = useCallback(() => {
