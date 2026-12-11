@@ -179,7 +179,7 @@ export interface CliRuntimeUpdateMonitorWiring {
   cardUpgrade?: {
     updateCard: (messageId: string, cardJson: string) => Promise<void>;
     isAdmin: (openId: string) => boolean;
-    isUpdateExpired?: (error: unknown) => boolean;
+    isCardGone?: (error: unknown) => boolean;
   };
 }
 
@@ -869,6 +869,7 @@ export async function runCliRuntimeUpdateAudit(deps: CliRuntimeUpdateAuditDeps):
     refreshedTargets.push(refreshAutoTargetProvenance(target, resolveAutoPackage));
   }
   const targets = dedupeTargets(refreshedTargets);
+  const recheckMigrations = new Set<string>();
   const configuredKeys = new Set(targets.map(targetKey));
 
   // Reconcile persisted keys onto stable canonical identities before any TTL
@@ -948,8 +949,11 @@ export async function runCliRuntimeUpdateAudit(deps: CliRuntimeUpdateAuditDeps):
     const { key: oldKey, entry } = candidates[0]!;
     delete store.entries[oldKey];
     orphansBySource.delete(group);
-    // Rebind identity to the live installation; status/watermark carry over.
-    store.entries[key] = { ...entry, binPath: target.binPath, installationPath: canonicalInstallationPath(target.binPath) };
+    // A retired launcher may donate its read-only cache, never its approval
+    // to write a different canonical installation.
+    const { upgradeCard, lastNotifiedUpgradeKey, ...status } = entry;
+    if (upgradeCard || lastNotifiedUpgradeKey) recheckMigrations.add(key);
+    store.entries[key] = { ...status, binPath: target.binPath, installationPath: canonicalInstallationPath(target.binPath) };
     storeChanged = true;
     log(`migrated ${target.displayName} store identity onto ${key}`);
   }
@@ -982,7 +986,7 @@ export async function runCliRuntimeUpdateAudit(deps: CliRuntimeUpdateAuditDeps):
         ?? updateSourceFingerprint(previous.provider, previous.packageName)
       : undefined;
     const sameSource = previousSourceFingerprint === sourceFingerprint;
-    if (previous && sameSource && !deps.forceProbes?.has(key)
+    if (previous && sameSource && !deps.forceProbes?.has(key) && !recheckMigrations.has(key)
       && now - previous.lastCheckedAt < CLI_RUNTIME_UPDATE_CHECK_INTERVAL_MS) continue;
     // Status and notification watermarks belong to one exact provider/package.
     // A source edit must start clean even when its first probe fails.
@@ -1175,6 +1179,8 @@ function resolveCliRuntimeInstallPlan(
   const packageName = target.provider === 'internal' && target.cliId === 'codex' ? '@openai/codex'
     : target.provider === 'vendor' && target.cliId === 'claude-code' ? '@anthropic-ai/claude-code' : null;
   if (packageName && isCanonicalStableVersion(latest)) {
+    const expectedLauncher = target.cliId === 'codex' ? 'codex' : 'claude';
+    if (basename(target.binPath) !== expectedLauncher) return null;
     const owner = resolveNpmPackageForExecutable(target.binPath);
     if (owner?.packageName !== packageName) return null;
     const prefix = npmGlobalPrefix(target.binPath, owner.packageRoot, packageName);
@@ -1279,7 +1285,7 @@ export async function reconcileCliRuntimeUpgrade(
     }
     const { binPath } = raw;
     const { latest } = entry;
-    await withExclusiveFileLockAsync(installerLockPath(dataDir), 0, async () => {
+    await withExclusiveFileLockAsync(installerLockPath(dataDir), 100, async () => {
       const installed = await readVersion(binPath);
       const done = reachedCliVersion(entry.cliId, installed, latest);
       const opts = {
@@ -1290,7 +1296,7 @@ export async function reconcileCliRuntimeUpgrade(
       try {
         await cardUpgrade.updateCard(binding.messageId, buildCliRuntimeUpdateCard(entry, { ...opts, nonce: binding.nonce }));
       } catch (error) {
-        if (!cardUpgrade.isUpdateExpired?.(error)) throw error;
+        if (!cardUpgrade.isCardGone?.(error)) throw error;
         await wiring.sendCard(binding.ownerOpenId, buildCliRuntimeUpdateCard(entry, opts));
       }
       clearUpgradeJob(dataDir);
@@ -1340,7 +1346,7 @@ export function createCliRuntimeUpgradeHandler(
         return false;
       }
     };
-    void (async () => {
+    const afterAck = async () => {
       try {
         const target = await findTarget();
         const plan = target && entry.latest && resolveCliRuntimeInstallPlan(target, entry.latest);
@@ -1359,16 +1365,16 @@ export function createCliRuntimeUpgradeHandler(
             && operatorOpenId === wiring.ownerOpenId() && cardUpgrade.isAdmin(operatorOpenId);
         };
         await reconcileCliRuntimeUpgrade(wiring, locale, readVersion);
-        await withFileLock(globalInstallUpdateLockTargetIn(wiring.dataDir), async () => {
-          // A different job may be finishing outside this daemon after a restart.
-          if (existsSync(upgradeJobPath(wiring.dataDir))) return;
+        await withFileLock(globalInstallUpdateLockTargetIn(wiring.dataDir), async lease => {
+          // Taking the shared lease proves a prior installer is no longer
+          // writing. A failed card patch must not block a new installation.
           if (!await stillCurrent()) return paint('stale');
           writeUpgradeJob(wiring.dataDir, entry, plan.binPath);
           await paint('running');
           let status: 'done' | 'failed' | 'stale' = 'failed';
           let installed: string | null = null;
           try {
-            const ok = await (deps.install ?? installCliRuntime)(plan, stillCurrent, installerLockPath(wiring.dataDir));
+            const ok = await (deps.install ?? installCliRuntime)(plan, stillCurrent, installerLockPath(wiring.dataDir), lease);
             installed = await readVersion(plan.binPath);
             if (reachedCliVersion(plan.cliId, installed, plan.version)) {
               status = 'done';
@@ -1385,8 +1391,8 @@ export function createCliRuntimeUpgradeHandler(
       } finally {
         upgrading = false;
       }
-    })();
-    return { toast: { type: 'info', content: t('cli_update.running', undefined, locale) } };
+    };
+    return { toast: { type: 'info', content: t('cli_update.running', undefined, locale) }, afterAck };
   };
 }
 

@@ -1,11 +1,13 @@
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { handleCardAction, type CardHandlerDeps } from '../src/im/lark/card-handler.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CLI_RUNTIME_UPGRADE_ACTION, CLI_RUNTIME_UPDATE_CHECK_INTERVAL_MS, sendCliRuntimeUpgradeNotice,
   createCliRuntimeUpgradeHandler, getCliRuntimeUpgradeNoticeKey,
   readCliRuntimeUpdateStoreFrom, reconcileCliRuntimeUpgrade, runCliRuntimeUpdateAudit, writeCliRuntimeUpdateStoreTo,
+  startCliRuntimeUpdateMonitor, stopCliRuntimeUpdateMonitor,
   type CliRuntimeUpdateMonitorWiring, type CliRuntimeUpdateTarget,
 } from '../src/core/cli-runtime-update.js';
 
@@ -55,7 +57,10 @@ describe('CLI update owner card', () => {
     });
   });
 
-  afterEach(() => rmSync(dataDir, { force: true, recursive: true }));
+  afterEach(() => {
+    stopCliRuntimeUpdateMonitor();
+    rmSync(dataDir, { force: true, recursive: true });
+  });
 
   async function notice() {
     const [entry] = Object.values(readCliRuntimeUpdateStoreFrom(dataDir).entries);
@@ -80,7 +85,10 @@ describe('CLI update owner card', () => {
       return true;
     });
     const handle = createCliRuntimeUpgradeHandler(wiring, { install, readVersion: async () => version });
-    expect(handle(click, 'en').toast.type).toBe('info');
+    const accepted = handle(click, 'en');
+    expect(accepted.toast.type).toBe('info');
+    expect(install).not.toHaveBeenCalled();
+    const update = accepted.afterAck?.();
     await vi.waitFor(() => expect(install).toHaveBeenCalledOnce());
     expect(handle(click, 'en').toast.type).toBe('warning');
     expect(patch.mock.calls[0]?.[0]).toBe(click.messageId);
@@ -89,6 +97,7 @@ describe('CLI update owner card', () => {
       kind: 'npm', version: '0.177.1', packageName: '@openai/codex', prefix: realpathSync(join(dataDir, 'npm')),
     });
     finish();
+    await update;
     await vi.waitFor(() => expect(patch).toHaveBeenCalledTimes(2));
     expect(JSON.parse(patch.mock.calls[1]![1]).header.template).toBe('green');
     expect(actions(patch.mock.calls[1]![1])).toHaveLength(0);
@@ -126,11 +135,56 @@ describe('CLI update owner card', () => {
       },
     );
     const handle = createCliRuntimeUpgradeHandler(wiring, { install, readVersion: async () => '0.172.0' });
-    handle(click, 'en');
+    await handle(click, 'en').afterAck?.();
     await vi.waitFor(() => expect(patch).toHaveBeenCalledTimes(2));
     expect(install).toHaveBeenCalledOnce();
     expect(JSON.parse(patch.mock.calls[1]![1]).header.template).not.toBe('green');
     expect(actions(patch.mock.calls[1]![1])).toHaveLength(0);
+  });
+
+  it('routes the Lark action envelope and defers installation until after acknowledgment', async () => {
+    startCliRuntimeUpdateMonitor(wiring);
+    const click = approvedClick();
+    const handlerDeps = {
+      activeSessions: new Map(), sessionReply: vi.fn(), lastRepoScan: new Map(),
+    } as unknown as CardHandlerDeps;
+    const event = {
+      event: {
+        operator: { open_id: click.operatorOpenId },
+        context: { open_message_id: click.messageId },
+        action: { value: { action: CLI_RUNTIME_UPGRADE_ACTION, nonce: click.nonce } },
+      },
+    };
+    const refused = await handleCardAction(event, handlerDeps, 'cli_other');
+    expect(refused.toast.type).toBe('warning');
+    expect(refused.afterAck).toBeUndefined();
+    const accepted = await handleCardAction(event, handlerDeps, click.larkAppId);
+    expect(accepted.toast.type).toBe('info');
+    expect(typeof accepted.afterAck).toBe('function');
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it('issues a new approval when PATH switches to an independent installation inside the TTL', async () => {
+    const oldClick = approvedClick();
+    const oldEntry = Object.values(readCliRuntimeUpdateStoreFrom(dataDir).entries)[0]!;
+    const differentPrefix = join(dataDir, 'updated-prefix');
+    renameSync(join(dataDir, 'npm'), differentPrefix);
+    target = { ...target, binPath: join(differentPrefix, 'bin/codex') };
+    wiring.sendCard = async (_owner, json) => { card = json; return 'om_different_prefix'; };
+    const probe = vi.fn(async () => ({ current: '0.172.0', latest: '0.177.1', managed: true, updateCommand: null }));
+    await runCliRuntimeUpdateAudit({
+      now: () => oldEntry.lastCheckedAt + 1,
+      targets: () => [target],
+      readStore: () => readCliRuntimeUpdateStoreFrom(dataDir),
+      writeStore: store => writeCliRuntimeUpdateStoreTo(dataDir, store),
+      upgradeNoticeKey: (entry, runtime) => getCliRuntimeUpgradeNoticeKey(entry, runtime, wiring, wiring.ownerOpenId()),
+      notify: (entry, runtime) => sendCliRuntimeUpgradeNotice(entry, runtime, wiring, wiring.ownerOpenId()!),
+      probe,
+    });
+    expect(probe).toHaveBeenCalledOnce();
+    expect(approvedClick().nonce).not.toBe(oldClick.nonce);
+    const handle = createCliRuntimeUpgradeHandler(wiring);
+    expect(handle(oldClick, 'en').toast.type).toBe('warning');
   });
 
   it('issues a new action when the owner or installed version changes for the same advertised release', async () => {
@@ -166,7 +220,7 @@ describe('CLI update owner card', () => {
       version = '0.177.1';
       return true;
     });
-    createCliRuntimeUpgradeHandler(wiring, { install, readVersion })(click, 'en');
+    await createCliRuntimeUpgradeHandler(wiring, { install, readVersion })(click, 'en').afterAck?.();
     await vi.waitFor(() => expect(patch).toHaveBeenCalledTimes(2));
     const journal = join(dataDir, 'cli-runtime-upgrade-job.json');
     expect(existsSync(journal)).toBe(true);
@@ -179,11 +233,23 @@ describe('CLI update owner card', () => {
     expect(install).toHaveBeenCalledOnce();
   });
 
+  it('allows a retry when an old card patch is still failing', async () => {
+    const click = approvedClick();
+    patch.mockRejectedValue(new Error('cannot patch card'));
+    const install = vi.fn<Install>().mockRejectedValueOnce(new Error('download failed')).mockResolvedValueOnce(true);
+    const handle = createCliRuntimeUpgradeHandler(wiring, { install, readVersion: async () => '0.172.0' });
+    await handle(click, 'en').afterAck?.();
+    expect(install).toHaveBeenCalledOnce();
+    expect(existsSync(join(dataDir, 'cli-runtime-upgrade-job.json'))).toBe(true);
+    await handle(click, 'en').afterAck?.();
+    expect(install).toHaveBeenCalledTimes(2);
+  });
+
   it('leaves a retry when the installer fails or reports success without changing the live version', async () => {
     const click = approvedClick();
     const install = vi.fn(async () => true);
     const handle = createCliRuntimeUpgradeHandler(wiring, { install, readVersion: async () => '0.172.0' });
-    handle(click, 'en');
+    await handle(click, 'en').afterAck?.();
     await vi.waitFor(() => expect(patch).toHaveBeenCalledTimes(2));
     expect(actions(patch.mock.calls[1]![1])[0].value.nonce).toBe(click.nonce);
   });

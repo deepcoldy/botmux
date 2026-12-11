@@ -43734,7 +43734,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       targets: configuredCliUpdateTargets,
       cardUpgrade: {
         isAdmin: openId => isBotAdmin(cfg.larkAppId, openId),
-        isUpdateExpired: error => error instanceof MessageUpdateExpiredError,
+        isCardGone: error => error instanceof MessageUpdateExpiredError || error instanceof MessageWithdrawnError,
         updateCard: (messageId, card) => updateMessage(cfg.larkAppId, messageId, card).then(() => undefined),
       },
       builtinCodexUpdateSource: readBuiltinCodexUpdateSource,

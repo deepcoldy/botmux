@@ -3,6 +3,7 @@ import { accessSync, constants, lstatSync, realpathSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
+import type { FileLockLease } from '../utils/file-lock.js';
 import { redactChildEnv } from '../utils/child-env.js';
 import { spawnUpgradeCommand } from '../setup/tmux-upgrade-plan.js';
 import type { CliUpdateId } from './cli-runtime-vendors.js';
@@ -52,8 +53,11 @@ function withInstallerLock(lockPath: string, argv: string[]): string[] {
   return ['flock', '-n', '-F', lockPath, ...argv];
 }
 
-async function runInstall(argv: string[], cwd: string, timeoutMs: number): Promise<void> {
-  const result = await spawnUpgradeCommand(argv, { cwd, timeoutMs, env: redactChildEnv(process.env), onLine: () => {} });
+async function runInstall(argv: string[], cwd: string, timeoutMs: number, lease?: FileLockLease): Promise<void> {
+  const result = await spawnUpgradeCommand(argv, {
+    cwd, timeoutMs, env: redactChildEnv(process.env), onLine: () => {},
+    claimBeforeExec: lease?.lendToChild,
+  });
   if (result.code !== 0 || result.timedOut) throw new Error('CLI installer did not complete successfully');
 }
 
@@ -76,11 +80,12 @@ export async function installCliRuntime(
   plan: CliRuntimeInstallPlan,
   stillCurrent: () => Promise<boolean>,
   lockPath: string,
+  lease: FileLockLease,
 ): Promise<boolean> {
   if (plan.kind === 'self') {
     if (!await stillCurrent()) return false;
     const args = plan.cliId === 'cursor' ? ['update', '--channel', 'cursor'] : ['update'];
-    await runInstall(withInstallerLock(lockPath, [plan.binPath, ...args]), tmpdir(), NPM_DOWNLOAD_TIMEOUT_MS);
+    await runInstall(withInstallerLock(lockPath, [plan.binPath, ...args]), tmpdir(), NPM_DOWNLOAD_TIMEOUT_MS, lease);
     return true;
   }
   if (!isCanonicalStableVersion(plan.version)) throw new Error('Invalid CLI version');
@@ -93,7 +98,7 @@ export async function installCliRuntime(
     if (!await stillCurrent()) return false;
     await runInstall(
       withInstallerLock(lockPath, npmInstallArgv(plan, plan.prefix, true)),
-      staging, NPM_INSTALL_TIMEOUT_MS,
+      staging, NPM_INSTALL_TIMEOUT_MS, lease,
     );
     return true;
   } finally {
