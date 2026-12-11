@@ -15,6 +15,7 @@
  *  5. Close session and verify 「会话已关闭」
  */
 import { describe, it, beforeAll, afterAll } from './midscene-suite.js';
+import { boundedCleanup } from './scenario-lifecycle.js';
 import type { Browser, Page, BrowserContext } from 'playwright';
 import { PlaywrightAgent } from '@midscene/web/playwright';
 import { existsSync } from 'node:fs';
@@ -71,7 +72,11 @@ export function createBotTest(botName: BotName, opts?: BotTestOptions): void {
       await agent?.destroy();
       await context?.close();
       try {
-        await publishLabeledPageVideo(page);
+        await boundedCleanup(
+          'Feishu video publish',
+          () => publishLabeledPageVideo(page),
+          60_000,
+        );
       } catch (error) {
         console.error('Feishu video publish failed:', error);
       }

@@ -49,8 +49,13 @@ describe('Feishu E2E chat leases', () => {
     (page as { isClosed: () => boolean }).isClosed = () => false;
     const holder = await acquireLease('chat:listener-timeout', 'exclusive', 1000);
     const waiting = holdLeaseForPage(page, 'chat:listener-timeout', 'exclusive');
+    // Attach a rejection handler before advancing the clock so the timer
+    // rejection is never observed as unhandled (works on both Vitest and Bun).
+    const failure = waiting.then(() => null, error => error);
     await vi.advanceTimersByTimeAsync(25 * 60_000 + 1);
-    await expect(waiting).rejects.toThrow(/Timed out/);
+    const error = await failure;
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/Timed out/);
     expect(page.listenerCount('close')).toBe(0);
     holder();
   });

@@ -260,6 +260,7 @@
   "test/message-recalled-subscription.test.ts",
   "test/message-updated-subscription.test.ts",
   "test/midscene-abort-adversarial.test.ts",
+  "test/midscene-factory-teardown-budget.test.ts",
   "test/midscene-feishu-lane-recovery.test.ts",
   "test/midscene-session-leak.test.ts",
   "test/migrate-to-chat-endpoint.test.ts",

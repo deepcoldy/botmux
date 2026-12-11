@@ -232,11 +232,13 @@ export function beforeAll(hook: Hook, timeoutMs = 120_000): void {
   requireActiveSuite().beforeAll.push({ run: hook, timeoutMs });
 }
 
-// Teardown runs several serial, individually bounded steps (UI close, agent
-// report flush/source/destroy, context/page/browser close, video). The default
-// must cover their slow-but-successful sum, not just one fast path; a true hang
-// is still bounded by each step's own limit and the lifecycle cleanup cap.
-export function afterAll(hook: Hook, timeoutMs = 180_000): void {
+// Direct-hook factories (bot-test-factory) run a serial teardown chain:
+// UI close (~20-25s) -> agent report/destroy (outer bound 90s) ->
+// context.close (30s) -> video publish (60s) -> browser.close (30s).
+// The watchdog must exceed the slow-but-progressing sum (~235-265s); each
+// step also has its own bound, so a true hang is stopped there. 300s is the
+// outer backstop, far below the old unbounded teardown.
+export function afterAll(hook: Hook, timeoutMs = 300_000): void {
   requireActiveSuite().afterAll.push({ run: hook, timeoutMs });
 }
 
