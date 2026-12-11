@@ -818,6 +818,24 @@ describe('isCommandTargetOnly — app_id 形态本 bot 识别', () => {
   });
 });
 
+describe('tryHandleInviteCommand — post 占位 key 映射不到时 fail closed', () => {
+  it('unmapped trailing at-node is never resolved by directory name → usage, no addBotToChat', async () => {
+    writeBotsInfo([{ larkAppId: 'cli_codex', botName: 'Codex' }]);
+    const msg = {
+      message_id: 'om_inv_pu', chat_id: 'oc_1',
+      content: JSON.stringify({ title: '', content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Claude' },
+        { tag: 'text', text: ' /invite ' },
+        { tag: 'at', user_id: '@_user_2', user_name: 'Codex' },
+      ]] }),
+      mentions: [{ key: '@_user_1', id: { open_id: ME }, name: 'Claude' }],
+    };
+    expect(await tryHandleInviteCommand('b1', msg, OWNER)).toBe(true);
+    expect(addBotMock).not.toHaveBeenCalled();
+    expect(replyMock).toHaveBeenCalled();
+  });
+});
+
 describe('tryHandleInviteCommand — 团队目录兜底解析（跨部署「同团队」bot）', () => {
   it('platform team sync hit: name missing from local bots-info still resolves', async () => {
     writeBotsInfo([]);

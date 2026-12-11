@@ -27,7 +27,7 @@ export type CommandPattern = RegExp;
  * parseGrantTargets 过滤掉——grant 行为与历史 byte-parity（app_id 形态过去被
  * mentionOpenId 直接 drop，本就不在 grant 目标里）。
  */
-export interface MentionTarget { openId: string; name: string; appId?: string }
+export interface MentionTarget { openId: string; name: string; appId?: string; unresolved?: true }
 
 /**
  * 从 mention 列表取「cmdPattern 匹配的命令词之后」出现的所有非本 bot @，按
@@ -127,7 +127,7 @@ function parsePostAtMentions(message: any, botOpenId: string | undefined, cmdPat
     if ((a.id && a.id === botOpenId) || seen.has(dedup)) continue;
     if (cmdSeq >= 0 && a.seq <= cmdSeq) continue;   // 命令词之前 = 操作 bot 点名，剔除
     seen.add(dedup);
-    if (!a.id) { out.push({ openId: '', name: a.name }); continue; }
+    if (!a.id) { out.push({ openId: '', name: a.name, unresolved: true }); continue; }
     // 群外 bot 的 at 节点 user_id 是 `cli_` 前缀 app_id（open_id 恒为 `ou_`，不冲突）→
     // 归到 appId 让 /invite 直接拿去拉人；否则按 open_id（/grant、群内 bot）。
     const isAppId = /^cli_/.test(a.id);
