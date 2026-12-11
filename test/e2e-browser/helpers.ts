@@ -203,21 +203,14 @@ const messengerLoadQueue = new BoundedSerialQueue(100_000, 120_000);
  * A loaded shell has real, uncovered controls or feed rows — never a Bot name
  * that a virtualized list may have scrolled out. Skeleton rows have no usable
  * text and are excluded explicitly. This function is serialized into the page,
- * so keep it self-contained (no imported helpers).
+ * so keep it self-contained (no imported helpers). Do not assign nested
+ * functions: tsx's keepNames adds __name calls that the browser cannot resolve.
  */
 export function messengerShellReady({ requireChatList }: { requireChatList: boolean }): boolean {
   const titleReady = /messenger|飞书|lark/i.test(document.title);
   const body = document.body?.innerText ?? '';
   const messengerReady = /messenger|messages|消息/i.test(`${document.title}\n${body}`);
   const viewportWidth = document.documentElement?.clientWidth || 1920;
-  const onTop = (el: Element): boolean => {
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return false;
-    const x = Math.max(0, Math.min(viewportWidth - 1, r.left + r.width / 2));
-    const y = Math.max(0, Math.min((document.documentElement?.clientHeight || 1080) - 1, r.top + r.height / 2));
-    const hit = document.elementFromPoint(x, y);
-    return !!hit && (hit === el || el.contains(hit) || hit.contains(el));
-  };
   const searchReady = [...document.querySelectorAll(
     'input,textarea,[contenteditable="true"],button,[role="button"],[role="search"],[class*="search" i]',
   )].some((el) => {
@@ -225,7 +218,13 @@ export function messengerShellReady({ requireChatList }: { requireChatList: bool
     const label = [
       el.getAttribute('placeholder'), el.getAttribute('aria-label'), el.textContent,
     ].filter(Boolean).join(' ');
-    return /search|搜索/i.test(label) && onTop(el);
+    if (!/search|搜索/i.test(label)) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const x = Math.max(0, Math.min(viewportWidth - 1, r.left + r.width / 2));
+    const y = Math.max(0, Math.min((document.documentElement?.clientHeight || 1080) - 1, r.top + r.height / 2));
+    const hit = document.elementFromPoint(x, y);
+    return !!hit && (hit === el || el.contains(hit) || hit.contains(el));
   });
   const skeleton = '[class*="skeleton" i],[class*="shimmer" i],[data-loading="true"]';
   const feedReady = [...document.querySelectorAll('body *')].some((el) => {
@@ -238,7 +237,10 @@ export function messengerShellReady({ requireChatList }: { requireChatList: bool
     const text = ((el as HTMLElement).innerText || '').replace(/\s+/g, ' ').trim();
     if (text.length < 2 || text.length > 240) return false;
     if (/^(messages?|消息|搜索|search|unread|未读|话题|topics?|@我)$/i.test(text)) return false;
-    return onTop(el);
+    const x = Math.max(0, Math.min(viewportWidth - 1, r.left + r.width / 2));
+    const y = Math.max(0, Math.min((document.documentElement?.clientHeight || 1080) - 1, r.top + r.height / 2));
+    const hit = document.elementFromPoint(x, y);
+    return !!hit && (hit === el || el.contains(hit) || hit.contains(el));
   });
   return titleReady && messengerReady && (searchReady || feedReady) && (!requireChatList || feedReady);
 }
@@ -293,9 +295,15 @@ async function loadMessenger(page: Page, url: string, signal?: AbortSignal): Pro
         { timeout: MESSENGER_LOAD_WAIT_MS, polling: 1_000 },
       );
       return;
-    } catch {
+    } catch (error) {
       signal?.throwIfAborted();
       if (page.isClosed?.()) throw new Error('Feishu page closed while loading Messenger');
+      // Playwright wraps page exceptions in Error, retaining their JS type in
+      // the message. A broken predicate must not masquerade as a loading timeout.
+      const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      if (/\b(?:ReferenceError|TypeError|SyntaxError):/.test(message)) {
+        throw new Error(`Feishu Messenger readiness evaluation failed: ${message}`, { cause: error });
+      }
       console.warn(`[e2e] Feishu Messenger chat list not loaded (attempt ${attempt}/${MESSENGER_LOAD_ATTEMPTS}); reopening`);
     }
   }
