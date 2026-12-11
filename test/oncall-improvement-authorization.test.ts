@@ -1,5 +1,8 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { checkOncallImprovementCredential } from '../src/services/oncall-improvement/runtime.js';
+import { checkOncallImprovementCredential, createOncallImprovementRuntime } from '../src/services/oncall-improvement/runtime.js';
 import { normalizeOncallSelfImprovementConfig, requiredScopes } from '../src/services/oncall-improvement/policy.js';
 import type { BotConfig } from '../src/bot-registry.js';
 import type { BoundLarkUserCredential } from '../src/core/lark-tool-platform-credential.js';
@@ -45,7 +48,7 @@ it('does not throw when a stored scope is an inherited property name like __prot
 it('distinguishes local app permissions from an OAuth grant and verifies a one-message read', async () => {
   const local = vi.fn(async () => ({ accessToken: 'fixture', scopes: readyScopes }));
   const resolve = async (): Promise<BoundLarkUserCredential> => ({ ok: true, appId, credential: 'fixture' });
-  const fetch = vi.fn(async (_url: unknown) => Response.json({ code: 99991679 }));
+  const fetch = vi.fn(async (_url: unknown) => Response.json({ code: 99991672 }));
   const denied = await checkOncallImprovementCredential(bot, owner, ['oc_fixture'], cfg, signal, 10, { local, resolve, fetch });
   expect(denied.readiness.state).toBe('app_permissions_required');
   fetch.mockResolvedValue(Response.json({ code: 0, data: { items: [], has_more: false } }));
@@ -54,6 +57,99 @@ it('distinguishes local app permissions from an OAuth grant and verifies a one-m
   const probe = new URL(String(fetch.mock.lastCall?.[0]));
   expect(probe.searchParams.get('page_size')).toBe('1');
   expect(probe.searchParams.get('container_id')).toBe('oc_fixture');
+});
+
+it('reports no Oncall groups after checking the base grant and makes no Feishu IM request', async () => {
+  const local = async () => ({ accessToken: 'fixture', scopes: readyScopes });
+  const resolve: NonNullable<Parameters<typeof checkOncallImprovementCredential>[6]>['resolve'] = async input => {
+    const credential = await input.botAppToken(input.openId);
+    return credential ? { ok: true, appId, credential } : { ok: false, reason: 'bot_app_missing' };
+  };
+  const fetch = vi.fn();
+  const result = await checkOncallImprovementCredential(bot, owner, [], cfg, signal, 10, { local, resolve, fetch });
+  expect(result.readiness).toMatchObject({ state: 'no_oncall_groups', source: 'local' });
+  expect(result.read).toBeUndefined();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('lets the owner explicitly reauthorize without an Oncall group after app checks pass', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oncall-draft-reauthorize-'));
+  let appStatus: 'granted' | 'missing' = 'missing';
+  const runtime = createOncallImprovementRuntime(appId, dir, {
+    bot: () => ({ ...bot, defaultOncall: { enabled: true, workingDir: dir } }),
+    owner: () => owner, groups: () => [], sessions: () => [], now: () => 10,
+    credential: async () => ({ readiness: { state: 'no_oncall_groups', source: 'local', checkedAt: 10 } }),
+    diagnostics: async () => ({
+      appPermissions: { status: appStatus, scopes: [] },
+      redirect: { status: 'configured', url: 'http://127.0.0.1:9768/callback', settingsUrl: null },
+      publication: { status: 'published' },
+    }),
+    collect: async () => ({ coverage: { chatsRead: 0, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false }, evidence: [] }),
+    analyzer: () => ({ analyze: async () => '[]' }), notify: async () => 'om_fixture',
+  });
+  try {
+    const blocked = await runtime.authorizeDraft(cfg);
+    expect(blocked.canAuthorize).toBe(false);
+    expect(blocked).not.toHaveProperty('authUrl');
+
+    appStatus = 'granted';
+    const reauthorization = await runtime.authorizeDraft(cfg);
+    expect(reauthorization).toMatchObject({ readiness: { state: 'no_oncall_groups' }, canAuthorize: true });
+    expect(reauthorization).toHaveProperty('authUrl');
+    if (!('authUrl' in reauthorization) || !reauthorization.authUrl) throw new Error('Expected an authorization URL');
+    const url = new URL(reauthorization.authUrl);
+    expect(url.searchParams.get('client_id')).toBe(appId);
+    expect(url.searchParams.get('scope')?.split(' ')).toEqual(expect.arrayContaining(readyScopes));
+    expect(url.searchParams.get('scope')?.split(' ')).not.toContain('im:chat:read');
+  } finally {
+    runtime.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('requires a group-list grant when the draft switches to all groups', async () => {
+  const settings = normalizeOncallSelfImprovementConfig({ ...cfg, expansion: { kind: 'all' } })!;
+  const local = async () => ({ accessToken: 'fixture', scopes: readyScopes });
+  const resolve: NonNullable<Parameters<typeof checkOncallImprovementCredential>[6]>['resolve'] = async input => {
+    const credential = await input.botAppToken(input.openId);
+    return credential ? { ok: true, appId, credential } : { ok: false, reason: 'bot_app_missing' };
+  };
+  const fetch = vi.fn();
+  const result = await checkOncallImprovementCredential(bot, owner, [], settings, signal, 10, { local, resolve, fetch });
+  expect(result.readiness).toMatchObject({ state: 'user_authorization_required', missingScopes: ['im:chat:read'] });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('distinguishes an empty owner group list from unreadable history', async () => {
+  const settings = normalizeOncallSelfImprovementConfig({ ...cfg, expansion: { kind: 'all' } })!;
+  const local = async () => ({ accessToken: 'fixture', scopes: requiredScopes(settings) });
+  const resolve = async (): Promise<BoundLarkUserCredential> => ({ ok: true, appId, credential: 'fixture' });
+  const fetch = vi.fn(async (url: string | URL | Request) => {
+    expect(new URL(String(url)).pathname).toBe('/open-apis/im/v1/chats');
+    return Response.json({ code: 0, data: { items: [], has_more: false } });
+  });
+  const result = await checkOncallImprovementCredential(bot, owner, [], settings, signal, 10, { local, resolve, fetch });
+  expect(result.readiness.state).toBe('no_expansion_groups');
+  expect(result.read).toBeUndefined();
+  expect(fetch).toHaveBeenCalledOnce();
+});
+
+it.each([99991668, 99991676, 99991677, 99991679, 230027])('offers owner reauthorization when the history API rejects the grant with code %s', async code => {
+  const local = async () => ({ accessToken: 'fixture', scopes: readyScopes });
+  const resolve = async (): Promise<BoundLarkUserCredential> => ({ ok: true, appId, credential: 'fixture' });
+  const fetch = async () => Response.json({ code }, { status: 400 });
+  const result = await checkOncallImprovementCredential(bot, owner, ['oc_fixture'], cfg, signal, 10, { local, resolve, fetch });
+  expect(result.readiness).toMatchObject({ state: 'user_authorization_required', larkCode: code });
+  expect(result.read).toBeUndefined();
+});
+
+it('treats an inaccessible chat as a history failure after a real probe', async () => {
+  const local = async () => ({ accessToken: 'fixture', scopes: readyScopes });
+  const resolve = async (): Promise<BoundLarkUserCredential> => ({ ok: true, appId, credential: 'fixture' });
+  const fetch = async () => Response.json({ code: 230002 }, { status: 400 });
+  const result = await checkOncallImprovementCredential(bot, owner, ['oc_fixture'], cfg, signal, 10, { local, resolve, fetch });
+  expect(result.readiness).toMatchObject({ state: 'group_history_unavailable', larkCode: 230002 });
+  expect(result.read).toBeUndefined();
 });
 
 it.each([99991661, 99991663])('treats history probe response %s as transient instead of requesting authorization', async code => {
