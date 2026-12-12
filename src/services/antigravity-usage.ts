@@ -1,4 +1,4 @@
-import { existsSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabaseSyncNow } from './sqlite-compat.js';
@@ -208,10 +208,49 @@ function antigravityRuntimeDbPath(cliSessionId: string, opts?: { conversationsDi
   return join(opts?.conversationsDir ?? join(homedir(), '.gemini', 'antigravity-cli', 'conversations'), `${cliSessionId}.db`);
 }
 
+/** SQLite database header magic (16 bytes, NUL-terminated). */
+const SQLITE_HEADER_MAGIC = Buffer.from('SQLite format 3\0', 'latin1');
+
+/**
+ * Read the SQLite file change counter from the database header (big-endian
+ * uint32 at byte offset 24). In rollback-journal mode it is incremented on
+ * every transaction that commits a change to the main database file and is
+ * untouched by read-only opens/queries, so it is a monotonic commit token.
+ *
+ * This closes a real detection hole in the stat-only signature below: a tiny
+ * model-row commit can stay inside the same 4 KiB page (size unchanged) and be
+ * timestamped inside the same filesystem time slice (mtimeNs unchanged, as
+ * observed on loaded self-hosted runners and under VM clock coalescing), so
+ * dev/ino/size/mtimeNs alone collide and the poller skips the reopen and loses
+ * the model switch. Reading 100 header bytes is far cheaper than opening
+ * SQLite and does not count as a database open. Returns undefined for a
+ * non-SQLite / unreadable / truncated file (callers then rely on stat only).
+ *
+ * WAL-mode commits do not bump the main-file counter until checkpoint, but
+ * append a full frame to `-wal`, whose size component already changes.
+ */
+function readSqliteChangeCounter(dbPath: string): number | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(dbPath, 'r');
+    const header = Buffer.alloc(100);
+    const bytesRead = readSync(fd, header, 0, header.length, 0);
+    if (bytesRead < header.length || !header.subarray(0, 16).equals(SQLITE_HEADER_MAGIC)) return undefined;
+    return header.readUInt32BE(24);
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) { try { closeSync(fd); } catch { /* best-effort */ } }
+  }
+}
+
 /** WAL commits need not change the main database. Sample before reading so a
  * concurrent commit cannot be cached as though that newer snapshot was read.
  * Exclude ctime: opening a WAL read-only may change that metadata without any
- * new database content, which would invalidate every successful cache read. */
+ * new database content, which would invalidate every successful cache read.
+ *
+ * The SQLite change counter is appended as a collision-proof commit token for
+ * the rollback-journal case where size and mtimeNs both stay identical. */
 export function antigravityRuntimeSignature(cliSessionId: string, opts?: { conversationsDir?: string }): string | undefined {
   const dbPath = antigravityRuntimeDbPath(cliSessionId, opts);
   if (!dbPath) return;
@@ -225,8 +264,12 @@ export function antigravityRuntimeSignature(cliSessionId: string, opts?: { conve
       throw error;
     }
   };
-  try { return `${signature(dbPath)}|${signature(dbPath + '-wal', true)}`; }
-  catch { return; }
+  try {
+    const dbSignature = signature(dbPath);
+    const walSignature = signature(dbPath + '-wal', true);
+    const changeCounter = readSqliteChangeCounter(dbPath);
+    return `${dbSignature}|${walSignature}|cc=${changeCounter ?? 'na'}`;
+  } catch { return; }
 }
 
 export function readAntigravityTokenUsage(

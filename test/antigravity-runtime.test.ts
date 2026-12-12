@@ -71,6 +71,32 @@ describe('Antigravity native runtime model', () => {
     expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-next' }); expect(onEntries).not.toHaveBeenCalled();
   });
 
+  // Regression for #5085/#5091: a commit can land in the same filesystem
+  // timestamp slice AND the same 4 KiB page, leaving dev/ino/size/mtimeNs
+  // identical to the seed signature. A stat-only cache then skips the reopen
+  // and the model switch is lost until some later write changes the signature.
+  // Pinning mtime to one fixed second before/after the commit reproduces that
+  // collision deterministically (no sleep, no reliance on clock granularity).
+  it('still observes a model switch when the stat signature collides', async () => {
+    const db = database('native-a', 'model-first');
+    const databasePath = join(conversationsDir, 'native-a.db');
+    const pinnedSeconds = 1_700_000_000;
+    utimesSync(databasePath, pinnedSeconds, pinnedSeconds);
+    const onRuntime = vi.fn();
+    startAntigravityCot('native-a', vi.fn(), { brainDir, onRuntime, pollIntervalMs: 10 });
+    expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-first' }, { seeded: true });
+
+    const sizeBeforeInsert = statSync(databasePath).size;
+    insert(db, 2, 'model-next');
+    // The second row fits the existing page, so size is unchanged; restore the
+    // exact seed mtime so every stat component of the signature collides.
+    utimesSync(databasePath, pinnedSeconds, pinnedSeconds);
+    expect(statSync(databasePath).size).toBe(sizeBeforeInsert);
+
+    await vi.advanceTimersByTimeAsync(20);
+    expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-next' });
+  });
+
   it('keeps the historical model seeded when a DB-only write adds no metadata row', async () => {
     const db = database('native-a', 'model-first');
     db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;');
