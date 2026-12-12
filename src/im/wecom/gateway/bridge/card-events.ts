@@ -216,12 +216,15 @@ async function controlSessionFromCard(this: WecomBridge, event: WecomCardEvent, 
     : event.eventKey === 'action:close' ? 'close' : undefined;
   if (!operation
     || this.state.routes[task.route] !== task.sessionId
-    || Object.values(this.state.tasks).filter(item => item.sessionId === task.sessionId).at(-1) !== task
     || event.userId !== task.message.userId
     || !policy.replyCardActions
     || policy.hiddenStreamingCardButtons?.includes(operation === 'interrupt' ? 'stop' : 'close')
+    // 关闭会话仍是整 session 语义，要求该卡属于最后一个任务；停止某一轮则按
+    // 卡片自身的 task/trigger 精确停止，即使同 session 已有更新的一轮。
+    || (operation === 'close'
+      && Object.values(this.state.tasks).filter(item => item.sessionId === task.sessionId).at(-1) !== task)
     || (operation === 'interrupt'
-      ? task.delivered || event.taskId !== `${task.streamId}-run`
+      ? task.delivered || event.taskId !== `${task.streamId}-run` || !task.triggerId
       : !task.delivered
         || ![`${task.streamId}-final`, `${task.streamId}-controls`].includes(event.taskId)
         || !this.options.core.close)) {
@@ -236,6 +239,8 @@ async function controlSessionFromCard(this: WecomBridge, event: WecomCardEvent, 
       operation,
       requestId: `card_${createHash('sha256').update(event.messageId).digest('hex')}`,
       expectedGeneration: task.triggerId,
+      // 停止运行卡只停这一轮，不波及同 session 的另一轮。
+      ...(operation === 'interrupt' && task.triggerId ? { triggerId: task.triggerId } : {}),
       authorize: () => this.allowed(event.userId),
     },
     sid => this.options.core.close!(sid),

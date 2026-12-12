@@ -1,5 +1,5 @@
 import WebSocket from 'ws';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { normalizeWecomMessage, normalizeWecomCardEvent } from './messages.js';
 import { WecomDeliveryUncertainError } from './types.js';
 import type { WecomInboundMessage, WecomInboundEvent, WecomCardEvent, WecomTemplateCard } from './types.js';
@@ -18,11 +18,67 @@ export function wecomRequestRefusal(error: unknown): string | undefined {
     : undefined;
 }
 
+/** 平台对发新帖给出了明确 errcode 拒绝（请求确定未被接受）。区别于网络/响应
+ *  不确定错误——后者可能已发帖，调用方必须按 uncertain 收口，不能诱导重试。 */
+export class WecomTopicPostRejectedError extends Error {
+  constructor(readonly errcode: number, errmsg?: string) {
+    super(`WeCom topic post rejected (${errcode}): ${errmsg ?? ''}`);
+    this.name = 'WecomTopicPostRejectedError';
+  }
+}
+
+/** 频道 HTTP（token + aibot/topic）单次请求的应用层上限。裸 fetch 没有超时，
+ *  stalled 连接会长期占住同帖串行链甚至整个 bridge lane；10s 对企微 API 足够。 */
+const WECOM_TOPIC_HTTP_TIMEOUT_MS = 10_000;
+
+/** 带超时的 JSON POST。网络中断/超时/非 JSON 都按「结果不确定」抛出
+ *  WecomDeliveryUncertainError：写操作可能已被服务端接受，调用方不得据此盲目重试。 */
+async function topicFetchJson(
+  url: string,
+  body: Record<string, unknown>,
+  options: { uncertain?: boolean } = {},
+): Promise<Record<string, unknown>> {
+  // 默认把网络/超时/非 JSON 归为「结果不确定」（写操作可能已被接受）。
+  // token 获取发生在任何发送之前，其失败是确定的零写入，调用方应可安全重试，
+  // 因此传 uncertain:false 抛普通 Error。
+  const uncertain = options.uncertain !== false;
+  const fail = (message: string): Error =>
+    uncertain ? new WecomDeliveryUncertainError(message) : new Error(message);
+  const controller = new AbortController();
+  // 超时必须覆盖「响应头 + JSON body 读取」全程：响应头到达后不能立刻 clear，
+  // 否则 res.json() 永不返回会无限占住串链/lane。
+  const timer = setTimeout(() => controller.abort(), WECOM_TOPIC_HTTP_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    try {
+      return await res.json() as Record<string, unknown>;
+    } catch {
+      throw fail('WeCom topic response was not JSON');
+    }
+  } catch (error) {
+    if (error instanceof WecomDeliveryUncertainError) throw error;
+    if ((error as Error)?.name === 'AbortError') {
+      throw fail('WeCom topic request timed out');
+    }
+    throw fail('WeCom topic request network error');
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export type WecomTerminalReason = 'replaced' | 'authentication_failed' | 'reconnect_exhausted';
 export interface WecomTransportOptions {
   botId: string; secret: string;
   onMessage?: (message: WecomInboundMessage) => Promise<void> | void;
   onCardEvent?: (event: WecomCardEvent) => Promise<void> | void;
+  /** Channel (`aibot_topic_event_callback`) events, still raw: resolving the
+   *  content takes a separate authenticated fetch (see gateway/topic.ts). */
+  onTopicEvent?: (body: Record<string, unknown>, requestId: string) => Promise<void> | void;
   onError?: (error: Error) => void;
   /** Optional redacted diagnostics; observer failures never affect message processing. */
   onInboundEvent?: (event: WecomInboundEvent) => void | Promise<void>;
@@ -144,6 +200,14 @@ export class WecomTransport {
         }).catch(error => this.error(error));
         return;
       }
+      // 频道事件：帧里只有 topic_id/post_id，正文要另外拉（gateway/topic.ts）。
+      if (frame.cmd === 'aibot_topic_event_callback') {
+        if (!this.options.onTopicEvent) return;
+        void Promise.resolve().then(() => {
+          if (!this.stopped && this.socket === socket) return this.options.onTopicEvent?.(frame.body ?? {}, id ?? '');
+        }).catch(error => this.error(error));
+        return;
+      }
       if (id && this.missedPongs.has(id)) { if (frame.errcode === 0) this.missedPongs.clear(); return; }
       if (id && !frame.cmd) {
         const queue = this.queues.get(id), job = queue?.[0];
@@ -208,7 +272,97 @@ export class WecomTransport {
     catch (error) { this.failAll(error instanceof Error ? error : new Error(String(error))); }
   }
   reply(message: WecomInboundMessage, text: string, options: {streamId?: string; finish?: boolean} = {}): Promise<void> {
+    if (message.replyContext.topic) return this.replyToTopic(message.replyContext.topic, text);
     return this.replyStream(message.replyContext.requestId, {id: options.streamId ?? randomUUID(), content: text, finish: options.finish ?? true});
+  }
+  /** Channel reply: `aibot/topic/send_reply`, authenticated by botId/secret. */
+  async replyToTopic(context: {topicId: string; postId: string; replyId?: string}, text: string): Promise<void> {
+    const data = await this.topicRequest('send_reply', {
+      topic_id: context.topicId,
+      post_id: context.postId,
+      content: text,
+    });
+    if (data.errcode && data.errcode !== 0) {
+      throw new Error(`WeCom topic reply rejected (${data.errcode}): ${data.errmsg ?? ''}`);
+    }
+  }
+  /**
+   * Channel post: `aibot/topic/send_post`. Returns the new `post_id`, which is
+   * what a task is keyed by (a post is one task container).
+   */
+  async sendTopicPost(topicId: string, content: string): Promise<string> {
+    const data = await this.topicRequest<{errcode?: number; errmsg?: string; post_id?: string}>('send_post', {
+      topic_id: topicId,
+      content,
+    });
+    if (data.errcode && data.errcode !== 0) {
+      throw new WecomTopicPostRejectedError(data.errcode, data.errmsg);
+    }
+    return typeof data.post_id === 'string' ? data.post_id : '';
+  }
+  /** Replace a post/reply's text (`aibot/topic/edit_post` / `edit_reply`). */
+  async editTopicContent(context: {topicId: string; postId: string; replyId?: string}, content: string): Promise<void> {
+    const data = context.replyId
+      ? await this.topicRequest<{errcode?: number; errmsg?: string}>('edit_reply', {
+        topic_id: context.topicId,
+        post_id: context.postId,
+        reply_id: context.replyId,
+        content,
+      })
+      : await this.topicRequest<{errcode?: number; errmsg?: string}>('edit_post', {
+        topic_id: context.topicId,
+        post_id: context.postId,
+        content,
+      });
+    if (data.errcode && data.errcode !== 0) {
+      throw new Error(`WeCom topic edit rejected (${data.errcode}): ${data.errmsg ?? ''}`);
+    }
+  }
+  /** Channel reaction: `aibot/topic/post_emoji` (`1` 贴, `0` 取消). */
+  async postEmoji(
+    context: {topicId: string; postId: string; replyId?: string},
+    emojiType: number,
+    action: 0 | 1,
+  ): Promise<void> {
+    const body: Record<string, unknown> = {
+      topic_id: context.topicId,
+      post_id: context.postId,
+      emoji_type: emojiType,
+      action,
+    };
+    if (context.replyId) body.reply_id = context.replyId;
+    const data = await this.topicRequest<{errcode?: number; errmsg?: string}>('post_emoji', body);
+    if (data.errcode && data.errcode !== 0) {
+      throw new Error(`WeCom topic emoji rejected (${data.errcode}): ${data.errmsg ?? ''}`);
+    }
+  }
+  private topicToken?: {token: string; expiresAt: number};
+  /** Authenticated `aibot/topic/*` call; shared with the channel event handler. */
+  async topicRequest<T = {errcode?: number; errmsg?: string}>(path: string, body: Record<string, unknown>): Promise<T> {
+    const token = await this.topicAccessToken();
+    return topicFetchJson(
+      `https://qyapi.weixin.qq.com/cgi-bin/aibot/topic/${path}?access_token=${encodeURIComponent(token)}`,
+      body,
+    ) as Promise<T>;
+  }
+  private async topicAccessToken(): Promise<string> {
+    if (this.topicToken && Date.now() < this.topicToken.expiresAt) return this.topicToken.token;
+    const time = Math.floor(Date.now() / 1000);
+    const nonce = randomBytes(8).toString('hex');
+    const signature = createHash('sha256')
+      .update(`${this.options.secret}${this.options.botId}${time}${nonce}`)
+      .digest('hex');
+    const data = await topicFetchJson('https://qyapi.weixin.qq.com/cgi-bin/aibot/get_token', {
+      bot_id: this.options.botId, time, nonce, signature,
+    }, { uncertain: false }) as {access_token?: string; expires_in?: number; errcode?: number; errmsg?: string};
+    if (!data.access_token) {
+      throw new Error(`WeCom topic token rejected (${data.errcode ?? '?'}): ${data.errmsg ?? ''}`);
+    }
+    this.topicToken = {
+      token: data.access_token,
+      expiresAt: Date.now() + ((data.expires_in ?? 7200) - 60) * 1000,
+    };
+    return this.topicToken.token;
   }
   replyStream(requestId: string, stream: {id: string; content: string; finish: boolean}): Promise<void> {
     if (Buffer.byteLength(stream.content, 'utf8') > 20480) return Promise.reject(new Error('WeCom stream content exceeds 20480 UTF-8 bytes'));

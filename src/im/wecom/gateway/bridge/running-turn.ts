@@ -145,6 +145,9 @@ async function dispatchAsks(bridge: WecomBridge, task: Task, asks: AskDispatches
       // stream stopped rendering at its last frame in the client and the card
       // never showed, with no error from the platform (live, 2026-12-09).
       sendCard: (recipient, card) => bridge.sendCard(recipient, card),
+      // 频道没有可投递到频道 ID 的模板卡入口：把提问以文本发到任务帖子下，
+      // 并与普通出站内容一样过 hideLocalAddresses 脱敏。
+      sendText: text => bridge.sendToTask(task, bridge.sanitize(text)),
     });
     asks.dispatched = true;
   } catch (error) {
@@ -204,10 +207,14 @@ async function handOverToPeer(
       await bridge.peerCall(task, 'interrupt');
       return;
     }
-    await bridge.options.transport.send(
-      bridge.recipient(task),
-      fallback.message || '当前任务已由已授权的本机备用 Bot 接纳；结果仍由本 Bot 返回。',
-    );
+    // 通知是 best-effort：peer 已 accepted，通知发送失败不能把 accepted 降级成
+    // uncertain（否则会误导重放/状态）。频道任务回到帖子下，而非按频道 ID 直发。
+    try {
+      await bridge.sendToTask(
+        task,
+        fallback.message || '当前任务已由已授权的本机备用 Bot 接纳；结果仍由本 Bot 返回。',
+      );
+    } catch { /* 接受事实已落盘，通知可由后续提醒/结果覆盖 */ }
   } catch {
     task.fallbackIntent.status = 'uncertain';
     bridge.save();
@@ -274,7 +281,9 @@ async function emitProgressFrame(
   opts: { suppressCardFrame: boolean },
 ): Promise<void> {
   const cardClosed = task.modelSends?.finalInCard === true || task.modelSends?.cardClosed === true;
-  if (!wecomProgressEnabled(policy) || cardClosed) {
+  // A channel has no stream to update in place: each progress frame would be a
+  // reply of its own under the post. Progress stays off for channel tasks.
+  if (!wecomProgressEnabled(policy) || cardClosed || task.message.replyContext.topic) {
     return;
   }
   // A proactive task (a same-host peer's hand-over, or one whose card was
@@ -299,7 +308,7 @@ async function emitProgressFrame(
       if (task.revoked || !bridge.taskAllowed(task)) {
         break;
       }
-      await bridge.options.transport.send(bridge.recipient(task), bridge.sanitize(part));
+      await bridge.sendToTask(task, bridge.sanitize(part));
     }
     return;
   }
@@ -341,7 +350,7 @@ function sendNoProgressNotice(bridge: WecomBridge, task: Task): Promise<void> {
       task.noProgressNotified = true;
     },
     stillWanted: () => bridge.allowed(task.message.userId) && !task.revoked,
-    send: () => bridge.options.transport.send(bridge.recipient(task), '任务仍在运行，暂未观察到新进展；可使用 /status 查看或 /stop 停止。'),
+    send: () => bridge.sendToTask(task, '任务仍在运行，暂未观察到新进展；可使用 /status 查看或 /stop 停止。'),
     failed: retryAt => {
       task.noProgressNotified = false;
       task.noProgressRetryAt = retryAt;
