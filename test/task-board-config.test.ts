@@ -26,6 +26,12 @@ describe('task board steward configuration', () => {
     expect(normalizeBoardCardConfig({ layout: 'table', groupBy: 'originThread' })).toEqual({
       ok: true, value: { layout: 'table', groupBy: 'originThread' },
     });
+    expect(normalizeBoardCardConfig({ layout: 'table', groupBy: 'stateAndOriginThread' })).toEqual({
+      ok: true, value: { layout: 'table', groupBy: 'stateAndOriginThread' },
+    });
+    expect(resolveBoardCardConfig({ layout: 'table', groupBy: 'stateAndOriginThread' })).toMatchObject({
+      layout: 'table', groupBy: 'stateAndOriginThread',
+    });
     expect(normalizeBoardCardConfig({ groupBy: 'state' })).toEqual({
       ok: true, value: { groupBy: 'state' },
     });

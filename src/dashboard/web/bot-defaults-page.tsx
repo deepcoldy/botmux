@@ -14765,7 +14765,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
   const savedCard = resolveBoardCardConfig(savedForm.boardCard);
   const boardCardSummary = savedForm.boardCard
     ? [tr(`botDefaults.boardCardLayout.${savedCard.layout}`),
-      ...(savedCard.groupBy === 'originThread' ? [tr('botDefaults.boardCardGroupBy.originThread')] : []),
+      ...(savedCard.groupBy !== 'state' ? [tr(`botDefaults.boardCardGroupBy.${savedCard.groupBy}`)] : []),
       ...(savedCard.layout === 'table' ? [tr('botDefaults.boardCardSummaryColumns', { count: savedCard.columns.length })] : []),
       tr(`botDefaults.boardCardThreadJump.${savedCard.threadJumpMode}`)].join(' · ')
     : tr('botDefaults.boardCardDefault');

@@ -674,4 +674,213 @@ describe('task board card groupBy originThread', () => {
     expect(keptSingle).toBeLessThan(40);
     expect(prunedSingle.body.elements.at(-1).content).toBe(`还有 ${40 - keptSingle} 项`);
   });
+
+  it('groups by state (outer) and originThread (inner) in table layout, inheriting cross-state parent origin & title without nesting panels', () => {
+    const position = vi.fn((id: string) => ({ omt_alpha: 11, omt_beta: 22, omt_exec1: 31, omt_exec2: 32 }[id]));
+    const items = [
+      // Parent #1 is in waiting; child #2 is in active and ONLY carries a dispatch link -> must inherit omt_alpha & title "修仙项目总览"
+      entryWith(1, {
+        title: '修仙项目总览',
+        state: 'waiting',
+        updatedAt: now - 2_000,
+        links: [{ kind: 'thread', ref: 'oc_steward/omt_alpha', label: '管家群对话' }],
+      }),
+      entryWith(2, {
+        parentSeq: 1,
+        title: '[子任务] 战斗底座',
+        state: 'active',
+        updatedAt: now - 1_000,
+        links: [{ kind: 'thread', ref: 'oc_exec/omt_exec1', label: '执行话题1' }],
+      }),
+      // Parent #3 is in active; child #4 is in decide (with steward link) -> same origin omt_beta & title "五行对决整改" across both states
+      entryWith(3, {
+        title: '五行对决整改',
+        state: 'active',
+        updatedAt: now - 3_000,
+        links: [{ kind: 'thread', ref: 'oc_steward/omt_beta', label: '管家群对话' }],
+      }),
+      entryWith(4, {
+        parentSeq: 3,
+        title: '[拍板] 数值方案确认',
+        state: 'decide',
+        updatedAt: now - 500,
+        links: [
+          { kind: 'thread', ref: 'oc_steward/omt_beta', label: '管家群对话' },
+          { kind: 'thread', ref: 'oc_exec/omt_exec2', label: '执行话题2' },
+        ],
+      }),
+      // Child #5 also in active under #3 -> indented under #3 inside active/omt_beta
+      entryWith(5, {
+        parentSeq: 3,
+        title: '[子任务] UI 统一',
+        state: 'active',
+        updatedAt: now - 4_000,
+        links: [{ kind: 'thread', ref: 'oc_steward/omt_beta', label: '管家群对话' }],
+      }),
+      // Unbound item in active
+      entryWith(6, {
+        title: '临时杂项',
+        state: 'active',
+        updatedAt: now - 5_000,
+        links: [{ kind: 'chat', ref: 'oc_exec' }],
+      }),
+    ];
+
+    const result = table(
+      items,
+      { groupBy: 'stateAndOriginThread', collapsedStates: ['active', 'waiting'] },
+      { threadPosition: position },
+    );
+
+    expect(hasNestedCollapsiblePanel(result)).toBe(false);
+    expect(componentCount(result)).toBeLessThanOrEqual(180);
+    expect(requestBytes(result)).toBeLessThanOrEqual(28_000);
+    expect(JSON.stringify(result)).not.toContain('管家群对话');
+
+    // Only ONE table header row across the entire card.
+    const topColumnSets = rows(result);
+    expect(topColumnSets[0].columns.map((c: any) => c.elements[0].content)).toEqual(['**任务**', '**状态**', '**时间**', '**话题**', '**完成**']);
+    // Only decide (#4) is expanded at top-level -> 1 header + 1 data row = 2 top-level column_sets.
+    expect(topColumnSets).toHaveLength(2);
+    // Row #4 in decide must deduplicate omt_beta and keep only omt_exec2.
+    const decideThreadsCell = topColumnSets[1].columns[3].elements[0].content;
+    expect(decideThreadsCell).toContain('执行话题2');
+    expect(decideThreadsCell).not.toContain('omt_beta');
+
+    // Top-level expanded decide state header & inner origin-thread subheader.
+    const topMds = result.body.elements.filter((el: any) => el.tag === 'markdown').map((el: any) => el.content);
+    expect(topMds.some((c: string) => c.includes('**待拍板 · 1（1 个原话题）**'))).toBe(true);
+    expect(topMds.some((c: string) => c.includes('💬 **[五行对决整改]') && c.includes('open_thread_id=omt_beta') && c.includes('thread_position=22'))).toBe(true);
+
+    // Collapsed panels for active (4 items across 3 topics) and waiting (1 item across 1 topic).
+    const panels = result.body.elements.filter((el: any) => el.tag === 'collapsible_panel');
+    expect(panels.map((p: any) => p.header.title.content)).toEqual([
+      '进行中 · 4（3 个原话题）',
+      '等待中 · 1（1 个原话题）',
+    ]);
+
+    // Inside active panel: #2 inherited omt_alpha + title "修仙项目总览", #5 is indented under #3 in omt_beta, unbound #6 is last.
+    const activePanelMds = panels[0].elements.filter((el: any) => el.tag === 'markdown').map((el: any) => el.content);
+    expect(activePanelMds).toEqual([
+      expect.stringContaining('💬 **[修仙项目总览]'),
+      expect.stringContaining('💬 **[五行对决整改]'),
+      '💬 **未关联原话题** · 1 项',
+    ]);
+    expect(activePanelMds[0]).toContain('open_thread_id=omt_alpha');
+    expect(activePanelMds[0]).toContain('thread_position=11');
+    const activePanelRows = panels[0].elements.filter((el: any) => el.tag === 'column_set');
+    expect(activePanelRows.map((r: any) => r.columns[0].elements[0].content)).toEqual([
+      expect.stringContaining('#2'),
+      expect.stringContaining('#3'),
+      expect.stringMatching(/^└ #5/),
+      expect.stringContaining('#6'),
+    ]);
+    // Inside active/omt_beta, #3 has no dispatch link -> threads cell is '—'.
+    expect(activePanelRows[1].columns[3].elements[0].content).toBe('—');
+    // Inside active/omt_alpha, #2 still keeps its dispatch link omt_exec1.
+    expect(activePanelRows[0].columns[3].elements[0].content).toContain('执行话题1');
+
+    // taskBoardThreadIds extracts ALL visible origin-thread subgroup headers and dispatch links.
+    expect(new Set(taskBoardThreadIds(result))).toEqual(new Set(['omt_alpha', 'omt_beta', 'omt_exec1', 'omt_exec2']));
+  });
+
+  it('prioritizes decide/accept/waiting over active under budget pressure in table stateAndOriginThread and supports en locale', () => {
+    const items = [
+      entryWith(1, {
+        title: 'Urgent Decision',
+        state: 'decide',
+        updatedAt: now - 10_000,
+        links: [{ kind: 'thread', ref: 'oc_steward/omt_dec', label: 'Original Topic' }],
+      }),
+      entryWith(2, {
+        title: 'Waiting External',
+        state: 'waiting',
+        updatedAt: now - 9_000,
+        links: [{ kind: 'thread', ref: 'oc_steward/omt_wait', label: 'Original Topic' }],
+      }),
+      ...Array.from({ length: 24 }, (_, i) => entryWith(10 + i, {
+        title: `Active Task ${i + 1}`,
+        state: 'active',
+        updatedAt: now - i * 1_000,
+        links: [{ kind: 'thread', ref: `oc_steward/omt_act_${i % 6}`, label: 'Original Topic' }],
+      })),
+    ];
+
+    const result = table(
+      items,
+      { groupBy: 'stateAndOriginThread', collapsedStates: ['active'] },
+      { locale: 'en' },
+    );
+
+    expect(hasNestedCollapsiblePanel(result)).toBe(false);
+    expect(componentCount(result)).toBeLessThanOrEqual(180);
+    expect(requestBytes(result)).toBeLessThanOrEqual(28_000);
+    // High-priority decide (#1) and waiting (#2) MUST be kept even when active overflows.
+    const seqs = callbacks(result).map(v => v.seq);
+    expect(seqs).toContain(1);
+    expect(seqs).toContain(2);
+    expect(seqs.length).toBeLessThan(items.length);
+    const json = JSON.stringify(result);
+    expect(json).toContain('Needs decision · 1 (1 topic)');
+    expect(json).toContain('Waiting · 1 (1 topic)');
+    expect(json).toContain('In progress · 24 (6 topics)');
+    expect(json).toMatch(/more (topic|topics|item|items|\d+ more)/);
+  });
+
+  it('groups by state (outer) and originThread (inner) in compact layout with cross-state inheritance, single-level fold and budget pruning', () => {
+    const position = vi.fn((id: string) => ({ omt_x: 71, omt_y: 72 }[id]));
+    const items = [
+      entryWith(1, {
+        title: '主题 X',
+        state: 'done',
+        links: [{ kind: 'thread', ref: 'oc_steward/omt_x', label: '管家群对话' }],
+      }),
+      entryWith(2, {
+        parentSeq: 1,
+        title: '主题 X 遗留子项',
+        state: 'decide',
+        updatedAt: now - 1_000,
+        links: [{ kind: 'thread', ref: 'oc_exec/omt_exec_x', label: '执行话题' }],
+      }),
+      entryWith(3, {
+        title: '主题 Y',
+        state: 'active',
+        updatedAt: now - 2_000,
+        links: [{ kind: 'thread', ref: 'oc_steward/omt_y', label: '管家群对话' }],
+      }),
+      entryWith(4, {
+        parentSeq: 3,
+        title: '主题 Y 子项',
+        state: 'active',
+        updatedAt: now - 3_000,
+        links: [{ kind: 'thread', ref: 'oc_steward/omt_y', label: '管家群对话' }],
+      }),
+    ];
+
+    const result = card(items, {
+      stewardChatId: 'oc_steward',
+      boardCard: { layout: 'compact', groupBy: 'stateAndOriginThread', collapsedStates: ['active'], threadJumpMode: 'latest' },
+      threadPosition: position,
+    });
+
+    expect(hasNestedCollapsiblePanel(result)).toBe(false);
+    expect(componentCount(result)).toBeLessThanOrEqual(180);
+    expect(requestBytes(result)).toBeLessThanOrEqual(28_000);
+    expect(JSON.stringify(result)).not.toContain('管家群对话');
+    expect(new Set(taskBoardThreadIds(result))).toEqual(new Set(['omt_x', 'omt_y']));
+    // #2 inherited omt_x & title "主题 X" from its done parent #1!
+    const topMds = result.body.elements.filter((el: any) => el.tag === 'markdown').map((el: any) => el.content);
+    expect(topMds).toContain('**待拍板 · 1（1 个原话题）**');
+    expect(topMds.some((c: string) => c.includes('💬 **[主题 X]') && c.includes('open_thread_id=omt_x') && c.includes('thread_position=71'))).toBe(true);
+
+    const panels = result.body.elements.filter((el: any) => el.tag === 'collapsible_panel');
+    expect(panels).toHaveLength(1);
+    expect(panels[0].header.title.content).toBe('进行中 · 2（1 个原话题）');
+    const panelRows = panels[0].elements.filter((el: any) => el.tag === 'column_set');
+    expect(panelRows.map(left)).toEqual([
+      expect.stringContaining('主题 Y ·'),
+      expect.stringMatching(/^└ 主题 Y 子项 ·/),
+    ]);
+    expect(callbacks(result).map(v => v.seq)).toEqual([2, 3, 4]);
+  });
 });

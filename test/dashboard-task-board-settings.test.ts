@@ -76,7 +76,18 @@ describe('Dashboard task board card settings', () => {
     const h = await mount({ enabled: true, taskBoardCard: true });
     await open();
     expect(dropdown('boardCardGroupBy').props.value).toBe('state');
+    expect(dropdown('boardCardGroupBy').props.options.map((o: { value: string }) => o.value))
+      .toEqual(['state', 'stateAndOriginThread', 'originThread']);
     expect(saveButton().props.disabled).toBe(true);
+
+    await choose('boardCardGroupBy', 'stateAndOriginThread');
+    await save();
+    expect(puts.at(-1)!.body).toEqual({
+      steward: { enabled: true, taskBoardCard: true, boardCard: { groupBy: 'stateAndOriginThread' } },
+    });
+    expect(h.saved().boardCard).toEqual({ groupBy: 'stateAndOriginThread' });
+    expect(renderer!.root.findByProps({ 'data-steward-card-summary': true }).props.children)
+      .toContain(tr('botDefaults.boardCardGroupBy.stateAndOriginThread'));
 
     await choose('boardCardGroupBy', 'originThread');
     await save();

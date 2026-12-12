@@ -4,7 +4,7 @@ import { z } from 'zod';
 export const BOARD_CARD_COLUMNS = ['task', 'status', 'time', 'threads', 'done'] as const;
 export const TASK_BOARD_STATES = ['decide', 'accept', 'active', 'waiting'] as const;
 export const BOARD_CARD_SORTS = ['updatedDesc', 'updatedAsc', 'createdDesc', 'createdAsc'] as const;
-export const BOARD_CARD_GROUP_BYS = ['state', 'originThread'] as const;
+export const BOARD_CARD_GROUP_BYS = ['state', 'stateAndOriginThread', 'originThread'] as const;
 export type BoardCardGroupBy = (typeof BOARD_CARD_GROUP_BYS)[number];
 export const BOARD_CARD_TIP_MAX_LENGTH = 500;
 
