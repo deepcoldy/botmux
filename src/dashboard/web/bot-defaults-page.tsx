@@ -228,6 +228,7 @@ import { lookupCliSelection, selectionKeyForBot } from '../../setup/cli-selectio
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
 import { allowlistSandboxVerifiedClis, sharedBotSandboxAdvice } from '../../core/shared-bot-sandbox-advice.js';
 import { lookupCliDisplayName } from '../../adapters/cli/display-names.js';
+import { supportsBoardSyncHookCli } from '../../core/decision-board/board-sync-clis.js';
 import { fetchAgents, type AgentsSnapshot } from './agents-api.js';
 import { normalizeTraexAutoModelConfig, resolveTraexAutoModelSettings, type TraexAutoModelPreviousSettings } from '../../services/traex-auto-model.js';
 import { TraexAutoModelEditor } from './traex-auto-model-editor.js';
@@ -15004,6 +15005,11 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
             help={tr('botDefaults.stewardBoardSyncHookHelp')}
             onChange={toggleBoardSyncHook}
           />
+          {props.bot.cliId && !supportsBoardSyncHookCli(props.bot.cliId) ? (
+            <p className="bd-section-note" data-board-sync-unsupported>
+              {tr('botDefaults.stewardBoardSyncHookUnsupported', { cli: lookupCliDisplayName(props.bot.cliId) ?? props.bot.cliId })}
+            </p>
+          ) : null}
           <div className="bd-row bd-steward-owner-send">
             <div className="bd-field">
               <FieldTitle help={tr('botDefaults.stewardOwnerSendSignatureHelp', { max: OWNER_SEND_SIGNATURE_MAX })}>{tr('botDefaults.stewardOwnerSendSignature')}</FieldTitle>

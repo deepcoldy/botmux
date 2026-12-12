@@ -43,7 +43,7 @@ import { isSessionGroup } from './session-groups-store.js';
 import type { BotConfig } from '../bot-registry.js';
 import { getBot, getOwnerOpenId, loadBotConfigsCached, readBotSkillPolicy, refreshBotOpenApiTransport } from '../bot-registry.js';
 import { MAX_TURN_INACTIVITY_TIMEOUT_MS } from './turn-inactivity-watchdog.js';
-import { syncAntigravityBoardSyncHooks } from '../adapters/hook-installer.js';
+import { syncStewardBoardSyncHooks } from '../adapters/hook-installer.js';
 import { normalizeOpenApiBaseUrl } from '../im/lark/open-api-base-url.js';
 import { assertEffectiveClientAssertionCombo, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 import { normalizeLarkClientAssertionConfig } from '../im/lark/client-assertion.js';
@@ -261,7 +261,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'autoInviteOwnerOnGroupAdd', configKey: 'autoInviteOwnerOnGroupAdd', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: 'bot 被拉进新群时自动把 owner 拉进群 on|off（默认 on）；off 适用于告警/oncall 批量事件群' },
   { key: 'autoStartOnNewTopic', configKey: 'autoStartOnNewTopic', kind: 'boolean', effect: 'immediate', clearable: false, hint: '话题群每个新话题自动开工 on|off' },
   { key: 'ownerGroupFollow', configKey: 'ownerGroupFollow', kind: 'json', effect: 'immediate', clearable: true, hint: '主人进新群时自动邀请本机器人，默认关闭；JSON 支持 enabled、excludeChatIds、按群名或描述匹配的 includeRules / excludeRules、pollIntervalSeconds、默认 Oncall 启用时的人数上限 maxOncallChatMembers。仅使用主人本人的用户授权，首次扫描只建立基线；被移出后不再补拉；unset 关闭' },
-  { key: 'steward', configKey: 'steward', kind: 'json', effect: 'immediate', clearable: true, hint: '管家（决策看板）JSON：{"enabled":true,"chatId":"oc_…","guideMode":"append|replace","guideText":"自定义规则","autoJoinNewGroups":false,"autoJoinSoloGroups":true,"closeHints":true,"decisionCards":false,"taskHints":true,"boardSyncHook":true,"taskBoardCard":true,"vars":{"键":"值"}}；默认关闭；autoJoinNewGroups=拉新群时带上管家，默认开，只在关掉时写 false；autoJoinSoloGroups=只有你和一个 bot 的新群也带，默认关；closeHints=后台巡检提示可以关 / 可以推进 / 过了复查时间的事项（只提示不改状态），默认关；decisionCards=待拍板时往管家群发拍板卡片，默认开，只在关掉时写 false；taskHints=关联群里一轮交付、举手或中断时提醒管家（只提示不改状态），默认关，只在打开时写 true；boardSyncHook=Antigravity 重派同步与回合结束补漏，默认关；taskBoardCard=私聊任务看板卡片，默认关；vars=规则模板变量；unset 关闭（看板数据保留）' },
+  { key: 'steward', configKey: 'steward', kind: 'json', effect: 'immediate', clearable: true, hint: '管家（决策看板）JSON：{"enabled":true,"chatId":"oc_…","guideMode":"append|replace","guideText":"自定义规则","autoJoinNewGroups":false,"autoJoinSoloGroups":true,"closeHints":true,"decisionCards":false,"taskHints":true,"boardSyncHook":true,"taskBoardCard":true,"vars":{"键":"值"}}；默认关闭；autoJoinNewGroups=拉新群时带上管家，默认开，只在关掉时写 false；autoJoinSoloGroups=只有你和一个 bot 的新群也带，默认关；closeHints=后台巡检提示可以关 / 可以推进 / 过了复查时间的事项（只提示不改状态），默认关；decisionCards=待拍板时往管家群发拍板卡片，默认开，只在关掉时写 false；taskHints=关联群里一轮交付、举手或中断时提醒管家（只提示不改状态），默认关，只在打开时写 true；boardSyncHook=回合同步看板（重派自动改进行中 + 回合结束前防漏更新，支持 Antigravity / Claude / Seed / Relay / Codex / Codex App / Cursor / Grok），默认关；taskBoardCard=私聊任务看板卡片，默认关；vars=规则模板变量；unset 关闭（看板数据保留）' },
   { key: 'taskRouting', configKey: 'taskRouting', kind: 'json', effect: 'immediate', clearable: true, hint: '任务分配画像 JSON：{"enabled":true,"costTier":"low|medium|high","strengths":"擅长说明","limitations":"不擅长与限制"}；默认不参与分配（enabled 须显式为 true），管家与 apiOnly Bot 默认排除；unset 清除' },
   { key: 'superAgent', configKey: 'superAgent', kind: 'json', effect: 'immediate', clearable: true, hint: 'Super-Agent 全局路由 JSON：{"enabled":true,"globalScope":"allowlist|all_chats","includeDm":true,"globalChatIds":["oc_…"],"excludedChatIds":["oc_…"],"finalOnlyOriginChats":["oc_…"],"defaultWorkerChatId":"oc_…","defaultWorkerAppId":"cli_…","maxInlineTickets":12,"maxHandbacksPerMessage":2,"stickySingleActiveWindowMs":0}；allowlist=仅私聊+白名单群，all_chats=任意群（外部群仅对 Owner 生效防串漏）；finalOnlyOriginChats=只向这些来源会话交付整理后的最终结果，不发路由回执/relay 卡；默认关闭，unset 关闭' },
   { key: 'internalTaskIngress', configKey: 'internalTaskIngress', kind: 'json', effect: 'daemon-restart', clearable: true, hint: '固定群内部任务接收，默认关闭。示例 {"enabled":true,"fixedChatId":"oc_协作群","presentation":"text","peers":[{"appId":"cli_对端应用","receiverOpenId":"ou_对端","unionId":"on_可选"}]}。所有接收端升级后可将 presentation 设为 card，默认折叠协议数据。仅信任飞书事件和已配置身份。执行另需开启 internalTaskExecution。重启后生效。' },
@@ -1422,8 +1422,8 @@ async function applyConfigFieldInternal(
       logger.warn(`[config:${larkAppId}] failed to refresh sandbox feedback policy: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  if (spec.configKey === 'steward' || spec.configKey === 'cliId') {
-    syncAntigravityBoardSyncHooks(() => loadBotConfigsCached({ strictRead: true }));
+  if (spec.configKey === 'steward' || spec.configKey === 'cliId' || spec.configKey === 'cliConfigDir') {
+    syncStewardBoardSyncHooks(() => loadBotConfigsCached({ strictRead: true }));
   }
   if (spec.configKey === 'ownerGroupFollow') {
     try { notifyOwnerGroupFollowChanged(larkAppId); } catch { logger.warn('[owner-group-follow] config reconciliation failed'); }

@@ -37,12 +37,12 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function mount(steward: StewardConfig, active = false) {
+async function mount(steward: StewardConfig, active = false, cliId?: string) {
   const patchBot = vi.fn((_appId: string, patch: { steward: StewardConfig }) => {
     steward = patch.steward;
     renderer!.update(element());
   });
-  const element = () => React.createElement(StewardSection, { bot: { larkAppId: 'cli_settings', steward }, patchBot, active });
+  const element = () => React.createElement(StewardSection, { bot: { larkAppId: 'cli_settings', cliId, steward }, patchBot, active });
   await act(async () => { renderer = TestRenderer.create(element()); });
   return { patchBot, saved: () => steward, setActive: (next: boolean) => { active = next; renderer!.update(element()); } };
 }
@@ -293,5 +293,21 @@ describe('Dashboard task board card settings', () => {
     expect(h.patchBot).not.toHaveBeenCalled();
     expect(dropdown('boardCardLayout').props.value).toBe('table');
     expect(input('boardCard-headerTip').props.value).toBe('draft');
+  });
+
+  it('shows boardSyncHook toggle cleanly for supported CLIs and renders an unsupported note for unsupported CLIs', async () => {
+    for (const cliId of ['antigravity', 'claude-code', 'seed', 'relay', 'codex', 'codex-app', 'cursor', 'grok']) {
+      await mount({ enabled: true }, false, cliId);
+      expect(action('toggle-steward-board-sync-hook').props.disabled).toBe(false);
+      expect(renderer!.root.findAllByProps({ 'data-board-sync-unsupported': true })).toHaveLength(0);
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+    }
+
+    await mount({ enabled: true }, false, 'opencode');
+    expect(action('toggle-steward-board-sync-hook').props.disabled).toBe(false);
+    const notes = renderer!.root.findAllByProps({ 'data-board-sync-unsupported': true });
+    expect(notes).toHaveLength(1);
+    expect(String(notes[0]!.props.children)).toContain('OpenCode');
   });
 });
