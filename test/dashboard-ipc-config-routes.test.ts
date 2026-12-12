@@ -1085,6 +1085,39 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(defaultsRes.status).toBe(200);
     expect(await defaultsRes.json()).toMatchObject({ envelopeInjection: 'auto' });
   });
+
+  it('/api/bot-super-agent round-trips through PUT, disk and GET /api/bot-default-oncall', async () => {
+    const shown = async (): Promise<unknown> => {
+      const res = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+      expect(res.status).toBe(200);
+      return (await res.json()).superAgent;
+    };
+    expect(await shown()).toBeNull();
+
+    const payload = {
+      enabled: true,
+      routerSessionMode: 'unified',
+      globalScope: 'all_chats',
+      includeDm: true,
+      defaultWorkerChatId: 'oc_worker_pool_1',
+      defaultWorkerAppId: 'cli_worker_bot_1',
+      maxInlineTickets: 48,
+      maxHandbacksPerMessage: 2,
+      stickySingleActiveWindowMs: 0,
+    };
+    const saved = await put('/api/bot-super-agent', JSON.stringify({ superAgent: payload }));
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toMatchObject({ ok: true, superAgent: payload });
+    expect(persistedBot().superAgent).toMatchObject(payload);
+    expect(getBot(APP_ID).config.superAgent).toMatchObject(payload);
+    expect(await shown()).toMatchObject(payload);
+
+    const cleared = await put('/api/bot-super-agent', JSON.stringify({ superAgent: null }));
+    expect(cleared.status).toBe(200);
+    expect(await cleared.json()).toMatchObject({ ok: true, superAgent: null });
+    expect(persistedBot()).not.toHaveProperty('superAgent');
+    expect(await shown()).toBeNull();
+  });
 });
 
 describe('R30 PUT /api/bot-agent 同请求切换 cliConfigDir 与 model 时按最终目标根授权', () => {

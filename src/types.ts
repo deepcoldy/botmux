@@ -73,6 +73,8 @@ export interface SessionTokenUsageSnapshot {
 }
 
 export interface TrustedCaller {
+  /** Host-observed listener input; its sender cannot replace a missing task binding. */
+  observedByListener?: true;
   requestUserOpenId?: string;
   requestUserUnionId?: string;
   /** Host-verified enterprise email for the exact human sender that opened this
@@ -689,6 +691,10 @@ export interface Session {
   messageListenerAutoClose?: boolean;
   /** Frozen origin of an isolated silent listener task; never a human reply route. */
   messageListenerRun?: import('./core/message-listener-silence.js').SilentMessageListenerRun;
+  /** Compatibility slot; authorization reads the binding for the exact turn below. */
+  messageListenerExecution?: import('./services/message-listener-identity.js').MessageListenerExecution;
+  /** Bindings for executing and queued listener inputs must coexist. */
+  messageListenerExecutions?: Record<string, import('./services/message-listener-identity.js').MessageListenerExecution>;
   /** Internal target-side owner for an idempotent dispatch-launch session. */
   dispatchLaunchId?: string;
   /** Immutable model/effort selected by the public topic dispatch seam. */

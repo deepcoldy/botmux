@@ -38,6 +38,8 @@ import { readSkillPackRegistry } from './skill-pack-store.js';
 import { readSkillRegistry } from './skill-registry-store.js';
 import { resolveSessionTranscriptPath } from './transcript-resolver.js';
 
+import type { ImprovementProposal } from './oncall-improvement/store.js';
+
 export { suggestOncallTraceDir } from '../utils/oncall-trace-path.js';
 
 export interface OncallTraceMeta {
@@ -331,7 +333,7 @@ function withTraceFiles<T>(root: string, path: string, operation: (files: TraceF
   } finally { closeSync(fd); }
 }
 
-function withArtifactDir<T>(parent: TraceFiles, name: 'inputs' | 'tools' | 'skills' | 'versions' | 'changes' | 'bytedcli', operation: (files: TraceFiles) => T): T {
+function withArtifactDir<T>(parent: TraceFiles, name: 'inputs' | 'tools' | 'skills' | 'versions' | 'improvements' | 'changes' | 'bytedcli', operation: (files: TraceFiles) => T): T {
   const child = join(parent.dir, name);
   const path = join(parent.path, name);
   let created = false;
@@ -409,6 +411,26 @@ function writeMeta(files: TraceFiles, meta: DiskMeta): void {
   const opts = { mode: 0o600, durable: true, followTargetSymlink: false };
   if (files.fd === undefined) atomicWriteFileSync(join(files.dir, 'meta.json'), data, opts);
   else atomicWriteFileAtSync(files.fd, 'meta.json', data, opts);
+}
+
+/** An improvement can span multiple sessions. Store its receipt at the Oncall trace root. */
+export function recordOncallSkillPublication(bot: BotConfig, proposal: ImprovementProposal): boolean {
+  if (!bot.defaultOncall?.traceDir?.trim()) return true;
+  return traceAttempt('write Skill publication receipt', () => {
+    const root = traceRoot(bot);
+    const key = sha256(Buffer.from(JSON.stringify([bot.larkAppId, proposal.id])));
+    const data = JSON.stringify({
+      schemaVersion: 1, type: 'oncall_skill_publication', proposalId: proposal.id,
+      publications: proposal.publications?.map(({ targetId, registry, name, baseVersion, latestVersion, version, status, reason }) =>
+        ({ targetId, registry, name, baseVersion, latestVersion, version, status, reason })),
+    }, null, 2) + '\n';
+    withTraceFiles(dirname(root), root, files => withArtifactDir(files, 'improvements', dir => {
+      const opts = { mode: 0o600, durable: true, followTargetSymlink: false };
+      if (process.platform === 'linux' && dir.fd !== undefined) atomicWriteFileAtSync(dir.fd, `${key}.json`, data, opts);
+      else atomicWriteFileSync(join(dir.dir, `${key}.json`), data, opts);
+    }));
+    return true;
+  }) === true;
 }
 
 function snapshotSkills(

@@ -4,6 +4,8 @@ import { normalizeListenerContentPolicy } from './message-listener-content-polic
 import { listenerPreflightProblem, normalizeListenerPreflight, supportsListenerPreflight } from './message-listener-preflight-config.js';
 import { normalizeMessageListenerReplyMode } from './message-listener-reply-policy.js';
 import { normalizeMessageListenerPrecheck } from './precheck-runner.js';
+import { randomUUID } from 'node:crypto';
+import { normalizeMessageListenerCreator, normalizeMessageListenerGroupRevisions, type MessageListenerCreator } from './message-listener-identity.js';
 
 export type MessageListenerUpdate = {
   enabled: boolean;
@@ -206,10 +208,11 @@ export async function updateMessageListenerConfig(
   larkAppId: string,
   chatId: string,
   patch: MessageListenerUpdate,
+  creator?: MessageListenerCreator,
 ): Promise<{ ok: true; listener: MessageListenerConfig | null } | { ok: false; reason: string }> {
   const validation = validateMessageListenerUpdate(patch);
   if (!validation.ok) return { ok: false, reason: validation.reason };
-  return writeCustomGroupMessageListener(larkAppId, chatId, messageListenerConfigFromUpdate(patch));
+  return writeCustomGroupMessageListener(larkAppId, chatId, messageListenerConfigFromUpdate(patch), creator);
 }
 
 /**
@@ -221,10 +224,21 @@ export async function saveCustomGroupMessageListener(
   larkAppId: string,
   chatId: string,
   patch: MessageListenerUpdate,
+  creator?: MessageListenerCreator,
 ): Promise<{ ok: true; listener: MessageListenerConfig | null } | { ok: false; reason: string }> {
   const validation = validateMessageListenerUpdate(patch);
   if (!validation.ok) return { ok: false, reason: validation.reason };
-  return writeCustomGroupMessageListener(larkAppId, chatId, buildMessageListenerConfig(patch));
+  return writeCustomGroupMessageListener(larkAppId, chatId, buildMessageListenerConfig(patch), creator);
+}
+
+/** The original creator survives edits; inherited rules become a new custom task. */
+function stampListenerIdentity(larkAppId: string, listener: MessageListenerConfig | null,
+  previous: unknown, creatingPerson?: MessageListenerCreator): MessageListenerConfig | null {
+  if (!listener) return null;
+  const original = normalizeMessageListenerCreator((previous as MessageListenerConfig | undefined)?.creator);
+  const candidate = original ?? normalizeMessageListenerCreator(creatingPerson);
+  const creator = candidate?.larkAppId === larkAppId ? candidate : undefined;
+  return { ...listener, executionRevision: randomUUID(), ...(creator ? { creator } : {}) };
 }
 
 /** Persist `normalized` as the group's custom rule, or delete the group's entry when `null`. */
@@ -232,6 +246,7 @@ async function writeCustomGroupMessageListener(
   larkAppId: string,
   chatId: string,
   normalized: MessageListenerConfig | null,
+  creator?: MessageListenerCreator,
 ): Promise<{ ok: true; listener: MessageListenerConfig | null } | { ok: false; reason: string }> {
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
@@ -240,7 +255,11 @@ async function writeCustomGroupMessageListener(
     return { ok: false, reason: 'preflight_codex_required' };
   }
 
+  const groupRevision = randomUUID();
+
   const result = await rmwBotEntry<MessageListenerConfig | null>(larkAppId, (entry) => {
+    entry.messageListenerGroupRevisions = { ...normalizeMessageListenerGroupRevisions(entry.messageListenerGroupRevisions),
+      [chatId]: groupRevision };
     if (!entry.groupMessageListenerOverrides || typeof entry.groupMessageListenerOverrides !== 'object' || Array.isArray(entry.groupMessageListenerOverrides)) {
       entry.groupMessageListenerOverrides = {};
     }
@@ -261,9 +280,11 @@ async function writeCustomGroupMessageListener(
     const existingPrecheck = normalizeMessageListenerPrecheck(
       existingCustomPrecheck ?? inheritedGlobalPrecheck,
     );
-    const effective = normalized
+    const configured = normalized
       ? (existingPrecheck ? { ...normalized, precheck: existingPrecheck } : normalized)
       : null;
+    const previous = existingOverride?.mode === 'custom' ? existingOverride.listener : legacyListener;
+    const effective = stampListenerIdentity(larkAppId, configured, previous, creator);
 
     if (effective) entry.groupMessageListenerOverrides[chatId] = { mode: 'custom', listener: effective };
     else delete entry.groupMessageListenerOverrides[chatId];
@@ -282,6 +303,7 @@ async function writeCustomGroupMessageListener(
   if (!result.ok) return { ok: false, reason: result.reason };
 
   const persisted = result.result;
+  bot.config.messageListenerGroupRevisions = { ...bot.config.messageListenerGroupRevisions, [chatId]: groupRevision };
   if (!bot.config.groupMessageListenerOverrides) bot.config.groupMessageListenerOverrides = {};
   if (persisted) bot.config.groupMessageListenerOverrides[chatId] = { mode: 'custom', listener: persisted };
   else delete bot.config.groupMessageListenerOverrides[chatId];
@@ -302,6 +324,7 @@ async function writeCustomGroupMessageListener(
 export async function updateGlobalMessageListenerConfig(
   larkAppId: string,
   patch: MessageListenerUpdate,
+  creator?: MessageListenerCreator,
 ): Promise<{ ok: true; listener: MessageListenerConfig | null } | { ok: false; reason: string }> {
   if (patch.preflight) return { ok: false, reason: 'preflight_group_only' };
   let bot;
@@ -311,11 +334,12 @@ export async function updateGlobalMessageListenerConfig(
   const normalized = messageListenerConfigFromUpdate(patch);
   const result = await rmwBotEntry<MessageListenerConfig | null>(larkAppId, (entry) => {
     const existingPrecheck = normalizeMessageListenerPrecheck(entry.globalMessageListener?.precheck);
-    const effective = normalized
+    const configured = normalized
       ? (existingPrecheck ? { ...normalized, precheck: existingPrecheck } : normalized)
       : (existingPrecheck
           ? { ...buildMessageListenerConfig({ ...patch, enabled: false }), precheck: existingPrecheck }
           : null);
+    const effective = stampListenerIdentity(larkAppId, configured, entry.globalMessageListener, creator);
     if (effective) entry.globalMessageListener = effective;
     else delete entry.globalMessageListener;
     return { write: true, result: effective };
@@ -332,7 +356,10 @@ export async function updateGroupMessageListenerMode(
 ): Promise<{ ok: true; mode: GroupMessageListenerMode } | { ok: false; reason: string }> {
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
+  const groupRevision = randomUUID();
   const result = await rmwBotEntry<GroupMessageListenerMode>(larkAppId, (entry) => {
+    entry.messageListenerGroupRevisions = { ...normalizeMessageListenerGroupRevisions(entry.messageListenerGroupRevisions),
+      [chatId]: groupRevision };
     if (!entry.groupMessageListenerOverrides || typeof entry.groupMessageListenerOverrides !== 'object' || Array.isArray(entry.groupMessageListenerOverrides)) entry.groupMessageListenerOverrides = {};
     if (mode === 'disabled') entry.groupMessageListenerOverrides[chatId] = { mode: 'disabled' };
     else delete entry.groupMessageListenerOverrides[chatId];
@@ -347,6 +374,7 @@ export async function updateGroupMessageListenerMode(
     return { write: true, result: mode };
   });
   if (!result.ok) return { ok: false, reason: result.reason };
+  bot.config.messageListenerGroupRevisions = { ...bot.config.messageListenerGroupRevisions, [chatId]: groupRevision };
   if (!bot.config.groupMessageListenerOverrides) bot.config.groupMessageListenerOverrides = {};
   if (mode === 'disabled') bot.config.groupMessageListenerOverrides[chatId] = { mode: 'disabled' };
   else delete bot.config.groupMessageListenerOverrides[chatId];
