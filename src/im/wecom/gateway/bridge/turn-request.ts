@@ -116,9 +116,11 @@ export function wecomTurnRequest(
     relay?: { sourceName: string; kind?: 'mention' | 'reply'; noReturn?: true };
     /** Downloaded by the gateway (gateway/media.ts): listed in the trusted task, never in the user's text. */
     attachments?: readonly WecomLocalAttachment[];
+    /** 频道 Super-Agent 上下文块（Router 工单表 / Worker 协议），按原样注入可信区。 */
+    topicContext?: string;
   },
 ): { request: TriggerRequest; workingDirectory?: string; model?: string } {
-  const { message, key, envelope, policy, sessionId, selected, relay, attachments } = input;
+  const { message, key, envelope, policy, sessionId, selected, relay, attachments, topicContext } = input;
   const role = wecomRoleBlock(policy.role && (policy.role.injectMode !== 'once' || !sessionId) ? policy.role.content : '');
   const peers = message.chatType === 'group' ? this.mentionablePeers().map(peer => peer.name) : [];
   const request: TriggerRequest = {
@@ -131,10 +133,12 @@ export function wecomTurnRequest(
       // its messages itself (bridge/model-sends.ts); `transcript` has the
       // gateway post the turn's output.
       wecomPromptLine(wecomReplyDelivery(policy) === 'send' ? 'wecom.task.delivery_self_send' : 'wecom.task.delivery_auto'),
-      wecomTurnChannelInstruction(message.chatType),
+      wecomTurnChannelInstruction(message.chatType === 'single' ? 'single' : 'group'),
       relay ? wecomMentionRelayLine(relay.sourceName, relay.kind, !relay.noReturn) : '',
       wecomMentionPeersLine(peers),
       attachments?.length ? `${wecomPromptLine('wecom.task.attachments')}\n${wecomAttachmentsBlock(attachments)}` : '',
+      message.forwardedChatRecord ? wecomPromptLine('wecom.task.forwarded_chat') : '',
+      topicContext ?? '',
       role,
     ].filter(Boolean).join('\n\n'),
     presentation: { thinking: 'hidden', topicMessage: null },
@@ -143,6 +147,11 @@ export function wecomTurnRequest(
       // The gateway shows this turn's `botmux ask` cards (bridge/running-turn.ts
       // dispatchAsks). A turn handed over to another bot (bridge/peer.ts) does not.
       nativeGatewayShowsAsks: true,
+      // 同一会话里已经有一轮在跑：照飞书的做法交给 CLI 的 type-ahead / turn/steer
+      // 折进当前轮。best-effort —— CLI 不支持时 core 自动降级为排在那一轮后面
+      // 执行，受理本身不会因此失败。真的被折进去时，core 会在 trigger-result
+      // 里给出 absorbedIntoTurnId，网关据此不重复投递（tick.ts followTurn）。
+      ...(sessionId ? { steer: true } : {}),
       ...(!sessionId && selected ? { connectorWorkingDirectory: selected.directory } : {}),
       ...(sessionId ? { turnIdempotencyKey: key } : { idempotencyKey: key }),
     },

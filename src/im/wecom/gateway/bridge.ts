@@ -41,6 +41,7 @@ import * as sessionControl from './bridge/session-control.js';
 import * as inbound from './bridge/inbound.js';
 import * as results from './bridge/results.js';
 import * as tickLoop from './bridge/tick.js';
+import { recoverTopicWorkerIntents } from './bridge/topic-agent.js';
 
 export type {
   BridgeTransport,
@@ -114,6 +115,18 @@ export class WecomBridge {
    *  task existed. Each is consumed by that same `/stop` in the lane for its
    *  reply, so the receipt reaches the requester and nobody else. Memory only. */
   readonly stopCancelledAdmissions = new Set<string>();
+  /** Deterministic synthetic Worker message ids whose `receive` admission is
+   *  still queued/running. The tick retry sweep must not enqueue a second
+   *  admission for the same durable `pendingWorker` intent. Memory only. */
+  readonly workerIntentInFlight = new Set<string>();
+  /**
+   * Deep snapshot of topicTickets taken just before a lane job runs topic
+   * routing. If the message is refused before a Task is durably admitted, the
+   * routing-created/reopened ticket mutation is rolled back (so a rejected
+   * admission leaves no `open` ghost ticket that sticky could misroute).
+   * Cleared on successful admit. Memory only; never persisted itself.
+   */
+  topicRouteRollback?: Record<string, unknown>;
 
   constructor(readonly options: {
     botId: string;
@@ -201,7 +214,14 @@ export class WecomBridge {
       reminderState: options.core.reminderState
         ? (sid, trigger) => options.core.reminderState!(sid, trigger)
         : undefined,
-      send: (recipient, text) => options.transport.send(recipient, text),
+      send: (recipient, text, task) => {
+        // 频道任务的提醒必须回到帖子下：recipient 只是频道 ID，直发 aibot_send_msg
+        // 在频道里不可达。owner 私聊提醒不传 task，仍走原 recipient（用户 ID）。
+        if (task?.message?.replyContext?.topic) {
+          return this.sendToTask(task as Task, text);
+        }
+        return options.transport.send(recipient, text);
+      },
       sanitize: text => this.sanitize(text),
       save: () => this.save(),
       now: Date.now,
@@ -229,6 +249,8 @@ export class WecomBridge {
     for (const task of Object.values(this.state.tasks)) {
       this.reminders.rememberOwner(task, !task.request.target.sessionId);
     }
+    // 恢复「已发帖落盘但 Worker 尚未受理」的 topic_post intent（崩溃半写窗）。
+    recoverTopicWorkerIntents.call(this);
   }
 
   // Gateway API (command.ts, gateway-control.ts).
@@ -285,6 +307,17 @@ export class WecomBridge {
     return stateStore.save.call(this);
   }
 
+  /**
+   * 给任务盖一个连接内单调递增的终态序号。completedAt 只到毫秒，同 tick 同毫秒
+   * 结束的两个任务需要它来决定「最近终态」（旧实现稳定排序会让先插入的旧任务赢）。
+   * 序号随 state.json 持久，重启后继续递增。
+   */
+  stampTerminalSeq(task: Task): void {
+    const seq = (this.state.terminalSeq ?? 0) + 1;
+    this.state.terminalSeq = seq;
+    task.terminalSeq = seq;
+  }
+
   enqueue<T>(fn: () => Promise<T>): Promise<T> {
     // Instantiated explicitly so Function.prototype.call keeps the type parameter.
     return (stateStore.enqueue<T>).call(this, fn);
@@ -308,6 +341,10 @@ export class WecomBridge {
 
   recipient(task: Task): string {
     return addressing.recipient.call(this, task);
+  }
+
+  sendToTask(task: Task, text: string): Promise<void> {
+    return addressing.sendToTask.call(this, task, text);
   }
 
   replyTask(task: Task, text: string, options?: { streamId?: string; finish?: boolean }): Promise<void> {

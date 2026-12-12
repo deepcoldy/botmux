@@ -32378,7 +32378,11 @@ function setupWorkerHandlers(
         if (msg.absorbedIntoTurnId && msg.absorbedIntoTurnId !== msg.turnId) {
           const hasCrossChat = !!(ds.session.turnReplyContexts?.[msg.turnId]?.crossChatOrigin
             || ds.session.replyTargets?.[msg.turnId]?.crossChatOrigin);
+          // 原生网关（企微/钉钉/riff）的 http-virtual 会话按 IM 路由创建：一个
+          // session 恒对应一个目的地（群/私聊/帖子），没有 Lark reply metadata 也应
+          // 视为同目的地，否则 chat-scope 下吸收永不记录、合并答复被逐轮重复投递。
           const sameDest = ds.scope === 'thread'
+            || isHttpVirtualSession(ds.chatId)
             || sameChatReplyDestination(ds, msg.absorbedIntoTurnId, msg.turnId);
           const samePriv = !privateReplyEnabled(ds.session)
             || samePrivateReplySender(ds, msg.absorbedIntoTurnId, msg.turnId);

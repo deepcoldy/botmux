@@ -31,7 +31,7 @@ afterEach(() => {
   for (const d of [dataDir, ...dirs.splice(0)]) rmSync(d, { recursive: true, force: true });
 });
 
-type Scenario = { chatType: 'single' | 'group'; replyDelivery?: 'send' | 'transcript'; cli?: string; image?: boolean };
+type Scenario = { chatType: 'single' | 'group' | 'topic'; replyDelivery?: 'send' | 'transcript'; cli?: string; image?: boolean; forwarded?: boolean };
 const SCENARIOS: Record<string, Scenario> = {
   private: { chatType: 'single' },
   group: { chatType: 'group' },
@@ -39,6 +39,8 @@ const SCENARIOS: Record<string, Scenario> = {
   doubao: { chatType: 'group', cli: 'doubao' },
   // A message with an image: the only turn that carries the attachments line.
   image: { chatType: 'single', image: true },
+  // A channel post carrying a forwarded chat record: the only turn with that line.
+  forwarded: { chatType: 'topic', forwarded: true },
 };
 /** The delivery line a scenario's turn starts with: as in Feishu, `send` unless configured or the CLI's default (doubao) says `transcript`. */
 const deliveryLine = (sc: Scenario) => (sc.replyDelivery ?? (sc.cli === 'doubao' ? 'transcript' : 'send')) === 'send'
@@ -60,8 +62,9 @@ async function admit(sc: Scenario): Promise<{ instruction: string }> {
     ...(sc.image ? { media: { dir: join(dir, 'media'), download: vi.fn(async () => new Response(Buffer.from('GIF89a'))) } } : {}),
   } as any);
   const message: WecomInboundMessage = {
-    messageId: 'm1', userId: 'alice', conversationId: sc.chatType === 'single' ? 'alice' : 'group-1', chatType: sc.chatType,
+    messageId: 'm1', userId: 'alice', conversationId: sc.chatType === 'single' ? 'alice' : sc.chatType === 'topic' ? 'topic-1' : 'group-1', chatType: sc.chatType,
     text: 'hello', attachments: sc.image ? [{ type: 'image', url: 'https://example.invalid/img' }] : [], replyContext: { requestId: 'req-m1' },
+    ...(sc.forwarded ? { topicPostId: 'post-1', forwardedChatRecord: true } : {}),
   };
   await bridge.receive(message);
   await bridge.tick();

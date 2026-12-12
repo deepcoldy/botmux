@@ -14,7 +14,7 @@ interface AskReceipt {
   conversationId: string;
   recipient: string;
   requester: string;
-  chatType: 'single' | 'group';
+  chatType: 'single' | 'group' | 'topic';
   status: 'sending' | 'sent' | 'uncertain';
   eventIds: Record<string, true>;
   /**
@@ -212,6 +212,273 @@ export function buildWecomAskCard(
   };
 }
 
+/**
+ * 频道帖子无法投递模板卡时的文本降级。企微单条主动消息的实际上限是
+ * WECOM_PROACTIVE_MESSAGE_MAX_BYTES=3000 UTF-8 字节（不是 UTF-16 code unit）；
+ * 长题干/多题/多选项必须按字节分片，且完整的 `/ask <id>` 指令始终落在最后一片，
+ * 否则平台整卡拒收后问题不可答。
+ */
+const WECOM_ASK_CHUNK_MAX_BYTES = 2900;
+
+function askUtf8Bytes(text: string): number {
+  return Buffer.byteLength(text, 'utf8');
+}
+
+/** 按 UTF-8 字节预算截断到 maxBytes 以内（按码点回退，补省略号）。 */
+function truncateAskUtf8(text: string, maxBytes: number): string {
+  if (askUtf8Bytes(text) <= maxBytes) return text;
+  const ellipsis = '…';
+  const budget = Math.max(0, maxBytes - askUtf8Bytes(ellipsis));
+  let out = '';
+  for (const ch of text) {
+    if (askUtf8Bytes(out + ch) > budget) break;
+    out += ch;
+  }
+  return out + ellipsis;
+}
+
+function askInstruction(snapshot: NativeGatewayAskSnapshot, hasForm: boolean, questionCount: number, hasBeyondZ: boolean): string {
+  const askId = snapshot.ask.askId;
+  const base = hasForm
+    ? `请用 JSON 表单回复：/ask ${askId} ${formJsonTemplate(snapshot.ask.questions)}`
+    : questionCount > 1
+      ? `请按题号顺序回复，用逗号分隔：/ask ${askId} A,C（每题回字母/选项，多选可用 A+B）`
+      : `请直接回复：/ask ${askId} 你的答案（单选可回 A/B/C，多选回 A+B 或 A,C）`;
+  return hasBeyondZ
+    ? `${base}；第 27 项起可回复 #序号（如 #27）或选项 key。`
+    : base;
+}
+
+/** 单片内一行可用的 UTF-8 字节上限（留表头/行前缀余量）。 */
+const ASK_LINE_MAX_BYTES = WECOM_ASK_CHUNK_MAX_BYTES - 110;
+
+/** 把一道题渲染成若干行：题干一行，每个选项一行（保证可按字节打包、不丢选项）。 */
+function askQuestionLines(q: NativeGatewayAskSnapshot['ask']['questions'][number], index: number): string[] {
+  // 题干先按行预算截断，确保任何单行都能放进一个分片。
+  const prompt = truncateAskUtf8(q.prompt, ASK_LINE_MAX_BYTES);
+  const lines = [`${index + 1}. ${prompt}${q.multiSelect ? '（可多选）' : ''}`];
+  if (q.options?.length) {
+    q.options.forEach((o, oi) => {
+      const letter = oi < 26 ? String.fromCharCode(65 + oi) : null;
+      // 第 27 项起的可逆紧凑别名：#序号。超长 key 直接展示会撑破 3000 字节平台
+      // 上限；别名经 parseConstrainedTextAnswer 映射回真实 key，不截断 key。
+      const alias = `#${oi + 1}`;
+      let selector = letter ?? o.key;
+      // 先按「key + 标签」实测字节；放不下标签时，超长 key 退化为紧凑别名。
+      const labelBudget = ASK_LINE_MAX_BYTES - askUtf8Bytes(`   ${selector}. `) - 2;
+      if (labelBudget < 16) selector = letter ?? alias;
+      const label = truncateAskUtf8(o.label ?? o.key, Math.max(8, ASK_LINE_MAX_BYTES - askUtf8Bytes(`   ${selector}. `) - 2));
+      lines.push(`   ${selector}. ${label}`);
+    });
+  }
+  return lines;
+}
+
+/**
+ * 完整的提问文本分片：每片 ≤ WECOM_ASK_CHUNK_MAX_BYTES 字节，包含全部题目与
+ * 选项（含 >26 的 key），完整 `/ask` 指令在最后一片（放不下时独立成收尾片，
+ * 绝不截断指令）。小片提问只返回一片，与历史 renderWecomAskText 内容同形。
+ */
+export function renderWecomAskChunks(snapshot: NativeGatewayAskSnapshot): string[] {
+  const questions = snapshot.ask.questions;
+  const hasForm = questions.some(q => !!q.input);
+  const hasBeyondZ = questions.some(q => (q.options?.length ?? 0) > 26);
+  const instruction = askInstruction(snapshot, hasForm, questions.length, hasBeyondZ);
+  const head = '请回答 CLI 提问：';
+  const budget = WECOM_ASK_CHUNK_MAX_BYTES;
+
+  const bodyLines: string[] = [];
+  questions.forEach((q, i) => bodyLines.push(...askQuestionLines(q, i)));
+
+  // 贪心把行打包成「正文分片」，为每片表头预留字节；单行已预先截断到可容纳。
+  const headerReserve = 80;
+  const bodyChunks: string[][] = [];
+  let cur: string[] = [];
+  let curBytes = 0;
+  const flush = () => { if (cur.length) { bodyChunks.push(cur); cur = []; curBytes = 0; } };
+  for (const line of bodyLines) {
+    const lineBytes = askUtf8Bytes(line) + 1;
+    if (cur.length > 0 && curBytes + lineBytes > budget - headerReserve) flush();
+    cur.push(line);
+    curBytes += lineBytes;
+  }
+  flush();
+  if (bodyChunks.length === 0) bodyChunks.push([]);
+
+  const total = bodyChunks.length;
+  const chunks: string[] = bodyChunks.map((lines, ci) => {
+    const header = ci === 0 ? head : `请回答 CLI 提问（续 ${ci + 1}/${total}）：`;
+    return `${header}\n${lines.join('\n')}`;
+  });
+
+  // 把完整指令并入最后一片；放不下就单独成片。指令本身必须 ≤ 预算（form 模板
+  // 每项只取首个 key，长度有界），否则按字节截断会破坏 /ask，这里直接断言式兜底。
+  const lastIndex = chunks.length - 1;
+  if (askUtf8Bytes(chunks[lastIndex]!) + 1 + askUtf8Bytes(instruction) <= budget) {
+    chunks[lastIndex] = `${chunks[lastIndex]}\n${instruction}`;
+  } else {
+    chunks.push(instruction);
+  }
+  return chunks;
+}
+
+/**
+ * 单条消息版渲染（保留给直接调用方/测试与小提问）：按 UTF-8 字节预算截断题干区，
+ * 但完整保留末尾 `/ask` 指令。生产分发使用 renderWecomAskChunks 发完整分片。
+ */
+export function renderWecomAskText(snapshot: NativeGatewayAskSnapshot): string {
+  const chunks = renderWecomAskChunks(snapshot);
+  // 小提问只有一片，直接返回（与历史输出同形）。
+  if (chunks.length === 1) return chunks[0]!;
+  // 多片时单字符串调用方取最后一片（含完整指令），避免返回超长文本。
+  return chunks[chunks.length - 1]!;
+}
+
+/** 长 key 超过该字节数时，表单模板改用可逆 #序号 别名（提交时网关映射回真实 key）。 */
+const FORM_KEY_EXAMPLE_MAX_BYTES = 64;
+
+/** 生成表单问题的 q0/q1 JSON 模板，与卡片文案保持同一形状。 */
+function formJsonTemplate(questions: ReadonlyArray<{ input?: { type?: string }; options?: ReadonlyArray<{ key: string }> }>): string {
+  const values: Record<string, unknown> = {};
+  questions.forEach((q, i) => {
+    // broker 表单校验要求值为字符串：数字输入也给字符串 '0'，不能给 JSON number 0。
+    if (q.input?.type === 'number') {
+      values[`q${i}`] = '0';
+      return;
+    }
+    const firstKey = q.options?.[0]?.key;
+    if (!firstKey) {
+      values[`q${i}`] = '文字';
+      return;
+    }
+    // 超长 key 无法在平台字节上限内原样展示/回填：模板给可提交的 #1 紧凑别名，
+    // 网关提交 core 前用 resolveAskFormAliases 映射回真实 key（不截断 key）。
+    values[`q${i}`] = askUtf8Bytes(firstKey) > FORM_KEY_EXAMPLE_MAX_BYTES
+      ? `#1`
+      : truncateAskUtf8(firstKey, FORM_KEY_EXAMPLE_MAX_BYTES);
+  });
+  return JSON.stringify(values);
+}
+
+/**
+ * 把用户提交的 JSON 表单里的 `#N` 紧凑别名映射回真实 option key。
+ * 仅处理显式 `#数字`（裸数字保留为自由文本，避免吞掉 allowCustom 的数字答案）。
+ * 返回改写后的 JSON 字符串；没有任何别名时返回 null（调用方原样提交）。
+ */
+export function resolveAskFormAliases(snapshot: NativeGatewayAskSnapshot, rawAnswer: string): string | null {
+  let obj: unknown;
+  try {
+    obj = JSON.parse(rawAnswer);
+  } catch {
+    return null;
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const questions = snapshot.ask.questions;
+  let changed = false;
+  const out: Record<string, unknown> = { ...(obj as Record<string, unknown>) };
+  const mapToken = (q: (typeof questions)[number], token: string): string => {
+    const m = /^#(\d{1,3})$/.exec(token);
+    if (!m || !q.options?.length) return token;
+    const opt = q.options[Number(m[1]) - 1];
+    if (opt) {
+      changed = true;
+      return opt.key;
+    }
+    return token;
+  };
+  for (const key of Object.keys(out)) {
+    const m = /^q(\d+)$/.exec(key);
+    if (!m) continue;
+    const q = questions[Number(m[1])];
+    if (!q?.options?.length) continue;
+    const value = out[key];
+    if (typeof value === 'string') {
+      out[key] = mapToken(q, value);
+    } else if (Array.isArray(value)) {
+      out[key] = value.map(item => (typeof item === 'string' ? mapToken(q, item) : item));
+    }
+  }
+  return changed ? JSON.stringify(out) : null;
+}
+
+/**
+ * 把频道文本降级里的 `/ask <id> A` 答案解析成固定选项的 choose selections。
+ * broker 对 allowCustom:false 的问题拒绝自由文本（unauthorized），所以必须把
+ * 字母序号 / option key / 精确标签映射回 option key。无法确定时返回 null，
+ * 交回自由文本 / JSON 表单路径。
+ *
+ * 单题：所有 token 都属于该题（多选可给 A,C）。
+ * 多题：按逗号/分号/换行位置把每段映射到对应问题，如两题答 `A,C`。
+ */
+export function parseConstrainedTextAnswer(
+  snapshot: NativeGatewayAskSnapshot,
+  rawAnswer: string,
+): string[][] | null {
+  const questions = snapshot.ask.questions;
+  if (!questions.length || questions.some(q => q.input)) return null;
+  const segments = rawAnswer.trim().split(/[,，;；\n]+/).map(s => s.trim()).filter(Boolean);
+  if (!segments.length) return null;
+
+  const mapToken = (q: (typeof questions)[number], token: string): string | null => {
+    // 只要题有选项，就允许把字母/key/标签映射成 choose（混合题型里某题
+    // allowCustom:true 也可能只选了合法选项；core 的 choose 不拒绝该选择）。
+    if (!q.options?.length) return null;
+    // 先精确匹配 key / label：单字母 key（如选项 [{key:'b'},{key:'a'}]，
+    // 用户回 `a`）必须命中 key='a' 的选项，不能被 A→第 1 项的位置别名抢走。
+    const exactKey = q.options.find(o => o.key === token);
+    if (exactKey) return exactKey.key;
+    const exactLabel = q.options.find(o => o.label === token || o.label.trim() === token.trim());
+    if (exactLabel) return exactLabel.key;
+    // 第 27 项起的紧凑序号别名必须带 #（#N）。裸数字不做位置别名，避免把
+    // allowCustom 题里用户的数字自由答案（如 1）误当成第一个选项。
+    const indexAlias = /^#(\d{1,3})$/.exec(token);
+    if (indexAlias) {
+      const byIndex = q.options[Number(indexAlias[1]) - 1];
+      if (byIndex) return byIndex.key;
+    }
+    // 仅在没有精确命中时才用 A-Z 位置别名。
+    const upper = token.toUpperCase();
+    if (/^[A-Z]$/.test(upper)) {
+      const byLetter = q.options[upper.charCodeAt(0) - 65];
+      if (byLetter) return byLetter.key;
+    }
+    return null;
+  };
+
+  // 多题且段数=题数：逐题位置映射。
+  if (questions.length > 1 && segments.length === questions.length) {
+    const selections: string[][] = [];
+    for (let i = 0; i < questions.length; i += 1) {
+      const q = questions[i]!;
+      const tokens = segments[i]!.split(/[\s+]+/).filter(Boolean);
+      const keys: string[] = [];
+      for (const token of tokens) {
+        const key = mapToken(q, token);
+        if (!key) return null;
+        keys.push(key);
+      }
+      if (!q.multiSelect && keys.length !== 1) return null;
+      selections.push(q.multiSelect ? Array.from(new Set(keys)) : [keys[0]!]);
+    }
+    return selections;
+  }
+
+  // 单题：token 能映射到选项就走 choose（custom:true 题选合法选项同样可提交）；
+  // 映射不了返回 null，交回自由文本（allowCustom:true）或由 broker 拒绝受限题。
+  if (questions.length !== 1) return null;
+  const q = questions[0]!;
+  if (!q.options?.length) return null;
+  const tokens = rawAnswer.trim().split(/[\s,，、;；+]+/).filter(Boolean);
+  const keys: string[] = [];
+  for (const token of tokens) {
+    const key = mapToken(q, token);
+    if (!key) return null;
+    keys.push(key);
+  }
+  if (!keys.length || (!q.multiSelect && keys.length !== 1)) return null;
+  return [q.multiSelect ? Array.from(new Set(keys)) : [keys[0]!]];
+}
+
 export async function dispatchWecomAsks(ctx: {
   state: NativeAskState;
   core: NativeAskCore;
@@ -219,6 +486,8 @@ export async function dispatchWecomAsks(ctx: {
   triggerId: string;
   message: WecomInboundMessage;
   sendCard(recipient: string, card: WecomTemplateCard): Promise<void>;
+  /** 频道帖子没有可用的模板卡入口时，把提问以文本回复发到帖子下。 */
+  sendText?(text: string): Promise<void>;
   save(): void;
   allowed(): boolean;
 }): Promise<void> {
@@ -226,6 +495,7 @@ export async function dispatchWecomAsks(ctx: {
   if (!ctx.allowed()) {
     return;
   }
+  const isTopic = ctx.message.chatType === 'topic';
   for (const snapshot of asks) {
     if (!ctx.allowed()) {
       return;
@@ -239,14 +509,22 @@ export async function dispatchWecomAsks(ctx: {
         conversationId: ctx.message.conversationId,
         recipient: ctx.message.conversationId,
         requester: ctx.message.userId,
-        chatType: ctx.message.chatType,
+        chatType: ctx.message.chatType === 'single' ? 'single' : ctx.message.chatType === 'topic' ? 'topic' : 'group',
         status: 'sending',
         eventIds: {},
       };
       (ctx.state.nativeAsks ??= {})[key] = row;
       ctx.save();
       try {
-        await ctx.sendCard(row.recipient, card);
+        if (isTopic && ctx.sendText) {
+          // 长提问按 UTF-8 字节分片，逐片发送；每片都 ≤ 平台上限，完整 /ask
+          // 指令在最后一片。任一片失败按原语义置 uncertain（at-most-once）。
+          for (const chunk of renderWecomAskChunks(snapshot)) {
+            await ctx.sendText(chunk);
+          }
+        } else {
+          await ctx.sendCard(row.recipient, card);
+        }
         row.status = 'sent';
         ctx.save();
       } catch {
@@ -510,14 +788,30 @@ export async function wecomAskText(ctx: {
     await ctx.reply(WECOM_ASK_STALE_TEXT);
     return true;
   }
-  const result = await answerOrStale(ctx.core, row.snapshot.origin.sessionId, {
-    origin: row.snapshot.origin,
-    askId: match[1],
-    nonce: row.snapshot.ask.nonce,
-    by: ctx.message.userId,
-    action: 'text',
-    text: match[2],
-  });
+  // 固定选项（allowCustom:false）的文本答案（如 A）转成 choose，避免 broker
+  // 以 unauthorized 拒绝自由文本；表单/可自定义问题仍走 text（JSON/自由文本）。
+  const selections = parseConstrainedTextAnswer(row.snapshot, match[2]!);
+  // JSON 表单里的 #N 紧凑别名在提交 core 前映射回真实长 key（网关→core 无平台
+  // 字节限制）；普通自由文本/JSON 无别名时原样提交。
+  const formAliased = resolveAskFormAliases(row.snapshot, match[2]!);
+  const textPayload = formAliased ?? match[2]!;
+  const result = selections
+    ? await answerOrStale(ctx.core, row.snapshot.origin.sessionId, {
+        origin: row.snapshot.origin,
+        askId: match[1]!,
+        nonce: row.snapshot.ask.nonce,
+        by: ctx.message.userId,
+        action: 'choose',
+        selections,
+      })
+    : await answerOrStale(ctx.core, row.snapshot.origin.sessionId, {
+        origin: row.snapshot.origin,
+        askId: match[1]!,
+        nonce: row.snapshot.ask.nonce,
+        by: ctx.message.userId,
+        action: 'text',
+        text: textPayload,
+      });
   if (result === 'stale' || result.outcome === 'stale') {
     await ctx.reply(WECOM_ASK_STALE_TEXT);
   }

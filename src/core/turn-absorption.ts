@@ -8,6 +8,7 @@
  * folding verdicts below add reply-destination and ledger evidence on top.
  */
 import type { DaemonSession } from './types.js';
+import { isHttpVirtualSession } from './types.js';
 import { parseReplyMessageTarget } from './reply-message.js';
 import { replyTargetKey } from './reply-target.js';
 import {
@@ -37,13 +38,23 @@ export type AbsorbedTurnCoverage = 'settled' | 'host_execution' | 'pre_send_unma
 
 /** Whether two turns in a chat-scope session address the exact same Lark reply
  *  destination. Thread-scope sessions share one root thread and always return
- *  true; missing chat-scope metadata fails closed (false). */
+ *  true; missing chat-scope metadata fails closed (false).
+ *
+ *  Native gateways (WeCom/DingTalk/riff) drive http-virtual sessions whose
+ *  synthetic chat id (`http_async_*`/`http_wait_*`/`headless_*`) is the whole
+ *  destination: one session maps to one post/group with no Lark reply target
+ *  metadata. The mid-turn `native_input_consumed` path already treats these as
+ *  same-destination; the terminal confirmation/cleanup/historical branches
+ *  all funnel through this helper, so the exemption lives here to keep the
+ *  absorption link from being cleared at `turn_terminal` (which would let the
+ *  merged answer be re-delivered per member). */
 export function sameChatReplyDestination(
-  ds: Pick<DaemonSession, 'scope' | 'session'>,
+  ds: Pick<DaemonSession, 'scope' | 'session'> & { chatId?: string },
   hostTurnId: string,
   memberTurnId: string,
 ): boolean {
   if (ds.scope === 'thread') return true;
+  if (isHttpVirtualSession(ds.chatId ?? ds.session?.chatId)) return true;
   const hostTarget = parseReplyMessageTarget(ds.session.turnReplyContexts?.[hostTurnId]?.target);
   const memberTarget = parseReplyMessageTarget(ds.session.turnReplyContexts?.[memberTurnId]?.target);
   if (!hostTarget || !memberTarget) return false;

@@ -38,9 +38,14 @@ describe('WeCom redacted diagnostics counters',()=>{
   const f=fixture(),started=f.transport.start(message=>f.bridge.receive(message));f.socket.emit('open');f.socket.frame(f.body('pre-auth'));f.socket.auth();await started;
   f.socket.frame({msgtype:'text',text:{content:'private-invalid-marker'}},'invalid');
   f.socket.frame(f.body('denied','denied-private-user'),'denied');await flush();expect(existsSync(f.state)).toBe(false);expect(f.trigger).not.toHaveBeenCalled();
-  f.socket.frame(f.body('accepted'),'accepted');await flush();f.socket.frame(f.body('accepted'),'accepted');f.socket.frame(f.body('busy'),'busy');f.socket.frame(f.body('command','allowed-private-user','/status'),'command');f.socket.frame(f.body('unsupported','allowed-private-user','/unavailable'),'unsupported');await flush();
+  f.socket.frame(f.body('accepted'),'accepted');await flush();
+  // A busy conversation queues the next message rather than refusing it; `busy`
+  // is left for a session locked by a pending management operation.
+  const route=(Object.values(f.bridge.state.tasks)[0] as any).route;f.bridge.state.routes[route]='locked-session';(f.bridge.state.sessionLocks??={})['locked-session']='uncertain' as any;
+  f.socket.frame(f.body('accepted'),'accepted');f.socket.frame(f.body('busy'),'busy');f.socket.frame(f.body('command','allowed-private-user','/status'),'command');f.socket.frame(f.body('unsupported','allowed-private-user','/unavailable'),'unsupported');await flush();
   const diagnostics=(await f.manager.list())[0].diagnostics;expect(diagnostics).toMatchObject({callbacks:8,normalized:6,invalid:1,beforeAuth:1,accepted:1,denied:1,duplicates:1,busy:1,commands:1,unsupported:1});
-  expect(Object.keys(JSON.parse(readFileSync(f.state,'utf8')).tasks)).toHaveLength(1);expect(f.trigger).not.toHaveBeenCalled();await f.bridge.tick();expect(f.trigger).toHaveBeenCalledTimes(1);
+  expect(Object.keys(JSON.parse(readFileSync(f.state,'utf8')).tasks)).toHaveLength(1);expect(f.trigger).not.toHaveBeenCalled();
+  delete f.bridge.state.routes[route];delete f.bridge.state.sessionLocks!['locked-session'];await f.bridge.tick();expect(f.trigger).toHaveBeenCalledTimes(1);
   const dto=JSON.stringify((await f.manager.list())[0]);for(const marker of ['private-message-marker','private-invalid-marker','denied-private-user','allowed-private-user','private-secret-marker','private-credential-marker','private-turn','private-session'])expect(dto).not.toContain(marker);
  });
  it('does not count a task as accepted when its durable save fails',async()=>{

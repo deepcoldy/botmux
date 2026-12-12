@@ -25,6 +25,25 @@ export const NATIVE_GATEWAY_SEND_TEXT_MAX = 20000;
 /** A queue nobody touched for this long is dropped (its turn has long ended). */
 const QUEUE_IDLE_MS = 30 * 60_000;
 
+/**
+ * Validate the settlement outcome a native gateway reports back over IPC.
+ * `topic_post` delivered must carry the new post id; its rejection reasons also
+ * include `topic_unavailable`. Kept as a pure predicate so the route allowlist
+ * can be unit-tested without booting the IPC server.
+ */
+export function isValidNativeGatewaySendOutcome(outcome: unknown): outcome is NativeGatewaySendOutcome {
+  if (!outcome || typeof outcome !== 'object') return false;
+  const o = outcome as Record<string, unknown>;
+  if (o.status === 'delivered') {
+    if (o.via === 'card' || o.via === 'message') return true;
+    return o.via === 'topic_post' && typeof o.postId === 'string' && o.postId.length > 0;
+  }
+  if (o.status === 'rejected') {
+    return ['rate_limited', 'send_failed', 'not_allowed', 'topic_unavailable'].includes(o.reason as string);
+  }
+  return o.status === 'uncertain';
+}
+
 type Settled = NativeGatewaySendOutcome;
 type Waited = Settled | { status: 'timeout' };
 
@@ -74,6 +93,8 @@ export function enqueueNativeGatewaySend(input: {
   turnId: string;
   kind: NativeGatewaySendKind;
   text: string;
+  /** `topic_post` only. */
+  title?: string;
   now?: number;
 }): { ok: true; id: string } | { ok: false; error: NativeGatewaySendRefusal } {
   const now = input.now ?? Date.now();
@@ -86,6 +107,18 @@ export function enqueueNativeGatewaySend(input: {
     return { ok: false, error: 'too_long' };
   }
   const queue = touch(input.sessionId, input.turnId, now);
+  // 发新帖不是「本轮消息」：既不占用 final，也不受 final 之后的进度限制。
+  if (input.kind === 'topic_post') {
+    const id = `send_${randomUUID()}`;
+    queue.entries.push({
+      id,
+      kind: 'topic_post',
+      text,
+      ...(input.title ? { title: input.title } : {}),
+      waiters: [],
+    });
+    return { ok: true, id };
+  }
   if (input.kind === 'final' && finalHeld(queue)) {
     return { ok: false, error: 'final_already_sent' };
   }
@@ -106,7 +139,7 @@ export function pendingNativeGatewaySends(sessionId: string, turnId: string, now
   queue.touchedAt = now;
   return queue.entries
     .filter(entry => !entry.outcome)
-    .map(({ id, kind, text }) => ({ id, kind, text }));
+    .map(({ id, kind, text, title }) => ({ id, kind, text, ...(title ? { title } : {}) }));
 }
 
 /**

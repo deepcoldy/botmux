@@ -233,6 +233,13 @@ export interface TriggerResponse {
   /** Four-state async lifecycle. Present on trigger-result (async polling)
    *  responses; absent on synchronous turn/workflow dispatch responses. */
   state?: AsyncTriggerState;
+  /** 这一轮被 CLI 折进了哪一轮（Claude `attachment(queued_command)` / codex
+   *  `turn/steer`）。存在时它的输出与宿主轮是同一份，调用方不应再为它单独
+   *  投递一次答复 —— 飞书侧正是这样抑制被吸收轮的回复卡的。
+   *
+   *  与 `steer?: true` 的区别：那个只表示 daemon 转达了授权（best-effort 之前），
+   *  这个是执行后的事实。 */
+  absorbedIntoTurnId?: string;
   /** ISO8601 completion/termination time. Present on completed/failed states. */
   finishedAt?: string;
   target?: {

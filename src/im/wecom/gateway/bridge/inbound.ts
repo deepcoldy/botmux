@@ -41,6 +41,15 @@ import {
 import { turnRepository, wecomTurnEnvelope, wecomTurnRequest } from './turn-request.js';
 import { saveWecomAttachments, discardWecomAttachments, WecomMediaError, WECOM_MEDIA_MAX_BYTES, WECOM_MEDIA_MAX_ITEMS, type WecomLocalAttachment } from '../media.js';
 import { taskCardActionsExpired } from './card-events.js';
+import {
+  clearPendingWorkerIntent,
+  routeTopicInbound,
+  topicWorkerScopeAllows,
+  snapshotTopicRoute,
+  rollbackTopicRoute,
+  commitTopicRoute,
+} from './topic-agent.js';
+import { wecomRouteForMessage } from '../../config/session-mode.js';
 import { isSlashSessionGone } from '../core-client.js';
 import type { WecomInboundMessage, WecomTemplateCard } from '../../protocol/types.js';
 import type { WecomAdmissionOutcome } from '../../contract/dashboard-dto.js';
@@ -49,7 +58,10 @@ import type { WecomBridge, WecomInflightMediaAdmission } from '../bridge.js';
 
 export function admission(this: WecomBridge, outcome: WecomAdmissionOutcome, message: WecomInboundMessage): void {
   try {
-    const observation = this.options.onAdmission?.({ outcome, chatType: message.chatType });
+    const observation = this.options.onAdmission?.({
+      outcome,
+      chatType: message.chatType === 'single' ? 'single' : 'group',
+    });
     if (observation) {
       void Promise.resolve(observation).catch(() => {});
     }
@@ -72,6 +84,8 @@ interface InboundContext {
   command: string | undefined;
   /** The first word of the text, lower-cased. */
   slashName: string;
+  /** 频道 Super-Agent 注入的上下文块（Worker 协议 / Router 工单表）。 */
+  topicContext?: string;
 }
 
 /** The text a new turn carries, and what it was made from. */
@@ -100,15 +114,18 @@ export function messageKey(bridge: WecomBridge, message: WecomInboundMessage): s
 }
 
 /** Leading `@name ` tokens of a group message. WeCom delivers a group message
- *  to the bot with the mention in its text: `@bot /stop`. */
-const LEADING_MENTIONS = /^(?:@\S+\s+)+/;
+ *  to the bot with the mention in its text: `@bot /stop`. Channel posts render
+ *  the mention chip as `@机器人` followed by a zero-width space (U+200B) with
+ *  no ordinary whitespace, so the separator class includes U+200B/U+FEFF. */
+const LEADING_MENTIONS = /^(?:@[^\s@\u200b\ufeff]+[\u200b\ufeff]*\s*)+/;
 /** A slash-command head: `/name` then whitespace or the end. Path-like text
  *  (`/tmp/x …`) is not a command head. */
 const SLASH_COMMAND_HEAD = /^\/[A-Za-z][\w-]*(?:\s|$)/;
 
 /**
- * The message as the command layer reads it. A group message that, once its
- * leading @mentions are dropped (`@bot /stop`), starts with a command this
+ * The message as the command layer reads it. A group or channel message that,
+ * once its leading @mentions are dropped (`@bot /stop`, or the channel's
+ * `@机器人` + U+200B + `/stop`), starts with a command this
  * gateway handles is that command, as it would be in a private chat. Every
  * other message keeps its text, mentions included: ordinary turns, and slash
  * text the gateway does not own (`@bot /my-prompt`), reach the CLI unchanged.
@@ -117,7 +134,7 @@ export function wecomCommandMessage(
   message: WecomInboundMessage,
   handlesCommand: (name: string) => boolean,
 ): WecomInboundMessage {
-  if (message.chatType !== 'group') return message;
+  if (message.chatType !== 'group' && message.chatType !== 'topic') return message;
   const text = message.text.trim();
   const rest = text.replace(LEADING_MENTIONS, '');
   if (rest === text || !SLASH_COMMAND_HEAD.test(rest)) return message;
@@ -162,26 +179,64 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
     const capability = this.capability(message, false);
     if (capability === 'denied') {
       this.admission('denied', message);
-      await requestTalkGrant.call(this, message);
+      // 运行中 quiet 重试的 synthetic Worker 不重复发起授权请求/提示：首次受理
+      // 已告知过拒绝原因，条件恢复后由下一次扫描重试。
+      if (!message.syntheticWorker || !message.workerQuiet) {
+        await requestTalkGrant.call(this, message);
+      }
+      return;
+    }
+    // 纵深防御：即使绕过 admitCreatedTopicWorker 的配置/范围守卫直接 receive
+    // synthetic（旧状态重放、测试、其他调用方），topicAgent 关闭或频道已移出
+    // 入口范围时也不得受理 Worker。
+    if (message.syntheticWorker
+      && !topicWorkerScopeAllows(policy.topicAgent, message.conversationId)) {
+      this.options.log?.(`[topic-agent] 配置未启用或频道不在范围，跳过 synthetic worker ${message.messageId}`);
       return;
     }
     const ctx = markSeen.call(this, message, capability);
     if (!ctx) {
       return;
     }
+    // 频道 Super-Agent：先过一遍工单路由（关闭时零行为）。命令不走路由。
+    // 直通会把消息改投到工单帖的会话，并带上一段 Worker / Router 上下文块。
+    if (message.chatType === 'topic') snapshotTopicRoute.call(this);
+    const routed = routeTopicInbound.call(this, message, policy);
+    if (!routed) {
+      // 路由未产生任何工单 mutation（关闭/非入口/命令）：快照无需回滚。
+      commitTopicRoute.call(this);
+    }
+    if (routed) {
+      ctx.message = routed.message;
+      ctx.text = routed.message.text.trim();
+      // 改写后也要走 carry-over：纯 wecomRouteForMessage 会丢掉旧 epoch 活动
+      // route，导致 topicAgent 启用时同一帖子开出第二个 CLI 会话。
+      ctx.route = this.routeForMessage(routed.message);
+      ctx.active = Object.values(this.state.tasks).find(task => task.route === ctx.route && !task.delivered);
+      if (routed.contextBlock) ctx.topicContext = routed.contextBlock;
+    }
+    // synthetic Worker 的 brief 是模型生成的任务文本：完全绕过真人命令解析，
+    // 否则 brief 里的 /grant、/stop 等会以 owner 身份触发管理动作（confused-deputy）。
+    const isSyntheticWorker = ctx.message.syntheticWorker === true;
     // Tried in this order; the order is part of the behaviour (a text /ask
     // answer before /help, the talk-permission gate after /feedback).
-    for (const command of INBOUND_COMMANDS) {
-      if (command.when.call(this, ctx) && await command.handle.call(this, ctx)) {
-        return;
+    if (!isSyntheticWorker) {
+      for (const command of INBOUND_COMMANDS) {
+        if (command.when.call(this, ctx) && await command.handle.call(this, ctx)) {
+          return;
+        }
       }
     }
     const passthrough = this.policy().customPassthroughCommands ?? [];
-    if (ctx.text.startsWith('/') && passthrough.includes(ctx.slashName)) {
+    if (!isSyntheticWorker && ctx.text.startsWith('/') && passthrough.includes(ctx.slashName)) {
       await passthroughCommand.call(this, ctx);
       return;
     }
-    const turn = turnText.call(this, ctx, passthrough);
+    // synthetic Worker 的 brief 必须原样作为任务文本：/summary、命令触发器等
+    // 网关侧改写一律不应用，否则 `/summary` 会被替换成观测摘要提示词而非执行。
+    const turn = isSyntheticWorker
+      ? { promptText: ctx.text, summary: undefined, commandTrigger: undefined }
+      : turnText.call(this, ctx, passthrough);
     // Images and files are taken only when this gateway knows where its core
     // reads them (options.media). Without it, as before media support: a message
     // that carries media is refused, and the media of a quoted message is ignored.
@@ -189,21 +244,41 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
       ? [...message.attachments, ...(message.quote?.attachments ?? []).map(item => ({ ...item, quoted: true }))]
       : [];
     // Identity challenges are control-plane material, including platform replays after verification.
-    if (/^BOTMUX-ID-[A-Fa-f0-9]{32}$/.test(ctx.text)
-      || (ctx.text.startsWith('/') && !turn.commandTrigger && !turn.summary && ctx.text !== '/start')
-      || (!ctx.text && !media.length)
-      || (message.attachments.length && !this.options.media)) {
+    if (!isSyntheticWorker
+      && (/^BOTMUX-ID-[A-Fa-f0-9]{32}$/.test(ctx.text)
+        || (ctx.text.startsWith('/') && !turn.commandTrigger && !turn.summary && ctx.text !== '/start')
+        || (!ctx.text && !media.length)
+        || (message.attachments.length && !this.options.media))) {
       await refuseTurn.call(this, ctx, 'unsupported', this.options.media
         ? '目前支持文字、图片和文件，以及 /status、/stop、/restart。话题和飞书工具暂不支持。'
         : '目前支持文字对话及 /status、/stop、/restart。图片、文件、话题和飞书工具暂不支持。');
       return;
     }
-    if (ctx.active) {
+    // 同一条 route 上还有任务在跑：不再回「当前任务仍在处理」把消息丢掉。
+    // 与飞书一致，后一条照常受理成任务，派发到同一个会话，由 CLI 折进当前轮
+    // 或排在它后面执行（tick.ts joinRouteSession）。私聊、群、频道一致。
+    //
+    // 只排进这条消息「自己的」会话。会话模式切换后，routeForMessage 会把消息
+    // 暂时归到旧 route 上（旧 route 还有任务时不另起会话）；私聊/群里那个 route
+    // 可能是另一个人的私有会话，不能把消息排进去 —— 照旧请发送者等它结束。
+    // 频道帖子是不含 userId 的多人共享容器，carry 到同帖活动任务是安全且期望的
+    // （跨用户回复/epoch 切换都应并入同一帖子会话），故 topic 不在此拒绝。
+    if (ctx.message.chatType !== 'topic'
+      && ctx.active && ctx.route !== wecomRouteForMessage(ctx.message, policy)) {
       await refuseTurn.call(this, ctx, 'busy', '当前任务仍在处理，请等待结果，或使用 /stop。');
       return;
     }
     const sessionId = this.state.routes[ctx.route];
     if (sessionId && this.state.sessionLocks?.[sessionId]) {
+      // quiet 的 pendingWorker 运行中重试撞会话锁：只落状态、不重复向帖内发
+      // 「会话已暂停」提示（首次受理已提示过），intent 保留待锁解除后重试。
+      if (message.syntheticWorker && message.workerQuiet) {
+        this.admission('busy', message);
+        rollbackTopicRoute.call(this);
+        this.save();
+        this.options.log?.(`[topic-agent] worker 重试遇会话锁，保留 intent 稍后重试 ${message.messageId}`);
+        return;
+      }
       await refuseTurn.call(this, ctx, 'busy', '会话已暂停或管理操作尚未确认，请先在Dashboard恢复或检查会话。');
       return;
     }
@@ -215,6 +290,7 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
             // Cancelled while still queued behind another lane job: do not even
             // start the download; the queued /stop command owns the reply.
             this.stopCancelledAdmissions.add(admission.stopKey);
+            rollbackTopicRoute.call(this);
             return;
           }
           attachments = await saveWecomAttachments(message.messageId, media, {
@@ -226,6 +302,7 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
             // The user stopped while the download was failing/slow: report the
             // cancellation from the queued /stop command, not a download error.
             this.stopCancelledAdmissions.add(admission.stopKey);
+            rollbackTopicRoute.call(this);
             return;
           }
           this.options.log?.(`[wecom] 消息附件未能保存：${error instanceof Error ? error.message : String(error)}`);
@@ -237,6 +314,7 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
           // The queued /stop command owns the user-facing reply.
           discardWecomAttachments(attachments);
           this.stopCancelledAdmissions.add(admission.stopKey);
+          rollbackTopicRoute.call(this);
           return;
         }
         await admitTask.call(this, ctx, turn, sessionId, attachments, admission);
@@ -274,6 +352,8 @@ function mediaRefusal(error: unknown): string {
  * cancelled a peer's hand-over still being taken (stopCancelledMentions).
  */
 function stopBesideTheLane(this: WecomBridge, message: WecomInboundMessage): string | undefined {
+  // synthetic Worker 的 brief 可能恰好是 /stop 等文本，但它是任务内容不是命令。
+  if (message.syntheticWorker) return undefined;
   // Persist cancellation immediately even while the normal queue awaits network I/O.
   // JavaScript state writes are synchronous; no read-modify-write crosses this save.
   const eventKey = messageKey(this, message);
@@ -329,19 +409,22 @@ function stopBesideTheLane(this: WecomBridge, message: WecomInboundMessage): str
       admission.stopKey = eventKey;
       admission.controller.abort();
     }
-    return cancelledMention;
+    // 不提前返回：同一发起者可能还有已在跑/排队的任务，下面一并标记；
+    // lane 的 stopCommand 会把取消媒体与停止任务合并进一条回执。
   }
   // The lane refuses /stop for a talk user whose command list excludes it
   // (the gate below); the fast path must not stop the task before that refusal.
   if (!mayStop || !this.allowed(message.userId)) {
     return cancelledMention;
   }
-  const task = Object.values(this.state.tasks).find(item => item.route === route && !item.delivered);
-  if (task && task.message.userId === message.userId) {
+  const own = ownOpenTasks(this, route, message.userId);
+  for (const task of own) {
     task.stopRequested = true;
     if (!task.dispatchAttempted && !task.sessionId) {
       task.result = '任务已停止。';
     }
+  }
+  if (own.length) {
     this.save();
   }
   return cancelledMention;
@@ -399,7 +482,11 @@ function markSeen(
   }
   const route = this.routeForMessage(message);
   const key = messageKey(this, message);
-  if (this.state.tasks[key] || this.state.seen[key]) {
+  // synthetic Worker 的幂等只认「已 durable 的任务」。若上一次被配额/仓储等
+  // 准入检查拒绝（只留 seen、没有 task），恢复后必须能重试，不能被 seen 永久短路。
+  const duplicate = this.state.tasks[key]
+    || (!message.syntheticWorker && this.state.seen[key]);
+  if (duplicate) {
     this.admission('duplicate', message);
     return undefined;
   }
@@ -421,12 +508,22 @@ function markSeen(
 
 /** Save (the message is seen), then reply to it. */
 function saveThenReply(this: WecomBridge, ctx: InboundContext, text: string): Promise<void> {
+  // 准入被拒：撤销本轮路由预登记/重开，避免留下无 Task 的 open 幽灵工单。
+  rollbackTopicRoute.call(this);
   this.save();
+  // 后台 quiet 重试撞准入拒绝（额度/会话锁/仓储）时不向工单帖重复发提示：
+  // 状态照常落盘，等待条件恢复后的下一次扫描。
+  if (ctx.message.syntheticWorker && ctx.message.workerQuiet) {
+    this.options.log?.(`[topic-agent] worker 重试暂未受理（${text}），保留 intent 稍后重试`);
+    return Promise.resolve();
+  }
   return this.options.transport.reply(ctx.message, text);
 }
 
 /** A message that does not become a turn: saved, observed as `outcome`, answered. */
 function refuseTurn(this: WecomBridge, ctx: InboundContext, outcome: WecomAdmissionOutcome, text: string): Promise<void> {
+  // 同 saveThenReply：拒绝即回滚本轮工单路由 mutation。
+  rollbackTopicRoute.call(this);
   this.save();
   this.admission(outcome, ctx.message);
   return this.options.transport.reply(ctx.message, text);
@@ -521,10 +618,11 @@ const INBOUND_COMMANDS: readonly InboundCommand[] = [
       return true;
     },
   },
-  // /stop of a task someone else started.
+  // /stop of a task someone else started (the sender has none of their own here).
   {
     when(ctx) {
       return ctx.command === '/stop' && !!ctx.active && ctx.active.message.userId !== ctx.message.userId
+        && !ownOpenTasks(this, ctx.route, ctx.message.userId).length
         && !this.stopCancelledAdmissions.has(messageKey(this, ctx.message));
     },
     async handle(ctx) {
@@ -695,37 +793,59 @@ async function feedbackComment(this: WecomBridge, ctx: InboundContext, cardTaskI
   }
 }
 
-/** `/stop` from the requester, on the lane: stop the route's task, interrupting its turn when it has one. */
+/**
+ * The requester's own tasks still open on the route, in admission order. Busy
+ * messages are queued rather than refused, so a route can hold several tasks,
+ * from several people in a channel post: `/stop` acts on the sender's.
+ */
+function ownOpenTasks(bridge: WecomBridge, route: string, userId: string): Task[] {
+  return Object.values(bridge.state.tasks)
+    .filter(task => task.route === route && !task.delivered && task.message.userId === userId);
+}
+
+/** `/stop` from the requester, on the lane: stop the requester's tasks of the route, interrupting the turns they have. */
 async function stopCommand(this: WecomBridge, ctx: InboundContext): Promise<void> {
-  const { active } = ctx;
+  const stopping = ownOpenTasks(this, ctx.route, ctx.message.userId);
   this.admission('command', ctx.message);
   this.save();
   const stopKey = messageKey(this, ctx.message);
   // This very /stop cancelled a peer's hand-over still being taken
   // (stopBesideTheLane): the hand-over never becomes a task here.
   const cancelledMention = this.stopCancelledMentions.delete(stopKey);
+  // This very /stop cancelled a media message during its download, before its
+  // task existed. It is independent of stopping the sender's existing tasks:
+  // a download in flight does not mean there is no running task to stop.
+  const mediaCancelled = this.stopCancelledAdmissions.delete(stopKey);
+  if (stopping.length) {
+    // 忙碌时后续消息照常受理排队，所以停的不只是当前这条：同一发起人在这条
+    // route 上排着的也一起停，否则当前这条一停，后面那条接着就跑起来了。
+    // 别人的任务不动（与「由发起人停止」的规则一致）。
+    for (const task of stopping) {
+      task.stopRequested = true;
+      if (!task.sessionId && !task.triggerId && !task.dispatchAttempted) {
+        task.result = '任务已停止。';
+      }
+    }
+    this.save();
+    for (const task of stopping) {
+      if (task.sessionId && task.triggerId) {
+        try {
+          await this.options.core.interrupt(task.sessionId, task.triggerId);
+        } catch { /* poll authoritative terminal state */ }
+      }
+    }
+  }
+  const queued = stopping.length > 1 ? `，以及排在后面的 ${stopping.length - 1} 条消息` : '';
+  const mentionClause = cancelledMention ? '，也停止了其他机器人转交过来的请求' : '';
   let reply: string;
-  if (this.stopCancelledAdmissions.delete(stopKey)) {
-    // This very /stop cancelled a media message during its download, before
-    // its task existed. Checked first: a task or member that shows up on the
-    // route meanwhile does not take this receipt, nor is it stopped by it.
+  if (mediaCancelled && stopping.length) {
+    reply = `已停止该消息的处理，并已请求停止当前任务${queued}${mentionClause}。`;
+  } else if (mediaCancelled) {
     reply = cancelledMention
       ? '已停止该消息的处理，也停止了其他机器人转交过来的请求。'
       : '已停止该消息的处理。';
-  } else if (active) {
-    active.stopRequested = true;
-    this.save();
-    if (!active.sessionId && !active.triggerId && !active.dispatchAttempted) {
-      active.result = '任务已停止。';
-      this.save();
-    } else if (active.sessionId && active.triggerId) {
-      try {
-        await this.options.core.interrupt(active.sessionId, active.triggerId);
-      } catch { /* poll authoritative terminal state */ }
-    }
-    reply = cancelledMention
-      ? '已请求停止当前任务，也停止了其他机器人转交过来的请求。'
-      : '已请求停止当前任务。';
+  } else if (stopping.length) {
+    reply = `已请求停止当前任务${queued}${mentionClause}。`;
   } else if (cancelledMention) {
     reply = '已停止其他机器人转交过来的请求。';
   } else {
@@ -820,12 +940,8 @@ async function admitTask(
   }
   // A same-host peer's mention is taken off the lane (peer.ts acceptMention):
   // it may have become this route's task while this message waited on the
-  // repository lookup. One task per route — judged again here, as it does.
-  if (Object.values(this.state.tasks).some(task => task.route === route && !task.delivered)) {
-    if (attachments?.length) discardWecomAttachments(attachments);
-    await refuseTurn.call(this, ctx, 'busy', '当前任务仍在处理，请等待结果，或使用 /stop。');
-    return;
-  }
+  // repository lookup. 同 route 已有任务时不再拒绝：这条照常受理，派发前先
+  // 加入那条任务的会话（tick.ts joinRouteSession），不会另起一个。
   if ('refusal' in repository) {
     if (attachments?.length) discardWecomAttachments(attachments);
     await saveThenReply.call(this, ctx, repository.refusal);
@@ -844,10 +960,14 @@ async function admitTask(
     sessionId,
     selected: repository.selected,
     attachments,
+    ...(ctx.topicContext ? { topicContext: ctx.topicContext } : {}),
   });
   // The admission notice is recorded with the task, so the end of the turn
   // closes what was actually opened, whatever the policy is by then.
+  // 频道回复不是可原地更新的流：每个帧都会成一条独立回复，所以频道任务不开
+  // 「正在处理…」卡片（收到与完成由帖子上的表情表示，见 gateway/topic.ts）。
   const admissionNotice: Task['admissionNotice'] = !policy.disableStreamingCard && policy.replyCardMode !== 'final-only'
+    && !message.replyContext.topic
     ? 'stream'
     : 'none';
   this.state.tasks[key] = {
@@ -860,10 +980,15 @@ async function admitTask(
     admissionNotice,
     workingDirectory: frozen.workingDirectory,
     ...(attachments?.length ? { attachments } : {}),
+    ...(ctx.topicContext ? { topicContext: ctx.topicContext } : {}),
   };
   if (summary?.cursor) {
     (this.state.summaryCursors ??= {})[route] = summary.cursor;
   }
+  // synthetic worker 任务已 durable 受理：清除工单上的待恢复 intent，与任务同一次保存。
+  clearPendingWorkerIntent.call(this, message);
+  // Task 已落盘：本轮路由的工单 mutation（含新登记）随任务正式提交，不再回滚。
+  commitTopicRoute.call(this);
   this.save();
   // The task exists now: a /stop from here on finds and stops it like any task.
   if (admission) this.mediaAdmissions.delete(admission);
