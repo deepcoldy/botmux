@@ -63,12 +63,44 @@ const save = () => act(async () => saveButton().props.onClick());
 describe('Dashboard task board card settings', () => {
   it('round trips explicit card settings and leaves absent settings absent on unrelated edits', () => {
     const cfg: StewardConfig = { enabled: true, boardCard: {
-      layout: 'table', columns: ['done', 'task'], collapsedStates: [], sort: 'createdAsc', threadJumpMode: 'top',
+      layout: 'table', groupBy: 'originThread', columns: ['done', 'task'], collapsedStates: [], sort: 'createdAsc', threadJumpMode: 'top',
       showStats: false, showAll: false, headerTip: ' <header> ', footerTip: 'footer\nnext',
     } };
     expect(stewardPayload(stewardFormFrom(cfg))).toEqual(cfg);
     expect(stewardPayload({ ...stewardFormFrom(cfg), taskHints: true })).toEqual({ ...cfg, taskHints: true });
     expect(stewardPayload({ ...stewardFormFrom({ enabled: true }), taskHints: true })).toEqual({ enabled: true, taskHints: true });
+  });
+
+  it('supports configuring, saving, summarizing and resetting boardCard.groupBy with compact and table layouts', async () => {
+    const tr = createDashboardTranslator('zh');
+    const h = await mount({ enabled: true, taskBoardCard: true });
+    await open();
+    expect(dropdown('boardCardGroupBy').props.value).toBe('state');
+    expect(saveButton().props.disabled).toBe(true);
+
+    await choose('boardCardGroupBy', 'originThread');
+    await save();
+    expect(puts.at(-1)!.body).toEqual({
+      steward: { enabled: true, taskBoardCard: true, boardCard: { groupBy: 'originThread' } },
+    });
+    expect(h.saved().boardCard).toEqual({ groupBy: 'originThread' });
+    expect(renderer!.root.findByProps({ 'data-steward-card-summary': true }).props.children)
+      .toContain(tr('botDefaults.boardCardGroupBy.originThread'));
+
+    await choose('boardCardLayout', 'table');
+    await save();
+    expect(puts.at(-1)!.body).toEqual({
+      steward: { enabled: true, taskBoardCard: true, boardCard: { groupBy: 'originThread', layout: 'table' } },
+    });
+    const summaryText = renderer!.root.findByProps({ 'data-steward-card-summary': true }).props.children;
+    expect(summaryText).toContain(tr('botDefaults.boardCardLayout.table'));
+    expect(summaryText).toContain(tr('botDefaults.boardCardGroupBy.originThread'));
+
+    await click('reset-board-card');
+    expect(h.saved().boardCard).toBeUndefined();
+    expect(dropdown('boardCardGroupBy').props.value).toBe('state');
+    expect(renderer!.root.findByProps({ 'data-steward-card-summary': true }).props.children)
+      .toBe(tr('botDefaults.boardCardDefault'));
   });
 
   it.each([undefined, null, {}])('omits empty card settings (%j) from forms and unrelated requests', boardCard => {

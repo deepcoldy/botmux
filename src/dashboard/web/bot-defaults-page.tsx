@@ -251,6 +251,7 @@ import {
 import { fetchBoards, fetchStewardGuide } from './decision-board-api.js';
 import {
   BOARD_CARD_COLUMNS,
+  BOARD_CARD_GROUP_BYS,
   BOARD_CARD_SORTS,
   BOARD_CARD_TIP_MAX_LENGTH,
   TASK_BOARD_STATES,
@@ -14764,6 +14765,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
   const savedCard = resolveBoardCardConfig(savedForm.boardCard);
   const boardCardSummary = savedForm.boardCard
     ? [tr(`botDefaults.boardCardLayout.${savedCard.layout}`),
+      ...(savedCard.groupBy === 'originThread' ? [tr('botDefaults.boardCardGroupBy.originThread')] : []),
       ...(savedCard.layout === 'table' ? [tr('botDefaults.boardCardSummaryColumns', { count: savedCard.columns.length })] : []),
       tr(`botDefaults.boardCardThreadJump.${savedCard.threadJumpMode}`)].join(' · ')
     : tr('botDefaults.boardCardDefault');
@@ -14876,6 +14878,13 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
                   value={card.layout} disabled={busy}
                   options={(['compact', 'table'] as const).map(value => ({ value, label: tr(`botDefaults.boardCardLayout.${value === 'compact' ? 'compactDefault' : value}`) }))}
                   onChange={layout => setBoardCard(current => ({ ...current, layout }))} />
+              </div></div>
+              <div className="bd-row"><div className="bd-field">
+                <FieldTitle>{tr('botDefaults.boardCardGroupBy')}</FieldTitle>
+                <DropdownField dataInput="boardCardGroupBy" ariaLabel={tr('botDefaults.boardCardGroupBy')}
+                  value={card.groupBy} disabled={busy}
+                  options={BOARD_CARD_GROUP_BYS.map(value => ({ value, label: tr(`botDefaults.boardCardGroupBy.${value}`) }))}
+                  onChange={groupBy => setBoardCard(current => ({ ...current, groupBy }))} />
               </div></div>
               {card.layout === 'table' ? (
                 <>
