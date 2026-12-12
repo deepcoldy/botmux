@@ -7619,6 +7619,7 @@ export function WorkingDirSection(props: {
   const [mode, setMode] = useState(initial.mode);
   const [workingDir, setWorkingDir] = useState(initial.workingDir);
   const [oncallTraceDir, setOncallTraceDir] = useState(bot.defaultOncall?.traceDir ?? '');
+  const [oncallTraceBytedcli, setOncallTraceBytedcli] = useState(bot.defaultOncall?.traceBytedcli === true);
   const [autoWorktree, setAutoWorktree] = useState(bot.defaultWorkingDirAutoWorktree === true);
   const [autoWorktreeNotify, setAutoWorktreeNotify] = useState(bot.defaultWorkingDirAutoWorktreeNotify !== false);
   const [status, setStatus] = useState<StatusMessage>(null);
@@ -7639,7 +7640,8 @@ export function WorkingDirSection(props: {
   ]);
   useEffect(() => {
     setOncallTraceDir(bot.defaultOncall?.traceDir ?? '');
-  }, [bot.larkAppId, bot.defaultOncall?.traceDir]);
+    setOncallTraceBytedcli(bot.defaultOncall?.traceBytedcli === true);
+  }, [bot.larkAppId, bot.defaultOncall?.traceDir, bot.defaultOncall?.traceBytedcli]);
 
   async function save(): Promise<void> {
     setStatus(null);
@@ -7655,7 +7657,7 @@ export function WorkingDirSection(props: {
         workingDir: dir,
         autoWorktree: nextAutoWorktree,
         autoWorktreeNotify,
-        ...(mode === 'oncall' ? { traceDir: oncallTraceDir.trim(), createTraceDir: true } : {}),
+        ...(mode === 'oncall' ? { traceDir: oncallTraceDir.trim(), createTraceDir: true, traceBytedcli: oncallTraceBytedcli } : {}),
       }),
       setStatus,
       setBusy,
@@ -7668,6 +7670,10 @@ export function WorkingDirSection(props: {
         if (autoWorktreeNotify !== (bot.defaultWorkingDirAutoWorktreeNotify !== false)
           && confirmedNotify !== autoWorktreeNotify) {
           throw new Error(tr('botDefaults.autoWorktreeNotifyUnconfirmed'));
+        }
+        if (mode === 'oncall' && oncallTraceBytedcli !== (bot.defaultOncall?.traceBytedcli === true)
+          && body.traceBytedcli !== oncallTraceBytedcli) {
+          throw new Error(tr('botDefaults.oncallTraceBytedcliUnconfirmed'));
         }
         patchBot(providerBotKey(bot), {
           defaultOncall: body.defaultOncall ?? bot.defaultOncall,
@@ -7688,6 +7694,7 @@ export function WorkingDirSection(props: {
         mode={mode}
         workingDir={workingDir}
         oncallTraceDir={oncallTraceDir}
+        oncallTraceBytedcli={oncallTraceBytedcli}
         autoWorktree={autoWorktree}
         autoWorktreeNotify={autoWorktreeNotify}
         disabled={busy}
@@ -7695,6 +7702,7 @@ export function WorkingDirSection(props: {
           if (patch.mode !== undefined) setMode(patch.mode);
           if (patch.workingDir !== undefined) setWorkingDir(patch.workingDir);
           if (patch.oncallTraceDir !== undefined) setOncallTraceDir(patch.oncallTraceDir);
+          if (patch.oncallTraceBytedcli !== undefined) setOncallTraceBytedcli(patch.oncallTraceBytedcli);
           if (patch.autoWorktree !== undefined) setAutoWorktree(patch.autoWorktree);
           if (patch.autoWorktreeNotify !== undefined) setAutoWorktreeNotify(patch.autoWorktreeNotify);
         }}
@@ -7729,10 +7737,12 @@ export function WorkingDirModeFields(props: {
   workingDir: string;
   /** Bot-only field. Agent workspace profiles do not manage trace roots. */
   oncallTraceDir?: string;
+  /** Bot-only forensic capture of bytedcli invocations under the trace root. */
+  oncallTraceBytedcli?: boolean;
   autoWorktree: boolean;
   autoWorktreeNotify?: boolean;
   disabled?: boolean;
-  onChange(patch: { mode?: WorkingDirMode; workingDir?: string; oncallTraceDir?: string; autoWorktree?: boolean; autoWorktreeNotify?: boolean }): void;
+  onChange(patch: { mode?: WorkingDirMode; workingDir?: string; oncallTraceDir?: string; oncallTraceBytedcli?: boolean; autoWorktree?: boolean; autoWorktreeNotify?: boolean }): void;
   /** 模式组标题行右侧的附加内容（如保存状态）。 */
   children?: ReactNode;
 }) {
@@ -7797,6 +7807,13 @@ export function WorkingDirModeFields(props: {
           <small>{tr('botDefaults.oncallTraceDirHelp')}</small>
         </div>
       </div>}
+      {mode === 'oncall' && props.oncallTraceBytedcli !== undefined && <label className="toggle-row" data-input="oncallTraceBytedcliRow">
+        <input type="checkbox" data-input="oncallTraceBytedcli" checked={props.oncallTraceBytedcli === true} disabled={disabled} onChange={event => props.onChange({ oncallTraceBytedcli: event.currentTarget.checked })} />
+        <span className="switch" aria-hidden="true" />
+        <span className="toggle-tx">
+          <strong><FieldTitle help={tr('botDefaults.oncallTraceBytedcliHelp')}>{tr('botDefaults.oncallTraceBytedcli')}</FieldTitle></strong>
+        </span>
+      </label>}
       {props.supportsAutoWorktree!==false?<label className="toggle-row" data-wd-worktree-row hidden={mode !== 'default'}>
         <input type="checkbox" data-input="autoWorktree" checked={autoWorktree} disabled={disabled} onChange={event => props.onChange({ autoWorktree: event.currentTarget.checked })} />
         <span className="switch" aria-hidden="true" />

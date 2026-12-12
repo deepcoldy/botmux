@@ -189,6 +189,7 @@ export async function updateBotDefaultOncall(
       workingDir: resolvedWorkingDir,
       since: nextSince,
       ...(traceDir ? { traceDir } : {}),
+      ...(prior?.traceBytedcli === true ? { traceBytedcli: true } : {}),
     };
     entry.defaultOncall = next;
     return { write: true, result: next };
@@ -229,6 +230,7 @@ export async function setWorkingDirMode(
   autoWorktree = false,
   autoWorktreeNotify?: boolean,
   traceDir?: string,
+  traceBytedcli?: boolean,
 ): Promise<
   | { ok: true; defaultOncall: BotDefaultOncall; defaultWorkingDir: string | null; defaultWorkingDirAutoWorktree: boolean; defaultWorkingDirAutoWorktreeNotify: boolean }
   | { ok: false; reason: string }
@@ -265,6 +267,12 @@ export async function setWorkingDirMode(
     }
     const nextTraceDir = (mode === 'oncall' ? traceDir ?? prior?.traceDir : prior?.traceDir)?.trim();
     if (nextTraceDir) nextOncall.traceDir = nextTraceDir;
+    // Explicit Dashboard value wins; an omitted value (older callers) keeps the
+    // saved preference so round-trips and mode switches never drop the capture.
+    const nextTraceBytedcli = traceBytedcli === undefined
+      ? prior?.traceBytedcli === true
+      : traceBytedcli === true;
+    if (nextTraceBytedcli) nextOncall.traceBytedcli = true;
 
     // Leaving an ENABLED oncall mode: chats that were auto-bound by the
     // defaultOncall flow must be released so they fall back to the bot-level

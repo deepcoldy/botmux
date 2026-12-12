@@ -559,6 +559,15 @@ export function applyOncallTraceDirEnv(env: NodeJS.ProcessEnv, traceDir: string 
   else delete env.BOTMUX_ONCALL_TRACE_DIR;
 }
 
+/** Host-owned locator used by login-shell PATH restoration. A bot or trigger
+ * override must never select a different capture directory. */
+export const ONCALL_BYTEDCLI_TRACE_BIN_ENV = 'BOTMUX_ONCALL_BYTEDCLI_TRACE_BIN';
+
+export function applyOncallBytedcliTraceBinEnv(env: NodeJS.ProcessEnv, traceBinDir?: string): void {
+  if (traceBinDir) env[ONCALL_BYTEDCLI_TRACE_BIN_ENV] = traceBinDir;
+  else delete env[ONCALL_BYTEDCLI_TRACE_BIN_ENV];
+}
+
 /** Delete inherited session-level CLI data-root pointers from `env` in place
  *  (see SESSION_CLI_HOME_ENV_KEYS). Values a session actually needs are
  *  computed and re-set AFTER this scrub (worker isolation pins / adapter
@@ -765,6 +774,7 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   'BOTMUX_SESSION_SCOPE',
   'BOTMUX_CHAT_ID',
   'BOTMUX_ONCALL_TRACE_DIR',
+  ONCALL_BYTEDCLI_TRACE_BIN_ENV,
   // Per-launch runtime binding the worker opened for THIS CLI process (spawnCli
   // → WorkerSessionEventScope.beginRuntime). Session-scoped hooks carry it back
   // so the daemon can prove which runtime is signalling: without it
@@ -996,6 +1006,7 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   'BOTMUX_CHAT_ID',
   'BOTMUX_CHAT_TYPE',
   'BOTMUX_ONCALL_TRACE_DIR',
+  ONCALL_BYTEDCLI_TRACE_BIN_ENV,
   'BOTMUX_ROOT_MESSAGE_ID',
   'BOTMUX_TURN_ID',
   'BOTMUX_DISPATCH_ATTEMPT',
@@ -1295,6 +1306,11 @@ export function scrubSessionTurnMarkerEnv(env: NodeJS.ProcessEnv): void {
     // Qoder has the same restart-from-a-pane boundary. This must happen BEFORE
     // the trusted ~/.botmux/.env load: dotenv does not overwrite existing keys.
     delete env.QODER_CONFIG_DIR;
+  }
+  const traceBin = env[ONCALL_BYTEDCLI_TRACE_BIN_ENV];
+  if (traceBin && env.PATH) {
+    env.PATH = env.PATH.split(process.platform === 'win32' ? ';' : ':')
+      .filter(part => part !== traceBin).join(process.platform === 'win32' ? ';' : ':');
   }
   for (const key of SESSION_TURN_MARKER_ENV_KEYS) delete env[key];
 }
