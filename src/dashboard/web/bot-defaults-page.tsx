@@ -7058,9 +7058,15 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const savedReadiness = saved?.enabled && JSON.stringify(saved.expansion ?? null) === JSON.stringify(draft.expansion ?? null)
     ? view?.readiness : null;
   // A fresh daemon probe can complete a pending group check without a manual refresh.
-  const readiness = savedReadiness && checked && savedReadiness.checkedAt > checked.readiness.checkedAt
-    ? savedReadiness : checked?.readiness ?? savedReadiness;
-  const diagnostics = checked ? checked.diagnostics : savedReadiness ? view?.diagnostics : undefined;
+  // Readiness and diagnostics must be selected from the same snapshot: a newer
+  // polled readiness (GET status carries no diagnostics) must not be paired with
+  // an older /check response's missing-scope diagnostics, which would strand the
+  // repair state and keep the trial run disabled.
+  const savedReadinessWins = Boolean(savedReadiness && checked && savedReadiness.checkedAt > checked.readiness.checkedAt);
+  const readiness = savedReadinessWins ? savedReadiness : checked?.readiness ?? savedReadiness;
+  const diagnostics = savedReadinessWins
+    ? view?.diagnostics
+    : checked ? checked.diagnostics : savedReadiness ? view?.diagnostics : undefined;
   const missing = diagnostics?.appPermissions.scopes.filter(item => item.status === 'missing') ?? [];
   const redirect = diagnostics?.redirect;
   const needsRepair = diagnostics?.appPermissions.status === 'missing' || diagnostics?.appPermissions.status === 'pending_publication'

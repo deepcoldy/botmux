@@ -1032,3 +1032,40 @@ it('saves and clears source registry commands in Advanced settings', async () =>
   await act(async () => save().props.onClick());
   expect(saved.skillRegistries).toBeUndefined();
 });
+
+it('pairs diagnostics with the same snapshot as the winning readiness', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const config: OncallSelfImprovementConfig = {
+    enabled: true, time: '18:00', timezone: 'UTC', analyzer: { kind: 'isolated-cli' }, teamRole: true, skillPaths: [],
+  };
+  // The late /check is older and carries stale missing-app diagnostics; the
+  // newer GET poll reports ready and, like production status(), has no diagnostics.
+  const olderCheck = { state: 'app_permissions_required', source: 'local', checkedAt: 1000 };
+  const newerPoll = { state: 'ready', source: 'local', checkedAt: 2000 };
+  const staleDiagnostics = {
+    appPermissions: { status: 'missing', scopes: [] },
+    redirect: { status: 'configured', url: null, settingsUrl: null },
+    publication: { status: 'published' },
+  } satisfies AuthorizationDiagnostics;
+  let releaseCheck!: (response: Response) => void;
+  const checkPromise = new Promise<Response>(resolve => { releaseCheck = resolve; });
+  const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+    if ((init?.method ?? 'GET') === 'POST' && String(url).endsWith('/check')) return checkPromise;
+    return Response.json({ ok: true, config, readiness: newerPoll, candidates: [], proposals: [] });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  await act(async () => {
+    mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+      bot: { ...bot, oncallSelfImprovement: config }, active: true, patchBot: vi.fn(), onSummary: vi.fn(),
+    }));
+  });
+  await vi.waitFor(() => expect(fetcher).toHaveBeenCalled());
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  await act(async () => {
+    releaseCheck(Response.json({ ok: true, readiness: olderCheck, diagnostics: staleDiagnostics }));
+    await checkPromise;
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+  const root = mounted!.root;
+  expect(improvementButton(root, 'oncallV2RunOnce').props.disabled).toBe(false);
+});
