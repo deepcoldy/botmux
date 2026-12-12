@@ -640,6 +640,7 @@ import {
 import {
   isQoderPermissionModeAllowed,
   normalizeQoderPermissionMode,
+  reconcilePersistedQoderPermissionMode,
   type QoderPermissionMode,
 } from '../services/qoder-permission-mode.js';
 import { tryWithBotTurnMutation, withBotTurnAdmission, withBotTurnMutation } from './bot-turn-mutation-gate.js';
@@ -16860,15 +16861,20 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         if (nextQoderPermissionMode !== undefined) entry.qoderPermissionMode = nextQoderPermissionMode;
         else delete entry.qoderPermissionMode;
       } else {
-        // Field omitted (e.g. a CLI switch to qoder in the same PUT): reconcile
-        // a retained on-disk value to canonical + ceiling so live memory matches
-        // disk immediately rather than only after a restart.
-        const preservedQoderMode = normalizeQoderPermissionMode(entry.qoderPermissionMode);
-        if (preservedQoderMode && isQoderPermissionModeAllowed(preservedQoderMode, entry.disableCliBypass === true)) {
-          entry.qoderPermissionMode = preservedQoderMode;
-          restoredQoderPermissionMode = preservedQoderMode;
+        // Field omitted (e.g. a CLI switch to qoder, or a model-only save after
+        // an out-of-process disk change): reconcile the retained value. A
+        // present-but-invalid value becomes `default` (fail closed); blank is
+        // unset. Mirror the exact result (including undefined) to memory below.
+        const reconcile = reconcilePersistedQoderPermissionMode(
+          entry.qoderPermissionMode,
+          entry.disableCliBypass === true,
+        );
+        if (reconcile.kind === 'mode') {
+          entry.qoderPermissionMode = reconcile.mode;
+          restoredQoderPermissionMode = reconcile.mode;
         } else {
           delete entry.qoderPermissionMode;
+          restoredQoderPermissionMode = undefined;
         }
       }
       // dsh-only profile: non-dsh always drops it; on dsh, presence controls
@@ -16950,8 +16956,10 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       bot.config.qoderPermissionMode = undefined;
     } else if (qoderPermissionModeFieldPresent) {
       bot.config.qoderPermissionMode = nextQoderPermissionMode;
-    } else if (restoredQoderPermissionMode !== undefined) {
-      // CLI switched to qoder (or a retained value was reconciled): mirror disk.
+    } else {
+      // Field absent: always mirror the reconcile result, including undefined,
+      // so a stale in-memory yolo (e.g. disk changed out-of-process to an
+      // illegal value that is now cleared/defaulted) cannot survive the save.
       bot.config.qoderPermissionMode = restoredQoderPermissionMode;
     }
     if (!supportsDshProfile) bot.config.dshProfile = undefined;

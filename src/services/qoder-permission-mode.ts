@@ -126,3 +126,30 @@ export function resolveQoderPermissionModeForLaunch(opts: {
     workflowNodeSession: opts.workflowNodeSession,
   });
 }
+
+export type QoderResidualReconcile =
+  | { kind: 'unset' }
+  | { kind: 'mode'; mode: QoderPermissionMode };
+
+/**
+ * Reconcile a possibly stale/hand-edited persisted `qoderPermissionMode` when a
+ * config write makes the bot qoder (or an unrelated write re-syncs it).
+ *
+ * - null/blank is genuinely unset → keep legacy resolution.
+ * - present but unrecognized (typo, prototype poison) must fail closed to
+ *   `default`; dropping it to unset would instead resolve to legacy `yolo`.
+ * - a valid mode blocked by the `disableCliBypass` ceiling (yolo) is removed;
+ *   with bypass on the legacy resolution is `default`, so that stays safe.
+ */
+export function reconcilePersistedQoderPermissionMode(
+  raw: unknown,
+  disableCliBypass?: boolean,
+): QoderResidualReconcile {
+  const blank = raw === null || raw === undefined
+    || (typeof raw === 'string' && raw.trim() === '');
+  if (blank) return { kind: 'unset' };
+  const normalized = normalizeQoderPermissionMode(raw);
+  if (!normalized) return { kind: 'mode', mode: 'default' };
+  if (!isQoderPermissionModeAllowed(normalized, disableCliBypass)) return { kind: 'unset' };
+  return { kind: 'mode', mode: normalized };
+}

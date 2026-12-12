@@ -14,6 +14,7 @@ import {
   QODER_PERMISSION_MODES,
   isQoderPermissionModeAllowed,
   normalizeQoderPermissionMode,
+  reconcilePersistedQoderPermissionMode,
   resolveEffectiveQoderPermissionMode,
   type QoderPermissionMode,
 } from './qoder-permission-mode.js';
@@ -1098,17 +1099,20 @@ async function applyConfigFieldInternal(
       if (nextCliId !== 'qodercli') {
         delete entry.qoderPermissionMode;
       } else {
-        // Switching TO qoder with the field omitted: a residual on-disk mode
-        // (legacy/hand-edited while the CLI was non-qoder) is preserved. Reconcile
-        // it to canonical + the disableCliBypass ceiling so the live in-memory
-        // config matches disk immediately instead of only after a restart.
-        const preservedQoderMode = normalizeQoderPermissionMode(entry.qoderPermissionMode);
-        if (preservedQoderMode
-          && isQoderPermissionModeAllowed(preservedQoderMode, entry.disableCliBypass === true)) {
-          entry.qoderPermissionMode = preservedQoderMode;
-          restoredQoderPermissionMode = preservedQoderMode;
+        // Switching TO qoder with the field omitted: reconcile a residual
+        // on-disk value (legacy/hand-edited while the CLI was non-qoder). A
+        // present-but-invalid value is rewritten to `default` (fail closed)
+        // rather than deleted to unset, which would resolve to legacy yolo.
+        const reconcile = reconcilePersistedQoderPermissionMode(
+          entry.qoderPermissionMode,
+          entry.disableCliBypass === true,
+        );
+        if (reconcile.kind === 'mode') {
+          entry.qoderPermissionMode = reconcile.mode;
+          restoredQoderPermissionMode = reconcile.mode;
         } else {
           delete entry.qoderPermissionMode;
+          restoredQoderPermissionMode = undefined;
         }
       }
     }

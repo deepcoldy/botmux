@@ -18,6 +18,7 @@ import {
   allowedQoderPermissionModes,
   isQoderPermissionModeAllowed,
   normalizeQoderPermissionMode,
+  reconcilePersistedQoderPermissionMode,
   resolveEffectiveQoderPermissionMode,
   type QoderPermissionMode,
 } from '../src/services/qoder-permission-mode.js';
@@ -233,6 +234,19 @@ describe('qoder-permission-mode shared leaf', () => {
       disableCliBypass: true,
       workflowNodeSession: true,
     })).toBe('default');
+  });
+
+  it('reconciles persisted residuals: blank unset, invalid fail-closed default, blocked yolo unset', () => {
+    expect(reconcilePersistedQoderPermissionMode(undefined)).toEqual({ kind: 'unset' });
+    expect(reconcilePersistedQoderPermissionMode(null)).toEqual({ kind: 'unset' });
+    expect(reconcilePersistedQoderPermissionMode('   ')).toEqual({ kind: 'unset' });
+    for (const poison of ['acceptEdit', 'constructor', '__proto__']) {
+      expect(reconcilePersistedQoderPermissionMode(poison)).toEqual({ kind: 'mode', mode: 'default' });
+    }
+    expect(reconcilePersistedQoderPermissionMode('dontAsk')).toEqual({ kind: 'mode', mode: 'dontAsk' });
+    // yolo under the bypass ceiling is removed (legacy under bypass resolves default).
+    expect(reconcilePersistedQoderPermissionMode('yolo', true)).toEqual({ kind: 'unset' });
+    expect(reconcilePersistedQoderPermissionMode('yolo', false)).toEqual({ kind: 'mode', mode: 'yolo' });
   });
 });
 
@@ -607,6 +621,27 @@ describe('bot-config-store (/botconfig) qoderPermissionMode invariants', () => {
     expect(getBot(appId).config.qoderPermissionMode).toBe('dontAsk');
   });
 
+  it('fails closed to default when switching to qoder with an illegal residual mode', async () => {
+    for (const illegal of ['acceptEdit', 'constructor', '__proto__']) {
+      const dir = makeTempDir(`botmux-qoder-illegal-store-${illegal}`);
+      const configPath = join(dir, 'bots.json');
+      const appId = `test_qoder_illegal_store_${String(illegal).replace(/[^a-z]/gi, '')}`;
+      setTempBotsConfig(configPath);
+      writeFileSync(configPath, JSON.stringify([
+        { larkAppId: appId, larkAppSecret: 'secret', cliId: 'claude-code', qoderPermissionMode: illegal },
+      ], null, 2));
+      for (const cfg of loadBotConfigs()) registerBot(cfg);
+
+      const cliSpec = findConfigField('cli')!;
+      const switched = await applyConfigField(appId, cliSpec, 'qodercli');
+      expect(switched.ok).toBe(true);
+      // Present-but-invalid must become `default` (never deleted to unset -> legacy yolo).
+      const raw = JSON.parse(readFileSync(configPath, 'utf8'))[0];
+      expect(raw.qoderPermissionMode).toBe('default');
+      expect(getBot(appId).config.qoderPermissionMode).toBe('default');
+    }
+  });
+
   it('omits qoderPermissionMode from /botconfig snapshot for non-qoder bots but shows it for qoder', () => {
     const dir = makeTempDir('botmux-qoder-snapshot-');
     const configPath = join(dir, 'bots.json');
@@ -769,6 +804,108 @@ describe('dashboard PUT /api/bot-agent tri-state and bot-defaults UI projection'
     expect(body).toMatchObject({ ok: true, cliId: 'qodercli', qoderPermissionMode: 'dontAsk' });
     expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].qoderPermissionMode).toBe('dontAsk');
     expect(getBot(appId).config.qoderPermissionMode).toBe('dontAsk');
+  });
+
+  it('fails closed to default on a Dashboard switch to qoder with an illegal residual mode', async () => {
+    const dir = makeTempDir('botmux-qoder-ipc-illegal-');
+    const configPath = join(dir, 'bots.json');
+    const appId = 'test_qoder_restore_ipc_illegal';
+    setTempBotsConfig(configPath);
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: appId,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      qoderPermissionMode: 'acceptEdit',
+    }], null, 2));
+    for (const cfg of loadBotConfigs()) registerBot(cfg);
+    setLarkAppId(appId);
+    activeIpcHandle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+    const agentUrl = `http://127.0.0.1:${activeIpcHandle.port}/api/bot-agent`;
+
+    const res = await fetch(agentUrl, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cliId: 'qodercli', model: '' }),
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toMatchObject({ ok: true, qoderPermissionMode: 'default' });
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].qoderPermissionMode).toBe('default');
+    expect(getBot(appId).config.qoderPermissionMode).toBe('default');
+  });
+
+  it('mirrors a reconciled empty/default value on a model-only PUT after an out-of-process disk change', async () => {
+    const dir = makeTempDir('botmux-qoder-ipc-stale-');
+    const configPath = join(dir, 'bots.json');
+    const appId = 'test_qoder_restore_ipc_stale';
+    setTempBotsConfig(configPath);
+    // Live registry starts on yolo (memory), then disk is changed out-of-process
+    // to an illegal value without reloading the registry.
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: appId,
+      larkAppSecret: 'secret',
+      cliId: 'qodercli',
+      qoderPermissionMode: 'yolo',
+    }], null, 2));
+    for (const cfg of loadBotConfigs()) registerBot(cfg);
+    expect(getBot(appId).config.qoderPermissionMode).toBe('yolo');
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: appId,
+      larkAppSecret: 'secret',
+      cliId: 'qodercli',
+      qoderPermissionMode: 'acceptEdit',
+    }], null, 2));
+
+    setLarkAppId(appId);
+    activeIpcHandle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+    const agentUrl = `http://127.0.0.1:${activeIpcHandle.port}/api/bot-agent`;
+    // Model-only save (cliId unchanged, qoderPermissionMode absent from body).
+    const res = await fetch(agentUrl, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cliId: 'qodercli', model: '' }),
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toMatchObject({ ok: true, qoderPermissionMode: 'default' });
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].qoderPermissionMode).toBe('default');
+    // Stale in-memory yolo must be overwritten, not retained for the next fork.
+    expect(getBot(appId).config.qoderPermissionMode).toBe('default');
+  });
+
+  it('clears a stale in-memory yolo when disk was cleared out-of-process and the field is absent', async () => {
+    const dir = makeTempDir('botmux-qoder-ipc-blank-stale-');
+    const configPath = join(dir, 'bots.json');
+    const appId = 'test_qoder_restore_ipc_blank';
+    setTempBotsConfig(configPath);
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: appId,
+      larkAppSecret: 'secret',
+      cliId: 'qodercli',
+      qoderPermissionMode: 'yolo',
+    }], null, 2));
+    for (const cfg of loadBotConfigs()) registerBot(cfg);
+    expect(getBot(appId).config.qoderPermissionMode).toBe('yolo');
+    // Out-of-process clear (null) without reloading the registry.
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: appId,
+      larkAppSecret: 'secret',
+      cliId: 'qodercli',
+      qoderPermissionMode: null,
+    }], null, 2));
+
+    setLarkAppId(appId);
+    activeIpcHandle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+    const agentUrl = `http://127.0.0.1:${activeIpcHandle.port}/api/bot-agent`;
+    const res = await fetch(agentUrl, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cliId: 'qodercli', model: '' }),
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toMatchObject({ ok: true, qoderPermissionMode: null });
+    expect(getBot(appId).config.qoderPermissionMode).toBeUndefined();
   });
 
   it('projects qoderPermissionMode and disableCliBypass into bot-payload and bot-defaults UI helpers', () => {
