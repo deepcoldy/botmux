@@ -29,7 +29,7 @@ import { traceRepoVersions, type TraceRepoVersion } from './oncall-trace-repo.js
 import { hashTraceSkill, type SkillHash } from './oncall-trace-skills.js';
 import { botHomeForSessionDataDir, botUsesIsolatedCodexHome } from './codex-isolated-config.js';
 import {
-  maxTraceTools, readTranscriptArtifacts, traceTranscriptEnd, traceTranscriptSnapshot, withTraceTranscript,
+  readTranscriptArtifacts, traceTranscriptEnd, traceTranscriptSnapshot, withTraceTranscript,
   type ArtifactCursor, type TranscriptArtifacts,
 } from './oncall-trace-transcript.js';
 import type { ProtectedResultStore } from './protected-result-store.js';
@@ -735,7 +735,7 @@ type ToolFile = { seq: number; callId?: string; toolName: string; file: string; 
 
 function publishTurnArtifacts(
   files: TraceFiles, turn: TraceTurn, at: string, captured: CapturedInput | undefined, artifacts?: TranscriptArtifacts,
-): { inputFile?: string; toolFiles?: ToolFile[]; toolFilesTruncated?: true } {
+): { inputFile?: string; toolFiles?: ToolFile[]; toolFilesIndex?: string; toolFilesOmitted?: number; toolFilesTruncated?: true } {
   const safeId = safeTraceTurnId(turn.turnId);
   const turnId = traceLabel(turn.turnId, 256);
   let inputFile: string | undefined;
@@ -754,6 +754,9 @@ function publishTurnArtifacts(
       return 'inputs/' + leaf;
     }));
   }
+  const inlineToolLimit = 100;
+  const maxToolSlots = 1024;
+  let toolFilesIndex: string | undefined;
   let toolFilesTruncated = artifacts?.truncated === true;
   const toolFiles: ToolFile[] = [];
   if (artifacts?.tools.length) {
@@ -764,7 +767,7 @@ function publishTurnArtifacts(
         const toolName = traceLabel(tool.toolName, 96);
         const fields = { input: tool.input, ...(tool.status === 'pending' ? {} : { output: tool.output }) };
         let matched = false;
-        while (next <= maxTraceTools) {
+        while (next <= maxToolSlots) {
           const seq = next++;
           const leaf = `${safeId}-${String(seq).padStart(3, '0')}.json`;
           const saved = traceAttempt('write tool artifact', () =>
@@ -783,12 +786,24 @@ function publishTurnArtifacts(
         }
         if (!matched) toolFilesTruncated = true;
       }
+      if (toolFiles.length > inlineToolLimit) {
+        const index = JSON.stringify({ schemaVersion: 1, turnId, toolFiles });
+        const leaf = `${safeId}-index-${sha256(Buffer.from(index)).slice(0, 32)}.json`;
+        const saved = persistTraceArtifact(dir.dir, dir.fd, leaf, () => index + '\n');
+        if (JSON.stringify(saved) !== index) throw new Error('invalid_trace_tools_index');
+        toolFilesIndex = 'tools/' + leaf;
+      }
       return true;
     }));
     if (!written) toolFilesTruncated = true;
   }
+  const inline = toolFiles.slice(0, inlineToolLimit);
+  const toolFilesOmitted = artifacts
+    ? artifacts.omittedTools + artifacts.tools.length - (toolFilesIndex ? toolFiles.length : inline.length)
+    : 0;
   return {
-    inputFile, toolFiles: toolFiles.length ? toolFiles : undefined,
+    inputFile, toolFiles: inline.length ? inline : undefined, toolFilesIndex,
+    toolFilesOmitted: toolFilesOmitted || undefined,
     toolFilesTruncated: toolFilesTruncated ? true : undefined,
   };
 }

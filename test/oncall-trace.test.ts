@@ -736,7 +736,7 @@ describe('Oncall session trace files', () => {
     writeFileSync(join(skill, 'SKILL.md'), 'scope');
     const path = prepare();
     captureOncallTraceInput(session, 'om_many', 'lots of tools', 1);
-    const list = Array.from({ length: 101 }, (_, i) =>
+    const list = Array.from({ length: 270 }, (_, i) =>
       claudeTool(`call-${i}-${'x'.repeat(90)}`, { command: 'x' }, 'z'.repeat(40)));
     appendTranscript([
       user('lots of tools'),
@@ -748,12 +748,18 @@ describe('Oncall session trace files', () => {
     await record('om_many');
     const event = readEvents(path)[0]!;
     expect(event).toMatchObject({
-      inputFile: 'inputs/om_many.json', toolFilesTruncated: true,
+      inputFile: 'inputs/om_many.json', toolFilesTruncated: true, toolFilesOmitted: 14,
       skillsHash: [{ name: 'scope', path: skill, dirSha256: expect.stringMatching(/^[a-f0-9]{64}$/) }],
       conversationDelta: { truncated: true },
     });
     expect(event.toolFiles).toHaveLength(100);
-    expect(readdirSync(join(path, 'tools'))).toHaveLength(100);
+    const indexed = artifact(path, event.toolFilesIndex as string);
+    expect(indexed.toolFiles).toHaveLength(256);
+    expect(indexed.toolFiles).toEqual(expect.arrayContaining([
+      expect.objectContaining({ callId: expect.stringContaining('call-169-'), file: 'tools/om_many-170.json' }),
+    ]));
+    expect(artifact(path, 'tools/om_many-256.json').output).toBe('z'.repeat(40));
+    expect(readdirSync(join(path, 'tools')).filter(name => !name.includes('-index-'))).toHaveLength(256);
     const lines = readFileSync(join(path, 'events.jsonl'), 'utf8').trimEnd().split('\n');
     expect(lines.length).toBeGreaterThan(1);
     for (const line of lines) expect(Buffer.byteLength(line + '\n')).toBeLessThanOrEqual(64 * 1024);
