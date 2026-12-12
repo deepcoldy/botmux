@@ -331,7 +331,9 @@ function stopBesideTheLane(this: WecomBridge, message: WecomInboundMessage): str
     }
     return cancelledMention;
   }
-  if (!this.allowed(message.userId)) {
+  // The lane refuses /stop for a talk user whose command list excludes it
+  // (the gate below); the fast path must not stop the task before that refusal.
+  if (!mayStop || !this.allowed(message.userId)) {
     return cancelledMention;
   }
   const task = Object.values(this.state.tasks).find(item => item.route === route && !item.delivered);
@@ -526,7 +528,12 @@ const INBOUND_COMMANDS: readonly InboundCommand[] = [
         && !this.stopCancelledAdmissions.has(messageKey(this, ctx.message));
     },
     async handle(ctx) {
-      await saveThenReply.call(this, ctx, '当前任务由其他成员发起，请由发起人停止任务。');
+      // The same /stop may also have cancelled this requester's parked hand-over;
+      // the generic stopCommand never runs on this branch, so say so here too.
+      const mentionStopped = this.stopCancelledMentions.has(messageKey(this, ctx.message));
+      await saveThenReply.call(this, ctx, mentionStopped
+        ? '当前任务由其他成员发起，请由发起人停止任务。已停止其他机器人转交过来的请求。'
+        : '当前任务由其他成员发起，请由发起人停止任务。');
       return true;
     },
   },
@@ -716,7 +723,9 @@ async function stopCommand(this: WecomBridge, ctx: InboundContext): Promise<void
         await this.options.core.interrupt(active.sessionId, active.triggerId);
       } catch { /* poll authoritative terminal state */ }
     }
-    reply = '已请求停止当前任务。';
+    reply = cancelledMention
+      ? '已请求停止当前任务，也停止了其他机器人转交过来的请求。'
+      : '已请求停止当前任务。';
   } else if (cancelledMention) {
     reply = '已停止其他机器人转交过来的请求。';
   } else {
