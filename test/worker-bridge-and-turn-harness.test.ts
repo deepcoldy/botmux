@@ -494,6 +494,43 @@ describe('worker fingerprint fallback and queue hold events', () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { scanMs: 0, perTick: 4, nextExpired: true },
+    { scanMs: 25, perTick: 2, nextExpired: true },
+    { scanMs: 1_100, perTick: 1, nextExpired: true },
+    { scanMs: 1_100, perTick: 1, nextExpired: false },
+  ])('defers fingerprint scans after $perTick rescues at $scanMs ms per scan (next expired: $nextExpired)', ({ scanMs, perTick, nextExpired }) => {
+    const queue = new BridgeTurnQueue();
+    const now = Date.now();
+    const ids = Array.from({ length: perTick }, (_, i) => `expired-${i}`);
+    for (const id of ids) queue.mark(id, makeFingerprint(id), now - 300_000, id);
+    queue.mark('next', makeFingerprint('next'), now - (nextExpired ? 300_000 : 60_000), 'next');
+    const { scope, send } = realExpiryHarness(queue, '', '', vi.fn());
+    let elapsed = 0;
+    scope.performance = { now: () => elapsed };
+    scope.shouldRunQuietRotation = () => true;
+    scope.maybeFollowQuietRotation = vi.fn();
+    const scans: string[] = [];
+    scope.maybeSwitchBridgeJsonl = (turn?: BridgePendingTurn) => {
+      const head = turn ?? queue.peek()[0];
+      if (head) scans.push(head.turnId);
+      elapsed += scanMs;
+      return false;
+    };
+    const ingest = loadWorkerFunction<() => void>('bridgeIngest', scope);
+
+    ingest();
+    expect(scans).toEqual(ids);
+    expect(scope.maybeFollowQuietRotation).not.toHaveBeenCalled();
+    expect(queue.peek().map(t => t.turnId)).toEqual(['next']);
+    expect(send.mock.calls.map(([event]) => event.turnId)).toEqual(ids);
+
+    ingest();
+    expect(scans).toEqual([...ids, 'next']);
+    expect(queue.peek().map(t => t.turnId)).toEqual(nextExpired ? [] : ['next']);
+    expect(send.mock.calls.map(([event]) => event.turnId)).toEqual(nextExpired ? [...ids, 'next'] : ids);
+  });
+
   it('settles an unmatched expiry head before rescuing the next FIFO mark', () => {
     vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
     const T = Date.now();
