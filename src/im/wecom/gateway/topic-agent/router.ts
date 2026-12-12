@@ -179,8 +179,19 @@ export function decideWecomTopicRoute(input: WecomTopicRouteInput): WecomTopicRo
   return { kind: 'router_eval', activeTickets };
 }
 
+/**
+ * 转义所有会破坏可信 `<botmux_topic_*>` 块结构的字符。标题/摘要来自帖子正文与
+ * 轮次文本（用户可控），只去换行和竖线不够：一个 `</botmux_topic_worker>` 就能
+ * 提前闭合可信块、把后文提升进 instruction。`<`/`>` 实体化后无法生成额外开闭
+ * 标签（模型仍可读），换行/竖线用于表格与单行展示。
+ */
 function escapeInline(text: string): string {
-  return text.replace(/[\r\n|]+/g, ' ').trim();
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/[\r\n|]+/g, ' ')
+    .trim();
 }
 
 export function clipTitle(text: string): string {

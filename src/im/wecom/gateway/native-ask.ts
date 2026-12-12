@@ -15,6 +15,12 @@ interface AskReceipt {
   recipient: string;
   requester: string;
   chatType: 'single' | 'group' | 'topic';
+  /**
+   * 频道提问所在的帖子坐标。一帖一会话：同一频道的不同帖子必须隔离，不能从
+   * post-B 结算 post-A 的提问。历史行可能缺省（升级前在途提问），此时回退到
+   * 仅按频道匹配。
+   */
+  topicPostId?: string;
   status: 'sending' | 'sent' | 'uncertain';
   eventIds: Record<string, true>;
   /**
@@ -510,6 +516,7 @@ export async function dispatchWecomAsks(ctx: {
         recipient: ctx.message.conversationId,
         requester: ctx.message.userId,
         chatType: ctx.message.chatType === 'single' ? 'single' : ctx.message.chatType === 'topic' ? 'topic' : 'group',
+        ...(ctx.message.topicPostId ? { topicPostId: ctx.message.topicPostId } : {}),
         status: 'sending',
         eventIds: {},
       };
@@ -782,6 +789,15 @@ export async function wecomAskText(ctx: {
     || !ctx.allowed(row.requester)
     || !ctx.allowed(ctx.message.userId)
     || ctx.message.chatType !== (row.recipient === row.requester ? 'single' : row.chatType)) {
+    return true;
+  }
+  // 一帖一会话隔离：频道提问的 receipt 记录帖子坐标，回答必须来自同一帖子。
+  // 仅比频道 ID 会让 post-B 结算 post-A 的权限提问。历史在途行无坐标时回退旧行为。
+  if (row.chatType === 'topic'
+    && row.topicPostId
+    && ctx.message.chatType === 'topic'
+    && ctx.message.topicPostId
+    && row.topicPostId !== ctx.message.topicPostId) {
     return true;
   }
   if (ctx.current?.(row.snapshot.origin) === false) {

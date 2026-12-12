@@ -26,7 +26,7 @@ import { renderWecomFinal } from '../presentation.js';
 import { wecomGroupAnswerHead } from '../mention-relay.js';
 import { clipWecomStreamTail, splitWecomText, WECOM_PROACTIVE_MESSAGE_MAX_BYTES } from '../text-chunks.js';
 import { confirmedAdmissionNotice } from './answer-delivery.js';
-import { admitCreatedTopicWorker, createTopicTicket, ticketOfMessage } from './topic-agent.js';
+import { admitCreatedTopicWorker, createTopicTicket, ticketOfMessage, topicWorkerScopeAllows } from './topic-agent.js';
 import type { NativeGatewaySendOutcome, NativeGatewaySendSnapshot } from '../../../../core/native-gateway-contract.js';
 import type { WecomBridge } from '../bridge.js';
 import type { ModelSends, Task } from './types.js';
@@ -351,7 +351,12 @@ async function deliverTopicPost(
   const ticketId = ticketOfMessage.call(bridge, task.message)?.ticketId;
   const config = bridge.policy().topicAgent;
   const topic = task.message.replyContext.topic;
-  if (!topic || !config?.enabled || !bridge.options.transport.sendTopicPost) {
+  // 出站建单同样受来源/目标频道范围约束：仅全局 enabled 不够，被 entryTopicIds
+  // 排除的来源频道不得借模型 --topic-post 建帖/启动 Worker（不能只靠 Worker 侧兜底）。
+  const targetTopicId = config?.workerTopicId ?? topic?.topicId;
+  const sourceAllowed = !!topic && !!config?.enabled && topicWorkerScopeAllows(config, topic.topicId);
+  const targetAllowed = !!targetTopicId && topicWorkerScopeAllows(config, targetTopicId);
+  if (!topic || !config?.enabled || !bridge.options.transport.sendTopicPost || !sourceAllowed || !targetAllowed) {
     await refuse(bridge, task, send, 'not_allowed');
     return;
   }

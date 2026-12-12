@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WecomBridge } from '../src/im/wecom/gateway/bridge.js';
 import { normalizeWecomTopicAgentConfig } from '../src/im/wecom/config/topic-agent-config.js';
-import { renderWecomAskText, renderWecomAskChunks, parseConstrainedTextAnswer, resolveAskFormAliases } from '../src/im/wecom/gateway/native-ask.js';
+import { renderWecomAskText, renderWecomAskChunks, parseConstrainedTextAnswer, resolveAskFormAliases, wecomAskText, type NativeAskState } from '../src/im/wecom/gateway/native-ask.js';
 import { routeTopicInbound, retryPendingTopicWorkers, admitCreatedTopicWorker } from '../src/im/wecom/gateway/bridge/topic-agent.js';
 import {
   __resetNativeGatewaySendsForTest,
@@ -1274,5 +1274,81 @@ describe('R13 P3 长 key 表单可提交表示', () => {
     expect(checked.ok).toBe(true);
     // 裸数字自由文本不被别名改写。
     expect(resolveAskFormAliases(snapshot, '{"q0":"1"}')).toBeNull();
+  });
+});
+
+describe('R14 安全边界：跨帖 /ask 隔离与来源范围', () => {
+  function askSnapshot(askId = 'cross'): NativeGatewayAskSnapshot {
+    return {
+      ask: { askId, nonce: 'n', questions: [{
+        prompt: '选', allowCustom: false, multiSelect: false,
+        options: [{ key: 'a', label: '甲' }, { key: 'b', label: '乙' }],
+      }] },
+      origin: { sessionId: 'sess-A', turnId: 'turn-A' },
+    } as unknown as NativeGatewayAskSnapshot;
+  }
+  function askState(snapshot: NativeGatewayAskSnapshot, postId: string): NativeAskState {
+    return { nativeAsks: { ask_cross: {
+      snapshot, conversationId: 'topic-1', recipient: 'topic-1', requester: 'alice',
+      chatType: 'topic', topicPostId: postId, status: 'sent', eventIds: {},
+    } } } as unknown as NativeAskState;
+  }
+
+  it('同频道 post-B 不能结算 post-A 的提问；post-A 可以', async () => {
+    const answerAsk = vi.fn(async () => ({ outcome: 'ok' }));
+    const core = { answerAsk } as any;
+    const snapshot = askSnapshot();
+    const state = askState(snapshot, 'post-A');
+    const reply = vi.fn(async () => {});
+    const messageFor = (postId: string) => ({
+      messageId: `m-${postId}`, userId: 'bob', conversationId: 'topic-1', chatType: 'topic',
+      text: '/ask cross A', topicPostId: postId, attachments: [],
+      replyContext: { requestId: '', topic: { topicId: 'topic-1', postId } },
+    } as unknown as WecomInboundMessage);
+
+    const handledB = await wecomAskText({ state, core, message: messageFor('post-B'), allowed: () => true, reply });
+    expect(handledB).toBe(true);
+    expect(answerAsk).not.toHaveBeenCalled();
+
+    await wecomAskText({ state, core, message: messageFor('post-A'), allowed: () => true, reply });
+    expect(answerAsk).toHaveBeenCalledTimes(1);
+    expect(answerAsk.mock.calls[0]![1]).toMatchObject({ action: 'choose', selections: [['a']] });
+  });
+
+  it('被 entryTopicIds 排除的来源频道不得借模型 --topic-post 建帖/启动 Worker', async () => {
+    const dir = makeDir();
+    const scoped = normalizeWecomTopicAgentConfig({ enabled: true, entryTopicIds: ['entry'], workerTopicId: 'worker' });
+    const agent = scoped.ok ? scoped.value! : agentConfig;
+    const sendTopicPost = vi.fn(async () => 'worker-post-1');
+    const trigger = vi.fn(async (req: any) => ({
+      ok: true, triggerId: req.source.requestId === 'm1' ? 't1' : 'tw',
+      target: { kind: 'turn', sessionId: req.target?.sessionId ?? 's1' },
+    }));
+    const b = new WecomBridge({
+      botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice'],
+      transport: { reply: vi.fn(async () => {}), send: vi.fn(async () => {}), sendCard: vi.fn(async () => {}), replyToTopic: vi.fn(async () => {}), sendTopicPost },
+      core: {
+        trigger,
+        result: vi.fn(async () => ({ ok: true, state: 'running' })),
+        interrupt: vi.fn(async () => {}),
+        sends: async (sid: string, tid: string) => pendingNativeGatewaySends(sid, tid),
+        settleSend: async (sid: string, p: any) => settleNativeGatewaySend(sid, p.triggerId, p.id, p.outcome),
+      },
+      policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true, topicAgent: agent }),
+    } as any);
+    try {
+      const msg = { ...topicMsg('excluded-post', 'm1', '做个任务'), conversationId: 'excluded' } as WecomInboundMessage;
+      (msg.replyContext as any).topic = { topicId: 'excluded', postId: 'excluded-post' };
+      (msg as any).topicPostId = 'excluded-post';
+      await b.receive(msg);
+      await b.tick();
+      const host = Object.values(b.state.tasks)[0]!;
+      enqueueNativeGatewaySend({ sessionId: host.sessionId, turnId: host.triggerId, kind: 'topic_post', text: '简报', title: '标题' });
+      await b.tick();
+      await new Promise(r => setTimeout(r, 20));
+      expect(sendTopicPost).not.toHaveBeenCalled();
+      const worker = Object.values(b.state.tasks).find((t: any) => t.message?.messageId?.startsWith('topic-worker:'));
+      expect(worker).toBeUndefined();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
