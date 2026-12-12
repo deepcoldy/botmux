@@ -521,12 +521,27 @@ describe('⌘K index coverage', () => {
   it('every Bot config section heading uses a translation key that is in the section index', () => {
     const titleKeys = new Set(BOT_DEFAULTS_SECTIONS.map(section => section.titleKey));
     const headings: string[] = [];
-    for (const file of ['bot-defaults-page.tsx', 'wecom-bot-defaults-card.tsx', 'blocked-users-editor.tsx', 'bot-profile-ui.tsx']) {
+    // 标题可能写在随区块拆分出的组件里（oncall-traces）；h3 上的 data-oc-section
+    // 等导航属性不影响“这是区块标题”的判定。
+    const headingFiles = ['bot-defaults-page.tsx', 'wecom-bot-defaults-card.tsx', 'blocked-users-editor.tsx', 'bot-profile-ui.tsx', 'oncall-traces.tsx'];
+    for (const file of headingFiles) {
       const source = readBotConfigSource(file);
-      // 区块标题是 `<h3 className="bd-section-title">` 或不带属性的 `<h3>`；弹窗里的 h3 带自己的 id / class，不算。
-      headings.push(...[...source.matchAll(/<h3(?: id="oncall-improve-title")?(?: className="bd-section-title")?>([\s\S]*?)<\/h3>/g)]
-        .filter(match => !(file === 'bot-profile-ui.tsx' && match[1] === '{props.title}'))
-        .map(match => match[1]!));
+      // 区块标题是带 bd-section-title class 的 <h3>，或不带 class/id 的裸 <h3>（含
+      // oncall-improve-title 特例）；弹窗/阅读器里带其它 id/class 或动态标题的 h3 不算。
+      headings.push(...[...source.matchAll(/<h3\b([^>]*)>([\s\S]*?)<\/h3>/g)]
+        .filter(match => {
+          const attrs = match[1] ?? '';
+          const body = match[2]!;
+          const isSectionTitle = /className="bd-section-title"/.test(attrs)
+            || /^\s*$/.test(attrs)
+            || /\bid="oncall-improve-title"/.test(attrs);
+          if (!isSectionTitle) return false;
+          if (file === 'bot-profile-ui.tsx' && body === '{props.title}') return false;
+          // Trace 阅读器的动态会话标题，不是设置区块标题。
+          if (file === 'oncall-traces.tsx' && body.trim() === '{title}') return false;
+          return true;
+        })
+        .map(match => match[2]!));
       for (const tag of openingTags(source, 'BotSettingSection')) {
         // 只读运行状态格（不进设置索引）里的标题豁免；判断的是真正包住它的那个 section。
         if (/\bdata-runtime-status\b/.test(enclosingSection(source, tag.start)?.body ?? '')) continue;
@@ -555,7 +570,18 @@ describe('⌘K index coverage', () => {
       }
       return key ?? `(literal) ${body.trim()}`;
     });
-    expect(keys.filter(key => !titleKeys.has(key)), 'section headings missing from BOT_DEFAULTS_SECTIONS').toEqual([]);
+    // OncallWorkbench 自动化 tab 内部子面板的标题（filters/test/greeting/command/exclusions）。
+    // 它们不是 BOT_DEFAULTS_SECTIONS 里的顶级设置区块（顶级的 follow/reply 仍用
+    // botDefaults.oncallV2*Section 键），由工作台导航/落点测试覆盖；这里只要求译文存在。
+    const WORKBENCH_PANE_HEADING_KEYS = new Set([
+      'oncallBoard.filters', 'oncallBoard.test', 'oncallBoard.greeting',
+      'oncallBoard.command', 'oncallBoard.exclusions',
+    ]);
+    expect(keys.filter(key => !titleKeys.has(key) && !WORKBENCH_PANE_HEADING_KEYS.has(key)), 'section headings missing from BOT_DEFAULTS_SECTIONS').toEqual([]);
+    for (const key of WORKBENCH_PANE_HEADING_KEYS) {
+      expect(zh(key), key).not.toBe(key);
+      expect(en(key), key).not.toBe(key);
+    }
     // 平台分支的标题：飞书那一支已在上面按登记表校验；企业微信那一支必须逐条登记、两种语言都有译文。
     expect(variants.sort(), 'provider heading variants').toEqual([...PROVIDER_HEADING_VARIANTS].sort());
     for (const [variant] of variants) {
