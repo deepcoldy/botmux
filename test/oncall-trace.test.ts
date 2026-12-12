@@ -859,6 +859,30 @@ describe('Oncall session trace files', () => {
     });
   });
 
+  it('marks changes incomplete when the checkout is restored after the status sample', async () => {
+    const work = session.workingDir!;
+    const git = (...args: string[]) => execFileSync('git',
+      ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.test', '-C', work, ...args], { encoding: 'utf8' });
+    git('init', '-q', '-b', 'main');
+    writeFileSync(join(work, 'notes.txt'), 'original\n');
+    git('add', '.');
+    git('commit', '-qm', 'initial');
+    writeFileSync(join(work, 'notes.txt'), 'changed\n');
+    let captureStatus = true;
+    const repo = await traceRepos.traceRepoVersion(work, async (_cwd, args) => {
+      try {
+        const result = git(...args);
+        if (args[0] === 'status' && captureStatus) {
+          captureStatus = false;
+          git('restore', 'notes.txt');
+        }
+        return result;
+      } catch { return undefined; }
+    });
+    expect(repo).toMatchObject({ dirty: true, incomplete: true, changes: { incomplete: true } });
+    expect(repo?.changes?.diff).toBeUndefined();
+  });
+
   it('honors a durable protection record committed at the startup publication fence', async () => {
     const skill = join(session.workingDir!, '.agents', 'skills', 'playbook');
     mkdirSync(skill, { recursive: true });
@@ -955,7 +979,15 @@ describe('Oncall session trace files', () => {
     const path = prepare();
     await record('om_versions_first');
     await record('om_versions_same');
+    const replay = join(dir, 'replay');
+    git(work, 'clone', '-q', '--no-recurse-submodules', work, replay);
+    writeFileSync(join(skill, 'SKILL.md'), '---\nname: playbook\n---\nStaged step.');
+    git(work, 'add', '.agents/skills/playbook/SKILL.md');
     writeFileSync(join(skill, 'SKILL.md'), '---\nname: playbook\n---\nStep two.');
+    writeFileSync(join(work, 'new.txt'), 'untracked fixture');
+    writeFileSync(join(work, 'private.txt'), 'api_key = sk-abcdefghijklmnopqrstuvwxyz0123456789');
+    writeFileSync(join(work, 'binary.dat'), Buffer.from([0, 255]));
+    writeFileSync(join(work, 'large.txt'), 'x'.repeat(128 * 1024));
     await record('om_versions_changed');
     const [first, same, changed] = readEvents(path);
 
@@ -978,7 +1010,24 @@ describe('Oncall session trace files', () => {
       { path: 'notes.md', omitted: 'possible_secret' },
     ]);
     expect(playbook.snapshot).toBe(`skills/${createHash('sha256').update(saved).digest('hex')}.json`);
-    expect(artifact(path, changed!.repoVersionsFile as string).repos).toMatchObject([{ dirty: true, changedFiles: 1 }]);
+    const changedRepos = artifact(path, changed!.repoVersionsFile as string).repos as Array<{ changesFile: string }>;
+    expect(changedRepos).toMatchObject([{ dirty: true, changedFiles: 5, incomplete: true }]);
+    const changes = artifact(path, changedRepos[0]!.changesFile);
+    expect(changes).toMatchObject({
+      head, incomplete: true,
+      diff: expect.stringContaining('+Step two.'),
+      untracked: [
+        { path: 'new.txt', content: 'untracked fixture' },
+        { path: 'private.txt', content: 'api_key = <redacted>' },
+      ],
+    });
+    expect(changes.diff).toContain('-Step one.');
+    expect(changes.diff).not.toContain('Staged step.');
+    writeFileSync(join(replay, 'changes.patch'), changes.diff as string);
+    git(replay, 'apply', 'changes.patch');
+    expect(readFileSync(join(replay, '.agents/skills/playbook/SKILL.md'), 'utf8'))
+      .toBe(readFileSync(join(skill, 'SKILL.md'), 'utf8'));
+    expect(JSON.stringify(changes)).not.toContain('sk-abcdefghijklmnopqrstuvwxyz0123456789');
     expect(readdirSync(join(path, 'skills'))).toHaveLength(2);
   });
 

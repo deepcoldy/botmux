@@ -273,7 +273,7 @@ function withTraceFiles<T>(root: string, path: string, operation: (files: TraceF
   } finally { closeSync(fd); }
 }
 
-function withArtifactDir<T>(parent: TraceFiles, name: 'inputs' | 'tools' | 'skills' | 'versions', operation: (files: TraceFiles) => T): T {
+function withArtifactDir<T>(parent: TraceFiles, name: 'inputs' | 'tools' | 'skills' | 'versions' | 'changes', operation: (files: TraceFiles) => T): T {
   const child = join(parent.dir, name);
   const path = join(parent.path, name);
   let created = false;
@@ -845,6 +845,22 @@ function skillSnapshotFile(files: Map<string, Buffer>): string | undefined {
  */
 type TraceVersionsRef = { versionsFile: string; repos?: Array<Pick<TraceRepoVersion, 'root' | 'head' | 'branch' | 'dirty' | 'incomplete'>> };
 
+function publishRepoChanges(files: TraceFiles, repos: TraceRepoVersion[]) {
+  return repos.map(({ changes, ...repo }) => {
+    if (!changes) return repo;
+    const changesFile = traceAttempt('write repository changes', () => {
+      const encoded = JSON.stringify({ schemaVersion: 1, head: repo.head, ...changes }) + '\n';
+      const leaf = sha256(Buffer.from(encoded)) + '.json';
+      return withArtifactDir(files, 'changes', dir => {
+        const saved = persistTraceArtifact(dir.dir, dir.fd, leaf, () => encoded);
+        if (JSON.stringify(saved) + '\n' !== encoded) throw new Error('invalid_trace_repo_changes');
+        return 'changes/' + leaf;
+      });
+    });
+    return { ...repo, changesFile, incomplete: repo.incomplete || !changesFile || undefined };
+  });
+}
+
 function publishVersions(
   files: TraceFiles, repos: TraceRepoVersion[], snapshot: ReturnType<typeof snapshotSkills> | undefined,
 ): TraceVersionsRef {
@@ -864,14 +880,15 @@ function publishVersions(
     });
     return saved ? { ...hash, snapshot: saved } : { ...hash, snapshotSkipped: true };
   });
-  const manifest = JSON.stringify({ schemaVersion: 1, repos, skills, userSkills: snapshot?.userHashes ?? [] }) + '\n';
+  const publishedRepos = publishRepoChanges(files, repos);
+  const manifest = JSON.stringify({ schemaVersion: 1, repos: publishedRepos, skills, userSkills: snapshot?.userHashes ?? [] }) + '\n';
   const leaf = `${sha256(Buffer.from(manifest)).slice(0, 32)}.json`;
   const versionsFile = withArtifactDir(files, 'versions', dir => {
     persistTraceArtifact(dir.dir, dir.fd, leaf, () => manifest);
     return 'versions/' + leaf;
   });
   return { versionsFile, ...(repos.length ? {
-    repos: repos.slice(0, 8).map(({ root, head, branch, dirty, incomplete }) => ({ root, head, branch, dirty, incomplete })) } : {}) };
+    repos: publishedRepos.slice(0, 8).map(({ root, head, branch, dirty, incomplete }) => ({ root, head, branch, dirty, incomplete })) } : {}) };
 }
 
 function turnWithSkills(
@@ -1133,8 +1150,9 @@ export async function recordOncallTraceTurn({
       const persist = () => {
         if (!isOncallTraceEligible(bot, session) || protectedNow()) return;
         withTraceFiles(sessionTraceRoot(bot, session), path, files => {
+          const publishedRepos = publishRepoChanges(files, repos);
           withArtifactDir(files, 'versions', dir => {
-            persistTraceArtifact(dir.dir, dir.fd, leaf, () => JSON.stringify({ schemaVersion: 1, repos }) + '\n');
+            persistTraceArtifact(dir.dir, dir.fd, leaf, () => JSON.stringify({ schemaVersion: 1, repos: publishedRepos }) + '\n');
           });
         });
       };
