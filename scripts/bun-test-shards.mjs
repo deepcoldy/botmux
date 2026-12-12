@@ -229,6 +229,23 @@ export const BUN_ISOLATED_FILES = new Set([
   // to a single sibling. Keep the file's process boundary like the other
   // global-singleton suites; the Vitest leg already forks a worker per file.
   'test/schedule-precondition-config.test.ts',
+  // The "exposes a configured local service on loopback ..." case starts the
+  // real local-service bridge with attestProcessPeer:true, so the request path
+  // runs the production whole-host /proc socket-owner scan with the default
+  // PEER_SCAN_BUDGET_MS=5000 (the bridge has no procRoot/tuning seam). In the
+  // 50-file shared Bun process (many open FDs + event-loop contention) the
+  // scan crossed the budget and fail-closed with 403
+  // botmux_protected_loopback_forbidden after 5819 ms; isolated one-file
+  // retries passed. CI run 49009546649 shard 2/3 (job 150757314667,
+  // master 815e24d0bd) failed the single case and the runner marked all 50
+  // batch files BATCH-ONLY FAILURE. Keep its real-host process attestation in
+  // its own process like the other whole-host/process-bound suites; do NOT
+  // raise PEER_SCAN_BUDGET_MS to hide the contention (that weakens the
+  // event-loop protection). The linux namespace companion
+  // protected-provider-loopback-linux.test.ts is describe.skipIf-gated behind
+  // BOTMUX_PROTECTED_LOOPBACK_INTEGRATION=1 and collects no real scan in the
+  // regular bun shard, so it intentionally stays out of this list.
+  'test/protected-provider-loopback.test.ts',
 ]);
 
 const GLOBAL_ROOTS = new Set([
