@@ -243,23 +243,30 @@ function truncateAskUtf8(text: string, maxBytes: number): string {
   return out + ellipsis;
 }
 
-/**
- * 第 oi 项（0-based）的紧凑位置别名。优先 `#N`，但必须不与任何真实 option key
- * 冲突（例如真实 key 恰好是 `#1`）；冲突时改用带命名空间的 `#bmxN` 并继续校验，
- * 保证渲染器生成的别名在该题选项内唯一且可被 mapAskOptionToken 还原。
- */
-export function optionIndexAlias(oi: number, options: ReadonlyArray<{ key: string }>): string {
-  const n = oi + 1;
-  const numeric = `#${n}`;
-  if (!options.some(o => o.key === numeric)) return numeric;
-  for (let suffix = 0; ; suffix += 1) {
-    const token = `#bmx${n}${suffix === 0 ? '' : `_${suffix}`}`;
-    if (!options.some(o => o.key === token)) return token;
-  }
-}
-
 type AskOptionLike = { key: string; label?: string };
 type AskQuestionLike = { options?: ReadonlyArray<AskOptionLike> };
+
+/** 一个别名 token 是否与某选项的真实 key/label（含 trim 后 label）冲突。 */
+function aliasCollides(token: string, options: ReadonlyArray<AskOptionLike>): boolean {
+  return options.some(o => o.key === token
+    || (o.label ?? '') === token
+    || (o.label ?? '').trim() === token.trim());
+}
+
+/**
+ * 第 oi 项（0-based）的紧凑位置别名。优先 `#N`，但必须不与任何真实 option 的
+ * key/label 冲突（例如真实 key 或 label 恰好是 `#1`）；冲突时改用带命名空间的
+ * `#bmxN` 并继续校验，保证渲染器生成的别名在该题选项内唯一且可被 mapAskOptionToken 还原。
+ */
+export function optionIndexAlias(oi: number, options: ReadonlyArray<AskOptionLike>): string {
+  const n = oi + 1;
+  const numeric = `#${n}`;
+  if (!aliasCollides(numeric, options)) return numeric;
+  for (let suffix = 0; ; suffix += 1) {
+    const token = `#bmx${n}${suffix === 0 ? '' : `_${suffix}`}`;
+    if (!aliasCollides(token, options)) return token;
+  }
+}
 
 /**
  * 把一个文本 token 映射回真实 option key。顺序很关键：

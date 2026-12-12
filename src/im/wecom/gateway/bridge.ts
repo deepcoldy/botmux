@@ -325,6 +325,10 @@ export class WecomBridge {
    * 调用方负责随后 save()。
    */
   settleLocalTerminal(task: Task, result: string, terminalState: 'failed' | 'interrupted'): void {
+    // 幂等：同一条真实 /stop 会先后经过 off-lane stopBesideTheLane 与 lane
+    // stopCommand 两个入口。首次收口即确定终态时刻/序号；重复调用不得刷新
+    // completedAt/terminalSeq，否则较早的停止会被伪装成最晚终态、压过其后的成功。
+    if (task.terminalSeq != null && task.turnTerminalState) return;
     task.result = result;
     task.turnTerminalState = terminalState;
     task.completedAt = Date.now();

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WecomBridge } from '../src/im/wecom/gateway/bridge.js';
 import { normalizeWecomTopicAgentConfig } from '../src/im/wecom/config/topic-agent-config.js';
-import { renderWecomAskText, renderWecomAskChunks, parseConstrainedTextAnswer, resolveAskFormAliases, wecomAskText, type NativeAskState } from '../src/im/wecom/gateway/native-ask.js';
+import { renderWecomAskText, renderWecomAskChunks, parseConstrainedTextAnswer, resolveAskFormAliases, wecomAskText, optionIndexAlias, type NativeAskState } from '../src/im/wecom/gateway/native-ask.js';
 import { routeTopicInbound, retryPendingTopicWorkers, admitCreatedTopicWorker } from '../src/im/wecom/gateway/bridge/topic-agent.js';
 import {
   __resetNativeGatewaySendsForTest,
@@ -1458,5 +1458,100 @@ describe('R15 别名与真实 key 冲突', () => {
     expect(b.state.topicTickets!['topic-1'][0]!.status).toBe('waiting');
     void reply;
     rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe('R16 停止幂等与别名 label 避让', () => {
+  function aggBridge(postEmoji: any) {
+    const dir = makeDir();
+    const b = new WecomBridge({
+      botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice'],
+      transport: { reply: vi.fn(async () => {}), send: vi.fn(async () => {}), sendCard: vi.fn(async () => {}), postEmoji },
+      core: { trigger: vi.fn(), result: vi.fn(), interrupt: vi.fn(async () => {}) },
+      policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true, topicAgent: agentConfig }),
+    } as any);
+    b.state.topicTickets = { 'topic-1': [{
+      ticketId: 'T-1', topicId: 'topic-1', postId: 'p1', title: 't', status: 'open',
+      createdAt: 1, updatedAt: 1, lastRoutedAt: 1,
+    }] };
+    return { b, dir };
+  }
+
+  it('同一停止重复收口不刷新 seq/时间，较晚 Bob 成功仍胜出', async () => {
+    const postEmoji = vi.fn(async () => {});
+    const { b, dir } = aggBridge(postEmoji);
+    try {
+      const aliceMsg = topicMsg('p1', 'm-alice', 'Alice 任务', 'alice', 'r-a');
+      const alice = {
+        message: aliceMsg, route: 'R', streamId: 'alice', createdAt: 100,
+        request: { target: {} }, delivered: true,
+      } as any;
+      b.state.tasks.alice = alice;
+      // 第一次（off-lane）停止收口。
+      b.settleLocalTerminal(alice, '任务已停止。', 'interrupted');
+      const seqA = alice.terminalSeq;
+      const atA = alice.completedAt;
+      // Bob 随后成功（更晚终态，更高 seq）。
+      const bobMsg = topicMsg('p1', 'm-bob', 'Bob 成功', 'bob', 'r-b');
+      b.state.tasks.bob = {
+        message: bobMsg, route: 'R', streamId: 'bob', createdAt: 101,
+        result: 'Bob 成功答复', turnTerminalState: 'completed',
+        completedAt: atA + 50,
+      } as any;
+      b.stampTerminalSeq(b.state.tasks.bob);
+      // 同一 /stop 的 lane 入口重复收口 Alice：必须幂等，不得刷新。
+      b.settleLocalTerminal(alice, '任务已停止。', 'interrupted');
+      expect(alice.terminalSeq).toBe(seqA);
+      expect(alice.completedAt).toBe(atA);
+      await b.auxiliaryCards(b.state.tasks.bob);
+      const t = b.state.topicTickets!['topic-1'][0]!;
+      expect(t.status).toBe('done');
+      expect(t.summary).toBe('Bob 成功答复');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('自动别名避让真实 option label #1（不只 key）——表单模板路径', async () => {
+    const longKey = `k${'m'.repeat(3004)}`;
+    const options = [
+      { key: longKey, label: '第一项长 key' },
+      { key: 'second', label: '#1' },
+    ];
+    // 直接验证别名生成避让 label。
+    expect(optionIndexAlias(0, options)).toBe('#bmx1');
+    // 混合表单：q0 自由输入使整 ask 走 JSON 表单，q1 为长 key 选择。
+    const snap = {
+      ask: { askId: 'LCOLLIDE', nonce: 'n', questions: [
+        { prompt: '名字', input: { type: 'text' }, options: [] },
+        { prompt: '选择', allowCustom: false, multiSelect: false, options },
+      ] },
+      origin: { sessionId: 's', turnId: 't' },
+    } as unknown as NativeGatewayAskSnapshot;
+    const chunks = renderWecomAskChunks(snap);
+    for (const c of chunks) expect(Buffer.byteLength(c, 'utf8')).toBeLessThanOrEqual(2900);
+    const instruction = chunks[chunks.length - 1]!;
+    expect(instruction).toContain('"q1":"#bmx1"');
+    expect(instruction).not.toContain('"q1":"#1"');
+    // 提交模板经网关别名解析 + core 表单校验通过，且不会被第二项 label '#1' 抢走。
+    const { checkAskFormValues } = await import('../src/core/ask-form.js');
+    const template = JSON.parse(instruction.match(/(\{"q0"[\s\S]*?\})/)![1]!);
+    const resolved = resolveAskFormAliases(snap, JSON.stringify(template));
+    expect(resolved).toBeTruthy();
+    const checked = checkAskFormValues(snap.ask.questions as any, JSON.parse(resolved!));
+    expect(checked.ok).toBe(true);
+    expect(checked.answers[1]).toEqual([longKey]);
+  });
+
+  it('第 27+ 项别名同样避让与 label 冲突的 #N', () => {
+    const options = Array.from({ length: 27 }, (_, i) => ({ key: `k${i}`, label: `L${i}` }));
+    options[26] = { key: `long${'x'.repeat(3000)}`, label: '长第27项' };
+    options[10] = { key: 'other11', label: '#27' }; // 第 11 项 label 占用 #27
+    expect(optionIndexAlias(26, options)).toBe('#bmx27');
+    const snap = {
+      ask: { askId: 'NCOLLIDE', nonce: 'n', questions: [{ prompt: '选', allowCustom: false, multiSelect: false, options }] },
+      origin: { sessionId: 's', turnId: 't' },
+    } as unknown as NativeGatewayAskSnapshot;
+    expect(parseConstrainedTextAnswer(snap, '#bmx27')).toEqual([[options[26]!.key]]);
+    // 裸 #27 仍精确命中第二项 label（用户真要选它）。
+    expect(parseConstrainedTextAnswer(snap, '#27')).toEqual([['other11']]);
   });
 });
