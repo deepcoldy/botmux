@@ -140,7 +140,7 @@ Lots of open sessions eat memory. Want sessions nobody has used for a while to c
 | Option | Meaning | Default |
 |---|---|---|
 | Auto-clean idle sessions on a schedule (`enabled`) | Master switch | Off |
-| Idle threshold (`olderThanHours`) | How old the last message must be: 24 hours / 72 hours / 7 days | 7 days (168) |
+| Idle threshold (`olderThanHours`) | How old the last message must be: 24 hours / 72 hours / 7 days / 14 days / 30 days | 7 days (168) |
 | Check interval (`intervalMinutes`) | Minutes between checks, minimum 5 | 60 |
 | Archive Codex threads on close / cleanup (`archiveCodex`) | Archive the matching Codex thread when a session closes (manual close or idle cleanup), restore it on reopen | Off |
 
