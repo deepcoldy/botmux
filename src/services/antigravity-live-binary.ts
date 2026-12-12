@@ -72,9 +72,30 @@ export type LiveBinaryScan =
   | { matched: true }
   | { matched: false; retryable: boolean };
 
-function isStablePermissionError(error: unknown): boolean {
+export function isStablePermissionError(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException | null)?.code;
   return code === 'EACCES' || code === 'EPERM';
+}
+
+/**
+ * Resource/IO errnos that can be transient under a heavily oversubscribed host
+ * (the #4915 load class) and are worth a bounded re-scan. A missing binary
+ * (ENOENT), a permission refusal or a malformed path are stable negatives and
+ * must not be retried for the whole budget.
+ */
+const TRANSIENT_FS_CODES = new Set([
+  'EAGAIN',
+  'EWOULDBLOCK',
+  'EINTR',
+  'EMFILE',
+  'ENFILE',
+  'ENOMEM',
+  'EIO',
+]);
+
+export function isTransientFsError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return typeof code === 'string' && TRANSIENT_FS_CODES.has(code);
 }
 
 export function scanAntigravityLiveBinary(
@@ -93,8 +114,11 @@ export function scanAntigravityLiveBinary(
     const stats = statSync(binPath, { bigint: true });
     if (!stats.isFile()) return { matched: false, retryable: false };
     binary = { dev: stats.dev, ino: stats.ino, name: basename(realpathSync(binPath)) };
-  } catch {
-    return { matched: false, retryable: false };
+  } catch (error) {
+    // A transient resource/IO failure (EMFILE/ENOMEM/EIO under load) deserves
+    // the same bounded re-scan as a procfs hiccup; a missing/permission binary
+    // is a stable negative.
+    return { matched: false, retryable: isTransientFsError(error) };
   }
   const queue = [pid];
   const seen = new Set<number>();

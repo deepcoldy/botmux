@@ -2,7 +2,14 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { antigravityLiveBinaryIsOnDisk, antigravityLiveBinaryIsOnDiskReady, sameFileIdentity, scanAntigravityLiveBinary } from '../src/services/antigravity-live-binary.js';
+import {
+  antigravityLiveBinaryIsOnDisk,
+  antigravityLiveBinaryIsOnDiskReady,
+  isStablePermissionError,
+  isTransientFsError,
+  sameFileIdentity,
+  scanAntigravityLiveBinary,
+} from '../src/services/antigravity-live-binary.js';
 
 // A fake procfs: /proc/<pid>/exe is a symlink to the executable (stat follows
 // it to that inode, as the kernel's magic link does), task/<tid>/children
@@ -211,5 +218,43 @@ describe('antigravityLiveBinaryIsOnDiskReady bounded retry (#4915)', () => {
       sleep: async () => { c.advance(); },
     });
     expect(result).toBe(false);
+  });
+
+  // P2-1: a stable permission refusal is definitive and must not be retried.
+  // Root bypasses mode bits, so this integration case only runs non-root (CI).
+  it.skipIf(process.getuid?.() === 0)('does not retry a stable EACCES on a tree process', async () => {
+    processAt(10, bin, [11]);
+    processAt(11, bin);
+    chmodSync(join(proc, '11'), 0o000);
+    let slept = 0;
+    try {
+      const result = await antigravityLiveBinaryIsOnDiskReady(10, bin, {
+        procRoot: proc, timeoutMs: 1000, intervalMs: 10,
+        sleep: async () => { slept += 1; },
+      });
+      expect(result).toBe(false);
+      expect(slept).toBe(0);
+    } finally {
+      chmodSync(join(proc, '11'), 0o755);
+    }
+  });
+});
+
+describe('procfs error classification (#4915 defense branches)', () => {
+  it('classifies EACCES/EPERM as stable negatives', () => {
+    expect(isStablePermissionError(Object.assign(new Error('x'), { code: 'EACCES' }))).toBe(true);
+    expect(isStablePermissionError(Object.assign(new Error('x'), { code: 'EPERM' }))).toBe(true);
+    expect(isStablePermissionError(Object.assign(new Error('x'), { code: 'ENOENT' }))).toBe(false);
+    expect(isStablePermissionError(null)).toBe(false);
+  });
+
+  it('classifies resource/IO errnos as transient but ENOENT/EACCES as stable', () => {
+    for (const code of ['EAGAIN', 'EWOULDBLOCK', 'EINTR', 'EMFILE', 'ENFILE', 'ENOMEM', 'EIO']) {
+      expect(isTransientFsError(Object.assign(new Error('x'), { code }))).toBe(true);
+    }
+    for (const code of ['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR', 'ELOOP']) {
+      expect(isTransientFsError(Object.assign(new Error('x'), { code }))).toBe(false);
+    }
+    expect(isTransientFsError(undefined)).toBe(false);
   });
 });
