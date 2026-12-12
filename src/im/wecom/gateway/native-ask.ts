@@ -318,12 +318,19 @@ function askQuestionLines(q: NativeGatewayAskSnapshot['ask']['questions'][number
   if (q.options?.length) {
     q.options.forEach((o, oi) => {
       const letter = oi < 26 ? String.fromCharCode(65 + oi) : null;
-      // 第 27 项起/超长 key 的可逆紧凑别名（避让真实 key）；解析精确 key 优先。
+      // 紧凑位置别名（#N / 避让命名空间），用于第 27+ 项或字母选择器冲突时。
       const alias = optionIndexAlias(oi, q.options ?? []);
-      let selector = letter ?? o.key;
-      // 先按「key + 标签」实测字节；放不下标签时，超长 key 退化为紧凑别名。
+      // 前 26 项默认用 A-Z，但该字母若与任一真实 key/label 冲突（如第一项 key
+      // 就是 'B'），按界面回复 B 会被精确匹配到别的选项——改用无冲突别名。
+      let selector: string;
+      if (letter) {
+        selector = aliasCollides(letter, q.options ?? []) ? alias : letter;
+      } else {
+        selector = o.key;
+      }
+      // 先按「selector + 标签」实测字节；放不下标签时（超长 key）退化为紧凑别名。
       const labelBudget = ASK_LINE_MAX_BYTES - askUtf8Bytes(`   ${selector}. `) - 2;
-      if (labelBudget < 16) selector = letter ?? alias;
+      if (labelBudget < 16) selector = alias;
       const label = truncateAskUtf8(o.label ?? o.key, Math.max(8, ASK_LINE_MAX_BYTES - askUtf8Bytes(`   ${selector}. `) - 2));
       lines.push(`   ${selector}. ${label}`);
     });

@@ -1555,3 +1555,45 @@ describe('R16 停止幂等与别名 label 避让', () => {
     expect(parseConstrainedTextAnswer(snap, '#27')).toEqual([['other11']]);
   });
 });
+
+describe('R17 A-Z 选择器避让真实 key/label', () => {
+  it("key='B' 时第二项不再显示冲突的 B，改用 #2；界面选择与真实 key 各归其位", () => {
+    const options = [
+      { key: 'B', label: '第一项' },
+      { key: 'second', label: '第二项' },
+    ];
+    const snap = {
+      ask: { askId: 'LETTER', nonce: 'n', questions: [{
+        prompt: '选择', allowCustom: false, multiSelect: false, options,
+      }] },
+      origin: { sessionId: 's', turnId: 't' },
+    } as unknown as NativeGatewayAskSnapshot;
+    const text = renderWecomAskChunks(snap).join('\n');
+    expect(text).toContain('A. 第一项');
+    // 第二项的位置字母 B 与第一项真实 key B 冲突 → 改用无冲突别名 #2。
+    expect(text).toContain('#2. 第二项');
+    expect(text).not.toContain('B. 第二项');
+    // 按界面别名 #2 → 第二项 second。
+    expect(parseConstrainedTextAnswer(snap, '#2')).toEqual([['second']]);
+    // 裸 B 精确命中第一项真实 key（不被位置 B 抢走）。
+    expect(parseConstrainedTextAnswer(snap, 'B')).toEqual([['B']]);
+  });
+
+  it("真实 key/label 为 A 时第一项避让到 #1", () => {
+    const options = [
+      { key: 'A', label: 'x' },
+      { key: 'k2', label: 'y' },
+    ];
+    const snap = {
+      ask: { askId: 'AKEY', nonce: 'n', questions: [{
+        prompt: '选择', allowCustom: false, multiSelect: false, options,
+      }] },
+      origin: { sessionId: 's', turnId: 't' },
+    } as unknown as NativeGatewayAskSnapshot;
+    const text = renderWecomAskChunks(snap).join('\n');
+    expect(text).toContain('#1. x');
+    expect(text).toContain('B. y');
+    expect(parseConstrainedTextAnswer(snap, '#1')).toEqual([['A']]);
+    expect(parseConstrainedTextAnswer(snap, 'A')).toEqual([['A']]);
+  });
+});
