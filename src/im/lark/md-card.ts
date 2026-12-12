@@ -91,6 +91,8 @@ const MAX_PROMOTED_CARD_HEADINGS = 6;
  * here: the only real limit is the 30KB card request body, which can only be
  * measured once the whole card exists (see `fitChartsToCardBudget`). */
 const MAX_CARD_CHARTS = 5;
+// https://open.feishu.cn/document/feishu-cards/card-json-v2-components/content-components/table
+const MAX_CARD_TABLES = 5;
 
 interface CardLayoutBudget {
   promotedHeadings: number;
@@ -1594,7 +1596,28 @@ export function buildCardBodyElements(
     else if (seg.type === 'img') elements.push(singleImageLayout(seg.key, imageMode, seg.alt));
     else elements.push(...buildMarkdownElements(seg.content, layoutBudget));
   }
+  limitCardTables(elements);
   return elements;
+}
+
+// Feishu rejects the entire card on the sixth table. Plain text also keeps
+// chart data literal when a chart falls back to a table during byte fitting.
+function limitCardTables(elements: any[]): void {
+  let count = 0;
+  for (const [index, element] of elements.entries()) {
+    if (element.tag !== 'table') continue;
+    count++;
+    if (count <= MAX_CARD_TABLES) continue;
+    const columns: { name: string; display_name: string }[] = element.columns;
+    const lines = [columns.map(column => column.display_name).join(' | ')];
+    for (const row of element.rows) {
+      lines.push(columns.map(column => row[column.name]).join(' | '));
+    }
+    const fallback = { tag: 'div', text: { tag: 'plain_text', content: lines.join('\n') } };
+    const group = chartGroups.get(element);
+    if (group) chartGroups.set(fallback, group);
+    elements[index] = fallback;
+  }
 }
 
 function buildMarkdownElements(
@@ -1815,6 +1838,7 @@ export function fitChartsToCardBudget(
     group.stage = (group.stage + 1) as ChartGroup['stage'];
     const replacement = tagChartGroup(degradedVegaLiteElements(group.degraded, STAGE_ROWS[group.stage]), group);
     elements.splice(largest.start, largest.end - largest.start + 1, ...replacement);
+    limitCardTables(elements);
     bytes = measure();
     if (bytes <= limit) return { bytes, fits: true };
   }
