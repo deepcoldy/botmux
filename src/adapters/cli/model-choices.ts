@@ -71,6 +71,8 @@ export const CLI_MODEL_CHOICES: Readonly<Record<CliId, readonly string[] | undef
     'kimi-k2.7-code',
   ],
   'grok': [
+    'grok-4.7',
+    'grok-4.7-build-fast',
     'grok-4.6',
     'grok-4.5',
   ],
