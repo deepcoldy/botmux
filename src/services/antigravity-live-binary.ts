@@ -98,10 +98,26 @@ export function isTransientFsError(error: unknown): boolean {
   return typeof code === 'string' && TRANSIENT_FS_CODES.has(code);
 }
 
+/**
+ * Injectable filesystem hooks for the OUTER binary identity resolution only
+ * (the `stat`/`realpath` of `binPath`). The procfs tree walk keeps using the
+ * real fs calls. Tests use this to synthesize a transient errno (e.g. EMFILE)
+ * that no path manipulation can produce deterministically.
+ */
+export interface LiveBinaryFsHooks {
+  statBinary?: (path: string, options: { bigint: true }) => {
+    isFile(): boolean;
+    dev: bigint;
+    ino: bigint;
+  };
+  realpathBinary?: (path: string) => string;
+}
+
 export function scanAntigravityLiveBinary(
   pid: number | undefined,
   binPath: string,
   procRoot = '/proc',
+  fsHooks: LiveBinaryFsHooks = {},
 ): LiveBinaryScan {
   if (!pid || !Number.isSafeInteger(pid) || pid <= 0 || !binPath) {
     return { matched: false, retryable: false };
@@ -109,11 +125,13 @@ export function scanAntigravityLiveBinary(
   if (process.platform !== 'linux' && procRoot === '/proc') {
     return { matched: false, retryable: false };
   }
+  const statBinary = fsHooks.statBinary ?? ((path: string, options: { bigint: true }) => statSync(path, options));
+  const realpathBinary = fsHooks.realpathBinary ?? ((path: string) => realpathSync(path));
   let binary: { dev: bigint; ino: bigint; name: string };
   try {
-    const stats = statSync(binPath, { bigint: true });
+    const stats = statBinary(binPath, { bigint: true });
     if (!stats.isFile()) return { matched: false, retryable: false };
-    binary = { dev: stats.dev, ino: stats.ino, name: basename(realpathSync(binPath)) };
+    binary = { dev: stats.dev, ino: stats.ino, name: basename(realpathBinary(binPath)) };
   } catch (error) {
     // A transient resource/IO failure (EMFILE/ENOMEM/EIO under load) deserves
     // the same bounded re-scan as a procfs hiccup; a missing/permission binary
@@ -207,6 +225,8 @@ export interface LiveBinaryReadyOptions {
   now?: () => number;
   /** Injectable wait (deterministic tests). Defaults to a real setTimeout. */
   sleep?: (ms: number) => Promise<void> | void;
+  /** Injectable outer binary fs hooks (deterministic error-class tests). */
+  fsHooks?: LiveBinaryFsHooks;
 }
 
 /**
@@ -232,7 +252,7 @@ export async function antigravityLiveBinaryIsOnDiskReady(
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
   const start = now();
   for (;;) {
-    const scan = scanAntigravityLiveBinary(pid, binPath, procRoot);
+    const scan = scanAntigravityLiveBinary(pid, binPath, procRoot, options.fsHooks ?? {});
     if (scan.matched) return true;
     if (!scan.retryable) return false;
     if (now() - start >= timeoutMs) return false;

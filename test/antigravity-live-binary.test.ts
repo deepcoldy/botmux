@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -237,6 +237,31 @@ describe('antigravityLiveBinaryIsOnDiskReady bounded retry (#4915)', () => {
     } finally {
       chmodSync(join(proc, '11'), 0o755);
     }
+  });
+
+  // The outer binary stat can itself hit a transient resource error under load.
+  // The classifier table alone does not prove the catch wires it to retryable;
+  // inject a one-shot EMFILE failure and assert Ready re-scans to a positive.
+  it('retries a transient outer binary stat (EMFILE) until the identity is readable', async () => {
+    processAt(10, bin);
+    const realStat = statSync;
+    let calls = 0;
+    const statBinary = (p: string, options: { bigint: true }) => {
+      calls += 1;
+      if (calls === 1) {
+        const error = new Error('too many open files') as NodeJS.ErrnoException;
+        error.code = 'EMFILE';
+        throw error;
+      }
+      return realStat(p, options);
+    };
+    const c = clock();
+    await expect(antigravityLiveBinaryIsOnDiskReady(10, bin, {
+      procRoot: proc, timeoutMs: 1000, intervalMs: 10, now: c.now,
+      sleep: async () => { c.advance(); },
+      fsHooks: { statBinary },
+    })).resolves.toBe(true);
+    expect(calls).toBeGreaterThanOrEqual(2);
   });
 });
 
