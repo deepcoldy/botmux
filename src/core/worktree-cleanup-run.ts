@@ -18,15 +18,26 @@ import {
   worktreeSafetyStatus,
   type WorktreeSafetyStatus,
 } from '../services/git-worktree.js';
-import { deleteWorktreeCleanupJob, getWorktreeCleanupJob, putWorktreeCleanupJob } from '../services/worktree-cleanup-store.js';
+import { deleteWorktreeCleanupJob, getWorktreeCleanupJob, putWorktreeCleanupJob, worktreeCleanupStorePath } from '../services/worktree-cleanup-store.js';
 import * as sessionStore from '../services/session-store.js';
+import { attachedHostDiagnosticPaths } from '../services/worktree-notice-privacy.js';
+
+type WorktreeCleanupError =
+  | { status: 'unreadable'; error: string; errorPaths?: readonly string[] }
+  | { status: 'failed'; dir: string; error: string; errorPaths?: readonly string[] };
 
 export type WorktreeCleanupRun =
-  | { status: 'unreadable'; error: string }
+  | WorktreeCleanupError
   | { status: 'not_found' }
   | { status: 'identity_changed' | 'changed' | 'removed'; dir: string }
-  | { status: 'busy'; dir: string; activeCount: number }
-  | { status: 'failed'; dir: string; error: string };
+  | { status: 'busy'; dir: string; activeCount: number };
+
+export function scrubWorktreeCleanupError(
+  run: WorktreeCleanupError,
+  scrub: (text: string, ...literalPaths: Array<string | undefined>) => string,
+): string {
+  return scrub(run.error, 'dir' in run ? run.dir : undefined, ...run.errorPaths ?? []);
+}
 
 const message = (err: unknown) => err instanceof Error ? err.message : String(err);
 
@@ -37,7 +48,7 @@ type CheckedWorktreeRemoval =
   | { status: 'unpushed'; dir: string }
   | { status: 'unpushed_unknown'; dir: string }
   | { status: 'dirty_and_unpushed'; dir: string }
-  | { status: 'failed'; dir: string; error: string };
+  | Extract<WorktreeCleanupError, { status: 'failed' }>;
 
 /** The single destructive core shared by fingerprint-confirmed receipt jobs and
  *  host-requested clean-only cleanup. Every check that guards deletion is
@@ -71,7 +82,7 @@ async function removeCheckedWorktree(
       return { status: 'removed', dir };
     });
   } catch (err) {
-    return { status: 'failed', dir, error: message(err) };
+    return { status: 'failed', dir, error: message(err), errorPaths: attachedHostDiagnosticPaths(err) };
   }
 }
 
@@ -81,7 +92,8 @@ export async function runWorktreeCleanupJob(larkAppId: string, id: string): Prom
   try {
     job = getWorktreeCleanupJob(config.session.dataDir, id);
   } catch (err) {
-    return { status: 'unreadable', error: message(err) };
+    const path = worktreeCleanupStorePath(config.session.dataDir);
+    return { status: 'unreadable', error: message(err), errorPaths: [path, `${path}.lock`, ...attachedHostDiagnosticPaths(err)] };
   }
   if (!job || job.larkAppId !== larkAppId) return { status: 'not_found' };
   const outcome = await removeCheckedWorktree(job.worktreeDir, {
@@ -89,6 +101,10 @@ export async function runWorktreeCleanupJob(larkAppId: string, id: string): Prom
     expectedFingerprint: job.safetyFingerprint,
     afterRemoved: () => { deleteWorktreeCleanupJob(config.session.dataDir, job.id); },
   });
+  if (outcome.status === 'failed') {
+    const path = worktreeCleanupStorePath(config.session.dataDir);
+    return { ...outcome, errorPaths: [job.worktreeMain, path, `${path}.lock`, ...outcome.errorPaths ?? []] };
+  }
   return outcome.status === 'dirty' || outcome.status === 'unpushed' || outcome.status === 'unpushed_unknown' || outcome.status === 'dirty_and_unpushed'
     ? { status: 'changed', dir: outcome.dir }
     : outcome;

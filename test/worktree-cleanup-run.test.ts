@@ -42,6 +42,7 @@ vi.mock('../src/services/session-store.js', () => ({
   findActiveSessionsByWorkingDirStrict: (dir: string) => Array.from({ length: h.active.get(dir) ?? 0 }, () => ({})),
 }));
 vi.mock('../src/services/worktree-cleanup-store.js', () => ({
+  worktreeCleanupStorePath: (data: string) => `${data}/worktree-cleanup-jobs.json`,
   putWorktreeCleanupJob: vi.fn((_data: string, input: Omit<WorktreeCleanupJob, 'id' | 'createdAt' | 'updatedAt'>) => {
     const job = { ...input, id: `job-${input.worktreeDir.split('/').pop()}`, createdAt: 1, updatedAt: 1 };
     h.jobs.set(job.id, job);
@@ -109,14 +110,14 @@ describe('runWorktreeCleanupJob', () => {
   });
   it('keeps the job when removal fails', async () => {
     const id = await offered(); h.remove.mockRejectedValueOnce(new Error('busy device'));
-    expect(await runWorktreeCleanupJob(APP, id)).toEqual({ status: 'failed', dir: '/wt/a', error: 'busy device' });
+    expect(await runWorktreeCleanupJob(APP, id)).toMatchObject({ status: 'failed', dir: '/wt/a', error: 'busy device' });
     expect(h.jobs.has(id)).toBe(true);
   });
   it('does not run another bot\'s job, a missing job, or an unreadable store', async () => {
     const id = await offered();
     expect(await runWorktreeCleanupJob('cli_other', id)).toEqual({ status: 'not_found' });
     expect(await runWorktreeCleanupJob(APP, 'missing')).toEqual({ status: 'not_found' });
-    expect(await runWorktreeCleanupJob(APP, 'corrupt')).toEqual({ status: 'unreadable', error: 'invalid worktree cleanup job store' });
+    expect(await runWorktreeCleanupJob(APP, 'corrupt')).toMatchObject({ status: 'unreadable', error: 'invalid worktree cleanup job store' });
     expect(h.remove).not.toHaveBeenCalled();
   });
 });
