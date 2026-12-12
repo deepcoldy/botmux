@@ -293,6 +293,11 @@ export function isTicketActiveStatus(status: SuperAgentTicketStatus): boolean {
   return status === 'open' || status === 'running' || status === 'waiting';
 }
 
+/** 非人工终结（closed）的工单均可在原线程无缝续接（done 态追问自动重开为 running）。 */
+export function isTicketReusableStatus(status: SuperAgentTicketStatus): boolean {
+  return status !== 'closed';
+}
+
 export function isTicketBoundToWorker(
   ticket: Pick<SuperAgentTicket, 'workerChatId' | 'workerThreadRoot' | 'workerSessionId'>,
 ): boolean {

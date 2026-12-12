@@ -15170,6 +15170,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     oncallGroup: (() => { try { return getBot(cachedLarkAppId).config.oncallGroup ?? null; } catch { return null; } })(),
     steward: (() => { try { return getBot(cachedLarkAppId).config.steward ?? null; } catch { return null; } })(),
     taskRouting: (() => { try { return getBot(cachedLarkAppId).config.taskRouting ?? null; } catch { return null; } })(),
+    superAgent: (() => { try { return getBot(cachedLarkAppId).config.superAgent ?? null; } catch { return null; } })(),
     resolvedAllowedUsers: (() => { try { return [...getBot(cachedLarkAppId).resolvedAllowedUsers]; } catch { return []; } })(),
     oncallSelfImprovement: (() => { try { return getBot(cachedLarkAppId).config.oncallSelfImprovement ?? null; } catch { return null; } })(),
     ownerGroupFollow: (() => { try { return getBot(cachedLarkAppId).config.ownerGroupFollow ?? null; } catch { return null; } })(),

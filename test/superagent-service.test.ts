@@ -2572,4 +2572,151 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
       h.service.close();
     }
   });
+
+  it('done 结论卡必挂锚点且支持引用直通 / #T-N / route --ticket 原线程续接，仅人工 closed 拒绝复用', async () => {
+    const h = setupHarness({
+      enabled: true,
+      includeDm: true,
+      globalScope: 'all_chats',
+      defaultWorkerChatId: 'oc_worker_pool',
+    });
+    try {
+      const ownerCaller = {
+        sessionId: 'sess_router_main',
+        larkAppId: 'cli_router',
+        chatId: 'oc_dm_owner',
+        chatType: 'p2p' as const,
+        ownerOpenId: 'ou_owner',
+        callerOpenId: 'ou_owner',
+      };
+
+      const created = await h.service.handleCli(
+        {
+          action: 'route',
+          isNew: true,
+          originChatId: 'oc_biz_group',
+          title: '排查画布CLI超时',
+          brief: '定位画布批量查资产超时根因并给出方案',
+        },
+        ownerCaller,
+      );
+      const threadRoot = String(created.threadRoot);
+
+      const workerCaller = {
+        sessionId: 'sess_w_1',
+        larkAppId: 'cli_router',
+        chatId: 'oc_worker_pool',
+        chatType: 'group' as const,
+        rootMessageId: threadRoot,
+        ownerOpenId: 'ou_owner',
+      };
+      const doneRelay1 = await h.service.handleCli(
+        {
+          action: 'relay',
+          ticketId: 'T-1',
+          status: 'completed',
+          message: '根因已定位，建议采用方案 A。',
+        },
+        workerCaller,
+      );
+      expect((doneRelay1.ticket as { status: string }).status).toBe('done');
+      expect(doneRelay1.anchorSubscribed).toBe(true);
+      const completedCardMsgId = String(doneRelay1.globalMessageId);
+
+      const ctxBlock = h.service.renderContextBlock({
+        chatId: 'oc_dm_owner',
+        chatType: 'p2p',
+        scope: 'chat',
+        senderOpenId: 'ou_owner',
+        isOwner: true,
+      });
+      expect(ctxBlock).toContain('近期已完成子工单');
+      expect(ctxBlock).toContain('| T-1 | done | 排查画布CLI超时 |');
+
+      const quoteFollow = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_biz_group',
+        chatType: 'group',
+        messageId: 'om_user_pick_plan_a',
+        parentId: completedCardMsgId,
+        rootId: completedCardMsgId,
+        text: '方案 A 先修，修完测一下没问题发布',
+        senderOpenId: 'ou_owner',
+        senderIsOwner: true,
+        isSlashCommand: false,
+      });
+      expect(quoteFollow.handled).toBe(true);
+      if (quoteFollow.handled) {
+        expect(quoteFollow.outcome).toBe('passthrough_delivered');
+        if (quoteFollow.outcome === 'passthrough_delivered') {
+          expect(quoteFollow.ticketIds).toEqual(['T-1']);
+        }
+      }
+      expect(h.localWorkerTurns).toHaveLength(2);
+      expect(h.localWorkerTurns[1]?.threadRootId).toBe(threadRoot);
+      const afterQuote = await h.service.handleCli({ action: 'show', ticketId: 'T-1' }, ownerCaller) as { ticket: { status: string } };
+      expect(afterQuote.ticket.status).toBe('running');
+
+      await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: '方案 A 已修完上线。' },
+        workerCaller,
+      );
+      const tagFollow = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_biz_group',
+        chatType: 'group',
+        messageId: 'om_user_tag_after_done',
+        text: '#T-1 再补个回归单测',
+        senderOpenId: 'ou_owner',
+        senderIsOwner: true,
+        isSlashCommand: false,
+      });
+      expect(tagFollow.handled && tagFollow.outcome === 'passthrough_delivered').toBe(true);
+      expect(h.localWorkerTurns).toHaveLength(3);
+      expect(h.localWorkerTurns[2]?.threadRootId).toBe(threadRoot);
+
+      const doneRelay3 = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: '单测已补齐。' },
+        workerCaller,
+      );
+      const doneCard3 = String(doneRelay3.globalMessageId);
+      const routedAfterDone = await h.service.handleCli(
+        {
+          action: 'route',
+          ticketId: 'T-1',
+          originChatId: 'oc_biz_group',
+          message: '顺便把变更写进 release notes',
+        },
+        ownerCaller,
+      );
+      expect((routedAfterDone.ticket as { status: string }).status).toBe('running');
+      expect(h.localWorkerTurns).toHaveLength(4);
+      expect(h.localWorkerTurns[3]?.threadRootId).toBe(threadRoot);
+
+      await h.service.handleCli({ action: 'close', ticketId: 'T-1' }, ownerCaller);
+      const quoteAfterClose = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_biz_group',
+        chatType: 'group',
+        messageId: 'om_user_quote_after_close',
+        parentId: doneCard3,
+        rootId: doneCard3,
+        text: '已经关闭后再引用',
+        senderOpenId: 'ou_owner',
+        senderIsOwner: true,
+        isSlashCommand: false,
+      });
+      expect(quoteAfterClose.handled && quoteAfterClose.outcome === 'passthrough_delivered').toBe(false);
+      expect(h.localWorkerTurns).toHaveLength(4);
+
+      await expect(
+        h.service.handleCli(
+          { action: 'route', ticketId: 'T-1', message: '已关闭不可路由' },
+          ownerCaller,
+        ),
+      ).rejects.toMatchObject({ status: 409, code: 'ticket_not_active' });
+    } finally {
+      h.service.close();
+    }
+  });
 });

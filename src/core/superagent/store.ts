@@ -16,6 +16,7 @@ import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from '../../services/s
 import {
   SUPERAGENT_LIMITS,
   isTicketActiveStatus,
+  isTicketReusableStatus,
   truncateField,
   type SuperAgentEventStatus,
   type SuperAgentExternalTurn,
@@ -867,6 +868,19 @@ export class SuperAgentStore {
     return rows.map(rowToTicket);
   }
 
+  listRecentDoneTickets(routerAppId: string, limit = 5): SuperAgentTicket[] {
+    const safeLimit = Math.max(1, Math.min(50, limit));
+    const rows = this.db
+      .prepare(`
+        SELECT * FROM sa_tickets
+        WHERE router_app_id = ? AND status = 'done'
+        ORDER BY last_routed_at DESC, seq DESC
+        LIMIT ?
+      `)
+      .all(routerAppId, safeLimit) as TicketRow[];
+    return rows.map(rowToTicket);
+  }
+
   /** Worker 侧反查：根据 (workerAppId, workerChatId, workerThreadRoot) 找到所属活跃 Ticket。 */
   findTicketByWorkerThread(
     workerAppId: string,
@@ -981,13 +995,13 @@ export class SuperAgentStore {
     return Number(res.changes) > 0;
   }
 
-  /** 按 (kind, chatId, refId) 查询订阅了该锚点/线程的 Ticket 列表（默认仅返回活跃 Ticket）。 */
+  /** 按 (kind, chatId, refId) 查询订阅了该锚点/线程的 Ticket 列表（默认仅返回活跃 Ticket；可按需包含 done 或 closed）。 */
   findTicketsBySubscription(
     routerAppId: string,
     kind: SuperAgentSubscriptionKind,
     chatId: string,
     refId: string,
-    opts?: { includeClosed?: boolean },
+    opts?: { includeClosed?: boolean; includeDone?: boolean },
   ): SuperAgentTicket[] {
     const rows = this.db
       .prepare(`
@@ -999,7 +1013,10 @@ export class SuperAgentStore {
       `)
       .all(routerAppId, kind, chatId, refId) as TicketRow[];
     const tickets = rows.map(rowToTicket);
-    return opts?.includeClosed ? tickets : tickets.filter(t => isTicketActiveStatus(t.status));
+    if (opts?.includeClosed) return tickets;
+    return opts?.includeDone
+      ? tickets.filter(t => isTicketReusableStatus(t.status))
+      : tickets.filter(t => isTicketActiveStatus(t.status));
   }
 
   listSubscriptionsForTicket(

@@ -17,6 +17,7 @@ import {
   isSuperAgentSubscriptionKind,
   isTicketActiveStatus,
   isTicketBoundToWorker,
+  isTicketReusableStatus,
   isUnifiedRouterMode,
   isValidAppId,
   isValidChatId,
@@ -599,7 +600,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         getRoutingEvent: (appId, msgId) => db.getRoutingEvent(appId, msgId),
         getTicket: (appId, ticketId) => db.getTicket(appId, ticketId),
         findTicketsBySubscription: (appId, kind, chatId, refId) =>
-          db.findTicketsBySubscription(appId, kind, chatId, refId),
+          db.findTicketsBySubscription(appId, kind, chatId, refId, { includeDone: true }),
         listActiveTickets: (appId, limit) => db.listTickets(appId, { activeOnly: true, limit }),
       },
     });
@@ -742,9 +743,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
 
     for (const candidate of decision.tickets) {
       if (previouslyDelivered.has(candidate.ticketId)) continue;
-      // 投递前按最新持久态复核（防人工中途关单/退订）
+      // 投递前按最新持久态复核（防人工中途关单/退订；允许 done 态自动重开续接，仅拦截 closed）
       const fresh = db.getTicket(deps.larkAppId, candidate.ticketId);
-      if (!fresh || !isTicketActiveStatus(fresh.status) || !isTicketBoundToWorker(fresh)) {
+      if (!fresh || !isTicketReusableStatus(fresh.status) || !isTicketBoundToWorker(fresh)) {
         errors.push(`${candidate.ticketId}: 工单已关闭或未绑定 Worker Thread`);
         continue;
       }
@@ -776,10 +777,11 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         handoff.ticketIds.add(fresh.ticketId);
         if (!leaseOwned(deps.larkAppId, claim.event)) return superseded();
         allDeliveredIds.add(fresh.ticketId);
-        // 条件写回：若投递 await 期间工单被人工关闭/完成，不得用旧快照把终态复活成 running。
+        // 条件写回：允许 done 态自动重开为 running，但若投递 await 期间工单被人工关闭（closed），绝不复活。
         const routed = db.markRoutedIfActive(deps.larkAppId, fresh.ticketId, {
           ...(res.sessionId ? { workerSessionId: res.sessionId } : {}),
           sourceMessageId: message.messageId,
+          allowDoneReopen: true,
           now: now(),
         });
         // 将用户自己的这条全局消息也登记为 anchor_msg，方便后续直接引用链式直通；
@@ -933,8 +935,10 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     if (input.scope === 'thread' && input.rootMessageId) {
       try {
         const db = cfg?.enabled === true ? getStore() : store;
-        const workerTicket = db?.findTicketByWorkerThread(deps.larkAppId, input.chatId, input.rootMessageId);
-        if (workerTicket) {
+        const workerTicket = db?.findTicketByWorkerThread(deps.larkAppId, input.chatId, input.rootMessageId, {
+          includeClosed: true,
+        });
+        if (workerTicket && isTicketReusableStatus(workerTicket.status)) {
           return renderSuperAgentWorkerContextBlock(workerTicket);
         }
       } catch {
@@ -959,9 +963,11 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       const limit = cfg!.maxInlineTickets ?? SUPERAGENT_LIMITS.defaultInlineTickets;
       const db = getStore();
       const activeTickets = db.listTickets(deps.larkAppId, { activeOnly: true, limit });
+      const recentDoneTickets = db.listRecentDoneTickets(deps.larkAppId, 5);
       const homeChatId = resolveUnifiedHomeChatId(cfg!, db.getRouterState(deps.larkAppId), input.chatId, input.chatType);
       return renderSuperAgentRouterContextBlock({
         activeTickets,
+        recentDoneTickets,
         config: cfg!,
         currentChatId: input.chatId,
         homeChatId,
@@ -1374,8 +1380,8 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
 
     const ticket = db.getTicket(deps.larkAppId, ticketId);
     if (!ticket) throw new SuperAgentError(404, 'ticket_not_found', `未找到工单 ${ticketId}`);
-    if (!isTicketActiveStatus(ticket.status)) {
-      throw new SuperAgentError(409, 'ticket_not_active', `工单 ${ticketId} 当前状态为 ${ticket.status}，无法路由`);
+    if (!isTicketReusableStatus(ticket.status)) {
+      throw new SuperAgentError(409, 'ticket_not_active', `工单 ${ticketId} 已关闭（${ticket.status}），无法继续路由，请使用 --new 新建工单`);
     }
     if (!isTicketBoundToWorker(ticket)) {
       throw new SuperAgentError(409, 'ticket_unbound', `工单 ${ticketId} 未绑定 Worker Thread`);
@@ -1404,6 +1410,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       ...(res.sessionId ? { workerSessionId: res.sessionId } : {}),
       ...(req.originChatId ? { originChatId: effectiveOriginChatId } : {}),
       ...(routeSourceMessageId ? { sourceMessageId: routeSourceMessageId } : {}),
+      allowDoneReopen: true,
       now: now(),
     });
     if (!updated) {
@@ -1453,7 +1460,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     const db = getStore();
     // 这些完成步骤均可重复执行：receipt 已提交但任一半步崩溃时，重试必须补齐，
     // 不能因 deduplicated 提前返回而让 external 请求永久 pending。
-    if (isTicketActiveStatus(ticket.status)) {
+    if (isTicketReusableStatus(ticket.status)) {
       db.subscribe(deps.larkAppId, ticket.ticketId, 'anchor_msg', ticket.originChatId, globalMessageId, nowMs);
     }
     if (workerTurnId) {
@@ -1501,7 +1508,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         ticket,
         globalChatId: ticket.originChatId,
         globalMessageId: priorReceipt.globalMessageId,
-        anchorSubscribed: isTicketActiveStatus(ticket.status),
+        anchorSubscribed: isTicketReusableStatus(ticket.status),
         deduplicated: true,
       };
     }
@@ -1560,7 +1567,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         ticket: updated,
         globalChatId: updated.originChatId,
         globalMessageId: recordedReceipt.receipt.globalMessageId,
-        anchorSubscribed: isTicketActiveStatus(updated.status),
+        anchorSubscribed: isTicketReusableStatus(updated.status),
         deduplicated: true,
       };
     }
@@ -1597,7 +1604,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       globalChatId: updated.originChatId,
       globalMessageId,
       ...(mirrorMessageId ? { mirrorMessageId } : {}),
-      anchorSubscribed: isTicketActiveStatus(updated.status),
+      anchorSubscribed: isTicketReusableStatus(updated.status),
     };
   }
 

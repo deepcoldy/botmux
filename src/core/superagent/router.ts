@@ -14,8 +14,8 @@ import {
   SUPERAGENT_LIMITS,
   isExternalAllChatsGroup,
   isGlobalRouterSurface,
-  isTicketActiveStatus,
   isTicketBoundToWorker,
+  isTicketReusableStatus,
   parseExplicitTicketTag,
   type SuperAgentConfig,
   type SuperAgentRoutingEvent,
@@ -133,12 +133,12 @@ export function decideSuperAgentInboundRoute(input: {
     dmOpen: message.dmOpen === true,
   });
 
-  // F1: 显式工单标签 `#T-12 ...`（仅在全局入口面生效，避免干扰普通子群讨论）
+  // F1: 显式工单标签 `#T-12 ...`（仅在全局入口面生效；支持 done 自动重开，仅拒收人工 closed）
   if (onGlobalSurface) {
     const tagged = parseExplicitTicketTag(message.text);
     if (tagged) {
       const ticket = lookup.getTicket(message.routerAppId, tagged.ticketId);
-      if (ticket && isTicketActiveStatus(ticket.status) && isTicketBoundToWorker(ticket)) {
+      if (ticket && isTicketReusableStatus(ticket.status) && isTicketBoundToWorker(ticket)) {
         return {
           kind: 'passthrough',
           reason: 'explicit_tag',
@@ -150,7 +150,7 @@ export function decideSuperAgentInboundRoute(input: {
     }
   }
 
-  // F2: 引用回复全局回执锚点（`parentId` 优先，其次 `rootId`）→ 0 模型成本直通对应子 Thread
+  // F2: 引用回复全局回执/结论锚点（`parentId` 优先，其次 `rootId`）→ 0 模型成本直通对应子 Thread（含 done 自动重开）
   if (onGlobalSurface) {
     const anchorCandidates = [message.parentId, message.rootId].filter(
       (id): id is string => typeof id === 'string' && id.length > 0,
@@ -161,7 +161,7 @@ export function decideSuperAgentInboundRoute(input: {
       seen.add(refId);
       const matched = lookup
         .findTicketsBySubscription(message.routerAppId, 'anchor_msg', message.chatId, refId)
-        .filter(t => isTicketBoundToWorker(t) && !isSameWorkerThread(t, message.routerAppId, message.chatId, message.rootId, message.routingScope));
+        .filter(t => isTicketReusableStatus(t.status) && isTicketBoundToWorker(t) && !isSameWorkerThread(t, message.routerAppId, message.chatId, message.rootId, message.routingScope));
       if (matched.length > 0) {
         return {
           kind: 'passthrough',
@@ -182,7 +182,7 @@ export function decideSuperAgentInboundRoute(input: {
   if (message.rootId && (!subscriptionNeedsSurface || onGlobalSurface)) {
     const subscribed = lookup
       .findTicketsBySubscription(message.routerAppId, 'thread', message.chatId, message.rootId)
-      .filter(t => isTicketBoundToWorker(t) && !isSameWorkerThread(t, message.routerAppId, message.chatId, message.rootId, message.routingScope));
+      .filter(t => isTicketReusableStatus(t.status) && isTicketBoundToWorker(t) && !isSameWorkerThread(t, message.routerAppId, message.chatId, message.rootId, message.routingScope));
     if (subscribed.length > 0) {
       return {
         kind: 'passthrough',
@@ -233,11 +233,12 @@ function escapeInline(text: string): string {
  */
 export function renderSuperAgentRouterContextBlock(input: {
   activeTickets: readonly SuperAgentTicket[];
+  recentDoneTickets?: readonly SuperAgentTicket[];
   config: SuperAgentConfig;
   currentChatId: string;
   homeChatId?: string;
 }): string {
-  const { activeTickets, config, currentChatId, homeChatId } = input;
+  const { activeTickets, recentDoneTickets = [], config, currentChatId, homeChatId } = input;
   const unified = config.routerSessionMode !== 'per_chat';
   const lines: string[] = [
     '<botmux_superagent_router>',
@@ -251,7 +252,7 @@ export function renderSuperAgentRouterContextBlock(input: {
       : []),
     '',
     '路由原则：',
-    '1. 属于已有活跃工单的追问/补充 → 执行 `botmux superagent route --ticket <T-N> --message "<补全上下文后的清晰指令>"` 直投到对应子 Thread。',
+    '1. **优先原线程续接已有工单（含近期 `done` 工单）**：每个子 Thread 上下文完全独立。若用户是对已有工单（包括刚 `done` 的工单）做后续追问、拍板方案、要求修复/测试/发布，**严禁 `--new` 新开空白线程**，必须执行 `botmux superagent route --ticket <T-N> --message "<补全上下文后的清晰指令>"` 直投原 Thread（`done` 工单会自动重开并完整保留前情）；仅明确为全新独立事项、或原工单已手工 `closed` 时才用 `--new`。',
     '2. **中途桥接已有干活会话（发现 + 认领）**：若用户提到「找之前做 XX 需求的机器人/群来排查」或你在工单表里没找到对应任务，但怀疑本机其他群/Bot 已有正在处理该需求的普通会话，先执行 `botmux superagent sessions --query "<关键词>"` 查找本机所有在线 Bot 的活跃会话；找到后执行 `botmux superagent route --adopt-session <sessionId> --worker-app <cli_...> --title "<短标题>" --brief "<当前排查背景与诉求>"` 直接中途桥接进那个老会话，无需新开空白线程、完整保留原上下文。',
     '3. 新的独立任务（开发/排查/调研/长操作） → 默认执行 `botmux superagent route --new --title "<短标题>" --brief "<自包含任务简报>"`，落进兜底话题承载群（避免群列表膨胀）；宿主会自动登记订阅并在当前入口回贴带锚点的任务回执。',
     '   - **按语义决定是否新建专属跟进群**：绝大多数日常任务走上述默认兜底话题群即可；仅当用户语义明确表达要单独建群/拉群跟进（例如「开个群跟进」「拉个新群处理」「建个新群专门聊这个」），或任务明确需要独立群空间协同跟进时，加上 `--new-group`（可附 `--group-name "<群名>"`、`--group-mode group|topic`）：`botmux superagent route --new --new-group --title "<短标题>" --brief "<自包含任务简报>"`。若建群失败宿主会自动回退到兜底话题群并在返回中附带 warning，届时如实告知用户即可。',
@@ -279,6 +280,19 @@ export function renderSuperAgentRouterContextBlock(input: {
     lines.push('| 工单 | 状态 | 标题 | Worker Thread | 最近摘要 |');
     lines.push('|---|---|---|---|---|');
     for (const t of activeTickets) {
+      const workerRef = t.workerThreadRoot
+        ? `${t.workerAppId ?? 'self'}:${t.workerThreadRoot}`
+        : '未绑定';
+      const summary = t.summary ? escapeInline(t.summary).slice(0, 80) : '-';
+      lines.push(`| ${t.ticketId} | ${t.status} | ${escapeInline(t.title)} | ${workerRef} | ${summary} |`);
+    }
+  }
+  if (recentDoneTickets.length > 0) {
+    lines.push('');
+    lines.push(`近期已完成子工单（可 \`route --ticket <T-N>\` 在原 Thread 自动重开续接，共 ${recentDoneTickets.length} 条）：`);
+    lines.push('| 工单 | 状态 | 标题 | Worker Thread | 最近摘要 |');
+    lines.push('|---|---|---|---|---|');
+    for (const t of recentDoneTickets) {
       const workerRef = t.workerThreadRoot
         ? `${t.workerAppId ?? 'self'}:${t.workerThreadRoot}`
         : '未绑定';
