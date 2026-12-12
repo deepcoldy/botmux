@@ -341,7 +341,7 @@ Grok Build, Reasonix, OpenCode 2, DeepSeek Harness (dsh / dsh-tui), MiniMax Code
 | AtomCode | `atomcode` | `atomcode` |
 | CodeBuddy Code | `codebuddy` | `codebuddy` |
 
-**Grok Build**: the Dashboard reads visible models from the local `models_cache.json` under the probe environment's `GROK_HOME` (default `~/.grok`). If discovery is unavailable, the picker falls back to built-in choices, including `grok-4.7` and `grok-4.7-build-fast`.
+**Grok Build**: the Dashboard reads visible models from the local `models_cache.json` under the probe environment's `GROK_HOME` (default `~/.grok`). If the `grok` executable cannot be found or the cache is unavailable, the picker falls back to built-in choices, including `grok-4.7` and `grok-4.7-build-fast`.
 
 **OpenCode 2** uses `OPENCODE_CLI_CONFIG_CONTENT` in Botmux to hide release highlights by default. This overrides the local `cli.json` setting without editing the file. To show highlights, set `"OPENCODE_CLI_CONFIG_CONTENT": "{\"highlights\":true}"` in the bot's `env`. The first message stays queued until you dismiss the dialog in the web terminal.
 

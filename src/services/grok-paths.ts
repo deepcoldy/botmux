@@ -52,13 +52,16 @@ export function grokHome(env?: NodeJS.ProcessEnv): string {
   return join(env?.HOME?.trim() ? env.HOME : homedir(), '.grok');
 }
 
-export function grokModelsCachePath(env?: NodeJS.ProcessEnv): string {
+export function grokModelsCachePath(env?: NodeJS.ProcessEnv): string | undefined {
+  // An explicit probe environment must not borrow the Dashboard's home.
+  if (env && !env.GROK_HOME?.trim() && !env.HOME?.trim()) return undefined;
   return join(grokHome(env), 'models_cache.json');
 }
 
 /** Use the cache entry itself: discovery does not follow symlinks. */
 export function grokConfigIdentity(env?: NodeJS.ProcessEnv): string {
   const cachePath = grokModelsCachePath(env);
+  if (cachePath === undefined) return '';
   try {
     const stat = lstatSync(cachePath, { bigint: true });
     return stat.isFile()

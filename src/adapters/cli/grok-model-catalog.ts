@@ -1,7 +1,6 @@
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { CODEX_REASONING_EFFORTS, isCodexReasoningEffort } from '../../services/codex-reasoning-effort.js';
-import { grokModelsCachePath } from '../../services/grok-paths.js';
 import type { DebugModelCapabilities } from './model-catalog-json.js';
 
 const MAX_GROK_CACHE_BYTES = 4 * 1024 * 1024;
@@ -39,12 +38,10 @@ function parseGrokModelsCache(json: string): DebugModelCapabilities[] | null {
   return catalog.length > 0 ? catalog : null;
 }
 
-export async function detectGrokModelCapabilities(
-  options?: { env?: NodeJS.ProcessEnv },
-): Promise<readonly DebugModelCapabilities[] | null> {
+export async function readGrokModelCapabilities(cachePath: string): Promise<readonly DebugModelCapabilities[] | null> {
   try {
     // Do not follow a link to unrelated data or wait for a FIFO writer.
-    const handle = await open(grokModelsCachePath(options?.env),
+    const handle = await open(cachePath,
       constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const stat = await handle.stat();

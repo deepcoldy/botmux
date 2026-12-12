@@ -1,12 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createGrokAdapter } from '../src/adapters/cli/grok.js';
 import { CLI_MODEL_CHOICES } from '../src/adapters/cli/model-choices.js';
 import { grokReasoningEffortsForModel } from '../src/services/codex-reasoning-effort.js';
-import { grokHome } from '../src/services/grok-paths.js';
 import { buildModelChoicesResponse } from '../src/services/model-catalog.js';
 import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
@@ -21,13 +20,19 @@ const cache = {
   },
 };
 
-const adapter = createGrokAdapter(process.execPath);
+const stubCommand = 'grok-probe-stub';
 let home: string;
 let cachePath: string;
+let executable: string;
+let adapter: ReturnType<typeof createGrokAdapter>;
 
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'botmux-grok-models-'));
   cachePath = join(home, 'models_cache.json');
+  executable = join(home, stubCommand);
+  writeFileSync(executable, '');
+  chmodSync(executable, 0o755);
+  adapter = createGrokAdapter(executable);
   vi.stubEnv('GROK_HOME', home);
 });
 
@@ -41,9 +46,18 @@ function writeCache(value: unknown): void {
 }
 
 describe('Grok model discovery', () => {
-  it('lists cache slugs in cache order', async () => {
-    writeCache(cache);
-    expect(await adapter.detectModels?.()).toEqual(Object.keys(cache.models));
+  it('falls back when the configured executable is missing despite a valid cache', async () => {
+    writeCache({ models: { example: { info: { id: 'cache-only-model' } } } });
+    const missing = join(home, 'missing-grok');
+    const unavailable = createGrokAdapter(missing);
+    expect(await unavailable.detectModelCapabilities?.()).toBeNull();
+    expect(await unavailable.detectModels?.()).toBeNull();
+    const response = await buildModelChoicesResponse('grok', {
+      runtimeExecutable: missing,
+      runtimeContext: home,
+    });
+    expect(response.source).toBe('static');
+    expect(response.models).toEqual(Object.keys(cache.models));
   });
 
   it('uses the supplied GROK_HOME for both adapter methods', async () => {
@@ -52,10 +66,11 @@ describe('Grok model discovery', () => {
     writeFileSync(join(probeHome, 'models_cache.json'), JSON.stringify({
       models: { example: { info: { id: 'probe-model' } } },
     }));
-    const options = { env: { GROK_HOME: probeHome } };
+    const probeAdapter = createGrokAdapter(stubCommand);
+    const options = { env: { GROK_HOME: probeHome, PATH: home } };
     expect(await adapter.detectModels?.()).toEqual(Object.keys(cache.models));
-    expect(await adapter.detectModels?.(options)).toEqual(['probe-model']);
-    expect((await adapter.detectModelCapabilities?.(options))?.map(model => model.slug)).toEqual(['probe-model']);
+    expect(await probeAdapter.detectModels?.(options)).toEqual(['probe-model']);
+    expect((await probeAdapter.detectModelCapabilities?.(options))?.map(model => model.slug)).toEqual(['probe-model']);
   });
 
   it('uses the supplied HOME when GROK_HOME is absent or blank', async () => {
@@ -70,8 +85,18 @@ describe('Grok model discovery', () => {
     expect(await adapter.detectModels?.({ env: { HOME: probeHome, GROK_HOME: '  ' } })).toEqual(['home-model']);
   });
 
-  it('falls back to the system home for a blank probe HOME', () => {
-    expect(grokHome({ HOME: '  ', GROK_HOME: '  ' })).toBe(join(homedir(), '.grok'));
+  it('does not read the process home when a probe supplies no usable roots', async () => {
+    vi.stubEnv('GROK_HOME', undefined);
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    const systemGrokHome = join(home, '.grok');
+    mkdirSync(systemGrokHome);
+    writeFileSync(join(systemGrokHome, 'models_cache.json'), JSON.stringify({
+      models: { example: { info: { id: 'process-home-model' } } },
+    }));
+    expect(await adapter.detectModels?.()).toEqual(['process-home-model']);
+    expect(await adapter.detectModelCapabilities?.({ env: {} })).toBeNull();
+    expect(await adapter.detectModels?.({ env: { HOME: '  ', GROK_HOME: '  ' } })).toBeNull();
   });
 
   it('keeps only visible rows with nonempty string IDs', async () => {
@@ -131,7 +156,7 @@ describe('Grok model discovery', () => {
     execFileSync('mkfifo', [cachePath]);
     const probe = spawnSyncTsEvalWithRepoImports(`
       import('./src/adapters/cli/grok.js').then(async ({ createGrokAdapter }) => {
-        const result = await createGrokAdapter().detectModelCapabilities?.();
+        const result = await createGrokAdapter(${JSON.stringify(executable)}).detectModelCapabilities?.();
         process.exitCode = result === null ? 0 : 1;
       });
     `, { timeout: 5_000 });
@@ -172,7 +197,7 @@ describe('Grok model discovery', () => {
       'example-model': { info: { id: 'example-model', reasoning_efforts: commonEfforts } },
     } });
     const response = await buildModelChoicesResponse('grok', {
-      resolveExecutable: () => process.execPath,
+      runtimeExecutable: executable,
       runtimeContext: home,
     });
     expect(response.source).toBe('live');
@@ -191,7 +216,7 @@ describe('Grok model discovery', () => {
     const options = {
       now: () => 200_000,
       probeEnv: { GROK_HOME: probeHome },
-      resolveExecutable: () => process.execPath,
+      runtimeExecutable: executable,
     };
     const first = await buildModelChoicesResponse('grok', options);
     expect(first.source).toBe('live');
@@ -212,7 +237,7 @@ describe('Grok model discovery', () => {
 
   it('falls back to the curated choices when the cache is missing', async () => {
     const response = await buildModelChoicesResponse('grok', {
-      resolveExecutable: () => process.execPath,
+      runtimeExecutable: executable,
       runtimeContext: home,
     });
     expect(response.source).toBe('static');

@@ -341,7 +341,7 @@ Grok Build、Reasonix、OpenCode 2、DeepSeek Harness（dsh / dsh-tui）、MiniM
 | AtomCode | `atomcode` | `atomcode` |
 | CodeBuddy Code | `codebuddy` | `codebuddy` |
 
-**Grok Build**：Dashboard 从探测环境的 `GROK_HOME`（默认 `~/.grok`）下的 `models_cache.json` 读取可见模型。探测不可用时，模型选择器回退到内置候选，包括 `grok-4.7` 和 `grok-4.7-build-fast`。
+**Grok Build**：Dashboard 从探测环境的 `GROK_HOME`（默认 `~/.grok`）下的 `models_cache.json` 读取可见模型。找不到 `grok` 可执行文件或缓存不可用时，模型选择器回退到内置候选，包括 `grok-4.7` 和 `grok-4.7-build-fast`。
 
 **OpenCode 2**：Botmux 默认通过 `OPENCODE_CLI_CONFIG_CONTENT` 关闭升级说明弹窗，优先于本地 `cli.json`，不修改文件。若要显示弹窗，在该 Bot 的 `env` 中设置 `"OPENCODE_CLI_CONFIG_CONTENT": "{\"highlights\":true}"`。出现弹窗时，首条消息会留在队列中，直到你在 Web 终端关闭弹窗。
 
