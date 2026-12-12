@@ -189,6 +189,7 @@ export async function updateBotDefaultOncall(
       workingDir: resolvedWorkingDir,
       since: nextSince,
       ...(traceDir ? { traceDir } : {}),
+      ...(prior?.traceBytedcli === true ? { traceBytedcli: true } : {}),
     };
     entry.defaultOncall = next;
     return { write: true, result: next };
@@ -265,6 +266,7 @@ export async function setWorkingDirMode(
     }
     const nextTraceDir = (mode === 'oncall' ? traceDir ?? prior?.traceDir : prior?.traceDir)?.trim();
     if (nextTraceDir) nextOncall.traceDir = nextTraceDir;
+    if (prior?.traceBytedcli === true) nextOncall.traceBytedcli = true;
 
     // Leaving an ENABLED oncall mode: chats that were auto-bound by the
     // defaultOncall flow must be released so they fall back to the bot-level

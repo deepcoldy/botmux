@@ -59,10 +59,11 @@ describe('default-oncall store persistence', () => {
   }
 
   it('round-trips a trimmed trace directory through old clients, mode changes, and a reload', async () => {
-    writeConfig({ defaultOncall: { enabled: true, workingDir: '/repo', since: 1, traceDir: '  ~/old  ' } });
+    writeConfig({ defaultOncall: { enabled: true, workingDir: '/repo', since: 1, traceDir: '  ~/old  ', traceBytedcli: true } });
     registry.loadBotConfigs().forEach(registry.registerBot);
     const live = registry.getBot('app_default').config;
     expect(live.defaultOncall?.traceDir).toBe('~/old');
+    expect(live.defaultOncall?.traceBytedcli).toBe(true);
 
     await store.setWorkingDirMode('app_default', 'oncall', '/repo', false, undefined, '  ~/new  ');
     expect(live.defaultOncall?.traceDir).toBe('~/new');
@@ -72,8 +73,10 @@ describe('default-oncall store persistence', () => {
       expect(result).toMatchObject({ ok: true, defaultOncall: { enabled: mode === 'oncall', traceDir: '~/new' } });
       expect(readConfig().defaultOncall.traceDir).toBe('~/new');
       expect(live.defaultOncall?.traceDir).toBe('~/new');
+      expect(live.defaultOncall?.traceBytedcli).toBe(true);
     }
     expect(registry.loadBotConfigs()[0].defaultOncall?.traceDir).toBe('~/new');
+    expect(registry.loadBotConfigs()[0].defaultOncall?.traceBytedcli).toBe(true);
     const cleared = await store.setWorkingDirMode('app_default', 'oncall', '/repo', false, undefined, ' ');
     expect(cleared).toMatchObject({ ok: true });
     expect(cleared.ok && cleared.defaultOncall).not.toHaveProperty('traceDir');

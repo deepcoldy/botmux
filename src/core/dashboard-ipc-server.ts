@@ -239,7 +239,10 @@ import {
 import { GROUP_SEND_BODY_MAX_BYTES, parseGroupSendBody, readRequestBoundGroupMessage, sendRequestBoundGroupMessage, sendRequestBoundMessage, type GroupSendInput } from '../services/request-bound-group-send.js';
 import { createGroupWithBots, transferGroupOwner } from '../services/group-creator.js';
 import * as oncallStore from '../services/oncall-store.js';
-import { validateOncallTraceDir } from '../services/oncall-trace.js';
+import { captureOncallBytedcliTrace, validateOncallTraceDir } from '../services/oncall-trace.js';
+import { ONCALL_BYTEDCLI_TRACE_ROUTE, parseBytedcliTrace } from '../services/oncall-trace-bytedcli.js';
+import { maxArtifactBytes } from '../services/oncall-trace-artifact.js';
+import { ProtectedResultStore } from '../services/protected-result-store.js';
 import * as brandStore from '../services/brand-store.js';
 import * as sandboxStore from '../services/sandbox-store.js';
 import { findForbiddenReadWritePaths, findReadOnlyLauncherMountCovers } from '../services/sandbox-path-guard.js';
@@ -1839,6 +1842,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // capability because those are writable by an unconfined same-UID Agent.
   if (method === 'POST' && pathname === CURRENT_ACTOR_ROUTE) return true;
   if (method === 'POST' && pathname === CURRENT_EXECUTION_ROUTE) return true;
+  if (method === 'POST' && pathname === ONCALL_BYTEDCLI_TRACE_ROUTE) return true;
   if (method === 'POST' && pathname === CURRENT_INTERNAL_TASK_AUTHORITY_ROUTE) return true;
   if (method === 'POST' && pathname === BYTEDCLI_EXEC_ROUTE) return true;
   // Same lineage proof as current-execution; the reply carries identity env
@@ -2343,6 +2347,39 @@ ipcRoute('POST', CURRENT_INTERNAL_TASK_AUTHORITY_ROUTE, async (req, res) => {
   return jsonRes(res, 200, { schema: CURRENT_INTERNAL_TASK_AUTHORITY_SCHEMA, larkAppId: executor.appId, sessionId,
     turnId: executor.turnId, workerGeneration: executor.workerGeneration,
     ...(authority ? { status: 'internal', authority } : { status: 'ordinary' }) });
+});
+
+// Write-only diagnostic route. The session and destination come from the
+// daemon's live execution proof and its own session store.
+ipcRoute('POST', ONCALL_BYTEDCLI_TRACE_ROUTE, async (req, res) => {
+  const sessionId = req.headers['x-botmux-session'];
+  const refused = { ok: false, error: 'oncall_trace_execution_unverified' };
+  if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 256) return jsonRes(res, 403, refused);
+  const candidate = findActiveBySessionId(sessionId);
+  if (!candidate?.initConfig?.oncallTraceBytedcli || candidate.session.protectedResults
+    || candidate.initConfig.bytedcliContainment || candidate.larkAppId !== cachedLarkAppId) {
+    return jsonRes(res, 403, refused);
+  }
+  let body: unknown, raw: Buffer;
+  try { ({ body, raw } = await readBoundedJsonBodyWithRaw(req, maxArtifactBytes, 1000)); }
+  catch {
+    closeUntrustedRequestAfterResponse(req, res);
+    return jsonRes(res, 400, { ok: false, error: 'invalid_oncall_trace' });
+  }
+  const peer = await resolveProtectedExecutionPeer(req, raw, sessionId, 'oncall-trace-bytedcli', findActiveBySessionId);
+  if (!peer.ok || peer.current?.() === false) return jsonRes(res, 403, refused);
+  const proof = attestCurrentExecutionLoopbackPeer({ sessionId, peer: peer.peer, findSession: findActiveBySessionId });
+  if (!proof || proof.ds !== candidate) return jsonRes(res, 403, refused);
+  const evidence = parseBytedcliTrace(body);
+  if (!evidence) return jsonRes(res, 400, { ok: false, error: 'invalid_oncall_trace' });
+  const session = sessionStore.getSessionFresh(sessionId);
+  if (!session || session.chatId !== candidate.chatId || session.oncallTraceDir !== candidate.session.oncallTraceDir
+    || candidate.session.protectedResults) return jsonRes(res, 403, refused);
+  captureOncallBytedcliTrace({
+    bot: getBot(candidate.larkAppId).config, session, evidence, turn: proof,
+    protection: new ProtectedResultStore(config.session.dataDir),
+  });
+  return jsonRes(res, 200, { ok: true });
 });
 
 ipcRoute('POST', CURRENT_EXECUTION_ROUTE, async (req, res) => {

@@ -28970,7 +28970,10 @@ function forkWorkerPrepared(
     if (initMsg.turnId) initMsg.sessionCommand = { version: 2, execution: runtimeController.admitInput(initMsg.turnId, initMsg.dispatchAttempt) };
   }
   const oncallTraceDir = workerOncallTraceDir(ds, botCfg, { cliId: agentCfg.cliId, model: initMsg.model, workingDir: cwd });
-  if (oncallTraceDir) initMsg.oncallTraceDir = oncallTraceDir;
+  if (oncallTraceDir) {
+    initMsg.oncallTraceDir = oncallTraceDir;
+    if (botCfg.defaultOncall?.traceBytedcli === true) initMsg.oncallTraceBytedcli = true;
+  }
   ds.initConfig = initMsg;
   rememberCredentialRevision(ds);
   void preflightRequesterAuth(ds).catch(error => logger.debug(`Requester auth preflight unavailable: ${String(error)}`));

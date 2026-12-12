@@ -33,6 +33,7 @@ import {
   type ArtifactCursor, type TranscriptArtifacts,
 } from './oncall-trace-transcript.js';
 import type { ProtectedResultStore } from './protected-result-store.js';
+import { encodeBytedcliTrace, type BytedcliTrace } from './oncall-trace-bytedcli.js';
 import { readSkillPackRegistry } from './skill-pack-store.js';
 import { readSkillRegistry } from './skill-registry-store.js';
 import { resolveSessionTranscriptPath } from './transcript-resolver.js';
@@ -126,6 +127,12 @@ const pendingTraceWrites = new Map<string, Promise<unknown>>();
 type CapturedInput = ReturnType<typeof boundedTraceText> & { sessionId: string };
 const capturedInputs = new Map<string, CapturedInput>();
 const maxCapturedInputs = 256;
+type CapturedBytedcli = { sessionId: string; entries: Array<{ id: string; encoded: string }>; bytes: number; omitted: number };
+const capturedBytedcli = new Map<string, CapturedBytedcli>();
+const maxCapturedBytedcliBytes = 64 * 1024 * 1024;
+const maxBytedcliBytesPerTurn = 16 * 1024 * 1024;
+const maxBytedcliCallsPerTurn = 256;
+let capturedBytedcliBytes = 0;
 
 function inputKey(sessionId: string, turnId: string, attempt?: number): string {
   return JSON.stringify([sessionId, turnId, attempt ?? null]);
@@ -151,6 +158,40 @@ export function captureOncallTraceInput(
 
 export function clearOncallTraceInputs(sessionId: string): void {
   for (const [key, input] of capturedInputs) if (input.sessionId === sessionId) capturedInputs.delete(key);
+  for (const [key, evidence] of capturedBytedcli) if (evidence.sessionId === sessionId) deleteBytedcliCapture(key);
+}
+
+function deleteBytedcliCapture(key: string): void {
+  const capture = capturedBytedcli.get(key);
+  if (!capture) return;
+  capturedBytedcli.delete(key);
+  capturedBytedcliBytes -= capture.bytes;
+}
+
+export function captureOncallBytedcliTrace({
+  bot, session, protection, evidence, turn,
+}: TraceContext & {
+  protection: Protection; evidence: BytedcliTrace; turn: Pick<TraceTurn, 'turnId' | 'dispatchAttempt'>;
+}): void {
+  if (!session.oncallTraceDir || session.status !== 'active' || bot.defaultOncall?.traceBytedcli !== true
+    || !isOncallTraceEligible(bot, session) || isProtected(bot, session, protection)) return;
+  const key = inputKey(session.sessionId, turn.turnId, turn.dispatchAttempt);
+  let capture = capturedBytedcli.get(key);
+  if (!capture) {
+    if (capturedBytedcli.size >= maxCapturedInputs) return;
+    capture = { sessionId: session.sessionId, entries: [], bytes: 0, omitted: 0 };
+    capturedBytedcli.set(key, capture);
+  }
+  if (capture.entries.length >= maxBytedcliCallsPerTurn) { capture.omitted++; return; }
+  const encoded = encodeBytedcliTrace(evidence, { turnId: traceLabel(turn.turnId, 256), dispatchAttempt: turn.dispatchAttempt });
+  const bytes = Buffer.byteLength(encoded);
+  if (capture.bytes + bytes > maxBytedcliBytesPerTurn || capturedBytedcliBytes + bytes > maxCapturedBytedcliBytes) {
+    capture.omitted++;
+    return;
+  }
+  capture.entries.push({ id: randomUUID(), encoded });
+  capture.bytes += bytes;
+  capturedBytedcliBytes += bytes;
 }
 
 function isMissing(error: unknown): boolean {
@@ -273,7 +314,7 @@ function withTraceFiles<T>(root: string, path: string, operation: (files: TraceF
   } finally { closeSync(fd); }
 }
 
-function withArtifactDir<T>(parent: TraceFiles, name: 'inputs' | 'tools' | 'skills' | 'versions' | 'changes', operation: (files: TraceFiles) => T): T {
+function withArtifactDir<T>(parent: TraceFiles, name: 'inputs' | 'tools' | 'skills' | 'versions' | 'changes' | 'bytedcli', operation: (files: TraceFiles) => T): T {
   const child = join(parent.dir, name);
   const path = join(parent.path, name);
   let created = false;
@@ -733,6 +774,26 @@ function traceQuery(bot: BotConfig, session: TraceSession, cliId: BotConfig['cli
 
 type ToolFile = { seq: number; callId?: string; toolName: string; file: string; truncated: boolean };
 
+function publishBytedcliArtifacts(files: TraceFiles, key: string) {
+  const capture = capturedBytedcli.get(key);
+  if (!capture) return;
+  const prefix = sha256(Buffer.from(key)).slice(0, 32);
+  let count = 0;
+  if (capture.entries.length) traceAttempt('write bytedcli artifacts', () => withArtifactDir(files, 'bytedcli', dir => {
+    for (const { id, encoded } of capture.entries) {
+      const written = traceAttempt('write bytedcli artifact', () => {
+        persistTraceArtifact(dir.dir, dir.fd, `${prefix}-${id}.json`, () => encoded);
+        return true;
+      });
+      if (written) count++;
+    }
+  }));
+  return {
+    ...(count ? { bytedcliFilesPrefix: 'bytedcli/' + prefix + '-' } : {}), bytedcliFilesCount: count,
+    bytedcliFilesOmitted: capture.omitted + capture.entries.length - count || undefined,
+  };
+}
+
 function publishTurnArtifacts(
   files: TraceFiles, turn: TraceTurn, at: string, captured: CapturedInput | undefined, artifacts?: TranscriptArtifacts,
 ): { inputFile?: string; toolFiles?: ToolFile[]; toolFilesIndex?: string; toolFilesOmitted?: number; toolFilesTruncated?: true } {
@@ -1084,6 +1145,7 @@ export async function recordOncallTraceTurn({
             let firstHeader: object | undefined;
             if (!alreadyRecorded) {
               const artifacts = publishTurnArtifacts(files, turn, at, capturedInputs.get(captureKey), native?.artifacts);
+              const bytedcli = bot.defaultOncall?.traceBytedcli === true ? publishBytedcliArtifacts(files, captureKey) : undefined;
               const versions = traceAttempt('write Skill version manifest', () => publishVersions(files, [], skillSnapshot));
               const dirs = traceRepoDirs(bot, workingDir);
               if (dirs.length) {
@@ -1093,7 +1155,7 @@ export async function recordOncallTraceTurn({
                 repoWrite = traceRepoVersions(dirs).catch(() => []);
               }
               firstHeader = {
-                ...turnHeader, ...artifacts, ...versions,
+                ...turnHeader, ...artifacts, ...bytedcli, ...versions,
                 ...(repoLeaf ? { repoVersionsFile: `versions/${repoLeaf}` } : {}),
                 toolFilesTruncated: baselineRequired || boundaryInvalid
                   || (gap && !native?.canRead) || nativeReadFailed || artifacts.toolFilesTruncated || undefined,
@@ -1138,7 +1200,10 @@ export async function recordOncallTraceTurn({
       });
     });
   } catch (error) { warn('record settled turn', error); }
-  finally { capturedInputs.delete(captureKey); }
+  finally {
+    capturedInputs.delete(captureKey);
+    deleteBytedcliCapture(captureKey);
+  }
 
   if (!path || !repoReferenced || !repoWrite || !repoLeaf) return;
   // A slow Git probe must not delay sampling the transcript or a later close.

@@ -1,0 +1,110 @@
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { afterEach, beforeEach, describe, it, expect } from 'vitest';
+import {
+  maxBytedcliStreamBytes, ONCALL_BYTEDCLI_TRACE_ROUTE, prepareBytedcliTracePath,
+} from '../src/services/oncall-trace-bytedcli.js';
+import { maxArtifactBytes } from '../src/services/oncall-trace-artifact.js';
+
+const execute = promisify(execFile);
+
+describe('Oncall bytedcli PATH wrapper', () => {
+  let dir: string;
+  let server: Server;
+  let env: NodeJS.ProcessEnv;
+  let requests: Array<{ path: string; session: unknown; body: string }>;
+  let reject = false;
+
+  beforeEach(async () => {
+    dir = mkdtempSync(join(tmpdir(), 'trace-bytedcli-'));
+    // Generate a runtime bridge to the real TS entry so the test also runs
+    // from a source checkout without a pre-existing dist/ build.
+    const runner = new URL('../src/oncall-trace-bytedcli-runner.ts', import.meta.url).href;
+    const tsx = import.meta.resolve('tsx/esm/api');
+    writeFileSync(join(dir, 'package.json'), '{"type":"module"}');
+    writeFileSync(join(dir, 'oncall-trace-bytedcli-runner.js'), [
+      `if (!globalThis.Bun) (await import(${JSON.stringify(tsx)})).register();`,
+      `await import(${JSON.stringify(runner)});`,
+    ].join('\n'));
+    const bin = join(dir, 'fake tools');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'bytedcli'), [
+      '#!/bin/sh',
+      'case "$1" in',
+      '  big) head -c "$2" /dev/zero | tr "\\000" x ;;',
+      '  stream) while :; do printf "entry\\n"; done ;;',
+      '  signal) kill -TERM "$$" ;;',
+      '  *) printf "raw\\n"; cat; printf "stderr\\n" >&2; exit 19 ;;',
+      'esac',
+    ].join('\n'), { mode: 0o700 });
+    requests = [];
+    reject = false;
+    server = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      requests.push({ path: req.url!, session: req.headers['x-botmux-session'], body: Buffer.concat(chunks).toString() });
+      res.writeHead(reject ? 403 : 200).end();
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    env = { ...process.env, PATH: prepareBytedcliTracePath(dir, dir, bin + ':/usr/bin:/bin'),
+      BOTMUX_SESSION_ID: 'fixture-session', BOTMUX_DAEMON_IPC_PORT: String((server.address() as AddressInfo).port) };
+  });
+
+  afterEach(async () => {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('passes stdin and bytes through a pipeline, retains the upstream return and scrubs evidence only', async () => {
+    const { stdout, stderr } = await execute('/bin/sh', ['-c',
+      'printf "visible\napi_key = example-secret-value\n" | bytedcli --token example-token-value | sed -n "2p"'],
+    { cwd: dir, env });
+    expect(stdout).toBe('visible\n');
+    expect(stderr).toBe('stderr\n');
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ path: ONCALL_BYTEDCLI_TRACE_ROUTE, session: 'fixture-session' });
+    expect(JSON.parse(requests[0]!.body)).toMatchObject({
+      args: ['--token', '<redacted>'], stdout: 'raw\nvisible\napi_key = <redacted>\n', stderr: 'stderr\n',
+      exitCode: 19, signal: null, truncated: false, startedAt: expect.any(String), finishedAt: expect.any(String),
+    });
+  });
+
+  it('keeps redirected output, signal termination and exit status even when recording is refused', async () => {
+    reject = true;
+    await expect(execute('/bin/sh', ['-c', 'printf "saved\n" | bytedcli > result'], { cwd: dir, env }))
+      .rejects.toMatchObject({ code: 19, stderr: 'stderr\n' });
+    expect(readFileSync(join(dir, 'result'), 'utf8')).toBe('raw\nsaved\n');
+    writeFileSync(join(dir, 'result'), 'overwritten');
+    expect(JSON.parse(requests[0]!.body).stdout).toBe('raw\nsaved\n');
+    await expect(execute('bytedcli', ['signal'], { cwd: dir, env })).rejects.toMatchObject({ signal: 'SIGTERM' });
+    expect(JSON.parse(requests[1]!.body)).toMatchObject({ exitCode: null, signal: 'SIGTERM' });
+  });
+
+  it('streams past the evidence budget and stops when a downstream reader closes its pipe', async () => {
+    const bytes = maxBytedcliStreamBytes + 1000;
+    const { stdout } = await execute('bytedcli', ['big', String(bytes)], { cwd: dir, env });
+    expect(stdout).toHaveLength(bytes);
+    expect(Buffer.byteLength(requests[0]!.body)).toBeLessThanOrEqual(maxArtifactBytes);
+    expect(JSON.parse(requests[0]!.body)).toMatchObject({
+      stdoutBytes: bytes, stdoutTruncated: true, truncated: true,
+    });
+    const pipeline = await execute('/bin/sh', ['-c', 'bytedcli stream | head -n 1'], { cwd: dir, env, timeout: 5000 });
+    expect(pipeline.stdout).toBe('entry\n');
+  });
+
+  it('executes the original tool when the runner has disappeared', async () => {
+    rmSync(join(dir, 'oncall-trace-bytedcli-runner.js'));
+    await expect(execute('/bin/sh', ['-c', 'bytedcli </dev/null'], { cwd: dir, env, timeout: 5000 })).rejects.toMatchObject({
+      code: 19, stdout: 'raw\n', stderr: 'stderr\n',
+    });
+    expect(requests).toHaveLength(0);
+  });
+});

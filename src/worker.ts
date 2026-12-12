@@ -397,6 +397,7 @@ import { spawnHasStartupWork } from './core/initial-native-rename.js';
 import { validateCodexConfigHome } from './services/codex-config-home.js';
 import { botInjectedEnv, buildSessionChildEnv } from './core/env-policy.js';
 import { planChildSpawnEnv } from './core/child-spawn-env.js';
+import { prepareBytedcliTracePath } from './services/oncall-trace-bytedcli.js';
 import { claudeAdvisorRejectedModel, isExplicitClaudeAdvisorRejection, resolveClaudeAdvisorLaunch } from './services/claude-advisor-session.js';
 import { DSH_TUI_RESUME_ENV_KEYS, dshTuiResumeScope } from './core/dsh-tui-env.js';
 import { envPolicyRequiresColdStart, readEnvPolicyStamp, writeEnvPolicyStamp } from './services/env-policy-stamp.js';
@@ -48522,6 +48523,18 @@ async function spawnCliBody(
     if (perBotInjectEnv.SHELL !== undefined && isCliIdentityPath(childEnv.SHELL)) {
       perBotInjectEnv.SHELL = childEnv.SHELL!;
     }
+  }
+  // Never interpose on the broker or on an identity-bound bytedcli command.
+  if (cfg.oncallTraceBytedcli && cfg.oncallTraceDir && !cfg.protectedResults
+    && !cfg.bytedcliContainment && !capabilityOn(cfg.triggerUserAuth, 'bytecloud')
+    && !cfg.adoptMode && !willReattachPersistent && !isRemoteBackendType(effectiveBackendType)
+    && spawnNetworkShape.loopbackShared && parseDaemonIpcPort(childEnv.BOTMUX_DAEMON_IPC_PORT)
+    && !cfg.envUnset?.includes('PATH') && !launchEnv?.PATH) {
+    try {
+      perBotInjectEnv.PATH = prepareBytedcliTracePath(
+        sessionScratchDir, dirname(fileURLToPath(import.meta.url)), perBotInjectEnv.PATH ?? childEnv.PATH ?? '',
+      );
+    } catch { log('[oncall-trace] bytedcli capture wrapper unavailable'); }
   }
   const perBotInjectKeys = Object.keys(perBotInjectEnv);
   if (perBotInjectKeys.length) log(`Injecting ${perBotInjectKeys.length} per-bot env var(s): ${perBotInjectKeys.join(', ')}`);
