@@ -39,7 +39,7 @@ export type BotmuxEntry =
   // the same reason — see RUNNER_ENTRIES below.
   | 'codex-app-runner' | 'dsh-runner' | 'mira-runner' | 'mir-runner'
   | 'minimax-runner' | 'atomcode-runner' | 'qoder-runner' | 'antigravity-runner' | 'lark-tool-runner' | 'cli-identity-runner'
-  | 'bytedcli-exec-runner' | 'trae-login-runner';
+  | 'bytedcli-exec-runner' | 'oncall-trace-bytedcli-runner' | 'trae-login-runner';
 
 /** Hidden CLI subcommand that runs a given entry inline (see cli.ts dispatch). */
 const ENTRY_SUBCOMMAND: Record<BotmuxEntry, string> = {
@@ -67,6 +67,7 @@ const ENTRY_SUBCOMMAND: Record<BotmuxEntry, string> = {
   'lark-tool-runner': '__lark-tool-runner',
   'cli-identity-runner': '__cli-identity-runner',
   'bytedcli-exec-runner': '__bytedcli-exec-runner',
+  'oncall-trace-bytedcli-runner': '__oncall-trace-bytedcli-runner',
   'trae-login-runner': '__trae-login-runner',
 };
 
@@ -96,6 +97,7 @@ const ENTRY_SCRIPT: Record<BotmuxEntry, string> = {
   'lark-tool-runner': 'lark-tool-runner.js',
   'cli-identity-runner': 'cli-identity-runner.js',
   'bytedcli-exec-runner': 'bytedcli-exec-runner.js',
+  'oncall-trace-bytedcli-runner': 'oncall-trace-bytedcli-runner.js',
   'trae-login-runner': 'trae-login-runner.js',
 };
 
@@ -174,13 +176,15 @@ export function resolveEntrySpawn(entry: BotmuxEntry, distDir: string): { comman
     return { command: process.execPath, args: [ENTRY_SUBCOMMAND[entry]] };
   }
   const script=join(distDir, ENTRY_SCRIPT[entry]);
-  if(entry==='bytedcli-exec-runner' && !existsSync(script)) {
+  if ((entry === 'bytedcli-exec-runner' || entry === 'oncall-trace-bytedcli-runner') && !existsSync(script)) {
     const source=script.replace(/\.js$/,'.ts');
     // Source Bun is supported natively. Source Node needs an explicit TS
     // runtime supplied by the embedding, not a guessed nonexistent JS file.
     if(typeof (globalThis as {Bun?:unknown}).Bun!=='undefined' && existsSync(source))
       return {command:process.execPath,args:[source]};
-    throw new Error('bytedcli broker client entry is unavailable');
+    throw new Error(entry === 'bytedcli-exec-runner'
+      ? 'bytedcli broker client entry is unavailable'
+      : 'Oncall bytedcli trace entry is unavailable');
   }
   return { command: process.execPath, args: [script] };
 }

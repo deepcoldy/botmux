@@ -16,6 +16,7 @@ import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from '../../services/s
 import {
   SUPERAGENT_LIMITS,
   isTicketActiveStatus,
+  isTicketReusableStatus,
   truncateField,
   type SuperAgentEventStatus,
   type SuperAgentExternalTurn,
@@ -26,10 +27,11 @@ import {
   type SuperAgentSubscriptionKind,
   type SuperAgentTicket,
   type SuperAgentTicketStatus,
+  type SuperAgentWorkerTurnClaim,
 } from './model.js';
 
 export const SUPERAGENT_DB_FILENAME = 'superagent.sqlite';
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 9;
 
 export interface SuperAgentRouterState {
   routerAppId: string;
@@ -105,6 +107,8 @@ export interface ClaimRoutingEventInput {
   targetThreadRoot?: string;
   detail?: string;
   leaseOwner?: string;
+  /** 首次认领先原子分配的逐工单回合；failed/restart 重领只读取原映射。 */
+  turnClaims?: Array<{ ticketId: string; turnId: string }>;
   /** 仅供崩溃恢复使用的完整入站序列化载荷；投递交接后清除。 */
   recoveryPayload?: string;
   now?: number;
@@ -158,6 +162,9 @@ interface TicketRow {
   updated_at: number;
   last_routed_at: number;
   handback_count: number;
+  active_worker_generation: number;
+  active_worker_turn_id: string | null;
+  completed_worker_generation: number | null;
 }
 
 interface SubscriptionRow {
@@ -189,6 +196,7 @@ interface RoutingEventRow {
   lease_owner: string | null;
   lease_attempt: number;
   delivered_ticket_ids: string | null;
+  worker_turns: string | null;
   handback_count: number;
   detail: string | null;
   recovery_payload: string | null;
@@ -217,6 +225,11 @@ function rowToTicket(row: TicketRow): SuperAgentTicket {
     updatedAt: Number(row.updated_at),
     lastRoutedAt: Number(row.last_routed_at),
     handbackCount: Number(row.handback_count ?? 0),
+    activeWorkerGeneration: Number(row.active_worker_generation ?? 0),
+    ...(row.active_worker_turn_id ? { activeWorkerTurnId: row.active_worker_turn_id } : {}),
+    ...(row.completed_worker_generation !== null && row.completed_worker_generation !== undefined
+      ? { completedWorkerGeneration: Number(row.completed_worker_generation) }
+      : {}),
   };
 }
 
@@ -246,6 +259,21 @@ function parseStoredStringArray(raw: string | null): string[] | undefined {
   }
 }
 
+function parseStoredWorkerTurns(raw: string | null): Record<string, SuperAgentWorkerTurnClaim> | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const entries = Object.entries(parsed).filter((entry): entry is [string, SuperAgentWorkerTurnClaim] => {
+      const value = entry[1] as SuperAgentWorkerTurnClaim | undefined;
+      return !!value && typeof value.turnId === 'string' && Number.isFinite(value.generation);
+    });
+    return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function rowToRoutingEvent(row: RoutingEventRow): SuperAgentRoutingEvent {
   return {
     eventId: Number(row.event_id),
@@ -264,6 +292,7 @@ function rowToRoutingEvent(row: RoutingEventRow): SuperAgentRoutingEvent {
     ...(row.lease_owner ? { leaseOwner: row.lease_owner } : {}),
     leaseAttempt: Number(row.lease_attempt ?? 0),
     ...(parseStoredStringArray(row.delivered_ticket_ids) ? { deliveredTicketIds: parseStoredStringArray(row.delivered_ticket_ids)! } : {}),
+    ...(parseStoredWorkerTurns(row.worker_turns) ? { workerTurns: parseStoredWorkerTurns(row.worker_turns)! } : {}),
     handbackCount: Number(row.handback_count),
     ...(row.detail ? { detail: row.detail } : {}),
     createdAt: Number(row.created_at),
@@ -284,6 +313,7 @@ interface ExternalTurnRow {
   delivery_state: string;
   delivery_attempts: number;
   worker_turn_id: string | null;
+  worker_generation: number | null;
   request_payload: string | null;
   reply_text: string | null;
   error: string | null;
@@ -304,6 +334,9 @@ function rowToExternalTurn(row: ExternalTurnRow): SuperAgentExternalTurn {
     deliveryState: row.delivery_state === 'dispatching' ? 'dispatching' : 'accepted',
     deliveryAttempts: Number(row.delivery_attempts ?? 1),
     ...(row.worker_turn_id ? { workerTurnId: row.worker_turn_id } : {}),
+    ...(row.worker_generation !== null && row.worker_generation !== undefined
+      ? { workerGeneration: Number(row.worker_generation) }
+      : {}),
     ...(row.reply_text !== null && row.reply_text !== undefined ? { replyText: row.reply_text } : {}),
     ...(row.error ? { error: row.error } : {}),
     createdAt: Number(row.created_at),
@@ -362,6 +395,9 @@ export class SuperAgentStore {
           updated_at INTEGER NOT NULL,
           last_routed_at INTEGER NOT NULL,
           handback_count INTEGER NOT NULL DEFAULT 0,
+          active_worker_generation INTEGER NOT NULL DEFAULT 0,
+          active_worker_turn_id TEXT,
+          completed_worker_generation INTEGER,
           PRIMARY KEY (router_app_id, ticket_id)
         );
         CREATE INDEX IF NOT EXISTS idx_sa_tickets_status
@@ -406,6 +442,7 @@ export class SuperAgentStore {
           lease_owner TEXT,
           lease_attempt INTEGER NOT NULL DEFAULT 0,
           delivered_ticket_ids TEXT,
+          worker_turns TEXT,
           handback_count INTEGER NOT NULL DEFAULT 0,
           detail TEXT,
           recovery_payload TEXT,
@@ -437,6 +474,7 @@ export class SuperAgentStore {
           delivery_state TEXT NOT NULL DEFAULT 'dispatching',
           delivery_attempts INTEGER NOT NULL DEFAULT 1,
           worker_turn_id TEXT,
+          worker_generation INTEGER,
           request_payload TEXT,
           reply_text TEXT,
           error TEXT,
@@ -562,6 +600,26 @@ export class SuperAgentStore {
           );
         `);
       }
+      if (version < 9) {
+        const ticketCols = this.db.prepare('PRAGMA table_info(sa_tickets)').all() as Array<{ name?: string }>;
+        if (!ticketCols.some(c => c.name === 'active_worker_generation')) {
+          this.db.exec('ALTER TABLE sa_tickets ADD COLUMN active_worker_generation INTEGER NOT NULL DEFAULT 0;');
+        }
+        if (!ticketCols.some(c => c.name === 'active_worker_turn_id')) {
+          this.db.exec('ALTER TABLE sa_tickets ADD COLUMN active_worker_turn_id TEXT;');
+        }
+        if (!ticketCols.some(c => c.name === 'completed_worker_generation')) {
+          this.db.exec('ALTER TABLE sa_tickets ADD COLUMN completed_worker_generation INTEGER;');
+        }
+        const eventCols = this.db.prepare('PRAGMA table_info(sa_routing_events)').all() as Array<{ name?: string }>;
+        if (!eventCols.some(c => c.name === 'worker_turns')) {
+          this.db.exec('ALTER TABLE sa_routing_events ADD COLUMN worker_turns TEXT;');
+        }
+        const externalCols = this.db.prepare('PRAGMA table_info(sa_external_turns)').all() as Array<{ name?: string }>;
+        if (!externalCols.some(c => c.name === 'worker_generation')) {
+          this.db.exec('ALTER TABLE sa_external_turns ADD COLUMN worker_generation INTEGER;');
+        }
+      }
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
     }
   }
@@ -671,6 +729,11 @@ export class SuperAgentStore {
         ? truncateField(patch.summary, SUPERAGENT_LIMITS.maxSummaryChars)
         : current.summary;
       const nextStatus = patch.status ?? current.status;
+      const nextCompletedGeneration = patch.status === 'done'
+        ? current.activeWorkerGeneration
+        : patch.status && isTicketActiveStatus(patch.status)
+          ? null
+          : current.completedWorkerGeneration;
       const nextWorkerAppId = patch.workerAppId !== undefined ? patch.workerAppId : current.workerAppId;
       const nextWorkerChatId = patch.workerChatId !== undefined ? patch.workerChatId : current.workerChatId;
       const nextWorkerThreadRoot = patch.workerThreadRoot !== undefined ? patch.workerThreadRoot : current.workerThreadRoot;
@@ -686,7 +749,8 @@ export class SuperAgentStore {
           UPDATE sa_tickets
           SET title = ?, summary = ?, status = ?,
               worker_app_id = ?, worker_chat_id = ?, worker_thread_root = ?, worker_thread_id = ?, worker_session_id = ?,
-              origin_chat_id = ?, origin_message_id = ?, working_dir = ?, updated_at = ?, last_routed_at = ?
+              origin_chat_id = ?, origin_message_id = ?, working_dir = ?, updated_at = ?, last_routed_at = ?,
+              completed_worker_generation = ?
           WHERE router_app_id = ? AND ticket_id = ?
         `)
         .run(
@@ -703,11 +767,76 @@ export class SuperAgentStore {
           nextWorkingDir ?? null,
           now,
           nextLastRoutedAt,
+          nextCompletedGeneration ?? null,
           routerAppId,
           ticketId,
         );
       return this.getTicket(routerAppId, ticketId);
     }
+  }
+
+  /**
+   * 新路由首次认领 Worker 回合。只推进 fencing token，不提前改 status/origin；
+   * 因而投递失败保持原终态，同回合 relay 却能在 deliver await 期间被识别。
+   */
+  beginTicketTurn(routerAppId: string, ticketId: string, turnId: string): SuperAgentTicket | undefined {
+    return this.runInTx(() => this.allocateTicketTurnInTx(routerAppId, ticketId, turnId));
+  }
+
+  /** Worker session 元数据同样按代际更新，旧 adopt/deliver 不得改写新回合绑定。 */
+  updateWorkerSessionForTurn(
+    routerAppId: string,
+    ticketId: string,
+    workerTurnId: string,
+    workerGeneration: number,
+    workerSessionId: string,
+    now = Date.now(),
+  ): SuperAgentTicket | undefined {
+    return this.runInTx(() => {
+      const result = this.db
+        .prepare(`
+          UPDATE sa_tickets SET worker_session_id = ?, updated_at = ?
+          WHERE router_app_id = ? AND ticket_id = ?
+            AND active_worker_turn_id = ? AND active_worker_generation = ?
+        `)
+        .run(workerSessionId, now, routerAppId, ticketId, workerTurnId, workerGeneration);
+      return Number(result.changes ?? 0) > 0 ? this.getTicket(routerAppId, ticketId) : undefined;
+    });
+  }
+
+  private allocateTicketTurnInTx(routerAppId: string, ticketId: string, turnId: string): SuperAgentTicket | undefined {
+    const current = this.getTicket(routerAppId, ticketId);
+    if (!current || current.status === 'closed') return undefined;
+    if (current.activeWorkerTurnId === turnId) return current;
+    const nextGeneration = current.activeWorkerGeneration + 1;
+    const result = this.db
+      .prepare(`
+        UPDATE sa_tickets
+        SET active_worker_generation = ?, active_worker_turn_id = ?
+        WHERE router_app_id = ? AND ticket_id = ? AND status != 'closed'
+      `)
+      .run(nextGeneration, turnId, routerAppId, ticketId);
+    return Number(result.changes ?? 0) > 0 ? this.getTicket(routerAppId, ticketId) : undefined;
+  }
+
+  /** v8 及更早的在途事件没有持久映射；只有仍未 token 化的 legacy 工单可补认，其余安全降级为 stale。 */
+  private claimLegacyTicketTurnInTx(routerAppId: string, ticketId: string, turnId: string): SuperAgentWorkerTurnClaim | undefined {
+    const current = this.getTicket(routerAppId, ticketId);
+    if (!current || current.status === 'closed') return undefined;
+    if (current.activeWorkerTurnId === turnId) {
+      return { generation: current.activeWorkerGeneration, turnId };
+    }
+    if (current.activeWorkerGeneration === 0 && !current.activeWorkerTurnId) {
+      const result = this.db
+        .prepare(`
+          UPDATE sa_tickets SET active_worker_turn_id = ?
+          WHERE router_app_id = ? AND ticket_id = ? AND active_worker_generation = 0 AND active_worker_turn_id IS NULL
+        `)
+        .run(turnId, routerAppId, ticketId);
+      if (Number(result.changes ?? 0) > 0) return { generation: 0, turnId };
+    }
+    // 不能证明这是当前回合，也绝不能重新分配成最新代际。
+    return { generation: -1, turnId };
   }
 
   findWorkerBindingCandidates(input: {
@@ -748,11 +877,24 @@ export class SuperAgentStore {
         return { ok: false, reason: 'worker_binding_conflict', ticketId: [...distinct].join(',') };
       }
       const existing = active[0];
+      const priorExternalTurn = input.externalRequestId
+        ? this.getExternalTurn(input.routerAppId, input.externalRequestId)
+        : undefined;
+      const priorBoundWorkerTurnId = priorExternalTurn?.workerTurnId
+        && priorExternalTurn.workerTurnId !== `sa-ext-router:${input.externalRequestId}`
+        ? priorExternalTurn.workerTurnId
+        : undefined;
+      const priorBoundTicketId = priorBoundWorkerTurnId ? priorExternalTurn?.ticketId : undefined;
+      // 已有 external Worker 绑定的 adopt 重投只能走原 ticket/turn，不能换绑或提升成新代际。
+      if (priorBoundTicketId && existing?.ticketId !== priorBoundTicketId) {
+        return { ok: false, reason: 'worker_binding_conflict', ticketId: priorBoundTicketId };
+      }
+      const externalReplay = !!existing && priorBoundTicketId === existing.ticketId;
       let ticket: SuperAgentTicket;
       let reused = false;
       if (existing) {
         reused = true;
-        ticket = this.updateTicketInTx(input.routerAppId, existing.ticketId, {
+        ticket = externalReplay ? existing : this.updateTicketInTx(input.routerAppId, existing.ticketId, {
           status: 'running',
           summary: input.summary,
           workerAppId: input.workerAppId,
@@ -771,6 +913,10 @@ export class SuperAgentStore {
       } else {
         ticket = this.createTicketInTx({ ...input, status: 'running', now });
       }
+      if (input.workerTurnId && !input.externalRequestId) {
+        const turnId = input.workerTurnId(ticket.ticketId);
+        ticket = this.allocateTicketTurnInTx(input.routerAppId, ticket.ticketId, turnId)!;
+      }
       if (input.externalRequestId) {
         const workerTurnId = input.workerTurnId?.(ticket.ticketId);
         const bound = this.bindExternalTurnTicketInTx(input.routerAppId, input.externalRequestId, ticket.ticketId, now, workerTurnId, {
@@ -779,7 +925,7 @@ export class SuperAgentStore {
         });
         if (!bound) return { ok: false, reason: 'external_turn_not_pending', ticketId: ticket.ticketId };
       }
-      return { ok: true, ticket, reused };
+      return { ok: true, ticket: this.getTicket(input.routerAppId, ticket.ticketId)!, reused };
     }, result => result.ok);
   }
 
@@ -795,35 +941,93 @@ export class SuperAgentStore {
         externalThreadId: input.externalThreadId,
       });
       if (!bound) return { ok: false, reason: 'external_turn_not_pending', ticketId: ticket.ticketId };
-      return { ok: true, ticket };
+      return { ok: true, ticket: this.getTicket(input.routerAppId, ticket.ticketId)! };
     }, result => result.ok);
   }
 
   /**
-   * 投递成功后刷新路由时间/会话，并把 `open` 推进为 `running`。
-   * 条件更新避免「投递期间人工关单」被旧快照写回成 running；外部同话题显式选择
-   * `allowDoneReopen` 时才允许 done→running，closed 在任何路径都不可复活。
+   * 投递交接后的条件写回。新协议必须携带首次认领先持久化的 generation + turnId：
+   * 旧代际不得回退 origin/status；当前代际若已被同回合 relay 置 done，则只补记账、不复活。
+   * generation 0/空 token 仅用于迁移前 legacy 工单。
    */
   markRoutedIfActive(
     routerAppId: string,
     ticketId: string,
-    patch: { workerSessionId?: string; originChatId?: string; sourceMessageId?: string; allowDoneReopen?: boolean; now?: number },
+    patch: {
+      workerSessionId?: string;
+      originChatId?: string;
+      sourceMessageId?: string;
+      workerTurnId?: string;
+      workerGeneration?: number;
+      allowDoneReopen?: boolean;
+      now?: number;
+    },
   ): SuperAgentTicket | undefined {
     const now = patch.now ?? Date.now();
     return this.runInTx(() => {
       const current = this.getTicket(routerAppId, ticketId);
-      if (!current || (!isTicketActiveStatus(current.status) && !(patch.allowDoneReopen === true && current.status === 'done'))) return undefined;
+      if (!current) return undefined;
+      const hasTurnClaim = patch.workerGeneration !== undefined || patch.workerTurnId !== undefined;
       const startsNewChain = !!patch.sourceMessageId && patch.sourceMessageId !== current.originMessageId;
+      const allowFlag = patch.allowDoneReopen === true ? 1 : 0;
+
+      if (hasTurnClaim) {
+        if (patch.workerGeneration === undefined || !patch.workerTurnId) return undefined;
+        if (current.activeWorkerGeneration !== patch.workerGeneration || current.activeWorkerTurnId !== patch.workerTurnId) return undefined;
+        const doneAllowed = patch.allowDoneReopen === true && current.status === 'done';
+        if (!isTicketActiveStatus(current.status) && !doneAllowed) return undefined;
+        const result = this.db
+          .prepare(`
+            UPDATE sa_tickets
+            SET status = CASE
+                  WHEN status = 'done' AND completed_worker_generation = ? THEN 'done'
+                  WHEN status IN ('open', 'done') THEN 'running'
+                  ELSE status
+                END,
+                completed_worker_generation = CASE
+                  WHEN status = 'done' AND completed_worker_generation = ? THEN completed_worker_generation
+                  ELSE NULL
+                END,
+                worker_session_id = COALESCE(?, worker_session_id),
+                origin_chat_id = COALESCE(?, origin_chat_id),
+                origin_message_id = COALESCE(?, origin_message_id),
+                handback_count = ?, last_routed_at = ?, updated_at = ?
+            WHERE router_app_id = ? AND ticket_id = ?
+              AND active_worker_generation = ? AND active_worker_turn_id = ?
+              AND (status IN ('open', 'running', 'waiting') OR (? = 1 AND status = 'done'))
+          `)
+          .run(
+            patch.workerGeneration,
+            patch.workerGeneration,
+            patch.workerSessionId ?? null,
+            patch.originChatId ?? null,
+            patch.sourceMessageId ?? null,
+            startsNewChain ? 0 : current.handbackCount,
+            now,
+            now,
+            routerAppId,
+            ticketId,
+            patch.workerGeneration,
+            patch.workerTurnId,
+            allowFlag,
+          );
+        return Number(result.changes ?? 0) > 0 ? this.getTicket(routerAppId, ticketId) : undefined;
+      }
+
+      // 已 token 化的工单禁止退化成无代际写回；迁移前数据保留原有活跃态语义。
+      if (current.activeWorkerTurnId) return undefined;
+      const doneAllowed = patch.allowDoneReopen === true && current.status === 'done';
+      if (!isTicketActiveStatus(current.status) && !doneAllowed) return undefined;
       const result = this.db
         .prepare(`
           UPDATE sa_tickets
           SET status = CASE WHEN status IN ('open', 'done') THEN 'running' ELSE status END,
+              completed_worker_generation = NULL,
               worker_session_id = COALESCE(?, worker_session_id),
               origin_chat_id = COALESCE(?, origin_chat_id),
               origin_message_id = COALESCE(?, origin_message_id),
-              handback_count = ?,
-              last_routed_at = ?, updated_at = ?
-          WHERE router_app_id = ? AND ticket_id = ?
+              handback_count = ?, last_routed_at = ?, updated_at = ?
+          WHERE router_app_id = ? AND ticket_id = ? AND active_worker_turn_id IS NULL
             AND (status IN ('open', 'running', 'waiting') OR (? = 1 AND status = 'done'))
         `)
         .run(
@@ -835,9 +1039,92 @@ export class SuperAgentStore {
           now,
           routerAppId,
           ticketId,
-          patch.allowDoneReopen === true ? 1 : 0,
+          allowFlag,
         );
-      if (Number(result.changes ?? 0) === 0) return undefined;
+      return Number(result.changes ?? 0) > 0 ? this.getTicket(routerAppId, ticketId) : undefined;
+    });
+  }
+
+  /**
+   * relay 与路由认领共用同一代际。旧回合可留痕并结算其 external request，
+   * 但不能覆盖新回合的 status/summary；新协议下缺失 turnId 的活跃工单 fail closed。
+   */
+  applyRelayForTurn(
+    routerAppId: string,
+    ticketId: string,
+    input: {
+      workerTurnId?: string;
+      status?: SuperAgentTicketStatus;
+      summary: string;
+      workerThreadId?: string;
+      now?: number;
+    },
+  ): { ticket: SuperAgentTicket; stale: boolean; turnRequired: boolean } | undefined {
+    const now = input.now ?? Date.now();
+    return this.runInTx(() => {
+      const current = this.getTicket(routerAppId, ticketId);
+      if (!current) return undefined;
+      const legacy = !current.activeWorkerTurnId;
+      const turnMatches = legacy || current.activeWorkerTurnId === input.workerTurnId;
+      if (!turnMatches && !input.workerTurnId && isTicketActiveStatus(current.status)) {
+        return { ticket: current, stale: true, turnRequired: true };
+      }
+      if (!turnMatches) return { ticket: current, stale: true, turnRequired: false };
+
+      const legacyUnclaimedDone = current.activeWorkerGeneration === 0
+        && current.status === 'done'
+        && current.completedWorkerGeneration === undefined;
+      const currentGenerationDone = current.status === 'done'
+        && current.completedWorkerGeneration === current.activeWorkerGeneration;
+      const canApplyRelayStatus = isTicketActiveStatus(current.status)
+        || (current.status === 'done' && !currentGenerationDone && !legacyUnclaimedDone);
+      const nextStatus = input.status && canApplyRelayStatus ? input.status : current.status;
+      const nextCompletedGeneration = input.status === 'done' && nextStatus === 'done'
+        ? current.activeWorkerGeneration
+        : isTicketActiveStatus(nextStatus)
+          ? null
+          : current.completedWorkerGeneration;
+      this.db
+        .prepare(`
+          UPDATE sa_tickets
+          SET status = ?, summary = ?, worker_thread_id = COALESCE(?, worker_thread_id),
+              active_worker_turn_id = COALESCE(active_worker_turn_id, ?),
+              completed_worker_generation = ?, last_routed_at = ?, updated_at = ?
+          WHERE router_app_id = ? AND ticket_id = ?
+        `)
+        .run(
+          nextStatus,
+          input.summary,
+          input.workerThreadId ?? null,
+          input.workerTurnId ?? null,
+          nextCompletedGeneration ?? null,
+          now,
+          now,
+          routerAppId,
+          ticketId,
+        );
+      return { ticket: this.getTicket(routerAppId, ticketId)!, stale: false, turnRequired: false };
+    });
+  }
+
+  /** 首次派发失败只能结算当前仍活跃的 token；旧失败不得覆盖更新回合或终态。 */
+  failTicketTurnIfCurrent(
+    routerAppId: string,
+    ticketId: string,
+    workerTurnId: string,
+    summary: string,
+    now = Date.now(),
+  ): SuperAgentTicket | undefined {
+    return this.runInTx(() => {
+      const current = this.getTicket(routerAppId, ticketId);
+      if (!current || current.activeWorkerTurnId !== workerTurnId || !isTicketActiveStatus(current.status)) return current;
+      this.db
+        .prepare(`
+          UPDATE sa_tickets SET status = 'waiting', summary = ?, updated_at = ?
+          WHERE router_app_id = ? AND ticket_id = ? AND active_worker_turn_id = ?
+            AND status IN ('open', 'running', 'waiting')
+        `)
+        .run(summary, now, routerAppId, ticketId, workerTurnId);
       return this.getTicket(routerAppId, ticketId);
     });
   }
@@ -864,6 +1151,19 @@ export class SuperAgentStore {
             LIMIT ?
           `)
           .all(routerAppId, limit) as TicketRow[];
+    return rows.map(rowToTicket);
+  }
+
+  listRecentDoneTickets(routerAppId: string, limit = 5): SuperAgentTicket[] {
+    const safeLimit = Math.max(1, Math.min(50, limit));
+    const rows = this.db
+      .prepare(`
+        SELECT * FROM sa_tickets
+        WHERE router_app_id = ? AND status = 'done'
+        ORDER BY last_routed_at DESC, seq DESC
+        LIMIT ?
+      `)
+      .all(routerAppId, safeLimit) as TicketRow[];
     return rows.map(rowToTicket);
   }
 
@@ -981,13 +1281,13 @@ export class SuperAgentStore {
     return Number(res.changes) > 0;
   }
 
-  /** 按 (kind, chatId, refId) 查询订阅了该锚点/线程的 Ticket 列表（默认仅返回活跃 Ticket）。 */
+  /** 按 (kind, chatId, refId) 查询订阅了该锚点/线程的 Ticket 列表（默认仅返回活跃 Ticket；可按需包含 done 或 closed）。 */
   findTicketsBySubscription(
     routerAppId: string,
     kind: SuperAgentSubscriptionKind,
     chatId: string,
     refId: string,
-    opts?: { includeClosed?: boolean },
+    opts?: { includeClosed?: boolean; includeDone?: boolean },
   ): SuperAgentTicket[] {
     const rows = this.db
       .prepare(`
@@ -999,7 +1299,10 @@ export class SuperAgentStore {
       `)
       .all(routerAppId, kind, chatId, refId) as TicketRow[];
     const tickets = rows.map(rowToTicket);
-    return opts?.includeClosed ? tickets : tickets.filter(t => isTicketActiveStatus(t.status));
+    if (opts?.includeClosed) return tickets;
+    return opts?.includeDone
+      ? tickets.filter(t => isTicketReusableStatus(t.status))
+      : tickets.filter(t => isTicketActiveStatus(t.status));
   }
 
   listSubscriptionsForTicket(
@@ -1054,6 +1357,26 @@ export class SuperAgentStore {
     return rows.map(rowToRoutingEvent);
   }
 
+  private materializeRoutingTurnsInTx(
+    routerAppId: string,
+    existing: SuperAgentRoutingEvent | undefined,
+    turnClaims: ReadonlyArray<{ ticketId: string; turnId: string }> | undefined,
+    reclaimed: boolean,
+  ): string | null {
+    const claims: Record<string, SuperAgentWorkerTurnClaim> = { ...(existing?.workerTurns ?? {}) };
+    for (const requested of turnClaims ?? []) {
+      if (claims[requested.ticketId]) continue;
+      const claimed = reclaimed
+        ? this.claimLegacyTicketTurnInTx(routerAppId, requested.ticketId, requested.turnId)
+        : (() => {
+            const ticket = this.allocateTicketTurnInTx(routerAppId, requested.ticketId, requested.turnId);
+            return ticket ? { generation: ticket.activeWorkerGeneration, turnId: requested.turnId } : undefined;
+          })();
+      if (claimed) claims[requested.ticketId] = claimed;
+    }
+    return Object.keys(claims).length > 0 ? JSON.stringify(claims) : null;
+  }
+
   /**
    * 原子认领入站路由事件（防重复投递）：
    * - 首次出现 → 插入 `admitted`，返回 `{ claimed: true, reclaimed: false }`；
@@ -1068,12 +1391,14 @@ export class SuperAgentStore {
         if (existing.status !== 'failed') {
           return { claimed: false, existing };
         }
+        const workerTurns = this.materializeRoutingTurnsInTx(input.routerAppId, existing, input.turnClaims, true);
         this.db
           .prepare(`
             UPDATE sa_routing_events
             SET path = ?, ticket_id = ?, target_app_id = ?, target_chat_id = ?, target_thread_root = ?,
                 source_preview = COALESCE(?, source_preview),
                 recovery_payload = COALESCE(?, recovery_payload),
+                worker_turns = ?,
                 lease_owner = ?, lease_attempt = lease_attempt + 1,
                 status = 'admitted', detail = ?, updated_at = ?
             WHERE router_app_id = ? AND source_message_id = ?
@@ -1086,6 +1411,7 @@ export class SuperAgentStore {
             input.targetThreadRoot ?? null,
             input.sourcePreview ?? null,
             input.recoveryPayload ?? null,
+            workerTurns,
             input.leaseOwner ?? null,
             input.detail ?? null,
             now,
@@ -1096,13 +1422,14 @@ export class SuperAgentStore {
         return { claimed: true, reclaimed: true, event: reclaimed };
       }
 
+      const workerTurns = this.materializeRoutingTurnsInTx(input.routerAppId, undefined, input.turnClaims, false);
       this.db
         .prepare(`
           INSERT INTO sa_routing_events (
             router_app_id, source_chat_id, source_message_id, source_preview, parent_message_id, root_message_id,
             path, ticket_id, target_app_id, target_chat_id, target_thread_root,
-            status, lease_owner, lease_attempt, handback_count, detail, recovery_payload, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admitted', ?, 1, 0, ?, ?, ?, ?)
+            status, lease_owner, lease_attempt, handback_count, detail, recovery_payload, worker_turns, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admitted', ?, 1, 0, ?, ?, ?, ?, ?)
         `)
         .run(
           input.routerAppId,
@@ -1119,6 +1446,7 @@ export class SuperAgentStore {
           input.leaseOwner ?? null,
           input.detail ?? null,
           input.recoveryPayload ?? null,
+          workerTurns,
           now,
           now,
         );
@@ -1448,13 +1776,17 @@ export class SuperAgentStore {
     return this.runInTx(() => {
       const existing = this.getExternalTurn(input.routerAppId, input.requestId);
       if (existing) return { created: false, turn: existing };
+      const claimedTicket = input.ticketId && input.workerTurnId
+        ? this.allocateTicketTurnInTx(input.routerAppId, input.ticketId, input.workerTurnId)
+        : undefined;
+      const workerGeneration = claimedTicket?.activeWorkerGeneration ?? null;
       this.db
         .prepare(`
           INSERT INTO sa_external_turns (
             request_id, client_request_id, router_app_id, external_chat_id, external_thread_id, external_message_id,
-            ticket_id, path, status, delivery_state, delivery_attempts, worker_turn_id, request_payload,
+            ticket_id, path, status, delivery_state, delivery_attempts, worker_turn_id, worker_generation, request_payload,
             reply_text, error, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'dispatching', 1, ?, ?, NULL, NULL, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'dispatching', 1, ?, ?, ?, NULL, NULL, ?, ?)
         `)
         .run(
           this.externalTurnStorageId(input.routerAppId, input.requestId),
@@ -1466,6 +1798,7 @@ export class SuperAgentStore {
           input.ticketId ?? null,
           input.path,
           input.workerTurnId ?? null,
+          workerGeneration,
           input.requestPayload ?? null,
           now,
           now,
@@ -1533,16 +1866,29 @@ export class SuperAgentStore {
     route: { ticketId?: string; path: SuperAgentRoutingPath; workerTurnId?: string },
     now = Date.now(),
   ): SuperAgentExternalTurn | undefined {
-    const storageId = this.getExternalTurnRow(routerAppId, requestId)?.request_id;
-    if (!storageId) return undefined;
-    this.db
-      .prepare(`
-        UPDATE sa_external_turns
-        SET ticket_id = ?, path = ?, worker_turn_id = ?, updated_at = ?
-        WHERE request_id = ? AND status = 'pending' AND delivery_state = 'dispatching'
-      `)
-      .run(route.ticketId ?? null, route.path, route.workerTurnId ?? null, now, storageId);
-    return this.getExternalTurn(routerAppId, requestId);
+    return this.runInTx(() => {
+      const existing = this.getExternalTurn(routerAppId, requestId);
+      const storageId = this.getExternalTurnRow(routerAppId, requestId)?.request_id;
+      if (!storageId || !existing) return undefined;
+      let workerGeneration: number | null = null;
+      if (route.ticketId && route.workerTurnId) {
+        if (existing.ticketId === route.ticketId && existing.workerTurnId === route.workerTurnId) {
+          workerGeneration = existing.workerGeneration
+            ?? this.claimLegacyTicketTurnInTx(routerAppId, route.ticketId, route.workerTurnId)?.generation
+            ?? null;
+        } else {
+          workerGeneration = this.allocateTicketTurnInTx(routerAppId, route.ticketId, route.workerTurnId)?.activeWorkerGeneration ?? null;
+        }
+      }
+      this.db
+        .prepare(`
+          UPDATE sa_external_turns
+          SET ticket_id = ?, path = ?, worker_turn_id = ?, worker_generation = ?, updated_at = ?
+          WHERE request_id = ? AND status = 'pending' AND delivery_state = 'dispatching'
+        `)
+        .run(route.ticketId ?? null, route.path, route.workerTurnId ?? null, workerGeneration, now, storageId);
+      return this.getExternalTurn(routerAppId, requestId);
+    });
   }
 
   markExternalTurnAccepted(routerAppId: string, requestId: string, now = Date.now()): SuperAgentExternalTurn | undefined {
@@ -1652,12 +1998,23 @@ export class SuperAgentStore {
     workerTurnId?: string,
     coordinates?: { externalChatId?: string; externalThreadId?: string },
   ): SuperAgentExternalTurn | undefined {
+    const existing = this.getExternalTurn(routerAppId, requestId);
     const storageId = this.getExternalTurnRow(routerAppId, requestId)?.request_id;
-    if (!storageId) return undefined;
+    if (!storageId || !existing) return undefined;
+    let workerGeneration: number | null = null;
+    if (workerTurnId) {
+      if (existing.ticketId === ticketId && existing.workerTurnId === workerTurnId) {
+        workerGeneration = existing.workerGeneration
+          ?? this.claimLegacyTicketTurnInTx(routerAppId, ticketId, workerTurnId)?.generation
+          ?? null;
+      } else {
+        workerGeneration = this.allocateTicketTurnInTx(routerAppId, ticketId, workerTurnId)?.activeWorkerGeneration ?? null;
+      }
+    }
     const result = this.db
       .prepare(`
         UPDATE sa_external_turns
-        SET ticket_id = ?, worker_turn_id = COALESCE(?, worker_turn_id), updated_at = ?
+        SET ticket_id = ?, worker_turn_id = COALESCE(?, worker_turn_id), worker_generation = ?, updated_at = ?
         WHERE request_id = ? AND status = 'pending'
           AND (? IS NULL OR external_chat_id = ?)
           AND (? IS NULL OR external_thread_id = ?)
@@ -1665,6 +2022,7 @@ export class SuperAgentStore {
       .run(
         ticketId,
         workerTurnId ?? null,
+        workerGeneration,
         now,
         storageId,
         coordinates?.externalChatId ?? null,

@@ -16,6 +16,7 @@ import { dispatchDidRun } from '../services/webhook-idempotency.js';
 import { outputDeliveryJournal } from '../services/output-delivery-journal.js';
 import { armTriggerStreamingCard, discardTriggerStreamingCard } from './trigger-streaming-card.js';
 import { messageListenerTaskAnchor } from './message-listener-silence.js';
+import { rememberMessageListenerExecution } from '../services/message-listener-identity.js';
 import { rememberExternalTriggerTurn, rememberTriggerTurn } from './turn-origin.js';
 import { zeroPromptInjectionForBot, sessionPromptInjection } from './prompt-injection.js';
 import { assertEntryAgentBackend, plannedOpeningBackendType } from './opening-backend.js';
@@ -119,6 +120,7 @@ export interface TriggerSessionInternalOptions {
   stableTurnId?: string;
   /** Trusted dashboard listener execution; never accepted from the public trigger API. */
   messageListenerRun?: import('./message-listener-silence.js').SilentMessageListenerRun;
+  messageListenerExecution?: import('../services/message-listener-identity.js').MessageListenerExecution;
   messageListenerAutoClose?: boolean;
   /** A loud idempotent relay must not be replayed by worker crash recovery. */
   atMostOnce?: boolean;
@@ -2113,6 +2115,10 @@ async function dispatchSessionTurn(
     };
     const prepareExistingDispatch = (willFork: boolean): number | undefined => {
       snapshotSharedReplyState();
+      if (internal?.messageListenerExecution) {
+        rememberMessageListenerExecution(target.session, { ...internal.messageListenerExecution, turnId: triggerId });
+        sessionStore.updateSession(target.session);
+      }
       if (!willFork && webhookCredential && getBot(larkAppId).config.triggerUserAuth?.gitHost) {
         rememberWebhookGitPreDispatchProcesses(target, triggerId);
       }
@@ -2701,6 +2707,7 @@ async function dispatchSessionTurn(
       : undefined;
     const session = sessionStore.createSession(chatId, anchor, triggerTitle(req), 'group', undefined, {
       source: 'http', messageListenerRun: internal?.messageListenerRun,
+      ...(internal?.messageListenerExecution ? { messageListenerExecution: { ...internal.messageListenerExecution, turnId: triggerId } } : {}),
       ...(envDigest ? { triggerEnvDigest: envDigest } : {}),
       cliLaunchSnapshot, entryAgentModel: triggerModelOverride,
       webhookEntry: cliLaunchSnapshot && req.source.type === 'webhook' && req.source.connectorId
@@ -2710,6 +2717,8 @@ async function dispatchSessionTurn(
       ...(internal?.creatorBirthAlarm ? { creatorBirthAlarm: internal.creatorBirthAlarm } : {}),
     });
     if (internal?.messageListenerAutoClose) session.messageListenerAutoClose = true;
+    if (internal?.messageListenerExecution) rememberMessageListenerExecution(session, { ...internal.messageListenerExecution,
+      turnId: triggerId });
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
     session.larkAppId = larkAppId;

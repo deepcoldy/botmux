@@ -239,7 +239,10 @@ import {
 import { GROUP_SEND_BODY_MAX_BYTES, parseGroupSendBody, readRequestBoundGroupMessage, sendRequestBoundGroupMessage, sendRequestBoundMessage, type GroupSendInput } from '../services/request-bound-group-send.js';
 import { createGroupWithBots, transferGroupOwner } from '../services/group-creator.js';
 import * as oncallStore from '../services/oncall-store.js';
-import { validateOncallTraceDir } from '../services/oncall-trace.js';
+import { captureOncallBytedcliTrace, validateOncallTraceDir } from '../services/oncall-trace.js';
+import { ONCALL_BYTEDCLI_TRACE_ROUTE, parseBytedcliTrace } from '../services/oncall-trace-bytedcli.js';
+import { maxArtifactBytes } from '../services/oncall-trace-artifact.js';
+import { ProtectedResultStore } from '../services/protected-result-store.js';
 import * as brandStore from '../services/brand-store.js';
 import * as sandboxStore from '../services/sandbox-store.js';
 import { findForbiddenReadWritePaths, findReadOnlyLauncherMountCovers } from '../services/sandbox-path-guard.js';
@@ -644,6 +647,8 @@ import { getAskSnapshot, listPendingAsks, submitAskFromDesktop } from './ask-bro
 import { isHookPermissionAsk, PERMISSION_ALLOW_ALWAYS_KEY, permissionAnswerAllowsAlways } from './ask-hook/types.js';
 import { setBotAutoApprovePermissionRequests } from '../services/permission-auto-approve-store.js';
 import { getGlobalMessageListenerConfig, getGroupMessageListenerMode, getMessageListenerConfig, hasUntrustedPrecheckField, messageListenerConfigFromUpdate, sanitizeMessageListenerUpdate, saveCustomGroupMessageListener, updateGlobalMessageListenerConfig, updateGroupMessageListenerMode, updateMessageListenerConfig, validateMessageListenerUpdate } from '../services/message-listener-store.js';
+import { MESSAGE_LISTENER_CREATOR_HEADER, resolveMessageListenerCreator, retargetMessageListenerExecution,
+  type MessageListenerExecution } from '../services/message-listener-identity.js';
 import { getCommandTriggerConfig, setCommandTriggerChatEnabled, updateCommandTriggerConfig } from '../services/command-trigger-store.js';
 import { reservedCommandKind } from '../services/command-trigger.js';
 import { resolvePassthroughCommands } from './command-handler.js';
@@ -1839,6 +1844,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // capability because those are writable by an unconfined same-UID Agent.
   if (method === 'POST' && pathname === CURRENT_ACTOR_ROUTE) return true;
   if (method === 'POST' && pathname === CURRENT_EXECUTION_ROUTE) return true;
+  if (method === 'POST' && pathname === ONCALL_BYTEDCLI_TRACE_ROUTE) return true;
   if (method === 'POST' && pathname === CURRENT_INTERNAL_TASK_AUTHORITY_ROUTE) return true;
   if (method === 'POST' && pathname === BYTEDCLI_EXEC_ROUTE) return true;
   // Same lineage proof as current-execution; the reply carries identity env
@@ -2343,6 +2349,40 @@ ipcRoute('POST', CURRENT_INTERNAL_TASK_AUTHORITY_ROUTE, async (req, res) => {
   return jsonRes(res, 200, { schema: CURRENT_INTERNAL_TASK_AUTHORITY_SCHEMA, larkAppId: executor.appId, sessionId,
     turnId: executor.turnId, workerGeneration: executor.workerGeneration,
     ...(authority ? { status: 'internal', authority } : { status: 'ordinary' }) });
+});
+
+// Write-only diagnostic route. The session and destination come from the
+// daemon's live execution proof and its own session store.
+ipcRoute('POST', ONCALL_BYTEDCLI_TRACE_ROUTE, async (req, res) => {
+  const sessionId = req.headers['x-botmux-session'];
+  const refused = { ok: false, error: 'oncall_trace_execution_unverified' };
+  if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 256) return jsonRes(res, 403, refused);
+  const candidate = findActiveBySessionId(sessionId);
+  if (!candidate?.initConfig?.oncallTraceBytedcli || candidate.session.protectedResults
+    || candidate.initConfig.bytedcliContainment || candidate.larkAppId !== cachedLarkAppId) {
+    return jsonRes(res, 403, refused);
+  }
+  let body: unknown, raw: Buffer;
+  try { ({ body, raw } = await readBoundedJsonBodyWithRaw(req, maxArtifactBytes, 1000)); }
+  catch {
+    closeUntrustedRequestAfterResponse(req, res);
+    return jsonRes(res, 400, { ok: false, error: 'invalid_oncall_trace' });
+  }
+  const peer = await resolveProtectedExecutionPeer(req, raw, sessionId, 'oncall-trace-bytedcli', findActiveBySessionId);
+  if (!peer.ok || peer.current?.() === false) return jsonRes(res, 403, refused);
+  const proof = attestCurrentExecutionLoopbackPeer({ sessionId, peer: peer.peer, findSession: findActiveBySessionId });
+  if (!proof || proof.ds !== candidate) return jsonRes(res, 403, refused);
+  const evidence = parseBytedcliTrace(body);
+  if (!evidence) return jsonRes(res, 400, { ok: false, error: 'invalid_oncall_trace' });
+  const session = sessionStore.getSessionFresh(sessionId);
+  if (!session || session.chatId !== candidate.chatId || session.oncallTraceDir !== candidate.session.oncallTraceDir
+    || candidate.session.protectedResults) return jsonRes(res, 403, refused);
+  const accepted = captureOncallBytedcliTrace({
+    bot: getBot(candidate.larkAppId).config, session, evidence, turn: proof,
+    protection: new ProtectedResultStore(config.session.dataDir),
+  });
+  if (!accepted) return jsonRes(res, 409, { ok: false, error: 'oncall_trace_evidence_unavailable' });
+  return jsonRes(res, 200, { ok: true });
 });
 
 ipcRoute('POST', CURRENT_EXECUTION_ROUTE, async (req, res) => {
@@ -13876,6 +13916,24 @@ ipcRoute('DELETE', '/api/roles/:chatId', requireBoundBot(async (_req, res, p) =>
   jsonRes(res, 200, { ok: true, existed, changed: existed });
 }));
 
+async function listenerCreatorForRequest(req: IncomingMessage, chatId: string) {
+  try {
+    return await resolveMessageListenerCreator({
+      trustedHost: isTrustedHostIpcRequest(req), header: req.headers[MESSAGE_LISTENER_CREATOR_HEADER],
+      larkAppId: cachedLarkAppId, chatId, ownerOpenId: getStrictOwnerOpenId(cachedLarkAppId),
+      resolveOpenId: async (app, unionId) => {
+        const result = await resolveTargetAppOpenId(app, unionId);
+        return result.status === 'resolved' ? result.openId : undefined;
+      },
+      resolveUnionId: async (app, openId) => await resolveUnionIdFromOpenId(app, openId) ?? undefined,
+      canOperate: (app, chat, openId, unionId) => canOperate(app, chat, openId, unionId),
+    });
+  } catch {
+    logger.warn('[message-listener] creator identity unavailable while saving listener');
+    return undefined;
+  }
+}
+
 ipcRoute('GET', '/api/message-listeners/:chatId', requireBoundBot(async (_req, res, p) => {
   if (!isValidRoleChatId(p.chatId)) return jsonRes(res, 400, { ok: false, error: 'invalid_chat_id' });
   jsonRes(res, 200, {
@@ -13897,7 +13955,7 @@ ipcRoute('PUT', '/api/message-listeners/:chatId', requireBoundBot(async (req, re
   if (update.prompt && Buffer.byteLength(update.prompt, 'utf-8') > MAX_MESSAGE_LISTENER_PROMPT_BYTES) {
     return jsonRes(res, 400, { ok: false, error: 'prompt_too_large' });
   }
-  const result = await updateMessageListenerConfig(cachedLarkAppId, p.chatId, update);
+  const result = await updateMessageListenerConfig(cachedLarkAppId, p.chatId, update, await listenerCreatorForRequest(req, p.chatId));
   if (!result.ok) return jsonRes(res, ['prompt_required', 'sender_required', 'preflight_codex_required'].includes(result.reason) ? 400 : 500, { ok: false, error: result.reason });
   jsonRes(res, 200, { ok: true, listener: result.listener });
 }));
@@ -13966,7 +14024,12 @@ async function collectMessageListenerPreviewMatches(
   // Blank prompt => nothing worth previewing: findMessageListenerForChat never
   // matches it, even once enabled.
   if (!configured) return [];
-  const previewListener: MessageListenerConfig = { ...configured, enabled: true };
+  // Only the saved rule can supply personal authority. Unsaved preview changes
+  // produce a different revision and cannot execute as its creator.
+  const saved = resolveEffectiveMessageListener(bot, chatId);
+  const previewListener: MessageListenerConfig = { ...configured, enabled: true,
+    ...(saved?.creator ? { creator: saved.creator } : {}),
+    ...(saved?.executionRevision ? { executionRevision: saved.executionRevision } : {}) };
   const previewBot = {
     ...bot,
     config: {
@@ -14066,10 +14129,12 @@ ipcRoute('POST', '/api/message-listeners/:chatId/preview', requireBoundBot(async
 /** Receiver preview action options; history sender metadata is not this action's creator proof. */
 export function messageListenerRunPreviewTriggerOptions(triggerId: string, _receiverBot: string, match: {
   messageId: string; senderOpenId?: string; senderType?: 'user' | 'bot'; replyMode?: string; autoCloseAfterCompletion?: boolean;
+  execution?: MessageListenerExecution;
 }): NonNullable<Parameters<typeof triggerSessionTurn>[2]> {
   return {
     stableTurnId: triggerId,
     creatorBirthAlarm: 'run_preview_history_is_not_birth_event',
+    messageListenerExecution: retargetMessageListenerExecution(triggerId, match.execution),
     ...(match.replyMode === 'none' ? { messageListenerRun: { sourceMessageId: match.messageId, replyMode: 'none' as const } } : {}),
     messageListenerAutoClose: match.autoCloseAfterCompletion,
   };
@@ -14423,7 +14488,7 @@ ipcRoute('PUT', '/api/global-message-listener', requireBoundBot(async (req, res)
   const validation = validateMessageListenerUpdate(update);
   if (!validation.ok) return jsonRes(res, 400, { ok: false, error: validation.reason });
   if (update.prompt && Buffer.byteLength(update.prompt, 'utf-8') > MAX_MESSAGE_LISTENER_PROMPT_BYTES) return jsonRes(res, 400, { ok: false, error: 'prompt_too_large' });
-  const result = await updateGlobalMessageListenerConfig(cachedLarkAppId, update);
+  const result = await updateGlobalMessageListenerConfig(cachedLarkAppId, update, await listenerCreatorForRequest(req, ''));
   if (!result.ok) return jsonRes(res, result.reason === 'preflight_group_only' ? 400 : 500, { ok: false, error: result.reason });
   jsonRes(res, 200, { ok: true, listener: result.listener });
 }));
@@ -14457,7 +14522,7 @@ ipcRoute('PUT', '/api/group-message-listeners/:chatId', requireBoundBot(async (r
   if (update.prompt && Buffer.byteLength(update.prompt, 'utf-8') > MAX_MESSAGE_LISTENER_PROMPT_BYTES) {
     return jsonRes(res, 400, { ok: false, error: 'prompt_too_large' });
   }
-  const result = await saveCustomGroupMessageListener(cachedLarkAppId, p.chatId, update);
+  const result = await saveCustomGroupMessageListener(cachedLarkAppId, p.chatId, update, await listenerCreatorForRequest(req, p.chatId));
   if (!result.ok) return jsonRes(res, ['prompt_required', 'sender_required', 'preflight_codex_required'].includes(result.reason) ? 400 : 500, { ok: false, error: result.reason });
   // Answer from the same reads as GET: the page takes this as what the group now runs.
   jsonRes(res, 200, { ok: true, mode: getGroupMessageListenerMode(cachedLarkAppId, p.chatId), listener: getMessageListenerConfig(cachedLarkAppId, p.chatId) });
@@ -15240,6 +15305,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     oncallGroup: (() => { try { return getBot(cachedLarkAppId).config.oncallGroup ?? null; } catch { return null; } })(),
     steward: (() => { try { return getBot(cachedLarkAppId).config.steward ?? null; } catch { return null; } })(),
     taskRouting: (() => { try { return getBot(cachedLarkAppId).config.taskRouting ?? null; } catch { return null; } })(),
+    superAgent: (() => { try { return getBot(cachedLarkAppId).config.superAgent ?? null; } catch { return null; } })(),
     resolvedAllowedUsers: (() => { try { return [...getBot(cachedLarkAppId).resolvedAllowedUsers]; } catch { return []; } })(),
     oncallSelfImprovement: (() => { try { return getBot(cachedLarkAppId).config.oncallSelfImprovement ?? null; } catch { return null; } })(),
     ownerGroupFollow: (() => { try { return getBot(cachedLarkAppId).config.ownerGroupFollow ?? null; } catch { return null; } })(),
@@ -18706,7 +18772,7 @@ ipcRoute('POST', '/api/bot-config/reload', requireBoundBot(async (_req, res) => 
 ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) => {
   const body = await readJsonBodyOrBadJson<{
     mode?: unknown; workingDir?: unknown; autoWorktree?: unknown; autoWorktreeNotify?: unknown;
-    traceDir?: unknown; createTraceDir?: unknown;
+    traceDir?: unknown; createTraceDir?: unknown; traceBytedcli?: unknown;
   }>(req, res);
   if (body === BAD_JSON) return;
 
@@ -18726,6 +18792,9 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
   if (body.createTraceDir !== undefined && typeof body.createTraceDir !== 'boolean') {
     return jsonRes(res, 400, { ok: false, error: 'invalid_create_trace_dir' });
   }
+  if (body.traceBytedcli !== undefined && typeof body.traceBytedcli !== 'boolean') {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_trace_bytedcli' });
+  }
 
   // 非「关闭」模式必须给一个真实存在的目录。
   let resolvedPath = '';
@@ -18743,7 +18812,7 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
     if (!v.ok) return jsonRes(res, 400, { ok: false, error: v.error });
     resolvedTraceDir = v.resolvedPath;
   }
-  const r = await oncallStore.setWorkingDirMode(cachedLarkAppId, mode, workingDir, autoWorktree, body.autoWorktreeNotify, traceDir);
+  const r = await oncallStore.setWorkingDirMode(cachedLarkAppId, mode, workingDir, autoWorktree, body.autoWorktreeNotify, traceDir, body.traceBytedcli);
   if (!r.ok) return jsonRes(res, 400, r);
   return jsonRes(res, 200, {
     ok: true, mode,
@@ -18751,6 +18820,7 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
     defaultWorkingDirAutoWorktree: r.defaultWorkingDirAutoWorktree,
     defaultWorkingDirAutoWorktreeNotify: r.defaultWorkingDirAutoWorktreeNotify,
     defaultOncall: r.defaultOncall,
+    traceBytedcli: r.defaultOncall.traceBytedcli === true,
     resolvedPath: resolvedPath || undefined,
     resolvedTraceDir,
   });
@@ -19115,6 +19185,9 @@ export function startIpcServer(opts: {
     },
     internalSourcePolicy: appId => getBot(appId).config.triggerUserAuth,
     canTalk: (ds, openId, unionId) => canTalk(ds.larkAppId, ds.chatId, openId, undefined, unionId, ds.chatType),
+    canOperate: (ds, openId, unionId) => canOperate(ds.larkAppId, ds.chatId, openId, unionId),
+    messageListener: ds => resolveEffectiveMessageListener(getBot(ds.larkAppId), ds.chatId),
+    messageListenerGroupRevision: ds => getBot(ds.larkAppId).config.messageListenerGroupRevisions?.[ds.chatId],
     identity: resolveVerifiedUserIdentity, unionIdentity: resolveVerifiedUserIdentityByUnionId,
     schedule: (app, taskId) => scheduler.getScheduleAuthorityRecord(taskId, app),
     requestActorAuthorization:requestBrokerActorAuthorization,

@@ -66,6 +66,34 @@ it('shows the full trace path in the Oncall overview when enabled', async () => 
   expect(mounted!.root.findAllByProps({ title: traceDir })).toHaveLength(0);
 });
 
+it.each([true, false])('requires explicit confirmation when changing bytedcli capture to %s', async enabled => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const value = { ...bot, defaultOncall: { ...bot.defaultOncall!, traceBytedcli: !enabled } };
+  let modern = false;
+  const request = vi.fn(async (_method: string, _url: string, body: { traceBytedcli: boolean }) => ({
+    ok: true, status: 200,
+    body: {
+      ok: true,
+      defaultOncall: { ...bot.defaultOncall!, ...(modern && body.traceBytedcli ? { traceBytedcli: true } : {}) },
+      ...(modern ? { traceBytedcli: body.traceBytedcli } : {}),
+    },
+  }));
+  const patchBot = vi.fn();
+  await act(async () => {
+    mounted = TestRenderer.create(createElement(BotProfileRequestContext.Provider, { value: request as any },
+      createElement(WorkingDirSection, { bot: value, patchBot, putCardPref: vi.fn(), capabilities: { autoStart: false } as any })));
+  });
+  const root = mounted!.root;
+  await act(async () => root.findByProps({ 'data-input': 'oncallTraceBytedcli' }).props.onChange({ currentTarget: { checked: enabled } }));
+  const save = () => act(async () => root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
+  await save();
+  expect(patchBot).not.toHaveBeenCalled();
+  expect(root.findByProps({ 'data-status': '' }).children.join('')).toContain(t('botDefaults.oncallTraceBytedcliUnconfirmed'));
+  modern = true;
+  await save();
+  expect(patchBot).toHaveBeenCalledTimes(1);
+});
+
 it('checks and authorizes the unsaved draft, then rechecks once on focus', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const open = vi.fn();
@@ -751,4 +779,41 @@ it.each([true, false, undefined])('keeps the latest run result accurate on older
   await act(async () => { older.props.onClick(); });
   expect(request).toHaveBeenCalledWith('GET', expect.stringContaining('?before=page-2'), undefined, expect.anything());
   expect(doneCards()).toHaveLength(runHasProposal === false ? 1 : 0);
+});
+
+it('saves and clears source registry commands in Advanced settings', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const config = { enabled: true, time: '22:00', timezone: 'UTC', teamRole: true,
+    analyzer: { kind: 'isolated-cli' as const }, skillPaths: [] };
+  const enabledBot = { ...bot, oncallSelfImprovement: config };
+  let saved: typeof config & { skillRegistries?: Record<string, { latest: string[]; publish: string[] }> } = config;
+  const request = vi.fn(async (method: string, _url: string, body?: { config: typeof saved }) => {
+    if (method === 'PUT') saved = body!.config;
+    return { ok: true, body: { config: saved, available: true, candidates: [], proposals: [], run: null,
+      readiness: { state: 'ready', source: 'local', checkedAt: 1796731800000 } } };
+  });
+  await act(async () => {
+    mounted = TestRenderer.create(createElement(BotProfileRequestContext.Provider, { value: request as any },
+      createElement(OncallImprovementSection, { bot: enabledBot, active: true, patchBot: vi.fn() })));
+  });
+  const root = mounted!.root;
+  const field = () => root.findByProps({ 'data-oncall-skill-registries': true });
+  const save = () => root.findAllByType('button').find(node => node.children.includes(t('botDefaults.oncallV2SaveEnable')))!;
+  const edit = (value: string) => act(async () => field().props.onChange({ currentTarget: { value } }));
+  expect(field().props.value).toBe('');
+  await edit('{');
+  expect(save().props.disabled).toBe(true);
+  const registries = {
+    'example-registry': {
+      latest: ['/example/latest', '{name}'],
+      publish: ['/example/publish', '{name}', '{directory}', '{baseVersion}', '{version}'],
+    },
+  };
+  await edit(JSON.stringify(registries));
+  expect(save().props.disabled).toBe(false);
+  await act(async () => save().props.onClick());
+  expect(saved.skillRegistries).toEqual(registries);
+  await edit('');
+  await act(async () => save().props.onClick());
+  expect(saved.skillRegistries).toBeUndefined();
 });

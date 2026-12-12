@@ -21,7 +21,10 @@ export type SkillHash = { name: string; path: string } & (
  * relative path, so the caller can keep a snapshot that matches the hash.
  */
 export function hashTraceSkill(name: string, entrypoint: string, project: string | undefined,
-  contents?: Map<string, Buffer>): SkillHash {
+  contents?: Map<string, Buffer>, options?: {
+    executableFiles: Set<string>;
+    skip: (name: string) => boolean;
+  }): SkillHash {
   const root = dirname(entrypoint);
   const identity = { name, path: root };
   const files: Array<{ path: string; rel: string; size: number }> = [];
@@ -38,7 +41,7 @@ export function hashTraceSkill(name: string, entrypoint: string, project: string
       try {
         for (let entry; (entry = dir.readSync());) {
           if (++count > maxEntries) throw tooLarge;
-          if (ignored.has(entry.name)) continue;
+          if (ignored.has(entry.name) || options?.skip(entry.name)) continue;
           const stat = lstatSync(join(anchored, entry.name));
           const child = join(path, entry.name);
           const rel = prefix + entry.name;
@@ -52,28 +55,30 @@ export function hashTraceSkill(name: string, entrypoint: string, project: string
       } finally { dir.closeSync(); }
     } finally { closeSync(fd); }
   }
-  function read(path: string, budget: number): Buffer {
+  function read(path: string, budget: number, relativePath: string): Buffer {
     if (realpathSync(path) !== path) throw new Error('trace_skill_file_changed');
     const fd = openSync(path, constants.O_RDONLY | noFollow);
     try {
+      const stat = fstatSync(fd);
       if (process.platform === 'linux' && readlinkSync(`/proc/self/fd/${fd}`) !== path
-        || fstatSync(fd).nlink !== 1) throw new Error('trace_skill_file_changed');
+        || stat.nlink !== 1) throw new Error('trace_skill_file_changed');
       const content = readBoundedFileSync(fd, budget);
       if (!content) throw tooLarge;
+      if (stat.mode & 0o111) options?.executableFiles.add(relativePath);
       return content;
     } finally { closeSync(fd); }
   }
   try {
     if (root === sep || root === realpathSync(homedir()) || root === project
       || ['skills', '.agents', '.botmux', '.claude', '.codex'].includes(basename(root))) {
-      const content = read(entrypoint, maxBytes);
+      const content = read(entrypoint, maxBytes, basename(entrypoint));
       contents?.set(basename(entrypoint), content);
       return { name, path: entrypoint, scope: 'entrypoint', fileSha256: createHash('sha256').update(content).digest('hex') };
     }
     walk(root, '', 0);
     const hash = createHash('sha256');
     for (const file of files.sort((a, b) => a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0)) {
-      const content = read(file.path, file.size);
+      const content = read(file.path, file.size, file.rel);
       contents?.set(file.rel, content);
       hash.update(file.rel + '\0' + content.length + '\0').update(content);
     }

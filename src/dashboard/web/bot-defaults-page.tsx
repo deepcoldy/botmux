@@ -6604,6 +6604,7 @@ interface ImprovementView {
     coverage: ImprovementCoverage; evidence: EvidenceRef[]; hasSnapshot: boolean; error?: string;
     dropped?: Array<{ targetId: string; reason: string }>;
     notification: ImprovementProposal['notification']['state'];
+    publications?: ImprovementProposal['publications'];
     snapshot?: Array<{ kind: string; path?: string; existed: boolean; expectedNewSha256: string | null }>;
     edits: Array<{ targetId: string; kind: 'skill' | 'role'; path?: string; rationale: string; evidenceIds: string[]; diff: string }>;
   }>;
@@ -6762,12 +6763,24 @@ function toggleWeekday(weekdays: number[] | undefined, day: number): number[] | 
   return days.length === 7 ? undefined : days;
 }
 
+function skillRegistryJson(registries: OncallSelfImprovementConfig['skillRegistries']): string {
+  if (!registries) return '';
+  const rows = Object.entries(registries).map(([name, commands]) => [
+    `  ${JSON.stringify(name)}: {`,
+    `    "latest": ${JSON.stringify(commands.latest)},`,
+    `    "publish": ${JSON.stringify(commands.publish)}`,
+    '  }',
+  ].join('\n'));
+  return `{\n${rows.join(',\n')}\n}`;
+}
+
 function sameOncallImprovementConfig(a: OncallSelfImprovementConfig, b: OncallSelfImprovementConfig): boolean {
   return a.playbookSkillName === b.playbookSkillName && a.enabled === b.enabled && a.time === b.time && a.timezone === b.timezone && a.teamRole === b.teamRole
     && JSON.stringify(a.weekdays ?? null) === JSON.stringify(b.weekdays ?? null)
     && sameReviewPrompt(a.reviewPrompt, b.reviewPrompt)
     && JSON.stringify(a.analyzer) === JSON.stringify(b.analyzer)
     && JSON.stringify(a.expansion ?? null) === JSON.stringify(b.expansion ?? null)
+    && JSON.stringify(a.skillRegistries ?? null) === JSON.stringify(b.skillRegistries ?? null)
     && a.skillPaths.length === b.skillPaths.length && a.skillPaths.every(path => b.skillPaths.includes(path));
 }
 
@@ -6820,6 +6833,19 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
     analyzer: { kind: 'isolated-cli' }, teamRole: true, skillPaths: [], playbookSkillName: 'oncall-playbook',
   });
   const initialDraft = useRef(draft);
+  const [registryText, setRegistryText] = useState<string>();
+  const [registryJsonInvalid, setRegistryJsonInvalid] = useState(false);
+  const editRegistries = (value: string) => {
+    setRegistryText(value);
+    try {
+      const skillRegistries = value.trim() ? JSON.parse(value) : undefined;
+      if (skillRegistries !== undefined && (!skillRegistries || typeof skillRegistries !== 'object' || Array.isArray(skillRegistries))) {
+        throw new Error('invalid_skill_registries');
+      }
+      setDraft(current => ({ ...current, skillRegistries: skillRegistries && Object.keys(skillRegistries).length ? skillRegistries : undefined }));
+      setRegistryJsonInvalid(false);
+    } catch { setRegistryJsonInvalid(true); }
+  };
   const [template, setTemplate] = useState<string | null>();
   const [rolePreview, setRolePreview] = useState<string | null>();
   const [repairUrl, setRepairUrl] = useState<string>();
@@ -6935,6 +6961,8 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
       if (saved) {
         setView(result.body);
         if (result.body.config) setDraft(result.body.config);
+        setRegistryText(undefined);
+        setRegistryJsonInvalid(false);
         setAuthorization(null);
         patchBot(bot.larkAppId, { oncallSelfImprovement: result.body.config });
         setNotice(tr('botDefaults.oncallImproveSaved'));
@@ -6999,7 +7027,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
 
   const checked = authorization?.scopeKey === scopeKey ? authorization : null;
   const saved = view?.config ?? bot.oncallSelfImprovement;
-  const isDirty = !sameOncallImprovementConfig(saved ?? initialDraft.current, draft);
+  const isDirty = registryJsonInvalid || !sameOncallImprovementConfig(saved ?? initialDraft.current, draft);
   const savedReadiness = saved?.enabled && JSON.stringify(saved.expansion ?? null) === scopeKey ? view?.readiness : null;
   const readiness = checked?.readiness ?? savedReadiness;
   const diagnostics = checked ? checked.diagnostics : savedReadiness ? view?.diagnostics : undefined;
@@ -7050,7 +7078,8 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   // （已绑定状态下它也在 draft.skillPaths 里，只是不计入 selectedExistingCount）。
   const maxExistingSkills = playbookEnabled ? 11 : 12;
   const skillCapExceeded = selectedExistingCount > maxExistingSkills;
-  const saveReason = authDisabledReason || (!view ? tr('botDefaults.oncallImproveUnavailable') : invalidName
+  const saveReason = authDisabledReason || (!view ? tr('botDefaults.oncallImproveUnavailable')
+    : registryJsonInvalid ? tr('botDefaults.oncallV2SkillRegistryInvalid') : invalidName
     ? tr('botDefaults.oncallV2SkillFormat') : skillCapExceeded
       ? tr('botDefaults.oncallV2SelectedSkills', { count: selectedExistingCount, max: maxExistingSkills })
     : needsTarget ? tr('botDefaults.oncallImproveTargetRequired')
@@ -7342,6 +7371,15 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
               data-oncall-review-prompt-reset onClick={() => setDraft({ ...draft, reviewPrompt: undefined })}>{tV2('ReviewPromptReset')}</button>
           </div>
         </div>
+        <div className="oncall-v2-review-prompt">
+          <label><FieldTitle>{tV2('SkillRegistries')}</FieldTitle>
+            <textarea rows={6} maxLength={12 * 1024} disabled={disabled} spellCheck={false}
+              data-oncall-skill-registries aria-invalid={registryJsonInvalid}
+              value={registryText ?? skillRegistryJson(draft.skillRegistries)}
+              onChange={event => editRegistries(event.currentTarget.value)} />
+          </label>
+          <small>{tV2('SkillRegistriesHelp')}</small>
+        </div>
         <div className="oncall-improve-fields">
           <label><FieldTitle>{tr('botDefaults.oncallImproveTimezone')}</FieldTitle>
             <input value={draft.timezone} list="oncall-improvement-timezones" disabled={disabled} onChange={event => setDraft({ ...draft, timezone: event.currentTarget.value })} /></label>
@@ -7504,6 +7542,9 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
         <p>{new Date(proposal.createdAt).toLocaleString()} · {coverage}</p>
       </header>
       {proposal.error && <p role="status">{proposal.error}</p>}
+      {proposal.publications?.map(job => <p className="bd-section-note" key={job.targetId}>
+        {job.registry}/{job.name} {job.version} · {tr(`botDefaults.oncallV2SkillPublication.${job.status}`, { version: job.latestVersion ?? '' })}
+      </p>)}
       {proposal.dropped?.length ? <p className="bd-section-note" data-oncall-dropped>
         {tr('botDefaults.oncallImproveDropped', { count: proposal.dropped.length,
           detail: proposal.dropped.map(item => `${item.targetId}（${formatImprovementRunError(tr, item.reason)}）`).join('；') })}</p> : null}
@@ -7578,6 +7619,7 @@ export function WorkingDirSection(props: {
   const [mode, setMode] = useState(initial.mode);
   const [workingDir, setWorkingDir] = useState(initial.workingDir);
   const [oncallTraceDir, setOncallTraceDir] = useState(bot.defaultOncall?.traceDir ?? '');
+  const [oncallTraceBytedcli, setOncallTraceBytedcli] = useState(bot.defaultOncall?.traceBytedcli === true);
   const [autoWorktree, setAutoWorktree] = useState(bot.defaultWorkingDirAutoWorktree === true);
   const [autoWorktreeNotify, setAutoWorktreeNotify] = useState(bot.defaultWorkingDirAutoWorktreeNotify !== false);
   const [status, setStatus] = useState<StatusMessage>(null);
@@ -7598,7 +7640,8 @@ export function WorkingDirSection(props: {
   ]);
   useEffect(() => {
     setOncallTraceDir(bot.defaultOncall?.traceDir ?? '');
-  }, [bot.larkAppId, bot.defaultOncall?.traceDir]);
+    setOncallTraceBytedcli(bot.defaultOncall?.traceBytedcli === true);
+  }, [bot.larkAppId, bot.defaultOncall?.traceDir, bot.defaultOncall?.traceBytedcli]);
 
   async function save(): Promise<void> {
     setStatus(null);
@@ -7614,7 +7657,7 @@ export function WorkingDirSection(props: {
         workingDir: dir,
         autoWorktree: nextAutoWorktree,
         autoWorktreeNotify,
-        ...(mode === 'oncall' ? { traceDir: oncallTraceDir.trim(), createTraceDir: true } : {}),
+        ...(mode === 'oncall' ? { traceDir: oncallTraceDir.trim(), createTraceDir: true, traceBytedcli: oncallTraceBytedcli } : {}),
       }),
       setStatus,
       setBusy,
@@ -7627,6 +7670,10 @@ export function WorkingDirSection(props: {
         if (autoWorktreeNotify !== (bot.defaultWorkingDirAutoWorktreeNotify !== false)
           && confirmedNotify !== autoWorktreeNotify) {
           throw new Error(tr('botDefaults.autoWorktreeNotifyUnconfirmed'));
+        }
+        if (mode === 'oncall' && oncallTraceBytedcli !== (bot.defaultOncall?.traceBytedcli === true)
+          && body.traceBytedcli !== oncallTraceBytedcli) {
+          throw new Error(tr('botDefaults.oncallTraceBytedcliUnconfirmed'));
         }
         patchBot(providerBotKey(bot), {
           defaultOncall: body.defaultOncall ?? bot.defaultOncall,
@@ -7647,6 +7694,7 @@ export function WorkingDirSection(props: {
         mode={mode}
         workingDir={workingDir}
         oncallTraceDir={oncallTraceDir}
+        oncallTraceBytedcli={oncallTraceBytedcli}
         autoWorktree={autoWorktree}
         autoWorktreeNotify={autoWorktreeNotify}
         disabled={busy}
@@ -7654,6 +7702,7 @@ export function WorkingDirSection(props: {
           if (patch.mode !== undefined) setMode(patch.mode);
           if (patch.workingDir !== undefined) setWorkingDir(patch.workingDir);
           if (patch.oncallTraceDir !== undefined) setOncallTraceDir(patch.oncallTraceDir);
+          if (patch.oncallTraceBytedcli !== undefined) setOncallTraceBytedcli(patch.oncallTraceBytedcli);
           if (patch.autoWorktree !== undefined) setAutoWorktree(patch.autoWorktree);
           if (patch.autoWorktreeNotify !== undefined) setAutoWorktreeNotify(patch.autoWorktreeNotify);
         }}
@@ -7688,10 +7737,12 @@ export function WorkingDirModeFields(props: {
   workingDir: string;
   /** Bot-only field. Agent workspace profiles do not manage trace roots. */
   oncallTraceDir?: string;
+  /** Bot-only forensic capture of bytedcli invocations under the trace root. */
+  oncallTraceBytedcli?: boolean;
   autoWorktree: boolean;
   autoWorktreeNotify?: boolean;
   disabled?: boolean;
-  onChange(patch: { mode?: WorkingDirMode; workingDir?: string; oncallTraceDir?: string; autoWorktree?: boolean; autoWorktreeNotify?: boolean }): void;
+  onChange(patch: { mode?: WorkingDirMode; workingDir?: string; oncallTraceDir?: string; oncallTraceBytedcli?: boolean; autoWorktree?: boolean; autoWorktreeNotify?: boolean }): void;
   /** 模式组标题行右侧的附加内容（如保存状态）。 */
   children?: ReactNode;
 }) {
@@ -7756,6 +7807,13 @@ export function WorkingDirModeFields(props: {
           <small>{tr('botDefaults.oncallTraceDirHelp')}</small>
         </div>
       </div>}
+      {mode === 'oncall' && props.oncallTraceBytedcli !== undefined && <label className="toggle-row" data-input="oncallTraceBytedcliRow">
+        <input type="checkbox" data-input="oncallTraceBytedcli" checked={props.oncallTraceBytedcli === true} disabled={disabled} onChange={event => props.onChange({ oncallTraceBytedcli: event.currentTarget.checked })} />
+        <span className="switch" aria-hidden="true" />
+        <span className="toggle-tx">
+          <strong><FieldTitle help={tr('botDefaults.oncallTraceBytedcliHelp')}>{tr('botDefaults.oncallTraceBytedcli')}</FieldTitle></strong>
+        </span>
+      </label>}
       {props.supportsAutoWorktree!==false?<label className="toggle-row" data-wd-worktree-row hidden={mode !== 'default'}>
         <input type="checkbox" data-input="autoWorktree" checked={autoWorktree} disabled={disabled} onChange={event => props.onChange({ autoWorktree: event.currentTarget.checked })} />
         <span className="switch" aria-hidden="true" />
