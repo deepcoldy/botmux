@@ -108,6 +108,13 @@ export interface SuperAgentConfig {
   stickySingleActiveWindowMs?: number;
 }
 
+export interface SuperAgentWorkerTurnClaim {
+  /** 工单内单调递增的持久代际；同一路由事件恢复时沿用原值。 */
+  generation: number;
+  /** 投递幂等键同时作为 Worker 回合 fencing token。 */
+  turnId: string;
+}
+
 export interface SuperAgentTicket {
   ticketId: string;
   routerAppId: string;
@@ -124,6 +131,11 @@ export interface SuperAgentTicket {
   /** 飞书话题 ID（omt_...），用于拼接点击直达子话题的 threadAppLink。 */
   workerThreadId?: string;
   workerSessionId?: string;
+  /** 当前已认领的 Worker 回合代际与 fencing token；legacy 工单从 0/空开始。 */
+  activeWorkerGeneration: number;
+  activeWorkerTurnId?: string;
+  /** 最近把工单推进为 done 的代际；用于区分「本回合已完成」与「新回合重开」。 */
+  completedWorkerGeneration?: number;
   workingDir?: string;
   createdAt: number;
   updatedAt: number;
@@ -163,6 +175,8 @@ export interface SuperAgentRoutingEvent {
   leaseAttempt?: number;
   /** 多目标直通中已成功交接的工单；partial failed 重投只补剩余目标。 */
   deliveredTicketIds?: string[];
+  /** 每个目标工单在首次认领先分配的持久回合代际；恢复重放不得重新分配。 */
+  workerTurns?: Record<string, SuperAgentWorkerTurnClaim>;
   handbackCount: number;
   detail?: string;
   createdAt: number;
@@ -216,6 +230,8 @@ export interface SuperAgentExternalTurn {
   deliveryAttempts: number;
   /** 精确负责该请求的 Worker 回合；relay 只结算这一请求，不误结其它排队请求。 */
   workerTurnId?: string;
+  /** 首次绑定 Worker 时分配的持久代际；同一 requestId 重投必须沿用。 */
+  workerGeneration?: number;
   replyText?: string;
   error?: string;
   createdAt: number;

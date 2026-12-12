@@ -730,6 +730,10 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       detail: decision.reason,
       leaseOwner: deliveryLeaseOwner,
       recoveryPayload: serializeInboundRecovery(message, resolvedAttachments),
+      turnClaims: decision.tickets.map(ticket => ({
+        ticketId: ticket.ticketId,
+        turnId: `sa-pt:${message.messageId}:${ticket.ticketId}`,
+      })),
       now: ts,
     });
     if (!claim.claimed) {
@@ -754,6 +758,11 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       const workerAppId = fresh.workerAppId ?? deps.larkAppId;
       const workerChatId = fresh.workerChatId!;
       const workerThreadRoot = fresh.workerThreadRoot;
+      const turnClaim = claim.event.workerTurns?.[fresh.ticketId];
+      if (!turnClaim) {
+        errors.push(`${fresh.ticketId}: 缺少持久 Worker 回合代际`);
+        continue;
+      }
       const prompt = formatPassthroughWorkerPrompt({
         ticket: fresh,
         reason: decision.reason,
@@ -772,7 +781,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           workerChatId,
           workerThreadRoot,
           workerSessionId: fresh.workerSessionId,
-          turnId: `sa-pt:${message.messageId}:${fresh.ticketId}`,
+          turnId: turnClaim.turnId,
           prompt,
           ownerOpenId: workerAppId === deps.larkAppId ? (message.senderOpenId ?? fresh.ownerOpenId) : undefined,
         });
@@ -783,10 +792,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         const routed = db.markRoutedIfActive(deps.larkAppId, fresh.ticketId, {
           ...(res.sessionId ? { workerSessionId: res.sessionId } : {}),
           sourceMessageId: message.messageId,
+          workerTurnId: turnClaim.turnId,
+          workerGeneration: turnClaim.generation,
           allowDoneReopen: true,
-          // 崩溃/租约恢复会重放同一 messageId：若该回合已把工单重新推进到 done，
-          // 同源重放不得再把 done 翻回 running（新真人消息的 messageId 不同，仍正常重开）。
-          requireNewSourceForDoneReopen: true,
           now: now(),
         });
         // 将用户自己的这条全局消息也登记为 anchor_msg，方便后续直接引用链式直通；
@@ -999,13 +1007,14 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     }
   }
 
-  function bindExternalRequestOrThrow(req: SuperAgentCliRequest, ticketId: string, nowMs: number, workerTurnId: string): void {
+  function bindExternalRequestOrThrow(req: SuperAgentCliRequest, ticketId: string, nowMs: number, workerTurnId: string): SuperAgentExternalTurn | undefined {
     const requestId = req.externalRequestId?.trim();
-    if (!requestId) return;
+    if (!requestId) return undefined;
     const bound = getStore().bindExternalTurnTicket(deps.larkAppId, requestId, ticketId, nowMs, workerTurnId);
     if (!bound) {
       throw new SuperAgentError(409, 'external_turn_not_pending', `外部请求 ${requestId} 在绑定期间已结算或不存在`);
     }
+    return bound;
   }
 
   async function executeRouteAction(req: SuperAgentCliRequest, caller: SuperAgentCliCaller): Promise<Record<string, unknown>> {
@@ -1026,6 +1035,13 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       : routerState?.lastOriginChatId === effectiveOriginChatId
         ? routerState.lastOriginMessageId
         : caller.rootMessageId;
+    const externalRequestId = req.externalRequestId?.trim();
+    const priorExternalTurn = externalRequestId ? db.getExternalTurn(deps.larkAppId, externalRequestId) : undefined;
+    const externalWorkerTurnId = externalRequestId
+      ? (priorExternalTurn?.workerTurnId && priorExternalTurn.workerTurnId !== `sa-ext-router:${externalRequestId}`
+          ? priorExternalTurn.workerTurnId
+          : `sa-ext:${externalRequestId}`)
+      : undefined;
 
     if (req.adoptSessionId?.trim()) {
       const adoptId = req.adoptSessionId.trim();
@@ -1098,7 +1114,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         ...(req.externalRequestId?.trim() ? { externalRequestId: req.externalRequestId.trim() } : {}),
         ...(req.externalChatId?.trim() ? { externalChatId: req.externalChatId.trim() } : {}),
         ...(req.externalRefId?.trim() ? { externalThreadId: req.externalRefId.trim() } : {}),
-        workerTurnId: ticketId => `sa-adopt:${ticketId}:${ts}`,
+        workerTurnId: ticketId => externalWorkerTurnId ?? `sa-adopt:${ticketId}:${ts}`,
         now: ts,
       });
       if (!adopted.ok) {
@@ -1114,7 +1130,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       }
       const ticket = adopted.ticket;
       const reusedTicket = adopted.reused;
-      const adoptTurnId = `sa-adopt:${ticket.ticketId}:${ts}`;
+      const adoptedExternalTurn = externalRequestId ? db.getExternalTurn(deps.larkAppId, externalRequestId) : undefined;
+      const adoptTurnId = adoptedExternalTurn?.workerTurnId ?? externalWorkerTurnId ?? ticket.activeWorkerTurnId ?? `sa-adopt:${ticket.ticketId}:${ts}`;
+      const adoptGeneration = adoptedExternalTurn?.workerGeneration ?? ticket.activeWorkerGeneration;
 
       const workerPrompt = [
         renderSuperAgentWorkerContextBlock(ticket),
@@ -1140,15 +1158,24 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         });
         if (res.sessionId) {
           sessionId = res.sessionId;
-          db.updateTicket(deps.larkAppId, ticket.ticketId, { workerSessionId: res.sessionId, now: now() });
+          db.updateWorkerSessionForTurn(
+            deps.larkAppId,
+            ticket.ticketId,
+            adoptTurnId,
+            adoptGeneration,
+            res.sessionId,
+            now(),
+          );
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        db.updateTicket(deps.larkAppId, ticket.ticketId, {
-          status: 'waiting',
-          summary: truncateField(`中途桥接投递失败：${msg}`, SUPERAGENT_LIMITS.maxSummaryChars),
-          now: now(),
-        });
+        db.failTicketTurnIfCurrent(
+          deps.larkAppId,
+          ticket.ticketId,
+          adoptTurnId,
+          truncateField(`中途桥接投递失败：${msg}`, SUPERAGENT_LIMITS.maxSummaryChars),
+          now(),
+        );
         throw new SuperAgentError(
           502,
           'worker_dispatch_failed',
@@ -1266,7 +1293,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         });
       }
 
-      // 2. 原子建单 + 写初始订阅
+      // 2. 原子建单 + 写初始订阅；external 全链路复用账本中的稳定 Worker token。
       const created = db.createTicketWithExternalBinding({
         routerAppId: deps.larkAppId,
         title,
@@ -1284,14 +1311,14 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         ...(req.externalRequestId?.trim() ? { externalRequestId: req.externalRequestId.trim() } : {}),
         ...(req.externalChatId?.trim() ? { externalChatId: req.externalChatId.trim() } : {}),
         ...(req.externalRefId?.trim() ? { externalThreadId: req.externalRefId.trim() } : {}),
-        workerTurnId: ticketId => `sa-init:${ticketId}:${ts}`,
+        workerTurnId: ticketId => externalWorkerTurnId ?? `sa-init:${ticketId}:${ts}`,
         now: ts,
       });
       if (!created.ok) {
         throw new SuperAgentError(409, created.reason, '外部请求在建单期间已结算，已回滚本次工单与订阅');
       }
-      const ticket = created.ticket;
-      const initialWorkerTurnId = `sa-init:${ticket.ticketId}:${ts}`;
+      const initialWorkerTurnId = externalWorkerTurnId ?? `sa-init:${created.ticket.ticketId}:${ts}`;
+      const ticket = db.beginTicketTurn(deps.larkAppId, created.ticket.ticketId, initialWorkerTurnId) ?? created.ticket;
 
       // 3. 投递首轮任务给 Worker Thread
       const workerPrompt = [
@@ -1315,15 +1342,24 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         });
         sessionId = res.sessionId;
         if (sessionId) {
-          db.updateTicket(deps.larkAppId, ticket.ticketId, { workerSessionId: sessionId, now: now() });
+          db.updateWorkerSessionForTurn(
+            deps.larkAppId,
+            ticket.ticketId,
+            initialWorkerTurnId,
+            ticket.activeWorkerGeneration,
+            sessionId,
+            now(),
+          );
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        db.updateTicket(deps.larkAppId, ticket.ticketId, {
-          status: 'waiting',
-          summary: truncateField(`首次派发失败：${msg}`, SUPERAGENT_LIMITS.maxSummaryChars),
-          now: now(),
-        });
+        db.failTicketTurnIfCurrent(
+          deps.larkAppId,
+          ticket.ticketId,
+          initialWorkerTurnId,
+          truncateField(`首次派发失败：${msg}`, SUPERAGENT_LIMITS.maxSummaryChars),
+          now(),
+        );
         throw new SuperAgentError(
           502,
           'worker_dispatch_failed',
@@ -1394,6 +1430,20 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       throw new SuperAgentError(409, 'ticket_unbound', `工单 ${ticketId} 未绑定 Worker Thread`);
     }
 
+    const routeTurnId = externalWorkerTurnId ?? `sa-route:${ticket.ticketId}:${ts}`;
+    let turnGeneration: number;
+    if (req.externalRequestId?.trim()) {
+      const bound = bindExternalRequestOrThrow(req, ticket.ticketId, now(), routeTurnId)!;
+      if (bound.workerGeneration === undefined) {
+        throw new SuperAgentError(409, 'worker_turn_claim_failed', `工单 ${ticketId} 无法分配持久 Worker 回合代际`);
+      }
+      turnGeneration = bound.workerGeneration;
+    } else {
+      const claimed = db.beginTicketTurn(deps.larkAppId, ticket.ticketId, routeTurnId);
+      if (!claimed) throw new SuperAgentError(409, 'ticket_not_active', `工单 ${ticketId} 已关闭，无法继续路由`);
+      turnGeneration = claimed.activeWorkerGeneration;
+    }
+
     const workerAppId = ticket.workerAppId ?? deps.larkAppId;
     const prompt = [
       `[Super-Agent 路由追问 | 工单 ${ticket.ticketId}（${ticket.title}）]`,
@@ -1408,7 +1458,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       workerChatId: ticket.workerChatId!,
       workerThreadRoot: ticket.workerThreadRoot,
       workerSessionId: ticket.workerSessionId,
-      turnId: `sa-route:${ticket.ticketId}:${ts}`,
+      turnId: routeTurnId,
       prompt,
       ownerOpenId: workerAppId === deps.larkAppId ? (caller.ownerOpenId ?? ticket.ownerOpenId) : undefined,
     });
@@ -1417,17 +1467,16 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       ...(res.sessionId ? { workerSessionId: res.sessionId } : {}),
       ...(req.originChatId ? { originChatId: effectiveOriginChatId } : {}),
       ...(routeSourceMessageId ? { sourceMessageId: routeSourceMessageId } : {}),
+      workerTurnId: routeTurnId,
+      workerGeneration: turnGeneration,
       allowDoneReopen: true,
       now: now(),
     });
     if (!updated) {
-      throw new SuperAgentError(409, 'ticket_not_active', `工单 ${ticketId} 在投递期间已关闭，停止后续回执与订阅变更`);
+      throw new SuperAgentError(409, 'stale_worker_turn', `工单 ${ticketId} 已关闭或已被更新回合接管，停止旧回合回执与订阅变更`);
     }
     if (req.externalChatId?.trim() && req.externalRefId?.trim()) {
       db.subscribe(deps.larkAppId, updated.ticketId, 'external', req.externalChatId.trim(), req.externalRefId.trim(), now());
-    }
-    if (req.externalRequestId?.trim()) {
-      bindExternalRequestOrThrow(req, updated.ticketId, now(), `sa-route:${updated.ticketId}:${ts}`);
     }
 
     await mirrorToWorkerSubThread(updated, {
@@ -1517,22 +1566,30 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         globalMessageId: priorReceipt.globalMessageId,
         anchorSubscribed: isTicketReusableStatus(ticket.status),
         deduplicated: true,
+        ...(ticket.activeWorkerTurnId && ticket.activeWorkerTurnId !== relayTurnId ? { staleTurn: true } : {}),
       };
     }
     let resolvedThreadId = ticket.workerThreadId;
     if (!resolvedThreadId && ticket.workerThreadRoot) {
       resolvedThreadId = await tryResolveThreadId(ticket.workerThreadRoot);
     }
-    const updated = db.updateTicket(deps.larkAppId, ticket.ticketId, {
-      // 迟到的 Worker 结果可以留痕，但 closed/done 终态绝不被 in_progress 复活。
-      ...(mappedStatus && isTicketActiveStatus(ticket.status) ? { status: mappedStatus } : {}),
-      ...(resolvedThreadId && !ticket.workerThreadId ? { workerThreadId: resolvedThreadId } : {}),
+    const application = db.applyRelayForTurn(deps.larkAppId, ticket.ticketId, {
+      ...(relayTurnId ? { workerTurnId: relayTurnId } : {}),
+      ...(mappedStatus ? { status: mappedStatus } : {}),
       summary: truncateField(content, SUPERAGENT_LIMITS.maxSummaryChars),
-      lastRoutedAt: ts,
+      ...(resolvedThreadId && !ticket.workerThreadId ? { workerThreadId: resolvedThreadId } : {}),
       now: ts,
-    })!;
+    });
+    if (!application) throw new SuperAgentError(404, 'ticket_not_found', `未找到工单 ${ticket.ticketId}`);
+    if (application.turnRequired) {
+      throw new SuperAgentError(409, 'worker_turn_required', `工单 ${ticket.ticketId} 已启用回合代际，relay 必须携带当前 Worker turnId`);
+    }
+    const updated = application.ticket;
+    const staleTurn = application.stale;
 
-    const statusBadge = req.status === 'completed' || mappedStatus === 'done'
+    const statusBadge = staleTurn
+      ? '↩ 较早回合回传'
+      : req.status === 'completed' || mappedStatus === 'done'
       ? '✅ 完成'
       : req.status === 'blocked' || req.status === 'failed' || mappedStatus === 'waiting'
         ? '⏸ 需关注'
@@ -1551,6 +1608,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       content,
       brand: brand(),
       autoRelay: req.autoRelay === true,
+      stale: staleTurn,
     });
     const relayUuid = relayTurnId && relaySessionId
       ? stableSuperAgentUuid(['relay', deps.larkAppId, relaySessionId, relayTurnId])
@@ -1576,9 +1634,10 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         globalMessageId: recordedReceipt.receipt.globalMessageId,
         anchorSubscribed: isTicketReusableStatus(updated.status),
         deduplicated: true,
+        staleTurn,
       };
     }
-    if (!req.autoRelay) {
+    if (!req.autoRelay && !staleTurn) {
       noteExplicitCallback(deps.larkAppId, updated.ticketId, ts);
     }
     // 闭环关键：回传消息立即登记为 anchor_msg，并按精确 Worker turn 结算 external 请求。
@@ -1592,6 +1651,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         status: req.status,
         content,
         globalMessageId,
+        stale: staleTurn,
       });
       const mirrorFallbackText = `📤 [已回传主入口 · ${updated.ticketId}] ${statusBadge}\n${content}\n（主入口 ${updated.originChatId}，消息 ${globalMessageId}）`;
       mirrorMessageId = await replyCardWithTextFallback(
@@ -1612,6 +1672,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       globalMessageId,
       ...(mirrorMessageId ? { mirrorMessageId } : {}),
       anchorSubscribed: isTicketReusableStatus(updated.status),
+      staleTurn,
     };
   }
 
@@ -2001,7 +2062,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
             String(forwarded.body.message ?? forwarded.body.error ?? '跨 Bot 回调 Router 失败'),
           );
         }
-        noteExplicitCallback(bound.routerAppId, bound.ticketId, now());
+        if (forwarded.body.staleTurn !== true) {
+          noteExplicitCallback(bound.routerAppId, bound.ticketId, now());
+        }
         return forwarded.body;
       }
 
@@ -2216,6 +2279,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       if (!claimedRoute.created) return externalResult(claimedRoute.turn);
       const turn = claimedRoute.turn;
       const workerAppId = matchedTicket.workerAppId ?? deps.larkAppId;
+      if (turn.workerGeneration === undefined) {
+        throw new SuperAgentError(409, 'worker_turn_claim_failed', `工单 ${matchedTicket.ticketId} 无法分配持久 Worker 回合代际`);
+      }
       const prompt = formatPassthroughWorkerPrompt({
         ticket: matchedTicket,
         reason: tagged ? 'explicit_tag' : 'subscribed_thread',
@@ -2241,14 +2307,18 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         const routed = db.markRoutedIfActive(deps.larkAppId, matchedTicket.ticketId, {
           ...(res.sessionId ? { workerSessionId: res.sessionId } : {}),
           sourceMessageId: `external:${requestId}`,
+          workerTurnId: `sa-ext:${requestId}`,
+          workerGeneration: turn.workerGeneration,
           allowDoneReopen: true,
           now: now(),
         });
-        if (!routed) {
+        const latestTicket = db.getTicket(deps.larkAppId, matchedTicket.ticketId);
+        if (!routed && (!latestTicket || latestTicket.status === 'closed')) {
           throw new SuperAgentError(409, 'ticket_not_active', `工单 ${matchedTicket.ticketId} 在投递期间已关闭`);
         }
+        const deliveredTicket = routed ?? latestTicket!;
         db.subscribe(deps.larkAppId, matchedTicket.ticketId, 'external', externalChatId, externalThreadId, ts);
-        await mirrorToWorkerSubThread(routed, {
+        await mirrorToWorkerSubThread(deliveredTicket, {
           label: '外部渠道直通',
           body: strippedText,
           senderName: payload.senderName,

@@ -509,12 +509,16 @@ export function buildSuperAgentRelayCard(input: {
   content: string;
   brand?: Brand;
   autoRelay?: boolean;
+  /** 旧代际结果只留痕，不得渲染成当前工单的绿色完成卡。 */
+  stale?: boolean;
 }): string {
-  const { ticket, status, content, brand = 'feishu', autoRelay = false } = input;
-  const isDone = status === 'completed' || ticket.status === 'done';
-  const isWarn = status === 'blocked' || status === 'failed' || ticket.status === 'waiting';
+  const { ticket, status, content, brand = 'feishu', autoRelay = false, stale = false } = input;
+  const isDone = !stale && (status === 'completed' || ticket.status === 'done');
+  const isWarn = !stale && (status === 'blocked' || status === 'failed' || ticket.status === 'waiting');
   const template = isDone ? 'green' : isWarn ? 'orange' : 'blue';
-  const badge = autoRelay
+  const badge = stale
+    ? '↩ 较早回合回传'
+    : autoRelay
     ? (isWarn ? '⏸ 需关注（自动同步）' : '🤖 自动同步')
     : (isDone ? '✅ 已完成' : isWarn ? '⏸ 需关注' : '🔄 进展更新');
   const jumpLink = buildSuperAgentThreadJumpMarkdown(ticket, brand);
@@ -549,12 +553,13 @@ export function buildSuperAgentRelayMirrorCard(input: {
   status?: string;
   content: string;
   globalMessageId: string;
+  stale?: boolean;
 }): string {
-  const { ticket, status, content, globalMessageId } = input;
-  const isDone = status === 'completed' || ticket.status === 'done';
-  const isWarn = status === 'blocked' || status === 'failed' || ticket.status === 'waiting';
+  const { ticket, status, content, globalMessageId, stale = false } = input;
+  const isDone = !stale && (status === 'completed' || ticket.status === 'done');
+  const isWarn = !stale && (status === 'blocked' || status === 'failed' || ticket.status === 'waiting');
   const template = isDone ? 'green' : isWarn ? 'orange' : 'blue';
-  const badge = isDone ? '✅ 已完成' : isWarn ? '⏸ 需关注' : '🔄 进展更新';
+  const badge = stale ? '↩ 较早回合回传' : isDone ? '✅ 已完成' : isWarn ? '⏸ 需关注' : '🔄 进展更新';
   return JSON.stringify({
     schema: '2.0',
     config: {},
