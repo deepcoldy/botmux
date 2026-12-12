@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { ControlCsrfTokens } from '../src/dashboard/control-csrf.js';
 import { handleSchedulePersonalRunAuthorizationProxy } from '../src/dashboard/schedule-personal-run-authorization-api.js';
 import type { DashboardRequestIdentity } from '../src/dashboard/request-identity.js';
+import { registerPlatformTunnelBridge } from '../src/platform/tunnel-peers.js';
 
 const manager: DashboardRequestIdentity = { kind: 'legacy-dashboard', userId: 'owner', authSessionId: 'session',
   expiresAt: Number.MAX_SAFE_INTEGER, previewCapability: 'operate', canManageHost: true };
@@ -31,6 +32,45 @@ async function run(method: string, opts: { manager?: boolean; csrf?: boolean; fo
 }
 
 describe('scheduled personal authorization Dashboard boundary', () => {
+  it('uses a CSRF-bound POST status query and forwards it as a cancellable read', async () => {
+    const tokens = new ControlCsrfTokens();
+    const req = Readable.from(['{}']) as unknown as IncomingMessage;
+    req.method = 'POST'; req.headers = { host: 'dashboard.test', origin: 'http://dashboard.test',
+      'x-botmux-csrf': tokens.mint(manager.authSessionId), 'x-botmux-actor': 'on_verified_person' };
+    Object.defineProperty(req, 'socket', { value: { remoteAddress:'127.0.0.1',remotePort:51991 } });
+    const release = registerPlatformTunnelBridge(51991);
+    let status = 0;
+    const res = Object.assign(new EventEmitter(), { writeHead: (value: number) => { status=value; }, end: () => {}, setHeader: () => {} });
+    const calls: Array<{ path: string; init: RequestInit }> = [];
+    let handled: boolean;
+    try { handled = await handleSchedulePersonalRunAuthorizationProxy(req, res as unknown as ServerResponse,
+      new URL('http://dashboard.test/api/bots/cli_task/schedules/task01/personal-run-authorization/status'), {
+        proxyToDaemon: async (_app, path, init) => { calls.push({ path, init }); return Response.json({ ok: true }); },
+        readJsonBody: async () => ({}),
+      }, manager, tokens, true); } finally { release(); }
+    expect(handled).toBe(true); expect(status).toBe(200);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ path: '/api/schedules/task01/personal-run-authorization', init: { method: 'GET' } });
+    expect(calls[0]!.init.signal).toBeInstanceOf(AbortSignal);
+    expect(calls[0]!.init.body).toBeUndefined();
+    expect(new Headers(calls[0]!.init.headers).get('x-botmux-schedule-creator-union-id')).toBe('on_verified_person');
+  });
+  it('rejects status POST requests without CSRF and client-selected actors', async () => {
+    const tokens = new ControlCsrfTokens();
+    for (const supplied of [false, true]) {
+      const req = Readable.from(['{}']) as unknown as IncomingMessage;
+      req.method='POST'; req.headers={ host:'dashboard.test', origin:'http://dashboard.test',
+        ...(supplied ? {'x-botmux-csrf':tokens.mint(manager.authSessionId)} : {}) };
+      let status=0, calls=0;
+      const res=Object.assign(new EventEmitter(),{writeHead:(value:number)=>{status=value;},end:()=>{},setHeader:()=>{}});
+      const handled=await handleSchedulePersonalRunAuthorizationProxy(req,res as unknown as ServerResponse,
+        new URL('http://dashboard.test/api/bots/cli_task/schedules/task01/personal-run-authorization/status'),{
+          proxyToDaemon:async()=>{calls++;return Response.json({ok:true});},
+          readJsonBody:async()=>({actor:'on_forged'}),
+        },manager,tokens,true);
+      expect(handled).toBe(true); expect(status).toBe(supplied ? 400 : 403); expect(calls).toBe(0);
+    }
+  });
   it.each(['GET', 'PUT'])('requires host-management permission for %s', async method => {
     const result = await run(method, { manager: false, csrf: true });
     expect(result.status).toBe(403); expect(result.calls).toEqual([]);

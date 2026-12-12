@@ -45,7 +45,10 @@ export function SchedulePersonalRunAuthorizationDialog(props: {
     if (!open) return;
     const controller = new AbortController();
     setLoading(true); setError(null); setAuthorization(null);
-    void requestJson(url, { signal: controller.signal, cache: 'no-store' }).then(body => {
+    // The platform sends POST through its authenticated tunnel. GET can use
+    // its direct LAN shortcut, where the person's header cannot be trusted.
+    void requestJson(url + '/status', { method: 'POST', body: '{}', headers: controlCsrfHeaders(),
+      signal: controller.signal, cache: 'no-store' }).then(body => {
       const value = authorizationResponse(body);
       if (epoch.current === generation) setAuthorization(value);
     }).catch(() => {

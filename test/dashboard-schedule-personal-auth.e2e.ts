@@ -53,6 +53,9 @@ describe('schedule personal execution consent dialog', () => {
   afterEach(async () => { await page?.close(); });
 
   it('sends only the reviewed task and revision and shows confirmed grant and revoke', async () => {
+    const read = await page.evaluate(() => (window as any).calls[0]);
+    expect(read).toMatchObject({ url:'/api/bots/cli_task/schedules/task01/personal-run-authorization/status',
+      method:'POST',body:{},csrf:'test-ticket' });
     await page.locator('[data-action="personal-auth-enable"]').click();
     await expect.poll(() => page.locator('[data-action="personal-auth-revoke"]').isEnabled()).toBe(true);
     const writes = await page.evaluate(() => (window as any).calls.filter((c:any) => c.method === 'PUT'));
@@ -85,11 +88,11 @@ describe('schedule personal execution consent dialog', () => {
     await page.locator('[data-action="personal-auth-enable"]').click();
     expect((await page.evaluate(() => (window as any).calls.find((c:any) => c.method==='PUT'))).body.taskKey).toBe('sha256:'+'b'.repeat(64));
   });
-  it('reconciles a lost mutation response through GET without retrying the write', async () => {
+  it('reconciles a lost mutation response through a status query without retrying the write', async () => {
     await page.evaluate(() => { (window as any).uncertainWrite=true; });
     await page.locator('[data-action="personal-auth-enable"]').click();
     await expect.poll(() => page.locator('[data-action="personal-auth-revoke"]').isEnabled()).toBe(true);
-    expect((await page.evaluate(() => (window as any).calls.map((c:any) => c.method))).join(',')).toBe('GET,PUT,GET');
+    expect((await page.evaluate(() => (window as any).calls.map((c:any) => c.method))).join(',')).toBe('POST,PUT,POST');
   });
   it('keeps an accepted write pending across close and reopen, preventing a duplicate grant', async () => {
     await page.evaluate(() => { (window as any).holdWrites=true; });

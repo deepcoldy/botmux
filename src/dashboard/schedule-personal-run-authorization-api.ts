@@ -10,16 +10,17 @@ export async function handleSchedulePersonalRunAuthorizationProxy(
   deps: Pick<DaemonProxyDeps, 'proxyToDaemon' | 'readJsonBody'> & Partial<Pick<DaemonProxyDeps, 'isBodyTooLarge'>>,
   identity: DashboardRequestIdentity | null, tokens: ControlCsrfTokens, platformBound: boolean,
 ): Promise<boolean> {
-  const match = /^\/api\/bots\/([^/]+)\/schedules\/([^/]+)\/personal-run-authorization$/.exec(url.pathname);
+  const match = /^\/api\/bots\/([^/]+)\/schedules\/([^/]+)\/personal-run-authorization(\/status)?$/.exec(url.pathname);
   if (!match) return false;
   if (!identity?.canManageHost) {
     jsonRes(res, 403, { ok: false, error: 'management_required' }); return true;
   }
-  if (req.method !== 'GET' && req.method !== 'PUT') {
+  const statusQuery = Boolean(match[3]);
+  if (statusQuery ? req.method !== 'POST' : req.method !== 'GET' && req.method !== 'PUT') {
     jsonRes(res, 405, { ok: false, error: 'method_not_allowed' }); return true;
   }
   const writing = req.method === 'PUT';
-  if (writing) {
+  if (writing || statusQuery) {
     const guard = guardControlRequest({ headers: req.headers, authSessionId: identity.authSessionId, tokens });
     if (!guard.ok) { jsonRes(res, guard.status, { ok: false, error: guard.error }); return true; }
   }
@@ -30,8 +31,15 @@ export async function handleSchedulePersonalRunAuthorizationProxy(
     jsonRes(res, 400, { ok: false, error: 'invalid_identifier' }); return true;
   }
   let body: string | undefined;
-  if (writing) {
-    try { body = JSON.stringify(await deps.readJsonBody(req, 4096)); }
+  if (writing || statusQuery) {
+    try {
+      const parsed = await deps.readJsonBody(req, 4096);
+      if (statusQuery && (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+        || Object.keys(parsed).length !== 0)) {
+        jsonRes(res, 400, { ok: false, error: 'invalid_status_query' }); return true;
+      }
+      if (writing) body = JSON.stringify(parsed);
+    }
     catch (error) {
       const oversized = deps.isBodyTooLarge?.(error) === true;
       jsonRes(res, oversized ? 413 : 400, { ok: false, error: oversized ? 'body_too_large' : 'bad_json' }); return true;
@@ -47,7 +55,7 @@ export async function handleSchedulePersonalRunAuthorizationProxy(
   try {
     if (controller.signal.aborted) return true;
     const upstream = await deps.proxyToDaemon(appId, `/api/schedules/${encodeURIComponent(taskId)}/personal-run-authorization`, {
-      method: req.method, headers: dashboardScheduleWriteHeaders(req, platformBound),
+      method: writing ? 'PUT' : 'GET', headers: dashboardScheduleWriteHeaders(req, platformBound),
       ...(writing ? { body } : { signal: controller.signal }),
     });
     const text = await upstream.text();
