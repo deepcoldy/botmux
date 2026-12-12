@@ -120,7 +120,9 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
   const currentListenerExecution = messageListenerExecutionForTurn(ds.session, identityTurn);
   const listenerExecution = currentListenerExecution ? structuredClone(currentListenerExecution) : undefined;
   const caller = callerFor(ds,identityTurn), callerKey = stable(caller);
-  if (needsActor && caller?.observedByListener && !listenerExecution) return fail('actor_required');
+  // A verified internal task carries its own signed principal and is selected
+  // before the listener creator below; a stale listener marker must not block it.
+  if (needsActor && !internalOrigin && caller?.observedByListener && !listenerExecution) return fail('actor_required');
   const listener = listenerExecution ? resolveMessageListenerExecution({ execution: listenerExecution,
     turnId: identityTurn, larkAppId: ds.larkAppId, listener: deps.messageListener?.(ds),
     groupRevision: deps.messageListenerGroupRevision?.(ds) }) : { kind: 'none' as const };

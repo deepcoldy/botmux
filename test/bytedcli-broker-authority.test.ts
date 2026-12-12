@@ -148,6 +148,18 @@ describe('frozen peer business authority',()=>{
     authority={schema:INTERNAL_TASK_AUTHORITY_SCHEMA,status:'blocked',reason:'inactive'};
     expect(await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},write)).toMatchObject({ok:false,errorCode:'execution_unverified'});
   });
+  it('keeps a verified internal origin usable when a stale listener marker has no binding',async()=>{
+    const f=setup();f.change('acl');
+    (f.ds.managedTurnOrigin.trustedCaller as any).observedByListener=true;
+    let authority:InternalTaskAuthorityContext={schema:INTERNAL_TASK_AUTHORITY_SCHEMA,status:'verified',mode:'original_local',authorityId:'47b428da-a62e-477e-b9ac-81da2ba16f29',taskId:'task',parentTaskId:'parent',attempt:1,planRevision:1,
+      executor:{appId:f.ds.larkAppId,sessionId:'s-authority',turnId:'arrival-B',workerGeneration:7},
+      origin:{appId:'source-app',userOpenId:'ou_original',userUnionId:'on_original',sessionId:'source-session',turnId:'om_original',chatId:'oc_original'},purpose:'execute',liveness:'active',expiresAt:Date.now()+60_000};
+    const deps={...f.deps,internalAuthority:()=>authority,internalSourcePolicy:()=>({enabled:false,tools:[],credentialSource:'local' as const}),
+      identity:async(_app:string,id:string)=>{return{openId:id,type:'user' as const,email:'original@example.test'};}};
+    const result=await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},write);
+    expect(result).toMatchObject({ok:true,authority:{executionIdentity:'actor',actor:{credentialOpenId:'ou_original'}}});
+    if(result.ok)expect(await result.authority.recheck()).toBeUndefined();
+  });
   it('rejects a person-wide machine revocation even when its open_id epoch is unchanged', async () => {
     const f = setup();
     f.ds.managedTurnOrigin.trustedCaller = { senderType: 'bot' };
