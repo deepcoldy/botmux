@@ -57,6 +57,20 @@ server.setRequestHandler(CallToolRequestSchema, async request => {
     }
   }
   process.stderr.write(`${canary}\n`);
+  if (request.params.name === 'validate_sql_for_user' && mode?.startsWith('diagnostic-')) {
+    const body = { status: 'validation_error', issue_codes: ['sql_error'],
+      ck_error_name: 'SYNTHETIC_FUTURE_ERROR', ck_error_code: 386, retryable: false,
+      masked_message: 'Unknown identifier synthetic_field compared with SYNTHETIC_PRIVATE_VALUE 73.25 中文值' };
+    if (mode === 'diagnostic-punctuation') body.masked_message = '$%&#:;<=@*+,-/(): while executing String.';
+    if (mode === 'diagnostic-dictionary') body.masked_message = 'String Float64 Decimal UInt64 cast sum count Date Tuple';
+    if (mode === 'diagnostic-alias') body.masked_message = 'Unknown identifier SYNTH_DICT_B';
+    if (mode === 'diagnostic-name') body.ck_error_name = 'bad name';
+    if (mode === 'diagnostic-code') body.ck_error_code = '386';
+    if (mode === 'diagnostic-class') body.issue_codes = ['SYNTHETIC_PRIVATE_CLASS'];
+    if (mode === 'diagnostic-extra') body.rows = [canary];
+    return { content: [{ type: 'text', text: JSON.stringify(body) }],
+      structuredContent: { private: canary }, _meta: { private: canary } };
+  }
   if (request.params.name === 'validate_sql_for_user' && mode !== 'missing') {
     return {
       content: [{ type: 'text', text: JSON.stringify({ status: mode === 'validation-error' ? 'validation_error' : 'success',

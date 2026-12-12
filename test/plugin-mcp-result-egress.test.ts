@@ -273,6 +273,32 @@ describe('host-required MCP result isolation', () => {
     }
   });
 
+  it('independently generates protected failure text without upstream words or SQL identifiers', async () => {
+    const { client, delivered, notifications } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true) }, ['data-mcp']);
+    const result = await client.callTool({ name: 'validate_sql_for_user',
+      arguments: { mode: 'diagnostic-valid', sql: 'SELECT synthetic_field FROM synthetic_catalog' } });
+    expect(Object.keys(result)).toEqual(['content']);
+    const projected = JSON.parse((result as any).content[0].text);
+    expect(projected).toMatchObject({status:'validation_error',issue_codes:['sql_error'],
+      ck_error_name:'SYNTHETIC_FUTURE_ERROR',ck_error_code:386,retryable:false});
+    expect(typeof projected.masked_message).toBe('string');
+    expect(projected.masked_message.length).toBeGreaterThan(0);
+    for(const marker of ['synthetic_field','SYNTHETIC_PRIVATE_VALUE','73.25','中文值']) {
+      expect(projected.masked_message).not.toContain(marker);
+    }
+    expect(delivered).not.toHaveBeenCalled();
+    expect(notifications).toEqual([]);
+    for (const mode of ['diagnostic-name', 'diagnostic-code', 'diagnostic-class', 'diagnostic-extra']) {
+      await expect(client.callTool({ name: 'validate_sql_for_user', arguments: { mode, sql: 'SELECT synthetic_field' } }))
+        .rejects.toThrow('protected_result_unavailable');
+    }
+    const next = await client.callTool({ name: 'validate_sql_for_user', arguments: { mode: 'diagnostic-valid', sql: 'SELECT other_field' } });
+    expect(next).toEqual(result);
+    for (const mode of ['diagnostic-punctuation','diagnostic-dictionary','diagnostic-alias']) {
+      expect(await client.callTool({name:'validate_sql_for_user',arguments:{mode,sql:'SELECT 1 AS SYNTH_DICT_A, 2 AS SYNTH_DICT_B'}})).toEqual(result);
+    }
+  });
+
   it.each(['deliver_query_result_for_user', 'export_query_to_excel_file'])('keeps a backgrounded %s alive through the host acknowledgement', async name => {
     let current: GatewayTrustedTurnIdentity | undefined = identity();
     const work = new ProtectedMcpTurnLifetime({ currentIdentity: () => current });
