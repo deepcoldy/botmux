@@ -1632,3 +1632,29 @@ describe('R18 多选提示随实际选择器生成', () => {
     expect(parseConstrainedTextAnswer(snap, 'A+B')).toEqual([['a', 'b']]);
   });
 });
+
+describe('R19 第27项提示与避让后实际选择器一致', () => {
+  it("第27项超长且另一项 label=#27 时，提示示例用 #bmx27，照提示能选对", () => {
+    const options = Array.from({ length: 27 }, (_, i) => ({ key: `k${i}`, label: `L${i}` }));
+    const longKey = `long${'z'.repeat(3000)}`;
+    options[26] = { key: longKey, label: '长27' };
+    options[10] = { key: 'other11', label: '#27' }; // 占用 #27 的 label
+    const snap = {
+      ask: { askId: 'HINT27', nonce: 'n', questions: [{
+        prompt: '选择', allowCustom: false, multiSelect: false, options,
+      }] },
+      origin: { sessionId: 's', turnId: 't' },
+    } as unknown as NativeGatewayAskSnapshot;
+    const chunks = renderWecomAskChunks(snap);
+    const all = chunks.join('\n');
+    // 界面第 27 项是 #bmx27。
+    expect(all).toContain('#bmx27. 长27');
+    // 提示示例必须是 #bmx27，不能仍写死 #27（否则命中 other11 的 label）。
+    expect(all).toContain('如 #bmx27');
+    expect(all).not.toMatch(/如 #27[)）]/);
+    // 照提示提交 #bmx27 → 长 key；提交裸 #27 → 精确 label other11（用户真实意图可区分）。
+    expect(parseConstrainedTextAnswer(snap, '#bmx27')).toEqual([[longKey]]);
+    expect(parseConstrainedTextAnswer(snap, '#27')).toEqual([['other11']]);
+    for (const c of chunks) expect(Buffer.byteLength(c, 'utf8')).toBeLessThanOrEqual(2900);
+  });
+});

@@ -317,7 +317,15 @@ function askInstruction(snapshot: NativeGatewayAskSnapshot, hasForm: boolean, qu
     const positional = questions
       .map(q => (q.options?.length ? optionDisplaySelector(0, q.options) : '答案'))
       .join(',');
-    return `请按题号顺序回复，用逗号分隔：/ask ${askId} ${positional}（每题回该题选择器，题内多选可用 + 连接）`;
+    let text = `请按题号顺序回复，用逗号分隔：/ask ${askId} ${positional}（每题回该题选择器，题内多选可用 + 连接）`;
+    if (hasBeyondZ) {
+      const beyond = questions.find(q => (q.options?.length ?? 0) > 26);
+      const ex = beyond?.options?.[26]
+        ? optionLineSelector(26, beyond.options[26]!, beyond.options)
+        : '#27';
+      text += `；第 27 项起请按选项前显示的别名回复（如 ${ex}）或直接回复选项 key。`;
+    }
+    return text;
   }
   const q = questions[0];
   const opts = q?.options ?? [];
@@ -330,11 +338,40 @@ function askInstruction(snapshot: NativeGatewayAskSnapshot, hasForm: boolean, qu
   } else {
     text = `请直接回复：/ask ${askId} 你的答案`;
   }
-  return hasBeyondZ ? `${text}；第 27 项起可回复 #序号（如 #27）或选项 key。` : text;
+  if (hasBeyondZ && opts[26]) {
+    // 必须与第 27 项界面实际渲染的选择器一致（碰撞时可能是 #bmx27 而非 #27）。
+    const ex27 = optionLineSelector(26, opts[26]!, opts);
+    text += `；第 27 项起请按选项前显示的别名回复（如 ${ex27}）或直接回复选项 key。`;
+  }
+  return text;
 }
 
 /** 单片内一行可用的 UTF-8 字节上限（留表头/行前缀余量）。 */
 const ASK_LINE_MAX_BYTES = WECOM_ASK_CHUNK_MAX_BYTES - 110;
+
+/**
+ * 第 oi 项在界面行里实际展示、且用户应照它回复的选择器。与 askQuestionLines
+ * 的渲染逐字一致：前 26 项用 A-Z（碰撞则避让），第 27+ 默认展示真实 key；
+ * selector+标签放不下字节预算时退化为无冲突紧凑别名。提示文案用它生成真实示例，
+ * 避免「提示写 #27、界面却是 #bmx27」这类不一致。
+ */
+function optionLineSelector(
+  oi: number,
+  o: AskOptionLike,
+  options: ReadonlyArray<AskOptionLike>,
+): string {
+  const letter = oi < 26 ? String.fromCharCode(65 + oi) : null;
+  const alias = optionIndexAlias(oi, options);
+  let selector: string;
+  if (letter) {
+    selector = aliasCollides(letter, options) ? alias : letter;
+  } else {
+    selector = o.key;
+  }
+  const labelBudget = ASK_LINE_MAX_BYTES - askUtf8Bytes(`   ${selector}. `) - 2;
+  if (labelBudget < 16) selector = alias;
+  return selector;
+}
 
 /** 把一道题渲染成若干行：题干一行，每个选项一行（保证可按字节打包、不丢选项）。 */
 function askQuestionLines(q: NativeGatewayAskSnapshot['ask']['questions'][number], index: number): string[] {
@@ -343,20 +380,7 @@ function askQuestionLines(q: NativeGatewayAskSnapshot['ask']['questions'][number
   const lines = [`${index + 1}. ${prompt}${q.multiSelect ? '（可多选）' : ''}`];
   if (q.options?.length) {
     q.options.forEach((o, oi) => {
-      const letter = oi < 26 ? String.fromCharCode(65 + oi) : null;
-      // 紧凑位置别名（#N / 避让命名空间），用于第 27+ 项或字母选择器冲突时。
-      const alias = optionIndexAlias(oi, q.options ?? []);
-      // 前 26 项默认用 A-Z，但该字母若与任一真实 key/label 冲突（如第一项 key
-      // 就是 'B'），按界面回复 B 会被精确匹配到别的选项——改用无冲突别名。
-      let selector: string;
-      if (letter) {
-        selector = aliasCollides(letter, q.options ?? []) ? alias : letter;
-      } else {
-        selector = o.key;
-      }
-      // 先按「selector + 标签」实测字节；放不下标签时（超长 key）退化为紧凑别名。
-      const labelBudget = ASK_LINE_MAX_BYTES - askUtf8Bytes(`   ${selector}. `) - 2;
-      if (labelBudget < 16) selector = alias;
+      const selector = optionLineSelector(oi, o, q.options ?? []);
       const label = truncateAskUtf8(o.label ?? o.key, Math.max(8, ASK_LINE_MAX_BYTES - askUtf8Bytes(`   ${selector}. `) - 2));
       lines.push(`   ${selector}. ${label}`);
     });
