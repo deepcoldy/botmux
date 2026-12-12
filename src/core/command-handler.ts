@@ -127,6 +127,7 @@ import { listCodexAppThreads, type CodexAppThreadSummary } from '../services/cod
 import { generateAuthUrl, getTokenStatus, resolveUserToken, listAuthorizedUsers, resolveOAuthRedirectUri, DOC_COMMENT_OAUTH_SCOPES, FEED_GROUP_OAUTH_SCOPES, isUsableOpenId } from '../utils/user-token.js';
 import { revokeAllTriggerUserAuth, revokeTriggerUserAuth } from '../services/revoke-trigger-user-auth.js';
 import { platformUnionIdFor } from './platform-credential-source.js';
+import { bytecloudBrokerEnabled } from './identity-policy.js';
 import { DocSubscriptionPermissionError, fetchDocTitle, listDocComments, resolveDocFile, subscribeDocFile, unsubscribeDocFile } from '../im/lark/doc-comment.js';
 import { parseDocWatchCommand } from './doc-watch-command.js';
 import { parseVcMeetingPrepareCommand } from './vc-meeting-prepare-command.js';
@@ -1524,7 +1525,15 @@ async function handleScheduleCommand(
     const schedName = schedPrompt !== parsed.prompt
       ? (schedPrompt.length > 20 ? schedPrompt.slice(0, 20) + '...' : schedPrompt)
       : parsed.name;
-    const task = scheduler.addTask({
+    let personalRunAuthorizationActor: import('./schedule-personal-run-authorization.js').SchedulePersonalRunActor | undefined;
+    if (larkAppId && senderOpenId && senderUnionId && canOperate(larkAppId, chatId, senderOpenId, senderUnionId)) {
+      try {
+        if (bytecloudBrokerEnabled(getBot(larkAppId).config.triggerUserAuth)) {
+          personalRunAuthorizationActor = { larkAppId, openId: senderOpenId, unionId: senderUnionId };
+        }
+      } catch { /* An unregistered bot has no personal execution policy. */ }
+    }
+    const taskParams: Parameters<typeof scheduler.addTask>[0] = {
       name: schedName,
       schedule: trimmed,
       parsed: parsed.parsed,
@@ -1552,7 +1561,9 @@ async function handleScheduleCommand(
         : { kind: 'ownerless' },
       deliver: 'origin',
       silent,
-    });
+    };
+    const task = personalRunAuthorizationActor
+      ? scheduler.addTask(taskParams, { personalRunAuthorizationActor }) : scheduler.addTask(taskParams);
     const next = scheduler.getNextRun(task.id);
     const nextStr = next ? next.toLocaleString(timeLocale, { timeZone }) : 'N/A';
     const createdMsg = t('schedule.created', {

@@ -765,7 +765,7 @@ import {
   resolveRenderDimensions,
 } from './utils/render-dimensions.js';
 import { bridgeSpecFor, createCliAdapterSync, locateOnPath, resolveCommandEntry, resolveEffectiveCliId } from './adapters/cli/registry.js';
-import { resolveOpenCode2ResumeSessionId } from './adapters/cli/opencode2.js';
+import { openCode2CliConfigContent, openCode2ComposerHasDraft, resolveOpenCode2ResumeSessionId } from './adapters/cli/opencode2.js';
 import { parsePiInstallUpdatedNotice, readPiInstallVersion } from './adapters/cli/pi.js';
 import { appendCursorInputMarker, applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, CURSOR_FOLLOW_UPS_PANEL, cursorOpeningBridgeMarkInput, cursorStopLeftParkedFollowUp, prepareCursorManagedWrite } from './adapters/cli/cursor.js';
 import { cliAdapterBindsOwnershipPid } from './adapters/cli/ownership-pid.js';
@@ -5202,6 +5202,10 @@ let cliSubmissionInFlight: {
   readyDeferred?: boolean;
   /** The transcript already showed an open turn when the prompt was hidden. */
   turnOpenWhenDeferred?: boolean;
+  /** Exact Codex-family bridge mark being written. Unlike bridgeTurnId (which
+   * also releases Claude's write hold), this is read-only identity evidence for
+   * the structured pre-start lease while the adapter await is still alive. */
+  structuredTurnId?: string;
   bridgeTurnId?: string;
 } | null = null;
 /** Last `cli_input_backlog` sent; undefined until module init completes. */
@@ -8180,14 +8184,22 @@ function notifyFirstWriteHeldPastHardCap(): void {
  *  that and then sat still would look blank forever. When the renderer shows
  *  no prompt, consult the backend's own viewport (rate-limited) — the same
  *  authoritative screen the first-prompt timeout probe reads. */
-function firstWriteScreen(): { viewport: string | undefined; promptVisible: boolean } {
+function firstWriteScreen(): { viewport: string | undefined; promptVisible: boolean; blocked?: boolean } {
   const pattern = cliAdapter?.readyPattern;
   let viewport: string | undefined;
   if (renderer) {
-    try { viewport = renderer.rawSnapshot(); } catch { viewport = undefined; }
+    try {
+      // OpenCode 2 的草稿/截断判别依赖前导空格与列宽；默认快照会折叠连续空格，
+      // PTY 又没有后端 capture 可还原，故对该 CLI 保留格式。
+      viewport = cliAdapter?.id === 'opencode2'
+        ? renderer.rawSnapshot({ preserveFormatting: true })
+        : renderer.rawSnapshot();
+    } catch { viewport = undefined; }
   }
   const visible = (text: string | undefined): boolean => matchesFirstWritePrompt(pattern, text, cliAdapter?.id);
-  if (visible(viewport)) return { viewport, promptVisible: true };
+  // OpenCode 2 可能在首帧页脚之后才绘制弹窗，以当前终端画面为准。
+  const preferBackend = cliAdapter?.id === 'opencode2';
+  if (!preferBackend && visible(viewport)) return { viewport, promptVisible: true };
   if (lastInitConfig?.cliId === 'traex'
     && typeof traexNativeViewportEvidence !== 'undefined'
     && traexNativeViewportEvidence.hasEntry()) {
@@ -8198,14 +8210,20 @@ function firstWriteScreen(): { viewport: string | undefined; promptVisible: bool
   const be = backend;
   if (be && (be.captureViewport || be.captureCurrentScreen) && backendScreenEvidenceIsAuthoritativeForMutation()) {
     const now = Date.now();
-    if (now - firstWriteCaptureAtMs >= FIRST_WRITE_CAPTURE_INTERVAL_MS) {
+    if (now - firstWriteCaptureAtMs >= FIRST_WRITE_CAPTURE_INTERVAL_MS
+      || (preferBackend && lastPtyOutputAtMs >= firstWriteCaptureAtMs)) {
       firstWriteCaptureAtMs = now;
       try { firstWriteCapturedViewport = be.captureViewport?.() ?? be.captureCurrentScreen?.(); } catch { firstWriteCapturedViewport = undefined; }
     }
-    if (visible(firstWriteCapturedViewport)) return { viewport: firstWriteCapturedViewport, promptVisible: true };
-    if (firstWriteCapturedViewport?.trim() && !viewport?.trim()) viewport = firstWriteCapturedViewport;
+    if (!preferBackend && visible(firstWriteCapturedViewport)) return { viewport: firstWriteCapturedViewport, promptVisible: true };
+    if (firstWriteCapturedViewport?.trim() && (preferBackend || !viewport?.trim())) viewport = firstWriteCapturedViewport;
   }
-  return { viewport, promptVisible: false };
+  // 首个 idle 之后出现的弹窗和人工草稿不能被页脚或硬超时放行。宽度用于区分窄屏
+  // 占位符被右边界截断与宽屏真人输入了一个未闭合引号。
+  if (preferBackend && viewport && (detectCliStartupBlocker(viewport) || openCode2ComposerHasDraft(viewport, renderCols))) {
+    return { viewport, promptVisible: false, blocked: true };
+  }
+  return { viewport, promptVisible: visible(viewport) };
 }
 
 /** Re-drive a held first write once the prompt is on screen and the startup
@@ -8249,8 +8267,9 @@ function armFirstWriteLivenessRecheck(): void {
       return;
     }
     const screen = firstWriteScreen();
-    if (screen.viewport && typeof detectCliStartupBlocker === 'function' && detectCliStartupBlocker(screen.viewport)) {
+    if (screen.blocked || (screen.viewport && typeof detectCliStartupBlocker === 'function' && detectCliStartupBlocker(screen.viewport))) {
       promptSeenAtMs = 0;
+      if (pastHardCap && screen.blocked) notifyFirstWriteHeldPastHardCap();
       schedule(FIRST_WRITE_HELD_POLL_MS);
       return;
     }
@@ -8277,14 +8296,15 @@ function firstWriteMayProceed(): boolean {
   if (firstWriteLivenessConfirmed) return true;
   const elapsedMs = Date.now() - firstWriteSpawnedAtMs;
   const inputBoxReady = adapterInputBoxReady();
+  const screen = inputBoxReady === undefined ? firstWriteScreen() : undefined;
   const verdict = decideFirstWriteLiveness({
     readyPattern: cliAdapter?.readyPattern,
-    viewport: inputBoxReady === undefined ? firstWriteScreen().viewport : undefined,
+    viewport: screen?.viewport,
     // A direct ready command (dsh-tui) proves the input box; Claude-family
     // SessionStart only proves the startup selector is behind us.
     readySignal: sessionStartSignalAtMs !== undefined && !cliAdapter?.claudeDataDir,
     hardCapReached: elapsedMs >= FIRST_PROMPT_HARD_TIMEOUT_MS,
-    inputBoxReady,
+    inputBoxReady: screen?.blocked ? false : inputBoxReady,
     cliId: cliAdapter?.id,
   });
   if (verdict.write) {
@@ -26210,7 +26230,17 @@ function codexBridgeIngest(opts: {
     && !structuredBridgeIs('antigravity')
     && (hasAssistantFinal || rolloutPredecessorSettled)
     && !traexNativeContinuationOpen) {
-    idleDetector?.fireIdle();
+    if (idleDetector?.isIdleNow?.() === true) {
+      // A screen-idle callback may be the caller draining this final. Its
+      // detector is already idle, so a nested fireIdle() would be discarded;
+      // if the enclosing ready is then rejected (for example by TraeX's human
+      // draft gate), reset() leaves no future edge on a static viewport. Defer
+      // the owed signal past that decision: an accepted idle stays deduped,
+      // while a rejected/reset one gets exactly one external re-evaluation.
+      deferFinalIdleSignal();
+    } else {
+      idleDetector?.fireIdle();
+    }
   } else if (opts.signalIdle === false
     && !structuredBridgeIs('antigravity')
     && (hasAssistantFinal || rolloutPredecessorSettled)
@@ -27605,6 +27635,23 @@ function structuredTurnHasFinalSendEvidence(turn: CodexPendingTurn): boolean {
  *  methods must never do this mutation invisibly: every removal funnels
  *  through this helper and drains ready output in the same call stack. */
 function pruneExpiredStructuredHeadsAndEmit(source: string): boolean {
+  // A slow adapter receipt can outlive STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS
+  // while writeInput still owns the exact mark. Expiring it here would retire a
+  // live turn before armInputDeliveryQuarantine() can attach its deferred
+  // recheck; that recheck would then be discarded as stale and never warn or
+  // release successors. Refresh only the current generation's exact attempt.
+  // A passed mark, another attempt, or a replaced/restarting generation keeps
+  // the ordinary stale-recheck and expiry fences.
+  const liveSubmission = typeof cliSubmissionInFlight !== 'undefined' ? cliSubmissionInFlight : null;
+  const liveStructuredTurnId = liveSubmission?.structuredTurnId;
+  if (liveSubmission && liveStructuredTurnId
+    && liveSubmission.generation === cliSpawnGeneration && !cliRestartInProgress) {
+    const liveDispatchAttempt = liveSubmission.item.dispatchAttempt;
+    codexBridgeQueue.refreshUnstartedHeadAttributionLease(undefined, undefined, turn =>
+      turn.turnId === liveStructuredTurnId
+      && turn.dispatchAttempt === liveDispatchAttempt
+      && !turn.passedBySuccessor);
+  }
   holdStructuredStartLeasesWhileCliStarting();
   holdStructuredStartLeasesWhileCliHoldsInput();
   holdStructuredStartLeaseWhileDriverAwaitsInput();
@@ -39759,7 +39806,8 @@ async function flushPending(): Promise<void> {
     // before anything is typed (see decideFirstWriteLiveness). The queue stays
     // untouched; a poll re-drives this flush once the prompt has rendered.
     if (!firstWriteMayProceed()) {
-      if (inputBoxJudgeable()) keepPromptReadyAfterHold();
+      // 尚未写入，保留本次就绪状态，否则串行输入的重检会在 flushPending 入口被拦截。
+      if (inputBoxJudgeable() || cliAdapter?.id === 'opencode2') keepPromptReadyAfterHold();
       return;
     }
     // Type-ahead and first-prompt timeout paths can bypass markPromptReady.
@@ -39779,6 +39827,16 @@ async function flushPending(): Promise<void> {
       hasRunStartupCommands = true;
       if (webTerminalInputWireDirty()) return;
       await runInitialNativeRename();
+      // 首写闸门在 startup commands 之前已确认并停掉轮询；OpenCode 2 的升级弹窗或
+      // 人工草稿可能在执行命令期间才画出来。在真正写首条用户消息前用当前屏重检一次，
+      // 命中 blocked 就保留就绪态、重新武装轮询并整体返回（队列不动）。
+      if (cliAdapter?.id === 'opencode2' && hasPendingInputForFlush() && firstWriteScreen().blocked) {
+        keepPromptReadyAfterHold();
+        firstWriteLivenessConfirmed = false;
+        firstWriteLivenessHeld = true;
+        armFirstWriteLivenessRecheck();
+        return;
+      }
     }
     if (webTerminalInputWireDirty()) return;
     if (isCodexAppCliId(lastInitConfig?.cliId) && !codexAppRuntimeTypeAheadReady()) return;
@@ -40637,6 +40695,12 @@ async function flushPending(): Promise<void> {
             cursorInputMarker,
           );
           if (bridgeTurnId) {
+            // Keep the exact mark attributable while this adapter await is alive.
+            // An unconfirmed TraeX result hands the same mark to its
+            // input-delivery quarantine in the synchronous result continuation.
+            if (cliSubmissionInFlight?.item === item) {
+              cliSubmissionInFlight.structuredTurnId = bridgeTurnId;
+            }
             if (msg !== logicalMsg) {
               codexBridgeQueue.setSubmittedInputText?.(bridgeTurnId, msg, item.dispatchAttempt);
             }
@@ -40773,6 +40837,11 @@ async function flushPending(): Promise<void> {
         log(`Discarded stale writeInput continuation turn=${item.turnId ?? '-'} attempt=${item.dispatchAttempt ?? '-'} generation=${writeGeneration} disposition=${disposition}`);
       };
       let result: Awaited<ReturnType<typeof writeAdapter.writeInput>> | undefined;
+      // An unconfirmed quarantinable write keeps its exact pre-start identity
+      // until armInputDeliveryQuarantine() below. settleSubmission() otherwise
+      // clears it before redriveRejectedStructuredReady(), whose synchronous
+      // prune can otherwise retire the mark in that write→quarantine gap.
+      let structuredQuarantineHandoffPending = false;
       let rpcTurnIdentity: CodexRpcTurnIdentity | undefined;
       let rpcTurnGeneration: RpcTurnGeneration | undefined;
       let rpcContext: PreparedTraexNativeContext | undefined;
@@ -41597,7 +41666,10 @@ async function flushPending(): Promise<void> {
         }
         break;
       } finally {
-        settleSubmission(item, result?.submitted === true);
+        structuredQuarantineHandoffPending = result?.submitted === false
+          && !result.failureReason && !recoveryFailureReason && normalWritePrepared
+          && writeAdapter.quarantineUnconfirmedSubmits === true && !!bridgeTurnId;
+        if (!structuredQuarantineHandoffPending) settleSubmission(item, result?.submitted === true);
       }
       if (guardTraexFirstAdmission && result?.submitted === true) {
         traexFirstSubmitConfirmed = true;
@@ -41740,6 +41812,10 @@ async function flushPending(): Promise<void> {
         if (!result.failureReason && !recoveryFailureReason && submissionBackend) {
           deliveryQuarantine = armInputDeliveryQuarantine(submissionBackend, item, msg, result.recheck);
           if (deliveryQuarantine) inflightInputs.forget(item);
+        }
+        if (structuredQuarantineHandoffPending) {
+          structuredQuarantineHandoffPending = false;
+          settleSubmission(item, false);
         }
         const codexAppSafeNonSubmission = result.submissionDisposition === 'untouched'
           || result.submissionDisposition === 'flushed_invalid';
@@ -48467,6 +48543,12 @@ async function spawnCliBody(
       && cliModelSupportsReasoningEffort('kimi', cfg.model, cfg.reasoningEffort)) {
     // 复用逐会话 env 注入，避免污染共享 tmux server 或修改 Kimi 全局配置。
     perBotInjectEnv.KIMI_MODEL_THINKING_EFFORT = cfg.reasoningEffort;
+  }
+  if (cliAdapter.id === 'opencode2' && launchEnv?.OPENCODE_CLI_CONFIG_CONTENT === undefined
+    && !cfg.envUnset?.includes('OPENCODE_CLI_CONFIG_CONTENT')) {
+    perBotInjectEnv.OPENCODE_CLI_CONFIG_CONTENT = openCode2CliConfigContent(
+      perBotInjectEnv.OPENCODE_CLI_CONFIG_CONTENT ?? childEnv.OPENCODE_CLI_CONFIG_CONTENT,
+    );
   }
   if (cliAdapter.id === 'ebsd') assertEbsdPerBotEnv(perBotInjectEnv);
   if (boundLark) {

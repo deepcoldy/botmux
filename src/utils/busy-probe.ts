@@ -11,9 +11,8 @@ export function busyProbeRegion(content: string, cliId?: string): string {
   const lines = stripAnsiScreenText(content).split(/\r?\n/);
   const tailLineCount = Math.max(12, Math.ceil(lines.length / 3));
   let end = lines.length;
-  // Cursor can draw its composer above blank viewport rows, especially in
-  // tmux before the chat fills the pane. Keep the window based on pane height.
-  if (cliId === 'cursor') {
+  // tmux 未满屏时，Cursor 输入框和 Pi 忙碌行下方可能全是空行。检测窗口大小仍按屏高计算。
+  if (cliId === 'cursor' || cliId === 'pi') {
     while (end > 0 && lines[end - 1]!.trim() === '') end--;
   }
   return lines.slice(Math.max(0, end - tailLineCount), end).join('\n');
