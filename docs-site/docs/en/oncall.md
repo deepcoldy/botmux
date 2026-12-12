@@ -128,6 +128,41 @@ Dashboard settings are stored in `bots.json`, which you can also edit directly:
 
 For other fields see [bots.json configuration](/en/bots-json).
 
+## Publish reviewed Skills to a source registry
+
+In **Bot Config → Oncall → Self-improvement → Advanced → Skill source registries**, enter a JSON map keyed by registry name. In `bots.json`, the same map goes in the bot's `oncallSelfImprovement.skillRegistries` field. A blank field or empty map keeps publication disabled.
+
+```json
+{
+  "example-registry": {
+    "latest": ["/opt/example-registry/latest", "{name}"],
+    "publish": ["/opt/example-registry/publish", "{name}", "{directory}", "{baseVersion}", "{version}"]
+  }
+}
+```
+
+Declare the source in the selected Skill's `SKILL.md` under the Oncall working directory's `.botmux/skills/<name>/`:
+
+```yaml
+---
+name: my-skill
+description: Example checklist
+metadata:
+  version: "1.2.3"
+  source:
+    registry: example-registry
+    name: my-skill
+    baseVersion: "1.2.3"
+---
+```
+
+The commands are host-managed executables with absolute paths. BotMux substitutes placeholders in arguments and launches each command without a shell in a private temporary working directory. Keep credentials in the local executable's environment or credential store. Each command has a 60-second deadline. BotMux omits command output from proposal records, notifications, and traces.
+
+- `latest` receives `{name}` and must write exactly one stable `MAJOR.MINOR.PATCH` version to stdout. If it differs from `baseVersion`, BotMux keeps the applied edit and asks the owner to merge manually.
+- `publish` receives the Skill name, staged directory, expected source version, and new patch version. Implement a conditional write that checks `{baseVersion}` at the source **when committing**. Return exit code 0 only after the source accepts the new version. The staged directory contains regular Skill files within the trace snapshot limits. Links, special files, and BotMux lock and temporary files, and generated directories such as `.git` and `node_modules` are excluded.
+- On success, BotMux updates `metadata.version` and `metadata.source.baseVersion` locally if the Skill still matches the staged contents. If the publish command fails or gets interrupted, BotMux keeps the applied change and alerts the owner through the existing result channel. Check the source before retrying an uncertain publish. Proposal rollback restores only local files.
+- The proposal records the publication status and version. When Oncall Trace is configured, a separate receipt is written under `<traceDir>/improvements/` and is keyed to the proposal ID.
+
 ## FAQ
 
 **On-call mode is on, but a group still didn't get auto-bound?**

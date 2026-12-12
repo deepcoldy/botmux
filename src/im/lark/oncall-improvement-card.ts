@@ -4,6 +4,8 @@ import { chatAppLink, threadAppLink } from './lark-hosts.js';
 import { improvementCoverageGapReason } from '../../services/oncall-improvement/coverage.js';
 import type { EvidenceRef, ImprovementCoverage, ImprovementProposal } from '../../services/oncall-improvement/store.js';
 
+import type { SkillPublication } from '../../services/oncall-improvement/skill-source.js';
+
 export const ONCALL_IMPROVEMENT_PAIR_ACTION = 'oncall_improvement_pair';
 export const ONCALL_IMPROVEMENT_ACTION = 'oncall_improvement_decision';
 
@@ -87,6 +89,9 @@ export function buildOncallImprovementCard(proposal: ImprovementProposal, englis
         text: { tag: 'plain_text', content: english ? 'View full diff' : '查看完整差异' },
       }] }] : []),
       ...buttons,
+      ...(proposal.publications ?? []).map(item => ({
+        tag: 'div', text: { tag: 'plain_text', content: skillPublicationText(item, english) },
+      })),
       ...(state === 'pending' ? [] : [{ tag: 'div', text: { tag: 'plain_text', content: stateLabel } }]),
     ],
   });
@@ -192,6 +197,32 @@ export function buildOncallImprovementEmptyCard(coverage: ImprovementCoverage, e
     block.text.content = body(shown, gaps.length - shown.length);
   }
   return JSON.stringify(card);
+}
+
+function skillPublicationText(job: SkillPublication, english: boolean): string {
+  const message: Record<SkillPublication['status'], [string, string]> = {
+    pending: ['等待查询来源版本', 'Waiting to check the source version'],
+    publishing: ['正在发布', 'Publishing'],
+    syncing: ['来源已发布，正在更新本机版本', 'Source published. Updating the local version'],
+    published: ['已发布', 'Published'],
+    source_updated: [`来源已更新至 ${job.latestVersion}，需要人工合并`, `Source is now at ${job.latestVersion}. Manual merge required`],
+    failed: ['发布未完成，本机改动已保留', 'Publication failed. Local changes were kept'],
+    interrupted: ['发布中断，请到来源确认结果', 'Publication was interrupted. Check the source before retrying'],
+    local_changed: ['来源已发布，本机文件已变化或无法更新', 'Source published. The local file changed or could not be updated'],
+    canceled: ['已取消发布', 'Publication canceled'],
+  };
+  return `${job.registry}/${job.name} ${job.version} · ${message[job.status][english ? 1 : 0]}`;
+}
+
+export function buildSkillPublicationCard(job: SkillPublication, english: boolean, dashboardUrl?: string): string {
+  return JSON.stringify({
+    config: { wide_screen_mode: true },
+    header: { template: 'orange', title: { tag: 'plain_text', content: english ? 'Oncall Skill publication' : 'Oncall Skill 发布' } },
+    elements: [
+      { tag: 'div', text: { tag: 'plain_text', content: skillPublicationText(job, english) } },
+      ...(dashboardUrl ? [progressButton(english, dashboardUrl, 'primary')] : []),
+    ],
+  });
 }
 
 export function buildOncallImprovementFailureCard(error: string, english: boolean, dashboardUrl?: string): string {
