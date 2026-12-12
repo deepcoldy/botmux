@@ -172,26 +172,43 @@ export function captureOncallBytedcliTrace({
   bot, session, protection, evidence, turn,
 }: TraceContext & {
   protection: Protection; evidence: BytedcliTrace; turn: Pick<TraceTurn, 'turnId' | 'dispatchAttempt'>;
-}): void {
-  if (!session.oncallTraceDir || session.status !== 'active' || bot.defaultOncall?.traceBytedcli !== true
-    || !isOncallTraceEligible(bot, session) || isProtected(bot, session, protection)) return;
+}): boolean {
+  const path = session.oncallTraceDir;
+  if (!path || session.status !== 'active' || bot.defaultOncall?.traceBytedcli !== true
+    || !isOncallTraceEligible(bot, session) || isProtected(bot, session, protection)) return false;
+  const receipt = JSON.stringify([turn.turnId, turn.dispatchAttempt ?? null]);
   const key = inputKey(session.sessionId, turn.turnId, turn.dispatchAttempt);
+  return traceAttempt('accept bytedcli evidence', () => withFileLockSync(traceLockTarget(bot, session), () =>
+    withTraceFiles(sessionTraceRoot(bot, session), path, files => {
+      const meta = readMeta(files, bot, session);
+      // A background tool may outlive the turn that started it. Once the
+      // receipt has been written or reserved, no settlement will drain it.
+      if (meta.status !== 'active' || meta.recordedTurnIds.includes(receipt)
+        || meta.pendingAppend?.progress.recordedTurnIds.includes(receipt)) return false;
+      return stashBytedcliCapture(key, session.sessionId, turn, evidence);
+    }), { maxWaitMs: 0 })) === true;
+}
+
+function stashBytedcliCapture(
+  key: string, sessionId: string, turn: Pick<TraceTurn, 'turnId' | 'dispatchAttempt'>, evidence: BytedcliTrace,
+): boolean {
   let capture = capturedBytedcli.get(key);
   if (!capture) {
-    if (capturedBytedcli.size >= maxCapturedInputs) return;
-    capture = { sessionId: session.sessionId, entries: [], bytes: 0, omitted: 0 };
+    if (capturedBytedcli.size >= maxCapturedInputs) return false;
+    capture = { sessionId, entries: [], bytes: 0, omitted: 0 };
     capturedBytedcli.set(key, capture);
   }
-  if (capture.entries.length >= maxBytedcliCallsPerTurn) { capture.omitted++; return; }
+  if (capture.entries.length >= maxBytedcliCallsPerTurn) { capture.omitted++; return true; }
   const encoded = encodeBytedcliTrace(evidence, { turnId: traceLabel(turn.turnId, 256), dispatchAttempt: turn.dispatchAttempt });
   const bytes = Buffer.byteLength(encoded);
   if (capture.bytes + bytes > maxBytedcliBytesPerTurn || capturedBytedcliBytes + bytes > maxCapturedBytedcliBytes) {
     capture.omitted++;
-    return;
+    return true;
   }
   capture.entries.push({ id: randomUUID(), encoded });
   capture.bytes += bytes;
   capturedBytedcliBytes += bytes;
+  return true;
 }
 
 function isMissing(error: unknown): boolean {

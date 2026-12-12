@@ -213,6 +213,9 @@ it('publishes bytedcli evidence only for the proven, currently unprotected Oncal
       turnId: ds.managedTurnOrigin.turnId, dispatchAttempt: 3,
       args: ['--token', '<redacted>'], stdout: 'api_key = <redacted>', exitCode: 0,
     });
+    expect((await request()).status).toBe(409);
+    await settle();
+    expect(readdirSync(evidence)).toEqual([leaf]);
     ds.managedTurnOrigin.turnId = 'om_protected_trace';
     expect((await request()).status).toBe(200);
     const fence = protection.withTraceProtectionFence.bind(protection);

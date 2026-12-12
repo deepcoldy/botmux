@@ -13,10 +13,14 @@ async function forward(source: Readable | null, destination: Writable) {
   if (!source) return { omitted: 'terminal' as const };
   let bytes = 0;
   let size = 0;
+  let interrupted = false;
   const chunks: Buffer[] = [];
   // A closed downstream pipe must close the upstream pipe promptly, as with
   // an unwrapped command. Await each write to keep backpressure bounded.
-  const disconnect = () => source.destroy();
+  const disconnect = () => {
+    interrupted = true;
+    source.destroy();
+  };
   destination.on('error', disconnect);
   try {
     for await (const chunk of source as AsyncIterable<Buffer>) {
@@ -26,11 +30,13 @@ async function forward(source: Readable | null, destination: Writable) {
         chunks.push(saved);
         size += saved.length;
       }
-      await new Promise<void>(resolve => destination.write(chunk, () => resolve()));
+      await new Promise<void>(resolve => destination.write(chunk, error => {
+        if (error) disconnect();
+        resolve();
+      }));
     }
-  } catch { source.destroy(); }
-  finally { destination.off('error', disconnect); }
-  const truncated = size !== bytes ? true as const : undefined;
+  } catch { disconnect(); }
+  const truncated = interrupted || !source.readableEnded || size !== bytes ? true as const : undefined;
   try {
     const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
     return { bytes, text: decoder.decode(Buffer.concat(chunks, size), { stream: !!truncated }), truncated };

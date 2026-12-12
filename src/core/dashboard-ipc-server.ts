@@ -2375,10 +2375,11 @@ ipcRoute('POST', ONCALL_BYTEDCLI_TRACE_ROUTE, async (req, res) => {
   const session = sessionStore.getSessionFresh(sessionId);
   if (!session || session.chatId !== candidate.chatId || session.oncallTraceDir !== candidate.session.oncallTraceDir
     || candidate.session.protectedResults) return jsonRes(res, 403, refused);
-  captureOncallBytedcliTrace({
+  const accepted = captureOncallBytedcliTrace({
     bot: getBot(candidate.larkAppId).config, session, evidence, turn: proof,
     protection: new ProtectedResultStore(config.session.dataDir),
   });
+  if (!accepted) return jsonRes(res, 409, { ok: false, error: 'oncall_trace_evidence_unavailable' });
   return jsonRes(res, 200, { ok: true });
 });
 
@@ -18791,6 +18792,7 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
     defaultWorkingDirAutoWorktree: r.defaultWorkingDirAutoWorktree,
     defaultWorkingDirAutoWorktreeNotify: r.defaultWorkingDirAutoWorktreeNotify,
     defaultOncall: r.defaultOncall,
+    traceBytedcli: r.defaultOncall.traceBytedcli === true,
     resolvedPath: resolvedPath || undefined,
     resolvedTraceDir,
   });

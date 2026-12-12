@@ -39,6 +39,7 @@ describe('Oncall bytedcli PATH wrapper', () => {
       'case "$1" in',
       '  big) head -c "$2" /dev/zero | tr "\\000" x ;;',
       '  stream) while :; do printf "entry\\n"; done ;;',
+      '  pipeok) printf "entry\\n"; i=0; while [ ! -f reader-closed ] && [ "$i" -lt 200 ]; do i=$((i + 1)); sleep .01; done; [ -f reader-closed ] || exit 2; printf "more\\n"; exit 0 ;;',
       '  signal) kill -TERM "$$" ;;',
       '  *) printf "raw\\n"; cat; printf "stderr\\n" >&2; exit 19 ;;',
       'esac',
@@ -116,5 +117,14 @@ describe('Oncall bytedcli PATH wrapper', () => {
       code: 19, stdout: 'raw\n', stderr: 'stderr\n',
     });
     expect(requests).toHaveLength(0);
+  });
+
+  it('marks a short stream incomplete when the downstream reader exits first', async () => {
+    const { stdout } = await execute('/bin/bash', ['-o', 'pipefail', '-c',
+      'bytedcli pipeok | { head -n 1; exec 0<&-; : > reader-closed; }'], { cwd: dir, env, timeout: 5000 });
+    expect(stdout).toBe('entry\n');
+    expect(JSON.parse(requests[0]!.body)).toMatchObject({
+      exitCode: 0, stdoutTruncated: true, truncated: true,
+    });
   });
 });

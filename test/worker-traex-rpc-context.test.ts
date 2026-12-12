@@ -571,13 +571,14 @@ describe('actual worker TraeX RPC engagement', () => {
     });
   });
 
-  it('applies the Oncall bytedcli PATH to the RPC engine that runs shell tools', async () => {
+  it.each([undefined, '/fixture/bytedcli:/usr/bin'])('applies the Oncall bytedcli PATH to the RPC engine with trigger PATH %s', async triggerPath => {
     const h = engageHarness({ firstOutcome: 'accepted' });
     Object.assign(h.cfg, { oncallTraceBytedcli: true, oncallTraceDir: '/fixture/trace' });
+    if (triggerPath) h.cfg.triggerEnv = { PATH: triggerPath };
     h.base.buildSessionChildEnv = () => ({ PATH: '/usr/bin:/bin' });
     h.base.sessionBytedcliTracePath = vi.fn((_cfg: unknown, env: NodeJS.ProcessEnv) => '/fixture/shim:' + env.PATH);
     await expect(h.engage()).resolves.toBe('accepted');
-    expect(h.engines[0].opts.env.PATH).toBe('/fixture/shim:/usr/bin:/bin');
+    expect(h.engines[0].opts.env.PATH).toBe('/fixture/shim:' + (triggerPath ?? '/usr/bin:/bin'));
     expect(h.base.sessionBytedcliTracePath).toHaveBeenCalledWith(h.cfg, expect.any(Object), expect.any(Function));
   });
 

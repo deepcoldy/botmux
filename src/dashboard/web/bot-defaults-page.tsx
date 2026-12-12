@@ -7630,6 +7630,10 @@ export function WorkingDirSection(props: {
           && confirmedNotify !== autoWorktreeNotify) {
           throw new Error(tr('botDefaults.autoWorktreeNotifyUnconfirmed'));
         }
+        if (mode === 'oncall' && oncallTraceBytedcli !== (bot.defaultOncall?.traceBytedcli === true)
+          && body.traceBytedcli !== oncallTraceBytedcli) {
+          throw new Error(tr('botDefaults.oncallTraceBytedcliUnconfirmed'));
+        }
         patchBot(providerBotKey(bot), {
           defaultOncall: body.defaultOncall ?? bot.defaultOncall,
           defaultWorkingDir: body.defaultWorkingDir ?? null,

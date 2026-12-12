@@ -2329,7 +2329,7 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
       sessionId: cfg.sessionId, appId: cfg.larkAppId, brand: cfg.brand, userNative: larkUserNative(cfg.triggerUserAuth) });
     const protectedKeys = protectedMcpRedactedEnvKeys(cfg.protectedMcpPolicy);
     for (const key of protectedKeys) delete engineEnv[key];
-    if (cfg.oncallTraceBytedcli && !launchEnv?.PATH) {
+    if (cfg.oncallTraceBytedcli) {
       const tracePath = sessionBytedcliTracePath(cfg, engineEnv,
         () => ensureSessionTempDir(process.env.SESSION_DATA_DIR ?? config.session.dataDir, cfg.sessionId));
       if (tracePath) engineEnv.PATH = tracePath;
@@ -48596,12 +48596,18 @@ async function spawnCliBody(
       perBotInjectEnv.SHELL = childEnv.SHELL!;
     }
   }
+  let expectedLaunchPath = launchEnv?.PATH;
   if (cfg.oncallTraceBytedcli && !willReattachPersistent && !isRemoteBackendType(effectiveBackendType)
-    && spawnNetworkShape.loopbackShared && !launchEnv?.PATH) {
+    && spawnNetworkShape.loopbackShared) {
     const tracePath = sessionBytedcliTracePath(cfg, {
       PATH: perBotInjectEnv.PATH ?? childEnv.PATH, BOTMUX_DAEMON_IPC_PORT: childEnv.BOTMUX_DAEMON_IPC_PORT,
     }, () => sessionScratchDir);
-    if (tracePath) perBotInjectEnv.PATH = tracePath;
+    if (tracePath) {
+      // Validate the host's prepend as the expected form only when the
+      // underlying PATH still matches the authorized launch override.
+      if (expectedLaunchPath === perBotInjectEnv.PATH) expectedLaunchPath = tracePath;
+      perBotInjectEnv.PATH = tracePath;
+    }
   }
   const perBotInjectKeys = Object.keys(perBotInjectEnv);
   if (perBotInjectKeys.length) log(`Injecting ${perBotInjectKeys.length} per-bot env var(s): ${perBotInjectKeys.join(', ')}`);
@@ -50861,7 +50867,8 @@ async function spawnCliBody(
       scrubBytedcliBrokerEnv(childEnv, true);
       scrubBytedcliBrokerEnv(perBotInjectEnv);
     }
-    if (launchEnv && Object.entries(launchEnv).some(([key, value]) => perBotInjectEnv[key] !== value)) {
+    if (launchEnv && Object.entries(launchEnv).some(([key, value]) =>
+      perBotInjectEnv[key] !== (key === 'PATH' ? expectedLaunchPath : value))) {
       throw new Error('Trigger environment overrides conflict with the harness launch configuration');
     }
     const protectedSpawnEnvKeys = [

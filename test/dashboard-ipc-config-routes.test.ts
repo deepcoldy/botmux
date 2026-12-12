@@ -434,11 +434,13 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(await defaults.json()).toMatchObject({ defaultOncall: { traceDir } });
     const traceOn = await save({ traceDir, createTraceDir: true, traceBytedcli: true });
     expect(traceOn.status).toBe(200);
-    expect(await traceOn.json()).toMatchObject({ defaultOncall: { traceBytedcli: true } });
+    expect(await traceOn.json()).toMatchObject({ traceBytedcli: true, defaultOncall: { traceBytedcli: true } });
     expect(persistedBot().defaultOncall.traceBytedcli).toBe(true);
     const traceOff = await save({ traceDir, createTraceDir: true, traceBytedcli: false });
     expect(traceOff.status).toBe(200);
-    expect((await traceOff.json()).defaultOncall).not.toHaveProperty('traceBytedcli');
+    const traceOffBody = await traceOff.json();
+    expect(traceOffBody.traceBytedcli).toBe(false);
+    expect(traceOffBody.defaultOncall).not.toHaveProperty('traceBytedcli');
     expect(persistedBot().defaultOncall).not.toHaveProperty('traceBytedcli');
     for (const extra of [{ mode: 'off' }, { mode: 'default', traceDir: 'ignored' }, {}]) {
       expect(await (await save(extra)).json()).toMatchObject({ ok: true, defaultOncall: { traceDir } });
