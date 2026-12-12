@@ -3,7 +3,9 @@ import { createReadStream, existsSync, mkdirSync, mkdtempSync, openSync, readdir
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
-import { PassThrough } from 'node:stream';
+import { once } from 'node:events';
+import { createServer } from 'node:net';
+import { PassThrough, Writable } from 'node:stream';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -12,6 +14,7 @@ import {
   bindGatewayInputLifecycle,
   PluginMcpGateway,
   resolveGatewayEnvironment,
+  runReconnectingMcpRelay,
 } from '../src/core/plugins/mcp/gateway.js';
 import { refreshSessionMcpRuntimeManifest } from '../src/core/plugins/mcp/session-runtime.js';
 import { pluginMcpToolTimeoutOptions } from '../src/core/plugins/mcp/runtime-options.js';
@@ -32,7 +35,7 @@ import {
   MCP_GATEWAY_REQUIRED_ENV,
   MCP_GATEWAY_SOCKET_ENV,
 } from '../src/core/plugins/mcp/environment.js';
-import { mcpGatewayAuthTokenPath } from '../src/core/plugins/mcp/socket-auth.js';
+import { acceptMcpGatewayHandshake, mcpGatewayAuthTokenPath } from '../src/core/plugins/mcp/socket-auth.js';
 import { buildSeatbeltProfile } from '../src/adapters/cli/read-isolation.js';
 import { prepareProtectedMcpWorkerProvisioning } from '../src/core/protected-mcp-capabilities.js';
 import { isBunRuntime, spawnSyncTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
@@ -1411,6 +1414,47 @@ describe('plugin MCP Gateway', () => {
     } finally {
       await client.close().catch(() => undefined);
       await host.close();
+    }
+  });
+
+  it('waits for relay stdout to drain between responses from the same socket read', async () => {
+    const path = join(home, 'g.sock');
+    writeFileSync(mcpGatewayAuthTokenPath(path), 'test-token');
+    const server = createServer();
+    server.listen(path);
+    await once(server, 'listening');
+    const input = new PassThrough();
+    const lines = [1, 2, 3].map(id => JSON.stringify({ jsonrpc: '2.0', id, result: { text: '完成' } }) + '\n');
+    const received: string[] = [];
+    const queued: number[] = [];
+    const output = new Writable({
+      highWaterMark: 1,
+      write(chunk, _encoding, done) {
+        received.push(chunk.toString());
+        setImmediate(() => {
+          queued.push(output.writableLength - chunk.length);
+          done();
+          if (queued.length === lines.length) input.end();
+        });
+      },
+    });
+    const connected = once(server, 'connection');
+    const relay = runReconnectingMcpRelay(path, { input, output });
+    try {
+      const [socket] = await connected;
+      expect(await acceptMcpGatewayHandshake(socket, 'test-token')).toBe(true);
+      const request = once(socket, 'data');
+      socket.resume();
+      input.write(lines.map((_, i) => JSON.stringify({ jsonrpc: '2.0', id: i + 1, method: 'tools/list' }) + '\n').join(''));
+      await request;
+      socket.write(lines.join(''));
+      await relay;
+      expect(received).toEqual(lines);
+      expect(queued).toEqual([0, 0, 0]);
+      expect(output.listenerCount('drain')).toBe(0);
+    } finally {
+      input.end();
+      server.close();
     }
   });
 
