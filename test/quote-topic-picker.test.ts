@@ -109,6 +109,72 @@ describe('groupChatMessagesIntoTopics', () => {
     expect(topics).toHaveLength(1);
     expect(topics[0].containerId).toBe('om_head');
     expect(topics[0].containerKind).toBe('root');
+    expect(topics[0].title).toBe('这条是链头');
+  });
+
+  it('titles a 普通群 chain answered only by the bot from its human head, not from the bot reply', () => {
+    // The bot answers a mention in a 普通群 with replies (a post bubble and a
+    // card) whose root_id is the human's message; nobody else replies.
+    const topics = groupChatMessagesIntoTopics([
+      textMsg({ id: 'om_head', text: '帮我看下登录接口', createTime: 100, sender: '孙晓雪' }),
+      {
+        message_id: 'om_bubble',
+        root_id: 'om_head',
+        msg_type: 'post',
+        create_time: '200',
+        body: { content: JSON.stringify({ title: '', content: [[{ tag: 'text', text: 'Completed' }]] }) },
+        sender: { id: 'cli_bot', sender_type: 'app', sender_name: 'botmux' },
+      },
+      {
+        message_id: 'om_card',
+        root_id: 'om_head',
+        msg_type: 'interactive',
+        create_time: '300',
+        body: { content: JSON.stringify({ elements: [] }) },
+        sender: { id: 'cli_bot', sender_type: 'app' },
+      },
+    ]);
+    expect(topics).toHaveLength(1);
+    expect(topics[0]).toMatchObject({ containerId: 'om_head', title: '帮我看下登录接口', starterName: '孙晓雪' });
+  });
+
+  it('still drops a chain whose only replies are bot cards when its head is a human command', () => {
+    // A top-level `/quote` (or any command) answered by a picker card: the
+    // human head must not turn the card chain into a pickable 话题.
+    const topics = groupChatMessagesIntoTopics([
+      textMsg({ id: 'om_cmd', text: '/quote', createTime: 100, sender: '孙晓雪' }),
+      {
+        message_id: 'om_picker',
+        root_id: 'om_cmd',
+        msg_type: 'interactive',
+        create_time: '200',
+        body: { content: JSON.stringify({ elements: [] }) },
+        sender: { id: 'cli_bot', sender_type: 'app' },
+      },
+    ]);
+    expect(topics).toEqual([]);
+  });
+
+  it('titles a 普通群 chain headed by a bot card from its oldest reply when no human replied', () => {
+    const topics = groupChatMessagesIntoTopics([
+      {
+        message_id: 'om_form',
+        msg_type: 'interactive',
+        create_time: '100',
+        body: { content: JSON.stringify({ elements: [] }) },
+        sender: { id: 'cli_bot', sender_type: 'app' },
+      },
+      textMsg({ id: 'om_receipt', text: '建群失败，请重试', rootId: 'om_form', createTime: 200, senderType: 'app' }),
+    ]);
+    expect(topics.map(t => t.title)).toEqual(['建群失败，请重试']);
+  });
+
+  it('titles a 普通群 chain from its head even when the head is a bot text message', () => {
+    const topics = groupChatMessagesIntoTopics([
+      textMsg({ id: 'om_notice', text: '今晚 22:00 发布', createTime: 100, senderType: 'app' }),
+      textMsg({ id: 'om_reply', text: '收到', rootId: 'om_notice', createTime: 200, sender: '孙晓雪' }),
+    ]);
+    expect(topics.map(t => t.title)).toEqual(['今晚 22:00 发布']);
   });
 
   it('prefers real 话题 and hides reply chains when both exist', () => {
