@@ -6794,6 +6794,7 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     Object.assign(handlers, { internalTaskIngressChatId: 'chat-internal', handleInternalTaskMessage: consume,
       isInternalTaskArtifactPeer: () => true, captureHumanInput: capture });
     const ordinary = [{elements:[{tag:'div',text:{tag:'plain_text',content:'ok'}}]},
+      {title:'Plain',elements:[]}, {title:'Plain',elements:[{tag:'markdown',content:'说明「请升级至最新版本客户端」的含义'}]},
       {elements:[{tag:'markdown',content:'ok'}]}, {title:'Title',elements:[[{tag:'text',text:'ok'}]]},
       {schema:'2.0',body:{elements:[{tag:'markdown',content:'botmux_wire_v1'}]}}];
     for (const [i, card] of ordinary.entries()) {

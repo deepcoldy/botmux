@@ -1,4 +1,8 @@
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { drainCodexRollout } from '../src/services/codex-transcript.js';
 import type { ChildProcess } from 'node:child_process';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { InternalParentParkControl, type InternalParkControlRequest } from '../src/core/internal-parent-park-control.js';
@@ -31,8 +35,12 @@ describe('native park barrier', () => {
     const stop=vi.fn(async()=> 'sent' as const),control=new InternalParentParkControl(()=>current,stop);
     const first=control.request(request);await vi.advanceTimersByTimeAsync(1000);expect((await first).outcome).toBe('unknown');
     const retry=control.request(request);control.terminal(request);expect((await retry).outcome).toBe('confirmed');expect(stop).toHaveBeenCalledTimes(2);
-    const other=new InternalParentParkControl(()=>current,stop);const pending=other.request(request);await vi.advanceTimersByTimeAsync(1000);await pending;
+    const late=vi.fn(),other=new InternalParentParkControl(()=>current,stop,late);const pending=other.request(request);await vi.advanceTimersByTimeAsync(1000);await pending;
     current={...request,turnId:'replacement'};expect((await other.request(request)).outcome).toBe('refused');expect(stop).toHaveBeenCalledTimes(3);
+    const terminal={kind:'assistant_final',terminalErrorCode:'codex_turn_aborted:user_interrupt',sourceTurnId:request.execution.nativeTurnId,sourceSessionId:request.execution.nativeSessionId};
+    other.codexInterrupted(terminal,3,'binding');
+    other.codexInterrupted(terminal,3,'binding');
+    expect(late).toHaveBeenCalledExactlyOnceWith(request);
   });
   it('late exact terminal after timeout produces one durable confirmation callback', async () => {
     vi.useFakeTimers(); const late = vi.fn();
@@ -59,6 +67,25 @@ describe('native park barrier', () => {
     receipt.sessionContract.producer.generation = 3; emitter.emit('message', receipt);
     expect(await pending).toBe('confirmed'); expect(emitter.listenerCount('message')).toBe(0);
   });
+});
+
+it.each(['user interrupt', 'user interrupted'])('confirms a matching rollout stop for %s without settling business effects', async reason => {
+  const file = join(mkdtempSync(join(tmpdir(), 'park-interrupt-')), 'rollout.jsonl');
+  const {nativeSessionId, nativeTurnId} = request.execution;
+  writeFileSync(file, [
+    {type:'session_meta',payload:{id:nativeSessionId}},
+    {type:'event_msg',payload:{type:'task_started',turn_id:nativeTurnId}},
+    {type:'event_msg',payload:{type:'turn_aborted',turn_id:nativeTurnId,reason}},
+  ].map(event => JSON.stringify({...event,timestamp:'2026-04-29T07:00:02.000Z'})).join('\n')+'\n');
+  const terminal = drainCodexRollout(file, 0).events.find(e=>e.kind==='assistant_final')!;
+  expect(terminal).toMatchObject({sourceSessionId:nativeSessionId,sourceTurnId:nativeTurnId,terminalStatus:'ambiguous'});
+  vi.useFakeTimers();
+  const control = new InternalParentParkControl(() => request, async () => 'sent');
+  const pending = control.request(request);
+  control.codexInterrupted(terminal, 3, 'binding');
+  await vi.advanceTimersByTimeAsync(request.timeoutMs + 1);
+  expect(await pending).toEqual({outcome:'confirmed'});
+  expect(terminal.terminalStatus).toBe('ambiguous');
 });
 
 it('only a native interrupt for the same Codex session, turn, generation and binding proves parking', async () => {

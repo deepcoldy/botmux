@@ -1,6 +1,8 @@
 import { InternalTaskRuntimeStore } from '../src/core/internal-task-runtime-store.js';
 import { reconcileInternalWorkerExecutions } from '../src/services/internal-task-worker-runtime.js';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { hydrateInternalTaskOffer } from '../src/services/internal-task-artifact-context.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -176,6 +178,34 @@ describe('native Lark adapter boundaries', () => {
     const ref = JSON.parse(decoded.text.slice(INTERNAL_TASK_PREFIX.length)).payload.contextArtifact;
     expect(ref.messageId).toBe('om_file');
     expect(ref.size).toBe(Buffer.byteLength(JSON.stringify(e.payload)));
+  });
+  it.each([false,true])('hydrates an escaped legacy OFFER across restart and format change (old upload=%s)', async oldUpload => {
+    const dir = directory(), e = envelope();
+    e.payload = {instruction:'"'.repeat(5400)};
+    expect(Buffer.byteLength(JSON.stringify(e))).toBeLessThan(20_000);
+    const upload = vi.fn(async (_app:string,_type:string,_bytes:Buffer) => 'file_key');
+    const {write} = wireProvider();
+    const provider:InternalTaskWireProvider = {
+      requiresArtifact:createLarkInternalTaskProvider('card').requiresArtifact, write, upload,
+      download:async ({savePath})=>{writeFileSync(savePath,upload.mock.calls[0][2]);},
+    };
+    if (oldUpload) {
+      const id='context_'+createHash('sha256').update(e.eventId).digest('hex');
+      await new InternalTaskTransport(dir,config,provider).publishArtifact(e.executionRootId,id,
+        {type:'file',name:'task-context.json',bytes:Buffer.from(JSON.stringify(e.payload))});
+    }
+    const transport = new InternalTaskTransport(dir,config,provider);
+    await transport.sendEnvelope(e);
+    await new InternalTaskTransport(dir,config,{...provider,requiresArtifact:()=>false}).sendEnvelope(e);
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledTimes(2);
+    const expected = {...e.payload,identityMode:'independent_remote'};
+    expect(JSON.parse(upload.mock.calls[0][2].toString())).toEqual(oldUpload ? e.payload : expected);
+    const outer = JSON.parse(write.mock.calls[1][0].content.split(INTERNAL_TASK_PREFIX)[1]);
+    expect(outer.payload.identityMode).toBe('independent_remote');
+    expect((await hydrateInternalTaskOffer(outer,transport,directory())).payload).toEqual(expected);
+    outer.payload.identityMode='original_local';
+    await expect(hydrateInternalTaskOffer(outer,transport,directory())).rejects.toThrow('identity_mismatch');
   });
   it('uses only local app credentials, exact replies, and no top-level fallback', async () => {
     native.detail.mockResolvedValue({ items: [{ message_id: 'om_topic', chat_id: 'oc_internal', deleted: false }] });

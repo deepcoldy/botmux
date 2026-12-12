@@ -113,6 +113,11 @@ export async function hydrateInternalTaskOffer(offer:InternalTaskEnvelope,transp
   const candidate:unknown=JSON.parse(bytes.toString('utf8'));
   if(!isInternalTaskEnvelope({...offer,payload:candidate})||!candidate||typeof candidate!=='object'||Array.isArray(candidate))throw new Error('invalid_internal_context_payload');
   payload=candidate as Record<string,unknown>;
+  // Older immutable files omitted the default mode. This can only recover an
+  // independent worker, never local authority or a conflicting explicit mode.
+  if(offer.kind==='OFFER' && offer.payload.identityMode==='independent_remote' && !Object.hasOwn(payload,'identityMode')){
+   payload.identityMode='independent_remote';
+  }
   if((offer.kind==='OFFER' && payload.identityMode!==offer.payload.identityMode)||Object.hasOwn(payload,'contextArtifact'))throw new Error('internal_context_identity_mismatch');
  }
  const attachments:LarkAttachment[]=[];

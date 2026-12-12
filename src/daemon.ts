@@ -9238,6 +9238,8 @@ function internalParentWaitRuntime(): InternalParentWaitCoordinator {
     dispatchWake: async (record, controls) => {
       let refused = false, dispatched = false;
       let stillAdmitted = () => false;
+      let currentMember: (() => Promise<boolean>) | undefined;
+      let membershipVerified = false;
       const snapshot = new InternalTaskRuntimeStore(config.session.dataDir, record.turn.larkAppId).snapshot(record.parentTaskId);
       const wakeStillCurrent = () => store.isCurrentWakeOwner(record.turn) && new InternalTaskRuntimeStore(config.session.dataDir, record.turn.larkAppId).pendingActions(record.parentTaskId).some(a => a.id === record.wake?.intentId && a.planRevision === record.planRevision);
       if (!wakeStillCurrent()) return 'refused';
@@ -9269,13 +9271,32 @@ function internalParentWaitRuntime(): InternalParentWaitCoordinator {
           if (mode !== 'group' && mode !== 'topic' && mode !== 'p2p') return { ok: false, reason: 'unresolved' };
           stillAdmitted = () => evaluateTalk(record.turn.larkAppId, chatId, person.openId,
             undefined, person.unionId, mode === 'p2p' ? 'p2p' : 'group').allowed;
-          return stillAdmitted() ? person : { ok: false, reason: 'not_allowed' };
+          if (!stillAdmitted()) return { ok: false, reason: 'not_allowed' };
+          // A background wake has no inbound message proving group membership.
+          // Even an explicitly allowed talker may have left since the request.
+          if (mode !== 'p2p') {
+            currentMember = async () => (await findCurrentChatUserMembers(record.turn.larkAppId, chatId, [person.openId])).has(person.openId);
+            try {
+              if (!await currentMember()) return { ok: false, reason: 'not_allowed' };
+            } catch {
+              return { ok: false, reason: 'unresolved' };
+            }
+          }
+          return person;
         } }, {
         stableTurnId: controls.stableTurnId, queueAfterActiveTurn: true,
         authenticatedCreator: { larkAppId: record.turn.larkAppId, openId: record.origin.requesterOpenId, senderType: 'user', evidenceId: record.origin.sourceMessageId },
+        recheckBeforeDispatch: async () => {
+          membershipVerified = false;
+          if (currentMember && !await currentMember()) return false;
+          if (!wakeStillCurrent() || !stillAdmitted()) return false;
+          membershipVerified = true;
+          return true;
+        },
         beforeDispatch: context => {
+          if (!membershipVerified || !wakeStillCurrent() || !stillAdmitted()) throw new Error('internal parent wake deferred');
           sessionContractStore(config.session.dataDir,record.turn.larkAppId).ensure({appId:record.turn.larkAppId,sessionId:context.sessionId});
-          if (!wakeStillCurrent() || !stillAdmitted() || !controls.beforeDispatch({...context,dispatchAttempt:1,bootId:internalParentRecoveryBootId})) throw new Error('internal parent wake deferred');
+          if (!controls.beforeDispatch({...context,dispatchAttempt:1,bootId:internalParentRecoveryBootId})) throw new Error('internal parent wake deferred');
           dispatched = true; return {dispatchAttempt:1};
         },
         onDispatchRefused: () => { refused = true; },

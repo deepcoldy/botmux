@@ -101,9 +101,8 @@ export function readInternalTaskCard(raw: unknown, authoritative = false): CardR
     if (typeof parsed?.user_dsl === 'string') parsed = JSON.parse(parsed.user_dsl);
     if (parsed?.schema !== '2.0' || !Array.isArray(parsed?.body?.elements)) {
       // V1 and flattened list representations can look alike. Only classify
-      // a nonempty V1 card after fetching user_card_content for the exact ID.
-      if (authoritative && Array.isArray(parsed?.elements) && parsed.elements.length
-        && !raw.includes('请升级至最新版本客户端')) return { kind: 'ordinary' };
+      // trust the V1 structure after fetching user_card_content for the exact ID.
+      if (authoritative && parsed?.schema !== '2.0' && Array.isArray(parsed?.elements)) return { kind: 'ordinary' };
       return { kind: 'unresolved' };
     }
     const elements: unknown[] = parsed.body.elements;

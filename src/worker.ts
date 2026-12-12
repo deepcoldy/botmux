@@ -5036,7 +5036,10 @@ function observeAuthoritativeStructuredTurnStart(
     if (lastInitConfig?.cliId === 'codex' && lastInitConfig.internalParentWaitEnabled
       && !lastInitConfig.adoptMode && !codexRpcEngine && !lastInitConfig.existingAppServerEndpoint
       && cliSessionId && turn.sourceTurnId && codexBridgeRolloutPath
-      && currentBotmuxTurnId === turn.turnId && currentBotmuxDispatchAttempt === turn.dispatchAttempt
+      // The previous terminal and the next whole input can share one drain.
+      // Capture advances later. Require the exact live queue object instead.
+      && codexBridgeQueue.peek().some(pending => pending === turn && pending.finalText === undefined)
+      && (currentBotmuxTurnId !== turn.turnId || currentBotmuxDispatchAttempt === turn.dispatchAttempt)
       && !nativeSessionForkPending() && !turnTerminalEmitted(turn.turnId, turn.dispatchAttempt)) {
       acknowledgeNativeInputConsumed(turn.turnId, 'codex_history_match', cliSessionId, turn.sourceTurnId, turn.dispatchAttempt);
     }

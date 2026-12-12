@@ -38,6 +38,8 @@ export interface InternalTaskWireProvider {
 }
 export interface InternalTaskArtifact { messageId: string; key: string; type: 'image' | 'file'; name: string }
 const hash = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex');
+const artifactDigest = (type: string, name: string, bytes: Buffer) =>
+  createHash('sha256').update(`${type}:${name}:`).update(bytes).digest('hex');
 const validId = isInternalTaskId;
 class TransportDatabase {
   private readonly path: string;
@@ -165,11 +167,23 @@ export class InternalTaskTransport {
       return this.provider.requiresArtifact?.(address + inline, this.config.fixedChatId) ?? false;
     };
     if ((envelope.kind === 'OFFER' || envelope.kind === 'RESULT') && needsFile()) {
-      const bytes = Buffer.from(JSON.stringify(envelope.payload));
+      // The hashed file and its outer OFFER must carry the same identity,
+      // including old plans without an explicit mode.
+      const identity = envelope.kind === 'OFFER' ? { identityMode: envelope.payload.identityMode ?? 'independent_remote' } : {};
+      const artifactId = `context_${hash(envelope.eventId)}`;
+      let bytes = Buffer.from(JSON.stringify({ ...envelope.payload, ...identity }));
+      if (envelope.kind === 'OFFER' && !Object.hasOwn(envelope.payload, 'identityMode')) {
+        // A crash may have frozen the pre-upgrade upload but not its delivery.
+        // Only redrive the old bytes if their exact stored digest proves it.
+        const previous = this.store.use(db => db.prepare('SELECT digest FROM uploads WHERE id=?')
+          .get(JSON.stringify(['artifact', envelope.executionRootId, artifactId]))) as { digest: string } | undefined;
+        const legacy = Buffer.from(JSON.stringify(envelope.payload));
+        if (previous?.digest === artifactDigest('file', 'task-context.json', legacy)) bytes = legacy;
+      }
       if (bytes.length > 512 * 1024) throw new Error('internal context too large');
-      const artifact = await this.publishArtifact(envelope.executionRootId, `context_${hash(envelope.eventId)}`,
+      const artifact = await this.publishArtifact(envelope.executionRootId, artifactId,
         {type:'file',name:'task-context.json',bytes}, options);
-      envelope = {...envelope,payload:{...(envelope.kind === 'OFFER' ? {identityMode:envelope.payload.identityMode ?? 'independent_remote'} : {}),
+      envelope = {...envelope,payload:{...identity,
         contextArtifact:{...artifact,sha256:hash(bytes),size:bytes.length}}};
     }
     // JSON escapes prevent body text containing literal <at> from becoming extra
@@ -213,7 +227,7 @@ export class InternalTaskTransport {
   async publishArtifact(rootId: string, artifactId: string, input: { type: 'image' | 'file'; name: string; bytes: Buffer }, options: {isCurrent?:()=>boolean} = {}): Promise<InternalTaskArtifact> {
     if(options.isCurrent && !options.isCurrent())throw new Error('internal_artifact_cancelled');
     if (!validId(rootId) || !validId(artifactId) || !this.provider.upload || !['image', 'file'].includes(input.type) || !input.name) throw new Error('invalid internal artifact');
-    const id = JSON.stringify(['artifact', rootId, artifactId]), digest = hash(Buffer.concat([Buffer.from(`${input.type}:${input.name}:`), input.bytes]));
+    const id = JSON.stringify(['artifact', rootId, artifactId]), digest = artifactDigest(input.type, input.name, input.bytes);
     let resourceKey = this.store.use(db => {
       const row = db.prepare('SELECT digest,resource_key FROM uploads WHERE id=?').get(id) as { digest: string; resource_key: string } | undefined;
       if (row && row.digest !== digest) throw new Error('internal artifact content conflict');

@@ -33,6 +33,7 @@ function fixture() {
   const live = new Map([['session', { larkAppId: 'app', chatId: origin.chatId, chatType: 'p2p',
     session: { sessionId: 'session', status: 'active' }, worker: {}, cliReady: true }]]);
   const submitted = vi.fn();
+  const findCurrentChatUserMembers = vi.fn(async () => new Set([origin.requesterOpenId]));
   const getChatModeStrict = vi.fn(async (_appId: string, _chatId: string): Promise<string> => 'p2p');
   const pending = { id: 'intent', planRevision: 1 };
   const input = { chatId: origin.chatId, runAs: origin.requesterOpenId, pause: async () => {} };
@@ -45,7 +46,7 @@ function fixture() {
     },
     findActiveBySessionId: (id: string) => live.get(id), activeSessions: live, sessionsRestored: true,
     readInternalTaskRecoveryContext: () => ({}), internalTaskResultManifest: () => [], internalParentRecoveryBootId: 'boot',
-    getChatModeStrict, evaluateTalk,
+    getChatModeStrict, evaluateTalk, findCurrentChatUserMembers,
     resolveWebhookUserIdentity: (app: string, id: string) => resolveWebhookUserIdentity(app, id, {
       resolveUnionIdFromOpenId: async () => 'on_user',
       resolveAllowedUsersWithMap: async () => ({ map: new Map() }),
@@ -53,10 +54,11 @@ function fixture() {
     }),
     sessionContractStore: () => ({ ensure() {} }),
     triggerSessionTurn: async (_request: unknown, deps: { resolveRunAs(chatId: string, user: string): Promise<{ ok: boolean }> },
-      hooks: { beforeDispatch(context: { sessionId: string; workerGeneration: number }): void }) => {
+      hooks: { recheckBeforeDispatch(): Promise<boolean>; beforeDispatch(context: { sessionId: string; workerGeneration: number }): void }) => {
       const result = await deps.resolveRunAs(input.chatId, input.runAs);
       if (!result.ok) return { ok: false };
       await input.pause();
+      if (!await hooks.recheckBeforeDispatch().catch(() => false)) return { ok: false };
       hooks.beforeDispatch({ sessionId: turn.sessionId, workerGeneration: 5 });
       submitted();
       return { ok: true };
@@ -65,7 +67,7 @@ function fixture() {
   coordinator.store.prepare(request);
   coordinator.store.confirmTerminal(turn, execution);
   coordinator.store.queueWake(turn, pending.id);
-  return { bot, live, coordinator, input, getChatModeStrict, submitted };
+  return { bot, live, coordinator, input, getChatModeStrict, submitted, findCurrentChatUserMembers };
 }
 
 describe('original user talk admission on internal wake', () => {
@@ -73,7 +75,7 @@ describe('original user talk admission on internal wake', () => {
   afterEach(() => { vi.useRealTimers(); });
 
   it('admits a live private conversation without granting operate or ignoring a block', async () => {
-    const { bot, coordinator, getChatModeStrict, submitted } = fixture();
+    const { bot, coordinator, getChatModeStrict, submitted, findCurrentChatUserMembers } = fixture();
     expect(canOperate('app', origin.chatId, origin.requesterOpenId)).toBe(false);
     bot.resolvedBlockedUsers = [origin.requesterOpenId];
     await coordinator.tick(turn);
@@ -82,6 +84,44 @@ describe('original user talk admission on internal wake', () => {
     await coordinator.tick(turn);
     expect(submitted).toHaveBeenCalledTimes(1);
     expect(getChatModeStrict).not.toHaveBeenCalled();
+    expect(findCurrentChatUserMembers).not.toHaveBeenCalled();
+  });
+
+  it.each(['group', 'topic'])('requires live membership despite an allowed %s, including at the final edge', async mode => {
+    const { bot, live, coordinator, input, getChatModeStrict, submitted, findCurrentChatUserMembers } = fixture();
+    bot.config.allowedChatGroups = [origin.chatId];
+    if (mode === 'group') live.get('session')!.chatType = mode;
+    else { live.clear(); getChatModeStrict.mockResolvedValue(mode); }
+    expect(canOperate('app', origin.chatId, origin.requesterOpenId)).toBe(false);
+    expect(evaluateTalk('app', origin.chatId, origin.requesterOpenId)).toMatchObject({allowed:true, reason:'allowedChatGroup'});
+    const pause = vi.fn(async () => { vi.advanceTimersByTime(10); });
+    input.pause = pause;
+    findCurrentChatUserMembers.mockResolvedValueOnce(new Set()).mockRejectedValueOnce(new Error('offline'));
+    await coordinator.tick(turn);
+    await coordinator.tick(turn);
+    expect(pause).not.toHaveBeenCalled();
+    expect(findCurrentChatUserMembers).toHaveBeenCalledWith('app', origin.chatId, [origin.requesterOpenId]);
+    findCurrentChatUserMembers.mockResolvedValueOnce(new Set([origin.requesterOpenId])).mockResolvedValueOnce(new Set());
+    await coordinator.tick(turn);
+    findCurrentChatUserMembers.mockResolvedValueOnce(new Set([origin.requesterOpenId])).mockRejectedValueOnce(new Error('offline'));
+    await coordinator.tick(turn);
+    expect(pause).toHaveBeenCalledTimes(2);
+    expect(submitted).not.toHaveBeenCalled();
+    expect(coordinator.store.read(turn)?.phase).toBe('wake_pending');
+    await coordinator.tick(turn);
+    expect(submitted).toHaveBeenCalledTimes(1);
+    expect(findCurrentChatUserMembers).toHaveBeenCalledTimes(8);
+  });
+
+  it('also requires current group membership for an explicitly allowed user', async () => {
+    const { bot, live, coordinator, submitted, findCurrentChatUserMembers } = fixture();
+    live.get('session')!.chatType = 'group';
+    bot.resolvedAllowedUsers = [origin.requesterOpenId];
+    findCurrentChatUserMembers.mockResolvedValueOnce(new Set());
+    await coordinator.tick(turn);
+    expect(submitted).not.toHaveBeenCalled();
+    await coordinator.tick(turn);
+    expect(submitted).toHaveBeenCalledTimes(1);
   });
 
   it('rechecks the exact chat when no active session survives restart', async () => {
