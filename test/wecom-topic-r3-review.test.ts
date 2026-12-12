@@ -12,7 +12,7 @@ import {
   pendingNativeGatewaySends,
   settleNativeGatewaySend,
 } from '../src/core/native-gateway-sends.js';
-import type { WecomInboundMessage } from '../src/im/wecom/protocol/types.js';
+import { WecomDeliveryUncertainError, type WecomInboundMessage } from '../src/im/wecom/protocol/types.js';
 import type { NativeGatewayAskSnapshot } from '../src/core/native-gateway-contract.js';
 
 const topicAgent = normalizeWecomTopicAgentConfig({ enabled: true });
@@ -195,7 +195,7 @@ describe('R3 P2-11 topic_post 不确定失败', () => {
       transport: {
         reply: vi.fn(async () => {}), send: vi.fn(async () => {}), sendCard: vi.fn(async () => {}),
         replyToTopic: vi.fn(async () => {}),
-        sendTopicPost: vi.fn(async () => { throw new Error('socket hang up'); }),
+        sendTopicPost: vi.fn(async () => { throw new WecomDeliveryUncertainError('socket hang up'); }),
       },
       core: {
         trigger: vi.fn(async () => ({ ok: true, triggerId: 't1', target: { kind: 'turn', sessionId: 's1' } })),
@@ -443,6 +443,27 @@ describe('R6 复审修复', () => {
       expect(out).not.toBeNull();
       expect(out!.message.conversationId).toBe('worker');
       expect(out!.message.topicPostId).toBe('pw');
+    } finally { cleanup(); }
+  });
+});
+
+describe('R8 显式标签优先于同帖 F3', () => {
+  it('A/T-1 与 B/T-2 同时活跃，A 内 #T-2 改投 B 帖', () => {
+    const { b, cleanup } = bridge();
+    try {
+      b.state.topicTickets = {
+        A: [{ ticketId: 'T-1', topicId: 'A', postId: 'post-A', title: 'A', status: 'open', createdAt: 1, updatedAt: 1, lastRoutedAt: 1 }],
+        B: [{ ticketId: 'T-2', topicId: 'B', postId: 'post-B', title: 'B', status: 'open', createdAt: 2, updatedAt: 2, lastRoutedAt: 2 }],
+      };
+      const cfg = normalizeWecomTopicAgentConfig({ enabled: true });
+      const agent = cfg.ok ? cfg.value! : agentConfig;
+      const msg: WecomInboundMessage = {
+        ...topicMsg('post-A', 'm1', '#T-2 continue'), conversationId: 'A',
+      };
+      const out = routeTopicInbound.call(b, msg, { topicAgent: agent } as any);
+      expect(out).not.toBeNull();
+      expect(out!.message.conversationId).toBe('B');
+      expect(out!.message.topicPostId).toBe('post-B');
     } finally { cleanup(); }
   });
 });

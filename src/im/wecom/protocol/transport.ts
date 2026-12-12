@@ -33,7 +33,17 @@ const WECOM_TOPIC_HTTP_TIMEOUT_MS = 10_000;
 
 /** 带超时的 JSON POST。网络中断/超时/非 JSON 都按「结果不确定」抛出
  *  WecomDeliveryUncertainError：写操作可能已被服务端接受，调用方不得据此盲目重试。 */
-async function topicFetchJson(url: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+async function topicFetchJson(
+  url: string,
+  body: Record<string, unknown>,
+  options: { uncertain?: boolean } = {},
+): Promise<Record<string, unknown>> {
+  // 默认把网络/超时/非 JSON 归为「结果不确定」（写操作可能已被接受）。
+  // token 获取发生在任何发送之前，其失败是确定的零写入，调用方应可安全重试，
+  // 因此传 uncertain:false 抛普通 Error。
+  const uncertain = options.uncertain !== false;
+  const fail = (message: string): Error =>
+    uncertain ? new WecomDeliveryUncertainError(message) : new Error(message);
   const controller = new AbortController();
   // 超时必须覆盖「响应头 + JSON body 读取」全程：响应头到达后不能立刻 clear，
   // 否则 res.json() 永不返回会无限占住串链/lane。
@@ -48,14 +58,14 @@ async function topicFetchJson(url: string, body: Record<string, unknown>): Promi
     try {
       return await res.json() as Record<string, unknown>;
     } catch {
-      throw new WecomDeliveryUncertainError('WeCom topic response was not JSON');
+      throw fail('WeCom topic response was not JSON');
     }
   } catch (error) {
     if (error instanceof WecomDeliveryUncertainError) throw error;
     if ((error as Error)?.name === 'AbortError') {
-      throw new WecomDeliveryUncertainError('WeCom topic request timed out');
+      throw fail('WeCom topic request timed out');
     }
-    throw new WecomDeliveryUncertainError('WeCom topic request network error');
+    throw fail('WeCom topic request network error');
   } finally {
     clearTimeout(timer);
   }
@@ -344,7 +354,7 @@ export class WecomTransport {
       .digest('hex');
     const data = await topicFetchJson('https://qyapi.weixin.qq.com/cgi-bin/aibot/get_token', {
       bot_id: this.options.botId, time, nonce, signature,
-    }) as {access_token?: string; expires_in?: number; errcode?: number; errmsg?: string};
+    }, { uncertain: false }) as {access_token?: string; expires_in?: number; errcode?: number; errmsg?: string};
     if (!data.access_token) {
       throw new Error(`WeCom topic token rejected (${data.errcode ?? '?'}): ${data.errmsg ?? ''}`);
     }

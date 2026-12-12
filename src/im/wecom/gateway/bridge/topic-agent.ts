@@ -188,6 +188,39 @@ export function routeTopicInbound(
   // 先把它重开，F2/F3 才会按帖内直通恢复 Worker 会话，而不是掉回 Router。
   // 这只重开已存在的工单，绝不为新帖建单（新帖留到 router_eval 分支登记）。
   const tag = parseExplicitTicketTag(unescapeTagStart(message.text));
+
+  // F1 显式标签优先级最高：即使当前帖本身有活跃工单（F2/F3 会在 decide 内抢先），
+  // `#T-N` 指向「另一个」活跃工单（同频道别的帖或独立 workerTopicId 频道）时也必须
+  // 改投。全局解析 + 提前返回，避免被同帖 F3 吞掉。标签指向本帖自己时放行给常规流程。
+  if (tag) {
+    const tagged = findTopicTicket.call(this, tag.ticketId);
+    if (tagged && isTicketActiveStatus(tagged.status)
+      && !(tagged.topicId === topicId && tagged.postId === message.topicPostId)) {
+      tagged.lastRoutedAt = Date.now();
+      tagged.updatedAt = tagged.lastRoutedAt;
+      putTickets(this, tagged.topicId, trimTickets(topicTickets(this, tagged.topicId)));
+      const workerBlock = renderWecomTopicWorkerBlock(tagged);
+      const crossText = formatWecomTopicPassthroughPrompt({
+        ticket: tagged,
+        reason: 'explicit_tag',
+        senderUserId: message.userId,
+        sourceTopicId: topicId,
+        sourceMessageId: message.messageId,
+        text: tag.strippedText,
+      });
+      return {
+        message: {
+          ...message,
+          conversationId: tagged.topicId,
+          topicPostId: tagged.postId,
+          text: crossText,
+          replyContext: { requestId: '', topic: { topicId: tagged.topicId, postId: tagged.postId } },
+        },
+        contextBlock: workerBlock,
+      };
+    }
+  }
+
   const existingForPost = tickets.find(ticket => ticket.postId === message.topicPostId);
   if (existingForPost && !isTicketActiveStatus(existingForPost.status)
     && (!tag || tag.ticketId === existingForPost.ticketId)) {

@@ -3,7 +3,6 @@ import {
   clipTitle,
   decideWecomTopicRoute,
   inferTicketTitle,
-  nextTicketId,
   normalizeWecomTopicAgentConfig,
   renderWecomTopicRouterBlock,
   unescapeTagStart,
@@ -56,13 +55,7 @@ describe('频道工单配置', () => {
   });
 });
 
-describe('工单号', () => {
-  it('从现有工单推算下一个', () => {
-    expect(nextTicketId([])).toBe('T-1');
-    expect(nextTicketId([ticket()])).toBe('T-2');
-    expect(nextTicketId([ticket({ ticketId: 'T-9' }), ticket({ ticketId: 'T-3' })])).toBe('T-10');
-  });
-
+describe('工单标题', () => {
   it('标题取首行并截断', () => {
     expect(inferTicketTitle('第一行\n第二行')).toBe('第一行');
     expect(inferTicketTitle('')).toBe('未命名工单');

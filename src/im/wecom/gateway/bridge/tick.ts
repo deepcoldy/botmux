@@ -487,6 +487,20 @@ async function followTurn(bridge: WecomBridge, task: Task, asks: AskDispatches):
     && response.absorbedIntoTurnId !== task.triggerId) {
     task.absorbedIntoTurnId = response.absorbedIntoTurnId;
     task.result = '';
+    // 抑制重复投递不等于跳过终态簿记：仍记录完成时间/usage/终态与 turn.completed
+    // 反馈，否则被吸收任务在 Dashboard/统计里永远停在未完成。
+    task.turnTerminalState = 'completed';
+    task.completedAt = Date.now();
+    task.usage = response.usage;
+    bridge.reminders.clearLongTask(task);
+    enqueueWecomFeedbackEvent(bridge.state, bridge.policy(), {
+      type: 'turn.completed',
+      botId: bridge.options.botId,
+      taskId: task.streamId,
+      sessionId: task.sessionId!,
+      triggerId: task.triggerId!,
+      conversationId: task.message.conversationId,
+    });
     bridge.save();
     return 'proceed';
   }

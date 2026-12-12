@@ -73,9 +73,10 @@ async function markTopicDone(bridge: WecomBridge, task: Task): Promise<void> {
           .filter(other => other.result)
           .sort((a, b) => (b.completedAt ?? 0) - (a.completedAt ?? 0))[0];
         const summary = latestWithResult?.result || task.result || '';
-        // 只有真正 completed 才记 done；core failed 记 closed，被停止/中断记 waiting。
+        // 只有真正 completed 才记 done；core failed 记 closed，被停止/中断记 waiting；
+        // ACL 撤销（task.revoked，如运行中移除权限）也不能算成功 done。
         const terminalState = latestWithResult?.turnTerminalState ?? task.turnTerminalState;
-        const status = terminalState === 'failed'
+        const status = task.revoked || terminalState === 'failed'
           ? 'closed'
           : task.stopRequested || terminalState === 'interrupted' ? 'waiting' : 'done';
         updateTopicTicket.call(bridge, ticket.ticketId, {

@@ -248,7 +248,8 @@ export function renderWecomAskText(snapshot: NativeGatewayAskSnapshot): string {
 function formJsonTemplate(questions: ReadonlyArray<{ input?: { type?: string }; options?: ReadonlyArray<{ key: string }> }>): string {
   const values: Record<string, unknown> = {};
   questions.forEach((q, i) => {
-    values[`q${i}`] = q.input?.type === 'number' ? 0 : (q.options?.[0]?.key ?? '文字');
+    // broker 表单校验要求值为字符串：数字输入也给字符串 '0'，不能给 JSON number 0。
+    values[`q${i}`] = q.input?.type === 'number' ? '0' : (q.options?.[0]?.key ?? '文字');
   });
   return JSON.stringify(values);
 }

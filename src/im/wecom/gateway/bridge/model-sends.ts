@@ -22,7 +22,6 @@
  * inside the tick.
  */
 import { WecomDeliveryUncertainError } from '../../protocol/types.js';
-import { WecomTopicPostRejectedError } from '../../protocol/transport.js';
 import { renderWecomFinal } from '../presentation.js';
 import { wecomGroupAnswerHead } from '../mention-relay.js';
 import { clipWecomStreamTail, splitWecomText, WECOM_PROACTIVE_MESSAGE_MAX_BYTES } from '../text-chunks.js';
@@ -398,16 +397,17 @@ async function deliverTopicPost(
       admitCreatedTopicWorker.call(bridge, ticket, send.text, task.message.userId);
     }
   } catch (error) {
-    if (error instanceof WecomTopicPostRejectedError) {
-      // 平台明确 errcode 拒绝：确定没有发帖，可按 send_failed 让模型修正后重试。
-      await refuse(bridge, task, send, 'send_failed');
+    if (error instanceof WecomDeliveryUncertainError) {
+      // 实际发送请求的结果未知（网络/超时/响应丢失）：帖子可能已建。按 uncertain
+      // 收口并保留 attempted，重放只报 uncertain，绝不再发一帖。
+      sends.settled[send.id] = { kind: 'topic_post', state: 'uncertain', via: 'topic_post' };
+      bridge.save();
+      await report(bridge, task, send.id, { status: 'uncertain' });
       return;
     }
-    // 网络中断 / 响应不可解析 / 本地落盘失败：请求可能已被服务端接受、帖子可能
-    // 已建。按 uncertain 收口并保留 attempted 记录，重放只报 uncertain，绝不再发一帖。
-    sends.settled[send.id] = { kind: 'topic_post', state: 'uncertain', via: 'topic_post' };
-    bridge.save();
-    await report(bridge, task, send.id, { status: 'uncertain' });
+    // 确定失败：平台明确 errcode 拒绝，或 token 获取等「零写入」预写错误。
+    // 可按 send_failed 让模型修正后安全重试。
+    await refuse(bridge, task, send, 'send_failed');
     return;
   }
   sends.settled[send.id] = { kind: 'topic_post', state: 'delivered', via: 'topic_post', postId };

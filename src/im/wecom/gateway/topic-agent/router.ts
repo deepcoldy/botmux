@@ -59,16 +59,6 @@ export {
 } from '../../config/topic-agent-config.js';
 import { WECOM_TOPIC_AGENT_LIMITS, type WecomTopicAgentConfig } from '../../config/topic-agent-config.js';
 
-/** 下一个工单号：现有最大序号 + 1。 */
-export function nextTicketId(tickets: readonly WecomTopicTicket[]): string {
-  let max = 0;
-  for (const ticket of tickets) {
-    const match = /^T-([1-9][0-9]*)$/.exec(ticket.ticketId);
-    if (match) max = Math.max(max, Number(match[1]));
-  }
-  return `T-${max + 1}`;
-}
-
 export type WecomTopicRouteReason =
   | 'explicit_tag'
   | 'reply_to_post'

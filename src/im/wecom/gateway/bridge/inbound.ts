@@ -208,7 +208,11 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
       await passthroughCommand.call(this, ctx);
       return;
     }
-    const turn = turnText.call(this, ctx, passthrough);
+    // synthetic Worker 的 brief 必须原样作为任务文本：/summary、命令触发器等
+    // 网关侧改写一律不应用，否则 `/summary` 会被替换成观测摘要提示词而非执行。
+    const turn = isSyntheticWorker
+      ? { promptText: ctx.text, summary: undefined, commandTrigger: undefined }
+      : turnText.call(this, ctx, passthrough);
     // Images and files are taken only when this gateway knows where its core
     // reads them (options.media). Without it, as before media support: a message
     // that carries media is refused, and the media of a quoted message is ignored.
