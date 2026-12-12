@@ -25,6 +25,9 @@ import { recordCreatedGroup } from '../services/created-groups-store.js';
 import {
   buildGroupCreateCard,
   buildGroupCreatedCard,
+  renderGroupReceiptHints,
+  type GroupReceiptHint,
+  type GroupReceiptScrubber,
   buildGroupErrorCard,
   groupCreateDirOptions,
   openGroupCreateForm,
@@ -70,7 +73,7 @@ import { scheduledTaskRunAs } from './schedule-run-as.js';
 import { scanMultipleProjects } from '../services/project-scanner.js';
 import { createRepoWorktree, isValidBranchName, pushWorktreeBranch, isLinkedWorktree, mainWorktreeFor, removeRepoWorktree, withWorktreeTargetLock, worktreeRootFor, worktreeSafetyStatus } from '../services/git-worktree.js';
 import { worktreeSlugFromContextAI } from '../services/worktree-slug-ai.js';
-import { attachedWorktreePaths, scrubWorktreeCardForAudience, scrubWorktreeNoticeText, worktreeNoticeRedacted } from '../services/worktree-notice-privacy.js';
+import { attachedHostDiagnosticPaths, attachedWorktreePaths, scrubWorktreeCardForAudience, scrubWorktreeNoticeText, worktreeNoticeRedacted } from '../services/worktree-notice-privacy.js';
 import { getSessionPersistentBackendType, isRemoteBackendSession, killOwnedPersistentBackendTarget, killPersistentBackendTarget, persistentBackendTargetForSession, probePersistentBackendTargetAfterKill, resolvePairedSpawnBackendType } from './persistent-backend.js';
 import { isRemoteCliId } from './remote-cli-ids.js';
 import { buildRepoSelectCard, buildAdoptSelectCard, buildCodexAppThreadSelectCard, buildSlashListCard, getCliDisplayName, buildConfigCard, buildForkPanelCard, buildAdoptBlockedCard } from '../im/lark/card-builder.js';
@@ -227,7 +230,7 @@ import { isTeamBot } from '../services/team-bots-store.js';
 import { projectCoordinator } from '../services/project-coordinator-runtime.js';
 import { putWorktreeCleanupJob } from '../services/worktree-cleanup-store.js';
 import { recordCreatedWorktree } from '../services/botmux-worktree-store.js';
-import { offerWorktreeCleanup, runWorktreeCleanupJob } from './worktree-cleanup-run.js';
+import { offerWorktreeCleanup, runWorktreeCleanupJob, scrubWorktreeCleanupError } from './worktree-cleanup-run.js';
 import { runProjectGroupSlashCommand } from './project-group-command.js';
 import { runGroupContextSlashCommand } from './group-context-command.js';
 
@@ -1566,12 +1569,16 @@ async function handleScheduleCommand(
       ? scheduler.addTask(taskParams, { personalRunAuthorizationActor }) : scheduler.addTask(taskParams);
     const next = scheduler.getNextRun(task.id);
     const nextStr = next ? next.toLocaleString(timeLocale, { timeZone }) : 'N/A';
+    const dir = expandHome(workingDir);
+    const displayDir = larkAppId && worktreeNoticeRedacted(larkAppId, ds?.chatType, senderOpenId)
+      ? scrubWorktreeNoticeText(larkAppId, dir, undefined, loc, [dir])
+      : dir;
     const createdMsg = t('schedule.created', {
       id: task.id,
       name: task.name,
       rule: parsed.parsed.display,
       prompt: task.prompt,
-      dir: expandHome(workingDir),
+      dir: displayDir,
       next: nextStr,
     }, loc);
     const positionNote = '\n' + t(
@@ -1644,15 +1651,28 @@ function buildConfigHelp(loc: Locale): string {
   return t('cmd.config.help', { fields }, loc);
 }
 
-function buildConfigSnapshot(larkAppId: string, loc: Locale): string {
-  const snap = getConfigSnapshot(larkAppId);
+function buildConfigSnapshot(larkAppId: string, loc: Locale, chatType: LarkMessage['chatType'], senderOpenId: string): string {
+  const redacted = worktreeNoticeRedacted(larkAppId, chatType, senderOpenId);
+  const displayPath = redacted
+    ? (path: string) => scrubWorktreeNoticeText(larkAppId, path, undefined, loc, [path])
+    : undefined;
+  // Composite argv tokens (env assignments / --flag=path / sh -c scripts) need
+  // substring scrubbing rather than whole-value literal replacement.
+  const scrubText = redacted
+    ? (text: string) => scrubWorktreeNoticeText(larkAppId, text, undefined, loc)
+    : undefined;
+  const snap = getConfigSnapshot(larkAppId, displayPath, scrubText);
   if (!snap.ok) return t('cmd.config.no_bot', undefined, loc);
-  const lines = snap.rows.map(r => `• ${r.key} = ${r.value}`).join('\n');
+  const lines = snap.rows.map(({ key, value }) => `• ${key} = ${value}`).join('\n');
+  // Hand-edited configs are not item-checked; only string entries are paths.
+  const dirs = displayPath
+    ? snap.info.workingDirs.map(d => typeof d === 'string' ? displayPath(d) : d)
+    : snap.info.workingDirs;
   return t('cmd.config.snapshot', {
     cli: snap.info.cliId,
     brand: snap.info.brand,
     admins: snap.info.resolvedAdmins,
-    dirs: snap.info.workingDirs.join(', ') || '∅',
+    dirs: dirs.join(', ') || '∅',
     fields: lines,
   }, loc);
 }
@@ -1840,6 +1860,7 @@ async function handleConfigCommand(
   rootId: string,
   larkAppId: string,
   deps: CommandHandlerDeps,
+  chatType: LarkMessage['chatType'],
 ): Promise<void> {
   const loc = localeForBot(larkAppId);
   const reply = (c: string) => deps.sessionReply(rootId, c, undefined, larkAppId);
@@ -1888,7 +1909,10 @@ async function handleConfigCommand(
     return;
   }
   if (sub === 'help' || sub === '帮助') { await reply(buildConfigHelp(loc)); return; }
-  if (sub === 'get' || sub === 'show' || sub === 'list' || sub === '查看') { await reply(buildConfigSnapshot(larkAppId, loc)); return; }
+  if (sub === 'get' || sub === 'show' || sub === 'list' || sub === '查看') {
+    await reply(buildConfigSnapshot(larkAppId, loc, chatType, senderId));
+    return;
+  }
 
   if (sub === 'set' || sub === 'unset') {
     const fieldKey = parts[1];
@@ -2664,19 +2688,32 @@ export async function drainQueuedForks(
 
 export type SlashGroupCreationResult = GroupCreateCardResult;
 
-export function slashGroupReceiptText(result: SlashGroupCreationResult, loc?: Locale): string {
-  if (!result.ok) return t('cmd.group.failed', { error: result.error }, loc);
+function diagnosticGroupHint(
+  key: string, params: Record<string, string>, field: 'error' | 'reason', loc?: Locale,
+  ...literalPaths: Array<string | undefined>
+): GroupReceiptHint {
+  return scrub => t(key, { ...params, [field]: scrub(params[field]!, ...literalPaths) }, loc);
+}
+
+export function slashGroupReceiptText(
+  result: SlashGroupCreationResult,
+  loc?: Locale,
+  scrub: GroupReceiptScrubber = text => text,
+): string {
+  if (!result.ok) return t('cmd.group.failed', { error: scrub(result.error, ...result.errorPaths ?? []) }, loc);
   if (result.reservationFailedReason) {
     return t('cmd.group.reservation_failed', {
       name: result.name,
-      reason: result.reservationFailedReason,
+      reason: scrub(result.reservationFailedReason, result.workingDir, ...result.errorPaths ?? []),
       link: result.link,
     }, loc);
   }
   const extraLines = [
-    ...(result.workingDir ? [t('card.group_create.done_dir', { dir: result.workingDir }, loc)] : []),
+    ...(result.workingDir
+      ? [t('card.group_create.done_dir', { dir: scrub(result.workingDir, result.workingDir) }, loc)]
+      : []),
     ...(result.branch ? [t('card.group_create.done_branch', { branch: result.branch }, loc)] : []),
-    ...result.hints,
+    ...renderGroupReceiptHints(result.hints, scrub),
   ];
   const hints = extraLines.length > 0 ? '\n' + extraLines.join('\n') : '';
   return t(result.started ? 'cmd.group.started' : 'cmd.group.created', {
@@ -2711,11 +2748,11 @@ interface PreparedGroupWorkingDir {
 async function validateGroupDirAndBranch(
   groupArgs: Pick<GroupCreationArgs, 'workingDir' | 'branch'>,
   opts: { requireDirForBranch: boolean; loc?: Locale },
-): Promise<{ ok: true; workingDir?: string } | { ok: false; error: string }> {
+): Promise<{ ok: true; workingDir?: string } | { ok: false; error: string; path?: string }> {
   let resolvedDir: string | undefined;
   if (groupArgs.workingDir) {
     const validated = validateWorkingDir(groupArgs.workingDir, opts.loc);
-    if (!validated.ok) return { ok: false, error: validated.error };
+    if (!validated.ok) return { ok: false, error: validated.error, path: validated.path };
     resolvedDir = validated.resolvedPath;
   }
   if (groupArgs.branch) {
@@ -2736,7 +2773,7 @@ async function prepareGroupWorkingDir(opts: {
   loc?: Locale;
 }): Promise<PreparedGroupWorkingDir> {
   const checked = await validateGroupDirAndBranch(opts, { requireDirForBranch: true, loc: opts.loc });
-  if (!checked.ok) throw new Error(checked.error);
+  if (!checked.ok) throw Object.assign(new Error(checked.error), { path: checked.path });
   const resolvedDir = checked.workingDir;
   if (!opts.branch) return { workingDir: resolvedDir };
   const creation = await createRepoWorktree(resolvedDir!, { branch: opts.branch });
@@ -2783,6 +2820,7 @@ export async function createSlashGroup(opts: {
   let dirSetup: PreparedGroupWorkingDir = {};
   let createdChatId: string | undefined;
   let bindingError: string | undefined;
+  let bindingErrorPaths: string[] = [];
   try {
     dirSetup = await prepareGroupWorkingDir({
       workingDir: groupArgs.workingDir,
@@ -2827,6 +2865,7 @@ export async function createSlashGroup(opts: {
               });
             } catch (e: any) {
               bindingError = e?.message ?? String(e);
+              bindingErrorPaths = attachedHostDiagnosticPaths(e);
               logger.warn(`[${logTag}] /group created-groups bind failed for ${chatId}: ${bindingError}`);
             }
           }
@@ -2844,15 +2883,15 @@ export async function createSlashGroup(opts: {
     const link = result.shareLink ?? applink;
     // Partial failures are non-fatal — the chat exists; surface them as
     // hints so the user knows whether to expect to be auto-invited.
-    const hints: string[] = [];
+    const hints: GroupReceiptHint[] = [];
     if (autoTitle) hints.push(t('cmd.group.auto_title_pending', undefined, loc));
-    if (bindingError) hints.push(t('card.group_create.binding_failed', { error: bindingError }, loc));
-    if (result.customization?.avatarError) hints.push(t('cmd.group.avatar_failed', { reason: result.customization.avatarError }, loc));
-    if (result.customization?.tagError) hints.push(t('cmd.group.tag_failed', { reason: result.customization.tagError }, loc));
+    if (bindingError) hints.push(diagnosticGroupHint('card.group_create.binding_failed', { error: bindingError }, 'error', loc, ...bindingErrorPaths, dirSetup.workingDir, dirSetup.repository));
+    if (result.customization?.avatarError) hints.push(diagnosticGroupHint('cmd.group.avatar_failed', { reason: result.customization.avatarError }, 'reason', loc, dirSetup.workingDir, dirSetup.repository));
+    if (result.customization?.tagError) hints.push(diagnosticGroupHint('cmd.group.tag_failed', { reason: result.customization.tagError }, 'reason', loc, dirSetup.workingDir, dirSetup.repository));
     if (result.invalidUserIds.includes(senderOpenId)) {
       hints.push(t('cmd.group.warn_invite_rejected', undefined, loc));
     } else if (result.transferError) {
-      hints.push(t('cmd.group.warn_transfer_failed', { reason: result.transferError }, loc));
+      hints.push(diagnosticGroupHint('cmd.group.warn_transfer_failed', { reason: result.transferError }, 'reason', loc, dirSetup.workingDir, dirSetup.repository));
     }
     if (!result.shareLink && result.shareLinkError) {
       logger.warn(`[${logTag}] /group share-link unavailable, using applink: ${result.shareLinkError}`);
@@ -2868,7 +2907,7 @@ export async function createSlashGroup(opts: {
     }
     if (roleProfileId) {
       if (result.roleProfileBootstrapError) {
-        hints.push(t('cmd.group.role_profile_bootstrap_failed', { profile: roleProfileId, reason: result.roleProfileBootstrapError ?? 'unknown' }, loc));
+        hints.push(diagnosticGroupHint('cmd.group.role_profile_bootstrap_failed', { profile: roleProfileId, reason: result.roleProfileBootstrapError ?? 'unknown' }, 'reason', loc, dirSetup.workingDir, dirSetup.repository));
       } else {
         hints.push(t('cmd.group.role_profile_bootstrap_sent', { profile: roleProfileId }, loc));
       }
@@ -2880,7 +2919,7 @@ export async function createSlashGroup(opts: {
       removeRepoWorktree(dirSetup.repository, dirSetup.createdWorktree.path).catch(() => {});
     }
     logger.error(`[${logTag}] /group failed: ${err?.message ?? err}`);
-    return { ok: false, error: err?.message ?? String(err) };
+    return { ok: false, error: err?.message ?? String(err), errorPaths: [groupArgs.workingDir, dirSetup.workingDir, dirSetup.repository, ...attachedHostDiagnosticPaths(err)] };
   }
 }
 
@@ -2903,6 +2942,11 @@ export async function handleCommand(
   const ds = larkAppId ? activeSessions.get(sessionKey(rootId, larkAppId)) : undefined;
   const logTag = ds ? tag(ds) : rootId.substring(0, 12);
   const loc: Locale = localeForBot(ds?.larkAppId ?? larkAppId);
+  const chatType = ds?.chatType ?? message.chatType;
+  const scrubCommandReceipt = (text: string, ...literalPaths: Array<string | undefined>): string =>
+    larkAppId && worktreeNoticeRedacted(larkAppId, chatType, message.senderId)
+      ? scrubWorktreeNoticeText(larkAppId, text, undefined, loc, literalPaths)
+      : text;
 
   logger.info(`[${logTag}] Command: ${cmd}`);
   logger.debug(`repo command`, message);
@@ -3482,13 +3526,13 @@ export async function handleCommand(
           break;
         }
         const run = await runWorktreeCleanupJob(appId, cleanupId);
-        const reply = run.status === 'unreadable' ? `⚠️ 无法读取 worktree 清理任务：${run.error}`
+        const reply = run.status === 'unreadable' ? `⚠️ 无法读取 worktree 清理任务：${scrubWorktreeCleanupError(run, scrubCommandReceipt)}`
           : run.status === 'not_found' ? '未找到该 worktree 清理任务。'
           : run.status === 'identity_changed' ? '⚠️ worktree 身份已变化，拒绝重试删除。'
           : run.status === 'busy' ? `⚠️ worktree 仍有 ${run.activeCount} 个活动会话，暂不删除。`
           : run.status === 'changed' ? '⚠️ worktree 内容在上次确认后发生变化，拒绝重试删除。'
-          : run.status === 'failed' ? `⚠️ worktree 清理重试失败，任务已保留：${run.error}`
-          : `🧹 已重试并移除 worktree：\`${run.dir}\``;
+          : run.status === 'failed' ? `⚠️ worktree 清理重试失败，任务已保留：${scrubWorktreeCleanupError(run, scrubCommandReceipt)}`
+          : `🧹 已重试并移除 worktree：\`${scrubCommandReceipt(run.dir, run.dir)}\``;
         await sessionReply(rootId, reply);
         break;
       }
@@ -3906,7 +3950,7 @@ export async function handleCommand(
             } catch (err) {
               const reason = err instanceof Error ? err.message : String(err);
               logger.warn(`[${logTag}] worktree cleanup inventory unavailable: ${reason}`);
-              await sessionReply(rootId, `⚠️ 无法完整读取同 worktree 会话清单，已取消删除：${reason}`);
+              await sessionReply(rootId, `⚠️ 无法完整读取同 worktree 会话清单，已取消删除：${scrubCommandReceipt(reason, worktreeDir, ...attachedHostDiagnosticPaths(err))}`);
               break;
             }
             const untrustedSibling = siblingSessions.find(sibling =>
@@ -3933,10 +3977,11 @@ export async function handleCommand(
               if (confirmedWorktreeCleanup) {
                 await sessionReply(rootId, t('cmd.close.worktree_state_changed', undefined, loc));
               }
-              await sessionReply(rootId, buildCloseWorktreeConfirmCard({
+              const confirmCard = buildCloseWorktreeConfirmCard({
                 rootId,
                 sessionId: ds.session.sessionId,
-                worktreeDir,
+                // Display only; the confirmation state above binds the raw path.
+                worktreeDir: scrubCommandReceipt(worktreeDir, worktreeDir),
                 sessions: [ds.session, ...siblingSessions],
                 dirty: safety.dirty,
                 uncommittedCount: safety.uncommittedCount,
@@ -3948,7 +3993,8 @@ export async function handleCommand(
                 invokerOpenId: message.senderId,
                 confirmationState,
                 loc,
-              }), 'interactive');
+              });
+              await sessionReply(rootId, confirmCard, 'interactive');
               break;
             }
           }
@@ -4162,7 +4208,7 @@ export async function handleCommand(
             }
             if (siblingCloseFailures.length > 0) {
               await sessionReply(rootId, t('cmd.close.worktree_sibling_close_failed', {
-                path: worktreeDir,
+                path: scrubCommandReceipt(worktreeDir, worktreeDir),
                 count: String(siblingCloseFailures.length),
               }, loc));
               break;
@@ -4214,11 +4260,15 @@ export async function handleCommand(
               });
               await sessionReply(
                 rootId,
-                `${t('cmd.close.worktree_remove_failed', { path: worktreeDir, error }, loc)}\n`
-                + `已保存清理任务，可稍后发送 \`/cleanup-wt ${job.id}\` 重试。`,
+                `${t('cmd.close.worktree_remove_failed', {
+                  path: scrubCommandReceipt(worktreeDir, worktreeDir),
+                  error: scrubCommandReceipt(error, worktreeDir, worktreeMain, ...attachedWorktreePaths(removal.error)),
+                }, loc)}\n` + `已保存清理任务，可稍后发送 \`/cleanup-wt ${job.id}\` 重试。`,
               );
             } else {
-              await sessionReply(rootId, t('cmd.close.worktree_removed', { path: worktreeDir, count: closedSiblings }, loc));
+              await sessionReply(rootId, t('cmd.close.worktree_removed', {
+                path: scrubCommandReceipt(worktreeDir, worktreeDir), count: closedSiblings,
+              }, loc));
             }
           }
           logger.info(`[${logTag}] Session closed by /close command${removeWorktree ? ' with worktree cleanup' : ''}`);
@@ -5903,7 +5953,7 @@ export async function handleCommand(
           await sessionReply(rootId, t('cmd.config.no_bot', undefined, loc));
           break;
         }
-        await handleConfigCommand(message, rootId, appId, deps);
+        await handleConfigCommand(message, rootId, appId, deps, chatType);
         logger.info(`[${logTag}] Config command handled`);
         break;
       }
@@ -6621,7 +6671,7 @@ export async function handleCommand(
             .filter(s => s.managedBy === 'watch-comment');
           if (!subs.length) { await sessionReply(rootId, t(ds ? 'cmd.watch.none' : 'cmd.watch.none_owned', undefined, loc)); break; }
           const lines = subs.map(s => {
-            const wd = s.workingDir ? ` 📂${s.workingDir}` : '';
+            const wd = s.workingDir ? ` 📂${scrubCommandReceipt(s.workingDir, s.workingDir)}` : '';
             return `• ${s.docTitle || s.fileToken}（${modeLabel(s.commentTriggerMode)}）${wd}`;
           });
           await sessionReply(rootId, [t(ds ? 'cmd.watch.list_title' : 'cmd.watch.list_title_owned', undefined, loc), ...lines].join('\n'));
@@ -6660,7 +6710,7 @@ export async function handleCommand(
         let validatedDir: string | undefined;
         if (request.workingDir) {
           const v = validateWorkingDir(request.workingDir, loc);
-          if (!v.ok) { await sessionReply(rootId, v.error); break; }
+          if (!v.ok) { await sessionReply(rootId, scrubCommandReceipt(v.error, v.path)); break; }
           validatedDir = v.resolvedPath;
         }
 
@@ -6731,7 +6781,7 @@ export async function handleCommand(
             title: file.fileToken.slice(0, 12),
             mode: modeLabel(mode),
           }, loc);
-          if (effectiveDir) replyText += `\n📂 ${t('cmd.watch.working_dir', { dir: effectiveDir }, loc)}`;
+          if (effectiveDir) replyText += `\n📂 ${t('cmd.watch.working_dir', { dir: scrubCommandReceipt(effectiveDir, effectiveDir) }, loc)}`;
           else replyText += `\n\n${t(ds ? 'cmd.watch.project_optional_session' : 'cmd.watch.project_optional_lazy', undefined, loc)}`;
           if (ds && deps.prewarmDocCommentSession) {
             try {
@@ -6836,7 +6886,7 @@ export async function handleCommand(
           }, loc) + replaced;
           const meetingProjectDir = ds.workingDir ?? ds.session.workingDir;
           preparedText += meetingProjectDir
-            ? `\n\n${t('cmd.vc.project_bound', { dir: meetingProjectDir }, loc)}`
+            ? `\n\n${t('cmd.vc.project_bound', { dir: scrubCommandReceipt(meetingProjectDir, meetingProjectDir) }, loc)}`
             : `\n\n${t('cmd.vc.project_optional', undefined, loc)}`;
           await sessionReply(rootId, preparedText);
           logger.info(`[${logTag}] /vc prepare meetingNo=${record.meetingNo} chat=${record.prepChatId} agent=${record.agentAppId} qa=${record.qaMode}`);
@@ -7123,7 +7173,7 @@ export async function handleCommand(
           if (!entry) {
             await sessionReply(rootId, t('cmd.oncall.not_bound', undefined, loc));
           } else {
-            await sessionReply(rootId, t('cmd.oncall.bound', { dir: entry.workingDir }, loc));
+            await sessionReply(rootId, t('cmd.oncall.bound', { dir: scrubCommandReceipt(entry.workingDir, entry.workingDir) }, loc));
           }
           break;
         }
@@ -7136,7 +7186,7 @@ export async function handleCommand(
           }
           const validation = validateWorkingDir(target, loc, { autoCreate: true });
           if (!validation.ok) {
-            await sessionReply(rootId, validation.error);
+            await sessionReply(rootId, scrubCommandReceipt(validation.error, validation.path));
             break;
           }
           const resolvedPath = validation.resolvedPath;
@@ -7145,7 +7195,9 @@ export async function handleCommand(
             if (result.reason === 'bot_not_in_config') {
               await sessionReply(rootId, t('cmd.oncall.bind_failed_no_bot', undefined, loc));
             } else {
-              await sessionReply(rootId, t('cmd.oncall.bind_failed', { reason: result.reason }, loc));
+              await sessionReply(rootId, t('cmd.oncall.bind_failed', {
+                reason: scrubCommandReceipt(result.reason, target, resolvedPath),
+              }, loc));
             }
             break;
           }
@@ -7156,8 +7208,8 @@ export async function handleCommand(
           await sessionReply(rootId, t('cmd.oncall.bind_success', {
             verb,
             chatId,
-            target,
-            resolved: resolvedPath,
+            target: scrubCommandReceipt(target, target),
+            resolved: scrubCommandReceipt(resolvedPath, resolvedPath),
           }, loc) + createdNote);
           logger.info(`[${logTag}] /oncall bind chat=${chatId} dir=${target}${validation.created ? ' (auto-created)' : ''}`);
           break;
@@ -7545,7 +7597,7 @@ export async function handleCommand(
           }
           const prefillCheck = await validateGroupDirAndBranch(groupArgs, { requireDirForBranch: false, loc });
           if (!prefillCheck.ok) {
-            await replyError(prefillCheck.error);
+            await replyError(prefillCheck.path ? scrubCommandReceipt(prefillCheck.error, prefillCheck.path) : prefillCheck.error);
             break;
           }
           const form = openGroupCreateForm({
@@ -7560,16 +7612,23 @@ export async function handleCommand(
             appIdToName: Object.fromEntries(appIdToName),
             selectedDir: prefillCheck.workingDir,
           });
-          await sessionReply(rootId, buildGroupCreateCard(form, groupCreateDirOptions(creatorAppId), loc), 'interactive');
+          await sessionReply(rootId, buildGroupCreateCard(form, groupCreateDirOptions(creatorAppId), loc, scrubCommandReceipt), 'interactive');
           break;
         }
 
         const dirBranchCheck = await validateGroupDirAndBranch(groupArgs, { requireDirForBranch: true, loc });
         if (!dirBranchCheck.ok) {
-          await replyError(dirBranchCheck.error);
+          await replyError(dirBranchCheck.path ? scrubCommandReceipt(dirBranchCheck.error, dirBranchCheck.path) : dirBranchCheck.error);
           break;
         }
 
+        const replyCreatedGroup = (result: SlashGroupCreationResult) => replyGroupCardOrText(
+          sessionReply,
+          rootId,
+          buildGroupCreatedCard(result, loc, scrubCommandReceipt),
+          slashGroupReceiptText(result, loc, scrubCommandReceipt),
+          logTag,
+        );
         if (!autoStart) {
           const created = await createSlashGroup({
             creatorAppId,
@@ -7580,13 +7639,7 @@ export async function handleCommand(
             loc,
             logTag,
           });
-          await replyGroupCardOrText(
-            sessionReply,
-            rootId,
-            buildGroupCreatedCard(created, loc),
-            slashGroupReceiptText(created, loc),
-            logTag,
-          );
+          await replyCreatedGroup(created);
           break;
         }
 
@@ -7671,8 +7724,8 @@ export async function handleCommand(
           })();
           return reservedTaskAttempt;
         };
-        const taskStartHints = (taskStart: GroupTaskStartResult): string[] => [
-          ...(taskStart.startError ? [t('cmd.group.start_failed', { reason: taskStart.startError }, loc)] : []),
+        const taskStartHints = (taskStart: GroupTaskStartResult): GroupReceiptHint[] => [
+          ...(taskStart.startError ? [diagnosticGroupHint('cmd.group.start_failed', { reason: taskStart.startError }, 'reason', loc, dirSetup.workingDir, dirSetup.repository)] : []),
           ...(taskStart.pendingRepo === 'picker' ? [t('cmd.group.start_pending_repo', undefined, loc)] : []),
           ...(taskStart.pendingRepo === 'auto_worktree' ? [t('cmd.group.start_pending_worktree', undefined, loc)] : []),
           ...(taskStart.forwardFailed.length ? [t('cmd.group.forward_failed', undefined, loc)] : []),
@@ -7680,6 +7733,7 @@ export async function handleCommand(
 
         let dirSetup: PreparedGroupWorkingDir = {};
         let taskBindingError: string | undefined;
+        let taskBindingErrorPaths: string[] = [];
         try {
           dirSetup = await prepareGroupWorkingDir({
             workingDir: dirBranchCheck.workingDir,
@@ -7734,6 +7788,7 @@ export async function handleCommand(
                   });
                 } catch (e: any) {
                   taskBindingError = e?.message ?? String(e);
+                  taskBindingErrorPaths = attachedHostDiagnosticPaths(e);
                   logger.warn(`[${logTag}] /group task created-groups bind failed for ${chatId}: ${taskBindingError}`);
                 }
               }
@@ -7765,17 +7820,17 @@ export async function handleCommand(
             taskStart.pendingRepo = pendingSetup?.mode ?? 'picker';
           }
           logger.info(`[${logTag}] /group task chat=${result.chatId} forwardFailed=${taskStart.forwardFailed.length} startError=${taskStart.startError ?? '-'}`);
-          const hints: string[] = [];
+          const hints: GroupReceiptHint[] = [];
           if (autoTitle) hints.push(t('cmd.group.auto_title_task', undefined, loc));
-          if (taskBindingError) hints.push(t('card.group_create.binding_failed', { error: taskBindingError }, loc));
+          if (taskBindingError) hints.push(diagnosticGroupHint('card.group_create.binding_failed', { error: taskBindingError }, 'error', loc, ...taskBindingErrorPaths, dirSetup.workingDir, dirSetup.repository));
           hints.push(...taskStartHints(taskStart));
-          if (result.collaborationError) hints.push(t('cmd.group.collaboration_failed', { reason: result.collaborationError }, loc));
-          if (result.customization?.avatarError) hints.push(t('cmd.group.avatar_failed', { reason: result.customization.avatarError }, loc));
-          if (result.customization?.tagError) hints.push(t('cmd.group.tag_failed', { reason: result.customization.tagError }, loc));
+          if (result.collaborationError) hints.push(diagnosticGroupHint('cmd.group.collaboration_failed', { reason: result.collaborationError }, 'reason', loc, dirSetup.workingDir, dirSetup.repository));
+          if (result.customization?.avatarError) hints.push(diagnosticGroupHint('cmd.group.avatar_failed', { reason: result.customization.avatarError }, 'reason', loc, dirSetup.workingDir, dirSetup.repository));
+          if (result.customization?.tagError) hints.push(diagnosticGroupHint('cmd.group.tag_failed', { reason: result.customization.tagError }, 'reason', loc, dirSetup.workingDir, dirSetup.repository));
           if (result.invalidUserIds.includes(senderOpenId)) {
             hints.push(t('cmd.group.warn_invite_rejected', undefined, loc));
           } else if (result.transferError) {
-            hints.push(t('cmd.group.warn_transfer_failed', { reason: result.transferError }, loc));
+            hints.push(diagnosticGroupHint('cmd.group.warn_transfer_failed', { reason: result.transferError }, 'reason', loc, dirSetup.workingDir, dirSetup.repository));
           }
           if (!result.shareLink && result.shareLinkError) {
             logger.warn(`[${logTag}] /group share-link unavailable, using applink: ${result.shareLinkError}`);
@@ -7791,7 +7846,7 @@ export async function handleCommand(
           }
           if (roleProfileId) {
             if (result.roleProfileBootstrapError) {
-              hints.push(t('cmd.group.role_profile_bootstrap_failed', { profile: roleProfileId, reason: result.roleProfileBootstrapError ?? 'unknown' }, loc));
+              hints.push(diagnosticGroupHint('cmd.group.role_profile_bootstrap_failed', { profile: roleProfileId, reason: result.roleProfileBootstrapError ?? 'unknown' }, 'reason', loc, dirSetup.workingDir, dirSetup.repository));
             } else {
               hints.push(t('cmd.group.role_profile_bootstrap_sent', { profile: roleProfileId }, loc));
             }
@@ -7806,13 +7861,7 @@ export async function handleCommand(
             hints,
           };
           sourceReplyStarted = true;
-          await replyGroupCardOrText(
-            sessionReply,
-            rootId,
-            buildGroupCreatedCard(taskReceipt, loc),
-            slashGroupReceiptText(taskReceipt, loc),
-            logTag,
-          );
+          await replyCreatedGroup(taskReceipt);
           logger.info(`[${logTag}] /group created chat=${result.chatId} name="${groupName}" bots=[${larkAppIdsForGroup.join(',')}] invitee=${senderOpenId} autoTitle=${autoTitle} avatar=${decorations.avatar ?? '-'} dir=${dirSetup.workingDir ?? '-'}`);
         } catch (err: any) {
           logger.error(`[${logTag}] /group failed: ${err?.message ?? err}`);
@@ -7822,6 +7871,7 @@ export async function handleCommand(
           if (!createdChatId && dirSetup.createdWorktree && !dirSetup.createdWorktree.reused && dirSetup.repository) {
             removeRepoWorktree(dirSetup.repository, dirSetup.createdWorktree.path).catch(() => {});
           }
+          const errorPaths = [dirBranchCheck.workingDir, dirSetup.repository, dirSetup.workingDir, ...attachedHostDiagnosticPaths(err)];
           if (createdChatId) {
             const chatId = createdChatId;
             const link = chatAppLink(chatId, normalizeBrand(getBot(creatorAppId).config.brand));
@@ -7830,7 +7880,7 @@ export async function handleCommand(
               // original task merely because a later setup step failed.
               const taskStart = await runReservedTask(chatId);
               const hints = [
-                t('cmd.group.setup_failed', { reason: err?.message ?? String(err) }, loc),
+                diagnosticGroupHint('cmd.group.setup_failed', { reason: err?.message ?? String(err) }, 'reason', loc, ...errorPaths),
                 ...taskStartHints(taskStart),
               ];
               const recoveryReceipt: SlashGroupCreationResult = {
@@ -7842,13 +7892,7 @@ export async function handleCommand(
                 started: true,
                 hints,
               };
-              await replyGroupCardOrText(
-                sessionReply,
-                rootId,
-                buildGroupCreatedCard(recoveryReceipt, loc),
-                slashGroupReceiptText(recoveryReceipt, loc),
-                logTag,
-              );
+              await replyCreatedGroup(recoveryReceipt);
             } else {
               const reservationReceipt: SlashGroupCreationResult = {
                 ok: true,
@@ -7857,25 +7901,14 @@ export async function handleCommand(
                 workingDir: dirSetup.workingDir,
                 branch: dirSetup.branch,
                 reservationFailedReason: err?.message ?? String(err),
+                errorPaths,
                 hints: [],
               };
-              await replyGroupCardOrText(
-                sessionReply,
-                rootId,
-                buildGroupCreatedCard(reservationReceipt, loc),
-                slashGroupReceiptText(reservationReceipt, loc),
-                logTag,
-              );
+              await replyCreatedGroup(reservationReceipt);
             }
           } else {
-            const failedReceipt: SlashGroupCreationResult = { ok: false, error: err?.message ?? String(err) };
-            await replyGroupCardOrText(
-              sessionReply,
-              rootId,
-              buildGroupCreatedCard(failedReceipt, loc),
-              slashGroupReceiptText(failedReceipt, loc),
-              logTag,
-            );
+            const failedReceipt: SlashGroupCreationResult = { ok: false, error: err?.message ?? String(err), errorPaths };
+            await replyCreatedGroup(failedReceipt);
           }
         }
         break;

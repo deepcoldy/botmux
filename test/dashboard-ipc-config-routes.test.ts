@@ -416,6 +416,7 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     for (const [extra, error] of [
       [{ traceDir: null }, 'invalid_trace_dir'],
       [{ traceDir, createTraceDir: 'true' }, 'invalid_create_trace_dir'],
+      [{ traceBytedcli: 'true' }, 'invalid_trace_bytedcli'],
       [{ traceDir: '/' }, 'invalid_trace_dir'],
       [{ traceDir }, 'traceDir_not_found'],
     ] as const) {
@@ -431,6 +432,16 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(statSync(traceDir).mode & 0o777).toBe(0o700);
     const defaults = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
     expect(await defaults.json()).toMatchObject({ defaultOncall: { traceDir } });
+    const traceOn = await save({ traceDir, createTraceDir: true, traceBytedcli: true });
+    expect(traceOn.status).toBe(200);
+    expect(await traceOn.json()).toMatchObject({ traceBytedcli: true, defaultOncall: { traceBytedcli: true } });
+    expect(persistedBot().defaultOncall.traceBytedcli).toBe(true);
+    const traceOff = await save({ traceDir, createTraceDir: true, traceBytedcli: false });
+    expect(traceOff.status).toBe(200);
+    const traceOffBody = await traceOff.json();
+    expect(traceOffBody.traceBytedcli).toBe(false);
+    expect(traceOffBody.defaultOncall).not.toHaveProperty('traceBytedcli');
+    expect(persistedBot().defaultOncall).not.toHaveProperty('traceBytedcli');
     for (const extra of [{ mode: 'off' }, { mode: 'default', traceDir: 'ignored' }, {}]) {
       expect(await (await save(extra)).json()).toMatchObject({ ok: true, defaultOncall: { traceDir } });
       expect(persistedBot().defaultOncall.traceDir).toBe(traceDir);

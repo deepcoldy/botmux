@@ -17,7 +17,7 @@ export interface WorktreeCleanupJob {
 
 type Store = Record<string, WorktreeCleanupJob>;
 
-function storePath(dataDir: string): string {
+export function worktreeCleanupStorePath(dataDir: string): string {
   return join(dataDir, 'worktree-cleanup-jobs.json');
 }
 
@@ -48,7 +48,7 @@ export function putWorktreeCleanupJob(
   now: number = Date.now(),
 ): WorktreeCleanupJob {
   mkdirSync(dataDir, { recursive: true });
-  const path = storePath(dataDir);
+  const path = worktreeCleanupStorePath(dataDir);
   return withFileLockSync(path, () => {
     const store = readStore(path);
     const id = jobId(input.worktreeDir);
@@ -67,12 +67,12 @@ export function putWorktreeCleanupJob(
 }
 
 export function getWorktreeCleanupJob(dataDir: string, id: string): WorktreeCleanupJob | undefined {
-  const path = storePath(dataDir);
+  const path = worktreeCleanupStorePath(dataDir);
   return withFileLockSync(path, () => readStore(path)[id]);
 }
 
 export function deleteWorktreeCleanupJob(dataDir: string, id: string): boolean {
-  const path = storePath(dataDir);
+  const path = worktreeCleanupStorePath(dataDir);
   return withFileLockSync(path, () => {
     const store = readStore(path);
     if (!store[id]) return false;
