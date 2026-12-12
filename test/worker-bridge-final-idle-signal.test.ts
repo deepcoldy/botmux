@@ -11,6 +11,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
+import { IdleDetector } from '../src/utils/idle-detector.js';
 
 function bridge(events: Array<{ kind: string }>, predecessorSettled = false) {
   const fireIdle = vi.fn();
@@ -65,6 +66,45 @@ describe('structured bridge final → idle signal', () => {
     expect(run.fireIdle).not.toHaveBeenCalled();
     await nextTick();
     expect(run.fireIdle).toHaveBeenCalledTimes(1);
+  });
+
+  it('re-drives a final consumed inside a screen idle that its draft gate rejects', async () => {
+    const run = bridge(FINAL);
+    const detector = new IdleDetector({});
+    const externalIdle = vi.fn();
+    detector.onIdle(externalIdle);
+    // The outer screen edge has already set isIdle before its transcript drain.
+    // A nested fireIdle() therefore no-ops on the real detector.
+    detector.adoptPromptReady();
+    run.scope.idleDetector = detector;
+    try {
+      run.ingest();
+      expect(externalIdle).not.toHaveBeenCalled();
+      // The enclosing markPromptReady() then finds a human draft, refuses ready
+      // and resets the detector. The transcript final must still owe an edge.
+      detector.reset();
+      await nextTick();
+      expect(externalIdle).toHaveBeenCalledExactlyOnceWith('external');
+    } finally {
+      detector.dispose();
+    }
+  });
+
+  it('does not duplicate an enclosing idle that was accepted', async () => {
+    const run = bridge(FINAL);
+    const detector = new IdleDetector({});
+    const externalIdle = vi.fn();
+    detector.onIdle(externalIdle);
+    detector.adoptPromptReady();
+    run.scope.idleDetector = detector;
+    try {
+      run.ingest();
+      await nextTick();
+      expect(detector.isIdleNow()).toBe(true);
+      expect(externalIdle).not.toHaveBeenCalled();
+    } finally {
+      detector.dispose();
+    }
   });
 
   it('drops the owed signal once the CLI that wrote the final is gone', async () => {

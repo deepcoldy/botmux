@@ -132,8 +132,11 @@ setInterval(() => {
         BOTMUX_TIME_SCALE: '1',
         BOTMUX_TEST_SUBMIT_DEFERRED_RECHECK_MS: String(DEFERRED_RECHECK_MS),
         BOTMUX_TEST_STRUCTURED_SUBMIT_START_GRACE_MS: '3000',
-        BOTMUX_TEST_STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS: '3000',
-        BOTMUX_TEST_STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS: '5000',
+        // Force the adapter write to outlive both pre-start leases. On the old
+        // worker this deterministically drops om_first before its quarantine and
+        // deferred recheck exist, instead of depending on a loaded CI runner.
+        BOTMUX_TEST_STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS: mode === 'parked-manual' ? '100' : '3000',
+        BOTMUX_TEST_STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS: mode === 'parked-manual' ? '100' : '5000',
         BOTMUX_TEST_IDLE_QUIESCENCE_MS: '700',
         BOTMUX_TEST_IDLE_SPINNER_GUARD_MS: '900',
         BOTMUX_TEST_TRAEX_FIRST_PROMPT_FAST_POLL_MS: '300',
