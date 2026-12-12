@@ -194,6 +194,10 @@ describe('withFileLock', () => {
            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
          });`,
       ], { stdio: ['ignore', 'pipe', 'ignore'] });
+      // Register the exit promise immediately: a late `once(parent, 'exit')` in
+      // cleanup would miss an already-emitted exit (early parent exit or the
+      // fixture's own 30s wait elapsing on a slow runner) and hang the test.
+      const parentExited = once(parent, 'exit');
       let zombiePid = 0;
       try {
         zombiePid = await new Promise<number>((resolve, reject) => {
@@ -236,7 +240,7 @@ describe('withFileLock', () => {
         expect(withFileLockSync(target, () => 'zombie-sync', { maxWaitMs: 4_000 })).toBe('zombie-sync');
       } finally {
         if (parent.exitCode === null && parent.signalCode === null) parent.kill('SIGKILL');
-        await once(parent, 'exit').catch(() => undefined);
+        await parentExited.catch(() => undefined);
       }
     },
   );
