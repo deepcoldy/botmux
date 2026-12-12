@@ -17,6 +17,10 @@ import { DEFAULT_LONG_TASK_REMINDER } from '../../services/long-task-reminder-po
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../../core/session-owner-reminder-config.js';
 import { SESSION_TAG_DEFAULT_TIMEOUT_MS } from '../../services/session-tag-contract.js';
 import { buildQoderModelChoiceLabels } from '../../services/qoder-model-catalog.js';
+import {
+  allowedQoderPermissionModes,
+  type QoderPermissionMode,
+} from '../../services/qoder-permission-mode.js';
 
 /** Bot 配置页的分类 tab。放在这个轻量模块里：⌘K 索引（入口包）要按它生成条目，页面本身很重。 */
 export type BotDefaultsTab = 'common' | 'oncall' | 'sessions' | 'security' | 'cards' | 'advanced';
@@ -95,7 +99,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.cliConfigDir',
       'botDefaults.skillInjection', 'botDefaults.nativeSubagentTitle', 'botDefaults.runtimeTitle',
       'botDefaults.runtimeId', 'botDefaults.runtimeExecutable', 'botDefaults.runtimePackageName',
-      'botDefaults.dshProfileTitle', 'botDefaults.dshRuntimeTitle', 'botDefaults.sectionRiff',
+      'botDefaults.dshProfileTitle', 'botDefaults.dshRuntimeTitle', 'botDefaults.qoderPermissionModeTitle', 'botDefaults.sectionRiff',
       'botDefaults.riffModel', 'botDefaults.riffReasoningEffort',
       'botDefaults.riffSandboxCluster', 'botDefaults.riffAgent', 'botDefaults.riffJwtEnv',
       'botDefaults.autoModelTitle', 'botDefaults.autoModelPreflightLoadCheck',
@@ -636,6 +640,10 @@ export type BotDefaultsRow = {
   dshRuntime?: 'official' | 'tui' | null;
   /** dsh profile name; rendered as a dsh-only field. */
   dshProfile?: string | null;
+  /** Qoder CLI startup permission mode; rendered for qodercli only. */
+  qoderPermissionMode?: QoderPermissionMode | null;
+  /** When true, CLI approval/sandbox bypass flags (and Qoder 'yolo') are forbidden. */
+  disableCliBypass?: boolean;
   agentSelectionKey?: string;
   /** CLI config profile dir (claude-code: CLAUDE_CONFIG_DIR); null/absent = CLI default. */
   cliConfigDir?: string | null;
@@ -989,7 +997,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
   const nonDefault = [
     ['agent', text(bot.model) || bot.reasoningEffort || bot.serviceTier || bot.modelBackendVariant != null
       || bot.codexProfile || bot.codexRpcInput != null || bot.wrapperCli || bot.cliLaunchMode || bot.cliRuntime
-      || bot.cliPathOverride || bot.cliConfigDir || bot.dshProfile || bot.dshRuntime === 'tui' || bot.turnTimeoutMs != null
+      || bot.cliPathOverride || bot.cliConfigDir || bot.dshProfile || bot.dshRuntime === 'tui' || bot.qoderPermissionMode != null || bot.turnTimeoutMs != null
       || fields(bot.nativeSubagentRuntime) || fields(bot.traexAutoModel) || fields(bot.riff)
       || (bot.skillInjection != null && bot.skillInjection !== (bot.skillInjectionDefault ?? 'prompt'))],
     ['working-dir', text(bot.defaultWorkingDir) || text(bot.workingDir) || bot.defaultOncall?.enabled
@@ -1504,6 +1512,10 @@ export async function fetchCliOptions(): Promise<CliOptionsState> {
   } catch {
     return fallbackCliOptionsState;
   }
+}
+
+export function qoderPermissionModeChoices(disableCliBypass?: boolean): readonly QoderPermissionMode[] {
+  return allowedQoderPermissionModes(disableCliBypass);
 }
 
 export function fmtSince(since: number): string {

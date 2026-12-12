@@ -1,0 +1,99 @@
+/**
+ * Browser-safe shared Qoder CLI startup permission mode helpers.
+ *
+ * Qoder CLI (`qodercli --acp`) supports 5 exact camelCase ACP permission modes:
+ *   - `default`
+ *   - `acceptEdits`
+ *   - `auto`
+ *   - `dontAsk`
+ *   - `yolo`
+ *
+ * Security ceiling invariant: when a bot enables `disableCliBypass: true`,
+ * `yolo` MUST NEVER be accepted or emitted.
+ */
+
+export const QODER_PERMISSION_MODES = [
+  'default',
+  'acceptEdits',
+  'auto',
+  'dontAsk',
+  'yolo',
+] as const;
+
+export type QoderPermissionMode = (typeof QODER_PERMISSION_MODES)[number];
+
+const QODER_PERMISSION_MODE_ALIASES: Readonly<Record<string, QoderPermissionMode>> = {
+  default: 'default',
+  acceptedits: 'acceptEdits',
+  accept_edits: 'acceptEdits',
+  'accept-edits': 'acceptEdits',
+  auto: 'auto',
+  dontask: 'dontAsk',
+  dont_ask: 'dontAsk',
+  'dont-ask': 'dontAsk',
+  yolo: 'yolo',
+  bypass_permissions: 'yolo',
+  'bypass-permissions': 'yolo',
+  bypasspermissions: 'yolo',
+};
+
+/**
+ * Normalize raw input into one of Qoder's 5 canonical camelCase ACP permission modes.
+ * Accepts exact camelCase as well as case-insensitive and snake_case / kebab-case aliases
+ * (e.g. `accept_edits` -> `acceptEdits`, `dont_ask` -> `dontAsk`, `bypass_permissions` -> `yolo`).
+ * Returns `undefined` for non-string, empty, or unknown values.
+ */
+export function normalizeQoderPermissionMode(raw: unknown): QoderPermissionMode | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const key = raw.trim().toLowerCase();
+  if (!key) return undefined;
+  return QODER_PERMISSION_MODE_ALIASES[key];
+}
+
+/**
+ * Enforce the `disableCliBypass` hard security ceiling:
+ * `'yolo'` is forbidden whenever `disableCliBypass === true`.
+ */
+export function isQoderPermissionModeAllowed(
+  mode: QoderPermissionMode,
+  disableCliBypass?: boolean,
+): boolean {
+  if (!QODER_PERMISSION_MODES.includes(mode)) return false;
+  if (disableCliBypass === true && mode === 'yolo') return false;
+  return true;
+}
+
+/** Allowed Qoder permission modes for the given `disableCliBypass` setting. */
+export function allowedQoderPermissionModes(
+  disableCliBypass?: boolean,
+): readonly QoderPermissionMode[] {
+  return disableCliBypass === true
+    ? QODER_PERMISSION_MODES.filter(mode => mode !== 'yolo')
+    : QODER_PERMISSION_MODES;
+}
+
+/**
+ * Resolve the effective Qoder `--permission-mode` for a launch.
+ *
+ * Precedence:
+ * 1. `disableCliBypass === true` (hard security ceiling): allow a valid non-`yolo`
+ *    `configuredMode`, otherwise fail closed to `'default'` (NEVER `'yolo'`).
+ * 2. `workflowNodeSession === true` (with `disableCliBypass !== true`): return `'yolo'`
+ *    so unattended workflow nodes do not stall on interactive Ask cards.
+ * 3. Normal session (`disableCliBypass !== true`): return `configuredMode ?? 'yolo'`.
+ */
+export function resolveEffectiveQoderPermissionMode(opts: {
+  configuredMode?: QoderPermissionMode;
+  disableCliBypass?: boolean;
+  workflowNodeSession?: boolean;
+}): QoderPermissionMode {
+  const normalized = normalizeQoderPermissionMode(opts.configuredMode);
+  if (opts.disableCliBypass === true) {
+    if (normalized && normalized !== 'yolo') return normalized;
+    return 'default';
+  }
+  if (opts.workflowNodeSession === true) {
+    return 'yolo';
+  }
+  return normalized ?? 'yolo';
+}

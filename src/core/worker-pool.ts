@@ -523,6 +523,7 @@ import { nativeFinalPublicationContent, outputDeliveryJournal, type OutputDelive
 import { recordSubstituteRouteReply } from '../services/substitute-route-audit.js';
 import { OutputDeliveryCoordinator, OutputDeliveryTerminalError, type OutputDeliveryControl } from '../services/output-delivery-coordinator.js';
 import { TurnSendLedger, FinalPublicationUnknownError } from '../services/turn-send-ledger.js';
+import { resolveEffectiveQoderPermissionMode } from '../services/qoder-permission-mode.js';
 import { createTurnResultRuntime, setTurnResultRuntime } from './turn-result-runtime.js';
 import { PersistentTurnResultStore } from '../services/persistent-turn-result-store.js';
 import type { TurnResult, TurnDeliveryReceipt } from '../services/turn-result.js';
@@ -28645,6 +28646,13 @@ function forkWorkerPrepared(
     dshProfile: botCfg.dshProfile,
     // dsh runtime variant (official runner vs dsh-tui PTY TUI).
     dshRuntime: botCfg.dshRuntime,
+    ...(agentCfg.cliId === 'qodercli' && botCfg.qoderPermissionMode !== undefined ? {
+      qoderPermissionMode: resolveEffectiveQoderPermissionMode({
+        configuredMode: botCfg.qoderPermissionMode,
+        disableCliBypass: botCfg.disableCliBypass === true,
+        workflowNodeSession: isWorkflowNodeSessionMarker(ds.session.workflowNode),
+      }),
+    } : {}),
     disableCliBypass: botCfg.disableCliBypass === true,
     // Codex App no-progress nudge tuning: read live from bot config so
     // /config set noProgressNotify takes effect on the next worker fork
@@ -44768,6 +44776,13 @@ function forkAdoptWorkerUnmetered(
     turnTimeoutMs: botCfg.turnTimeoutMs,
     dshProfile: botCfg.dshProfile,
     dshRuntime: botCfg.dshRuntime,
+    ...(adoptedCliId === 'qodercli' && botCfg.qoderPermissionMode !== undefined ? {
+      qoderPermissionMode: resolveEffectiveQoderPermissionMode({
+        configuredMode: botCfg.qoderPermissionMode,
+        disableCliBypass: botCfg.disableCliBypass === true,
+        workflowNodeSession: isWorkflowNodeSessionMarker(ds.session.workflowNode),
+      }),
+    } : {}),
     disableCliBypass: botCfg.disableCliBypass === true,
     // Same live-read pattern as the primary init: adopt re-forks gate on the
     // adopted CLI id.

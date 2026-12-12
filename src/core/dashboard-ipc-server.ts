@@ -633,6 +633,11 @@ import {
 import {
   validateCodexAppManagedSendOrigin,
 } from '../utils/codex-app-dispatch-ledger.js';
+import {
+  isQoderPermissionModeAllowed,
+  normalizeQoderPermissionMode,
+  type QoderPermissionMode,
+} from '../services/qoder-permission-mode.js';
 import { tryWithBotTurnMutation, withBotTurnAdmission, withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import {
   SESSION_WAKE_DEADLINE_HEADER,
@@ -14935,6 +14940,8 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
   // dsh runtime variant ('official' | 'tui'). Only meaningful for the dsh CLI;
   // exposed so the dashboard can render the dsh 运行时 toggle.
   let dshRuntime: 'official' | 'tui' | null = null;
+  let qoderPermissionMode: QoderPermissionMode | null = null;
+  let disableCliBypass = false;
   let agentSelectionKey = '';
   try {
     const cfg = getBot(cachedLarkAppId).config;
@@ -14968,6 +14975,10 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
       ? cfg.turnTimeoutMs
       : null;
     dshRuntime = cfg.dshRuntime === 'tui' ? 'tui' : null;
+    disableCliBypass = cfg.disableCliBypass === true;
+    qoderPermissionMode = cfg.cliId === 'qodercli'
+      ? normalizeQoderPermissionMode(cfg.qoderPermissionMode) ?? null
+      : null;
     agentSelectionKey = selectionKeyForBot(cliId, wrapperCli ?? undefined, cliLaunchMode ?? undefined);
   } catch { /* no registered bot */ }
   let maxLiveWorkers: number | null = null;
@@ -15111,6 +15122,8 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     traexAutoModelBlockedReason: null,
     turnTimeoutMs,
     dshRuntime,
+    qoderPermissionMode,
+    disableCliBypass,
     agentSelectionKey,
     defaultOncall: defaultOncall ?? { enabled: false, workingDir: '', since: 0 },
     // This is the same validated Bot-level fallback used by schedule creation;
@@ -16181,6 +16194,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
     cliRuntime?: unknown;
     dshRuntime?: unknown;
     dshProfile?: unknown;
+    qoderPermissionMode?: unknown;
     cliConfigDir?: unknown;
   }>(req, res);
   if (body === BAD_JSON) return;
@@ -16288,6 +16302,19 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       return jsonRes(res, 400, { ok: false, error: 'invalid_dsh_runtime' });
     }
     nextDshRuntime = body.dshRuntime;
+  }
+  // Qoder-only startup permission mode. Same tri-state semantics as dshRuntime:
+  // absent preserves, null/'' clears, valid mode writes (subject to disableCliBypass ceiling),
+  // non-qodercli always drops.
+  const supportsQoderPermissionMode = selected.cliId === 'qodercli';
+  const qoderPermissionModeFieldPresent = Object.prototype.hasOwnProperty.call(body, 'qoderPermissionMode');
+  let nextQoderPermissionMode: QoderPermissionMode | undefined;
+  if (qoderPermissionModeFieldPresent && body.qoderPermissionMode !== null && body.qoderPermissionMode !== '') {
+    const normalized = normalizeQoderPermissionMode(body.qoderPermissionMode);
+    if (!normalized) {
+      return jsonRes(res, 400, { ok: false, error: 'invalid_qoder_permission_mode' });
+    }
+    nextQoderPermissionMode = normalized;
   }
   // dsh-only profile name. Empty clears to dsh's default; profile names use
   // the same safe character set as the Dashboard profile-create endpoint.
@@ -16773,6 +16800,21 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         if (nextDshRuntime !== undefined) entry.dshRuntime = nextDshRuntime;
         else delete entry.dshRuntime;
       }
+      if (supportsQoderPermissionMode && qoderPermissionModeFieldPresent && nextQoderPermissionMode !== undefined
+          && !isQoderPermissionModeAllowed(nextQoderPermissionMode, entry.disableCliBypass === true)) {
+        return {
+          write: false,
+          result: {
+            error: 'qoder_permission_mode_blocked_by_disable_cli_bypass',
+            message: 'disableCliBypass 已开启，禁止将 Qoder 权限模式设为 yolo。',
+          },
+        };
+      }
+      if (!supportsQoderPermissionMode) delete entry.qoderPermissionMode;
+      else if (qoderPermissionModeFieldPresent) {
+        if (nextQoderPermissionMode !== undefined) entry.qoderPermissionMode = nextQoderPermissionMode;
+        else delete entry.qoderPermissionMode;
+      }
       // dsh-only profile: non-dsh always drops it; on dsh, presence controls
       // write/clear while absence preserves older Dashboard clients' value.
       if (!supportsDshProfile) delete entry.dshProfile;
@@ -16848,6 +16890,8 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
     // dsh-only runtime variant: same mirror semantics as turnTimeoutMs.
     if (!supportsDshRuntime) bot.config.dshRuntime = undefined;
     else if (dshRuntimeFieldPresent) bot.config.dshRuntime = nextDshRuntime;
+    if (!supportsQoderPermissionMode) bot.config.qoderPermissionMode = undefined;
+    else if (qoderPermissionModeFieldPresent) bot.config.qoderPermissionMode = nextQoderPermissionMode;
     if (!supportsDshProfile) bot.config.dshProfile = undefined;
     else if (dshProfileFieldPresent) bot.config.dshProfile = nextDshProfile;
     // Live sessions keep their frozen profile (Session.cliConfigDir); only new
@@ -16896,6 +16940,8 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       turnTimeoutMs: supportsTurnTimeout ? bot.config.turnTimeoutMs ?? null : null,
       dshRuntime: supportsDshRuntime ? bot.config.dshRuntime ?? null : null,
       dshProfile: supportsDshProfile ? bot.config.dshProfile ?? null : null,
+      qoderPermissionMode: supportsQoderPermissionMode ? bot.config.qoderPermissionMode ?? null : null,
+      disableCliBypass: bot.config.disableCliBypass === true,
       cliConfigDir: supportsCliConfigDir ? bot.config.cliConfigDir ?? null : null,
       selectionKey,
       // Number kept for compatibility with an older dashboard bundle; the residual

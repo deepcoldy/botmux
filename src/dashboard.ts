@@ -3956,6 +3956,8 @@ function configuredBotAgentFields(): Map<string, ConfiguredBotAgentFields> {
       turnTimeoutMs: b.turnTimeoutMs,
       dshRuntime: b.dshRuntime,
       dshProfile: b.dshProfile,
+      qoderPermissionMode: b.qoderPermissionMode,
+      disableCliBypass: b.disableCliBypass,
       cliConfigDir: b.cliConfigDir,
     }]));
   } catch {
@@ -4031,6 +4033,8 @@ async function configuredBotDefaultsRecoveryRows(
           turnTimeoutMs: bot.turnTimeoutMs,
           dshRuntime: bot.dshRuntime,
           dshProfile: bot.dshProfile,
+          qoderPermissionMode: bot.qoderPermissionMode,
+          disableCliBypass: bot.disableCliBypass,
           cliConfigDir: bot.cliConfigDir,
         }, {
           displayName: bot.displayName ?? null,

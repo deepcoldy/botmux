@@ -82,6 +82,7 @@ import { WorkspaceAgentsDialogHost, WorkspaceAgentsEditor } from './workspace-ag
 import { ModalDialog } from './modal-dialog.js';
 import { normalizeLauncherCommand, supportsLocalLauncher } from '../../core/cli-launcher-command.js';
 import { resolvePromptCachePolicy, type PromptCacheConfig } from '../../services/prompt-cache-policy.js';
+import { normalizeQoderPermissionMode, type QoderPermissionMode } from '../../services/qoder-permission-mode.js';
 import { ProviderRecoveryEditor } from './provider-recovery-editor.js';
 import { ExecutionConcurrencyEditor } from './execution-concurrency-editor.js';
 import type { ExecutionConcurrencyConfig } from '../../core/execution-capacity-policy.js';
@@ -103,6 +104,7 @@ import {
   fallbackCliOptionsState,
   fetchBotDefaults,
   fetchCliOptions,
+  qoderPermissionModeChoices,
   fetchCardBrandLabelEnabled,
   fetchGlobalPromptCache,
   fetchGlobalProviderRecovery,
@@ -5043,6 +5045,10 @@ export function BotAgentSection(props: {
   // headless runner. `touched` gates whether a save sends the field at all.
   const [dshRuntime, setDshRuntime] = useState<'official' | 'tui'>(bot.dshRuntime === 'tui' ? 'tui' : 'official');
   const [dshRuntimeTouched, setDshRuntimeTouched] = useState(false);
+  const [qoderPermissionMode, setQoderPermissionMode] = useState<'' | QoderPermissionMode>(
+    normalizeQoderPermissionMode(bot.qoderPermissionMode) ?? '',
+  );
+  const [qoderPermissionModeTouched, setQoderPermissionModeTouched] = useState(false);
   const [dshProfile, setDshProfile] = useState(bot.dshProfile ?? '');
   const [dshProfileTouched, setDshProfileTouched] = useState(false);
   const [cliConfigDir, setCliConfigDir] = useState(bot.cliConfigDir ?? '');
@@ -5095,6 +5101,8 @@ export function BotAgentSection(props: {
     setTurnTimeoutError(null);
     setDshRuntime(bot.dshRuntime === 'tui' ? 'tui' : 'official');
     setDshRuntimeTouched(false);
+    setQoderPermissionMode(normalizeQoderPermissionMode(bot.qoderPermissionMode) ?? '');
+    setQoderPermissionModeTouched(false);
     setDshProfile(bot.dshProfile ?? '');
     setDshProfileTouched(false);
     setCliConfigDir(bot.cliConfigDir ?? '');
@@ -5118,6 +5126,8 @@ export function BotAgentSection(props: {
     bot.nativeSubagentRuntime,
     bot.turnTimeoutMs,
     bot.dshRuntime,
+    bot.qoderPermissionMode,
+    bot.disableCliBypass,
     bot.cliConfigDir,
     runtimeConfigKey,
     bot.wrapperCli,
@@ -5456,6 +5466,9 @@ export function BotAgentSection(props: {
         // turnTimeoutMs. 'official' clears a stored 'tui' selection.
         ...(cliKey === 'dsh' && dshRuntimeTouched ? { dshRuntime } : {}),
         ...(cliKey === 'dsh' && dshProfileTouched ? { dshProfile: dshProfile || null } : {}),
+        ...(saveCliId === 'qodercli' && qoderPermissionModeTouched
+          ? { qoderPermissionMode: qoderPermissionMode || null }
+          : {}),
         // Config profile: only when edited (absent = daemon preserves); '' clears.
         ...(cliSupportsConfigDir(saveCliId) && cliConfigDirTouched ? { cliConfigDir: cliConfigDir.trim() || null } : {}),
         ...(runtimeTouched ? { cliRuntime } : {}),
@@ -5489,6 +5502,12 @@ export function BotAgentSection(props: {
           turnTimeoutMs: typeof res.body.turnTimeoutMs === 'number' ? res.body.turnTimeoutMs : undefined,
           dshRuntime: typeof res.body.dshRuntime === 'string' ? res.body.dshRuntime : bot.dshRuntime ?? null,
           dshProfile: typeof res.body.dshProfile === 'string' ? res.body.dshProfile : bot.dshProfile ?? null,
+          qoderPermissionMode: res.body.qoderPermissionMode === undefined
+            ? bot.qoderPermissionMode ?? null
+            : (normalizeQoderPermissionMode(res.body.qoderPermissionMode) ?? null),
+          disableCliBypass: typeof res.body.disableCliBypass === 'boolean'
+            ? res.body.disableCliBypass
+            : bot.disableCliBypass,
           cliConfigDir: typeof res.body.cliConfigDir === 'string' ? res.body.cliConfigDir : null,
           agentSelectionKey: res.body.selectionKey ?? cliKey,
           readIsolation: res.body.readIsolation === true,
@@ -5739,6 +5758,11 @@ export function BotAgentSection(props: {
   const isCodexSelection = selectedCliId === 'codex' || selectedCliId === 'codex-app';
   const isReasoningSelection = cliSupportsReasoningEffort(cliKey);
   const isDsh = selectedCliId === 'dsh';
+  const isQoder = selectedCliId === 'qodercli';
+  const qoderBypassDisabled = bot.disableCliBypass === true;
+  const effectiveQoderPermissionModeValue = qoderBypassDisabled && qoderPermissionMode === 'yolo'
+    ? ''
+    : qoderPermissionMode;
   const supportsTurnTimeout = isDsh || selectedCliId === 'minimax' || selectedCliId === 'atomcode' || selectedCliId === 'qodercli';
   const reasoningEffortOptions = useMemo(
     () => {
@@ -6233,6 +6257,46 @@ export function BotAgentSection(props: {
             <p className="bd-runtime-note">
               {tr(dshRuntime === 'tui' ? 'botDefaults.dshRuntimeTuiNote' : 'botDefaults.dshRuntimeOfficialNote')}
             </p>
+          </div>
+        </div>
+      )}
+      {isQoder && (
+        <div className="bd-row">
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.qoderPermissionModeHelp')}>{tr('botDefaults.qoderPermissionModeTitle')}</FieldTitle>
+            <DropdownField
+              dataInput="agentQoderPermissionMode"
+              ariaLabel={tr('botDefaults.qoderPermissionModeTitle')}
+              value={effectiveQoderPermissionModeValue}
+              disabled={agentBusy}
+              options={[
+                {
+                  value: '',
+                  label: tr(qoderBypassDisabled
+                    ? 'botDefaults.qoderPermissionModeDefaultSafe'
+                    : 'botDefaults.qoderPermissionModeDefaultYolo'),
+                },
+                ...qoderPermissionModeChoices(qoderBypassDisabled).map(mode => ({
+                  value: mode,
+                  label: tr(
+                    mode === 'default' ? 'botDefaults.qoderPermissionModeOptionDefault'
+                    : mode === 'acceptEdits' ? 'botDefaults.qoderPermissionModeOptionAcceptEdits'
+                    : mode === 'auto' ? 'botDefaults.qoderPermissionModeOptionAuto'
+                    : mode === 'dontAsk' ? 'botDefaults.qoderPermissionModeOptionDontAsk'
+                    : 'botDefaults.qoderPermissionModeOptionYolo',
+                  ),
+                })),
+              ]}
+              onChange={next => {
+                setQoderPermissionMode((normalizeQoderPermissionMode(next) ?? '') as '' | QoderPermissionMode);
+                setQoderPermissionModeTouched(true);
+              }}
+            />
+            {qoderBypassDisabled && (
+              <p className="bd-runtime-note">
+                {tr('botDefaults.qoderPermissionModeBypassDisabledNote')}
+              </p>
+            )}
           </div>
         </div>
       )}

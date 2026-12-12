@@ -23,6 +23,7 @@ import { normalizeNoProgressNotifyPolicy } from '../services/no-progress-notify-
 import { normalizeOncallGroupPolicy } from '../services/oncall-group-policy.js';
 import { parseTriggerUserAuthConfig } from '../services/trigger-user-auth.js';
 import { normalizeVcMeetingListenerPolicy } from '../services/vc-meeting-listener-policy.js';
+import { isQoderPermissionModeAllowed, normalizeQoderPermissionMode } from '../services/qoder-permission-mode.js';
 import { isLocalBotId } from './local-bot.js';
 import { normalizeLarkClientAssertionConfig } from '../im/lark/client-assertion.js';
 import { parseLarkTransportConfig } from '../im/lark/hosted/transport-config.js';
@@ -197,6 +198,15 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
       }
       if (entry.autoApprovePermissionRequests != null && typeof entry.autoApprovePermissionRequests !== 'boolean') {
         throw new Error(`Bot config [${i}]: autoApprovePermissionRequests must be true or false`);
+      }
+      if (entry.qoderPermissionMode !== undefined) {
+        const normalizedQoderMode = normalizeQoderPermissionMode(entry.qoderPermissionMode);
+        if (!normalizedQoderMode) {
+          throw new Error(`Bot config [${i}]: invalid qoderPermissionMode`);
+        }
+        if (!isQoderPermissionModeAllowed(normalizedQoderMode, entry.disableCliBypass === true)) {
+          throw new Error(`Bot config [${i}]: qoderPermissionMode "yolo" cannot be combined with disableCliBypass`);
+        }
       }
       if (
         entry.protectedResults === true

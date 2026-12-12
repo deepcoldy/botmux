@@ -1,4 +1,9 @@
 import { validInternalTaskHostConfig } from './services/internal-agent-registry.js';
+import {
+  isQoderPermissionModeAllowed,
+  normalizeQoderPermissionMode,
+  type QoderPermissionMode,
+} from './services/qoder-permission-mode.js';
 import { parseAgentAliases, type AgentAlias } from './core/agent-template-selector.js';
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
 import { normalizeBotLoopBreakerConfig, type BotLoopBreakerConfig } from './core/bot-loop-breaker-config.js';
@@ -1776,6 +1781,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * toggle; the worker resolves the effective adapter at spawn time.
    */
   dshRuntime?: 'official' | 'tui';
+  /**
+   * Qoder CLI startup permission mode (`default` | `acceptEdits` | `auto` | `dontAsk` | `yolo`).
+   * Only meaningful when `cliId === 'qodercli'`; non-`qodercli` bots drop it on load.
+   * Subject to `disableCliBypass` as a hard security ceiling (`yolo` is forbidden when
+   * `disableCliBypass === true`). Unset preserves legacy behavior (`disableCliBypass ? 'default' : 'yolo'`).
+   */
+  qoderPermissionMode?: QoderPermissionMode;
   /** Default reasoning effort for newly created sessions on CLIs that support it. */
   reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
   /** Named Codex config layer. Frozen with its home when a session is created. */
@@ -5434,6 +5446,14 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       turnTimeoutMs: normalizeTurnTimeoutMs(entry.turnTimeoutMs),
       // dsh-only runtime variant; non-dsh CLIs drop it (same pattern as turnTimeoutMs).
       dshRuntime: entryCliId === 'dsh' ? normalizeDshRuntime(entry.dshRuntime) : undefined,
+      // Qoder-only startup permission mode; non-qodercli bots drop it and disableCliBypass caps 'yolo'.
+      qoderPermissionMode: (() => {
+        if (entryCliId !== 'qodercli') return undefined;
+        const normalized = normalizeQoderPermissionMode(entry.qoderPermissionMode);
+        return normalized && isQoderPermissionModeAllowed(normalized, entry.disableCliBypass === true)
+          ? normalized
+          : undefined;
+      })(),
       // dsh profile names match the Dashboard profile-create contract.
       dshProfile: entryCliId === 'dsh' ? normalizeDshProfile(entry.dshProfile) : undefined,
       reasoningEffort: isConfigurableReasoningCliId(entryCliId)
