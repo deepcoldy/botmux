@@ -66,4 +66,25 @@ describe('openCode2ComposerHasDraft', () => {
     expect(openCode2ComposerHasDraft(composer(draft))).toBe(true);
     expect(openCode2ComposerHasDraft(composer(draft, TRANSPARENT_EDGE))).toBe(true);
   });
+
+  it('only exempts an unclosed quote as a truncated placeholder at the right edge', () => {
+    const unclosed = 'Ask anything… "please review this';
+    const wide = composer(unclosed, TRANSPARENT_EDGE, 'Plan · m');
+    // Wide pane: the short line is far from the right edge → real draft.
+    expect(openCode2ComposerHasDraft(wide, 120)).toBe(true);
+    // No width evidence → fail closed as a draft.
+    expect(openCode2ComposerHasDraft(wide)).toBe(true);
+    // Narrow pane where the unclosed line reaches the right edge → clipped placeholder.
+    const narrowLine = '                       ┃  Ask anything… "Fix a TODO in the codebase';
+    const narrowWidth = [...narrowLine].length;
+    const narrow = [
+      '                       ┃',
+      narrowLine,
+      '                       ┃',
+      '                       ┃  Build · m',
+      ' '.repeat(narrowWidth),
+      'ctrl+p commands',
+    ].join('\n');
+    expect(openCode2ComposerHasDraft(narrow, narrowWidth)).toBe(false);
+  });
 });

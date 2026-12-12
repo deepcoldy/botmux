@@ -8208,8 +8208,9 @@ function firstWriteScreen(): { viewport: string | undefined; promptVisible: bool
     if (!preferBackend && visible(firstWriteCapturedViewport)) return { viewport: firstWriteCapturedViewport, promptVisible: true };
     if (firstWriteCapturedViewport?.trim() && (preferBackend || !viewport?.trim())) viewport = firstWriteCapturedViewport;
   }
-  // 首个 idle 之后出现的弹窗和人工草稿不能被页脚或硬超时放行。
-  if (preferBackend && viewport && (detectCliStartupBlocker(viewport) || openCode2ComposerHasDraft(viewport))) {
+  // 首个 idle 之后出现的弹窗和人工草稿不能被页脚或硬超时放行。宽度用于区分窄屏
+  // 占位符被右边界截断与宽屏真人输入了一个未闭合引号。
+  if (preferBackend && viewport && (detectCliStartupBlocker(viewport) || openCode2ComposerHasDraft(viewport, renderCols))) {
     return { viewport, promptVisible: false, blocked: true };
   }
   return { viewport, promptVisible: visible(viewport) };
@@ -39789,6 +39790,16 @@ async function flushPending(): Promise<void> {
       hasRunStartupCommands = true;
       if (webTerminalInputWireDirty()) return;
       await runInitialNativeRename();
+      // 首写闸门在 startup commands 之前已确认并停掉轮询；OpenCode 2 的升级弹窗或
+      // 人工草稿可能在执行命令期间才画出来。在真正写首条用户消息前用当前屏重检一次，
+      // 命中 blocked 就保留就绪态、重新武装轮询并整体返回（队列不动）。
+      if (cliAdapter?.id === 'opencode2' && hasPendingInputForFlush() && firstWriteScreen().blocked) {
+        keepPromptReadyAfterHold();
+        firstWriteLivenessConfirmed = false;
+        firstWriteLivenessHeld = true;
+        armFirstWriteLivenessRecheck();
+        return;
+      }
     }
     if (webTerminalInputWireDirty()) return;
     if (isCodexAppCliId(lastInitConfig?.cliId) && !codexAppRuntimeTypeAheadReady()) return;

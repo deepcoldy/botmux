@@ -65,39 +65,40 @@ export function drainOpenCode2Session(
     const rows = db.prepare(
       'SELECT id,type,seq,time_created,data FROM session_message WHERE session_id = ? AND seq > ? ORDER BY seq LIMIT 10000',
     ).all(source.sessionId, offset) as MessageRow[];
-    // OpenCode 2.5.1 把回复拆到 session_part，消息行只保留空 content。按消息读取正文和工具状态，跳过推理内容。
-    // 表不存在 = 旧版内联 content 权威，readParts 留空走原路径。表存在则必须能按当前
-    // schema 读取：prepare 失败（跨版本列漂移）直接抛给外层，保留游标、绝不确认空成功，
-    // 否则未读正文会被一条 completed 空回复永久吞掉。
-    let readParts: ((messageId: string, sessionId: string) => PartRow[]) | undefined;
-    if (rows.some(row => row.type === 'assistant')) {
-      const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_part'").get();
-      if (table) {
-        const stmt = db.prepare("SELECT type,data FROM session_part WHERE message_id = ? AND session_id = ? AND type IN ('text', 'tool') ORDER BY ordinal");
-        readParts = (messageId, sessionId) => stmt.all(messageId, sessionId) as PartRow[];
-      }
-    }
-    // 先解析整批记录，避免遇到损坏行或非对象载荷时提前确认或推进游标。
+    // 先解析整批消息记录，避免遇到损坏行或非对象载荷时提前确认或推进游标。
     const parsed = rows.map(row => {
       const data = JSON.parse(row.data);
       if (!data || typeof data !== 'object' || Array.isArray(data)) {
         throw new Error('non-object session_message data');
       }
-      // 2.5.1 观测到的是空数组；content 为 null/缺失的同类形状也回填，否则会发出空回复并推进游标丢正文。
-      const contentEmpty = data.content == null
-        || (Array.isArray(data.content) && data.content.length === 0);
-      if (row.type === 'assistant' && readParts && contentEmpty) {
-        const parts = readParts(row.id, source.sessionId);
-        data.content = parts.map(part => {
-          const value = JSON.parse(part.data);
-          if (value?.type !== part.type || (part.type === 'text' && typeof value.text !== 'string')) {
-            throw new Error('invalid session_part data');
-          }
-          return value;
-        });
-      }
       return { row, data: data as Record<string, any> };
     });
+    // 只有「空内容」的 assistant 行才需要 session_part 回填：2.5.1 观测到空数组，
+    // 探针另见空字符串与 null。非空内联 content 是权威正文，绝不去碰分片表——这样
+    // 无关的 session_part schema 漂移不会卡死一条完整内联回复。
+    const needsHydration = (content: unknown): boolean => content == null
+      || content === ''
+      || (Array.isArray(content) && content.length === 0);
+    const hydrateRows = parsed.filter(({ row, data }) =>
+      row.type === 'assistant' && needsHydration(data.content));
+    // 仅当确有行需要分片时才检查/准备 session_part：表不存在（旧版）则留空走内联；
+    // 表存在但列 schema 漂移导致 prepare 失败时直接抛给外层保留游标，绝不确认空成功。
+    if (hydrateRows.length > 0) {
+      const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_part'").get();
+      if (table) {
+        const stmt = db.prepare("SELECT type,data FROM session_part WHERE message_id = ? AND session_id = ? AND type IN ('text', 'tool') ORDER BY ordinal");
+        for (const { row, data } of hydrateRows) {
+          const parts = stmt.all(row.id, source.sessionId) as PartRow[];
+          data.content = parts.map(part => {
+            const value = JSON.parse(part.data);
+            if (value?.type !== part.type || (part.type === 'text' && typeof value.text !== 'string')) {
+              throw new Error('invalid session_part data');
+            }
+            return value;
+          });
+        }
+      }
+    }
     const events: CodexBridgeEvent[] = [];
     let newOffset = offset;
     let finalText = '';

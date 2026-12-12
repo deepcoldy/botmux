@@ -50,33 +50,41 @@ const OPENCODE_PASTE_THRESHOLD = 150;
  * 只剩前缀。只有这些「整行就是占位符」的形状算占位符：引号示例闭合后若还有
  * 真人文字（如 `Ask anything… "Fix broken tests" please review this`），是真草稿，
  * 必须拦住，否则 bot 正文会被追加到人工草稿后合并提交。 */
-function isOpenCode2ComposerPlaceholder(text: string): boolean {
+function isOpenCode2ComposerPlaceholder(text: string, fullLine: string, width: number | undefined): boolean {
   const value = text.trim();
   if (value === 'Ask anything…') return true;
   // 完整占位符：前缀 + 唯一一个闭合引号示例，行尾不得再有文字。
   if (/^Ask anything…\s+"[^"]*"$/.test(value)) return true;
-  // 窄屏截断：引号示例的闭合引号被裁掉（真实 2.5.1 窄帧形态）。
-  if (/^Ask anything…\s+"[^"]*$/.test(value)) return true;
-  return false;
-}
-
-/** 从分隔行向上扫描输入框的 ┃ 内容行；遇到第一个非 ┃ 行即停止。 */
-function opencode2DraftRowsHaveText(rows: string[]): boolean {
-  for (const line of rows) {
-    const row = /^\s*┃\s*(.*)$/.exec(line);
-    if (!row) break;
-    if (row[1] && !isOpenCode2ComposerPlaceholder(row[1])) return true;
+  // 未闭合引号本身不可区分窄屏截断与宽屏真人草稿：仅当该行顶到右边界（截断证据）
+  // 且已知宽度时才按截断占位豁免；无宽度证据按真草稿处理（fail-closed）。
+  if (/^Ask anything…\s+"[^"]*$/.test(value)) {
+    if (width === undefined) return false;
+    const endCol = [...fullLine.replace(/\s+$/, '')].length;
+    return width - endCol <= 1;
   }
   return false;
 }
 
-/** 2.5.1 的输入区在底边、模型行和空行上方。关闭弹窗后可能已经有人开始打字。 */
-export function openCode2ComposerHasDraft(viewport: string): boolean {
+/** 从分隔行向上扫描输入框的 ┃ 内容行；遇到第一个非 ┃ 行即停止。 */
+function opencode2DraftRowsHaveText(rows: string[], width: number | undefined): boolean {
+  for (const line of rows) {
+    const row = /^\s*┃\s*(.*)$/.exec(line);
+    if (!row) break;
+    if (row[1] && !isOpenCode2ComposerPlaceholder(row[1], line, width)) return true;
+  }
+  return false;
+}
+
+/** 2.5.1 的输入区在底边、模型行和空行上方。关闭弹窗后可能已经有人开始打字。
+ * `width` 为终端列数（worker 传缓存的 renderCols）；缺省时用 ╹▀ 底边宽度推断。 */
+export function openCode2ComposerHasDraft(viewport: string, width?: number): boolean {
   const lines = stripAnsiScreenText(viewport).split(/\r?\n/).reverse();
   // 不透明主题：底边 ╹▀▀… 是最稳的几何锚点（edge+1 是模型行，edge+2 是空 ┃ 分隔行）。
-  const edge = lines.findIndex(line => /^\s*╹▀{8,}/.test(line));
+  const edgeLine = lines.find(line => /^\s*╹▀{8,}/.test(line));
+  const edge = edgeLine ? lines.indexOf(edgeLine) : -1;
+  const paneWidth = width ?? (edgeLine ? [...edgeLine.trimEnd()].length : undefined);
   if (edge >= 0 && /^\s*┃\s*$/.test(lines[edge + 2])) {
-    return opencode2DraftRowsHaveText(lines.slice(edge + 3));
+    return opencode2DraftRowsHaveText(lines.slice(edge + 3), paneWidth);
   }
   // 透明主题（内置 lucent-orng 等 promptBg.a===0）按上游 prompt 组件把 ╹/▀ 渲染成
   // 空格，底边整行消失。此时不能按模型名锚定——agent 行是动态的（Build/Plan/Shell/
@@ -86,7 +94,7 @@ export function openCode2ComposerHasDraft(viewport: string): boolean {
     && /^\s*┃\s*$/.test(line)
     && /^\s*┃\s+\S/.test(lines[i - 1] ?? ''));
   if (separator >= 0) {
-    return opencode2DraftRowsHaveText(lines.slice(separator + 1));
+    return opencode2DraftRowsHaveText(lines.slice(separator + 1), paneWidth);
   }
   return false;
 }

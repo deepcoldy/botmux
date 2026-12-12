@@ -279,6 +279,38 @@ describe('opening input settle and first-write liveness gates', () => {
     expect(scope.pendingMessages).toHaveLength(0);
   });
 
+  it('rechecks the OpenCode 2 screen after startup commands before the first user write', async () => {
+    vi.useFakeTimers();
+    const { scope, flush } = workerSubmitHarness();
+    const dialog = `What's new in 2.5.1       esc\n        ok  enter`;
+    let viewport = 'ctrl+p commands';
+    const writeInput = vi.fn(async () => ({ submitted: true }));
+    const armRecheck = vi.fn();
+    Object.assign(scope, {
+      cliAdapter: { ...createOpenCode2Adapter('/bin/true'), writeInput },
+      lastInitConfig: { cliId: 'opencode2' }, cliName: () => 'OpenCode 2',
+      renderer: { rawSnapshot: () => viewport, markNewTurn: vi.fn() },
+      backend: { captureViewport: () => viewport },
+      firstWriteCaptureAtMs: 0, FIRST_WRITE_CAPTURE_INTERVAL_MS: 1_000,
+      runtimePtyInputPolicy: () => ({ supportsTypeAhead: false, allowBackToBackWrites: true }),
+      pendingInputAllowsTypeAhead, decideFirstWriteLiveness, detectCliStartupBlocker, openCode2ComposerHasDraft,
+      beginCliWriteCycle: () => { scope.isPromptReady = false; },
+      firstWriteLivenessConfirmed: true, firstWriteLivenessHeld: false,
+      hasRunStartupCommands: false,
+      runStartupCommands: vi.fn(async () => { viewport = dialog; return true; }),
+      runInitialNativeRename: vi.fn(async () => {}),
+      armFirstWriteLivenessRecheck: armRecheck,
+    });
+    scope.firstWriteScreen = loadWorkerFunction('firstWriteScreen', scope);
+
+    await flush();
+
+    expect(writeInput).not.toHaveBeenCalled();
+    expect(scope.pendingMessages).toHaveLength(1);
+    expect(scope.firstWriteLivenessConfirmed).toBe(false);
+    expect(armRecheck).toHaveBeenCalledTimes(1);
+  });
+
   it('replaces the first-write recheck on synchronous flush re-entry instead of multiplying timers', async () => {
     vi.useFakeTimers();
     const scope: Record<string, any> = {

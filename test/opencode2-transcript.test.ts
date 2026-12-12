@@ -69,6 +69,30 @@ describe('OpenCode 2 authoritative turn completion', () => {
     expect(result.newOffset).toBe(3);
   });
 
+  it('reads parts when content is an empty string (not only an empty array)', () => {
+    db.exec('CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, data TEXT)');
+    user();
+    row(2, 'assistant', { finish: 'stop', time: { completed: now }, content: '' });
+    idle(3);
+    db.prepare('INSERT INTO session_part VALUES (?, ?, ?, ?, ?)')
+      .run('ses_own-2', 'ses_own', 0, 'text', JSON.stringify({ type: 'text', text: 'from empty-string row' }));
+    const result = drainOpenCode2Session(source, -1);
+    expect(result.events.map(event => event.text)).toEqual([prompt, 'from empty-string row']);
+    expect(result.newOffset).toBe(3);
+  });
+
+  it('does not let unrelated session_part schema drift block a complete inline reply', () => {
+    // Table exists but is missing columns; the assistant reply already has full inline content,
+    // so the part table must never be queried and the reply must settle normally.
+    db.exec('CREATE TABLE session_part (message_id TEXT)');
+    user();
+    answer(2, 'complete inline answer');
+    idle(3);
+    const result = drainOpenCode2Session(source, -1);
+    expect(result.events.at(-1)).toMatchObject({ kind: 'assistant_final', text: 'complete inline answer' });
+    expect(result.newOffset).toBe(3);
+  });
+
   it('keeps the cursor and never confirms an empty success when session_part schema drifts', () => {
     // Table exists but lacks the columns the reader expects (cross-version drift).
     // The empty inline content must not be promoted to a completed empty reply,
