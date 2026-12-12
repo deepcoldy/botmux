@@ -1607,11 +1607,22 @@ function buildMarkdownElements(
   const lines = input.split('\n');
   const elements: any[] = [];
   const buf: string[] = [];
+  // Indexes of buf entries that are code blocks.
+  const codeParts = new Set<number>();
 
   const flushBuf = () => {
-    const text = buf.join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
+    // Collapse extra blank lines in prose only: a code block keeps the blank
+    // lines its author wrote (e.g. PEP 8's two between top-level functions).
+    const text = buf
+      .map((part, idx) => codeParts.has(idx)
+        ? part
+        : part.replace(/\n{3,}/g, '\n\n').replace(/^\n+|\n+$/g, ''))
+      .filter(part => part !== '')
+      .join('\n\n')
+      .trim();
     if (text) elements.push({ tag: 'markdown', content: text });
     buf.length = 0;
+    codeParts.clear();
   };
 
   let i = 0;
@@ -1677,6 +1688,7 @@ function buildMarkdownElements(
       const fence = t.markup || '```';
       const info = (t.info || '').trim();
       const content = t.content.replace(/\n+$/, '');
+      codeParts.add(buf.length);
       buf.push(`${fence}${info}\n${content}\n${fence}`);
       i++;
       continue;
