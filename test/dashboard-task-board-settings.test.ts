@@ -114,6 +114,42 @@ describe('Dashboard task board card settings', () => {
       .toBe(tr('botDefaults.boardCardDefault'));
   });
 
+  it('shows collapseSubtasks toggle only in origin-thread grouping modes, saves/summarizes/resets cleanly in zh and en', async () => {
+    const tr = createDashboardTranslator('zh');
+    const h = await mount({ enabled: true, taskBoardCard: true });
+    await open();
+
+    // Hidden when groupBy === 'state' (default).
+    expect(renderer!.root.findAllByProps({ 'data-action': 'toggle-board-card-collapse-subtasks' })).toHaveLength(0);
+
+    await choose('boardCardGroupBy', 'stateAndOriginThread');
+    const toggle = () => action('toggle-board-card-collapse-subtasks');
+    expect(toggle().props.checked).toBe(false);
+    await act(async () => toggle().props.onChange({ currentTarget: { checked: true } }));
+    expect(toggle().props.checked).toBe(true);
+    await save();
+    expect(puts.at(-1)!.body).toEqual({
+      steward: { enabled: true, taskBoardCard: true, boardCard: { groupBy: 'stateAndOriginThread', collapseSubtasks: true } },
+    });
+    expect(h.saved().boardCard).toEqual({ groupBy: 'stateAndOriginThread', collapseSubtasks: true });
+    expect(renderer!.root.findByProps({ 'data-steward-card-summary': true }).props.children)
+      .toContain(tr('botDefaults.boardCardSummaryCollapseSubtasks'));
+
+    // Turning off omits redundant false field on save.
+    await act(async () => toggle().props.onChange({ currentTarget: { checked: false } }));
+    await save();
+    expect(puts.at(-1)!.body).toEqual({
+      steward: { enabled: true, taskBoardCard: true, boardCard: { groupBy: 'stateAndOriginThread' } },
+    });
+    expect(renderer!.root.findByProps({ 'data-steward-card-summary': true }).props.children)
+      .not.toContain(tr('botDefaults.boardCardSummaryCollapseSubtasks'));
+
+    // English copy check.
+    const trEn = createDashboardTranslator('en');
+    expect(trEn('botDefaults.boardCardCollapseSubtasks')).toBe('Collapse subtasks by default');
+    expect(trEn('botDefaults.boardCardSummaryCollapseSubtasks')).toBe('collapsed subtasks');
+  });
+
   it.each([undefined, null, {}])('omits empty card settings (%j) from forms and unrelated requests', boardCard => {
     const form = stewardFormFrom({ enabled: true, boardCard } as StewardConfig);
     expect(form.boardCard).toBeUndefined();

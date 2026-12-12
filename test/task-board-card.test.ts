@@ -1307,4 +1307,131 @@ describe('task board card groupBy originThread', () => {
       expect(b.behaviors[0].value.kind).toBe('task_done');
     }
   });
+
+  it('supports collapseSubtasks: true across table/compact and stateAndOriginThread/originThread with zero nesting, thread tracking, and 10-project scale', () => {
+    const pos = vi.fn((id: string) => ({ omt_p1: 11, omt_sub1: 21, omt_sub2: 22 }[id]));
+    const items = [
+      entryWith(1, {
+        title: '项目一主任务',
+        state: 'active',
+        itemUrl: 'https://dash.example/board/cli_s/1',
+        links: [{ kind: 'thread', ref: 'oc_steward/omt_p1', label: '管家群对话' }],
+      }),
+      entryWith(2, {
+        parentSeq: 1,
+        title: '子任务 1A',
+        state: 'active',
+        itemUrl: 'https://dash.example/board/cli_s/2',
+        links: [
+          { kind: 'thread', ref: 'oc_steward/omt_p1', label: '管家群对话' },
+          { kind: 'thread', ref: 'oc_exec/omt_sub1', label: '执行1A' },
+        ],
+      }),
+      entryWith(3, {
+        parentSeq: 2,
+        title: '孙任务 1A-1',
+        state: 'active',
+        itemUrl: 'https://dash.example/board/cli_s/3',
+        links: [
+          { kind: 'thread', ref: 'oc_steward/omt_p1', label: '管家群对话' },
+          { kind: 'thread', ref: 'oc_exec/omt_sub2', label: '执行1A-1' },
+        ],
+      }),
+    ];
+
+    // collapseSubtasks: false is 100% identical to omitted.
+    expect(table(items, { groupBy: 'stateAndOriginThread', collapseSubtasks: false, collapsedStates: [] }))
+      .toEqual(table(items, { groupBy: 'stateAndOriginThread', collapsedStates: [] }));
+
+    // 1) Expanded table + stateAndOriginThread + collapseSubtasks: true
+    // Only root #1 in main rows (with cascade confirm!) + single-level collapsible_panel "展开 2 个子任务" containing #2, #3 + clickable dispatch links!
+    const expandedTable = table(
+      items,
+      { groupBy: 'stateAndOriginThread', collapseSubtasks: true, collapsedStates: [] },
+      { threadPosition: pos },
+    );
+    expect(hasNestedCollapsiblePanel(expandedTable)).toBe(false);
+    expect(componentCount(expandedTable)).toBeLessThanOrEqual(180);
+    expect(requestBytes(expandedTable)).toBeLessThanOrEqual(28_000);
+    expect(taskCallbacks(expandedTable)).toEqual([
+      expect.objectContaining({ kind: 'task_done', seq: 1, cascade: true }),
+    ]);
+    expect(groupDoneCallbacks(expandedTable)).toEqual([
+      expect.objectContaining({ kind: 'task_done_group', seqs: [1, 2, 3] }),
+    ]);
+    const panels = expandedTable.body.elements.filter((el: any) => el.tag === 'collapsible_panel');
+    expect(panels).toHaveLength(1);
+    expect(panels[0].expanded).toBe(false);
+    expect(panels[0].header.title.content).toBe('展开 2 个子任务');
+    expect(panels[0].elements[0].content).toContain('[#2](https://dash.example/board/cli_s/2)');
+    expect(panels[0].elements[0].content).toContain('open_thread_id=omt_sub1');
+    expect(panels[0].elements[0].content).toContain('thread_position=21');
+    expect(panels[0].elements[0].content).toContain('[#3](https://dash.example/board/cli_s/3)');
+    expect(panels[0].elements[0].content).toContain('open_thread_id=omt_sub2');
+    expect(new Set(taskBoardThreadIds(expandedTable))).toEqual(new Set(['omt_p1', 'omt_sub1', 'omt_sub2']));
+
+    // 2) Collapsed outer state + collapseSubtasks: true -> strictly ZERO nested collapsible_panel; falls back to 1-line "已折叠 2 个子任务"
+    const collapsedTable = table(
+      items,
+      { groupBy: 'stateAndOriginThread', collapseSubtasks: true, collapsedStates: ['active'] },
+      { threadPosition: pos },
+    );
+    expect(hasNestedCollapsiblePanel(collapsedTable)).toBe(false);
+    const outerPanels = collapsedTable.body.elements.filter((el: any) => el.tag === 'collapsible_panel');
+    expect(outerPanels).toHaveLength(1);
+    expect(JSON.stringify(outerPanels[0])).toContain('已折叠 2 个子任务：[#2](https://dash.example/board/cli_s/2) · [#3](https://dash.example/board/cli_s/3)');
+
+    // 3) Compact + originThread + en locale + collapseSubtasks: true
+    const enCompact = card(items, {
+      locale: 'en',
+      stewardChatId: 'oc_steward',
+      boardCard: { layout: 'compact', groupBy: 'originThread', collapseSubtasks: true, threadJumpMode: 'latest' },
+      threadPosition: pos,
+    });
+    expect(hasNestedCollapsiblePanel(enCompact)).toBe(false);
+    const enPanels = enCompact.body.elements.filter((el: any) => el.tag === 'collapsible_panel');
+    expect(enPanels).toHaveLength(1);
+    expect(enPanels[0].header.title.content).toBe('Show 2 subtasks');
+    expect(new Set(taskBoardThreadIds(enCompact))).toEqual(new Set(['omt_p1', 'omt_sub1', 'omt_sub2']));
+
+    // 4) High concurrency: 10 parallel origin topics × (1 root + 5 subtasks = 60 items total!) ALL fit cleanly on 1 card!
+    let seq = 1;
+    const sixtyItems: ReturnType<typeof entryWith>[] = [];
+    for (let g = 1; g <= 10; g++) {
+      const rootSeq = seq++;
+      sixtyItems.push(entryWith(rootSeq, {
+        title: `并行项目 ${g}`,
+        state: 'active',
+        updatedAt: now - g * 1_000,
+        itemUrl: `https://dash.example/board/cli_s/${rootSeq}`,
+        links: [{ kind: 'thread', ref: `oc_steward/omt_proj_${g}`, label: '管家群对话' }],
+      }));
+      for (let s = 1; s <= 5; s++) {
+        const subSeq = seq++;
+        sixtyItems.push(entryWith(subSeq, {
+          parentSeq: rootSeq,
+          title: `子任务 ${g}-${s}`,
+          state: 'active',
+          updatedAt: now - g * 1_000 - s * 10,
+          itemUrl: `https://dash.example/board/cli_s/${subSeq}`,
+          links: [
+            { kind: 'thread', ref: `oc_steward/omt_proj_${g}`, label: '管家群对话' },
+            { kind: 'thread', ref: `oc_exec/omt_p${g}_s${s}`, label: `执行${g}-${s}` },
+          ],
+        }));
+      }
+    }
+    const bigCard = table(sixtyItems, { groupBy: 'stateAndOriginThread', collapseSubtasks: true, collapsedStates: [] });
+    const bigJson = JSON.stringify(bigCard);
+    expect(hasNestedCollapsiblePanel(bigCard)).toBe(false);
+    expect(componentCount(bigCard)).toBeLessThanOrEqual(180);
+    expect(requestBytes(bigCard)).toBeLessThanOrEqual(28_000);
+    expect(bigJson).not.toMatch(/还有 \d+ 个原话题/);
+    // ALL 10 / 10 parallel projects rendered as full top-level interactive rows with cascade confirm!
+    expect(taskCallbacks(bigCard)).toHaveLength(10);
+    for (let g = 1; g <= 10; g++) {
+      expect(bigJson).toContain(`open_thread_id=omt_proj_${g}`);
+      expect(bigJson).toContain(`并行项目 ${g}`);
+    }
+  });
 });

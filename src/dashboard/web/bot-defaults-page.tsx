@@ -14767,6 +14767,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
   const boardCardSummary = savedForm.boardCard
     ? [tr(`botDefaults.boardCardLayout.${savedCard.layout}`),
       ...(savedCard.groupBy !== 'state' ? [tr(`botDefaults.boardCardGroupBy.${savedCard.groupBy}`)] : []),
+      ...(savedCard.groupBy !== 'state' && savedCard.collapseSubtasks ? [tr('botDefaults.boardCardSummaryCollapseSubtasks')] : []),
       ...(savedCard.layout === 'table' ? [tr('botDefaults.boardCardSummaryColumns', { count: savedCard.columns.length })] : []),
       tr(`botDefaults.boardCardThreadJump.${savedCard.threadJumpMode}`)].join(' · ')
     : tr('botDefaults.boardCardDefault');
@@ -14887,6 +14888,21 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
                   options={BOARD_CARD_GROUP_BYS.map(value => ({ value, label: tr(`botDefaults.boardCardGroupBy.${value}`) }))}
                   onChange={groupBy => setBoardCard(current => ({ ...current, groupBy }))} />
               </div></div>
+              {card.groupBy !== 'state' ? (
+                <ToggleRow
+                  checked={card.collapseSubtasks}
+                  disabled={busy}
+                  dataAction="toggle-board-card-collapse-subtasks"
+                  title={tr('botDefaults.boardCardCollapseSubtasks')}
+                  help={tr('botDefaults.boardCardCollapseSubtasksHelp')}
+                  onChange={collapseSubtasks => setBoardCard(current => {
+                    const next = { ...current };
+                    if (collapseSubtasks) next.collapseSubtasks = true;
+                    else delete next.collapseSubtasks;
+                    return next;
+                  })}
+                />
+              ) : null}
               {card.layout === 'table' ? (
                 <>
                   <div className="bd-row"><div className="bd-field">

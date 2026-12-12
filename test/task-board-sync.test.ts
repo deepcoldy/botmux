@@ -781,4 +781,26 @@ describe('task board synchronization', () => {
     expect(dupGroup.toast?.type).toBe('warning');
     await service.cardsIdle();
   });
+
+  it('syncs thread positions for subtask dispatch links inside collapsed subtask panel when collapseSubtasks is true', async () => {
+    steward.boardCard = { layout: 'table', groupBy: 'stateAndOriginThread', collapseSubtasks: true, collapsedStates: [], threadJumpMode: 'latest' };
+    const root = add('主线任务');
+    const sub = add('折叠子任务');
+    service.store().updateItem(APP, root.seq, {
+      links: [{ kind: 'thread', ref: 'oc_dm/omt_cs_origin', label: '管家群对话' }],
+    });
+    service.store().updateItem(APP, sub.seq, {
+      parentSeq: root.seq,
+      links: [
+        { kind: 'thread', ref: 'oc_dm/omt_cs_origin', label: '管家群对话' },
+        { kind: 'thread', ref: 'oc_exec/omt_cs_sub_disp', label: '子任务执行' },
+      ],
+    });
+    loadPosition.mockImplementation(async (_app, tid) => (tid === 'omt_cs_origin' ? 301 : 302));
+    await service.taskBoardCard!.refresh();
+    expect(sent).toHaveLength(1);
+    expect(new Set(loadPosition.mock.calls.map(c => c[1]))).toEqual(new Set(['omt_cs_origin', 'omt_cs_sub_disp']));
+    expect(cardThreadPosition(sent[0]!.card, 'omt_cs_origin')).toBe('301');
+    expect(cardThreadPosition(sent[0]!.card, 'omt_cs_sub_disp')).toBe('302');
+  });
 });

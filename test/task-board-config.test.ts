@@ -13,7 +13,17 @@ describe('task board steward configuration', () => {
   });
   it('defaults old configs to compact and derives table-only defaults without writing them', () => {
     expect(normalizeStewardConfig({ boardCard: {} })).toEqual({ ok: true, value: null });
-    expect(resolveBoardCardConfig()).toMatchObject({ layout: 'compact', groupBy: 'state', threadJumpMode: 'top', showStats: false });
+    expect(resolveBoardCardConfig()).toMatchObject({ layout: 'compact', groupBy: 'state', collapseSubtasks: false, threadJumpMode: 'top', showStats: false });
+    expect(normalizeBoardCardConfig({ collapseSubtasks: false })).toEqual({ ok: true });
+    expect(normalizeBoardCardConfig({ groupBy: 'stateAndOriginThread', collapseSubtasks: false })).toEqual({
+      ok: true, value: { groupBy: 'stateAndOriginThread' },
+    });
+    expect(normalizeBoardCardConfig({ groupBy: 'stateAndOriginThread', collapseSubtasks: true })).toEqual({
+      ok: true, value: { groupBy: 'stateAndOriginThread', collapseSubtasks: true },
+    });
+    expect(resolveBoardCardConfig({ groupBy: 'stateAndOriginThread', collapseSubtasks: true })).toMatchObject({
+      groupBy: 'stateAndOriginThread', collapseSubtasks: true,
+    });
     expect(normalizeStewardConfig({ boardCard: { layout: 'table' } })).toEqual({
       ok: true, value: { enabled: false, boardCard: { layout: 'table' } },
     });
@@ -45,6 +55,7 @@ describe('task board steward configuration', () => {
   // 用 { boardCard } 行既保留空数组覆盖，又对 Node/Bun 双引擎稳定。
   it.each([
     { boardCard: true }, { boardCard: [] }, { boardCard: { groupBy: 'chat' } }, { boardCard: { groupBy: 1 } },
+    { boardCard: { collapseSubtasks: 'true' } }, { boardCard: { collapseSubtasks: 1 } },
     { boardCard: { columns: [] } }, { boardCard: { columns: ['task', 'task'] } }, { boardCard: { columns: ['cost'] } },
     { boardCard: { collapsedStates: ['done'] } }, { boardCard: { sort: 'priority' } }, { boardCard: { threadJumpMode: 0 } },
     { boardCard: { showAll: 'false' } }, { boardCard: { headerTip: '字'.repeat(BOARD_CARD_TIP_MAX_LENGTH + 1) } }, { boardCard: { extra: true } },
