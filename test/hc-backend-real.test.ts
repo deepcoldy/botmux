@@ -371,6 +371,15 @@ describe.skipIf(!realHc)('HcBackend against the real binary', () => {
       expect(session.exits).toEqual([]);
       const again = open(sid, target, true);
       await until(() => expect(echoedIn(again.backend.captureCurrentScreen())).toBe(hex('\x1b[200~hello\x1b[201~\r\x03')));
+      // Release this round's CLI, terminal and reattach connection now: keeping
+      // all 30 alive until afterEach piles up node processes and sockets on a
+      // resource-constrained runner. destroySession is idempotent, but drop the
+      // entries so afterEach does not repeat the hc get/kill/rm calls.
+      for (const backend of [again.backend, session.backend]) {
+        backend.destroySession();
+        const index = opened.findIndex(entry => entry.backend === backend);
+        if (index >= 0) opened.splice(index, 1);
+      }
     }
   }, 120_000);
 
