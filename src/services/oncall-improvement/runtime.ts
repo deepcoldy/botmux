@@ -138,8 +138,13 @@ export async function checkOncallImprovementCredential(bot: BotConfig, owner: st
     // 230027 and 99991676 do not identify the missing permission layer. App
     // readback can still show a definite setup problem for a local credential.
     const appScopeMissing = code === LARK_CODE_APP_SCOPE_MISSING;
-    const userDenied = code === LARK_CODE_USER_SCOPE_MISSING || code === 99991668 || code === 99991676
-      || code === 99991677 || code === 230027 || status === 401 || status === 403;
+    // 401 means the user credential itself is dead. A bare 403 (no business
+    // code) is ambiguous and fails closed to reauthorization, but a structured
+    // resource code such as 230002 (the owner/bot is not in the chat) must not
+    // be reported as a grant problem: another OAuth consent cannot fix membership.
+    const userScopeDenied = code === LARK_CODE_USER_SCOPE_MISSING || code === 99991668 || code === 99991676
+      || code === 99991677 || code === 230027;
+    const userDenied = userScopeDenied || status === 401 || (status === 403 && code === undefined);
     if (appScopeMissing || userDenied) {
       const violations = body?.error?.permission_violations;
       const missing = Array.isArray(violations) ? scopes.filter(scope => violations.some(entry => entry?.subject === scope)) : [];
@@ -489,13 +494,17 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       .filter(path => deps.bot().oncallSelfImprovement?.skillPaths.includes(path))),
   };
 
-  async function permission(ctx: ReturnType<typeof reconcile>, signal: AbortSignal, groups = deps.groups()): Promise<CredentialCheck> {
+  async function permission(ctx: ReturnType<typeof reconcile>, signal: AbortSignal, groups = deps.groups(),
+    options: { fresh?: boolean } = {}): Promise<CredentialCheck> {
     const checkedAt = deps.now();
     if (!ctx.available || !ctx.config?.enabled || !ctx.owner) return { readiness: {
       state: !ctx.config?.enabled ? 'disabled' : !ctx.available ? 'paused' : 'owner_unresolved', checkedAt,
     } };
     const epoch = ctx.state.configEpoch;
-    if (checking?.epoch === epoch && isDeepStrictEqual(checking.groups, groups)) return checking.result;
+    // A joining launch needs its own long-lived probe: a cached entry may belong
+    // to a 28s dashboard/tick check whose signal aborts mid-collection, and its
+    // returned `read` is bound to that short signal.
+    if (!options.fresh && checking?.epoch === epoch && isDeepStrictEqual(checking.groups, groups)) return checking.result;
     probeGeneration++;
     const result = deps.credential(ctx.bot, ctx.owner, groups, ctx.config, signal, checkedAt)
       .catch((): CredentialCheck => ({ readiness: { state: 'temporarily_unavailable', checkedAt } }));
@@ -586,7 +595,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
         const budget = 150_000 + ANALYZER_TIMEOUT_MS * batches;
         const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(budget)]);
         const groups = deps.groups();
-        const checkingPermission = permission(initial, signal, groups);
+        const checkingPermission = permission(initial, signal, groups, { fresh: true });
         const generation = probeGeneration;
         const check = await checkingPermission;
         const current = reconcile();
