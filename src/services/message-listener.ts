@@ -6,12 +6,14 @@ import { resolveCurrentChatBotOpenIdsByLarkAppIds } from '../im/lark/client.js';
 import { logger } from '../utils/logger.js';
 import { resolveListenerDocumentTitles } from './message-listener-document-titles.js';
 import { normalizeMessageListenerReplyMode, type MessageListenerReplyMode } from './message-listener-reply-policy.js';
+import { bindMessageListenerExecution, type MessageListenerExecution } from './message-listener-identity.js';
 
 export const MAX_MESSAGE_LISTENER_PROMPT_BYTES = 32 * 1024;
 
 export type MessageListenerSenderType = 'user' | 'bot';
 
 export interface MessageListenerMatch {
+  execution?: MessageListenerExecution;
   preflight?: { config: NonNullable<MessageListenerConfig['preflight']>; revision: string };
   autoCloseAfterCompletion?: boolean;
   name?: string;
@@ -412,6 +414,7 @@ export function evaluateMessageListener(input: {
     name: listener.name,
     replyCardTitle: listener.replyCardTitle,
     prompt: listener.prompt,
+    execution: bindMessageListenerExecution(messageId, listener, input.bot.config.messageListenerGroupRevisions?.[input.chatId]),
     workingDir: listener.workingDir,
     replyMode: normalizeMessageListenerReplyMode(listener.replyPolicy?.mode),
     sourceMessageId: messageId || undefined,

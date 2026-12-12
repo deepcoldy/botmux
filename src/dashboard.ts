@@ -478,6 +478,7 @@ import { PlatformTunnelSupervisor } from './platform/tunnel-supervisor.js';
 import { platformTunnelIdentityForPeer } from './platform/tunnel-peers.js';
 import { onPlatformClientDefaultsChange } from './platform/client-defaults.js';
 import { dashboardScheduleWriteHeaders } from './core/dashboard-schedule-creator.js';
+import { messageListenerWriteHeaders } from './services/message-listener-identity.js';
 import { handleWorkflowInitiatorApi, workflowInitiatorPreGateDenial } from './dashboard/workflow-initiator-api.js';
 import { handleWorkflowDraftsApi, handleWorkflowOrchestratorBotsApi, handleWorkflowProjectsApi, workflowOrchestratorBotOptions } from './dashboard/workflow-drafts-api.js';
 import { recentModelFailures } from './workflows/v3/draft-store.js';
@@ -8809,7 +8810,7 @@ const server = createServer(async (req, res) => {
       const putBody = req.method === 'PUT' ? (Buffer.concat(chunks).toString('utf8') || '{}') : '';
       if (req.method === 'PUT' && rejectDashboardPrecheckWrite(putBody)) return;
       const upstream = await proxyToDaemon(larkAppId, '/api/global-message-listener', req.method === 'PUT'
-        ? { method: 'PUT', headers: { 'content-type': 'application/json' }, body: putBody }
+        ? { method: 'PUT', headers: messageListenerWriteHeaders(req, !!readPlatformBinding()), body: putBody }
         : { method: 'GET' });
       res.writeHead(upstream.status, { 'content-type': 'application/json' }); res.end(await upstream.text()); return;
     }
@@ -8822,7 +8823,7 @@ const server = createServer(async (req, res) => {
       const putBody = req.method === 'PUT' ? (Buffer.concat(chunks).toString('utf8') || '{}') : '';
       if (req.method === 'PUT' && rejectDashboardPrecheckWrite(putBody)) return;
       const upstream = await proxyToDaemon(larkAppId, `/api/group-message-listeners${chatId}`, req.method === 'PUT'
-        ? { method: 'PUT', headers: { 'content-type': 'application/json' }, body: putBody }
+        ? { method: 'PUT', headers: messageListenerWriteHeaders(req, !!readPlatformBinding()), body: putBody }
         : { method: 'GET' });
       res.writeHead(upstream.status, { 'content-type': 'application/json' }); res.end(await upstream.text()); return;
     }
@@ -8882,7 +8883,7 @@ const server = createServer(async (req, res) => {
         if (rejectDashboardPrecheckWrite(raw)) return;
         const upstream = await proxyToDaemon(larkAppId, `/api/message-listeners/${encodeURIComponent(chatId)}`, {
           method: 'PUT',
-          headers: { 'content-type': 'application/json' },
+          headers: messageListenerWriteHeaders(req, !!readPlatformBinding()),
           body: raw,
         });
         res.writeHead(upstream.status, { 'content-type': 'application/json' });

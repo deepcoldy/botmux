@@ -11,6 +11,7 @@ import { normalizeOwnerGroupFollowConfig, type OwnerGroupFollowConfig } from './
 import { validateSessionGroupCollaborationConfig, type SessionGroupCollaborationConfig } from './services/collab-group-config.js';
 import { normalizeCodexProfile, assertCodexProfileConfig } from './services/codex-profiles.js';
 import { normalizeMessageListenerReplyMode } from './services/message-listener-reply-policy.js';
+import { normalizeMessageListenerCreator, normalizeMessageListenerGroupRevisions } from './services/message-listener-identity.js';
 import {
   normalizeMessageListenerPrecheck,
   type MessageListenerPrecheckConfig,
@@ -321,6 +322,10 @@ export type { MessageListenerPrecheckConfig };
 
 export interface MessageListenerConfig {
   enabled: boolean;
+  /** Host-certified creator; client updates cannot assign or replace it. */
+  creator?: import('./services/message-listener-identity.js').MessageListenerCreator;
+  /** New save generation prevents deleted/recreated rules from reviving old runs. */
+  executionRevision?: string;
   /** Opt in to closing listener-created sessions after successful completion. */
   autoCloseAfterCompletion?: boolean;
   name?: string;
@@ -1303,6 +1308,9 @@ function normalizeMessageListenerConfig(raw: unknown, botIndex: number, chatId: 
 
   return {
     enabled,
+    ...(normalizeMessageListenerCreator(entry.creator) ? { creator: normalizeMessageListenerCreator(entry.creator) } : {}),
+    ...(typeof entry.executionRevision === 'string' && entry.executionRevision.length > 0 && entry.executionRevision.length <= 200
+      ? { executionRevision: entry.executionRevision } : {}),
     ...(normalizeNonEmptyString(entry.name) ? { name: normalizeNonEmptyString(entry.name) } : {}),
     ...(entry.autoCloseAfterCompletion === true ? { autoCloseAfterCompletion: true } : {}),
     ...(normalizeNonEmptyString(entry.replyCardTitle) ? { replyCardTitle: normalizeNonEmptyString(entry.replyCardTitle) } : {}),
@@ -2882,6 +2890,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   autoStartExcludedChats?: string[];
   /** Bot-wide default listener. It applies to every joined group without an override. */
   globalMessageListener?: MessageListenerConfig;
+  /** Group mode changes revoke earlier inherited executions even after re-enabling. */
+  messageListenerGroupRevisions?: Record<string, string>;
   /** Per-chat exceptions to {@link globalMessageListener}; an absent entry inherits. */
   groupMessageListenerOverrides?: Record<string, GroupMessageListenerOverride>;
   /** @deprecated Read-only compatibility shape; normalized as custom overrides. */
@@ -5795,6 +5805,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // 才能用完整邮箱/手机号等标识 @ 群内任意成员（见 BotConfig 上的说明）。
       allowArbitraryMention: entry.allowArbitraryMention === true || undefined,
       globalMessageListener,
+      messageListenerGroupRevisions: normalizeMessageListenerGroupRevisions(entry.messageListenerGroupRevisions),
       groupMessageListenerOverrides: Object.keys(mergedGroupMessageListenerOverrides).length > 0
         ? mergedGroupMessageListenerOverrides
         : undefined,
