@@ -369,6 +369,22 @@ describe('buildCardBodyElements', () => {
     ]);
   });
 
+  it('keeps five native tables per card and preserves overflow in place across image rows', () => {
+    const table = (n: number) => `| Item | Count |\n| --- | --- |\n| item-${n} | 0 |\n| last-${n} | 2 |`;
+    const first = [1, 2, 3, 4, 5].map(table).join('\n\n');
+    const markdown = [first, '![](img_v2_a) ![](img_v2_b)', table(6), 'between', table(7), 'end'].join('\n\n');
+    const elements = JSON.parse(buildCanonicalFinalReplyCard({ markdown })).body.elements;
+    const tables = elements.filter((e: any) => e.tag === 'table');
+    expect(tables).toHaveLength(5);
+    expect(tables[4].rows[0].c0).toBe('item-5');
+    expect(elements[5].tag).toBe('column_set');
+    expect(elements[6].text).toEqual({ tag: 'plain_text', content: 'Item | Count\nitem-6 | 0\nlast-6 | 2' });
+    expect(elements[7].content).toContain('between');
+    expect(elements[8].text.content).toContain('last-7 | 2');
+    expect(elements[9].content).toContain('end');
+    expect(buildCardBodyElements(first).filter(e => e.tag === 'table')).toHaveLength(5);
+  });
+
   it('native table auto-sizes wrapped rows instead of single-line ellipsis clipping', () => {
     // Regression: row_height was hardcoded to 'low', pinning every row to one
     // line so any cell whose text wrapped was truncated with an ellipsis.
