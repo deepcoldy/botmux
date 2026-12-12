@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { antigravityLiveBinaryIsOnDisk, antigravityLiveBinaryIsOnDiskReady, sameFileIdentity } from '../src/services/antigravity-live-binary.js';
+import { antigravityLiveBinaryIsOnDisk, antigravityLiveBinaryIsOnDiskReady, sameFileIdentity, scanAntigravityLiveBinary } from '../src/services/antigravity-live-binary.js';
 
 // A fake procfs: /proc/<pid>/exe is a symlink to the executable (stat follows
 // it to that inode, as the kernel's magic link does), task/<tid>/children
@@ -187,5 +187,29 @@ describe('antigravityLiveBinaryIsOnDiskReady bounded retry (#4915)', () => {
     });
     expect(result).toBe(false);
     expect(sleeps).toBe(0);
+  });
+
+  // A hard (non-ENOENT, non-permission) procfs read failure on ANY tree process
+  // must veto an otherwise positive match: the original one-shot returned false
+  // immediately on such an error. The unified scanner records oneShotReject and
+  // the Ready path may re-scan (the error can be transient under host load), but
+  // a clean positive proof must never be returned while the tree is incomplete.
+  it('vetoes a positive match when another tree process hits a hard readlink error', async () => {
+    processAt(10, bin, [11]);
+    mkdirSync(join(proc, '11', 'task', '11'), { recursive: true });
+    writeFileSync(join(proc, '11', 'task', '11', 'children'), '');
+    // A regular file at .../exe makes readlink(2) fail EINVAL deterministically
+    // (neither ENOENT nor EACCES/EPERM), independent of uid.
+    writeFileSync(join(proc, '11', 'exe'), 'not-a-symlink');
+
+    expect(antigravityLiveBinaryIsOnDisk(10, bin, proc)).toBe(false);
+    expect(scanAntigravityLiveBinary(10, bin, proc)).toEqual({ matched: false, retryable: true });
+
+    const c = clock(0, 100);
+    const result = await antigravityLiveBinaryIsOnDiskReady(10, bin, {
+      procRoot: proc, timeoutMs: 150, intervalMs: 10, now: c.now,
+      sleep: async () => { c.advance(); },
+    });
+    expect(result).toBe(false);
   });
 });
