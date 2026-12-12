@@ -11,8 +11,10 @@ let base: string;
 let csrf: string;
 let identity: DashboardRequestIdentity;
 let proxy: ReturnType<typeof vi.fn>;
+let personalAppId: string | undefined;
 
 beforeEach(async () => {
+  personalAppId = undefined;
   identity = { kind: 'legacy-dashboard', authSessionId: 'test-browser-session', canManageHost: true } as DashboardRequestIdentity;
   const tokens = new ControlCsrfTokens();
   csrf = tokens.mint(identity.authSessionId);
@@ -26,13 +28,38 @@ beforeEach(async () => {
         return JSON.parse(Buffer.concat(chunks).toString());
       },
       isBodyTooLarge: () => false,
-    }, identity, tokens);
+    }, identity, tokens, personalAppId);
     if (!handled) res.writeHead(404).end();
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 });
 afterEach(async () => { await new Promise<void>(resolve => server.close(() => resolve())); });
+
+it('attributes only opted-in direct local management requests to the personal bot', async () => {
+  const url = (id: string) => base + '/api/bots/' + id + '/oncall-self-improvement';
+  const marker = 'x-botmux-oncall-personal-app';
+  const headers = { 'x-botmux-oncall-browser': '1'.repeat(32), [marker]: 'cli_test' };
+  const forwarded = () => new Headers(proxy.mock.calls.at(-1)?.[2].headers).get(marker);
+  await fetch(url('cli_test'), { headers });
+  expect(forwarded()).toBeNull();
+  personalAppId = 'cli_test';
+  await fetch(url('cli_test'), { headers });
+  expect(forwarded()).toBe('cli_test');
+  await fetch(url('cli_other'), { headers });
+  expect(forwarded()).toBeNull();
+  await fetch(url('cli_test'), { headers: { ...headers, 'x-forwarded-for': '192.0.2.1' } });
+  expect(forwarded()).toBeNull();
+  const run = url('cli_test') + '/run';
+  expect((await fetch(run, { method: 'POST', headers, body: '{}' })).status).toBe(403);
+  await fetch(run, { method: 'POST', headers: { ...headers, origin: base, 'x-botmux-csrf': csrf }, body: '{}' });
+  expect(forwarded()).toBe('cli_test');
+  identity = { ...identity, kind: 'platform-dashboard', principalUnionId: 'on_verified' };
+  await fetch(url('cli_test'), { headers });
+  expect(forwarded()).toBeNull();
+  identity = { ...identity, canManageHost: false };
+  expect((await fetch(url('cli_test'), { headers })).status).toBe(403);
+});
 
 it('ignores browser-supplied actor headers and requires a management session plus CSRF', async () => {
   const endpoint = `${base}/api/bots/cli_test/oncall-self-improvement/approve`;
@@ -99,4 +126,46 @@ it('does not turn model text into markup and freezes a decided card', () => {
   expect(actions[0].value).toMatchObject({ proposalId: proposal.id, nonce: proposal.nonce, version: proposal.version });
   const closed = JSON.parse(buildOncallImprovementCard({ ...proposal, state: 'applied' }, true));
   expect(closed.elements.some((element: any) => element.tag === 'action')).toBe(false);
+});
+
+it('limits trace reads to owner sessions, forwards only the selector and guards preference writes', async () => {
+  const endpoint = base + '/api/bots/cli_test/oncall-self-improvement/traces';
+  const headers = { 'x-botmux-oncall-browser': '1'.repeat(32) };
+  expect((await fetch(endpoint)).status).toBe(403);
+  expect((await fetch(endpoint + '?session=../secret&index=1', { headers })).status).toBe(400);
+  expect(proxy).not.toHaveBeenCalled();
+  const res = await fetch(endpoint + '?session=s1&index=1&path=bad', { headers });
+  expect(res.headers.get('cache-control')).toBe('no-store');
+  expect(proxy.mock.calls[0][1]).toBe('/api/oncall-self-improvement/traces?session=s1');
+  expect((await fetch(endpoint + '?prompts=1')).status).toBe(403);
+  await fetch(endpoint + '?prompts=1&path=bad', { headers });
+  expect(proxy.mock.calls[1][1]).toBe('/api/oncall-self-improvement/traces?prompts=1');
+  expect((await fetch(endpoint, { method: 'PUT', headers, body: '{}' })).status).toBe(403);
+  expect((await fetch(endpoint, { method: 'PUT', headers: { ...headers, origin: base, 'x-botmux-csrf': csrf }, body: '{}' })).status).toBe(200);
+});
+
+it('renews a stale local ticket only for an opted-in same-origin owner and never dispatches the rejected write', async () => {
+  personalAppId = 'cli_test';
+  const url = base + '/api/bots/cli_test/oncall-self-improvement/run';
+  const submit = (extra: Record<string,string> = {}) => fetch(url, { method: 'POST', body: '{}',
+    headers: { origin: base, 'x-botmux-oncall-browser': 'a'.repeat(32), 'x-botmux-csrf': 'expired', ...extra } });
+  for (const extra of [{ origin: 'https://example.test' }, { 'x-forwarded-for': '192.0.2.1' }, { 'x-botmux-oncall-browser': '' }]) {
+    const response = await submit(extra);
+    expect(response.status).toBe(403);
+    expect(await response.json()).not.toHaveProperty('renewedCsrf');
+  }
+  personalAppId = 'cli_other';
+  expect(await (await submit()).json()).not.toHaveProperty('renewedCsrf');
+  personalAppId = 'cli_test';
+  const denied = await submit();
+  expect(denied.status).toBe(403);
+  expect(denied.headers.get('cache-control')).toBe('no-store');
+  const { renewedCsrf } = await denied.json();
+  expect(proxy).not.toHaveBeenCalled();
+  const original = identity;
+  identity = { ...identity, authSessionId: 'another-session' };
+  expect((await submit({ 'x-botmux-csrf': renewedCsrf })).status).toBe(403);
+  identity = original;
+  expect((await submit({ 'x-botmux-csrf': renewedCsrf })).status).toBe(200);
+  expect(proxy).toHaveBeenCalledTimes(1);
 });

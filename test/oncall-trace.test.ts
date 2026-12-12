@@ -16,6 +16,7 @@ import {
   captureOncallTraceInput, clearOncallTraceInputs, ensureSessionOncallTraceDir, isOncallTraceEligible, recordOncallTraceClosed, recordOncallTraceTurn,
   suggestOncallTraceDir, validateOncallTraceDir, type OncallTraceMeta,
 } from '../src/services/oncall-trace.js';
+import { readOncallTraces, expireOncallTraces } from '../src/services/oncall-trace-view.js';
 import * as traceRepos from '../src/services/oncall-trace-repo.js';
 import { scrubTraceArtifactText, isTraceSecretKey } from '../src/services/oncall-trace-scrub.js';
 import { encodeTraceArtifact } from '../src/services/oncall-trace-artifact.js';
@@ -242,6 +243,110 @@ describe('Oncall trace selection and path validation', () => {
 });
 
 describe('Oncall session trace files', () => {
+  it('lists 100 sessions with 100 turns each without exposing messages or falling back to prompt titles', async () => {
+    const path = prepare();
+    const meta = readMeta(path);
+    const rows = Array.from({ length: 100 }, (_, n) => {
+      const sessionId = 'stored-' + n;
+      const oncallTraceDir = path + '-' + n;
+      mkdirSync(oncallTraceDir);
+      writeFileSync(join(oncallTraceDir, 'meta.json'), JSON.stringify({ ...meta, sessionId, turnCount: 100 }));
+      const events = Array.from({ length: 100 }, (_, i) => JSON.stringify({
+        type: 'turn', at: new Date(start.getTime() + i * 1000).toISOString(), turnId: 'turn-' + i, status: 'success',
+        conversationDelta: { messages: [{ role: 'user', text: sessionId + ' question ' + i }, { role: 'agent', text: 'reply ' + i }] },
+      }));
+      writeFileSync(join(oncallTraceDir, 'events.jsonl'), events.join('\n') + '\n');
+      return { ...session, sessionId, oncallTraceDir };
+    });
+    const listing = await readOncallTraces(bot, rows, protection);
+    if (!listing || !('rows' in listing)) throw new Error('missing session list');
+    expect(listing.rows).toHaveLength(100);
+    expect(new Set(listing.rows.map(row => row.sessionId)).size).toBe(100);
+    expect(listing.rows.find(row => row.sessionId === 'stored-5')).toMatchObject({
+      turnCount: 100, chatName: session.chatDisplayName, createdAt: session.createdAt, restricted: false,
+    });
+    expect(JSON.stringify(listing)).not.toMatch(/question|reply |First message/);
+    const detail = await readOncallTraces(bot, rows, protection, 'stored-5');
+    expect(detail).toMatchObject({ row: { turnCount: 100 }, path: rows[5].oncallTraceDir, cli: bot.cliId });
+    expect(JSON.stringify(detail)).not.toMatch(/question|reply |First message/);
+  });
+
+  it('shows explicit topic metadata, sanitizes saved Git origins and only returns Skill version labels', async () => {
+    session.model = 'model-fixture';
+    const path = prepare();
+    const named = { ...session, title: 'Service reliability', titleSource: 'dashboard' as const };
+    appendTranscript([user('private question'), ...claudeTool('run', { command: 'private command' }, 'private output')]);
+    await record('om_env');
+    await vi.waitFor(() => expect(readMeta(path).startVersions).toBeDefined());
+    const head = 'a'.repeat(40);
+    const hash = 'b'.repeat(64);
+    const bytes = JSON.stringify({
+      schemaVersion: 1,
+      repos: [{ root: '/repo', remote: 'https://user:token@example.org/repo.git?key=private', branch: 'main', head, dirty: true }],
+      skills: [{ name: 'deploy', dirSha256: hash, snapshot: 'private snapshot' }],
+      userSkills: [{ name: 'build', fileSha256: hash, path: '/private/skill' }],
+    });
+    const versionsFile = 'versions/' + createHash('sha256').update(bytes).digest('hex').slice(0, 32) + '.json';
+    writeFileSync(join(path, versionsFile), bytes);
+    writeFileSync(join(path, 'meta.json'), JSON.stringify({
+      ...readMeta(path), startVersions: { at: start.toISOString(), versionsFile },
+    }));
+    const listing = await readOncallTraces(bot, [named], protection);
+    expect(listing).toMatchObject({ rows: [{ topic: named.title, turnCount: 1 }] });
+    expect(listing && 'bytes' in listing && listing.rows[0].bytes).toBeGreaterThan(statSync(join(path, 'events.jsonl')).size);
+    const detail = await readOncallTraces(bot, [named], protection, session.sessionId);
+    expect(detail).toMatchObject({
+      row: { topic: named.title }, partial: false, path, model: 'model-fixture', workingDir: session.workingDir,
+      repos: [{ remote: 'https://example.org/repo.git', head, branch: 'main', dirty: true }],
+      skills: [{ name: 'deploy', hash }], userSkills: [{ name: 'build', hash }],
+    });
+    expect(JSON.stringify([listing, detail])).not.toMatch(/private (question|command|output|snapshot)|private\/skill|user:token|om_env/);
+    const protectedStore = { sessionHasProtection: () => true };
+    expect(await readOncallTraces(bot, [named], protectedStore, session.sessionId)).toBeUndefined();
+    const restricted = await readOncallTraces(bot, [named], protectedStore);
+    expect(restricted).toMatchObject({ rows: [{ restricted: true }] });
+    expect(JSON.stringify(restricted)).not.toContain(named.title);
+    expect(await readOncallTraces(bot, [{ ...named, chatId: 'other' }], protection, session.sessionId)).toBeUndefined();
+    const leaf = join(path, versionsFile);
+    renameSync(leaf, join(dir, 'outside'));
+    symlinkSync(join(dir, 'outside'), leaf);
+    expect(await readOncallTraces(bot, [named], protection, session.sessionId)).toMatchObject({ partial: true, repos: [] });
+  });
+
+  it('expires only opted-in closed content, preserves the resume checkpoint and refuses a concurrent reopen', async () => {
+    const path = prepare();
+    appendTranscript([user('First turn')]);
+    await record('om_old');
+    const before = readMeta(path);
+    const offset = statSync(join(path, 'events.jsonl')).size;
+    await recordOncallTraceClosed({ bot, session, reason: 'closed', now: later });
+    const event = readFileSync(join(path, 'events.jsonl')).subarray(offset);
+    writeFileSync(join(path, 'meta.json'), JSON.stringify({
+      ...before, pendingAppend: { progress: readMeta(path), offset, bytes: event.length, sha256: createHash('sha256').update(event).digest('hex') },
+    }));
+    const closed = { ...session, status: 'closed' as const, closedAt: later.toISOString() };
+    const events = join(path, 'events.jsonl');
+    const now = later.getTime() + 8 * 86400000;
+    await expireOncallTraces(bot, [closed], () => closed, now);
+    expect(existsSync(events)).toBe(true);
+    bot.defaultOncall!.traceRetentionDays = 7;
+    await expireOncallTraces(bot, [closed], () => session, now);
+    await expireOncallTraces(bot, [closed], () => closed, later.getTime());
+    expect(existsSync(events)).toBe(true);
+    writeFileSync(join(path, 'inputs', 'notes.json'), '{"note":"keep"}');
+    await expireOncallTraces(bot, [closed], () => closed, now);
+    expect(existsSync(events)).toBe(false);
+    expect(existsSync(join(path, 'inputs', 'om_old.json'))).toBe(false);
+    expect(readFileSync(join(path, 'inputs', 'notes.json'), 'utf8')).toContain('keep');
+    expect(await readOncallTraces(bot, [closed], protection)).toMatchObject({ rows: [] });
+    expect(prepare()).toBe(path);
+    writeFileSync(transcript, JSON.stringify(user('Earlier')) + '\n' + readFileSync(transcript, 'utf8'));
+    appendTranscript([user('Second turn', later)]);
+    await record('om_new');
+    expect(readFileSync(events, 'utf8')).not.toContain('First turn');
+    expect(await readOncallTraces(bot, [session], protection)).toMatchObject({ rows: [{ turnCount: 1, restricted: false }] });
+  });
+
   it('creates private files, snapshots scoped skills, and reuses the persisted directory on a later date', async () => {
     const projectSkill = join(session.workingDir!, '.agents', 'skills', 'project');
     const boundSkill = join(dir, 'linked-skills', 'bound');

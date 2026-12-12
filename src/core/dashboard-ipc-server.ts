@@ -240,6 +240,9 @@ import { GROUP_SEND_BODY_MAX_BYTES, parseGroupSendBody, readRequestBoundGroupMes
 import { createGroupWithBots, transferGroupOwner } from '../services/group-creator.js';
 import * as oncallStore from '../services/oncall-store.js';
 import { validateOncallTraceDir } from '../services/oncall-trace.js';
+import { readOncallTraces } from '../services/oncall-trace-view.js';
+import { traceReportRequest } from '../services/oncall-trace-report.js';
+import { ProtectedResultStore } from '../services/protected-result-store.js';
 import * as brandStore from '../services/brand-store.js';
 import * as sandboxStore from '../services/sandbox-store.js';
 import { findForbiddenReadWritePaths, findReadOnlyLauncherMountCovers } from '../services/sandbox-path-guard.js';
@@ -1799,7 +1802,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // 该会话的 rotating per-turn
   // capability 并绑定到 URL 里的 sessionId（同 /api/asks 姿势）——capability 只
   // 证明「我是这个会话当前这一轮的 CLI」，选不了别的会话。
-  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|superagent|task-routing|project-dispatch-policy|continuation|self-continue|dispatch-handoff|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status|auth-check|native-gateway-send)$/.test(pathname)) return true;
+  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|superagent|task-routing|project-dispatch-policy|continuation|self-continue|dispatch-handoff|oncall-trace|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status|auth-check|native-gateway-send)$/.test(pathname)) return true;
   // UserPromptSubmit hook 的 envelope claim：沙箱内 hook 读不到 host secret，
   // 走 body 里的 per-turn capability；handler 内 sessionCliIpcAuth 绑定到 URL 的
   // sessionId + 按 managedTurnOrigin.turnId 权威取（同 /close 姿势）。
@@ -3498,6 +3501,29 @@ ipcRoute('POST', '/api/sessions/:sessionId/reply-card-ready', async (req, res, p
   // The CLI persists this with the barrier; absent (older daemon) means the
   // answer card keeps showing progress.
   return jsonRes(res, 200, { ok: true, nativeThinkingVisible: nativeThinkingVisible === true });
+});
+
+ipcRoute('POST', '/api/sessions/:sessionId/oncall-trace', async (req, res, params) => {
+  res.setHeader('cache-control', 'no-store');
+  const body = await readJsonBody<Record<string, unknown>>(req, 48 * 1024).catch(() => undefined);
+  if (!body) return jsonRes(res, 400, { ok: false, error: 'bad_request' });
+  const ds = findActiveBySessionId(params.sessionId);
+  if (!ds || !sessionCliIpcAuth(req, ds, params.sessionId, body).ok || ds.larkAppId !== cachedLarkAppId)
+    return jsonRes(res, 403, { ok: false, error: 'session_required' });
+  try {
+    const bot = getBot(ds.larkAppId).config;
+    const result = await traceReportRequest({ bot, session: ds.session, protection: new ProtectedResultStore(config.session.dataDir),
+      current: () => {
+        const live = findActiveBySessionId(params.sessionId);
+        const fresh = sessionStore.getSessionFresh(params.sessionId);
+        return live === ds && sessionCliIpcAuth(req, live, params.sessionId, body).ok
+          && fresh?.status === 'active' && !fresh.protectedResults && fresh.oncallTraceDir === ds.session.oncallTraceDir
+          && getBot(ds.larkAppId).config === bot;
+      },
+    }, body);
+    if (result) return jsonRes(res, result.ok ? 200 : 400, result);
+  } catch { /* Invalid archive or revoked access. */ }
+  return jsonRes(res, 403, { ok: false, error: 'trace_unavailable' });
 });
 
 /** Session-bound single-message delivery through the primary durable outbox.
@@ -17293,7 +17319,8 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
     const code = await runtime.requestDashboardPair(proof);
     return jsonRes(res, code ? 202 : 409, { ok: !!code, code, state: 'owner_confirmation_pending' });
   }
-  let authorized = !!proof && runtime.dashboardPaired(proof, owner);
+  const personal = req.headers['x-botmux-oncall-personal-app'] === appId;
+  let authorized = !!proof && (personal || runtime.dashboardPaired(proof, owner));
   if (!authorized && typeof union === 'string' && /^on_[A-Za-z0-9]+$/.test(union)) {
     const verdict = ownerUnionIdVerdict(appId, owner, union);
     if (verdict === 'match') authorized = true;
@@ -17304,6 +17331,23 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
   }
   if (!authorized || getStrictOwnerOpenId(appId) !== owner) return jsonRes(res, 403, { ok: false, error: 'owner_required' });
   if (req.method === 'GET') {
+    if (action === 'traces') {
+      const query = new URL(req.url ?? '/', 'http://localhost').searchParams;
+      const sessionId = query.get('session');
+      if (!sessionId && query.get('prompts') === '1') {
+        return jsonRes(res, 200, { ok: true, ...oncallStore.getOncallTracePrompts(appId) });
+      }
+      try {
+        const bot = getBot(appId).config;
+        const settings = bot.defaultOncall;
+        const result = await readOncallTraces(bot, sessionStore.listSessionsStrict(), new ProtectedResultStore(config.session.dataDir),
+          sessionId ?? undefined);
+        if (getStrictOwnerOpenId(appId) !== owner || getBot(appId).config !== bot || bot.defaultOncall !== settings)
+          return jsonRes(res, 403, { ok: false, error: 'owner_required' });
+        if (!result) return jsonRes(res, 404, { ok: false, error: 'trace_unavailable' });
+        return jsonRes(res, 200, { ok: true, ...result });
+      } catch { return jsonRes(res, 503, { ok: false, error: 'trace_unavailable' }); }
+    }
     const before = new URL(req.url ?? '/', 'http://localhost').searchParams.get('before') ?? undefined;
     return jsonRes(res, 200, { ok: true, ...runtime.status(owner, before) });
   }
@@ -17313,6 +17357,24 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
   if (getStrictOwnerOpenId(appId) !== owner) return jsonRes(res, 403, { ok: false, error: 'owner_required' });
   try {
     if (req.method === 'PUT') {
+      if (action === 'traces') {
+        if ('prompts' in body) {
+          if ('traceDir' in body || 'days' in body) throw new Error('invalid_trace_settings');
+          const snapshot = await oncallStore.setOncallTracePrompts(appId, body.prompts, body.revision,
+            () => getStrictOwnerOpenId(appId) === owner);
+          if (getStrictOwnerOpenId(appId) !== owner) throw new Error('owner_required');
+          return jsonRes(res, 200, { ok: true, ...snapshot });
+        }
+        if (typeof body.traceDir !== 'string' || typeof body.days !== 'number' || (body.days && body.confirmExpiry !== true))
+          throw new Error('invalid_trace_settings');
+        const traceDir = body.traceDir.trim();
+        if (traceDir) {
+          const validated = validateOncallTraceDir(traceDir, { createIfMissing: true });
+          if (!validated.ok) return jsonRes(res, 400, { ok: false, error: validated.error });
+        }
+        const defaultOncall = await oncallStore.setOncallTraceSettings(appId, traceDir, body.days, () => getStrictOwnerOpenId(appId) === owner);
+        return jsonRes(res, 200, { ok: true, defaultOncall });
+      }
       if (!('config' in body)) return jsonRes(res, 400, { ok: false, error: 'missing_config' });
       const readiness = await saveOncallImprovementConfig(appId, owner, body.config);
       if (getStrictOwnerOpenId(appId) !== owner) return jsonRes(res, 403, { ok: false, error: 'owner_required' });
@@ -17406,6 +17468,7 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
     return jsonRes(res, code === 'owner_required' ? 403 : code === 'configuration_changed' ? 409 : 400, { ok: false, error: code });
   }
 }
+for (const method of ['GET', 'PUT']) ipcRoute(method, '/api/oncall-self-improvement/traces', (req, res) => oncallImprovementRequest(req, res, 'traces'));
 for (const method of ['GET', 'PUT']) ipcRoute(method, '/api/oncall-self-improvement', (req, res) => oncallImprovementRequest(req, res));
 for (const action of ['check', 'authorize', 'oauth-callback', 'run', 'approve', 'reject', 'rollback', 'pair', 'repair-permissions', 'playbook-skill', 'retry-result-delivery']) {
   ipcRoute('POST', `/api/oncall-self-improvement/${action}`, (req, res) => oncallImprovementRequest(req, res, action));

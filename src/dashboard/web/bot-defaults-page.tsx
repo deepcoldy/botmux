@@ -1,3 +1,6 @@
+import { useOncallWrite } from './oncall-request.js';
+import { TraceViewer, TraceSettings } from './oncall-traces.js';
+import { OncallWorkbench, OncallSheet, type OncallReviewPanel } from './oncall-workbench.js';
 import { isCurrentBotCliFailure } from '../../services/oncall-improvement/cli-diagnostics.js';
 import type { OncallSelfImprovementConfig } from '../../services/oncall-improvement/policy.js';
 import { DEFAULT_ONCALL_REVIEW_PROMPT, MAX_ONCALL_REVIEW_PROMPT_CHARS } from '../../services/oncall-improvement/review-prompt.js';
@@ -932,7 +935,7 @@ export function readBotDefaultsDeepLink(): BotDefaultsDeepLink | null {
   const urlProvider = hashQueryParam('provider');
   const oncallWorkspaceInUrl = !urlProvider || urlProvider === 'lark' || urlProvider === 'feishu';
   const moved = oncallWorkspaceInUrl && sectionId === 'working-dir' && field
-    ? ONCALL_AUTOMATION_SECTION_IDS
+    ? [...ONCALL_AUTOMATION_SECTION_IDS, 'oncall-traces']
       .map(id => findBotDefaultsSection(id))
       .find(section => section?.fieldKeys?.includes(field) || section?.aliasKeys?.includes(field))
     : undefined;
@@ -969,7 +972,7 @@ export function normalizeDeepLinkForBot(
   const row = bot as { apiOnly?: boolean; brand?: string | null } | undefined;
   const oncallWorkspace = provider === 'lark' && Boolean(row) && !row?.apiOnly && row?.brand !== 'lark';
   if (oncallWorkspace || !link.section) return link;
-  if ((ONCALL_AUTOMATION_SECTION_IDS as readonly string[]).includes(link.section.id)) {
+  if (link.section.id === 'oncall-traces' || (ONCALL_AUTOMATION_SECTION_IDS as readonly string[]).includes(link.section.id)) {
     const workingDir = findBotDefaultsSection(ONCALL_AUTOMATION_FALLBACK_SECTION_ID);
     if (workingDir) return { tab: 'common', section: workingDir, field: link.field };
   }
@@ -1057,7 +1060,8 @@ function focusBotDefaultsTarget(link: BotDefaultsDeepLink, tr: ReturnType<typeof
     // 资料头（含分类栏）在宽屏下是吸顶的：区块从顶部露出时要让开它，否则标题和闪烁框被挡住。
     const chrome = document.querySelector<HTMLElement>('.bot-defaults-page .bd-profile-chrome');
     const sticky = block === 'start' && chrome && getComputedStyle(chrome).position === 'sticky';
-    target.style.scrollMarginTop = sticky ? `${chrome.offsetHeight + 12}px` : '';
+    target.style.scrollMarginTop = target.closest?.('.oc-board') ? 'calc(var(--oc-inset, 110px) + 16px)'
+      : sticky ? `${chrome.offsetHeight + 12}px` : '';
     const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     // A tab-only link leaves the panel at its entry position, even when its button is sticky.
     if (link.section) target.scrollIntoView({ behavior: reduced ? 'instant' : 'smooth', block });
@@ -1634,6 +1638,8 @@ export function BotDefaultsPage() {
           ? visibilitySaves.get(selectedBot.larkAppId)
           : retainedVisibilitySaves.get(selectedBot.larkAppId) ?? visibilitySaves.get(selectedBot.larkAppId)}
         refreshBot={() => { void refresh(); }}
+        oncallTarget={summaryTarget ?? deepLinkRef.current}
+        selectOncallBot={id => { setSummaryTarget(null); clearFilter(); setQuery(''); setSelectedAppId(id); }}
         brandEnabled={brandEnabled}
         activeTab={activeTab}
         onTabChange={tab => { setSummaryTarget(null); setActiveTab(tab); }}
@@ -1958,6 +1964,8 @@ function BotDefaultsSummary(props: { bot: BotDefaultsRow; cli: string; supportsO
 }
 
 export function BotDefaultsCard(props: {
+  oncallTarget?: BotDefaultsDeepLink | null;
+  selectOncallBot?(appId: string): void;
   bot: BotDefaultsRow;
   bots: BotDefaultsRow[];
   cliState: CliOptionsState;
@@ -1999,7 +2007,7 @@ export function BotDefaultsCard(props: {
     const pane = oncallPanel.current?.closest<HTMLElement>('.bd-detail');
     if (!pane) return;
     if (getComputedStyle(pane).overflowY === 'auto') pane.scrollTo({ top: 0, behavior: 'instant' });
-    else pane.querySelector('.bd-profile-chrome')?.scrollIntoView({ block: 'start', behavior: 'instant' });
+    else pane.closest('main')?.scrollTo({ top: 0, behavior: 'instant' });
   }, [activeTab, bot.larkAppId]);
   const name = bot.botName ?? bot.larkAppId;
   const cli = displayCliId(bot, cliIdOf(bot.larkAppId));
@@ -2036,6 +2044,17 @@ export function BotDefaultsCard(props: {
 
   const def = bot.defaultOncall ?? { enabled: false, workingDir: '', since: 0 };
 
+  const filterBar = <div className="bd-filter-bar" role="search" aria-label={tr('botDefaults.filterPlaceholder')}>
+    <label className="bd-filter-search">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="6.8" cy="6.8" r="4.2" /><path d="m10 10 3.2 3.2" /></svg>
+      <input type="search" id="bot-defaults-filter" data-input="botDefaultsFilter" aria-label={tr('botDefaults.filterPlaceholder')}
+        placeholder={tr('botDefaults.filterPlaceholder')} value={props.filterQuery}
+        onChange={event => props.onFilterQuery(event.currentTarget.value)} />
+    </label>
+    <button type="button" data-action="bot-defaults-modified-only" aria-pressed={props.modifiedOnly}
+      onClick={() => props.onModifiedOnly(!props.modifiedOnly)}>{tr('botDefaults.filterModifiedOnly')}</button>
+  </div>;
+
   return (
     <BotProfileLayout id={bot.larkAppId} avatar={caps.avatar?<BotAvatarControl bot={bot} name={name} patchBot={patchBot}/>:<Html html={botAvatarHtml({name})}/>} identity={<BotProfileIdentity
               bot={bot}
@@ -2056,16 +2075,7 @@ export function BotDefaultsCard(props: {
             />} description={caps.description?<BotDescriptionControl bot={bot}/>:undefined} tabs={<>
               <BotDefaultsSummary bot={bot} cli={cli} supportsOncall={supportsOncall} oncallStatus={oncallStatus} onLocate={props.onLocate} />
               <BotDefaultsTabs active={activeTab??'common'} tabs={tabs} oncallStatus={oncallStatus} onChange={props.onTabChange}/>
-              <div className="bd-filter-bar" role="search" aria-label={tr('botDefaults.filterPlaceholder')}>
-                <label className="bd-filter-search">
-                  <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="6.8" cy="6.8" r="4.2" /><path d="m10 10 3.2 3.2" /></svg>
-                  <input type="search" id="bot-defaults-filter" data-input="botDefaultsFilter" aria-label={tr('botDefaults.filterPlaceholder')}
-                    placeholder={tr('botDefaults.filterPlaceholder')} value={props.filterQuery}
-                    onChange={event => props.onFilterQuery(event.currentTarget.value)} />
-                </label>
-                <button type="button" data-action="bot-defaults-modified-only" aria-pressed={props.modifiedOnly}
-                  onClick={() => props.onModifiedOnly(!props.modifiedOnly)}>{tr('botDefaults.filterModifiedOnly')}</button>
-              </div>
+              {activeTab !== 'oncall' && filterBar}
             </>}>
       {bot.startupBlocked?.reason === 'quota_fallback_cycle' ? (
         <div className="bd-startup-blocked" role="alert" data-startup-blocked>
@@ -2102,24 +2112,43 @@ export function BotDefaultsCard(props: {
         </LazyTabPanel>
         </>:null}
         {supportsOncall && <div ref={oncallPanel} id="bd-panel-oncall" role="tabpanel" aria-labelledby="bd-tab-oncall" className="bd-tab-panel" hidden={activeTab !== 'oncall'}>
-          <OncallWorkspaceOverview bot={bot} onAdjustDirectory={() => props.onLocate('working-dir')}
-            onOpenImprovement={() => props.onLocate('oncall-self-improve')} />
-          <BdTabGrid layout="oncall" className="bd-oncall-workspace-grid" filter={filterForTab('oncall')}>
-            <section className="bd-tile oncall-v2-automation" id={botDefaultsSectionDomId('oncall-owner-group-follow')}>
-              <OwnerGroupFollowControls bot={bot} patchBot={patchBot} flat />
-            </section>
-            <section className="bd-tile oncall-v2-automation" id={botDefaultsSectionDomId('oncall-auto-start')}>
-              <AutoStartControls bot={bot} putCardPref={putCardPref} flat />
-            </section>
-            <section className="bd-tile bd-tile-wide oncall-v2-feedback" id={botDefaultsSectionDomId('oncall-feedback')}>
-              <FeedbackSection {...feedbackProps} active={activeTab === 'oncall'} variant="oncall"
-                onOpenAdvanced={() => props.onLocate('feedback')} />
-            </section>
-            <section className="bd-tile bd-tile-wide oncall-v2-panel" id={botDefaultsSectionDomId('oncall-self-improve')}>
-              <OncallImprovementSection key={bot.larkAppId} bot={bot} patchBot={patchBot} active={activeTab === 'oncall'}
-                onSummary={setOncallStatus} />
-            </section>
-          </BdTabGrid>
+          <OncallImprovementSection key={bot.larkAppId} bot={bot} patchBot={patchBot} active={activeTab === 'oncall'}
+            onSummary={setOncallStatus} onEditAnalyzer={() => props.onLocate('oncall-self-improve', 'botDefaults.oncallImproveAnalyzer')}
+            renderWorkspace={review => <OncallWorkbench bot={bot} review={review}
+              filterBar={filterBar} bots={props.bots} selectBot={props.selectOncallBot} back={() => { props.onClearFilter(); props.onTabChange('common'); }}
+              target={props.oncallTarget} active={activeTab === 'oncall'} refreshBot={props.refreshBot}
+              filtering={!!props.filterQuery.trim() || props.modifiedOnly} onClear={props.onClearFilter}
+              onAdjustDirectory={() => props.onLocate('working-dir')}>
+              {page => <BdTabGrid layout="oncall" className="bd-oncall-workspace-grid" filter={filterForTab('oncall')}>
+                <section className="bd-tile oncall-v2-automation" hidden={page !== 'automation'} id={botDefaultsSectionDomId('oncall-owner-group-follow')}>
+                  <OwnerGroupFollowControls bot={bot} patchBot={patchBot} flat />
+                </section>
+                <section className="bd-tile oncall-v2-automation" hidden={page !== 'automation'} id={botDefaultsSectionDomId('oncall-auto-start')}>
+                  <AutoStartControls bot={bot} putCardPref={putCardPref} flat />
+                </section>
+                <section className="bd-tile bd-tile-wide oncall-v2-feedback" hidden={page !== 'feedback'} id={botDefaultsSectionDomId('oncall-feedback')}>
+                  <FeedbackSection {...feedbackProps} active={activeTab === 'oncall' && (page === 'feedback' || page === 'search')} variant="oncall"
+                    onOpenAdvanced={() => props.onLocate('feedback')} />
+                </section>
+                <section className="bd-tile bd-tile-wide oncall-v2-panel" hidden={page !== 'review' || !bot.defaultOncall?.enabled} id={botDefaultsSectionDomId('oncall-self-improve')}>
+                  {bot.defaultOncall?.enabled && <>
+                    <div data-oc-section="history" hidden={page === 'search'}>{review.history}</div>
+                    {review.editor}
+                  </>}
+                </section>
+                <section className="bd-tile bd-tile-wide oncall-v2-panel" hidden={page !== 'traces'} id={botDefaultsSectionDomId('oncall-traces')}>
+                  <TraceViewer bot={bot} browser={review.browser} active={activeTab === 'oncall' && page === 'traces'}
+                    expand={page === 'search' || props.oncallTarget?.field === 'botDefaults.oncallTraceDirField'}
+                    setup={() => props.onLocate('working-dir')}>
+                    {usage => <AgentManagedLock lock={props.linkedAgent} section="workspace">
+                      <TraceSettings bot={bot} browser={review.browser} usage={usage}
+                        key={JSON.stringify([bot.larkAppId, bot.defaultOncall?.traceDir, bot.defaultOncall?.traceRetentionDays])}
+                        saved={defaultOncall => patchBot(bot.larkAppId, { defaultOncall })} />
+                    </AgentManagedLock>}
+                  </TraceViewer>
+                </section>
+              </BdTabGrid>}
+            </OncallWorkbench>} />
         </div>}
         {caps.sessions?<>
         <LazyTabPanel id="sessions" active={activeTab === 'sessions'}>
@@ -6582,7 +6611,7 @@ function skillInjectionResolved(bot: BotDefaultsRow): string {
   return override || def;
 }
 
-interface ImprovementView {
+export interface ImprovementView {
   config: OncallSelfImprovementConfig | null;
   available: boolean;
   botCliEligible?: boolean;
@@ -6675,6 +6704,9 @@ function runningLabel(tr: (key: string, vars?: Record<string, string | number>) 
 }
 
 const improvementRunErrorLabels = {
+  group_history_unavailable: 'botDefaults.oncallImproveNoHistory',
+  no_oncall_groups: 'botDefaults.oncallImproveNoOncallGroups',
+  no_expansion_groups: 'botDefaults.oncallImproveNoExpansionGroups',
   isolated_cli_unsupported: 'botDefaults.oncallImproveRunError.isolated_cli_unsupported',
   isolated_cli_no_tool_mode_unverified: 'botDefaults.oncallImproveRunError.isolated_cli_no_tool_mode_unverified',
   isolated_cli_unavailable: 'botDefaults.oncallImproveRunError.isolated_cli_unavailable',
@@ -6784,43 +6816,20 @@ function invalidDraftForPermission(draft: OncallSelfImprovementConfig, bot: BotD
     || draft.playbookSkillName !== undefined && !/^[a-z0-9][a-z0-9-]{0,47}$/.test(draft.playbookSkillName);
 }
 
-export function OncallWorkspaceOverview({ bot, onAdjustDirectory, onOpenImprovement }: {
-  bot: BotDefaultsRow; onAdjustDirectory(): void; onOpenImprovement(): void;
-}) {
-  const tr = useT();
-  const working = bot.defaultOncall?.enabled === true;
-  return <div className="oncall-v2 oncall-v2-overview">
-    <section className="oncall-v2-mode">
-      <div className="oncall-v2-inline">
-        <span className={`oncall-improve-pill ${working ? 'is-ready' : 'is-muted'}`}><i className={`oncall-v2-dot ${working ? 'is-ready' : ''}`} />
-          {tr(working ? 'botDefaults.oncallV2ModeOn' : 'botDefaults.oncallV2ModeOff')}</span>
-        {working ? <>
-          <span className="oncall-v2-divider oncall-v2-directory"><span>{tr('botDefaults.oncallV2Directory')}</span> <code title={bot.defaultOncall?.workingDir}>{bot.defaultOncall?.workingDir}</code></span>
-          {bot.defaultOncall?.traceDir && <span className="oncall-v2-divider oncall-v2-directory">
-            <span>{tr('botDefaults.oncallTraceDirectory')}</span> <code title={bot.defaultOncall.traceDir}>{bot.defaultOncall.traceDir}</code>
-          </span>}
-          <span className="oncall-v2-divider">{tr('botDefaults.oncallV2Groups')} <strong>{tr('botDefaults.oncallV2GroupCount', { count: bot.oncallChatCount ?? 0 })}</strong></span>
-        </> : <span>{tr('botDefaults.oncallV2ModeHelp')}</span>}
-      </div>
-      <div className="oncall-v2-actions">
-        <button type="button" className="btn-sm" onClick={onAdjustDirectory}>{tr(working ? 'botDefaults.oncallV2Adjust' : 'botDefaults.oncallV2ChooseDirectory')}</button>
-        {working && <button type="button" className="oncall-v2-text-button" data-action="open-oncall-improvement"
-          aria-controls={botDefaultsSectionDomId('oncall-self-improve')} onClick={onOpenImprovement}>{tr('botDefaults.oncallV2Jump')}</button>}
-      </div>
-    </section>
-  </div>;
-}
-
-export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
+export function OncallImprovementSection({ bot, patchBot, active, onSummary, renderWorkspace, onEditAnalyzer }: {
   bot: BotDefaultsRow; patchBot: PatchBot; active: boolean;
   onSummary?(value: OncallSummaryState | undefined): void;
+  renderWorkspace?(review: OncallReviewPanel): ReactNode;
+  onEditAnalyzer?(): void;
 }) {
   const tr = useT();
   const analyzerReasonId = useId();
   const sendJson = useContext(BotProfileRequestContext);
   const url = `/api/bots/${encodeURIComponent(bot.larkAppId)}/oncall-self-improvement`;
   const [browser] = useState(oncallBrowserId);
+  const write = useOncallWrite(browser);
   const [view, setView] = useState<ImprovementView | null>(null);
+  const [loading, setLoading] = useState(true);
   const [ownerRequired, setOwnerRequired] = useState(false);
   const [draft, setDraft] = useState<OncallSelfImprovementConfig>(() => bot.oncallSelfImprovement ?? {
     enabled: false, time: '18:00', timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
@@ -6839,6 +6848,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const [authLink, setAuthLink] = useState<{ href: string; scopeKey: string; loopback: boolean } | null>(null);
   const [callbackUrl, setCallbackUrl] = useState('');
   const [skillQuery, setSkillQuery] = useState('');
+  const [pickSkills, setPickSkills] = useState(false);
   const [copied, setCopied] = useState(false);
   const followUp = useRef(false);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -6846,6 +6856,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const scopeKey = JSON.stringify([draft.expansion ?? null, followEnabled]);
   const [selected, setSelected] = useState<Record<string, string[]>>({});
   const [manualKey, setManualKey] = useState<string>();
+  const [runAction, setRunAction] = useState(false);
   const [pendingRun, setPendingRun] = useState<{ id?: string; baseline: ImprovementView['run'] | undefined } | null>(null);
   const viewRunRef = useRef<ImprovementView['run'] | undefined>(undefined);
   viewRunRef.current = view?.run;
@@ -6866,8 +6877,12 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
           setView(result.body);
           setOwnerRequired(false);
           if (before && result.body.cursorExpired) setPages([]);
-        } else setOwnerRequired(result.status === 403);
+        } else {
+          if (result.status === 403 || result.status === 401) setView(null);
+          setOwnerRequired(result.status === 403 && (result.body as { error?: string })?.error === 'owner_required');
+        }
       } catch { /* A stopped daemon can still display the saved configuration. */ }
+      finally { if (current) setLoading(false); }
     };
     void refresh();
     const timer = active ? setInterval(() => void refresh(), runPollingMs) : undefined;
@@ -6889,10 +6904,17 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
     }
   }, [pendingRun, tr, view?.run]);
 
+  useEffect(() => {
+    if (!runAction || !notice || pendingRun) return;
+    const timer = setTimeout(() => setRunAction(false), 8000);
+    return () => clearTimeout(timer);
+  }, [runAction, notice, pendingRun]);
+
   const checkGeneration = useRef(0);
   const action = useCallback(async (command: string, body: unknown = {}, background = false) => {
     const generation = ++checkGeneration.current;
     if (!background) {
+      setRunAction(command === 'run');
       setBusy(true);
       setNotice('');
       setRepairUrl(undefined);
@@ -6903,8 +6925,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
     }
     try {
       const saved = command === 'save';
-      const headers = { 'x-botmux-oncall-browser': browser, ...controlCsrfHeaders() };
-      let result = await sendJson(saved ? 'PUT' : 'POST', saved ? url : `${url}/${command}`, body, headers);
+      let result = await write(saved ? 'PUT' : 'POST', saved ? url : `${url}/${command}`, body);
       if (background && generation !== checkGeneration.current) return;
       // Only an explicit repair click may publish. Continue directly to consent once published.
       if (command === 'repair-permissions' && result.ok && result.body?.ok && result.body?.canAuthorize) {
@@ -6912,7 +6933,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         command = grant.state === 'authorized' && !grant.missingFollowScopes?.length ? 'check' : 'authorize';
         setAuthLink(null);
         setCallbackUrl('');
-        result = await sendJson('POST', `${url}/${command}`, body, headers);
+        result = await write('POST', `${url}/${command}`, body);
       }
       const responseReadiness = result.body?.readiness;
       const updateAuthorization = () => {
@@ -6940,7 +6961,11 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
       }
       if (!result.ok) {
         if (command === 'oauth-callback') updateAuthorization();
-        if (result.status === 403) setOwnerRequired(true);
+        if (result.status === 403 && result.body?.error === 'owner_required') { setOwnerRequired(true); setView(null); }
+        if (result.status === 403 && result.body?.error === 'control_csrf_invalid') {
+          setNotice(tr('workspaceAgents.error.control_csrf_invalid'));
+          return;
+        }
         const rawMessage = typeof result.body?.message === 'string' ? result.body.message.replace(/^[❌✅]\s*/u, '').trim() : '';
         if (command === 'oauth-callback' && rawMessage) {
           setNotice(rawMessage);
@@ -7006,7 +7031,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
     } catch {
       if (!background) setNotice(tr('botDefaults.oncallImproveUnavailable'));
     } finally { if (!background) setBusy(false); }
-  }, [bot.larkAppId, browser, patchBot, scopeKey, sendJson, tr, url]);
+  }, [bot.larkAppId, patchBot, scopeKey, tr, url, write]);
 
   const authDisabled = busy || ownerRequired || !working;
   const authDisabledReason = busy ? tr('botDefaults.oncallImproveBusy') : ownerRequired ? tr('botDefaults.oncallImproveOwner')
@@ -7045,7 +7070,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const ready = working && !ownerRequired && state === 'ready' && (!needsRepair || followOnlyRepair);
   const collection = !ownerRequired && (state === 'no_oncall_groups' || state === 'no_expansion_groups' || state === 'group_history_unavailable')
     ? state : undefined;
-  const grantComplete = !!collection && !needsRepair && !followPending;
+  const grantComplete = (!!collection || ready) && !needsRepair && !followPending;
   const waiting = grantComplete && noGroupCandidates;
   const pendingCount = view?.pendingCount ?? view?.proposals.filter(p => p.state === 'pending').length ?? 0;
   const tone = ready && !needsRepair && !followPending ? 'ready' : 'warn';
@@ -7174,6 +7199,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
       ? current
       : { ...current, analyzer: { kind: 'openai-compatible', endpoint: '', model: '' } }));
     setAdvancedOpen(true);
+    onEditAnalyzer?.();
   };
   const latestRun = working ? view?.run ?? null : null;
   const runHasProposal = view?.runHasProposal ?? (!before && view
@@ -7218,115 +7244,45 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const previewTemplate = async () => {
     if (template !== undefined) { setTemplate(undefined); return; }
     try {
-      const result = await sendJson('POST', `${url}/playbook-skill`, { name: playbookName, previewOnly: true },
-        { 'x-botmux-oncall-browser': browser, ...controlCsrfHeaders() });
+      const result = await write('POST', `${url}/playbook-skill`, { name: playbookName, previewOnly: true });
       setTemplate(result.ok && typeof result.body?.template === 'string' ? result.body.template : null);
     } catch { setTemplate(null); }
   };
   const pairedAction = <button type="button" className="btn-sm" disabled={busy} onClick={() => void action('pair')}>
     {tr('botDefaults.oncallImprovePair')}</button>;
-  return <div className="oncall-v2 oncall-improve">
-    {showAuthorization && <section aria-label={tr('botDefaults.oncallImproveAccessTitle')}
-      className={`oncall-v2-auth ${needsRepair ? 'is-warn' : grantComplete ? '' : 'is-accent'}`}>
-      <div className="oncall-v2-bar">
-        <div>{grantComplete ? <h4 className="oncall-v2-inline">{tr('botDefaults.oncallImproveAccessTitle')}
-          <span className="oncall-improve-pill is-ready">{tr(allGranted ? 'botDefaults.oncallImproveAllGranted' : 'botDefaults.oncallImproveOwnerGranted')}</span>
-        </h4> : <h4>{ownerRequired ? tr('botDefaults.oncallImproveOwner') : heading}</h4>}
-          {missing.length > 0 && <p>{tV2('MissingList', { bot: bot.botName ?? bot.larkAppId,
-            scopes: missing.map(item => ui.locale === 'en' ? item.name.en : item.name.zh).join(ui.locale === 'en' ? ', ' : '、') })}
-            {redirect?.status === 'configured' && diagnostics?.publication.status === 'published' && ` ${tV2('OtherReady')}`}</p>}
-          {!grantComplete && !missing.length && !ownerRequired && <p>{authDisabledReason || tr(authHelp)}</p>}
-        </div>
-        {!grantComplete && <div className="oncall-v2-actions oncall-v2-auth-actions">
-          {ownerRequired ? pairedAction : needsRepair ? <>
-            <button type="button" className="btn-sm oncall-v2-amber" disabled={authDisabled || invalidName || needsRules}
-              onClick={() => void action('repair-permissions', { config: draft })}>{tV2(busy ? 'RepairBusy' : 'Repair')}</button>
-            {checkButton}
-          </> : <>
-            {state !== 'expansion_include_required' && <button type="button" className="btn-sm btn-primary"
-              disabled={authDisabled || invalidName || needsRules} onClick={authorize}>
-              {consentLabel}
-            </button>}
-            {!followPending && checkButton}
-          </>}
-          {!ownerRequired && manualLink && (needsRepair || state === 'app_permissions_required')
-            && <a className="oncall-v2-button" href={manualLink} target="_blank" rel="noopener noreferrer">{tV2('Manual')}</a>}
-        </div>}
-      </div>
-      <ul role="list" aria-label={tr('botDefaults.oncallImproveChecklist')} className="oncall-v2-checklist">
-        {checklist.map(([step, value]) => <li key={step} className={`is-${ownerRequired ? 'unknown' : value.toLowerCase()}`}>
-          <span>{tr(`botDefaults.oncallImproveChecklist${step}`)}</span>
-          <strong>{tr(`botDefaults.oncallImproveChecklist${ownerRequired ? 'Unknown' : value}`)}</strong>
-        </li>)}
-      </ul>
-      {(diagnostics || grantComplete || followPending) && <details className="oncall-v2-diagnostics">
-        <summary>{tV2('Diagnostics')}</summary>
-        <ul className="oncall-improve-scopes">{diagnostics?.appPermissions.scopes.map(item => <li key={item.scope} className={`is-${item.status}`}>
-          <div><span>{ui.locale === 'en' ? item.name.en : item.name.zh}</span><code>{item.scope}</code>
-            <small>{tV2(`ScopeStatus.${item.status}`)}</small></div>
-          {item.url && item.status !== 'granted' && <a href={item.url} target="_blank" rel="noopener noreferrer">{tr('botDefaults.oncallImproveScopeReview')}</a>}
-        </li>)}</ul>
-        {redirect?.url && <p className="oncall-v2-inline">{tr('botDefaults.oncallImproveRedirectLabel')} <code>{redirect.url}</code>
-          <button type="button" className="btn-sm" onClick={async () => {
-            try {
-              await navigator.clipboard.writeText(redirect.url!);
-              setCopied(true); clearTimeout(copyTimer.current); copyTimer.current = setTimeout(() => setCopied(false), 2000);
-            } catch { setNotice(tr('botDefaults.oncallImproveCopyFailed')); }
-          }}>{tr(copied ? 'botDefaults.oncallImproveCopied' : 'botDefaults.oncallImproveCopy')}</button>
-          {redirect.settingsUrl && <a href={redirect.settingsUrl} target="_blank" rel="noopener noreferrer">{tr('botDefaults.oncallImproveSecurity')}</a>}
-          <small>{tV2(`RedirectStatus.${redirect.status}`)}</small><small>{tV2(`PublishStatus.${diagnostics?.publication.status}`)}</small>
-        </p>}
-        {followPending && !needsRepair && !ownerRequired && checkButton}
-        {grantComplete && <div className="oncall-v2-actions">
-          <button type="button" className="btn-sm" disabled={authDisabled || invalidName || needsRules}
-            onClick={authorize}>{tr('botDefaults.oncallImproveReauthorize')}</button>
-          {checkButton}
-        </div>}
-        {readiness?.larkCode && <p>{tr('botDefaults.oncallImproveLarkCode', { code: readiness.larkCode })}</p>}
-      </details>}
-      {!needsRepair && authLink?.scopeKey === scopeKey && <div className="oncall-v2-callback">
-        <div className="oncall-v2-inline">
-          <a className="oncall-v2-button" href={authLink.href} target="_blank" rel="noopener noreferrer"
-            onClick={() => { followUp.current = true; }}>{tr('botDefaults.oncallImproveOpenAuth')}</a>
-        </div>
-        {authLink.loopback && <>
-          <p className="oncall-v2-callback-hint">{tV2('CallbackHint')}</p>
-          <div className="oncall-v2-callback-form">
-            <input type="url" value={callbackUrl} disabled={authDisabled}
-              aria-label={tV2('CallbackLabel')}
-              placeholder="http://127.0.0.1:9768/callback?code=…&state=…"
-              onChange={event => setCallbackUrl(event.currentTarget.value)}
-              onKeyDown={event => { if (event.key === 'Enter' && callbackUrl.trim() && !authDisabled) { event.preventDefault(); submitCallback(); } }} />
-            <button type="button" className="btn-sm btn-primary" disabled={authDisabled || !callbackUrl.trim()}
-              onClick={submitCallback}>{tV2('CallbackSubmit')}</button>
-          </div>
-        </>}
-      </div>}
-      {notice && <small role="status">{notice}{repairUrl && !needsRepair && <>{' '}<a href={repairUrl} target="_blank" rel="noopener noreferrer">{tV2('Manual')}</a></>}</small>}
-    </section>}
-    {working && collection && <section aria-label={tr('botDefaults.oncallImproveCollection')}
-      className="oncall-v2-collection oncall-v2-bar">
-      <div>
-        <h4 className="oncall-v2-inline">{tr('botDefaults.oncallImproveCollection')}
-          <span>{tr(improvementReadinessLabels[collection])}</span>
-        </h4>
-        <p>{tr(collectionHelp)}</p>
-      </div>
-      {offerAllGroups && <button type="button" className="btn-sm" disabled={authDisabled}
-        onClick={useAllGroups}>{tr('botDefaults.oncallImproveUseAllGroups')}</button>}
-      {collection === 'group_history_unavailable' && <button type="button" className="btn-sm"
-        disabled={authDisabled || invalidName || needsRules} onClick={() => void action('check', { config: draft })}>
-        {tr('botDefaults.oncallImproveRetryHistory')}
-      </button>}
-    </section>}
-    {working && <section className="oncall-v2-card" aria-labelledby="oncall-improve-title">
+  const skillPicker = <div className="oncall-v2-existing-skills">
+    <div className="oncall-v2-existing-head">
+      <h5>{tV2('LinkSkills')}</h5>
+      {selectedExistingCount > 0 && <small className="oncall-v2-existing-count">{tV2('SelectedSkills', { count: selectedExistingCount, max: maxExistingSkills })}</small>}
+    </div>
+    {skillChoices.length > 6 && <input type="search" className="oncall-v2-skill-search"
+      value={skillQuery} disabled={disabled} aria-label={tV2('FilterSkills')}
+      placeholder={tV2('FilterSkills')} onChange={event => setSkillQuery(event.currentTarget.value)} />}
+    {visibleSkills.length ? <div className="oncall-v2-existing-list">{visibleSkills.map(item => {
+      const checkedSkill = draft.skillPaths.includes(item.path);
+      const limitReached = !checkedSkill && selectedExistingCount >= maxExistingSkills;
+      const sourceText = item.scope === 'project'
+        ? tV2('SkillSourceProject', { label: item.sourceLabel ?? '.agents/skills' })
+        : item.sourceLabel;
+      return <label className="oncall-improve-check" key={item.path} title={item.path}>
+        <input type="checkbox" checked={checkedSkill} disabled={disabled || limitReached}
+          onChange={event => setDraft({ ...draft, skillPaths: event.currentTarget.checked
+            ? [...new Set([...draft.skillPaths, item.path])]
+            : draft.skillPaths.filter(path => path !== item.path) })} />
+        <span className="oncall-v2-skill-label">{item.name}</span>
+        {sourceText && <small className="oncall-v2-skill-source">{sourceText}</small>}
+      </label>;
+    })}</div> : <p>{skillChoices.length ? tV2('NoMatchingSkills') : tV2('NoSkills')}</p>}
+  </div>;
+  const editor = <div className="oncall-v2 oncall-improve">
+    {working && <section data-oc-section="schedule" className="oncall-v2-card oc-schedule" aria-labelledby="oncall-improve-title">
       <header className="oncall-v2-bar"><div><h3 id="oncall-improve-title" className="bd-section-title">{tr('botDefaults.oncallV2Daily')}
-        {ready && !showAuthorization && <span className="oncall-improve-pill is-ready"><i className="oncall-v2-dot is-ready" />{tV2('Authorized')}</span>}</h3>
+        {!renderWorkspace && ready && !showAuthorization && <span className="oncall-improve-pill is-ready"><i className="oncall-v2-dot is-ready" />{tV2('Authorized')}</span>}</h3>
         <p>{tV2('DailyHelp')}</p></div>
         <ToggleRow checked={draft.enabled} disabled={disabled || !working} title={tr('botDefaults.oncallImproveEnabled')}
           onChange={enabled => setDraft(value => ({ ...value, enabled }))} />
       </header>
-      <section className="oncall-v2-step">{stepHeading(1, tV2('Time'), tV2('TimeHint', { zone: draft.timezone }))}
+      <section className="oncall-v2-step oc-timing">{stepHeading(1, tV2('Time'), tV2('TimeHint', { zone: draft.timezone }))}
         <div className="oncall-v2-inline" role="group" aria-label={tV2('Frequency')}>
           {(['daily', 'workdays', 'custom'] as const).map(mode => <button type="button" key={mode}
             className={`btn-sm ${frequency === mode ? 'btn-primary' : ''}`} aria-pressed={frequency === mode} disabled={disabled}
@@ -7356,7 +7312,22 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
             onChange={event => setDraft({ ...draft, time: event.currentTarget.value })} />}
         </div>
       </section>
-      <section className="oncall-v2-step">{stepHeading(2, tV2('Scope'), tV2('ScopeHint'))}
+      <section data-oc-section="scope" className="oncall-v2-step oc-scope">{stepHeading(2, tV2('Scope'), tV2('ScopeHint'))}
+        {working && collection && <section aria-label={tr('botDefaults.oncallImproveCollection')}
+          className="oncall-v2-collection oncall-v2-bar">
+          <div>
+            <h4 className="oncall-v2-inline">{tr('botDefaults.oncallImproveCollection')}
+              <span>{tr(improvementReadinessLabels[collection])}</span>
+            </h4>
+            <p>{tr(collectionHelp)}</p>
+          </div>
+          {offerAllGroups && <button type="button" className="btn-sm" disabled={authDisabled}
+            onClick={useAllGroups}>{tr('botDefaults.oncallImproveUseAllGroups')}</button>}
+          {collection === 'group_history_unavailable' && <button type="button" className="btn-sm"
+            disabled={authDisabled || invalidName || needsRules} onClick={() => void action('check', { config: draft })}>
+            {tr('botDefaults.oncallImproveRetryHistory')}
+          </button>}
+        </section>}
         <div role="radiogroup" aria-label={tV2('Scope')} className="oncall-v2-scope-grid">
           {scopeOptions.map(option => <label className={`oncall-v2-choice ${option.id === scope ? 'is-current' : ''}`} key={option.id}>
             <span className="oncall-v2-choice-head"><input type="radio" name={`oncall-v2-scope-${bot.larkAppId}`} checked={option.id === scope}
@@ -7386,7 +7357,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
           {useFollow && <small className="oncall-v2-rule-tools">{tV2('FollowRulesHint')}</small>}
         </div>}
       </section>
-      <section className="oncall-v2-step">{stepHeading(3, tV2('Targets'), tV2('TargetsHint'))}
+      <section data-oc-section="targets" className="oncall-v2-step oc-targets">{stepHeading(3, tV2('Targets'), tV2('TargetsHint'))}
         <div className="oncall-v2-target-grid">
           <div className={`oncall-v2-choice ${playbookEnabled || selectedExistingCount > 0 ? 'is-current' : ''}`}>
             <div className="oncall-v2-choice-head"><label><input type="checkbox" checked={playbookEnabled} disabled={disabled}
@@ -7402,30 +7373,15 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
             </>}
             <div className="oncall-v2-links">
               {playbookEnabled && <button type="button" className="oncall-v2-text-button" disabled={disabled || invalidName} onClick={() => void previewTemplate()}>{tV2('PreviewTemplate')}</button>}
-              <div className="oncall-v2-existing-skills">
-                <div className="oncall-v2-existing-head">
-                  <h5>{tV2('LinkSkills')}</h5>
-                  {selectedExistingCount > 0 && <small className="oncall-v2-existing-count">{tV2('SelectedSkills', { count: selectedExistingCount, max: maxExistingSkills })}</small>}
-                </div>
-                {skillChoices.length > 6 && <input type="search" className="oncall-v2-skill-search"
-                  value={skillQuery} disabled={disabled} aria-label={tV2('FilterSkills')}
-                  placeholder={tV2('FilterSkills')} onChange={event => setSkillQuery(event.currentTarget.value)} />}
-                {visibleSkills.length ? <div className="oncall-v2-existing-list">{visibleSkills.map(item => {
-                  const checkedSkill = draft.skillPaths.includes(item.path);
-                  const limitReached = !checkedSkill && selectedExistingCount >= maxExistingSkills;
-                  const sourceText = item.scope === 'project'
-                    ? tV2('SkillSourceProject', { label: item.sourceLabel ?? '.agents/skills' })
-                    : item.sourceLabel;
-                  return <label className="oncall-improve-check" key={item.path} title={item.path}>
-                    <input type="checkbox" checked={checkedSkill} disabled={disabled || limitReached}
-                      onChange={event => setDraft({ ...draft, skillPaths: event.currentTarget.checked
-                        ? [...new Set([...draft.skillPaths, item.path])]
-                        : draft.skillPaths.filter(path => path !== item.path) })} />
-                    <span className="oncall-v2-skill-label">{item.name}</span>
-                    {sourceText && <small className="oncall-v2-skill-source">{sourceText}</small>}
-                  </label>;
-                })}</div> : <p>{skillChoices.length ? tV2('NoMatchingSkills') : tV2('NoSkills')}</p>}
-              </div>
+              {renderWorkspace ? <>
+                <button type="button" className="oncall-v2-text-button" disabled={disabled} onClick={() => setPickSkills(true)}>
+                  {tV2('LinkSkills')} {selectedExistingCount > 0 && tV2('SelectedSkills', { count: selectedExistingCount, max: maxExistingSkills })}
+                </button>
+                {active && pickSkills && !ownerRequired && <OncallSheet title={tV2('LinkSkills')} close={() => setPickSkills(false)}>
+                  {skillPicker}
+                  <button type="button" className="btn-sm btn-primary" onClick={() => setPickSkills(false)}>{tr('oncallBoard.done')}</button>
+                </OncallSheet>}
+              </> : skillPicker}
             </div>
             {template !== undefined && <pre className="oncall-improve-diff">{template ?? tr('botDefaults.oncallImproveUnavailable')}</pre>}
           </div>
@@ -7439,7 +7395,8 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
           </div>
         </div>
       </section>
-      <details className="oncall-v2-advanced" open={advancedOpen} onToggle={event => setAdvancedOpen(event.currentTarget.open)}>
+      {renderWorkspace && <h4 data-oc-section="advanced" className="bd-section-title">{tr('oncallBoard.advanced')}</h4>}
+      <details className="oncall-v2-advanced" open={!!renderWorkspace || advancedOpen} onToggle={event => setAdvancedOpen(event.currentTarget.open)}>
         <summary><strong>{tV2('Advanced')}</strong><small>
           {tV2('AdvancedSummary', { zone: draft.timezone, analyzer: analyzerLabel })}
           {draft.expansion && ` · ${tV2('ExpansionSelection')}`}
@@ -7497,21 +7454,106 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
             <OwnerGroupFollowRuleList flat list="excludeRules" rules={userRules.excludeRules ?? []} disabled={disabled} onChange={excludeRules => setDraft({ ...draft, expansion: { kind: 'rules', rules: { ...userRules, excludeRules } } })} />
           </div>}
         </div>}
-        <div className="oncall-v2-actions">{pairedAction}
-          {ready && <button type="button" className="btn-sm" disabled={authDisabled || invalidName || needsRules} onClick={() => void action('check', { config: draft })}>{tr('botDefaults.oncallImproveRecheck')}</button>}
-        </div>
+        {!renderWorkspace && ready && <div className="oncall-v2-actions">
+          <button type="button" className="btn-sm" disabled={authDisabled || invalidName || needsRules} onClick={() => void action('check', { config: draft })}>{tr('botDefaults.oncallImproveRecheck')}</button>
+        </div>}
       </details>
-      <footer className="oncall-v2-bar oncall-v2-footer">
+      <div data-oc-section="access">
+        {working && !view && !ownerRequired && <p role="status">{tr(loading ? 'oncallBoard.loadingReview' : 'botDefaults.oncallImproveUnavailable')}</p>}
+        {(showAuthorization || (renderWorkspace && ready)) && (view || ownerRequired) && <section aria-label={tr('botDefaults.oncallImproveAccessTitle')}
+          className={`oncall-v2-auth ${needsRepair ? 'is-warn' : grantComplete ? '' : 'is-accent'}`}>
+          <div className="oncall-v2-bar">
+            <div>{grantComplete ? <h4 className="oncall-v2-inline">{tr('botDefaults.oncallImproveAccessTitle')}
+              <span className="oncall-improve-pill is-ready">{tr(allGranted ? 'botDefaults.oncallImproveAllGranted' : 'botDefaults.oncallImproveOwnerGranted')}</span>
+            </h4> : <h4>{ownerRequired ? tr('botDefaults.oncallImproveOwner') : heading}</h4>}
+              {missing.length > 0 && <p>{tV2('MissingList', { bot: bot.botName ?? bot.larkAppId,
+                scopes: missing.map(item => ui.locale === 'en' ? item.name.en : item.name.zh).join(ui.locale === 'en' ? ', ' : '、') })}
+                {redirect?.status === 'configured' && diagnostics?.publication.status === 'published' && ` ${tV2('OtherReady')}`}</p>}
+              {!grantComplete && !missing.length && !ownerRequired && <p>{authDisabledReason || tr(authHelp)}</p>}
+            </div>
+            {!grantComplete && <div className="oncall-v2-actions oncall-v2-auth-actions">
+              {ownerRequired ? pairedAction : needsRepair ? <>
+                <button type="button" className="btn-sm oncall-v2-amber" disabled={authDisabled || invalidName || needsRules}
+                  onClick={() => void action('repair-permissions', { config: draft })}>{tV2(busy ? 'RepairBusy' : 'Repair')}</button>
+                {checkButton}
+              </> : <>
+                {state !== 'expansion_include_required' && <button type="button" className="btn-sm btn-primary"
+                  disabled={authDisabled || invalidName || needsRules} onClick={authorize}>
+                  {consentLabel}
+                </button>}
+                {!followPending && checkButton}
+              </>}
+              {!ownerRequired && manualLink && (needsRepair || state === 'app_permissions_required')
+                && <a className="oncall-v2-button" href={manualLink} target="_blank" rel="noopener noreferrer">{tV2('Manual')}</a>}
+            </div>}
+          </div>
+          <ul role="list" aria-label={tr('botDefaults.oncallImproveChecklist')} className="oncall-v2-checklist">
+            {checklist.map(([step, value]) => <li key={step} className={`is-${ownerRequired ? 'unknown' : value.toLowerCase()}`}>
+              <span>{tr(`botDefaults.oncallImproveChecklist${step}`)}</span>
+              <strong>{tr(`botDefaults.oncallImproveChecklist${ownerRequired ? 'Unknown' : value}`)}</strong>
+            </li>)}
+          </ul>
+          {(diagnostics || grantComplete || followPending) && <details className="oncall-v2-diagnostics">
+            <summary>{tV2('Diagnostics')}</summary>
+            <ul className="oncall-improve-scopes">{diagnostics?.appPermissions.scopes.map(item => <li key={item.scope} className={`is-${item.status}`}>
+              <div><span>{ui.locale === 'en' ? item.name.en : item.name.zh}</span><code>{item.scope}</code>
+                <small>{tV2(`ScopeStatus.${item.status}`)}</small></div>
+              {item.url && item.status !== 'granted' && <a href={item.url} target="_blank" rel="noopener noreferrer">{tr('botDefaults.oncallImproveScopeReview')}</a>}
+            </li>)}</ul>
+            {redirect?.url && <p className="oncall-v2-inline">{tr('botDefaults.oncallImproveRedirectLabel')} <code>{redirect.url}</code>
+              <button type="button" className="btn-sm" onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(redirect.url!);
+                  setCopied(true); clearTimeout(copyTimer.current); copyTimer.current = setTimeout(() => setCopied(false), 2000);
+                } catch { setNotice(tr('botDefaults.oncallImproveCopyFailed')); }
+              }}>{tr(copied ? 'botDefaults.oncallImproveCopied' : 'botDefaults.oncallImproveCopy')}</button>
+              {redirect.settingsUrl && <a href={redirect.settingsUrl} target="_blank" rel="noopener noreferrer">{tr('botDefaults.oncallImproveSecurity')}</a>}
+              <small>{tV2(`RedirectStatus.${redirect.status}`)}</small><small>{tV2(`PublishStatus.${diagnostics?.publication.status}`)}</small>
+            </p>}
+            {followPending && !needsRepair && !ownerRequired && checkButton}
+            {grantComplete && <div className="oncall-v2-actions">
+              <button type="button" className="btn-sm" disabled={authDisabled || invalidName || needsRules}
+                onClick={authorize}>{tr('botDefaults.oncallImproveReauthorize')}</button>
+              {checkButton}
+            </div>}
+            {readiness?.larkCode && <p>{tr('botDefaults.oncallImproveLarkCode', { code: readiness.larkCode })}</p>}
+          </details>}
+          {!needsRepair && authLink?.scopeKey === scopeKey && <div className="oncall-v2-callback">
+            <div className="oncall-v2-inline">
+              <a className="oncall-v2-button" href={authLink.href} target="_blank" rel="noopener noreferrer"
+                onClick={() => { followUp.current = true; }}>{tr('botDefaults.oncallImproveOpenAuth')}</a>
+            </div>
+            {authLink.loopback && <>
+              <p className="oncall-v2-callback-hint">{tV2('CallbackHint')}</p>
+              <div className="oncall-v2-callback-form">
+                <input type="url" value={callbackUrl} disabled={authDisabled}
+                  aria-label={tV2('CallbackLabel')}
+                  placeholder="http://127.0.0.1:9768/callback?code=…&state=…"
+                  onChange={event => setCallbackUrl(event.currentTarget.value)}
+                  onKeyDown={event => { if (event.key === 'Enter' && callbackUrl.trim() && !authDisabled) { event.preventDefault(); submitCallback(); } }} />
+                <button type="button" className="btn-sm btn-primary" disabled={authDisabled || !callbackUrl.trim()}
+                  onClick={submitCallback}>{tV2('CallbackSubmit')}</button>
+              </div>
+            </>}
+          </div>}
+          {notice && showAuthorization && <small role="status">{notice}{repairUrl && !needsRepair && <>{' '}<a href={repairUrl} target="_blank" rel="noopener noreferrer">{tV2('Manual')}</a></>}</small>}
+        </section>}
+      </div>
+      <footer className="oncall-v2-bar oncall-v2-footer" data-changed={isDirty || undefined}>
         <div><p>{tV2('Safety')}</p>{footerStatus && <small role="status">{footerStatus}
           {!showAuthorization && notice && repairUrl && <>{' '}<a href={repairUrl} target="_blank" rel="noopener noreferrer">{tV2('Manual')}</a></>}
         </small>}</div>
         <div className="oncall-v2-actions">
-          <button type="button" className="btn-sm oncall-v2-soft" disabled={!!runReason} title={runReason} onClick={run}>{tV2('RunOnce')}</button>
+          {!renderWorkspace && <button type="button" className="btn-sm oncall-v2-soft" disabled={!!runReason} title={runReason} onClick={run}>{tV2('RunOnce')}</button>}
           <button type="button" className={`btn-sm ${isDirty || !saved?.enabled ? 'btn-primary' : ''}`} disabled={!!saveReason} title={saveReason}
-            onClick={() => void action('save', { config: draft })}>{tV2(draft.enabled ? 'SaveEnable' : 'Save')}</button>
+            onClick={() => void action('save', { config: draft })}>{renderWorkspace && saved?.enabled === draft.enabled
+              ? tr('botDefaults.save') : tV2(draft.enabled ? 'SaveEnable' : 'Save')}</button>
         </div>
       </footer>
     </section>}
+  </div>;
+  const history = <div className="oncall-v2 oncall-improve">
+    {renderWorkspace && !view && <p role="status">{tr(loading ? 'oncallBoard.loadingReview' : ownerRequired ? 'botDefaults.oncallImproveOwner' : 'botDefaults.oncallImproveUnavailable')}</p>}
     {!!view?.resultDelivery?.blocked && <p className="bd-section-note" role="status">
       {tr('botDefaults.oncallImproveResultRetrying', { count: view.resultDelivery.blocked })}
     </p>}
@@ -7530,9 +7572,12 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
             <div className="oncall-v2-inline">
               <h4>{tr('botDefaults.oncallImproveRunState.failed')}</h4>
               {runTimeLabel && <small className="oncall-v2-divider">{runTimeLabel}</small>}
-              {latestRun.error && <code className="oncall-v2-divider">{latestRun.error}</code>}
+              {latestRun.error && !renderWorkspace && <code className="oncall-v2-divider">{latestRun.error}</code>}
             </div>
             <p>{formatImprovementRunError(tr, latestRun.error)}</p>
+            {renderWorkspace && latestRun.error && <details className="oncall-v2-diagnostics">
+              <summary>{tr('oncallBoard.details')}</summary><code>{latestRun.error}</code>
+            </details>}
           </div>
           {canSwitchToHttp && <div className="oncall-v2-actions">
             <button type="button" className="btn-sm oncall-v2-amber" data-action="switch-oncall-http-analyzer"
@@ -7580,8 +7625,21 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
     ))}
     {activeProposal ? <OncallV2Proposals view={view!} disabled={disabled} working={working} selected={selected} setSelected={setSelected}
       action={action} next={() => { if (view?.nextCursor) setPages([...pages, view.nextCursor]); }} prev={pages.length ? () => setPages(pages.slice(0, -1)) : undefined} />
-      : working && !showRunStatusCard && <section className="oncall-v2-mode"><span>{tV2('EmptyRuns', { time: draft.time })}</span></section>}
+      : working && (!renderWorkspace || view) && !showRunStatusCard && <section className="oncall-v2-mode"><span>{tV2('EmptyRuns', { time: draft.time })}</span></section>}
   </div>;
+  if (!renderWorkspace) return <>{editor}{history}</>;
+  return renderWorkspace({
+    browser, editor, history, view, saved, pendingCount, loading, runReason, run, notice: liveNotice,
+    busy, running: (busy && runAction) || pendingRun !== null || latestRun?.state === 'running',
+    runNotice: runAction && !pendingRun ? liveNotice : '',
+    accessNeeded: showAuthorization && !grantComplete, accessReason: ownerRequired ? tr('botDefaults.oncallImproveOwner') : heading,
+    failure: latestRun?.state === 'failed' ? formatImprovementRunError(tr, latestRun.error) : undefined,
+    schedule: saved?.enabled ? tr('botDefaults.oncallV2Frequency_' + scheduleMode(saved.weekdays, false)) + ' ' + saved.time : tr('botDefaults.summaryOff'),
+    proposalLabel: state => tr(improvementProposalLabels[state]),
+    firstPage: () => { if (before) setPages([]); },
+    preview: proposal => view && <OncallV2Proposals view={{ ...view, proposals: [proposal], nextCursor: undefined }}
+      disabled={disabled} working={working} selected={selected} setSelected={setSelected} action={action} next={() => {}} />,
+  });
 }
 
 function OncallV2Proposals({ view, disabled, working, selected, setSelected, action, next, prev }: {
@@ -7727,7 +7785,7 @@ export function WorkingDirSection(props: {
         workingDir: dir,
         autoWorktree: nextAutoWorktree,
         autoWorktreeNotify,
-        ...(mode === 'oncall' ? { traceDir: oncallTraceDir.trim(), createTraceDir: true } : {}),
+        ...(mode === 'oncall' && !props.onOpenOncall ? { traceDir: oncallTraceDir.trim(), createTraceDir: true } : {}),
       }),
       setStatus,
       setBusy,
@@ -7759,7 +7817,7 @@ export function WorkingDirSection(props: {
         supportsAutoWorktree={props.capabilities?.worktree}
         mode={mode}
         workingDir={workingDir}
-        oncallTraceDir={oncallTraceDir}
+        oncallTraceDir={props.onOpenOncall ? undefined : oncallTraceDir}
         autoWorktree={autoWorktree}
         autoWorktreeNotify={autoWorktreeNotify}
         disabled={busy}
@@ -7914,7 +7972,7 @@ function ownerGroupFollowDraft(config: OwnerGroupFollowConfig | null | undefined
   };
 }
 
-function OwnerGroupFollowEditor(props: { bot: BotDefaultsRow; patchBot: PatchBot; flat?: boolean }) {
+function OwnerGroupFollowEditor(props: ComponentProps<typeof OwnerGroupFollowControls>) {
   const tr = useT();
   const { bot, flat } = props;
   // Bot refreshes can replace equal arrays. Preserve drafts until the saved
@@ -7956,7 +8014,7 @@ function OwnerGroupFollowEditor(props: { bot: BotDefaultsRow; patchBot: PatchBot
     setStatus(null);
   };
   return <div className="bd-subsection" data-owner-group-follow>
-    {flat ? <h3 className="bd-section-title">{tr('botDefaults.oncallV2FollowSection')}</h3>
+    {flat ? <h3 data-oc-section="follow" className="bd-section-title">{tr('botDefaults.oncallV2FollowSection')}</h3>
       : <h4 className="bd-subsection-title">{tr('botDefaults.ownerGroupFollow')}</h4>}
     <ToggleRow
       checked={bot.ownerGroupFollow?.enabled === true}
@@ -7966,7 +8024,7 @@ function OwnerGroupFollowEditor(props: { bot: BotDefaultsRow; patchBot: PatchBot
       help={tr('botDefaults.ownerGroupFollowHelp')}
       onChange={enabled => { void save({ ...bot.ownerGroupFollow, enabled }); }}
     />
-    <p className="bd-section-note">{tr('botDefaults.ownerGroupFollowAuth')}</p>
+    {!flat && <p className="bd-section-note">{tr('botDefaults.ownerGroupFollowAuth')}</p>}
     <div className="bd-row"><label>
       <FieldTitle help={tr('botDefaults.ownerGroupFollowMaxMembersHelp')}>{tr('botDefaults.ownerGroupFollowMaxMembers')}</FieldTitle>
       <input type="number" min={1} step={1} data-input="ownerGroupFollowMaxOncallChatMembers"
@@ -7976,6 +8034,7 @@ function OwnerGroupFollowEditor(props: { bot: BotDefaultsRow; patchBot: PatchBot
           setStatus(null);
         }} />
     </label></div>
+    {flat && <h3 data-oc-section="filters" className="bd-section-title">{tr('oncallBoard.filters')}</h3>}
     <div className="ogf-editor">
       <FieldTitle>{tr('botDefaults.ownerGroupFollowScope')}</FieldTitle>
       <div className="ogf-scope" data-owner-group-follow-scope role="group" aria-label={tr('botDefaults.ownerGroupFollowScope')}>
@@ -8134,8 +8193,8 @@ function OwnerGroupFollowTester(props: { config: OwnerGroupFollowConfig; invalid
       {resultKey ? tr(resultKey, { index: (result?.ruleIndex ?? 0) + 1 }) : tr(props.invalidDraft!)}
     </output>
   </>;
-  return props.flat ? <section className="ogf-tester">
-    <h5>{tr('botDefaults.ownerGroupFollowTester')}</h5>{fields}
+  return props.flat ? <section className="ogf-tester" data-oc-section="test">
+    <h3 className="bd-section-title" aria-label={tr('botDefaults.ownerGroupFollowTester')}>{tr('oncallBoard.test')}</h3>{fields}
   </section> : <details className="ogf-tester">
     <summary>{tr('botDefaults.ownerGroupFollowTester')}</summary>{fields}
   </details>;
@@ -8193,120 +8252,143 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
     });
   }
 
+  const exclusions = <>
+    {(props.flat || showExcluded) && <div className="bd-row"><label>
+      {props.flat && <FieldTitle>{tr('botDefaults.autoStartExcludedChats')}</FieldTitle>}
+      <small>{tr('botDefaults.autoStartExcludedChatsHelp')}</small>
+      <textarea data-input="autoStartExcludedChats" rows={3} value={excluded} placeholder={'oc_xxx\noc_yyy'} onChange={e => setExcluded(e.currentTarget.value)} />
+    </label><div className="actions">
+      <button type="button" data-action="save-auto-start-exclusions" disabled={busy === 'excluded'} onClick={() => void savePatch({ autoStartExcludedChats: excluded.split(/\r?\n/).map(id => id.trim()).filter(Boolean) }, 'excluded')}>{tr('botDefaults.save')}</button>
+      {statusKey === 'excluded' && <StatusSpan status={status} />}
+    </div></div>}
+  </>;
+  const inviteAndJoin = <>
+    <ToggleRow
+      checked={inviteOwner}
+      disabled={busy === 'inviteOwner'}
+      dataAction="toggle-invite-owner"
+      title={tr('botDefaults.autoInviteOwnerOnGroupAdd')}
+      help={tr('botDefaults.autoInviteOwnerOnGroupAddHelp')}
+      onChange={checked => {
+        setInviteOwner(checked);
+        void savePatch({ autoInviteOwnerOnGroupAdd: checked }, 'inviteOwner');
+      }}
+    />
+    <ToggleRow
+      checked={onJoin}
+      disabled={busy === 'join'}
+      dataAction="toggle-auto-join"
+      title={tr('botDefaults.autoStartJoin')}
+      help={tr('botDefaults.autoStartJoinHelp')}
+      onChange={checked => {
+        setOnJoin(checked);
+        void savePatch({ autoStartOnGroupJoin: checked }, 'join');
+      }}
+    />
+  </>;
+  const greeting = <>
+    <div className="bd-row">
+      <label>
+        <span>{tr('botDefaults.autoStartJoinPrompt')}</span>
+        <textarea data-input="autoJoinPrompt" rows={3} placeholder={tr('botDefaults.autoStartJoinPromptPlaceholder')} value={prompt} onChange={event => setPrompt(event.currentTarget.value)} />
+      </label>
+    </div>
+    <div className="bd-row">
+      <label>
+        <FieldTitle help={tr('botDefaults.autoStartJoinSeedHelp')}>{tr('botDefaults.autoStartJoinSeed')}</FieldTitle>
+        <textarea
+          data-input="autoJoinSeed"
+          rows={2}
+          placeholder={bot.autoStartOnGroupJoinSeedDefault || tr('botDefaults.autoStartJoinSeedPlaceholder')}
+          value={seed}
+          onChange={event => setSeed(event.currentTarget.value)}
+        />
+      </label>
+    </div>
+  </>;
+  const newTopic = <>
+    <ToggleRow
+      checked={onTopic}
+      disabled={busy === 'topic'}
+      dataAction="toggle-auto-topic"
+      title={tr('botDefaults.autoStartTopic')}
+      help={tr('botDefaults.autoStartTopicHelp')}
+      onChange={checked => {
+        setOnTopic(checked);
+        void savePatch({ autoStartOnNewTopic: checked }, 'topic');
+      }}
+    />
+  </>;
+  const promptActions = <>
+    <div className="actions">
+      <button type="button" className="primary" data-action="save-auto-join-prompt" disabled={busy === 'prompt'} onClick={() => void savePatch({ autoStartOnGroupJoinPrompt: prompt }, 'prompt')}>
+        {tr('botDefaults.autoStartJoinPromptSave')}
+      </button>
+      <button type="button" className="primary" data-action="save-auto-join-seed" disabled={busy === 'seed'} onClick={() => void savePatch({
+        autoStartOnGroupJoinSeed: seed,
+        // 一并回传「这个页面当时预填给用户看的那句默认」。服务端据此判断本次提交
+        // 是不是原样回存的软预填值——只跟服务端当刻默认比是不够的：页面拿到
+        // payload 之后 bot locale 可能已被改掉（/config lang 立即生效且不发
+        // bots.changed，本页不会重拉），此时软预填仍是旧语言那句。
+        autoStartOnGroupJoinSeedDefault: bot.autoStartOnGroupJoinSeedDefault ?? '',
+      }, 'seed')}>
+        {tr('botDefaults.autoStartJoinSeedSave')}
+      </button>
+      {bot.autoStartOnGroupJoinSeed ? (
+        <button type="button" data-action="reset-auto-join-seed" disabled={busy === 'seedreset'} onClick={() => void savePatch({ autoStartOnGroupJoinSeed: '' }, 'seedreset')}>
+          {tr('botDefaults.autoStartJoinSeedReset')}
+        </button>
+      ) : null}
+      {statusKey === 'excluded' || statusKey?.startsWith('joincmd') || (props.flat && !['prompt', 'seed', 'seedreset'].includes(statusKey ?? '')) ? null : <StatusSpan status={status} attr={{ 'data-auto-start-status': '' }} />}
+    </div>
+  </>;
+  const command = <>
+    <ToggleRow
+      checked={joinCmdOn}
+      disabled={busy === 'joincmd-toggle' || (!joinCmdOn && !(bot.groupJoinCommand ?? '').trim())}
+      dataAction="toggle-group-join-command"
+      title={tr('botDefaults.groupJoinCommand')}
+      help={tr('botDefaults.groupJoinCommandHelp')}
+      onChange={checked => {
+        setJoinCmdOn(checked);
+        void savePatch({ groupJoinCommandEnabled: checked }, 'joincmd-toggle');
+      }}
+    />
+    <div className="bd-row">
+      <label>
+        <FieldTitle help={tr('botDefaults.groupJoinCommandFieldHelp')}>{tr('botDefaults.groupJoinCommandField')}</FieldTitle>
+        <textarea
+          data-input="groupJoinCommand"
+          rows={2}
+          placeholder={tr('botDefaults.groupJoinCommandPlaceholder')}
+          value={joinCmd}
+          onChange={event => setJoinCmd(event.currentTarget.value)}
+        />
+      </label>
+    </div>
+    <div className="actions">
+      <button type="button" className="primary" data-action="save-group-join-command" disabled={busy === 'joincmd'} onClick={() => void savePatch({ groupJoinCommand: joinCmd }, 'joincmd')}>
+        {tr('botDefaults.groupJoinCommandSave')}
+      </button>
+      {statusKey?.startsWith('joincmd') ? <StatusSpan status={status} attr={{ 'data-group-join-command-status': '' }} /> : null}
+    </div>
+  </>;
+  if (props.flat) return <div className="bd-subsection">
+    <h3 className="bd-section-title" data-oc-section="reply">{tr('botDefaults.oncallV2AutoStartSection')}</h3>
+    {inviteAndJoin}{newTopic}
+    {['inviteOwner', 'join', 'topic'].includes(statusKey ?? '') && <StatusSpan status={status} />}
+    <h3 className="bd-section-title" data-oc-section="greeting">{tr('oncallBoard.greeting')}</h3>
+    {greeting}{promptActions}
+    <h3 className="bd-section-title" data-oc-section="command">{tr('oncallBoard.command')}</h3>
+    {command}
+    <h3 className="bd-section-title" data-oc-section="exclusions">{tr('oncallBoard.exclusions')}</h3>
+    {exclusions}
+  </div>;
   return (
     <div className="bd-subsection">
-      {props.flat ? <h3 className="bd-section-title">{tr('botDefaults.oncallV2AutoStartSection')}</h3>
-        : <h4 className="bd-subsection-title">{tr('botDefaults.sectionAutoStart')}</h4>}
-      {!props.flat && <button type="button" data-action="toggle-auto-start-exclusions" aria-expanded={showExcluded} onClick={() => setShowExcluded(!showExcluded)}>{tr('botDefaults.autoStartExcludedChats')}</button>}
-      {(props.flat || showExcluded) && <div className="bd-row"><label>
-        {props.flat && <FieldTitle>{tr('botDefaults.autoStartExcludedChats')}</FieldTitle>}
-        <small>{tr('botDefaults.autoStartExcludedChatsHelp')}</small>
-        <textarea data-input="autoStartExcludedChats" rows={3} value={excluded} placeholder={'oc_xxx\noc_yyy'} onChange={e => setExcluded(e.currentTarget.value)} />
-      </label><div className="actions">
-        <button type="button" data-action="save-auto-start-exclusions" disabled={busy === 'excluded'} onClick={() => void savePatch({ autoStartExcludedChats: excluded.split(/\r?\n/).map(id => id.trim()).filter(Boolean) }, 'excluded')}>{tr('botDefaults.save')}</button>
-        {statusKey === 'excluded' && <StatusSpan status={status} />}
-      </div></div>}
-      <ToggleRow
-        checked={inviteOwner}
-        disabled={busy === 'inviteOwner'}
-        dataAction="toggle-invite-owner"
-        title={tr('botDefaults.autoInviteOwnerOnGroupAdd')}
-        help={tr('botDefaults.autoInviteOwnerOnGroupAddHelp')}
-        onChange={checked => {
-          setInviteOwner(checked);
-          void savePatch({ autoInviteOwnerOnGroupAdd: checked }, 'inviteOwner');
-        }}
-      />
-      <ToggleRow
-        checked={onJoin}
-        disabled={busy === 'join'}
-        dataAction="toggle-auto-join"
-        title={tr('botDefaults.autoStartJoin')}
-        help={tr('botDefaults.autoStartJoinHelp')}
-        onChange={checked => {
-          setOnJoin(checked);
-          void savePatch({ autoStartOnGroupJoin: checked }, 'join');
-        }}
-      />
-      <div className="bd-row">
-        <label>
-          <span>{tr('botDefaults.autoStartJoinPrompt')}</span>
-          <textarea data-input="autoJoinPrompt" rows={3} placeholder={tr('botDefaults.autoStartJoinPromptPlaceholder')} value={prompt} onChange={event => setPrompt(event.currentTarget.value)} />
-        </label>
-      </div>
-      <div className="bd-row">
-        <label>
-          <FieldTitle help={tr('botDefaults.autoStartJoinSeedHelp')}>{tr('botDefaults.autoStartJoinSeed')}</FieldTitle>
-          <textarea
-            data-input="autoJoinSeed"
-            rows={2}
-            placeholder={bot.autoStartOnGroupJoinSeedDefault || tr('botDefaults.autoStartJoinSeedPlaceholder')}
-            value={seed}
-            onChange={event => setSeed(event.currentTarget.value)}
-          />
-        </label>
-      </div>
-      <ToggleRow
-        checked={onTopic}
-        disabled={busy === 'topic'}
-        dataAction="toggle-auto-topic"
-        title={tr('botDefaults.autoStartTopic')}
-        help={tr('botDefaults.autoStartTopicHelp')}
-        onChange={checked => {
-          setOnTopic(checked);
-          void savePatch({ autoStartOnNewTopic: checked }, 'topic');
-        }}
-      />
-      <div className="actions">
-        <button type="button" className="primary" data-action="save-auto-join-prompt" disabled={busy === 'prompt'} onClick={() => void savePatch({ autoStartOnGroupJoinPrompt: prompt }, 'prompt')}>
-          {tr('botDefaults.autoStartJoinPromptSave')}
-        </button>
-        <button type="button" className="primary" data-action="save-auto-join-seed" disabled={busy === 'seed'} onClick={() => void savePatch({
-          autoStartOnGroupJoinSeed: seed,
-          // 一并回传「这个页面当时预填给用户看的那句默认」。服务端据此判断本次提交
-          // 是不是原样回存的软预填值——只跟服务端当刻默认比是不够的：页面拿到
-          // payload 之后 bot locale 可能已被改掉（/config lang 立即生效且不发
-          // bots.changed，本页不会重拉），此时软预填仍是旧语言那句。
-          autoStartOnGroupJoinSeedDefault: bot.autoStartOnGroupJoinSeedDefault ?? '',
-        }, 'seed')}>
-          {tr('botDefaults.autoStartJoinSeedSave')}
-        </button>
-        {bot.autoStartOnGroupJoinSeed ? (
-          <button type="button" data-action="reset-auto-join-seed" disabled={busy === 'seedreset'} onClick={() => void savePatch({ autoStartOnGroupJoinSeed: '' }, 'seedreset')}>
-            {tr('botDefaults.autoStartJoinSeedReset')}
-          </button>
-        ) : null}
-        {statusKey === 'excluded' || statusKey?.startsWith('joincmd') ? null : <StatusSpan status={status} attr={{ 'data-auto-start-status': '' }} />}
-      </div>
-      <ToggleRow
-        checked={joinCmdOn}
-        disabled={busy === 'joincmd-toggle' || (!joinCmdOn && !(bot.groupJoinCommand ?? '').trim())}
-        dataAction="toggle-group-join-command"
-        title={tr('botDefaults.groupJoinCommand')}
-        help={tr('botDefaults.groupJoinCommandHelp')}
-        onChange={checked => {
-          setJoinCmdOn(checked);
-          void savePatch({ groupJoinCommandEnabled: checked }, 'joincmd-toggle');
-        }}
-      />
-      <div className="bd-row">
-        <label>
-          <FieldTitle help={tr('botDefaults.groupJoinCommandFieldHelp')}>{tr('botDefaults.groupJoinCommandField')}</FieldTitle>
-          <textarea
-            data-input="groupJoinCommand"
-            rows={2}
-            placeholder={tr('botDefaults.groupJoinCommandPlaceholder')}
-            value={joinCmd}
-            onChange={event => setJoinCmd(event.currentTarget.value)}
-          />
-        </label>
-      </div>
-      <div className="actions">
-        <button type="button" className="primary" data-action="save-group-join-command" disabled={busy === 'joincmd'} onClick={() => void savePatch({ groupJoinCommand: joinCmd }, 'joincmd')}>
-          {tr('botDefaults.groupJoinCommandSave')}
-        </button>
-        {statusKey?.startsWith('joincmd') ? <StatusSpan status={status} attr={{ 'data-group-join-command-status': '' }} /> : null}
-      </div>
+      <h4 className="bd-subsection-title">{tr('botDefaults.sectionAutoStart')}</h4>
+      <button type="button" data-action="toggle-auto-start-exclusions" aria-expanded={showExcluded} onClick={() => setShowExcluded(!showExcluded)}>{tr('botDefaults.autoStartExcludedChats')}</button>
+      {exclusions}{inviteAndJoin}{greeting}{newTopic}{promptActions}{command}
     </div>
   );
 }

@@ -26,7 +26,8 @@ import { withFileLock, FileLockTimeoutError } from '../../utils/file-lock.js';
 import { logger } from '../../utils/logger.js';
 import { rmwBotEntry } from '../config-store.js';
 import { recoveryNoticeRetryDelayMs, recoveryNoticeSendNeverLanded } from '../ordinary-recovery-notice.js';
-import { listSessionsStrict } from '../session-store.js';
+import { getSessionFresh, listSessionsStrict } from '../session-store.js';
+import { expireOncallTraces } from '../oncall-trace-view.js';
 import { ProtectedResultStore } from '../protected-result-store.js';
 import { ANALYZER_TIMEOUT_MS, analyzeImprovement, analyzerFor, prepareImprovementTargets, selectImprovementChats, currentBotCliConfigReason, currentBotCliUnavailableReason, type AnalyzerProvider, type DroppedEdit } from './analyzer.js';
 import { applyImprovement, improvementSkillCandidates, readImprovementTargets, recoverImprovement, rollbackImprovement } from './apply.js';
@@ -1033,7 +1034,23 @@ export function startOncallImprovement(appId: string, dataDir: string) {
   const timer = setInterval(tick, 5000);
   timer.unref?.();
   tick();
-  return { stop() { clearInterval(timer); runtime.stop(); if (runtimes.get(appId) === runtime) runtimes.delete(appId); } };
+  let sweeping = false;
+  let stopped = false;
+  const sweep = async () => {
+    if (sweeping || stopped) return;
+    sweeping = true;
+    try {
+      const bot = getBot(appId).config;
+      if (bot.defaultOncall?.traceRetentionDays) {
+        await expireOncallTraces(bot, listSessionsStrict(), id => stopped || getBot(appId).config !== bot ? undefined : getSessionFresh(id), Date.now());
+      }
+    } catch { logger.warn('[oncall-trace] retention check unavailable'); }
+    finally { sweeping = false; }
+  };
+  const retention = setInterval(sweep, 3600_000);
+  retention.unref?.();
+  void sweep();
+  return { stop() { stopped = true; clearInterval(retention); clearInterval(timer); runtime.stop(); if (runtimes.get(appId) === runtime) runtimes.delete(appId); } };
 }
 
 export async function saveOncallImprovementConfig(appId: string, owner: string, raw: unknown) {

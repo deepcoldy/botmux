@@ -58,6 +58,22 @@ describe('default-oncall store persistence', () => {
     return JSON.parse(readFileSync(configPath, 'utf-8'))[0];
   }
 
+  it('updates only trace settings without advancing the group cutoff or applying a stale owner edit', async () => {
+    const prior = { enabled: true, workingDir: '/repo', since: 123 };
+    writeConfig({ defaultOncall: prior });
+    registry.loadBotConfigs().forEach(registry.registerBot);
+    await store.setOncallTraceSettings('app_default', '/trace', 30, () => true);
+    const next = { ...prior, traceDir: '/trace', traceRetentionDays: 30 };
+    expect(readConfig().defaultOncall).toEqual(next);
+    expect(registry.loadBotConfigs()[0].defaultOncall).toEqual(next);
+    let checks = 0;
+    await expect(store.setOncallTraceSettings('app_default', '', 0, () => ++checks === 1)).rejects.toThrow();
+    expect(registry.getBot('app_default').config.defaultOncall).toEqual(next);
+    expect(readConfig().defaultOncall).toEqual(next);
+    await store.setOncallTraceSettings('app_default', '', 0, () => true);
+    expect(readConfig().defaultOncall).toEqual(prior);
+  });
+
   it('round-trips a trimmed trace directory through old clients, mode changes, and a reload', async () => {
     writeConfig({ defaultOncall: { enabled: true, workingDir: '/repo', since: 1, traceDir: '  ~/old  ' } });
     registry.loadBotConfigs().forEach(registry.registerBot);

@@ -14,6 +14,8 @@
  * write race. The lock is also re-acquired around the read so the modify
  * step always works against the latest on-disk snapshot.
  */
+import { createHash } from 'node:crypto';
+import { traceCommandHelp, tracePromptDefaults, tracePromptOverrides, type TracePrompts } from '../utils/oncall-trace-prompts.js';
 import { readFileSync, statSync } from 'node:fs';
 import { findOncallChat, getBot, listOncallChats, type BotDefaultOncall, type OncallChat } from '../bot-registry.js';
 import { rmwBotEntry } from './config-store.js';
@@ -189,6 +191,7 @@ export async function updateBotDefaultOncall(
       workingDir: resolvedWorkingDir,
       since: nextSince,
       ...(traceDir ? { traceDir } : {}),
+      ...(traceDir && traceDir === prior?.traceDir && prior.traceRetentionDays ? { traceRetentionDays: prior.traceRetentionDays } : {}),
     };
     entry.defaultOncall = next;
     return { write: true, result: next };
@@ -265,6 +268,7 @@ export async function setWorkingDirMode(
     }
     const nextTraceDir = (mode === 'oncall' ? traceDir ?? prior?.traceDir : prior?.traceDir)?.trim();
     if (nextTraceDir) nextOncall.traceDir = nextTraceDir;
+    if (nextTraceDir && nextTraceDir === prior?.traceDir && prior.traceRetentionDays) nextOncall.traceRetentionDays = prior.traceRetentionDays;
 
     // Leaving an ENABLED oncall mode: chats that were auto-bound by the
     // defaultOncall flow must be released so they fall back to the bot-level
@@ -439,4 +443,57 @@ export async function ensureDefaultOncallBound(
 // Test helper — read raw bots.json synchronously. Not for production use.
 export function _readRawConfigSyncForTesting(path: string): any[] {
   return JSON.parse(readFileSync(path, 'utf-8'));
+}
+
+/** Saving trace preferences must never advance the auto-bind cutoff. */
+export async function setOncallTraceSettings(appId: string, traceDir: string, days: number, current: () => boolean) {
+  const bot = getBot(appId);
+  if (![0, 7, 30, 90].includes(days) || (!traceDir && days)) throw new Error('invalid_trace_retention');
+  const check = () => { if (!current()) throw new Error('owner_required'); };
+  let next: BotDefaultOncall;
+  const result = await rmwBotEntry(appId, entry => {
+    check();
+    if (entry.defaultOncall?.enabled !== true) throw new Error('oncall_required');
+    next = { ...entry.defaultOncall };
+    if (traceDir) next.traceDir = traceDir;
+    else delete next.traceDir;
+    if (days) next.traceRetentionDays = days;
+    else delete next.traceRetentionDays;
+    entry.defaultOncall = next;
+    return next;
+  }, { beforeCommit: check, onCommitted: () => { bot.config.defaultOncall = next; } });
+  if (!result.ok) throw new Error('configuration_changed');
+  return result.result;
+}
+
+function promptSnapshot(appId: string, overrides?: Partial<TracePrompts>) {
+  const prompts = { ...tracePromptDefaults, ...overrides };
+  const revision = createHash('sha256').update(JSON.stringify([appId, prompts])).digest('hex');
+  return { prompts, revision, defaults: tracePromptDefaults, command: traceCommandHelp };
+}
+
+export function getOncallTracePrompts(appId: string) {
+  return promptSnapshot(appId, getBot(appId).config.oncallTracePrompts);
+}
+
+/** Independent of retention, directory and the new-group cutoff. Compare the
+ * actual persisted generation while holding the same lock used for the write. */
+export async function setOncallTracePrompts(appId: string, input: unknown, revision: unknown, current: () => boolean) {
+  const overrides = tracePromptOverrides(input, true);
+  const bot = getBot(appId);
+  const check = () => {
+    if (!current()) throw new Error('owner_required');
+    if (getBot(appId) !== bot) throw new Error('configuration_changed');
+  };
+  const result = await rmwBotEntry(appId, entry => {
+    check();
+    if (entry.defaultOncall?.enabled !== true || !entry.defaultOncall.traceDir) throw new Error('oncall_required');
+    const prior = promptSnapshot(appId, tracePromptOverrides(entry.oncallTracePrompts));
+    if (revision !== prior.revision) throw new Error('configuration_changed');
+    if (overrides) entry.oncallTracePrompts = overrides;
+    else delete entry.oncallTracePrompts;
+    return promptSnapshot(appId, overrides);
+  }, { beforeCommit: check, onCommitted: () => { bot.config.oncallTracePrompts = overrides; } });
+  if (!result.ok) throw new Error('configuration_changed');
+  return result.result;
 }
