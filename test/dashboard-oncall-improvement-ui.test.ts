@@ -68,6 +68,34 @@ it('shows the full trace path in the Oncall overview when enabled', async () => 
   expect(mounted!.root.findAllByProps({ title: traceDir })).toHaveLength(0);
 });
 
+it.each([true, false])('requires explicit confirmation when changing bytedcli capture to %s', async enabled => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const value = { ...bot, defaultOncall: { ...bot.defaultOncall!, traceBytedcli: !enabled } };
+  let modern = false;
+  const request = vi.fn(async (_method: string, _url: string, body: { traceBytedcli: boolean }) => ({
+    ok: true, status: 200,
+    body: {
+      ok: true,
+      defaultOncall: { ...bot.defaultOncall!, ...(modern && body.traceBytedcli ? { traceBytedcli: true } : {}) },
+      ...(modern ? { traceBytedcli: body.traceBytedcli } : {}),
+    },
+  }));
+  const patchBot = vi.fn();
+  await act(async () => {
+    mounted = TestRenderer.create(createElement(BotProfileRequestContext.Provider, { value: request as any },
+      createElement(WorkingDirSection, { bot: value, patchBot, putCardPref: vi.fn(), capabilities: { autoStart: false } as any })));
+  });
+  const root = mounted!.root;
+  await act(async () => root.findByProps({ 'data-input': 'oncallTraceBytedcli' }).props.onChange({ currentTarget: { checked: enabled } }));
+  const save = () => act(async () => root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
+  await save();
+  expect(patchBot).not.toHaveBeenCalled();
+  expect(root.findByProps({ 'data-status': '' }).children.join('')).toContain(t('botDefaults.oncallTraceBytedcliUnconfirmed'));
+  modern = true;
+  await save();
+  expect(patchBot).toHaveBeenCalledTimes(1);
+});
+
 it('checks and authorizes the unsaved draft, then rechecks once on focus', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const open = vi.fn();

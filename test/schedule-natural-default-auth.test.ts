@@ -26,7 +26,8 @@ beforeEach(()=>{vi.useFakeTimers({toFake:['Date']});vi.setSystemTime(new Date('2
 afterEach(()=>{scheduler.stopScheduler();scheduler.setScheduleAuthorityStore(null);store.close();vi.restoreAllMocks();vi.useRealTimers();rmSync(root,{recursive:true,force:true});});
 function run(openId:string|undefined,unionId:string|undefined,reply=vi.fn(async()=>{})){
   const scope={scheduler,scheduleStore,canOperate,getBot,bytecloudBrokerEnabled,localeForBot:()=> 'zh',scheduleTimeZone:()=> 'UTC',
-    sessionKey:(r:string,a:string)=>a+':'+r,resolveScheduleWorkingDir:()=>root,expandHome:(d:string)=>d,t:(key:string)=>key,logger:{info:()=>{}}};
+    sessionKey:(r:string,a:string)=>a+':'+r,resolveScheduleWorkingDir:()=>root,expandHome:(d:string)=>d,t:(key:string)=>key,logger:{info:()=>{}},
+    worktreeNoticeRedacted:()=>false,scrubWorktreeNoticeText:(_app:string,text:string)=>text};
   const fn=new Function('scope',`with(scope){${code}}`)(scope);
   return fn('每小时查询服务','om_root','oc_target',{activeSessions:new Map(),sessionReply:reply},APP,openId,unionId);
 }

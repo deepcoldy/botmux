@@ -184,7 +184,7 @@ import {
   buildWorktreeCleanupResultCard,
   buildWorktreeCleanupRunningCard,
 } from './dismiss-card.js';
-import { runWorktreeCleanupJob } from '../../core/worktree-cleanup-run.js';
+import { runWorktreeCleanupJob, scrubWorktreeCleanupError } from '../../core/worktree-cleanup-run.js';
 import { isRemoteBackendSession, resolvePairedSpawnBackendType } from '../../core/persistent-backend.js';
 import { sessionConfiguredRuntimeDisplayName } from '../../core/cli-runtime-display.js';
 import { worktreeSlugFromContextAI } from '../../services/worktree-slug-ai.js';
@@ -2441,7 +2441,20 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       afterAck: async () => {
         const results = [];
         for (const id of ids) results.push({ id, run: await runWorktreeCleanupJob(larkAppId, id) });
-        const resultCard = buildWorktreeCleanupResultCard(results, loc);
+        const chatId = data?.context?.open_chat_id;
+        // A callback can update an existing card without proving it is still in the original DM.
+        const chatType = cardMessageId
+          ? (chatId ? activeSessions.get(sessionKey(chatId, larkAppId))?.chatType : undefined)
+          : 'p2p';
+        const redact = worktreeNoticeRedacted(larkAppId, chatType, operatorOpenId);
+        const cardJson = buildWorktreeCleanupResultCard(results, loc, run => scrubWorktreeCleanupError(
+          run,
+          (text, ...literalPaths) => redact ? scrubWorktreeNoticeText(larkAppId, text, undefined, loc, literalPaths) : text,
+        ));
+        const resultCard = scrubWorktreeCardForAudience(
+          larkAppId, chatType, operatorOpenId, cardJson, undefined, loc,
+          results.flatMap(({ run }) => 'dir' in run ? [run.dir] : []),
+        );
         if (cardMessageId) await updateMessage(larkAppId, cardMessageId, resultCard);
         else await sendUserMessage(larkAppId, operatorOpenId, resultCard, 'interactive');
       },
@@ -2992,12 +3005,18 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       logger.info(`[group-create-card] blocked card action for unauthorized operator: ${operatorOpenId}`);
       return { toast: { type: 'error', content: t('card.group_create.need_auth', undefined, loc) } };
     }
+    const callbackChatType = data?.context?.open_chat_id === form.sourceChatId ? form.sourceChatType : undefined;
+    const scrubFor = (chatType: typeof callbackChatType) => (text: string, ...literalPaths: Array<string | undefined>) =>
+      worktreeNoticeRedacted(larkAppId, chatType, operatorOpenId)
+        ? scrubWorktreeNoticeText(larkAppId, text, undefined, loc, literalPaths)
+        : text;
+    const scrubCallback = scrubFor(callbackChatType);
     if (value.action === GROUP_CREATE_DIR_ACTION) {
       const raw = typeof action?.option === 'string' ? action.option.trim() : '';
       const dir = validateWorkingDir(raw, loc);
-      if (!dir.ok) return { toast: { type: 'error', content: dir.error } };
+      if (!dir.ok) return { toast: { type: 'error', content: scrubCallback(dir.error, dir.path) } };
       selectGroupCreateDir(form, dir.resolvedPath);
-      return { toast: { type: 'success', content: t('card.group_create.dir_selected', { dir: dir.resolvedPath }, loc) } };
+      return { toast: { type: 'success', content: t('card.group_create.dir_selected', { dir: scrubCallback(dir.resolvedPath, dir.resolvedPath) }, loc) } };
     }
     if (value.action === GROUP_CREATE_MODE_ACTION) {
       const mode = action?.option;
@@ -3013,7 +3032,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     let workingDir = form.selectedDir;
     if (typedDir) {
       const dir = validateWorkingDir(typedDir, loc);
-      if (!dir.ok) return { toast: { type: 'error', content: dir.error } };
+      if (!dir.ok) return { toast: { type: 'error', content: scrubCallback(dir.error, dir.path) } };
       workingDir = dir.resolvedPath;
     }
     const branch = String(fv.group_branch ?? '').trim();
@@ -3065,12 +3084,16 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         // after the callback ACK. If the card cannot be sent, keep the form and
         // fall back to the text receipt under it.
         try {
-          await sessionReply(form.rootId, buildGroupCreatedCard(created, loc), 'interactive');
+          const card = buildGroupCreatedCard(created, loc, scrubFor(form.sourceChatType));
+          await sessionReply(form.rootId, card, 'interactive');
           deferRepoCardWithdraw(larkAppId, cardMessageId);
         } catch (err) {
           logger.warn(`[group-create-card] result card failed: ${err instanceof Error ? err.message : String(err)}`);
           if (cardMessageId) {
-            try { await replyMessage(larkAppId, cardMessageId, slashGroupReceiptText(created, loc), 'text', false); }
+            try {
+              const text = slashGroupReceiptText(created, loc, scrubCallback);
+              await replyMessage(larkAppId, cardMessageId, text, 'text', false);
+            }
             catch (replyErr) { logger.warn(`[group-create-card] receipt reply failed: ${replyErr instanceof Error ? replyErr.message : String(replyErr)}`); }
           }
         }

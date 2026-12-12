@@ -111,7 +111,10 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
   },
   {
     id: 'working-dir', tab: 'common', titleKey: 'botDefaults.sectionWorkingDir',
-    fieldKeys: ['botDefaults.groupWorkingDir', 'botDefaults.autoWorktree', 'botDefaults.autoWorktreeNotify', 'botDefaults.workingDirField', 'botDefaults.oncallTraceDirField'],
+    fieldKeys: [
+      'botDefaults.groupWorkingDir', 'botDefaults.autoWorktree', 'botDefaults.autoWorktreeNotify',
+      'botDefaults.workingDirField', 'botDefaults.oncallTraceDirField', 'botDefaults.oncallTraceBytedcli',
+    ],
   },
   {
     id: 'oncall-owner-group-follow', tab: 'oncall', titleKey: 'botDefaults.oncallV2FollowSection',
@@ -636,7 +639,7 @@ export type BotDefaultsRow = {
   agentSelectionKey?: string;
   /** CLI config profile dir (claude-code: CLAUDE_CONFIG_DIR); null/absent = CLI default. */
   cliConfigDir?: string | null;
-  defaultOncall?: { enabled?: boolean; workingDir?: string; since?: number; traceDir?: string };
+  defaultOncall?: { enabled?: boolean; workingDir?: string; since?: number; traceDir?: string; traceBytedcli?: boolean };
   defaultWorkingDir?: string | null;
   /** 「仓库选择卡片」形态的工作目录，与 defaultWorkingDir 互斥。 */
   workingDir?: string | null;
