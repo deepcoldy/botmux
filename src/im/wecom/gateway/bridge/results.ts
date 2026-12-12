@@ -61,7 +61,7 @@ async function markTopicDone(bridge: WecomBridge, task: Task): Promise<void> {
       updateTopicTicket.call(bridge, ticket.ticketId, {
         status: task.stopRequested ? 'waiting' : 'done',
         ...(task.result ? { summary: task.result } : {}),
-      });
+      }, ticket.topicId);
     }
     task.topicTicketSettled = true;
     bridge.save();

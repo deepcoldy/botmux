@@ -139,7 +139,9 @@ async function expandChatRecords(
       }
     }
     if (rendered) {
-      content = content.replace(`\${inline_chat_record:${placeholder}}`, `\n${rendered}\n`);
+      // 函数式替换：rendered 是用户聊天原文，可能含 `$&`/`$1` 等替换特殊序列，
+      // 字符串替换会把它们解释成匹配子串/捕获组，破坏正文。
+      content = content.replace(`\${inline_chat_record:${placeholder}}`, () => `\n${rendered}\n`);
     }
   }
   return renderWecomTopicContent({ ...node, content });

@@ -231,13 +231,18 @@ export function findTopicTicket(this: WecomBridge, ticketId: string): WecomTopic
   return undefined;
 }
 
-/** 更新工单状态/摘要（`botmux send --response-kind final` 之后由网关调用）。 */
+/** 更新工单状态/摘要（`botmux send --response-kind final` 之后由网关调用）。
+ *  工单号只在频道内唯一：必须带 topicId 在该频道内查找，否则两个频道的
+ *  T-1 会让后完成的任务回写到先遍历到的另一个频道的工单上。 */
 export function updateTopicTicket(
   this: WecomBridge,
   ticketId: string,
   patch: { status?: WecomTopicTicket['status']; summary?: string },
+  topicId?: string,
 ): boolean {
-  const ticket = findTopicTicket.call(this, ticketId);
+  const ticket = topicId
+    ? topicTickets(this, topicId).find(item => item.ticketId === ticketId)
+    : findTopicTicket.call(this, ticketId);
   if (!ticket) return false;
   if (patch.status) ticket.status = patch.status;
   if (patch.summary !== undefined) {

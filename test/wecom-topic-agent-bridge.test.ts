@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WecomBridge, type WecomCore } from '../src/im/wecom/gateway/bridge.js';
 import { normalizeWecomTopicAgentConfig } from '../src/im/wecom/gateway/topic-agent/router.js';
-import { ensureTopicTicketForPost, routeTopicInbound } from '../src/im/wecom/gateway/bridge/topic-agent.js';
+import { ensureTopicTicketForPost, routeTopicInbound, updateTopicTicket } from '../src/im/wecom/gateway/bridge/topic-agent.js';
 import type { WecomInboundMessage } from '../src/im/wecom/protocol/types.js';
 import {
   __resetNativeGatewaySendsForTest,
@@ -244,5 +244,23 @@ describe('工单的生命周期（端到端：受理 → 投递 → 继续）', 
       await restarted.bridge.tick();
       expect(posted).toBe(1);
     } finally { hanging.cleanup(); __resetNativeGatewaySendsForTest(); }
+  });
+});
+
+describe('工单号只在频道内唯一', () => {
+  it('两个频道各有 T-1 时，按频道回写不会改错另一个频道的工单', () => {
+    const { bridge, cleanup } = setup();
+    try {
+      bridge.state.topicTickets = {
+        chA: [{ ticketId: 'T-1', topicId: 'chA', postId: 'pA', title: 'A', status: 'running', createdAt: 1, updatedAt: 1, lastRoutedAt: 1 }],
+        chB: [{ ticketId: 'T-1', topicId: 'chB', postId: 'pB', title: 'B', status: 'running', createdAt: 1, updatedAt: 1, lastRoutedAt: 1 }],
+      };
+      const ok = updateTopicTicket.call(bridge, 'T-1', { status: 'done', summary: 'B 的结论' }, 'chB');
+      expect(ok).toBe(true);
+      expect(bridge.state.topicTickets!.chA[0].status).toBe('running');
+      expect(bridge.state.topicTickets!.chA[0].summary).toBeUndefined();
+      expect(bridge.state.topicTickets!.chB[0].status).toBe('done');
+      expect(bridge.state.topicTickets!.chB[0].summary).toBe('B 的结论');
+    } finally { cleanup(); }
   });
 });

@@ -226,6 +226,39 @@ describe('频道里的聊天记录', () => {
     expect(received[0].forwardedChatRecord).toBe(true);
   });
 
+  it('展开的聊天记录里的 $& 等替换序列按原文保留', async () => {
+    // 回归：替换串曾是字符串，`$&` 被 String.replace 解释成整个匹配，正文被污染。
+    const { deps: d, received } = deps({
+      request: (async (path: string) => {
+        if (path === 'get_post_list') {
+          return {
+            errcode: 0,
+            post_list: [{
+              post_id: POST,
+              content: '${inline_chat_record:cr-dollar}',
+              creator: { type: 0, userid: 'user-1' },
+              inline_chat_record_list: [{ placeholder: 'cr-dollar', chat_record_id: 'cr-2' }],
+            }],
+          };
+        }
+        if (path === 'get_chat_record') {
+          return {
+            errcode: 0,
+            merged_msg: { msg_item: [
+              { from: { name: 'Carol' }, msgtype: 'text', text: { content: '报价 $& 与 $100' } },
+            ] },
+          };
+        }
+        return { errcode: 0 };
+      }) as unknown as WecomTopicDeps['request'],
+    });
+
+    await handleWecomTopicEvent(event(), d);
+
+    expect(received[0].text).toContain('Carol: 报价 $& 与 $100');
+    expect(received[0].text).not.toContain('inline_chat_record:cr-dollar');
+  });
+
   it('拉取聊天记录失败时保留原正文并继续投递', async () => {
     const { deps: d, received } = deps({
       request: (async (path: string) => {

@@ -257,6 +257,22 @@ describe('/stop 与排队中的消息', () => {
     } finally { cleanup(); }
   });
 
+  it.each([
+    ['零宽空格', '@机器人' + String.fromCharCode(0x200b) + '/stop'],
+    ['普通空格', '@机器人 /stop'],
+  ])('频道里带 @ 前缀的 /stop（%s）仍被识别为停止命令', async (_label, text) => {
+    const { bridge, interrupt, replies, cleanup } = harness({ running: true });
+    try {
+      await bridge.receive(topicMessage('post-1', 'm1', '第一条'));
+      await bridge.tick();
+      await bridge.receive(topicMessage('post-1', 'stop', text));
+      expect(interrupt.mock.calls.map(call => call[1])).toEqual(['t1']);
+      expect(replies.some(item => item.includes('已请求停止'))).toBe(true);
+      // 命令没有被当成一条新的 CLI 任务。
+      expect(Object.values(bridge.state.tasks)).toHaveLength(1);
+    } finally { cleanup(); }
+  });
+
   it('只停自己的：同一帖子里别人排队的消息不受影响', async () => {
     const { bridge, cleanup } = harness({ running: true });
     try {
