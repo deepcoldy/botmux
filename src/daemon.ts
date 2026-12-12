@@ -9234,6 +9234,7 @@ function internalParentWaitRuntime(): InternalParentWaitCoordinator {
     },
     dispatchWake: async (record, controls) => {
       let refused = false, dispatched = false;
+      let stillAdmitted = () => false;
       const snapshot = new InternalTaskRuntimeStore(config.session.dataDir, record.turn.larkAppId).snapshot(record.parentTaskId);
       const wakeStillCurrent = () => store.isCurrentWakeOwner(record.turn) && new InternalTaskRuntimeStore(config.session.dataDir, record.turn.larkAppId).pendingActions(record.parentTaskId).some(a => a.id === record.wake?.intentId && a.planRevision === record.planRevision);
       if (!wakeStillCurrent()) return 'refused';
@@ -9259,15 +9260,19 @@ function internalParentWaitRuntime(): InternalParentWaitCoordinator {
           const person = await resolveWebhookUserIdentity(record.turn.larkAppId, runAs);
           if (!person.ok) return person;
           const ds = findActiveBySessionId(record.turn.sessionId);
-          const chatType = ds?.larkAppId === record.turn.larkAppId && ds.chatId === chatId ? ds.chatType : undefined;
-          return person.openId === runAs && evaluateTalk(record.turn.larkAppId, chatId, person.openId,
-            undefined, person.unionId, chatType).allowed ? person : { ok: false, reason: 'not_allowed' };
+          if (person.openId !== runAs) return { ok: false, reason: 'not_allowed' };
+          const mode = ds?.larkAppId === record.turn.larkAppId && ds.chatId === chatId && ds.chatType
+            ? ds.chatType : await getChatModeStrict(record.turn.larkAppId, chatId);
+          if (mode !== 'group' && mode !== 'topic' && mode !== 'p2p') return { ok: false, reason: 'unresolved' };
+          stillAdmitted = () => evaluateTalk(record.turn.larkAppId, chatId, person.openId,
+            undefined, person.unionId, mode === 'p2p' ? 'p2p' : 'group').allowed;
+          return stillAdmitted() ? person : { ok: false, reason: 'not_allowed' };
         } }, {
         stableTurnId: controls.stableTurnId, queueAfterActiveTurn: true,
         authenticatedCreator: { larkAppId: record.turn.larkAppId, openId: record.origin.requesterOpenId, senderType: 'user', evidenceId: record.origin.sourceMessageId },
         beforeDispatch: context => {
           sessionContractStore(config.session.dataDir,record.turn.larkAppId).ensure({appId:record.turn.larkAppId,sessionId:context.sessionId});
-          if (!wakeStillCurrent() || !controls.beforeDispatch({...context,dispatchAttempt:1,bootId:internalParentRecoveryBootId})) throw new Error('internal parent wake deferred');
+          if (!wakeStillCurrent() || !stillAdmitted() || !controls.beforeDispatch({...context,dispatchAttempt:1,bootId:internalParentRecoveryBootId})) throw new Error('internal parent wake deferred');
           dispatched = true; return {dispatchAttempt:1};
         },
         onDispatchRefused: () => { refused = true; },

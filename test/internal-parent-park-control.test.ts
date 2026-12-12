@@ -67,6 +67,7 @@ it('only a native interrupt for the same Codex session, turn, generation and bin
     sourceTurnId: request.execution.nativeTurnId, sourceSessionId: request.execution.nativeSessionId };
   const settled = vi.fn();
   const pending = control.request(request).then(settled);
+  control.codexInterrupted({ ...event, kind: 'user' }, 3, 'binding');
   control.codexInterrupted({ ...event, sourceTurnId: 'other' }, 3, 'binding');
   control.codexInterrupted({ ...event, sourceSessionId: 'other' }, 3, 'binding');
   control.codexInterrupted({ ...event, terminalErrorCode: 'codex_turn_aborted:unknown' }, 3, 'binding');

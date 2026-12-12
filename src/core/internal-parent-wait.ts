@@ -382,13 +382,19 @@ export class InternalParentWaitStore {
       return { ...previous, phase: 'delivered', updatedAt: now, delivery: { messageId: receipt.messageId, deliveredAt: now } };
     });
   }
-  isAcceptedWake(key: InternalWaitTurn, workerGeneration?: number): boolean {
+  isAcceptedWake(key: InternalWaitTurn, workerGeneration?: number,
+    onCorrupt: (path: string, error: unknown) => void = path => console.warn('[internal-parent] corrupt wait retained', path)): boolean {
     if (!/^trg_runas_internal_[a-f0-9]{64}$/.test(key.turnId) || key.dispatchAttempt === undefined) return false;
-    const matches = this.listActive(undefined, true).filter(record => record.turn.larkAppId === key.larkAppId
-      && record.phase === 'resumed' && record.wake?.stableTurnId === key.turnId && record.wake.acceptedAt
+    const accepted = (record: InternalParentWaitRecord) => record.turn.larkAppId === key.larkAppId
+      && record.phase === 'resumed' && record.wake?.stableTurnId === key.turnId && !!record.wake.acceptedAt
       && record.wake.execution?.sessionId === key.sessionId && record.wake.execution.dispatchAttempt === key.dispatchAttempt
-      && (workerGeneration === undefined || workerGeneration === record.wake.execution.workerGeneration));
-    return matches.length === 1 && this.isCurrentWakeOwner(matches[0].turn);
+      && (workerGeneration === undefined || workerGeneration === record.wake.execution.workerGeneration);
+    const matches = this.listActive(onCorrupt, true).filter(accepted);
+    if (matches.length !== 1) return false;
+    // The projection can be cancelled or replaced between the scan and the
+    // ownership read. Revalidate the full live record under the ownership lookup.
+    const owner = this.currentOwner(matches[0]);
+    return !!owner && JSON.stringify(tuple(owner.turn)) === JSON.stringify(tuple(matches[0].turn)) && accepted(owner);
   }
   ownsDelivery(key: InternalWaitTurn): boolean {
     const row = this.read(key); return !!row && row.phase !== 'aborted' && row.phase !== 'delivered';

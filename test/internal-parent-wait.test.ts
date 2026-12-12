@@ -182,8 +182,8 @@ it('recovers interrupted initial archive creation but refuses loss of a committe
  expect(store.read(second.turn)?.phase).toBe('stopping');
 });
 
-it('distinguishes an accepted internal wake from a meeting dispatch or forged prefix', async () => {
-  const { store, coordinator } = fixture();
+it.each(['delivered', 'cancelled', 'replaced', 'concurrent cancellation'])('rejects a forged or %s internal wake', async state => {
+  const { store, coordinator, dir } = fixture();
   await coordinator.park(request);
   store.queueWake(request.turn, 'result');
   const turnId = store.read(request.turn)!.wake!.stableTurnId;
@@ -191,11 +191,24 @@ it('distinguishes an accepted internal wake from a meeting dispatch or forged pr
   expect(store.isAcceptedWake(target)).toBe(false);
   expect(store.claimWake(request.turn, turnId)).toBe(true);
   store.recordWakeAcceptance(request.turn, turnId, { sessionId: target.sessionId, dispatchAttempt: 1, workerGeneration: 8 });
-  expect(store.isAcceptedWake(target, 8)).toBe(true);
+  const corrupt = vi.fn();
+  writeFileSync(join(dir, 'internal-parent-wait-v1', `${'c'.repeat(64)}.json`), '{');
+  expect(store.isAcceptedWake(target, 8, corrupt)).toBe(true);
+  expect(corrupt).toHaveBeenCalledTimes(1);
   expect(store.isAcceptedWake(target, 7)).toBe(false);
   expect(store.isAcceptedWake({ ...target, sessionId: 'other' })).toBe(false);
   expect(store.isAcceptedWake({ ...target, larkAppId: 'other' })).toBe(false);
   expect(store.isAcceptedWake({ ...target, dispatchAttempt: 2 })).toBe(false);
-  store.markDelivered(request.turn, { ...request.origin, messageId: 'delivered' });
+  const otherTurn = turnId.slice(0, -1) + (turnId.endsWith('0') ? '1' : '0');
+  expect(store.isAcceptedWake({ ...target, turnId: otherTurn })).toBe(false);
+  if (state === 'concurrent cancellation') {
+    const readOwner = store.currentOwner.bind(store);
+    vi.spyOn(store, 'currentOwner').mockImplementationOnce(record => {
+      new InternalParentWaitStore(dir).markCancelled(request.turn);
+      return readOwner(record);
+    });
+  } else if (state === 'cancelled') store.markCancelled(request.turn);
+  else if (state === 'replaced') store.prepare({ ...request, planRevision: 2, turn: { ...request.turn, turnId: 'new-owner' } });
+  else store.markDelivered(request.turn, { ...request.origin, messageId: 'delivered' });
   expect(store.isAcceptedWake(target)).toBe(false);
 });
