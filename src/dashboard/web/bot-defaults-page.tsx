@@ -5588,6 +5588,11 @@ export function BotAgentSection(props: {
         setModelBackendVariantTouched(false);
         setTurnTimeoutError(null);
         setDshRuntimeTouched(false);
+        // Re-sync the Qoder draft from the authoritative saved value and clear its
+        // dirty flag; otherwise a second unrelated save keeps sending the mode and
+        // can clobber a change made through /botconfig in between.
+        setQoderPermissionMode(normalizeQoderPermissionMode(res.body.qoderPermissionMode) ?? '');
+        setQoderPermissionModeTouched(false);
         setRuntimeTouched(false);
         setCliSelectionTouched(false);
         const savedWrapperCli = res.body.wrapperCli === undefined

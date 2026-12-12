@@ -1191,3 +1191,92 @@ describe('fetchDetectedModels (fail-soft)', () => {
     expect(await fetchDetectedModels('codex')).toBeNull();
   });
 });
+
+describe('BotAgentSection qoderPermissionMode dirty flag resets after save', () => {
+  const appId = 'cli_qoder_dirty_reset';
+  const originalFetch = globalThis.fetch;
+  let dir: string | undefined;
+  let configPath: string;
+  let server: IpcServerHandle | undefined;
+  let renderer: TestRenderer.ReactTestRenderer | undefined;
+  const saveBodies: Array<Record<string, unknown>> = [];
+
+  afterEach(async () => {
+    if (renderer) act(() => renderer!.unmount());
+    renderer = undefined;
+    if (server) await server.close();
+    server = undefined;
+    setLarkAppId('');
+    __testOnly_resetBotRegistry();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+    dir = undefined;
+    saveBodies.length = 0;
+  });
+
+  it('a second unrelated save omits qoderPermissionMode after the first successful save', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'dashboard-qoder-dirty-'));
+    configPath = join(dir, 'bots.json');
+    vi.stubEnv('BOTS_CONFIG', configPath);
+    writeFileSync(configPath, JSON.stringify([
+      { larkAppId: appId, larkAppSecret: 'fixture', cliId: 'qodercli' },
+    ]));
+    loadBotConfigs().forEach(registerBot);
+    setLarkAppId(appId);
+    server = await startIpcServer({ host: '127.0.0.1', port: 0 });
+    const base = `http://127.0.0.1:${server.port}`;
+    let finishSave: ((result: { status: number; body: unknown }) => void) | undefined;
+    vi.stubGlobal('fetch', (async (url: string, init?: RequestInit) => {
+      const path = String(url);
+      if (path === `/api/bots/${appId}/agent` && init?.method === 'PUT') {
+        saveBodies.push(JSON.parse(String(init.body)));
+        const response = await originalFetch(`${base}/api/bot-agent`, init);
+        finishSave?.({ status: response.status, body: await response.clone().json() });
+        return response;
+      }
+      if (path.startsWith('/api/cli-options/models')) {
+        return new Response(JSON.stringify({ models: [] }), { status: 200 });
+      }
+      if (path.startsWith('/api/cli-options/availability')) {
+        return new Response(JSON.stringify({ status: 'unknown' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as typeof fetch);
+
+    const bot = loadBotConfigs()[0]!;
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(BotAgentSection, {
+        bot: { ...bot, agentSelectionKey: bot.cliId } as BotDefaultsRow,
+        sessionFallback: bot.cliId!,
+        cliState: {
+          options: [{ id: 'qodercli', label: 'qodercli', modelChoices: [] }],
+          ttadkModelDefault: '',
+          ttadkModelSuggestions: [],
+        },
+        patchBot: () => undefined,
+      }));
+    });
+
+    const qoderMenu = () => renderer!.root.findByProps({ id: 'bd-menu-agentQoderPermissionMode' });
+    act(() => qoderMenu().props.onChange('acceptEdits'));
+
+    let completed = new Promise<{ status: number; body: unknown }>(resolve => { finishSave = resolve; });
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-action': 'save-agent' }).props.onClick();
+      expect(await completed).toMatchObject({ status: 200, body: { ok: true } });
+    });
+    expect(saveBodies).toHaveLength(1);
+    expect(saveBodies[0]).toMatchObject({ qoderPermissionMode: 'acceptEdits' });
+
+    // A second save with no further edit must not re-send the mode: the dirty
+    // flag was cleared on the first successful response.
+    completed = new Promise(resolve => { finishSave = resolve; });
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-action': 'save-agent' }).props.onClick();
+      expect(await completed).toMatchObject({ status: 200, body: { ok: true } });
+    });
+    expect(saveBodies).toHaveLength(2);
+    expect(Object.prototype.hasOwnProperty.call(saveBodies[1], 'qoderPermissionMode')).toBe(false);
+  });
+});

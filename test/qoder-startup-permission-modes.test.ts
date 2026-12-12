@@ -1,9 +1,11 @@
 import { execFileSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
-  cpSync,
+  copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -165,6 +167,12 @@ describe('qoder-permission-mode shared leaf', () => {
 
     for (const invalid of [undefined, null, '', '   ', 'bogus', 'full', 'smart', 123, true, {}, []]) {
       expect(normalizeQoderPermissionMode(invalid)).toBeUndefined();
+    }
+
+    // Prototype-chain keys must not resolve to inherited Object members
+    // (constructor / __proto__), which are truthy but are not permission modes.
+    for (const poison of ['constructor', '__proto__', 'CONSTRUCTOR']) {
+      expect(normalizeQoderPermissionMode(poison)).toBeUndefined();
     }
   });
 
@@ -337,6 +345,7 @@ describe('bot registry, validation, and core-only bot profile', () => {
   });
 
   it('fails closed to default for a present-but-unrecognized mode instead of escalating to legacy yolo', () => {
+    const dir = makeTempDir();
     // A typo'd intended safe mode must not be conflated with "unset" and then
     // resolve to the most permissive legacy default (yolo).
     const typo = parseBotConfigsFromText(JSON.stringify([
@@ -350,6 +359,19 @@ describe('bot registry, validation, and core-only bot profile', () => {
     ]));
     expect(junk.find(b => b.larkAppId === 'app_junk')?.qoderPermissionMode).toBe('default');
 
+    // Prototype-chain poison keys must also fail closed to default, never yolo.
+    for (const poison of ['constructor', '__proto__']) {
+      const parsedPoison = parseBotConfigsFromText(JSON.stringify([
+        { larkAppId: `app_proto_${poison}`, larkAppSecret: 'secret', cliId: 'qodercli', qoderPermissionMode: poison },
+      ]));
+      expect(parsedPoison[0]?.qoderPermissionMode).toBe('default');
+      const poisonArgs = createQodercliAdapter('/bin/true').buildArgs({
+        sessionId: 'sess-proto', resume: false, workingDir: dir, promptInjection: 'none' as const,
+        qoderPermissionMode: parsedPoison[0]?.qoderPermissionMode,
+      });
+      expect(permissionModeArg(poisonArgs)).toBe('default');
+    }
+
     // Absent / empty stay "unset" so the legacy yolo/default parity is preserved.
     for (const raw of [undefined, '', '   ']) {
       const parsed = parseBotConfigsFromText(JSON.stringify([
@@ -359,7 +381,6 @@ describe('bot registry, validation, and core-only bot profile', () => {
     }
 
     // End-to-end through the real adapter: the typo'd config emits default, never yolo.
-    const dir = makeTempDir();
     const parsedTypo = parseBotConfigsFromText(JSON.stringify([
       { larkAppId: 'app_typo_e2e', larkAppSecret: 'secret', cliId: 'qodercli', qoderPermissionMode: 'acceptEdit' },
     ]))[0]!;
@@ -689,7 +710,56 @@ describe('dashboard PUT /api/bot-agent tri-state and bot-defaults UI projection'
 const realQoderBin = findRealQodercli();
 const sourceQoderAuthDir = process.env.BOTMUX_REAL_QODER_AUTH_DIR?.trim()
   || join(homedir(), '.qoder', '.auth');
-const canRunRealQoderE2E = Boolean(realQoderBin && existsSync(sourceQoderAuthDir));
+
+/**
+ * The E2E must never let Qoder write tokens back to the real auth directory.
+ * `cpSync(..., { recursive: true })` keeps symlinks as links (dereference
+ * defaults to false), so a symlinked `.auth` root or token entry would make the
+ * temp QODER_CONFIG_DIR point at real credentials. Walk with lstat and require
+ * every entry to be a regular directory/file; any symlink makes the tree unsafe
+ * to isolate and the E2E is skipped rather than copying through it.
+ */
+function authTreeIsRegularFilesystem(root: string): boolean {
+  let st;
+  try { st = lstatSync(root); } catch { return false; }
+  if (st.isSymbolicLink() || !st.isDirectory()) return false;
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    const full = join(root, entry.name);
+    if (entry.isSymbolicLink()) return false;
+    if (entry.isDirectory()) {
+      if (!authTreeIsRegularFilesystem(full)) return false;
+    } else if (!entry.isFile()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Materialize regular auth files by content (never symlinks) into dest. */
+function materializeAuthRegularFiles(src: string, dest: string): boolean {
+  const st = lstatSync(src);
+  if (st.isSymbolicLink() || !st.isDirectory()) return false;
+  mkdirSync(dest, { recursive: true });
+  for (const entry of readdirSync(src, { withFileTypes: true })) {
+    const s = join(src, entry.name);
+    const d = join(dest, entry.name);
+    if (entry.isSymbolicLink()) return false;
+    if (entry.isDirectory()) {
+      if (!materializeAuthRegularFiles(s, d)) return false;
+    } else if (entry.isFile()) {
+      copyFileSync(s, d);
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+const canRunRealQoderE2E = Boolean(
+  realQoderBin
+  && existsSync(sourceQoderAuthDir)
+  && authTreeIsRegularFilesystem(sourceQoderAuthDir),
+);
 
 describe.skipIf(!canRunRealQoderE2E)('real qodercli --acp E2E startup permission modes', () => {
   async function launchAndObserveMode(mode: QoderPermissionMode): Promise<string | undefined> {
@@ -698,8 +768,10 @@ describe.skipIf(!canRunRealQoderE2E)('real qodercli --acp E2E startup permission
     const workDir = join(root, 'workspace');
     mkdirSync(cfgDir, { recursive: true });
     mkdirSync(workDir, { recursive: true });
-    // Read-only copy of .auth into an isolated temp QODER_CONFIG_DIR; never mutate ~/.qoder.
-    cpSync(sourceQoderAuthDir, join(cfgDir, '.auth'), { recursive: true });
+    // Materialize .auth as regular files into an isolated temp QODER_CONFIG_DIR;
+    // never follow/copy symlinks so a token refresh cannot write real credentials.
+    const authDest = join(cfgDir, '.auth');
+    expect(materializeAuthRegularFiles(sourceQoderAuthDir, authDest)).toBe(true);
 
     const adapter = createQodercliAdapter(realQoderBin!);
     const args = adapter.buildArgs({

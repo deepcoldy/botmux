@@ -47,6 +47,10 @@ export function normalizeQoderPermissionMode(raw: unknown): QoderPermissionMode 
   if (typeof raw !== 'string') return undefined;
   const key = raw.trim().toLowerCase();
   if (!key) return undefined;
+  // Own-key lookup only: a plain object inherits `constructor` / `__proto__`
+  // (and, for exact-case keys, other Object.prototype members), which are
+  // truthy but are not modes and must not be treated as a recognized alias.
+  if (!Object.prototype.hasOwnProperty.call(QODER_PERMISSION_MODE_ALIASES, key)) return undefined;
   return QODER_PERMISSION_MODE_ALIASES[key];
 }
 
