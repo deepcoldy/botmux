@@ -253,6 +253,11 @@ rl.on('line', (line) => {
     cancelCount++;
     log({ type: 'cancel_seen', count: cancelCount, queuedCount: queuedPrompts.length });
 
+    // These scenarios deliberately never settle a cancel (deadline / drain / count).
+    if (scenario === 'cancel-hang' || scenario === 'cancel-drain-hold' || scenario === 'promo-abort-count') {
+      return;
+    }
+
     if (scenario === 'ooo-cancel-keep-head') {
       // Real qodercli 1.1.104 behavior: queued P2 settles with cancelled BEFORE P1 finishes!
       // P1 keeps streaming and finishes with end_turn.
@@ -418,6 +423,39 @@ rl.on('line', (line) => {
             { id: p2.id, result: { stopReason: 'end_turn' } },
           ]);
         }
+      }
+      return;
+    }
+
+    if (scenario === 'metadata-carryover') {
+      queuedPrompts.push(entry);
+      if (text === 'P1') {
+        sendBatch([
+          { method: 'session/update', params: { sessionId: entry.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'p1' } } } },
+          { method: 'session/update', params: { sessionId: entry.sessionId, update: { sessionUpdate: 'usage_update', used: 11, size: 1000 } } },
+          { method: 'session/update', params: { sessionId: entry.sessionId, update: { sessionUpdate: 'session_info_update', title: 'TITLE-P1' } } },
+          { id: msg.id, result: { stopReason: 'end_turn' } },
+        ]);
+      } else {
+        // P2 emits no metadata: it must still carry the latest snapshots.
+        send({ method: 'session/update', params: { sessionId: entry.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'p2' } } } });
+        send({ id: msg.id, result: { stopReason: 'end_turn' } });
+      }
+      return;
+    }
+
+    if (scenario === 'cancel-hang' || scenario === 'cancel-drain-hold') {
+      // Hold every prompt and never answer cancellation (deadline / drain barrier).
+      queuedPrompts.push(entry);
+      return;
+    }
+
+    if (scenario === 'promo-abort-count') {
+      queuedPrompts.push(entry);
+      if (queuedPrompts.length === 3) {
+        const p1 = queuedPrompts.shift();
+        send({ method: 'session/update', params: { sessionId: p1.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'P1' } } } });
+        send({ id: p1.id, result: { stopReason: 'end_turn' } });
       }
       return;
     }
@@ -959,6 +997,155 @@ describe('QoderAcpSession native promptQueueing capability & FIFO pipeline', () 
       expect(r2.sessionInfo?.title).toBe('TITLE-P2');
     } finally {
       await session.close(false);
+    }
+  });
+
+  it('carries the latest session metadata into a later turn that emits none (serial carryover)', async () => {
+    const f = createFixture('metadata-carryover');
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 60_000,
+    });
+
+    try {
+      await session.open();
+      const r1 = await session.runTurn({ content: 'P1' });
+      expect(r1.latestUsage?.used).toBe(11);
+      expect(r1.sessionInfo?.title).toBe('TITLE-P1');
+
+      const r2 = await session.runTurn({ content: 'P2' });
+      expect(r2.latestUsage?.used).toBe(11);
+      expect(r2.sessionInfo?.title).toBe('TITLE-P1');
+    } finally {
+      await session.close(false);
+    }
+  });
+
+  it('treats an abort of the head as a whole-batch drain and keeps a later turn working', async () => {
+    const f = createFixture('ooo-cancel-keep-head');
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 60_000,
+    });
+    const settle = <T>(p: Promise<T>) => p.then(
+      value => ({ ok: true as const, value }),
+      error => ({ ok: false as const, error: error instanceof Error ? error.message : String(error) }),
+    );
+
+    try {
+      await session.open();
+      const headAbort = new AbortController();
+      const p1 = settle(session.runTurn({ content: 'head-p1' }, headAbort.signal));
+      const p2 = settle(session.runTurn({ content: 'queued-p2' }));
+      await waitFor(() => f.readLog().filter(e => e.message?.method === 'session/prompt').length === 2);
+
+      headAbort.abort();
+      const [a, b] = await Promise.all([p1, p2]);
+      expect(a.ok).toBe(false);
+      if (!a.ok) expect(a.error).toContain('qoder_acp_aborted');
+      expect(b.ok).toBe(true);
+      if (b.ok) expect(b.value.stopReason).toBe('cancelled');
+
+      // The batch drained; a later turn still succeeds (reconnect transparently
+      // if the conservative abort path tore the warm process down).
+      const r3 = await session.runTurn({ content: 'after-cancel' });
+      expect(r3.content).toBe('warm-p3-ok');
+    } finally {
+      await session.close(false);
+    }
+  });
+
+  it('does not leave a queued abort pending forever: the drain deadline settles the batch', async () => {
+    const f = createFixture('cancel-hang');
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 60_000,
+      cancelGraceTimeoutMs: 60,
+    });
+
+    try {
+      await session.open();
+      const p1 = session.runTurn({ content: 'P1' });
+      p1.catch(() => {});
+      const p2Abort = new AbortController();
+      const p2 = session.runTurn({ content: 'P2' }, p2Abort.signal);
+      p2.catch(() => {});
+      await waitFor(() => f.readLog().filter(e => e.message?.method === 'session/prompt').length === 2);
+
+      p2Abort.abort();
+      await expect(p2).rejects.toThrow();
+      await expect(p1).rejects.toThrow();
+    } finally {
+      await session.close(false).catch(() => {});
+    }
+  });
+
+  it('rejects a new turn with qoder_acp_busy while a cancellation drain is in progress', async () => {
+    const f = createFixture('cancel-drain-hold');
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 60_000,
+    });
+
+    try {
+      await session.open();
+      const p1 = session.runTurn({ content: 'P1' });
+      p1.catch(() => {});
+      const p2 = session.runTurn({ content: 'P2' });
+      p2.catch(() => {});
+      await waitFor(() => f.readLog().filter(e => e.message?.method === 'session/prompt').length === 2);
+
+      expect(session.cancel()).toBe(true);
+      await expect(session.runTurn({ content: 'P3' })).rejects.toThrow('qoder_acp_busy');
+
+      await session.close(false).catch(() => {});
+      await Promise.allSettled([p1, p2]);
+    } finally {
+      await session.close(false).catch(() => {});
+    }
+  });
+
+  it('writes only one session/cancel when promotion activation aborts the new head', async () => {
+    const f = createFixture('promo-abort-count');
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 60_000,
+    });
+    const settle = <T>(p: Promise<T>) => p.then(
+      value => ({ ok: true as const, value }),
+      error => ({ ok: false as const, error: error instanceof Error ? error.message : String(error) }),
+    );
+
+    try {
+      await session.open();
+      const p2Abort = new AbortController();
+      const p1 = settle(session.runTurn({ content: 'P1' }));
+      const p2 = settle(session.runTurn({
+        content: 'P2',
+        onActivated: () => { p2Abort.abort(); },
+      }, p2Abort.signal));
+      const p3 = settle(session.runTurn({ content: 'P3' }));
+
+      await waitFor(() => f.readLog().some(e => e.type === 'cancel_seen'));
+      // The duplicate (if any) is emitted synchronously inside promotion.
+      await new Promise(resolve => setTimeout(resolve, 50));
+      const cancels = f.readLog().filter(e => e.type === 'cancel_seen');
+      expect(cancels).toHaveLength(1);
+
+      await session.close(false).catch(() => {});
+      await Promise.allSettled([p1, p2, p3]);
+    } finally {
+      await session.close(false).catch(() => {});
     }
   });
 

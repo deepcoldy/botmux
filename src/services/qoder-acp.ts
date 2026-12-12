@@ -989,6 +989,8 @@ interface ActiveTurnState {
   aborted: boolean;
   cancelRequested: boolean;
   cancelReason?: string;
+  /** A coalesced `session/cancel` frame has already been written for this turn. */
+  cancelFrameSent?: boolean;
   activated: boolean;
   closed: boolean;
   interactionPending: boolean;
@@ -1662,24 +1664,55 @@ class QoderAcpConnection {
    *  pipelined) turns so Qoder cancels cooperatively and returns
    *  `{ stopReason: 'cancelled' }` while keeping the connection alive and reusable. */
   cancelActiveTurn(): boolean {
+    return this.requestPipelineCancel('qoder_acp_cancelled');
+  }
+
+  /**
+   * Cancel the whole in-flight pipeline batch. ACP `session/cancel` carries no
+   * turn id and Qoder cancels queued prompts too (observed with qodercli
+   * 1.1.104), so per-turn wire isolation is impossible. We therefore mark every
+   * turn cancelling, abort their input signals, and emit a single coalesced
+   * cancel for the head (which also resolves its pending reverse requests).
+   * One drain deadline is armed on the head; if the server never settles the
+   * batch, it escalates to a connection teardown that rejects every turn.
+   */
+  private requestPipelineCancel(reason: string): boolean {
     const head = this.headTurn();
     if (!head || head.closed) return false;
-    const ok = this.dispatchCancelNotification(head, false);
-    for (let i = 1; i < this.inFlightTurns.length; i++) {
-      const queued = this.inFlightTurns[i]!;
-      if (queued.closed) continue;
-      if (!queued.turnLifetime.signal.aborted) {
-        queued.turnLifetime.abort(new Error('qoder_acp_cancelled'));
+    for (const turn of this.inFlightTurns) {
+      if (turn.closed) continue;
+      turn.cancelRequested = true;
+      turn.cancelReason ??= reason;
+      if (!turn.turnLifetime.signal.aborted) {
+        turn.turnLifetime.abort(new Error(reason));
       }
-      queued.cancelRequested = true;
-      queued.cancelReason ??= 'qoder_acp_cancelled';
     }
-    return ok;
+    if (this.sessionId && !this.failure && !this.wireClosed
+      && !this.child.stdin.destroyed && !this.child.stdin.writableEnded) {
+      try {
+        this.writeCoalescedCancel(head);
+        this.armCancelTimer(head, reason);
+        return true;
+      } catch { /* fall through to fail */ }
+    }
+    this.fail(new Error(reason));
+    return false;
   }
 
   private activateTurn(turn: ActiveTurnState): void {
     if (turn.activated || turn.closed || this.failure || this.wireClosed || this.closingRequested) return;
     turn.activated = true;
+    // Inherit the latest session-scoped snapshots at promotion so a turn that
+    // emits no new metadata still returns the current values (serial carryover).
+    // Later notifications routed to this head overwrite these per-turn copies.
+    // A queued turn that is cancelled out-of-order never reaches activation and
+    // therefore does not inherit the head's snapshot.
+    if (turn.latestUsage === undefined && this.latestUsageSnapshot) {
+      turn.latestUsage = { ...this.latestUsageSnapshot };
+    }
+    if (turn.sessionInfo === undefined && this.sessionInfoSnapshot) {
+      turn.sessionInfo = { ...this.sessionInfoSnapshot };
+    }
     try {
       turn.onActivated?.();
     } catch { /* activation observer must not break pipeline promotion */ }
@@ -1707,6 +1740,12 @@ class QoderAcpConnection {
       throw this.failure ?? new Error('qoder_acp_closed');
     }
     if (this.inFlightTurns.length > 0 && !this.canPipelinePrompt()) {
+      throw new Error('qoder_acp_busy');
+    }
+    // A cancellation drain is in progress for the current batch. Do not admit a
+    // new turn into it: a stale session-wide cancel could otherwise settle the
+    // newcomer as cancelled. Callers retry once the old batch has drained.
+    if (this.inFlightTurns.some(turn => turn.cancelRequested)) {
       throw new Error('qoder_acp_busy');
     }
     const promptBlocks = normalizePromptBlocks(turn);
@@ -1746,7 +1785,9 @@ class QoderAcpConnection {
       // onActivated promotion in the same stdout chunk).
       if (state.aborted || state.closed) return;
       state.aborted = true;
-      this.dispatchCancelNotification(state, true);
+      // `session/cancel` is session-scoped and qoder also cancels queued
+      // prompts, so one turn's signal abort drains the whole pipeline batch.
+      this.requestPipelineCancel('qoder_acp_aborted');
     };
 
     let keepConnectionHealthy = false;
@@ -1895,6 +1936,7 @@ class QoderAcpConnection {
       params: { sessionId: this.sessionId },
     })}\n`);
     this.writeStdin(frames.join(''));
+    state.cancelFrameSent = true;
   }
 
   private armCancelTimer(state: ActiveTurnState, reason: string): void {
@@ -1907,6 +1949,9 @@ class QoderAcpConnection {
 
   private maybeDispatchFollowUpCancel(next: ActiveTurnState): void {
     if (next.closed || !next.cancelRequested || this.failure || this.wireClosed) return;
+    // The promotion activation may already have emitted the cancel for this turn
+    // (e.g. its onActivated aborted its own signal); never write a duplicate.
+    if (next.cancelFrameSent) return;
     const reason = next.cancelReason ?? (next.aborted ? 'qoder_acp_aborted' : 'qoder_acp_cancelled');
     if (this.sessionId && !this.child.stdin.destroyed && !this.child.stdin.writableEnded) {
       try {
@@ -1916,31 +1961,6 @@ class QoderAcpConnection {
       } catch { /* fall through to fail */ }
     }
     this.fail(new Error(reason));
-  }
-
-  private dispatchCancelNotification(state: ActiveTurnState, isAbort: boolean): boolean {
-    if (state.closed) return false;
-    const reason = isAbort ? 'qoder_acp_aborted' : 'qoder_acp_cancelled';
-    if (!state.turnLifetime.signal.aborted) {
-      state.turnLifetime.abort(new Error(reason));
-    }
-    if (state.cancelRequested) return true;
-    state.cancelRequested = true;
-    state.cancelReason = reason;
-
-    const inQueue = this.inFlightTurns.includes(state);
-    if (this.sessionId && inQueue && !this.failure && !this.wireClosed
-      && !this.child.stdin.destroyed && !this.child.stdin.writableEnded) {
-      try {
-        this.writeCoalescedCancel(state);
-        if (this.headTurn() === state) {
-          this.armCancelTimer(state, reason);
-        }
-        return true;
-      } catch { /* fall through to fail */ }
-    }
-    this.fail(new Error(reason));
-    return false;
   }
 
   private async performClose(graceful: boolean, waitForCancel?: Promise<void>): Promise<void> {
