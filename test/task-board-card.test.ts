@@ -424,13 +424,14 @@ describe('task board card groupBy originThread', () => {
     const result = table(items, { groupBy: 'originThread' }, { threadPosition: position });
 
     expect(hasNestedCollapsiblePanel(result)).toBe(false);
-    expect(JSON.stringify(result)).not.toContain('管家群对话');
     expect(JSON.stringify(result)).not.toContain('已完成项');
+    expect(JSON.stringify(result)).not.toContain('💬');
 
     // Group 1 (expanded) header & nested rows:
     const topMarkdowns = result.body.elements.filter((el: any) => el.tag === 'markdown').map((el: any) => el.content);
     const group1Header = topMarkdowns.find((c: string) => c.includes('cultivation-rpg 审查'));
     expect(group1Header).toBeTruthy();
+    expect(group1Header).not.toContain('管家群对话');
     expect(group1Header).toContain('open_thread_id=omt_1');
     expect(group1Header).toContain('thread_position=11');
     expect(group1Header).toContain('· 3');
@@ -440,13 +441,17 @@ describe('task board card groupBy originThread', () => {
     expect(topRows).toHaveLength(5);
     expect(topRows[1].columns[0].elements[0].content).toMatch(/^\[#1\]/);
     expect(topRows[1].columns[0].elements[0].content).not.toContain('└ ');
-    expect(topRows[1].columns[3].elements[0].content).toBe('—'); // origin thread deduplicated away
+    // Parent #1 has no dispatch link -> falls back to clickable 原话题 link (never '—')!
+    expect(topRows[1].columns[3].elements[0].content).toContain('原话题');
+    expect(topRows[1].columns[3].elements[0].content).toContain('open_thread_id=omt_1');
     expect(topRows[2].columns[0].elements[0].content).toMatch(/^└ \[#21\]/);
     expect(topRows[2].columns[3].elements[0].content).toContain('派发话题');
     expect(topRows[2].columns[3].elements[0].content).toContain('open_thread_id=omt_exec1');
     expect(topRows[2].columns[3].elements[0].content).not.toContain('omt_1');
     expect(topRows[3].columns[0].elements[0].content).toMatch(/^└ #22/);
     expect(topRows[3].columns[3].elements[0].content).toContain('open_thread_id=omt_exec2');
+    // Unbound #10 truly has no thread link -> renders '—'.
+    expect(topRows[4].columns[3].elements[0].content).toBe('—');
 
     // Group 2 (collapsed): single collapsible_panel with title + count + state summary, and origin link on first row.
     const panels = result.body.elements.filter((el: any) => el.tag === 'collapsible_panel');
@@ -461,9 +466,9 @@ describe('task board card groupBy originThread', () => {
     const panelRows = panels[0].elements.filter((el: any) => el.tag === 'column_set');
     expect(panelRows).toHaveLength(2);
     expect(panelRows[0].columns[0].elements[0].content).toContain('#2');
-    expect(panelRows[0].columns[3].elements[0].content).toBe('—');
+    expect(panelRows[0].columns[3].elements[0].content).toContain('open_thread_id=omt_2');
     expect(panelRows[1].columns[0].elements[0].content).toMatch(/^└ #23/);
-    expect(panelRows[1].columns[3].elements[0].content).toBe('—');
+    expect(panelRows[1].columns[3].elements[0].content).toContain('open_thread_id=omt_2');
 
     // Unbound group must be after both bound groups.
     const bodyTextOrder = result.body.elements.map((el: any) => JSON.stringify(el));
@@ -596,7 +601,11 @@ describe('task board card groupBy originThread', () => {
       }),
       entryWith(2, {
         parentSeq: 1, title: '子任务 A1', minutes: 30, updatedAt: now + 30_000,
-        links: [{ kind: 'thread', ref: 'oc_steward/omt_a', label: '管家群对话' }],
+        links: [
+          { kind: 'thread', ref: 'oc_steward/omt_a', label: '管家群对话' },
+          { kind: 'thread', ref: 'oc_exec/omt_disp_a1', label: '执行A1' },
+          { kind: 'thread', ref: 'oc_exec/omt_disp_a2', label: '执行A2' },
+        ],
       }),
       entryWith(3, {
         title: '主任务 B', minutes: 60, updatedAt: now + 20_000,
@@ -604,7 +613,7 @@ describe('task board card groupBy originThread', () => {
       }),
     ];
 
-    const position = vi.fn((id: string) => (id === 'omt_a' ? 41 : 42));
+    const position = vi.fn((id: string) => ({ omt_a: 41, omt_b: 42, omt_disp_a1: 43, omt_disp_a2: 44 }[id]));
     const latestCompact = card(items, {
       stewardChatId: 'oc_steward',
       boardCard: { layout: 'compact', groupBy: 'originThread', threadJumpMode: 'latest' },
@@ -613,8 +622,7 @@ describe('task board card groupBy originThread', () => {
 
     expect(hasNestedCollapsiblePanel(latestCompact)).toBe(false);
     expect(JSON.stringify(latestCompact)).not.toContain('管家群对话');
-    expect(taskBoardThreadIds(latestCompact)).toEqual(['omt_a', 'omt_b']);
-    expect(position).toHaveBeenCalledTimes(2);
+    expect(new Set(taskBoardThreadIds(latestCompact))).toEqual(new Set(['omt_a', 'omt_b', 'omt_disp_a1', 'omt_disp_a2']));
     const mdContents = latestCompact.body.elements.filter((el: any) => el.tag === 'markdown').map((el: any) => el.content);
     expect(mdContents.some((c: string) => c.includes('[主任务 A]') && c.includes('open_thread_id=omt_a') && c.includes('thread_position=41') && c.includes('· 2'))).toBe(true);
     expect(mdContents.some((c: string) => c.includes('[原:专项 B]') && c.includes('open_thread_id=omt_b') && c.includes('thread_position=42') && c.includes('· 1'))).toBe(true);
@@ -622,9 +630,18 @@ describe('task board card groupBy originThread', () => {
 
     const r = rows(latestCompact);
     expect(r).toHaveLength(4);
-    expect(left(r[0])).toContain('主任务 A · 2小时');
-    expect(left(r[1])).toMatch(/^└ 子任务 A1 · 30分钟/);
-    expect(left(r[2])).toContain('主任务 B · 1小时');
+    // Parent #1 without dispatch link falls back to clickable origin topic link.
+    expect(left(r[0])).toContain('[主任务 A](https://applink.feishu.cn/client/thread/open?');
+    expect(left(r[0])).toContain('open_thread_id=omt_a');
+    expect(left(r[0])).toContain('· 2小时');
+    // Child #2 with dispatch links links title to first dispatch topic and appends second dispatch link!
+    expect(left(r[1])).toMatch(/^└ \[子任务 A1\]\(https:\/\/applink\.feishu\.cn\/client\/thread\/open\?/);
+    expect(left(r[1])).toContain('open_thread_id=omt_disp_a1');
+    expect(left(r[1])).toContain('thread_position=43');
+    expect(left(r[1])).toContain('[执行A2](https://applink.feishu.cn/client/thread/open?');
+    expect(left(r[1])).toContain('open_thread_id=omt_disp_a2');
+    expect(left(r[1])).toContain('· 30分钟');
+    expect(left(r[2])).toContain('[主任务 B](https://applink.feishu.cn/client/thread/open?');
     expect(left(r[3])).toContain('无话题项');
     expect(callbacks(latestCompact).map(v => v.seq)).toEqual([1, 2, 3, 10]);
 
@@ -735,7 +752,7 @@ describe('task board card groupBy originThread', () => {
     expect(hasNestedCollapsiblePanel(result)).toBe(false);
     expect(componentCount(result)).toBeLessThanOrEqual(180);
     expect(requestBytes(result)).toBeLessThanOrEqual(28_000);
-    expect(JSON.stringify(result)).not.toContain('管家群对话');
+    expect(JSON.stringify(result)).not.toContain('💬');
 
     // Only ONE table header row across the entire card.
     const topColumnSets = rows(result);
@@ -747,24 +764,24 @@ describe('task board card groupBy originThread', () => {
     expect(decideThreadsCell).toContain('执行话题2');
     expect(decideThreadsCell).not.toContain('omt_beta');
 
-    // Top-level expanded decide state header & inner origin-thread subheader.
+    // Top-level expanded decide state header & restrained inner origin-thread subheader.
     const topMds = result.body.elements.filter((el: any) => el.tag === 'markdown').map((el: any) => el.content);
-    expect(topMds.some((c: string) => c.includes('**待拍板 · 1（1 个原话题）**'))).toBe(true);
-    expect(topMds.some((c: string) => c.includes('💬 **[五行对决整改]') && c.includes('open_thread_id=omt_beta') && c.includes('thread_position=22'))).toBe(true);
+    expect(topMds.some((c: string) => c === '**待拍板 · 1**')).toBe(true);
+    expect(topMds.some((c: string) => c.startsWith('原话题 · [五行对决整改]') && c.includes('open_thread_id=omt_beta') && c.includes('thread_position=22') && c.endsWith('· 1'))).toBe(true);
 
-    // Collapsed panels for active (4 items across 3 topics) and waiting (1 item across 1 topic).
+    // Collapsed panels keep original restrained "状态 · N" titles.
     const panels = result.body.elements.filter((el: any) => el.tag === 'collapsible_panel');
     expect(panels.map((p: any) => p.header.title.content)).toEqual([
-      '进行中 · 4（3 个原话题）',
-      '等待中 · 1（1 个原话题）',
+      '进行中 · 4',
+      '等待中 · 1',
     ]);
 
     // Inside active panel: #2 inherited omt_alpha + title "修仙项目总览", #5 is indented under #3 in omt_beta, unbound #6 is last.
     const activePanelMds = panels[0].elements.filter((el: any) => el.tag === 'markdown').map((el: any) => el.content);
     expect(activePanelMds).toEqual([
-      expect.stringContaining('💬 **[修仙项目总览]'),
-      expect.stringContaining('💬 **[五行对决整改]'),
-      '💬 **未关联原话题** · 1 项',
+      expect.stringContaining('原话题 · [修仙项目总览]'),
+      expect.stringContaining('原话题 · [五行对决整改]'),
+      '未关联原话题 · 1',
     ]);
     expect(activePanelMds[0]).toContain('open_thread_id=omt_alpha');
     expect(activePanelMds[0]).toContain('thread_position=11');
@@ -775,8 +792,11 @@ describe('task board card groupBy originThread', () => {
       expect.stringMatching(/^└ #5/),
       expect.stringContaining('#6'),
     ]);
-    // Inside active/omt_beta, #3 has no dispatch link -> threads cell is '—'.
-    expect(activePanelRows[1].columns[3].elements[0].content).toBe('—');
+    // Inside active/omt_beta, parent #3 has no dispatch link -> falls back to clickable 原话题 link (never '—').
+    expect(activePanelRows[1].columns[3].elements[0].content).toContain('原话题');
+    expect(activePanelRows[1].columns[3].elements[0].content).toContain('open_thread_id=omt_beta');
+    // Unbound #6 truly has no thread link -> '—'.
+    expect(activePanelRows[3].columns[3].elements[0].content).toBe('—');
     // Inside active/omt_alpha, #2 still keeps its dispatch link omt_exec1.
     expect(activePanelRows[0].columns[3].elements[0].content).toContain('执行话题1');
 
@@ -821,14 +841,16 @@ describe('task board card groupBy originThread', () => {
     expect(seqs).toContain(2);
     expect(seqs.length).toBeLessThan(items.length);
     const json = JSON.stringify(result);
-    expect(json).toContain('Needs decision · 1 (1 topic)');
-    expect(json).toContain('Waiting · 1 (1 topic)');
-    expect(json).toContain('In progress · 24 (6 topics)');
+    expect(json).not.toContain('💬');
+    expect(json).toContain('**Needs decision · 1**');
+    expect(json).toContain('**Waiting · 1**');
+    expect(json).toContain('In progress · 24');
+    expect(json).toContain('Original · [Urgent Decision]');
     expect(json).toMatch(/more (topic|topics|item|items|\d+ more)/);
   });
 
-  it('groups by state (outer) and originThread (inner) in compact layout with cross-state inheritance, single-level fold and budget pruning', () => {
-    const position = vi.fn((id: string) => ({ omt_x: 71, omt_y: 72 }[id]));
+  it('groups by state (outer) and originThread (inner) in compact layout with clickable dispatch/origin links, cross-state inheritance and single-level fold', () => {
+    const position = vi.fn((id: string) => ({ omt_x: 71, omt_y: 72, omt_exec_x: 73, omt_exec_y: 74 }[id]));
     const items = [
       entryWith(1, {
         title: '主题 X',
@@ -853,7 +875,10 @@ describe('task board card groupBy originThread', () => {
         title: '主题 Y 子项',
         state: 'active',
         updatedAt: now - 3_000,
-        links: [{ kind: 'thread', ref: 'oc_steward/omt_y', label: '管家群对话' }],
+        links: [
+          { kind: 'thread', ref: 'oc_steward/omt_y', label: '管家群对话' },
+          { kind: 'thread', ref: 'oc_exec/omt_exec_y', label: '执行Y' },
+        ],
       }),
     ];
 
@@ -867,20 +892,27 @@ describe('task board card groupBy originThread', () => {
     expect(componentCount(result)).toBeLessThanOrEqual(180);
     expect(requestBytes(result)).toBeLessThanOrEqual(28_000);
     expect(JSON.stringify(result)).not.toContain('管家群对话');
-    expect(new Set(taskBoardThreadIds(result))).toEqual(new Set(['omt_x', 'omt_y']));
-    // #2 inherited omt_x & title "主题 X" from its done parent #1!
+    expect(JSON.stringify(result)).not.toContain('💬');
+    // Tracks origin headers AND dispatch row links!
+    expect(new Set(taskBoardThreadIds(result))).toEqual(new Set(['omt_x', 'omt_y', 'omt_exec_x', 'omt_exec_y']));
+    // #2 inherited omt_x & title "主题 X" from its done parent #1, and its own row clicks through to dispatch omt_exec_x!
     const topMds = result.body.elements.filter((el: any) => el.tag === 'markdown').map((el: any) => el.content);
-    expect(topMds).toContain('**待拍板 · 1（1 个原话题）**');
-    expect(topMds.some((c: string) => c.includes('💬 **[主题 X]') && c.includes('open_thread_id=omt_x') && c.includes('thread_position=71'))).toBe(true);
+    expect(topMds).toContain('**待拍板 · 1**');
+    expect(topMds.some((c: string) => c.startsWith('原话题 · [主题 X]') && c.includes('open_thread_id=omt_x') && c.includes('thread_position=71') && c.endsWith('· 1'))).toBe(true);
+    const topRow = rows(result)[0];
+    expect(left(topRow)).toContain('[主题 X 遗留子项](https://applink.feishu.cn/client/thread/open?');
+    expect(left(topRow)).toContain('open_thread_id=omt_exec_x');
+    expect(left(topRow)).toContain('thread_position=73');
 
     const panels = result.body.elements.filter((el: any) => el.tag === 'collapsible_panel');
     expect(panels).toHaveLength(1);
-    expect(panels[0].header.title.content).toBe('进行中 · 2（1 个原话题）');
+    expect(panels[0].header.title.content).toBe('进行中 · 2');
     const panelRows = panels[0].elements.filter((el: any) => el.tag === 'column_set');
-    expect(panelRows.map(left)).toEqual([
-      expect.stringContaining('主题 Y ·'),
-      expect.stringMatching(/^└ 主题 Y 子项 ·/),
-    ]);
+    expect(left(panelRows[0])).toContain('[主题 Y](https://applink.feishu.cn/client/thread/open?');
+    expect(left(panelRows[0])).toContain('open_thread_id=omt_y');
+    expect(left(panelRows[1])).toMatch(/^└ \[主题 Y 子项\]\(https:\/\/applink\.feishu\.cn\/client\/thread\/open\?/);
+    expect(left(panelRows[1])).toContain('open_thread_id=omt_exec_y');
+    expect(left(panelRows[1])).toContain('thread_position=74');
     expect(callbacks(result).map(v => v.seq)).toEqual([2, 3, 4]);
   });
 });

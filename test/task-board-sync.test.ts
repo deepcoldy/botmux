@@ -619,4 +619,26 @@ describe('task board synchronization', () => {
     expect(loadPosition.mock.calls.map(c => [c[0], c[1]])).toEqual([[APP, 'omt_compact_origin']]);
     expect(cardThreadPosition(sent[0]!.card, 'omt_compact_origin')).toBe('95');
   });
+
+  it('syncs both origin subgroup headers and clickable dispatch links in compact stateAndOriginThread mode', async () => {
+    steward.boardCard = { layout: 'compact', groupBy: 'stateAndOriginThread', collapsedStates: [], threadJumpMode: 'latest' };
+    const parent = add('父级专题');
+    service.store().updateItem(APP, parent.seq, {
+      links: [{ kind: 'thread', ref: 'oc_dm/omt_sync_origin', label: '管家群对话' }],
+    });
+    const child = add('派发子任务');
+    service.store().updateItem(APP, child.seq, {
+      parentSeq: parent.seq,
+      links: [
+        { kind: 'thread', ref: 'oc_dm/omt_sync_origin', label: '管家群对话' },
+        { kind: 'thread', ref: 'oc_exec/omt_sync_dispatch', label: '执行话题' },
+      ],
+    });
+    loadPosition.mockImplementation(async (_app, threadId) => (threadId === 'omt_sync_origin' ? 101 : 102));
+    await service.taskBoardCard!.refresh();
+    expect(sent).toHaveLength(1);
+    expect(new Set(loadPosition.mock.calls.map(c => c[1]))).toEqual(new Set(['omt_sync_origin', 'omt_sync_dispatch']));
+    expect(cardThreadPosition(sent[0]!.card, 'omt_sync_origin')).toBe('101');
+    expect(cardThreadPosition(sent[0]!.card, 'omt_sync_dispatch')).toBe('102');
+  });
 });

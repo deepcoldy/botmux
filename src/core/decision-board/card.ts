@@ -592,6 +592,81 @@ function originGroupPanelLink(
   return cell;
 }
 
+function validDedupedThreadLinks(links: readonly BoardLink[]): BoardLink[] {
+  const seen = new Set<string>();
+  const out: BoardLink[] = [];
+  for (const link of links) {
+    if (link.kind !== 'thread') continue;
+    const trimmed = link.ref.trim();
+    if (!/^oc_[\w-]{1,128}\/omt_[\w-]{1,128}$/.test(trimmed) || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(link);
+  }
+  return out;
+}
+
+function tableRowThreadLinks(links: readonly BoardLink[], groupKey: string): BoardLink[] {
+  const nonOrigin = filterNonOriginThreadLinks(links, groupKey);
+  return nonOrigin.length ? nonOrigin : validDedupedThreadLinks(links);
+}
+
+function compactOriginRow(
+  entry: TaskEntry,
+  depth: number,
+  groupKey: string,
+  input: TaskBoardCardInput,
+  config: Required<BoardCardConfig>,
+): Record<string, unknown> {
+  const en = input.locale === 'en';
+  const prefix = depth > 0 ? '└ ' : '';
+  const rawTitle = clip(oneLine(entry.item.title), 160);
+  const nonOrigin = filterNonOriginThreadLinks(entry.links, groupKey);
+  const allValid = validDedupedThreadLinks(entry.links);
+  const latest = config.threadJumpMode === 'latest';
+  const trackedIds: string[] = [];
+
+  const threadUrl = (link: BoardLink): { url: string; threadId: string } => {
+    const [chatId, threadId] = link.ref.trim().split('/');
+    const url = threadAppLink(chatId!, threadId!, input.brand, config.threadJumpMode, latest ? input.threadPosition?.(threadId!) : undefined);
+    return { url, threadId: threadId! };
+  };
+
+  let displayTitle: string;
+  let extraLinks = '';
+  if (nonOrigin.length) {
+    const primary = threadUrl(nonOrigin[0]!);
+    displayTitle = noticeMarkdownLink(rawTitle, primary.url);
+    if (latest) trackedIds.push(primary.threadId);
+    if (nonOrigin.length > 1) {
+      const extras = nonOrigin.slice(1).map((link, index) => {
+        const target = threadUrl(link);
+        if (latest) trackedIds.push(target.threadId);
+        const fallbackLabel = en ? `Dispatch ${index + 2}` : `派发话题${index + 2}`;
+        return noticeMarkdownLink(clip(oneLine(link.label ?? fallbackLabel), 40), target.url);
+      });
+      extraLinks = ` · ${extras.join(' · ')}`;
+    }
+  } else if (allValid.length) {
+    const primary = threadUrl(allValid[0]!);
+    displayTitle = noticeMarkdownLink(rawTitle, primary.url);
+    if (latest) trackedIds.push(primary.threadId);
+  } else if (taskUrl(entry.itemUrl)) {
+    displayTitle = noticeMarkdownLink(rawTitle, taskUrl(entry.itemUrl));
+  } else {
+    displayTitle = escapeNoticeMarkdown(rawTitle);
+  }
+
+  const titleCell = taskLine(`${prefix}${displayTitle}${extraLinks} · ${taskDuration(entry.item.createdAt, input.now, input.locale)}`);
+  if (latest && trackedIds.length) taskThreadRefs.set(titleCell, trackedIds);
+  return {
+    tag: 'column_set', flex_mode: 'none',
+    columns: [
+      { tag: 'column', width: 'weighted', weight: 1, elements: [titleCell] },
+      { tag: 'column', width: 'auto', elements: [taskDoneButton(input, entry.item)] },
+    ],
+  };
+}
+
 function compactOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Required<BoardCardConfig>): Record<string, unknown> {
   const en = input.locale === 'en';
   const active = input.items.filter(({ item }) => item.state !== 'done' && item.state !== 'closed');
@@ -630,26 +705,13 @@ function compactOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Req
   });
   const nestedGroups = groups.map(group => ({ group, nested: nestBoardList(group.items) }));
 
-  const compactRow = (entry: TaskEntry, depth: number): Record<string, unknown> => {
-    const prefix = depth > 0 ? '└ ' : '';
-    const text = escapeNoticeMarkdown(clip(oneLine(entry.item.title), 160));
-    const titleCell = taskLine(`${prefix}${text} · ${taskDuration(entry.item.createdAt, input.now, input.locale)}`);
-    return {
-      tag: 'column_set', flex_mode: 'none',
-      columns: [
-        { tag: 'column', width: 'weighted', weight: 1, elements: [titleCell] },
-        { tag: 'column', width: 'auto', elements: [taskDoneButton(input, entry.item)] },
-      ],
-    };
-  };
-
   const render = (groupLimit: number, firstGroupRowLimit?: number, bounded = false): Record<string, unknown> => {
     const elements = topElements(bounded);
     if (firstGroupRowLimit !== undefined) {
       const first = nestedGroups[0]!;
       elements.push(originGroupExpandedHeader(first.group, input, config));
       for (const { item, depth } of first.nested.slice(0, firstGroupRowLimit)) {
-        elements.push(compactRow(item.entry, depth));
+        elements.push(compactOriginRow(item.entry, depth, first.group.key, input, config));
       }
       if (first.nested.length > firstGroupRowLimit) {
         elements.push(taskLine(moreItems(first.nested.length - firstGroupRowLimit)));
@@ -661,7 +723,7 @@ function compactOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Req
       for (const { group, nested } of nestedGroups.slice(0, groupLimit)) {
         elements.push(originGroupExpandedHeader(group, input, config));
         for (const { item, depth } of nested) {
-          elements.push(compactRow(item.entry, depth));
+          elements.push(compactOriginRow(item.entry, depth, group.key, input, config));
         }
       }
       if (groupLimit < nestedGroups.length) {
@@ -722,7 +784,7 @@ function tableOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Requi
       case 'time':
         return taskLine(`${en ? 'Updated' : '更新'} ${formatBoardClock(item.updatedAt, input.timeZone)}\n${en ? 'Elapsed' : '已进行'} ${taskDuration(item.createdAt, input.now, input.locale)}`);
       case 'threads': {
-        const topics = filterNonOriginThreadLinks(links, groupKey);
+        const topics = tableRowThreadLinks(links, groupKey);
         const shown = topics.slice(0, topicLimits.get(item.seq) ?? topics.length);
         const lines = shown.map((link, index) => {
           const [chatId, threadId] = link.ref.trim().split('/');
@@ -806,7 +868,7 @@ function tableOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Requi
       const saved = new Map<number, number | undefined>();
       for (const { item } of target.nested) {
         saved.set(item.seq, topicLimits.get(item.seq));
-        const count = filterNonOriginThreadLinks(item.entry.links, target.group.key).length;
+        const count = tableRowThreadLinks(item.entry.links, target.group.key).length;
         if (count > 0) topicLimits.set(item.seq, count);
       }
       for (const { item } of target.nested) {
@@ -870,7 +932,7 @@ function tableOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Requi
       keptInFirst.add(item.seq);
       if (!taskCardFits(renderFirstPartial(0, usePanel), input)) {
         if (countCardElements(renderFirstPartial(0, usePanel)) <= TASK_BOARD_MAX_COMPONENTS) {
-          let limit = filterNonOriginThreadLinks(item.entry.links, first.group.key).length;
+          let limit = tableRowThreadLinks(item.entry.links, first.group.key).length;
           while (limit > 0 && !taskCardFits(renderFirstPartial(0, usePanel), input)) {
             topicLimits.set(item.seq, --limit);
           }
@@ -1054,13 +1116,11 @@ function buildStateOriginSections(
 function stateOriginHeaderTitle(
   state: (typeof TASK_BOARD_STATES)[number],
   itemCount: number,
-  topicCount: number,
   locale: Locale,
 ): string {
   const en = locale === 'en';
   const label = BOARD_STATE_LABELS[en ? 'en' : 'zh'][state];
-  if (en) return `${label} · ${itemCount} (${topicCount} ${topicCount === 1 ? 'topic' : 'topics'})`;
-  return `${label} · ${itemCount}（${topicCount} 个原话题）`;
+  return `${label} · ${itemCount}`;
 }
 
 function originSubgroupHeader(
@@ -1071,9 +1131,10 @@ function originSubgroupHeader(
   const en = input.locale === 'en';
   const titleText = clip(oneLine(group.title), 60);
   const url = buildOriginThreadUrl(group, input, config);
-  const label = url ? noticeMarkdownLink(titleText, url) : escapeNoticeMarkdown(titleText);
-  const countText = en ? `${group.items.length}` : `${group.items.length} 项`;
-  const cell = taskLine(`💬 **${label}** · ${countText}`);
+  const content = url
+    ? `${en ? 'Original' : '原话题'} · ${noticeMarkdownLink(titleText, url)} · ${group.items.length}`
+    : `${escapeNoticeMarkdown(titleText)} · ${group.items.length}`;
+  const cell = taskLine(content);
   if (url && config.threadJumpMode === 'latest' && group.threadId) {
     taskThreadRefs.set(cell, [group.threadId]);
   }
@@ -1107,7 +1168,7 @@ function tableStateAndOriginThreadTaskBoardCard(input: TaskBoardCardInput, confi
       case 'time':
         return taskLine(`${en ? 'Updated' : '更新'} ${formatBoardClock(item.updatedAt, input.timeZone)}\n${en ? 'Elapsed' : '已进行'} ${taskDuration(item.createdAt, input.now, input.locale)}`);
       case 'threads': {
-        const topics = filterNonOriginThreadLinks(links, groupKey);
+        const topics = tableRowThreadLinks(links, groupKey);
         const shown = topics.slice(0, topicLimits.get(item.seq) ?? topics.length);
         const lines = shown.map((link, index) => {
           const [chatId, threadId] = link.ref.trim().split('/');
@@ -1152,7 +1213,7 @@ function tableStateAndOriginThreadTaskBoardCard(input: TaskBoardCardInput, confi
   const render = (preview: number): Record<string, unknown> => {
     const elements = chromeTop();
     for (const section of sections) {
-      const stateTitle = stateOriginHeaderTitle(section.state, section.totalItems, section.groups.length, input.locale);
+      const stateTitle = stateOriginHeaderTitle(section.state, section.totalItems, input.locale);
       const children: unknown[] = [];
       let hiddenTopics = 0;
       let hiddenItems = 0;
@@ -1204,7 +1265,7 @@ function tableStateAndOriginThreadTaskBoardCard(input: TaskBoardCardInput, confi
     if (taskCardFits(render(0), input)) return true;
     if (countCardElements(render(0)) <= TASK_BOARD_MAX_COMPONENTS) {
       const prev = topicLimits.get(item.seq);
-      let limit = filterNonOriginThreadLinks(item.entry.links, groupKey).length;
+      let limit = tableRowThreadLinks(item.entry.links, groupKey).length;
       while (limit > 0 && !taskCardFits(render(0), input)) {
         topicLimits.set(item.seq, --limit);
       }
@@ -1229,7 +1290,7 @@ function tableStateAndOriginThreadTaskBoardCard(input: TaskBoardCardInput, confi
       if (taskCardFits(render(0), input)) continue;
       if (countCardElements(render(0)) <= TASK_BOARD_MAX_COMPONENTS) {
         for (const { item } of nested) {
-          let limit = filterNonOriginThreadLinks(item.entry.links, group.key).length;
+          let limit = tableRowThreadLinks(item.entry.links, group.key).length;
           if (limit > 0) topicLimits.set(item.seq, limit);
           while (limit > 0 && !taskCardFits(render(0), input)) {
             topicLimits.set(item.seq, --limit);
@@ -1306,24 +1367,12 @@ function compactStateAndOriginThreadTaskBoardCard(input: TaskBoardCardInput, con
   }
 
   const sections = buildStateOriginSections(active, input.items, input, config);
-  const compactRow = (entry: TaskEntry, depth: number): Record<string, unknown> => {
-    const prefix = depth > 0 ? '└ ' : '';
-    const text = escapeNoticeMarkdown(clip(oneLine(entry.item.title), 160));
-    const titleCell = taskLine(`${prefix}${text} · ${taskDuration(entry.item.createdAt, input.now, input.locale)}`);
-    return {
-      tag: 'column_set', flex_mode: 'none',
-      columns: [
-        { tag: 'column', width: 'weighted', weight: 1, elements: [titleCell] },
-        { tag: 'column', width: 'auto', elements: [taskDoneButton(input, entry.item)] },
-      ],
-    };
-  };
 
   const kept = new Set<number>();
   const render = (bounded = false): Record<string, unknown> => {
     const elements = topElements(bounded);
     for (const section of sections) {
-      const stateTitle = stateOriginHeaderTitle(section.state, section.totalItems, section.groups.length, input.locale);
+      const stateTitle = stateOriginHeaderTitle(section.state, section.totalItems, input.locale);
       const children: unknown[] = [];
       let hiddenTopics = 0;
       let hiddenItems = 0;
@@ -1336,7 +1385,7 @@ function compactStateAndOriginThreadTaskBoardCard(input: TaskBoardCardInput, con
         }
         children.push(originSubgroupHeader(group, input, config));
         for (const { item, depth } of shown) {
-          children.push(compactRow(item.entry, depth));
+          children.push(compactOriginRow(item.entry, depth, group.key, input, config));
         }
         const overflowCount = nested.length - shown.length;
         if (overflowCount > 0) children.push(taskLine(moreItems(overflowCount)));
