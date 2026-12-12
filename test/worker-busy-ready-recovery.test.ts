@@ -8,6 +8,7 @@ import { WorkerSessionEventScope } from '../src/services/session-event-scope.js'
 import { SessionEventGateway } from '../src/core/session-event-gateway.js';
 import { busyProbeRegion } from '../src/utils/busy-probe.js';
 import { CURSOR_FOLLOW_UPS_PANEL, createCursorAdapter } from '../src/adapters/cli/cursor.js';
+import { createPiAdapter } from '../src/adapters/cli/pi.js';
 
 /** Real recovery, probe loop, async settle continuation and bounded fallback.
  * Only screen/backend I/O and the final publication are injected. */
@@ -63,6 +64,24 @@ beforeEach(() => vi.useFakeTimers());
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
 
 describe('terminal prompt-ready recovery', () => {
+  it('keeps Pi busy above empty tmux rows after a turn terminal until the status clears', async () => {
+    const { scope, recover } = harness();
+    scope.cliAdapter = createPiAdapter('/bin/pi');
+    scope.screen = 'Working...' + '\r\n'.repeat(50);
+    recover();
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+
+    scope.screen = '── ⠴ Working ──' + '\r\n'.repeat(50);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+
+    // 历史状态已滚出检测窗口，正文里引用的 Working... 也不应阻塞输入。
+    scope.screen = 'Working...\r\n' + 'output\r\n'.repeat(20)
+      + 'The log said Working... and exited.\r\n>' + '\r\n'.repeat(28);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
+  });
+
   it('does not treat a Cursor tool view or visible follow-ups as an idle composer', async () => {
     const { scope } = harness();
     scope.cliAdapter = createCursorAdapter('/bin/cursor-agent');
