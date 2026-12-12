@@ -10,14 +10,33 @@ function entry(seq: number, minutes: number, state: BoardState = 'active', links
 function card(items: ReturnType<typeof entry>[], extra: Record<string, unknown> = {}) {
   return buildTaskBoardCard({ appId: 'cli_s', locale: 'zh', now, items, summaryUrl: 'https://dash.example/#/board?bot=cli_s', ...extra }) as any;
 }
-function rows(value: any): any[] { return value.body.elements.filter((element: any) => element.tag === 'column_set'); }
+function rows(value: any): any[] {
+  return value.body.elements.filter((element: any) =>
+    element.tag === 'column_set' && element.columns.at(-1)?.elements?.[0]?.behaviors?.[0]?.value?.kind !== 'task_done_group');
+}
+function groupHeaderTexts(elements: any[]): string[] {
+  return elements.flatMap((el: any) => {
+    if (el.tag === 'markdown') return [el.content];
+    if (el.tag === 'column_set' && el.columns.at(-1)?.elements?.[0]?.behaviors?.[0]?.value?.kind === 'task_done_group') {
+      return [el.columns[0].elements[0].content];
+    }
+    return [];
+  });
+}
+function taskRowsIn(elements: any[]): any[] {
+  return elements.filter((el: any) =>
+    el.tag === 'column_set' && el.columns.at(-1)?.elements?.[0]?.behaviors?.[0]?.value?.kind !== 'task_done_group');
+}
 function left(row: any): string { return row.columns[0].elements[0].content; }
 function button(row: any): any { return row.columns[1].elements[0]; }
 function nodes(value: any): any[] {
   if (!value || typeof value !== 'object') return [];
   return [value, ...Object.values(value).flatMap(nodes)];
 }
-function callbacks(value: any): any[] { return nodes(value).filter(node => node.tag === 'button' && node.behaviors?.[0]?.type === 'callback').map(node => node.behaviors[0].value); }
+function buttons(value: any): any[] { return nodes(value).filter(node => node.tag === 'button'); }
+function callbacks(value: any): any[] { return buttons(value).filter(node => node.behaviors?.[0]?.type === 'callback').map(node => node.behaviors[0].value); }
+function taskCallbacks(value: any): any[] { return callbacks(value).filter(v => v.kind === 'task_done'); }
+function groupDoneCallbacks(value: any): any[] { return callbacks(value).filter(v => v.kind === 'task_done_group'); }
 function componentCount(value: any): number { return nodes(value).filter(node => typeof node.tag === 'string').length; }
 function requestBytes(value: any): number {
   return Buffer.byteLength(JSON.stringify({ receive_id: 'oc_steward', msg_type: 'interactive',
@@ -428,15 +447,15 @@ describe('task board card groupBy originThread', () => {
     expect(JSON.stringify(result)).not.toContain('💬');
 
     // Group 1 (expanded) header & nested rows:
-    const topMarkdowns = result.body.elements.filter((el: any) => el.tag === 'markdown').map((el: any) => el.content);
-    const group1Header = topMarkdowns.find((c: string) => c.includes('cultivation-rpg 审查'));
+    const topHeaders = groupHeaderTexts(result.body.elements);
+    const group1Header = topHeaders.find((c: string) => c.includes('cultivation-rpg 审查'));
     expect(group1Header).toBeTruthy();
     expect(group1Header).not.toContain('管家群对话');
     expect(group1Header).toContain('open_thread_id=omt_1');
     expect(group1Header).toContain('thread_position=11');
     expect(group1Header).toContain('· 3');
 
-    // Top-level column_sets: [0] column headers, [1] #1, [2] #21, [3] #22, [4] #10 (unbound, last).
+    // Top-level task column_sets: [0] column headers, [1] #1, [2] #21, [3] #22, [4] #10 (unbound, last).
     const topRows = rows(result);
     expect(topRows).toHaveLength(5);
     expect(topRows[1].columns[0].elements[0].content).toMatch(/^\[#1\]/);
@@ -452,17 +471,17 @@ describe('task board card groupBy originThread', () => {
     // Unbound #10 truly has no thread link -> renders '—'.
     expect(topRows[4].columns[3].elements[0].content).toBe('—');
 
-    // Group 2 (collapsed): single collapsible_panel with title + count + state summary, and origin link on first row.
+    // Group 2 (collapsed): single collapsible_panel with title + count + state summary, and origin link + group-done button on first row.
     const panels = result.body.elements.filter((el: any) => el.tag === 'collapsible_panel');
     expect(panels).toHaveLength(1);
     expect(panels[0].expanded).toBe(false);
     expect(panels[0].header.title.content).toContain('wuxing-duel 审查 · 2');
     expect(panels[0].header.title.content).toContain('进行中 1');
     expect(panels[0].header.title.content).toContain('等待中 1');
-    expect(panels[0].elements[0].tag).toBe('markdown');
-    expect(panels[0].elements[0].content).toContain('open_thread_id=omt_2');
-    expect(panels[0].elements[0].content).toContain('thread_position=22');
-    const panelRows = panels[0].elements.filter((el: any) => el.tag === 'column_set');
+    const panelHeaders = groupHeaderTexts(panels[0].elements);
+    expect(panelHeaders[0]).toContain('open_thread_id=omt_2');
+    expect(panelHeaders[0]).toContain('thread_position=22');
+    const panelRows = taskRowsIn(panels[0].elements);
     expect(panelRows).toHaveLength(2);
     expect(panelRows[0].columns[0].elements[0].content).toContain('#2');
     expect(panelRows[0].columns[3].elements[0].content).toBe('—');
@@ -619,7 +638,7 @@ describe('task board card groupBy originThread', () => {
     expect(hasNestedCollapsiblePanel(latestCompact)).toBe(false);
     expect(JSON.stringify(latestCompact)).not.toContain('管家群对话');
     expect(new Set(taskBoardThreadIds(latestCompact))).toEqual(new Set(['omt_a', 'omt_b', 'omt_disp_a1', 'omt_disp_a2']));
-    const mdContents = latestCompact.body.elements.filter((el: any) => el.tag === 'markdown').map((el: any) => el.content);
+    const mdContents = groupHeaderTexts(latestCompact.body.elements);
     expect(mdContents.some((c: string) => c.includes('[主任务 A]') && c.includes('open_thread_id=omt_a') && c.includes('thread_position=41') && c.includes('· 2'))).toBe(true);
     expect(mdContents.some((c: string) => c.includes('[原:专项 B]') && c.includes('open_thread_id=omt_b') && c.includes('thread_position=42') && c.includes('· 1'))).toBe(true);
     expect(mdContents.at(-1)).toContain('未关联原话题 · 1');
@@ -640,7 +659,8 @@ describe('task board card groupBy originThread', () => {
     expect(left(r[1])).toContain('· 30分钟');
     expect(left(r[2])).toContain('[主任务 B](https://applink.feishu.cn/client/thread/open?');
     expect(left(r[3])).toContain('无话题项');
-    expect(callbacks(latestCompact).map(v => v.seq)).toEqual([1, 2, 3, 10]);
+    expect(taskCallbacks(latestCompact).map(v => v.seq)).toEqual([1, 2, 3, 10]);
+    expect(groupDoneCallbacks(latestCompact)).toEqual([expect.objectContaining({ kind: 'task_done_group', seqs: [1, 2] })]);
 
     // Default compact threadJumpMode is 'top' => no threadPosition calls, empty taskBoardThreadIds.
     position.mockClear();
@@ -789,7 +809,7 @@ describe('task board card groupBy originThread', () => {
     ]);
 
     // Inside active panel: #2 inherited omt_alpha + title "修仙项目总览", #5 is indented under #3 in omt_beta, unbound #6 is last.
-    const activePanelMds = panels[0].elements.filter((el: any) => el.tag === 'markdown').map((el: any) => el.content);
+    const activePanelMds = groupHeaderTexts(panels[0].elements);
     expect(activePanelMds).toEqual([
       expect.stringContaining('💬 **[修仙项目总览]'),
       expect.stringContaining('💬 **[五行对决整改]'),
@@ -797,7 +817,7 @@ describe('task board card groupBy originThread', () => {
     ]);
     expect(activePanelMds[0]).toContain('open_thread_id=omt_alpha');
     expect(activePanelMds[0]).toContain('thread_position=11');
-    const activePanelRows = panels[0].elements.filter((el: any) => el.tag === 'column_set');
+    const activePanelRows = taskRowsIn(panels[0].elements);
     expect(activePanelRows.map((r: any) => r.columns[0].elements[0].content)).toEqual([
       expect.stringContaining('#2'),
       expect.stringContaining('#3'),
@@ -921,13 +941,14 @@ describe('task board card groupBy originThread', () => {
     const panels = result.body.elements.filter((el: any) => el.tag === 'collapsible_panel');
     expect(panels).toHaveLength(1);
     expect(panels[0].header.title.content).toBe('进行中 · 2（1 个原话题）');
-    const panelRows = panels[0].elements.filter((el: any) => el.tag === 'column_set');
+    const panelRows = taskRowsIn(panels[0].elements);
     expect(left(panelRows[0])).toContain('[主题 Y](https://applink.feishu.cn/client/thread/open?');
     expect(left(panelRows[0])).toContain('open_thread_id=omt_y');
     expect(left(panelRows[1])).toMatch(/^└ \[主题 Y 子项\]\(https:\/\/applink\.feishu\.cn\/client\/thread\/open\?/);
     expect(left(panelRows[1])).toContain('open_thread_id=omt_exec_y');
     expect(left(panelRows[1])).toContain('thread_position=74');
-    expect(callbacks(result).map(v => v.seq)).toEqual([2, 3, 4]);
+    expect(taskCallbacks(result).map(v => v.seq)).toEqual([2, 3, 4]);
+    expect(groupDoneCallbacks(result)).toEqual([expect.objectContaining({ kind: 'task_done_group', seqs: [3, 4] })]);
   });
 
   it('auto-collapses >3 dispatch topics per item into a single-level panel when expanded and degrades without nesting when collapsed', () => {
@@ -1186,5 +1207,104 @@ describe('task board card groupBy originThread', () => {
       expect(json).toContain(`独立专题 ${i}`);
     }
     expect(taskBoardThreadIds(result)).toHaveLength(18);
+  });
+
+  it('adds cascade confirm to parent rows, keeps leaf rows instant, and adds group-done button with confirm on >=2 item groups without dropping origin topics', () => {
+    // Two independent root trees (#9 -> #109, #112 -> #114) sharing the same origin thread omt_shared + 1 single-item origin thread (#48).
+    const items = [
+      entryWith(9, {
+        title: 'qinglv-town 审查', state: 'active', updatedAt: now - 1_000,
+        links: [{ kind: 'thread', ref: 'oc_steward/omt_shared', label: '管家群对话' }],
+      }),
+      entryWith(109, {
+        parentSeq: 9, title: '[Wave6D] 复验', state: 'active', updatedAt: now - 2_000,
+        links: [{ kind: 'thread', ref: 'oc_steward/omt_shared', label: '管家群对话' }],
+      }),
+      entryWith(110, {
+        parentSeq: 109, title: '[Wave6D-子项] 终验', state: 'waiting', updatedAt: now - 2_500,
+        links: [{ kind: 'thread', ref: 'oc_steward/omt_shared', label: '管家群对话' }],
+      }),
+      entryWith(111, {
+        parentSeq: 9, title: '已完成子项', state: 'done', updatedAt: now - 2_600,
+        links: [{ kind: 'thread', ref: 'oc_steward/omt_shared', label: '管家群对话' }],
+      }),
+      entryWith(112, {
+        title: 'qinglv-town 手机端优化', state: 'active', updatedAt: now - 3_000,
+        links: [{ kind: 'thread', ref: 'oc_steward/omt_shared', label: '管家群对话' }],
+      }),
+      entryWith(114, {
+        parentSeq: 112, title: '[M2] 安全区', state: 'active', updatedAt: now - 4_000,
+        links: [{ kind: 'thread', ref: 'oc_steward/omt_shared', label: '管家群对话' }],
+      }),
+      entryWith(48, {
+        title: '单任务原话题', state: 'active', updatedAt: now - 5_000,
+        links: [{ kind: 'thread', ref: 'oc_steward/omt_single', label: '管家群对话' }],
+      }),
+    ];
+
+    // 1) zh table stateAndOriginThread: parent #9 (2 unfinished descendants: #109 + #110, NOT done #111), #109 (1), #112 (1); leaves #114, #48 have no confirm.
+    const zhTable = table(items, { groupBy: 'stateAndOriginThread', collapsedStates: [] });
+    expect(hasNestedCollapsiblePanel(zhTable)).toBe(false);
+    expect(componentCount(zhTable)).toBeLessThanOrEqual(180);
+    expect(requestBytes(zhTable)).toBeLessThanOrEqual(28_000);
+
+    const allBtns = buttons(zhTable);
+    const btnForSeq = (s: number) => allBtns.find(b => b.behaviors?.[0]?.value?.kind === 'task_done' && b.behaviors?.[0]?.value?.seq === s);
+
+    // Parent #9 has 2 unfinished descendants (#109 in active + #110 in waiting; done #111 excluded) -> cascade: true + Feishu native confirm!
+    const btn9 = btnForSeq(9);
+    expect(btn9.behaviors[0].value.cascade).toBe(true);
+    expect(btn9.confirm).toEqual({
+      title: { tag: 'plain_text', content: '确认完成任务及子任务' },
+      text: { tag: 'plain_text', content: '将同时把 #9 及旗下 2 个未完成子任务标记为完成，确定继续吗？' },
+    });
+
+    // Parent #112 has 1 unfinished descendant (#114) -> cascade: true + confirm.
+    const btn112 = btnForSeq(112);
+    expect(btn112.behaviors[0].value.cascade).toBe(true);
+    expect(btn112.confirm.text.content).toContain('#112 及旗下 1 个未完成子任务');
+
+    // Leaf #114 & single-item #48 -> instant click, NO cascade, NO confirm!
+    expect(btnForSeq(114).behaviors[0].value.cascade).toBeUndefined();
+    expect(btnForSeq(114).confirm).toBeUndefined();
+    expect(btnForSeq(48).behaviors[0].value.cascade).toBeUndefined();
+    expect(btnForSeq(48).confirm).toBeUndefined();
+
+    // Group-done button exists ONLY on the >=2-item group (omt_shared in active: 4 items #9, #109, #112, #114), NOT on 1-item groups (#48 or #110 in waiting).
+    const groupBtns = allBtns.filter(b => b.behaviors?.[0]?.value?.kind === 'task_done_group');
+    expect(groupBtns).toHaveLength(1);
+    expect(groupBtns[0].text.content).toBe('整组完成');
+    expect(groupBtns[0].confirm).toEqual({
+      title: { tag: 'plain_text', content: '确认整组完成' },
+      text: { tag: 'plain_text', content: '将该原话题下全部 4 个未完成事项（含子任务）标记为完成，确定继续吗？' },
+    });
+    expect(new Set(groupBtns[0].behaviors[0].value.seqs)).toEqual(new Set([9, 109, 112, 114]));
+
+    // 2) en compact stateAndOriginThread: verifies English confirm copy & Done group button.
+    const enCompact = card(items, {
+      locale: 'en',
+      stewardChatId: 'oc_steward',
+      boardCard: { layout: 'compact', groupBy: 'stateAndOriginThread', collapsedStates: [] },
+    });
+    const enBtns = buttons(enCompact);
+    const enBtn9 = enBtns.find(b => b.behaviors?.[0]?.value?.kind === 'task_done' && b.behaviors?.[0]?.value?.seq === 9);
+    expect(enBtn9.behaviors[0].value.cascade).toBe(true);
+    expect(enBtn9.confirm.title.content).toBe('Complete task and subtasks?');
+    expect(enBtn9.confirm.text.content).toContain('#9 and its 2 unfinished subtasks');
+    const enGroupBtn = enBtns.find(b => b.behaviors?.[0]?.value?.kind === 'task_done_group');
+    expect(enGroupBtn.text.content).toBe('Done group');
+    expect(enGroupBtn.confirm.title.content).toBe('Complete entire topic group?');
+
+    // 3) Hidden done column omits BOTH row done buttons and group-done buttons.
+    const noDone = table(items, { groupBy: 'stateAndOriginThread', columns: ['task', 'status', 'threads'], collapsedStates: [] });
+    expect(buttons(noDone)).toHaveLength(0);
+
+    // 4) Default groupBy: 'state' never adds cascade or confirm (100% backward compatible).
+    const defaultState = table(items, { groupBy: 'state', collapsedStates: [] });
+    for (const b of buttons(defaultState)) {
+      expect(b.confirm).toBeUndefined();
+      expect(b.behaviors[0].value.cascade).toBeUndefined();
+      expect(b.behaviors[0].value.kind).toBe('task_done');
+    }
   });
 });

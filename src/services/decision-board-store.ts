@@ -1289,19 +1289,123 @@ export class DecisionBoardStore {
   }
 
   /** Owner marks an unfinished task done from the task board, without creating a batch. */
-  finishTaskFromCard(appId: string, seq: number, actorRef: string, now = Date.now(), locale: Locale = 'zh'): boolean {
+  finishTaskFromCard(
+    appId: string,
+    seq: number,
+    actorRef: string,
+    now = Date.now(),
+    locale: Locale = 'zh',
+    options?: { cascadeChildren?: boolean },
+  ): boolean {
+    return this.finishTasksFromCard(appId, [seq], actorRef, now, locale, {
+      cascadeChildren: options?.cascadeChildren === true,
+      groupAction: false,
+    }).length > 0;
+  }
+
+  /**
+   * Owner batch-finishes tasks from the task board card in a single transaction.
+   * When cascadeChildren is enabled (default true for batch/group actions), all unfinished
+   * descendants (cycle-safe BFS over effectiveParents) are also marked done atomically.
+   * Returns all seqs whose state actually changed to 'done'.
+   */
+  finishTasksFromCard(
+    appId: string,
+    seqs: readonly number[],
+    actorRef: string,
+    now = Date.now(),
+    locale: Locale = 'zh',
+    options: { cascadeChildren?: boolean; groupAction?: boolean } = {},
+  ): number[] {
+    const cascadeChildren = options.cascadeChildren ?? true;
+    const groupAction = options.groupAction ?? (seqs.length > 1);
+    const roots: number[] = [];
+    const seenRoots = new Set<number>();
+    for (const seq of seqs) {
+      if (Number.isSafeInteger(seq) && seq > 0 && !seenRoots.has(seq)) {
+        seenRoots.add(seq);
+        roots.push(seq);
+      }
+    }
+    if (!roots.length) return [];
+
     return this.tx(() => {
-      const row = this.itemRow(appId, seq);
-      if (!row) return false;
-      const item = rowToItem(row);
-      if (isEndedState(item.state)) return false;
-      this.dismissCurrentHint(appId, seq, row);
-      this.stmt(`UPDATE board_items SET state = 'done', state_at = ?, updated_at = ?, waiting_on = NULL, rev = rev + 1
-        WHERE app_id = ? AND seq = ?`).run(now, now, appId, seq);
-      this.insertEvent(appId, seq, now, 'owner', actorRef, 'state', '在看板卡片上标记完成');
-      if (item.parentSeq !== undefined) this.refreshWrapUpHint(appId, item.parentSeq);
-      this.archiveStaleDrafts(appId, { seq, locale, now, before: item });
-      return true;
+      const targetOrder: number[] = [];
+      const seenTargets = new Set<number>();
+      const cascadeSource = new Map<number, number>();
+
+      if (cascadeChildren) {
+        const allRows = this.stmt('SELECT * FROM board_items WHERE app_id = ? ORDER BY seq').all(appId) as ItemRow[];
+        const all = allRows.map(rowToItem);
+        const parents = effectiveParents(all);
+        const childrenByParent = new Map<number, number[]>();
+        for (const item of all) {
+          const p = parents.get(item.seq);
+          if (p !== undefined) {
+            const list = childrenByParent.get(p) ?? [];
+            list.push(item.seq);
+            childrenByParent.set(p, list);
+          }
+        }
+        for (const rootSeq of roots) {
+          const queue = [rootSeq];
+          const visited = new Set<number>([rootSeq]);
+          for (let at = 0; at < queue.length; at++) {
+            const current = queue[at]!;
+            if (!seenTargets.has(current)) {
+              seenTargets.add(current);
+              targetOrder.push(current);
+              if (current !== rootSeq && !seenRoots.has(current)) {
+                cascadeSource.set(current, rootSeq);
+              }
+            }
+            for (const childSeq of childrenByParent.get(current) ?? []) {
+              if (!visited.has(childSeq)) {
+                visited.add(childSeq);
+                queue.push(childSeq);
+              }
+            }
+          }
+        }
+      } else {
+        for (const rootSeq of roots) {
+          seenTargets.add(rootSeq);
+          targetOrder.push(rootSeq);
+        }
+      }
+
+      const changedSeqs: number[] = [];
+      const parentHints = new Set<number>();
+      for (const target of targetOrder) {
+        const row = this.itemRow(appId, target);
+        if (!row) continue;
+        const item = rowToItem(row);
+        if (isEndedState(item.state)) continue;
+        this.dismissCurrentHint(appId, target, row);
+        this.stmt(`UPDATE board_items SET state = 'done', state_at = ?, updated_at = ?, waiting_on = NULL, rev = rev + 1
+          WHERE app_id = ? AND seq = ?`).run(now, now, appId, target);
+        const parentTrigger = cascadeSource.get(target);
+        let eventText: string;
+        if (groupAction) {
+          eventText = parentTrigger !== undefined
+            ? (locale === 'en'
+              ? `Marked done in group from task board card (cascaded from parent #${parentTrigger})`
+              : `在看板卡片上整组标记完成（由父项 #${parentTrigger} 级联完成）`)
+            : (locale === 'en' ? 'Marked done in group from task board card' : '在看板卡片上整组标记完成');
+        } else if (parentTrigger !== undefined) {
+          eventText = locale === 'en'
+            ? `Marked done from task board card (cascaded from parent #${parentTrigger})`
+            : `在看板卡片上标记完成（由父项 #${parentTrigger} 级联完成）`;
+        } else {
+          eventText = '在看板卡片上标记完成';
+        }
+        this.insertEvent(appId, target, now, 'owner', actorRef, 'state', eventText);
+        if (item.parentSeq !== undefined) parentHints.add(item.parentSeq);
+        this.archiveStaleDrafts(appId, { seq: target, locale, now, before: item });
+        changedSeqs.push(target);
+      }
+      for (const parent of parentHints) this.refreshWrapUpHint(appId, parent);
+      return changedSeqs;
     });
   }
 

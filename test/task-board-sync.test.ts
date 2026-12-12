@@ -671,4 +671,114 @@ describe('task board synchronization', () => {
       expect(cardThreadPosition(sent[0]!.card, tid)).toBe(String(pos));
     }
   });
+
+  it('supports cascade task_done and task_done_group callbacks with owner auth, validation, idempotency and multi-card sync', async () => {
+    steward.boardCard = { layout: 'table', groupBy: 'stateAndOriginThread', collapsedStates: [] };
+    const rootA = add('父任务A');
+    const childA1 = add('子任务A1');
+    const grandA1 = add('孙任务A1-1');
+    const rootB = add('同原话题父任务B');
+    const childB1 = add('子任务B1');
+    const unrelated = add('其他原话题任务');
+
+    service.store().updateItem(APP, rootA.seq, {
+      links: [{ kind: 'thread', ref: 'oc_dm/omt_grp1', label: '管家群对话' }],
+    });
+    service.store().updateItem(APP, childA1.seq, {
+      parentSeq: rootA.seq,
+      state: 'waiting',
+      waitingOn: 'owner',
+      links: [{ kind: 'thread', ref: 'oc_dm/omt_grp1', label: '管家群对话' }],
+    });
+    service.store().updateItem(APP, grandA1.seq, {
+      parentSeq: childA1.seq,
+      links: [{ kind: 'thread', ref: 'oc_dm/omt_grp1', label: '管家群对话' }],
+    });
+    service.store().updateItem(APP, rootB.seq, {
+      links: [{ kind: 'thread', ref: 'oc_dm/omt_grp1', label: '管家群对话' }],
+    });
+    service.store().updateItem(APP, childB1.seq, {
+      parentSeq: rootB.seq,
+      links: [{ kind: 'thread', ref: 'oc_dm/omt_grp1', label: '管家群对话' }],
+    });
+    service.store().updateItem(APP, unrelated.seq, {
+      links: [{ kind: 'thread', ref: 'oc_dm/omt_grp2', label: '管家群对话' }],
+    });
+    await service.taskBoardCard!.refresh();
+
+    // Non-owner click on cascade & group-done is rejected with zero state changes.
+    const denyCascade = service.cardClick({
+      operatorOpenId: 'ou_other',
+      messageId: 'om_1',
+      value: { action: TASK_BOARD_ACTION_DONE, app: APP, kind: 'task_done', seq: rootA.seq, cascade: true, card: 'task_board' },
+    });
+    expect(denyCascade.toast?.type).toBe('error');
+    const denyGroup = service.cardClick({
+      operatorOpenId: 'ou_other',
+      messageId: 'om_1',
+      value: { action: TASK_BOARD_ACTION_DONE, app: APP, kind: 'task_done_group', seqs: [rootA.seq, rootB.seq], card: 'task_board' },
+    });
+    expect(denyGroup.toast?.type).toBe('error');
+    expect(service.store().getItem(APP, rootA.seq)?.state).toBe('active');
+
+    // Invalid group seqs rejected safely.
+    for (const badSeqs of [[], [0], [-1], ['abc'], Array.from({ length: 201 }, (_, i) => i + 1)]) {
+      const bad = service.cardClick({
+        operatorOpenId: 'ou_owner',
+        messageId: 'om_1',
+        value: { action: TASK_BOARD_ACTION_DONE, app: APP, kind: 'task_done_group', seqs: badSeqs, card: 'task_board' },
+      });
+      expect(bad.toast?.type).toBe('warning');
+    }
+
+    // 1) Owner clicks rootA with cascade: true -> finishes rootA + childA1 (clears waitingOn) + grandA1 atomically, leaving rootB/childB1/unrelated untouched!
+    const resCascade = service.cardClick({
+      operatorOpenId: 'ou_owner',
+      messageId: 'om_1',
+      value: { action: TASK_BOARD_ACTION_DONE, app: APP, kind: 'task_done', seq: rootA.seq, cascade: true, card: 'task_board' },
+    });
+    expect(resCascade.card).toBeTruthy();
+    expect(resCascade.toast).toBeUndefined();
+    expect(service.store().getItem(APP, rootA.seq)?.state).toBe('done');
+    expect(service.store().getItem(APP, childA1.seq)?.state).toBe('done');
+    expect(service.store().getItem(APP, childA1.seq)?.waitingOn).toBeUndefined();
+    expect(service.store().getItem(APP, grandA1.seq)?.state).toBe('done');
+    expect(service.store().getItem(APP, rootB.seq)?.state).toBe('active');
+    expect(service.store().getItem(APP, childB1.seq)?.state).toBe('active');
+    expect(service.store().getItem(APP, unrelated.seq)?.state).toBe('active');
+    expect(service.store().detail(APP, grandA1.seq)!.events[0]?.text).toContain(`由父项 #${rootA.seq} 级联完成`);
+
+    // Duplicate cascade click is idempotent and returns unavailable warning toast without adding duplicate events.
+    const grandEventsBefore = service.store().detail(APP, grandA1.seq)!.events.length;
+    const dupCascade = service.cardClick({
+      operatorOpenId: 'ou_owner',
+      messageId: 'om_1',
+      value: { action: TASK_BOARD_ACTION_DONE, app: APP, kind: 'task_done', seq: rootA.seq, cascade: true, card: 'task_board' },
+    });
+    expect(dupCascade.toast?.type).toBe('warning');
+    expect(service.store().detail(APP, grandA1.seq)!.events).toHaveLength(grandEventsBefore);
+
+    // 2) Owner clicks task_done_group passing only [rootB.seq] (childB1 hidden/unexpanded) -> finishes rootB AND cascades childB1, leaving unrelated untouched!
+    const resGroup = service.cardClick({
+      operatorOpenId: 'ou_owner',
+      messageId: 'om_1',
+      value: { action: TASK_BOARD_ACTION_DONE, app: APP, kind: 'task_done_group', seqs: [rootB.seq], card: 'task_board' },
+    });
+    expect(resGroup.card).toBeTruthy();
+    expect(resGroup.toast).toBeUndefined();
+    expect(service.store().getItem(APP, rootB.seq)?.state).toBe('done');
+    expect(service.store().getItem(APP, childB1.seq)?.state).toBe('done');
+    expect(service.store().getItem(APP, unrelated.seq)?.state).toBe('active');
+    expect(service.store().detail(APP, rootB.seq)!.events[0]?.text).toBe('在看板卡片上整组标记完成');
+    expect(service.store().detail(APP, childB1.seq)!.events[0]?.text).toContain(`由父项 #${rootB.seq} 级联完成`);
+
+    // Duplicate group click is idempotent with unavailable warning toast.
+    const dupGroup = service.cardClick({
+      operatorOpenId: 'ou_owner',
+      messageId: 'om_1',
+      value: { action: TASK_BOARD_ACTION_DONE, app: APP, kind: 'task_done_group', seqs: [rootB.seq, childB1.seq], card: 'task_board' },
+    });
+    expect(dupGroup.toast?.type).toBe('warning');
+    await service.cardsIdle();
+  });
 });

@@ -1538,22 +1538,64 @@ export class DecisionBoardService {
   private taskBoardClick(click: BoardCardClick): BoardCardClickResult {
     const board = this.taskBoardCard;
     const v = click.value;
-    if (!board || v.app !== this.appId || v.action !== TASK_BOARD_ACTION_DONE || v.kind !== 'task_done') {
+    if (!board || v.app !== this.appId || v.action !== TASK_BOARD_ACTION_DONE
+      || (v.kind !== 'task_done' && v.kind !== 'task_done_group')) {
       return { toast: { type: 'warning', content: CARD_TOASTS[this.deps.locale()].unavailable } };
     }
     const owner = this.deps.ownerOpenId();
     if (!owner || click.operatorOpenId !== owner) {
       return { toast: { type: 'error', content: this.deps.locale() === 'en' ? 'Only the owner can operate' : '只有 owner 可以操作' } };
     }
-    const seq = typeof v.seq === 'number' ? v.seq : typeof v.seq === 'string' && /^\d{1,9}$/.test(v.seq) ? Number(v.seq) : NaN;
-    if (!Number.isSafeInteger(seq) || seq <= 0) return { toast: { type: 'warning', content: CARD_TOASTS[this.deps.locale()].unavailable } };
     const actor = click.operatorUnionId && /^[A-Za-z0-9_-]{1,128}$/.test(click.operatorUnionId) ? `u:${click.operatorUnionId}` : 'owner';
-    const changed = this.store().finishTaskFromCard(this.appId, seq, actor, undefined, this.deps.locale());
+
+    let changedSeqs: number[];
+    if (v.kind === 'task_done') {
+      const seq = typeof v.seq === 'number' ? v.seq : typeof v.seq === 'string' && /^\d{1,9}$/.test(v.seq) ? Number(v.seq) : NaN;
+      if (!Number.isSafeInteger(seq) || seq <= 0) return { toast: { type: 'warning', content: CARD_TOASTS[this.deps.locale()].unavailable } };
+      const cascade = v.cascade === true || v.cascade === 'true';
+      changedSeqs = this.store().finishTasksFromCard(this.appId, [seq], actor, undefined, this.deps.locale(), {
+        cascadeChildren: cascade,
+        groupAction: false,
+      });
+    } else {
+      const rawSeqs = Array.isArray(v.seqs)
+        ? v.seqs
+        : typeof v.seqs === 'string' && v.seqs.trim()
+          ? v.seqs.split(',')
+          : undefined;
+      if (!rawSeqs || rawSeqs.length === 0 || rawSeqs.length > 200) {
+        return { toast: { type: 'warning', content: CARD_TOASTS[this.deps.locale()].unavailable } };
+      }
+      const parsedSeqs: number[] = [];
+      for (const entry of rawSeqs) {
+        const n = typeof entry === 'number'
+          ? entry
+          : typeof entry === 'string' && /^\d{1,9}$/.test(entry.trim())
+            ? Number(entry.trim())
+            : NaN;
+        if (!Number.isSafeInteger(n) || n <= 0) {
+          return { toast: { type: 'warning', content: CARD_TOASTS[this.deps.locale()].unavailable } };
+        }
+        parsedSeqs.push(n);
+      }
+      changedSeqs = this.store().finishTasksFromCard(this.appId, parsedSeqs, actor, undefined, this.deps.locale(), {
+        cascadeChildren: true,
+        groupAction: true,
+      });
+    }
+
+    const changed = changedSeqs.length > 0;
     let current = true;
     try {
       current = !click.messageId || board.isCurrentCard(click.messageId);
       const rendered = board.render(current ? undefined : 'collapsed');
       if (current && click.messageId) board.noteRendered(click.messageId, rendered.hash);
+      if (!changed) {
+        return {
+          card: rendered.card,
+          toast: { type: 'warning', content: CARD_TOASTS[this.deps.locale()].unavailable },
+        };
+      }
       return { card: rendered.card };
     } catch (error) {
       this.deps.log('warn', `[decision-board] task board callback render failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -1561,8 +1603,11 @@ export class DecisionBoardService {
         ? (this.deps.locale() === 'en' ? 'Marked done' : '已标记完成')
         : CARD_TOASTS[this.deps.locale()].unavailable } };
     } finally {
-      if (changed) this.syncCard(seq);
-      else if (!current) void board.refresh();
+      if (changed) {
+        for (const s of changedSeqs) this.syncCard(s);
+      } else if (!current) {
+        void board.refresh();
+      }
     }
   }
 
