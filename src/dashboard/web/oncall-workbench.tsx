@@ -339,10 +339,15 @@ export function OncallWorkbench(props: {
   const events = (view?.proposals ?? []).map(item => ({
     date: item.createdAt, title: review.proposalLabel(item.state), id: item.id, text: tr('botDefaults.oncallV2EditCount', { count: item.edits.length }),
   }));
-  if (view?.run?.startedAt) events.push({
-    date: view.run.startedAt, title: tr(RUN_STATE_KEY[view.run.state]), id: '',
-    text: review.failure ?? (coverage ? tr('botDefaults.oncallImproveRunDoneCoverage', { chats: coverage.chatsRead, sessions: coverage.sessionsRead }) : ''),
-  });
+  if (view?.run?.startedAt) {
+    const runStateKey = RUN_STATE_KEY[view.run.state as keyof typeof RUN_STATE_KEY];
+    events.push({
+      date: view.run.startedAt,
+      title: runStateKey ? tr(runStateKey) : tr('botDefaults.oncallImproveRunResult', { state: view.run.state }),
+      id: '',
+      text: review.failure ?? (coverage ? tr('botDefaults.oncallImproveRunDoneCoverage', { chats: coverage.chatsRead, sessions: coverage.sessionsRead }) : ''),
+    });
+  }
   events.sort((a, b) => b.date - a.date);
   const showReview = () => open('review');
   const badge = view && pendingCount > 0 ? <span className="oc-badge">{pendingCount}</span> : null;
