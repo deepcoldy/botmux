@@ -886,6 +886,9 @@ import { larkBotDocumentDeliveryEnabled } from './lark-document-delivery-policy.
 import { LarkDocumentDeliveryStore, documentDigest, nativeDocument, type LarkDocumentRequest } from './lark-document-delivery-store.js';
 import { parseScheduledTurnId, assertScheduledAuthorityCurrent } from './scheduled-turn-provenance.js';
 import { scheduledTaskRunAs } from './schedule-run-as.js';
+import { readSchedulePersonalRunAuthorization, updateSchedulePersonalRunAuthorization,
+  schedulePersonalRunAuthorizationTaskKey, schedulePersonalRunAuthorizationMode,
+  type SchedulePersonalRunAuthorizationDependencies } from './schedule-personal-run-authorization.js';
 import { LARK_DOCUMENT_ROUTE_TIMEOUT_MS, LarkDocumentDeadline } from './lark-document-budget.js';
 import { deliverLarkDocument, finalizeLarkDocumentDelivery, executeTrackedLarkDocument } from './lark-document-delivery.js';
 import { resolveLarkDocumentRecipient } from './lark-document-recipient.js';
@@ -11646,6 +11649,8 @@ function parseSchedulePreconditionWrite(
 }
 
 export interface ScheduleRow {
+  personalRunAuthorizationTaskKey?: string;
+  personalRunAuthorizationMode?: 'mixed' | 'revoke-only';
   id: string;
   calendar?: string;
   calendarDayType?: import('../services/work-calendar.js').CalendarDayType;
@@ -11854,6 +11859,11 @@ function schedulePreconditionProjection(
 }
 
 function composeScheduleRow(t: ScheduledTask): ScheduleRow {
+  const appId = t.larkAppId ?? cachedLarkAppId;
+  const authority = scheduler.getScheduleAuthorityRecord(t.id, appId);
+  let policy: TriggerUserAuthConfig | undefined;
+  try { policy = getBot(appId).config.triggerUserAuth; } catch { /* No mode for an unregistered bot. */ }
+  const authorizationMode = schedulePersonalRunAuthorizationMode(authority, policy);
   return {
     calendar: t.calendar,
     calendarDayType: t.calendar ? t.calendarDayType ?? 'workday' : undefined,
@@ -11891,7 +11901,54 @@ function composeScheduleRow(t: ScheduledTask): ScheduleRow {
     reasoningEffort: t.reasoningEffort,
     ...schedulePreconditionProjection(t),
     feishuChatLink: feishuChatLink(t.chatId, getBotBrand(t.larkAppId)),
+    personalRunAuthorizationTaskKey: schedulePersonalRunAuthorizationTaskKey(t),
+    personalRunAuthorizationMode: authorizationMode,
   };
+}
+
+function schedulePersonalRunAuthorizationDeps(req: IncomingMessage, id: string): SchedulePersonalRunAuthorizationDependencies {
+  return {
+    appId: cachedLarkAppId,
+    record: taskId => scheduler.getScheduleAuthorityRecord(taskId, cachedLarkAppId),
+    snapshot: taskId => scheduler.getSchedulePersonalRunAuthorization(taskId, cachedLarkAppId),
+    update: (taskId, input) => scheduler.setSchedulePersonalRunAuthorization(taskId, cachedLarkAppId, input),
+    policy: () => getBot(cachedLarkAppId).config.triggerUserAuth,
+    resolveActor: async () => {
+      const unionId = dashboardCreatorFromRequest(isTrustedHostIpcRequest(req), req.headers[DASHBOARD_SCHEDULE_CREATOR_HEADER]);
+      if (!unionId) return { ok: false, reason: 'dashboard_person_required' };
+      const record = scheduler.getScheduleAuthorityRecord(id, cachedLarkAppId);
+      if (!record) return { ok: false, reason: 'cannot_operate' };
+      const resolved = await resolveDashboardScheduleCreator({ appId: cachedLarkAppId, chatId: record.task.chatId, unionId,
+        resolveOpenId: async (app, union) => {
+          const result = await resolveTargetAppOpenId(app, union);
+          return result.status === 'resolved' ? result.openId : undefined;
+        },
+        canOperate: (app, _chat, openId, union) => {
+          const current = scheduler.getScheduleAuthorityRecord(id, app);
+          return !!current && current.state !== 'revoked'
+            && scheduleStore.effectiveScheduleChatIds(current.task).every(chat => canOperate(app, chat, openId, union));
+        },
+      });
+      return resolved.ok ? { ok: true, actor: { larkAppId: cachedLarkAppId, openId: resolved.openId, unionId } }
+        : { ok: false, reason: 'cannot_operate' };
+    },
+  };
+}
+
+for (const method of ['GET', 'PUT'] as const) {
+  ipcRoute(method, '/api/schedules/:id/personal-run-authorization', requireBoundBot(async (req, res, p) => {
+    if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'management_required' });
+    try {
+      const body = method === 'PUT' ? await readJsonBodyOrBadJson(req, res, 4096) : undefined;
+      if (method === 'PUT' && body === undefined) return;
+      const deps = schedulePersonalRunAuthorizationDeps(req, p.id);
+      const result = method === 'GET' ? await readSchedulePersonalRunAuthorization(p.id, deps)
+        : await updateSchedulePersonalRunAuthorization(p.id, body, deps);
+      jsonRes(res, result.status, result.body);
+    } catch {
+      jsonRes(res, 500, { ok: false, error: 'schedule_personal_auth_failed' });
+    }
+  }, NOT_BOUND_BODY.okFalse));
 }
 
 ipcRoute('GET', '/api/schedules/calendars', requireBoundBot((_req, res) => {
@@ -12434,7 +12491,11 @@ ipcRoute('POST', '/api/schedules', requireBoundBot(async (req, res) => {
       calendarDayType,
       model: modelWrite.model ?? undefined,
       reasoningEffort: modelWrite.reasoningEffort ?? undefined,
-    }, cachedLarkAppId, precondition.create);
+    }, cachedLarkAppId, precondition.create, dashboardCreator
+      && bytecloudBrokerEnabled(getBot(cachedLarkAppId).config.triggerUserAuth)
+      && chatIds.every(chat => canOperate(cachedLarkAppId, chat, dashboardCreator.openId, dashboardCreator.unionId))
+      ? { personalRunAuthorizationActor: { larkAppId: cachedLarkAppId,
+        openId: dashboardCreator.openId, unionId: dashboardCreator.unionId } } : undefined);
     dashboardEventBus.publish({ type: 'schedule.created', body: { schedule: composeScheduleRow(task) } });
     jsonRes(res, 200, { ok: true, task: composeScheduleRow(task) });
   } catch (err) {
@@ -12593,8 +12654,17 @@ ipcRoute('PATCH', '/api/schedules/:id', async (req, res, p) => {
   }
   if (!result.ok) return jsonRes(res, 400, result);
   const task = result.task ?? scheduleStore.getTask(p.id);
-  if (task && (updates.calendar !== undefined || updates.calendarDayType !== undefined)) {
-    const row = composeScheduleRow(task);
+  const composedTask = task ? composeScheduleRow(task) : undefined;
+  if (composedTask) {
+    // Other open tabs must observe the same derived consent generation as the
+    // mutation response. Null is an event-only clear marker for hidden entries.
+    dashboardEventBus.publish({ type: 'schedule.updated', body: { id: p.id, patch: {
+      personalRunAuthorizationTaskKey: composedTask.personalRunAuthorizationTaskKey,
+      personalRunAuthorizationMode: composedTask.personalRunAuthorizationMode ?? null,
+    } } });
+  }
+  if (task && composedTask && (updates.calendar !== undefined || updates.calendarDayType !== undefined)) {
+    const row = composedTask;
     dashboardEventBus.publish({ type: 'schedule.updated', body: { id: p.id, patch: {
       calendar: row.calendar ?? null, calendarDayType: row.calendarDayType ?? null,
       calendarCheck: row.calendarCheck ?? null, nextEligibleRunAt: row.nextEligibleRunAt ?? null,
@@ -12620,7 +12690,7 @@ ipcRoute('PATCH', '/api/schedules/:id', async (req, res, p) => {
       },
     });
   }
-  jsonRes(res, 200, { ok: true, task: task ? composeScheduleRow(task) : undefined });
+  jsonRes(res, 200, { ok: true, task: composedTask });
 });
 
 // Delete a scheduled task.

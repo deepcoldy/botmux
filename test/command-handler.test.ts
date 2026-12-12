@@ -8816,6 +8816,20 @@ describe('handleCommand', () => {
   // ─── /schedule ──────────────────────────────────────────────────────────
 
   describe('/schedule', () => {
+    it.each(['user','bot'] as const)('uses the verified human creator for mixed-mode default authorization: %s',async senderType=>{
+      vi.mocked(getBot).mockImplementation(((id:string)=>({config:{larkAppId:id,triggerUserAuth:{enabled:true,
+        tools:['bytedcli'],capabilities:['bytecloud'],bytecloudExecution:'read-machine-write-actor'}}})) as any);
+      vi.mocked(scheduler.parseNaturalSchedule).mockReturnValue({parsed:{kind:'interval',minutes:60,display:'every 1h'},prompt:'query',name:'query'});
+      vi.mocked(scheduler.extractScheduleModifiers).mockReturnValue({executionPosition:'top-level',silent:false,prompt:'query'} as any);
+      vi.mocked(scheduler.addTask).mockReturnValue({id:'mixed-task'} as any);
+      vi.mocked(scheduler.getNextRun).mockReturnValue(new Date('2026-12-20T00:00:00Z'));
+      const ds=makeDaemonSession(),deps=makeDeps(ds);
+      const message={...makeLarkMessage('/schedule 每小时查询'),senderType,senderId:'ou_creator',senderUnionId:'on_creator'};
+      await handleCommand('/schedule',ROOT_ID,message,deps,LARK_APP_ID);
+      const audit=vi.mocked(scheduler.addTask).mock.calls[0]?.[1];
+      if(senderType==='user') expect(audit).toMatchObject({personalRunAuthorizationActor:{larkAppId:LARK_APP_ID,openId:'ou_creator',unionId:'on_creator'}});
+      else expect(audit?.personalRunAuthorizationActor).toBeUndefined();
+    });
     it('should list tasks when called with no args (empty list)', async () => {
       vi.mocked(scheduleStore.listTasks).mockReturnValue([]);
 
