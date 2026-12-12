@@ -250,6 +250,7 @@
   "test/lark-upload.test.ts",
   "test/list-chat-bot-members.test.ts",
   "test/list-chat-messages-until-abort.test.ts",
+  "test/listener-actor-adversarial.test.ts",
   "test/listener-foreign-bot-owner-behavior.test.ts",
   "test/listener-merge-forward-wiring.test.ts",
   "test/listener-precheck-ingress.test.ts",
