@@ -414,6 +414,7 @@ export function updateTaskWithOptionalPrecondition(
     return { ok: false, error: 'not_found_after_update' };
   }
 
+  let preconditionEnableRollback: { enabled: boolean } | undefined;
   try {
     if (mutation.action === 'keep') {
       if (existing) rebindSchedulePrecondition(task, appId);
@@ -430,7 +431,13 @@ export function updateTaskWithOptionalPrecondition(
       rebindSchedulePrecondition(task, appId);
       task = scheduler.getRuntimeTask(id, appId);
       if (!task) throw new Error('schedule_missing_during_precondition_update');
+      const enabledChanged = existing.enabled !== mutation.enabled;
+      preconditionEnableRollback = { enabled: existing.enabled };
+      // Publish the sidecar first. If the SQLite invalidation below fails, the
+      // catch restores this exact previous state; once invalidation commits we
+      // deliberately never resurrect the old consent on a later rollback.
       setSchedulePreconditionEnabled(task, appId, mutation.enabled);
+      if (enabledChanged) scheduler.invalidateSchedulePersonalRunAuthorizationForDefinitionChange(id, appId);
     } else {
       if (!staged) throw new Error('schedule_precondition_stage_missing');
       scheduler.updateRuntimeTaskState(id, { preconditionRef: staged.preconditionRef }, appId);
@@ -455,7 +462,12 @@ export function updateTaskWithOptionalPrecondition(
     }
     try {
       const restored = scheduler.getRuntimeTask(id, appId);
-      if (restored && existing) rebindSchedulePrecondition(restored, appId);
+      if (restored && existing) {
+        rebindSchedulePrecondition(restored, appId);
+        if (preconditionEnableRollback) {
+          setSchedulePreconditionEnabled(restored, appId, preconditionEnableRollback.enabled);
+        }
+      }
     } catch (rollbackError) {
       logRollbackFailure(id, 'protected-record rebind after update rollback', rollbackError);
     }

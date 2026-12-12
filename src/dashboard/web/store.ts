@@ -196,6 +196,16 @@ export class Store {
     if (schedules !== null) for (const fn of this.scheduleRunLogListeners) fn();
   }
 
+  /** Install the authoritative composed row returned by a successful schedule
+   * mutation, including derived fields that ordinary SSE patches do not carry. */
+  upsertSchedule(schedule: Schedule) {
+    if (!schedule || typeof schedule.id !== 'string' || !schedule.id) return;
+    this.schedules.set(schedule.id, schedule);
+    this.schedulesAvailable = true;
+    this.schedulesReady = true;
+    this.emit();
+  }
+
   private replaceSessionRows(rows: Session[], history?: { closedCursor?: string | null; closedTotal?: number; wecomSessionIds?: string[] }) {
     this.sessionGeneration += 1;
     if (Array.isArray(history?.wecomSessionIds)) { this.providerSessionIds = new Set(history.wecomSessionIds); this.providerAvailabilityGeneration++; }

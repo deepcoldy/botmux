@@ -12313,8 +12313,17 @@ ipcRoute('PATCH', '/api/schedules/:id', async (req, res, p) => {
   }
   if (!result.ok) return jsonRes(res, 400, result);
   const task = result.task ?? scheduleStore.getTask(p.id);
-  if (task && (updates.calendar !== undefined || updates.calendarDayType !== undefined)) {
-    const row = composeScheduleRow(task);
+  const composedTask = task ? composeScheduleRow(task) : undefined;
+  if (composedTask) {
+    // Other open tabs must observe the same derived consent generation as the
+    // mutation response. Null is an event-only clear marker for hidden entries.
+    dashboardEventBus.publish({ type: 'schedule.updated', body: { id: p.id, patch: {
+      personalRunAuthorizationTaskKey: composedTask.personalRunAuthorizationTaskKey,
+      personalRunAuthorizationMode: composedTask.personalRunAuthorizationMode ?? null,
+    } } });
+  }
+  if (task && composedTask && (updates.calendar !== undefined || updates.calendarDayType !== undefined)) {
+    const row = composedTask;
     dashboardEventBus.publish({ type: 'schedule.updated', body: { id: p.id, patch: {
       calendar: row.calendar ?? null, calendarDayType: row.calendarDayType ?? null,
       calendarCheck: row.calendarCheck ?? null, nextEligibleRunAt: row.nextEligibleRunAt ?? null,
@@ -12340,7 +12349,7 @@ ipcRoute('PATCH', '/api/schedules/:id', async (req, res, p) => {
       },
     });
   }
-  jsonRes(res, 200, { ok: true, task: task ? composeScheduleRow(task) : undefined });
+  jsonRes(res, 200, { ok: true, task: composedTask });
 });
 
 // Delete a scheduled task.

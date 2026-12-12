@@ -111,4 +111,28 @@ describe('authenticated scheduled personal authorization service', () => {
     expect(await personal.updateSchedulePersonalRunAuthorization('task001', input(true), dependencies)).toMatchObject({ status: 403 });
     expect(store.getRecord(APP, 'task001')!.runScopes).toEqual([]);
   });
+  it('fails closed for a union-only execution person with a specific reason', async () => {
+    store.updateTask(APP, 'task001', t => ({ ...t, ownerOpenId: undefined }));
+    expect(await view()).toMatchObject({ body: { authorization: {
+      enabled: false, canEnable: false, canDisable: false, reason: 'execution_open_id_unresolved',
+    } } });
+    expect(await write(input(true))).toMatchObject({ status: 403, body: { error: 'execution_open_id_unresolved' } });
+    expect(store.personalRunAuthorization(APP, 'task001')).toMatchObject({ enabled: false, revision: null });
+  });
+  it('hides new grants for talk-only tasks but keeps legacy rows revocable', async () => {
+    store.updateTask(APP, 'task001', t => ({ ...t, ownerAccess: 'talk' }));
+    expect(personal.schedulePersonalRunAuthorizationMode(store.getRecord(APP, 'task001'), policy)).toBeUndefined();
+    expect(await view()).toMatchObject({ body: { authorization: { canEnable: false, reason: 'talker_task' } } });
+    expect(await write(input(true))).toMatchObject({ status: 403, body: { error: 'talker_task' } });
+
+    // Reproduce a row written before the talker guard existed. It is not a
+    // runnable grant anymore, but the manager can still retire its revision.
+    store.updateTask(APP, 'task001', t => ({ ...t, ownerAccess: undefined }));
+    await write(input(true));
+    store.updateTask(APP, 'task001', t => ({ ...t, ownerAccess: 'talk' }));
+    expect(store.personalRunAuthorization(APP, 'task001')).toMatchObject({ enabled: false });
+    expect(personal.schedulePersonalRunAuthorizationMode(store.getRecord(APP, 'task001'), policy)).toBe('revoke-only');
+    expect(await view()).toMatchObject({ body: { authorization: { canEnable: false, canDisable: true, reason: 'talker_task' } } });
+    expect(await write(input(false))).toMatchObject({ status: 200, body: { authorization: { enabled: false, canDisable: false } } });
+  });
 });

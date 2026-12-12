@@ -100,16 +100,19 @@ type ScheduleAction = 'run' | 'pause' | 'resume';
 type ActionFeedback = 'success' | 'error' | 'unconfirmed';
 
 type ScheduleMutationReceipt =
-  | { kind: 'confirmed' }
+  | { kind: 'confirmed'; task?: ScheduleRow }
   | { kind: 'rejected'; error: string }
   | { kind: 'unconfirmed' };
 
 async function readScheduleMutationReceipt(response: Response): Promise<ScheduleMutationReceipt> {
-  const body: { ok?: unknown; error?: unknown } | null = await response.json().catch(() => null);
+  const body: { ok?: unknown; error?: unknown; task?: unknown } | null = await response.json().catch(() => null);
   if (!response.ok || body?.ok === false) {
     return { kind: 'rejected', error: typeof body?.error === 'string' ? body.error : `HTTP ${response.status}` };
   }
-  return { kind: body?.ok === true ? 'confirmed' : 'unconfirmed' };
+  if (body?.ok !== true) return { kind: 'unconfirmed' };
+  const task = body.task && typeof body.task === 'object' && !Array.isArray(body.task)
+    && typeof (body.task as { id?: unknown }).id === 'string' ? body.task as ScheduleRow : undefined;
+  return { kind: 'confirmed', ...(task ? { task } : {}) };
 }
 type ScheduleRunOutcome = 'model_dispatched' | 'precondition_skipped' | 'calendar_skipped' | 'error';
 type ScheduleTargetRunResult = {
@@ -1915,6 +1918,10 @@ export function SchedulesPage() {
         }
         return;
       }
+      // Install the server's composed row before reopening the editor. In
+      // particular, definition edits invalidate consent and change its taskKey;
+      // keeping the pre-save row would strand the next panel in a stale state.
+      if (receipt.task) store.upsertSchedule(receipt.task);
       if (isCurrentGeneration) closeForm();
       toast(
         isEditSubmit

@@ -20,6 +20,7 @@ import { isManualScheduledTurn } from '../core/scheduled-turn-provenance.js';
 import { cleanupBackgroundJobHome } from './bytedcli-home.js';
 import { isAutoCompletedSchedule } from './schedule-until-done.js';
 import { scheduledTaskRunAs } from '../core/schedule-run-as.js';
+import { isTalkerScheduledTask } from '../core/schedule-talker.js';
 import { isSchedulePersonalRunAuthorizationRevision, schedulePersonalRunAuthorizationTaskKey, type SchedulePersonalRunAuthorizationSnapshot,
   type SchedulePersonalRunAuthorizationUpdate, type SchedulePersonalRunActor } from '../core/schedule-personal-run-authorization.js';
 import { reserveManagedDirectories } from './managed-directory-retention.js';
@@ -66,6 +67,9 @@ export interface ScheduleAuthorityRecord {
   credentialOpenId?: string;
   /** A new consent generation cannot revive an older in-flight request. */
   personalRunAuthorizationRevision?: string;
+  /** Raw persisted grant state, kept separate from the derived runnable scopes
+   * so legacy ineligible rows still expose a revocation path. */
+  personalRunAuthorizationStoredEnabled?: boolean;
   runScopes: readonly TriggerUserAuthTool[];
   selfManage: boolean;
   grantId?: string;
@@ -480,11 +484,12 @@ export class ScheduleAuthorityStore {
       delete record.credentialOpenId;
       if (grant) {
         record.personalRunAuthorizationRevision = grant.revision;
+        record.personalRunAuthorizationStoredEnabled = grant.enabled;
         const runAs = scheduledTaskRunAs(task, appId);
-        if (grant.enabled && record.state !== 'revoked'
+        if (grant.enabled && record.state !== 'revoked' && !isTalkerScheduledTask(task)
           && grant.taskKey === schedulePersonalRunAuthorizationTaskKey(task)
           && runAs?.larkAppId === appId && runAs.unionId === grant.unionId
-          && (!runAs.openId || runAs.openId === grant.openId)) {
+          && runAs.openId === grant.openId) {
           record.runScopes = ['bytedcli'];
           record.credentialOpenId = grant.openId;
         }
@@ -535,12 +540,15 @@ export class ScheduleAuthorityStore {
       }
       const actor = input.actor;
       if (input.enabled) {
+        if (isTalkerScheduledTask(record.task)) throw new Error('schedule_personal_auth_talker');
         const runAs = scheduledTaskRunAs(record.task, appId);
         if (!actor || actor.larkAppId !== appId || !/^ou_[A-Za-z0-9_-]+$/.test(actor.openId)
           || !/^on_[A-Za-z0-9_-]+$/.test(actor.unionId) || runAs?.larkAppId !== appId
-          || actor.unionId !== runAs.unionId || (runAs.openId && actor.openId !== runAs.openId)) {
-          throw new Error('schedule_personal_auth_person_mismatch');
+          || actor.unionId !== runAs.unionId || !runAs.openId) {
+          throw new Error(runAs?.larkAppId === appId && runAs.unionId && !runAs.openId
+            ? 'execution_open_id_unresolved' : 'schedule_personal_auth_person_mismatch');
         }
+        if (actor.openId !== runAs.openId) throw new Error('schedule_personal_auth_person_mismatch');
       }
       const old = this.readPersonalRunAuthorization(appId, taskId);
       if (input.enabled !== record.runScopes.includes('bytedcli') || (!input.enabled && old?.enabled)) {
@@ -578,6 +586,27 @@ export class ScheduleAuthorityStore {
     this.db.prepare(`INSERT INTO schedule_personal_run_authorization_audit
       (revision, app_id, task_id, action, operator_union_id, task_key, created_at) VALUES (?, ?, ?, 'invalidate', NULL, ?, ?)`)
       .run(revision, appId, taskId, grant.taskKey, now);
+  }
+
+  /** A protected companion can change effective work without changing the task
+   * row (precondition enable/disable). Retire consent and every old background
+   * root atomically; callers stage their companion rollback around this write. */
+  invalidatePersonalRunAuthorizationForDefinitionChange(appId: string, taskId: string): void {
+    this.db.exec('BEGIN IMMEDIATE;');
+    let retired: string[] = [];
+    try {
+      const record = this.getRecord(appId, taskId);
+      if (!record || record.state === 'revoked') throw new Error('unknown_schedule');
+      if (record.kind === 'delegated') throw new Error('schedule_personal_auth_delegated');
+      this.invalidatePersonalRunAuthorization(appId, taskId);
+      this.db.prepare('UPDATE schedule_background_executions SET revoked=1 WHERE app_id=? AND task_id=?').run(appId, taskId);
+      retired = this.backgroundJobIds(appId, taskId);
+      this.db.exec('COMMIT;');
+      retired.forEach(cleanupBackgroundJobHome);
+    } catch (error) {
+      try { this.db.exec('ROLLBACK;'); } catch { /* no transaction after commit */ }
+      throw error;
+    }
   }
 
   createDirect(task: ScheduledTask, turn?: { turnId: string; maxTasksPerTurn: number; maxLiveTasksPerOwner?: number },
@@ -647,12 +676,15 @@ export class ScheduleAuthorityStore {
         task.ownerOpenId ?? null, task.ownerUnionId ?? null, turn?.turnId ?? null, now, now,
       );
       if (personalRunActor) {
+        if (isTalkerScheduledTask(task)) throw new Error('schedule_personal_auth_talker');
         const actor = personalRunActor, runAs = scheduledTaskRunAs(task, appId);
         if (actor.larkAppId !== appId || !/^ou_[A-Za-z0-9_-]+$/.test(actor.openId)
           || !/^on_[A-Za-z0-9_-]+$/.test(actor.unionId) || runAs?.larkAppId !== appId
-          || actor.unionId !== runAs.unionId || (runAs.openId && actor.openId !== runAs.openId)) {
-          throw new Error('schedule_personal_auth_person_mismatch');
+          || actor.unionId !== runAs.unionId || !runAs.openId) {
+          throw new Error(runAs?.larkAppId === appId && runAs.unionId && !runAs.openId
+            ? 'execution_open_id_unresolved' : 'schedule_personal_auth_person_mismatch');
         }
+        if (actor.openId !== runAs.openId) throw new Error('schedule_personal_auth_person_mismatch');
         const revision = randomUUID(), taskKey = schedulePersonalRunAuthorizationTaskKey(task);
         this.db.prepare(`INSERT INTO schedule_personal_run_authorizations
           (app_id, task_id, enabled, revision, actor_open_id, actor_union_id, task_key, updated_at)

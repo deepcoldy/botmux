@@ -13,6 +13,8 @@ import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js
 import * as scheduler from '../src/core/scheduler.js';
 import * as scheduleStore from '../src/services/schedule-store.js';
 import type { ScheduledTask } from '../src/types.js';
+import { updateTaskWithOptionalPrecondition } from '../src/core/schedule-precondition-config.js';
+import { activateSchedulePrecondition, resolveSchedulePrecondition, stageSchedulePrecondition } from '../src/services/schedule-precondition-store.js';
 
 const APP = 'cli_independent_personal_review';
 const ACTOR = { larkAppId: APP, openId: 'ou_creator', unionId: 'on_creator' };
@@ -173,5 +175,50 @@ describe('independent persistence and timing attacks', () => {
     await vi.advanceTimersByTimeAsync(0); expect(b.lookups()).toBe(1);
     store.updateTask(APP, 'review01', t => ({ ...t, enabled: false, disabledReason: 'manual' })); hold.release();
     expect(await pending).toMatchObject({ ok: false, errorCode: 'delegation_revoked' });
+  });
+  it.each([false, true])('invalidates consent and background roots when a precondition toggles from %s', initial => {
+    const staged = stageSchedulePrecondition(APP, 'review01', { enabled: initial,
+      source: { kind: 'inline', script: "printf '1'; printf 'dynamic instructions' >&3" } });
+    store.updateTask(APP, 'review01', t => ({ ...t, workingDir: root, preconditionRef: staged.preconditionRef }));
+    activateSchedulePrecondition(store.getRecord(APP, 'review01')!.task, APP);
+    change(true);
+    const before = snapshot();
+    const db = openDatabaseSyncOrThrow(scheduleAuthorityDbPath(root));
+    try {
+      db.prepare(`INSERT INTO schedule_background_executions
+        (id, app_id, session_id, task_id, registration_json, revoked) VALUES (?, ?, ?, ?, '{}', 0)`)
+        .run('11111111-1111-4111-8111-111111111111', APP, 's-toggle', 'review01');
+      const result = updateTaskWithOptionalPrecondition('review01', {}, APP,
+        { action: 'set-enabled', enabled: !initial });
+      expect(result).toMatchObject({ ok: true, preconditionEnabled: !initial });
+      expect(resolveSchedulePrecondition(store.getRecord(APP, 'review01')!.task, APP))
+        .toMatchObject({ kind: 'configured', enabled: !initial });
+      expect(snapshot()).toMatchObject({ enabled: false });
+      expect(snapshot().revision).not.toBe(before.revision);
+      expect(db.prepare('SELECT revoked FROM schedule_background_executions WHERE id=?')
+        .get('11111111-1111-4111-8111-111111111111')).toEqual({ revoked: 1 });
+    } finally { db.close(); }
+  });
+  it('restores the sidecar and preserves consent when toggle invalidation fails', () => {
+    const staged = stageSchedulePrecondition(APP, 'review01', { enabled: false,
+      source: { kind: 'inline', script: "printf '1'" } });
+    store.updateTask(APP, 'review01', t => ({ ...t, workingDir: root, preconditionRef: staged.preconditionRef }));
+    activateSchedulePrecondition(store.getRecord(APP, 'review01')!.task, APP);
+    change(true);
+    const before = snapshot();
+    const db = openDatabaseSyncOrThrow(scheduleAuthorityDbPath(root));
+    try {
+      db.prepare(`INSERT INTO schedule_background_executions
+        (id, app_id, session_id, task_id, registration_json, revoked) VALUES (?, ?, ?, ?, '{}', 0)`)
+        .run('11111111-1111-4111-8111-111111111111', APP, 's-toggle-fault', 'review01');
+      db.exec("CREATE TRIGGER audit_fault BEFORE INSERT ON schedule_personal_run_authorization_audit BEGIN SELECT RAISE(ABORT, 'injected_audit_failure'); END;");
+      expect(() => updateTaskWithOptionalPrecondition('review01', {}, APP,
+        { action: 'set-enabled', enabled: true })).toThrow('injected_audit_failure');
+      expect(resolveSchedulePrecondition(store.getRecord(APP, 'review01')!.task, APP))
+        .toMatchObject({ kind: 'configured', enabled: false });
+      expect(snapshot()).toEqual(before);
+      expect(db.prepare('SELECT revoked FROM schedule_background_executions WHERE id=?')
+        .get('11111111-1111-4111-8111-111111111111')).toEqual({ revoked: 0 });
+    } finally { db.close(); }
   });
 });

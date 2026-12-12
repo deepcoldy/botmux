@@ -239,4 +239,14 @@ describe('personal bytedcli authorization for ordinary scheduled tasks', () => {
     store.updateTask(APP, 'personal01', t => ({ ...t, rootMessageId: 'om_next' }));
     expect(snapshot()).toEqual(saved);
   });
+
+  it.each([
+    { patch: { ownerOpenId: undefined }, error: 'execution_open_id_unresolved' },
+    { patch: { ownerAccess: 'talk' as const }, error: 'schedule_personal_auth_talker' },
+  ])('rejects ineligible grants at the host-store boundary: $error', ({ patch, error }) => {
+    store.updateTask(APP, 'personal01', t => ({ ...t, ...patch }));
+    expect(() => change(true)).toThrow(error);
+    expect(snapshot()).toMatchObject({ enabled: false, revision: null });
+    expect(store.getRecord(APP, 'personal01')!.runScopes).toEqual([]);
+  });
 });

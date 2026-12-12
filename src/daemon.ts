@@ -12562,7 +12562,7 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
             } : {}),
           },
           creatingTurn: { sessionId: ds.session.sessionId, turnId },
-          ...(directHuman && bytecloudBrokerEnabled(getBot(ds.larkAppId).config.triggerUserAuth)
+          ...(directHuman && !talkerOwner && bytecloudBrokerEnabled(getBot(ds.larkAppId).config.triggerUserAuth)
             && canOperate(ds.larkAppId, task.chatId, controlOpenId, controlUnionId)
             ? { personalRunAuthorizationActor: { larkAppId: ds.larkAppId,
               openId: controlOpenId, unionId: controlUnionId } } : {}),

@@ -37,6 +37,17 @@ describe('schedule personal execution consent dialog', () => {
         if (String(input) === '/api/bots') return Response.json({bots:[{larkAppId:'cli_task',botName:'Test bot',triggerUserAuth:{enabled:true,tools:['bytedcli'],capabilities:['bytecloud'],bytecloudExecution:'read-machine-write-actor'}}]});
         if (String(input).startsWith('/api/groups')) return Response.json({bots:[],chats:[{chatId:'oc_task',name:'Test group',memberBots:[{larkAppId:'cli_task',inChat:true}]}]});
         if (String(input).startsWith('/api/schedules/calendars')) return Response.json({calendars:[]});
+        if (method === 'PATCH') {
+          const body = JSON.parse(init.body);
+          window.authorization = {...window.authorization,enabled:false,taskKey:key('task02'),canEnable:true,canDisable:false,
+            revision:'22222222-2222-4222-8222-222222222222'};
+          // The legacy SSE patch has no derived fields; only the returned
+          // composed row can prove the deterministic post-save upsert.
+          store.applySse('schedule.updated',{id:'mixed',patch:{prompt:body.prompt}});
+          return Response.json({ok:true,task:{id:'mixed',name:'Mixed task',schedule:'every 1h',
+            parsed:{kind:'interval',display:'every 1h'},enabled:true,prompt:body.prompt,larkAppId:'cli_task',chatId:'oc_task',
+            personalRunAuthorizationTaskKey:key('task02'),personalRunAuthorizationMode:'mixed'}});
+        }
         if (method === 'PUT') {
           const body = JSON.parse(init.body);
           window.authorization = {...window.authorization,enabled:body.enabled,revision:'11111111-1111-4111-8111-111111111111',canDisable:body.enabled};
@@ -214,5 +225,24 @@ describe('schedule personal execution consent dialog', () => {
     await editor.waitFor();
     expect(await editor.locator('.schedule-personal-auth-panel').count()).toBe(mixed?1:0);
     expect(await editor.locator('[data-action="personal-auth-enable"]').count()).toBe(0);
+  });
+  it('allows reauthorization immediately after saving edited work and reopening',async()=>{
+    await page.locator('[data-action="personal-auth-close"]').click();
+    await page.evaluate(()=>(window as any).mountScheduleList());
+    const edit=page.locator('.schedule-list-row[data-id="mixed"] .schedule-edit-button');
+    await edit.click();
+    const editor=page.locator('.schedule-form-dialog[open]');
+    await expect.poll(()=>editor.locator('[data-action="personal-auth-enable"]').isEnabled()).toBe(true);
+    await editor.locator('[data-action="personal-auth-enable"]').click();
+    await expect.poll(()=>editor.locator('[data-action="personal-auth-revoke"]').isEnabled()).toBe(true);
+    await editor.locator('textarea').first().fill('Changed work');
+    await editor.locator('.schedule-form-submit').click();
+    await expect.poll(()=>page.locator('.schedule-form-dialog[open]').count()).toBe(0);
+    await edit.click();
+    await editor.locator('[data-auth-enabled="false"]').waitFor();
+    await expect.poll(()=>editor.locator('[data-action="personal-auth-enable"]').isEnabled()).toBe(true);
+    expect(await editor.locator('[role="alert"]').count()).toBe(0);
+    await editor.locator('[data-action="personal-auth-enable"]').click();
+    await expect.poll(()=>editor.locator('[data-action="personal-auth-revoke"]').isEnabled()).toBe(true);
   });
 });

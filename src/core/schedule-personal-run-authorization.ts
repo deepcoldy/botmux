@@ -3,6 +3,7 @@ import type { ScheduledTask } from '../types.js';
 import { backgroundAuthorityKey } from './background-execution-policy.js';
 import { scheduledTaskRunAs } from './schedule-run-as.js';
 import { bytecloudBrokerEnabled } from './identity-policy.js';
+import { isTalkerScheduledTask } from './schedule-talker.js';
 import type { TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
 import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
 
@@ -41,7 +42,8 @@ export function schedulePersonalRunAuthorizationTaskKey(task: ScheduledTask): st
 }
 
 export type SchedulePersonalRunAuthorizationReason = 'dashboard_person_required' | 'cannot_operate'
-  | 'different_execution_person' | 'no_execution_person' | 'unsupported_mode' | 'delegated_task';
+  | 'different_execution_person' | 'no_execution_person' | 'execution_open_id_unresolved'
+  | 'unsupported_mode' | 'delegated_task' | 'talker_task';
 export interface SchedulePersonalRunAuthorizationView extends SchedulePersonalRunAuthorizationSnapshot {
   canEnable: boolean;
   canDisable: boolean;
@@ -53,8 +55,13 @@ export interface SchedulePersonalRunAuthorizationView extends SchedulePersonalRu
 export function schedulePersonalRunAuthorizationMode(record: ScheduleAuthorityRecord | undefined,
   policy: TriggerUserAuthConfig | null | undefined): 'mixed' | 'revoke-only' | undefined {
   if (!record || record.state === 'revoked' || record.kind === 'delegated') return;
+  // Talk-only tasks never acquire persistent run scopes. Keep only a cleanup
+  // entry for rows written before that invariant was enforced.
+  if (isTalkerScheduledTask(record.task)) {
+    return record.personalRunAuthorizationStoredEnabled ? 'revoke-only' : undefined;
+  }
   if (bytecloudBrokerEnabled(policy)) return 'mixed';
-  return record.runScopes.includes('bytedcli') ? 'revoke-only' : undefined;
+  return record.runScopes.includes('bytedcli') || record.personalRunAuthorizationStoredEnabled ? 'revoke-only' : undefined;
 }
 export interface SchedulePersonalRunAuthorizationDependencies {
   appId: string;
@@ -74,12 +81,15 @@ function view(snapshot: SchedulePersonalRunAuthorizationSnapshot, record: Schedu
   deps: SchedulePersonalRunAuthorizationDependencies, person: ActorResolution): SchedulePersonalRunAuthorizationView {
   const runAs = scheduledTaskRunAs(record.task, deps.appId);
   const reason: SchedulePersonalRunAuthorizationReason | undefined = record.kind === 'delegated' ? 'delegated_task'
-    : !bytecloudBrokerEnabled(deps.policy()) ? 'unsupported_mode'
-      : !runAs || runAs.larkAppId !== deps.appId ? 'no_execution_person'
-        : !person.ok ? person.reason
-          : person.actor.larkAppId !== deps.appId || person.actor.unionId !== runAs.unionId
-            || runAs.openId && person.actor.openId !== runAs.openId ? 'different_execution_person' : undefined;
-  return { ...snapshot, canEnable: reason === undefined, canDisable: record.kind !== 'delegated' && snapshot.enabled,
+    : isTalkerScheduledTask(record.task) ? 'talker_task'
+      : !bytecloudBrokerEnabled(deps.policy()) ? 'unsupported_mode'
+        : !runAs || runAs.larkAppId !== deps.appId ? 'no_execution_person'
+          : !runAs.openId ? 'execution_open_id_unresolved'
+            : !person.ok ? person.reason
+              : person.actor.larkAppId !== deps.appId || person.actor.unionId !== runAs.unionId
+                || person.actor.openId !== runAs.openId ? 'different_execution_person' : undefined;
+  return { ...snapshot, canEnable: reason === undefined,
+    canDisable: record.kind !== 'delegated' && record.personalRunAuthorizationStoredEnabled === true,
     ...(reason ? { reason } : {}) };
 }
 
@@ -109,6 +119,11 @@ export async function updateSchedulePersonalRunAuthorization(id: string, raw: un
   const record = deps.record(id);
   if (!record || record.state === 'revoked') return failure(404, 'unknown_schedule');
   if (record.kind === 'delegated') return failure(403, 'delegated_task');
+  if (body.enabled && isTalkerScheduledTask(record.task)) return failure(403, 'talker_task');
+  const runAs = body.enabled ? scheduledTaskRunAs(record.task, deps.appId) : undefined;
+  if (body.enabled && runAs?.larkAppId === deps.appId && !runAs.openId) {
+    return failure(403, 'execution_open_id_unresolved');
+  }
   const person: ActorResolution = body.enabled ? await deps.resolveActor() : { ok: false, reason: 'dashboard_person_required' };
   if (body.enabled && !person.ok) return failure(403, person.reason);
   if (body.enabled && !bytecloudBrokerEnabled(deps.policy())) return failure(403, 'unsupported_mode');
@@ -121,8 +136,10 @@ export async function updateSchedulePersonalRunAuthorization(id: string, raw: un
   } catch (error) {
     const code = error instanceof Error ? error.message : '';
     return failure(code === 'schedule_personal_auth_stale' ? 409 : code === 'unknown_schedule' ? 404
-      : code === 'schedule_personal_auth_person_mismatch' ? 403 : code === 'schedule_personal_auth_invalid' ? 400 : 500,
-    ['schedule_personal_auth_stale', 'unknown_schedule', 'schedule_personal_auth_person_mismatch', 'schedule_personal_auth_invalid'].includes(code)
+      : ['schedule_personal_auth_person_mismatch', 'schedule_personal_auth_talker', 'execution_open_id_unresolved'].includes(code) ? 403
+        : code === 'schedule_personal_auth_invalid' ? 400 : 500,
+    ['schedule_personal_auth_stale', 'unknown_schedule', 'schedule_personal_auth_person_mismatch',
+      'schedule_personal_auth_talker', 'execution_open_id_unresolved', 'schedule_personal_auth_invalid'].includes(code)
       ? code : 'schedule_personal_auth_failed');
   }
 }

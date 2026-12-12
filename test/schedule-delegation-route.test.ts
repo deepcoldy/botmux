@@ -1451,6 +1451,18 @@ describe('talker schedule creation (scheduleCreateByTalkers)', () => {
     expect(h.scope.evaluateTalk).toHaveBeenCalledWith('cli_target', 'oc_chat', 'ou_user_target', undefined, 'on_user', 'group');
   });
 
+  it('does not attach default personal authorization to a talk-only task', async () => {
+    const h = talkerHarness();
+    h.scope.getBot = () => ({ config: { scheduleCreateByTalkers: true, triggerUserAuth: {
+      enabled: true, tools: ['bytedcli'], capabilities: ['bytecloud'], bytecloudExecution: 'read-machine-write-actor',
+    } } });
+    // An open bot's operate gate admits this creator, but that must not turn a
+    // talk-only task into a persistent-scope task its fire admission rejects.
+    h.scope.canOperate = () => true;
+    expect(await h.run()).toMatchObject({ status: 201, value: { task: { ownerAccess: 'talk' } } });
+    expect(h.scope.scheduler.addTask).toHaveBeenCalledWith(expect.anything(), TALKER_TURN);
+  });
+
   it('admits a human whose only talk source is platform team membership', async () => {
     const h = talkerHarness();
     h.scope.evaluateTalk = vi.fn((_app: string, _chat: string, _open: string, senderUnion: string | undefined, memberUnion: string | undefined) => ({
