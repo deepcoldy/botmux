@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { antigravityLiveBinaryIsOnDisk, sameFileIdentity } from '../src/services/antigravity-live-binary.js';
+import { antigravityLiveBinaryIsOnDisk, antigravityLiveBinaryIsOnDiskReady, sameFileIdentity } from '../src/services/antigravity-live-binary.js';
 
 // A fake procfs: /proc/<pid>/exe is a symlink to the executable (stat follows
 // it to that inode, as the kernel's magic link does), task/<tid>/children
@@ -93,5 +93,99 @@ describe('antigravityLiveBinaryIsOnDisk', () => {
     expect(sameFileIdentity(base, base)).toBe(true);
     expect(sameFileIdentity(base, adjacent)).toBe(false);
     expect(sameFileIdentity({ dev: 2n, ino: base.ino }, base)).toBe(false);
+  });
+});
+
+describe('antigravityLiveBinaryIsOnDiskReady bounded retry (#4915)', () => {
+  // Deterministic clock/sleep: `now` advances `stepMs` per wait and `sleep` is
+  // the injection point that mutates the fake procfs between scans.
+  function clock(start = 0, stepMs = 10) {
+    let t = start;
+    return {
+      now: () => t,
+      advance: () => { t += stepMs; },
+    };
+  }
+
+  function exeLink(pid: number) {
+    return join(proc, String(pid), 'exe');
+  }
+
+  it('retries the fork→exec window: the one-shot scan is false until exe switches to the binary', async () => {
+    // Before execve completes, /proc/<pid>/exe still names the parent runtime.
+    const runner = join(root, 'runner');
+    writeFileSync(runner, 'bun');
+    processAt(10, runner);
+    // The frozen one-shot answer is exactly the CI failure shape (lines path).
+    expect(antigravityLiveBinaryIsOnDisk(10, bin, proc)).toBe(false);
+
+    const c = clock();
+    const ready = antigravityLiveBinaryIsOnDiskReady(10, bin, {
+      procRoot: proc, timeoutMs: 1000, intervalMs: 10, now: c.now,
+      sleep: async () => {
+        c.advance();
+        rmSync(exeLink(10), { force: true });
+        symlinkSync(bin, exeLink(10));
+      },
+    });
+    await expect(ready).resolves.toBe(true);
+    // After the switch the plain one-shot proof also succeeds.
+    expect(antigravityLiveBinaryIsOnDisk(10, bin, proc)).toBe(true);
+  });
+
+  it('retries a momentarily unreadable /proc/<pid>/exe (ENOENT) until it appears', async () => {
+    mkdirSync(join(proc, '10', 'task', '10'), { recursive: true });
+    writeFileSync(join(proc, '10', 'task', '10', 'children'), '');
+    // No exe link yet: readlink fails ENOENT, as in the CI "<unreadable>" shape.
+    expect(antigravityLiveBinaryIsOnDisk(10, bin, proc)).toBe(false);
+
+    const c = clock();
+    const ready = antigravityLiveBinaryIsOnDiskReady(10, bin, {
+      procRoot: proc, timeoutMs: 1000, intervalMs: 10, now: c.now,
+      sleep: async () => {
+        c.advance();
+        symlinkSync(bin, exeLink(10));
+      },
+    });
+    await expect(ready).resolves.toBe(true);
+  });
+
+  it('returns false on the deadline without hanging when the binary never appears', async () => {
+    const runner = join(root, 'runner');
+    writeFileSync(runner, 'bun');
+    processAt(10, runner);
+    const c = clock(0, 100);
+    const sleeps: number[] = [];
+    const result = await antigravityLiveBinaryIsOnDiskReady(10, bin, {
+      procRoot: proc, timeoutMs: 150, intervalMs: 10, now: c.now,
+      sleep: async (ms) => { sleeps.push(ms); c.advance(); },
+    });
+    expect(result).toBe(false);
+    // Bounded: the virtual clock crosses the deadline after a couple of scans.
+    expect(sleeps.length).toBeGreaterThan(0);
+    expect(sleeps.every(ms => ms === 10)).toBe(true);
+  });
+
+  it('never retries a definitive same-name/different-inode contradiction', async () => {
+    mkdirSync(join(root, 'other'));
+    const other = join(root, 'other', 'agy');
+    copyFileSync(bin, other);
+    processAt(10, other);
+    let slept = 0;
+    const result = await antigravityLiveBinaryIsOnDiskReady(10, bin, {
+      procRoot: proc, timeoutMs: 1000, intervalMs: 10,
+      sleep: async () => { slept += 1; },
+    });
+    expect(result).toBe(false);
+    expect(slept).toBe(0); // immediate fail-closed, no window to flip a negative
+  });
+
+  it('stays false for invalid arguments without waiting', async () => {
+    let sleeps = 0;
+    const result = await antigravityLiveBinaryIsOnDiskReady(undefined, bin, {
+      procRoot: proc, timeoutMs: 1000, sleep: async () => { sleeps += 1; },
+    });
+    expect(result).toBe(false);
+    expect(sleeps).toBe(0);
   });
 });
