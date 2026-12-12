@@ -7771,7 +7771,6 @@ export function WorkingDirModeFields(props: {
         <span className="switch" aria-hidden="true" />
         <span className="toggle-tx">
           <strong><FieldTitle help={tr('botDefaults.oncallTraceBytedcliHelp')}>{tr('botDefaults.oncallTraceBytedcli')}</FieldTitle></strong>
-          <small>{tr('botDefaults.oncallTraceBytedcliHelp')}</small>
         </span>
       </label>}
       {props.supportsAutoWorktree!==false?<label className="toggle-row" data-wd-worktree-row hidden={mode !== 'default'}>
