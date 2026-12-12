@@ -6690,6 +6690,7 @@ const improvementRunStatusLabels = {
   duplicate: 'botDefaults.oncallImproveRunStatus.duplicate',
   not_due: 'botDefaults.oncallImproveRunStatus.not_due',
   stale: 'botDefaults.oncallImproveRunStatus.stale',
+  waiting_for_groups: 'botDefaults.oncallImproveSummaryWaiting',
   ...improvementReadinessLabels,
 } as const;
 

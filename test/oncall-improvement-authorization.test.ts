@@ -335,3 +335,73 @@ it.each(['unbind', 'replace and restore'])('discards an obsolete admission probe
     expect(f.collect).not.toHaveBeenCalled();
   } finally { f.dispose(); }
 });
+
+it('does not mistake a resource-level 403 business code for a missing user grant', async () => {
+  const local = async () => ({ accessToken: 'fixture', scopes: readyScopes });
+  const resolve = async (): Promise<BoundLarkUserCredential> => ({ ok: true, appId, credential: 'fixture' });
+  const fetch = async () => Response.json({ code: 230002, msg: 'bot not in chat' }, { status: 403 });
+  const result = await checkOncallImprovementCredential(bot, owner, ['oc_fixture'], cfg, signal, 10, { local, resolve, fetch });
+  expect(result.readiness).toMatchObject({ state: 'group_history_unavailable', larkCode: 230002 });
+  expect(result.read).toBeUndefined();
+});
+
+it('fails closed to user reauthorization on a bare 403 with no business code', async () => {
+  const local = async () => ({ accessToken: 'fixture', scopes: readyScopes });
+  const resolve = async (): Promise<BoundLarkUserCredential> => ({ ok: true, appId, credential: 'fixture' });
+  const fetch = async () => new Response('', { status: 403 });
+  const result = await checkOncallImprovementCredential(bot, owner, ['oc_fixture'], cfg, signal, 10, { local, resolve, fetch });
+  expect(result.readiness.state).toBe('user_authorization_required');
+});
+
+it('keeps HTTP 401 as a dead user credential even when a resource code is present', async () => {
+  const local = async () => ({ accessToken: 'fixture', scopes: readyScopes });
+  const resolve = async (): Promise<BoundLarkUserCredential> => ({ ok: true, appId, credential: 'fixture' });
+  const fetch = async () => Response.json({ code: 230002 }, { status: 401 });
+  const result = await checkOncallImprovementCredential(bot, owner, ['oc_fixture'], cfg, signal, 10, { local, resolve, fetch });
+  expect(result.readiness.state).toBe('user_authorization_required');
+});
+
+it('gives an automatic launch its own long-lived probe instead of joining an aborting check', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oncall-f1-'));
+  const due = Date.parse('2026-07-14T09:00:00Z');
+  const state = { now: due - 60_000 };
+  let rejectShort!: (error: unknown) => void;
+  const shortProbe = new Promise<unknown>((_resolve, reject) => { rejectShort = reject; });
+  const readyCheck = {
+    readiness: { state: 'ready', source: 'local', checkedAt: due },
+    read: async () => ({ code: 0, data: { items: [{}] } }),
+  };
+  const credential = vi.fn()
+    .mockImplementationOnce(() => shortProbe)
+    .mockImplementation(async () => readyCheck);
+  const collect = vi.fn(async () => ({
+    coverage: { chatsRead: 1, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false }, evidence: [],
+  }));
+  const runtime = createOncallImprovementRuntime(appId, dir, {
+    bot: () => ({ ...bot, defaultOncall: { enabled: true, workingDir: dir, since: due - 86_400_000 }, oncallSelfImprovement: cfg }),
+    owner: () => owner, groups: () => ['oc_fixture'], sessions: () => [], now: () => state.now,
+    credential: credential as never,
+    diagnostics: async () => ({
+      appPermissions: { status: 'granted', scopes: [] },
+      redirect: { status: 'configured', url: null, settingsUrl: null }, publication: { status: 'published' },
+    }),
+    collect, analyzer: () => ({ analyze: async () => '[]' }), notify: async () => 'om_fixture',
+  } as never);
+  try {
+    runtime.configChanged();
+    const checkP = runtime.check();
+    await vi.waitFor(() => expect(credential).toHaveBeenCalledTimes(1));
+    state.now = due;
+    const runP = runtime.run();
+    await vi.waitFor(() => expect(credential).toHaveBeenCalledTimes(2));
+    rejectShort(new DOMException('Aborted', 'AbortError'));
+    await checkP;
+    const outcome = await runP;
+    expect(outcome.status).toBe('claimed');
+    await vi.waitFor(() => expect(runtime.status(owner).run?.state).toBe('done'));
+    expect(collect).toHaveBeenCalledOnce();
+  } finally {
+    runtime.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
