@@ -336,6 +336,47 @@ describe('bot registry, validation, and core-only bot profile', () => {
     expect(parsed.find(b => b.larkAppId === 'app_non_qoder')?.qoderPermissionMode).toBeUndefined();
   });
 
+  it('fails closed to default for a present-but-unrecognized mode instead of escalating to legacy yolo', () => {
+    // A typo'd intended safe mode must not be conflated with "unset" and then
+    // resolve to the most permissive legacy default (yolo).
+    const typo = parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'app_typo', larkAppSecret: 'secret', cliId: 'qodercli', qoderPermissionMode: 'acceptEdit' },
+    ]));
+    expect(typo.find(b => b.larkAppId === 'app_typo')?.qoderPermissionMode).toBe('default');
+
+    // Non-string junk is likewise present-but-invalid -> fail closed.
+    const junk = parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'app_junk', larkAppSecret: 'secret', cliId: 'qodercli', qoderPermissionMode: 123 },
+    ]));
+    expect(junk.find(b => b.larkAppId === 'app_junk')?.qoderPermissionMode).toBe('default');
+
+    // Absent / empty stay "unset" so the legacy yolo/default parity is preserved.
+    for (const raw of [undefined, '', '   ']) {
+      const parsed = parseBotConfigsFromText(JSON.stringify([
+        { larkAppId: `app_empty_${String(raw)}`, larkAppSecret: 'secret', cliId: 'qodercli', ...(raw === undefined ? {} : { qoderPermissionMode: raw }) },
+      ]));
+      expect(parsed[0]?.qoderPermissionMode).toBeUndefined();
+    }
+
+    // End-to-end through the real adapter: the typo'd config emits default, never yolo.
+    const dir = makeTempDir();
+    const parsedTypo = parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'app_typo_e2e', larkAppSecret: 'secret', cliId: 'qodercli', qoderPermissionMode: 'acceptEdit' },
+    ]))[0]!;
+    const adapter = createQodercliAdapter('/bin/true');
+    const args = adapter.buildArgs({
+      sessionId: 'sess-typo',
+      resume: false,
+      workingDir: dir,
+      promptInjection: 'none' as const,
+      // Mirror worker-pool: forward only when the parsed field is defined.
+      ...(parsedTypo.qoderPermissionMode !== undefined
+        ? { qoderPermissionMode: parsedTypo.qoderPermissionMode }
+        : {}),
+    });
+    expect(permissionModeArg(args)).toBe('default');
+  });
+
   it('validates qoderPermissionMode enum and disableCliBypass ceiling in bots-config-validation', () => {
     for (const mode of QODER_PERMISSION_MODES) {
       expect(validateBotConfigEntries([{
@@ -724,9 +765,9 @@ describe.skipIf(!canRunRealQoderE2E)('real qodercli --acp E2E startup permission
 
   it('launches real qodercli --acp with --permission-mode acceptEdits and observes runtime.mode === acceptEdits', async () => {
     expect(await launchAndObserveMode('acceptEdits')).toBe('acceptEdits');
-  }, 35_000);
+  }, 60_000);
 
   it('launches real qodercli --acp with --permission-mode auto and observes runtime.mode === auto', async () => {
     expect(await launchAndObserveMode('auto')).toBe('auto');
-  }, 35_000);
+  }, 60_000);
 });

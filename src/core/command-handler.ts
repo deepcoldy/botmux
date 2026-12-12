@@ -1966,9 +1966,12 @@ async function handleConfigCommand(
         break;
       }
       case 'enum': {
-        const v = rawValue.toLowerCase();
-        if (!spec.enumValues?.includes(v)) { await reply(t('cmd.config.invalid_enum', { field: spec.key, values: (spec.enumValues ?? []).join('|') }, loc)); return; }
-        value = v;
+        // 统一走 coerceConfigValue：普通 enum 仍按小写匹配（历史语义不变），
+        // qoderPermissionMode 这类 camelCase 枚举由 spec 专用归一保留规范大小写
+        // （acceptEdits/dontAsk），不能在这里先 toLowerCase 再大小写敏感比较。
+        const coercedEnum = coerceConfigValue(spec, rawValue);
+        if (!coercedEnum.ok) { await reply(t('cmd.config.invalid_enum', { field: spec.key, values: (spec.enumValues ?? []).join('|') }, loc)); return; }
+        value = coercedEnum.value;
         break;
       }
       case 'cli': {

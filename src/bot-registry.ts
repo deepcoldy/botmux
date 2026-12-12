@@ -5449,10 +5449,22 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // Qoder-only startup permission mode; non-qodercli bots drop it and disableCliBypass caps 'yolo'.
       qoderPermissionMode: (() => {
         if (entryCliId !== 'qodercli') return undefined;
-        const normalized = normalizeQoderPermissionMode(entry.qoderPermissionMode);
-        return normalized && isQoderPermissionModeAllowed(normalized, entry.disableCliBypass === true)
-          ? normalized
-          : undefined;
+        const raw = entry.qoderPermissionMode;
+        const normalized = normalizeQoderPermissionMode(raw);
+        if (normalized) {
+          return isQoderPermissionModeAllowed(normalized, entry.disableCliBypass === true)
+            ? normalized
+            // A valid yolo under disableCliBypass is dropped; the launch resolver caps it to default.
+            : undefined;
+        }
+        // Absent/empty means "unset" and keeps the legacy default (yolo unless bypass is on).
+        if (raw === undefined || raw === null || (typeof raw === 'string' && raw.trim() === '')) {
+          return undefined;
+        }
+        // Present but unrecognized (e.g. a typo "acceptEdit") must fail closed to the
+        // safest non-bypass mode, not be conflated with unset and escalate to legacy yolo.
+        logger.warn(`bot ${entry.larkAppId ?? entry.botName ?? '?'}: ignoring unrecognized qoderPermissionMode ${JSON.stringify(raw)}; falling back to "default"`);
+        return 'default';
       })(),
       // dsh profile names match the Dashboard profile-create contract.
       dshProfile: entryCliId === 'dsh' ? normalizeDshProfile(entry.dshProfile) : undefined,
