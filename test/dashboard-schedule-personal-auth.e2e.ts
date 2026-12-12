@@ -12,13 +12,14 @@ describe('schedule personal execution consent dialog', () => {
       import React, { useState } from 'react';
       import { createRoot } from 'react-dom/client';
       import { createDashboardTranslator } from './src/dashboard/web/i18n.ts';
-      import { SchedulePersonalRunAuthorizationDialog } from './src/dashboard/web/schedule-personal-run-authorization.tsx';
-      import { SchedulesPage } from './src/dashboard/web/schedules-page.tsx';
+      import { SchedulePersonalRunAuthorizationPanel } from './src/dashboard/web/schedule-personal-run-authorization.tsx';
+      import { ModalDialog } from './src/dashboard/web/modal-dialog.tsx';
+      import { SchedulesPage, ScheduleFormModal } from './src/dashboard/web/schedules-page.tsx';
       import { store } from './src/dashboard/web/store.ts';
       const key = id => 'sha256:' + (id === 'task01' ? 'a' : 'b').repeat(64);
       window.calls = []; window.pendingReads = []; window.holdReads = false;
       window.mountScheduleList = () => {
-        const base={schedule:'every 1h',parsed:{kind:'interval',display:'every 1h'},enabled:true,prompt:'query',larkAppId:'cli_task',chatId:'oc_task'};
+        const base={schedule:'every 1h',parsed:{kind:'interval',display:'every 1h'},enabled:true,prompt:'query',larkAppId:'cli_task',chatId:'oc_task',personalRunAuthorizationTaskKey:key('task01')};
         store.replaceSnapshot([], [
           {...base,id:'mixed',name:'Mixed task',personalRunAuthorizationMode:'mixed'},
           {...base,id:'native',name:'Native task'},
@@ -26,10 +27,16 @@ describe('schedule personal execution consent dialog', () => {
         ]);
         createRoot(document.getElementById('list')).render(<SchedulesPage />);
       };
+      window.mountCreationForm = mixed => createRoot(document.getElementById('list')).render(<ScheduleFormModal
+        open={true} editing={null} error={null} bots={[{larkAppId:'cli_task',botName:'Test bot',triggerUserAuth:{enabled:mixed,tools:['bytedcli'],capabilities:['bytecloud'],bytecloudExecution:'read-machine-write-actor'}}]}
+        tr={createDashboardTranslator('zh')} onClose={()=>{}} onSubmit={()=>{}} />);
       window.authorization = {enabled:false,revision:null,taskKey:key('task01'),canEnable:true,canDisable:false};
       window.fetch = async (input, init = {}) => {
         const method = init.method || 'GET';
         window.calls.push({url:String(input),method,body:init.body && JSON.parse(init.body),csrf:new Headers(init.headers).get('x-botmux-csrf')});
+        if (String(input) === '/api/bots') return Response.json({bots:[{larkAppId:'cli_task',botName:'Test bot',triggerUserAuth:{enabled:true,tools:['bytedcli'],capabilities:['bytecloud'],bytecloudExecution:'read-machine-write-actor'}}]});
+        if (String(input).startsWith('/api/groups')) return Response.json({bots:[],chats:[{chatId:'oc_task',name:'Test group',memberBots:[{larkAppId:'cli_task',inChat:true}]}]});
+        if (String(input).startsWith('/api/schedules/calendars')) return Response.json({calendars:[]});
         if (method === 'PUT') {
           const body = JSON.parse(init.body);
           window.authorization = {...window.authorization,enabled:body.enabled,revision:'11111111-1111-4111-8111-111111111111',canDisable:body.enabled};
@@ -43,9 +50,13 @@ describe('schedule personal execution consent dialog', () => {
       function Fixture() {
         const [id,setId] = useState('task01'); const [open,setOpen] = useState(true);
         window.selectTask = id => { setId(id); setOpen(true); };
-        return <SchedulePersonalRunAuthorizationDialog open={open}
+        return <ModalDialog open={open} onRequestClose={()=>setOpen(false)} className="schedule-form-dialog">
+          <div className="schedule-form-dialog-content"><div className="schedule-form-body">
+          <SchedulePersonalRunAuthorizationPanel open={open}
           schedule={{id,larkAppId:'cli_task',name:'告警巡检',prompt:'查询最近一周告警，汇总异常并生成报告。',personalRunAuthorizationTaskKey:key(id)}}
-          tr={createDashboardTranslator('zh')} onClose={() => setOpen(false)} />;
+          tr={createDashboardTranslator('zh')} />
+          </div><button type="button" data-action="personal-auth-close" onClick={()=>setOpen(false)}>Close</button></div>
+        </ModalDialog>;
       }
       createRoot(document.getElementById('root')).render(<Fixture />);
     ` }, bundle: true, write: false, format: 'iife', platform: 'browser', define: { 'process.env.NODE_ENV': '"production"' } })).outputFiles[0]!.text;
@@ -58,6 +69,7 @@ describe('schedule personal execution consent dialog', () => {
     page.setDefaultTimeout(5000);
     await page.setContent('<meta name="botmux-csrf" content="test-ticket"><div id="root"></div><div id="list"></div>');
     await page.addStyleTag({content:readFileSync('src/dashboard/web/style.css','utf8')});
+    await page.addStyleTag({content:readFileSync('src/dashboard/web/design-tokens.css','utf8')});
     await page.addScriptTag({content:script});
     await page.locator('dialog[open]').waitFor();
     await expect.poll(() => page.locator('[data-action="personal-auth-enable"]').isEnabled()).toBe(true);
@@ -123,18 +135,84 @@ describe('schedule personal execution consent dialog', () => {
     expect(await page.locator('dialog').evaluate(e => e.scrollWidth <= e.clientWidth)).toBe(true);
     await page.screenshot({path:'/tmp/botmux-schedule-personal-authorization.png'});
   });
-  it('shows authorization only for mixed mode and retains an explicit revocation entry',async()=>{
+  it('moves authorization from the list into the task editor and hides it for native tasks',async()=>{
     await page.locator('[data-action="personal-auth-close"]').click();
     await page.evaluate(()=>(window as any).mountScheduleList());
     await page.locator('.schedule-list-row[data-id="native"]').waitFor();
-    expect(await page.locator('.schedule-list-row[data-id="mixed"] [data-action="personal-run-authorization"]').count()).toBe(1);
-    expect(await page.locator('.schedule-list-row[data-id="native"] [data-action="personal-run-authorization"]').count()).toBe(0);
-    const retained=page.locator('.schedule-list-row[data-id="old-grant"] [data-action="personal-run-authorization"]');
-    expect(await retained.count()).toBe(1);
-    expect(await retained.textContent()).toBe(createDashboardTranslator('zh')('schedules.personalAuth.revoke'));
-    await page.setViewportSize({width:720,height:1100});
-    await expect.poll(()=>page.locator('dialog[open]').count()).toBe(0);
-    await page.evaluate(()=>document.getAnimations().forEach(a=>{try{a.finish();}catch{}}));
-    await page.screenshot({path:'/tmp/botmux-schedule-authorization-modes.png',fullPage:true});
+    expect(await page.locator('.schedule-list-row [data-action="personal-run-authorization"]').count()).toBe(0);
+    await page.locator('.schedule-list-row[data-id="mixed"] .schedule-edit-button').click();
+    const editor=page.locator('.schedule-form-dialog[open]');
+    await expect.poll(()=>editor.locator('[data-action="personal-auth-enable"]').isEnabled()).toBe(true);
+    await editor.locator('[data-action="personal-auth-enable"]').click();
+    await expect.poll(()=>editor.locator('[data-action="personal-auth-revoke"]').isEnabled()).toBe(true);
+    expect((await page.evaluate(()=>(window as any).calls.find((c:any)=>c.method==='PUT'))).url).toBe('/api/bots/cli_task/schedules/mixed/personal-run-authorization');
+    await page.setViewportSize({width:390,height:600});
+    const box=await editor.boundingBox();
+    expect(box!.width).toBeLessThanOrEqual(390); expect(box!.height).toBeLessThanOrEqual(600);
+    expect(await editor.evaluate(e=>e.scrollWidth<=e.clientWidth)).toBe(true);
+    await editor.locator('.schedule-personal-auth-panel').scrollIntoViewIfNeeded();
+    await page.screenshot({path:'/tmp/botmux-schedule-authorization-editor.png'});
+    await editor.locator('.schedule-form-cancel').click();
+    await page.locator('.schedule-list-row[data-id="native"] .schedule-edit-button').click();
+    expect(await page.locator('.schedule-form-dialog[open] .schedule-personal-auth-panel').count()).toBe(0);
+  });
+  it('requires saving edits before granting, and still permits revocation of saved authorization',async()=>{
+    await page.locator('[data-action="personal-auth-close"]').click();
+    await page.evaluate(()=>(window as any).mountScheduleList());
+    await page.locator('.schedule-list-row[data-id="mixed"] .schedule-edit-button').click();
+    const editor=page.locator('.schedule-form-dialog[open]');
+    const enable=editor.locator('[data-action="personal-auth-enable"]');
+    await expect.poll(()=>enable.isEnabled()).toBe(true);
+    await editor.locator('textarea').first().fill('Changed work');
+    expect(await enable.isDisabled()).toBe(true);
+    expect(await page.evaluate(()=>(window as any).calls.filter((c:any)=>c.method==='PUT').length)).toBe(0);
+    await editor.locator('textarea').first().fill('query');
+    await expect.poll(()=>enable.isEnabled()).toBe(true);
+    await enable.click();
+    const revoke=editor.locator('[data-action="personal-auth-revoke"]');
+    await expect.poll(()=>revoke.isEnabled()).toBe(true);
+    await editor.locator('textarea').first().fill('Changed work');
+    expect(await revoke.isEnabled()).toBe(true);
+    await revoke.click();
+    await expect.poll(()=>enable.isDisabled()).toBe(true);
+    const writes=await page.evaluate(()=>(window as any).calls.filter((c:any)=>c.method==='PUT'));
+    expect(writes.map((c:any)=>c.body.enabled)).toEqual([true,false]);
+  });
+  it('keeps non-mixed retained grants revocable without offering a new grant',async()=>{
+    await page.locator('[data-action="personal-auth-close"]').click();
+    await page.evaluate(()=>{const w=window as any;w.authorization={...w.authorization,enabled:true,canDisable:true};w.mountScheduleList();});
+    await page.locator('.schedule-list-row[data-id="old-grant"] .schedule-edit-button').click();
+    const editor=page.locator('.schedule-form-dialog[open]');
+    const revoke=editor.locator('[data-action="personal-auth-revoke"]');
+    await expect.poll(()=>revoke.isEnabled()).toBe(true);
+    await revoke.click();
+    await expect.poll(()=>editor.locator('[data-auth-enabled="false"]').count()).toBe(1);
+    expect(await editor.locator('[data-action="personal-auth-enable"]').count()).toBe(0);
+  });
+  it('keeps authorization writes pending across editor remounts and prevents overlapping saves',async()=>{
+    await page.locator('[data-action="personal-auth-close"]').click();
+    await page.evaluate(()=>{const w=window as any;w.holdWrites=true;w.mountScheduleList();});
+    const edit=page.locator('.schedule-list-row[data-id="mixed"] .schedule-edit-button');
+    await edit.click();
+    const editor=page.locator('.schedule-form-dialog[open]');
+    await expect.poll(()=>editor.locator('[data-action="personal-auth-enable"]').isEnabled()).toBe(true);
+    await editor.locator('[data-action="personal-auth-enable"]').click();
+    expect(await editor.locator('.schedule-form-submit').isDisabled()).toBe(true);
+    await editor.locator('.schedule-form-cancel').click();
+    await edit.click();
+    await expect.poll(()=>editor.locator('[data-action="personal-auth-revoke"]').isDisabled()).toBe(true);
+    expect(await editor.locator('.schedule-form-submit').isDisabled()).toBe(true);
+    await page.evaluate(()=>(window as any).finishWrite());
+    await expect.poll(()=>editor.locator('[data-action="personal-auth-revoke"]').isEnabled()).toBe(true);
+    expect(await editor.locator('.schedule-form-submit').isEnabled()).toBe(true);
+    expect(await page.evaluate(()=>(window as any).calls.filter((c:any)=>c.method==='PUT').length)).toBe(1);
+  });
+  it.each([true,false])('explains automatic personal authorization only for mixed-mode creation (%s)',async mixed=>{
+    await page.locator('[data-action="personal-auth-close"]').click();
+    await page.evaluate(mixed=>(window as any).mountCreationForm(mixed),mixed);
+    const editor=page.locator('.schedule-form-dialog[open]');
+    await editor.waitFor();
+    expect(await editor.locator('.schedule-personal-auth-panel').count()).toBe(mixed?1:0);
+    expect(await editor.locator('[data-action="personal-auth-enable"]').count()).toBe(0);
   });
 });

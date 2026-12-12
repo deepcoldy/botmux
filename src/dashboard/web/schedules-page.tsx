@@ -10,7 +10,8 @@ import { Cron } from 'croner';
 import { scheduleSupportLines } from '../../core/schedule-followup.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { ModalDialog } from './modal-dialog.js';
-import { SchedulePersonalRunAuthorizationDialog } from './schedule-personal-run-authorization.js';
+import { SchedulePersonalRunAuthorizationPanel, useSchedulePersonalRunAuthorizationPending } from './schedule-personal-run-authorization.js';
+import type { TriggerUserAuthConfig } from '../../services/trigger-user-auth.js';
 import { useStoreSelector, useT, useDashboardLocale } from './react-hooks.js';
 import {
   CreateActionButton,
@@ -93,6 +94,7 @@ type ScheduleBotOption = {
   botName?: string;
   scheduleWorkingDir?: string | null;
   schedulePreconditionFileRoot?: string | null;
+  triggerUserAuth?: TriggerUserAuthConfig | null;
 };
 type ScheduleAction = 'run' | 'pause' | 'resume';
 type ActionFeedback = 'success' | 'error' | 'unconfirmed';
@@ -1252,7 +1254,6 @@ function ScheduleRowCard(props: {
   onOpenLogs(schedule: ScheduleRow, trigger: HTMLButtonElement): void;
   onClone(schedule: ScheduleRow): void;
   onEdit(schedule: ScheduleRow): void;
-  onAuthorize?(schedule: ScheduleRow): void;
   onDelete(schedule: ScheduleRow): void;
 }) {
   const { schedule: s, scheduleTimeZone, tr } = props;
@@ -1455,10 +1456,6 @@ function ScheduleRowCard(props: {
             />
           </div>
           <div className="schedule-actions-group schedule-actions-secondary">
-            {props.onAuthorize && s.personalRunAuthorizationMode && <button type="button" className="schedule-action-button"
-              data-action="personal-run-authorization" disabled={props.batchBusy}
-              onClick={() => props.onAuthorize?.(s)}>{tr(s.personalRunAuthorizationMode === 'revoke-only'
-                ? 'schedules.personalAuth.revoke' : 'schedules.personalAuth.title')}</button>}
             <button
               type="button"
               className="schedule-action-button schedule-clone-button"
@@ -1497,8 +1494,6 @@ function ScheduleRowCard(props: {
 
 export function SchedulesPage() {
   const tr = useT();
-  const [authorizationSchedule, setAuthorizationSchedule] = useState<ScheduleRow | null>(null);
-  const [authorizationOpen, setAuthorizationOpen] = useState(false);
   const { scheduleRows, scheduleTimeZone, schedulesReady } = useStoreSelector(snapshot => ({
     scheduleRows: [...snapshot.schedules.values()] as ScheduleRow[],
     scheduleTimeZone: snapshot.scheduleTimeZone,
@@ -2101,7 +2096,6 @@ export function SchedulesPage() {
                   onOpenLogs={openLogs}
                   onClone={openClone}
                   onEdit={openEdit}
-                  onAuthorize={s => { setAuthorizationSchedule(s); setAuthorizationOpen(true); }}
                   onDelete={s => void handleDelete(s)}
                 />
               ))}
@@ -2117,8 +2111,6 @@ export function SchedulesPage() {
         returnFocusRef={logTriggerRef}
         onClose={() => setLogSchedule(null)}
       />
-      {authorizationSchedule && <SchedulePersonalRunAuthorizationDialog open={authorizationOpen}
-        schedule={authorizationSchedule} tr={tr} onClose={() => setAuthorizationOpen(false)} />}
       <ScheduleFormModal
         key={`${formMode}-${editing?.id ?? cloning?.id ?? 'new'}-${formNonce}`}
         open={formOpen}
@@ -2371,6 +2363,7 @@ export function ScheduleFormModal(props: {
   const isEdit = effectiveMode === 'edit';
   const isClone = effectiveMode === 'clone';
   const source = isEdit ? editing : isClone ? (cloning ?? editing) : null;
+  const authorizationPending = useSchedulePersonalRunAuthorizationPending(isEdit ? editing : null);
 
   const scheduleInputId = useId();
   const scheduleDescriptionId = `${scheduleInputId}-description`;
@@ -2707,6 +2700,12 @@ export function ScheduleFormModal(props: {
     && chatIds.length === 1
     && !rootMessageId.trim();
   const selectedBot = bots.find(bot => bot.larkAppId === larkAppId);
+  const creationIdentityPolicy = selectedBot?.triggerUserAuth;
+  const explainDefaultPersonalIdentity = !isEdit && creationIdentityPolicy?.enabled
+    && creationIdentityPolicy.bytecloudExecution === 'read-machine-write-actor'
+    && (creationIdentityPolicy.capabilities
+      ? creationIdentityPolicy.capabilities.includes('bytecloud')
+      : creationIdentityPolicy.tools.includes('bytedcli'));
   const switchedBotFromSource = isClone && Boolean(source?.larkAppId) && larkAppId !== source?.larkAppId;
   const calendarMissingOnSelectedBot = !calendarsLoading
     && !calendarsError
@@ -2931,7 +2930,7 @@ export function ScheduleFormModal(props: {
 
   function handleSubmit(e: React.FormEvent): void {
     e.preventDefault();
-    if (props.saving) return;
+    if (props.saving || authorizationPending) return;
     setTouched(true);
     setScheduleTouched(true);
     // 必填内联校验：不静默 return，每个缺字段都有可见红提示
@@ -3484,6 +3483,15 @@ export function ScheduleFormModal(props: {
           </label>
         ) : null}
 
+        {isEdit && editing?.personalRunAuthorizationMode && <SchedulePersonalRunAuthorizationPanel
+          open={open} schedule={editing} mode={editing.personalRunAuthorizationMode}
+          unsavedChanges={isDirty} saving={props.saving} tr={tr} />}
+        {explainDefaultPersonalIdentity && <section className="schedule-personal-auth-panel">
+            <h3>{tr('schedules.personalAuth.identityTitle')}</h3>
+            <p>{tr('schedules.personalAuth.defaultHelp')}</p>
+            <p>{tr('schedules.personalAuth.loginHelp')}</p>
+          </section>}
+
         <details className="schedule-advanced-section" open={advancedOpen}>
           <summary
             className="schedule-advanced-summary"
@@ -3871,7 +3879,7 @@ export function ScheduleFormModal(props: {
           <button
             type="submit"
             className="schedule-form-submit"
-            disabled={props.saving}
+            disabled={props.saving || authorizationPending}
           >
             {submitLabel}
           </button>

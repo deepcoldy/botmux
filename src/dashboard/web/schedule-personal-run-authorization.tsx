@@ -1,9 +1,8 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import type { SchedulePersonalRunAuthorizationView } from '../../core/schedule-personal-run-authorization.js';
 import type { createDashboardTranslator } from './i18n.js';
 import { requestJson, DashboardRequestError } from './dashboard-api.js';
 import { controlCsrfHeaders } from './control-csrf.js';
-import { ModalDialog } from './modal-dialog.js';
 
 interface AuthorizationTask {
   id: string;
@@ -20,25 +19,49 @@ function authorizationResponse(body: any): SchedulePersonalRunAuthorizationView 
   return value;
 }
 
-export function SchedulePersonalRunAuthorizationDialog(props: {
+// An accepted request survives the editor being closed and remounted. Keep
+// its pending state outside the form, and reconcile every mounted view when
+// it settles, including a view opened while the response was in flight.
+const idleRequest = { pending: false, revision: 0 };
+const requests = new Map<string, typeof idleRequest>();
+const listeners = new Set<() => void>();
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+function authorizationUrl(schedule: Pick<AuthorizationTask, 'id' | 'larkAppId'>) {
+  return `/api/bots/${encodeURIComponent(schedule.larkAppId ?? '')}/schedules/${encodeURIComponent(schedule.id)}/personal-run-authorization`;
+}
+function useAuthorizationRequest(schedule: Pick<AuthorizationTask, 'id' | 'larkAppId'> | null) {
+  const url = schedule ? authorizationUrl(schedule) : '';
+  return useSyncExternalStore(subscribe, () => requests.get(url) ?? idleRequest);
+}
+function setRequestPending(url: string, pending: boolean) {
+  const previous = requests.get(url) ?? idleRequest;
+  requests.set(url, { pending, revision: previous.revision + (pending ? 0 : 1) });
+  for (const listener of listeners) listener();
+}
+export function useSchedulePersonalRunAuthorizationPending(schedule: Pick<AuthorizationTask, 'id' | 'larkAppId'> | null) {
+  return useAuthorizationRequest(schedule).pending;
+}
+
+export function SchedulePersonalRunAuthorizationPanel(props: {
   open: boolean;
   schedule: AuthorizationTask;
+  mode?: 'mixed' | 'revoke-only';
+  unsavedChanges?: boolean;
+  saving?: boolean;
   tr: ReturnType<typeof createDashboardTranslator>;
-  onClose(): void;
-  onConfirmed?(): void;
 }) {
   const { open, schedule, tr } = props;
   const titleId = useId();
-  const url = `/api/bots/${encodeURIComponent(schedule.larkAppId ?? '')}/schedules/${encodeURIComponent(schedule.id)}/personal-run-authorization`;
+  const url = authorizationUrl(schedule);
+  const request = useAuthorizationRequest(schedule);
   const [authorization, setAuthorization] = useState<SchedulePersonalRunAuthorizationView | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
-  const [, renderPending] = useState(0);
   const epoch = useRef(0);
-  const pending = useRef(new Set<string>());
-  const latest = useRef({ open, url, onConfirmed: props.onConfirmed });
-  latest.current = { open, url, onConfirmed: props.onConfirmed };
 
   useEffect(() => {
     const generation = ++epoch.current;
@@ -55,47 +78,41 @@ export function SchedulePersonalRunAuthorizationDialog(props: {
       if (epoch.current === generation && !controller.signal.aborted) setError(tr('schedules.personalAuth.readFailed'));
     }).finally(() => { if (epoch.current === generation) setLoading(false); });
     return () => { ++epoch.current; controller.abort(); };
-  }, [open, url, schedule.personalRunAuthorizationTaskKey, refresh, tr]);
+  }, [open, url, schedule.personalRunAuthorizationTaskKey, refresh, request.revision, tr]);
 
   const stale = Boolean(authorization && authorization.taskKey !== schedule.personalRunAuthorizationTaskKey);
-  const busy = pending.current.has(url);
+  const busy = request.pending || props.saving === true;
   async function change(enabled: boolean) {
-    if (!authorization || loading || pending.current.has(url) || (enabled && (stale || !authorization.canEnable))
+    if (!open || !authorization || loading || props.saving || requests.get(url)?.pending
+      || (enabled && (props.mode === 'revoke-only' || props.unsavedChanges || stale || !authorization.canEnable))
       || (!enabled && !authorization.canDisable)) return;
     const generation = epoch.current;
-    pending.current.add(url); renderPending(n => n + 1); setError(null);
+    setRequestPending(url, true); setError(null);
     try {
       const value = authorizationResponse(await requestJson(url, { method: 'PUT', headers: controlCsrfHeaders(),
         body: JSON.stringify({ enabled, taskKey: authorization.taskKey, revision: authorization.revision }) }));
       if (epoch.current === generation) setAuthorization(value);
-      latest.current.onConfirmed?.();
-      // Re-read after revocation to resolve the logged-in person's ability to
-      // grant again; a host manager can revoke without a human actor lookup.
-      if (!enabled && latest.current.open && latest.current.url === url) setRefresh(n => n + 1);
     } catch (cause) {
       const rejected = cause instanceof DashboardRequestError && cause.status >= 400 && cause.status < 500;
       if (epoch.current === generation) {
         setAuthorization(null);
         setError(tr(rejected ? 'schedules.personalAuth.rejected' : 'schedules.personalAuth.uncertain'));
       }
-      // An interrupted response may follow a committed write. Reconcile by
-      // reading; never retry consent automatically.
-      if (latest.current.open && latest.current.url === url) setRefresh(n => n + 1);
     } finally {
-      pending.current.delete(url); renderPending(n => n + 1);
-      if (epoch.current !== generation && latest.current.open && latest.current.url === url) setRefresh(n => n + 1);
+      // Every settled request triggers a status query, including a lost
+      // response after commit. Never retry consent automatically.
+      setRequestPending(url, false);
     }
   }
 
-  return <ModalDialog open={open} onRequestClose={props.onClose}
-    className="schedule-personal-auth-dialog" aria-labelledby={titleId}>
-    <div className="schedule-personal-auth-content">
-      <h2 id={titleId}>{tr('schedules.personalAuth.title')}</h2>
-      <strong className="schedule-personal-auth-name">{schedule.name || schedule.id}</strong>
-      <p className="schedule-personal-auth-prompt">{schedule.prompt}</p>
-      <p>{tr('schedules.personalAuth.help')}</p>
-      <p>{tr('schedules.personalAuth.loginHelp')}</p>
-      <p>{tr('schedules.personalAuth.editHelp')}</p>
+  return <section className="schedule-personal-auth-panel" aria-labelledby={titleId}>
+      <h3 id={titleId}>{tr('schedules.personalAuth.identityTitle')}</h3>
+      {props.mode === 'revoke-only' ? <p>{tr('schedules.personalAuth.revokeOnlyHelp')}</p> : <>
+        <p>{tr('schedules.personalAuth.help')}</p>
+        <p>{tr('schedules.personalAuth.loginHelp')}</p>
+        <p>{tr('schedules.personalAuth.editHelp')}</p>
+        {props.unsavedChanges && <p role="note">{tr('schedules.personalAuth.saveFirst')}</p>}
+      </>}
       <p role="status" aria-live="polite" data-auth-enabled={authorization ? String(authorization.enabled) : undefined}>
         {loading ? tr('schedules.personalAuth.loading') : authorization
           ? tr(authorization.enabled ? 'schedules.personalAuth.enabled' : 'schedules.personalAuth.disabled') : ''}
@@ -107,9 +124,9 @@ export function SchedulePersonalRunAuthorizationDialog(props: {
         <button type="button" data-action="personal-auth-refresh" disabled={loading || busy} onClick={() => setRefresh(n => n + 1)}>{tr('schedules.personalAuth.refresh')}</button>
         {authorization?.enabled
           ? <button type="button" data-action="personal-auth-revoke" disabled={loading || busy || !authorization.canDisable} onClick={() => void change(false)}>{tr('schedules.personalAuth.revoke')}</button>
-          : <button type="button" data-action="personal-auth-enable" disabled={loading || busy || stale || !authorization?.canEnable} onClick={() => void change(true)}>{tr('schedules.personalAuth.enable')}</button>}
-        <button type="button" data-action="personal-auth-close" onClick={props.onClose}>{tr('schedules.personalAuth.close')}</button>
+          : props.mode !== 'revoke-only' && <button type="button" data-action="personal-auth-enable"
+              disabled={loading || busy || props.unsavedChanges || stale || !authorization?.canEnable}
+              onClick={() => void change(true)}>{tr('schedules.personalAuth.enable')}</button>}
       </div>
-    </div>
-  </ModalDialog>;
+  </section>;
 }
