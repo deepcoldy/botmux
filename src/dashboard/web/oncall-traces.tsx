@@ -16,9 +16,35 @@ type Settings = NonNullable<BotDefaultsRow['defaultOncall']>;
 type Props = { bot: BotDefaultsRow; browser: string };
 const endpoint = (bot: BotDefaultsRow) => '/api/bots/' + encodeURIComponent(bot.larkAppId) + '/oncall-self-improvement/traces';
 
+// Keep every dynamic label reachable as a complete literal key so the
+// dashboard i18n guard can verify it and a new enum value fails loudly.
+const PROMPT_LABEL_KEY: Record<TracePromptKey, string> = {
+  initial: 'ocTrace.prompts.initial',
+  followUp: 'ocTrace.prompts.followUp',
+  guidance: 'ocTrace.prompts.guidance',
+};
+const PROMPT_HINT_KEY: Record<TracePromptKey, string> = {
+  initial: 'ocTrace.prompts.initialHint',
+  followUp: 'ocTrace.prompts.followUpHint',
+  guidance: 'ocTrace.prompts.guidanceHint',
+};
+const SIGNAL_KIND_KEY: Record<'trigger' | 'root' | 'parent' | 'forward', string> = {
+  trigger: 'ocTrace.signal.trigger',
+  root: 'ocTrace.signal.root',
+  parent: 'ocTrace.signal.parent',
+  forward: 'ocTrace.signal.forward',
+};
+const RANGE_KEY = {
+  '0': 'ocTrace.range0', '1': 'ocTrace.range1', '7': 'ocTrace.range7', '30': 'ocTrace.range30',
+} as const;
+type TraceError = 'owner' | 'unavailable';
+const TRACE_ERROR_KEY: Record<TraceError, string> = { owner: 'ocTrace.owner', unavailable: 'ocTrace.unavailable' };
+const EMPTY_KEY = { empty: 'ocTrace.empty', off: 'ocTrace.off' } as const;
+const EMPTY_HINT_KEY = { empty: 'ocTrace.emptyHint', off: 'ocTrace.offHint' } as const;
+
 function useTraceRead<T>({ bot, browser }: Props, active: boolean, query = '') {
   const [data, setData] = useState<T>();
-  const [error, setError] = useState('');
+  const [error, setError] = useState<'' | TraceError>('');
   const [revision, setRevision] = useState(0);
   const url = endpoint(bot) + query;
   const dir = bot.defaultOncall?.enabled && bot.defaultOncall.traceDir;
@@ -83,19 +109,19 @@ function TracePromptEditor(props: Props & { initial: PromptSnapshot; reload(): v
     <div className="oc-prompt-select" role="group" aria-label={tr('ocTrace.prompts.title')}>
       {tracePromptKeys.map(key => <button type="button" key={key} aria-pressed={field === key}
         data-prompt={key} onClick={() => setField(key)}>
-        {tr('ocTrace.prompts.' + key)}
+        {tr(PROMPT_LABEL_KEY[key])}
         {draft[key].trim() !== saved.prompts[key] && <i aria-label={tr('ocTrace.prompts.dirty')} />}
       </button>)}
     </div>
     <div className="oc-prompt-caption">
-      <span>{tr('ocTrace.prompts.' + field + 'Hint')}</span>
+      <span>{tr(PROMPT_HINT_KEY[field])}</span>
       <button type="button" className="oc-link" data-action="reset-trace-prompt"
         disabled={busy || draft[field] === saved.defaults[field]} onClick={() => edit(saved.defaults[field])}>
         {tr('ocTrace.prompts.reset')}
       </button>
     </div>
     {field === 'guidance' && <pre>{saved.command}</pre>}
-    <textarea key={field} value={draft[field]} aria-label={tr('ocTrace.prompts.' + field)}
+    <textarea key={field} value={draft[field]} aria-label={tr(PROMPT_LABEL_KEY[field])}
       data-input="tracePrompt" disabled={busy} spellCheck={false} rows={field === 'followUp' ? 3 : 6}
       aria-invalid={invalid(field)} onChange={e => edit(e.target.value)} />
     <div className="oc-prompt-help">
@@ -121,7 +147,7 @@ function TracePromptSettings(props: Props) {
   const { data, error, refresh } = useTraceRead<PromptSnapshot>(props, opened, '?prompts=1');
   return <details className="oc-prompts" onToggle={e => { if (e.currentTarget.open) setOpened(true); }}>
     <summary>{tr('ocTrace.prompts.advanced')}<span>{tr('ocTrace.prompts.title')}</span></summary>
-    {error ? <button type="button" className="oc-link" onClick={refresh}>{tr('ocTrace.' + error)} · {tr('oncallBoard.refresh')}</button>
+    {error ? <button type="button" className="oc-link" onClick={refresh}>{tr(TRACE_ERROR_KEY[error])} · {tr('oncallBoard.refresh')}</button>
       : data?.prompts && data.defaults && data.revision
         ? <TracePromptEditor {...props} initial={data} reload={refresh} />
         : <small role="status">{tr(data ? 'ocTrace.unavailable' : 'ocTrace.loading')}</small>}
@@ -270,7 +296,7 @@ function OriginalInput({ origin, quote }: { origin: NonNullable<TraceDetail['ori
     {quote && !expanded && <blockquote>{quote}</blockquote>}
     {expanded && origin.map(signal => <div className="oc-source" key={signal.messageId}>
       <div className="oc-source-heading">
-        <strong>{tr('ocTrace.signal.' + signal.kind)}</strong>
+        <strong>{tr(SIGNAL_KIND_KEY[signal.kind])}</strong>
         {signal.time && <time>{timestamp(new Date(Number(signal.time) * (signal.time.length === 10 ? 1000 : 1)).toISOString())}</time>}
       </div>
       {(signal.text || !signal.attachments?.length) &&
@@ -351,7 +377,7 @@ function TraceMetadata(props: Props & {
   const title = row.topic || group;
   const source = !!origin?.length && <OriginalInput origin={origin} quote={summary?.quote} />;
   const body = <div className="oc-trace-info">
-    {error && <p role="alert">{tr('ocTrace.' + error)}</p>}
+    {error && <p role="alert">{tr(TRACE_ERROR_KEY[error])}</p>}
     {!data && !error && <p role="status">{tr('ocTrace.loading')}</p>}
     {data && <>
       <div className="oc-report">
@@ -487,7 +513,7 @@ export function TraceViewer(props: Props & {
         <DropdownField dataInput="traceGroup" ariaLabel={tr('ocTrace.groups')} value={group} searchable={names.size > 6}
           options={[{ value: '', label: tr('ocTrace.groups') }, ...Array.from(names, ([value, label]) => ({ value, label }))]} onChange={id => { select(undefined); setGroup(id); }} />
         <DropdownField dataInput="traceTime" ariaLabel={tr('ocTrace.time')} value={range}
-          options={['0','1','7','30'].map(value => ({ value, label: tr('ocTrace.range' + value) }))} onChange={days => { select(undefined); setRange(days); }} />
+          options={(['0','1','7','30'] as const).map(value => ({ value, label: tr(RANGE_KEY[value]) }))} onChange={days => { select(undefined); setRange(days); }} />
       </div>)}
       <div className="oc-actions">
         {enabled && <button type="button" className="oc-link" onClick={refresh}>{tr('oncallBoard.refresh')}</button>}
@@ -498,12 +524,12 @@ export function TraceViewer(props: Props & {
       </div>
     </header>
     {bot.defaultOncall?.enabled && <div id="oc-record-settings" hidden={inline || !expanded}>{props.children(data)}</div>}
-    {error && <p role="alert">{tr('ocTrace.' + error)}</p>}
+    {error && <p role="alert">{tr(TRACE_ERROR_KEY[error])}</p>}
     {!data && enabled && !error && <p role="status">{tr('ocTrace.loading')}</p>}
     {((!enabled && (!bot.defaultOncall?.enabled || !expanded)) || (data && !rows.length)) && <div className="oc-blank">
       <span className="oc-symbol"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
         <path d="M2 12h5l3-8 4 16 3-8h5" strokeLinejoin="round" strokeLinecap="round" /></svg></span>
-      <strong>{tr('ocTrace.' + empty)}</strong><small>{tr('ocTrace.' + empty + 'Hint')}</small>
+      <strong>{tr(EMPTY_KEY[empty])}</strong><small>{tr(EMPTY_HINT_KEY[empty])}</small>
       {!bot.defaultOncall?.enabled && <button type="button" className="btn-sm" onClick={props.setup}>{tr('botDefaults.oncallV2ChooseDirectory')}</button>}
     </div>}
     {!!rows.length && !inline && <div className="oc-trace-list">

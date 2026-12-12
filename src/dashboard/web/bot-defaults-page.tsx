@@ -6794,6 +6794,11 @@ function scheduleMode(weekdays: number[] | undefined, customPicked: boolean): Sc
   if (!weekdays) return 'daily';
   return JSON.stringify(weekdays) === JSON.stringify(WORKDAYS) ? 'workdays' : 'custom';
 }
+const SCHEDULE_MODE_KEY: Record<ScheduleMode, string> = {
+  daily: 'botDefaults.oncallV2Frequency_daily',
+  workdays: 'botDefaults.oncallV2Frequency_workdays',
+  custom: 'botDefaults.oncallV2Frequency_custom',
+};
 
 /** Toggle one day; keep at least one, and store all seven as "every day". */
 function toggleWeekday(weekdays: number[] | undefined, day: number): number[] | undefined {
@@ -7673,7 +7678,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary, ren
     runNotice: runAction && !pendingRun ? liveNotice : '',
     accessNeeded: showAuthorization && !grantComplete, accessReason: ownerRequired ? tr('botDefaults.oncallImproveOwner') : heading,
     failure: latestRun?.state === 'failed' ? formatImprovementRunError(tr, latestRun.error) : undefined,
-    schedule: saved?.enabled ? tr('botDefaults.oncallV2Frequency_' + scheduleMode(saved.weekdays, false)) + ' ' + saved.time : tr('botDefaults.summaryOff'),
+    schedule: saved?.enabled ? tr(SCHEDULE_MODE_KEY[scheduleMode(saved.weekdays, false)]) + ' ' + saved.time : tr('botDefaults.summaryOff'),
     proposalLabel: state => tr(improvementProposalLabels[state]),
     firstPage: () => { if (before) setPages([]); },
     preview: proposal => view && <OncallV2Proposals view={{ ...view, proposals: [proposal], nextCursor: undefined }}

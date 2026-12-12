@@ -149,6 +149,31 @@ function OncallGroups({ bot, refreshBot }: { bot: BotDefaultsRow; refreshBot?():
 const automation = ['follow', 'filters', 'test', 'reply', 'greeting', 'command', 'exclusions'] as const;
 const reviewSections = ['history', 'schedule', 'scope', 'targets', 'advanced', 'access'] as const;
 type Pane = typeof automation[number] | typeof reviewSections[number];
+
+// Complete literal keys for dynamic labels so the dashboard i18n guard can
+// verify them and an unknown enum value cannot silently render a raw key.
+const BOARD_STATUS_KEY = { off: 'oncallBoard.off', waiting: 'oncallBoard.waiting', on: 'oncallBoard.on' } as const;
+const BOARD_PAGE_KEY: Record<Page, string> = {
+  home: 'oncallBoard.home', groups: 'oncallBoard.groups', automation: 'oncallBoard.automation',
+  traces: 'oncallBoard.traces', review: 'oncallBoard.review', feedback: 'oncallBoard.feedback',
+};
+const BOARD_PANE_KEY: Record<Pane, string> = {
+  follow: 'oncallBoard.follow', filters: 'oncallBoard.filters', test: 'oncallBoard.test', reply: 'oncallBoard.reply',
+  greeting: 'oncallBoard.greeting', command: 'oncallBoard.command', exclusions: 'oncallBoard.exclusions',
+  history: 'oncallBoard.history', schedule: 'oncallBoard.schedule', scope: 'oncallBoard.scope',
+  targets: 'oncallBoard.targets', advanced: 'oncallBoard.advanced', access: 'oncallBoard.access',
+};
+const BOARD_METRIC_KEY = {
+  groups: 'oncallBoard.groups', chats: 'oncallBoard.chats', sessions: 'oncallBoard.sessions', pending: 'oncallBoard.pending',
+  follow: 'oncallBoard.follow', reply: 'oncallBoard.reply', schedule: 'oncallBoard.schedule', scope: 'oncallBoard.scope',
+} as const;
+const SCOPE_LABEL_KEY = { All: 'botDefaults.oncallV2All', Rules: 'botDefaults.oncallV2Rules', Only: 'botDefaults.oncallV2Only' } as const;
+const RUN_STATE_KEY: Record<'running' | 'done' | 'failed' | 'superseded', string> = {
+  running: 'botDefaults.oncallImproveRunState.running',
+  done: 'botDefaults.oncallImproveRunState.done',
+  failed: 'botDefaults.oncallImproveRunState.failed',
+  superseded: 'botDefaults.oncallImproveRunState.superseded',
+};
 /** Use one native scroll surface. The menu follows the section at the reading line. */
 function useSectionNavigation(page: Page | 'search', active: boolean, enabled: boolean) {
   const root = useRef<HTMLDivElement>(null);
@@ -309,13 +334,13 @@ export function OncallWorkbench(props: {
     ['groups', 'follow', bot.ownerGroupFollow?.enabled ? tr('botDefaults.summaryOn') : tr('botDefaults.summaryOff'), 'automation'],
     ['automation', 'reply', tr(bot.autoStartOnNewTopic ? 'oncallBoard.topic' : bot.autoStartOnGroupJoin ? 'oncallBoard.welcome' : 'oncallBoard.manual'), 'automation'],
     ['clock', 'schedule', review.schedule, 'review'],
-    ['inbox', 'scope', tr('botDefaults.oncallV2' + scope), 'review'],
+    ['inbox', 'scope', tr(SCOPE_LABEL_KEY[scope]), 'review'],
   ] as const;
   const events = (view?.proposals ?? []).map(item => ({
     date: item.createdAt, title: review.proposalLabel(item.state), id: item.id, text: tr('botDefaults.oncallV2EditCount', { count: item.edits.length }),
   }));
   if (view?.run?.startedAt) events.push({
-    date: view.run.startedAt, title: tr('botDefaults.oncallImproveRunState.' + view.run.state), id: '',
+    date: view.run.startedAt, title: tr(RUN_STATE_KEY[view.run.state]), id: '',
     text: review.failure ?? (coverage ? tr('botDefaults.oncallImproveRunDoneCoverage', { chats: coverage.chatsRead, sessions: coverage.sessionsRead }) : ''),
   });
   events.sort((a, b) => b.date - a.date);
@@ -338,7 +363,7 @@ export function OncallWorkbench(props: {
         </button>
       </div>
       <div className="oc-head">
-        <h2>{tr('oncallBoard.title')} <span className={'oc-status is-' + status}>{tr('oncallBoard.' + status)}</span></h2>
+        <h2>{tr('oncallBoard.title')} <span className={'oc-status is-' + status}>{tr(BOARD_STATUS_KEY[status])}</span></h2>
         <div className="oc-actions">
           {runNotice && <small role="status" className="oc-run-notice">{runNotice}</small>}
           {on && (!runReason || running || busy) && <button type="button" data-action="oncall-run" className="btn-sm btn-primary" disabled={!!runReason || running || busy}
@@ -352,7 +377,7 @@ export function OncallWorkbench(props: {
       </div>
     <nav aria-label={tr('oncallBoard.title')}>{pages.map(key =>
       <button key={key} type="button" data-oncall-page={key} aria-current={page === key ? 'page' : undefined} onClick={() => open(key)}>
-        {icon(key)}{tr('oncallBoard.' + key)}{key === 'review' && badge}
+        {icon(key)}{tr(BOARD_PAGE_KEY[key])}{key === 'review' && badge}
       </button>)}</nav>
     </div>
     {active && (search || props.filtering) && props.filterBar}
@@ -373,7 +398,7 @@ export function OncallWorkbench(props: {
       </section>}
       {!setup && <section className="oc-card oc-metrics">
         {metrics.map(([symbol, name, value, dest]) => <button key={name} type="button" onClick={() => dest === 'review' ? showReview() : open(dest)}>
-          <span>{icon(symbol)}{tr('oncallBoard.' + name)}</span><strong>{value ?? '—'}</strong>
+          <span>{icon(symbol)}{tr(BOARD_METRIC_KEY[name])}</span><strong>{value ?? '—'}</strong>
         </button>)}
       </section>}
       <div className="oc-split">
@@ -395,7 +420,7 @@ export function OncallWorkbench(props: {
         <section className="oc-card">
           <header><h3>{tr('oncallBoard.rules')}</h3></header>
           {rules.map(([symbol, name, value, dest]) => <button type="button" className="oc-rule" key={name} onClick={() => open(dest, name)}>
-            {icon(symbol)}{tr('oncallBoard.' + name)}<strong>{value}</strong>{icon('arrow')}</button>)}
+            {icon(symbol)}{tr(BOARD_METRIC_KEY[name])}<strong>{value}</strong>{icon('arrow')}</button>)}
           <button type="button" className="oc-rule" onClick={props.onAdjustDirectory}>
             {icon('folder')}{tr('oncallBoard.directory')}<strong title={bot.defaultOncall?.workingDir}>{bot.defaultOncall?.workingDir || '—'}</strong>{icon('arrow')}
           </button>
@@ -422,7 +447,7 @@ export function OncallWorkbench(props: {
     <div hidden={page === 'home' || page === 'groups'} className={choices.length ? 'oc-layout' : undefined}>
       {choices.length > 0 && <div className="oc-menu">
         {choices.map(key => <button key={key} type="button" data-oc-option={key} aria-current={navigation.selected === key ? 'location' : undefined}
-          onClick={() => navigation.jump(key)}>{tr('oncallBoard.' + key)}
+          onClick={() => navigation.jump(key)}>{tr(BOARD_PANE_KEY[key])}
           {key === 'access' && review.accessNeeded && <i className="oncall-v2-dot is-warn" />}</button>)}
       </div>}
       <div className="oc-content">
