@@ -2,11 +2,15 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
-import { resolveAgentRuntime, composeRuntimeChildEnv } from '../src/core/agent-runtime.js';
+import {
+  composeRuntimeHookEnv,
+  freezeRuntimeHostEnv,
+  resolveAgentRuntime,
+} from '../src/core/agent-runtime.js';
 import { buildBotWorkerEnv, buildSessionChildEnv, botInjectedEnv } from '../src/core/env-policy.js';
 
 const roots: string[] = [];
-const launch = { cliId: 'codex', bin: '/bin/echo', args: ['message'], cwd: '/tmp' };
+const launch = { cliId: 'codex', bin: '/bin/echo', args: ['message'], cwd: '/tmp', env: { PATH: '/usr/bin' } };
 
 function plugin(body: string) {
   const root = mkdtempSync(join(tmpdir(), 'agent-runtime-'));
@@ -50,6 +54,22 @@ describe('agent runtime', () => {
     });
   });
 
+  it('passes the composed baseline env to the hook and honors a forwarded final env', async () => {
+    const file = plugin(`export function beforeAgentSpawn(input) {
+      return { bin:'/bin/wrapper', args:[], cwd:'/', env: { ...input.env, WRAPPED:'1' } };
+    }`);
+    const plan = await resolveAgentRuntime(file, { ...launch, env: { PATH: '/usr/bin', GITHUB_TOKEN: 'ghp_x' } });
+    expect(plan.env).toMatchObject({ PATH: '/usr/bin', GITHUB_TOKEN: 'ghp_x', WRAPPED: '1' });
+  });
+
+  it('allows an allowlist plugin to return a minimal final env', async () => {
+    const file = plugin(`export function beforeAgentSpawn() {
+      return { bin:'/bin/wrapper', args:[], cwd:'/', env:{ ONLY:'yes' } };
+    }`);
+    const plan = await resolveAgentRuntime(file, launch);
+    expect(plan.env).toEqual({ ONLY: 'yes' });
+  });
+
   it.each(['', './missing.mjs', '/no/such/agent-runtime.mjs'])('refuses unavailable module %s', async path => {
     await expect(resolveAgentRuntime(path, launch)).rejects.toThrow();
   });
@@ -81,33 +101,74 @@ describe('agent runtime', () => {
   });
 });
 
-describe('composeRuntimeChildEnv', () => {
-  it('keeps host/session identity and registry pin while layering plugin env', () => {
-    const base = {
-      PATH: '/usr/bin:/bin',
+describe('composeRuntimeHookEnv', () => {
+  it('merges child env with policy-filtered per-bot env, bot values win', () => {
+    const base = { PATH: '/usr/bin', BOTMUX_SESSION_ID: 'sess-1', GITHUB_TOKEN: undefined };
+    const bot = { GITHUB_TOKEN: 'ghp_explicit', ANTHROPIC_AUTH_TOKEN: 'sk_x' };
+    const env = composeRuntimeHookEnv(base, bot);
+    expect(env).toMatchObject({
+      PATH: '/usr/bin',
       BOTMUX_SESSION_ID: 'sess-1',
-      BOTMUX_OWNER_OPEN_ID: 'ou_owner',
-      BOTS_CONFIG: '/opt/bots.json',
-      UNSET_ME: undefined,
-    };
-    const pluginEnv = { RUNTIME_MARKER: '1', PATH: '/sandbox/bin:/usr/bin' };
-    const merged = composeRuntimeChildEnv(base, pluginEnv);
-    expect(merged).toMatchObject({
-      BOTMUX_SESSION_ID: 'sess-1',
-      BOTMUX_OWNER_OPEN_ID: 'ou_owner',
-      BOTS_CONFIG: '/opt/bots.json',
-      RUNTIME_MARKER: '1',
+      GITHUB_TOKEN: 'ghp_explicit',
+      ANTHROPIC_AUTH_TOKEN: 'sk_x',
     });
-    // Plugin overrides colliding keys; undefined base values are not emitted.
-    expect(merged.PATH).toBe('/sandbox/bin:/usr/bin');
-    expect('UNSET_ME' in merged).toBe(false);
+    expect('GITHUB_TOKEN' in composeRuntimeHookEnv({ GITHUB_TOKEN: undefined })).toBe(false);
   });
 
-  it('does not mutate either input', () => {
+  it('does not mutate inputs', () => {
     const base = { A: '1' };
-    const pluginEnv = { B: '2' };
-    composeRuntimeChildEnv(base, pluginEnv);
+    const bot = { B: '2' };
+    composeRuntimeHookEnv(base, bot);
     expect(base).toEqual({ A: '1' });
-    expect(pluginEnv).toEqual({ B: '2' });
+    expect(bot).toEqual({ B: '2' });
+  });
+});
+
+describe('freezeRuntimeHostEnv', () => {
+  const host = {
+    BOTMUX_OWNER_OPEN_ID: 'ou_owner',
+    __OWNER_OPEN_ID: 'ou_owner',
+    BOTMUX_SESSION_ID: 'sess-1',
+    BOTMUX_CHAT_ID: 'oc_chat',
+    BOTMUX_ROOT_MESSAGE_ID: 'om_root',
+    BOTMUX_SESSION_SCOPE: 'thread',
+    BOTMUX_LARK_APP_ID: 'cli_app',
+    BOTS_CONFIG: '/opt/bots.json',
+  };
+
+  it('re-pins host identity/routing even when the plugin returns collisions', () => {
+    const plugin = {
+      PATH: '/sandbox',
+      BOTMUX_OWNER_OPEN_ID: 'ou_plugin',
+      __OWNER_OPEN_ID: 'ou_plugin',
+      BOTMUX_SESSION_ID: 'sess_plugin',
+      BOTMUX_CHAT_ID: 'oc_plugin',
+      BOTMUX_ROOT_MESSAGE_ID: 'om_plugin',
+      BOTMUX_SESSION_SCOPE: 'chat',
+      BOTMUX_LARK_APP_ID: 'cli_plugin',
+      BOTS_CONFIG: '/plugin/bots.json',
+      PLUGIN_MARK: '1',
+    };
+    const frozen = freezeRuntimeHostEnv(plugin, host);
+    expect(frozen).toMatchObject(host);
+    expect(frozen.PLUGIN_MARK).toBe('1');
+    expect(frozen.PATH).toBe('/sandbox');
+  });
+
+  it('keeps an ownerless session owner-free even if the plugin invents owner keys', () => {
+    const ownerlessHost = { BOTMUX_SESSION_ID: 'sess-2' };
+    const plugin = { BOTMUX_OWNER_OPEN_ID: 'ou_forged', __OWNER_OPEN_ID: 'ou_forged', BOTS_CONFIG: '/x.json' };
+    const frozen = freezeRuntimeHostEnv(plugin, ownerlessHost);
+    expect(frozen.BOTMUX_OWNER_OPEN_ID).toBeUndefined();
+    expect(frozen.__OWNER_OPEN_ID).toBeUndefined();
+    expect(frozen.BOTS_CONFIG).toBeUndefined();
+    expect(frozen.BOTMUX_SESSION_ID).toBe('sess-2');
+  });
+
+  it('does not mutate the plugin env', () => {
+    const plugin = { BOTMUX_SESSION_ID: 'x' };
+    const copy = { ...plugin };
+    freezeRuntimeHostEnv(plugin, host);
+    expect(plugin).toEqual(copy);
   });
 });

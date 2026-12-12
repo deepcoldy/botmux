@@ -28,7 +28,7 @@ import {
   RuntimeReservationRefusedError,
 } from './services/runtime-reservation.js';
 import { applyWorkerLaunchModel, takeCodexModelPinApply } from './core/worker-launch-model.js';
-import { composeRuntimeChildEnv, resolveAgentRuntime } from './core/agent-runtime.js';
+import { composeRuntimeHookEnv, freezeRuntimeHostEnv, resolveAgentRuntime } from './core/agent-runtime.js';
 import { shouldDeferAutoCompactForAwaySummary, type AutoCompactMaintenanceMessage } from './core/auto-compact.js';
 import { readTraexEffortComposer, validateTraexTopicEffortRestart, type TraexTopicEffortRestart } from './utils/traex-session-effort.js';
 import { deploymentContinuationTemplate } from './services/deployment-continuation.js';
@@ -50744,7 +50744,20 @@ async function spawnCliBody(
       if (willReattachPersistent || codexRpcEngine || (effectiveBackendType !== 'pty' && effectiveBackendType !== 'tmux')) {
         throw new Error('Runtime plugin cannot replace this launch');
       }
-      runtime = await resolveAgentRuntime(runtimePlugin, { cliId: effectiveCliId, bin: spawnBin, args: [...spawnArgs], cwd: spawnCwd });
+      // Give the hook the composed baseline (child env + policy-filtered
+      // per-bot env) so a normal wrapper can forward it; its returned env is
+      // the final one (allowlist sandboxes may shrink it). Re-pin the
+      // authenticated host identity/routing keys afterwards so the plugin
+      // cannot forge or drop them.
+      const hookEnv = composeRuntimeHookEnv(childEnv, perBotInjectEnv);
+      runtime = await resolveAgentRuntime(runtimePlugin, {
+        cliId: effectiveCliId,
+        bin: spawnBin,
+        args: [...spawnArgs],
+        cwd: spawnCwd,
+        env: hookEnv,
+      });
+      runtime.env = freezeRuntimeHostEnv(runtime.env, childEnv);
       if (closeRequested) throw new CliSpawnSupersededError();
       ({ bin: spawnBin, args: spawnArgs, cwd: spawnCwd } = runtime);
     }
@@ -50752,6 +50765,9 @@ async function spawnCliBody(
     prepareFreshCodexAppControlBootstrap(cfg, !!persistentSessionName);
     if (codexAppControlBootstrapPathForSpawn) {
       childEnv[CODEX_APP_CONTROL_BOOTSTRAP_ENV] = codexAppControlBootstrapPathForSpawn;
+      // The runtime plugin owns the final env, so also re-assert this host
+      // bootstrap path onto it when it replaced the baseline.
+      if (runtime) runtime.env[CODEX_APP_CONTROL_BOOTSTRAP_ENV] = codexAppControlBootstrapPathForSpawn;
     }
     if (!cfg.adoptMode && !willReattachPersistent && !isRemoteBackendType(effectiveBackendType)) {
       // Wrap the command executed INSIDE the pane, not `tmux new-session`.
@@ -50836,6 +50852,7 @@ async function spawnCliBody(
     for (const key of protectedMcpEnvKeys) {
       delete childEnv[key];
       delete perBotInjectEnv[key];
+      if (runtime) delete runtime.env[key];
     }
     // The exact three values handed to backend.spawn(). A FRESH dsh-tui launch
     // must not inherit the launcher's DSH_TUI_RESUME_* markers (daemon env, this
@@ -50847,6 +50864,7 @@ async function spawnCliBody(
     if (cfg.bytedcliContainment) {
       scrubBytedcliBrokerEnv(childEnv, true);
       scrubBytedcliBrokerEnv(perBotInjectEnv);
+      if (runtime) scrubBytedcliBrokerEnv(runtime.env, true);
     }
     if (launchEnv && Object.entries(launchEnv).some(([key, value]) => perBotInjectEnv[key] !== value)) {
       throw new Error('Trigger environment overrides conflict with the harness launch configuration');
@@ -50857,7 +50875,9 @@ async function spawnCliBody(
       ...(isolatedQoderHome ? ['QODER_CONFIG_DIR'] : []),
     ];
     const spawnEnvPlan = planChildSpawnEnv({
-      baseEnv: childEnv,
+      // For a runtime plugin the hook's (re-frozen, scrubbed) returned env is
+      // the final baseline; otherwise the worker-composed child env.
+      baseEnv: runtime ? runtime.env : childEnv,
       botEnv: perBotInjectKeys.length ? perBotInjectEnv : undefined,
       envUnset: filterAppliedAdapterEnvUnset(cfg.envUnset, protectedSpawnEnvKeys),
       scope: dshTuiResumeScope({
@@ -51057,12 +51077,13 @@ async function spawnCliBody(
           cwd: spawnCwd,
           cols: inheritedPtyGrid?.cols ?? PTY_COLS,
           rows: inheritedPtyGrid?.rows ?? PTY_ROWS,
-          env: runtime
-            ? composeRuntimeChildEnv(spawnEnvPlan.childEnv, runtime.env)
-            : spawnEnvPlan.childEnv as Record<string, string>,
-          // Per-bot env (e.g. provider base URL/token) must still reach a
-          // plugin-wrapped CLI; the backend layers it after env so it wins.
-          injectEnv: spawnEnvPlan.injectEnv,
+          // For a runtime plugin spawnEnvPlan.childEnv is the plugin's final,
+          // host-refrozen env (the hook received the composed baseline and chose
+          // what to keep). Do not re-layer injectEnv here: that would apply a
+          // second, stricter policy filter (e.g. dropping an inherit bot's
+          // explicit GITHUB_TOKEN). Per-bot env was already offered via input.env.
+          env: spawnEnvPlan.childEnv as Record<string, string>,
+          injectEnv: runtime ? undefined : spawnEnvPlan.injectEnv,
           gitConfigPairs: runtime ? undefined : gitConfigPairs,
           // Already removed from childEnv; shell-wrapped backends also `env -u`
           // them after the pane's rcfile / terminal-server env (session env
