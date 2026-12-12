@@ -385,6 +385,7 @@ import { buildTrustedResultDeliveryCard } from '../im/lark/trusted-result-delive
 import { resolvePluginResultAccessUrl } from './plugin-result-access-url.js';
 import { PluginResultArtifactStore } from './plugins/mcp/result-artifact-store.js';
 import { ProtectedResultStore } from '../services/protected-result-store.js';
+import { flushOncallOrigin } from '../im/lark/oncall-trace-origin.js';
 import {
   captureOncallTraceInput, ensureSessionOncallTraceDir,
   recordOncallTraceClosed, recordOncallTraceTurn,
@@ -1792,12 +1793,18 @@ function workerOncallTraceDir(
     ...launch,
   };
   const path = ensureSessionOncallTraceDir(trace);
-  if (!path || path === prior && ds.session.oncallTraceRoot) return path;
+  if (!path) return;
+  if (path === prior && ds.session.oncallTraceRoot) {
+    flushOncallOrigin(ds, trace);
+    return path;
+  }
   try {
     ds.session.oncallTraceDir = path;
     ds.session.oncallTraceRoot = dirname(dirname(path));
     sessionStore.updateSession(ds.session);
-    return ds.session.oncallTraceDir === path ? path : ensureSessionOncallTraceDir(trace);
+    const result = ds.session.oncallTraceDir === path ? path : ensureSessionOncallTraceDir(trace);
+    if (result) flushOncallOrigin(ds, trace);
+    return result;
   } catch {
     ds.session.oncallTraceDir = prior;
     ds.session.oncallTraceRoot = priorRoot;
