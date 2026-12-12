@@ -192,7 +192,7 @@ import {
   ToggleRow as BaseToggleRow,
   dropdownLabel,
 } from './dashboard-components.js';
-import { botAvatarHtml, larkConsoleUrl, loadNameMaps, overrideBotAvatar, ui } from './ui.js';
+import { botAvatarHtml, larkConsoleUrl, loadNameMaps, overrideBotAvatar, ownLabel, ui } from './ui.js';
 import { fetchGroupsSnapshot, type GroupChat } from './groups-api.js';
 import { SearchableGroupPicker } from './searchable-group-picker.js';
 import { controlCsrfHeaders } from './control-csrf.js';
@@ -6750,14 +6750,14 @@ const isolatedCliRunErrors = new Set([
 ]);
 
 function formatImprovementRunStatus(tr: ReturnType<typeof useT>, status: string): string {
-  const key = improvementRunStatusLabels[status as keyof typeof improvementRunStatusLabels];
+  const key = ownLabel(improvementRunStatusLabels, status);
   return key ? tr(key) : tr('botDefaults.oncallImproveRunResult', { state: status });
 }
 
 function formatImprovementRunError(tr: ReturnType<typeof useT>, error?: string): string {
   const code = error?.trim() || 'run_failed';
   if (isCurrentBotCliFailure(code)) return tr(`botDefaults.oncallImproveRunError.${code}`);
-  const key = improvementRunErrorLabels[code as keyof typeof improvementRunErrorLabels];
+  const key = ownLabel(improvementRunErrorLabels, code);
   return key ? tr(key) : tr('botDefaults.oncallImproveRunErrorFallback', { code });
 }
 

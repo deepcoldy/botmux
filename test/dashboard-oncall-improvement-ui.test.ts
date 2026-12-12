@@ -59,6 +59,37 @@ it('loads groups on demand and binds only the chosen bot and chat after confirma
   expect(fetcher).toHaveBeenCalledWith('/api/groups?refresh=1');
 });
 
+it('falls back for prototype-key run states instead of indexing Object.prototype', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const collectText = (node: unknown, out: string[] = []): string[] => {
+    if (typeof node === 'string' || typeof node === 'number') out.push(String(node));
+    if (Array.isArray(node)) node.forEach(child => collectText(child, out));
+    else if (node && typeof node === 'object' && 'children' in (node as Record<string, unknown>)) {
+      collectText((node as { children: unknown }).children, out);
+    }
+    return out;
+  };
+  for (const state of ['constructor', '__proto__', 'future_state']) {
+    const review: OncallReviewPanel = {
+      browser: '1'.repeat(32),
+      view: { proposals: [], run: { id: 'run-1', state, startedAt: 1796731900000 } } as OncallReviewPanel['view'],
+      editor: null, history: null, run: vi.fn(), pendingCount: 0, notice: '', busy: false, running: false, runNotice: '',
+      accessNeeded: false, accessReason: '', loading: false, runReason: 'disabled', saved: null, schedule: '',
+      preview: vi.fn(), firstPage: vi.fn(), proposalLabel: vi.fn(),
+    };
+    let renderer: TestRenderer.ReactTestRenderer | undefined;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(OncallWorkbench, {
+        bot, review, active: true, refreshBot: vi.fn(), filtering: false, onClear: vi.fn(), onAdjustDirectory: vi.fn(), children: () => null,
+      }));
+    });
+    expect(() => collectText(renderer!.toJSON())).not.toThrow();
+    const text = collectText(renderer!.toJSON()).join('');
+    expect(text).toContain(t('botDefaults.oncallImproveRunResult', { state }));
+    await act(async () => renderer?.unmount());
+  }
+});
+
 it('shows the trace field only in Oncall mode and saves the generated sibling directory', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const initial = { ...bot, defaultWorkingDir: '/repos/project/', defaultOncall: { enabled: false, traceDir: '~/stored' } };

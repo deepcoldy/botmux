@@ -5,6 +5,7 @@ import type { BotDefaultsDeepLink, ImprovementView } from './bot-defaults-page.j
 import { fetchGroupsSnapshot, type GroupsSnapshot } from './groups-api.js';
 import { ModalDialog } from './modal-dialog.js';
 import { useT } from './react-hooks.js';
+import { ownLabel } from './ui.js';
 
 type Proposal = ImprovementView['proposals'][number];
 export interface OncallReviewPanel {
@@ -340,7 +341,7 @@ export function OncallWorkbench(props: {
     date: item.createdAt, title: review.proposalLabel(item.state), id: item.id, text: tr('botDefaults.oncallV2EditCount', { count: item.edits.length }),
   }));
   if (view?.run?.startedAt) {
-    const runStateKey = RUN_STATE_KEY[view.run.state as keyof typeof RUN_STATE_KEY];
+    const runStateKey = ownLabel(RUN_STATE_KEY, view.run.state);
     events.push({
       date: view.run.startedAt,
       title: runStateKey ? tr(runStateKey) : tr('botDefaults.oncallImproveRunResult', { state: view.run.state }),
