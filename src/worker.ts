@@ -21312,7 +21312,12 @@ function bridgeIngest(): void {
   const expiryNow = Date.now();
   const canPreviewExpiry = typeof bridgeQueue.peekExpired === 'function';
   let primaryDrainedBeforeExpiry = false;
+  let rescueDeferred = false;
   if (canPreviewExpiry) {
+    // A full directory scan is synchronous. Always let the first head try,
+    // then yield between scans after 50 ms or four candidates (#4953).
+    const rescueDeadline = performance.now() + 50;
+    let rescueCount = 0;
     const rescued = new Set<BridgePendingTurn>();
     for (;;) {
       const expired = bridgeQueue.peekExpired(BRIDGE_PENDING_TURN_TTL_MS, expiryNow);
@@ -21354,8 +21359,7 @@ function bridgeIngest(): void {
         continue;
       }
       const candidate = expired.find(t => t === fifoHead);
-      if (!candidate) break;
-      if (rescued.has(candidate)) {
+      if (candidate && rescued.has(candidate)) {
         // A queue-only switch may leave the same head unstarted. If it is
         // still expired, settle just this head before advancing; never let a
         // repeated success spin, and never drop its successors in a batch.
@@ -21364,6 +21368,13 @@ function bridgeIngest(): void {
         settleExpiredTurns(settled);
         continue;
       }
+      // A younger head can also be due for a periodic full scan below.
+      if (rescueCount >= 4 || (rescueCount > 0 && performance.now() >= rescueDeadline)) {
+        rescueDeferred = true;
+        break;
+      }
+      if (!candidate) break;
+      rescueCount++;
       let switched = false;
       try {
         switched = maybeSwitchBridgeJsonl(candidate, true);
@@ -21416,7 +21427,8 @@ function bridgeIngest(): void {
   // rejects every candidate whose sessionId isn't in the pid-derived
   // trust set.
   let switched = pidFollow === 'switched';
-  if (!switched) {
+  // Don't rescan the deferred head or bypass it via the mtime heuristic.
+  if (!switched && !rescueDeferred) {
     switched = maybeSwitchBridgeJsonl();
   }
   // Quiet-rotation fallback: directory-mtime heuristic that picks the
@@ -21436,7 +21448,7 @@ function bridgeIngest(): void {
   // unstick by sending one Lark message (which arms fingerprint
   // fallback). So we ONLY consult the mtime heuristic when the pid
   // probe was unavailable (non-Linux, missing/invalid pid file).
-  if (shouldRunQuietRotation(pidFollow, switched)) {
+  if (!rescueDeferred && shouldRunQuietRotation(pidFollow, switched)) {
     maybeFollowQuietRotation();
   }
   if (!primaryDrainedBeforeExpiry) drainPrimaryAuthoritative();
