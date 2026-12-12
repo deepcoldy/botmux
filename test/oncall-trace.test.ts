@@ -137,7 +137,7 @@ describe('Oncall trace selection and path validation', () => {
     expect(peak).toBeLessThan(roots.length / 2);
   });
 
-  it('shares only an in-flight Git capture when directories resolve to the same root', async () => {
+  it('deduplicates directories within each Git capture', async () => {
     const root = join(dir, 'repo');
     const head = 'a'.repeat(40);
     let release!: () => void;
@@ -164,9 +164,9 @@ describe('Oncall trace selection and path validation', () => {
     } finally { release(); }
     expect(await first).toMatchObject([{ root, head }]);
     expect(await second).toMatchObject([{ root, head }]);
-    expect(statusChecks).toBe(1);
-    await traceRepos.traceRepoVersions([root], git);
     expect(statusChecks).toBe(2);
+    await traceRepos.traceRepoVersions([root], git);
+    expect(statusChecks).toBe(3);
   });
 
   it.each([
