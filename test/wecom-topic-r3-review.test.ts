@@ -363,3 +363,28 @@ describe('R5 P2-4 多问题固定选项', () => {
     expect(parseConstrainedTextAnswer(multi, 'A,B')).toEqual([['a0'], ['b1']]);
   });
 });
+
+describe('R6 混合题型 ask 与 interrupted DONE', () => {
+  it('custom:true + fixed 两题都选合法选项时按位置映射 choose', () => {
+    const mixed = {
+      ask: { askId: 'm', nonce: 'n', questions: [
+        { prompt: '可自定义', allowCustom: true, multiSelect: false, options: [{ key: 'c0', label: '甲' }] },
+        { prompt: '受限', allowCustom: false, multiSelect: false, options: [{ key: 'f0', label: '乙' }, { key: 'f1', label: '丙' }] },
+      ] },
+      origin: { sessionId: 's' },
+    } as unknown as NativeGatewayAskSnapshot;
+    expect(parseConstrainedTextAnswer(mixed, 'A,B')).toEqual([['c0'], ['f1']]);
+  });
+
+  it('interrupted/stopped 的回复不贴 DONE 表情', async () => {
+    const h = bridge({ result: vi.fn(async () => ({ ok: true, state: 'interrupted' })) });
+    try {
+      // 帖下回复（带 replyId），core 终态 interrupted。
+      await h.b.receive(topicMsg('p1', 'm1', '回复内容', 'alice', 'r1'));
+      await h.b.tick(); await h.b.tick();
+      const emojiCalls = (h.transport.postEmoji as any).mock.calls;
+      const doneCalls = emojiCalls.filter((c: any) => c[1] === 3); // WECOM_TOPIC_EMOJI_DONE
+      expect(doneCalls).toHaveLength(0);
+    } finally { h.cleanup(); }
+  });
+});

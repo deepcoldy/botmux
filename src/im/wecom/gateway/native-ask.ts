@@ -261,7 +261,9 @@ export function parseConstrainedTextAnswer(
   if (!segments.length) return null;
 
   const mapToken = (q: (typeof questions)[number], token: string): string | null => {
-    if (!q.options?.length || q.allowCustom !== false) return null;
+    // 只要题有选项，就允许把字母/key/标签映射成 choose（混合题型里某题
+    // allowCustom:true 也可能只选了合法选项；core 的 choose 不拒绝该选择）。
+    if (!q.options?.length) return null;
     const upper = token.toUpperCase();
     if (/^[A-Z]$/.test(upper)) {
       const byLetter = q.options[upper.charCodeAt(0) - 65];
@@ -290,10 +292,11 @@ export function parseConstrainedTextAnswer(
     return selections;
   }
 
-  // 单题（或多题但只给了一段）：把所有 token 映射到唯一问题。
+  // 单题：token 能映射到选项就走 choose（custom:true 题选合法选项同样可提交）；
+  // 映射不了返回 null，交回自由文本（allowCustom:true）或由 broker 拒绝受限题。
   if (questions.length !== 1) return null;
   const q = questions[0]!;
-  if (q.allowCustom !== false || !q.options?.length) return null;
+  if (!q.options?.length) return null;
   const tokens = rawAnswer.trim().split(/[\s,，、;；]+/).filter(Boolean);
   const keys: string[] = [];
   for (const token of tokens) {

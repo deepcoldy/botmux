@@ -92,10 +92,12 @@ async function markTopicDone(bridge: WecomBridge, task: Task): Promise<void> {
       bridge.save();
     }
   }
-  // 只有回复且本轮真正成功完成才贴 DONE：core failed 时用户看到失败文案，
-  // 不应再得到 DONE 表情。
-  if (!topic.replyId || task.topicDoneEmoji || task.turnTerminalState === 'failed'
-    || !bridge.options.transport.postEmoji) {
+  // DONE 只贴给真正成功完成、且未被停止/撤销的回复。failed/interrupted/stopped
+  // 不贴（用户已看到失败或停止文案）；absorbed 折入轮没有独立终态字段，按未停止处理。
+  const completedOk = task.turnTerminalState === 'completed'
+    || (task.turnTerminalState === undefined && !task.stopRequested && !task.revoked);
+  if (!topic.replyId || task.topicDoneEmoji || task.stopRequested || task.revoked
+    || !completedOk || !bridge.options.transport.postEmoji) {
     return;
   }
   task.topicDoneEmoji = true;
