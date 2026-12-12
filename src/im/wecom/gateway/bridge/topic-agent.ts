@@ -12,7 +12,6 @@ import {
   decideWecomTopicRoute,
   formatWecomTopicPassthroughPrompt,
   inferTicketTitle,
-  nextTicketId,
   renderWecomTopicRouterBlock,
   renderWecomTopicWorkerBlock,
   toTicketId,
@@ -42,6 +41,25 @@ function saveTickets(bridge: WecomBridge, topicId: string, tickets: WecomTopicTi
  *  refuseTurn）原子落盘。 */
 function putTickets(bridge: WecomBridge, topicId: string, tickets: WecomTopicTicket[]): void {
   (bridge.state.topicTickets ??= {})[topicId] = tickets;
+}
+
+/**
+ * 连接级单调工单号：跨频道（entry/worker 分频道）也不撞号。首次使用时从所有
+ * 现存工单的最大序号恢复水位（兼容旧 state），之后自增。调用方负责随 state 保存。
+ */
+function nextGlobalTicketId(bridge: WecomBridge): string {
+  let seq = bridge.state.topicTicketSeq ?? 0;
+  if (seq === 0) {
+    for (const tickets of Object.values(bridge.state.topicTickets ?? {})) {
+      for (const ticket of tickets) {
+        const match = /^T-([1-9][0-9]*)$/.exec(ticket.ticketId);
+        if (match) seq = Math.max(seq, Number(match[1]));
+      }
+    }
+  }
+  seq += 1;
+  bridge.state.topicTicketSeq = seq;
+  return `T-${seq}`;
 }
 
 /**
@@ -100,7 +118,7 @@ export function ensureTopicTicketForPost(
   }
   const now = Date.now();
   const ticket: WecomTopicTicket = {
-    ticketId: nextTicketId(tickets),
+    ticketId: nextGlobalTicketId(this),
     topicId,
     postId,
     title: clipTitle(inferTicketTitle(message.text)),
@@ -148,6 +166,19 @@ export function routeTopicInbound(
   // 重开或写入状态。
   if (entryTopicIds && !entryTopicIds.includes(topicId)) return null;
 
+  // synthetic Worker 是模型建帖后显式受理的任务：必须固定在它刚创建的帖子里，
+  // 绝不允许 brief 文本里的 `#T-N` 走 F1 改派或 sticky 跳到旧工单（否则新帖没有
+  // Worker，且 pendingWorker 一直不清）。直接按本帖工单注入 Worker 块。
+  if (message.syntheticWorker) {
+    const own = topicTickets(this, topicId).find(ticket => ticket.postId === message.topicPostId);
+    if (own) {
+      own.lastRoutedAt = Date.now();
+      own.updatedAt = own.lastRoutedAt;
+      putTickets(this, topicId, trimTickets(topicTickets(this, topicId)));
+      return { message, contextBlock: renderWecomTopicWorkerBlock(own) };
+    }
+  }
+
   // 关键顺序：先基于「登记前」的工单状态做 F1/F2/F3/F4 判定。若先为当前新帖
   // 预登记，F3 会必然命中刚建的工单，导致新帖永远走 Worker 块、router_eval
   // 与粘性失效，并给被 #T-N 改派/粘性改投的来源帖留下永不结算的幽灵工单。
@@ -178,6 +209,36 @@ export function routeTopicInbound(
   if (decision.kind === 'disabled' || decision.kind === 'not_entry' || decision.kind === 'bypass_command') {
     // 非入口频道不做任何状态变更。
     return null;
+  }
+
+  // F1 跨频道：显式 `#T-N` 可能指向独立 workerTopicId 频道里的工单。当前频道
+  // 索引找不到时，在连接级全局工单里解析（ID 已全局唯一），改投到目标帖子。
+  if (decision.kind === 'router_eval' && tag) {
+    const globalTicket = findTopicTicket.call(this, tag.ticketId);
+    if (globalTicket && isTicketActiveStatus(globalTicket.status) && globalTicket.topicId !== topicId) {
+      globalTicket.lastRoutedAt = Date.now();
+      globalTicket.updatedAt = globalTicket.lastRoutedAt;
+      putTickets(this, globalTicket.topicId, trimTickets(topicTickets(this, globalTicket.topicId)));
+      const workerBlock = renderWecomTopicWorkerBlock(globalTicket);
+      const crossText = formatWecomTopicPassthroughPrompt({
+        ticket: globalTicket,
+        reason: 'explicit_tag',
+        senderUserId: message.userId,
+        sourceTopicId: topicId,
+        sourceMessageId: message.messageId,
+        text: tag.strippedText,
+      });
+      return {
+        message: {
+          ...message,
+          conversationId: globalTicket.topicId,
+          topicPostId: globalTicket.postId,
+          text: crossText,
+          replyContext: { requestId: '', topic: { topicId: globalTicket.topicId, postId: globalTicket.postId } },
+        },
+        contextBlock: workerBlock,
+      };
+    }
   }
 
   if (decision.kind === 'passthrough') {
@@ -252,7 +313,7 @@ export async function createTopicTicket(
   const tickets = topicTickets(this, targetTopic);
   const now = Date.now();
   const ticket: WecomTopicTicket = {
-    ticketId: nextTicketId(tickets),
+    ticketId: nextGlobalTicketId(this),
     topicId: targetTopic,
     postId,
     title: clipTitle(input.title?.trim() || inferTicketTitle(input.content)),

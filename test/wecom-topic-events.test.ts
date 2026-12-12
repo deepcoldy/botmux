@@ -84,7 +84,7 @@ describe('频道事件 → 入站消息', () => {
     });
     expect(received).toHaveLength(1);
     expect(received[0]).toMatchObject({
-      messageId: 'msg-1',
+      messageId: 'topic-coord:topic-1:post-1:post',
       userId: 'user-1',
       conversationId: TOPIC,
       chatType: 'topic',

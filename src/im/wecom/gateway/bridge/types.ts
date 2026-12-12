@@ -299,6 +299,8 @@ export interface State  extends WecomReminderState, WecomPlatformState, NativeFe
    * 缺省表示从未启用过 topicAgent，读写都按空处理。
    */
   topicTickets?: Record<string, WecomTopicTicket[]>;
+  /** 连接级单调工单号水位，保证跨频道（entry/worker 分频道）Ticket ID 无歧义。 */
+  topicTicketSeq?: number;
 }
 
 export interface WecomBridgePolicy  extends WecomMessageConfig, WecomNativeCoreConfig, WecomNativePlatformConfig {

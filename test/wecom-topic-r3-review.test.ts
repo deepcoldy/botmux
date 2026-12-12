@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { WecomBridge } from '../src/im/wecom/gateway/bridge.js';
 import { normalizeWecomTopicAgentConfig } from '../src/im/wecom/config/topic-agent-config.js';
 import { renderWecomAskText, parseConstrainedTextAnswer } from '../src/im/wecom/gateway/native-ask.js';
+import { routeTopicInbound } from '../src/im/wecom/gateway/bridge/topic-agent.js';
 import {
   __resetNativeGatewaySendsForTest,
   enqueueNativeGatewaySend,
@@ -386,5 +387,62 @@ describe('R6 混合题型 ask 与 interrupted DONE', () => {
       const doneCalls = emojiCalls.filter((c: any) => c[1] === 3); // WECOM_TOPIC_EMOJI_DONE
       expect(doneCalls).toHaveLength(0);
     } finally { h.cleanup(); }
+  });
+});
+
+describe('R6 复审修复', () => {
+  it('多选 A+B 与多题 A+B,C 都能解析', () => {
+    const multi = { ask: { askId: 'm', nonce: 'n', questions: [
+      { prompt: 'q0', allowCustom: false, multiSelect: true, options: [{ key: 'a0', label: '甲' }, { key: 'b0', label: '乙' }] },
+      { prompt: 'q1', allowCustom: false, multiSelect: false, options: [{ key: 'a1', label: '丙' }, { key: 'b1', label: '丁' }, { key: 'c1', label: '戊' }] },
+    ] }, origin: { sessionId: 's' } } as unknown as NativeGatewayAskSnapshot;
+    expect(parseConstrainedTextAnswer(multi, 'A+B,C')).toEqual([['a0', 'b0'], ['c1']]);
+  });
+
+  it('超长题干截断后仍完整保留 /ask 指令', () => {
+    const snap = { ask: { askId: 'ASK9', nonce: 'n', questions: [
+      { prompt: '很'.repeat(3000), allowCustom: false, multiSelect: false, options: [{ key: 'a', label: '甲' }] },
+    ] }, origin: { sessionId: 's' } } as unknown as NativeGatewayAskSnapshot;
+    const text = renderWecomAskText(snap);
+    expect(text).toContain('/ask ASK9');
+    expect(text.length).toBeLessThanOrEqual(4000);
+  });
+
+  it('synthetic brief 以 #T-N 开头也固定在本帖，不改派', () => {
+    const { b, cleanup } = bridge();
+    try {
+      b.state.topicTickets = { 'topic-1': [
+        { ticketId: 'T-1', topicId: 'topic-1', postId: 'post-old', title: '旧', status: 'open', createdAt: 1, updatedAt: 1, lastRoutedAt: 1 },
+        { ticketId: 'T-2', topicId: 'topic-1', postId: 'post-new', title: '新', status: 'open', createdAt: 2, updatedAt: 2, lastRoutedAt: 2 },
+      ] };
+      const msg: WecomInboundMessage = {
+        ...topicMsg('post-new', 'topic-worker:topic-1:post-new', '#T-1 continue'),
+        syntheticWorker: true,
+      };
+      const out = routeTopicInbound.call(b, msg, { topicAgent: agentConfig } as any);
+      expect(out).not.toBeNull();
+      expect(out!.message.topicPostId).toBe('post-new');
+      expect(out!.message.conversationId).toBe('topic-1');
+      expect(out!.contextBlock).toContain('<botmux_topic_worker>');
+    } finally { cleanup(); }
+  });
+
+  it('跨频道 #T-N 解析到 worker 频道工单（全局 ID）', () => {
+    const { b, cleanup } = bridge();
+    try {
+      b.state.topicTickets = {
+        entry: [{ ticketId: 'T-1', topicId: 'entry', postId: 'pe', title: '入口旧单', status: 'done', createdAt: 1, updatedAt: 1, lastRoutedAt: 1 }],
+        worker: [{ ticketId: 'T-2', topicId: 'worker', postId: 'pw', title: '工单单', status: 'open', createdAt: 2, updatedAt: 2, lastRoutedAt: 2 }],
+      };
+      const cfg = normalizeWecomTopicAgentConfig({ enabled: true, entryTopicIds: ['entry'], workerTopicId: 'worker' });
+      const agent = cfg.ok ? cfg.value! : agentConfig;
+      const msg: WecomInboundMessage = {
+        ...topicMsg('pe', 'm1', '#T-2 继续'), conversationId: 'entry',
+      };
+      const out = routeTopicInbound.call(b, msg, { topicAgent: agent } as any);
+      expect(out).not.toBeNull();
+      expect(out!.message.conversationId).toBe('worker');
+      expect(out!.message.topicPostId).toBe('pw');
+    } finally { cleanup(); }
   });
 });

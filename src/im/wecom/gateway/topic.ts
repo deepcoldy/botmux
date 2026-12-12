@@ -294,8 +294,12 @@ async function processWecomTopicEvent(
     content = ['<forwarded_chat_record>', content, '</forwarded_chat_record>'].join('\n');
   }
 
+  // 用稳定坐标派生 messageId，而不是各事件不同的平台 msgid：同一帖子/回复的
+  // topic_event 与 topic_at_bot（msgid 不同）以及 TTL 过期/重启后的 companion
+  // 重投，都会落到桥接同一个持久去重键，不会重复建任务。
+  const stableMessageId = `topic-coord:${topicId}:${postId}:${replyId || 'post'}`;
   const message: WecomInboundMessage = {
-    messageId: msgid,
+    messageId: stableMessageId,
     userId,
     conversationId: topicId,
     chatType: 'topic',

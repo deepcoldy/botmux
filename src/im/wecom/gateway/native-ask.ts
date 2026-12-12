@@ -214,23 +214,34 @@ export function buildWecomAskCard(
 
 /** 频道帖子无法投递模板卡时的文本降级：问题 + 明确的 /ask 回答方式。 */
 export function renderWecomAskText(snapshot: NativeGatewayAskSnapshot): string {
-  const lines = ['请回答 CLI 提问：'];
   const questions = snapshot.ask.questions;
+  const head = '请回答 CLI 提问：';
+  const questionLines: string[] = [];
   questions.forEach((q, i) => {
-    lines.push(`${i + 1}. ${q.prompt}${q.multiSelect ? '（可多选）' : ''}`);
+    // 题干/选项分别截断，避免一道超长 prompt 把后面的题与末尾指令整体切掉。
+    const prompt = q.prompt.length > 600 ? `${q.prompt.slice(0, 600)}…` : q.prompt;
+    questionLines.push(`${i + 1}. ${prompt}${q.multiSelect ? '（可多选）' : ''}`);
     if (q.options?.length) {
-      lines.push(q.options.map((o, oi) => `${String.fromCharCode(65 + oi)}. ${o.label ?? o.key}`).join('  '));
+      const opts = q.options.slice(0, 26).map((o, oi) => {
+        const label = (o.label ?? o.key).length > 80 ? `${(o.label ?? o.key).slice(0, 80)}…` : (o.label ?? o.key);
+        return `${String.fromCharCode(65 + oi)}. ${label}`;
+      }).join('  ');
+      questionLines.push(opts);
     }
   });
   const hasForm = questions.some(q => !!q.input);
-  if (hasForm) {
-    lines.push(`请用 JSON 表单回复：/ask ${snapshot.ask.askId} ${formJsonTemplate(questions)}`);
-  } else if (questions.length > 1) {
-    lines.push(`请按题号顺序回复，用逗号分隔：/ask ${snapshot.ask.askId} A,C（每题回字母/选项，多选可用 A+B）`);
-  } else {
-    lines.push(`请直接回复：/ask ${snapshot.ask.askId} 你的答案（单选可回 A/B/C，多选回 A,C）`);
+  const instruction = hasForm
+    ? `请用 JSON 表单回复：/ask ${snapshot.ask.askId} ${formJsonTemplate(questions)}`
+    : questions.length > 1
+      ? `请按题号顺序回复，用逗号分隔：/ask ${snapshot.ask.askId} A,C（每题回字母/选项，多选可用 A+B）`
+      : `请直接回复：/ask ${snapshot.ask.askId} 你的答案（单选可回 A/B/C，多选回 A+B 或 A,C）`;
+  // 指令必须完整保留：只对题干区做总长度预算，绝不整体 slice 掉末尾的 /ask。
+  const budget = 3800 - head.length - instruction.length - 2;
+  let body = questionLines.join('\n');
+  if (body.length > budget) {
+    body = `${body.slice(0, Math.max(0, budget - 1)).trimEnd()}\n…（问题过长已截断，请按 /ask 提示作答）`;
   }
-  return lines.join('\n').slice(0, 4000);
+  return `${head}\n${body}\n${instruction}`.slice(0, 4000);
 }
 
 /** 生成表单问题的 q0/q1 JSON 模板，与卡片文案保持同一形状。 */
@@ -279,7 +290,7 @@ export function parseConstrainedTextAnswer(
     const selections: string[][] = [];
     for (let i = 0; i < questions.length; i += 1) {
       const q = questions[i]!;
-      const tokens = segments[i]!.split(/[\s]+/).filter(Boolean);
+      const tokens = segments[i]!.split(/[\s+]+/).filter(Boolean);
       const keys: string[] = [];
       for (const token of tokens) {
         const key = mapToken(q, token);
@@ -297,7 +308,7 @@ export function parseConstrainedTextAnswer(
   if (questions.length !== 1) return null;
   const q = questions[0]!;
   if (!q.options?.length) return null;
-  const tokens = rawAnswer.trim().split(/[\s,，、;；]+/).filter(Boolean);
+  const tokens = rawAnswer.trim().split(/[\s,，、;；+]+/).filter(Boolean);
   const keys: string[] = [];
   for (const token of tokens) {
     const key = mapToken(q, token);
