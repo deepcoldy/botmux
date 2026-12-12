@@ -43691,10 +43691,13 @@ function checkStaleProgramStatus(): void {
   // Retry on the 15s cadence instead of going permanently silent after a single
   // 'stop' (e.g. terminal evidence not yet drained). The bound is measured from
   // the LAST OSC report, so a new/overlapping working episode resets it and a
-  // long-lived successor that keeps reporting is not cut off.
-  const retryTraexStale = (): void => {
+  // long-lived successor that keeps reporting is not cut off. `bounded:false`
+  // is used when the rollout authoritatively proves a live continuation: that is
+  // a real successor, so it must never trigger the ambiguous give-up report.
+  const retryTraexStale = (opts: { bounded?: boolean } = {}): void => {
+    const bounded = opts.bounded !== false;
     const quietMs = detector.programStatusQuietMs(Date.now());
-    if (!traexStaleRecoveryWithinQuietWindow(quietMs)) {
+    if (bounded && !traexStaleRecoveryWithinQuietWindow(quietMs)) {
       // Explicit, actionable report rather than a silent timer exit: ownership
       // of this working episode cannot be proven from the rollout/OSC signals, so
       // we keep prompt-ready withheld. The session recovers via a CLI restart or
@@ -43740,7 +43743,9 @@ function checkStaleProgramStatus(): void {
     // is authoritative: the OSC working belongs to it and must never be cleared.
     if (traexNativeContinuation.hasTranscriptContinuation()
       || codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined)) {
-      retryTraexStale();
+      // Authoritative live successor: keep revalidating until its turn closes;
+      // never emit the ambiguous give-up marker for it.
+      retryTraexStale({ bounded: false });
       return;
     }
   }

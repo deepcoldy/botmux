@@ -1946,4 +1946,73 @@ describe('Worker resetTraexAutoModelBeforePendingTurn & flushPending during TRAE
     expect(schedule).toHaveBeenCalled();
     vi.useRealTimers();
   });
+
+  it('emits the reachable give-up marker once the ambiguous window is exhausted', () => {
+    vi.useFakeTimers();
+    const base = Date.parse('2026-11-28T00:00:00.000Z');
+    vi.setSystemTime(base);
+
+    const h = buildWorkerHarness({ reselectPerTurn: false });
+    const { scope, detector } = h;
+    const log = scope.log as ReturnType<typeof vi.fn>;
+    const schedule = scope.scheduleStaleProgramStatusCheck as ReturnType<typeof vi.fn>;
+    Object.assign(scope, {
+      backgroundTaskTracker: { pending: () => 0 },
+      staleProgramStatusVerdict,
+      viewportShowsIdlePrompt: () => true,
+    });
+    scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
+    scope.codexBridgeIngest = () => true;
+
+    // Unarmed working with no native-turn anchor / open continuation.
+    scope.isPromptReady = false;
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    schedule.mockClear();
+
+    // Past the 180s quiet ceiling: fail-closed exit must report, not silently stop.
+    vi.setSystemTime(base + TRAEX_STALE_RECOVERY_MAX_MS + 1_000);
+    scope.checkStaleProgramStatus();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    const markerCalls = log.mock.calls.filter(c => String(c[0]).includes('traex-stale-recovery-give-up'));
+    expect(markerCalls.length).toBe(1);
+    expect(schedule).not.toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it('never emits the give-up marker for an authoritative open successor', () => {
+    vi.useFakeTimers();
+    const base = Date.parse('2026-11-28T00:00:00.000Z');
+    vi.setSystemTime(base);
+
+    const h = buildWorkerHarness({ reselectPerTurn: false });
+    const { scope, detector } = h;
+    const log = scope.log as ReturnType<typeof vi.fn>;
+    const schedule = scope.scheduleStaleProgramStatusCheck as ReturnType<typeof vi.fn>;
+    Object.assign(scope, {
+      backgroundTaskTracker: { pending: () => 0 },
+      staleProgramStatusVerdict,
+      viewportShowsIdlePrompt: () => true,
+    });
+    scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
+    scope.codexBridgeIngest = () => true;
+
+    scope.isPromptReady = false;
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    // Authoritative open successor in the rollout tracker.
+    scope.traexNativeContinuation.observeTranscriptLifecycle(
+      [{ kind: 'started', turnId: 'native-A', rootTurnId: 'native-A' }],
+      {},
+      true,
+    );
+    schedule.mockClear();
+
+    // Even beyond the quiet ceiling, an open continuation is a real successor:
+    // keep rearming and never false-report give-up.
+    vi.setSystemTime(base + TRAEX_STALE_RECOVERY_MAX_MS + 1_000);
+    scope.checkStaleProgramStatus();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(schedule).toHaveBeenCalled();
+    expect(log.mock.calls.some(c => String(c[0]).includes('traex-stale-recovery-give-up'))).toBe(false);
+    vi.useRealTimers();
+  });
 });
