@@ -158,6 +158,10 @@ export function redactSchedulesForPublic(schedules: unknown[]): unknown[] {
       ownerOpenId: _ownerOpenId,
       ownerUnionId: _ownerUnionId,
       runAsClaim: _runAsClaim,
+      personalRunAuthorizationTaskKey: _personalRunAuthorizationTaskKey,
+      personalRunAuthorizationRevision: _personalRunAuthorizationRevision,
+      personalRunAuthorization: _personalRunAuthorization,
+      personalRunAuthorizationMode: _personalRunAuthorizationMode,
       ...rest
     } = projected as Record<string, unknown>;
     // An until-done completion note is free text the model wrote about the
