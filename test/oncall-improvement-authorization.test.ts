@@ -229,3 +229,109 @@ it('bounds readiness history probes even when expansion lists many candidates', 
   const probes = fetch.mock.calls.map(([url]) => new URL(String(url)).searchParams.get('container_id')).filter(Boolean);
   expect(probes).toEqual(candidates.slice(0, 24));
 });
+
+it('checks explicit platform scopes before reporting an empty group list', async () => {
+  const fetch = vi.fn();
+  const result = await checkOncallImprovementCredential(bot, owner, [], cfg, signal, 10, {
+    local: async () => null, fetch,
+    resolve: async () => ({ ok: true, appId, credential: 'fixture', issuer: 'platform', grantedScopes: ['offline_access'] }),
+  });
+  expect(result.readiness.state).toBe('user_authorization_required');
+  expect(result.readiness.missingScopes).toContain('im:message:readonly');
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+function scheduledFixture() {
+  const dir = mkdtempSync(join(tmpdir(), 'oncall-draft-schedule-'));
+  const due = Date.parse('2026-07-14T09:00:00Z');
+  const state = { now: due - 60_000, groups: [] as string[], hold: undefined as Promise<void> | undefined };
+  const current = { ...bot, defaultOncall: { enabled: true, workingDir: dir, since: state.now },
+    oncallSelfImprovement: cfg, ownerGroupFollow: { enabled: true } };
+  const fetch = vi.fn(async () => Response.json({ code: 0, data: { items: [], has_more: false } }));
+  const local = vi.fn(async () => {
+    await state.hold;
+    return { accessToken: 'fixture', scopes: [...readyScopes, 'im:chat:read'] };
+  });
+  const collect = vi.fn(async () => ({
+    coverage: { chatsRead: 1, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false }, evidence: [],
+  }));
+  const runtime = createOncallImprovementRuntime(appId, dir, {
+    bot: () => current, owner: () => owner, groups: () => state.groups, sessions: () => [], now: () => state.now,
+    credential: (b, o, groups, settings, signal, at, _, mode) => checkOncallImprovementCredential(b, o, groups, settings, signal, at, {
+      local, resolve: async () => ({ ok: true, appId, credential: 'fixture' }), fetch,
+    }, mode),
+    diagnostics: async () => ({
+      appPermissions: { status: 'granted', scopes: [] },
+      redirect: { status: 'configured', url: null, settingsUrl: null }, publication: { status: 'published' },
+    }),
+    collect, analyzer: () => ({ analyze: async () => '[]' }), notify: async () => 'om_fixture',
+  });
+  runtime.configChanged();
+  return { runtime, due, state, current, fetch, local, collect, dispose() {
+    runtime.stop();
+    rmSync(dir, { recursive: true, force: true });
+  } };
+}
+
+it('requests both grants without listing groups or reading history, only while follow is enabled', async () => {
+  const f = scheduledFixture();
+  try {
+    f.state.groups = ['oc_fixture'];
+    const expanded = { ...cfg, expansion: { kind: 'all' as const } };
+    for (const result of [await f.runtime.authorizeDraft(expanded), await f.runtime.requestAuthorization()]) {
+      if (!('authUrl' in result) || !result.authUrl) throw new Error('Expected consent');
+      const scopes = new URL(result.authUrl).searchParams.get('scope')!.split(' ');
+      expect(scopes).toEqual(expect.arrayContaining([...readyScopes, 'im:chat:read', 'im:chat.members:write_only']));
+      expect(scopes.filter(scope => scope === 'im:chat:read')).toHaveLength(1);
+    }
+    expect(f.fetch).not.toHaveBeenCalled();
+    expect(await f.runtime.check()).toMatchObject({ state: 'ready', missingFollowScopes: ['im:chat.members:write_only'] });
+    f.current.ownerGroupFollow.enabled = false;
+    const result = await f.runtime.authorizeDraft(expanded);
+    if (!('authUrl' in result) || !result.authUrl) throw new Error('Expected consent');
+    expect(new URL(result.authUrl).searchParams.get('scope')!.split(' ')).not.toContain('im:chat.members:write_only');
+  } finally { f.dispose(); }
+});
+
+it('keeps the daily slot open with no groups and runs once after binding', async () => {
+  const f = scheduledFixture();
+  try {
+    await f.runtime.tick();
+    f.state.now = f.due;
+    await f.runtime.tick();
+    await vi.waitFor(() => expect(f.runtime.status(owner).readiness?.checkedAt).toBe(f.due));
+    expect(f.runtime.status(owner).run).toBeNull();
+    await f.runtime.tick();
+    expect(f.local).toHaveBeenCalledTimes(2);
+    f.state.groups = ['oc_fixture'];
+    f.state.now += 5000;
+    await Promise.all(Array.from({ length: 10 }, () => f.runtime.tick()));
+    await vi.waitFor(() => expect(f.runtime.status(owner).run?.state).toBe('done'));
+    await f.runtime.tick();
+    expect(f.collect).toHaveBeenCalledOnce();
+  } finally { f.dispose(); }
+});
+
+it.each(['unbind', 'replace and restore'])('discards an obsolete admission probe on %s', async change => {
+  const f = scheduledFixture();
+  try {
+    let release!: () => void;
+    f.state.hold = new Promise<void>(resolve => { release = resolve; });
+    f.state.groups = ['oc_fixture'];
+    f.state.now = f.due;
+    await f.runtime.tick();
+    await vi.waitFor(() => expect(f.local).toHaveBeenCalled());
+    f.state.hold = undefined;
+    f.state.groups = [];
+    if (change !== 'unbind') {
+      await f.runtime.check();
+      f.state.groups = ['oc_fixture'];
+      await f.runtime.check();
+    }
+    release();
+    await vi.waitFor(() => expect(f.fetch).toHaveBeenCalledTimes(change === 'unbind' ? 1 : 2));
+    await vi.waitFor(async () => expect((await f.runtime.run('observer', 'ou_else')).status).toBe('paused'));
+    expect(f.runtime.status(owner).run).toBeNull();
+    expect(f.collect).not.toHaveBeenCalled();
+  } finally { f.dispose(); }
+});

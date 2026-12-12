@@ -87,7 +87,7 @@ it('checks and authorizes the unsaved draft, then rechecks once on focus', async
     const path = String(input);
     if (path.endsWith('/repair-permissions')) {
       missingAppScope = false;
-      return Response.json({ ok: true, state: 'published', readiness: { state: 'user_authorization_required', source: 'local' } });
+      return Response.json({ ok: true, state: 'published', canAuthorize: true, readiness: { state: 'user_authorization_required', source: 'local' } });
     }
     if (path.endsWith('/authorize')) return Response.json({
       readiness: { state: 'user_authorization_required', source: 'local' }, authUrl,
@@ -110,9 +110,6 @@ it('checks and authorizes the unsaved draft, then rechecks once on focus', async
     expect(renderer!.root.findAllByType('code').some(node => node.children.includes(redirectUrl))).toBe(true);
     expect(renderer!.root.findAllByType('button').some(node => node.children.includes(t('botDefaults.oncallV2Consent')))).toBe(false);
     await act(async () => { button('oncallV2Repair').props.onClick(); });
-    expect(button('oncallV2Consent').props.disabled).toBe(false);
-    expect(renderer!.root.findAllByProps({ role: 'status' }).filter(node => node.children.includes(t('botDefaults.oncallV2RepairSuccess.published')))).toHaveLength(1);
-    await act(async () => { button('oncallV2Consent').props.onClick(); });
     expect(open).toHaveBeenCalledWith(authUrl, '_blank', 'noopener,noreferrer');
     expect(renderer!.root.findByProps({ href: authUrl })).toBeDefined();
     await act(async () => { browser.dispatchEvent(new Event('focus')); });
@@ -225,7 +222,7 @@ it('guides a bot with no Oncall groups to check an unsaved all-groups draft', as
   const checklist = root.findByProps({ role: 'list', 'aria-label': t('botDefaults.oncallImproveChecklist') });
   const items = checklist.findAll(node => node.props.role === 'listitem' || (node.props.role === undefined && node.type === 'li'));
   expect(items.map(renderedText)).toEqual([
-    ['App', 'Passed'], ['Owner', 'Passed'], ['History', 'Pending'],
+    ['App', 'Passed'], ['Owner', 'Passed'], ['History', 'Waiting'],
   ].map(([step, status]) => t(`botDefaults.oncallImproveChecklist${step}`) + t(`botDefaults.oncallImproveChecklist${status}`)));
   expect(check().props.disabled).toBe(false);
   expect(improvementButton(root, 'oncallImproveReauthorize').props.disabled).toBe(false);
@@ -234,10 +231,7 @@ it('guides a bot with no Oncall groups to check an unsaved all-groups draft', as
   expect(submittedRequests()).toHaveLength(1);
   expect(JSON.parse(String(submittedRequests()[0]?.[1]?.body)).config).not.toHaveProperty('expansion');
   await act(async () => { improvementButton(root, 'oncallImproveUseAllGroups').props.onClick(); });
-  expect(submittedRequests()).toHaveLength(1);
   expect(patchBot).not.toHaveBeenCalled();
-
-  await act(async () => { check().props.onClick(); });
   expect(submittedRequests()).toHaveLength(2);
   const [url, init] = submittedRequests()[1]!;
   expect(url).toMatch(/\/check$/);
@@ -271,7 +265,7 @@ it.each([
   })); });
   const root = mounted!.root;
   expect(improvementHeadings(root)).toContain(t(`botDefaults.${headingKey}`));
-  expect(onSummary).toHaveBeenLastCalledWith({ tone: 'warn', value: t('botDefaults.oncallImproveSummaryPending') });
+  expect(onSummary).toHaveBeenLastCalledWith({ tone: 'warn', value: t(state.startsWith('no_') ? 'botDefaults.oncallImproveSummaryWaiting' : 'botDefaults.oncallImproveSummaryPending') });
   expect(onSummary.mock.calls.map(([summary]) => summary?.value).join(' ')).not.toContain(config.time);
 
   currentState = 'ready';
@@ -884,4 +878,46 @@ it.each([true, false, undefined])('keeps the latest run result accurate on older
   await act(async () => { older.props.onClick(); });
   expect(request).toHaveBeenCalledWith('GET', expect.stringContaining('?before=page-2'), undefined, expect.anything());
   expect(doneCards()).toHaveLength(runHasProposal === false ? 1 : 0);
+});
+
+it('offers follow consent without blocking an authorized review or expanding its scope', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const config: OncallSelfImprovementConfig = {
+    enabled: true, time: '18:00', timezone: 'UTC', analyzer: { kind: 'isolated-cli' }, teamRole: true, skillPaths: [],
+  };
+  const readiness = { state: 'ready', source: 'local', missingFollowScopes: ['im:chat.members:write_only'] };
+  const fetcher = vi.fn(async (_url: string, _init?: RequestInit) => Response.json({
+    config, readiness, diagnostics: healthyDiagnostics, candidates: [], proposals: [],
+  }));
+  vi.stubGlobal('fetch', fetcher);
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+    bot: { ...bot, oncallSelfImprovement: config, ownerGroupFollow: { enabled: true } }, active: true, patchBot: vi.fn(),
+  })); });
+  const root = mounted!.root;
+  expect(improvementButton(root, 'oncallV2RunOnce').props.disabled).toBe(false);
+  await act(async () => { improvementButton(root, 'oncallImproveCompleteAccess').props.onClick(); });
+  const posts = fetcher.mock.calls.filter(([, init]) => init?.method === 'POST');
+  expect(posts.map(([url]) => url.split('/').at(-1))).toEqual(['authorize']);
+  expect(JSON.parse(String(posts[0]![1]!.body)).config).not.toHaveProperty('expansion');
+});
+
+it('can start consent during a slow background check and ignores its stale result', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  let release!: (response: Response) => void;
+  const slow = new Promise<Response>(resolve => { release = resolve; });
+  const authUrl = 'https://accounts.example.test/authorize';
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url.endsWith('/check')) return slow;
+    if (url.endsWith('/authorize')) return Response.json({ readiness: { state: 'user_authorization_required' }, authUrl });
+    return Response.json({ config: null, candidates: [], proposals: [] });
+  }));
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+    bot, active: true, patchBot: vi.fn(), onSummary: vi.fn(),
+  })); });
+  const root = mounted!.root;
+  const consent = improvementButton(root, 'oncallV2Consent');
+  expect(consent.props.disabled).toBe(false);
+  await act(async () => { consent.props.onClick(); });
+  await act(async () => { release(Response.json({ readiness: { state: 'ready' } })); });
+  expect(root.findByProps({ href: authUrl })).toBeDefined();
 });

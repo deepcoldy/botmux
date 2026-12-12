@@ -31,7 +31,7 @@ import { ProtectedResultStore } from '../protected-result-store.js';
 import { ANALYZER_TIMEOUT_MS, analyzeImprovement, analyzerFor, prepareImprovementTargets, selectImprovementChats, currentBotCliConfigReason, currentBotCliUnavailableReason, type AnalyzerProvider, type DroppedEdit } from './analyzer.js';
 import { applyImprovement, improvementSkillCandidates, readImprovementTargets, recoverImprovement, rollbackImprovement } from './apply.js';
 import { collectImprovementEvidence, improvementChatCandidates, type ImprovementExpansion, type ReadLark } from './collector.js';
-import { improvementWindow, normalizeOncallSelfImprovementConfig, requiredScopes, type OncallSelfImprovementConfig } from './policy.js';
+import { authorizationScopes, improvementWindow, normalizeOncallSelfImprovementConfig, requiredScopes, type OncallSelfImprovementConfig } from './policy.js';
 import {
   IMPROVEMENT_RESULT_NOTICE_UUID_WINDOW_MS,
   ImprovementStore,
@@ -48,13 +48,15 @@ import { ensurePlaybookSkill, inspectPlaybookSkill } from './playbook-skill.js';
 import { repairOncallPermissions } from './permission-repair.js';
 import { oncallAuthorizationDiagnostics } from './authorization-diagnostics.js';
 
-type ReadinessState = 'ready' | 'disabled' | 'paused' | 'owner_unresolved' | 'user_authorization_required'
+type ReadinessState = 'authorized' | 'ready' | 'disabled' | 'paused' | 'owner_unresolved' | 'user_authorization_required'
   | 'app_permissions_required' | 'no_oncall_groups' | 'no_expansion_groups' | 'group_history_unavailable'
   | 'temporarily_unavailable' | 'expansion_include_required';
 export interface ImprovementReadiness {
   state: ReadinessState;
   source?: 'local' | 'platform';
   missingScopes?: string[];
+  /** Additional consent for auto-follow. Never blocks review admission. */
+  missingFollowScopes?: string[];
   larkCode?: number;
   checkedAt: number;
 }
@@ -77,7 +79,7 @@ function expansionFor(settings: OncallSelfImprovementConfig, bot: BotConfig): Im
 
 export async function checkOncallImprovementCredential(bot: BotConfig, owner: string, groups: string[], settings: OncallSelfImprovementConfig,
   signal: AbortSignal, now: number, deps = { local: resolveUserTokenWithScopes,
-    resolve: resolveBoundLarkUserCredential, fetch: globalThis.fetch }): Promise<CredentialCheck> {
+    resolve: resolveBoundLarkUserCredential, fetch: globalThis.fetch }, mode: 'probe' | 'grant' = 'probe'): Promise<CredentialCheck> {
   const scopes = requiredScopes(settings);
   const brand = normalizeBrand(bot.brand);
   const policy = boundLarkPlatformPolicy(bot);
@@ -96,6 +98,15 @@ export async function checkOncallImprovementCredential(bot: BotConfig, owner: st
     }, authorizeUrl: platform ? credential.authorizeUrl : undefined };
   }
   const source = credential.issuer === 'platform' ? 'platform' : 'local';
+  const granted = credential.issuer === 'platform' ? credential.grantedScopes : local?.scopes;
+  const missingFollowScopes = granted && authorizationScopes(settings, bot.ownerGroupFollow)
+    .filter(scope => !scopes.includes(scope) && !granted.some(value => larkScopeSatisfies(scope, value)));
+  if (source === 'platform' && granted) {
+    const missingScopes = scopes.filter(scope => !granted.some(value => larkScopeSatisfies(scope, value)));
+    if (missingScopes.length) return checked('user_authorization_required', { missingScopes });
+  }
+  // Issuing OAuth must not depend on IM availability, membership, or chat enumeration.
+  if (mode === 'grant') return checked('authorized');
   const request = async (resource: Parameters<ReadLark>[0], params: URLSearchParams) => {
     const path = resource === 'message' ? `messages/${encodeURIComponent(params.get('message_id') ?? '')}` : `${resource}?${params}`;
     const response = await deps.fetch(`${larkHosts(brand, bot.openApiBaseUrl).openApi}/open-apis/im/v1/${path}`, {
@@ -112,7 +123,7 @@ export async function checkOncallImprovementCredential(bot: BotConfig, owner: st
   };
   const read: ReadLark = async (resource, params) => (await request(resource, params)).body;
   function checked(state: ReadinessState, details?: Pick<ImprovementReadiness, 'missingScopes' | 'larkCode'>): CredentialCheck {
-    return { readiness: { state, source, checkedAt: now, ...details },
+    return { readiness: { state, source, checkedAt: now, ...(missingFollowScopes?.length ? { missingFollowScopes } : {}), ...details },
       ...(state === 'ready' ? { read } : {}) };
   }
   const rules = expansionFor(settings, bot);
@@ -189,7 +200,9 @@ type RuntimeDeps = {
 function canAuthorizeDraft(readiness: ImprovementReadiness, diagnostics: Awaited<ReturnType<typeof oncallAuthorizationDiagnostics>>): boolean {
   if (!readiness.source || diagnostics.appPermissions.status === 'missing' || diagnostics.appPermissions.status === 'pending_publication'
     || diagnostics.redirect.status === 'missing' || diagnostics.publication.status === 'unpublished') return false;
+  if (readiness.missingFollowScopes?.length) return true;
   switch (readiness.state) {
+    case 'authorized':
     case 'user_authorization_required':
     case 'app_permissions_required':
     case 'no_oncall_groups':
@@ -200,6 +213,10 @@ function canAuthorizeDraft(readiness: ImprovementReadiness, diagnostics: Awaited
     default:
       return false;
   }
+}
+
+function waitingForGroups(readiness: ImprovementReadiness | undefined): boolean {
+  return readiness?.state === 'no_oncall_groups' || readiness?.state === 'no_expansion_groups';
 }
 
 function stableFailure(error: unknown): string {
@@ -230,7 +247,9 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
   const protection = new ProtectedResultStore(dataDir);
   let readiness: ImprovementReadiness | undefined;
   let readinessEpoch: number | undefined;
-  let checking: { epoch: number; result: Promise<CredentialCheck> } | undefined;
+  let probeGeneration = 0;
+  let checkedGroups: string[] | undefined;
+  let checking: { epoch: number; groups: string[]; result: Promise<CredentialCheck> } | undefined;
   let running = false;
   let closed = false;
   let controller: AbortController | undefined;
@@ -445,11 +464,11 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       bot.larkAppId, bot.larkAppSecret, bot.openApiBaseUrl,
       boundLarkPlatformPolicy(bot), bot.ownerGroupFollow]));
   };
-  async function inspectDraft(bot: BotConfig, owner: string, settings: OncallSelfImprovementConfig) {
+  async function inspectDraft(bot: BotConfig, owner: string, settings: OncallSelfImprovementConfig, mode: 'grant' | 'probe' = 'probe') {
     const signal = AbortSignal.timeout(28_000);
     const checkedAt = deps.now();
     const policy = boundLarkPlatformPolicy(bot);
-    const auth = await deps.credential(bot, owner, deps.groups(), settings, signal, checkedAt)
+    const auth = await deps.credential(bot, owner, mode === 'grant' ? [] : deps.groups(), settings, signal, checkedAt, undefined, mode)
       .catch((): CredentialCheck => ({ readiness: { state: 'temporarily_unavailable', checkedAt,
         source: policy === 'platform-only' ? 'platform' : 'local' } }));
     const diagnostics = await (deps.diagnostics ?? oncallAuthorizationDiagnostics)(bot, settings, auth.readiness.source,
@@ -470,20 +489,23 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       .filter(path => deps.bot().oncallSelfImprovement?.skillPaths.includes(path))),
   };
 
-  async function permission(ctx: ReturnType<typeof reconcile>, signal: AbortSignal): Promise<CredentialCheck> {
+  async function permission(ctx: ReturnType<typeof reconcile>, signal: AbortSignal, groups = deps.groups()): Promise<CredentialCheck> {
     const checkedAt = deps.now();
     if (!ctx.available || !ctx.config?.enabled || !ctx.owner) return { readiness: {
       state: !ctx.config?.enabled ? 'disabled' : !ctx.available ? 'paused' : 'owner_unresolved', checkedAt,
     } };
     const epoch = ctx.state.configEpoch;
-    if (checking?.epoch === epoch) return checking.result;
-    const result = deps.credential(ctx.bot, ctx.owner, deps.groups(), ctx.config, signal, checkedAt)
+    if (checking?.epoch === epoch && isDeepStrictEqual(checking.groups, groups)) return checking.result;
+    probeGeneration++;
+    const result = deps.credential(ctx.bot, ctx.owner, groups, ctx.config, signal, checkedAt)
       .catch((): CredentialCheck => ({ readiness: { state: 'temporarily_unavailable', checkedAt } }));
-    const entry = { epoch, result };
+    const entry = { epoch, groups, result };
     checking = entry;
     try {
       const check = await result;
       if (signal.aborted || !valid(epoch, ctx.owner)) return { readiness: { state: 'paused', checkedAt } };
+      if (checking !== entry) return check;
+      checkedGroups = groups;
       readiness = check.readiness;
       const previous = store.read();
       const ready = readiness.state === 'ready';
@@ -563,13 +585,21 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
         const batches = settings.skillPaths.length + Number(settings.teamRole) + Number(!!expansion);
         const budget = 150_000 + ANALYZER_TIMEOUT_MS * batches;
         const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(budget)]);
-        const check = await permission(initial, signal);
+        const groups = deps.groups();
+        const checkingPermission = permission(initial, signal, groups);
+        const generation = probeGeneration;
+        const check = await checkingPermission;
         const current = reconcile();
         const epoch = current.state.configEpoch;
-        if (!valid(epoch, owner) || initial.fingerprint !== current.fingerprint) {
+        if (generation !== probeGeneration || !valid(epoch, owner) || initial.fingerprint !== current.fingerprint) {
           respond({ status: 'stale' }); return;
         }
         const currentResume = resume && oldRun.epoch === epoch;
+        // No evidence source yet. Leave today's automatic slot unclaimed so a later
+        // binding can run in this window. Previously claimed runs must still settle.
+        if (!key && !currentResume && (waitingForGroups(check.readiness) || !isDeepStrictEqual(groups, deps.groups()))) {
+          respond({ status: 'waiting_for_groups' }); return;
+        }
         const claimed = currentResume ? { status: 'claimed', id: oldRun.id }
           : store.claim(key ?? window.date, window.date, epoch, deps.now(), key !== undefined, owner);
         respond(key && currentResume ? { status: 'busy', id: claimed.id } : claimed);
@@ -785,6 +815,35 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     };
   }
 
+  async function authorizeDraft(settings: OncallSelfImprovementConfig) {
+    const bot = deps.bot(), owner = deps.owner();
+    if (!eligible(bot) || !owner) throw new Error('owner_required');
+    const fingerprint = draftAuthority();
+    const current = () => !closed && draftAuthority() === fingerprint;
+    const { auth, diagnostics, canAuthorize } = await inspectDraft(bot, owner, settings, 'grant');
+    if (!current()) throw new Error('configuration_changed');
+    if (!canAuthorize) return { readiness: auth.readiness, diagnostics, canAuthorize };
+    const scopes = authorizationScopes(settings, bot.ownerGroupFollow);
+    if (auth.readiness.source === 'local') {
+      const brand = normalizeBrand(bot.brand);
+      return { readiness: auth.readiness, diagnostics, canAuthorize,
+        authUrl: generateAuthUrl(appId, bot.larkAppSecret, brand, scopes, owner, bot.openApiBaseUrl).authUrl };
+    }
+    const result = await askPlatformToAuthorize({ botConfig: bot, openId: owner, scopes, tools: ['lark-cli'], isCurrent: current });
+    if (!current()) throw new Error('configuration_changed');
+    const page = auth.authorizeUrl ?? platformAuthorizeUrl();
+    if (result.kind === 'ready') {
+      const rechecked = await deps.credential(bot, owner, deps.groups(), settings, AbortSignal.timeout(28_000), deps.now());
+      if (!current()) throw new Error('configuration_changed');
+      const canReauthorize = canAuthorizeDraft(rechecked.readiness, diagnostics);
+      return { readiness: rechecked.readiness, diagnostics,
+        canAuthorize: canReauthorize, delivery: result.kind,
+        ...(canReauthorize && page ? { authUrl: platformIncrementalAuthorizeUrl(page, scopes) } : {}) };
+    }
+    return { readiness: auth.readiness, diagnostics, canAuthorize, delivery: result.kind,
+      ...(result.kind === 'legacy' && page ? { authUrl: platformIncrementalAuthorizeUrl(page, scopes) } : {}) };
+  }
+
   return {
     status,
     async repairPermissions(settings: OncallSelfImprovementConfig) {
@@ -794,7 +853,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       const current = () => !closed && draftAuthority() === fingerprint;
       const result = await repairOncallPermissions({ bot: ctx.bot, settings, current });
       if (!current()) throw new Error('configuration_changed');
-      const checked = await inspectDraft(ctx.bot, ctx.owner, settings);
+      const checked = await inspectDraft(ctx.bot, ctx.owner, settings, 'grant');
       if (!current()) throw new Error('configuration_changed');
       return { ...result, readiness: checked.auth.readiness, diagnostics: checked.diagnostics,
         canAuthorize: result.ok && checked.canAuthorize };
@@ -849,34 +908,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       if (closed || draftAuthority() !== fingerprint) throw new Error('configuration_changed');
       return { readiness: auth.readiness, diagnostics, canAuthorize };
     },
-    async authorizeDraft(settings: OncallSelfImprovementConfig) {
-      const bot = deps.bot(), owner = deps.owner();
-      if (!eligible(bot) || !owner) throw new Error('owner_required');
-      const fingerprint = draftAuthority();
-      const current = () => !closed && draftAuthority() === fingerprint;
-      const { auth, diagnostics, canAuthorize } = await inspectDraft(bot, owner, settings);
-      if (!current()) throw new Error('configuration_changed');
-      if (!canAuthorize) return { readiness: auth.readiness, diagnostics, canAuthorize };
-      const scopes = requiredScopes(settings);
-      if (auth.readiness.source === 'local') {
-        const brand = normalizeBrand(bot.brand);
-        return { readiness: auth.readiness, diagnostics, canAuthorize,
-          authUrl: generateAuthUrl(appId, bot.larkAppSecret, brand, scopes, owner, bot.openApiBaseUrl).authUrl };
-      }
-      const result = await askPlatformToAuthorize({ botConfig: bot, openId: owner, scopes, tools: ['lark-cli'], isCurrent: current });
-      if (!current()) throw new Error('configuration_changed');
-      const page = auth.authorizeUrl ?? platformAuthorizeUrl();
-      if (result.kind === 'ready') {
-        const rechecked = await deps.credential(bot, owner, deps.groups(), settings, AbortSignal.timeout(28_000), deps.now());
-        if (!current()) throw new Error('configuration_changed');
-        const canReauthorize = canAuthorizeDraft(rechecked.readiness, diagnostics);
-        return { readiness: rechecked.readiness, diagnostics,
-          canAuthorize: canReauthorize, delivery: result.kind,
-          ...(canReauthorize && page ? { authUrl: platformIncrementalAuthorizeUrl(page, scopes) } : {}) };
-      }
-      return { readiness: auth.readiness, diagnostics, canAuthorize, delivery: result.kind,
-        ...(result.kind === 'legacy' && page ? { authUrl: platformIncrementalAuthorizeUrl(page, scopes) } : {}) };
-    },
+    authorizeDraft,
     async completeAuthorization(callbackUrl: string, settings?: OncallSelfImprovementConfig) {
       const bot = deps.bot(), owner = deps.owner();
       if (!eligible(bot) || !owner) throw new Error('owner_required');
@@ -902,28 +934,10 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     },
     async requestAuthorization() {
       const ctx = reconcile();
-      const auth = await permission(ctx, AbortSignal.timeout(28_000));
-      if (!ctx.config || !ctx.owner || !valid(ctx.state.configEpoch, ctx.owner) || auth.readiness.state !== 'user_authorization_required') {
-        return { readiness: auth.readiness };
+      if (!ctx.config?.enabled || !ctx.owner || !ctx.available) {
+        return { readiness: (await permission(ctx, AbortSignal.timeout(28_000))).readiness };
       }
-      const scopes = requiredScopes(ctx.config);
-      if (auth.readiness.source === 'local') {
-        const brand = normalizeBrand(ctx.bot.brand);
-        return { readiness: auth.readiness, authUrl: generateAuthUrl(appId, ctx.bot.larkAppSecret, brand, scopes, ctx.owner, ctx.bot.openApiBaseUrl).authUrl };
-      }
-      const result = await askPlatformToAuthorize({ botConfig: ctx.bot, openId: ctx.owner, scopes, tools: ['lark-cli'],
-        isCurrent: () => valid(ctx.state.configEpoch, ctx.owner!) });
-      const page = auth.authorizeUrl ?? platformAuthorizeUrl();
-      if (result.kind === 'ready' && valid(ctx.state.configEpoch, ctx.owner)) {
-        const rechecked = await permission(reconcile(), AbortSignal.timeout(28_000));
-        if (rechecked.readiness.state === 'user_authorization_required') {
-          readiness = { ...rechecked.readiness, state: 'app_permissions_required' };
-          return { readiness, delivery: result.kind };
-        }
-        return { readiness: rechecked.readiness, delivery: result.kind };
-      }
-      return { readiness: auth.readiness, delivery: result.kind,
-        ...(result.kind === 'legacy' && page ? { authUrl: platformIncrementalAuthorizeUrl(page, scopes) } : {}) };
+      return authorizeDraft(ctx.config);
     },
     rollback(id: string, owner: string, version: string) {
       return deps.owner() === owner && rollbackImprovement(applyOptions, id, owner, version);
@@ -942,8 +956,11 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
         const due = improvementWindow(ctx.config, deps.now());
         const canRun = ctx.state.run?.state === 'running' || (due.dueAt !== undefined && due.dueAt <= deps.now()
           && due.dueAt > (ctx.state.scheduleSince ?? 0) && ctx.state.daily[due.date] === undefined);
-        if (canRun) void launch();
-        else if (!running && !checking && (!readiness || deps.now() - readiness.checkedAt >= 120_000)) {
+        const refreshDue = !readiness || deps.now() - readiness.checkedAt >= 120_000
+          || waitingForGroups(readiness) && ((canRun && due.dueAt !== undefined && readiness.checkedAt < due.dueAt)
+            || !isDeepStrictEqual(checkedGroups, deps.groups()));
+        if (canRun && (ctx.state.run?.state === 'running' || !waitingForGroups(readiness) || refreshDue)) void launch();
+        else if (!running && !checking && refreshDue) {
           await permission(ctx, AbortSignal.timeout(28_000));
         }
       }
