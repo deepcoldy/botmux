@@ -97,15 +97,47 @@ describe('帖子即工单：自动登记', () => {
 });
 
 describe('进入路由后的形态', () => {
-  it('新帖：自动登记为工单，但正文不被包装', () => {
+  it('新帖：先登记工单，但本条走 Router 裁决而不是直接 Worker 直通', () => {
     const { bridge, cleanup } = setup();
     try {
       const outcome = routeTopicInbound.call(bridge, post('帮我看看支付超时'), { topicAgent: config, allowedUsers: ['alice'] } as any);
       expect(outcome).not.toBeNull();
       expect(outcome!.message.text).toBe('帮我看看支付超时');
       expect(outcome!.message.conversationId).toBe('topic-1');
-      expect(outcome!.contextBlock).toContain('T-1');
+      // 修正 P2-3：判定基于登记前状态，新帖不能被刚建的工单 F3 截成 Worker。
+      expect(outcome!.contextBlock).toContain('<botmux_topic_router>');
+      expect(outcome!.contextBlock).not.toContain('<botmux_topic_worker>');
       expect(outcome!.contextBlock).not.toContain('程序直通');
+      // 工单仍已登记，供后续回复的 F2/F3 归属。
+      expect(bridge.state.topicTickets?.['topic-1']?.[0]?.ticketId).toBe('T-1');
+    } finally { cleanup(); }
+  });
+
+  it('新帖带 #T-N 改派时不产生来源幽灵工单', () => {
+    const { bridge, cleanup } = setup();
+    try {
+      // 先有一个活跃 T-1（post-1）。
+      routeTopicInbound.call(bridge, post('支付超时', 'post-1'), { topicAgent: config, allowedUsers: ['alice'] } as any);
+      // 新帖 post-2 里显式 #T-1 改派。
+      const outcome = routeTopicInbound.call(bridge, reply('#T-1 接着查', 'post-2', 'r-2'), { topicAgent: config, allowedUsers: ['alice'] } as any);
+      expect(outcome!.contextBlock).toContain('<botmux_topic_worker>');
+      expect(outcome!.message.topicPostId).toBe('post-1');
+      // post-2 没有被登记成工单。
+      const posts = (bridge.state.topicTickets?.['topic-1'] ?? []).map(t => t.postId);
+      expect(posts).toEqual(['post-1']);
+    } finally { cleanup(); }
+  });
+
+  it('非入口频道不写任何工单状态', () => {
+    const { bridge, cleanup } = setup();
+    try {
+      const entry = normalizeWecomTopicAgentConfig({ enabled: true, entryTopicIds: ['entry'] });
+      const entryConfig = entry.ok ? entry.value! : config;
+      const msg = post('发到别的频道');
+      msg.conversationId = 'other-topic';
+      const outcome = routeTopicInbound.call(bridge, msg, { topicAgent: entryConfig, allowedUsers: ['alice'] } as any);
+      expect(outcome).toBeNull();
+      expect(bridge.state.topicTickets).toBeUndefined();
     } finally { cleanup(); }
   });
 

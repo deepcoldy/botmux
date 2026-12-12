@@ -58,13 +58,27 @@ async function markTopicDone(bridge: WecomBridge, task: Task): Promise<void> {
   if (!task.topicTicketSettled) {
     const ticket = ticketOfMessage.call(bridge, task.message);
     if (ticket) {
-      updateTopicTicket.call(bridge, ticket.ticketId, {
-        status: task.stopRequested ? 'waiting' : 'done',
-        ...(task.result ? { summary: task.result } : {}),
-      }, ticket.topicId);
+      // 同一帖子可能有多个并存/排队/被折入的任务：只要还有别的任务未交付，
+      // 就不能把共享工单提前写成 done，否则 Router 活跃表/sticky 会在仍有工作时
+      // 把它排除。等最后一个任务结束时由它回写终态。
+      const siblingActive = Object.values(bridge.state.tasks).some(other =>
+        other !== task
+        && !other.delivered
+        && other.message.chatType === 'topic'
+        && other.message.conversationId === ticket.topicId
+        && other.message.topicPostId === ticket.postId);
+      if (!siblingActive) {
+        updateTopicTicket.call(bridge, ticket.ticketId, {
+          status: task.stopRequested ? 'waiting' : 'done',
+          ...(task.result ? { summary: task.result } : {}),
+        }, ticket.topicId);
+        task.topicTicketSettled = true;
+        bridge.save();
+      }
+    } else {
+      task.topicTicketSettled = true;
+      bridge.save();
     }
-    task.topicTicketSettled = true;
-    bridge.save();
   }
   // 只有回复才贴 DONE：帖子级的任务结束不改变帖子的表情。
   if (!topic.replyId || task.topicDoneEmoji || !bridge.options.transport.postEmoji) return;

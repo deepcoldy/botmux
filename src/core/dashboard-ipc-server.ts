@@ -43,6 +43,7 @@ import {
 import {
   awaitNativeGatewaySend,
   enqueueNativeGatewaySend,
+  isValidNativeGatewaySendOutcome,
   pendingNativeGatewaySends,
   settleNativeGatewaySend,
 } from './native-gateway-sends.js';
@@ -10747,10 +10748,7 @@ ipcRoute('POST', NATIVE_GATEWAY_ROUTE_PATTERNS.sends, async (req, res, params) =
   const outcome = body.outcome as NativeGatewaySendOutcome | undefined;
   const valid = typeof body.triggerId === 'string' && !!body.triggerId && body.triggerId.length <= 256
     && typeof body.id === 'string' && /^send_[0-9a-f-]{36}$/.test(body.id)
-    && !!outcome && typeof outcome === 'object'
-    && ((outcome.status === 'delivered' && (outcome.via === 'card' || outcome.via === 'message'))
-      || (outcome.status === 'rejected' && ['rate_limited', 'send_failed', 'not_allowed'].includes(outcome.reason))
-      || outcome.status === 'uncertain');
+    && isValidNativeGatewaySendOutcome(outcome);
   if (!valid) return jsonRes(res, 400, { ok: false, error: 'invalid_settlement' });
   // Settled for the turn the gateway names: a message is only ever held under
   // its own turn, so a wrong name finds nothing.

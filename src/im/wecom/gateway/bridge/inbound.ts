@@ -185,7 +185,10 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
     if (routed) {
       ctx.message = routed.message;
       ctx.text = routed.message.text.trim();
-      ctx.route = wecomRouteForMessage(routed.message, policy);
+      // 改写后也要走 carry-over：纯 wecomRouteForMessage 会丢掉旧 epoch 活动
+      // route，导致 topicAgent 启用时同一帖子开出第二个 CLI 会话。
+      ctx.route = this.routeForMessage(routed.message);
+      ctx.active = Object.values(this.state.tasks).find(task => task.route === ctx.route && !task.delivered);
       if (routed.contextBlock) ctx.topicContext = routed.contextBlock;
     }
     // Tried in this order; the order is part of the behaviour (a text /ask
@@ -222,9 +225,12 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
     // 或排在它后面执行（tick.ts joinRouteSession）。私聊、群、频道一致。
     //
     // 只排进这条消息「自己的」会话。会话模式切换后，routeForMessage 会把消息
-    // 暂时归到旧 route 上（旧 route 还有任务时不另起会话）；那个 route 可能是
-    // 另一个人的私有会话，不能把消息排进去 —— 照旧请发送者等它结束。
-    if (ctx.active && ctx.route !== wecomRouteForMessage(ctx.message, policy)) {
+    // 暂时归到旧 route 上（旧 route 还有任务时不另起会话）；私聊/群里那个 route
+    // 可能是另一个人的私有会话，不能把消息排进去 —— 照旧请发送者等它结束。
+    // 频道帖子是不含 userId 的多人共享容器，carry 到同帖活动任务是安全且期望的
+    // （跨用户回复/epoch 切换都应并入同一帖子会话），故 topic 不在此拒绝。
+    if (ctx.message.chatType !== 'topic'
+      && ctx.active && ctx.route !== wecomRouteForMessage(ctx.message, policy)) {
       await refuseTurn.call(this, ctx, 'busy', '当前任务仍在处理，请等待结果，或使用 /stop。');
       return;
     }

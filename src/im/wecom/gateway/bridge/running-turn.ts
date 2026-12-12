@@ -145,6 +145,8 @@ async function dispatchAsks(bridge: WecomBridge, task: Task, asks: AskDispatches
       // stream stopped rendering at its last frame in the client and the card
       // never showed, with no error from the platform (live, 2026-12-09).
       sendCard: (recipient, card) => bridge.sendCard(recipient, card),
+      // 频道没有可投递到频道 ID 的模板卡入口：把提问以文本发到任务帖子下。
+      sendText: text => bridge.sendToTask(task, text),
     });
     asks.dispatched = true;
   } catch (error) {
@@ -204,10 +206,14 @@ async function handOverToPeer(
       await bridge.peerCall(task, 'interrupt');
       return;
     }
-    await bridge.options.transport.send(
-      bridge.recipient(task),
-      fallback.message || '当前任务已由已授权的本机备用 Bot 接纳；结果仍由本 Bot 返回。',
-    );
+    // 通知是 best-effort：peer 已 accepted，通知发送失败不能把 accepted 降级成
+    // uncertain（否则会误导重放/状态）。频道任务回到帖子下，而非按频道 ID 直发。
+    try {
+      await bridge.sendToTask(
+        task,
+        fallback.message || '当前任务已由已授权的本机备用 Bot 接纳；结果仍由本 Bot 返回。',
+      );
+    } catch { /* 接受事实已落盘，通知可由后续提醒/结果覆盖 */ }
   } catch {
     task.fallbackIntent.status = 'uncertain';
     bridge.save();

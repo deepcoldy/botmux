@@ -25,6 +25,25 @@ export const NATIVE_GATEWAY_SEND_TEXT_MAX = 20000;
 /** A queue nobody touched for this long is dropped (its turn has long ended). */
 const QUEUE_IDLE_MS = 30 * 60_000;
 
+/**
+ * Validate the settlement outcome a native gateway reports back over IPC.
+ * `topic_post` delivered must carry the new post id; its rejection reasons also
+ * include `topic_unavailable`. Kept as a pure predicate so the route allowlist
+ * can be unit-tested without booting the IPC server.
+ */
+export function isValidNativeGatewaySendOutcome(outcome: unknown): outcome is NativeGatewaySendOutcome {
+  if (!outcome || typeof outcome !== 'object') return false;
+  const o = outcome as Record<string, unknown>;
+  if (o.status === 'delivered') {
+    if (o.via === 'card' || o.via === 'message') return true;
+    return o.via === 'topic_post' && typeof o.postId === 'string' && o.postId.length > 0;
+  }
+  if (o.status === 'rejected') {
+    return ['rate_limited', 'send_failed', 'not_allowed', 'topic_unavailable'].includes(o.reason as string);
+  }
+  return o.status === 'uncertain';
+}
+
 type Settled = NativeGatewaySendOutcome;
 type Waited = Settled | { status: 'timeout' };
 

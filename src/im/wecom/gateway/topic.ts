@@ -73,9 +73,10 @@ function forgetSeen(key: string): void {
   seen.delete(key);
 }
 
-/** 只给测试用：清空去重表。 */
+/** 只给测试用：清空去重表与串行链。 */
 export function resetWecomTopicSeen(): void {
   seen.clear();
+  postChains.clear();
 }
 
 /** 把 `${inline_mention:<placeholder>}` 换成可读的 @ 文本。 */
@@ -136,8 +137,10 @@ async function expandChatRecords(
         // HTTP 版把 status / merged_msg 放在顶层，长连接版包在 body 里，两种都认。
         const body = asRecord(data.body ?? data);
         rendered = formatChatRecordItems(body);
-        if (num(body.status) === 0) break;
-        // status=1：还有文件在处理，3 秒后重试，第三次用部分内容。
+        // 只有 status===1（文件仍在处理）才等待重试；status===0 已完成。
+        // 字段缺失（HTTP 版可能不带 status，NaN）按已拿到的内容处理，不能盲目
+        // 固定等两轮 3 秒——那会让单次展开稳定超过测试/调用超时。
+        if (num(body.status) !== 1) break;
         if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 3_000));
       } catch (error) {
         deps.log?.(`[topic] 拉取聊天记录失败 ${chatRecordId.slice(0, 12)}: ${(error as Error).message}`);
@@ -160,10 +163,51 @@ function num(value: unknown): number {
 }
 
 /**
+ * 同一帖子（topic/post）的事件按平台到达顺序串行处理：原帖正文与帖下回复的
+ * 正文要分别 HTTP 拉取，并发拉取会让后到的回复先被受理，颠倒同一会话的顺序。
+ * 不同帖子各走各的链，互不阻塞。链尾只保留「已捕获」的 promise，单个事件失败
+ * 不会卡住后续事件。
+ */
+const postChains = new Map<string, Promise<void>>();
+
+function topicContainerKey(raw: Record<string, unknown>): string {
+  const topicId = text(raw.topic_id);
+  if (!topicId) return '';
+  const event = asRecord(raw.event);
+  const eventtype = text(event.eventtype);
+  const sub = eventtype === 'topic_event' ? 'topic_event'
+    : eventtype === 'topic_reply_event' ? 'topic_reply_event'
+      : eventtype === 'topic_at_bot' ? 'topic_at_bot' : '';
+  const postId = sub ? text(asRecord(event[sub]).post_id) : '';
+  return postId ? `${topicId}/${postId}` : '';
+}
+
+/**
+ * 频道事件入口：按帖子串行化后交给 {@link processWecomTopicEvent}。
+ * 并发到达的同三元组 companion（topic_event + topic_at_bot）会排在首个事件之后，
+ * 等它落定再判重：成功则跳过，失败释放键后由 companion 重试，不会被同步去重吞掉。
+ */
+export function handleWecomTopicEvent(
+  raw: Record<string, unknown>,
+  deps: WecomTopicDeps,
+): Promise<void> {
+  const key = topicContainerKey(raw);
+  if (!key) return processWecomTopicEvent(raw, deps);
+  const previous = postChains.get(key) ?? Promise.resolve();
+  const job = previous.then(() => processWecomTopicEvent(raw, deps));
+  const tail = job.catch(() => undefined);
+  postChains.set(key, tail);
+  void tail.then(() => {
+    if (postChains.get(key) === tail) postChains.delete(key);
+  });
+  return job;
+}
+
+/**
  * 处理一个频道事件。字段缺失、非新建事件、拉取失败、机器人自己的内容
  * 都在这里被丢弃：频道事件不能阻塞后续消息，也不该抛给 transport。
  */
-export async function handleWecomTopicEvent(
+async function processWecomTopicEvent(
   raw: Record<string, unknown>,
   deps: WecomTopicDeps,
 ): Promise<void> {

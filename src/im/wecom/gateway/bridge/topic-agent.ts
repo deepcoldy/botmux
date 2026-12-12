@@ -134,23 +134,46 @@ export function routeTopicInbound(
   if (!config?.enabled || message.chatType !== 'topic') return null;
 
   const topicId = message.conversationId;
-  // 帖子即工单：先登记，后续的标签解析与归属判定才有对象。命令不建工单。
-  // 只改内存：此刻任务尚未建立，提前落盘会让 seen 先于 task 持久化。
-  if (!message.text.trim().startsWith('/')) {
-    ensureTopicTicketForPost.call(this, message, false);
-  }
+  const isCommand = message.text.trim().startsWith('/');
+  // 命令永不介入、不写工单状态。
+  if (isCommand) return null;
+
+  // workerTopicId 与 entryTopicIds 可能不同（入口频道裁决、工单频道执行）；
+  // 判定入口时把工单频道也算作允许，否则工单帖下的回复会被判 not_entry。
+  const entryTopicIds = config.entryTopicIds && config.entryTopicIds.length > 0
+    ? Array.from(new Set([...config.entryTopicIds, ...(config.workerTopicId ? [config.workerTopicId] : [])]))
+    : undefined;
+  const decisionConfig = entryTopicIds ? { ...config, entryTopicIds } : config;
+
+  // 关键顺序：先基于「登记前」的工单状态做 F1/F2/F3/F4 判定。若先为当前新帖
+  // 预登记，F3 会必然命中刚建的工单，导致新帖永远走 Worker 块、router_eval
+  // 与粘性失效，并给被 #T-N 改派/粘性改投的来源帖留下永不结算的幽灵工单。
   const tickets = topicTickets(this, topicId);
+
+  // 例外：消息在延续一个「已结束」的既有工单帖（且没有显式改派到别的工单），
+  // 先把它重开，F2/F3 才会按帖内直通恢复 Worker 会话，而不是掉回 Router。
+  // 这只重开已存在的工单，绝不为新帖建单（新帖留到 router_eval 分支登记）。
+  const tag = parseExplicitTicketTag(unescapeTagStart(message.text));
+  const existingForPost = tickets.find(ticket => ticket.postId === message.topicPostId);
+  if (existingForPost && !isTicketActiveStatus(existingForPost.status)
+    && (!tag || tag.ticketId === existingForPost.ticketId)) {
+    existingForPost.status = 'open';
+    existingForPost.updatedAt = Date.now();
+    putTickets(this, topicId, tickets);
+  }
+
   const decision = decideWecomTopicRoute({
-    config,
+    config: decisionConfig,
     topicId,
     postId: message.topicPostId,
     replyToPostId: message.topicReplyId ? message.topicPostId : undefined,
     text: message.text,
-    isCommand: message.text.trim().startsWith('/'),
+    isCommand,
     tickets,
   });
 
   if (decision.kind === 'disabled' || decision.kind === 'not_entry' || decision.kind === 'bypass_command') {
+    // 非入口频道不做任何状态变更。
     return null;
   }
 
@@ -158,13 +181,14 @@ export function routeTopicInbound(
     const { ticket } = decision;
     ticket.lastRoutedAt = Date.now();
     ticket.updatedAt = ticket.lastRoutedAt;
-    // 不落盘：随本条任务的 admitTask/refuse 保存一起原子写入。
+    // 只改内存：随本条任务的 admitTask/refuse 保存一起原子写入（避免 seen 先于 task 落盘）。
     putTickets(this, topicId, trimTickets(tickets));
     const workerBlock = renderWecomTopicWorkerBlock(ticket);
     // 消息本来就落在这个工单的帖子里：不改写，避免给正文套一层来源说明。
-    if (ticket.postId === message.topicPostId) {
+    if (ticket.topicId === topicId && ticket.postId === message.topicPostId) {
       return { message, contextBlock: workerBlock };
     }
+    // 跨帖改派/粘性：来源帖不登记工单（它不是任务容器），只改写投递目标。
     const text = formatWecomTopicPassthroughPrompt({
       ticket,
       reason: decision.reason,
@@ -186,10 +210,14 @@ export function routeTopicInbound(
     };
   }
 
-  // router_eval：留在入口频道，注入工单表让模型裁决。
+  // router_eval：当前消息不归属任何已有工单（新帖或旧帖补登记）。先登记这条
+  // 帖子作为工单，供后续回复的 F2/F3 归属；但本条仍交给入口 Router 裁决，
+  // 不注入 Worker 块。登记只改内存，随任务首存原子落盘。
+  ensureTopicTicketForPost.call(this, message, false);
   return {
     message,
     contextBlock: renderWecomTopicRouterBlock({
+      // 工单表是登记前的快照：新帖不应把自己列进待裁决的活跃工单表。
       activeTickets: decision.activeTickets,
       config,
       topicId,
@@ -232,6 +260,39 @@ export async function createTopicTicket(
   };
   saveTickets(this, targetTopic, trimTickets([...tickets, ticket]));
   return ticket;
+}
+
+/**
+ * 模型用 `botmux send --topic-post` 建出工单帖后，显式受理一条确定性的
+ * synthetic worker 任务，让新帖真正跑起来（帖子是任务容器，不能只建静态工单）。
+ *
+ * 不走平台自发帖事件（那会被自消息过滤，放开又会造成回环），而是用建单人的
+ * userId 直接入站，仍过同一套 ACL / 路由 / 去重。messageId 由帖子坐标确定性
+ * 派生：重放/重复调用命中 state.seen，不会建第二个 worker。
+ *
+ * 必须 fire-and-forget：调用方可能已在 lane 作业内，await receive 会把新作业
+ * 排到当前作业之后而自死锁。
+ */
+export function admitCreatedTopicWorker(
+  this: WecomBridge,
+  ticket: WecomTopicTicket,
+  brief: string,
+  ownerUserId: string,
+): void {
+  if (!brief.trim() || !ownerUserId) return;
+  const synthetic: WecomInboundMessage = {
+    messageId: `topic-worker:${ticket.topicId}:${ticket.postId}`,
+    userId: ownerUserId,
+    conversationId: ticket.topicId,
+    chatType: 'topic',
+    text: brief,
+    topicPostId: ticket.postId,
+    attachments: [],
+    replyContext: { requestId: '', topic: { topicId: ticket.topicId, postId: ticket.postId } },
+  };
+  void this.receive(synthetic).catch((error: unknown) => {
+    this.options.log?.(`[topic-agent] 新帖 worker 受理失败 ${ticket.ticketId}: ${(error as Error)?.message ?? String(error)}`);
+  });
 }
 
 /** 按工单号找工单（跨频道：Ticket 号在连接内唯一）。 */

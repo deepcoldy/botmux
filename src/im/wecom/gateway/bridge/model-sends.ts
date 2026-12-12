@@ -22,11 +22,12 @@
  * inside the tick.
  */
 import { WecomDeliveryUncertainError } from '../../protocol/types.js';
+import { WecomTopicPostRejectedError } from '../../protocol/transport.js';
 import { renderWecomFinal } from '../presentation.js';
 import { wecomGroupAnswerHead } from '../mention-relay.js';
 import { clipWecomStreamTail, splitWecomText, WECOM_PROACTIVE_MESSAGE_MAX_BYTES } from '../text-chunks.js';
 import { confirmedAdmissionNotice } from './answer-delivery.js';
-import { createTopicTicket, ticketOfMessage } from './topic-agent.js';
+import { admitCreatedTopicWorker, createTopicTicket, ticketOfMessage } from './topic-agent.js';
 import type { NativeGatewaySendOutcome, NativeGatewaySendSnapshot } from '../../../../core/native-gateway-contract.js';
 import type { WecomBridge } from '../bridge.js';
 import type { ModelSends, Task } from './types.js';
@@ -384,9 +385,20 @@ async function deliverTopicPost(
         topic,
         `已开新帖跟进：**${ticket.ticketId} · ${ticket.title}**（帖子 ${postId.slice(0, 12)}…）。之后在那个帖子下继续即可。`,
       ).catch(() => {});
+      // 闭环：为新帖显式受理一条 worker 任务，让自包含简报真正被执行。
+      admitCreatedTopicWorker.call(bridge, ticket, send.text, task.message.userId);
     }
-  } catch {
-    await refuse(bridge, task, send, 'send_failed');
+  } catch (error) {
+    if (error instanceof WecomTopicPostRejectedError) {
+      // 平台明确 errcode 拒绝：确定没有发帖，可按 send_failed 让模型修正后重试。
+      await refuse(bridge, task, send, 'send_failed');
+      return;
+    }
+    // 网络中断 / 响应不可解析 / 本地落盘失败：请求可能已被服务端接受、帖子可能
+    // 已建。按 uncertain 收口并保留 attempted 记录，重放只报 uncertain，绝不再发一帖。
+    sends.settled[send.id] = { kind: 'topic_post', state: 'uncertain', via: 'topic_post' };
+    bridge.save();
+    await report(bridge, task, send.id, { status: 'uncertain' });
     return;
   }
   sends.settled[send.id] = { kind: 'topic_post', state: 'delivered', via: 'topic_post', postId };

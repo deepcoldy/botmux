@@ -298,7 +298,7 @@ async function sendRelayAck(bridge: WecomBridge, task: Task): Promise<void> {
  *   上（与 renewSession 同一个构造），存盘后再发。
  *
  * 只动从未尝试派发过的任务：已经尝试过的，按原请求同一幂等键重放，不改目标。
- * 交给别的机器人的任务（`peer`）不在此列。
+ * 前序任务已转交 peer 且未结束时，本条同样 wait，避免派回被中断的旧本地会话。
  */
 function joinRouteSession(bridge: WecomBridge, task: Task): 'ready' | 'wait' {
   if (task.peer || task.dispatchAttempted) {
@@ -308,7 +308,16 @@ function joinRouteSession(bridge: WecomBridge, task: Task): 'ready' | 'wait' {
     if (other === task) {
       break;
     }
-    if (other.route === task.route && !other.delivered && !other.peer && !other.sessionId) {
+    if (other.route !== task.route || other.delivered) {
+      continue;
+    }
+    // 前序任务已 quota-fallback 转交 peer 且仍在执行：route 还指向被中断的旧
+    // 本地 SID，此时派发会在本地会话上与 peer 并行。排队等它终结（同一 tick
+    // 仍会轮询 peer，不会死锁），而不是加入旧本地 turn。
+    if (other.peer) {
+      return 'wait';
+    }
+    if (!other.sessionId) {
       return 'wait';
     }
   }

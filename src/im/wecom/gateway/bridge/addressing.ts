@@ -55,7 +55,12 @@ export function routeForMessage(this: WecomBridge, message: WecomInboundMessage)
     && task.message.conversationId === message.conversationId
     && (message.chatType !== 'topic' || task.message.topicPostId === message.topicPostId);
   const activeTasks = Object.values(this.state.tasks).filter(sameContainer);
-  const active = activeTasks.find(task => task.message.userId === message.userId)
-    ?? activeTasks.find(task => isSharedWecomRoute(route) || isSharedWecomRoute(task.route));
+  // 频道帖子是多人共享容器（route 不含 userId）：同帖任何未结束任务都代表这个
+  // 容器的当前会话，跨用户回复/epoch 切换都应沿用它，不能另开第二个 CLI 会话。
+  // 群/私聊仍按「同发送者 → 共享群路由」的既有优先级。
+  const active = message.chatType === 'topic'
+    ? activeTasks[0]
+    : activeTasks.find(task => task.message.userId === message.userId)
+      ?? activeTasks.find(task => isSharedWecomRoute(route) || isSharedWecomRoute(task.route));
   return active?.route ?? route;
 }

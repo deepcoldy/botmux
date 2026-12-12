@@ -18,6 +18,15 @@ export function wecomRequestRefusal(error: unknown): string | undefined {
     : undefined;
 }
 
+/** 平台对发新帖给出了明确 errcode 拒绝（请求确定未被接受）。区别于网络/响应
+ *  不确定错误——后者可能已发帖，调用方必须按 uncertain 收口，不能诱导重试。 */
+export class WecomTopicPostRejectedError extends Error {
+  constructor(readonly errcode: number, errmsg?: string) {
+    super(`WeCom topic post rejected (${errcode}): ${errmsg ?? ''}`);
+    this.name = 'WecomTopicPostRejectedError';
+  }
+}
+
 export type WecomTerminalReason = 'replaced' | 'authentication_failed' | 'reconnect_exhausted';
 export interface WecomTransportOptions {
   botId: string; secret: string;
@@ -243,7 +252,7 @@ export class WecomTransport {
       content,
     });
     if (data.errcode && data.errcode !== 0) {
-      throw new Error(`WeCom topic post rejected (${data.errcode}): ${data.errmsg ?? ''}`);
+      throw new WecomTopicPostRejectedError(data.errcode, data.errmsg);
     }
     return typeof data.post_id === 'string' ? data.post_id : '';
   }

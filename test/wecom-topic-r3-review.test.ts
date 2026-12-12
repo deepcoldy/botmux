@@ -1,0 +1,219 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { WecomBridge } from '../src/im/wecom/gateway/bridge.js';
+import { normalizeWecomTopicAgentConfig } from '../src/im/wecom/config/topic-agent-config.js';
+import { renderWecomAskText } from '../src/im/wecom/gateway/native-ask.js';
+import {
+  __resetNativeGatewaySendsForTest,
+  enqueueNativeGatewaySend,
+  pendingNativeGatewaySends,
+  settleNativeGatewaySend,
+} from '../src/core/native-gateway-sends.js';
+import type { WecomInboundMessage } from '../src/im/wecom/protocol/types.js';
+import type { NativeGatewayAskSnapshot } from '../src/core/native-gateway-contract.js';
+
+const topicAgent = normalizeWecomTopicAgentConfig({ enabled: true });
+const agentConfig = topicAgent.ok ? topicAgent.value! : undefined;
+
+function makeDir() {
+  return mkdtempSync(join(tmpdir(), 'wecom-r3-'));
+}
+
+function topicMsg(postId: string, messageId: string, text: string, userId = 'alice', replyId?: string): WecomInboundMessage {
+  return {
+    messageId, userId, conversationId: 'topic-1', chatType: 'topic', text,
+    topicPostId: postId,
+    ...(replyId ? { topicReplyId: replyId } : {}),
+    attachments: [],
+    replyContext: { requestId: '', topic: { topicId: 'topic-1', postId, ...(replyId ? { replyId } : {}) } },
+  };
+}
+
+function bridge(opts: {
+  result?: (sid: string, tid: string) => any;
+  trigger?: any;
+  policy?: () => any;
+  transport?: any;
+} = {}) {
+  const dir = makeDir();
+  const trigger = opts.trigger ?? vi.fn(async (req: any) => ({
+    ok: true, triggerId: `t-${Math.random().toString(36).slice(2, 7)}`, target: { kind: 'turn', sessionId: req.target?.sessionId ?? 's1' },
+  }));
+  const result = opts.result ?? vi.fn(async () => ({ ok: true, state: 'completed', output: { content: '答复' } }));
+  const interrupt = vi.fn(async () => {});
+  const transport = opts.transport ?? {
+    reply: vi.fn(async () => {}), send: vi.fn(async () => {}), sendCard: vi.fn(async () => {}),
+    postEmoji: vi.fn(async () => {}), replyToTopic: vi.fn(async () => {}),
+    sendTopicPost: vi.fn(async () => 'new-post-1'),
+  };
+  const b = new WecomBridge({
+    botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice', 'bob'],
+    transport,
+    core: { trigger, result, interrupt, asks: undefined, answerAsk: undefined },
+    policy: opts.policy ?? (() => ({ allowedUsers: ['alice', 'bob'], disableStreamingCard: true, topicAgent: agentConfig })),
+  } as any);
+  return { b, trigger, result, interrupt, transport, dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+describe('R3 P2-10 工单终态聚合', () => {
+  it('同帖第二个任务仍在跑时，第一个完成不把工单置 done', async () => {
+    const trigger = vi.fn(async (req: any) => ({
+      ok: true, triggerId: req.source.requestId === 'm1' ? 't1' : 't2',
+      target: { kind: 'turn', sessionId: 's1' },
+    }));
+    const result = vi.fn(async (_s: string, tid: string) =>
+      tid === 't1'
+        ? { ok: true, state: 'completed', output: { content: '第一答' } }
+        : { ok: true, state: 'running' });
+    const h = bridge({ trigger, result });
+    try {
+      await h.b.receive(topicMsg('p1', 'm1', '第一条'));
+      await h.b.receive(topicMsg('p1', 'm2', '第二条', 'bob'));
+      await h.b.tick();
+      const ticket = h.b.state.topicTickets!['topic-1'][0];
+      // t1 已交付、t2 仍 running：工单不能提前 done。
+      expect(ticket.status).not.toBe('done');
+      const tasks = Object.values(h.b.state.tasks);
+      expect(tasks.find(t => t.message.messageId === 'm1')!.delivered).toBe(true);
+      expect(tasks.find(t => t.message.messageId === 'm2')!.delivered ?? false).toBe(false);
+    } finally { h.cleanup(); }
+  });
+});
+
+describe('R3 P2-4 epoch 下 topic 共享容器 carry-over', () => {
+  it('跨用户回复沿用同帖活动任务的旧 route，不开第二个会话', async () => {
+    const policy = () => ({
+      allowedUsers: ['alice', 'bob'], disableStreamingCard: true,
+      sessionModeEpoch: 'epoch-2', topicAgent: agentConfig,
+    });
+    const h = bridge({ policy });
+    try {
+      // Alice 在 epoch-1 建的活动任务，route 含旧 epoch。
+      const oldMsg = topicMsg('p1', 'm1', '旧帖', 'alice');
+      const oldRoute = JSON.stringify(['topic', 'topic-1', 'p1', 'epoch-1']);
+      h.b.state.routes[oldRoute] = 's-old';
+      h.b.state.tasks['old-task'] = {
+        message: { ...oldMsg }, route: oldRoute, streamId: 'old-task', createdAt: Date.now(),
+        delivered: false, revoked: false, request: { target: { sessionId: 's-old' } },
+      } as any;
+      // Bob 在新 epoch 回复同帖。
+      const newMsg = topicMsg('p1', 'm2', 'Bob 的追问', 'bob', 'r2');
+      const route = h.b.routeForMessage(newMsg);
+      expect(route).toBe(oldRoute);
+    } finally { h.cleanup(); }
+  });
+});
+
+describe('R3 P2-5 peer fallback 期间排队', () => {
+  it('前序任务已转 peer 且未结束时，后续任务等待而非派回旧 SID', async () => {
+    const h = bridge({ result: vi.fn(async () => ({ ok: true, state: 'running' })) });
+    try {
+      await h.b.receive(topicMsg('p1', 'm1', '第一条'));
+      await h.b.tick();
+      const first = Object.values(h.b.state.tasks)[0];
+      expect(first.delivered ?? false).toBe(false);
+      first.peer = { id: 'peer-bot', requestId: 'handoff_x', sessionId: 's-peer', triggerId: 'tp' };
+      // 模拟 peer 仍在执行（未受信的默认 peerCall 会触发权威撤销；这里桩成 running）。
+      (h.b as any).peerCall = vi.fn(async () => ({ ok: true, state: 'running' }));
+      // route 仍指向旧本地 SID
+      h.b.state.routes[first.route] = 's-old';
+      await h.b.receive(topicMsg('p1', 'm2', '第二条'));
+      await h.b.tick();
+      const second = Object.values(h.b.state.tasks).find(t => t.message.messageId === 'm2')!;
+      // 第二条尚未派发（无 sessionId/triggerId），等待 peer 终结。
+      expect(second.sessionId).toBeUndefined();
+      expect(h.trigger).toHaveBeenCalledTimes(1); // 只有第一条
+    } finally { h.cleanup(); }
+  });
+});
+
+describe('R3 P2-6 频道 ask 文本降级', () => {
+  it('renderWecomAskText 含问题与 /ask 指引', () => {
+    const snapshot = {
+      ask: { askId: 'ask-1', nonce: 'n', questions: [{ prompt: '选哪个？', options: [{ key: 'a', label: '甲' }, { key: 'b', label: '乙' }] }] },
+      origin: { sessionId: 's1' },
+    } as unknown as NativeGatewayAskSnapshot;
+    const text = renderWecomAskText(snapshot);
+    expect(text).toContain('选哪个？');
+    expect(text).toContain('/ask ask-1');
+    expect(text).toContain('甲');
+  });
+});
+
+describe('R3 P1-2 模型建帖后 Worker 闭环', () => {
+  afterEach(() => __resetNativeGatewaySendsForTest());
+
+  it('topic_post 成功后为新帖受理确定性 worker 任务并派发', async () => {
+    __resetNativeGatewaySendsForTest();
+    const dir = makeDir();
+    const trigger = vi.fn(async (req: any) => ({
+      ok: true, triggerId: 't1', target: { kind: 'turn', sessionId: req.target?.sessionId ?? 's1' },
+    }));
+    const sendTopicPost = vi.fn(async () => 'new-post-9');
+    const b = new WecomBridge({
+      botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice'],
+      transport: { reply: vi.fn(async () => {}), send: vi.fn(async () => {}), sendCard: vi.fn(async () => {}), replyToTopic: vi.fn(async () => {}), sendTopicPost },
+      core: {
+        trigger,
+        result: vi.fn(async () => ({ ok: true, state: 'running' })),
+        interrupt: vi.fn(async () => {}),
+        sends: async (sid: string, tid: string) => pendingNativeGatewaySends(sid, tid),
+        settleSend: async (sid: string, p: any) => settleNativeGatewaySend(sid, p.triggerId, p.id, p.outcome),
+      },
+      policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true, topicAgent: agentConfig }),
+    } as any);
+    try {
+      await b.receive(topicMsg('p1', 'm1', '做个任务'));
+      await b.tick();
+      const host = Object.values(b.state.tasks)[0];
+      enqueueNativeGatewaySend({ sessionId: host.sessionId, turnId: host.triggerId, kind: 'topic_post', text: '自包含简报', title: '标题' });
+      await b.tick();
+      // synthetic worker 任务入站
+      await vi.waitFor(() => expect(
+        Object.values(b.state.tasks).some((t: any) => t.message?.messageId === 'topic-worker:topic-1:new-post-9'),
+      ).toBe(true));
+      await b.tick();
+      const worker = Object.values(b.state.tasks).find((t: any) => t.message?.messageId === 'topic-worker:topic-1:new-post-9')!;
+      expect(worker.sessionId).toBeTruthy();
+      expect(trigger.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(sendTopicPost).toHaveBeenCalledTimes(1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe('R3 P2-11 topic_post 不确定失败', () => {
+  afterEach(() => __resetNativeGatewaySendsForTest());
+
+  it('网络错误（可能已发帖）收口为 uncertain，不标 send_failed', async () => {
+    __resetNativeGatewaySendsForTest();
+    const dir = makeDir();
+    const b = new WecomBridge({
+      botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice'],
+      transport: {
+        reply: vi.fn(async () => {}), send: vi.fn(async () => {}), sendCard: vi.fn(async () => {}),
+        replyToTopic: vi.fn(async () => {}),
+        sendTopicPost: vi.fn(async () => { throw new Error('socket hang up'); }),
+      },
+      core: {
+        trigger: vi.fn(async () => ({ ok: true, triggerId: 't1', target: { kind: 'turn', sessionId: 's1' } })),
+        result: vi.fn(async () => ({ ok: true, state: 'running' })),
+        interrupt: vi.fn(async () => {}),
+        sends: async (sid: string, tid: string) => pendingNativeGatewaySends(sid, tid),
+        settleSend: async (sid: string, p: any) => settleNativeGatewaySend(sid, p.triggerId, p.id, p.outcome),
+      },
+      policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true, topicAgent: agentConfig }),
+    } as any);
+    try {
+      await b.receive(topicMsg('p1', 'm1', '做个任务'));
+      await b.tick();
+      const host = Object.values(b.state.tasks)[0];
+      const queued = enqueueNativeGatewaySend({ sessionId: host.sessionId, turnId: host.triggerId, kind: 'topic_post', text: '简报' });
+      expect(queued.ok).toBe(true);
+      await b.tick();
+      const settled = Object.values(host.modelSends?.settled ?? {})[0] as any;
+      expect(settled.state).toBe('uncertain');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});

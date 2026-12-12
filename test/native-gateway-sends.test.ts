@@ -15,6 +15,7 @@ import {
   __resetNativeGatewaySendsForTest,
   awaitNativeGatewaySend,
   enqueueNativeGatewaySend,
+  isValidNativeGatewaySendOutcome,
   NATIVE_GATEWAY_SEND_TEXT_MAX,
   pendingNativeGatewaySends,
   settleNativeGatewaySend,
@@ -84,6 +85,17 @@ describe('settling', () => {
     const waiting = awaitNativeGatewaySend('s', 't', a.id, 1000);
     await vi.advanceTimersByTimeAsync(1000);
     await expect(waiting).resolves.toEqual({ status: 'timeout' });
+  });
+
+  it('accepts topic_post delivery only with a non-empty postId and topic_unavailable rejection', () => {
+    expect(isValidNativeGatewaySendOutcome({ status: 'delivered', via: 'topic_post', postId: 'p1' })).toBe(true);
+    expect(isValidNativeGatewaySendOutcome({ status: 'delivered', via: 'topic_post' })).toBe(false);
+    expect(isValidNativeGatewaySendOutcome({ status: 'delivered', via: 'topic_post', postId: '' })).toBe(false);
+    expect(isValidNativeGatewaySendOutcome({ status: 'delivered', via: 'message' })).toBe(true);
+    expect(isValidNativeGatewaySendOutcome({ status: 'rejected', reason: 'topic_unavailable' })).toBe(true);
+    expect(isValidNativeGatewaySendOutcome({ status: 'rejected', reason: 'bogus' })).toBe(false);
+    expect(isValidNativeGatewaySendOutcome({ status: 'uncertain' })).toBe(true);
+    expect(isValidNativeGatewaySendOutcome(null)).toBe(false);
   });
 });
 

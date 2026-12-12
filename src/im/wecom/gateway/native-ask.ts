@@ -14,7 +14,7 @@ interface AskReceipt {
   conversationId: string;
   recipient: string;
   requester: string;
-  chatType: 'single' | 'group';
+  chatType: 'single' | 'group' | 'topic';
   status: 'sending' | 'sent' | 'uncertain';
   eventIds: Record<string, true>;
   /**
@@ -212,6 +212,23 @@ export function buildWecomAskCard(
   };
 }
 
+/** 频道帖子无法投递模板卡时的文本降级：问题 + 明确的 /ask 回答方式。 */
+export function renderWecomAskText(snapshot: NativeGatewayAskSnapshot): string {
+  const lines = ['请回答 CLI 提问：'];
+  const questions = snapshot.ask.questions;
+  questions.forEach((q, i) => {
+    lines.push(`${i + 1}. ${q.prompt}${q.multiSelect ? '（可多选）' : ''}`);
+    if (q.options?.length) {
+      lines.push(q.options.map((o, oi) => `${String.fromCharCode(65 + oi)}. ${o.label ?? o.key}`).join('  '));
+    }
+  });
+  const hasForm = questions.some(q => !!q.input);
+  lines.push(hasForm
+    ? `请用 /ask ${snapshot.ask.askId} 提交答案（选项及输入均按原问题校验）。`
+    : `请直接回复：/ask ${snapshot.ask.askId} 你的答案`);
+  return lines.join('\n').slice(0, 4000);
+}
+
 export async function dispatchWecomAsks(ctx: {
   state: NativeAskState;
   core: NativeAskCore;
@@ -219,6 +236,8 @@ export async function dispatchWecomAsks(ctx: {
   triggerId: string;
   message: WecomInboundMessage;
   sendCard(recipient: string, card: WecomTemplateCard): Promise<void>;
+  /** 频道帖子没有可用的模板卡入口时，把提问以文本回复发到帖子下。 */
+  sendText?(text: string): Promise<void>;
   save(): void;
   allowed(): boolean;
 }): Promise<void> {
@@ -226,6 +245,7 @@ export async function dispatchWecomAsks(ctx: {
   if (!ctx.allowed()) {
     return;
   }
+  const isTopic = ctx.message.chatType === 'topic';
   for (const snapshot of asks) {
     if (!ctx.allowed()) {
       return;
@@ -239,14 +259,18 @@ export async function dispatchWecomAsks(ctx: {
         conversationId: ctx.message.conversationId,
         recipient: ctx.message.conversationId,
         requester: ctx.message.userId,
-        chatType: ctx.message.chatType === 'single' ? 'single' : 'group',
+        chatType: ctx.message.chatType === 'single' ? 'single' : ctx.message.chatType === 'topic' ? 'topic' : 'group',
         status: 'sending',
         eventIds: {},
       };
       (ctx.state.nativeAsks ??= {})[key] = row;
       ctx.save();
       try {
-        await ctx.sendCard(row.recipient, card);
+        if (isTopic && ctx.sendText) {
+          await ctx.sendText(renderWecomAskText(snapshot));
+        } else {
+          await ctx.sendCard(row.recipient, card);
+        }
         row.status = 'sent';
         ctx.save();
       } catch {

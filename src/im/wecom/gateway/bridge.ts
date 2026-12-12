@@ -201,7 +201,14 @@ export class WecomBridge {
       reminderState: options.core.reminderState
         ? (sid, trigger) => options.core.reminderState!(sid, trigger)
         : undefined,
-      send: (recipient, text) => options.transport.send(recipient, text),
+      send: (recipient, text, task) => {
+        // 频道任务的提醒必须回到帖子下：recipient 只是频道 ID，直发 aibot_send_msg
+        // 在频道里不可达。owner 私聊提醒不传 task，仍走原 recipient（用户 ID）。
+        if (task?.message?.replyContext?.topic) {
+          return this.sendToTask(task as Task, text);
+        }
+        return options.transport.send(recipient, text);
+      },
       sanitize: text => this.sanitize(text),
       save: () => this.save(),
       now: Date.now,

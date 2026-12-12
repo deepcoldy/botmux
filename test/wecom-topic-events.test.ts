@@ -367,3 +367,60 @@ describe('频道正文里的 @ 占位符', () => {
     expect(text).toBe('@U123 帮忙看下');
   });
 });
+
+describe('频道事件并发与保序', () => {
+  beforeEach(() => resetWecomTopicSeen());
+
+  const replyEvent = (msgid: string, replyId: string) => event({
+    msgid,
+    event: { eventtype: 'topic_reply_event', topic_reply_event: { type: 1, post_id: POST, reply_id: replyId } },
+  });
+
+  it('同帖的原帖与回复按到达顺序受理，不被并发拉取颠倒', async () => {
+    const order: string[] = [];
+    let releasePost: (() => void) | undefined;
+    const postGate = new Promise<void>(resolve => { releasePost = resolve; });
+    const request = vi.fn(async (path: string, body: any) => {
+      if (path === 'get_post_list') {
+        await postGate; // 原帖正文故意晚返回
+        return { errcode: 0, post_list: [{ post_id: POST, content: '原帖', creator: { type: 0, userid: 'user-1' } }] };
+      }
+      return { errcode: 0, reply_list: [{ reply_id: body.reply_id_list[0], content: '回复', creator: { type: 0, userid: 'user-1' } }] };
+    });
+    const d: WecomTopicDeps = {
+      botId: BOT,
+      request: request as unknown as WecomTopicDeps['request'],
+      receive: async (m) => { order.push(m.topicReplyId ? 'reply' : 'post'); },
+    };
+    const pPost = handleWecomTopicEvent(event(), d);
+    const pReply = handleWecomTopicEvent(replyEvent('msg-r', 'reply-1'), d);
+    await vi.waitFor(() => expect(request).toHaveBeenCalledWith('get_post_list', expect.anything()));
+    releasePost!();
+    await Promise.all([pPost, pReply]);
+    expect(order).toEqual(['post', 'reply']);
+  });
+
+  it('首个 companion 在途失败时，并发的伴随 @ 事件排队后仍会重试受理', async () => {
+    let calls = 0;
+    const request = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) return { errcode: 682015, errmsg: 'busy' };
+      return { errcode: 0, post_list: [{ post_id: POST, content: '正文', creator: { type: 0, userid: 'user-1' } }] };
+    });
+    const received: string[] = [];
+    const d: WecomTopicDeps = {
+      botId: BOT,
+      request: request as unknown as WecomTopicDeps['request'],
+      receive: async () => { received.push('ok'); },
+    };
+    // 两个同三元组事件几乎同时到达（topic_event 与 topic_at_bot）。
+    const p1 = handleWecomTopicEvent(event({ msgid: 'msg-1' }), d);
+    const p2 = handleWecomTopicEvent(event({
+      msgid: 'msg-2',
+      event: { eventtype: 'topic_at_bot', topic_at_bot: { post_id: POST } },
+    }), d);
+    await Promise.all([p1, p2]);
+    expect(received).toEqual(['ok']);
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+});
