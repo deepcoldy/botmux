@@ -119,6 +119,14 @@ export class WecomBridge {
    *  still queued/running. The tick retry sweep must not enqueue a second
    *  admission for the same durable `pendingWorker` intent. Memory only. */
   readonly workerIntentInFlight = new Set<string>();
+  /**
+   * Deep snapshot of topicTickets taken just before a lane job runs topic
+   * routing. If the message is refused before a Task is durably admitted, the
+   * routing-created/reopened ticket mutation is rolled back (so a rejected
+   * admission leaves no `open` ghost ticket that sticky could misroute).
+   * Cleared on successful admit. Memory only; never persisted itself.
+   */
+  topicRouteRollback?: Record<string, unknown>;
 
   constructor(readonly options: {
     botId: string;
@@ -297,6 +305,17 @@ export class WecomBridge {
 
   save(): void {
     return stateStore.save.call(this);
+  }
+
+  /**
+   * 给任务盖一个连接内单调递增的终态序号。completedAt 只到毫秒，同 tick 同毫秒
+   * 结束的两个任务需要它来决定「最近终态」（旧实现稳定排序会让先插入的旧任务赢）。
+   * 序号随 state.json 持久，重启后继续递增。
+   */
+  stampTerminalSeq(task: Task): void {
+    const seq = (this.state.terminalSeq ?? 0) + 1;
+    this.state.terminalSeq = seq;
+    task.terminalSeq = seq;
   }
 
   enqueue<T>(fn: () => Promise<T>): Promise<T> {

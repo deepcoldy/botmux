@@ -81,6 +81,7 @@ describe('频道事件 → 入站消息', () => {
     expect(request).toHaveBeenCalledWith('get_post_list', {
       topic_id: TOPIC,
       post_id_list: [POST],
+      type: 0,
     });
     expect(received).toHaveLength(1);
     expect(received[0]).toMatchObject({
@@ -107,6 +108,7 @@ describe('频道事件 → 入站消息', () => {
       topic_id: TOPIC,
       post_id: POST,
       reply_id_list: ['reply-1'],
+      type: 0,
     });
     expect(received).toHaveLength(1);
     expect(received[0]).toMatchObject({

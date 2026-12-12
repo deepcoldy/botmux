@@ -107,6 +107,11 @@ export interface Task {
   absorbedOutput?: string;
   /** core 终态（completed/interrupted/failed），用于频道工单状态与 DONE 表情判定。 */
   turnTerminalState?: string;
+  /**
+   * 终态记录的单调序号（连接内持久）。同一毫秒结束的多个任务据此决胜
+   * 「谁更晚终态」，避免稳定排序在 completedAt 相等时回退到插入顺序（旧任务赢）。
+   */
+  terminalSeq?: number;
   /** 频道 Super-Agent 注入的上下文块（Worker 协议 / Router 工单表）。
    *  随任务保存，派发前重建请求（改投会话、会话失效重开）时原样带上。 */
   topicContext?: string;
@@ -315,6 +320,8 @@ export interface State  extends WecomReminderState, WecomPlatformState, NativeFe
   topicTickets?: Record<string, WecomTopicTicket[]>;
   /** 连接级单调工单号水位，保证跨频道（entry/worker 分频道）Ticket ID 无歧义。 */
   topicTicketSeq?: number;
+  /** 连接级单调终态序号水位，给同一毫秒结束的任务一个明确的终态先后。 */
+  terminalSeq?: number;
 }
 
 export interface WecomBridgePolicy  extends WecomMessageConfig, WecomNativeCoreConfig, WecomNativePlatformConfig {

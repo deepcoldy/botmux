@@ -100,6 +100,8 @@ export function revoke(this: WecomBridge, task: Task): void {
   task.delivered = true;
   // 撤销是终态：补一个完成时间，供同工单多任务按终态时间聚合（已有时不覆盖）。
   task.completedAt ??= Date.now();
+  // 撤销是最晚的终态事件，盖新的单调序号，确保它在同毫秒决胜中最新。
+  this.stampTerminalSeq(task);
   // The conversation is freed for the next message — unless another requester
   // still has a task in it (a channel post holds everyone's replies, and busy
   // messages are queued rather than refused): dropping the route under them

@@ -41,7 +41,14 @@ import {
 import { turnRepository, wecomTurnEnvelope, wecomTurnRequest } from './turn-request.js';
 import { saveWecomAttachments, discardWecomAttachments, WecomMediaError, WECOM_MEDIA_MAX_BYTES, WECOM_MEDIA_MAX_ITEMS, type WecomLocalAttachment } from '../media.js';
 import { taskCardActionsExpired } from './card-events.js';
-import { clearPendingWorkerIntent, routeTopicInbound, topicWorkerScopeAllows } from './topic-agent.js';
+import {
+  clearPendingWorkerIntent,
+  routeTopicInbound,
+  topicWorkerScopeAllows,
+  snapshotTopicRoute,
+  rollbackTopicRoute,
+  commitTopicRoute,
+} from './topic-agent.js';
 import { wecomRouteForMessage } from '../../config/session-mode.js';
 import { isSlashSessionGone } from '../core-client.js';
 import type { WecomInboundMessage, WecomTemplateCard } from '../../protocol/types.js';
@@ -193,7 +200,12 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
     }
     // 频道 Super-Agent：先过一遍工单路由（关闭时零行为）。命令不走路由。
     // 直通会把消息改投到工单帖的会话，并带上一段 Worker / Router 上下文块。
+    if (message.chatType === 'topic') snapshotTopicRoute.call(this);
     const routed = routeTopicInbound.call(this, message, policy);
+    if (!routed) {
+      // 路由未产生任何工单 mutation（关闭/非入口/命令）：快照无需回滚。
+      commitTopicRoute.call(this);
+    }
     if (routed) {
       ctx.message = routed.message;
       ctx.text = routed.message.text.trim();
@@ -262,6 +274,7 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
       // 「会话已暂停」提示（首次受理已提示过），intent 保留待锁解除后重试。
       if (message.syntheticWorker && message.workerQuiet) {
         this.admission('busy', message);
+        rollbackTopicRoute.call(this);
         this.save();
         this.options.log?.(`[topic-agent] worker 重试遇会话锁，保留 intent 稍后重试 ${message.messageId}`);
         return;
@@ -277,6 +290,7 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
             // Cancelled while still queued behind another lane job: do not even
             // start the download; the queued /stop command owns the reply.
             this.stopCancelledAdmissions.add(admission.stopKey);
+            rollbackTopicRoute.call(this);
             return;
           }
           attachments = await saveWecomAttachments(message.messageId, media, {
@@ -288,6 +302,7 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
             // The user stopped while the download was failing/slow: report the
             // cancellation from the queued /stop command, not a download error.
             this.stopCancelledAdmissions.add(admission.stopKey);
+            rollbackTopicRoute.call(this);
             return;
           }
           this.options.log?.(`[wecom] 消息附件未能保存：${error instanceof Error ? error.message : String(error)}`);
@@ -299,6 +314,7 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
           // The queued /stop command owns the user-facing reply.
           discardWecomAttachments(attachments);
           this.stopCancelledAdmissions.add(admission.stopKey);
+          rollbackTopicRoute.call(this);
           return;
         }
         await admitTask.call(this, ctx, turn, sessionId, attachments, admission);
@@ -492,6 +508,8 @@ function markSeen(
 
 /** Save (the message is seen), then reply to it. */
 function saveThenReply(this: WecomBridge, ctx: InboundContext, text: string): Promise<void> {
+  // 准入被拒：撤销本轮路由预登记/重开，避免留下无 Task 的 open 幽灵工单。
+  rollbackTopicRoute.call(this);
   this.save();
   // 后台 quiet 重试撞准入拒绝（额度/会话锁/仓储）时不向工单帖重复发提示：
   // 状态照常落盘，等待条件恢复后的下一次扫描。
@@ -504,6 +522,8 @@ function saveThenReply(this: WecomBridge, ctx: InboundContext, text: string): Pr
 
 /** A message that does not become a turn: saved, observed as `outcome`, answered. */
 function refuseTurn(this: WecomBridge, ctx: InboundContext, outcome: WecomAdmissionOutcome, text: string): Promise<void> {
+  // 同 saveThenReply：拒绝即回滚本轮工单路由 mutation。
+  rollbackTopicRoute.call(this);
   this.save();
   this.admission(outcome, ctx.message);
   return this.options.transport.reply(ctx.message, text);
@@ -967,6 +987,8 @@ async function admitTask(
   }
   // synthetic worker 任务已 durable 受理：清除工单上的待恢复 intent，与任务同一次保存。
   clearPendingWorkerIntent.call(this, message);
+  // Task 已落盘：本轮路由的工单 mutation（含新登记）随任务正式提交，不再回滚。
+  commitTopicRoute.call(this);
   this.save();
   // The task exists now: a /stop from here on finds and stops it like any task.
   if (admission) this.mediaAdmissions.delete(admission);

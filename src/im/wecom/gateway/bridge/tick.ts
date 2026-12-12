@@ -77,6 +77,8 @@ async function renewSession(bridge: WecomBridge, task: Task): Promise<boolean> {
   }
   if (attachmentsGone(task)) {
     task.result = ATTACHMENTS_EXPIRED;
+    task.turnTerminalState = 'failed';
+    task.completedAt = Date.now();
     bridge.save();
     return false;
   }
@@ -334,6 +336,8 @@ function joinRouteSession(bridge: WecomBridge, task: Task): 'ready' | 'wait' {
   // 直接派发（现有写锁路径在提交点已保证不构造该共存态，这里是纵深防御）。
   if (sessionId && bridge.state.sessionLocks?.[sessionId]) {
     task.result = '会话已暂停或管理操作尚未确认，请先在Dashboard恢复或检查会话。';
+    task.turnTerminalState = 'failed';
+    task.completedAt = Date.now();
     bridge.save();
     return 'wait';
   }
@@ -516,6 +520,7 @@ async function followTurn(bridge: WecomBridge, task: Task, asks: AskDispatches):
     // 反馈，否则被吸收任务在 Dashboard/统计里永远停在未完成。
     task.turnTerminalState = 'completed';
     task.completedAt = Date.now();
+    bridge.stampTerminalSeq(task);
     task.usage = response.usage;
     bridge.reminders.clearLongTask(task);
     enqueueWecomFeedbackEvent(bridge.state, bridge.policy(), {
@@ -570,6 +575,7 @@ function recordSettled(bridge: WecomBridge, task: Task, response: TriggerRespons
   }
   bridge.reminders.clearLongTask(task);
   task.completedAt = Date.now();
+  bridge.stampTerminalSeq(task);
   task.usage = response.usage;
   enqueueWecomFeedbackEvent(bridge.state, bridge.policy(), {
     type: 'turn.completed',

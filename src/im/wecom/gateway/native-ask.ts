@@ -245,20 +245,29 @@ function askInstruction(snapshot: NativeGatewayAskSnapshot, hasForm: boolean, qu
       ? `请按题号顺序回复，用逗号分隔：/ask ${askId} A,C（每题回字母/选项，多选可用 A+B）`
       : `请直接回复：/ask ${askId} 你的答案（单选可回 A/B/C，多选回 A+B 或 A,C）`;
   return hasBeyondZ
-    ? `${base}；选项超过 26 个时，A-Z 之外请直接回复该选项的 key。`
+    ? `${base}；第 27 项起可回复 #序号（如 #27）或选项 key。`
     : base;
 }
 
+/** 单片内一行可用的 UTF-8 字节上限（留表头/行前缀余量）。 */
+const ASK_LINE_MAX_BYTES = WECOM_ASK_CHUNK_MAX_BYTES - 110;
+
 /** 把一道题渲染成若干行：题干一行，每个选项一行（保证可按字节打包、不丢选项）。 */
 function askQuestionLines(q: NativeGatewayAskSnapshot['ask']['questions'][number], index: number): string[] {
-  // 单行先按「块预算 − 行/表头余量」截断，确保任何单行都能放进一个分片。
-  const prompt = truncateAskUtf8(q.prompt, WECOM_ASK_CHUNK_MAX_BYTES - 120);
+  // 题干先按行预算截断，确保任何单行都能放进一个分片。
+  const prompt = truncateAskUtf8(q.prompt, ASK_LINE_MAX_BYTES);
   const lines = [`${index + 1}. ${prompt}${q.multiSelect ? '（可多选）' : ''}`];
   if (q.options?.length) {
     q.options.forEach((o, oi) => {
-      const label = truncateAskUtf8(o.label ?? o.key, WECOM_ASK_CHUNK_MAX_BYTES - 120);
-      // A-Z 位置别名只覆盖前 26 项；第 27 项起给出稳定 key，解析器精确匹配 key。
-      const selector = oi < 26 ? String.fromCharCode(65 + oi) : o.key;
+      const letter = oi < 26 ? String.fromCharCode(65 + oi) : null;
+      // 第 27 项起的可逆紧凑别名：#序号。超长 key 直接展示会撑破 3000 字节平台
+      // 上限；别名经 parseConstrainedTextAnswer 映射回真实 key，不截断 key。
+      const alias = `#${oi + 1}`;
+      let selector = letter ?? o.key;
+      // 先按「key + 标签」实测字节；放不下标签时，超长 key 退化为紧凑别名。
+      const labelBudget = ASK_LINE_MAX_BYTES - askUtf8Bytes(`   ${selector}. `) - 2;
+      if (labelBudget < 16) selector = letter ?? alias;
+      const label = truncateAskUtf8(o.label ?? o.key, Math.max(8, ASK_LINE_MAX_BYTES - askUtf8Bytes(`   ${selector}. `) - 2));
       lines.push(`   ${selector}. ${label}`);
     });
   }
@@ -282,7 +291,7 @@ export function renderWecomAskChunks(snapshot: NativeGatewayAskSnapshot): string
   questions.forEach((q, i) => bodyLines.push(...askQuestionLines(q, i)));
 
   // 贪心把行打包成「正文分片」，为每片表头预留字节；单行已预先截断到可容纳。
-  const headerReserve = 64;
+  const headerReserve = 80;
   const bodyChunks: string[][] = [];
   let cur: string[] = [];
   let curBytes = 0;
@@ -330,7 +339,10 @@ function formJsonTemplate(questions: ReadonlyArray<{ input?: { type?: string }; 
   const values: Record<string, unknown> = {};
   questions.forEach((q, i) => {
     // broker 表单校验要求值为字符串：数字输入也给字符串 '0'，不能给 JSON number 0。
-    values[`q${i}`] = q.input?.type === 'number' ? '0' : (q.options?.[0]?.key ?? '文字');
+    // 选项 key 可能极长（合法但数千字节），模板只是填写示例；按字节截断占位，
+    // 避免把整条 /ask 指令撑过平台 3000 字节上限（真实值由用户按快照填写）。
+    const raw = q.input?.type === 'number' ? '0' : (q.options?.[0]?.key ?? '文字');
+    values[`q${i}`] = truncateAskUtf8(raw, 64);
   });
   return JSON.stringify(values);
 }
@@ -363,6 +375,13 @@ export function parseConstrainedTextAnswer(
     if (exactKey) return exactKey.key;
     const exactLabel = q.options.find(o => o.label === token || o.label.trim() === token.trim());
     if (exactLabel) return exactLabel.key;
+    // 第 27 项起的紧凑序号别名 #N（或裸 N），映射回真实 key。放在精确 key/label
+    // 之后：若某选项的 key 本身就是数字串，精确匹配优先。
+    const indexAlias = /^#?(\d{1,3})$/.exec(token);
+    if (indexAlias) {
+      const byIndex = q.options[Number(indexAlias[1]) - 1];
+      if (byIndex) return byIndex.key;
+    }
     // 仅在没有精确命中时才用 A-Z 位置别名。
     const upper = token.toUpperCase();
     if (/^[A-Z]$/.test(upper)) {

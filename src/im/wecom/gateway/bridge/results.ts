@@ -66,19 +66,27 @@ async function markTopicDone(bridge: WecomBridge, task: Task): Promise<void> {
       // 只要还有别的任务未交付，就不能把共享工单提前写成 done。
       const siblingActive = siblings.some(other => other !== task && !other.delivered);
       if (!siblingActive) {
-        // 终态聚合只写一次。terminalState/撤销/停止都取【最近终态任务】（按
-        // completedAt，与它有没有正文无关）：否则「t1 failed 有失败文案、t2
-        // completed 但静默无正文」会被「最近有正文」的 t1 拖回 closed。summary
-        // 才单独取最近一条非空结果，用于 Router 上下文。
-        const latestTerminal = [...siblings]
-          .sort((a, b) => (b.completedAt ?? 0) - (a.completedAt ?? 0))[0];
+        // 终态聚合只写一次。终态/撤销/停止必须全部来自【同一个最近终态任务】，
+        // 不能再 OR 当前收尾任务（较早任务的旧 stop/revoke 会覆盖较新成功）。
+        // 排序决胜：持久单调 terminalSeq → completedAt → createdAt → 在 state.tasks
+        // 中的插入顺序（同毫秒、无 seq 的本地终态也能确定性地让后受理者胜出）。
+        const orderIndex = new Map<Task, number>();
+        Object.values(bridge.state.tasks).forEach((t, i) => orderIndex.set(t, i));
+        const rankTerminal = (a: Task, b: Task): number =>
+          (b.terminalSeq ?? 0) - (a.terminalSeq ?? 0)
+          || (b.completedAt ?? 0) - (a.completedAt ?? 0)
+          || (b.createdAt ?? 0) - (a.createdAt ?? 0)
+          || (orderIndex.get(b) ?? 0) - (orderIndex.get(a) ?? 0);
+        const latestTerminal = [...siblings].sort(rankTerminal)[0] ?? task;
+        // summary 取最近一条非空结果，决胜规则与终态一致（含 terminalSeq），
+        // 否则同毫秒时旧失败文案会因稳定排序覆盖较新成功正文。
         const latestWithResult = [...siblings]
           .filter(other => other.result)
-          .sort((a, b) => (b.completedAt ?? 0) - (a.completedAt ?? 0))[0];
+          .sort(rankTerminal)[0];
         const summary = latestWithResult?.result || task.result || '';
-        const terminalState = latestTerminal?.turnTerminalState ?? task.turnTerminalState;
-        const revoked = latestTerminal?.revoked === true || task.revoked === true;
-        const stopped = latestTerminal?.stopRequested === true || task.stopRequested === true;
+        const terminalState = latestTerminal.turnTerminalState ?? task.turnTerminalState;
+        const revoked = latestTerminal.revoked === true;
+        const stopped = latestTerminal.stopRequested === true;
         // 只有真正 completed 才记 done；core/本地 failed 或 ACL 撤销记 closed；
         // 被停止/中断记 waiting。
         const status = revoked || terminalState === 'failed'

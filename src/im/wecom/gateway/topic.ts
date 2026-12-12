@@ -260,10 +260,13 @@ async function processWecomTopicEvent(
         topic_id: topicId,
         post_id: postId,
         reply_id_list: [replyId],
+        // 接口契约：type=0 按指定 ID 查询，type=1 分页全量；缺省被服务端拒绝。
+        type: 0,
       })
       : deps.request('get_post_list', {
         topic_id: topicId,
         post_id_list: [postId],
+        type: 0,
       })));
     const errcode = num(data.errcode);
     if (errcode) throw new Error(`${errcode} ${text(data.errmsg)}`);

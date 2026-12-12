@@ -865,7 +865,7 @@ describe('R11 P2-7/P3-8 ask UTF-8 字节分片与 >26 选项', () => {
     const chunks = renderWecomAskChunks(snap);
     expect(chunks.length).toBeGreaterThan(1);
     for (const c of chunks) {
-      expect(Buffer.byteLength(c, 'utf8')).toBeLessThanOrEqual(3000);
+      expect(Buffer.byteLength(c, "utf8")).toBeLessThanOrEqual(2900);
     }
     expect(chunks[chunks.length - 1]).toContain('/ask LONG');
     const all = chunks.join('\n');
@@ -885,9 +885,35 @@ describe('R11 P2-7/P3-8 ask UTF-8 字节分片与 >26 选项', () => {
     expect(all).toContain('opt29');
     expect(all).toContain('opt26');
     expect(chunks[chunks.length - 1]).toContain('/ask MANY');
-    for (const c of chunks) expect(Buffer.byteLength(c, 'utf8')).toBeLessThanOrEqual(3000);
+    for (const c of chunks) expect(Buffer.byteLength(c, "utf8")).toBeLessThanOrEqual(2900);
     expect(parseConstrainedTextAnswer(snap, 'opt29')).toEqual([['opt29']]);
     expect(parseConstrainedTextAnswer(snap, 'opt0')).toEqual([['opt0']]);
+  });
+
+  it('合法超长第 27 项 key 用紧凑 #序号 别名，分片不超 3000 字节且别名可逆', () => {
+    const longKey = `k${'x'.repeat(3004)}`;
+    const options = [
+      ...Array.from({ length: 26 }, (_, i) => ({ key: `o${i}`, label: `L${i}` })),
+      { key: longKey, label: '超长项' },
+    ];
+    const snap = {
+      ask: { askId: 'LONGKEY', nonce: 'n', questions: [{
+        prompt: '选', allowCustom: false, multiSelect: false, options,
+      }] },
+      origin: { sessionId: 's', turnId: 't' },
+    } as unknown as NativeGatewayAskSnapshot;
+    const chunks = renderWecomAskChunks(snap);
+    for (const c of chunks) {
+      expect(Buffer.byteLength(c, "utf8")).toBeLessThanOrEqual(2900);
+    }
+    const all = chunks.join('\n');
+    // 超长 key 不被原样拼进分片（会撑破上限），改为 #27 别名。
+    expect(all).not.toContain(longKey);
+    expect(all).toContain('#27');
+    expect(chunks[chunks.length - 1]).toContain('/ask LONGKEY');
+    // 别名与裸序号都能解析回真实长 key。
+    expect(parseConstrainedTextAnswer(snap, '#27')).toEqual([[longKey]]);
+    expect(parseConstrainedTextAnswer(snap, '27')).toEqual([[longKey]]);
   });
 });
 
@@ -1024,6 +1050,116 @@ describe('R11 P2-6 终态聚合', () => {
       expect(t.summary).toContain('任务失败');
       // 最近终态 t2 completed 仍贴 DONE。
       expect(postEmoji.mock.calls.some((c: any) => c[1] === 3)).toBe(true);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('较早任务的 stop/revoke 标志不能覆盖较新成功：旧 t1 最后收尾仍判 done', async () => {
+    const postEmoji = vi.fn(async () => {});
+    const { b, dir } = aggBridge(postEmoji);
+    try {
+      sibling(b, 't1', 'm1', {
+        result: '任务已停止。', turnTerminalState: 'interrupted',
+        stopRequested: true, completedAt: 100,
+      });
+      sibling(b, 't2', 'm2', {
+        result: '新答复', turnTerminalState: 'completed', completedAt: 200,
+      });
+      // 让较早的 t1 最后触发聚合。
+      await b.auxiliaryCards(b.state.tasks.t1);
+      expect(b.state.topicTickets!['topic-1'][0]!.status).toBe('done');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('同毫秒结束按单调终态序号决胜：t1 failed/t2 completed 判 done', async () => {
+    const postEmoji = vi.fn(async () => {});
+    const { b, dir } = aggBridge(postEmoji);
+    try {
+      sibling(b, 't1', 'm1', {
+        result: '任务失败或会话已失效，请使用 /restart 后重试。',
+        turnTerminalState: 'failed', completedAt: 1700000000000, terminalSeq: 1,
+      });
+      sibling(b, 't2', 'm2', {
+        result: '成功答复', turnTerminalState: 'completed',
+        completedAt: 1700000000000, terminalSeq: 2,
+      });
+      await b.auxiliaryCards(b.state.tasks.t2);
+      const t = b.state.topicTickets!['topic-1'][0]!;
+      expect(t.status).toBe('done');
+      expect(t.summary).toBe('成功答复');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('无序号同毫秒时按 state.tasks 插入顺序让后受理者胜出', async () => {
+    const postEmoji = vi.fn(async () => {});
+    const { b, dir } = aggBridge(postEmoji);
+    try {
+      sibling(b, 't1', 'm1', {
+        result: '失败文案', turnTerminalState: 'failed', completedAt: 123,
+      });
+      sibling(b, 't2', 'm2', {
+        result: '成功文案', turnTerminalState: 'completed', completedAt: 123,
+      });
+      await b.auxiliaryCards(b.state.tasks.t2);
+      expect(b.state.topicTickets!['topic-1'][0]!.status).toBe('done');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe('R12 P2 准入拒绝回滚幽灵工单 / 派发前锁终态', () => {
+  it('选仓失效拒绝后不留下 open 空工单，后续独立新帖不被 sticky 错投', async () => {
+    const dir = makeDir();
+    const reply = vi.fn(async () => {});
+    const b = new WecomBridge({
+      botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice'],
+      transport: { reply, send: vi.fn(async () => {}), sendCard: vi.fn(async () => {}), postEmoji: vi.fn(async () => {}) },
+      core: { trigger: vi.fn(), result: vi.fn(), interrupt: vi.fn(async () => {}) },
+      policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true, topicAgent: agentConfig }),
+    } as any);
+    const msg = topicMsg('post-1', 'm1', '第一条独立任务');
+    const route = b.routeForMessage(msg);
+    // 预置一个失效的选仓（revision 不匹配 / 目录不存在），使 admitTask 仓储拒绝。
+    b.state.native!.selectedRepos[route] = { name: 'gone', directory: '/no/such/repo-xyz', revision: 'stale' };
+    b.save();
+    try {
+      await b.receive(msg);
+      await new Promise(r => setTimeout(r, 10));
+      expect(Object.values(b.state.tasks)).toHaveLength(0);
+      // 路由预登记的新工单必须被回滚，不能残留 open 幽灵。
+      expect(Object.keys(b.state.topicTickets ?? {})).toHaveLength(0);
+      expect(reply.mock.calls.some((c: any) => String(c[1] ?? '').includes('选仓配置已变化'))).toBe(true);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('派发前撞 session lock 的任务按 failed 收口：closed 且无 DONE', async () => {
+    const dir = makeDir();
+    const postEmoji = vi.fn(async () => {});
+    const b = new WecomBridge({
+      botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice'],
+      transport: { reply: vi.fn(async () => {}), send: vi.fn(async () => {}), sendCard: vi.fn(async () => {}), postEmoji },
+      core: { trigger: vi.fn(), result: vi.fn(), interrupt: vi.fn(async () => {}) },
+      policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true, topicAgent: agentConfig }),
+    } as any);
+    b.state.topicTickets = { 'topic-1': [{
+      ticketId: 'T-1', topicId: 'topic-1', postId: 'p1', title: 't', status: 'open',
+      createdAt: 1, updatedAt: 1, lastRoutedAt: 1,
+    }] };
+    const msg = topicMsg('p1', 'm1', '任务', 'alice', 'r1');
+    const route = b.routeForMessage(msg);
+    b.state.routes[route] = 's-lock';
+    b.state.sessionLocks = { 's-lock': 'suspended' };
+    b.state.tasks.t1 = {
+      message: msg, route, streamId: 't1', createdAt: 1,
+      request: { target: {} },
+    } as any;
+    b.save();
+    try {
+      await b.tick(); await b.tick();
+      const task = b.state.tasks.t1;
+      expect(task.turnTerminalState).toBe('failed');
+      expect(task.completedAt).toBeTruthy();
+      const ticket = b.state.topicTickets!['topic-1'][0]!;
+      expect(ticket.status).toBe('closed');
+      expect(postEmoji.mock.calls.some((c: any) => c[1] === 3)).toBe(false);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

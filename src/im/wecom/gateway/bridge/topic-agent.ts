@@ -392,6 +392,29 @@ export function topicWorkerMessageId(ticket: WecomTopicTicket): string {
 }
 
 /**
+ * 在 topic 路由前快照工单表。路由对新帖的预登记（persist=false）本应只随
+ * Task 准入的同一次 save 落盘；若准入被拒，拒绝出口调用 rollbackTopicRoute
+ * 把本轮新建/重开/改时间的 mutation 整体撤销，避免留下没有 Task 的 open 幽灵
+ * 工单（随后被 sticky 错投）。lane 串行，快照只在单个作业内存活。
+ */
+export function snapshotTopicRoute(this: WecomBridge): void {
+  this.topicRouteRollback = JSON.parse(JSON.stringify(this.state.topicTickets ?? {})) as Record<string, unknown>;
+}
+
+/** 准入拒绝前回滚本轮路由 mutation（恢复到快照）；无快照时 no-op。 */
+export function rollbackTopicRoute(this: WecomBridge): void {
+  if (this.topicRouteRollback !== undefined) {
+    this.state.topicTickets = this.topicRouteRollback as WecomBridge['state']['topicTickets'];
+    this.topicRouteRollback = undefined;
+  }
+}
+
+/** Task 已 durable 受理：路由 mutation 正式随任务落盘，丢弃回滚快照。 */
+export function commitTopicRoute(this: WecomBridge): void {
+  this.topicRouteRollback = undefined;
+}
+
+/**
  * 模型用 `botmux send --topic-post` 建出工单帖后，显式受理一条确定性的
  * synthetic worker 任务，让新帖真正跑起来（帖子是任务容器，不能只建静态工单）。
  *
