@@ -97,6 +97,37 @@ describe('Antigravity native runtime model', () => {
     expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-next' });
   });
 
+  // Production Antigravity databases are WAL mode. A PASSIVE checkpoint ends
+  // the WAL generation and the next commit reuses the existing WAL slots, so the
+  // -wal size high-water mark (and inode/mtime/main-db change counter) can all
+  // return to the seeded signature while only the WAL header salt changes. The
+  // salt must be part of the signature or the switch is missed (#5085/#5091).
+  it('observes a WAL model switch across a generation reset when stat collides', async () => {
+    const db = database('native-a');
+    db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;');
+    insert(db, 1, 'model-first');
+    const databasePath = join(conversationsDir, 'native-a.db');
+    const walPath = `${databasePath}-wal`;
+    const pinnedSeconds = 1_700_000_000;
+    utimesSync(databasePath, pinnedSeconds, pinnedSeconds);
+    utimesSync(walPath, pinnedSeconds, pinnedSeconds);
+    const onRuntime = vi.fn();
+    startAntigravityCot('native-a', vi.fn(), { brainDir, onRuntime, pollIntervalMs: 10 });
+    expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-first' }, { seeded: true });
+
+    const walSizeAtSeed = statSync(walPath).size;
+    db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+    insert(db, 2, 'model-next');
+    // The reset generation reuses the WAL file's existing frames: size does not
+    // grow. Restore the exact seed mtimes so every stat/cc component collides.
+    utimesSync(databasePath, pinnedSeconds, pinnedSeconds);
+    utimesSync(walPath, pinnedSeconds, pinnedSeconds);
+    expect(statSync(walPath).size).toBe(walSizeAtSeed);
+
+    await vi.advanceTimersByTimeAsync(20);
+    expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-next' });
+  });
+
   it('keeps the historical model seeded when a DB-only write adds no metadata row', async () => {
     const db = database('native-a', 'model-first');
     db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;');

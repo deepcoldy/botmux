@@ -215,7 +215,8 @@ const SQLITE_HEADER_MAGIC = Buffer.from('SQLite format 3\0', 'latin1');
  * Read the SQLite file change counter from the database header (big-endian
  * uint32 at byte offset 24). In rollback-journal mode it is incremented on
  * every transaction that commits a change to the main database file and is
- * untouched by read-only opens/queries, so it is a monotonic commit token.
+ * untouched by read-only opens/queries, so it is a monotonic commit token for
+ * that journal mode.
  *
  * This closes a real detection hole in the stat-only signature below: a tiny
  * model-row commit can stay inside the same 4 KiB page (size unchanged) and be
@@ -226,8 +227,8 @@ const SQLITE_HEADER_MAGIC = Buffer.from('SQLite format 3\0', 'latin1');
  * SQLite and does not count as a database open. Returns undefined for a
  * non-SQLite / unreadable / truncated file (callers then rely on stat only).
  *
- * WAL-mode commits do not bump the main-file counter until checkpoint, but
- * append a full frame to `-wal`, whose size component already changes.
+ * WAL mode does not bump this main-file counter until checkpoint; WAL commits
+ * are covered by {@link readSqliteWalSalt} plus the `-wal` size stat.
  */
 function readSqliteChangeCounter(dbPath: string): number | undefined {
   let fd: number | undefined;
@@ -244,13 +245,42 @@ function readSqliteChangeCounter(dbPath: string): number | undefined {
   }
 }
 
+/**
+ * Read the two WAL header salt values (big-endian uint32 at bytes 16 and 20).
+ * SQLite rewrites both salts every time a WAL generation starts (after a
+ * checkpoint resets the WAL or the last connection closes and the file is
+ * recreated). They stay constant for every append within one generation, so
+ * unlike the `-wal` size they distinguish a reset-and-reuse sequence where the
+ * new generation's frame count (and therefore size high-water mark) happens to
+ * match the previous one. Production Antigravity databases run in WAL mode,
+ * which is why this token is required in addition to the change counter.
+ * Returns 'absent' when there is no WAL and 'short:<n>' for a truncated header.
+ */
+function readSqliteWalSalt(walPath: string): string {
+  let fd: number | undefined;
+  try {
+    fd = openSync(walPath, 'r');
+    const header = Buffer.alloc(32);
+    const bytesRead = readSync(fd, header, 0, header.length, 0);
+    if (bytesRead < 24) return `short:${bytesRead}`;
+    return `${header.readUInt32BE(16).toString(16)}-${header.readUInt32BE(20).toString(16)}`;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'absent' : 'unread';
+  } finally {
+    if (fd !== undefined) { try { closeSync(fd); } catch { /* best-effort */ } }
+  }
+}
+
 /** WAL commits need not change the main database. Sample before reading so a
  * concurrent commit cannot be cached as though that newer snapshot was read.
  * Exclude ctime: opening a WAL read-only may change that metadata without any
  * new database content, which would invalidate every successful cache read.
  *
- * The SQLite change counter is appended as a collision-proof commit token for
- * the rollback-journal case where size and mtimeNs both stay identical. */
+ * Three content tokens make the signature collision-proof across journal
+ * modes and WAL generation resets, where stat fields alone can coincide:
+ *   - `cc`: main-database change counter (monotonic per rollback commit);
+ *   - `ws`: WAL header salt (changes on every WAL generation reset);
+ *   - the `-wal` size/mtime stat (grows per frame within a generation). */
 export function antigravityRuntimeSignature(cliSessionId: string, opts?: { conversationsDir?: string }): string | undefined {
   const dbPath = antigravityRuntimeDbPath(cliSessionId, opts);
   if (!dbPath) return;
@@ -266,9 +296,11 @@ export function antigravityRuntimeSignature(cliSessionId: string, opts?: { conve
   };
   try {
     const dbSignature = signature(dbPath);
-    const walSignature = signature(dbPath + '-wal', true);
+    const walPath = `${dbPath}-wal`;
+    const walSignature = signature(walPath, true);
     const changeCounter = readSqliteChangeCounter(dbPath);
-    return `${dbSignature}|${walSignature}|cc=${changeCounter ?? 'na'}`;
+    const walSalt = readSqliteWalSalt(walPath);
+    return `${dbSignature}|${walSignature}|cc=${changeCounter ?? 'na'}|ws=${walSalt}`;
   } catch { return; }
 }
 
