@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { setHideLocalAddressesResolver } from '../src/im/lark/local-address-switch.js';
+import { scrubWorktreeNoticeText } from '../src/services/worktree-notice-privacy.js';
 import { t } from '../src/i18n/index.js';
 
 const mockedCreateSlashGroup = vi.fn();
@@ -241,6 +242,49 @@ describe('group-create-card form lifecycle & rendering', () => {
     const errCard = JSON.parse(buildGroupErrorCard('建群参数无效：bad', 'zh'));
     expect(errCard.header.template).toBe('red');
     expect(errCard.elements[0].text.content).toContain('建群参数无效：bad');
+  });
+
+  it('redacts the form prefill and dropdown labels for a group audience while keeping callback values raw', () => {
+    onTestFinished(setHideLocalAddressesResolver(() => true));
+    const scrub = (text: string, ...paths: Array<string | undefined>) =>
+      scrubWorktreeNoticeText('app-1', text, undefined, 'zh', paths);
+    const secretDir = '/srv/work/Secret TeamSuffix';
+    const scannedDir = '/srv/scan/Scanned DirSuffix';
+    const form = openGroupCreateForm({
+      creatorAppId: 'app-1', senderOpenId: 'ou_owner', larkAppIdsForGroup: ['app-1'],
+      groupArgs: { name: '群', body: '群', workingDir: secretDir }, appIdToName: {},
+      rootId: 'om_root', sourceChatId: 'oc_source', sourceChatType: 'group', sourceCommand: '/g',
+      selectedDir: secretDir,
+    });
+
+    // Arbitrary --dir not present in the dropdown: it only lives in the text input.
+    const card = JSON.parse(buildGroupCreateCard(form, [scannedDir], 'zh', scrub));
+    const serialized = JSON.stringify(card);
+    expect(serialized).not.toContain(secretDir);
+    expect(serialized).not.toContain('Secret TeamSuffix');
+    const formEl = card.elements.find((el: any) => el.tag === 'form');
+    const dirInput = formEl.elements.find((el: any) => el.name === 'group_dir');
+    expect(dirInput.default_value).toBeUndefined();
+    const dropdown = card.elements.find((el: any) => el.actions?.[0]?.tag === 'select_static' && el.actions[0].value?.action === 'group_create_dir').actions[0];
+    expect(dropdown.initial_option).toBeUndefined();
+    expect(dropdown.options[0].text.content).toBe(t('card.local_address.internal_file', undefined, 'zh'));
+    // The raw scanned dir survives only as the opaque callback value.
+    expect(dropdown.options[0].value).toBe(scannedDir);
+    expect(serialized).toContain(t('card.local_address.internal_file', undefined, 'zh'));
+  });
+
+  it('keeps the raw prefill/initial option for a non-redacting audience', () => {
+    const secretDir = '/srv/work/Secret TeamSuffix';
+    const form = openGroupCreateForm({
+      creatorAppId: 'app-1', senderOpenId: 'ou_owner', larkAppIdsForGroup: ['app-1'],
+      groupArgs: { name: '群', body: '群', workingDir: secretDir }, appIdToName: {},
+      rootId: 'om_root', sourceChatId: 'oc_dm', sourceChatType: 'p2p', sourceCommand: '/g',
+      selectedDir: secretDir,
+    });
+    const card = JSON.parse(buildGroupCreateCard(form, [secretDir], 'zh'));
+    const dropdown = card.elements[1].actions[0];
+    expect(dropdown.initial_option).toBe(secretDir);
+    expect(dropdown.options[0].text.content).toBe(formatGroupCreateDirLabels([secretDir])[0]);
   });
 });
 

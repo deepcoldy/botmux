@@ -6046,6 +6046,23 @@ describe('handleCommand', () => {
       expect(removeRepoWorktree).not.toHaveBeenCalled();
     });
 
+    it('redacts the /close wt inventory-read failure reason in a group', async () => {
+      onTestFinished(setHideLocalAddressesResolver(() => true));
+      const dbPath = '/srv/db/session-store/sessions.sqlite';
+      const ds = makeDaemonSession({ scope: 'thread', workingDir: receiptDir });
+      const deps = makeDeps(ds);
+      vi.mocked(isLinkedWorktree).mockResolvedValueOnce(true);
+      vi.mocked(sessionStore.findActiveSessionsByWorkingDirStrict)
+        .mockImplementationOnce(() => { throw new Error(`load failure at ${dbPath}`); });
+      await handleCommand('/close', ROOT_ID, makeLarkMessage('/close wt'), deps, LARK_APP_ID);
+      const reply = vi.mocked(deps.sessionReply).mock.calls.at(-1)![1] as string;
+      expect(reply).toContain('无法完整读取');
+      expect(reply).toContain('load failure');
+      expect(reply).not.toContain(dbPath);
+      expect(reply).not.toContain('/srv/db/session-store');
+      expect(reply).toContain(t('card.local_address.internal_file', undefined, 'zh'));
+    });
+
     it('`/close wt` asks for confirmation when other sessions share the worktree', async () => {
       const ds = makeDaemonSession({ scope: 'thread', workingDir: '/home/testuser/project-wt-task' });
       ds.session.workingDir = '/home/testuser/project-wt-task';
@@ -13921,6 +13938,26 @@ describe('handleCommand', () => {
       const conflictCard = JSON.parse(vi.mocked(conflictDeps.sessionReply).mock.calls[0][1] as string);
       expect(conflictCard.header.template).toBe('red');
       expect(conflictCard.elements[0].text.content).toContain('--card');
+    });
+
+    it('redacts the /g --card form prefill in a group while keeping callback values', async () => {
+      onTestFinished(setHideLocalAddressesResolver(() => true));
+      vi.mocked(existsSync).mockReturnValue(true);
+      const secret = '/srv/work/Card Prefill SecretSuffix';
+      const deps = makeDeps();
+      await handleCommand('/g', ROOT_ID,
+        makeLarkMessage(`/g 预填群 --dir "${secret}" --card`, { chatType: 'group' }), deps, LARK_APP_ID);
+      const [, body, type] = vi.mocked(deps.sessionReply).mock.calls[0]!;
+      expect(type).toBe('interactive');
+      const card = JSON.parse(body as string);
+      // Strip opaque callback value references; everything rendered/default must be clean.
+      const rendered = JSON.stringify(card, (key, value) =>
+        (key === 'value' || key === 'initial_option') ? undefined : value);
+      expect(rendered).not.toContain(secret);
+      expect(rendered).not.toContain('SecretSuffix');
+      expect(rendered).toContain(t('card.local_address.internal_file', undefined, 'zh'));
+      const formEl = card.elements.find((el: any) => el.tag === 'form');
+      expect(formEl.elements.find((el: any) => el.name === 'group_dir').default_value).toBeUndefined();
     });
 
     it('P2-1: in primary coordination mode --card is refused with a downgrade card and creates no group', async () => {

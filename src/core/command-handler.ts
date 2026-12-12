@@ -3944,7 +3944,7 @@ export async function handleCommand(
             } catch (err) {
               const reason = err instanceof Error ? err.message : String(err);
               logger.warn(`[${logTag}] worktree cleanup inventory unavailable: ${reason}`);
-              await sessionReply(rootId, `⚠️ 无法完整读取同 worktree 会话清单，已取消删除：${reason}`);
+              await sessionReply(rootId, `⚠️ 无法完整读取同 worktree 会话清单，已取消删除：${scrubCommandReceipt(reason, worktreeDir, ...attachedHostDiagnosticPaths(err))}`);
               break;
             }
             const untrustedSibling = siblingSessions.find(sibling =>
@@ -7606,7 +7606,7 @@ export async function handleCommand(
             appIdToName: Object.fromEntries(appIdToName),
             selectedDir: prefillCheck.workingDir,
           });
-          await sessionReply(rootId, buildGroupCreateCard(form, groupCreateDirOptions(creatorAppId), loc), 'interactive');
+          await sessionReply(rootId, buildGroupCreateCard(form, groupCreateDirOptions(creatorAppId), loc, scrubCommandReceipt), 'interactive');
           break;
         }
 
