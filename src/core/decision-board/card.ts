@@ -32,6 +32,13 @@ import {
 } from './model.js';
 import { decisionAskKey } from './ask-key.js';
 import { escapeNoticeMarkdown, noticeMarkdownLink } from './notice-card.js';
+import {
+  filterNonOriginThreadLinks,
+  groupItemsByOriginThread,
+  type OriginThreadGroup,
+  type OriginThreadItemInput,
+} from './origin-thread.js';
+import { nestBoardList } from './overview.js';
 import { BOARD_CARD_COLUMNS, BOARD_CARD_TIP_MAX_LENGTH, TASK_BOARD_STATES, resolveBoardCardConfig, type BoardCardConfig } from './task-board-config.js';
 
 export { decisionAskKey };
@@ -496,6 +503,399 @@ function taskPanel(title: string, elements: unknown[]): Record<string, unknown> 
   };
 }
 
+interface TaskOriginEntry extends OriginThreadItemInput {
+  entry: TaskEntry;
+}
+
+function orderTaskEntries(entries: readonly TaskEntry[], sort: Required<BoardCardConfig>['sort']): TaskEntry[] {
+  const field = sort.startsWith('created') ? 'createdAt' : 'updatedAt';
+  const sign = sort.endsWith('Asc') ? 1 : -1;
+  return [...entries].sort((a, b) => sign * (a.item[field] - b.item[field]) || a.item.seq - b.item.seq);
+}
+
+function toOriginThreadEntries(active: readonly TaskEntry[], allItems: readonly TaskEntry[]): TaskOriginEntry[] {
+  const bySeq = new Map(allItems.map(entry => [entry.item.seq, entry.item]));
+  return active.map(entry => {
+    const parent = entry.item.parentSeq !== undefined ? bySeq.get(entry.item.parentSeq) : undefined;
+    return {
+      seq: entry.item.seq,
+      ...(entry.item.parentSeq !== undefined ? { parentSeq: entry.item.parentSeq } : {}),
+      title: entry.item.title,
+      state: entry.item.state,
+      links: entry.links,
+      ...(parent ? { parent: { seq: parent.seq, title: parent.title } } : {}),
+      entry,
+    };
+  });
+}
+
+function buildOriginThreadUrl(
+  group: OriginThreadGroup<TaskOriginEntry>,
+  input: TaskBoardCardInput,
+  config: Required<BoardCardConfig>,
+): string | undefined {
+  if (group.unbound || !group.chatId || !group.threadId) return undefined;
+  const latest = config.threadJumpMode === 'latest';
+  return threadAppLink(
+    group.chatId,
+    group.threadId,
+    input.brand,
+    config.threadJumpMode,
+    latest ? input.threadPosition?.(group.threadId) : undefined,
+  );
+}
+
+function originGroupExpandedHeader(
+  group: OriginThreadGroup<TaskOriginEntry>,
+  input: TaskBoardCardInput,
+  config: Required<BoardCardConfig>,
+): Record<string, unknown> {
+  const titleText = clip(oneLine(group.title), 60);
+  const url = buildOriginThreadUrl(group, input, config);
+  const label = url ? noticeMarkdownLink(titleText, url) : escapeNoticeMarkdown(titleText);
+  const cell = taskLine(`**${label} · ${group.items.length}**`);
+  if (url && config.threadJumpMode === 'latest' && group.threadId) {
+    taskThreadRefs.set(cell, [group.threadId]);
+  }
+  return cell;
+}
+
+function originGroupCollapsedTitle(group: OriginThreadGroup<TaskOriginEntry>, locale: Locale): string {
+  const labels = BOARD_STATE_LABELS[locale === 'en' ? 'en' : 'zh'];
+  const summary = TASK_BOARD_STATES
+    .map(state => {
+      const count = group.items.filter(item => item.state === state).length;
+      return count ? `${labels[state]} ${count}` : '';
+    })
+    .filter(Boolean)
+    .join(' · ');
+  const titleText = clip(oneLine(group.title), 60);
+  return summary ? `${titleText} · ${group.items.length} · ${summary}` : `${titleText} · ${group.items.length}`;
+}
+
+function originGroupPanelLink(
+  group: OriginThreadGroup<TaskOriginEntry>,
+  input: TaskBoardCardInput,
+  config: Required<BoardCardConfig>,
+): Record<string, unknown> | undefined {
+  const url = buildOriginThreadUrl(group, input, config);
+  if (!url || !group.threadId) return undefined;
+  const en = input.locale === 'en';
+  const prefix = !input.stewardChatId
+    ? (en ? 'Topic' : '话题')
+    : group.isStewardChat
+      ? (en ? 'Original' : '原话题')
+      : (en ? 'Topic' : '话题');
+  const cell = taskLine(`${prefix} · ${noticeMarkdownLink(clip(oneLine(group.title), 60), url)}`);
+  if (config.threadJumpMode === 'latest') taskThreadRefs.set(cell, [group.threadId]);
+  return cell;
+}
+
+function compactOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Required<BoardCardConfig>): Record<string, unknown> {
+  const en = input.locale === 'en';
+  const active = input.items.filter(({ item }) => item.state !== 'done' && item.state !== 'closed');
+  const customEmpty = !active.length && (config.headerTip || config.showStats || config.footerTip);
+  const moreItems = (count: number) => en ? `${count} more` : `还有 ${count} 项`;
+  const moreTopics = (count: number) => en ? `${count} more topics` : `还有 ${count} 个原话题`;
+
+  const topElements = (bounded: boolean): unknown[] => {
+    const summaryUrl = bounded ? taskUrl(input.summaryUrl) : input.summaryUrl;
+    const all = config.showAll && summaryUrl ? ` · ${noticeMarkdownLink(en ? 'All' : '全部', summaryUrl)}` : '';
+    const elements: unknown[] = [taskLine(active.length || customEmpty
+      ? `📋 ${en ? `Unfinished ${active.length}` : `未完成 ${active.length}`}${all}`
+      : (en ? '📋 No unfinished tasks' : '📋 没有未完成的任务'))];
+    if (config.headerTip) elements.push(taskLine(escapeNoticeMarkdown(clip(config.headerTip, BOARD_CARD_TIP_MAX_LENGTH))));
+    if (config.showStats) elements.push(taskLine(taskStats(active, input.locale)));
+    if (customEmpty) elements.push(taskLine(en ? 'No unfinished tasks' : '没有未完成的任务'));
+    return elements;
+  };
+
+  if (!active.length) {
+    const elements = topElements(false);
+    if (config.footerTip) elements.push(taskLine(escapeNoticeMarkdown(clip(config.footerTip, BOARD_CARD_TIP_MAX_LENGTH))));
+    const emptyCard = taskShell(elements);
+    if (taskCardFits(emptyCard, input)) return emptyCard;
+    const bounded = topElements(true);
+    if (config.footerTip) bounded.push(taskLine(escapeNoticeMarkdown(clip(config.footerTip, BOARD_CARD_TIP_MAX_LENGTH))));
+    const boundedCard = taskShell(bounded);
+    if (taskCardFits(boundedCard, input)) return boundedCard;
+    return taskShell([taskLine(en ? '📋 No unfinished tasks' : '📋 没有未完成的任务')]);
+  }
+
+  const ordered = orderTaskEntries(active, config.sort);
+  const groups = groupItemsByOriginThread(toOriginThreadEntries(ordered, input.items), {
+    stewardChatId: input.stewardChatId,
+    locale: input.locale,
+  });
+  const nestedGroups = groups.map(group => ({ group, nested: nestBoardList(group.items) }));
+
+  const compactRow = (entry: TaskEntry, depth: number): Record<string, unknown> => {
+    const prefix = depth > 0 ? '└ ' : '';
+    const text = escapeNoticeMarkdown(clip(oneLine(entry.item.title), 160));
+    const titleCell = taskLine(`${prefix}${text} · ${taskDuration(entry.item.createdAt, input.now, input.locale)}`);
+    return {
+      tag: 'column_set', flex_mode: 'none',
+      columns: [
+        { tag: 'column', width: 'weighted', weight: 1, elements: [titleCell] },
+        { tag: 'column', width: 'auto', elements: [taskDoneButton(input, entry.item)] },
+      ],
+    };
+  };
+
+  const render = (groupLimit: number, firstGroupRowLimit?: number, bounded = false): Record<string, unknown> => {
+    const elements = topElements(bounded);
+    if (firstGroupRowLimit !== undefined) {
+      const first = nestedGroups[0]!;
+      elements.push(originGroupExpandedHeader(first.group, input, config));
+      for (const { item, depth } of first.nested.slice(0, firstGroupRowLimit)) {
+        elements.push(compactRow(item.entry, depth));
+      }
+      if (first.nested.length > firstGroupRowLimit) {
+        elements.push(taskLine(moreItems(first.nested.length - firstGroupRowLimit)));
+      }
+      if (nestedGroups.length > 1) {
+        elements.push(taskLine(moreTopics(nestedGroups.length - 1)));
+      }
+    } else {
+      for (const { group, nested } of nestedGroups.slice(0, groupLimit)) {
+        elements.push(originGroupExpandedHeader(group, input, config));
+        for (const { item, depth } of nested) {
+          elements.push(compactRow(item.entry, depth));
+        }
+      }
+      if (groupLimit < nestedGroups.length) {
+        elements.push(taskLine(moreTopics(nestedGroups.length - groupLimit)));
+      }
+    }
+    if (config.footerTip) elements.push(taskLine(escapeNoticeMarkdown(clip(config.footerTip, BOARD_CARD_TIP_MAX_LENGTH))));
+    return taskShell(elements);
+  };
+
+  const full = render(nestedGroups.length);
+  if (taskCardFits(full, input)) return full;
+
+  let keptGroups = 0;
+  for (let k = 1; k <= nestedGroups.length; k++) {
+    if (taskCardFits(render(k, undefined, true), input)) keptGroups = k;
+    else break;
+  }
+  if (keptGroups > 0) return render(keptGroups, undefined, true);
+
+  const firstLen = nestedGroups[0]!.nested.length;
+  let keptRows = 0;
+  for (let r = 1; r <= firstLen; r++) {
+    if (taskCardFits(render(1, r, true), input)) keptRows = r;
+    else break;
+  }
+  if (keptRows > 0) return render(1, keptRows, true);
+
+  const zeroFit = render(0, undefined, true);
+  if (taskCardFits(zeroFit, input)) return zeroFit;
+  return taskShell([taskLine(en ? `Unfinished ${active.length}; open the Dashboard board.` : `未完成 ${active.length} 项；到 Dashboard 看板查看。`)]);
+}
+
+function tableOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Required<BoardCardConfig>): Record<string, unknown> {
+  const en = input.locale === 'en';
+  const labels = BOARD_STATE_LABELS[en ? 'en' : 'zh'];
+  const active = input.items.filter(({ item }) => TASK_BOARD_STATES.some(state => state === item.state));
+  const columns = BOARD_CARD_COLUMNS.filter(column => config.columns.includes(column));
+  const topicLimits = new Map<number, number>();
+  const columnLabels = en ? { task: 'Task', status: 'Status', time: 'Time', threads: 'Topics', done: 'Done' }
+    : { task: '任务', status: '状态', time: '时间', threads: '话题', done: '完成' };
+  const columnSet = (cells: Record<string, unknown>[]) => ({
+    tag: 'column_set', flex_mode: 'none',
+    columns: cells.map((cell, index) => ({
+      tag: 'column',
+      ...(columns[index] === 'done' ? { width: 'auto' } : { width: 'weighted', weight: columns[index] === 'task' || columns[index] === 'threads' ? 3 : 2 }),
+      elements: [cell],
+    })),
+  });
+  const row = ({ item, links, itemUrl }: TaskEntry, depth: number, groupKey: string) => columnSet(columns.map(column => {
+    switch (column) {
+      case 'task': {
+        const indent = depth > 0 ? '└ ' : '';
+        return taskLine(`${indent}${noticeMarkdownLink(`#${item.seq}`, taskUrl(itemUrl))} ${escapeNoticeMarkdown(clip(oneLine(item.title), 160))}`);
+      }
+      case 'status':
+        return taskLine(`<text_tag color='${{ decide: 'orange', accept: 'purple', active: 'blue', waiting: 'neutral' }[item.state as typeof TASK_BOARD_STATES[number]]}'>${labels[item.state]}</text_tag>${item.stage ? `\n${escapeNoticeMarkdown(clip(oneLine(item.stage), 80))}` : ''}`);
+      case 'time':
+        return taskLine(`${en ? 'Updated' : '更新'} ${formatBoardClock(item.updatedAt, input.timeZone)}\n${en ? 'Elapsed' : '已进行'} ${taskDuration(item.createdAt, input.now, input.locale)}`);
+      case 'threads': {
+        const topics = filterNonOriginThreadLinks(links, groupKey);
+        const shown = topics.slice(0, topicLimits.get(item.seq) ?? topics.length);
+        const lines = shown.map((link, index) => {
+          const [chatId, threadId] = link.ref.trim().split('/');
+          const kind = !input.stewardChatId ? (en ? 'Topic' : '话题') : chatId === input.stewardChatId ? (en ? 'Original' : '原话题') : (en ? 'Dispatch' : '派发话题');
+          return `${kind} · ${noticeMarkdownLink(clip(oneLine(link.label ?? `${index + 1}`), 40), threadAppLink(chatId!, threadId!, input.brand, config.threadJumpMode, config.threadJumpMode === 'latest' ? input.threadPosition?.(threadId!) : undefined))}`;
+        });
+        if (shown.length < topics.length) lines.push(en ? `${topics.length - shown.length} more topics` : `还有 ${topics.length - shown.length} 个话题`);
+        const cell = taskLine(lines.join('\n') || '—');
+        if (config.threadJumpMode === 'latest' && shown.length) {
+          taskThreadRefs.set(cell, shown.map(link => link.ref.trim().split('/')[1]!));
+        }
+        return cell;
+      }
+      case 'done': return taskDoneButton(input, item);
+    }
+  }));
+
+  const all = config.showAll && taskUrl(input.summaryUrl) ? ` · ${noticeMarkdownLink(en ? 'All' : '全部', input.summaryUrl)}` : '';
+  const moreItems = (count: number) => en ? `${count} more` : `还有 ${count} 项`;
+  const moreTopics = (count: number) => en ? `${count} more topics` : `还有 ${count} 个原话题`;
+
+  const chromeTop = (): unknown[] => {
+    const elements: unknown[] = [taskLine(`📋 ${en ? `Unfinished ${active.length}` : `未完成 ${active.length}`}${all}`)];
+    if (config.headerTip) elements.push(taskLine(escapeNoticeMarkdown(clip(config.headerTip, BOARD_CARD_TIP_MAX_LENGTH))));
+    if (config.showStats) elements.push(taskLine(taskStats(active, input.locale)));
+    if (!active.length) elements.push(taskLine(en ? 'No unfinished tasks' : '没有未完成的任务'));
+    else elements.push(columnSet(columns.map(column => taskLine(`**${columnLabels[column]}**`))));
+    return elements;
+  };
+
+  if (!active.length) {
+    const elements = chromeTop();
+    if (config.footerTip) elements.push(taskLine(escapeNoticeMarkdown(clip(config.footerTip, BOARD_CARD_TIP_MAX_LENGTH))));
+    return taskShell(elements);
+  }
+
+  const ordered = orderTaskEntries(active, config.sort);
+  const groups = groupItemsByOriginThread(toOriginThreadEntries(ordered, input.items), {
+    stewardChatId: input.stewardChatId,
+    locale: input.locale,
+  });
+  const nestedGroups = groups.map(group => ({
+    group,
+    nested: nestBoardList(group.items),
+    collapsed: group.items.every(item => config.collapsedStates.includes(item.state as typeof TASK_BOARD_STATES[number])),
+  }));
+
+  const renderWhole = (groupLimit: number): Record<string, unknown> => {
+    const elements = chromeTop();
+    for (const { group, nested, collapsed } of nestedGroups.slice(0, groupLimit)) {
+      const children: unknown[] = [];
+      if (collapsed) {
+        const link = originGroupPanelLink(group, input, config);
+        if (link) children.push(link);
+      }
+      for (const { item, depth } of nested) {
+        children.push(row(item.entry, depth, group.key));
+      }
+      if (collapsed) elements.push(taskPanel(originGroupCollapsedTitle(group, input.locale), children));
+      else elements.push(originGroupExpandedHeader(group, input, config), ...children);
+    }
+    if (groupLimit < nestedGroups.length) {
+      elements.push(taskLine(moreTopics(nestedGroups.length - groupLimit)));
+    }
+    if (config.footerTip) elements.push(taskLine(escapeNoticeMarkdown(clip(config.footerTip, BOARD_CARD_TIP_MAX_LENGTH))));
+    return taskShell(elements);
+  };
+
+  const full = renderWhole(nestedGroups.length);
+  if (taskCardFits(full, input)) return full;
+
+  let keptGroups = 0;
+  for (let k = 1; k <= nestedGroups.length; k++) {
+    const candidate = renderWhole(k);
+    if (taskCardFits(candidate, input)) {
+      keptGroups = k;
+      continue;
+    }
+    if (countCardElements(candidate) <= TASK_BOARD_MAX_COMPONENTS) {
+      const target = nestedGroups[k - 1]!;
+      const saved = new Map<number, number | undefined>();
+      for (const { item } of target.nested) {
+        saved.set(item.seq, topicLimits.get(item.seq));
+        const count = filterNonOriginThreadLinks(item.entry.links, target.group.key).length;
+        if (count > 0) topicLimits.set(item.seq, count);
+      }
+      for (const { item } of target.nested) {
+        let limit = topicLimits.get(item.seq) ?? 0;
+        while (limit > 0 && !taskCardFits(renderWhole(k), input)) {
+          topicLimits.set(item.seq, --limit);
+        }
+        if (taskCardFits(renderWhole(k), input)) break;
+      }
+      if (taskCardFits(renderWhole(k), input)) {
+        keptGroups = k;
+        continue;
+      }
+      for (const [seq, prev] of saved) {
+        if (prev === undefined) topicLimits.delete(seq);
+        else topicLimits.set(seq, prev);
+      }
+    }
+    break;
+  }
+  if (keptGroups > 0) return renderWhole(keptGroups);
+
+  // Even the first origin-thread group alone exceeds the card budget: keep interactive rows inside it and fold overflow without nesting panels.
+  const first = nestedGroups[0]!;
+  const keptInFirst = new Set<number>();
+  const renderFirstPartial = (preview: number, usePanelForExpandedOverflow: boolean): Record<string, unknown> => {
+    const elements = chromeTop();
+    const children: unknown[] = [];
+    if (first.collapsed) {
+      const link = originGroupPanelLink(first.group, input, config);
+      if (link) children.push(link);
+    }
+    const overflow: Array<{ item: TaskOriginEntry; depth: number }> = [];
+    for (const rowItem of first.nested) {
+      if (keptInFirst.has(rowItem.item.seq)) children.push(row(rowItem.item.entry, rowItem.depth, first.group.key));
+      else overflow.push(rowItem);
+    }
+    if (overflow.length) {
+      const lines = columns.includes('task')
+        ? overflow.slice(0, preview).map(({ item, depth }) =>
+          `${depth > 0 ? '└ ' : ''}${noticeMarkdownLink(`#${item.seq}`, taskUrl(item.entry.itemUrl))} ${escapeNoticeMarkdown(clip(oneLine(item.title), 80))}`)
+        : [];
+      if (overflow.length > lines.length) lines.push(moreItems(overflow.length - lines.length));
+      const overflowBlock = taskLine(lines.join('\n'));
+      children.push(first.collapsed || !usePanelForExpandedOverflow
+        ? overflowBlock
+        : taskPanel(moreItems(overflow.length), [overflowBlock]));
+    }
+    if (first.collapsed) elements.push(taskPanel(originGroupCollapsedTitle(first.group, input.locale), children));
+    else elements.push(originGroupExpandedHeader(first.group, input, config), ...children);
+    if (nestedGroups.length > 1) {
+      elements.push(taskLine(moreTopics(nestedGroups.length - 1)));
+    }
+    if (config.footerTip) elements.push(taskLine(escapeNoticeMarkdown(clip(config.footerTip, BOARD_CARD_TIP_MAX_LENGTH))));
+    return taskShell(elements);
+  };
+
+  const usePanel = !first.collapsed && taskCardFits(renderFirstPartial(0, true), input);
+  if (taskCardFits(renderFirstPartial(0, usePanel), input)) {
+    for (const { item } of first.nested) {
+      keptInFirst.add(item.seq);
+      if (!taskCardFits(renderFirstPartial(0, usePanel), input)) {
+        if (countCardElements(renderFirstPartial(0, usePanel)) <= TASK_BOARD_MAX_COMPONENTS) {
+          let limit = filterNonOriginThreadLinks(item.entry.links, first.group.key).length;
+          while (limit > 0 && !taskCardFits(renderFirstPartial(0, usePanel), input)) {
+            topicLimits.set(item.seq, --limit);
+          }
+        }
+        if (!taskCardFits(renderFirstPartial(0, usePanel), input)) {
+          keptInFirst.delete(item.seq);
+          topicLimits.delete(item.seq);
+          break;
+        }
+      }
+    }
+    let preview = 0;
+    const overflowCount = first.nested.length - keptInFirst.size;
+    if (columns.includes('task') && overflowCount > 0) {
+      while (preview < overflowCount && taskCardFits(renderFirstPartial(preview + 1, usePanel), input)) {
+        preview++;
+      }
+    }
+    return renderFirstPartial(preview, usePanel);
+  }
+
+  const zeroFit = renderWhole(0);
+  if (taskCardFits(zeroFit, input)) return zeroFit;
+  return taskShell([taskLine(en ? `Unfinished ${active.length}; open the Dashboard board.` : `未完成 ${active.length} 项；到 Dashboard 看板查看。`)]);
+}
+
 function tableTaskBoardCard(input: TaskBoardCardInput, config: Required<BoardCardConfig>): Record<string, unknown> {
   const en = input.locale === 'en';
   const labels = BOARD_STATE_LABELS[en ? 'en' : 'zh'];
@@ -586,7 +986,12 @@ function tableTaskBoardCard(input: TaskBoardCardInput, config: Required<BoardCar
 export function buildTaskBoardCard(input: TaskBoardCardInput): Record<string, unknown> {
   if (input.retired) return compactTaskBoardCard(input);
   const config = resolveBoardCardConfig(input.boardCard);
-  if (config.layout === 'table') return tableTaskBoardCard(input, config);
+  if (config.layout === 'table') {
+    return config.groupBy === 'originThread'
+      ? tableOriginThreadTaskBoardCard(input, config)
+      : tableTaskBoardCard(input, config);
+  }
+  if (config.groupBy === 'originThread') return compactOriginThreadTaskBoardCard(input, config);
   return compactTaskBoardCard(input);
 }
 

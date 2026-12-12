@@ -571,4 +571,52 @@ describe('task board synchronization', () => {
     await new Promise(r => setTimeout(r, 60));
     expect(gatedSend).toHaveBeenCalledTimes(1);
   });
+
+  it('syncs group-header origin thread positions in table originThread mode (including collapsed panels) and handles done callbacks', async () => {
+    steward.boardCard = { layout: 'table', groupBy: 'originThread', columns: ['task', 'done'] };
+    const expanded = add('需要拍板的专题');
+    service.store().updateItem(APP, expanded.seq, {
+      state: 'decide',
+      links: [{ kind: 'thread', ref: 'oc_dm/omt_origin_expanded', label: '管家群对话' }],
+    });
+    const collapsed = add('进行中的专题');
+    service.store().updateItem(APP, collapsed.seq, {
+      state: 'active',
+      links: [{ kind: 'thread', ref: 'oc_dm/omt_origin_collapsed', label: '管家群对话' }],
+    });
+
+    loadPosition.mockImplementation(async (_app, threadId) => (threadId === 'omt_origin_expanded' ? 81 : 82));
+    await service.taskBoardCard!.refresh();
+
+    expect(sent).toHaveLength(1);
+    expect(loadPosition.mock.calls.map(c => c[1])).toEqual(['omt_origin_expanded', 'omt_origin_collapsed']);
+    expect(cardThreadPosition(sent[0]!.card, 'omt_origin_expanded')).toBe('81');
+    expect(cardThreadPosition(sent[0]!.card, 'omt_origin_collapsed')).toBe('82');
+
+    setDecisionCardService(service);
+    const panel = sent[0]!.card.body.elements.find((el: { tag: string }) => el.tag === 'collapsible_panel');
+    expect(panel).toBeTruthy();
+    expect(panel.elements[0].tag).toBe('markdown');
+    expect(panel.elements[0].content).toContain('open_thread_id=omt_origin_collapsed');
+    const rowEl = panel.elements.find((el: { tag: string }) => el.tag === 'column_set');
+    const value = rowEl.columns.at(-1).elements[0].behaviors[0].value;
+    expect(isBotmuxCardAction(value.action)).toBe(true);
+    const res = await handleDecisionCardAction({ operator: { open_id: 'ou_owner' }, action: { value }, context: { open_message_id: 'om_1' } } as any, APP);
+    expect(res.card.type).toBe('raw');
+    expect(service.store().getItem(APP, collapsed.seq)?.state).toBe('done');
+  });
+
+  it('syncs group-header origin thread positions in compact originThread mode when threadJumpMode is latest', async () => {
+    steward.boardCard = { layout: 'compact', groupBy: 'originThread', threadJumpMode: 'latest' };
+    const item = add('紧凑分组任务');
+    service.store().updateItem(APP, item.seq, {
+      links: [{ kind: 'thread', ref: 'oc_dm/omt_compact_origin', label: '管家群对话' }],
+    });
+    loadPosition.mockResolvedValue(95);
+    await service.taskBoardCard!.refresh();
+    expect(sent).toHaveLength(1);
+    expect(loadPosition).toHaveBeenCalledOnce();
+    expect(loadPosition.mock.calls.map(c => [c[0], c[1]])).toEqual([[APP, 'omt_compact_origin']]);
+    expect(cardThreadPosition(sent[0]!.card, 'omt_compact_origin')).toBe('95');
+  });
 });

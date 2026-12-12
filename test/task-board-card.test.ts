@@ -340,3 +340,338 @@ describe('task board card', () => {
     expect(callbacks(result)[0].seq).toBe(7);
   });
 });
+
+function hasNestedCollapsiblePanel(value: any, insidePanel = false): boolean {
+  if (!value || typeof value !== 'object') return false;
+  if (Array.isArray(value)) return value.some(item => hasNestedCollapsiblePanel(item, insidePanel));
+  const isPanel = value.tag === 'collapsible_panel';
+  if (isPanel && insidePanel) return true;
+  const nextInside = insidePanel || isPanel;
+  return Object.values(value).some(child => hasNestedCollapsiblePanel(child, nextInside));
+}
+
+function entryWith(
+  seq: number,
+  overrides: Partial<BoardItem> & { minutes?: number; links?: BoardLink[]; itemUrl?: string } = {},
+) {
+  const { minutes = 20, links = [], itemUrl, ...itemOverrides } = overrides;
+  return {
+    item: {
+      seq,
+      title: `任务 ${seq}`,
+      state: 'active',
+      options: [],
+      rev: 1,
+      createdAt: now - minutes * 60_000,
+      updatedAt: now,
+      stateAt: now,
+      ...itemOverrides,
+    } satisfies BoardItem,
+    links,
+    ...(itemUrl ? { itemUrl } : {}),
+  };
+}
+
+describe('task board card groupBy originThread', () => {
+  it('keeps groupBy: state 100% identical to default compact and table outputs', () => {
+    const items = [
+      entryWith(1, { minutes: 30, state: 'decide', links: [{ kind: 'thread', ref: 'oc_steward/omt_1', label: '管家群对话' }] }),
+      entryWith(2, { minutes: 20, state: 'active', links: [{ kind: 'thread', ref: 'oc_steward/omt_2', label: '管家群对话' }] }),
+      entryWith(3, { minutes: 10, state: 'waiting' }),
+    ];
+    expect(card(items, { stewardChatId: 'oc_steward', boardCard: { layout: 'compact', groupBy: 'state' } }))
+      .toEqual(card(items, { stewardChatId: 'oc_steward', boardCard: { layout: 'compact' } }));
+    expect(table(items, { groupBy: 'state' })).toEqual(table(items));
+  });
+
+  it('groups table items by origin thread, derives parent titles from generic labels, indents children, deduplicates origin link, and puts unbound last', () => {
+    const items = [
+      // Unbound item has newest updatedAt, yet must still be placed last.
+      entryWith(10, { title: '无话题独立任务', state: 'decide', updatedAt: now + 50_000 }),
+      // Origin thread 1: mixed decide + active => expanded; parent + 2 children; generic label "管家群对话".
+      entryWith(1, {
+        title: 'cultivation-rpg 审查', state: 'decide', updatedAt: now + 40_000,
+        itemUrl: 'https://dash.example/board/cli_s/1',
+        links: [{ kind: 'thread', ref: 'oc_steward/omt_1', label: '管家群对话' }],
+      }),
+      entryWith(21, {
+        parentSeq: 1, title: '[W1-U1] 宋风底座', state: 'active', updatedAt: now + 30_000,
+        itemUrl: 'https://dash.example/board/cli_s/21',
+        links: [
+          { kind: 'thread', ref: 'oc_steward/omt_1', label: '管家群对话' },
+          { kind: 'thread', ref: 'oc_exec/omt_exec1', label: '执行话题1' },
+        ],
+      }),
+      entryWith(22, {
+        parentSeq: 1, title: '[W1-U2] 联调验收', state: 'active', updatedAt: now + 20_000,
+        // Only has dispatch thread; inherits steward origin thread omt_1 from parent #1.
+        links: [{ kind: 'thread', ref: 'oc_exec/omt_exec2', label: '执行话题2' }],
+      }),
+      // Origin thread 2: all states in default collapsedStates (active/waiting) => single collapsible_panel.
+      entryWith(2, {
+        title: 'wuxing-duel 审查', state: 'active', updatedAt: now + 10_000,
+        links: [{ kind: 'thread', ref: 'oc_steward/omt_2', label: '管家群对话' }],
+      }),
+      entryWith(23, {
+        parentSeq: 2, title: '[W2-1] HUD 优化', state: 'waiting', updatedAt: now + 5_000,
+        links: [{ kind: 'thread', ref: 'oc_steward/omt_2', label: '管家群对话' }],
+      }),
+      // Ended item is ignored.
+      entryWith(99, { title: '已完成项', state: 'done', links: [{ kind: 'thread', ref: 'oc_steward/omt_done' }] }),
+    ];
+
+    const position = vi.fn((threadId: string) => ({ omt_1: 11, omt_2: 22, omt_exec1: 31, omt_exec2: 32 }[threadId]));
+    const result = table(items, { groupBy: 'originThread' }, { threadPosition: position });
+
+    expect(hasNestedCollapsiblePanel(result)).toBe(false);
+    expect(JSON.stringify(result)).not.toContain('管家群对话');
+    expect(JSON.stringify(result)).not.toContain('已完成项');
+
+    // Group 1 (expanded) header & nested rows:
+    const topMarkdowns = result.body.elements.filter((el: any) => el.tag === 'markdown').map((el: any) => el.content);
+    const group1Header = topMarkdowns.find((c: string) => c.includes('cultivation-rpg 审查'));
+    expect(group1Header).toBeTruthy();
+    expect(group1Header).toContain('open_thread_id=omt_1');
+    expect(group1Header).toContain('thread_position=11');
+    expect(group1Header).toContain('· 3');
+
+    // Top-level column_sets: [0] column headers, [1] #1, [2] #21, [3] #22, [4] #10 (unbound, last).
+    const topRows = rows(result);
+    expect(topRows).toHaveLength(5);
+    expect(topRows[1].columns[0].elements[0].content).toMatch(/^\[#1\]/);
+    expect(topRows[1].columns[0].elements[0].content).not.toContain('└ ');
+    expect(topRows[1].columns[3].elements[0].content).toBe('—'); // origin thread deduplicated away
+    expect(topRows[2].columns[0].elements[0].content).toMatch(/^└ \[#21\]/);
+    expect(topRows[2].columns[3].elements[0].content).toContain('派发话题');
+    expect(topRows[2].columns[3].elements[0].content).toContain('open_thread_id=omt_exec1');
+    expect(topRows[2].columns[3].elements[0].content).not.toContain('omt_1');
+    expect(topRows[3].columns[0].elements[0].content).toMatch(/^└ #22/);
+    expect(topRows[3].columns[3].elements[0].content).toContain('open_thread_id=omt_exec2');
+
+    // Group 2 (collapsed): single collapsible_panel with title + count + state summary, and origin link on first row.
+    const panels = result.body.elements.filter((el: any) => el.tag === 'collapsible_panel');
+    expect(panels).toHaveLength(1);
+    expect(panels[0].expanded).toBe(false);
+    expect(panels[0].header.title.content).toContain('wuxing-duel 审查 · 2');
+    expect(panels[0].header.title.content).toContain('进行中 1');
+    expect(panels[0].header.title.content).toContain('等待中 1');
+    expect(panels[0].elements[0].tag).toBe('markdown');
+    expect(panels[0].elements[0].content).toContain('open_thread_id=omt_2');
+    expect(panels[0].elements[0].content).toContain('thread_position=22');
+    const panelRows = panels[0].elements.filter((el: any) => el.tag === 'column_set');
+    expect(panelRows).toHaveLength(2);
+    expect(panelRows[0].columns[0].elements[0].content).toContain('#2');
+    expect(panelRows[0].columns[3].elements[0].content).toBe('—');
+    expect(panelRows[1].columns[0].elements[0].content).toMatch(/^└ #23/);
+    expect(panelRows[1].columns[3].elements[0].content).toBe('—');
+
+    // Unbound group must be after both bound groups.
+    const bodyTextOrder = result.body.elements.map((el: any) => JSON.stringify(el));
+    const idxGroup1 = bodyTextOrder.findIndex((s: string) => s.includes('cultivation-rpg 审查'));
+    const idxGroup2 = bodyTextOrder.findIndex((s: string) => s.includes('wuxing-duel 审查'));
+    const idxUnbound = bodyTextOrder.findIndex((s: string) => s.includes('未关联原话题'));
+    expect(idxGroup1).toBeLessThan(idxGroup2);
+    expect(idxGroup2).toBeLessThan(idxUnbound);
+
+    // taskBoardThreadIds tracks expanded header, collapsed panel header link, and non-origin row links.
+    const actualThreads = [...new Set([...JSON.stringify(result).matchAll(/open_thread_id=(omt_[\w-]+)/g)].map(m => m[1]!))];
+    expect(taskBoardThreadIds(result)).toEqual(actualThreads);
+    expect(taskBoardThreadIds(result)).toEqual(['omt_1', 'omt_exec1', 'omt_exec2', 'omt_2']);
+  });
+
+  it('truncates whole origin-thread groups under 180-component and 28KB budgets without splitting parent-child pairs', () => {
+    const items = Array.from({ length: 20 }, (_, g) => {
+      const parentSeq = g * 2 + 1;
+      const childSeq = g * 2 + 2;
+      const threadRef = `oc_steward/omt_g${g}`;
+      return [
+        entryWith(parentSeq, {
+          title: `专项 ${g + 1}`, state: g % 2 === 0 ? 'decide' : 'active',
+          updatedAt: now - g * 60_000,
+          links: [{ kind: 'thread', ref: threadRef, label: '管家群对话' }],
+        }),
+        entryWith(childSeq, {
+          parentSeq, title: `子项 ${g + 1}`, state: 'active',
+          updatedAt: now - g * 60_000 - 1_000,
+          links: [{ kind: 'thread', ref: threadRef, label: '管家群对话' }],
+        }),
+      ];
+    }).flat();
+
+    for (const locale of ['zh', 'en'] as const) {
+      const result = table(items, { groupBy: 'originThread' }, { locale });
+      expect(componentCount(result)).toBeLessThanOrEqual(180);
+      expect(requestBytes(result)).toBeLessThanOrEqual(28_000);
+      expect(hasNestedCollapsiblePanel(result)).toBe(false);
+
+      const renderedSeqs = new Set(callbacks(result).map(v => v.seq));
+      expect(renderedSeqs.size).toBeGreaterThan(0);
+      expect(renderedSeqs.size).toBeLessThan(40);
+      // Every group is rendered either completely (parent + child) or omitted completely.
+      let renderedGroups = 0;
+      for (let g = 0; g < 20; g++) {
+        const hasParent = renderedSeqs.has(g * 2 + 1);
+        const hasChild = renderedSeqs.has(g * 2 + 2);
+        expect(hasParent).toBe(hasChild);
+        if (hasParent) renderedGroups++;
+      }
+      expect(renderedGroups).toBeGreaterThan(0);
+      expect(renderedGroups).toBeLessThan(20);
+      const remaining = 20 - renderedGroups;
+      const expectedNotice = locale === 'en' ? `${remaining} more topics` : `还有 ${remaining} 个原话题`;
+      expect(result.body.elements.at(-1).content).toBe(expectedNotice);
+
+      // taskBoardThreadIds only includes retained visible groups and is invariant to max-int positions.
+      const actual = [...new Set([...JSON.stringify(result).matchAll(/open_thread_id=(omt_[\w-]+)/g)].map(m => m[1]!))];
+      expect(taskBoardThreadIds(result)).toEqual(actual);
+      expect(actual).toHaveLength(renderedGroups);
+      expect(taskBoardThreadIds(table(items, { groupBy: 'originThread' }, { locale, threadPosition: () => Number.MAX_SAFE_INTEGER }))).toEqual(actual);
+    }
+  });
+
+  it('never nests collapsible_panel even when a single collapsed or expanded origin-thread group exceeds 180 components or 28KB', () => {
+    const makeBigGroup = (state: BoardState, withBigDispatchLinks = false) => {
+      const dispatchLinks: BoardLink[] = withBigDispatchLinks
+        ? Array.from({ length: 16 }, (_, j) => ({
+          kind: 'thread', ref: `oc_${String(j).padEnd(60, 'x')}/omt_${'y'.repeat(60)}`, label: 'dispatch '.repeat(12),
+        }))
+        : [];
+      return Array.from({ length: 30 }, (_, i) => entryWith(i + 1, {
+        ...(i > 0 ? { parentSeq: 1 } : {}),
+        title: `大话题任务 ${i + 1}`,
+        state,
+        updatedAt: now - i * 1_000,
+        links: [{ kind: 'thread', ref: 'oc_steward/omt_huge', label: '管家群对话' }, ...dispatchLinks],
+      }));
+    };
+
+    for (const [state, bigLinks] of [['active', false], ['decide', false], ['active', true]] as const) {
+      const result = table(makeBigGroup(state, bigLinks), { groupBy: 'originThread' });
+      expect(componentCount(result)).toBeLessThanOrEqual(180);
+      expect(requestBytes(result)).toBeLessThanOrEqual(28_000);
+      expect(hasNestedCollapsiblePanel(result)).toBe(false);
+      expect(callbacks(result).length).toBeGreaterThan(0);
+      expect(callbacks(result).length).toBeLessThan(30);
+      expect(taskBoardThreadIds(result)).toContain('omt_huge');
+      const actual = [...new Set([...JSON.stringify(result).matchAll(/open_thread_id=(omt_[\w-]+)/g)].map(m => m[1]!))];
+      expect(taskBoardThreadIds(result)).toEqual(actual);
+    }
+  });
+
+  it('respects threadJumpMode top vs latest, hidden threads column, and English locale in originThread table mode', () => {
+    const items = [
+      entryWith(1, {
+        title: 'Alpha review', state: 'active', updatedAt: now + 20_000,
+        links: [
+          { kind: 'thread', ref: 'oc_steward/omt_alpha', label: 'steward chat' },
+          { kind: 'thread', ref: 'oc_exec/omt_disp', label: 'Worker' },
+        ],
+      }),
+      entryWith(2, { title: 'Unbound item', state: 'waiting', updatedAt: now + 30_000 }),
+    ];
+
+    const position = vi.fn(() => 55);
+    const topCard = table(items, { groupBy: 'originThread', threadJumpMode: 'top' }, { locale: 'en', threadPosition: position });
+    expect(position).not.toHaveBeenCalled();
+    expect(taskBoardThreadIds(topCard)).toEqual([]);
+    const panels = topCard.body.elements.filter((el: any) => el.tag === 'collapsible_panel');
+    expect(panels).toHaveLength(2);
+    expect(panels[0].header.title.content).toContain('Alpha review · 1 · In progress 1');
+    expect(panels[0].elements[0].content).toContain('Original · [Alpha review]');
+    expect(panels[1].header.title.content).toContain('No original topic · 1 · Waiting 1');
+
+    // Hiding the threads column still keeps the group header origin thread link tracked, while excluding dispatch threads.
+    const noThreadsCol = table(items, { groupBy: 'originThread', columns: ['task', 'done'] }, { locale: 'en', threadPosition: position });
+    expect(taskBoardThreadIds(noThreadsCol)).toEqual(['omt_alpha']);
+    expect(JSON.stringify(noThreadsCol)).toContain('thread_position=55');
+    expect(JSON.stringify(noThreadsCol)).not.toContain('omt_disp');
+  });
+
+  it('renders compact layout grouped by originThread with clickable group headers, thread tracking, child indents and budget pruning', () => {
+    const items = [
+      entryWith(10, { title: '无话题项', updatedAt: now + 50_000 }),
+      entryWith(1, {
+        title: '主任务 A', minutes: 120, updatedAt: now + 40_000,
+        links: [{ kind: 'thread', ref: 'oc_steward/omt_a', label: '管家群对话' }],
+      }),
+      entryWith(2, {
+        parentSeq: 1, title: '子任务 A1', minutes: 30, updatedAt: now + 30_000,
+        links: [{ kind: 'thread', ref: 'oc_steward/omt_a', label: '管家群对话' }],
+      }),
+      entryWith(3, {
+        title: '主任务 B', minutes: 60, updatedAt: now + 20_000,
+        links: [{ kind: 'thread', ref: 'oc_steward/omt_b', label: '原:专项 B' }],
+      }),
+    ];
+
+    const position = vi.fn((id: string) => (id === 'omt_a' ? 41 : 42));
+    const latestCompact = card(items, {
+      stewardChatId: 'oc_steward',
+      boardCard: { layout: 'compact', groupBy: 'originThread', threadJumpMode: 'latest' },
+      threadPosition: position,
+    });
+
+    expect(hasNestedCollapsiblePanel(latestCompact)).toBe(false);
+    expect(JSON.stringify(latestCompact)).not.toContain('管家群对话');
+    expect(taskBoardThreadIds(latestCompact)).toEqual(['omt_a', 'omt_b']);
+    expect(position).toHaveBeenCalledTimes(2);
+    const mdContents = latestCompact.body.elements.filter((el: any) => el.tag === 'markdown').map((el: any) => el.content);
+    expect(mdContents.some((c: string) => c.includes('[主任务 A]') && c.includes('open_thread_id=omt_a') && c.includes('thread_position=41') && c.includes('· 2'))).toBe(true);
+    expect(mdContents.some((c: string) => c.includes('[原:专项 B]') && c.includes('open_thread_id=omt_b') && c.includes('thread_position=42') && c.includes('· 1'))).toBe(true);
+    expect(mdContents.at(-1)).toContain('未关联原话题 · 1');
+
+    const r = rows(latestCompact);
+    expect(r).toHaveLength(4);
+    expect(left(r[0])).toContain('主任务 A · 2小时');
+    expect(left(r[1])).toMatch(/^└ 子任务 A1 · 30分钟/);
+    expect(left(r[2])).toContain('主任务 B · 1小时');
+    expect(left(r[3])).toContain('无话题项');
+    expect(callbacks(latestCompact).map(v => v.seq)).toEqual([1, 2, 3, 10]);
+
+    // Default compact threadJumpMode is 'top' => no threadPosition calls, empty taskBoardThreadIds.
+    position.mockClear();
+    const topCompact = card(items, {
+      stewardChatId: 'oc_steward',
+      boardCard: { layout: 'compact', groupBy: 'originThread' },
+      threadPosition: position,
+    });
+    expect(position).not.toHaveBeenCalled();
+    expect(taskBoardThreadIds(topCompact)).toEqual([]);
+
+    // Budget pruning in compact originThread mode: 35 groups => whole-group truncation under 180 components / 28KB.
+    const manyGroups = Array.from({ length: 35 }, (_, g) => entryWith(g + 1, {
+      title: `Compact Topic ${g + 1}`,
+      updatedAt: now - g * 1_000,
+      links: [{ kind: 'thread', ref: `oc_steward/omt_c${g}`, label: '管家群对话' }],
+    }));
+    const prunedEn = card(manyGroups, {
+      locale: 'en',
+      stewardChatId: 'oc_steward',
+      boardCard: { layout: 'compact', groupBy: 'originThread', threadJumpMode: 'latest' },
+    });
+    expect(componentCount(prunedEn)).toBeLessThanOrEqual(180);
+    expect(requestBytes(prunedEn)).toBeLessThanOrEqual(28_000);
+    const shownCount = rows(prunedEn).length;
+    expect(shownCount).toBeGreaterThan(0);
+    expect(shownCount).toBeLessThan(35);
+    expect(prunedEn.body.elements.at(-1).content).toBe(`${35 - shownCount} more topics`);
+    expect(taskBoardThreadIds(prunedEn)).toHaveLength(shownCount);
+
+    // Oversized single group in compact originThread mode keeps partial rows + remaining items notice.
+    const singleBigGroup = Array.from({ length: 40 }, (_, i) => entryWith(i + 1, {
+      title: `同话题任务 ${i + 1}`,
+      updatedAt: now - i * 1_000,
+      links: [{ kind: 'thread', ref: 'oc_steward/omt_one', label: '管家群对话' }],
+    }));
+    const prunedSingle = card(singleBigGroup, {
+      stewardChatId: 'oc_steward',
+      boardCard: { layout: 'compact', groupBy: 'originThread' },
+    });
+    expect(componentCount(prunedSingle)).toBeLessThanOrEqual(180);
+    expect(requestBytes(prunedSingle)).toBeLessThanOrEqual(28_000);
+    const keptSingle = rows(prunedSingle).length;
+    expect(keptSingle).toBeGreaterThan(0);
+    expect(keptSingle).toBeLessThan(40);
+    expect(prunedSingle.body.elements.at(-1).content).toBe(`还有 ${40 - keptSingle} 项`);
+  });
+});
