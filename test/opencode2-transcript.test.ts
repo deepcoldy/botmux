@@ -57,6 +57,30 @@ describe('OpenCode 2 authoritative turn completion', () => {
     expect(drainOpenCode2Session(source, result.newOffset).events).toEqual([]);
   });
 
+  it('reads parts when content is null (not only an empty array)', () => {
+    db.exec('CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, data TEXT)');
+    user();
+    row(2, 'assistant', { finish: 'stop', time: { completed: now }, content: null });
+    idle(3);
+    db.prepare('INSERT INTO session_part VALUES (?, ?, ?, ?, ?)')
+      .run('ses_own-2', 'ses_own', 0, 'text', JSON.stringify({ type: 'text', text: 'from parts' }));
+    const result = drainOpenCode2Session(source, -1);
+    expect(result.events.map(event => event.text)).toEqual([prompt, 'from parts']);
+    expect(result.newOffset).toBe(3);
+  });
+
+  it('degrades to inline content instead of stalling when session_part schema drifts', () => {
+    // Table exists but lacks the columns the reader expects (cross-version drift).
+    db.exec('CREATE TABLE session_part (message_id TEXT)');
+    user();
+    row(2, 'assistant', { finish: 'stop', time: { completed: now }, content: [] });
+    idle(3);
+    const result = drainOpenCode2Session(source, -1);
+    // Must not throw and must advance past the idle row, rather than freezing offset forever.
+    expect(result.newOffset).toBe(3);
+    expect(drainOpenCode2Session(source, result.newOffset).events).toEqual([]);
+  });
+
   it('does not settle on a completed tool-step preamble or a quiet long tool', () => {
     user(); answer(2, 'I will run a command', 'tool-calls');
     const result = drainOpenCode2Session(source, -1);

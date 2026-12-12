@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { opencodeDbPath } from './opencode-paths.js';
 import { openDatabaseSyncNow } from './sqlite-compat.js';
+import { logger } from '../utils/logger.js';
 import type { CodexBridgeEvent } from './codex-transcript.js';
 
 interface MessageRow {
@@ -8,6 +9,11 @@ interface MessageRow {
   type: string;
   seq: number;
   time_created: number;
+  data: string;
+}
+
+interface PartRow {
+  type: string;
   data: string;
 }
 
@@ -56,18 +62,31 @@ export function drainOpenCode2Session(
       'SELECT id,type,seq,time_created,data FROM session_message WHERE session_id = ? AND seq > ? ORDER BY seq LIMIT 10000',
     ).all(source.sessionId, offset) as MessageRow[];
     // OpenCode 2.5.1 把回复拆到 session_part，消息行只保留空 content。按消息读取正文和工具状态，跳过推理内容。
-    const readParts = rows.some(row => row.type === 'assistant')
-      && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_part'").get()
-      ? db.prepare("SELECT type,data FROM session_part WHERE message_id = ? AND session_id = ? AND type IN ('text', 'tool') ORDER BY ordinal")
-      : undefined;
+    // 只在表与列都符合预期时启用；schema 漂移（表在但列不同）时降级回内联 content，
+    // 不让 prepare 抛错把整条会话的游标永久卡死。
+    let readParts: ((messageId: string, sessionId: string) => PartRow[]) | undefined;
+    if (rows.some(row => row.type === 'assistant')) {
+      const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_part'").get();
+      if (table) {
+        try {
+          const stmt = db.prepare("SELECT type,data FROM session_part WHERE message_id = ? AND session_id = ? AND type IN ('text', 'tool') ORDER BY ordinal");
+          readParts = (messageId, sessionId) => stmt.all(messageId, sessionId) as PartRow[];
+        } catch (err) {
+          logger.warn('OpenCode 2 session_part schema unexpected; reading inline content only', err instanceof Error ? err.message : String(err));
+        }
+      }
+    }
     // 先解析整批记录，避免遇到损坏行或非对象载荷时提前确认或推进游标。
     const parsed = rows.map(row => {
       const data = JSON.parse(row.data);
       if (!data || typeof data !== 'object' || Array.isArray(data)) {
         throw new Error('non-object session_message data');
       }
-      if (row.type === 'assistant' && readParts && Array.isArray(data.content) && data.content.length === 0) {
-        const parts = readParts.all(row.id, source.sessionId) as { type: string; data: string }[];
+      // 2.5.1 观测到的是空数组；content 为 null/缺失的同类形状也回填，否则会发出空回复并推进游标丢正文。
+      const contentEmpty = data.content == null
+        || (Array.isArray(data.content) && data.content.length === 0);
+      if (row.type === 'assistant' && readParts && contentEmpty) {
+        const parts = readParts(row.id, source.sessionId);
         data.content = parts.map(part => {
           const value = JSON.parse(part.data);
           if (value?.type !== part.type || (part.type === 'text' && typeof value.text !== 'string')) {
@@ -138,7 +157,9 @@ export function drainOpenCode2Session(
       }
     }
     return { events, newOffset };
-  } catch {
+  } catch (err) {
+    // 不推进游标，下一轮重试；但必须留痕，避免一条永久损坏的分片让该会话回复静默停摆。
+    logger.warn('OpenCode 2 transcript drain failed; offset not advanced', source.sessionId, err instanceof Error ? err.message : String(err));
     return empty;
   } finally {
     try { db.close(); } catch { /* ignore */ }

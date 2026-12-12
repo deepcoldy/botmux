@@ -45,15 +45,41 @@ import { delay } from '../../utils/timing.js';
 
 const OPENCODE_PASTE_THRESHOLD = 150;
 
+/** OpenCode 2.5.1 的空输入框占位符是 `Ask anything…` 加一条轮换的引号示例
+ * （`Ask anything… "Fix broken tests"`）；窄屏会把示例截断到只剩开引号，极窄时
+ * 只剩前缀。只有这些精确形状算占位符：用户亲手输入的同前缀文字若接的不是引号
+ * 示例（如 `Ask anything… please review this`），是真草稿，必须拦住，否则 bot
+ * 正文会被追加到人工草稿后合并提交。 */
+function isOpenCode2ComposerPlaceholder(text: string): boolean {
+  const value = text.trimEnd();
+  return value === 'Ask anything…' || value.startsWith('Ask anything… "');
+}
+
+/** 从底边/模型行向上扫描输入框的 ┃ 内容行；遇到第一个非 ┃ 行即停止。 */
+function opencode2DraftRowsHaveText(rows: string[]): boolean {
+  for (const line of rows) {
+    const row = /^\s*┃\s*(.*)$/.exec(line);
+    if (!row) break;
+    if (row[1] && !isOpenCode2ComposerPlaceholder(row[1])) return true;
+  }
+  return false;
+}
+
 /** 2.5.1 的输入区在底边、模型行和空行上方。关闭弹窗后可能已经有人开始打字。 */
 export function openCode2ComposerHasDraft(viewport: string): boolean {
   const lines = stripAnsiScreenText(viewport).split(/\r?\n/).reverse();
+  // 不透明主题：底边 ╹▀▀… 是最稳的几何锚点（edge+1 是模型行，edge+2 是空 ┃ 分隔行）。
   const edge = lines.findIndex(line => /^\s*╹▀{8,}/.test(line));
-  if (edge < 0 || !/^\s*┃\s*$/.test(lines[edge + 2])) return false;
-  for (const line of lines.slice(edge + 3)) {
-    const row = /^\s*┃\s*(.*)$/.exec(line);
-    if (!row) break;
-    if (row[1] && !row[1].startsWith('Ask anything…')) return true;
+  if (edge >= 0 && /^\s*┃\s*$/.test(lines[edge + 2])) {
+    return opencode2DraftRowsHaveText(lines.slice(edge + 3));
+  }
+  // 透明主题（内置 lucent-orng 等 promptBg.a===0）按上游 prompt 组件把 ╹/▀ 渲染成
+  // 空格，底边整行消失；底边几何不成立时，改以最靠底的 `┃ Build …` 模型行为锚
+  // （model+1 是空 ┃ 分隔行，model+2 起是内容行），否则透明主题下人工草稿会被漏检，
+  // bot 正文会拼进草稿一起提交。
+  const model = lines.findIndex(line => /^\s*┃\s+Build(?:\s|$)/.test(line));
+  if (model >= 0 && /^\s*┃\s*$/.test(lines[model + 1])) {
+    return opencode2DraftRowsHaveText(lines.slice(model + 2));
   }
   return false;
 }
