@@ -82,11 +82,11 @@ function bindingCodexHome(binding: unknown): string | undefined {
 /**
  * Explicit instance bindings (`pool`/`default`/`goal`) are account allocations
  * born with the session, so their home is the durable authority. A `legacy`
- * binding is only a best-effort backfill synthesized from the bot's default
- * home by `legacyCodexInstanceBinding`; it does not read the session's real
- * frozen `cliConfigDir`. Letting it win would redirect a migrated custom-home
- * session away from the home that actually owns its history, so legacy
- * bindings keep the historical frozen-dir/profile fallback order.
+ * binding is a migration backfill for an existing historical session (older
+ * persisted rows may still hold a synthesized bot default home rather than the
+ * session's real frozen `cliConfigDir`). Keeping `legacy` out of this tier
+ * ensures migrated custom-home sessions always resolve via their frozen
+ * directory/profile fallback order.
  */
 function explicitBindingCodexHome(input: SessionCliConfigDirInput): string | undefined {
   if (input.cliId !== 'codex') return undefined;
@@ -106,11 +106,11 @@ function explicitBindingCodexHome(input: SessionCliConfigDirInput): string | und
  * a per-session launch snapshot's own dir (or its explicit null) is the
  * authority for `/cli`/Entry-Agent choices; the explicitly frozen session dir
  * and frozen Codex profile home follow. A `legacy` migration binding is not
- * used as a home source here at all: it is synthesized from the bot default
- * home rather than frozen with the session, so legacy sessions keep the
- * pre-change fallback order (the binding still only disables the Bot-dir
- * inheritance); a session that already froze its launch identity keeps the
- * root it froze (an unset dir means the CLI default was frozen for a
+ * used as a home source here: older persisted rows may carry a synthesized bot
+ * default home rather than the session's real frozen dir, so legacy sessions
+ * keep the frozen-dir/profile fallback order (the binding still only disables
+ * live Bot-dir inheritance); a session that already froze its launch identity
+ * keeps the root it froze (an unset dir means the CLI default was frozen for a
  * default-home session and must stay the default); only a never-frozen
  * ordinary session inherits the live Bot config dir. Adopted sessions and
  * pooled instance bindings never inherit the Bot dir.

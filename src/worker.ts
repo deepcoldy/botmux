@@ -2257,7 +2257,7 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     delete engineEnv.TRAEX_CODE_MODE_HOST_PATH;
     applySessionTagPathEnv(engineEnv, cfg.sessionTag);
     if (cfg.promptInjection === 'none') clearBotmuxPromptEnv(engineEnv);
-    applyCodexInstanceEnv(engineEnv, cfg.cliInstanceBinding);
+    applyCodexInstanceEnv(engineEnv, cfg.cliInstanceBinding, cfg);
     const configuredHome = validateCodexConfigHome(cfg);
     if (configuredHome) engineEnv.CODEX_HOME = configuredHome;
     if (cfg.cliId === 'codex') {
@@ -44411,7 +44411,8 @@ async function spawnCliBody(
     if (cfg.adoptMode || cfg.existingAppServerEndpoint || isWorkflowWorker() || !cfg.codexProfileHome) {
       throw new Error('Codex profile unsupported for adopted/external/workflow sessions or missing frozen home');
     }
-    if (cfg.cliInstanceBinding && realpathSync(cfg.cliInstanceBinding.codexHome) !== realpathSync(cfg.codexProfileHome)) {
+    if (cfg.cliInstanceBinding && cfg.cliInstanceBinding.source !== 'legacy'
+      && realpathSync(cfg.cliInstanceBinding.codexHome) !== realpathSync(cfg.codexProfileHome)) {
       throw new Error('Codex profile home does not match the frozen instance');
     }
     const profileCfg = { ...cfg, cliId: cfg.cliId as CliId };
@@ -47505,6 +47506,7 @@ async function spawnCliBody(
         botEnv: perBotInjectEnv,
         isolatedCodexHome: isolationBotHome && !claudeDataDir ? isolatedCodexHome : undefined,
         instanceBinding: cfg.cliInstanceBinding,
+        frozenCodexHome: configuredCodexHome ?? cfg.codexProfileHome,
       }),
     )
     : cfg.reasoningEffort;
@@ -48354,7 +48356,7 @@ async function spawnCliBody(
     else if (isolatedQoderHome) childEnv.QODER_CONFIG_DIR = canonicalizeForSandbox(isolatedQoderHome); // = <BOT_HOME>/qoder
     else childEnv.CODEX_HOME = canonicalizeForSandbox(isolatedCodexHome!);
   }
-  applyCodexInstanceEnv(childEnv, cfg.cliInstanceBinding);
+  applyCodexInstanceEnv(childEnv, cfg.cliInstanceBinding, cfg);
   if (cfg.codexProfile) {
     // Late re-validation reuses the probed capability (no extra --version/
     // --help execs) but re-reads the frozen profile files.
@@ -59817,7 +59819,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       if (msg.cliInstanceBinding && (msg.cliId !== 'codex' || msg.adoptMode || msg.existingAppServerEndpoint)) {
         throw new Error('Codex instance binding is incompatible with this worker init');
       }
-      applyCodexInstanceEnv(process.env, msg.cliInstanceBinding);
+      applyCodexInstanceEnv(process.env, msg.cliInstanceBinding, msg);
       // RPC can own the first turn before spawnCliBody starts its viewer. Pin
       // the shared observers and plugin paths before either launch path runs.
       const configuredCodexHome = validateCodexConfigHome({
