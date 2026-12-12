@@ -985,6 +985,25 @@ describe('a hand-over when the peer, the trust or the conversation changes under
     expect(n.bot(1).stopCancelledMentions.size).toBe(0);
   });
 
+  // The false arm of the merged guard reply: with no parked hand-over cancelled,
+  // the answer stays the original one-member sentence and gains no 转交 clause.
+  // Mutation: making the guard always append the clause turns this red.
+  it('keeps the plain other-member stop reply when no hand-over was cancelled', async () => {
+    const n = network();
+    setGroupMode(n, 1, true, EPOCH_A);
+    await n.greet(1);
+    await n.bot(1).receive(groupMessage('bob-plain', '帮我看看日志', 'bob', 'room'));
+    const bobTask = () => n.tasks(1).find(t => t.message.messageId === 'bob-plain');
+    expect(bobTask()).toBeDefined();
+    await n.bot(1).receive(groupMessage('stop-other-plain', '/stop', 'alice', 'room'));
+    await n.tickAll(2);
+    const stopAnswers = n.events.filter(e => e.kind === 'reply' && e.bot === 'target bot').map(e => e.text);
+    expect(stopAnswers).toContain('当前任务由其他成员发起，请由发起人停止任务。');
+    expect(stopAnswers.some(text => text.includes('已停止其他机器人转交过来的请求'))).toBe(false);
+    expect(bobTask()!.stopRequested).toBeFalsy();
+    expect(n.core(1).core.interrupt).not.toHaveBeenCalled();
+  });
+
   // A /stop that cancels the requester's own parked hand-over while her own
   // task holds the route: the task stop and the hand-over cancellation are both
   // stated in the one reply. The source side treats `cancelled` as silent, so
