@@ -4855,7 +4855,7 @@ describe('grok buildArgs', () => {
   });
 
   it('surfaces curated model choices for setup', () => {
-    expect(adapter.modelChoices).toEqual(['grok-4.6', 'grok-4.5']);
+    expect(adapter.modelChoices).toEqual(['grok-4.7', 'grok-4.7-build-fast', 'grok-4.6', 'grok-4.5']);
   });
 
   it('passes --reasoning-effort when configured', () => {

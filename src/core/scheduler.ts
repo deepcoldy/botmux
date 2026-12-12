@@ -638,6 +638,34 @@ export function getScheduleAuthorityRecord(
   return authorityStore.getRecord(effectiveAppId, id);
 }
 
+export function getSchedulePersonalRunAuthorization(id: string, appId: string):
+  import('./schedule-personal-run-authorization.js').SchedulePersonalRunAuthorizationSnapshot | undefined {
+  if (authorityUnavailable || !authorityStore?.isInitialized(appId)) return undefined;
+  return authorityStore.personalRunAuthorization(appId, id);
+}
+
+export function setSchedulePersonalRunAuthorization(id: string, appId: string,
+  input: import('./schedule-personal-run-authorization.js').SchedulePersonalRunAuthorizationUpdate):
+  import('./schedule-personal-run-authorization.js').SchedulePersonalRunAuthorizationSnapshot {
+  if (authorityUnavailable || !authorityStore?.isInitialized(appId)) throw new Error('schedule_authority_unavailable');
+  return authorityStore.setPersonalRunAuthorization(appId, id, input);
+}
+
+let afterPersonalDefinitionInvalidationTestHook: (() => void) | undefined;
+export function __setSchedulePersonalDefinitionInvalidationTestHook(hook?: () => void): void {
+  if (process.env.NODE_ENV !== 'test') throw new Error('schedule personal definition hook is test-only');
+  afterPersonalDefinitionInvalidationTestHook = hook;
+}
+
+export function invalidateSchedulePersonalRunAuthorizationForDefinitionChange(id: string, appId: string): void {
+  if (authorityUnavailable) throw new Error('schedule_authority_unavailable');
+  // Projection-only apps cannot hold a personal grant; preserve their legacy
+  // precondition toggle. An explicitly unavailable store still fails closed.
+  if (!authorityStore?.isInitialized(appId)) return;
+  authorityStore.invalidatePersonalRunAuthorizationForDefinitionChange(appId, id);
+  afterPersonalDefinitionInvalidationTestHook?.();
+}
+
 export function registerBackgroundExecution(job: import('./background-execution-policy.js').BackgroundExecutionRegistration): void {
   if (authorityUnavailable || !authorityStore) throw new Error('schedule_authority_unavailable');
   authorityStore.registerBackgroundExecution(job);
@@ -2926,11 +2954,14 @@ export function addTask(params: {
    *  request body). Recorded in the authority row's target_turn_id column only —
    *  not in the task JSON — and counted against maxTasksPerTurn. */
   directTurn?: { turnId: string; maxTasksPerTurn: number; maxLiveTasksPerOwner?: number };
+  /** Internal consent supplied by a verified human creation entry, never by a task body. */
+  personalRunAuthorizationActor?: import('./schedule-personal-run-authorization.js').SchedulePersonalRunActor;
   /** The live turn whose agent creates this task; the creation observer reads what that turn published. */
   creatingTurn?: ScheduleCreatingTurn;
 }): ScheduledTask {
   assertScheduleAuthorityAvailable();
-  if (audit?.directTurn && !(params.larkAppId && authorityStore?.isInitialized(params.larkAppId))) {
+  if ((audit?.directTurn || audit?.personalRunAuthorizationActor)
+    && !(params.larkAppId && authorityStore?.isInitialized(params.larkAppId))) {
     throw new Error('schedule_authority_unavailable');
   }
   const targets = params.chatIds === undefined
@@ -3022,7 +3053,7 @@ export function addTask(params: {
     model: params.model?.trim() || undefined,
     reasoningEffort: params.reasoningEffort,
     ...untilDoneConfig,
-  }, authoritativeCreateFor(params.larkAppId, audit?.directTurn));
+  }, authoritativeCreateFor(params.larkAppId, audit?.directTurn, audit?.personalRunAuthorizationActor));
   logger.info(`[scheduler] Added task "${task.name}" (${task.id}) — ${task.parsed.display}, next: ${task.nextRunAt ?? 'N/A'}`);
   try {
     createdObserver?.(task, audit?.creatingTurn);
@@ -3039,10 +3070,11 @@ export function addTask(params: {
 export function authoritativeCreateFor(
   appId: string | undefined,
   directTurn?: { turnId: string; maxTasksPerTurn: number; maxLiveTasksPerOwner?: number },
+  personalRunActor?: import('./schedule-personal-run-authorization.js').SchedulePersonalRunActor,
 ): ((task: ScheduledTask) => ScheduledTask) | undefined {
   assertScheduleAuthorityAvailable();
   return appId && authorityStore?.isInitialized(appId)
-    ? candidate => project(authorityStore!.createDirect(candidate, directTurn))
+    ? candidate => project(authorityStore!.createDirect(candidate, directTurn, personalRunActor))
     : undefined;
 }
 

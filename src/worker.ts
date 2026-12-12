@@ -28,6 +28,7 @@ import {
   RuntimeReservationRefusedError,
 } from './services/runtime-reservation.js';
 import { applyWorkerLaunchModel, takeCodexModelPinApply } from './core/worker-launch-model.js';
+import { composeRuntimeHookEnv, freezeRuntimeHostEnv, resolveAgentRuntime } from './core/agent-runtime.js';
 import { shouldDeferAutoCompactForAwaySummary, type AutoCompactMaintenanceMessage } from './core/auto-compact.js';
 import { readTraexEffortComposer, validateTraexTopicEffortRestart, type TraexTopicEffortRestart } from './utils/traex-session-effort.js';
 import { deploymentContinuationTemplate } from './services/deployment-continuation.js';
@@ -397,6 +398,7 @@ import { spawnHasStartupWork } from './core/initial-native-rename.js';
 import { validateCodexConfigHome } from './services/codex-config-home.js';
 import { botInjectedEnv, buildSessionChildEnv } from './core/env-policy.js';
 import { planChildSpawnEnv } from './core/child-spawn-env.js';
+import { prepareBytedcliTracePath } from './services/oncall-trace-bytedcli.js';
 import { claudeAdvisorRejectedModel, isExplicitClaudeAdvisorRejection, resolveClaudeAdvisorLaunch } from './services/claude-advisor-session.js';
 import { DSH_TUI_RESUME_ENV_KEYS, dshTuiResumeScope } from './core/dsh-tui-env.js';
 import { envPolicyRequiresColdStart, readEnvPolicyStamp, writeEnvPolicyStamp } from './services/env-policy-stamp.js';
@@ -1089,7 +1091,7 @@ import { CodexSubagentLimitTracker } from './services/codex-subagent-limit-track
 import { bridgeTurnOutcome, createUsageLimitTracker } from './utils/usage-limit-tracker.js';
 import { DirectSubmitBindingTracker } from './services/direct-submit-binding.js';
 import { uploadImageBuffer } from './utils/lark-upload.js';
-import { applyOncallTraceDirEnv, applySessionOwnerEnv, execEntriesWithCliIdentityShell, isCliIdentityPath, isManagedBotHomeQoderPath, redactChildEnv, scrubClaudeSessionMarkerEnv, scrubSessionCliHomeEnv } from './utils/child-env.js';
+import { applyOncallBytedcliTraceBinEnv, applyOncallTraceDirEnv, applySessionOwnerEnv, execEntriesWithCliIdentityShell, isCliIdentityPath, isManagedBotHomeQoderPath, redactChildEnv, scrubClaudeSessionMarkerEnv, scrubSessionCliHomeEnv } from './utils/child-env.js';
 import {
   combineSubmitCurrentFences,
   decideSubmitConfirmationAction,
@@ -2183,6 +2185,71 @@ async function codexLaunchReasoningEffort(
   return decision.effort;
 }
 
+const runtimePlugin = process.env.BOTMUX_RUNTIME_PLUGIN === 'off' ? undefined : process.env.BOTMUX_RUNTIME_PLUGIN;
+if (process.env.BOTMUX_RUNTIME_PLUGIN !== undefined) delete process.env.BOTMUX_RUNTIME_PLUGIN;
+
+function sessionBytedcliTracePath(
+  cfg: Extract<DaemonToWorker, { type: 'init' }>,
+  env: { PATH?: string; BOTMUX_DAEMON_IPC_PORT?: string },
+  sessionTemp: () => string,
+): string | undefined {
+  // Keep the broker and identity-bound command authoritative.
+  if (!cfg.oncallTraceBytedcli || !cfg.oncallTraceDir || cfg.protectedResults || cfg.bytedcliContainment
+    || capabilityOn(cfg.triggerUserAuth, 'bytecloud') || cfg.adoptMode || cfg.envUnset?.includes('PATH')
+    || !parseDaemonIpcPort(env.BOTMUX_DAEMON_IPC_PORT)) return undefined;
+  try {
+    return prepareBytedcliTracePath(sessionTemp(), dirname(fileURLToPath(import.meta.url)), env.PATH ?? '');
+  } catch {
+    log('[oncall-trace] bytedcli capture wrapper unavailable');
+    return undefined;
+  }
+}
+
+function applySpawnOncallBytedcliTracePath(
+  cfg: Extract<DaemonToWorker, { type: 'init' }>,
+  perBotInjectEnv: NodeJS.ProcessEnv,
+  childEnv: NodeJS.ProcessEnv,
+  sessionScratchDir: string,
+  opts: {
+    willReattachPersistent: boolean; remoteBackend: boolean; loopbackShared: boolean; launchPath?: string;
+    traceEnv?: NodeJS.ProcessEnv;
+  },
+): string | undefined {
+  const expectedLaunchPath = opts.launchPath;
+  applyOncallBytedcliTraceBinEnv(perBotInjectEnv);
+  applyOncallBytedcliTraceBinEnv(childEnv);
+  if (opts.traceEnv) applyOncallBytedcliTraceBinEnv(opts.traceEnv);
+  if (!cfg.oncallTraceBytedcli || opts.willReattachPersistent || opts.remoteBackend || !opts.loopbackShared) {
+    return expectedLaunchPath;
+  }
+  const currentPath = perBotInjectEnv.PATH ?? childEnv.PATH;
+  const tracePath = sessionBytedcliTracePath(cfg, {
+    PATH: currentPath, BOTMUX_DAEMON_IPC_PORT: childEnv.BOTMUX_DAEMON_IPC_PORT,
+  }, () => sessionScratchDir);
+  if (!tracePath) return expectedLaunchPath;
+  const traceBinDir = tracePath.split(delimiter)[0]!;
+  perBotInjectEnv.PATH = tracePath;
+  applyOncallBytedcliTraceBinEnv(perBotInjectEnv, traceBinDir);
+  applyOncallBytedcliTraceBinEnv(childEnv, traceBinDir);
+  if (opts.traceEnv) {
+    // TraeX/codex can set an explicit tool-shell PATH instead of inheriting
+    // the pane value. Keep the same trace -> identity -> original ordering.
+    if (opts.traceEnv.PATH !== undefined) {
+      opts.traceEnv.PATH = [traceBinDir,
+        ...opts.traceEnv.PATH.split(delimiter).filter(part => part !== traceBinDir)].join(delimiter);
+    }
+    applyOncallBytedcliTraceBinEnv(opts.traceEnv, traceBinDir);
+  }
+  // Identity wrappers may already have prepended their own directory. Accept
+  // the trace prepend only when the authorized trigger PATH remains the tail;
+  // an unrelated harness rewrite must still fail the final env equality check.
+  if (expectedLaunchPath !== undefined && currentPath !== undefined
+    && (currentPath === expectedLaunchPath || currentPath.endsWith(`:${expectedLaunchPath}`))) {
+    return tracePath;
+  }
+  return expectedLaunchPath;
+}
+
 async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): Promise<EngageOutcome> {
   if (cfg.bytedcliContainment && cfg.codexRpcInput) throw new Error('ByteCloud broker refuses host-side RPC model execution');
   followBotTraeHome(cfg);
@@ -2191,6 +2258,7 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     if (cfg.backendType === 'tmux') assertManagedTmuxInstanceIdentity(cfg);
   }
   if (!codexRpcEligible(cfg, { sandboxForced: sandboxEnabled() })) return 'not-engaged';
+  if (runtimePlugin !== undefined) throw new Error('Runtime plugin cannot wrap an RPC engine');
   if (cfg.codexProfile) throw new Error('Codex profile is not supported by the RPC app-server');
   const wantResume = cfg.resume === true && !!cfg.cliSessionId;
   stopCodexRpcEngine();
@@ -2253,7 +2321,8 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     // falls back to the default provider. Re-sanitized (crossed IPC).
     Object.assign(engineEnv, botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy));
     // Merge request overrides before applying host-owned runtime and session identity rules.
-    Object.assign(engineEnv, validatedLaunchEnv(cfg));
+    const launchEnv = validatedLaunchEnv(cfg);
+    Object.assign(engineEnv, launchEnv);
     delete engineEnv.TRAEX_CODE_MODE_HOST_PATH;
     applySessionTagPathEnv(engineEnv, cfg.sessionTag);
     if (cfg.promptInjection === 'none') clearBotmuxPromptEnv(engineEnv);
@@ -2310,6 +2379,15 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
       sessionId: cfg.sessionId, appId: cfg.larkAppId, brand: cfg.brand, userNative: larkUserNative(cfg.triggerUserAuth) });
     const protectedKeys = protectedMcpRedactedEnvKeys(cfg.protectedMcpPolicy);
     for (const key of protectedKeys) delete engineEnv[key];
+    applyOncallBytedcliTraceBinEnv(engineEnv);
+    if (cfg.oncallTraceBytedcli) {
+      const tracePath = sessionBytedcliTracePath(cfg, engineEnv,
+        () => ensureSessionTempDir(process.env.SESSION_DATA_DIR ?? config.session.dataDir, cfg.sessionId));
+      if (tracePath) {
+        engineEnv.PATH = tracePath;
+        applyOncallBytedcliTraceBinEnv(engineEnv, tracePath.split(delimiter)[0]);
+      }
+    }
     // The app-server stamps the level only on a fresh thread/start (a resume
     // sends none and restores the thread's own); judge it with this
     // app-server's binary and env before it gets there.
@@ -4991,6 +5069,7 @@ function observeAuthoritativeStructuredTurnStart(
     provisionalTaskStartedAtMs?: number;
     exactUserInputMatch?: boolean;
     sourceSessionId?: string;
+    sourceTurnId?: string;
     isLocal?: boolean;
     restoredFromJournal?: boolean;
   },
@@ -5032,6 +5111,16 @@ function observeAuthoritativeStructuredTurnStart(
     // earlier turn still owns the terminal capture. Adapter write receipts
     // alone cannot prove dequeue; this full-content match can.
     const userUuid = turn.userUuid;
+    if (lastInitConfig?.cliId === 'codex' && lastInitConfig.internalParentWaitEnabled
+      && !lastInitConfig.adoptMode && !codexRpcEngine && !lastInitConfig.existingAppServerEndpoint
+      && cliSessionId && turn.sourceTurnId && codexBridgeRolloutPath
+      // The previous terminal and the next whole input can share one drain.
+      // Capture advances later. Require the exact live queue object instead.
+      && codexBridgeQueue.peek().some(pending => pending === turn && pending.finalText === undefined)
+      && (currentBotmuxTurnId !== turn.turnId || currentBotmuxDispatchAttempt === turn.dispatchAttempt)
+      && !nativeSessionForkPending() && !turnTerminalEmitted(turn.turnId, turn.dispatchAttempt)) {
+      acknowledgeNativeInputConsumed(turn.turnId, 'codex_history_match', cliSessionId, turn.sourceTurnId, turn.dispatchAttempt);
+    }
     const belongsToBoundAntigravityTranscript = !!codexBridgeRolloutPath && !!userUuid
       && (userUuid.startsWith(`${codexBridgeRolloutPath}:`)
         || (userUuid.startsWith(`${codexBridgeRolloutPath}#antigravity-generation-`)
@@ -5202,6 +5291,10 @@ let cliSubmissionInFlight: {
   readyDeferred?: boolean;
   /** The transcript already showed an open turn when the prompt was hidden. */
   turnOpenWhenDeferred?: boolean;
+  /** Exact Codex-family bridge mark being written. Unlike bridgeTurnId (which
+   * also releases Claude's write hold), this is read-only identity evidence for
+   * the structured pre-start lease while the adapter await is still alive. */
+  structuredTurnId?: string;
   bridgeTurnId?: string;
 } | null = null;
 /** Last `cli_input_backlog` sent; undefined until module init completes. */
@@ -26064,6 +26157,12 @@ function codexBridgeIngest(opts: {
   }
   if (structuredBridgeIs('codex')) {
     const codex = result as CodexDrainResult;
+    if (lastInitConfig?.internalParentWaitEnabled && !codexRpcEngine && workerSessionEventScope) {
+      const binding = workerSessionEventScope.contextBinding();
+      if (binding) for (const event of codex.events) {
+        internalParentParkControl.codexInterrupted(event, workerSessionEventScope.worker.generation, binding.bindingId);
+      }
+    }
     codexServiceTierTracker.observe(codexBridgeRolloutPath, codex.latestThreadSettings);
     publishActiveRuntime({
       model: codex.latestModel ?? publishedActiveRuntime.model,
@@ -26226,7 +26325,17 @@ function codexBridgeIngest(opts: {
     && !structuredBridgeIs('antigravity')
     && (hasAssistantFinal || rolloutPredecessorSettled)
     && !traexNativeContinuationOpen) {
-    idleDetector?.fireIdle();
+    if (idleDetector?.isIdleNow?.() === true) {
+      // A screen-idle callback may be the caller draining this final. Its
+      // detector is already idle, so a nested fireIdle() would be discarded;
+      // if the enclosing ready is then rejected (for example by TraeX's human
+      // draft gate), reset() leaves no future edge on a static viewport. Defer
+      // the owed signal past that decision: an accepted idle stays deduped,
+      // while a rejected/reset one gets exactly one external re-evaluation.
+      deferFinalIdleSignal();
+    } else {
+      idleDetector?.fireIdle();
+    }
   } else if (opts.signalIdle === false
     && !structuredBridgeIs('antigravity')
     && (hasAssistantFinal || rolloutPredecessorSettled)
@@ -27621,6 +27730,23 @@ function structuredTurnHasFinalSendEvidence(turn: CodexPendingTurn): boolean {
  *  methods must never do this mutation invisibly: every removal funnels
  *  through this helper and drains ready output in the same call stack. */
 function pruneExpiredStructuredHeadsAndEmit(source: string): boolean {
+  // A slow adapter receipt can outlive STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS
+  // while writeInput still owns the exact mark. Expiring it here would retire a
+  // live turn before armInputDeliveryQuarantine() can attach its deferred
+  // recheck; that recheck would then be discarded as stale and never warn or
+  // release successors. Refresh only the current generation's exact attempt.
+  // A passed mark, another attempt, or a replaced/restarting generation keeps
+  // the ordinary stale-recheck and expiry fences.
+  const liveSubmission = typeof cliSubmissionInFlight !== 'undefined' ? cliSubmissionInFlight : null;
+  const liveStructuredTurnId = liveSubmission?.structuredTurnId;
+  if (liveSubmission && liveStructuredTurnId
+    && liveSubmission.generation === cliSpawnGeneration && !cliRestartInProgress) {
+    const liveDispatchAttempt = liveSubmission.item.dispatchAttempt;
+    codexBridgeQueue.refreshUnstartedHeadAttributionLease(undefined, undefined, turn =>
+      turn.turnId === liveStructuredTurnId
+      && turn.dispatchAttempt === liveDispatchAttempt
+      && !turn.passedBySuccessor);
+  }
   holdStructuredStartLeasesWhileCliStarting();
   holdStructuredStartLeasesWhileCliHoldsInput();
   holdStructuredStartLeaseWhileDriverAwaitsInput();
@@ -40664,6 +40790,12 @@ async function flushPending(): Promise<void> {
             cursorInputMarker,
           );
           if (bridgeTurnId) {
+            // Keep the exact mark attributable while this adapter await is alive.
+            // An unconfirmed TraeX result hands the same mark to its
+            // input-delivery quarantine in the synchronous result continuation.
+            if (cliSubmissionInFlight?.item === item) {
+              cliSubmissionInFlight.structuredTurnId = bridgeTurnId;
+            }
             if (msg !== logicalMsg) {
               codexBridgeQueue.setSubmittedInputText?.(bridgeTurnId, msg, item.dispatchAttempt);
             }
@@ -40800,6 +40932,11 @@ async function flushPending(): Promise<void> {
         log(`Discarded stale writeInput continuation turn=${item.turnId ?? '-'} attempt=${item.dispatchAttempt ?? '-'} generation=${writeGeneration} disposition=${disposition}`);
       };
       let result: Awaited<ReturnType<typeof writeAdapter.writeInput>> | undefined;
+      // An unconfirmed quarantinable write keeps its exact pre-start identity
+      // until armInputDeliveryQuarantine() below. settleSubmission() otherwise
+      // clears it before redriveRejectedStructuredReady(), whose synchronous
+      // prune can otherwise retire the mark in that write→quarantine gap.
+      let structuredQuarantineHandoffPending = false;
       let rpcTurnIdentity: CodexRpcTurnIdentity | undefined;
       let rpcTurnGeneration: RpcTurnGeneration | undefined;
       let rpcContext: PreparedTraexNativeContext | undefined;
@@ -41624,7 +41761,10 @@ async function flushPending(): Promise<void> {
         }
         break;
       } finally {
-        settleSubmission(item, result?.submitted === true);
+        structuredQuarantineHandoffPending = result?.submitted === false
+          && !result.failureReason && !recoveryFailureReason && normalWritePrepared
+          && writeAdapter.quarantineUnconfirmedSubmits === true && !!bridgeTurnId;
+        if (!structuredQuarantineHandoffPending) settleSubmission(item, result?.submitted === true);
       }
       if (guardTraexFirstAdmission && result?.submitted === true) {
         traexFirstSubmitConfirmed = true;
@@ -41767,6 +41907,10 @@ async function flushPending(): Promise<void> {
         if (!result.failureReason && !recoveryFailureReason && submissionBackend) {
           deliveryQuarantine = armInputDeliveryQuarantine(submissionBackend, item, msg, result.recheck);
           if (deliveryQuarantine) inflightInputs.forget(item);
+        }
+        if (structuredQuarantineHandoffPending) {
+          structuredQuarantineHandoffPending = false;
+          settleSubmission(item, false);
         }
         const codexAppSafeNonSubmission = result.submissionDisposition === 'untouched'
           || result.submissionDisposition === 'flushed_invalid';
@@ -44393,6 +44537,10 @@ async function spawnCliBody(
   opts: Parameters<typeof spawnCli>[1] = {},
 ): Promise<SpawnEffectiveInitialPrompt<CodexAppTurnInput>> {
   const launchEnv = validatedLaunchEnv(cfg);
+  if (runtimePlugin !== undefined && (cfg.adoptMode || cfg.existingAppServerEndpoint
+    || (cfg.backendType !== 'pty' && cfg.backendType !== 'tmux'))) {
+    throw new Error('Runtime plugin requires a fresh local PTY or tmux launch');
+  }
   const harnessEnv = launchEnv ? { ...cfg.env, ...launchEnv } : cfg.env;
   resetAntigravityNativeQuotaLog();
   activeTransientRateLimit = undefined;
@@ -47772,6 +47920,17 @@ async function spawnCliBody(
       denyPaths,
     });
   })();
+  // Codex/TraeX serialize shellSubprocessEnv into buildArgs synchronously.
+  // Establish the trace locator and explicit tool-shell PATH before that read.
+  void applySpawnOncallBytedcliTracePath(cfg, perBotInjectEnv, {
+    PATH: buildArgsBaseEnv.PATH, BOTMUX_DAEMON_IPC_PORT: process.env.BOTMUX_DAEMON_IPC_PORT,
+  }, sessionScratchDir, {
+    willReattachPersistent,
+    remoteBackend: isRemoteBackendType(effectiveBackendType),
+    loopbackShared: spawnNetworkShape.loopbackShared,
+    launchPath: launchEnv?.PATH,
+    traceEnv: identityShellEnv,
+  });
   const args = cliAdapter.buildArgs({
     sessionId: effectiveAdapterSessionId,
     resume: effectiveResume,
@@ -48523,6 +48682,15 @@ async function spawnCliBody(
       perBotInjectEnv.SHELL = childEnv.SHELL!;
     }
   }
+  // Reassert the pane ordering after the identity wrapper's own prepend. The
+  // earlier call above already covered buildArgs' serialized shell environment.
+  const expectedLaunchPath = applySpawnOncallBytedcliTracePath(cfg, perBotInjectEnv, childEnv, sessionScratchDir, {
+    willReattachPersistent,
+    remoteBackend: isRemoteBackendType(effectiveBackendType),
+    loopbackShared: spawnNetworkShape.loopbackShared,
+    launchPath: launchEnv?.PATH,
+    traceEnv: identityShellEnv,
+  });
   const perBotInjectKeys = Object.keys(perBotInjectEnv);
   if (perBotInjectKeys.length) log(`Injecting ${perBotInjectKeys.length} per-bot env var(s): ${perBotInjectKeys.join(', ')}`);
   const hermesUsesBotmuxSessionProfile = basename(effectiveCliPathOverride ?? '') === 'hermes-botmux-session';
@@ -50681,10 +50849,34 @@ async function spawnCliBody(
   let programStatusRelayLaunched = false;
   let scopePayloadLauncherActive = false;
   try {
+    let runtime: Awaited<ReturnType<typeof resolveAgentRuntime>> | undefined;
+    if (runtimePlugin !== undefined) {
+      if (willReattachPersistent || codexRpcEngine || (effectiveBackendType !== 'pty' && effectiveBackendType !== 'tmux')) {
+        throw new Error('Runtime plugin cannot replace this launch');
+      }
+      // Give the hook the composed baseline (child env + policy-filtered
+      // per-bot env) so a normal wrapper can forward it; its returned env is
+      // the final one (allowlist sandboxes may shrink it). Re-pin the
+      // authenticated host identity/routing keys afterwards so the plugin
+      // cannot forge or drop them.
+      const hookEnv = composeRuntimeHookEnv(childEnv, perBotInjectEnv);
+      runtime = await resolveAgentRuntime(runtimePlugin, {
+        cliId: effectiveCliId,
+        bin: spawnBin,
+        args: [...spawnArgs],
+        cwd: spawnCwd,
+        env: hookEnv,
+      });
+      if (closeRequested) throw new CliSpawnSupersededError();
+      ({ bin: spawnBin, args: spawnArgs, cwd: spawnCwd } = runtime);
+    }
     if (spawnGeneration !== cliSpawnGeneration) throw new CliSpawnSupersededError();
     prepareFreshCodexAppControlBootstrap(cfg, !!persistentSessionName);
     if (codexAppControlBootstrapPathForSpawn) {
       childEnv[CODEX_APP_CONTROL_BOOTSTRAP_ENV] = codexAppControlBootstrapPathForSpawn;
+      // The runtime plugin owns the final env, so also re-assert this host
+      // bootstrap path onto it when it replaced the baseline.
+      if (runtime) runtime.env[CODEX_APP_CONTROL_BOOTSTRAP_ENV] = codexAppControlBootstrapPathForSpawn;
     }
     if (!cfg.adoptMode && !willReattachPersistent && !isRemoteBackendType(effectiveBackendType)) {
       // Wrap the command executed INSIDE the pane, not `tmux new-session`.
@@ -50769,6 +50961,7 @@ async function spawnCliBody(
     for (const key of protectedMcpEnvKeys) {
       delete childEnv[key];
       delete perBotInjectEnv[key];
+      if (runtime) delete runtime.env[key];
     }
     // The exact three values handed to backend.spawn(). A FRESH dsh-tui launch
     // must not inherit the launcher's DSH_TUI_RESUME_* markers (daemon env, this
@@ -50780,8 +50973,10 @@ async function spawnCliBody(
     if (cfg.bytedcliContainment) {
       scrubBytedcliBrokerEnv(childEnv, true);
       scrubBytedcliBrokerEnv(perBotInjectEnv);
+      if (runtime) scrubBytedcliBrokerEnv(runtime.env, true);
     }
-    if (launchEnv && Object.entries(launchEnv).some(([key, value]) => perBotInjectEnv[key] !== value)) {
+    if (launchEnv && Object.entries(launchEnv).some(([key, value]) =>
+      perBotInjectEnv[key] !== (key === 'PATH' ? expectedLaunchPath : value))) {
       throw new Error('Trigger environment overrides conflict with the harness launch configuration');
     }
     const protectedSpawnEnvKeys = [
@@ -50792,6 +50987,14 @@ async function spawnCliBody(
     const spawnEnvPlan = planChildSpawnEnv({
       baseEnv: childEnv,
       botEnv: perBotInjectKeys.length ? perBotInjectEnv : undefined,
+      // For a runtime plugin the hook's returned env is the operator-chosen
+      // final baseline; re-pin the host control contract (identity/routing/
+      // binding/git channel) from the fully stamped+scrubbed childEnv. The
+      // planner then drops the per-bot layer: it was already offered via
+      // input.env, and re-layering it would (a) re-apply a stricter policy
+      // filter and (b) resurrect vars the plugin removed in pre-spawn
+      // consumers that merge childEnv + injectEnv.
+      runtimeEnv: runtime ? freezeRuntimeHostEnv(runtime.env, childEnv) : undefined,
       envUnset: filterAppliedAdapterEnvUnset(cfg.envUnset, protectedSpawnEnvKeys),
       scope: dshTuiResumeScope({
         resume: effectiveResume,
@@ -50834,7 +51037,7 @@ async function spawnCliBody(
         ttadkModel: cfg.model,
         ttadkUseDefaultModelFlag,
       });
-      capturedSpawnCommand = cfg.triggerEnv || cfg.envPolicy?.mode === 'strict' ? null : buildReproduceCommand({
+      capturedSpawnCommand = runtime || cfg.triggerEnv || cfg.envPolicy?.mode === 'strict' ? null : buildReproduceCommand({
         backendType: effectiveBackendType,
         bin: reproduceLaunch.bin,
         args: reproduceLaunch.args,
@@ -50990,9 +51193,14 @@ async function spawnCliBody(
           cwd: spawnCwd,
           cols: inheritedPtyGrid?.cols ?? PTY_COLS,
           rows: inheritedPtyGrid?.rows ?? PTY_ROWS,
+          // For a runtime plugin spawnEnvPlan.childEnv is the plugin's final,
+          // host-refrozen env (the hook received the composed baseline and chose
+          // what to keep). Do not re-layer injectEnv here: that would apply a
+          // second, stricter policy filter (e.g. dropping an inherit bot's
+          // explicit GITHUB_TOKEN). Per-bot env was already offered via input.env.
           env: spawnEnvPlan.childEnv as Record<string, string>,
-          injectEnv: spawnEnvPlan.injectEnv,
-          gitConfigPairs,
+          injectEnv: runtime ? undefined : spawnEnvPlan.injectEnv,
+          gitConfigPairs: runtime ? undefined : gitConfigPairs,
           // Already removed from childEnv; shell-wrapped backends also `env -u`
           // them after the pane's rcfile / terminal-server env (session env
           // overlay). This includes both session-overlay removals and
@@ -51000,11 +51208,11 @@ async function spawnCliBody(
           // markers this spawn must not inherit (child-spawn-env.ts).
           unsetEnv: spawnEnvPlan.unsetEnv,
           protectedUnsetEnv: protectedMcpEnvKeys,
-          launchShell: lastInitConfig?.launchShell,
+          launchShell: runtime ? undefined : lastInitConfig?.launchShell,
           // tmux reads the pane's launch argv from a private file here instead of
           // its ~16 KB command line (pane-launch.ts).
           paneLaunchDir: paneLaunchDir(config.session.dataDir, cfg.sessionId),
-          strictEnv: cfg.envPolicy?.mode === 'strict',
+          strictEnv: !!runtime || cfg.envPolicy?.mode === 'strict',
           strictEnvReattach: willReattachPersistent,
           ...(credentialSourceFiles ? { expectedReattach: willReattachPersistent } : {}),
           remoteResumeMode: cfg.remoteResumeMode,
@@ -55695,7 +55903,12 @@ var term=new Terminal({
     green:'#9ece6a',yellow:'#e0af68',blue:'#7aa2f7',magenta:'#bb9af7',
     cyan:'#7dcfff',white:'#a9b1d6'},
   fontSize:_wbAutoFontSize(_wbTerminalWidth()),fontFamily:"'JetBrains Mono','Fira Code',monospace",
-  cursorBlink:!isTouch,scrollback:50000,allowProposedApi:true
+  cursorBlink:!isTouch,scrollback:50000,allowProposedApi:true,
+  // CLIs paint hints and status text in ANSI black or near-black truecolor,
+  // unreadable on every dark canvas here (#4534). xterm raises text colors
+  // that fall below WCAG AA against the current background; the theme's
+  // red/yellow already pass, so status colors keep their hue.
+  minimumContrastRatio:4.5
 });
 var fit=new FitAddon.FitAddon();
 term.loadAddon(fit);

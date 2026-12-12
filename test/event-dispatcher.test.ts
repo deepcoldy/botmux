@@ -6739,6 +6739,76 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 
+  it('resolves a reserved peer card before capture, retries a read failure, and checks the exact sender and topic', async () => {
+    const { renderInternalTaskCard } = await import('../src/im/lark/internal-task-card.js');
+    const text = 'BOTMUX_INTERNAL_TASK:' + JSON.stringify({
+      version:1, eventId:'e', kind:'RESULT', taskId:'t', parentTaskId:'p', attempt:1, planRevision:1,
+      seq:1, sourceAppId:OTHER_BOT_APP_ID, targetAppId:MY_APP_ID, executionChatId:'chat-internal',
+      executionRootId:'om_root', payload:{output:{content:'9193'}},
+    });
+    const content = renderInternalTaskCard('<at user_id="ou_receiver"></at> ' + text);
+    const capture = vi.fn(() => true), consume = vi.fn(async () => ({ kind: 'consumed' as const }));
+    Object.assign(handlers, {internalTaskIngressChatId:'chat-internal', handleInternalTaskMessage: consume,
+      isInternalTaskArtifactPeer:(i: any) => i.sender.appId === OTHER_BOT_APP_ID, captureHumanInput: capture});
+    const event = makeBotMessageEvent({senderOpenId:OTHER_BOT_OPEN_ID,senderAppId:OTHER_BOT_APP_ID,
+      messageId:'om_card',rootId:'om_root',chatId:'chat-internal',messageType:'interactive',content:'{}'});
+    const item = {message_id:'om_card',root_id:'om_root',chat_id:'chat-internal',msg_type:'interactive',deleted:false,
+      body:{content},sender:{sender_type:'app',id:OTHER_BOT_APP_ID}};
+    const receive = () => capturedHandlers['im.message.receive_v1'](event);
+    mockGetMessageDetail.mockRejectedValueOnce(new Error('temporary'));
+    await expect(receive()).rejects.toThrow('retry');
+    for (const change of [{deleted:true},{root_id:'om_other'},{chat_id:'other'},{sender:{sender_type:'app',id:'someone_else'}}]) {
+      mockGetMessageDetail.mockResolvedValueOnce({items:[{...item,...change}]});
+      await receive();
+    }
+    expect(consume).not.toHaveBeenCalled();
+    mockGetMessageDetail.mockResolvedValueOnce({items:[item]});
+    await receive();
+    expect(consume).toHaveBeenCalledWith(expect.objectContaining({text,rootId:'om_root',messageId:'om_card'}));
+    expect(capture).not.toHaveBeenCalled();
+  });
+
+  it('only consumes incomplete reserved cards from configured peers and quarantines full untrusted envelopes', async () => {
+    const capture = vi.fn(() => true), consume = vi.fn(async () => ({kind:'consumed' as const}));
+    const peer = vi.fn((input: {sender:{appId?:string}}) => input.sender.appId === OTHER_BOT_APP_ID);
+    Object.assign(handlers, {internalTaskIngressChatId:'chat-internal', handleInternalTaskMessage:consume,
+      isInternalTaskArtifactPeer:peer, captureHumanInput:capture});
+    const send = (id:string, senderAppId:string, elements:unknown[]) =>
+      capturedHandlers['im.message.receive_v1'](makeBotMessageEvent({messageId:id, senderAppId, chatId:'chat-internal',
+        messageType:'interactive',content:JSON.stringify({schema:'2.0',body:{elements}})}));
+    const reserved = {tag:'collapsible_panel',element_id:'botmux_internal_v1',elements:[]};
+    await send('om_partial_peer',OTHER_BOT_APP_ID,[reserved]);
+    expect(capture).not.toHaveBeenCalled();
+    await send('om_partial_unknown','cli_unknown',[reserved]);
+    expect(capture).toHaveBeenCalledTimes(1);
+    await send('om_wire_unknown','cli_unknown',[{...reserved,elements:[{tag:'markdown'},
+      {tag:'div',element_id:'botmux_wire_v1',text:{tag:'plain_text',content:'BOTMUX_INTERNAL_TASK:{}'}}]}]);
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(peer).toHaveBeenCalledTimes(3);
+    expect(mockGetMessageDetail).not.toHaveBeenCalled();
+    expect(consume).not.toHaveBeenCalled();
+  });
+
+  it('keeps ordinary peer cards on the chat path even when they mention internal field names', async () => {
+    const capture = vi.fn(() => true), consume = vi.fn(async () => ({kind:'consumed' as const}));
+    Object.assign(handlers, { internalTaskIngressChatId: 'chat-internal', handleInternalTaskMessage: consume,
+      isInternalTaskArtifactPeer: () => true, captureHumanInput: capture });
+    const ordinary = [{elements:[{tag:'div',text:{tag:'plain_text',content:'ok'}}]},
+      {title:'Plain',elements:[]}, {title:'Plain',elements:[{tag:'markdown',content:'说明「请升级至最新版本客户端」的含义'}]},
+      {elements:[{tag:'markdown',content:'ok'}]}, {title:'Title',elements:[[{tag:'text',text:'ok'}]]},
+      {schema:'2.0',body:{elements:[{tag:'markdown',content:'botmux_wire_v1'}]}}];
+    for (const [i, card] of ordinary.entries()) {
+      const id = 'om_regular_' + i;
+      const content = JSON.stringify(card);
+      if (!card.schema) mockGetMessageDetail.mockResolvedValueOnce({items:[{message_id:id,chat_id:'chat-internal',
+        root_id:'om_root',msg_type:'interactive',body:{content}}]});
+      await capturedHandlers['im.message.receive_v1'](makeBotMessageEvent({senderOpenId:OTHER_BOT_OPEN_ID,
+        senderAppId:OTHER_BOT_APP_ID, messageId:id,rootId:'om_root',chatId:'chat-internal',messageType:'interactive',content}));
+    }
+    expect(capture).toHaveBeenCalledTimes(ordinary.length);
+    expect(consume).not.toHaveBeenCalled();
+  });
+
   it('consumes only host-verified internal peer attachments in the fixed group', async () => {
     const capture = vi.fn(() => true), consume = vi.fn(async () => ({ kind: 'consumed' as const }));
     const peer = vi.fn((input: { sender: { appId?: string } }) => input.sender.appId === OTHER_BOT_APP_ID);

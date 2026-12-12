@@ -38,8 +38,11 @@ describe('auto-cleanup config resolution', () => {
     expect(resolveCleanupHours({ olderThanHours: 24 })).toBe(24);
     expect(resolveCleanupHours({ olderThanHours: 72 })).toBe(72);
     expect(resolveCleanupHours({ olderThanHours: 168 })).toBe(168);
+    expect(resolveCleanupHours({ olderThanHours: 336 })).toBe(336);
+    expect(resolveCleanupHours({ olderThanHours: 720 })).toBe(720);
     // Unsupported thresholds fall back to the default, never pass through.
     expect(resolveCleanupHours({ olderThanHours: 12 as never })).toBe(168);
+    expect(resolveCleanupHours({ olderThanHours: 100 as never })).toBe(168);
     expect(resolveCleanupHours({ olderThanHours: 0 as never })).toBe(168);
     expect(resolveCleanupHours({ olderThanHours: 1 as never })).toBe(168);
   });

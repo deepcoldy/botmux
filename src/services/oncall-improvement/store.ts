@@ -5,6 +5,8 @@ import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { withFileLockSync } from '../../utils/file-lock.js';
 import type { RoleInjectMode } from '../../core/role-resolver.js';
 
+import { publicationPending, type SkillPublication } from './skill-source.js';
+
 export function sha256(value: string | Buffer): string {
   return createHash('sha256').update(value).digest('hex');
 }
@@ -60,6 +62,8 @@ export interface ImprovementProposal {
   evidence: EvidenceRef[];
   notification: { state: 'pending' | 'sending' | 'sent' | 'failed'; messageId?: string; attemptedAt?: number };
   snapshots?: FileSnapshot[];
+  publications?: SkillPublication[];
+  publicationTracePending?: true;
   error?: string;
   /** Edits the model proposed that failed a rule and were left out. */
   dropped?: Array<{ targetId: string; reason: string }>;
@@ -93,9 +97,10 @@ export type ImprovementResultNotice = {
   retiredAt?: number;
   legacyUuid?: string;
   legacyUnconfirmed?: true;
-} & ({ error: string; coverage?: never; proposal?: never }
-  | { coverage: ImprovementCoverage; error?: never; proposal?: never }
-  | { proposal: true; coverage?: never; error?: never });
+} & ({ error: string; coverage?: never; proposal?: never; publication?: never }
+  | { coverage: ImprovementCoverage; error?: never; proposal?: never; publication?: never }
+  | { proposal: true; coverage?: never; error?: never; publication?: never }
+  | { publication: SkillPublication; coverage?: never; error?: never; proposal?: never });
 
 type ImprovementRunOutcome = { error: string } | { coverage: ImprovementCoverage } | { proposal: true };
 
@@ -153,8 +158,8 @@ export function isResultDeliveryParked(state: ImprovementState, owner: string): 
     || state.resultNotices?.some(notice => notice.owner === owner && notice.blocked) || false;
 }
 
-function resultNoticeKind(notice: ImprovementResultNotice): 'proposal' | 'coverage' | 'error' {
-  return notice.proposal ? 'proposal' : notice.coverage ? 'coverage' : 'error';
+function resultNoticeKind(notice: ImprovementResultNotice): 'proposal' | 'coverage' | 'error' | 'publication' {
+  return notice.proposal ? 'proposal' : notice.coverage ? 'coverage' : notice.publication ? 'publication' : 'error';
 }
 
 function failProposalDelivery(state: ImprovementState, notice: ImprovementResultNotice): void {
@@ -302,7 +307,8 @@ export class ImprovementStore {
     return state.terminalSeq;
   }
 
-  private stampTerminalTransitions(state: ImprovementState, priorStates: Map<string, ImprovementProposal['state']>): void {
+  private stampTerminalTransitions(state: ImprovementState,
+    priorStates: Map<string, ImprovementProposal['state']>, publishing = new Set<string>()): void {
     // Backfill pre-existing terminal records lacking terminalSeq first so newly transitioned items strictly outrank them.
     for (const item of state.proposals) {
       const prev = priorStates.get(item.id);
@@ -316,7 +322,8 @@ export class ImprovementStore {
         continue;
       }
       const prev = priorStates.get(item.id);
-      if (prev === undefined || prev !== item.state || typeof item.terminalSeq !== 'number') {
+      const settledPublication = publishing.has(item.id) && !item.publications?.some(publicationPending);
+      if (prev === undefined || prev !== item.state || typeof item.terminalSeq !== 'number' || settledPublication) {
         item.terminalSeq = this.nextTerminalSeq(state);
       }
     }
@@ -337,7 +344,7 @@ export class ImprovementStore {
     const undelivered = new Set(state.resultNotices?.filter(notice => notice.proposal).map(notice => notice.runId));
     const terminal = state.proposals
       .map((proposal, index) => ({ proposal, index }))
-      .filter(({ proposal }) => isTerminal(proposal) && !undelivered.has(proposal.id))
+      .filter(({ proposal }) => isTerminal(proposal) && !undelivered.has(proposal.id) && !proposal.publications?.some(publicationPending))
       .sort((a, b) => ((a.proposal.terminalSeq ?? 0) - (b.proposal.terminalSeq ?? 0)) || (a.index - b.index));
     const expired = new Set(terminal.slice(0, Math.max(0, terminal.length - terminalLimit)).map(({ proposal }) => proposal.id));
     state.proposals = state.proposals.filter(p => !expired.has(p.id));
@@ -379,9 +386,10 @@ export class ImprovementStore {
     return withFileLockSync(this.path, () => {
       const state = this.loadLocked();
       const priorStates = new Map(state.proposals.map(p => [p.id, p.state] as const));
+      const publishing = new Set(state.proposals.filter(p => p.publications?.some(publicationPending)).map(p => p.id));
       const { value, changed = true } = fn(state);
       if (changed) {
-        this.stampTerminalTransitions(state, priorStates);
+        this.stampTerminalTransitions(state, priorStates, publishing);
         this.prune(state);
         this.write(this.path, state);
         this.sweep(state);

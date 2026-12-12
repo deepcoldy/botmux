@@ -1,3 +1,4 @@
+import { tracePromptOverrides, type TracePrompts } from './utils/oncall-trace-prompts.js';
 import { validInternalTaskHostConfig } from './services/internal-agent-registry.js';
 import { parseAgentAliases, type AgentAlias } from './core/agent-template-selector.js';
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
@@ -11,6 +12,7 @@ import { normalizeOwnerGroupFollowConfig, type OwnerGroupFollowConfig } from './
 import { validateSessionGroupCollaborationConfig, type SessionGroupCollaborationConfig } from './services/collab-group-config.js';
 import { normalizeCodexProfile, assertCodexProfileConfig } from './services/codex-profiles.js';
 import { normalizeMessageListenerReplyMode } from './services/message-listener-reply-policy.js';
+import { normalizeMessageListenerCreator, normalizeMessageListenerGroupRevisions } from './services/message-listener-identity.js';
 import {
   normalizeMessageListenerPrecheck,
   type MessageListenerPrecheckConfig,
@@ -321,6 +323,10 @@ export type { MessageListenerPrecheckConfig };
 
 export interface MessageListenerConfig {
   enabled: boolean;
+  /** Host-certified creator; client updates cannot assign or replace it. */
+  creator?: import('./services/message-listener-identity.js').MessageListenerCreator;
+  /** New save generation prevents deleted/recreated rules from reviving old runs. */
+  executionRevision?: string;
   /** Opt in to closing listener-created sessions after successful completion. */
   autoCloseAfterCompletion?: boolean;
   name?: string;
@@ -1303,6 +1309,9 @@ function normalizeMessageListenerConfig(raw: unknown, botIndex: number, chatId: 
 
   return {
     enabled,
+    ...(normalizeMessageListenerCreator(entry.creator) ? { creator: normalizeMessageListenerCreator(entry.creator) } : {}),
+    ...(typeof entry.executionRevision === 'string' && entry.executionRevision.length > 0 && entry.executionRevision.length <= 200
+      ? { executionRevision: entry.executionRevision } : {}),
     ...(normalizeNonEmptyString(entry.name) ? { name: normalizeNonEmptyString(entry.name) } : {}),
     ...(entry.autoCloseAfterCompletion === true ? { autoCloseAfterCompletion: true } : {}),
     ...(normalizeNonEmptyString(entry.replyCardTitle) ? { replyCardTitle: normalizeNonEmptyString(entry.replyCardTitle) } : {}),
@@ -1381,6 +1390,8 @@ export interface BotDefaultOncall {
   workingDir: string;
   since: number;
   traceDir?: string;
+  traceRetentionDays?: number;
+  traceBytedcli?: true;
 }
 
 export interface SubstituteTarget {
@@ -2249,6 +2260,7 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   defaultWorkingDirAutoWorktreeNotify?: boolean;
   /** Per-bot default: auto-bind every new group chat to oncall on first new-topic. */
   defaultOncall?: BotDefaultOncall;
+  oncallTracePrompts?: Partial<TracePrompts>;
   /** Opt-in: accept app/chat-bound signed ambient defaults from a trusted creator. No grants. */
   signedChatDefaults?: boolean;
   /** Optional trusted HTTPS registry for private self-service room metadata. */
@@ -2882,6 +2894,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   autoStartExcludedChats?: string[];
   /** Bot-wide default listener. It applies to every joined group without an override. */
   globalMessageListener?: MessageListenerConfig;
+  /** Group mode changes revoke earlier inherited executions even after re-enabling. */
+  messageListenerGroupRevisions?: Record<string, string>;
   /** Per-chat exceptions to {@link globalMessageListener}; an absent entry inherits. */
   groupMessageListenerOverrides?: Record<string, GroupMessageListenerOverride>;
   /** @deprecated Read-only compatibility shape; normalized as custom overrides. */
@@ -4921,7 +4935,12 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         ? rawDefault.since
         : 0;
       const traceDir = typeof rawDefault.traceDir === 'string' ? rawDefault.traceDir.trim() : '';
-      defaultOncall = { enabled: enabled && !!workingDir, workingDir, since, ...(traceDir ? { traceDir } : {}) };
+      const days = rawDefault.traceRetentionDays;
+      defaultOncall = {
+        enabled: enabled && !!workingDir, workingDir, since, ...(traceDir ? { traceDir } : {}),
+        ...(traceDir && [7, 30, 90].includes(days) ? { traceRetentionDays: days } : {}),
+        ...(rawDefault.traceBytedcli === true ? { traceBytedcli: true } : {}),
+      };
     }
 
     let defaultOncallAutoboundChats: string[] | undefined;
@@ -5544,6 +5563,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       allowedChatGroups,
       oncallChats,
       defaultOncall,
+      oncallTracePrompts: tracePromptOverrides(entry.oncallTracePrompts),
       signedChatDefaults: entry.signedChatDefaults === true || undefined,
       signedChatDefaultsRegistryUrl: typeof entry.signedChatDefaultsRegistryUrl === 'string' && entry.signedChatDefaultsRegistryUrl.startsWith('https://') ? entry.signedChatDefaultsRegistryUrl : undefined,
       defaultOncallAutoboundChats,
@@ -5795,6 +5815,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // 才能用完整邮箱/手机号等标识 @ 群内任意成员（见 BotConfig 上的说明）。
       allowArbitraryMention: entry.allowArbitraryMention === true || undefined,
       globalMessageListener,
+      messageListenerGroupRevisions: normalizeMessageListenerGroupRevisions(entry.messageListenerGroupRevisions),
       groupMessageListenerOverrides: Object.keys(mergedGroupMessageListenerOverrides).length > 0
         ? mergedGroupMessageListenerOverrides
         : undefined,

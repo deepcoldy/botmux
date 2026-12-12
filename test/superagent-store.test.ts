@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { SuperAgentStore, superAgentDbPath } from '../src/core/superagent/store.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 
 const tempDirs: string[] = [];
 
@@ -228,6 +229,206 @@ describe('SuperAgentStore (SQLite 持久层)', () => {
       expect(store.listTickets('cli_r', { activeOnly: false, limit: 10 })).toHaveLength(0);
     } finally {
       store.close();
+    }
+  });
+
+  it('持久代际阻止旧重放/旧 relay 回退新回合，同回合早 relay 不翻态，closed 永不复活', () => {
+    const { store } = createTempStore();
+    try {
+      const ticket = store.createTicket({
+        routerAppId: 'cli_r', title: '持久代际', status: 'done',
+        workerAppId: 'cli_r', workerChatId: 'oc_w', workerThreadRoot: 'om_w',
+        originChatId: 'oc_g', originMessageId: 'om_orig', now: 1000,
+      });
+      const claim = (messageId: string, now: number) => store.claimRoutingEvent({
+        routerAppId: 'cli_r', sourceChatId: 'oc_g', sourceMessageId: messageId,
+        path: 'passthrough_tag', ticketId: ticket.ticketId,
+        turnClaims: [{ ticketId: ticket.ticketId, turnId: `sa-pt:${messageId}:${ticket.ticketId}` }],
+        now,
+      });
+      const turnOf = (result: ReturnType<typeof claim>) => {
+        if (!result.claimed) throw new Error('event must be claimed');
+        return result.event.workerTurns![ticket.ticketId]!;
+      };
+      const mark = (messageId: string, turn: { generation: number; turnId: string }, now: number) =>
+        store.markRoutedIfActive('cli_r', ticket.ticketId, {
+          sourceMessageId: messageId, workerTurnId: turn.turnId, workerGeneration: turn.generation,
+          allowDoneReopen: true, now,
+        });
+
+      const turnA = turnOf(claim('om_a', 2000));
+      expect(turnA.generation).toBe(1);
+      expect(mark('om_a', turnA, 2100)?.status).toBe('running');
+      const turnB = turnOf(claim('om_b', 3000));
+      expect(turnB.generation).toBeGreaterThan(turnA.generation);
+      expect(mark('om_b', turnB, 3100)?.originMessageId).toBe('om_b');
+
+      // 旧 A relay 只能留痕，不得把在途 B 提前完成或覆盖 B 的摘要。
+      const stale = store.applyRelayForTurn('cli_r', ticket.ticketId, {
+        workerTurnId: turnA.turnId, status: 'done', summary: '旧 A 的结论', now: 3200,
+      });
+      expect(stale).toMatchObject({ stale: true, turnRequired: false });
+      expect(stale?.ticket.status).toBe('running');
+      expect(stale?.ticket.summary).not.toBe('旧 A 的结论');
+      const doneB = store.applyRelayForTurn('cli_r', ticket.ticketId, {
+        workerTurnId: turnB.turnId, status: 'done', summary: '新 B 已完成', now: 3300,
+      });
+      expect(doneB?.ticket).toMatchObject({ status: 'done', summary: '新 B 已完成', originMessageId: 'om_b' });
+
+      // A 失败重领保留原 generation；post-deliver 写回不得翻态或回退 origin。
+      store.settleRoutingEvent('cli_r', 'om_a', 'failed', { now: 3400 });
+      const replayA = claim('om_a', 3500);
+      expect(turnOf(replayA)).toEqual(turnA);
+      expect(mark('om_a', turnA, 3600)).toBeUndefined();
+      expect(store.getTicket('cli_r', ticket.ticketId)).toMatchObject({ status: 'done', originMessageId: 'om_b' });
+
+      // 当前 C 在 deliver 响应前完成：post-deliver 只补 origin，不得把 done 翻回 running。
+      const turnC = turnOf(claim('om_c', 4000));
+      const earlyDone = store.applyRelayForTurn('cli_r', ticket.ticketId, {
+        workerTurnId: turnC.turnId, status: 'done', summary: 'C 已完成', now: 4100,
+      });
+      expect(earlyDone?.ticket.status).toBe('done');
+      expect(mark('om_c', turnC, 4200)).toMatchObject({ status: 'done', originMessageId: 'om_c' });
+
+      const claimedD = store.beginTicketTurn('cli_r', ticket.ticketId, 'sa-route:T-1:4300')!;
+      const turnD = { generation: claimedD.activeWorkerGeneration, turnId: claimedD.activeWorkerTurnId! };
+      expect(mark('om_d', turnD, 4400)?.status).toBe('running');
+      expect(store.failTicketTurnIfCurrent('cli_r', ticket.ticketId, turnD.turnId, '当前 D 投递失败', 4500))
+        .toMatchObject({ status: 'waiting', summary: '当前 D 投递失败' });
+      expect(store.failTicketTurnIfCurrent('cli_r', ticket.ticketId, turnC.turnId, '旧 C 迟到失败', 4600))
+        .toMatchObject({ status: 'waiting', summary: '当前 D 投递失败' });
+
+      store.updateTicket('cli_r', ticket.ticketId, { status: 'closed', now: 5000 });
+      expect(store.beginTicketTurn('cli_r', ticket.ticketId, 'sa-pt:om_closed:T-1')).toBeUndefined();
+      expect(mark('om_c', turnC, 5100)).toBeUndefined();
+      expect(store.applyRelayForTurn('cli_r', ticket.ticketId, {
+        workerTurnId: turnC.turnId, status: 'running', summary: '不得复活', now: 5200,
+      })?.ticket.status).toBe('closed');
+    } finally {
+      store.close();
+    }
+  });
+
+  it('external 首次绑定分配代际，同 requestId 重试不重新成为最新回合', () => {
+    const { store } = createTempStore();
+    try {
+      const ticket = store.createTicket({
+        routerAppId: 'cli_r', title: 'external 代际', status: 'running', originChatId: 'oc_g',
+        workerAppId: 'cli_r', workerChatId: 'oc_w', workerThreadRoot: 'om_w', now: 1000,
+      });
+      store.createExternalTurn({
+        requestId: 'req_generation', routerAppId: 'cli_r', externalChatId: 'ec', externalThreadId: 'et',
+        path: 'router_eval', now: 1100,
+      });
+      const bound = store.bindExternalTurnTicket('cli_r', 'req_generation', ticket.ticketId, 1200, 'sa-ext:req_generation');
+      expect(bound?.workerGeneration).toBe(1);
+      expect(store.getTicket('cli_r', ticket.ticketId)).toMatchObject({
+        activeWorkerGeneration: 1, activeWorkerTurnId: 'sa-ext:req_generation',
+      });
+
+      const newer = store.beginTicketTurn('cli_r', ticket.ticketId, 'sa-route:T-1:1300')!;
+      expect(newer.activeWorkerGeneration).toBeGreaterThan(bound!.workerGeneration!);
+      const retry = store.bindExternalTurnTicket('cli_r', 'req_generation', ticket.ticketId, 1400, 'sa-ext:req_generation');
+      expect(retry?.workerGeneration).toBe(bound?.workerGeneration);
+      expect(store.getTicket('cli_r', ticket.ticketId)?.activeWorkerTurnId).toBe('sa-route:T-1:1300');
+      expect(store.markRoutedIfActive('cli_r', ticket.ticketId, {
+        workerTurnId: 'sa-ext:req_generation', workerGeneration: bound!.workerGeneration,
+        sourceMessageId: 'external:req_generation', allowDoneReopen: true, now: 1500,
+      })).toBeUndefined();
+    } finally {
+      store.close();
+    }
+  });
+
+  it('v8 SQLite 升级到 v9 保留旧数据并启用持久代际', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-sa-store-v8-'));
+    tempDirs.push(dir);
+    const dbPath = superAgentDbPath(dir);
+    const legacy = openDatabaseSyncOrThrow(dbPath);
+    try {
+      legacy.exec(`
+        PRAGMA user_version = 8;
+        CREATE TABLE sa_tickets (
+          router_app_id TEXT NOT NULL, ticket_id TEXT NOT NULL, seq INTEGER NOT NULL,
+          title TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
+          origin_chat_id TEXT NOT NULL, origin_message_id TEXT, owner_open_id TEXT,
+          worker_app_id TEXT, worker_chat_id TEXT, worker_thread_root TEXT, worker_thread_id TEXT,
+          worker_session_id TEXT, working_dir TEXT, created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL, last_routed_at INTEGER NOT NULL,
+          handback_count INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (router_app_id, ticket_id)
+        );
+        CREATE TABLE sa_routing_events (
+          event_id INTEGER PRIMARY KEY AUTOINCREMENT, router_app_id TEXT NOT NULL,
+          source_chat_id TEXT NOT NULL, source_message_id TEXT NOT NULL, source_preview TEXT,
+          parent_message_id TEXT, root_message_id TEXT, path TEXT NOT NULL, ticket_id TEXT,
+          target_app_id TEXT, target_chat_id TEXT, target_thread_root TEXT, status TEXT NOT NULL,
+          lease_owner TEXT, lease_attempt INTEGER NOT NULL DEFAULT 0, delivered_ticket_ids TEXT,
+          handback_count INTEGER NOT NULL DEFAULT 0, detail TEXT, recovery_payload TEXT,
+          created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+          UNIQUE (router_app_id, source_message_id)
+        );
+        CREATE TABLE sa_external_turns (
+          request_id TEXT PRIMARY KEY, client_request_id TEXT, router_app_id TEXT NOT NULL,
+          external_chat_id TEXT NOT NULL, external_thread_id TEXT NOT NULL, external_message_id TEXT,
+          ticket_id TEXT, path TEXT NOT NULL, status TEXT NOT NULL,
+          delivery_state TEXT NOT NULL DEFAULT 'accepted', delivery_attempts INTEGER NOT NULL DEFAULT 1,
+          worker_turn_id TEXT, request_payload TEXT, reply_text TEXT, error TEXT,
+          created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        );
+        INSERT INTO sa_tickets (
+          router_app_id, ticket_id, seq, title, status, origin_chat_id, created_at, updated_at, last_routed_at
+        ) VALUES ('cli_legacy', 'T-1', 1, '旧数据', 'done', 'oc_g', 1, 1, 1);
+        INSERT INTO sa_routing_events (
+          router_app_id, source_chat_id, source_message_id, path, status, created_at, updated_at
+        ) VALUES ('cli_legacy', 'oc_g', 'om_old', 'passthrough_tag', 'failed', 1, 1);
+        INSERT INTO sa_external_turns (
+          request_id, router_app_id, external_chat_id, external_thread_id, path, status, created_at, updated_at
+        ) VALUES ('req_old', 'cli_legacy', 'ec', 'et', 'router_eval', 'pending', 1, 1);
+      `);
+    } finally {
+      legacy.close();
+    }
+
+    const store = new SuperAgentStore(dbPath);
+    try {
+      expect(store.getTicket('cli_legacy', 'T-1')).toMatchObject({
+        title: '旧数据', status: 'done', activeWorkerGeneration: 0,
+      });
+      expect(store.getRoutingEvent('cli_legacy', 'om_old')?.workerTurns).toBeUndefined();
+      expect(store.getExternalTurn('cli_legacy', 'req_old')?.workerGeneration).toBeUndefined();
+      // 尚未分配新代际时，旧 Worker 的迟到 progress 只能留痕，不得复活 legacy done。
+      expect(store.applyRelayForTurn('cli_legacy', 'T-1', {
+        workerTurnId: 'legacy_old_turn', status: 'running', summary: 'legacy late progress', now: 2,
+      })?.ticket).toMatchObject({
+        status: 'done', summary: 'legacy late progress', activeWorkerGeneration: 0,
+      });
+      // receipt 尚未提交时同 token 重试，仍不得因第一次补写 token 而复活 done。
+      expect(store.applyRelayForTurn('cli_legacy', 'T-1', {
+        workerTurnId: 'legacy_old_turn', status: 'running', summary: 'legacy late retry', now: 3,
+      })?.ticket).toMatchObject({
+        status: 'done', summary: 'legacy late retry', activeWorkerGeneration: 0,
+      });
+      const claimed = store.beginTicketTurn('cli_legacy', 'T-1', 'sa-pt:om_migrated:T-1')!;
+      expect(claimed).toMatchObject({ activeWorkerGeneration: 1, activeWorkerTurnId: 'sa-pt:om_migrated:T-1' });
+      expect(store.markRoutedIfActive('cli_legacy', 'T-1', {
+        sourceMessageId: 'om_migrated', workerTurnId: claimed.activeWorkerTurnId,
+        workerGeneration: claimed.activeWorkerGeneration, allowDoneReopen: true, now: 2,
+      })).toMatchObject({ status: 'running', originMessageId: 'om_migrated' });
+    } finally {
+      store.close();
+    }
+    const verify = openDatabaseSyncOrThrow(dbPath);
+    try {
+      expect((verify.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(9);
+      const ticketCols = verify.prepare('PRAGMA table_info(sa_tickets)').all() as Array<{ name: string }>;
+      expect(ticketCols.some(col => col.name === 'completed_worker_generation')).toBe(true);
+      const eventCols = verify.prepare('PRAGMA table_info(sa_routing_events)').all() as Array<{ name: string }>;
+      expect(eventCols.some(col => col.name === 'worker_turns')).toBe(true);
+      const externalCols = verify.prepare('PRAGMA table_info(sa_external_turns)').all() as Array<{ name: string }>;
+      expect(externalCols.some(col => col.name === 'worker_generation')).toBe(true);
+    } finally {
+      verify.close();
     }
   });
 });

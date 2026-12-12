@@ -10,6 +10,8 @@ import { Cron } from 'croner';
 import { scheduleSupportLines } from '../../core/schedule-followup.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { ModalDialog } from './modal-dialog.js';
+import { SchedulePersonalRunAuthorizationPanel, useSchedulePersonalRunAuthorizationPending } from './schedule-personal-run-authorization.js';
+import type { TriggerUserAuthConfig } from '../../services/trigger-user-auth.js';
 import { useStoreSelector, useT, useDashboardLocale } from './react-hooks.js';
 import {
   CreateActionButton,
@@ -92,21 +94,25 @@ type ScheduleBotOption = {
   botName?: string;
   scheduleWorkingDir?: string | null;
   schedulePreconditionFileRoot?: string | null;
+  triggerUserAuth?: TriggerUserAuthConfig | null;
 };
 type ScheduleAction = 'run' | 'pause' | 'resume';
 type ActionFeedback = 'success' | 'error' | 'unconfirmed';
 
 type ScheduleMutationReceipt =
-  | { kind: 'confirmed' }
+  | { kind: 'confirmed'; task?: ScheduleRow }
   | { kind: 'rejected'; error: string }
   | { kind: 'unconfirmed' };
 
 async function readScheduleMutationReceipt(response: Response): Promise<ScheduleMutationReceipt> {
-  const body: { ok?: unknown; error?: unknown } | null = await response.json().catch(() => null);
+  const body: { ok?: unknown; error?: unknown; task?: unknown } | null = await response.json().catch(() => null);
   if (!response.ok || body?.ok === false) {
     return { kind: 'rejected', error: typeof body?.error === 'string' ? body.error : `HTTP ${response.status}` };
   }
-  return { kind: body?.ok === true ? 'confirmed' : 'unconfirmed' };
+  if (body?.ok !== true) return { kind: 'unconfirmed' };
+  const task = body.task && typeof body.task === 'object' && !Array.isArray(body.task)
+    && typeof (body.task as { id?: unknown }).id === 'string' ? body.task as ScheduleRow : undefined;
+  return { kind: 'confirmed', ...(task ? { task } : {}) };
 }
 type ScheduleRunOutcome = 'model_dispatched' | 'precondition_skipped' | 'calendar_skipped' | 'error';
 type ScheduleTargetRunResult = {
@@ -1813,6 +1819,7 @@ export function SchedulesPage() {
     const generation = formGeneration.current;
     const isEditSubmit = formMode === 'edit' && editing !== null;
     const isCloneSubmit = formMode === 'clone';
+    const responseVersion = isEditSubmit ? store.scheduleVersion(editing.id) : 0;
     const saveKey = activeSaveKey;
     if (!formOpen || savesInFlight.current.has(saveKey)) return;
     savesInFlight.current.add(saveKey);
@@ -1912,6 +1919,10 @@ export function SchedulesPage() {
         }
         return;
       }
+      // Install the server's composed row before reopening the editor. In
+      // particular, definition edits invalidate consent and change its taskKey;
+      // keeping the pre-save row would strand the next panel in a stale state.
+      if (receipt.task) store.upsertSchedule(receipt.task, responseVersion);
       if (isCurrentGeneration) closeForm();
       toast(
         isEditSubmit
@@ -2360,6 +2371,7 @@ export function ScheduleFormModal(props: {
   const isEdit = effectiveMode === 'edit';
   const isClone = effectiveMode === 'clone';
   const source = isEdit ? editing : isClone ? (cloning ?? editing) : null;
+  const authorizationPending = useSchedulePersonalRunAuthorizationPending(isEdit ? editing : null);
 
   const scheduleInputId = useId();
   const scheduleDescriptionId = `${scheduleInputId}-description`;
@@ -2696,6 +2708,12 @@ export function ScheduleFormModal(props: {
     && chatIds.length === 1
     && !rootMessageId.trim();
   const selectedBot = bots.find(bot => bot.larkAppId === larkAppId);
+  const creationIdentityPolicy = selectedBot?.triggerUserAuth;
+  const explainDefaultPersonalIdentity = !isEdit && creationIdentityPolicy?.enabled
+    && creationIdentityPolicy.bytecloudExecution === 'read-machine-write-actor'
+    && (creationIdentityPolicy.capabilities
+      ? creationIdentityPolicy.capabilities.includes('bytecloud')
+      : creationIdentityPolicy.tools.includes('bytedcli'));
   const switchedBotFromSource = isClone && Boolean(source?.larkAppId) && larkAppId !== source?.larkAppId;
   const calendarMissingOnSelectedBot = !calendarsLoading
     && !calendarsError
@@ -2920,7 +2938,7 @@ export function ScheduleFormModal(props: {
 
   function handleSubmit(e: React.FormEvent): void {
     e.preventDefault();
-    if (props.saving) return;
+    if (props.saving || authorizationPending) return;
     setTouched(true);
     setScheduleTouched(true);
     // 必填内联校验：不静默 return，每个缺字段都有可见红提示
@@ -3473,6 +3491,15 @@ export function ScheduleFormModal(props: {
           </label>
         ) : null}
 
+        {isEdit && editing?.personalRunAuthorizationMode && <SchedulePersonalRunAuthorizationPanel
+          open={open} schedule={editing} mode={editing.personalRunAuthorizationMode}
+          unsavedChanges={isDirty} saving={props.saving} tr={tr} />}
+        {explainDefaultPersonalIdentity && <section className="schedule-personal-auth-panel">
+            <h3>{tr('schedules.personalAuth.identityTitle')}</h3>
+            <p>{tr('schedules.personalAuth.defaultHelp')}</p>
+            <p>{tr('schedules.personalAuth.loginHelp')}</p>
+          </section>}
+
         <details className="schedule-advanced-section" open={advancedOpen}>
           <summary
             className="schedule-advanced-summary"
@@ -3860,7 +3887,7 @@ export function ScheduleFormModal(props: {
           <button
             type="submit"
             className="schedule-form-submit"
-            disabled={props.saving}
+            disabled={props.saving || authorizationPending}
           >
             {submitLabel}
           </button>

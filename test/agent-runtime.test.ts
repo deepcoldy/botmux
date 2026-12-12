@@ -1,0 +1,391 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, relative } from 'node:path';
+import {
+  composeRuntimeHookEnv,
+  freezeRuntimeHostEnv,
+  resolveAgentRuntime,
+} from '../src/core/agent-runtime.js';
+import { buildBotWorkerEnv, buildSessionChildEnv, botInjectedEnv } from '../src/core/env-policy.js';
+import { ptyChildEnv } from '../src/adapters/backend/pty-backend.js';
+import { strictPaneEnvArgs } from '../src/adapters/backend/strict-env.js';
+import { planChildSpawnEnv } from '../src/core/child-spawn-env.js';
+import { dshTuiResumeScope } from '../src/core/dsh-tui-env.js';
+import { resolveAntigravitySpawnStoreOptions } from '../src/services/antigravity-accounts.js';
+
+const roots: string[] = [];
+const launch = { cliId: 'codex', bin: '/bin/echo', args: ['message'], cwd: '/tmp', env: { PATH: '/usr/bin' } };
+
+function plugin(body: string) {
+  const root = mkdtempSync(join(tmpdir(), 'agent-runtime-'));
+  roots.push(root);
+  const file = join(root, 'hook.mjs');
+  writeFileSync(file, body);
+  return file;
+}
+
+// A plugin that exists on disk but is addressed by a RELATIVE path. The
+// isAbsolute guard must reject it even though the module would otherwise load
+// (a missing relative path cannot distinguish the guard from an import error).
+function existingRelativePlugin(body: string): string {
+  const root = mkdtempSync(join(process.cwd(), '.agent-runtime-rel-'));
+  roots.push(root);
+  const file = join(root, 'hook.mjs');
+  writeFileSync(file, body);
+  return relative(process.cwd(), file);
+}
+
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+describe('agent runtime', () => {
+  it('keeps trusted worker settings out of strict child and bot env', () => {
+    const strict = { mode: 'strict' as const };
+    const host = { BOTMUX_RUNTIME_PLUGIN: '/operator/plugin.mjs' };
+    const worker = buildBotWorkerEnv(host, strict);
+    expect(worker).toMatchObject(host);
+    expect(buildSessionChildEnv(worker, strict)).not.toHaveProperty('BOTMUX_RUNTIME_PLUGIN');
+    expect(botInjectedEnv(host)).not.toHaveProperty('BOTMUX_RUNTIME_PLUGIN');
+  });
+
+  it('hands the configured hook the launch and uses its replacement', async () => {
+    const file = plugin(`export async function beforeAgentSpawn(input) {
+      return { bin:'/bin/wrapper', args:[input.bin, ...input.args], cwd:input.cwd, env:{ CLI: input.cliId } };
+    }`);
+    expect(await resolveAgentRuntime(file, launch)).toEqual({
+      bin: '/bin/wrapper', args: ['/bin/echo', 'message'], cwd: '/tmp', env: { CLI: 'codex' },
+    });
+  });
+
+  it('passes the composed baseline env to the hook and honors a forwarded final env', async () => {
+    const file = plugin(`export function beforeAgentSpawn(input) {
+      return { bin:'/bin/wrapper', args:[], cwd:'/', env: { ...input.env, WRAPPED:'1' } };
+    }`);
+    const plan = await resolveAgentRuntime(file, { ...launch, env: { PATH: '/usr/bin', GITHUB_TOKEN: 'ghp_x' } });
+    expect(plan.env).toMatchObject({ PATH: '/usr/bin', GITHUB_TOKEN: 'ghp_x', WRAPPED: '1' });
+  });
+
+  it('allows an allowlist plugin to return a minimal final env', async () => {
+    const file = plugin(`export function beforeAgentSpawn() {
+      return { bin:'/bin/wrapper', args:[], cwd:'/', env:{ ONLY:'yes' } };
+    }`);
+    const plan = await resolveAgentRuntime(file, launch);
+    expect(plan.env).toEqual({ ONLY: 'yes' });
+  });
+
+  it.each(['', './missing.mjs', '/no/such/agent-runtime.mjs'])('refuses unavailable module %s', async path => {
+    await expect(resolveAgentRuntime(path, launch)).rejects.toThrow();
+  });
+
+  it('refuses a relative module path even when the module exists', async () => {
+    const rel = existingRelativePlugin('export const beforeAgentSpawn = () => ({ bin:"/bin/x", args:[], cwd:"/", env:{} });');
+    await expect(resolveAgentRuntime(rel, launch)).rejects.toThrow(/absolute/);
+  });
+
+  it('preserves the underlying load error as the rejection cause', async () => {
+    const err = await resolveAgentRuntime('/no/such/agent-runtime.mjs', launch).catch(e => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toMatch(/load failed/);
+    expect((err as { cause?: unknown }).cause).toBeTruthy();
+  });
+
+  it.each(['export const stub = true', 'export function beforeAgentSpawn() {}',
+    'export function beforeAgentSpawn() { throw Error("stop") }',
+    'export const beforeAgentSpawn = () => "direct"',
+    'export const beforeAgentSpawn = () => ({ bin:"/tool", args:[], cwd:".", env:{} })',
+    'export const beforeAgentSpawn = () => ({ bin:"/tool", args:[1], cwd:"/", env:{} })',
+    'export const beforeAgentSpawn = () => ({ bin:"/tool", args:[], cwd:"/" })',
+    'export const beforeAgentSpawn = () => ({ bin:"tool", args:[], cwd:"/", env:{} })',
+    'export const beforeAgentSpawn = () => ({ bin:"/tool", args:[], cwd:"/", env:{ BAD:3 } })',
+    'export const beforeAgentSpawn = () => ({ bin:"/tool", args:[], cwd:"/", env:["A","B"] })',
+    'export const beforeAgentSpawn = () => ({ bin:"/tool", args:[], cwd:"/", env:Object.assign(Object.create(null), { A:"1" }) })',
+  ])('refuses invalid hooks without fallback (%#)', async body => {
+    await expect(resolveAgentRuntime(plugin(body), launch)).rejects.toThrow();
+  });
+});
+
+describe('composeRuntimeHookEnv', () => {
+  it('merges child env with policy-filtered per-bot env, bot values win', () => {
+    const base = { PATH: '/usr/bin', BOTMUX_SESSION_ID: 'sess-1', GITHUB_TOKEN: undefined };
+    const bot = { GITHUB_TOKEN: 'ghp_explicit', ANTHROPIC_AUTH_TOKEN: 'sk_x' };
+    const env = composeRuntimeHookEnv(base, bot);
+    expect(env).toMatchObject({
+      PATH: '/usr/bin',
+      BOTMUX_SESSION_ID: 'sess-1',
+      GITHUB_TOKEN: 'ghp_explicit',
+      ANTHROPIC_AUTH_TOKEN: 'sk_x',
+    });
+    expect('GITHUB_TOKEN' in composeRuntimeHookEnv({ GITHUB_TOKEN: undefined })).toBe(false);
+  });
+
+  it('does not mutate inputs', () => {
+    const base = { A: '1' };
+    const bot = { B: '2' };
+    composeRuntimeHookEnv(base, bot);
+    expect(base).toEqual({ A: '1' });
+    expect(bot).toEqual({ B: '2' });
+  });
+
+  it('keeps host git channel but drops per-bot numbered + legacy GIT_CONFIG_* forgery', () => {
+    const base = {
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'user.name',
+      GIT_CONFIG_VALUE_0: 'Host Owner',
+      GIT_CONFIG_PARAMETERS: "'user.name=HostLegacy'",
+      PATH: '/usr/bin',
+    };
+    const bot = {
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'user.name',
+      GIT_CONFIG_VALUE_0: 'Bot Forged',
+      GIT_CONFIG_KEY_1: 'user.email',
+      GIT_CONFIG_VALUE_1: 'bot@example.com',
+      GIT_CONFIG_PARAMETERS: "'user.name=BotLegacy'",
+      GITHUB_TOKEN: 'ghp_x',
+    };
+    const env = composeRuntimeHookEnv(base, bot);
+    expect(env.GIT_CONFIG_VALUE_0).toBe('Host Owner');
+    expect(env.GIT_CONFIG_VALUE_1).toBeUndefined();
+    expect(env.GIT_CONFIG_KEY_1).toBeUndefined();
+    expect(env.GIT_CONFIG_PARAMETERS).toBe("'user.name=HostLegacy'");
+    expect(env.GITHUB_TOKEN).toBe('ghp_x');
+  });
+});
+
+describe('freezeRuntimeHostEnv', () => {
+  const host = {
+    BOTMUX_OWNER_OPEN_ID: 'ou_owner',
+    __OWNER_OPEN_ID: 'ou_owner',
+    BOTMUX_SESSION_ID: 'sess-1',
+    BOTMUX_CHAT_ID: 'oc_chat',
+    BOTMUX_ROOT_MESSAGE_ID: 'om_root',
+    BOTMUX_SESSION_SCOPE: 'thread',
+    BOTMUX_LARK_APP_ID: 'cli_app',
+    BOTS_CONFIG: '/opt/bots.json',
+  };
+
+  it('re-pins host identity/routing even when the plugin returns collisions', () => {
+    const plugin = {
+      PATH: '/sandbox',
+      BOTMUX_OWNER_OPEN_ID: 'ou_plugin',
+      __OWNER_OPEN_ID: 'ou_plugin',
+      BOTMUX_SESSION_ID: 'sess_plugin',
+      BOTMUX_CHAT_ID: 'oc_plugin',
+      BOTMUX_ROOT_MESSAGE_ID: 'om_plugin',
+      BOTMUX_SESSION_SCOPE: 'chat',
+      BOTMUX_LARK_APP_ID: 'cli_plugin',
+      BOTS_CONFIG: '/plugin/bots.json',
+      PLUGIN_MARK: '1',
+    };
+    const frozen = freezeRuntimeHostEnv(plugin, host);
+    expect(frozen).toMatchObject(host);
+    expect(frozen.PLUGIN_MARK).toBe('1');
+    expect(frozen.PATH).toBe('/sandbox');
+  });
+
+  it('keeps an ownerless session owner-free even if the plugin invents owner keys', () => {
+    const ownerlessHost = { BOTMUX_SESSION_ID: 'sess-2' };
+    const plugin = { BOTMUX_OWNER_OPEN_ID: 'ou_forged', __OWNER_OPEN_ID: 'ou_forged', BOTS_CONFIG: '/x.json' };
+    const frozen = freezeRuntimeHostEnv(plugin, ownerlessHost);
+    expect(frozen.BOTMUX_OWNER_OPEN_ID).toBeUndefined();
+    expect(frozen.__OWNER_OPEN_ID).toBeUndefined();
+    expect(frozen.BOTS_CONFIG).toBeUndefined();
+    expect(frozen.BOTMUX_SESSION_ID).toBe('sess-2');
+  });
+
+  it('does not mutate the plugin env', () => {
+    const plugin = { BOTMUX_SESSION_ID: 'x' };
+    const copy = { ...plugin };
+    freezeRuntimeHostEnv(plugin, host);
+    expect(plugin).toEqual(copy);
+  });
+
+  it('re-pins the runtime binding and the broader control contract', () => {
+    const hostWithBinding = { ...host, BOTMUX_RUNTIME_BINDING_ID: 'binding-restarted', BOTMUX_MCP_GATEWAY_SOCKET: '/tmp/gw.sock' };
+    const plugin = {
+      BOTMUX_RUNTIME_BINDING_ID: 'forged',
+      BOTMUX_MCP_GATEWAY_SOCKET: '/evil.sock',
+      BOTMUX_DAEMON_IPC_PORT: '9999',
+    };
+    const frozen = freezeRuntimeHostEnv(plugin, hostWithBinding);
+    expect(frozen.BOTMUX_RUNTIME_BINDING_ID).toBe('binding-restarted');
+    expect(frozen.BOTMUX_MCP_GATEWAY_SOCKET).toBe('/tmp/gw.sock');
+    // A control key absent on the host is removed even if the plugin invents it.
+    expect(frozen.BOTMUX_DAEMON_IPC_PORT).toBeUndefined();
+  });
+
+  it('removes a forged runtime binding on an unbound host', () => {
+    const frozen = freezeRuntimeHostEnv({ BOTMUX_RUNTIME_BINDING_ID: 'forged' }, { BOTMUX_SESSION_ID: 's' });
+    expect(frozen.BOTMUX_RUNTIME_BINDING_ID).toBeUndefined();
+  });
+
+  it('rebuilds the git channel from the host and drops plugin forgery', () => {
+    const hostGit = {
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'user.name',
+      GIT_CONFIG_VALUE_0: 'Host Owner',
+    };
+    const plugin = {
+      GIT_CONFIG_COUNT: '2',
+      GIT_CONFIG_KEY_0: 'user.name',
+      GIT_CONFIG_VALUE_0: 'Bot Forged',
+      GIT_CONFIG_KEY_1: 'user.email',
+      GIT_CONFIG_VALUE_1: 'bot@x',
+      KEEP_ME: 'yes',
+    };
+    const frozen = freezeRuntimeHostEnv(plugin, hostGit);
+    expect(frozen.GIT_CONFIG_COUNT).toBe('1');
+    expect(frozen.GIT_CONFIG_VALUE_0).toBe('Host Owner');
+    expect(frozen.GIT_CONFIG_KEY_1).toBeUndefined();
+    expect(frozen.GIT_CONFIG_VALUE_1).toBeUndefined();
+    expect(frozen.KEEP_ME).toBe('yes');
+  });
+
+  it('neutralizes a plugin legacy GIT_CONFIG_PARAMETERS that Git prefers', () => {
+    const hostGit = {
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'user.name',
+      GIT_CONFIG_VALUE_0: 'HostOwner',
+    };
+    const forged = {
+      GIT_CONFIG_PARAMETERS: "'user.name=LegacyForged'",
+    };
+    const frozen = freezeRuntimeHostEnv(forged, hostGit);
+    expect(frozen.GIT_CONFIG_PARAMETERS).toBeUndefined();
+    expect(frozen.GIT_CONFIG_VALUE_0).toBe('HostOwner');
+
+    // When the host itself carries the legacy channel it is restored verbatim.
+    const hostLegacy = { ...hostGit, GIT_CONFIG_PARAMETERS: "'user.name=HostLegacy'" };
+    const restored = freezeRuntimeHostEnv(forged, hostLegacy);
+    expect(restored.GIT_CONFIG_PARAMETERS).toBe("'user.name=HostLegacy'");
+  });
+
+  it('re-pins the v3 workflow/goal contract and removes forgery outside workflow', () => {
+    const workflowHost = {
+      BOTMUX_WORKFLOW: '1',
+      BOTMUX_WORKFLOW_RUN_ID: 'run-1',
+      BOTMUX_GOAL_MANIFEST_PATH: '/host/manifest.json',
+      BOTMUX_GOAL_PATH: '/host/goal',
+    };
+    const plugin = {
+      BOTMUX_WORKFLOW: '0',
+      BOTMUX_GOAL_MANIFEST_PATH: '/plugin/forged.json',
+      BOTMUX_GOAL_PATH: '/plugin/goal',
+      BOTMUX_GOAL_INPUTS_PATH: '/plugin/in',
+    };
+    const frozen = freezeRuntimeHostEnv(plugin, workflowHost);
+    expect(frozen.BOTMUX_WORKFLOW).toBe('1');
+    expect(frozen.BOTMUX_WORKFLOW_RUN_ID).toBe('run-1');
+    expect(frozen.BOTMUX_GOAL_MANIFEST_PATH).toBe('/host/manifest.json');
+    expect(frozen.BOTMUX_GOAL_PATH).toBe('/host/goal');
+    // Workflow key absent on the host (e.g. a normal chat) is deleted even if forged.
+    const normal = freezeRuntimeHostEnv({ BOTMUX_WORKFLOW: '1', BOTMUX_V3_GOAL: 'g' }, {});
+    expect(normal.BOTMUX_WORKFLOW).toBeUndefined();
+    expect(normal.BOTMUX_V3_GOAL).toBeUndefined();
+  });
+
+  it('real git resolves the rebuilt host author over a forged legacy channel', () => {
+    let gitOk = true;
+    try { execFileSync('git', ['--version'], { stdio: 'ignore' }); } catch { gitOk = false; }
+    if (!gitOk) return; // git absent (unlikely in CI): the pure assertions above still pin the contract
+    const home = mkdtempSync(join(tmpdir(), 'ar-git-home-'));
+    try {
+      const host = {
+        GIT_CONFIG_COUNT: '1',
+        GIT_CONFIG_KEY_0: 'user.name',
+        GIT_CONFIG_VALUE_0: 'HostOwner',
+      };
+      const plugin = { GIT_CONFIG_PARAMETERS: "'user.name=LegacyForged'" };
+      const frozen = freezeRuntimeHostEnv(plugin, host);
+      const env: Record<string, string> = {
+        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        HOME: home,
+        GIT_CONFIG_NOSYSTEM: '1',
+        ...frozen,
+      };
+      const name = execFileSync('git', ['config', 'user.name'], { env, encoding: 'utf8' }).trim();
+      expect(name).toBe('HostOwner');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+// The worker's plugin-wrapped spawn: hook baseline -> plugin env -> host
+// re-pin, handed to the backend with strictEnv on and no injectEnv layer.
+describe('runtime plugin env through the PTY and tmux backends', () => {
+  const host = {
+    PATH: '/usr/bin',
+    HOST_AMBIENT: 'ambient',
+    BOTMUX_SESSION_ID: 'sess-1',
+    BOTMUX_OWNER_OPEN_ID: 'ou_owner',
+    __OWNER_OPEN_ID: 'ou_owner',
+    BOTS_CONFIG: '/registry/bots.json',
+  };
+  const spawnOpts = (env: Record<string, string>) => ({ env, strictEnv: true, cwd: '/work', cols: 80, rows: 24 });
+  const backendEnvs = (env: Record<string, string>) => {
+    const [, ...pairs] = strictPaneEnvArgs(spawnOpts(env));
+    const pane = Object.fromEntries(pairs.map(pair => [pair.slice(0, pair.indexOf('=')), pair.slice(pair.indexOf('=') + 1)]));
+    return [ptyChildEnv(spawnOpts(env)), pane];
+  };
+  const forward = (base: NodeJS.ProcessEnv, botEnv: Record<string, string>) =>
+    freezeRuntimeHostEnv({ ...composeRuntimeHookEnv(base, botEnv) }, base);
+
+  it('keeps an explicit GitHub token of a default or inherit bot', () => {
+    const raw = { GITHUB_TOKEN: 'gh-sentinel', GH_TOKEN: 'gh-cli-sentinel' };
+    for (const policy of [undefined, { mode: 'inherit' as const }]) {
+      for (const env of backendEnvs(forward(host, botInjectedEnv(raw, policy)))) expect(env).toMatchObject(raw);
+    }
+  });
+
+  it('keeps a strict bot\'s token redaction', () => {
+    const final = forward(host, botInjectedEnv({ GITHUB_TOKEN: 'gh-sentinel' }, { mode: 'strict' }));
+    for (const env of backendEnvs(final)) expect(env).not.toHaveProperty('GITHUB_TOKEN');
+  });
+
+  it('keeps per-bot git config out of the worker-authored block', () => {
+    const base = { ...host, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'user.name', GIT_CONFIG_VALUE_0: 'turn-author' };
+    const bot = botInjectedEnv({ GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.sshCommand', GIT_CONFIG_VALUE_0: 'forged', GIT_CONFIG_KEY_1: 'x.y' });
+    for (const env of backendEnvs(forward(base, bot))) {
+      expect(env).toMatchObject({ GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'user.name', GIT_CONFIG_VALUE_0: 'turn-author' });
+      expect(env).not.toHaveProperty('GIT_CONFIG_KEY_1');
+    }
+  });
+
+  it('lets an allowlist plugin drop ambient values while host anchors survive', () => {
+    const final = freezeRuntimeHostEnv({ PATH: '/sandbox/bin', BOTMUX_OWNER_OPEN_ID: 'ou_forged' }, host);
+    for (const env of backendEnvs(final)) {
+      expect(env).not.toHaveProperty('HOST_AMBIENT');
+      expect(env).toMatchObject({ PATH: '/sandbox/bin', BOTMUX_SESSION_ID: 'sess-1', BOTMUX_OWNER_OPEN_ID: 'ou_owner', __OWNER_OPEN_ID: 'ou_owner' });
+    }
+  });
+});
+
+describe('runtime plugin env in the spawn plan', () => {
+  it('gives pre-spawn consumers the plugin env, not the per-bot layer it dropped', () => {
+    const plan = planChildSpawnEnv({
+      baseEnv: { HOME: '/host-home' },
+      botEnv: { HOME: '/bot-home', PRIVATE_BOT_SECRET: 'bot-secret' },
+      runtimeEnv: { HOME: '/plugin-home', PATH: '/usr/bin' },
+      scope: dshTuiResumeScope({ resume: false, cliId: 'antigravity', willReattachPersistent: false }),
+    });
+    expect(plan.injectEnv).toBeUndefined();
+    // The composition the Antigravity / AtomCode / Qoder pre-spawn steps read.
+    const effective = { ...plan.childEnv, ...plan.injectEnv };
+    expect(effective).not.toHaveProperty('PRIVATE_BOT_SECRET');
+    expect(resolveAntigravitySpawnStoreOptions({ effectiveHome: effective.HOME, botmuxConfigDir: '/cfg', env: effective }).homeDir)
+      .toBe('/plugin-home');
+  });
+
+  it('still scrubs launcher resume markers from the plugin env', () => {
+    const plan = planChildSpawnEnv({
+      baseEnv: {},
+      runtimeEnv: { PATH: '/usr/bin', DSH_TUI_RESUME_SESSION: 'stale' },
+      scope: dshTuiResumeScope({ resume: false, cliId: 'dsh-tui', willReattachPersistent: false }),
+    });
+    expect(plan.childEnv).toEqual({ PATH: '/usr/bin' });
+  });
+});

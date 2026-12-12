@@ -70,6 +70,7 @@ export function assertScheduledAuthorityCurrent(
   const controlKey = (record: ScheduleAuthorityRecord) => JSON.stringify({
     kind: record.kind, controlOpenId: record.controlOpenId, controlUnionId: record.controlUnionId,
     credentialOpenId: record.credentialOpenId, runScopes: record.runScopes,
+    personalRunAuthorizationRevision: record.personalRunAuthorizationRevision,
     grantId: record.grantId, selfManage: record.selfManage,
   });
   if (!permitted || !current

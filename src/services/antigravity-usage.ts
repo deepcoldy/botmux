@@ -1,4 +1,4 @@
-import { existsSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabaseSyncNow } from './sqlite-compat.js';
@@ -208,10 +208,127 @@ function antigravityRuntimeDbPath(cliSessionId: string, opts?: { conversationsDi
   return join(opts?.conversationsDir ?? join(homedir(), '.gemini', 'antigravity-cli', 'conversations'), `${cliSessionId}.db`);
 }
 
+/** SQLite database header magic (16 bytes, NUL-terminated). */
+const SQLITE_HEADER_MAGIC = Buffer.from('SQLite format 3\0', 'latin1');
+
+/**
+ * Read the SQLite file change counter from the database header (big-endian
+ * uint32 at byte offset 24). In rollback-journal mode it is incremented on
+ * every transaction that commits a change to the main database file and is
+ * untouched by read-only opens/queries, so it is a monotonic commit token for
+ * that journal mode.
+ *
+ * This closes a real detection hole in the stat-only signature below: a tiny
+ * model-row commit can stay inside the same 4 KiB page (size unchanged) and be
+ * timestamped inside the same filesystem time slice (mtimeNs unchanged, as
+ * observed on loaded self-hosted runners and under VM clock coalescing), so
+ * dev/ino/size/mtimeNs alone collide and the poller skips the reopen and loses
+ * the model switch. Reading 100 header bytes is far cheaper than opening
+ * SQLite and does not count as a database open. Returns undefined for a
+ * non-SQLite / unreadable / truncated file (callers then rely on stat only).
+ *
+ * WAL mode does not bump this main-file counter until checkpoint; WAL commits
+ * are covered by {@link readSqliteWalToken} plus the `-wal` size stat.
+ */
+function readSqliteChangeCounter(dbPath: string): number | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(dbPath, 'r');
+    const header = Buffer.alloc(100);
+    const bytesRead = readSync(fd, header, 0, header.length, 0);
+    if (bytesRead < header.length || !header.subarray(0, 16).equals(SQLITE_HEADER_MAGIC)) return undefined;
+    return header.readUInt32BE(24);
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) { try { closeSync(fd); } catch { /* best-effort */ } }
+  }
+}
+
+/** SQLite WAL header magic values; the low bit selects checksum byte order. */
+const SQLITE_WAL_MAGICS = new Set([0x377f0682, 0x377f0683]);
+
+/**
+ * Token that changes on every committed WAL transaction, not just every
+ * generation reset. It pairs the two WAL header salts (constant within a
+ * generation, rewritten on each reset) with the index of the highest commit
+ * frame belonging to that generation.
+ *
+ * Why the frame index is needed: a WAL reset does not truncate the physical
+ * file. After a reset the new generation reuses slots inside the old high-water
+ * mark, so for the first several commits the -wal size stays constant, the
+ * header salt stays constant within the generation, and the main-database
+ * change counter does not move until checkpoint. With mtime in the same time
+ * slice the salt-only signature repeats for consecutive commits and the model
+ * switch is missed. Within a generation every commit appends at least one frame
+ * and the highest written frame index advances, so salt + frame index is a
+ * per-commit token.
+ *
+ * Frame layout: 32-byte header, then frames of 24-byte header + one page. The
+ * current generation's frames are a contiguous prefix whose frame-header salts
+ * equal the header salts; frames beyond that prefix are the previous
+ * generation's stale frames. The prefix end is located with a binary search over
+ * the salt predicate (O(log frames) preads, never a linear scan of a large
+ * high-water mark). The token uses the highest current-generation frame index;
+ * at rest that is the latest commit frame, and mid-transaction it is the write
+ * frontier, which is still a monotonic change token.
+ * Returns 'absent' without a WAL and 'short:<n>' for a truncated header.
+ */
+function readSqliteWalToken(walPath: string): string {
+  let fd: number | undefined;
+  try {
+    const handle = openSync(walPath, 'r');
+    fd = handle;
+    const header = Buffer.alloc(32);
+    const headerBytes = readSync(handle, header, 0, header.length, 0);
+    if (headerBytes < 24) return `short:${headerBytes}`;
+    const salt1 = header.readUInt32BE(16);
+    const salt2 = header.readUInt32BE(20);
+    const salt = `${salt1.toString(16)}-${salt2.toString(16)}`;
+    if (!SQLITE_WAL_MAGICS.has(header.readUInt32BE(0))) return 'bad';
+    const pageSize = header.readUInt32BE(8);
+    if (!Number.isInteger(pageSize) || pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) !== 0) {
+      return salt;
+    }
+    const size = fstatSync(handle).size;
+    const frameSize = 24 + pageSize;
+    const totalFrames = Math.max(0, Math.floor((size - 32) / frameSize));
+    const frameHeader = Buffer.alloc(24);
+    const frameHasCurrentSalt = (index: number): boolean => {
+      const offset = 32 + index * frameSize;
+      if (readSync(handle, frameHeader, 0, frameHeader.length, offset) < 24) return false;
+      return frameHeader.readUInt32BE(8) === salt1 && frameHeader.readUInt32BE(12) === salt2;
+    };
+    // Salt predicate is true for the current-generation prefix and false for the
+    // stale tail. Lower-bound the first false index -> number of current frames.
+    let lo = 0;
+    let hi = totalFrames;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (frameHasCurrentSalt(mid)) lo = mid + 1;
+      else hi = mid;
+    }
+    return `${salt}#${lo - 1}`;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'absent' : 'unread';
+  } finally {
+    if (fd !== undefined) { try { closeSync(fd); } catch { /* best-effort */ } }
+  }
+}
+
 /** WAL commits need not change the main database. Sample before reading so a
  * concurrent commit cannot be cached as though that newer snapshot was read.
  * Exclude ctime: opening a WAL read-only may change that metadata without any
- * new database content, which would invalidate every successful cache read. */
+ * new database content, which would invalidate every successful cache read.
+ *
+ * Three content tokens make the signature collision-proof across journal
+ * modes and WAL generation resets, where stat fields alone can coincide:
+ *   - `cc`: main-database change counter (monotonic per rollback commit);
+ *   - `ws`: WAL salts plus the highest frame index of the current-generation
+ *     prefix (located by binary search, O(log frames)); changes on every WAL
+ *     generation reset and every committed WAL transaction, including commits
+ *     that overwrite slots inside the old high-water mark;
+ *   - the `-wal` size/mtime stat as a coarse extra signal. */
 export function antigravityRuntimeSignature(cliSessionId: string, opts?: { conversationsDir?: string }): string | undefined {
   const dbPath = antigravityRuntimeDbPath(cliSessionId, opts);
   if (!dbPath) return;
@@ -225,8 +342,14 @@ export function antigravityRuntimeSignature(cliSessionId: string, opts?: { conve
       throw error;
     }
   };
-  try { return `${signature(dbPath)}|${signature(dbPath + '-wal', true)}`; }
-  catch { return; }
+  try {
+    const dbSignature = signature(dbPath);
+    const walPath = `${dbPath}-wal`;
+    const walSignature = signature(walPath, true);
+    const changeCounter = readSqliteChangeCounter(dbPath);
+    const walToken = readSqliteWalToken(walPath);
+    return `${dbSignature}|${walSignature}|cc=${changeCounter ?? 'na'}|ws=${walToken}`;
+  } catch { return; }
 }
 
 export function readAntigravityTokenUsage(

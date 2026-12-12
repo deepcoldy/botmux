@@ -60,6 +60,9 @@ const MIN_STALE_AGE_MS = 100;
 // conservative grace period so crash recovery cannot deadlock forever.
 const MIN_INVALID_HOLDER_STALE_AGE_MS = 1_000;
 const STALE_CLAIM_PREFIX = '.botmux-stale-claim-';
+export function isFileLockArtifactName(name: string, target: string): boolean {
+  return name === `${target}.lock` || name.startsWith(STALE_CLAIM_PREFIX);
+}
 const STALE_CLAIM_OWNER_SUFFIX = '.owner-';
 const STALE_CLAIM_OWNER_WIDTH = 12;
 const STALE_CLAIM_OWNER_CANDIDATE_SUFFIX = '.candidate-';

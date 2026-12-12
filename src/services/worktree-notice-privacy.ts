@@ -194,6 +194,15 @@ function replaceKnownPaths(text: string, literalPaths: readonly (string | undefi
   return work;
 }
 
+/** Paths carried as data by worktree, Node fs and file-lock errors. */
+export function attachedHostDiagnosticPaths(error: unknown): string[] {
+  if (!error || typeof error !== 'object') return [];
+  const { path, dest, lockPath } = error as { path?: unknown; dest?: unknown; lockPath?: unknown };
+  return [...attachedWorktreePaths(error), ...[path, dest, lockPath].filter(
+    (value): value is string => typeof value === 'string' && value.length > 0,
+  )];
+}
+
 /** Card callback subtrees that are execution inputs and must stay byte-identical.
  *  Mirrors the policy's OPAQUE_SUBTREES wire keys. */
 const CARD_OPAQUE_KEYS = new Set(['value', 'confirm_value', 'form_value']);
@@ -278,8 +287,8 @@ export function scrubWorktreeNoticeText(
  * Scrub an interactive card's PROSE for a redacted audience without rejecting
  * the card. Card link/button targets are preserved (the closed card's resume
  * is a callback value, not a URL); only rendered text/markdown strings are
- * masked. Returns the card unchanged when the audience is not redacted or the
- * payload is not JSON. Never throws into the send path.
+ * masked. For a redacted audience, non-JSON input falls back to text scrubbing.
+ * Other audiences get the original payload unchanged.
  */
 export function scrubWorktreeCardForAudience(
   larkAppId: string,

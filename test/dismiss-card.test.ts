@@ -1,5 +1,5 @@
 /** `/dismiss` confirmation card: rendering, and the click that re-enters the typed confirm path. */
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 vi.mock('@larksuiteoapi/node-sdk', () => {
   class FakeClient { constructor(public opts: Record<string, unknown>) {} }
@@ -12,7 +12,9 @@ const h = vi.hoisted(() => ({
   update: vi.fn(async () => {}),
   canOperate: vi.fn(() => true),
 }));
-vi.mock('../src/core/worktree-cleanup-run.js', () => ({ runWorktreeCleanupJob: h.run }));
+vi.mock('../src/core/worktree-cleanup-run.js', async orig => ({
+  ...await orig<typeof import('../src/core/worktree-cleanup-run.js')>(), runWorktreeCleanupJob: h.run,
+}));
 vi.mock('../src/im/lark/client.js', async importOriginal => ({ ...await importOriginal<object>(), updateMessage: h.update }));
 vi.mock('../src/im/lark/event-dispatcher.js', async importOriginal => ({ ...await importOriginal<object>(), canOperate: h.canOperate }));
 
@@ -25,6 +27,8 @@ import {
   DISMISS_CONFIRM_ACTION,
 } from '../src/im/lark/dismiss-card.js';
 import type { WorktreeSafetyStatus } from '../src/services/git-worktree.js';
+import { setHideLocalAddressesResolver } from '../src/im/lark/local-address-switch.js';
+import { t } from '../src/i18n/index.js';
 
 const APP = 'cli_dismiss';
 const CHAT = 'oc_group';
@@ -194,6 +198,46 @@ describe('dismiss_cleanup_wt card action', () => {
     expect(body).toContain('`/wt/b` 在解散后内容有变化，未删除');
     expect(JSON.parse(body).header.template).toBe('orange');
   });
+  it.each(['removed', 'busy', 'changed', 'identity_changed', 'failed', 'unreadable'] as const)(
+    'redacts %s paths when updating a cleanup result with no recorded chat type', async status => {
+      onTestFinished(setHideLocalAddressesResolver(() => true));
+      const dir = status === 'unreadable' ? '/srv/cleanup/worktree-cleanup-jobs.json' : '/srv/work/Project PrivateSuffix';
+      const run = status === 'unreadable'
+        ? { status, error: `EACCES at '${dir}'` }
+        : { status, dir, activeCount: 2, error: `EBUSY at ${dir}` };
+      h.run.mockResolvedValue(run);
+      const res = await cleanup({ job_ids: JOB_A });
+      await res.afterAck();
+
+      const [app, messageId, body] = h.update.mock.calls[0] as unknown as [string, string, string];
+      expect([app, messageId]).toEqual([APP, 'om_receipt']);
+      expect(body).not.toContain(dir);
+      expect(body).not.toContain('PrivateSuffix');
+      expect(body).toContain(t('card.local_address.internal_file', undefined, 'zh'));
+    },
+  );
+  it.each([false, true])('formats cleanup result card diagnostic paths with path privacy %s', async enabled => {
+    onTestFinished(setHideLocalAddressesResolver(() => enabled));
+    const dir = '/srv/work/Project WorkSuffix';
+    const store = '/srv/store/Private StoreSuffix/worktree-cleanup-jobs.json.lock';
+    const main = '/srv/main/Main MainSuffix';
+    const structured = '/srv/extra/Extra ErrorSuffix';
+    h.run.mockResolvedValueOnce({ status: 'unreadable', error: `EACCES at ${store}`, errorPaths: [store] });
+    h.run.mockResolvedValueOnce({ status: 'failed', dir, error: `EBUSY at ${main} and ${structured}`, errorPaths: [main, structured] });
+    const response = await cleanup({});
+    await response.afterAck();
+    const [, , body] = h.update.mock.calls[0] as unknown as [string, string, string];
+    for (const path of [dir, store, main, structured]) {
+      if (enabled) {
+        expect(body).not.toContain(path);
+        expect(body).not.toContain(path.split(' ')[1]);
+      } else expect(body).toContain(path);
+    }
+    expect(body).toContain('EACCES');
+    expect(body).toContain('EBUSY');
+    expect(body).toContain(JOB_B);
+  });
+
   it('rejects anyone but the invoker, and an invoker who lost operator rights', async () => {
     expect(((await cleanup({}, 'ou_stranger')) as any).toast.type).toBe('error');
     h.canOperate.mockReturnValue(false);

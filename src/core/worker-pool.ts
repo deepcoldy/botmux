@@ -385,6 +385,7 @@ import { buildTrustedResultDeliveryCard } from '../im/lark/trusted-result-delive
 import { resolvePluginResultAccessUrl } from './plugin-result-access-url.js';
 import { PluginResultArtifactStore } from './plugins/mcp/result-artifact-store.js';
 import { ProtectedResultStore } from '../services/protected-result-store.js';
+import { flushOncallOrigin } from '../im/lark/oncall-trace-origin.js';
 import {
   captureOncallTraceInput, ensureSessionOncallTraceDir,
   recordOncallTraceClosed, recordOncallTraceTurn,
@@ -1792,12 +1793,18 @@ function workerOncallTraceDir(
     ...launch,
   };
   const path = ensureSessionOncallTraceDir(trace);
-  if (!path || path === prior && ds.session.oncallTraceRoot) return path;
+  if (!path) return;
+  if (path === prior && ds.session.oncallTraceRoot) {
+    flushOncallOrigin(ds, trace);
+    return path;
+  }
   try {
     ds.session.oncallTraceDir = path;
     ds.session.oncallTraceRoot = dirname(dirname(path));
     sessionStore.updateSession(ds.session);
-    return ds.session.oncallTraceDir === path ? path : ensureSessionOncallTraceDir(trace);
+    const result = ds.session.oncallTraceDir === path ? path : ensureSessionOncallTraceDir(trace);
+    if (result) flushOncallOrigin(ds, trace);
+    return result;
   } catch {
     ds.session.oncallTraceDir = prior;
     ds.session.oncallTraceRoot = priorRoot;
@@ -28584,6 +28591,7 @@ function forkWorkerPrepared(
   initMsg = {
     type: 'init',
     ...internalTaskWorkerInitFlags(ds),
+    ...(botCfg.internalTaskExecution?.enabled ? { internalParentWaitEnabled: true as const } : {}),
     sessionTmpRoot: pinSessionTempRoot(ds, opts.reattachLiveBackend === true || isSharedAdoptSession(ds)),
     sessionId: ds.session.sessionId,
     ...(ds.triggerEnv ? { triggerEnv: ds.triggerEnv } : {}),
@@ -28970,7 +28978,10 @@ function forkWorkerPrepared(
     if (initMsg.turnId) initMsg.sessionCommand = { version: 2, execution: runtimeController.admitInput(initMsg.turnId, initMsg.dispatchAttempt) };
   }
   const oncallTraceDir = workerOncallTraceDir(ds, botCfg, { cliId: agentCfg.cliId, model: initMsg.model, workingDir: cwd });
-  if (oncallTraceDir) initMsg.oncallTraceDir = oncallTraceDir;
+  if (oncallTraceDir) {
+    initMsg.oncallTraceDir = oncallTraceDir;
+    if (botCfg.defaultOncall?.traceBytedcli === true) initMsg.oncallTraceBytedcli = true;
+  }
   ds.initConfig = initMsg;
   rememberCredentialRevision(ds);
   void preflightRequesterAuth(ds).catch(error => logger.debug(`Requester auth preflight unavailable: ${String(error)}`));

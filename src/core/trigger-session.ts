@@ -16,6 +16,7 @@ import { dispatchDidRun } from '../services/webhook-idempotency.js';
 import { outputDeliveryJournal } from '../services/output-delivery-journal.js';
 import { armTriggerStreamingCard, discardTriggerStreamingCard } from './trigger-streaming-card.js';
 import { messageListenerTaskAnchor } from './message-listener-silence.js';
+import { rememberMessageListenerExecution } from '../services/message-listener-identity.js';
 import { rememberExternalTriggerTurn, rememberTriggerTurn } from './turn-origin.js';
 import { zeroPromptInjectionForBot, sessionPromptInjection } from './prompt-injection.js';
 import { assertEntryAgentBackend, plannedOpeningBackendType } from './opening-backend.js';
@@ -116,9 +117,13 @@ export interface TriggerSessionInternalOptions {
   /** Final synchronous host-side policy fence for internal metadata events.
    * Public trigger JSON cannot supply this callback. */
   validateBeforeDispatch?: () => void;
+  /** Refresh remote authorization before the final synchronous ownership
+   * checks and write-ahead hook. False denies access, a failed lookup defers. */
+  recheckBeforeDispatch?: () => Promise<boolean>;
   stableTurnId?: string;
   /** Trusted dashboard listener execution; never accepted from the public trigger API. */
   messageListenerRun?: import('./message-listener-silence.js').SilentMessageListenerRun;
+  messageListenerExecution?: import('../services/message-listener-identity.js').MessageListenerExecution;
   messageListenerAutoClose?: boolean;
   /** A loud idempotent relay must not be replayed by worker crash recovery. */
   atMostOnce?: boolean;
@@ -1980,6 +1985,14 @@ async function dispatchSessionTurn(
       error: 'Webhook caller credential unavailable; submit a new request with a valid JWT' };
   }
 
+  const recheckDispatch = async (check: () => Promise<boolean>): Promise<TriggerResponse | undefined> => {
+    try {
+      if (await check()) return;
+      return { ok: false, triggerId, errorCode: 'run_as_not_allowed', error: 'runAs access revoked before dispatch' };
+    } catch {
+      return { ok: false, triggerId, errorCode: 'run_as_unresolved', error: 'runAs access could not be verified before dispatch' };
+    }
+  };
   const deliverToExisting = async (target: DaemonSession): Promise<TriggerResponse> => {
     if (envDigest !== target.session.triggerEnvDigest
       || (triggerEnv !== undefined && (!isHttpVirtualSession(target.chatId) || target.larkAppId !== larkAppId))) {
@@ -2049,6 +2062,10 @@ async function dispatchSessionTurn(
       }
       return undefined;
     };
+    if (internal?.recheckBeforeDispatch) {
+      const denied = await recheckDispatch(internal.recheckBeforeDispatch);
+      if (denied) return denied;
+    }
     const preflightFailure = checkExistingRunnable();
     if (preflightFailure) return preflightFailure;
 
@@ -2113,6 +2130,10 @@ async function dispatchSessionTurn(
     };
     const prepareExistingDispatch = (willFork: boolean): number | undefined => {
       snapshotSharedReplyState();
+      if (internal?.messageListenerExecution) {
+        rememberMessageListenerExecution(target.session, { ...internal.messageListenerExecution, turnId: triggerId });
+        sessionStore.updateSession(target.session);
+      }
       if (!willFork && webhookCredential && getBot(larkAppId).config.triggerUserAuth?.gitHost) {
         rememberWebhookGitPreDispatchProcesses(target, triggerId);
       }
@@ -2674,6 +2695,13 @@ async function dispatchSessionTurn(
     && wd.fromBotDefault
     && botAutoWorktreeEnabled(larkAppId);
 
+  // Internal continuations have no topic seed. Finish the roster probe before
+  // checking membership or publishing a reservation that can admit followers.
+  // A concurrent human opening wins normally and takes the existing path.
+  const loadRoster = () => larkTransportEnabled({ chatId, apiOnly: bot.config.apiOnly })
+    ? getAvailableBots(larkAppId, chatId) : [];
+  const earlyRoster = internal?.recheckBeforeDispatch ? await loadRoster() : undefined;
+
   // New trigger sessions participate in the same first-owner lock as resume,
   // dashboard creation, and scheduled creation.  The earlier routing lookup
   // necessarily precedes chat-membership/mode awaits, so it is only a hint;
@@ -2681,9 +2709,15 @@ async function dispatchSessionTurn(
   // before any post-registration await so resume can never pass its final
   // check and then have this trigger overwrite it.
   const key = sessionKey(anchor, larkAppId);
-  const claimOwner = () => withActiveSessionKeyLock(deps.activeSessions, key, () => {
+  const claimOwner = () => withActiveSessionKeyLock(deps.activeSessions, key, async () => {
     const current = deps.activeSessions.get(key);
     if (current) return { kind: 'existing' as const, ds: current };
+    if (internal?.recheckBeforeDispatch) {
+      const denied = await recheckDispatch(internal.recheckBeforeDispatch);
+      if (denied) return { kind: 'denied' as const, response: denied };
+      const winner = deps.activeSessions.get(key);
+      if (winner) return { kind: 'existing' as const, ds: winner };
+    }
 
     const creatorFacts = creatorFactsFromTrustedCaller(larkAppId, internal?.authenticatedCreator ? {
       requestLarkAppId: internal.authenticatedCreator.larkAppId, requestUserOpenId: internal.authenticatedCreator.openId,
@@ -2701,6 +2735,7 @@ async function dispatchSessionTurn(
       : undefined;
     const session = sessionStore.createSession(chatId, anchor, triggerTitle(req), 'group', undefined, {
       source: 'http', messageListenerRun: internal?.messageListenerRun,
+      ...(internal?.messageListenerExecution ? { messageListenerExecution: { ...internal.messageListenerExecution, turnId: triggerId } } : {}),
       ...(envDigest ? { triggerEnvDigest: envDigest } : {}),
       cliLaunchSnapshot, entryAgentModel: triggerModelOverride,
       webhookEntry: cliLaunchSnapshot && req.source.type === 'webhook' && req.source.connectorId
@@ -2710,6 +2745,8 @@ async function dispatchSessionTurn(
       ...(internal?.creatorBirthAlarm ? { creatorBirthAlarm: internal.creatorBirthAlarm } : {}),
     });
     if (internal?.messageListenerAutoClose) session.messageListenerAutoClose = true;
+    if (internal?.messageListenerExecution) rememberMessageListenerExecution(session, { ...internal.messageListenerExecution,
+      turnId: triggerId });
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
     session.larkAppId = larkAppId;
@@ -2824,6 +2861,7 @@ async function dispatchSessionTurn(
     ? await withActiveSessionKeyLock(deps.activeSessions, entryCreationKey(larkAppId, anchor), claimOwner)
     : await claimOwner();
   if (claim.kind === 'existing') return deliverToExisting(claim.ds);
+  if (claim.kind === 'denied') return claim.response;
   if (claim.kind === 'invalid') {
     if (shouldOpenOwnTopic && topicMessage !== null) withdrawMessageBestEffort(anchor);
     return { ok: false, errorCode: 'bad_request', error: claim.error };
@@ -2987,9 +3025,7 @@ async function dispatchSessionTurn(
   // adds a failing network round-trip + latency. No peer bots → empty roster.
   let availableBots: Awaited<ReturnType<typeof getAvailableBots>>;
   try {
-    availableBots = larkTransportEnabled({ chatId, apiOnly: bot.config.apiOnly })
-      ? await getAvailableBots(larkAppId, chatId)
-      : [];
+    availableBots = earlyRoster ?? await loadRoster();
   } catch (err) {
     // Prompt construction failed before any worker existed. Retire only the
     // still-owned reservation so a retry is not blocked by a ghost active row.
