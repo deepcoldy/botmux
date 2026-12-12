@@ -17,8 +17,9 @@ import { createTraexAdapter } from '../src/adapters/cli/traex.js';
 import type { CodexBridgeEvent } from '../src/services/codex-transcript.js';
 import {
   STALE_PROGRAM_STATUS_QUIET_MS,
+  TRAEX_STALE_RECOVERY_MAX_MS,
   staleProgramStatusVerdict,
-  traexStaleRecoveryWithinBound,
+  traexStaleRecoveryWithinQuietWindow,
   traexTranscriptEndedForMs,
 } from '../src/utils/stale-program-status.js';
 
@@ -148,11 +149,13 @@ describe('TRAE unarmed-latch stale-OSC recovery', () => {
     expect(continuation.hasTranscriptContinuation()).toBe(true); // ...but the worker veto holds
   });
 
-  it('bounds the retry episode and prefers the armed OSC-only anchor', () => {
-    expect(traexStaleRecoveryWithinBound(T0 + 1_000, T0)).toBe(true);
-    expect(traexStaleRecoveryWithinBound(T0 + 179_000, T0)).toBe(true);
-    expect(traexStaleRecoveryWithinBound(T0 + 180_000, T0)).toBe(false);
-    expect(traexStaleRecoveryWithinBound(T0 + 999_999, null)).toBe(true);
+  it('bounds retry by OSC silence and prefers the armed OSC-only anchor', () => {
+    // Bound is measured from the last OSC report: 109s of silence (the
+    // overlapping-episode probe) is still within the 180s window.
+    expect(traexStaleRecoveryWithinQuietWindow(109_000)).toBe(true);
+    expect(traexStaleRecoveryWithinQuietWindow(TRAEX_STALE_RECOVERY_MAX_MS - 1)).toBe(true);
+    expect(traexStaleRecoveryWithinQuietWindow(TRAEX_STALE_RECOVERY_MAX_MS)).toBe(false);
+    expect(traexStaleRecoveryWithinQuietWindow(Number.POSITIVE_INFINITY)).toBe(false);
 
     expect(traexTranscriptEndedForMs({ oscOnlyEndedForMs: 5_000, lastClosedForMs: 90_000 })).toBe(5_000);
     expect(traexTranscriptEndedForMs({ oscOnlyEndedForMs: undefined, lastClosedForMs: 90_000 })).toBe(90_000);

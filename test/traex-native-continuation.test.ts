@@ -1691,7 +1691,7 @@ describe('Worker resetTraexAutoModelBeforePendingTurn & flushPending during TRAE
 
     // Isolate the check's rollout re-read (the real drain is covered by the
     // adjacent tests); the completion tracker supplies the predecessor close.
-    scope.codexBridgeIngest = () => {};
+    scope.codexBridgeIngest = () => true;
     const completion = new TraexTurnCompletionTracker();
     completion.observe(
       [
@@ -1727,7 +1727,7 @@ describe('Worker resetTraexAutoModelBeforePendingTurn & flushPending during TRAE
 
     scope.isPromptReady = false;
     scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
-    scope.codexBridgeIngest = () => {};
+    scope.codexBridgeIngest = () => true;
     // The predecessor already closed (so age/quiet would otherwise agree and
     // permit release); the open successor is the sole remaining veto.
     const completion = new TraexTurnCompletionTracker();
@@ -1770,7 +1770,7 @@ describe('Worker resetTraexAutoModelBeforePendingTurn & flushPending during TRAE
 
     scope.isPromptReady = false;
     scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
-    scope.codexBridgeIngest = () => {};
+    scope.codexBridgeIngest = () => true;
     // No completion close and no OSC-only anchor: verdict would be 'stop'.
     expect(scope.traexNativeContinuationActive()).toBe(false);
 
@@ -1779,6 +1779,81 @@ describe('Worker resetTraexAutoModelBeforePendingTurn & flushPending during TRAE
     // The old code returned on 'stop' with no reschedule; the bounded loop must
     // schedule another attempt and keep the hold.
     expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(scope.scheduleStaleProgramStatusCheck).toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it('fails closed when rollout revalidation reports ingest=false (detached/unreadable)', () => {
+    vi.useFakeTimers();
+    const base = Date.parse('2026-11-28T00:00:00.000Z');
+    vi.setSystemTime(base);
+
+    const h = buildWorkerHarness({ reselectPerTurn: false });
+    const { scope, detector } = h;
+    Object.assign(scope, {
+      backgroundTaskTracker: { pending: () => 0 },
+      staleProgramStatusVerdict,
+      viewportShowsIdlePrompt: () => true,
+    });
+    scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
+
+    scope.isPromptReady = false;
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    // A predecessor close is already known, so age/quiet would otherwise agree
+    // and permit release; the detached revalidation must be the sole veto.
+    const completion = new TraexTurnCompletionTracker();
+    completion.observe(
+      [
+        { kind: 'user', sourceTurnId: 'native-B', timestampMs: base, uuid: 'u-b' },
+        { kind: 'assistant_final', sourceTurnId: 'native-B', timestampMs: base + 1_000, uuid: 'f-b' },
+      ] as any,
+      1,
+    );
+    scope.traexTurnCompletion = completion;
+    // codexBridgeIngest returns false = rollout not re-read (no baseline/detached).
+    scope.codexBridgeIngest = () => false;
+
+    vi.setSystemTime(base + STALE_PROGRAM_STATUS_QUIET_MS + 5_000);
+    scope.checkStaleProgramStatus();
+    // Must not release on stale cached state; keep held and retry.
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(detector.isIdleNow()).toBe(false);
+    expect(scope.scheduleStaleProgramStatusCheck).toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it('keeps the recovery timer armed for a successor at its own 109s quiet window', () => {
+    // P2-3 overlap: a predecessor's budget must not disarm the timer for a
+    // successor whose own OSC report is only 109s old (the old global episode
+    // anchor expired at 195s of inherited age). The bound is per-last-report.
+    vi.useFakeTimers();
+    const base = Date.parse('2026-11-28T00:00:00.000Z');
+    vi.setSystemTime(base);
+
+    const h = buildWorkerHarness({ reselectPerTurn: false });
+    const { scope, detector } = h;
+    Object.assign(scope, {
+      backgroundTaskTracker: { pending: () => 0 },
+      staleProgramStatusVerdict,
+      viewportShowsIdlePrompt: () => true,
+    });
+    scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
+
+    scope.isPromptReady = false;
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    scope.codexBridgeIngest = () => true;
+    // Successor still open in the rollout.
+    scope.traexNativeContinuation.observeTranscriptLifecycle(
+      [{ kind: 'started', turnId: 'native-B', rootTurnId: 'native-B' }],
+      {},
+      true,
+    );
+
+    // Successor's own quiet window is 109s (< the 180s OSC-silence bound).
+    vi.setSystemTime(base + 109_000);
+    scope.checkStaleProgramStatus();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(scope.traexNativeContinuation.hasTranscriptContinuation()).toBe(true);
     expect(scope.scheduleStaleProgramStatusCheck).toHaveBeenCalled();
     vi.useRealTimers();
   });

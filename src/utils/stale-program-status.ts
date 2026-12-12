@@ -221,13 +221,13 @@ export function traexTranscriptEndedForMs(input: {
   return input.lastClosedForMs;
 }
 
-/** Whether a bounded TRAE recovery episode may keep retrying. `startedAtMs`
- *  is the first check of the episode; `null` starts a fresh episode. */
-export function traexStaleRecoveryWithinBound(
-  now: number,
-  startedAtMs: number | null | undefined,
-  maxMs: number = TRAEX_STALE_RECOVERY_MAX_MS,
+/** Whether a TRAE stale-OSC recovery attempt may keep retrying given how long
+ *  the OSC stream has been silent. The bound is measured from the LAST OSC
+ *  report (not a shared episode start) so an overlapping/new working episode
+ *  resets it and a long-lived successor that keeps reporting is never cut off. */
+export function traexStaleRecoveryWithinQuietWindow(
+  programStatusQuietMs: number,
+  maxQuietMs: number = TRAEX_STALE_RECOVERY_MAX_MS,
 ): boolean {
-  if (startedAtMs === null || startedAtMs === undefined) return true;
-  return now - startedAtMs < maxMs;
+  return Number.isFinite(programStatusQuietMs) && programStatusQuietMs < maxQuietMs;
 }

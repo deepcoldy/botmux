@@ -1032,7 +1032,7 @@ import {
   STALE_PROGRAM_STATUS_QUIET_MS,
   TRAEX_STALE_RECOVERY_MAX_MS,
   staleProgramStatusVerdict,
-  traexStaleRecoveryWithinBound,
+  traexStaleRecoveryWithinQuietWindow,
   traexTranscriptEndedForMs,
 } from './utils/stale-program-status.js';
 import {
@@ -43644,8 +43644,6 @@ setInterval(() => {
 /** Claude transcript turn boundary, for the stale OSC 7501 fallback below. */
 const claudeTranscriptTurnEnd = new ClaudeTranscriptTurnEnd();
 let staleProgramStatusTimer: ReturnType<typeof setTimeout> | null = null;
-/** Start of the current bounded TRAE unarmed-latch stale-recovery episode. */
-let traexStaleRecoveryEpisodeAtMs: number | null = null;
 
 /** The transcript just closed a turn: make sure an OSC 7501 `working` hold
  *  that outlives it gets looked at (see utils/stale-program-status.ts). */
@@ -43666,23 +43664,19 @@ function checkStaleProgramStatus(): void {
   // the tracker's OSC-only window: every native continuation has closed in the
   // rollout while an OSC 7501 working hold is still present (lost terminal report).
   const isTraexNative = lastInitConfig?.cliId === 'traex' && !lastInitConfig?.adoptMode;
-  // Retry within a bounded episode instead of going permanently silent after a
-  // single 'stop' (e.g. terminal evidence not yet drained). The 15s cadence keeps
-  // it from spinning; the episode wall-clock cap bounds a truly stuck CLI.
-  const retryTraexStale = (at: number): void => {
-    if (!traexStaleRecoveryWithinBound(at, traexStaleRecoveryEpisodeAtMs)) {
-      log(`TRAE stale-OSC recovery exceeded ${TRAEX_STALE_RECOVERY_MAX_MS / 1000}s bounded window; stopping revalidation`);
-      traexStaleRecoveryEpisodeAtMs = null;
+  // Retry on the 15s cadence instead of going permanently silent after a single
+  // 'stop' (e.g. terminal evidence not yet drained). The bound is measured from
+  // the LAST OSC report, so a new/overlapping working episode resets it and a
+  // long-lived successor that keeps reporting is not cut off.
+  const retryTraexStale = (): void => {
+    const quietMs = detector.programStatusQuietMs(Date.now());
+    if (!traexStaleRecoveryWithinQuietWindow(quietMs)) {
+      log(`TRAE stale-OSC recovery exceeded ${TRAEX_STALE_RECOVERY_MAX_MS / 1000}s of OSC silence; stopping revalidation`);
       return;
     }
-    if (traexStaleRecoveryEpisodeAtMs == null) traexStaleRecoveryEpisodeAtMs = at;
     scheduleStaleProgramStatusCheck();
   };
-  const heldWorkingAtEntry = detector.programStatusHeldWorking();
-  if (!heldWorkingAtEntry) {
-    traexStaleRecoveryEpisodeAtMs = null;
-    return;
-  }
+  if (!detector.programStatusHeldWorking()) return;
   // Revalidate the bound rollout BEFORE trusting the cached OSC-only state: a
   // task_started already flushed to disk but not yet drained proves a live
   // continuation and must veto the release. The drain feeds the tracker, which
@@ -43690,31 +43684,38 @@ function checkStaleProgramStatus(): void {
   // verdict below returns 'stop'. Synchronous: structuredBridgeIngestPath reads
   // the file inline, and fireIdle stays suppressed while the tracker is active.
   if (isTraexNative) {
+    let ingested = true;
     try {
-      codexBridgeIngest();
+      ingested = codexBridgeIngest();
     } catch (err: any) {
       // Fail closed: an unreadable rollout means the cached OSC-only state was
       // not revalidated — a durable fresh task_started could be sitting on disk
       // unseen. Never treat an unknown revalidation result as release permission;
-      // retry within the bounded episode and let a later successful drain decide.
+      // retry within the bounded window and let a later successful drain decide.
       log(`TRAE stale-OSC revalidate drain failed, deferring release: ${err.message}`);
-      retryTraexStale(Date.now());
+      retryTraexStale();
+      return;
+    }
+    // Only an explicit `true` means the rollout was re-read successfully. A
+    // false (detached / baseline not established / blocked drain) or any other
+    // non-true result must fail closed like a throw rather than release on
+    // stale cached state.
+    if (ingested !== true) {
+      log('TRAE stale-OSC revalidate could not read the rollout (ingest did not succeed); deferring release');
+      retryTraexStale();
       return;
     }
     // A live successor continuation (rollout task_started or an open queue head)
     // is authoritative: the OSC working belongs to it and must never be cleared.
     if (traexNativeContinuation.hasTranscriptContinuation()
       || codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined)) {
-      retryTraexStale(Date.now());
+      retryTraexStale();
       return;
     }
   }
   const now = Date.now();
   const heldWorking = detector.programStatusHeldWorking();
-  if (!heldWorking) {
-    traexStaleRecoveryEpisodeAtMs = null;
-    return;
-  }
+  if (!heldWorking) return;
   const oscOnlyEndedForMs = isTraexNative
     ? traexNativeContinuation.programStatusOnlyForMs(now, heldWorking)
     : undefined;
@@ -43736,20 +43737,19 @@ function checkStaleProgramStatus(): void {
   const verdict = staleProgramStatusVerdict(evidence);
   if (verdict === 'stop') {
     // TRAE unarmed-latch: terminal evidence may not be drained/closed yet. Keep
-    // retrying within the bounded episode rather than returning silently forever.
-    if (isTraexNative) retryTraexStale(now);
+    // retrying within the quiet-window bound rather than returning silently.
+    if (isTraexNative) retryTraexStale();
     return;
   }
   if (verdict === 'wait' || !viewportShowsIdlePrompt(be)) {
-    if (isTraexNative) retryTraexStale(now);
+    if (isTraexNative) retryTraexStale();
     else scheduleStaleProgramStatusCheck();
     return;
   }
   if (!detector.releaseStaleProgramStatus()) {
-    if (isTraexNative) retryTraexStale(now);
+    if (isTraexNative) retryTraexStale();
     return;
   }
-  traexStaleRecoveryEpisodeAtMs = null;
   // The release marks idle on the detector; retire the TRAE OSC-only marker so
   // the worker does not keep suppressing idle behind a now-released hold.
   if (isTraexNative) traexNativeContinuation.notePromptReady();
@@ -52781,7 +52781,17 @@ async function spawnCliBody(
         if (backend !== idleBackend) return;
         // Re-check OSC busy after the renderer settle barrier inside the helper:
         // a successor working or blocked gate may have arrived during the await.
-        if (idleBackend && !postTerminalFenceAdmitsIdle(evidenceSource, idleBackend)) return;
+        if (idleBackend && !postTerminalFenceAdmitsIdle(evidenceSource, idleBackend)) {
+          // Withheld specifically because a TraeX `working` hold arrived in the
+          // barrier: arm the bounded, rollout-revalidating recovery so a lost
+          // terminal still resolves. A `blocked` permission gate is a human
+          // decision and must not be auto-released, so it does not arm here.
+          if (structuredBridgeIs('traex') && !lastInitConfig?.adoptMode
+            && idleDetector?.programStatusHeldWorking()) {
+            scheduleStaleProgramStatusCheck();
+          }
+          return;
+        }
         markReadyFromEvidence(evidenceSource);
         return;
       }

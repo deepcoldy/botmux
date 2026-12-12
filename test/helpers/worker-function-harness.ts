@@ -78,7 +78,7 @@ import { traexQuestionFlowVisible } from '../../src/utils/traex-question-page.js
 import { TraexTurnCompletionTracker } from '../../src/services/traex-turn-completion.js';
 import {
   TRAEX_STALE_RECOVERY_MAX_MS,
-  traexStaleRecoveryWithinBound,
+  traexStaleRecoveryWithinQuietWindow,
   traexTranscriptEndedForMs,
 } from '../../src/utils/stale-program-status.js';
 import { antigravityBlockingPageTail } from '../../src/utils/antigravity-blocking-page.js';
@@ -396,7 +396,7 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   }
   // Pure TRAE stale-recovery helpers/constants referenced by checkStaleProgramStatus.
   if (key === 'traexTranscriptEndedForMs') return traexTranscriptEndedForMs;
-  if (key === 'traexStaleRecoveryWithinBound') return traexStaleRecoveryWithinBound;
+  if (key === 'traexStaleRecoveryWithinQuietWindow') return traexStaleRecoveryWithinQuietWindow;
   if (key === 'TRAEX_STALE_RECOVERY_MAX_MS') return TRAEX_STALE_RECOVERY_MAX_MS;
   if (key === 'traexNativeViewportEvidence') {
     return (scope.traexNativeViewportEvidence ??= new TraexNativeViewportEvidenceStore());
