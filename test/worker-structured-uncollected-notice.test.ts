@@ -6,7 +6,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { createCursorAdapter } from '../src/adapters/cli/cursor.js';
-import { CodexBridgeQueue, preStartAttributionLeaseRemainingMs, STRUCTURED_SUBMIT_START_GRACE_MS, type CodexPendingTurn } from '../src/services/codex-bridge-queue.js';
+import { CodexBridgeQueue, preStartAttributionLeaseRemainingMs, pruneExpiredPreStartHeadsAndEmit, STRUCTURED_SUBMIT_START_GRACE_MS, type CodexPendingTurn } from '../src/services/codex-bridge-queue.js';
 import { uncollectedTurnsNeedingNotice } from '../src/services/structured-uncollected-notice.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { InputDeliveryEvidenceTracker } from '../src/services/input-delivery-evidence.js';
@@ -110,6 +110,61 @@ function harness(
   const prune = loadWorkerFunction<(source: string) => boolean>('pruneExpiredStructuredHeadsAndEmit', scope);
   return { scope, prune };
 }
+
+describe('worker: live submit write versus pre-start expiry', () => {
+  it('keeps the exact write alive through its quarantine handoff, then expires normally after release', () => {
+    let now = 1_000;
+    const queue = new CodexBridgeQueue(() => now);
+    queue.mark('om_parked', 'check version', now, 4);
+    queue.beginSubmitVerification('om_parked', now, 4);
+    const h = harness([], undefined, {
+      codexBridgeQueue: queue,
+      pruneExpiredPreStartHeadsAndEmit,
+      cliSubmissionInFlight: {
+        generation: 3,
+        structuredTurnId: 'om_parked',
+        item: { turnId: 'om_parked', dispatchAttempt: 4 },
+      },
+    });
+
+    // The adapter is still inside writeInput after every pre-start lease ended.
+    now += 31_000;
+    expect(h.prune('slow writeInput')).toBe(false);
+    expect(queue.hasPendingTurn('om_parked', 4)).toBe(true);
+
+    // The write returned unconfirmed: quarantine, not the in-flight write, now
+    // owns the mark while a human may submit its parked draft much later.
+    queue.setInputDeliveryQuarantined('om_parked', true, 4);
+    h.scope.cliSubmissionInFlight = null;
+    now += 120_000;
+    expect(h.prune('parked manual draft')).toBe(false);
+    expect(queue.hasPendingTurn('om_parked', 4)).toBe(true);
+
+    queue.setInputDeliveryQuarantined('om_parked', false, 4);
+    expect(h.prune('quarantine released')).toBe(true);
+    expect(queue.hasPendingTurn('om_parked', 4)).toBe(false);
+  });
+
+  it.each(['generation', 'attempt', 'turn'] as const)('does not retain an expired head after its %s changes', changed => {
+    let now = 1_000;
+    const queue = new CodexBridgeQueue(() => now);
+    queue.mark('om_parked', 'check version', now, 4);
+    queue.beginSubmitVerification('om_parked', now, 4);
+    const turnId = changed === 'turn' ? 'om_other' : 'om_parked';
+    const h = harness([], undefined, {
+      codexBridgeQueue: queue,
+      pruneExpiredPreStartHeadsAndEmit,
+      cliSubmissionInFlight: {
+        generation: changed === 'generation' ? 2 : 3,
+        structuredTurnId: turnId,
+        item: { turnId, dispatchAttempt: changed === 'attempt' ? 5 : 4 },
+      },
+    });
+    now += 31_000;
+    expect(h.prune(`stale ${changed}`)).toBe(true);
+    expect(queue.hasPendingTurn('om_parked', 4)).toBe(false);
+  });
+});
 
 describe('worker: expired structured heads', () => {
   it('directs the user to recovery when the current Cursor hc transcript cannot be attributed', () => {
