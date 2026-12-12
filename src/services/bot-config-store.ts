@@ -1,3 +1,4 @@
+import { isAbsolute, win32 } from 'node:path';
 import { DEFAULT_MODEL_VALUE_PATTERN, limitModelOptions, normalizeCustomModels } from '../core/model-value-pattern.js';
 import { normalizeOwnerGroupFollowConfig, notifyOwnerGroupFollowChanged } from './owner-group-follow-policy.js';
 import { botAcceptsLaunchModel } from '../core/launch-model-capability.js';
@@ -380,8 +381,36 @@ export interface ConfigSnapshotRow {
   effect: ConfigEffect;
 }
 
+/** Host-path values in a snapshot row go through `showPath` when the audience must not see them. */
+function snapshotFieldValue(spec: ConfigFieldSpec, cfg: BotConfig, showPath?: (path: string) => string): unknown {
+  const value = cfg[spec.configKey];
+  if (!showPath) return value;
+  if (typeof value === 'string' && value && (spec.kind === 'dir'
+    || ((spec.configKey === 'summaryMemoryPath' || spec.configKey === 'assistantTemplateDir' || spec.configKey === 'launchShell')
+      && (isAbsolute(value) || win32.isAbsolute(value))))) return showPath(value);
+  const isRecord = (v: unknown): boolean => !!v && typeof v === 'object' && !Array.isArray(v);
+  if (spec.configKey === 'externalActorAuthorization' && isRecord(cfg.externalActorAuthorization)) {
+    const auth = cfg.externalActorAuthorization!;
+    return typeof auth.command === 'string' && auth.command ? { ...auth, command: showPath(auth.command) } : auth;
+  }
+  if (spec.configKey === 'riff' && isRecord(cfg.riff)) {
+    const { jwtHome, jwtRefreshCmd } = cfg.riff!;
+    const isHostPath = (arg: unknown): arg is string =>
+      typeof arg === 'string' && (isAbsolute(arg) || win32.isAbsolute(arg));
+    // Hand-edited configs are not shape-checked here; leave a malformed value as is.
+    // Any argv entry can name a host file (a wrapper or interpreter runs a local script).
+    return {
+      ...cfg.riff!,
+      ...(typeof jwtHome === 'string' && jwtHome ? { jwtHome: showPath(jwtHome) } : {}),
+      ...(Array.isArray(jwtRefreshCmd)
+        ? { jwtRefreshCmd: jwtRefreshCmd.map(arg => isHostPath(arg) ? showPath(arg) : arg) } : {}),
+    };
+  }
+  return value;
+}
+
 /** 当前可编辑字段的快照（供 `/config get`）。不含 secret。 */
-export function getConfigSnapshot(larkAppId: string): {
+export function getConfigSnapshot(larkAppId: string, showPath?: (path: string) => string): {
   ok: true;
   rows: ConfigSnapshotRow[];
   info: { cliId: string; brand: string; resolvedAdmins: number; workingDirs: string[] };
@@ -393,7 +422,7 @@ export function getConfigSnapshot(larkAppId: string): {
     key: spec.key,
     value: spec.kind === 'cli'
       ? selectionKeyForBot(cfg.cliId, cfg.wrapperCli, cfg.cliLaunchMode)
-      : formatFieldValue(spec, (cfg as any)[spec.configKey], cfg),
+      : formatFieldValue(spec, snapshotFieldValue(spec, cfg, showPath), cfg),
     effect: spec.effect,
   }));
   return {

@@ -1,7 +1,9 @@
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { setHideLocalAddressesResolver } from '../src/im/lark/local-address-switch.js';
+import { t } from '../src/i18n/index.js';
 
 const mockedCreateSlashGroup = vi.fn();
 const mockedReplyMessage = vi.fn(async () => 'om_fallback');
@@ -12,11 +14,11 @@ const mockedIsValidBranchName = vi.fn(async (name: string) => !name.includes('..
 // revocation / restrictGrantCommands after the card opened.
 const mockedHumanCanRun = vi.fn(() => true);
 
-vi.mock('../src/core/command-handler.js', () => ({
+vi.mock('../src/core/command-handler.js', async (orig) => ({
+  ...await orig<typeof import('../src/core/command-handler.js')>(),
   configWriteFailureText: vi.fn((e: unknown) => String(e)),
   handleCommand: vi.fn(),
   createSlashGroup: (...args: any[]) => mockedCreateSlashGroup(...args),
-  slashGroupReceiptText: (result: any) => (result.ok ? `TEXT_OK:${result.name}:${result.link}` : `TEXT_ERR:${result.error}`),
 }));
 
 vi.mock('../src/im/lark/client.js', async (orig) => {
@@ -243,6 +245,94 @@ describe('group-create-card form lifecycle & rendering', () => {
 });
 
 describe('card-handler group_create callbacks', () => {
+  it.each([
+    { enabled: true, sourceChatType: 'group', redacted: true },
+    { enabled: false, sourceChatType: 'group', redacted: false },
+    { enabled: true, sourceChatType: 'p2p', redacted: false },
+  ] as const)('formats the directory toast and result card for $sourceChatType with path privacy $enabled', async ({ enabled, sourceChatType, redacted }) => {
+    onTestFinished(setHideLocalAddressesResolver(() => enabled));
+    const dir = makeDir('Project PrivateSuffix');
+    const form = openGroupCreateForm({
+      creatorAppId: 'app-1', senderOpenId: 'ou_owner', larkAppIdsForGroup: ['app-1'],
+      groupArgs: { name: '', body: '' }, appIdToName: {}, rootId: 'om_source',
+      sourceChatId: 'oc_source', sourceChatType, sourceCommand: '/g',
+    });
+    const deps = makeDeps();
+    const click = (action: object) => handleCardAction({
+      operator: { open_id: 'ou_owner' }, context: { open_chat_id: form.sourceChatId }, action,
+    }, deps, 'app-1');
+    const picked = await click({ value: { action: GROUP_CREATE_DIR_ACTION, form: form.id }, option: dir });
+    expect(picked.toast.type).toBe('success');
+    mockedCreateSlashGroup.mockResolvedValueOnce({ ok: true, name: 'Project', link: 'https://feishu.cn/oc_created', workingDir: dir, hints: [] });
+    const submitted = await click({ value: { action: GROUP_CREATE_SUBMIT_ACTION, form: form.id } });
+    await submitted.afterAck();
+    const [rootId, card, msgType] = vi.mocked(deps.sessionReply).mock.calls[0]!;
+    expect([rootId, msgType]).toEqual(['om_source', 'interactive']);
+    expect(mockedCreateSlashGroup).toHaveBeenCalledWith(expect.objectContaining({ groupArgs: expect.objectContaining({ workingDir: dir }) }));
+    for (const text of [picked.toast.content, card]) {
+      if (redacted) {
+        expect(text).not.toContain(dir);
+        expect(text).not.toContain('PrivateSuffix');
+        expect(text).toContain(t('card.local_address.internal_file', undefined, 'zh'));
+      } else {
+        expect(text).toContain(dir);
+      }
+    }
+  });
+
+  it.each([false, true])('formats both directory validation toasts with path privacy %s and leaves the selection alone', async enabled => {
+    onTestFinished(setHideLocalAddressesResolver(() => enabled));
+    const missing = join(tmpRoot, 'Missing ValidationSuffix');
+    const selected = makeDir('selected');
+    const form = openGroupCreateForm({
+      creatorAppId: 'app-1', senderOpenId: 'ou_owner', larkAppIdsForGroup: ['app-1'],
+      groupArgs: { name: '', body: '' }, appIdToName: {}, rootId: 'om_source',
+      sourceChatId: 'oc_source', sourceChatType: 'group', sourceCommand: '/g', selectedDir: selected,
+    });
+    const deps = makeDeps();
+    for (const action of [
+      { value: { action: GROUP_CREATE_DIR_ACTION, form: form.id }, option: missing },
+      { value: { action: GROUP_CREATE_SUBMIT_ACTION, form: form.id }, form_value: { group_dir: missing } },
+    ]) {
+      const res = await handleCardAction({ operator: { open_id: 'ou_owner' }, context: { open_chat_id: 'oc_source' }, action }, deps, 'app-1');
+      expect(res.toast.type).toBe('error');
+      if (enabled) {
+        expect(res.toast.content).not.toContain(missing);
+        expect(res.toast.content).not.toContain('ValidationSuffix');
+        expect(res.toast.content).toContain(t('card.local_address.internal_file', undefined, 'zh'));
+      } else expect(res.toast.content).toContain(missing);
+      expect(form.selectedDir).toBe(selected);
+      expect(res.afterAck).toBeUndefined();
+    }
+  });
+
+  it('masks the directory in the fallback reply to a group when the form was opened in a DM', async () => {
+    onTestFinished(setHideLocalAddressesResolver(() => true));
+    const dir = makeDir('Project PrivateSuffix');
+    const form = openGroupCreateForm({
+      creatorAppId: 'app-1', senderOpenId: 'ou_owner', larkAppIdsForGroup: ['app-1'],
+      groupArgs: { name: '', body: '' }, appIdToName: {}, rootId: 'om_dm',
+      sourceChatId: 'oc_dm', sourceChatType: 'p2p', sourceCommand: '/g', selectedDir: dir,
+    });
+    const deps = makeDeps();
+    vi.mocked(deps.sessionReply).mockRejectedValueOnce(new Error('Card unavailable'));
+    mockedCreateSlashGroup.mockResolvedValueOnce({ ok: true, name: 'Project', link: 'https://feishu.cn/oc_created', workingDir: dir, hints: [] });
+
+    const submitted = await handleCardAction({
+      operator: { open_id: 'ou_owner' },
+      action: { value: { action: GROUP_CREATE_SUBMIT_ACTION, form: form.id } },
+      context: { open_message_id: 'om_forwarded', open_chat_id: 'oc_group' },
+    }, deps, 'app-1');
+    await submitted.afterAck();
+
+    expect(deps.sessionReply).toHaveBeenCalledWith('om_dm', expect.stringContaining(dir), 'interactive', 'app-1');
+    const [, messageId, text] = mockedReplyMessage.mock.calls[0] as unknown as [string, string, string];
+    expect(messageId).toBe('om_forwarded');
+    expect(text).not.toContain(dir);
+    expect(text).not.toContain('PrivateSuffix');
+    expect(text).toContain(t('card.local_address.internal_file', undefined, 'zh'));
+  });
+
   it('records dropdown dir selection, allows blank name on submit, sends result card and withdraws form', async () => {
     const repoDir = makeDir('repo-a');
     const form = openGroupCreateForm({
@@ -448,7 +538,7 @@ describe('card-handler group_create callbacks', () => {
     }, deps, 'app-1');
     await submitted.afterAck!();
 
-    expect(mockedReplyMessage).toHaveBeenCalledWith('app-1', 'om_form_card', 'TEXT_OK:Fallback Group:https://feishu.cn/oc_fb', 'text', false);
+    expect(mockedReplyMessage).toHaveBeenCalledWith('app-1', 'om_form_card', expect.stringContaining('https://feishu.cn/oc_fb'), 'text', false);
   });
 });
 

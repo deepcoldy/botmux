@@ -166,16 +166,17 @@ export function buildWorktreeCleanupRunningCard(loc: Locale): Record<string, unk
 export function buildWorktreeCleanupResultCard(
   results: ReadonlyArray<{ id: string; run: WorktreeCleanupRun }>,
   loc: Locale,
+  scrubError: (run: Extract<WorktreeCleanupRun, { error: string }>) => string = run => run.error,
 ): string {
   const lines = results.map(({ id, run }) => {
     switch (run.status) {
       case 'removed': return t('cmd.dismiss.cleanup_removed', { path: run.dir }, loc);
       case 'not_found': return t('cmd.dismiss.cleanup_gone', undefined, loc);
-      case 'unreadable': return t('cmd.dismiss.cleanup_unreadable', { error: run.error }, loc);
+      case 'unreadable': return t('cmd.dismiss.cleanup_unreadable', { error: scrubError(run) }, loc);
       case 'identity_changed': return t('cmd.dismiss.cleanup_identity_changed', { path: run.dir }, loc);
       case 'busy': return t('cmd.dismiss.cleanup_busy', { path: run.dir, count: String(run.activeCount) }, loc);
       case 'changed': return t('cmd.dismiss.cleanup_changed', { path: run.dir }, loc);
-      case 'failed': return t('cmd.dismiss.cleanup_failed', { path: run.dir, error: run.error, id }, loc);
+      case 'failed': return t('cmd.dismiss.cleanup_failed', { path: run.dir, error: scrubError(run), id }, loc);
     }
   });
   const allRemoved = results.every(r => r.run.status === 'removed');

@@ -56,7 +56,14 @@ export interface GroupCreateForm {
   expiresAt: number;
 }
 
-export type GroupCreateCardResult =
+export type GroupReceiptScrubber = (text: string, ...literalPaths: Array<string | undefined>) => string;
+export type GroupReceiptHint = string | ((scrub: GroupReceiptScrubber) => string);
+
+export function renderGroupReceiptHints(hints: readonly GroupReceiptHint[], scrub: GroupReceiptScrubber): string[] {
+  return hints.map(hint => typeof hint === 'string' ? hint : hint(scrub));
+}
+
+export type GroupCreateCardResult = (
   | {
       ok: true;
       name: string;
@@ -65,9 +72,10 @@ export type GroupCreateCardResult =
       branch?: string;
       started?: boolean;
       reservationFailedReason?: string;
-      hints: string[];
+      hints: GroupReceiptHint[];
     }
-  | { ok: false; error: string };
+  | { ok: false; error: string }
+) & { errorPaths?: Array<string | undefined> };
 
 const forms = new Map<string, GroupCreateForm>();
 
@@ -260,11 +268,15 @@ export function buildGroupCreateCard(
 }
 
 /** Result card shared by the `/g` command path and the submitted form card. */
-export function buildGroupCreatedCard(result: GroupCreateCardResult, locale?: Locale): string {
+export function buildGroupCreatedCard(
+  result: GroupCreateCardResult,
+  locale?: Locale,
+  scrub: GroupReceiptScrubber = text => text,
+): string {
   if (!result.ok) {
     return JSON.stringify(wideCard({
       header: cardHeaderTemplateFirst('red', t('card.group_create.failed_title', undefined, locale)),
-      elements: [larkMdDiv(t('cmd.group.failed', { error: result.error }, locale))],
+      elements: [larkMdDiv(t('cmd.group.failed', { error: scrub(result.error, ...result.errorPaths ?? []) }, locale))],
     }));
   }
   if (result.reservationFailedReason) {
@@ -273,7 +285,7 @@ export function buildGroupCreatedCard(result: GroupCreateCardResult, locale?: Lo
       elements: [
         larkMdDiv(t('cmd.group.reservation_failed', {
           name: result.name,
-          reason: result.reservationFailedReason,
+          reason: scrub(result.reservationFailedReason, result.workingDir, ...result.errorPaths ?? []),
           link: result.link,
         }, locale)),
         {
@@ -288,10 +300,10 @@ export function buildGroupCreatedCard(result: GroupCreateCardResult, locale?: Lo
   const lines = [
     ...(!result.started ? [t('card.group_create.done_intro', undefined, locale)] : []),
     ...(result.workingDir
-      ? [t('card.group_create.done_dir', { dir: result.workingDir }, locale)]
+      ? [t('card.group_create.done_dir', { dir: scrub(result.workingDir, result.workingDir) }, locale)]
       : []),
     ...(result.branch ? [t('card.group_create.done_branch', { branch: result.branch }, locale)] : []),
-    ...result.hints,
+    ...renderGroupReceiptHints(result.hints, scrub),
   ];
   return JSON.stringify(wideCard({
     header: cardHeaderTemplateFirst(
