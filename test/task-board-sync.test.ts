@@ -641,4 +641,34 @@ describe('task board synchronization', () => {
     expect(cardThreadPosition(sent[0]!.card, 'omt_sync_origin')).toBe('101');
     expect(cardThreadPosition(sent[0]!.card, 'omt_sync_dispatch')).toBe('102');
   });
+
+  it('syncs thread positions for overflow dispatch topics tucked inside collapsible_panel in expanded stateAndOriginThread table mode', async () => {
+    steward.boardCard = { layout: 'table', groupBy: 'stateAndOriginThread', collapsedStates: [], threadJumpMode: 'latest' };
+    const task = add('多派发任务');
+    service.store().updateItem(APP, task.seq, {
+      links: [
+        { kind: 'thread', ref: 'oc_dm/omt_ov_origin', label: '管家群对话' },
+        { kind: 'thread', ref: 'oc_exec/omt_ov_1', label: '波次1' },
+        { kind: 'thread', ref: 'oc_exec/omt_ov_2', label: '波次2' },
+        { kind: 'thread', ref: 'oc_exec/omt_ov_3', label: '波次3' },
+        { kind: 'thread', ref: 'oc_exec/omt_ov_4', label: '波次4' },
+        { kind: 'thread', ref: 'oc_exec/omt_ov_5', label: '波次5' },
+      ],
+    });
+    const positions: Record<string, number> = {
+      omt_ov_origin: 200,
+      omt_ov_1: 201,
+      omt_ov_2: 202,
+      omt_ov_3: 203,
+      omt_ov_4: 204,
+      omt_ov_5: 205,
+    };
+    loadPosition.mockImplementation(async (_app, threadId) => positions[threadId]);
+    await service.taskBoardCard!.refresh();
+    expect(sent).toHaveLength(1);
+    expect(new Set(loadPosition.mock.calls.map(c => c[1]))).toEqual(new Set(Object.keys(positions)));
+    for (const [tid, pos] of Object.entries(positions)) {
+      expect(cardThreadPosition(sent[0]!.card, tid)).toBe(String(pos));
+    }
+  });
 });
