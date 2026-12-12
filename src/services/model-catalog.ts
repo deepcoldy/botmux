@@ -28,6 +28,7 @@ import { detectAidenCodexModels } from './aiden-model-catalog.js';
 import { detectTtadkModels, ttadkToolForWrapper, type TtadkDetectedCatalog } from './ttadk-model-catalog.js';
 import { atomcodeConfigIdentity } from './atomcode-models.js';
 import { codexConfigIdentity } from './codex-service-tier-catalog.js';
+import { grokConfigIdentity } from './grok-paths.js';
 import { claudeConfigIdentity, readClaudeProbeSnapshot, CLAUDE_STATIC_FALLBACK_MARKER } from '../adapters/cli/claude-model-catalog.js';
 import { QODER_STATIC_FALLBACK_MARKER } from './qoder-model-catalog.js';
 import { qoderConfigDir } from './qoder-models.js';
@@ -255,20 +256,22 @@ async function detectModelCatalogWith(
     const claudeSnapshot = !ttadkTool && opt.cliId === 'claude-code'
       ? readClaudeProbeSnapshot(probeEnv, opts?.probeConfigDir)
       : null;
-    // 配置文件身份：Codex/atomcode/qodercli 在探测前一刻计算（并在写缓存前复核旋转）；
+    // 配置文件身份：Codex/atomcode/qodercli/grok 在探测前一刻计算（并在写缓存前复核旋转）；
     // Claude 用 operation 前同源快照身份（快照注入 adapter，探测期间不变）。
     const readConfigIdentity = (): string => (
       ttadkTool ? '' : isCodexReasoningCliId(opt.cliId)
         ? codexConfigIdentity(probeEnv ?? process.env)
         : opt.cliId === 'atomcode'
           ? atomcodeConfigIdentity(probeEnv ?? process.env)
-          : opt.cliId === 'qodercli'
-            ? qoderConfigIdentity(probeEnv ?? process.env)
-            : claudeSnapshot
-              ? claudeSnapshot.identity
-              : opt.cliId === 'claude-code'
-                ? claudeConfigIdentity(probeEnv, opts?.probeConfigDir)
-                : ''
+          : opt.cliId === 'grok'
+            ? grokConfigIdentity(probeEnv)
+            : opt.cliId === 'qodercli'
+              ? qoderConfigIdentity(probeEnv ?? process.env)
+              : claudeSnapshot
+                ? claudeSnapshot.identity
+                : opt.cliId === 'claude-code'
+                  ? claudeConfigIdentity(probeEnv, opts?.probeConfigDir)
+                  : ''
     );
     const configIdentity = readConfigIdentity();
     // 与 detectClaudeModels 的 replace 短路条件逐字对齐：显式 bot/overlay
