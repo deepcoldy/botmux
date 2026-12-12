@@ -26,6 +26,7 @@ import { renderWecomFinal } from '../presentation.js';
 import { wecomGroupAnswerHead } from '../mention-relay.js';
 import { clipWecomStreamTail, splitWecomText, WECOM_PROACTIVE_MESSAGE_MAX_BYTES } from '../text-chunks.js';
 import { confirmedAdmissionNotice } from './answer-delivery.js';
+import { createTopicTicket, ticketOfMessage } from './topic-agent.js';
 import type { NativeGatewaySendOutcome, NativeGatewaySendSnapshot } from '../../../../core/native-gateway-contract.js';
 import type { WecomBridge } from '../bridge.js';
 import type { ModelSends, Task } from './types.js';
@@ -116,6 +117,9 @@ export function wecomStreamFrame(task: Task): string {
 /** What the core is told for a recorded message. An `attempted` one may have reached the platform. */
 function outcomeOf(entry: Entry): NativeGatewaySendOutcome {
   if (entry.state === 'delivered') {
+    if (entry.via === 'topic_post') {
+      return { status: 'delivered', via: 'topic_post', postId: entry.postId ?? '' };
+    }
     return { status: 'delivered', via: entry.via ?? 'message' };
   }
   if (entry.state === 'rejected') {
@@ -176,7 +180,7 @@ async function sendSeparate(bridge: WecomBridge, task: Task, send: NativeGateway
   const parts = splitWecomText(text, chunkBudget);
   for (let index = 0; index < parts.length; index++) {
     try {
-      await bridge.options.transport.send(bridge.recipient(task), `${head}${parts[index]}`);
+      await bridge.sendToTask(task, `${head}${parts[index]}`);
     } catch (error) {
       return index === 0 && !(error instanceof WecomDeliveryUncertainError) ? 'rejected' : 'uncertain';
     }
@@ -332,6 +336,65 @@ async function deliverFinalOverflow(
 }
 
 /**
+ * A channel post the model asked for (`botmux topic post`): create the post,
+ * bind it as a ticket, and report the post id back so the model can tell the
+ * user which post/ticket continues the work.
+ *
+ * Only a channel task can do this: a private chat or a group has no post to
+ * create. The ticket binding lives in the bridge state (bridge/topic-agent.ts).
+ */
+async function deliverTopicPost(
+  bridge: WecomBridge,
+  task: Task,
+  send: NativeGatewaySendSnapshot,
+): Promise<void> {
+  const ticketId = ticketOfMessage.call(bridge, task.message)?.ticketId;
+  const config = bridge.policy().topicAgent;
+  const topic = task.message.replyContext.topic;
+  if (!topic || !config?.enabled || !bridge.options.transport.sendTopicPost) {
+    await refuse(bridge, task, send, 'not_allowed');
+    return;
+  }
+  const base = ticketId ? `**[${ticketId}]** ${send.text}` : send.text;
+  const content = send.title ? `## ${send.title}\n\n${base}` : base;
+  // At most once, as every model send: recorded before the platform call, so a
+  // restart between the post and its record reports `uncertain` on replay
+  // instead of opening a second post.
+  const sends = record(task);
+  sends.settled[send.id] = { kind: 'topic_post', state: 'attempted', via: 'topic_post' };
+  bridge.save();
+  let postId = '';
+  try {
+    const ticket = await createTopicTicket.call(bridge, {
+      topicId: topic.topicId,
+      content,
+      title: send.title,
+      ownerUserId: task.message.userId,
+      sourcePostId: topic.postId,
+      config,
+    }, (topicId, text) => bridge.options.transport.sendTopicPost!(topicId, text));
+    postId = ticket?.postId ?? '';
+    if (!postId) {
+      await refuse(bridge, task, send, 'send_failed');
+      return;
+    }
+    if (ticket) {
+      // 帖子已建立：把工单号作为第一条回复贴回去，用户在原帖下就能看到。
+      await bridge.options.transport.replyToTopic?.(
+        topic,
+        `已开新帖跟进：**${ticket.ticketId} · ${ticket.title}**（帖子 ${postId.slice(0, 12)}…）。之后在那个帖子下继续即可。`,
+      ).catch(() => {});
+    }
+  } catch {
+    await refuse(bridge, task, send, 'send_failed');
+    return;
+  }
+  sends.settled[send.id] = { kind: 'topic_post', state: 'delivered', via: 'topic_post', postId };
+  bridge.save();
+  await report(bridge, task, send.id, { status: 'delivered', via: 'topic_post', postId });
+}
+
+/**
  * The model's messages of a running turn: those already recorded are only
  * reported again (an acknowledgement was lost, or the gateway restarted), the
  * new ones delivered in order. Progress for the open card waits, in order, for
@@ -387,6 +450,11 @@ export async function dispatchModelSends(bridge: WecomBridge, task: Task): Promi
     if (!await flush()) {
       // Order holds: nothing goes out before the progress waiting for the card.
       return cardFrameWritten;
+    }
+    // 频道发新帖：不是发给本会话的消息，而是新建一个任务容器。
+    if (send.kind === 'topic_post') {
+      await deliverTopicPost(bridge, task, send);
+      continue;
     }
     if (send.kind === 'final' && modelStreamCardOpen(task)) {
       if (!modelCardFrameDue(task)) {

@@ -28,13 +28,33 @@ export async function replyTask(
   await this.options.transport.reply(task.message, text, options);
 }
 
+/**
+ * A message of its own to the task's conversation (not on its reply stream).
+ * A channel has no conversation-level send: `conversationId` is the channel,
+ * and a message there is a reply under the task's post.
+ */
+export async function sendToTask(this: WecomBridge, task: Task, text: string): Promise<void> {
+  if (task.message.replyContext.topic) {
+    await this.options.transport.reply(task.message, text);
+    return;
+  }
+  await this.options.transport.send(this.recipient(task), text);
+}
+
 export function routeForMessage(this: WecomBridge, message: WecomInboundMessage): string {
   const route = wecomRouteForMessage(message, this.policy());
   // A setting change cannot create a second conversation while its old
   // logical route still owns a turn. Wait for that admitted turn to settle.
-  const activeTasks = Object.values(this.state.tasks).filter(task => !task.delivered
+  //
+  // The carry-over is scoped by container, not by conversation: in a channel
+  // (`chatType: 'topic'`) the container is the POST, while `conversationId` is
+  // the whole channel — one running post must not swallow a freshly started
+  // one, or every second post would be answered with "当前任务仍在处理".
+  const sameContainer = (task: Task): boolean => !task.delivered
     && task.message.chatType === message.chatType
-    && task.message.conversationId === message.conversationId);
+    && task.message.conversationId === message.conversationId
+    && (message.chatType !== 'topic' || task.message.topicPostId === message.topicPostId);
+  const activeTasks = Object.values(this.state.tasks).filter(sameContainer);
   const active = activeTasks.find(task => task.message.userId === message.userId)
     ?? activeTasks.find(task => isSharedWecomRoute(route) || isSharedWecomRoute(task.route));
   return active?.route ?? route;

@@ -94,6 +94,14 @@ export function allowed(this: WecomBridge, userId: string): boolean {
 export function revoke(this: WecomBridge, task: Task): void {
   task.revoked = true;
   task.delivered = true;
-  delete this.state.routes[task.route];
+  // The conversation is freed for the next message — unless another requester
+  // still has a task in it (a channel post holds everyone's replies, and busy
+  // messages are queued rather than refused): dropping the route under them
+  // would let the next message open a second session beside the one they run in.
+  const shared = Object.values(this.state.tasks).some(other => other !== task
+    && other.route === task.route && !other.delivered);
+  if (!shared) {
+    delete this.state.routes[task.route];
+  }
   this.save();
 }

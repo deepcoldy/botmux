@@ -10,6 +10,8 @@ import { wecomFeedbackPolicy } from '../native-platform.js';
 import { renderWecomFinal, buildWecomTaskCard } from '../presentation.js';
 import { taskCardActionsExpired } from './card-events.js';
 import { recordThenSend } from './outbox.js';
+import { WECOM_TOPIC_EMOJI_DONE } from '../topic.js';
+import { ticketOfMessage, updateTopicTicket } from './topic-agent.js';
 import type { FeedbackPolicy } from '../../../../services/feedback-policy.js';
 import type { WecomBridgePolicy, Task } from './types.js';
 import type { WecomBridge } from '../bridge.js';
@@ -42,7 +44,39 @@ export function renderTaskResult(this: WecomBridge, task: Task, policy: WecomBri
   return this.sanitize(task.renderedResult, policy);
 }
 
+/** 频道任务完成：给触发它的**回复**贴一次「DONE」，并把工单标成 done。
+ *
+ *  帖子本身不贴 DONE —— 它只是任务的容器，完成情况体现在帖下的回复里
+ *  （帖子贴的是「好的」，见 gateway/topic.ts）。表情是体验增强，
+ *  失败不回滚投递。 */
+async function markTopicDone(bridge: WecomBridge, task: Task): Promise<void> {
+  const topic = task.message.replyContext.topic;
+  if (!topic) return;
+  // 工单收尾：状态与摘要回写，供下一次 Router 上下文使用（帖子级也一样）。
+  // 只写一次：auxiliaryCards 对已投递任务每个 tick 都会再跑，重复回写会刷新
+  // updatedAt，让 state.json 每 2 秒重写一遍。
+  if (!task.topicTicketSettled) {
+    const ticket = ticketOfMessage.call(bridge, task.message);
+    if (ticket) {
+      updateTopicTicket.call(bridge, ticket.ticketId, {
+        status: task.stopRequested ? 'waiting' : 'done',
+        ...(task.result ? { summary: task.result } : {}),
+      });
+    }
+    task.topicTicketSettled = true;
+    bridge.save();
+  }
+  // 只有回复才贴 DONE：帖子级的任务结束不改变帖子的表情。
+  if (!topic.replyId || task.topicDoneEmoji || !bridge.options.transport.postEmoji) return;
+  task.topicDoneEmoji = true;
+  bridge.save();
+  try {
+    await bridge.options.transport.postEmoji(topic, WECOM_TOPIC_EMOJI_DONE, 1);
+  } catch { /* 表情失败不影响已完成的投递 */ }
+}
+
 export async function auxiliaryCards(this: WecomBridge, task: Task): Promise<void> {
+  await markTopicDone(this, task);
   if (this.halted
     || task.revoked
     || task.stopRequested

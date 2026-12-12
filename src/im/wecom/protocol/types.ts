@@ -1,15 +1,33 @@
 /** Enterprise WeChat identifiers remain native, separate from callback reply tokens. */
 export interface WecomAttachment { type: 'image' | 'file'; url: string; aesKey?: string }
+/** Where a reply must go: the callback token of a group/DM message, or the
+ *  channel (topic) coordinates of a post/reply event. */
+export interface WecomReplyContext {
+  /** Callback token of a group/DM message. Empty for channel events, which
+   *  have no per-message reply token. */
+  requestId: string;
+  /** Present for channel (`aibot_topic_event_callback`) messages: the post a
+   *  reply belongs to. Sending goes through `aibot/topic/send_reply`. */
+  topic?: { topicId: string; postId: string; replyId?: string };
+}
 export interface WecomInboundMessage {
   messageId: string;
   userId: string;
   conversationId: string;
-  chatType: 'single' | 'group';
+  chatType: 'single' | 'group' | 'topic';
   text: string;
-  replyContext: { requestId: string };
+  replyContext: WecomReplyContext;
   attachments: WecomAttachment[];
   /** The quoted message: its text, and (in a group, the one way a user can hand the bot an image there) its images and files. */
   quote?: { type: string; text: string; attachments?: WecomAttachment[] };
+  /** Channel post the message came from (`chatType === 'topic'`). */
+  topicPostId?: string;
+  /** Channel reply the message came from, when it is a reply rather than the post itself. */
+  topicReplyId?: string;
+  /** True when the event was `topic_at_bot` (the post/reply @-mentioned this bot). */
+  topicMentioned?: boolean;
+  /** 正文外层包了 `<forwarded_chat_record>`：频道帖子里带合并转发的聊天记录。 */
+  forwardedChatRecord?: boolean;
 }
 export type WecomMessage = WecomInboundMessage;
 

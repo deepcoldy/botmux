@@ -22,6 +22,7 @@ import {
 } from '../../../core/native-gateway-contract.js';
 import { createWecomCoreProfileSync, WECOM_CORE_PROFILE_PUSH_TIMEOUT_MS } from './core-profile-sync.js';
 import { WecomTransport, wecomRequestRefusal, type WecomTransportOptions } from '../protocol/transport.js';
+import { handleWecomTopicEvent } from './topic.js';
 import type { WecomTerminalReason } from '../protocol/transport.js';
 
 import { defaultWecomConfigFile, registerWecomConfig, wecomConfigId } from '../config/discovery.js';
@@ -306,6 +307,14 @@ export async function runWecomCommand(args: string[], deps: WecomCommandDeps = {
         secret,
         ...(deps.socketFactory ? { socketFactory: deps.socketFactory } : {}),
         onCardEvent: event => bridge.receiveCardEvent(event),
+        // 频道事件：帖/回复只给 ID，正文由 topic.ts 拉取后再交给 bridge。
+        onTopicEvent: eventBody => handleWecomTopicEvent(eventBody, {
+          botId: config.botId,
+          request: (path, requestBody) => transport.topicRequest(path, requestBody),
+          receive: message => bridge.receive(message),
+          postEmoji: (context, emojiType, action) => transport.postEmoji(context, emojiType, action),
+          log: line => console.log(line),
+        }),
         // A poisoned bridge retries nothing; its one line was logged when the state write failed.
         // A platform refusal keeps its code, so a rejected card or frame can be told from a dropped connection.
         onError: error => {
@@ -401,6 +410,7 @@ export async function runWecomCommand(args: string[], deps: WecomCommandDeps = {
             commandTriggers: latest.commandTriggers,
             sessionMode: latest.sessionMode,
             sessionModeEpoch: latest.sessionModeEpoch,
+            topicAgent: latest.topicAgent,
             model: core?.model,
             cli: core?.cli,
             allowedUsers: latest.allowedUsers,

@@ -739,8 +739,10 @@ function gate() {
 }
 
 describe('a hand-over when the peer, the trust or the conversation changes under it', () => {
-  // Mutation: dropping the per-route task check in admitTask turns this red (two tasks on one route).
-  it('refuses a person\'s message as busy when a peer\'s hand-over became the conversation\'s task while it waited', async () => {
+  // A busy conversation queues the next message instead of refusing it. What
+  // must still hold is one session per route: dropping joinRouteSession (tick.ts)
+  // turns this red — the person's message would open a second session.
+  it('queues a person\'s message behind a peer\'s hand-over that became the conversation\'s task while it waited, in the same session', async () => {
     const n = network();
     await n.greet(1);
     n.core(0).answer('@target bot 请看');
@@ -764,9 +766,12 @@ describe('a hand-over when the peer, the trust or the conversation changes under
     lookup.open();
     await own;
     const open = n.tasks(1).filter(t => !t.delivered);
-    expect(open).toHaveLength(1);
-    expect(open[0].relay).toMatchObject({ sourceName: 'source bot' });
-    expect(n.tasks(1).some(t => t.message.messageId === 'h1')).toBe(false);
+    expect(open.map(t => t.message.messageId === 'h1' ? 'h1' : t.relay?.sourceName)).toEqual(['source bot', 'h1']);
+    await n.bot(1).tick();
+    await n.bot(1).tick();
+    const [handOver, person] = n.tasks(1);
+    expect(handOver.sessionId).toBeDefined();
+    expect(person.request.target.sessionId).toBe(handOver.sessionId);
   });
 
   // K3 高危回归绊线：选仓等待期间真人 /stop 必须取消尚在 lane 外受理的转交，

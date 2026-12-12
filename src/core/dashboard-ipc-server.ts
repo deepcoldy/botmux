@@ -442,7 +442,7 @@ import {
 import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, clearPromptInjectionResumeForExternalSuspend, killWorker, requestSessionRestart, isSessionRestartInFlight, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, refreshStreamingCardUsage, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, hasUnacceptedCliInput, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession } from './worker-pool.js';
 import { dismissSessionGroup, type DismissResult } from './dismiss-command.js';
 import { cleanupDismissWorktrees } from './worktree-cleanup-run.js';
-import { sameMergedTurnGroup } from './turn-absorption-state.js';
+import { absorbedHostForTurn, sameMergedTurnGroup } from './turn-absorption-state.js';
 import {
   awaitReadonlyTaskContinuationUser,
   cancelReadonlyTaskContinuationExplicit,
@@ -9787,7 +9787,7 @@ async function buildAsyncTriggerLookupResponseWithRecovery(
   const needsRecovery = candidate?.ownerLarkAppId === cachedLarkAppId
     && (asyncTriggerStore.canRecoverCompletion(candidate.result)
       || (candidate.result.status === 'pending' && !!candidate.result.steerParkedBy));
-  if (!needsRecovery) return buildAsyncTriggerLookupResponse(sessionId, triggerId, opts);
+  if (!needsRecovery) return withAbsorption(sessionId, triggerId, buildAsyncTriggerLookupResponse(sessionId, triggerId, opts));
 
   const ds = findActiveBySessionId(sessionId);
   const stored = ds?.session ?? sessionStore.getSession(sessionId);
@@ -9797,9 +9797,33 @@ async function buildAsyncTriggerLookupResponseWithRecovery(
   } catch (err) {
     logger.warn(`[dashboard-ipc] async result repair deferred for session=${sessionId}: ${ipcErrorText(err)}`);
   }
-  return buildAsyncTriggerLookupResponse(sessionId, triggerId, {
+  return withAbsorption(sessionId, triggerId, buildAsyncTriggerLookupResponse(sessionId, triggerId, {
     ...opts, recoverySession: recoverySession ?? null,
-  });
+  }));
+}
+
+/**
+ * 把「这一轮被折进了哪一轮」补进结果（见 TriggerResponse.absorbedIntoTurnId）。
+ *
+ * Feishu 靠 transcript 观察到 `attachment(queued_command)` 才抑制被吸收轮的
+ * 回复卡（`shouldFoldAbsorbedTurnReplyCard`）；核心之外只有那些自带 transcript
+ * 观察者的网关能做到这件事。原生网关（企微 / 钉钉 / riff）拿不到 transcript，
+ * 所以由核心把这个事实随结果一并给出，由网关决定不重复投递。
+ *
+ * 只在 LIVE 会话上查：吸收关系是内存态，进程重启后事实消失，此时按「没被吸收」
+ * 处理更安全 —— 宁可多投一次，也不能吞掉一条真实答复。
+ */
+function withAbsorption(
+  sessionId: string,
+  triggerId: string | undefined,
+  response: TriggerResponse,
+): TriggerResponse {
+  if (!triggerId || response.absorbedIntoTurnId) return response;
+  const ds = findActiveBySessionId(sessionId);
+  if (!ds) return response;
+  const host = absorbedHostForTurn(ds, triggerId);
+  if (!host || host.hostTurnId === triggerId) return response;
+  return { ...response, absorbedIntoTurnId: host.hostTurnId };
 }
 
 const workflowRecoveryInFlight = new Map<string, Promise<void>>();
@@ -10682,11 +10706,18 @@ ipcRoute('POST', NATIVE_GATEWAY_CLI_SEND_PATTERN, async (req, res, params) => {
     return jsonRes(res, 409, { ok: false, error: 'turn_not_live' });
   }
   const kind = body.responseKind ?? 'progress';
-  if (kind !== 'progress' && kind !== 'final' && kind !== 'auxiliary') {
+  if (kind !== 'progress' && kind !== 'final' && kind !== 'auxiliary' && kind !== 'topic_post') {
     return jsonRes(res, 400, { ok: false, error: 'invalid_response_kind' });
   }
   if (typeof body.text !== 'string') return jsonRes(res, 400, { ok: false, error: 'invalid_text' });
-  const queued = enqueueNativeGatewaySend({ sessionId: params.sessionId, turnId, kind: kind as NativeGatewaySendKind, text: body.text });
+  const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim() : undefined;
+  const queued = enqueueNativeGatewaySend({
+    sessionId: params.sessionId,
+    turnId,
+    kind: kind as NativeGatewaySendKind,
+    text: body.text,
+    ...(kind === 'topic_post' && title ? { title } : {}),
+  });
   if (!queued.ok) return jsonRes(res, 409, { ok: false, error: queued.error });
   const outcome = await awaitNativeGatewaySend(params.sessionId, turnId, queued.id, NATIVE_GATEWAY_SEND_WAIT_MS);
   const response: NativeGatewayCliSendResponse = { ok: true, id: queued.id, outcome };

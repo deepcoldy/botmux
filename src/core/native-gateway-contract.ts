@@ -306,13 +306,20 @@ export interface NativeGatewaySourceIdentity {
  * intermediate reports, `final` for the turn's answer (once), `auxiliary` for
  * an addition after it.
  */
-export type NativeGatewaySendKind = 'progress' | 'final' | 'auxiliary';
+/**
+ * Kinds of a model send. `topic_post` is a WeCom channel post (a new task
+ * container), not a message in the current chat: the gateway answers with the
+ * new post's id instead of a delivery.
+ */
+export type NativeGatewaySendKind = 'progress' | 'final' | 'auxiliary' | 'topic_post';
 
 /** One message the model of a live turn sent, as the gateway is to deliver it. */
 export interface NativeGatewaySendSnapshot {
   id: string;
   kind: NativeGatewaySendKind;
   text: string;
+  /** `topic_post` only: the post's title line. */
+  title?: string;
 }
 
 /** GET sends: 200 body. Empty when the turn is not the session's live execution. */
@@ -329,7 +336,9 @@ export interface NativeGatewaySendsResponse {
  */
 export type NativeGatewaySendOutcome =
   | { status: 'delivered'; via: 'card' | 'message' }
-  | { status: 'rejected'; reason: 'rate_limited' | 'send_failed' | 'not_allowed' }
+  /** `topic_post` 已发出：`postId` 是新帖子的会话键。 */
+  | { status: 'delivered'; via: 'topic_post'; postId: string }
+  | { status: 'rejected'; reason: 'rate_limited' | 'send_failed' | 'not_allowed' | 'topic_unavailable' }
   | { status: 'uncertain' };
 
 /** POST sends: one settlement, for a message of the live turn `triggerId`. */
@@ -362,4 +371,6 @@ export interface NativeGatewayCliSendResponse {
   ok: true;
   id: string;
   outcome: NativeGatewaySendOutcome | { status: 'timeout' };
+  /** `topic_post` 成功时新帖子的 ID（渠道帖子的会话键）。 */
+  postId?: string;
 }

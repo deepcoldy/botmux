@@ -169,7 +169,8 @@ export function peerBody(
     sourceBotId: this.options.botId,
     sourceUser: message.userId,
     sourceChat: message.conversationId,
-    chatType: message.chatType,
+    // 频道对端按群语义处理（多人可见、非私聊）。
+    chatType: message.chatType === 'single' ? 'single' : 'group',
     requestId,
     trace: [selfId(this), peerId],
   };

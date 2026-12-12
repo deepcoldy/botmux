@@ -22,6 +22,9 @@ export const WECOM_SILENT_TURN_CLOSE = '已处理，无需回复。';
 /** Closes a stream card of a turn whose model sent its messages itself and ended without more to say. */
 export const WECOM_MODEL_SENT_CLOSE = '已处理。';
 
+/** Closes a stream card of a turn the CLI folded into another one: that turn answers both. */
+export const WECOM_ABSORBED_TURN_CLOSE = '已与上一条一起处理。';
+
 /**
  * What is in front of the requester that the end of a turn without an answer
  * must close — decided from what the platform acknowledged, never from the
@@ -89,13 +92,23 @@ async function closeRelayAck(bridge: WecomBridge, task: Task): Promise<void> {
     record: () => {
       task.relayCloseSent = true;
     },
-    send: () => bridge.options.transport.send(bridge.recipient(task), WECOM_SILENT_TURN_CLOSE),
+    send: () => bridge.sendToTask(task, WECOM_SILENT_TURN_CLOSE),
     onFailure: 'ignore',
   });
 }
 
 /** Deliver a settled task's answer (or close its silent turn), then its auxiliary cards. */
 export async function deliverAnswer(bridge: WecomBridge, task: Task): Promise<Exclude<TaskStep, 'proceed'>> {
+  if (task.absorbedIntoTurnId) {
+    // Folded into another turn (tick.ts followTurn): that turn posts the one
+    // answer. Only what admission put in front of this requester is closed.
+    await closeOpenStreamCard(bridge, task, WECOM_ABSORBED_TURN_CLOSE);
+    await closeRelayAck(bridge, task);
+    task.delivered = true;
+    bridge.save();
+    await bridge.auxiliaryCards(task);
+    return 'nextTask';
+  }
   const policy = bridge.policy();
   rememberSummary(bridge, task, policy);
   const modelSends = task.modelSends;
@@ -215,7 +228,7 @@ async function sendProactiveParts(bridge: WecomBridge, task: Task, result: strin
       bridge.save();
       break;
     }
-    await bridge.options.transport.send(bridge.recipient(task), parts[index]);
+    await bridge.sendToTask(task, parts[index]);
     task.nextPart = index + 1;
     bridge.save();
   }

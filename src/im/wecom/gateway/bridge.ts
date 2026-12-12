@@ -310,6 +310,10 @@ export class WecomBridge {
     return addressing.recipient.call(this, task);
   }
 
+  sendToTask(task: Task, text: string): Promise<void> {
+    return addressing.sendToTask.call(this, task, text);
+  }
+
   replyTask(task: Task, text: string, options?: { streamId?: string; finish?: boolean }): Promise<void> {
     return addressing.replyTask.call(this, task, text, options);
   }

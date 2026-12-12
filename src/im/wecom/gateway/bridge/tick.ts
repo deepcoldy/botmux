@@ -55,14 +55,24 @@ function attachmentsGone(task: Task): boolean {
  * The stale route is dropped, and the frozen request becomes the one admission
  * builds for a new session (turn-request.ts) — the user's text kept, the quota
  * it took at admission kept, the same task key now as the new session's
- * idempotency key — and is saved before it is sent. A new-session request has
- * no sessionId, so a task moves at most once. False when the task ended
- * instead: the route's repository selection no longer holds.
+ * idempotency key — and is saved before it is sent. When another task of the
+ * route already moved it to a new session, the task joins that session
+ * instead. Each move drops the route's stale session, so a task moves at most
+ * once per session the route has had. False when the task ended instead: the
+ * route's repository selection no longer holds.
  */
 async function renewSession(bridge: WecomBridge, task: Task): Promise<boolean> {
   const policy = bridge.policy();
   if (bridge.state.routes[task.route] === task.request.target.sessionId) {
     delete bridge.state.routes[task.route];
+  }
+  // Another task of this route already moved it to a new session (a busy
+  // conversation queues several tasks): join that one instead of opening
+  // a second session beside it.
+  const live = bridge.state.routes[task.route];
+  if (live) {
+    retargetTo(bridge, task, live);
+    return true;
   }
   if (attachmentsGone(task)) {
     task.result = ATTACHMENTS_EXPIRED;
@@ -88,6 +98,7 @@ async function renewSession(bridge: WecomBridge, task: Task): Promise<boolean> {
     selected: repository.selected,
     ...(task.relay ? { relay: { sourceName: task.relay.sourceName, kind: task.relay.kind, noReturn: task.relay.noReturn } } : {}),
     attachments: task.attachments,
+    ...(task.topicContext ? { topicContext: task.topicContext } : {}),
   });
   task.request = turn.request;
   task.workingDirectory = turn.workingDirectory;
@@ -265,9 +276,76 @@ async function sendRelayAck(bridge: WecomBridge, task: Task): Promise<void> {
     record: () => {
       task.relayAckSent = true;
     },
-    send: () => bridge.options.transport.send(bridge.recipient(task), wecomMentionAck(task.relay!.sourceName, task.relay!.kind)),
+    send: () => bridge.sendToTask(task, wecomMentionAck(task.relay!.sourceName, task.relay!.kind)),
     onFailure: 'ignore',
   });
+}
+
+/**
+ * 同一 route 上的后续消息派发前，先加入这条 route 的会话。
+ *
+ * 忙碌时后续消息照常受理（inbound.ts），所以同一 route 上可能同时有几条还没
+ * 派发的任务。受理时冻结的请求只认当时的会话：一个刚开的帖子 / 私聊里快速
+ * 连发两条，两条受理时都还没有会话，各自派发就会建出两个 CLI 会话，后一个
+ * 覆盖 `routes`，前一个成了没人管的孤儿。
+ *
+ * - 前面还有同 route 的任务没拿到会话（还没派发、或派发失败等重放）：本条
+ *   先不派发（`wait`），等它拿到或结束。
+ * - 这条 route 已有会话，而本条冻结的目标不是它：把请求重建成续在那个会话
+ *   上（与 renewSession 同一个构造），存盘后再发。
+ *
+ * 只动从未尝试派发过的任务：已经尝试过的，按原请求同一幂等键重放，不改目标。
+ * 交给别的机器人的任务（`peer`）不在此列。
+ */
+function joinRouteSession(bridge: WecomBridge, task: Task): 'ready' | 'wait' {
+  if (task.peer || task.dispatchAttempted) {
+    return 'ready';
+  }
+  for (const other of Object.values(bridge.state.tasks)) {
+    if (other === task) {
+      break;
+    }
+    if (other.route === task.route && !other.delivered && !other.peer && !other.sessionId) {
+      return 'wait';
+    }
+  }
+  const sessionId = bridge.state.routes[task.route];
+  if (!sessionId || sessionId === task.request.target.sessionId) {
+    return 'ready';
+  }
+  if (bridge.state.sessionLocks?.[sessionId]) {
+    task.result = '会话已暂停或管理操作尚未确认，请先在Dashboard恢复或检查会话。';
+    bridge.save();
+    return 'wait';
+  }
+  retargetTo(bridge, task, sessionId);
+  return 'ready';
+}
+
+/**
+ * Rebuild a not-yet-sent task's request to continue in `sessionId` (the same
+ * construction admission uses for a known session), saved before it is sent.
+ * The working directory follows the session: it is the one the task holding
+ * that session ran in, so `/summary` memory lands in the right repository.
+ */
+function retargetTo(bridge: WecomBridge, task: Task, sessionId: string): void {
+  const turn = wecomTurnRequest.call(bridge, {
+    message: task.message,
+    key: task.streamId,
+    envelope: task.request.envelope,
+    policy: bridge.policy(),
+    sessionId,
+    ...(task.relay ? { relay: { sourceName: task.relay.sourceName, kind: task.relay.kind, noReturn: task.relay.noReturn } } : {}),
+    attachments: task.attachments,
+    ...(task.topicContext ? { topicContext: task.topicContext } : {}),
+  });
+  task.request = turn.request;
+  const holder = Object.values(bridge.state.tasks)
+    .find(other => other !== task && other.sessionId === sessionId && other.workingDirectory);
+  if (holder) {
+    task.workingDirectory = holder.workingDirectory;
+  }
+  bridge.save();
 }
 
 /**
@@ -279,6 +357,12 @@ async function dispatchTask(bridge: WecomBridge, task: Task): Promise<Exclude<Ta
   if (attachmentsGone(task)) {
     task.result = ATTACHMENTS_EXPIRED;
     bridge.save();
+    return 'nextTask';
+  }
+  // Synchronous from the caller's `task.result` check to `dispatchAttempted`:
+  // an off-lane /stop (stopBesideTheLane) that lands in between would settle a
+  // task as stopped that is then sent anyway, its turn never interrupted.
+  if (joinRouteSession(bridge, task) === 'wait' || task.result !== undefined) {
     return 'nextTask';
   }
   task.dispatchAttempted = true;
@@ -316,7 +400,10 @@ async function dispatchTask(bridge: WecomBridge, task: Task): Promise<Exclude<Ta
  * send is not ignored: it ends this task's tick.
  */
 async function sendRunningCard(bridge: WecomBridge, task: Task): Promise<void> {
-  const card = buildWecomTaskCard({ taskId: `${task.streamId}-run`, running: true, policy: bridge.policy() });
+  // Template cards are a conversation message; a channel takes only replies.
+  const card = task.message.replyContext.topic
+    ? undefined
+    : buildWecomTaskCard({ taskId: `${task.streamId}-run`, running: true, policy: bridge.policy() });
   if (card) {
     await recordThenSend(bridge, {
       record: () => {
@@ -356,6 +443,19 @@ async function followTurn(bridge: WecomBridge, task: Task, asks: AskDispatches):
   if (response.state === 'running') {
     await whileRunning(bridge, task, asks);
     return 'nextTask';
+  }
+  // 这一轮被 CLI 折进了另一轮（Claude type-ahead / codex turn/steer）并且已经
+  // 完成：它的输出与宿主轮是同一份，宿主会自己投递。照飞书
+  // `shouldFoldAbsorbedTurnReplyCard` 的做法不重复发答复；结果与吸收标记一次
+  // 落盘，收尾（关掉受理时打开的流式卡片、贴 DONE）交给 deliverAnswer。
+  // 没有完成（被停止、失败）的不折叠：发这条消息的人要看到它的终态，哪怕
+  // 宿主轮是别人发起的。
+  if (response.state === 'completed' && response.absorbedIntoTurnId
+    && response.absorbedIntoTurnId !== task.triggerId) {
+    task.absorbedIntoTurnId = response.absorbedIntoTurnId;
+    task.result = '';
+    bridge.save();
+    return 'proceed';
   }
   recordSettled(bridge, task, response);
   return 'proceed';

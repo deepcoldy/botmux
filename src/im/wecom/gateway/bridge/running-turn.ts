@@ -274,7 +274,9 @@ async function emitProgressFrame(
   opts: { suppressCardFrame: boolean },
 ): Promise<void> {
   const cardClosed = task.modelSends?.finalInCard === true || task.modelSends?.cardClosed === true;
-  if (!wecomProgressEnabled(policy) || cardClosed) {
+  // A channel has no stream to update in place: each progress frame would be a
+  // reply of its own under the post. Progress stays off for channel tasks.
+  if (!wecomProgressEnabled(policy) || cardClosed || task.message.replyContext.topic) {
     return;
   }
   // A proactive task (a same-host peer's hand-over, or one whose card was
@@ -299,7 +301,7 @@ async function emitProgressFrame(
       if (task.revoked || !bridge.taskAllowed(task)) {
         break;
       }
-      await bridge.options.transport.send(bridge.recipient(task), bridge.sanitize(part));
+      await bridge.sendToTask(task, bridge.sanitize(part));
     }
     return;
   }
@@ -341,7 +343,7 @@ function sendNoProgressNotice(bridge: WecomBridge, task: Task): Promise<void> {
       task.noProgressNotified = true;
     },
     stillWanted: () => bridge.allowed(task.message.userId) && !task.revoked,
-    send: () => bridge.options.transport.send(bridge.recipient(task), '任务仍在运行，暂未观察到新进展；可使用 /status 查看或 /stop 停止。'),
+    send: () => bridge.sendToTask(task, '任务仍在运行，暂未观察到新进展；可使用 /status 查看或 /stop 停止。'),
     failed: retryAt => {
       task.noProgressNotified = false;
       task.noProgressRetryAt = retryAt;

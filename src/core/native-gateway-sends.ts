@@ -74,6 +74,8 @@ export function enqueueNativeGatewaySend(input: {
   turnId: string;
   kind: NativeGatewaySendKind;
   text: string;
+  /** `topic_post` only. */
+  title?: string;
   now?: number;
 }): { ok: true; id: string } | { ok: false; error: NativeGatewaySendRefusal } {
   const now = input.now ?? Date.now();
@@ -86,6 +88,18 @@ export function enqueueNativeGatewaySend(input: {
     return { ok: false, error: 'too_long' };
   }
   const queue = touch(input.sessionId, input.turnId, now);
+  // 发新帖不是「本轮消息」：既不占用 final，也不受 final 之后的进度限制。
+  if (input.kind === 'topic_post') {
+    const id = `send_${randomUUID()}`;
+    queue.entries.push({
+      id,
+      kind: 'topic_post',
+      text,
+      ...(input.title ? { title: input.title } : {}),
+      waiters: [],
+    });
+    return { ok: true, id };
+  }
   if (input.kind === 'final' && finalHeld(queue)) {
     return { ok: false, error: 'final_already_sent' };
   }
@@ -106,7 +120,7 @@ export function pendingNativeGatewaySends(sessionId: string, turnId: string, now
   queue.touchedAt = now;
   return queue.entries
     .filter(entry => !entry.outcome)
-    .map(({ id, kind, text }) => ({ id, kind, text }));
+    .map(({ id, kind, text, title }) => ({ id, kind, text, ...(title ? { title } : {}) }));
 }
 
 /**

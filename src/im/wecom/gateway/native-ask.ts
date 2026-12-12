@@ -239,7 +239,7 @@ export async function dispatchWecomAsks(ctx: {
         conversationId: ctx.message.conversationId,
         recipient: ctx.message.conversationId,
         requester: ctx.message.userId,
-        chatType: ctx.message.chatType,
+        chatType: ctx.message.chatType === 'single' ? 'single' : 'group',
         status: 'sending',
         eventIds: {},
       };
