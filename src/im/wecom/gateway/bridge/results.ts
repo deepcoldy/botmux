@@ -72,11 +72,17 @@ async function markTopicDone(bridge: WecomBridge, task: Task): Promise<void> {
         // 中的插入顺序（同毫秒、无 seq 的本地终态也能确定性地让后受理者胜出）。
         const orderIndex = new Map<Task, number>();
         Object.values(bridge.state.tasks).forEach((t, i) => orderIndex.set(t, i));
-        const rankTerminal = (a: Task, b: Task): number =>
-          (b.terminalSeq ?? 0) - (a.terminalSeq ?? 0)
-          || (b.completedAt ?? 0) - (a.completedAt ?? 0)
-          || (b.createdAt ?? 0) - (a.createdAt ?? 0)
-          || (orderIndex.get(b) ?? 0) - (orderIndex.get(a) ?? 0);
+        const rankTerminal = (a: Task, b: Task): number => {
+          // 两端都有单调序号时它是权威终态次序；只有一端有（升级前旧任务或漏盖
+          // 章的本地出口）时不能让序号绝对优先，回退到时间/受理次序，避免旧成功
+          // 凭序号压过更晚的本地失败。
+          if (a.terminalSeq != null && b.terminalSeq != null) {
+            return b.terminalSeq - a.terminalSeq;
+          }
+          return (b.completedAt ?? 0) - (a.completedAt ?? 0)
+            || (b.createdAt ?? 0) - (a.createdAt ?? 0)
+            || (orderIndex.get(b) ?? 0) - (orderIndex.get(a) ?? 0);
+        };
         const latestTerminal = [...siblings].sort(rankTerminal)[0] ?? task;
         // summary 取最近一条非空结果，决胜规则与终态一致（含 terminalSeq），
         // 否则同毫秒时旧失败文案会因稳定排序覆盖较新成功正文。

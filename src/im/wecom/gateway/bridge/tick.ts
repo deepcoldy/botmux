@@ -79,6 +79,7 @@ async function renewSession(bridge: WecomBridge, task: Task): Promise<boolean> {
     task.result = ATTACHMENTS_EXPIRED;
     task.turnTerminalState = 'failed';
     task.completedAt = Date.now();
+    bridge.stampTerminalSeq(task);
     bridge.save();
     return false;
   }
@@ -92,6 +93,7 @@ async function renewSession(bridge: WecomBridge, task: Task): Promise<boolean> {
     task.result = repository.refusal;
     task.turnTerminalState = 'failed';
     task.completedAt = Date.now();
+    bridge.stampTerminalSeq(task);
     bridge.save();
     return false;
   }
@@ -140,6 +142,7 @@ async function dispatchTurn(bridge: WecomBridge, task: Task): Promise<TriggerRes
       task.result = TURN_REJECTED;
       task.turnTerminalState = 'failed';
       task.completedAt = Date.now();
+      bridge.stampTerminalSeq(task);
       bridge.save();
       return undefined;
     }
@@ -338,6 +341,7 @@ function joinRouteSession(bridge: WecomBridge, task: Task): 'ready' | 'wait' {
     task.result = '会话已暂停或管理操作尚未确认，请先在Dashboard恢复或检查会话。';
     task.turnTerminalState = 'failed';
     task.completedAt = Date.now();
+    bridge.stampTerminalSeq(task);
     bridge.save();
     return 'wait';
   }
@@ -384,6 +388,7 @@ async function dispatchTask(bridge: WecomBridge, task: Task): Promise<Exclude<Ta
     task.result = ATTACHMENTS_EXPIRED;
     task.turnTerminalState = 'failed';
     task.completedAt = Date.now();
+    bridge.stampTerminalSeq(task);
     bridge.save();
     return 'nextTask';
   }
@@ -400,6 +405,7 @@ async function dispatchTask(bridge: WecomBridge, task: Task): Promise<Exclude<Ta
     task.result = '任务已停止。';
     task.turnTerminalState = 'interrupted';
     task.completedAt = Date.now();
+    bridge.stampTerminalSeq(task);
     bridge.save();
     return 'nextTask';
   }
@@ -420,6 +426,7 @@ async function dispatchTask(bridge: WecomBridge, task: Task): Promise<Exclude<Ta
       task.result = TURN_REJECTED;
       task.turnTerminalState = 'failed';
       task.completedAt = Date.now();
+      bridge.stampTerminalSeq(task);
       bridge.save();
       return 'nextTask';
     }

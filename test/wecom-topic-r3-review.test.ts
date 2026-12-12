@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WecomBridge } from '../src/im/wecom/gateway/bridge.js';
 import { normalizeWecomTopicAgentConfig } from '../src/im/wecom/config/topic-agent-config.js';
-import { renderWecomAskText, renderWecomAskChunks, parseConstrainedTextAnswer } from '../src/im/wecom/gateway/native-ask.js';
+import { renderWecomAskText, renderWecomAskChunks, parseConstrainedTextAnswer, resolveAskFormAliases } from '../src/im/wecom/gateway/native-ask.js';
 import { routeTopicInbound, retryPendingTopicWorkers, admitCreatedTopicWorker } from '../src/im/wecom/gateway/bridge/topic-agent.js';
 import {
   __resetNativeGatewaySendsForTest,
@@ -911,9 +911,23 @@ describe('R11 P2-7/P3-8 ask UTF-8 字节分片与 >26 选项', () => {
     expect(all).not.toContain(longKey);
     expect(all).toContain('#27');
     expect(chunks[chunks.length - 1]).toContain('/ask LONGKEY');
-    // 别名与裸序号都能解析回真实长 key。
+    // 别名与裸序号解析：只有显式 #27 映射回真实长 key；裸 27 保留为自由文本。
     expect(parseConstrainedTextAnswer(snap, '#27')).toEqual([[longKey]]);
-    expect(parseConstrainedTextAnswer(snap, '27')).toEqual([[longKey]]);
+    expect(parseConstrainedTextAnswer(snap, '27')).toBeNull();
+  });
+
+  it('allowCustom 题的裸数字答案不被位置/序号别名吞成选项', () => {
+    const snap = {
+      ask: { askId: 'NUM', nonce: 'n', questions: [{
+        prompt: '数量？', allowCustom: true, multiSelect: false,
+        options: [{ key: 'yes', label: '是' }, { key: 'no', label: '否' }],
+      }] },
+      origin: { sessionId: 's', turnId: 't' },
+    } as unknown as NativeGatewayAskSnapshot;
+    // 裸 1 不是 A-Z、也不是 #N，无法映射成 choose → 交回 text（数字自由答案）。
+    expect(parseConstrainedTextAnswer(snap, '1')).toBeNull();
+    // 显式 #1 仍可选第一项。
+    expect(parseConstrainedTextAnswer(snap, '#1')).toEqual([['yes']]);
   });
 });
 
@@ -1161,5 +1175,104 @@ describe('R12 P2 准入拒绝回滚幽灵工单 / 派发前锁终态', () => {
       expect(ticket.status).toBe('closed');
       expect(postEmoji.mock.calls.some((c: any) => c[1] === 3)).toBe(false);
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe('R13 P2-1 终态序号全覆盖与混合排序', () => {
+  function aggBridge(postEmoji: any) {
+    const dir = makeDir();
+    const b = new WecomBridge({
+      botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice'],
+      transport: { reply: vi.fn(async () => {}), send: vi.fn(async () => {}), sendCard: vi.fn(async () => {}), postEmoji },
+      core: { trigger: vi.fn(), result: vi.fn(), interrupt: vi.fn(async () => {}) },
+      policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true, topicAgent: agentConfig }),
+    } as any);
+    b.state.topicTickets = { 'topic-1': [{
+      ticketId: 'T-1', topicId: 'topic-1', postId: 'p1', title: 't', status: 'open',
+      createdAt: 1, updatedAt: 1, lastRoutedAt: 1,
+    }] };
+    return { b, dir };
+  }
+  function sibling(b: any, id: string, patch: Record<string, unknown>) {
+    b.state.tasks[id] = {
+      message: topicMsg('p1', `m-${id}`, id, 'alice', `r-${id}`),
+      route: 'R', streamId: id, createdAt: 1000,
+      request: { target: { sessionId: 's' } }, sessionId: 's', triggerId: id,
+      delivered: true, ...patch,
+    } as any;
+  }
+
+  it('旧 Core 成功有序号、更晚本地失败无序号：时间决胜取失败 → closed', async () => {
+    const postEmoji = vi.fn(async () => {});
+    const { b, dir } = aggBridge(postEmoji);
+    try {
+      sibling(b, 't1', { result: 'old success', turnTerminalState: 'completed', completedAt: 100, terminalSeq: 1 });
+      sibling(b, 't2', { result: '会话已暂停', turnTerminalState: 'failed', completedAt: 200 }); // 无 seq（升级前/漏盖）
+      await b.auxiliaryCards(b.state.tasks.t2);
+      const t = b.state.topicTickets!['topic-1'][0]!;
+      expect(t.status).toBe('closed');
+      expect(t.summary).toContain('会话已暂停');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('两端都有序号时按 seq 决胜（晚盖章的本地失败胜出）', async () => {
+    const postEmoji = vi.fn(async () => {});
+    const { b, dir } = aggBridge(postEmoji);
+    try {
+      sibling(b, 't1', { result: 'old success', turnTerminalState: 'completed', completedAt: 100, terminalSeq: 1 });
+      sibling(b, 't2', { result: '本地失败', turnTerminalState: 'failed', completedAt: 100, terminalSeq: 2 });
+      await b.auxiliaryCards(b.state.tasks.t2);
+      expect(b.state.topicTickets!['topic-1'][0]!.status).toBe('closed');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('派发前锁失败路径盖上 terminalSeq', async () => {
+    const dir = makeDir();
+    const b = new WecomBridge({
+      botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice'],
+      transport: { reply: vi.fn(async () => {}), send: vi.fn(async () => {}), sendCard: vi.fn(async () => {}), postEmoji: vi.fn(async () => {}) },
+      core: { trigger: vi.fn(), result: vi.fn(), interrupt: vi.fn(async () => {}) },
+      policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true, topicAgent: agentConfig }),
+    } as any);
+    const msg = topicMsg('p1', 'm1', '任务', 'alice', 'r1');
+    const route = b.routeForMessage(msg);
+    b.state.routes[route] = 's-lock';
+    b.state.sessionLocks = { 's-lock': 'suspended' };
+    b.state.tasks.t1 = { message: msg, route, streamId: 't1', createdAt: 1, request: { target: {} } } as any;
+    b.save();
+    try {
+      await b.tick();
+      expect(b.state.tasks.t1.terminalSeq).toBeGreaterThan(0);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe('R13 P3 长 key 表单可提交表示', () => {
+  it('模板用 #1 别名，网关解析后经 core 表单校验通过', async () => {
+    const { checkAskFormValues } = await import('../src/core/ask-form.js');
+    const longKey = `k${'z'.repeat(3004)}`;
+    const snapshot = {
+      ask: { askId: 'FORM', nonce: 'n', questions: [
+        { prompt: '备注', input: { type: 'text', maxLength: 100 }, options: [] },
+        { prompt: '选择', allowCustom: false, multiSelect: false, options: [{ key: longKey, label: '长项' }] },
+      ] },
+      origin: { sessionId: 's', turnId: 't' },
+    } as unknown as NativeGatewayAskSnapshot;
+    const chunks = renderWecomAskChunks(snapshot);
+    for (const c of chunks) expect(Buffer.byteLength(c, 'utf8')).toBeLessThanOrEqual(2900);
+    const instruction = chunks[chunks.length - 1]!;
+    expect(instruction).toContain('/ask FORM');
+    // 模板里的 q1 示例是可提交的 #1，而不是被截断的假 key。
+    const m = instruction.match(/(\{"q0"[\s\S]*?\})/);
+    expect(m).toBeTruthy();
+    const template = JSON.parse(m![1]!);
+    expect(template.q1).toBe('#1');
+    // 用户原样复制模板提交：网关把 #1 映射回真实长 key。
+    const resolved = resolveAskFormAliases(snapshot, JSON.stringify(template));
+    expect(resolved).toBeTruthy();
+    const checked = checkAskFormValues(snapshot.ask.questions as any, JSON.parse(resolved!));
+    expect(checked.ok).toBe(true);
+    // 裸数字自由文本不被别名改写。
+    expect(resolveAskFormAliases(snapshot, '{"q0":"1"}')).toBeNull();
   });
 });

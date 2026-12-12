@@ -334,17 +334,71 @@ export function renderWecomAskText(snapshot: NativeGatewayAskSnapshot): string {
   return chunks[chunks.length - 1]!;
 }
 
+/** 长 key 超过该字节数时，表单模板改用可逆 #序号 别名（提交时网关映射回真实 key）。 */
+const FORM_KEY_EXAMPLE_MAX_BYTES = 64;
+
 /** 生成表单问题的 q0/q1 JSON 模板，与卡片文案保持同一形状。 */
 function formJsonTemplate(questions: ReadonlyArray<{ input?: { type?: string }; options?: ReadonlyArray<{ key: string }> }>): string {
   const values: Record<string, unknown> = {};
   questions.forEach((q, i) => {
     // broker 表单校验要求值为字符串：数字输入也给字符串 '0'，不能给 JSON number 0。
-    // 选项 key 可能极长（合法但数千字节），模板只是填写示例；按字节截断占位，
-    // 避免把整条 /ask 指令撑过平台 3000 字节上限（真实值由用户按快照填写）。
-    const raw = q.input?.type === 'number' ? '0' : (q.options?.[0]?.key ?? '文字');
-    values[`q${i}`] = truncateAskUtf8(raw, 64);
+    if (q.input?.type === 'number') {
+      values[`q${i}`] = '0';
+      return;
+    }
+    const firstKey = q.options?.[0]?.key;
+    if (!firstKey) {
+      values[`q${i}`] = '文字';
+      return;
+    }
+    // 超长 key 无法在平台字节上限内原样展示/回填：模板给可提交的 #1 紧凑别名，
+    // 网关提交 core 前用 resolveAskFormAliases 映射回真实 key（不截断 key）。
+    values[`q${i}`] = askUtf8Bytes(firstKey) > FORM_KEY_EXAMPLE_MAX_BYTES
+      ? `#1`
+      : truncateAskUtf8(firstKey, FORM_KEY_EXAMPLE_MAX_BYTES);
   });
   return JSON.stringify(values);
+}
+
+/**
+ * 把用户提交的 JSON 表单里的 `#N` 紧凑别名映射回真实 option key。
+ * 仅处理显式 `#数字`（裸数字保留为自由文本，避免吞掉 allowCustom 的数字答案）。
+ * 返回改写后的 JSON 字符串；没有任何别名时返回 null（调用方原样提交）。
+ */
+export function resolveAskFormAliases(snapshot: NativeGatewayAskSnapshot, rawAnswer: string): string | null {
+  let obj: unknown;
+  try {
+    obj = JSON.parse(rawAnswer);
+  } catch {
+    return null;
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const questions = snapshot.ask.questions;
+  let changed = false;
+  const out: Record<string, unknown> = { ...(obj as Record<string, unknown>) };
+  const mapToken = (q: (typeof questions)[number], token: string): string => {
+    const m = /^#(\d{1,3})$/.exec(token);
+    if (!m || !q.options?.length) return token;
+    const opt = q.options[Number(m[1]) - 1];
+    if (opt) {
+      changed = true;
+      return opt.key;
+    }
+    return token;
+  };
+  for (const key of Object.keys(out)) {
+    const m = /^q(\d+)$/.exec(key);
+    if (!m) continue;
+    const q = questions[Number(m[1])];
+    if (!q?.options?.length) continue;
+    const value = out[key];
+    if (typeof value === 'string') {
+      out[key] = mapToken(q, value);
+    } else if (Array.isArray(value)) {
+      out[key] = value.map(item => (typeof item === 'string' ? mapToken(q, item) : item));
+    }
+  }
+  return changed ? JSON.stringify(out) : null;
 }
 
 /**
@@ -375,9 +429,9 @@ export function parseConstrainedTextAnswer(
     if (exactKey) return exactKey.key;
     const exactLabel = q.options.find(o => o.label === token || o.label.trim() === token.trim());
     if (exactLabel) return exactLabel.key;
-    // 第 27 项起的紧凑序号别名 #N（或裸 N），映射回真实 key。放在精确 key/label
-    // 之后：若某选项的 key 本身就是数字串，精确匹配优先。
-    const indexAlias = /^#?(\d{1,3})$/.exec(token);
+    // 第 27 项起的紧凑序号别名必须带 #（#N）。裸数字不做位置别名，避免把
+    // allowCustom 题里用户的数字自由答案（如 1）误当成第一个选项。
+    const indexAlias = /^#(\d{1,3})$/.exec(token);
     if (indexAlias) {
       const byIndex = q.options[Number(indexAlias[1]) - 1];
       if (byIndex) return byIndex.key;
@@ -737,6 +791,10 @@ export async function wecomAskText(ctx: {
   // 固定选项（allowCustom:false）的文本答案（如 A）转成 choose，避免 broker
   // 以 unauthorized 拒绝自由文本；表单/可自定义问题仍走 text（JSON/自由文本）。
   const selections = parseConstrainedTextAnswer(row.snapshot, match[2]!);
+  // JSON 表单里的 #N 紧凑别名在提交 core 前映射回真实长 key（网关→core 无平台
+  // 字节限制）；普通自由文本/JSON 无别名时原样提交。
+  const formAliased = resolveAskFormAliases(row.snapshot, match[2]!);
+  const textPayload = formAliased ?? match[2]!;
   const result = selections
     ? await answerOrStale(ctx.core, row.snapshot.origin.sessionId, {
         origin: row.snapshot.origin,
@@ -752,7 +810,7 @@ export async function wecomAskText(ctx: {
         nonce: row.snapshot.ask.nonce,
         by: ctx.message.userId,
         action: 'text',
-        text: match[2],
+        text: textPayload,
       });
   if (result === 'stale' || result.outcome === 'stale') {
     await ctx.reply(WECOM_ASK_STALE_TEXT);
