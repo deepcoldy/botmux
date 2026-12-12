@@ -1004,6 +1004,11 @@ interface ActiveTurnState {
   onUpdate?: (update: Json) => void;
   onUserInput?: QoderUserInputHandler;
   onInteractionPending?: (waiting: boolean) => void;
+  // Metadata routed to this turn while it was head. Pipelined turns share the
+  // connection-level snapshots, so each result must read its own frozen copy
+  // instead of the mutable global after an await.
+  latestUsage?: QoderAcpUsageUpdate;
+  sessionInfo?: QoderAcpSessionInfo;
 }
 
 interface OpenConnectionOptions {
@@ -1736,16 +1741,16 @@ class QoderAcpConnection {
     this.inFlightTurns.push(state);
 
     const onTurnAbort = () => {
-      if (state.aborted) return;
+      // A late abort delivered after the response boundary must not rewrite an
+      // already settled turn (it can fire reentrantly from a sibling's
+      // onActivated promotion in the same stdout chunk).
+      if (state.aborted || state.closed) return;
       state.aborted = true;
       this.dispatchCancelNotification(state, true);
     };
 
     let keepConnectionHealthy = false;
     try {
-      if (this.inFlightTurns[0] === state) {
-        this.activateTurn(state);
-      }
       if (signal?.aborted) {
         keepConnectionHealthy = true;
         throw new Error('qoder_acp_aborted');
@@ -1764,10 +1769,21 @@ class QoderAcpConnection {
         state.closed = true;
         clearTimeout(state.cancelTimer);
         state.cancelTimer = undefined;
+        // Detach before promotion: removeInFlightTurn() may synchronously run
+        // the next turn's onActivated, which can abort this already-finished
+        // turn's controller.
+        signal?.removeEventListener('abort', onTurnAbort);
         this.removeInFlightTurn(state);
       };
 
-      const result = await this.request('session/prompt', params, false, onSettled, onSettled);
+      // Write the prompt frame first, then activate the head. Firing
+      // onActivated before the write lets a synchronous reentrant runTurn()
+      // overtake this turn on the wire (P2 written before P1).
+      const requestPromise = this.request('session/prompt', params, false, onSettled, onSettled);
+      if (this.inFlightTurns[0] === state) {
+        this.activateTurn(state);
+      }
+      const result = await requestPromise;
       if (this.failure) {
         throw this.failure;
       }
@@ -1780,8 +1796,10 @@ class QoderAcpConnection {
 
       // If caller cancelled via AbortSignal, Qoder may still have settled cleanly with
       // `stopReason: 'cancelled'` inside the grace window — keep the session reusable
-      // while honoring the AbortSignal rejection contract.
-      if (state.aborted || signal?.aborted) {
+      // while honoring the AbortSignal rejection contract. `state.aborted` is frozen
+      // at the response boundary (the listener is detached in onSettled), so an abort
+      // arriving after settlement cannot rewrite this result.
+      if (state.aborted) {
         if (stopReason === 'cancelled' && !this.failure && !this.wireClosed) {
           keepConnectionHealthy = true;
         }
@@ -1789,15 +1807,13 @@ class QoderAcpConnection {
       }
 
       keepConnectionHealthy = true;
-      const latestUsage = this.getLatestUsage();
-      const sessionInfo = this.getSessionInfo();
       return {
         sessionId: this.sessionId,
         content: state.content,
         stopReason,
         ...(isObject(result.usage) ? { usage: result.usage } : {}),
-        ...(latestUsage ? { latestUsage } : {}),
-        ...(sessionInfo ? { sessionInfo } : {}),
+        ...(state.latestUsage ? { latestUsage: state.latestUsage } : {}),
+        ...(state.sessionInfo ? { sessionInfo: state.sessionInfo } : {}),
       };
     } catch (error) {
       if (error instanceof QoderAcpRpcError
@@ -2182,15 +2198,21 @@ class QoderAcpConnection {
     } catch { /* cosmetic observers must not break execution */ }
   }
 
-  private handleSessionMetadataUpdate(update: Json): void {
+  private handleSessionMetadataUpdate(update: Json, turn?: ActiveTurnState): void {
     if (update.sessionUpdate === 'config_option_update' || update.sessionUpdate === 'current_mode_update') {
       this.observeState(update);
     } else if (update.sessionUpdate === 'available_commands_update') {
       this.observeAvailableCommands(update);
     } else if (update.sessionUpdate === 'session_info_update') {
       this.observeSessionInfo(update);
+      if (turn && !turn.closed && this.sessionInfoSnapshot) {
+        turn.sessionInfo = { ...this.sessionInfoSnapshot };
+      }
     } else if (update.sessionUpdate === 'usage_update') {
       this.observeUsageUpdate(update);
+      if (turn && !turn.closed && this.latestUsageSnapshot) {
+        turn.latestUsage = { ...this.latestUsageSnapshot };
+      }
     }
   }
 
@@ -2377,7 +2399,7 @@ class QoderAcpConnection {
   }
 
   private handleSessionUpdate(update: Json, turn: ActiveTurnState | undefined): void {
-    this.handleSessionMetadataUpdate(update);
+    this.handleSessionMetadataUpdate(update, turn);
     if (!turn || turn.closed) {
       this.emitReplayUpdate(update);
       return;

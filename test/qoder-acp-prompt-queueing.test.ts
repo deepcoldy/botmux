@@ -381,6 +381,47 @@ rl.on('line', (line) => {
       return;
     }
 
+    if (scenario === 'late-abort-batch' || scenario === 'metadata-cross-batch') {
+      queuedPrompts.push(entry);
+      if (queuedPrompts.length === 2) {
+        const [p1, p2] = queuedPrompts.splice(0, 2);
+        const textChunk = (p, text) => ({
+          method: 'session/update',
+          params: { sessionId: p.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } },
+        });
+        const usageFrame = (p, used) => ({
+          method: 'session/update',
+          params: { sessionId: p.sessionId, update: { sessionUpdate: 'usage_update', used, size: 1000 } },
+        });
+        const titleFrame = (p, title) => ({
+          method: 'session/update',
+          params: { sessionId: p.sessionId, update: { sessionUpdate: 'session_info_update', title } },
+        });
+        if (scenario === 'late-abort-batch') {
+          // P1 result promotes P2 inside the same write; P2's onActivated aborts P1.
+          sendBatch([
+            textChunk(p1, 'P1-body'),
+            { id: p1.id, result: { stopReason: 'end_turn' } },
+            textChunk(p2, 'P2-body'),
+            { id: p2.id, result: { stopReason: 'end_turn' } },
+          ]);
+        } else {
+          // Metadata for both turns lands in one chunk around the result boundaries.
+          sendBatch([
+            textChunk(p1, 'P1-body'),
+            usageFrame(p1, 11),
+            titleFrame(p1, 'TITLE-P1'),
+            { id: p1.id, result: { stopReason: 'end_turn' } },
+            textChunk(p2, 'P2-body'),
+            usageFrame(p2, 22),
+            titleFrame(p2, 'TITLE-P2'),
+            { id: p2.id, result: { stopReason: 'end_turn' } },
+          ]);
+        }
+      }
+      return;
+    }
+
     if (scenario === 'head-only-reverse') {
       queuedPrompts.push(entry);
       if (queuedPrompts.length === 2) {
@@ -822,6 +863,100 @@ describe('QoderAcpSession native promptQueueing capability & FIFO pipeline', () 
       ]);
       expect(session.isBusy()).toBe(false);
       expect(f.readLog().filter(e => e.type === 'spawn')).toHaveLength(1);
+    } finally {
+      await session.close(false);
+    }
+  });
+
+  it('does not let a synchronous reentrant runTurn inside onActivated overtake the head or leak content', async () => {
+    // Default echo scenario; the reentrancy is driven by P1's onActivated.
+    const f = createFixture('reenter-activate');
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 60_000,
+    });
+
+    try {
+      await session.open();
+      let p2: Promise<{ content: string; stopReason: string }> | undefined;
+      const p1 = session.runTurn({
+        content: 'P1',
+        onActivated: () => {
+          // Synchronous reentrancy: start P2 from P1's activation callback.
+          p2 = session.runTurn({ content: 'P2' }) as Promise<{ content: string; stopReason: string }>;
+        },
+      });
+
+      const r1 = await p1;
+      const r2 = await p2!;
+      const wireOrder = f.readLog()
+        .filter(e => e.message?.method === 'session/prompt')
+        .map(e => e.message?.params?.prompt?.[0]?.text);
+      expect(wireOrder).toEqual(['P1', 'P2']);
+      expect(r1.content).toBe('echo:P1');
+      expect(r2.content).toBe('echo:P2');
+    } finally {
+      await session.close(false);
+    }
+  });
+
+  it('keeps an already settled turn successful when a sibling activation aborts its signal late', async () => {
+    const f = createFixture('late-abort-batch');
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 60_000,
+    });
+
+    try {
+      await session.open();
+      const p1Abort = new AbortController();
+      const settle = <T>(p: Promise<T>) => p.then(
+        value => ({ ok: true as const, value }),
+        error => ({ ok: false as const, error: error instanceof Error ? error.message : String(error) }),
+      );
+
+      const p1 = settle(session.runTurn({ content: 'P1' }, p1Abort.signal));
+      const p2 = settle(session.runTurn({
+        content: 'P2',
+        onActivated: () => { p1Abort.abort(); },
+      }));
+
+      const [a, b] = await Promise.all([p1, p2]);
+      expect(a.ok).toBe(true);
+      if (a.ok) expect(a.value.stopReason).toBe('end_turn');
+      expect(b.ok).toBe(true);
+      if (b.ok) expect(b.value.stopReason).toBe('end_turn');
+      // Let any post-settlement close path settle before asserting liveness.
+      await new Promise(resolve => setTimeout(resolve, 100));
+      expect(session.isConnected()).toBe(true);
+    } finally {
+      await session.close(false);
+    }
+  });
+
+  it('attributes same-chunk usage/sessionInfo snapshots to the correct turn', async () => {
+    const f = createFixture('metadata-cross-batch');
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 60_000,
+    });
+
+    try {
+      await session.open();
+      const [r1, r2] = await Promise.all([
+        session.runTurn({ content: 'P1' }),
+        session.runTurn({ content: 'P2' }),
+      ]);
+      expect(r1.latestUsage?.used).toBe(11);
+      expect(r1.sessionInfo?.title).toBe('TITLE-P1');
+      expect(r2.latestUsage?.used).toBe(22);
+      expect(r2.sessionInfo?.title).toBe('TITLE-P2');
     } finally {
       await session.close(false);
     }
