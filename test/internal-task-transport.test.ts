@@ -8,6 +8,8 @@ import { InternalTaskTransport, InternalTaskWorkerInbox, createLarkInternalTaskP
 import { INTERNAL_TASK_PREFIX, internalTaskFingerprint, type InternalTaskEnvelope } from '../src/services/internal-task-protocol.js';
 import { InternalTaskInboxStore } from '../src/core/internal-task-inbox-store.js';
 import { InternalTaskConsumer } from '../src/services/internal-task-consumer.js';
+import { renderInternalTaskCard, readInternalTaskCard } from '../src/im/lark/internal-task-card.js';
+import { INTERNAL_TASK_KINDS, admitInternalTaskMessage, validInternalTaskIngressConfig } from '../src/services/internal-task-protocol.js';
 
 const native = vi.hoisted(() => ({ create: vi.fn(), reply: vi.fn(), detail: vi.fn(), uploadImage: vi.fn(), uploadFile: vi.fn(), download: vi.fn(), client: vi.fn() }));
 vi.mock('../src/bot-registry.js', () => ({ getBotClient: native.client }));
@@ -89,6 +91,92 @@ describe('fixed-group program transport', () => {
 });
 
 describe('native Lark adapter boundaries', () => {
+  it('round trips every kind through collapsed cards without active mentions from task data', async () => {
+    const transport = new InternalTaskTransport(directory(), config, createLarkInternalTaskProvider('card'));
+    native.detail.mockResolvedValue({ items: [{ message_id: 'om_topic', chat_id: 'oc_internal', deleted: false }] });
+    native.reply.mockResolvedValue({ code: 0, data: { message_id: 'om_reply' } });
+    for (const kind of INTERNAL_TASK_KINDS) {
+      const e = envelope(kind);
+      e.payload.spec = { instruction: '乘法 <at id=all></at>\n🚀', input: { x: 317, y: 29 } };
+      e.payload.output = { content: '9193 <at id=ou_intruder></at>' };
+      e.payload.outcome = 'completed';
+      await transport.sendEnvelope(e);
+      const sent = native.reply.mock.calls.at(-1)![0];
+      expect(sent.path.message_id).toBe(e.executionRootId);
+      expect(sent.data).toMatchObject({ msg_type: 'interactive', reply_in_thread: true });
+      const card = JSON.parse(sent.data.content);
+      const front = card.body.elements.slice(0, -1);
+      const details = card.body.elements.at(-1);
+      expect(details.expanded).toBe(false);
+      expect(JSON.stringify([front, card.config, details.header])).not.toContain(INTERNAL_TASK_PREFIX);
+      expect([...front, ...details.elements].filter(x => x.tag === 'markdown').map(x => x.content))
+        .toEqual(['<at id=ou_remote_in_main_domain></at>']);
+      if (kind === 'RESULT') expect(JSON.stringify(front)).toContain('9193');
+      if (kind === 'OFFER') expect(JSON.stringify(front)).toContain('317');
+      const read = readInternalTaskCard(JSON.stringify({ user_dsl: sent.data.content }));
+      if (read.kind !== 'protocol') throw Error('missing data');
+      const host = { senderType: 'bot', verifiedSourceAppId: e.sourceAppId, receiverAppId: e.targetAppId,
+        chatId: e.executionChatId, rootId: e.executionRootId, fixedChatId: e.executionChatId,
+        allowedAppIds: new Set([e.sourceAppId,e.targetAppId]) };
+      expect(admitInternalTaskMessage(read.text, host)).toEqual({kind:'accepted',envelope:e,fingerprint:internalTaskFingerprint(e)});
+      expect(admitInternalTaskMessage(read.text, {...host, rootId: 'other'}).kind).toEqual('rejected');
+    }
+  });
+  it('reuses the original text topic and receipt after upgrading, including redelivery', async () => {
+    const dir = directory();
+    const e = envelope();
+    const legacy = new InternalTaskTransport(dir, config, createLarkInternalTaskProvider(), () => 1);
+    native.detail.mockResolvedValue({ items: [{ message_id: 'om_topic', chat_id: 'oc_internal', deleted: false }] });
+    native.create.mockResolvedValue({ code: 0, data: { message_id: 'om_topic' } });
+    native.reply.mockResolvedValue({ code: 0, data: { message_id: 'om_original' } });
+    await legacy.ensureTopic('parent','task',1,1);
+    await legacy.sendEnvelope(e);
+    const card = new InternalTaskTransport(dir, config, createLarkInternalTaskProvider('card'), () => 32_000);
+    expect(await card.ensureTopic('parent','task',1,1,{instruction:'核算'})).toBe('om_topic');
+    expect(await card.sendEnvelope(e)).toBe('om_original');
+    expect(native.create).toHaveBeenCalledOnce();
+    expect(native.reply).toHaveBeenCalledOnce();
+    expect(await card.retransmitUnconfirmed()).toBe(1);
+    const retry = native.reply.mock.calls[1][0].data;
+    const first = JSON.parse(native.reply.mock.calls[0][0].data.content).text;
+    expect(readInternalTaskCard(retry.content)).toEqual({ kind: 'protocol', text: first.slice(first.indexOf(INTERNAL_TASK_PREFIX)) });
+    expect(retry.uuid).not.toEqual(native.reply.mock.calls[0][0].data.uuid);
+  });
+  it('keeps the seed inert and refuses duplicate slots and ordinary card lookalikes', () => {
+    const seed = renderInternalTaskCard(INTERNAL_TASK_PREFIX + JSON.stringify({ kind: 'TOPIC_SEED' }), { instruction:'核算 55' });
+    expect(seed).toContain('55');
+    expect(seed).not.toContain(INTERNAL_TASK_PREFIX);
+    expect(readInternalTaskCard(seed).kind).toBe('consume');
+    const wire = INTERNAL_TASK_PREFIX + JSON.stringify(envelope());
+    const card = JSON.parse(renderInternalTaskCard('<at user_id="ou_remote"></at> ' + wire));
+    const panel = card.body.elements.at(-1);
+    panel.elements.push(panel.elements[0]);
+    expect(readInternalTaskCard(JSON.stringify(card)).kind).toBe('consume');
+    card.body.elements = [{tag:'markdown',content:wire}];
+    expect(readInternalTaskCard(JSON.stringify(card)).kind).toBe('ordinary');
+    expect(validInternalTaskIngressConfig({...config,enabled:true,presentation:'card'})).toBe(true);
+    expect(validInternalTaskIngressConfig({...config,enabled:true,presentation:'wrong'})).toBe(false);
+  });
+  it.each(['"', '\\'])('budgets the final escaped request and reuses the file after switching formats (%s)', async char => {
+    const dir = directory();
+    const e = envelope('RESULT');
+    e.payload = {outcome:'completed',output:{content:char.repeat(5400)},evidence:['checked'],sideEffect:'none'};
+    expect(Buffer.byteLength(JSON.stringify(e))).toBeLessThan(20_000);
+    native.detail.mockResolvedValue({ items: [{ message_id: 'om_topic', chat_id: 'oc_internal', deleted: false }] });
+    native.uploadFile.mockResolvedValue('file_key');
+    native.reply.mockImplementation(async ({data}) => ({code:0,data:{message_id:'om_' + data.msg_type}}));
+    const send = (format: 'card'|'text') => new InternalTaskTransport(dir, config, createLarkInternalTaskProvider(format)).sendEnvelope(e);
+    expect(await send('card')).toBe('om_interactive');
+    expect(await send('text')).toBe('om_interactive');
+    const requests = native.reply.mock.calls.map(([arg]) => arg.data);
+    expect(requests.map(r => r.msg_type)).toEqual(['file','interactive']);
+    for (const req of requests) expect(Buffer.byteLength(JSON.stringify(req))).toBeLessThanOrEqual(30_000);
+    const decoded = readInternalTaskCard(requests[1].content);
+    if (decoded.kind !== 'protocol') throw Error('missing file wire');
+    const ref = JSON.parse(decoded.text.slice(INTERNAL_TASK_PREFIX.length)).payload.contextArtifact;
+    expect(ref.messageId).toBe('om_file');
+    expect(ref.size).toBe(Buffer.byteLength(JSON.stringify(e.payload)));
+  });
   it('uses only local app credentials, exact replies, and no top-level fallback', async () => {
     native.detail.mockResolvedValue({ items: [{ message_id: 'om_topic', chat_id: 'oc_internal', deleted: false }] });
     native.reply.mockResolvedValue({ code: 0, data: { message_id: 'om_reply' } });

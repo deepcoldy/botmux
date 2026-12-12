@@ -41842,7 +41842,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       const transport = new InternalTaskTransport(config.session.dataDir, {
         appId: cfg.larkAppId, fixedChatId: internalTaskIngressConfig.fixedChatId,
         peers: internalTaskIngressConfig.peers.filter(p => !!p.receiverOpenId).map(p => ({ appId: p.appId, openId: p.receiverOpenId! })),
-      }, createLarkInternalTaskProvider());
+      }, createLarkInternalTaskProvider(internalTaskIngressConfig.presentation));
       hydrateInternalReport = envelope => hydrateInternalTaskResult(envelope,transport,
         join(config.session.dataDir,'internal-task-result-artifacts',cfg.larkAppId,createHash('sha256').update(envelope.eventId).digest('hex')));
       const publishWorkerUsage = async(sessionId:string) => {
@@ -42047,7 +42047,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           if (!task) throw new Error('internal_task_descriptor_missing');
           const runtime=internalTaskResources().runtime;
           const isCurrent=()=>runtime.pendingActions(action.parentTaskId).some(a=>a.id===action.id);
-          const rootId=await transport.ensureTopic(action.parentTaskId,task.spec.taskId,action.planRevision,action.attempt!);
+          const rootId=await transport.ensureTopic(action.parentTaskId,task.spec.taskId,action.planRevision,action.attempt!,task.spec);
           const stagingDir=join(config.session.dataDir,'internal-task-staging',cfg.larkAppId,action.id.replace(/[^A-Za-z0-9_-]/g,'_'));
           const forwarded=await republishInternalDependencyArtifacts({runtime,parentTaskId:action.parentTaskId,
             taskId:task.spec.taskId,rootId,stagingDir,transport,isCurrent,attachmentCount:task.spec.attachments?.length??0});

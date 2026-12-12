@@ -1,4 +1,6 @@
 import { hasInternalNativeClose } from '../core/internal-task-native-close.js';
+import { renderInternalTaskCard } from '../im/lark/internal-task-card.js';
+import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../im/lark/turn-reply-card-size.js';
 import {validInternalHostUsageSummary,type InternalHostUsageSummary} from './internal-task-usage-summary.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync, existsSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
@@ -24,8 +26,11 @@ export interface InternalTaskWireWrite {
   messageType: 'text' | 'image' | 'file'; content: string;
   /** Host-only final send fence; never persisted or included in provider JSON. */
   isCurrent?:()=>boolean;
+  /** Render-only context. Not part of the durable topic identity. */
+  topicSpec?: unknown;
 }
 export interface InternalTaskWireProvider {
+  requiresArtifact?(wire: string, chatId: string): boolean;
   /** Must verify the exact root and never fall back to chat top-level. */
   write(input: InternalTaskWireWrite): Promise<string>;
   upload?(appId: string, type: 'image' | 'file', bytes: Buffer, name: string): Promise<string>;
@@ -107,7 +112,7 @@ export class InternalTaskTransport {
       || new Set(config.peers.map(p => p.appId)).size !== config.peers.length) throw new Error('invalid internal transport configuration');
     this.store = new TransportDatabase(dataDir, config.appId);
   }
-  private async write(id: string, wire: Omit<InternalTaskWireWrite, 'uuid' | 'isCurrent'>, isCurrent?:()=>boolean): Promise<string> {
+  private async write(id: string, wire: Omit<InternalTaskWireWrite, 'uuid' | 'isCurrent' | 'topicSpec'>, isCurrent?:()=>boolean, topicSpec?: unknown): Promise<string> {
     const text = JSON.stringify(wire), digest = hash(text), now = this.now(), token = randomUUID();
     const claimed = this.store.transaction(db => {
       const uuid = hash(`${this.config.appId}:${id}`).slice(0, 32);
@@ -122,7 +127,7 @@ export class InternalTaskTransport {
     });
     if (claimed.messageId) return claimed.messageId;
     try {
-      const messageId = await this.provider.write({ ...wire, uuid: claimed.uuid, ...(isCurrent?{isCurrent}:{}) });
+      const messageId = await this.provider.write({ ...wire, uuid: claimed.uuid, ...(isCurrent?{isCurrent}:{}), ...(topicSpec ? {topicSpec} : {}) });
       if (!validId(messageId)) throw new Error('internal transport missing provider receipt');
       this.store.use(db => {
         const update = db.prepare('UPDATE writes SET message_id=?,lease_until=0,token=NULL WHERE id=? AND token=?').run(messageId, id, token);
@@ -134,27 +139,39 @@ export class InternalTaskTransport {
       throw error;
     }
   }
-  ensureTopic(parentTaskId: string, taskId: string, planRevision: number, attempt: number): Promise<string> {
+  ensureTopic(parentTaskId: string, taskId: string, planRevision: number, attempt: number, topicSpec?: unknown): Promise<string> {
     if (!validId(parentTaskId) || !validId(taskId) || !Number.isSafeInteger(planRevision) || planRevision < 1 || !Number.isSafeInteger(attempt) || attempt < 1) throw new Error('invalid internal topic identity');
     // A non-addressed reserved marker is consumed/quarantined by protocol intake;
     // it never starts a normal Bot conversation. OFFER follows only after its ID is known.
     return this.write(JSON.stringify(['topic', parentTaskId, taskId, planRevision, attempt]), {
       appId: this.config.appId, chatId: this.config.fixedChatId, messageType: 'text',
       content: INTERNAL_TASK_PREFIX + JSON.stringify({ version: 1, kind: 'TOPIC_SEED', parentTaskId, taskId, planRevision, attempt }),
-    });
+    }, undefined, topicSpec);
   }
   async sendEnvelope(envelope: InternalTaskEnvelope, options: {isCurrent?:()=>boolean} = {}): Promise<string> {
     if (!isInternalTaskEnvelope(envelope) || envelope.sourceAppId !== this.config.appId || envelope.executionChatId !== this.config.fixedChatId) throw new Error('invalid internal outbound envelope');
-    if ((envelope.kind === 'OFFER' || envelope.kind === 'RESULT') && Buffer.byteLength(JSON.stringify(envelope).replace(/</g, '\\u003c')) > 20_000) {
+    const peer = this.config.peers.find(candidate => candidate.appId === envelope.targetAppId);
+    if (!peer || peer.appId === this.config.appId) throw new Error('unknown internal task recipient');
+    if (options.isCurrent && !options.isCurrent()) throw new Error('internal_envelope_cancelled');
+    const address = `<at user_id="${peer.openId}"></at> ${INTERNAL_TASK_PREFIX}`;
+    const inline = JSON.stringify(envelope).replace(/</g, '\\u003c');
+    const needsFile = () => {
+      if (Buffer.byteLength(inline) > 20_000) return true;
+      // Preserve the original fingerprint when redriving an event across a
+      // presentation change, even if the new format has a different budget.
+      const stored = this.store.use(db => db.prepare('SELECT envelope FROM deliveries WHERE id=?')
+        .get(internalTaskEventKey(envelope))) as { envelope: string } | undefined;
+      if (stored) return !!JSON.parse(stored.envelope).payload.contextArtifact && !envelope.payload.contextArtifact;
+      return this.provider.requiresArtifact?.(address + inline, this.config.fixedChatId) ?? false;
+    };
+    if ((envelope.kind === 'OFFER' || envelope.kind === 'RESULT') && needsFile()) {
       const bytes = Buffer.from(JSON.stringify(envelope.payload));
       if (bytes.length > 512 * 1024) throw new Error('internal context too large');
       const artifact = await this.publishArtifact(envelope.executionRootId, `context_${hash(envelope.eventId)}`,
-        {type:'file',name:'task-context.json',bytes});
+        {type:'file',name:'task-context.json',bytes}, options);
       envelope = {...envelope,payload:{...(envelope.kind === 'OFFER' ? {identityMode:envelope.payload.identityMode ?? 'independent_remote'} : {}),
         contextArtifact:{...artifact,sha256:hash(bytes),size:bytes.length}}};
     }
-    const peer = this.config.peers.find(candidate => candidate.appId === envelope.targetAppId);
-    if (!peer || peer.appId === this.config.appId) throw new Error('unknown internal task recipient');
     // JSON escapes prevent body text containing literal <at> from becoming extra
     // provider mentions. The receiver recovers exactly the original JSON values.
     if(options.isCurrent && !options.isCurrent())throw new Error('internal_envelope_cancelled');
@@ -167,7 +184,7 @@ export class InternalTaskTransport {
     const body = JSON.stringify(envelope).replace(/</g, '\\u003c');
     return this.write(JSON.stringify(['event', internalTaskEventKey(envelope)]), {
       appId: this.config.appId, chatId: this.config.fixedChatId, rootId: envelope.executionRootId,
-      messageType: 'text', content: `<at user_id="${peer.openId}"></at> ${INTERNAL_TASK_PREFIX}${body}`,
+      messageType: 'text', content: address + body,
     },options.isCurrent);
   }
   /** Bounded physical redelivery retains the exact logical event/fingerprint. */
@@ -227,7 +244,7 @@ export class InternalTaskTransport {
 /** Native Lark adapter deliberately avoids ordinary chat body rewrite hooks.
  * Only this local app's credentials are used; remote peers are configuration IDs.
  */
-export function createLarkInternalTaskProvider(): InternalTaskWireProvider {
+export function createLarkInternalTaskProvider(presentation: 'text' | 'card' = 'text'): InternalTaskWireProvider {
   const verify = async (appId: string, chatId: string, messageId: string, rootId: string) => {
     const { getMessageDetail } = await import('../im/lark/client.js');
     const detail = await getMessageDetail(appId, messageId, { userCardContent: false });
@@ -238,17 +255,24 @@ export function createLarkInternalTaskProvider(): InternalTaskWireProvider {
     return item;
   };
   return {
+    requiresArtifact: (wire, chatId) => presentation === 'card'
+      && turnReplyCardRequestBytes(renderInternalTaskCard(wire), chatId) > TURN_REPLY_CARD_MAX_BYTES,
     async write(input) {
       const { getBotClient } = await import('../bot-registry.js');
       const { executeWithLarkGate } = await import('../im/lark/api-gate.js');
       return executeWithLarkGate(input.appId, 'internal-task-write', async () => {
         const client = getBotClient(input.appId);
-        const content = input.messageType === 'text' ? JSON.stringify({ text: input.content }) : input.content;
+        const card = presentation === 'card' && input.messageType === 'text' ? renderInternalTaskCard(input.content, input.topicSpec) : undefined;
+        // Pre-upgrade inline deliveries cannot change fingerprint on retry.
+        const msg_type = card && turnReplyCardRequestBytes(card, input.chatId, input.uuid) <= TURN_REPLY_CARD_MAX_BYTES
+          ? 'interactive' : input.messageType;
+        const content = msg_type === 'interactive' ? card!
+          : msg_type === 'text' ? JSON.stringify({ text: input.content }) : input.content;
         if (input.rootId) await verify(input.appId, input.chatId, input.rootId, input.rootId);
         if(input.isCurrent&&!input.isCurrent())throw new Error('internal_envelope_cancelled_at_send');
         const response = input.rootId
-          ? await client.im.v1.message.reply({ path: { message_id: input.rootId }, data: { msg_type: input.messageType, content, reply_in_thread: true, uuid: input.uuid } })
-          : await client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: input.chatId, msg_type: input.messageType, content, uuid: input.uuid } });
+          ? await client.im.v1.message.reply({ path: { message_id: input.rootId }, data: { msg_type, content, reply_in_thread: true, uuid: input.uuid } })
+          : await client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: input.chatId, msg_type, content, uuid: input.uuid } });
         if (response.code !== 0 || !response.data?.message_id) throw new Error(`internal task Lark write failed: ${response.code ?? 'no receipt'}`);
         return response.data.message_id;
       }, { singleAttempt: true });

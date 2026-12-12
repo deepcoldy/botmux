@@ -132,6 +132,8 @@ export function classifyInternalTaskReplay(previousFingerprint: string | undefin
 export interface InternalTaskIngressConfig {
   enabled: boolean;
   fixedChatId: string;
+  /** Outbound only. Upgrade all receivers in the fixed group before enabling. */
+  presentation?: 'text' | 'card';
   peers: Array<{ appId: string; receiverOpenId?: string; unionId?: string }>;
 }
 export interface InternalTaskProviderInput {
@@ -163,6 +165,7 @@ export function resolveInternalTaskSource(input: InternalTaskProviderInput, conf
 /** Invalid opt-in configuration disables this path rather than crashing startup. */
 export function validInternalTaskIngressConfig(value: unknown): value is InternalTaskIngressConfig {
   if (!record(value) || value.enabled !== true || typeof value.fixedChatId !== 'string'
+    || (value.presentation !== undefined && value.presentation !== 'text' && value.presentation !== 'card')
     || !/^oc_[A-Za-z0-9_-]+$/.test(value.fixedChatId) || !Array.isArray(value.peers) || value.peers.length === 0) return false;
   const apps = new Set<string>(), opens = new Set<string>(), unions = new Set<string>();
   for (const peer of value.peers) {

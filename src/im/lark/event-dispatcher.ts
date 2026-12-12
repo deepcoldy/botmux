@@ -1,4 +1,5 @@
 import { extractInternalTaskProtocolText, isUnsupportedInternalTaskWire, type InternalTaskIngressHandler, type InternalTaskProviderInput } from '../../services/internal-task-protocol.js';
+import { readInternalTaskCard } from './internal-task-card.js';
 import { agentCommand } from './mention-entry-agent.js';
 import { ProtectedResultReadError, redactProtectedLarkEvent } from './protected-event.js';
 import { OwnerGroupFollowStore } from '../../services/owner-group-follow-store.js';
@@ -7898,7 +7899,7 @@ export function createLarkEventDispatcherRuntime(
     return true;
   };
 
-  function internalTaskIngress(data: any): ReturnType<InternalTaskIngressHandler> | undefined {
+  function internalTaskIngress(data: any): Promise<Awaited<ReturnType<InternalTaskIngressHandler>> | undefined> | undefined {
     if (!handlers.handleInternalTaskMessage) return undefined;
     const message = data?.message;
     if (!handlers.internalTaskIngressChatId || message?.chat_id !== handlers.internalTaskIngressChatId
@@ -7910,6 +7911,39 @@ export function createLarkEventDispatcherRuntime(
       sender: { type: sender?.sender_type, appId: sender?.sender_id?.app_id,
         openId: sender?.sender_id?.open_id, unionId: sender?.sender_id?.union_id },
     };
+    if (message.message_type === 'interactive' || message.message_type === 'nonsupport') {
+      const card = readInternalTaskCard(message.content);
+      if (card.kind === 'ordinary') return undefined;
+      const consumed = { kind: 'consumed' as const };
+      const handle = handlers.handleInternalTaskMessage;
+      if (card.kind === 'consume') return Promise.resolve(consumed);
+      if (!handlers.isInternalTaskArtifactPeer?.(providerInput)) {
+        return card.kind === 'protocol' ? Promise.resolve(consumed) : undefined;
+      }
+      if (card.kind === 'protocol') return handle({ text: card.text, ...providerInput });
+      // Both live events and history can carry only a placeholder. Fetch the
+      // exact peer message before ordinary capture, including on durable retry.
+      return (async () => {
+        const retry = { kind: 'retry' as const, reason: 'internal card detail unavailable' };
+        try {
+          const detail = await getMessageDetail(larkAppId, providerInput.messageId, { userCardContent: true, timeoutMs: 5000 });
+          const item = detail?.items?.length === 1 ? detail.items[0] : undefined;
+          if (!item || item.message_id !== providerInput.messageId) return retry;
+          if (item.deleted || item.chat_id !== providerInput.chatId
+            || (item.root_id || item.message_id) !== providerInput.rootId) return consumed;
+          if (item.msg_type !== 'interactive') return undefined;
+          const resolved = readInternalTaskCard(item.body?.content, true);
+          if (resolved.kind === 'ordinary') return undefined;
+          if (resolved.kind === 'unresolved') return retry;
+          if (resolved.kind !== 'protocol' || item.deleted !== false
+            || !['bot', 'app'].includes(item.sender?.sender_type)) return consumed;
+          const source = { ...providerInput, sender: { ...providerInput.sender, appId: item.sender.id } };
+          if (!item.sender.id || (providerInput.sender.appId && item.sender.id !== providerInput.sender.appId)
+            || !handlers.isInternalTaskArtifactPeer?.(source)) return consumed;
+          return handle({ ...source, text: resolved.text });
+        } catch { return retry; }
+      })();
+    }
     if (['image', 'file', 'audio', 'media'].includes(message.message_type)
       && handlers.isInternalTaskArtifactPeer?.(providerInput) === true) {
       // Artifact manifests arrive in durable envelopes. Attachment bytes remain
@@ -7930,6 +7964,7 @@ export function createLarkEventDispatcherRuntime(
     seedRoutingGate?: { ready: Promise<void>; complete: () => void },
     primary?: PrimaryProcessContext,
     source?: 'edit',
+    internalChecked = false,
   ): Promise<DurableLarkCanonicalHandlerResult | void> {
     let pairedForwardSeed: ForwardFollowupSeed<PendingForwardTopicPayload> | undefined;
     let pairedForwardSeedDispatched = false;
@@ -7940,9 +7975,9 @@ export function createLarkEventDispatcherRuntime(
       let message = data.message;
       const sender = data.sender;
       if (!message) return;
-      const internal = internalTaskIngress(data);
-      if (internal) {
-        const result = await internal;
+      const pendingInternal = internalChecked ? undefined : internalTaskIngress(data);
+      const result = pendingInternal && await pendingInternal;
+      if (result) {
         if (result.kind === 'retry') {
           if (primary) return result;
           throw new Error(`internal task ingress retry: ${result.reason}`);
@@ -10846,7 +10881,7 @@ export function createLarkEventDispatcherRuntime(
     // botmux 不消费表情事件，注册显式 no-op 把这条噪声静默掉。
     'im.message.reaction.created_v1': () => {},
     'im.message.reaction.deleted_v1': () => {},
-    'im.message.receive_v1': receiveMessageEntry = function receiveMessage(rawData: any, privateReceiptSettled = false): any {
+    'im.message.receive_v1': receiveMessageEntry = function receiveMessage(rawData: any, privateReceiptSettled = false, internalChecked = false): any {
       threadPositionCache.markDirty(larkAppId, rawData?.message?.thread_id);
       threadPositionCache.observeMessage(larkAppId, rawData?.message?.thread_id, rawData?.message?.message_id);
       // Redact and unwrap `<p>…</p>` rich-text wrappers at the earliest synchronous
@@ -10864,9 +10899,10 @@ export function createLarkEventDispatcherRuntime(
       // cannot bypass the provider-neutral retry/fencing path.
       // Non-primary protocol acceptance must finish before SDK ACK and before
       // generic seen-message claiming. The internal inbox owns event deduplication.
-      if (!runtimeOptions.enqueuePrimary) {
+      if (!runtimeOptions.enqueuePrimary && !internalChecked) {
         const internal = internalTaskIngress(data);
         if (internal) return internal.then(result => {
+          if (!result) return receiveMessage(data, privateReceiptSettled, true);
           if (result.kind === 'retry') throw new Error(`internal task ingress retry: ${result.reason}`);
         });
       }
@@ -10948,7 +10984,7 @@ export function createLarkEventDispatcherRuntime(
           }
           return serializeByAnchor(
             ingressAnchor,
-            () => processMessageEvent(data, seedRoutingGate),
+            () => processMessageEvent(data, seedRoutingGate, undefined, undefined, internalChecked),
           ).then(() => undefined);
         },
         'message event',
@@ -11475,9 +11511,10 @@ export function createLarkEventDispatcherRuntime(
             }
           }
           if (message.eventType === 'lark.im.message.receive_v1') {
-            const internal = internalTaskIngress(message.data);
-            if (internal) return internal.then(result => result.kind === 'retry' ? result
-              : { kind: 'ignored' as const, reason: 'internal task protocol persisted' });
+            const pending = internalTaskIngress(message.data);
+            const internal = pending && await pending;
+            if (internal) return internal.kind === 'retry' ? internal
+              : { kind: 'ignored' as const, reason: 'internal task protocol persisted' };
           }
           if (message.eventType === 'lark.im.message.receive_v1' && !hasPrivateOncallIngress(larkAppId, message.data)) {
             try {
@@ -11509,7 +11546,7 @@ export function createLarkEventDispatcherRuntime(
           }
           return message.eventType === 'lark.im.message.updated_v1'
             ? processMessageUpdatedEvent(message.data, primary)
-            : processMessageEvent(message.data, undefined, primary);
+            : processMessageEvent(message.data, undefined, primary, undefined, true);
         },
         0,
       );
