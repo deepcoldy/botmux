@@ -433,11 +433,11 @@ export function updateTaskWithOptionalPrecondition(
       if (!task) throw new Error('schedule_missing_during_precondition_update');
       const enabledChanged = existing.enabled !== mutation.enabled;
       preconditionEnableRollback = { enabled: existing.enabled };
-      // Publish the sidecar first. If the SQLite invalidation below fails, the
-      // catch restores this exact previous state; once invalidation commits we
-      // deliberately never resurrect the old consent on a later rollback.
-      setSchedulePreconditionEnabled(task, appId, mutation.enabled);
+      // Retire consent before publishing the new sidecar state. A SQLite failure
+      // leaves the sidecar untouched; a later sidecar failure or SIGKILL can only
+      // lose consent (fail closed), never pair new work with an old live grant.
       if (enabledChanged) scheduler.invalidateSchedulePersonalRunAuthorizationForDefinitionChange(id, appId);
+      setSchedulePreconditionEnabled(task, appId, mutation.enabled);
     } else {
       if (!staged) throw new Error('schedule_precondition_stage_missing');
       scheduler.updateRuntimeTaskState(id, { preconditionRef: staged.preconditionRef }, appId);

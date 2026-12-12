@@ -1819,6 +1819,7 @@ export function SchedulesPage() {
     const generation = formGeneration.current;
     const isEditSubmit = formMode === 'edit' && editing !== null;
     const isCloneSubmit = formMode === 'clone';
+    const responseVersion = isEditSubmit ? store.scheduleVersion(editing.id) : 0;
     const saveKey = activeSaveKey;
     if (!formOpen || savesInFlight.current.has(saveKey)) return;
     savesInFlight.current.add(saveKey);
@@ -1921,7 +1922,7 @@ export function SchedulesPage() {
       // Install the server's composed row before reopening the editor. In
       // particular, definition edits invalidate consent and change its taskKey;
       // keeping the pre-save row would strand the next panel in a stale state.
-      if (receipt.task) store.upsertSchedule(receipt.task);
+      if (receipt.task) store.upsertSchedule(receipt.task, responseVersion);
       if (isCurrentGeneration) closeForm();
       toast(
         isEditSubmit

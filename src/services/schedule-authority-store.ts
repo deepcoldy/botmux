@@ -597,7 +597,12 @@ export class ScheduleAuthorityStore {
     try {
       const record = this.getRecord(appId, taskId);
       if (!record || record.state === 'revoked') throw new Error('unknown_schedule');
-      if (record.kind === 'delegated') throw new Error('schedule_personal_auth_delegated');
+      // Delegated tasks keep their original permission and precondition model;
+      // this entry retires only ordinary-task personal grants.
+      if (record.kind === 'delegated') {
+        this.db.exec('COMMIT;');
+        return;
+      }
       this.invalidatePersonalRunAuthorization(appId, taskId);
       this.db.prepare('UPDATE schedule_background_executions SET revoked=1 WHERE app_id=? AND task_id=?').run(appId, taskId);
       retired = this.backgroundJobIds(appId, taskId);

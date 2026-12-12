@@ -651,12 +651,19 @@ export function setSchedulePersonalRunAuthorization(id: string, appId: string,
   return authorityStore.setPersonalRunAuthorization(appId, id, input);
 }
 
+let afterPersonalDefinitionInvalidationTestHook: (() => void) | undefined;
+export function __setSchedulePersonalDefinitionInvalidationTestHook(hook?: () => void): void {
+  if (process.env.NODE_ENV !== 'test') throw new Error('schedule personal definition hook is test-only');
+  afterPersonalDefinitionInvalidationTestHook = hook;
+}
+
 export function invalidateSchedulePersonalRunAuthorizationForDefinitionChange(id: string, appId: string): void {
   if (authorityUnavailable) throw new Error('schedule_authority_unavailable');
   // Projection-only apps cannot hold a personal grant; preserve their legacy
   // precondition toggle. An explicitly unavailable store still fails closed.
   if (!authorityStore?.isInitialized(appId)) return;
   authorityStore.invalidatePersonalRunAuthorizationForDefinitionChange(appId, id);
+  afterPersonalDefinitionInvalidationTestHook?.();
 }
 
 export function registerBackgroundExecution(job: import('./background-execution-policy.js').BackgroundExecutionRegistration): void {

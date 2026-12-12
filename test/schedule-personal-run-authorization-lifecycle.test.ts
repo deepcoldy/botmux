@@ -221,4 +221,22 @@ describe('independent persistence and timing attacks', () => {
         .get('11111111-1111-4111-8111-111111111111')).toEqual({ revoked: 0 });
     } finally { db.close(); }
   });
+  it('preserves delegated precondition toggles without invoking personal-grant invalidation', () => {
+    const staged = stageSchedulePrecondition(APP, 'delegated01', { enabled: false,
+      source: { kind: 'inline', script: "printf '1'" } });
+    const delegated = { ...task(), id: 'delegated01', workingDir: root,
+      ownerOpenId: undefined, ownerUnionId: undefined, preconditionRef: staged.preconditionRef };
+    const committed = store.commitDelegated({ appId: APP, grantId: 'grant-toggle', requestHash: 'request-toggle',
+      task: delegated, control: { openId: ACTOR.openId, unionId: ACTOR.unionId },
+      sourceMessageId: 'om_toggle', sourceSessionId: 's-toggle', targetTurnId: 'turn-toggle', targetGeneration: 1, maxTasksPerTurn: 1 });
+    expect(committed).toMatchObject({ ok: true });
+    activateSchedulePrecondition(delegated, APP);
+    for (const enabled of [true, false]) {
+      expect(updateTaskWithOptionalPrecondition('delegated01', {}, APP,
+        { action: 'set-enabled', enabled })).toMatchObject({ ok: true, preconditionEnabled: enabled });
+      expect(resolveSchedulePrecondition(store.getRecord(APP, 'delegated01')!.task, APP))
+        .toMatchObject({ kind: 'configured', enabled });
+    }
+    expect(store.getRecord(APP, 'delegated01')).toMatchObject({ kind: 'delegated', runScopes: [] });
+  });
 });

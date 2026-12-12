@@ -18,6 +18,8 @@ describe('schedule personal execution consent dialog', () => {
       import { store } from './src/dashboard/web/store.ts';
       const key = id => 'sha256:' + (id === 'task01' ? 'a' : 'b').repeat(64);
       window.calls = []; window.pendingReads = []; window.holdReads = false;
+      window.readSchedule = id => store.schedules.get(id);
+      window.applyScheduleEvent = (type,body) => store.applySse(type,body);
       window.mountScheduleList = () => {
         const base={schedule:'every 1h',parsed:{kind:'interval',display:'every 1h'},enabled:true,prompt:'query',larkAppId:'cli_task',chatId:'oc_task',personalRunAuthorizationTaskKey:key('task01')};
         store.replaceSnapshot([], [
@@ -41,12 +43,19 @@ describe('schedule personal execution consent dialog', () => {
           const body = JSON.parse(init.body);
           window.authorization = {...window.authorization,enabled:false,taskKey:key('task02'),canEnable:true,canDisable:false,
             revision:'22222222-2222-4222-8222-222222222222'};
-          // The legacy SSE patch has no derived fields; only the returned
-          // composed row can prove the deterministic post-save upsert.
-          store.applySse('schedule.updated',{id:'mixed',patch:{prompt:body.prompt}});
-          return Response.json({ok:true,task:{id:'mixed',name:'Mixed task',schedule:'every 1h',
+          const response = Response.json({ok:true,task:{id:'mixed',name:'Mixed task',schedule:'every 1h',
             parsed:{kind:'interval',display:'every 1h'},enabled:true,prompt:body.prompt,larkAppId:'cli_task',chatId:'oc_task',
             personalRunAuthorizationTaskKey:key('task02'),personalRunAuthorizationMode:'mixed'}});
+          if (window.holdPatch) {
+            window.patchStarted = true;
+            await new Promise(resolve => window.releasePatch = () => resolve(response));
+          } else {
+            // Real servers publish the same derived fields; let the response win
+            // the ordinary path, then merge the equivalent SSE observation.
+            setTimeout(() => store.applySse('schedule.updated',{id:'mixed',patch:{prompt:body.prompt,
+              personalRunAuthorizationTaskKey:key('task02'),personalRunAuthorizationMode:'mixed'}}),0);
+          }
+          return response;
         }
         if (method === 'PUT') {
           const body = JSON.parse(init.body);
@@ -244,5 +253,26 @@ describe('schedule personal execution consent dialog', () => {
     expect(await editor.locator('[role="alert"]').count()).toBe(0);
     await editor.locator('[data-action="personal-auth-enable"]').click();
     await expect.poll(()=>editor.locator('[data-action="personal-auth-revoke"]').isEnabled()).toBe(true);
+  });
+  it('does not let a delayed PATCH response overwrite a newer SSE observation',async()=>{
+    await page.locator('[data-action="personal-auth-close"]').click();
+    await page.evaluate(()=>(window as any).mountScheduleList());
+    await page.locator('.schedule-list-row[data-id="mixed"] .schedule-edit-button').click();
+    const editor=page.locator('.schedule-form-dialog[open]');
+    await editor.locator('textarea').first().fill('older delayed response');
+    await page.evaluate(()=>{(window as any).holdPatch=true;});
+    await editor.locator('.schedule-form-submit').click();
+    await expect.poll(()=>page.evaluate(()=>(window as any).patchStarted===true)).toBe(true);
+    await page.evaluate(()=>{
+      const w=window as any;
+      // A different tab publishes newer work before the old response arrives.
+      w.applyScheduleEvent('schedule.updated',{id:'mixed',patch:{prompt:'newer SSE edit',
+        personalRunAuthorizationTaskKey:'sha256:'+'c'.repeat(64),personalRunAuthorizationMode:'mixed'}});
+      w.releasePatch();
+    });
+    await expect.poll(()=>page.locator('.schedule-form-dialog[open]').count()).toBe(0);
+    const row=await page.evaluate(()=>(window as any).readSchedule('mixed'));
+    expect(row.prompt).toBe('newer SSE edit');
+    expect(row.personalRunAuthorizationTaskKey).toBe('sha256:'+'c'.repeat(64));
   });
 });
