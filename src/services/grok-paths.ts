@@ -44,19 +44,20 @@ import { join } from 'node:path';
 /** Grok's documented max length for an encoded cwd bucket name (bytes). */
 export const GROK_ENCODED_CWD_MAX_BYTES = 255;
 
-/** Resolve GROK_HOME (env override, else `~/.grok`). */
-export function grokHome(env: NodeJS.ProcessEnv = process.env): string {
-  const override = env.GROK_HOME?.trim();
+/** Resolve GROK_HOME (env override, else `~/.grok`). Only a supplied probe
+ *  environment consults its own HOME; callers without one keep os.homedir(). */
+export function grokHome(env?: NodeJS.ProcessEnv): string {
+  const override = (env ?? process.env).GROK_HOME?.trim();
   if (override) return override;
-  return join(env.HOME?.trim() ? env.HOME : homedir(), '.grok');
+  return join(env?.HOME?.trim() ? env.HOME : homedir(), '.grok');
 }
 
-export function grokModelsCachePath(env: NodeJS.ProcessEnv = process.env): string {
+export function grokModelsCachePath(env?: NodeJS.ProcessEnv): string {
   return join(grokHome(env), 'models_cache.json');
 }
 
 /** Use the cache entry itself: discovery does not follow symlinks. */
-export function grokConfigIdentity(env: NodeJS.ProcessEnv = process.env): string {
+export function grokConfigIdentity(env?: NodeJS.ProcessEnv): string {
   const cachePath = grokModelsCachePath(env);
   try {
     const stat = lstatSync(cachePath, { bigint: true });

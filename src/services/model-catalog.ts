@@ -264,7 +264,7 @@ async function detectModelCatalogWith(
         : opt.cliId === 'atomcode'
           ? atomcodeConfigIdentity(probeEnv ?? process.env)
           : opt.cliId === 'grok'
-            ? grokConfigIdentity(probeEnv ?? process.env)
+            ? grokConfigIdentity(probeEnv)
             : opt.cliId === 'qodercli'
               ? qoderConfigIdentity(probeEnv ?? process.env)
               : claudeSnapshot
