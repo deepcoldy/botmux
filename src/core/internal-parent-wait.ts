@@ -382,6 +382,14 @@ export class InternalParentWaitStore {
       return { ...previous, phase: 'delivered', updatedAt: now, delivery: { messageId: receipt.messageId, deliveredAt: now } };
     });
   }
+  isAcceptedWake(key: InternalWaitTurn, workerGeneration?: number): boolean {
+    if (!/^trg_runas_internal_[a-f0-9]{64}$/.test(key.turnId) || key.dispatchAttempt === undefined) return false;
+    const matches = this.listActive(undefined, true).filter(record => record.turn.larkAppId === key.larkAppId
+      && record.phase === 'resumed' && record.wake?.stableTurnId === key.turnId && record.wake.acceptedAt
+      && record.wake.execution?.sessionId === key.sessionId && record.wake.execution.dispatchAttempt === key.dispatchAttempt
+      && (workerGeneration === undefined || workerGeneration === record.wake.execution.workerGeneration));
+    return matches.length === 1 && this.isCurrentWakeOwner(matches[0].turn);
+  }
   ownsDelivery(key: InternalWaitTurn): boolean {
     const row = this.read(key); return !!row && row.phase !== 'aborted' && row.phase !== 'delivered';
   }

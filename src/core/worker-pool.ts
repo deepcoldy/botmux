@@ -28584,6 +28584,7 @@ function forkWorkerPrepared(
   initMsg = {
     type: 'init',
     ...internalTaskWorkerInitFlags(ds),
+    ...(botCfg.internalTaskExecution?.enabled ? { internalParentWaitEnabled: true as const } : {}),
     sessionTmpRoot: pinSessionTempRoot(ds, opts.reattachLiveBackend === true || isSharedAdoptSession(ds)),
     sessionId: ds.session.sessionId,
     ...(ds.triggerEnv ? { triggerEnv: ds.triggerEnv } : {}),

@@ -60,3 +60,21 @@ describe('native park barrier', () => {
     expect(await pending).toBe('confirmed'); expect(emitter.listenerCount('message')).toBe(0);
   });
 });
+
+it('only a native interrupt for the same Codex session, turn, generation and binding proves parking', async () => {
+  const control = new InternalParentParkControl(() => request, async () => 'sent');
+  const event = { kind: 'assistant_final', terminalErrorCode: 'codex_turn_aborted:interrupted',
+    sourceTurnId: request.execution.nativeTurnId, sourceSessionId: request.execution.nativeSessionId };
+  const settled = vi.fn();
+  const pending = control.request(request).then(settled);
+  control.codexInterrupted({ ...event, sourceTurnId: 'other' }, 3, 'binding');
+  control.codexInterrupted({ ...event, sourceSessionId: 'other' }, 3, 'binding');
+  control.codexInterrupted({ ...event, terminalErrorCode: 'codex_turn_aborted:unknown' }, 3, 'binding');
+  control.codexInterrupted(event, 4, 'binding');
+  control.codexInterrupted(event, 3, 'stale');
+  await Promise.resolve();
+  expect(settled).not.toHaveBeenCalled();
+  control.codexInterrupted(event, 3, 'binding');
+  await pending;
+  expect(settled).toHaveBeenCalledWith({ outcome: 'confirmed' });
+});

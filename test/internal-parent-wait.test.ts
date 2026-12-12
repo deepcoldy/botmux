@@ -181,3 +181,21 @@ it('recovers interrupted initial archive creation but refuses loss of a committe
  expect(()=>store.prepare(request)).toThrow(/missing terminal receipt/);
  expect(store.read(second.turn)?.phase).toBe('stopping');
 });
+
+it('distinguishes an accepted internal wake from a meeting dispatch or forged prefix', async () => {
+  const { store, coordinator } = fixture();
+  await coordinator.park(request);
+  store.queueWake(request.turn, 'result');
+  const turnId = store.read(request.turn)!.wake!.stableTurnId;
+  const target = { ...request.turn, turnId };
+  expect(store.isAcceptedWake(target)).toBe(false);
+  expect(store.claimWake(request.turn, turnId)).toBe(true);
+  store.recordWakeAcceptance(request.turn, turnId, { sessionId: target.sessionId, dispatchAttempt: 1, workerGeneration: 8 });
+  expect(store.isAcceptedWake(target, 8)).toBe(true);
+  expect(store.isAcceptedWake(target, 7)).toBe(false);
+  expect(store.isAcceptedWake({ ...target, sessionId: 'other' })).toBe(false);
+  expect(store.isAcceptedWake({ ...target, larkAppId: 'other' })).toBe(false);
+  expect(store.isAcceptedWake({ ...target, dispatchAttempt: 2 })).toBe(false);
+  store.markDelivered(request.turn, { ...request.origin, messageId: 'delivered' });
+  expect(store.isAcceptedWake(target)).toBe(false);
+});

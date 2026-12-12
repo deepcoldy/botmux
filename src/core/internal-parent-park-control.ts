@@ -36,6 +36,21 @@ export class InternalParentParkControl {
     }, () => { /* Wait until bounded terminal timeout; accepted stop is unknown. */ });
     return promise;
   }
+  // A Codex PTY interrupt is ambiguous for business effects, but its exact
+  // rollout terminal proves that the requested native turn stopped. Never
+  // promote it to successful delivery or infer a stop from a screen/idle ACK.
+  codexInterrupted(event: {kind:string; terminalErrorCode?:string; sourceTurnId?:string; sourceSessionId?:string},
+    workerGeneration: number, runtimeBindingId: string): void {
+    if (event.kind !== 'assistant_final' || event.terminalErrorCode !== 'codex_turn_aborted:interrupted'
+      || !event.sourceTurnId || !event.sourceSessionId || !runtimeBindingId) return;
+    for (const { request } of this.requests.values()) {
+      const proof = request.execution;
+      if (proof.nativeTurnId === event.sourceTurnId && proof.nativeSessionId === event.sourceSessionId
+        && proof.workerGeneration === workerGeneration && proof.runtimeBindingId === runtimeBindingId) {
+        this.terminal(request);
+      }
+    }
+  }
   terminal(identity: Omit<InternalParkControlRequest, 'requestId'>): void {
     for (const entry of this.requests.values()) if (same(entry.request, { ...identity, requestId: entry.request.requestId })) {
       if (entry.outcome === 'unknown') { entry.outcome = 'confirmed'; this.lateTerminal?.(entry.request); }

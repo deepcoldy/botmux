@@ -14,6 +14,7 @@ import { resolveEntryAgent, validateEntryAgent } from './resolve-entry-agent.js'
 import { getOncallImprovementRuntime, saveOncallImprovementConfig } from '../services/oncall-improvement/runtime.js';
 import { SensitiveTargetContentError } from '../services/oncall-improvement/analyzer.js';
 import { normalizeOncallSelfImprovementConfig } from '../services/oncall-improvement/policy.js';
+import { requireInternalTaskLocalBot } from '../services/internal-task-local-bot.js';
 import { getStrictOwnerOpenId, ownerUnionIdVerdict } from '../bot-registry.js';
 import { modelRemovalObservation, shouldInterruptRemovedModel, type ModelRemovalTarget } from './model-removal-interrupt.js';
 import { turnResultBinding, observeTurnResultDelivery } from './turn-result-session.js';
@@ -2568,7 +2569,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
           && authority?.status === 'verified' && proof?.status === 'verified' && proof.authorityId === authority.authorityId;
       };
       const internal = await resolveInternalToolIdentity({ authority, executor, tool, dataDir: config.session.dataDir,
-        sourceBot: appId => getBot(appId).config, isCurrent: current, requestedAs });
+        sourceBot: appId => requireInternalTaskLocalBot(appId, getBot(executor.appId).config.internalTaskExecution?.hostId ?? ''), isCurrent: current, requestedAs });
       if (internal.kind === 'blocked') {
         if (internal.reason.includes('authorization_required')) {
           if (sessionStore.hasInternalTaskSessionBinding(ds.session) || ds.initConfig?.internalTaskExecution === true)
@@ -6357,7 +6358,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
           && proof?.status === 'verified' && proof.authorityId === authority.authorityId;
       };
       const internal = await resolveInternalToolIdentity({ authority, executor, tool: 'lark-cli', dataDir: config.session.dataDir,
-        sourceBot: appId => getBot(appId).config, isCurrent: current, ...(typeof body.as === 'string' ? { requestedAs: body.as } : {}) });
+        sourceBot: appId => requireInternalTaskLocalBot(appId, getBot(executor.appId).config.internalTaskExecution?.hostId ?? ''), isCurrent: current, ...(typeof body.as === 'string' ? { requestedAs: body.as } : {}) });
       if (internal.kind !== 'ready' || !internal.lark) {
         if (internal.kind === 'blocked' && (internal.reason.includes('authorization_required'))) {
           if (sessionStore.hasInternalTaskSessionBinding(ds.session) || ds.initConfig?.internalTaskExecution === true)

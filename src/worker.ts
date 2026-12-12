@@ -4991,6 +4991,7 @@ function observeAuthoritativeStructuredTurnStart(
     provisionalTaskStartedAtMs?: number;
     exactUserInputMatch?: boolean;
     sourceSessionId?: string;
+    sourceTurnId?: string;
     isLocal?: boolean;
     restoredFromJournal?: boolean;
   },
@@ -5032,6 +5033,13 @@ function observeAuthoritativeStructuredTurnStart(
     // earlier turn still owns the terminal capture. Adapter write receipts
     // alone cannot prove dequeue; this full-content match can.
     const userUuid = turn.userUuid;
+    if (lastInitConfig?.cliId === 'codex' && lastInitConfig.internalParentWaitEnabled
+      && !lastInitConfig.adoptMode && !codexRpcEngine && !lastInitConfig.existingAppServerEndpoint
+      && cliSessionId && turn.sourceTurnId && codexBridgeRolloutPath
+      && currentBotmuxTurnId === turn.turnId && currentBotmuxDispatchAttempt === turn.dispatchAttempt
+      && !nativeSessionForkPending() && !turnTerminalEmitted(turn.turnId, turn.dispatchAttempt)) {
+      acknowledgeNativeInputConsumed(turn.turnId, 'codex_history_match', cliSessionId, turn.sourceTurnId, turn.dispatchAttempt);
+    }
     const belongsToBoundAntigravityTranscript = !!codexBridgeRolloutPath && !!userUuid
       && (userUuid.startsWith(`${codexBridgeRolloutPath}:`)
         || (userUuid.startsWith(`${codexBridgeRolloutPath}#antigravity-generation-`)
@@ -26064,6 +26072,12 @@ function codexBridgeIngest(opts: {
   }
   if (structuredBridgeIs('codex')) {
     const codex = result as CodexDrainResult;
+    if (lastInitConfig?.internalParentWaitEnabled && !codexRpcEngine && workerSessionEventScope) {
+      const binding = workerSessionEventScope.contextBinding();
+      if (binding) for (const event of codex.events) {
+        internalParentParkControl.codexInterrupted(event, workerSessionEventScope.worker.generation, binding.bindingId);
+      }
+    }
     codexServiceTierTracker.observe(codexBridgeRolloutPath, codex.latestThreadSettings);
     publishActiveRuntime({
       model: codex.latestModel ?? publishedActiveRuntime.model,
