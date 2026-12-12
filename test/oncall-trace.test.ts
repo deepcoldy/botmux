@@ -1053,12 +1053,12 @@ describe('Oncall session trace files', () => {
     const changes = artifact(path, changedRepos[0]!.changesFile);
     expect(changes).toMatchObject({
       head, incomplete: true,
-      diff: expect.stringContaining('+Step two.'),
       untracked: [
         { path: 'new.txt', content: 'untracked fixture' },
         { path: 'private.txt', content: 'api_key = <redacted>' },
       ],
     });
+    expect(changes.diff).toContain('+Step two.');
     expect(changes.diff).toContain('-Step one.');
     expect(changes.diff).not.toContain('Staged step.');
     writeFileSync(join(replay, 'changes.patch'), changes.diff as string);
