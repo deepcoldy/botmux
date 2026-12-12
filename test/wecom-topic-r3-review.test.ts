@@ -1658,3 +1658,42 @@ describe('R19 第27项提示与避让后实际选择器一致', () => {
     for (const c of chunks) expect(Buffer.byteLength(c, 'utf8')).toBeLessThanOrEqual(2900);
   });
 });
+
+describe('R20 超长 beyond-Z key 提示不撑爆字节预算', () => {
+  // 精确 2767 字节：恰好落在「行内 label 回退不触发」的边界（labelBudget=16），
+  // 旧逻辑会把 raw key 复制进提示，把收尾片撑过预算。
+  const longKey = 'z'.repeat(2767);
+  function manyQuestions(qCount: number) {
+    return Array.from({ length: qCount }, (_, qi) => ({
+      prompt: `题${qi}：${'题'.repeat(40)}`,
+      allowCustom: false, multiSelect: false,
+      options: Array.from({ length: 27 }, (_, oi) => {
+        if (oi === 26) return { key: longKey, label: '长第27项' };
+        return { key: `q${qi}o${oi}`, label: `选${oi}` };
+      }),
+    }));
+  }
+
+  it('2767 字节第27项 key：单题所有分片 ≤2900，提示不含 raw key', () => {
+    const snap = {
+      ask: { askId: 'THRESH', nonce: 'n', questions: manyQuestions(1) },
+      origin: { sessionId: 's', turnId: 't' },
+    } as unknown as NativeGatewayAskSnapshot;
+    const chunks = renderWecomAskChunks(snap);
+    for (const c of chunks) expect(Buffer.byteLength(c, 'utf8')).toBeLessThanOrEqual(2900);
+    const all = chunks.join('\n');
+    expect(all).not.toContain('z'.repeat(100)); // 提示/界面都不回显完整长 key
+    expect(all).toContain('#27'); // 紧凑别名
+    expect(parseConstrainedTextAnswer(snap, '#27')).toEqual([[longKey]]);
+  });
+
+  it('20 道含超长第27项的选择题：所有分片 ≤2900（含收尾片）', () => {
+    const snap = {
+      ask: { askId: 'TWENTY', nonce: 'n', questions: manyQuestions(20) },
+      origin: { sessionId: 's', turnId: 't' },
+    } as unknown as NativeGatewayAskSnapshot;
+    const chunks = renderWecomAskChunks(snap);
+    expect(chunks.length).toBeGreaterThan(1);
+    for (const c of chunks) expect(Buffer.byteLength(c, 'utf8')).toBeLessThanOrEqual(2900);
+  });
+});

@@ -348,6 +348,12 @@ function askInstruction(snapshot: NativeGatewayAskSnapshot, hasForm: boolean, qu
 
 /** 单片内一行可用的 UTF-8 字节上限（留表头/行前缀余量）。 */
 const ASK_LINE_MAX_BYTES = WECOM_ASK_CHUNK_MAX_BYTES - 110;
+/**
+ * 第 27+ 项的 key 超过该字节数时，界面选择器与提示示例都改用紧凑 #N/#bmxN
+ * 别名，而不是原样展示/回显长 key——否则提示里复制的 raw key 会把收尾片撑过
+ * 平台字节上限（真实长 key 仍可被精确 key 解析）。
+ */
+const LONG_KEY_SELECTOR_MAX_BYTES = 64;
 
 /**
  * 第 oi 项在界面行里实际展示、且用户应照它回复的选择器。与 askQuestionLines
@@ -365,6 +371,9 @@ function optionLineSelector(
   let selector: string;
   if (letter) {
     selector = aliasCollides(letter, options) ? alias : letter;
+  } else if (askUtf8Bytes(o.key) > LONG_KEY_SELECTOR_MAX_BYTES) {
+    // 超长 key 不原样展示（也避免提示回显撑爆分片），用紧凑别名。
+    selector = alias;
   } else {
     selector = o.key;
   }
