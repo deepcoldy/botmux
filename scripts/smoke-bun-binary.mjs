@@ -73,7 +73,8 @@ const DASHBOARD_ONLINE_TIMEOUT_MS = 30_000;
 const DASHBOARD_HTTP_TIMEOUT_MS = 40_000;
 
 const home = mkdtempSync(join(tmpdir(), 'botmux-bun-smoke-'));
-mkdirSync(join(home, '.botmux'), { recursive: true });
+// The dashboard rejects credential directories writable by the caller's group.
+mkdirSync(join(home, '.botmux'), { mode: 0o700 });
 // An EMPTY bot list: the fleet has no bots, but the dashboard is an
 // unconditional supervisor member, so this is exactly the "operator opens the
 // dashboard to add their first bot" state — and it needs no credentials.
