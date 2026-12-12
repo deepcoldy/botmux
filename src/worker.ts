@@ -13390,8 +13390,10 @@ function failPendingAtomcodeControlRequests(status: 'unavailable' | 'error' = 'u
 
 const pendingQoderEffort = new Map<string, string>();
 const pendingQoderConfig = new Set<string>();
+const pendingQoderMode = new Set<string>();
 /** future_only requests remain here until drain emits deferredFinal. */
 const pendingQoderDeferred = new Set<string>();
+const pendingQoderDeferredMode = new Set<string>();
 
 function failPendingQoderControlRequests(status: 'error' | 'unavailable' = 'error'): void {
   if (pendingQoderEffort.size > 0) {
@@ -13408,6 +13410,13 @@ function failPendingQoderControlRequests(status: 'error' | 'unavailable' = 'erro
       send({ type: 'qoder_config_result', requestId, status });
     }
   }
+  if (typeof pendingQoderMode !== 'undefined' && pendingQoderMode.size > 0) {
+    const modeIds = [...pendingQoderMode];
+    pendingQoderMode.clear();
+    for (const requestId of modeIds) {
+      send({ type: 'qoder_mode_result', requestId, status });
+    }
+  }
   if (pendingQoderDeferred.size > 0) {
     const deferredIds = [...pendingQoderDeferred];
     pendingQoderDeferred.clear();
@@ -13415,6 +13424,16 @@ function failPendingQoderControlRequests(status: 'error' | 'unavailable' = 'erro
       send({
         type: 'qoder_config_result', requestId, status, deferredFinal: true,
         reason: 'Qoder runner exited before deferred configuration settled.',
+      });
+    }
+  }
+  if (typeof pendingQoderDeferredMode !== 'undefined' && pendingQoderDeferredMode.size > 0) {
+    const deferredModeIds = [...pendingQoderDeferredMode];
+    pendingQoderDeferredMode.clear();
+    for (const requestId of deferredModeIds) {
+      send({
+        type: 'qoder_mode_result', requestId, status, deferredFinal: true,
+        reason: 'Qoder runner exited before deferred mode switch settled.',
       });
     }
   }
@@ -34130,6 +34149,38 @@ async function handleTrustedCodexAppMarker(
       ...(typeof payload.observedModel === 'string' ? { observedModel: payload.observedModel } : {}),
       ...(payload.observedReasoningEffort !== undefined
         ? { observedReasoningEffort: payload.observedReasoningEffort as string | null } : {}),
+    });
+    return true;
+  }
+  if (kind === 'mode_result' && acpRuntimeCliId === 'qodercli') {
+    const validModes = new Set(['default', 'acceptEdits', 'auto', 'dontAsk', 'yolo']);
+    if (typeof payload.requestId !== 'string'
+      || !['applied', 'future_only', 'invalid', 'unavailable', 'error', 'superseded'].includes(String(payload.status))
+      || (payload.mode !== undefined && (typeof payload.mode !== 'string' || !validModes.has(payload.mode)))
+      || (payload.choices !== undefined && (!Array.isArray(payload.choices)
+        || !payload.choices.every(choice => typeof choice === 'string')))
+      || (payload.reason !== undefined && typeof payload.reason !== 'string')
+      || (payload.deferredFinal !== undefined && payload.deferredFinal !== true)
+      || (payload.deferredFinal === true && payload.status === 'future_only')
+      || (payload.rollback !== undefined && !['succeeded', 'failed'].includes(String(payload.rollback)))
+      || (payload.observedMode !== undefined && (typeof payload.observedMode !== 'string' || payload.observedMode.length > 64))) return false;
+    const deferredFinal = payload.deferredFinal === true;
+    if (deferredFinal
+      ? !pendingQoderDeferredMode.has(payload.requestId)
+      : !pendingQoderMode.has(payload.requestId)) return false;
+    pendingQoderMode.delete(payload.requestId);
+    if (payload.status === 'future_only') pendingQoderDeferredMode.add(payload.requestId);
+    if (deferredFinal) pendingQoderDeferredMode.delete(payload.requestId);
+    send({
+      type: 'qoder_mode_result',
+      requestId: payload.requestId,
+      status: payload.status as import('./types.js').QoderModeResult['status'],
+      ...(typeof payload.mode === 'string' ? { mode: payload.mode as import('./services/qoder-acp.js').QoderAcpModeId } : {}),
+      ...(payload.choices ? { choices: payload.choices as string[] } : {}),
+      ...(typeof payload.reason === 'string' ? { reason: payload.reason } : {}),
+      ...(payload.deferredFinal === true ? { deferredFinal: true as const } : {}),
+      ...(typeof payload.rollback === 'string' ? { rollback: payload.rollback as 'succeeded' | 'failed' } : {}),
+      ...(typeof payload.observedMode === 'string' ? { observedMode: payload.observedMode } : {}),
     });
     return true;
   }
@@ -61545,7 +61596,9 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       } catch { /* backend is already gone */ }
       pendingQoderEffort.delete(msg.requestId);
       pendingQoderConfig.delete(msg.requestId);
+      if (typeof pendingQoderMode !== 'undefined') pendingQoderMode.delete(msg.requestId);
       pendingQoderDeferred.delete(msg.requestId);
+      if (typeof pendingQoderDeferredMode !== 'undefined') pendingQoderDeferredMode.delete(msg.requestId);
       break;
     }
 
@@ -61608,6 +61661,37 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         }
       } catch {
         send({ type: 'qoder_config_result', requestId: msg.requestId, status: 'error' });
+      }
+      break;
+    }
+
+    case 'qoder_mode': {
+      if (lastInitConfig?.cliId !== 'qodercli' || !cliAdapter?.runnerFramedInput || !backend
+        || isFlushing || commandLineWritesPending > 0 || cliRestartInProgress || lastInitConfig.adoptMode) {
+        send({ type: 'qoder_mode_result', requestId: msg.requestId, status: 'unavailable' });
+        break;
+      }
+      const frame = Buffer.from(JSON.stringify({
+        type: 'mode',
+        requestId: msg.requestId,
+        mode: msg.mode,
+        ...(msg.awaitApply ? { awaitApply: true } : {}),
+      })).toString('base64');
+      try {
+        if (backend.write(`::botmux-qodercli:${frame}\n`) === false) {
+          send({ type: 'qoder_mode_result', requestId: msg.requestId, status: 'error' });
+        } else {
+          if (pendingQoderMode.size >= 64) {
+            const oldest = pendingQoderMode.values().next().value;
+            if (oldest !== undefined) {
+              pendingQoderMode.delete(oldest);
+              send({ type: 'qoder_mode_result', requestId: oldest, status: 'error' });
+            }
+          }
+          pendingQoderMode.add(msg.requestId);
+        }
+      } catch {
+        send({ type: 'qoder_mode_result', requestId: msg.requestId, status: 'error' });
       }
       break;
     }
@@ -63233,6 +63317,7 @@ function dispatchDaemonMessage(raw: unknown, handle: unknown): unknown {
         if (msg.type === 'codex_app_interrupt' || msg.type === 'codex_app_guide_queue') send({ type: 'codex_app_interrupt_result', requestId: msg.requestId, status: 'stale_turn' });
         if (msg.type === 'qoder_effort') send({ type: 'qoder_effort_result', requestId: msg.requestId, status: 'unavailable' });
         if (msg.type === 'qoder_config') send({ type: 'qoder_config_result', requestId: msg.requestId, status: 'unavailable' });
+        if (msg.type === 'qoder_mode') send({ type: 'qoder_mode_result', requestId: msg.requestId, status: 'unavailable' });
         if (msg.type === 'restart' && msg.attemptId) send({ type: 'restart_result', attemptId: msg.attemptId, status: 'failed', category: 'spawn_failed', untouched: true });
         // codex_app_btw is rejected here, before handleContractDaemonMessage
         // creates its pending/timeout, so the feature's own failure path never
