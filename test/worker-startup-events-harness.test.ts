@@ -11,6 +11,7 @@ import { buildBotmuxLarkNativeSessionTitle } from '../src/core/session-title.js'
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
 import { createOpenCode2Adapter, openCode2ComposerHasDraft } from '../src/adapters/cli/opencode2.js';
 import { decideFirstWriteLiveness } from '../src/utils/input-gate.js';
+import { TerminalRenderer } from '../src/utils/terminal-renderer.js';
 import { pendingInputAllowsTypeAhead } from '../src/utils/pending-input-queue.js';
 import { traexRestoredComposerReady } from '../src/adapters/cli/traex-footer.js';
 import { shouldFenceTraexStartupInput } from '../src/core/traex-startup-input.js';
@@ -309,6 +310,43 @@ describe('opening input settle and first-write liveness gates', () => {
     expect(scope.pendingMessages).toHaveLength(1);
     expect(scope.firstWriteLivenessConfirmed).toBe(false);
     expect(armRecheck).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses a format-preserving PTY renderer snapshot for the OpenCode 2 width check', async () => {
+    const cols = 67;
+    const clipped = `${' '.repeat(23)}┃  Ask anything… "Fix a TODO in the codebase`;
+    const rows = ['other output', `${' '.repeat(23)}┃`, clipped, `${' '.repeat(23)}┃`,
+      `${' '.repeat(23)}┃  Build · Muse`, `╹${'▀'.repeat(cols - 1)}`, 'ctrl+p commands'];
+    const renderer = new TerminalRenderer(cols, rows.length + 2);
+    renderer.write(rows.map(r => r.padEnd(cols, ' ')).join('\r\n'));
+    await renderer.writeAndFlush('');
+
+    const { scope } = workerSubmitHarness();
+    Object.assign(scope, {
+      cliAdapter: { ...createOpenCode2Adapter('/bin/true') },
+      lastInitConfig: { cliId: 'opencode2' },
+      renderer,
+      // PTY has no backend capture viewport; the renderer snapshot is authoritative.
+      backend: {},
+      renderCols: cols,
+      backendScreenEvidenceIsAuthoritativeForMutation: () => false,
+      detectCliStartupBlocker, openCode2ComposerHasDraft,
+    });
+    const screen = loadWorkerFunction<() => { blocked?: boolean }>('firstWriteScreen', scope)();
+    expect(screen.blocked).toBeFalsy();
+
+    // A wide-screen unclosed quote is a real draft and must still block.
+    const wideCols = 120;
+    const draftLine = `${' '.repeat(23)}┃  Ask anything… "please review this`;
+    const wideRows = ['x', `${' '.repeat(23)}┃`, draftLine, `${' '.repeat(23)}┃`,
+      `${' '.repeat(23)}┃  Plan · m`, `╹${'▀'.repeat(wideCols - 1)}`, 'ctrl+p commands'];
+    const wideRenderer = new TerminalRenderer(wideCols, wideRows.length + 2);
+    wideRenderer.write(wideRows.map(r => r.padEnd(wideCols, ' ')).join('\r\n'));
+    await wideRenderer.writeAndFlush('');
+    scope.renderer = wideRenderer;
+    scope.renderCols = wideCols;
+    const wideScreen = loadWorkerFunction<() => { blocked?: boolean }>('firstWriteScreen', scope)();
+    expect(wideScreen.blocked).toBe(true);
   });
 
   it('replaces the first-write recheck on synchronous flush re-entry instead of multiplying timers', async () => {

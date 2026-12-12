@@ -8184,7 +8184,13 @@ function firstWriteScreen(): { viewport: string | undefined; promptVisible: bool
   const pattern = cliAdapter?.readyPattern;
   let viewport: string | undefined;
   if (renderer) {
-    try { viewport = renderer.rawSnapshot(); } catch { viewport = undefined; }
+    try {
+      // OpenCode 2 的草稿/截断判别依赖前导空格与列宽；默认快照会折叠连续空格，
+      // PTY 又没有后端 capture 可还原，故对该 CLI 保留格式。
+      viewport = cliAdapter?.id === 'opencode2'
+        ? renderer.rawSnapshot({ preserveFormatting: true })
+        : renderer.rawSnapshot();
+    } catch { viewport = undefined; }
   }
   const visible = (text: string | undefined): boolean => matchesFirstWritePrompt(pattern, text, cliAdapter?.id);
   // OpenCode 2 可能在首帧页脚之后才绘制弹窗，以当前终端画面为准。

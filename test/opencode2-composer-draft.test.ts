@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { TerminalRenderer } from '../src/utils/terminal-renderer.js';
 import { openCode2ComposerHasDraft } from '../src/adapters/cli/opencode2.js';
 
 // Composer geometry captured from real OpenCode 2.5.1 (tmux capture-pane):
@@ -86,5 +87,33 @@ describe('openCode2ComposerHasDraft', () => {
       'ctrl+p commands',
     ].join('\n');
     expect(openCode2ComposerHasDraft(narrow, narrowWidth)).toBe(false);
+  });
+
+  it('keeps narrow PTY column geometry through a real TerminalRenderer preserveFormatting snapshot', async () => {
+    // Regression: the default rawSnapshot() collapses the 23 leading spaces to 1,
+    // which made the width-aware truncation check misread a clipped placeholder
+    // as a real draft and hang the first message on PTY.
+    const cols = 67;
+    const content = 'Ask anything… "Fix a TODO in the codebase';
+    const contentLine = `${' '.repeat(23)}┃  ${content}`;
+    const rows = [
+      'other output',
+      `${' '.repeat(23)}┃`,
+      contentLine,
+      `${' '.repeat(23)}┃`,
+      `${' '.repeat(23)}┃  Build · Muse`,
+      `╹${'▀'.repeat(cols - 1)}`,
+      'ctrl+p commands',
+    ];
+    const screen = rows.map(r => r.padEnd(cols, ' ')).join('\r\n');
+    const renderer = new TerminalRenderer(cols, rows.length + 2);
+    renderer.write(screen);
+    await renderer.writeAndFlush('');
+    const preserved = renderer.rawSnapshot({ preserveFormatting: true });
+    const collapsed = renderer.rawSnapshot();
+    // The production PTY path must feed the preserved snapshot + renderCols.
+    expect(openCode2ComposerHasDraft(preserved, cols)).toBe(false);
+    // The un-preserved snapshot loses the indent and is the documented trap.
+    expect(openCode2ComposerHasDraft(collapsed, cols)).toBe(true);
   });
 });
