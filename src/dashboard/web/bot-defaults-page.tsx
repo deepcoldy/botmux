@@ -5475,6 +5475,9 @@ export function BotAgentSection(props: {
               ? { reasoningEffort: { mode: 'custom' as const, value: nativeEffort } }
               : {}),
           };
+      // Whether this save explicitly sent the Qoder mode; used to detect an
+      // older daemon whose PUT response omits the field (unconfirmed save).
+      const qoderFieldSent = saveCliId === 'qodercli' && qoderPermissionModeTouched;
       const body = {
         cliId: cliKey,
         ...(codexProfileTouched ? { codexProfile: codexProfile || null } : {}),
@@ -5498,13 +5501,17 @@ export function BotAgentSection(props: {
         ...(saveCliId === 'qodercli' && qoderPermissionModeTouched
           ? { qoderPermissionMode: qoderPermissionMode || null }
           : {}),
-        // Config profile: only when edited (absent = daemon preserves); '' clears.
         ...(cliSupportsConfigDir(saveCliId) && cliConfigDirTouched ? { cliConfigDir: cliConfigDir.trim() || null } : {}),
         ...(runtimeTouched ? { cliRuntime } : {}),
         ...(saveCliId === 'traex' && nativePolicyTouched ? { nativeSubagentRuntime } : {}),
       };
       const res = await sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(bot))}/agent`, body);
       if (currentAgentAppId.current !== providerBotKey(bot)) return;
+      // A daemon that predates qoderPermissionMode accepts the PUT but omits the
+      // field from its response. Treat that as unconfirmed: keep the draft/dirty
+      // and warn instead of showing a successful save that never persisted.
+      const qoderUnconfirmed = qoderFieldSent
+        && res.ok && res.body && !Object.prototype.hasOwnProperty.call(res.body, 'qoderPermissionMode');
       const syncSavedBot = () => patchBot(providerBotKey(bot), {
           cliId: res.body.cliId,
           cliRuntime: res.body.cliRuntime === undefined
@@ -5591,11 +5598,13 @@ export function BotAgentSection(props: {
           // actionable. Malformed/blank entries render as `unknown` rather than
           // silently disappearing.
           residualIdText(summary, tr),
+          // Older daemon accepted the PUT but never persisted the Qoder mode.
+          qoderUnconfirmed ? tr('botDefaults.qoderPermissionModeUnsupportedDaemon') : '',
         ].filter(Boolean);
         const closedText = notes.join(' · ');
         // `hasResidual` (count OR ids), not the count alone — a payload carrying
         // only ids must still lose the green tick.
-        const hadProblem = summary.hasResidual || failedCount > 0;
+        const hadProblem = summary.hasResidual || failedCount > 0 || qoderUnconfirmed;
         setAgentStatus(res.body.availabilityWarning
           ? { text: `⚠️ ${res.body.availabilityWarning}${closedText ? ` · ${closedText}` : ''}` }
           : hadProblem
@@ -5619,9 +5628,12 @@ export function BotAgentSection(props: {
         setDshRuntimeTouched(false);
         // Re-sync the Qoder draft from the authoritative saved value and clear its
         // dirty flag; otherwise a second unrelated save keeps sending the mode and
-        // can clobber a change made through /botconfig in between.
-        setQoderPermissionMode(normalizeQoderPermissionMode(res.body.qoderPermissionMode) ?? '');
-        setQoderPermissionModeTouched(false);
+        // can clobber a change made through /botconfig in between. If the daemon
+        // omitted the field (older build), keep the draft + dirty and warn.
+        if (!qoderUnconfirmed) {
+          setQoderPermissionMode(normalizeQoderPermissionMode(res.body.qoderPermissionMode) ?? '');
+          setQoderPermissionModeTouched(false);
+        }
         setRuntimeTouched(false);
         setCliSelectionTouched(false);
         const savedWrapperCli = res.body.wrapperCli === undefined

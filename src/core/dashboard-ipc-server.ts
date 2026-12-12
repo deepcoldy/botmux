@@ -16353,7 +16353,11 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
   const supportsQoderPermissionMode = selected.cliId === 'qodercli';
   const qoderPermissionModeFieldPresent = Object.prototype.hasOwnProperty.call(body, 'qoderPermissionMode');
   let nextQoderPermissionMode: QoderPermissionMode | undefined;
-  if (qoderPermissionModeFieldPresent && body.qoderPermissionMode !== null && body.qoderPermissionMode !== '') {
+  // Only validate the value for a qoder target. On non-qoder CLIs the field is
+  // always dropped below, so a stray/invalid value must not reject the whole PUT
+  // (e.g. switching away while a stale qoder value is still in the request).
+  if (supportsQoderPermissionMode
+    && qoderPermissionModeFieldPresent && body.qoderPermissionMode !== null && body.qoderPermissionMode !== '') {
     const normalized = normalizeQoderPermissionMode(body.qoderPermissionMode);
     if (!normalized) {
       return jsonRes(res, 400, { ok: false, error: 'invalid_qoder_permission_mode' });
@@ -16493,7 +16497,11 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
 
     // Resolve and validate against the current disk entry before any mutation.
     let codexBrowserCleared = false;
-    let restoredQoderPermissionMode: QoderPermissionMode | undefined;
+    // Authoritative committed values published in onCommitted (commit order),
+    // covering cross-process disk changes to disableCliBypass as well.
+    let committedQoderPermissionMode: QoderPermissionMode | undefined;
+    let committedDisableCliBypass = false;
+    let qoderBypassMemoryPublish = false;
     const r = await rmwBotEntry<{
       error?: string;
       message?: string;
@@ -16871,10 +16879,8 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         );
         if (reconcile.kind === 'mode') {
           entry.qoderPermissionMode = reconcile.mode;
-          restoredQoderPermissionMode = reconcile.mode;
         } else {
           delete entry.qoderPermissionMode;
-          restoredQoderPermissionMode = undefined;
         }
       }
       // dsh-only profile: non-dsh always drops it; on dsh, presence controls
@@ -16900,7 +16906,23 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         // turn）。手动的 pty/tmux/herdr/zellij override 不受影响（它们不是远端后端）。
         delete entry.backendType;
       }
+      // Capture the authoritative committed qoder/bypass state for ordered
+      // memory publication under the lock.
+      committedQoderPermissionMode = normalizeQoderPermissionMode(entry.qoderPermissionMode);
+      committedDisableCliBypass = entry.disableCliBypass === true;
+      qoderBypassMemoryPublish = true;
       return { write: true, result: { nextReasoningEffort, nextServiceTier, nextModelBackendVariant, nextNativeSubagentRuntimeState, nextTraexAutoModel, nextCodexRpcInput, remoteCleared } };
+    }, {
+      onCommitted: () => {
+        if (!qoderBypassMemoryPublish) return;
+        // Publish in commit order so concurrent PUTs cannot apply their
+        // post-lock mirrors out of order; also pick up cross-process edits.
+        // Resolve the live bot here: the handler's `bot` binding is created
+        // only after rmw resolves, so referencing it would hit the TDZ.
+        const committedBot = getBot(larkAppId);
+        committedBot.config.qoderPermissionMode = committedQoderPermissionMode;
+        committedBot.config.disableCliBypass = committedDisableCliBypass;
+      },
     });
     if (!r.ok) return jsonRes(res, 400, { ok: false, error: r.reason });
     if (r.result.error) {
@@ -16952,16 +16974,9 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
     // dsh-only runtime variant: same mirror semantics as turnTimeoutMs.
     if (!supportsDshRuntime) bot.config.dshRuntime = undefined;
     else if (dshRuntimeFieldPresent) bot.config.dshRuntime = nextDshRuntime;
-    if (!supportsQoderPermissionMode) {
-      bot.config.qoderPermissionMode = undefined;
-    } else if (qoderPermissionModeFieldPresent) {
-      bot.config.qoderPermissionMode = nextQoderPermissionMode;
-    } else {
-      // Field absent: always mirror the reconcile result, including undefined,
-      // so a stale in-memory yolo (e.g. disk changed out-of-process to an
-      // illegal value that is now cleared/defaulted) cannot survive the save.
-      bot.config.qoderPermissionMode = restoredQoderPermissionMode;
-    }
+    // qoderPermissionMode / disableCliBypass memory are published in
+    // onCommitted in commit order (and pick up cross-process disk edits); do
+    // not reassign them here post-lock, which could invert under concurrent PUTs.
     if (!supportsDshProfile) bot.config.dshProfile = undefined;
     else if (dshProfileFieldPresent) bot.config.dshProfile = nextDshProfile;
     // Live sessions keep their frozen profile (Session.cliConfigDir); only new

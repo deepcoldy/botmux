@@ -1616,6 +1616,12 @@ export function configWriteFailureText(
     if (spec.configKey === 'cliId') return { text: t('cmd.config.cli_effort_incompatible', undefined, loc), actionable: true };
     if (spec.configKey === 'model') return { text: t('cmd.config.model_effort_incompatible', undefined, loc), actionable: true };
   }
+  if (reason === 'qoder_permission_mode_not_supported') {
+    return { text: t('cmd.config.qoder_mode_not_supported', undefined, loc), actionable: true };
+  }
+  if (reason === 'qoder_permission_mode_blocked_by_disable_cli_bypass') {
+    return { text: t('cmd.config.qoder_mode_blocked_by_bypass', undefined, loc), actionable: true };
+  }
   return { text: t('cmd.config.write_failed', { reason }, loc), actionable: false };
 }
 

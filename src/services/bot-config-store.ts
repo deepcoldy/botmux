@@ -773,12 +773,15 @@ async function applyConfigFieldInternal(
   }
 
   let clearedRemoteOptions: RemoteRunnerModelOptions = {};
-  let clearedQoderPermissionMode = false;
-  let restoredQoderPermissionMode: QoderPermissionMode | undefined;
+  // Authoritative committed qoder value captured under the lock; published to
+  // memory in onCommitted so concurrent writes apply in commit order rather than
+  // in the (possibly inverted) order their post-lock continuations run.
+  let committedQoderPermissionMode: QoderPermissionMode | undefined;
+  let qoderMemoryPublish = false;
   const r = await rmwBotEntry<string | null>(larkAppId, (entry) => {
     clearedRemoteOptions = {};
-    clearedQoderPermissionMode = false;
-    restoredQoderPermissionMode = undefined;
+    committedQoderPermissionMode = undefined;
+    qoderMemoryPublish = false;
     // Snapshot for the pane-argv budget check on env / envUnset below (the
     // callback mutates `entry` in place before the generic write branch).
     const prevEnvLayer = spec.configKey === 'env' || spec.configKey === 'envUnset'
@@ -1109,17 +1112,14 @@ async function applyConfigFieldInternal(
         );
         if (reconcile.kind === 'mode') {
           entry.qoderPermissionMode = reconcile.mode;
-          restoredQoderPermissionMode = reconcile.mode;
         } else {
           delete entry.qoderPermissionMode;
-          restoredQoderPermissionMode = undefined;
         }
       }
     }
     if (spec.configKey === 'disableCliBypass' && nextDisableCliBypass
         && currentQoderPermissionMode && !isQoderPermissionModeAllowed(currentQoderPermissionMode, true)) {
       delete entry.qoderPermissionMode;
-      clearedQoderPermissionMode = true;
     }
     if (clearedRemoteOptions.modelBackendVariant) delete entry.modelBackendVariant;
     if (clearedRemoteOptions.reasoningEffort) delete entry.reasoningEffort;
@@ -1136,9 +1136,16 @@ async function applyConfigFieldInternal(
         hideClosedCardResumeCommand: entry.hideClosedCardResumeCommand === true,
       };
     }
+    // Capture the exact committed qoder value (canonical or absent) for ordered
+    // memory publication in onCommitted.
+    committedQoderPermissionMode = normalizeQoderPermissionMode(entry.qoderPermissionMode);
+    qoderMemoryPublish = true;
     return { write: true, result: null };
   }, {
     onCommitted: () => {
+      if (qoderMemoryPublish) {
+        getBot(larkAppId).config.qoderPermissionMode = committedQoderPermissionMode;
+      }
       if (isClosedCardPrivacy) {
         const currentBot = getBot(larkAppId);
         currentBot.config.hideClosedCardWorkingDir = committedClosedCardPrivacy!.hideClosedCardWorkingDir || undefined;
@@ -1172,7 +1179,7 @@ async function applyConfigFieldInternal(
     bot.config.cliLaunchMode = cliSelection.cliLaunchMode;
     // Keep the in-memory config identical to what was persisted above.
     dropConfiguredCliRuntime(bot.config, adapterChanged);
-  } else if (effective === null) {
+  } else if (effective === null && spec.configKey !== 'qoderPermissionMode') {
     (bot.config as any)[spec.configKey] = undefined;
   } else if (spec.kind === 'boolean') {
     (bot.config as any)[spec.configKey] = spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard' || spec.configKey === 'botToBotSerialInput'
@@ -1182,7 +1189,8 @@ async function applyConfigFieldInternal(
   } else if (spec.kind === 'json') {
     (bot.config as any)[spec.configKey] = effective;
   } else if (spec.configKey === 'qoderPermissionMode') {
-    bot.config.qoderPermissionMode = normalizeQoderPermissionMode(effective);
+    // Memory is published in commit order via onCommitted (see above); assigning
+    // here post-lock could apply an older call after a newer concurrent commit.
   } else {
     (bot.config as any)[spec.configKey] = effective;
   }
@@ -1195,18 +1203,7 @@ async function applyConfigFieldInternal(
   if (spec.configKey === 'cliId' && !isBackendVariantCliId(bot.config.cliId)) {
     bot.config.modelBackendVariant = undefined;
   }
-  if (spec.configKey === 'cliId') {
-    if (bot.config.cliId !== 'qodercli') {
-      bot.config.qoderPermissionMode = undefined;
-    } else {
-      // Match the persisted reconcile above: restore a retained valid mode so
-      // pre-restart sessions use the same value as a post-reload daemon.
-      bot.config.qoderPermissionMode = restoredQoderPermissionMode;
-    }
-  }
-  if (clearedQoderPermissionMode) {
-    bot.config.qoderPermissionMode = undefined;
-  }
+  // qoderPermissionMode memory is published in onCommitted in commit order.
   if (clearedRemoteOptions.modelBackendVariant) bot.config.modelBackendVariant = undefined;
   if (clearedRemoteOptions.reasoningEffort) bot.config.reasoningEffort = undefined;
   const cleared = formatClearedRemoteRunnerOptions(clearedRemoteOptions) ? clearedRemoteOptions : undefined;

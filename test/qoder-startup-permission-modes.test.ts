@@ -642,6 +642,32 @@ describe('bot-config-store (/botconfig) qoderPermissionMode invariants', () => {
     }
   });
 
+  it('keeps in-memory qoder mode aligned with disk under concurrent writes (commit order)', async () => {
+    const dir = makeTempDir('botmux-qoder-concurrent-');
+    const configPath = join(dir, 'bots.json');
+    const appId = 'test_qoder_concurrent';
+    setTempBotsConfig(configPath);
+    writeFileSync(configPath, JSON.stringify([
+      { larkAppId: appId, larkAppSecret: 'secret', cliId: 'qodercli' },
+    ], null, 2));
+    for (const cfg of loadBotConfigs()) registerBot(cfg);
+    const modeSpec = findConfigField('qoderPermissionMode')!;
+
+    // Many interleaved commits; the file lock orders disk commits. Memory must
+    // follow that same commit order (published in onCommitted), never an older
+    // post-lock continuation winning after a newer commit.
+    const modes = Array.from({ length: 24 }, (_, i) => (i % 2 === 0 ? 'auto' : 'acceptEdits'));
+    const results = await Promise.all(modes.map(mode => applyConfigField(appId, modeSpec, mode)));
+    expect(results.every(r => r.ok)).toBe(true);
+
+    const disk = JSON.parse(readFileSync(configPath, 'utf8'))[0].qoderPermissionMode;
+    const memory = getBot(appId).config.qoderPermissionMode;
+    // Commit order is scheduler-dependent; the invariant is that memory follows
+    // the actual last committed disk value (never an older inverted mirror).
+    expect(['auto', 'acceptEdits']).toContain(disk);
+    expect(memory).toBe(disk);
+  });
+
   it('omits qoderPermissionMode from /botconfig snapshot for non-qoder bots but shows it for qoder', () => {
     const dir = makeTempDir('botmux-qoder-snapshot-');
     const configPath = join(dir, 'bots.json');
@@ -906,6 +932,70 @@ describe('dashboard PUT /api/bot-agent tri-state and bot-defaults UI projection'
     const body = await res.json();
     expect(body).toMatchObject({ ok: true, qoderPermissionMode: null });
     expect(getBot(appId).config.qoderPermissionMode).toBeUndefined();
+  });
+
+  it('picks up an out-of-process disableCliBypass change in the response and memory on a model-only PUT', async () => {
+    const dir = makeTempDir('botmux-qoder-ipc-bypass-stale-');
+    const configPath = join(dir, 'bots.json');
+    const appId = 'test_qoder_restore_ipc_bypass';
+    setTempBotsConfig(configPath);
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: appId,
+      larkAppSecret: 'secret',
+      cliId: 'qodercli',
+      disableCliBypass: false,
+      qoderPermissionMode: 'yolo',
+    }], null, 2));
+    for (const cfg of loadBotConfigs()) registerBot(cfg);
+    expect(getBot(appId).config.disableCliBypass).toBe(false);
+    // Cross-process enable of the ceiling, without reloading registry memory.
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: appId,
+      larkAppSecret: 'secret',
+      cliId: 'qodercli',
+      disableCliBypass: true,
+      qoderPermissionMode: 'yolo',
+    }], null, 2));
+
+    setLarkAppId(appId);
+    activeIpcHandle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+    const agentUrl = `http://127.0.0.1:${activeIpcHandle.port}/api/bot-agent`;
+    const res = await fetch(agentUrl, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cliId: 'qodercli', model: '' }),
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toMatchObject({ ok: true, disableCliBypass: true });
+    expect(getBot(appId).config.disableCliBypass).toBe(true);
+    // The locked entry's yolo under bypass is reconciled/removed on disk.
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].qoderPermissionMode).toBeUndefined();
+  });
+
+  it('ignores an invalid qoder value when the PUT targets a non-qoder CLI', async () => {
+    const dir = makeTempDir('botmux-qoder-ipc-nonqoder-invalid-');
+    const configPath = join(dir, 'bots.json');
+    const appId = 'test_qoder_ipc_nonqoder_invalid';
+    setTempBotsConfig(configPath);
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: appId,
+      larkAppSecret: 'secret',
+      cliId: 'qodercli',
+    }], null, 2));
+    for (const cfg of loadBotConfigs()) registerBot(cfg);
+    setLarkAppId(appId);
+    activeIpcHandle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+    const agentUrl = `http://127.0.0.1:${activeIpcHandle.port}/api/bot-agent`;
+    // Switch to claude-code while carrying an invalid qoder value: must not 400.
+    const res = await fetch(agentUrl, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cliId: 'claude-code', model: '', qoderPermissionMode: 'acceptEdit' }),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ ok: true, cliId: 'claude-code' });
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].qoderPermissionMode).toBeUndefined();
   });
 
   it('projects qoderPermissionMode and disableCliBypass into bot-payload and bot-defaults UI helpers', () => {

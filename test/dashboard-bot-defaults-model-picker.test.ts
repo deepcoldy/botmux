@@ -1279,4 +1279,77 @@ describe('BotAgentSection qoderPermissionMode dirty flag resets after save', () 
     expect(saveBodies).toHaveLength(2);
     expect(Object.prototype.hasOwnProperty.call(saveBodies[1], 'qoderPermissionMode')).toBe(false);
   });
+
+  it('keeps the Qoder draft dirty and re-sends it when an older daemon omits the field from the response', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'dashboard-qoder-old-daemon-'));
+    configPath = join(dir, 'bots.json');
+    vi.stubEnv('BOTS_CONFIG', configPath);
+    writeFileSync(configPath, JSON.stringify([
+      { larkAppId: appId, larkAppSecret: 'fixture', cliId: 'qodercli' },
+    ]));
+    loadBotConfigs().forEach(registerBot);
+    setLarkAppId(appId);
+    server = await startIpcServer({ host: '127.0.0.1', port: 0 });
+    const base = `http://127.0.0.1:${server.port}`;
+    let finishSave: ((result: { status: number; body: unknown }) => void) | undefined;
+    vi.stubGlobal('fetch', (async (url: string, init?: RequestInit) => {
+      const path = String(url);
+      if (path === `/api/bots/${appId}/agent` && init?.method === 'PUT') {
+        saveBodies.push(JSON.parse(String(init.body)));
+        const response = await originalFetch(`${base}/api/bot-agent`, init);
+        // Simulate an older daemon that accepts the PUT but never returns the
+        // qoderPermissionMode field.
+        const json = await response.json();
+        delete json.qoderPermissionMode;
+        const stripped = new Response(JSON.stringify(json), {
+          status: response.status,
+          headers: { 'content-type': 'application/json' },
+        });
+        finishSave?.({ status: stripped.status, body: json });
+        return stripped;
+      }
+      if (path.startsWith('/api/cli-options/models')) {
+        return new Response(JSON.stringify({ models: [] }), { status: 200 });
+      }
+      if (path.startsWith('/api/cli-options/availability')) {
+        return new Response(JSON.stringify({ status: 'unknown' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as typeof fetch);
+
+    const bot = loadBotConfigs()[0]!;
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(BotAgentSection, {
+        bot: { ...bot, agentSelectionKey: bot.cliId } as BotDefaultsRow,
+        sessionFallback: bot.cliId!,
+        cliState: {
+          options: [{ id: 'qodercli', label: 'qodercli', modelChoices: [] }],
+          ttadkModelDefault: '',
+          ttadkModelSuggestions: [],
+        },
+        patchBot: () => undefined,
+      }));
+    });
+
+    const qoderMenu = () => renderer!.root.findByProps({ id: 'bd-menu-agentQoderPermissionMode' });
+    act(() => qoderMenu().props.onChange('acceptEdits'));
+
+    let completed = new Promise<{ status: number; body: unknown }>(resolve => { finishSave = resolve; });
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-action': 'save-agent' }).props.onClick();
+      expect(await completed).toMatchObject({ status: 200, body: { ok: true } });
+    });
+    expect(saveBodies).toHaveLength(1);
+    expect(saveBodies[0]).toMatchObject({ qoderPermissionMode: 'acceptEdits' });
+
+    // The field was not confirmed by the daemon: dirty stays set, so a second
+    // save must carry the mode again instead of silently dropping it.
+    completed = new Promise(resolve => { finishSave = resolve; });
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-action': 'save-agent' }).props.onClick();
+      expect(await completed).toMatchObject({ status: 200, body: { ok: true } });
+    });
+    expect(saveBodies).toHaveLength(2);
+    expect(saveBodies[1]).toMatchObject({ qoderPermissionMode: 'acceptEdits' });
+  });
 });
