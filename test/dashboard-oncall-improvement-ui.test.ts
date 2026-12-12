@@ -4,6 +4,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { OncallImprovementSection, OncallWorkspaceOverview, WorkingDirSection } from '../src/dashboard/web/bot-defaults-page.js';
 import { t } from '../src/dashboard/web/ui.js';
 import { BotProfileRequestContext } from '../src/dashboard/web/wecom-bot-config.js';
+import type { AuthorizationDiagnostics } from '../src/services/oncall-improvement/authorization-diagnostics.js';
+import type { OncallSelfImprovementConfig } from '../src/services/oncall-improvement/policy.js';
 
 const bot = { larkAppId: 'cli_fixture', cliId: 'codex', botName: 'Fixture', defaultOncall: { enabled: true, workingDir: '/tmp' } } as Parameters<typeof OncallImprovementSection>[0]['bot'];
 
@@ -113,7 +115,7 @@ it('checks and authorizes the unsaved draft, then rechecks once on focus', async
     const path = String(input);
     if (path.endsWith('/repair-permissions')) {
       missingAppScope = false;
-      return Response.json({ ok: true, state: 'published', readiness: { state: 'user_authorization_required', source: 'local' } });
+      return Response.json({ ok: true, state: 'published', canAuthorize: true, readiness: { state: 'user_authorization_required', source: 'local' } });
     }
     if (path.endsWith('/authorize')) return Response.json({
       readiness: { state: 'user_authorization_required', source: 'local' }, authUrl,
@@ -136,9 +138,6 @@ it('checks and authorizes the unsaved draft, then rechecks once on focus', async
     expect(renderer!.root.findAllByType('code').some(node => node.children.includes(redirectUrl))).toBe(true);
     expect(renderer!.root.findAllByType('button').some(node => node.children.includes(t('botDefaults.oncallV2Consent')))).toBe(false);
     await act(async () => { button('oncallV2Repair').props.onClick(); });
-    expect(button('oncallV2Consent').props.disabled).toBe(false);
-    expect(renderer!.root.findAllByProps({ role: 'status' }).filter(node => node.children.includes(t('botDefaults.oncallV2RepairSuccess.published')))).toHaveLength(1);
-    await act(async () => { button('oncallV2Consent').props.onClick(); });
     expect(open).toHaveBeenCalledWith(authUrl, '_blank', 'noopener,noreferrer');
     expect(renderer!.root.findByProps({ href: authUrl })).toBeDefined();
     await act(async () => { browser.dispatchEvent(new Event('focus')); });
@@ -205,6 +204,177 @@ it('does not check authorization in the background until Oncall is open or the s
   expect(fetcher.mock.calls.some(([url]) => url.endsWith('/check'))).toBe(false);
   await act(async () => { mounted!.update(createElement(OncallImprovementSection, { ...props, active: true })); });
   expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/check'))).toHaveLength(1);
+});
+
+function renderedText(node: ReactTestInstance): string {
+  return node.children.map(child => typeof child === 'string' ? child : renderedText(child)).join('');
+}
+
+function improvementButton(root: ReactTestInstance, key: string): ReactTestInstance {
+  const button = root.findAllByType('button').find(node => renderedText(node) === t(`botDefaults.${key}`));
+  if (!button) throw new Error(`Missing Oncall button: ${key}`);
+  return button;
+}
+
+function collectionSection(root: ReactTestInstance) {
+  return root.findByProps({ 'aria-label': t('botDefaults.oncallImproveCollection') });
+}
+
+function accessSection(root: ReactTestInstance) {
+  return root.findByProps({ 'aria-label': t('botDefaults.oncallImproveAccessTitle') });
+}
+
+function permissionItems(root: ReactTestInstance) {
+  const list = accessSection(root).findByProps({ role: 'list', 'aria-label': t('botDefaults.oncallImproveChecklist') });
+  return list.findAllByType('li').map(renderedText);
+}
+
+function permissionItem(step: string, value = 'Granted') {
+  return t(`botDefaults.oncallImproveChecklist${step}`) + t(`botDefaults.oncallImproveChecklist${value}`);
+}
+
+const healthyDiagnostics = {
+  appPermissions: { status: 'granted', scopes: [] },
+  redirect: { status: 'configured', url: 'http://127.0.0.1:9768/callback', settingsUrl: null },
+  publication: { status: 'published' },
+} satisfies AuthorizationDiagnostics;
+
+it.each([true, false])('separates an empty collection from follow consent (missing invitation grant: %s)', async missing => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const readiness = { state: 'no_oncall_groups', source: 'local', missingFollowScopes: missing ? ['im:chat.members:write_only'] : [] };
+  const fetcher = vi.fn(async (url: string) => Response.json(url.endsWith('/check')
+    ? { readiness, diagnostics: healthyDiagnostics } : { config: null, candidates: [], proposals: [] }));
+  vi.stubGlobal('fetch', fetcher);
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+    bot: { ...bot, ownerGroupFollow: { enabled: true } }, active: true, patchBot: vi.fn(), onSummary: vi.fn(),
+  })); });
+  const root = mounted!.root;
+  expect(permissionItems(root)).toEqual([
+    permissionItem('Messages'), permissionItem('Groups'), permissionItem('Invite', missing ? 'Pending' : 'Granted'),
+  ]);
+  expect(renderedText(accessSection(root)).includes(t('botDefaults.oncallImproveAllGranted'))).toBe(!missing);
+  expect(renderedText(collectionSection(root))).toContain(t('botDefaults.oncallImproveNoOncallGroups'));
+  expect(improvementButton(root, 'oncallV2RunOnce').props.disabled).toBe(true);
+  if (missing) {
+    await act(async () => { improvementButton(accessSection(root), 'oncallImproveCompleteAccess').props.onClick(); });
+    expect(fetcher.mock.calls.some(([url]) => url.endsWith('/authorize'))).toBe(true);
+  } else {
+    expect(fetcher.mock.calls.some(([url]) => url.endsWith('/authorize'))).toBe(false);
+  }
+});
+
+it('guides a bot with no Oncall groups to check an unsaved all-groups draft', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/check')) {
+      const { config } = JSON.parse(String(init?.body));
+      return Response.json({
+        readiness: { state: config.expansion?.kind === 'all' ? 'no_expansion_groups' : 'no_oncall_groups', source: 'local' },
+        diagnostics: healthyDiagnostics,
+      });
+    }
+    return Response.json({ config: null, candidates: [], proposals: [] });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  const patchBot = vi.fn();
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+    bot, active: true, patchBot, onSummary: vi.fn(),
+  })); });
+  const root = mounted!.root;
+  const check = () => improvementButton(root, 'oncallImproveCheck');
+
+  expect(renderedText(collectionSection(root))).toContain(t('botDefaults.oncallImproveNoOncallGroups'));
+  expect(renderedText(accessSection(root))).toContain(t('botDefaults.oncallImproveAllGranted'));
+  expect(permissionItems(root)).toEqual([permissionItem('Messages')]);
+  expect(collectionSection(root).findAllByType('button')).toEqual([improvementButton(root, 'oncallImproveUseAllGroups')]);
+  expect(check().props.disabled).toBe(false);
+  expect(improvementButton(root, 'oncallImproveReauthorize').props.disabled).toBe(false);
+
+  const submittedRequests = () => fetcher.mock.calls.filter(([, init]) => init?.method === 'POST' || init?.method === 'PUT');
+  expect(submittedRequests()).toHaveLength(1);
+  expect(JSON.parse(String(submittedRequests()[0]?.[1]?.body)).config).not.toHaveProperty('expansion');
+  await act(async () => { improvementButton(root, 'oncallImproveUseAllGroups').props.onClick(); });
+  expect(patchBot).not.toHaveBeenCalled();
+  expect(submittedRequests()).toHaveLength(2);
+  const [url, init] = submittedRequests()[1]!;
+  expect(url).toMatch(/\/check$/);
+  expect(init?.method).toBe('POST');
+  expect(JSON.parse(String(init?.body))).toMatchObject({ config: { expansion: { kind: 'all' } } });
+  expect(renderedText(collectionSection(root))).toContain(t('botDefaults.oncallImproveNoExpansionGroups'));
+  expect(permissionItems(root)).toEqual([permissionItem('Messages'), permissionItem('Groups')]);
+  expect(patchBot).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['no_oncall_groups', 'oncallImproveNoOncallGroups'],
+  ['no_expansion_groups', 'oncallImproveNoExpansionGroups'],
+  ['group_history_unavailable', 'oncallImproveNoHistory'],
+  ['temporarily_unavailable', 'oncallImproveUnavailable'],
+])('shows %s and withholds the saved schedule from the summary until ready', async (state, headingKey) => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const config: OncallSelfImprovementConfig = {
+    enabled: true, time: '22:00', timezone: 'UTC', teamRole: true, analyzer: { kind: 'isolated-cli' }, skillPaths: [],
+    expansion: state === 'no_expansion_groups' ? { kind: 'all' } : undefined,
+  };
+  let currentState = state;
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    const readiness = { state: currentState, source: 'local' };
+    if (url.endsWith('/check')) return Response.json({ readiness });
+    return Response.json({ config, available: true, readiness, candidates: [], proposals: [] });
+  }));
+  type OnSummary = NonNullable<Parameters<typeof OncallImprovementSection>[0]['onSummary']>;
+  const onSummary = vi.fn<OnSummary>();
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+    bot: { ...bot, oncallSelfImprovement: config }, active: true, patchBot: vi.fn(), onSummary,
+  })); });
+  const root = mounted!.root;
+  const section = state === 'temporarily_unavailable' ? accessSection(root) : collectionSection(root);
+  expect(renderedText(section)).toContain(t(`botDefaults.${headingKey}`));
+  expect(renderedText(accessSection(root))).not.toContain(t('botDefaults.oncallImproveAllGranted'));
+  const summaryKey = state.startsWith('no_') ? 'oncallImproveSummaryWaiting'
+    : state === 'group_history_unavailable' ? 'oncallImproveNoHistory' : 'oncallImproveSummaryPending';
+  expect(onSummary).toHaveBeenLastCalledWith({ tone: 'warn', value: t(`botDefaults.${summaryKey}`) });
+  expect(onSummary.mock.calls.map(([summary]) => summary?.value).join(' ')).not.toContain(config.time);
+
+  currentState = 'ready';
+  const retry = state === 'group_history_unavailable' ? improvementButton(section, 'oncallImproveRetryHistory')
+    : improvementButton(root, 'oncallImproveCheck');
+  await act(async () => { retry.props.onClick(); });
+  expect(root.findAllByProps({ 'aria-label': t('botDefaults.oncallImproveCollection') })).toHaveLength(0);
+  expect(onSummary).toHaveBeenLastCalledWith({ tone: 'ready', value: t('botDefaults.oncallV2SummaryTime', { time: config.time }) });
+});
+
+it.each([
+  ['app permissions', { ...healthyDiagnostics, appPermissions: { status: 'missing', scopes: [{
+    scope: 'im:message.group_msg:get_as_user', status: 'missing', name: { zh: '群消息', en: 'Group messages' }, url: null,
+  }] } }],
+  ['callback', { ...healthyDiagnostics, redirect: { ...healthyDiagnostics.redirect, status: 'missing' } }],
+  ['publication', { ...healthyDiagnostics, publication: { status: 'unpublished' } }],
+] satisfies Array<[string, AuthorizationDiagnostics]>)('can recheck %s while the diagnostics stay collapsed', async (_blocker, diagnostics) => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  let repaired = false;
+  const fetcher = vi.fn(async (url: string, _init?: RequestInit) => {
+    if (url.endsWith('/check')) return Response.json(repaired
+      ? { readiness: { state: 'ready', source: 'local' }, diagnostics: healthyDiagnostics }
+      : { readiness: { state: 'user_authorization_required', source: 'local' }, diagnostics });
+    return Response.json({ config: null, candidates: [], proposals: [] });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot, active: true, patchBot: vi.fn() })); });
+  const root = mounted!.root;
+  await act(async () => { improvementButton(root, 'oncallImproveCheck').props.onClick(); });
+  const details = root.findAllByType('details').find(node => node.findAllByType('summary')
+    .some(summary => renderedText(summary) === t('botDefaults.oncallV2Diagnostics')));
+  expect(details).toBeDefined();
+  expect(details?.props.open).toBeFalsy();
+  const recheck = improvementButton(root, 'oncallImproveRecheck');
+  expect(recheck.props.disabled).toBe(false);
+  expect(details?.findAllByType('button').includes(recheck)).toBe(false);
+
+  repaired = true;
+  await act(async () => { recheck.props.onClick(); });
+  expect(fetcher.mock.calls.filter(([url, init]) => url.endsWith('/check') && init?.method === 'POST')).toHaveLength(2);
+  expect(root.findAllByType('span').some(node => node.children.includes(t('botDefaults.oncallV2Authorized')))).toBe(true);
 });
 
 it('supports pasting a remote 127.0.0.1 callback URL to complete authorization and shows exchange errors', async () => {
@@ -781,6 +951,51 @@ it.each([true, false, undefined])('keeps the latest run result accurate on older
   expect(doneCards()).toHaveLength(runHasProposal === false ? 1 : 0);
 });
 
+it('offers follow consent without blocking an authorized review or expanding its scope', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const config: OncallSelfImprovementConfig = {
+    enabled: true, time: '18:00', timezone: 'UTC', analyzer: { kind: 'isolated-cli' }, teamRole: true, skillPaths: [],
+  };
+  const readiness = { state: 'ready', source: 'local', missingFollowScopes: ['im:chat.members:write_only'] };
+  const fetcher = vi.fn(async (_url: string, _init?: RequestInit) => Response.json({
+    config, readiness, diagnostics: healthyDiagnostics, candidates: [], proposals: [],
+  }));
+  vi.stubGlobal('fetch', fetcher);
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+    bot: { ...bot, oncallSelfImprovement: config, ownerGroupFollow: { enabled: true } }, active: true, patchBot: vi.fn(),
+  })); });
+  const root = mounted!.root;
+  expect(improvementButton(root, 'oncallV2RunOnce').props.disabled).toBe(false);
+  expect(permissionItems(root)).toEqual([
+    permissionItem('Messages'), permissionItem('Groups'), permissionItem('Invite', 'Pending'),
+  ]);
+  await act(async () => { improvementButton(root, 'oncallImproveCompleteAccess').props.onClick(); });
+  const posts = fetcher.mock.calls.filter(([, init]) => init?.method === 'POST');
+  expect(posts.map(([url]) => url.split('/').at(-1))).toEqual(['authorize']);
+  expect(JSON.parse(String(posts[0]![1]!.body)).config).not.toHaveProperty('expansion');
+});
+
+it('can start consent during a slow background check and ignores its stale result', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  let release!: (response: Response) => void;
+  const slow = new Promise<Response>(resolve => { release = resolve; });
+  const authUrl = 'https://accounts.example.test/authorize';
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url.endsWith('/check')) return slow;
+    if (url.endsWith('/authorize')) return Response.json({ readiness: { state: 'user_authorization_required' }, authUrl });
+    return Response.json({ config: null, candidates: [], proposals: [] });
+  }));
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+    bot, active: true, patchBot: vi.fn(), onSummary: vi.fn(),
+  })); });
+  const root = mounted!.root;
+  const consent = improvementButton(root, 'oncallV2Consent');
+  expect(consent.props.disabled).toBe(false);
+  await act(async () => { consent.props.onClick(); });
+  await act(async () => { release(Response.json({ readiness: { state: 'ready' } })); });
+  expect(root.findByProps({ href: authUrl })).toBeDefined();
+});
+
 it('saves and clears source registry commands in Advanced settings', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const config = { enabled: true, time: '22:00', timezone: 'UTC', teamRole: true,
@@ -816,4 +1031,41 @@ it('saves and clears source registry commands in Advanced settings', async () =>
   await edit('');
   await act(async () => save().props.onClick());
   expect(saved.skillRegistries).toBeUndefined();
+});
+
+it('pairs diagnostics with the same snapshot as the winning readiness', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const config: OncallSelfImprovementConfig = {
+    enabled: true, time: '18:00', timezone: 'UTC', analyzer: { kind: 'isolated-cli' }, teamRole: true, skillPaths: [],
+  };
+  // The late /check is older and carries stale missing-app diagnostics; the
+  // newer GET poll reports ready and, like production status(), has no diagnostics.
+  const olderCheck = { state: 'app_permissions_required', source: 'local', checkedAt: 1000 };
+  const newerPoll = { state: 'ready', source: 'local', checkedAt: 2000 };
+  const staleDiagnostics = {
+    appPermissions: { status: 'missing', scopes: [] },
+    redirect: { status: 'configured', url: null, settingsUrl: null },
+    publication: { status: 'published' },
+  } satisfies AuthorizationDiagnostics;
+  let releaseCheck!: (response: Response) => void;
+  const checkPromise = new Promise<Response>(resolve => { releaseCheck = resolve; });
+  const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+    if ((init?.method ?? 'GET') === 'POST' && String(url).endsWith('/check')) return checkPromise;
+    return Response.json({ ok: true, config, readiness: newerPoll, candidates: [], proposals: [] });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  await act(async () => {
+    mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+      bot: { ...bot, oncallSelfImprovement: config }, active: true, patchBot: vi.fn(), onSummary: vi.fn(),
+    }));
+  });
+  await vi.waitFor(() => expect(fetcher).toHaveBeenCalled());
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  await act(async () => {
+    releaseCheck(Response.json({ ok: true, readiness: olderCheck, diagnostics: staleDiagnostics }));
+    await checkPromise;
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+  const root = mounted!.root;
+  expect(improvementButton(root, 'oncallV2RunOnce').props.disabled).toBe(false);
 });
