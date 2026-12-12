@@ -1434,4 +1434,120 @@ describe('task board card groupBy originThread', () => {
       expect(bigJson).toContain(`并行项目 ${g}`);
     }
   });
+
+  it('hides dispatch thread links belonging only to done/closed descendants across all layouts & grouping modes without hiding origin, shared active, or unrelated threads', () => {
+    const items = [
+      // Parent #9: has origin omt_root9 + done child #15 dispatch (omt_done15) + closed grandchild #16 dispatch (omt_closed16) + shared dispatch (omt_shared_active)
+      entryWith(9, {
+        title: 'qinglv-town 主控',
+        state: 'active',
+        links: [
+          { kind: 'thread', ref: 'oc_steward/omt_root9', label: '管家群对话' },
+          { kind: 'thread', ref: 'oc_exec/omt_done15', label: '已完成波次15' },
+          { kind: 'thread', ref: 'oc_exec/omt_closed16', label: '已关闭波次16' },
+          { kind: 'thread', ref: 'oc_exec/omt_shared_active', label: '共享活跃波次' },
+        ],
+      }),
+      entryWith(15, {
+        parentSeq: 9,
+        title: '已完成子项15',
+        state: 'done',
+        links: [
+          { kind: 'thread', ref: 'oc_steward/omt_root9', label: '管家群对话' },
+          { kind: 'thread', ref: 'oc_exec/omt_done15', label: '已完成波次15' },
+          { kind: 'thread', ref: 'oc_exec/omt_shared_active', label: '共享活跃波次' },
+        ],
+      }),
+      entryWith(16, {
+        parentSeq: 15,
+        title: '已关闭孙项16',
+        state: 'closed',
+        links: [
+          { kind: 'thread', ref: 'oc_steward/omt_root9', label: '管家群对话' },
+          { kind: 'thread', ref: 'oc_exec/omt_closed16', label: '已关闭波次16' },
+        ],
+      }),
+      entryWith(17, {
+        parentSeq: 9,
+        title: '活跃子项17',
+        state: 'active',
+        links: [
+          { kind: 'thread', ref: 'oc_steward/omt_root9', label: '管家群对话' },
+          { kind: 'thread', ref: 'oc_exec/omt_shared_active', label: '共享活跃波次' },
+        ],
+      }),
+      // Parent #112: ALL dispatch links belong to done child #113 -> threads column returns cleanly to '—' in grouped table mode!
+      entryWith(112, {
+        title: '手机端主控',
+        state: 'active',
+        links: [
+          { kind: 'thread', ref: 'oc_steward/omt_root112', label: '管家群对话' },
+          { kind: 'thread', ref: 'oc_exec/omt_done113', label: '已完成诊断' },
+        ],
+      }),
+      entryWith(113, {
+        parentSeq: 112,
+        title: '已完成诊断113',
+        state: 'done',
+        links: [
+          { kind: 'thread', ref: 'oc_steward/omt_root112', label: '管家群对话' },
+          { kind: 'thread', ref: 'oc_exec/omt_done113', label: '已完成诊断' },
+        ],
+      }),
+      // Unrelated historical done task #200 shares thread omt_reused with independent active task #201 (NOT descendant!) -> MUST NOT be hidden on #201!
+      entryWith(200, {
+        title: '无关历史完成项',
+        state: 'done',
+        links: [{ kind: 'thread', ref: 'oc_exec/omt_reused', label: '复用话题' }],
+      }),
+      entryWith(201, {
+        title: '独立活跃任务',
+        state: 'active',
+        links: [
+          { kind: 'thread', ref: 'oc_steward/omt_root201', label: '管家群对话' },
+          { kind: 'thread', ref: 'oc_exec/omt_reused', label: '复用话题' },
+        ],
+      }),
+    ];
+
+    for (const layout of ['table', 'compact'] as const) {
+      for (const groupBy of ['state', 'originThread', 'stateAndOriginThread'] as const) {
+        const result = card(items, {
+          stewardChatId: 'oc_steward',
+          boardCard: { layout, groupBy, collapsedStates: [], threadJumpMode: 'latest' },
+        });
+        const json = JSON.stringify(result);
+        const tracked = new Set(taskBoardThreadIds(result));
+
+        // 1) Done/closed descendant-only dispatch threads MUST be hidden everywhere & excluded from taskBoardThreadIds!
+        expect(json, `${layout}/${groupBy}`).not.toContain('open_thread_id=omt_done15');
+        expect(json, `${layout}/${groupBy}`).not.toContain('open_thread_id=omt_closed16');
+        expect(json, `${layout}/${groupBy}`).not.toContain('open_thread_id=omt_done113');
+        expect(tracked.has('omt_done15'), `${layout}/${groupBy}`).toBe(false);
+        expect(tracked.has('omt_closed16'), `${layout}/${groupBy}`).toBe(false);
+        expect(tracked.has('omt_done113'), `${layout}/${groupBy}`).toBe(false);
+
+        // 2) Origin threads MUST NEVER be hidden even when shared by done/closed descendants!
+        expect(json, `${layout}/${groupBy}`).toContain('open_thread_id=omt_root9');
+        expect(json, `${layout}/${groupBy}`).toContain('open_thread_id=omt_root112');
+        expect(json, `${layout}/${groupBy}`).toContain('open_thread_id=omt_root201');
+
+        // 3) Shared execution topic with active child #17 MUST be preserved!
+        // Note: compact + groupBy:'state' only links each row to its first valid thread (steward origin), so check table & grouped modes for dispatch links.
+        if (layout === 'table' || groupBy !== 'state') {
+          expect(json, `${layout}/${groupBy}`).toContain('open_thread_id=omt_shared_active');
+          expect(tracked.has('omt_shared_active'), `${layout}/${groupBy}`).toBe(true);
+          // 4) Unrelated non-descendant done task #200's thread MUST NOT be hidden on #201!
+          expect(json, `${layout}/${groupBy}`).toContain('open_thread_id=omt_reused');
+          expect(tracked.has('omt_reused'), `${layout}/${groupBy}`).toBe(true);
+        }
+
+        // 5) In grouped table mode, #112 has all expired dispatch links hidden -> threads cell cleanly becomes '—'.
+        if (layout === 'table' && groupBy !== 'state') {
+          const row112 = rows(result).find((r: any) => r.columns[0].elements[0].content.includes('#112'));
+          expect(row112.columns[3].elements[0].content).toBe('—');
+        }
+      }
+    }
+  });
 });

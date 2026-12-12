@@ -803,4 +803,65 @@ describe('task board synchronization', () => {
     expect(cardThreadPosition(sent[0]!.card, 'omt_cs_origin')).toBe('301');
     expect(cardThreadPosition(sent[0]!.card, 'omt_cs_sub_disp')).toBe('302');
   });
+
+  it('TaskBoardCard.render() hides done-descendant dispatch links from card & thread refreshes without mutating DB or reading unrelated closed projects', async () => {
+    steward.boardCard = { layout: 'table', groupBy: 'stateAndOriginThread', collapsedStates: [], threadJumpMode: 'latest' };
+    const parent = add('活跃主控');
+    const doneChild = add('已完成子项');
+    const activeChild = add('活跃子项');
+    const closedProject = add('无关已结案项目');
+
+    service.store().updateItem(APP, parent.seq, {
+      links: [
+        { kind: 'thread', ref: 'oc_dm/omt_live_origin', label: '管家群对话' },
+        { kind: 'thread', ref: 'oc_exec/omt_expired_disp', label: '历史派发' },
+        { kind: 'thread', ref: 'oc_exec/omt_shared_disp', label: '共享活跃派发' },
+      ],
+    });
+    service.store().updateItem(APP, doneChild.seq, {
+      parentSeq: parent.seq,
+      state: 'done',
+      links: [
+        { kind: 'thread', ref: 'oc_dm/omt_live_origin', label: '管家群对话' },
+        { kind: 'thread', ref: 'oc_exec/omt_expired_disp', label: '历史派发' },
+        { kind: 'thread', ref: 'oc_exec/omt_shared_disp', label: '共享活跃派发' },
+      ],
+    });
+    service.store().updateItem(APP, activeChild.seq, {
+      parentSeq: parent.seq,
+      links: [
+        { kind: 'thread', ref: 'oc_dm/omt_live_origin', label: '管家群对话' },
+        { kind: 'thread', ref: 'oc_exec/omt_shared_disp', label: '共享活跃派发' },
+      ],
+    });
+    service.store().updateItem(APP, closedProject.seq, {
+      state: 'done',
+      links: [{ kind: 'thread', ref: 'oc_exec/omt_unrelated_closed', label: '结案历史' }],
+    });
+
+    const listItemsSpy = vi.spyOn(service.store(), 'listItems');
+    const linksSpy = vi.spyOn(service.store(), 'links');
+    loadPosition.mockResolvedValue(401);
+    await service.taskBoardCard!.refresh();
+
+    expect(sent).toHaveLength(1);
+    const json = JSON.stringify(sent[0]!.card);
+    // Expired done-child dispatch hidden from card AND never queried in refreshThreadPositions.
+    expect(json).not.toContain('open_thread_id=omt_expired_disp');
+    expect(json).toContain('open_thread_id=omt_live_origin');
+    expect(json).toContain('open_thread_id=omt_shared_disp');
+    expect(new Set(loadPosition.mock.calls.map(c => c[1]))).toEqual(new Set(['omt_live_origin', 'omt_shared_disp']));
+
+    // Performance: render() reuses item.links from listItems without issuing extra store.links() queries,
+    // and unrelated closed projects are excluded before building the card.
+    const renderCalls = listItemsSpy.mock.calls.length;
+    expect(renderCalls).toBeGreaterThanOrEqual(1);
+    const closedLinkCalls = linksSpy.mock.calls.filter(c => c[1] === closedProject.seq).length;
+    const parentLinkCalls = linksSpy.mock.calls.filter(c => c[1] === parent.seq).length;
+    expect(closedLinkCalls).toBe(renderCalls);
+    expect(parentLinkCalls).toBe(renderCalls);
+
+    // DB board_links remain 100% untouched for audit history.
+    expect(service.store().links(APP, parent.seq).map(l => l.ref)).toContain('oc_exec/omt_expired_disp');
+  });
 });

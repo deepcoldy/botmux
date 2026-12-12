@@ -35,6 +35,7 @@ import { escapeNoticeMarkdown, noticeMarkdownLink } from './notice-card.js';
 import {
   filterNonOriginThreadLinks,
   groupItemsByOriginThread,
+  parseBoardThreadRef,
   resolveOriginThreadMap,
   type OriginThreadGroup,
   type OriginThreadItemInput,
@@ -1977,19 +1978,98 @@ function compactStateAndOriginThreadTaskBoardCard(input: TaskBoardCardInput, con
   });
 }
 
+/**
+ * 看板卡片渲染层过滤「仅归属已完成/已关闭子孙任务」的历史派发话题链接（不改动数据库 `board_links`）：
+ * - 严禁隐藏任何事项的原话题（origin thread）或管家群自身话题；
+ * - 仅当派发话题 ref 命中该未完成事项某 `done`/`closed` 子孙，且未被任何未完成子孙复用时隐藏；
+ * - 无关非子孙的 `done`/`closed` 事项绝不影响当前事项。
+ */
+function stripEndedDescendantDispatchLinks(input: TaskBoardCardInput): TaskBoardCardInput {
+  const hasEnded = input.items.some(({ item }) => item.state === 'done' || item.state === 'closed');
+  if (!hasEnded) return input;
+
+  const allItems = input.items.map(e => e.item);
+  const parents = effectiveParents(allItems);
+  const childrenByParent = new Map<number, TaskEntry[]>();
+  for (const entry of input.items) {
+    const p = parents.get(entry.item.seq);
+    if (p !== undefined) {
+      const list = childrenByParent.get(p) ?? [];
+      list.push(entry);
+      childrenByParent.set(p, list);
+    }
+  }
+  if (!childrenByParent.size) return input;
+
+  const originMap = resolveOriginThreadMap(toOriginThreadEntries(input.items, input.items), {
+    stewardChatId: input.stewardChatId,
+  });
+  const stewardChatId = input.stewardChatId;
+
+  let anyChanged = false;
+  const nextItems = input.items.map(entry => {
+    const { item, links } = entry;
+    if (item.state === 'done' || item.state === 'closed') return entry;
+    const directChildren = childrenByParent.get(item.seq);
+    if (!directChildren?.length || !links.length) return entry;
+
+    const originRef = originMap.get(item.seq)?.ref;
+    const doneDescendantDispatchRefs = new Set<string>();
+    const activeDescendantDispatchRefs = new Set<string>();
+
+    const queue: TaskEntry[] = [...directChildren];
+    const seen = new Set<number>([item.seq, ...directChildren.map(c => c.item.seq)]);
+    for (let at = 0; at < queue.length; at++) {
+      const desc = queue[at]!;
+      const ended = desc.item.state === 'done' || desc.item.state === 'closed';
+      for (const link of desc.links) {
+        if (link.kind !== 'thread') continue;
+        const parsed = parseBoardThreadRef(link.ref);
+        if (!parsed) continue;
+        if (parsed.ref === originRef) continue;
+        if (stewardChatId && parsed.chatId === stewardChatId) continue;
+        if (ended) doneDescendantDispatchRefs.add(parsed.ref);
+        else activeDescendantDispatchRefs.add(parsed.ref);
+      }
+      for (const grand of childrenByParent.get(desc.item.seq) ?? []) {
+        if (!seen.has(grand.item.seq)) {
+          seen.add(grand.item.seq);
+          queue.push(grand);
+        }
+      }
+    }
+
+    if (!doneDescendantDispatchRefs.size) return entry;
+    const filteredLinks = links.filter(link => {
+      if (link.kind !== 'thread') return true;
+      const parsed = parseBoardThreadRef(link.ref);
+      if (!parsed) return true;
+      if (parsed.ref === originRef) return true;
+      if (stewardChatId && parsed.chatId === stewardChatId) return true;
+      return !(doneDescendantDispatchRefs.has(parsed.ref) && !activeDescendantDispatchRefs.has(parsed.ref));
+    });
+    if (filteredLinks.length === links.length) return entry;
+    anyChanged = true;
+    return { ...entry, links: filteredLinks };
+  });
+
+  return anyChanged ? { ...input, items: nextItems } : input;
+}
+
 /** Existing compact cards keep their ordinary output; table layout is explicitly configured. */
 export function buildTaskBoardCard(input: TaskBoardCardInput): Record<string, unknown> {
   if (input.retired) return compactTaskBoardCard(input);
-  const config = resolveBoardCardConfig(input.boardCard);
+  const filteredInput = stripEndedDescendantDispatchLinks(input);
+  const config = resolveBoardCardConfig(filteredInput.boardCard);
   if (config.layout === 'table') {
-    if (config.groupBy === 'stateAndOriginThread') return tableStateAndOriginThreadTaskBoardCard(input, config);
+    if (config.groupBy === 'stateAndOriginThread') return tableStateAndOriginThreadTaskBoardCard(filteredInput, config);
     return config.groupBy === 'originThread'
-      ? tableOriginThreadTaskBoardCard(input, config)
-      : tableTaskBoardCard(input, config);
+      ? tableOriginThreadTaskBoardCard(filteredInput, config)
+      : tableTaskBoardCard(filteredInput, config);
   }
-  if (config.groupBy === 'stateAndOriginThread') return compactStateAndOriginThreadTaskBoardCard(input, config);
-  if (config.groupBy === 'originThread') return compactOriginThreadTaskBoardCard(input, config);
-  return compactTaskBoardCard(input);
+  if (config.groupBy === 'stateAndOriginThread') return compactStateAndOriginThreadTaskBoardCard(filteredInput, config);
+  if (config.groupBy === 'originThread') return compactOriginThreadTaskBoardCard(filteredInput, config);
+  return compactTaskBoardCard(filteredInput);
 }
 
 /** 卡片内容指纹：没变就不 PATCH。 */
@@ -2546,9 +2626,35 @@ export class TaskBoardCard {
   render(retired?: TaskBoardCardInput['retired']): { card: Record<string, unknown>; hash: string } {
     const app = this.deps.appId();
     const store = this.deps.store();
-    const items = retired ? [] : store.listItems(app, 'all')
-      .filter(item => item.state !== 'done' && item.state !== 'closed')
-      .map(item => ({ item, links: store.links(app, item.seq), itemUrl: this.deps.links(item.seq).url }));
+    let items: TaskBoardCardInput['items'] = [];
+    if (!retired) {
+      const all = store.listItems(app, 'all');
+      const unfinishedSeqs = new Set<number>();
+      for (const item of all) {
+        if (item.state !== 'done' && item.state !== 'closed') unfinishedSeqs.add(item.seq);
+      }
+      const parents = effectiveParents(all);
+      const neededSeqs = new Set<number>(unfinishedSeqs);
+      // 仅对祖先链能到达某个未完成项的 done/closed 后代加载链接，避免扫描无关已结案项目。
+      for (const item of all) {
+        if (neededSeqs.has(item.seq)) continue;
+        for (let p = parents.get(item.seq); p !== undefined; p = parents.get(p)) {
+          if (unfinishedSeqs.has(p)) {
+            neededSeqs.add(item.seq);
+            break;
+          }
+        }
+      }
+      // 同时带上未完成项的已结束祖先，供跨状态原话题继承与组标题派生。
+      for (const seq of unfinishedSeqs) {
+        for (let p = parents.get(seq); p !== undefined; p = parents.get(p)) {
+          neededSeqs.add(p);
+        }
+      }
+      items = all
+        .filter(item => neededSeqs.has(item.seq))
+        .map(item => ({ item, links: item.links ?? store.links(app, item.seq), itemUrl: this.deps.links(item.seq).url }));
+    }
     const card = buildTaskBoardCard({ appId: app, locale: this.deps.locale(), now: Date.now(), timeZone: this.deps.timeZone?.(), items,
       summaryUrl: this.deps.summaryUrl(), brand: this.deps.brand(), boardCard: this.deps.steward()?.boardCard,
       threadPosition: this.deps.threadPosition,
