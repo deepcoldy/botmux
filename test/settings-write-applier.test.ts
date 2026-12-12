@@ -1708,9 +1708,18 @@ describe('applySettingsWrite sessionCleanup', () => {
     });
   });
 
-  it('rejects an unsupported olderThanHours', async () => {
+  it.each([336, 720])('accepts the long thresholds (%s)', async hours => {
     const deps = makeDeps();
-    const r = await applySettingsWrite({ sessionCleanup: { olderThanHours: 12 } }, deps);
+    const r = await applySettingsWrite({ sessionCleanup: { enabled: true, olderThanHours: hours } }, deps);
+    expect(r.ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({
+      sessionCleanup: expect.objectContaining({ enabled: true, olderThanHours: hours }),
+    });
+  });
+
+  it.each([12, 100])('rejects an unsupported olderThanHours (%s)', async hours => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ sessionCleanup: { olderThanHours: hours } }, deps);
     expect(r).toEqual({ ok: false, error: 'invalid_sessionCleanup_olderThanHours' });
     expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
   });

@@ -5445,7 +5445,7 @@ table[hidden] { display: none !important; }
   box-sizing: border-box;
   align-items: center;
   gap: 2px;
-  grid-template-columns: repeat(3, 54px);
+  grid-template-columns: repeat(5, 54px);
   height: var(--button-height);
   min-height: var(--button-height);
   max-height: var(--button-height);
@@ -5484,7 +5484,7 @@ table[hidden] { display: none !important; }
   flex: 1;
   min-width: 0;
   width: auto;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(7, minmax(0, 1fr));
 }
 #idle-cleanup-threshold button {
   width: 100%;
