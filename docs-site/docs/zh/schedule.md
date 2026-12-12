@@ -225,6 +225,29 @@ botmux schedule update <id> --no-message-trigger
 - Bash 前置条件每次调度只跑一次，结果对所有群共用。
 - 执行位置选「本任务专属话题」或指定某个已有话题时，只能绑一个群。
 
+## 结果发送给指定用户和群
+
+在 Dashboard 新建或编辑任务时，打开「指定结果接收目标（可多选）」，填写多个私聊用户，并勾选接收结果的群。只选用户时仅私聊发送；用户和群都选中时，所有选中的目标都会收到结果。关闭该选项后恢复执行会话的默认投递。
+
+CLI 可用同样的配置：
+
+```bash
+# 只发送给两个用户
+botmux schedule add "每日9:00" "生成日报" --chat-id oc_execution \
+  --result-users alice@example.com,bob@example.com
+
+# 同时发私聊和两个群
+botmux schedule update <task-id> --result-users alice@example.com \
+  --result-chats oc_team,oc_reports
+
+# 恢复执行会话的默认投递
+botmux schedule update <task-id> --no-result-delivery
+```
+
+用户可填写飞书邮箱、本 Bot 应用下的 `ou_`，或同租户可解析的 `on_`。每轮执行会先解析并固定用户身份；查不到用户时记录失败，结果不会转发到未选中的群。`update` 中的结果目标会整体替换，请同时传入要保留的用户和群。
+
+指定结果目标时，执行位置只能绑定一个群，模型只执行一次，结果分别发给最多 20 个目标。任务执行中的配置修改从下一轮生效。投递记录按目标持久化；重试同一结果时跳过已经成功的目标。静默任务仍只在模型调用 `botmux send` 时投递。
+
 ## 按任务指定模型
 
 高频哨兵用便宜模型就够，每天一次的深度审查才需要最强的。`--model` / `--reasoning-effort` 只影响这一个任务，不改 Bot 配置：

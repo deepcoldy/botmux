@@ -217,6 +217,7 @@ function restoreUpdatedTaskRow(
   if (updates.name !== undefined) patch.name = before.name;
   if (updates.prompt !== undefined) patch.prompt = before.prompt;
   if (updates.silent !== undefined) patch.silent = before.silent;
+  if (updates.resultDelivery !== undefined) patch.resultDelivery = before.resultDelivery;
   if (updates.schedule !== undefined) {
     patch.schedule = before.schedule;
     patch.parsed = before.parsed;

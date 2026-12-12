@@ -225,6 +225,19 @@ Like the [Bash precondition](#bash-precondition), these two are only available o
 - The Bash precondition runs once per schedule, and its result applies to every group.
 - With the execution position set to **Dedicated topic for this task** or to a specific existing topic, only one group can be bound.
 
+## Send results to users and chats
+
+In the Dashboard task editor, enable **Choose result recipients**. Enter multiple Feishu emails or user IDs and select the chats that should receive results. Selecting users alone sends only direct messages; selecting users and chats sends to all selected destinations. Turn the option off to restore the task conversation's default delivery.
+
+```bash
+botmux schedule add "0 9 * * *" "Generate a daily report" --chat-id oc_execution \
+  --result-users alice@example.com,bob@example.com
+botmux schedule update <task-id> --result-users alice@example.com --result-chats oc_team,oc_reports
+botmux schedule update <task-id> --no-result-delivery
+```
+
+Users may be emails, `ou_` IDs from the task's bot app, or resolvable `on_` IDs. Both flags replace the entire result selection when updating a task. With explicit result destinations, bind one execution chat: the model runs once and sends to up to 20 destinations. Each run freezes its recipients, so edits affect subsequent runs. Retries skip destinations with durable success receipts. Silent tasks still send only when the model calls `botmux send`.
+
 ## Per-task model
 
 A high-frequency sentinel is fine on a cheap model; a daily deep review deserves the strongest one. `--model` / `--reasoning-effort` apply to this task only and leave the bot config alone:

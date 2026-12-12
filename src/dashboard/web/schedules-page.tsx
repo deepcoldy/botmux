@@ -7,6 +7,7 @@ import {
   type RefObject,
 } from 'react';
 import { Cron } from 'croner';
+import { normalizeScheduleResultDelivery, type ScheduleResultDelivery } from '../../core/schedule-result-targets.js';
 import { scheduleSupportLines } from '../../core/schedule-followup.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { ModalDialog } from './modal-dialog.js';
@@ -1406,6 +1407,7 @@ function ScheduleRowCard(props: {
           ) : null}
           <span>{tr('schedules.delivery')}: {placementLabel(s, tr)}</span>
           {s.silent ? <span>🔇 {tr('schedules.silent')}</span> : null}
+          {s.resultDelivery ? <span>{tr('schedules.form.resultDelivery')}: {[...(s.resultDelivery.users ?? []), ...(s.resultDelivery.chats ?? [])].join(', ')}</span> : null}
           {s.model || s.reasoningEffort ? (
             <span title={tr('schedules.modelChipHelp')}>
               🧠 {[s.model, s.reasoningEffort].filter(Boolean).join(' · ')}
@@ -1807,6 +1809,7 @@ export function SchedulesPage() {
     preconditionScript?: string | null;
     preconditionFilePath?: string;
     silent: boolean;
+    resultDelivery?: ScheduleResultDelivery | null;
     executionPosition: 'top-level' | 'topic' | 'new-topic' | 'task';
     rootMessageId: string;
     topicTitle: string;
@@ -1837,6 +1840,7 @@ export function SchedulesPage() {
             schedule: data.schedule,
             prompt: data.prompt,
             silent: data.silent,
+            resultDelivery: data.resultDelivery,
             ...(data.preconditionEnabled !== undefined
               ? { preconditionEnabled: data.preconditionEnabled }
               : {}),
@@ -1867,6 +1871,7 @@ export function SchedulesPage() {
             schedule: data.schedule,
             prompt: data.prompt,
             silent: data.silent,
+            resultDelivery: data.resultDelivery,
             ...(data.preconditionEnabled !== undefined
               ? { preconditionEnabled: data.preconditionEnabled }
               : {}),
@@ -2217,6 +2222,7 @@ interface ScheduleFormData {
   preconditionScript?: string | null;
   preconditionFilePath?: string;
   silent: boolean;
+  resultDelivery?: ScheduleResultDelivery | null;
   executionPosition: 'top-level' | 'topic' | 'new-topic' | 'task';
   rootMessageId: string;
   topicTitle: string;
@@ -2424,6 +2430,10 @@ export function ScheduleFormModal(props: {
   const preconditionTestRunningRef = useRef(false);
   const preconditionTestRevisionRef = useRef(0);
   const [silent, setSilent] = useState(source?.silent === true);
+  const [resultRoutingEnabled, setResultRoutingEnabled] = useState(!!source?.resultDelivery);
+  const [resultUsers, setResultUsers] = useState<string>((source?.resultDelivery?.users ?? []).join(', '));
+  const [resultChats, setResultChats] = useState<string[]>(source?.resultDelivery?.chats ?? []);
+  const [resultDeliveryError, setResultDeliveryError] = useState(false);
   const [calendar, setCalendar] = useState(source?.calendar ?? '');
   const [calendarDayType, setCalendarDayType] = useState<'workday' | 'restday'>(source?.calendarDayType ?? 'workday');
   const [calendars, setCalendars] = useState<WorkCalendarOption[]>([]);
@@ -2481,6 +2491,7 @@ export function ScheduleFormModal(props: {
     rootMessageId: initialRootMessageId,
     topicTitle: initialTopicTitle,
     silent: source?.silent === true,
+    resultDelivery: JSON.stringify(source?.resultDelivery ?? null),
     preconditionEnabled: initialPreconditionEnabled,
     preconditionMode: initialPreconditionMode,
     preconditionScript: initialPreconditionScript,
@@ -2501,6 +2512,7 @@ export function ScheduleFormModal(props: {
     || rootMessageId !== initialSnapshotRef.current.rootMessageId
     || topicTitle !== initialSnapshotRef.current.topicTitle
     || silent !== initialSnapshotRef.current.silent
+    || JSON.stringify(resultRoutingEnabled ? { users: resultUsers.split(',').map(id => id.trim()).filter(Boolean), chats: resultChats } : null) !== initialSnapshotRef.current.resultDelivery
     || preconditionEnabled !== initialSnapshotRef.current.preconditionEnabled
     || preconditionMode !== initialSnapshotRef.current.preconditionMode
     || preconditionScript !== initialSnapshotRef.current.preconditionScript
@@ -3008,6 +3020,7 @@ export function ScheduleFormModal(props: {
       prompt,
       ...preconditionFields,
       silent,
+      resultDelivery: null,
       executionPosition,
       rootMessageId: rootMessageId.trim(),
       topicTitle: topicTitle.trim(),
@@ -3022,6 +3035,13 @@ export function ScheduleFormModal(props: {
         ? { workingDir: forwardPlan.workingDir, followActive: forwardPlan.followActive }
         : {}),
     };
+    try {
+      submitData.resultDelivery = resultRoutingEnabled ? normalizeScheduleResultDelivery({
+        users: resultUsers.trim() ? resultUsers.split(',') : [], chats: resultChats,
+      }) : null;
+      if (submitData.resultDelivery && chatIds.length !== 1) throw new Error('single_execution_chat_required');
+      setResultDeliveryError(false);
+    } catch { setResultDeliveryError(true); return; }
 
     if (forwardPlan.loss.length > 0) {
       const fieldLabels = forwardPlan.loss
@@ -3499,6 +3519,36 @@ export function ScheduleFormModal(props: {
             <p>{tr('schedules.personalAuth.defaultHelp')}</p>
             <p>{tr('schedules.personalAuth.loginHelp')}</p>
           </section>}
+
+        {!localDelivery && <section className="schedule-form-field">
+          <label className="schedule-form-toggle">
+            <input type="checkbox" checked={resultRoutingEnabled}
+              onChange={event => { setResultRoutingEnabled(event.target.checked); setResultDeliveryError(false); }} />
+            <span>{tr('schedules.form.resultDelivery')}</span>
+          </label>
+          {resultRoutingEnabled && <>
+            <label className="schedule-form-field">
+              <span className="schedule-form-label">{tr('schedules.form.resultUsers')}</span>
+              <input type="text" value={resultUsers} placeholder="alice@example.com, ou_..."
+                onChange={event => setResultUsers(event.target.value)} />
+            </label>
+            <span className="schedule-form-label">{tr('schedules.form.resultChats')}</span>
+            <div className="schedule-chat-selector" role="group" aria-label={tr('schedules.form.resultChats')}>
+              {selectorOptions.map(group => <label key={group.chatId} className="schedule-chat-option">
+                <input type="checkbox" checked={resultChats.includes(group.chatId)}
+                  onChange={event => setResultChats(current => event.target.checked
+                    ? [...current, group.chatId] : current.filter(id => id !== group.chatId))} />
+                <span><strong>{group.name ?? group.chatId}</strong><code>{group.chatId}</code></span>
+              </label>)}
+              {resultChats.filter(id => !selectorOptions.some(group => group.chatId === id)).map(id => <label key={id} className="schedule-chat-option">
+                <input type="checkbox" checked onChange={() => setResultChats(current => current.filter(chat => chat !== id))} />
+                <span><code>{id}</code></span>
+              </label>)}
+            </div>
+            <small className="schedule-form-help">{tr('schedules.form.resultHelp')}</small>
+            {resultDeliveryError && <small role="alert" className="schedule-form-error-inline">{tr('schedules.form.resultError')}</small>}
+          </>}
+        </section>}
 
         <details className="schedule-advanced-section" open={advancedOpen}>
           <summary

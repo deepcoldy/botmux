@@ -1,5 +1,7 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs';
 import type { Session } from '../types.js';
+import { config } from '../config.js';
+import { recordScheduleResultRoute } from '../services/schedule-result-route-store.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { FileLockTimeoutError, withFileLockSync } from '../utils/file-lock.js';
 import { TurnSendLedger } from '../services/turn-send-ledger.js';
@@ -45,6 +47,24 @@ function pruneScheduledSessionRuns(session: Session): void {
 }
 
 export function recordScheduledSessionRun(session: Session, run: NonNullable<Session['scheduledRun']>): void {
+  if (run.resultDelivery || session.scheduledResultRouting) {
+    if (!session.larkAppId || parseScheduledTurnId(run.turnId) !== run.taskId) throw new Error('schedule_result_identity_missing');
+    recordScheduleResultRoute(config.session.dataDir, { sessionId: session.sessionId,
+      larkAppId: session.larkAppId, turnId: run.turnId }, run.resultDelivery ?? null);
+    if (run.resultDelivery && !session.scheduledResultRouting) {
+      // Existing ordinary runs keep their original reply route after their
+      // bounded metadata is evicted, rather than inheriting a private-run fence.
+      const previous = { ...session.scheduledRuns };
+      if (session.scheduledRun) previous[session.scheduledRun.turnId] = session.scheduledRun;
+      for (const prior of Object.values(previous)) {
+        if (!prior.resultDelivery && parseScheduledTurnId(prior.turnId) === prior.taskId) {
+          recordScheduleResultRoute(config.session.dataDir, { sessionId: session.sessionId,
+            larkAppId: session.larkAppId, turnId: prior.turnId }, null);
+        }
+      }
+      session.scheduledResultRouting = true;
+    }
+  }
   // Upgrade migration: retain the previous bounded cache as legacy outstanding
   // work so an old unwritten dashboard turn cannot be evicted by new ticks. It is
   // still bounded by the old 100-entry limit; new growth is limited to unsettled turns.

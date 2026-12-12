@@ -1,4 +1,5 @@
 import { INTERNAL_TASK_BLOCK_ROUTE, handleInternalTaskBlock, type InternalTaskBlockCommand } from '../services/internal-task-blocked-runtime.js';
+import { normalizeScheduleResultDelivery, type ScheduleResultDelivery } from './schedule-result-targets.js';
 import { validateInternalTaskBlockRequest } from '../services/internal-task-blocked-store.js';
 import { assertInternalWorkerImAllowed } from '../services/internal-task-output-policy.js';
 import { registerInternalTaskBlock } from '../services/internal-task-blocked-runtime.js';
@@ -12374,6 +12375,9 @@ ipcRoute('POST', '/api/schedules', requireBoundBot(async (req, res) => {
   }
   const b = body as Record<string, unknown>;
   // Runtime validation — never trust the TS cast alone.
+  let resultDelivery: ScheduleResultDelivery | undefined;
+  try { resultDelivery = normalizeScheduleResultDelivery(b.resultDelivery); }
+  catch { return jsonRes(res, 400, { ok: false, error: 'invalid_field', field: 'resultDelivery' }); }
   const name = typeof b.name === 'string' ? b.name.trim() : '';
   const schedule = typeof b.schedule === 'string' ? b.schedule.trim() : '';
   const prompt = typeof b.prompt === 'string' ? b.prompt : '';
@@ -12526,6 +12530,7 @@ ipcRoute('POST', '/api/schedules', requireBoundBot(async (req, res) => {
         : { kind: 'ownerless' },
       deliver,
       silent,
+      resultDelivery,
       followActive: followActive || undefined,
       calendar,
       calendarDayType,
@@ -12557,12 +12562,17 @@ ipcRoute('PATCH', '/api/schedules/:id', async (req, res, p) => {
     name?: string; prompt?: string; schedule?: string; calendar?: string | null;
     calendarDayType?: import('../services/work-calendar.js').CalendarDayType | null;
     deliver?: 'origin' | 'new-topic'; silent?: boolean;
+    resultDelivery?: ScheduleResultDelivery | null;
     executionPosition?: ScheduleExecutionPosition; rootMessageId?: string; topicTitle?: string;
     chatId?: string; chatIds?: readonly string[] | null;
     model?: string | null; reasoningEffort?: ScheduleReasoningEffort | null;
     creator?: { openId: string; unionId: string };
   } = {};
   const chatTargets = parseScheduleChatTargets(b, false);
+  if (b.resultDelivery !== undefined) {
+    try { updates.resultDelivery = normalizeScheduleResultDelivery(b.resultDelivery) ?? null; }
+    catch { return jsonRes(res, 400, { ok: false, error: 'invalid_field', field: 'resultDelivery' }); }
+  }
   if (chatTargets && !chatTargets.ok) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_field', field: chatTargets.field });
   }

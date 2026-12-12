@@ -104,6 +104,8 @@ import {
 } from './core/report-source-reply.js';
 import { hasOncallGroupChat, oncallPrivateIntakeEnabled } from './services/oncall-group-policy.js';
 import { privateReplyEnabled, sendPrivateReply } from './core/private-reply.js';
+import { scheduledResultDeliveryForTurn } from './core/schedule-result-delivery.js';
+import { normalizeScheduleResultDelivery } from './core/schedule-result-targets.js';
 import { buildZeroPromptInput, zeroPromptInjectionForBot, sessionPromptInjection, assertCodexAppAdoptPromptInjection, type PromptInjection } from './core/prompt-injection.js';
 import { plannedOpeningBackendType } from './core/opening-backend.js';
 import { stripDispatchCompletionProtocol } from './core/dispatch.js';
@@ -6456,8 +6458,9 @@ async function sessionReply(
     return '';
   }
   let effectiveGroupUuid = opts?.uuid;
-  if (ds && privateReplyEnabled(ds.session)) {
-    await assertSendTopicsAvailable(appId,
+  const explicitScheduledResult = ds ? scheduledResultDeliveryForTurn(ds.session, turnId) : undefined;
+  if (ds && (explicitScheduledResult || privateReplyEnabled(ds.session))) {
+    if (!explicitScheduledResult) await assertSendTopicsAvailable(appId,
       [opts?.replyTarget?.mode === 'thread' ? opts.replyTarget.rootMessageId : anchor],
       opts?.topicMessageLookup ?? getTopicMessageDetail, getBot(appId).config.topicUnavailablePolicy);
     const privateMessageId = await sendPrivateReply(ds.session,
@@ -12374,6 +12377,8 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
     || task.larkAppId !== undefined && task.larkAppId !== (ds?.larkAppId ?? selfDaemonLarkAppId)) {
     return jsonRes(res, 400, { ok: false, error: 'schedule_delegation_scope_invalid' });
   }
+  try { task.resultDelivery = normalizeScheduleResultDelivery(task.resultDelivery); }
+  catch { return jsonRes(res, 400, { ok: false, error: 'invalid_schedule_result_delivery' }); }
   // Until-done configuration reaches addTask only from a direct human turn or
   // the host terminal; addTask re-validates it against the parsed schedule.
   const untilDoneParams = {
@@ -12760,6 +12765,7 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
       creatorLarkAppId: ds.larkAppId,
       chatType: ds.chatType === 'p2p' ? 'p2p' as const : 'topic_group' as const,
       silent: task.silent === true,
+      resultDelivery: task.resultDelivery,
       followActive: task.followActive === true,
       topicTitle: typeof task.topicTitle === 'string' ? task.topicTitle : undefined,
       model: typeof task.model === 'string' ? task.model : undefined,
@@ -12801,6 +12807,7 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
       }
       return jsonRes(res, 201, { ok: true, task: created, replay: false });
     }
+    if (task.resultDelivery) return jsonRes(res, 403, { ok: false, error: 'delegated_schedule_result_delivery_denied' });
     const requestHash = computeInputHash(baseParams);
     const committedTaskId = createHash('sha256')
       .update(`botmux.schedule.delegated.v1\0${grantId}\0${requestHash}`)

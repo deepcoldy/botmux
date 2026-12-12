@@ -822,6 +822,7 @@ import { isNativeReasoningEffort, isNativeReasoningEffortForCli, type NativeReas
 import { readGrokRuntimeObservation } from './services/grok-runtime-observer.js';
 import { readNativeReasoningFooter } from './utils/native-reasoning-footer.js';
 import { turnSendLedgerSessionDir } from './services/turn-send-ledger.js';
+import { scheduleResultRouteDirectory } from './services/schedule-result-route-store.js';
 import { prepareCursorUsageJournal } from './services/cursor-usage-hook.js';
 import { readySignalLogDir, readySignalLogPath } from './services/ready-signal-log.js';
 import { mtrSessionIdForBotmuxSession } from './adapters/cli/mtr.js';
@@ -49132,6 +49133,9 @@ async function spawnCliBody(
     // `botmux send` 的轮次防重登记：fs-policy 只授本会话的 turn-send-ledger/<sessionId>/
     // 目录（记录是 tmp+rename 原子写，外加同目录的 .lock），先建好给 bwrap 当 bind 源。
     try { mkdirSync(turnSendLedgerSessionDir(dataDir, cfg.sessionId), { recursive: true, mode: 0o700 }); } catch { /* */ }
+    // Pre-create the host-owned directory so retained sandbox workers can read
+    // future routes through a read-only bind mounted at their initial launch.
+    mkdirSync(scheduleResultRouteDirectory(dataDir, cfg.sessionId), { recursive: true, mode: 0o700 });
     try { mkdirSync(join(dataDir, 'attachments', cfg.larkAppId), { recursive: true }); } catch { /* */ }
     try { mkdirSync(join(dataDir, 'host-attachments', cfg.larkAppId), { recursive: true, mode: 0o700 }); } catch { /* */ }
     if (assistantUserHomeDir !== undefined) {

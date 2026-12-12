@@ -14,6 +14,8 @@ import {
 } from './core/reply-message.js';
 import { assertMessageTopicAvailable, assertSendTopicsAvailable, createTopicMessageLookupCache, TopicSendError, type TopicMessageLookup } from './cli/topic-send-guard.js';
 import { privateReplyEnabled, sendPrivateReply } from './core/private-reply.js';
+import { normalizeScheduleResultDelivery } from './core/schedule-result-targets.js';
+import { scheduledResultDeliveryForTurn } from './core/schedule-result-delivery.js';
 import { isMessageListenerTaskAnchor, isSilentMessageListenerSession, messageListenerSendBlocked } from './core/message-listener-silence.js';
 import { buildReplyConsoleUrl } from './core/dashboard-url.js';
 /**
@@ -5601,6 +5603,7 @@ interface SessionData {
   deferredScheduleRun?: DeferredScheduleRunData;
   scheduledRun?: import('./types.js').Session['scheduledRun'];
   scheduledRuns?: import('./types.js').Session['scheduledRuns'];
+  scheduledResultRouting?: true;
   vcMeetingReceiver?: {
     listenerAppId: string;
     meetingId: string;
@@ -10882,6 +10885,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
       }
       console.log(`   prompt: ${prompt.length > 60 ? prompt.slice(0, 60) + '…' : prompt}`);
       console.log(`   chat: ${chatId.slice(0, 12)}…   thread: ${rootId.slice(0, 16)}…`);
+      if (t.resultDelivery) console.log(`   结果目标: ${[...t.resultDelivery.users, ...t.resultDelivery.chats].join(', ')}`);
       if (t.calendar !== undefined) {
         const { previewTaskCalendar } = await import('./services/work-calendar.js');
         console.log(`   calendar: ${t.calendar} ${JSON.stringify(previewTaskCalendar(t, t.larkAppId ?? scheduleStore.getScheduleScope() ?? undefined))}`);
@@ -10982,6 +10986,13 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
     // --silent: fires post no "执行中" banner; the spawned turn stays quiet and
     // the model only `botmux send`s when the alert condition in the prompt is met.
     const silent = rest.includes('--silent');
+    const resultUsers = argValue(rest, '--result-users');
+    const resultChats = argValue(rest, '--result-chats');
+    if (flagPresentButValueMissing(rest, '--result-users') || flagPresentButValueMissing(rest, '--result-chats')) {
+      throw new Error('--result-users / --result-chats 需要逗号分隔的收件人');
+    }
+    const resultDelivery = resultUsers !== undefined || resultChats !== undefined
+      ? normalizeScheduleResultDelivery({ users: resultUsers?.split(',') ?? [], chats: resultChats?.split(',') ?? [] }) : undefined;
     // Per-task model / effort. Only shape is checked here: whether the bot's CLI
     // takes an override, and whether the model offers that effort level, depends
     // on bot config this process may not be able to read (a sandboxed session
@@ -11146,6 +11157,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
               larkAppId,
               deliver,
               silent,
+              resultDelivery,
               model,
               reasoningEffort,
               ...scheduleCalendarFields,
@@ -11191,6 +11203,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
             rootMessageId: executionPosition === 'topic' ? rootMessageId : undefined,
             executionPosition, larkAppId, silent, model, reasoningEffort,
             deliver,
+            resultDelivery,
             ...scheduleCalendarFields,
             ...(wantsFollowActive ? { followActive: true } : {}),
             ...(topicTitle ? { topicTitle } : {}),
@@ -11223,6 +11236,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
     console.log(`   规则: ${parsed.display}`);
     if (calendar) console.log(`   自定义工作日历: ${calendar}（${normalizedDayType === 'restday' ? '仅休息日' : '仅工作日'}，手动执行绕过）`);
     console.log(`   下次执行: ${next}`);
+    if (task.resultDelivery) console.log(`   结果目标: ${[...task.resultDelivery.users, ...task.resultDelivery.chats].join(', ')}`);
     console.log(`   工作目录: ${workingDir}`);
     console.log(`   执行位置: ${executionPosition === 'new-topic' ? '每次新话题' : executionPosition === 'top-level' ? '群消息顶层' : '话题下'}`);
     if (executionPosition === 'new-topic' && topicTitle?.trim()) console.log(`   新话题标题: ${topicTitle.trim()}`);
@@ -11377,6 +11391,9 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
         console.error('⚠️ 当前 Bot daemon 版本过旧，未修改消息触发；请先重启/升级 daemon 再设置。');
         process.exit(1);
       }
+      if (updates.resultDelivery !== undefined && (!task || !('resultDelivery' in task))) {
+        throw new Error('当前 Bot daemon 版本过旧，未修改结果投递目标；请先重启/升级 daemon。');
+      }
       console.log(`✅ 已更新任务 ${id} 的配置；后续执行生效，未触发补跑。`);
       if (task) {
         const fmt = (iso: string) => new Date(iso).toLocaleString('zh-CN', { timeZone: scheduleTimeZone() });
@@ -11395,6 +11412,8 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
         if (updates.silent !== undefined) {
           console.log(`   静默执行: ${task.silent ? '已开启' : '已关闭'}`);
         }
+        if (updates.resultDelivery !== undefined) console.log(`   结果目标: ${task.resultDelivery
+          ? [...task.resultDelivery.users, ...task.resultDelivery.chats].join(', ') : '执行会话（默认）'}`);
         if (updates.messageTrigger !== undefined) {
           for (const line of messageTriggerReceiptLines(task.messageTrigger, task.enabled)) console.log(`   ${line}`);
         }
@@ -13579,6 +13598,8 @@ async function cmdSend(
   const scheduledOrigin = authoritativeOriginTurnCtx?.sessionId === originSession?.sessionId
     ? originSession : undefined;
   const scheduledOriginRun = scheduledSessionRun(scheduledOrigin, authoritativeOriginTurnCtx?.turnId);
+  const scheduledResultTargets = scheduledOrigin
+    ? scheduledResultDeliveryForTurn(scheduledOrigin, authoritativeOriginTurnCtx?.turnId) : undefined;
   const scheduledSendAttempt = authoritativeOriginTurnCtx?.turnId && scheduledOrigin
     && scheduledOriginRun
     ? new ScheduleSendAttempt(resolveDataDir(), scheduledOrigin, authoritativeOriginTurnCtx.turnId)
@@ -14074,7 +14095,7 @@ async function cmdSend(
   }
   const dutyPublish = dutyTurn && hasDutyPublishPermission(originTurnId)
     && originSession?.status === 'active' && originSessionId === sid
-    && !privateReplyEnabled(s) && responseKind === 'auxiliary'
+    && !privateReplyEnabled(s, currentTurnId) && responseKind === 'auxiliary'
     && !sendTopLevel && !overrideChatId && !sendInto && explicitQuote === undefined && explicitReplyTo === undefined
     && !asVoice && !isSlashSend && !customCardRequested && !preview && !diff.requested
     && !attention.requested && !urgent.requested && mentionArgs.length === 0 && !mentionBack
@@ -14325,8 +14346,10 @@ async function cmdSend(
   }
   const turnReplyTarget = pickTurnReplyTarget(s, replyMessageId);
   const replyContextForQuote = s.turnReplyContexts?.[replyMessageId ?? ''];
-  if (privateReplyEnabled(s) && (sendInto || overrideChatId)) {
-    console.error('当前群角色已启用私聊回复，请移除 --into / --chat-id 后发送给本轮提问人。');
+  if ((privateReplyEnabled(s, currentTurnId) || scheduledResultTargets) && (sendInto || overrideChatId || sid !== originSessionId)) {
+    console.error(scheduledResultTargets
+      ? '本轮已配置定时结果目标，请移除 --into / --chat-id / --session-id 覆盖，按任务选中的目标发送。'
+      : '当前群角色已启用私聊回复，请移除 --into / --chat-id 后发送给本轮提问人。');
     process.exit(2);
   }
   // Sandbox-relayed routing: the flags are the sandbox's wish. Before any
@@ -15293,6 +15316,7 @@ async function cmdSend(
           chatId: overrideChatId ?? s.chatId,
           sessionRootMessageId: s.rootMessageId,
           sessionScope: s.scope,
+          resultDelivery: scheduledResultTargets,
           topLevel: sendTopLevel,
           into: sendInto,
           explicitQuote,
@@ -17929,7 +17953,7 @@ async function cmdSend(
       const replyCardSandboxed = s.sandbox === true || s.sandbox === 'oncall' || s.sandbox === 'scratch' || process.env.BOTMUX_READ_ISOLATION === '1'
         || sandboxEnabled();
       const canUseReplyCard = replyKey && !durableCoordinationPrimary
-        && !privateReplyEnabled(s) && !replyCardSandboxed && !sendTopLevel && !overrideChatId && !sendInto
+        && !privateReplyEnabled(s, currentTurnId) && !replyCardSandboxed && !sendTopLevel && !overrideChatId && !sendInto
         && !vcMeetingManagedSendOrigin && !attention.requested && !explicitQuote && !noQuote
         && effectiveResponseKind !== 'auxiliary' && onlyRequesterMentions && !containsLarkAtTag(text)
         && !containsLarkAtTag(customCardPayload)

@@ -1,4 +1,5 @@
 import { configuredCliExecutionMode, delegatedCliExecutionAllowed } from '../src/core/cli-execution-mode.js';
+import { normalizeScheduleResultDelivery } from '../src/core/schedule-result-targets.js';
 import { matchingScheduleBotGrant } from '../src/core/schedule-bot-grant.js';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -81,6 +82,7 @@ function harness(overrides: Record<string, unknown> = {}) {
     ok: true, replay: false,
     task: { ...body.task, enabled: true, createdAt: '2026-09-28T00:00:00.000Z' } }));
   const scope: any = {
+    normalizeScheduleResultDelivery,
     readJsonBody: async () => body,
     realpathSync, existsSync,
     validateRoleLibraryPath: vi.fn((): { ok: boolean; resolvedPath?: string } => ({ ok: false })),

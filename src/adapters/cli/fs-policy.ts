@@ -1423,6 +1423,8 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   // answer is then refused) or delete a record (its retry then duplicates).
   // The worker pre-creates the dir so bwrap has a bind source.
   if (ctx.sessionId) push([`${sd}/turn-send-ledger/${ctx.sessionId}`], 'readWrite', 'internal');
+  // Host-frozen scheduled output recipients, readable only by this session.
+  if (ctx.sessionId) push([`${sd}/schedule-result-routes/${ctx.sessionId}`], 'readOnly', 'internal');
   // (schedules: stored PER BOT inside each BOT_HOME — the owner's dir is
   // already readWrite above and siblings' stores are denied by construction,
   // so the old shared data/schedules.json grant (and the cross-bot task-prompt
@@ -1642,6 +1644,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     if (ctx.sessionId) push([`${ctx.sessionDataDir}/statusline/${ctx.sessionId}`], 'readWrite', 'internal');
     // Own turn-send-ledger session dir (see the larkTransport branch).
     if (ctx.sessionId) push([`${ctx.sessionDataDir}/turn-send-ledger/${ctx.sessionId}`], 'readWrite', 'internal');
+    if (ctx.sessionId) push([`${ctx.sessionDataDir}/schedule-result-routes/${ctx.sessionId}`], 'readOnly', 'internal');
     // NOTE: dashboard-daemons (sibling IPC port table) and .dashboard-secret/-token
     // are deliberately NOT re-allowed — a no-transport turn has no business
     // reaching sibling daemons, and the secret is the escalation vector.
@@ -1649,7 +1652,17 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
 
   // Deepest-prefix grants inside a withheld keystore must not survive at all:
   // otherwise a sibling/token/future-file grant would beat the mandatory parent.
-  const readonlyCeilings = (ctx.protectedReadOnlyPaths ?? []).map(path => {
+  const explicitReadonlyCeilings = (ctx.protectedReadOnlyPaths ?? []).map(path => {
+    const normalized = normalizeFsPath(path);
+    if (!normalized) throw new Error('invalid protected read-only root');
+    return normalized;
+  });
+  // The route parent remains host-owned without capping a whole HOME/project
+  // grant; unrelated sibling projects retain their existing write permission.
+  push([`${ctx.sessionDataDir}/schedule-result-routes`], 'deny', 'mandatory');
+  const readonlyCeilings = [...explicitReadonlyCeilings,
+    ...(ctx.sessionId ? [`${ctx.sessionDataDir}/schedule-result-routes/${ctx.sessionId}`] : []),
+  ].map(path => {
     const normalized = normalizeFsPath(path);
     if (!normalized) throw new Error('invalid protected read-only root');
     return normalized;
@@ -1658,7 +1671,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   // A RW ancestor can rename a directory containing a protected mount and
   // replace the host pathname used by a future worker/credential lookup.
   // Cap that ancestor too; explicit unrelated sibling grants remain writable.
-  const protectedAncestors = [...readonlyCeilings, ...(ctx.protectedDenyPaths ?? []).map(path => normalizeFsPath(path)!)];
+  const protectedAncestors = [...explicitReadonlyCeilings, ...(ctx.protectedDenyPaths ?? []).map(path => normalizeFsPath(path)!)];
   push(readonlyCeilings, 'readOnly', 'mandatory');
   // A native exception may pierce ONLY this feature's own bytedcli data mask.
   // It must never re-open another daemon/user authority boundary reached via a

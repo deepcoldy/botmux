@@ -53,6 +53,17 @@ const ctx = (o: Partial<FsPolicyContext> = {}): FsPolicyContext => ({
   ...o,
 });
 
+describe('scheduled result route ownership', () => {
+  it.each(['linux', 'darwin'] as const)('keeps own routes read-only despite wider and deeper write grants on %s', platform => {
+    const options = ctx({ platform });
+    const root = `${options.sessionDataDir}/schedule-result-routes/${options.sessionId}`;
+    const file = `${root}/result-route.json`;
+    const policy = buildFsPolicy({ ...options, userPaths: { readWrite: [options.sessionDataDir, file] } });
+    expect(accessForPath(policy.rules, file).access).toBe('readOnly');
+    expect(accessForPath(policy.rules, `${options.sessionDataDir}/turn-send-ledger/${options.sessionId}/receipt.json`).access).toBe('readWrite');
+  });
+});
+
 describe('Linux 沙箱 lark-cli 数据根', () => {
   const sandboxHome = '/home/u';
   const defaultRoot = sandboxHome + '/.local/share';
