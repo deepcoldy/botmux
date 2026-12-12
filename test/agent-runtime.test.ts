@@ -9,6 +9,11 @@ import {
   resolveAgentRuntime,
 } from '../src/core/agent-runtime.js';
 import { buildBotWorkerEnv, buildSessionChildEnv, botInjectedEnv } from '../src/core/env-policy.js';
+import { ptyChildEnv } from '../src/adapters/backend/pty-backend.js';
+import { strictPaneEnvArgs } from '../src/adapters/backend/strict-env.js';
+import { planChildSpawnEnv } from '../src/core/child-spawn-env.js';
+import { dshTuiResumeScope } from '../src/core/dsh-tui-env.js';
+import { resolveAntigravitySpawnStoreOptions } from '../src/services/antigravity-accounts.js';
 
 const roots: string[] = [];
 const launch = { cliId: 'codex', bin: '/bin/echo', args: ['message'], cwd: '/tmp', env: { PATH: '/usr/bin' } };
@@ -306,5 +311,81 @@ describe('freezeRuntimeHostEnv', () => {
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
+  });
+});
+
+// The worker's plugin-wrapped spawn: hook baseline -> plugin env -> host
+// re-pin, handed to the backend with strictEnv on and no injectEnv layer.
+describe('runtime plugin env through the PTY and tmux backends', () => {
+  const host = {
+    PATH: '/usr/bin',
+    HOST_AMBIENT: 'ambient',
+    BOTMUX_SESSION_ID: 'sess-1',
+    BOTMUX_OWNER_OPEN_ID: 'ou_owner',
+    __OWNER_OPEN_ID: 'ou_owner',
+    BOTS_CONFIG: '/registry/bots.json',
+  };
+  const spawnOpts = (env: Record<string, string>) => ({ env, strictEnv: true, cwd: '/work', cols: 80, rows: 24 });
+  const backendEnvs = (env: Record<string, string>) => {
+    const [, ...pairs] = strictPaneEnvArgs(spawnOpts(env));
+    const pane = Object.fromEntries(pairs.map(pair => [pair.slice(0, pair.indexOf('=')), pair.slice(pair.indexOf('=') + 1)]));
+    return [ptyChildEnv(spawnOpts(env)), pane];
+  };
+  const forward = (base: NodeJS.ProcessEnv, botEnv: Record<string, string>) =>
+    freezeRuntimeHostEnv({ ...composeRuntimeHookEnv(base, botEnv) }, base);
+
+  it('keeps an explicit GitHub token of a default or inherit bot', () => {
+    const raw = { GITHUB_TOKEN: 'gh-sentinel', GH_TOKEN: 'gh-cli-sentinel' };
+    for (const policy of [undefined, { mode: 'inherit' as const }]) {
+      for (const env of backendEnvs(forward(host, botInjectedEnv(raw, policy)))) expect(env).toMatchObject(raw);
+    }
+  });
+
+  it('keeps a strict bot\'s token redaction', () => {
+    const final = forward(host, botInjectedEnv({ GITHUB_TOKEN: 'gh-sentinel' }, { mode: 'strict' }));
+    for (const env of backendEnvs(final)) expect(env).not.toHaveProperty('GITHUB_TOKEN');
+  });
+
+  it('keeps per-bot git config out of the worker-authored block', () => {
+    const base = { ...host, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'user.name', GIT_CONFIG_VALUE_0: 'turn-author' };
+    const bot = botInjectedEnv({ GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.sshCommand', GIT_CONFIG_VALUE_0: 'forged', GIT_CONFIG_KEY_1: 'x.y' });
+    for (const env of backendEnvs(forward(base, bot))) {
+      expect(env).toMatchObject({ GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'user.name', GIT_CONFIG_VALUE_0: 'turn-author' });
+      expect(env).not.toHaveProperty('GIT_CONFIG_KEY_1');
+    }
+  });
+
+  it('lets an allowlist plugin drop ambient values while host anchors survive', () => {
+    const final = freezeRuntimeHostEnv({ PATH: '/sandbox/bin', BOTMUX_OWNER_OPEN_ID: 'ou_forged' }, host);
+    for (const env of backendEnvs(final)) {
+      expect(env).not.toHaveProperty('HOST_AMBIENT');
+      expect(env).toMatchObject({ PATH: '/sandbox/bin', BOTMUX_SESSION_ID: 'sess-1', BOTMUX_OWNER_OPEN_ID: 'ou_owner', __OWNER_OPEN_ID: 'ou_owner' });
+    }
+  });
+});
+
+describe('runtime plugin env in the spawn plan', () => {
+  it('gives pre-spawn consumers the plugin env, not the per-bot layer it dropped', () => {
+    const plan = planChildSpawnEnv({
+      baseEnv: { HOME: '/host-home' },
+      botEnv: { HOME: '/bot-home', PRIVATE_BOT_SECRET: 'bot-secret' },
+      runtimeEnv: { HOME: '/plugin-home', PATH: '/usr/bin' },
+      scope: dshTuiResumeScope({ resume: false, cliId: 'antigravity', willReattachPersistent: false }),
+    });
+    expect(plan.injectEnv).toBeUndefined();
+    // The composition the Antigravity / AtomCode / Qoder pre-spawn steps read.
+    const effective = { ...plan.childEnv, ...plan.injectEnv };
+    expect(effective).not.toHaveProperty('PRIVATE_BOT_SECRET');
+    expect(resolveAntigravitySpawnStoreOptions({ effectiveHome: effective.HOME, botmuxConfigDir: '/cfg', env: effective }).homeDir)
+      .toBe('/plugin-home');
+  });
+
+  it('still scrubs launcher resume markers from the plugin env', () => {
+    const plan = planChildSpawnEnv({
+      baseEnv: {},
+      runtimeEnv: { PATH: '/usr/bin', DSH_TUI_RESUME_SESSION: 'stale' },
+      scope: dshTuiResumeScope({ resume: false, cliId: 'dsh-tui', willReattachPersistent: false }),
+    });
+    expect(plan.childEnv).toEqual({ PATH: '/usr/bin' });
   });
 });

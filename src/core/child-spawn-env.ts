@@ -26,6 +26,11 @@ export interface ChildSpawnEnvInput {
   botEnv?: Record<string, string>;
   /** Session env overlay removals (`cfg.envUnset`). */
   envUnset?: readonly string[];
+  /** A runtime plugin's final (host-refrozen) env. Replaces `baseEnv`, and no
+   *  per-bot layer is planned: the plugin already chose from the per-bot env,
+   *  so a separate layer would revive what it dropped for every consumer that
+   *  merges `childEnv` + `injectEnv`. */
+  runtimeEnv?: Record<string, string>;
   scope: ChildSpawnEnvScope;
 }
 
@@ -38,9 +43,9 @@ export interface ChildSpawnEnvPlan {
 }
 
 export function planChildSpawnEnv(input: ChildSpawnEnvInput): ChildSpawnEnvPlan {
-  const childEnv = scrubDshTuiResumeEnv({ ...input.baseEnv }, input.scope);
+  const childEnv = scrubDshTuiResumeEnv({ ...(input.runtimeEnv ?? input.baseEnv) }, input.scope);
   let injectEnv: Record<string, string> | undefined;
-  if (input.botEnv) {
+  if (input.botEnv && !input.runtimeEnv) {
     const botEnv = scrubDshTuiResumeEnv({ ...input.botEnv }, input.scope);
     // The host-owned selection travels in baseEnv only, even if a future caller
     // accidentally hands this plan unsanitized per-bot configuration.

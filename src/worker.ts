@@ -50968,15 +50968,16 @@ async function spawnCliBody(
       ...(isolatedQoderHome ? ['QODER_CONFIG_DIR'] : []),
     ];
     const spawnEnvPlan = planChildSpawnEnv({
+      baseEnv: childEnv,
+      botEnv: perBotInjectKeys.length ? perBotInjectEnv : undefined,
       // For a runtime plugin the hook's returned env is the operator-chosen
       // final baseline; re-pin the host control contract (identity/routing/
-      // binding/git channel) from the fully stamped+scrubbed childEnv. Do NOT
-      // also feed per-bot env as the planner's injectEnv: it was already offered
-      // via input.env, and re-layering it would (a) re-apply a stricter policy
+      // binding/git channel) from the fully stamped+scrubbed childEnv. The
+      // planner then drops the per-bot layer: it was already offered via
+      // input.env, and re-layering it would (a) re-apply a stricter policy
       // filter and (b) resurrect vars the plugin removed in pre-spawn
       // consumers that merge childEnv + injectEnv.
-      baseEnv: runtime ? freezeRuntimeHostEnv(runtime.env, childEnv) : childEnv,
-      botEnv: runtime ? undefined : (perBotInjectKeys.length ? perBotInjectEnv : undefined),
+      runtimeEnv: runtime ? freezeRuntimeHostEnv(runtime.env, childEnv) : undefined,
       envUnset: filterAppliedAdapterEnvUnset(cfg.envUnset, protectedSpawnEnvKeys),
       scope: dshTuiResumeScope({
         resume: effectiveResume,
