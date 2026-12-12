@@ -18,7 +18,7 @@ import { extractLarkBusinessCode, LARK_CODE_APP_SCOPE_MISSING, LARK_CODE_CHAT_RA
   structuredLarkCode } from '../../im/lark/lark-errors.js';
 import { sendUserMessage, updateMessage } from '../../im/lark/client.js';
 import { localeForBot } from '../../i18n/index.js';
-import { buildOncallImprovementCard, buildOncallImprovementStartedCard, buildOncallImprovementFailureCard, buildOncallImprovementEmptyCard, ONCALL_IMPROVEMENT_PAIR_ACTION } from '../../im/lark/oncall-improvement-card.js';
+import { buildOncallImprovementCard, buildOncallImprovementStartedCard, buildOncallImprovementFailureCard, buildOncallImprovementEmptyCard, buildSkillPublicationCard, ONCALL_IMPROVEMENT_PAIR_ACTION } from '../../im/lark/oncall-improvement-card.js';
 import { generateAuthUrl, handleCallbackUrlDetailed, isCallbackUrl, resolveUserTokenWithScopes } from '../../utils/user-token.js';
 import { larkScopeSatisfies } from '../../utils/lark-scope-match.js';
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
@@ -26,6 +26,7 @@ import { withFileLock, FileLockTimeoutError } from '../../utils/file-lock.js';
 import { logger } from '../../utils/logger.js';
 import { rmwBotEntry } from '../config-store.js';
 import { recoveryNoticeRetryDelayMs, recoveryNoticeSendNeverLanded } from '../ordinary-recovery-notice.js';
+import { recordOncallSkillPublication } from '../oncall-trace.js';
 import { listSessionsStrict } from '../session-store.js';
 import { ProtectedResultStore } from '../protected-result-store.js';
 import { ANALYZER_TIMEOUT_MS, analyzeImprovement, analyzerFor, prepareImprovementTargets, selectImprovementChats, currentBotCliConfigReason, currentBotCliUnavailableReason, type AnalyzerProvider, type DroppedEdit } from './analyzer.js';
@@ -44,6 +45,8 @@ import {
   type ImprovementRun,
   type ImprovementState,
 } from './store.js';
+import { processSkillPublications } from './skill-publication.js';
+import { publicationPending } from './skill-source.js';
 import { ensurePlaybookSkill, inspectPlaybookSkill } from './playbook-skill.js';
 import { repairOncallPermissions } from './permission-repair.js';
 import { oncallAuthorizationDiagnostics } from './authorization-diagnostics.js';
@@ -487,8 +490,15 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       cliId: bot.cliId, includeUserSkills: true, includeAllCliSkills,
     });
   };
+  const publishing = () => {
+    const registries = deps.bot().oncallSelfImprovement?.skillRegistries;
+    if (!registries) return;
+    const paths = new Set(candidates().filter(candidate => candidate.scope === 'project'
+      && candidate.sourceLabel === '.botmux/skills').map(candidate => candidate.path));
+    return { registries, paths };
+  };
   const applyOptions = {
-    appId, dataDir, store,
+    appId, dataDir, store, publishing,
     current: (proposal: Pick<ImprovementProposal, 'epoch' | 'owner'>) => valid(proposal.epoch, proposal.owner),
     allowedSkills: () => new Set(candidates(true).map(c => c.path)
       .filter(path => deps.bot().oncallSelfImprovement?.skillPaths.includes(path))),
@@ -779,11 +789,45 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     });
   }
 
-  function processApplies(): void {
-    if (!recoverInterrupted(applyOptions) || !eligible(deps.bot())) return;
-    for (const proposal of store.read().proposals) {
+  let publishingSkills = false;
+  async function processPublications(): Promise<void> {
+    if (publishingSkills || closed) return;
+    const jobs = store.read().proposals.filter(p => p.publicationTracePending || p.publications?.some(publicationPending));
+    if (!jobs.length) return;
+    publishingSkills = true;
+    try {
+      for (const proposal of jobs) {
+        if (closed) break;
+        await processSkillPublications({
+          store,
+          current: (p, job) => {
+            if (!valid(p.epoch, p.owner)) return;
+            const configured = publishing();
+            const target = p.edits.find(edit => edit.targetId === job.targetId)?.target;
+            if (target?.kind === 'skill' && configured?.paths.has(target.path)) return configured.registries[job.registry];
+          },
+          trace: p => recordOncallSkillPublication(deps.bot(), p),
+        }, proposal.id);
+        if (proposal.publications?.some(publicationPending)) void refreshCard(proposal.id);
+      }
+    } catch (error) {
+      if (!(error instanceof FileLockTimeoutError)) logger.warn('[oncall-improvement] skill publication unavailable');
+    } finally {
+      publishingSkills = false;
+      void deliverResults().catch(() => {});
+    }
+  }
+
+  function processApproved(proposals: ImprovementState['proposals']): void {
+    for (const proposal of proposals) {
       if (proposal.state === 'approved') applyImprovement(applyOptions, proposal.id);
     }
+    void processPublications().catch(() => {});
+  }
+
+  function processApplies(): void {
+    if (!recoverInterrupted(applyOptions) || !eligible(deps.bot())) return;
+    processApproved(store.read().proposals);
   }
 
   function status(owner: string, before?: string) {
@@ -816,6 +860,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       proposals: visible.map(p => ({
         id: p.id, version: p.version, createdAt: p.createdAt, state: p.state, coverage: p.coverage, evidence: p.evidence,
         notification: p.notification.state, error: p.error, hasSnapshot: !!p.snapshots?.length, selected: p.selected, dropped: p.dropped,
+        publications: p.publications,
         snapshot: p.snapshots?.map(s => ({ kind: s.file.kind, path: s.file.kind === 'skill' ? s.file.path : undefined,
           existed: s.before !== null, expectedNewSha256: s.expectedNewSha256 })),
         edits: p.edits.map(e => ({ targetId: e.targetId, kind: e.target.kind, path: e.target.kind === 'skill' ? e.target.path : undefined,
@@ -955,9 +1000,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       if (closed || !recoverInterrupted(applyOptions) || !eligible(deps.bot())) return;
       const ctx = reconcile();
       if (!ctx.config && !ctx.state.proposals.length && !ctx.state.resultNotices?.length) return;
-      for (const proposal of ctx.state.proposals) {
-        if (proposal.state === 'approved') applyImprovement(applyOptions, proposal.id);
-      }
+      processApproved(ctx.state.proposals);
       migratePendingFailure(ctx);
       migratePendingProposals(ctx.state);
       void deliverResults().catch(() => {});
@@ -1032,7 +1075,8 @@ export function startOncallImprovement(appId: string, dataDir: string) {
       const url = improvementDashboardUrl(appId);
       const card = notice.coverage
         ? buildOncallImprovementEmptyCard(notice.coverage, english, url)
-        : buildOncallImprovementFailureCard(notice.error, english, url);
+        : notice.publication ? buildSkillPublicationCard(notice.publication, english, url)
+          : buildOncallImprovementFailureCard(notice.error, english, url);
       return sendUserMessage(appId, notice.owner, card, 'interactive',
         notice.legacyUuid ?? `result-${notice.runId}`, undefined, { beforeWrite });
     },
