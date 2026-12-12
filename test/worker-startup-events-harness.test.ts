@@ -9,6 +9,9 @@ import { cliAdapterBindsOwnershipPid } from '../src/adapters/cli/ownership-pid.j
 import { detectCliStartupBlocker, startupBlockerKey } from '../src/core/cli-startup-blocker.js';
 import { buildBotmuxLarkNativeSessionTitle } from '../src/core/session-title.js';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
+import { createOpenCode2Adapter, openCode2ComposerHasDraft } from '../src/adapters/cli/opencode2.js';
+import { decideFirstWriteLiveness } from '../src/utils/input-gate.js';
+import { pendingInputAllowsTypeAhead } from '../src/utils/pending-input-queue.js';
 import { traexRestoredComposerReady } from '../src/adapters/cli/traex-footer.js';
 import { shouldFenceTraexStartupInput } from '../src/core/traex-startup-input.js';
 import type { WorkerToDaemon } from '../src/types.js';
@@ -220,6 +223,62 @@ describe('native semantic title notifications', () => {
 });
 
 describe('opening input settle and first-write liveness gates', () => {
+  it.each([
+    { footer: 'commands', modal: true },
+    { footer: 'ctrl+p commands', modal: true },
+    { footer: 'ctrl+k commands', modal: false },
+  ])('rechecks a serial OpenCode 2 input with "$footer" and modal=$modal', async ({ footer, modal }) => {
+    vi.useFakeTimers();
+    const { scope, flush } = workerSubmitHarness();
+    const dialog = `What's new in 2.5.1       esc\n        ${footer}\n        ok enter`;
+    const lateDialog = footer === 'ctrl+p commands';
+    let viewport = lateDialog ? 'loading' : modal ? dialog : footer;
+    const writeInput = vi.fn(async () => ({ submitted: true }));
+    Object.assign(scope, {
+      cliAdapter: { ...createOpenCode2Adapter('/bin/true'), writeInput },
+      lastInitConfig: { cliId: 'opencode2' }, cliName: () => 'OpenCode 2',
+      renderer: { rawSnapshot: () => 'ctrl+p commands', markNewTurn: vi.fn() },
+      backend: { captureViewport: () => viewport }, firstWriteCaptureAtMs: 0, FIRST_WRITE_CAPTURE_INTERVAL_MS: 1_000,
+      runtimePtyInputPolicy: () => ({ supportsTypeAhead: false, allowBackToBackWrites: true }),
+      pendingInputAllowsTypeAhead, decideFirstWriteLiveness, detectCliStartupBlocker, openCode2ComposerHasDraft,
+      scheduleBusyPatternIdleProbe: vi.fn(),
+      beginCliWriteCycle: () => { scope.isPromptReady = false; },
+      firstWriteSpawnedAtMs: Date.now() - scope.FIRST_PROMPT_HARD_TIMEOUT_MS + 300, firstWriteLivenessConfirmed: false,
+      FIRST_WRITE_LIVENESS_POLL_MS: 100, FIRST_WRITE_HELD_POLL_MS: 500,
+      lastPtyOutputAtMs: Date.now() - 1, READY_FLUSH_SETTLE_MS: 100,
+    });
+    for (const name of [
+      'firstWriteScreen', 'firstWriteMayProceed', 'armFirstWriteLivenessRecheck', 'stopFirstWriteLivenessRecheck',
+      'inputBoxJudgeable', 'adapterInputBoxReady', 'notifyFirstWriteHeldPastHardCap', 'notifyHeldInput',
+    ]) scope[name] = loadWorkerFunction(name, scope);
+
+    await flush();
+    expect(writeInput).not.toHaveBeenCalled();
+    if (lateDialog) {
+      // 临近硬超时时弹窗盖住首帧，上一帧的终端缓存应立即失效。
+      await vi.advanceTimersByTimeAsync(150);
+      viewport = dialog;
+      scope.lastPtyOutputAtMs = Date.now();
+    }
+    await vi.advanceTimersByTimeAsync(1_500);
+    if (modal) {
+      // 超时后另一次 flush 也不能绕过当前屏幕检查。
+      await flush();
+      expect(writeInput).not.toHaveBeenCalled();
+      expect(scope.pendingMessages).toHaveLength(1);
+      expect(scope.send.mock.calls.filter(([m]: WorkerToDaemon[]) => m.type === 'user_notify')).toHaveLength(1);
+      // 关闭弹窗后有人正在编辑，只有清空草稿后才能提交，不再发第二次 idle。
+      const composer = (text: string) => `┃\n┃  ${text}\n┃\n┃  Build auto · Model\n╹▀▀▀▀▀▀▀▀\nctrl+p commands`;
+      viewport = composer('manual draft');
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(writeInput).not.toHaveBeenCalled();
+      viewport = composer('Ask anything… "Fix a TODO in the codebase"');
+      await vi.advanceTimersByTimeAsync(1_500);
+    }
+    expect(writeInput).toHaveBeenCalledTimes(1);
+    expect(scope.pendingMessages).toHaveLength(0);
+  });
+
   it('replaces the first-write recheck on synchronous flush re-entry instead of multiplying timers', async () => {
     vi.useFakeTimers();
     const scope: Record<string, any> = {

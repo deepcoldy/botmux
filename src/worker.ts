@@ -765,7 +765,7 @@ import {
   resolveRenderDimensions,
 } from './utils/render-dimensions.js';
 import { bridgeSpecFor, createCliAdapterSync, locateOnPath, resolveCommandEntry, resolveEffectiveCliId } from './adapters/cli/registry.js';
-import { resolveOpenCode2ResumeSessionId } from './adapters/cli/opencode2.js';
+import { openCode2CliConfigContent, openCode2ComposerHasDraft, resolveOpenCode2ResumeSessionId } from './adapters/cli/opencode2.js';
 import { parsePiInstallUpdatedNotice, readPiInstallVersion } from './adapters/cli/pi.js';
 import { appendCursorInputMarker, applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, CURSOR_FOLLOW_UPS_PANEL, cursorOpeningBridgeMarkInput, cursorStopLeftParkedFollowUp, prepareCursorManagedWrite } from './adapters/cli/cursor.js';
 import { cliAdapterBindsOwnershipPid } from './adapters/cli/ownership-pid.js';
@@ -8180,14 +8180,16 @@ function notifyFirstWriteHeldPastHardCap(): void {
  *  that and then sat still would look blank forever. When the renderer shows
  *  no prompt, consult the backend's own viewport (rate-limited) — the same
  *  authoritative screen the first-prompt timeout probe reads. */
-function firstWriteScreen(): { viewport: string | undefined; promptVisible: boolean } {
+function firstWriteScreen(): { viewport: string | undefined; promptVisible: boolean; blocked?: boolean } {
   const pattern = cliAdapter?.readyPattern;
   let viewport: string | undefined;
   if (renderer) {
     try { viewport = renderer.rawSnapshot(); } catch { viewport = undefined; }
   }
   const visible = (text: string | undefined): boolean => matchesFirstWritePrompt(pattern, text, cliAdapter?.id);
-  if (visible(viewport)) return { viewport, promptVisible: true };
+  // OpenCode 2 可能在首帧页脚之后才绘制弹窗，以当前终端画面为准。
+  const preferBackend = cliAdapter?.id === 'opencode2';
+  if (!preferBackend && visible(viewport)) return { viewport, promptVisible: true };
   if (lastInitConfig?.cliId === 'traex'
     && typeof traexNativeViewportEvidence !== 'undefined'
     && traexNativeViewportEvidence.hasEntry()) {
@@ -8198,14 +8200,19 @@ function firstWriteScreen(): { viewport: string | undefined; promptVisible: bool
   const be = backend;
   if (be && (be.captureViewport || be.captureCurrentScreen) && backendScreenEvidenceIsAuthoritativeForMutation()) {
     const now = Date.now();
-    if (now - firstWriteCaptureAtMs >= FIRST_WRITE_CAPTURE_INTERVAL_MS) {
+    if (now - firstWriteCaptureAtMs >= FIRST_WRITE_CAPTURE_INTERVAL_MS
+      || (preferBackend && lastPtyOutputAtMs >= firstWriteCaptureAtMs)) {
       firstWriteCaptureAtMs = now;
       try { firstWriteCapturedViewport = be.captureViewport?.() ?? be.captureCurrentScreen?.(); } catch { firstWriteCapturedViewport = undefined; }
     }
-    if (visible(firstWriteCapturedViewport)) return { viewport: firstWriteCapturedViewport, promptVisible: true };
-    if (firstWriteCapturedViewport?.trim() && !viewport?.trim()) viewport = firstWriteCapturedViewport;
+    if (!preferBackend && visible(firstWriteCapturedViewport)) return { viewport: firstWriteCapturedViewport, promptVisible: true };
+    if (firstWriteCapturedViewport?.trim() && (preferBackend || !viewport?.trim())) viewport = firstWriteCapturedViewport;
   }
-  return { viewport, promptVisible: false };
+  // 首个 idle 之后出现的弹窗和人工草稿不能被页脚或硬超时放行。
+  if (preferBackend && viewport && (detectCliStartupBlocker(viewport) || openCode2ComposerHasDraft(viewport))) {
+    return { viewport, promptVisible: false, blocked: true };
+  }
+  return { viewport, promptVisible: visible(viewport) };
 }
 
 /** Re-drive a held first write once the prompt is on screen and the startup
@@ -8249,8 +8256,9 @@ function armFirstWriteLivenessRecheck(): void {
       return;
     }
     const screen = firstWriteScreen();
-    if (screen.viewport && typeof detectCliStartupBlocker === 'function' && detectCliStartupBlocker(screen.viewport)) {
+    if (screen.blocked || (screen.viewport && typeof detectCliStartupBlocker === 'function' && detectCliStartupBlocker(screen.viewport))) {
       promptSeenAtMs = 0;
+      if (pastHardCap && screen.blocked) notifyFirstWriteHeldPastHardCap();
       schedule(FIRST_WRITE_HELD_POLL_MS);
       return;
     }
@@ -8277,14 +8285,15 @@ function firstWriteMayProceed(): boolean {
   if (firstWriteLivenessConfirmed) return true;
   const elapsedMs = Date.now() - firstWriteSpawnedAtMs;
   const inputBoxReady = adapterInputBoxReady();
+  const screen = inputBoxReady === undefined ? firstWriteScreen() : undefined;
   const verdict = decideFirstWriteLiveness({
     readyPattern: cliAdapter?.readyPattern,
-    viewport: inputBoxReady === undefined ? firstWriteScreen().viewport : undefined,
+    viewport: screen?.viewport,
     // A direct ready command (dsh-tui) proves the input box; Claude-family
     // SessionStart only proves the startup selector is behind us.
     readySignal: sessionStartSignalAtMs !== undefined && !cliAdapter?.claudeDataDir,
     hardCapReached: elapsedMs >= FIRST_PROMPT_HARD_TIMEOUT_MS,
-    inputBoxReady,
+    inputBoxReady: screen?.blocked ? false : inputBoxReady,
     cliId: cliAdapter?.id,
   });
   if (verdict.write) {
@@ -39759,7 +39768,8 @@ async function flushPending(): Promise<void> {
     // before anything is typed (see decideFirstWriteLiveness). The queue stays
     // untouched; a poll re-drives this flush once the prompt has rendered.
     if (!firstWriteMayProceed()) {
-      if (inputBoxJudgeable()) keepPromptReadyAfterHold();
+      // 尚未写入，保留本次就绪状态，否则串行输入的重检会在 flushPending 入口被拦截。
+      if (inputBoxJudgeable() || cliAdapter?.id === 'opencode2') keepPromptReadyAfterHold();
       return;
     }
     // Type-ahead and first-prompt timeout paths can bypass markPromptReady.
@@ -48467,6 +48477,12 @@ async function spawnCliBody(
       && cliModelSupportsReasoningEffort('kimi', cfg.model, cfg.reasoningEffort)) {
     // 复用逐会话 env 注入，避免污染共享 tmux server 或修改 Kimi 全局配置。
     perBotInjectEnv.KIMI_MODEL_THINKING_EFFORT = cfg.reasoningEffort;
+  }
+  if (cliAdapter.id === 'opencode2' && launchEnv?.OPENCODE_CLI_CONFIG_CONTENT === undefined
+    && !cfg.envUnset?.includes('OPENCODE_CLI_CONFIG_CONTENT')) {
+    perBotInjectEnv.OPENCODE_CLI_CONFIG_CONTENT = openCode2CliConfigContent(
+      perBotInjectEnv.OPENCODE_CLI_CONFIG_CONTENT ?? childEnv.OPENCODE_CLI_CONFIG_CONTENT,
+    );
   }
   if (cliAdapter.id === 'ebsd') assertEbsdPerBotEnv(perBotInjectEnv);
   if (boundLark) {

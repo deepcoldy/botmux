@@ -1084,7 +1084,9 @@ describe('debug keep-shell wrapper end-to-end', () => {
       const script = buildDebugKeepShellScript('/bin/sh', '/home/u/.botmux/bin');
       // Syntax-check the script in /bin/sh — guards against typos in the
       // template that no test of buildDebugKeepShellScript alone would catch.
-      const syntaxCheck = spawnSync('/bin/sh', ['-n', '-c', script], {
+      // 部分 dash 会执行 -n -c 的命令串，改从标准输入做语法检查，避免在没有参数时执行 shift。
+      const syntaxCheck = spawnSync('/bin/sh', ['-n'], {
+        input: script,
         encoding: 'utf-8',
       });
       expect(syntaxCheck.status).toBe(0);
@@ -1098,13 +1100,15 @@ describe('debug keep-shell wrapper end-to-end', () => {
         ['-c', probeScript, '_',
           tmpdir(),               // $1 cwd
           'BOTMUX=1',              // env injection
-          '/bin/sh', '-c', 'exit 7',  // fake CLI exiting non-zero
+          'OPENCODE_CLI_CONFIG_CONTENT={"highlights":false}',
+          '/bin/sh', '-c', 'echo "$OPENCODE_CLI_CONFIG_CONTENT"; exit 7',
         ],
         { encoding: 'utf-8' },
       );
       expect(result.status).toBe(0);             // wrapper itself succeeds
       expect(result.stderr).toContain('[botmux debug]');
       expect(result.stderr).toContain('status 7'); // surfaced fake CLI exit
+      expect(result.stdout).toContain('{"highlights":false}');
       expect(result.stdout).toContain('PROBE-RAN');
     },
   );

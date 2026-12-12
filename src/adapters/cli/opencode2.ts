@@ -13,6 +13,7 @@ import {
   withDb,
 } from './opencode.js';
 
+import { stripAnsiScreenText } from '../../utils/idle-detector.js';
 import { delay } from '../../utils/timing.js';
 
 /**
@@ -43,6 +44,33 @@ import { delay } from '../../utils/timing.js';
  */
 
 const OPENCODE_PASTE_THRESHOLD = 150;
+
+/** 2.5.1 的输入区在底边、模型行和空行上方。关闭弹窗后可能已经有人开始打字。 */
+export function openCode2ComposerHasDraft(viewport: string): boolean {
+  const lines = stripAnsiScreenText(viewport).split(/\r?\n/).reverse();
+  const edge = lines.findIndex(line => /^\s*╹▀{8,}/.test(line));
+  if (edge < 0 || !/^\s*┃\s*$/.test(lines[edge + 2])) return false;
+  for (const line of lines.slice(edge + 3)) {
+    const row = /^\s*┃\s*(.*)$/.exec(line);
+    if (!row) break;
+    if (row[1] && !row[1].startsWith('Ask anything…')) return true;
+  }
+  return false;
+}
+
+/** 托管终端默认关闭升级弹窗，保留用户显式设置和其他 CLI 配置。 */
+export function openCode2CliConfigContent(content: string | undefined): string {
+  if (!content) return '{"highlights":false}';
+  let config: unknown;
+  try {
+    config = JSON.parse(content);
+  } catch {
+    // 非标准 JSON 交给 OpenCode 自己解析。
+    return content;
+  }
+  if (!config || typeof config !== 'object' || Array.isArray(config) || 'highlights' in config) return content;
+  return JSON.stringify({ ...config, highlights: false });
+}
 
 // The published next builds from 14598 through 16396 predate the root --auto
 // option (upstream 771174b5c3). The daemon retains "2 v" from "opencode2 v…"

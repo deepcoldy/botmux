@@ -341,6 +341,8 @@ Grok Build, Reasonix, OpenCode 2, DeepSeek Harness (dsh / dsh-tui), MiniMax Code
 | AtomCode | `atomcode` | `atomcode` |
 | CodeBuddy Code | `codebuddy` | `codebuddy` |
 
+**OpenCode 2** uses `OPENCODE_CLI_CONFIG_CONTENT` in Botmux to hide release highlights by default. This overrides the local `cli.json` setting without editing the file. To show highlights, set `"OPENCODE_CLI_CONFIG_CONTENT": "{\"highlights\":true}"` in the bot's `env`. The first message stays queued until you dismiss the dialog in the web terminal.
+
 **Forge × TraeX**: to start TraeX through Forge, pick **Forge x TraeX** in the CLI menu of `botmux setup` or the Dashboard, or write `"cliId": "traex", "cliLaunchMode": "forge-traex"` in `bots.json`. botmux then launches `forge run --agent traex --agent-args ...`, so `forge` must be on PATH. This launch mode only works with `cliId: "traex"` and can't be combined with `wrapperCli`, `cliRuntime`, `cliPathOverride`, the file sandbox or `readIsolation`; such configs are rejected.
 
 ### TraeX automatic model switching (experimental) {#traex-auto-model}
