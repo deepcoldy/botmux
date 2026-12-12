@@ -8,6 +8,7 @@ import type { BotConfig } from '../src/bot-registry.js';
 import { normalizeOncallSelfImprovementConfig } from '../src/services/oncall-improvement/policy.js';
 import { createOncallImprovementRuntime } from '../src/services/oncall-improvement/runtime.js';
 import { processSkillPublications } from '../src/services/oncall-improvement/skill-publication.js';
+import { recordOncallSkillPublication } from '../src/services/oncall-trace.js';
 import { hashTraceSkill } from '../src/services/oncall-trace-skills.js';
 import { withFileLock } from '../src/utils/file-lock.js';
 import { ImprovementStore, sha256, type ImprovementProposal, type ImprovementResultNotice } from '../src/services/oncall-improvement/store.js';
@@ -269,7 +270,7 @@ function companionShaOf(skillPath: string): string {
   return companions.digest('hex');
 }
 
-it('resumes a durable syncing job after restart without replaying publish', async () => {
+it.each(['matching package', 'companion drift after rename'] as const)('resumes a durable syncing job with %s without replaying publish', async scenario => {
   const f = setup();
   // The applied content is on disk (the apply step would have written it).
   writeFileSync(f.path, f.after);
@@ -292,10 +293,37 @@ it('resumes a durable syncing job after restart without replaying publish', asyn
     }];
     return { value: undefined };
   });
+  const drifted = scenario === 'companion drift after rename';
+  if (drifted) {
+    writeFileSync(f.path, f.after.replaceAll('1.2.3', '1.2.4'));
+    writeFileSync(join(dirname(f.path), 'example.txt'), 'Manual edit after the local rename');
+  }
   await processSkillPublications({ store: f.store, current: () => undefined, trace: () => true }, f.proposal.id);
-  expect(f.store.readProposal(f.proposal.id)?.publications?.[0]?.status).toBe('published');
+  expect(f.store.readProposal(f.proposal.id)?.publications?.[0]?.status).toBe(drifted ? 'local_changed' : 'published');
+  expect(f.store.read().resultNotices?.map(notice => notice.publication?.status) ?? []).toEqual(drifted ? ['local_changed'] : []);
   const local = readFileSync(f.path, 'utf8');
   expect(parse(local.split('---')[1]!).metadata).toMatchObject({ version: '1.2.4', source: { baseVersion: '1.2.4' } });
   // Resuming the sync must never invoke the publish command again.
   expect(existsSync(f.calls)).toBe(false);
+});
+
+
+it('writes a publication receipt through the non-Linux filesystem path', () => {
+  const f = setup();
+  const proposal: ImprovementProposal = {
+    ...f.proposal, state: 'applied',
+    publications: [{ targetId: 'example-edit', registry: 'example-registry', name: 'my-skill',
+      baseVersion: '1.2.3', version: '1.2.4', status: 'published' }],
+  };
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  try {
+    Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
+    expect(recordOncallSkillPublication(f.bot, proposal)).toBe(true);
+  } finally { Object.defineProperty(process, 'platform', platform); }
+  const directory = join(f.bot.defaultOncall!.traceDir!, 'improvements');
+  const files = readdirSync(directory);
+  expect(files).toHaveLength(1);
+  expect(JSON.parse(readFileSync(join(directory, files[0]!), 'utf8'))).toMatchObject({
+    proposalId: f.proposal.id, publications: [{ status: 'published', version: '1.2.4' }],
+  });
 });

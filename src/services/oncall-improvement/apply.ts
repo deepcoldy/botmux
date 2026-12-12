@@ -457,12 +457,13 @@ export function publicationSnapshot(proposal: ImprovementProposal, job: SkillPub
       try {
         return withFileLockSync(path, () => withSkillFile(path, (leaf, fd) => {
           const actual = readFileValue(leaf);
-          if (same(actual, release)) {
+          const alreadyVersioned = same(actual, release);
+          if ((!alreadyVersioned && !same(actual, after)) || !companionsMatch()) return false;
+          if (alreadyVersioned) {
             const directory = fd ?? openSync(dirname(leaf), constants.O_RDONLY);
             try { fsyncSync(directory); } finally { if (fd === undefined) closeSync(directory); }
             return true;
           }
-          if (!same(actual, after) || !companionsMatch()) return false;
           writeFileValue(leaf, release, fd);
           return true;
         }), { maxWaitMs: 0 });

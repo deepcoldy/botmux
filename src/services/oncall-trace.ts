@@ -368,8 +368,8 @@ export function recordOncallSkillPublication(bot: BotConfig, proposal: Improveme
     }, null, 2) + '\n';
     withTraceFiles(dirname(root), root, files => withArtifactDir(files, 'improvements', dir => {
       const opts = { mode: 0o600, durable: true, followTargetSymlink: false };
-      if (dir.fd === undefined) atomicWriteFileSync(join(dir.dir, `${key}.json`), data, opts);
-      else atomicWriteFileAtSync(dir.fd, `${key}.json`, data, opts);
+      if (process.platform === 'linux' && dir.fd !== undefined) atomicWriteFileAtSync(dir.fd, `${key}.json`, data, opts);
+      else atomicWriteFileSync(join(dir.dir, `${key}.json`), data, opts);
     }));
     return true;
   }) === true;
