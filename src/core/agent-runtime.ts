@@ -1,6 +1,10 @@
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { BOTMUX_INJECTED_ENV_KEYS, GIT_CONFIG_PAIR_ENV_KEY } from '../utils/child-env.js';
+import {
+  BOTMUX_INJECTED_ENV_KEYS,
+  GIT_CONFIG_PAIR_ENV_KEY,
+  WORKFLOW_WORKER_ENV_KEYS,
+} from '../utils/child-env.js';
 
 type Launch = {
   cliId: string;
@@ -21,11 +25,27 @@ type Command = { bin: string; args: string[]; cwd: string; env: Record<string, s
 export type BeforeAgentSpawn = (input: Readonly<Launch>) => Command | Promise<Command>;
 
 const GIT_CONFIG_COUNT_KEY = 'GIT_CONFIG_COUNT';
+// Legacy shell-quoted `-c` channel. Git gives it precedence over the numbered
+// GIT_CONFIG_* pairs when both are present, so it must be rebuilt from the host
+// exactly like the numbered channel.
+const GIT_CONFIG_PARAMETERS_KEY = 'GIT_CONFIG_PARAMETERS';
 
-/** The turn-authored git command-line config channel (numbered pairs). */
+/** The worker-owned git command-line config channel (numbered pairs + legacy). */
 function isGitConfigChannelKey(key: string): boolean {
-  return key === GIT_CONFIG_COUNT_KEY || GIT_CONFIG_PAIR_ENV_KEY.test(key);
+  return key === GIT_CONFIG_COUNT_KEY
+    || key === GIT_CONFIG_PARAMETERS_KEY
+    || GIT_CONFIG_PAIR_ENV_KEY.test(key);
 }
+
+/**
+ * Every host-owned launch contract the plugin must not forge or drop: the
+ * general botmux injection set plus the v3 workflow/goal worker set (the latter
+ * is deliberately NOT part of BOTMUX_INJECTED_ENV_KEYS).
+ */
+const HOST_CONTROL_ENV_KEYS: readonly string[] = [
+  ...BOTMUX_INJECTED_ENV_KEYS,
+  ...WORKFLOW_WORKER_ENV_KEYS,
+];
 
 export async function resolveAgentRuntime(modulePath: string, launch: Launch): Promise<Command> {
   if (!isAbsolute(modulePath)) throw new Error('Runtime plugin requires an absolute module path');
@@ -55,11 +75,12 @@ export async function resolveAgentRuntime(modulePath: string, launch: Launch): P
  * env plus the policy-filtered per-bot env. Per-bot values win on collision,
  * matching the normal backend layering (injectEnv applied after env).
  *
- * The per-bot git command-line config channel is excluded exactly as the PTY/
- * tmux backends exclude it from `injectEnv`: `GIT_CONFIG_COUNT` /
- * `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` are owned by the worker's
- * turn-authored block already present in `base`. Letting a bots.json env entry
- * through here would let it override this turn's git attribution once the
+ * The per-bot git command-line config channel is excluded from the baseline
+ * (numbered `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`
+ * plus the legacy `GIT_CONFIG_PARAMETERS`), mirroring the git-channel ownership
+ * the PTY/tmux backends enforce on `injectEnv`: the worker's turn-authored
+ * block already present in `base` is authoritative. Letting a bots.json env
+ * entry through would let it override this turn's git attribution once the
  * plugin forwards the baseline.
  */
 export function composeRuntimeHookEnv(
@@ -85,19 +106,22 @@ export function composeRuntimeHookEnv(
  *
  * The plugin may remove or change ordinary ambient/credential variables (that is
  * the point of an allowlist sandbox), but it must not forge or drop botmux's
- * own control plane: every key in {@link BOTMUX_INJECTED_ENV_KEYS} (owner
- * identity, session/chat routing, runtime binding, MCP gateway capability,
- * registry pin, …) is forced back to the worker-composed host value when
- * present, and removed when the host did not set it (e.g. an ownerless or
- * non-sandboxed session). The turn-authored git config channel is rebuilt from
- * the host env the same way. Returns a new object; inputs are not mutated.
+ * own control plane: every key in {@link HOST_CONTROL_ENV_KEYS} (the
+ * {@link BOTMUX_INJECTED_ENV_KEYS} set plus {@link WORKFLOW_WORKER_ENV_KEYS}
+ * — owner identity, session/chat routing, runtime binding, MCP gateway
+ * capability, registry pin, v3 workflow/goal contract, …) is forced back to the
+ * worker-composed host value when present, and removed when the host did not
+ * set it (e.g. an ownerless or non-workflow session). The git command-line
+ * config channel — numbered pairs and the legacy `GIT_CONFIG_PARAMETERS`,
+ * which Git prefers over numbered pairs — is rebuilt from the host env the
+ * same way. Returns a new object; inputs are not mutated.
  */
 export function freezeRuntimeHostEnv(
   finalEnv: Record<string, string>,
   hostEnv: NodeJS.ProcessEnv,
 ): Record<string, string> {
   const frozen: Record<string, string> = { ...finalEnv };
-  for (const key of BOTMUX_INJECTED_ENV_KEYS) {
+  for (const key of HOST_CONTROL_ENV_KEYS) {
     const value = hostEnv[key];
     if (typeof value === 'string') frozen[key] = value;
     else delete frozen[key];

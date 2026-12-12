@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
@@ -123,11 +124,12 @@ describe('composeRuntimeHookEnv', () => {
     expect(bot).toEqual({ B: '2' });
   });
 
-  it('keeps host git channel but drops per-bot GIT_CONFIG_* forgery', () => {
+  it('keeps host git channel but drops per-bot numbered + legacy GIT_CONFIG_* forgery', () => {
     const base = {
       GIT_CONFIG_COUNT: '1',
       GIT_CONFIG_KEY_0: 'user.name',
       GIT_CONFIG_VALUE_0: 'Host Owner',
+      GIT_CONFIG_PARAMETERS: "'user.name=HostLegacy'",
       PATH: '/usr/bin',
     };
     const bot = {
@@ -136,12 +138,14 @@ describe('composeRuntimeHookEnv', () => {
       GIT_CONFIG_VALUE_0: 'Bot Forged',
       GIT_CONFIG_KEY_1: 'user.email',
       GIT_CONFIG_VALUE_1: 'bot@example.com',
+      GIT_CONFIG_PARAMETERS: "'user.name=BotLegacy'",
       GITHUB_TOKEN: 'ghp_x',
     };
     const env = composeRuntimeHookEnv(base, bot);
     expect(env.GIT_CONFIG_VALUE_0).toBe('Host Owner');
     expect(env.GIT_CONFIG_VALUE_1).toBeUndefined();
     expect(env.GIT_CONFIG_KEY_1).toBeUndefined();
+    expect(env.GIT_CONFIG_PARAMETERS).toBe("'user.name=HostLegacy'");
     expect(env.GITHUB_TOKEN).toBe('ghp_x');
   });
 });
@@ -233,5 +237,74 @@ describe('freezeRuntimeHostEnv', () => {
     expect(frozen.GIT_CONFIG_KEY_1).toBeUndefined();
     expect(frozen.GIT_CONFIG_VALUE_1).toBeUndefined();
     expect(frozen.KEEP_ME).toBe('yes');
+  });
+
+  it('neutralizes a plugin legacy GIT_CONFIG_PARAMETERS that Git prefers', () => {
+    const hostGit = {
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'user.name',
+      GIT_CONFIG_VALUE_0: 'HostOwner',
+    };
+    const forged = {
+      GIT_CONFIG_PARAMETERS: "'user.name=LegacyForged'",
+    };
+    const frozen = freezeRuntimeHostEnv(forged, hostGit);
+    expect(frozen.GIT_CONFIG_PARAMETERS).toBeUndefined();
+    expect(frozen.GIT_CONFIG_VALUE_0).toBe('HostOwner');
+
+    // When the host itself carries the legacy channel it is restored verbatim.
+    const hostLegacy = { ...hostGit, GIT_CONFIG_PARAMETERS: "'user.name=HostLegacy'" };
+    const restored = freezeRuntimeHostEnv(forged, hostLegacy);
+    expect(restored.GIT_CONFIG_PARAMETERS).toBe("'user.name=HostLegacy'");
+  });
+
+  it('re-pins the v3 workflow/goal contract and removes forgery outside workflow', () => {
+    const workflowHost = {
+      BOTMUX_WORKFLOW: '1',
+      BOTMUX_WORKFLOW_RUN_ID: 'run-1',
+      BOTMUX_GOAL_MANIFEST_PATH: '/host/manifest.json',
+      BOTMUX_GOAL_PATH: '/host/goal',
+    };
+    const plugin = {
+      BOTMUX_WORKFLOW: '0',
+      BOTMUX_GOAL_MANIFEST_PATH: '/plugin/forged.json',
+      BOTMUX_GOAL_PATH: '/plugin/goal',
+      BOTMUX_GOAL_INPUTS_PATH: '/plugin/in',
+    };
+    const frozen = freezeRuntimeHostEnv(plugin, workflowHost);
+    expect(frozen.BOTMUX_WORKFLOW).toBe('1');
+    expect(frozen.BOTMUX_WORKFLOW_RUN_ID).toBe('run-1');
+    expect(frozen.BOTMUX_GOAL_MANIFEST_PATH).toBe('/host/manifest.json');
+    expect(frozen.BOTMUX_GOAL_PATH).toBe('/host/goal');
+    // Workflow key absent on the host (e.g. a normal chat) is deleted even if forged.
+    const normal = freezeRuntimeHostEnv({ BOTMUX_WORKFLOW: '1', BOTMUX_V3_GOAL: 'g' }, {});
+    expect(normal.BOTMUX_WORKFLOW).toBeUndefined();
+    expect(normal.BOTMUX_V3_GOAL).toBeUndefined();
+  });
+
+  it('real git resolves the rebuilt host author over a forged legacy channel', () => {
+    let gitOk = true;
+    try { execFileSync('git', ['--version'], { stdio: 'ignore' }); } catch { gitOk = false; }
+    if (!gitOk) return; // git absent (unlikely in CI): the pure assertions above still pin the contract
+    const home = mkdtempSync(join(tmpdir(), 'ar-git-home-'));
+    try {
+      const host = {
+        GIT_CONFIG_COUNT: '1',
+        GIT_CONFIG_KEY_0: 'user.name',
+        GIT_CONFIG_VALUE_0: 'HostOwner',
+      };
+      const plugin = { GIT_CONFIG_PARAMETERS: "'user.name=LegacyForged'" };
+      const frozen = freezeRuntimeHostEnv(plugin, host);
+      const env: Record<string, string> = {
+        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        HOME: home,
+        GIT_CONFIG_NOSYSTEM: '1',
+        ...frozen,
+      };
+      const name = execFileSync('git', ['config', 'user.name'], { env, encoding: 'utf8' }).trim();
+      expect(name).toBe('HostOwner');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });
