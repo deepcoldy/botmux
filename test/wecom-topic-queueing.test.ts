@@ -443,3 +443,49 @@ describe('频道任务不走流式', () => {
     } finally { cleanup(); }
   });
 });
+
+describe('锁与撤销交叠的纵深防御', () => {
+  it('冻结目标已等于被锁会话时也暂停，不绕过锁直接派发', async () => {
+    const { bridge, trigger, cleanup } = harness();
+    try {
+      await bridge.receive(singleMessage('m1', '第一条'));
+      const task = Object.values(bridge.state.tasks)[0];
+      const route = task.route;
+      task.request.target.sessionId = 's1';
+      bridge.state.routes[route] = 's1';
+      (bridge.state.sessionLocks ??= {})['s1'] = 'uncertain' as any;
+      await bridge.tick();
+      expect(trigger).not.toHaveBeenCalled();
+      expect(task.result).toContain('会话已暂停');
+    } finally { cleanup(); }
+  });
+
+  it('派发响应在途时任务被撤销：响应里的新 turn 被中断，不留孤儿', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wecom-f4-'));
+    let resolveTrigger: ((response: any) => void) | undefined;
+    const interrupt = vi.fn(async () => {});
+    const bridge = new WecomBridge({
+      botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice'],
+      transport: { reply: vi.fn(async () => {}), send: vi.fn(async () => {}) },
+      core: {
+        trigger: vi.fn(() => new Promise(resolve => { resolveTrigger = resolve; })),
+        result: vi.fn(async () => ({ ok: true, state: 'running' })),
+        interrupt,
+      },
+      policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true }),
+    } as any);
+    try {
+      await bridge.receive(singleMessage('m1', '第一条'));
+      const tickP = bridge.tick();
+      await vi.waitFor(() => expect(resolveTrigger).toBeDefined());
+      const task = Object.values(bridge.state.tasks)[0];
+      task.revoked = true;
+      task.delivered = true;
+      resolveTrigger!({ ok: true, triggerId: 't9', target: { kind: 'turn', sessionId: 's9' } });
+      await tickP;
+      expect(interrupt).toHaveBeenCalledWith('s9', 't9');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

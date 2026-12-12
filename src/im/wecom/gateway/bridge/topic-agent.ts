@@ -32,8 +32,16 @@ export function topicTickets(bridge: WecomBridge, topicId: string): WecomTopicTi
 }
 
 function saveTickets(bridge: WecomBridge, topicId: string, tickets: WecomTopicTicket[]): void {
-  (bridge.state.topicTickets ??= {})[topicId] = tickets;
+  putTickets(bridge, topicId, tickets);
   bridge.save();
+}
+
+/** 只更新内存工单表，不落盘。入站路由阶段用：此时 `seen` 已置位但任务尚未
+ *  建立，单独 save 会把「seen 有、task 无」提前持久化，崩溃/半写后平台重投
+ *  会被永久判重而静默丢消息。变更随该消息终态的第一次 save（admitTask/
+ *  refuseTurn）原子落盘。 */
+function putTickets(bridge: WecomBridge, topicId: string, tickets: WecomTopicTicket[]): void {
+  (bridge.state.topicTickets ??= {})[topicId] = tickets;
 }
 
 /**
@@ -71,6 +79,8 @@ export interface WecomTopicRouteOutcome {
 export function ensureTopicTicketForPost(
   this: WecomBridge,
   message: WecomInboundMessage,
+  /** false = 只改内存，随准入终态一起落盘（入站路由路径）。 */
+  persist = true,
 ): WecomTopicTicket | undefined {
   const topicId = message.conversationId;
   const postId = message.topicPostId;
@@ -84,7 +94,7 @@ export function ensureTopicTicketForPost(
     if (!isTicketActiveStatus(existing.status) && (!tag || tag.ticketId === existing.ticketId)) {
       existing.status = 'open';
       existing.updatedAt = Date.now();
-      saveTickets(this, topicId, tickets);
+      if (persist) saveTickets(this, topicId, tickets);
     }
     return existing;
   }
@@ -100,7 +110,9 @@ export function ensureTopicTicketForPost(
     updatedAt: now,
     lastRoutedAt: now,
   };
-  saveTickets(this, topicId, trimTickets([...tickets, ticket]));
+  const next = trimTickets([...tickets, ticket]);
+  if (persist) saveTickets(this, topicId, next);
+  else putTickets(this, topicId, next);
   return ticket;
 }
 
@@ -123,8 +135,9 @@ export function routeTopicInbound(
 
   const topicId = message.conversationId;
   // 帖子即工单：先登记，后续的标签解析与归属判定才有对象。命令不建工单。
+  // 只改内存：此刻任务尚未建立，提前落盘会让 seen 先于 task 持久化。
   if (!message.text.trim().startsWith('/')) {
-    ensureTopicTicketForPost.call(this, message);
+    ensureTopicTicketForPost.call(this, message, false);
   }
   const tickets = topicTickets(this, topicId);
   const decision = decideWecomTopicRoute({
@@ -145,7 +158,8 @@ export function routeTopicInbound(
     const { ticket } = decision;
     ticket.lastRoutedAt = Date.now();
     ticket.updatedAt = ticket.lastRoutedAt;
-    saveTickets(this, topicId, trimTickets(tickets));
+    // 不落盘：随本条任务的 admitTask/refuse 保存一起原子写入。
+    putTickets(this, topicId, trimTickets(tickets));
     const workerBlock = renderWecomTopicWorkerBlock(ticket);
     // 消息本来就落在这个工单的帖子里：不改写，避免给正文套一层来源说明。
     if (ticket.postId === message.topicPostId) {

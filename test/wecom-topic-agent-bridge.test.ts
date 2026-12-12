@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WecomBridge, type WecomCore } from '../src/im/wecom/gateway/bridge.js';
@@ -262,5 +262,59 @@ describe('工单号只在频道内唯一', () => {
       expect(bridge.state.topicTickets!.chB[0].status).toBe('done');
       expect(bridge.state.topicTickets!.chB[0].summary).toBe('B 的结论');
     } finally { cleanup(); }
+  });
+});
+
+describe('工单登记不得先于任务把 seen 落盘（崩溃重投不被永久判重）', () => {
+  it('路由期不单独 save：媒体在途崩溃后重启，同一事件重投不会判 duplicate', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wecom-topic-f2-'));
+    const stateFile = join(dir, 'state.json');
+    let resolveDownload: (r: Response) => void = () => {};
+    const download = vi.fn(() => new Promise<Response>(res => { resolveDownload = res; })) as unknown as typeof fetch;
+    const admissions: string[] = [];
+    const imagePost: WecomInboundMessage = {
+      messageId: 'm-crash', userId: 'alice', conversationId: 'topic-1', chatType: 'topic', text: '看图',
+      topicPostId: 'post-crash',
+      attachments: [{ type: 'image', url: 'https://w/img', aesKey: 'k' }],
+      replyContext: { requestId: '', topic: { topicId: 'topic-1', postId: 'post-crash' } },
+    };
+    const bridge = new WecomBridge({
+      botId: 'bot', stateFile, allowedUsers: ['alice'],
+      onAdmission: (o: any) => admissions.push(o.outcome ?? o),
+      transport: { reply: vi.fn(async () => {}), send: vi.fn(async () => {}) },
+      core: {
+        trigger: vi.fn(async () => ({ ok: true, triggerId: 't1', target: { kind: 'turn', sessionId: 's1' } })),
+        result: vi.fn(async () => ({ ok: true, state: 'completed' })),
+        interrupt: vi.fn(async () => {}),
+      },
+      policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true, topicAgent: config }),
+      media: { dir: join(dir, 'media'), download },
+    } as any);
+
+    const pending = bridge.receive(imagePost);
+    await vi.waitFor(() => expect(download).toHaveBeenCalledTimes(1));
+    // 路由期的工单登记不应已经把 seen 写盘（任务尚未建立）。
+    if (existsSync(stateFile)) {
+      const disk = JSON.parse(readFileSync(stateFile, 'utf8'));
+      expect(Object.keys(disk.seen ?? {})).toHaveLength(0);
+      expect(Object.keys(disk.tasks ?? {})).toHaveLength(0);
+    }
+
+    // 模拟崩溃：不 resolve 下载，用同一 stateFile 起新 bridge 重投同一事件。
+    const bridge2 = new WecomBridge({
+      botId: 'bot', stateFile, allowedUsers: ['alice'],
+      onAdmission: (o: any) => admissions.push(`restart:${o.outcome ?? o}`),
+      transport: { reply: vi.fn(async () => {}), send: vi.fn(async () => {}) },
+      core: {
+        trigger: vi.fn(async () => ({ ok: true })), result: vi.fn(async () => ({ ok: true })), interrupt: vi.fn(async () => {}),
+      },
+      policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true, topicAgent: config }),
+    } as any);
+    await bridge2.receive(imagePost).catch(() => {});
+    expect(admissions).not.toContain('restart:duplicate');
+
+    resolveDownload(new Response('x'));
+    await pending.catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
   });
 });

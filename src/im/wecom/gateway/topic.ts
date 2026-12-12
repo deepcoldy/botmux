@@ -67,6 +67,12 @@ function seenBefore(key: string): boolean {
   return false;
 }
 
+/** 拉取/处理失败时释放去重占位：同一三元组的伴随 `topic_at_bot`（msgid 不同）
+ *  或平台重投应能重试，不能让一次失败在 TTL 内把消息永久吞掉。 */
+function forgetSeen(key: string): void {
+  seen.delete(key);
+}
+
 /** 只给测试用：清空去重表。 */
 export function resetWecomTopicSeen(): void {
   seen.clear();
@@ -200,7 +206,8 @@ export async function handleWecomTopicEvent(
   }
   if (!postId) return;
 
-  if (seenBefore(`${topicId}/${postId}/${replyId}`)) return;
+  const dedupKey = `${topicId}/${postId}/${replyId}`;
+  if (seenBefore(dedupKey)) return;
 
   let node: TopicNode | undefined;
   try {
@@ -220,15 +227,22 @@ export async function handleWecomTopicEvent(
     node = Array.isArray(list) ? list[0] as TopicNode | undefined : undefined;
   } catch (error) {
     deps.log?.(`[topic] 拉取失败 ${topicId}/${postId}: ${(error as Error).message}`);
+    forgetSeen(dedupKey);
     return;
   }
-  if (!node) return;
+  if (!node) {
+    forgetSeen(dedupKey);
+    return;
+  }
 
   // 机器人自己发的帖子/回复也会推事件：丢弃，避免回环。
   if (node.creator?.type === 1 && node.creator?.aibotid === deps.botId) return;
 
   let content = await expandChatRecords(node, deps, topicId, postId);
-  if (!content) return;
+  if (!content) {
+    forgetSeen(dedupKey);
+    return;
+  }
   // 转发的群聊记录只包一层标签：说明文字由 <botmux_task> 按文案键注入，
   // 不写进用户正文（正文是用户原话，系统说明不该混进去）。
   const forwarded = (node.inline_chat_record_list ?? []).length > 0;

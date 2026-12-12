@@ -355,7 +355,8 @@ function stopBesideTheLane(this: WecomBridge, message: WecomInboundMessage): str
       admission.stopKey = eventKey;
       admission.controller.abort();
     }
-    return cancelledMention;
+    // 不提前返回：同一发起者可能还有已在跑/排队的任务，下面一并标记；
+    // lane 的 stopCommand 会把取消媒体与停止任务合并进一条回执。
   }
   // The lane refuses /stop for a talk user whose command list excludes it
   // (the gate below); the fast path must not stop the task before that refusal.
@@ -743,15 +744,11 @@ async function stopCommand(this: WecomBridge, ctx: InboundContext): Promise<void
   // This very /stop cancelled a peer's hand-over still being taken
   // (stopBesideTheLane): the hand-over never becomes a task here.
   const cancelledMention = this.stopCancelledMentions.delete(stopKey);
-  let reply: string;
-  if (this.stopCancelledAdmissions.delete(stopKey)) {
-    // This very /stop cancelled a media message during its download, before
-    // its task existed. Checked first: a task or member that shows up on the
-    // route meanwhile does not take this receipt, nor is it stopped by it.
-    reply = cancelledMention
-      ? '已停止该消息的处理，也停止了其他机器人转交过来的请求。'
-      : '已停止该消息的处理。';
-  } else if (stopping.length) {
+  // This very /stop cancelled a media message during its download, before its
+  // task existed. It is independent of stopping the sender's existing tasks:
+  // a download in flight does not mean there is no running task to stop.
+  const mediaCancelled = this.stopCancelledAdmissions.delete(stopKey);
+  if (stopping.length) {
     // 忙碌时后续消息照常受理排队，所以停的不只是当前这条：同一发起人在这条
     // route 上排着的也一起停，否则当前这条一停，后面那条接着就跑起来了。
     // 别人的任务不动（与「由发起人停止」的规则一致）。
@@ -769,10 +766,18 @@ async function stopCommand(this: WecomBridge, ctx: InboundContext): Promise<void
         } catch { /* poll authoritative terminal state */ }
       }
     }
-    const queued = stopping.length > 1 ? `，以及排在后面的 ${stopping.length - 1} 条消息` : '';
+  }
+  const queued = stopping.length > 1 ? `，以及排在后面的 ${stopping.length - 1} 条消息` : '';
+  const mentionClause = cancelledMention ? '，也停止了其他机器人转交过来的请求' : '';
+  let reply: string;
+  if (mediaCancelled && stopping.length) {
+    reply = `已停止该消息的处理，并已请求停止当前任务${queued}${mentionClause}。`;
+  } else if (mediaCancelled) {
     reply = cancelledMention
-      ? `已请求停止当前任务${queued}，也停止了其他机器人转交过来的请求。`
-      : `已请求停止当前任务${queued}。`;
+      ? '已停止该消息的处理，也停止了其他机器人转交过来的请求。'
+      : '已停止该消息的处理。';
+  } else if (stopping.length) {
+    reply = `已请求停止当前任务${queued}${mentionClause}。`;
   } else if (cancelledMention) {
     reply = '已停止其他机器人转交过来的请求。';
   } else {

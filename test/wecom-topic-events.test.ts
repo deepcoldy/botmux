@@ -163,6 +163,29 @@ describe('频道事件 → 入站消息', () => {
     expect(received).toHaveLength(0);
   });
 
+  it('首次拉取失败释放去重键，随后同三元组的 topic_at_bot 仍会拉取并处理', async () => {
+    // 回归对抗复核 F3：失败曾保留 seen 占位 60s，伴随推送被静默去重。
+    let calls = 0;
+    const request = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) return { errcode: 682015, errmsg: 'busy' };
+      return {
+        errcode: 0,
+        post_list: [{ post_id: POST, content: '帖子正文', creator: { type: 0, userid: 'user-1' } }],
+      };
+    }) as unknown as WecomTopicDeps['request'];
+    const { deps: d, received } = deps({ request });
+
+    await handleWecomTopicEvent(event(), d);
+    await handleWecomTopicEvent(event({
+      msgid: 'msg-2',
+      event: { eventtype: 'topic_at_bot', topic_at_bot: { post_id: POST } },
+    }), d);
+
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(received).toHaveLength(1);
+  });
+
   it('更新 / 删除事件不触发任务', async () => {
     const { deps: d, received } = deps();
     await handleWecomTopicEvent(event({

@@ -125,6 +125,9 @@ async function dispatchTurn(bridge: WecomBridge, task: Task): Promise<TriggerRes
       }
       if (task.request.target.sessionId && isTurnSessionGone(error)) {
         if (await renewSession(bridge, task)) {
+          // renewSession 的目录/通知等待窗里任务可能已被 Dashboard close /
+          // 撤销结束：不再对一个已交付/撤销的任务发起新 turn。
+          if (task.revoked || task.delivered) return undefined;
           continue;
         }
         return undefined;
@@ -310,13 +313,15 @@ function joinRouteSession(bridge: WecomBridge, task: Task): 'ready' | 'wait' {
     }
   }
   const sessionId = bridge.state.routes[task.route];
-  if (!sessionId || sessionId === task.request.target.sessionId) {
-    return 'ready';
-  }
-  if (bridge.state.sessionLocks?.[sessionId]) {
+  // 锁检查先于「目标已相等」短路：冻结目标正是被锁会话的存量任务也不能
+  // 直接派发（现有写锁路径在提交点已保证不构造该共存态，这里是纵深防御）。
+  if (sessionId && bridge.state.sessionLocks?.[sessionId]) {
     task.result = '会话已暂停或管理操作尚未确认，请先在Dashboard恢复或检查会话。';
     bridge.save();
     return 'wait';
+  }
+  if (!sessionId || sessionId === task.request.target.sessionId) {
+    return 'ready';
   }
   retargetTo(bridge, task, sessionId);
   return 'ready';
@@ -380,6 +385,11 @@ async function dispatchTask(bridge: WecomBridge, task: Task): Promise<Exclude<Ta
     throw new Error('企微任务派发响应缺少任务标识');
   }
   if (task.revoked || task.delivered) {
+    // 派发在途时任务已被撤销/结束：响应里的新 turn 不会再被 follow，
+    // 直接中断，避免留下无人轮询的孤儿 turn 继续耗资源。
+    try {
+      await bridge.options.core.interrupt(response.target.sessionId, response.triggerId);
+    } catch { /* 终态以 core 为准 */ }
     return 'nextTask';
   }
   task.sessionId = response.target.sessionId;
