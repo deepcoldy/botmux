@@ -111,8 +111,13 @@ export function shouldLaunchPluginSupervisor(hasCurrent: boolean, alive: boolean
 }
 
 export function pluginSupervisorAlive(result = readPluginSupervisorResult()): boolean {
-  return !!result && pidAlive(result.pid) && !!result.processStart
-    && readFleetDurableProcessIdentity(result.pid, result.processStart) === result.processStart;
+  // kill(0) and the /proc birth record both remain readable for a zombie. Such
+  // a host can never ACK a new revision, so a retained result must not suppress
+  // the replacement launch after stop --all returns. Recheck after the identity
+  // read too: the host may exit while that snapshot is being assembled.
+  if (!result || supervisorProcessExited(result.pid) || !result.processStart) return false;
+  return readFleetDurableProcessIdentity(result.pid, result.processStart) === result.processStart
+    && !supervisorProcessExited(result.pid);
 }
 
 function supportsExternalService(result: PluginSupervisorResult, spec: PluginServiceSpec): boolean {
@@ -122,7 +127,7 @@ function supportsExternalService(result: PluginSupervisorResult, spec: PluginSer
 }
 
 function liveOrUnverified(pid: number, recorded: string | undefined, current: string | undefined): boolean {
-  if (!pidAlive(pid)) return false;
+  if (supervisorProcessExited(pid)) return false;
   if (!recorded || !current) return true;
   return recorded === current;
 }
@@ -165,15 +170,22 @@ function ownerLockMayBeActive(): boolean {
   return liveOrUnverified(holder.pid, holder.procStart, readProcessStartIdentity(holder.pid));
 }
 
-function supervisorProvenActive(): boolean {
+export function supervisorProvenActive(): boolean {
   const state = readPluginSupervisorState();
-  if (state?.supervisorProcessStart && pidAlive(state.supervisorPid)
-    && readFleetDurableProcessIdentity(state.supervisorPid, state.supervisorProcessStart) === state.supervisorProcessStart) {
+  if (state?.supervisorProcessStart
+    && !supervisorProcessExited(state.supervisorPid)
+    && readFleetDurableProcessIdentity(state.supervisorPid, state.supervisorProcessStart) === state.supervisorProcessStart
+    // The host may exit and become a zombie while the identity snapshot is
+    // being read; its birth record stays readable and equal until reaped, so
+    // recheck after the read or a stale true would suppress replacement launch.
+    && !supervisorProcessExited(state.supervisorPid)) {
     return true;
   }
   const { holder } = readOwnerLockEvidence();
   if (!holder?.procStart || staleOwnerBoot(holder)) return false;
-  return pidAlive(holder.pid) && readProcessStartIdentity(holder.pid) === holder.procStart;
+  if (supervisorProcessExited(holder.pid)) return false;
+  if (readProcessStartIdentity(holder.pid) !== holder.procStart) return false;
+  return !supervisorProcessExited(holder.pid);
 }
 
 function supervisorMayBeActive(result: PluginSupervisorResult | undefined): boolean {
@@ -191,7 +203,7 @@ function supervisorMayBeActive(result: PluginSupervisorResult | undefined): bool
 export function supervisorIdentityConflict(result: PluginSupervisorResult | undefined): boolean {
   if (supervisorProvenActive()) return false;
   const state = readPluginSupervisorState();
-  if (state && pidAlive(state.supervisorPid)) return true;
+  if (state && !supervisorProcessExited(state.supervisorPid)) return true;
   if (!result || supervisorProcessExited(result.pid)) return false;
   // A live but unverified or contradictory identity is never a recovery host.
   return true;
@@ -204,6 +216,9 @@ function externalEnvInheritanceHostRequired(): Error {
 }
 
 function supervisorProcessExited(pid: number): boolean {
+  // pid 0 is the durable "no supervisor" sentinel; kill(0, 0) would instead
+  // probe this process's whole group and falsely keep the stopped state active.
+  if (!Number.isSafeInteger(pid) || pid <= 1) return true;
   return !pidNotProvablyGone(pid) || isLinuxZombie(pid);
 }
 
@@ -254,19 +269,30 @@ export async function shutdownPluginSupervisor(): Promise<void> {
     assertComplete();
     return;
   }
-  const initialExited = supervisorProcessExited(initial.pid);
   if (durableStateComplete()) {
-    if (initialExited) return;
     const currentIdentity = readFleetDurableProcessIdentity(initial.pid, initial.processStart);
     // A completed state makes a retained result stale. A live PID is safe to
     // ignore only when its birth proves that it belongs to a different process.
     if (initial.processStart && currentIdentity && currentIdentity !== initial.processStart) return;
+    // Check after the identity read too: the old host may have finished cleanup
+    // and exited while that snapshot was being assembled.
+    if (supervisorProcessExited(initial.pid)) return;
   }
-  if (initialExited) {
+  if (supervisorProcessExited(initial.pid)) {
     assertComplete();
     return;
   }
-  assertSupervisorOwner(initial);
+  try {
+    assertSupervisorOwner(initial);
+  } catch (error) {
+    // Mirror the post-signal race handling: a completed dead host is success,
+    // while incomplete durable state or any still-live identity error is fatal.
+    if (supervisorProcessExited(initial.pid)) {
+      assertComplete();
+      return;
+    }
+    throw error;
+  }
   for (const [id, item] of Object.entries(readPluginSupervisorDesired().services)) {
     if (item.running) await changePluginService(id, 'stop', undefined, { existingSupervisorOnly: true });
   }
@@ -285,7 +311,19 @@ export async function shutdownPluginSupervisor(): Promise<void> {
   const processStart = assertSupervisorOwner(result);
   if (!signalAttestedFleetProcess({ pid: result.pid, processStart }, 'SIGTERM')) {
     if (!supervisorProcessExited(result.pid)) {
-      assertSupervisorIdentity(result);
+      try {
+        assertSupervisorIdentity(result);
+      } catch (error) {
+        // Same exit/reap race as the post-signal poll: the host can disappear
+        // between the liveness recheck and this identity read. Accept only that
+        // known-exit case; a contradictory or still-live identity stays fatal.
+        if (error instanceof Error && error.message === `plugin_supervisor_identity_unknown:${result.pid}`
+          && supervisorProcessExited(result.pid)) {
+          assertComplete();
+          return;
+        }
+        throw error;
+      }
       throw new Error(`plugin_supervisor_signal_failed:${result.pid}`);
     }
     assertComplete();
@@ -298,7 +336,20 @@ export async function shutdownPluginSupervisor(): Promise<void> {
       assertComplete();
       return;
     }
-    assertSupervisorIdentity(result);
+    try {
+      assertSupervisorIdentity(result);
+    } catch (error) {
+      // The host may exit (and its /proc entry may be reaped) between the
+      // liveness check above and the identity read. Only that known-exit race
+      // is complete; a missing recorded birth or a contradictory live identity
+      // must remain fatal. Durable cleanup is still required in every case.
+      if (error instanceof Error && error.message === `plugin_supervisor_identity_unknown:${result.pid}`
+        && supervisorProcessExited(result.pid)) {
+        assertComplete();
+        return;
+      }
+      throw error;
+    }
     await new Promise(resolve => setTimeout(resolve, 50));
   }
   throw new Error(`plugin_supervisor_shutdown_timeout:${result.pid}`);
