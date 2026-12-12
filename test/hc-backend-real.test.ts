@@ -358,16 +358,21 @@ describe.skipIf(!realHc)('HcBackend against the real binary', () => {
   }, 60_000);
 
   it('hands the program the Enter of a submitted paste, and the keys queued behind it, when the worker detaches meanwhile', async () => {
-    const { sid, target, session } = await started();
-    expect(session.backend.submitBracketedPaste('hello')).toBe(true);
-    expect(session.backend.sendSpecialKeys('C-c')).toBe(true);
-    // The worker's parent-exit shutdown detaches while the Enter waits for its round trip.
-    await Promise.resolve();
-    session.backend.kill();
-    expect(session.exits).toEqual([]);
-    const again = open(sid, target, true);
-    await until(() => expect(echoedIn(again.backend.captureCurrentScreen())).toBe(hex('\x1b[200~hello\x1b[201~\r\x03')));
-  }, 60_000);
+    // Repeated: destroying the connection right after writing them lost the
+    // Enter or the C-c in about one detach in six (#3709).
+    for (let round = 0; round < 30; round++) {
+      const { sid, target, session } = await started();
+      expect(session.backend.submitBracketedPaste('hello')).toBe(true);
+      expect(session.backend.sendSpecialKeys('C-c')).toBe(true);
+      // A detach while the Enter waits for its round trip; this process keeps
+      // running after it, as a worker does after retiring its runtime.
+      await Promise.resolve();
+      session.backend.kill();
+      expect(session.exits).toEqual([]);
+      const again = open(sid, target, true);
+      await until(() => expect(echoedIn(again.backend.captureCurrentScreen())).toBe(hex('\x1b[200~hello\x1b[201~\r\x03')));
+    }
+  }, 120_000);
 
   it("refuses to reattach to a terminal of another session, leaving it running", async () => {
     const { sid, target } = newTarget();

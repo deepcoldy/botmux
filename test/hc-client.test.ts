@@ -310,6 +310,51 @@ describe.skipIf(process.platform === 'win32')('HcClient', () => {
       expect(disconnects.map(d => d.error.code)).toEqual(['closed']);
       await until(() => core.conn.socket.destroyed || core.conn.socket.readableEnded, 'the core to see the hang-up');
     });
+
+    it('closes gracefully: ends with a FIN behind the input already written, settled once the core closes its side', async () => {
+      // #3709: a destroyed connection can drop input the core has not read yet.
+      const core = await fake();
+      serveAttach(core, 5);
+      const client = await connect(core);
+      const stream = await client.attach({ terminal: 't1', cols: 80, rows: 24 });
+      const disconnects: HcDisconnect[] = [];
+      client.onDisconnect(info => disconnects.push(info));
+      const pending = rejection(client.call('terminal.wait'));
+      expect(stream.writeAutomatic('last input')).toBe(true);
+      const closing = client.closeGracefully(3000);
+      expect(disconnects.map(d => d.error.code)).toEqual(['closed']);
+      expect((await pending).code).toBe('closed');
+      expect(stream.writeAutomatic('after')).toBe(false);
+      await closing;
+      expect(core.conn.socket.readableEnded).toBe(true);
+      expect(core.conn.sentOn(5).filter(f => f.kind === FRAME_AUTOMATIC_INPUT).map(f => f.payload.toString())).toEqual(['last input']);
+    });
+
+    it('settles a second graceful close, even one from a disconnect listener, with the first; close() meanwhile destroys at once', async () => {
+      const core = await fake();
+      const client = await connect(core);
+      core.conn.socket.allowHalfOpen = true;
+      const fromListener: Promise<void>[] = [];
+      client.onDisconnect(() => fromListener.push(client.closeGracefully(60_000)));
+      const first = client.closeGracefully(60_000);
+      expect(fromListener).toHaveLength(1);
+      expect(fromListener[0]).toBe(first);
+      expect(client.closeGracefully(60_000)).toBe(first);
+      client.close();
+      await first;
+      await until(() => core.conn.socket.destroyed || core.conn.socket.readableEnded, 'the core to see the hang-up');
+    });
+
+    it('destroys a gracefully closing connection the core does not close within the bound', async () => {
+      const core = await fake();
+      const client = await connect(core);
+      // Reads the FIN but keeps its own side open.
+      core.conn.socket.allowHalfOpen = true;
+      const started = Date.now();
+      await client.closeGracefully(100);
+      expect(Date.now() - started).toBeGreaterThanOrEqual(90);
+      expect(client.closed).toBe(true);
+    });
   });
 
   describe('attach streams', () => {
