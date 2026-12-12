@@ -118,15 +118,37 @@ export function findAbsorbedHostTask(
 }
 
 /**
- * Whether the host can no longer deliver the merged answer itself: its record
- * is gone, it was revoked (e.g. permission removed mid-turn), access was lost,
- * or its turn settled failed. A live / interrupted host is still expected to
- * post its own terminal message, so the member keeps waiting/suppressing.
+ * Positive proof that the host already posted the MERGED ANSWER (not a status
+ * copy). `delivered` alone is not proof: `revoke()` sets it as a terminal flag,
+ * a silent completed turn sets it without posting anything, and an
+ * interrupted/failed turn posts only 「任务已停止。」/failure text (the generic
+ * `answerDelivered` marker is set for those too). The explicit marker on a
+ * completed non-silent host is conclusive even if the host was revoked
+ * afterwards (revocation cannot unsend the answer); the legacy marker-less
+ * `delivered` record counts only when not revoked, since a pre-delivery revoke
+ * sets `delivered` without ever posting.
  */
-function absorbedHostUnavailable(bridge: WecomBridge, host: Task | undefined): boolean {
+function hostPostedMergedAnswer(host: Task | undefined): boolean {
+  if (!host) return false;
+  if (host.turnTerminalState === 'failed' || host.turnTerminalState === 'interrupted') return false;
+  if (host.silent) return false;
+  if (host.answerDelivered === true) return true;
+  return host.answerDelivered === undefined && host.delivered === true && !host.revoked;
+}
+
+/**
+ * Whether the host is terminal in a way that guarantees it will never post the
+ * merged answer: record gone, revoked (permission removed mid-turn), access
+ * lost, settled failed/interrupted (only status copy), or completed but silent
+ * (posted nothing). A still-running host, or a completed non-silent host that
+ * has not yet run delivery, returns false so the member waits for the next tick.
+ */
+function absorbedHostCannotAnswer(bridge: WecomBridge, host: Task | undefined): boolean {
   if (!host) return true;
-  if (host.revoked || host.turnTerminalState === 'failed') return true;
+  if (host.revoked) return true;
   if (!bridge.taskAllowed(host)) return true;
+  if (host.turnTerminalState === 'failed' || host.turnTerminalState === 'interrupted') return true;
+  if (host.turnTerminalState === 'completed' && host.silent) return true;
   return false;
 }
 
@@ -135,14 +157,9 @@ export async function deliverAnswer(bridge: WecomBridge, task: Task): Promise<Ex
   const policy = bridge.policy();
   if (task.absorbedIntoTurnId) {
     const host = findAbsorbedHostTask(bridge, task, task.absorbedIntoTurnId);
-    // 宿主确实已把【合并答复】发出去：本被吸收者不再重复发。注意两点：
-    // 1) revoke() 也会把 delivered 置 true，所以不能只看 delivered；
-    // 2) 宿主 failed 时普通终态路径也会置 answerDelivered，但那只是失败文案，
-    //    不是合并答复 —— 此时成员必须走下面的回退，不能被这里抢先抑制。
-    const hostFailed = host?.turnTerminalState === 'failed';
-    const hostPosted = !!host && !hostFailed && (host.answerDelivered === true
-      || (host.delivered === true && host.revoked !== true));
-    if (hostPosted) {
+    // 只有能证明宿主已把【合并答复正文】发出去时才抑制本成员；silent /
+    // interrupted / failed / revoked 宿主都不算，必须进入下面的回退。
+    if (hostPostedMergedAnswer(host)) {
       // Host already posted the one merged answer: this requester only gets the
       // admission closed and its DONE/auxiliary bookkeeping.
       rememberSummary(bridge, task, policy);
@@ -153,7 +170,7 @@ export async function deliverAnswer(bridge: WecomBridge, task: Task): Promise<Ex
       await bridge.auxiliaryCards(task);
       return 'nextTask';
     }
-    if (!absorbedHostUnavailable(bridge, host)) {
+    if (!absorbedHostCannotAnswer(bridge, host)) {
       // Host is still in flight or has not delivered yet. Do NOT mark this
       // member delivered: if the host is revoked/loses access before posting,
       // the next tick takes the fallback branch and this member still gets the

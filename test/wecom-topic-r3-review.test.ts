@@ -615,7 +615,7 @@ describe('R9 P2-2/P2-4 pendingWorker 配置守卫与运行中重试', () => {
 });
 
 describe('R9 P2-1/P2-5 宿主撤销回退与 absorbed 摘要', () => {
-  function absorbedPair(opts: { hostRevoked?: boolean; hostRunning?: boolean; hostFailed?: boolean; summary?: boolean } = {}) {
+  function absorbedPair(opts: { hostRevoked?: boolean; hostRunning?: boolean; hostFailed?: boolean; hostInterrupted?: boolean; hostSilent?: boolean; summary?: boolean } = {}) {
     const dir = makeDir();
     const reply = vi.fn(async () => {});
     const result = vi.fn(async (_sid: string, tid: string) => {
@@ -624,6 +624,8 @@ describe('R9 P2-1/P2-5 宿主撤销回退与 absorbed 摘要', () => {
       }
       if (opts.hostRunning) return { ok: true, state: 'running' };
       if (opts.hostFailed) return { ok: true, state: 'failed' };
+      if (opts.hostInterrupted) return { ok: true, state: 'interrupted' };
+      if (opts.hostSilent) return { ok: true, state: 'completed', output: { content: '' } };
       return { ok: true, state: 'completed', output: { content: '合并答复正文' } };
     });
     const b = new WecomBridge({
@@ -743,6 +745,37 @@ describe('R9 P2-1/P2-5 宿主撤销回退与 absorbed 摘要', () => {
       // 成员不能被宿主的 answerDelivered 抢先抑制。
       const toBob = reply.mock.calls.filter((c: any) => c[0]?.messageId === 'm2');
       expect(toBob.some((c: any) => String(c[1]).includes('合并答复正文'))).toBe(true);
+      expect(b.state.tasks.member.delivered).toBe(true);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('silent 宿主（delivered 但未发任何答复）：成员回退收到合并答复', async () => {
+    const { b, reply, dir } = absorbedPair({ hostSilent: true });
+    try {
+      await b.tick();
+      expect(b.state.tasks.host.silent).toBe(true);
+      expect(b.state.tasks.host.answerDelivered).toBeUndefined();
+      const toAlice = reply.mock.calls.filter((c: any) => c[0]?.messageId === 'm1');
+      // 宿主静默：没有任何正文发出。
+      expect(toAlice.some((c: any) => String(c[1]).includes('合并答复正文'))).toBe(false);
+      // 成员不能因宿主 delivered=true 被吞。
+      const toBob = reply.mock.calls.filter((c: any) => c[0]?.messageId === 'm2');
+      expect(toBob.some((c: any) => String(c[1]).includes('合并答复正文'))).toBe(true);
+      expect(b.state.tasks.member.delivered).toBe(true);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('interrupted 宿主只发停止文案：成员回退收到自己的合并答复', async () => {
+    const { b, reply, dir } = absorbedPair({ hostInterrupted: true });
+    try {
+      await b.tick();
+      expect(b.state.tasks.host.turnTerminalState).toBe('interrupted');
+      const toAlice = reply.mock.calls.filter((c: any) => c[0]?.messageId === 'm1');
+      expect(toAlice.some((c: any) => String(c[1]).includes('任务已停止'))).toBe(true);
+      const toBob = reply.mock.calls.filter((c: any) => c[0]?.messageId === 'm2');
+      // 成员拿到的是合并正文，不是宿主的停止文案，且不被抑制。
+      expect(toBob.some((c: any) => String(c[1]).includes('合并答复正文'))).toBe(true);
+      expect(toBob.some((c: any) => String(c[1]).includes('任务已停止'))).toBe(false);
       expect(b.state.tasks.member.delivered).toBe(true);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
