@@ -101,3 +101,28 @@ export function resolveEffectiveQoderPermissionMode(opts: {
   }
   return normalized ?? 'yolo';
 }
+
+/**
+ * Final launch-boundary resolution that preserves whether the raw value was
+ * explicitly present. Unlike {@link resolveEffectiveQoderPermissionMode}, which
+ * only receives an already-normalized mode, this treats a present-but-
+ * unrecognized raw value (typo, prototype poison, etc.) as a configuration
+ * error and fails closed to `default` instead of collapsing it to "unset" and
+ * escalating to the legacy `yolo`. Absent/empty keeps the legacy parity.
+ */
+export function resolveQoderPermissionModeForLaunch(opts: {
+  raw?: unknown;
+  disableCliBypass?: boolean;
+  workflowNodeSession?: boolean;
+}): QoderPermissionMode {
+  const raw = opts.raw;
+  const present = raw !== undefined && raw !== null
+    && (typeof raw !== 'string' || raw.trim() !== '');
+  const normalized = normalizeQoderPermissionMode(raw);
+  if (present && !normalized) return 'default';
+  return resolveEffectiveQoderPermissionMode({
+    configuredMode: normalized,
+    disableCliBypass: opts.disableCliBypass,
+    workflowNodeSession: opts.workflowNodeSession,
+  });
+}

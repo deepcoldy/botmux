@@ -297,6 +297,22 @@ describe('qodercli adapter buildArgs permission mode plumbing', () => {
       disableCliBypass: true,
       workflowNodeSession: true,
     }))).toBe('default');
+
+    // Final adapter boundary must itself fail closed for a present-but-invalid
+    // raw value (a caller that bypassed the registry / a malformed worker init),
+    // rather than normalizing it to undefined and falling through to legacy yolo.
+    for (const invalid of ['acceptEdit', 'constructor', '__proto__']) {
+      expect(permissionModeArg(adapter.buildArgs({
+        ...baseOpts,
+        qoderPermissionMode: invalid,
+      }))).toBe('default');
+      // The ceiling still holds when bypass is enabled.
+      expect(permissionModeArg(adapter.buildArgs({
+        ...baseOpts,
+        qoderPermissionMode: invalid,
+        disableCliBypass: true,
+      }))).toBe('default');
+    }
   });
 });
 
@@ -441,6 +457,19 @@ describe('bot registry, validation, and core-only bot profile', () => {
         cliId: 'qodercli',
         disableCliBypass: true,
         qoderPermissionMode: safeMode,
+      }])).toEqual({ ok: true, count: 1 });
+    }
+
+    // Qoder constraints must not apply to non-Qoder CLIs: the loader drops the
+    // stray field there, so a legacy/hand-edited value (even yolo + bypass)
+    // must not fail validation and block restart.
+    for (const cliId of ['claude-code', 'codex', 'dsh']) {
+      expect(validateBotConfigEntries([{
+        larkAppId: `app_non_qoder_${cliId}`,
+        larkAppSecret: 'secret',
+        cliId,
+        disableCliBypass: true,
+        qoderPermissionMode: 'yolo',
       }])).toEqual({ ok: true, count: 1 });
     }
   });

@@ -37,8 +37,7 @@ import {
 } from '../../services/qoder-sessions.js';
 import { QoderAcpSession, type QoderAcpObservedState } from '../../services/qoder-acp.js';
 import {
-  normalizeQoderPermissionMode,
-  resolveEffectiveQoderPermissionMode,
+  resolveQoderPermissionModeForLaunch,
 } from '../../services/qoder-permission-mode.js';
 import type { CliAdapter, CliModelDetectionOptions } from './types.js';
 
@@ -617,8 +616,8 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
         args.push('--effort', launchEffort);
         if (reasoningEffortOptional === true) args.push('--effort-optional');
       }
-      const effectivePermissionMode = resolveEffectiveQoderPermissionMode({
-        configuredMode: normalizeQoderPermissionMode(qoderPermissionMode),
+      const effectivePermissionMode = resolveQoderPermissionModeForLaunch({
+        raw: qoderPermissionMode,
         disableCliBypass,
         workflowNodeSession,
       });
