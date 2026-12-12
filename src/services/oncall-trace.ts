@@ -183,7 +183,7 @@ export function captureOncallBytedcliTrace({
       const meta = readMeta(files, bot, session);
       // A background tool may outlive the turn that started it. Once the
       // receipt has been written or reserved, no settlement will drain it.
-      if (meta.status !== 'active' || meta.recordedTurnIds.includes(receipt)
+      if (meta.status !== 'active' || meta.pendingAppend?.progress.status === 'closed' || meta.recordedTurnIds.includes(receipt)
         || meta.pendingAppend?.progress.recordedTurnIds.includes(receipt)) return false;
       return stashBytedcliCapture(key, session.sessionId, turn, evidence);
     }), { maxWaitMs: 0 })) === true;
