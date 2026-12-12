@@ -1,7 +1,6 @@
 import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
-import { expandHomePath } from '../utils/working-dir.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { botHomePath } from '../adapters/cli/read-isolation.js';
 import { assistantUserHome, isValidAssistantOpenId } from '../core/assistant-mode.js';
@@ -9,6 +8,7 @@ import { createCliAdapterSync } from '../adapters/cli/registry.js';
 import { expandHome } from '../core/working-dir.js';
 import { findCodexRolloutBySessionId, findCodexSessionIdByBotmuxSessionId, rolloutHeaderCheck } from './codex-transcript.js';
 import { codexHome as configuredCodexHome } from './codex-paths.js';
+import { effectiveCodexInstanceBinding, resolveSessionFrozenCodexHome } from './codex-instance-pool.js';
 import { getSession } from './session-store.js';
 import { config } from '../config.js';
 import { scratchViewPath, persistedScratchMappings, type ScratchPathMapping } from './scratch-host-view.js';
@@ -696,15 +696,16 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
     }
     case 'codex': {
       const session = getSession(q.sessionId);
-      const frozenHome = !session?.adoptedFrom ? session?.cliConfigDir ?? session?.codexProfileHome : undefined;
+      const frozenHome = session ? resolveSessionFrozenCodexHome(session) : undefined;
       if ((session?.cliInstanceBinding || frozenHome) && q.larkAppId && q.larkAppId !== session?.larkAppId) return null;
-      const binding = (!q.larkAppId || q.larkAppId === session?.larkAppId) ? session?.cliInstanceBinding : undefined;
+      const rawBinding = (!q.larkAppId || q.larkAppId === session?.larkAppId) ? session?.cliInstanceBinding : undefined;
+      const binding = session ? effectiveCodexInstanceBinding(rawBinding, session) : rawBinding;
       if (binding) {
         const path = codexRolloutInHome(q, binding.codexHome, binding.source !== 'legacy');
         return path ? { path, kind: 'codex' } : null;
       }
       if (frozenHome) {
-        const path = codexRolloutInHome(q, resolve(expandHomePath(frozenHome)), false);
+        const path = codexRolloutInHome(q, frozenHome, false);
         return path ? { path, kind: 'codex' } : null;
       }
       // Resolve on every call: CODEX_HOME is intentionally dynamic, and the

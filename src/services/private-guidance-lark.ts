@@ -23,6 +23,7 @@ import { computeCodexAppSteerable } from '../utils/codex-app-steerable.js';
 import { readPrivateGuidanceMessages } from './codex-app-threads.js';
 import { drainTranscript, extractAssistantText, extractTurnStartText, isMeaningfulUserEvent, pickAssistantTextEvents } from './claude-transcript.js';
 import { codexSessionsRootFromRolloutPath, drainCodexRollout } from './codex-transcript.js';
+import { effectiveCodexInstanceBinding, resolveSessionFrozenCodexHome } from './codex-instance-pool.js';
 import { dutyHistoryTurnPrefix, dutyPublishTurnPrefix, dutyTurnTimeoutMs, privateGuidanceCliId, supportsSessionPrivateGuidance } from '../utils/duty-turn.js';
 import { drainGrokUpdates } from './grok-transcript.js';
 import { drainPiTranscript, resetPiPendingTurnState } from './pi-transcript.js';
@@ -248,12 +249,13 @@ function guidanceThread(session: Session, getBotConfig: GuidanceDependencies['ge
     throw new Error('当前主机要求设备凭证隔离，无法启动本机值班会话。');
   }
   const env = botOneShotEnv(process.env, bot);
-  const binding = session.cliInstanceBinding;
+  const binding = effectiveCodexInstanceBinding(session.cliInstanceBinding, session);
   const resolved = binding ? undefined : resolveSessionTranscriptPath({
     cliId: 'codex', sessionId: session.sessionId, cliSessionId: session.cliSessionId,
     cwd: session.workingDir, larkAppId: session.larkAppId, fresh: true,
   });
-  const home = binding?.codexHome ?? (resolved ? dirname(codexSessionsRootFromRolloutPath(resolved.path)) : session.codexProfileHome || session.cliConfigDir);
+  const home = binding?.codexHome
+    ?? (resolved ? dirname(codexSessionsRootFromRolloutPath(resolved.path)) : resolveSessionFrozenCodexHome(session));
   if (!home) throw new Error('找不到原会话的 Codex 配置');
 
   return {

@@ -10,6 +10,8 @@
  * Run:  pnpm vitest run test/file-lock.test.ts
  */
 import { createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import {
   existsSync,
   linkSync,
@@ -31,6 +33,7 @@ import {
   withFileLock,
   withFileLockSync,
 } from '../src/utils/file-lock.js';
+import { isLinuxZombie } from '../src/utils/process-identity.js';
 
 function staleClaimPathForTest(lockPath: string): string {
   const observed = statSync(lockPath);
@@ -173,6 +176,74 @@ describe('withFileLock', () => {
     expect(result).toBe('recovered');
     expect(existsSync(target + '.lock')).toBe(false);
   });
+
+  // A zombie holder is dead even though kill(0) and /proc/<pid>/stat starttime
+  // stay readable until its parent reaps it. The identity check alone would
+  // call it alive and wedge stale-break (the plugin supervisor replacement
+  // then times out waiting for owner.lock). A non-reaping parent holds the
+  // real kernel zombie; killing that parent lets init reap it in cleanup.
+  it.skipIf(process.platform !== 'linux')(
+    'breaks a lock held by a real zombie whose birth identity still matches',
+    async () => {
+      const parent = spawn(process.execPath, [
+        '-e',
+        `const { spawn } = require('node:child_process');
+         const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+         child.once('spawn', () => {
+           process.stdout.write(String(child.pid) + '\\n');
+           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
+         });`,
+      ], { stdio: ['ignore', 'pipe', 'ignore'] });
+      // Register the exit promise immediately: a late `once(parent, 'exit')` in
+      // cleanup would miss an already-emitted exit (early parent exit or the
+      // fixture's own 30s wait elapsing on a slow runner) and hang the test.
+      const parentExited = once(parent, 'exit');
+      let zombiePid = 0;
+      try {
+        zombiePid = await new Promise<number>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('zombie parent did not publish pid')), 5_000);
+          parent.stdout!.once('data', chunk => {
+            clearTimeout(timer);
+            const pid = Number(String(chunk).trim());
+            if (Number.isSafeInteger(pid) && pid > 1) resolve(pid);
+            else reject(new Error(`invalid zombie pid ${String(chunk)}`));
+          });
+          parent.once('error', error => { clearTimeout(timer); reject(error); });
+          parent.once('exit', code => { clearTimeout(timer); reject(new Error(`zombie parent exited early: ${code}`)); });
+        });
+        await new Promise<void>((resolve, reject) => {
+          const deadline = Date.now() + 5_000;
+          const tick = () => {
+            if (isLinuxZombie(zombiePid)) return resolve();
+            if (Date.now() >= deadline) return reject(new Error('fixture did not become a zombie'));
+            setTimeout(tick, 40);
+          };
+          tick();
+        });
+        const procStart = readProcessStartIdentity(zombiePid);
+        expect(procStart).toBeTruthy();
+        writeFileSync(target + '.lock', JSON.stringify({
+          pid: zombiePid, procStart, bootId: readLinuxBootIdentity(),
+        }), 'utf8');
+
+        await expect(withFileLock(target, async () => 'zombie-async', { maxWaitMs: 4_000 }))
+          .resolves.toBe('zombie-async');
+        // Discrimination comes from maxWaitMs: without the zombie guard the call
+        // rejects with FileLockTimeoutError at ~4s. No tight elapsed ceiling so
+        // a saturated CI runner cannot turn this into a new timing flake.
+        expect(existsSync(target + '.lock')).toBe(false);
+
+        // Re-plant for the synchronous arbitration path.
+        writeFileSync(target + '.lock', JSON.stringify({
+          pid: zombiePid, procStart, bootId: readLinuxBootIdentity(),
+        }), 'utf8');
+        expect(withFileLockSync(target, () => 'zombie-sync', { maxWaitMs: 4_000 })).toBe('zombie-sync');
+      } finally {
+        if (parent.exitCode === null && parent.signalCode === null) parent.kill('SIGKILL');
+        await parentExited.catch(() => undefined);
+      }
+    },
+  );
 
   it('recovers an old empty lock left by a crash before the holder PID write', async () => {
     const lockPath = target + '.lock';

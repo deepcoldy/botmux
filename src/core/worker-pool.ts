@@ -2,7 +2,6 @@ import { recordInternalWorkerOutputException } from '../services/internal-task-o
 import { hasInternalTaskWorkerSession } from '../services/internal-task-transport.js';
 import { InternalParentWaitStore } from './internal-parent-wait.js';
 import { hostedTurnProvenance, rememberHostedTurnSource } from './hosted-turn-provenance.js';
-import { expandHomePath } from '../utils/working-dir.js';
 import {
   consumeTerminalWakeHoldForAttach,
   holdTerminalWakeForHandshake,
@@ -204,6 +203,7 @@ import { ensureSkills, ensureAskSkill, ensurePluginSkills, ensureWhiteboardSkill
 import { builtinSkillsOffered, shouldInstallGlobalSkills } from '../skills/injection-mode.js';
 import { whiteboardEnabled } from '../services/whiteboard-store.js';
 import { cliSupportsNativeUsage, resolveSessionTranscriptPath } from '../services/transcript-resolver.js';
+import { effectiveCodexInstanceBinding, resolveSessionFrozenCodexHome } from '../services/codex-instance-pool.js';
 import { confirmCodexModelLaunch, confirmCodexModelPinApplication, readCodexModelLaunchReceipt, readCodexModelSettingsCursor, refreshCodexModelSelection, recordCodexModelLaunch, resetCodexModelSelection, supportsCodexModelSelection } from '../services/codex-model-selection.js';
 import {
   classifyStatuslineClaudeSession,
@@ -5918,7 +5918,10 @@ function refreshNativeCodexModel(ds: DaemonSession, botCfg: Parameters<typeof re
   try {
     const receipt = readCodexModelLaunchReceipt(config.session.dataDir, ds.session.sessionId);
     if (receipt) confirmCodexModelLaunch(ds.session, receipt);
-    const binding = ds.session.cliInstanceBinding ?? ds.initConfig?.cliInstanceBinding;
+    const binding = effectiveCodexInstanceBinding(
+      ds.session.cliInstanceBinding ?? ds.initConfig?.cliInstanceBinding,
+      ds.session,
+    );
     const path = binding
       ? findCodexRolloutBySessionId(ds.session.cliSessionId, {
         codexHome: binding.codexHome, noFollow: binding.source !== 'legacy',
@@ -6106,6 +6109,12 @@ function sessionAgentConfig(
     // the frozen branch below must never back-fill today's bot profile. An adopted
     // session wraps an external CLI that already runs on its own (default) data
     // root, so it never takes the bot's profile either.
+    // Any instance binding (including a legacy migration binding) owns the
+    // routing home: never back-fill the live Bot cliConfigDir/profile onto a
+    // bound session during first freeze. Legacy sessions with a real frozen
+    // cliConfigDir keep it via the returned ds.session.cliConfigDir below and
+    // effectiveCodexInstanceBinding; this back-fill only runs for the
+    // never-bound ordinary path.
     ds.session.cliConfigDir = cliSupportsConfigDir(ds.session.cliId) && !ds.session.adoptedFrom && !ds.session.cliInstanceBinding
       ? ds.session.cliConfigDir ?? (ds.session.cliId === 'codex' && ds.session.codexProfileHome
         ? ds.session.codexProfileHome : botCfg.cliConfigDir)
@@ -16296,7 +16305,10 @@ export function setSessionReasoningEffort(ds: DaemonSession, effort: unknown, ac
     // Require a real turn boundary before accepting an idle-only change. Bound the read;
     // missing/partial history is uncertainty, never permission to interrupt.
     try {
-      const binding = ds.session.cliInstanceBinding ?? ds.initConfig?.cliInstanceBinding;
+      const binding = effectiveCodexInstanceBinding(
+        ds.session.cliInstanceBinding ?? ds.initConfig?.cliInstanceBinding,
+        ds.session,
+      );
       // A bound instance must never fall back to another instance's history.
       // Unbound workers may use a bot-local home (isolated authentication);
       // share the resolver's home lookup and fresh miss handling with usage.
@@ -28568,6 +28580,7 @@ function forkWorkerPrepared(
     : undefined;
   if (initStatuslineLaunchGen) speculateStatuslineLaunchGen(ds, initStatuslineLaunchGen);
   const nativeStatusRelayWitness = ds.session.nativeStatusRelayWitness;
+  const effectiveInstanceBinding = effectiveCodexInstanceBinding(ds.session.cliInstanceBinding, ds.session);
   initMsg = {
     type: 'init',
     ...internalTaskWorkerInitFlags(ds),
@@ -28647,8 +28660,8 @@ function forkWorkerPrepared(
         ? agentCfg.traexAutoModel : undefined,
     ),
     ...(existingAppServerEndpoint ? { existingAppServerEndpoint } : {}),
-    codexAuthSync: ds.session.cliInstanceBinding
-      ? (ds.session.cliInstanceBinding.authMode === 'isolated' ? 'isolated' : 'shared')
+    codexAuthSync: effectiveInstanceBinding
+      ? (effectiveInstanceBinding.authMode === 'isolated' ? 'isolated' : 'shared')
       : botCfg.codexAuthSync ?? 'shared',
     // Raw configured value; the worker normalizes + enforces the fail-closed
     // contract (services/cli-credential-source.ts).
@@ -28657,7 +28670,7 @@ function forkWorkerPrepared(
     // 大量单测对该模块做了白名单 mock）。
     ...assistantInitFields(botCfg, forkLaunchFacts.assistantOwnerOpenId,
       botCfg.defaultWorkingDir || (botCfg.defaultOncall?.enabled ? botCfg.defaultOncall.workingDir : undefined)),
-    cliInstanceBinding: ds.session.cliInstanceBinding,
+    cliInstanceBinding: effectiveInstanceBinding,
     // Trigger-user CLI auth: the worker needs the policy to know which tools to
     // wrap at spawn. Absent → the worker installs nothing and PATH is untouched.
     ...(botCfg.triggerUserAuth ? { triggerUserAuth: botCfg.triggerUserAuth } : {}),
@@ -38095,12 +38108,14 @@ function setupWorkerHandlers(
             assertFrozenImDeliveryAllowed(ds, frozenSink);
           };
           verifyRecoveryWrite = assertCurrent;
-          const binding = ds.session.cliInstanceBinding ?? ds.initConfig?.cliInstanceBinding;
+          const binding = effectiveCodexInstanceBinding(
+            ds.session.cliInstanceBinding ?? ds.initConfig?.cliInstanceBinding,
+            ds.session,
+          );
           recovery = await recoverEmptyImReply({
             dataDir: config.session.dataDir, key, sink: frozenSink, journal,
             botOpenId: getBot(ds.larkAppId).botOpenId,
-            codexHome: binding?.codexHome ?? (ds.session.cliConfigDir || ds.session.codexProfileHome
-              ? expandHomePath((ds.session.cliConfigDir ?? ds.session.codexProfileHome)!) : undefined),
+            codexHome: binding?.codexHome ?? resolveSessionFrozenCodexHome(ds.session),
             assertCurrent,
             publishFinal: async content => {
               assertCurrent();
