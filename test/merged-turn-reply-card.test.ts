@@ -330,6 +330,27 @@ describe('merged/absorbed turn membership and deterministic coverage rules', () 
     expect(samePrivateReplySender(chatDs, 'om_m1', 'om_m2')).toBe(true);
     expect(samePrivateReplySender(chatDs, 'om_m1', 'om_m3')).toBe(false);
   });
+
+  it('http-virtual 会话无 Lark reply 元数据也视为同一目的地（终态清理不得清吸收链）', () => {
+    const httpDs = {
+      scope: 'chat',
+      session: {
+        sessionId: 'sid_http',
+        chatId: 'http_async_abc123',
+        // 原生网关不写 turnReplyContexts：旧实现在这里 fail-closed 返回 false，
+        // 导致 turn_terminal 的 confirmedHostMembers/cleanup 把 mid-turn 已记录
+        // 的吸收链清掉，合并答复被逐成员重复投递。
+      } as any,
+    };
+    expect(sameChatReplyDestination(httpDs, 't1', 't2')).toBe(true);
+    const waitDs = { scope: 'chat', session: { chatId: 'http_wait_xyz' } as any };
+    expect(sameChatReplyDestination(waitDs, 't1', 't2')).toBe(true);
+    const headlessDs = { scope: 'chat', session: { chatId: 'headless_run1' } as any };
+    expect(sameChatReplyDestination(headlessDs, 't1', 't2')).toBe(true);
+    // 真实 Lark chat 缺元数据仍 fail-closed。
+    const larkDs = { scope: 'chat', session: { chatId: 'oc_real', turnReplyContexts: {} } as any };
+    expect(sameChatReplyDestination(larkDs, 'om_m1', 'om_m2')).toBe(false);
+  });
 });
 
 describe('worker emitReadyTurns & acknowledgeNativeInputConsumed absorption protocol', () => {

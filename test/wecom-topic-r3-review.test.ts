@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WecomBridge } from '../src/im/wecom/gateway/bridge.js';
 import { normalizeWecomTopicAgentConfig } from '../src/im/wecom/config/topic-agent-config.js';
-import { renderWecomAskText, parseConstrainedTextAnswer } from '../src/im/wecom/gateway/native-ask.js';
-import { routeTopicInbound, retryPendingTopicWorkers } from '../src/im/wecom/gateway/bridge/topic-agent.js';
+import { renderWecomAskText, renderWecomAskChunks, parseConstrainedTextAnswer } from '../src/im/wecom/gateway/native-ask.js';
+import { routeTopicInbound, retryPendingTopicWorkers, admitCreatedTopicWorker } from '../src/im/wecom/gateway/bridge/topic-agent.js';
 import {
   __resetNativeGatewaySendsForTest,
   enqueueNativeGatewaySend,
@@ -834,6 +834,196 @@ describe('R9 P3 Worker intent 健壮性', () => {
       // 标记已清：下一次扫描再次尝试（没有被永久短路）。
       expect(() => retryPendingTopicWorkers.call(b)).not.toThrow();
       expect(syncThrow).toHaveBeenCalledTimes(2);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe('R11 P2-4 单字母 key 不被位置别名抢占', () => {
+  it("选项 [{key:'b'},{key:'a'}] 时回答 a 精确命中 key=a", () => {
+    const snap = {
+      ask: { askId: 'A1', nonce: 'n', questions: [{
+        prompt: '选', allowCustom: false, multiSelect: false,
+        options: [{ key: 'b', label: '乙' }, { key: 'a', label: '甲' }],
+      }] },
+      origin: { sessionId: 's', turnId: 't' },
+    } as unknown as NativeGatewayAskSnapshot;
+    expect(parseConstrainedTextAnswer(snap, 'a')).toEqual([['a']]);
+    // 位置别名 A 仍映射第一项 key=b（精确 key 未命中 A 时回退）。
+    expect(parseConstrainedTextAnswer(snap, 'A')).toEqual([['b']]);
+  });
+});
+
+describe('R11 P2-7/P3-8 ask UTF-8 字节分片与 >26 选项', () => {
+  it('六道 600 字中文题干分片后每片 ≤3000 字节，/ask 指令完整在末片且题干不丢', () => {
+    const snap = {
+      ask: { askId: 'LONG', nonce: 'n', questions: Array.from({ length: 6 }, (_, i) => ({
+        prompt: `题${i}：${'很'.repeat(600)}`, allowCustom: false, multiSelect: false,
+        options: [{ key: `k${i}`, label: `选项${i}` }],
+      })) },
+      origin: { sessionId: 's', turnId: 't' },
+    } as unknown as NativeGatewayAskSnapshot;
+    const chunks = renderWecomAskChunks(snap);
+    expect(chunks.length).toBeGreaterThan(1);
+    for (const c of chunks) {
+      expect(Buffer.byteLength(c, 'utf8')).toBeLessThanOrEqual(3000);
+    }
+    expect(chunks[chunks.length - 1]).toContain('/ask LONG');
+    const all = chunks.join('\n');
+    for (let i = 0; i < 6; i++) expect(all).toContain(`题${i}：`);
+  });
+
+  it('30 个选项全部出现在分片中，第 27 项起用 key 且可被解析选中', () => {
+    const options = Array.from({ length: 30 }, (_, i) => ({ key: `opt${i}`, label: `选项${i}` }));
+    const snap = {
+      ask: { askId: 'MANY', nonce: 'n', questions: [{
+        prompt: '选一个', allowCustom: false, multiSelect: false, options,
+      }] },
+      origin: { sessionId: 's', turnId: 't' },
+    } as unknown as NativeGatewayAskSnapshot;
+    const chunks = renderWecomAskChunks(snap);
+    const all = chunks.join('\n');
+    expect(all).toContain('opt29');
+    expect(all).toContain('opt26');
+    expect(chunks[chunks.length - 1]).toContain('/ask MANY');
+    for (const c of chunks) expect(Buffer.byteLength(c, 'utf8')).toBeLessThanOrEqual(3000);
+    expect(parseConstrainedTextAnswer(snap, 'opt29')).toEqual([['opt29']]);
+    expect(parseConstrainedTextAnswer(snap, 'opt0')).toEqual([['opt0']]);
+  });
+});
+
+describe('R11 P2-2 显式标签不得改投到配置排除的频道', () => {
+  it('仅允许 A/W 时，A 内 #T-2 指向 excluded B 的工单不改写', () => {
+    const { b, cleanup } = bridge();
+    try {
+      const cfg = normalizeWecomTopicAgentConfig({ enabled: true, entryTopicIds: ['A', 'W'] });
+      const agent = cfg.ok ? cfg.value! : agentConfig;
+      b.state.topicTickets = {
+        A: [{ ticketId: 'T-1', topicId: 'A', postId: 'pA', title: 'A', status: 'open', ownerUserId: 'alice', createdAt: 1, updatedAt: 1, lastRoutedAt: 1 }],
+        B: [{ ticketId: 'T-2', topicId: 'B', postId: 'pB', title: 'B', status: 'open', ownerUserId: 'bob', createdAt: 1, updatedAt: 1, lastRoutedAt: 1 }],
+      };
+      const msg = { ...topicMsg('pA', 'm1', '#T-2 continue'), conversationId: 'A' };
+      const out = routeTopicInbound.call(b, msg, { topicAgent: agent } as any);
+      // 未改投到 B：要么留在 A（router/passthrough A 帖），消息坐标仍是 pA/A。
+      expect(out).not.toBeNull();
+      expect(out!.message.conversationId).toBe('A');
+      expect(out!.message.topicPostId).toBe('pA');
+    } finally { cleanup(); }
+  });
+
+  it('目标在允许的 workerTopicId 频道时仍可改投', () => {
+    const { b, cleanup } = bridge();
+    try {
+      const cfg = normalizeWecomTopicAgentConfig({ enabled: true, entryTopicIds: ['A'], workerTopicId: 'W' });
+      const agent = cfg.ok ? cfg.value! : agentConfig;
+      b.state.topicTickets = {
+        A: [{ ticketId: 'T-1', topicId: 'A', postId: 'pA', title: 'A', status: 'open', createdAt: 1, updatedAt: 1, lastRoutedAt: 1 }],
+        W: [{ ticketId: 'T-2', topicId: 'W', postId: 'pW', title: 'W', status: 'open', createdAt: 1, updatedAt: 1, lastRoutedAt: 1 }],
+      };
+      const msg = { ...topicMsg('pA', 'm1', '#T-2 continue'), conversationId: 'A' };
+      const out = routeTopicInbound.call(b, msg, { topicAgent: agent } as any);
+      expect(out).not.toBeNull();
+      expect(out!.message.conversationId).toBe('W');
+      expect(out!.message.topicPostId).toBe('pW');
+    } finally { cleanup(); }
+  });
+});
+
+describe('R11 P2-5 quiet Worker 撞 session lock 不重复提示', () => {
+  it('quiet Worker 撞 session lock 不重复提示：loud 首次一次，后续 quiet 零新增', async () => {
+    const dir = makeDir();
+    const reply = vi.fn(async () => {});
+    const b = new WecomBridge({
+      botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice'],
+      transport: { reply, send: vi.fn(async () => {}), sendCard: vi.fn(async () => {}), postEmoji: vi.fn(async () => {}) },
+      core: { trigger: vi.fn(async () => ({ ok: true, triggerId: 't', target: { sessionId: 's' } })), result: vi.fn(async () => ({ ok: true, state: 'running' })), interrupt: vi.fn(async () => {}) },
+      policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true, topicAgent: agentConfig }),
+    } as any);
+    const ticket = {
+      ticketId: 'T-9', topicId: 'topic-1', postId: 'post-r', title: 't', status: 'open',
+      createdAt: 1, updatedAt: 1, lastRoutedAt: 1,
+      pendingWorker: { brief: '简报', ownerUserId: 'alice' },
+    };
+    b.state.topicTickets = { 'topic-1': [ticket] };
+    // 算出 synthetic 消息实际落入的 route，并把该 route 的会话置锁。
+    const route = b.routeForMessage({
+      messageId: 'topic-worker:topic-1:post-r', userId: 'alice', conversationId: 'topic-1',
+      chatType: 'topic', text: '简报', topicPostId: 'post-r', attachments: [],
+      replyContext: { requestId: '', topic: { topicId: 'topic-1', postId: 'post-r' } },
+    } as WecomInboundMessage);
+    b.state.routes[route] = 's-lock';
+    b.state.sessionLocks = { 's-lock': 'suspended' };
+    b.save();
+    const lockReplies = () => reply.mock.calls.filter((c: any) => String(c[1] ?? '').includes('会话已暂停'));
+    try {
+      // 首次 loud 受理撞锁：提示一次。
+      admitCreatedTopicWorker.call(b, ticket as any, '简报', 'alice');
+      await vi.waitFor(() => expect(lockReplies().length).toBe(1));
+      // 后续 tick 的 quiet 扫描仍撞锁，但不再发提示。
+      for (let i = 0; i < 4; i++) { await b.tick(); await new Promise(r => setTimeout(r, 5)); }
+      expect(lockReplies().length).toBe(1);
+      // intent 仍保留待锁解除。
+      expect(b.state.topicTickets!['topic-1'][0].pendingWorker).toBeTruthy();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe('R11 P2-6 终态聚合', () => {
+  function aggBridge(postEmoji: any) {
+    const dir = makeDir();
+    const b = new WecomBridge({
+      botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice'],
+      transport: { reply: vi.fn(async () => {}), send: vi.fn(async () => {}), sendCard: vi.fn(async () => {}), postEmoji },
+      core: { trigger: vi.fn(), result: vi.fn(), interrupt: vi.fn(async () => {}) },
+      policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true, topicAgent: agentConfig }),
+    } as any);
+    b.state.topicTickets = { 'topic-1': [{
+      ticketId: 'T-1', topicId: 'topic-1', postId: 'p1', title: 't', status: 'open',
+      createdAt: 1, updatedAt: 1, lastRoutedAt: 1,
+    }] };
+    return { b, dir };
+  }
+  function sibling(b: any, id: string, messageId: string, patch: Record<string, unknown>) {
+    b.state.tasks[id] = {
+      message: topicMsg('p1', messageId, messageId, 'alice', `r-${id}`),
+      route: 'R', streamId: id, createdAt: 1000,
+      request: { target: { sessionId: 's' } }, sessionId: 's', triggerId: id,
+      delivered: true, ...patch,
+    } as any;
+  }
+
+  it('本地派发失败显式 failed：工单 closed 且不贴 DONE', async () => {
+    const postEmoji = vi.fn(async () => {});
+    const { b, dir } = aggBridge(postEmoji);
+    try {
+      sibling(b, 't1', 'm1', {
+        result: '任务请求被拒绝，请检查 core 配置后使用 /restart 重试。',
+        turnTerminalState: 'failed', completedAt: 500,
+      });
+      await b.auxiliaryCards(b.state.tasks.t1);
+      expect(b.state.topicTickets!['topic-1'][0]!.status).toBe('closed');
+      const done = postEmoji.mock.calls.filter((c: any) => c[1] === 3);
+      expect(done).toHaveLength(0);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('先 failed 后 silent 成功：终态取最近 completed=done，summary 取最近非空', async () => {
+    const postEmoji = vi.fn(async () => {});
+    const { b, dir } = aggBridge(postEmoji);
+    try {
+      sibling(b, 't1', 'm1', {
+        result: '任务失败或会话已失效，请使用 /restart 后重试。',
+        turnTerminalState: 'failed', completedAt: 500,
+      });
+      sibling(b, 't2', 'm2', {
+        result: '', silent: true, turnTerminalState: 'completed', completedAt: 900,
+      });
+      await b.auxiliaryCards(b.state.tasks.t2);
+      const t = b.state.topicTickets!['topic-1'][0]!;
+      expect(t.status).toBe('done');
+      // summary 另取最近一条非空结果（t1 的失败文案），不被空串覆盖。
+      expect(t.summary).toContain('任务失败');
+      // 最近终态 t2 completed 仍贴 DONE。
+      expect(postEmoji.mock.calls.some((c: any) => c[1] === 3)).toBe(true);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

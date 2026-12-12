@@ -85,6 +85,8 @@ export interface WecomTopicRouteInput {
   isCommand: boolean;
   /** 这条消息是否已经是路由产物（防重入）。 */
   isRouterSynthetic?: boolean;
+  /** 发送人 userId：F4 粘性只粘同一人的连续新帖，不跨用户。 */
+  senderUserId?: string;
   tickets: readonly WecomTopicTicket[];
   now?: number;
 }
@@ -155,14 +157,20 @@ export function decideWecomTopicRoute(input: WecomTopicRouteInput): WecomTopicRo
 
   const activeTickets = activeTicketsOf(input.tickets, config.maxInlineTickets ?? WECOM_TOPIC_AGENT_LIMITS.maxInlineTickets);
 
-  // F4：粘性单活跃工单（默认关闭）。
+  // F4：粘性单活跃工单（默认关闭）。只粘【同一发送人】的连续新帖：频道帖子
+  // 是多人共享容器，别人在既有工单帖下回复由 F2/F3 跨用户直通；但一条全新
+  // 帖子若被粘到另一个人的唯一活跃工单，会把独立任务错误并入他人会话。
+  // 缺 owner/sender 无法证明同一人时 fail-closed，交 Router 裁决。
   const stickyMs = config.stickySingleActiveWindowMs ?? 0;
   if (stickyMs > 0) {
     const candidates = activeTicketsOf(input.tickets, 2);
     if (candidates.length === 1) {
       const only = candidates[0];
+      const sameOwner = !!only.ownerUserId
+        && !!input.senderUserId
+        && only.ownerUserId === input.senderUserId;
       const now = input.now ?? Date.now();
-      if (now - only.lastRoutedAt <= stickyMs) {
+      if (sameOwner && now - only.lastRoutedAt <= stickyMs) {
         return { kind: 'passthrough', reason: 'sticky_single_active', ticket: only, strippedText: text.trim() };
       }
     }

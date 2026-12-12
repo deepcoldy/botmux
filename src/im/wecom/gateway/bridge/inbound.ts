@@ -258,6 +258,14 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
     }
     const sessionId = this.state.routes[ctx.route];
     if (sessionId && this.state.sessionLocks?.[sessionId]) {
+      // quiet 的 pendingWorker 运行中重试撞会话锁：只落状态、不重复向帖内发
+      // 「会话已暂停」提示（首次受理已提示过），intent 保留待锁解除后重试。
+      if (message.syntheticWorker && message.workerQuiet) {
+        this.admission('busy', message);
+        this.save();
+        this.options.log?.(`[topic-agent] worker 重试遇会话锁，保留 intent 稍后重试 ${message.messageId}`);
+        return;
+      }
       await refuseTurn.call(this, ctx, 'busy', '会话已暂停或管理操作尚未确认，请先在Dashboard恢复或检查会话。');
       return;
     }

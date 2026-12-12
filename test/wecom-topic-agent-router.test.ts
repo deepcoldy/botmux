@@ -218,7 +218,35 @@ describe('频道路由判定', () => {
     }
   });
 
-  it('粘性窗口命中唯一活跃工单', () => {
+  it('粘性窗口命中同一发送人的唯一活跃工单', () => {
+    const now = 1_700_000_000_000;
+    const decision = decideWecomTopicRoute({
+      config: { ...enabledConfig(), stickySingleActiveWindowMs: 60_000 },
+      topicId: TOPIC,
+      text: '顺手看下',
+      isCommand: false,
+      senderUserId: 'alice',
+      tickets: [ticket({ ownerUserId: 'alice', lastRoutedAt: now - 1_000 })],
+      now,
+    });
+    expect(decision).toMatchObject({ kind: 'passthrough', reason: 'sticky_single_active' });
+  });
+
+  it('粘性不跨用户：Bob 的独立新帖不粘到 Alice 的唯一活跃工单', () => {
+    const now = 1_700_000_000_000;
+    const decision = decideWecomTopicRoute({
+      config: { ...enabledConfig(), stickySingleActiveWindowMs: 60_000 },
+      topicId: TOPIC,
+      text: '我的新问题',
+      isCommand: false,
+      senderUserId: 'bob',
+      tickets: [ticket({ ownerUserId: 'alice', lastRoutedAt: now - 1_000 })],
+      now,
+    });
+    expect(decision.kind).toBe('router_eval');
+  });
+
+  it('缺少 owner/sender 无法证明同一人时不粘性，交 Router', () => {
     const now = 1_700_000_000_000;
     const decision = decideWecomTopicRoute({
       config: { ...enabledConfig(), stickySingleActiveWindowMs: 60_000 },
@@ -228,7 +256,7 @@ describe('频道路由判定', () => {
       tickets: [ticket({ lastRoutedAt: now - 1_000 })],
       now,
     });
-    expect(decision).toMatchObject({ kind: 'passthrough', reason: 'sticky_single_active' });
+    expect(decision.kind).toBe('router_eval');
   });
 });
 

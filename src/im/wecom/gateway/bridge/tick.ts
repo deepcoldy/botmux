@@ -88,6 +88,8 @@ async function renewSession(bridge: WecomBridge, task: Task): Promise<boolean> {
   });
   if ('refusal' in repository) {
     task.result = repository.refusal;
+    task.turnTerminalState = 'failed';
+    task.completedAt = Date.now();
     bridge.save();
     return false;
   }
@@ -134,6 +136,8 @@ async function dispatchTurn(bridge: WecomBridge, task: Task): Promise<TriggerRes
         return undefined;
       }
       task.result = TURN_REJECTED;
+      task.turnTerminalState = 'failed';
+      task.completedAt = Date.now();
       bridge.save();
       return undefined;
     }
@@ -374,6 +378,8 @@ function retargetTo(bridge: WecomBridge, task: Task, sessionId: string): void {
 async function dispatchTask(bridge: WecomBridge, task: Task): Promise<Exclude<TaskStep, 'endTick'>> {
   if (attachmentsGone(task)) {
     task.result = ATTACHMENTS_EXPIRED;
+    task.turnTerminalState = 'failed';
+    task.completedAt = Date.now();
     bridge.save();
     return 'nextTask';
   }
@@ -388,6 +394,8 @@ async function dispatchTask(bridge: WecomBridge, task: Task): Promise<Exclude<Ta
   // master "lost response then stop" K3 invariant (wecom-bridge durable tests).
   if (task.stopRequested && !task.dispatchAttempted) {
     task.result = '任务已停止。';
+    task.turnTerminalState = 'interrupted';
+    task.completedAt = Date.now();
     bridge.save();
     return 'nextTask';
   }
@@ -406,6 +414,8 @@ async function dispatchTask(bridge: WecomBridge, task: Task): Promise<Exclude<Ta
   if (!response.ok || !response.target?.sessionId || !response.triggerId) {
     if (!response.ok) {
       task.result = TURN_REJECTED;
+      task.turnTerminalState = 'failed';
+      task.completedAt = Date.now();
       bridge.save();
       return 'nextTask';
     }

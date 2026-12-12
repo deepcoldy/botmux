@@ -66,19 +66,24 @@ async function markTopicDone(bridge: WecomBridge, task: Task): Promise<void> {
       // 只要还有别的任务未交付，就不能把共享工单提前写成 done。
       const siblingActive = siblings.some(other => other !== task && !other.delivered);
       if (!siblingActive) {
-        // 终态聚合只写一次：选最近完成且有正文的任务摘要（通常是最后结束的那条），
-        // 并把同工单所有已交付任务一并封存。否则较早完成的任务会在下一 tick 再次
-        // 进入本分支，用它自己的旧摘要覆盖最终摘要（摘要倒退）。
+        // 终态聚合只写一次。terminalState/撤销/停止都取【最近终态任务】（按
+        // completedAt，与它有没有正文无关）：否则「t1 failed 有失败文案、t2
+        // completed 但静默无正文」会被「最近有正文」的 t1 拖回 closed。summary
+        // 才单独取最近一条非空结果，用于 Router 上下文。
+        const latestTerminal = [...siblings]
+          .sort((a, b) => (b.completedAt ?? 0) - (a.completedAt ?? 0))[0];
         const latestWithResult = [...siblings]
           .filter(other => other.result)
           .sort((a, b) => (b.completedAt ?? 0) - (a.completedAt ?? 0))[0];
         const summary = latestWithResult?.result || task.result || '';
-        // 只有真正 completed 才记 done；core failed 记 closed，被停止/中断记 waiting；
-        // ACL 撤销（task.revoked，如运行中移除权限）也不能算成功 done。
-        const terminalState = latestWithResult?.turnTerminalState ?? task.turnTerminalState;
-        const status = task.revoked || terminalState === 'failed'
+        const terminalState = latestTerminal?.turnTerminalState ?? task.turnTerminalState;
+        const revoked = latestTerminal?.revoked === true || task.revoked === true;
+        const stopped = latestTerminal?.stopRequested === true || task.stopRequested === true;
+        // 只有真正 completed 才记 done；core/本地 failed 或 ACL 撤销记 closed；
+        // 被停止/中断记 waiting。
+        const status = revoked || terminalState === 'failed'
           ? 'closed'
-          : task.stopRequested || terminalState === 'interrupted' ? 'waiting' : 'done';
+          : stopped || terminalState === 'interrupted' ? 'waiting' : 'done';
         updateTopicTicket.call(bridge, ticket.ticketId, {
           status,
           ...(summary ? { summary } : {}),

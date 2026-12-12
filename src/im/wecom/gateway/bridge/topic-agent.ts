@@ -194,7 +194,11 @@ export function routeTopicInbound(
   // 改投。全局解析 + 提前返回，避免被同帖 F3 吞掉。标签指向本帖自己时放行给常规流程。
   if (tag) {
     const tagged = findTopicTicket.call(this, tag.ticketId);
+    // 显式标签只能改投到当前配置允许的目标频道：来源频道已过 entry 校验，
+    // 但全局工单可能落在被 entryTopicIds 明确排除的频道。目标越界时不做任何
+    // mutation/改写，落到常规 F2/F3/Router 判定。
     if (tagged && isTicketActiveStatus(tagged.status)
+      && topicWorkerScopeAllows(config, tagged.topicId)
       && !(tagged.topicId === topicId && tagged.postId === message.topicPostId)) {
       tagged.lastRoutedAt = Date.now();
       tagged.updatedAt = tagged.lastRoutedAt;
@@ -236,6 +240,7 @@ export function routeTopicInbound(
     replyToPostId: message.topicReplyId ? message.topicPostId : undefined,
     text: message.text,
     isCommand,
+    senderUserId: message.userId,
     tickets,
   });
 
@@ -248,7 +253,8 @@ export function routeTopicInbound(
   // 索引找不到时，在连接级全局工单里解析（ID 已全局唯一），改投到目标帖子。
   if (decision.kind === 'router_eval' && tag) {
     const globalTicket = findTopicTicket.call(this, tag.ticketId);
-    if (globalTicket && isTicketActiveStatus(globalTicket.status) && globalTicket.topicId !== topicId) {
+    if (globalTicket && isTicketActiveStatus(globalTicket.status) && globalTicket.topicId !== topicId
+      && topicWorkerScopeAllows(config, globalTicket.topicId)) {
       globalTicket.lastRoutedAt = Date.now();
       globalTicket.updatedAt = globalTicket.lastRoutedAt;
       putTickets(this, globalTicket.topicId, trimTickets(topicTickets(this, globalTicket.topicId)));
