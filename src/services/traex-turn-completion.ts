@@ -17,6 +17,17 @@ export class TraexTurnCompletionTracker {
   private seen = new Set<string>();
   private open = new Set<NativeTurn>();
   private latest?: NativeTurn;
+  /** Wall-clock (ms) of the most recently closed native turn, used by the
+   *  stale-OSC recovery when the OSC-only continuation latch is unarmed (a
+   *  working edge that arrived after readiness was revoked). Independent of
+   *  the OSC stream so a late/relocated working report cannot erase it. */
+  private lastClosedAtMs: number | undefined;
+
+  /** Age of the last closed native turn; undefined until one closes. */
+  closedForMs(now: number = Date.now()): number | undefined {
+    if (this.lastClosedAtMs === undefined) return undefined;
+    return Math.max(0, now - this.lastClosedAtMs);
+  }
 
   observe(events: readonly CodexBridgeEvent[], generation: number): { started: boolean; completed: boolean } {
     if (this.generation !== generation) {
@@ -24,6 +35,7 @@ export class TraexTurnCompletionTracker {
       this.seen.clear();
       this.open.clear();
       this.latest = undefined;
+      this.lastClosedAtMs = undefined;
     }
     const result = { started: false, completed: false };
     for (const event of events) {
@@ -108,6 +120,7 @@ export class TraexTurnCompletionTracker {
       turn.closed = true;
       turn.sessionId ??= event.sourceSessionId;
       this.open.delete(turn);
+      this.lastClosedAtMs = Date.now();
       // A newer final is not terminal evidence while an older native turn is
       // still open. The delayed oldest final can complete the batch later.
       if (this.open.size === 0 && this.latest?.closed) result.completed = true;

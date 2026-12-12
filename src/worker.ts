@@ -1030,7 +1030,10 @@ import {
   claudeTranscriptLatestTurnState,
   STALE_PROGRAM_STATUS_CHECK_MS,
   STALE_PROGRAM_STATUS_QUIET_MS,
+  TRAEX_STALE_RECOVERY_MAX_MS,
   staleProgramStatusVerdict,
+  traexStaleRecoveryWithinBound,
+  traexTranscriptEndedForMs,
 } from './utils/stale-program-status.js';
 import {
   RUNNER_PROGRAM_STATUS_RECOVERY_MS,
@@ -35308,7 +35311,13 @@ function schedulePostTerminalFenceRecheck(reason: string): void {
       // fireIdle() transcript takeover below.
       if (structuredBridgeIs('traex') && !lastInitConfig?.adoptMode
         && (traexNativeContinuationActive()
-          || idleDetector?.hasWorkingAfterTranscriptTerminal?.())) return;
+          || idleDetector?.hasWorkingAfterTranscriptTerminal?.())) {
+        // A real successor keeps the rollout open; a late predecessor working
+        // may lose its OSC terminal. Either way arm the bounded rollout-revalidating
+        // stale recovery instead of going silent on this one-shot recheck.
+        scheduleStaleProgramStatusCheck();
+        return;
+      }
       log(`${cliName()} post-terminal composer verified on static screen (${reason})`);
       // Publish through the detector's idle edge when the fence rejection
       // reset() it: markIdle re-arms busyTransitionArmed, so a later local
@@ -43376,6 +43385,19 @@ function postTerminalPromptFenceHolds(
   }
 }
 
+/** Admission decision for the external-idle fence branch AFTER its renderer
+ *  settle barrier. `postTerminalPromptFenceHolds` re-proves the composer and
+ *  transcript, but the preceding `await renderer.writeAndFlush('')` is a window
+ *  in which a successor OSC `working` or a `blocked` permission gate can arrive;
+ *  re-read the authoritative OSC busy hold here so that busy is not published
+ *  over. A working that fireIdle legitimately superseded via the transcript
+ *  terminal has already been dropped, so it does not read as busy. */
+function postTerminalFenceAdmitsIdle(evidenceSource: IdleEvidenceSource, idleBackend: SessionBackend): boolean {
+  if (postTerminalPromptFenceHolds(evidenceSource, idleBackend)) return false;
+  if (idleDetector?.programStatusHeldBusy()) return false;
+  return true;
+}
+
 /** Turns that already got a StopFailure notice (one each), oldest first. */
 const claudeStopFailureNoticedTurns = new Set<string>();
 const CLAUDE_STOP_FAILURE_NOTICED_TURNS_MAX = 64;
@@ -43622,6 +43644,8 @@ setInterval(() => {
 /** Claude transcript turn boundary, for the stale OSC 7501 fallback below. */
 const claudeTranscriptTurnEnd = new ClaudeTranscriptTurnEnd();
 let staleProgramStatusTimer: ReturnType<typeof setTimeout> | null = null;
+/** Start of the current bounded TRAE unarmed-latch stale-recovery episode. */
+let traexStaleRecoveryEpisodeAtMs: number | null = null;
 
 /** The transcript just closed a turn: make sure an OSC 7501 `working` hold
  *  that outlives it gets looked at (see utils/stale-program-status.ts). */
@@ -43642,29 +43666,65 @@ function checkStaleProgramStatus(): void {
   // the tracker's OSC-only window: every native continuation has closed in the
   // rollout while an OSC 7501 working hold is still present (lost terminal report).
   const isTraexNative = lastInitConfig?.cliId === 'traex' && !lastInitConfig?.adoptMode;
+  // Retry within a bounded episode instead of going permanently silent after a
+  // single 'stop' (e.g. terminal evidence not yet drained). The 15s cadence keeps
+  // it from spinning; the episode wall-clock cap bounds a truly stuck CLI.
+  const retryTraexStale = (at: number): void => {
+    if (!traexStaleRecoveryWithinBound(at, traexStaleRecoveryEpisodeAtMs)) {
+      log(`TRAE stale-OSC recovery exceeded ${TRAEX_STALE_RECOVERY_MAX_MS / 1000}s bounded window; stopping revalidation`);
+      traexStaleRecoveryEpisodeAtMs = null;
+      return;
+    }
+    if (traexStaleRecoveryEpisodeAtMs == null) traexStaleRecoveryEpisodeAtMs = at;
+    scheduleStaleProgramStatusCheck();
+  };
+  const heldWorkingAtEntry = detector.programStatusHeldWorking();
+  if (!heldWorkingAtEntry) {
+    traexStaleRecoveryEpisodeAtMs = null;
+    return;
+  }
   // Revalidate the bound rollout BEFORE trusting the cached OSC-only state: a
   // task_started already flushed to disk but not yet drained proves a live
   // continuation and must veto the release. The drain feeds the tracker, which
   // reopens a transcript continuation and clears its OSC-only anchor, so the
   // verdict below returns 'stop'. Synchronous: structuredBridgeIngestPath reads
   // the file inline, and fireIdle stays suppressed while the tracker is active.
-  if (isTraexNative && detector.programStatusHeldWorking()) {
+  if (isTraexNative) {
     try {
       codexBridgeIngest();
     } catch (err: any) {
       // Fail closed: an unreadable rollout means the cached OSC-only state was
       // not revalidated — a durable fresh task_started could be sitting on disk
       // unseen. Never treat an unknown revalidation result as release permission;
-      // reschedule and let a later successful drain make the call.
+      // retry within the bounded episode and let a later successful drain decide.
       log(`TRAE stale-OSC revalidate drain failed, deferring release: ${err.message}`);
-      scheduleStaleProgramStatusCheck();
+      retryTraexStale(Date.now());
+      return;
+    }
+    // A live successor continuation (rollout task_started or an open queue head)
+    // is authoritative: the OSC working belongs to it and must never be cleared.
+    if (traexNativeContinuation.hasTranscriptContinuation()
+      || codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined)) {
+      retryTraexStale(Date.now());
       return;
     }
   }
   const now = Date.now();
   const heldWorking = detector.programStatusHeldWorking();
-  const transcriptEndedForMs = isTraexNative
+  if (!heldWorking) {
+    traexStaleRecoveryEpisodeAtMs = null;
+    return;
+  }
+  const oscOnlyEndedForMs = isTraexNative
     ? traexNativeContinuation.programStatusOnlyForMs(now, heldWorking)
+    : undefined;
+  const transcriptEndedForMs = isTraexNative
+    ? traexTranscriptEndedForMs({
+        oscOnlyEndedForMs,
+        // Fallback for a working edge that arrived after readiness was revoked
+        // (latch unarmed): the completion tracker's last native-turn close.
+        lastClosedForMs: traexTurnCompletion.closedForMs(now),
+      })
     : claudeTranscriptTurnEnd.endedForMs(now);
   const evidence = {
     heldWorking,
@@ -43674,12 +43734,22 @@ function checkStaleProgramStatus(): void {
       + (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isBackgroundHeld() ? 1 : 0),
   };
   const verdict = staleProgramStatusVerdict(evidence);
-  if (verdict === 'stop') return;
-  if (verdict === 'wait' || !viewportShowsIdlePrompt(be)) {
-    scheduleStaleProgramStatusCheck();
+  if (verdict === 'stop') {
+    // TRAE unarmed-latch: terminal evidence may not be drained/closed yet. Keep
+    // retrying within the bounded episode rather than returning silently forever.
+    if (isTraexNative) retryTraexStale(now);
     return;
   }
-  if (!detector.releaseStaleProgramStatus()) return;
+  if (verdict === 'wait' || !viewportShowsIdlePrompt(be)) {
+    if (isTraexNative) retryTraexStale(now);
+    else scheduleStaleProgramStatusCheck();
+    return;
+  }
+  if (!detector.releaseStaleProgramStatus()) {
+    if (isTraexNative) retryTraexStale(now);
+    return;
+  }
+  traexStaleRecoveryEpisodeAtMs = null;
   // The release marks idle on the detector; retire the TRAE OSC-only marker so
   // the worker does not keep suppressing idle behind a now-released hold.
   if (isTraexNative) traexNativeContinuation.notePromptReady();
@@ -52706,7 +52776,12 @@ async function spawnCliBody(
         // Business completion is independent from PTY readiness: publish the
         // structured final/terminal now, then fence only prompt-ready/input.
         drainBridges();
-        if (idleBackend && postTerminalPromptFenceHolds(evidenceSource, idleBackend)) return;
+        // The renderer settle above is an await: a backend replacement/restart
+        // during it makes this edge stale, so never publish on the old backend.
+        if (backend !== idleBackend) return;
+        // Re-check OSC busy after the renderer settle barrier inside the helper:
+        // a successor working or blocked gate may have arrived during the await.
+        if (idleBackend && !postTerminalFenceAdmitsIdle(evidenceSource, idleBackend)) return;
         markReadyFromEvidence(evidenceSource);
         return;
       }

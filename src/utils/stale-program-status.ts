@@ -203,3 +203,31 @@ export function staleProgramStatusVerdict(e: StaleProgramStatusEvidence): 'stop'
     || e.programStatusQuietMs < STALE_PROGRAM_STATUS_QUIET_MS) return 'wait';
   return 'check-screen';
 }
+
+/** Hard ceiling for a single TRAE unarmed-latch stale-OSC recovery episode.
+ *  The normal multi-signal release lands around STALE_PROGRAM_STATUS_QUIET_MS;
+ *  this only bounds repeated revalidation while rollout evidence is missing. */
+export const TRAEX_STALE_RECOVERY_MAX_MS = 180_000;
+
+/** Resolve the transcript-close age for TRAE stale-OSC recovery. The OSC-only
+ *  continuation anchor is armed only from a prompt-ready `working` edge; when a
+ *  working report lands after the terminal revoked readiness the anchor is
+ *  unarmed, so fall back to the completion tracker's last native-turn close. */
+export function traexTranscriptEndedForMs(input: {
+  oscOnlyEndedForMs: number | undefined;
+  lastClosedForMs: number | undefined;
+}): number | undefined {
+  if (input.oscOnlyEndedForMs !== undefined) return input.oscOnlyEndedForMs;
+  return input.lastClosedForMs;
+}
+
+/** Whether a bounded TRAE recovery episode may keep retrying. `startedAtMs`
+ *  is the first check of the episode; `null` starts a fresh episode. */
+export function traexStaleRecoveryWithinBound(
+  now: number,
+  startedAtMs: number | null | undefined,
+  maxMs: number = TRAEX_STALE_RECOVERY_MAX_MS,
+): boolean {
+  if (startedAtMs === null || startedAtMs === undefined) return true;
+  return now - startedAtMs < maxMs;
+}
