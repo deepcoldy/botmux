@@ -18,7 +18,7 @@ describe('Oncall bytedcli PATH wrapper', () => {
   let dir: string;
   let server: Server;
   let env: NodeJS.ProcessEnv;
-  let requests: Array<{ path: string; session: unknown; body: string }>;
+  let requests: Array<{ body: string; bodyBytes: number; contentLength: number }>;
   let reject = false;
 
   beforeEach(async () => {
@@ -45,11 +45,19 @@ describe('Oncall bytedcli PATH wrapper', () => {
     ].join('\n'), { mode: 0o700 });
     requests = [];
     reject = false;
-    server = createServer(async (req, res) => {
+    server = createServer((req, res) => {
+      if (req.method !== 'POST' || req.url !== ONCALL_BYTEDCLI_TRACE_ROUTE
+        || req.headers['x-botmux-session'] !== 'fixture-session') {
+        res.writeHead(404).end();
+        return;
+      }
       const chunks: Buffer[] = [];
-      for await (const chunk of req) chunks.push(chunk);
-      requests.push({ path: req.url!, session: req.headers['x-botmux-session'], body: Buffer.concat(chunks).toString() });
-      res.writeHead(reject ? 403 : 200).end();
+      req.on('data', chunk => chunks.push(chunk));
+      req.on('end', () => {
+        const body = Buffer.concat(chunks);
+        requests.push({ body: body.toString(), bodyBytes: body.length, contentLength: Number(req.headers['content-length']) });
+        res.writeHead(reject ? 403 : 200).end();
+      });
     });
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
@@ -70,7 +78,6 @@ describe('Oncall bytedcli PATH wrapper', () => {
     expect(stdout).toBe('visible\n');
     expect(stderr).toBe('stderr\n');
     expect(requests).toHaveLength(1);
-    expect(requests[0]).toMatchObject({ path: ONCALL_BYTEDCLI_TRACE_ROUTE, session: 'fixture-session' });
     expect(JSON.parse(requests[0]!.body)).toMatchObject({
       args: ['--token', '<redacted>'], stdout: 'raw\nvisible\napi_key = <redacted>\n', stderr: 'stderr\n',
       exitCode: 19, signal: null, truncated: false, startedAt: expect.any(String), finishedAt: expect.any(String),
@@ -83,8 +90,10 @@ describe('Oncall bytedcli PATH wrapper', () => {
       .rejects.toMatchObject({ code: 19, stderr: 'stderr\n' });
     expect(readFileSync(join(dir, 'result'), 'utf8')).toBe('raw\nsaved\n');
     writeFileSync(join(dir, 'result'), 'overwritten');
+    expect(requests[0]!.bodyBytes).toBe(requests[0]!.contentLength);
     expect(JSON.parse(requests[0]!.body).stdout).toBe('raw\nsaved\n');
     await expect(execute('bytedcli', ['signal'], { cwd: dir, env })).rejects.toMatchObject({ signal: 'SIGTERM' });
+    expect(requests[1]!.bodyBytes).toBe(requests[1]!.contentLength);
     expect(JSON.parse(requests[1]!.body)).toMatchObject({ exitCode: null, signal: 'SIGTERM' });
   });
 
@@ -92,6 +101,7 @@ describe('Oncall bytedcli PATH wrapper', () => {
     const bytes = maxBytedcliStreamBytes + 1000;
     const { stdout } = await execute('bytedcli', ['big', String(bytes)], { cwd: dir, env });
     expect(stdout).toHaveLength(bytes);
+    expect(requests[0]!.bodyBytes).toBe(requests[0]!.contentLength);
     expect(Buffer.byteLength(requests[0]!.body)).toBeLessThanOrEqual(maxArtifactBytes);
     expect(JSON.parse(requests[0]!.body)).toMatchObject({
       stdoutBytes: bytes, stdoutTruncated: true, truncated: true,

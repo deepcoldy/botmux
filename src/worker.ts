@@ -2184,6 +2184,23 @@ async function codexLaunchReasoningEffort(
   return decision.effort;
 }
 
+function sessionBytedcliTracePath(
+  cfg: Extract<DaemonToWorker, { type: 'init' }>,
+  env: { PATH?: string; BOTMUX_DAEMON_IPC_PORT?: string },
+  sessionTemp: () => string,
+): string | undefined {
+  // Keep the broker and identity-bound command authoritative.
+  if (!cfg.oncallTraceBytedcli || !cfg.oncallTraceDir || cfg.protectedResults || cfg.bytedcliContainment
+    || capabilityOn(cfg.triggerUserAuth, 'bytecloud') || cfg.adoptMode || cfg.envUnset?.includes('PATH')
+    || !parseDaemonIpcPort(env.BOTMUX_DAEMON_IPC_PORT)) return undefined;
+  try {
+    return prepareBytedcliTracePath(sessionTemp(), dirname(fileURLToPath(import.meta.url)), env.PATH ?? '');
+  } catch {
+    log('[oncall-trace] bytedcli capture wrapper unavailable');
+    return undefined;
+  }
+}
+
 async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): Promise<EngageOutcome> {
   if (cfg.bytedcliContainment && cfg.codexRpcInput) throw new Error('ByteCloud broker refuses host-side RPC model execution');
   followBotTraeHome(cfg);
@@ -2254,7 +2271,8 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     // falls back to the default provider. Re-sanitized (crossed IPC).
     Object.assign(engineEnv, botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy));
     // Merge request overrides before applying host-owned runtime and session identity rules.
-    Object.assign(engineEnv, validatedLaunchEnv(cfg));
+    const launchEnv = validatedLaunchEnv(cfg);
+    Object.assign(engineEnv, launchEnv);
     delete engineEnv.TRAEX_CODE_MODE_HOST_PATH;
     applySessionTagPathEnv(engineEnv, cfg.sessionTag);
     if (cfg.promptInjection === 'none') clearBotmuxPromptEnv(engineEnv);
@@ -2311,6 +2329,11 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
       sessionId: cfg.sessionId, appId: cfg.larkAppId, brand: cfg.brand, userNative: larkUserNative(cfg.triggerUserAuth) });
     const protectedKeys = protectedMcpRedactedEnvKeys(cfg.protectedMcpPolicy);
     for (const key of protectedKeys) delete engineEnv[key];
+    if (cfg.oncallTraceBytedcli && !launchEnv?.PATH) {
+      const tracePath = sessionBytedcliTracePath(cfg, engineEnv,
+        () => ensureSessionTempDir(process.env.SESSION_DATA_DIR ?? config.session.dataDir, cfg.sessionId));
+      if (tracePath) engineEnv.PATH = tracePath;
+    }
     // The app-server stamps the level only on a fresh thread/start (a resume
     // sends none and restores the thread's own); judge it with this
     // app-server's binary and env before it gets there.
@@ -48573,17 +48596,12 @@ async function spawnCliBody(
       perBotInjectEnv.SHELL = childEnv.SHELL!;
     }
   }
-  // Never interpose on the broker or on an identity-bound bytedcli command.
-  if (cfg.oncallTraceBytedcli && cfg.oncallTraceDir && !cfg.protectedResults
-    && !cfg.bytedcliContainment && !capabilityOn(cfg.triggerUserAuth, 'bytecloud')
-    && !cfg.adoptMode && !willReattachPersistent && !isRemoteBackendType(effectiveBackendType)
-    && spawnNetworkShape.loopbackShared && parseDaemonIpcPort(childEnv.BOTMUX_DAEMON_IPC_PORT)
-    && !cfg.envUnset?.includes('PATH') && !launchEnv?.PATH) {
-    try {
-      perBotInjectEnv.PATH = prepareBytedcliTracePath(
-        sessionScratchDir, dirname(fileURLToPath(import.meta.url)), perBotInjectEnv.PATH ?? childEnv.PATH ?? '',
-      );
-    } catch { log('[oncall-trace] bytedcli capture wrapper unavailable'); }
+  if (cfg.oncallTraceBytedcli && !willReattachPersistent && !isRemoteBackendType(effectiveBackendType)
+    && spawnNetworkShape.loopbackShared && !launchEnv?.PATH) {
+    const tracePath = sessionBytedcliTracePath(cfg, {
+      PATH: perBotInjectEnv.PATH ?? childEnv.PATH, BOTMUX_DAEMON_IPC_PORT: childEnv.BOTMUX_DAEMON_IPC_PORT,
+    }, () => sessionScratchDir);
+    if (tracePath) perBotInjectEnv.PATH = tracePath;
   }
   const perBotInjectKeys = Object.keys(perBotInjectEnv);
   if (perBotInjectKeys.length) log(`Injecting ${perBotInjectKeys.length} per-bot env var(s): ${perBotInjectKeys.join(', ')}`);

@@ -12,7 +12,7 @@
 
 ## 捕获 bytedcli 返回
 
-在 bot 的 `bots.json` 条目里保留现有 `defaultOncall` 设置，并加入 `"traceBytedcli": true`。默认关闭。读取新配置后，符合条件的新启动本地会话会把专用包装放到子会话的 PATH 前面。
+在 bot 的 `bots.json` 条目里保留现有 `defaultOncall` 设置，并加入 `"traceBytedcli": true`。默认关闭。读取新配置后，符合条件的新启动本地会话会把专用包装放到执行 shell 工具的进程 PATH 前面，包括本机 RPC app-server。
 
 `bytedcli/*.json` 记录 daemon 证明的轮次、命令参数、起止时间、退出码或信号，以及管道或重定向前的 stdout 和 stderr。包装转发原始字节，归档使用单独的脱敏副本。每个流最多保留 256 KiB 的 UTF-8 前缀，工件整体限 1 MiB，并记录已读取的流字节数和截断标记。
 

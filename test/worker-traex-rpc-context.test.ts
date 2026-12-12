@@ -571,6 +571,16 @@ describe('actual worker TraeX RPC engagement', () => {
     });
   });
 
+  it('applies the Oncall bytedcli PATH to the RPC engine that runs shell tools', async () => {
+    const h = engageHarness({ firstOutcome: 'accepted' });
+    Object.assign(h.cfg, { oncallTraceBytedcli: true, oncallTraceDir: '/fixture/trace' });
+    h.base.buildSessionChildEnv = () => ({ PATH: '/usr/bin:/bin' });
+    h.base.sessionBytedcliTracePath = vi.fn((_cfg: unknown, env: NodeJS.ProcessEnv) => '/fixture/shim:' + env.PATH);
+    await expect(h.engage()).resolves.toBe('accepted');
+    expect(h.engines[0].opts.env.PATH).toBe('/fixture/shim:/usr/bin:/bin');
+    expect(h.base.sessionBytedcliTracePath).toHaveBeenCalledWith(h.cfg, expect.any(Object), expect.any(Function));
+  });
+
   it('captures engine install identity only after the asynchronous launch wait', async () => {
     let release!: () => void;
     const startGate = new Promise<void>(resolve => { release = resolve; });
