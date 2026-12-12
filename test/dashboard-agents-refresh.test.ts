@@ -23,6 +23,14 @@ function dialog(root: TestRenderer.ReactTestInstance) {
   return root.findByType(ConfirmModalRoot).findByType('dialog');
 }
 
+function acceptRefresh(root: TestRenderer.ReactTestInstance) {
+  dialog(root).findAllByType('button').find(node => node.children.includes(t('agents.refresh')))!.props.onClick();
+}
+
+function renderPage(showAgents: boolean) {
+  return createElement(Fragment, null, showAgents ? createElement(AgentsPage) : null, createElement(ConfirmModalRoot));
+}
+
 afterEach(async () => {
   if (renderer) {
     await act(async () => {
@@ -50,7 +58,7 @@ async function mount() {
   });
   vi.stubGlobal('fetch', fetchMock);
   await act(async () => {
-    renderer = TestRenderer.create(createElement(Fragment, null, createElement(AgentsPage), createElement(ConfirmModalRoot)));
+    renderer = TestRenderer.create(renderPage(true));
   });
   const root = renderer!.root;
   expect(description(root).props.value).toBe(saved);
@@ -60,6 +68,7 @@ async function mount() {
     fetchMock,
     requests: () => fetchMock.mock.calls.map(([path]) => path).sort(),
     refresh: () => act(async () => button(root, { 'aria-label': t('agents.refresh') }).props.onClick()),
+    leavePage: () => renderer!.update(renderPage(false)),
     edit: async () => {
       await act(async () => description(root).props.onChange({ currentTarget: { value: draft } }));
       expect(description(root).props.value).toBe(draft);
@@ -86,10 +95,37 @@ describe('Agent page manual refresh', () => {
     await refresh();
     expect(dialog(root).props['aria-labelledby']).toBeDefined();
     expect(fetchMock).not.toHaveBeenCalled();
-    await act(async () => button(dialog(root), { className: 'btn-primary' }).props.onClick());
+    await act(async () => acceptRefresh(root));
     expect(dialog(root).props['aria-labelledby']).toBeUndefined();
     expect(requests()).toEqual(refreshPaths);
     expect(description(root).props.value).toBe(refreshed);
+  });
+
+  it('withdraws the pending dialog without refetching when the page unmounts', async () => {
+    const { root, fetchMock, edit, leavePage } = await mount();
+    await edit();
+    await act(async () => {
+      const refreshButton = button(root, { 'aria-label': t('agents.refresh') });
+      refreshButton.props.onClick();
+      refreshButton.props.onClick();
+    });
+    expect(dialog(root).props['aria-labelledby']).toBeDefined();
+    await act(async () => leavePage());
+    expect(dialog(root).props['aria-labelledby']).toBeUndefined();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('does not refetch if the page unmounts before the accepted refresh resumes', async () => {
+    const { root, fetchMock, refresh, edit, leavePage } = await mount();
+    await edit();
+    await refresh();
+    act(() => {
+      acceptRefresh(root);
+      leavePage();
+    });
+    await act(async () => {});
+    expect(dialog(root).props['aria-labelledby']).toBeUndefined();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('refetches without a dialog when the editor is clean', async () => {

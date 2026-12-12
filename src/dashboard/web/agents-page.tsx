@@ -234,6 +234,7 @@ export function AgentsPage() {
   const mountedRef = useRef(true);
   const gateRef = useRef(createRefreshGate());
   const editorDirtyRef = useRef(false);
+  const refreshConfirmationRef = useRef<AbortController | null>(null);
   const [snapshot, setSnapshot] = useState<AgentsSnapshot>({ agents: [], links: {} });
   const [bots, setBots] = useState<BotDefaultsRow[]>([]);
   const [cliState, setCliState] = useState<CliOptionsState>(fallbackCliOptionsState);
@@ -270,7 +271,11 @@ export function AgentsPage() {
     mountedRef.current = true;
     void refresh();
     const off = store.onBotsChanged(() => { if (mountedRef.current) void refresh(); });
-    return () => { mountedRef.current = false; off(); };
+    return () => {
+      mountedRef.current = false;
+      refreshConfirmationRef.current?.abort();
+      off();
+    };
   }, [refresh]);
 
   const statuses = useMemo(() => computeStatuses(snapshot, bots), [snapshot, bots]);
@@ -283,12 +288,24 @@ export function AgentsPage() {
   }, [loading, snapshot.agents, selectedId]);
 
   async function refreshManually() {
-    if (editorDirtyRef.current && !await confirm({
-      title: tr('agents.confirmRefreshTitle'),
-      message: tr('agents.confirmRefreshBody'),
-      confirmLabel: tr('agents.refresh'),
-      cancelLabel: tr('agents.cancel'),
-    })) return;
+    if (refreshConfirmationRef.current) return;
+    if (editorDirtyRef.current) {
+      const controller = new AbortController();
+      refreshConfirmationRef.current = controller;
+      try {
+        const ok = await confirm({
+          title: tr('agents.confirmRefreshTitle'),
+          message: tr('agents.confirmRefreshBody'),
+          confirmLabel: tr('agents.refresh'),
+          cancelLabel: tr('agents.cancel'),
+          danger: true,
+          signal: controller.signal,
+        });
+        if (!ok || !mountedRef.current) return;
+      } finally {
+        refreshConfirmationRef.current = null;
+      }
+    }
     setRefreshing(true);
     await refresh().finally(() => setRefreshing(false));
   }
