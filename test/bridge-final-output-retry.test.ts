@@ -485,13 +485,14 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     const msg = { ...finalOutputMsg(), content: unresolved, linkRefMode: 'enabled' as const };
     const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
 
-    deliver(ds, msg, 'tag', 0);
-    await vi.advanceTimersByTimeAsync(30_000);
+    const delivered = new Promise<boolean>(resolve => deliver(ds, msg, 'tag', 0, resolve));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await delivered).toBe(true);
 
     expect(sessionReply).toHaveBeenCalledOnce();
     expect(sessionReply.mock.calls[0][1]).toContain(fullUrl);
     expect(sessionReply.mock.calls[0][1]).not.toContain('{{botmux_link:');
-    await vi.waitFor(() => expect(clearPendingDraft).toHaveBeenCalledOnce());
+    expect(clearPendingDraft).toHaveBeenCalledOnce();
     expect(msg.content).toBe(unresolved);
   });
 
