@@ -1,7 +1,7 @@
 import { isAbsolute, normalize } from 'node:path';
 import { isValidTimeZone, zonedDateParts } from '../../utils/timezone.js';
 import { DEFAULT_ONCALL_REVIEW_PROMPT, MAX_ONCALL_REVIEW_PROMPT_CHARS } from './review-prompt.js';
-import { normalizeOwnerGroupFollowConfig, type OwnerGroupFollowConfig } from '../owner-group-follow-policy.js';
+import { FOLLOW_SCOPES, normalizeOwnerGroupFollowConfig, type OwnerGroupFollowConfig } from '../owner-group-follow-policy.js';
 
 import { normalizeSkillRegistries, type SkillRegistry } from './skill-source.js';
 
@@ -39,6 +39,11 @@ export interface OncallSelfImprovementConfig {
 export const ONCALL_BASE_SCOPES = ['im:message:readonly', 'im:message.group_msg:get_as_user', 'offline_access'] as const;
 export function requiredScopes(config: OncallSelfImprovementConfig): string[] {
   return [...ONCALL_BASE_SCOPES, ...(config.expansion ? ['im:chat:read'] : [])];
+}
+
+/** Consent can cover both enabled features. Running a review never requires invitation rights. */
+export function authorizationScopes(config: OncallSelfImprovementConfig, follow?: OwnerGroupFollowConfig): string[] {
+  return [...new Set([...requiredScopes(config), ...(follow?.enabled ? FOLLOW_SCOPES : [])])];
 }
 
 function record(raw: unknown, keys: readonly string[]): Record<string, unknown> {

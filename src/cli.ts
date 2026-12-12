@@ -7699,7 +7699,7 @@ async function noteTurnFinalOutsideReplyCard(
 async function postSessionCliIpc(
   ipcPort: number,
   sessionId: string,
-  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
+  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'oncall-trace' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
   payload: Record<string, unknown>,
   signal?: AbortSignal,
   opts?: { originClaim?: RelayedTurnReplyClientClaim | null; relayHeaders?: Record<string, string> },
@@ -26038,7 +26038,7 @@ async function runPluginCommandByName(rawCommand: string, commandArgs: string[])
 const LARK_FACING_COMMANDS = new Set([
   'input-capture', 'send', 'post', 'dispatch', 'card', 'create-group', 'history', 'quoted', 'bots', 'grant', 'react', 'thread', 'interaction-context',
   'tabs', 'top-notice',
-  'vc-agent', 'report', 'actor', 'auth',
+  'vc-agent', 'report', 'actor', 'auth', 'oncall',
 ]);
 // `botmux send` in a native gateway (WeCom) session: that session has no Lark
 // transport, so the gate below would refuse it — but its gateway delivers what
@@ -26895,6 +26895,18 @@ switch (command) {
   }
   case 'dispatch': await cmdDispatch(process.argv.slice(3)); break;
   case 'assign':   await cmdAssign(process.argv.slice(3)); break;
+  case 'oncall': {
+    const { oncallReportCommand } = await import('./cli/oncall-report.js');
+    process.exitCode = await oncallReportCommand(process.argv.slice(3), payload => {
+      const sid = process.env.BOTMUX_SESSION_ID;
+      const appId = process.env.BOTMUX_LARK_APP_ID;
+      const discovered = (() => { try { return appId ? findDaemon(appId)?.ipcPort : undefined; } catch { return undefined; } })();
+      const port = resolveDaemonIpcPort(discovered, process.env.BOTMUX_DAEMON_IPC_PORT);
+      if (!sid || !port) throw new Error('no_session');
+      return postSessionCliIpc(port, sid, 'oncall-trace', payload, AbortSignal.timeout(10000));
+    });
+    break;
+  }
   case 'report': await cmdReport(process.argv.slice(3)); break;
   case 'grant': await cmdExactChatGrant(process.argv.slice(3)); break;
   case 'create-group': await cmdCreateGroup(process.argv.slice(3)); break;

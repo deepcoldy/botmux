@@ -1,3 +1,4 @@
+import { tracePromptOverrides, type TracePrompts } from './utils/oncall-trace-prompts.js';
 import { validInternalTaskHostConfig } from './services/internal-agent-registry.js';
 import { parseAgentAliases, type AgentAlias } from './core/agent-template-selector.js';
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
@@ -1389,6 +1390,7 @@ export interface BotDefaultOncall {
   workingDir: string;
   since: number;
   traceDir?: string;
+  traceRetentionDays?: number;
   traceBytedcli?: true;
 }
 
@@ -2258,6 +2260,7 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   defaultWorkingDirAutoWorktreeNotify?: boolean;
   /** Per-bot default: auto-bind every new group chat to oncall on first new-topic. */
   defaultOncall?: BotDefaultOncall;
+  oncallTracePrompts?: Partial<TracePrompts>;
   /** Opt-in: accept app/chat-bound signed ambient defaults from a trusted creator. No grants. */
   signedChatDefaults?: boolean;
   /** Optional trusted HTTPS registry for private self-service room metadata. */
@@ -4932,8 +4935,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         ? rawDefault.since
         : 0;
       const traceDir = typeof rawDefault.traceDir === 'string' ? rawDefault.traceDir.trim() : '';
+      const days = rawDefault.traceRetentionDays;
       defaultOncall = {
         enabled: enabled && !!workingDir, workingDir, since, ...(traceDir ? { traceDir } : {}),
+        ...(traceDir && [7, 30, 90].includes(days) ? { traceRetentionDays: days } : {}),
         ...(rawDefault.traceBytedcli === true ? { traceBytedcli: true } : {}),
       };
     }
@@ -5558,6 +5563,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       allowedChatGroups,
       oncallChats,
       defaultOncall,
+      oncallTracePrompts: tracePromptOverrides(entry.oncallTracePrompts),
       signedChatDefaults: entry.signedChatDefaults === true || undefined,
       signedChatDefaultsRegistryUrl: typeof entry.signedChatDefaultsRegistryUrl === 'string' && entry.signedChatDefaultsRegistryUrl.startsWith('https://') ? entry.signedChatDefaultsRegistryUrl : undefined,
       defaultOncallAutoboundChats,

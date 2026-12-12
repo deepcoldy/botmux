@@ -1553,6 +1553,7 @@ import { handleProtectedToolObjects, hasExplicitOwnerTransferRequest, type Prote
 import { ensureProtectedObjectReader } from './services/protected-object-reader.js';
 import { deliverProtectedObjectLink } from './services/protected-object-link.js';
 import { ProtectedResultStore } from './services/protected-result-store.js';
+import { oncallReportHint, stageOncallOrigin } from './im/lark/oncall-trace-origin.js';
 import { PROTECTED_TOOL_CHALLENGE_HEADER, PROTECTED_TOOL_RESPONSE_HEADER, validProtectedToolChallenge, signProtectedToolResponse } from './services/protected-tool-confirmation-auth.js';
 import { CODEX_ASYNC_RESTORE_ASK_ORIGIN, deliverCodexAsyncAnswer, codexAsyncAnswerNeedsRawInput, codexAsyncAskOriginEligible, codexAsyncAnswerSteerTarget, codexAsyncAnswerSteerable } from './services/codex-async-user-input.js';
 import { resolveDocumentAskDelivery } from './core/doc-comment-ask.js';
@@ -5186,6 +5187,14 @@ function receivedReactionEmojiFor(ds: DaemonSession, fallbackEmoji?: string): st
     // caller-provided substitute marker is only the fallback when unconfigured.
     return getBot(ds.larkAppId).config.receivedReactionEmoji || fallbackEmoji || RECEIVED_REACTION_EMOJI_TYPE;
   } catch { return fallbackEmoji || RECEIVED_REACTION_EMOJI_TYPE; }
+}
+
+function rememberOncallOrigin(ds: DaemonSession, data: Parameters<typeof parseEventMessage>[0], ctx: RoutingContext) {
+  if (ds.chatType !== 'group' || ctx.crossChatThreadFollowUp || ctx.completionProposalContinuation || ctx.oncallPrivateIntake) return;
+  const bot = getBot(ds.larkAppId).config;
+  if (!bot.defaultOncall?.traceDir) return;
+  stageOncallOrigin(ds, { bot, session: ds.session, protection: new ProtectedResultStore(config.session.dataDir) },
+    data, ctx.forwardSeedData, ctx.recoveredThreadRootId);
 }
 
 function registerOncallTurn(ds: DaemonSession, turnId: string): void {
@@ -31963,6 +31972,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     ? ''
     : buildQuoteHint(parsed, scope, anchor, localeForBot(larkAppId));
   const codexAppApplicationContext = vcMeetingApplicationContext(ctx)
+    + (zeroPromptInjectionForBot(larkAppId) || ctx.oncallPrivateIntake ? '' : oncallReportHint(botCfg, chatId, chatType))
     + ingressGapApplicationContext(ctx.ingressGapDelivery)
     + await dispatchProtocolApplicationContext(larkAppId, chatId, parsed, zeroPromptInjectionForBot(larkAppId))
     + await secretaryV2ApplicationContext(larkAppId, chatId, scope, anchor, data, zeroPromptInjectionForBot(larkAppId));
@@ -32325,6 +32335,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     }
     return;
   }
+  rememberOncallOrigin(ds, data, ctx);
   mirrorDurableSessionShadow(ds.session);
   // transcript 模式的 solo 判定：在 fork 之前算好，让下面所有开场分支（立即 fork /
   // repo 卡片 / auto-worktree 之后的 commit）经 buildReservedInitialInput 与
@@ -34520,6 +34531,8 @@ async function handleThreadReplyAdmittedInner(
     : (crossChatOrigin ? `${renderCrossChatReplyHint(crossChatOrigin)}\n` : '')
       + baseQuoteAndBotContext;
   const initialCodexAppApplicationContext = vcMeetingApplicationContext(ctx)
+    + (zeroInjection || !ctxChatId || ctx.crossChatThreadFollowUp || ctx.oncallPrivateIntake || inputSession?.session.protectedResults
+      ? '' : oncallReportHint(getBot(larkAppId).config, ctxChatId, ctxChatType, !!inputSession))
     + ingressGapApplicationContext(ctx.ingressGapDelivery)
     + await dispatchProtocolApplicationContext(larkAppId, ctxChatId, parsed, zeroInjection)
     + await secretaryV2ApplicationContext(larkAppId, ctxChatId, scope, anchor, data, zeroInjection);
@@ -36095,6 +36108,7 @@ async function handleThreadReplyAdmittedInner(
       }
       return;
     }
+    rememberOncallOrigin(newDs, data, ctx);
     mirrorDurableSessionShadow(newDs.session);
     // transcript 模式的 solo 判定（同 handleNewTopicAdmitted）：fork 前算好。
     await resolveSoloSessionForTurn(newDs, autoCreateChatType, autoCreateSender);

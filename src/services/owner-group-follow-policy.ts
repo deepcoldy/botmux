@@ -1,3 +1,5 @@
+export const FOLLOW_SCOPES = ['im:chat:read', 'im:chat.members:write_only', 'offline_access'] as const;
+
 export type OwnerGroupFollowMatchField = 'name' | 'description' | 'any';
 export type OwnerGroupFollowMatchOp = 'contains' | 'startsWith' | 'endsWith' | 'regex';
 

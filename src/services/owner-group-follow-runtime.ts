@@ -8,10 +8,10 @@ import { chatAppLink, larkHosts, normalizeBrand } from '../im/lark/lark-runtime-
 import { sendUserMessage } from '../im/lark/client.js';
 import { resolveUserToken } from '../utils/user-token.js';
 import { logger } from '../utils/logger.js';
+import { FOLLOW_SCOPES } from './owner-group-follow-policy.js';
 import { createOwnerGroupFollower, OwnerGroupFollowError } from './owner-group-follow.js';
 
 const AUTH_CODES = new Set([99991661, 99991663, 99991664, 99991668, 99991672, 99991677, 99991679]);
-const FOLLOW_SCOPES = ['im:chat:read', 'im:chat.members:write_only', 'offline_access'] as const;
 
 /**
  * Safety ceiling for one complete chat-list traversal. The OpenAPI caps

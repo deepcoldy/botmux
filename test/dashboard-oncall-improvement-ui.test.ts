@@ -1,9 +1,14 @@
 import { createElement } from 'react';
 import TestRenderer, { act, type ReactTestInstance } from 'react-test-renderer';
 import { afterEach, expect, it, vi } from 'vitest';
-import { OncallImprovementSection, OncallWorkspaceOverview, WorkingDirSection } from '../src/dashboard/web/bot-defaults-page.js';
+import { OncallImprovementSection, WorkingDirSection } from '../src/dashboard/web/bot-defaults-page.js';
 import { t } from '../src/dashboard/web/ui.js';
 import { BotProfileRequestContext } from '../src/dashboard/web/wecom-bot-config.js';
+import { TraceViewer, TraceSettings } from '../src/dashboard/web/oncall-traces.js';
+import { OncallWorkbench, type OncallReviewPanel } from '../src/dashboard/web/oncall-workbench.js';
+import { __testOnly_resetGroupsSnapshotCache } from '../src/dashboard/web/groups-api.js';
+import type { AuthorizationDiagnostics } from '../src/services/oncall-improvement/authorization-diagnostics.js';
+import type { OncallSelfImprovementConfig } from '../src/services/oncall-improvement/policy.js';
 
 const bot = { larkAppId: 'cli_fixture', cliId: 'codex', botName: 'Fixture', defaultOncall: { enabled: true, workingDir: '/tmp' } } as Parameters<typeof OncallImprovementSection>[0]['bot'];
 
@@ -11,7 +16,78 @@ let mounted: TestRenderer.ReactTestRenderer | undefined;
 afterEach(async () => {
   if (mounted) await act(async () => mounted?.unmount());
   mounted = undefined;
+  __testOnly_resetGroupsSnapshotCache();
   vi.unstubAllGlobals();
+});
+
+it('loads groups on demand and binds only the chosen bot and chat after confirmation', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const refreshBot = vi.fn();
+  const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method === 'PUT') return Response.json({ ok: true });
+    const member = { larkAppId: bot.larkAppId, inChat: true };
+    return Response.json({ chats: [
+      { chatId: 'oc_other', memberBots: [{ ...member, larkAppId: 'cli_other' }] },
+      { chatId: 'oc_left', memberBots: [{ ...member, inChat: false }] },
+      { chatId: 'oc_session', sessionGroup: true, memberBots: [member] },
+      { chatId: 'oc_selected', memberBots: [{ ...member, oncallChat: url.includes('refresh') ? { workingDir: '/tmp' } : null }] },
+    ] });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  const review: OncallReviewPanel = {
+    browser: '1'.repeat(32),
+    view: null, editor: null, history: null, run: vi.fn(), pendingCount: 0, notice: '', busy: false, running: false, runNotice: '', accessNeeded: false, accessReason: '',
+    loading: false, runReason: 'disabled', saved: null, schedule: '', preview: vi.fn(), firstPage: vi.fn(), proposalLabel: vi.fn(),
+  };
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallWorkbench, {
+    bot, review, active: true, refreshBot, filtering: false, onClear: vi.fn(), onAdjustDirectory: vi.fn(), children: () => null,
+  })); });
+  const root = mounted!.root;
+  expect(fetcher).not.toHaveBeenCalled();
+  await act(async () => root.findByProps({ 'data-oncall-page': 'groups' }).props.onClick());
+  const choices = root.findAllByProps({ className: 'oc-row' });
+  expect(choices).toHaveLength(1);
+  await act(async () => choices[0].props.onClick());
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  const dialog = root.findByType('dialog');
+  expect(dialog.findByType('input').props.value).toBe('/tmp');
+  await act(async () => dialog.findByProps({ className: 'btn-sm btn-primary' }).props.onClick());
+  expect(fetcher).toHaveBeenCalledWith('/api/groups/oc_selected/oncall/cli_fixture',
+    expect.objectContaining({ method: 'PUT', body: JSON.stringify({ workingDir: '/tmp' }) }));
+  expect(refreshBot).toHaveBeenCalledTimes(1);
+  expect(root.findAllByType('dialog')).toHaveLength(0);
+  expect(fetcher).toHaveBeenCalledWith('/api/groups?refresh=1');
+});
+
+it('falls back for prototype-key run states instead of indexing Object.prototype', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const collectText = (node: unknown, out: string[] = []): string[] => {
+    if (typeof node === 'string' || typeof node === 'number') out.push(String(node));
+    if (Array.isArray(node)) node.forEach(child => collectText(child, out));
+    else if (node && typeof node === 'object' && 'children' in (node as Record<string, unknown>)) {
+      collectText((node as { children: unknown }).children, out);
+    }
+    return out;
+  };
+  for (const state of ['constructor', '__proto__', 'future_state']) {
+    const review: OncallReviewPanel = {
+      browser: '1'.repeat(32),
+      view: { proposals: [], run: { id: 'run-1', state, startedAt: 1796731900000 } } as OncallReviewPanel['view'],
+      editor: null, history: null, run: vi.fn(), pendingCount: 0, notice: '', busy: false, running: false, runNotice: '',
+      accessNeeded: false, accessReason: '', loading: false, runReason: 'disabled', saved: null, schedule: '',
+      preview: vi.fn(), firstPage: vi.fn(), proposalLabel: vi.fn(),
+    };
+    let renderer: TestRenderer.ReactTestRenderer | undefined;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(OncallWorkbench, {
+        bot, review, active: true, refreshBot: vi.fn(), filtering: false, onClear: vi.fn(), onAdjustDirectory: vi.fn(), children: () => null,
+      }));
+    });
+    expect(() => collectText(renderer!.toJSON())).not.toThrow();
+    const text = collectText(renderer!.toJSON()).join('');
+    expect(text).toContain(t('botDefaults.oncallImproveRunResult', { state }));
+    await act(async () => renderer?.unmount());
+  }
 });
 
 it('shows the trace field only in Oncall mode and saves the generated sibling directory', async () => {
@@ -53,17 +129,32 @@ it('shows the trace field only in Oncall mode and saves the generated sibling di
   expect(trace().props.value).toBe('~/updated');
 });
 
-it('shows the full trace path in the Oncall overview when enabled', async () => {
+it('edits recording in the trace list without resubmitting the bot working directory', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-  const traceDir = '/very/long/path/project-oncall-trace';
-  const overview = (enabled: boolean) => createElement(OncallWorkspaceOverview, {
-    bot: { ...bot, defaultOncall: { enabled, workingDir: '/repos/project', traceDir } },
-    onAdjustDirectory: vi.fn(), onOpenImprovement: vi.fn(),
-  });
-  await act(async () => { mounted = TestRenderer.create(overview(true)); });
-  expect(mounted!.root.findByProps({ title: traceDir }).children).toEqual([traceDir]);
-  await act(async () => mounted!.update(overview(false)));
-  expect(mounted!.root.findAllByProps({ title: traceDir })).toHaveLength(0);
+  const browser = '1'.repeat(32);
+  const settings = { enabled: true, workingDir: '/repo', traceDir: '/custom' };
+  const value = { ...bot, defaultOncall: settings };
+  const saved = vi.fn();
+  const fetcher = vi.fn(async (_url: string, init: RequestInit) => Response.json(init.method === 'PUT'
+    ? { ok: true, traceBytedcli: true, defaultOncall: { ...settings, traceBytedcli: true, traceDir: '/repo-oncall-trace' } }
+    : { ok: true, rows: [], bytes: 0 }));
+  vi.stubGlobal('fetch', fetcher);
+  await act(async () => { mounted = TestRenderer.create(createElement(TraceViewer, {
+    bot: value, browser, active: true, expand: false, setup: vi.fn(),
+    children: () => createElement(TraceSettings, { bot: value, browser, saved }),
+  })); });
+  const root = mounted!.root;
+  expect(root.findByProps({ id: 'oc-record-settings' }).props.hidden).toBe(true);
+  await act(async () => root.findByProps({ 'aria-controls': 'oc-record-settings' }).props.onClick());
+  expect(root.findByProps({ id: 'oc-record-settings' }).props.hidden).toBe(false);
+  expect(root.findByProps({ 'data-input': 'oncallTraceDir' }).props.value).toBe('/custom');
+  await act(async () => root.findByProps({ 'data-action': 'suggest-oncall-trace-dir' }).props.onClick());
+  await act(async () => root.findByProps({ 'data-input': 'oncallTraceBytedcli' }).props.onChange({ currentTarget: { checked: true } }));
+  await act(async () => root.findByProps({ 'data-action': 'save-traces' }).props.onClick());
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(fetcher.mock.calls[1][0]).toBe('/api/bots/cli_fixture/oncall-self-improvement/traces');
+  expect(JSON.parse(String(fetcher.mock.calls[1][1].body))).toEqual({ traceDir: '/repo-oncall-trace', days: 0, confirmExpiry: false, traceBytedcli: true });
+  expect(saved).toHaveBeenCalledWith(expect.objectContaining({ traceDir: '/repo-oncall-trace' }));
 });
 
 it.each([true, false])('requires explicit confirmation when changing bytedcli capture to %s', async enabled => {
@@ -113,7 +204,7 @@ it('checks and authorizes the unsaved draft, then rechecks once on focus', async
     const path = String(input);
     if (path.endsWith('/repair-permissions')) {
       missingAppScope = false;
-      return Response.json({ ok: true, state: 'published', readiness: { state: 'user_authorization_required', source: 'local' } });
+      return Response.json({ ok: true, state: 'published', canAuthorize: true, readiness: { state: 'user_authorization_required', source: 'local' } });
     }
     if (path.endsWith('/authorize')) return Response.json({
       readiness: { state: 'user_authorization_required', source: 'local' }, authUrl,
@@ -136,9 +227,6 @@ it('checks and authorizes the unsaved draft, then rechecks once on focus', async
     expect(renderer!.root.findAllByType('code').some(node => node.children.includes(redirectUrl))).toBe(true);
     expect(renderer!.root.findAllByType('button').some(node => node.children.includes(t('botDefaults.oncallV2Consent')))).toBe(false);
     await act(async () => { button('oncallV2Repair').props.onClick(); });
-    expect(button('oncallV2Consent').props.disabled).toBe(false);
-    expect(renderer!.root.findAllByProps({ role: 'status' }).filter(node => node.children.includes(t('botDefaults.oncallV2RepairSuccess.published')))).toHaveLength(1);
-    await act(async () => { button('oncallV2Consent').props.onClick(); });
     expect(open).toHaveBeenCalledWith(authUrl, '_blank', 'noopener,noreferrer');
     expect(renderer!.root.findByProps({ href: authUrl })).toBeDefined();
     await act(async () => { browser.dispatchEvent(new Event('focus')); });
@@ -205,6 +293,177 @@ it('does not check authorization in the background until Oncall is open or the s
   expect(fetcher.mock.calls.some(([url]) => url.endsWith('/check'))).toBe(false);
   await act(async () => { mounted!.update(createElement(OncallImprovementSection, { ...props, active: true })); });
   expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/check'))).toHaveLength(1);
+});
+
+function renderedText(node: ReactTestInstance): string {
+  return node.children.map(child => typeof child === 'string' ? child : renderedText(child)).join('');
+}
+
+function improvementButton(root: ReactTestInstance, key: string): ReactTestInstance {
+  const button = root.findAllByType('button').find(node => renderedText(node) === t(`botDefaults.${key}`));
+  if (!button) throw new Error(`Missing Oncall button: ${key}`);
+  return button;
+}
+
+function collectionSection(root: ReactTestInstance) {
+  return root.findByProps({ 'aria-label': t('botDefaults.oncallImproveCollection') });
+}
+
+function accessSection(root: ReactTestInstance) {
+  return root.findByProps({ 'aria-label': t('botDefaults.oncallImproveAccessTitle') });
+}
+
+function permissionItems(root: ReactTestInstance) {
+  const list = accessSection(root).findByProps({ role: 'list', 'aria-label': t('botDefaults.oncallImproveChecklist') });
+  return list.findAllByType('li').map(renderedText);
+}
+
+function permissionItem(step: string, value = 'Granted') {
+  return t(`botDefaults.oncallImproveChecklist${step}`) + t(`botDefaults.oncallImproveChecklist${value}`);
+}
+
+const healthyDiagnostics = {
+  appPermissions: { status: 'granted', scopes: [] },
+  redirect: { status: 'configured', url: 'http://127.0.0.1:9768/callback', settingsUrl: null },
+  publication: { status: 'published' },
+} satisfies AuthorizationDiagnostics;
+
+it.each([true, false])('separates an empty collection from follow consent (missing invitation grant: %s)', async missing => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const readiness = { state: 'no_oncall_groups', source: 'local', missingFollowScopes: missing ? ['im:chat.members:write_only'] : [] };
+  const fetcher = vi.fn(async (url: string) => Response.json(url.endsWith('/check')
+    ? { readiness, diagnostics: healthyDiagnostics } : { config: null, candidates: [], proposals: [] }));
+  vi.stubGlobal('fetch', fetcher);
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+    bot: { ...bot, ownerGroupFollow: { enabled: true } }, active: true, patchBot: vi.fn(), onSummary: vi.fn(),
+  })); });
+  const root = mounted!.root;
+  expect(permissionItems(root)).toEqual([
+    permissionItem('Messages'), permissionItem('Groups'), permissionItem('Invite', missing ? 'Pending' : 'Granted'),
+  ]);
+  expect(renderedText(accessSection(root)).includes(t('botDefaults.oncallImproveAllGranted'))).toBe(!missing);
+  expect(renderedText(collectionSection(root))).toContain(t('botDefaults.oncallImproveNoOncallGroups'));
+  expect(improvementButton(root, 'oncallV2RunOnce').props.disabled).toBe(true);
+  if (missing) {
+    await act(async () => { improvementButton(accessSection(root), 'oncallImproveCompleteAccess').props.onClick(); });
+    expect(fetcher.mock.calls.some(([url]) => url.endsWith('/authorize'))).toBe(true);
+  } else {
+    expect(fetcher.mock.calls.some(([url]) => url.endsWith('/authorize'))).toBe(false);
+  }
+});
+
+it('guides a bot with no Oncall groups to check an unsaved all-groups draft', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/check')) {
+      const { config } = JSON.parse(String(init?.body));
+      return Response.json({
+        readiness: { state: config.expansion?.kind === 'all' ? 'no_expansion_groups' : 'no_oncall_groups', source: 'local' },
+        diagnostics: healthyDiagnostics,
+      });
+    }
+    return Response.json({ config: null, candidates: [], proposals: [] });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  const patchBot = vi.fn();
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+    bot, active: true, patchBot, onSummary: vi.fn(),
+  })); });
+  const root = mounted!.root;
+  const check = () => improvementButton(root, 'oncallImproveCheck');
+
+  expect(renderedText(collectionSection(root))).toContain(t('botDefaults.oncallImproveNoOncallGroups'));
+  expect(renderedText(accessSection(root))).toContain(t('botDefaults.oncallImproveAllGranted'));
+  expect(permissionItems(root)).toEqual([permissionItem('Messages')]);
+  expect(collectionSection(root).findAllByType('button')).toEqual([improvementButton(root, 'oncallImproveUseAllGroups')]);
+  expect(check().props.disabled).toBe(false);
+  expect(improvementButton(root, 'oncallImproveReauthorize').props.disabled).toBe(false);
+
+  const submittedRequests = () => fetcher.mock.calls.filter(([, init]) => init?.method === 'POST' || init?.method === 'PUT');
+  expect(submittedRequests()).toHaveLength(1);
+  expect(JSON.parse(String(submittedRequests()[0]?.[1]?.body)).config).not.toHaveProperty('expansion');
+  await act(async () => { improvementButton(root, 'oncallImproveUseAllGroups').props.onClick(); });
+  expect(patchBot).not.toHaveBeenCalled();
+  expect(submittedRequests()).toHaveLength(2);
+  const [url, init] = submittedRequests()[1]!;
+  expect(url).toMatch(/\/check$/);
+  expect(init?.method).toBe('POST');
+  expect(JSON.parse(String(init?.body))).toMatchObject({ config: { expansion: { kind: 'all' } } });
+  expect(renderedText(collectionSection(root))).toContain(t('botDefaults.oncallImproveNoExpansionGroups'));
+  expect(permissionItems(root)).toEqual([permissionItem('Messages'), permissionItem('Groups')]);
+  expect(patchBot).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['no_oncall_groups', 'oncallImproveNoOncallGroups'],
+  ['no_expansion_groups', 'oncallImproveNoExpansionGroups'],
+  ['group_history_unavailable', 'oncallImproveNoHistory'],
+  ['temporarily_unavailable', 'oncallImproveUnavailable'],
+])('shows %s and withholds the saved schedule from the summary until ready', async (state, headingKey) => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const config: OncallSelfImprovementConfig = {
+    enabled: true, time: '22:00', timezone: 'UTC', teamRole: true, analyzer: { kind: 'isolated-cli' }, skillPaths: [],
+    expansion: state === 'no_expansion_groups' ? { kind: 'all' } : undefined,
+  };
+  let currentState = state;
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    const readiness = { state: currentState, source: 'local' };
+    if (url.endsWith('/check')) return Response.json({ readiness });
+    return Response.json({ config, available: true, readiness, candidates: [], proposals: [] });
+  }));
+  type OnSummary = NonNullable<Parameters<typeof OncallImprovementSection>[0]['onSummary']>;
+  const onSummary = vi.fn<OnSummary>();
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+    bot: { ...bot, oncallSelfImprovement: config }, active: true, patchBot: vi.fn(), onSummary,
+  })); });
+  const root = mounted!.root;
+  const section = state === 'temporarily_unavailable' ? accessSection(root) : collectionSection(root);
+  expect(renderedText(section)).toContain(t(`botDefaults.${headingKey}`));
+  expect(renderedText(accessSection(root))).not.toContain(t('botDefaults.oncallImproveAllGranted'));
+  const summaryKey = state.startsWith('no_') ? 'oncallImproveSummaryWaiting'
+    : state === 'group_history_unavailable' ? 'oncallImproveNoHistory' : 'oncallImproveSummaryPending';
+  expect(onSummary).toHaveBeenLastCalledWith({ tone: 'warn', value: t(`botDefaults.${summaryKey}`) });
+  expect(onSummary.mock.calls.map(([summary]) => summary?.value).join(' ')).not.toContain(config.time);
+
+  currentState = 'ready';
+  const retry = state === 'group_history_unavailable' ? improvementButton(section, 'oncallImproveRetryHistory')
+    : improvementButton(root, 'oncallImproveCheck');
+  await act(async () => { retry.props.onClick(); });
+  expect(root.findAllByProps({ 'aria-label': t('botDefaults.oncallImproveCollection') })).toHaveLength(0);
+  expect(onSummary).toHaveBeenLastCalledWith({ tone: 'ready', value: t('botDefaults.oncallV2SummaryTime', { time: config.time }) });
+});
+
+it.each([
+  ['app permissions', { ...healthyDiagnostics, appPermissions: { status: 'missing', scopes: [{
+    scope: 'im:message.group_msg:get_as_user', status: 'missing', name: { zh: '群消息', en: 'Group messages' }, url: null,
+  }] } }],
+  ['callback', { ...healthyDiagnostics, redirect: { ...healthyDiagnostics.redirect, status: 'missing' } }],
+  ['publication', { ...healthyDiagnostics, publication: { status: 'unpublished' } }],
+] satisfies Array<[string, AuthorizationDiagnostics]>)('can recheck %s while the diagnostics stay collapsed', async (_blocker, diagnostics) => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  let repaired = false;
+  const fetcher = vi.fn(async (url: string, _init?: RequestInit) => {
+    if (url.endsWith('/check')) return Response.json(repaired
+      ? { readiness: { state: 'ready', source: 'local' }, diagnostics: healthyDiagnostics }
+      : { readiness: { state: 'user_authorization_required', source: 'local' }, diagnostics });
+    return Response.json({ config: null, candidates: [], proposals: [] });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot, active: true, patchBot: vi.fn() })); });
+  const root = mounted!.root;
+  await act(async () => { improvementButton(root, 'oncallImproveCheck').props.onClick(); });
+  const details = root.findAllByType('details').find(node => node.findAllByType('summary')
+    .some(summary => renderedText(summary) === t('botDefaults.oncallV2Diagnostics')));
+  expect(details).toBeDefined();
+  expect(details?.props.open).toBeFalsy();
+  const recheck = improvementButton(root, 'oncallImproveRecheck');
+  expect(recheck.props.disabled).toBe(false);
+  expect(details?.findAllByType('button').includes(recheck)).toBe(false);
+
+  repaired = true;
+  await act(async () => { recheck.props.onClick(); });
+  expect(fetcher.mock.calls.filter(([url, init]) => url.endsWith('/check') && init?.method === 'POST')).toHaveLength(2);
+  expect(root.findAllByType('span').some(node => node.children.includes(t('botDefaults.oncallV2Authorized')))).toBe(true);
 });
 
 it('supports pasting a remote 127.0.0.1 callback URL to complete authorization and shows exchange errors', async () => {
@@ -779,6 +1038,132 @@ it.each([true, false, undefined])('keeps the latest run result accurate on older
   await act(async () => { older.props.onClick(); });
   expect(request).toHaveBeenCalledWith('GET', expect.stringContaining('?before=page-2'), undefined, expect.anything());
   expect(doneCards()).toHaveLength(runHasProposal === false ? 1 : 0);
+});
+
+it('offers follow consent without blocking an authorized review or expanding its scope', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const config: OncallSelfImprovementConfig = {
+    enabled: true, time: '18:00', timezone: 'UTC', analyzer: { kind: 'isolated-cli' }, teamRole: true, skillPaths: [],
+  };
+  const readiness = { state: 'ready', source: 'local', missingFollowScopes: ['im:chat.members:write_only'] };
+  const fetcher = vi.fn(async (_url: string, _init?: RequestInit) => Response.json({
+    config, readiness, diagnostics: healthyDiagnostics, candidates: [], proposals: [],
+  }));
+  vi.stubGlobal('fetch', fetcher);
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+    bot: { ...bot, oncallSelfImprovement: config, ownerGroupFollow: { enabled: true } }, active: true, patchBot: vi.fn(),
+  })); });
+  const root = mounted!.root;
+  expect(improvementButton(root, 'oncallV2RunOnce').props.disabled).toBe(false);
+  expect(permissionItems(root)).toEqual([
+    permissionItem('Messages'), permissionItem('Groups'), permissionItem('Invite', 'Pending'),
+  ]);
+  await act(async () => { improvementButton(root, 'oncallImproveCompleteAccess').props.onClick(); });
+  const posts = fetcher.mock.calls.filter(([, init]) => init?.method === 'POST');
+  expect(posts.map(([url]) => url.split('/').at(-1))).toEqual(['authorize']);
+  expect(JSON.parse(String(posts[0]![1]!.body)).config).not.toHaveProperty('expansion');
+});
+
+it('can start consent during a slow background check and ignores its stale result', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  let release!: (response: Response) => void;
+  const slow = new Promise<Response>(resolve => { release = resolve; });
+  const authUrl = 'https://accounts.example.test/authorize';
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url.endsWith('/check')) return slow;
+    if (url.endsWith('/authorize')) return Response.json({ readiness: { state: 'user_authorization_required' }, authUrl });
+    return Response.json({ config: null, candidates: [], proposals: [] });
+  }));
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+    bot, active: true, patchBot: vi.fn(), onSummary: vi.fn(),
+  })); });
+  const root = mounted!.root;
+  const consent = improvementButton(root, 'oncallV2Consent');
+  expect(consent.props.disabled).toBe(false);
+  await act(async () => { consent.props.onClick(); });
+  await act(async () => { release(Response.json({ readiness: { state: 'ready' } })); });
+  expect(root.findByProps({ href: authUrl })).toBeDefined();
+});
+
+it('keeps the tab and manual run key when renewing a stale ticket, then reuses the new ticket', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const config: OncallSelfImprovementConfig = {
+    enabled: true, time: '18:00', timezone: 'UTC', teamRole: true, analyzer: { kind: 'isolated-cli' }, skillPaths: [],
+  };
+  const enabled = { ...bot, oncallSelfImprovement: config, oncallChatCount: 1 };
+  const writes: RequestInit[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/run')) {
+      writes.push(init!);
+      return writes.length === 2 ? Response.json({ status: 'duplicate' })
+        : Response.json({ error: 'control_csrf_invalid', renewedCsrf: 'fresh-ticket' }, { status: 403 });
+    }
+    return Response.json({ config, candidates: [], proposals: [], readiness: { state: 'ready', checkedAt: 1 } });
+  }));
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+    bot: enabled, active: true, patchBot: vi.fn(),
+    renderWorkspace: review => createElement(OncallWorkbench, {
+      bot: enabled, review, active: true, filtering: false, onClear: vi.fn(), onAdjustDirectory: vi.fn(),
+      children: page => page === 'review' ? review.editor : null,
+    }),
+  })); });
+  const root = mounted!.root;
+  const run = () => act(async () => root.findByProps({ 'data-action': 'oncall-run' }).props.onClick());
+  await run();
+  expect(writes).toHaveLength(2);
+  expect(JSON.parse(String(writes[0].body)).key).toBeTruthy();
+  expect(writes[1].body).toEqual(writes[0].body);
+  expect(new Headers(writes[1].headers).get('x-botmux-csrf')).toBe('fresh-ticket');
+  expect(root.findByProps({ 'data-oncall-page': 'home' }).props['aria-current']).toBe('page');
+  await run();
+  expect(writes).toHaveLength(4);
+  expect(new Headers(writes[2].headers).get('x-botmux-csrf')).toBe('fresh-ticket');
+  await act(async () => root.findByProps({ 'data-oncall-page': 'review' }).props.onClick());
+  expect(root.findByProps({ 'data-oncall-frequency': 'daily' }).props.disabled).toBe(false);
+});
+
+it.each(['legacy', 'open', 'diagnosed'])('separates original input, observations, findings and notes for a %s trace', async mode => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const row = { chatId: 'oc_demo', chatName: 'oc_demo', sessionId: 'incident', createdAt: new Date().toISOString(),
+    turnCount: 3, ...(mode === 'legacy' ? { problem: 'Combined historical analysis' } : { signal: 'West checkout timeout' }) };
+  const finding = 'Gateway timeout changed to 80 ms';
+  const summary = { signal: row.signal, problem: row.problem, finding: mode === 'diagnosed' ? finding : undefined, notes: '- 350 failures\n- 350 commits\n\n![hidden](https://example.com/image.png)' };
+  const text = 'original incident input';
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url.includes('/api/groups')) return Response.json({ chats: [{ chatId: row.chatId, name: 'Checkout team' }] });
+    if (url.includes('?session=')) return Response.json({ row, summary, origin: [{ kind: 'trigger', messageId: 'om_signal', text }],
+      path: '/work/trace', skills: [], userSkills: [], repos: [] });
+    return Response.json({ rows: [row], bytes: 200 });
+  });
+  await act(async () => { mounted = TestRenderer.create(createElement(TraceViewer, {
+    bot: { ...bot, defaultOncall: { enabled: true, workingDir: '/work', traceDir: '/work/trace' } },
+    browser: '1'.repeat(32), active: true, expand: false, setup: vi.fn(), children: () => null,
+  })); });
+  const root = mounted!.root;
+  const entry = root.findByProps({ className: 'oc-session' });
+  expect(entry.findByType('strong').children).toEqual(['Checkout team']);
+  await act(async () => entry.props.onClick());
+  const dialog = root.findByType('dialog');
+  expect(dialog.props['aria-label']).toBe('Checkout team');
+  expect(dialog.findByProps({ className: 'oc-source-body' }).children).toEqual([text]);
+  const notes = dialog.findByProps({ className: 'oc-notes' });
+  expect(notes.props.open).toBeFalsy();
+  const markup = notes.findByProps({ className: 'oc-trace-text' }).props.dangerouslySetInnerHTML.__html;
+  expect(markup).toContain('<li>350 commits</li>');
+  expect(markup).not.toContain('<img');
+  function rendered(className: string) {
+    return dialog.findAllByProps({ className })[0]?.findAllByProps({ className: 'oc-trace-text' })[0]?.props.dangerouslySetInnerHTML.__html;
+  }
+  if (mode === 'legacy') {
+    expect(rendered('oc-findings')).toContain(row.problem);
+    expect(rendered('oc-observation')).toBeUndefined();
+  } else {
+    expect(rendered('oc-observation')).toContain(row.signal);
+    expect(rendered('oc-observation')).not.toContain(finding);
+    expect(entry.findByProps({ className: 'oc-problem' }).children).toEqual([row.signal]);
+  }
+  if (mode === 'diagnosed') expect(rendered('oc-diagnosis')).toContain(finding);
+  else expect(rendered('oc-diagnosis')).toBeUndefined();
 });
 
 it('saves and clears source registry commands in Advanced settings', async () => {
