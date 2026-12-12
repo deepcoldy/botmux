@@ -222,19 +222,18 @@ describe('withFileLock', () => {
           pid: zombiePid, procStart, bootId: readLinuxBootIdentity(),
         }), 'utf8');
 
-        const started = Date.now();
         await expect(withFileLock(target, async () => 'zombie-async', { maxWaitMs: 4_000 }))
           .resolves.toBe('zombie-async');
-        expect(Date.now() - started).toBeLessThan(3_000);
+        // Discrimination comes from maxWaitMs: without the zombie guard the call
+        // rejects with FileLockTimeoutError at ~4s. No tight elapsed ceiling so
+        // a saturated CI runner cannot turn this into a new timing flake.
         expect(existsSync(target + '.lock')).toBe(false);
 
         // Re-plant for the synchronous arbitration path.
         writeFileSync(target + '.lock', JSON.stringify({
           pid: zombiePid, procStart, bootId: readLinuxBootIdentity(),
         }), 'utf8');
-        const syncStarted = Date.now();
         expect(withFileLockSync(target, () => 'zombie-sync', { maxWaitMs: 4_000 })).toBe('zombie-sync');
-        expect(Date.now() - syncStarted).toBeLessThan(3_000);
       } finally {
         if (parent.exitCode === null && parent.signalCode === null) parent.kill('SIGKILL');
         await once(parent, 'exit').catch(() => undefined);
