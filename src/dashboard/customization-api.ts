@@ -282,7 +282,8 @@ export async function handleCustomizationApi(
       try {
         if ('body' in body) {
           const b: string | null = body.body === null || body.body === undefined ? null : String(body.body);
-          setSkillOverrideBody(body.name, b);
+          // A blank editor save means factory default, not an empty SKILL.md.
+          setSkillOverrideBody(body.name, b?.trim() ? b : null);
         }
         if ('disabled' in body) setSkillDisabled(body.name, Boolean(body.disabled));
       } catch (e: any) {
