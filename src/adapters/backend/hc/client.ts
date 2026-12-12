@@ -198,6 +198,8 @@ export class HcClient {
   private readonly credits = new Map<number, number>();
   private readonly disconnectListeners = new Set<(info: HcDisconnect) => void>();
   private disconnect: HcDisconnect | null = null;
+  /** Set by closeGracefully() until the core has closed its side. */
+  private closing: Promise<void> | null = null;
   private nextId = 1;
   private reading = false;
   private creditQueued = false;
@@ -359,7 +361,26 @@ export class HcClient {
 
   /** Drops the connection. Terminals keep running; attached streams end as `disconnected`. */
   close(): void {
+    if (this.closing) this.socket.destroy();
     this.fail(new HcError('closed', 'hc client closed'));
+  }
+
+  /**
+   * close(), but the socket ends with a FIN behind the frames already written
+   * instead of being destroyed: the core may not have read the last input yet,
+   * and a destroyed connection drops it (#3709). Resolves once the core has
+   * closed its side, or after `timeoutMs`, when the socket is destroyed.
+   */
+  closeGracefully(timeoutMs: number): Promise<void> {
+    if (this.closing) return this.closing;
+    if (this.disconnect) return Promise.resolve();
+    const closed = new Promise<void>(resolve => this.socket.once('close', () => resolve()));
+    const timer = setTimeout(() => this.socket.destroy(), timeoutMs);
+    timer.unref?.();
+    // Before fail(): its disconnect listeners may close again.
+    this.closing = closed.finally(() => clearTimeout(timer));
+    this.fail(new HcError('closed', 'hc client closed'), true);
+    return this.closing;
   }
 
   private listen(): void {
@@ -527,10 +548,11 @@ export class HcClient {
     }
   }
 
-  private fail(error: HcError): void {
+  private fail(error: HcError, endGracefully = false): void {
     if (this.disconnect) return;
     this.disconnect = { error };
-    this.socket.destroy();
+    if (endGracefully) this.socket.end();
+    else this.socket.destroy();
     for (const pending of this.pending.values()) {
       if (pending.timer) clearTimeout(pending.timer);
       pending.reject(error);

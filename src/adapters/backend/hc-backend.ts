@@ -93,6 +93,12 @@ const OWN_WRITE_ROUND_TRIP_MS = 5_000;
 const RUN_LABEL = 'botmux_run';
 /** Only the latest request can still take effect; older ones are kept to recognise their acknowledgements. */
 const MAX_REQUESTED_SIZES = 8;
+/**
+ * Bound on a detached connection waiting for the core to close it after
+ * reading the input written just before the detach (a core answers the FIN in
+ * about 50 ms); past it the socket is destroyed.
+ */
+const HC_DETACH_CLOSE_WAIT_MS = 1_000;
 
 export interface HcBackendOptions {
   /** The full botmux session id: the owner label checked before any reattach or kill. */
@@ -456,7 +462,10 @@ export class HcBackend implements SessionBackend {
     if (this.exited) return;
     this.exited = true;
     this.flushInputBarrier();
-    this.teardown();
+    const client = this.client;
+    this.teardown(true);
+    // The input just flushed may still sit unread on the connection (#3709).
+    void client?.closeGracefully(HC_DETACH_CLOSE_WAIT_MS);
   }
 
   destroySession(): void {
