@@ -41,6 +41,24 @@ it('new authenticated heartbeat extends liveness; duplicate and old sequence can
  runtime.acceptReport({...sample,eventId:'different-id-same-seq'},'b'.repeat(64));
  expect(runtime.expireExecutions('parent',120_000,60_000)).toBe(1);
 });
+it('a mismatched heartbeat cannot advance the sequence past later genuine samples', () => {
+ vi.useFakeTimers(); vi.setSystemTime(590_000);
+ const {runtime,envelope} = fixture();
+ runtime.markActionDelivered('parent',runtime.pendingActions('parent')[0].id);
+ const heartbeat = (seq:number, observedAt:number) => {
+   const report = {...envelope,eventId:'hb-'+seq,seq,payload:{observedAt}};
+   expect(runtime.acceptReport(report,seq.toString(16).padStart(64,'0'))).toBe('processed');
+ };
+ vi.setSystemTime(600_800);
+ heartbeat(9999,600_000); // Fresh sample, but its sequence belongs to another minute.
+ heartbeat(14,600_000);
+ vi.setSystemTime(660_800);
+ heartbeat(15,660_000);
+ // Only the minute-11 heartbeat is still live at this point.
+ expect(runtime.expireExecutions('parent',900_001)).toBe(0);
+ expect(runtime.pendingActions('parent')).toEqual([]);
+ expect(runtime.expireExecutions('parent',960_000)).toBe(1);
+});
 it('stale or future heartbeats delivered before restart recovery cannot extend the lease', () => {
  vi.useFakeTimers(); vi.setSystemTime(60_000);
  const {runtime,envelope,dir}=fixture();

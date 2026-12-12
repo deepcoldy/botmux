@@ -6768,6 +6768,27 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(capture).not.toHaveBeenCalled();
   });
 
+  it('only consumes incomplete reserved cards from configured peers and quarantines full untrusted envelopes', async () => {
+    const capture = vi.fn(() => true), consume = vi.fn(async () => ({kind:'consumed' as const}));
+    const peer = vi.fn((input: {sender:{appId?:string}}) => input.sender.appId === OTHER_BOT_APP_ID);
+    Object.assign(handlers, {internalTaskIngressChatId:'chat-internal', handleInternalTaskMessage:consume,
+      isInternalTaskArtifactPeer:peer, captureHumanInput:capture});
+    const send = (id:string, senderAppId:string, elements:unknown[]) =>
+      capturedHandlers['im.message.receive_v1'](makeBotMessageEvent({messageId:id, senderAppId, chatId:'chat-internal',
+        messageType:'interactive',content:JSON.stringify({schema:'2.0',body:{elements}})}));
+    const reserved = {tag:'collapsible_panel',element_id:'botmux_internal_v1',elements:[]};
+    await send('om_partial_peer',OTHER_BOT_APP_ID,[reserved]);
+    expect(capture).not.toHaveBeenCalled();
+    await send('om_partial_unknown','cli_unknown',[reserved]);
+    expect(capture).toHaveBeenCalledTimes(1);
+    await send('om_wire_unknown','cli_unknown',[{...reserved,elements:[{tag:'markdown'},
+      {tag:'div',element_id:'botmux_wire_v1',text:{tag:'plain_text',content:'BOTMUX_INTERNAL_TASK:{}'}}]}]);
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(peer).toHaveBeenCalledTimes(3);
+    expect(mockGetMessageDetail).not.toHaveBeenCalled();
+    expect(consume).not.toHaveBeenCalled();
+  });
+
   it('keeps ordinary peer cards on the chat path even when they mention internal field names', async () => {
     const capture = vi.fn(() => true), consume = vi.fn(async () => ({kind:'consumed' as const}));
     Object.assign(handlers, { internalTaskIngressChatId: 'chat-internal', handleInternalTaskMessage: consume,

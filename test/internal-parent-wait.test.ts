@@ -1,5 +1,5 @@
 import { recoverEmptyImReply } from '../src/services/im-delivery-recovery.js';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -180,6 +180,46 @@ it('recovers interrupted initial archive creation but refuses loss of a committe
  writeFileSync(path,'');
  expect(()=>store.prepare(request)).toThrow(/missing terminal receipt/);
  expect(store.read(second.turn)?.phase).toBe('stopping');
+});
+
+it.each(['corrupt', 'duplicate', 'missing', 'claimed', 'refused', 'wrong generation', 'wrong turn',
+  'wrong intent', 'wrong key', 'wrong stable ID', 'wrong binding', 'wrong dispatch', 'wrong timestamp'])
+('denies a wake with a %s ownership journal without losing the wait', async state => {
+  const { store, coordinator, dir } = fixture();
+  await coordinator.park(request);
+  store.queueWake(request.turn, 'result');
+  const turnId = store.read(request.turn)!.wake!.stableTurnId;
+  const target = { ...request.turn, turnId };
+  const executor = { sessionId: target.sessionId, dispatchAttempt: 1, workerGeneration: 8 };
+  expect(store.claimWake(request.turn, turnId, Date.now(), { ...executor, bootId: 'first' })).toBe(true);
+  store.recordWakeAcceptance(request.turn, turnId, executor);
+  store.advanceContinuationRevision(request.turn, turnId, executor, 1, 2);
+  expect(store.isAcceptedWake(target, 8)).toBe(true);
+  const ownerDir = join(dir, 'internal-parent-ownership-v1');
+  const path = join(ownerDir, readdirSync(ownerDir).find(name => name.endsWith('.json'))!);
+  const journal = JSON.parse(readFileSync(path, 'utf8'));
+  const key = Object.keys(journal.claims)[0], claim = journal.claims[key];
+  const head = journal.heads[Object.keys(journal.heads)[0]];
+  switch (state) {
+    case 'duplicate': journal.claims.other = claim; break;
+    case 'missing': journal.claims = {}; break;
+    case 'claimed': case 'refused': claim.phase = state; break;
+    case 'wrong generation': claim.execution.workerGeneration++; break;
+    case 'wrong turn': claim.turn.turnId = 'different'; break;
+    case 'wrong intent': claim.intentId = 'different'; break;
+    case 'wrong key': journal.claims = { other:claim }; break;
+    case 'wrong stable ID': claim.stableTurnId = 'different'; break;
+    case 'wrong binding': head.request.execution.nativeTurnId = 'different'; break;
+    case 'wrong dispatch': claim.dispatch.bootId = 'different'; break;
+    case 'wrong timestamp': claim.acceptedAt++; break;
+  }
+  const broken = state === 'corrupt' ? '{' : JSON.stringify(journal);
+  writeFileSync(path, broken);
+  const onCorrupt = vi.fn();
+  expect(new InternalParentWaitStore(dir).isAcceptedWake(target, 8, onCorrupt)).toBe(false);
+  expect(onCorrupt).toHaveBeenCalledWith(path, expect.any(Error));
+  expect(readFileSync(path, 'utf8')).toBe(broken);
+  expect(store.read(request.turn)?.phase).toBe('resumed');
 });
 
 it.each(['delivered', 'cancelled', 'replaced', 'concurrent cancellation'])('rejects a forged or %s internal wake', async state => {

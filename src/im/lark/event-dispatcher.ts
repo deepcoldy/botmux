@@ -7916,10 +7916,12 @@ export function createLarkEventDispatcherRuntime(
       if (card.kind === 'ordinary') return undefined;
       const consumed = { kind: 'consumed' as const };
       const handle = handlers.handleInternalTaskMessage;
-      if (card.kind === 'consume') return Promise.resolve(consumed);
       if (!handlers.isInternalTaskArtifactPeer?.(providerInput)) {
+        // A reserved layout ID alone cannot claim another app's card.
+        // Keep complete protocol envelopes out of chat even from unknown apps.
         return card.kind === 'protocol' ? Promise.resolve(consumed) : undefined;
       }
+      if (card.kind === 'consume') return Promise.resolve(consumed);
       if (card.kind === 'protocol') return handle({ text: card.text, ...providerInput });
       // Both live events and history can carry only a placeholder. Fetch the
       // exact peer message before ordinary capture, including on durable retry.
