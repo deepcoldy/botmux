@@ -8,6 +8,7 @@ import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { rememberLarkToolDelegation, clearLarkToolDelegations } from '../src/core/lark-tool-delegation.js';
 import { parseBytedcliOperationPolicy } from '../src/core/bytedcli-operation-policy-config.js';
+import { bindMessageListenerExecution } from '../src/services/message-listener-identity.js';
 const dataDir='/tmp/bytedcli-authority-test';
 afterEach(()=>clearLarkToolDelegations(dataDir,'s-authority'));
 function setup(){
@@ -27,6 +28,108 @@ function setup(){
 const read=parseBytedcliOperation(['codebase','repo','list']);
 const write=parseBytedcliOperation(['codebase','mr','create','--repo','ns/repo','--head','feature','--base','master','--title','demo']);
 const resolve=(f:ReturnType<typeof setup>,op=read)=>resolveBytedcliAuthority(f.deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},op);
+
+describe('message listener creator authority', () => {
+  function listenerSetup(senderType: 'user' | 'bot' = 'bot') {
+    const f = setup();
+    let listener: any = { enabled: true, prompt: 'handle the alert', executionRevision: 'generation-one',
+      creator: { larkAppId: 'cli_authority', openId: 'ou_creator', unionId: 'on_creator' } };
+    f.ds.managedTurnOrigin.trustedCaller = { senderType, requestUserOpenId: 'ou_message_sender' };
+    f.ds.session.messageListenerExecution = bindMessageListenerExecution('executing-A', listener);
+    const requested: string[] = [];
+    const deps: BytedcliAuthorityDependencies = { ...f.deps,
+      messageListener: () => listener,
+      canOperate: (_ds, id) => id === 'ou_creator',
+      identity: async (_app, id) => { requested.push(id); return { openId: id, type: 'user', email: `${id}@example.test` }; },
+    };
+    const authorize = (operation = write) => resolveBytedcliAuthority(deps, 's-authority',
+      { pid: process.pid, procStart: readProcessStartIdentity(process.pid)! }, operation);
+    return { ...f, deps, requested, authorize, getListener: () => listener, changeListener: (next: any) => { listener = next; } };
+  }
+
+  it.each(['bot', 'user'] as const)('uses the task creator when the observed message sender is %s', async senderType => {
+    const f = listenerSetup(senderType);
+    expect(await f.authorize()).toMatchObject({ ok: true, authority: {
+      executionIdentity: 'actor', actor: { credentialOpenId: 'ou_creator', unionId: 'on_creator', verifiedEmail: 'ou_creator@example.test' },
+    } });
+    expect(f.requested).toEqual(['ou_creator']);
+    const result = await f.authorize();
+    if (result.ok) expect(result.authority.personalAuthOpenId).toBeUndefined();
+  });
+
+  it('also uses the creator for a read operation configured as actor', async () => {
+    const f = listenerSetup();
+    f.deps.policy(f.ds)!.bytedcliOperationPolicy = { schema: 'botmux.bytedcli-operation-policy.v2',
+      cliVersion: '0.199.0', catalogVersion: '2026-11-27.2', rules: { 'codebase.repo.list': 'actor' } };
+    expect(await f.authorize(read)).toMatchObject({ ok: true, authority: { actor: { credentialOpenId: 'ou_creator' } } });
+  });
+
+  it('keeps machine reads independent of personal creator authorization', async () => {
+    const f = listenerSetup();
+    delete f.getListener().creator;
+    f.ds.session.messageListenerExecution = bindMessageListenerExecution('executing-A', f.getListener());
+    expect(await f.authorize(read)).toMatchObject({ ok: true, authority: { executionIdentity: 'machine' } });
+    expect(f.requested).toEqual([]);
+  });
+
+  it('does not use a human message sender when the listener creator is absent', async () => {
+    const f = listenerSetup('user');
+    delete f.getListener().creator;
+    f.ds.session.messageListenerExecution = bindMessageListenerExecution('executing-A', f.getListener());
+    expect(await f.authorize()).toMatchObject({ ok: false, errorCode: 'actor_required' });
+    expect(f.requested).toEqual([]);
+  });
+
+  it.each(['disabled', 'deleted', 'prompt', 'creator', 'generation', 'app'])('rejects %s changes before actor use', async change => {
+    const f = listenerSetup();
+    const admitted = await f.authorize();
+    expect(admitted.ok).toBe(true);
+    if (!admitted.ok) return;
+    const next = structuredClone(f.getListener());
+    if (change === 'disabled') next.enabled = false;
+    if (change === 'prompt') next.prompt = 'different task';
+    if (change === 'creator') next.creator.openId = 'ou_other';
+    if (change === 'generation') next.executionRevision = 'generation-two';
+    if (change === 'app') next.creator.larkAppId = 'cli_other';
+    f.changeListener(change === 'deleted' ? undefined : next);
+    expect(await admitted.authority.recheck()).toBe('delegation_revoked');
+  });
+
+  it('rechecks creator permission and authorization revocation', async () => {
+    const f = listenerSetup();
+    let allowed = true, epoch = 0;
+    Object.assign(f.deps, { canOperate: () => allowed, authEpoch: () => epoch });
+    const admitted = await f.authorize();
+    expect(admitted.ok).toBe(true);
+    if (!admitted.ok) return;
+    allowed = false;
+    expect(await admitted.authority.recheck()).toBe('delegation_revoked');
+    allowed = true;
+    epoch++;
+    expect(await admitted.authority.recheck()).toBe('authorization_revoked');
+  });
+
+  it('does not grant personal authentication control to a listener run', async () => {
+    const f = listenerSetup('user');
+    expect(await f.authorize(parseBytedcliOperation(['auth', 'status']))).toMatchObject({ ok: false, errorCode: 'actor_required' });
+  });
+
+  it('does not carry creator authority into a later direct human turn', async () => {
+    const f = listenerSetup();
+    f.ds.managedTurnOrigin.identityTurnId = 'later-human-turn';
+    f.ds.managedTurnOrigin.trustedCaller = { senderType: 'user', requestUserOpenId: 'ou_later' };
+    expect(await f.authorize()).toMatchObject({ ok: true, authority: { actor: { credentialOpenId: 'ou_later' } } });
+  });
+
+  it('refuses a host-marked listener input whose binding is missing', async () => {
+    const f = listenerSetup('user');
+    f.ds.managedTurnOrigin.trustedCaller.observedByListener = true;
+    delete f.ds.session.messageListenerExecution;
+    expect(await f.authorize()).toMatchObject({ ok: false, errorCode: 'actor_required' });
+    expect(f.requested).toEqual([]);
+  });
+});
+
 describe('frozen peer business authority',()=>{
   it('internal broker uses source-app original actor for both reads/writes, not group speaker or machine',async()=>{
     const f=setup();f.change('acl');
