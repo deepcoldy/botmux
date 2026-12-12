@@ -74,7 +74,12 @@ export function createTaskWithOptionalPrecondition(
   precondition?: SchedulePreconditionCreateInput,
   audit?: Parameters<typeof scheduler.addTask>[1],
 ): ScheduledTask {
-  if (precondition === undefined) return scheduler.addTask(params, audit);
+  if (precondition === undefined) {
+    // Keep the historical single-argument call when there is no audit payload:
+    // exact call-shape assertions in the IPC suite must not see a trailing
+    // explicit `undefined`.
+    return audit === undefined ? scheduler.addTask(params) : scheduler.addTask(params, audit);
+  }
   if (params.chatIds !== undefined) {
     const targets = scheduleStore.normalizeScheduleChatTargets(params);
     scheduler.assertScheduleChatTargetLimit(targets.chatIds ?? [targets.chatId]);
