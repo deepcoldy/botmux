@@ -1237,6 +1237,66 @@ describe('TmuxPipeBackend input addressing', () => {
   });
 });
 
+describe('TmuxPipeBackend parked opening submit', () => {
+  it.each(['original', 'same-length replacement', 'client attached at submit'] as const)(
+    'does not submit anything beyond the original opening draft: %s', scenario => {
+      const backend = new TmuxPipeBackend('%7', { ownsSession: true });
+      const original = 'a'.repeat(1100);
+      const chip = '[Pasted Content 1100 chars]';
+      const identity = '4321:%7:4567:120:45:';
+      const wire: string[] = [];
+      let paste = '';
+      let viewport = '› Ask Codex to do anything';
+      let cursorX = 2;
+      const fallback = mockedExecFileSync.getMockImplementation()!;
+      mockedExecFileSync.mockImplementation(((_exe: string, args: string[], options?: { input?: string }) => {
+        if (args.includes('capture-pane') && args.includes('display-message')) {
+          return `0:0:1:0:${identity}:${cursorX}:3\n\n\n\n${viewport}\nContext 100% left\n`;
+        }
+        if (args.includes('load-buffer')) {
+          paste = options?.input ?? '';
+          return '';
+        }
+        if (args.some(arg => arg.startsWith('send-keys -t %7 Enter ;'))) {
+          const condition = args.find(arg => arg.startsWith('#{==:')) ?? '';
+          expect(condition).toContain('#{session_attached}:#{window_active_clients}:#{window_linked_sessions}:#{pane_in_mode}');
+          expect(condition).toContain('#{pane_dead}:#{pane_input_off}:#{cursor_x}:#{cursor_y}');
+          expect(condition).toContain(`,0:0:1:0:${identity}:0:0:${cursorX}:3}`);
+          if (scenario === 'client attached at submit') return '';
+          wire.push('\r');
+          viewport = '› Ask Codex to do anything';
+          cursorX = 2;
+          return 'botmux-draft-enter-sent\n';
+        }
+        if (pasteBufferArgv(args)) {
+          wire.push(paste);
+          viewport = `› ${chip}`;
+          cursorX = 2 + chip.length;
+          return '';
+        }
+        if (args.at(-1) === '\r') wire.push('\r');
+        return Reflect.apply(fallback, undefined, [_exe, args, options]);
+      }) as typeof execFileSync);
+
+      const submitDraft = backend.prepareUnattendedDraftSubmit(
+        frame => frame.viewport.includes('› Ask Codex to do anything'),
+      );
+      expect(submitDraft).toBeDefined();
+      expect(backend.submitBracketedPaste(original)).toBe(true);
+      if (scenario === 'same-length replacement') {
+        expect(backend.sendBracketedPaste('b'.repeat(original.length))).toBe(true);
+      }
+
+      const confirmDraft = (frame: { viewport: string }) => frame.viewport.includes(`› ${chip}`);
+      expect(submitDraft!(confirmDraft)).toBe(scenario === 'original');
+      expect(submitDraft!(confirmDraft)).toBe(false);
+      expect(wire).toEqual(scenario === 'original' ? [original, '\r', '\r']
+        : scenario === 'same-length replacement' ? [original, '\r', 'b'.repeat(original.length)]
+          : [original, '\r']);
+    },
+  );
+});
+
 describe('TmuxPipeBackend.getChildPid', () => {
   it('uses display-message -p (not list-panes) for accurate pane resolution', () => {
     const be = new TmuxPipeBackend('0:2.0');

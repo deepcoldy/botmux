@@ -40276,6 +40276,7 @@ async function flushPending(): Promise<void> {
       });
       const writeInterruptGeneration = cliInterruptGeneration;
       const writeWebInputGeneration = webTerminalInputGeneration;
+      const writeRawInputGeneration = rawInputWriteGeneration;
       const writeContinuationIsCurrent = (): boolean => (
         cliSpawnGeneration === writeGeneration
         && backend === writeBackend
@@ -41039,6 +41040,9 @@ async function flushPending(): Promise<void> {
           const tracePreStart = writeAdapter.id === 'codex' && !lastInitConfig?.adoptMode
             && !durableWrite && !isScheduledWrite && codexBridgeActive
             && writeBackend instanceof TmuxPipeBackend;
+          const recoverCodexOpening = tracePreStart && !!item.queuedActivationToken
+            && !lastInitConfig?.existingAppServerEndpoint && !item.activeTurnSteer;
+          const draftRecoveryEpoch = recoverCodexOpening ? cliRestartEpoch : undefined;
           let acknowledgePreStartPaste: (() => void) | undefined;
           if (lastInitConfig?.cliId === 'traex' && guardTraexFirstAdmission) {
             log('TraeX first-input adapter precheck started');
@@ -41137,6 +41141,18 @@ async function flushPending(): Promise<void> {
                 } } : {}),
                 onInputPrepared: content => { submittedText = content; },
                 ...(tracePreStart ? { onPasteAcknowledged: () => acknowledgePreStartPaste?.() } : {}),
+                ...(recoverCodexOpening ? { canRecoverParkedDraft: () => {
+                  const turnId = item.turnId ?? bridgeTurnId;
+                  return !!turnId && writeContinuationIsCurrent() && cliGenerationTurnWrites === 1
+                    && cliRestartEpoch === draftRecoveryEpoch && !parentExitShutdown && !fatalWorkerErrorPending
+                    && cliSubmissionInFlight?.composerOwned === true
+                    && cliInterruptGeneration === writeInterruptGeneration
+                    && webTerminalInputGeneration === writeWebInputGeneration
+                    && rawInputWriteGeneration === writeRawInputGeneration
+                    && !webTerminalInputWireDirty() && !pendingWebTerminalInput()
+                    && !nativeSessionForkPending() && !idleDetector?.programStatusHeldBusy()
+                    && !probeAuthoritativeQueuedActivationEvidence({ turnId, generation: writeGeneration });
+                } } : {}),
                 ...(lastInitConfig?.cliId === 'codex'
                   && !lastInitConfig.adoptMode && lastInitConfig.promptInjection !== 'none'
                   ? { correlateTranscript: true as const } : {}),

@@ -15,7 +15,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -123,7 +123,7 @@ it.skipIf(!BIN).each(TRANSPORTS)('real Codex %s: pastes on the 1024-byte read bo
       execFileSync('tmux', ['-L', socket, '-f', '/dev/null', 'new-session', '-d', '-s', 'fixture', '-x', '100', '-y', '30', '-c', cwd,
         '/usr/bin/env', '-i', ...Object.entries(env).map(([key, value]) => `${key}=${value}`), BIN!, ...args]);
       stops.push(() => execFileSync('tmux', ['-L', socket, 'kill-server'], { stdio: 'ignore' }));
-      const backend = new TmuxPipeBackend('fixture', { socketName: socket });
+      const backend = new TmuxPipeBackend('fixture', { socketName: socket, ownsSession: true });
       backend.cliPid = Number(execFileSync('tmux', ['-L', socket, 'display-message', '-p', '-t', 'fixture', '#{pane_pid}'], { encoding: 'utf8' }).trim());
       pane = { target: backend, capture: () => backend.captureInputState() ?? { viewport: '', cursor: { x: 0, y: 0 } } };
     } else if (transport === 'hc') {
@@ -157,7 +157,7 @@ it.skipIf(!BIN).each(TRANSPORTS)('real Codex %s: pastes on the 1024-byte read bo
     // The composer state writeInput itself requires (0.166+ paints a
     // provisional `›` first; that state is not `empty`).
     // Startup budget only; a loaded host can take well over 20s to cold-start.
-    await waitFor(pane, () => codexNativeComposerState(pane.capture()) === 'empty', 60_000);
+    await waitFor(pane, () => composerEmpty(pane), 60_000);
     await delay(500);
     return pane;
   };
@@ -172,6 +172,7 @@ it.skipIf(!BIN).each(TRANSPORTS)('real Codex %s: pastes on the 1024-byte read bo
   };
 
   const failures: string[] = [];
+  const composerEmpty = (pane: Pane) => codexNativeComposerState(pane.capture(), { allowCodex0146Hints: true }) === 'empty';
   let submittedTurns = 0;
   /** One input: it must submit within writeInput's own wait. A stranded one is
    * recorded, then released with a key so the next case starts clean. */
@@ -184,7 +185,7 @@ it.skipIf(!BIN).each(TRANSPORTS)('real Codex %s: pastes on the 1024-byte read bo
     }
     await waitFor(pane, () => history().length > before);
     submittedTurns++;
-    await waitFor(pane, () => completedTurns() >= submittedTurns && codexNativeComposerState(pane.capture()) === 'empty');
+    await waitFor(pane, () => completedTurns() >= submittedTurns && composerEmpty(pane));
   };
 
   const expected: string[] = [];
@@ -216,6 +217,46 @@ it.skipIf(!BIN).each(TRANSPORTS)('real Codex %s: pastes on the 1024-byte read bo
       const after = `after marked ${size} ${transport} r${round}`;
       await send(marked, after, `r${round} after marked ${size}`);
       expected.push(after);
+      stops.pop()!();
+    }
+  }
+  if (transport === 'tmux') {
+    // Drop the first Enter below the backend, after its real paste reaches
+    // Codex. All other commands, including recovery, go through the tmux fence.
+    const shim = join(root, 'drop-enter');
+    const dropped = join(shim, 'dropped');
+    mkdirSync(shim);
+    writeFileSync(join(shim, 'tmux'), String.raw`#!/bin/sh
+if [ "$#" -eq 8 ] && [ "$3" = send-keys ] && [ "$6" = -l ] \
+  && [ "$8" = "$(printf '\r')" ] && [ ! -e "$CODEX_FIXTURE_DROPPED_ENTER" ]; then
+  touch "$CODEX_FIXTURE_DROPPED_ENTER"
+  exit 0
+fi
+exec "$CODEX_FIXTURE_TMUX" "$@"
+`, { mode: 0o700 });
+    const previousPath = process.env.PATH;
+    vi.stubEnv('CODEX_FIXTURE_TMUX', execFileSync('/bin/sh', ['-c', 'command -v tmux'], { encoding: 'utf8' }).trim());
+    vi.stubEnv('CODEX_FIXTURE_DROPPED_ENTER', dropped);
+    const opening = '带图的测试消息\n[Image #1] fixture.png';
+    for (const prompt of [opening, `${opening}\n${body(2048, 'collapsed paste')}`]) {
+      const parked = await open();
+      const before = history().length;
+      rmSync(dropped, { force: true });
+      vi.stubEnv('PATH', `${shim}:${previousPath}`);
+      const context = { correlateTranscript: true as const, canRecoverParkedDraft: () => true };
+      const result = await adapter.writeInput(parked.target, prompt, context)
+        .finally(() => vi.stubEnv('PATH', previousPath));
+      expect(existsSync(dropped)).toBe(true);
+      if (!result.submitted) expect(history()).toHaveLength(before);
+      expect(result.submitted, `the original paste stayed in the Codex composer:\n${parked.capture().viewport}`).toBe(true);
+      submittedTurns++;
+      await waitFor(parked, () => completedTurns() >= submittedTurns && composerEmpty(parked));
+      const recorded = history().at(-1)!;
+      expect(recorded.startsWith(prompt)).toBe(true);
+      expected.push(recorded);
+      await send(parked, 'next after draft recovery', 'next after draft recovery');
+      expected.push('next after draft recovery');
+      expect(completedTurns()).toBe(submittedTurns);
       stops.pop()!();
     }
   }

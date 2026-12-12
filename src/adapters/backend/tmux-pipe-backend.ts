@@ -32,6 +32,7 @@ import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import type { SessionBackend, SessionProbe, SpawnOpts } from './types.js';
+import type { TerminalInputState } from '../cli/types.js';
 import { tmuxEnv, getTmuxVersionCached, tmuxVersionAtLeast, tmuxSupportsRemainOnExitFailed, resolveTmuxVersionAtSessionBoundary, serverTmuxVersion } from '../../setup/ensure-tmux.js';
 import type { TmuxVersion } from '../../setup/ensure-tmux.js';
 import { stripAnsiForLog, tailChars } from '../../utils/crash-log.js';
@@ -936,6 +937,9 @@ const SESSION_IDENTITY_FORMAT = '#{pid} #{session_id} #{session_created} #{pane_
 
 /** Printed by the guarded paste when the target pane turned out dead. */
 const PASTE_REFUSED_DEAD_PANE = 'botmux-paste-refused-dead-pane';
+const DETACHED_PANE_CONTEXT = '#{session_attached}:#{window_active_clients}:#{window_linked_sessions}:#{pane_in_mode}';
+const CAPTURED_PANE_IDENTITY = '#{pid}:#{pane_id}:#{pane_pid}:#{pane_width}:#{pane_height}:#{session_last_attached}';
+const DRAFT_ENTER_SENT = 'botmux-draft-enter-sent';
 const RETIRE_KILLED = 'botmux-retired-own-session';
 const RETIRE_KEPT = 'botmux-kept-session';
 const DEAD_PANE_MARKER = 'botmux-pane-dead-before-pipe';
@@ -1056,6 +1060,8 @@ export class TmuxPipeBackend implements SessionBackend {
   readonly socketName: string | undefined;
   /** Leading argv / shell prefix that address {@link socketName}. */
   private readonly tmuxArgs: readonly string[];
+  private inputRevision = 0;
+  private lastBracketedSubmit: { before: number; after: number } | undefined;
   private readonly tmuxCmd: string;
   private readonly fifoPath: string;
   private readStream: fs.ReadStream | null = null;
@@ -1809,8 +1815,9 @@ export class TmuxPipeBackend implements SessionBackend {
    * process runs between the two calls, and writeInput's history receipt
    * still decides whether the input was submitted. */
   submitBracketedPaste(text: string): boolean {
+    const before = this.inputRevision;
     if (!this.sendBracketedPaste(text)) return false;
-    return this.guardedSend('send-keys (submit)', () => {
+    const submitted = this.guardedSend('send-keys (submit)', () => {
       if (this.nativeStatusRelayWitness) {
         this.runPinned(this.pinnedLiteralCommands('\r'));
         return;
@@ -1821,6 +1828,47 @@ export class TmuxPipeBackend implements SessionBackend {
         env: tmuxEnv(),
       });
     });
+    if (submitted) this.lastBracketedSubmit = { before, after: this.inputRevision };
+    return submitted;
+  }
+
+  /** Only the managed worker can write while this pane is unattended. Native
+   * tmux clients must attach to take over. Direct host commands that target a
+   * detached pane do not participate in the worker's input ownership. */
+  prepareUnattendedDraftSubmit(
+    isEmpty: (state: TerminalInputState) => boolean,
+  ): ((confirmDraft: (state: TerminalInputState) => boolean) => boolean) | undefined {
+    const startedSecond = Math.floor(Date.now() / 1000);
+    const before = this.capturePreStartDiagnosticFrame();
+    if (!before || !isEmpty(before)) return undefined;
+    const [, paneId, , , , attachedAt] = before.pane.split(':');
+    // A client that attaches and detaches during the receipt wait still
+    // changes session_last_attached. Exclude the partial initial second too.
+    if (!paneId || Number(attachedAt) >= startedSecond) return undefined;
+    const beforePaste = this.inputRevision;
+    let used = false;
+    return confirmDraft => {
+      const paste = this.lastBracketedSubmit;
+      if (used || !paste || paste.before !== beforePaste || paste.after !== this.inputRevision) return false;
+      used = true;
+      const draft = this.capturePreStartDiagnosticFrame();
+      if (!draft || draft.pane !== before.pane || !confirmDraft(draft)) return false;
+      if (this.exited || paste.after !== this.inputRevision) return false;
+      // The tmux queue checks identity, input ownership and the cursor at the
+      // key itself. Unlike the normal write path this never exits copy mode.
+      const state = `${DETACHED_PANE_CONTEXT}:${CAPTURED_PANE_IDENTITY}:#{pane_dead}:#{pane_input_off}:#{cursor_x}:#{cursor_y}`;
+      const expected = `0:0:1:0:${draft.pane}:0:0:${draft.cursor.x}:${draft.cursor.y}`;
+      const command = ['if-shell', '-F', '-t', paneId, `#{==:${state},${expected}}`,
+        `send-keys -t ${paneId} Enter ; display-message -p ${DRAFT_ENTER_SENT}`];
+      let sent = false;
+      const accepted = this.guardedSend('send-keys (parked draft)', () => {
+        const result = execFileSync('tmux', [...this.tmuxArgs, ...command], {
+          encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 1000, env: tmuxEnv(),
+        });
+        sent = result.trim() === DRAFT_ENTER_SENT;
+      });
+      return accepted && sent;
+    };
   }
 
   private pasteBuffer(text: string, submit: boolean, unbracketed = false): boolean {
@@ -1933,6 +1981,7 @@ export class TmuxPipeBackend implements SessionBackend {
    * (web-terminal keys, copy-mode) just ignore it.
    */
   private guardedSend(op: string, run: () => void): boolean {
+    this.inputRevision++;
     // A write is activity: keep (or pull) the lifecycle probe onto the fast
     // cadence, so a CLI that dies right after it is seen as fast as before.
     this.noteLifecycleActivity('input');
@@ -3403,7 +3452,7 @@ export class TmuxPipeBackend implements SessionBackend {
     try {
       const raw = execFileSync('tmux', [
         ...this.tmuxArgs, 'display-message', '-p', '-t', this.paneTarget,
-        '#{session_attached}:#{window_active_clients}:#{window_linked_sessions}:#{pane_in_mode}:#{pid}:#{pane_id}:#{pane_pid}:#{pane_width}:#{pane_height}:#{session_last_attached}:#{cursor_x}:#{cursor_y}',
+        `${DETACHED_PANE_CONTEXT}:${CAPTURED_PANE_IDENTITY}:#{cursor_x}:#{cursor_y}`,
         ';', 'capture-pane', '-p', '-t', this.paneTarget,
       ], { encoding: 'utf8', timeout: 300, maxBuffer: 256 * 1024, stdio: ['ignore', 'pipe', 'ignore'], env: tmuxEnv() });
       const split = raw.indexOf('\n');
