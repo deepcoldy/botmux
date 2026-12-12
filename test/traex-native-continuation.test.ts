@@ -804,6 +804,137 @@ describe('Worker resetTraexAutoModelBeforePendingTurn & flushPending during TRAE
     expect(queue.peek()).toEqual([]);
   });
 
+  it('restores prompt-ready when input admission clears the fence during the static recheck renderer barrier', async () => {
+    const h = buildWorkerHarness({
+      reselectPerTurn: false,
+      viewport: [
+        '╭──────────────────────────────────────────╮',
+        '│ model: core xhigh /model to change       │',
+        '╰──────────────────────────────────────────╯',
+        '❯ Ask TraeCode CLI to do anything',
+        '  core xhigh · Context 90% left',
+      ].join('\n'),
+    });
+    const { scope } = h;
+    let releaseRecheck!: () => void;
+    const firstFlush = new Promise<void>(resolve => { releaseRecheck = resolve; });
+    let flushCount = 0;
+    scope.renderer.writeAndFlush = vi.fn(() => ++flushCount === 1 ? firstFlush : Promise.resolve());
+    Object.assign(scope, {
+      isPromptReady: false,
+      postTerminalInputFence: { backend: scope.backend, generation: scope.cliSpawnGeneration },
+      postTerminalFenceRecheckPending: false,
+      bridgeJsonlPath: undefined,
+      codexBridgeFallbackActive: () => false,
+      codexBridgeDrainAndMaybeEmit: vi.fn(),
+      cliName: () => 'traex',
+      markPromptReady: vi.fn(),
+    });
+    scope.currentPostTerminalInputFence = loadWorkerFunction('currentPostTerminalInputFence', scope);
+    scope.postTerminalInputIsBlocked = loadWorkerFunction('postTerminalInputIsBlocked', scope);
+    scope.schedulePostTerminalFenceRecheck = loadWorkerFunction('schedulePostTerminalFenceRecheck', scope);
+
+    scope.schedulePostTerminalFenceRecheck('input-admission handoff');
+    expect(flushCount).toBe(1);
+
+    // The real input gate verifies the same static composer and clears the
+    // fence. With no queued successor, flushPending then returns without ready.
+    await expect(scope.postTerminalInputIsBlocked(scope.backend)).resolves.toBe(false);
+    expect(scope.postTerminalInputFence).toBeNull();
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+
+    releaseRecheck();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(scope.markPromptReady).toHaveBeenCalledOnce();
+    expect(scope.postTerminalFenceRecheckPending).toBe(false);
+  });
+
+  it('does not turn a cleared fence into ready when a native continuation opened during the recheck barrier', async () => {
+    const h = buildWorkerHarness({
+      reselectPerTurn: false,
+      viewport: '❯ Ask TraeCode CLI to do anything\n  core xhigh · Context 90% left',
+    });
+    const { scope } = h;
+    let releaseRecheck!: () => void;
+    scope.renderer.writeAndFlush = vi.fn(() => new Promise<void>(resolve => { releaseRecheck = resolve; }));
+    Object.assign(scope, {
+      isPromptReady: false,
+      postTerminalInputFence: { backend: scope.backend, generation: scope.cliSpawnGeneration },
+      postTerminalFenceRecheckPending: false,
+      bridgeJsonlPath: undefined,
+      codexBridgeFallbackActive: () => false,
+      cliName: () => 'traex',
+      markPromptReady: vi.fn(),
+    });
+    scope.currentPostTerminalInputFence = loadWorkerFunction('currentPostTerminalInputFence', scope);
+    scope.schedulePostTerminalFenceRecheck = loadWorkerFunction('schedulePostTerminalFenceRecheck', scope);
+    scope.schedulePostTerminalFenceRecheck('continuation handoff');
+
+    scope.traexNativeContinuation.observeTranscriptLifecycle([
+      { kind: 'started', turnId: 'native-t2', rootTurnId: 'native-t1' },
+    ]);
+    // The continuation observation retires the predecessor's fence, but it is
+    // positive busy evidence — not permission to publish prompt-ready.
+    scope.postTerminalInputFence = null;
+    releaseRecheck();
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    expect(scope.traexNativeContinuation.hasTranscriptContinuation()).toBe(true);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    expect(scope.postTerminalFenceRecheckPending).toBe(false);
+  });
+
+  it('keeps an OSC-only native continuation busy through the input-admission and static recheck handoff', async () => {
+    const h = buildWorkerHarness({
+      reselectPerTurn: false,
+      viewport: '❯ Ask TraeCode CLI to do anything\n  core xhigh · Context 90% left',
+    });
+    const { scope, detector } = h;
+
+    // OSC working arrives after a confirmed idle prompt, before the native
+    // task_started reaches the rollout: continuation evidence is OSC-only.
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    expect(scope.traexNativeContinuation.hasTranscriptContinuation()).toBe(false);
+    expect(scope.traexNativeContinuationActive()).toBe(true);
+    expect(detector.programStatusHeldWorking()).toBe(true);
+
+    let releaseRecheck!: () => void;
+    let flushCount = 0;
+    const firstFlush = new Promise<void>(resolve => { releaseRecheck = resolve; });
+    scope.renderer.writeAndFlush = vi.fn(() => ++flushCount === 1 ? firstFlush : Promise.resolve());
+    Object.assign(scope, {
+      isPromptReady: false,
+      postTerminalInputFence: { backend: scope.backend, generation: scope.cliSpawnGeneration },
+      postTerminalFenceRecheckPending: false,
+      bridgeJsonlPath: undefined,
+      codexBridgeFallbackActive: () => false,
+      codexBridgeDrainAndMaybeEmit: vi.fn(),
+      cliName: () => 'traex',
+      markPromptReady: vi.fn(),
+    });
+    detector.onIdle(() => scope.markPromptReady());
+    scope.currentPostTerminalInputFence = loadWorkerFunction('currentPostTerminalInputFence', scope);
+    scope.postTerminalInputIsBlocked = loadWorkerFunction('postTerminalInputIsBlocked', scope);
+    scope.schedulePostTerminalFenceRecheck = loadWorkerFunction('schedulePostTerminalFenceRecheck', scope);
+
+    scope.schedulePostTerminalFenceRecheck('OSC-only continuation handoff');
+    await expect(scope.postTerminalInputIsBlocked(scope.backend)).resolves.toBe(false);
+    expect(scope.postTerminalInputFence).toBeNull();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+
+    releaseRecheck();
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    // A static composer cannot retire OSC-only work. The recheck must neither
+    // clear its working hold nor publish the predecessor's deferred ready.
+    expect(scope.traexNativeContinuation.hasTranscriptContinuation()).toBe(false);
+    expect(scope.traexNativeContinuationActive()).toBe(true);
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    expect(scope.postTerminalFenceRecheckPending).toBe(false);
+  });
+
   it('clears an armed post-terminal fence and wakes a held follow-up when a subagent continuation begins before composer redraw', async () => {
     const h = buildWorkerHarness({
       reselectPerTurn: false,
