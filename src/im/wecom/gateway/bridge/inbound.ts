@@ -421,7 +421,9 @@ function stopBesideTheLane(this: WecomBridge, message: WecomInboundMessage): str
   for (const task of own) {
     task.stopRequested = true;
     if (!task.dispatchAttempted && !task.sessionId) {
-      task.result = '任务已停止。';
+      // 统一收口：真实 /stop 提前写 result 后 tick 会跳过 dispatchTask 收尾，
+      // 必须在此写全 interrupted + completedAt + terminalSeq，否则工单误判 done。
+      this.settleLocalTerminal(task, '任务已停止。', 'interrupted');
     }
   }
   if (own.length) {
@@ -823,7 +825,7 @@ async function stopCommand(this: WecomBridge, ctx: InboundContext): Promise<void
     for (const task of stopping) {
       task.stopRequested = true;
       if (!task.sessionId && !task.triggerId && !task.dispatchAttempted) {
-        task.result = '任务已停止。';
+        this.settleLocalTerminal(task, '任务已停止。', 'interrupted');
       }
     }
     this.save();

@@ -1103,7 +1103,7 @@ describe('R11 P2-6 终态聚合', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('无序号同毫秒时按 state.tasks 插入顺序让后受理者胜出', async () => {
+  it('同毫秒无序号时用稳定 streamId 决胜，赢家确定', async () => {
     const postEmoji = vi.fn(async () => {});
     const { b, dir } = aggBridge(postEmoji);
     try {
@@ -1114,8 +1114,32 @@ describe('R11 P2-6 终态聚合', () => {
         result: '成功文案', turnTerminalState: 'completed', completedAt: 123,
       });
       await b.auxiliaryCards(b.state.tasks.t2);
-      expect(b.state.topicTickets!['topic-1'][0]!.status).toBe('done');
+      const t = b.state.topicTickets!['topic-1'][0]!;
+      // completedAt 相同、均无 seq：最终按 streamId 降序（t2 > t1），赢家确定。
+      expect(t.status).toBe('done');
+      expect(t.summary).toBe('成功文案');
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('三任务混合 seq/无 seq 与任意插入排列得到同一全序赢家', async () => {
+    // Kimi 的非全序探针：A=completed seq1@300, B=failed 无 seq@200, C=failed seq2@100。
+    // completedAt 主序下 A@300 恒为最新，与排列无关。
+    const outcomes: string[] = [];
+    for (const order of [['A', 'B', 'C'], ['C', 'B', 'A'], ['B', 'A', 'C']]) {
+      const postEmoji = vi.fn(async () => {});
+      const { b, dir } = aggBridge(postEmoji);
+      try {
+        const data: Record<string, any> = {
+          A: { result: 'A success', turnTerminalState: 'completed', completedAt: 300, terminalSeq: 1 },
+          B: { result: 'B legacy failure', turnTerminalState: 'failed', completedAt: 200 },
+          C: { result: 'C failure', turnTerminalState: 'failed', completedAt: 100, terminalSeq: 2 },
+        };
+        for (const id of order) sibling(b, id, `m-${id}`, data[id]);
+        await b.auxiliaryCards(b.state.tasks[order[order.length - 1]]);
+        outcomes.push(b.state.topicTickets!['topic-1'][0]!.status + ':' + b.state.topicTickets!['topic-1'][0]!.summary);
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    }
+    expect(new Set(outcomes)).toEqual(new Set(['done:A success']));
   });
 });
 
@@ -1350,5 +1374,89 @@ describe('R14 安全边界：跨帖 /ask 隔离与来源范围', () => {
       const worker = Object.values(b.state.tasks).find((t: any) => t.message?.messageId?.startsWith('topic-worker:'));
       expect(worker).toBeUndefined();
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe('R15 别名与真实 key 冲突', () => {
+  it('真实 key 就是 #2 时精确匹配优先，不被位置别名改写成 second', () => {
+    const snap = {
+      ask: { askId: 'HASH', nonce: 'n', questions: [{
+        prompt: '选', allowCustom: false, multiSelect: false,
+        options: [{ key: '#2', label: '第一项真实key' }, { key: 'second', label: '第二项' }],
+      }] },
+      origin: { sessionId: 's', turnId: 't' },
+    } as unknown as NativeGatewayAskSnapshot;
+    expect(parseConstrainedTextAnswer(snap, '#2')).toEqual([['#2']]);
+    // 表单 JSON 解析同样保留真实 key，不按位置改写。
+    const resolved = resolveAskFormAliases(snap, JSON.stringify({ q0: '#2' }));
+    expect(resolved).toBeNull(); // 无别名改写
+  });
+
+  it('长 key 自动别名 #1 与另一项真实 #1 冲突时避让为 #bmx1 且可还原', async () => {
+    const longKey = `k${'q'.repeat(3004)}`;
+    const options = [{ key: longKey, label: '长项' }, { key: '#1', label: '真实hash1' }];
+    const snap = {
+      ask: { askId: 'COLLIDE', nonce: 'n', questions: [{
+        prompt: '混合表单',
+        // q0 是自由输入使整 ask 走表单 JSON 路径
+        input: { type: 'text' }, options: [],
+      }, {
+        prompt: '选择', allowCustom: false, multiSelect: false, options,
+      }] },
+      origin: { sessionId: 's', turnId: 't' },
+    } as unknown as NativeGatewayAskSnapshot;
+    const chunks = renderWecomAskChunks(snap);
+    const instruction = chunks[chunks.length - 1]!;
+    // 模板 q1 必须是避让别名 #bmx1，而不是与真实 key 冲突的 #1。
+    expect(instruction).toContain('"q1":"#bmx1"');
+    expect(instruction).not.toContain('"q1":"#1"');
+    for (const c of chunks) expect(Buffer.byteLength(c, 'utf8')).toBeLessThanOrEqual(2900);
+    // 提交模板：网关把 #bmx1 还原成长 key；core 校验通过。
+    const { checkAskFormValues } = await import('../src/core/ask-form.js');
+    const template = JSON.parse(instruction.match(/(\{"q0"[\s\S]*?\})/)![1]!);
+    const resolved = resolveAskFormAliases(snap, JSON.stringify(template));
+    expect(resolved).toBeTruthy();
+    const checked = checkAskFormValues(snap.ask.questions as any, JSON.parse(resolved!));
+    expect(checked.ok).toBe(true);
+    // 约束选择路径也能识别避让别名。
+    const choiceSnap = { ...snap, ask: { ...snap.ask, questions: [snap.ask.questions[1]] } };
+    expect(parseConstrainedTextAnswer(choiceSnap as any, '#bmx1')).toEqual([[longKey]]);
+  });
+
+  it('真实 /stop 提前写 result 的未派发任务补齐 interrupted 终态字段', async () => {
+    const dir = makeDir();
+    const reply = vi.fn(async () => {});
+    const b = new WecomBridge({
+      botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice'],
+      transport: { reply, send: vi.fn(async () => {}), sendCard: vi.fn(async () => {}) },
+      core: { trigger: vi.fn(), result: vi.fn(), interrupt: vi.fn(async () => {}) },
+      policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true, topicAgent: agentConfig }),
+    } as any);
+    const taskMsg = topicMsg('p1', 'm-task', '排队任务', 'alice', 'r1');
+    const route = b.routeForMessage(taskMsg);
+    b.state.tasks.tstop = {
+      message: taskMsg, route, streamId: 'tstop', createdAt: 1,
+      request: { target: {} },
+    } as any; // 未派发：无 sessionId/triggerId/dispatchAttempted，未 delivered
+    b.save();
+    // 真实 /stop：off-lane stopBesideTheLane 先收口，lane stopCommand 再处理。
+    await b.receive(topicMsg('p1', 'm-stop', '/stop', 'alice', 'r-stop'));
+    await new Promise(r => setTimeout(r, 10));
+    const task = b.state.tasks.tstop;
+    expect(task.stopRequested).toBe(true);
+    expect(task.result).toBe('任务已停止。');
+    expect(task.turnTerminalState).toBe('interrupted');
+    expect(task.completedAt).toBeTruthy();
+    expect(task.terminalSeq).toBeGreaterThan(0);
+    // 下一 tick 交付时工单聚合应判 waiting（而非 done）。
+    b.state.topicTickets = { 'topic-1': [{
+      ticketId: 'T-1', topicId: 'topic-1', postId: 'p1', title: 't', status: 'open',
+      createdAt: 1, updatedAt: 1, lastRoutedAt: 1,
+    }] };
+    task.delivered = true;
+    await b.auxiliaryCards(task);
+    expect(b.state.topicTickets!['topic-1'][0]!.status).toBe('waiting');
+    void reply;
+    rmSync(dir, { recursive: true, force: true });
   });
 });

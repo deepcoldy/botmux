@@ -76,10 +76,7 @@ async function renewSession(bridge: WecomBridge, task: Task): Promise<boolean> {
     return true;
   }
   if (attachmentsGone(task)) {
-    task.result = ATTACHMENTS_EXPIRED;
-    task.turnTerminalState = 'failed';
-    task.completedAt = Date.now();
-    bridge.stampTerminalSeq(task);
+    bridge.settleLocalTerminal(task, ATTACHMENTS_EXPIRED, 'failed');
     bridge.save();
     return false;
   }
@@ -90,10 +87,7 @@ async function renewSession(bridge: WecomBridge, task: Task): Promise<boolean> {
     policy,
   });
   if ('refusal' in repository) {
-    task.result = repository.refusal;
-    task.turnTerminalState = 'failed';
-    task.completedAt = Date.now();
-    bridge.stampTerminalSeq(task);
+    bridge.settleLocalTerminal(task, repository.refusal, 'failed');
     bridge.save();
     return false;
   }
@@ -139,10 +133,7 @@ async function dispatchTurn(bridge: WecomBridge, task: Task): Promise<TriggerRes
         }
         return undefined;
       }
-      task.result = TURN_REJECTED;
-      task.turnTerminalState = 'failed';
-      task.completedAt = Date.now();
-      bridge.stampTerminalSeq(task);
+      bridge.settleLocalTerminal(task, TURN_REJECTED, 'failed');
       bridge.save();
       return undefined;
     }
@@ -338,10 +329,7 @@ function joinRouteSession(bridge: WecomBridge, task: Task): 'ready' | 'wait' {
   // 锁检查先于「目标已相等」短路：冻结目标正是被锁会话的存量任务也不能
   // 直接派发（现有写锁路径在提交点已保证不构造该共存态，这里是纵深防御）。
   if (sessionId && bridge.state.sessionLocks?.[sessionId]) {
-    task.result = '会话已暂停或管理操作尚未确认，请先在Dashboard恢复或检查会话。';
-    task.turnTerminalState = 'failed';
-    task.completedAt = Date.now();
-    bridge.stampTerminalSeq(task);
+    bridge.settleLocalTerminal(task, '会话已暂停或管理操作尚未确认，请先在Dashboard恢复或检查会话。', 'failed');
     bridge.save();
     return 'wait';
   }
@@ -385,10 +373,7 @@ function retargetTo(bridge: WecomBridge, task: Task, sessionId: string): void {
  */
 async function dispatchTask(bridge: WecomBridge, task: Task): Promise<Exclude<TaskStep, 'endTick'>> {
   if (attachmentsGone(task)) {
-    task.result = ATTACHMENTS_EXPIRED;
-    task.turnTerminalState = 'failed';
-    task.completedAt = Date.now();
-    bridge.stampTerminalSeq(task);
+    bridge.settleLocalTerminal(task, ATTACHMENTS_EXPIRED, 'failed');
     bridge.save();
     return 'nextTask';
   }
@@ -402,10 +387,7 @@ async function dispatchTask(bridge: WecomBridge, task: Task): Promise<Exclude<Ta
   // authoritative trigger id, after which followTurn interrupts it — this is the
   // master "lost response then stop" K3 invariant (wecom-bridge durable tests).
   if (task.stopRequested && !task.dispatchAttempted) {
-    task.result = '任务已停止。';
-    task.turnTerminalState = 'interrupted';
-    task.completedAt = Date.now();
-    bridge.stampTerminalSeq(task);
+    bridge.settleLocalTerminal(task, '任务已停止。', 'interrupted');
     bridge.save();
     return 'nextTask';
   }
@@ -423,10 +405,7 @@ async function dispatchTask(bridge: WecomBridge, task: Task): Promise<Exclude<Ta
   }
   if (!response.ok || !response.target?.sessionId || !response.triggerId) {
     if (!response.ok) {
-      task.result = TURN_REJECTED;
-      task.turnTerminalState = 'failed';
-      task.completedAt = Date.now();
-      bridge.stampTerminalSeq(task);
+      bridge.settleLocalTerminal(task, TURN_REJECTED, 'failed');
       bridge.save();
       return 'nextTask';
     }

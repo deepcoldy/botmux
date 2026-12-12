@@ -68,24 +68,20 @@ async function markTopicDone(bridge: WecomBridge, task: Task): Promise<void> {
       if (!siblingActive) {
         // 终态聚合只写一次。终态/撤销/停止必须全部来自【同一个最近终态任务】，
         // 不能再 OR 当前收尾任务（较早任务的旧 stop/revoke 会覆盖较新成功）。
-        // 排序决胜：持久单调 terminalSeq → completedAt → createdAt → 在 state.tasks
-        // 中的插入顺序（同毫秒、无 seq 的本地终态也能确定性地让后受理者胜出）。
-        const orderIndex = new Map<Task, number>();
-        Object.values(bridge.state.tasks).forEach((t, i) => orderIndex.set(t, i));
-        const rankTerminal = (a: Task, b: Task): number => {
-          // 两端都有单调序号时它是权威终态次序；只有一端有（升级前旧任务或漏盖
-          // 章的本地出口）时不能让序号绝对优先，回退到时间/受理次序，避免旧成功
-          // 凭序号压过更晚的本地失败。
-          if (a.terminalSeq != null && b.terminalSeq != null) {
-            return b.terminalSeq - a.terminalSeq;
-          }
-          return (b.completedAt ?? 0) - (a.completedAt ?? 0)
-            || (b.createdAt ?? 0) - (a.createdAt ?? 0)
-            || (orderIndex.get(b) ?? 0) - (orderIndex.get(a) ?? 0);
-        };
+        // 用【单一、对所有任务一致】的全序键，避免 pairwise 比较器按「这一对有
+        // 哪些字段」切换规则而产生非传递排序（三任务排列时赢家随插入顺序变）：
+        //   1) completedAt 主序（真实终态墙钟；所有终态出口都已写）
+        //   2) terminalSeq 同毫秒决胜（持久单调；缺省 0）
+        //   3) createdAt
+        //   4) streamId 升序做最终唯一决胜 —— 不依赖 state.tasks 插入顺序，
+        //      因此无论任务在记录里如何排列，赢家恒定。
+        const rankTerminal = (a: Task, b: Task): number =>
+          (b.completedAt ?? 0) - (a.completedAt ?? 0)
+          || (b.terminalSeq ?? 0) - (a.terminalSeq ?? 0)
+          || (b.createdAt ?? 0) - (a.createdAt ?? 0)
+          || (a.streamId < b.streamId ? 1 : a.streamId > b.streamId ? -1 : 0);
         const latestTerminal = [...siblings].sort(rankTerminal)[0] ?? task;
-        // summary 取最近一条非空结果，决胜规则与终态一致（含 terminalSeq），
-        // 否则同毫秒时旧失败文案会因稳定排序覆盖较新成功正文。
+        // summary 取最近一条非空结果，决胜规则与终态完全一致。
         const latestWithResult = [...siblings]
           .filter(other => other.result)
           .sort(rankTerminal)[0];

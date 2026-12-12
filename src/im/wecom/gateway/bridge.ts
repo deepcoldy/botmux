@@ -318,6 +318,19 @@ export class WecomBridge {
     task.terminalSeq = seq;
   }
 
+  /**
+   * 所有「本地直接终结」出口（真实 /stop 提前写 result、锁/仓储/trigger 拒绝、
+   * 附件失效等）的统一收口：一次性写全 result + 终态 + completedAt + 单调 seq，
+   * 避免某个入口只写 result 而让 tick 跳过收尾，导致工单误判 done/贴 DONE。
+   * 调用方负责随后 save()。
+   */
+  settleLocalTerminal(task: Task, result: string, terminalState: 'failed' | 'interrupted'): void {
+    task.result = result;
+    task.turnTerminalState = terminalState;
+    task.completedAt = Date.now();
+    this.stampTerminalSeq(task);
+  }
+
   enqueue<T>(fn: () => Promise<T>): Promise<T> {
     // Instantiated explicitly so Function.prototype.call keeps the type parameter.
     return (stateStore.enqueue<T>).call(this, fn);

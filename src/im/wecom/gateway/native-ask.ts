@@ -243,6 +243,51 @@ function truncateAskUtf8(text: string, maxBytes: number): string {
   return out + ellipsis;
 }
 
+/**
+ * 第 oi 项（0-based）的紧凑位置别名。优先 `#N`，但必须不与任何真实 option key
+ * 冲突（例如真实 key 恰好是 `#1`）；冲突时改用带命名空间的 `#bmxN` 并继续校验，
+ * 保证渲染器生成的别名在该题选项内唯一且可被 mapAskOptionToken 还原。
+ */
+export function optionIndexAlias(oi: number, options: ReadonlyArray<{ key: string }>): string {
+  const n = oi + 1;
+  const numeric = `#${n}`;
+  if (!options.some(o => o.key === numeric)) return numeric;
+  for (let suffix = 0; ; suffix += 1) {
+    const token = `#bmx${n}${suffix === 0 ? '' : `_${suffix}`}`;
+    if (!options.some(o => o.key === token)) return token;
+  }
+}
+
+type AskOptionLike = { key: string; label?: string };
+type AskQuestionLike = { options?: ReadonlyArray<AskOptionLike> };
+
+/**
+ * 把一个文本 token 映射回真实 option key。顺序很关键：
+ * 1) 精确 key / label 优先 —— 即使 token 长得像别名（真实 key 就是 `#2`），
+ *    也必须命中该真实选项，不能按位置改写；
+ * 2) 紧凑别名 `#N` / 避让命名空间 `#bmxN[_k]`；
+ * 3) A-Z 位置别名。裸数字一律不映射（保护 allowCustom 的数字自由答案）。
+ * 无法映射返回 null。
+ */
+export function mapAskOptionToken(q: AskQuestionLike, token: string): string | null {
+  if (!q.options?.length) return null;
+  const exactKey = q.options.find(o => o.key === token);
+  if (exactKey) return exactKey.key;
+  const exactLabel = q.options.find(o => o.label === token || (o.label ?? '').trim() === token.trim());
+  if (exactLabel) return exactLabel.key;
+  const alias = /^#bmx(\d{1,3})(?:_\d+)?$/.exec(token) ?? /^#(\d{1,3})$/.exec(token);
+  if (alias) {
+    const opt = q.options[Number(alias[1]) - 1];
+    if (opt) return opt.key;
+  }
+  const upper = token.toUpperCase();
+  if (/^[A-Z]$/.test(upper)) {
+    const byLetter = q.options[upper.charCodeAt(0) - 65];
+    if (byLetter) return byLetter.key;
+  }
+  return null;
+}
+
 function askInstruction(snapshot: NativeGatewayAskSnapshot, hasForm: boolean, questionCount: number, hasBeyondZ: boolean): string {
   const askId = snapshot.ask.askId;
   const base = hasForm
@@ -266,9 +311,8 @@ function askQuestionLines(q: NativeGatewayAskSnapshot['ask']['questions'][number
   if (q.options?.length) {
     q.options.forEach((o, oi) => {
       const letter = oi < 26 ? String.fromCharCode(65 + oi) : null;
-      // 第 27 项起的可逆紧凑别名：#序号。超长 key 直接展示会撑破 3000 字节平台
-      // 上限；别名经 parseConstrainedTextAnswer 映射回真实 key，不截断 key。
-      const alias = `#${oi + 1}`;
+      // 第 27 项起/超长 key 的可逆紧凑别名（避让真实 key）；解析精确 key 优先。
+      const alias = optionIndexAlias(oi, q.options ?? []);
       let selector = letter ?? o.key;
       // 先按「key + 标签」实测字节；放不下标签时，超长 key 退化为紧凑别名。
       const labelBudget = ASK_LINE_MAX_BYTES - askUtf8Bytes(`   ${selector}. `) - 2;
@@ -357,10 +401,10 @@ function formJsonTemplate(questions: ReadonlyArray<{ input?: { type?: string }; 
       values[`q${i}`] = '文字';
       return;
     }
-    // 超长 key 无法在平台字节上限内原样展示/回填：模板给可提交的 #1 紧凑别名，
-    // 网关提交 core 前用 resolveAskFormAliases 映射回真实 key（不截断 key）。
+    // 超长 key 无法在平台字节上限内原样展示/回填：模板给可提交的紧凑别名
+    // （避让真实 key），网关提交 core 前用 resolveAskFormAliases 映回真实 key。
     values[`q${i}`] = askUtf8Bytes(firstKey) > FORM_KEY_EXAMPLE_MAX_BYTES
-      ? `#1`
+      ? optionIndexAlias(0, q.options ?? [])
       : truncateAskUtf8(firstKey, FORM_KEY_EXAMPLE_MAX_BYTES);
   });
   return JSON.stringify(values);
@@ -382,26 +426,22 @@ export function resolveAskFormAliases(snapshot: NativeGatewayAskSnapshot, rawAns
   const questions = snapshot.ask.questions;
   let changed = false;
   const out: Record<string, unknown> = { ...(obj as Record<string, unknown>) };
-  const mapToken = (q: (typeof questions)[number], token: string): string => {
-    const m = /^#(\d{1,3})$/.exec(token);
-    if (!m || !q.options?.length) return token;
-    const opt = q.options[Number(m[1]) - 1];
-    if (opt) {
-      changed = true;
-      return opt.key;
-    }
-    return token;
-  };
   for (const key of Object.keys(out)) {
     const m = /^q(\d+)$/.exec(key);
     if (!m) continue;
     const q = questions[Number(m[1])];
     if (!q?.options?.length) continue;
+    const resolve = (token: string): string => {
+      const resolved = mapAskOptionToken(q, token);
+      // 仅当别名被改写成另一个真实 key 时才算改写（精确 key 原样保留）。
+      if (resolved && resolved !== token) changed = true;
+      return resolved ?? token;
+    };
     const value = out[key];
     if (typeof value === 'string') {
-      out[key] = mapToken(q, value);
+      out[key] = resolve(value);
     } else if (Array.isArray(value)) {
-      out[key] = value.map(item => (typeof item === 'string' ? mapToken(q, item) : item));
+      out[key] = value.map(item => (typeof item === 'string' ? resolve(item) : item));
     }
   }
   return changed ? JSON.stringify(out) : null;
@@ -425,31 +465,9 @@ export function parseConstrainedTextAnswer(
   const segments = rawAnswer.trim().split(/[,，;；\n]+/).map(s => s.trim()).filter(Boolean);
   if (!segments.length) return null;
 
-  const mapToken = (q: (typeof questions)[number], token: string): string | null => {
-    // 只要题有选项，就允许把字母/key/标签映射成 choose（混合题型里某题
-    // allowCustom:true 也可能只选了合法选项；core 的 choose 不拒绝该选择）。
-    if (!q.options?.length) return null;
-    // 先精确匹配 key / label：单字母 key（如选项 [{key:'b'},{key:'a'}]，
-    // 用户回 `a`）必须命中 key='a' 的选项，不能被 A→第 1 项的位置别名抢走。
-    const exactKey = q.options.find(o => o.key === token);
-    if (exactKey) return exactKey.key;
-    const exactLabel = q.options.find(o => o.label === token || o.label.trim() === token.trim());
-    if (exactLabel) return exactLabel.key;
-    // 第 27 项起的紧凑序号别名必须带 #（#N）。裸数字不做位置别名，避免把
-    // allowCustom 题里用户的数字自由答案（如 1）误当成第一个选项。
-    const indexAlias = /^#(\d{1,3})$/.exec(token);
-    if (indexAlias) {
-      const byIndex = q.options[Number(indexAlias[1]) - 1];
-      if (byIndex) return byIndex.key;
-    }
-    // 仅在没有精确命中时才用 A-Z 位置别名。
-    const upper = token.toUpperCase();
-    if (/^[A-Z]$/.test(upper)) {
-      const byLetter = q.options[upper.charCodeAt(0) - 65];
-      if (byLetter) return byLetter.key;
-    }
-    return null;
-  };
+  const mapToken = (q: (typeof questions)[number], token: string): string | null =>
+    // 统一走共享映射：精确 key/label 优先，其次 #N/#bmxN 别名，最后 A-Z。
+    mapAskOptionToken(q, token);
 
   // 多题且段数=题数：逐题位置映射。
   if (questions.length > 1 && segments.length === questions.length) {
