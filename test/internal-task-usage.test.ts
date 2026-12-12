@@ -47,6 +47,10 @@ it('joins local child attempt to its durable worker session/native session witho
  worker.acceptControl(offer,'a'.repeat(64));const [claim]=worker.claimOffers();worker.completeStart(claim);
  const result=await exportInternalTaskUsage({...options(f),isLocalApp:()=>true,getSession:id=>({larkAppId:id==='session'?'main':'remote',cliSessionId:id==='session'?'native-parent':'native-child'})});
  expect(result.associations.find(a=>a.role==='child')).toMatchObject({appId:'remote',taskId:'t',attempt:1,planRevision:1,sessionId:claim.sessionId,nativeSessionId:'native-child',coverage:'ledger_observation_only'});
+ const unavailable=await exportInternalTaskUsage({...options(f),isLocalApp:()=>{throw new Error('internal_source_host_unavailable');}});
+ expect(unavailable.warnings).toContain('deployment_unavailable:remote');
+ expect(unavailable.associations.find(a=>a.role==='parent')).toMatchObject({deployment:'local',nativeSessionId:'native-parent'});
+ expect(unavailable.associations.find(a=>a.role==='child')).toMatchObject({deployment:'unknown',sessionId:null,coverage:'deployment_unknown',observedLedgerDeltas:null});
 });
 it('merges metadata-only remote host checkpoints once without a parent wake, credentials or model-call inference',async()=>{
  const f=fixture(),remoteDir=mkdtempSync(join(tmpdir(),'remote-host-usage-'));dirs.push(remoteDir);
@@ -65,6 +69,9 @@ it('merges metadata-only remote host checkpoints once without a parent wake, cre
  expect(listener).not.toHaveBeenCalled();expect(f.runtime.readyEpoch(f.parentTaskId)).toBe(epoch);
  const result=await exportInternalTaskUsage(options(f));expect(result.observedTotals?.inputTokens).toBe(20);expect(result.observedTotals?.records).toBe(1);
  expect(result.associations.find(a=>a.role==='child')).toMatchObject({sessionId:claim.sessionId,nativeSessionId:'native-remote',coverage:'remote_host_observation_only'});
+ const migrated=await exportInternalTaskUsage({...options(f),isLocalApp:()=>{throw new Error('internal_source_host_unavailable');}});
+ expect(migrated.associations.find(a=>a.role==='child')).toMatchObject({deployment:'unknown',observedLedgerDeltas:{inputTokens:20}});
+ expect(migrated.observedTotals).toEqual(result.observedTotals);
  expect(f.runtime.acceptReport({...wire,eventId:'forged',payload:{...wire.payload,credential:'forbidden'}},'c'.repeat(64))).toBe('rejected');
  expect(f.runtime.acceptReport({...wire,eventId:'wrong-producer',sourceAppId:'other'},'d'.repeat(64))).toBe('rejected');
  expect(f.runtime.acceptReport({...wire,eventId:'later-missing',payload:{...summary,snapshotAt:summary.snapshotAt+1,coverage:'unavailable',observed:null}},'e'.repeat(64))).toBe('processed');

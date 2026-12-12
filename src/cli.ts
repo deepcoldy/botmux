@@ -13616,11 +13616,16 @@ async function cmdSend(
   } | undefined;
   if (originSessionId) {
     const imOrigin = resolveVcMeetingImTurnOrigin(originSession, originTurnId);
+    // A host-accepted parent wake carries its own attempt. Preserve that
+    // attempt for the IM ledger, without claiming a meeting delivery receipt.
+    const internalWake = originTurnId?.startsWith('trg_runas_internal_') && originSession?.larkAppId
+      && !originSession.vcMeetingReceiver && new (await import('./core/internal-parent-wait.js')).InternalParentWaitStore(resolveDataDir())
+        .isAcceptedWake({ larkAppId: originSession.larkAppId, sessionId: originSessionId, turnId: originTurnId, dispatchAttempt: originDispatchAttempt });
     const managedOrigin: VcMeetingManagedSendOrigin = {
       receiverSessionId: originSessionId,
       receiverSession: !!originSession?.vcMeetingReceiver,
       turnId: originTurnId,
-      dispatchAttempt: originDispatchAttempt,
+      dispatchAttempt: internalWake ? undefined : originDispatchAttempt,
       currentImTurnOrigin: imOrigin,
     };
     const decision = evaluateVcMeetingManagedSend(resolveDataDir(), managedOrigin);

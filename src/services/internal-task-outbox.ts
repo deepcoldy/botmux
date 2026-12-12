@@ -114,7 +114,7 @@ export class InternalTaskOutbox {
         ?? runtime.freezeActionPayload(action.parentTaskId, action.id, await this.options.prepareOffer(task, action));
     }
     if (!current()) return;
-    const rootId = await transport.ensureTopic(action.parentTaskId, task.spec.taskId, action.planRevision, action.attempt);
+    const rootId = await transport.ensureTopic(action.parentTaskId, task.spec.taskId, action.planRevision, action.attempt, task.spec);
     // A cancellation may race topic creation. Do not publish an obsolete OFFER.
     if (!current()) return;
     if (action.kind === 'offer') runtime.bindExecutionRoute(action.parentTaskId, task.spec.taskId, action.planRevision, action.attempt,
