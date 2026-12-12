@@ -1,0 +1,561 @@
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { fetchGroupsNamesSnapshot } from './groups-api.js';
+import { previewMarkdownHtml } from './preview-markdown.js';
+import { copyText } from './clipboard.js';
+import type { TraceDetail, TraceList, TraceRow } from '../../services/oncall-trace-view.js';
+import { tracePromptKeys, tracePromptLimit, type TracePromptKey, type TracePrompts } from '../../utils/oncall-trace-prompts.js';
+import { suggestOncallTraceDir } from '../../utils/oncall-trace-path.js';
+import type { BotDefaultsRow } from './bot-defaults.js';
+import { useOncallWrite } from './oncall-request.js';
+import { DropdownField } from './field-controls.js';
+import { OncallSheet } from './oncall-workbench.js';
+import { useT } from './react-hooks.js';
+import { formatBytes } from './update-action.js';
+
+type Settings = NonNullable<BotDefaultsRow['defaultOncall']>;
+type Props = { bot: BotDefaultsRow; browser: string };
+const endpoint = (bot: BotDefaultsRow) => '/api/bots/' + encodeURIComponent(bot.larkAppId) + '/oncall-self-improvement/traces';
+
+// Keep every dynamic label reachable as a complete literal key so the
+// dashboard i18n guard can verify it and a new enum value fails loudly.
+const PROMPT_LABEL_KEY: Record<TracePromptKey, string> = {
+  initial: 'ocTrace.prompts.initial',
+  followUp: 'ocTrace.prompts.followUp',
+  guidance: 'ocTrace.prompts.guidance',
+};
+const PROMPT_HINT_KEY: Record<TracePromptKey, string> = {
+  initial: 'ocTrace.prompts.initialHint',
+  followUp: 'ocTrace.prompts.followUpHint',
+  guidance: 'ocTrace.prompts.guidanceHint',
+};
+const SIGNAL_KIND_KEY: Record<'trigger' | 'root' | 'parent' | 'forward', string> = {
+  trigger: 'ocTrace.signal.trigger',
+  root: 'ocTrace.signal.root',
+  parent: 'ocTrace.signal.parent',
+  forward: 'ocTrace.signal.forward',
+};
+const RANGE_KEY = {
+  '0': 'ocTrace.range0', '1': 'ocTrace.range1', '7': 'ocTrace.range7', '30': 'ocTrace.range30',
+} as const;
+type TraceError = 'owner' | 'unavailable';
+const TRACE_ERROR_KEY: Record<TraceError, string> = { owner: 'ocTrace.owner', unavailable: 'ocTrace.unavailable' };
+const EMPTY_KEY = { empty: 'ocTrace.empty', off: 'ocTrace.off' } as const;
+const EMPTY_HINT_KEY = { empty: 'ocTrace.emptyHint', off: 'ocTrace.offHint' } as const;
+
+function useTraceRead<T>({ bot, browser }: Props, active: boolean, query = '') {
+  const [data, setData] = useState<T>();
+  const [error, setError] = useState<'' | TraceError>('');
+  const [revision, setRevision] = useState(0);
+  const url = endpoint(bot) + query;
+  const dir = bot.defaultOncall?.enabled && bot.defaultOncall.traceDir;
+  useEffect(() => {
+    setData(undefined);
+    setError('');
+    if (!active || !dir) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void fetch(url, { headers: { 'x-botmux-oncall-browser': browser }, signal }).then(async res => {
+      if (!res.ok) throw new Error(res.status === 403 ? 'owner' : 'unavailable');
+      const value = await res.json();
+      if (!signal.aborted) setData(value);
+    }).catch(e => { if (!signal.aborted) setError(e.message === 'owner' ? 'owner' : 'unavailable'); });
+    return () => controller.abort();
+  }, [active, browser, url, dir, revision]);
+  return { data, error, refresh: () => setRevision(r => r + 1) };
+}
+
+type PromptSnapshot = {
+  prompts: TracePrompts;
+  defaults: TracePrompts;
+  revision: string;
+  command: string;
+};
+
+function TracePromptEditor(props: Props & { initial: PromptSnapshot; reload(): void }) {
+  const tr = useT();
+  const write = useOncallWrite(props.browser);
+  const [saved, setSaved] = useState(props.initial);
+  const [draft, setDraft] = useState(saved.prompts);
+  const [field, setField] = useState<TracePromptKey>('initial');
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [conflict, setConflict] = useState(false);
+  const changed = tracePromptKeys.some(key => draft[key].trim() !== saved.prompts[key]);
+  const invalid = (key: TracePromptKey) => !draft[key].trim() || draft[key].length > tracePromptLimit;
+  function edit(value: string) {
+    setDraft(prev => ({ ...prev, [field]: value }));
+    if (!conflict) setNotice('');
+  }
+  async function save() {
+    if (busy || !changed || conflict || tracePromptKeys.some(invalid)) return;
+    setBusy(true);
+    setNotice('');
+    try {
+      const { ok, body } = await write('PUT', endpoint(props.bot), { prompts: draft, revision: saved.revision });
+      if (body?.error === 'configuration_changed') {
+        setConflict(true);
+        setNotice('ocTrace.prompts.conflict');
+      } else if (!ok || !body?.ok || !body.prompts || !body.revision) {
+        setNotice(body?.error === 'owner_required' ? 'ocTrace.owner' : 'ocTrace.saveError');
+      } else {
+        setSaved(body);
+        setDraft(body.prompts);
+        setNotice('ocTrace.prompts.saved');
+      }
+    } catch { setNotice('ocTrace.saveError'); }
+    finally { setBusy(false); }
+  }
+  return <div className="oc-prompt-editor">
+    <div className="oc-prompt-select" role="group" aria-label={tr('ocTrace.prompts.title')}>
+      {tracePromptKeys.map(key => <button type="button" key={key} aria-pressed={field === key}
+        data-prompt={key} onClick={() => setField(key)}>
+        {tr(PROMPT_LABEL_KEY[key])}
+        {draft[key].trim() !== saved.prompts[key] && <i aria-label={tr('ocTrace.prompts.dirty')} />}
+      </button>)}
+    </div>
+    <div className="oc-prompt-caption">
+      <span>{tr(PROMPT_HINT_KEY[field])}</span>
+      <button type="button" className="oc-link" data-action="reset-trace-prompt"
+        disabled={busy || draft[field] === saved.defaults[field]} onClick={() => edit(saved.defaults[field])}>
+        {tr('ocTrace.prompts.reset')}
+      </button>
+    </div>
+    {field === 'guidance' && <pre>{saved.command}</pre>}
+    <textarea key={field} value={draft[field]} aria-label={tr(PROMPT_LABEL_KEY[field])}
+      data-input="tracePrompt" disabled={busy} spellCheck={false} rows={field === 'followUp' ? 3 : 6}
+      aria-invalid={invalid(field)} onChange={e => edit(e.target.value)} />
+    <div className="oc-prompt-help">
+      <span>{tr('ocTrace.prompts.help')}</span>
+      <span>{draft[field].length} / {tracePromptLimit}</span>
+    </div>
+    <div className="oc-prompt-footer">
+      <div aria-live="polite">
+        {notice && <span role={notice === 'ocTrace.prompts.saved' ? 'status' : 'alert'}>{tr(notice)}</span>}
+        {!notice && tracePromptKeys.some(invalid) && <span role="alert">{tr('ocTrace.prompts.invalid', { limit: tracePromptLimit })}</span>}
+        {!notice && !tracePromptKeys.some(invalid) && <span>{tr(draft[field].trim() === saved.defaults[field] ? 'ocTrace.prompts.default' : 'ocTrace.prompts.custom')}</span>}
+      </div>
+      {conflict ? <button type="button" className="btn-sm" onClick={props.reload}>{tr('ocTrace.prompts.reload')}</button>
+        : <button type="button" className="btn-sm btn-primary" data-action="save-trace-prompts"
+          disabled={!changed || busy || tracePromptKeys.some(invalid)} onClick={() => void save()}>{tr('ocTrace.prompts.save')}</button>}
+    </div>
+  </div>;
+}
+
+function TracePromptSettings(props: Props) {
+  const tr = useT();
+  const [opened, setOpened] = useState(false);
+  const { data, error, refresh } = useTraceRead<PromptSnapshot>(props, opened, '?prompts=1');
+  return <details className="oc-prompts" onToggle={e => { if (e.currentTarget.open) setOpened(true); }}>
+    <summary>{tr('ocTrace.prompts.advanced')}<span>{tr('ocTrace.prompts.title')}</span></summary>
+    {error ? <button type="button" className="oc-link" onClick={refresh}>{tr(TRACE_ERROR_KEY[error])} · {tr('oncallBoard.refresh')}</button>
+      : data?.prompts && data.defaults && data.revision
+        ? <TracePromptEditor {...props} initial={data} reload={refresh} />
+        : <small role="status">{tr(data ? 'ocTrace.unavailable' : 'ocTrace.loading')}</small>}
+  </details>;
+}
+
+export function TraceSettings(props: Props & { usage?: TraceList; saved(value: Settings): void }) {
+  const tr = useT();
+  const { bot, browser } = props;
+  const write = useOncallWrite(browser);
+  const settings = bot.defaultOncall!;
+  const data = props.usage;
+  const [enabled, setEnabled] = useState(!!settings.traceDir);
+  const [dir, setDir] = useState(settings.traceDir || suggestOncallTraceDir(settings.workingDir || ''));
+  const [bytedcli, setBytedcli] = useState(settings.traceBytedcli === true);
+  const [days, setDays] = useState(settings.traceRetentionDays || 0);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+  const changed = (enabled && bytedcli !== (settings.traceBytedcli === true)) ||
+    (enabled ? dir.trim() : '') !== (settings.traceDir || '') || (enabled ? days : 0) !== (settings.traceRetentionDays || 0);
+  async function save() {
+    if (busy || (enabled && !dir.trim())) return;
+    if (enabled && days && !window.confirm(tr('ocTrace.confirm', { days }))) return;
+    setBusy(true);
+    setNotice('');
+    try {
+      const { ok, body } = await write('PUT', endpoint(bot), {
+        ...(enabled && bytedcli !== (settings.traceBytedcli === true) ? { traceBytedcli: bytedcli } : {}),
+        traceDir: enabled ? dir.trim() : '', days: enabled ? days : 0, confirmExpiry: enabled && !!days,
+      });
+      if (!ok || !body?.ok || !body.defaultOncall) {
+        setNotice(tr(body?.error === 'control_csrf_invalid' ? 'workspaceAgents.error.control_csrf_invalid'
+          : body?.error === 'owner_required' ? 'ocTrace.owner' : 'ocTrace.saveError'));
+        return;
+      }
+      if (enabled && bytedcli !== (settings.traceBytedcli === true) && body.traceBytedcli !== bytedcli) {
+        setNotice(tr('botDefaults.oncallTraceBytedcliUnconfirmed'));
+        return;
+      }
+      props.saved(body.defaultOncall);
+    } catch { setNotice(tr('ocTrace.saveError')); }
+    finally { setBusy(false); }
+  }
+  return <section className="oc-trace-settings" data-oc-section="traces">
+    <label className="toggle-row">
+      <input type="checkbox" data-input="traceEnabled" checked={enabled} disabled={busy} onChange={e => { setEnabled(e.target.checked); setNotice(''); }} />
+      <span className="switch" aria-hidden="true" /><span className="toggle-tx"><strong>{tr('ocTrace.record')}</strong>
+        <small>{tr('ocTrace.hint')}</small></span>
+    </label>
+    {enabled && <>
+      <div className="oc-path">
+        <label><span>{tr('botDefaults.oncallTraceDirField')}</span>
+          <input type="text" value={dir} data-input="oncallTraceDir" disabled={busy} onChange={e => setDir(e.target.value)} />
+        </label>
+        <button type="button" className="btn-sm" data-action="suggest-oncall-trace-dir" disabled={busy}
+          onClick={() => setDir(suggestOncallTraceDir(settings.workingDir || ''))}>{tr('botDefaults.oncallTraceDirSuggest')}</button>
+      </div>
+      <label className="toggle-row" data-input="oncallTraceBytedcliRow">
+        <input type="checkbox" data-input="oncallTraceBytedcli" checked={bytedcli} disabled={busy}
+          onChange={event => setBytedcli(event.currentTarget.checked)} />
+        <span className="switch" aria-hidden="true" />
+        <span className="toggle-tx"><strong>{tr('botDefaults.oncallTraceBytedcli')}</strong>
+          <small>{tr('botDefaults.oncallTraceBytedcliHelp')}</small></span>
+      </label>
+      <div className="oc-storage">
+        <span>{tr('ocTrace.retention')}</span>
+        <DropdownField dataInput="traceDays" ariaLabel={tr('ocTrace.retention')} value={String(days)} disabled={busy}
+          options={[0,7,30,90].map(value => ({ value: String(value), label: value ? tr('ocTrace.days', { days: value }) : tr('ocTrace.forever') }))}
+          onChange={value => setDays(Number(value))} />
+        {data && <small>{tr('ocTrace.usage')} {data.sizePartial ? '≥ ' : ''}{formatBytes(data.bytes)}</small>}
+      </div>
+      {days > 0 && <small>{tr('ocTrace.expiry', { days })}</small>}
+    </>}
+    {changed && <div className="oc-actions">
+      <span role="alert">{notice}</span>
+      <button type="button" className="btn-sm btn-primary" disabled={busy || (enabled && !dir.trim())} data-action="save-traces"
+        onClick={() => void save()}>{tr('botDefaults.save')}</button>
+    </div>}
+    {settings.traceDir && <div hidden={!enabled}><TracePromptSettings bot={bot} browser={browser} /></div>}
+  </section>;
+}
+
+function timestamp(iso: string): string {
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return '—';
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return [date.getFullYear(), pad(date.getMonth() + 1), pad(date.getDate())].join('-') + ' ' +
+    [date.getHours(), date.getMinutes(), date.getSeconds()].map(pad).join(':');
+}
+
+function CopyValue({ value, short, path }: { value: string; short?: boolean; path?: boolean }) {
+  const tr = useT();
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 1800);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  const label = tr(copied ? 'ocTrace.copied' : path ? 'ocTrace.copyPath' : 'ocTrace.copy');
+  return <span className="oc-copy-value">
+    <code title={value}>{short ? value.slice(0, 12) : value}</code>
+    <button type="button" aria-label={label} title={label} className="oc-link"
+      onClick={async e => setCopied(await copyText(value, label, e.currentTarget))}>
+      {path ? label : <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+        <path d={copied ? 'M3 10l5 5L17 5' : 'M7 7h10v10H7z M13 5V3H3v10h2'} strokeLinejoin="round" strokeLinecap="round" />
+      </svg>}
+    </button>
+  </span>;
+}
+
+function TraceText({ text }: { text: string }) {
+  // Add breathing room to long, unformatted paragraphs. Leave structured Markdown alone.
+  let display = text;
+  if (text.length > 180 && !/[\n\r`*#<>_\[\]]/.test(text)) {
+    const split = text.search(/。(?=.{42})/u);
+    if (split > 60) display = text.slice(0, split + 1) + '\n\n' + text.slice(split + 1);
+  }
+  if (!/^[ \t]*(?:```|~~~)/m.test(text)) {
+    display = display.replace(/^([-+*] )([\p{L}\p{N}.\- ]{2,28})(：|: )/gmu, '$1**$2**$3');
+  }
+  // Keep links opt-in and block remote image loads, including in model-generated notes.
+  return <div className="oc-trace-text" dangerouslySetInnerHTML={{ __html: previewMarkdownHtml(display) }} />;
+}
+
+const glyphs = {
+  back: 'M20 12H4m7-7-7 7 7 7',
+  prev: 'm14 6-6 6 6 6', next: 'm10 6 6 6-6 6',
+  chat: 'M21 11.5a9 9 0 0 1-9 9 10 10 0 0 1-4-.85L3 21l1.4-4.7A9 9 0 1 1 21 11.5Z M8 10h8 M8 14h5',
+  pulse: 'M2 12h5l3-8 4 16 3-8h5',
+  spark: 'M10 4c1 6 2 7 8 8-6 1-7 2-8 8-1-6-2-7-8-8 6-1 7-2 8-8Zm9-2v6m-3-3h6m-3 11v4m-2-2h4',
+  note: 'M5 3h14a1 1 0 0 1 1 1v12l-5 5H5a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Zm10 18v-5h5M8 8h8M8 12h5',
+  box: 'M3 7 12 2l9 5v10l-9 5-9-5V7Zm0 0 9 5 9-5m-9 5v10M8 5l9 5',
+  info: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 11v5m0-9v.5',
+};
+
+function Glyph({ name }: { name: keyof typeof glyphs }) {
+  return <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" stroke="currentColor" fill="none"
+    strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d={glyphs[name]} /></svg>;
+}
+
+function OriginalInput({ origin, quote }: { origin: NonNullable<TraceDetail['origin']>; quote?: string }) {
+  const tr = useT();
+  const [expanded, setExpanded] = useState(!quote);
+  return <section className="oc-origin">
+    <h4><Glyph name="chat" />{tr('ocTrace.signal.origin')}<small>{tr('ocTrace.messages', { n: origin.length })}</small></h4>
+    {quote && !expanded && <blockquote>{quote}</blockquote>}
+    {expanded && origin.map(signal => <div className="oc-source" key={signal.messageId}>
+      <div className="oc-source-heading">
+        <strong>{tr(SIGNAL_KIND_KEY[signal.kind])}</strong>
+        {signal.time && <time>{timestamp(new Date(Number(signal.time) * (signal.time.length === 10 ? 1000 : 1)).toISOString())}</time>}
+      </div>
+      {(signal.text || !signal.attachments?.length) &&
+        <div className="oc-source-body">{signal.text
+          ? signal.text.split(/^```(?:PLAIN_TEXT|text)\r?\n([\s\S]*?)\r?\n```[ \t]*\r?$/gim)
+              .map((part, i) => i % 2 ? <span key={i}>{part}</span> : part)
+          : tr('ocTrace.signal.gap')}</div>}
+      {signal.truncated && <small>{tr('ocTrace.signal.cut')}</small>}
+      {signal.attachments?.map((name, index) => <small key={index}>{name}</small>)}
+      <CopyValue value={signal.messageId} />
+    </div>)}
+    {quote && <button type="button" aria-expanded={expanded} className="oc-link" onClick={() => setExpanded(!expanded)}>
+      {tr(expanded ? 'ocTrace.collapse' : 'ocTrace.expand')}<Glyph name="next" />
+    </button>}
+  </section>;
+}
+
+function SessionFacts({ data, group }: { data: TraceDetail; group: string }) {
+  const tr = useT();
+  const { row } = data;
+  return <section className="oc-facts">
+    <h4><Glyph name="info" />{tr('ocTrace.context')}</h4>
+    <dl>
+      {row.topic && <div><dt>{tr('ocTrace.group')}</dt><dd>{group}</dd></div>}
+      <div><dt>{tr('ocTrace.started')}</dt><dd>{timestamp(row.createdAt)}</dd></div>
+      {data.closedAt && <div><dt>{tr('ocTrace.ended')}</dt><dd>{timestamp(data.closedAt)}</dd></div>}
+      <div><dt>CLI</dt><dd>{data.cli || '—'}</dd></div>
+      {data.model && <div><dt>{tr('ocTrace.model')}</dt><dd>{data.model}</dd></div>}
+      {row.bytes != null && <div><dt>{tr('ocTrace.usage')}</dt><dd>{formatBytes(row.bytes)}</dd></div>}
+    </dl>
+    <details className="oc-context">
+      <summary>{tr('ocTrace.directories')}</summary>
+      <h5>{tr('ocTrace.groupId')}</h5><CopyValue value={row.chatId} />
+      <h5>{tr('ocTrace.id')}</h5><CopyValue value={row.sessionId} />
+      <h5>{tr('oncallBoard.directory')}</h5><code>{data.workingDir || '—'}</code>
+      <h5>{tr('ocTrace.path')}</h5><CopyValue value={data.path} path />
+    </details>
+  </section>;
+}
+
+function Environment({ data }: { data: TraceDetail }) {
+  const tr = useT();
+  const skills = (entries: TraceDetail['skills']) => <dl className="oc-versions">{entries.map((item, i) =>
+    <div key={i}><dt>{item.name}</dt><dd>{item.hash ? <CopyValue value={item.hash} short /> : '—'}</dd></div>)}</dl>;
+  return <details className="oc-environment">
+    <summary><Glyph name="box" />{tr('ocTrace.environment')}</summary>
+    {data.snapshotAt && <small>{tr('ocTrace.launch')} · {timestamp(data.snapshotAt)}</small>}
+    {data.partial && <small>{tr('ocTrace.partial')}</small>}
+    <h5>{tr('ocTrace.git')}</h5>
+    {!data.repos.length && <small>{tr('ocTrace.noGit')}</small>}
+    {data.repos.map((repo, i) => <div className="oc-repo" key={i}>
+      <strong>{repo.root.split('/').pop()}</strong>
+      <dl>
+        <div><dt>{tr('ocTrace.remote')}</dt><dd>{repo.remote ? <CopyValue value={repo.remote} /> : '—'}</dd></div>
+        <div><dt>{tr('ocTrace.branch')}</dt><dd>{repo.branch || '—'}</dd></div>
+        <div><dt>Commit</dt><dd>{repo.head ? <CopyValue value={repo.head} short /> : '—'}</dd></div>
+        <div><dt>{tr('ocTrace.tree')}</dt><dd>{repo.dirty == null ? '—' : tr(repo.dirty ? 'ocTrace.dirty' : 'ocTrace.clean')}</dd></div>
+      </dl>
+    </div>)}
+    <h5>{tr('ocTrace.skills')}</h5>
+    {!!data.skills.length && skills(data.skills)}
+    {!data.skills.length && !data.userSkills.length && <small>{tr('ocTrace.noSkills')}</small>}
+    {!!data.userSkills.length && <details>
+      <summary>{tr('ocTrace.userSkills', { count: data.userSkills.length })}</summary>
+      {skills(data.userSkills)}
+    </details>}
+  </details>;
+}
+
+function TraceMetadata(props: Props & {
+  row: TraceRow; group: string; inline: boolean; close(): void;
+  index: number; count: number; move(offset: number): void;
+}) {
+  const tr = useT();
+  const { row, group, index, count, move } = props;
+  const { data, error } = useTraceRead<TraceDetail>(props, true, '?' + new URLSearchParams({ session: row.sessionId }));
+  const { summary, origin } = data ?? {};
+  const title = row.topic || group;
+  const source = !!origin?.length && <OriginalInput origin={origin} quote={summary?.quote} />;
+  const body = <div className="oc-trace-info">
+    {error && <p role="alert">{tr(TRACE_ERROR_KEY[error])}</p>}
+    {!data && !error && <p role="status">{tr('ocTrace.loading')}</p>}
+    {data && <>
+      <div className="oc-report">
+        {summary || source ? <>
+          <section className="oc-observation">
+            <h4><Glyph name="pulse" />{tr('ocTrace.signal.observation')}</h4>
+            {summary?.signal ? <TraceText text={summary.signal} /> : <small>{tr('ocTrace.signal.noObservation')}</small>}
+          </section>
+          <section className="oc-diagnosis">
+            <h4><Glyph name="spark" />{tr('ocTrace.signal.finding')}</h4>
+            {summary?.finding ? <TraceText text={summary.finding} /> : <small>{tr('ocTrace.signal.noFinding')}</small>}
+          </section>
+          {summary?.problem && <details className="oc-findings" open={!summary.finding || undefined}>
+            <summary><Glyph name="note" />{tr('ocTrace.signal.legacy')}</summary>
+            <TraceText text={summary.problem} />
+          </details>}
+        </> : <SessionFacts data={data} group={group} />}
+        {summary?.notes && <details className="oc-notes" open={props.inline || undefined}>
+          <summary><Glyph name="note" />{tr('ocTrace.signal.notes')}</summary>
+          <TraceText text={summary.notes} />
+        </details>}
+      </div>
+      <aside>
+        {source}
+        {(summary || source) && <SessionFacts data={data} group={group} />}
+        <Environment data={data} />
+      </aside>
+    </>}
+  </div>;
+  if (!props.inline) return <OncallSheet title={title} close={props.close}>{body}</OncallSheet>;
+  return <article className="oc-reading" aria-label={title}>
+    <header>
+      <button type="button" className="oc-link oc-back" title={tr('ocTrace.back')} aria-label={tr('ocTrace.back')} onClick={props.close}>
+        <Glyph name="back" />
+      </button>
+      <div className="oc-subject">
+        <h3>{title}</h3>
+        <div>{row.topic && group + ' · '}<time dateTime={row.createdAt}>{timestamp(row.createdAt).slice(0,16)}</time>
+          {' · '}{tr('ocTrace.turns', { n: row.turnCount })}</div>
+      </div>
+      <div className="oc-pager">
+        <span aria-live="polite">{index + 1} / {count}</span>
+        <button type="button" className="oc-link" disabled={!index} aria-label={tr('ocTrace.prev')} title={tr('ocTrace.prev')} onClick={() => move(-1)}>
+          <Glyph name="prev" />
+        </button>
+        <button type="button" className="oc-link" disabled={index >= count - 1} aria-label={tr('ocTrace.next')} title={tr('ocTrace.next')} onClick={() => move(1)}>
+          <Glyph name="next" />
+        </button>
+      </div>
+    </header>
+    {body}
+  </article>;
+}
+
+export function TraceViewer(props: Props & {
+  active: boolean; expand: boolean; setup(): void;
+  children(usage?: TraceList): ReactNode;
+}) {
+  const tr = useT();
+  const { bot } = props;
+  const enabled = !!(bot.defaultOncall?.enabled && bot.defaultOncall.traceDir);
+  const { data, error, refresh } = useTraceRead<TraceList>(props, props.active && enabled);
+  const [expanded, setExpanded] = useState(props.expand || !enabled);
+  useEffect(() => { if (props.expand) setExpanded(true); }, [props.expand]);
+  const card = useRef<HTMLElement>(null);
+  const [wide, setWide] = useState(false);
+  const [selected, select] = useState<string>();
+  useEffect(() => { select(undefined); }, [props.active, bot.larkAppId]);
+  useEffect(() => {
+    const el = card.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(([entry]) => setWide(entry.contentRect.width >= 780));
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  const [group, setGroup] = useState('');
+  const [range, setRange] = useState('0');
+  const [limit, setLimit] = useState(15);
+  const rows = data?.rows ?? [];
+  const [resolved, setResolved] = useState<Map<string, string>>(new Map());
+  useEffect(() => {
+    if (!props.active || !data?.rows.some(r => !r.restricted && (!r.chatName || r.chatName === r.chatId))) return;
+    let current = true;
+    void fetchGroupsNamesSnapshot().then(snapshot => {
+      if (current) setResolved(new Map(snapshot.chats.flatMap(c => c.name ? [[c.chatId, c.name] as const] : [])));
+    }, () => { /* The local archive remains usable when the group directory is offline. */ });
+    return () => { current = false; };
+  }, [props.active, data]);
+  const names = new Map<string, string>();
+  for (const r of rows) {
+    if (r.chatName && r.chatName !== r.chatId) names.set(r.chatId, r.chatName);
+    else if (!names.has(r.chatId)) names.set(r.chatId, (!r.restricted && resolved.get(r.chatId)) ||
+      tr('ocTrace.unnamedGroup', { id: r.chatId.slice(-4) }));
+  }
+  const groupName = (r: TraceRow) => names.get(r.chatId) || tr('oncallBoard.traces');
+  const cutoff = Number(range) ? Date.now() - Number(range) * 86400000 : 0;
+  const filtered = rows.filter(r => (!group || r.chatId === group) && Date.parse(r.createdAt) >= cutoff);
+  const empty = enabled ? 'empty' : 'off';
+  const readable = filtered.filter(r => !r.restricted);
+  const index = readable.findIndex(r => r.sessionId === selected);
+  const row = readable[index];
+  const inline = !!row && wide;
+  function openReader(target: TraceRow) {
+    select(target.sessionId);
+    if (!wide) return;
+    requestAnimationFrame(() => {
+      const el = card.current;
+      if (!el) return;
+      el.querySelector<HTMLElement>('.oc-back')?.focus({ preventScroll: true });
+      if (el.getBoundingClientRect().top < 120) el.scrollIntoView({ block: 'start' });
+    });
+  }
+  function closeReader() {
+    select(undefined);
+    if (!wide) return;
+    const i = filtered.indexOf(row);
+    setLimit(n => Math.max(n, i + 1));
+    requestAnimationFrame(() => {
+      const button = card.current?.querySelectorAll<HTMLButtonElement>('.oc-session')[i];
+      button?.focus({ preventScroll: true });
+      button?.scrollIntoView({ block: 'nearest' });
+    });
+  }
+  const reader = props.active && row && <TraceMetadata {...props} key={row.sessionId} row={row} inline={inline}
+    group={groupName(row)} close={closeReader} index={index} count={readable.length}
+    move={offset => openReader(readable[index + offset])} />;
+  return <section ref={card} className="oc-card oc-traces" data-reading={inline || undefined} onKeyDown={e => {
+    if (inline && e.key === 'Escape' && !e.defaultPrevented) closeReader();
+  }}>
+    <header hidden={inline}>
+      <h3>{tr('oncallBoard.traces')}{data && <span className="oc-badge">{tr('ocTrace.sessions', { n: filtered.length })}</span>}</h3>
+      {!!rows.length && (<div className="oc-filters">
+        <DropdownField dataInput="traceGroup" ariaLabel={tr('ocTrace.groups')} value={group} searchable={names.size > 6}
+          options={[{ value: '', label: tr('ocTrace.groups') }, ...Array.from(names, ([value, label]) => ({ value, label }))]} onChange={id => { select(undefined); setGroup(id); }} />
+        <DropdownField dataInput="traceTime" ariaLabel={tr('ocTrace.time')} value={range}
+          options={(['0','1','7','30'] as const).map(value => ({ value, label: tr(RANGE_KEY[value]) }))} onChange={days => { select(undefined); setRange(days); }} />
+      </div>)}
+      <div className="oc-actions">
+        {enabled && <button type="button" className="oc-link" onClick={refresh}>{tr('oncallBoard.refresh')}</button>}
+        {bot.defaultOncall?.enabled && <button type="button" className="oc-link" aria-expanded={expanded} aria-controls="oc-record-settings"
+          onClick={() => setExpanded(!expanded)}>{tr('ocTrace.settings')}
+          <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d={expanded ? 'M4 10l4-4 4 4' : 'M4 6l4 4 4-4'} fill="none" stroke="currentColor" strokeWidth="1.5" /></svg>
+        </button>}
+      </div>
+    </header>
+    {bot.defaultOncall?.enabled && <div id="oc-record-settings" hidden={inline || !expanded}>{props.children(data)}</div>}
+    {error && <p role="alert">{tr(TRACE_ERROR_KEY[error])}</p>}
+    {!data && enabled && !error && <p role="status">{tr('ocTrace.loading')}</p>}
+    {((!enabled && (!bot.defaultOncall?.enabled || !expanded)) || (data && !rows.length)) && <div className="oc-blank">
+      <span className="oc-symbol"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+        <path d="M2 12h5l3-8 4 16 3-8h5" strokeLinejoin="round" strokeLinecap="round" /></svg></span>
+      <strong>{tr(EMPTY_KEY[empty])}</strong><small>{tr(EMPTY_HINT_KEY[empty])}</small>
+      {!bot.defaultOncall?.enabled && <button type="button" className="btn-sm" onClick={props.setup}>{tr('botDefaults.oncallV2ChooseDirectory')}</button>}
+    </div>}
+    {!!rows.length && !inline && <div className="oc-trace-list">
+      {!filtered.length && <div className="oc-blank">{tr('ocTrace.noMatch')}<button type="button" className="oc-link"
+        onClick={() => { setGroup(''); setRange('0'); }}>{tr('ocTrace.clear')}</button></div>}
+      {filtered.slice(0, limit).map(r => <button type="button" className="oc-session" key={r.sessionId}
+        disabled={r.restricted} title={r.restricted ? tr('ocTrace.protected') : undefined} onClick={() => openReader(r)}>
+        <span className="oc-session-icon"><Glyph name="chat" /></span>
+        <span className="oc-session-name">
+          <strong>{r.topic || groupName(r)}</strong>
+          {(r.signal || r.problem) && <small className="oc-problem">{r.signal || r.problem}</small>}
+          <small>{r.topic && groupName(r) + ' · '}<time dateTime={r.createdAt}>{timestamp(r.createdAt)}</time></small>
+        </span>
+        <span className="oc-session-stats">{tr('ocTrace.turns', { n: r.turnCount })}
+          <span>{r.bytes == null ? '—' : formatBytes(r.bytes)}</span>
+        </span>
+        {r.restricted ? <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4"
+          role="img" aria-label={tr('ocTrace.protected')}>
+          <rect x="3" y="7" width="10" height="7" rx="1.5" /><path d="M5 7V5a3 3 0 0 1 6 0v2" />
+        </svg> : <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="m6 3 5 5-5 5" fill="none" stroke="currentColor" strokeWidth="1.5" />
+        </svg>}
+      </button>)}
+      {filtered.length > limit && <button type="button" className="oc-link" onClick={() => setLimit(l => l + 25)}>{tr('ocTrace.more')}</button>}
+    </div>}
+    {reader}
+    {!inline && data?.partial && <small>{tr('ocTrace.limited')}</small>}
+  </section>;
+}

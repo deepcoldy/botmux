@@ -1,12 +1,16 @@
 import type { ParsedCloseResidual } from '../core/close-residual.js';
 import { hasBlockingTurnDeliveryBlock } from '../core/session-task-status.js';
-export const AUTO_CLEANUP_HOUR_OPTIONS = [24, 72, 168] as const;
+export const AUTO_CLEANUP_HOUR_OPTIONS = [24, 72, 168, 336, 720] as const;
 /** Zero means every eligible idle/dormant row, without an age filter. */
 export const IDLE_CLEANUP_HOUR_OPTIONS = [1, ...AUTO_CLEANUP_HOUR_OPTIONS, 0] as const;
 export type IdleCleanupHours = typeof IDLE_CLEANUP_HOUR_OPTIONS[number];
 
 export function idleCleanupHoursLabel(hours: IdleCleanupHours): string {
-  return hours === 0 ? 'All' : hours === 168 ? '7d' : `${hours}H`;
+  if (hours === 0) return 'All';
+  if (hours === 168) return '7d';
+  if (hours === 336) return '14d';
+  if (hours === 720) return '30d';
+  return `${hours}H`;
 }
 
 export interface IdleCleanupSessionRow {
@@ -41,8 +45,8 @@ const OPTIONS = new Set<number>(IDLE_CLEANUP_HOUR_OPTIONS);
 export function parseIdleCleanupHours(value: unknown): IdleCleanupHours | null {
   if (typeof value !== 'number' && typeof value !== 'string') return null;
   const text = typeof value === 'string' ? value.trim() : undefined;
-  if (text !== undefined && !/^(0|1|24|72|168|7d|all)$/.test(text)) return null;
-  const normalized = text === 'all' ? 0 : text === '7d' ? 168 : Number(value);
+  if (text !== undefined && !/^(0|1|24|72|168|336|720|7d|14d|30d|all)$/.test(text)) return null;
+  const normalized = text === 'all' ? 0 : text === '7d' ? 168 : text === '14d' ? 336 : text === '30d' ? 720 : Number(value);
   if (!Number.isFinite(normalized) || !OPTIONS.has(normalized)) return null;
   return normalized as IdleCleanupHours;
 }

@@ -11,7 +11,7 @@ function observed(samples:UsageLedgerSample[]) {
   cacheReadTokens:samples.reduce((n,r)=>n+r.cacheReadTokens,0),cacheCreateTokens:samples.reduce((n,r)=>n+r.cacheCreateTokens,0),
   costCny:samples.every(r=>r.costCny!==null)?samples.reduce((n,r)=>n+r.costCny!,0):null};
 }
-interface Association {role:'parent'|'child';appId:string;sessionId:string|null;nativeSessionId:string|null;taskId?:string;attempt?:number;planRevision?:number;deployment:'local'|'remote';hostUsage?:InternalHostUsageSummary;}
+interface Association {role:'parent'|'child';appId:string;sessionId:string|null;nativeSessionId:string|null;taskId?:string;attempt?:number;planRevision?:number;deployment:'local'|'remote'|'unknown';hostUsage?:InternalHostUsageSummary;}
 /** Read-only task correlation, reusing the existing ledger parser and durable
  * host identities. Settlement deltas are not model-request instrumentation. */
 export async function exportInternalTaskUsage(input:{dataDir:string;appId:string;hostId:string;parentTaskId:string;control:InternalTaskControl;runtime:InternalTaskRuntimeStore;
@@ -25,10 +25,14 @@ export async function exportInternalTaskUsage(input:{dataDir:string;appId:string
  const native=(id:string,appId:string)=>{try{const s=(input.getSession??sessionStore.getSession)(id);return s?.larkAppId===appId?s.cliSessionId??null:null;}catch{warnings.push('native_session_lookup_unavailable');return null;}};
  const associations:Association[]=[{role:'parent',appId:input.appId,sessionId:origin.sessionId,nativeSessionId:native(origin.sessionId,input.appId)??waits[0]?.execution.nativeSessionId??null,deployment:'local'}];
  for(const execution of input.runtime.executionFacts(input.parentTaskId)){
-  const local=input.isLocalApp(execution.producerId);
-  const binding=local?readInternalWorkerBindings(input.dataDir,execution.producerId,input.appId,input.parentTaskId).find(b=>b.offer.taskId===execution.taskId&&b.offer.attempt===execution.attempt&&b.offer.planRevision===execution.revision):undefined;
+  // Historical producers may have moved or been disabled. Never infer a
+  // local binding from a failed lookup or discard unrelated observations.
+  let deployment:Association['deployment'];
+  try { deployment=input.isLocalApp(execution.producerId)?'local':'remote'; }
+  catch { deployment='unknown'; warnings.push('deployment_unavailable:'+execution.producerId); }
+  const binding=deployment==='local'?readInternalWorkerBindings(input.dataDir,execution.producerId,input.appId,input.parentTaskId).find(b=>b.offer.taskId===execution.taskId&&b.offer.attempt===execution.attempt&&b.offer.planRevision===execution.revision):undefined;
   associations.push({role:'child',appId:execution.producerId,sessionId:binding?.sessionId??execution.usage?.sessionId??null,nativeSessionId:binding?native(binding.sessionId,execution.producerId):execution.usage?.nativeSessionId??null,hostUsage:execution.usage,
-   taskId:execution.taskId,attempt:execution.attempt,planRevision:execution.revision,deployment:local?'local':'remote'});
+   taskId:execution.taskId,attempt:execution.attempt,planRevision:execution.revision,deployment});
  }
  const identities=new Set(associations.filter(a=>a.sessionId&&a.deployment==='local').map(a=>`${a.appId}\0${a.sessionId}`)),samples:UsageLedgerSample[]=[];
  const since=milestones.acceptedAt??waits.map(w=>w.preparedAt).sort((a,b)=>a-b)[0]??null;
@@ -36,8 +40,8 @@ export async function exportInternalTaskUsage(input:{dataDir:string;appId:string
  if(since!==null){try{const report=await queryUsageLedger({from:new Date(Math.min(since,now)).toISOString(),to:new Date(now+1).toISOString(),timeZone:'UTC'},
   {ledgerDirs:input.ledgerDirs,now:new Date(now),onSample:sample=>{if(identities.has(`${sample.bot}\0${sample.sessionId}`))samples.push(sample);}});coverage=report.coverage;}catch(error){warnings.push(error instanceof Error?error.message:'usage_ledger_unavailable');}}
  else warnings.push('historical_task_start_timestamp_missing');
- const remoteObserved=associations.filter(a=>a.deployment==='remote').flatMap(a=>a.hostUsage?.observed?[a.hostUsage.observed]:[]);
- const localObserved=observed(samples),parts=[...(localObserved?[localObserved]:[]),...remoteObserved];
+ const hostObserved=associations.filter(a=>a.deployment!=='local').flatMap(a=>a.hostUsage?.observed?[a.hostUsage.observed]:[]);
+ const localObserved=observed(samples),parts=[...(localObserved?[localObserved]:[]),...hostObserved];
  const combined=parts.length?{records:parts.reduce((n,p)=>n+p.records,0),inputTokens:parts.reduce((n,p)=>n+p.inputTokens,0),outputTokens:parts.reduce((n,p)=>n+p.outputTokens,0),cacheReadTokens:parts.reduce((n,p)=>n+p.cacheReadTokens,0),cacheCreateTokens:parts.reduce((n,p)=>n+p.cacheCreateTokens,0),costCny:parts.every(p=>p.costCny!==null)?parts.reduce((n,p)=>n+p.costCny!,0):null}:null;
  const phase=(name:string,from:number|null,to:number|null,sessionId=origin.sessionId)=>({phase:name,from,to,
   modelCalls:null,requestCoverage:'unknown' as const,observedLedgerDeltas:from===null||to===null?null:observed(samples.filter(s=>s.bot===input.appId&&s.sessionId===sessionId&&s.ts>=from&&s.ts<to))});
@@ -52,8 +56,8 @@ export async function exportInternalTaskUsage(input:{dataDir:string;appId:string
   measurement:{source:'usage-ledger',tokenSemantics:'uncached_input_plus_separate_cache_buckets',timestampSemantics:'ledger_settlement_not_model_request',modelCalls:null,requestCoverage:'unknown',zeroWaitTokenProof:'unknown',planningStart:'not_instrumented',phaseWindowSemantics:'per_wait_record_windows_not_additive'},
   window:{from:since,to:now},milestones,timeline,
   associations:associations.map(a=>({...a,attribution:a.role==='parent'?'session_window_may_include_other_turns':'dedicated_execution_session',
-   observedLedgerDeltas:a.deployment==='remote'?(a.hostUsage?.observed??null):observed(samples.filter(s=>s.bot===a.appId&&s.sessionId===a.sessionId)),
-   coverage:a.deployment==='remote'?(a.hostUsage?'remote_host_observation_only':'remote_host_summary_not_received'):a.sessionId?'ledger_observation_only':'execution_session_not_created'})),
+   observedLedgerDeltas:a.deployment!=='local'?(a.hostUsage?.observed??null):observed(samples.filter(s=>s.bot===a.appId&&s.sessionId===a.sessionId)),
+   coverage:a.deployment==='unknown'?'deployment_unknown':a.deployment==='remote'?(a.hostUsage?'remote_host_observation_only':'remote_host_summary_not_received'):a.sessionId?'ledger_observation_only':'execution_session_not_created'})),
   nativeWaitBindings:waits.map(w=>({planRevision:w.planRevision,turn:w.turn,execution:w.execution,phase:w.phase,wake:w.wake,preparedAt:w.preparedAt,terminalAt:w.terminalAt,delivery:w.delivery})),
   executionTimeline:input.runtime.executionFacts(input.parentTaskId).map(e=>({taskId:e.taskId,attempt:e.attempt,planRevision:e.revision,producerAppId:e.producerId,attemptedAt:e.attemptedAt??null,offeredAt:e.offeredAt??null,lastActivityAt:e.lastActivityAt??null,timedOutAt:e.timedOutAt??null})),
   observedTotals:combined,totalCoverage:'partial_observations_only',coverage,warnings};

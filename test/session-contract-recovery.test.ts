@@ -15,6 +15,7 @@ import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-har
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { loadWorkerPoolClosure, loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { freezeRuntimeHostEnv } from '../src/core/agent-runtime.js';
 
 const directories: string[] = [];
 const handles: Array<{ close(): void }> = [];
@@ -395,6 +396,17 @@ describe('hook signals from a CLI launched without a binding ID', () => {
     const replacement = s.controller.reserveBinding('binding-restarted', s.worker);
     expect(s.controller.nativeSignal(undefined, 'native-1')).toBeUndefined();
     expect(s.controller.nativeSignal('binding-restarted', 'native-1')).toEqual({ version: 2, runtime: replacement });
+  });
+  it('keeps that binding for a runtime-plugin launch whose env omits or forges it', () => {
+    const s = fixture();
+    const { operation } = s.controller.beginControl('restart'); s.controller.controlStarted(operation.operationId);
+    const replacement = s.controller.reserveBinding('binding-restarted', s.worker);
+    const host = { BOTMUX_RUNTIME_BINDING_ID: 'binding-restarted' };
+    for (const pluginEnv of [{ PATH: '/usr/bin' }, { BOTMUX_RUNTIME_BINDING_ID: 'binding-forged' }]) {
+      const env = freezeRuntimeHostEnv(pluginEnv, host);
+      expect(s.controller.nativeSignal(env.BOTMUX_RUNTIME_BINDING_ID, 'native-1')).toEqual({ version: 2, runtime: replacement });
+    }
+    expect(freezeRuntimeHostEnv({ BOTMUX_RUNTIME_BINDING_ID: 'binding-forged' }, {})).not.toHaveProperty('BOTMUX_RUNTIME_BINDING_ID');
   });
 });
 

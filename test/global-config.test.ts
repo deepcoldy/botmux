@@ -1114,11 +1114,31 @@ describe('global sessionCleanup config', () => {
     });
   });
 
+  it('keeps the 14-day (336h) threshold', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      sessionCleanup: { enabled: true, olderThanHours: 336 },
+    }));
+    expect(readGlobalConfig().sessionCleanup).toEqual({ enabled: true, olderThanHours: 336 });
+  });
+
+  it('keeps the 30-day (720h) threshold', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      sessionCleanup: { enabled: true, olderThanHours: 720 },
+    }));
+    expect(readGlobalConfig().sessionCleanup).toEqual({ enabled: true, olderThanHours: 720 });
+  });
+
   it('drops an unsupported olderThanHours but keeps the rest', () => {
     writeFileSync(globalConfigPath(), JSON.stringify({
       sessionCleanup: { enabled: true, olderThanHours: 12, intervalMinutes: 15 },
     }));
     expect(readGlobalConfig().sessionCleanup).toEqual({ enabled: true, intervalMinutes: 15 });
+
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      sessionCleanup: { enabled: true, olderThanHours: 100 },
+    }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().sessionCleanup).toEqual({ enabled: true });
   });
 
   it('drops a sub-floor intervalMinutes and floors a fractional one', () => {

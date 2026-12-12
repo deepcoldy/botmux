@@ -302,7 +302,7 @@ export interface WorkerConfig {
  *  "all"); never align the two — a 0 leaking into unattended sweeps means
  *  "close every eligible session". The invariant is
  *  AUTO_CLEANUP_HOUR_OPTIONS === SESSION_CLEANUP_HOUR_OPTIONS (unit-tested). */
-export const SESSION_CLEANUP_HOUR_OPTIONS = [24, 72, 168] as const;
+export const SESSION_CLEANUP_HOUR_OPTIONS = [24, 72, 168, 336, 720] as const;
 export type SessionCleanupHours = typeof SESSION_CLEANUP_HOUR_OPTIONS[number];
 /** Bounds for the check cadence. A 5-minute floor keeps a hand-edited config
  *  from turning the sweep into a hot loop; the default matches "once an hour". */
@@ -315,7 +315,7 @@ export interface SessionCleanupGlobalConfig {
   archiveCodex?: boolean;
   /** 定时自动清理空闲会话开关。缺省关闭 —— 不开启则完全保持既有（纯手动）行为。 */
   enabled?: boolean;
-  /** 空闲阈值（小时）。定时自动清理仅接受 24 / 72 / 168；手动清理按钮另提供
+  /** 空闲阈值（小时）。定时自动清理仅接受 24 / 72 / 168 / 336 / 720；手动清理按钮另提供
    *  1 与 0（全部）。缺省 168（7 天）。 */
   olderThanHours?: SessionCleanupHours;
   /** 检查频率（分钟）。缺省 60，最小 5（低于则回退到最小值）。 */
@@ -1188,8 +1188,8 @@ function readHostOverloadAlert(raw: unknown): HostOverloadAlertGlobalConfig | un
 
 /** Parse `sessionCleanup` from config. Whitelist known keys; drop invalid
  *  values so a hand-edited config degrades to defaults rather than crashing.
- *  `olderThanHours` accepts only the three scheduled-sweep thresholds
- *  24 / 72 / 168 — deliberately NOT the manual button's full set (which also
+ *  `olderThanHours` accepts only the scheduled-sweep thresholds
+ *  24 / 72 / 168 / 336 / 720 — deliberately NOT the manual button's full set (which also
  *  offers 1 and 0 = all); `intervalMinutes` is clamped to a 5-minute floor. The
  *  tick (dashboard/auto-cleanup.ts) layers defaults over whatever survives
  *  here. */
