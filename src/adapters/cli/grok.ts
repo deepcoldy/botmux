@@ -1,5 +1,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { detectGrokModelCapabilities } from './grok-model-catalog.js';
+import { capabilitySlugs } from './model-catalog-json.js';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { resolveCommand } from './registry.js';
 import { buildBotmuxSystemPromptText } from './shared-hints.js';
@@ -486,5 +488,10 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
       sessionStartCommand: sessionReadyHookCommand(),
     },
     modelChoices: CLI_MODEL_CHOICES['grok'],
+    detectModelCapabilities: detectGrokModelCapabilities,
+
+    async detectModels(): Promise<readonly string[] | null> {
+      return capabilitySlugs(await detectGrokModelCapabilities());
+    },
   };
 }
