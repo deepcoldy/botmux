@@ -73,6 +73,7 @@ it.each([true, false])('requires explicit confirmation when changing bytedcli ca
   const request = vi.fn(async (_method: string, _url: string, body: { traceBytedcli: boolean }) => ({
     ok: true, status: 200,
     body: {
+      ok: true,
       defaultOncall: { ...bot.defaultOncall!, ...(modern && body.traceBytedcli ? { traceBytedcli: true } : {}) },
       ...(modern ? { traceBytedcli: body.traceBytedcli } : {}),
     },
@@ -87,7 +88,7 @@ it.each([true, false])('requires explicit confirmation when changing bytedcli ca
   const save = () => act(async () => root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
   await save();
   expect(patchBot).not.toHaveBeenCalled();
-  expect(root.findAll(node => node.props.status?.text === t('botDefaults.oncallTraceBytedcliUnconfirmed')).length).toBeGreaterThan(0);
+  expect(root.findByProps({ 'data-status': '' }).children.join('')).toContain(t('botDefaults.oncallTraceBytedcliUnconfirmed'));
   modern = true;
   await save();
   expect(patchBot).toHaveBeenCalledTimes(1);
