@@ -34,18 +34,32 @@ it('only sent or host-observed executions expire; receipt loss and late RESULT r
 it('new authenticated heartbeat extends liveness; duplicate and old sequence cannot', () => {
  vi.useFakeTimers(); vi.setSystemTime(1000);
  const {runtime,envelope} = fixture(); runtime.markActionDelivered('parent',runtime.pendingActions('parent')[0].id);
- vi.setSystemTime(1800); runtime.acceptReport(envelope,'a'.repeat(64));
- expect(runtime.expireExecutions('parent',2000,1000)).toBe(0);
- vi.setSystemTime(2600); runtime.acceptReport(envelope,'a'.repeat(64));
- runtime.acceptReport({...envelope,eventId:'different-id-same-seq'},'b'.repeat(64));
- expect(runtime.expireExecutions('parent',2800,1000)).toBe(1);
+ const sample={...envelope,seq:5,payload:{observedAt:60_000}};
+ vi.setSystemTime(60_800); runtime.acceptReport(sample,'a'.repeat(64));
+ expect(runtime.expireExecutions('parent',61_000,60_000)).toBe(0);
+ vi.setSystemTime(110_000); runtime.acceptReport(sample,'a'.repeat(64));
+ runtime.acceptReport({...sample,eventId:'different-id-same-seq'},'b'.repeat(64));
+ expect(runtime.expireExecutions('parent',120_000,60_000)).toBe(1);
+});
+it('stale or future heartbeats delivered before restart recovery cannot extend the lease', () => {
+ vi.useFakeTimers(); vi.setSystemTime(60_000);
+ const {runtime,envelope,dir}=fixture();
+ runtime.markActionDelivered('parent',runtime.pendingActions('parent')[0].id);
+ vi.setSystemTime(7_320_000);
+ const restored=new InternalTaskRuntimeStore(dir,'main');
+ for(const minute of [1,500]) {
+   const sample={...envelope,eventId:'hb-'+minute,seq:minute+4,payload:{observedAt:minute*60_000}};
+   expect(restored.acceptReport(sample,'a'.repeat(64))).toBe('processed');
+ }
+ expect(restored.expireExecutions('parent')).toBe(1);
+ expect(restored.pendingActions('parent').filter(a=>a.kind==='wake_review')).toHaveLength(1);
 });
 it('healthy two-hour waiting scans emit no wake', () => {
  vi.useFakeTimers(); vi.setSystemTime(1000);
  const {runtime,envelope} = fixture(); runtime.markActionDelivered('parent',runtime.pendingActions('parent')[0].id);
  for(let i=1;i<=120;i++) {
    vi.setSystemTime(1000+i*60_000);
-   runtime.acceptReport({...envelope,eventId:`hb-${i}`,seq:i},i.toString(16).padStart(64,'0'));
+   runtime.acceptReport({...envelope,eventId:`hb-${i}`,seq:i+4,payload:{observedAt:i*60_000}},i.toString(16).padStart(64,'0'));
    expect(runtime.expireExecutions('parent')).toBe(0);
  }
  expect(runtime.pendingActions('parent')).toEqual([]);

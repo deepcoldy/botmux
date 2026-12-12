@@ -9,6 +9,7 @@ import { readProcessStartIdentity } from '../utils/process-identity.js';
 import { attestInternalTaskWorkerExecution, internalTaskExecutionPrincipal, INTERNAL_TASK_AUTHORITY_SCHEMA, isInternalTaskAuthorityContext, type InternalTaskAuthorityContext, type InternalTaskExecutor } from '../services/internal-task-authority.js';
 import { parseAgentAliases, parseAlias, type ConnectorAgent } from './agent-template-selector.js';
 import { INTERNAL_TASK_CONTROL_ROUTE, type InternalTaskCaller } from './internal-task-control.js';
+import { LOCAL_SIGNAL_ROUTE, type createInternalSignalReceiver } from '../services/internal-task-local-signal.js';
 import { ensurePlaybookSkill, inspectPlaybookSkill } from '../services/oncall-improvement/playbook-skill.js';
 import { resolveEntryAgent, validateEntryAgent } from './resolve-entry-agent.js';
 import { getOncallImprovementRuntime, saveOncallImprovementConfig } from '../services/oncall-improvement/runtime.js';
@@ -2190,6 +2191,22 @@ ipcRoute('POST', MANAGED_ORIGIN_ATTEST_ROUTE, async (req, res) => {
 const requestBytedcliBrokers = new WeakMap<IncomingMessage, BytedcliBroker>();
 type InternalTaskControlHandler = (caller: InternalTaskCaller, command: unknown, session: DaemonSession, continuation?: { parentTaskId: string; planRevision: number }) => unknown | Promise<unknown>;
 const internalTaskControlHandlers = new Map<string, InternalTaskControlHandler>();
+const internalSignals = new Map<string, ReturnType<typeof createInternalSignalReceiver>>();
+export function setInternalSignalReceiver(appId: string, receiver: ReturnType<typeof createInternalSignalReceiver>) {
+  internalSignals.set(appId, receiver);
+  return () => { if (internalSignals.get(appId) === receiver) internalSignals.delete(appId); };
+}
+ipcRoute('POST', LOCAL_SIGNAL_ROUTE, async (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, {ok:false});
+  const receive = internalSignals.get(cachedLarkAppId);
+  if (!receive) return jsonRes(res, 404, {ok:false});
+  try {
+    const proof = await receive(req);
+    if (!proof) return jsonRes(res, 403, {ok:false});
+    res.setHeader('x-botmux-signal-proof', proof.signature);
+    res.end(proof.body);
+  } catch { return jsonRes(res, 503, {ok:false}); }
+});
 export function setInternalTaskControlHandler(appId: string, handler: InternalTaskControlHandler): void { internalTaskControlHandlers.set(appId, handler); }
 type InternalTaskReportHandler = (session: DaemonSession, report: unknown) => unknown | Promise<unknown>;
 const internalTaskReportHandlers = new Map<string, InternalTaskReportHandler>();

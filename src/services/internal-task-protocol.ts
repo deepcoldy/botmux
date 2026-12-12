@@ -6,6 +6,23 @@ export const INTERNAL_TASK_KINDS = [
   'OFFER', 'ACK', 'STARTED', 'HEARTBEAT', 'PROGRESS', 'RESULT', 'CANCEL', 'RECEIPT', 'PRESENCE', 'BLOCKED', 'RESUMED', 'USAGE', 'CONFIRMATION', 'STOPPED',
 ] as const;
 export type InternalTaskEventKind = typeof INTERNAL_TASK_KINDS[number];
+export const PRESENCE_TTL_MS = 3 * 60_000;
+export const EXECUTION_IDLE_MS = 5 * 60_000;
+
+/** Presence and heartbeat samples are frozen per UTC minute. A late retry
+ * cannot mint a fresh lease. Reject clocks more than a minute ahead, and
+ * never use a time later than the receiving host's own observation. */
+export function internalSampleTime(sample: unknown, now: number, ttl: number): number | undefined {
+  if (typeof sample !== 'number' || !Number.isSafeInteger(sample) || sample < 0
+    || sample > now + 60_000 || now - sample >= ttl) return;
+  return Math.min(sample, now);
+}
+
+export function heartbeatTime(event: InternalTaskEnvelope, now: number): number | undefined {
+  const at = event.payload.observedAt;
+  if (at !== (event.seq - 4) * 60_000) return;
+  return internalSampleTime(at, now, EXECUTION_IDLE_MS);
+}
 export interface InternalTaskEnvelope {
   version: 1;
   eventId: string;

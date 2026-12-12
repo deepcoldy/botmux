@@ -20,7 +20,9 @@ import { InternalParentExecutionAuthority } from './services/internal-parent-exe
 import { setInternalWorkerNativeReceiptHandler, validateInternalWorkerReport, reconcileInternalWorkerExecutions } from './services/internal-task-worker-runtime.js';
 import { launchInternalTaskSession } from './core/session-manager.js';
 import { notifyInternalWorkerNativeReceipt,notifyInternalWorkerSlotStopped,setInternalWorkerSlotStopHandler,isInternalWorkerNativeStopProof,reconcileInternalWorkerCancellation } from './services/internal-task-worker-runtime.js';
-import { findInternalTaskLocalBot, requireInternalTaskLocalBot } from './services/internal-task-local-bot.js';
+import { findInternalTaskLocalBot, localSignalPeer, requireInternalTaskLocalBot } from './services/internal-task-local-bot.js';
+import { createInternalSignalReceiver, tryInternalSignal } from './services/internal-task-local-signal.js';
+import { setInternalSignalReceiver } from './core/dashboard-ipc-server.js';
 import { InternalTaskExecutionAuthority } from './services/internal-task-execution-authority.js';
 import { InternalParentWaitStore, InternalParentWaitCoordinator, type InternalWaitOrigin, type InternalWaitTurn } from './core/internal-parent-wait.js';
 import { sendInternalParentPark } from './core/internal-parent-park-ipc.js';
@@ -41843,6 +41845,27 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         appId: cfg.larkAppId, fixedChatId: internalTaskIngressConfig.fixedChatId,
         peers: internalTaskIngressConfig.peers.filter(p => !!p.receiverOpenId).map(p => ({ appId: p.appId, openId: p.receiverOpenId! })),
       }, createLarkInternalTaskProvider(internalTaskIngressConfig.presentation));
+      const localSignals = {
+        appId: cfg.larkAppId, chatId: internalTaskIngressConfig.fixedChatId,
+        hostKey: () => loadDaemonIpcSecret(),
+        peer: (id: string) => localSignalPeer(cfg, id),
+        discover: (id: string) => {
+          const peer = findOnlineDaemon(id, config.session.dataDir);
+          return peer?.bootInstanceId ? {
+            larkAppId: peer.larkAppId, ipcPort: peer.ipcPort, bootInstanceId: peer.bootInstanceId,
+          } : undefined;
+        },
+      };
+      if (internalTaskIngressConfig.presentation === 'card' && desc.bootInstanceId) {
+        stopInternalTaskConsumers.push(setInternalSignalReceiver(cfg.larkAppId, createInternalSignalReceiver({
+          ...localSignals, bootInstanceId: desc.bootInstanceId,
+          persist: (event, fingerprint) => {
+            const outcome = internalTaskResources().inbox.accept(event, fingerprint);
+            internalTaskConsumer?.notifyAccepted();
+            return outcome;
+          },
+        })));
+      }
       hydrateInternalReport = envelope => hydrateInternalTaskResult(envelope,transport,
         join(config.session.dataDir,'internal-task-result-artifacts',cfg.larkAppId,createHash('sha256').update(envelope.eventId).digest('hex')));
       const publishWorkerUsage = async(sessionId:string) => {
@@ -41997,7 +42020,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
               && (task.status==='offered'||task.status==='running');
           }); } catch { logger.warn('[internal-task] bounded transport redelivery deferred'); }
           for (const report of controls.pendingReports()) {
-            try { await transport.sendEnvelope(report); controls.reportSent(report.eventId); }
+            try {
+              if (!await tryInternalSignal(report, localSignals)) await transport.sendEnvelope(report);
+              controls.reportSent(report.eventId);
+            }
             catch { logger.warn('[internal-task] worker report retained for reconciliation'); }
           }
         } finally { workerPumpBusy = false; }

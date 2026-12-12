@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, existsSync, readFileSync, readdirSync, unlinkSync
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { join } from 'node:path';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.js';
-import { INTERNAL_TASK_PREFIX, isInternalTaskEnvelope, isInternalTaskId, internalTaskEventKey, internalTaskFingerprint, type InternalTaskEnvelope } from './internal-task-protocol.js';
+import { INTERNAL_TASK_PREFIX, isInternalTaskEnvelope, isInternalTaskId, internalTaskEventKey, internalTaskFingerprint, type InternalTaskEnvelope, internalSampleTime, heartbeatTime, PRESENCE_TTL_MS } from './internal-task-protocol.js';
 
 type TerminalPolicy=(sessionId:string,turnId:string,workerGeneration:number)=>boolean;
 type InternalSlotStopProof={reason:'native_terminal'|'native_close'|'never_started';workerGeneration:number|null;turnId:string|null};
@@ -338,8 +338,9 @@ export class InternalTaskWorkerInbox {
         const previous=db.prepare('SELECT seq,payload FROM worker_presence WHERE app_id=?').get(envelope.sourceAppId) as {seq:number;payload:string}|undefined;
         const payload=JSON.stringify(p);
         if(previous?.seq===envelope.seq && previous.payload!==payload) return 'rejected';
-        if(!previous || previous.seq<envelope.seq) {db.prepare('INSERT INTO worker_presence(app_id,seq,received_at,payload) VALUES(?,?,?,?) ON CONFLICT(app_id) DO UPDATE SET seq=excluded.seq,received_at=excluded.received_at,payload=excluded.payload')
-          .run(envelope.sourceAppId,envelope.seq,Date.now(),payload);
+        const observedAt = internalSampleTime(envelope.seq * 60_000, Date.now(), PRESENCE_TTL_MS);
+        if(observedAt !== undefined && (!previous || previous.seq<envelope.seq)) {db.prepare('INSERT INTO worker_presence(app_id,seq,received_at,payload) VALUES(?,?,?,?) ON CONFLICT(app_id) DO UPDATE SET seq=excluded.seq,received_at=excluded.received_at,payload=excluded.payload')
+          .run(envelope.sourceAppId,envelope.seq,observedAt,payload);
         db.prepare("DELETE FROM worker_quarantine WHERE kind='presence' AND id=?").run(envelope.sourceAppId);}
       } else {
         const id = this.key(envelope), existing = db.prepare('SELECT * FROM controls WHERE id=?').get(id) as { root_id: string; chat_id: string; status: string; envelope: string | null } | undefined;
@@ -390,9 +391,23 @@ export class InternalTaskWorkerInbox {
   }
   observedPeers():Array<{appId:string;presence:{observedAt:number;expiresAt:number;online:boolean;running:number;capacity:number}}>{
     return this.store.transaction(db=>{
-      const rows=db.prepare("SELECT app_id,received_at,payload FROM worker_presence WHERE NOT EXISTS (SELECT 1 FROM worker_quarantine q WHERE q.kind='presence' AND q.id=worker_presence.app_id)").all() as Array<{app_id:string;received_at:number;payload:string}>;
+      const rows=db.prepare("SELECT app_id,seq,received_at,payload FROM worker_presence WHERE NOT EXISTS (SELECT 1 FROM worker_quarantine q WHERE q.kind='presence' AND q.id=worker_presence.app_id)").all() as Array<{app_id:string;seq:number;received_at:number;payload:string}>;
       const output:Array<{appId:string;presence:{observedAt:number;expiresAt:number;online:boolean;running:number;capacity:number}}>=[];
-      for(const r of rows){try{const p=JSON.parse(r.payload);if(!p||typeof p!=='object'||Array.isArray(p)||Object.keys(p).some(k=>!['online','running','capacity'].includes(k))||!Number.isSafeInteger(r.received_at)||r.received_at<0||r.received_at>Date.now()||!Number.isSafeInteger(r.received_at+180000)||typeof p.online!=='boolean'||!Number.isSafeInteger(p.running)||p.running<0||!Number.isSafeInteger(p.capacity)||p.capacity<1)throw new Error('invalid presence');output.push({appId:r.app_id,presence:{...p,observedAt:r.received_at,expiresAt:r.received_at+180000}});}catch{db.prepare("INSERT OR IGNORE INTO worker_quarantine VALUES('presence',?,'corrupt_presence')").run(r.app_id);}}
+      const now = Date.now();
+      for (const r of rows) {
+        try {
+          const p = JSON.parse(r.payload);
+          if (!p || typeof p !== 'object' || Array.isArray(p) || Object.keys(p).some(k => !['online','running','capacity'].includes(k))
+            || !Number.isSafeInteger(r.received_at) || r.received_at < 0 || r.received_at > now
+            || typeof p.online !== 'boolean' || !Number.isSafeInteger(p.running) || p.running < 0
+            || !Number.isSafeInteger(p.capacity) || p.capacity < 1) throw new Error('invalid presence');
+          // Also cap rows written by an older version at the sample time.
+          const sample = internalSampleTime(r.seq * 60_000, now, PRESENCE_TTL_MS);
+          if (sample === undefined) continue;
+          const observedAt = Math.min(sample, r.received_at);
+          if (observedAt + PRESENCE_TTL_MS > now) output.push({appId:r.app_id,presence:{...p,observedAt,expiresAt:observedAt+PRESENCE_TTL_MS}});
+        } catch { db.prepare("INSERT OR IGNORE INTO worker_quarantine VALUES('presence',?,'corrupt_presence')").run(r.app_id); }
+      }
       return output;
     });
   }
@@ -507,7 +522,22 @@ export class InternalTaskWorkerInbox {
   }
   pendingReports():InternalTaskEnvelope[]{return this.store.transaction(db=>{
     const rows=db.prepare('SELECT id,envelope FROM worker_reports WHERE sent=0 ORDER BY rowid').all() as Array<{id:string;envelope:string}>;const output:InternalTaskEnvelope[]=[];
-    for(const r of rows){try{const report=JSON.parse(r.envelope);if(!isInternalTaskEnvelope(report)||report.sourceAppId!==this.appId)throw new Error('invalid report');output.push(report);}catch{db.prepare('UPDATE worker_reports SET sent=2 WHERE id=?').run(r.id);db.prepare("INSERT OR IGNORE INTO worker_quarantine VALUES('report',?,'corrupt_report')").run(r.id);}}
+    const now = Date.now();
+    for (const r of rows) {
+      try {
+        const report = JSON.parse(r.envelope);
+        if (!isInternalTaskEnvelope(report) || report.sourceAppId !== this.appId) throw new Error('invalid report');
+        if ((report.kind === 'PRESENCE' && internalSampleTime(report.seq * 60_000, now, PRESENCE_TTL_MS) === undefined)
+          || (report.kind === 'HEARTBEAT' && heartbeatTime(report, now) === undefined)) {
+          db.prepare('UPDATE worker_reports SET sent=3 WHERE id=?').run(r.id); // expired, never acknowledged
+          continue;
+        }
+        output.push(report);
+      } catch {
+        db.prepare('UPDATE worker_reports SET sent=2 WHERE id=?').run(r.id);
+        db.prepare("INSERT OR IGNORE INTO worker_quarantine VALUES('report',?,'corrupt_report')").run(r.id);
+      }
+    }
     return output;
   });}
   reportSent(eventId: string): void { this.store.use(db => { db.prepare('UPDATE worker_reports SET sent=1 WHERE id=?').run(eventId); }); }

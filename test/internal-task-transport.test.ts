@@ -291,6 +291,7 @@ describe('durable worker controls', () => {
     expect(()=>restarted.queueReport(claim.sessionId,'STARTED',{})).toThrow('unavailable');
   });
   it('program heartbeat waits for native receipt, coalesces by minute and never claims execution from fork admission', () => {
+    vi.useFakeTimers();vi.setSystemTime(1100);
     const controls = new InternalTaskWorkerInbox(directory(),'cli_remote');
     controls.acceptControl(envelope(),'a'.repeat(64));const [claim]=controls.claimOffers();controls.completeStart(claim);
     reconcileInternalWorkerExecutions(controls,()=>({live:false,terminal:false,preparing:true}),1000);
@@ -322,17 +323,26 @@ describe('durable worker controls', () => {
     expect(controls.pendingReports().find(r=>r.kind==='RESULT')?.payload.sideEffect).toBe('unknown');
   });
   it('100 persistent heartbeat reports update host state without creating parent wake actions', () => {
+    vi.useFakeTimers();vi.setSystemTime(0);
     const dir=directory(),controls=new InternalTaskWorkerInbox(dir,'cli_remote'),runtime=new InternalTaskRuntimeStore(dir,'cli_main');
     runtime.transition({kind:'plan',parentTaskId:'parent',planRevision:1,eventId:'plan',tasks:[{taskId:'task',operationId:'read',producerId:'cli_remote',dependencies:[],inputDigest:'i',contractDigest:'c'}]});
     runtime.bindExecutionRoute('parent','task',1,1,{producerId:'cli_remote',chatId:'oc_internal',rootId:'om_topic'});
     controls.acceptControl(envelope(),'a'.repeat(64));const [claim]=controls.claimOffers();controls.completeStart(claim);controls.queueReport(claim.sessionId,'STARTED',{});
-    for(let i=0;i<100;i++) reconcileInternalWorkerExecutions(controls,()=>({live:true,terminal:false}),i*60_000);
-    const reports=controls.pendingReports();expect(reports.filter(r=>r.kind==='HEARTBEAT')).toHaveLength(100);
-    reports.forEach((r,i)=>expect(runtime.acceptReport(r,i.toString(16).padStart(64,'0'))).toBe('processed'));
+    for(let i=0;i<100;i++) {
+      vi.setSystemTime(i*60_000);
+      reconcileInternalWorkerExecutions(controls,()=>({live:true,terminal:false}),Date.now());
+      const reports=controls.pendingReports();expect(reports.filter(r=>r.kind==='HEARTBEAT')).toHaveLength(1);
+      for(const report of reports) {
+        expect(runtime.acceptReport(report,internalTaskFingerprint(report))).toBe('processed');
+        controls.reportSent(report.eventId);
+      }
+      expect(runtime.expireExecutions('parent')).toBe(0);
+    }
     expect(runtime.pendingActions('parent').filter(a=>a.kind==='wake_review')).toEqual([]);
     expect(runtime.snapshot('parent')?.tasks.task.status).toBe('running');
   });
   it('persists peer presence, ignores stale sequence and rejects same-sequence conflicting load', () => {
+    vi.useFakeTimers();vi.setSystemTime(120_001);
     const root=directory(),sender=new InternalTaskWorkerInbox(root,'cli_main'),receiver=new InternalTaskWorkerInbox(root,'cli_remote');
     sender.queuePresence('cli_remote','oc_internal','om_presence',0,2,120_000);
     sender.queuePresence('cli_remote','oc_internal','om_presence',2,2,120_001);
@@ -345,10 +355,38 @@ describe('durable worker controls', () => {
     expect(receiver.acceptControl({...presence,eventId:'conflict',payload:{online:true,running:1,capacity:2}},'c'.repeat(64))).toBe('rejected');
     expect(receiver.claimOffers()).toEqual([]);
   });
+  it('expires only old samples on restart, preserving receipts and results and bounding presence by sample time', () => {
+    vi.useFakeTimers();vi.setSystemTime(120_001);
+    const root=directory(),sender=new InternalTaskWorkerInbox(root,'cli_remote'),receiver=new InternalTaskWorkerInbox(root,'cli_main');
+    sender.queuePresence('cli_main','oc_internal','om_presence',0,2);
+    const [presence] = sender.pendingReports();
+    sender.acceptControl(envelope(),internalTaskFingerprint(envelope()));
+    const [claim]=sender.claimOffers();sender.completeStart(claim);
+    sender.queueReceipt(envelope(),internalTaskFingerprint(envelope()));
+    sender.queueReport(claim.sessionId,'ACK',{});
+    sender.queueHeartbeat(claim.sessionId);
+    sender.queueReport(claim.sessionId,'RESULT',{outcome:'completed',evidence:['done'],output:'ok',sideEffect:'none'});
+    expect(sender.pendingReports().map(r=>r.kind)).toContain('HEARTBEAT');
+    vi.setSystemTime(7_320_001);
+    const restarted = new InternalTaskWorkerInbox(root,'cli_remote');
+    expect(restarted.pendingReports().map(r=>r.kind).sort()).toEqual(['ACK','RECEIPT','RESULT']);
+    expect(receiver.acceptControl(presence,internalTaskFingerprint(presence))).toBe('processed');
+    expect(receiver.observedPeers()).toEqual([]);
+    const future={...presence,seq:99999,eventId:'future'};
+    receiver.acceptControl(future,internalTaskFingerprint(future));
+    expect(receiver.observedPeers()).toEqual([]);
+    restarted.queuePresence('cli_main','oc_internal','om_presence',1,2);
+    const fresh=restarted.pendingReports().find(r=>r.kind==='PRESENCE')!;
+    vi.setSystemTime(7_499_999);
+    receiver.acceptControl(fresh,internalTaskFingerprint(fresh));
+    expect(receiver.observedPeers()[0].presence.expiresAt).toBe(7_500_000);
+    vi.setSystemTime(7_500_000);
+    expect(receiver.observedPeers()).toEqual([]);
+  });
   it('trusted presence is consumed by host controls without parent runtime or model dispatch', async () => {
     vi.useFakeTimers();const root=directory(),inbox=new InternalTaskInboxStore(root,'cli_remote'),controls=new InternalTaskWorkerInbox(root,'cli_remote');
     const runtime={acceptReport:vi.fn(()=> 'processed' as const)},consumer=new InternalTaskConsumer({getResources:()=>({inbox,runtime,controls})});consumers.push(consumer);consumer.start();
-    inbox.accept({...envelope('PRESENCE'),payload:{online:true,running:0,capacity:1}},'a'.repeat(64));
+    inbox.accept({...envelope('PRESENCE'),seq:Math.floor(Date.now()/60_000),payload:{online:true,running:0,capacity:1}},'a'.repeat(64));
     await vi.advanceTimersByTimeAsync(1);expect(runtime.acceptReport).not.toHaveBeenCalled();expect(controls.observedPeers()).toHaveLength(1);
   });
   it('redelivers a lost IM event without a new business attempt, stops on durable application receipt, and bounds retry', async () => {
