@@ -2015,4 +2015,174 @@ describe('Worker resetTraexAutoModelBeforePendingTurn & flushPending during TRAE
     expect(log.mock.calls.some(c => String(c[0]).includes('traex-stale-recovery-give-up'))).toBe(false);
     vi.useRealTimers();
   });
+
+  it('P2-1: the revalidation ingest must not synchronously publish generic idle over an unattributed newer working', () => {
+    vi.useFakeTimers();
+    const base = Date.parse('2026-11-28T00:00:00.000Z');
+    vi.setSystemTime(base);
+
+    const h = buildWorkerHarness({ reselectPerTurn: false });
+    const { scope, rolloutPath, detector } = h;
+    Object.assign(scope, {
+      backgroundTaskTracker: { pending: () => 0 },
+      staleProgramStatusVerdict,
+      viewportShowsIdlePrompt: () => true,
+    });
+    scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
+    // Use the REAL codexBridgeIngest wired by the harness (do not stub it).
+
+    // Predecessor A's delayed task_complete is durable but not yet drained.
+    appendFileSync(
+      rolloutPath,
+      traexTaskComplete('native-A', 'A done late', new Date(base).toISOString()),
+    );
+    // Successor B's unattributed OSC working arrives afterwards with B's
+    // task_started still unflushed and readiness already revoked (latch unarmed).
+    scope.isPromptReady = false;
+    vi.setSystemTime(base + 1_000);
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    (scope.scheduleStaleProgramStatusCheck as ReturnType<typeof vi.fn>).mockClear();
+
+    vi.setSystemTime(base + 2_000);
+    scope.checkStaleProgramStatus();
+
+    // The revalidation read feeds the tracker but must not fire generic idle:
+    // doing so would drop B's working before the ownership verdict runs.
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(detector.isIdleNow()).toBe(false);
+    vi.useRealTimers();
+  });
+
+  it('P2-1: the revalidation ingest must not defer a generic idle onto the next tick either', async () => {
+    // Real timers so the deferred setImmediate callback actually drains.
+    const h = buildWorkerHarness({ reselectPerTurn: false });
+    const { scope, rolloutPath, detector } = h;
+    Object.assign(scope, {
+      backgroundTaskTracker: { pending: () => 0 },
+      staleProgramStatusVerdict,
+      viewportShowsIdlePrompt: () => true,
+    });
+    // Wire the REAL deferFinalIdleSignal so a signalIdle:false-only fix would
+    // still schedule the idle edge that clears B on the next tick.
+    scope.deferFinalIdleSignal = loadWorkerFunction('deferFinalIdleSignal', scope);
+    scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
+
+    appendFileSync(
+      rolloutPath,
+      traexTaskComplete('native-A', 'A done late', new Date().toISOString()),
+    );
+    scope.isPromptReady = false;
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    expect(detector.programStatusHeldWorking()).toBe(true);
+
+    scope.checkStaleProgramStatus();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    // Drain the deferred immediate queue (two hops to be deterministic).
+    await new Promise(resolve => setImmediate(() => setImmediate(resolve)));
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(detector.isIdleNow()).toBe(false);
+  });
+
+  it('P2-2: a long authoritative continuation gets a fresh post-close recovery budget', () => {
+    vi.useFakeTimers();
+    const base = Date.parse('2026-11-28T00:00:00.000Z');
+    vi.setSystemTime(base);
+
+    const h = buildWorkerHarness({ reselectPerTurn: false });
+    const { scope, rolloutPath, detector } = h;
+    const log = scope.log as ReturnType<typeof vi.fn>;
+    const schedule = scope.scheduleStaleProgramStatusCheck as ReturnType<typeof vi.fn>;
+    Object.assign(scope, {
+      backgroundTaskTracker: { pending: () => 0 },
+      staleProgramStatusVerdict,
+      viewportShowsIdlePrompt: () => true,
+    });
+    scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
+
+    // Harness leaves isPromptReady=true, so the accepted OSC working arms the
+    // owned OSC-only latch for the native successor B.
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    appendFileSync(
+      rolloutPath,
+      traexTaskStarted('native-B', 'native-root', new Date(base).toISOString()),
+    );
+    scope.codexBridgeIngest();
+    expect(scope.traexNativeContinuation.hasTranscriptContinuation()).toBe(true);
+    schedule.mockClear();
+
+    // Still open at 150s: the open-continuation veto keeps rearming.
+    vi.setSystemTime(base + 150_000);
+    scope.checkStaleProgramStatus();
+    expect(schedule).toHaveBeenCalled();
+    expect(log.mock.calls.some(c => String(c[0]).includes('traex-stale-recovery-give-up'))).toBe(false);
+    schedule.mockClear();
+
+    // B closes only at 200s — beyond the 180s ambiguous OSC-quiet ceiling —
+    // and its OSC terminal is lost. The close establishes a FRESH owned anchor.
+    vi.setSystemTime(base + 200_000);
+    appendFileSync(
+      rolloutPath,
+      traexTaskComplete('native-B', 'B done', new Date(base + 200_000).toISOString()),
+    );
+    scope.checkStaleProgramStatus();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(scope.traexNativeContinuation.hasTranscriptContinuation()).toBe(false);
+    // Must enter the normal post-close recovery, not immediate ambiguous give-up.
+    expect(schedule).toHaveBeenCalled();
+    expect(log.mock.calls.some(c => String(c[0]).includes('traex-stale-recovery-give-up'))).toBe(false);
+    schedule.mockClear();
+
+    // The fresh anchor matures through the normal 60s post-close window.
+    vi.setSystemTime(base + 260_000);
+    scope.checkStaleProgramStatus();
+    expect(detector.programStatusHeldWorking()).toBe(false);
+    expect(detector.isIdleNow()).toBe(true);
+    vi.useRealTimers();
+  });
+
+  it('P2-2b: the post-close retry itself stays armed past the inherited OSC quiet budget', () => {
+    // Decouple the close drain (explicit ingest) from the revalidation check so
+    // the schedule spy only observes checkStaleProgramStatus's own retry decision.
+    vi.useFakeTimers();
+    const base = Date.parse('2026-11-28T00:00:00.000Z');
+    vi.setSystemTime(base);
+
+    const h = buildWorkerHarness({ reselectPerTurn: false });
+    const { scope, rolloutPath, detector } = h;
+    const log = scope.log as ReturnType<typeof vi.fn>;
+    const schedule = scope.scheduleStaleProgramStatusCheck as ReturnType<typeof vi.fn>;
+    Object.assign(scope, {
+      backgroundTaskTracker: { pending: () => 0 },
+      staleProgramStatusVerdict,
+      viewportShowsIdlePrompt: () => true,
+    });
+    scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
+
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    appendFileSync(rolloutPath, traexTaskStarted('native-B', 'native-root', new Date(base).toISOString()));
+    scope.codexBridgeIngest();
+
+    // Close at 200s via a dedicated drain that establishes the fresh owned anchor.
+    vi.setSystemTime(base + 200_000);
+    appendFileSync(rolloutPath, traexTaskComplete('native-B', 'B done', new Date(base + 200_000).toISOString()));
+    scope.codexBridgeIngest();
+    expect(scope.traexNativeContinuation.hasTranscriptContinuation()).toBe(false);
+    schedule.mockClear();
+    log.mockClear();
+
+    // The revalidation read finds no new lifecycle; its retry decision must be
+    // unbounded for the owned anchor and re-arm, not ambiguous give-up/stop.
+    scope.checkStaleProgramStatus();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(schedule).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls.some(c => String(c[0]).includes('traex-stale-recovery-give-up'))).toBe(false);
+
+    // Mature the fresh 60s post-close window and recover.
+    vi.setSystemTime(base + 260_000);
+    scope.checkStaleProgramStatus();
+    expect(detector.programStatusHeldWorking()).toBe(false);
+    expect(detector.isIdleNow()).toBe(true);
+    vi.useRealTimers();
+  });
 });

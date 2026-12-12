@@ -26072,7 +26072,10 @@ function maybeFollowCodexRolloutRotation(fresh = false): void {
 const traexTurnCompletion = new TraexTurnCompletionTracker();
 
 function codexBridgeIngest(opts: {
-  signalIdle?: boolean;
+  // 'suppress' performs a pure revalidation read: no immediate AND no deferred
+  // generic final-idle edge. The caller (stale-OSC revalidation) owns the
+  // ownership verdict and drives any release through its guarded path.
+  signalIdle?: boolean | 'suppress';
   hydrationOwnerKey?: string;
   flushOmpTrailingFinal?: boolean;
   flushAntigravityTrailingFinal?: boolean;
@@ -26303,6 +26306,7 @@ function codexBridgeIngest(opts: {
   // step would mark the turn done while a background-task SYSTEM_MESSAGE is
   // about to wake the planner for another round.
   if (opts.signalIdle !== false
+    && opts.signalIdle !== 'suppress'
     && !structuredBridgeIs('antigravity')
     && (hasAssistantFinal || rolloutPredecessorSettled)
     && !traexNativeContinuationOpen) {
@@ -43719,7 +43723,11 @@ function checkStaleProgramStatus(): void {
   if (isTraexNative) {
     let ingested: boolean;
     try {
-      ingested = codexBridgeIngest();
+      // Pure revalidation read: it must feed the tracker/readKind but must not
+      // raise the generic transcript idle edge (immediate or deferred). A late
+      // predecessor terminal consumed here can otherwise fireIdle() a newer,
+      // unattributed successor OSC working before this ownership verdict runs.
+      ingested = codexBridgeIngest({ signalIdle: 'suppress' });
     } catch (err: any) {
       // Fail closed: an unreadable rollout means the cached OSC-only state was
       // not revalidated — a durable fresh task_started could be sitting on disk
@@ -43760,6 +43768,14 @@ function checkStaleProgramStatus(): void {
   const transcriptEndedForMs = isTraexNative
     ? traexNativeContinuation.programStatusOnlyForMs(now, heldWorking)
     : claudeTranscriptTurnEnd.endedForMs(now);
+  // A defined TRAE anchor is an OWNED post-close episode: the rollout proved a
+  // real native turn closed while its OSC terminal was lost. Its recovery budget
+  // starts at the anchor (close) edge and is governed by the verdict's 60s
+  // post-close/quiet window. The 180s ambiguous OSC-quiet ceiling must not apply
+  // here — a long turn's last OSC report can predate its close by >180s, and
+  // charging that inherited quiet age would false-give-up a genuine recovery.
+  // Only an UNANCHORED (unattributed) episode is ambiguous and gets the cap.
+  const traexOwnedPostCloseAnchor = isTraexNative && transcriptEndedForMs !== undefined;
   const evidence = {
     heldWorking,
     programStatusQuietMs: detector.programStatusQuietMs(now),
@@ -43771,16 +43787,16 @@ function checkStaleProgramStatus(): void {
   if (verdict === 'stop') {
     // TRAE unarmed-latch: terminal evidence may not be drained/closed yet. Keep
     // retrying within the quiet-window bound rather than returning silently.
-    if (isTraexNative) retryTraexStale();
+    if (isTraexNative) retryTraexStale({ bounded: !traexOwnedPostCloseAnchor });
     return;
   }
   if (verdict === 'wait' || !viewportShowsIdlePrompt(be)) {
-    if (isTraexNative) retryTraexStale();
+    if (isTraexNative) retryTraexStale({ bounded: !traexOwnedPostCloseAnchor });
     else scheduleStaleProgramStatusCheck();
     return;
   }
   if (!detector.releaseStaleProgramStatus()) {
-    if (isTraexNative) retryTraexStale();
+    if (isTraexNative) retryTraexStale({ bounded: !traexOwnedPostCloseAnchor });
     return;
   }
   // The release marks idle on the detector; retire the TRAE OSC-only marker so
