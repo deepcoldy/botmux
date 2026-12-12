@@ -9105,6 +9105,9 @@ function recoverUnconfirmedSessionRename(
     mayRestart,
     allowBlocked,
   })) return false;
+  // A matching title predating reattach rules out restarting over a possible user
+  // draft. It does not make the blocked composer safe to write into.
+  if (allowBlocked && sessionRenameHistoricalRecorded?.()) return false;
   // The init-time resume target alone is not evidence. Restart only the exact
   // live thread owned by this CLI, never a fresh conversation or adopted peer.
   const nativeSessionId = sessionRenameOwnedRecoverySessionId();
@@ -9154,11 +9157,11 @@ function settleSessionRename(source: 'prompt' | 'timer'): void {
     fromPrompt: source === 'prompt',
     holdExpired,
   });
-  const blockedReattachRecovery = sessionRenameBlockedReattachRecoveryAllowed(surfaceSnapshot);
-  if (sessionRenameBlockedReattachRecovery?.cancelReason) {
-    // Human intervention cancels this whole automatic recovery operation, not
-    // merely its blocked branch. Never restart a later settled surface, release
-    // an unknown/occupied cap, or press Enter into an intervening user draft.
+  // Human input cancels automatic recovery. A recorded rename with an empty
+  // composer is already complete and needs no restart, timeout or synthetic Enter.
+  const confirmedEmpty = surface === 'settled' && recorded;
+  const blockedReattachRecovery = !confirmedEmpty && sessionRenameBlockedReattachRecoveryAllowed(surfaceSnapshot);
+  if (!confirmedEmpty && sessionRenameBlockedReattachRecovery?.cancelReason) {
     notifySessionRenameBlockedRecoveryCancelled();
     armSessionRenameIdleTimeout(SESSION_RENAME_SLOW_RECHECK_MS);
     return;
