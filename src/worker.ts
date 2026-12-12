@@ -35298,8 +35298,17 @@ function schedulePostTerminalFenceRecheck(reason: string): void {
       // remain input-admissible, but firing idle here would erase its working
       // hold and publish the predecessor's deferred ready. The retired fence
       // still permits follow-up admission; the native terminal owns readiness.
+      // The continuation latch only arms from a prompt-ready OSC working edge:
+      // when the terminal revoked readiness first, a successor's pre-
+      // task_started working leaves the latch unarmed even though the detector
+      // still holds working. Re-check the detector's post-terminal working
+      // stamp directly so fireIdle() cannot let the predecessor's transcript
+      // terminal supersede that successor working. A working that predates the
+      // terminal is the predecessor's own stale hold and still goes through the
+      // fireIdle() transcript takeover below.
       if (structuredBridgeIs('traex') && !lastInitConfig?.adoptMode
-        && traexNativeContinuationActive()) return;
+        && (traexNativeContinuationActive()
+          || idleDetector?.hasWorkingAfterTranscriptTerminal?.())) return;
       log(`${cliName()} post-terminal composer verified on static screen (${reason})`);
       // Publish through the detector's idle edge when the fence rejection
       // reset() it: markIdle re-arms busyTransitionArmed, so a later local
@@ -35307,7 +35316,15 @@ function schedulePostTerminalFenceRecheck(reason: string): void {
       // handler re-verifies the composer before marking ready.
       if (idleDetector && !idleDetector.isIdleNow()) {
         idleDetector.fireIdle();
-        if (idleDetector.isIdleNow()) return;
+        // fireIdle() either made the detector idle and fired the onIdle edge
+        // (which owns publication), or refused because an OSC working/blocked
+        // hold is authoritative and the detector is still non-idle. In the
+        // refused case this recheck must not fall through to a direct
+        // markPromptReady(): that path has no generic busy/blocked gate after
+        // startup and would publish over a permission gate or successor work.
+        // The next OSC edge or the bounded stale-program-status recovery
+        // releases the hold.
+        return;
       }
       markPromptReady();
     } finally {

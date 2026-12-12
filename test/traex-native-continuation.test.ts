@@ -935,6 +935,160 @@ describe('Worker resetTraexAutoModelBeforePendingTurn & flushPending during TRAE
     expect(scope.postTerminalFenceRecheckPending).toBe(false);
   });
 
+  it('keeps a successor OSC working that arrives after readiness was revoked busy through the recheck handoff', async () => {
+    // Ordering gap (review 6314548144 P2-1): the predecessor terminal revokes
+    // ready and arms the fence BEFORE the native successor's OSC working lands
+    // and before its task_started drains. The continuation latch deliberately
+    // does not arm from a !wasPromptReady edge, so traexNativeContinuationActive()
+    // is false even though the detector still holds working. fireIdle() would
+    // otherwise let the transcript terminal supersede that working and publish
+    // the predecessor's deferred ready.
+    const h = buildWorkerHarness({
+      reselectPerTurn: false,
+      viewport: '❯ Ask TraeCode CLI to do anything\n  core xhigh · Context 90% left',
+    });
+    const { scope, detector } = h;
+
+    Object.assign(scope, {
+      isPromptReady: false,
+      postTerminalInputFence: { backend: scope.backend, generation: scope.cliSpawnGeneration },
+      postTerminalFenceRecheckPending: false,
+      bridgeJsonlPath: undefined,
+      codexBridgeFallbackActive: () => false,
+      codexBridgeDrainAndMaybeEmit: vi.fn(),
+      cliName: () => 'traex',
+      markPromptReady: vi.fn(),
+    });
+    detector.onIdle(() => scope.markPromptReady());
+    scope.currentPostTerminalInputFence = loadWorkerFunction('currentPostTerminalInputFence', scope);
+    scope.postTerminalInputIsBlocked = loadWorkerFunction('postTerminalInputIsBlocked', scope);
+    scope.schedulePostTerminalFenceRecheck = loadWorkerFunction('schedulePostTerminalFenceRecheck', scope);
+
+    // The predecessor transcript terminal was drained (stamps the detector),
+    // THEN the successor's OSC working lands and clears that stamp. The tracker
+    // latch stays unarmed for the post-revoke edge, but the detector records
+    // the working as post-terminal.
+    detector.noteTranscriptTerminal();
+    expect(detector.hasWorkingAfterTranscriptTerminal()).toBe(false);
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    expect(scope.traexNativeContinuationActive()).toBe(false);
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(detector.hasWorkingAfterTranscriptTerminal()).toBe(true);
+
+    let releaseRecheck!: () => void;
+    let flushCount = 0;
+    const firstFlush = new Promise<void>(resolve => { releaseRecheck = resolve; });
+    scope.renderer.writeAndFlush = vi.fn(() => ++flushCount === 1 ? firstFlush : Promise.resolve());
+
+    scope.schedulePostTerminalFenceRecheck('revoked-ready then successor working');
+    expect(flushCount).toBe(1);
+
+    await expect(scope.postTerminalInputIsBlocked(scope.backend)).resolves.toBe(false);
+    expect(scope.postTerminalInputFence).toBeNull();
+
+    releaseRecheck();
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    expect(scope.traexNativeContinuationActive()).toBe(false);
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    expect(scope.postTerminalFenceRecheckPending).toBe(false);
+  });
+
+  it('does not force prompt-ready past an OSC blocked permission gate during the recheck handoff', async () => {
+    // Review 6314548144 P2-2: an OSC blocked report in the barrier makes
+    // fireIdle() refuse the edge (still non-idle). The recheck must not fall
+    // through to a direct markPromptReady(), which has no generic busy/blocked
+    // rejection after startup.
+    const h = buildWorkerHarness({
+      reselectPerTurn: false,
+      viewport: '❯ Ask TraeCode CLI to do anything\n  core xhigh · Context 90% left',
+    });
+    const { scope, detector } = h;
+
+    let releaseRecheck!: () => void;
+    let flushCount = 0;
+    const firstFlush = new Promise<void>(resolve => { releaseRecheck = resolve; });
+    scope.renderer.writeAndFlush = vi.fn(() => ++flushCount === 1 ? firstFlush : Promise.resolve());
+    Object.assign(scope, {
+      isPromptReady: false,
+      postTerminalInputFence: { backend: scope.backend, generation: scope.cliSpawnGeneration },
+      postTerminalFenceRecheckPending: false,
+      bridgeJsonlPath: undefined,
+      codexBridgeFallbackActive: () => false,
+      codexBridgeDrainAndMaybeEmit: vi.fn(),
+      cliName: () => 'traex',
+      markPromptReady: vi.fn(),
+    });
+    detector.onIdle(() => scope.markPromptReady());
+    scope.currentPostTerminalInputFence = loadWorkerFunction('currentPostTerminalInputFence', scope);
+    scope.postTerminalInputIsBlocked = loadWorkerFunction('postTerminalInputIsBlocked', scope);
+    scope.schedulePostTerminalFenceRecheck = loadWorkerFunction('schedulePostTerminalFenceRecheck', scope);
+
+    scope.schedulePostTerminalFenceRecheck('blocked gate during recheck barrier');
+    expect(flushCount).toBe(1);
+
+    scope.onPtyData('\x1b]7501;state=blocked:app=traecli\x1b\\');
+    expect(detector.programStatusHeldBusy()).toBe(true);
+
+    await expect(scope.postTerminalInputIsBlocked(scope.backend)).resolves.toBe(false);
+    expect(scope.postTerminalInputFence).toBeNull();
+
+    releaseRecheck();
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    expect(detector.programStatusHeldBusy()).toBe(true);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    expect(scope.postTerminalFenceRecheckPending).toBe(false);
+  });
+
+  it('still takes over a predecessor working hold that predates the transcript terminal', async () => {
+    // Discrimination guard for the P2-1 fix: the detector stamps the terminal
+    // AFTER the predecessor's own working report (the OSC close was lost). The
+    // transcript terminal outranks that stale working, so fireIdle() must clear
+    // it and publish ready rather than being blocked by the post-terminal check.
+    const h = buildWorkerHarness({
+      reselectPerTurn: false,
+      viewport: '❯ Ask TraeCode CLI to do anything\n  core xhigh · Context 90% left',
+    });
+    const { scope, detector } = h;
+
+    Object.assign(scope, {
+      isPromptReady: false,
+      postTerminalInputFence: { backend: scope.backend, generation: scope.cliSpawnGeneration },
+      postTerminalFenceRecheckPending: false,
+      bridgeJsonlPath: undefined,
+      codexBridgeFallbackActive: () => false,
+      codexBridgeDrainAndMaybeEmit: vi.fn(),
+      cliName: () => 'traex',
+      markPromptReady: vi.fn(),
+    });
+    detector.onIdle(() => scope.markPromptReady());
+    scope.currentPostTerminalInputFence = loadWorkerFunction('currentPostTerminalInputFence', scope);
+    scope.postTerminalInputIsBlocked = loadWorkerFunction('postTerminalInputIsBlocked', scope);
+    scope.schedulePostTerminalFenceRecheck = loadWorkerFunction('schedulePostTerminalFenceRecheck', scope);
+
+    // Predecessor working arrives first; the transcript terminal is noted later.
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    detector.noteTranscriptTerminal();
+    expect(detector.hasWorkingAfterTranscriptTerminal()).toBe(false);
+
+    let releaseRecheck!: () => void;
+    let flushCount = 0;
+    const firstFlush = new Promise<void>(resolve => { releaseRecheck = resolve; });
+    scope.renderer.writeAndFlush = vi.fn(() => ++flushCount === 1 ? firstFlush : Promise.resolve());
+
+    scope.schedulePostTerminalFenceRecheck('stale predecessor working takeover');
+    await expect(scope.postTerminalInputIsBlocked(scope.backend)).resolves.toBe(false);
+    releaseRecheck();
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    expect(detector.programStatusHeldWorking()).toBe(false);
+    expect(scope.markPromptReady).toHaveBeenCalledOnce();
+    expect(scope.postTerminalFenceRecheckPending).toBe(false);
+  });
+
   it('clears an armed post-terminal fence and wakes a held follow-up when a subagent continuation begins before composer redraw', async () => {
     const h = buildWorkerHarness({
       reselectPerTurn: false,
