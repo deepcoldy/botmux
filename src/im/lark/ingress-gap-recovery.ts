@@ -1,0 +1,293 @@
+/**
+ * 单机（非 primary）长断线 / 重启后的入站补收：断点持久化、补收窗口和逐条判定。
+ *
+ * 取群、分页、归一化复用 primary history recovery（event-dispatcher），判定通过的消息
+ * 交回原 `im.message.receive_v1` 入口，照常走持久去重、准入、路由和串行队列。这里只放
+ * 不碰网络的部分，运行时与只读预演共用同一套判定。
+ */
+import { existsSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { config } from '../../config.js';
+import { atomicWriteFileSync } from '../../utils/atomic-write.js';
+import { extractListenerMessageText } from '../../services/message-listener.js';
+import { messageMentionsBot } from './message-parser.js';
+
+/** 断线（或进程停摆）超过它才补收。 */
+export const INGRESS_GAP_THRESHOLD_MS = 2 * 60_000;
+/** 断点左侧多扫的余量；断点右侧同宽的一段消息可能已经送达过。 */
+export const INGRESS_GAP_MARGIN_MS = 2 * 60_000;
+/** 一次补收最多回看这么久，更早的消息不再自动处理。 */
+export const INGRESS_GAP_MAX_WINDOW_MS = 24 * 60 * 60_000;
+
+/** 断点写盘间隔；进程停摆时 healthyAt 最多落后这么久。 */
+export const INGRESS_GAP_FLUSH_MS = 30_000;
+
+export interface IngressGapCheckpoint {
+  /** 最后一次真实收到长连接帧（事件或 pong）的时间。 */
+  healthyAt?: number;
+  /** 写这份断点的进程最后一次存活的时间。 */
+  aliveAt?: number;
+  /** 还没补齐的最早时刻：断线时记下，补收完整跑完才清掉；跨 WS 重建保留最早值。 */
+  outageFrom?: number;
+  /** 这次断线还没补齐期间第一次连上（或别的版本开始收）的时刻，此后的消息可能已经实时送达。 */
+  liveSince?: number;
+  /** 旧版证据可能已提前裁剪：只能保守跳过未知消息，绝不能把这一遍记成补齐。 */
+  legacyEvidenceIncomplete?: boolean;
+  lastScan?: IngressGapScanAudit;
+}
+
+export interface IngressGapWindow {
+  since: number;
+  until: number;
+  outageFrom: number;
+  liveSince?: number;
+  /** 模糊旧证据覆盖范围内的未知消息必须全部扣住，不看 8h 去重下界。 */
+  legacyEvidenceIncomplete?: boolean;
+  /** 断点早于 24 小时上限，`since` 之前的消息没有扫。 */
+  capped: boolean;
+}
+
+export type IngressGapDecision =
+  | 'dispatch'
+  | 'outside-window'
+  | 'recalled'
+  | 'bot-sender'
+  | 'system'
+  | 'not-mentioned'
+  | 'control-command'
+  | 'already-replied'
+  | 'deduped'
+  | 'dedup-expired';
+
+export interface IngressGapVerdict {
+  messageId: string;
+  createTime: number;
+  decision: IngressGapDecision;
+  /** decision 为 already-replied 时，本 bot 直接回复它的那条消息。 */
+  repliedBy?: string;
+}
+
+export interface IngressGapScanAudit {
+  at: number;
+  since: number;
+  until: number;
+  outageFrom: number;
+  capped: boolean;
+  chats: number;
+  scanned: number;
+  /** 交给原入口的条数；之后仍可能被准入拒绝，或因需要外部授权而不执行。 */
+  handedToEntry: number;
+  skipped: Partial<Record<IngressGapDecision, number>>;
+  /** 窗口内消息超过单群扫描上限，只看了最新的一段。 */
+  truncatedChats: string[];
+  /** 机器人已不在群或群已解散，没有读到。 */
+  unavailableChats: string[];
+  /** 私聊只覆盖已有会话的容器；读会话库失败时为 unavailable。 */
+  p2pCoverage: 'known-sessions' | 'unavailable';
+}
+
+export type IngressGapCheckpointRead =
+  | { kind: 'missing' }
+  | { kind: 'corrupt' }
+  | { kind: 'ok'; checkpoint: IngressGapCheckpoint };
+
+function checkpointFile(larkAppId: string): string {
+  return join(config.session.dataDir, 'dedup', `ingress-gap-${larkAppId}.json`);
+}
+
+function optionalTime(value: unknown): value is number | undefined {
+  return value === undefined || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0);
+}
+
+export function readIngressGapCheckpoint(larkAppId: string, now = Date.now()): IngressGapCheckpointRead {
+  const file = checkpointFile(larkAppId);
+  if (!existsSync(file)) return { kind: 'missing' };
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf-8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { kind: 'corrupt' };
+    // 晚于现在的时间（人工改错或时钟回拨）会让窗口一直为空，和读不懂一样按损坏处理。
+    const times = [parsed.healthyAt, parsed.aliveAt, parsed.outageFrom, parsed.liveSince];
+    if (!times.every(optionalTime) || times.some(value => value !== undefined && value > now + INGRESS_GAP_FLUSH_MS)) {
+      return { kind: 'corrupt' };
+    }
+    if (parsed.legacyEvidenceIncomplete !== undefined && typeof parsed.legacyEvidenceIncomplete !== 'boolean') {
+      return { kind: 'corrupt' };
+    }
+    return { kind: 'ok', checkpoint: parsed as IngressGapCheckpoint };
+  } catch {
+    return { kind: 'corrupt' };
+  }
+}
+
+/** 损坏的断点改名留存，再由新进程重写。 */
+export function quarantineIngressGapCheckpoint(larkAppId: string, now = Date.now()): string {
+  const file = checkpointFile(larkAppId);
+  const kept = `${file}.corrupt-${now}`;
+  renameSync(file, kept);
+  return kept;
+}
+
+export function writeIngressGapCheckpoint(larkAppId: string, checkpoint: IngressGapCheckpoint): void {
+  const file = checkpointFile(larkAppId);
+  mkdirSync(dirname(file), { recursive: true });
+  atomicWriteFileSync(file, JSON.stringify(checkpoint));
+}
+
+/**
+ * 重启时还没补齐的起点。真实晚于我方存活边界的第一个认领才是外来覆盖起点；我方 aliveAt
+ * 本身不能证明外部版本在收。旧版可能已提前裁剪认领时，只能沿用保守覆盖边界防止重复，
+ * 并返回持久化的不完整标记：这一遍可以补明确安全的前段，但永远不能据此清掉断点。
+ */
+export function restartOutageFrom(
+  checkpoint: IngressGapCheckpoint,
+  evidence: {
+    latestAt?: number;
+    firstForeignAt?: number;
+    legacyEvidenceIncomplete?: boolean;
+  },
+): { outageFrom?: number; liveSince?: number; legacyEvidenceIncomplete?: boolean } {
+  const foreign = evidence.firstForeignAt !== undefined;
+  const legacyEvidenceIncomplete = checkpoint.legacyEvidenceIncomplete === true
+    || evidence.legacyEvidenceIncomplete === true;
+  if (checkpoint.outageFrom !== undefined) {
+    if (legacyEvidenceIncomplete) {
+      const uncertainFrom = Math.min(
+        checkpoint.liveSince ?? Infinity,
+        checkpoint.aliveAt ?? evidence.firstForeignAt ?? 0,
+      );
+      return {
+        outageFrom: checkpoint.outageFrom,
+        ...(Number.isFinite(uncertainFrom) ? { liveSince: uncertainFrom } : {}),
+        legacyEvidenceIncomplete: true,
+      };
+    }
+    const liveSince = foreign ? evidence.firstForeignAt : checkpoint.liveSince;
+    return { outageFrom: checkpoint.outageFrom, ...(liveSince !== undefined ? { liveSince } : {}) };
+  }
+  const recorded = checkpoint.healthyAt;
+  if (recorded === undefined) return legacyEvidenceIncomplete ? { legacyEvidenceIncomplete: true } : {};
+  if (legacyEvidenceIncomplete) {
+    const uncertainFrom = Math.min(checkpoint.liveSince ?? Infinity, checkpoint.aliveAt ?? evidence.firstForeignAt ?? 0);
+    return {
+      outageFrom: recorded,
+      ...(Number.isFinite(uncertainFrom) ? { liveSince: uncertainFrom } : {}),
+      legacyEvidenceIncomplete: true,
+    };
+  }
+  return { outageFrom: foreign ? Math.max(recorded, evidence.latestAt!) : recorded };
+}
+
+export function planIngressGapWindow(
+  outageFrom: number | undefined,
+  now: number,
+  liveSince?: number,
+  legacyEvidenceIncomplete?: boolean,
+): IngressGapWindow | undefined {
+  if (outageFrom === undefined || now - outageFrom <= INGRESS_GAP_THRESHOLD_MS) return undefined;
+  const wanted = outageFrom - INGRESS_GAP_MARGIN_MS;
+  const since = Math.max(wanted, now - INGRESS_GAP_MAX_WINDOW_MS);
+  return {
+    since,
+    until: now,
+    outageFrom,
+    ...(liveSince !== undefined ? { liveSince } : {}),
+    ...(legacyEvidenceIncomplete ? { legacyEvidenceIncomplete: true } : {}),
+    capped: since > wanted,
+  };
+}
+
+/** 重试沿用同一个窗口，左端仍按当前时间封顶 24 小时。 */
+export function capIngressGapWindow(window: IngressGapWindow, now: number): IngressGapWindow {
+  const floor = now - INGRESS_GAP_MAX_WINDOW_MS;
+  return window.since >= floor ? window : { ...window, since: floor, capped: true };
+}
+
+function sentByBot(event: any): boolean {
+  const type = event?.sender?.sender_type;
+  return type === 'app' || type === 'bot';
+}
+
+function sentByThisBot(event: any, larkAppId: string, botOpenId: string): boolean {
+  const id = event?.sender?.sender_id ?? {};
+  return sentByBot(event) && (id.app_id === larkAppId || id.open_id === botOpenId);
+}
+
+/**
+ * 去掉开头的 @ 后，只跳过入口确实会当作控制指令消费的文本。全角斜杠不是路由器命令，
+ * 但保留作者的保守口径；普通绝对路径和未知斜杠正文必须交回原入口。
+ */
+function isControlCommand(message: any, isExecutedSlashCommand: (text: string) => boolean): boolean {
+  let text = extractListenerMessageText(message).trimStart();
+  const tags = (Array.isArray(message?.mentions) ? message.mentions : [])
+    .flatMap((mention: any) => [mention?.key, typeof mention?.name === 'string' ? `@${mention.name}` : undefined])
+    .filter((tag: unknown): tag is string => typeof tag === 'string' && tag.length > 1)
+    .sort((a: string, b: string) => b.length - a.length);
+  for (;;) {
+    const tag = tags.find((candidate: string) => text.startsWith(candidate)) ?? /^@\S+/.exec(text)?.[0];
+    if (!tag) break;
+    text = text.slice(tag.length).trimStart();
+  }
+  if (text.startsWith('／')) return true;
+  return text.startsWith('/') && isExecutedSlashCommand(text);
+}
+
+/**
+ * 判定一个会话容器在窗口内的全部消息（按时间正序、已归一成接收事件）。派发要同时满足：
+ * 在窗口内、按 app + message_id 没有去重记录、本 bot 没有直接回复过它。只认本 bot
+ * `parent_id` 指向原消息的回复，之后任意一条 bot 消息都不算答过。断点右侧余量内、以及
+ * 断线期间连上过之后的消息可能已经实时送达，去重记录又过了保留期时无法确认，按未知跳过。
+ */
+export function classifyIngressGapMessages(input: {
+  larkAppId: string;
+  botOpenId: string;
+  window: IngressGapWindow;
+  events: readonly any[];
+  isDeduped: (messageId: string) => boolean;
+  /** 与原入口共用路由分类；只有会执行 daemon/topic/CLI/plugin 指令的文本才返回 true。 */
+  isExecutedSlashCommand: (text: string) => boolean;
+  /** 去重库从这个时刻起收到的消息一定还有记录。 */
+  dedupRetainedSince: number;
+}): IngressGapVerdict[] {
+  const repliedBy = new Map<string, string>();
+  for (const event of input.events) {
+    const parentId = event?.message?.parent_id;
+    if (typeof parentId === 'string' && parentId && !repliedBy.has(parentId)
+        && sentByThisBot(event, input.larkAppId, input.botOpenId)) {
+      repliedBy.set(parentId, event.message.message_id);
+    }
+  }
+  return input.events.map((event): IngressGapVerdict => {
+    const message = event?.message ?? {};
+    const messageId = typeof message.message_id === 'string' ? message.message_id : '';
+    const createTime = Number(message.create_time);
+    const verdict = (decision: IngressGapDecision): IngressGapVerdict => ({ messageId, createTime, decision });
+    if (!Number.isFinite(createTime) || createTime < input.window.since || createTime > input.window.until) {
+      return verdict('outside-window');
+    }
+    if (message.deleted === true) return verdict('recalled');
+    if (sentByBot(event)) return verdict('bot-sender');
+    if ((message.message_type ?? message.msg_type) === 'system') return verdict('system');
+    if (message.chat_type !== 'p2p' && !messageMentionsBot(message, input.larkAppId, input.botOpenId)) {
+      return verdict('not-mentioned');
+    }
+    if (isControlCommand(message, input.isExecutedSlashCommand)) return verdict('control-command');
+    const reply = repliedBy.get(messageId);
+    if (reply) return { ...verdict('already-replied'), repliedBy: reply };
+    if (input.isDeduped(messageId)) return verdict('deduped');
+    const { outageFrom, liveSince } = input.window;
+    const mayHaveArrived = createTime <= outageFrom + INGRESS_GAP_MARGIN_MS
+      || (liveSince !== undefined && createTime >= liveSince - INGRESS_GAP_MARGIN_MS);
+    if (mayHaveArrived && (input.window.legacyEvidenceIncomplete === true || createTime < input.dedupRetainedSince)) {
+      return verdict('dedup-expired');
+    }
+    return verdict('dispatch');
+  });
+}
+
+/** 补收进来的消息在 prompt 里注明原发送时间，提示按原问题作答。 */
+export function ingressGapApplicationContext(delivery: { createdAt: number } | undefined): string {
+  if (!delivery) return '';
+  const sentAt = new Date(delivery.createdAt).toLocaleString('zh-CN', { hour12: false });
+  return `[延迟送达] 这条消息发于 ${sentAt}，当时本机与飞书的长连接中断，现在才补收到。`
+    + '请按它原来的问题作答，回答前先核对相关情况此后是否已有变化。\n';
+}

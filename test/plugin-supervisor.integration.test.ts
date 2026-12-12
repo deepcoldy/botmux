@@ -13,7 +13,7 @@ import {
 } from '../src/core/plugins/service-manager.js';
 import { loadPluginServiceDefinition } from '../src/core/plugins/runtime.js';
 import { resolvePluginServiceRuntime, PLUGIN_SERVICE_RUNTIME_PLACEHOLDER_COMMAND } from '../src/core/plugins/service-runtime.js';
-import { changePluginService, readPluginProcesses } from '../src/core/plugins/supervisor-client.js';
+import { changePluginService, pluginSupervisorAlive, readPluginProcesses } from '../src/core/plugins/supervisor-client.js';
 import {
   readPluginSupervisorDesired, readPluginSupervisorResult,
   pluginSupervisorDesiredPath, pluginSupervisorStatePath, pluginSupervisorResultPath,
@@ -24,17 +24,29 @@ import { readFleetState } from '../src/core/fleet-state-store.js';
 import {
   inspectFleetProcess, inspectSupervisorState, signalAttestedFleetProcess,
 } from '../src/core/fleet-process-identity.js';
-import { readFleetDurableProcessIdentity, readLinuxBootIdentity, readProcessStartIdentity } from '../src/utils/process-identity.js';
+import { isLinuxZombie, readFleetDurableProcessIdentity, readLinuxBootIdentity, readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { pidAlive } from '../src/core/fleet-supervisor.js';
 import { pluginRuntimeDir } from '../src/core/plugins/paths.js';
 import { sessionTempDir } from '../src/core/session-temp.js';
 import { userSystemdBusEnv } from '../src/core/session-scope.js';
 
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-async function until(check: () => boolean, label: string, timeout = 12_000): Promise<void> {
+async function until(
+  check: () => boolean,
+  label: string,
+  timeout = 12_000,
+  diagnostics?: () => string,
+): Promise<void> {
   const deadline = Date.now() + timeout;
   while (!check()) {
-    if (Date.now() >= deadline) throw new Error(`timed out: ${label}`);
+    if (Date.now() >= deadline) {
+      let detail = '';
+      if (diagnostics) {
+        try { detail = `\n${diagnostics()}`; }
+        catch (error) { detail = `\ndiagnostics failed: ${error instanceof Error ? error.message : String(error)}`; }
+      }
+      throw new Error(`timed out: ${label}${detail}`);
+    }
     await delay(40);
   }
 }
@@ -142,6 +154,27 @@ describe('plugin services on the built-in supervisor', () => {
     `;
   }
   const proc = (id: string) => readPluginProcesses().find(p => p.name === `botmux-plugin-${id}`);
+  const readDiagnostic = (path: string): string => {
+    try { return existsSync(path) ? readFileSync(path, 'utf8') : '<missing>'; }
+    catch (error) { return `<unreadable: ${error instanceof Error ? error.message : String(error)}>`; }
+  };
+  const supervisorDiagnostics = (id?: string): string => {
+    let projected = '<not requested>';
+    if (id) {
+      try { projected = JSON.stringify(proc(id) ?? null); }
+      catch (error) { projected = `<error: ${error instanceof Error ? error.message : String(error)}>`; }
+    }
+    const log = readDiagnostic(join(pluginSupervisorDir(), 'supervisor.log'));
+    return [
+      `markerPid: ${id ? readyPid(id) ?? '<missing>' : '<not requested>'}`,
+      `projected process: ${projected}`,
+      `desired.json: ${readDiagnostic(pluginSupervisorDesiredPath())}`,
+      `result.json: ${readDiagnostic(pluginSupervisorResultPath())}`,
+      `state.json: ${readDiagnostic(pluginSupervisorStatePath())}`,
+      `owner.lock: ${readDiagnostic(join(pluginSupervisorDir(), 'owner.lock'))}`,
+      `supervisor.log tail:\n${log.slice(-16_000)}`,
+    ].join('\n');
+  };
   // A predicate that THROWS aborts the poll loop and reports the parse error as
   // the test's failure, hiding what was actually being waited for. The marker is
   // written atomically (see the fixture), so a malformed read should no longer
@@ -153,7 +186,34 @@ describe('plugin services on the built-in supervisor', () => {
     try { return JSON.parse(readFileSync(marker, 'utf8')).pid as number; }
     catch { return undefined; }
   };
-  const ready = (id: string) => until(() => readyPid(id) !== undefined && readyPid(id) === proc(id)?.pid, `${id} ready`);
+  const ready = (id: string) => until(() => {
+    const markerPid = readyPid(id);
+    return markerPid !== undefined && markerPid === proc(id)?.pid;
+  }, `${id} ready`, 12_000, () => supervisorDiagnostics(id));
+  const startSuccessfully = async (ids: string[]) => {
+    const reports = await startPluginServices(ids);
+    expect(
+      reports.filter(report => report.action === 'failed'),
+      `${JSON.stringify(reports)}\n${supervisorDiagnostics(ids[0])}`,
+    ).toEqual([]);
+    return reports;
+  };
+  async function expectProcessStopped(pid: number, label: string, id?: string): Promise<void> {
+    // The lifecycle API must not return while the process can still execute. A
+    // zombie already satisfies that contract even though kill(0) remains true
+    // until its parent reaps it; keep the old PID-disappearance assertion as a
+    // bounded SECOND step instead of confusing that reaping window with liveness.
+    expect(
+      pidAlive(pid) && !isLinuxZombie(pid),
+      `${label} is still running\n${supervisorDiagnostics(id)}`,
+    ).toBe(false);
+    await until(
+      () => !pidAlive(pid) || !isLinuxZombie(pid),
+      `${label} reaped`,
+      12_000,
+      () => supervisorDiagnostics(id),
+    );
+  }
 
   async function stopCli(id?: string) {
     const args = ['plugin', 'service', 'stop', ...(id ? [id] : [])];
@@ -425,21 +485,57 @@ describe('plugin services on the built-in supervisor', () => {
     }
   }, 30_000);
 
+  it.skipIf(process.platform !== 'linux')('does not treat a real zombie host result as alive', async () => {
+    // A direct Bun child can be reaped independently of this test's blocked JS
+    // thread. Give the observed process a separate fixture parent instead: that
+    // parent publishes the child PID, then blocks without waitpid, keeping a real
+    // kernel zombie observable to BOTH test engines until we kill the fixture.
+    const fixtureParent = spawn(process.execPath, ['-e', `
+      const { spawn } = require('node:child_process');
+      const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+      child.once('spawn', () => {
+        process.stdout.write(String(child.pid) + '\\n');
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30_000);
+      });
+    `], { stdio: ['ignore', 'pipe', 'ignore'] });
+    const parentExited = once(fixtureParent, 'exit');
+    try {
+      const zombiePid = await new Promise<number>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('zombie fixture parent did not publish its child')), 5_000);
+        fixtureParent.stdout!.once('data', chunk => {
+          clearTimeout(timer);
+          const pid = Number(String(chunk).trim());
+          if (Number.isSafeInteger(pid) && pid > 1) resolve(pid);
+          else reject(new Error(`invalid zombie fixture pid: ${JSON.stringify(String(chunk))}`));
+        });
+        fixtureParent.once('error', error => { clearTimeout(timer); reject(error); });
+        fixtureParent.once('exit', code => { clearTimeout(timer); reject(new Error(`zombie fixture parent exited early: ${code}`)); });
+      });
+      const processStart = readFleetDurableProcessIdentity(zombiePid);
+      expect(processStart).toBeTruthy();
+      await until(() => isLinuxZombie(zombiePid), 'real fixture zombie', 5_000);
+      expect(pluginSupervisorAlive({ revision: 'stopped', pid: zombiePid, processStart: processStart! })).toBe(false);
+    } finally {
+      if (fixtureParent.exitCode === null && fixtureParent.signalCode === null) fixtureParent.kill('SIGKILL');
+      await parentExited;
+    }
+  });
+
   it('recovers stop --all after a live supervisor loses its result', async () => {
     fixture('stop-missing-result', { envInheritance: 'system' });
-    await startPluginServices(['stop-missing-result']);
+    await startSuccessfully(['stop-missing-result']);
     await ready('stop-missing-result');
     const owner = readFleetState(pluginSupervisorStatePath())!.supervisorPid;
     const child = proc('stop-missing-result')!.pid!;
     rmSync(pluginSupervisorResultPath(), { force: true });
 
     await stopPluginServices(['stop-missing-result'], { shutdownSupervisor: true });
-    expect(pidAlive(owner)).toBe(false);
-    expect(pidAlive(child)).toBe(false);
+    await expectProcessStopped(owner, 'supervisor');
+    await expectProcessStopped(child, 'plugin member', 'stop-missing-result');
     expect(readPluginSupervisorDesired().services['stop-missing-result'].running).toBe(false);
     expect(existsSync(join(pluginSupervisorDir(), 'owner.lock'))).toBe(false);
 
-    await startPluginServices(['stop-missing-result']);
+    await startSuccessfully(['stop-missing-result']);
     await ready('stop-missing-result');
     expect(readFleetState(pluginSupervisorStatePath())!.supervisorPid).not.toBe(owner);
   }, 45_000);
@@ -510,7 +606,7 @@ describe('plugin services on the built-in supervisor', () => {
   it('stops every running desired with a fully identified dead result and never resurrects a sibling', async () => {
     const ids = ['dead-result-a', 'dead-result-b'];
     for (const id of ids) fixture(id, { envInheritance: 'system' });
-    await startPluginServices(ids);
+    await startSuccessfully(ids);
     for (const id of ids) await ready(id);
     const owner = readFleetState(pluginSupervisorStatePath())!.supervisorPid;
     const childPids = ids.map(id => proc(id)!.pid!);
@@ -525,7 +621,7 @@ describe('plugin services on the built-in supervisor', () => {
     expect(existsSync(join(pluginSupervisorDir(), 'owner.lock'))).toBe(false);
     expect(readFleetState(pluginSupervisorStatePath())!.supervisorPid).toBe(0);
 
-    await startPluginServices([ids[0]]);
+    await startSuccessfully([ids[0]]);
     await ready(ids[0]);
     expect(proc(ids[1])?.pid).toBeUndefined();
     expect(proc(ids[1])?.status).toBe('stopped');
@@ -536,7 +632,7 @@ describe('plugin services on the built-in supervisor', () => {
     'recovers a half-shutdown state twice without resurrecting a sibling: %s', async mode => {
       const ids = ['half-a', 'half-b'];
       for (const id of ids) fixture(id, { envInheritance: 'system' });
-      await startPluginServices(ids);
+      await startSuccessfully(ids);
       for (const id of ids) {
         await ready(id);
         await changePluginService(id, 'stop');
@@ -547,7 +643,8 @@ describe('plugin services on the built-in supervisor', () => {
       const ownerLock = join(pluginSupervisorDir(), 'owner.lock');
       if (mode === 'missing-result' || mode === 'empty-owner-missing-result') {
         rmSync(pluginSupervisorResultPath(), { force: true });
-      } else if (mode === 'missing-process-start') {
+      }
+      if (mode === 'missing-process-start') {
         const current = readPluginSupervisorResult()!;
         writeFileSync(pluginSupervisorResultPath(), JSON.stringify({ ...current, processStart: undefined }));
       } else if (mode === 'empty-owner-missing-result') {
@@ -564,7 +661,7 @@ describe('plugin services on the built-in supervisor', () => {
       expect(existsSync(ownerLock)).toBe(false);
       expect(readFleetState(pluginSupervisorStatePath())!.supervisorPid).toBe(0);
 
-      await startPluginServices([ids[0]]);
+      await startSuccessfully([ids[0]]);
       await ready(ids[0]);
       expect(proc(ids[1])?.pid).toBeUndefined();
       expect(proc(ids[1])?.status).toBe('stopped');
@@ -573,7 +670,7 @@ describe('plugin services on the built-in supervisor', () => {
   it('recovers state-only live orphans without a result or owner lock', async () => {
     const ids = ['state-orphan-a', 'state-orphan-b'];
     for (const id of ids) fixture(id, { envInheritance: 'system' });
-    await startPluginServices(ids);
+    await startSuccessfully(ids);
     for (const id of ids) await ready(id);
     const owner = readPluginSupervisorResult()!.pid;
     const childPids = ids.map(id => proc(id)!.pid!);
@@ -588,13 +685,13 @@ describe('plugin services on the built-in supervisor', () => {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       await stopPluginServices(undefined, { shutdownSupervisor: true });
     }
-    for (const pid of childPids) expect(pidAlive(pid)).toBe(false);
+    for (const pid of childPids) await expectProcessStopped(pid, 'orphaned plugin member');
     const desired = readPluginSupervisorDesired();
     for (const id of ids) expect(desired.services[id].running).toBe(false);
     expect(existsSync(join(pluginSupervisorDir(), 'owner.lock'))).toBe(false);
     expect(readFleetState(pluginSupervisorStatePath())!.supervisorPid).toBe(0);
 
-    await startPluginServices([ids[0]]);
+    await startSuccessfully([ids[0]]);
     await ready(ids[0]);
     expect(proc(ids[1])?.pid).toBeUndefined();
     expect(proc(ids[1])?.status).toBe('stopped');
@@ -603,7 +700,7 @@ describe('plugin services on the built-in supervisor', () => {
   it.each(['missing', 'mismatched'])('rejects live state with %s identity without launching a competing host', async mode => {
     const ids = ['triad-a', 'triad-b'];
     for (const id of ids) fixture(id, { envInheritance: 'system' });
-    await startPluginServices(ids);
+    await startSuccessfully(ids);
     for (const id of ids) await ready(id);
     const owner = readPluginSupervisorResult()!.pid;
     const childPids = ids.map(id => proc(id)!.pid!);
@@ -725,13 +822,13 @@ describe('plugin services on the built-in supervisor', () => {
     const one = proc('one')!.pid!;
     const two = proc('two')!.pid!;
     await stopCli('one');
-    expect(pidAlive(one)).toBe(false);
+    await expectProcessStopped(one, 'first plugin member', 'one');
     expect(proc('two')!.pid).toBe(two);
     expect(pidAlive(two)).toBe(true);
     expect(pidAlive(owner)).toBe(true);
     await stopCli('--all');
-    expect(pidAlive(two)).toBe(false);
-    expect(pidAlive(owner)).toBe(false);
+    await expectProcessStopped(two, 'second plugin member', 'two');
+    await expectProcessStopped(owner, 'supervisor');
     expect(existsSync(join(pluginSupervisorDir(), 'owner.lock'))).toBe(false);
     expect(readFleetState(pluginSupervisorStatePath())!.supervisorPid).toBe(0);
   }, 60_000);
@@ -745,7 +842,7 @@ describe('plugin services on the built-in supervisor', () => {
     expect(pidAlive(owner)).toBe(true);
     expect(proc('idle')!.pid).toBeUndefined();
     await stopCli('--all');
-    expect(pidAlive(owner)).toBe(false);
+    await expectProcessStopped(owner, 'supervisor');
     const closedResult = readFileSync(pluginSupervisorResultPath(), 'utf8');
     await stopCli('--all');
     expect(readFileSync(pluginSupervisorResultPath(), 'utf8')).toBe(closedResult);
@@ -761,7 +858,7 @@ describe('plugin services on the built-in supervisor', () => {
     const owner = readFleetState(pluginSupervisorStatePath())!.supervisorPid;
     await stopCli('--all');
     expect(readPluginSupervisorDesired().services.unregistered.running).toBe(false);
-    expect(pidAlive(owner)).toBe(false);
+    await expectProcessStopped(owner, 'supervisor');
     await delay(800);
     expect(existsSync(join(pluginSupervisorDir(), 'owner.lock'))).toBe(false);
     expect(readPluginProcesses().every(p => !p.pid && p.status === 'stopped')).toBe(true);
@@ -835,7 +932,7 @@ describe('plugin services on the built-in supervisor', () => {
     expect((await startPluginServices(['demo']))[0].action).toBe('already-running');
     expect(proc('demo')!.pid).toBe(pid);
     expect((await stopPluginServices(['demo']))[0].action).toBe('stopped');
-    expect(pidAlive(pid!)).toBe(false);
+    await expectProcessStopped(pid!, 'plugin member');
     expect(() => installLocalPlugin(root)).not.toThrow();
     expect((await deletePluginServices(['demo']))[0].action).toBe('deleted');
     expect(readPluginSupervisorDesired().services.demo).toBeUndefined();
@@ -855,7 +952,7 @@ describe('plugin services on the built-in supervisor', () => {
     expect(proc('one')!.pid).toBe(pid);
     const secondPid = proc('two')!.pid;
     expect((await deletePluginServices(['two']))[0].action).toBe('deleted');
-    expect(pidAlive(secondPid!)).toBe(false);
+    await expectProcessStopped(secondPid!, 'removed plugin member', 'two');
     expect(proc('one')!.pid).toBe(pid);
   }, 30_000);
 
@@ -907,7 +1004,7 @@ describe('plugin services on the built-in supervisor', () => {
     const start = Date.now();
     expect((await stopPluginServices(['stubborn']))[0].action).toBe('stopped');
     expect(Date.now() - start).toBeLessThan(5_000);
-    expect(pidAlive(pid)).toBe(false);
+    await expectProcessStopped(pid, 'non-cooperative plugin member', 'stubborn');
   }, 30_000);
 
   it('watches linked builds and disables the watcher on stop', async () => {
@@ -922,7 +1019,7 @@ describe('plugin services on the built-in supervisor', () => {
     await stopPluginServices(['linked']);
     writeFileSync(join(root, 'dist', 'botmux-build', 'stamp'), 'another build');
     await delay(800);
-    expect(pidAlive(nextPid)).toBe(false);
+    await expectProcessStopped(nextPid, 'stopped linked plugin member', 'linked');
     expect(proc('linked')!.status).toBe('stopped');
   }, 30_000);
 
@@ -937,7 +1034,7 @@ describe('plugin services on the built-in supervisor', () => {
     const second = resolvePluginServiceSpec(record, definition);
     await changePluginService('config', 'start', second);
     await ready('config');
-    expect(pidAlive(oldPid)).toBe(false);
+    await expectProcessStopped(oldPid, 'previous plugin generation');
     expect(JSON.parse(readFileSync(join(home, 'config.ready'), 'utf8')).args).toEqual(['changed argument']);
     expect(proc('config')!.configHash).toBe(second.external.configHash);
   }, 30_000);
@@ -989,7 +1086,7 @@ describe('plugin services on the built-in supervisor', () => {
     expect((await startPluginServices(['survivor']))[0].action).not.toBe('failed');
     await ready('survivor');
     expect(proc('survivor')!.pid).not.toBe(oldPid);
-    expect(pidAlive(oldPid)).toBe(false);
+    await expectProcessStopped(oldPid, 'previous plugin generation');
     expect(proc('stopped')!.status).toBe('stopped');
     expect(readFleetState(pluginSupervisorStatePath())!.procs.filter(p => p.pid > 1)).toHaveLength(1);
   }, 30_000);

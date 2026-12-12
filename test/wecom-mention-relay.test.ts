@@ -978,9 +978,91 @@ describe('a hand-over when the peer, the trust or the conversation changes under
     expect(bobTask()!.stopRequested).toBeFalsy();
     expect(n.core(1).core.interrupt).not.toHaveBeenCalled();
     const stopAnswers = n.events.filter(e => e.kind === 'reply' && e.bot === 'target bot').map(e => e.text);
-    expect(stopAnswers).toContain('当前任务由其他成员发起，请由发起人停止任务。');
+    // The other member's task is not stopped, and the same /stop also cancels
+    // alice's parked hand-over: one reply states both facts.
+    expect(stopAnswers).toContain('当前任务由其他成员发起，请由发起人停止任务。已停止其他机器人转交过来的请求。');
     expect(n.bot(1).mentionAdmissions.size).toBe(0);
     expect(n.bot(1).stopCancelledMentions.size).toBe(0);
+  });
+
+  // The false arm of the merged guard reply: with no parked hand-over cancelled,
+  // the answer stays the original one-member sentence and gains no 转交 clause.
+  // Mutation: making the guard always append the clause turns this red.
+  it('keeps the plain other-member stop reply when no hand-over was cancelled', async () => {
+    const n = network();
+    setGroupMode(n, 1, true, EPOCH_A);
+    await n.greet(1);
+    await n.bot(1).receive(groupMessage('bob-plain', '帮我看看日志', 'bob', 'room'));
+    const bobTask = () => n.tasks(1).find(t => t.message.messageId === 'bob-plain');
+    expect(bobTask()).toBeDefined();
+    await n.bot(1).receive(groupMessage('stop-other-plain', '/stop', 'alice', 'room'));
+    await n.tickAll(2);
+    const stopAnswers = n.events.filter(e => e.kind === 'reply' && e.bot === 'target bot').map(e => e.text);
+    expect(stopAnswers).toContain('当前任务由其他成员发起，请由发起人停止任务。');
+    expect(stopAnswers.some(text => text.includes('已停止其他机器人转交过来的请求'))).toBe(false);
+    expect(bobTask()!.stopRequested).toBeFalsy();
+    expect(n.core(1).core.interrupt).not.toHaveBeenCalled();
+  });
+
+  // A /stop that cancels the requester's own parked hand-over while her own
+  // task holds the route: the task stop and the hand-over cancellation are both
+  // stated in the one reply. The source side treats `cancelled` as silent, so
+  // this reply is the only confirmation the initiator gets.
+  // Mutation: dropping the cancelledMention composition in the active branch turns this red.
+  it('states both the task stop and the parked hand-over cancellation when the same user owns the active task', async () => {
+    const n = network();
+    await n.greet(1);
+    n.core(0).answer('@target bot 请看');
+    await n.bot(0).receive(groupMessage('m1'));
+    const lookup = gate();
+    let held = false;
+    n.channel.set('source bot', async body => {
+      if (body.operation === 'directory' && !held) {
+        held = true;
+        await lookup.wait();
+      }
+      return n.bot(0).receivePeer(body);
+    });
+    const relay = n.bot(0).tick();
+    await lookup.waiting;
+    // alice starts her own task while her hand-over acceptance is parked.
+    await n.bot(1).receive(groupMessage('alice-own-task', '先处理自己的任务', 'alice', 'room'));
+    expect(n.tasks(1).find(t => t.message.messageId === 'alice-own-task')).toBeDefined();
+    await n.bot(1).receive(groupMessage('stop-own-active', '/stop', 'alice', 'room'));
+    const stopAnswers = n.events.filter(e => e.kind === 'reply' && e.bot === 'target bot').map(e => e.text);
+    expect(stopAnswers).toContain('已请求停止当前任务，也停止了其他机器人转交过来的请求。');
+    expect(stopAnswers).not.toContain('已请求停止当前任务。');
+    expect(n.tasks(1).find(t => t.message.messageId === 'alice-own-task')).toMatchObject({ stopRequested: true });
+    expect(Object.values(n.state(1).native.peerReceipts ?? {}).filter(r => r.operation === 'mention'))
+      .toEqual([expect.objectContaining({ status: 'cancelled' })]);
+    lookup.open();
+    await relay;
+    await n.tickAll(2);
+    expect(n.tasks(1).filter(t => t.relay)).toEqual([]);
+    expect(n.bot(1).mentionAdmissions.size).toBe(0);
+    expect(n.bot(1).stopCancelledMentions.size).toBe(0);
+  });
+
+  // The fast task-stop branch must use the same /stop command gate as the lane:
+  // a talk user whose command list excludes /stop gets 「需要管理权限」 and the
+  // fast path must not mark (let alone interrupt) her own task before that refusal.
+  // Mutation: restoring the weak allowed()-only task gate turns this red.
+  it('does not stop the own task on the fast path when talk lacks /stop in its command list', async () => {
+    const n = network();
+    n.connections[0].write({ botToBotMention: true }, ['bob']);
+    n.connections[1].write({ botToBotMention: true }, ['bob']);
+    n.connections[1].override({ canTalkDaemonCommands: ['/status'] });
+    await n.greet(1);
+    await n.bot(0).receive(groupMessage('grant-0', '/grant alice talk', 'bob', 'room'));
+    await n.bot(1).receive(groupMessage('grant-1', '/grant alice talk', 'bob', 'room'));
+    await n.bot(1).receive(groupMessage('alice-task-perm', '帮我看看日志', 'alice', 'room'));
+    expect(n.tasks(1).find(t => t.message.messageId === 'alice-task-perm')).toBeDefined();
+    await n.bot(1).receive(groupMessage('stop-perm', '/stop', 'alice', 'room'));
+    expect(n.tasks(1).find(t => t.message.messageId === 'alice-task-perm')?.stopRequested).toBeFalsy();
+    const stopAnswers = n.events.filter(e => e.kind === 'reply' && e.bot === 'target bot').map(e => e.text);
+    expect(stopAnswers).toContain('此操作需要管理权限。');
+    await n.tickAll(2);
+    expect(n.core(1).core.interrupt).not.toHaveBeenCalled();
   });
 
   // K3：/stop 一回复「已停止…」，取消就必须已经落盘。回复之后、受理醒来之前

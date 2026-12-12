@@ -1,0 +1,1405 @@
+/**
+ * 单机（非 primary）长断线 / 重启后的入站补收。
+ *
+ * 真实组件：断点文件、按 app + message_id 的持久去重、原 `im.message.receive_v1` 入口、
+ * 准入与按锚点串行的车道。只替换飞书网络层（列群、拉历史、查 union_id）和 WS 传输，
+ * 传输的生命周期回调由测试按时序触发；时钟是假时钟。
+ */
+// 第一行：不在数据目录围栏内就拒绝运行（afterEach 会删 dedup 目录）。
+import './helpers/require-fenced-data-dir.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import ts from 'typescript';
+
+const net = vi.hoisted(() => ({
+  transports: new Map<string, { dispatcher: any; lifecycle: any }>(),
+  chats: new Map<string, Array<{ chatId: string; chatMode?: string }>>(),
+  history: new Map<string, any[]>(),
+  historyFailure: new Map<string, Error>(),
+  /** 拉某群历史前先等这个门，模拟慢分页。 */
+  historyGate: new Map<string, Promise<void>>(),
+  historyCalls: [] as Array<{ app: string; chatId: string; startTimeMs?: number; endTimeMs?: number }>,
+  unionLookup: vi.fn(async (_app: string, _openId: string): Promise<any> => ({ status: 'unavailable' })),
+  outbound: vi.fn(async (..._args: any[]) => 'om_outbound'),
+}));
+
+vi.mock('../src/im/lark/transport/connection.js', () => ({
+  startLarkConnection: vi.fn((appId: string, _secret: string, dispatcher: any, _brand: unknown, lifecycle: any) => {
+    net.transports.set(appId, { dispatcher, lifecycle });
+    return { close: vi.fn(), isConnected: () => true, switchDomain: () => false };
+  }),
+}));
+
+vi.mock('../src/im/lark/client.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/im/lark/client.js')>();
+  return {
+    ...actual,
+    listChatMessagesUntil: async (app: string, chatId: string, options: any = {}) => {
+      net.historyCalls.push({ app, chatId, startTimeMs: options.startTimeMs, endTimeMs: options.endTimeMs });
+      const gate = net.historyGate.get(chatId);
+      if (gate) await gate;
+      const failure = net.historyFailure.get(chatId);
+      if (failure) throw failure;
+      const chronological = [...(net.history.get(chatId) ?? [])];
+      if (!options.stopAfter) return chronological;
+      // 与真实 helper 一致：最新向最旧扫描，stopAfter 命中的那条也包含在结果里。
+      const scanned: any[] = [];
+      for (const message of chronological.reverse()) {
+        scanned.push(message);
+        if (options.stopAfter(message, scanned.length)) return scanned.reverse();
+      }
+      return scanned.reverse();
+    },
+    getMessageDetail: async (_app: string, messageId: string) => {
+      throw new Error(`unexpected message detail lookup ${messageId}`);
+    },
+    resolveUnionIdFromOpenIdStrict: (app: string, openId: string) => net.unionLookup(app, openId),
+    resolveUnionIdFromOpenId: async () => null,
+    resolveMessageSenderUnionId: async () => null,
+    getChatMode: async () => 'group',
+    getChatModeStrict: async () => 'group',
+    getCachedChatMode: () => 'group',
+    getCachedChatModeStrict: () => 'group',
+    getChatInfo: async () => ({ userCount: 3, botCount: 1 }),
+    listCurrentChatBotMembers: async () => [],
+    isHumanOpenId: async () => true,
+    getUserProfile: async () => null,
+    getChatName: async () => null,
+    listChatMemberOpenIds: async () => [],
+    replyMessage: (...args: any[]) => net.outbound('reply', ...args),
+    sendMessage: (...args: any[]) => net.outbound('send', ...args),
+    sendUserMessage: (...args: any[]) => net.outbound('dm', ...args),
+  };
+});
+
+vi.mock('../src/services/groups-store.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/services/groups-store.js')>()),
+  listChats: async (app: string) => net.chats.get(app) ?? [],
+}));
+
+import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
+import { config } from '../src/config.js';
+import {
+  createLarkEventDispatcherRuntime,
+  markForwardFollowupsSessionsReady,
+  recoverIngressGapOnce,
+  __resetEventClaimsForTest,
+  type EventHandlers,
+} from '../src/im/lark/event-dispatcher.js';
+import { readIngressGapCheckpoint, planIngressGapWindow, INGRESS_GAP_MAX_WINDOW_MS, INGRESS_GAP_THRESHOLD_MS, ingressGapApplicationContext } from '../src/im/lark/ingress-gap-recovery.js';
+import { registerLarkConnectionHealth } from '../src/im/lark/transport/connection-health.js';
+import { _resetCacheForTest as resetSeen, claimMessageOnce, hasClaimedMessage, markListenerPreflightPending } from '../src/services/seen-message-store.js';
+import { _resetCacheForTest as resetTriggered } from '../src/services/triggered-message-store.js';
+import { __resetAnchorQueues } from '../src/utils/anchor-serializer.js';
+
+const HOUR = 60 * 60_000;
+const MIN = 60_000;
+const T0 = Date.parse('2026-12-10T06:00:00.000Z');
+const USER = 'ou_gap_user';
+const UNION_ONLY_USER = 'ou_gap_union_user';
+const UNION = 'on_gap_union';
+const STRANGER = 'ou_gap_stranger';
+
+let appSeq = 0;
+const cleanups: Array<() => void> = [];
+
+interface Bot {
+  appId: string;
+  openId: string;
+  link: { lastInboundAt: number | null };
+  turns: Array<{ kind: 'new' | 'reply'; data: any; ctx: any }>;
+  handlers: EventHandlers;
+}
+
+function newBot(options: {
+  allowedUsers?: string[];
+  handle?: (data: any) => Promise<void>;
+  extraHandlers?: Partial<EventHandlers>;
+} = {}): Bot {
+  appSeq += 1;
+  const appId = `cli_gap_${appSeq}_${Math.random().toString(36).slice(2, 8)}`;
+  const openId = `ou_gap_bot_${appSeq}`;
+  const bot = registerBot({
+    larkAppId: appId,
+    larkAppSecret: 'secret',
+    cliId: 'claude-code',
+    allowedUsers: options.allowedUsers ?? [USER],
+  } as any);
+  bot.botOpenId = openId;
+  const link = { lastInboundAt: null as number | null };
+  cleanups.push(registerLarkConnectionHealth(appId, () => ({
+    state: 'connected', since: T0, attempts: 1, lastInboundAt: link.lastInboundAt,
+  })));
+  const turns: Bot['turns'] = [];
+  const record = (kind: 'new' | 'reply') => async (data: any, ctx: any) => {
+    turns.push({ kind, data, ctx });
+    await options.handle?.(data);
+  };
+  markForwardFollowupsSessionsReady(appId);
+  return {
+    appId,
+    openId,
+    link,
+    turns,
+    handlers: {
+      handleCardAction: vi.fn(async () => ({})),
+      handleNewTopic: vi.fn(record('new')),
+      handleThreadReply: vi.fn(record('reply')),
+      isSessionOwner: () => false,
+      ...options.extraHandlers,
+    },
+  };
+}
+
+function start(bot: Bot, options: Record<string, unknown> = {}) {
+  const runtime = createLarkEventDispatcherRuntime(bot.appId, 'secret', bot.handlers, 'feishu', undefined, options as any);
+  runtime.connect();
+  cleanups.push(() => runtime.close());
+  return runtime;
+}
+
+const lifecycle = (bot: Bot) => net.transports.get(bot.appId)!.lifecycle;
+const receive = (bot: Bot, data: any) => net.transports.get(bot.appId)!.dispatcher.handles.get('im.message.receive_v1')(data);
+
+/** 一行 REST 历史消息（列表接口的形状）。 */
+function row(input: {
+  id: string; chatId: string; at: number; text?: string; sender?: string; mentions?: string[];
+  bot?: string; parentId?: string; deleted?: boolean; msgType?: string;
+}) {
+  const mentions = (input.mentions ?? []).map((openId, index) => ({
+    key: `@_user_${index + 1}`, id: openId, id_type: 'open_id', name: `bot${index + 1}`,
+  }));
+  const prefix = mentions.map(mention => `${mention.key} `).join('');
+  return {
+    message_id: input.id,
+    chat_id: input.chatId,
+    chat_type: 'group',
+    msg_type: input.msgType ?? 'text',
+    create_time: String(input.at),
+    body: { content: JSON.stringify({ text: `${prefix}${input.text ?? '问题'}` }) },
+    mentions,
+    ...(input.parentId ? { parent_id: input.parentId, root_id: input.parentId } : {}),
+    ...(input.deleted ? { deleted: true } : {}),
+    sender: input.bot
+      ? { id: input.bot, id_type: 'app_id', sender_type: 'app' }
+      : { id: input.sender ?? USER, id_type: 'open_id', sender_type: 'user' },
+  };
+}
+
+/** 同一条消息的实时 WS 事件形状。 */
+function wsEvent(input: { id: string; chatId: string; at: number; mentions: string[]; sender?: string; text?: string }) {
+  const mentions = input.mentions.map((openId, index) => ({ key: `@_user_${index + 1}`, id: { open_id: openId }, name: `bot${index + 1}` }));
+  return {
+    sender: { sender_id: { open_id: input.sender ?? USER }, sender_type: 'user' },
+    message: {
+      message_id: input.id,
+      chat_id: input.chatId,
+      chat_type: 'group',
+      message_type: 'text',
+      create_time: String(input.at),
+      content: JSON.stringify({ text: `${mentions.map(mention => `${mention.key} `).join('')}${input.text ?? '问题'}` }),
+      mentions,
+    },
+  };
+}
+
+/** 推进假时钟并让 setImmediate 排队的原入口工作跑完。 */
+async function drain(rounds = 40): Promise<void> {
+  for (let index = 0; index < rounds; index++) {
+    await vi.advanceTimersByTimeAsync(5);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+}
+
+function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(settle => { resolve = settle; });
+  return { promise, resolve };
+}
+
+// 源码结构护栏(K2)：tryDispatchSuperAgentInbound 埋在 daemon 闭包中，当前没有可导入
+// seam；这里只切出并执行真实函数，断言其路由行为，不读取源码文本作断言。
+function daemonFunction(name: string, scope: Record<string, unknown>) {
+  const source = ts.createSourceFile('daemon.ts', readFileSync(join(process.cwd(), 'src/daemon.ts'), 'utf8'),
+    ts.ScriptTarget.Latest, true);
+  const declaration = source.statements.find(statement => ts.isFunctionDeclaration(statement)
+    && statement.name?.text === name);
+  if (!declaration) throw new Error(`Missing daemon function ${name}`);
+  const code = ts.transpileModule(declaration.getText(source), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  return new Function('scope', `with (scope) { ${code}; return ${name}; }`)(scope);
+}
+
+const turnIds = (bot: Bot) => bot.turns.map(turn => turn.data.message.message_id);
+const checkpointFile = (bot: Bot) => join(config.session.dataDir, 'dedup', `ingress-gap-${bot.appId}.json`);
+const checkpoint = (bot: Bot) => {
+  const read = readIngressGapCheckpoint(bot.appId);
+  if (read.kind !== 'ok') throw new Error(`checkpoint ${read.kind}`);
+  return read.checkpoint;
+};
+
+/** 断开前最后一帧在 `lastFrame`，断开发生在 `at`。 */
+function disconnect(bot: Bot, lastFrame: number, at = lastFrame + 30_000): void {
+  bot.link.lastInboundAt = lastFrame;
+  vi.setSystemTime(at);
+  lifecycle(bot).onReconnecting();
+}
+
+async function reconnect(bot: Bot, at: number): Promise<void> {
+  vi.setSystemTime(at);
+  bot.link.lastInboundAt = at;
+  lifecycle(bot).onReconnected();
+  await drain();
+}
+
+/** 模拟进程重启：内存缓存清空，盘上状态保留。 */
+function restartProcess(): void {
+  resetSeen();
+  resetTriggered();
+  __resetEventClaimsForTest();
+  __resetAnchorQueues();
+}
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  vi.setSystemTime(T0);
+  config.daemon.forwardFollowupWaitMs = 0;
+  net.transports.clear();
+  net.chats.clear();
+  net.history.clear();
+  net.historyFailure.clear();
+  net.historyGate.clear();
+  net.historyCalls.length = 0;
+  net.unionLookup.mockReset().mockResolvedValue({ status: 'unavailable' });
+  net.outbound.mockClear();
+  restartProcess();
+});
+
+afterEach(() => {
+  for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+  __testOnly_resetBotRegistry();
+  vi.useRealTimers();
+  rmSync(join(config.session.dataDir, 'dedup'), { recursive: true, force: true });
+});
+
+describe('单机长断线补收', () => {
+  it('断线 7 小时后重连：窗口内真人 @ 经原入口处理一次，实时重推和同窗口第二遍都不重复', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_main';
+    net.chats.set(bot.appId, [{ chatId }]);
+    start(bot);
+    bot.link.lastInboundAt = T0;
+    lifecycle(bot).onReady();
+    await drain();
+
+    // 断线前实时收到并处理的一条 @。
+    const live = { id: 'om_gap_live', chatId, at: T0 + 20_000, mentions: [bot.openId] };
+    vi.setSystemTime(T0 + 20_000);
+    await receive(bot, wsEvent(live));
+    await drain();
+    disconnect(bot, T0 + 40_000);
+
+    const asked = T0 + 3 * HOUR;
+    net.history.set(chatId, [
+      row({ ...live, at: live.at }),
+      row({ id: 'om_gap_asked', chatId, at: asked, mentions: [bot.openId], text: '帮我看下指标口径' }),
+      row({ id: 'om_gap_chatter', chatId, at: asked + 1_000, text: '与 bot 无关的闲聊' }),
+      row({ id: 'om_gap_command', chatId, at: asked + 2_000, mentions: [bot.openId], text: '/close' }),
+      // 撤回的卡片行没有正文和 @；不能拿去拉卡片详情。
+      row({ id: 'om_gap_recalled', chatId, at: asked + 3_000, deleted: true, msgType: 'interactive' }),
+      row({ id: 'om_gap_answered', chatId, at: asked + 4_000, mentions: [bot.openId] }),
+      row({ id: 'om_gap_answer', chatId, at: asked + 5_000, bot: bot.appId, parentId: 'om_gap_answered' }),
+      // 之后任意一条 bot 消息都不能当作答过 om_gap_unrelated。
+      row({ id: 'om_gap_unrelated', chatId, at: asked + 6_000, mentions: [bot.openId] }),
+      row({ id: 'om_gap_later_bot', chatId, at: asked + 7_000, bot: bot.appId }),
+    ]);
+    await reconnect(bot, T0 + 7 * HOUR);
+
+    expect(turnIds(bot)).toEqual(['om_gap_live', 'om_gap_asked', 'om_gap_unrelated']);
+    const recovered = bot.turns[1]!;
+    expect(recovered.data.sender.sender_id.open_id).toBe(USER);
+    expect(recovered.data.message.chat_id).toBe(chatId);
+    expect(recovered.ctx.ingressGapDelivery).toEqual({ createdAt: asked });
+    expect(bot.turns[0]!.ctx.ingressGapDelivery).toBeUndefined();
+    const scan = checkpoint(bot);
+    expect(scan.outageFrom).toBeUndefined();
+    expect(scan.lastScan).toMatchObject({
+      handedToEntry: 2,
+      skipped: { deduped: 1, 'not-mentioned': 1, 'control-command': 1, recalled: 1, 'already-replied': 1, 'bot-sender': 2 },
+    });
+
+    // 飞书晚到的实时重推。
+    await receive(bot, wsEvent({ id: 'om_gap_asked', chatId, at: asked, mentions: [bot.openId] }));
+    await drain();
+    // 同一窗口再跑一遍，同样交给原入口。
+    const window = planIngressGapWindow(T0 + 40_000, Date.now())!;
+    const again = await recoverIngressGapOnce({ larkAppId: bot.appId, window, dispatch: data => receive(bot, data) });
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_gap_live', 'om_gap_asked', 'om_gap_unrelated']);
+    expect(again.audit.handedToEntry).toBe(0);
+  });
+
+  it('不到 2 分钟的短断线不扫历史', async () => {
+    const bot = newBot();
+    net.chats.set(bot.appId, [{ chatId: 'oc_gap_short' }]);
+    start(bot);
+    bot.link.lastInboundAt = T0;
+    lifecycle(bot).onReady();
+    disconnect(bot, T0 + 10_000, T0 + 20_000);
+    await reconnect(bot, T0 + 90_000);
+
+    expect(net.historyCalls).toEqual([]);
+    expect(checkpoint(bot).outageFrom).toBeUndefined();
+  });
+
+  it('同一次断线中途的假重连：首轮补收被下一次断开打断时保留最早断点，最终重连补齐', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_flap';
+    net.chats.set(bot.appId, [{ chatId }]);
+    start(bot);
+    bot.link.lastInboundAt = T0;
+    lifecycle(bot).onReady();
+    disconnect(bot, T0 + 30_000);
+    net.history.set(chatId, [row({ id: 'om_gap_flap', chatId, at: T0 + 2 * HOUR, mentions: [bot.openId] })]);
+
+    // 21:37 那种连上又马上死掉的连接：拉历史失败，随后看门狗重建。
+    net.historyFailure.set(chatId, new Error('socket hang up'));
+    vi.setSystemTime(T0 + 7 * HOUR);
+    bot.link.lastInboundAt = T0 + 7 * HOUR;
+    lifecycle(bot).onReconnected();
+    await drain(5);
+    disconnect(bot, T0 + 7 * HOUR, T0 + 7 * HOUR + 15 * 60_000);
+    expect(checkpoint(bot).outageFrom).toBe(T0 + 30_000);
+
+    net.historyFailure.clear();
+    await reconnect(bot, T0 + 8 * HOUR);
+    expect(turnIds(bot)).toEqual(['om_gap_flap']);
+    expect(net.historyCalls.at(-1)!.startTimeMs).toBe(T0 + 30_000 - 2 * 60_000);
+    expect(checkpoint(bot).outageFrom).toBeUndefined();
+  });
+
+  it('补收中途某群失败：断点不前推，60 秒后重试跳过已补完的群，各消息只处理一次', async () => {
+    const bot = newBot();
+    net.chats.set(bot.appId, [{ chatId: 'oc_gap_a' }, { chatId: 'oc_gap_b' }]);
+    start(bot);
+    bot.link.lastInboundAt = T0;
+    lifecycle(bot).onReady();
+    disconnect(bot, T0 + 30_000);
+    net.history.set('oc_gap_a', [row({ id: 'om_gap_a', chatId: 'oc_gap_a', at: T0 + HOUR, mentions: [bot.openId] })]);
+    net.history.set('oc_gap_b', [row({ id: 'om_gap_b', chatId: 'oc_gap_b', at: T0 + HOUR, mentions: [bot.openId] })]);
+    net.historyFailure.set('oc_gap_b', new Error('ETIMEDOUT'));
+
+    await reconnect(bot, T0 + 7 * HOUR);
+    expect(turnIds(bot)).toEqual(['om_gap_a']);
+    expect(checkpoint(bot).outageFrom).toBe(T0 + 30_000);
+
+    net.historyFailure.clear();
+    const callsBeforeRetry = net.historyCalls.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_gap_a', 'om_gap_b']);
+    expect(net.historyCalls.slice(callsBeforeRetry).map(call => call.chatId)).toEqual(['oc_gap_b']);
+    expect(checkpoint(bot).outageFrom).toBeUndefined();
+  });
+
+  it('补收中途进程退出：重启后从同一断点重扫，已派发的由持久去重挡住，剩下的补上', async () => {
+    const bot = newBot();
+    net.chats.set(bot.appId, [{ chatId: 'oc_gap_a' }, { chatId: 'oc_gap_b' }]);
+    const first = start(bot);
+    bot.link.lastInboundAt = T0;
+    lifecycle(bot).onReady();
+    disconnect(bot, T0 + 30_000);
+    net.history.set('oc_gap_a', [row({ id: 'om_gap_a', chatId: 'oc_gap_a', at: T0 + HOUR, mentions: [bot.openId] })]);
+    net.history.set('oc_gap_b', [row({ id: 'om_gap_b', chatId: 'oc_gap_b', at: T0 + HOUR, mentions: [bot.openId] })]);
+    net.historyFailure.set('oc_gap_b', new Error('ETIMEDOUT'));
+    await reconnect(bot, T0 + 7 * HOUR);
+    first.close();
+    expect(checkpoint(bot).outageFrom).toBe(T0 + 30_000);
+
+    restartProcess();
+    net.historyFailure.clear();
+    vi.setSystemTime(T0 + 7 * HOUR + 5 * 60_000);
+    start(bot);
+    bot.link.lastInboundAt = Date.now();
+    lifecycle(bot).onReady();
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_gap_a', 'om_gap_b']);
+    expect(checkpoint(bot).lastScan).toMatchObject({ handedToEntry: 1, skipped: { deduped: 1 } });
+  });
+
+  it('正常停机 7 小时后启动：首次连上即从最后收帧处补收', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_restart';
+    net.chats.set(bot.appId, [{ chatId }]);
+    const first = start(bot);
+    bot.link.lastInboundAt = T0;
+    lifecycle(bot).onReady();
+    vi.setSystemTime(T0 + 10_000);
+    first.close();
+
+    restartProcess();
+    net.history.set(chatId, [row({ id: 'om_gap_downtime', chatId, at: T0 + 3 * HOUR, mentions: [bot.openId] })]);
+    vi.setSystemTime(T0 + 7 * HOUR);
+    start(bot);
+    bot.link.lastInboundAt = Date.now();
+    lifecycle(bot).onReady();
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_gap_downtime']);
+    expect(net.historyCalls[0]!.startTimeMs).toBe(T0 - 2 * 60_000);
+  });
+
+  it('回看最多 24 小时，更早的消息不自动处理', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_cap';
+    net.chats.set(bot.appId, [{ chatId }]);
+    start(bot);
+    bot.link.lastInboundAt = T0;
+    lifecycle(bot).onReady();
+    disconnect(bot, T0 + 30_000);
+    const now = T0 + 30 * HOUR;
+    net.history.set(chatId, [
+      row({ id: 'om_gap_too_old', chatId, at: now - 25 * HOUR, mentions: [bot.openId] }),
+      row({ id: 'om_gap_in_cap', chatId, at: now - 23 * HOUR, mentions: [bot.openId] }),
+    ]);
+    await reconnect(bot, now);
+
+    expect(turnIds(bot)).toEqual(['om_gap_in_cap']);
+    expect(net.historyCalls[0]!.startTimeMs).toBe(now - INGRESS_GAP_MAX_WINDOW_MS);
+    expect(checkpoint(bot).lastScan).toMatchObject({ capped: true, handedToEntry: 1 });
+  });
+
+  it('断线超过 8 小时：断点附近的消息去重记录已过期，无法确认是否处理过，跳过不派发', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_expired';
+    net.chats.set(bot.appId, [{ chatId }]);
+    start(bot);
+    bot.link.lastInboundAt = T0;
+    lifecycle(bot).onReady();
+    // 断线前一分钟实时处理过的 @，它的去重记录 8 小时后过期。
+    vi.setSystemTime(T0 + 60_000);
+    await receive(bot, wsEvent({ id: 'om_gap_edge', chatId, at: T0 + 60_000, mentions: [bot.openId] }));
+    await drain();
+    disconnect(bot, T0 + 2 * 60_000);
+    net.history.set(chatId, [
+      row({ id: 'om_gap_edge', chatId, at: T0 + 60_000, mentions: [bot.openId] }),
+      row({ id: 'om_gap_after', chatId, at: T0 + HOUR, mentions: [bot.openId] }),
+    ]);
+    restartProcess();
+    await reconnect(bot, T0 + 9 * HOUR);
+
+    expect(turnIds(bot)).toEqual(['om_gap_edge', 'om_gap_after']);
+    expect(checkpoint(bot).lastScan).toMatchObject({ handedToEntry: 1, skipped: { deduped: 1 } });
+  });
+
+  it('回退到旧版本运行一段后再切回：从旧版本最后一次认领算起，不重扫它已收过的时段', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_rollback';
+    net.chats.set(bot.appId, [{ chatId }]);
+    const first = start(bot);
+    bot.link.lastInboundAt = T0;
+    lifecycle(bot).onReady();
+    vi.setSystemTime(T0 + 10_000);
+    first.close();
+
+    // 旧版本接手 5 小时，期间照常收消息（只写去重库，不写断点）。
+    restartProcess();
+    vi.setSystemTime(T0 + 5 * HOUR);
+    const { claimMessageOnce } = await import('../src/services/seen-message-store.js');
+    claimMessageOnce(bot.appId, 'om_gap_old_version');
+
+    restartProcess();
+    net.history.set(chatId, [
+      row({ id: 'om_gap_during_old', chatId, at: T0 + 3 * HOUR, mentions: [bot.openId] }),
+      row({ id: 'om_gap_after_old', chatId, at: T0 + 6 * HOUR, mentions: [bot.openId] }),
+    ]);
+    vi.setSystemTime(T0 + 7 * HOUR);
+    start(bot);
+    bot.link.lastInboundAt = Date.now();
+    lifecycle(bot).onReady();
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_gap_after_old']);
+    expect(net.historyCalls[0]!.startTimeMs).toBe(T0 + 5 * HOUR - 2 * 60_000);
+  });
+
+  it('不同 bot 各按自己的 @、去重和回复判定', async () => {
+    const a = newBot();
+    const b = newBot();
+    const chatId = 'oc_gap_shared';
+    for (const bot of [a, b]) {
+      net.chats.set(bot.appId, [{ chatId }]);
+      start(bot);
+      bot.link.lastInboundAt = T0;
+      lifecycle(bot).onReady();
+      disconnect(bot, T0 + 30_000);
+    }
+    net.history.set(chatId, [
+      row({ id: 'om_gap_to_a', chatId, at: T0 + HOUR, mentions: [a.openId] }),
+      row({ id: 'om_gap_to_b', chatId, at: T0 + HOUR + 1, mentions: [b.openId] }),
+      row({ id: 'om_gap_to_both', chatId, at: T0 + HOUR + 2, mentions: [a.openId, b.openId] }),
+      // a 已答过 om_gap_to_both；这不代表 b 答过。
+      row({ id: 'om_gap_a_answer', chatId, at: T0 + HOUR + 3, bot: a.appId, parentId: 'om_gap_to_both' }),
+    ]);
+    await reconnect(a, T0 + 7 * HOUR);
+    await reconnect(b, T0 + 7 * HOUR);
+
+    expect(turnIds(a)).toEqual(['om_gap_to_a']);
+    expect(turnIds(b)).toEqual(['om_gap_to_b', 'om_gap_to_both']);
+  });
+
+  it('补收仍走原准入：陌生人的 @ 不处理，也不因旧消息发授权申请卡', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_admission';
+    net.chats.set(bot.appId, [{ chatId }]);
+    start(bot);
+    bot.link.lastInboundAt = T0;
+    lifecycle(bot).onReady();
+    disconnect(bot, T0 + 30_000);
+    net.history.set(chatId, [
+      row({ id: 'om_gap_stranger', chatId, at: T0 + HOUR, sender: STRANGER, mentions: [bot.openId] }),
+      row({ id: 'om_gap_member', chatId, at: T0 + HOUR + 1, mentions: [bot.openId] }),
+    ]);
+    await reconnect(bot, T0 + 7 * HOUR);
+
+    expect(turnIds(bot)).toEqual(['om_gap_member']);
+    expect(net.outbound).not.toHaveBeenCalled();
+  });
+
+  it('历史接口缺 union_id：派发前按原发送者补齐，和长连接事件同形', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_union';
+    net.chats.set(bot.appId, [{ chatId }]);
+    net.unionLookup.mockImplementation(async (_app, openId) => openId === UNION_ONLY_USER
+      ? { status: 'resolved', unionId: UNION }
+      : { status: 'unavailable' });
+    net.history.set(chatId, [
+      row({ id: 'om_gap_union', chatId, at: T0 + HOUR, sender: UNION_ONLY_USER, mentions: [bot.openId] }),
+      row({ id: 'om_gap_no_union', chatId, at: T0 + HOUR + 1, mentions: [bot.openId] }),
+    ]);
+    vi.setSystemTime(T0 + 7 * HOUR);
+    const dispatched: any[] = [];
+    await recoverIngressGapOnce({
+      larkAppId: bot.appId,
+      window: planIngressGapWindow(T0, Date.now())!,
+      dispatch: data => dispatched.push(data),
+    });
+
+    expect(dispatched.map(data => data.sender.sender_id)).toEqual([
+      { open_id: UNION_ONLY_USER, union_id: UNION },
+      { open_id: USER },
+    ]);
+  });
+
+  it('查 union_id 暂时失败：这个群一条都不派发，断点保留等重试', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_union_retry';
+    net.chats.set(bot.appId, [{ chatId }]);
+    net.unionLookup.mockResolvedValue({ status: 'retryable', error: 'Lark union_id lookup failed: code=99991400' });
+    start(bot);
+    bot.link.lastInboundAt = T0;
+    lifecycle(bot).onReady();
+    disconnect(bot, T0 + 30_000);
+    net.history.set(chatId, [
+      row({ id: 'om_gap_first', chatId, at: T0 + HOUR, mentions: [bot.openId] }),
+      row({ id: 'om_gap_second', chatId, at: T0 + HOUR + 1, mentions: [bot.openId] }),
+    ]);
+    await reconnect(bot, T0 + 7 * HOUR);
+
+    expect(turnIds(bot)).toEqual([]);
+    expect(checkpoint(bot).outageFrom).toBe(T0 + 30_000);
+  });
+
+  it('同一话题正忙时补收的消息排在后面，不打断当前轮，之后只处理一次', async () => {
+    let releaseBusy!: () => void;
+    const busy = new Promise<void>(resolve => { releaseBusy = resolve; });
+    const bot = newBot({ handle: async data => { if (data.message.message_id === 'om_gap_busy') await busy; } });
+    const chatId = 'oc_gap_busy';
+    net.chats.set(bot.appId, [{ chatId }]);
+    start(bot);
+    bot.link.lastInboundAt = T0;
+    lifecycle(bot).onReady();
+    disconnect(bot, T0 + 30_000);
+    net.history.set(chatId, [{
+      ...row({ id: 'om_gap_queued', chatId, at: T0 + HOUR, mentions: [bot.openId], parentId: 'om_gap_topic' }),
+      thread_id: 'omt_gap_topic',
+    }]);
+
+    // 重连后同一话题先到一条实时消息，它的轮次一直没结束。
+    vi.setSystemTime(T0 + 7 * HOUR);
+    const live = wsEvent({ id: 'om_gap_busy', chatId, at: T0 + 7 * HOUR, mentions: [bot.openId] });
+    Object.assign(live.message, { root_id: 'om_gap_topic', parent_id: 'om_gap_topic', thread_id: 'omt_gap_topic' });
+    await receive(bot, live);
+    await drain();
+    await reconnect(bot, T0 + 7 * HOUR + 1_000);
+    expect(turnIds(bot)).toEqual(['om_gap_busy']);
+
+    releaseBusy();
+    await drain();
+    expect(turnIds(bot)).toEqual(['om_gap_busy', 'om_gap_queued']);
+    await reconnect(bot, T0 + 7 * HOUR + 2_000);
+    expect(turnIds(bot)).toEqual(['om_gap_busy', 'om_gap_queued']);
+  });
+
+  it('primary 模式不启用单机补收：不写断点、不扫历史', async () => {
+    const bot = newBot();
+    net.chats.set(bot.appId, [{ chatId: 'oc_gap_primary' }]);
+    net.history.set('oc_gap_primary', [row({ id: 'om_gap_primary', chatId: 'oc_gap_primary', at: T0 + HOUR, mentions: [bot.openId] })]);
+    const enqueuePrimary = vi.fn(async () => ({ kind: 'inserted' as const }));
+    start(bot, { enqueuePrimary, primaryRecoverySettleMs: 0 });
+    bot.link.lastInboundAt = T0;
+    lifecycle(bot).onReady();
+    disconnect(bot, T0 + 30_000);
+    await reconnect(bot, T0 + 7 * HOUR);
+
+    expect(existsSync(join(config.session.dataDir, 'dedup', `ingress-gap-${bot.appId}.json`))).toBe(false);
+    expect(net.historyCalls).toEqual([]);
+    expect(bot.turns).toEqual([]);
+  });
+});
+
+/** 启动 runtime 并在 T0 连上。 */
+async function online(bot: Bot) {
+  const runtime = start(bot);
+  bot.link.lastInboundAt = T0;
+  lifecycle(bot).onReady();
+  await drain();
+  return runtime;
+}
+
+/** 重连但只推进一点时间，让补收停在在途的请求上。 */
+async function reconnectPartly(bot: Bot, at: number): Promise<void> {
+  vi.setSystemTime(at);
+  bot.link.lastInboundAt = at;
+  lifecycle(bot).onReconnected();
+  await drain(5);
+}
+
+describe('断线、重试、关闭与在途补收交叠', () => {
+  it('补收被下一次断线打断时 union 查询在途：迟到的结果不派发、不记已补完，第二段断线的新消息照常补上', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_union_inflight';
+    net.chats.set(bot.appId, [{ chatId }]);
+    await online(bot);
+    disconnect(bot, T0 + 30_000);
+    const first = row({ id: 'om_gap_first', chatId, at: T0 + HOUR, mentions: [bot.openId] });
+    net.history.set(chatId, [first]);
+    const slowUnion = deferred<any>();
+    net.unionLookup.mockImplementationOnce(() => slowUnion.promise);
+    await reconnectPartly(bot, T0 + 7 * HOUR);
+    expect(net.unionLookup).toHaveBeenCalledTimes(1);
+
+    disconnect(bot, T0 + 7 * HOUR, T0 + 7 * HOUR + 10 * MIN);
+    net.history.set(chatId, [first, row({ id: 'om_gap_second', chatId, at: T0 + 7 * HOUR + 20 * MIN, mentions: [bot.openId] })]);
+    slowUnion.resolve({ status: 'unavailable' });
+    await drain();
+    expect(turnIds(bot)).toEqual([]);
+
+    await reconnect(bot, T0 + 8 * HOUR);
+    expect(turnIds(bot)).toEqual(['om_gap_first', 'om_gap_second']);
+  });
+
+  it('一个群失败使整遍失败后，在途的群不记已补完；随后断线再连时重扫它', async () => {
+    const bot = newBot();
+    net.chats.set(bot.appId, [{ chatId: 'oc_gap_slow' }, { chatId: 'oc_gap_bad' }]);
+    await online(bot);
+    disconnect(bot, T0 + 30_000);
+    const slow1 = row({ id: 'om_gap_slow_1', chatId: 'oc_gap_slow', at: T0 + HOUR, mentions: [bot.openId] });
+    net.history.set('oc_gap_slow', [slow1]);
+    net.historyFailure.set('oc_gap_bad', new Error('ETIMEDOUT'));
+    const slowPage = deferred();
+    net.historyGate.set('oc_gap_slow', slowPage.promise);
+    await reconnectPartly(bot, T0 + 7 * HOUR);
+    expect(checkpoint(bot).outageFrom).toBe(T0 + 30_000);
+
+    disconnect(bot, T0 + 7 * HOUR, T0 + 7 * HOUR + 10_000);
+    slowPage.resolve();
+    net.historyGate.delete('oc_gap_slow');
+    await drain();
+    net.history.set('oc_gap_slow', [slow1, row({ id: 'om_gap_slow_2', chatId: 'oc_gap_slow', at: T0 + 7 * HOUR + 20 * MIN, mentions: [bot.openId] })]);
+    net.historyFailure.clear();
+
+    const callsBefore = net.historyCalls.length;
+    await reconnect(bot, T0 + 8 * HOUR);
+    expect(net.historyCalls.slice(callsBefore).map(call => call.chatId)).toContain('oc_gap_slow');
+    expect(turnIds(bot)).toEqual(['om_gap_slow_1', 'om_gap_slow_2']);
+  });
+
+  it('整遍已判失败后，其余 worker 不再拉还没开始的群', async () => {
+    const bot = newBot();
+    const slow = ['oc_gap_s1', 'oc_gap_s2', 'oc_gap_s3', 'oc_gap_s4', 'oc_gap_s5'];
+    const tail = ['oc_gap_tail1', 'oc_gap_tail2'];
+    net.chats.set(bot.appId, ['oc_gap_bad', ...slow, ...tail].map(chatId => ({ chatId })));
+    await online(bot);
+    disconnect(bot, T0 + 30_000);
+    net.historyFailure.set('oc_gap_bad', new Error('ETIMEDOUT'));
+    const gate = deferred();
+    for (const chatId of slow) net.historyGate.set(chatId, gate.promise);
+    await reconnectPartly(bot, T0 + 7 * HOUR);
+    expect(net.historyCalls.map(call => call.chatId).sort()).toEqual(['oc_gap_bad', ...slow].sort());
+
+    gate.resolve();
+    for (const chatId of slow) net.historyGate.delete(chatId);
+    await drain();
+    expect(net.historyCalls.map(call => call.chatId).filter(chatId => tail.includes(chatId))).toEqual([]);
+  });
+
+  it('关闭时 union 查询在途：关闭之后不交给原入口、不写去重认领', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_close';
+    net.chats.set(bot.appId, [{ chatId }]);
+    const runtime = await online(bot);
+    disconnect(bot, T0 + 30_000);
+    net.history.set(chatId, [row({ id: 'om_gap_close', chatId, at: T0 + HOUR, mentions: [bot.openId] })]);
+    const slowUnion = deferred<any>();
+    net.unionLookup.mockImplementationOnce(() => slowUnion.promise);
+    await reconnectPartly(bot, T0 + 7 * HOUR);
+
+    runtime.close();
+    slowUnion.resolve({ status: 'unavailable' });
+    await drain();
+    expect(hasClaimedMessage(bot.appId, 'om_gap_close')).toBe(false);
+    expect(turnIds(bot)).toEqual([]);
+  });
+
+  it('补收分类之后、派发之前同一消息的实时推送先到：只处理一次', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_race';
+    net.chats.set(bot.appId, [{ chatId }]);
+    await online(bot);
+    disconnect(bot, T0 + 30_000);
+    net.history.set(chatId, [row({ id: 'om_gap_race', chatId, at: T0 + HOUR, mentions: [bot.openId] })]);
+    const slowUnion = deferred<any>();
+    net.unionLookup.mockImplementationOnce(() => slowUnion.promise);
+    await reconnectPartly(bot, T0 + 7 * HOUR);
+    await receive(bot, wsEvent({ id: 'om_gap_race', chatId, at: T0 + HOUR, mentions: [bot.openId] }));
+    await drain();
+    slowUnion.resolve({ status: 'unavailable' });
+    await drain();
+    expect(turnIds(bot)).toEqual(['om_gap_race']);
+  });
+
+  it('重试持续 6 小时后才成功：窗口左端按当时时间重新封顶，超过 24 小时的消息不派发', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_long_retry';
+    net.chats.set(bot.appId, [{ chatId }]);
+    await online(bot);
+    disconnect(bot, T0 + 30_000);
+    net.history.set(chatId, [
+      row({ id: 'om_gap_aged_out', chatId, at: T0 + HOUR, mentions: [bot.openId] }),
+      row({ id: 'om_gap_still_in', chatId, at: T0 + 10 * HOUR, mentions: [bot.openId] }),
+    ]);
+    net.historyFailure.set(chatId, new Error('Lark API 500'));
+    await reconnect(bot, T0 + 20 * HOUR);
+    for (let hour = 0; hour < 6; hour++) {
+      bot.link.lastInboundAt = Date.now();
+      await vi.advanceTimersByTimeAsync(HOUR);
+    }
+    net.historyFailure.clear();
+    await vi.advanceTimersByTimeAsync(61_000);
+    await drain();
+    expect(Date.now() - (T0 + HOUR)).toBeGreaterThan(INGRESS_GAP_MAX_WINDOW_MS);
+    expect(turnIds(bot)).toEqual(['om_gap_still_in']);
+    expect(checkpoint(bot).lastScan).toMatchObject({ capped: true });
+  });
+
+  it('首遍窗口即携带 liveSince：长重试越过 8h 去重 TTL 后，重连瞬间已实时处理的边界消息不重复派发', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_livesince_retry';
+    net.chats.set(bot.appId, [{ chatId }]);
+    start(bot);
+    bot.link.lastInboundAt = T0;
+    lifecycle(bot).onReady();
+    await drain();
+    disconnect(bot, T0 + 30_000);
+
+    const t1 = T0 + 7 * HOUR;
+    const edgeAt = t1 - 30_000;
+    net.history.set(chatId, [row({ id: 'om_gap_ls_edge', chatId, at: edgeAt, mentions: [bot.openId] })]);
+    // 历史持续失败：首遍与后续 60s 重试都不成，直到认领 TTL 过期。
+    net.historyFailure.set(chatId, new Error('socket hang up'));
+    await reconnectPartly(bot, t1);
+
+    // 重连瞬间这条边界消息已被实时入口处理一次并认领。
+    await receive(bot, wsEvent({ id: 'om_gap_ls_edge', chatId, at: edgeAt, mentions: [bot.openId] }));
+    await drain();
+    expect(turnIds(bot)).toEqual(['om_gap_ls_edge']);
+
+    for (let hour = 0; hour < 9; hour++) {
+      await vi.advanceTimersByTimeAsync(HOUR);
+      await drain(10);
+    }
+    // 模拟旧版证据在上限淘汰后已无法回收；liveSince 仍须独立挡住未知右边缘。
+    rmSync(join(config.session.dataDir, 'dedup', `seen-messages-${bot.appId}.json`), { force: true });
+    rmSync(join(config.session.dataDir, 'dedup', `seen-message-evidence-${bot.appId}.ndjson`), { force: true });
+    restartProcess();
+    net.historyFailure.clear();
+    await vi.advanceTimersByTimeAsync(61_000);
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_gap_ls_edge']);
+    // 右边缘、且去重已无法确认：按未知跳过，而不是再派发。
+    expect(checkpoint(bot).lastScan?.skipped).toMatchObject({ 'dedup-expired': 1 });
+    expect(checkpoint(bot).lastScan?.handedToEntry).toBe(0);
+  });
+
+  it('单群超过扫描上限：不派发不完整片段、不记已补完，重试后仍保留断点', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_scan_limit';
+    net.chats.set(bot.appId, [{ chatId }]);
+    await online(bot);
+    disconnect(bot, T0 + 30_000);
+    net.history.set(chatId, Array.from({ length: 505 }, (_, index) => row({
+      id: `om_gap_limit_${index}`,
+      chatId,
+      at: T0 + HOUR + index * 1_000,
+      text: index < 5 ? '最老缺口里的问题' : index === 504 ? '最新问题' : '闲聊',
+      mentions: index < 5 || index === 504 ? [bot.openId] : [],
+    })));
+
+    await reconnect(bot, T0 + 7 * HOUR);
+    expect(turnIds(bot)).toEqual([]);
+    expect(checkpoint(bot).outageFrom).toBe(T0 + 30_000);
+    expect(net.historyCalls.filter(call => call.chatId === chatId)).toHaveLength(1);
+
+    // 截断群不能进入 doneChats，否则第二遍会把它跳过后误清断点。
+    await vi.advanceTimersByTimeAsync(61_000);
+    await drain();
+    expect(turnIds(bot)).toEqual([]);
+    expect(checkpoint(bot).outageFrom).toBe(T0 + 30_000);
+    expect(net.historyCalls.filter(call => call.chatId === chatId)).toHaveLength(2);
+  });
+
+  it('60 秒重试到点前断开再重连：不会并发跑两遍，消息只处理一次', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_retry_overlap';
+    net.chats.set(bot.appId, [{ chatId }]);
+    await online(bot);
+    disconnect(bot, T0 + 30_000);
+    net.history.set(chatId, [row({ id: 'om_gap_retry_overlap', chatId, at: T0 + HOUR, mentions: [bot.openId] })]);
+    net.historyFailure.set(chatId, new Error('ETIMEDOUT'));
+    await reconnect(bot, T0 + 7 * HOUR);
+    net.historyFailure.clear();
+    await vi.advanceTimersByTimeAsync(59_000);
+    disconnect(bot, Date.now(), Date.now() + 1_000);
+    await reconnect(bot, Date.now() + 1_000);
+    await vi.advanceTimersByTimeAsync(61_000);
+    await drain();
+    expect(turnIds(bot)).toEqual(['om_gap_retry_overlap']);
+    expect(checkpoint(bot).outageFrom).toBeUndefined();
+  });
+
+  it('会话库暂时读不到时私聊没覆盖：断点保留，恢复后重试补上私聊', async () => {
+    let sessionsLocked = true;
+    const p2p = 'oc_gap_p2p';
+    const bot = newBot({
+      extraHandlers: {
+        listKnownP2pChats: () => {
+          if (sessionsLocked) throw new Error('database is locked');
+          return [p2p];
+        },
+      },
+    });
+    net.chats.set(bot.appId, []);
+    await online(bot);
+    disconnect(bot, T0 + 30_000);
+    net.history.set(p2p, [{ ...row({ id: 'om_gap_p2p', chatId: p2p, at: T0 + HOUR, text: '在吗' }), chat_type: 'p2p' }]);
+    await reconnect(bot, T0 + 7 * HOUR);
+    expect(checkpoint(bot).outageFrom).toBe(T0 + 30_000);
+    expect(turnIds(bot)).toEqual([]);
+
+    sessionsLocked = false;
+    await vi.advanceTimersByTimeAsync(61_000);
+    await drain();
+    expect(turnIds(bot)).toEqual(['om_gap_p2p']);
+    expect(checkpoint(bot).outageFrom).toBeUndefined();
+    expect(checkpoint(bot).lastScan).toMatchObject({ p2pCoverage: 'known-sessions' });
+  });
+});
+
+describe('人工干预与断点异常', () => {
+  it('旧版证据完整时，我方关闭到旧版首个认领之间的死区仍可补收', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_foreign_dead_zone';
+    net.chats.set(bot.appId, [{ chatId }]);
+    const first = await online(bot);
+    disconnect(bot, T0, T0 + 30_000);
+    vi.setSystemTime(T0 + HOUR);
+    first.close();
+    expect(checkpoint(bot)).toMatchObject({ outageFrom: T0, aliveAt: T0 + HOUR });
+
+    // 01:00 关闭后直到 07:00 都没有版本运行；02:00 的消息不可能被实时认领。
+    // 首个旧版认领距我方 aliveAt 不到 8h，旧版运行期间还没来得及裁掉任何认领。
+    restartProcess();
+    vi.setSystemTime(T0 + 7 * HOUR);
+    claimMessageOnce(bot.appId, 'om_gap_foreign_late');
+    // 模拟尚未写新 sidecar 的旧版本：只留下原始平铺认领文件。
+    rmSync(join(config.session.dataDir, 'dedup', `seen-message-evidence-${bot.appId}.ndjson`), { force: true });
+    restartProcess();
+    net.history.set(chatId, [
+      row({ id: 'om_gap_unclaimed_dark', chatId, at: T0 + 2 * HOUR, mentions: [bot.openId] }),
+      row({ id: 'om_gap_foreign_late', chatId, at: T0 + 7 * HOUR, mentions: [bot.openId] }),
+    ]);
+    vi.setSystemTime(T0 + 11 * HOUR);
+    start(bot);
+    bot.link.lastInboundAt = Date.now();
+    lifecycle(bot).onReady();
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_gap_unclaimed_dark']);
+  });
+
+  it('旧版证据可能已提前裁剪时不派发未知消息，保留断点而不是静默清除', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_foreign_unknown';
+    net.chats.set(bot.appId, [{ chatId }]);
+    const first = await online(bot);
+    disconnect(bot, T0, T0 + 30_000);
+    vi.setSystemTime(T0 + HOUR);
+    first.close();
+
+    // 距 aliveAt 已超过 8h：旧版可能在 10:00 前裁掉过其它认领，原始 JSON 不能证明完整覆盖。
+    restartProcess();
+    vi.setSystemTime(T0 + 10 * HOUR);
+    claimMessageOnce(bot.appId, 'om_gap_foreign_late_only');
+    rmSync(join(config.session.dataDir, 'dedup', `seen-message-evidence-${bot.appId}.ndjson`), { force: true });
+    restartProcess();
+    net.history.set(chatId, [
+      row({ id: 'om_gap_unknown_before_foreign', chatId, at: T0 + 2 * HOUR, mentions: [bot.openId] }),
+      row({ id: 'om_gap_foreign_late_only', chatId, at: T0 + 10 * HOUR, mentions: [bot.openId] }),
+    ]);
+    vi.setSystemTime(T0 + 11 * HOUR);
+    const ambiguous = start(bot);
+    bot.link.lastInboundAt = Date.now();
+    lifecycle(bot).onReady();
+    await drain();
+
+    expect(turnIds(bot)).toEqual([]);
+    expect(checkpoint(bot).outageFrom).toBe(T0);
+    expect(checkpoint(bot).legacyEvidenceIncomplete).toBe(true);
+
+    // sidecar 已回收 late 后，下一次启动不能忘记原始 legacy 证据曾经不完整。
+    ambiguous.close();
+    restartProcess();
+    vi.setSystemTime(T0 + 12 * HOUR);
+    start(bot);
+    bot.link.lastInboundAt = Date.now();
+    lifecycle(bot).onReady();
+    await drain();
+    expect(turnIds(bot)).toEqual([]);
+    expect(checkpoint(bot).outageFrom).toBe(T0);
+    expect(checkpoint(bot).legacyEvidenceIncomplete).toBe(true);
+  });
+
+  it('旧版 preflight 裁掉全部投递认领后，仍识别模糊活动且不重放未知消息', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_preflight_pruned';
+    net.chats.set(bot.appId, [{ chatId }]);
+    const first = await online(bot);
+    disconnect(bot, T0, T0 + 30_000);
+    vi.setSystemTime(T0 + HOUR);
+    first.close();
+
+    restartProcess();
+    vi.setSystemTime(T0 + 10 * HOUR);
+    claimMessageOnce(bot.appId, 'om_gap_preflight_handled');
+    vi.setSystemTime(T0 + 19 * HOUR);
+    markListenerPreflightPending(bot.appId, 'om_gap_preflight_probe');
+    // 模拟旧版：19:00 的 preflight 写入已裁掉 10:00 的过期投递认领，且没有 sidecar。
+    rmSync(join(config.session.dataDir, 'dedup', `seen-message-evidence-${bot.appId}.ndjson`), { force: true });
+    restartProcess();
+    net.history.set(chatId, [
+      row({ id: 'om_gap_preflight_safe', chatId, at: T0 + 30 * MIN, mentions: [bot.openId] }),
+      row({ id: 'om_gap_preflight_handled', chatId, at: T0 + 10 * HOUR, mentions: [bot.openId] }),
+      row({ id: 'om_gap_preflight_recent_unknown', chatId, at: T0 + 19 * HOUR + 30 * MIN, mentions: [bot.openId] }),
+    ]);
+    vi.setSystemTime(T0 + 20 * HOUR);
+    start(bot);
+    bot.link.lastInboundAt = Date.now();
+    lifecycle(bot).onReady();
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_gap_preflight_safe']);
+    expect(checkpoint(bot).outageFrom).toBe(T0);
+    expect(checkpoint(bot).legacyEvidenceIncomplete).toBe(true);
+  });
+
+  it('无既有断点的回滚证据模糊时，也不重放或清掉新规划的断点', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_no_outage_legacy';
+    net.chats.set(bot.appId, [{ chatId }]);
+    const first = await online(bot);
+    vi.setSystemTime(T0 + HOUR);
+    first.close();
+
+    restartProcess();
+    vi.setSystemTime(T0 + 10 * HOUR);
+    claimMessageOnce(bot.appId, 'om_gap_no_outage_handled');
+    vi.setSystemTime(T0 + 19 * HOUR);
+    markListenerPreflightPending(bot.appId, 'om_gap_no_outage_probe');
+    rmSync(join(config.session.dataDir, 'dedup', `seen-message-evidence-${bot.appId}.ndjson`), { force: true });
+    restartProcess();
+    net.history.set(chatId, [
+      row({ id: 'om_gap_no_outage_safe', chatId, at: T0 + 30 * MIN, mentions: [bot.openId] }),
+      row({ id: 'om_gap_no_outage_handled', chatId, at: T0 + 10 * HOUR, mentions: [bot.openId] }),
+    ]);
+    vi.setSystemTime(T0 + 20 * HOUR);
+    start(bot);
+    bot.link.lastInboundAt = Date.now();
+    lifecycle(bot).onReady();
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_gap_no_outage_safe']);
+    expect(checkpoint(bot).outageFrom).toBe(T0);
+    expect(checkpoint(bot).legacyEvidenceIncomplete).toBe(true);
+  });
+
+  it('旧版平铺 JSON 已空时用文件 mtime 识别模糊活动，不静默清断点', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_empty_legacy_mtime';
+    net.chats.set(bot.appId, [{ chatId }]);
+    const first = await online(bot);
+    disconnect(bot, T0, T0 + 30_000);
+    vi.setSystemTime(T0 + HOUR);
+    first.close();
+
+    restartProcess();
+    vi.setSystemTime(T0 + 10 * HOUR);
+    claimMessageOnce(bot.appId, 'om_gap_empty_legacy_handled');
+    const seenFile = join(config.session.dataDir, 'dedup', `seen-messages-${bot.appId}.json`);
+    vi.setSystemTime(T0 + 19 * HOUR);
+    writeFileSync(seenFile, '{}');
+    utimesSync(seenFile, new Date(T0 + 19 * HOUR), new Date(T0 + 19 * HOUR));
+    rmSync(join(config.session.dataDir, 'dedup', `seen-message-evidence-${bot.appId}.ndjson`), { force: true });
+    restartProcess();
+    net.history.set(chatId, [
+      row({ id: 'om_gap_empty_legacy_safe', chatId, at: T0 + 30 * MIN, mentions: [bot.openId] }),
+      row({ id: 'om_gap_empty_legacy_handled', chatId, at: T0 + 10 * HOUR, mentions: [bot.openId] }),
+    ]);
+    vi.setSystemTime(T0 + 20 * HOUR);
+    start(bot);
+    bot.link.lastInboundAt = Date.now();
+    lifecycle(bot).onReady();
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_gap_empty_legacy_safe']);
+    expect(checkpoint(bot).outageFrom).toBe(T0);
+    expect(checkpoint(bot).legacyEvidenceIncomplete).toBe(true);
+  });
+
+  it('旧版本认领超过 8h 后仍从原始 JSON 回收 24h 证据，合并首条不重复派发', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_expired_foreign';
+    net.chats.set(bot.appId, [{ chatId }]);
+    const first = await online(bot);
+    disconnect(bot, T0, T0 + 30_000);
+    vi.setSystemTime(T0 + HOUR);
+    first.close();
+
+    restartProcess();
+    vi.setSystemTime(T0 + 7 * HOUR);
+    claimMessageOnce(bot.appId, 'om_gap_old_merged_first');
+    claimMessageOnce(bot.appId, 'om_gap_old_merged_second');
+    rmSync(join(config.session.dataDir, 'dedup', `seen-message-evidence-${bot.appId}.ndjson`), { force: true });
+    restartProcess();
+    net.history.set(chatId, [
+      row({ id: 'om_gap_old_merged_first', chatId, at: T0 + 7 * HOUR, mentions: [bot.openId] }),
+      row({ id: 'om_gap_old_merged_second', chatId, at: T0 + 7 * HOUR + 1, mentions: [bot.openId] }),
+      row({ id: 'om_gap_old_answer', chatId, at: T0 + 7 * HOUR + 2, bot: bot.appId, parentId: 'om_gap_old_merged_second' }),
+    ]);
+    vi.setSystemTime(T0 + 20 * HOUR);
+    start(bot);
+    bot.link.lastInboundAt = Date.now();
+    lifecycle(bot).onReady();
+    await drain();
+
+    expect(turnIds(bot)).toEqual([]);
+    expect(checkpoint(bot).lastScan?.skipped).toMatchObject({ deduped: 1, 'already-replied': 1 });
+  });
+
+  it('补收没跑完就回退旧版本、旧版本收过消息后再切回：原断线窗口里的 @ 仍补上', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_rollback_mid';
+    net.chats.set(bot.appId, [{ chatId }]);
+    const first = await online(bot);
+    disconnect(bot, T0, T0 + 30_000);
+    net.history.set(chatId, [row({ id: 'om_gap_lost_in_outage', chatId, at: T0 + HOUR, mentions: [bot.openId] })]);
+    net.historyFailure.set(chatId, new Error('ETIMEDOUT'));
+    await reconnect(bot, T0 + 7 * HOUR);
+    vi.setSystemTime(T0 + 7 * HOUR + MIN);
+    first.close();
+    expect(checkpoint(bot).outageFrom).toBe(T0);
+
+    restartProcess();
+    vi.setSystemTime(T0 + 8 * HOUR);
+    claimMessageOnce(bot.appId, 'om_gap_old_version_live');
+
+    restartProcess();
+    net.historyFailure.clear();
+    vi.setSystemTime(T0 + 9 * HOUR);
+    start(bot);
+    bot.link.lastInboundAt = Date.now();
+    lifecycle(bot).onReady();
+    await drain();
+    expect(turnIds(bot)).toEqual(['om_gap_lost_in_outage']);
+  });
+
+  it('旧版长回滚已裁剪过期认领：不重复派发，模糊断点保持未补齐', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_rollback_long';
+    net.chats.set(bot.appId, [{ chatId }]);
+    const first = await online(bot);
+    disconnect(bot, T0, T0 + 30_000);
+    vi.setSystemTime(T0 + HOUR);
+    first.close();
+    expect(checkpoint(bot)).toMatchObject({ outageFrom: T0, aliveAt: T0 + HOUR });
+
+    restartProcess();
+    vi.setSystemTime(T0 + 2 * HOUR);
+    claimMessageOnce(bot.appId, 'om_gap_old_early');
+    vi.setSystemTime(T0 + 19 * HOUR);
+    claimMessageOnce(bot.appId, 'om_gap_old_late');
+    // 旧版在 19:00 已把 02:00 的过期认领裁掉；sidecar 不存在时无法还原它。
+    rmSync(join(config.session.dataDir, 'dedup', `seen-message-evidence-${bot.appId}.ndjson`), { force: true });
+
+    restartProcess();
+    net.history.set(chatId, [
+      row({ id: 'om_gap_lost_before_rollback', chatId, at: T0 + 30 * MIN, mentions: [bot.openId] }),
+      row({ id: 'om_gap_old_early', chatId, at: T0 + 2 * HOUR, mentions: [bot.openId] }),
+      row({ id: 'om_gap_old_late', chatId, at: T0 + 19 * HOUR, mentions: [bot.openId] }),
+    ]);
+    vi.setSystemTime(T0 + 20 * HOUR);
+    start(bot);
+    bot.link.lastInboundAt = Date.now();
+    lifecycle(bot).onReady();
+    await drain();
+    expect(turnIds(bot)).toEqual(['om_gap_lost_before_rollback']);
+    expect(checkpoint(bot).outageFrom).toBe(T0);
+    expect(checkpoint(bot).legacyEvidenceIncomplete).toBe(true);
+  });
+
+  it('运行中最后收帧时间跳到未来又回落：断点跟着回落，之后停机 7 小时再启动照常补收', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_clock_jump';
+    net.chats.set(bot.appId, [{ chatId }]);
+    const first = await online(bot);
+    bot.link.lastInboundAt = T0 + 48 * HOUR;
+    await vi.advanceTimersByTimeAsync(30_000);
+    bot.link.lastInboundAt = T0 + 50_000;
+    await vi.advanceTimersByTimeAsync(30_000);
+    vi.setSystemTime(T0 + 2 * MIN);
+    first.close();
+    expect(checkpoint(bot).healthyAt).toBe(T0 + 50_000);
+
+    restartProcess();
+    net.history.set(chatId, [row({ id: 'om_gap_after_jump', chatId, at: T0 + 3 * HOUR, mentions: [bot.openId] })]);
+    vi.setSystemTime(T0 + 7 * HOUR);
+    start(bot);
+    bot.link.lastInboundAt = Date.now();
+    lifecycle(bot).onReady();
+    await drain();
+    expect(turnIds(bot)).toEqual(['om_gap_after_jump']);
+  });
+
+  it('断点里出现未来时间（如时钟回拨后）：本次启动按损坏处理、不补收不派发，之后停机 7 小时再启动照常补收', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_future';
+    net.chats.set(bot.appId, [{ chatId }]);
+    mkdirSync(join(config.session.dataDir, 'dedup'), { recursive: true });
+    // 未补齐的断线起点在过去，但「之后连上过」记在两天后：信了它，就分不清哪些已经实时处理过。
+    writeFileSync(checkpointFile(bot), JSON.stringify({
+      healthyAt: T0 - 5 * HOUR, aliveAt: T0 + 48 * HOUR, outageFrom: T0 - 5 * HOUR, liveSince: T0 + 47 * HOUR,
+    }));
+    net.history.set(chatId, [row({ id: 'om_gap_unknown_state', chatId, at: T0 - 4 * HOUR, mentions: [bot.openId] })]);
+    const first = await online(bot);
+    expect(net.historyCalls).toEqual([]);
+    expect(turnIds(bot)).toEqual([]);
+    vi.setSystemTime(T0 + 10_000);
+    first.close();
+
+    restartProcess();
+    net.history.set(chatId, [row({ id: 'om_gap_after_future', chatId, at: T0 + 3 * HOUR, mentions: [bot.openId] })]);
+    vi.setSystemTime(T0 + 7 * HOUR);
+    start(bot);
+    bot.link.lastInboundAt = Date.now();
+    lifecycle(bot).onReady();
+    await drain();
+    expect(turnIds(bot)).toEqual(['om_gap_after_future']);
+  });
+
+  it('断点文件损坏：本次启动不补收、不派发，原文件改名留存', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_corrupt';
+    net.chats.set(bot.appId, [{ chatId }]);
+    mkdirSync(join(config.session.dataDir, 'dedup'), { recursive: true });
+    const broken = '{"outageFrom": "yesterday"';
+    writeFileSync(checkpointFile(bot), broken);
+    net.history.set(chatId, [row({ id: 'om_gap_corrupt', chatId, at: T0 - HOUR, mentions: [bot.openId] })]);
+    await online(bot);
+    expect(net.historyCalls).toEqual([]);
+    expect(turnIds(bot)).toEqual([]);
+    const kept = readdirSync(join(config.session.dataDir, 'dedup')).filter(name => name.startsWith(`ingress-gap-${bot.appId}.json.corrupt-`));
+    expect(kept).toHaveLength(1);
+    expect(readFileSync(join(config.session.dataDir, 'dedup', kept[0]!), 'utf-8')).toBe(broken);
+    expect(checkpoint(bot).outageFrom).toBeUndefined();
+  });
+});
+
+describe('补收消息的判定口径', () => {
+  it('补收事件绕过 Super-Agent 接管，普通延迟提示路径保留原 createdAt', async () => {
+    const tryHandleInbound = vi.fn(async () => ({ handled: true, outcome: 'router_converged' }));
+    const markAdmitted = vi.fn();
+    const fn = daemonFunction('tryDispatchSuperAgentInbound', {
+      activeSuperAgentService: { tryHandleInbound },
+      formatAttachmentsHint: vi.fn(),
+      downloadResources: vi.fn(),
+      resolveAssistantSpawn: vi.fn(),
+      markIngressAdmitted: markAdmitted,
+      logger: { warn: vi.fn() },
+    });
+    const input = {
+      larkAppId: 'app_gap_superagent', chatId: 'oc_gap_superagent', chatType: 'group', scope: 'chat',
+      messageId: 'om_gap_superagent', text: '七小时前的问题', senderOpenId: USER, resources: [],
+    };
+    const createdAt = T0 + HOUR;
+
+    const recoveredHandled = await fn({ ingressGapDelivery: { createdAt } }, input);
+    expect(recoveredHandled).toBe(false);
+    expect(tryHandleInbound).not.toHaveBeenCalled();
+    expect(markAdmitted).not.toHaveBeenCalled();
+    const delayedPrompt = ingressGapApplicationContext({ createdAt });
+    expect(delayedPrompt).toContain('[延迟送达]');
+    expect(delayedPrompt).toContain(new Date(createdAt).toLocaleString('zh-CN', { hour12: false }));
+
+    // 非补收的实时消息仍按 #5031 正常分流，不能误伤新功能。
+    const liveHandled = await fn({}, input);
+    expect(liveHandled).toBe(true);
+    expect(tryHandleInbound).toHaveBeenCalledTimes(1);
+    expect(markAdmitted).toHaveBeenCalledTimes(1);
+  });
+
+  it('断线中途短暂连上时实时处理过的消息，最终补收时去重已过期：不再派发', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_flap_live';
+    net.chats.set(bot.appId, [{ chatId }]);
+    await online(bot);
+    disconnect(bot, T0, T0 + 30_000);
+    net.historyFailure.set(chatId, new Error('socket hang up'));
+    await reconnect(bot, T0 + HOUR);
+    vi.setSystemTime(T0 + HOUR + MIN);
+    await receive(bot, wsEvent({ id: 'om_gap_live_a', chatId, at: T0 + HOUR + MIN, mentions: [bot.openId], text: '先看下 A' }));
+    await receive(bot, wsEvent({ id: 'om_gap_live_b', chatId, at: T0 + HOUR + MIN + 1_000, mentions: [bot.openId], text: '顺便 B' }));
+    await drain();
+    expect(turnIds(bot)).toEqual(['om_gap_live_a', 'om_gap_live_b']);
+    disconnect(bot, T0 + HOUR + 5 * MIN, T0 + HOUR + 6 * MIN);
+
+    net.historyFailure.clear();
+    net.history.set(chatId, [
+      row({ id: 'om_gap_live_a', chatId, at: T0 + HOUR + MIN, mentions: [bot.openId], text: '先看下 A' }),
+      row({ id: 'om_gap_live_b', chatId, at: T0 + HOUR + MIN + 1_000, mentions: [bot.openId], text: '顺便 B' }),
+      // 连发被并进同一轮时，回复只挂在最后一条上。
+      row({ id: 'om_gap_live_answer', chatId, at: T0 + HOUR + 3 * MIN, bot: bot.appId, parentId: 'om_gap_live_b' }),
+      row({ id: 'om_gap_dark', chatId, at: T0 + 30 * MIN, mentions: [bot.openId] }),
+    ]);
+    await reconnect(bot, T0 + 10 * HOUR);
+    expect(turnIds(bot)).toEqual(['om_gap_live_a', 'om_gap_live_b', 'om_gap_dark']);
+    expect(checkpoint(bot).lastScan?.skipped).toMatchObject({ deduped: 1, 'already-replied': 1 });
+  });
+
+  it('断线期间新建的输入捕获绑定，不把补收回来的旧消息当成它的回答', async () => {
+    const { createInputCaptureRuntime } = await import('../src/core/plugins/input-capture/runtime.js');
+    const { createInputCaptureStore } = await import('../src/core/plugins/input-capture/store.js');
+    const { captureInboundText } = await import('../src/im/lark/input-capture.js');
+    const delivered: any[] = [];
+    const chatId = 'oc_gap_capture';
+    const root = 'om_gap_capture_root';
+    let appId = '';
+    let capture: ReturnType<typeof createInputCaptureRuntime> | undefined;
+    const bot = newBot({ extraHandlers: { captureHumanInput: (data: any) => captureInboundText(data, capture!, () => false) } });
+    appId = bot.appId;
+    capture = createInputCaptureRuntime({
+      larkAppId: appId,
+      store: createInputCaptureStore(config.session.dataDir, appId),
+      session: id => (id === 'sess_gap_capture'
+        ? { sessionId: 'sess_gap_capture', larkAppId: appId, chatId, anchor: root, ownerOpenId: USER, active: true, scope: 'thread', chatType: 'group' } as any
+        : undefined),
+      pluginEnabled: () => true,
+      canTalk: () => true,
+      deliver: async (_binding, input) => { delivered.push(input); },
+    });
+    cleanups.push(() => rmSync(join(config.session.dataDir, 'input-capture-v1'), { recursive: true, force: true }));
+    net.chats.set(bot.appId, [{ chatId }]);
+    await online(bot);
+    disconnect(bot, T0 + 30_000);
+    net.history.set(chatId, [
+      row({ id: 'om_gap_capture_old', chatId, at: T0 + 3 * HOUR, mentions: [bot.openId], text: '可以，删掉吧', parentId: root }),
+    ]);
+    vi.setSystemTime(T0 + 5 * HOUR);
+    const binding = capture.register('sess_gap_capture', { pluginId: 'gap-plugin', requestId: 'confirm-delete', providerRef: 'ref-1' });
+
+    await reconnect(bot, T0 + 7 * HOUR);
+    expect(capture.inspect('sess_gap_capture', binding.id)!.inputs).toEqual([]);
+    expect(delivered).toEqual([]);
+    expect(turnIds(bot)).toEqual(['om_gap_capture_old']);
+  });
+
+  it('旧消息需要外部授权时不调用授权钩子、不执行', async () => {
+    const authorizeExternalActor = vi.fn(async () => 'pass' as const);
+    const bot = newBot({ extraHandlers: { authorizeExternalActor } as any });
+    const chatId = 'oc_gap_external_auth';
+    net.chats.set(bot.appId, [{ chatId }]);
+    await online(bot);
+    disconnect(bot, T0 + 30_000);
+    net.history.set(chatId, [row({ id: 'om_gap_external_auth', chatId, at: T0 + HOUR, mentions: [bot.openId] })]);
+    await reconnect(bot, T0 + 7 * HOUR);
+    expect(authorizeExternalActor).not.toHaveBeenCalled();
+    expect(turnIds(bot)).toEqual([]);
+  });
+
+  it('控制命令的各种写法都不补跑：全角斜杠、多个前导 @、前导换行；正文里的路径照常处理', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_commands';
+    net.chats.set(bot.appId, [{ chatId }]);
+    await online(bot);
+    disconnect(bot, T0 + 30_000);
+    net.history.set(chatId, [
+      row({ id: 'om_gap_cmd_fullwidth', chatId, at: T0 + HOUR, mentions: [bot.openId], text: '／close' }),
+      row({ id: 'om_gap_cmd_multi', chatId, at: T0 + HOUR + 1, mentions: [bot.openId, 'ou_other'], text: '/restart' }),
+      row({ id: 'om_gap_cmd_newline', chatId, at: T0 + HOUR + 2, mentions: [bot.openId], text: '\n  /t here 帮我看下' }),
+      row({ id: 'om_gap_cmd_path', chatId, at: T0 + HOUR + 3, mentions: [bot.openId], text: '路径是 /tmp/x 吗' }),
+    ]);
+    await reconnect(bot, T0 + 7 * HOUR);
+    expect(turnIds(bot)).toEqual(['om_gap_cmd_path']);
+  });
+
+  it('句首路径和未知斜杠正文交给原入口，daemon 与 CLI 透传命令仍不补跑', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_slash_body';
+    net.chats.set(bot.appId, [{ chatId }]);
+    await online(bot);
+    disconnect(bot, T0 + 30_000);
+    net.history.set(chatId, [
+      row({ id: 'om_gap_tmp', chatId, at: T0 + HOUR, mentions: [bot.openId], text: '/tmp/x 这个目录为什么满了' }),
+      row({ id: 'om_gap_data', chatId, at: T0 + HOUR + 1, mentions: [bot.openId], text: '/data00/worktrees/a 看下这个 worktree' }),
+      row({ id: 'om_gap_env', chatId, at: T0 + HOUR + 2, mentions: [bot.openId], text: '/usr/bin/env bun run build 这句有错吗' }),
+      row({ id: 'om_gap_unknown', chatId, at: T0 + HOUR + 3, mentions: [bot.openId], text: '/not_a_botmux_command 只是讨论这行文本' }),
+      row({ id: 'om_gap_daemon', chatId, at: T0 + HOUR + 4, mentions: [bot.openId], text: '/close' }),
+      row({ id: 'om_gap_passthrough', chatId, at: T0 + HOUR + 5, mentions: [bot.openId], text: '/compact' }),
+    ]);
+    await reconnect(bot, T0 + 7 * HOUR);
+    expect(turnIds(bot)).toEqual(['om_gap_tmp', 'om_gap_data', 'om_gap_env', 'om_gap_unknown']);
+  });
+});
+
+describe('补收窗口阈值边界', () => {
+  it('断线恰好 2 分钟不补，超过 2 分钟才规划窗口', () => {
+    const now = 1_000_000_000_000;
+    expect(planIngressGapWindow(now - INGRESS_GAP_THRESHOLD_MS, now)).toBeUndefined();
+    expect(planIngressGapWindow(now - INGRESS_GAP_THRESHOLD_MS - 1, now)).toBeDefined();
+  });
+});

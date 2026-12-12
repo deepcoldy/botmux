@@ -1911,6 +1911,28 @@ describe('strict private Oncall group intake', () => {
     expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 
+  it('keeps a DM backfilled after a long disconnect out of capture once the in-flight receipt settles', async () => {
+    const receipt = Promise.withResolvers<ReturnType<typeof textReceipt>>();
+    mockPrivateForward.mockReturnValueOnce(receipt.promise);
+    const capture = vi.fn(() => true);
+    handlers.captureHumanInput = capture;
+    await deliver(groupAsk('om_funds_in_flight_backfilled', 'private question'));
+    const backfilled = {
+      ...dmReply('om_in_flight_backfilled_reply', 'om_preexisting_dm_root'),
+      __durableRecovery: { source: 'lark-history', ingressGap: true },
+    };
+    const pendingBackfilled = deliver(backfilled);
+    receipt.resolve(textReceipt('om_in_flight_backfilled_root', 'private question'));
+    await pendingBackfilled;
+    // 断线期间才建的捕获绑定不能拿旧话当回答：落到普通路由，按它自己的一轮处理。
+    expect(capture).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(2);
+    expect(handlers.handleNewTopic).toHaveBeenLastCalledWith(backfilled,
+      expect.objectContaining({ chatId: dmChatId, anchor: 'om_in_flight_backfilled_reply' }));
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+  });
+
   it('keeps durable primary capture out while a receipt is commit-unknown', async () => {
     const store = new OncallPrivateIntakeStore(dataDir);
     store.beginDelivery(MY_APP_ID, USER_OPEN_ID, 'om_primary_unknown_group');

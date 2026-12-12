@@ -41,6 +41,7 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import {
+  isLinuxZombie,
   readLinuxBootIdentity,
   readProcessStartIdentity,
 } from './process-identity.js';
@@ -166,6 +167,11 @@ function validatedParentLockHolder(raw: unknown): Pick<LockHolder, 'parent'> {
 
 async function isHolderAlive(holder: LockHolder): Promise<boolean> {
   if (holder.parent && await isHolderAlive(holder.parent)) return true;
+  // A zombie has exited and released every userspace resource; its /proc birth
+  // record stays readable and equal until reaped, so the identity check below
+  // would otherwise call it alive and wedge stale-break until the parent reaps.
+  // The live parent delegation above still protects a child the parent owns.
+  if (isLinuxZombie(holder.pid)) return false;
   if (holder.bootId) {
     const liveBoot = readLinuxBootIdentity();
     if (liveBoot === undefined) return true;
@@ -183,6 +189,7 @@ async function isHolderAlive(holder: LockHolder): Promise<boolean> {
 
 function isHolderAliveSync(holder: LockHolder): boolean {
   if (holder.parent && isHolderAliveSync(holder.parent)) return true;
+  if (isLinuxZombie(holder.pid)) return false;
   if (holder.bootId) {
     const liveBoot = readLinuxBootIdentity();
     if (liveBoot === undefined) return true;

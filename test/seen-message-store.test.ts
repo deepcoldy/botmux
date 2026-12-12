@@ -11,7 +11,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { claimMessageOnce, hasClaimedMessage, hasListenerPreflightRejection, hasPendingListenerPreflight, markListenerPreflightPending, markListenerPreflightRejected, _resetCacheForTest } from '../src/services/seen-message-store.js';
+import { claimMessageOnce, claimTimes, hasClaimedMessage, hasListenerPreflightRejection, hasPendingListenerPreflight, legacyEvidenceMayBeIncomplete, markListenerPreflightPending, markListenerPreflightRejected, releaseMessageClaim, _resetCacheForTest } from '../src/services/seen-message-store.js';
 
 const APP = 'app-test';
 const HOUR = 60 * 60_000;
@@ -89,6 +89,100 @@ describe('seen-message-store', () => {
     const t0 = 1_000_000_000_000;
     expect(claimMessageOnce(APP, 'om_ttl', t0)).toBe(true);
     expect(claimMessageOnce(APP, 'om_ttl', t0 + 8 * HOUR + 1)).toBe(true);
+  });
+
+  it('claimTimes bounds retention by the oldest live claim once the entry cap is reached', () => {
+    const file = join(dataDir, 'dedup', `seen-messages-${APP}.json`);
+    const at = Date.now();
+    // Derive the real TTL from one claim instead of copying the constant.
+    claimMessageOnce(APP, 'om_ttl_probe', at);
+    const ttl = (JSON.parse(readFileSync(file, 'utf8')) as Record<string, number>)['om_ttl_probe']! - at;
+    // 5001 live delivery claims (the cap is 5000), oldest `span` ms before `at`.
+    const span = 5000_000;
+    const snapshot = Object.fromEntries(
+      Array.from({ length: 5001 }, (_, index) => [`om_cap_${index}`, at - span + index * 1000 + ttl]),
+    );
+    writeFileSync(file, JSON.stringify(snapshot));
+    _resetCacheForTest();
+    const times = claimTimes(APP, at);
+    // The oldest surviving claim is om_cap_0; cap eviction makes that the
+    // retention boundary rather than at-TTL (which would be much older).
+    expect(times.retainedSince).toBe(at - span);
+    expect(times.latestAt).toBe(at);
+  });
+
+  it('claimTimes uses the TTL floor below the entry cap', () => {
+    const at = Date.now();
+    claimMessageOnce(APP, 'om_recent_a', at - HOUR);
+    claimMessageOnce(APP, 'om_recent_b', at - 30 * 60_000);
+    _resetCacheForTest();
+    const times = claimTimes(APP, at);
+    expect(times.retainedSince).toBe(at - 8 * HOUR);
+    expect(times.latestAt).toBe(at - 30 * 60_000);
+  });
+
+  it('recycles expired legacy claims into 24h evidence before rewriting a cap-sized snapshot', () => {
+    const file = join(dataDir, 'dedup', `seen-messages-${APP}.json`);
+    const evidenceFile = join(dataDir, 'dedup', `seen-message-evidence-${APP}.ndjson`);
+    const at = Date.now();
+    claimMessageOnce(APP, 'om_ttl_probe', at);
+    const ttl = (JSON.parse(readFileSync(file, 'utf8')) as Record<string, number>)['om_ttl_probe']! - at;
+    // 旧版本只写平铺 JSON；5001 条覆盖实际条数上限，且全部已过我方的 8h 去重期。
+    writeFileSync(file, JSON.stringify(Object.fromEntries(
+      Array.from({ length: 5001 }, (_, index) => [`om_cap_${index}`, at + ttl]),
+    )));
+    rmSync(evidenceFile, { force: true });
+    _resetCacheForTest();
+
+    const later = at + 9 * HOUR;
+    expect(claimTimes(APP, later).latestAt).toBe(at);
+    expect(hasClaimedMessage(APP, 'om_cap_0', later, { recoveryWindow24h: true })).toBe(true);
+    expect(hasClaimedMessage(APP, 'om_cap_5000', later, { recoveryWindow24h: true })).toBe(true);
+    // 距存活边界虽不足 8h，达到旧表上限本身也足以让更早证据完整性不可证。
+    expect(legacyEvidenceMayBeIncomplete(APP, at - HOUR, at - HOUR + 60_000)).toBe(true);
+
+    // 新认领会裁剪并重写平铺文件；24h 证据必须先已落盘，重启后首尾 ID 都仍在。
+    expect(claimMessageOnce(APP, 'om_after_legacy', later)).toBe(true);
+    const rewritten = JSON.parse(readFileSync(file, 'utf8')) as Record<string, number>;
+    expect(rewritten.om_cap_0).toBeUndefined();
+    expect(rewritten.om_cap_5000).toBeUndefined();
+    _resetCacheForTest();
+    expect(hasClaimedMessage(APP, 'om_cap_0', later, { recoveryWindow24h: true })).toBe(true);
+    expect(hasClaimedMessage(APP, 'om_cap_5000', later, { recoveryWindow24h: true })).toBe(true);
+    // 原有 8h 实时去重口径不被 24h 补收证据改变。
+    expect(hasClaimedMessage(APP, 'om_cap_0', later)).toBe(false);
+  });
+
+  it('releases 24h recovery evidence even after the 8h live claim has expired', () => {
+    const at = Date.now();
+    claimMessageOnce(APP, 'om_release_expired', at);
+    const later = at + 9 * HOUR;
+    _resetCacheForTest();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(later);
+    try {
+      releaseMessageClaim(APP, 'om_release_expired');
+    } finally {
+      clock.mockRestore();
+    }
+    _resetCacheForTest();
+    expect(hasClaimedMessage(APP, 'om_release_expired', later, { recoveryWindow24h: true })).toBe(false);
+  });
+
+  it('keeps a same-millisecond reclaim after release through sidecar compaction and reload', () => {
+    const at = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(at);
+    try {
+      claimMessageOnce(APP, 'om_reclaim_same_ms');
+      releaseMessageClaim(APP, 'om_reclaim_same_ms');
+      expect(claimMessageOnce(APP, 'om_reclaim_same_ms')).toBe(true);
+    } finally {
+      clock.mockRestore();
+    }
+    // 第一次读取会压实 sidecar；第二次 reload 验证压实后的记录仍保留重新认领。
+    _resetCacheForTest();
+    expect(hasClaimedMessage(APP, 'om_reclaim_same_ms', at, { recoveryWindow24h: true })).toBe(true);
+    _resetCacheForTest();
+    expect(hasClaimedMessage(APP, 'om_reclaim_same_ms', at, { recoveryWindow24h: true })).toBe(true);
   });
 
   it('expired entries are dropped on reload, not resurrected', () => {
