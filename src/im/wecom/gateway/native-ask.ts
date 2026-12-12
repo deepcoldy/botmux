@@ -224,9 +224,50 @@ export function renderWecomAskText(snapshot: NativeGatewayAskSnapshot): string {
   });
   const hasForm = questions.some(q => !!q.input);
   lines.push(hasForm
-    ? `请用 /ask ${snapshot.ask.askId} 提交答案（选项及输入均按原问题校验）。`
-    : `请直接回复：/ask ${snapshot.ask.askId} 你的答案`);
+    ? `请用 JSON 表单回复：/ask ${snapshot.ask.askId} ${formJsonTemplate(questions)}`
+    : `请直接回复：/ask ${snapshot.ask.askId} 你的答案（单选可回 A/B/C，多选回 A,C）`);
   return lines.join('\n').slice(0, 4000);
+}
+
+/** 生成表单问题的 q0/q1 JSON 模板，与卡片文案保持同一形状。 */
+function formJsonTemplate(questions: ReadonlyArray<{ input?: { type?: string }; options?: ReadonlyArray<{ key: string }> }>): string {
+  const values: Record<string, unknown> = {};
+  questions.forEach((q, i) => {
+    values[`q${i}`] = q.input?.type === 'number' ? 0 : (q.options?.[0]?.key ?? '文字');
+  });
+  return JSON.stringify(values);
+}
+
+/**
+ * 把频道文本降级里的 `/ask <id> A` 答案解析成固定选项的 choose selections。
+ * broker 对 allowCustom:false 的问题拒绝自由文本（unauthorized），所以必须把
+ * 字母序号 / option key / 精确标签映射回 option key。无法确定时返回 null，
+ * 交回自由文本 / JSON 表单路径。仅处理单问题（文本降级一次只问一题的常见情形）。
+ */
+export function parseConstrainedTextAnswer(
+  snapshot: NativeGatewayAskSnapshot,
+  rawAnswer: string,
+): string[][] | null {
+  const questions = snapshot.ask.questions;
+  if (questions.length !== 1) return null;
+  const q = questions[0]!;
+  if (q.input || q.allowCustom !== false || !q.options?.length) return null;
+  const tokens = rawAnswer.trim().split(/[\s,，、;；]+/).filter(Boolean);
+  if (!tokens.length) return null;
+  const keys: string[] = [];
+  for (const token of tokens) {
+    const upper = token.toUpperCase();
+    let match: { key: string } | undefined;
+    if (/^[A-Z]$/.test(upper)) {
+      match = q.options[upper.charCodeAt(0) - 65];
+    }
+    if (!match) match = q.options.find(o => o.key === token);
+    if (!match) match = q.options.find(o => o.label === token || o.label.trim() === token.trim());
+    if (!match) return null;
+    keys.push(match.key);
+  }
+  if (!q.multiSelect && keys.length !== 1) return null;
+  return [q.multiSelect ? Array.from(new Set(keys)) : [keys[0]!]];
 }
 
 export async function dispatchWecomAsks(ctx: {
@@ -534,14 +575,26 @@ export async function wecomAskText(ctx: {
     await ctx.reply(WECOM_ASK_STALE_TEXT);
     return true;
   }
-  const result = await answerOrStale(ctx.core, row.snapshot.origin.sessionId, {
-    origin: row.snapshot.origin,
-    askId: match[1],
-    nonce: row.snapshot.ask.nonce,
-    by: ctx.message.userId,
-    action: 'text',
-    text: match[2],
-  });
+  // 固定选项（allowCustom:false）的文本答案（如 A）转成 choose，避免 broker
+  // 以 unauthorized 拒绝自由文本；表单/可自定义问题仍走 text（JSON/自由文本）。
+  const selections = parseConstrainedTextAnswer(row.snapshot, match[2]!);
+  const result = selections
+    ? await answerOrStale(ctx.core, row.snapshot.origin.sessionId, {
+        origin: row.snapshot.origin,
+        askId: match[1]!,
+        nonce: row.snapshot.ask.nonce,
+        by: ctx.message.userId,
+        action: 'choose',
+        selections,
+      })
+    : await answerOrStale(ctx.core, row.snapshot.origin.sessionId, {
+        origin: row.snapshot.origin,
+        askId: match[1]!,
+        nonce: row.snapshot.ask.nonce,
+        by: ctx.message.userId,
+        action: 'text',
+        text: match[2],
+      });
   if (result === 'stale' || result.outcome === 'stale') {
     await ctx.reply(WECOM_ASK_STALE_TEXT);
   }

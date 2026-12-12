@@ -10659,7 +10659,7 @@ const NATIVE_GATEWAY_SEND_WAIT_MS = 55_000;
  * would refuse every send. projectCoreOnlyProgress falls back to the same rule
  * for such ownerless sessions.
  */
-function liveNativeGatewaySendTurn(sessionId: string): string | undefined {
+function nativeGatewaySendContext(sessionId: string): { ds: NonNullable<ReturnType<typeof findActiveBySessionId>> } | undefined {
   const ds = findActiveBySessionId(sessionId);
   let apiOnly = false;
   try {
@@ -10669,8 +10669,39 @@ function liveNativeGatewaySendTurn(sessionId: string): string | undefined {
     || ds.session.larkAppId !== cachedLarkAppId || !isHttpVirtualSession(ds.chatId) || !ds.workerGeneration) {
     return undefined;
   }
-  const turnId = ds.latestAsyncTriggerId;
-  return turnId && ds.asyncTriggerResults?.get(turnId)?.status === 'pending' ? turnId : undefined;
+  return { ds };
+}
+
+/** The turn of a native gateway core's session that is running now: the last
+ *  turn its gateway dispatched (core/trigger-session.ts beginAsyncTrigger),
+ *  while that turn's result is still pending.
+ *
+ *  Not the active interactive turn: a gateway session has no Lark owner, so its
+ *  turns carry no trusted caller and the core never records one — checking it
+ *  would refuse every send. projectCoreOnlyProgress falls back to the same rule
+ *  for such ownerless sessions.
+ */
+function liveNativeGatewaySendTurn(sessionId: string): string | undefined {
+  const ctx = nativeGatewaySendContext(sessionId);
+  const turnId = ctx?.ds.latestAsyncTriggerId;
+  return turnId && ctx.ds.asyncTriggerResults?.get(turnId)?.status === 'pending' ? turnId : undefined;
+}
+
+/**
+ * A turn may still be the executing one even when a later trigger has become
+ * `latestAsyncTriggerId` (concurrent/steered turns share one session): the
+ * earlier turn's CLI process still owns the managed execution origin and its
+ * capability. Require the result still pending AND that this turn is either the
+ * latest pending trigger or the actual managed origin. Ended turns fail closed
+ * so an old rotating capability can never be reused.
+ */
+function pendingNativeGatewaySendTurn(sessionId: string, turnId: string | undefined): boolean {
+  if (!turnId) return false;
+  const ctx = nativeGatewaySendContext(sessionId);
+  if (!ctx || ctx.ds.asyncTriggerResults?.get(turnId)?.status !== 'pending') return false;
+  if (ctx.ds.latestAsyncTriggerId === turnId) return true;
+  const originTurnId = ctx.ds.managedTurnOrigin?.identityTurnId ?? ctx.ds.managedTurnOrigin?.turnId;
+  return originTurnId === turnId;
 }
 
 /**
@@ -10688,7 +10719,14 @@ ipcRoute('POST', NATIVE_GATEWAY_CLI_SEND_PATTERN, async (req, res, params) => {
   const ds = findActiveBySessionId(params.sessionId);
   const auth = sessionCliIpcAuth(req, ds, params.sessionId, body);
   if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
-  const turnId = liveNativeGatewaySendTurn(params.sessionId);
+  const latestTurnId = liveNativeGatewaySendTurn(params.sessionId);
+  const claimedTurnId = typeof body.originTurnId === 'string' && body.originTurnId ? body.originTurnId : undefined;
+  // 多 turn 并存（连续消息/steer）时，latest 可能已是排队的 t2，而仍在执行的
+  // t1 CLI 持自己的有效 capability。鉴权已通过；只要调用方声明的 turn 仍 pending
+  // 就按它入队。已结束 turn 因 status!=pending 被拒，旧 capability 不能复用。
+  const turnId = (claimedTurnId && pendingNativeGatewaySendTurn(params.sessionId, claimedTurnId))
+    ? claimedTurnId
+    : latestTurnId;
   if (!turnId) {
     return jsonRes(res, 409, { ok: false, error: 'turn_not_live' });
   }
@@ -10697,7 +10735,6 @@ ipcRoute('POST', NATIVE_GATEWAY_CLI_SEND_PATTERN, async (req, res, params) => {
   // re-bound to the one live now. (The capability rotates per turn; a host
   // HMAC caller is not bound to a turn by it.) A dispatch attempt is compared
   // only while the core numbers this turn's attempts.
-  const claimedTurnId = typeof body.originTurnId === 'string' && body.originTurnId ? body.originTurnId : undefined;
   const claimedAttempt = typeof body.originDispatchAttempt === 'number' ? body.originDispatchAttempt : undefined;
   const attemptHighWater = ds!.turnDispatchAttemptHighWater?.turnId === turnId
     ? ds!.turnDispatchAttemptHighWater.dispatchAttempt
@@ -10732,7 +10769,9 @@ ipcRoute('GET', NATIVE_GATEWAY_ROUTE_PATTERNS.sends, (req, res, params) => {
   if (values.length !== 1 || url.searchParams.size !== 1 || !values[0] || values[0].length > 256) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_trigger_id' });
   }
-  const live = liveNativeGatewaySendTurn(params.sessionId) === values[0];
+  // 多 turn 并存时，网关可能轮询一个非 latest 但仍 pending 的早期 turn；只要该
+  // turn 未结束就返回它的待发消息。已结束 turn 的队列本就已结算/清空。
+  const live = pendingNativeGatewaySendTurn(params.sessionId, values[0]);
   res.setHeader('cache-control', 'no-store');
   const body: NativeGatewaySendsResponse = {
     ok: true,

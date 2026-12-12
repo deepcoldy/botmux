@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WecomBridge } from '../src/im/wecom/gateway/bridge.js';
 import { normalizeWecomTopicAgentConfig } from '../src/im/wecom/config/topic-agent-config.js';
-import { renderWecomAskText } from '../src/im/wecom/gateway/native-ask.js';
+import { renderWecomAskText, parseConstrainedTextAnswer } from '../src/im/wecom/gateway/native-ask.js';
 import {
   __resetNativeGatewaySendsForTest,
   enqueueNativeGatewaySend,
@@ -215,5 +215,97 @@ describe('R3 P2-11 topic_post 不确定失败', () => {
       const settled = Object.values(host.modelSends?.settled ?? {})[0] as any;
       expect(settled.state).toBe('uncertain');
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe('R4 ask 固定选项文本解析', () => {
+  const snap = {
+    ask: { askId: 'a1', nonce: 'n', questions: [{
+      prompt: '选哪个', allowCustom: false, multiSelect: false,
+      options: [{ key: 'opt_a', label: '甲' }, { key: 'opt_b', label: '乙' }],
+    }] },
+    origin: { sessionId: 's' },
+  } as unknown as NativeGatewayAskSnapshot;
+  it('字母 A / key / 标签都映射成 choose selections', () => {
+    expect(parseConstrainedTextAnswer(snap, 'A')).toEqual([['opt_a']]);
+    expect(parseConstrainedTextAnswer(snap, 'opt_b')).toEqual([['opt_b']]);
+    expect(parseConstrainedTextAnswer(snap, '乙')).toEqual([['opt_b']]);
+  });
+  it('多选映射多个 key；无法确定时返回 null 走自由文本', () => {
+    const multi = { ask: { questions: [{ ...snap.ask.questions[0], multiSelect: true }] } } as unknown as NativeGatewayAskSnapshot;
+    expect(parseConstrainedTextAnswer(multi, 'A,B')).toEqual([['opt_a', 'opt_b']]);
+    // 含无法识别的选项时整体返回 null，交回自由文本/让 broker 拒绝，不臆测。
+    expect(parseConstrainedTextAnswer(multi, 'A,C')).toBeNull();
+    expect(parseConstrainedTextAnswer(snap, '随便写')).toBeNull();
+  });
+});
+
+describe('R4 P1-2 派发前 stop 守卫', () => {
+  it('Dashboard interrupt 后未派发任务不再触发 core.trigger', async () => {
+    const h = bridge({ result: vi.fn(async () => ({ ok: true, state: 'running' })) });
+    try {
+      await h.b.receive(topicMsg('p1', 'm1', '长任务'));
+      await h.b.tick();
+      await h.b.receive(topicMsg('p1', 'm2', '第二条'));
+      const m2 = Object.values(h.b.state.tasks).find((t: any) => t.message.messageId === 'm2')!;
+      m2.stopRequested = true; // session-control 对未派发任务只置位
+      await h.b.tick();
+      expect(h.trigger).toHaveBeenCalledTimes(1);
+      expect(m2.result).toBe('任务已停止。');
+    } finally { h.cleanup(); }
+  });
+});
+
+describe('R4 P2-7 终态摘要不被早完成任务覆盖', () => {
+  it('最后任务的摘要稳定保留，下一 tick 不回退', async () => {
+    const trigger = vi.fn(async (req: any) => ({
+      ok: true, triggerId: req.source.requestId === 'm1' ? 't1' : 't2',
+      target: { kind: 'turn', sessionId: 's1' },
+    }));
+    const result = vi.fn(async (_s: string, tid: string) => ({
+      ok: true, state: 'completed', output: { content: tid === 't1' ? 'first answer' : 'second answer' },
+    }));
+    const h = bridge({ trigger, result });
+    try {
+      await h.b.receive(topicMsg('p1', 'm1', '第一条'));
+      await h.b.receive(topicMsg('p1', 'm2', '第二条', 'bob'));
+      await h.b.tick(); await h.b.tick();
+      const ticket = h.b.state.topicTickets!['topic-1'][0]!;
+      expect(ticket.status).toBe('done');
+      expect(ticket.summary).toBe('second answer');
+      // 再来几个 tick（早完成任务的 auxiliaryCards 会重跑）
+      await h.b.tick(); await h.b.tick();
+      expect(h.b.state.topicTickets!['topic-1'][0]!.summary).toBe('second answer');
+    } finally { h.cleanup(); }
+  });
+});
+
+describe('R4 P2-3 Worker intent 崩溃恢复', () => {
+  it('重启后凭持久化 pendingWorker 幂等补受理', async () => {
+    const dir = makeDir();
+    const stateFile = join(dir, 'state.json');
+    const mkBridge = (sendTopicPost?: any) => new WecomBridge({
+      botId: 'bot', stateFile, allowedUsers: ['alice'],
+      transport: { reply: vi.fn(async () => {}), send: vi.fn(async () => {}), sendCard: vi.fn(async () => {}), replyToTopic: vi.fn(async () => {}), sendTopicPost: sendTopicPost ?? vi.fn(async () => 'post-r') },
+      core: { trigger: vi.fn(async () => ({ ok: true, triggerId: 't', target: { kind: 'turn', sessionId: 's' } })), result: vi.fn(async () => ({ ok: true, state: 'running' })), interrupt: vi.fn(async () => {}) },
+      policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true, topicAgent: agentConfig }),
+    } as any);
+    // 桥 A：直接构造一张带 pendingWorker 的工单并落盘。
+    const bA = mkBridge();
+    bA.state.topicTickets = { 'topic-1': [{
+      ticketId: 'T-9', topicId: 'topic-1', postId: 'post-r', title: 't', status: 'open',
+      createdAt: 1, updatedAt: 1, lastRoutedAt: 1,
+      pendingWorker: { brief: '恢复简报', ownerUserId: 'alice' },
+    }] };
+    bA.save();
+    // 桥 B：同一 stateFile 重启，构造函数应恢复受理。
+    const bB = mkBridge();
+    try {
+      await vi.waitFor(() => expect(
+        Object.values(bB.state.tasks).some((t: any) => t.message?.messageId === 'topic-worker:topic-1:post-r'),
+      ).toBe(true));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

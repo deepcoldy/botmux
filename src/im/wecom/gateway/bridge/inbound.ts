@@ -41,7 +41,7 @@ import {
 import { turnRepository, wecomTurnEnvelope, wecomTurnRequest } from './turn-request.js';
 import { saveWecomAttachments, discardWecomAttachments, WecomMediaError, WECOM_MEDIA_MAX_BYTES, WECOM_MEDIA_MAX_ITEMS, type WecomLocalAttachment } from '../media.js';
 import { taskCardActionsExpired } from './card-events.js';
-import { routeTopicInbound } from './topic-agent.js';
+import { clearPendingWorkerIntent, routeTopicInbound } from './topic-agent.js';
 import { wecomRouteForMessage } from '../../config/session-mode.js';
 import { isSlashSessionGone } from '../core-client.js';
 import type { WecomInboundMessage, WecomTemplateCard } from '../../protocol/types.js';
@@ -923,6 +923,8 @@ async function admitTask(
   if (summary?.cursor) {
     (this.state.summaryCursors ??= {})[route] = summary.cursor;
   }
+  // synthetic worker 任务已 durable 受理：清除工单上的待恢复 intent，与任务同一次保存。
+  clearPendingWorkerIntent.call(this, message);
   this.save();
   // The task exists now: a /stop from here on finds and stops it like any task.
   if (admission) this.mediaAdmissions.delete(admission);

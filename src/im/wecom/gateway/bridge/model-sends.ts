@@ -372,11 +372,16 @@ async function deliverTopicPost(
       title: send.title,
       ownerUserId: task.message.userId,
       sourcePostId: topic.postId,
+      workerBrief: send.text,
       config,
     }, (topicId, text) => bridge.options.transport.sendTopicPost!(topicId, text));
     postId = ticket?.postId ?? '';
     if (!postId) {
-      await refuse(bridge, task, send, 'send_failed');
+      // 平台返回成功但没给 post_id：帖子是否已建不确定，按 uncertain 收口，
+      // 不标 send_failed 诱导模型重试导致重复发帖。
+      sends.settled[send.id] = { kind: 'topic_post', state: 'uncertain', via: 'topic_post' };
+      bridge.save();
+      await report(bridge, task, send.id, { status: 'uncertain' });
       return;
     }
     if (ticket) {

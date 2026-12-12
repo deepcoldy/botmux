@@ -58,21 +58,28 @@ async function markTopicDone(bridge: WecomBridge, task: Task): Promise<void> {
   if (!task.topicTicketSettled) {
     const ticket = ticketOfMessage.call(bridge, task.message);
     if (ticket) {
-      // 同一帖子可能有多个并存/排队/被折入的任务：只要还有别的任务未交付，
-      // 就不能把共享工单提前写成 done，否则 Router 活跃表/sticky 会在仍有工作时
-      // 把它排除。等最后一个任务结束时由它回写终态。
-      const siblingActive = Object.values(bridge.state.tasks).some(other =>
-        other !== task
-        && !other.delivered
-        && other.message.chatType === 'topic'
+      // 同一帖子可能有多个并存/排队/被折入的任务。
+      const siblings = Object.values(bridge.state.tasks).filter(other =>
+        other.message.chatType === 'topic'
         && other.message.conversationId === ticket.topicId
         && other.message.topicPostId === ticket.postId);
+      // 只要还有别的任务未交付，就不能把共享工单提前写成 done。
+      const siblingActive = siblings.some(other => other !== task && !other.delivered);
       if (!siblingActive) {
+        // 终态聚合只写一次：选最近完成且有正文的任务摘要（通常是最后结束的那条），
+        // 并把同工单所有已交付任务一并封存。否则较早完成的任务会在下一 tick 再次
+        // 进入本分支，用它自己的旧摘要覆盖最终摘要（摘要倒退）。
+        const latestWithResult = [...siblings]
+          .filter(other => other.result)
+          .sort((a, b) => (b.completedAt ?? 0) - (a.completedAt ?? 0))[0];
+        const summary = latestWithResult?.result || task.result || '';
         updateTopicTicket.call(bridge, ticket.ticketId, {
           status: task.stopRequested ? 'waiting' : 'done',
-          ...(task.result ? { summary: task.result } : {}),
+          ...(summary ? { summary } : {}),
         }, ticket.topicId);
-        task.topicTicketSettled = true;
+        for (const other of siblings) {
+          other.topicTicketSettled = true;
+        }
         bridge.save();
       }
     } else {
@@ -103,6 +110,10 @@ export async function auxiliaryCards(this: WecomBridge, task: Task): Promise<voi
     || (task.silent && task.modelSends?.final !== 'delivered')
     // Its buttons would be refused (card-events.ts): no card, and nothing recorded.
     || taskCardActionsExpired(task)
+    // 频道帖子没有可用的模板卡入口（sendCard 走普通群 aibot_send_msg(chatid=topicId)
+    // 不可达）；帖下用文本答复 + DONE 表情收口，跳过 feedback/controls 卡以免每次
+    // 完成都发一次注定失败的请求。
+    || task.message.replyContext.topic
     || !this.options.transport.sendCard
     || !this.taskAllowed(task)) {
     return;

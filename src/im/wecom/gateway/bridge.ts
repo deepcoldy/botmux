@@ -41,6 +41,7 @@ import * as sessionControl from './bridge/session-control.js';
 import * as inbound from './bridge/inbound.js';
 import * as results from './bridge/results.js';
 import * as tickLoop from './bridge/tick.js';
+import { recoverTopicWorkerIntents } from './bridge/topic-agent.js';
 
 export type {
   BridgeTransport,
@@ -236,6 +237,8 @@ export class WecomBridge {
     for (const task of Object.values(this.state.tasks)) {
       this.reminders.rememberOwner(task, !task.request.target.sessionId);
     }
+    // 恢复「已发帖落盘但 Worker 尚未受理」的 topic_post intent（崩溃半写窗）。
+    recoverTopicWorkerIntents.call(this);
   }
 
   // Gateway API (command.ts, gateway-control.ts).

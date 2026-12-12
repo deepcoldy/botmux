@@ -144,6 +144,9 @@ export function routeTopicInbound(
     ? Array.from(new Set([...config.entryTopicIds, ...(config.workerTopicId ? [config.workerTopicId] : [])]))
     : undefined;
   const decisionConfig = entryTopicIds ? { ...config, entryTopicIds } : config;
+  // 入口资格先于任何工单 mutation：非入口频道直接返回，不能把那里的 done 工单
+  // 重开或写入状态。
+  if (entryTopicIds && !entryTopicIds.includes(topicId)) return null;
 
   // 关键顺序：先基于「登记前」的工单状态做 F1/F2/F3/F4 判定。若先为当前新帖
   // 预登记，F3 会必然命中刚建的工单，导致新帖永远走 Worker 块、router_eval
@@ -237,6 +240,8 @@ export async function createTopicTicket(
     title?: string;
     ownerUserId?: string;
     sourcePostId?: string;
+    /** 建帖后要执行的 Worker 简报；提供时随 ticket 持久化为可恢复 intent。 */
+    workerBrief?: string;
     config: WecomTopicAgentConfig;
   },
   sendPost: (topicId: string, content: string) => Promise<string>,
@@ -254,6 +259,9 @@ export async function createTopicTicket(
     status: 'open',
     ...(input.ownerUserId ? { ownerUserId: input.ownerUserId } : {}),
     ...(input.sourcePostId ? { sourcePostId: input.sourcePostId } : {}),
+    ...(input.workerBrief && input.ownerUserId
+      ? { pendingWorker: { brief: input.workerBrief, ownerUserId: input.ownerUserId } }
+      : {}),
     createdAt: now,
     updatedAt: now,
     lastRoutedAt: now,
@@ -293,6 +301,32 @@ export function admitCreatedTopicWorker(
   void this.receive(synthetic).catch((error: unknown) => {
     this.options.log?.(`[topic-agent] 新帖 worker 受理失败 ${ticket.ticketId}: ${(error as Error)?.message ?? String(error)}`);
   });
+}
+
+/**
+ * 启动恢复：为持久化了 pendingWorker 但尚未受理的工单幂等补受理。
+ * synthetic messageId 由帖子坐标确定性派生，若 worker 任务/seen 已存在，
+ * receive 会按 duplicate 直接返回，不会建第二个。
+ */
+export function recoverTopicWorkerIntents(this: WecomBridge): void {
+  for (const tickets of Object.values(this.state.topicTickets ?? {})) {
+    for (const ticket of tickets) {
+      if (ticket.pendingWorker?.brief && ticket.pendingWorker.ownerUserId) {
+        admitCreatedTopicWorker.call(this, ticket, ticket.pendingWorker.brief, ticket.pendingWorker.ownerUserId);
+      }
+    }
+  }
+}
+
+/** Worker 合成任务在 admitTask 落盘时调用：清除持久化的待受理 intent（只改内存，
+ *  由调用方同一次 save 原子落盘）。非 synthetic 消息是 no-op。 */
+export function clearPendingWorkerIntent(this: WecomBridge, message: WecomInboundMessage): void {
+  if (!message.messageId.startsWith('topic-worker:')) return;
+  const ticket = this.state.topicTickets?.[message.conversationId]
+    ?.find(item => item.postId === message.topicPostId);
+  if (ticket?.pendingWorker) {
+    delete ticket.pendingWorker;
+  }
 }
 
 /** 按工单号找工单（跨频道：Ticket 号在连接内唯一）。 */

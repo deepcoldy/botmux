@@ -42,6 +42,12 @@ export interface WecomTopicTicket {
   lastRoutedAt: number;
   /** 最近一轮的结果摘要，注入 Router 上下文用。 */
   summary?: string;
+  /**
+   * 模型用 --topic-post 建帖后待受理的 Worker 任务。随 ticket 一起持久化：
+   * 若发帖/落盘后、fire-and-forget 受理前进程崩溃，重启时据此幂等补受理。
+   * Worker 任务在 admitTask 落盘后清除。
+   */
+  pendingWorker?: { brief: string; ownerUserId: string };
 }
 
 // 配置的类型与归一化属于 config 层（config/config.ts 解析连接配置时要用，

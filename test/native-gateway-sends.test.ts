@@ -199,6 +199,23 @@ describe('the core routes', () => {
     expect(await (await pending).json()).toMatchObject({ outcome: { status: 'uncertain' } });
   });
 
+  it('still serves an earlier pending turn that owns the managed origin after a later trigger is latest', async () => {
+    const { ds, gateway, cli } = await start();
+    // t1 is the real executing origin; t2 became latest (queued/steered) but is not the origin.
+    ds.managedTurnOrigin = { turnId: 'turn', capability: 'cap', dispatchAttempt: 4 };
+    ds.asyncTriggerResults.set('turn-next', { status: 'pending' });
+    ds.latestAsyncTriggerId = 'turn-next';
+    ds.turnDispatchAttemptHighWater = { turnId: 'turn', dispatchAttempt: 4 };
+    const pending = cli({ text: 't1 进度', originCapability: 'cap', originTurnId: 'turn', originDispatchAttempt: 4 });
+    await vi.waitFor(async () => expect(await gateway.sends!('session', 'turn')).toHaveLength(1));
+    const [message] = await gateway.sends!('session', 'turn');
+    expect(message.text).toBe('t1 进度');
+    // The merely-latest non-origin turn has no sends either way.
+    expect(await gateway.sends!('session', 'turn-next')).toEqual([]);
+    await gateway.settleSend!('session', { triggerId: 'turn', id: message.id, outcome: { status: 'delivered', via: 'message' } });
+    expect((await pending).status).toBe(200);
+  });
+
   it('refuses once the turn\'s result is in', async () => {
     const { ds, cli } = await start();
     ds.asyncTriggerResults.set('turn', { status: 'completed' });
