@@ -20992,6 +20992,15 @@ type QoderDeferredModeResultCallback = (result: import('../types.js').QoderModeR
 
 const QODER_VALID_PERMISSION_MODES = new Set<string>(['default', 'acceptEdits', 'auto', 'dontAsk', 'yolo']);
 const restoredQoderModeByWorker = new WeakMap<ChildProcess, number>();
+const qoderModeRestoreInFlightByWorker = new WeakMap<ChildProcess, {
+  workerGeneration: number;
+  cliGeneration: number;
+}>();
+const pendingQoderModeRestoreByWorker = new WeakMap<ChildProcess, {
+  attemptId: string;
+  workerGeneration: number;
+  cliGeneration: number;
+}>();
 
 export function isQoderBypassBlocked(ds: DaemonSession, botCfg?: { disableCliBypass?: boolean }): boolean {
   if (ds.initConfig?.disableCliBypass === true) return true;
@@ -21090,25 +21099,62 @@ export function restorePersistedQoderModeIfNeeded(
   if (restoredQoderModeByWorker.get(worker) === cliGeneration) {
     return Promise.resolve(undefined);
   }
-  restoredQoderModeByWorker.set(worker, cliGeneration);
+  const existingInFlight = qoderModeRestoreInFlightByWorker.get(worker);
+  if (existingInFlight?.workerGeneration === workerGeneration && existingInFlight.cliGeneration === cliGeneration) {
+    return Promise.resolve(undefined);
+  }
+  // A newer CLI generation supersedes an older restore. Identity checks below
+  // prevent the old completion from clearing or marking the newer generation.
+  if (existingInFlight) qoderModeRestoreInFlightByWorker.delete(worker);
   if (persistedMode === 'yolo' && isQoderBypassBlocked(ds, botCfg)) {
+    // A policy refusal is terminal for this generation: do not repeatedly warn
+    // on every ready, and never turn a later ready into an implicit yolo grant.
+    restoredQoderModeByWorker.set(worker, cliGeneration);
     logger.warn(`[${tag(ds)}] Skipped restoring persisted Qoder mode 'yolo' because disableCliBypass is enabled`);
     return Promise.resolve(undefined);
   }
   if (ds.activeRuntimeMode === persistedMode) {
+    restoredQoderModeByWorker.set(worker, cliGeneration);
     return Promise.resolve(undefined);
   }
+
+  const inFlight = { workerGeneration, cliGeneration };
+  qoderModeRestoreInFlightByWorker.set(worker, inFlight);
+  const settleRestore = (res: import('../types.js').QoderModeResult): void => {
+    if (qoderModeRestoreInFlightByWorker.get(worker) !== inFlight) return;
+    if (res.status === 'future_only') return;
+    if (res.status === 'applied'
+      && ds.worker === worker
+      && ds.workerGeneration === workerGeneration
+      && ds.session.qoderMode === persistedMode) {
+      restoredQoderModeByWorker.set(worker, cliGeneration);
+    }
+    // Immediate/deferred failures and supersession release only the in-flight
+    // gate. The next same-generation prompt_ready may retry; a stale completion
+    // does not mark a newer explicit mode choice as successfully restored.
+    qoderModeRestoreInFlightByWorker.delete(worker);
+  };
   return updateQoderMode(
     ds,
     persistedMode,
     undefined,
     () => ds.worker === worker && ds.workerGeneration === workerGeneration && ds.session.status === 'active',
+    res => {
+      settleRestore(res);
+      if (res.status !== 'applied' && res.status !== 'superseded') {
+        logger.warn(`[${tag(ds)}] Failed deferred restore of Qoder mode '${persistedMode}': ${res.status}${res.reason ? ` (${res.reason})` : ''}`);
+      }
+    },
   ).then(res => {
+    settleRestore(res);
     if (res.status !== 'applied' && res.status !== 'future_only') {
       logger.warn(`[${tag(ds)}] Failed to restore persisted Qoder mode '${persistedMode}': ${res.status}${res.reason ? ` (${res.reason})` : ''}`);
     }
     return res;
   }).catch(err => {
+    if (qoderModeRestoreInFlightByWorker.get(worker) === inFlight) {
+      qoderModeRestoreInFlightByWorker.delete(worker);
+    }
     logger.warn(`[${tag(ds)}] Error restoring persisted Qoder mode '${persistedMode}': ${err instanceof Error ? err.message : String(err)}`);
     return undefined;
   });
@@ -34014,7 +34060,22 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] cli-ready callback failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
         }
         if (effectiveCliId === 'qodercli') {
-          void restorePersistedQoderModeIfNeeded(ds, botCfg, worker, workerGeneration, msg.cliGeneration ?? 0);
+          const cliGeneration = msg.cliGeneration ?? 0;
+          const restartAttemptId = restartCoordinator.activeAttemptId(ds.session.sessionId);
+          if (restartAttemptId) {
+            // markPromptReady() publishes prompt_ready BEFORE restart_result.
+            // Defer until that correlated receipt lifts workerReady and closes
+            // the restart gate; calling updateQoderMode now would return
+            // unavailable after consuming the per-generation restore dedupe.
+            pendingQoderModeRestoreByWorker.set(worker, {
+              attemptId: restartAttemptId,
+              workerGeneration,
+              cliGeneration,
+            });
+          } else {
+            pendingQoderModeRestoreByWorker.delete(worker);
+            void restorePersistedQoderModeIfNeeded(ds, botCfg, worker, workerGeneration, cliGeneration);
+          }
         }
         // Advisor note (bots.json claudeAdvisorButton): an `/advisor` sent from IM
         // or the card may have just run; its output line can trail this edge.
@@ -34312,6 +34373,24 @@ function setupWorkerHandlers(
           if (ds.lastScreenStatus === 'interrupted' && !ds.cliStartupFailureReason) {
             ds.lastScreenStatus = 'idle';
             bumpStreamCardStatusRevision(ds);
+          }
+        }
+        const pendingQoderRestore = pendingQoderModeRestoreByWorker.get(worker);
+        if (restartSettled && pendingQoderRestore?.attemptId === msg.attemptId) {
+          pendingQoderModeRestoreByWorker.delete(worker);
+          if (effectiveStatus === 'succeeded'
+            && pendingQoderRestore.workerGeneration === workerGeneration
+            && ds.workerGeneration === workerGeneration) {
+            // The receipt is the authoritative edge that releases both fences
+            // which made the earlier prompt_ready restoration unavailable.
+            // Use the same restore path so disableCliBypass remains enforced.
+            void restorePersistedQoderModeIfNeeded(
+              ds,
+              botCfg,
+              worker,
+              workerGeneration,
+              pendingQoderRestore.cliGeneration,
+            );
           }
         }
         if (restartSettled && currentSettingsAttempt) {

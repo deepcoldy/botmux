@@ -15,8 +15,12 @@ import { classifySlash } from '../src/core/command-router.js';
 import { handleCommand } from '../src/core/command-handler.js';
 import {
   __testOnly_resetRestartCoordinator,
+  __testOnly_setupWorkerHandlers,
+  initWorkerPool,
   isSessionEffortChangeInFlight,
+  requestSessionRestart,
   restorePersistedQoderModeIfNeeded,
+  setActiveSessionsRegistry,
   updateQoderMode,
 } from '../src/core/worker-pool.js';
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
@@ -654,6 +658,8 @@ describe('worker-pool updateQoderMode, persistence, SSE sync, /mode command & /s
 
   afterEach(() => {
     __testOnly_resetRestartCoordinator();
+    setActiveSessionsRegistry(undefined);
+    vi.useRealTimers();
     vi.restoreAllMocks();
     config.session.dataDir = prevDataDir;
     store.init(app);
@@ -708,6 +714,38 @@ describe('worker-pool updateQoderMode, persistence, SSE sync, /mode command & /s
       hasHistory: true,
     };
     return { ds, worker, rootId };
+  }
+
+  function attachQoderRestartHandler(overrides: Parameters<typeof makeQoderSession>[0] = {}) {
+    const { ds, worker, rootId } = makeQoderSession(overrides);
+    worker.connected = true;
+    worker.pid = 12345;
+    worker.stdout = new EventEmitter();
+    worker.stderr = new EventEmitter();
+    initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'),
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+    } as any);
+    setActiveSessionsRegistry(new Map([[sessionKey(rootId, app), ds]]));
+    __testOnly_setupWorkerHandlers(ds, worker);
+    if (overrides.activeRuntimeMode !== undefined) ds.activeRuntimeMode = overrides.activeRuntimeMode;
+    return { ds, worker, rootId };
+  }
+
+  function runQoderRestartSequence(worker: any, ds: any, cliGeneration: number) {
+    const attempt = requestSessionRestart(ds, { source: 'slash', notify: vi.fn() })!;
+    expect(attempt.joined).toBe(false);
+    expect(ds.workerReady).toBe(false);
+    expect(ds.cliReady).toBe(false);
+    worker.emit('message', { type: 'prompt_ready', cliGeneration });
+    expect(ds.cliReady).toBe(true);
+    expect(ds.workerReady).toBe(false);
+    worker.emit('message', {
+      type: 'restart_result', attemptId: attempt.attemptId, status: 'succeeded', category: 'prompt_ready',
+    });
+    return attempt;
   }
 
   it('registers /mode strictly for qodercli in command-schema and command-router', () => {
@@ -794,6 +832,133 @@ describe('worker-pool updateQoderMode, persistence, SSE sync, /mode command & /s
     } finally {
       unsubscribe();
     }
+  });
+
+  it('restores the persisted mode after the real in-place restart prompt_ready -> restart_result order', async () => {
+    const { ds, worker, rootId } = makeQoderSession({ qoderMode: 'acceptEdits' });
+    worker.connected = true;
+    worker.pid = 12345;
+    worker.stdout = new EventEmitter();
+    worker.stderr = new EventEmitter();
+    initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'),
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+    } as any);
+    setActiveSessionsRegistry(new Map([[sessionKey(rootId, app), ds]]));
+    try {
+      __testOnly_setupWorkerHandlers(ds, worker);
+      const attempt = requestSessionRestart(ds, { source: 'slash', notify: vi.fn() })!;
+      expect(attempt.joined).toBe(false);
+      expect(ds.workerReady).toBe(false);
+      expect(ds.cliReady).toBe(false);
+
+      const modeRequests: any[] = [];
+      worker.send.mockImplementation((msg: any) => {
+        if (msg.type !== 'qoder_mode') return;
+        modeRequests.push(msg);
+        queueMicrotask(() => worker.emit('message', {
+          type: 'qoder_mode_result',
+          requestId: msg.requestId,
+          status: 'applied',
+          mode: msg.mode,
+          observedMode: msg.mode,
+        }));
+      });
+
+      // This is the worker's real markPromptReady() order: prompt_ready first,
+      // then the attempt-correlated success receipt which lifts workerReady.
+      worker.emit('message', { type: 'prompt_ready', cliGeneration: 7 });
+      expect(ds.cliReady).toBe(true);
+      expect(ds.workerReady).toBe(false);
+      worker.emit('message', {
+        type: 'restart_result', attemptId: attempt.attemptId, status: 'succeeded', category: 'prompt_ready',
+      });
+
+      await vi.waitFor(() => expect(modeRequests).toHaveLength(1));
+      expect(modeRequests[0]).toMatchObject({ type: 'qoder_mode', mode: 'acceptEdits' });
+      await vi.waitFor(() => expect(ds.activeRuntimeMode).toBe('acceptEdits'));
+      expect(ds.workerReady).toBe(true);
+      expect(store.getSessionFresh(ds.session.sessionId)?.qoderMode).toBe('acceptEdits');
+
+      // A duplicate ready for the same CLI generation must not reapply it.
+      worker.emit('message', { type: 'prompt_ready', cliGeneration: 7 });
+      await new Promise(resolve => queueMicrotask(resolve));
+      expect(modeRequests).toHaveLength(1);
+    } finally {
+      setActiveSessionsRegistry(undefined);
+    }
+  });
+
+  it.each(['unavailable', 'error'] as const)('retries an immediate %s restore on the next ready of the same CLI generation', async failureStatus => {
+    const { ds, worker } = attachQoderRestartHandler({ qoderMode: 'default', activeRuntimeMode: 'yolo' });
+    const modeRequests: any[] = [];
+    worker.send.mockImplementation((msg: any) => {
+      if (msg.type !== 'qoder_mode') return;
+      modeRequests.push(msg);
+      const failed = modeRequests.length === 1;
+      queueMicrotask(() => worker.emit('message', {
+        type: 'qoder_mode_result',
+        requestId: msg.requestId,
+        status: failed ? failureStatus : 'applied',
+        ...(!failed ? { mode: msg.mode, observedMode: msg.mode } : {}),
+      }));
+    });
+
+    runQoderRestartSequence(worker, ds, 7);
+    await vi.waitFor(() => expect(modeRequests).toHaveLength(1));
+    await vi.waitFor(() => expect(isSessionEffortChangeInFlight(ds)).toBe(false));
+    await new Promise(resolve => queueMicrotask(resolve));
+    expect(ds.activeRuntimeMode).toBe('yolo');
+
+    // The failed attempt must not consume the generation's successful-restore
+    // dedupe: the next ready is allowed to retry the still-persisted default.
+    worker.emit('message', { type: 'prompt_ready', cliGeneration: 7 });
+    await vi.waitFor(() => expect(modeRequests).toHaveLength(2));
+    await vi.waitFor(() => expect(ds.activeRuntimeMode).toBe('default'));
+    expect(modeRequests[1]).toMatchObject({ type: 'qoder_mode', mode: 'default' });
+
+    worker.emit('message', { type: 'prompt_ready', cliGeneration: 7 });
+    await new Promise(resolve => queueMicrotask(resolve));
+    expect(modeRequests).toHaveLength(2);
+  });
+
+  it('allows a same-generation retry after a deferred restore reports a terminal error', async () => {
+    const { ds, worker } = attachQoderRestartHandler({ qoderMode: 'default', activeRuntimeMode: 'yolo' });
+    const modeRequests: any[] = [];
+    worker.send.mockImplementation((msg: any) => {
+      if (msg.type !== 'qoder_mode') return;
+      modeRequests.push(msg);
+      const deferred = modeRequests.length === 1;
+      queueMicrotask(() => worker.emit('message', {
+        type: 'qoder_mode_result',
+        requestId: msg.requestId,
+        status: deferred ? 'future_only' : 'applied',
+        mode: msg.mode,
+        ...(!deferred ? { observedMode: msg.mode } : {}),
+      }));
+    });
+
+    runQoderRestartSequence(worker, ds, 7);
+    await vi.waitFor(() => expect(modeRequests).toHaveLength(1));
+    await vi.waitFor(() => expect(isSessionEffortChangeInFlight(ds)).toBe(false));
+
+    // While the runner owns the deferred request, duplicate readiness must not
+    // open a competing restore. A terminal failure releases that in-flight gate.
+    worker.emit('message', { type: 'prompt_ready', cliGeneration: 7 });
+    await new Promise(resolve => queueMicrotask(resolve));
+    expect(modeRequests).toHaveLength(1);
+    worker.emit('message', {
+      type: 'qoder_mode_result', requestId: modeRequests[0].requestId, status: 'error', deferredFinal: true,
+    });
+    await new Promise(resolve => queueMicrotask(resolve));
+    await new Promise(resolve => queueMicrotask(resolve));
+
+    worker.emit('message', { type: 'prompt_ready', cliGeneration: 7 });
+    await vi.waitFor(() => expect(modeRequests).toHaveLength(2));
+    await vi.waitFor(() => expect(ds.activeRuntimeMode).toBe('default'));
+    expect(modeRequests[1]).toMatchObject({ type: 'qoder_mode', mode: 'default' });
   });
 
   it('enforces operator gate, shared adopt refusal, bare /mode inspection, alias normalization, dual disableCliBypass ceiling, and /status Mode display', async () => {
