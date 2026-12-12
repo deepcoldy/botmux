@@ -209,7 +209,7 @@ export function resolvePiModelForSpawn(
  *  every 80ms while the turn runs. Older builds printed `Working...`. The
  *  spinner frame is required so prose like "Working through the fix" in a
  *  reply cannot pass for the status line. */
-export const PI_BUSY_PATTERN = /[\u2800-\u28FF] Working\b|Working\.\.\./;
+export const PI_BUSY_PATTERN = /[\u2800-\u28FF] Working\b|^[ \t]*(?:● )?Working\.\.\.(?: \(esc to interrupt\))?[ \t]*$/m;
 
 /** Pi's own warning that the install it runs from was upgraded underneath it
  *  (a global `npm i -g` while the session was open). Pi checks this after a
