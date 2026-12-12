@@ -188,8 +188,21 @@ function improvementButton(root: ReactTestInstance, key: string): ReactTestInsta
   return button;
 }
 
-function improvementHeadings(root: ReactTestInstance): string[] {
-  return root.findAll(node => typeof node.type === 'string' && /^h[1-6]$/.test(node.type)).map(renderedText);
+function collectionSection(root: ReactTestInstance) {
+  return root.findByProps({ 'aria-label': t('botDefaults.oncallImproveCollection') });
+}
+
+function accessSection(root: ReactTestInstance) {
+  return root.findByProps({ 'aria-label': t('botDefaults.oncallImproveAccessTitle') });
+}
+
+function permissionItems(root: ReactTestInstance) {
+  const list = accessSection(root).findByProps({ role: 'list', 'aria-label': t('botDefaults.oncallImproveChecklist') });
+  return list.findAllByType('li').map(renderedText);
+}
+
+function permissionItem(step: string, value = 'Granted') {
+  return t(`botDefaults.oncallImproveChecklist${step}`) + t(`botDefaults.oncallImproveChecklist${value}`);
 }
 
 const healthyDiagnostics = {
@@ -197,6 +210,30 @@ const healthyDiagnostics = {
   redirect: { status: 'configured', url: 'http://127.0.0.1:9768/callback', settingsUrl: null },
   publication: { status: 'published' },
 } satisfies AuthorizationDiagnostics;
+
+it.each([true, false])('separates an empty collection from follow consent (missing invitation grant: %s)', async missing => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const readiness = { state: 'no_oncall_groups', source: 'local', missingFollowScopes: missing ? ['im:chat.members:write_only'] : [] };
+  const fetcher = vi.fn(async (url: string) => Response.json(url.endsWith('/check')
+    ? { readiness, diagnostics: healthyDiagnostics } : { config: null, candidates: [], proposals: [] }));
+  vi.stubGlobal('fetch', fetcher);
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+    bot: { ...bot, ownerGroupFollow: { enabled: true } }, active: true, patchBot: vi.fn(), onSummary: vi.fn(),
+  })); });
+  const root = mounted!.root;
+  expect(permissionItems(root)).toEqual([
+    permissionItem('Messages'), permissionItem('Groups'), permissionItem('Invite', missing ? 'Pending' : 'Granted'),
+  ]);
+  expect(renderedText(accessSection(root)).includes(t('botDefaults.oncallImproveAllGranted'))).toBe(!missing);
+  expect(renderedText(collectionSection(root))).toContain(t('botDefaults.oncallImproveNoOncallGroups'));
+  expect(improvementButton(root, 'oncallV2RunOnce').props.disabled).toBe(true);
+  if (missing) {
+    await act(async () => { improvementButton(accessSection(root), 'oncallImproveCompleteAccess').props.onClick(); });
+    expect(fetcher.mock.calls.some(([url]) => url.endsWith('/authorize'))).toBe(true);
+  } else {
+    expect(fetcher.mock.calls.some(([url]) => url.endsWith('/authorize'))).toBe(false);
+  }
+});
 
 it('guides a bot with no Oncall groups to check an unsaved all-groups draft', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -218,12 +255,10 @@ it('guides a bot with no Oncall groups to check an unsaved all-groups draft', as
   const root = mounted!.root;
   const check = () => improvementButton(root, 'oncallImproveCheck');
 
-  expect(improvementHeadings(root)).toContain(t('botDefaults.oncallImproveNoOncallGroups'));
-  const checklist = root.findByProps({ role: 'list', 'aria-label': t('botDefaults.oncallImproveChecklist') });
-  const items = checklist.findAll(node => node.props.role === 'listitem' || (node.props.role === undefined && node.type === 'li'));
-  expect(items.map(renderedText)).toEqual([
-    ['App', 'Passed'], ['Owner', 'Passed'], ['History', 'Waiting'],
-  ].map(([step, status]) => t(`botDefaults.oncallImproveChecklist${step}`) + t(`botDefaults.oncallImproveChecklist${status}`)));
+  expect(renderedText(collectionSection(root))).toContain(t('botDefaults.oncallImproveNoOncallGroups'));
+  expect(renderedText(accessSection(root))).toContain(t('botDefaults.oncallImproveAllGranted'));
+  expect(permissionItems(root)).toEqual([permissionItem('Messages')]);
+  expect(collectionSection(root).findAllByType('button')).toEqual([improvementButton(root, 'oncallImproveUseAllGroups')]);
   expect(check().props.disabled).toBe(false);
   expect(improvementButton(root, 'oncallImproveReauthorize').props.disabled).toBe(false);
 
@@ -237,7 +272,8 @@ it('guides a bot with no Oncall groups to check an unsaved all-groups draft', as
   expect(url).toMatch(/\/check$/);
   expect(init?.method).toBe('POST');
   expect(JSON.parse(String(init?.body))).toMatchObject({ config: { expansion: { kind: 'all' } } });
-  expect(improvementHeadings(root)).toContain(t('botDefaults.oncallImproveNoExpansionGroups'));
+  expect(renderedText(collectionSection(root))).toContain(t('botDefaults.oncallImproveNoExpansionGroups'));
+  expect(permissionItems(root)).toEqual([permissionItem('Messages'), permissionItem('Groups')]);
   expect(patchBot).not.toHaveBeenCalled();
 });
 
@@ -264,12 +300,19 @@ it.each([
     bot: { ...bot, oncallSelfImprovement: config }, active: true, patchBot: vi.fn(), onSummary,
   })); });
   const root = mounted!.root;
-  expect(improvementHeadings(root)).toContain(t(`botDefaults.${headingKey}`));
-  expect(onSummary).toHaveBeenLastCalledWith({ tone: 'warn', value: t(state.startsWith('no_') ? 'botDefaults.oncallImproveSummaryWaiting' : 'botDefaults.oncallImproveSummaryPending') });
+  const section = state === 'temporarily_unavailable' ? accessSection(root) : collectionSection(root);
+  expect(renderedText(section)).toContain(t(`botDefaults.${headingKey}`));
+  expect(renderedText(accessSection(root))).not.toContain(t('botDefaults.oncallImproveAllGranted'));
+  const summaryKey = state.startsWith('no_') ? 'oncallImproveSummaryWaiting'
+    : state === 'group_history_unavailable' ? 'oncallImproveNoHistory' : 'oncallImproveSummaryPending';
+  expect(onSummary).toHaveBeenLastCalledWith({ tone: 'warn', value: t(`botDefaults.${summaryKey}`) });
   expect(onSummary.mock.calls.map(([summary]) => summary?.value).join(' ')).not.toContain(config.time);
 
   currentState = 'ready';
-  await act(async () => { improvementButton(root, 'oncallImproveCheck').props.onClick(); });
+  const retry = state === 'group_history_unavailable' ? improvementButton(section, 'oncallImproveRetryHistory')
+    : improvementButton(root, 'oncallImproveCheck');
+  await act(async () => { retry.props.onClick(); });
+  expect(root.findAllByProps({ 'aria-label': t('botDefaults.oncallImproveCollection') })).toHaveLength(0);
   expect(onSummary).toHaveBeenLastCalledWith({ tone: 'ready', value: t('botDefaults.oncallV2SummaryTime', { time: config.time }) });
 });
 
@@ -895,6 +938,9 @@ it('offers follow consent without blocking an authorized review or expanding its
   })); });
   const root = mounted!.root;
   expect(improvementButton(root, 'oncallV2RunOnce').props.disabled).toBe(false);
+  expect(permissionItems(root)).toEqual([
+    permissionItem('Messages'), permissionItem('Groups'), permissionItem('Invite', 'Pending'),
+  ]);
   await act(async () => { improvementButton(root, 'oncallImproveCompleteAccess').props.onClick(); });
   const posts = fetcher.mock.calls.filter(([, init]) => init?.method === 'POST');
   expect(posts.map(([url]) => url.split('/').at(-1))).toEqual(['authorize']);

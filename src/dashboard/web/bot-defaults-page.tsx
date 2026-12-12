@@ -7043,12 +7043,16 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
     && redirect?.status !== 'missing' && diagnostics?.publication.status !== 'unpublished';
   const followPending = followEnabled && !!readiness?.missingFollowScopes?.length;
   const ready = working && !ownerRequired && state === 'ready' && (!needsRepair || followOnlyRepair);
-  const waiting = noGroupCandidates && !needsRepair && !followPending && !ownerRequired;
+  const collection = !ownerRequired && (state === 'no_oncall_groups' || state === 'no_expansion_groups' || state === 'group_history_unavailable')
+    ? state : undefined;
+  const grantComplete = !!collection && !needsRepair && !followPending;
+  const waiting = grantComplete && noGroupCandidates;
   const pendingCount = view?.pendingCount ?? view?.proposals.filter(p => p.state === 'pending').length ?? 0;
   const tone = ready && !needsRepair && !followPending ? 'ready' : 'warn';
   const summaryText = missing.length > 0 ? tr('botDefaults.oncallV2SummaryMissing', { count: missing.length })
     : followPending ? tr('botDefaults.oncallImproveFollowPending')
     : waiting ? tr('botDefaults.oncallImproveSummaryWaiting')
+    : grantComplete && collection === 'group_history_unavailable' ? tr('botDefaults.oncallImproveNoHistory')
     : !ready ? tr('botDefaults.oncallImproveSummaryPending')
     : pendingCount > 0 ? tr('botDefaults.oncallV2SummaryPending', { count: pendingCount })
     : saved?.enabled ? tr('botDefaults.oncallV2SummaryTime', { time: saved.time }) : '';
@@ -7096,7 +7100,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
     : needsRules ? tr('botDefaults.ownerGroupFollowIncludeRequired') : '');
   const runReason = authDisabledReason || (!view ? tr('botDefaults.oncallImproveUnavailable')
     : view.run?.state === 'running' ? runningLabel(tr, view.run)
-    : waiting ? tr('botDefaults.oncallImproveSummaryWaiting')
+    : collection ? tr(improvementReadinessLabels[collection])
     : !ready ? tr('botDefaults.oncallImproveReadBeforeRun') : !view.config?.enabled || isDirty ? tr('botDefaults.oncallImproveSaveBeforeRun') : '');
   const normalizedSkillQuery = skillQuery.trim().toLowerCase();
   const visibleSkills = skillChoices
@@ -7129,6 +7133,9 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
     : readiness?.state === 'user_authorization_required' ? (diagnostics?.appPermissions.status === 'granted' ? tV2('ConsentTitle') : tr('botDefaults.oncallImproveNeedsAuth'))
     : readiness ? tr(improvementReadinessLabels[readiness.state]) : tr('botDefaults.oncallImproveNotChecked');
   const offerAllGroups = waiting && scope !== 'all';
+  const collectionHelp = collection === 'no_oncall_groups' ? 'botDefaults.oncallImproveNoOncallGroupsHelp'
+    : collection === 'no_expansion_groups' ? 'botDefaults.oncallImproveNoExpansionGroupsHelp'
+    : 'botDefaults.oncallImproveNoHistoryHelp';
   const consentLabel = followPending ? tr('botDefaults.oncallImproveCompleteAccess')
     : !state || state === 'user_authorization_required' && !readiness?.larkCode ? tV2('Consent')
     : tr('botDefaults.oncallImproveReauthorize');
@@ -7137,19 +7144,23 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
     : followPending ? 'botDefaults.oncallImproveFollowHelp'
     : state === 'app_permissions_required' ? 'botDefaults.oncallImproveUnconfirmedAppHelp'
     : state === 'user_authorization_required' ? (readiness?.larkCode ? 'botDefaults.oncallImproveUserDeniedHelp' : 'botDefaults.oncallImproveConsentHelp')
-    : state === 'no_oncall_groups' ? 'botDefaults.oncallImproveNoOncallGroupsHelp'
-    : state === 'no_expansion_groups' ? 'botDefaults.oncallImproveNoExpansionGroupsHelp'
-    : state === 'group_history_unavailable' ? 'botDefaults.oncallImproveNoHistoryHelp'
     : state === 'temporarily_unavailable' ? 'botDefaults.oncallImproveTemporaryHelp'
     : 'botDefaults.oncallImproveCheckHelp';
-  const historyChecked = state === 'ready' || state === 'group_history_unavailable';
-  const checklist = [
-    ['App', needsRepair || state === 'app_permissions_required' ? 'Pending'
-      : diagnostics?.appPermissions.status === 'granted' || state === 'ready' ? 'Passed' : 'Unknown'],
-    ['Owner', state === 'user_authorization_required' || followPending ? 'Pending'
-      : hasReviewGrant(state) ? 'Passed' : 'Unknown'],
-    ['History', state === 'ready' ? 'Passed' : noGroupCandidates ? 'Waiting' : historyChecked ? 'Pending' : 'Unknown'],
-  ] as const;
+  // Local checks validate the token scopes. A platform credential can omit its scope list.
+  const localGrant = readiness?.source === 'local' && hasReviewGrant(state) && !ownerRequired;
+  const allGranted = grantComplete && localGrant && diagnostics?.appPermissions.status === 'granted';
+  const checklist: Array<['Messages' | 'Groups' | 'Invite' | 'App' | 'Owner', 'Granted' | 'Pending' | 'Passed' | 'Unknown']> = [];
+  if (localGrant && !needsRepair) {
+    const scopeStatus = (scope: string) => readiness.missingFollowScopes?.includes(scope) ? 'Pending' : 'Granted';
+    checklist.push(['Messages', 'Granted']);
+    if (draft.expansion || followEnabled) checklist.push(['Groups', scopeStatus('im:chat:read')]);
+    if (followEnabled) checklist.push(['Invite', scopeStatus('im:chat.members:write_only')]);
+  } else {
+    checklist.push(['App', needsRepair || state === 'app_permissions_required' ? 'Pending'
+      : diagnostics?.appPermissions.status === 'granted' || state === 'ready' ? 'Passed' : 'Unknown']);
+    checklist.push(['Owner', state === 'user_authorization_required' || followPending ? 'Pending'
+      : hasReviewGrant(state) ? 'Passed' : 'Unknown']);
+  }
   const scopeOptions = [
     { id: 'none', label: tV2('Only'), help: tV2('OnlyHelp'), badge: tV2('Minimal') },
     { id: 'all', label: tV2('All'), help: tV2('AllHelp'), badge: tV2('Recommended') },
@@ -7215,31 +7226,32 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const pairedAction = <button type="button" className="btn-sm" disabled={busy} onClick={() => void action('pair')}>
     {tr('botDefaults.oncallImprovePair')}</button>;
   return <div className="oncall-v2 oncall-improve">
-    {showAuthorization && <section className={`oncall-v2-auth ${needsRepair ? 'is-warn' : 'is-accent'}`}>
+    {showAuthorization && <section aria-label={tr('botDefaults.oncallImproveAccessTitle')}
+      className={`oncall-v2-auth ${needsRepair ? 'is-warn' : grantComplete ? '' : 'is-accent'}`}>
       <div className="oncall-v2-bar">
-        <div><h4>{ownerRequired ? tr('botDefaults.oncallImproveOwner') : heading}</h4>
+        <div>{grantComplete ? <h4 className="oncall-v2-inline">{tr('botDefaults.oncallImproveAccessTitle')}
+          <span className="oncall-improve-pill is-ready">{tr(allGranted ? 'botDefaults.oncallImproveAllGranted' : 'botDefaults.oncallImproveOwnerGranted')}</span>
+        </h4> : <h4>{ownerRequired ? tr('botDefaults.oncallImproveOwner') : heading}</h4>}
           {missing.length > 0 && <p>{tV2('MissingList', { bot: bot.botName ?? bot.larkAppId,
             scopes: missing.map(item => ui.locale === 'en' ? item.name.en : item.name.zh).join(ui.locale === 'en' ? ', ' : '、') })}
             {redirect?.status === 'configured' && diagnostics?.publication.status === 'published' && ` ${tV2('OtherReady')}`}</p>}
-          {!missing.length && !ownerRequired && <p>{authDisabledReason || tr(authHelp)}</p>}
+          {!grantComplete && !missing.length && !ownerRequired && <p>{authDisabledReason || tr(authHelp)}</p>}
         </div>
-        <div className="oncall-v2-actions oncall-v2-auth-actions">
+        {!grantComplete && <div className="oncall-v2-actions oncall-v2-auth-actions">
           {ownerRequired ? pairedAction : needsRepair ? <>
             <button type="button" className="btn-sm oncall-v2-amber" disabled={authDisabled || invalidName || needsRules}
               onClick={() => void action('repair-permissions', { config: draft })}>{tV2(busy ? 'RepairBusy' : 'Repair')}</button>
             {checkButton}
           </> : <>
-            {offerAllGroups && <button type="button" className="btn-sm" disabled={authDisabled}
-              onClick={useAllGroups}>{tr('botDefaults.oncallImproveUseAllGroups')}</button>}
-            {!waiting && state !== 'expansion_include_required' && <button type="button" className="btn-sm btn-primary"
+            {state !== 'expansion_include_required' && <button type="button" className="btn-sm btn-primary"
               disabled={authDisabled || invalidName || needsRules} onClick={authorize}>
               {consentLabel}
             </button>}
-            {!waiting && !followPending && checkButton}
+            {!followPending && checkButton}
           </>}
           {!ownerRequired && manualLink && (needsRepair || state === 'app_permissions_required')
             && <a className="oncall-v2-button" href={manualLink} target="_blank" rel="noopener noreferrer">{tV2('Manual')}</a>}
-        </div>
+        </div>}
       </div>
       <ul role="list" aria-label={tr('botDefaults.oncallImproveChecklist')} className="oncall-v2-checklist">
         {checklist.map(([step, value]) => <li key={step} className={`is-${ownerRequired ? 'unknown' : value.toLowerCase()}`}>
@@ -7247,7 +7259,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
           <strong>{tr(`botDefaults.oncallImproveChecklist${ownerRequired ? 'Unknown' : value}`)}</strong>
         </li>)}
       </ul>
-      {(diagnostics || waiting || followPending) && <details className="oncall-v2-diagnostics">
+      {(diagnostics || grantComplete || followPending) && <details className="oncall-v2-diagnostics">
         <summary>{tV2('Diagnostics')}</summary>
         <ul className="oncall-improve-scopes">{diagnostics?.appPermissions.scopes.map(item => <li key={item.scope} className={`is-${item.status}`}>
           <div><span>{ui.locale === 'en' ? item.name.en : item.name.zh}</span><code>{item.scope}</code>
@@ -7265,7 +7277,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
           <small>{tV2(`RedirectStatus.${redirect.status}`)}</small><small>{tV2(`PublishStatus.${diagnostics?.publication.status}`)}</small>
         </p>}
         {followPending && !needsRepair && !ownerRequired && checkButton}
-        {waiting && <div className="oncall-v2-actions">
+        {grantComplete && <div className="oncall-v2-actions">
           <button type="button" className="btn-sm" disabled={authDisabled || invalidName || needsRules}
             onClick={authorize}>{tr('botDefaults.oncallImproveReauthorize')}</button>
           {checkButton}
@@ -7292,9 +7304,24 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
       </div>}
       {notice && <small role="status">{notice}{repairUrl && !needsRepair && <>{' '}<a href={repairUrl} target="_blank" rel="noopener noreferrer">{tV2('Manual')}</a></>}</small>}
     </section>}
+    {working && collection && <section aria-label={tr('botDefaults.oncallImproveCollection')}
+      className="oncall-v2-collection oncall-v2-bar">
+      <div>
+        <h4 className="oncall-v2-inline">{tr('botDefaults.oncallImproveCollection')}
+          <span>{tr(improvementReadinessLabels[collection])}</span>
+        </h4>
+        <p>{tr(collectionHelp)}</p>
+      </div>
+      {offerAllGroups && <button type="button" className="btn-sm" disabled={authDisabled}
+        onClick={useAllGroups}>{tr('botDefaults.oncallImproveUseAllGroups')}</button>}
+      {collection === 'group_history_unavailable' && <button type="button" className="btn-sm"
+        disabled={authDisabled || invalidName || needsRules} onClick={() => void action('check', { config: draft })}>
+        {tr('botDefaults.oncallImproveRetryHistory')}
+      </button>}
+    </section>}
     {working && <section className="oncall-v2-card" aria-labelledby="oncall-improve-title">
       <header className="oncall-v2-bar"><div><h3 id="oncall-improve-title" className="bd-section-title">{tr('botDefaults.oncallV2Daily')}
-        {(ready || waiting) && <span className="oncall-improve-pill is-ready"><i className="oncall-v2-dot is-ready" />{tV2('Authorized')}</span>}</h3>
+        {ready && !showAuthorization && <span className="oncall-improve-pill is-ready"><i className="oncall-v2-dot is-ready" />{tV2('Authorized')}</span>}</h3>
         <p>{tV2('DailyHelp')}</p></div>
         <ToggleRow checked={draft.enabled} disabled={disabled || !working} title={tr('botDefaults.oncallImproveEnabled')}
           onChange={enabled => setDraft(value => ({ ...value, enabled }))} />

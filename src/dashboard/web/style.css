@@ -38838,7 +38838,14 @@ dialog.workspace-agents-dialog.is-fullscreen {
   border: 1px solid var(--border-soft); border-radius: 999px; background: var(--surface); font-size: 12px;
 }
 .oncall-v2-checklist strong { color: var(--muted); }
-.oncall-v2-checklist .is-passed strong { color: var(--success); }
+.oncall-v2-collection {
+  padding: 13px 17px; border: 1px solid var(--border-soft); border-radius: 15px; background: var(--surface);
+}
+.oncall-v2-collection > div { flex: 1 1 340px; min-width: 0; }
+.oncall-v2-collection h4 { font-size: 13px; }
+.oncall-v2-collection h4 span { color: var(--muted); font-weight: 500; }
+.oncall-v2-collection p { margin: 6px 0 0; font-size: 12px; line-height: 1.6; }
+.oncall-v2-checklist :is(.is-granted, .is-passed) strong { color: var(--success); }
 .oncall-v2-checklist .is-pending strong { color: var(--warning); }
 .oncall-v2-auth small[role="status"] { display: block; margin-top: 8px; }
 .oncall-v2-auth .oncall-v2-amber:not(:disabled) {
@@ -38927,7 +38934,7 @@ dialog.workspace-agents-dialog.is-fullscreen {
 @media (max-width: 700px) {
   .oncall-v2-scope-grid, .oncall-v2-target-grid, .oncall-v2-rules { grid-template-columns: minmax(0, 1fr); }
   .oncall-v2-advanced .oncall-improve-fields { grid-template-columns: minmax(0, 1fr); }
-  .oncall-v2-card, .oncall-v2-mode, .oncall-v2-auth { padding: 11px; }
+  .oncall-v2-card, .oncall-v2-mode, .oncall-v2-auth, .oncall-v2-collection { padding: 11px; }
   .oncall-v2-divider { padding-inline-start: 0; border-inline-start: 0; }
 }
 
