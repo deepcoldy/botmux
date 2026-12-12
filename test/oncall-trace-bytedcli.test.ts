@@ -4,13 +4,16 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, it, expect } from 'vitest';
 import {
   maxBytedcliStreamBytes, ONCALL_BYTEDCLI_TRACE_ROUTE, prepareBytedcliTracePath,
 } from '../src/services/oncall-trace-bytedcli.js';
 import { maxArtifactBytes } from '../src/services/oncall-trace-artifact.js';
+import { applyLoginShellPathShim } from '../src/core/cli-identity.js';
+import { buildBotmuxEnvAssignments } from '../src/adapters/backend/tmux-backend.js';
+import { applyOncallBytedcliTraceBinEnv } from '../src/utils/child-env.js';
 
 const execute = promisify(execFile);
 
@@ -125,6 +128,41 @@ describe('Oncall bytedcli PATH wrapper', () => {
     expect(stdout).toBe('entry\n');
     expect(JSON.parse(requests[0]!.body)).toMatchObject({
       exitCode: 0, stdoutTruncated: true, truncated: true,
+    });
+  });
+
+  it('keeps trace capture outside the identity wrapper after login Bash rebuilds PATH', async () => {
+    const identity = join(dir, 'identity');
+    mkdirSync(identity);
+    const realTool = join(dir, 'fake tools', 'bytedcli');
+    writeFileSync(join(identity, 'bytedcli'), [
+      '#!/bin/sh',
+      "printf 'identity-wrapper\\n' >&2",
+      `exec ${JSON.stringify(realTool)} "$@"`,
+      '',
+    ].join('\n'), { mode: 0o700 });
+    const traceBin = env.PATH!.split(delimiter)[0]!;
+    const loginEnv: NodeJS.ProcessEnv = {
+      ...env, HOME: dir, SHELL: '/bin/bash', PATH: [identity, env.PATH].join(delimiter),
+    };
+    applyLoginShellPathShim(loginEnv, identity, { effectiveShell: '/bin/bash' });
+    applyOncallBytedcliTraceBinEnv(loginEnv, traceBin);
+    // Startup removes every wrapper but leaves the real tool available. The
+    // session shim must restore trace before identity, not identity before trace.
+    writeFileSync(join(dir, '.bash_profile'),
+      `export PATH=${JSON.stringify(join(dir, 'fake tools') + ':/usr/bin:/bin')}\n`);
+    const assignments = buildBotmuxEnvAssignments(loginEnv, { PATH: loginEnv.PATH! });
+    expect(assignments).toContain(`BOTMUX_ONCALL_BYTEDCLI_TRACE_BIN=${traceBin}`);
+    await expect(execute('/usr/bin/env', [...assignments, 'bash', '-lc', 'bytedcli </dev/null'], {
+      cwd: dir,
+      // Do not bypass the pane assignment vector with the already-complete
+      // loginEnv: only HOME and the real-tool PATH arrive through this base.
+      env: { HOME: dir, PATH: join(dir, 'fake tools') + ':/usr/bin:/bin' },
+      timeout: 5000,
+    })).rejects.toMatchObject({ code: 19, stdout: 'raw\n', stderr: 'identity-wrapper\nstderr\n' });
+    expect(requests).toHaveLength(1);
+    expect(JSON.parse(requests[0]!.body)).toMatchObject({
+      exitCode: 19, stdout: 'raw\n', stderr: 'identity-wrapper\nstderr\n',
     });
   });
 });

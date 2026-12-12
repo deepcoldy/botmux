@@ -21,7 +21,7 @@ import { scrubTraceArtifactText, isTraceSecretKey } from '../src/services/oncall
 import { encodeTraceArtifact } from '../src/services/oncall-trace-artifact.js';
 import { readTranscriptArtifacts, traceTranscriptEnd, traceTranscriptSnapshot } from '../src/services/oncall-trace-transcript.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
-import { applyOncallTraceDirEnv, scrubSessionTurnMarkerEnv } from '../src/utils/child-env.js';
+import { applyOncallBytedcliTraceBinEnv, applyOncallTraceDirEnv, ONCALL_BYTEDCLI_TRACE_BIN_ENV, scrubSessionTurnMarkerEnv } from '../src/utils/child-env.js';
 import { acquireFileLockSync } from '../src/utils/file-lock.js';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import { once } from 'node:events';
@@ -4260,16 +4260,29 @@ it('#4810 R47: many repeated serialized cookies stay correct and linear', () => 
 });
 
 it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
-  const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
+  const env: NodeJS.ProcessEnv = {
+    BOTMUX_ONCALL_TRACE_DIR: '/stale/path',
+    [ONCALL_BYTEDCLI_TRACE_BIN_ENV]: '/stale/oncall-trace-bin',
+    PATH: '/stale/oncall-trace-bin:/usr/bin',
+  };
   scrubSessionTurnMarkerEnv(env);
   expect(env.BOTMUX_ONCALL_TRACE_DIR).toBeUndefined();
+  expect(env[ONCALL_BYTEDCLI_TRACE_BIN_ENV]).toBeUndefined();
+  expect(env.PATH).toBe('/usr/bin');
   applyOncallTraceDirEnv(env, '/my trace/path');
+  applyOncallBytedcliTraceBinEnv(env, '/my trace/bin');
   expect(buildBotmuxEnvAssignments(env)).toContain('BOTMUX_ONCALL_TRACE_DIR=/my trace/path');
+  expect(buildBotmuxEnvAssignments(env)).toContain(`${ONCALL_BYTEDCLI_TRACE_BIN_ENV}=/my trace/bin`);
   const codex = createCliAdapterSync('codex');
   const args = codex.buildArgs({ sessionId: 'test-session', resume: false, shellSubprocessEnv: env });
   expect(args).toContain('shell_environment_policy.set.BOTMUX_ONCALL_TRACE_DIR="/my trace/path"');
+  expect(args).toContain(`shell_environment_policy.set.${ONCALL_BYTEDCLI_TRACE_BIN_ENV}="/my trace/bin"`);
   applyOncallTraceDirEnv(env, undefined);
+  applyOncallBytedcliTraceBinEnv(env, undefined);
   expect(buildBotmuxEnvAssignments(env)).not.toContain('BOTMUX_ONCALL_TRACE_DIR=/my trace/path');
+  expect(buildBotmuxEnvAssignments(env)).not.toContain(`${ONCALL_BYTEDCLI_TRACE_BIN_ENV}=/my trace/bin`);
   expect(codex.buildArgs({ sessionId: 'test-session', resume: false, shellSubprocessEnv: env }))
     .not.toContain('shell_environment_policy.set.BOTMUX_ONCALL_TRACE_DIR="/my trace/path"');
+  expect(codex.buildArgs({ sessionId: 'test-session', resume: false, shellSubprocessEnv: env }))
+    .not.toContain(`shell_environment_policy.set.${ONCALL_BYTEDCLI_TRACE_BIN_ENV}="/my trace/bin"`);
 });

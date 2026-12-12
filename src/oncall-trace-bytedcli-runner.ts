@@ -36,6 +36,7 @@ async function forward(source: Readable | null, destination: Writable) {
       }));
     }
   } catch { disconnect(); }
+  finally { destination.off('error', disconnect); }
   const truncated = interrupted || !source.readableEnded || size !== bytes ? true as const : undefined;
   try {
     const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
