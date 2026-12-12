@@ -9,11 +9,13 @@ import { readProcessStartIdentity } from '../utils/process-identity.js';
 import { attestInternalTaskWorkerExecution, internalTaskExecutionPrincipal, INTERNAL_TASK_AUTHORITY_SCHEMA, isInternalTaskAuthorityContext, type InternalTaskAuthorityContext, type InternalTaskExecutor } from '../services/internal-task-authority.js';
 import { parseAgentAliases, parseAlias, type ConnectorAgent } from './agent-template-selector.js';
 import { INTERNAL_TASK_CONTROL_ROUTE, type InternalTaskCaller } from './internal-task-control.js';
+import { LOCAL_SIGNAL_ROUTE, type createInternalSignalReceiver } from '../services/internal-task-local-signal.js';
 import { ensurePlaybookSkill, inspectPlaybookSkill } from '../services/oncall-improvement/playbook-skill.js';
 import { resolveEntryAgent, validateEntryAgent } from './resolve-entry-agent.js';
 import { getOncallImprovementRuntime, saveOncallImprovementConfig } from '../services/oncall-improvement/runtime.js';
 import { SensitiveTargetContentError } from '../services/oncall-improvement/analyzer.js';
 import { normalizeOncallSelfImprovementConfig } from '../services/oncall-improvement/policy.js';
+import { requireInternalTaskLocalBot } from '../services/internal-task-local-bot.js';
 import { getStrictOwnerOpenId, ownerUnionIdVerdict } from '../bot-registry.js';
 import { modelRemovalObservation, shouldInterruptRemovedModel, type ModelRemovalTarget } from './model-removal-interrupt.js';
 import { turnResultBinding, observeTurnResultDelivery } from './turn-result-session.js';
@@ -2191,6 +2193,22 @@ ipcRoute('POST', MANAGED_ORIGIN_ATTEST_ROUTE, async (req, res) => {
 const requestBytedcliBrokers = new WeakMap<IncomingMessage, BytedcliBroker>();
 type InternalTaskControlHandler = (caller: InternalTaskCaller, command: unknown, session: DaemonSession, continuation?: { parentTaskId: string; planRevision: number }) => unknown | Promise<unknown>;
 const internalTaskControlHandlers = new Map<string, InternalTaskControlHandler>();
+const internalSignals = new Map<string, ReturnType<typeof createInternalSignalReceiver>>();
+export function setInternalSignalReceiver(appId: string, receiver: ReturnType<typeof createInternalSignalReceiver>) {
+  internalSignals.set(appId, receiver);
+  return () => { if (internalSignals.get(appId) === receiver) internalSignals.delete(appId); };
+}
+ipcRoute('POST', LOCAL_SIGNAL_ROUTE, async (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, {ok:false});
+  const receive = internalSignals.get(cachedLarkAppId);
+  if (!receive) return jsonRes(res, 404, {ok:false});
+  try {
+    const proof = await receive(req);
+    if (!proof) return jsonRes(res, 403, {ok:false});
+    res.setHeader('x-botmux-signal-proof', proof.signature);
+    res.end(proof.body);
+  } catch { return jsonRes(res, 503, {ok:false}); }
+});
 export function setInternalTaskControlHandler(appId: string, handler: InternalTaskControlHandler): void { internalTaskControlHandlers.set(appId, handler); }
 type InternalTaskReportHandler = (session: DaemonSession, report: unknown) => unknown | Promise<unknown>;
 const internalTaskReportHandlers = new Map<string, InternalTaskReportHandler>();
@@ -2570,7 +2588,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
           && authority?.status === 'verified' && proof?.status === 'verified' && proof.authorityId === authority.authorityId;
       };
       const internal = await resolveInternalToolIdentity({ authority, executor, tool, dataDir: config.session.dataDir,
-        sourceBot: appId => getBot(appId).config, isCurrent: current, requestedAs });
+        sourceBot: appId => requireInternalTaskLocalBot(appId, getBot(executor.appId).config.internalTaskExecution?.hostId ?? ''), isCurrent: current, requestedAs });
       if (internal.kind === 'blocked') {
         if (internal.reason.includes('authorization_required')) {
           if (sessionStore.hasInternalTaskSessionBinding(ds.session) || ds.initConfig?.internalTaskExecution === true)
@@ -6359,7 +6377,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
           && proof?.status === 'verified' && proof.authorityId === authority.authorityId;
       };
       const internal = await resolveInternalToolIdentity({ authority, executor, tool: 'lark-cli', dataDir: config.session.dataDir,
-        sourceBot: appId => getBot(appId).config, isCurrent: current, ...(typeof body.as === 'string' ? { requestedAs: body.as } : {}) });
+        sourceBot: appId => requireInternalTaskLocalBot(appId, getBot(executor.appId).config.internalTaskExecution?.hostId ?? ''), isCurrent: current, ...(typeof body.as === 'string' ? { requestedAs: body.as } : {}) });
       if (internal.kind !== 'ready' || !internal.lark) {
         if (internal.kind === 'blocked' && (internal.reason.includes('authorization_required'))) {
           if (sessionStore.hasInternalTaskSessionBinding(ds.session) || ds.initConfig?.internalTaskExecution === true)

@@ -83,6 +83,6 @@ it('a corrupt durable control/report row cannot starve a separate healthy offer 
 it('schema-corrupt presence cannot pass a shape that crashes registry observation for healthy work',()=>{
  const f=fixture(),db=f.db();try{db.prepare('INSERT INTO worker_presence(app_id,seq,received_at,payload) VALUES(?,?,?,?)').run('main',1,Date.now(),JSON.stringify({online:true,running:0,capacity:1,extra:'corruption'}));}finally{db.close();}
  expect(f.inbox.observedPeers()).toEqual([]);
- const presence:InternalTaskEnvelope={...f.offer,eventId:'presence-repair',kind:'PRESENCE',seq:2,payload:{online:true,running:0,capacity:1}};
+ const presence:InternalTaskEnvelope={...f.offer,eventId:'presence-repair',kind:'PRESENCE',seq:Math.floor(Date.now()/60_000),payload:{online:true,running:0,capacity:1}};
  f.inbox.acceptControl(presence,internalTaskFingerprint(presence));expect(f.inbox.observedPeers()).toHaveLength(1);
 });

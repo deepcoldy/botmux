@@ -218,6 +218,8 @@
   "test/index-supervisor-env-boundary.test.ts",
   "test/initial-user-turn-durable-queue.test.ts",
   "test/initial-user-turn-opening.test.ts",
+  "test/internal-parent-talk-admission.test.ts",
+  "test/internal-task-local-bot.test.ts",
   "test/internal-task-native-close-adversarial.test.ts",
   "test/internal-task-plan-input-race.test.ts",
   "test/internal-task-result-manifest.test.ts",

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { canonicalJson } from '../utils/canonical-input-hash.js';
-import { internalTaskEventKey, isInternalTaskEnvelope, isInternalTaskId, type InternalTaskEnvelope } from '../services/internal-task-protocol.js';
+import { EXECUTION_IDLE_MS, heartbeatTime, internalTaskEventKey, isInternalTaskEnvelope, isInternalTaskId, type InternalTaskEnvelope } from '../services/internal-task-protocol.js';
 import { createInternalTaskState, transitionInternalTask, validateInternalTaskResult, type InternalAction, type InternalTaskEvent, type InternalTaskState, type InternalTask, type TaskResult } from './internal-task-state.js';
 
 interface ResultFact { eventKey: string; fingerprint: string; digest: string; outcome: 'completed' | 'failed'; result: TaskResult }
@@ -224,7 +224,7 @@ export class InternalTaskRuntimeStore {
     }).map(row => row.action);
   }
   /** Nearest program deadline; completed history has no high-frequency work. */
-  nextMaintenanceAt(parentTaskId:string,now=Date.now(),idleTimeoutMs=5*60_000):number|undefined {
+  nextMaintenanceAt(parentTaskId:string,now=Date.now(),idleTimeoutMs=EXECUTION_IDLE_MS):number|undefined {
     if(this.pendingActions(parentTaskId).length)return now;
     const document=this.read(parentTaskId);if(!document||document.state.phase==='cancelled')return;
     let deadline:number|undefined;
@@ -336,7 +336,7 @@ export class InternalTaskRuntimeStore {
   /** Program-only watchdog. Expiry proves loss of liveness, NOT no side effect.
    * Retain a host observation, cancel the original execution and wake for
    * reconciliation. Late worker facts still pass through normal conflict audit. */
-  expireExecutions(parentTaskId: string, now = Date.now(), idleTimeoutMs = 5 * 60_000): number {
+  expireExecutions(parentTaskId: string, now = Date.now(), idleTimeoutMs = EXECUTION_IDLE_MS): number {
     if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs < 1) throw new Error('invalid execution timeout');
     const expired = withFileLockSync(this.path(parentTaskId), () => {
       const document = this.read(parentTaskId); if (!document || document.state.phase === 'cancelled') return 0;
@@ -532,9 +532,12 @@ export class InternalTaskRuntimeStore {
           : {...identity,kind:'resume_block',blockId:p.blockId as string});
       }
       const observed = own(document.observations, key);
-      if (!observed || envelope.seq > observed.seq) {
+      const now = Date.now();
+      const activity = envelope.kind === 'HEARTBEAT' ? heartbeatTime(envelope, now) : now;
+      if (activity !== undefined && (!observed || envelope.seq > observed.seq)) {
         document.observations[key] = { seq: envelope.seq, kind: envelope.kind };
-        execution.lastActivityAt = Date.now();
+        execution.lastActivityAt = Math.max(activity, execution.lastActivityAt ?? execution.offeredAt
+          ?? execution.attemptedAt ?? execution.dispatchStartedAt ?? 0);
       }
       if (!seen) document.inbound[eventKey] = fingerprint;
       (document.eventExecutions??=Object.create(null))[eventKey]??=key;
