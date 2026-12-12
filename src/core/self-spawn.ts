@@ -182,7 +182,9 @@ export function resolveEntrySpawn(entry: BotmuxEntry, distDir: string): { comman
     // runtime supplied by the embedding, not a guessed nonexistent JS file.
     if(typeof (globalThis as {Bun?:unknown}).Bun!=='undefined' && existsSync(source))
       return {command:process.execPath,args:[source]};
-    throw new Error(`Botmux entry is unavailable: ${entry}`);
+    throw new Error(entry === 'bytedcli-exec-runner'
+      ? 'bytedcli broker client entry is unavailable'
+      : 'Oncall bytedcli trace entry is unavailable');
   }
   return { command: process.execPath, args: [script] };
 }
