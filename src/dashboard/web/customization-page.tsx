@@ -295,11 +295,16 @@ function SkillRowView(props: {
   const put = async (payload: Record<string, unknown>) => {
     setBusy(true);
     try {
-      const res = await requestJson('/api/customization/skill', {
+      const { snapshot } = await requestJson<{ snapshot: CustomizationSnapshotPayload }>('/api/customization/skill', {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: skill.name, ...payload }),
       });
-      props.onSaved(res.snapshot);
+      if ('body' in payload) {
+        // Saving a blank draft on a factory skill leaves the effect's inputs unchanged.
+        const row = snapshot.skills.find(s => s.name === skill.name);
+        if (row) setDraft(row.override ?? row.factory);
+      }
+      props.onSaved(snapshot);
     } catch (e: any) { props.onError(e?.message ?? '保存失败'); }
     finally { setBusy(false); }
   };
