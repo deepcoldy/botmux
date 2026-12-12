@@ -6761,6 +6761,12 @@ function formatImprovementRunError(tr: ReturnType<typeof useT>, error?: string):
   return key ? tr(key) : tr('botDefaults.oncallImproveRunErrorFallback', { code });
 }
 
+function formatImprovementProposal(tr: ReturnType<typeof useT>, state: string): string {
+  const key = ownLabel(improvementProposalLabels, state);
+  // Unknown/prototype state: show the raw string rather than indexing Object.prototype.
+  return key ? tr(key) : state;
+}
+
 function sameRunIdentity(a: ImprovementView['run'], b: ImprovementView['run']): boolean {
   if (!a || !b) return false;
   if (a.id && b.id) return a.id === b.id;
@@ -7679,7 +7685,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary, ren
     accessNeeded: showAuthorization && !grantComplete, accessReason: ownerRequired ? tr('botDefaults.oncallImproveOwner') : heading,
     failure: latestRun?.state === 'failed' ? formatImprovementRunError(tr, latestRun.error) : undefined,
     schedule: saved?.enabled ? tr(SCHEDULE_MODE_KEY[scheduleMode(saved.weekdays, false)]) + ' ' + saved.time : tr('botDefaults.summaryOff'),
-    proposalLabel: state => tr(improvementProposalLabels[state]),
+    proposalLabel: state => formatImprovementProposal(tr, state),
     firstPage: () => { if (before) setPages([]); },
     preview: proposal => view && <OncallV2Proposals view={{ ...view, proposals: [proposal], nextCursor: undefined }}
       disabled={disabled} working={working} selected={selected} setSelected={setSelected} action={action} next={() => {}} />,
@@ -7710,7 +7716,7 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
       <header className="oncall-v2-proposal-header">
         <div className="oncall-v2-bar oncall-v2-proposal-heading">
           <h4 className="bd-section-title">{tr('botDefaults.oncallV2Proposal')}
-            <span className="oncall-improve-pill">{tr(improvementProposalLabels[proposal.state])}</span></h4>
+            <span className="oncall-improve-pill">{formatImprovementProposal(tr, proposal.state)}</span></h4>
           {proposal.state === 'pending' && <div className="oncall-v2-actions">
             <button type="button" className="btn-sm" disabled={disabled} onClick={reject}>{tr('botDefaults.oncallV2Reject')}</button>
             <button type="button" className="btn-sm btn-primary" disabled={disabled || !working} title={approveReason} onClick={() => approve(all)}>{tr('botDefaults.oncallV2ApplyAll')}</button>
@@ -7760,7 +7766,7 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
         {proposal.snapshot.map(item => <li key={item.path ?? item.kind}>{item.path ?? tr('botDefaults.oncallV2DefaultRole')} · {tr(item.existed ? 'botDefaults.oncallImproveSnapshotSaved' : 'botDefaults.oncallImproveSnapshotAbsent')}</li>)}
       </ul></section>}
       {view.proposals.map(item => item.id !== proposal.id || item.hasSnapshot ? <div className="oncall-v2-history oncall-v2-bar" key={item.id}>
-        <button type="button" className="oncall-v2-text-button" onClick={() => setShown(item.id)}>{new Date(item.createdAt).toLocaleString()} · {tr(improvementProposalLabels[item.state])} · {tr('botDefaults.oncallV2EditCount', { count: item.edits.length })}</button>
+        <button type="button" className="oncall-v2-text-button" onClick={() => setShown(item.id)}>{new Date(item.createdAt).toLocaleString()} · {formatImprovementProposal(tr, item.state)} · {tr('botDefaults.oncallV2EditCount', { count: item.edits.length })}</button>
         {item.state === 'applied' && item.hasSnapshot && <button type="button" className="btn-sm" disabled={disabled}
           onClick={() => void action('rollback', { id: item.id, version: item.version })}>{tr('botDefaults.oncallV2Rollback')}</button>}
       </div> : null)}
