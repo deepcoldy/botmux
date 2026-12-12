@@ -16492,6 +16492,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
 
     // Resolve and validate against the current disk entry before any mutation.
     let codexBrowserCleared = false;
+    let restoredQoderPermissionMode: QoderPermissionMode | undefined;
     const r = await rmwBotEntry<{
       error?: string;
       message?: string;
@@ -16853,10 +16854,22 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
           },
         };
       }
-      if (!supportsQoderPermissionMode) delete entry.qoderPermissionMode;
-      else if (qoderPermissionModeFieldPresent) {
+      if (!supportsQoderPermissionMode) {
+        delete entry.qoderPermissionMode;
+      } else if (qoderPermissionModeFieldPresent) {
         if (nextQoderPermissionMode !== undefined) entry.qoderPermissionMode = nextQoderPermissionMode;
         else delete entry.qoderPermissionMode;
+      } else {
+        // Field omitted (e.g. a CLI switch to qoder in the same PUT): reconcile
+        // a retained on-disk value to canonical + ceiling so live memory matches
+        // disk immediately rather than only after a restart.
+        const preservedQoderMode = normalizeQoderPermissionMode(entry.qoderPermissionMode);
+        if (preservedQoderMode && isQoderPermissionModeAllowed(preservedQoderMode, entry.disableCliBypass === true)) {
+          entry.qoderPermissionMode = preservedQoderMode;
+          restoredQoderPermissionMode = preservedQoderMode;
+        } else {
+          delete entry.qoderPermissionMode;
+        }
       }
       // dsh-only profile: non-dsh always drops it; on dsh, presence controls
       // write/clear while absence preserves older Dashboard clients' value.
@@ -16933,8 +16946,14 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
     // dsh-only runtime variant: same mirror semantics as turnTimeoutMs.
     if (!supportsDshRuntime) bot.config.dshRuntime = undefined;
     else if (dshRuntimeFieldPresent) bot.config.dshRuntime = nextDshRuntime;
-    if (!supportsQoderPermissionMode) bot.config.qoderPermissionMode = undefined;
-    else if (qoderPermissionModeFieldPresent) bot.config.qoderPermissionMode = nextQoderPermissionMode;
+    if (!supportsQoderPermissionMode) {
+      bot.config.qoderPermissionMode = undefined;
+    } else if (qoderPermissionModeFieldPresent) {
+      bot.config.qoderPermissionMode = nextQoderPermissionMode;
+    } else if (restoredQoderPermissionMode !== undefined) {
+      // CLI switched to qoder (or a retained value was reconciled): mirror disk.
+      bot.config.qoderPermissionMode = restoredQoderPermissionMode;
+    }
     if (!supportsDshProfile) bot.config.dshProfile = undefined;
     else if (dshProfileFieldPresent) bot.config.dshProfile = nextDshProfile;
     // Live sessions keep their frozen profile (Session.cliConfigDir); only new

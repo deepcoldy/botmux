@@ -35,6 +35,7 @@ import {
   applyConfigField,
   coerceConfigValue,
   findConfigField,
+  getConfigSnapshot,
 } from '../src/services/bot-config-store.js';
 import {
   botDefaultsPayload,
@@ -472,6 +473,17 @@ describe('bot registry, validation, and core-only bot profile', () => {
         qoderPermissionMode: 'yolo',
       }])).toEqual({ ok: true, count: 1 });
     }
+
+    // null/blank are treated as unset by the loader and must be accepted by the
+    // restart validator too (otherwise a loader-accepted config blocks restart).
+    for (const blank of [null, '', '   ']) {
+      expect(validateBotConfigEntries([{
+        larkAppId: `app_blank_${String(blank).length}`,
+        larkAppSecret: 'secret',
+        cliId: 'qodercli',
+        qoderPermissionMode: blank,
+      }])).toEqual({ ok: true, count: 1 });
+    }
   });
 
   it('validates qoderPermissionMode and disableCliBypass ceiling in core-only-bot-profile', () => {
@@ -568,6 +580,55 @@ describe('bot-config-store (/botconfig) qoderPermissionMode invariants', () => {
     expect(switchCli.ok).toBe(true);
     expect(getBot(qoderAppId).config.qoderPermissionMode).toBeUndefined();
     expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].qoderPermissionMode).toBeUndefined();
+  });
+
+  it('restores a retained qoder mode into memory when switching a non-qoder bot back to qoder', async () => {
+    const dir = makeTempDir('botmux-qoder-restore-');
+    const configPath = join(dir, 'bots.json');
+    const appId = 'test_qoder_restore_store';
+    setTempBotsConfig(configPath);
+    // Non-qoder entry carrying a residual valid qoder mode on disk (legacy/hand edit).
+    writeFileSync(configPath, JSON.stringify([
+      { larkAppId: appId, larkAppSecret: 'secret', cliId: 'claude-code', qoderPermissionMode: 'dontAsk' },
+    ], null, 2));
+    for (const cfg of loadBotConfigs()) registerBot(cfg);
+    // Loader drops the field from live memory for a non-qoder CLI.
+    expect(getBot(appId).config.qoderPermissionMode).toBeUndefined();
+
+    const cliSpec = findConfigField('cli')!;
+    const switched = await applyConfigField(appId, cliSpec, 'qodercli');
+    expect(switched.ok).toBe(true);
+
+    // Disk keeps the canonical retained mode ...
+    const raw = JSON.parse(readFileSync(configPath, 'utf8'))[0];
+    expect(raw.cliId).toBe('qodercli');
+    expect(raw.qoderPermissionMode).toBe('dontAsk');
+    // ... and live memory is restored so pre-restart sessions match post-reload.
+    expect(getBot(appId).config.qoderPermissionMode).toBe('dontAsk');
+  });
+
+  it('omits qoderPermissionMode from /botconfig snapshot for non-qoder bots but shows it for qoder', () => {
+    const dir = makeTempDir('botmux-qoder-snapshot-');
+    const configPath = join(dir, 'bots.json');
+    const claudeApp = 'test_qoder_snapshot_claude';
+    const qoderApp = 'test_qoder_snapshot_qoder';
+    setTempBotsConfig(configPath);
+    writeFileSync(configPath, JSON.stringify([
+      { larkAppId: claudeApp, larkAppSecret: 'secret', cliId: 'claude-code' },
+      { larkAppId: qoderApp, larkAppSecret: 'secret', cliId: 'qodercli', qoderPermissionMode: 'auto' },
+    ], null, 2));
+    for (const cfg of loadBotConfigs()) registerBot(cfg);
+
+    const claudeSnap = getConfigSnapshot(claudeApp);
+    expect(claudeSnap.ok).toBe(true);
+    if (claudeSnap.ok) {
+      expect(claudeSnap.rows.some(r => r.key === 'qoderPermissionMode')).toBe(false);
+    }
+    const qoderSnap = getConfigSnapshot(qoderApp);
+    expect(qoderSnap.ok).toBe(true);
+    if (qoderSnap.ok) {
+      expect(qoderSnap.rows.find(r => r.key === 'qoderPermissionMode')?.value).toBe('auto');
+    }
   });
 });
 
@@ -678,6 +739,36 @@ describe('dashboard PUT /api/bot-agent tri-state and bot-defaults UI projection'
     expect(await switched.json()).toMatchObject({ cliId: 'claude-code', qoderPermissionMode: null });
     expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].qoderPermissionMode).toBeUndefined();
     expect(getBot(appId).config.qoderPermissionMode).toBeUndefined();
+  });
+
+  it('restores a retained qoder mode to memory when a Dashboard PUT switches a non-qoder bot to qoder', async () => {
+    const dir = makeTempDir('botmux-qoder-ipc-restore-');
+    const configPath = join(dir, 'bots.json');
+    const appId = 'test_qoder_restore_ipc';
+    setTempBotsConfig(configPath);
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: appId,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      qoderPermissionMode: 'dontAsk',
+    }], null, 2));
+    for (const cfg of loadBotConfigs()) registerBot(cfg);
+    setLarkAppId(appId);
+    activeIpcHandle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+    const agentUrl = `http://127.0.0.1:${activeIpcHandle.port}/api/bot-agent`;
+
+    // PUT switches CLI to qoder and omits qoderPermissionMode (same shape the
+    // Dashboard sends when the field is untouched).
+    const res = await fetch(agentUrl, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cliId: 'qodercli', model: '' }),
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toMatchObject({ ok: true, cliId: 'qodercli', qoderPermissionMode: 'dontAsk' });
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].qoderPermissionMode).toBe('dontAsk');
+    expect(getBot(appId).config.qoderPermissionMode).toBe('dontAsk');
   });
 
   it('projects qoderPermissionMode and disableCliBypass into bot-payload and bot-defaults UI helpers', () => {

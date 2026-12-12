@@ -199,11 +199,16 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
       if (entry.autoApprovePermissionRequests != null && typeof entry.autoApprovePermissionRequests !== 'boolean') {
         throw new Error(`Bot config [${i}]: autoApprovePermissionRequests must be true or false`);
       }
-      // The loader drops qoderPermissionMode on every non-qoder CLI, so the
-      // validator must apply the same scoping: a stray/legacy field on another
-      // CLI must not fail the whole config and block restart.
-      if (entryCliId === 'qodercli' && entry.qoderPermissionMode !== undefined) {
-        const normalizedQoderMode = normalizeQoderPermissionMode(entry.qoderPermissionMode);
+      // The loader treats null/blank as unset (legacy default), so validation
+      // must accept the same values or a config the loader accepts would block
+      // restart. The Qoder constraints apply only to qodercli; the loader drops
+      // the field on every non-qoder CLI.
+      const rawQoderMode = entry.qoderPermissionMode;
+      const qoderModeBlank = rawQoderMode === null
+        || rawQoderMode === undefined
+        || (typeof rawQoderMode === 'string' && rawQoderMode.trim() === '');
+      if (entryCliId === 'qodercli' && rawQoderMode !== undefined && !qoderModeBlank) {
+        const normalizedQoderMode = normalizeQoderPermissionMode(rawQoderMode);
         if (!normalizedQoderMode) {
           throw new Error(`Bot config [${i}]: invalid qoderPermissionMode`);
         }

@@ -15,6 +15,7 @@ import {
   isQoderPermissionModeAllowed,
   normalizeQoderPermissionMode,
   resolveEffectiveQoderPermissionMode,
+  type QoderPermissionMode,
 } from './qoder-permission-mode.js';
 import { parseSandboxNetworkPolicy, networkPolicySupportError } from '../core/sandbox-network-policy.js';
 /**
@@ -452,13 +453,17 @@ export function getConfigSnapshot(
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false }; }
   const cfg = bot.config;
-  const rows: ConfigSnapshotRow[] = CONFIG_FIELDS.map(spec => ({
-    key: spec.key,
-    value: spec.kind === 'cli'
-      ? selectionKeyForBot(cfg.cliId, cfg.wrapperCli, cfg.cliLaunchMode)
-      : formatFieldValue(spec, snapshotFieldValue(spec, cfg, showPath, scrubText), cfg),
-    effect: spec.effect,
-  }));
+  const rows: ConfigSnapshotRow[] = CONFIG_FIELDS
+    // qoderPermissionMode is consumed only by qodercli; listing it for another
+    // CLI would show a misleading effective default (e.g. yolo) that nothing reads.
+    .filter(spec => spec.key !== 'qoderPermissionMode' || cfg.cliId === 'qodercli')
+    .map(spec => ({
+      key: spec.key,
+      value: spec.kind === 'cli'
+        ? selectionKeyForBot(cfg.cliId, cfg.wrapperCli, cfg.cliLaunchMode)
+        : formatFieldValue(spec, snapshotFieldValue(spec, cfg, showPath, scrubText), cfg),
+      effect: spec.effect,
+    }));
   return {
     ok: true,
     rows,
@@ -768,9 +773,11 @@ async function applyConfigFieldInternal(
 
   let clearedRemoteOptions: RemoteRunnerModelOptions = {};
   let clearedQoderPermissionMode = false;
+  let restoredQoderPermissionMode: QoderPermissionMode | undefined;
   const r = await rmwBotEntry<string | null>(larkAppId, (entry) => {
     clearedRemoteOptions = {};
     clearedQoderPermissionMode = false;
+    restoredQoderPermissionMode = undefined;
     // Snapshot for the pane-argv budget check on env / envUnset below (the
     // callback mutates `entry` in place before the generic write branch).
     const prevEnvLayer = spec.configKey === 'env' || spec.configKey === 'envUnset'
@@ -1087,8 +1094,23 @@ async function applyConfigFieldInternal(
     if (spec.configKey === 'cliId' && !isBackendVariantCliId(nextCliId)) {
       delete entry.modelBackendVariant;
     }
-    if (spec.configKey === 'cliId' && nextCliId !== 'qodercli') {
-      delete entry.qoderPermissionMode;
+    if (spec.configKey === 'cliId') {
+      if (nextCliId !== 'qodercli') {
+        delete entry.qoderPermissionMode;
+      } else {
+        // Switching TO qoder with the field omitted: a residual on-disk mode
+        // (legacy/hand-edited while the CLI was non-qoder) is preserved. Reconcile
+        // it to canonical + the disableCliBypass ceiling so the live in-memory
+        // config matches disk immediately instead of only after a restart.
+        const preservedQoderMode = normalizeQoderPermissionMode(entry.qoderPermissionMode);
+        if (preservedQoderMode
+          && isQoderPermissionModeAllowed(preservedQoderMode, entry.disableCliBypass === true)) {
+          entry.qoderPermissionMode = preservedQoderMode;
+          restoredQoderPermissionMode = preservedQoderMode;
+        } else {
+          delete entry.qoderPermissionMode;
+        }
+      }
     }
     if (spec.configKey === 'disableCliBypass' && nextDisableCliBypass
         && currentQoderPermissionMode && !isQoderPermissionModeAllowed(currentQoderPermissionMode, true)) {
@@ -1169,8 +1191,14 @@ async function applyConfigFieldInternal(
   if (spec.configKey === 'cliId' && !isBackendVariantCliId(bot.config.cliId)) {
     bot.config.modelBackendVariant = undefined;
   }
-  if (spec.configKey === 'cliId' && bot.config.cliId !== 'qodercli') {
-    bot.config.qoderPermissionMode = undefined;
+  if (spec.configKey === 'cliId') {
+    if (bot.config.cliId !== 'qodercli') {
+      bot.config.qoderPermissionMode = undefined;
+    } else {
+      // Match the persisted reconcile above: restore a retained valid mode so
+      // pre-restart sessions use the same value as a post-reload daemon.
+      bot.config.qoderPermissionMode = restoredQoderPermissionMode;
+    }
   }
   if (clearedQoderPermissionMode) {
     bot.config.qoderPermissionMode = undefined;
