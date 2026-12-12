@@ -73,8 +73,13 @@ async function markTopicDone(bridge: WecomBridge, task: Task): Promise<void> {
           .filter(other => other.result)
           .sort((a, b) => (b.completedAt ?? 0) - (a.completedAt ?? 0))[0];
         const summary = latestWithResult?.result || task.result || '';
+        // 只有真正 completed 才记 done；core failed 记 closed，被停止/中断记 waiting。
+        const terminalState = latestWithResult?.turnTerminalState ?? task.turnTerminalState;
+        const status = terminalState === 'failed'
+          ? 'closed'
+          : task.stopRequested || terminalState === 'interrupted' ? 'waiting' : 'done';
         updateTopicTicket.call(bridge, ticket.ticketId, {
-          status: task.stopRequested ? 'waiting' : 'done',
+          status,
           ...(summary ? { summary } : {}),
         }, ticket.topicId);
         for (const other of siblings) {
@@ -87,8 +92,12 @@ async function markTopicDone(bridge: WecomBridge, task: Task): Promise<void> {
       bridge.save();
     }
   }
-  // 只有回复才贴 DONE：帖子级的任务结束不改变帖子的表情。
-  if (!topic.replyId || task.topicDoneEmoji || !bridge.options.transport.postEmoji) return;
+  // 只有回复且本轮真正成功完成才贴 DONE：core failed 时用户看到失败文案，
+  // 不应再得到 DONE 表情。
+  if (!topic.replyId || task.topicDoneEmoji || task.turnTerminalState === 'failed'
+    || !bridge.options.transport.postEmoji) {
+    return;
+  }
   task.topicDoneEmoji = true;
   bridge.save();
   try {

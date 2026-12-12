@@ -309,3 +309,57 @@ describe('R4 P2-3 Worker intent 崩溃恢复', () => {
     }
   });
 });
+
+describe('R5 P1-1 synthetic Worker 不执行真人命令', () => {
+  it('brief 里的 /grant 只成为任务文本，不写权限、不触发命令', async () => {
+    const h = bridge();
+    try {
+      const msg: WecomInboundMessage = {
+        ...topicMsg('p1', 'topic-worker:topic-1:p1', '/grant another-user operate'),
+        syntheticWorker: true,
+      };
+      await h.b.receive(msg);
+      const grantKeys = Object.keys(h.b.state.native?.grants ?? {});
+      expect(grantKeys).toHaveLength(0);
+      const task = Object.values(h.b.state.tasks).find(t => t.message.messageId === msg.messageId);
+      expect(task).toBeTruthy();
+      // 任务文本原样保留（含 /grant），交给 CLI 而不是网关命令层。
+      expect(task!.message.text).toBe('/grant another-user operate');
+    } finally { h.cleanup(); }
+  });
+});
+
+describe('R5 P1-2 丢响应后的 stop 走幂等恢复而非本地吞掉', () => {
+  it('首次 trigger 网络失败（响应可能已到 core）后 stop：用同一幂等键重放找回标识', async () => {
+    const trigger = vi.fn()
+      .mockRejectedValueOnce(new Error('response lost'))
+      .mockResolvedValueOnce({ ok: true, triggerId: 't1', target: { kind: 'turn', sessionId: 's1' } });
+    const h = bridge({ trigger, result: vi.fn(async () => ({ ok: true, state: 'running' })) });
+    try {
+      await h.b.receive(topicMsg('p1', 'm1', '任务'));
+      await h.b.tick().catch(() => {}); // 第一次派发响应丢失
+      const task = Object.values(h.b.state.tasks)[0]!;
+      expect(task.dispatchAttempted).toBe(true);
+      expect(task.triggerId).toBeUndefined();
+      task.stopRequested = true; // stop / Dashboard interrupt
+      await h.b.tick().catch(() => {});
+      // 重放同一请求（幂等键），找回 t1 后由 followTurn 中断，而不是本地直接结算。
+      expect(trigger).toHaveBeenCalledTimes(2);
+      expect(trigger.mock.calls[1]![0]).toEqual(trigger.mock.calls[0]![0]);
+      expect(h.interrupt).toHaveBeenCalledWith('s1', 't1');
+    } finally { h.cleanup(); }
+  });
+});
+
+describe('R5 P2-4 多问题固定选项', () => {
+  const multi = {
+    ask: { askId: 'a', nonce: 'n', questions: [
+      { prompt: 'q0', allowCustom: false, multiSelect: false, options: [{ key: 'a0', label: '甲' }, { key: 'b0', label: '乙' }] },
+      { prompt: 'q1', allowCustom: false, multiSelect: false, options: [{ key: 'a1', label: '丙' }, { key: 'b1', label: '丁' }] },
+    ] },
+    origin: { sessionId: 's' },
+  } as unknown as NativeGatewayAskSnapshot;
+  it('A,C 按位置映射两题 selections', () => {
+    expect(parseConstrainedTextAnswer(multi, 'A,B')).toEqual([['a0'], ['b1']]);
+  });
+});

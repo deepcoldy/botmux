@@ -296,6 +296,7 @@ export function admitCreatedTopicWorker(
     text: brief,
     topicPostId: ticket.postId,
     attachments: [],
+    syntheticWorker: true,
     replyContext: { requestId: '', topic: { topicId: ticket.topicId, postId: ticket.postId } },
   };
   void this.receive(synthetic).catch((error: unknown) => {

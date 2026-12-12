@@ -191,15 +191,20 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
       ctx.active = Object.values(this.state.tasks).find(task => task.route === ctx.route && !task.delivered);
       if (routed.contextBlock) ctx.topicContext = routed.contextBlock;
     }
+    // synthetic Worker 的 brief 是模型生成的任务文本：完全绕过真人命令解析，
+    // 否则 brief 里的 /grant、/stop 等会以 owner 身份触发管理动作（confused-deputy）。
+    const isSyntheticWorker = ctx.message.syntheticWorker === true;
     // Tried in this order; the order is part of the behaviour (a text /ask
     // answer before /help, the talk-permission gate after /feedback).
-    for (const command of INBOUND_COMMANDS) {
-      if (command.when.call(this, ctx) && await command.handle.call(this, ctx)) {
-        return;
+    if (!isSyntheticWorker) {
+      for (const command of INBOUND_COMMANDS) {
+        if (command.when.call(this, ctx) && await command.handle.call(this, ctx)) {
+          return;
+        }
       }
     }
     const passthrough = this.policy().customPassthroughCommands ?? [];
-    if (ctx.text.startsWith('/') && passthrough.includes(ctx.slashName)) {
+    if (!isSyntheticWorker && ctx.text.startsWith('/') && passthrough.includes(ctx.slashName)) {
       await passthroughCommand.call(this, ctx);
       return;
     }
@@ -211,10 +216,11 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
       ? [...message.attachments, ...(message.quote?.attachments ?? []).map(item => ({ ...item, quoted: true }))]
       : [];
     // Identity challenges are control-plane material, including platform replays after verification.
-    if (/^BOTMUX-ID-[A-Fa-f0-9]{32}$/.test(ctx.text)
-      || (ctx.text.startsWith('/') && !turn.commandTrigger && !turn.summary && ctx.text !== '/start')
-      || (!ctx.text && !media.length)
-      || (message.attachments.length && !this.options.media)) {
+    if (!isSyntheticWorker
+      && (/^BOTMUX-ID-[A-Fa-f0-9]{32}$/.test(ctx.text)
+        || (ctx.text.startsWith('/') && !turn.commandTrigger && !turn.summary && ctx.text !== '/start')
+        || (!ctx.text && !media.length)
+        || (message.attachments.length && !this.options.media))) {
       await refuseTurn.call(this, ctx, 'unsupported', this.options.media
         ? '目前支持文字、图片和文件，以及 /status、/stop、/restart。话题和飞书工具暂不支持。'
         : '目前支持文字对话及 /status、/stop、/restart。图片、文件、话题和飞书工具暂不支持。');
@@ -306,6 +312,8 @@ function mediaRefusal(error: unknown): string {
  * cancelled a peer's hand-over still being taken (stopCancelledMentions).
  */
 function stopBesideTheLane(this: WecomBridge, message: WecomInboundMessage): string | undefined {
+  // synthetic Worker 的 brief 可能恰好是 /stop 等文本，但它是任务内容不是命令。
+  if (message.syntheticWorker) return undefined;
   // Persist cancellation immediately even while the normal queue awaits network I/O.
   // JavaScript state writes are synchronous; no read-modify-write crosses this save.
   const eventKey = messageKey(this, message);
@@ -434,7 +442,11 @@ function markSeen(
   }
   const route = this.routeForMessage(message);
   const key = messageKey(this, message);
-  if (this.state.tasks[key] || this.state.seen[key]) {
+  // synthetic Worker 的幂等只认「已 durable 的任务」。若上一次被配额/仓储等
+  // 准入检查拒绝（只留 seen、没有 task），恢复后必须能重试，不能被 seen 永久短路。
+  const duplicate = this.state.tasks[key]
+    || (!message.syntheticWorker && this.state.seen[key]);
+  if (duplicate) {
     this.admission('duplicate', message);
     return undefined;
   }

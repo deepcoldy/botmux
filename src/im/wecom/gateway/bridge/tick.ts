@@ -373,20 +373,24 @@ async function dispatchTask(bridge: WecomBridge, task: Task): Promise<Exclude<Ta
     bridge.save();
     return 'nextTask';
   }
+  // Dashboard/session-control interrupt flags `stopRequested` (and interrupts
+  // already-running turns) without setting `result`. For a task that has NEVER
+  // attempted dispatch, settle it locally before any trigger.
+  //
+  // NOTE: a task with dispatchAttempted=true but no triggerId must NOT be settled
+  // here: its first trigger response may have been lost while the turn actually
+  // reached core. The idempotent replay (same turnIdempotencyKey) recovers the
+  // authoritative trigger id, after which followTurn interrupts it — this is the
+  // master "lost response then stop" K3 invariant (wecom-bridge durable tests).
+  if (task.stopRequested && !task.dispatchAttempted) {
+    task.result = '任务已停止。';
+    bridge.save();
+    return 'nextTask';
+  }
   // Synchronous from the caller's `task.result` check to `dispatchAttempted`:
   // an off-lane /stop (stopBesideTheLane) that lands in between would settle a
   // task as stopped that is then sent anyway, its turn never interrupted.
   if (joinRouteSession(bridge, task) === 'wait' || task.result !== undefined) {
-    return 'nextTask';
-  }
-  // Dashboard/session-control interrupt flags `stopRequested` (and interrupts
-  // already-running turns) without setting `result`. For a task that never
-  // dispatched, settle it locally HERE, atomically before dispatchAttempted:
-  // otherwise the next tick fires core.trigger first and only interrupts after
-  // the turn already had a chance to run.
-  if (task.stopRequested && !task.dispatchAttempted) {
-    task.result = '任务已停止。';
-    bridge.save();
     return 'nextTask';
   }
   task.dispatchAttempted = true;
@@ -499,6 +503,7 @@ function recordSettled(bridge: WecomBridge, task: Task, response: TriggerRespons
   const content = response.output?.content ?? '';
   const visible = hasUserVisibleText(content);
   const silent = response.state === 'completed' && !visible;
+  task.turnTerminalState = response.state;
   task.result = response.state === 'completed'
     ? (visible ? bridge.sanitize(content) : '')
     : response.state === 'interrupted' ? '任务已停止。' : '任务失败或会话已失效，请使用 /restart 后重试。';

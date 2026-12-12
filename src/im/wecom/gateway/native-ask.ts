@@ -223,9 +223,13 @@ export function renderWecomAskText(snapshot: NativeGatewayAskSnapshot): string {
     }
   });
   const hasForm = questions.some(q => !!q.input);
-  lines.push(hasForm
-    ? `请用 JSON 表单回复：/ask ${snapshot.ask.askId} ${formJsonTemplate(questions)}`
-    : `请直接回复：/ask ${snapshot.ask.askId} 你的答案（单选可回 A/B/C，多选回 A,C）`);
+  if (hasForm) {
+    lines.push(`请用 JSON 表单回复：/ask ${snapshot.ask.askId} ${formJsonTemplate(questions)}`);
+  } else if (questions.length > 1) {
+    lines.push(`请按题号顺序回复，用逗号分隔：/ask ${snapshot.ask.askId} A,C（每题回字母/选项，多选可用 A+B）`);
+  } else {
+    lines.push(`请直接回复：/ask ${snapshot.ask.askId} 你的答案（单选可回 A/B/C，多选回 A,C）`);
+  }
   return lines.join('\n').slice(0, 4000);
 }
 
@@ -242,31 +246,62 @@ function formJsonTemplate(questions: ReadonlyArray<{ input?: { type?: string }; 
  * 把频道文本降级里的 `/ask <id> A` 答案解析成固定选项的 choose selections。
  * broker 对 allowCustom:false 的问题拒绝自由文本（unauthorized），所以必须把
  * 字母序号 / option key / 精确标签映射回 option key。无法确定时返回 null，
- * 交回自由文本 / JSON 表单路径。仅处理单问题（文本降级一次只问一题的常见情形）。
+ * 交回自由文本 / JSON 表单路径。
+ *
+ * 单题：所有 token 都属于该题（多选可给 A,C）。
+ * 多题：按逗号/分号/换行位置把每段映射到对应问题，如两题答 `A,C`。
  */
 export function parseConstrainedTextAnswer(
   snapshot: NativeGatewayAskSnapshot,
   rawAnswer: string,
 ): string[][] | null {
   const questions = snapshot.ask.questions;
+  if (!questions.length || questions.some(q => q.input)) return null;
+  const segments = rawAnswer.trim().split(/[,，;；\n]+/).map(s => s.trim()).filter(Boolean);
+  if (!segments.length) return null;
+
+  const mapToken = (q: (typeof questions)[number], token: string): string | null => {
+    if (!q.options?.length || q.allowCustom !== false) return null;
+    const upper = token.toUpperCase();
+    if (/^[A-Z]$/.test(upper)) {
+      const byLetter = q.options[upper.charCodeAt(0) - 65];
+      if (byLetter) return byLetter.key;
+    }
+    return q.options.find(o => o.key === token)?.key
+      ?? q.options.find(o => o.label === token || o.label.trim() === token.trim())?.key
+      ?? null;
+  };
+
+  // 多题且段数=题数：逐题位置映射。
+  if (questions.length > 1 && segments.length === questions.length) {
+    const selections: string[][] = [];
+    for (let i = 0; i < questions.length; i += 1) {
+      const q = questions[i]!;
+      const tokens = segments[i]!.split(/[\s]+/).filter(Boolean);
+      const keys: string[] = [];
+      for (const token of tokens) {
+        const key = mapToken(q, token);
+        if (!key) return null;
+        keys.push(key);
+      }
+      if (!q.multiSelect && keys.length !== 1) return null;
+      selections.push(q.multiSelect ? Array.from(new Set(keys)) : [keys[0]!]);
+    }
+    return selections;
+  }
+
+  // 单题（或多题但只给了一段）：把所有 token 映射到唯一问题。
   if (questions.length !== 1) return null;
   const q = questions[0]!;
-  if (q.input || q.allowCustom !== false || !q.options?.length) return null;
+  if (q.allowCustom !== false || !q.options?.length) return null;
   const tokens = rawAnswer.trim().split(/[\s,，、;；]+/).filter(Boolean);
-  if (!tokens.length) return null;
   const keys: string[] = [];
   for (const token of tokens) {
-    const upper = token.toUpperCase();
-    let match: { key: string } | undefined;
-    if (/^[A-Z]$/.test(upper)) {
-      match = q.options[upper.charCodeAt(0) - 65];
-    }
-    if (!match) match = q.options.find(o => o.key === token);
-    if (!match) match = q.options.find(o => o.label === token || o.label.trim() === token.trim());
-    if (!match) return null;
-    keys.push(match.key);
+    const key = mapToken(q, token);
+    if (!key) return null;
+    keys.push(key);
   }
-  if (!q.multiSelect && keys.length !== 1) return null;
+  if (!keys.length || (!q.multiSelect && keys.length !== 1)) return null;
   return [q.multiSelect ? Array.from(new Set(keys)) : [keys[0]!]];
 }
 

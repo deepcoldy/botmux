@@ -145,8 +145,9 @@ async function dispatchAsks(bridge: WecomBridge, task: Task, asks: AskDispatches
       // stream stopped rendering at its last frame in the client and the card
       // never showed, with no error from the platform (live, 2026-12-09).
       sendCard: (recipient, card) => bridge.sendCard(recipient, card),
-      // 频道没有可投递到频道 ID 的模板卡入口：把提问以文本发到任务帖子下。
-      sendText: text => bridge.sendToTask(task, text),
+      // 频道没有可投递到频道 ID 的模板卡入口：把提问以文本发到任务帖子下，
+      // 并与普通出站内容一样过 hideLocalAddresses 脱敏。
+      sendText: text => bridge.sendToTask(task, bridge.sanitize(text)),
     });
     asks.dispatched = true;
   } catch (error) {

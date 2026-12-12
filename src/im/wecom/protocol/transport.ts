@@ -35,27 +35,29 @@ const WECOM_TOPIC_HTTP_TIMEOUT_MS = 10_000;
  *  WecomDeliveryUncertainError：写操作可能已被服务端接受，调用方不得据此盲目重试。 */
 async function topicFetchJson(url: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
   const controller = new AbortController();
+  // 超时必须覆盖「响应头 + JSON body 读取」全程：响应头到达后不能立刻 clear，
+  // 否则 res.json() 永不返回会无限占住串链/lane。
   const timer = setTimeout(() => controller.abort(), WECOM_TOPIC_HTTP_TIMEOUT_MS);
-  let res: Response;
   try {
-    res = await fetch(url, {
+    const res = await fetch(url, {
       method: 'POST',
       headers: {'content-type': 'application/json'},
       body: JSON.stringify(body),
       signal: controller.signal,
     });
+    try {
+      return await res.json() as Record<string, unknown>;
+    } catch {
+      throw new WecomDeliveryUncertainError('WeCom topic response was not JSON');
+    }
   } catch (error) {
+    if (error instanceof WecomDeliveryUncertainError) throw error;
     if ((error as Error)?.name === 'AbortError') {
       throw new WecomDeliveryUncertainError('WeCom topic request timed out');
     }
     throw new WecomDeliveryUncertainError('WeCom topic request network error');
   } finally {
     clearTimeout(timer);
-  }
-  try {
-    return await res.json() as Record<string, unknown>;
-  } catch {
-    throw new WecomDeliveryUncertainError('WeCom topic response was not JSON');
   }
 }
 

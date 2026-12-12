@@ -28,6 +28,12 @@ export interface WecomInboundMessage {
   topicMentioned?: boolean;
   /** 正文外层包了 `<forwarded_chat_record>`：频道帖子里带合并转发的聊天记录。 */
   forwardedChatRecord?: boolean;
+  /**
+   * 内部为模型建帖显式受理的 synthetic Worker 任务。它的 text 是模型生成的任务
+   * 简报，必须只当任务文本，不能进入真人网关命令解析（否则 brief 里的
+   * `/grant …` 会以 owner 身份执行管理命令 = confused-deputy）。仍过 ACL/去重。
+   */
+  syntheticWorker?: boolean;
 }
 export type WecomMessage = WecomInboundMessage;
 

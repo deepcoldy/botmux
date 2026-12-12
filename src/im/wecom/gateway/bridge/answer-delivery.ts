@@ -8,6 +8,7 @@
  */
 import { rememberWecomSummary, writeWecomSummaryMemory } from '../native-platform.js';
 import { splitWecomText } from '../text-chunks.js';
+import { WecomDeliveryUncertainError } from '../../protocol/types.js';
 import { recordThenSend } from './outbox.js';
 import { wecomGroupAnswerHead } from '../mention-relay.js';
 import type { TaskStep } from './tick.js';
@@ -184,7 +185,12 @@ async function finishStream(bridge: WecomBridge, task: Task, policy: WecomBridge
   if (!task.proactive) {
     try {
       await bridge.replyTask(task, result, { streamId: task.streamId, finish: true });
-    } catch {
+    } catch (error) {
+      // 频道 HTTP 不确定（超时/网络/响应丢失）时第一次答复可能已到达：不能再走
+      // proactive 重发全文，否则用户收到重复答复。按已收口处理，最多丢这一次。
+      if (error instanceof WecomDeliveryUncertainError && task.message.replyContext.topic) {
+        return result;
+      }
       // Freeze fallback before sending: a partial multipart retry must not replay the full stream.
       task.proactive = true;
       bridge.save();

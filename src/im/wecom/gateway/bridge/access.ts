@@ -23,7 +23,11 @@ export function terminalAuthorization(
 ): WecomTerminalAuthorization {
   const actor = input.identity;
   const p = this.policy();
-  const task = Object.values(this.state.tasks).filter(t => t.sessionId === input.sessionId).at(-1);
+  // 多 turn 并存于同一 session（连续消息/steer）时，必须按 session+triggerId
+  // 精确定位被授权的那一轮；不能取最后一个任务再比较 trigger，否则较早 turn 的
+  // 终端链接授权会错误地落到 t2 上。
+  const task = Object.values(this.state.tasks)
+    .find(t => t.sessionId === input.sessionId && t.triggerId === input.triggerId);
   const exact = actor.provider === 'wecom'
     && actor.connectionId === (this.options.connectionId ?? this.options.botId)
     && actor.botId === this.options.botId

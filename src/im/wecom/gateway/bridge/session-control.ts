@@ -35,6 +35,8 @@ export function controlSession(
     operation: WecomSessionOperation;
     requestId: string;
     expectedGeneration?: string;
+    /** 只控制指定 turn（卡片按 taskId 停止某一轮）；缺省为整 session（Dashboard）。 */
+    triggerId?: string;
     authorize?: () => boolean;
   },
   action: (sessionId: string, operation: WecomSessionOperation) => Promise<WecomSessionActionResult>,
@@ -55,8 +57,17 @@ export function controlSession(
   if (!tasks.length) {
     return Promise.reject(new Error('session_not_owned'));
   }
+  // 卡片按具体 turn 停止时只作用于该轮，不能把同 session 的另一轮也停掉。
+  const perTurn = input.operation === 'interrupt' && input.triggerId
+    ? tasks.filter(task => task.triggerId === input.triggerId)
+    : undefined;
+  if (input.triggerId && input.operation === 'interrupt' && !perTurn?.length) {
+    return Promise.reject(new Error('task_not_owned'));
+  }
+  const controlTasks = perTurn ?? tasks;
   const generation = tasks.filter(task => task.triggerId).at(-1)?.triggerId;
-  if (input.expectedGeneration && input.expectedGeneration !== generation) {
+  // 逐 turn 控制的 generation 就是该 turn 自身，不与 latest 比较。
+  if (!perTurn && input.expectedGeneration && input.expectedGeneration !== generation) {
     return Promise.reject(new Error('stale_generation'));
   }
   const detaches = ['close', 'archive', 'delete'].includes(input.operation);
@@ -75,7 +86,7 @@ export function controlSession(
     at: Date.now(),
   };
   controls[input.requestId] = intent;
-  for (const task of tasks) {
+  for (const task of controlTasks) {
     if (input.operation === 'interrupt' || detaches) {
       task.stopRequested = true;
     }
@@ -107,7 +118,7 @@ export function controlSession(
     try {
       let sessionGone = false;
       if (input.operation === 'interrupt') {
-        const active = tasks.filter(task => task.triggerId && task.result === undefined);
+        const active = controlTasks.filter(task => task.triggerId && task.result === undefined);
         for (const task of active) {
           if (task.peer) {
             await this.peerCall(task, 'interrupt');

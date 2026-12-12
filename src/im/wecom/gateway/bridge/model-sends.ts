@@ -356,8 +356,12 @@ async function deliverTopicPost(
     await refuse(bridge, task, send, 'not_allowed');
     return;
   }
-  const base = ticketId ? `**[${ticketId}]** ${send.text}` : send.text;
-  const content = send.title ? `## ${send.title}\n\n${base}` : base;
+  // 所有频道出站内容都走当前策略脱敏（hideLocalAddresses 等），与普通答复一致；
+  // workerBrief 保留模型原文作为 CLI 输入，不做脱敏。
+  const safeText = bridge.sanitize(send.text);
+  const safeTitle = send.title ? bridge.sanitize(send.title) : undefined;
+  const base = ticketId ? `**[${ticketId}]** ${safeText}` : safeText;
+  const content = safeTitle ? `## ${safeTitle}\n\n${base}` : base;
   // At most once, as every model send: recorded before the platform call, so a
   // restart between the post and its record reports `uncertain` on replay
   // instead of opening a second post.
@@ -369,7 +373,7 @@ async function deliverTopicPost(
     const ticket = await createTopicTicket.call(bridge, {
       topicId: topic.topicId,
       content,
-      title: send.title,
+      title: safeTitle,
       ownerUserId: task.message.userId,
       sourcePostId: topic.postId,
       workerBrief: send.text,
@@ -386,10 +390,10 @@ async function deliverTopicPost(
     }
     if (ticket) {
       // 帖子已建立：把工单号作为第一条回复贴回去，用户在原帖下就能看到。
-      await bridge.options.transport.replyToTopic?.(
-        topic,
+      const notice = bridge.sanitize(
         `已开新帖跟进：**${ticket.ticketId} · ${ticket.title}**（帖子 ${postId.slice(0, 12)}…）。之后在那个帖子下继续即可。`,
-      ).catch(() => {});
+      );
+      await bridge.options.transport.replyToTopic?.(topic, notice).catch(() => {});
       // 闭环：为新帖显式受理一条 worker 任务，让自包含简报真正被执行。
       admitCreatedTopicWorker.call(bridge, ticket, send.text, task.message.userId);
     }

@@ -99,6 +99,8 @@ export interface Task {
   topicTicketSettled?: boolean;
   /** 这一轮的输出已由另一轮代答（CLI 把它折进了那一轮）：不再单独投递。 */
   absorbedIntoTurnId?: string;
+  /** core 终态（completed/interrupted/failed），用于频道工单状态与 DONE 表情判定。 */
+  turnTerminalState?: string;
   /** 频道 Super-Agent 注入的上下文块（Worker 协议 / Router 工单表）。
    *  随任务保存，派发前重建请求（改投会话、会话失效重开）时原样带上。 */
   topicContext?: string;
