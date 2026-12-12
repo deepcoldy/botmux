@@ -184,6 +184,25 @@ describe('customization page stage UX', () => {
     expect(textarea().props.value).toBe(skill.factory);
   });
 
+  it('makes the skill editor read-only only while a body save is pending', async () => {
+    let resolveSave!: (response: Response) => void;
+    const pendingSave = new Promise<Response>(resolve => { resolveSave = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => url === '/api/customization/skill'
+      ? pendingSave
+      : new Response(JSON.stringify(snapshot))));
+    const textarea = await openSkillEditor();
+    expect(textarea().props.readOnly).not.toBe(true);
+    await act(async () => { textarea().props.onChange({ target: { value: '' } }); });
+
+    const save = renderer.root.findByProps({ className: 'cz-skill-body' }).findByType('button');
+    await act(async () => { save.props.onClick(); });
+    expect(textarea().props.readOnly).toBe(true);
+    expect(textarea().props.disabled).toBe(false);
+
+    await act(async () => { resolveSave(new Response(JSON.stringify({ ok: true, snapshot }))); });
+    expect(textarea().props.readOnly).toBe(false);
+  });
+
   it('preserves an unsaved skill draft when toggling only the disabled flag', async () => {
     const skill = snapshot.skills[0];
     const disabledSnapshot = { ...snapshot, skills: [{ ...skill, disabled: true }] };

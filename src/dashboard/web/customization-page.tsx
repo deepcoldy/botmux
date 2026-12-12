@@ -327,7 +327,7 @@ function SkillRowView(props: {
       </div>
       {open ? (
         <div className="cz-skill-body">
-          <textarea className="cz-textarea cz-skill-textarea" value={draft} onChange={e => setDraft(e.target.value)} disabled={skill.disabled} rows={12} />
+          <textarea className="cz-textarea cz-skill-textarea" value={draft} onChange={e => setDraft(e.target.value)} readOnly={busy} disabled={skill.disabled} rows={12} />
           <div className="cz-edit-actions">
             <button className="cz-btn cz-btn-primary" disabled={busy || skill.disabled} onClick={() => void put({ body: draft })}>保存正文覆盖</button>
             <span className="cz-hint">留空并保存 = 用出厂默认；完整 SKILL.md（frontmatter + 正文）</span>
