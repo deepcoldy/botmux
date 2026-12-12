@@ -69,16 +69,18 @@ describe('OpenCode 2 authoritative turn completion', () => {
     expect(result.newOffset).toBe(3);
   });
 
-  it('degrades to inline content instead of stalling when session_part schema drifts', () => {
+  it('keeps the cursor and never confirms an empty success when session_part schema drifts', () => {
     // Table exists but lacks the columns the reader expects (cross-version drift).
+    // The empty inline content must not be promoted to a completed empty reply,
+    // otherwise the unreadable parts are permanently lost.
     db.exec('CREATE TABLE session_part (message_id TEXT)');
     user();
     row(2, 'assistant', { finish: 'stop', time: { completed: now }, content: [] });
     idle(3);
     const result = drainOpenCode2Session(source, -1);
-    // Must not throw and must advance past the idle row, rather than freezing offset forever.
-    expect(result.newOffset).toBe(3);
-    expect(drainOpenCode2Session(source, result.newOffset).events).toEqual([]);
+    expect(result).toEqual({ events: [], newOffset: -1 });
+    // Retry stays blocked until the schema/DB heals; it must not advance.
+    expect(drainOpenCode2Session(source, -1).newOffset).toBe(-1);
   });
 
   it('does not settle on a completed tool-step preamble or a quiet long tool', () => {

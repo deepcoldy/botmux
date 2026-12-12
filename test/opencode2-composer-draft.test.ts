@@ -4,13 +4,17 @@ import { openCode2ComposerHasDraft } from '../src/adapters/cli/opencode2.js';
 // Composer geometry captured from real OpenCode 2.5.1 (tmux capture-pane):
 // an empty ┃ row, the content row, another empty ┃ row, the model row, then
 // the ╹▀ bottom edge. The placeholder carries a rotating quoted example.
-function composer(content: string, edge: string = '                       ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀'): string {
+function composer(
+  content: string,
+  edge: string = '                       ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀',
+  agent = 'Build · Muse Ember 1.1 Free OpenCode',
+): string {
   return [
     'other transcript line',
     '                       ┃',
     `                       ┃  ${content}`,
     '                       ┃',
-    '                       ┃  Build · Muse Ember 1.1 Free OpenCode',
+    `                       ┃  ${agent}`,
     edge,
     '                       /path  shift+tab agents  ctrl+p commands',
   ].join('\n');
@@ -50,5 +54,16 @@ describe('openCode2ComposerHasDraft', () => {
   it('still treats the placeholder as empty on transparent themes', () => {
     expect(openCode2ComposerHasDraft(composer('Ask anything… "Fix broken tests"', TRANSPARENT_EDGE))).toBe(false);
     expect(openCode2ComposerHasDraft(composer('Ask anything…', TRANSPARENT_EDGE))).toBe(false);
+  });
+
+  it.each(['Build', 'Plan', 'Shell', 'Review', 'Custom agent'])('anchors the transparent composer without hardcoding the agent name %s', agent => {
+    expect(openCode2ComposerHasDraft(composer('review this change', TRANSPARENT_EDGE, `${agent} · some model`))).toBe(true);
+    expect(openCode2ComposerHasDraft(composer('Ask anything… "Fix broken tests"', TRANSPARENT_EDGE, `${agent} · some model`))).toBe(false);
+  });
+
+  it('detects real text appended after a closed quoted example', () => {
+    const draft = 'Ask anything… "Fix broken tests" please review this';
+    expect(openCode2ComposerHasDraft(composer(draft))).toBe(true);
+    expect(openCode2ComposerHasDraft(composer(draft, TRANSPARENT_EDGE))).toBe(true);
   });
 });
