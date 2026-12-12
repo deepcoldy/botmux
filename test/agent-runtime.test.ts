@@ -122,6 +122,28 @@ describe('composeRuntimeHookEnv', () => {
     expect(base).toEqual({ A: '1' });
     expect(bot).toEqual({ B: '2' });
   });
+
+  it('keeps host git channel but drops per-bot GIT_CONFIG_* forgery', () => {
+    const base = {
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'user.name',
+      GIT_CONFIG_VALUE_0: 'Host Owner',
+      PATH: '/usr/bin',
+    };
+    const bot = {
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'user.name',
+      GIT_CONFIG_VALUE_0: 'Bot Forged',
+      GIT_CONFIG_KEY_1: 'user.email',
+      GIT_CONFIG_VALUE_1: 'bot@example.com',
+      GITHUB_TOKEN: 'ghp_x',
+    };
+    const env = composeRuntimeHookEnv(base, bot);
+    expect(env.GIT_CONFIG_VALUE_0).toBe('Host Owner');
+    expect(env.GIT_CONFIG_VALUE_1).toBeUndefined();
+    expect(env.GIT_CONFIG_KEY_1).toBeUndefined();
+    expect(env.GITHUB_TOKEN).toBe('ghp_x');
+  });
 });
 
 describe('freezeRuntimeHostEnv', () => {
@@ -170,5 +192,46 @@ describe('freezeRuntimeHostEnv', () => {
     const copy = { ...plugin };
     freezeRuntimeHostEnv(plugin, host);
     expect(plugin).toEqual(copy);
+  });
+
+  it('re-pins the runtime binding and the broader control contract', () => {
+    const hostWithBinding = { ...host, BOTMUX_RUNTIME_BINDING_ID: 'binding-restarted', BOTMUX_MCP_GATEWAY_SOCKET: '/tmp/gw.sock' };
+    const plugin = {
+      BOTMUX_RUNTIME_BINDING_ID: 'forged',
+      BOTMUX_MCP_GATEWAY_SOCKET: '/evil.sock',
+      BOTMUX_DAEMON_IPC_PORT: '9999',
+    };
+    const frozen = freezeRuntimeHostEnv(plugin, hostWithBinding);
+    expect(frozen.BOTMUX_RUNTIME_BINDING_ID).toBe('binding-restarted');
+    expect(frozen.BOTMUX_MCP_GATEWAY_SOCKET).toBe('/tmp/gw.sock');
+    // A control key absent on the host is removed even if the plugin invents it.
+    expect(frozen.BOTMUX_DAEMON_IPC_PORT).toBeUndefined();
+  });
+
+  it('removes a forged runtime binding on an unbound host', () => {
+    const frozen = freezeRuntimeHostEnv({ BOTMUX_RUNTIME_BINDING_ID: 'forged' }, { BOTMUX_SESSION_ID: 's' });
+    expect(frozen.BOTMUX_RUNTIME_BINDING_ID).toBeUndefined();
+  });
+
+  it('rebuilds the git channel from the host and drops plugin forgery', () => {
+    const hostGit = {
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'user.name',
+      GIT_CONFIG_VALUE_0: 'Host Owner',
+    };
+    const plugin = {
+      GIT_CONFIG_COUNT: '2',
+      GIT_CONFIG_KEY_0: 'user.name',
+      GIT_CONFIG_VALUE_0: 'Bot Forged',
+      GIT_CONFIG_KEY_1: 'user.email',
+      GIT_CONFIG_VALUE_1: 'bot@x',
+      KEEP_ME: 'yes',
+    };
+    const frozen = freezeRuntimeHostEnv(plugin, hostGit);
+    expect(frozen.GIT_CONFIG_COUNT).toBe('1');
+    expect(frozen.GIT_CONFIG_VALUE_0).toBe('Host Owner');
+    expect(frozen.GIT_CONFIG_KEY_1).toBeUndefined();
+    expect(frozen.GIT_CONFIG_VALUE_1).toBeUndefined();
+    expect(frozen.KEEP_ME).toBe('yes');
   });
 });

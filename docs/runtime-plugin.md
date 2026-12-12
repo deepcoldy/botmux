@@ -41,11 +41,10 @@ export async function beforeAgentSpawn(input: {
 - `input.env` 是 botmux 已经按该 bot 的 `envPolicy` 组合好的基线：继承边界、会话/身份戳，以及按策略过滤后的 per-bot `env`（例如默认/inherit bot 显式配置的 `GITHUB_TOKEN` 会保留）。
 - 插件**返回的 `env` 就是子进程的最终环境**（整体替换语义）。普通包装器应原样转发再增改：`env: { ...input.env, EXTRA: '1' }`。
 - 做 env allowlist 的沙箱/远程执行器可以只返回白名单子集；未返回的变量（含宿主凭据）不会进入子进程。可运行的环境通常仍需保留 `PATH`、`HOME`、`TERM` 等基础变量，否则 CLI 或其启动的工具可能找不到可执行文件。
-- botmux 在插件返回后会**强制重新钉住**下列宿主身份/路由键，插件无法覆盖或删除；ownerless 会话里这些键保持不存在（即使插件伪造）：
+- botmux 在插件返回后会**强制重新钉住宿主控制面契约**，插件无法覆盖或删除；宿主没设置的键（如 ownerless 会话的 owner）即使插件伪造也会被删掉。受保护的是 botmux 每启动控制键全集 `BOTMUX_INJECTED_ENV_KEYS`（owner 两种拼写、`BOTMUX_SESSION_ID/CHAT_ID/CHAT_TYPE/ROOT_MESSAGE_ID/SCOPE`、`BOTMUX_LARK_APP_ID`、`BOTMUX_RUNTIME_BINDING_ID`、`BOTS_CONFIG`、MCP gateway / AtomCode / card-action 等能力通道、`BOTMUX_DAEMON_IPC_PORT` 等），以及本回合的 git 命令行配置通道（`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`）。
+- 组装 `input.env` 时，per-bot `env` 里的 `GIT_CONFIG_*` 会按 PTY/tmux 后端过滤 `injectEnv` 的同一规则丢弃，git 身份以宿主 `prepareTurnGitConfigEnv` 写入的本回合 block 为准；`GITHUB_TOKEN` 等普通 per-bot 变量不受影响。
 
-  `__OWNER_OPEN_ID`、`BOTMUX_OWNER_OPEN_ID`、`BOTMUX_SESSION_ID`、`BOTMUX_CHAT_ID`、`BOTMUX_CHAT_TYPE`、`BOTMUX_LARK_APP_ID`、`BOTMUX_SESSION_SCOPE`、`BOTMUX_ROOT_MESSAGE_ID`、`BOTS_CONFIG`。
-
-  这些是 CLI 回连 botmux、`botmux send`/审批卡片路由和 owner 身份所依赖的宿主事实。其余变量由插件决定。
+  这些是 CLI 回连 botmux、`botmux send`/审批卡片路由、SessionStart ready 证明（runtime binding）、MCP 能力与 owner/git 身份所依赖的宿主事实，不是 allowlist 可剔除的普通环境变量；allowlist 应收窄的是 `PATH`/`HOME`/代理/凭据等普通环境。
 
 ## 支持的启动形态
 

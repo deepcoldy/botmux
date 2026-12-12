@@ -1,5 +1,6 @@
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { BOTMUX_INJECTED_ENV_KEYS, GIT_CONFIG_PAIR_ENV_KEY } from '../utils/child-env.js';
 
 type Launch = {
   cliId: string;
@@ -19,23 +20,12 @@ type Launch = {
 type Command = { bin: string; args: string[]; cwd: string; env: Record<string, string> };
 export type BeforeAgentSpawn = (input: Readonly<Launch>) => Command | Promise<Command>;
 
-/**
- * Host-authenticated identity and routing anchors the wrapped CLI must not be
- * able to forge or drop through the plugin's returned env. These are stamped by
- * the worker after the generic config/env merge and re-pinned once more after
- * the runtime hook (the hook is the last env-producing layer).
- */
-export const RUNTIME_FROZEN_HOST_ENV_KEYS = [
-  '__OWNER_OPEN_ID',
-  'BOTMUX_OWNER_OPEN_ID',
-  'BOTMUX_SESSION_ID',
-  'BOTMUX_CHAT_ID',
-  'BOTMUX_CHAT_TYPE',
-  'BOTMUX_LARK_APP_ID',
-  'BOTMUX_SESSION_SCOPE',
-  'BOTMUX_ROOT_MESSAGE_ID',
-  'BOTS_CONFIG',
-] as const;
+const GIT_CONFIG_COUNT_KEY = 'GIT_CONFIG_COUNT';
+
+/** The turn-authored git command-line config channel (numbered pairs). */
+function isGitConfigChannelKey(key: string): boolean {
+  return key === GIT_CONFIG_COUNT_KEY || GIT_CONFIG_PAIR_ENV_KEY.test(key);
+}
 
 export async function resolveAgentRuntime(modulePath: string, launch: Launch): Promise<Command> {
   if (!isAbsolute(modulePath)) throw new Error('Runtime plugin requires an absolute module path');
@@ -64,6 +54,13 @@ export async function resolveAgentRuntime(modulePath: string, launch: Launch): P
  * Build the baseline environment handed to the hook: the worker-composed child
  * env plus the policy-filtered per-bot env. Per-bot values win on collision,
  * matching the normal backend layering (injectEnv applied after env).
+ *
+ * The per-bot git command-line config channel is excluded exactly as the PTY/
+ * tmux backends exclude it from `injectEnv`: `GIT_CONFIG_COUNT` /
+ * `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` are owned by the worker's
+ * turn-authored block already present in `base`. Letting a bots.json env entry
+ * through here would let it override this turn's git attribution once the
+ * plugin forwards the baseline.
  */
 export function composeRuntimeHookEnv(
   base: NodeJS.ProcessEnv,
@@ -75,27 +72,43 @@ export function composeRuntimeHookEnv(
   }
   if (botEnv) {
     for (const [key, value] of Object.entries(botEnv)) {
-      if (typeof value === 'string') out[key] = value;
+      if (typeof value !== 'string') continue;
+      if (isGitConfigChannelKey(key)) continue;
+      out[key] = value;
     }
   }
   return out;
 }
 
 /**
- * Re-pin the host-authenticated keys onto the plugin's FINAL env. A key present
- * on the host baseline is forced back to the host value; a key absent on the
- * host (e.g. an ownerless session) is removed even if the plugin invented it.
- * Returns a new object and never mutates either input.
+ * Re-pin the host-owned launch contract onto the plugin's FINAL env.
+ *
+ * The plugin may remove or change ordinary ambient/credential variables (that is
+ * the point of an allowlist sandbox), but it must not forge or drop botmux's
+ * own control plane: every key in {@link BOTMUX_INJECTED_ENV_KEYS} (owner
+ * identity, session/chat routing, runtime binding, MCP gateway capability,
+ * registry pin, …) is forced back to the worker-composed host value when
+ * present, and removed when the host did not set it (e.g. an ownerless or
+ * non-sandboxed session). The turn-authored git config channel is rebuilt from
+ * the host env the same way. Returns a new object; inputs are not mutated.
  */
 export function freezeRuntimeHostEnv(
   finalEnv: Record<string, string>,
   hostEnv: NodeJS.ProcessEnv,
 ): Record<string, string> {
   const frozen: Record<string, string> = { ...finalEnv };
-  for (const key of RUNTIME_FROZEN_HOST_ENV_KEYS) {
+  for (const key of BOTMUX_INJECTED_ENV_KEYS) {
     const value = hostEnv[key];
     if (typeof value === 'string') frozen[key] = value;
     else delete frozen[key];
+  }
+  // Rebuild the authoritative git channel: drop whatever the plugin carried and
+  // copy the worker's turn block.
+  for (const key of Object.keys(frozen)) {
+    if (isGitConfigChannelKey(key)) delete frozen[key];
+  }
+  for (const [key, value] of Object.entries(hostEnv)) {
+    if (isGitConfigChannelKey(key) && typeof value === 'string') frozen[key] = value;
   }
   return frozen;
 }
