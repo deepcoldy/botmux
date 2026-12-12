@@ -1391,6 +1391,7 @@ export interface BotDefaultOncall {
   since: number;
   traceDir?: string;
   traceRetentionDays?: number;
+  traceBytedcli?: true;
 }
 
 export interface SubstituteTarget {
@@ -4935,8 +4936,11 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         : 0;
       const traceDir = typeof rawDefault.traceDir === 'string' ? rawDefault.traceDir.trim() : '';
       const days = rawDefault.traceRetentionDays;
-      defaultOncall = { enabled: enabled && !!workingDir, workingDir, since, ...(traceDir ? { traceDir } : {}),
-        ...(traceDir && [7, 30, 90].includes(days) ? { traceRetentionDays: days } : {}) };
+      defaultOncall = {
+        enabled: enabled && !!workingDir, workingDir, since, ...(traceDir ? { traceDir } : {}),
+        ...(traceDir && [7, 30, 90].includes(days) ? { traceRetentionDays: days } : {}),
+        ...(rawDefault.traceBytedcli === true ? { traceBytedcli: true } : {}),
+      };
     }
 
     let defaultOncallAutoboundChats: string[] | undefined;

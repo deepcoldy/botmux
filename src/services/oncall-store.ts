@@ -192,6 +192,7 @@ export async function updateBotDefaultOncall(
       since: nextSince,
       ...(traceDir ? { traceDir } : {}),
       ...(traceDir && traceDir === prior?.traceDir && prior.traceRetentionDays ? { traceRetentionDays: prior.traceRetentionDays } : {}),
+      ...(prior?.traceBytedcli === true ? { traceBytedcli: true } : {}),
     };
     entry.defaultOncall = next;
     return { write: true, result: next };
@@ -232,6 +233,7 @@ export async function setWorkingDirMode(
   autoWorktree = false,
   autoWorktreeNotify?: boolean,
   traceDir?: string,
+  traceBytedcli?: boolean,
 ): Promise<
   | { ok: true; defaultOncall: BotDefaultOncall; defaultWorkingDir: string | null; defaultWorkingDirAutoWorktree: boolean; defaultWorkingDirAutoWorktreeNotify: boolean }
   | { ok: false; reason: string }
@@ -269,6 +271,12 @@ export async function setWorkingDirMode(
     const nextTraceDir = (mode === 'oncall' ? traceDir ?? prior?.traceDir : prior?.traceDir)?.trim();
     if (nextTraceDir) nextOncall.traceDir = nextTraceDir;
     if (nextTraceDir && nextTraceDir === prior?.traceDir && prior.traceRetentionDays) nextOncall.traceRetentionDays = prior.traceRetentionDays;
+    // Explicit Dashboard value wins; an omitted value (older callers) keeps the
+    // saved preference so round-trips and mode switches never drop the capture.
+    const nextTraceBytedcli = traceBytedcli === undefined
+      ? prior?.traceBytedcli === true
+      : traceBytedcli === true;
+    if (nextTraceBytedcli) nextOncall.traceBytedcli = true;
 
     // Leaving an ENABLED oncall mode: chats that were auto-bound by the
     // defaultOncall flow must be released so they fall back to the bot-level
@@ -446,7 +454,7 @@ export function _readRawConfigSyncForTesting(path: string): any[] {
 }
 
 /** Saving trace preferences must never advance the auto-bind cutoff. */
-export async function setOncallTraceSettings(appId: string, traceDir: string, days: number, current: () => boolean) {
+export async function setOncallTraceSettings(appId: string, traceDir: string, days: number, current: () => boolean, traceBytedcli?: boolean) {
   const bot = getBot(appId);
   if (![0, 7, 30, 90].includes(days) || (!traceDir && days)) throw new Error('invalid_trace_retention');
   const check = () => { if (!current()) throw new Error('owner_required'); };
@@ -457,6 +465,8 @@ export async function setOncallTraceSettings(appId: string, traceDir: string, da
     next = { ...entry.defaultOncall };
     if (traceDir) next.traceDir = traceDir;
     else delete next.traceDir;
+    if (traceBytedcli === true) next.traceBytedcli = true;
+    else if (traceBytedcli === false) delete next.traceBytedcli;
     if (days) next.traceRetentionDays = days;
     else delete next.traceRetentionDays;
     entry.defaultOncall = next;

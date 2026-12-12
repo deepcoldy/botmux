@@ -105,7 +105,7 @@ it('edits recording in the trace list without resubmitting the bot working direc
   const value = { ...bot, defaultOncall: settings };
   const saved = vi.fn();
   const fetcher = vi.fn(async (_url: string, init: RequestInit) => Response.json(init.method === 'PUT'
-    ? { ok: true, defaultOncall: { ...settings, traceDir: '/repo-oncall-trace' } }
+    ? { ok: true, traceBytedcli: true, defaultOncall: { ...settings, traceBytedcli: true, traceDir: '/repo-oncall-trace' } }
     : { ok: true, rows: [], bytes: 0 }));
   vi.stubGlobal('fetch', fetcher);
   await act(async () => { mounted = TestRenderer.create(createElement(TraceViewer, {
@@ -118,11 +118,40 @@ it('edits recording in the trace list without resubmitting the bot working direc
   expect(root.findByProps({ id: 'oc-record-settings' }).props.hidden).toBe(false);
   expect(root.findByProps({ 'data-input': 'oncallTraceDir' }).props.value).toBe('/custom');
   await act(async () => root.findByProps({ 'data-action': 'suggest-oncall-trace-dir' }).props.onClick());
+  await act(async () => root.findByProps({ 'data-input': 'oncallTraceBytedcli' }).props.onChange({ currentTarget: { checked: true } }));
   await act(async () => root.findByProps({ 'data-action': 'save-traces' }).props.onClick());
   expect(fetcher).toHaveBeenCalledTimes(2);
   expect(fetcher.mock.calls[1][0]).toBe('/api/bots/cli_fixture/oncall-self-improvement/traces');
-  expect(JSON.parse(String(fetcher.mock.calls[1][1].body))).toEqual({ traceDir: '/repo-oncall-trace', days: 0, confirmExpiry: false });
+  expect(JSON.parse(String(fetcher.mock.calls[1][1].body))).toEqual({ traceDir: '/repo-oncall-trace', days: 0, confirmExpiry: false, traceBytedcli: true });
   expect(saved).toHaveBeenCalledWith(expect.objectContaining({ traceDir: '/repo-oncall-trace' }));
+});
+
+it.each([true, false])('requires explicit confirmation when changing bytedcli capture to %s', async enabled => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const value = { ...bot, defaultOncall: { ...bot.defaultOncall!, traceBytedcli: !enabled } };
+  let modern = false;
+  const request = vi.fn(async (_method: string, _url: string, body: { traceBytedcli: boolean }) => ({
+    ok: true, status: 200,
+    body: {
+      ok: true,
+      defaultOncall: { ...bot.defaultOncall!, ...(modern && body.traceBytedcli ? { traceBytedcli: true } : {}) },
+      ...(modern ? { traceBytedcli: body.traceBytedcli } : {}),
+    },
+  }));
+  const patchBot = vi.fn();
+  await act(async () => {
+    mounted = TestRenderer.create(createElement(BotProfileRequestContext.Provider, { value: request as any },
+      createElement(WorkingDirSection, { bot: value, patchBot, putCardPref: vi.fn(), capabilities: { autoStart: false } as any })));
+  });
+  const root = mounted!.root;
+  await act(async () => root.findByProps({ 'data-input': 'oncallTraceBytedcli' }).props.onChange({ currentTarget: { checked: enabled } }));
+  const save = () => act(async () => root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
+  await save();
+  expect(patchBot).not.toHaveBeenCalled();
+  expect(root.findByProps({ 'data-status': '' }).children.join('')).toContain(t('botDefaults.oncallTraceBytedcliUnconfirmed'));
+  modern = true;
+  await save();
+  expect(patchBot).toHaveBeenCalledTimes(1);
 });
 
 it('checks and authorizes the unsaved draft, then rechecks once on focus', async () => {
@@ -1104,4 +1133,41 @@ it.each(['legacy', 'open', 'diagnosed'])('separates original input, observations
   }
   if (mode === 'diagnosed') expect(rendered('oc-diagnosis')).toContain(finding);
   else expect(rendered('oc-diagnosis')).toBeUndefined();
+});
+
+it('saves and clears source registry commands in Advanced settings', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const config = { enabled: true, time: '22:00', timezone: 'UTC', teamRole: true,
+    analyzer: { kind: 'isolated-cli' as const }, skillPaths: [] };
+  const enabledBot = { ...bot, oncallSelfImprovement: config };
+  let saved: typeof config & { skillRegistries?: Record<string, { latest: string[]; publish: string[] }> } = config;
+  const request = vi.fn(async (method: string, _url: string, body?: { config: typeof saved }) => {
+    if (method === 'PUT') saved = body!.config;
+    return { ok: true, body: { config: saved, available: true, candidates: [], proposals: [], run: null,
+      readiness: { state: 'ready', source: 'local', checkedAt: 1796731800000 } } };
+  });
+  await act(async () => {
+    mounted = TestRenderer.create(createElement(BotProfileRequestContext.Provider, { value: request as any },
+      createElement(OncallImprovementSection, { bot: enabledBot, active: true, patchBot: vi.fn() })));
+  });
+  const root = mounted!.root;
+  const field = () => root.findByProps({ 'data-oncall-skill-registries': true });
+  const save = () => root.findAllByType('button').find(node => node.children.includes(t('botDefaults.oncallV2SaveEnable')))!;
+  const edit = (value: string) => act(async () => field().props.onChange({ currentTarget: { value } }));
+  expect(field().props.value).toBe('');
+  await edit('{');
+  expect(save().props.disabled).toBe(true);
+  const registries = {
+    'example-registry': {
+      latest: ['/example/latest', '{name}'],
+      publish: ['/example/publish', '{name}', '{directory}', '{baseVersion}', '{version}'],
+    },
+  };
+  await edit(JSON.stringify(registries));
+  expect(save().props.disabled).toBe(false);
+  await act(async () => save().props.onClick());
+  expect(saved.skillRegistries).toEqual(registries);
+  await edit('');
+  await act(async () => save().props.onClick());
+  expect(saved.skillRegistries).toBeUndefined();
 });

@@ -1,4 +1,9 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
+import { open, realpath } from 'node:fs/promises';
+import { isAbsolute, join, normalize, sep } from 'node:path';
+import { scrubTraceArtifactText } from './oncall-trace-scrub.js';
 
 /** Which code a turn ran against: the working directory's git checkout and its submodules. */
 export interface TraceRepoVersion {
@@ -9,9 +14,23 @@ export interface TraceRepoVersion {
   dirty: boolean;
   changedFiles: number;
   submodules?: TraceSubmoduleVersion[];
-  /** A git command failed or timed out, so some fields are missing. */
+  /** Some version information or working tree content is unavailable. */
+  incomplete?: true;
+  /** In-memory only until the version manifest passes the Trace protection fence. */
+  changes?: TraceRepoChanges;
+}
+
+export interface TraceRepoChanges {
+  diff?: string;
+  untracked: Array<{ path: string; content: string; executable?: true }>;
   incomplete?: true;
 }
+
+const maxChangesBytes = 512 * 1024;
+const maxUntrackedFileBytes = 64 * 1024;
+const maxUntrackedPaths = 128;
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const statusArgs = ['status', '--porcelain=v1', '--untracked-files=normal', '--ignore-submodules=none'];
 
 export interface TraceSubmoduleVersion {
   path: string;
@@ -27,7 +46,6 @@ const gitTimeoutMs = 5_000;
 const maxConcurrentGitCalls = 4;
 const gitWaiters: Array<() => void> = [];
 let activeGitCalls = 0;
-const capturing = new WeakMap<Git, Map<string, Promise<TraceRepoVersion>>>();
 
 const runGit: Git = (cwd, args) => new Promise(resolve => {
   execFile('git', ['-C', cwd, ...args], {
@@ -71,7 +89,104 @@ const submoduleState: Record<string, TraceSubmoduleVersion['state']> = {
 };
 
 async function repoRoot(dir: string, git: Git): Promise<string | undefined> {
-  return (await gitWithLimit(git, dir, ['rev-parse', '--show-toplevel']))?.trim() || undefined;
+  return (await gitWithLimit(git, dir, ['rev-parse', '--show-toplevel']))?.replace(/\n$/, '') || undefined;
+}
+
+async function readUntrackedText(root: string, path: string) {
+  // A leaf O_NOFOLLOW cannot verify the parent chain on platforms where
+  // there is no descriptor path for the opened file.
+  if (process.platform !== 'linux' || !path || isAbsolute(path)
+    || normalize(path) !== path || path === '..' || path.startsWith('..' + sep)
+    || path.split(sep).includes('.git') || scrubTraceArtifactText(path) !== path || path.includes('�')) return;
+  const fullPath = join(root, path);
+  try {
+    if (await realpath(fullPath) !== fullPath) return;
+    const fd = await open(fullPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const before = await fd.stat();
+      if (!before.isFile() || before.nlink !== 1 || before.size > maxUntrackedFileBytes) return;
+      if (await realpath(`/proc/self/fd/${fd.fd}`) !== fullPath) return;
+      const buffer = Buffer.allocUnsafe(before.size + 1);
+      let offset = 0;
+      while (offset < buffer.length) {
+        const { bytesRead } = await fd.read(buffer, offset, buffer.length - offset, offset);
+        if (!bytesRead) break;
+        offset += bytesRead;
+      }
+      const after = await fd.stat();
+      if (offset !== before.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs
+        || await realpath(fullPath) !== fullPath) return;
+      const content = utf8.decode(buffer.subarray(0, offset));
+      if (content.includes('\0')) return;
+      return { path, content, ...(before.mode & 0o111 ? { executable: true as const } : {}) };
+    } finally { await fd.close(); }
+  } catch { return undefined; }
+}
+
+async function captureChanges(root: string, git: Git, head: string | undefined, status: string): Promise<TraceRepoChanges> {
+  const readDiff = () => head
+    ? gitWithLimit(git, root, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-relative',
+      '--src-prefix=a/', '--dst-prefix=b/', '--output-indicator-new=+', '--output-indicator-old=-',
+      '--output-indicator-context= ', '--submodule=short', '--ignore-submodules=none', head, '--'])
+    : undefined;
+  const readPaths = () => gitWithLimit(git, root, ['ls-files', '--others', '--exclude-standard', '-z']);
+  const [diff, paths] = await Promise.all([readDiff(), readPaths()]);
+  const changes: TraceRepoChanges = { untracked: [] };
+  const digest = (text: string) => createHash('sha256').update(text).digest('hex');
+  const untrackedDigests = new Map<string, string>();
+  let available = maxChangesBytes - 128;
+  function fits(value: unknown): boolean {
+    const bytes = Buffer.byteLength(JSON.stringify(value)) + 1;
+    if (bytes > available) return false;
+    available -= bytes;
+    return true;
+  }
+  if (diff === undefined || diff.includes('�') || diff.includes('\0')) {
+    changes.incomplete = true;
+  } else {
+    const clean = scrubTraceArtifactText(diff);
+    // Diff markers can interrupt multiline credential detection. Check the
+    // old and new views independently before retaining the scrubbed patch.
+    const oldView = clean.split('\n').filter(line => !line.startsWith('+')).map(line => line.replace(/^[- ]/, '')).join('\n');
+    const newView = clean.split('\n').filter(line => !line.startsWith('-')).map(line => line.replace(/^[+ ]/, '')).join('\n');
+    if (scrubTraceArtifactText(oldView) !== oldView || scrubTraceArtifactText(newView) !== newView || !fits(clean)) {
+      changes.incomplete = true;
+    } else {
+      changes.diff = clean;
+      if (clean !== diff || /^Binary files |^\+Subproject commit .*?-dirty$/m.test(diff)) changes.incomplete = true;
+    }
+  }
+  const untracked = paths?.split('\0').filter(Boolean) ?? [];
+  if (paths === undefined || untracked.length > maxUntrackedPaths) changes.incomplete = true;
+  for (const path of untracked.slice(0, maxUntrackedPaths)) {
+    const file = await readUntrackedText(root, path);
+    if (!file) { changes.incomplete = true; continue; }
+    const content = scrubTraceArtifactText(file.content);
+    if (content !== file.content) changes.incomplete = true;
+    const clean = { ...file, content };
+    if (fits(clean)) {
+      changes.untracked.push(clean);
+      untrackedDigests.set(path, digest(file.content));
+    } else changes.incomplete = true;
+  }
+  // Porcelain status alone stays identical when a dirty file is edited again.
+  // Verify the sampled bytes and the complete path list before calling it a
+  // consistent snapshot.
+  const [current, currentStatus, currentDiff, currentPaths] = await Promise.all([
+    gitWithLimit(git, root, ['rev-parse', 'HEAD']),
+    gitWithLimit(git, root, statusArgs),
+    readDiff(), readPaths(),
+  ]);
+  if (current?.trim() !== head || currentStatus !== status || currentDiff !== diff || currentPaths !== paths) {
+    return { untracked: [], incomplete: true };
+  }
+  for (const file of changes.untracked) {
+    const currentFile = await readUntrackedText(root, file.path);
+    if (!currentFile || currentFile.executable !== file.executable || digest(currentFile.content) !== untrackedDigests.get(file.path)) {
+      return { untracked: [], incomplete: true };
+    }
+  }
+  return changes;
 }
 
 async function captureRepoVersion(root: string, git: Git): Promise<TraceRepoVersion> {
@@ -79,7 +194,7 @@ async function captureRepoVersion(root: string, git: Git): Promise<TraceRepoVers
     gitWithLimit(git, root, ['rev-parse', 'HEAD']),
     gitWithLimit(git, root, ['symbolic-ref', '-q', '--short', 'HEAD']),
     gitWithLimit(git, root, ['config', '--get', 'remote.origin.url']),
-    gitWithLimit(git, root, ['status', '--porcelain=v1', '--untracked-files=normal']),
+    gitWithLimit(git, root, statusArgs),
     gitWithLimit(git, root, ['submodule', 'status', '--recursive']),
   ]);
   const changed = status?.split('\n').filter(Boolean) ?? [];
@@ -92,6 +207,10 @@ async function captureRepoVersion(root: string, git: Git): Promise<TraceRepoVers
       ...(changedPaths.has(match[3]!) ? { dirty: true as const } : {}) });
   }
   const safeRemote = remote ? stripUrlCredentials(remote.trim()) : undefined;
+  const revision = head?.trim();
+  const changes = status !== undefined && changed.length ? await captureChanges(root, git, revision, status).catch((): TraceRepoChanges => ({
+    untracked: [], incomplete: true,
+  })) : undefined;
   return {
     root,
     ...(head?.trim() ? { head: head.trim() } : {}),
@@ -99,25 +218,16 @@ async function captureRepoVersion(root: string, git: Git): Promise<TraceRepoVers
     ...(safeRemote ? { remote: safeRemote } : {}),
     dirty: changed.length > 0,
     changedFiles: changed.length,
+    ...(changes ? { changes } : {}),
     ...(subs.length ? { submodules: subs } : {}),
     // A missing branch only means a detached HEAD; the others mean git failed.
-    ...(!head || status === undefined || submodules === undefined ? { incomplete: true as const } : {}),
+    ...(!head || status === undefined || submodules === undefined || changes?.incomplete ? { incomplete: true as const } : {}),
   };
-}
-
-function captureOnce(root: string, git: Git): Promise<TraceRepoVersion> {
-  let roots = capturing.get(git);
-  if (!roots) capturing.set(git, roots = new Map());
-  const ongoing = roots.get(root);
-  if (ongoing) return ongoing;
-  const capture = captureRepoVersion(root, git).finally(() => roots.delete(root));
-  roots.set(root, capture);
-  return capture;
 }
 
 export async function traceRepoVersion(dir: string | undefined, git: Git = runGit): Promise<TraceRepoVersion | undefined> {
   const root = dir && await repoRoot(dir, git);
-  return root ? captureOnce(root, git) : undefined;
+  return root ? captureRepoVersion(root, git) : undefined;
 }
 
 /**
@@ -128,6 +238,6 @@ export async function traceRepoVersions(dirs: Array<string | undefined>, git: Gi
   const unique = [...new Set(dirs.filter((dir): dir is string => !!dir))].slice(0, 16);
   const roots = await Promise.all(unique.map(dir => repoRoot(dir, git).catch(() => undefined)));
   const distinctRoots = new Set(roots.filter((root): root is string => !!root));
-  const found = await Promise.all([...distinctRoots].map(root => captureOnce(root, git).catch(() => undefined)));
+  const found = await Promise.all([...distinctRoots].map(root => captureRepoVersion(root, git).catch(() => undefined)));
   return found.filter((repo): repo is TraceRepoVersion => !!repo);
 }

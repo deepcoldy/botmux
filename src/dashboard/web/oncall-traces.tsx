@@ -136,10 +136,12 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
   const data = props.usage;
   const [enabled, setEnabled] = useState(!!settings.traceDir);
   const [dir, setDir] = useState(settings.traceDir || suggestOncallTraceDir(settings.workingDir || ''));
+  const [bytedcli, setBytedcli] = useState(settings.traceBytedcli === true);
   const [days, setDays] = useState(settings.traceRetentionDays || 0);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
-  const changed = (enabled ? dir.trim() : '') !== (settings.traceDir || '') || (enabled ? days : 0) !== (settings.traceRetentionDays || 0);
+  const changed = (enabled && bytedcli !== (settings.traceBytedcli === true)) ||
+    (enabled ? dir.trim() : '') !== (settings.traceDir || '') || (enabled ? days : 0) !== (settings.traceRetentionDays || 0);
   async function save() {
     if (busy || (enabled && !dir.trim())) return;
     if (enabled && days && !window.confirm(tr('ocTrace.confirm', { days }))) return;
@@ -147,11 +149,16 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
     setNotice('');
     try {
       const { ok, body } = await write('PUT', endpoint(bot), {
+        ...(enabled && bytedcli !== (settings.traceBytedcli === true) ? { traceBytedcli: bytedcli } : {}),
         traceDir: enabled ? dir.trim() : '', days: enabled ? days : 0, confirmExpiry: enabled && !!days,
       });
       if (!ok || !body?.ok || !body.defaultOncall) {
         setNotice(tr(body?.error === 'control_csrf_invalid' ? 'workspaceAgents.error.control_csrf_invalid'
           : body?.error === 'owner_required' ? 'ocTrace.owner' : 'ocTrace.saveError'));
+        return;
+      }
+      if (enabled && bytedcli !== (settings.traceBytedcli === true) && body.traceBytedcli !== bytedcli) {
+        setNotice(tr('botDefaults.oncallTraceBytedcliUnconfirmed'));
         return;
       }
       props.saved(body.defaultOncall);
@@ -172,6 +179,13 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
         <button type="button" className="btn-sm" data-action="suggest-oncall-trace-dir" disabled={busy}
           onClick={() => setDir(suggestOncallTraceDir(settings.workingDir || ''))}>{tr('botDefaults.oncallTraceDirSuggest')}</button>
       </div>
+      <label className="toggle-row" data-input="oncallTraceBytedcliRow">
+        <input type="checkbox" data-input="oncallTraceBytedcli" checked={bytedcli} disabled={busy}
+          onChange={event => setBytedcli(event.currentTarget.checked)} />
+        <span className="switch" aria-hidden="true" />
+        <span className="toggle-tx"><strong>{tr('botDefaults.oncallTraceBytedcli')}</strong>
+          <small>{tr('botDefaults.oncallTraceBytedcliHelp')}</small></span>
+      </label>
       <div className="oc-storage">
         <span>{tr('ocTrace.retention')}</span>
         <DropdownField dataInput="traceDays" ariaLabel={tr('ocTrace.retention')} value={String(days)} disabled={busy}

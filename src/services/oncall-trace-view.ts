@@ -6,6 +6,7 @@ import type { BotConfig } from '../bot-registry.js';
 import type { Session } from '../types.js';
 import { readBoundedFileSync } from '../utils/bounded-file.js';
 import { maxArtifactBytes, traceLabel } from './oncall-trace-artifact.js';
+import { parseBytedcliTrace } from './oncall-trace-bytedcli.js';
 import { hasManualSessionTitle } from '../core/session-title-content.js';
 import { readTraceOrigin, readTraceSummary, type Report, type Signal } from './oncall-trace-report.js';
 import { stripUrlCredentials } from './oncall-trace-repo.js';
@@ -47,8 +48,10 @@ type Stored = Parameters<typeof withStoredOncallTrace>[1] & Pick<Session, 'larkA
 type Location = { dir: string; path: string };
 
 const managed = {
+  changes: /^[a-f0-9]{64}\.json$/,
+  bytedcli: /^[a-f0-9]{32}-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.json$/,
   inputs: /^[\w-]{1,80}\.json$/,
-  tools: /^[\w-]{1,80}-\d{3}\.json$/,
+  tools: /^[\w-]{1,80}-(?:\d{3,4}|index-[a-f0-9]{32})\.json$/,
   skills: /^[a-f0-9]{64}\.json$/,
   versions: /^(?:repo-)?[a-f0-9]{32}\.json$/,
 };
@@ -242,15 +245,20 @@ function isTraceArtifact(files: Location, name: string): boolean {
     if (!bytes) return false;
     const [group, leaf] = name.split('/');
     const digest = createHash('sha256').update(bytes).digest('hex');
-    if (group === 'skills') return leaf === digest + '.json';
+    if (group === 'skills' || group === 'changes') return leaf === digest + '.json';
     if (group === 'versions' && leaf === digest.slice(0, 32) + '.json') return true;
     let data;
     try { data = JSON.parse(bytes.toString()); } catch { return false; }
     if (data?.schemaVersion !== 1) return false;
     if (group === 'versions') return leaf.startsWith('repo-') && Array.isArray(data.repos);
+    if (group === 'bytedcli') return typeof data.turnId === 'string' && !!parseBytedcliTrace(data);
+    if (group === 'tools' && Array.isArray(data.toolFiles)) {
+      const hash = createHash('sha256').update(JSON.stringify(data)).digest('hex').slice(0, 32);
+      return typeof data.turnId === 'string' && leaf.endsWith('-index-' + hash + '.json');
+    }
     if (typeof data.turnId !== 'string' || typeof data.truncated !== 'boolean' || !Number.isFinite(Date.parse(data.at))) return false;
     if (group === 'inputs') return typeof data.text === 'string' && ['dispatch', 'transcript'].includes(data.source);
-    return group === 'tools' && typeof data.callId === 'string' && typeof data.toolName === 'string' &&
+    return group === 'tools' && (data.callId === undefined || typeof data.callId === 'string') && typeof data.toolName === 'string' &&
       leaf.endsWith('-' + String(data.seq).padStart(3, '0') + '.json');
   } finally { closeSync(fd); }
 }

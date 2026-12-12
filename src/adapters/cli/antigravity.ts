@@ -20,7 +20,7 @@ import type { CliAdapter, PtyHandle, SubmitRecheckResult, StructuredBridgeSpec }
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { discoverAntigravitySessions } from '../../services/resumable-session-discovery.js';
 import { findAntigravityConversationId, findAntigravityConversationIdByPid } from '../../services/antigravity-discovery.js';
-import { antigravityLiveBinaryIsOnDisk } from '../../services/antigravity-live-binary.js';
+import { antigravityLiveBinaryIsOnDiskReady } from '../../services/antigravity-live-binary.js';
 import { AntigravitySessionLog, forkAntigravitySession } from '../../services/antigravity-session-fork.js';
 import {
   drainAntigravityTranscript,
@@ -1312,8 +1312,17 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         // One answer per launch: the surviving process tree does not change.
         const diskVersion = reattachPasteProofVersion;
         reattachPasteProofVersion = undefined;
-        bracketedPasteSupported = supportsAntigravityBracketedPaste(diskVersion)
-          && antigravityLiveBinaryIsOnDisk(pty.cliPid, (cachedBin ??= resolveCommand(rawBin)));
+        if (supportsAntigravityBracketedPaste(diskVersion)) {
+          // Bounded retry absorbs a transient procfs snapshot miss (a loaded
+          // host can make /proc/<pid>/exe momentarily unreadable while the
+          // process is in execve or being scheduled). A definitive identity
+          // mismatch still answers false immediately: the security boundary
+          // is unchanged and the caller keeps the conservative line path.
+          const cliPid = pty.cliPid;
+          bracketedPasteSupported = await antigravityLiveBinaryIsOnDiskReady(
+            cliPid, (cachedBin ??= resolveCommand(rawBin)),
+          );
+        }
       }
       if (bracketedPasteSupported) {
         // ESC can terminate a paste frame and turn payload into live keys.
