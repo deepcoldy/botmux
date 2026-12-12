@@ -35279,7 +35279,12 @@ function schedulePostTerminalFenceRecheck(reason: string): void {
         return;
       }
       if (!target || backend !== target || generation !== cliSpawnGeneration
-        || cliRestartInProgress || !currentPostTerminalInputFence()) return;
+        || cliRestartInProgress) return;
+      // An input-admission check may have verified and cleared the fence while
+      // this recheck awaited the renderer. That path can return early when no
+      // input is queued and therefore does not publish the owed prompt-ready.
+      // Never treat the missing fence alone as stale: the checks below re-prove
+      // both the absence of a live successor and the current composer.
       if (bridgeJsonlPath) {
         try { bridgeDrainAndMaybeEmit(); } catch (err: any) { log(`Bridge emit error: ${err.message}`); }
       }
@@ -35288,6 +35293,13 @@ function schedulePostTerminalFenceRecheck(reason: string): void {
       }
       if (backend !== target || generation !== cliSpawnGeneration) return;
       if (postTerminalPromptFenceHolds('external', target)) return;
+      // The composer check above only recognizes transcript-backed successors.
+      // OSC-only native work may coexist with a static empty composer and must
+      // remain input-admissible, but firing idle here would erase its working
+      // hold and publish the predecessor's deferred ready. The retired fence
+      // still permits follow-up admission; the native terminal owns readiness.
+      if (structuredBridgeIs('traex') && !lastInitConfig?.adoptMode
+        && traexNativeContinuationActive()) return;
       log(`${cliName()} post-terminal composer verified on static screen (${reason})`);
       // Publish through the detector's idle edge when the fence rejection
       // reset() it: markIdle re-arms busyTransitionArmed, so a later local

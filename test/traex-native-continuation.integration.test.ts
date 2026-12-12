@@ -202,6 +202,9 @@ if (process.argv[2] === 'app-server') {
 
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
+    // Append task_complete at the exact OSC-idle callback boundary. Polling for
+    // this log usually misses the renderer-await window and tests another path.
+    let completeMainOnProgramStatusIdle: (() => void) | undefined;
     const spawnOptions: SpawnOptions = {
       cwd: resolve('.'),
       env: {
@@ -219,7 +222,14 @@ if (process.argv[2] === 'app-server') {
     const child = spawnNodeTsScript(resolve('src/worker.ts'), [], spawnOptions);
     children.add(child);
     child.on('message', raw => messages.push(raw as WorkerToDaemon));
-    child.stdout?.on('data', chunk => logs.push(chunk.toString()));
+    child.stdout?.on('data', chunk => {
+      logs.push(chunk.toString());
+      if (chunk.toString().includes('Prompt detected (idle) source=program-status') && completeMainOnProgramStatusIdle) {
+        const callback = completeMainOnProgramStatusIdle;
+        completeMainOnProgramStatusIdle = undefined;
+        callback();
+      }
+    });
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
 
     // Compact stage state attached to every timeout error so a saturated-CI
@@ -293,11 +303,29 @@ if (process.argv[2] === 'app-server') {
     appendFileSync(
       rolloutPath,
       line({ timestamp: new Date().toISOString(), type: 'event_msg', payload: { type: 'task_started', turn_id: t1, root_turn_id: t1 } })
-        + line({ timestamp: new Date().toISOString(), type: 'event_msg', payload: { type: 'user_message', message: submittedMain, images: [], local_images: [], turn_id: t1 } })
-        + line({ timestamp: new Date().toISOString(), type: 'event_msg', payload: { type: 'task_complete', turn_id: t1, last_agent_message: 'subagent started' } }),
+        + line({ timestamp: new Date().toISOString(), type: 'event_msg', payload: { type: 'user_message', message: submittedMain, images: [], local_images: [], turn_id: t1 } }),
     );
     const readyBeforeT1End = messages.filter(m => m.type === 'prompt_ready').length;
+    // Deterministic #4856 ordering: OSC done + the static composer reach the
+    // worker first; task_complete lands only after the OSC idle handler starts.
+    // Its input flush then clears the fence while the static ready recheck is
+    // still waiting for the same renderer, without any subsequent PTY redraw.
+    const logsBeforeComposer1 = logs.length;
+    completeMainOnProgramStatusIdle = () => {
+      appendFileSync(
+        rolloutPath,
+        line({ timestamp: new Date().toISOString(), type: 'event_msg', payload: { type: 'task_complete', turn_id: t1, last_agent_message: 'subagent started' } }),
+      );
+    };
     writeFileSync(triggerPath, 'composer-1');
+    await waitFor(
+      child,
+      () => logs.slice(logsBeforeComposer1).some(line => line.includes('Prompt detected (idle) source=program-status')),
+      logs,
+      'OSC done and composer idle handler entered',
+      STAGE_TIMEOUT_MS,
+      stageSnapshot,
+    );
     await waitFor(
       child,
       () => messages.some(m => m.type === 'turn_terminal' && m.turnId === 'om_main' && m.status === 'completed')
