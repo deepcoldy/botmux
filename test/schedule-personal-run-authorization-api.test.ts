@@ -38,6 +38,17 @@ const write = (input: unknown) => (personal as any).updateSchedulePersonalRunAut
 const input = (enabled: boolean) => ({ ...store.personalRunAuthorization(APP, 'task001')!, enabled });
 
 describe('authenticated scheduled personal authorization service', () => {
+  it('projects usable mixed authorization, retained revocation, and no delegated entry',()=>{
+    const record=store.getRecord(APP,'task001')!;
+    expect((personal as any).schedulePersonalRunAuthorizationMode(record,policy)).toBe('mixed');
+    expect((personal as any).schedulePersonalRunAuthorizationMode(record,{...policy,enabled:false})).toBeUndefined();
+    const saved=store.personalRunAuthorization(APP,'task001')!;
+    store.setPersonalRunAuthorization(APP,'task001',{enabled:true,actor:ACTOR,taskKey:saved.taskKey,expectedRevision:saved.revision});
+    const granted=store.getRecord(APP,'task001')!;
+    expect((personal as any).schedulePersonalRunAuthorizationMode(granted,{...policy,enabled:false})).toBe('revoke-only');
+    expect((personal as any).schedulePersonalRunAuthorizationMode({...granted,kind:'delegated'},policy)).toBeUndefined();
+    expect((personal as any).schedulePersonalRunAuthorizationMode(undefined,policy)).toBeUndefined();
+  });
   it('projects safe status without exposing actor identifiers or credentials', async () => {
     const result = await view();
     expect(result).toMatchObject({ status: 200, body: { ok: true, authorization: { enabled: false, canEnable: true } } });

@@ -35,6 +35,48 @@ function change(enabled: boolean, actor = ACTOR, saved = snapshot()) {
 }
 
 describe('personal bytedcli authorization for ordinary scheduled tasks', () => {
+  it('creates a trusted creator grant atomically with a new task and persists it', () => {
+    const created = task({ id:'auto0001' });
+    (store.createDirect as any)(created, undefined, ACTOR);
+    expect(store.getRecord(APP, created.id)).toMatchObject({ runScopes:['bytedcli'],credentialOpenId:ACTOR.openId });
+    const saved=store.personalRunAuthorization(APP,created.id);
+    store.close(); store=ScheduleAuthorityStore.open(root);
+    expect(store.personalRunAuthorization(APP,created.id)).toEqual(saved);
+    const db=openDatabaseSyncOrThrow(join(root,'schedule-authority.sqlite'));
+    try { expect(db.prepare('SELECT action FROM schedule_personal_run_authorization_audit WHERE task_id=?').all(created.id))
+      .toEqual([{action:'grant'}]); } finally { db.close(); }
+  });
+  it('does not automatically restore a revoked grant when the create request is replayed', () => {
+    const created=task({id:'auto0001'});
+    (store.createDirect as any)(created,undefined,ACTOR);
+    let saved=store.personalRunAuthorization(APP,created.id)!;
+    expect(saved.enabled).toBe(true);
+    store.setPersonalRunAuthorization(APP,created.id,{enabled:false,taskKey:saved.taskKey,expectedRevision:saved.revision});
+    saved=store.personalRunAuthorization(APP,created.id)!;
+    (store.createDirect as any)(created,undefined,ACTOR);
+    expect(store.personalRunAuthorization(APP,created.id)).toEqual(saved);
+    expect(saved.enabled).toBe(false);
+  });
+  it('rolls back both task and default grant when its audit write fails', () => {
+    const created=task({id:'auto0001'}),db=openDatabaseSyncOrThrow(join(root,'schedule-authority.sqlite'));
+    try {
+      db.exec(`CREATE TRIGGER fail_default_grant BEFORE INSERT ON schedule_personal_run_authorization_audit
+        BEGIN SELECT RAISE(ABORT,'default_grant_audit_failed'); END;`);
+      expect(()=>(store.createDirect as any)(created,undefined,ACTOR)).toThrow('default_grant_audit_failed');
+      store.close(); store=ScheduleAuthorityStore.open(root);
+      expect(store.getRecord(APP,created.id)).toBeUndefined();
+      expect(db.prepare('SELECT task_id FROM schedule_personal_run_authorizations WHERE task_id=?').all(created.id)).toEqual([]);
+      db.exec('DROP TRIGGER fail_default_grant;');
+      (store.createDirect as any)(created,undefined,ACTOR);
+      expect(store.personalRunAuthorization(APP,created.id)?.enabled).toBe(true);
+    } finally {db.close();}
+  });
+  it.each([{...ACTOR,larkAppId:'cli_other'},{...ACTOR,openId:'ou_other',unionId:'on_other'}])
+    ('rejects an invalid default creator grant without publishing the task: %j',actor=>{
+      const created=task({id:'auto0001'});
+      expect(()=>(store.createDirect as any)(created,undefined,actor)).toThrow();
+      expect(store.getRecord(APP,created.id)).toBeUndefined();
+    });
   it('starts disabled without borrowing the creator credential', () => {
     expect(snapshot()).toMatchObject({ enabled: false, revision: null });
     expect(store.getRecord(APP, 'personal01')).toMatchObject({ runScopes: [] });

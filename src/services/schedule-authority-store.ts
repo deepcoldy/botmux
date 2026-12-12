@@ -21,7 +21,7 @@ import { cleanupBackgroundJobHome } from './bytedcli-home.js';
 import { isAutoCompletedSchedule } from './schedule-until-done.js';
 import { scheduledTaskRunAs } from '../core/schedule-run-as.js';
 import { isSchedulePersonalRunAuthorizationRevision, schedulePersonalRunAuthorizationTaskKey, type SchedulePersonalRunAuthorizationSnapshot,
-  type SchedulePersonalRunAuthorizationUpdate } from '../core/schedule-personal-run-authorization.js';
+  type SchedulePersonalRunAuthorizationUpdate, type SchedulePersonalRunActor } from '../core/schedule-personal-run-authorization.js';
 import { reserveManagedDirectories } from './managed-directory-retention.js';
 
 export type ScheduleAuthorityKind = 'legacy' | 'direct' | 'delegated';
@@ -580,7 +580,8 @@ export class ScheduleAuthorityStore {
       .run(revision, appId, taskId, grant.taskKey, now);
   }
 
-  createDirect(task: ScheduledTask, turn?: { turnId: string; maxTasksPerTurn: number; maxLiveTasksPerOwner?: number }): ScheduledTask {
+  createDirect(task: ScheduledTask, turn?: { turnId: string; maxTasksPerTurn: number; maxLiveTasksPerOwner?: number },
+    personalRunActor?: SchedulePersonalRunActor): ScheduledTask {
     const appId = task.larkAppId;
     if (typeof appId !== 'string' || !appId) {
       throw new Error('schedule_authority_app_required');
@@ -645,6 +646,21 @@ export class ScheduleAuthorityStore {
         appId, task.id, stateFor(task), JSON.stringify(task), taskHash(task),
         task.ownerOpenId ?? null, task.ownerUnionId ?? null, turn?.turnId ?? null, now, now,
       );
+      if (personalRunActor) {
+        const actor = personalRunActor, runAs = scheduledTaskRunAs(task, appId);
+        if (actor.larkAppId !== appId || !/^ou_[A-Za-z0-9_-]+$/.test(actor.openId)
+          || !/^on_[A-Za-z0-9_-]+$/.test(actor.unionId) || runAs?.larkAppId !== appId
+          || actor.unionId !== runAs.unionId || (runAs.openId && actor.openId !== runAs.openId)) {
+          throw new Error('schedule_personal_auth_person_mismatch');
+        }
+        const revision = randomUUID(), taskKey = schedulePersonalRunAuthorizationTaskKey(task);
+        this.db.prepare(`INSERT INTO schedule_personal_run_authorizations
+          (app_id, task_id, enabled, revision, actor_open_id, actor_union_id, task_key, updated_at)
+          VALUES (?, ?, 1, ?, ?, ?, ?, ?)`).run(appId, task.id, revision, actor.openId, actor.unionId, taskKey, now);
+        this.db.prepare(`INSERT INTO schedule_personal_run_authorization_audit
+          (revision, app_id, task_id, action, operator_union_id, task_key, created_at)
+          VALUES (?, ?, ?, 'grant', ?, ?, ?)`).run(revision, appId, task.id, actor.unionId, taskKey, now);
+      }
       this.db.exec('COMMIT;');
       return task;
     } catch (error) {

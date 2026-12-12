@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { build } from 'esbuild';
 import { chromium, type Browser, type Page } from 'playwright';
 import { beforeAll, afterAll, beforeEach, afterEach, describe, expect, it } from 'vitest';
+import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 
 // 非文本断言：真实 TSX 和 CSS 交给 Chromium，验证操作与布局。
 describe('schedule personal execution consent dialog', () => {
@@ -12,8 +13,19 @@ describe('schedule personal execution consent dialog', () => {
       import { createRoot } from 'react-dom/client';
       import { createDashboardTranslator } from './src/dashboard/web/i18n.ts';
       import { SchedulePersonalRunAuthorizationDialog } from './src/dashboard/web/schedule-personal-run-authorization.tsx';
+      import { SchedulesPage } from './src/dashboard/web/schedules-page.tsx';
+      import { store } from './src/dashboard/web/store.ts';
       const key = id => 'sha256:' + (id === 'task01' ? 'a' : 'b').repeat(64);
       window.calls = []; window.pendingReads = []; window.holdReads = false;
+      window.mountScheduleList = () => {
+        const base={schedule:'every 1h',parsed:{kind:'interval',display:'every 1h'},enabled:true,prompt:'query',larkAppId:'cli_task',chatId:'oc_task'};
+        store.replaceSnapshot([], [
+          {...base,id:'mixed',name:'Mixed task',personalRunAuthorizationMode:'mixed'},
+          {...base,id:'native',name:'Native task'},
+          {...base,id:'old-grant',name:'Retained grant',personalRunAuthorizationMode:'revoke-only'},
+        ]);
+        createRoot(document.getElementById('list')).render(<SchedulesPage />);
+      };
       window.authorization = {enabled:false,revision:null,taskKey:key('task01'),canEnable:true,canDisable:false};
       window.fetch = async (input, init = {}) => {
         const method = init.method || 'GET';
@@ -44,7 +56,7 @@ describe('schedule personal execution consent dialog', () => {
   beforeEach(async () => {
     page = await browser.newPage({viewport:{width:720,height:800}});
     page.setDefaultTimeout(5000);
-    await page.setContent('<meta name="botmux-csrf" content="test-ticket"><div id="root"></div>');
+    await page.setContent('<meta name="botmux-csrf" content="test-ticket"><div id="root"></div><div id="list"></div>');
     await page.addStyleTag({content:readFileSync('src/dashboard/web/style.css','utf8')});
     await page.addScriptTag({content:script});
     await page.locator('dialog[open]').waitFor();
@@ -110,5 +122,19 @@ describe('schedule personal execution consent dialog', () => {
     expect(box!.width).toBeLessThanOrEqual(390); expect(box!.height).toBeLessThanOrEqual(600);
     expect(await page.locator('dialog').evaluate(e => e.scrollWidth <= e.clientWidth)).toBe(true);
     await page.screenshot({path:'/tmp/botmux-schedule-personal-authorization.png'});
+  });
+  it('shows authorization only for mixed mode and retains an explicit revocation entry',async()=>{
+    await page.locator('[data-action="personal-auth-close"]').click();
+    await page.evaluate(()=>(window as any).mountScheduleList());
+    await page.locator('.schedule-list-row[data-id="native"]').waitFor();
+    expect(await page.locator('.schedule-list-row[data-id="mixed"] [data-action="personal-run-authorization"]').count()).toBe(1);
+    expect(await page.locator('.schedule-list-row[data-id="native"] [data-action="personal-run-authorization"]').count()).toBe(0);
+    const retained=page.locator('.schedule-list-row[data-id="old-grant"] [data-action="personal-run-authorization"]');
+    expect(await retained.count()).toBe(1);
+    expect(await retained.textContent()).toBe(createDashboardTranslator('zh')('schedules.personalAuth.revoke'));
+    await page.setViewportSize({width:720,height:1100});
+    await expect.poll(()=>page.locator('dialog[open]').count()).toBe(0);
+    await page.evaluate(()=>document.getAnimations().forEach(a=>{try{a.finish();}catch{}}));
+    await page.screenshot({path:'/tmp/botmux-schedule-authorization-modes.png',fullPage:true});
   });
 });

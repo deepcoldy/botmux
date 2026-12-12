@@ -205,6 +205,9 @@ describe('redactSchedulesForPublic', () => {
       personalRunAuthorization: { enabled: true } }]) as any[];
     expect(row).toEqual({ id: 'task', name: 'query' });
   });
+  it('does not expose a retained grant through the revocation-only mode',()=>{
+    expect(redactSchedulesForPublic([{id:'task',personalRunAuthorizationMode:'revoke-only'}])).toEqual([{id:'task'}]);
+  });
   it('strips prompt, workingDir, and executable precondition material for anonymous visitors', () => {
     const out = redactSchedulesForPublic(sampleSchedules()) as any[];
     expect(out[0]).not.toHaveProperty('prompt');

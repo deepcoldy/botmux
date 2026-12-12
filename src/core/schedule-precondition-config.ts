@@ -72,8 +72,9 @@ export function createTaskWithOptionalPrecondition(
   params: ScheduleCreateParams,
   appId: string,
   precondition?: SchedulePreconditionCreateInput,
+  audit?: Parameters<typeof scheduler.addTask>[1],
 ): ScheduledTask {
-  if (precondition === undefined) return scheduler.addTask(params);
+  if (precondition === undefined) return scheduler.addTask(params, audit);
   if (params.chatIds !== undefined) {
     const targets = scheduleStore.normalizeScheduleChatTargets(params);
     scheduler.assertScheduleChatTargetLimit(targets.chatIds ?? [targets.chatId]);
@@ -101,7 +102,7 @@ export function createTaskWithOptionalPrecondition(
         ...params,
         id,
         preconditionRef: staged.preconditionRef,
-      });
+      }, audit);
       if (task.preconditionRef !== staged.preconditionRef) {
         throw new Error('schedule_precondition_id_collision');
       }

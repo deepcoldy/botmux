@@ -934,7 +934,7 @@ import { stopAllMeegoPollers } from './services/meego-auth.js';
 import { allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId, isUnattendedIdentityTurnId } from './core/workflow-event-turn.js';
 import { resolveRunAs } from './core/run-as.js';
 import { capabilityOn, delegatesOnMention, dispatchOnlyToolsForTurn, TRIGGER_USER_AUTH_TOOLS } from './services/trigger-user-auth.js';
-import { capabilityOfTool } from './core/identity-policy.js';
+import { capabilityOfTool, bytecloudBrokerEnabled } from './core/identity-policy.js';
 import { triggerSessionTurn, reconcileIdempotencyLeasesOnBoot, convergeIdempotentAsyncTurnOnWorkerExit, externalEventOpensOwnTopic } from './core/trigger-session.js';
 import {
   runIdempotencyFailClose,
@@ -12562,6 +12562,10 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
             } : {}),
           },
           creatingTurn: { sessionId: ds.session.sessionId, turnId },
+          ...(directHuman && bytecloudBrokerEnabled(getBot(ds.larkAppId).config.triggerUserAuth)
+            && canOperate(ds.larkAppId, task.chatId, controlOpenId, controlUnionId)
+            ? { personalRunAuthorizationActor: { larkAppId: ds.larkAppId,
+              openId: controlOpenId, unionId: controlUnionId } } : {}),
         });
       } catch (error) {
         if (error instanceof Error && error.message === 'schedule_direct_task_limit') {

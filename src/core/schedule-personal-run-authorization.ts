@@ -47,6 +47,15 @@ export interface SchedulePersonalRunAuthorizationView extends SchedulePersonalRu
   canDisable: boolean;
   reason?: SchedulePersonalRunAuthorizationReason;
 }
+
+/** The ordinary-task entry offers grants only in mixed mode, and still lets
+ * operators retire an existing grant after the bot changes modes. */
+export function schedulePersonalRunAuthorizationMode(record: ScheduleAuthorityRecord | undefined,
+  policy: TriggerUserAuthConfig | null | undefined): 'mixed' | 'revoke-only' | undefined {
+  if (!record || record.state === 'revoked' || record.kind === 'delegated') return;
+  if (bytecloudBrokerEnabled(policy)) return 'mixed';
+  return record.runScopes.includes('bytedcli') ? 'revoke-only' : undefined;
+}
 export interface SchedulePersonalRunAuthorizationDependencies {
   appId: string;
   record(id: string): ScheduleAuthorityRecord | undefined;

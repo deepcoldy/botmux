@@ -63,6 +63,17 @@ function broker(wait = Promise.resolve()) {
 }
 
 describe('independent persistence and timing attacks', () => {
+  it('uses default creator authorization for actor commands while machine reads still omit the actor',async()=>{
+    store.rollbackUnpublishedDirectCreate(APP,'review01');
+    store.createDirect(task(),undefined,ACTOR);
+    const b=broker();
+    const machine=await b.resolve(parseBytedcliOperation(['codebase','repo','list']));
+    expect(machine).toMatchObject({ok:true});
+    if(machine.ok)expect(machine.authority.actor).toBeUndefined();
+    expect(b.lookups()).toBe(0);
+    expect(await b.resolve()).toMatchObject({ok:true,authority:{actor:{credentialOpenId:ACTOR.openId}}});
+    expect(b.lookups()).toBe(1);
+  });
   it('only explicit grant enables real broker actor; machine read does not lookup the actor', async () => {
     const b = broker();
     expect(await b.resolve()).toMatchObject({ ok: false, errorCode: 'actor_required' });

@@ -1455,9 +1455,10 @@ function ScheduleRowCard(props: {
             />
           </div>
           <div className="schedule-actions-group schedule-actions-secondary">
-            {props.onAuthorize && <button type="button" className="schedule-action-button"
+            {props.onAuthorize && s.personalRunAuthorizationMode && <button type="button" className="schedule-action-button"
               data-action="personal-run-authorization" disabled={props.batchBusy}
-              onClick={() => props.onAuthorize?.(s)}>{tr('schedules.personalAuth.title')}</button>}
+              onClick={() => props.onAuthorize?.(s)}>{tr(s.personalRunAuthorizationMode === 'revoke-only'
+                ? 'schedules.personalAuth.revoke' : 'schedules.personalAuth.title')}</button>}
             <button
               type="button"
               className="schedule-action-button schedule-clone-button"
