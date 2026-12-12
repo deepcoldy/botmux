@@ -397,6 +397,7 @@ import { spawnHasStartupWork } from './core/initial-native-rename.js';
 import { validateCodexConfigHome } from './services/codex-config-home.js';
 import { botInjectedEnv, buildSessionChildEnv } from './core/env-policy.js';
 import { planChildSpawnEnv } from './core/child-spawn-env.js';
+import { prepareBytedcliTracePath } from './services/oncall-trace-bytedcli.js';
 import { claudeAdvisorRejectedModel, isExplicitClaudeAdvisorRejection, resolveClaudeAdvisorLaunch } from './services/claude-advisor-session.js';
 import { DSH_TUI_RESUME_ENV_KEYS, dshTuiResumeScope } from './core/dsh-tui-env.js';
 import { envPolicyRequiresColdStart, readEnvPolicyStamp, writeEnvPolicyStamp } from './services/env-policy-stamp.js';
@@ -1089,7 +1090,7 @@ import { CodexSubagentLimitTracker } from './services/codex-subagent-limit-track
 import { bridgeTurnOutcome, createUsageLimitTracker } from './utils/usage-limit-tracker.js';
 import { DirectSubmitBindingTracker } from './services/direct-submit-binding.js';
 import { uploadImageBuffer } from './utils/lark-upload.js';
-import { applyOncallTraceDirEnv, applySessionOwnerEnv, execEntriesWithCliIdentityShell, isCliIdentityPath, isManagedBotHomeQoderPath, redactChildEnv, scrubClaudeSessionMarkerEnv, scrubSessionCliHomeEnv } from './utils/child-env.js';
+import { applyOncallBytedcliTraceBinEnv, applyOncallTraceDirEnv, applySessionOwnerEnv, execEntriesWithCliIdentityShell, isCliIdentityPath, isManagedBotHomeQoderPath, redactChildEnv, scrubClaudeSessionMarkerEnv, scrubSessionCliHomeEnv } from './utils/child-env.js';
 import {
   combineSubmitCurrentFences,
   decideSubmitConfirmationAction,
@@ -2183,6 +2184,68 @@ async function codexLaunchReasoningEffort(
   return decision.effort;
 }
 
+function sessionBytedcliTracePath(
+  cfg: Extract<DaemonToWorker, { type: 'init' }>,
+  env: { PATH?: string; BOTMUX_DAEMON_IPC_PORT?: string },
+  sessionTemp: () => string,
+): string | undefined {
+  // Keep the broker and identity-bound command authoritative.
+  if (!cfg.oncallTraceBytedcli || !cfg.oncallTraceDir || cfg.protectedResults || cfg.bytedcliContainment
+    || capabilityOn(cfg.triggerUserAuth, 'bytecloud') || cfg.adoptMode || cfg.envUnset?.includes('PATH')
+    || !parseDaemonIpcPort(env.BOTMUX_DAEMON_IPC_PORT)) return undefined;
+  try {
+    return prepareBytedcliTracePath(sessionTemp(), dirname(fileURLToPath(import.meta.url)), env.PATH ?? '');
+  } catch {
+    log('[oncall-trace] bytedcli capture wrapper unavailable');
+    return undefined;
+  }
+}
+
+function applySpawnOncallBytedcliTracePath(
+  cfg: Extract<DaemonToWorker, { type: 'init' }>,
+  perBotInjectEnv: NodeJS.ProcessEnv,
+  childEnv: NodeJS.ProcessEnv,
+  sessionScratchDir: string,
+  opts: {
+    willReattachPersistent: boolean; remoteBackend: boolean; loopbackShared: boolean; launchPath?: string;
+    traceEnv?: NodeJS.ProcessEnv;
+  },
+): string | undefined {
+  const expectedLaunchPath = opts.launchPath;
+  applyOncallBytedcliTraceBinEnv(perBotInjectEnv);
+  applyOncallBytedcliTraceBinEnv(childEnv);
+  if (opts.traceEnv) applyOncallBytedcliTraceBinEnv(opts.traceEnv);
+  if (!cfg.oncallTraceBytedcli || opts.willReattachPersistent || opts.remoteBackend || !opts.loopbackShared) {
+    return expectedLaunchPath;
+  }
+  const currentPath = perBotInjectEnv.PATH ?? childEnv.PATH;
+  const tracePath = sessionBytedcliTracePath(cfg, {
+    PATH: currentPath, BOTMUX_DAEMON_IPC_PORT: childEnv.BOTMUX_DAEMON_IPC_PORT,
+  }, () => sessionScratchDir);
+  if (!tracePath) return expectedLaunchPath;
+  const traceBinDir = tracePath.split(delimiter)[0]!;
+  perBotInjectEnv.PATH = tracePath;
+  applyOncallBytedcliTraceBinEnv(perBotInjectEnv, traceBinDir);
+  applyOncallBytedcliTraceBinEnv(childEnv, traceBinDir);
+  if (opts.traceEnv) {
+    // TraeX/codex can set an explicit tool-shell PATH instead of inheriting
+    // the pane value. Keep the same trace -> identity -> original ordering.
+    if (opts.traceEnv.PATH !== undefined) {
+      opts.traceEnv.PATH = [traceBinDir,
+        ...opts.traceEnv.PATH.split(delimiter).filter(part => part !== traceBinDir)].join(delimiter);
+    }
+    applyOncallBytedcliTraceBinEnv(opts.traceEnv, traceBinDir);
+  }
+  // Identity wrappers may already have prepended their own directory. Accept
+  // the trace prepend only when the authorized trigger PATH remains the tail;
+  // an unrelated harness rewrite must still fail the final env equality check.
+  if (expectedLaunchPath !== undefined && currentPath !== undefined
+    && (currentPath === expectedLaunchPath || currentPath.endsWith(`:${expectedLaunchPath}`))) {
+    return tracePath;
+  }
+  return expectedLaunchPath;
+}
+
 async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): Promise<EngageOutcome> {
   if (cfg.bytedcliContainment && cfg.codexRpcInput) throw new Error('ByteCloud broker refuses host-side RPC model execution');
   followBotTraeHome(cfg);
@@ -2253,7 +2316,8 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     // falls back to the default provider. Re-sanitized (crossed IPC).
     Object.assign(engineEnv, botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy));
     // Merge request overrides before applying host-owned runtime and session identity rules.
-    Object.assign(engineEnv, validatedLaunchEnv(cfg));
+    const launchEnv = validatedLaunchEnv(cfg);
+    Object.assign(engineEnv, launchEnv);
     delete engineEnv.TRAEX_CODE_MODE_HOST_PATH;
     applySessionTagPathEnv(engineEnv, cfg.sessionTag);
     if (cfg.promptInjection === 'none') clearBotmuxPromptEnv(engineEnv);
@@ -2310,6 +2374,15 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
       sessionId: cfg.sessionId, appId: cfg.larkAppId, brand: cfg.brand, userNative: larkUserNative(cfg.triggerUserAuth) });
     const protectedKeys = protectedMcpRedactedEnvKeys(cfg.protectedMcpPolicy);
     for (const key of protectedKeys) delete engineEnv[key];
+    applyOncallBytedcliTraceBinEnv(engineEnv);
+    if (cfg.oncallTraceBytedcli) {
+      const tracePath = sessionBytedcliTracePath(cfg, engineEnv,
+        () => ensureSessionTempDir(process.env.SESSION_DATA_DIR ?? config.session.dataDir, cfg.sessionId));
+      if (tracePath) {
+        engineEnv.PATH = tracePath;
+        applyOncallBytedcliTraceBinEnv(engineEnv, tracePath.split(delimiter)[0]);
+      }
+    }
     // The app-server stamps the level only on a fresh thread/start (a resume
     // sends none and restores the thread's own); judge it with this
     // app-server's binary and env before it gets there.
@@ -47821,6 +47894,17 @@ async function spawnCliBody(
       denyPaths,
     });
   })();
+  // Codex/TraeX serialize shellSubprocessEnv into buildArgs synchronously.
+  // Establish the trace locator and explicit tool-shell PATH before that read.
+  void applySpawnOncallBytedcliTracePath(cfg, perBotInjectEnv, {
+    PATH: buildArgsBaseEnv.PATH, BOTMUX_DAEMON_IPC_PORT: process.env.BOTMUX_DAEMON_IPC_PORT,
+  }, sessionScratchDir, {
+    willReattachPersistent,
+    remoteBackend: isRemoteBackendType(effectiveBackendType),
+    loopbackShared: spawnNetworkShape.loopbackShared,
+    launchPath: launchEnv?.PATH,
+    traceEnv: identityShellEnv,
+  });
   const args = cliAdapter.buildArgs({
     sessionId: effectiveAdapterSessionId,
     resume: effectiveResume,
@@ -48572,6 +48656,15 @@ async function spawnCliBody(
       perBotInjectEnv.SHELL = childEnv.SHELL!;
     }
   }
+  // Reassert the pane ordering after the identity wrapper's own prepend. The
+  // earlier call above already covered buildArgs' serialized shell environment.
+  const expectedLaunchPath = applySpawnOncallBytedcliTracePath(cfg, perBotInjectEnv, childEnv, sessionScratchDir, {
+    willReattachPersistent,
+    remoteBackend: isRemoteBackendType(effectiveBackendType),
+    loopbackShared: spawnNetworkShape.loopbackShared,
+    launchPath: launchEnv?.PATH,
+    traceEnv: identityShellEnv,
+  });
   const perBotInjectKeys = Object.keys(perBotInjectEnv);
   if (perBotInjectKeys.length) log(`Injecting ${perBotInjectKeys.length} per-bot env var(s): ${perBotInjectKeys.join(', ')}`);
   const hermesUsesBotmuxSessionProfile = basename(effectiveCliPathOverride ?? '') === 'hermes-botmux-session';
@@ -50830,7 +50923,8 @@ async function spawnCliBody(
       scrubBytedcliBrokerEnv(childEnv, true);
       scrubBytedcliBrokerEnv(perBotInjectEnv);
     }
-    if (launchEnv && Object.entries(launchEnv).some(([key, value]) => perBotInjectEnv[key] !== value)) {
+    if (launchEnv && Object.entries(launchEnv).some(([key, value]) =>
+      perBotInjectEnv[key] !== (key === 'PATH' ? expectedLaunchPath : value))) {
       throw new Error('Trigger environment overrides conflict with the harness launch configuration');
     }
     const protectedSpawnEnvKeys = [

@@ -6,7 +6,7 @@ import type { ResolvedTranscriptPath } from './transcript-resolver.js';
 const scanBytes = 16 * 1024 * 1024;
 const lineBytes = 4 * 1024 * 1024;
 const maxBufferedTurns = 32;
-export const maxTraceTools = 100;
+const maxTraceTools = 256;
 const noFollow = constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
 export type ArtifactCursor = {
@@ -18,13 +18,14 @@ export type ArtifactCursor = {
 };
 type NativeCall = { callId: string; toolName: string; input: unknown; output?: unknown; status: 'ok' | 'error' | 'pending' };
 type NativePrompt = { id?: string; text: string };
-type NativeTurn = { from: number; prompt?: NativePrompt; calls: NativeCall[]; truncated?: boolean };
+type NativeTurn = { from: number; prompt?: NativePrompt; calls: NativeCall[]; omitted: number };
 type TraceSnapshot = { end: ArtifactCursor; from: number; bytes?: Buffer };
 export type TranscriptArtifacts = {
   cursor: ArtifactCursor;
   prompt?: string;
   tools: NativeCall[];
   truncated: boolean;
+  omittedTools: number;
   boundaryChanged?: true;
 };
 
@@ -125,7 +126,7 @@ export function readTranscriptArtifacts(
   const continuing = continuesTranscript(previous, end);
   const start = continuing ? previous.revisitFrom ?? previous.offset : 0;
   const cursor: ArtifactCursor = { path, dev: end.dev, ino: end.ino, offset: start };
-  const result: TranscriptArtifacts = { cursor, tools: [], truncated: false };
+  const result: TranscriptArtifacts = { cursor, tools: [], truncated: false, omittedTools: 0 };
   if (kind !== 'claude' && kind !== 'codex') return result;
   if (!bytes) return { ...result, truncated: true, boundaryChanged: true };
 
@@ -134,6 +135,7 @@ export function readTranscriptArtifacts(
   let skip = from !== start || (continuing && from === previous.offset && previous.skipLine === true);
   result.truncated = skip;
   const calls = new Map<string, NativeCall>();
+  const seenCalls = new Set<string>();
   const assigned = new Set(continuing ? previous.assigned : undefined);
   const oldEnd = continuing ? previous.offset : 0;
   const groups: NativeTurn[] = [];
@@ -142,7 +144,7 @@ export function readTranscriptArtifacts(
   let lineStart = from;
   const expected = dispatch && !dispatch.truncated ? unwrappedPrompt(dispatch.text) : undefined;
   function nextTurn(origin: number, prompt?: NativePrompt): NativeTurn {
-    const group: NativeTurn = { from: origin, prompt, calls: [] };
+    const group: NativeTurn = { from: origin, prompt, calls: [], omitted: 0 };
     groups.push(group);
     if (groups.length > maxBufferedTurns) {
       const discarded = groups.shift()!;
@@ -165,10 +167,11 @@ export function readTranscriptArtifacts(
     current = nextTurn(lineStart, prompt);
   };
   const noteCall = (id: unknown, name: unknown, input: unknown): void => {
-    if (typeof id !== 'string' || !id || typeof name !== 'string' || !name || calls.has(id)) return;
+    if (typeof id !== 'string' || !id || typeof name !== 'string' || !name || seenCalls.has(id)) return;
     mirror = undefined;
     current ??= nextTurn(lineStart);
-    if (current.calls.length === maxTraceTools) { current.truncated = true; return; }
+    seenCalls.add(id);
+    if (current.calls.length === maxTraceTools) { current.omitted++; return; }
     const call: NativeCall = { callId: id, toolName: name, input, status: 'pending' };
     calls.set(id, call);
     current.calls.push(call);
@@ -238,7 +241,8 @@ export function readTranscriptArtifacts(
     assigned.add(selected.from);
     result.prompt = selected.prompt?.text;
     result.tools = selected.calls;
-    result.truncated ||= selected.truncated === true;
+    result.omittedTools = selected.omitted;
+    result.truncated ||= selected.omitted > 0;
   } else if (promptConflict || available.some(group => group.calls.length > 0)) {
     result.truncated = true;
   }

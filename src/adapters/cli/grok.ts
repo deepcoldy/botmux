@@ -1,5 +1,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { readGrokModelCapabilities } from './grok-model-catalog.js';
+import { capabilitySlugs } from './model-catalog-json.js';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { resolveCommand } from './registry.js';
 import { buildBotmuxSystemPromptText } from './shared-hints.js';
@@ -11,6 +13,7 @@ import { delay, scaleMs } from '../../utils/timing.js';
 import {
   grokHome,
   grokHooksDir,
+  grokModelsCachePath,
   grokPromptHistoryPath,
   grokSkillsDir,
   grokUnifiedLogPath,
@@ -27,6 +30,7 @@ import {
   matchGrokPromptEnqueue,
 } from '../../services/grok-transcript.js';
 import { ensureGrokFolderTrust } from '../../services/grok-folder-trust.js';
+import { checkCliAvailabilityAsync } from '../../setup/cli-availability.js';
 import { builtinSkillBlockForInjectsSessionContext } from '../../skills/injection-mode.js';
 import { whiteboardEnabled } from '../../services/whiteboard-store.js';
 
@@ -166,6 +170,15 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
   // modelChoices and must not shell out (see resolveCommand).
   const rawBin = pathOverride ?? 'grok';
   let cachedBin: string | undefined;
+  const detectModelCapabilities: NonNullable<CliAdapter['detectModelCapabilities']> = async options => {
+    const cachePath = grokModelsCachePath(options?.env);
+    if (cachePath === undefined) return null;
+    const availability = await checkCliAvailabilityAsync({ cliId: 'grok', cliPathOverride: rawBin }, {
+      env: options?.env ?? process.env,
+    });
+    if (availability.status !== 'available') return null;
+    return readGrokModelCapabilities(cachePath);
+  };
   return {
     id: 'grok',
     bridgeSpec: grokBridgeSpec,
@@ -486,5 +499,10 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
       sessionStartCommand: sessionReadyHookCommand(),
     },
     modelChoices: CLI_MODEL_CHOICES['grok'],
+    detectModelCapabilities,
+
+    async detectModels(options): Promise<readonly string[] | null> {
+      return capabilitySlugs(await detectModelCapabilities(options));
+    },
   };
 }

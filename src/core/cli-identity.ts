@@ -42,7 +42,7 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
 import type { BytedcliGrantRegion, BytedcliPublishedRegionState, BytedcliPublishedRegionStates } from '../platform/bytedcli-grant-regions.js';
 import { clearLarkToolDelegations } from './lark-tool-delegation.js';
-import { GIT_CONFIG_PAIR_ENV_KEY, isCliIdentityPath } from '../utils/child-env.js';
+import { GIT_CONFIG_PAIR_ENV_KEY, isCliIdentityPath, ONCALL_BYTEDCLI_TRACE_BIN_ENV } from '../utils/child-env.js';
 import { resolveEntrySpawn } from './self-spawn.js';
 import type { IdentityStorageModel } from './lark-tool-binding.js';
 import { capabilityOn, capabilitiesOf, type TriggerUserAuthCapability as Capability, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
@@ -2708,6 +2708,11 @@ export function installLoginShellPathShim(
     ] : []),
     'if [ -n "${BOTMUX_IDENTITY_BIN:-}" ]; then',
     '  __botmux_tool_path="$BOTMUX_IDENTITY_BIN${__botmux_tool_path:+:$__botmux_tool_path}"',
+    'fi',
+    // Diagnostic capture must remain outside the identity wrapper: that wrapper
+    // execs its real binary directly and would otherwise bypass the trace shim.
+    `if [ -n "\${${ONCALL_BYTEDCLI_TRACE_BIN_ENV}:-}" ] && [ -d "$${ONCALL_BYTEDCLI_TRACE_BIN_ENV}" ]; then`,
+    `  __botmux_tool_path="$${ONCALL_BYTEDCLI_TRACE_BIN_ENV}\${__botmux_tool_path:+:$__botmux_tool_path}"`,
     'fi',
     // Restore one ordered prefix so repeated startup hooks do not prepend
     // the identity and command directories in front of each other forever.

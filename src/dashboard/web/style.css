@@ -5445,7 +5445,7 @@ table[hidden] { display: none !important; }
   box-sizing: border-box;
   align-items: center;
   gap: 2px;
-  grid-template-columns: repeat(3, 54px);
+  grid-template-columns: repeat(5, 54px);
   height: var(--button-height);
   min-height: var(--button-height);
   max-height: var(--button-height);
@@ -5484,7 +5484,7 @@ table[hidden] { display: none !important; }
   flex: 1;
   min-width: 0;
   width: auto;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(7, minmax(0, 1fr));
 }
 #idle-cleanup-threshold button {
   width: 100%;
@@ -18474,6 +18474,19 @@ form.dashboard-toolbar > input[type="text"]:focus {
 .settings-session-cleanup input[type="number"] {
   width: 96px;
   margin-left: auto;
+}
+/* 五档固定 54px 胶囊在 ≤360px 的窄屏会溢出卡片：改为等分弹性列，
+   与会话页弹层的 7 列做法一致，保证 320px 下仍在卡片内、标签不重叠。 */
+@media (max-width: 360px) {
+  .settings-session-cleanup .idle-cleanup-threshold-options {
+    width: 100%;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .settings-session-cleanup .idle-cleanup-threshold-options button {
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+  }
 }
 
 .settings-group-meeting .settings-group-card {
@@ -38806,7 +38819,7 @@ dialog.workspace-agents-dialog.is-fullscreen {
   .oncall-v2-directory code { min-width: 0; }
   .oncall-v2-auth > .oncall-v2-bar { flex-wrap: nowrap; align-items: start; }
   .oncall-v2-auth > .oncall-v2-bar > :first-child { min-width: 0; }
-  .oncall-v2-auth > .oncall-v2-bar > .oncall-v2-actions { flex: none; }
+  .oncall-v2-auth-actions { flex: 0 0 auto; justify-content: flex-end; max-width: 48%; }
 }
 @container bd-mode-opts (min-width: 350px) {
   .bd-common-grid #bd-section-working-dir .bd-mode-opt-grid { grid-template-columns: repeat(var(--bd-wide-cols), minmax(0, 1fr)); }
@@ -38830,6 +38843,23 @@ dialog.workspace-agents-dialog.is-fullscreen {
   background: color-mix(in srgb, var(--accent) 6%, var(--surface));
 }
 .oncall-v2-auth h4, .oncall-v2-edit strong { font-size: 13px; }
+.oncall-v2-checklist {
+  display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 0; padding: 0; list-style: none;
+}
+.oncall-v2-checklist li {
+  display: inline-flex; gap: 6px; align-items: baseline; padding: 3px 8px;
+  border: 1px solid var(--border-soft); border-radius: 999px; background: var(--surface); font-size: 12px;
+}
+.oncall-v2-checklist strong { color: var(--muted); }
+.oncall-v2-collection {
+  padding: 13px 17px; border: 1px solid var(--border-soft); border-radius: 15px; background: var(--surface);
+}
+.oncall-v2-collection > div { flex: 1 1 340px; min-width: 0; }
+.oncall-v2-collection h4 { font-size: 13px; }
+.oncall-v2-collection h4 span { color: var(--muted); font-weight: 500; }
+.oncall-v2-collection p { margin: 6px 0 0; font-size: 12px; line-height: 1.6; }
+.oncall-v2-checklist :is(.is-granted, .is-passed) strong { color: var(--success); }
+.oncall-v2-checklist .is-pending strong { color: var(--warning); }
 .oncall-v2-auth small[role="status"] { display: block; margin-top: 8px; }
 .oncall-v2-auth .oncall-v2-amber:not(:disabled) {
   color: var(--on-accent); background: color-mix(in srgb, var(--warning) 75%, var(--fg));
@@ -38917,7 +38947,7 @@ dialog.workspace-agents-dialog.is-fullscreen {
 @media (max-width: 700px) {
   .oncall-v2-scope-grid, .oncall-v2-target-grid, .oncall-v2-rules { grid-template-columns: minmax(0, 1fr); }
   .oncall-v2-advanced .oncall-improve-fields { grid-template-columns: minmax(0, 1fr); }
-  .oncall-v2-card, .oncall-v2-mode, .oncall-v2-auth { padding: 11px; }
+  .oncall-v2-card, .oncall-v2-mode, .oncall-v2-auth, .oncall-v2-collection { padding: 11px; }
   .oncall-v2-divider { padding-inline-start: 0; border-inline-start: 0; }
 }
 

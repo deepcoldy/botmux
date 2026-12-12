@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import * as context from '../src/core/traex-native-context.js';
 import { CodexRpcDeliveryError, CodexRpcEngine } from '../src/codex-rpc-engine.js';
@@ -11,7 +11,7 @@ import { seedIsolatedCodexHome } from '../src/services/codex-isolated-config.js'
 import { validateCodexConfigHome } from '../src/services/codex-config-home.js';
 import { botHomePath } from '../src/adapters/cli/read-isolation.js';
 import { pendingInputMayFlush } from '../src/utils/pending-input-queue.js';
-import { applyOncallTraceDirEnv, applySessionOwnerEnv } from '../src/utils/child-env.js';
+import { applyOncallBytedcliTraceBinEnv, applyOncallTraceDirEnv, applySessionOwnerEnv, ONCALL_BYTEDCLI_TRACE_BIN_ENV } from '../src/utils/child-env.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { parseScheduledTurnId } from '../src/core/scheduled-turn-provenance.js';
@@ -407,7 +407,7 @@ function engageHarness(opts: {
     CodexRpcEngine: FakeEngine,
     CliSpawnSupersededError: class extends Error {},
     CodexRpcEngineDiedDuringEngagementError: class extends Error {},
-    randomBytes, currentBotmuxTurnId: undefined, followBotTraeHome: noop, larkUserNative: noop, homedir: () => '/home/fake', join: (...parts: string[]) => parts.join('/'),
+    randomBytes, currentBotmuxTurnId: undefined, followBotTraeHome: noop, larkUserNative: noop, homedir: () => '/home/fake', join: (...parts: string[]) => parts.join('/'), delimiter,
     codexRpcEligible: () => true, sandboxEnabled: () => false,
     stopCodexRpcEngine: vi.fn(),
     resolveCommandEntry: (path: string) => path,
@@ -432,7 +432,7 @@ function engageHarness(opts: {
     sessionMcpGatewayHost: null,
     MCP_GATEWAY_SOCKET_ENV: 'MCP_SOCKET', MCP_GATEWAY_REQUIRED_ENV: 'MCP_REQUIRED',
     botInjectedEnv, clearBotmuxPromptEnv: noop, applyCodexInstanceEnv: noop,
-    applySessionOwnerEnv, applyOncallTraceDirEnv, applySessionTagPathEnv: noop, usesLarkToolBinding: () => false, isWorkflowWorker: () => false,
+    applySessionOwnerEnv, applyOncallTraceDirEnv, applyOncallBytedcliTraceBinEnv, applySessionTagPathEnv: noop, usesLarkToolBinding: () => false, isWorkflowWorker: () => false,
     cleanupLarkToolBinding: noop, resolveIdentityStorageModel: () => 'none',
     prepareTurnGitConfigEnv: noop, parseDaemonIpcPort: noop, prepareLarkToolEnv: noop,
     workerCliExecutionReport: () => undefined,
@@ -569,6 +569,77 @@ describe('actual worker TraeX RPC engagement', () => {
     expect(h.base.publishLocalProcessAttestation).toHaveBeenCalledWith(undefined, 4242, {
       engineInstallEntry: '/custom/traex', engineInstallAtSpawn: {},
     });
+  });
+
+  it.each([undefined, '/fixture/bytedcli:/usr/bin'])('applies the Oncall bytedcli PATH to the RPC engine with trigger PATH %s', async triggerPath => {
+    const h = engageHarness({ firstOutcome: 'accepted' });
+    Object.assign(h.cfg, { oncallTraceBytedcli: true, oncallTraceDir: '/fixture/trace' });
+    if (triggerPath) h.cfg.triggerEnv = { PATH: triggerPath };
+    h.base.buildSessionChildEnv = () => ({ PATH: '/usr/bin:/bin' });
+    h.base.sessionBytedcliTracePath = vi.fn((_cfg: unknown, env: NodeJS.ProcessEnv) => '/fixture/shim:' + env.PATH);
+    await expect(h.engage()).resolves.toBe('accepted');
+    expect(h.engines[0].opts.env.PATH).toBe('/fixture/shim:' + (triggerPath ?? '/usr/bin:/bin'));
+    expect(h.engines[0].opts.env[ONCALL_BYTEDCLI_TRACE_BIN_ENV]).toBe('/fixture/shim');
+    expect(h.base.sessionBytedcliTracePath).toHaveBeenCalledWith(h.cfg, expect.any(Object), expect.any(Function));
+  });
+
+  it.each([
+    { name: 'direct trigger PATH', current: '/fixture/bytedcli:/usr/bin', launch: '/fixture/bytedcli:/usr/bin' },
+    { name: 'identity prefix before trigger PATH', current: '/fixture/identity:/fixture/bytedcli:/usr/bin', launch: '/fixture/bytedcli:/usr/bin' },
+  ])('applies the spawn trace PATH while preserving $name', ({ current, launch }) => {
+    const prepare = vi.fn((_cfg: unknown, env: NodeJS.ProcessEnv) => '/fixture/shim:' + env.PATH);
+    const apply = loadWorkerFunction<(
+      cfg: any, env: NodeJS.ProcessEnv, childEnv: NodeJS.ProcessEnv, scratch: string,
+      opts: {
+        willReattachPersistent: boolean; remoteBackend: boolean; loopbackShared: boolean; launchPath?: string;
+        traceEnv?: NodeJS.ProcessEnv;
+      },
+    ) => string | undefined>('applySpawnOncallBytedcliTracePath', { sessionBytedcliTracePath: prepare, applyOncallBytedcliTraceBinEnv, delimiter });
+    const cfg = { oncallTraceBytedcli: true, oncallTraceDir: '/fixture/trace' };
+    const env: NodeJS.ProcessEnv = { PATH: current };
+    const traceEnv: NodeJS.ProcessEnv = { PATH: current };
+    const childEnv: NodeJS.ProcessEnv = { BOTMUX_DAEMON_IPC_PORT: '17950' };
+    const expected = apply(cfg, env, childEnv, '/fixture/tmp', {
+      willReattachPersistent: false, remoteBackend: false, loopbackShared: true, launchPath: launch, traceEnv,
+    });
+    expect(prepare).toHaveBeenCalledWith(cfg, {
+      PATH: current, BOTMUX_DAEMON_IPC_PORT: '17950',
+    }, expect.any(Function));
+    expect(env.PATH).toBe('/fixture/shim:' + current);
+    expect(traceEnv.PATH).toBe(env.PATH);
+    expect(env[ONCALL_BYTEDCLI_TRACE_BIN_ENV]).toBe('/fixture/shim');
+    expect(childEnv[ONCALL_BYTEDCLI_TRACE_BIN_ENV]).toBe('/fixture/shim');
+    expect(traceEnv[ONCALL_BYTEDCLI_TRACE_BIN_ENV]).toBe('/fixture/shim');
+    // The final trigger-env equality check uses this expected value. It must
+    // accept both the trace shim and any earlier identity-wrapper prepend.
+    expect(expected).toBe(env.PATH);
+  });
+
+  it('recomputes the final expected PATH after an identity prepend', () => {
+    const launch = '/fixture/bytedcli:/usr/bin';
+    const prepare = vi.fn((_cfg: unknown, env: NodeJS.ProcessEnv) =>
+      '/fixture/shim:' + env.PATH!.split(delimiter).filter(part => part !== '/fixture/shim').join(delimiter));
+    const apply = loadWorkerFunction<(
+      cfg: any, env: NodeJS.ProcessEnv, childEnv: NodeJS.ProcessEnv, scratch: string,
+      opts: {
+        willReattachPersistent: boolean; remoteBackend: boolean; loopbackShared: boolean; launchPath?: string;
+        traceEnv?: NodeJS.ProcessEnv;
+      },
+    ) => string | undefined>('applySpawnOncallBytedcliTracePath', {
+      sessionBytedcliTracePath: prepare, applyOncallBytedcliTraceBinEnv, delimiter,
+    });
+    const cfg = { oncallTraceBytedcli: true, oncallTraceDir: '/fixture/trace' };
+    const env: NodeJS.ProcessEnv = { PATH: launch };
+    const childEnv: NodeJS.ProcessEnv = { PATH: launch, BOTMUX_DAEMON_IPC_PORT: '17950' };
+    const opts = { willReattachPersistent: false, remoteBackend: false, loopbackShared: true, launchPath: launch };
+    const early = apply(cfg, env, childEnv, '/fixture/tmp', opts);
+    // The production identity block prepends after the buildArgs-time call.
+    env.PATH = ['/fixture/identity', env.PATH].join(delimiter);
+    const expected = apply(cfg, env, childEnv, '/fixture/tmp', opts);
+    expect(expected).toBe(env.PATH);
+    expect(expected).not.toBe(early);
+    expect(env.PATH!.endsWith(delimiter + launch)).toBe(true);
+    expect(env.PATH!.split(delimiter).filter(part => part === '/fixture/shim')).toHaveLength(1);
   });
 
   it('captures engine install identity only after the asynchronous launch wait', async () => {

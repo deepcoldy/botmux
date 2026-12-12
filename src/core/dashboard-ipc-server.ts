@@ -239,7 +239,10 @@ import {
 import { GROUP_SEND_BODY_MAX_BYTES, parseGroupSendBody, readRequestBoundGroupMessage, sendRequestBoundGroupMessage, sendRequestBoundMessage, type GroupSendInput } from '../services/request-bound-group-send.js';
 import { createGroupWithBots, transferGroupOwner } from '../services/group-creator.js';
 import * as oncallStore from '../services/oncall-store.js';
-import { validateOncallTraceDir } from '../services/oncall-trace.js';
+import { captureOncallBytedcliTrace, validateOncallTraceDir } from '../services/oncall-trace.js';
+import { ONCALL_BYTEDCLI_TRACE_ROUTE, parseBytedcliTrace } from '../services/oncall-trace-bytedcli.js';
+import { maxArtifactBytes } from '../services/oncall-trace-artifact.js';
+import { ProtectedResultStore } from '../services/protected-result-store.js';
 import * as brandStore from '../services/brand-store.js';
 import * as sandboxStore from '../services/sandbox-store.js';
 import { findForbiddenReadWritePaths, findReadOnlyLauncherMountCovers } from '../services/sandbox-path-guard.js';
@@ -1841,6 +1844,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // capability because those are writable by an unconfined same-UID Agent.
   if (method === 'POST' && pathname === CURRENT_ACTOR_ROUTE) return true;
   if (method === 'POST' && pathname === CURRENT_EXECUTION_ROUTE) return true;
+  if (method === 'POST' && pathname === ONCALL_BYTEDCLI_TRACE_ROUTE) return true;
   if (method === 'POST' && pathname === CURRENT_INTERNAL_TASK_AUTHORITY_ROUTE) return true;
   if (method === 'POST' && pathname === BYTEDCLI_EXEC_ROUTE) return true;
   // Same lineage proof as current-execution; the reply carries identity env
@@ -2345,6 +2349,40 @@ ipcRoute('POST', CURRENT_INTERNAL_TASK_AUTHORITY_ROUTE, async (req, res) => {
   return jsonRes(res, 200, { schema: CURRENT_INTERNAL_TASK_AUTHORITY_SCHEMA, larkAppId: executor.appId, sessionId,
     turnId: executor.turnId, workerGeneration: executor.workerGeneration,
     ...(authority ? { status: 'internal', authority } : { status: 'ordinary' }) });
+});
+
+// Write-only diagnostic route. The session and destination come from the
+// daemon's live execution proof and its own session store.
+ipcRoute('POST', ONCALL_BYTEDCLI_TRACE_ROUTE, async (req, res) => {
+  const sessionId = req.headers['x-botmux-session'];
+  const refused = { ok: false, error: 'oncall_trace_execution_unverified' };
+  if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 256) return jsonRes(res, 403, refused);
+  const candidate = findActiveBySessionId(sessionId);
+  if (!candidate?.initConfig?.oncallTraceBytedcli || candidate.session.protectedResults
+    || candidate.initConfig.bytedcliContainment || candidate.larkAppId !== cachedLarkAppId) {
+    return jsonRes(res, 403, refused);
+  }
+  let body: unknown, raw: Buffer;
+  try { ({ body, raw } = await readBoundedJsonBodyWithRaw(req, maxArtifactBytes, 1000)); }
+  catch {
+    closeUntrustedRequestAfterResponse(req, res);
+    return jsonRes(res, 400, { ok: false, error: 'invalid_oncall_trace' });
+  }
+  const peer = await resolveProtectedExecutionPeer(req, raw, sessionId, 'oncall-trace-bytedcli', findActiveBySessionId);
+  if (!peer.ok || peer.current?.() === false) return jsonRes(res, 403, refused);
+  const proof = attestCurrentExecutionLoopbackPeer({ sessionId, peer: peer.peer, findSession: findActiveBySessionId });
+  if (!proof || proof.ds !== candidate) return jsonRes(res, 403, refused);
+  const evidence = parseBytedcliTrace(body);
+  if (!evidence) return jsonRes(res, 400, { ok: false, error: 'invalid_oncall_trace' });
+  const session = sessionStore.getSessionFresh(sessionId);
+  if (!session || session.chatId !== candidate.chatId || session.oncallTraceDir !== candidate.session.oncallTraceDir
+    || candidate.session.protectedResults) return jsonRes(res, 403, refused);
+  const accepted = captureOncallBytedcliTrace({
+    bot: getBot(candidate.larkAppId).config, session, evidence, turn: proof,
+    protection: new ProtectedResultStore(config.session.dataDir),
+  });
+  if (!accepted) return jsonRes(res, 409, { ok: false, error: 'oncall_trace_evidence_unavailable' });
+  return jsonRes(res, 200, { ok: true });
 });
 
 ipcRoute('POST', CURRENT_EXECUTION_ROUTE, async (req, res) => {
@@ -18734,7 +18772,7 @@ ipcRoute('POST', '/api/bot-config/reload', requireBoundBot(async (_req, res) => 
 ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) => {
   const body = await readJsonBodyOrBadJson<{
     mode?: unknown; workingDir?: unknown; autoWorktree?: unknown; autoWorktreeNotify?: unknown;
-    traceDir?: unknown; createTraceDir?: unknown;
+    traceDir?: unknown; createTraceDir?: unknown; traceBytedcli?: unknown;
   }>(req, res);
   if (body === BAD_JSON) return;
 
@@ -18754,6 +18792,9 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
   if (body.createTraceDir !== undefined && typeof body.createTraceDir !== 'boolean') {
     return jsonRes(res, 400, { ok: false, error: 'invalid_create_trace_dir' });
   }
+  if (body.traceBytedcli !== undefined && typeof body.traceBytedcli !== 'boolean') {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_trace_bytedcli' });
+  }
 
   // 非「关闭」模式必须给一个真实存在的目录。
   let resolvedPath = '';
@@ -18771,7 +18812,7 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
     if (!v.ok) return jsonRes(res, 400, { ok: false, error: v.error });
     resolvedTraceDir = v.resolvedPath;
   }
-  const r = await oncallStore.setWorkingDirMode(cachedLarkAppId, mode, workingDir, autoWorktree, body.autoWorktreeNotify, traceDir);
+  const r = await oncallStore.setWorkingDirMode(cachedLarkAppId, mode, workingDir, autoWorktree, body.autoWorktreeNotify, traceDir, body.traceBytedcli);
   if (!r.ok) return jsonRes(res, 400, r);
   return jsonRes(res, 200, {
     ok: true, mode,
@@ -18779,6 +18820,7 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
     defaultWorkingDirAutoWorktree: r.defaultWorkingDirAutoWorktree,
     defaultWorkingDirAutoWorktreeNotify: r.defaultWorkingDirAutoWorktreeNotify,
     defaultOncall: r.defaultOncall,
+    traceBytedcli: r.defaultOncall.traceBytedcli === true,
     resolvedPath: resolvedPath || undefined,
     resolvedTraceDir,
   });
