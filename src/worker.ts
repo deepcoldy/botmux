@@ -28,7 +28,7 @@ import {
   RuntimeReservationRefusedError,
 } from './services/runtime-reservation.js';
 import { applyWorkerLaunchModel, takeCodexModelPinApply } from './core/worker-launch-model.js';
-import { resolveAgentRuntime } from './core/agent-runtime.js';
+import { composeRuntimeChildEnv, resolveAgentRuntime } from './core/agent-runtime.js';
 import { shouldDeferAutoCompactForAwaySummary, type AutoCompactMaintenanceMessage } from './core/auto-compact.js';
 import { readTraexEffortComposer, validateTraexTopicEffortRestart, type TraexTopicEffortRestart } from './utils/traex-session-effort.js';
 import { deploymentContinuationTemplate } from './services/deployment-continuation.js';
@@ -51057,8 +51057,12 @@ async function spawnCliBody(
           cwd: spawnCwd,
           cols: inheritedPtyGrid?.cols ?? PTY_COLS,
           rows: inheritedPtyGrid?.rows ?? PTY_ROWS,
-          env: runtime?.env ?? spawnEnvPlan.childEnv as Record<string, string>,
-          injectEnv: runtime ? undefined : spawnEnvPlan.injectEnv,
+          env: runtime
+            ? composeRuntimeChildEnv(spawnEnvPlan.childEnv, runtime.env)
+            : spawnEnvPlan.childEnv as Record<string, string>,
+          // Per-bot env (e.g. provider base URL/token) must still reach a
+          // plugin-wrapped CLI; the backend layers it after env so it wins.
+          injectEnv: spawnEnvPlan.injectEnv,
           gitConfigPairs: runtime ? undefined : gitConfigPairs,
           // Already removed from childEnv; shell-wrapped backends also `env -u`
           // them after the pane's rcfile / terminal-server env (session env
