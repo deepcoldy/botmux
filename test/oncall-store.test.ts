@@ -84,6 +84,27 @@ describe('default-oncall store persistence', () => {
     expect(readConfig().defaultOncall).not.toHaveProperty('traceDir');
   });
 
+  it('lets the Dashboard explicitly set and clear traceBytedcli while omitted values preserve it', async () => {
+    writeConfig({ defaultOncall: { enabled: true, workingDir: '/repo', since: 1 } });
+    registry.loadBotConfigs().forEach(registry.registerBot);
+    const live = registry.getBot('app_default').config;
+
+    const on = await store.setWorkingDirMode('app_default', 'oncall', '/repo', false, undefined, '/trace', true);
+    expect(on).toMatchObject({ ok: true, defaultOncall: { traceBytedcli: true } });
+    expect(live.defaultOncall?.traceBytedcli).toBe(true);
+    expect(readConfig().defaultOncall.traceBytedcli).toBe(true);
+
+    // An older caller that omits the flag must not silently turn it off.
+    await store.setWorkingDirMode('app_default', 'oncall', '/repo', false, undefined, '/trace');
+    expect(live.defaultOncall?.traceBytedcli).toBe(true);
+
+    const off = await store.setWorkingDirMode('app_default', 'oncall', '/repo', false, undefined, '/trace', false);
+    expect(off).toMatchObject({ ok: true });
+    expect(off.ok && off.defaultOncall).not.toHaveProperty('traceBytedcli');
+    expect(live.defaultOncall).not.toHaveProperty('traceBytedcli');
+    expect(readConfig().defaultOncall).not.toHaveProperty('traceBytedcli');
+  });
+
   it('applies the same trace directory semantics to legacy default Oncall updates', async () => {
     writeConfig({ defaultOncall: { enabled: true, workingDir: '/repo', since: 1, traceDir: '  ' } });
     registry.loadBotConfigs().forEach(registry.registerBot);

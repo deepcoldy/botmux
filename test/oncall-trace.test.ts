@@ -921,6 +921,29 @@ describe('Oncall session trace files', () => {
     expect((await first)?.changes?.diff).toContain('+first patch');
   });
 
+  it('never archives an untracked symlink that escapes the checkout', async () => {
+    const work = session.workingDir!;
+    const git = (...args: string[]) => execFileSync('git',
+      ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.test', '-C', work, ...args], { encoding: 'utf8' });
+    git('init', '-q', '-b', 'main');
+    writeFileSync(join(work, 'notes.txt'), 'original\n');
+    git('add', '.');
+    git('commit', '-qm', 'initial');
+    // A benign untracked file is still sampled (positive control).
+    writeFileSync(join(work, 'ok.txt'), 'ordinary untracked text\n');
+    // The escape vector: an untracked symlink pointing outside the checkout.
+    const outside = join(dir, 'outside-secret.txt');
+    writeFileSync(outside, 'OUTSIDE_SECRET_MARKER_9f3a7c\n');
+    symlinkSync(outside, join(work, 'evil-link'));
+
+    const repo = await traceRepos.traceRepoVersion(work);
+    expect(repo?.changes?.incomplete).toBe(true);
+    const untracked = repo?.changes?.untracked ?? [];
+    expect(untracked.map(f => f.path)).toContain('ok.txt');
+    expect(untracked.map(f => f.path)).not.toContain('evil-link');
+    expect(JSON.stringify(repo?.changes)).not.toContain('OUTSIDE_SECRET_MARKER_9f3a7c');
+  });
+
   it('honors a durable protection record committed at the startup publication fence', async () => {
     const skill = join(session.workingDir!, '.agents', 'skills', 'playbook');
     mkdirSync(skill, { recursive: true });
