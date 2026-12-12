@@ -261,14 +261,17 @@ const SQLITE_WAL_MAGICS = new Set([0x377f0682, 0x377f0683]);
  * change counter does not move until checkpoint. With mtime in the same time
  * slice the salt-only signature repeats for consecutive commits and the model
  * switch is missed. Within a generation every commit appends at least one frame
- * and the commit frame (frame header bytes 4..7, post-commit db size in pages,
- * nonzero only on the commit frame) index advances, so salt + commit index is a
+ * and the highest written frame index advances, so salt + frame index is a
  * per-commit token.
  *
- * Frame layout: 32-byte header, then frames of 24-byte header + one page. In
- * the steady state the tail carries the current generation, so scan back to the
- * latest commit frame; right after a reset the tail is stale and the current
- * frames are the prefix, so scan forward to the first stale-salt frame.
+ * Frame layout: 32-byte header, then frames of 24-byte header + one page. The
+ * current generation's frames are a contiguous prefix whose frame-header salts
+ * equal the header salts; frames beyond that prefix are the previous
+ * generation's stale frames. The prefix end is located with a binary search over
+ * the salt predicate (O(log frames) preads, never a linear scan of a large
+ * high-water mark). The token uses the highest current-generation frame index;
+ * at rest that is the latest commit frame, and mid-transaction it is the write
+ * frontier, which is still a monotonic change token.
  * Returns 'absent' without a WAL and 'short:<n>' for a truncated header.
  */
 function readSqliteWalToken(walPath: string): string {
@@ -291,30 +294,21 @@ function readSqliteWalToken(walPath: string): string {
     const frameSize = 24 + pageSize;
     const totalFrames = Math.max(0, Math.floor((size - 32) / frameSize));
     const frameHeader = Buffer.alloc(24);
-    const readFrame = (index: number): boolean => {
+    const frameHasCurrentSalt = (index: number): boolean => {
       const offset = 32 + index * frameSize;
-      return readSync(handle, frameHeader, 0, frameHeader.length, offset) >= 24;
+      if (readSync(handle, frameHeader, 0, frameHeader.length, offset) < 24) return false;
+      return frameHeader.readUInt32BE(8) === salt1 && frameHeader.readUInt32BE(12) === salt2;
     };
-    const hasCurrentSalt = () => frameHeader.readUInt32BE(8) === salt1 && frameHeader.readUInt32BE(12) === salt2;
-    const isCommitFrame = () => frameHeader.readUInt32BE(4) !== 0;
-    let lastCommitFrame = -1;
-    if (totalFrames > 0 && readFrame(totalFrames - 1) && hasCurrentSalt()) {
-      // Tail belongs to the current generation (the common steady state): scan
-      // back to the latest commit frame, usually the last frame itself.
-      for (let i = totalFrames - 1; i >= 0; i -= 1) {
-        if (!readFrame(i) || !hasCurrentSalt()) break;
-        if (isCommitFrame()) { lastCommitFrame = i; break; }
-      }
-    } else {
-      // A reset restarted frame numbering at 0 while the physical tail still
-      // holds the previous generation's frames: current-generation frames are
-      // the prefix, so scan forward until the first stale-salt frame.
-      for (let i = 0; i < totalFrames; i += 1) {
-        if (!readFrame(i) || !hasCurrentSalt()) break;
-        if (isCommitFrame()) lastCommitFrame = i;
-      }
+    // Salt predicate is true for the current-generation prefix and false for the
+    // stale tail. Lower-bound the first false index -> number of current frames.
+    let lo = 0;
+    let hi = totalFrames;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (frameHasCurrentSalt(mid)) lo = mid + 1;
+      else hi = mid;
     }
-    return `${salt}#${lastCommitFrame}`;
+    return `${salt}#${lo - 1}`;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'absent' : 'unread';
   } finally {
@@ -330,9 +324,10 @@ function readSqliteWalToken(walPath: string): string {
  * Three content tokens make the signature collision-proof across journal
  * modes and WAL generation resets, where stat fields alone can coincide:
  *   - `cc`: main-database change counter (monotonic per rollback commit);
- *   - `ws`: WAL salts plus the latest commit-frame index (changes on every WAL
+ *   - `ws`: WAL salts plus the highest frame index of the current-generation
+ *     prefix (located by binary search, O(log frames)); changes on every WAL
  *     generation reset and every committed WAL transaction, including commits
- *     that overwrite slots inside the old high-water mark);
+ *     that overwrite slots inside the old high-water mark;
  *   - the `-wal` size/mtime stat as a coarse extra signal. */
 export function antigravityRuntimeSignature(cliSessionId: string, opts?: { conversationsDir?: string }): string | undefined {
   const dbPath = antigravityRuntimeDbPath(cliSessionId, opts);

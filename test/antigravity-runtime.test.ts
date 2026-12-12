@@ -128,11 +128,12 @@ describe('Antigravity native runtime model', () => {
     expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-next' });
   });
 
-  // Kimi review #5098 P2: within the SAME reset generation the second and later
-  // commits keep overwriting slots inside the old high-water mark, so -wal size
-  // stays constant and the header salt does not change. With mtime pinned the
-  // salt-only signature repeats for consecutive commits and the newest switch is
-  // missed. The signature needs a per-commit token (latest commit frame index).
+  // Regression for a WAL reset followed by multiple commits inside the same new
+  // generation: the second and later commits keep overwriting slots inside the
+  // old high-water mark, so -wal size stays constant and the header salt does not
+  // change. With mtime pinned the salt-only signature repeats for consecutive
+  // commits and the newest switch is missed. The signature needs a per-commit
+  // frame-index token rather than the salt alone.
   it('observes consecutive WAL model switches inside one reset generation when stat collides', async () => {
     const db = database('native-a');
     db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;');
