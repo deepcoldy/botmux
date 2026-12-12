@@ -1,3 +1,4 @@
+import { InternalParentWaitStore } from './internal-parent-wait.js';
 /**
  * Daemon side of the Claude Code prompt-cache keep-alive (policy and decision
  * rules live in services/prompt-cache-policy.ts).
@@ -117,6 +118,7 @@ export function runPromptCacheKeepaliveSweep(
   const minuteOfDay = date.getHours() * 60 + date.getMinutes();
   let sent = 0;
   for (const ds of sessions) {
+    if (new InternalParentWaitStore(opts.dataDir).sessionWaiting(ds.larkAppId, ds.session.sessionId)) continue;
     if (promptCacheKeepaliveIneligibility(ds)) continue;
     const sessionId = ds.session.sessionId;
     const verdict = decidePromptCacheKeepalive(policy, {

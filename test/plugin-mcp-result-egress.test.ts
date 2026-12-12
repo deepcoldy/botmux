@@ -752,10 +752,14 @@ describe('host-required MCP result isolation', () => {
   });
 
   it('does not deliver after the current human turn has changed during downstream execution', async () => {
-    let reads = 0;
+    // Flip only once the canary plugin has actually started. A fixed read-count
+    // threshold is not stable: the gateway legitimately refreshes the trusted
+    // identity on listTools/callTool, so extra benign reads shifted the flip
+    // ahead of downstream and rejected the submission instead of fencing delivery.
+    let turnChanged = false;
     const { client, delivered } = await setup({ trustedTurnIdentity: () => {
-      reads += 1;
-      return reads < 3 ? identity() : { ...identity(), turnId: 'new-turn', identityTurnId: 'new-turn' };
+      if (!turnChanged && existsSync(join(pluginHome('test-plugin'), 'executed'))) turnChanged = true;
+      return turnChanged ? { ...identity(), turnId: 'new-turn', identityTurnId: 'new-turn' } : identity();
     } });
     expect(await client.callTool({ name: 'sensitive' })).toEqual(SUBMITTED);
     expect(existsSync(join(pluginHome('test-plugin'), 'executed'))).toBe(true);

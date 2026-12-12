@@ -64,6 +64,9 @@ beforeEach(() => {
   vi.useFakeTimers(); vi.setSystemTime(1000);
   dataDir = mkdtempSync(join(tmpdir(), 'independent-capacity-runtime-'));
   sessions.clear(); children.splice(0); standalone.value = false; spawned.mockReset(); spawned.mockImplementation(fakeWorker);
+  // A fake child has no real tmux server. Default its external readback to
+  // absence; explicit exists/unknown tests below still override this boundary.
+  vi.spyOn(TmuxBackend,'probeSessionForTeardown').mockReturnValue('missing');
   configure(); store.init(APP); setActiveSessionsRegistry(sessions);
   initWorkerPool({ larkAppId: APP, sessionReply: async () => 'om_fixture_reply', getSessionWorkingDir: () => dataDir,
     getActiveCount: () => sessions.size, closeSession: () => {} });
@@ -76,7 +79,7 @@ afterEach(async () => {
   await vi.advanceTimersByTimeAsync(0);
   setActiveSessionsRegistry(undefined);
   initWorkerPool({ sessionReply: async () => 'om_fixture', getSessionWorkingDir: () => dataDir, getActiveCount: () => 0, closeSession: () => {} });
-  vi.useRealTimers(); rmSync(dataDir, { recursive: true, force: true });
+  vi.restoreAllMocks(); vi.useRealTimers(); rmSync(dataDir, { recursive: true, force: true });
 });
 
 // The fixture ports are copied from the independent runtime probe. Recovery,
@@ -223,4 +226,29 @@ describe('administrator exact-token stop recovery', () => {
     expect(result.capacityRecovery?.released).toBe(false); expect(record(a).token).toBe(token);
     expect(a.worker).toBe(w); expect(vi.mocked(w.send).mock.calls.some(c=>(c[0] as any).type==='close')).toBe(false);
   });
+});
+
+// Internal slots reuse real close/retirement/readback without enabling the
+// separate user execution-concurrency policy or mocking lifecycle/storage.
+describe('internal delegation native-close readback',()=>{
+ it.each(['exists','unknown','missing'] as const)('requires independent persistent backing absence (%s)',async backing=>{
+  configure({enabled:false});standalone.value=true;
+  const a=make(100);forkWorker(a,'internal','internal');const w=a.worker!;ready(w);await vi.advanceTimersByTimeAsync(0);
+  const proved=vi.fn(),probe=vi.spyOn(TmuxBackend,'probeSessionForTeardown').mockReturnValue(backing);
+  try{
+   const pending=closeSession(a.session.sessionId,{awaitWorkerExit:true,onExecutionStopped:proved});
+   exited(w,0);await vi.advanceTimersByTimeAsync(0);expect((await pending).ok).toBe(true);
+   expect(proved.mock.calls.length>0).toBe(backing==='missing');
+   // Retry the REAL already-closed path after restart-like registry removal.
+   if(backing!=='missing'){
+    expect(store.getOwnedSession(a.session.sessionId)?.status).toBe('closed');
+    probe.mockReturnValue('missing');
+    await closeSession(a.session.sessionId,{awaitWorkerExit:true,onExecutionStopped:proved});expect(proved).toHaveBeenCalled();
+   }
+  }finally{probe.mockRestore();}
+ });
+ it('does not prove a stop merely because an executor-less closed row exists',async()=>{
+  configure({enabled:false});const a=make(101);store.closeSession(a.session.sessionId);sessions.delete(activeSessionKey(a));
+  const proved=vi.fn();await closeSession(a.session.sessionId,{onExecutionStopped:proved});expect(proved).not.toHaveBeenCalled();
+ });
 });

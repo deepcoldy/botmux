@@ -114,10 +114,9 @@ import { bumpPermissionAutoApproveEpoch } from './permission-auto-approve-store.
  *   • immediate     — 运行时读取实时 `bot.config`，热更新后下一条消息/事件即生效。
  *   • next-session  — spawn CLI 时才读取，当前运行中的会话需 `/restart` 重启才换新值；
  *                     新会话直接用新值。
+ *   • daemon-restart — 仅 daemon 启动装配读取，必须重启 daemon；新会话不生效。
  *   • mixed         — 同一字段在不同 CLI/路径上时机不同（部分路径经配置推送实时生效，
  *                     其余沿用 spawn 时配置）；成功回执使用字段专属的混合提示文案。
- *   • daemon-restart — 仅在 daemon 启动装配期读取（事件路由/后台消费者等），
- *                     新会话或会话 `/restart` 都不会启用，必须重启 daemon。
  */
 export type ConfigEffect = 'immediate' | 'next-session' | 'mixed' | 'daemon-restart';
 
@@ -237,6 +236,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'taskRouting', configKey: 'taskRouting', kind: 'json', effect: 'immediate', clearable: true, hint: '任务分配画像 JSON：{"enabled":true,"costTier":"low|medium|high","strengths":"擅长说明","limitations":"不擅长与限制"}；默认不参与分配（enabled 须显式为 true），管家与 apiOnly Bot 默认排除；unset 清除' },
   { key: 'superAgent', configKey: 'superAgent', kind: 'json', effect: 'immediate', clearable: true, hint: 'Super-Agent 全局路由 JSON：{"enabled":true,"globalScope":"allowlist|all_chats","includeDm":true,"globalChatIds":["oc_…"],"excludedChatIds":["oc_…"],"defaultWorkerChatId":"oc_…","defaultWorkerAppId":"cli_…","maxInlineTickets":12,"maxHandbacksPerMessage":2,"stickySingleActiveWindowMs":0}；allowlist=仅私聊+白名单群，all_chats=任意群（外部群仅对 Owner 生效防串漏）；默认关闭，unset 关闭' },
   { key: 'internalTaskIngress', configKey: 'internalTaskIngress', kind: 'json', effect: 'daemon-restart', clearable: true, hint: '实验性内部任务协议接收（仅落库与结果对账，不派单、不调模型），默认关闭；JSON：{"enabled":true,"fixedChatId":"oc_协作群","peers":[{"appId":"cli_对端应用","receiverOpenId":"ou_可选","unionId":"on_可选"}]}；身份只认飞书事件字段与本配置，正文自报身份无效；仅 daemon 启动时装配，改后需重启 daemon，非法块会告警并停用该路径；unset 关闭' },
+  { key: 'internalTaskExecution', configKey: 'internalTaskExecution', kind: 'json', effect: 'daemon-restart', clearable: true, hint: '内部任务执行池，独立于 assign/taskRouting；默认关闭。配置 hostId、agents 能力与内部群 peers；需重启 daemon 生效。实验链路完整验收前不要启用业务写入；unset 关闭' },
   { key: 'chatManagerEnabled', configKey: 'chatManagerEnabled', kind: 'boolean', effect: 'immediate', clearable: false, hint: '允许本 bot 被设为普通群负责人（默认接待者）on|off（默认 off）：开启后才提供会话内群负责人工具并允许 set，关闭后不免 @ 接话；clear/status 不受影响' },
   { key: 'chatManagerSharedTopic', configKey: 'chatManagerSharedTopic', kind: 'boolean', effect: 'immediate', clearable: false, hint: '群负责人免 @ 接的顶层消息也开话题 on|off（默认 off）：仅在共享回复模式（/reply-mode shared）的普通群生效，回复挂到那条消息下面、和 @ 本 bot 一样，仍是群级同一个会话；需同时开 chatManagerEnabled' },
   { key: 'worktreeMultiPicker', configKey: 'worktreeMultiPicker', kind: 'boolean', effect: 'immediate', clearable: false, hint: 'repo 卡片 worktree 选择器默认多仓库模式 on|off（卡片「切换多仓库选择器」按钮同款）' },

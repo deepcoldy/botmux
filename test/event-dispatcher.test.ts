@@ -6717,6 +6717,25 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 
+  it('consumes only host-verified internal peer attachments in the fixed group', async () => {
+    const capture = vi.fn(() => true), consume = vi.fn(async () => ({ kind: 'consumed' as const }));
+    const peer = vi.fn((input: { sender: { appId?: string } }) => input.sender.appId === OTHER_BOT_APP_ID);
+    Object.assign(handlers, { internalTaskIngressChatId: 'chat-internal', handleInternalTaskMessage: consume,
+      isInternalTaskArtifactPeer: peer, captureHumanInput: capture });
+    await capturedHandlers['im.message.receive_v1'](makeBotMessageEvent({ chatId: 'chat-internal', messageId: 'om_known_image',
+      senderAppId: OTHER_BOT_APP_ID, messageType: 'image', content: JSON.stringify({ image_key: 'img_key' }) }));
+    expect(capture).not.toHaveBeenCalled(); expect(consume).not.toHaveBeenCalled();
+    await capturedHandlers['im.message.receive_v1'](makeBotMessageEvent({ chatId: 'chat-internal', messageId: 'om_unknown_file',
+      senderAppId: 'cli_unknown', messageType: 'file', content: JSON.stringify({ file_key: 'file_key' }) }));
+    await capturedHandlers['im.message.receive_v1'](makeBotMessageEvent({ chatId: 'chat-external', messageId: 'om_external_image',
+      senderAppId: OTHER_BOT_APP_ID, messageType: 'image', content: JSON.stringify({ image_key: 'img_key' }) }));
+    await capturedHandlers['im.message.receive_v1'](makeBotMessageEvent({ chatId: 'chat-internal', messageId: 'om_human_file',
+      senderType: 'user', senderAppId: OTHER_BOT_APP_ID, messageType: 'file', content: JSON.stringify({ file_key: 'file_key' }) }));
+    expect(capture).toHaveBeenCalledTimes(3);
+    expect(peer).toHaveBeenCalledTimes(2);
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
   it('quarantines a real unsupported protocol post without admitting it as text', async () => {
     const consume = vi.fn(async () => ({ kind: 'consumed' as const }));
     const capture = vi.fn(() => true);

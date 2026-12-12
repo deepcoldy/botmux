@@ -548,10 +548,17 @@ it('routes Lark, ByteCloud and identity APIs on one private loopback listener wi
   const response=await loopbackFetchImpl(bridge.origin+service.path,{method:'POST',headers:{'content-type':'application/json',...(service.forwardHeaders.includes('x-botmux-lark-session')?{'x-botmux-lark-session':'fixture'}:{})},body:'{}'});
   expect(response.status).toBe(200);expect(await response.json()).toEqual({service:service.id,path:service.path});
  }
- for(const path of ['/api/config','/api/bytedcli-exec?other=1','/api/current-execution/extra']){
+ const { INTERNAL_TASK_BLOCK_ROUTE }=await import('../src/services/internal-task-blocked-runtime.js');
+ const check=await loopbackFetchImpl(bridge.origin+INTERNAL_TASK_BLOCK_ROUTE,{
+  method:'POST',headers:{'content-type':'application/json'},
+  body:JSON.stringify({sessionId:'session-a',command:{action:'check',id:'a'.repeat(64)}})});
+ expect(check.status).toBe(200);
+ expect(await check.json()).toEqual({service:'internal-task-block',path:INTERNAL_TASK_BLOCK_ROUTE});
+ expect((await loopbackFetchImpl(bridge.origin+INTERNAL_TASK_BLOCK_ROUTE,{method:'GET'})).status).toBe(403);
+ for(const path of ['/api/config','/api/bytedcli-exec?other=1','/api/current-execution/extra',INTERNAL_TASK_BLOCK_ROUTE+'/other']){
   expect((await loopbackFetchImpl(bridge.origin+path,{method:'POST',body:'{}'})).status).toBe(403);
  }
- expect(observed).toEqual(services.map(service=>service.id));
+ expect(observed).toEqual([...services.map(service=>service.id),'internal-task-block']);
  await expect(startProtectedLocalServiceLoopbackBridge([...plans,plans[0]!])).rejects.toThrow();
 });
 

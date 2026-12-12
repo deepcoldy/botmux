@@ -1,3 +1,6 @@
+import { recordInternalWorkerOutputException } from '../services/internal-task-output-policy.js';
+import { hasInternalTaskWorkerSession } from '../services/internal-task-transport.js';
+import { InternalParentWaitStore } from './internal-parent-wait.js';
 import { hostedTurnProvenance, rememberHostedTurnSource } from './hosted-turn-provenance.js';
 import {
   consumeTerminalWakeHoldForAttach,
@@ -233,6 +236,7 @@ import { MarginalAdmissionRescue } from './admission-reclaim.js';
 import { reclaimIdleWorkersForAdmissionAfterTurnDrain, unsettledReplyHoldUntil } from './idle-worker-sweeper.js';
 import { createWorkerStderrRing, WORKER_ERROR_MARKER, type WorkerStderrRing } from './worker-stderr-ring.js';
 import * as sessionStore from '../services/session-store.js';
+import { recordInternalNativeClose } from './internal-task-native-close.js';
 import { nativeStatusRelayProcessRetired, nativeStatusRelayWitnessMatchesTarget } from './native-status-relay-witness.js';
 import * as asyncTriggerStore from '../services/async-trigger-store.js';
 import { noteProjectAssociationChanged, markProjectImportPending } from './project-session-association-events.js';
@@ -1302,6 +1306,7 @@ export function scheduleClaudeAdvisorNoteRefresh(ds: DaemonSession): void {
  *  compaction, and only sessions botmux owns. */
 export function sessionSupportsIdleAutoCompact(ds: DaemonSession): boolean {
   try {
+    if (new InternalParentWaitStore(config.session.dataDir).sessionWaiting(ds.larkAppId, ds.session.sessionId)) return false;
     return supportsIdleAutoCompact({
       cliId: ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(ds.larkAppId).config.cliId,
       backendType: ds.initConfig?.backendType ?? ds.session.backendType,
@@ -1317,6 +1322,7 @@ export function sessionSupportsIdleAutoCompact(ds: DaemonSession): boolean {
  *  Kimi Code on a local PTY / tmux / hc backend, in a session botmux owns. */
 export function sessionSupportsKimiCacheExpiryAutoCompact(ds: DaemonSession): boolean {
   try {
+    if (new InternalParentWaitStore(config.session.dataDir).sessionWaiting(ds.larkAppId, ds.session.sessionId)) return false;
     return supportsKimiCacheExpiryAutoCompact({
       cliId: ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(ds.larkAppId).config.cliId,
       backendType: ds.initConfig?.backendType ?? ds.session.backendType,
@@ -12604,7 +12610,7 @@ function latestCodexRpcInputForRespawn(ds: DaemonSession): boolean | undefined {
  */
 /** 与应用绑定一起随每次 CLI respawn 更新，查不到时保留旧快照。 */
 export function latestTriggerUserAuthForRespawn(ds: DaemonSession): import('../services/trigger-user-auth.js').TriggerUserAuthConfig | null | undefined {
-  try { return getBot(ds.larkAppId).config.triggerUserAuth ?? null; }
+  try { return internalTaskWorkerBotConfig(ds, getBot(ds.larkAppId).config).triggerUserAuth ?? null; }
   catch { return undefined; }
 }
 
@@ -13328,6 +13334,7 @@ function retireOrphanedSandboxTree(ds: DaemonSession, target: PersistentBackendT
 type RemoteClosePreparation =
   | {
       ok: true;
+      runnerRequestId?: string;
       taskId?: string;
       residual?: CloseResidual;
       /** Move this still-uncancellable lineage into the PARKED slot as part of the
@@ -13503,6 +13510,37 @@ async function abortLiveRemoteWorkerClose(
   return false;
 }
 
+// Runtime-only receipt. A replacement process can share both the same session
+// and the same generation during recovery, so bind the actual worker as well.
+const preparedRunnerOwners = new WeakMap<NonNullable<DaemonSession['remoteCloseState']>, () => boolean>();
+
+// Provider rebinding can happen on the SAME local worker. Freeze both views
+// independently so a dropped reference or a stale durable write also fences retry.
+function remoteRunnerCloseBinding(ds: DaemonSession): () => boolean {
+  const sessionId = ds.session.sessionId;
+  const appId = ds.larkAppId;
+  const key = (raw: unknown) => {
+    const state = normalizeRemoteRunnerBackendState(raw);
+    if (!state) return raw == null ? 'absent' : undefined;
+    return JSON.stringify([state.provider, state.generation, state.remoteSessionId, state.agentThreadId]);
+  };
+  const live = key(ds.session.remoteBackendState);
+  const stored = sessionStore.getOwnedSession(sessionId);
+  const saved = key(stored?.remoteBackendState);
+  return () => {
+    const row = sessionStore.getOwnedSession(sessionId);
+    return !!stored && !!row && row.status === 'active' && ds.larkAppId === appId
+      && ds.session.sessionId === sessionId && findActiveBySessionId(sessionId) === ds
+      && live !== undefined && saved === live && key(ds.session.remoteBackendState) === live
+      && key(row.remoteBackendState) === saved;
+  };
+}
+
+function ownsPreparedRunner(ds: DaemonSession): boolean {
+  const state = ds.remoteCloseState;
+  return state?.phase === 'prepared' && preparedRunnerOwners.get(state)?.() === true;
+}
+
 async function prepareLiveRemoteWorkerClose(
   ds: DaemonSession,
   backendType: 'riff' | 'mojo' | 'remote-runner',
@@ -13520,6 +13558,7 @@ async function prepareLiveRemoteWorkerClose(
 ): Promise<RemoteClosePreparation> {
   const ownsRemoteRunnerClose = backendType === 'remote-runner' ? remoteRunnerCloseAuthority(ds) : undefined;
   const ownsWorker = remoteRunnerCloseWorkerCurrent(ds);
+  const originalBackend = backendType === 'remote-runner' ? remoteRunnerCloseBinding(ds) : undefined;
   const worker = ds.worker;
   if (!worker || worker.killed) {
     return {
@@ -13610,7 +13649,11 @@ async function prepareLiveRemoteWorkerClose(
     && ds.remoteCloseState.requestId === opts.reconcileFenceRequestId;
   if (ds.remoteCloseState && !reconcilingRiffFence) {
     if (backendType === 'remote-runner' && ds.remoteCloseState.phase === 'prepared') {
-      return { ok: true };
+      if (!ownsPreparedRunner(ds)) {
+        return { ok: false, error: 'remote_runner_close_reconciliation_required',
+          retryable: false, recovery: 'uncertain', effect: 'unknown' };
+      }
+      return { ok: true, runnerRequestId: ds.remoteCloseState.requestId };
     }
     if (backendType === 'remote-runner' && ds.remoteCloseState.phase === 'uncertain') {
       return {
@@ -13780,7 +13823,7 @@ async function prepareLiveRemoteWorkerClose(
     }
   });
 
-  if (ownsRemoteRunnerClose && (!ownsRemoteRunnerClose() || !ownsWorker())) {
+  if (ownsRemoteRunnerClose && (!ownsRemoteRunnerClose() || !ownsWorker() || !originalBackend?.())) {
     return { ok: false, error: 'remote_runner_close_reconciliation_required',
       retryable: false, recovery: 'uncertain', effect: 'unknown' };
   }
@@ -14127,6 +14170,11 @@ async function prepareLiveRemoteWorkerClose(
     requestId,
     ...(taskId ? { taskId } : {}),
   };
+  if (backendType === 'remote-runner') {
+    const backend = remoteRunnerCloseBinding(ds);
+    preparedRunnerOwners.set(ds.remoteCloseState, () => ownsWorker() && backend());
+    return { ok: true, runnerRequestId: requestId };
+  }
   logger.info(`[${tag(ds)}] ${backendType} worker close prepared and remote cancellation confirmed`);
   return { ok: true, ...(taskId ? { taskId } : {}) };
 }
@@ -18351,14 +18399,51 @@ async function recoverCapacityWithClose(sessionId: string, opts: NonNullable<Par
   attempt.pending=work();
   return attempt.pending;
 }
-const contractCloseInFlight = new Map<string, Promise<CloseSessionResult>>();
+// A close is shared by its controller. Joiners need the very same teardown
+// observation, not a second close against an already-closed durable row.
+interface ContractCloseFlight {
+  work: Promise<CloseSessionResult>;
+  observers: Set<() => void>;
+  stopped: boolean;
+  retired?: Promise<void>;
+  owner: DaemonSession;
+  generation: number;
+}
+const retiringInternalCloses = new Map<string, ContractCloseFlight>();
+function observeContractClose(flight: ContractCloseFlight, observer?: () => void): Promise<CloseSessionResult> {
+  if (!observer) return flight.work;
+  if (flight.stopped) observer();
+  else flight.observers.add(observer);
+  // UI close may return as soon as the durable row closes. An internal
+  // observer needs the teardown fence even when the first caller did not.
+  return flight.work.then(async result => { await flight.retired; return result; });
+}
+const contractCloseInFlight = new Map<string, ContractCloseFlight>();
 export function closeSession(sessionId: string, opts?: Parameters<typeof closeSessionBody>[1]): Promise<CloseSessionResult> {
   if (opts?.executionCapacityRecovery) return recoverCapacityWithClose(sessionId, opts);
   const ds = findActiveBySessionId(sessionId);
+  const row = ds?.session ?? (opts?.onExecutionStopped ? sessionStore.getOwnedSession(sessionId) : undefined);
+  const marker = (row as sessionStore.InternalTaskSession | undefined)?.internalTask;
+  const retirementKey = marker && JSON.stringify([row!.larkAppId, sessionId, marker.eventId]);
+  const retiring = retirementKey && retiringInternalCloses.get(retirementKey);
+  if (retiring && opts?.onExecutionStopped && (!ds || (ds === retiring.owner && closeFenceGeneration(ds) === retiring.generation))) {
+    return observeContractClose(retiring, opts.onExecutionStopped);
+  }
   const controller = ds ? controllerForSession(ds) : undefined;
-  if (!controller || controller.store.read(controller.ref)!.lifecycle === 'closed') return closeSessionBody(sessionId, opts);
+  if (!ds || !controller || controller.store.read(controller.ref)!.lifecycle === 'closed') return closeSessionBody(sessionId, opts);
   const key = JSON.stringify(controller.ref);
-  const pending = contractCloseInFlight.get(key); if (pending) return pending;
+  const pending = contractCloseInFlight.get(key);
+  if (pending) return observeContractClose(pending, opts?.onExecutionStopped);
+  const observers = new Set<() => void>();
+  if (opts?.onExecutionStopped) observers.add(opts.onExecutionStopped);
+  const onStopped = () => {
+    if (flight.stopped) return;
+    flight.stopped = true;
+    for (const observer of observers) {
+      try { observer(); } catch { logger.warn('[close] stop observer failed; retain reconciliation'); }
+    }
+    observers.clear();
+  };
   // Snapshot before beginControl: any active non-close operation (cancel/
   // suspend/restart/resume) is about to be superseded by this close. The
   // contract retires it as `uncertain`, and its side effects are unproven, so
@@ -18370,7 +18455,12 @@ export function closeSession(sessionId: string, opts?: Parameters<typeof closeSe
   // run, so this attempt's pre-dispatch failure cannot prove "no effect". The
   // same holds when this close superseded another unsettled operation.
   const freshAttempt = !joined && !supersededUnsettledOperation;
-  const work = controller.flushPrimary().then(() => closeSessionBody(sessionId, opts)).then(async result => {
+  const work: Promise<CloseSessionResult> = controller.flushPrimary().then(() => closeSessionBody(sessionId, {
+    ...opts,
+    // Preserve the ordinary close path when no internal observer has joined.
+    get onExecutionStopped() { return observers.size || marker ? onStopped : undefined; },
+    trackRetirement: retired => { flight.retired = retired; },
+  })).then(async result => {
     controller.controlResult(operation.operationId, result.ok ? 'confirmed'
       : result.effect === 'not_dispatched' && freshAttempt ? 'failed_before_effect'
       : result.effect === 'rejected' && freshAttempt ? 'rejected'
@@ -18378,14 +18468,20 @@ export function closeSession(sessionId: string, opts?: Parameters<typeof closeSe
     await controller.flushPrimary();
     return result;
   }, error => { controller.controlResult(operation.operationId, 'uncertain', undefined, String(error)); throw error; });
-  contractCloseInFlight.set(key, work);
-  void work.finally(() => { if (contractCloseInFlight.get(key) === work) contractCloseInFlight.delete(key); }).catch(() => {});
+  const flight: ContractCloseFlight = { work, observers, stopped: false, owner: ds, generation: closeFenceGeneration(ds) };
+  if (retirementKey) {
+    retiringInternalCloses.set(retirementKey, flight);
+    const clear = () => { if (retiringInternalCloses.get(retirementKey) === flight) retiringInternalCloses.delete(retirementKey); };
+    void work.finally(() => flight.retired).then(clear, clear);
+  }
+  contractCloseInFlight.set(key, flight);
+  void work.finally(() => { if (contractCloseInFlight.get(key) === flight) contractCloseInFlight.delete(key); }).catch(() => {});
   return work;
 }
 
 async function closeSessionBody(
   sessionId: string,
-  opts?: { executionCapacityRecovery?: { token: string; timeoutMs?: number }; awaitWorkerExit?: boolean; workspaceRetirement?: Session['workspaceRetirement']; cardVisibility?: 'private' | 'public'; explicitClose?: boolean; userClosed?: boolean; backgroundExecutionCleanup?: boolean; archiveCodex?: boolean; remoteOrphanProof?: true; onArchiveError?: (error: string) => Promise<unknown>; onCodexCleanupRelease?: (ticket: CodexCleanupReleaseTicket) => void; onClosedCardQueued?: (receipt: Promise<boolean>, replyTargetKey?: string) => void },
+  opts?: { onExecutionStopped?: () => void; trackRetirement?: (retired: Promise<void>) => void; executionCapacityRecovery?: { token: string; timeoutMs?: number }; awaitWorkerExit?: boolean; workspaceRetirement?: Session['workspaceRetirement']; cardVisibility?: 'private' | 'public'; explicitClose?: boolean; userClosed?: boolean; backgroundExecutionCleanup?: boolean; archiveCodex?: boolean; remoteOrphanProof?: true; onArchiveError?: (error: string) => Promise<unknown>; onCodexCleanupRelease?: (ticket: CodexCleanupReleaseTicket) => void; onClosedCardQueued?: (receipt: Promise<boolean>, replyTargetKey?: string) => void },
 ): Promise<CloseSessionResult> {
   // `awaitWorkerExit` (default true): whether to block on the worker process
   // actually exiting before returning. A busy CLI wedges in node-pty teardown
@@ -18452,10 +18548,17 @@ async function closeSessionBody(
     ? teardownAuthoritativePersistentBackingBeforeCloseImpl(teardownTarget, true)
     : false;
   let killedLive = false;
-  const hadWorkerReference = !!ds?.worker;
-  const hadLiveWorker = !!ds?.worker && !ds.worker.killed;
-  const closingWorker = ds?.worker ?? undefined;
-  const closeWorkerGeneration = ds ? closeFenceGeneration(ds) : undefined;
+  let hadWorkerReference = !!ds?.worker;
+  let hadLiveWorker = !!ds?.worker && !ds.worker.killed;
+  let closingWorker = ds?.worker ?? undefined;
+  let internalClosePidSnapshot = closingWorker?.pid ?? stored?.pid;
+  let closeWorkerGeneration = ds ? closeFenceGeneration(ds) : undefined;
+  const internalMarker = ((stored ?? ds?.session) as sessionStore.InternalTaskSession | undefined)?.internalTask;
+  const nativeExecution = internalMarker && {
+    eventId: internalMarker.eventId,
+    workerGeneration: closeWorkerGeneration ?? stored?.workerGeneration,
+    turnId: ds?.currentTurnId ?? internalMarker.eventId,
+  };
   const capacityAppId = ds?.larkAppId ?? stored?.larkAppId ?? '';
   const capacityRecord = (ds?.session.executionCapacity ?? stored?.executionCapacity)
     ? sessionStore.readExecutionCapacityState(capacityAppId)?.records[sessionId] : undefined;
@@ -18536,6 +18639,29 @@ async function closeSessionBody(
   const preparedRemoteRequestId = ds?.remoteCloseState?.phase === 'prepared'
     ? ds.remoteCloseState.requestId
     : undefined;
+  // The prepare above yielded. Fence a worker swap before committing the row.
+  if (isOwnedRemoteRunnerClose && !opts?.remoteOrphanProof && (prepared.runnerRequestId || preparedRemoteRequestId)
+      && (!ds || !prepared.runnerRequestId || preparedRemoteRequestId !== prepared.runnerRequestId || !ownsPreparedRunner(ds))) {
+    return { ok: false, alreadyClosed: false, error: 'remote_runner_close_reconciliation_required',
+      retryable: false, recovery: 'uncertain', effect: 'unknown' };
+  }
+  // A dormant runner may spawn a control worker during prepare. Its
+  // retirement has a different lifetime from the original turn.
+  if (isOwnedRemoteRunnerClose && preparedRemoteRequestId && ds?.worker && !hadLiveWorker) {
+    closingWorker = ds.worker;
+    closeWorkerGeneration = closeFenceGeneration(ds);
+    hadWorkerReference = true;
+    hadLiveWorker = !closingWorker.killed;
+    internalClosePidSnapshot = closingWorker.pid ?? internalClosePidSnapshot;
+  }
+  // Logical close can succeed on a closed replay, a purged runner or a
+  // worker-less row without lineage. None is a remote cancellation receipt.
+  // Snapshot the provider proof before close_commit clears the runtime state.
+  const remoteExecutionStopped = isOwnedRemoteRunnerClose
+    ? wasOpen && !opts?.remoteOrphanProof && !!preparedRemoteRequestId
+    : isOwnedRiffClose || isOwnedMojoClose
+      ? wasOpen && (!!preparedRemoteRequestId || !!prepared.taskId)
+      : !stored?.remoteBackendState && !ds?.session.remoteBackendState;
 
   // 会话关闭即可回收其崩溃重启计数；否则每个曾崩溃过的 session 会在 daemon
   // 生命周期内永久占位（restartCounts 此前无任何 delete）。
@@ -18828,6 +18954,34 @@ async function closeSessionBody(
   }
   const settleClosedCapacity = (workerExitProven: boolean): void => {
     if (!closedSnapshot) return;
+    // Internal delegation needs the SAME backend readback even when ordinary
+    // per-user execution capacity is not configured. Neither a closed row nor
+    // the supervisor exit alone proves the native execution stopped.
+    if ((opts?.onExecutionStopped || nativeExecution) && workerExitProven && isOwnedClose && remoteExecutionStopped && !prepared.residual
+        && !mojoCloseResidualForRow(sessionStore.getOwnedSession(sessionId))
+        && !findActiveBySessionId(sessionId)) {
+      const target = persistentBackendTargetForSession(ds ?? {session:closedSnapshot,larkAppId:capacityAppId} as DaemonSession);
+      const backingAbsent = !target || (target.backendType === 'tmux'
+        ? TmuxBackend.probeSessionForTeardown(target.sessionName,target.socketName)
+        : probePersistentBackendTarget(target)) === 'missing';
+      const workers = [...retiringWorkersForSession(sessionId),...(closingWorker?[closingWorker]:[])];
+      const pid = closeCapacity?.pid ?? internalClosePidSnapshot;
+      const row = sessionStore.getOwnedSession(sessionId);
+      const executorIdentified = !!closingWorker || !!pid || !!target || !!prepared.taskId;
+      if (executorIdentified && backingAbsent && workers.every(w=>w.exitCode!=null||w.signalCode!=null)
+          && (!pid || !defaultPidLiveness(pid)) && row?.status === 'closed') {
+        if (nativeExecution && nativeExecution.workerGeneration !== undefined
+            && (row as sessionStore.InternalTaskSession).internalTask?.eventId === nativeExecution.eventId) {
+          try {
+            recordInternalNativeClose(config.session.dataDir, capacityAppId, sessionId,
+              { ...nativeExecution, workerGeneration: nativeExecution.workerGeneration });
+          } catch {
+            logger.warn('[internal-task] teardown receipt unavailable; retain cancellation reconciliation');
+          }
+        }
+        opts?.onExecutionStopped?.();
+      }
+    }
     if (workerExitProven && closeCapacity && isOwnedClose && !prepared.residual) {
       const target = persistentBackendTargetForSession(ds ?? { session: closedSnapshot, larkAppId: capacityAppId } as DaemonSession);
       // Worker exit is not backend absence: tmux/adopt/remote work can outlive it.
@@ -18873,7 +19027,7 @@ async function closeSessionBody(
     }
   };
 
-  if (closedSnapshot?.executionCapacity && !hadLiveWorker) {
+  if ((closedSnapshot?.executionCapacity || opts?.onExecutionStopped || nativeExecution) && !hadLiveWorker) {
     cancelWaitingExecutionCapacity(capacityAppId, sessionId);
     // `.killed` only records a sent signal, and a cleared pointer may have a
     // retirement still in flight. Neither is proof that execution has ended.
@@ -18906,13 +19060,16 @@ async function closeSessionBody(
           `[${sessionId.slice(0, 8)}] close fence missing; refusing XPI shared-cwd coordinator migration`,
         );
         await runClosedLifecycle(false);
-      } else void closeFence.then(() => runClosedLifecycle(true), (error) => {
-        logger.error(
-          `[${sessionId.slice(0, 8)}] close fence rejected before XPI shared-cwd migration: `
-          + `${error instanceof Error ? error.message : String(error)}`,
-        );
-        return runClosedLifecycle(false);
-      });
+      } else {
+        const retired = closeFence.then(() => runClosedLifecycle(true), (error) => {
+          logger.error(
+            `[${sessionId.slice(0, 8)}] close fence rejected before XPI shared-cwd migration: `
+            + `${error instanceof Error ? error.message : String(error)}`,
+          );
+          return runClosedLifecycle(false);
+        });
+        opts?.trackRetirement?.(retired);
+      }
     }
   }
 
@@ -20623,11 +20780,15 @@ export function sendWorkerSessionInput(
  *  transfer buffer: a keep-alive is only worth sending to the CLI that holds
  *  the warm cache right now, never replayed into a replacement worker. */
 export function sendPromptCacheKeepalive(ds: DaemonSession, text: string): boolean {
+  if (new InternalParentWaitStore(config.session.dataDir).sessionWaiting(ds.larkAppId, ds.session.sessionId)) return false;
   const worker = ds.worker;
   if (!worker || worker.killed || transferInputGates.has(ds)) return false;
   const message: DaemonToWorker = { type: 'prompt_cache_keepalive', text };
   try {
-    return afterWorkerIpcBootstrap(worker, () => worker.send(message));
+    return afterWorkerIpcBootstrap(worker, () => {
+      if (new InternalParentWaitStore(config.session.dataDir).sessionWaiting(ds.larkAppId, ds.session.sessionId)) return false;
+      return worker.send(message);
+    });
   } catch {
     return false;
   }
@@ -26989,6 +27150,25 @@ function pinSessionTempRoot(ds: DaemonSession, preserveMissingPin = false): stri
   return pinned;
 }
 
+/** Shared by initial fork and backend reattach. Neither a missing serialized
+ * marker nor a new worker generation can turn accepted internal work ordinary. */
+export function internalTaskWorkerBotConfig<T extends { triggerUserAuth?: import('../services/trigger-user-auth.js').TriggerUserAuthConfig; larkToolBinding?: boolean }>(
+  ds: Pick<DaemonSession, 'session' | 'larkAppId'>, cfg: T): T {
+  if (!internalTaskWorkerInitFlags(ds).internalTaskExecution) return cfg;
+  const marker = (ds.session as unknown as { internalTask?: { authorityMode?: string } }).internalTask;
+  if (marker?.authorityMode === 'independent') return cfg;
+  // Unknown/missing internal proofs still install the managed wrappers so their
+  // host checks deny; native machine credentials are never a fallback.
+  return { ...cfg, larkToolBinding: true, triggerUserAuth: { ...cfg.triggerUserAuth,
+    enabled: true, tools: ['lark-cli', 'bytedcli'], capabilities: ['lark-user', 'bytecloud', 'meego'] } };
+}
+
+export function internalTaskWorkerInitFlags(ds: Pick<DaemonSession, 'session' | 'larkAppId'>): { internalTaskExecution?: true } {
+  return Object.hasOwn(ds.session, 'internalTask')
+    || hasInternalTaskWorkerSession(config.session.dataDir, ds.larkAppId, ds.session.sessionId)
+    ? { internalTaskExecution: true } : {};
+}
+
 function forkWorkerPrepared(
   ds: DaemonSession,
   promptInput: string | CliTurnPayload,
@@ -26997,6 +27177,11 @@ function forkWorkerPrepared(
   protectedHttpEgressPolicy?: ProtectedHttpEgressWorkerPolicy,
   preparedBot?: ReturnType<typeof getBot>,
 ): boolean {
+  // Internal cancellation revokes delayed/DNS-prepared starts, not only a live PID.
+  if (Object.hasOwn(ds.session, 'internalTask')
+    && (ds.session.status !== 'active' || findActiveBySessionId(ds.session.sessionId) !== ds)) {
+    opts.onAdmission?.('rejected'); return false;
+  }
   if (feedbackMaintenanceActive(config.session.dataDir)) {
     opts.onAdmission?.('rejected');
     return false;
@@ -27284,7 +27469,7 @@ function forkWorkerPrepared(
 
   const cb = requireCallbacks();
   const bot = preparedBot ?? getBot(ds.larkAppId);
-  const botCfg = bot.config;
+  const botCfg = internalTaskWorkerBotConfig(ds, bot.config);
   const launchChoice = resolveSessionLaunchModelChoice(ds, botCfg);
   if (launchChoice.blocked && !opts.reattachLiveBackend && !isSharedAdoptSession(ds)) {
     const blockedTurnId = fallbackTurnId(ds, initTurnId);
@@ -28398,6 +28583,7 @@ function forkWorkerPrepared(
   const effectiveInstanceBinding = effectiveCodexInstanceBinding(ds.session.cliInstanceBinding, ds.session);
   initMsg = {
     type: 'init',
+    ...internalTaskWorkerInitFlags(ds),
     sessionTmpRoot: pinSessionTempRoot(ds, opts.reattachLiveBackend === true || isSharedAdoptSession(ds)),
     sessionId: ds.session.sessionId,
     ...(ds.triggerEnv ? { triggerEnv: ds.triggerEnv } : {}),
@@ -29383,6 +29569,8 @@ function setupWorkerHandlers(
   const cliAutoTitlePoller = createCliAutoTitlePoller({
     isEligible: () => {
       if (!ownsLifecycleMutation() || isRemoteBackendSession(ds) || hasManualSessionTitle(ds.session)) return false;
+      if (internalTaskWorkerInitFlags(ds).internalTaskExecution) return false;
+      if (new InternalParentWaitStore(config.session.dataDir).sessionWaiting(ds.larkAppId, ds.session.sessionId)) return false;
       try {
         const liveBotCfg = getBot(ds.larkAppId).config;
         return liveBotCfg.streamingCardAutoTitle === true
@@ -29563,6 +29751,7 @@ function setupWorkerHandlers(
     dispatchAttempt?: number,
     opts?: { allowExplicitScheduledFinal?: boolean },
   ): boolean => {
+    if (internalTaskWorkerInitFlags(ds).internalTaskExecution) return true;
     if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return true;
     if (isSilentMessageListenerSession(ds.session)) return true;
     // No-transport session (apiOnly bot or HTTP virtual chat): there is no real
@@ -37745,13 +37934,24 @@ function setupWorkerHandlers(
           );
           break;
         }
+        // Host-owned durable park evidence, never a worker-supplied JSON flag.
+        // A stale generation cannot hide another executor's missing delivery.
+        // The initial ordinary attempt can be encoded as zero. Internal
+        // park identity omits it; both refer to the same original turn.
+        const internalWait = new InternalParentWaitStore(config.session.dataDir).read({
+          larkAppId: ds.larkAppId, sessionId: msg.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt === 0 ? undefined : msg.dispatchAttempt,
+        });
+        const internalDelegatedWait = !!internalWait && !['aborted', 'delivered'].includes(internalWait.phase)
+          && internalWait.execution.workerGeneration === workerGeneration;
+        const internalChildExecution = !!internalTaskWorkerInitFlags(ds).internalTaskExecution;
+        const internalSuppressedTerminal = internalDelegatedWait || internalChildExecution;
         // A Claude turn that ended on an API safety refusal (after Claude Code's
         // own retry). If the bot's chain takes it (opt-in `refusal`, same CLI,
         // once per turn), hold the whole terminal untouched — no card, recovery
         // or outcome — until the switch is decided; the switch then replays it
         // through this same handler. Only Lark turns: an HTTP / async / duty
         // caller needs its failure at once.
-        if (refusalReplay === undefined && msg.status === 'failed' && msg.safetyRefusal === true
+        if (!internalSuppressedTerminal && refusalReplay === undefined && msg.status === 'failed' && msg.safetyRefusal === true
           && !msg.continuationFailure
           && sessionCliId(ds, botCfg) === 'claude-code' && !ds.session.vcMeetingReceiver
           && ownsLifecycleMutation() && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
@@ -37790,7 +37990,7 @@ function setupWorkerHandlers(
           && ds.lastCliInputTurnId !== undefined && ds.lastCliInputTurnId !== msg.turnId;
         releaseRawInputFenceOnTerminal(ds, msg.turnId);
         if (effectiveCliId === 'codex' || effectiveCliId === 'antigravity') terminateProgressDelivery(ds, msg.turnId, msg.dispatchAttempt);
-        cliAutoTitlePoller.trigger();
+        if (!internalSuppressedTerminal) cliAutoTitlePoller.trigger();
         const isPrivateReplySession = privateReplyEnabled(ds.session);
         const turnHasCrossChatOrigin = (turnId: string): boolean =>
           !!(ds.session.turnReplyContexts?.[turnId]?.crossChatOrigin
@@ -37877,7 +38077,7 @@ function setupWorkerHandlers(
         }
         // The「本轮回顾」panel goes on the turn's last card once it settles —
         // and only if the CLI recaps the turn (core/turn-recap-state.ts).
-        const recapWanted = msg.status === 'completed' && turnRecapIo.enabled(ds);
+        const recapWanted = !internalSuppressedTerminal && msg.status === 'completed' && turnRecapIo.enabled(ds);
         const frozenSink = journal?.sink(msg.sessionId, msg.turnId);
         const requiresReply = frozenSink?.kind === 'im' && frozenSink.answerRequired === true;
         const ownAnswered = () => requiresReply
@@ -37892,7 +38092,7 @@ function setupWorkerHandlers(
           return isFinalTurnTerminalCarrier(ds.turnTerminalCarriers?.get(absorbedHost.hostTurnId))
             || absorbedSettledInHostLedger();
         };
-        let emptyRequiredReply = requiresReply && msg.status === 'completed'
+        let emptyRequiredReply = !internalSuppressedTerminal && requiresReply && msg.status === 'completed'
           && (msg.outputDisposition === 'nothing_to_send' || msg.outputDisposition === 'empty_answer');
         let recovery: ImRecoveryOutcome | undefined;
         let verifyRecoveryWrite: (() => void) | undefined;
@@ -38105,14 +38305,14 @@ function setupWorkerHandlers(
           recordTombstone: true,
         });
         // Read before the code below settles the auto-compact and HTTP-wait markers.
-        const outcomeExcluded = isTurnOutcomeExcluded(ds, msg.turnId);
+        const outcomeExcluded = internalSuppressedTerminal || isTurnOutcomeExcluded(ds, msg.turnId);
         // Excluded rounds deliberately keep the previous visible turn result.
         // Once such a round ends, close only its own activity window. The helper
         // reads the turn's exact ledger timestamp, never the session-global
         // lastMessageAt, so a newer human round stays pending even when its
         // activity was published before currentTurnId changed.
         if (outcomeExcluded) holdLastTurnThroughExcludedTerminal(ds, msg.turnId);
-        observeTurnResultTerminal(ds, msg, workerGeneration);
+        if (!internalSuppressedTerminal) observeTurnResultTerminal(ds, msg, workerGeneration);
         const clearedAutoCompactPendingCard = ds.streamCardPendingTurnId === msg.turnId;
         if (settleAutoCompactSafeComposerRefusal(ds, msg)) {
           if (clearedAutoCompactPendingCard) {
@@ -38186,6 +38386,20 @@ function setupWorkerHandlers(
                 policyCapability: terminalOrigin.policyCapability,
               }
             : undefined;
+        }
+        if (internalSuppressedTerminal) {
+          // All exact-turn capacity/input/auth cleanup above still runs. The
+          // original IM delivery is pending in InternalParentWaitStore, so do
+          // not manufacture a final, failure card, recovery turn or recap.
+          callbacks?.onCodexCapacitySettle?.(ds, 'internal_parent_wait', msg.turnId);
+          await cb.onTurnTerminal?.(ds, msg, { workerGeneration, deliveryStatus: 'pending' });
+          await retireReplyCardDisplay(ds, { turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, silent: true },
+            (body, type, uuid, beforeWrite) => scopedReply(body, type, msg.turnId, { uuid, beforeWrite }), ownsTerminalLifecycle);
+          ds.cotForced = undefined;
+          ds.lastThinkingUpdate = undefined;
+          ds.pendingFailedTurnRewinds?.delete(msg.turnId);
+          logger.info(`[${t}] Preserved internal parent delivery obligation at exact terminal ${msg.turnId.substring(0, 16)}`);
+          break;
         }
         // Settle this turn's native CoT message, if one is live. Cosmetic and
         // self-catching — must never delay or fail the terminal path
@@ -42639,6 +42853,12 @@ function deliverFinalOutput(
   frozenScheduledTurnId?: string,
   frozenCrossChatOrigin?: import('../types.js').FrozenSessionReplyContext['crossChatOrigin'] | null,
 ): void {
+  if (internalTaskWorkerInitFlags(ds).internalTaskExecution) {
+    try { recordInternalWorkerOutputException(config.session.dataDir, ds.larkAppId, ds.session, msg.turnId, 'internal_unstructured_final', msg.content); }
+    catch (error) { logger.warn(`[internal-task] final retained pending recovery: ${String(error)}`); }
+    onComplete?.(false);
+    return;
+  }
   const scheduledTurn = msg.turnId.startsWith('schedule:') || msg.turnId.startsWith('scheduled-')
     ? msg.turnId
     : undefined;
@@ -44287,7 +44507,7 @@ function forkAdoptWorkerUnmetered(
   if (!adopted) throw new Error('forkAdoptWorker called without adoptedFrom');
 
   const bot = getBot(ds.larkAppId);
-  const botCfg = bot.config;
+  const botCfg = internalTaskWorkerBotConfig(ds, bot.config);
   const agentCfg = sessionAgentConfig(ds, botCfg, { allowTraexCatalogEmptyReattach: true });
   const globalConfig = readGlobalConfig();
   const effectivePluginIds = resolveEffectivePluginIds(botCfg, globalConfig);
@@ -44517,6 +44737,7 @@ function forkAdoptWorkerUnmetered(
   }
   initMsg = {
     type: 'init',
+    ...internalTaskWorkerInitFlags(ds),
     sessionTmpRoot: pinSessionTempRoot(ds, true),
     sessionId: ds.session.sessionId,
     chatId: ds.chatId,

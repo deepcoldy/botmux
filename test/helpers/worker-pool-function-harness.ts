@@ -1,3 +1,6 @@
+import { hasInternalTaskWorkerSession } from '../../src/services/internal-task-transport.js';
+import { recordInternalWorkerOutputException } from '../../src/services/internal-task-output-policy.js';
+import { InternalParentWaitStore } from '../../src/core/internal-parent-wait.js';
 /** Execute a production closure with explicit host dependencies, matching the
  * worker-function harness while the pool still has no importable host seam. */
 import { randomUUID } from 'node:crypto';
@@ -92,6 +95,11 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (typeof key === 'string' && key in WORKER_POOL_WEAK_CONTAINERS) {
     return scope[key] ??= WORKER_POOL_WEAK_CONTAINERS[key]();
   }
+  if (key === 'hasInternalTaskWorkerSession') return hasInternalTaskWorkerSession;
+  if (key === 'recordInternalWorkerOutputException') return recordInternalWorkerOutputException;
+  if (key === 'internalTaskWorkerBotConfig') return scope[key] ??= loadWorkerPoolFunction('internalTaskWorkerBotConfig', scope);
+  if (key === 'internalTaskWorkerInitFlags') return scope[key] ??= loadWorkerPoolFunction('internalTaskWorkerInitFlags', scope);
+  if (key === 'InternalParentWaitStore') return InternalParentWaitStore;
   if (key === 'randomUUID') return randomUUID;
   if (key === 'isDutyTurn') return isDutyTurn;
   if (key === 'dutyStreamingCardSuppressed') return dutyStreamingCardSuppressed;

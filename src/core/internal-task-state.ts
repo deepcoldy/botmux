@@ -9,6 +9,7 @@ export interface TaskContract {
   inputDigest: string;
   contractDigest: string;
   producerId: string;
+  identityMode?: 'original_local' | 'independent_remote';
 }
 export interface TaskResult {
   evidence: string[];
@@ -22,6 +23,8 @@ export interface InternalTask extends TaskContract {
   attempt: number;
   status: 'pending' | 'offered' | 'running' | 'completed' | 'failed' | 'cancelled';
   result?: TaskResult;
+  blocks?: Record<string, {reason: 'credential_needed'|'confirmation_needed'; request: Record<string, unknown>; acknowledged: boolean; receivedAt: number; issue?: string}>;
+  resumedBlocks?: string[];
 }
 export interface InternalAction {
   id: string;
@@ -50,13 +53,22 @@ export interface InternalTaskState {
 interface EventIdentity { eventId: string; parentTaskId: string; planRevision: number }
 export type InternalTaskEvent = EventIdentity & (
   | { kind: 'plan'; tasks: TaskContract[]; reuse?: Array<{ taskId: string; fromRevision: number; fromAttempt: number }> }
+  | { kind: 'block'; taskId: string; attempt: number; blockId: string; reason: 'credential_needed'|'confirmation_needed'; request: Record<string, unknown>; receivedAt: number }
+  | { kind: 'block_issue'; taskId: string; attempt: number; blockId: string; issue: string }
+  | { kind: 'resume_block'; taskId: string; attempt: number; blockId: string }
+  | { kind: 'acknowledge_block'; taskId: string; attempt: number; blockId: string }
   | { kind: 'park' }
+  | { kind: 'unpark' }
   | { kind: 'reconcile'; operationId: string; reason: string }
+  | { kind: 'resolve_result'; taskId: string; attempt: number; result: TaskResult }
   | { kind: 'cancel'; taskId?: string }
   | { kind: 'started'; taskId: string; attempt: number }
   | { kind: 'result'; taskId: string; attempt: number; result: TaskResult }
   | { kind: 'failed'; taskId: string; attempt: number; result?: TaskResult }
   | { kind: 'retry'; taskId: string; attempt: number }
+  /** Host-only repair: the operation ledger proves every execution is
+   * terminally side-effect-free, so a barrier-wedged task may recompute. */
+  | { kind: 'release_no_effect'; taskId: string; reason: string }
 );
 export function createInternalTaskState(parentTaskId: string): InternalTaskState {
   return { parentTaskId, planRevision: 0, version: 0, reviewGeneration: 0, phase: 'active', tasks: {}, seenEvents: [], cancellationTombstones: [], replayBarriers: [], reconciledOperations: [], intents: [] };
@@ -83,7 +95,7 @@ export function validateInternalTaskResult(value: unknown, outcome: 'completed' 
 function validateEvent(event: InternalTaskEvent): void {
   if (!isRecord(event) || !nonempty(event.eventId) || !nonempty(event.parentTaskId)
     || !Number.isSafeInteger(event.planRevision) || event.planRevision < 1) throw new Error('Invalid task event');
-  const extra: Record<string, string[]> = { plan: ['tasks', 'reuse'], park: [], cancel: ['taskId'], started: ['taskId', 'attempt'], result: ['taskId', 'attempt', 'result'], failed: ['taskId', 'attempt', 'result'], retry: ['taskId', 'attempt'], reconcile: ['operationId', 'reason'] };
+  const extra: Record<string, string[]> = { plan: ['tasks', 'reuse'], park: [], unpark: [], cancel: ['taskId'], started: ['taskId', 'attempt'], result: ['taskId', 'attempt', 'result'], failed: ['taskId', 'attempt', 'result'], retry: ['taskId', 'attempt'], reconcile: ['operationId', 'reason'], resolve_result: ['taskId', 'attempt', 'result'], block:['taskId','attempt','blockId','reason','request','receivedAt'], block_issue:['taskId','attempt','blockId','issue'], resume_block:['taskId','attempt','blockId'], acknowledge_block:['taskId','attempt','blockId'] , release_no_effect: ['taskId', 'reason'] };
   if (typeof event.kind !== 'string' || !Object.hasOwn(extra, event.kind) || !exact(event, ['eventId', 'parentTaskId', 'planRevision', 'kind', ...extra[event.kind]])) throw new Error('Invalid task event kind or fields');
   if (event.kind === 'plan') {
     validatePlan(event.tasks);
@@ -93,19 +105,26 @@ function validateEvent(event: InternalTaskEvent): void {
     if (!nonempty(event.operationId) || !nonempty(event.reason)) throw new Error('Invalid reconciliation');
   } else if (event.kind === 'cancel') {
     if (event.taskId !== undefined && !nonempty(event.taskId)) throw new Error('Invalid cancel task');
-  } else if (event.kind !== 'park') {
+  } else if (event.kind === 'release_no_effect') {
+    if (!nonempty(event.taskId) || !nonempty(event.reason)) throw new Error('Invalid release_no_effect');
+  } else if (event.kind !== 'park' && event.kind !== 'unpark') {
     if (!nonempty(event.taskId) || !Number.isSafeInteger(event.attempt) || event.attempt < 1) throw new Error('Invalid attempt');
-    if (event.kind === 'result' || (event.kind === 'failed' && event.result !== undefined)) {
-      validateInternalTaskResult(event.result, event.kind === 'result' ? 'completed' : 'failed');
+    if (event.kind === 'block' || event.kind === 'block_issue' || event.kind === 'resume_block' || event.kind === 'acknowledge_block') {
+      if (!nonempty(event.blockId)) throw new Error('invalid block identity');
+      if (event.kind === 'block_issue' && !nonempty(event.issue)) throw new Error('invalid block issue');
+      if (event.kind === 'block' && (!['credential_needed','confirmation_needed'].includes(event.reason) || !isRecord(event.request) || !Number.isSafeInteger(event.receivedAt) || event.receivedAt < 0)) throw new Error('invalid block');
+    }
+    if (event.kind === 'result' || event.kind === 'resolve_result' || (event.kind === 'failed' && event.result !== undefined)) {
+      validateInternalTaskResult(event.result, event.kind === 'result' || event.kind === 'resolve_result' ? 'completed' : 'failed');
     }
   }
 }
 function sameContract(a: TaskContract, b: TaskContract): boolean {
-  return a.taskId === b.taskId && a.operationId === b.operationId && a.inputDigest === b.inputDigest && a.contractDigest === b.contractDigest && a.producerId === b.producerId
+  return a.taskId === b.taskId && a.operationId === b.operationId && a.inputDigest === b.inputDigest && a.contractDigest === b.contractDigest && a.producerId === b.producerId && a.identityMode === b.identityMode
     && canonical([...a.dependencies].sort()) === canonical([...b.dependencies].sort());
 }
 function validatePlan(tasks: TaskContract[]): void {
-  if (!Array.isArray(tasks) || tasks.some(t => !isRecord(t) || !exact(t, ['taskId', 'operationId', 'dependencies', 'inputDigest', 'contractDigest', 'producerId']) || !nonempty(t.taskId) || !nonempty(t.operationId) || !nonempty(t.inputDigest) || !nonempty(t.contractDigest) || !nonempty(t.producerId) || !Array.isArray(t.dependencies) || !t.dependencies.every(nonempty) || new Set(t.dependencies).size !== t.dependencies.length)) throw new Error('Invalid task contract');
+  if (!Array.isArray(tasks) || tasks.some(t => !isRecord(t) || !exact(t, ['taskId', 'operationId', 'dependencies', 'inputDigest', 'contractDigest', 'producerId', 'identityMode']) || !nonempty(t.taskId) || !nonempty(t.operationId) || !nonempty(t.inputDigest) || !nonempty(t.contractDigest) || !nonempty(t.producerId) || (t.identityMode!==undefined&&!['original_local','independent_remote'].includes(t.identityMode)) || !Array.isArray(t.dependencies) || !t.dependencies.every(nonempty) || new Set(t.dependencies).size !== t.dependencies.length)) throw new Error('Invalid task contract');
   const byId = new Map(tasks.map(task => [task.taskId, task]));
   if (byId.size !== tasks.length || tasks.some(t => !t.taskId || !t.inputDigest || !t.contractDigest || !t.producerId)) throw new Error('Invalid task contract');
   const visited = new Set<string>(), visiting = new Set<string>();
@@ -143,6 +162,32 @@ export function transitionInternalTask(previous: InternalTaskState, event: Inter
       task.status = 'failed'; task.result = { evidence: task.result?.evidence ?? [], output: task.result?.output ?? null, sideEffect: 'unknown' };
       delete task.resultIdentity;
       if (!state.replayBarriers.includes(taskId)) state.replayBarriers.push(taskId);
+    }
+  } else if (event.kind === 'resolve_result') {
+    const task = Object.hasOwn(state.tasks, event.taskId) ? state.tasks[event.taskId] : undefined;
+    if (!task || state.phase === 'cancelled' || task.status === 'cancelled' || task.executionRevision !== event.planRevision || task.attempt !== event.attempt
+      || [state.planRevision, task.executionRevision].some(revision => state.cancellationTombstones.includes(cancellationKey(revision, task.taskId))
+        || state.cancellationTombstones.includes(cancellationKey(revision)))
+      || event.result.sideEffect === 'unknown') throw new Error('stale result reconciliation');
+    // This selects an already recorded successful fact; it does NOT grant retry
+    // or release the operation's write fence. Only the host store can prove it.
+    task.status = 'completed'; task.result = structuredClone(event.result);
+    task.resultIdentity = createHash('sha256').update(canonical({ taskId: task.taskId, operationId: task.operationId,
+      executionRevision: task.executionRevision, attempt: task.attempt, result: task.result })).digest('hex');
+    state.reconciledOperations = state.reconciledOperations.filter(id => id !== task.operationId);
+    if (state.phase === 'review') { state.reviewGeneration++; state.phase = 'active'; }
+  } else if (event.kind === 'release_no_effect') {
+    // Host-only repair after the operation ledger proves EVERY execution is
+    // terminally side-effect-free. Release the replay barrier and let the wedged
+    // current-revision task recompute; the trailing offer loop re-emits OFFER.
+    state.replayBarriers = state.replayBarriers.filter(id => id !== event.taskId);
+    const releaseTask = Object.hasOwn(state.tasks, event.taskId) ? state.tasks[event.taskId] : undefined;
+    if (releaseTask && releaseTask.status === 'failed') {
+      releaseTask.status = 'pending';
+      delete releaseTask.result;
+      delete releaseTask.resultIdentity;
+      delete releaseTask.blocks;
+      delete releaseTask.resumedBlocks;
     }
   } else if (event.kind === 'cancel') {
     const key = cancellationKey(event.planRevision, event.taskId);
@@ -217,22 +262,51 @@ export function transitionInternalTask(previous: InternalTaskState, event: Inter
     if (parentCancelled) state.phase = 'cancelled';
   } else {
     if (state.phase === 'cancelled') return { state, actions };
-    if (event.kind === 'park') {
+    if (event.kind === 'unpark') {
+      if (event.planRevision !== state.planRevision) return { state, actions };
+      if (state.phase === 'review') state.reviewGeneration++;
+      state.phase = 'active';
+    } else if (event.kind === 'park') {
       if (event.planRevision !== state.planRevision) return { state, actions };
       if (state.phase === 'active') state.phase = 'waiting';
     } else {
       const task = Object.hasOwn(state.tasks, event.taskId) ? state.tasks[event.taskId] : undefined;
       if (!task || event.planRevision !== task.executionRevision || task.attempt !== event.attempt || task.status === 'cancelled' || state.reconciledOperations.includes(task.operationId)) return { state, actions };
-      if (event.kind === 'retry') {
+      if (event.kind === 'block' || event.kind === 'block_issue' || event.kind === 'resume_block' || event.kind === 'acknowledge_block') {
+        if (task.status !== 'offered' && task.status !== 'running') return {state,actions};
+        if (event.kind === 'block') {
+          if (!task.resumedBlocks?.includes(event.blockId)) {
+            task.blocks ??= Object.create(null);
+            const prior = Object.hasOwn(task.blocks!, event.blockId) ? task.blocks![event.blockId] : undefined;
+            if (prior && (prior.reason !== event.reason || canonical(prior.request) !== canonical(event.request))) throw new Error('conflicting block identity');
+            if (!prior) task.blocks![event.blockId] = {reason:event.reason,request:structuredClone(event.request),acknowledged:false,receivedAt:event.receivedAt};
+          }
+        } else if (event.kind === 'block_issue') {
+          const block = task.blocks && Object.hasOwn(task.blocks,event.blockId) ? task.blocks[event.blockId] : undefined;
+          if (!block || task.resumedBlocks?.includes(event.blockId)) return {state,actions};
+          block.issue = event.issue; block.acknowledged = false;
+        } else if (event.kind === 'resume_block') {
+          if (task.blocks) delete task.blocks[event.blockId];
+          task.resumedBlocks ??= []; if (!task.resumedBlocks.includes(event.blockId)) task.resumedBlocks.push(event.blockId);
+        } else {
+          const block = task.blocks && Object.hasOwn(task.blocks,event.blockId) ? task.blocks[event.blockId] : undefined;
+          // A late ack can arrive after a concurrent resume removed the block.
+          // Acknowledging an already-resumed block is harmless and idempotent;
+          // throwing here would permanently poison the parent's durable pending.
+          if (!block) return { state, actions };
+          block.acknowledged = true;
+          if (state.phase === 'review') { state.reviewGeneration++; state.phase = 'active'; }
+        }
+      } else if (event.kind === 'retry') {
         // Unknown writes require reconciliation, never blind replay.
         if (task.status !== 'failed' || task.result?.sideEffect !== 'none') return { state, actions };
         if (state.phase === 'review') { state.reviewGeneration++; state.phase = 'active'; }
-        task.attempt++; task.executionRevision = state.planRevision; task.status = 'pending'; delete task.result; delete task.resultIdentity;
+        task.attempt++; task.executionRevision = state.planRevision; task.status = 'pending'; delete task.result; delete task.resultIdentity; delete task.blocks; delete task.resumedBlocks;
       } else if (event.kind === 'started') {
         if (task.status === 'offered') task.status = 'running';
       } else if (task.status === 'offered' || task.status === 'running') {
         task.status = event.kind === 'result' ? 'completed' : 'failed';
-        task.result = event.result ? structuredClone(event.result) : { evidence: [], output: null, sideEffect: 'unknown' };
+        task.result = event.result ? structuredClone(event.result) : { evidence: [], output: null, sideEffect: 'unknown' }; delete task.blocks;
         if (event.kind === 'result') task.resultIdentity = createHash('sha256').update(canonical({ taskId: task.taskId, operationId: task.operationId, executionRevision: task.executionRevision, attempt: task.attempt, result: task.result })).digest('hex');
         if (task.result.sideEffect === 'none') state.replayBarriers = state.replayBarriers.filter(id => id !== task.taskId);
       }
@@ -248,7 +322,7 @@ export function transitionInternalTask(previous: InternalTaskState, event: Inter
     }
   }
   const tasks = Object.values(state.tasks);
-  const needsReview = tasks.length > 0 && (tasks.every(t => t.status === 'completed') || tasks.some(t => t.status === 'failed' || t.status === 'cancelled' || t.result?.sideEffect === 'unknown'));
+  const needsReview = tasks.length > 0 && (tasks.every(t => t.status === 'completed') || tasks.some(t => t.status === 'failed' || t.status === 'cancelled' || t.result?.sideEffect === 'unknown' || Object.values(t.blocks ?? {}).some(b=>!b.acknowledged)));
   if (state.phase === 'waiting' && needsReview) { state.phase = 'review'; emit('wake_review'); }
   return { state, actions };
 }

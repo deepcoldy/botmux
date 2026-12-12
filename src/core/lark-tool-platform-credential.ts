@@ -44,7 +44,7 @@ export function boundLarkPlatformPolicy(bot: Pick<BotConfig, 'triggerUserAuth'>)
 export type BoundLarkUserCredential =
   /** Use this token with this application id. `issuer` marks a platform grant,
    *  whose application differs from the bound one by design. */
-  | { ok: true; appId: string; credential: string; issuer?: 'platform' }
+  | { ok: true; appId: string; credential: string; issuer?: 'platform'; grantedScopes?:string[] }
   /** Nothing from the platform side: the caller keeps its bot-app guidance. */
   | { ok: false; reason: 'bot_app_missing' }
   /** The platform decided; `error` tells the agent what the human must do. */
@@ -86,7 +86,7 @@ export async function resolveBoundLarkUserCredential(
   });
   if (platform.state === 'granted') {
     if (platform.identity.tool === 'lark-cli' && 'userAccessToken' in platform.identity && platform.identity.userAccessToken) {
-      return { ok: true, appId: platform.identity.appId, credential: platform.identity.userAccessToken, issuer: 'platform' };
+      return { ok: true, appId: platform.identity.appId, credential: platform.identity.userAccessToken, issuer: 'platform', ...(platform.grantedScopes!==undefined?{grantedScopes:platform.grantedScopes}:{}) };
     }
     // Not transient: retrying returns the same unusable shape.
     return { ok: false, reason: 'platform', error: 'The botmux platform returned a lark-cli credential this machine cannot use. Do not retry; report it to the operator.' };

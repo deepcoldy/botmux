@@ -279,3 +279,11 @@ describe('platformIncrementalAuthorizeUrl', () => {
     expect(platformIncrementalAuthorizeUrl(PAGE, [])).toBe(PAGE);
   });
 });
+
+it('keeps actual token scope metadata through the real platform identity and bound-credential chain',async()=>{
+ grantResponse={...granted,value:{...granted.value,grantedScopes:['docs:write']}};
+ const result=await resolve(bot({enabled:true,tools:['lark-cli'],credentialSource:'platform'}),null).result;
+ expect(result).toMatchObject({ok:true,issuer:'platform',grantedScopes:['docs:write']});
+ grantResponse={...granted,value:{...granted.value,grantedScopes:[]}};
+ expect(await resolve(bot({enabled:true,tools:['lark-cli'],credentialSource:'platform'}),null).result).toMatchObject({ok:true,grantedScopes:[]});
+});

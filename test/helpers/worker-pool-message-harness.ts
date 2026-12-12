@@ -167,6 +167,18 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
     };
   }
   if (!('rememberHostedTurnSource' in scope)) scope.rememberHostedTurnSource = rememberHostedTurnSource;
+  // The internal-task execution chain made the turn_terminal clause probe
+  // durable internal-parent park evidence (InternalParentWaitStore.read) and
+  // internalTaskWorkerInitFlags. Sliced clauses run under a raw `with(scope)`
+  // and cannot see worker-pool's import/module scope; ordinary reply-card
+  // fixtures have no internal wait state, so inert defaults keep master
+  // terminal behaviour. Feature fixtures inject the real store/flags explicitly.
+  if (!('InternalParentWaitStore' in scope)) {
+    scope.InternalParentWaitStore = class { read(): undefined { return undefined; } };
+  }
+  if (!('internalTaskWorkerInitFlags' in scope)) {
+    scope.internalTaskWorkerInitFlags = () => ({});
+  }
   const pool = getWorkerPoolSourceFile();
   const clauses: string[] = [];
   function visit(node: ts.Node) {
