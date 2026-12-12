@@ -41,7 +41,7 @@ import {
 import { turnRepository, wecomTurnEnvelope, wecomTurnRequest } from './turn-request.js';
 import { saveWecomAttachments, discardWecomAttachments, WecomMediaError, WECOM_MEDIA_MAX_BYTES, WECOM_MEDIA_MAX_ITEMS, type WecomLocalAttachment } from '../media.js';
 import { taskCardActionsExpired } from './card-events.js';
-import { clearPendingWorkerIntent, routeTopicInbound } from './topic-agent.js';
+import { clearPendingWorkerIntent, routeTopicInbound, topicWorkerScopeAllows } from './topic-agent.js';
 import { wecomRouteForMessage } from '../../config/session-mode.js';
 import { isSlashSessionGone } from '../core-client.js';
 import type { WecomInboundMessage, WecomTemplateCard } from '../../protocol/types.js';
@@ -172,7 +172,19 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
     const capability = this.capability(message, false);
     if (capability === 'denied') {
       this.admission('denied', message);
-      await requestTalkGrant.call(this, message);
+      // 运行中 quiet 重试的 synthetic Worker 不重复发起授权请求/提示：首次受理
+      // 已告知过拒绝原因，条件恢复后由下一次扫描重试。
+      if (!message.syntheticWorker || !message.workerQuiet) {
+        await requestTalkGrant.call(this, message);
+      }
+      return;
+    }
+    // 纵深防御：即使绕过 admitCreatedTopicWorker 的配置/范围守卫直接 receive
+    // synthetic（旧状态重放、测试、其他调用方），topicAgent 关闭或频道已移出
+    // 入口范围时也不得受理 Worker。
+    if (message.syntheticWorker
+      && !topicWorkerScopeAllows(policy.topicAgent, message.conversationId)) {
+      this.options.log?.(`[topic-agent] 配置未启用或频道不在范围，跳过 synthetic worker ${message.messageId}`);
       return;
     }
     const ctx = markSeen.call(this, message, capability);
@@ -473,6 +485,12 @@ function markSeen(
 /** Save (the message is seen), then reply to it. */
 function saveThenReply(this: WecomBridge, ctx: InboundContext, text: string): Promise<void> {
   this.save();
+  // 后台 quiet 重试撞准入拒绝（额度/会话锁/仓储）时不向工单帖重复发提示：
+  // 状态照常落盘，等待条件恢复后的下一次扫描。
+  if (ctx.message.syntheticWorker && ctx.message.workerQuiet) {
+    this.options.log?.(`[topic-agent] worker 重试暂未受理（${text}），保留 intent 稍后重试`);
+    return Promise.resolve();
+  }
   return this.options.transport.reply(ctx.message, text);
 }
 

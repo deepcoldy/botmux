@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { WecomBridge } from '../src/im/wecom/gateway/bridge.js';
 import { normalizeWecomTopicAgentConfig } from '../src/im/wecom/config/topic-agent-config.js';
 import { renderWecomAskText, parseConstrainedTextAnswer } from '../src/im/wecom/gateway/native-ask.js';
-import { routeTopicInbound } from '../src/im/wecom/gateway/bridge/topic-agent.js';
+import { routeTopicInbound, retryPendingTopicWorkers } from '../src/im/wecom/gateway/bridge/topic-agent.js';
 import {
   __resetNativeGatewaySendsForTest,
   enqueueNativeGatewaySend,
@@ -13,6 +13,7 @@ import {
   settleNativeGatewaySend,
 } from '../src/core/native-gateway-sends.js';
 import { WecomDeliveryUncertainError, type WecomInboundMessage } from '../src/im/wecom/protocol/types.js';
+import { nativeGrantKey, nativeScope } from '../src/im/wecom/gateway/native-core.js';
 import type { NativeGatewayAskSnapshot } from '../src/core/native-gateway-contract.js';
 
 const topicAgent = normalizeWecomTopicAgentConfig({ enabled: true });
@@ -465,5 +466,341 @@ describe('R8 显式标签优先于同帖 F3', () => {
       expect(out!.message.conversationId).toBe('B');
       expect(out!.message.topicPostId).toBe('post-B');
     } finally { cleanup(); }
+  });
+});
+
+describe('R9 P2-3 proactive 分片 uncertain 不重放', () => {
+  function proactiveTask(resultText: string) {
+    const dir = makeDir();
+    const reply = vi.fn(async () => { throw new WecomDeliveryUncertainError('response lost'); });
+    const b = new WecomBridge({
+      botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice'],
+      transport: { reply, send: vi.fn(async () => {}), sendCard: vi.fn(async () => {}), postEmoji: vi.fn(async () => {}) },
+      core: { trigger: vi.fn(), result: vi.fn(), interrupt: vi.fn(async () => {}) },
+      policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true, topicAgent: agentConfig }),
+    } as any);
+    const msg = topicMsg('p1', 'm1', '答案', 'alice', 'r1');
+    b.state.tasks.k1 = {
+      message: msg, route: 'R', streamId: 'k1', createdAt: Date.now(),
+      request: { target: { sessionId: 's1' } },
+      sessionId: 's1', triggerId: 't1',
+      result: resultText, proactive: true,
+    } as any;
+    b.save();
+    return { b, reply, dir };
+  }
+
+  it('单分片 uncertain 后任务收口，后续 tick 不重发同一全文', async () => {
+    const { b, reply, dir } = proactiveTask('答案全文');
+    try {
+      await b.tick();
+      expect(b.state.tasks.k1.delivered).toBe(true);
+      const hits = () => reply.mock.calls.filter((c: any) => String(c[1]).includes('答案全文'));
+      expect(hits()).toHaveLength(1); // 第一次尝试（uncertain），不重放
+      reply.mockImplementation(async () => {});
+      await b.tick();
+      await b.tick();
+      expect(hits()).toHaveLength(1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('多分片的首片 uncertain：跳过首片但后续分片仍投递', async () => {
+    // >3000 字节，确保 splitWecomText 产出至少 2 片。
+    const long = '甲乙丙丁'.repeat(1000);
+    const { b, reply, dir } = proactiveTask(long);
+    try {
+      await b.tick();
+      expect(b.state.tasks.k1.delivered).toBe(true);
+      // 每片恰好尝试一次（首片 uncertain 计一次），没有任何分片被重发。
+      expect(reply.mock.calls.length).toBeGreaterThanOrEqual(2);
+      const nextPart = b.state.tasks.k1.nextPart;
+      expect(nextPart).toBeGreaterThanOrEqual(reply.mock.calls.length);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe('R9 P2-2/P2-4 pendingWorker 配置守卫与运行中重试', () => {
+  function pendingTicket(ownerUserId = 'alice'): any {
+    return {
+      ticketId: 'T-9', topicId: 'topic-1', postId: 'post-r', title: 't', status: 'open',
+      createdAt: 1, updatedAt: 1, lastRoutedAt: 1,
+      pendingWorker: { brief: '恢复简报', ownerUserId },
+    };
+  }
+
+  it('topicAgent 关闭时重启不启动 Worker，intent 保留', async () => {
+    const dir = makeDir();
+    const stateFile = join(dir, 'state.json');
+    const mk = (topicAgent: any) => new WecomBridge({
+      botId: 'bot', stateFile, allowedUsers: ['alice'],
+      transport: { reply: vi.fn(async () => {}), send: vi.fn(async () => {}), sendCard: vi.fn(async () => {}), replyToTopic: vi.fn(async () => {}), sendTopicPost: vi.fn(async () => 'p') },
+      core: { trigger: vi.fn(async () => ({ ok: true, triggerId: 't', target: { kind: 'turn', sessionId: 's' } })), result: vi.fn(async () => ({ ok: true, state: 'running' })), interrupt: vi.fn(async () => {}) },
+      policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true, topicAgent }),
+    } as any);
+    const bA = mk(agentConfig);
+    bA.state.topicTickets = { 'topic-1': [pendingTicket()] };
+    bA.save();
+    const bB = mk(null);
+    try {
+      await bB.tick();
+      await bB.tick();
+      expect(Object.values(bB.state.tasks)).toHaveLength(0);
+      // 重新启用后仍可恢复：intent 没有被删除。
+      expect(bB.state.topicTickets!['topic-1'][0].pendingWorker).toBeTruthy();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('频道不在 entryTopicIds 白名单时不恢复 Worker', async () => {
+    const dir = makeDir();
+    const stateFile = join(dir, 'state.json');
+    const cfg = normalizeWecomTopicAgentConfig({ enabled: true, entryTopicIds: ['other'] });
+    const agent = cfg.ok ? cfg.value! : null;
+    const mk = () => new WecomBridge({
+      botId: 'bot', stateFile, allowedUsers: ['alice'],
+      transport: { reply: vi.fn(async () => {}), send: vi.fn(async () => {}), sendCard: vi.fn(async () => {}) },
+      core: { trigger: vi.fn(), result: vi.fn(), interrupt: vi.fn(async () => {}) },
+      policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true, topicAgent: agent }),
+    } as any);
+    const bA = mk();
+    bA.state.topicTickets = { 'topic-1': [pendingTicket()] };
+    bA.save();
+    const bB = mk();
+    try {
+      await bB.tick();
+      expect(Object.values(bB.state.tasks)).toHaveLength(0);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('额度从 0 恢复到 10 后，连续 tick 自动受理，无需重启', async () => {
+    const dir = makeDir();
+    const stateFile = join(dir, 'state.json');
+    const reply = vi.fn(async () => {});
+    const mk = () => new WecomBridge({
+      botId: 'bot', stateFile, allowedUsers: ['alice'],
+      transport: { reply, send: vi.fn(async () => {}), sendCard: vi.fn(async () => {}), replyToTopic: vi.fn(async () => {}), sendTopicPost: vi.fn(async () => 'p') },
+      core: {
+        trigger: vi.fn(async () => ({ ok: true, triggerId: 'tw', target: { kind: 'turn', sessionId: 's' } })),
+        result: vi.fn(async () => ({ ok: true, state: 'running' })),
+        interrupt: vi.fn(async () => {}),
+      },
+      policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true, topicAgent: agentConfig }),
+    } as any);
+    const gkey = nativeGrantKey('carol', nativeScope({ chatType: 'topic', conversationId: 'topic-1' }));
+    const bA = mk();
+    bA.state.topicTickets = { 'topic-1': [pendingTicket('carol')] };
+    bA.state.native!.grants[gkey] = {
+      userId: 'carol', scope: 'topic:topic-1', rights: 'operate',
+      expiresAt: Date.now() + 3_600_000, limit: 0, used: 0, revision: 1,
+    };
+    bA.save();
+    const b = mk();
+    try {
+      // 构造恢复的首次受理撞上 quota=0：发出一次拒绝提示，且没有任务。
+      await vi.waitFor(() => expect(reply.mock.calls.some((c: any) => c[1] === '当前对话额度已用完。')).toBe(true));
+      await new Promise(resolve => setTimeout(resolve, 10));
+      expect(Object.values(b.state.tasks)).toHaveLength(0);
+      // 条件恢复（同进程提高额度），不重启，连续 tick。
+      b.state.native!.grants[gkey].limit = 10;
+      let worker: any;
+      for (let i = 0; i < 12 && !(worker?.sessionId); i++) {
+        await b.tick();
+        await new Promise(resolve => setTimeout(resolve, 5));
+        worker = Object.values(b.state.tasks).find((t: any) => t.message?.messageId === 'topic-worker:topic-1:post-r');
+      }
+      expect(worker).toBeTruthy();
+      expect(worker.sessionId).toBeTruthy();
+      expect(b.state.topicTickets!['topic-1'][0].pendingWorker).toBeUndefined();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe('R9 P2-1/P2-5 宿主撤销回退与 absorbed 摘要', () => {
+  function absorbedPair(opts: { hostRevoked?: boolean; hostRunning?: boolean; hostFailed?: boolean; summary?: boolean } = {}) {
+    const dir = makeDir();
+    const reply = vi.fn(async () => {});
+    const result = vi.fn(async (_sid: string, tid: string) => {
+      if (tid === 't-member') {
+        return { ok: true, state: 'completed', output: { content: '合并答复正文' }, absorbedIntoTurnId: 't-host' };
+      }
+      if (opts.hostRunning) return { ok: true, state: 'running' };
+      if (opts.hostFailed) return { ok: true, state: 'failed' };
+      return { ok: true, state: 'completed', output: { content: '合并答复正文' } };
+    });
+    const b = new WecomBridge({
+      botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice', 'bob'],
+      transport: { reply, send: vi.fn(async () => {}), sendCard: vi.fn(async () => {}), postEmoji: vi.fn(async () => {}) },
+      core: { trigger: vi.fn(), result, interrupt: vi.fn(async () => {}) },
+      policy: () => ({
+        allowedUsers: ['alice', 'bob'], disableStreamingCard: true, topicAgent: agentConfig,
+        ...(opts.summary ? { summaryMemory: true } : {}),
+      }),
+    } as any);
+    const hostMsg = topicMsg('p1', 'm1', 'Alice 的问题', 'alice');
+    const memberMsg = topicMsg('p1', 'm2', 'Bob 的追问', 'bob', 'r2');
+    b.state.tasks.host = {
+      message: hostMsg, route: 'R', streamId: 'host', createdAt: Date.now(),
+      request: { target: { sessionId: 's1' } }, sessionId: 's1', triggerId: 't-host',
+      ...(opts.hostRevoked ? { revoked: true, delivered: true } : {}),
+      ...(opts.summary ? { workingDirectory: dir } : {}),
+    } as any;
+    b.state.tasks.member = {
+      message: opts.summary ? { ...memberMsg, text: '/summary' } : memberMsg,
+      route: 'R', streamId: 'member', createdAt: Date.now(),
+      request: { target: { sessionId: 's1' } }, sessionId: 's1', triggerId: 't-member',
+      ...(opts.summary ? { workingDirectory: dir } : {}),
+    } as any;
+    b.save();
+    return { b, reply, dir };
+  }
+
+  it('宿主已撤销：被吸收者仍收到合并答复（不被无条件吞掉）', async () => {
+    const { b, reply, dir } = absorbedPair({ hostRevoked: true });
+    try {
+      await b.tick();
+      const toBob = reply.mock.calls.filter((c: any) => c[0]?.messageId === 'm2');
+      expect(toBob.some((c: any) => String(c[1]).includes('合并答复正文'))).toBe(true);
+      expect(b.state.tasks.member.delivered).toBe(true);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('宿主正常投递：被吸收者不重复收到答复，只收口', async () => {
+    const { b, reply, dir } = absorbedPair();
+    try {
+      await b.tick();
+      const toBob = reply.mock.calls.filter((c: any) => c[0]?.messageId === 'm2'
+        && String(c[1]).includes('合并答复正文'));
+      expect(toBob).toHaveLength(0);
+      expect(b.state.tasks.member.delivered).toBe(true);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('宿主当 tick 仍在跑：成员等待；宿主随后撤销，下一 tick 回退投递', async () => {
+    const { b, reply, dir } = absorbedPair({ hostRunning: true });
+    try {
+      await b.tick();
+      expect(b.state.tasks.member.delivered ?? false).toBe(false);
+      expect(reply.mock.calls.some((c: any) => c[0]?.messageId === 'm2')).toBe(false);
+      // 真实撤销路径（access.revoke）会同时置 revoked+delivered。
+      b.revoke(b.state.tasks.host);
+      await b.tick();
+      const toBob = reply.mock.calls.filter((c: any) => c[0]?.messageId === 'm2');
+      expect(toBob.some((c: any) => String(c[1]).includes('合并答复正文'))).toBe(true);
+      expect(b.state.tasks.member.delivered).toBe(true);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('宿主已先投递合并答复后才被撤销：成员不重复发', async () => {
+    const { b, reply, dir } = absorbedPair();
+    try {
+      await b.tick(); // 宿主正常投递，成员静默收口
+      expect(b.state.tasks.host.answerDelivered).toBe(true);
+      // 投递完成后宿主再被撤销（revoke 会把 delivered 置 true）。
+      b.state.tasks.host.revoked = true;
+      b.save();
+      await b.tick();
+      const toBobAnswer = reply.mock.calls.filter((c: any) => c[0]?.messageId === 'm2'
+        && String(c[1]).includes('合并答复正文'));
+      expect(toBobAnswer).toHaveLength(0);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('宿主 answerDelivered 与 revoked 同时存在但成员尚未收口：仍按已投递抑制', async () => {
+    const { b, reply, dir } = absorbedPair({ hostRevoked: true });
+    try {
+      // 宿主确实发过合并答复（answerDelivered），之后才被撤销。
+      b.state.tasks.host.answerDelivered = true;
+      b.save();
+      await b.tick();
+      const toBobAnswer = reply.mock.calls.filter((c: any) => c[0]?.messageId === 'm2'
+        && String(c[1]).includes('合并答复正文'));
+      expect(toBobAnswer).toHaveLength(0);
+      expect(b.state.tasks.member.delivered).toBe(true);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('被吸收的 /summary 用真实合并输出写摘要记忆（非空串）', async () => {
+    const { b, dir } = absorbedPair({ summary: true });
+    try {
+      await b.tick();
+      const memory = b.state.summaryMemoryByRoute?.R;
+      expect(memory).toBeTruthy();
+      expect(memory!.content).toBe('合并答复正文');
+      const fs = await import('node:fs');
+      const path = await import('node:path');
+      const file = path.join(dir, '.botmux', 'wecom-summary.md');
+      expect(fs.existsSync(file)).toBe(true);
+      expect(fs.readFileSync(file, 'utf8')).toContain('合并答复正文');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('宿主 failed 且已投递失败文案（answerDelivered）：成员仍回退收到合并答复', async () => {
+    const { b, reply, dir } = absorbedPair({ hostFailed: true });
+    try {
+      await b.tick();
+      // 宿主发的是失败状态文案，不是合并答复。
+      const toAlice = reply.mock.calls.filter((c: any) => c[0]?.messageId === 'm1');
+      expect(toAlice.some((c: any) => String(c[1]).includes('任务失败'))).toBe(true);
+      // 成员不能被宿主的 answerDelivered 抢先抑制。
+      const toBob = reply.mock.calls.filter((c: any) => c[0]?.messageId === 'm2');
+      expect(toBob.some((c: any) => String(c[1]).includes('合并答复正文'))).toBe(true);
+      expect(b.state.tasks.member.delivered).toBe(true);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('成员吸收时 output 为空：回退读取已完成宿主的迟到 result', async () => {
+    const dir = makeDir();
+    const reply = vi.fn(async () => {});
+    const b = new WecomBridge({
+      botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice', 'bob'],
+      transport: { reply, send: vi.fn(async () => {}), sendCard: vi.fn(async () => {}), postEmoji: vi.fn(async () => {}) },
+      core: { trigger: vi.fn(), result: vi.fn(), interrupt: vi.fn(async () => {}) },
+      policy: () => ({ allowedUsers: ['alice', 'bob'], disableStreamingCard: true, topicAgent: agentConfig }),
+    } as any);
+    b.state.tasks.host = {
+      message: topicMsg('p1', 'm1', 'Alice', 'alice'), route: 'R', streamId: 'host', createdAt: Date.now(),
+      request: { target: { sessionId: 's1' } }, sessionId: 's1', triggerId: 't-host',
+      turnTerminalState: 'completed', result: '宿主迟到合并答复', answerDelivered: false,
+      revoked: true, delivered: true, // 宿主投递前失权 revoke
+    } as any;
+    b.state.tasks.member = {
+      message: topicMsg('p1', 'm2', 'Bob', 'bob', 'r2'), route: 'R', streamId: 'member', createdAt: Date.now(),
+      request: { target: { sessionId: 's1' } }, sessionId: 's1', triggerId: 't-member',
+      absorbedIntoTurnId: 't-host', absorbedOutput: '', result: '', silent: true,
+    } as any;
+    b.save();
+    try {
+      await b.tick();
+      const toBob = reply.mock.calls.filter((c: any) => c[0]?.messageId === 'm2');
+      expect(toBob.some((c: any) => String(c[1]).includes('宿主迟到合并答复'))).toBe(true);
+      expect(b.state.tasks.member.delivered).toBe(true);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe('R9 P3 Worker intent 健壮性', () => {
+  it('receive 同步抛错不泄漏 in-flight 标记，后续扫描仍可重试', async () => {
+    const dir = makeDir();
+    const stateFile = join(dir, 'state.json');
+    const b = new WecomBridge({
+      botId: 'bot', stateFile, allowedUsers: ['alice'],
+      transport: { reply: vi.fn(async () => {}), send: vi.fn(async () => {}), sendCard: vi.fn(async () => {}) },
+      core: { trigger: vi.fn(), result: vi.fn(), interrupt: vi.fn(async () => {}) },
+      policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true, topicAgent: agentConfig }),
+    } as any);
+    b.state.topicTickets = { 'topic-1': [{
+      ticketId: 'T-9', topicId: 'topic-1', postId: 'post-r', title: 't', status: 'open',
+      createdAt: 1, updatedAt: 1, lastRoutedAt: 1,
+      pendingWorker: { brief: '简报', ownerUserId: 'alice' },
+    }] };
+    const syncThrow = vi.fn(() => { throw new Error('policy unreadable'); });
+    b.receive = syncThrow as any;
+    try {
+      expect(() => retryPendingTopicWorkers.call(b)).not.toThrow();
+      expect(b.workerIntentInFlight.size).toBe(0);
+      expect(syncThrow).toHaveBeenCalledTimes(1);
+      // 标记已清：下一次扫描再次尝试（没有被永久短路）。
+      expect(() => retryPendingTopicWorkers.call(b)).not.toThrow();
+      expect(syncThrow).toHaveBeenCalledTimes(2);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

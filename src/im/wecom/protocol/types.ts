@@ -34,6 +34,12 @@ export interface WecomInboundMessage {
    * `/grant …` 会以 owner 身份执行管理命令 = confused-deputy）。仍过 ACL/去重。
    */
   syntheticWorker?: boolean;
+  /**
+   * 后台重试的 synthetic Worker 受理：准入被拒（额度/权限）时不再向工单帖重复
+   * 发「额度已用完」之类的提示（首次受理已提示过一次），只记录并等待下一 tick。
+   * 仅内部重试路径使用，不来自平台事件。
+   */
+  workerQuiet?: boolean;
 }
 export type WecomMessage = WecomInboundMessage;
 

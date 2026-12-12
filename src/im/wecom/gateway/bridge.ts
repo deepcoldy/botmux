@@ -115,6 +115,10 @@ export class WecomBridge {
    *  task existed. Each is consumed by that same `/stop` in the lane for its
    *  reply, so the receipt reaches the requester and nobody else. Memory only. */
   readonly stopCancelledAdmissions = new Set<string>();
+  /** Deterministic synthetic Worker message ids whose `receive` admission is
+   *  still queued/running. The tick retry sweep must not enqueue a second
+   *  admission for the same durable `pendingWorker` intent. Memory only. */
+  readonly workerIntentInFlight = new Set<string>();
 
   constructor(readonly options: {
     botId: string;

@@ -99,6 +99,12 @@ export interface Task {
   topicTicketSettled?: boolean;
   /** 这一轮的输出已由另一轮代答（CLI 把它折进了那一轮）：不再单独投递。 */
   absorbedIntoTurnId?: string;
+  /**
+   * 被吸收轮自己拿到的宿主合并答复原文（已脱敏）。正常情况下由宿主轮投递；
+   * 宿主缺失/撤销/不可交付时，用它向被吸收者回退投递，也供 /summary 记忆
+   * 写入真实摘要（不能像旧实现那样把 result 清空后写出空摘要）。
+   */
+  absorbedOutput?: string;
   /** core 终态（completed/interrupted/failed），用于频道工单状态与 DONE 表情判定。 */
   turnTerminalState?: string;
   /** 频道 Super-Agent 注入的上下文块（Worker 协议 / Router 工单表）。
@@ -123,6 +129,14 @@ export interface Task {
    *  after the acknowledgement. */
   streamFrameAcknowledged?: boolean;
   delivered?: boolean;
+  /**
+   * The turn's answer was actually committed to the platform (normal stream /
+   * proactive send succeeded or the model sent its final itself). Distinct from
+   * `delivered`, which `revoke()` also sets to mean "no more processing": an
+   * absorbed member uses this to tell "host posted the merged answer" apart
+   * from "host was revoked before posting".
+   */
+  answerDelivered?: boolean;
   revoked?: boolean;
   proactive?: boolean;
   nextPart?: number;

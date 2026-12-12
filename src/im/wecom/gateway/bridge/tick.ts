@@ -21,9 +21,10 @@ import { hasUserVisibleText } from '../../../../services/bridge-fallback-gate.js
 import { pruneWhenDue } from './prune.js';
 import { recordThenSend } from './outbox.js';
 import { interruptTurn, whileRunning, type AskDispatches } from './running-turn.js';
-import { confirmedAdmissionNotice, deliverAnswer } from './answer-delivery.js';
+import { confirmedAdmissionNotice, deliverAnswer, findAbsorbedHostTask } from './answer-delivery.js';
 import { planMentions, relayMentions } from './mention-delivery.js';
 import { wecomMentionAck } from '../mention-relay.js';
+import { retryPendingTopicWorkers } from './topic-agent.js';
 import type { WecomBridge } from '../bridge.js';
 import type { Task } from './types.js';
 
@@ -171,6 +172,9 @@ export function tick(this: WecomBridge): Promise<void> {
     // A failed ask dispatch is logged once; a tick whose every dispatch
     // succeeded ends that run of failures, so the next failure is logged again.
     const asks: AskDispatches = { dispatched: false, failed: false };
+    // 运行中重试持久化的 pendingWorker：额度/权限等准入条件恢复后无需重启。
+    // 只 fire-and-forget 排队受理（不能 await：新 lane 作业排在当前作业之后）。
+    retryPendingTopicWorkers.call(this);
     for (const task of Object.values(this.state.tasks)) {
       if (this.halted) {
         return;
@@ -486,7 +490,18 @@ async function followTurn(bridge: WecomBridge, task: Task, asks: AskDispatches):
   if (response.state === 'completed' && response.absorbedIntoTurnId
     && response.absorbedIntoTurnId !== task.triggerId) {
     task.absorbedIntoTurnId = response.absorbedIntoTurnId;
-    task.result = '';
+    // 保留宿主合并答复：正常由宿主轮投递；宿主随后被撤销/失权/消失时，
+    // deliverAnswer 用它回退投递给本被吸收者；被吸收的 /summary 也据此写
+    // 真实摘要。response.output 与宿主是同一份输出；个别形态下 core 未回填时
+    // 再从宿主任务已结算结果取。
+    const hostTask = findAbsorbedHostTask(bridge, task, response.absorbedIntoTurnId);
+    const mergedRaw = response.output?.content
+      || (hostTask && hostTask.result !== undefined ? hostTask.result : '')
+      || '';
+    const merged = mergedRaw ? bridge.sanitize(mergedRaw, bridge.policy()) : '';
+    task.absorbedOutput = merged;
+    task.result = merged;
+    if (!merged.trim()) task.silent = true;
     // 抑制重复投递不等于跳过终态簿记：仍记录完成时间/usage/终态与 turn.completed
     // 反馈，否则被吸收任务在 Dashboard/统计里永远停在未完成。
     task.turnTerminalState = 'completed';

@@ -365,6 +365,27 @@ export async function createTopicTicket(
 }
 
 /**
+ * 当前配置是否允许某频道的工单 Worker 被受理/恢复。
+ *
+ * 与 routeTopicInbound 的入口资格同一套范围：entryTopicIds 缺省表示任意频道；
+ * 配置了入口白名单时，workerTopicId 频道也算允许（子任务帖落在独立工单频道）。
+ * 总开关关闭时一律不允许 —— 「默认关闭零介入」也覆盖重启恢复与运行中重试。
+ */
+export function topicWorkerScopeAllows(
+  config: WecomTopicAgentConfig | undefined,
+  topicId: string,
+): boolean {
+  if (!config?.enabled) return false;
+  if (!config.entryTopicIds || config.entryTopicIds.length === 0) return true;
+  return config.entryTopicIds.includes(topicId) || config.workerTopicId === topicId;
+}
+
+/** 确定性 synthetic Worker 的消息键（与 admitCreatedTopicWorker 构造一致）。 */
+export function topicWorkerMessageId(ticket: WecomTopicTicket): string {
+  return `topic-worker:${ticket.topicId}:${ticket.postId}`;
+}
+
+/**
  * 模型用 `botmux send --topic-post` 建出工单帖后，显式受理一条确定性的
  * synthetic worker 任务，让新帖真正跑起来（帖子是任务容器，不能只建静态工单）。
  *
@@ -374,16 +395,30 @@ export async function createTopicTicket(
  *
  * 必须 fire-and-forget：调用方可能已在 lane 作业内，await receive 会把新作业
  * 排到当前作业之后而自死锁。
+ *
+ * `quiet` 用于运行中重试：准入被拒时不再向帖内重复发提示（首次受理已提示）。
+ * 当前配置关闭或频道不在入口范围内时直接不受理（恢复/重试/直接受理同一约束）。
  */
 export function admitCreatedTopicWorker(
   this: WecomBridge,
   ticket: WecomTopicTicket,
   brief: string,
   ownerUserId: string,
+  options: { quiet?: boolean } = {},
 ): void {
   if (!brief.trim() || !ownerUserId) return;
+  // 策略读取异常时 fail-closed（不启动 Worker），但不能让构造函数/扫描抛崩。
+  let config: WecomTopicAgentConfig | undefined;
+  try {
+    config = this.policy().topicAgent;
+  } catch {
+    config = undefined;
+  }
+  if (!topicWorkerScopeAllows(config, ticket.topicId)) return;
+  const messageId = topicWorkerMessageId(ticket);
+  if (this.workerIntentInFlight.has(messageId)) return;
   const synthetic: WecomInboundMessage = {
-    messageId: `topic-worker:${ticket.topicId}:${ticket.postId}`,
+    messageId,
     userId: ownerUserId,
     conversationId: ticket.topicId,
     chatType: 'topic',
@@ -391,23 +426,84 @@ export function admitCreatedTopicWorker(
     topicPostId: ticket.postId,
     attachments: [],
     syntheticWorker: true,
+    ...(options.quiet ? { workerQuiet: true } : {}),
     replyContext: { requestId: '', topic: { topicId: ticket.topicId, postId: ticket.postId } },
   };
-  void this.receive(synthetic).catch((error: unknown) => {
-    this.options.log?.(`[topic-agent] 新帖 worker 受理失败 ${ticket.ticketId}: ${(error as Error)?.message ?? String(error)}`);
-  });
+  this.workerIntentInFlight.add(messageId);
+  // receive 是普通函数，其同步前段（读 policy 等）可能同步抛错；必须在挂载
+  // .catch/.finally 之前兜住，否则 in-flight 标记永驻、该 intent 进程内不再重试。
+  let received: Promise<void>;
+  try {
+    received = this.receive(synthetic);
+  } catch (error) {
+    this.workerIntentInFlight.delete(messageId);
+    this.options.log?.(`[topic-agent] 新帖 worker 受理同步失败 ${ticket.ticketId}: ${(error as Error)?.message ?? String(error)}`);
+    return;
+  }
+  received
+    .catch((error: unknown) => {
+      this.options.log?.(`[topic-agent] 新帖 worker 受理失败 ${ticket.ticketId}: ${(error as Error)?.message ?? String(error)}`);
+    })
+    .finally(() => {
+      this.workerIntentInFlight.delete(messageId);
+    });
 }
 
 /**
  * 启动恢复：为持久化了 pendingWorker 但尚未受理的工单幂等补受理。
  * synthetic messageId 由帖子坐标确定性派生，若 worker 任务/seen 已存在，
  * receive 会按 duplicate 直接返回，不会建第二个。
+ *
+ * 受当前配置与频道范围约束：topicAgent 关闭或该频道已不在入口白名单时不启动
+ * Worker（intent 保留，重新启用后由运行中重试或下次启动恢复）。
  */
 export function recoverTopicWorkerIntents(this: WecomBridge): void {
   for (const tickets of Object.values(this.state.topicTickets ?? {})) {
     for (const ticket of tickets) {
       if (ticket.pendingWorker?.brief && ticket.pendingWorker.ownerUserId) {
         admitCreatedTopicWorker.call(this, ticket, ticket.pendingWorker.brief, ticket.pendingWorker.ownerUserId);
+      }
+    }
+  }
+}
+
+/**
+ * 运行中重试扫描（每个 tick 在 lane 内调用）：启动恢复后准入条件（额度/权限/
+ * 仓储）可能一直不满足，pendingWorker 因而持久保留；条件恢复后无需重启即可受理。
+ *
+ * 与构造恢复不同，这里以 quiet 方式重试：被拒路径不再向工单帖重复发「额度已
+ * 用完」之类提示。确定性 messageId + workerIntentInFlight + admitTask 的任务
+ * 去重保证不会建出第二个 Worker；受理成功时 clearPendingWorkerIntent 原子清除
+ * intent，下一次扫描自然跳过。
+ */
+export function retryPendingTopicWorkers(this: WecomBridge): void {
+  // 旁路扫描绝不能因一次 policy 读取/单工单异常而中断主任务 tick。
+  let config: WecomTopicAgentConfig | undefined;
+  try {
+    config = this.policy().topicAgent;
+  } catch {
+    return;
+  }
+  for (const tickets of Object.values(this.state.topicTickets ?? {})) {
+    for (const ticket of tickets) {
+      try {
+        const intent = ticket.pendingWorker;
+        if (!intent?.brief || !intent.ownerUserId) continue;
+        if (!topicWorkerScopeAllows(config, ticket.topicId)) continue;
+        const messageId = topicWorkerMessageId(ticket);
+        // 已 durable 受理但 intent 因任何原因残留：以任务为准清理，避免重复扫描。
+        // 任务在 state.tasks 下按 messageKey 的哈希键存储，这里按消息 id 判定。
+        const alreadyAdmitted = Object.values(this.state.tasks)
+          .some(task => task.message?.messageId === messageId);
+        if (alreadyAdmitted) {
+          delete ticket.pendingWorker;
+          saveTickets(this, ticket.topicId, tickets);
+          continue;
+        }
+        if (this.workerIntentInFlight.has(messageId)) continue;
+        admitCreatedTopicWorker.call(this, ticket, intent.brief, intent.ownerUserId, { quiet: true });
+      } catch (error) {
+        this.options.log?.(`[topic-agent] pendingWorker 重试扫描异常 ${ticket.ticketId}: ${(error as Error)?.message ?? String(error)}`);
       }
     }
   }

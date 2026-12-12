@@ -11,6 +11,7 @@ import { splitWecomText } from '../text-chunks.js';
 import { WecomDeliveryUncertainError } from '../../protocol/types.js';
 import { recordThenSend } from './outbox.js';
 import { wecomGroupAnswerHead } from '../mention-relay.js';
+import { planMentions } from './mention-delivery.js';
 import type { TaskStep } from './tick.js';
 import type { WecomBridge } from '../bridge.js';
 import type { Task, WecomBridgePolicy } from './types.js';
@@ -98,24 +99,102 @@ async function closeRelayAck(bridge: WecomBridge, task: Task): Promise<void> {
   });
 }
 
+/**
+ * Find the host task a turn was folded into, by core turn id (triggerId).
+ * Absorption happens inside one CLI session, so prefer the same session; fall
+ * back to the turn id alone for records whose session id is missing.
+ */
+export function findAbsorbedHostTask(
+  bridge: WecomBridge,
+  task: Task,
+  hostTurnId: string,
+): Task | undefined {
+  const same = Object.values(bridge.state.tasks).filter(other =>
+    other !== task
+    && other.triggerId === hostTurnId
+    && (!task.sessionId || !other.sessionId || other.sessionId === task.sessionId));
+  return same[0]
+    ?? Object.values(bridge.state.tasks).find(other => other !== task && other.triggerId === hostTurnId);
+}
+
+/**
+ * Whether the host can no longer deliver the merged answer itself: its record
+ * is gone, it was revoked (e.g. permission removed mid-turn), access was lost,
+ * or its turn settled failed. A live / interrupted host is still expected to
+ * post its own terminal message, so the member keeps waiting/suppressing.
+ */
+function absorbedHostUnavailable(bridge: WecomBridge, host: Task | undefined): boolean {
+  if (!host) return true;
+  if (host.revoked || host.turnTerminalState === 'failed') return true;
+  if (!bridge.taskAllowed(host)) return true;
+  return false;
+}
+
 /** Deliver a settled task's answer (or close its silent turn), then its auxiliary cards. */
 export async function deliverAnswer(bridge: WecomBridge, task: Task): Promise<Exclude<TaskStep, 'proceed'>> {
-  if (task.absorbedIntoTurnId) {
-    // Folded into another turn (tick.ts followTurn): that turn posts the one
-    // answer. Only what admission put in front of this requester is closed.
-    await closeOpenStreamCard(bridge, task, WECOM_ABSORBED_TURN_CLOSE);
-    await closeRelayAck(bridge, task);
-    task.delivered = true;
-    bridge.save();
-    await bridge.auxiliaryCards(task);
-    return 'nextTask';
-  }
   const policy = bridge.policy();
-  rememberSummary(bridge, task, policy);
+  if (task.absorbedIntoTurnId) {
+    const host = findAbsorbedHostTask(bridge, task, task.absorbedIntoTurnId);
+    // 宿主确实已把【合并答复】发出去：本被吸收者不再重复发。注意两点：
+    // 1) revoke() 也会把 delivered 置 true，所以不能只看 delivered；
+    // 2) 宿主 failed 时普通终态路径也会置 answerDelivered，但那只是失败文案，
+    //    不是合并答复 —— 此时成员必须走下面的回退，不能被这里抢先抑制。
+    const hostFailed = host?.turnTerminalState === 'failed';
+    const hostPosted = !!host && !hostFailed && (host.answerDelivered === true
+      || (host.delivered === true && host.revoked !== true));
+    if (hostPosted) {
+      // Host already posted the one merged answer: this requester only gets the
+      // admission closed and its DONE/auxiliary bookkeeping.
+      rememberSummary(bridge, task, policy);
+      await closeOpenStreamCard(bridge, task, WECOM_ABSORBED_TURN_CLOSE);
+      await closeRelayAck(bridge, task);
+      task.delivered = true;
+      bridge.save();
+      await bridge.auxiliaryCards(task);
+      return 'nextTask';
+    }
+    if (!absorbedHostUnavailable(bridge, host)) {
+      // Host is still in flight or has not delivered yet. Do NOT mark this
+      // member delivered: if the host is revoked/loses access before posting,
+      // the next tick takes the fallback branch and this member still gets the
+      // merged answer. Returning without a state change retries next tick.
+      return 'nextTask';
+    }
+    // Host is missing/revoked/unauthorized/failed and will not deliver the
+    // merged answer: fall back to the merged copy this absorbed turn captured.
+    // If the member's own result was empty (core did not echo host output at
+    // absorption time) but the completed host has since settled its real text,
+    // read that as a last resort — only a completed host result is an answer;
+    // failed/interrupted results are status copy, not merged content.
+    const hostCompletedText = host?.turnTerminalState === 'completed' ? (host.result ?? '') : '';
+    const mergedText = task.absorbedOutput || task.result || hostCompletedText || '';
+    const fallback = mergedText.trim();
+    // 先把回退正文落到 task.result，rememberSummary 才能写到真实合并文本。
+    if (fallback) {
+      task.result = mergedText;
+      task.silent = false;
+    }
+    rememberSummary(bridge, task, policy);
+    if (!fallback) {
+      await closeOpenStreamCard(bridge, task, WECOM_ABSORBED_TURN_CLOSE);
+      await closeRelayAck(bridge, task);
+      task.delivered = true;
+      bridge.save();
+      await bridge.auxiliaryCards(task);
+      return 'nextTask';
+    }
+    // 回退投递是这条成员消息自己的答案：与 recordSettled 一样规划群 @mention，
+    // 否则宿主在 poll 前就失权时合并文本里的提及不会转发（topic 为 no-op）。
+    planMentions(bridge, task);
+    // Continue through the ordinary delivery path below (stream/proactive).
+  } else {
+    rememberSummary(bridge, task, policy);
+  }
   const modelSends = task.modelSends;
   if (modelSends?.final === 'delivered') {
     // The model delivered its final answer itself (model-sends.ts): the turn's
     // output is not posted again, as in Feishu. The auxiliary cards follow it.
+    task.answerDelivered = true;
     task.delivered = true;
     bridge.save();
     await bridge.auxiliaryCards(task);
@@ -128,6 +207,7 @@ export async function deliverAnswer(bridge: WecomBridge, task: Task): Promise<Ex
     if (!modelSends.finalInCard) {
       await closeOpenStreamCard(bridge, task, WECOM_MODEL_SENT_CLOSE);
     }
+    task.answerDelivered = true;
     task.delivered = true;
     bridge.save();
     return 'nextTask';
@@ -150,6 +230,7 @@ export async function deliverAnswer(bridge: WecomBridge, task: Task): Promise<Ex
   }
   // Commit answer delivery before awaiting any auxiliary card. A lost
   // card ACK must never replay an already published final answer.
+  task.answerDelivered = true;
   task.delivered = true;
   bridge.save();
   await bridge.auxiliaryCards(task);
@@ -234,7 +315,22 @@ async function sendProactiveParts(bridge: WecomBridge, task: Task, result: strin
       bridge.save();
       break;
     }
-    await bridge.sendToTask(task, parts[index]);
+    // 先持久化「本分片已尝试」的意图：若 send 结果未知（超时/响应丢失，可能已
+    // 送达），下一 tick 不得从同一分片重发造成重复。
+    task.nextPart = index;
+    bridge.save();
+    try {
+      await bridge.sendToTask(task, parts[index]);
+    } catch (error) {
+      if (error instanceof WecomDeliveryUncertainError) {
+        // 可能已送达：推进到下一片并跳过本片段的重放（at-most-once），但继续
+        // 投递后续分片；进度已落盘，进程/ tick 中断后也不会重发本片段。
+        task.nextPart = index + 1;
+        bridge.save();
+        continue;
+      }
+      throw error;
+    }
     task.nextPart = index + 1;
     bridge.save();
   }
