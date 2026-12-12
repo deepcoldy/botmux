@@ -2168,6 +2168,34 @@ describe('Post message parsing', () => {
     expect(parseEventMessage(event).parsed.content).toBe(expected);
   });
 
+  it('keeps blank lines inside a post code block while collapsing them in prose', () => {
+    const post = {
+      content: [[
+        { tag: 'text', text: '前文\n\n\n\n' },
+        { tag: 'code_block', language: 'PLAIN_TEXT', text: 'alpha\n\n\n\nomega\n' },
+        { tag: 'text', text: '\n\n\n后文' },
+      ]],
+    };
+    const expected = '前文\n\n```PLAIN_TEXT\nalpha\n\n\n\nomega\n```\n\n后文';
+
+    expect(parseApiMessage(makeMsg('post', post)).content).toBe(expected);
+    expect(extractAuthoredMessageText('post', JSON.stringify(post))).toBe(expected);
+  });
+
+  it('collapses exactly three newlines in prose on both sides of a code block', () => {
+    const post = {
+      content: [[
+        { tag: 'text', text: 'a\n\n\nb' },
+        { tag: 'code_block', language: '', text: 'c' },
+        { tag: 'text', text: 'd\n\n\ne' },
+      ]],
+    };
+    const expected = 'a\n\nb\n```\nc\n```\nd\n\ne';
+
+    expect(parseApiMessage(makeMsg('post', post)).content).toBe(expected);
+    expect(extractAuthoredMessageText('post', JSON.stringify(post))).toBe(expected);
+  });
+
   it('uses a longer fence when post code contains triple backticks', () => {
     const post = {
       content: [[

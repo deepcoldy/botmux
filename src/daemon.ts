@@ -1172,6 +1172,7 @@ import {
   refreshListenerForwardTextFromParsed,
 } from './services/message-listener.js';
 import { closeListenerPreflightPools } from './services/message-listener-preflight.js';
+import { rememberMessageListenerExecution, retargetMessageListenerExecution } from './services/message-listener-identity.js';
 import { renderCommandTriggerPrompt } from './services/command-trigger.js';
 import { runSandboxOrphanSweep } from './core/sandbox-orphan-sweep.js';
 import { TmuxBackend } from './adapters/backend/tmux-backend.js';
@@ -31706,13 +31707,15 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
 
   // senderOpenId 已在上方（force-topic grant 限制前）声明；这里只补 master 新增的 senderUnionId。
   const senderUnionId: string | undefined = data.sender?.sender_id?.union_id;
-  const trustedCaller = await trustedCallerForInboundTurn(
+  const inboundTrustedCaller = await trustedCallerForInboundTurn(
     larkAppId,
     senderOpenId,
     senderUnionId,
     senderIsBotTriState(parsed.senderType, isForeignBotSender),
     parsed.messageId,
   );
+  const trustedCaller = messageListener && inboundTrustedCaller
+    ? { ...inboundTrustedCaller, observedByListener: true as const } : inboundTrustedCaller;
   if (await reconcileRetiredInputBeforeBirth(ctx, parsed, resources, creatorFactsFromTrustedCaller(larkAppId,
     trustedCallerForTurn(larkAppId, senderOpenId, senderUnionId, senderIsBotTriState(parsed.senderType, isForeignBotSender)), parsed.messageId))) return;
   const nativeBirthEvent = ctx.messageListener
@@ -32175,9 +32178,11 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       senderIsBotTriState(parsed.senderType, isForeignBotSender)), messageId, messageListener ? 'listener_history' : 'im'),
     ...(messageListener?.replyMode === 'none'
       ? { messageListenerRun: { sourceMessageId: messageId, replyMode: 'none' as const } } : {}),
+    ...(messageListener ? { messageListenerExecution: retargetMessageListenerExecution(replyAnchorId, messageListener.execution) } : {}),
   });
   if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
   if (messageListener?.autoCloseAfterCompletion === true) session.messageListenerAutoClose = true;
+  if (messageListener) rememberMessageListenerExecution(session, retargetMessageListenerExecution(replyAnchorId, messageListener.execution));
   const now = Date.now();
   setDirectChatDisplayNameFromSender(session, chatType, newTopicSender);
   const groupChatName = await groupChatNamePromise;
@@ -34670,7 +34675,8 @@ async function handleThreadReplyAdmittedInner(
   // Cross-chat followed thread replies are admitted via talk-gate exemption on
   // the bot's own cross-chat thread, so they never replace the origin session's
   // execution principal (nor trigger XPI principal staging in the origin chat).
-  const threadTrustedCaller = ctx.crossChatThreadFollowUp ? undefined : rawThreadTrustedCaller;
+  const threadTrustedCaller = ctx.crossChatThreadFollowUp ? undefined : ctx.messageListener && rawThreadTrustedCaller
+    ? { ...rawThreadTrustedCaller, observedByListener: true as const } : rawThreadTrustedCaller;
   const turnTrustedCaller = threadTrustedCaller ?? continuationTrustedCaller;
   const xpiControlNotice = rawThreadTrustedCaller?.senderType === 'bot'
     ? parseCrossPrincipalControlNotice(parsed.content)
@@ -35128,6 +35134,8 @@ async function handleThreadReplyAdmittedInner(
         sourceMessageId: parsed.messageId,
         ...(crossChatOrigin ? { crossChatOrigin } : {}),
       });
+      if (ctx.messageListener) rememberMessageListenerExecution(dsPre.session,
+        retargetMessageListenerExecution(parsed.messageId, ctx.messageListener.execution));
       if (callerOpenId && !ctx.crossChatThreadFollowUp) dsPre.session.lastCallerOpenId = callerOpenId;
       publishLastInputFromBotPatch(dsPre);
       if (dsPre.session.vcMeetingReceiver) {
@@ -35511,6 +35519,8 @@ async function handleThreadReplyAdmittedInner(
       sourceMessageId: parsed.messageId,
       ...(crossChatOrigin ? { crossChatOrigin } : {}),
     });
+    if (ctx.messageListener) rememberMessageListenerExecution(ds.session,
+      retargetMessageListenerExecution(parsed.messageId, ctx.messageListener.execution));
     if (callerOpenId && !ctx.crossChatThreadFollowUp && ds.session.lastCallerOpenId !== callerOpenId) {
       ds.session.lastCallerOpenId = callerOpenId;
     }
@@ -35935,9 +35945,12 @@ async function handleThreadReplyAdmittedInner(
     const autoCreateTitle = threadTurnTitleText.substring(0, 50);
     const session = sessionStore.createSession(autoCreateChatId, rootIdForStore, autoCreateTitle, autoCreateChatType, undefined, {
       source: 'ordinary-feishu', cliLaunchSnapshot,
+      ...(ctx.messageListener ? { messageListenerExecution: retargetMessageListenerExecution(parsed.messageId, ctx.messageListener.execution) } : {}),
       creatorFacts: creatorFactsFromTrustedCaller(larkAppId,
         trustedCallerForTurn(larkAppId, senderOId, senderUId, senderIsBotTriState(parsed.senderType, isForeignBot)), parsed.messageId),
     });
+    if (ctx.messageListener) rememberMessageListenerExecution(session,
+      retargetMessageListenerExecution(parsed.messageId, ctx.messageListener.execution));
     if (pendingTopicContinuity) {
       session.continuity = { ...pendingTopicContinuity, at: new Date().toISOString() };
       sessionStore.updateSession(session);

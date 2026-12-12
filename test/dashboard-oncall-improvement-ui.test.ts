@@ -752,3 +752,40 @@ it.each([true, false, undefined])('keeps the latest run result accurate on older
   expect(request).toHaveBeenCalledWith('GET', expect.stringContaining('?before=page-2'), undefined, expect.anything());
   expect(doneCards()).toHaveLength(runHasProposal === false ? 1 : 0);
 });
+
+it('saves and clears source registry commands in Advanced settings', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const config = { enabled: true, time: '22:00', timezone: 'UTC', teamRole: true,
+    analyzer: { kind: 'isolated-cli' as const }, skillPaths: [] };
+  const enabledBot = { ...bot, oncallSelfImprovement: config };
+  let saved: typeof config & { skillRegistries?: Record<string, { latest: string[]; publish: string[] }> } = config;
+  const request = vi.fn(async (method: string, _url: string, body?: { config: typeof saved }) => {
+    if (method === 'PUT') saved = body!.config;
+    return { ok: true, body: { config: saved, available: true, candidates: [], proposals: [], run: null,
+      readiness: { state: 'ready', source: 'local', checkedAt: 1796731800000 } } };
+  });
+  await act(async () => {
+    mounted = TestRenderer.create(createElement(BotProfileRequestContext.Provider, { value: request as any },
+      createElement(OncallImprovementSection, { bot: enabledBot, active: true, patchBot: vi.fn() })));
+  });
+  const root = mounted!.root;
+  const field = () => root.findByProps({ 'data-oncall-skill-registries': true });
+  const save = () => root.findAllByType('button').find(node => node.children.includes(t('botDefaults.oncallV2SaveEnable')))!;
+  const edit = (value: string) => act(async () => field().props.onChange({ currentTarget: { value } }));
+  expect(field().props.value).toBe('');
+  await edit('{');
+  expect(save().props.disabled).toBe(true);
+  const registries = {
+    'example-registry': {
+      latest: ['/example/latest', '{name}'],
+      publish: ['/example/publish', '{name}', '{directory}', '{baseVersion}', '{version}'],
+    },
+  };
+  await edit(JSON.stringify(registries));
+  expect(save().props.disabled).toBe(false);
+  await act(async () => save().props.onClick());
+  expect(saved.skillRegistries).toEqual(registries);
+  await edit('');
+  await act(async () => save().props.onClick());
+  expect(saved.skillRegistries).toBeUndefined();
+});

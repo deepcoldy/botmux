@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, appendFileSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, appendFileSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { PtyHandle } from '../src/adapters/cli/types.js';
@@ -324,11 +324,18 @@ afterAll(() => rmSync(sleeperDir, { recursive: true, force: true }));
  * binary proof reads that symlink (inode identity), so returning the pid
  * immediately raced the first proof read on a loaded CI host: the proof saw
  * the runner executable, answered false, and the adapter fell back to the
- * line-by-line path (test at the :362 assertion). Wait for the spawn event
+ * line-by-line path (test at the :377 assertion). Wait for the spawn event
  * and for the exe inode to actually switch to fakeAgy before handing the pid
  * to the adapter. Fail loudly instead of silently reintroducing the race.
+ *
+ * The deadline is deliberately a generous bound rather than a tight 5s: the
+ * hosted bun shard oversubscribes a 4-vCPU runner with several concurrent batch
+ * processes, and a fork/exec plus the first procfs snapshot can be stalled for
+ * several seconds (observed 5s polls ending with an unreadable exe link). It is
+ * still a bounded wait for a concrete kernel condition (never a blind sleep),
+ * and a child that dies first rejects immediately with its exit status.
  */
-const LIVE_EXE_READY_TIMEOUT_MS = 5_000;
+const LIVE_EXE_READY_TIMEOUT_MS = 20_000;
 
 function liveExeMatchesFakeAgy(pid: number): boolean {
   try {
@@ -340,21 +347,45 @@ function liveExeMatchesFakeAgy(pid: number): boolean {
   }
 }
 
+function procState(pid: number): string {
+  try {
+    const status = readFileSync(`/proc/${pid}/status`, 'utf8');
+    return /^State:\s+(\S+)/m.exec(status)?.[1] ?? '?';
+  } catch (error) {
+    return `status-unreadable:${(error as NodeJS.ErrnoException | null)?.code ?? '?'}`;
+  }
+}
+
 async function liveAgyPid(): Promise<number> {
-  const child = spawn(fakeAgy, ['30'], { stdio: 'ignore' });
+  // 120s lifetime: comfortably longer than the readiness bound and the write,
+  // so a stalled/starved host never lets the stand-in exit mid-test.
+  const child = spawn(fakeAgy, ['120'], { stdio: 'ignore' });
   sleeper = child;
   const pid = child.pid!;
+  let exited: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+  child.on('exit', (code, signal) => { exited = { code, signal }; });
   if (!onLinux) return pid;
   await new Promise<void>((resolve, reject) => {
     child.once('spawn', () => resolve());
     child.once('error', reject);
   });
   const deadline = Date.now() + LIVE_EXE_READY_TIMEOUT_MS;
+  let readError = '';
   while (!liveExeMatchesFakeAgy(pid)) {
+    if (exited) {
+      throw new Error(
+        `fake agy (pid ${pid}) exited before /proc/${pid}/exe proved the binary `
+        + `(code=${exited.code}, signal=${exited.signal}, state=${procState(pid)})`,
+      );
+    }
     if (Date.now() >= deadline) {
       let link = '<unreadable>';
-      try { link = readlinkSync(`/proc/${pid}/exe`); } catch { /* keep diagnostic */ }
-      throw new Error(`timed out waiting for /proc/${pid}/exe to become ${fakeAgy} (last link: ${link})`);
+      try { link = readlinkSync(`/proc/${pid}/exe`); }
+      catch (error) { readError = (error as NodeJS.ErrnoException | null)?.code ?? String(error); }
+      throw new Error(
+        `timed out waiting ${LIVE_EXE_READY_TIMEOUT_MS}ms for /proc/${pid}/exe to become ${fakeAgy} `
+        + `(last link: ${link}, readError: ${readError || 'none'}, state: ${procState(pid)})`,
+      );
     }
     await new Promise(resolve => setTimeout(resolve, 5));
   }
@@ -375,7 +406,7 @@ describe('bracketed paste on a reattached pane without a persisted launch versio
     const { pty, ops } = tmuxLikePty({ cliPid: await liveAgyPid() });
     await reattached('1.5.12').writeInput(pty, longInput);
     expect(ops[0]).toEqual(['paste', longInput]);
-  });
+  }, 60_000);
 
   it('keeps the soft-newline path when the live process is not that binary', async () => {
     // This test runner is not an `agy` executable: no positive proof.
@@ -389,7 +420,7 @@ describe('bracketed paste on a reattached pane without a persisted launch versio
     const { pty, ops } = tmuxLikePty({ cliPid: await liveAgyPid() });
     await reattached('1.5.3').writeInput(pty, 'a\nb');
     expect(ops.some(op => op[0] === 'paste')).toBe(false);
-  });
+  }, 60_000);
 
   it.skipIf(!onLinux)('waits for the pane pid before deciding', async () => {
     const adapter = reattached('1.5.12');
@@ -399,7 +430,7 @@ describe('bracketed paste on a reattached pane without a persisted launch versio
     const second = tmuxLikePty({ cliPid: await liveAgyPid() });
     await adapter.writeInput(second.pty, 'c\nd');
     expect(second.ops[0]).toEqual(['paste', 'c\nd']);
-  });
+  }, 60_000);
 
   it('uses the persisted launch version without needing a process proof', async () => {
     const { pty, ops } = tmuxLikePty();
