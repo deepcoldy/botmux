@@ -918,7 +918,46 @@ describe('Oncall session trace files', () => {
       await vi.waitFor(() => expect(second?.changes?.diff).toContain('+second patch'));
       await next;
     } finally { resume(); }
-    expect((await first)?.changes?.diff).toContain('+first patch');
+    expect((await first)?.changes).toMatchObject({ incomplete: true, untracked: [] });
+  });
+
+  it.each(['tracked', 'untracked'])('marks same-status changes to %s contents incomplete', async kind => {
+    const work = session.workingDir!;
+    const git = (...args: string[]) => execFileSync('git',
+      ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.test', '-C', work, ...args], { encoding: 'utf8' });
+    git('init', '-q', '-b', 'main');
+    writeFileSync(join(work, 'tracked'), 'original\n');
+    git('add', '.');
+    git('commit', '-qm', 'initial');
+    writeFileSync(join(work, kind), 'sampled\n');
+    let statuses = 0;
+    let diffs = 0;
+    const repo = await traceRepos.traceRepoVersion(work, async (_cwd, args) => {
+      try {
+        const result = git(...args);
+        if (kind === 'tracked' && args[0] === 'diff' && ++diffs === 1
+          || kind === 'untracked' && args[0] === 'status' && ++statuses === 2) {
+          writeFileSync(join(work, kind), 'updated\n');
+        }
+        return result;
+      } catch { return undefined; }
+    });
+    expect(repo).toMatchObject({ dirty: true, incomplete: true, changes: { incomplete: true, untracked: [] } });
+    expect(repo?.changes?.diff).toBeUndefined();
+  });
+
+  it('omits untracked content where the open descriptor path cannot be checked', async () => {
+    const work = session.workingDir!;
+    const git = (...args: string[]) => execFileSync('git', ['-C', work, ...args], { encoding: 'utf8' });
+    git('init', '-q', '-b', 'main');
+    git('-c', 'user.name=fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'initial', '--allow-empty');
+    writeFileSync(join(work, 'untracked.txt'), 'fixture text\n');
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
+    try {
+      const repo = await traceRepos.traceRepoVersion(work);
+      expect(repo).toMatchObject({ incomplete: true, changes: { incomplete: true, untracked: [] } });
+    } finally { Object.defineProperty(process, 'platform', platform); }
   });
 
   it('never archives an untracked symlink that escapes the checkout', async () => {
@@ -939,7 +978,7 @@ describe('Oncall session trace files', () => {
     const repo = await traceRepos.traceRepoVersion(work);
     expect(repo?.changes?.incomplete).toBe(true);
     const untracked = repo?.changes?.untracked ?? [];
-    expect(untracked.map(f => f.path)).toContain('ok.txt');
+    if (process.platform === 'linux') expect(untracked.map(f => f.path)).toContain('ok.txt');
     expect(untracked.map(f => f.path)).not.toContain('evil-link');
     expect(JSON.stringify(repo?.changes)).not.toContain('OUTSIDE_SECRET_MARKER_9f3a7c');
   });
@@ -1076,10 +1115,10 @@ describe('Oncall session trace files', () => {
     const changes = artifact(path, changedRepos[0]!.changesFile);
     expect(changes).toMatchObject({
       head, incomplete: true,
-      untracked: [
+      untracked: process.platform === 'linux' ? [
         { path: 'new.txt', content: 'untracked fixture' },
         { path: 'private.txt', content: 'api_key = <redacted>' },
-      ],
+      ] : [],
     });
     expect(changes.diff).toContain('+Step two.');
     expect(changes.diff).toContain('-Step one.');

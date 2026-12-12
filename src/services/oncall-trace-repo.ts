@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, realpath } from 'node:fs/promises';
 import { isAbsolute, join, normalize, sep } from 'node:path';
@@ -92,7 +93,10 @@ async function repoRoot(dir: string, git: Git): Promise<string | undefined> {
 }
 
 async function readUntrackedText(root: string, path: string) {
-  if (!path || isAbsolute(path) || normalize(path) !== path || path === '..' || path.startsWith('..' + sep)
+  // A leaf O_NOFOLLOW cannot verify the parent chain on platforms where
+  // there is no descriptor path for the opened file.
+  if (process.platform !== 'linux' || !path || isAbsolute(path)
+    || normalize(path) !== path || path === '..' || path.startsWith('..' + sep)
     || path.split(sep).includes('.git') || scrubTraceArtifactText(path) !== path || path.includes('�')) return;
   const fullPath = join(root, path);
   try {
@@ -101,7 +105,7 @@ async function readUntrackedText(root: string, path: string) {
     try {
       const before = await fd.stat();
       if (!before.isFile() || before.nlink !== 1 || before.size > maxUntrackedFileBytes) return;
-      if (process.platform === 'linux' && await realpath(`/proc/self/fd/${fd.fd}`) !== fullPath) return;
+      if (await realpath(`/proc/self/fd/${fd.fd}`) !== fullPath) return;
       const buffer = Buffer.allocUnsafe(before.size + 1);
       let offset = 0;
       while (offset < buffer.length) {
@@ -120,13 +124,16 @@ async function readUntrackedText(root: string, path: string) {
 }
 
 async function captureChanges(root: string, git: Git, head: string | undefined, status: string): Promise<TraceRepoChanges> {
-  const [diff, paths] = await Promise.all([
-    head ? gitWithLimit(git, root, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-relative',
+  const readDiff = () => head
+    ? gitWithLimit(git, root, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-relative',
       '--src-prefix=a/', '--dst-prefix=b/', '--output-indicator-new=+', '--output-indicator-old=-',
-      '--output-indicator-context= ', '--submodule=short', '--ignore-submodules=none', head, '--']) : undefined,
-    gitWithLimit(git, root, ['ls-files', '--others', '--exclude-standard', '-z']),
-  ]);
+      '--output-indicator-context= ', '--submodule=short', '--ignore-submodules=none', head, '--'])
+    : undefined;
+  const readPaths = () => gitWithLimit(git, root, ['ls-files', '--others', '--exclude-standard', '-z']);
+  const [diff, paths] = await Promise.all([readDiff(), readPaths()]);
   const changes: TraceRepoChanges = { untracked: [] };
+  const digest = (text: string) => createHash('sha256').update(text).digest('hex');
+  const untrackedDigests = new Map<string, string>();
   let available = maxChangesBytes - 128;
   function fits(value: unknown): boolean {
     const bytes = Buffer.byteLength(JSON.stringify(value)) + 1;
@@ -157,14 +164,28 @@ async function captureChanges(root: string, git: Git, head: string | undefined, 
     const content = scrubTraceArtifactText(file.content);
     if (content !== file.content) changes.incomplete = true;
     const clean = { ...file, content };
-    if (fits(clean)) changes.untracked.push(clean);
-    else changes.incomplete = true;
+    if (fits(clean)) {
+      changes.untracked.push(clean);
+      untrackedDigests.set(path, digest(file.content));
+    } else changes.incomplete = true;
   }
-  const [current, currentStatus] = await Promise.all([
+  // Porcelain status alone stays identical when a dirty file is edited again.
+  // Verify the sampled bytes and the complete path list before calling it a
+  // consistent snapshot.
+  const [current, currentStatus, currentDiff, currentPaths] = await Promise.all([
     gitWithLimit(git, root, ['rev-parse', 'HEAD']),
     gitWithLimit(git, root, statusArgs),
+    readDiff(), readPaths(),
   ]);
-  if (current?.trim() !== head || currentStatus !== status) return { untracked: [], incomplete: true };
+  if (current?.trim() !== head || currentStatus !== status || currentDiff !== diff || currentPaths !== paths) {
+    return { untracked: [], incomplete: true };
+  }
+  for (const file of changes.untracked) {
+    const currentFile = await readUntrackedText(root, file.path);
+    if (!currentFile || currentFile.executable !== file.executable || digest(currentFile.content) !== untrackedDigests.get(file.path)) {
+      return { untracked: [], incomplete: true };
+    }
+  }
   return changes;
 }
 
