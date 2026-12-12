@@ -1799,6 +1799,78 @@ describe('/botconfig text snapshot path privacy', () => {
     expect(reply).toContain('fish');
     expectReceiptPath(reply!, true);
   });
+
+  it('scrubs embedded host paths inside composite riff jwtRefreshCmd argv', async () => {
+    onTestFinished(setHideLocalAddressesResolver(() => true));
+    const bot = defaultGetBot();
+    vi.mocked(getBot).mockReturnValue({
+      ...bot, config: {
+        ...bot.config,
+        riff: {
+          baseUrl: 'https://example.test',
+          jwtRefreshCmd: [
+            'env',
+            'HOME=/home/alice',
+            '/srv/bin/refresh-binary',
+            '-c',
+            'refresh --config=/srv/private/token.json',
+          ],
+        },
+      }, resolvedAllowedUsers: ['ou_sender'],
+    } as ReturnType<typeof getBot>);
+    onTestFinished(() => { vi.mocked(getBot).mockImplementation(defaultGetBot as any); });
+    const deps = makeDeps();
+
+    await handleCommand('/botconfig', ROOT_ID, makeLarkMessage('/botconfig get', { chatType: 'group' }), deps, LARK_APP_ID);
+
+    const reply = vi.mocked(deps.sessionReply).mock.calls[0]?.[1] as string;
+    expect(reply).not.toContain('/home/alice');
+    expect(reply).not.toContain('/srv/private/token.json');
+    expect(reply).not.toContain('/srv/bin/refresh-binary');
+    // Structural tokens and non-path flags stay readable.
+    expect(reply).toContain('env');
+    expect(reply).toContain('HOME=');
+    expect(reply).toContain('--config=');
+    expect(reply).toContain('-c');
+  });
+
+  it('scrubs embedded paths in a malformed string jwtRefreshCmd without dropping the value', async () => {
+    onTestFinished(setHideLocalAddressesResolver(() => true));
+    const bot = defaultGetBot();
+    vi.mocked(getBot).mockReturnValue({
+      ...bot, config: {
+        ...bot.config,
+        riff: { baseUrl: 'https://example.test', jwtRefreshCmd: 'refresh --config=/srv/private/token.json' as unknown as string[] },
+      }, resolvedAllowedUsers: ['ou_sender'],
+    } as ReturnType<typeof getBot>);
+    onTestFinished(() => { vi.mocked(getBot).mockImplementation(defaultGetBot as any); });
+    const deps = makeDeps();
+
+    await handleCommand('/botconfig', ROOT_ID, makeLarkMessage('/botconfig get', { chatType: 'group' }), deps, LARK_APP_ID);
+
+    const reply = vi.mocked(deps.sessionReply).mock.calls[0]?.[1] as string;
+    expect(reply).not.toContain('/srv/private/token.json');
+    expect(reply).toContain('refresh --config=');
+  });
+
+  it('keeps composite riff jwtRefreshCmd argv verbatim when the switch is off', async () => {
+    onTestFinished(setHideLocalAddressesResolver(() => false));
+    const bot = defaultGetBot();
+    vi.mocked(getBot).mockReturnValue({
+      ...bot, config: {
+        ...bot.config,
+        riff: { baseUrl: 'https://example.test', jwtRefreshCmd: ['env', 'HOME=/home/alice', 'refresh --config=/srv/private/token.json'] },
+      }, resolvedAllowedUsers: ['ou_sender'],
+    } as ReturnType<typeof getBot>);
+    onTestFinished(() => { vi.mocked(getBot).mockImplementation(defaultGetBot as any); });
+    const deps = makeDeps();
+
+    await handleCommand('/botconfig', ROOT_ID, makeLarkMessage('/botconfig get', { chatType: 'group' }), deps, LARK_APP_ID);
+
+    const reply = vi.mocked(deps.sessionReply).mock.calls[0]?.[1] as string;
+    expect(reply).toContain('HOME=/home/alice');
+    expect(reply).toContain('--config=/srv/private/token.json');
+  });
 });
 
 describe('/botconfig skills JSON text command', () => {

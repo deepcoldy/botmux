@@ -1652,10 +1652,16 @@ function buildConfigHelp(loc: Locale): string {
 }
 
 function buildConfigSnapshot(larkAppId: string, loc: Locale, chatType: LarkMessage['chatType'], senderOpenId: string): string {
-  const displayPath = worktreeNoticeRedacted(larkAppId, chatType, senderOpenId)
+  const redacted = worktreeNoticeRedacted(larkAppId, chatType, senderOpenId);
+  const displayPath = redacted
     ? (path: string) => scrubWorktreeNoticeText(larkAppId, path, undefined, loc, [path])
     : undefined;
-  const snap = getConfigSnapshot(larkAppId, displayPath);
+  // Composite argv tokens (env assignments / --flag=path / sh -c scripts) need
+  // substring scrubbing rather than whole-value literal replacement.
+  const scrubText = redacted
+    ? (text: string) => scrubWorktreeNoticeText(larkAppId, text, undefined, loc)
+    : undefined;
+  const snap = getConfigSnapshot(larkAppId, displayPath, scrubText);
   if (!snap.ok) return t('cmd.config.no_bot', undefined, loc);
   const lines = snap.rows.map(({ key, value }) => `• ${key} = ${value}`).join('\n');
   // Hand-edited configs are not item-checked; only string entries are paths.

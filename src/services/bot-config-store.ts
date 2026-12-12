@@ -381,8 +381,19 @@ export interface ConfigSnapshotRow {
   effect: ConfigEffect;
 }
 
-/** Host-path values in a snapshot row go through `showPath` when the audience must not see them. */
-function snapshotFieldValue(spec: ConfigFieldSpec, cfg: BotConfig, showPath?: (path: string) => string): unknown {
+/**
+ * Host-path values in a snapshot row go through `showPath` when the audience
+ * must not see them. `scrubText` masks path substrings inside composite argv
+ * tokens (e.g. `HOME=/home/alice`, `--config=/srv/x`, a `sh -c` script) while
+ * keeping the surrounding assignment/flag structure; `showPath` still does a
+ * whole-value replacement for a token that is itself one path (spaces included).
+ */
+function snapshotFieldValue(
+  spec: ConfigFieldSpec,
+  cfg: BotConfig,
+  showPath?: (path: string) => string,
+  scrubText?: (text: string) => string,
+): unknown {
   const value = cfg[spec.configKey];
   if (!showPath) return value;
   if (typeof value === 'string' && value && (spec.kind === 'dir'
@@ -399,18 +410,34 @@ function snapshotFieldValue(spec: ConfigFieldSpec, cfg: BotConfig, showPath?: (p
       typeof arg === 'string' && (isAbsolute(arg) || win32.isAbsolute(arg));
     // Hand-edited configs are not shape-checked here; leave a malformed value as is.
     // Any argv entry can name a host file (a wrapper or interpreter runs a local script).
+    // A whole-path argv token is replaced verbatim (spaces safe); a composite token
+    // (env assignment, --flag=path, sh -c script) has its embedded paths scrubbed.
+    const scrubArg = (arg: unknown): unknown => {
+      if (typeof arg !== 'string') return arg;
+      if (isHostPath(arg)) return showPath(arg);
+      return scrubText ? scrubText(arg) : arg;
+    };
     return {
       ...cfg.riff!,
       ...(typeof jwtHome === 'string' && jwtHome ? { jwtHome: showPath(jwtHome) } : {}),
       ...(Array.isArray(jwtRefreshCmd)
-        ? { jwtRefreshCmd: jwtRefreshCmd.map(arg => isHostPath(arg) ? showPath(arg) : arg) } : {}),
+        ? { jwtRefreshCmd: jwtRefreshCmd.map(scrubArg) }
+        // Malformed hand-edited string shape is still rendered (never errors);
+        // scrub any embedded host paths rather than echoing them raw.
+        : typeof jwtRefreshCmd === 'string' && jwtRefreshCmd
+          ? { jwtRefreshCmd: scrubText ? scrubText(jwtRefreshCmd) : jwtRefreshCmd }
+          : {}),
     };
   }
   return value;
 }
 
 /** 当前可编辑字段的快照（供 `/config get`）。不含 secret。 */
-export function getConfigSnapshot(larkAppId: string, showPath?: (path: string) => string): {
+export function getConfigSnapshot(
+  larkAppId: string,
+  showPath?: (path: string) => string,
+  scrubText?: (text: string) => string,
+): {
   ok: true;
   rows: ConfigSnapshotRow[];
   info: { cliId: string; brand: string; resolvedAdmins: number; workingDirs: string[] };
@@ -422,7 +449,7 @@ export function getConfigSnapshot(larkAppId: string, showPath?: (path: string) =
     key: spec.key,
     value: spec.kind === 'cli'
       ? selectionKeyForBot(cfg.cliId, cfg.wrapperCli, cfg.cliLaunchMode)
-      : formatFieldValue(spec, snapshotFieldValue(spec, cfg, showPath), cfg),
+      : formatFieldValue(spec, snapshotFieldValue(spec, cfg, showPath, scrubText), cfg),
     effect: spec.effect,
   }));
   return {

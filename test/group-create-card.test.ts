@@ -244,12 +244,13 @@ describe('group-create-card form lifecycle & rendering', () => {
     expect(errCard.elements[0].text.content).toContain('建群参数无效：bad');
   });
 
-  it('redacts the form prefill and dropdown labels for a group audience while keeping callback values raw', () => {
+  it('omits the scanned-dir selector and prefill for a group audience while keeping submit usable', () => {
     onTestFinished(setHideLocalAddressesResolver(() => true));
     const scrub = (text: string, ...paths: Array<string | undefined>) =>
       scrubWorktreeNoticeText('app-1', text, undefined, 'zh', paths);
     const secretDir = '/srv/work/Secret TeamSuffix';
-    const scannedDir = '/srv/scan/Scanned DirSuffix';
+    const scannedA = '/srv/work/project-a';
+    const scannedB = '/srv/work/project-b';
     const form = openGroupCreateForm({
       creatorAppId: 'app-1', senderOpenId: 'ou_owner', larkAppIdsForGroup: ['app-1'],
       groupArgs: { name: '群', body: '群', workingDir: secretDir }, appIdToName: {},
@@ -257,19 +258,21 @@ describe('group-create-card form lifecycle & rendering', () => {
       selectedDir: secretDir,
     });
 
-    // Arbitrary --dir not present in the dropdown: it only lives in the text input.
-    const card = JSON.parse(buildGroupCreateCard(form, [scannedDir], 'zh', scrub));
+    // Multiple scanned dirs must not be rendered as indistinguishable masks or leak values.
+    const card = JSON.parse(buildGroupCreateCard(form, [scannedA, scannedB], 'zh', scrub));
     const serialized = JSON.stringify(card);
     expect(serialized).not.toContain(secretDir);
     expect(serialized).not.toContain('Secret TeamSuffix');
+    expect(serialized).not.toContain('project-a');
+    expect(serialized).not.toContain('project-b');
+    // The directory select_static is omitted entirely for the redacted audience.
+    const dirSelect = card.elements.find((el: any) =>
+      el.actions?.some((a: any) => a?.value?.action === 'group_create_dir'));
+    expect(dirSelect).toBeUndefined();
     const formEl = card.elements.find((el: any) => el.tag === 'form');
     const dirInput = formEl.elements.find((el: any) => el.name === 'group_dir');
     expect(dirInput.default_value).toBeUndefined();
-    const dropdown = card.elements.find((el: any) => el.actions?.[0]?.tag === 'select_static' && el.actions[0].value?.action === 'group_create_dir').actions[0];
-    expect(dropdown.initial_option).toBeUndefined();
-    expect(dropdown.options[0].text.content).toBe(t('card.local_address.internal_file', undefined, 'zh'));
-    // The raw scanned dir survives only as the opaque callback value.
-    expect(dropdown.options[0].value).toBe(scannedDir);
+    // A read-only hint still communicates that a directory is preselected.
     expect(serialized).toContain(t('card.local_address.internal_file', undefined, 'zh'));
   });
 

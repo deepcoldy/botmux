@@ -205,28 +205,27 @@ export function buildGroupCreateCard(
   // same decision then governs labels, the input default and initial_option.
   const probeDir = prefilledDir ?? dirOptions[0];
   const redacting = !!probeDir && scrub(probeDir, probeDir) !== probeDir;
-  const internalLabel = t('card.local_address.internal_file', undefined, locale);
   const prefilledDisplay = prefilledDir && redacting ? scrub(prefilledDir, prefilledDir) : prefilledDir;
   if (prefilledDisplay && redacting) {
     // The raw value stays in daemon form state; this read-only line tells the
     // operator a directory is preselected without rendering its path.
     elements.push(larkMdDiv(t('card.group_create.done_dir', { dir: prefilledDisplay }, locale)));
   }
-  if (dirOptions.length > 0) {
-    const rawLabels = formatGroupCreateDirLabels(dirOptions);
-    // Shortened last-two-segment labels still reveal the sensitive tail, so a
-    // redacted audience gets the generic label; the raw dir survives only in the
-    // opaque option `value` used by the callback.
-    const labels = redacting ? dirOptions.map(() => internalLabel) : rawLabels;
+  // The scanned-dir selector carries host paths in both labels (even shortened
+  // tails identify a project) and opaque values. For a redacted audience we omit
+  // it entirely rather than render identical masked labels (which would make
+  // several projects indistinguishable and risk binding the wrong directory):
+  // the prefilled server-side selectedDir still drives submit when the manual
+  // input is left empty, and the operator can type another path explicitly.
+  if (dirOptions.length > 0 && !redacting) {
+    const labels = formatGroupCreateDirLabels(dirOptions);
     elements.push({
       tag: 'action',
       actions: [{
         tag: 'select_static',
         width: 'fill',
         placeholder: { tag: 'plain_text', content: t('card.group_create.dir_select', undefined, locale) },
-        // `initial_option` is a value reference, not rendered text; it is omitted
-        // for redacted audiences so no raw path sits outside the opaque value key.
-        ...(dirInDropdown && !redacting ? { initial_option: prefilledDir } : {}),
+        ...(dirInDropdown ? { initial_option: prefilledDir } : {}),
         options: dirOptions.map((dir, i) => ({ text: { tag: 'plain_text', content: labels[i]! }, value: dir })),
         value: { action: GROUP_CREATE_DIR_ACTION, form: form.id },
       }],
