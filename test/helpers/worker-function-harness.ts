@@ -76,11 +76,9 @@ import { validateCodexConfigHome } from '../../src/services/codex-config-home.js
 import { setWorkerSessionTempRoot } from '../../src/core/session-temp.js';
 import { traexQuestionFlowVisible } from '../../src/utils/traex-question-page.js';
 import { TraexTurnCompletionTracker } from '../../src/services/traex-turn-completion.js';
-import { beginJsonlDrain } from '../../src/services/jsonl-cursor.js';
 import {
   TRAEX_STALE_RECOVERY_MAX_MS,
   traexStaleRecoveryWithinQuietWindow,
-  traexTranscriptEndedForMs,
 } from '../../src/utils/stale-program-status.js';
 import { antigravityBlockingPageTail } from '../../src/utils/antigravity-blocking-page.js';
 import { isNativeReasoningEffort, isNativeReasoningEffortForCli } from '../../src/services/native-reasoning-observation.js';
@@ -395,11 +393,9 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'traexTurnCompletion') {
     return (scope.traexTurnCompletion ??= new TraexTurnCompletionTracker());
   }
-  // Pure TRAE stale-recovery helpers/constants referenced by checkStaleProgramStatus.
-  if (key === 'traexTranscriptEndedForMs') return traexTranscriptEndedForMs;
+  // Pure TRAE stale-recovery helper/constant referenced by checkStaleProgramStatus.
   if (key === 'traexStaleRecoveryWithinQuietWindow') return traexStaleRecoveryWithinQuietWindow;
   if (key === 'TRAEX_STALE_RECOVERY_MAX_MS') return TRAEX_STALE_RECOVERY_MAX_MS;
-  if (key === 'beginJsonlDrain') return beginJsonlDrain;
   if (key === 'traexNativeViewportEvidence') {
     return (scope.traexNativeViewportEvidence ??= new TraexNativeViewportEvidenceStore());
   }

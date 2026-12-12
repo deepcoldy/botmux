@@ -1576,6 +1576,9 @@ export interface StructuredBridgeDrainResult {
   /** Byte offset of the last fully parsed line; hand it back as the next `offset`. */
   newOffset: number;
   pendingTail: string;
+  /** Cursor preamble result; `skip` means no real rollout read occurred
+   *  (missing/unreadable/shrunk). Used by fail-closed stale recovery. */
+  readKind?: 'read' | 'idle' | 'skip';
   /** Driver-owned incremental state. The worker hands it back verbatim as
    *  {@link StructuredBridgeDrainContext.state} and never looks inside. */
   state?: unknown;

@@ -1668,7 +1668,7 @@ describe('Worker resetTraexAutoModelBeforePendingTurn & flushPending during TRAE
     vi.useRealTimers();
   });
 
-  it('recovers a working episode only when the terminal is bound after the working', () => {
+  it('does not auto-release an unarmed working without a native-turn anchor even after quiet', () => {
     vi.useFakeTimers();
     const base = Date.parse('2026-11-28T00:00:00.000Z');
     vi.setSystemTime(base);
@@ -1683,50 +1683,52 @@ describe('Worker resetTraexAutoModelBeforePendingTurn & flushPending during TRAE
     scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
     scope.codexBridgeIngest = () => true;
 
-    // Order A (bound): working starts the episode, THEN the terminal is observed
-    // for this same turn. Readiness revoked => OSC-only latch unarmed, but the
-    // detector epoch stamp is bound and must authorize recovery.
-    scope.isPromptReady = false;
-    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
-    expect(detector.programStatusHeldWorking()).toBe(true);
-    vi.setSystemTime(base + 1_000);
+    // Working arrives after readiness revoked (latch unarmed); a terminal stamp
+    // exists but carries no native-turn identity for THIS working episode.
     detector.noteTranscriptTerminal();
+    scope.isPromptReady = false;
+    vi.setSystemTime(base + 1_000);
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    expect(scope.traexNativeContinuationActive()).toBe(false);
+
+    vi.setSystemTime(base + STALE_PROGRAM_STATUS_QUIET_MS + 5_000);
+    scope.checkStaleProgramStatus();
+    // Ownership cannot be proven: stay busy and keep retrying, never release on
+    // an order-based predecessor stamp.
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(scope.scheduleStaleProgramStatusCheck).toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it('releases the armed native-turn anchor recovery (positive attribution)', () => {
+    vi.useFakeTimers();
+    const base = Date.parse('2026-11-28T00:00:00.000Z');
+    vi.setSystemTime(base);
+
+    const h = buildWorkerHarness({ reselectPerTurn: false });
+    const { scope, rolloutPath, detector } = h;
+    Object.assign(scope, {
+      backgroundTaskTracker: { pending: () => 0 },
+      staleProgramStatusVerdict,
+      viewportShowsIdlePrompt: () => true,
+    });
+    scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
+
+    // Working while prompt-ready arms the OSC-only latch; the rollout then opens
+    // and closes the native continuation with OSC done lost.
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    appendFileSync(
+      rolloutPath,
+      traexTaskStarted('native-B', 'native-root', new Date(base).toISOString())
+        + traexTaskComplete('native-B', 'B done', new Date(base + 1_000).toISOString()),
+    );
+    scope.codexBridgeIngest();
+    expect(scope.traexNativeContinuationActive()).toBe(true);
 
     vi.setSystemTime(base + STALE_PROGRAM_STATUS_QUIET_MS + 5_000);
     scope.checkStaleProgramStatus();
     expect(detector.programStatusHeldWorking()).toBe(false);
     expect(detector.isIdleNow()).toBe(true);
-    vi.useRealTimers();
-  });
-
-  it('does not release when the terminal predates the current working episode', () => {
-    vi.useFakeTimers();
-    const base = Date.parse('2026-11-28T00:00:00.000Z');
-    vi.setSystemTime(base);
-
-    const h = buildWorkerHarness({ reselectPerTurn: false });
-    const { scope, detector } = h;
-    Object.assign(scope, {
-      backgroundTaskTracker: { pending: () => 0 },
-      staleProgramStatusVerdict,
-      viewportShowsIdlePrompt: () => true,
-    });
-    scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
-    scope.codexBridgeIngest = () => true;
-
-    // Terminal observed first (predecessor close), then a working arrives that
-    // clears the epoch stamp (possible successor whose task_started is absent).
-    detector.noteTranscriptTerminal();
-    scope.isPromptReady = false;
-    vi.setSystemTime(base + 1_000);
-    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
-    expect(detector.transcriptTerminalObservedAgeMs()).toBeUndefined();
-
-    vi.setSystemTime(base + STALE_PROGRAM_STATUS_QUIET_MS + 5_000);
-    scope.checkStaleProgramStatus();
-    // Unprovable ownership: stay busy and keep retrying, never release.
-    expect(detector.programStatusHeldWorking()).toBe(true);
-    expect(scope.scheduleStaleProgramStatusCheck).toHaveBeenCalled();
     vi.useRealTimers();
   });
 
@@ -1806,17 +1808,22 @@ describe('Worker resetTraexAutoModelBeforePendingTurn & flushPending during TRAE
     });
     scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
 
-    // A working episode is held and its terminal stamp is bound (age would
-    // agree with the quiet window); then the rollout file is deleted. The real
-    // ingest still returns true on a skip, so the explicit cursor probe must
-    // be what vetoes the release.
-    scope.isPromptReady = false;
+    // Establish the armed native-turn anchor with the rollout present: OSC
+    // working while prompt-ready + a native continuation that opens/closes.
     scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
-    vi.setSystemTime(base + 1_000);
-    detector.noteTranscriptTerminal();
-    rmSync(rolloutPath, { force: true });
+    appendFileSync(
+      rolloutPath,
+      traexTaskStarted('native-B', 'native-root', new Date(base).toISOString())
+        + traexTaskComplete('native-B', 'B done', new Date(base + 1_000).toISOString()),
+    );
+    scope.codexBridgeIngest();
+    expect(scope.traexNativeContinuationActive()).toBe(true);
 
+    // Past the quiet window, then remove the real rollout before revalidation.
+    // The ingest still returns true on a missing-file skip, so the readKind
+    // gate must be the sole veto of an otherwise-age-eligible release.
     vi.setSystemTime(base + STALE_PROGRAM_STATUS_QUIET_MS + 5_000);
+    rmSync(rolloutPath, { force: true });
     scope.checkStaleProgramStatus();
     expect(detector.programStatusHeldWorking()).toBe(true);
     expect(detector.isIdleNow()).toBe(false);
@@ -1936,7 +1943,6 @@ describe('Worker resetTraexAutoModelBeforePendingTurn & flushPending during TRAE
     vi.setSystemTime(base + 260_000);
     scope.checkStaleProgramStatus();
     expect(detector.programStatusHeldWorking()).toBe(true);
-    expect(detector.transcriptTerminalObservedAgeMs()).toBeUndefined();
     expect(schedule).toHaveBeenCalled();
     vi.useRealTimers();
   });

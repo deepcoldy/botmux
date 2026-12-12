@@ -720,7 +720,7 @@ import {
 } from './services/antigravity-bridge-decision.js';
 import { cursorChatIdObserveDelayMs, shouldObserveCursorChatId, shouldPersistObservedCursorChatId } from './services/cursor-resume-policy.js';
 import { extractKiroSessionIdFromOutput } from './services/kiro-session.js';
-import { baselineJsonlCursor, beginJsonlDrain, scanJsonlFromOffset, type JsonlCursor } from './services/jsonl-cursor.js';
+import { baselineJsonlCursor, scanJsonlFromOffset, type JsonlCursor } from './services/jsonl-cursor.js';
 import { fileURLToPath } from 'node:url';
 import { createServer as createHttpServer, type IncomingMessage } from 'node:http';
 import { RiffHostTools, RIFF_HOST_TOOLS_ROUTE } from './services/riff-host-tools.js';
@@ -1030,10 +1030,8 @@ import {
   claudeTranscriptLatestTurnState,
   STALE_PROGRAM_STATUS_CHECK_MS,
   STALE_PROGRAM_STATUS_QUIET_MS,
-  TRAEX_STALE_RECOVERY_MAX_MS,
   staleProgramStatusVerdict,
   traexStaleRecoveryWithinQuietWindow,
-  traexTranscriptEndedForMs,
 } from './utils/stale-program-status.js';
 import {
   RUNNER_PROGRAM_STATUS_RECOVERY_MS,
@@ -26083,6 +26081,7 @@ function codexBridgeIngest(opts: {
   onDrainedEvents?: (events: readonly CodexBridgeEvent[]) => void;
   cursorRecoverySnapshot?: CursorDrainResult;
 } = {}): boolean {
+  lastStructuredDrainReadKind = undefined;
   // An authoritative rebind is pending: freeze the possibly-misbound file.
   // This includes quiet flushes, whose waiting narration or sibling answer
   // could otherwise settle the live owner before REAL becomes readable.
@@ -26130,6 +26129,7 @@ function codexBridgeIngest(opts: {
   });
   codexBridgeOffset = result.newOffset;
   codexBridgePendingTail = result.pendingTail;
+  lastStructuredDrainReadKind = result.readKind;
   if (bridgeSpecFor(lastInitConfig?.cliId)?.stateCommit === 'ingest') {
     // Antigravity commits its held provisional terminal only on the steady-state
     // ingest tick, never from an attach-time drain (see StructuredBridgeSpec.stateCommit).
@@ -43655,6 +43655,9 @@ let staleProgramStatusTimer: ReturnType<typeof setTimeout> | null = null;
 /** Generation the pending stale timer was scheduled for; an old-generation
  *  timer must not run recovery against a replacement backend/episode. */
 let staleProgramStatusTimerGeneration: number | undefined;
+/** Read kind of the most recent structured bridge drain, used by stale
+ *  recovery to tell a real rollout re-read from a missing/skipped one. */
+let lastStructuredDrainReadKind: 'read' | 'idle' | 'skip' | undefined;
 
 /** The transcript just closed a turn: make sure an OSC 7501 `working` hold
  *  that outlives it gets looked at (see utils/stale-program-status.ts). */
@@ -43692,7 +43695,13 @@ function checkStaleProgramStatus(): void {
   const retryTraexStale = (): void => {
     const quietMs = detector.programStatusQuietMs(Date.now());
     if (!traexStaleRecoveryWithinQuietWindow(quietMs)) {
-      log(`TRAE stale-OSC recovery exceeded ${TRAEX_STALE_RECOVERY_MAX_MS / 1000}s of OSC silence; stopping revalidation`);
+      // Explicit, actionable report rather than a silent timer exit: ownership
+      // of this working episode cannot be proven from the rollout/OSC signals, so
+      // we keep prompt-ready withheld. The session recovers via a CLI restart or
+      // a fresh input; the marker lets operators/monitoring find the stuck case.
+      log(`[traex-stale-recovery-give-up] TraeX working held ${Math.round(quietMs / 1000)}s with no `
+        + 'attributable rollout terminal; not releasing prompt-ready to avoid clearing a possible '
+        + 'successor. Restart the session or send a new message to recover.');
       return;
     }
     scheduleStaleProgramStatusCheck();
@@ -43705,8 +43714,9 @@ function checkStaleProgramStatus(): void {
   // verdict below returns 'stop'. Synchronous: structuredBridgeIngestPath reads
   // the file inline, and fireIdle stays suppressed while the tracker is active.
   if (isTraexNative) {
+    let ingested: boolean;
     try {
-      codexBridgeIngest();
+      ingested = codexBridgeIngest();
     } catch (err: any) {
       // Fail closed: an unreadable rollout means the cached OSC-only state was
       // not revalidated — a durable fresh task_started could be sitting on disk
@@ -43716,19 +43726,13 @@ function checkStaleProgramStatus(): void {
       retryTraexStale();
       return;
     }
-    // codexBridgeIngest() returns true even when the underlying cursor drain
-    // skipped a missing/stat-failed rollout (drainTraexRollout maps skip to empty
-    // events). Explicitly probe the cursor step so a skip/unreadable file never
-    // authorizes release on stale cached evidence.
-    const revalidatePath = codexBridgeRolloutPath;
-    if (!revalidatePath) {
-      log('TRAE stale-OSC revalidate has no rollout path; deferring release');
-      retryTraexStale();
-      return;
-    }
-    const drainStep = beginJsonlDrain(revalidatePath, codexBridgeOffset);
-    if (drainStep.kind === 'skip') {
-      log(`TRAE stale-OSC rollout revalidation skipped (${drainStep.reason}); deferring release`);
+    // The single ingest is the only rollout read. It can return true while the
+    // cursor preamble skipped a missing/stat-failed file (drainTraexRollout maps
+    // skip to empty events); the drain result's readKind exposes that. An explicit
+    // false (detached/baseline/activation gate) or a skip means the rollout was
+    // NOT actually re-read, so fail closed rather than release on stale evidence.
+    if (ingested !== true || lastStructuredDrainReadKind === 'skip') {
+      log(`TRAE stale-OSC revalidation did not read the rollout (ingest=${ingested}, readKind=${lastStructuredDrainReadKind ?? 'n/a'}); deferring release`);
       retryTraexStale();
       return;
     }
@@ -43743,17 +43747,13 @@ function checkStaleProgramStatus(): void {
   const now = Date.now();
   const heldWorking = detector.programStatusHeldWorking();
   if (!heldWorking) return;
-  const oscOnlyEndedForMs = isTraexNative
-    ? traexNativeContinuation.programStatusOnlyForMs(now, heldWorking)
-    : undefined;
+  // For TRAE the only safe transcript-end evidence is the native-turn-attributed
+  // OSC-only anchor (armed from real task_started/task_complete lifecycle). An
+  // order-based terminal stamp or an unbound predecessor close cannot distinguish
+  // a late predecessor working from a not-yet-landed successor, so it is not
+  // used to auto-release. Ambiguous episodes stay held and retry to the bound.
   const transcriptEndedForMs = isTraexNative
-    ? traexTranscriptEndedForMs({
-        oscOnlyEndedForMs,
-        // Epoch-bound terminal stamp: only a terminal observed AFTER the latest
-        // busy (current working episode) counts. An unbound predecessor close is
-        // not used, so it cannot be lent to a not-yet-landed successor.
-        boundTerminalAgeMs: detector.transcriptTerminalObservedAgeMs(now),
-      })
+    ? traexNativeContinuation.programStatusOnlyForMs(now, heldWorking)
     : claudeTranscriptTurnEnd.endedForMs(now);
   const evidence = {
     heldWorking,
