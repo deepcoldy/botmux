@@ -26,6 +26,7 @@ import { ProgramStatusFramingStream } from '../src/utils/program-status-parser.j
 import { programStatusBlockHoldsTypeAhead } from '../src/core/program-status-gate.js';
 import {
   STALE_PROGRAM_STATUS_QUIET_MS,
+  TRAEX_STALE_RECOVERY_MAX_MS,
   staleProgramStatusVerdict,
 } from '../src/utils/stale-program-status.js';
 import { pendingInputAllowsTypeAhead } from '../src/utils/pending-input-queue.js';
@@ -804,6 +805,327 @@ describe('Worker resetTraexAutoModelBeforePendingTurn & flushPending during TRAE
     expect(queue.peek()).toEqual([]);
   });
 
+  it('restores prompt-ready when input admission clears the fence during the static recheck renderer barrier', async () => {
+    const h = buildWorkerHarness({
+      reselectPerTurn: false,
+      viewport: [
+        '╭──────────────────────────────────────────╮',
+        '│ model: core xhigh /model to change       │',
+        '╰──────────────────────────────────────────╯',
+        '❯ Ask TraeCode CLI to do anything',
+        '  core xhigh · Context 90% left',
+      ].join('\n'),
+    });
+    const { scope } = h;
+    let releaseRecheck!: () => void;
+    const firstFlush = new Promise<void>(resolve => { releaseRecheck = resolve; });
+    let flushCount = 0;
+    scope.renderer.writeAndFlush = vi.fn(() => ++flushCount === 1 ? firstFlush : Promise.resolve());
+    Object.assign(scope, {
+      isPromptReady: false,
+      postTerminalInputFence: { backend: scope.backend, generation: scope.cliSpawnGeneration },
+      postTerminalFenceRecheckPending: false,
+      bridgeJsonlPath: undefined,
+      codexBridgeFallbackActive: () => false,
+      codexBridgeDrainAndMaybeEmit: vi.fn(),
+      cliName: () => 'traex',
+      markPromptReady: vi.fn(),
+    });
+    scope.currentPostTerminalInputFence = loadWorkerFunction('currentPostTerminalInputFence', scope);
+    scope.postTerminalInputIsBlocked = loadWorkerFunction('postTerminalInputIsBlocked', scope);
+    scope.schedulePostTerminalFenceRecheck = loadWorkerFunction('schedulePostTerminalFenceRecheck', scope);
+
+    scope.schedulePostTerminalFenceRecheck('input-admission handoff');
+    expect(flushCount).toBe(1);
+
+    // The real input gate verifies the same static composer and clears the
+    // fence. With no queued successor, flushPending then returns without ready.
+    await expect(scope.postTerminalInputIsBlocked(scope.backend)).resolves.toBe(false);
+    expect(scope.postTerminalInputFence).toBeNull();
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+
+    releaseRecheck();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(scope.markPromptReady).toHaveBeenCalledOnce();
+    expect(scope.postTerminalFenceRecheckPending).toBe(false);
+  });
+
+  it('does not turn a cleared fence into ready when a native continuation opened during the recheck barrier', async () => {
+    const h = buildWorkerHarness({
+      reselectPerTurn: false,
+      viewport: '❯ Ask TraeCode CLI to do anything\n  core xhigh · Context 90% left',
+    });
+    const { scope } = h;
+    let releaseRecheck!: () => void;
+    scope.renderer.writeAndFlush = vi.fn(() => new Promise<void>(resolve => { releaseRecheck = resolve; }));
+    Object.assign(scope, {
+      isPromptReady: false,
+      postTerminalInputFence: { backend: scope.backend, generation: scope.cliSpawnGeneration },
+      postTerminalFenceRecheckPending: false,
+      bridgeJsonlPath: undefined,
+      codexBridgeFallbackActive: () => false,
+      cliName: () => 'traex',
+      markPromptReady: vi.fn(),
+    });
+    scope.currentPostTerminalInputFence = loadWorkerFunction('currentPostTerminalInputFence', scope);
+    scope.schedulePostTerminalFenceRecheck = loadWorkerFunction('schedulePostTerminalFenceRecheck', scope);
+    scope.schedulePostTerminalFenceRecheck('continuation handoff');
+
+    scope.traexNativeContinuation.observeTranscriptLifecycle([
+      { kind: 'started', turnId: 'native-t2', rootTurnId: 'native-t1' },
+    ]);
+    // The continuation observation retires the predecessor's fence, but it is
+    // positive busy evidence — not permission to publish prompt-ready.
+    scope.postTerminalInputFence = null;
+    releaseRecheck();
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    expect(scope.traexNativeContinuation.hasTranscriptContinuation()).toBe(true);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    expect(scope.postTerminalFenceRecheckPending).toBe(false);
+  });
+
+  it('keeps an OSC-only native continuation busy through the input-admission and static recheck handoff', async () => {
+    const h = buildWorkerHarness({
+      reselectPerTurn: false,
+      viewport: '❯ Ask TraeCode CLI to do anything\n  core xhigh · Context 90% left',
+    });
+    const { scope, detector } = h;
+
+    // OSC working arrives after a confirmed idle prompt, before the native
+    // task_started reaches the rollout: continuation evidence is OSC-only.
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    expect(scope.traexNativeContinuation.hasTranscriptContinuation()).toBe(false);
+    expect(scope.traexNativeContinuationActive()).toBe(true);
+    expect(detector.programStatusHeldWorking()).toBe(true);
+
+    let releaseRecheck!: () => void;
+    let flushCount = 0;
+    const firstFlush = new Promise<void>(resolve => { releaseRecheck = resolve; });
+    scope.renderer.writeAndFlush = vi.fn(() => ++flushCount === 1 ? firstFlush : Promise.resolve());
+    Object.assign(scope, {
+      isPromptReady: false,
+      postTerminalInputFence: { backend: scope.backend, generation: scope.cliSpawnGeneration },
+      postTerminalFenceRecheckPending: false,
+      bridgeJsonlPath: undefined,
+      codexBridgeFallbackActive: () => false,
+      codexBridgeDrainAndMaybeEmit: vi.fn(),
+      cliName: () => 'traex',
+      markPromptReady: vi.fn(),
+    });
+    detector.onIdle(() => scope.markPromptReady());
+    scope.currentPostTerminalInputFence = loadWorkerFunction('currentPostTerminalInputFence', scope);
+    scope.postTerminalInputIsBlocked = loadWorkerFunction('postTerminalInputIsBlocked', scope);
+    scope.schedulePostTerminalFenceRecheck = loadWorkerFunction('schedulePostTerminalFenceRecheck', scope);
+
+    scope.schedulePostTerminalFenceRecheck('OSC-only continuation handoff');
+    await expect(scope.postTerminalInputIsBlocked(scope.backend)).resolves.toBe(false);
+    expect(scope.postTerminalInputFence).toBeNull();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+
+    releaseRecheck();
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    // A static composer cannot retire OSC-only work. The recheck must neither
+    // clear its working hold nor publish the predecessor's deferred ready.
+    expect(scope.traexNativeContinuation.hasTranscriptContinuation()).toBe(false);
+    expect(scope.traexNativeContinuationActive()).toBe(true);
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    expect(scope.postTerminalFenceRecheckPending).toBe(false);
+  });
+
+  it('keeps a successor OSC working that arrives after readiness was revoked busy through the recheck handoff', async () => {
+    // Ordering gap (review 6314548144 P2-1): the predecessor terminal revokes
+    // ready and arms the fence BEFORE the native successor's OSC working lands
+    // and before its task_started drains. The continuation latch deliberately
+    // does not arm from a !wasPromptReady edge, so traexNativeContinuationActive()
+    // is false even though the detector still holds working. fireIdle() would
+    // otherwise let the transcript terminal supersede that working and publish
+    // the predecessor's deferred ready.
+    const h = buildWorkerHarness({
+      reselectPerTurn: false,
+      viewport: '❯ Ask TraeCode CLI to do anything\n  core xhigh · Context 90% left',
+    });
+    const { scope, detector } = h;
+
+    Object.assign(scope, {
+      isPromptReady: false,
+      postTerminalInputFence: { backend: scope.backend, generation: scope.cliSpawnGeneration },
+      postTerminalFenceRecheckPending: false,
+      bridgeJsonlPath: undefined,
+      codexBridgeFallbackActive: () => false,
+      codexBridgeDrainAndMaybeEmit: vi.fn(),
+      cliName: () => 'traex',
+      markPromptReady: vi.fn(),
+    });
+    detector.onIdle(() => scope.markPromptReady());
+    scope.currentPostTerminalInputFence = loadWorkerFunction('currentPostTerminalInputFence', scope);
+    scope.postTerminalInputIsBlocked = loadWorkerFunction('postTerminalInputIsBlocked', scope);
+    scope.schedulePostTerminalFenceRecheck = loadWorkerFunction('schedulePostTerminalFenceRecheck', scope);
+
+    // The predecessor transcript terminal was drained (stamps the detector),
+    // THEN the successor's OSC working lands and clears that stamp. The tracker
+    // latch stays unarmed for the post-revoke edge, but the detector records
+    // the working as post-terminal.
+    detector.noteTranscriptTerminal();
+    expect(detector.hasWorkingAfterTranscriptTerminal()).toBe(false);
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    expect(scope.traexNativeContinuationActive()).toBe(false);
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(detector.hasWorkingAfterTranscriptTerminal()).toBe(true);
+
+    let releaseRecheck!: () => void;
+    let flushCount = 0;
+    const firstFlush = new Promise<void>(resolve => { releaseRecheck = resolve; });
+    scope.renderer.writeAndFlush = vi.fn(() => ++flushCount === 1 ? firstFlush : Promise.resolve());
+
+    scope.schedulePostTerminalFenceRecheck('revoked-ready then successor working');
+    expect(flushCount).toBe(1);
+
+    await expect(scope.postTerminalInputIsBlocked(scope.backend)).resolves.toBe(false);
+    expect(scope.postTerminalInputFence).toBeNull();
+
+    releaseRecheck();
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    expect(scope.traexNativeContinuationActive()).toBe(false);
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    expect(scope.postTerminalFenceRecheckPending).toBe(false);
+  });
+
+  it('does not force prompt-ready past an OSC blocked permission gate during the recheck handoff', async () => {
+    // Review 6314548144 P2-2: an OSC blocked report in the barrier makes
+    // fireIdle() refuse the edge (still non-idle). The recheck must not fall
+    // through to a direct markPromptReady(), which has no generic busy/blocked
+    // rejection after startup.
+    const h = buildWorkerHarness({
+      reselectPerTurn: false,
+      viewport: '❯ Ask TraeCode CLI to do anything\n  core xhigh · Context 90% left',
+    });
+    const { scope, detector } = h;
+
+    let releaseRecheck!: () => void;
+    let flushCount = 0;
+    const firstFlush = new Promise<void>(resolve => { releaseRecheck = resolve; });
+    scope.renderer.writeAndFlush = vi.fn(() => ++flushCount === 1 ? firstFlush : Promise.resolve());
+    Object.assign(scope, {
+      isPromptReady: false,
+      postTerminalInputFence: { backend: scope.backend, generation: scope.cliSpawnGeneration },
+      postTerminalFenceRecheckPending: false,
+      bridgeJsonlPath: undefined,
+      codexBridgeFallbackActive: () => false,
+      codexBridgeDrainAndMaybeEmit: vi.fn(),
+      cliName: () => 'traex',
+      markPromptReady: vi.fn(),
+    });
+    detector.onIdle(() => scope.markPromptReady());
+    scope.currentPostTerminalInputFence = loadWorkerFunction('currentPostTerminalInputFence', scope);
+    scope.postTerminalInputIsBlocked = loadWorkerFunction('postTerminalInputIsBlocked', scope);
+    scope.schedulePostTerminalFenceRecheck = loadWorkerFunction('schedulePostTerminalFenceRecheck', scope);
+
+    scope.schedulePostTerminalFenceRecheck('blocked gate during recheck barrier');
+    expect(flushCount).toBe(1);
+
+    scope.onPtyData('\x1b]7501;state=blocked:app=traecli\x1b\\');
+    expect(detector.programStatusHeldBusy()).toBe(true);
+
+    await expect(scope.postTerminalInputIsBlocked(scope.backend)).resolves.toBe(false);
+    expect(scope.postTerminalInputFence).toBeNull();
+
+    releaseRecheck();
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    expect(detector.programStatusHeldBusy()).toBe(true);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    expect(scope.postTerminalFenceRecheckPending).toBe(false);
+  });
+
+  it('still takes over a predecessor working hold that predates the transcript terminal', async () => {
+    // Discrimination guard for the P2-1 fix: the detector stamps the terminal
+    // AFTER the predecessor's own working report (the OSC close was lost). The
+    // transcript terminal outranks that stale working, so fireIdle() must clear
+    // it and publish ready rather than being blocked by the post-terminal check.
+    const h = buildWorkerHarness({
+      reselectPerTurn: false,
+      viewport: '❯ Ask TraeCode CLI to do anything\n  core xhigh · Context 90% left',
+    });
+    const { scope, detector } = h;
+
+    Object.assign(scope, {
+      isPromptReady: false,
+      postTerminalInputFence: { backend: scope.backend, generation: scope.cliSpawnGeneration },
+      postTerminalFenceRecheckPending: false,
+      bridgeJsonlPath: undefined,
+      codexBridgeFallbackActive: () => false,
+      codexBridgeDrainAndMaybeEmit: vi.fn(),
+      cliName: () => 'traex',
+      markPromptReady: vi.fn(),
+    });
+    detector.onIdle(() => scope.markPromptReady());
+    scope.currentPostTerminalInputFence = loadWorkerFunction('currentPostTerminalInputFence', scope);
+    scope.postTerminalInputIsBlocked = loadWorkerFunction('postTerminalInputIsBlocked', scope);
+    scope.schedulePostTerminalFenceRecheck = loadWorkerFunction('schedulePostTerminalFenceRecheck', scope);
+
+    // Predecessor working arrives first; the transcript terminal is noted later.
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    detector.noteTranscriptTerminal();
+    expect(detector.hasWorkingAfterTranscriptTerminal()).toBe(false);
+
+    let releaseRecheck!: () => void;
+    let flushCount = 0;
+    const firstFlush = new Promise<void>(resolve => { releaseRecheck = resolve; });
+    scope.renderer.writeAndFlush = vi.fn(() => ++flushCount === 1 ? firstFlush : Promise.resolve());
+
+    scope.schedulePostTerminalFenceRecheck('stale predecessor working takeover');
+    await expect(scope.postTerminalInputIsBlocked(scope.backend)).resolves.toBe(false);
+    releaseRecheck();
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    expect(detector.programStatusHeldWorking()).toBe(false);
+    expect(scope.markPromptReady).toHaveBeenCalledOnce();
+    expect(scope.postTerminalFenceRecheckPending).toBe(false);
+  });
+
+  it('withholds external-idle admission when a working OSC arrives during the second renderer barrier', () => {
+    // Review 6314548144 / second-order finding: the real onIdle fence branch
+    // awaits a renderer flush before publishing. A successor `working` that lands
+    // in that window must be re-read by postTerminalFenceAdmitsIdle.
+    const h = buildWorkerHarness({
+      reselectPerTurn: false,
+      viewport: '❯ Ask TraeCode CLI to do anything\n  core xhigh · Context 90% left',
+    });
+    const { scope, detector } = h;
+    scope.postTerminalFenceAdmitsIdle = loadWorkerFunction('postTerminalFenceAdmitsIdle', scope);
+
+    // Static composer ready and no OSC busy yet -> admission allowed.
+    expect(scope.postTerminalFenceAdmitsIdle('external', scope.backend)).toBe(true);
+
+    // A new successor working lands during the settle barrier.
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    expect(detector.programStatusHeldBusy()).toBe(true);
+    expect(scope.postTerminalFenceAdmitsIdle('external', scope.backend)).toBe(false);
+  });
+
+  it('withholds external-idle admission when a blocked OSC permission gate arrives during the second barrier', () => {
+    const h = buildWorkerHarness({
+      reselectPerTurn: false,
+      viewport: '❯ Ask TraeCode CLI to do anything\n  core xhigh · Context 90% left',
+    });
+    const { scope, detector } = h;
+    scope.postTerminalFenceAdmitsIdle = loadWorkerFunction('postTerminalFenceAdmitsIdle', scope);
+
+    expect(scope.postTerminalFenceAdmitsIdle('external', scope.backend)).toBe(true);
+
+    scope.onPtyData('\x1b]7501;state=blocked:app=traecli\x1b\\');
+    expect(detector.programStatusHeldBusy()).toBe(true);
+    expect(detector.programStatusHeldWorking()).toBe(false);
+    expect(scope.postTerminalFenceAdmitsIdle('external', scope.backend)).toBe(false);
+  });
+
   it('clears an armed post-terminal fence and wakes a held follow-up when a subagent continuation begins before composer redraw', async () => {
     const h = buildWorkerHarness({
       reselectPerTurn: false,
@@ -1343,6 +1665,524 @@ describe('Worker resetTraexAutoModelBeforePendingTurn & flushPending during TRAE
     expect(detector.isIdleNow()).toBe(false);
     expect(scope.traexNativeContinuation.hasTranscriptContinuation()).toBe(true);
     expect(scope.traexNativeContinuationActive()).toBe(true);
+    vi.useRealTimers();
+  });
+
+  it('does not auto-release an unarmed working without a native-turn anchor even after quiet', () => {
+    vi.useFakeTimers();
+    const base = Date.parse('2026-11-28T00:00:00.000Z');
+    vi.setSystemTime(base);
+
+    const h = buildWorkerHarness({ reselectPerTurn: false });
+    const { scope, detector } = h;
+    Object.assign(scope, {
+      backgroundTaskTracker: { pending: () => 0 },
+      staleProgramStatusVerdict,
+      viewportShowsIdlePrompt: () => true,
+    });
+    scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
+    scope.codexBridgeIngest = () => true;
+
+    // Working arrives after readiness revoked (latch unarmed); a terminal stamp
+    // exists but carries no native-turn identity for THIS working episode.
+    detector.noteTranscriptTerminal();
+    scope.isPromptReady = false;
+    vi.setSystemTime(base + 1_000);
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    expect(scope.traexNativeContinuationActive()).toBe(false);
+
+    vi.setSystemTime(base + STALE_PROGRAM_STATUS_QUIET_MS + 5_000);
+    scope.checkStaleProgramStatus();
+    // Ownership cannot be proven: stay busy and keep retrying, never release on
+    // an order-based predecessor stamp.
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(scope.scheduleStaleProgramStatusCheck).toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it('releases the armed native-turn anchor recovery (positive attribution)', () => {
+    vi.useFakeTimers();
+    const base = Date.parse('2026-11-28T00:00:00.000Z');
+    vi.setSystemTime(base);
+
+    const h = buildWorkerHarness({ reselectPerTurn: false });
+    const { scope, rolloutPath, detector } = h;
+    Object.assign(scope, {
+      backgroundTaskTracker: { pending: () => 0 },
+      staleProgramStatusVerdict,
+      viewportShowsIdlePrompt: () => true,
+    });
+    scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
+
+    // Working while prompt-ready arms the OSC-only latch; the rollout then opens
+    // and closes the native continuation with OSC done lost.
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    appendFileSync(
+      rolloutPath,
+      traexTaskStarted('native-B', 'native-root', new Date(base).toISOString())
+        + traexTaskComplete('native-B', 'B done', new Date(base + 1_000).toISOString()),
+    );
+    scope.codexBridgeIngest();
+    expect(scope.traexNativeContinuationActive()).toBe(true);
+
+    vi.setSystemTime(base + STALE_PROGRAM_STATUS_QUIET_MS + 5_000);
+    scope.checkStaleProgramStatus();
+    expect(detector.programStatusHeldWorking()).toBe(false);
+    expect(detector.isIdleNow()).toBe(true);
+    vi.useRealTimers();
+  });
+
+  it('keeps an unarmed late working held when a successor continuation is open', () => {
+    vi.useFakeTimers();
+    const base = Date.parse('2026-11-28T00:00:00.000Z');
+    vi.setSystemTime(base);
+
+    const h = buildWorkerHarness({ reselectPerTurn: false });
+    const { scope, detector } = h;
+    Object.assign(scope, {
+      backgroundTaskTracker: { pending: () => 0 },
+      staleProgramStatusVerdict,
+      viewportShowsIdlePrompt: () => true,
+    });
+    scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
+
+    scope.isPromptReady = false;
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    scope.codexBridgeIngest = () => true;
+    // A successor task_started is open in the re-read rollout/tracker; the open
+    // continuation veto must keep the working held.
+    scope.traexNativeContinuation.observeTranscriptLifecycle(
+      [{ kind: 'started', turnId: 'native-A', rootTurnId: 'native-A' }],
+      {},
+      true,
+    );
+
+    vi.setSystemTime(base + STALE_PROGRAM_STATUS_QUIET_MS + 5_000);
+    scope.checkStaleProgramStatus();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(scope.traexNativeContinuation.hasTranscriptContinuation()).toBe(true);
+    expect(scope.scheduleStaleProgramStatusCheck).toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it('keeps retrying (bounded) instead of going silent when no terminal evidence exists yet', () => {
+    vi.useFakeTimers();
+    const base = Date.parse('2026-11-28T00:00:00.000Z');
+    vi.setSystemTime(base);
+
+    const h = buildWorkerHarness({ reselectPerTurn: false });
+    const { scope, detector } = h;
+    Object.assign(scope, {
+      backgroundTaskTracker: { pending: () => 0 },
+      staleProgramStatusVerdict,
+      viewportShowsIdlePrompt: () => true,
+    });
+    scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
+
+    scope.isPromptReady = false;
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    scope.codexBridgeIngest = () => true;
+    // No completion close and no OSC-only anchor: verdict would be 'stop'.
+    expect(scope.traexNativeContinuationActive()).toBe(false);
+
+    vi.setSystemTime(base + STALE_PROGRAM_STATUS_QUIET_MS + 5_000);
+    scope.checkStaleProgramStatus();
+    // The old code returned on 'stop' with no reschedule; the bounded loop must
+    // schedule another attempt and keep the hold.
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(scope.scheduleStaleProgramStatusCheck).toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it('fails closed when the real rollout file is missing at revalidation', () => {
+    vi.useFakeTimers();
+    const base = Date.parse('2026-11-28T00:00:00.000Z');
+    vi.setSystemTime(base);
+
+    const h = buildWorkerHarness({ reselectPerTurn: false });
+    const { scope, rolloutPath, detector } = h;
+    Object.assign(scope, {
+      backgroundTaskTracker: { pending: () => 0 },
+      staleProgramStatusVerdict,
+      viewportShowsIdlePrompt: () => true,
+    });
+    scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
+
+    // Establish the armed native-turn anchor with the rollout present: OSC
+    // working while prompt-ready + a native continuation that opens/closes.
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    appendFileSync(
+      rolloutPath,
+      traexTaskStarted('native-B', 'native-root', new Date(base).toISOString())
+        + traexTaskComplete('native-B', 'B done', new Date(base + 1_000).toISOString()),
+    );
+    scope.codexBridgeIngest();
+    expect(scope.traexNativeContinuationActive()).toBe(true);
+
+    // Past the quiet window, then remove the real rollout before revalidation.
+    // The ingest still returns true on a missing-file skip, so the readKind
+    // gate must be the sole veto of an otherwise-age-eligible release.
+    vi.setSystemTime(base + STALE_PROGRAM_STATUS_QUIET_MS + 5_000);
+    rmSync(rolloutPath, { force: true });
+    scope.checkStaleProgramStatus();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(detector.isIdleNow()).toBe(false);
+    expect(scope.scheduleStaleProgramStatusCheck).toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it('keeps the recovery timer armed for a successor at its own 109s quiet window', () => {
+    // P2-3 overlap: a predecessor's budget must not disarm the timer for a
+    // successor whose own OSC report is only 109s old (the old global episode
+    // anchor expired at 195s of inherited age). The bound is per-last-report.
+    vi.useFakeTimers();
+    const base = Date.parse('2026-11-28T00:00:00.000Z');
+    vi.setSystemTime(base);
+
+    const h = buildWorkerHarness({ reselectPerTurn: false });
+    const { scope, detector } = h;
+    Object.assign(scope, {
+      backgroundTaskTracker: { pending: () => 0 },
+      staleProgramStatusVerdict,
+      viewportShowsIdlePrompt: () => true,
+    });
+    scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
+
+    scope.isPromptReady = false;
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    scope.codexBridgeIngest = () => true;
+    // Successor still open in the rollout.
+    scope.traexNativeContinuation.observeTranscriptLifecycle(
+      [{ kind: 'started', turnId: 'native-B', rootTurnId: 'native-B' }],
+      {},
+      true,
+    );
+
+    // Successor's own quiet window is 109s (< the 180s OSC-silence bound).
+    vi.setSystemTime(base + 109_000);
+    scope.checkStaleProgramStatus();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(scope.traexNativeContinuation.hasTranscriptContinuation()).toBe(true);
+    expect(scope.scheduleStaleProgramStatusCheck).toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it('re-arms recovery when a new working arrives after the quiet ceiling disarmed it', () => {
+    vi.useFakeTimers();
+    const base = Date.parse('2026-11-28T00:00:00.000Z');
+    vi.setSystemTime(base);
+
+    const h = buildWorkerHarness({ reselectPerTurn: false });
+    const { scope, detector } = h;
+    const schedule = scope.scheduleStaleProgramStatusCheck as ReturnType<typeof vi.fn>;
+    Object.assign(scope, {
+      backgroundTaskTracker: { pending: () => 0 },
+      staleProgramStatusVerdict,
+      viewportShowsIdlePrompt: () => true,
+    });
+    scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
+    scope.codexBridgeIngest = () => true;
+
+    scope.isPromptReady = false;
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    expect(schedule).toHaveBeenCalled();
+    schedule.mockClear();
+
+    // Past the 180s OSC-silence ceiling with no bound terminal: the check stops
+    // rescheduling (the bounded episode ends).
+    vi.setSystemTime(base + TRAEX_STALE_RECOVERY_MAX_MS + 1_000);
+    scope.checkStaleProgramStatus();
+    expect(schedule).not.toHaveBeenCalled();
+
+    // A NEW accepted working episode resets quiet and must re-arm.
+    vi.setSystemTime(base + 200_000);
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(schedule).toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it('keeps the timer for a successor across the predecessor budget handoff (150/151/260)', () => {
+    // Real cross-tick overlap from review 6315179903 P2-3. The old shared
+    // episode anchor let A's 195s budget disarm the timer for B at t=260 even
+    // though B's own quiet window was only 109s. The quiet-window bound keys off
+    // the last OSC report, so B stays armed.
+    vi.useFakeTimers();
+    const base = Date.parse('2026-11-28T00:00:00.000Z');
+    vi.setSystemTime(base);
+
+    const h = buildWorkerHarness({ reselectPerTurn: false });
+    const { scope, detector } = h;
+    const schedule = scope.scheduleStaleProgramStatusCheck as ReturnType<typeof vi.fn>;
+    Object.assign(scope, {
+      backgroundTaskTracker: { pending: () => 0 },
+      staleProgramStatusVerdict,
+      viewportShowsIdlePrompt: () => true,
+    });
+    scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
+    scope.codexBridgeIngest = () => true;
+
+    // A working at t=0; retries through t=150.
+    scope.isPromptReady = false;
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    schedule.mockClear();
+    vi.setSystemTime(base + 150_000);
+    scope.checkStaleProgramStatus();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(schedule).toHaveBeenCalled();
+
+    // Between ticks at t=151: A terminal is observed, then B's late unarmed
+    // working arrives (clears the epoch stamp and resets OSC quiet).
+    vi.setSystemTime(base + 151_000);
+    detector.noteTranscriptTerminal();
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+
+    // t=260: B's own quiet age is 109s (<180s). The check must still arm and
+    // must not release on A's stale close (stamp was cleared by B's working).
+    schedule.mockClear();
+    vi.setSystemTime(base + 260_000);
+    scope.checkStaleProgramStatus();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(schedule).toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it('emits the reachable give-up marker once the ambiguous window is exhausted', () => {
+    vi.useFakeTimers();
+    const base = Date.parse('2026-11-28T00:00:00.000Z');
+    vi.setSystemTime(base);
+
+    const h = buildWorkerHarness({ reselectPerTurn: false });
+    const { scope, detector } = h;
+    const log = scope.log as ReturnType<typeof vi.fn>;
+    const schedule = scope.scheduleStaleProgramStatusCheck as ReturnType<typeof vi.fn>;
+    Object.assign(scope, {
+      backgroundTaskTracker: { pending: () => 0 },
+      staleProgramStatusVerdict,
+      viewportShowsIdlePrompt: () => true,
+    });
+    scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
+    scope.codexBridgeIngest = () => true;
+
+    // Unarmed working with no native-turn anchor / open continuation.
+    scope.isPromptReady = false;
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    schedule.mockClear();
+
+    // Past the 180s quiet ceiling: fail-closed exit must report, not silently stop.
+    vi.setSystemTime(base + TRAEX_STALE_RECOVERY_MAX_MS + 1_000);
+    scope.checkStaleProgramStatus();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    const markerCalls = log.mock.calls.filter(c => String(c[0]).includes('traex-stale-recovery-give-up'));
+    expect(markerCalls.length).toBe(1);
+    expect(schedule).not.toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it('never emits the give-up marker for an authoritative open successor', () => {
+    vi.useFakeTimers();
+    const base = Date.parse('2026-11-28T00:00:00.000Z');
+    vi.setSystemTime(base);
+
+    const h = buildWorkerHarness({ reselectPerTurn: false });
+    const { scope, detector } = h;
+    const log = scope.log as ReturnType<typeof vi.fn>;
+    const schedule = scope.scheduleStaleProgramStatusCheck as ReturnType<typeof vi.fn>;
+    Object.assign(scope, {
+      backgroundTaskTracker: { pending: () => 0 },
+      staleProgramStatusVerdict,
+      viewportShowsIdlePrompt: () => true,
+    });
+    scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
+    scope.codexBridgeIngest = () => true;
+
+    scope.isPromptReady = false;
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    // Authoritative open successor in the rollout tracker.
+    scope.traexNativeContinuation.observeTranscriptLifecycle(
+      [{ kind: 'started', turnId: 'native-A', rootTurnId: 'native-A' }],
+      {},
+      true,
+    );
+    schedule.mockClear();
+
+    // Even beyond the quiet ceiling, an open continuation is a real successor:
+    // keep rearming and never false-report give-up.
+    vi.setSystemTime(base + TRAEX_STALE_RECOVERY_MAX_MS + 1_000);
+    scope.checkStaleProgramStatus();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(schedule).toHaveBeenCalled();
+    expect(log.mock.calls.some(c => String(c[0]).includes('traex-stale-recovery-give-up'))).toBe(false);
+    vi.useRealTimers();
+  });
+
+  it('P2-1: the revalidation ingest must not synchronously publish generic idle over an unattributed newer working', () => {
+    vi.useFakeTimers();
+    const base = Date.parse('2026-11-28T00:00:00.000Z');
+    vi.setSystemTime(base);
+
+    const h = buildWorkerHarness({ reselectPerTurn: false });
+    const { scope, rolloutPath, detector } = h;
+    Object.assign(scope, {
+      backgroundTaskTracker: { pending: () => 0 },
+      staleProgramStatusVerdict,
+      viewportShowsIdlePrompt: () => true,
+    });
+    scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
+    // Use the REAL codexBridgeIngest wired by the harness (do not stub it).
+
+    // Predecessor A's delayed task_complete is durable but not yet drained.
+    appendFileSync(
+      rolloutPath,
+      traexTaskComplete('native-A', 'A done late', new Date(base).toISOString()),
+    );
+    // Successor B's unattributed OSC working arrives afterwards with B's
+    // task_started still unflushed and readiness already revoked (latch unarmed).
+    scope.isPromptReady = false;
+    vi.setSystemTime(base + 1_000);
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    (scope.scheduleStaleProgramStatusCheck as ReturnType<typeof vi.fn>).mockClear();
+
+    vi.setSystemTime(base + 2_000);
+    scope.checkStaleProgramStatus();
+
+    // The revalidation read feeds the tracker but must not fire generic idle:
+    // doing so would drop B's working before the ownership verdict runs.
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(detector.isIdleNow()).toBe(false);
+    vi.useRealTimers();
+  });
+
+  it('P2-1: the revalidation ingest must not defer a generic idle onto the next tick either', async () => {
+    // Real timers so the deferred setImmediate callback actually drains.
+    const h = buildWorkerHarness({ reselectPerTurn: false });
+    const { scope, rolloutPath, detector } = h;
+    Object.assign(scope, {
+      backgroundTaskTracker: { pending: () => 0 },
+      staleProgramStatusVerdict,
+      viewportShowsIdlePrompt: () => true,
+    });
+    // Wire the REAL deferFinalIdleSignal so a signalIdle:false-only fix would
+    // still schedule the idle edge that clears B on the next tick.
+    scope.deferFinalIdleSignal = loadWorkerFunction('deferFinalIdleSignal', scope);
+    scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
+
+    appendFileSync(
+      rolloutPath,
+      traexTaskComplete('native-A', 'A done late', new Date().toISOString()),
+    );
+    scope.isPromptReady = false;
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    expect(detector.programStatusHeldWorking()).toBe(true);
+
+    scope.checkStaleProgramStatus();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    // Drain the deferred immediate queue (two hops to be deterministic).
+    await new Promise(resolve => setImmediate(() => setImmediate(resolve)));
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(detector.isIdleNow()).toBe(false);
+  });
+
+  it('P2-2: a long authoritative continuation gets a fresh post-close recovery budget', () => {
+    vi.useFakeTimers();
+    const base = Date.parse('2026-11-28T00:00:00.000Z');
+    vi.setSystemTime(base);
+
+    const h = buildWorkerHarness({ reselectPerTurn: false });
+    const { scope, rolloutPath, detector } = h;
+    const log = scope.log as ReturnType<typeof vi.fn>;
+    const schedule = scope.scheduleStaleProgramStatusCheck as ReturnType<typeof vi.fn>;
+    Object.assign(scope, {
+      backgroundTaskTracker: { pending: () => 0 },
+      staleProgramStatusVerdict,
+      viewportShowsIdlePrompt: () => true,
+    });
+    scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
+
+    // Harness leaves isPromptReady=true, so the accepted OSC working arms the
+    // owned OSC-only latch for the native successor B.
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    appendFileSync(
+      rolloutPath,
+      traexTaskStarted('native-B', 'native-root', new Date(base).toISOString()),
+    );
+    scope.codexBridgeIngest();
+    expect(scope.traexNativeContinuation.hasTranscriptContinuation()).toBe(true);
+    schedule.mockClear();
+
+    // Still open at 150s: the open-continuation veto keeps rearming.
+    vi.setSystemTime(base + 150_000);
+    scope.checkStaleProgramStatus();
+    expect(schedule).toHaveBeenCalled();
+    expect(log.mock.calls.some(c => String(c[0]).includes('traex-stale-recovery-give-up'))).toBe(false);
+    schedule.mockClear();
+
+    // B closes only at 200s — beyond the 180s ambiguous OSC-quiet ceiling —
+    // and its OSC terminal is lost. The close establishes a FRESH owned anchor.
+    vi.setSystemTime(base + 200_000);
+    appendFileSync(
+      rolloutPath,
+      traexTaskComplete('native-B', 'B done', new Date(base + 200_000).toISOString()),
+    );
+    scope.checkStaleProgramStatus();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(scope.traexNativeContinuation.hasTranscriptContinuation()).toBe(false);
+    // Must enter the normal post-close recovery, not immediate ambiguous give-up.
+    expect(schedule).toHaveBeenCalled();
+    expect(log.mock.calls.some(c => String(c[0]).includes('traex-stale-recovery-give-up'))).toBe(false);
+    schedule.mockClear();
+
+    // The fresh anchor matures through the normal 60s post-close window.
+    vi.setSystemTime(base + 260_000);
+    scope.checkStaleProgramStatus();
+    expect(detector.programStatusHeldWorking()).toBe(false);
+    expect(detector.isIdleNow()).toBe(true);
+    vi.useRealTimers();
+  });
+
+  it('P2-2b: the post-close retry itself stays armed past the inherited OSC quiet budget', () => {
+    // Decouple the close drain (explicit ingest) from the revalidation check so
+    // the schedule spy only observes checkStaleProgramStatus's own retry decision.
+    vi.useFakeTimers();
+    const base = Date.parse('2026-11-28T00:00:00.000Z');
+    vi.setSystemTime(base);
+
+    const h = buildWorkerHarness({ reselectPerTurn: false });
+    const { scope, rolloutPath, detector } = h;
+    const log = scope.log as ReturnType<typeof vi.fn>;
+    const schedule = scope.scheduleStaleProgramStatusCheck as ReturnType<typeof vi.fn>;
+    Object.assign(scope, {
+      backgroundTaskTracker: { pending: () => 0 },
+      staleProgramStatusVerdict,
+      viewportShowsIdlePrompt: () => true,
+    });
+    scope.checkStaleProgramStatus = loadWorkerFunction('checkStaleProgramStatus', scope);
+
+    scope.onPtyData('\x1b]7501;state=working:app=traecli\x1b\\');
+    appendFileSync(rolloutPath, traexTaskStarted('native-B', 'native-root', new Date(base).toISOString()));
+    scope.codexBridgeIngest();
+
+    // Close at 200s via a dedicated drain that establishes the fresh owned anchor.
+    vi.setSystemTime(base + 200_000);
+    appendFileSync(rolloutPath, traexTaskComplete('native-B', 'B done', new Date(base + 200_000).toISOString()));
+    scope.codexBridgeIngest();
+    expect(scope.traexNativeContinuation.hasTranscriptContinuation()).toBe(false);
+    schedule.mockClear();
+    log.mockClear();
+
+    // The revalidation read finds no new lifecycle; its retry decision must be
+    // unbounded for the owned anchor and re-arm, not ambiguous give-up/stop.
+    scope.checkStaleProgramStatus();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(schedule).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls.some(c => String(c[0]).includes('traex-stale-recovery-give-up'))).toBe(false);
+
+    // Mature the fresh 60s post-close window and recover.
+    vi.setSystemTime(base + 260_000);
+    scope.checkStaleProgramStatus();
+    expect(detector.programStatusHeldWorking()).toBe(false);
+    expect(detector.isIdleNow()).toBe(true);
     vi.useRealTimers();
   });
 });
