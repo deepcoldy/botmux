@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -6,6 +7,8 @@ import { parse } from 'yaml';
 import type { BotConfig } from '../src/bot-registry.js';
 import { normalizeOncallSelfImprovementConfig } from '../src/services/oncall-improvement/policy.js';
 import { createOncallImprovementRuntime } from '../src/services/oncall-improvement/runtime.js';
+import { processSkillPublications } from '../src/services/oncall-improvement/skill-publication.js';
+import { hashTraceSkill } from '../src/services/oncall-trace-skills.js';
 import { withFileLock } from '../src/utils/file-lock.js';
 import { ImprovementStore, sha256, type ImprovementProposal, type ImprovementResultNotice } from '../src/services/oncall-improvement/store.js';
 
@@ -248,4 +251,51 @@ it('validates registry templates at config admission', () => {
   });
   expect(() => normalizeOncallSelfImprovementConfig(invalid(['publish', '{name}', '{directory}', '{baseVersion}', '{version}']))).toThrow('invalid_skill_registries');
   expect(() => normalizeOncallSelfImprovementConfig(invalid(['/example/publish', '{name}', '{directory}', '{version}']))).toThrow('invalid_skill_registries');
+});
+
+// Mirror skill-publication.snapshotDirectory's companion digest so a durable
+// 'syncing' job can be replayed against the real on-disk companion set.
+function companionShaOf(skillPath: string): string {
+  const contents = new Map<string, Buffer>();
+  const executableFiles = new Set<string>();
+  const hash = hashTraceSkill('my-skill', skillPath, undefined, contents, { executableFiles, skip: () => false });
+  if (!('dirSha256' in hash)) throw new Error('companion hash unavailable');
+  const companions = createHash('sha256');
+  for (const [name, bytes] of contents) {
+    if (name !== 'SKILL.md') {
+      companions.update(JSON.stringify([name, bytes.length, executableFiles.has(name)]) + '\0').update(bytes);
+    }
+  }
+  return companions.digest('hex');
+}
+
+it('resumes a durable syncing job after restart without replaying publish', async () => {
+  const f = setup();
+  // The applied content is on disk (the apply step would have written it).
+  writeFileSync(f.path, f.after);
+  const companionSha256 = companionShaOf(f.path);
+  const snapshot = {
+    file: { kind: 'skill' as const, path: f.path },
+    before: { bytes: Buffer.from(initial).toString('base64'), mode: 0o644 },
+    after: { bytes: Buffer.from(f.after).toString('base64'), mode: 0o644 },
+    expectedNewSha256: sha256(f.after),
+  };
+  f.store.transaction(state => {
+    const proposal = state.proposals.find(p => p.id === f.proposal.id)!;
+    // Snapshots live in the proposal-details sidecar; persist through the same
+    // channel applyImprovement uses so readProposal hydrates them.
+    f.store.saveSnapshots(proposal, [snapshot]);
+    proposal.state = 'applied';
+    proposal.publications = [{
+      targetId: 'example-edit', registry: 'example-registry', name: 'my-skill',
+      baseVersion: '1.2.3', version: '1.2.4', status: 'syncing', companionSha256,
+    }];
+    return { value: undefined };
+  });
+  await processSkillPublications({ store: f.store, current: () => undefined, trace: () => true }, f.proposal.id);
+  expect(f.store.readProposal(f.proposal.id)?.publications?.[0]?.status).toBe('published');
+  const local = readFileSync(f.path, 'utf8');
+  expect(parse(local.split('---')[1]!).metadata).toMatchObject({ version: '1.2.4', source: { baseVersion: '1.2.4' } });
+  // Resuming the sync must never invoke the publish command again.
+  expect(existsSync(f.calls)).toBe(false);
 });
