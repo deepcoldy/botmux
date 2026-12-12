@@ -18475,6 +18475,19 @@ form.dashboard-toolbar > input[type="text"]:focus {
   width: 96px;
   margin-left: auto;
 }
+/* 五档固定 54px 胶囊在 ≤360px 的窄屏会溢出卡片：改为等分弹性列，
+   与会话页弹层的 7 列做法一致，保证 320px 下仍在卡片内、标签不重叠。 */
+@media (max-width: 360px) {
+  .settings-session-cleanup .idle-cleanup-threshold-options {
+    width: 100%;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .settings-session-cleanup .idle-cleanup-threshold-options button {
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+  }
+}
 
 .settings-group-meeting .settings-group-card {
   grid-template-columns: 1fr;
