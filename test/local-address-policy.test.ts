@@ -3,7 +3,20 @@ import {
   localJumpTargets, prepareLocalAddressContent, sanitizeLocalAddressNode, sanitizeLocalAddressText,
 } from '../src/im/lark/local-address-policy.js';
 import { isHostCapabilityLink } from '../src/core/host-capability-link.js';
-import { INLINE_LABEL_SCAN_WORK_BUDGET } from '../src/services/link-ref-extractor.js';
+import { hasExcessiveLinkLabelWork, INLINE_LABEL_SCAN_WORK_BUDGET } from '../src/services/link-ref-extractor.js';
+import { measureWork } from './helpers/bounded-work.js';
+
+// The shared `timed` helper bounds CPU time rather than wall time: inside a
+// 50-file Bun batch an oversubscribed runner stretched the guarded ~1 MB
+// "masks 1MB of short local links" case to 1021 ms wall while its on-CPU cost
+// stayed ~0.3-1.2 s. The ceiling keeps several-fold margin for slower CI
+// cores and Bun GC-thread accounting; the budget-gate assertions in the large
+// cases below are the deterministic guard-off mutation killers.
+const TIMED_MAX_CPU_MS = 5_000;
+// The dedicated linearity loop below guards the disjoint single-pass scan; its
+// unguarded quadratic overlap path exceeds 3000 ms wall at 32k pairs while the
+// guarded pass uses only a few ms of CPU.
+const LINEAR_PAIR_MAX_CPU_MS = 500;
 
 // Construct UNC paths with ordinary escapes rather than String.raw templates:
 // the Bun test engine re-escapes a non-ASCII character that directly follows a
@@ -449,10 +462,9 @@ describe('local address presentation policy', () => {
   describe('dense bracket input (#5033)', () => {
     const remote = '](https://example.test/path)';
     const timed = (text: string): string => {
-      const started = Date.now();
-      const output = sanitizeLocalAddressText(text);
-      expect(Date.now() - started).toBeLessThan(1000);
-      return output;
+      const measured = measureWork(() => sanitizeLocalAddressText(text));
+      expect(measured.cpuMs).toBeLessThan(TIMED_MAX_CPU_MS);
+      return measured.value;
     };
 
     // Past the label-scan budget the rest of the text is not read as links:
@@ -460,12 +472,16 @@ describe('local address presentation policy', () => {
     // nothing left can close a link.
     it('keeps a 1MB consecutive bracket run with a remote link fast and readable', () => {
       const text = '['.repeat(1024 * 1024) + remote;
+      expect(hasExcessiveLinkLabelWork(text)).toBe(true);
       expect(timed(text)).toBe('['.repeat(1024 * 1024) + ' （未提供可访问链接）');
     });
 
     it('bounds the escaped pseudo-close and escaped opener variants', () => {
       const closers = '['.repeat(349_000) + String.raw`\]`.repeat(349_000) + remote;
+      expect(hasExcessiveLinkLabelWork(closers)).toBe(true);
       expect(timed(closers)).toBe('['.repeat(349_000) + String.raw`\]`.repeat(349_000) + ' （未提供可访问链接）');
+      // The escaped opener is tokenized as an escaped '[' rather than an
+      // unmatched opener, so it stays linear without crossing the work budget.
       const openers = String.raw`\[`.repeat(500_000) + ']';
       expect(timed(openers)).toBe(String.raw`\[`.repeat(500_000) + ' ');
     });
@@ -623,7 +639,13 @@ describe('local address presentation policy', () => {
     });
 
     it('masks 1MB of short local links after the budget engages', () => {
-      const output = timed(dense + '[a](./x)'.repeat(127_500));
+      const text = dense + '[a](./x)'.repeat(127_500);
+      // The dense 5000-opener prefix alone charges far past the shared budget;
+      // assert the gate engages so switching the guard off fails this case
+      // deterministically (this shape is otherwise linear even unguarded, so a
+      // wall/CPU bound alone could not kill that mutation).
+      expect(hasExcessiveLinkLabelWork(text)).toBe(true);
+      const output = timed(text);
       expect(output).not.toContain('./x');
     });
 
@@ -649,13 +671,12 @@ describe('local address presentation policy', () => {
     it('stays linear on dense repeated opener pairs', () => {
       for (const n of [8_000, 16_000, 32_000]) {
         const text = dense + '](('.repeat(n);
-        const started = Date.now();
-        const output = sanitizeLocalAddressText(text);
-        const elapsed = Date.now() - started;
-        expect(output).not.toContain(']((');
-        // The linear pass scans ~100 KB in a few ms; the quadratic overlap
-        // scan exceeds 3000 ms at 32k, so 1000 ms keeps a wide load margin.
-        expect(elapsed).toBeLessThan(1000);
+        const measured = measureWork(() => sanitizeLocalAddressText(text));
+        expect(measured.value).not.toContain(']((');
+        // The linear pass scans ~100 KB in a few ms of CPU; the quadratic overlap
+        // scan exceeds 3000 ms wall at 32k. Bound on CPU time so batch
+        // preemption cannot trip the threshold; 500 ms keeps a wide gap.
+        expect(measured.cpuMs).toBeLessThan(LINEAR_PAIR_MAX_CPU_MS);
       }
     });
 
