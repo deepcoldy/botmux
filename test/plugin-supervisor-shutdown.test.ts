@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stopPluginServices } from '../src/core/plugins/service-manager.js';
-import { pluginSupervisorAlive, shutdownPluginSupervisor, supervisorIdentityConflict } from '../src/core/plugins/supervisor-client.js';
+import { pluginSupervisorAlive, shutdownPluginSupervisor, supervisorIdentityConflict, supervisorProvenActive } from '../src/core/plugins/supervisor-client.js';
+import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { pluginSupervisorDir, pluginSupervisorDesiredPath, pluginSupervisorResultPath, pluginSupervisorStatePath } from '../src/core/plugins/supervisor-store.js';
 
 const runtime = vi.hoisted(() => ({ identity: vi.fn(), zombie: vi.fn(), signal: vi.fn() }));
@@ -88,6 +89,32 @@ describe('explicit plugin host shutdown failures', () => {
     state({ supervisorPid: 0, procs: [] });
     expect(supervisorIdentityConflict(undefined)).toBe(false);
   });
+  it('rechecks exit after the state identity read in proven-active', () => {
+    state({ supervisorPid: process.pid, supervisorProcessStart: 'known-birth', procs: [] });
+    // Pre-identity liveness observes the live host; it exits/zombies while the
+    // identity snapshot is read and its birth record still matches.
+    runtime.zombie.mockReturnValueOnce(false).mockReturnValueOnce(true);
+    expect(supervisorProvenActive()).toBe(false);
+  });
+  it('still proves a live matching state host as active (positive control)', () => {
+    state({ supervisorPid: process.pid, supervisorProcessStart: 'known-birth', procs: [] });
+    expect(supervisorProvenActive()).toBe(true);
+  });
+  it('rechecks exit after the owner-lock identity read in proven-active', () => {
+    const procStart = readProcessStartIdentity(process.pid);
+    expect(procStart).toBeTruthy();
+    writeFileSync(join(pluginSupervisorDir(), 'owner.lock'),
+      JSON.stringify({ pid: process.pid, procStart }));
+    runtime.zombie.mockReturnValueOnce(false).mockReturnValueOnce(true);
+    expect(supervisorProvenActive()).toBe(false);
+  });
+  it('still proves a live matching owner-lock holder as active (positive control)', () => {
+    const procStart = readProcessStartIdentity(process.pid);
+    expect(procStart).toBeTruthy();
+    writeFileSync(join(pluginSupervisorDir(), 'owner.lock'),
+      JSON.stringify({ pid: process.pid, procStart }));
+    expect(supervisorProvenActive()).toBe(true);
+  });
   it('rejects conflicting durable host records before attempting a signal', async () => {
     result({ processStart: 'known-birth' });
     state({ supervisorPid: 2_147_483_647, procs: [] });
@@ -151,6 +178,30 @@ describe('explicit plugin host shutdown failures', () => {
       state({ supervisorPid: 0, procs: [] });
       runtime.identity.mockReturnValue(undefined);
       return true;
+    });
+    await expect(stopAll()).rejects.toThrow('plugin_supervisor_identity_unknown');
+  });
+  it('accepts a host exit in the failed-signal branch when the identity reread loses the proc', async () => {
+    result({ processStart: 'known-birth' });
+    state({ supervisorPid: process.pid, supervisorProcessStart: 'known-birth', procs: [] });
+    runtime.signal.mockImplementation(() => {
+      state({ supervisorPid: 0, procs: [] });
+      runtime.identity.mockReturnValue(undefined);
+      // The failed-signal recheck observes the live host; the identity reread
+      // loses the /proc entry as it exits; the catch recheck sees the zombie.
+      runtime.zombie.mockReturnValueOnce(false).mockReturnValue(true);
+      return false;
+    });
+    await expect(stopAll()).resolves.toEqual([]);
+    expect(runtime.signal).toHaveBeenCalledTimes(1);
+  });
+  it('rejects identity loss in the failed-signal branch while the host stays live', async () => {
+    result({ processStart: 'known-birth' });
+    state({ supervisorPid: process.pid, supervisorProcessStart: 'known-birth', procs: [] });
+    runtime.signal.mockImplementation(() => {
+      state({ supervisorPid: 0, procs: [] });
+      runtime.identity.mockReturnValue(undefined);
+      return false;
     });
     await expect(stopAll()).rejects.toThrow('plugin_supervisor_identity_unknown');
   });
