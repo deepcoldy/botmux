@@ -128,6 +128,45 @@ describe('Antigravity native runtime model', () => {
     expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-next' });
   });
 
+  // Kimi review #5098 P2: within the SAME reset generation the second and later
+  // commits keep overwriting slots inside the old high-water mark, so -wal size
+  // stays constant and the header salt does not change. With mtime pinned the
+  // salt-only signature repeats for consecutive commits and the newest switch is
+  // missed. The signature needs a per-commit token (latest commit frame index).
+  it('observes consecutive WAL model switches inside one reset generation when stat collides', async () => {
+    const db = database('native-a');
+    db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;');
+    // Build a generous WAL high-water mark; the last warm row is the seed model.
+    for (let i = 1; i <= 7; i++) insert(db, i, `warm-${i}`);
+    insert(db, 8, 'model-first');
+    const databasePath = join(conversationsDir, 'native-a.db');
+    const walPath = `${databasePath}-wal`;
+    const pinnedSeconds = 1_700_000_000;
+    db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+    utimesSync(databasePath, pinnedSeconds, pinnedSeconds);
+    utimesSync(walPath, pinnedSeconds, pinnedSeconds);
+    const onRuntime = vi.fn();
+    startAntigravityCot('native-a', vi.fn(), { brainDir, onRuntime, pollIntervalMs: 10 });
+    expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-first' }, { seeded: true });
+
+    insert(db, 9, 'model-next');
+    utimesSync(databasePath, pinnedSeconds, pinnedSeconds);
+    utimesSync(walPath, pinnedSeconds, pinnedSeconds);
+    const walSizeAfterFirst = statSync(walPath).size;
+    await vi.advanceTimersByTimeAsync(20);
+    expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-next' });
+
+    // Second commit in the same new generation: still inside the high-water mark,
+    // so size is unchanged and only a per-commit frame token can distinguish it.
+    insert(db, 10, 'model-final');
+    utimesSync(databasePath, pinnedSeconds, pinnedSeconds);
+    utimesSync(walPath, pinnedSeconds, pinnedSeconds);
+    expect(statSync(walPath).size).toBe(walSizeAfterFirst);
+
+    await vi.advanceTimersByTimeAsync(20);
+    expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-final' });
+  });
+
   it('keeps the historical model seeded when a DB-only write adds no metadata row', async () => {
     const db = database('native-a', 'model-first');
     db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;');
