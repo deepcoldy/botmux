@@ -45,12 +45,29 @@ describe('decision-board origin-thread shared contract', () => {
   });
 
   it('recognizes generic placeholder labels while keeping meaningful topic labels', () => {
-    for (const generic of [undefined, '', '  ', '1', '管家群对话', '原话题', 'thread', 'Topic', 'Original Topic', 'steward chat']) {
+    for (const generic of [undefined, '', '  ', '1', '管家群对话', '原话题', '来源话题', '来源对话', 'thread', 'Topic', 'Original Topic', 'source topic', 'Source Thread', 'steward chat']) {
       expect(isGenericOriginThreadLabel(generic), String(generic)).toBe(true);
     }
     for (const custom of ['原:cultivation-rpg', '游戏设计审查', 'PR #42 架构评审', 'GameRestart执行话题']) {
       expect(isGenericOriginThreadLabel(custom), custom).toBe(false);
     }
+    // Generic label "来源话题" falls back to the top-level parent item title.
+    const groups = groupItemsByOriginThread([
+      makeItem(117, {
+        title: 'cultivation-rpg 战斗设计与动作演出深度调研及优化方案',
+        links: [{ kind: 'thread', ref: 'oc_src/omt_src117', label: '来源话题' }],
+      }),
+      makeItem(118, {
+        parentSeq: 117,
+        title: '[战斗调研D1] 核心战斗玩法',
+        links: [
+          { kind: 'thread', ref: 'oc_src/omt_src117', label: '来源话题' },
+          { kind: 'thread', ref: 'oc_exec/omt_exec118', label: '执行话题' },
+        ],
+      }),
+    ], { stewardChatId: 'oc_cop' });
+    expect(groups).toHaveLength(1);
+    expect(groups[0]!.title).toBe('cultivation-rpg 战斗设计与动作演出深度调研及优化方案');
   });
 
   it('prefers explicit originThread, then steward-chat thread link, then first valid thread link', () => {

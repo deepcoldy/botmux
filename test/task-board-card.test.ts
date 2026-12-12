@@ -483,7 +483,7 @@ describe('task board card groupBy originThread', () => {
     expect(taskBoardThreadIds(result)).toEqual(['omt_1', 'omt_exec1', 'omt_exec2', 'omt_2']);
   });
 
-  it('truncates whole origin-thread groups under 180-component and 28KB budgets without splitting parent-child pairs', () => {
+  it('preserves ALL 20 origin-thread groups under 180-component and 28KB budgets by degrading overflow groups to 1-line clickable origin links', () => {
     const items = Array.from({ length: 20 }, (_, g) => {
       const parentSeq = g * 2 + 1;
       const childSeq = g * 2 + 2;
@@ -492,11 +492,13 @@ describe('task board card groupBy originThread', () => {
         entryWith(parentSeq, {
           title: `专项 ${g + 1}`, state: g % 2 === 0 ? 'decide' : 'active',
           updatedAt: now - g * 60_000,
+          itemUrl: `https://dash.example/board/cli_s/${parentSeq}`,
           links: [{ kind: 'thread', ref: threadRef, label: '管家群对话' }],
         }),
         entryWith(childSeq, {
           parentSeq, title: `子项 ${g + 1}`, state: 'active',
           updatedAt: now - g * 60_000 - 1_000,
+          itemUrl: `https://dash.example/board/cli_s/${childSeq}`,
           links: [{ kind: 'thread', ref: threadRef, label: '管家群对话' }],
         }),
       ];
@@ -511,24 +513,19 @@ describe('task board card groupBy originThread', () => {
       const renderedSeqs = new Set(callbacks(result).map(v => v.seq));
       expect(renderedSeqs.size).toBeGreaterThan(0);
       expect(renderedSeqs.size).toBeLessThan(40);
-      // Every group is rendered either completely (parent + child) or omitted completely.
-      let renderedGroups = 0;
-      for (let g = 0; g < 20; g++) {
-        const hasParent = renderedSeqs.has(g * 2 + 1);
-        const hasChild = renderedSeqs.has(g * 2 + 2);
-        expect(hasParent).toBe(hasChild);
-        if (hasParent) renderedGroups++;
-      }
-      expect(renderedGroups).toBeGreaterThan(0);
-      expect(renderedGroups).toBeLessThan(20);
-      const remaining = 20 - renderedGroups;
-      const expectedNotice = locale === 'en' ? `${remaining} more topics` : `还有 ${remaining} 个原话题`;
-      expect(result.body.elements.at(-1).content).toBe(expectedNotice);
 
-      // taskBoardThreadIds only includes retained visible groups and is invariant to max-int positions.
-      const actual = [...new Set([...JSON.stringify(result).matchAll(/open_thread_id=(omt_[\w-]+)/g)].map(m => m[1]!))];
+      // ALL 20 / 20 origin topics remain visible & clickable (0 omitted into "还有 N 个原话题" / "N more topics")!
+      const json = JSON.stringify(result);
+      expect(json).not.toMatch(/还有 \d+ 个原话题|\d+ more topics/);
+      for (let g = 0; g < 20; g++) {
+        expect(json).toContain(`open_thread_id=omt_g${g}`);
+        expect(json).toContain(`专项 ${g + 1}`);
+      }
+
+      // taskBoardThreadIds tracks all 20 origin topics (both full-row headers and 1-line fallback links) and is invariant to max-int positions.
+      const actual = [...new Set([...json.matchAll(/open_thread_id=(omt_[\w-]+)/g)].map(m => m[1]!))];
+      expect(actual).toHaveLength(20);
       expect(taskBoardThreadIds(result)).toEqual(actual);
-      expect(actual).toHaveLength(renderedGroups);
       expect(taskBoardThreadIds(table(items, { groupBy: 'originThread' }, { locale, threadPosition: () => Number.MAX_SAFE_INTEGER }))).toEqual(actual);
     }
   });
@@ -655,10 +652,11 @@ describe('task board card groupBy originThread', () => {
     expect(position).not.toHaveBeenCalled();
     expect(taskBoardThreadIds(topCompact)).toEqual([]);
 
-    // Budget pruning in compact originThread mode: 35 groups => whole-group truncation under 180 components / 28KB.
+    // Budget pruning in compact originThread mode: 35 groups => ALL 35 origin topics stay clickable (full rows + 1-line fallbacks).
     const manyGroups = Array.from({ length: 35 }, (_, g) => entryWith(g + 1, {
       title: `Compact Topic ${g + 1}`,
       updatedAt: now - g * 1_000,
+      itemUrl: `https://dash.example/board/cli_s/${g + 1}`,
       links: [{ kind: 'thread', ref: `oc_steward/omt_c${g}`, label: '管家群对话' }],
     }));
     const prunedEn = card(manyGroups, {
@@ -671,8 +669,23 @@ describe('task board card groupBy originThread', () => {
     const shownCount = rows(prunedEn).length;
     expect(shownCount).toBeGreaterThan(0);
     expect(shownCount).toBeLessThan(35);
-    expect(prunedEn.body.elements.at(-1).content).toBe(`${35 - shownCount} more topics`);
-    expect(taskBoardThreadIds(prunedEn)).toHaveLength(shownCount);
+    expect(JSON.stringify(prunedEn)).not.toMatch(/\d+ more topics/);
+    expect(taskBoardThreadIds(prunedEn)).toHaveLength(35);
+
+    // Extreme boundary: 200 origin topics exceed even 1-component/group limit => final "N more topics" catch-all.
+    const extremeGroups = Array.from({ length: 200 }, (_, g) => entryWith(g + 1, {
+      title: `Extreme Topic ${g + 1}`,
+      updatedAt: now - g * 1_000,
+      links: [{ kind: 'thread', ref: `oc_steward/omt_ex${g}`, label: '管家群对话' }],
+    }));
+    const prunedExtreme = card(extremeGroups, {
+      locale: 'en',
+      stewardChatId: 'oc_steward',
+      boardCard: { layout: 'compact', groupBy: 'originThread', threadJumpMode: 'latest' },
+    });
+    expect(componentCount(prunedExtreme)).toBeLessThanOrEqual(180);
+    expect(requestBytes(prunedExtreme)).toBeLessThanOrEqual(28_000);
+    expect(prunedExtreme.body.elements.at(-1).content).toMatch(/^\d+ more topics$/);
 
     // Oversized single group in compact originThread mode keeps partial rows + remaining items notice.
     const singleBigGroup = Array.from({ length: 40 }, (_, i) => entryWith(i + 1, {
@@ -843,7 +856,12 @@ describe('task board card groupBy originThread', () => {
     expect(json).toContain('**Waiting · 1 (1 topic)**');
     expect(json).toContain('In progress · 24 (6 topics)');
     expect(json).toContain('💬 **[Urgent Decision]');
-    expect(json).toMatch(/more (topic|topics|item|items|\d+ more)/);
+    // All 6 active origin topics are preserved (0 omitted into "more topics"), while excess subtasks fold into per-group preview lines.
+    expect(json).not.toMatch(/\d+ more topics?/);
+    for (let g = 0; g < 6; g++) {
+      expect(json).toContain(`open_thread_id=omt_act_${g}`);
+    }
+    expect(json).toContain('#33 Active Task 24');
   });
 
   it('groups by state (outer) and originThread (inner) in compact layout with clickable dispatch/origin links, cross-state inheritance and single-level fold', () => {
@@ -1052,5 +1070,121 @@ describe('task board card groupBy originThread', () => {
     const enOuter = originCollapsedEn.body.elements.filter((el: any) => el.tag === 'collapsible_panel');
     expect(enOuter).toHaveLength(1);
     expect(JSON.stringify(enOuter[0])).toContain('[3 more dispatched topics](https://dash.example/board/cli_s/9)');
+  });
+
+  it('preserves ALL 6 origin topics when first 2 large groups carry 6-8 subtasks and 10+ dispatch topics each (compressing dispatch & subtasks first)', () => {
+    const makeDispatch = (prefix: string, count: number): BoardLink[] =>
+      Array.from({ length: count }, (_, i) => ({
+        kind: 'thread',
+        ref: `oc_exec/omt_${prefix}_d${i + 1}`,
+        label: `执行波次${i + 1}`,
+      }));
+
+    let seq = 1;
+    const items: ReturnType<typeof entryWith>[] = [];
+    const originMeta: Array<{ threadId: string; title: string }> = [];
+
+    // Groups 1 & 2: large groups with 7 & 8 items and 12 dispatch links on roots + 6 on subtasks.
+    for (const [gIdx, subCount] of [[1, 6], [2, 7]] as const) {
+      const originTid = `omt_big_${gIdx}`;
+      const rootSeq = seq++;
+      const rootTitle = `大型专项 ${gIdx} 主控`;
+      originMeta.push({ threadId: originTid, title: rootTitle });
+      items.push(entryWith(rootSeq, {
+        title: rootTitle,
+        state: 'active',
+        updatedAt: now - gIdx * 10_000,
+        itemUrl: `https://dash.example/board/cli_s/${rootSeq}`,
+        links: [
+          { kind: 'thread', ref: `oc_steward/${originTid}`, label: gIdx === 2 ? '来源话题' : '管家群对话' },
+          ...makeDispatch(`g${gIdx}_root`, 12),
+        ],
+      }));
+      for (let s = 1; s <= subCount; s++) {
+        const childSeq = seq++;
+        items.push(entryWith(childSeq, {
+          parentSeq: rootSeq,
+          title: `[大型专项${gIdx}-子任务${s}] 并行执行模块`,
+          state: 'active',
+          updatedAt: now - gIdx * 10_000 - s * 100,
+          itemUrl: `https://dash.example/board/cli_s/${childSeq}`,
+          links: [
+            { kind: 'thread', ref: `oc_steward/${originTid}`, label: gIdx === 2 ? '来源话题' : '管家群对话' },
+            ...makeDispatch(`g${gIdx}_s${s}`, 5),
+          ],
+        }));
+      }
+    }
+
+    // Groups 3..6: 4 additional origin topics with 1-2 items each that MUST NOT be omitted!
+    for (let gIdx = 3; gIdx <= 6; gIdx++) {
+      const originTid = `omt_tail_${gIdx}`;
+      const rootSeq = seq++;
+      const rootTitle = `尾部原话题专项 ${gIdx}`;
+      originMeta.push({ threadId: originTid, title: rootTitle });
+      items.push(entryWith(rootSeq, {
+        title: rootTitle,
+        state: 'active',
+        updatedAt: now - gIdx * 10_000,
+        itemUrl: `https://dash.example/board/cli_s/${rootSeq}`,
+        links: [
+          { kind: 'thread', ref: `oc_steward/${originTid}`, label: '管家群对话' },
+          ...makeDispatch(`g${gIdx}_root`, 2),
+        ],
+      }));
+    }
+
+    for (const [layout, groupBy, collapsedStates] of [
+      ['table', 'stateAndOriginThread', []],
+      ['table', 'stateAndOriginThread', ['active']],
+      ['table', 'originThread', []],
+      ['compact', 'stateAndOriginThread', []],
+      ['compact', 'originThread', []],
+    ] as const) {
+      const result = card(items, {
+        stewardChatId: 'oc_steward',
+        boardCard: { layout, groupBy, collapsedStates: [...collapsedStates], threadJumpMode: 'latest' },
+      });
+      const json = JSON.stringify(result);
+      expect(componentCount(result), `${layout}/${groupBy}`).toBeLessThanOrEqual(180);
+      expect(requestBytes(result), `${layout}/${groupBy}`).toBeLessThanOrEqual(28_000);
+      expect(hasNestedCollapsiblePanel(result), `${layout}/${groupBy}`).toBe(false);
+      // 0 origin topics omitted into "还有 N 个原话题"!
+      expect(json, `${layout}/${groupBy}`).not.toMatch(/还有 \d+ 个原话题/);
+      // Generic label "来源话题" must not appear as group title.
+      expect(json, `${layout}/${groupBy}`).not.toContain('来源话题');
+      // ALL 6 / 6 origin topics + clickable origin links MUST be preserved!
+      for (const { threadId, title } of originMeta) {
+        expect(json, `${layout}/${groupBy} missing ${title}`).toContain(title);
+        expect(json, `${layout}/${groupBy} missing ${threadId}`).toContain(`open_thread_id=${threadId}`);
+      }
+      // Excess subtasks in the 2 giant groups were compressed/trimmed to fit budget.
+      if (layout === 'table') {
+        expect(callbacks(result).length).toBeLessThan(items.length);
+      }
+    }
+  });
+
+  it('degrades excess origin-thread groups to 1-line clickable origin links in table stateAndOriginThread when 18 groups exceed 180 components', () => {
+    const items = Array.from({ length: 18 }, (_, i) => entryWith(i + 1, {
+      title: `独立专题 ${i + 1}`,
+      state: 'active',
+      updatedAt: now - i * 1_000,
+      itemUrl: `https://dash.example/board/cli_s/${i + 1}`,
+      links: [{ kind: 'thread', ref: `oc_steward/omt_ind_${i + 1}`, label: '管家群对话' }],
+    }));
+
+    const result = table(items, { groupBy: 'stateAndOriginThread', collapsedStates: [] });
+    const json = JSON.stringify(result);
+    expect(componentCount(result)).toBeLessThanOrEqual(180);
+    expect(requestBytes(result)).toBeLessThanOrEqual(28_000);
+    expect(hasNestedCollapsiblePanel(result)).toBe(false);
+    expect(json).not.toMatch(/还有 \d+ 个原话题/);
+    // All 18 / 18 origin topics are present and clickable (some full rows + remaining 1-line fallbacks).
+    for (let i = 1; i <= 18; i++) {
+      expect(json).toContain(`open_thread_id=omt_ind_${i}`);
+      expect(json).toContain(`独立专题 ${i}`);
+    }
+    expect(taskBoardThreadIds(result)).toHaveLength(18);
   });
 });
