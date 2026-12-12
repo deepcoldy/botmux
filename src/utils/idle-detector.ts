@@ -829,6 +829,16 @@ export class IdleDetector {
     if (this.yieldsToTranscriptTerminal) this.transcriptTerminalObservedAtMs ??= Date.now();
   }
 
+  /** Age of the epoch-bound transcript terminal stamp, or undefined when no
+   *  terminal has been observed since the latest busy event (the stamp is cleared
+   *  by every accepted working/blocked report). Unlike an unbound "last close"
+   *  timestamp, this only evidences a terminal that belongs to the current
+   *  working episode, so it cannot lend a predecessor close to a successor. */
+  transcriptTerminalObservedAgeMs(now: number = Date.now()): number | undefined {
+    if (this.transcriptTerminalObservedAtMs === undefined) return undefined;
+    return Math.max(0, now - this.transcriptTerminalObservedAtMs);
+  }
+
   noteTranscriptTurnStarted(): void {
     this.transcriptTerminalObservedAtMs = undefined;
   }

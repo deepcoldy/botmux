@@ -1,20 +1,16 @@
 /**
- * TRAE post-terminal stale-OSC recovery for the unarmed-latch ordering
- * (review 6314548144 second-order finding). A `working` edge that lands after
- * the terminal revoked readiness leaves TraexNativeContinuationTracker's OSC-only
- * latch unarmed, so the old stale verdict returned 'stop' permanently and the
- * timer was never armed. These tests drive the REAL IdleDetector / trackers with
- * a fake clock and prove:
- *  - a late PREDECESSOR working (both terminal/working observation orders) is
- *    recoverable once transcript-close + OSC-silence + idle agree;
- *  - a REAL successor continuation vetoes release.
+ * TRAE stale-OSC recovery evidence ownership (review 6315179903 P2-1).
+ *
+ * A stale release may only use a transcript-terminal stamp that belongs to the
+ * CURRENT working episode: the detector sets `transcriptTerminalObservedAtMs` on
+ * a terminal and CLEARS it on the next accepted busy event. An unbound
+ * predecessor "last close" must not be lent to a successor whose own first
+ * rollout record has not landed. These tests drive the REAL IdleDetector and
+ * the pure evidence helper with a fake clock.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { IdleDetector } from '../src/utils/idle-detector.js';
-import { TraexNativeContinuationTracker } from '../src/core/traex-native-continuation.js';
-import { TraexTurnCompletionTracker } from '../src/services/traex-turn-completion.js';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
-import type { CodexBridgeEvent } from '../src/services/codex-transcript.js';
 import {
   STALE_PROGRAM_STATUS_QUIET_MS,
   TRAEX_STALE_RECOVERY_MAX_MS,
@@ -25,119 +21,33 @@ import {
 
 const T0 = 1_000_000;
 
-function userEvent(turnId: string, ts: number, uuid: string): CodexBridgeEvent {
-  return { kind: 'user', sourceTurnId: turnId, timestampMs: ts, uuid } as CodexBridgeEvent;
-}
-function finalEvent(turnId: string, ts: number, uuid: string): CodexBridgeEvent {
-  return { kind: 'assistant_final', sourceTurnId: turnId, timestampMs: ts, uuid } as CodexBridgeEvent;
-}
-
-describe('TRAE unarmed-latch stale-OSC recovery', () => {
+describe('TRAE stale recovery epoch-bound terminal evidence', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.setSystemTime(T0);
   });
   afterEach(() => vi.useRealTimers());
 
-  it('recovers a late predecessor working when the terminal closed first', () => {
+  it('binds the terminal to the working episode when working precedes terminal', () => {
     const detector = new IdleDetector(createTraexAdapter());
-    const continuation = new TraexNativeContinuationTracker();
-    const completion = new TraexTurnCompletionTracker();
     detector.reset({ inputCycle: true });
 
-    // T1 opens and closes in the rollout before the late OSC working arrives.
-    completion.observe([userEvent('t1', T0, 'u1')], 1);
-    vi.setSystemTime(T0 + 100);
-    completion.observe([finalEvent('t1', T0 + 100, 'f1')], 1);
-    expect(completion.closedForMs(T0 + 100)).toBe(0);
+    // Working starts the episode (clears any prior stamp).
+    detector.observeProgramStatus({ state: 'working', app: 'traecli' } as any);
+    expect(detector.transcriptTerminalObservedAgeMs(T0 + 100)).toBeUndefined();
 
-    // Late OSC working after the terminal note, with readiness already revoked
-    // (wasPromptReady=false) -> the OSC-only latch stays unarmed.
+    // The rollout terminal for THIS turn is observed afterwards (OSC done lost).
     vi.setSystemTime(T0 + 1_000);
-    detector.observeProgramStatus({ state: 'working', app: 'traecli' } as any);
-    continuation.observeProgramStatus({
-      state: 'working', wasPromptReady: false,
-      programStatusHeldWorking: detector.programStatusHeldWorking(),
-      hasBotmuxTurnOwner: false, botmuxOperationInFlight: false,
-    });
-    expect(detector.programStatusHeldWorking()).toBe(true);
-    expect(continuation.isActive(true)).toBe(false);
-    expect(continuation.programStatusOnlyForMs(T0 + 62_000, true)).toBeUndefined();
+    detector.noteTranscriptTerminal();
 
-    // Advance past the quiet window measured from the last OSC report.
-    const now = T0 + 1_000 + STALE_PROGRAM_STATUS_QUIET_MS + 1_000;
+    const now = T0 + 1_000 + STALE_PROGRAM_STATUS_QUIET_MS + 5_000;
     vi.setSystemTime(now);
-    const heldWorking = detector.programStatusHeldWorking();
-    const endedForMs = traexTranscriptEndedForMs({
-      oscOnlyEndedForMs: continuation.programStatusOnlyForMs(now, heldWorking),
-      lastClosedForMs: completion.closedForMs(now),
-    });
-    const verdict = staleProgramStatusVerdict({
-      heldWorking,
-      programStatusQuietMs: detector.programStatusQuietMs(now),
-      transcriptEndedForMs: endedForMs,
-      backgroundTasksRunning: 0,
-    });
-    expect(endedForMs).toBeDefined();
-    expect(verdict).toBe('check-screen');
-    // Viewport is idle in production; the detector release then succeeds.
-    expect(detector.releaseStaleProgramStatus()).toBe(true);
-  });
+    const age = detector.transcriptTerminalObservedAgeMs(now);
+    expect(age).toBeGreaterThanOrEqual(STALE_PROGRAM_STATUS_QUIET_MS);
 
-  it('recovers when the working report preceded the terminal close', () => {
-    const detector = new IdleDetector(createTraexAdapter());
-    const completion = new TraexTurnCompletionTracker();
-    detector.reset({ inputCycle: true });
-
-    // Working OSC at t0, then the rollout user/final close arrives at t100.
-    detector.observeProgramStatus({ state: 'working', app: 'traecli' } as any);
-    completion.observe([userEvent('t1', T0, 'u1')], 1);
-    vi.setSystemTime(T0 + 100);
-    completion.observe([finalEvent('t1', T0 + 100, 'f1')], 1);
-
-    const now = T0 + STALE_PROGRAM_STATUS_QUIET_MS + 1_000;
-    vi.setSystemTime(now);
-    const heldWorking = detector.programStatusHeldWorking();
     const endedForMs = traexTranscriptEndedForMs({
       oscOnlyEndedForMs: undefined,
-      lastClosedForMs: completion.closedForMs(now),
-    });
-    const verdict = staleProgramStatusVerdict({
-      heldWorking,
-      programStatusQuietMs: detector.programStatusQuietMs(now),
-      transcriptEndedForMs: endedForMs,
-      backgroundTasksRunning: 0,
-    });
-    expect(detector.programStatusQuietMs(now)).toBeGreaterThanOrEqual(STALE_PROGRAM_STATUS_QUIET_MS);
-    expect(verdict).toBe('check-screen');
-  });
-
-  it('never clears a real successor continuation that is still open', () => {
-    const detector = new IdleDetector(createTraexAdapter());
-    const continuation = new TraexNativeContinuationTracker();
-    const completion = new TraexTurnCompletionTracker();
-    detector.reset({ inputCycle: true });
-
-    completion.observe([userEvent('t1', T0, 'u1'), finalEvent('t1', T0 + 100, 'f1')], 1);
-    // T2 task_started lands in the rollout (native wakeup, no Botmux owner).
-    continuation.observeTranscriptLifecycle(
-      [{ kind: 'started', turnId: 't2', rootTurnId: 't2' }],
-      {},
-      true,
-    );
-    detector.observeProgramStatus({ state: 'working', app: 'traecli' } as any);
-
-    // The worker's release veto is exactly this open-continuation check.
-    expect(continuation.hasTranscriptContinuation()).toBe(true);
-    expect(continuation.isActive(true)).toBe(true);
-
-    const now = T0 + STALE_PROGRAM_STATUS_QUIET_MS + 60_000;
-    vi.setSystemTime(now);
-    // Age/quiet signals alone would agree, but the open continuation is the
-    // authoritative release veto the worker checks before any release call.
-    const endedForMs = traexTranscriptEndedForMs({
-      oscOnlyEndedForMs: continuation.programStatusOnlyForMs(now, true),
-      lastClosedForMs: completion.closedForMs(now),
+      boundTerminalAgeMs: age,
     });
     const verdict = staleProgramStatusVerdict({
       heldWorking: true,
@@ -145,20 +55,52 @@ describe('TRAE unarmed-latch stale-OSC recovery', () => {
       transcriptEndedForMs: endedForMs,
       backgroundTasksRunning: 0,
     });
-    expect(verdict).toBe('check-screen'); // age alone agrees...
-    expect(continuation.hasTranscriptContinuation()).toBe(true); // ...but the worker veto holds
+    expect(verdict).toBe('check-screen');
+    expect(detector.releaseStaleProgramStatus()).toBe(true);
   });
 
-  it('bounds retry by OSC silence and prefers the armed OSC-only anchor', () => {
-    // Bound is measured from the last OSC report: 109s of silence (the
-    // overlapping-episode probe) is still within the 180s window.
+  it('does NOT lend a predecessor close to a working that arrived after the terminal', () => {
+    const detector = new IdleDetector(createTraexAdapter());
+    detector.reset({ inputCycle: true });
+
+    // Predecessor terminal observed first (stamp set).
+    detector.noteTranscriptTerminal();
+    expect(detector.transcriptTerminalObservedAgeMs(T0 + 100)).toBe(100);
+
+    // The next working (a possible successor whose task_started is not flushed
+    // yet) clears the epoch stamp.
+    vi.setSystemTime(T0 + 1_000);
+    detector.observeProgramStatus({ state: 'working', app: 'traecli' } as any);
+    expect(detector.transcriptTerminalObservedAgeMs(T0 + 1_000)).toBeUndefined();
+
+    // Even past the quiet window, there is no BOUND terminal evidence, so the
+    // stale verdict must stop (the worker keeps holding + retrying), never release.
+    const now = T0 + 1_000 + STALE_PROGRAM_STATUS_QUIET_MS + 5_000;
+    vi.setSystemTime(now);
+    const endedForMs = traexTranscriptEndedForMs({
+      oscOnlyEndedForMs: undefined,
+      boundTerminalAgeMs: detector.transcriptTerminalObservedAgeMs(now),
+    });
+    expect(endedForMs).toBeUndefined();
+    const verdict = staleProgramStatusVerdict({
+      heldWorking: detector.programStatusHeldWorking(),
+      programStatusQuietMs: detector.programStatusQuietMs(now),
+      transcriptEndedForMs: endedForMs,
+      backgroundTasksRunning: 0,
+    });
+    expect(verdict).toBe('stop');
+  });
+
+  it('prefers the armed OSC-only anchor over the bound stamp', () => {
+    expect(traexTranscriptEndedForMs({ oscOnlyEndedForMs: 5_000, boundTerminalAgeMs: 90_000 })).toBe(5_000);
+    expect(traexTranscriptEndedForMs({ oscOnlyEndedForMs: undefined, boundTerminalAgeMs: 90_000 })).toBe(90_000);
+    expect(traexTranscriptEndedForMs({ oscOnlyEndedForMs: undefined, boundTerminalAgeMs: undefined })).toBeUndefined();
+  });
+
+  it('bounds retry by OSC silence from the last report (resets per working cycle)', () => {
     expect(traexStaleRecoveryWithinQuietWindow(109_000)).toBe(true);
     expect(traexStaleRecoveryWithinQuietWindow(TRAEX_STALE_RECOVERY_MAX_MS - 1)).toBe(true);
     expect(traexStaleRecoveryWithinQuietWindow(TRAEX_STALE_RECOVERY_MAX_MS)).toBe(false);
     expect(traexStaleRecoveryWithinQuietWindow(Number.POSITIVE_INFINITY)).toBe(false);
-
-    expect(traexTranscriptEndedForMs({ oscOnlyEndedForMs: 5_000, lastClosedForMs: 90_000 })).toBe(5_000);
-    expect(traexTranscriptEndedForMs({ oscOnlyEndedForMs: undefined, lastClosedForMs: 90_000 })).toBe(90_000);
-    expect(traexTranscriptEndedForMs({ oscOnlyEndedForMs: undefined, lastClosedForMs: undefined })).toBeUndefined();
   });
 });

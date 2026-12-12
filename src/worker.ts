@@ -720,7 +720,7 @@ import {
 } from './services/antigravity-bridge-decision.js';
 import { cursorChatIdObserveDelayMs, shouldObserveCursorChatId, shouldPersistObservedCursorChatId } from './services/cursor-resume-policy.js';
 import { extractKiroSessionIdFromOutput } from './services/kiro-session.js';
-import { baselineJsonlCursor, scanJsonlFromOffset, type JsonlCursor } from './services/jsonl-cursor.js';
+import { baselineJsonlCursor, beginJsonlDrain, scanJsonlFromOffset, type JsonlCursor } from './services/jsonl-cursor.js';
 import { fileURLToPath } from 'node:url';
 import { createServer as createHttpServer, type IncomingMessage } from 'node:http';
 import { RiffHostTools, RIFF_HOST_TOOLS_ROUTE } from './services/riff-host-tools.js';
@@ -35886,6 +35886,14 @@ function onPtyData(data: string, isLiveStream = true): void {
         if (nativeContinuation.becameActive && pendingMessages.length > 0 && !cliRestartInProgress) {
           queueMicrotask(() => { void flushPending(); });
         }
+        // A newly accepted `working` starts (or resets) the OSC-quiet episode.
+        // If an earlier bounded recovery stopped after its quiet ceiling, this edge
+        // must re-arm it so the new working can still be recovered; the check
+        // itself no-ops once OSC terminal clears the hold. Blocked gates do not
+        // arm (they are human decisions).
+        if (statusEvent.state === 'working' && idleDetector?.programStatusHeldWorking() === true) {
+          scheduleStaleProgramStatusCheck();
+        }
       }
       if (statusEvent.state === 'working') noteAntigravityWorkingOwner();
       if (statusEvent.state === 'working' || statusEvent.state === 'blocked') {
@@ -43644,13 +43652,26 @@ setInterval(() => {
 /** Claude transcript turn boundary, for the stale OSC 7501 fallback below. */
 const claudeTranscriptTurnEnd = new ClaudeTranscriptTurnEnd();
 let staleProgramStatusTimer: ReturnType<typeof setTimeout> | null = null;
+/** Generation the pending stale timer was scheduled for; an old-generation
+ *  timer must not run recovery against a replacement backend/episode. */
+let staleProgramStatusTimerGeneration: number | undefined;
 
 /** The transcript just closed a turn: make sure an OSC 7501 `working` hold
  *  that outlives it gets looked at (see utils/stale-program-status.ts). */
 function scheduleStaleProgramStatusCheck(): void {
-  if (staleProgramStatusTimer) return;
+  const generation = cliSpawnGeneration;
+  if (staleProgramStatusTimer) {
+    // A generation change replaces the pending timer instead of being deduped
+    // onto the old one (which would fire and no-op, losing the new episode).
+    if (staleProgramStatusTimerGeneration === generation) return;
+    clearTimeout(staleProgramStatusTimer);
+    staleProgramStatusTimer = null;
+  }
+  staleProgramStatusTimerGeneration = generation;
   staleProgramStatusTimer = setTimeout(() => {
     staleProgramStatusTimer = null;
+    staleProgramStatusTimerGeneration = undefined;
+    if (cliSpawnGeneration !== generation) return;
     checkStaleProgramStatus();
   }, STALE_PROGRAM_STATUS_CHECK_MS);
   staleProgramStatusTimer.unref?.();
@@ -43684,9 +43705,8 @@ function checkStaleProgramStatus(): void {
   // verdict below returns 'stop'. Synchronous: structuredBridgeIngestPath reads
   // the file inline, and fireIdle stays suppressed while the tracker is active.
   if (isTraexNative) {
-    let ingested = true;
     try {
-      ingested = codexBridgeIngest();
+      codexBridgeIngest();
     } catch (err: any) {
       // Fail closed: an unreadable rollout means the cached OSC-only state was
       // not revalidated — a durable fresh task_started could be sitting on disk
@@ -43696,12 +43716,19 @@ function checkStaleProgramStatus(): void {
       retryTraexStale();
       return;
     }
-    // Only an explicit `true` means the rollout was re-read successfully. A
-    // false (detached / baseline not established / blocked drain) or any other
-    // non-true result must fail closed like a throw rather than release on
-    // stale cached state.
-    if (ingested !== true) {
-      log('TRAE stale-OSC revalidate could not read the rollout (ingest did not succeed); deferring release');
+    // codexBridgeIngest() returns true even when the underlying cursor drain
+    // skipped a missing/stat-failed rollout (drainTraexRollout maps skip to empty
+    // events). Explicitly probe the cursor step so a skip/unreadable file never
+    // authorizes release on stale cached evidence.
+    const revalidatePath = codexBridgeRolloutPath;
+    if (!revalidatePath) {
+      log('TRAE stale-OSC revalidate has no rollout path; deferring release');
+      retryTraexStale();
+      return;
+    }
+    const drainStep = beginJsonlDrain(revalidatePath, codexBridgeOffset);
+    if (drainStep.kind === 'skip') {
+      log(`TRAE stale-OSC rollout revalidation skipped (${drainStep.reason}); deferring release`);
       retryTraexStale();
       return;
     }
@@ -43722,9 +43749,10 @@ function checkStaleProgramStatus(): void {
   const transcriptEndedForMs = isTraexNative
     ? traexTranscriptEndedForMs({
         oscOnlyEndedForMs,
-        // Fallback for a working edge that arrived after readiness was revoked
-        // (latch unarmed): the completion tracker's last native-turn close.
-        lastClosedForMs: traexTurnCompletion.closedForMs(now),
+        // Epoch-bound terminal stamp: only a terminal observed AFTER the latest
+        // busy (current working episode) counts. An unbound predecessor close is
+        // not used, so it cannot be lent to a not-yet-landed successor.
+        boundTerminalAgeMs: detector.transcriptTerminalObservedAgeMs(now),
       })
     : claudeTranscriptTurnEnd.endedForMs(now);
   const evidence = {

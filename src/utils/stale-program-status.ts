@@ -210,15 +210,17 @@ export function staleProgramStatusVerdict(e: StaleProgramStatusEvidence): 'stop'
 export const TRAEX_STALE_RECOVERY_MAX_MS = 180_000;
 
 /** Resolve the transcript-close age for TRAE stale-OSC recovery. The OSC-only
- *  continuation anchor is armed only from a prompt-ready `working` edge; when a
- *  working report lands after the terminal revoked readiness the anchor is
- *  unarmed, so fall back to the completion tracker's last native-turn close. */
+ *  continuation anchor is armed only from a prompt-ready `working` edge; when
+ *  that anchor is absent we fall back to the detector's EPOCH-BOUND terminal
+ *  stamp (a terminal observed after the latest busy). An unbound "last close"
+ *  timestamp from a previous working cycle must NOT be used, because it could
+ *  lend the predecessor's close to a not-yet-landed successor working. */
 export function traexTranscriptEndedForMs(input: {
   oscOnlyEndedForMs: number | undefined;
-  lastClosedForMs: number | undefined;
+  boundTerminalAgeMs: number | undefined;
 }): number | undefined {
   if (input.oscOnlyEndedForMs !== undefined) return input.oscOnlyEndedForMs;
-  return input.lastClosedForMs;
+  return input.boundTerminalAgeMs;
 }
 
 /** Whether a TRAE stale-OSC recovery attempt may keep retrying given how long
