@@ -142,6 +142,12 @@ class FakeClient {
   }
   onDisconnect(cb: (info: { error: HcError }) => void): () => void { this.disconnectCb = cb; return () => {}; }
   close(): void { this.closed = true; }
+  /** Each graceful close's bound. */
+  readonly gracefulCloses: number[] = [];
+  async closeGracefully(timeoutMs: number): Promise<void> {
+    this.closed = true;
+    this.gracefulCloses.push(timeoutMs);
+  }
   drop(): void { this.disconnectCb!({ error: new HcError('disconnected', 'core went away') }); }
   methods(): string[] { return this.calls.map(c => c.method); }
 }
@@ -865,6 +871,15 @@ describe('exit', () => {
     backend.onExit(exit);
     client.sub!.emit('removed', {});
     expect(exit).toHaveBeenCalledWith(1, null);
+  });
+
+  it('kill() ends the connection behind the input it wrote instead of destroying it', async () => {
+    // #3709: destroying the socket could drop that input before the core read it.
+    const { backend, client } = await running();
+    const destroy = vi.spyOn(client, 'close');
+    backend.kill();
+    expect(destroy).not.toHaveBeenCalled();
+    expect(client.gracefulCloses).toHaveLength(1);
   });
 
   it('kill() detaches without ending the terminal or reporting an exit', async () => {
