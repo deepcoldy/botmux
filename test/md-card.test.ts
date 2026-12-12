@@ -213,6 +213,20 @@ describe('buildCardBodyElements', () => {
     expect(content).toMatch(/```\n\nnext prose/);
   });
 
+  it('keeps blank lines inside a top-level code fence while collapsing them in prose', () => {
+    const code = 'def foo():\n    return 1\n\n\ndef bar():\n    return 2';
+    const input = ['Example:', '', '', '', '```python', code, '```', '', '', '', 'Done.'].join('\n');
+    expect(buildCardBodyElements(input)).toEqual([{
+      tag: 'markdown',
+      content: `Example:\n\n\`\`\`python\n${code}\n\`\`\`\n\nDone.`,
+    }]);
+  });
+
+  it('still collapses blank lines in prose that follows a code fence in an earlier element', () => {
+    const input = ['```text', 'x', '```', '', '| a |', '|---|', '| 1 |', '', '- a', '', '', '', '  b'].join('\n');
+    expect(buildCardBodyElements(input).at(-1)).toEqual({ tag: 'markdown', content: '- a\n\n  b' });
+  });
+
   it('lifts a code fence out of an ordered list into its own card element', () => {
     const input = [
       '1. Read the value.',
