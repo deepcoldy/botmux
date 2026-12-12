@@ -883,6 +883,44 @@ describe('Oncall session trace files', () => {
     expect(repo?.changes?.diff).toBeUndefined();
   });
 
+  it('samples a new patch for overlapping captures of the same checkout', async () => {
+    const work = session.workingDir!;
+    const git = (...args: string[]) => execFileSync('git',
+      ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.test', '-C', work, ...args], { encoding: 'utf8' });
+    git('init', '-q', '-b', 'main');
+    const file = join(work, 'notes.txt');
+    writeFileSync(file, 'original\n');
+    git('add', '.');
+    git('commit', '-qm', 'initial');
+    writeFileSync(file, 'first patch\n');
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    let sampled!: () => void;
+    const captured = new Promise<void>(resolve => { sampled = resolve; });
+    let hold = true;
+    const run = async (_cwd: string, args: string[]) => {
+      try {
+        const result = git(...args);
+        if (args[0] === 'diff' && hold) {
+          hold = false;
+          sampled();
+          await gate;
+        }
+        return result;
+      } catch { return undefined; }
+    };
+    const first = traceRepos.traceRepoVersion(work, run);
+    try {
+      await captured;
+      writeFileSync(file, 'second patch\n');
+      let second: traceRepos.TraceRepoVersion | undefined;
+      const next = traceRepos.traceRepoVersion(work, run).then(result => { second = result; });
+      await vi.waitFor(() => expect(second?.changes?.diff).toContain('+second patch'));
+      await next;
+    } finally { resume(); }
+    expect((await first)?.changes?.diff).toContain('+first patch');
+  });
+
   it('honors a durable protection record committed at the startup publication fence', async () => {
     const skill = join(session.workingDir!, '.agents', 'skills', 'playbook');
     mkdirSync(skill, { recursive: true });

@@ -45,7 +45,6 @@ const gitTimeoutMs = 5_000;
 const maxConcurrentGitCalls = 4;
 const gitWaiters: Array<() => void> = [];
 let activeGitCalls = 0;
-const capturing = new WeakMap<Git, Map<string, Promise<TraceRepoVersion>>>();
 
 const runGit: Git = (cwd, args) => new Promise(resolve => {
   execFile('git', ['-C', cwd, ...args], {
@@ -205,19 +204,9 @@ async function captureRepoVersion(root: string, git: Git): Promise<TraceRepoVers
   };
 }
 
-function captureOnce(root: string, git: Git): Promise<TraceRepoVersion> {
-  let roots = capturing.get(git);
-  if (!roots) capturing.set(git, roots = new Map());
-  const ongoing = roots.get(root);
-  if (ongoing) return ongoing;
-  const capture = captureRepoVersion(root, git).finally(() => roots.delete(root));
-  roots.set(root, capture);
-  return capture;
-}
-
 export async function traceRepoVersion(dir: string | undefined, git: Git = runGit): Promise<TraceRepoVersion | undefined> {
   const root = dir && await repoRoot(dir, git);
-  return root ? captureOnce(root, git) : undefined;
+  return root ? captureRepoVersion(root, git) : undefined;
 }
 
 /**
@@ -228,6 +217,6 @@ export async function traceRepoVersions(dirs: Array<string | undefined>, git: Gi
   const unique = [...new Set(dirs.filter((dir): dir is string => !!dir))].slice(0, 16);
   const roots = await Promise.all(unique.map(dir => repoRoot(dir, git).catch(() => undefined)));
   const distinctRoots = new Set(roots.filter((root): root is string => !!root));
-  const found = await Promise.all([...distinctRoots].map(root => captureOnce(root, git).catch(() => undefined)));
+  const found = await Promise.all([...distinctRoots].map(root => captureRepoVersion(root, git).catch(() => undefined)));
   return found.filter((repo): repo is TraceRepoVersion => !!repo);
 }
