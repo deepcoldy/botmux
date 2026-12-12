@@ -295,16 +295,42 @@ export function mapAskOptionToken(q: AskQuestionLike, token: string): string | n
   return null;
 }
 
+/**
+ * 渲染器对第 oi 项默认展示的选择器（与 askQuestionLines 完全一致）：前 26 项用
+ * A-Z，但字母与真实 key/label 冲突时改用无冲突的 #N/#bmxN。供提示文案生成
+ * 「照提示作答」的真实示例，避免提示给的 A+B 在碰撞时静默漏选。
+ */
+function optionDisplaySelector(oi: number, options: ReadonlyArray<AskOptionLike>): string {
+  const letter = oi < 26 ? String.fromCharCode(65 + oi) : null;
+  if (letter && !aliasCollides(letter, options)) return letter;
+  return optionIndexAlias(oi, options);
+}
+
 function askInstruction(snapshot: NativeGatewayAskSnapshot, hasForm: boolean, questionCount: number, hasBeyondZ: boolean): string {
   const askId = snapshot.ask.askId;
-  const base = hasForm
-    ? `请用 JSON 表单回复：/ask ${askId} ${formJsonTemplate(snapshot.ask.questions)}`
-    : questionCount > 1
-      ? `请按题号顺序回复，用逗号分隔：/ask ${askId} A,C（每题回字母/选项，多选可用 A+B）`
-      : `请直接回复：/ask ${askId} 你的答案（单选可回 A/B/C，多选回 A+B 或 A,C）`;
-  return hasBeyondZ
-    ? `${base}；第 27 项起可回复 #序号（如 #27）或选项 key。`
-    : base;
+  const questions = snapshot.ask.questions;
+  if (hasForm) {
+    return `请用 JSON 表单回复：/ask ${askId} ${formJsonTemplate(questions)}`;
+  }
+  if (questionCount > 1) {
+    // 多题位置格式：每段对应一题，示例取每题首选项的真实（已避让）选择器。
+    const positional = questions
+      .map(q => (q.options?.length ? optionDisplaySelector(0, q.options) : '答案'))
+      .join(',');
+    return `请按题号顺序回复，用逗号分隔：/ask ${askId} ${positional}（每题回该题选择器，题内多选可用 + 连接）`;
+  }
+  const q = questions[0];
+  const opts = q?.options ?? [];
+  let text: string;
+  if (opts.length >= 2) {
+    const s0 = optionDisplaySelector(0, opts);
+    const s1 = optionDisplaySelector(1, opts);
+    const singleExample = [0, 1, 2].map(i => optionDisplaySelector(i, opts)).join('/');
+    text = `请直接回复：/ask ${askId} 你的答案（单选可回 ${singleExample}；多选回 ${s0}+${s1} 或 ${s0},${s1}）`;
+  } else {
+    text = `请直接回复：/ask ${askId} 你的答案`;
+  }
+  return hasBeyondZ ? `${text}；第 27 项起可回复 #序号（如 #27）或选项 key。` : text;
 }
 
 /** 单片内一行可用的 UTF-8 字节上限（留表头/行前缀余量）。 */

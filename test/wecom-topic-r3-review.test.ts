@@ -1597,3 +1597,38 @@ describe('R17 A-Z 选择器避让真实 key/label', () => {
     expect(parseConstrainedTextAnswer(snap, 'A')).toEqual([['A']]);
   });
 });
+
+describe('R18 多选提示随实际选择器生成', () => {
+  it("key='B' 碰撞时提示示例为 A+#2，且该组合解析出两个选项不漏选", () => {
+    const options = [
+      { key: 'B', label: '第一项' },
+      { key: 'second', label: '第二项' },
+    ];
+    const snap = {
+      ask: { askId: 'HINT', nonce: 'n', questions: [{
+        prompt: '多选', allowCustom: false, multiSelect: true, options,
+      }] },
+      origin: { sessionId: 's', turnId: 't' },
+    } as unknown as NativeGatewayAskSnapshot;
+    const text = renderWecomAskChunks(snap).join('\n');
+    // 不再给出会静默漏选的固定 A+B。
+    expect(text).toContain('多选回 A+#2');
+    expect(text).not.toMatch(/多选回 A\+B/);
+    // 照提示提交 A+#2 → 两项都选中（A→key B，#2→second），去重后长度 2。
+    const sel = parseConstrainedTextAnswer(snap, 'A+#2');
+    expect(sel).toEqual([['B', 'second']]);
+  });
+
+  it('无碰撞时提示仍是 A+B 且正常解析', () => {
+    const snap = {
+      ask: { askId: 'HINT2', nonce: 'n', questions: [{
+        prompt: '多选', allowCustom: false, multiSelect: true,
+        options: [{ key: 'a', label: '甲' }, { key: 'b', label: '乙' }],
+      }] },
+      origin: { sessionId: 's', turnId: 't' },
+    } as unknown as NativeGatewayAskSnapshot;
+    const text = renderWecomAskChunks(snap).join('\n');
+    expect(text).toContain('多选回 A+B');
+    expect(parseConstrainedTextAnswer(snap, 'A+B')).toEqual([['a', 'b']]);
+  });
+});
