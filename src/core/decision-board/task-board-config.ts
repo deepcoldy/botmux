@@ -4,10 +4,13 @@ import { z } from 'zod';
 export const BOARD_CARD_COLUMNS = ['task', 'status', 'time', 'threads', 'done'] as const;
 export const TASK_BOARD_STATES = ['decide', 'accept', 'active', 'waiting'] as const;
 export const BOARD_CARD_SORTS = ['updatedDesc', 'updatedAsc', 'createdDesc', 'createdAsc'] as const;
+export const BOARD_CARD_GROUP_BYS = ['state', 'originThread'] as const;
+export type BoardCardGroupBy = (typeof BOARD_CARD_GROUP_BYS)[number];
 export const BOARD_CARD_TIP_MAX_LENGTH = 500;
 
 export interface BoardCardConfig {
   layout?: 'compact' | 'table';
+  groupBy?: BoardCardGroupBy;
   columns?: readonly (typeof BOARD_CARD_COLUMNS)[number][];
   collapsedStates?: readonly (typeof TASK_BOARD_STATES)[number][];
   sort?: (typeof BOARD_CARD_SORTS)[number];
@@ -23,6 +26,7 @@ export function resolveBoardCardConfig(config: BoardCardConfig = {}): Required<B
   const table = layout === 'table';
   return {
     layout,
+    groupBy: config.groupBy ?? 'state',
     columns: config.columns ?? BOARD_CARD_COLUMNS,
     collapsedStates: config.collapsedStates ?? ['active', 'waiting'],
     sort: config.sort ?? 'updatedDesc',
@@ -42,6 +46,7 @@ export function normalizeBoardCardConfig(raw: unknown):
   const tip = z.string().trim().max(BOARD_CARD_TIP_MAX_LENGTH).optional();
   const parsed = z.object({
     layout: z.enum(['compact', 'table']).optional(),
+    groupBy: z.enum(BOARD_CARD_GROUP_BYS).optional(),
     columns: z.array(z.enum(BOARD_CARD_COLUMNS)).min(1).refine(unique).optional(),
     collapsedStates: z.array(z.enum(TASK_BOARD_STATES)).refine(unique).optional(),
     sort: z.enum(BOARD_CARD_SORTS).optional(),
