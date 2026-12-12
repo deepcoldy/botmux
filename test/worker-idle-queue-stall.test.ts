@@ -5,6 +5,7 @@ import { decideQueuedReadyTransition } from '../src/core/queued-ready-transition
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 import { BackgroundTurnAuthorityHold } from '../src/core/background-turn-authority.js';
 import {
+  inputForcesSerialTurn,
   pendingInputAllowsTypeAhead,
   pendingInputMayFlush,
   promoteInteractiveInputPastQuotaSchedules,
@@ -60,7 +61,7 @@ function harness(cliId = 'codex') {
     shouldDeferUserFlush: () => false,
     refreshHookReviewInputHold: () => {},
     hookReviewHoldsQueuedWrite: () => false,
-    pendingInputMayFlush, pendingInputAllowsTypeAhead, promoteInteractiveInputPastSchedules, programStatusBlockHoldsTypeAhead,
+    inputForcesSerialTurn, pendingInputMayFlush, pendingInputAllowsTypeAhead, promoteInteractiveInputPastSchedules, programStatusBlockHoldsTypeAhead,
 
     rpcLifecycleFailClosedOwners: new Set(),
     probeStartupBlocker: () => false,
@@ -176,6 +177,131 @@ function installRealQueueWriteDrain(h: Record<string, any>, written: string[]): 
 }
 
 describe('scheduled queue heads do not swallow human input', () => {
+  it('retains an adopted real input on repeated stale ready edges until the trigger ends', async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness('traex');
+      const human = { ...h.pendingMessages[1], turnId: 'om_checkpoint', queueAfterActiveTurn: true };
+      h.lastInitConfig.adoptMode = true;
+      h.pendingMessages = [];
+      h.pendingAdoptMessages = [human];
+      h.hasPendingInputForFlush = () => h.pendingAdoptMessages.length > 0;
+      h.activeTurnAuthority.clear();
+      h.activeTurnAuthority.reserve({ turnId: 'trg_model_retry', caller: human.trustedCaller });
+      h.activeTurnAuthority.markStarted({ turnId: 'trg_model_retry', caller: human.trustedCaller });
+      h.runAdoptMessageForCapturedGeneration = vi.fn(async () => 'completed');
+      for (let tick = 0; tick < 2; tick++) {
+        h.isPromptReady = true;
+        await h.flushPending();
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(h.pendingAdoptMessages).toEqual([human]);
+        expect(h.runAdoptMessageForCapturedGeneration).not.toHaveBeenCalled();
+        expect(h.beginCliWriteCycle).not.toHaveBeenCalled();
+      }
+      h.activeTurnAuthority.clear();
+      h.isPromptReady = true;
+      await h.flushPending();
+      expect(h.pendingAdoptMessages).toEqual([]);
+      expect(h.runAdoptMessageForCapturedGeneration).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['traex', 'claude-code'])('keeps a real %s input behind a trigger until its authority ends', async cli => {
+    const h = harness(cli);
+    const human = { ...h.pendingMessages[1], turnId: 'om_checkpoint' };
+    h.pendingMessages = [human];
+    h.activeTurnAuthority.clear();
+    h.activeTurnAuthority.reserve({ turnId: 'trg_model_retry', caller: human.trustedCaller });
+    h.activeTurnAuthority.markStarted({ turnId: 'trg_model_retry', caller: human.trustedCaller });
+    // Even a stale ready frame must not fold the message into an active trigger.
+    h.freshnessInputQueue = { takeNormal: vi.fn(() => { h.pendingMessages.shift(); return undefined; }) };
+    await h.flushPending();
+    expect(h.pendingMessages).toEqual([human]);
+    expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
+    expect(h.activeTurnAuthority.snapshot()?.turnId).toBe('trg_model_retry');
+    h.activeTurnAuthority.clear();
+    h.isPromptReady = true;
+    await h.flushPending();
+    expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
+    expect(h.pendingMessages).toEqual([]);
+  });
+
+  // The real adopt write up to its composer-conflict refusal. Only the first
+  // write meets a human draft, so the trigger is refused and the next input lands.
+  function refusedTriggerWrite(h: Record<string, any>) {
+    h.pendingMessages = [];
+    h.runAdoptQueuedWriteSequence = runAdoptQueuedWriteSequence;
+    h.adoptWriteQueue = new AsyncSerialQueue();
+    h.rememberTurnLinkRefMode = () => {};
+    h.captureAdoptWriteFence = () => ({ backend: h.backend });
+    h.adoptWriteFenceIsCurrent = () => true;
+    h.renderer = { markNewTurn: vi.fn() };
+    h.writeCliPidMarker = vi.fn(); h.publishSandboxRelayCapability = vi.fn();
+    h.supersedeBackgroundAuthorityHold = vi.fn(); h.markTurnExecutionStart = vi.fn();
+    h.markTurnRetired = vi.fn(); h.send = vi.fn();
+    h.isStructuredBridgeAdoptInputCli = () => false;
+    let conflict = 'composer conflict';
+    h.adoptComposerConflict = vi.fn(() => { const current = conflict; conflict = undefined; return current; });
+    h.scheduleSubmitFailureNotify = vi.fn(); h.t = (key: string) => key;
+    h.completeManagedTurnOriginRevocation = vi.fn(); h.sandboxRelayCapability = {};
+    h.markActiveTurnStarted = loadWorkerFunction('markActiveTurnStarted', h);
+    h.releaseActiveTurnAuthority = loadWorkerFunction('releaseActiveTurnAuthority', h);
+    h.writeAdoptMessage = loadWorkerFunction('writeAdoptMessage', h);
+    h.runAdoptMessageForCapturedGeneration = loadWorkerFunction('runAdoptMessageForCapturedGeneration', h);
+    return h;
+  }
+  const refusedTrigger = (caller: unknown) => ({ turnId: 'trg_refused', content: 'continue', trustedCaller: caller });
+  const unexpectedRequeue = () => { throw new Error('unexpected requeue'); };
+
+  it('writes a real input waiting in the adopt mutex once the trigger before it is refused', async () => {
+    const h = harness('traex');
+    const human = { turnId: 'om_checkpoint', content: 'checkpoint', trustedCaller: h.pendingMessages[1].trustedCaller };
+    refusedTriggerWrite(h);
+    h.activeTurnAuthority.clear();
+    const trigger = h.runAdoptMessageForCapturedGeneration(refusedTrigger(human.trustedCaller), unexpectedRequeue);
+    const queued = h.runAdoptMessageForCapturedGeneration(human, unexpectedRequeue);
+    expect(await trigger).toBe('refused-before-write');
+    expect(await queued).toBe('completed');
+    expect(h.backend.write).toHaveBeenCalledExactlyOnceWith('checkpoint\r');
+    expect(h.activeTurnAuthority.snapshot()).toMatchObject({ turnId: 'om_checkpoint', started: true });
+  });
+
+  it('drains a real input held behind a refused trigger at the next prompt edge', async () => {
+    const h = harness('traex');
+    const human = { turnId: 'om_checkpoint', content: 'checkpoint', queueAfterActiveTurn: true as const,
+      trustedCaller: h.pendingMessages[1].trustedCaller };
+    refusedTriggerWrite(h);
+    h.lastInitConfig.adoptMode = true;
+    h.pendingAdoptMessages = [human];
+    h.hasPendingInputForFlush = () => h.pendingAdoptMessages.length > 0;
+    h.activeTurnAuthority.clear();
+    h.isPromptReady = false;
+    expect(await h.runAdoptMessageForCapturedGeneration(refusedTrigger(human.trustedCaller), unexpectedRequeue))
+      .toBe('refused-before-write');
+    expect(h.activeTurnAuthority.snapshot()).toBeUndefined();
+    h.isPromptReady = true;
+    await h.flushPending();
+    expect(h.pendingAdoptMessages).toEqual([]);
+    expect(h.backend.write).toHaveBeenCalledExactlyOnceWith('checkpoint\r');
+    expect(h.activeTurnAuthority.snapshot()).toMatchObject({ turnId: 'om_checkpoint', started: true });
+  });
+
+  it('keeps a different active turn that a refused trigger no longer owns', async () => {
+    const h = harness('traex');
+    const caller = h.pendingMessages[1].trustedCaller;
+    refusedTriggerWrite(h);
+    h.activeTurnAuthority.clear();
+    // Another turn has taken the CLI by the time the refused trigger releases.
+    h.scheduleSubmitFailureNotify = vi.fn(() => {
+      h.activeTurnAuthority.clear();
+      h.activeTurnAuthority.reserve({ turnId: 'om_next', caller });
+      h.activeTurnAuthority.markStarted({ turnId: 'om_next', caller });
+    });
+    expect(await h.runAdoptMessageForCapturedGeneration(refusedTrigger(caller), unexpectedRequeue))
+      .toBe('refused-before-write');
+    expect(h.activeTurnAuthority.snapshot()).toMatchObject({ turnId: 'om_next', started: true });
+  });
+
   it('retains raw commands and their bundled follow-up until a full runtime grant redrives the queue', async () => {
     const h = harness();
     const scope = new WorkerSessionEventScope({ appId: 'app', sessionId: 'session' }, { workerId: 'worker', generation: 1 });
