@@ -33,6 +33,30 @@ afterEach(() => {
 });
 
 describe('OpenCode 2 authoritative turn completion', () => {
+  it('reads ordered OpenCode 2.5.1 parts for the final message only, after its tool completes', () => {
+    db.exec('CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, data TEXT)');
+    user();
+    row(2, 'assistant', { finish: 'tool-calls', time: { completed: now }, content: [] });
+    row(3, 'assistant', { finish: 'stop', time: { completed: now }, content: [] });
+    idle(4);
+    const insert = db.prepare('INSERT INTO session_part VALUES (?, ?, ?, ?, ?)');
+    insert.run('ses_own-2', 'ses_own', 0, 'text', JSON.stringify({ type: 'text', text: 'preamble' }));
+    insert.run('ses_own-2', 'ses_own', 1, 'tool', JSON.stringify({ type: 'tool', state: { status: 'running' } }));
+    insert.run('ses_own-3', 'ses_own', 2, 'text', JSON.stringify({ type: 'text', text: 'answer' }));
+    insert.run('ses_own-3', 'ses_own', 0, 'reasoning', JSON.stringify({ type: 'reasoning', text: 'private' }));
+    insert.run('ses_own-3', 'ses_own', 1, 'text', JSON.stringify({ type: 'text', text: 'final ' }));
+    expect(drainOpenCode2Session(source, -1).newOffset).toBe(-1);
+    db.prepare("UPDATE session_part SET data=? WHERE type='tool'").run(JSON.stringify({ type: 'tool', state: { status: 'completed' } }));
+    const updateLast = db.prepare("UPDATE session_part SET data=? WHERE message_id='ses_own-3' AND ordinal=2");
+    updateLast.run('null');
+    expect(drainOpenCode2Session(source, -1)).toEqual({ events: [], newOffset: -1 });
+    updateLast.run(JSON.stringify({ type: 'text', text: 'answer' }));
+    const result = drainOpenCode2Session(source, -1);
+    expect(result.events.map(event => event.text)).toEqual([prompt, 'final answer']);
+    expect(result.newOffset).toBe(4);
+    expect(drainOpenCode2Session(source, result.newOffset).events).toEqual([]);
+  });
+
   it('does not settle on a completed tool-step preamble or a quiet long tool', () => {
     user(); answer(2, 'I will run a command', 'tool-calls');
     const result = drainOpenCode2Session(source, -1);

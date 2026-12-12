@@ -55,11 +55,26 @@ export function drainOpenCode2Session(
     const rows = db.prepare(
       'SELECT id,type,seq,time_created,data FROM session_message WHERE session_id = ? AND seq > ? ORDER BY seq LIMIT 10000',
     ).all(source.sessionId, offset) as MessageRow[];
+    // OpenCode 2.5.1 把回复拆到 session_part，消息行只保留空 content。按消息读取正文和工具状态，跳过推理内容。
+    const readParts = rows.some(row => row.type === 'assistant')
+      && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_part'").get()
+      ? db.prepare("SELECT type,data FROM session_part WHERE message_id = ? AND session_id = ? AND type IN ('text', 'tool') ORDER BY ordinal")
+      : undefined;
     // 先解析整批记录，避免遇到损坏行或非对象载荷时提前确认或推进游标。
     const parsed = rows.map(row => {
       const data = JSON.parse(row.data);
       if (!data || typeof data !== 'object' || Array.isArray(data)) {
         throw new Error('non-object session_message data');
+      }
+      if (row.type === 'assistant' && readParts && Array.isArray(data.content) && data.content.length === 0) {
+        const parts = readParts.all(row.id, source.sessionId) as { type: string; data: string }[];
+        data.content = parts.map(part => {
+          const value = JSON.parse(part.data);
+          if (value?.type !== part.type || (part.type === 'text' && typeof value.text !== 'string')) {
+            throw new Error('invalid session_part data');
+          }
+          return value;
+        });
       }
       return { row, data: data as Record<string, any> };
     });
