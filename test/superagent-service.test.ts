@@ -51,7 +51,7 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
   let dmOpenToEveryone = false;
   const chatModes = new Map<string, 'group' | 'topic' | 'p2p' | 'unknown'>();
   const regularGroupModes = new Map<string, 'chat' | 'new-topic' | 'shared' | 'chat-topic'>();
-  let workerGate: { promise: Promise<void>; resolve: () => void } | null = null;
+  let workerGate: { promise: Promise<void>; resolve: () => void; entered?: () => void } | null = null;
   let threadResolveGate: { promise: Promise<void>; resolve: () => void } | null = null;
   let peerSessions: SuperAgentDiscoverableSession[] = [];
 
@@ -120,7 +120,10 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
       return messageId;
     },
     deliverLocalWorkerTurn: async (input) => {
-      if (workerGate) await workerGate.promise;
+      if (workerGate) {
+        workerGate.entered?.();
+        await workerGate.promise;
+      }
       if (failNextLocalWorker) {
         failNextLocalWorker = false;
         throw new Error('worker_busy_timeout');
@@ -182,11 +185,16 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
     setDmOpen: (open: boolean) => { dmOpenToEveryone = open; },
     setChatMode: (chatId: string, mode: 'group' | 'topic' | 'p2p' | 'unknown') => { chatModes.set(chatId, mode); },
     setRegularGroupMode: (chatId: string, mode: 'chat' | 'new-topic' | 'shared' | 'chat-topic') => { regularGroupModes.set(chatId, mode); },
-    blockNextWorker: (): { release: () => void } => {
+    blockNextWorker: (): { release: () => void; entered: Promise<void> } => {
       let resolve!: () => void;
+      let enter!: () => void;
       const promise = new Promise<void>(r => { resolve = r; });
-      workerGate = { promise, resolve };
-      return { release: () => { workerGate = null; resolve(); } };
+      const entered = new Promise<void>(r => { enter = r; });
+      workerGate = { promise, resolve, entered: enter };
+      return {
+        release: () => { workerGate = null; resolve(); },
+        entered,
+      };
     },
     blockNextThreadResolution: (): { release: () => void } => {
       let resolve!: () => void;
@@ -2715,6 +2723,144 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
           ownerCaller,
         ),
       ).rejects.toMatchObject({ status: 409, code: 'ticket_not_active' });
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('崩溃恢复重放同源消息：工单已被该回合重新 done 时，重放不得把 done 翻回 running', async () => {
+    const h1 = setupHarness({
+      enabled: true,
+      includeDm: true,
+      globalScope: 'all_chats',
+      defaultWorkerChatId: 'oc_worker_pool',
+    });
+    const dataDir = h1.dataDir;
+    try {
+      const ownerCaller = {
+        sessionId: 'sess_router_main',
+        larkAppId: 'cli_router',
+        chatId: 'oc_dm_owner',
+        chatType: 'p2p' as const,
+        ownerOpenId: 'ou_owner',
+      };
+      const created = await h1.service.handleCli(
+        { action: 'route', isNew: true, originChatId: 'oc_biz_group', title: '重放不翻态', brief: 'x' },
+        ownerCaller,
+      );
+      const threadRoot = String(created.threadRoot);
+      const workerCaller = {
+        sessionId: 'sess_w_1',
+        larkAppId: 'cli_router',
+        chatId: 'oc_worker_pool',
+        chatType: 'group' as const,
+        rootMessageId: threadRoot,
+        ownerOpenId: 'ou_owner',
+      };
+      await h1.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: '首轮回传完成' },
+        workerCaller,
+      );
+
+      // 模拟崩溃窗口：om_replay 的首次 mark 已提交（done→running，origin 推进到 om_replay），
+      // worker 同回合跑完并再次 relay 成 done，但 routing event 仍停在 admitted。
+      const seeded = h1.rawStore();
+      try {
+        seeded.markRoutedIfActive('cli_router', 'T-1', {
+          sourceMessageId: 'om_replay', allowDoneReopen: true, requireNewSourceForDoneReopen: true, now: 9_000,
+        });
+        seeded.updateTicket('cli_router', 'T-1', { status: 'done', now: 9_500 });
+        const message: SuperAgentInboundMessage = {
+          routerAppId: 'cli_router',
+          chatId: 'oc_dm_owner',
+          chatType: 'p2p',
+          messageId: 'om_replay',
+          text: '#T-1 继续',
+          senderOpenId: 'ou_owner',
+          senderIsOwner: true,
+          isSlashCommand: false,
+        };
+        seeded.claimRoutingEvent({
+          routerAppId: 'cli_router',
+          sourceChatId: 'oc_dm_owner',
+          sourceMessageId: 'om_replay',
+          path: 'passthrough_tag',
+          ticketId: 'T-1',
+          recoveryPayload: JSON.stringify({ message }),
+          now: 1_000,
+        });
+      } finally {
+        seeded.close();
+      }
+    } finally {
+      h1.service.close();
+    }
+
+    const h2 = setupHarness(undefined, dataDir);
+    try {
+      await h2.service.recoverStale({ startup: true });
+      // 重放确实重新走了投递（生产由稳定 turnId 幂等抑制 CLI 重复注入）。
+      expect(h2.localWorkerTurns).toHaveLength(1);
+      const store = h2.rawStore();
+      try {
+        // 关键不变量：同源重放不得把已重新 done 的工单翻回 running。
+        expect(store.getTicket('cli_router', 'T-1')?.status).toBe('done');
+      } finally {
+        store.close();
+      }
+    } finally {
+      h2.service.close();
+    }
+  });
+
+  it('投递 await 期间人工 closed：closed 不复活，成功回执不挂新的 active anchor 订阅', async () => {
+    const h = setupHarness({
+      enabled: true,
+      includeDm: true,
+      globalScope: 'all_chats',
+      defaultWorkerChatId: 'oc_worker_pool',
+    });
+    try {
+      const ownerCaller = {
+        sessionId: 'sess_router_main',
+        larkAppId: 'cli_router',
+        chatId: 'oc_dm_owner',
+        chatType: 'p2p' as const,
+        ownerOpenId: 'ou_owner',
+      };
+      await h.service.handleCli(
+        { action: 'route', isNew: true, originChatId: 'oc_biz_group', title: '在途关单', brief: 'x' },
+        ownerCaller,
+      );
+
+      const gate = h.blockNextWorker();
+      const inbound = h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_biz_group',
+        chatType: 'group',
+        messageId: 'om_close_race',
+        text: '#T-1 追加一条',
+        senderOpenId: 'ou_owner',
+        senderIsOwner: true,
+        isSlashCommand: false,
+      });
+      await gate.entered;
+      // 投递在途时人工关单，再放行投递。
+      await h.service.handleCli({ action: 'close', ticketId: 'T-1' }, ownerCaller);
+      gate.release();
+      const result = await inbound;
+      expect(result.handled).toBe(true);
+
+      const store = h.rawStore();
+      try {
+        expect(store.getTicket('cli_router', 'T-1')?.status).toBe('closed');
+        const activeAnchors = store
+          .listSubscriptionsForTicket('cli_router', 'T-1', { activeOnly: true })
+          .filter(s => s.kind === 'anchor_msg' && /^om_reply_/.test(s.refId));
+        expect(activeAnchors).toHaveLength(0);
+      } finally {
+        store.close();
+      }
     } finally {
       h.service.close();
     }

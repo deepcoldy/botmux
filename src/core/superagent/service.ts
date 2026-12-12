@@ -739,6 +739,8 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     const previouslyDelivered = new Set(claim.event.deliveredTicketIds ?? []);
     const allDeliveredIds = new Set(previouslyDelivered);
     const deliveredTickets: SuperAgentTicket[] = [];
+    // 仅记录条件写回成功（未在投递期间被人工 closed）的工单；回执卡锚点订阅只挂这些票。
+    const routedTickets: SuperAgentTicket[] = [];
     const errors: string[] = [];
 
     for (const candidate of decision.tickets) {
@@ -782,6 +784,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           ...(res.sessionId ? { workerSessionId: res.sessionId } : {}),
           sourceMessageId: message.messageId,
           allowDoneReopen: true,
+          // 崩溃/租约恢复会重放同一 messageId：若该回合已把工单重新推进到 done，
+          // 同源重放不得再把 done 翻回 running（新真人消息的 messageId 不同，仍正常重开）。
+          requireNewSourceForDoneReopen: true,
           now: now(),
         });
         // 将用户自己的这条全局消息也登记为 anchor_msg，方便后续直接引用链式直通；
@@ -789,6 +794,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         if (routed && isGlobalRouterSurface(cfg, message.chatId, message.chatType, { isOwner: senderIsOwner, dmOpen })) {
           db.subscribe(deps.larkAppId, fresh.ticketId, 'anchor_msg', message.chatId, message.messageId, now());
         }
+        if (routed) routedTickets.push(routed);
         deliveredTickets.push(routed ?? fresh);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -869,7 +875,8 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         )
         .catch(() => undefined);
       if (receiptMessageId) {
-        for (const t of deliveredTickets) {
+        // 只给条件写回成功的工单挂回执锚点：投递期间被人工 closed 的票不再产生可路由订阅。
+        for (const t of routedTickets) {
           db.subscribe(deps.larkAppId, t.ticketId, 'anchor_msg', message.chatId, receiptMessageId, now());
         }
       }

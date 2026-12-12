@@ -230,4 +230,52 @@ describe('SuperAgentStore (SQLite 持久层)', () => {
       store.close();
     }
   });
+
+  it('done 重开：同源消息的崩溃重放不得把已重新 done 的工单翻回 running，新链/无 source 仍可重开', () => {
+    const { store } = createTempStore();
+    try {
+      const ticket = store.createTicket({
+        routerAppId: 'cli_r', title: '同源重放', status: 'done',
+        workerAppId: 'cli_r', workerChatId: 'oc_w', workerThreadRoot: 'om_w',
+        originChatId: 'oc_g', originMessageId: 'om_orig', now: 1000,
+      });
+
+      // 首次投递：新消息 om_x 把 done 重开为 running，并把 origin_message_id 推进到 om_x。
+      const first = store.markRoutedIfActive('cli_r', ticket.ticketId, {
+        sourceMessageId: 'om_x', allowDoneReopen: true, requireNewSourceForDoneReopen: true, now: 2000,
+      });
+      expect(first?.status).toBe('running');
+      // worker 跑完同一回合，工单重新 done。
+      store.updateTicket('cli_r', ticket.ticketId, { status: 'done', now: 3000 });
+
+      // 崩溃/租约恢复用同一 messageId 重放：必须被同源守卫挡住，状态保持 done。
+      const replay = store.markRoutedIfActive('cli_r', ticket.ticketId, {
+        sourceMessageId: 'om_x', allowDoneReopen: true, requireNewSourceForDoneReopen: true, now: 4000,
+      });
+      expect(replay).toBeUndefined();
+      expect(store.getTicket('cli_r', ticket.ticketId)?.status).toBe('done');
+
+      // 另一条新真人消息 om_y 仍可正常重开。
+      const next = store.markRoutedIfActive('cli_r', ticket.ticketId, {
+        sourceMessageId: 'om_y', allowDoneReopen: true, requireNewSourceForDoneReopen: true, now: 5000,
+      });
+      expect(next?.status).toBe('running');
+
+      // 无 sourceMessageId 的显式 route --ticket 不受同源守卫限制。
+      store.updateTicket('cli_r', ticket.ticketId, { status: 'done', now: 5500 });
+      const explicit = store.markRoutedIfActive('cli_r', ticket.ticketId, {
+        allowDoneReopen: true, requireNewSourceForDoneReopen: true, now: 6000,
+      });
+      expect(explicit?.status).toBe('running');
+
+      // 不带守卫的外部渠道路径保持既有语义：同源重放也允许（其 requestId 幂等在上层）。
+      store.updateTicket('cli_r', ticket.ticketId, { status: 'done', now: 6500 });
+      const external = store.markRoutedIfActive('cli_r', ticket.ticketId, {
+        sourceMessageId: 'external:req_1', allowDoneReopen: true, now: 7000,
+      });
+      expect(external?.status).toBe('running');
+    } finally {
+      store.close();
+    }
+  });
 });

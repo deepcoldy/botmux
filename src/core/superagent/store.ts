@@ -804,17 +804,39 @@ export class SuperAgentStore {
    * 投递成功后刷新路由时间/会话，并把 `open` 推进为 `running`。
    * 条件更新避免「投递期间人工关单」被旧快照写回成 running；外部同话题显式选择
    * `allowDoneReopen` 时才允许 done→running，closed 在任何路径都不可复活。
+   * `requireNewSourceForDoneReopen` 用于入站事件重放：同一 sourceMessageId 的重放
+   * （崩溃/租约过期后 recoverStale）若已把工单推进到 done，不得用旧快照再翻回 running；
+   * 只有携带新 sourceMessageId 的新真人回合才允许重开。无 sourceMessageId 的显式
+   * `route --ticket` 不受此限制。
    */
   markRoutedIfActive(
     routerAppId: string,
     ticketId: string,
-    patch: { workerSessionId?: string; originChatId?: string; sourceMessageId?: string; allowDoneReopen?: boolean; now?: number },
+    patch: {
+      workerSessionId?: string;
+      originChatId?: string;
+      sourceMessageId?: string;
+      allowDoneReopen?: boolean;
+      requireNewSourceForDoneReopen?: boolean;
+      now?: number;
+    },
   ): SuperAgentTicket | undefined {
     const now = patch.now ?? Date.now();
     return this.runInTx(() => {
       const current = this.getTicket(routerAppId, ticketId);
-      if (!current || (!isTicketActiveStatus(current.status) && !(patch.allowDoneReopen === true && current.status === 'done'))) return undefined;
+      if (!current) return undefined;
+      const sameSourceReplay = !!patch.sourceMessageId && patch.sourceMessageId === current.originMessageId;
+      const doneAllowed = patch.allowDoneReopen === true
+        && current.status === 'done'
+        && !(patch.requireNewSourceForDoneReopen === true && sameSourceReplay);
+      if (!isTicketActiveStatus(current.status) && !doneAllowed) return undefined;
       const startsNewChain = !!patch.sourceMessageId && patch.sourceMessageId !== current.originMessageId;
+      const allowFlag = patch.allowDoneReopen === true ? 1 : 0;
+      const requireNewSource = patch.requireNewSourceForDoneReopen === true;
+      // 入站重放守卫只加在 done 分支：active 工单的重复 mark 幂等，不影响状态。
+      const donePredicate = requireNewSource
+        ? `(? = 1 AND status = 'done' AND (? IS NULL OR origin_message_id IS NOT ?))`
+        : `(? = 1 AND status = 'done')`;
       const result = this.db
         .prepare(`
           UPDATE sa_tickets
@@ -825,7 +847,7 @@ export class SuperAgentStore {
               handback_count = ?,
               last_routed_at = ?, updated_at = ?
           WHERE router_app_id = ? AND ticket_id = ?
-            AND (status IN ('open', 'running', 'waiting') OR (? = 1 AND status = 'done'))
+            AND (status IN ('open', 'running', 'waiting') OR ${donePredicate})
         `)
         .run(
           patch.workerSessionId ?? null,
@@ -836,7 +858,9 @@ export class SuperAgentStore {
           now,
           routerAppId,
           ticketId,
-          patch.allowDoneReopen === true ? 1 : 0,
+          ...(requireNewSource
+            ? [allowFlag, patch.sourceMessageId ?? null, patch.sourceMessageId ?? null]
+            : [allowFlag]),
         );
       if (Number(result.changes ?? 0) === 0) return undefined;
       return this.getTicket(routerAppId, ticketId);

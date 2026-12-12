@@ -289,7 +289,7 @@ export function renderSuperAgentRouterContextBlock(input: {
   }
   if (recentDoneTickets.length > 0) {
     lines.push('');
-    lines.push(`近期已完成子工单（可 \`route --ticket <T-N>\` 在原 Thread 自动重开续接，共 ${recentDoneTickets.length} 条）：`);
+    lines.push(`近期已完成子工单（可 \`route --ticket <T-N>\` 在原 Thread 自动重开续接，以下为最近 ${recentDoneTickets.length} 条）：`);
     lines.push('| 工单 | 状态 | 标题 | Worker Thread | 最近摘要 |');
     lines.push('|---|---|---|---|---|');
     for (const t of recentDoneTickets) {
