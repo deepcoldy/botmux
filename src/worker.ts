@@ -5203,6 +5203,10 @@ let cliSubmissionInFlight: {
   readyDeferred?: boolean;
   /** The transcript already showed an open turn when the prompt was hidden. */
   turnOpenWhenDeferred?: boolean;
+  /** Exact Codex-family bridge mark being written. Unlike bridgeTurnId (which
+   * also releases Claude's write hold), this is read-only identity evidence for
+   * the structured pre-start lease while the adapter await is still alive. */
+  structuredTurnId?: string;
   bridgeTurnId?: string;
 } | null = null;
 /** Last `cli_input_backlog` sent; undefined until module init completes. */
@@ -26227,7 +26231,17 @@ function codexBridgeIngest(opts: {
     && !structuredBridgeIs('antigravity')
     && (hasAssistantFinal || rolloutPredecessorSettled)
     && !traexNativeContinuationOpen) {
-    idleDetector?.fireIdle();
+    if (idleDetector?.isIdleNow?.() === true) {
+      // A screen-idle callback may be the caller draining this final. Its
+      // detector is already idle, so a nested fireIdle() would be discarded;
+      // if the enclosing ready is then rejected (for example by TraeX's human
+      // draft gate), reset() leaves no future edge on a static viewport. Defer
+      // the owed signal past that decision: an accepted idle stays deduped,
+      // while a rejected/reset one gets exactly one external re-evaluation.
+      deferFinalIdleSignal();
+    } else {
+      idleDetector?.fireIdle();
+    }
   } else if (opts.signalIdle === false
     && !structuredBridgeIs('antigravity')
     && (hasAssistantFinal || rolloutPredecessorSettled)
@@ -27622,6 +27636,23 @@ function structuredTurnHasFinalSendEvidence(turn: CodexPendingTurn): boolean {
  *  methods must never do this mutation invisibly: every removal funnels
  *  through this helper and drains ready output in the same call stack. */
 function pruneExpiredStructuredHeadsAndEmit(source: string): boolean {
+  // A slow adapter receipt can outlive STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS
+  // while writeInput still owns the exact mark. Expiring it here would retire a
+  // live turn before armInputDeliveryQuarantine() can attach its deferred
+  // recheck; that recheck would then be discarded as stale and never warn or
+  // release successors. Refresh only the current generation's exact attempt.
+  // A passed mark, another attempt, or a replaced/restarting generation keeps
+  // the ordinary stale-recheck and expiry fences.
+  const liveSubmission = typeof cliSubmissionInFlight !== 'undefined' ? cliSubmissionInFlight : null;
+  const liveStructuredTurnId = liveSubmission?.structuredTurnId;
+  if (liveSubmission && liveStructuredTurnId
+    && liveSubmission.generation === cliSpawnGeneration && !cliRestartInProgress) {
+    const liveDispatchAttempt = liveSubmission.item.dispatchAttempt;
+    codexBridgeQueue.refreshUnstartedHeadAttributionLease(undefined, undefined, turn =>
+      turn.turnId === liveStructuredTurnId
+      && turn.dispatchAttempt === liveDispatchAttempt
+      && !turn.passedBySuccessor);
+  }
   holdStructuredStartLeasesWhileCliStarting();
   holdStructuredStartLeasesWhileCliHoldsInput();
   holdStructuredStartLeaseWhileDriverAwaitsInput();
@@ -40665,6 +40696,12 @@ async function flushPending(): Promise<void> {
             cursorInputMarker,
           );
           if (bridgeTurnId) {
+            // Keep the exact mark attributable while this adapter await is alive.
+            // An unconfirmed TraeX result hands the same mark to its
+            // input-delivery quarantine in the synchronous result continuation.
+            if (cliSubmissionInFlight?.item === item) {
+              cliSubmissionInFlight.structuredTurnId = bridgeTurnId;
+            }
             if (msg !== logicalMsg) {
               codexBridgeQueue.setSubmittedInputText?.(bridgeTurnId, msg, item.dispatchAttempt);
             }
@@ -40801,6 +40838,11 @@ async function flushPending(): Promise<void> {
         log(`Discarded stale writeInput continuation turn=${item.turnId ?? '-'} attempt=${item.dispatchAttempt ?? '-'} generation=${writeGeneration} disposition=${disposition}`);
       };
       let result: Awaited<ReturnType<typeof writeAdapter.writeInput>> | undefined;
+      // An unconfirmed quarantinable write keeps its exact pre-start identity
+      // until armInputDeliveryQuarantine() below. settleSubmission() otherwise
+      // clears it before redriveRejectedStructuredReady(), whose synchronous
+      // prune can otherwise retire the mark in that write→quarantine gap.
+      let structuredQuarantineHandoffPending = false;
       let rpcTurnIdentity: CodexRpcTurnIdentity | undefined;
       let rpcTurnGeneration: RpcTurnGeneration | undefined;
       let rpcContext: PreparedTraexNativeContext | undefined;
@@ -41625,7 +41667,10 @@ async function flushPending(): Promise<void> {
         }
         break;
       } finally {
-        settleSubmission(item, result?.submitted === true);
+        structuredQuarantineHandoffPending = result?.submitted === false
+          && !result.failureReason && !recoveryFailureReason && normalWritePrepared
+          && writeAdapter.quarantineUnconfirmedSubmits === true && !!bridgeTurnId;
+        if (!structuredQuarantineHandoffPending) settleSubmission(item, result?.submitted === true);
       }
       if (guardTraexFirstAdmission && result?.submitted === true) {
         traexFirstSubmitConfirmed = true;
@@ -41768,6 +41813,10 @@ async function flushPending(): Promise<void> {
         if (!result.failureReason && !recoveryFailureReason && submissionBackend) {
           deliveryQuarantine = armInputDeliveryQuarantine(submissionBackend, item, msg, result.recheck);
           if (deliveryQuarantine) inflightInputs.forget(item);
+        }
+        if (structuredQuarantineHandoffPending) {
+          structuredQuarantineHandoffPending = false;
+          settleSubmission(item, false);
         }
         const codexAppSafeNonSubmission = result.submissionDisposition === 'untouched'
           || result.submissionDisposition === 'flushed_invalid';
