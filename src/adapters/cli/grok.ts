@@ -490,8 +490,8 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
     modelChoices: CLI_MODEL_CHOICES['grok'],
     detectModelCapabilities: detectGrokModelCapabilities,
 
-    async detectModels(): Promise<readonly string[] | null> {
-      return capabilitySlugs(await detectGrokModelCapabilities());
+    async detectModels(options): Promise<readonly string[] | null> {
+      return capabilitySlugs(await detectGrokModelCapabilities(options));
     },
   };
 }

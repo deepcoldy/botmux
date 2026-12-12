@@ -1,8 +1,7 @@
-import { closeSync, constants, openSync } from 'node:fs';
-import { join } from 'node:path';
+import { constants } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { CODEX_REASONING_EFFORTS, isCodexReasoningEffort } from '../../services/codex-reasoning-effort.js';
-import { grokHome } from '../../services/grok-paths.js';
-import { readBoundedFileSync } from '../../utils/bounded-file.js';
+import { grokModelsCachePath } from '../../services/grok-paths.js';
 import type { DebugModelCapabilities } from './model-catalog-json.js';
 
 const MAX_GROK_CACHE_BYTES = 4 * 1024 * 1024;
@@ -40,16 +39,27 @@ function parseGrokModelsCache(json: string): DebugModelCapabilities[] | null {
   return catalog.length > 0 ? catalog : null;
 }
 
-export async function detectGrokModelCapabilities(): Promise<readonly DebugModelCapabilities[] | null> {
+export async function detectGrokModelCapabilities(
+  options?: { env?: NodeJS.ProcessEnv },
+): Promise<readonly DebugModelCapabilities[] | null> {
   try {
     // Do not follow a link to unrelated data or wait for a FIFO writer.
-    const fd = openSync(join(grokHome(), 'models_cache.json'),
+    const handle = await open(grokModelsCachePath(options?.env),
       constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
-      const bytes = readBoundedFileSync(fd, MAX_GROK_CACHE_BYTES);
-      return bytes ? parseGrokModelsCache(bytes.toString('utf8')) : null;
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size > MAX_GROK_CACHE_BYTES) return null;
+      // The extra byte detects growth rather than parsing a truncated snapshot.
+      const bytes = Buffer.allocUnsafe(stat.size + 1);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+        if (bytesRead === 0) return parseGrokModelsCache(bytes.toString('utf8', 0, offset));
+        offset += bytesRead;
+      }
+      return null;
     } finally {
-      closeSync(fd);
+      await handle.close();
     }
   } catch {
     return null;

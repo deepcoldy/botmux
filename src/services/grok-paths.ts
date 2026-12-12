@@ -37,7 +37,7 @@
  * daemon-resolved home; injecting a different home into the CLI only would
  * split-brain (see per-bot-env RESERVED_ENV_KEYS).
  */
-import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -45,9 +45,27 @@ import { join } from 'node:path';
 export const GROK_ENCODED_CWD_MAX_BYTES = 255;
 
 /** Resolve GROK_HOME (env override, else `~/.grok`). */
-export function grokHome(): string {
-  const override = process.env.GROK_HOME?.trim();
-  return override && override.length > 0 ? override : join(homedir(), '.grok');
+export function grokHome(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env.GROK_HOME?.trim();
+  if (override) return override;
+  return join(env.HOME?.trim() ? env.HOME : homedir(), '.grok');
+}
+
+export function grokModelsCachePath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(grokHome(env), 'models_cache.json');
+}
+
+/** Use the cache entry itself: discovery does not follow symlinks. */
+export function grokConfigIdentity(env: NodeJS.ProcessEnv = process.env): string {
+  const cachePath = grokModelsCachePath(env);
+  try {
+    const stat = lstatSync(cachePath, { bigint: true });
+    return stat.isFile()
+      ? `${cachePath}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
+      : `${cachePath}:nonfile`;
+  } catch {
+    return `${cachePath}:absent`;
+  }
 }
 
 export function grokSessionsRoot(): string {

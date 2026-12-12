@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createGrokAdapter } from '../src/adapters/cli/grok.js';
 import { CLI_MODEL_CHOICES } from '../src/adapters/cli/model-choices.js';
 import { grokReasoningEffortsForModel } from '../src/services/codex-reasoning-effort.js';
+import { grokHome } from '../src/services/grok-paths.js';
 import { buildModelChoicesResponse } from '../src/services/model-catalog.js';
 import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
@@ -43,6 +44,34 @@ describe('Grok model discovery', () => {
   it('lists cache slugs in cache order', async () => {
     writeCache(cache);
     expect(await adapter.detectModels?.()).toEqual(Object.keys(cache.models));
+  });
+
+  it('uses the supplied GROK_HOME for both adapter methods', async () => {
+    writeCache(cache);
+    const probeHome = mkdtempSync(join(home, 'probe-'));
+    writeFileSync(join(probeHome, 'models_cache.json'), JSON.stringify({
+      models: { example: { info: { id: 'probe-model' } } },
+    }));
+    const options = { env: { GROK_HOME: probeHome } };
+    expect(await adapter.detectModels?.()).toEqual(Object.keys(cache.models));
+    expect(await adapter.detectModels?.(options)).toEqual(['probe-model']);
+    expect((await adapter.detectModelCapabilities?.(options))?.map(model => model.slug)).toEqual(['probe-model']);
+  });
+
+  it('uses the supplied HOME when GROK_HOME is absent or blank', async () => {
+    writeCache(cache);
+    const probeHome = join(home, 'probe home ');
+    const grokDir = join(probeHome, '.grok');
+    mkdirSync(grokDir, { recursive: true });
+    writeFileSync(join(grokDir, 'models_cache.json'), JSON.stringify({
+      models: { example: { info: { id: 'home-model' } } },
+    }));
+    expect(await adapter.detectModels?.({ env: { HOME: probeHome } })).toEqual(['home-model']);
+    expect(await adapter.detectModels?.({ env: { HOME: probeHome, GROK_HOME: '  ' } })).toEqual(['home-model']);
+  });
+
+  it('falls back to the system home for a blank probe HOME', () => {
+    expect(grokHome({ HOME: '  ', GROK_HOME: '  ' })).toBe(join(homedir(), '.grok'));
   });
 
   it('keeps only visible rows with nonempty string IDs', async () => {
@@ -151,6 +180,34 @@ describe('Grok model discovery', () => {
     expect(response.reasoningEffortsByModel).toEqual(Object.fromEntries(
       response.models.map(slug => [slug, grokReasoningEffortsForModel(slug)]),
     ));
+  });
+
+  it.each(['replacement', 'deletion'])('does not serve stale models after cache %s within the TTL', async change => {
+    writeCache(cache);
+    const probeHome = mkdtempSync(join(home, 'probe-'));
+    const probePath = join(probeHome, 'models_cache.json');
+    const modelCache = (id: string) => JSON.stringify({ models: { example: { info: { id } } } });
+    writeFileSync(probePath, modelCache('probe-v1'));
+    const options = {
+      now: () => 200_000,
+      probeEnv: { GROK_HOME: probeHome },
+      resolveExecutable: () => process.execPath,
+    };
+    const first = await buildModelChoicesResponse('grok', options);
+    expect(first.source).toBe('live');
+    expect(first.models).toEqual(['probe-v1']);
+
+    if (change === 'replacement') {
+      const replacement = join(probeHome, 'replacement.json');
+      writeFileSync(replacement, modelCache('probe-v2'));
+      renameSync(replacement, probePath);
+    } else {
+      rmSync(probePath);
+    }
+
+    const second = await buildModelChoicesResponse('grok', options);
+    expect(second.source).toBe(change === 'replacement' ? 'live' : 'static');
+    expect(second.models).toEqual(change === 'replacement' ? ['probe-v2'] : Object.keys(cache.models));
   });
 
   it('falls back to the curated choices when the cache is missing', async () => {
