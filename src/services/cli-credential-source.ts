@@ -531,7 +531,7 @@ export type ClaudeKeychainPurgeResult =
   | { kind: 'failed'; service: string; detail: string; unreachable: boolean; preserved: Record<string, unknown> };
 
 /** `security` exit status for "The specified item could not be found". */
-const SECURITY_ITEM_NOT_FOUND = 44;
+export const SECURITY_ITEM_NOT_FOUND = 44;
 /** `security` exit status when the keychain cannot be opened in this context
  *  (no GUI login session, e.g. a daemon started over ssh). */
 const SECURITY_INTERACTION_NOT_ALLOWED = 36;

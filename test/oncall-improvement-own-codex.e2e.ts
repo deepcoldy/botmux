@@ -9,7 +9,8 @@ import { analyzerFor, supportsCurrentBotCli } from '../src/services/oncall-impro
 
 const nativeCodex = process.env.BOTMUX_ONCALL_NATIVE_CODEX;
 
-it.skipIf(!nativeCodex || process.platform !== 'linux' || !systemBwrapPath()).each([
+const mac = process.platform === 'darwin';
+it.skipIf(!nativeCodex || !mac && (process.platform !== 'linux' || !systemBwrapPath())).each([
   { authMode: 'shared', sandbox: 'off', swap: false },
   { authMode: 'shared', sandbox: 'oncall', swap: false },
   { authMode: 'isolated', sandbox: 'oncall', swap: false },
@@ -79,6 +80,12 @@ printf %s synthetic-bot-credential
         'command="/usr/bin/touch"',
         `args=["${marker}"]`,
       ].join('\n'));
+      if (mac && !swap) {
+        writeFileSync(wrapper, `#!/bin/sh\nexport no_proxy=127.0.0.1\nexec "${native}" "$@"\n`, { mode: 0o700 });
+        const config = join(profile, 'config.toml');
+        writeFileSync(config, readFileSync(config, 'utf8').replace(/\[model_providers\.own-bridge\.auth\]\ncommand=.*/,
+          'experimental_bearer_token="synthetic-bot-credential"'));
+      }
       mkdirSync(otherProfile, { recursive: true });
       writeFileSync(join(otherProfile, 'config.toml'), readFileSync(join(profile, 'config.toml')));
       const bot = {
@@ -88,9 +95,14 @@ printf %s synthetic-bot-credential
         env: { http_proxy: 'http://127.0.0.1:1', no_proxy: '127.0.0.1' },
       } as BotConfig;
       vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(root, 'global.json'));
-      vi.stubEnv('CODEX_HOME', otherProfile);
+      vi.stubEnv('CODEX_HOME', mac && !pinned ? profile : otherProfile);
       vi.stubEnv('NO_PROXY', 'localhost,127.0.0.1');
       const input = JSON.stringify({ targets: [{ content: 'Use --feature-key <KEY>.'.padEnd(159_000, 'x') }] });
+      if (mac && swap) {
+        expect(supportsCurrentBotCli(bot, dataDir)).toBe(false);
+        expect(requests).toEqual([]);
+        return;
+      }
       expect(supportsCurrentBotCli(bot, dataDir)).toBe(true);
       const analyzer = analyzerFor({ kind: 'bot-cli', scope: 'current-bot' }, bot, dataDir);
       if (swap) {
@@ -99,7 +111,7 @@ printf %s synthetic-bot-credential
         return;
       }
       await expect(analyzer.analyze('Review only.', input, AbortSignal.timeout(10_000))).resolves.toBe('{"edits":[]}');
-      expect(existsSync(authWrite)).toBe(sandbox === 'off');
+      expect(existsSync(authWrite)).toBe(!mac && sandbox === 'off');
       expect(existsSync(marker)).toBe(false);
       expect(existsSync(notifyMarker)).toBe(false);
       expect(requests).toHaveLength(1);
