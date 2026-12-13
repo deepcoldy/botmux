@@ -1238,6 +1238,7 @@ export class PluginMcpGateway {
           && isProtectedEmptyResult(result)) {
           assertResultIsolation();
           if (operation) { operation.status = 'empty_result'; delete operation.current; }
+          process.stderr.write(`[botmux-mcp] protected delivery status=empty_result turn=${identity?.turnId?.slice(0, 20) ?? '-'} attempt=${identity?.dispatchAttempt ?? '-'}\n`);
           return protectedEmptyResultSubmission();
         }
         if (mandatoryIsolation && (!isRecord(deliveryValue)
