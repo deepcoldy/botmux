@@ -121,6 +121,7 @@ describe('dashboard schedules React page helpers', () => {
     '每0小时',
     'every 0m',
     'every 0h',
+    'every 99999999d',
     '每天 25:00',
     '每日 10:65',
     '每周一 24:00',
@@ -138,6 +139,11 @@ describe('dashboard schedules React page helpers', () => {
 
   it('still lets an unchanged legacy out-of-range schedule save when editing unrelated fields', () => {
     expect(canSubmitSchedule('每90分钟', '每90分钟', tr, 'Asia/Shanghai')).toBe(true);
+  });
+
+  it('rejects date-overflowing one-shot durations instead of throwing', () => {
+    expect(() => checkSchedule('99999999d', tr, 'Asia/Shanghai')).not.toThrow();
+    expect(checkSchedule('99999999d', tr, 'Asia/Shanghai').ok).toBe(false);
   });
 
   it.each([

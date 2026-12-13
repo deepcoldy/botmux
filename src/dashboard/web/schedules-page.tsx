@@ -1222,16 +1222,22 @@ export function checkSchedule(
   // every N(m|h|d) — interval
   let m = s.match(/^every\s+(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$/i);
   if (m) {
-    return parseInt(m[1], 10) > 0
-      ? { ok: true }
-      : { ok: false, error: tr('schedules.form.errFormat') };
+    const n = parseInt(m[1], 10);
+    const ms = n * (DURATION_UNIT_MS[m[2][0].toLowerCase()] ?? 60_000);
+    // Mirror the server: reject 0 and steps whose next instant overflows Date.
+    if (n > 0 && Number.isFinite(ms) && !Number.isNaN(new Date(Date.now() + ms).getTime())) {
+      return { ok: true };
+    }
+    return { ok: false, error: tr('schedules.form.errFormat') };
   }
 
   // N(m|h|d) — one-shot
   m = s.match(/^(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$/i);
   if (m) {
     const ms = parseInt(m[1], 10) * (DURATION_UNIT_MS[m[2][0].toLowerCase()] ?? 60_000);
-    return { ok: true, preview: fmtScheduleDate(new Date(Date.now() + ms).toISOString(), timeZone) };
+    const runAt = new Date(Date.now() + ms);
+    if (Number.isNaN(runAt.getTime())) return { ok: false, error: tr('schedules.form.errFormat') };
+    return { ok: true, preview: fmtScheduleDate(runAt.toISOString(), timeZone) };
   }
 
   // A date alone is UTC. An unqualified date + time is parsed in the daemon's

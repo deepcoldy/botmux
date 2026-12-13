@@ -850,7 +850,55 @@ describe('schedule persistence guards against never-firing recurring tasks', () 
     expect(stored?.schedule).toBe('每30分钟');
     expect(stored?.nextRunAt).toBe(created.nextRunAt);
   });
+
+  it('rejects overflowing interval steps instead of throwing RangeError', () => {
+    setupTempStore();
+    for (const bad of ['every 99999999d', 'every 999999999999999999999999999999d']) {
+      expect(() => parseSchedule(bad)).toThrow(/invalid/i);
+    }
+    // A pre-built overflowing interval must surface as "no next run", not throw.
+    const overflow = { kind: 'interval', minutes: 143_999_998_560, display: 'every huge' } as any;
+    expect(computeNextRun(overflow)).toBeNull();
+    expect(() => addTask({
+      ...baseGuardParams(),
+      schedule: 'every 99999999d',
+    })).toThrow(/invalid_schedule|invalid schedule/i);
+  });
+
+  it('allows an unrelated edit when a legacy row differs only by surrounding whitespace', () => {
+    setupTempStore();
+    const id = 'legacy_ws_1';
+    scheduleStore.createTask({
+      id,
+      name: 'legacy-ws',
+      schedule: '每90分钟 ',
+      parsed: { kind: 'cron', expr: '*/90 * * * *', display: '每 90 分钟' },
+      prompt: 'check',
+      workingDir: '/workspace/project',
+      chatId: 'oc_guard',
+      larkAppId: 'cli_step_guard',
+      owner: { kind: 'human' as const, openId: 'ou_guard' },
+      nextRunAt: undefined,
+    });
+    // The Dashboard trims the incoming value; meaning is unchanged but the raw
+    // stored string has a trailing space. This must not block a prompt edit.
+    const res = updateTask(id, { schedule: '每90分钟', prompt: 'check updated' });
+    expect(res.ok).toBe(true);
+    const stored = scheduleStore.getTask(id, 'cli_step_guard');
+    expect(stored?.prompt).toBe('check updated');
+  });
 });
+
+function baseGuardParams() {
+  return {
+    name: 'guard-test',
+    prompt: 'check',
+    workingDir: '/workspace/project',
+    chatId: 'oc_guard',
+    larkAppId: 'cli_step_guard',
+    owner: { kind: 'human' as const, openId: 'ou_guard' },
+  };
+}
 
 // ─── New: computeNextRun() ───────────────────────────────────────────────────
 

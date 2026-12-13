@@ -2081,6 +2081,11 @@ export function parseSchedule(input: string): ParsedSchedule {
     if (minutes <= 0) {
       throw new Error(`invalid schedule '${input}': interval minutes must be a positive integer`);
     }
+    // Reject steps so large that the next-run instant exceeds the Date range
+    // (e.g. `every 99999999d`); otherwise computeNextRun would throw RangeError.
+    if (!Number.isFinite(minutes) || Number.isNaN(new Date(Date.now() + minutes * 60_000).getTime())) {
+      throw new Error(`invalid schedule '${input}': interval is too large to compute a future run`);
+    }
     return { kind: 'interval', minutes, display: `every ${minutes}m` };
   }
 
@@ -2253,9 +2258,12 @@ export function computeNextRun(parsed: ParsedSchedule, lastRunAt?: string): stri
   }
 
   if (parsed.kind === 'interval') {
-    if (!parsed.minutes) return null;
+    if (!parsed.minutes || !Number.isFinite(parsed.minutes)) return null;
     const base = lastRunAt ? new Date(lastRunAt).getTime() : now;
-    return new Date(base + parsed.minutes * 60_000).toISOString();
+    const next = new Date(base + parsed.minutes * 60_000);
+    // An absurd step (e.g. `every 99999999d`) overflows the Date range; treat
+    // it as "no computable next run" so callers reject rather than hit RangeError.
+    return Number.isNaN(next.getTime()) ? null : next.toISOString();
   }
 
   if (parsed.kind === 'cron') {
@@ -4055,7 +4063,10 @@ export function updateTask(
   }
 
   // Re-parse + recompute next run when the schedule expression changes.
-  if (updates.schedule !== undefined && updates.schedule !== task.schedule) {
+  // Compare trimmed forms: a legacy row may carry surrounding whitespace while
+  // the PATCH route trims the incoming value; otherwise an unchanged schedule
+  // would look "changed" and the new guard would block unrelated field edits.
+  if (updates.schedule !== undefined && updates.schedule.trim() !== task.schedule.trim()) {
     let parsed: ParsedSchedule;
     try {
       parsed = parseSchedule(updates.schedule);
