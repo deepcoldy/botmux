@@ -704,6 +704,25 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
         undefined,
         undefined,
         context?.dispatchAttempt,
+        undefined,
+        context?.localImages,
+      );
+    },
+    writeStructuredInput(pty, content, structuredInput, context) {
+      const localImages = context?.localImages?.length
+        ? context.localImages
+        : structuredInput.localImages?.map(image => image.path);
+      return writeRunnerInput(
+        pty,
+        '::botmux-qodercli:',
+        content,
+        undefined,
+        context?.turnId,
+        undefined,
+        undefined,
+        context?.dispatchAttempt,
+        undefined,
+        localImages,
       );
     },
     runnerFramedInput: true,

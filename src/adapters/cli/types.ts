@@ -129,6 +129,9 @@ export interface WriteInputContext {
   trustedCaller?: TrustedCaller;
   /** codex-app only: this turn is authorized to steer into an active turn. */
   codexAppSteerable?: true;
+  /** Optional local image file paths for runner adapters that load and encode
+   *  vision attachments directly at the runner boundary (avoiding base64 over tmux). */
+  localImages?: readonly string[];
   /** Asked right before each submit key: has the CLI's input surface been
    *  taken over meanwhile — TRAE's question page popping up between the paste
    *  and its Enter — so the key would answer that page instead of submitting?

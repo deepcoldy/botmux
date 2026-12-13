@@ -23737,6 +23737,27 @@ function codexAppInputForSession(
   return cloneFrozenCodexAppInput(input, turnId);
 }
 
+function localImagesForSession(
+  ds: DaemonSession,
+  effectiveCliId: string | undefined,
+  payload: Pick<CliTurnPayload, 'localImages' | 'attachments'> | undefined,
+): string[] | undefined {
+  if (!payload || effectiveCliId !== 'qodercli' || ds.adoptedFrom) return undefined;
+  const raw = payload.localImages?.length
+    ? payload.localImages
+    : payload.attachments?.filter(a => a.type === 'image').map(a => a.path);
+  if (!raw?.length) return undefined;
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const trimmed = item?.trim();
+    if (!trimmed || !isAbsolute(trimmed) || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    paths.push(trimmed);
+  }
+  return paths.length > 0 ? paths : undefined;
+}
+
 function codexAppDeliverySinkForTurn(
   ds: DaemonSession,
   turnId: string,
@@ -25227,6 +25248,12 @@ function sendWorkerInputUnmetered(
   let nativeSessionTitle: string | undefined;
 
   if (hasQueuedActivationAdmissionGate(ds)) {
+    // Derive Qoder image paths (including the attachments-only fallback)
+    // BEFORE staging into the durable activation tail: the tail copy below only
+    // persists `localImages`, and this branch returns before the later
+    // localImagesForSession derivation. Without this an attachments-only retry
+    // would lose both image carriers across admit -> promote.
+    const stagedLocalImages = localImagesForSession(ds, effectiveCliId, normalized);
     const queuedTurnId = effectiveTurnId
       ?? routingTurnId
       ?? `queued-activation-followup-${randomUUID()}`;
@@ -25239,6 +25266,9 @@ function sendWorkerInputUnmetered(
           ...(normalized.hookEnvelope ? { hookEnvelope: normalized.hookEnvelope } : {}),
           ...(normalized.codexAppInput
             ? { codexAppInput: normalized.codexAppInput }
+            : {}),
+          ...(stagedLocalImages?.length
+            ? { localImages: [...stagedLocalImages] }
             : {}),
           ...(normalized.linkRefs ? { linkRefs: normalized.linkRefs } : {}),
           // R4-B1: freeze the admission-time steer authorization into the queued
@@ -25297,6 +25327,7 @@ function sendWorkerInputUnmetered(
     normalized.codexAppInput,
     effectiveTurnId,
   );
+  const localImages = localImagesForSession(ds, effectiveCliId, normalized);
   const codexAppDispatchId = acceptCodexAppDispatch(
     ds,
     {
@@ -25381,6 +25412,7 @@ function sendWorkerInputUnmetered(
     ...(ds.crashDiagnosticParked ? latestQoderLaunchPatchForRespawn(ds) : {}),
     ...(ds.crashDiagnosticParked ? latestLaunchCommandsForRespawn(ds) : {}),
     ...(codexAppInput ? { codexAppInput } : {}),
+    ...(localImages ? { localImages } : {}),
     ...(admittedLinkRefs.mode === 'disabled' ? {} : { linkRefMode: admittedLinkRefs.mode }),
     ...(nativeSessionTitle ? { nativeSessionTitle } : {}),
     ...(nativeSessionTitlePrompt ? { nativeSessionTitlePrompt } : {}),
@@ -25956,6 +25988,7 @@ export function promoteQueuedActivationTail(
     ...(head.cliInput.isFollowUp ? { isFollowUp: true as const } : {}),
     ...(head.cliInput.hookEnvelope ? { hookEnvelope: head.cliInput.hookEnvelope } : {}),
     ...(codexAppInput ? { codexAppInput } : {}),
+    ...(head.cliInput.localImages?.length ? { localImages: [...head.cliInput.localImages] } : {}),
     ...(head.cliInput.linkRefs ? { linkRefs: head.cliInput.linkRefs } : {}),
     // R5-B1-2: preserve the frozen steer authorization onto the promoted
     // queuedActivationInput so the ensuing fork/accept-ledger COPY (below) sees
@@ -26074,6 +26107,9 @@ export function promoteQueuedActivationTail(
       ...(ds.crashDiagnosticParked ? latestQoderLaunchPatchForRespawn(ds) : {}),
       ...(ds.crashDiagnosticParked ? latestLaunchCommandsForRespawn(ds) : {}),
       ...(codexAppInput ? { codexAppInput } : {}),
+      ...(localImagesForSession(ds, sessionCliId(ds, getBot(ds.larkAppId).config), exactInput)
+        ? { localImages: localImagesForSession(ds, sessionCliId(ds, getBot(ds.larkAppId).config), exactInput) }
+        : {}),
       ...(admittedLinkRefs.mode !== 'disabled'
         ? { linkRefMode: admittedLinkRefs.mode }
         : {}),
@@ -26268,6 +26304,7 @@ export function admitQueuedActivationTail(
       ...(frozenInput.isFollowUp ? { isFollowUp: true as const } : {}),
       ...(frozenInput.hookEnvelope ? { hookEnvelope: frozenInput.hookEnvelope } : {}),
       ...(acceptedCodexAppInput ? { codexAppInput: acceptedCodexAppInput } : {}),
+      ...(frozenInput.localImages?.length ? { localImages: [...frozenInput.localImages] } : {}),
       ...(frozenInput.linkRefs ? { linkRefs: frozenInput.linkRefs } : {}),
       // R5-B1-2: preserve the frozen steer authorization across the tail rebuild
       // (only `=== true`, never truthy). Dropping it here silently un-authorized
@@ -27069,6 +27106,7 @@ function queueBehindPendingProtectedHttpEgressFork(
           ...(payload.isFollowUp ? { isFollowUp: true as const } : {}),
           ...(payload.hookEnvelope ? { hookEnvelope: payload.hookEnvelope } : {}),
           ...(payload.codexAppInput ? { codexAppInput: payload.codexAppInput } : {}),
+          ...(payload.localImages?.length ? { localImages: [...payload.localImages] } : {}),
           ...(payload.linkRefs ? { linkRefs: payload.linkRefs } : {}),
           ...(payload.codexAppSteerable === true ? { codexAppSteerable: true as const } : {}),
           ...(trustedCaller ? { trustedCaller } : {}),
@@ -28238,6 +28276,9 @@ function forkWorkerPrepared(
           ...(promptPayload.codexAppInput
             ? { codexAppInput: promptPayload.codexAppInput }
             : {}),
+          ...(promptPayload.localImages?.length
+            ? { localImages: [...promptPayload.localImages] }
+            : {}),
           ...(promptPayload.linkRefs ? { linkRefs: promptPayload.linkRefs } : {}),
           // R5-B1-2: preserve the frozen steer authorization on the double-fork
           // staged tail entry (only `=== true`).
@@ -29210,10 +29251,12 @@ function forkWorkerPrepared(
   const promptCodexAppInput = initCodexAppInputGateFrozen
     ? cloneFrozenCodexAppInput(promptPayload.codexAppInput, initAttributionTurnId)
     : codexAppInputForSession(ds, promptPayload.codexAppInput, initAttributionTurnId);
+  const promptLocalImages = localImagesForSession(ds, agentCfg.cliId, promptPayload);
   if (queuedForkSnapshot) {
     ds.session.queuedActivationInput = {
       content: prompt,
       ...(promptCodexAppInput ? { codexAppInput: promptCodexAppInput } : {}),
+      ...(promptLocalImages ? { localImages: promptLocalImages } : {}),
       ...(promptPayload.linkRefs ? { linkRefs: promptPayload.linkRefs } : {}),
       // R4-B1: preserve the frozen steer authorization when re-parking N+1 behind
       // a recovery fork (COPY, never re-infer).
@@ -29650,6 +29693,7 @@ function forkWorkerPrepared(
     ...(nativeSessionTitlePrompt ? { nativeSessionTitlePrompt } : {}),
     prompt,
     ...(promptCodexAppInput ? { promptCodexAppInput } : {}),
+    ...(promptLocalImages ? { promptLocalImages } : {}),
     ...(ds.session.traexNativeContextReceipt ? { traexNativeContextReceipt: ds.session.traexNativeContextReceipt } : {}),
     ...(admittedOpeningLinkRefs.mode === 'disabled'
       ? {}
@@ -34774,6 +34818,11 @@ function setupWorkerHandlers(
           const followUpCodexAppInput = followUp?.codexAppInputGateFrozen
             ? followUp.codexAppInput
             : codexAppInputForSession(ds, followUp?.codexAppInput);
+          const followUpLocalImages = localImagesForSession(
+            ds,
+            sessionCliId(ds, botCfg),
+            followUp?.localImages?.length ? { localImages: followUp.localImages } : undefined,
+          );
           // No longer pending and not sent yet: fence the gap across the await.
           // Every path that sends nothing (worker replaced, a throw) drops it.
           const dispatchFence: NonNullable<DaemonSession['rawInputFence']> = {
@@ -34807,11 +34856,13 @@ function setupWorkerHandlers(
                 ...(mojoLivePatchForSession(ds) ?? {}),
                 ...(followUp.turnId ? { turnId: followUp.turnId } : {}),
                 ...(followUpCodexAppInput ? { codexAppInput: followUpCodexAppInput } : {}),
+                ...(followUpLocalImages ? { localImages: followUpLocalImages } : {}),
               });
               if (sentFollowUp) {
                 rememberLastCliInput(ds, followUp.userPrompt, {
                   content: followUp.cliInput,
                   ...(followUpCodexAppInput ? { codexAppInput: followUpCodexAppInput } : {}),
+                  ...(followUpLocalImages ? { localImages: followUpLocalImages } : {}),
                 }, followUp.turnId, { codexAppInputAccepted: !!followUpCodexAppInput });
               }
             };
@@ -34852,6 +34903,7 @@ function setupWorkerHandlers(
                 followUpContent: followUp?.cliInput,
                 ...(followUp?.turnId ? { followUpTurnId: followUp.turnId } : {}),
                 ...(followUpCodexAppInput ? { followUpCodexAppInput } : {}),
+                ...(followUpLocalImages ? { followUpLocalImages } : {}),
                 ...(ds.session.queuedActivationToken
                   ? { queuedActivationToken: ds.session.queuedActivationToken }
                   : {}),
@@ -34861,6 +34913,7 @@ function setupWorkerHandlers(
               if (sentRaw && followUp) rememberLastCliInput(ds, followUp.userPrompt, {
                 content: followUp.cliInput,
                 ...(followUpCodexAppInput ? { codexAppInput: followUpCodexAppInput } : {}),
+                ...(followUpLocalImages ? { localImages: followUpLocalImages } : {}),
               }, followUp.turnId, { codexAppInputAccepted: !!followUpCodexAppInput });
             }
           } finally {
