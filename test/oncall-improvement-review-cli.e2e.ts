@@ -118,13 +118,26 @@ printf '%s\\n' '{"type":"result","subtype":"success","result":"{\\"edits\\":[]}"
     }
   });
 
+function claudeReply(res: import('node:http').ServerResponse, answer: string) {
+  for (const event of [
+    { type: 'message_start', message: { id: 'msg_fixture', type: 'message', role: 'assistant', model: 'fixture',
+      content: [], stop_reason: null, usage: { input_tokens: 5, output_tokens: 0 } } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: answer } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 5 } },
+    { type: 'message_stop' },
+  ]) res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+}
+
 const nativeChecks = [
   { cliId: 'claude-code', bin: process.env.BOTMUX_ONCALL_NATIVE_CLAUDE },
   { cliId: 'atomcode', bin: process.env.BOTMUX_ONCALL_NATIVE_ATOMCODE },
 ] as const;
 
 for (const { cliId, bin } of nativeChecks) {
-  it.skipIf(!bin || process.platform !== 'linux' || !systemBwrapPath())(
+  const supported = process.platform === 'darwin' ? cliId === 'claude-code' : process.platform === 'linux' && !!systemBwrapPath();
+  it.skipIf(!bin || !supported)(
     `runs native ${cliId} against a loopback fixture with an empty tool catalog`, async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), 'oncall-native-review-')));
       const profile = join(root, 'profile');
@@ -139,15 +152,7 @@ for (const { cliId, bin } of nativeChecks) {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
         const answer = '{"edits":[]}';
         if (cliId === 'claude-code') {
-          for (const event of [
-            { type: 'message_start', message: { id: 'msg_fixture', type: 'message', role: 'assistant', model: 'fixture',
-              content: [], stop_reason: null, usage: { input_tokens: 5, output_tokens: 0 } } },
-            { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
-            { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: answer } },
-            { type: 'content_block_stop', index: 0 },
-            { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 5 } },
-            { type: 'message_stop' },
-          ]) res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+          claudeReply(res, answer);
         } else {
           for (const choice of [
             { index: 0, delta: { content: answer }, finish_reason: null },
@@ -181,6 +186,10 @@ for (const { cliId, bin } of nativeChecks) {
         const evidence = JSON.stringify({ targets: [{ content: 'k'.repeat(145_000) }] });
         await expect(analyzerFor(config, bot, dataDir).analyze('Review only', evidence, AbortSignal.timeout(15_000)))
           .resolves.toBe('{"edits":[]}');
+        if (process.platform === 'darwin') {
+          await expect(analyzerFor({ kind: 'isolated-cli' }, bot, dataDir).analyze('Review only', evidence, AbortSignal.timeout(5000)))
+            .rejects.toThrow('isolated_cli_custom_login');
+        }
         expect(requests).toHaveLength(1);
         expect(requests[0]!.auth).toBe('Bearer fixture-key');
         expect(requests[0]!.body.tools ?? []).toEqual([]);
@@ -255,3 +264,34 @@ for line in sys.stdin:
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+it.skipIf(process.platform !== 'darwin' || !process.env.BOTMUX_ONCALL_NATIVE_CLAUDE)(
+  'keeps Claude OAuth available in an isolated profile and scans large event streams', async () => {
+    const { inspectDarwinBinary, runDarwinClaude } = await import('../src/services/oncall-improvement/darwin-review.js');
+    const native = inspectDarwinBinary(process.env.BOTMUX_ONCALL_NATIVE_CLAUDE!);
+    const calls: unknown[] = [];
+    const server = createServer(async (req, res) => {
+      if (!req.url?.startsWith('/v1/messages?') && req.url !== '/v1/messages') { res.writeHead(404).end(); return; }
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      calls.push([req.headers.authorization, JSON.parse(Buffer.concat(chunks).toString()).tools ?? []]);
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      claudeReply(res, 'x'.repeat(155_000));
+      res.end();
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const env = { CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-fixture', NO_PROXY: '127.0.0.1',
+        ANTHROPIC_BASE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
+      const answer = await runDarwinClaude(() => ({ ...native, env }),
+        ['--print', '--tools', '', '--setting-sources', '', '--strict-mcp-config', '--no-session-persistence',
+          '--output-format', 'stream-json', '--verbose', '--disable-slash-commands'],
+        'fixture', AbortSignal.timeout(10_000), () => {},
+        text => JSON.parse(text.trim().split('\n').at(-1)!).result);
+      expect(answer.length).toBe(155_000);
+      expect(calls).toEqual([['Bearer sk-ant-oat01-fixture', []]]);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }, 15_000);

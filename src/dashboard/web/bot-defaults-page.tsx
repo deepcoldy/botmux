@@ -7007,6 +7007,15 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary, ren
         if (!current) return;
         if (result.ok && Array.isArray(result.body?.candidates) && Array.isArray(result.body?.proposals)) {
           setView(result.body);
+          // Resolve the default once, without changing stored analyzers or a draft edited while loading.
+          if (!bot.oncallSelfImprovement && !result.body.config && result.body.botCliEligible) {
+            const initial = initialDraft.current;
+            if (initial.analyzer.kind === 'isolated-cli') {
+              const preferred: OncallSelfImprovementConfig = { ...initial, analyzer: { kind: 'bot-cli', scope: 'current-bot' } };
+              initialDraft.current = preferred;
+              setDraft(current => current === initial ? preferred : current);
+            }
+          }
           setOwnerRequired(false);
           if (before && result.body.cursorExpired) setPages([]);
         } else {
@@ -7019,7 +7028,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary, ren
     void refresh();
     const timer = active ? setInterval(() => void refresh(), runPollingMs) : undefined;
     return () => { current = false; clearInterval(timer); };
-  }, [active, busy, before, browser, sendJson, url, onSummary, working, runPollingMs]);
+  }, [active, busy, before, browser, sendJson, url, onSummary, working, runPollingMs, bot.oncallSelfImprovement]);
 
   useEffect(() => {
     setPendingRun(null);
@@ -7729,7 +7738,14 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary, ren
               <summary>{tr('oncallBoard.details')}</summary><code>{latestRun.error}</code>
             </details>}
           </div>
-          {canSwitchToHttp && <div className="oncall-v2-actions">
+          {canSwitchToHttp && view?.botCliEligible && draft.analyzer.kind === 'isolated-cli' ? <div className="oncall-v2-actions">
+            <button type="button" className="btn-sm" data-action="switch-oncall-bot-analyzer" disabled={disabled}
+              onClick={() => {
+                setDraft({ ...draft, analyzer: { kind: 'bot-cli', scope: 'current-bot' } });
+                setAdvancedOpen(true);
+                onEditAnalyzer?.();
+              }}>{tr('botDefaults.oncallImproveCurrentBotCli')}</button>
+          </div> : canSwitchToHttp && <div className="oncall-v2-actions">
             <button type="button" className="btn-sm oncall-v2-amber" data-action="switch-oncall-http-analyzer"
               disabled={disabled} onClick={switchToHttpAnalyzer}>{tr('botDefaults.oncallImproveRunSwitchHttp')}</button>
           </div>}
