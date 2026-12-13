@@ -1682,6 +1682,51 @@ describe('plugin MCP Gateway', () => {
     }
   });
 
+  it('settles without scheduling another backoff when input ends during a failing authentication', async () => {
+    const path = join(home, 'g-auth-fail.sock');
+    writeFileSync(mcpGatewayAuthTokenPath(path), 'test-token');
+    const server = createServer();
+    let releaseAuth: (() => void) | undefined;
+    const authGate = new Promise<void>(resolve => { releaseAuth = resolve; });
+    server.on('connection', socket => {
+      void (async () => {
+        await authGate;
+        const ok = await acceptMcpGatewayHandshake(socket, 'wrong-token');
+        if (!ok) socket.destroy();
+      })();
+    });
+    server.listen(path);
+    await once(server, 'listening');
+
+    const input = new PassThrough();
+    const output = new PassThrough();
+    // A long backoff makes the old "sleep before re-checking settlement" path
+    // observable: without the settled early-return the relay cannot settle for
+    // ~5s after the failed attempt.
+    const relay = runReconnectingMcpRelay(path, {
+      input,
+      output,
+      env: { BOTMUX_MCP_RELAY_BACKOFF_MS: '5000', BOTMUX_MCP_RELAY_MAX_BACKOFF_MS: '5000' },
+    });
+    try {
+      await once(server, 'connection');
+      // Park the relay inside the authentication wait before ending input.
+      await new Promise(resolve => setTimeout(resolve, 50));
+      input.end();
+      releaseAuth?.();
+      const settledPromptly = await Promise.race([
+        relay.then(() => true),
+        new Promise<boolean>(resolve => setTimeout(() => resolve(false), 2000)),
+      ]);
+      expect(settledPromptly).toBe(true);
+    } finally {
+      releaseAuth?.();
+      input.end();
+      await relay.catch(() => undefined);
+      server.close();
+    }
+  }, 15_000);
+
   it('relay survives a Gateway host replacement: reconnects, replays initialize, flushes buffered requests', async () => {
     const sessionId = 'relay-reconnect-across-hosts';
     const customDataDir = join(home, 'custom-botmux', 'data');
