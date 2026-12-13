@@ -92,6 +92,7 @@
   "test/cross-chat-follow-thread-store.test.ts",
   "test/cross-chat-thread-binding.test.ts",
   "test/cursor-usage.test.ts",
+  "test/customization-rollback-failure.test.ts",
   "test/daemon-dash-link-route.test.ts",
   "test/daemon-ordinary-ingress-failure-notice.test.ts",
   "test/daemon-pinned-working-dir.test.ts",
