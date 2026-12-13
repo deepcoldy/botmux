@@ -54,7 +54,7 @@ import { isSlashSessionGone } from '../core-client.js';
 import type { WecomInboundMessage, WecomTemplateCard } from '../../protocol/types.js';
 import type { WecomAdmissionOutcome } from '../../contract/dashboard-dto.js';
 import type { Task, WecomBridgePolicy } from './types.js';
-import type { WecomBridge, WecomInflightMediaAdmission } from '../bridge.js';
+import type { WecomBridge, WecomInflightMediaAdmission, WecomPendingStopMarks } from '../bridge.js';
 
 export function admission(this: WecomBridge, outcome: WecomAdmissionOutcome, message: WecomInboundMessage): void {
   try {
@@ -152,7 +152,7 @@ function gatewayHandlesCommand(policy: WecomBridgePolicy, name: string): boolean
 export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promise<void> {
   const policy = this.policy();
   const message = wecomCommandMessage(inbound, name => gatewayHandlesCommand(policy, name));
-  const cancelledMention = stopBesideTheLane.call(this, message);
+  const fastStopKey = stopBesideTheLane.call(this, message);
   // Register before the lane wait: a stop must also cover a media message still
   // queued behind another user's download. The entry is removed on every settle.
   const admission: WecomInflightMediaAdmission | undefined = this.options.media
@@ -178,6 +178,9 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
     }
     const capability = this.capability(message, false);
     if (capability === 'denied') {
+      if (fastStopKey && rollbackFastPathStop(this, fastStopKey)) {
+        this.save();
+      }
       this.admission('denied', message);
       // 运行中 quiet 重试的 synthetic Worker 不重复发起授权请求/提示：首次受理
       // 已告知过拒绝原因，条件恢复后由下一次扫描重试。
@@ -328,11 +331,166 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
   const settled = admission
     ? queued.finally(() => { this.mediaAdmissions.delete(admission); })
     : queued;
-  // The lane's /stop command consumes this receipt for its reply; any other
-  // command that answered the same /stop leaves it, so drop it here.
-  return cancelledMention
-    ? settled.finally(() => { this.stopCancelledMentions.delete(cancelledMention); })
+  // The lane's /stop command consumes these receipts for its reply; any other
+  // outcome (denied, talk-permission refusal, other-member guard, halted,
+  // poisoned, duplicate) must still clear them so keys never leak in memory.
+  return fastStopKey
+    ? settled.finally(() => {
+      this.stopCancelledMentions.delete(fastStopKey);
+      this.stopCancelledAdmissions.delete(fastStopKey);
+      releasePendingStop(this, fastStopKey);
+    })
     : settled;
+}
+
+/** Whether `message` is allowed to run `/stop` under the current policy and grants. */
+function canRunStopCommand(bridge: WecomBridge, message: WecomInboundMessage): boolean {
+  const capability = bridge.capability(message, false);
+  return capability === 'operate'
+    || (capability === 'talk'
+      && (bridge.policy().canTalkDaemonCommands ?? WECOM_DEFAULT_TALK_COMMANDS).includes('/stop'));
+}
+
+/**
+ * Whether `task.stopRequested` is currently backed by an authoritative or
+ * still-authorized stop request. When `stopRequested` was set only by off-lane
+ * `/stop` fast paths still waiting in the lane, re-check their admission-time
+ * permission under current policy so a soon-to-be-denied `/stop` never triggers
+ * `core.interrupt` before the lane rolls it back.
+ */
+export function isTaskStopEffective(this: WecomBridge, task: Task): boolean {
+  if (!task.stopRequested) {
+    return false;
+  }
+  const pending = this.pendingTaskStops.get(task.streamId);
+  if (!pending) {
+    return true;
+  }
+  for (const stopKey of pending.stopKeys) {
+    const marks = this.pendingStopMarks.get(stopKey);
+    if (!marks || (canRunStopCommand(this, marks.message) && this.allowed(marks.message.userId))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether `stopKey` cancelled a peer mention hand-over: either in this process
+ * (`stopCancelledMentions`) or before a restart (persisted `cancelledByStopKey`
+ * on the cancelled mention receipt so redelivered `/stop` keeps combined copy).
+ */
+function stopCancelledMention(bridge: WecomBridge, stopKey: string): boolean {
+  if (bridge.stopCancelledMentions.has(stopKey)) {
+    return true;
+  }
+  return Object.values(bridge.state.native?.peerReceipts ?? {}).some(
+    receipt => receipt.operation === 'mention'
+      && receipt.status === 'cancelled'
+      && receipt.cancelledByStopKey === stopKey,
+  );
+}
+
+/** Confirm an authorized `/stop` on the lane: its fast-path marks are now authoritative. */
+function commitFastPathStop(bridge: WecomBridge, stopKey: string): void {
+  const marks = bridge.pendingStopMarks.get(stopKey);
+  if (!marks) {
+    return;
+  }
+  bridge.pendingStopMarks.delete(stopKey);
+  for (const taskId of marks.tasks) {
+    bridge.pendingTaskStops.delete(taskId);
+  }
+}
+
+/** Drop in-memory tracking for a `/stop` that settled without lane authorization or denial (halted/poisoned/duplicate). */
+function releasePendingStop(bridge: WecomBridge, stopKey: string): void {
+  const marks = bridge.pendingStopMarks.get(stopKey);
+  if (!marks) {
+    return;
+  }
+  bridge.pendingStopMarks.delete(stopKey);
+  for (const taskId of marks.tasks) {
+    const pending = bridge.pendingTaskStops.get(taskId);
+    if (!pending) {
+      continue;
+    }
+    pending.stopKeys.delete(stopKey);
+    if (!pending.stopKeys.size) {
+      bridge.pendingTaskStops.delete(taskId);
+    }
+  }
+}
+
+/**
+ * Roll back fast-path mutations recorded by `stopBesideTheLane` when the lane
+ * later denies `/stop` (policy changed, user blocked, or talk grant expired/revoked
+ * during the queue window). Returns true if durable state changed and needs `save()`.
+ */
+function rollbackFastPathStop(bridge: WecomBridge, stopKey: string): boolean {
+  bridge.stopCancelledMentions.delete(stopKey);
+  bridge.stopCancelledAdmissions.delete(stopKey);
+  const marks = bridge.pendingStopMarks.get(stopKey);
+  if (!marks) {
+    return false;
+  }
+  bridge.pendingStopMarks.delete(stopKey);
+  let stateChanged = false;
+  for (const taskId of marks.tasks) {
+    const pending = bridge.pendingTaskStops.get(taskId);
+    if (!pending) {
+      continue;
+    }
+    pending.stopKeys.delete(stopKey);
+    if (pending.stopKeys.size > 0) {
+      continue;
+    }
+    bridge.pendingTaskStops.delete(taskId);
+    const task = bridge.state.tasks[taskId];
+    if (!task || task.delivered || task.revoked) {
+      continue;
+    }
+    if (task.stopRequested) {
+      task.stopRequested = false;
+      stateChanged = true;
+    }
+    if (pending.locallySettled
+      && task.result === '任务已停止。'
+      && task.turnTerminalState === 'interrupted'
+      && task.terminalSeq === pending.locallySettled.terminalSeq) {
+      delete task.result;
+      delete task.turnTerminalState;
+      delete task.completedAt;
+      delete task.terminalSeq;
+      stateChanged = true;
+    }
+  }
+  for (const requestId of marks.mentionAdmissions) {
+    const mention = bridge.mentionAdmissions.get(requestId);
+    if (mention && mention.stopKey === stopKey) {
+      delete mention.stopKey;
+    }
+  }
+  const receipts = bridge.state.native?.peerReceipts;
+  if (receipts) {
+    for (const [requestId, prior] of marks.peerReceipts) {
+      const current = receipts[requestId];
+      if (current && current.status === 'cancelled' && current.cancelledByStopKey === stopKey) {
+        if (prior === undefined) {
+          delete receipts[requestId];
+        } else {
+          receipts[requestId] = prior;
+        }
+        stateChanged = true;
+      }
+    }
+  }
+  for (const mediaAdmission of marks.mediaAdmissions) {
+    if (mediaAdmission.stopKey === stopKey) {
+      delete mediaAdmission.stopKey;
+    }
+  }
+  return stateChanged;
 }
 
 /** What the user is told when the media of a message could not be taken. */
@@ -348,8 +506,10 @@ function mediaRefusal(error: unknown): string {
 
 /**
  * The `/stop` fast path, beside the lane. The lane handles the same message
- * later as a `/stop` command. Returns the key of this `/stop` when it
- * cancelled a peer's hand-over still being taken (stopCancelledMentions).
+ * later as a `/stop` command. Its permission check reflects admission-time
+ * policy (and grants); every task/receipt mark recorded here is tracked by
+ * `eventKey` and rolled back if the lane later denies `/stop`. Returns
+ * `eventKey` when this call owns fast-path state to clean up on settle.
  */
 function stopBesideTheLane(this: WecomBridge, message: WecomInboundMessage): string | undefined {
   // synthetic Worker 的 brief 可能恰好是 /stop 等文本，但它是任务内容不是命令。
@@ -361,6 +521,7 @@ function stopBesideTheLane(this: WecomBridge, message: WecomInboundMessage): str
     || this.poisoned
     || this.state.seen[eventKey]
     || this.state.tasks[eventKey]
+    || this.pendingStopMarks.has(eventKey)
     || message.text.trim().toLowerCase() !== '/stop') {
     return undefined;
   }
@@ -370,66 +531,110 @@ function stopBesideTheLane(this: WecomBridge, message: WecomInboundMessage): str
     && item.conversationId === message.conversationId;
   const candidates = [...this.mediaAdmissions].filter(item => !item.stopKey && sameChat(item));
   const route = this.routeForMessage(message);
-  const capability = this.capability(message, false);
-  // The gate the lane applies before its /stop command (talk permission covers
-  // only the commands configured for it): a /stop the lane will refuse with
-  // 「此操作需要管理权限。」 cancels nothing here either.
-  const mayStop = capability === 'operate'
-    || (capability === 'talk' && (this.policy().canTalkDaemonCommands ?? WECOM_DEFAULT_TALK_COMMANDS).includes('/stop'));
-  let cancelledMention: string | undefined;
-  if (mayStop) {
-    // Covers an off-lane peer hand-over parked in repository selection before
-    // its task exists. Matched on the stable chat+user tuple so a session-mode
-    // switch during the wait cannot separate the stop from the admission.
-    for (const [requestId, mention] of this.mentionAdmissions) {
-      if (!mention.stopKey && sameChat(mention)) {
-        mention.stopKey = eventKey;
-        cancelledMention = eventKey;
-        // Durable before anything says so: the lane answers this /stop with
-        // 「已停止…」 at once, and a restart before the admission wakes must not
-        // let a retry of the same request id be taken.
-        (this.state.native!.peerReceipts ??= {})[requestId] = {
-          ...mention.receipt,
-          status: 'cancelled',
-          operation: 'mention',
-          at: Date.now(),
-        };
-      }
-    }
-    if (cancelledMention) {
-      this.stopCancelledMentions.add(cancelledMention);
-      this.save();
+  // Admission-time check aligned with the lane's /stop gate; if policy or grant
+  // changes before the lane job executes, rollbackFastPathStop undoes any marks
+  // recorded below.
+  const mayStop = canRunStopCommand(this, message);
+  if (!mayStop) {
+    return undefined;
+  }
+  const marks: WecomPendingStopMarks = {
+    message,
+    tasks: new Set(),
+    peerReceipts: new Map(),
+    mentionAdmissions: new Set(),
+    mediaAdmissions: new Set(),
+  };
+  let cancelledMention = false;
+  // Covers an off-lane peer hand-over parked in repository selection before
+  // its task exists. Matched on the stable chat+user tuple so a session-mode
+  // switch during the wait cannot separate the stop from the admission.
+  for (const [requestId, mention] of this.mentionAdmissions) {
+    if (!mention.stopKey && sameChat(mention)) {
+      const prior = this.state.native!.peerReceipts?.[requestId];
+      marks.peerReceipts.set(requestId, prior ? { ...prior } : undefined);
+      marks.mentionAdmissions.add(requestId);
+      mention.stopKey = eventKey;
+      cancelledMention = true;
+      // Durable before anything says so: the lane answers this /stop with
+      // 「已停止…」 at once, and a restart before the admission wakes must not
+      // let a retry of the same request id be taken.
+      (this.state.native!.peerReceipts ??= {})[requestId] = {
+        ...mention.receipt,
+        status: 'cancelled',
+        operation: 'mention',
+        at: Date.now(),
+        cancelledByStopKey: eventKey,
+      };
     }
   }
-  if (candidates.length && mayStop) {
+  if (cancelledMention) {
+    this.stopCancelledMentions.add(eventKey);
+    try {
+      this.save();
+    } catch (error) {
+      this.stopCancelledMentions.delete(eventKey);
+      throw error;
+    }
+  }
+  if (candidates.length) {
     // Cancel every admission already received for this requester in this
     // conversation, whether still queued or currently downloading. Messages
     // received later are not in this snapshot and are unaffected.
     for (const admission of candidates) {
       admission.stopKey = eventKey;
       admission.controller.abort();
+      marks.mediaAdmissions.add(admission);
     }
-    // 不提前返回：同一发起者可能还有已在跑/排队的任务，下面一并标记；
-    // lane 的 stopCommand 会把取消媒体与停止任务合并进一条回执。
+    // 不提前返回：同一发起者可能还有已在跑/排队的任务（包括 off-lane 转交刚建出的
+    // 同用户活动任务），下面一并标记；lane 的 stopCommand 会合并进一条回执。
   }
-  // The lane refuses /stop for a talk user whose command list excludes it
-  // (the gate below); the fast path must not stop the task before that refusal.
-  if (!mayStop || !this.allowed(message.userId)) {
-    return cancelledMention;
-  }
-  const own = ownOpenTasks(this, route, message.userId);
-  for (const task of own) {
-    task.stopRequested = true;
-    if (!task.dispatchAttempted && !task.sessionId) {
-      // 统一收口：真实 /stop 提前写 result 后 tick 会跳过 dispatchTask 收尾，
-      // 必须在此写全 interrupted + completedAt + terminalSeq，否则工单误判 done。
-      this.settleLocalTerminal(task, '任务已停止。', 'interrupted');
+  if (this.allowed(message.userId)) {
+    const own = ownOpenTasks(this, route, message.userId);
+    for (const task of own) {
+      const existingPending = this.pendingTaskStops.get(task.streamId);
+      if (!task.stopRequested) {
+        const settleNow = !task.dispatchAttempted && !task.sessionId;
+        const wasUnsettled = settleNow
+          && task.result === undefined
+          && task.turnTerminalState === undefined
+          && task.terminalSeq === undefined;
+        task.stopRequested = true;
+        if (settleNow) {
+          // 统一收口：真实 /stop 提前写 result 后 tick 会跳过 dispatchTask 收尾，
+          // 必须在此写全 interrupted + completedAt + terminalSeq，否则工单误判 done。
+          this.settleLocalTerminal(task, '任务已停止。', 'interrupted');
+        }
+        this.pendingTaskStops.set(task.streamId, {
+          stopKeys: new Set([eventKey]),
+          ...(wasUnsettled ? { locallySettled: { terminalSeq: task.terminalSeq } } : {}),
+        });
+        marks.tasks.add(task.streamId);
+      } else if (existingPending) {
+        existingPending.stopKeys.add(eventKey);
+        marks.tasks.add(task.streamId);
+      }
+    }
+    if (own.length) {
+      try {
+        this.save();
+      } catch (error) {
+        this.stopCancelledMentions.delete(eventKey);
+        for (const taskId of marks.tasks) {
+          const pending = this.pendingTaskStops.get(taskId);
+          if (pending) {
+            pending.stopKeys.delete(eventKey);
+            if (!pending.stopKeys.size) {
+              this.pendingTaskStops.delete(taskId);
+            }
+          }
+        }
+        throw error;
+      }
     }
   }
-  if (own.length) {
-    this.save();
-  }
-  return cancelledMention;
+  this.pendingStopMarks.set(eventKey, marks);
+  return eventKey;
 }
 
 /** A message from someone without access: record a talk-permission request and tell who can approve it, once. */
@@ -606,6 +811,9 @@ const INBOUND_COMMANDS: readonly InboundCommand[] = [
         && !(this.policy().canTalkDaemonCommands ?? WECOM_DEFAULT_TALK_COMMANDS).includes(ctx.command ?? '');
     },
     async handle(ctx) {
+      if (ctx.command === '/stop') {
+        rollbackFastPathStop(this, ctx.key);
+      }
       await saveThenReply.call(this, ctx, '此操作需要管理权限。');
       return true;
     },
@@ -625,12 +833,13 @@ const INBOUND_COMMANDS: readonly InboundCommand[] = [
     when(ctx) {
       return ctx.command === '/stop' && !!ctx.active && ctx.active.message.userId !== ctx.message.userId
         && !ownOpenTasks(this, ctx.route, ctx.message.userId).length
-        && !this.stopCancelledAdmissions.has(messageKey(this, ctx.message));
+        && !this.stopCancelledAdmissions.has(ctx.key);
     },
     async handle(ctx) {
+      commitFastPathStop(this, ctx.key);
       // The same /stop may also have cancelled this requester's parked hand-over;
       // the generic stopCommand never runs on this branch, so say so here too.
-      const mentionStopped = this.stopCancelledMentions.has(messageKey(this, ctx.message));
+      const mentionStopped = stopCancelledMention(this, ctx.key);
       await saveThenReply.call(this, ctx, mentionStopped
         ? '当前任务由其他成员发起，请由发起人停止任务。已停止其他机器人转交过来的请求。'
         : '当前任务由其他成员发起，请由发起人停止任务。');
@@ -807,13 +1016,15 @@ function ownOpenTasks(bridge: WecomBridge, route: string, userId: string): Task[
 
 /** `/stop` from the requester, on the lane: stop the requester's tasks of the route, interrupting the turns they have. */
 async function stopCommand(this: WecomBridge, ctx: InboundContext): Promise<void> {
+  const stopKey = ctx.key;
+  commitFastPathStop(this, stopKey);
   const stopping = ownOpenTasks(this, ctx.route, ctx.message.userId);
   this.admission('command', ctx.message);
   this.save();
-  const stopKey = messageKey(this, ctx.message);
   // This very /stop cancelled a peer's hand-over still being taken
   // (stopBesideTheLane): the hand-over never becomes a task here.
-  const cancelledMention = this.stopCancelledMentions.delete(stopKey);
+  const cancelledMention = stopCancelledMention(this, stopKey);
+  this.stopCancelledMentions.delete(stopKey);
   // This very /stop cancelled a media message during its download, before its
   // task existed. It is independent of stopping the sender's existing tasks:
   // a download in flight does not mean there is no running task to stop.

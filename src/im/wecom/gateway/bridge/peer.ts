@@ -513,6 +513,7 @@ async function acceptMention(bridge: WecomBridge, input: NativePeerRequest): Pro
         status: 'cancelled',
         operation: 'mention',
         at: Date.now(),
+        cancelledByStopKey: admission.stopKey,
       };
       bridge.save();
       return refuseMention('cancelled');
@@ -608,5 +609,5 @@ export async function peerCall(
   if (task.revoked || !this.taskAllowed(task)) {
     throw new Error('wecom_peer_authority_changed');
   }
-  return task.stopRequested && operation === 'result' ? { ok: true, state: 'interrupted' } : response;
+  return this.isTaskStopEffective(task) && operation === 'result' ? { ok: true, state: 'interrupted' } : response;
 }
