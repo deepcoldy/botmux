@@ -536,3 +536,46 @@ describe('#4960-3: finite and future-bounded markTimeMs', () => {
     expect(q.pruneExpired(TTL, T + TTL + 1).map(t => t.turnId)).toEqual(['t-clock-jump']);
   });
 });
+
+describe('#4960-4: every TTL anchor timestamp is future-clamped', () => {
+  const T = Date.parse('2026-11-02T10:00:00Z');
+  const FAR_FUTURE = T + 3_600_000;
+
+  function headTurn(q: BridgeTurnQueue): Record<string, unknown> {
+    const queue = (q as unknown as { queue: Array<Record<string, unknown>> }).queue;
+    return queue[0];
+  }
+
+  it.each([
+    ['writeSettledAtMs'],
+    ['cliQueueReleasedAtMs'],
+    ['heldWhileBusyAtMs'],
+  ] as const)('clamps a far-future %s so the mark expires after one normal TTL', field => {
+    const q = new BridgeTurnQueue();
+    q.mark('t-anchor', undefined, T);
+    headTurn(q)[field] = FAR_FUTURE;
+
+    // The first sweep clamps the corrupt anchor to now and grants one fresh TTL.
+    expect(q.pruneExpired(TTL, T)).toEqual([]);
+    expect(headTurn(q)[field]).toBe(T);
+    expect(q.pruneExpired(TTL, T + TTL)).toEqual([]);
+    // Without the clamp Math.max would keep TTL start an hour in the future.
+    expect(q.pruneExpired(TTL, T + TTL + 1).map(t => t.turnId)).toEqual(['t-anchor']);
+  });
+
+  it('clamps a far-future writeHoldStartedAtMs so the 10-minute hold cap still fires', () => {
+    const q = new BridgeTurnQueue();
+    q.mark('t-hold-anchor', undefined, T);
+    q.holdForWrite('t-hold-anchor', undefined, T);
+    headTurn(q).writeHoldStartedAtMs = FAR_FUTURE;
+
+    // First sweep clamps the hold anchor to now; the hold is still active at T.
+    expect(q.pruneExpired(TTL, T)).toEqual([]);
+    expect(headTurn(q).writeHoldStartedAtMs).toBe(T);
+    // Cap boundary still shields; one millisecond past it the stale hold clears
+    // and the old mark (already past TTL) settles in the same sweep.
+    expect(q.pruneExpired(TTL, T + WRITE_IN_FLIGHT_HOLD_MAX_MS)).toEqual([]);
+    expect(q.pruneExpired(TTL, T + WRITE_IN_FLIGHT_HOLD_MAX_MS + 1).map(t => t.turnId))
+      .toEqual(['t-hold-anchor']);
+  });
+});
