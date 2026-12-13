@@ -446,6 +446,7 @@ import { TurnExecutionClock } from './services/turn-execution-clock.js';
 import { InputDeliveryEvidenceTracker, inputDeliveryObservedSessionIdAtSpawn } from './services/input-delivery-evidence.js';
 import {
   appendBridgeTurnJournalEntry,
+  BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS,
   BridgeRestoreGate,
   claimRetiredGenerationEntries,
   clearBridgeTurnJournal,
@@ -19334,8 +19335,10 @@ function tryRestoreInterruptedBridgeTurns(backgroundTasksCursor?: JsonlCursor): 
   if (!journalPath || !bridgeJsonlPath) return false;
   const entries = readBridgeTurnJournal(journalPath).filter(entry => !entry.pendingFinal);
   if (entries.length === 0) return false;
+  const restoreNowMs = Date.now();
   const restorable = selectRestorableBridgeTurns(entries, {
     currentJsonlPath: bridgeJsonlPath,
+    nowMs: restoreNowMs,
     liveCliStartedAtMs: bridgeLiveCliStartedAtMs,
   });
   if (bridgeLiveCliStartedAtMs !== undefined) {
@@ -19345,8 +19348,10 @@ function tryRestoreInterruptedBridgeTurns(backgroundTasksCursor?: JsonlCursor): 
     }
   }
   if (restorable.length !== entries.length) {
-    // Entries for rotated-away files or beyond the age cap can never restore —
-    // drop them now so they don't linger across future generations.
+    // Entries for rotated-away files or beyond the age cap can never restore;
+    // drop them now so they don't linger across future generations. Timestamps
+    // are NOT rewritten: the original mark stays the attribution/replay bound,
+    // and the queue gets a separate expiry anchor for future marks below.
     try { writeBridgeTurnJournal(journalPath, restorable); } catch { /* best-effort */ }
   }
   if (restorable.length === 0) return false;
@@ -19398,13 +19403,21 @@ function tryRestoreInterruptedBridgeTurns(backgroundTasksCursor?: JsonlCursor): 
   }
   for (const entry of restorable) {
     rememberTurnLinkRefMode(entry.turnId, entry.dispatchAttempt, entry.linkRefMode);
+    // Keep the original `markTimeMs` as the attribution/replay bound (the queue
+    // stores it verbatim and the cutoff below uses it). For a far-future stamp
+    // (clock jump) hand the queue a separate expiry anchor at restore time so
+    // strict FIFO TTL starts now instead of waiting for the wall clock — without
+    // rewriting the evidence boundary (#4960 R2 P2-1).
+    const expiryAnchorMs = entry.markTimeMs > restoreNowMs + BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS
+      ? restoreNowMs
+      : undefined;
     bridgeQueue.mark(
       entry.turnId,
       entry.fingerprint,
       entry.markTimeMs,
       entry.contentNormalized,
       entry.dispatchAttempt,
-      { restoredFromJournal: true, linkRefMode: entry.linkRefMode },
+      { restoredFromJournal: true, linkRefMode: entry.linkRefMode, ...(expiryAnchorMs !== undefined ? { expiryAnchorMs } : {}) },
     );
   }
   bridgeOffset = drained.newOffset;
@@ -21520,12 +21533,16 @@ function bridgeIngest(): void {
       // Only settle ordinary (non-durable) turns here: durable attempts keep
       // their acceptedInputTurns guard until turn_terminal / durable_expiry_ready.
       if (!t.isLocal && t.turnId && t.dispatchAttempt === undefined && typeof send === 'function') {
-        send({
-          type: 'turn_input_superseded',
-          turnId: t.turnId,
-          reason: 'bridge_mark_expired',
-          rememberTerminal: false,
-        });
+        try {
+          send({
+            type: 'turn_input_superseded',
+            turnId: t.turnId,
+            reason: 'bridge_mark_expired',
+            rememberTerminal: false,
+          });
+        } catch (err) {
+          log(`Bridge mark expiry notify failed (turnId=${t.turnId}): ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
       log(`Bridge mark expired (${Math.round(BRIDGE_PENDING_TURN_TTL_MS / 1000)}s without a matching jsonl user line, or held past the queue cap) (turnId=${t.turnId}) — dropped to prevent rotation-fallback scan loop.`);
     }
@@ -41202,7 +41219,7 @@ async function flushPending(): Promise<void> {
             msg !== logicalMsg ? msg : undefined,
           );
           if (bridgeTurnId && cliSubmissionInFlight?.item === item) {
-            bridgeQueue.holdForWrite(bridgeTurnId, item.dispatchAttempt);
+            bridgeQueue.holdForWrite(bridgeTurnId, item.dispatchAttempt, Date.now());
             cliSubmissionInFlight.bridgeTurnId = bridgeTurnId;
           }
         } else if (codexBridgeActive && !writeRpcEngine) {
