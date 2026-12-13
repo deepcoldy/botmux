@@ -3,7 +3,6 @@
  */
 import { createHash } from 'node:crypto';
 import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, statSync, type Stats } from 'node:fs';
-import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { logger } from '../utils/logger.js';
 import type { CliId } from '../adapters/cli/types.js';
@@ -12,9 +11,9 @@ import { findAidenLatestCheckpointByBotmuxSessionId, findAidenLatestCheckpointBy
 import {
   __resetTranscriptResolverCacheForTest,
   cachedTranscriptPathLookup,
-  kimiEnvForBot,
   resolveSessionTranscriptPath,
   resolveSessionTranscriptPaths,
+  sessionCliEnv,
 } from '../services/transcript-resolver.js';
 import { scanJsonlBackward, scanJsonlFromFd, scanJsonlFromOffset, type JsonlCursor } from '../services/jsonl-cursor.js';
 import { estimateCostCny, type ResolvedModelPricing } from '../services/model-pricing.js';
@@ -27,6 +26,7 @@ import { __resetCodexCompactionCountForTest, readCodexCompactionCount } from '..
 import { readAntigravityTokenUsage } from '../services/antigravity-usage.js';
 import { antigravitySessionStateDir } from '../services/antigravity-acp-state.js';
 import { persistedScratchMappings, scratchViewPath } from '../services/scratch-host-view.js';
+import { piCodingAgentDir } from '../services/pi-transcript.js';
 import { readZcodeUsage } from '../services/zcode-usage.js';
 import { readZcodeSessionMarker, zcodeSessionDbPath } from '../services/zcode-session.js';
 import { readMinimaxUsageWithObservation } from '../services/minimax-usage.js';
@@ -131,6 +131,8 @@ export interface SessionTokenUsageQuery {
   sessionId: string;
   cliSessionId?: string;
   cwd?: string;
+  /** Host-side TraeX profile for the selected worker, when it differs from the daemon. */
+  traeHome?: string;
   /** Owning bot's Lark app id — lets the transcript resolver find sandboxed
    *  (CLI-data-redirected) bots' transcripts under BOT_HOME. */
   larkAppId?: string;
@@ -306,6 +308,10 @@ interface TokenUsageAggregate {
   /** Epoch ms of the transcript entry `latestContextUsage` came from (null when
    *  the entry carried no parseable timestamp). */
   latestContextAtMs: number | null;
+  /** Model/provider identity captured with the measurement (Pi and Kimi), not
+   *  the potentially later model recorded elsewhere in the transcript. */
+  latestContextModelId: string;
+  latestContextProvider: string;
   /** `system/compact_boundary` entries seen (Claude Code). Codex compactions are
    *  counted separately — see services/codex-compaction-count.ts. */
   compactions: number;
@@ -392,6 +398,8 @@ function newTokenUsageAggregate(): TokenUsageAggregate {
     latestCodexUsage: null,
     latestContextUsage: null,
     latestContextAtMs: null,
+    latestContextModelId: '',
+    latestContextProvider: '',
     compactions: 0,
     lineOrdinal: 0,
     lastCompactBoundaryOrdinal: 0,
@@ -522,19 +530,19 @@ function foldCocoLine(agg: TokenUsageAggregate, entry: any): void {
   agg.turns++;
 }
 
-/** Pi transcripts carry per-turn usage but no context window of their own;
- *  the window comes from ~/.pi/agent/models.json. Cache by mtime so the fold
- *  never re-reads a stable file (models.json is edited rarely). */
-const PI_MODELS_JSON_PATH = join(homedir(), '.pi', 'agent', 'models.json');
-
+/** Pi transcripts carry per-turn usage but no context window of their own.
+ *  The window comes from the SESSION's <profile>/models.json. Cache each
+ *  profile independently so one bot can never reuse another bot's catalog. */
 interface PiModelsCacheEntry {
   mtimeMs: number;
   size: number;
   contextByModelId: Map<string, number>;
   contextByProviderModel: Map<string, number>;
+  ambiguousBareIds: Set<string>;
 }
 
-let piModelsCache: (PiModelsCacheEntry & { ambiguousBareIds?: Set<string> }) | null = null;
+const piModelsCache = new Map<string, PiModelsCacheEntry>();
+const PI_MODELS_CACHE_MAX_ENTRIES = 32;
 
 interface PiModelsWindows {
   byBareId: Map<string, number>;
@@ -542,13 +550,14 @@ interface PiModelsWindows {
   ambiguousBareIds: Set<string>;
 }
 
-function readPiModelsContextWindows(): PiModelsWindows | null {
+function readPiModelsContextWindows(modelsPath: string): PiModelsWindows | null {
   try {
-    const st = statSync(PI_MODELS_JSON_PATH);
-    if (piModelsCache && piModelsCache.mtimeMs === st.mtimeMs && piModelsCache.size === st.size) {
-      return { byBareId: piModelsCache.contextByModelId, byProviderModel: piModelsCache.contextByProviderModel, ambiguousBareIds: piModelsCache.ambiguousBareIds ?? new Set() };
+    const st = statSync(modelsPath);
+    const cached = piModelsCache.get(modelsPath);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return { byBareId: cached.contextByModelId, byProviderModel: cached.contextByProviderModel, ambiguousBareIds: cached.ambiguousBareIds };
     }
-    const parsed = JSON.parse(readFileSync(PI_MODELS_JSON_PATH, 'utf-8')) as any;
+    const parsed = JSON.parse(readFileSync(modelsPath, 'utf-8')) as any;
     const contextByModelId = new Map<string, number>();
     const contextByProviderModel = new Map<string, number>();
     const ambiguousBareIds = new Set<string>();
@@ -575,7 +584,11 @@ function readPiModelsContextWindows(): PiModelsWindows | null {
       }
     }
     for (const id of ambiguousBareIds) contextByModelId.delete(id);
-    piModelsCache = { mtimeMs: st.mtimeMs, size: st.size, contextByModelId, contextByProviderModel, ambiguousBareIds };
+    if (piModelsCache.size >= PI_MODELS_CACHE_MAX_ENTRIES && !piModelsCache.has(modelsPath)) {
+      const oldest = piModelsCache.keys().next().value;
+      if (oldest !== undefined) piModelsCache.delete(oldest);
+    }
+    piModelsCache.set(modelsPath, { mtimeMs: st.mtimeMs, size: st.size, contextByModelId, contextByProviderModel, ambiguousBareIds });
     return { byBareId: contextByModelId, byProviderModel: contextByProviderModel, ambiguousBareIds };
   } catch {
     // models.json missing or unparseable: fall back to used-tokens-only context
@@ -585,41 +598,47 @@ function readPiModelsContextWindows(): PiModelsWindows | null {
 }
 
 /** Resolve a model's context window, tolerating pi's bare model ids as well as
- *  the "provider/model" and "model:variant" shapes used in configs. */
-function piModelContextWindow(modelId: string, provider?: string): number | undefined {
-  const windows = readPiModelsContextWindows();
+ *  the "provider/model" and "model:variant" shapes used in configs. A known
+ *  provider is an identity boundary: never borrow another provider's bare id. */
+function piModelContextWindow(modelId: string, provider: string | undefined, modelsPath: string): number | undefined {
+  if (!modelId) return undefined;
+  const windows = readPiModelsContextWindows(modelsPath);
   if (!windows) return undefined;
-  // Prefer the exact provider+model identity recorded in the transcript.
-  if (provider) {
-    const qualified = windows.byProviderModel.get(`${provider}/${modelId}`);
-    if (qualified !== undefined) return qualified;
-  }
-  if (windows.byBareId.has(modelId)) return windows.byBareId.get(modelId);
   const bare = modelId.includes('/') ? modelId.slice(modelId.lastIndexOf('/') + 1) : modelId;
-  if (provider) {
-    const qualifiedBare = windows.byProviderModel.get(`${provider}/${bare}`);
-    if (qualifiedBare !== undefined) return qualifiedBare;
-  }
-  if (windows.byBareId.has(bare)) return windows.byBareId.get(bare);
   const withoutVariant = bare.includes(':') ? bare.slice(0, bare.indexOf(':')) : bare;
-  if (withoutVariant !== bare) {
-    if (provider) {
-      const qualifiedNoVariant = windows.byProviderModel.get(`${provider}/${withoutVariant}`);
-      if (qualifiedNoVariant !== undefined) return qualifiedNoVariant;
+  if (provider) {
+    for (const candidate of new Set([modelId, bare, withoutVariant])) {
+      const qualified = windows.byProviderModel.get(`${provider}/${candidate}`);
+      if (qualified !== undefined) return qualified;
     }
-    if (windows.byBareId.has(withoutVariant)) return windows.byBareId.get(withoutVariant);
+    return undefined;
+  }
+  for (const candidate of new Set([modelId, bare, withoutVariant])) {
+    const unqualified = windows.byBareId.get(candidate);
+    if (unqualified !== undefined) return unqualified;
   }
   return undefined;
 }
 
-/** pi's usage is per-turn prompt-side totals; the latest measurement is the
- *  context gauge. The window (and therefore the percentage) comes from
- *  ~/.pi/agent/models.json when the model id can be resolved. */
-function buildPiContextUsage(usedTokens: number, modelId: string, provider?: string): SessionContextUsage {
-  const windowTokens = piModelContextWindow(modelId, provider);
-  if (!windowTokens) return { usedTokens };
-  const percentUsed = Math.round(Math.max(0, Math.min(1, usedTokens / windowTokens)) * 100);
-  return { usedTokens, windowTokens, percentUsed };
+/** Add the window only after the session's own profile and the measurement's
+ *  provider/model identity are both known. The cached aggregate itself carries
+ *  usedTokens only, so switching profiles cannot reuse a previously added window. */
+function withPiContextWindow(read: UsageReadResult, modelsPath: string | undefined): UsageReadResult {
+  const used = read.agg.latestContextUsage?.usedTokens;
+  if (!used || used <= 0 || !modelsPath) return read;
+  const windowTokens = piModelContextWindow(
+    read.agg.latestContextModelId,
+    read.agg.latestContextProvider || undefined,
+    modelsPath,
+  );
+  if (!windowTokens) return read;
+  const agg = cloneAggregate(read.agg);
+  agg.latestContextUsage = {
+    usedTokens: used,
+    windowTokens,
+    percentUsed: Math.round(Math.max(0, Math.min(1, used / windowTokens)) * 100),
+  };
+  return { ...read, agg };
 }
 
 /** Grok Build persists ACP updates. `turn_completed.usage` is an exact
@@ -694,6 +713,7 @@ function foldKimiLine(agg: TokenUsageAggregate, entry: any): void {
       if (tokens > 0) {
         agg.latestContextUsage = { usedTokens: tokens };
         agg.latestContextAtMs = num(entry.time) > 0 ? num(entry.time) : null;
+        agg.latestContextModelId = agg.model;
       }
       return;
     }
@@ -747,7 +767,9 @@ function foldPiLine(agg: TokenUsageAggregate, seenMessageIds: Set<string>, entry
   // Synthetic/empty assistant records (e.g. around compaction) must not erase
   // the last native context measurement.
   if (contextTokens > 0) {
-    agg.latestContextUsage = buildPiContextUsage(contextTokens, typeof msg.model === 'string' ? msg.model : '', typeof msg.provider === 'string' ? msg.provider : '');
+    agg.latestContextUsage = { usedTokens: contextTokens };
+    agg.latestContextModelId = typeof msg.model === 'string' ? msg.model : '';
+    agg.latestContextProvider = typeof msg.provider === 'string' ? msg.provider : '';
     agg.latestContextAtMs = entryTimestampMs(entry) ?? entryTimestampMs(msg);
   }
   if (!agg.model && typeof msg.model === 'string') agg.model = msg.model;
@@ -922,7 +944,7 @@ export function __resetSessionUsageCachesForTest(): void {
   usageFileCache.clear();
   usageRecoveryCursor.clear();
   warnedOversizedUsageFiles.clear();
-  piModelsCache = null;
+  piModelsCache.clear();
   __resetCodexCompactionCountForTest();
   __resetTranscriptResolverCacheForTest();
 }
@@ -1622,7 +1644,13 @@ function readSessionUsage(q: SessionTokenUsageQuery): UsageReadResult | null {
   if (!resolved || !existsSync(resolved.path)) return null;
   const cached = readSessionTokenAggregateCached(resolved.path, usageKindForCli(q.cliId), { fresh: q.fresh });
   const read = cached ? { ...cached, transcriptPath: resolved.path } : cached;
-  if (q.cliId === 'kimi' && read) return withKimiContextWindow(read, kimiEnvForBot(q.larkAppId));
+  if (q.cliId === 'pi' && read) {
+    const profile = piCodingAgentDir(sessionCliEnv(q.sessionId, q.larkAppId), q.cwd);
+    return withPiContextWindow(read, profile ? join(profile, 'models.json') : undefined);
+  }
+  if (q.cliId === 'kimi' && read) {
+    return withKimiContextWindow(read, sessionCliEnv(q.sessionId, q.larkAppId), q.cwd);
+  }
   if (q.cliId !== 'grok' || !read) return read;
   // signals.json is a small rewritten snapshot beside updates.jsonl. Read it
   // on every card refresh: the append-only JSONL cache may legitimately be
@@ -1678,11 +1706,15 @@ function readSessionUsage(q: SessionTokenUsageQuery): UsageReadResult | null {
 }
 
 /** Kimi's context window is per model in its config.toml; read it on every
- *  refresh (small file) so a model switch is reflected immediately. */
-function withKimiContextWindow(read: UsageReadResult, env: NodeJS.ProcessEnv): UsageReadResult {
+ *  refresh (small file) so the model captured WITH the measurement is reflected. */
+function withKimiContextWindow(
+  read: UsageReadResult,
+  env: NodeJS.ProcessEnv,
+  workingDir?: string,
+): UsageReadResult {
   const used = read.agg.latestContextUsage?.usedTokens;
   if (!used || used <= 0) return read;
-  const windowTokens = readKimiModelContextWindow(read.agg.model || undefined, env);
+  const windowTokens = readKimiModelContextWindow(read.agg.latestContextModelId || undefined, env, workingDir);
   if (!windowTokens) return read;
   const agg = cloneAggregate(read.agg);
   agg.latestContextUsage = {

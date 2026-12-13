@@ -17,6 +17,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { config } from '../src/config.js';
+import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
 import {
   __resetSessionUsageCachesForTest,
   getSessionUsageWithContext,
@@ -145,6 +146,35 @@ function createMinimaxFixture(minimaxRoot: string, nativeSid: string, rows: Arra
   return dbPath;
 }
 
+function writePiModelsCatalog(profile: string, providers: Record<string, unknown>): void {
+  mkdirSync(profile, { recursive: true });
+  writeFileSync(join(profile, 'models.json'), JSON.stringify({ providers }));
+}
+
+function createPiUsageFixture(
+  nativeDir: string,
+  cliSessionId: string,
+  workDir: string,
+  input: { provider?: string; model: string; usedTokens: number; measuredAtMs: number },
+): void {
+  mkdirSync(nativeDir, { recursive: true });
+  writeFileSync(join(nativeDir, `2026-10-21T08-00-00_${cliSessionId}.jsonl`), [
+    JSON.stringify({ type: 'session', id: cliSessionId, cwd: workDir, timestamp: iso(0) }),
+    JSON.stringify({
+      type: 'message',
+      timestamp: new Date(input.measuredAtMs).toISOString(),
+      message: {
+        id: `pi-observe-${cliSessionId}`,
+        role: 'assistant',
+        ...(input.provider ? { provider: input.provider } : {}),
+        model: input.model,
+        usage: { input: input.usedTokens, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: input.usedTokens },
+      },
+    }),
+    '',
+  ].join('\n'));
+}
+
 async function runCliSnippet(source: string, env: NodeJS.ProcessEnv): Promise<{ status: number | null; stdout: string; stderr: string }> {
   const child = spawnTsEvalWithRepoImports(source, {
     cwd: process.cwd(),
@@ -176,6 +206,7 @@ beforeEach(() => {
   };
   __resetSessionUsageCachesForTest();
   resetMinimaxUsageCacheForTest();
+  __testOnly_resetBotRegistry();
 });
 
 afterEach(async () => {
@@ -189,6 +220,7 @@ afterEach(async () => {
   restoreEnvVar('TRAE_HOME', prevEnv.TRAE_HOME);
   __resetSessionUsageCachesForTest();
   resetMinimaxUsageCacheForTest();
+  __testOnly_resetBotRegistry();
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -470,6 +502,77 @@ describe('botmux observe native context for minimax, kimi, pi, and traex', () =>
     });
   });
 
+  it('Kimi: keeps the model identity captured with each measurement across a later model switch', () => {
+    const kimiHome = join(root, 'kimi-model-home');
+    mkdirSync(kimiHome, { recursive: true });
+    process.env.KIMI_CODE_HOME = kimiHome;
+    writeFileSync(join(kimiHome, 'config.toml'), [
+      '[models."model-a"]', 'max_context_size = 1000', '',
+      '[models."model-b"]', 'max_context_size = 2000', '',
+    ].join('\n'));
+    const sessionId = randomUUID();
+    const prompt = `<session_id>${sessionId}</session_id>\nmodel switch`;
+    const measuredAt = T0 + 46_000;
+    makeKimiSession(kimiHome, {
+      id: 'session_model_switch',
+      workDir: root,
+      lastPrompt: prompt,
+      records: [
+        wire.prompt(0, prompt),
+        wire.llmRequest('model-a'),
+        { type: 'token_counting.measured', agentId: 'main', tokens: 100, time: measuredAt },
+        // The new request has no measurement yet. It must not lend its window
+        // to the preceding model-a measurement.
+        wire.llmRequest('model-b'),
+      ],
+    });
+
+    const usage = getSessionUsageWithContext({ cliId: 'kimi', sessionId, cwd: root, fresh: true });
+    expect(usage.snapshot.context).toEqual({ usedTokens: 100, windowTokens: 1_000, percentUsed: 10 });
+    expect(usage.contextObservation).toEqual({ measuredAtMs: measuredAt, compactions: null, source: 'kimi-wire' });
+  });
+
+  it('Kimi: resolves a per-bot relative KIMI_CODE_HOME from the session cwd through Dashboard rows', () => {
+    const workDir = join(root, 'kimi-relative-work');
+    const kimiHome = join(workDir, 'kimi-home');
+    mkdirSync(kimiHome, { recursive: true });
+    delete process.env.KIMI_CODE_HOME;
+    writeFileSync(join(kimiHome, 'config.toml'), '[models."model-a"]\nmax_context_size = 1000\n');
+    const sessionId = 'kimi-relative-home';
+    const prompt = `<session_id>${sessionId}</session_id>\nrelative home`;
+    const measuredAt = T0 + 47_000;
+    makeKimiSession(kimiHome, {
+      id: 'session_relative',
+      workDir,
+      lastPrompt: prompt,
+      records: [
+        wire.prompt(0, prompt),
+        wire.llmRequest('model-a'),
+        { type: 'token_counting.measured', agentId: 'main', tokens: 100, time: measuredAt },
+      ],
+    });
+    const larkAppId = 'cli_kimi_relative_home';
+    registerBot({
+      larkAppId, larkAppSecret: '', apiOnly: true, cliId: 'kimi', allowedUsers: [],
+      env: { KIMI_CODE_HOME: 'kimi-home' },
+    });
+    const query = { cliId: 'kimi' as const, sessionId, cwd: workDir, larkAppId, fresh: true };
+    const usage = getSessionUsageWithContext(query);
+    expect(usage.snapshot.context).toEqual({ usedTokens: 100, windowTokens: 1_000, percentUsed: 10 });
+    expect(usage.contextObservation).toEqual({ measuredAtMs: measuredAt, compactions: null, source: 'kimi-wire' });
+
+    const row = composeRowFromActive(makeDaemonSession({
+      cliId: 'kimi', sessionId, workingDir: workDir, larkAppId,
+    }), { fresh: true });
+    expect(row.contextUsage).toEqual({
+      usedTokens: 100,
+      windowTokens: 1_000,
+      compactions: null,
+      measuredAt,
+      source: 'kimi-wire',
+    });
+  });
+
   it('Pi: reads real Pi session JSONL timestamps (top-level ISO & nested message epoch) and models.json window end-to-end', async () => {
     const workDir = join(root, 'pi-repo');
     const piSessionDir = join(root, 'pi-sessions');
@@ -594,6 +697,81 @@ describe('botmux observe native context for minimax, kimi, pi, and traex', () =>
     });
   });
 
+  it('Pi: reads the session profile models.json instead of a conflicting daemon-global catalog', async () => {
+    const workDir = join(root, 'pi-profile-work');
+    const nativeDir = join(root, 'pi-profile-native');
+    const globalHome = join(root, 'pi-profile-global-home');
+    const globalProfile = join(globalHome, '.pi', 'agent');
+    const sessionProfile = join(root, 'pi-session-profile');
+    mkdirSync(workDir, { recursive: true });
+    writePiModelsCatalog(globalProfile, { team: { models: [{ id: 'shared', contextWindow: 999_999 }] } });
+    writePiModelsCatalog(sessionProfile, { team: { models: [{ id: 'shared', contextWindow: 200_000 }] } });
+    const sessionId = randomUUID();
+    const cliSessionId = randomUUID();
+    const measuredAtMs = T0 + 56_000;
+    createPiUsageFixture(nativeDir, cliSessionId, workDir, {
+      provider: 'team', model: 'shared', usedTokens: 51_000, measuredAtMs,
+    });
+    piPersistentTranscriptDir(config.session.dataDir, sessionId, nativeDir, false);
+
+    const child = await runCliSnippet(
+      `import { getSessionUsageWithContext } from './src/core/cost-calculator.js';
+       const res = getSessionUsageWithContext({
+         cliId: 'pi', sessionId: ${JSON.stringify(sessionId)}, cliSessionId: ${JSON.stringify(cliSessionId)},
+         cwd: ${JSON.stringify(workDir)}, fresh: true,
+       });
+       process.stdout.write(JSON.stringify(res));`,
+      {
+        ...process.env,
+        HOME: globalHome,
+        PI_CODING_AGENT_DIR: sessionProfile,
+        SESSION_DATA_DIR: config.session.dataDir,
+      },
+    );
+    expect(child.status, child.stderr).toBe(0);
+    const result = JSON.parse(child.stdout);
+    expect(result.snapshot.context).toEqual({ usedTokens: 51_000, windowTokens: 200_000, percentUsed: 26 });
+    expect(result.contextObservation).toEqual({ measuredAtMs, compactions: null, source: 'pi-jsonl' });
+  });
+
+  it('Pi: withholds the window when only another provider declares the same bare model id', async () => {
+    const workDir = join(root, 'pi-provider-work');
+    const nativeDir = join(root, 'pi-provider-native');
+    const globalHome = join(root, 'pi-provider-global-home');
+    const globalProfile = join(globalHome, '.pi', 'agent');
+    const sessionProfile = join(root, 'pi-provider-session-profile');
+    mkdirSync(workDir, { recursive: true });
+    const catalog = { other: { models: [{ id: 'shared', contextWindow: 1_000 }] } };
+    writePiModelsCatalog(globalProfile, catalog);
+    writePiModelsCatalog(sessionProfile, catalog);
+    const sessionId = randomUUID();
+    const cliSessionId = randomUUID();
+    const measuredAtMs = T0 + 57_000;
+    createPiUsageFixture(nativeDir, cliSessionId, workDir, {
+      provider: 'team', model: 'shared', usedTokens: 100, measuredAtMs,
+    });
+    piPersistentTranscriptDir(config.session.dataDir, sessionId, nativeDir, false);
+
+    const child = await runCliSnippet(
+      `import { getSessionUsageWithContext } from './src/core/cost-calculator.js';
+       const res = getSessionUsageWithContext({
+         cliId: 'pi', sessionId: ${JSON.stringify(sessionId)}, cliSessionId: ${JSON.stringify(cliSessionId)},
+         cwd: ${JSON.stringify(workDir)}, fresh: true,
+       });
+       process.stdout.write(JSON.stringify(res));`,
+      {
+        ...process.env,
+        HOME: globalHome,
+        PI_CODING_AGENT_DIR: sessionProfile,
+        SESSION_DATA_DIR: config.session.dataDir,
+      },
+    );
+    expect(child.status, child.stderr).toBe(0);
+    const result = JSON.parse(child.stdout);
+    expect(result.snapshot.context).toEqual({ usedTokens: 100 });
+    expect(result.contextObservation).toEqual({ measuredAtMs, compactions: null, source: 'pi-jsonl' });
+  });
+
   it('TraeX: reads real rollout JSONL with model_context_window and handles missing window gracefully', () => {
     const traeHome = join(root, 'trae-home');
     const dateDir = join(traeHome, 'cli', 'sessions', '2026', '10', '21');
@@ -690,6 +868,47 @@ describe('botmux observe native context for minimax, kimi, pi, and traex', () =>
       windowTokens: null,
       compactions: null,
       measuredAt: T0 + 75_000,
+      source: 'traex-jsonl',
+    });
+  });
+
+  it('TraeX: resolves a per-bot child TRAE_HOME through Dashboard row usage queries', () => {
+    const daemonHome = join(root, 'trae-daemon-home');
+    const childHome = join(root, 'trae-child-home');
+    const dateDir = join(childHome, 'cli', 'sessions', '2026', '10', '21');
+    mkdirSync(dateDir, { recursive: true });
+    process.env.TRAE_HOME = daemonHome;
+    const cliSessionId = randomUUID();
+    writeFileSync(join(dateDir, `rollout-2026-10-21T08-00-00-${cliSessionId}.jsonl`), [
+      JSON.stringify({
+        timestamp: iso(76),
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: { input_tokens: 1_000, output_tokens: 100 },
+            last_token_usage: { total_tokens: 500, input_tokens: 400, output_tokens: 100 },
+            model_context_window: 5_000,
+          },
+        },
+      }),
+      '',
+    ].join('\n'));
+    const larkAppId = 'cli_traex_child_home';
+    registerBot({
+      larkAppId, larkAppSecret: '', apiOnly: true, cliId: 'traex', allowedUsers: [],
+      env: { TRAE_HOME: childHome },
+    });
+
+    const row = composeRowFromActive(makeDaemonSession({
+      cliId: 'traex', sessionId: 'traex-child-home', cliSessionId, workingDir: root, larkAppId,
+    }), { fresh: true });
+    expect(row.tokenUsage).toMatchObject({ in: 1_000, out: 100 });
+    expect(row.contextUsage).toEqual({
+      usedTokens: 500,
+      windowTokens: 5_000,
+      compactions: null,
+      measuredAt: T0 + 76_000,
       source: 'traex-jsonl',
     });
   });

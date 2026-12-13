@@ -17,10 +17,11 @@ import { findCursorTranscriptByChatId } from './cursor-transcript.js';
 import { resolveAntigravityTranscriptPath } from './antigravity-transcript.js';
 import { antigravitySessionStateDir } from './antigravity-acp-state.js';
 import { findTraexRolloutBySessionId, findTraexSessionIdByBotmuxSessionId } from './traex-transcript.js';
+import { resolveTraexChildHome } from './traex-paths.js';
 import { findPiTranscriptBySessionId, piPreviousTranscriptDir } from './pi-transcript.js';
 import { findGrokUpdatesBySessionId } from './grok-transcript.js';
 import { findKimiWireBySessionId, findKimiWireForBotmuxSession, kimiSessionIndexStamp } from './kimi-transcript.js';
-import { isKimiSessionId } from '../adapters/cli/kimi-session.js';
+import { isKimiSessionId, resolveKimiHome } from '../adapters/cli/kimi-session.js';
 import { minimaxDataDirForBot } from './minimax-paths.js';
 import { atomcodeDataDir } from './atomcode-models.js';
 import {
@@ -41,19 +42,12 @@ import { botInjectedEnv, buildSessionChildEnv } from '../core/env-policy.js';
 /** Kimi path hits are re-validated after this long (see the `kimi` case). */
 const KIMI_PATH_HIT_TTL_MS = 30_000;
 
-/** The env a bot's Kimi runs with (a bot may relocate KIMI_CODE_HOME in its
- *  bots.json `env`), so usage reads the same data dir the worker spawned on. */
-export function kimiEnvForBot(larkAppId?: string): NodeJS.ProcessEnv {
-  if (!larkAppId) return process.env;
-  try { return botOneShotEnv(process.env, getBot(larkAppId).config); } catch { return process.env; }
-}
-
 /** The env a session's CLI launch uses to resolve its data/config dir
  *  (AtomCode `--data-dir`, Qoder `QODER_CONFIG_DIR`). A `/cli` selection (or
  *  native instance binding) skips the bot's env.set, while removals still
  *  apply. With no persisted launch facts, retain the bot-level one-shot
  *  fallback used by model probes and orphaned/legacy session lookups. */
-function sessionCliEnv(sessionId: string, larkAppId?: string): NodeJS.ProcessEnv {
+export function sessionCliEnv(sessionId: string, larkAppId?: string): NodeJS.ProcessEnv {
   if (!larkAppId) return process.env;
   try {
     const bot = getBot(larkAppId).config;
@@ -70,6 +64,13 @@ function sessionCliEnv(sessionId: string, larkAppId?: string): NodeJS.ProcessEnv
       ...botInjectedEnv(resolved.env, bot.envPolicy),
     };
   } catch { return process.env; }
+}
+
+/** The TRAE root used by this session's CLI child. Compose the same launch-
+ *  aware environment as the other native transcript readers, then preserve its
+ *  HOME fallback as well as an explicit TRAE_HOME override. */
+export function sessionTraexHome(sessionId: string, larkAppId?: string): string {
+  return resolveTraexChildHome({ baseEnv: sessionCliEnv(sessionId, larkAppId) });
 }
 
 export type TranscriptKind = 'claude' | 'codex' | 'coco' | 'cursor' | 'traex' | 'pi' | 'grok' | 'kimi' | 'antigravity' | 'minimax' | 'atomcode' | 'qoder-jsonl';
@@ -777,12 +778,12 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
       // rows and the like) ride the TTL. Wire-log misses are cached per log
       // size/mtime inside the lookup, so the repeated scan stays cheap.
       const kimiSid = q.cliSessionId && isKimiSessionId(q.cliSessionId) ? q.cliSessionId : undefined;
-      const kimiEnv = kimiEnvForBot(q.larkAppId);
+      const kimiEnv = sessionCliEnv(q.sessionId, q.larkAppId);
       const path = cachedTranscriptPathLookup(
-        `kimi:${q.sessionId}:${kimiSid ?? ''}:${q.cwd ?? ''}:${kimiEnv.KIMI_CODE_HOME ?? ''}:${kimiSessionIndexStamp(kimiEnv)}`,
+        `kimi:${q.sessionId}:${kimiSid ?? ''}:${q.cwd ?? ''}:${resolveKimiHome(kimiEnv, q.cwd)}:${kimiSessionIndexStamp(kimiEnv, q.cwd)}`,
         KIMI_PATH_HIT_TTL_MS,
         () => foundWrap(kimiSid
-          ? findKimiWireBySessionId(kimiSid, kimiEnv)
+          ? findKimiWireBySessionId(kimiSid, kimiEnv, q.cwd)
           : findKimiWireForBotmuxSession(q.sessionId, q.cwd, { env: kimiEnv }), v),
         { retryMiss: q.fresh, refreshHit: q.fresh },
       );
