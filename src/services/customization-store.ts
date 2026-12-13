@@ -314,7 +314,11 @@ function readRawRollbackToken(root: string): { status: 'ok'; token?: string } | 
   let raw: string;
   try {
     raw = readFileSync(fp, 'utf-8');
-  } catch {
+  } catch (err) {
+    // ENOENT is the natural state before the first commit (a rollback can be
+    // interrupted before state.json is created): treat it as "no token". Other
+    // read failures (EIO/EACCES) are ambiguous and must fail closed.
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return { status: 'ok', token: undefined };
     return { status: 'unreadable' };
   }
   try {

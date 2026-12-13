@@ -743,4 +743,26 @@ describe('rollbackToSnapshot failure atomicity (full history, oldest target)', (
     expect(existsSync(join(root, 'skills.pre-rollback'))).toBe(false);
     expect(readCustomizationState().promptOverrides?.zh?.['ai.routing.intro']).toBe('C1');
   });
+
+  it('treats a missing state.json (ENOENT, pre-first-commit) as no token and self-heals', () => {
+    // Natural scene: a marker from a rollback interrupted before its first
+    // state commit; state.json has never existed, there is no live/backup.
+    const root = customizationsRoot();
+    mkdirSync(root, { recursive: true });
+    expect(existsSync(join(root, 'state.json'))).toBe(false);
+    writeFileSync(join(root, 'skills-swap.json'), JSON.stringify({
+      tx: 'tx-no-state', targetId: 'snap_visible', hadLive: false, phase: 'prepared',
+    }));
+
+    // Must not fail closed on ENOENT: recovery resolves to absent-as-expected,
+    // removes the marker, and the first real write creates state.json.
+    expect(() => setPromptOverride('zh', 'ai.routing.intro', 'first')).not.toThrow();
+    invalidateCustomizationCache();
+    expect(existsSync(join(root, 'skills-swap.json'))).toBe(false);
+    expect(existsSync(join(root, 'state.json'))).toBe(true);
+    expect(readCustomizationState().promptOverrides?.zh?.['ai.routing.intro']).toBe('first');
+
+    // A second write still works (no permanent block).
+    expect(() => setPromptOverride('zh', 'ai.routing.intro', 'second')).not.toThrow();
+  });
 });
