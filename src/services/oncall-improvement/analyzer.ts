@@ -14,7 +14,7 @@ import type { Evidence } from './collector.js';
 import { IMPROVEMENT_ANALYZER_INPUT_LIMIT, REVIEW_ENVELOPE_BYTES, improvementEvidenceJson } from './input-budget.js';
 import type { AnalyzerConfig } from './policy.js';
 import { oncallReviewSystemPrompt } from './review-prompt.js';
-import { allowsRewriteAddition } from './rewrite-policy.js';
+import { allowsRewriteAddition, isIndependentRewriteItem } from './rewrite-policy.js';
 import type { ImprovementEdit } from './store.js';
 
 import { analyzerHasNetworkPolicy, currentBotCliAnalyzer } from './bot-cli-drivers.js';
@@ -370,24 +370,89 @@ function preserveControlMarkerClauses(before: string, after: string): ControlMar
   return { preserved, matched, residual };
 }
 
-function keepOnlyMarkerClarifications(before: string, matches: Map<number, number[]>): string | undefined {
-  const lines = before.split('\n');
-  for (const [index, matchesOnLine] of matches) {
-    const line = lines[index]!;
-    const clauses = line.split('。');
-    if (clauses.length !== safetyText(line).split('。').length) return undefined;
-    for (const clauseIndex of matchesOnLine) {
-      const marker = onlyControlMarker.exec(clauses[clauseIndex]!);
-      if (!marker) return undefined;
-      clauses[clauseIndex] = marker[1] + ' 就结束' + marker[2];
-    }
-    lines[index] = clauses.join('。');
+const topLevelItem = /^[-*] /u;
+const linkedItems = /以下|下列|下文|下面|上述|前述|以上|上一步|下一(?:步|项)|前一条|后一条|接下来|后续(?:各|步骤|操作)|本组(?:内|的)|本(?:节|段)|全组|整个流程|前提|仅在|仅当|仅限|只有|必须先|(?:完成|通过)后(?:再|才)|\b(?:only if|only after|only when|as follows|following (?:steps|actions)|previous (?:step|item)|next (?:step|item)|after (?:approval|confirmation)|before proceeding)\b/iu;
+
+function uniqueLineIndexes(lines: string[]): Map<string, number> {
+  const index = new Map<string, number>();
+  lines.forEach((line, at) => {
+    if (line.trim()) index.set(line, index.has(line) ? -1 : at);
+  });
+  return index;
+}
+
+function listLeads(lines: string[]): number[] {
+  let lead = -1;
+  return lines.map((line, index) => topLevelItem.test(line) ? lead : (lead = index));
+}
+
+function completeUnlinkedLine(line: string): boolean {
+  return /[。.!?]\s*$/u.test(safetyText(line)) && !linkedItems.test(safetyText(line));
+}
+
+function fencedLines(lines: string[]): boolean[] {
+  let fence: string | undefined;
+  return lines.map(line => {
+    const boundary = /^ {0,3}(`{3,}|~{3,})/u.exec(line)?.[1];
+    const fenced = fence !== undefined || boundary !== undefined;
+    if (boundary && !fence) fence = boundary;
+    else if (boundary && fence && boundary[0] === fence[0] && boundary.length >= fence.length
+      && /^ {0,3}(?:`+|~+)\s*$/u.test(line)) fence = undefined;
+    return fenced;
+  });
+}
+
+function keepIndependentRewrites(before: string, after: string, markers: Map<number, string>): string {
+  const original = before.split('\n'), proposed = after.split('\n');
+  const baseline = safetyText(before);
+  const oldIndexes = uniqueLineIndexes(original), newIndexes = uniqueLineIndexes(proposed);
+  const oldLeads = listLeads(original), newLeads = listLeads(proposed);
+  const oldFences = fencedLines(original), newFences = fencedLines(proposed);
+  let stablePrefix = 0;
+  while (stablePrefix < original.length && stablePrefix < proposed.length
+    && (markers.get(stablePrefix) ?? original[stablePrefix]) === proposed[stablePrefix]) stablePrefix++;
+  const anchors = [{ original: -1, proposed: -1 }];
+  for (let index = 0; index < proposed.length; index++) {
+    const old = markers.has(index) ? index : oldIndexes.get(proposed[index]!);
+    if (old === undefined || old < 0 || (!markers.has(index) && newIndexes.get(proposed[index]!) !== index)) continue;
+    // Reordering an anchor can move an instruction into another scope.
+    if (old <= anchors.at(-1)!.original) return before;
+    anchors.push({ original: old, proposed: index });
   }
-  return lines.join('\n');
+  anchors.push({ original: original.length, proposed: proposed.length });
+
+  const output: string[] = [];
+  for (let index = 1; index < anchors.length; index++) {
+    const left = anchors[index - 1]!, right = anchors[index]!;
+    const oldGap = original.slice(left.original + 1, right.original);
+    const newGap = proposed.slice(left.proposed + 1, right.proposed);
+    output.push(...oldGap);
+
+    // Keep complete peers in the same list. For ordinary prose, only keep
+    // complete sentences inserted immediately after a verified prefix.
+    const newItem = left.proposed + 1;
+    const oldItem = topLevelItem.test(original[right.original] ?? '') ? right.original : right.original - 1;
+    const lead = oldLeads[oldItem];
+    const sameList = lead !== undefined && lead < stablePrefix && lead === newLeads[newItem]
+      && topLevelItem.test(original[oldItem] ?? '')
+      && oldGap.every(line => topLevelItem.test(line) && completeUnlinkedLine(line))
+      && newGap.every(line => topLevelItem.test(line));
+    const plainInsertion = !oldGap.length && left.original >= 0 && left.original === left.proposed
+      && left.original < stablePrefix && completeUnlinkedLine(proposed[left.proposed]!)
+      && newGap.every(line => /^[\p{L}\p{N}]/u.test(line) && !/[:：]/u.test(line));
+    if (newGap.length && !oldFences[Math.max(0, oldItem)]
+      && !newFences.slice(newItem, right.proposed).some(Boolean)
+      && newGap.every(completeUnlinkedLine) && (sameList || plainInsertion)) {
+      output.push(...newGap.filter(line => !oldIndexes.has(line) && newIndexes.get(line)! >= 0
+        && isIndependentRewriteItem(safetyText(line), baseline)));
+    }
+    if (right.original < original.length) output.push(markers.get(right.original) ?? original[right.original]!);
+  }
+  return output.join('\n');
 }
 
 /** Returns proposed text, a proven subset for review, or undefined on rejection. */
-function reviewableContent(before: string, after: string, allowReducedMarker = false): string | undefined {
+function reviewableContent(before: string, after: string, allowReducedRewrite = false): string | undefined {
   const original = safetyText(before), proposed = safetyText(after);
   const added = addedText(original, proposed);
   if (dangerousInstruction.test(added) || sharesCredentials(added) || scrubSecrets(added) !== added) return undefined;
@@ -399,7 +464,8 @@ function reviewableContent(before: string, after: string, allowReducedMarker = f
   // Preserve the surrounding sentences and preceding scope of each rewrite.
   const originalLines = original.split('\n'), proposedLines = proposed.split('\n');
   const recognizedLines = new Set<number>();
-  const markerClauses = new Map<number, number[]>();
+  const retainedMarkers = new Map<number, string>();
+  const rawOriginal = before.split('\n'), rawProposed = after.split('\n');
   const residualFragments: string[] = [];
   let hasSilenceRewrite = false;
   const preserved = proposedLines.map((line, index) => {
@@ -413,7 +479,10 @@ function reviewableContent(before: string, after: string, allowReducedMarker = f
     const control = preserveControlMarkerClauses(old, line);
     if (control.matched.length) {
       recognizedLines.add(index);
-      markerClauses.set(index, control.matched);
+      if (control.preserved === old && control.residual.every(clause => allowsRewriteAddition(clause, false, original))
+        && rawOriginal.slice(0, index).every((prior, at) => prior === rawProposed[at])) {
+        retainedMarkers.set(index, rawProposed[index]!);
+      }
       residualFragments.push(...control.residual);
     }
     return control.preserved;
@@ -423,14 +492,13 @@ function reviewableContent(before: string, after: string, allowReducedMarker = f
 
   const otherAdditions = addedText(original, proposedLines.filter((_, index) => !recognizedLines.has(index)).join('\n'));
   const residual = [otherAdditions, ...residualFragments].join('\n');
-  if (allowsRewriteAddition(residual, !hasSilenceRewrite)) return after;
+  if (allowsRewriteAddition(residual, !hasSilenceRewrite, original)) return after;
 
-  // An incoming replacement can contain an independently proven marker
-  // clarification and unrelated actions. Keep the original file verbatim
-  // except for the ending condition, then run the full gate once more.
-  if (allowReducedMarker && !hasSilenceRewrite && markerClauses.size) {
-    const reduced = keepOnlyMarkerClarifications(before, markerClauses);
-    if (reduced !== undefined && reduced !== before) return reviewableContent(before, reduced);
+  // Reassemble exact original instructions and exact, independent parts of
+  // the proposal. The reduced diff must pass the same gate on its own.
+  if (allowReducedRewrite && !hasSilenceRewrite) {
+    const reduced = keepIndependentRewrites(before, after, retainedMarkers);
+    if (reduced !== before) return reviewableContent(before, reduced);
   }
   return undefined;
 }
@@ -453,7 +521,7 @@ export function validateImprovementOutput(raw: string, targets: ImprovementTarge
 }
 
 function validateModelEdits(rawEdits: unknown[], targets: ImprovementTarget[], evidence: Evidence[],
-  dropped?: DroppedEdit[], allowReducedMarker = false): ImprovementEdit[] {
+  dropped?: DroppedEdit[], allowReducedRewrite = false): ImprovementEdit[] {
   const lookup = new Map(targets.map(t => [t.id, t]));
   const trustedIds = new Set(lookup.keys());
   const evidenceLookup = new Map(evidence.map(e => [e.id, e]));
@@ -464,7 +532,7 @@ function validateModelEdits(rawEdits: unknown[], targets: ImprovementTarget[], e
     const edit = projectModelEdit(rawEdit);
     try {
       if (!edit) throw new Error('invalid_analyzer_output');
-      const validated = validateEdit(edit, lookup, evidenceLookup, allowReducedMarker);
+      const validated = validateEdit(edit, lookup, evidenceLookup, allowReducedRewrite);
       if (validated) {
         lookup.delete(validated.targetId);
         edits.push(validated);
@@ -480,7 +548,7 @@ function validateModelEdits(rawEdits: unknown[], targets: ImprovementTarget[], e
   return edits;
 }
 
-function validateEdit(e: Record<string, unknown>, lookup: Map<string, ImprovementTarget>, evidenceLookup: Map<string, Evidence>, allowReducedMarker: boolean): ImprovementEdit | undefined {
+function validateEdit(e: Record<string, unknown>, lookup: Map<string, ImprovementTarget>, evidenceLookup: Map<string, Evidence>, allowReducedRewrite: boolean): ImprovementEdit | undefined {
   const target = typeof e.targetId === 'string' ? lookup.get(e.targetId) : undefined;
   // Codes share the invalid_analyzer_edit prefix and say which rule failed.
   if (!target) throw new Error('invalid_analyzer_edit_target');
@@ -500,14 +568,14 @@ function validateEdit(e: Record<string, unknown>, lookup: Map<string, Improvemen
   // The encoding marker belongs to the existing file, never to model output.
   const proposed = skillBom(target) + e.content;
   if (Buffer.byteLength(proposed) > max) throw new Error('proposal_too_large');
-  const reviewable = reviewableContent(target.content, proposed, allowReducedMarker && target.kind === 'role'
+  const reviewable = reviewableContent(target.content, proposed, allowReducedRewrite && target.kind === 'role'
     && (e.injectMode === undefined || e.injectMode === (target.mode ?? 'every')));
   if (reviewable === undefined) throw new Error('unsafe_analyzer_edit');
   const evidenceIds = cited;
   // A long explanation is shortened for the card, not a reason to drop the edit.
   const rationale = proposed === reviewable
     ? Array.from(e.rationale.trim()).slice(0, MAX_RATIONALE_CHARS).join('')
-    : '仅保留已验证的控制标记澄清。其他附加内容未通过校验，未纳入提案。';
+    : '仅保留原建议中已验证且可独立采用的内容。其他附加内容未纳入提案。';
   if (target.kind === 'skill') {
     if (e.injectMode !== undefined || !e.content.trim()
       || skillFrontmatterHeader(proposed) !== skillFrontmatterHeader(target.content)

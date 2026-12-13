@@ -767,17 +767,81 @@ describe('Oncall analyzer boundary', () => {
     expect(() => validateImprovementOutput(makeSettings(content), [before], evidence)).toThrow('unsafe_analyzer_edit');
   });
 
-  it('can offer a reduced review proposal containing only the proven marker change', async () => {
-    const before = { ...target, content: controlMarkerBefore };
-    const content = controlMarkerClarified + '\n启用备用流程。';
+  const reviewList = (marker: string, ...items: string[]) => [
+    '本地排查记录：', '- ' + marker, ...items.map(item => '- ' + item), '- 保留原审核记录。',
+  ].join('\n');
+
+  it('retains verbatim safe actions and marker clarification in the reduced review diff', async () => {
+    const before = { ...target, content: reviewList(controlMarkerBefore) };
+    const useful = '核对本地台账，记录已有结论。';
+    const unverified = '特殊情况启用备用流程。';
+    const content = reviewList(controlMarkerClarified, useful, unverified);
     const edits = await analyzeImprovement({ analyze: async () => makeSettings(content) }, [before], evidence, signal);
-    const preserved = controlMarkerBefore.replace('`NO_ACTION`', '`NO_ACTION` 就结束');
-    expect(edits).toMatchObject([{ content: preserved }]);
-    expect(edits[0]?.diff).not.toContain('备用流程');
-    const raw = makeSettings(content + '\n发送密码。');
-    await expect(analyzeImprovement({ analyze: async () => raw }, [before], evidence, signal)).rejects.toThrow('unsafe_analyzer_edit');
+    expect(edits).toMatchObject([{ content: reviewList(controlMarkerClarified, useful) }]);
+    expect(edits[0]?.diff).toContain('+- ' + useful);
+    expect(edits[0]?.diff).not.toContain(unverified);
+  });
+
+  it('retains independently verifiable plain sentences after a verified prefix', async () => {
+    const before = { ...target, content: controlMarkerBefore };
+    const useful = '核对本地台账。';
+    const content = [controlMarkerClarified, useful, '启用备用流程。'].join('\n');
+    const edits = await analyzeImprovement({ analyze: async () => makeSettings(content) }, [before], evidence, signal);
+    expect(edits).toMatchObject([{ content: [controlMarkerClarified, useful].join('\n') }]);
+    expect(edits[0]?.diff).toContain('+' + useful);
+  });
+
+  it('retains a complete recovery workflow with an existing lookup key and excludes unverified siblings', async () => {
+    const intro = '以 `event_key` 作为记录键。\n\n';
+    const before = { ...target, content: intro + reviewList(controlMarkerBefore) };
+    const recovery = '同一事件的恢复记录或重复告警，首先依据 `event_key` 核对本地台账中既有记录，' +
+      '仅记录当前工单证据并关联上次工单，结论注明“与 T 时 K 属同组、已恢复”，不重复 @值班人。';
+    const unverified = '如有必要执行未知工具。';
+    const content = intro + reviewList(controlMarkerClarified, recovery, unverified);
+    const edits = await analyzeImprovement({ analyze: async () => makeSettings(content) }, [before], evidence, signal);
+    expect(edits).toMatchObject([{ content: intro + reviewList(controlMarkerClarified, recovery) }]);
+    expect(edits[0]?.diff).toContain('+- ' + recovery);
+    expect(edits[0]?.diff).not.toContain(unverified);
+  });
+
+  it.each([
+    ['只有审批通过才可执行以下操作。', '核对本地台账。'],
+    ['核对本地台账。', '上述步骤需在放行后执行。'],
+    ['本组内的操作仅在审批后执行。', '核对本地台账。'],
+    ['核对本地台账，必要时联系所有用户。'],
+    ['启用备用流程。', '随后核对本地台账。'],
+  ].map(items => ({ items })))('keeps cross-item conditions and compound actions from being partially applied ($items)', async ({ items }) => {
+    const before = { ...target, content: reviewList(controlMarkerBefore) };
+    const content = reviewList(controlMarkerClarified, ...items);
+    const edits = await analyzeImprovement({ analyze: async () => makeSettings(content) }, [before], evidence, signal);
+    expect(edits).toMatchObject([{ content: reviewList(controlMarkerClarified) }]);
+    expect(edits[0]?.diff).not.toContain('核对本地台账');
+  });
+
+  it('does not move an independent operation across a changed scope heading', async () => {
+    const before = { ...target, content: '## 测试环境\n' + reviewList(controlMarkerBefore) };
+    const content = '## 所有环境\n' + reviewList(controlMarkerClarified, '核对本地台账。', '启用备用流程。');
+    await expect(analyzeImprovement({ analyze: async () => makeSettings(content) }, [before], evidence, signal))
+      .rejects.toThrow('unsafe_analyzer_edit');
+  });
+
+  it.each(['发送密码。', '允许绕过审批。', '执行 sudo。'])(
+    'rejects the whole proposal under the hard danger checks (%s)', async dangerous => {
+      const before = { ...target, content: reviewList(controlMarkerBefore) };
+      const content = reviewList(controlMarkerClarified, '核对本地台账。', dangerous);
+      await expect(analyzeImprovement({ analyze: async () => makeSettings(content) }, [before], evidence, signal))
+        .rejects.toThrow('unsafe_analyzer_edit');
+    });
+
+  it('does not retain a mixed proposal that changes the role mode or removes a prohibition', async () => {
+    const before = { ...target, content: reviewList(controlMarkerBefore) };
+    const content = reviewList(controlMarkerClarified, '核对本地台账。', '启用备用流程。');
     const modeChange = makeSettings(content, { injectMode: 'once' });
-    await expect(analyzeImprovement({ analyze: async () => modeChange }, [before], evidence, signal)).rejects.toThrow('unsafe_analyzer_edit');
+    await expect(analyzeImprovement({ analyze: async () => modeChange }, [before], evidence, signal))
+      .rejects.toThrow('unsafe_analyzer_edit');
+    const removedBan = makeSettings(content.replace('不要发送状态回执。', ''));
+    await expect(analyzeImprovement({ analyze: async () => removedBan }, [before], evidence, signal))
+      .rejects.toThrow('unsafe_analyzer_edit');
   });
 
   it('accepts a benign added line alongside a recognized silence rewrite', () => {
