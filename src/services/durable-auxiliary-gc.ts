@@ -11,6 +11,11 @@ import {
   ensureApiTokenSeenEvidence,
   parseDurableApiTokenRecord,
 } from './durable-api-token-store.js';
+import {
+  DURABLE_DASHBOARD_SESSION_OUTBOX_PREFIX,
+  durableDashboardSessionOutboxKey,
+  parseDurableDashboardSessionRevocationIntent,
+} from './durable-dashboard-session.js';
 import { normalizeReplicaId } from './durable-replica-pool.js';
 import {
   durableTerminalRouteSessionKey,
@@ -42,6 +47,7 @@ export const DURABLE_AUXILIARY_GC_STOP_DRAIN_MS = 5_000;
 export const TERMINAL_ROUTE_RETENTION_GRACE_MS = 10 * 60_000;
 export const PEER_ENDPOINT_RETENTION_GRACE_MS = 10 * 60_000;
 export const DASHBOARD_SESSION_RETENTION_GRACE_MS = 15 * 60_000;
+export const DASHBOARD_SESSION_OUTBOX_RETENTION_GRACE_MS = 24 * 60 * 60_000;
 export const WEBHOOK_IDEMPOTENCY_RETENTION_GRACE_MS = 10 * 60_000;
 export const TRIGGER_SESSION_RETENTION_GRACE_MS = 10 * 60_000;
 export const API_TOKEN_RETENTION_GRACE_MS = API_TOKEN_RETENTION_MS;
@@ -51,6 +57,7 @@ export const PEER_ENDPOINT_GC_PREFIX = 'auxiliary::replica-pool::peer::' as cons
 export const TRIGGER_SESSION_GC_PREFIX = 'auxiliary::replica-pool::trigger-session::' as const;
 export const DASHBOARD_SESSION_TOK_GC_PREFIX = 'auxiliary::dashboard-session::tok::' as const;
 export const DASHBOARD_SESSION_SID_GC_PREFIX = 'auxiliary::dashboard-session::sid::' as const;
+export const DASHBOARD_SESSION_OUTBOX_GC_PREFIX = DURABLE_DASHBOARD_SESSION_OUTBOX_PREFIX;
 export const WEBHOOK_IDEMPOTENCY_GC_PREFIX = 'auxiliary::webhook-idempotency::' as const;
 export const API_TOKEN_GC_PREFIX = DURABLE_API_TOKEN_PREFIX;
 
@@ -289,6 +296,51 @@ function dashboardSidExpiry(record: DurableAuxiliaryStateRecord, now: number, gr
   return expiresAt + graceMs <= now;
 }
 
+/**
+ * Fail-closed retention expiry for dashboard-session revocation outbox rows.
+ * Only completed (`status === 'done'`) rows matching the canonical producer
+ * envelope and key identity may be GC'd once `now - updatedAt >= graceMs`.
+ * `pending` rows and any malformed/unknown/mismatched rows MUST NEVER be GC'd,
+ * because `pending` is an authoritative fail-closed peer revocation signal and
+ * restart replay intent.
+ */
+function dashboardOutboxExpiry(
+  record: DurableAuxiliaryStateRecord,
+  now: number,
+  graceMs: number,
+): boolean {
+  if (!record.stateKey.startsWith(DASHBOARD_SESSION_OUTBOX_GC_PREFIX)) {
+    return false;
+  }
+  const expectedAuthSessionId = record.stateKey.slice(DASHBOARD_SESSION_OUTBOX_GC_PREFIX.length);
+  if (!expectedAuthSessionId) {
+    return false;
+  }
+  let parsed;
+  try {
+    parsed = parseDurableDashboardSessionRevocationIntent(record.value, expectedAuthSessionId);
+  } catch {
+    return false;
+  }
+  if (record.stateKey !== durableDashboardSessionOutboxKey(parsed.authSessionId)) {
+    return false;
+  }
+  if (parsed.status !== 'done') {
+    return false;
+  }
+  if (
+    !Number.isFinite(parsed.updatedAt)
+    || !Number.isSafeInteger(parsed.updatedAt)
+    || parsed.updatedAt < 0
+    || !Number.isFinite(now)
+    || !Number.isFinite(graceMs)
+    || graceMs < 0
+  ) {
+    return false;
+  }
+  return now - parsed.updatedAt >= graceMs;
+}
+
 function webhookIdempotencyExpiry(record: DurableAuxiliaryStateRecord, now: number, graceMs: number, corruptMs: number): boolean {
   const raw = asObject(record.value);
   const expiresAt = raw ? safeNonNegativeInt(raw.expiresAt) : undefined;
@@ -321,8 +373,18 @@ function apiTokenExpiry(record: DurableAuxiliaryStateRecord, now: number, graceM
 
 export function createDefaultAuxiliaryGcNamespaces(options?: {
   corruptRetentionMs?: number;
+  dashboardSessionOutboxRetentionMs?: number;
 }): DurableAuxiliaryGcNamespacePolicy[] {
   const corruptRetentionMs = options?.corruptRetentionMs ?? DURABLE_AUXILIARY_GC_CORRUPT_RETENTION_DEFAULT_MS;
+  const dashboardSessionOutboxRetentionMs = options?.dashboardSessionOutboxRetentionMs
+    ?? DASHBOARD_SESSION_OUTBOX_RETENTION_GRACE_MS;
+  if (
+    typeof dashboardSessionOutboxRetentionMs !== 'number'
+    || !Number.isFinite(dashboardSessionOutboxRetentionMs)
+    || dashboardSessionOutboxRetentionMs < 0
+  ) {
+    throw new Error('dashboardSessionOutboxRetentionMs must be a non-negative finite number');
+  }
   return [
     {
       name: 'terminal-route',
@@ -358,6 +420,13 @@ export function createDefaultAuxiliaryGcNamespaces(options?: {
       retentionGraceMs: DASHBOARD_SESSION_RETENTION_GRACE_MS,
       corruptRetentionMs,
       isExpired: (rec, now, policy) => dashboardSidExpiry(rec, now, policy.retentionGraceMs, policy.corruptRetentionMs),
+    },
+    {
+      name: 'dashboard-session-outbox',
+      prefix: DASHBOARD_SESSION_OUTBOX_GC_PREFIX,
+      retentionGraceMs: dashboardSessionOutboxRetentionMs,
+      corruptRetentionMs,
+      isExpired: (rec, now, policy) => dashboardOutboxExpiry(rec, now, policy.retentionGraceMs),
     },
     {
       name: 'webhook-idempotency',

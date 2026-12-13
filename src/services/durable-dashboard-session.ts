@@ -235,7 +235,7 @@ export function parseDurableDashboardSessionIndex(
   };
 }
 
-interface DurableDashboardSessionRevocationIntent {
+export interface DurableDashboardSessionRevocationIntent {
   version: typeof DURABLE_DASHBOARD_SESSION_VERSION;
   type: 'botmux.dashboard-session.revocation-outbox';
   authSessionId: string;
@@ -247,7 +247,7 @@ interface DurableDashboardSessionRevocationIntent {
   sourceReplicaId?: string;
 }
 
-function parseDurableDashboardSessionRevocationIntent(
+export function parseDurableDashboardSessionRevocationIntent(
   value: unknown,
   expectedAuthSessionId?: string,
 ): DurableDashboardSessionRevocationIntent {
@@ -269,8 +269,11 @@ function parseDurableDashboardSessionRevocationIntent(
   if (raw.status !== 'pending' && raw.status !== 'done') {
     throw new Error('dashboard session revocation outbox status is invalid');
   }
-  const createdAt = Number(raw.createdAt);
-  const updatedAt = Number(raw.updatedAt);
+  if (typeof raw.createdAt !== 'number' || typeof raw.updatedAt !== 'number') {
+    throw new Error('dashboard session revocation outbox timestamps are invalid');
+  }
+  const createdAt = raw.createdAt;
+  const updatedAt = raw.updatedAt;
   if (!Number.isSafeInteger(createdAt) || createdAt < 0
       || !Number.isSafeInteger(updatedAt) || updatedAt < createdAt) {
     throw new Error('dashboard session revocation outbox timestamps are invalid');
