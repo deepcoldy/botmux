@@ -823,6 +823,45 @@ describe('executeThreadSlash AtomCode chat /compact guard wiring', () => {
     }
   });
 
+  it('resolves the cascade busy guard from bot config when a legacy session has no cliId', async () => {
+    const { replySpy } = setupBot({ cliId: 'atomcode' });
+    const ds = makeLiveSession('atomcode', { cliReady: true, lastScreenStatus: 'idle' });
+    // A legacy/restored session can lack both the launch snapshot and session cliId;
+    // the cascade's per-item re-check must still resolve AtomCode from bot config,
+    // matching the entry preflight and the delivery fence fallback.
+    (ds.session as { cliId?: string }).cliId = undefined;
+    registerDaemonSession(ds);
+
+    const savedTiming = {
+      idleTimeoutMs: cascadeTiming.idleTimeoutMs,
+      pollMs: cascadeTiming.pollMs,
+      busyGraceMs: cascadeTiming.busyGraceMs,
+    };
+    cascadeTiming.idleTimeoutMs = 40;
+    cascadeTiming.pollMs = 5;
+    cascadeTiming.busyGraceMs = 10;
+    const compactBusyText = translate('card.action.compact_busy', undefined, localeForBot(APP_ID));
+    const sendMock = ds.worker!.send as ReturnType<typeof vi.fn>;
+    try {
+      const handled = await __testOnly_executeThreadSlash(
+        threadSlashContext('om_atom_compact_cascade_nocliid', '/compact\n/compact'),
+      );
+      expect(handled).toBe(true);
+
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        const replies = JSON.stringify(replySpy.mock.calls);
+        if (sendMock.mock.calls.length >= 2 || replies.includes(compactBusyText)) break;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+
+      expect(sendMock).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(replySpy.mock.calls)).toContain(compactBusyText);
+    } finally {
+      Object.assign(cascadeTiming, savedTiming);
+    }
+  });
+
   it('routes an idle ready atomcode session through the real thread entry and fences cliReady', async () => {
     setupBot({ cliId: 'atomcode' });
     const ds = makeLiveSession('atomcode', { cliReady: true, lastScreenStatus: 'idle' });
