@@ -2013,6 +2013,22 @@ function observeContext(q: SessionTokenUsageQuery, read: UsageReadResult): Sessi
   return { measuredAtMs: roundedMeasuredAtMs, compactions: null, source: 'traex-jsonl' };
 }
 
+/** Upper-bound mtime of a SQLite database and its WAL sidecar. In WAL mode the
+ *  freshest committed rows can live only in `<db>-wal` while the main file's
+ *  mtime stays at the last checkpoint; reporting the main file alone can be
+ *  older than the measurement it is supposed to bound. Take the newest mtime
+ *  among the data-bearing files. Returns null when neither is stat-able. */
+function sqliteDataMtimeUpperBoundMs(dbPath: string): number | null {
+  let newest: number | null = null;
+  for (const candidate of [dbPath, `${dbPath}-wal`]) {
+    try {
+      const mtime = statSync(candidate).mtimeMs;
+      if (Number.isFinite(mtime) && mtime > 0) newest = newest === null ? mtime : Math.max(newest, mtime);
+    } catch { /* sidecar absent or unreadable: the main file still bounds it */ }
+  }
+  return newest;
+}
+
 function readMinimaxSessionUsage(q: SessionTokenUsageQuery): {
   snapshot: SessionUsageSnapshot;
   measuredAtMs?: number;
@@ -2025,10 +2041,7 @@ function readMinimaxSessionUsage(q: SessionTokenUsageQuery): {
   const costCny = snapshot?.tokens ? estimateCostCny(snapshot.tokens, q.pricing) : null;
   let measuredAtMs = result?.latestContextAtMs ?? null;
   if (measuredAtMs === null && resolved && snapshot?.context && snapshot.context.usedTokens > 0) {
-    try {
-      const mtime = statSync(resolved.path).mtimeMs;
-      if (Number.isFinite(mtime) && mtime > 0) measuredAtMs = mtime;
-    } catch { /* unknown */ }
+    measuredAtMs = sqliteDataMtimeUpperBoundMs(resolved.path);
   }
   return {
     snapshot: {
