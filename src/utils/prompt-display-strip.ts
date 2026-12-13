@@ -1,20 +1,20 @@
 /**
- * Paired (open … close) display blocks removed whole by the narrow title
- * cleaner. Keep this set narrow on purpose: it is the title/preview mirror of
- * the blocks that can lead an envelope-less prompt, not the full envelope set
- * (see {@link BOTMUX_ENVELOPE_TAGS}).
+ * The narrow title/preview cleaner's tag set. Kept deliberately small — it is
+ * the mirror of blocks that can lead an envelope-less prompt, not the full
+ * envelope set (see {@link BOTMUX_ENVELOPE_TAGS}).
+ *
+ * `attrs:false` mirrors the legacy literal opener (`<botmux_formatting>` with
+ * no attributes); `attrs:true` mirrors the legacy `<tag\b[^>]*>` opener (a
+ * word boundary after the name, then any characters up to `>`).
  */
-const DISPLAY_PAIRED_TAGS: ReadonlySet<string> = new Set([
-  'botmux_formatting',
-  'botmux_response_style',
-  'botmux_steward',
-  'cross_chat_reply_hint',
-]);
-
-/** Self-closing-only display blocks (`<tag … />`). */
-const DISPLAY_SELF_CLOSING_TAGS: ReadonlySet<string> = new Set([
-  'message_location',
-]);
+type DisplayTagSpec = { tag: string; attrs: boolean; form: 'paired' | 'self' };
+const DISPLAY_TAG_SPECS: readonly DisplayTagSpec[] = [
+  { tag: 'botmux_formatting', attrs: false, form: 'paired' },
+  { tag: 'botmux_response_style', attrs: false, form: 'paired' },
+  { tag: 'botmux_steward', attrs: true, form: 'paired' },
+  { tag: 'cross_chat_reply_hint', attrs: true, form: 'paired' },
+  { tag: 'message_location', attrs: true, form: 'self' },
+];
 
 /**
  * Strip botmux-internal prompt blocks from text that is shown back to a human
@@ -27,93 +27,59 @@ const DISPLAY_SELF_CLOSING_TAGS: ReadonlySet<string> = new Set([
  * strip removes the angle brackets but leaves the block's body in the visible
  * text, so the whole element (tags + body) must go.
  *
- * Linear O(N) cursor walk. The previous implementation chained lazy regexes
- * (`<tag>[\s\S]*?</tag>`); on a run of repeated UNCLOSED opens each opener
- * rescanned the whole tail for a close, which is O(N²) (measured ~1.6s at
- * 272k chars). A missing close marks that tag dead so later same-tag opens are
- * emitted verbatim without another tail scan. Malformed input only — every
- * block botmux itself renders is well-formed.
+ * Linear O(N) per-pattern removers chained in the SAME order as the legacy
+ * regex chain, preserving its opening boundaries (literal `<tag>` for
+ * formatting/response_style; `<tag\b[^>]*>` for the attribute-bearing tags)
+ * and element forms. The legacy lazy regexes were O(N²) on repeated UNCLOSED
+ * opens (each opener rescanned the tail for a close); here every search region
+ * is consumed by advancing the cursor, and a paired tag with no close anywhere
+ * ends that pass immediately. Malformed input only — every block botmux itself
+ * renders is well-formed.
  */
 export function stripBotmuxDisplayBlocks(text: string): string {
-  const out: string[] = [];
-  const dead = new Set<string>();
+  return DISPLAY_TAG_SPECS.reduce((acc, spec) => removeDisplayPattern(acc, spec), text);
+}
+
+function isWordChar(ch: string | undefined): boolean {
+  return ch !== undefined && /[A-Za-z0-9_]/.test(ch);
+}
+
+function removeDisplayPattern(text: string, spec: DisplayTagSpec): string {
+  const literal = `<${spec.tag}`;
+  const closeTag = `</${spec.tag}>`;
   const n = text.length;
-  let i = 0;
-  while (i < n) {
-    if (text[i] !== '<') {
-      out.push(text[i]!);
-      i++;
+  const out: string[] = [];
+  let cursor = 0; // start of the unprocessed tail
+  while (cursor < n) {
+    const openIdx = text.indexOf(literal, cursor);
+    if (openIdx === -1) { out.push(text.slice(cursor)); break; }
+    out.push(text.slice(cursor, openIdx)); // verbatim gap before this opener
+    const afterName = openIdx + literal.length; // char right after the tag name
+    if (!spec.attrs) {
+      // Legacy exact opener `<tag>` (no attributes).
+      if (text[afterName] !== '>') { out.push('<'); cursor = openIdx + 1; continue; }
+    } else if (isWordChar(text[afterName])) {
+      // Legacy `\b` boundary: `<tagX>` is not `<tag\b…>`.
+      out.push('<'); cursor = openIdx + 1; continue;
+    }
+    const gt = text.indexOf('>', afterName);
+    if (gt === -1) { out.push(text.slice(openIdx)); break; }
+    if (spec.form === 'self') {
+      // message_location matches only the self-closing `<tag … />` form.
+      if (text[gt - 1] === '/') { out.push(' '); cursor = gt + 1; }
+      else { out.push(text.slice(openIdx, gt + 1)); cursor = gt + 1; }
       continue;
     }
-    // Parse the tag name up to its first delimiter. Including '<' as a
-    // delimiter bounds the inner scan on runs of '<'.
-    let nameEnd = -1;
-    for (let j = i + 1; j < n; j++) {
-      const ch = text[j]!;
-      if (ch === '>' || ch === ' ' || ch === '\n' || ch === '\t' || ch === '\r' || ch === '/' || ch === '<') {
-        nameEnd = j;
-        break;
-      }
-    }
-    if (nameEnd === -1) {
-      out.push(text.slice(i));
-      break;
-    }
-    const delim = text[nameEnd]!;
-    if (delim === '<') {
-      out.push('<');
-      i++;
-      continue;
-    }
-    const tag = text.slice(i + 1, nameEnd);
-    const paired = DISPLAY_PAIRED_TAGS.has(tag);
-    const selfClosingTag = DISPLAY_SELF_CLOSING_TAGS.has(tag);
-    if ((!paired && !selfClosingTag) || dead.has(tag)) {
-      out.push('<');
-      i++;
-      continue;
-    }
-    const gt = text.indexOf('>', nameEnd);
-    if (gt === -1) {
-      out.push(text.slice(i));
-      break;
-    }
-    // A '<' inside the opening tag before its '>' means this is not a real
-    // opening tag (mirrors the old `[^>]*` attribute scan being bounded by '>').
-    const nextLt = text.indexOf('<', nameEnd);
-    if (nextLt !== -1 && nextLt < gt) {
-      out.push('<');
-      i++;
-      continue;
-    }
-    const selfClosing = text[gt - 1] === '/';
-    if (selfClosingTag) {
-      // message_location is only ever matched in its self-closing form.
-      if (selfClosing) {
-        out.push(' ');
-        i = gt + 1;
-      } else {
-        out.push('<');
-        i++;
-      }
-      continue;
-    }
-    // A paired tag written self-closing (`<tag … />`) is a complete element.
-    if (selfClosing) {
-      out.push(' ');
-      i = gt + 1;
-      continue;
-    }
-    const closeTag = `</${tag}>`;
     const closeIdx = text.indexOf(closeTag, gt + 1);
     if (closeIdx === -1) {
-      dead.add(tag);
-      out.push('<');
-      i++;
-      continue;
+      // No close after this opener, so no later opener can match either; emit
+      // the rest verbatim in one shot (avoids repeated tail scans).
+      out.push(text.slice(openIdx));
+      cursor = n;
+      break;
     }
     out.push(' ');
-    i = closeIdx + closeTag.length;
+    cursor = closeIdx + closeTag.length;
   }
   return out.join('');
 }

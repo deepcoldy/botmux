@@ -315,4 +315,51 @@ describe('narrow display strip stays linear on malformed repeated blocks', () =>
     expect(out).toContain('实际任务');
     expect(out).not.toContain('real pointer');
   });
+
+  // R3 P2-1: the hand-written walker re-ran an unbounded indexOf('>') from
+  // every opener sharing one far '>', which was still O(N^2) on
+  // `<tag … `.repeat(N) + '>'. Cover both self-closing and paired tags.
+  it.each([
+    ['message_location', '<message_location '],
+    ['cross_chat_reply_hint', '<cross_chat_reply_hint '],
+  ])('stays linear on a far shared > for %s', (_name, opener) => {
+    const evil = opener.repeat(160_000) + '>';
+    const started = performance.now();
+    const out = stripBotmuxDisplayBlocks(evil);
+    const elapsedMs = performance.now() - started;
+    // Fixed implementation is single-digit ms at ~3MB; the quadratic scanner
+    // took several seconds at this size on both Node and Bun.
+    expect(elapsedMs).toBeLessThan(2000);
+    expect(out).toHaveLength(evil.length); // no complete element -> verbatim
+  });
+});
+
+describe('narrow display strip preserves legacy opening-boundary semantics', () => {
+  // R3 P2-2: the linear rewrite must not narrow what the old regex chain
+  // removed. These malformed lookalikes are matched by the legacy `\b[^>]*`
+  // opener (colon / embedded '<' / vertical tab are all non-word boundary
+  // chars and allowed by `[^>]*`).
+  const normalized = (s: string) => stripBotmuxDisplayBlocks(s).replace(/\s+/g, ' ').trim();
+
+  it.each([
+    '<botmux_steward:foo>board guide</botmux_steward>task',
+    '<message_location:foo/>task',
+    '<botmux_steward x<y>secret</botmux_steward>task',
+    '<botmux_steward\v>secret</botmux_steward>task',
+  ])('strips legacy attribute opener shape: %s', (input) => {
+    expect(normalized(input)).toBe('task');
+  });
+
+  it('keeps the exact (attribute-less) opener requirement for formatting', () => {
+    // The legacy formatting regex is the literal `<botmux_formatting>` with no
+    // `[^>]*`, so an attribute-bearing opener is not a match.
+    const input = '<botmux_formatting x>fmt</botmux_formatting>z';
+    expect(stripBotmuxDisplayBlocks(input)).toBe(input);
+    expect(normalized('<botmux_formatting>fmt</botmux_formatting>z')).toBe('z');
+  });
+
+  it('respects the word boundary after the tag name', () => {
+    const input = '<botmux_stewardX>x</botmux_stewardX>keep';
+    expect(stripBotmuxDisplayBlocks(input)).toBe(input);
+  });
 });
