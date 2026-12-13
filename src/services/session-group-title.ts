@@ -67,9 +67,14 @@ export const ONE_SHOT_ARGV: Record<string, string[]> = {
   // title. A title call needs no tools, so never inherit bypass either way.
   'claude-code': ['claude', '-p', '--permission-mode', 'dontAsk'],
   codex: ['codex', 'exec', '--skip-git-repo-check'],
+  // Codex App uses the same underlying `codex` binary (`generateCodexAppThreadTitle`
+  // for session/group titles, `codex exec` for one-shot task-routing matcher).
+  'codex-app': ['codex', 'exec', '--skip-git-repo-check'],
   // TRAE CLI is a codex fork — same exec surface and bare-answer stdout.
   traex: ['traex', 'exec', '--skip-git-repo-check'],
   opencode: ['opencode', 'run'],
+  // OpenCode 2.0 keeps the `run` subcommand for non-interactive one-shot prompts.
+  opencode2: ['opencode2', 'run'],
   antigravity: ['agy', '-p'],
   grok: ['grok', '-p'],
   // pi / oh-my-pi share the same `-p`/`--print` non-interactive print mode —
@@ -86,6 +91,10 @@ export const ONE_SHOT_ARGV: Record<string, string[]> = {
   // writing session state, `--no-tools` exposes no tools/MCP/skills,
   // `--no-telemetry` suppresses telemetry, and `--dev` disables auto-update.
   atomcode: ['atomcode', '--ephemeral', '--no-tools', '--no-telemetry', '--dev', '-p'],
+  // CodeBuddy Code (`@tencent-ai/codebuddy-code`): Claude-style `-p` print mode
+  // with `--tools ""` disabling built-in tools; trailing `--` terminates option
+  // parsing so variadic `--tools` cannot swallow the appended prompt argument.
+  codebuddy: ['codebuddy', '-p', '--tools', '', '--'],
 };
 
 /** One in-flight title job per chat — birth and the heal-on-activity path
@@ -310,14 +319,18 @@ export async function generateOneShotTitle(opts: {
   maxLen: number;
   logTag: string;
   model?: string;
+  timeoutMs?: number;
+  retryDelayMs?: number;
 }): Promise<string | null> {
   const { larkAppId, chatId, userText, maxLen, logTag } = opts;
+  const timeoutMs = opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : TITLE_TIMEOUT_MS;
+  const retryDelayMs = opts.retryDelayMs !== undefined && opts.retryDelayMs >= 0 ? opts.retryDelayMs : 3000;
   const cfg = getBot(larkAppId).config;
   // Both title schedulers and CLI launch paths share this host-process
   // boundary. A caller-side check or isolated CODEX_HOME cannot replace the
   // mandatory host credential-isolation gate.
   if (!oneShotTitleAllowed(cfg)) return null;
-  if (cfg.cliId === 'codex') {
+  if (cfg.cliId === 'codex' || cfg.cliId === 'codex-app') {
     const model = opts.model?.trim() || cfg.model;
     const { argv, env: wrapperEnv } = resolveOneShotCommand({ ...cfg, model }, ['codex']);
     const title = await generateCodexAppThreadTitle({
@@ -326,7 +339,7 @@ export async function generateOneShotTitle(opts: {
       codexArgs: argv.slice(1),
       env: { ...buildOneShotEnv(cfg), ...wrapperEnv },
       model,
-      timeoutMs: TITLE_TIMEOUT_MS,
+      timeoutMs,
       detached: true,
     });
     return title ? sanitizeTitleOutput(title, maxLen) : null;
@@ -350,7 +363,7 @@ export async function generateOneShotTitle(opts: {
     // A title runs unattended and must not replace the interactive agy executable.
     if (cfg.cliId === 'antigravity') env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
     const child = execFile(argv[0], [...argv.slice(1), prompt], {
-      timeout: TITLE_TIMEOUT_MS,
+      timeout: timeoutMs,
       maxBuffer: 1024 * 1024,
       cwd: tmpdir(),
       env,
@@ -378,7 +391,7 @@ export async function generateOneShotTitle(opts: {
     stdout = await runOnce();
   } catch (firstErr) {
     logger.info(`[${logTag}] AI title attempt 1 failed for chat=${chatId.substring(0, 12)} (retrying): ${firstErr}`);
-    await new Promise(r => setTimeout(r, 3000));
+    await new Promise(r => setTimeout(r, retryDelayMs));
     stdout = await runOnce();
   }
   if (stdout === null) return null;
