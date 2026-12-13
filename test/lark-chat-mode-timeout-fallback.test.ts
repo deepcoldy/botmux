@@ -526,4 +526,127 @@ describe('Lark chat mode timeout fallback + event-dispatcher E2E (#5021)', () =>
     });
     expect(mockLarkGet).toHaveBeenCalledTimes(3);
   });
+
+  it('classifies a bare TimeoutError name and a socket-disconnected message as transient transport errors', async () => {
+    // The name branch must fire even when the message carries no timeout token.
+    const timeoutNameChat = 'oc_e2e_classify_timeout_name';
+    mockLarkGet.mockResolvedValueOnce({ code: 0, data: { chat_mode: 'topic' } });
+    await getChatModeStrict(APP_ID, timeoutNameChat);
+    now += TTL_MS + 1;
+    mockLarkGet.mockRejectedValueOnce(
+      Object.assign(new Error('request aborted by transport'), { name: 'TimeoutError' }),
+    );
+    await expect(getChatModeWithFallback(APP_ID, timeoutNameChat)).resolves.toEqual({
+      mode: 'topic',
+      fallback: false,
+      stale: true,
+    });
+
+    // The message token covers the undici/TLS wording that has no code/name.
+    const socketChat = 'oc_e2e_classify_socket_disconnected';
+    mockLarkGet.mockResolvedValueOnce({ code: 0, data: { chat_mode: 'topic' } });
+    await getChatModeStrict(APP_ID, socketChat);
+    now += TTL_MS + 1;
+    mockLarkGet.mockRejectedValueOnce(
+      new Error('Client network socket disconnected before secure TLS connection was established'),
+    );
+    await expect(getChatModeWithFallback(APP_ID, socketChat)).resolves.toEqual({
+      mode: 'topic',
+      fallback: false,
+      stale: true,
+    });
+  });
+
+  it('auto-starts a bot sender on stale strict topic without a redundant forceRefresh chat.get', async () => {
+    const chatId = 'oc_e2e_bot_stale_topic';
+    const handlers = makeHandlers();
+    startLarkEventDispatcher(APP_ID, 'secret', handlers as any);
+
+    mockLarkGet.mockResolvedValueOnce({ code: 0, data: { chat_mode: 'topic' } });
+    await getChatModeWithFallback(APP_ID, chatId);
+    now += TTL_MS + 1;
+
+    const etimedout = Object.assign(new Error('timeout of 15000ms exceeded'), { code: 'ETIMEDOUT' });
+    mockLarkGet.mockRejectedValueOnce(etimedout);
+    const botMsgId = 'om_bot_stale_autostart_1';
+    const event = makeGroupMessageEvent({
+      chatId,
+      messageId: botMsgId,
+      text: 'bot-opened new topic during timeout',
+      senderType: 'app',
+      senderOpenId: OTHER_BOT_OPEN_ID,
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(
+      event,
+      expect.objectContaining({ chatId, scope: 'thread', anchor: botMsgId }),
+    );
+    // One setup call + one event call; the stale guard must skip the second forceRefresh.
+    expect(mockLarkGet).toHaveBeenCalledTimes(2);
+    const infoLogs = mockLogger.info.mock.calls.map(args => String(args[0]));
+    expect(infoLogs.some(line => line.includes('[chat-mode-converted]'))).toBe(false);
+  });
+
+  it('logs fallback (not false conversion) when the human forceRefresh itself gets a non-transport rejection', async () => {
+    const chatId = 'oc_e2e_human_forcerefresh_4xx';
+    const handlers = makeHandlers();
+    startLarkEventDispatcher(APP_ID, 'secret', handlers as any);
+
+    mockLarkGet.mockResolvedValueOnce({ code: 0, data: { chat_mode: 'topic' } });
+    await getChatModeWithFallback(APP_ID, chatId);
+
+    const http403 = Object.assign(new Error('Request failed with status code 403'), {
+      code: 'ERR_BAD_REQUEST',
+      response: { status: 403 },
+    });
+    mockLarkGet.mockRejectedValueOnce(http403);
+    const msgId = 'om_human_fr_4xx_1';
+    await capturedHandlers['im.message.receive_v1'](makeGroupMessageEvent({
+      chatId,
+      messageId: msgId,
+      text: 'top-level post while forceRefresh is denied',
+    }));
+    await flushEventWork();
+
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    const warnLogs = mockLogger.warn.mock.calls.map(args => String(args[0]));
+    expect(warnLogs.some(line => line.includes('[chat-mode-fallback]') && line.includes('forceRefresh fell back'))).toBe(true);
+    const infoLogs = mockLogger.info.mock.calls.map(args => String(args[0]));
+    expect(infoLogs.some(line => line.includes('[chat-mode-fallback]') && line.includes(msgId))).toBe(true);
+    expect(infoLogs.some(line => line.includes('[chat-mode-converted]'))).toBe(false);
+  });
+
+  it('marks bot seed fallback when the bot-branch forceRefresh gets a non-transport rejection', async () => {
+    const chatId = 'oc_e2e_bot_forcerefresh_4xx';
+    const handlers = makeHandlers();
+    startLarkEventDispatcher(APP_ID, 'secret', handlers as any);
+
+    mockLarkGet.mockResolvedValueOnce({ code: 0, data: { chat_mode: 'topic' } });
+    await getChatModeWithFallback(APP_ID, chatId);
+
+    const http403 = Object.assign(new Error('Request failed with status code 403'), {
+      code: 'ERR_BAD_REQUEST',
+      response: { status: 403 },
+    });
+    mockLarkGet.mockRejectedValueOnce(http403);
+    const botMsgId = 'om_bot_fr_4xx_1';
+    await capturedHandlers['im.message.receive_v1'](makeGroupMessageEvent({
+      chatId,
+      messageId: botMsgId,
+      text: 'bot-opened topic while forceRefresh is denied',
+      senderType: 'app',
+      senderOpenId: OTHER_BOT_OPEN_ID,
+    }));
+    await flushEventWork();
+
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    const infoLogs = mockLogger.info.mock.calls.map(args => String(args[0]));
+    expect(infoLogs.some(line =>
+      line.includes('[chat-mode-fallback]') && line.includes(chatId) && line.includes(botMsgId),
+    )).toBe(true);
+    expect(infoLogs.some(line => line.includes('[chat-mode-converted]'))).toBe(false);
+  });
 });
