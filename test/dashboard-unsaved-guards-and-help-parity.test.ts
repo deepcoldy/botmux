@@ -1014,6 +1014,53 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
     expect(badgeText()).not.toContain(dashboardT('roles.configured'));
   });
 
+  it('R4-1 a stale save entries response from another profile cannot clobber the active profile entries', async () => {
+    const P1 = 'prof-one';
+    const P2 = 'prof-two';
+    const B1 = 'cli_bot_1';
+    const B2 = 'cli_bot_2';
+    const { win } = profileRaceWindow();
+    let resolveP1Entries: ((r: Response) => void) | undefined;
+    const p1EntriesP = new Promise<Response>(res => { resolveP1Entries = res; });
+    let armP1 = false;
+
+    const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
+      if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: B1 }, { larkAppId: B2 }] });
+      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: P1, botCount: 1 }, { profileId: P2, botCount: 1 }] });
+      if (url === `/api/role-profiles/${P1}`) {
+        if (armP1) return p1EntriesP; // save-triggered P1 entries held
+        return Response.json({ entries: [{ profileId: P1, larkAppId: B1, content: 'P1' }] });
+      }
+      if (url === `/api/role-profiles/${P2}`) return Response.json({ entries: [{ profileId: P2, larkAppId: B2, content: 'P2' }] });
+      if (url === `/api/role-profiles/${P1}/${B1}`) {
+        if (init?.method === 'PUT') return Response.json({ ok: true });
+        return Response.json({ profileId: P1, larkAppId: B1, content: 'P1' });
+      }
+      if (url === `/api/role-profiles/${P2}/${B2}`) return Response.json({ profileId: P2, larkAppId: B2, content: 'P2' });
+      return Response.json({ roles: [], profiles: [] });
+    });
+    await act(async () => { root.find(n => n.props?.['data-profile-id'] === P1).props.onClick(); });
+    await flushMicrotasks();
+    await act(async () => { root.find(n => n.props?.['data-profile-bot-id'] === B1).props.onClick(); });
+    await flushMicrotasks();
+    await act(async () => { root.findByProps({ id: 'roles-profile-textarea' }).props.onChange({ target: { value: 'P1-new' } }); });
+    armP1 = true;
+    await act(async () => { root.findByProps({ id: 'roles-profile-save' }).props.onClick(); });
+    await flushMicrotasks(10);
+
+    // Switch to P2 while P1's save entries response is held.
+    await act(async () => { root.find(n => n.props?.['data-profile-id'] === P2).props.onClick(); });
+    await flushMicrotasks(10);
+    const configuredLabel = dashboardT('roles.configured');
+    const badgeFor = (bot: string) => collectText(root.findAll(n => n.props?.['data-profile-bot-id'] === bot).at(-1) ?? null);
+    expect(badgeFor(B2)).toContain(configuredLabel);
+
+    // Late P1 entries land; P2 must remain the active profile's entries.
+    await act(async () => { resolveP1Entries!(Response.json({ entries: [{ profileId: P1, larkAppId: B1, content: 'P1-new' }] })); });
+    await flushMicrotasks(10);
+    expect(badgeFor(B2)).toContain(configuredLabel);
+  });
+
   it('CustomizationPage guards prompt fragment and built-in skill drafts across stage/locale switches and clears on cancel/save', async () => {
     const win = createFakeWindow('#/customization');
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);

@@ -719,6 +719,9 @@ export function RolesPage(props: { tab: RolesTab }) {
     const gen = ++profileEntriesGenRef.current;
     const entries = await loadProfileEntries(profileId);
     if (!alive.current || gen !== profileEntriesGenRef.current) return;
+    // A profile switch during the await owns the list now; never let this
+    // response (possibly for the previous profile) clobber the active one.
+    if (profileSelectionRef.current.profileId !== profileId) return;
     setProfileEntries(entries);
   };
 
