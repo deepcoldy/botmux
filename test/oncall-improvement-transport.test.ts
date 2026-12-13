@@ -1,4 +1,7 @@
 import { createServer, type Server } from 'node:http';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ControlCsrfTokens } from '../src/dashboard/control-csrf.js';
 import { handleOncallImprovementProxy } from '../src/dashboard/daemon-proxy-routes.js';
@@ -128,20 +131,96 @@ it('does not turn model text into markup and freezes a decided card', () => {
   expect(closed.elements.some((element: any) => element.tag === 'action')).toBe(false);
 });
 
-it('limits trace reads to owner sessions, forwards only the selector and guards preference writes', async () => {
-  const endpoint = base + '/api/bots/cli_test/oncall-self-improvement/traces';
-  const headers = { 'x-botmux-oncall-browser': '1'.repeat(32) };
-  expect((await fetch(endpoint)).status).toBe(403);
+it.each(['platform-dashboard', 'legacy-dashboard'] as const)('uses %s management access for forwarded traces only', async kind => {
+  const url = base + '/api/bots/cli_test/oncall-self-improvement';
+  const endpoint = url + '/traces';
+  const marker = 'x-botmux-oncall-trace-app';
+  const headers = { 'x-forwarded-for': '192.0.2.1', [marker]: 'forged', origin: base, 'x-botmux-csrf': csrf };
+  identity = { ...identity, kind, canManageHost: false };
+  expect((await fetch(endpoint, { headers })).status).toBe(403);
+  expect((await fetch(endpoint, { method: 'PUT', headers, body: '{}' })).status).toBe(403);
+  identity = { ...identity, canManageHost: true };
+  expect((await fetch(url, { headers })).status).toBe(403);
   expect((await fetch(endpoint + '?session=../secret&index=1', { headers })).status).toBe(400);
   expect(proxy).not.toHaveBeenCalled();
   const res = await fetch(endpoint + '?session=s1&index=1&path=bad', { headers });
   expect(res.headers.get('cache-control')).toBe('no-store');
   expect(proxy.mock.calls[0][1]).toBe('/api/oncall-self-improvement/traces?session=s1');
-  expect((await fetch(endpoint + '?prompts=1')).status).toBe(403);
-  await fetch(endpoint + '?prompts=1&path=bad', { headers });
+  expect((await fetch(endpoint + '?prompts=1&path=bad', { headers })).status).toBe(200);
   expect(proxy.mock.calls[1][1]).toBe('/api/oncall-self-improvement/traces?prompts=1');
-  expect((await fetch(endpoint, { method: 'PUT', headers, body: '{}' })).status).toBe(403);
-  expect((await fetch(endpoint, { method: 'PUT', headers: { ...headers, origin: base, 'x-botmux-csrf': csrf }, body: '{}' })).status).toBe(200);
+  expect((await fetch(endpoint, { method: 'PUT', headers, body: '{}' })).status).toBe(200);
+  for (const [, , init] of proxy.mock.calls) expect(init.headers[marker]).toBe('cli_test');
+});
+
+it('loads and updates an unpaired local Bot archive through signed IPC with no browser proof', async () => {
+  const { loadBotConfigs, registerBot, getStrictOwnerOpenId, __testOnly_resetBotRegistry } = await import('../src/bot-registry.js');
+  const { config } = await import('../src/config.js');
+  const { fetchDaemonIpc } = await import('../src/core/daemon-ipc-auth.js');
+  const { setIpcAuthSecret, setLarkAppId, startIpcServer } = await import('../src/core/dashboard-ipc-server.js');
+  const sessionStore = await import('../src/services/session-store.js');
+  const { ensureSessionOncallTraceDir } = await import('../src/services/oncall-trace.js');
+  const { ProtectedResultStore } = await import('../src/services/protected-result-store.js');
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'botmux-local-traces-')));
+  const previousDataDir = config.session.dataDir;
+  const appId = 'cli_test';
+  const configPath = join(root, 'bots.json');
+  const traceDir = join(root, 'traces');
+  mkdirSync(traceDir);
+  const secret = 'trace-ipc-test-secret';
+  setIpcAuthSecret(secret);
+  setLarkAppId(appId);
+  const ipc = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+  try {
+    config.session.dataDir = join(root, 'data');
+    vi.stubEnv('BOTS_CONFIG', configPath);
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: appId, larkAppSecret: 'fake', cliId: 'codex',
+      defaultOncall: { enabled: true, workingDir: root, traceDir },
+      oncallChats: [{ chatId: 'oc_traced', workingDir: root }],
+    }]));
+    const [bot] = loadBotConfigs();
+    registerBot(bot);
+    expect(getStrictOwnerOpenId(appId)).toBeUndefined();
+    sessionStore.init(appId);
+    const session = sessionStore.createSession('oc_traced', 'om_root', 'Incident', 'group', 'thread');
+    const path = ensureSessionOncallTraceDir({ bot, session, protection: new ProtectedResultStore(config.session.dataDir) });
+    expect(path).toBeDefined();
+    sessionStore.updateSession({ ...session, oncallTraceDir: path, oncallTraceRoot: traceDir });
+    proxy.mockImplementation((_appId, route, init) => fetchDaemonIpc(ipc.port, route, init, secret));
+
+    const endpoint = base + '/api/bots/' + appId + '/oncall-self-improvement/traces';
+    const marker = 'x-botmux-oncall-trace-app';
+    const list = await fetch(endpoint, { headers: { [marker]: 'forged_target' } });
+    expect(await list.json()).toMatchObject({ ok: true, rows: [{ sessionId: session.sessionId }] });
+    expect(new Headers(proxy.mock.calls[0][2].headers).get(marker)).toBe(appId);
+    const detail = await fetch(endpoint + '?' + new URLSearchParams({ session: session.sessionId }));
+    expect(await detail.json()).toMatchObject({ ok: true, row: { sessionId: session.sessionId } });
+    expect(await (await fetch(endpoint + '?prompts=1')).json()).toHaveProperty('prompts.initial');
+
+    const settings = { traceDir, days: 7, confirmExpiry: true };
+    const save = (headers: Record<string, string>) => fetch(endpoint, { method: 'PUT', headers, body: JSON.stringify(settings) });
+    expect((await save({ origin: base })).status).toBe(403);
+    expect((await save({ origin: 'https://example.test', 'x-botmux-csrf': csrf })).status).toBe(403);
+    expect(await (await save({ origin: base, 'x-botmux-csrf': csrf })).json()).toMatchObject({
+      ok: true, defaultOncall: { traceRetentionDays: 7 },
+    });
+
+    const wrongBot = await fetch(endpoint.replace(appId, 'cli_other'));
+    expect(wrongBot.status).toBe(403);
+    const unsigned = await fetch('http://127.0.0.1:' + ipc.port + '/api/oncall-self-improvement/traces', { headers: { [marker]: appId } });
+    expect(unsigned.status).toBe(401);
+    const otherAction = await fetch(endpoint.replace('/traces', ''), { headers: { [marker]: appId } });
+    expect(otherAction.status).toBe(403);
+  } finally {
+    await ipc.close();
+    setIpcAuthSecret(null);
+    setLarkAppId('');
+    sessionStore.init(appId, { owner: false });
+    __testOnly_resetBotRegistry();
+    config.session.dataDir = previousDataDir;
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 it('renews a stale local ticket only for an opted-in same-origin owner and never dispatches the rejected write', async () => {
@@ -168,4 +247,32 @@ it('renews a stale local ticket only for an opted-in same-origin owner and never
   identity = original;
   expect((await submit({ 'x-botmux-csrf': renewedCsrf })).status).toBe(200);
   expect(proxy).toHaveBeenCalledTimes(1);
+});
+
+it('renews a stale same-origin trace ticket for a manager but never dispatches the rejected write', async () => {
+  const endpoint = base + '/api/bots/cli_test/oncall-self-improvement/traces';
+  const submit = (headers: Record<string, string>) => fetch(endpoint, { method: 'PUT', body: '{}', headers });
+  // Cross-origin requests fail the origin gate and must never receive a ticket.
+  const crossOrigin = await submit({ origin: 'https://example.test', 'x-botmux-csrf': 'expired' });
+  expect(crossOrigin.status).toBe(403);
+  expect(await crossOrigin.json()).not.toHaveProperty('renewedCsrf');
+  // A same-origin request that presents a stale ticket gets a fresh one, but the
+  // rejected write is never forwarded.
+  const denied = await submit({ origin: base, 'x-botmux-csrf': 'expired' });
+  expect(denied.status).toBe(403);
+  expect(denied.headers.get('cache-control')).toBe('no-store');
+  const deniedBody = await denied.json();
+  expect(deniedBody.error).toBe('control_csrf_invalid');
+  expect(typeof deniedBody.renewedCsrf).toBe('string');
+  expect(proxy).not.toHaveBeenCalled();
+  // No ticket presented at all: still 403, but no renewal is minted.
+  const missing = await submit({ origin: base });
+  expect(missing.status).toBe(403);
+  expect(await missing.json()).not.toHaveProperty('renewedCsrf');
+  // The renewed ticket authorizes exactly one retry, which is forwarded with the
+  // target-app marker.
+  const accepted = await submit({ origin: base, 'x-botmux-csrf': deniedBody.renewedCsrf });
+  expect(accepted.status).toBe(200);
+  expect(proxy).toHaveBeenCalledTimes(1);
+  expect(new Headers(proxy.mock.calls[0][2].headers).get('x-botmux-oncall-trace-app')).toBe('cli_test');
 });

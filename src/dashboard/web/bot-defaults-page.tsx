@@ -2137,11 +2137,11 @@ export function BotDefaultsCard(props: {
                   </>}
                 </section>
                 <section className="bd-tile bd-tile-wide oncall-v2-panel" hidden={page !== 'traces'} id={botDefaultsSectionDomId('oncall-traces')}>
-                  <TraceViewer bot={bot} browser={review.browser} active={activeTab === 'oncall' && page === 'traces'}
+                  <TraceViewer bot={bot} active={activeTab === 'oncall' && page === 'traces'}
                     expand={page === 'search' || props.oncallTarget?.field === 'botDefaults.oncallTraceDirField'}
                     setup={() => props.onLocate('working-dir')}>
                     {usage => <AgentManagedLock lock={props.linkedAgent} section="workspace">
-                      <TraceSettings bot={bot} browser={review.browser} usage={usage}
+                      <TraceSettings bot={bot} usage={usage}
                         key={JSON.stringify([bot.larkAppId, bot.defaultOncall?.traceDir, bot.defaultOncall?.traceRetentionDays])}
                         saved={defaultOncall => patchBot(bot.larkAppId, { defaultOncall })} />
                     </AgentManagedLock>}
@@ -5886,7 +5886,9 @@ export function BotAgentSection(props: {
   const usesAlternativeCodexExecutable = isBareCodex && runtimeDraft.mode !== 'official';
 
   // 与添加机器人弹窗一致：按名称首字母排序，便于在 20+ 个 CLI 里定位。
-  const cliOptions=botCliDisplayOptions(cliState.options,cliKey,availabilityStatus,usesAlternativeCodexExecutable,tr);
+  const options = providerOf(bot) === 'lark' && !bot.apiOnly
+    ? cliState.options : cliState.options.filter(option => option.id !== 'tmates');
+  const cliOptions = botCliDisplayOptions(options, cliKey, availabilityStatus, usesAlternativeCodexExecutable, tr);
   const dynamicSkillOptions = [
     { value: 'dynamic', label: tr('botDefaults.skillInjectionDynamic') },
   ];
@@ -6913,6 +6915,15 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary, ren
         if (!current) return;
         if (result.ok && Array.isArray(result.body?.candidates) && Array.isArray(result.body?.proposals)) {
           setView(result.body);
+          // Resolve the default once, without changing stored analyzers or a draft edited while loading.
+          if (!bot.oncallSelfImprovement && !result.body.config && result.body.botCliEligible) {
+            const initial = initialDraft.current;
+            if (initial.analyzer.kind === 'isolated-cli') {
+              const preferred: OncallSelfImprovementConfig = { ...initial, analyzer: { kind: 'bot-cli', scope: 'current-bot' } };
+              initialDraft.current = preferred;
+              setDraft(current => current === initial ? preferred : current);
+            }
+          }
           setOwnerRequired(false);
           if (before && result.body.cursorExpired) setPages([]);
         } else {
@@ -6925,7 +6936,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary, ren
     void refresh();
     const timer = active ? setInterval(() => void refresh(), runPollingMs) : undefined;
     return () => { current = false; clearInterval(timer); };
-  }, [active, busy, before, browser, sendJson, url, onSummary, working, runPollingMs]);
+  }, [active, busy, before, browser, sendJson, url, onSummary, working, runPollingMs, bot.oncallSelfImprovement]);
 
   useEffect(() => {
     setPendingRun(null);
@@ -7635,7 +7646,14 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary, ren
               <summary>{tr('oncallBoard.details')}</summary><code>{latestRun.error}</code>
             </details>}
           </div>
-          {canSwitchToHttp && <div className="oncall-v2-actions">
+          {canSwitchToHttp && view?.botCliEligible && draft.analyzer.kind === 'isolated-cli' ? <div className="oncall-v2-actions">
+            <button type="button" className="btn-sm" data-action="switch-oncall-bot-analyzer" disabled={disabled}
+              onClick={() => {
+                setDraft({ ...draft, analyzer: { kind: 'bot-cli', scope: 'current-bot' } });
+                setAdvancedOpen(true);
+                onEditAnalyzer?.();
+              }}>{tr('botDefaults.oncallImproveCurrentBotCli')}</button>
+          </div> : canSwitchToHttp && <div className="oncall-v2-actions">
             <button type="button" className="btn-sm oncall-v2-amber" data-action="switch-oncall-http-analyzer"
               disabled={disabled} onClick={switchToHttpAnalyzer}>{tr('botDefaults.oncallImproveRunSwitchHttp')}</button>
           </div>}
@@ -7685,7 +7703,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary, ren
   </div>;
   if (!renderWorkspace) return <>{editor}{history}</>;
   return renderWorkspace({
-    browser, editor, history, view, saved, pendingCount, loading, runReason, run, notice: liveNotice,
+    editor, history, view, saved, pendingCount, loading, runReason, run, notice: liveNotice,
     busy, running: (busy && runAction) || pendingRun !== null || latestRun?.state === 'running',
     runNotice: runAction && !pendingRun ? liveNotice : '',
     accessNeeded: showAuthorization && !grantComplete, accessReason: ownerRequired ? tr('botDefaults.oncallImproveOwner') : heading,

@@ -1,3 +1,4 @@
+import { remoteRunnerForLaunch } from '../adapters/tmates/selection.js';
 import { recordInternalWorkerOutputException } from '../services/internal-task-output-policy.js';
 import { hasInternalTaskWorkerSession } from '../services/internal-task-transport.js';
 import { InternalParentWaitStore } from './internal-parent-wait.js';
@@ -202,7 +203,7 @@ import { fileURLToPath } from 'node:url';
 import { ensureSkills, ensureAskSkill, ensurePluginSkills, ensureWhiteboardSkill, ensureChatManagerSkill, removeWorkflowSkills, removeGlobalBotmuxSkills } from '../skills/installer.js';
 import { builtinSkillsOffered, shouldInstallGlobalSkills } from '../skills/injection-mode.js';
 import { whiteboardEnabled } from '../services/whiteboard-store.js';
-import { cliSupportsNativeUsage, resolveSessionTranscriptPath } from '../services/transcript-resolver.js';
+import { cliSupportsNativeUsage, resolveSessionTranscriptPath, sessionTraexHome } from '../services/transcript-resolver.js';
 import { effectiveCodexInstanceBinding, resolveSessionFrozenCodexHome } from '../services/codex-instance-pool.js';
 import { confirmCodexModelLaunch, confirmCodexModelPinApplication, readCodexModelLaunchReceipt, readCodexModelSettingsCursor, refreshCodexModelSelection, recordCodexModelLaunch, resetCodexModelSelection, supportsCodexModelSelection } from '../services/codex-model-selection.js';
 import {
@@ -1008,6 +1009,7 @@ function readDaemonSessionUsageSnapshot(
       // it a read-isolated bot's transcript is invisible and the card shows no
       // usage even though it exists under BOT_HOME.
       larkAppId,
+      ...(resolvedCliId === 'traex' ? { traeHome: sessionTraexHome(ds.session.sessionId, larkAppId, cwd) } : {}),
       // Reply cards read at the exact turn boundary (fresh); the live streaming
       // card refreshes on every status tick and rides the reader's reparse
       // throttle instead (fresh:false) to stay off the disk.
@@ -14298,6 +14300,9 @@ async function wakeRemoteRunnerWorkerForExplicitClose(
     const operationId = controllerForSession(ds)?.operation()?.operationId;
     if (operationId) remoteRunnerCloseWakeOperations.set(ds, operationId);
     const accepted = forkImpl(ds, '', true, {
+      // A TMates close worker must not resume polling and publish a final
+      // between completing its handshake and receiving cancel.
+      ...(ds.session.remoteBackendState?.provider === 'tmates' ? { remoteResumeMode: 'close-control' as const } : {}),
       // A close request must not leave a delayed wake callback behind after it
       // has already returned failure. This also disables marginal-memory
       // reclaim/re-entry, which shares the same explicit no-defer gate.
@@ -21055,7 +21060,7 @@ function watchQoderDeferredModeResult(
     if (done) return;
     cleanup();
     notify({
-      status: 'error', deferredFinal: true,
+      status: 'error', deferredFinal: true, requestId,
       reason: 'Qoder worker exited before deferred mode switch settled.',
     });
   };
@@ -21074,7 +21079,7 @@ function watchQoderDeferredModeResult(
       || (nativeId !== undefined && ds.session.cliSessionId !== nativeId)
       || ds.session.status !== 'active' || isSharedAdoptSession(ds) || isSessionRestartInFlight(ds)) {
       cleanup();
-      notify({ status: 'error', deferredFinal: true, reason: 'Qoder session changed before deferred mode switch settled.' });
+      notify({ status: 'error', deferredFinal: true, requestId, reason: 'Qoder session changed before deferred mode switch settled.' });
       return;
     }
     cleanup();
@@ -29115,7 +29120,7 @@ function forkWorkerPrepared(
     // or resume it against a different tenant/workspace than the one holding its
     // remote session.
     backendConfig: botCfg.backendType === 'remote-runner' || agentCfg.cliId === 'remote-runner'
-      ? botCfg.remoteRunner
+      ? remoteRunnerForLaunch(agentCfg.cliId, agentCfg.wrapperCli, botCfg.remoteRunner)
       : botCfg.backendType === 'mojo' || agentCfg.cliId === 'mojo'
         ? sessionMojoConfig(ds, botCfg, { freeze: true }).config
         // Decide herdr from the resolved backend: it can come from the session
@@ -33201,13 +33206,27 @@ function setupWorkerHandlers(
             logger.warn(`[${t}] Native program-status relay checkpoint could not be saved: ${String(error)}`);
           }
         }
-        const restoreLaunchFence = (): void => {
+        const proofCoversSpawn = (spawnGen: number | undefined): boolean =>
+          spawnGen !== undefined
+          && ds.modelLiveProofWorkerGeneration === workerGeneration
+          && ds.modelLiveProofSpawnGeneration === spawnGen
+          && ds.modelLiveProofClaudeSessionId !== undefined
+          && ds.modelLiveProofClaudeSessionId === ds.session.cliSessionId;
+        const restoreLaunchFence = (spawnGen?: number): void => {
           const previous = ds.statuslineLaunchFenceRollback;
           if (!previous) return;
           ds.statuslineLaunchGen = previous.launchGen;
           ds.statuslineNotBeforeMs = previous.notBeforeMs;
           ds.statuslineActiveModelStale = previous.activeModelStale;
           ds.activeModelFromSeed = previous.activeModelFromSeed;
+          // A live proof for this same spawn may have landed after the
+          // speculative snapshot was taken (folded restart / warm reattach
+          // reconciliation). The snapshot's stale/fromSeed flags must not
+          // re-arm a fence the newer proof already cleared and consumed.
+          if (proofCoversSpawn(spawnGen)) {
+            ds.statuslineActiveModelStale = false;
+            ds.activeModelFromSeed = false;
+          }
           delete ds.statuslineLaunchFenceRollback;
         };
         const isFreshSpawn = msg.cliSpawnGeneration !== undefined
@@ -33217,18 +33236,25 @@ function setupWorkerHandlers(
           // the last attested generation/time/model fences rather than opening
           // the reader to every older dying writer. With no speculative launch
           // there is nothing to roll back, so the current state stays intact.
-          restoreLaunchFence();
+          restoreLaunchFence(msg.cliSpawnGeneration);
         } else {
           if (isFreshSpawn) {
-            // A fresh CLI process (including the first spawn of a replacement
-            // worker) commits its generation and invalidates the pre-spawn
-            // activeModel. Repeated attestations for the same spawn do not.
-            ds.statuslineActiveModelStale = true;
+            // A live model proof for THIS spawn may already have arrived before
+            // a delayed attestation (native-relay / zellij async PID discovery).
+            // Re-arming stale here would leave the dropdown empty until a later
+            // model change even though the current process was already proven.
+            const alreadyProvenForSpawn = proofCoversSpawn(msg.cliSpawnGeneration);
+            if (!alreadyProvenForSpawn) {
+              // A fresh CLI process (including the first spawn of a replacement
+              // worker) commits its generation and invalidates the pre-spawn
+              // activeModel. Repeated attestations for the same spawn do not.
+              ds.statuslineActiveModelStale = true;
+            }
             delete ds.statuslineLaunchFenceRollback;
           } else {
             // A same-generation attestation can be the reconciliation of a
             // folded restart: no new CLI owns the speculative token.
-            restoreLaunchFence();
+            restoreLaunchFence(msg.cliSpawnGeneration);
           }
           if (msg.statuslineLaunchGen) ds.statuslineLaunchGen = msg.statuslineLaunchGen;
         }
@@ -34543,6 +34569,9 @@ function setupWorkerHandlers(
         const wasLocalCliOpenReady = isLocalCliOpenReady(ds, { cliId: effectiveCliId });
         const previousNativeId = ds.session.cliSessionId;
         const nativeEpisodeChanged = !!previousNativeId && previousNativeId !== msg.cliSessionId;
+        // Deferred until after the id assignment + persistence so a card-render
+        // throw can never block the core /clear//resume state migration.
+        let claudeEffortClearedForEpisode = false;
         // Invalidate card promotion without rewriting the canonical session
         // title used by Dashboard/group naming/relay. Keeping the old native id
         // also lets a later /resume back to that conversation reuse its title.
@@ -34562,6 +34591,22 @@ function setupWorkerHandlers(
         if (nativeEpisodeChanged) {
           ds.qoderLiveUsage = undefined;
           clearQoderLiveMetadata(ds);
+          if (effectiveCliId === 'claude-code') {
+            // A /clear or /resume onto another native conversation is a new
+            // effort episode. The previous episode's observed effort must not
+            // render as the new session's confirmed selection until a
+            // session-matched claude_effort observation arrives; a model proof
+            // for the new session does not prove its effort.
+            if (ds.activeReasoningEffort !== undefined) {
+              ds.activeReasoningEffort = undefined;
+              claudeEffortClearedForEpisode = true;
+            }
+            // The old session's generation proof must not exempt a late
+            // attestation after the episode move.
+            ds.modelLiveProofWorkerGeneration = undefined;
+            ds.modelLiveProofSpawnGeneration = undefined;
+            ds.modelLiveProofClaudeSessionId = undefined;
+          }
         }
         ds.session.cliSessionId = msg.cliSessionId;
         try {
@@ -34591,6 +34636,16 @@ function setupWorkerHandlers(
           // Hide the previous episode's automatic/CLI-canonical title before the
           // asynchronous read for the new conversation completes.
           if (nativeEpisodeChanged) scheduleStreamingCardTitlePatch(ds);
+          // The native id migration and persistence above are already committed.
+          // Refresh the runtime card best-effort (auto-title-off otherwise leaves
+          // the stale effort selection); a card-build failure must never roll back
+          // or block the session migration.
+          if (claudeEffortClearedForEpisode) {
+            try { scheduleActiveRuntimePatch(ds); }
+            catch (patchError) {
+              logger.warn(`[${t}] runtime patch after native episode change failed: ${patchError instanceof Error ? patchError.message : String(patchError)}`);
+            }
+          }
           if (previousNativeId && previousNativeId !== msg.cliSessionId) {
             noteProjectAssociationChanged(ds.session);
           }
@@ -35011,8 +35066,19 @@ function setupWorkerHandlers(
               ds.activeModelFromSeed = ds.statuslineActiveModelStale === true;
             }
           } else {
+            if (ds.activeModelFromSeed || ds.statuslineActiveModelStale) {
+              runtimeChanged = true;
+            }
             ds.activeModelFromSeed = false;
             ds.statuslineActiveModelStale = false;
+            // Correlate this live proof with its spawn AND native session so a
+            // late attestation for the same process generation cannot be
+            // exempted after a /clear /resume moved to another session (P2-4).
+            if (typeof msg.cliSpawnGeneration === 'number') {
+              ds.modelLiveProofWorkerGeneration = workerGeneration;
+              ds.modelLiveProofSpawnGeneration = msg.cliSpawnGeneration;
+              ds.modelLiveProofClaudeSessionId = msg.claudeSessionId;
+            }
             if (ds.activeModel !== servingModel) {
               ds.activeModel = servingModel;
               runtimeChanged = true;

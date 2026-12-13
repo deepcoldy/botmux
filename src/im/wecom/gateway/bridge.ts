@@ -61,6 +61,8 @@ export interface WecomInflightMediaAdmission {
   controller: AbortController;
   /** Key of the `/stop` message that cancelled this admission, once one did. */
   stopKey?: string;
+  /** The original inbound media message, used to re-admit it if the speculative `/stop` is later denied. */
+  message?: WecomInboundMessage;
 }
 
 /** A peer's group hand-over being taken off the lane before its task exists (see WecomBridge.mentionAdmissions). */
@@ -72,6 +74,26 @@ export interface WecomInflightMentionAdmission {
   receipt: { hash: string; sourceId: string; sourceUser: string };
   /** Key of the `/stop` message that cancelled this admission, once one did. */
   stopKey?: string;
+}
+
+/** One off-lane `/stop` fast path's mutations before its lane job runs (memory only; rolled back if the lane denies `/stop`). */
+export interface WecomPendingStopMarks {
+  message: WecomInboundMessage;
+  /** Stream ids of tasks whose `stopRequested` this `/stop` marked on the fast path. */
+  tasks: Set<string>;
+  /** Peer mention receipts this `/stop` marked `cancelled`, mapped to their prior value (typically undefined). */
+  peerReceipts: Map<string, NonNullable<NonNullable<State['native']>['peerReceipts']>[string] | undefined>;
+  /** In-flight mention admissions (`requestId`) stamped with this `/stop` key. */
+  mentionAdmissions: Set<string>;
+  /** In-flight media admissions stamped with this `/stop` key. */
+  mediaAdmissions: Set<WecomInflightMediaAdmission>;
+}
+
+/** Pending fast-path stop ownership for one task (`streamId`) until confirmed on the lane or rolled back. */
+export interface WecomPendingTaskStop {
+  stopKeys: Set<string>;
+  /** Present only when the fast path itself locally settled this undispatched task. */
+  locallySettled?: { terminalSeq: number | undefined };
 }
 
 export class WecomBridge {
@@ -113,8 +135,12 @@ export class WecomBridge {
   readonly mediaAdmissions = new Set<WecomInflightMediaAdmission>();
   /** Keys of the `/stop` messages that cancelled a media admission before its
    *  task existed. Each is consumed by that same `/stop` in the lane for its
-   *  reply, so the receipt reaches the requester and nobody else. Memory only. */
+   *  reply, and always cleared when that `/stop` settles. Memory only. */
   readonly stopCancelledAdmissions = new Set<string>();
+  /** Off-lane `/stop` fast-path mutations awaiting lane confirmation, keyed by stop message key. Memory only. */
+  readonly pendingStopMarks = new Map<string, WecomPendingStopMarks>();
+  /** Tasks (`streamId`) currently marked `stopRequested` only by pending off-lane `/stop` fast paths. Memory only. */
+  readonly pendingTaskStops = new Map<string, WecomPendingTaskStop>();
   /** Deterministic synthetic Worker message ids whose `receive` admission is
    *  still queued/running. The tick retry sweep must not enqueue a second
    *  admission for the same durable `pendingWorker` intent. Memory only. */
@@ -431,6 +457,18 @@ export class WecomBridge {
 
   admission(outcome: WecomAdmissionOutcome, message: WecomInboundMessage): void {
     return inbound.admission.call(this, outcome, message);
+  }
+
+  isTaskStopEffective(task: Task): boolean {
+    return inbound.isTaskStopEffective.call(this, task);
+  }
+
+  isTaskStopAuthoritative(task: Task): boolean {
+    return inbound.isTaskStopAuthoritative.call(this, task);
+  }
+
+  isTaskStopPending(task: Task): boolean {
+    return inbound.isTaskStopPending.call(this, task);
   }
 
   resultPrivacyKey(policy: WecomBridgePolicy): string {

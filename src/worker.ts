@@ -1,4 +1,8 @@
 #!/usr/bin/env node
+import { readProfile as readTMatesProfile } from './adapters/tmates/client.js';
+import { isTMatesSelection } from './adapters/tmates/selection.js';
+import { resolveRunnerPath } from './adapters/cli/runner-path.js';
+import { resolveCliSpawn } from './core/self-spawn.js';
 import { InternalParentParkControl, type InternalParkControlRequest } from './core/internal-parent-park-control.js';
 import { resolveCurrentInternalTaskAuthority, type CurrentInternalTaskAuthorityDocument } from './cli/current-execution.js';
 import { INTERNAL_TASK_AUTHORITY_SCHEMA } from './services/internal-task-authority.js';
@@ -28,7 +32,26 @@ import {
   RuntimeReservationRefusedError,
 } from './services/runtime-reservation.js';
 import { applyWorkerLaunchModel, takeCodexModelPinApply } from './core/worker-launch-model.js';
-import { composeRuntimeHookEnv, freezeRuntimeHostEnv, resolveAgentRuntime } from './core/agent-runtime.js';
+import {
+  clearRuntimePluginRetirementTombstone,
+  composeRuntimeHookEnv,
+  createRuntimePluginLaunchGeneration,
+  freezeRuntimeHostEnv,
+  markRuntimePluginStampPending,
+  readRuntimePluginRetirementRecord,
+  readRuntimePluginStamp,
+  resolveAgentRuntime,
+  retireRuntimePluginFreshPane,
+  runtimePluginFingerprint,
+  runtimePluginRequiresColdStart,
+  runtimePluginRetirementGenerationToClear,
+  runtimePluginTargetKey,
+  runtimePluginWithheldEnvKeys,
+  settleRuntimePluginLaunchFailure,
+  writeRuntimePluginRetirementTombstone,
+  writeRuntimePluginStamp,
+} from './core/agent-runtime.js';
+import { runtimePluginSandboxConflict, runtimePluginSetting } from './core/runtime-plugin-setting.js';
 import { shouldDeferAutoCompactForAwaySummary, type AutoCompactMaintenanceMessage } from './core/auto-compact.js';
 import { readTraexEffortComposer, validateTraexTopicEffortRestart, type TraexTopicEffortRestart } from './utils/traex-session-effort.js';
 import { deploymentContinuationTemplate } from './services/deployment-continuation.js';
@@ -253,6 +276,7 @@ import {
   type InterruptedWork,
 } from './services/restart-interruption.js';
 import { appendUnsentInputs, removeTakenUnsentInputs, isUnsentInputReplayable, saveUnsentInputs, settleTakenUnsentInputs, takeUnsentInputs } from './services/unsent-input-journal.js';
+import { reuseTMatesFinal, tmatesFinalAttempt } from './services/tmates-final-handoff.js';
 import { UniversalOutputHandoff } from './services/universal-output-handoff.js';
 import { WorkerOutputJournal } from './services/worker-output-journal.js';
 import { WorkerFinalOutputHandoff, canHandoffFinalOutput, FINAL_OUTPUT_HANDOFF_MAX_PENDING } from './services/final-output-handoff.js';
@@ -382,6 +406,8 @@ import {
   isPiSubmitReadyEvent,
   shouldArmPiSubmitReadyGate,
 } from './adapters/cli/pi-submit-ready.js';
+import { PI_INITIAL_PROMPT_FILE_ENV } from './adapters/cli/pi-initial-prompt-extension.js';
+import { deferredPiPromptChannelWithheld } from './adapters/cli/pi-initial-prompt.js';
 import { shouldRunStartupCommandsOnSpawn, shouldDeferInitialPromptForStartup, shouldDeferInitialPromptForReattach, judgeStartupCommandAck, STARTUP_COMMAND_ACK_TIMEOUT_MS as DEFAULT_STARTUP_COMMAND_ACK_TIMEOUT_MS } from './core/startup-commands.js';
 import {
   classifyStartupCommandComposer,
@@ -904,7 +930,7 @@ import {
 } from './adapters/backend/session-backend-selector.js';
 import { managedTmuxCandidateSockets, normaliseTmuxSocketName, preferredManagedTmuxSocket, tmuxServerLabel, tmuxSocketArgs } from './adapters/backend/tmux-socket.js';
 import { probeTmuxSessionWithLegacyRoot } from './adapters/backend/tmux-socket-root.js';
-import { buildReproduceCommand, selectReproduceLaunch } from './adapters/backend/reproduce-command.js';
+import { buildReproduceCommand, selectReproduceLaunch, shouldCaptureSpawnReproduceCommand } from './adapters/backend/reproduce-command.js';
 import {
   deriveRiffReposFromDirs,
   deriveRiffRepoFromWorkingDir,
@@ -1977,7 +2003,9 @@ async function syncFreshCodexNativeSessionTitle(
 
     const sourceText = cfg.nativeSessionTitlePrompt?.trim() ?? '';
     cfg.nativeSessionTitlePrompt = undefined;
-    if (!sourceText) return;
+    // The semantic title runs a second host CLI on the user's text outside the
+    // runtime plugin; keep the fallback title instead.
+    if (!sourceText || runtimePlugin !== undefined) return;
 
     const adapter = createCliAdapterSync('codex', cfg.cliPathOverride);
     const abortController = new AbortController();
@@ -2186,7 +2214,7 @@ async function codexLaunchReasoningEffort(
   return decision.effort;
 }
 
-const runtimePlugin = process.env.BOTMUX_RUNTIME_PLUGIN === 'off' ? undefined : process.env.BOTMUX_RUNTIME_PLUGIN;
+const runtimePlugin = runtimePluginSetting(process.env);
 if (process.env.BOTMUX_RUNTIME_PLUGIN !== undefined) delete process.env.BOTMUX_RUNTIME_PLUGIN;
 
 function sessionBytedcliTracePath(
@@ -11929,6 +11957,7 @@ function revokeManagedTurnOriginForRestart(): void {
   if (typeof backgroundAuthorityHold !== 'undefined') backgroundAuthorityHold.reset();
   if (typeof legacyAgentAckPairer !== 'undefined') legacyAgentAckPairer.reset();
   if (typeof clearBackgroundHoldTimer === 'function') clearBackgroundHoldTimer();
+  if (typeof modelFallbackTracker !== 'undefined') modelFallbackTracker.reset();
   if (wasBackgroundHeld) activeTurnAuthority.clear();
   completeManagedTurnOriginRevocation(
     revoked,
@@ -18659,6 +18688,7 @@ function deliverRemoteTurnFinal(
   linkRefMode?: 'observe' | 'enabled',
   onPersisted?: (ok: boolean) => void,
   pendingFinalRedelivery = false,
+  tmatesReplay?: { dispatchAttempt?: number },
 ): void {
   if (!text.trim()) {
     onPersisted?.(true);
@@ -18680,7 +18710,7 @@ function deliverRemoteTurnFinal(
     onPersisted?.(true);
     return;
   }
-  const dispatchAttempt = mark?.dispatchAttempt
+  const dispatchAttempt = tmatesReplay ? tmatesReplay.dispatchAttempt : mark?.dispatchAttempt
     ?? (turnId === currentBotmuxTurnId ? currentBotmuxDispatchAttempt : undefined);
   // adoptMode is structurally impossible for mojo (no pane to adopt); passing
   // the real flag keeps this call identical in shape to the other gate callers.
@@ -18723,6 +18753,12 @@ function deliverRemoteTurnFinal(
     onPersisted?.(true);
     return;
   }
+  if (tmatesReplay && onPersisted && universalOutputHandoff && lastInitConfig?.larkAppId
+      && process.env.SESSION_DATA_DIR && reuseTMatesFinal(
+        process.env.SESSION_DATA_DIR, lastInitConfig.larkAppId,
+        { type: 'final_output', sessionId, turnId, lastUuid: turnId, content: postContent, dispatchAttempt },
+        universalOutputHandoff, onPersisted,
+      )) return;
   const persistAckRequestId = onPersisted ? `final-persist:${randomUUID()}` : undefined;
   if (persistAckRequestId && onPersisted) awaitFinalPersisted(persistAckRequestId, onPersisted);
   send({
@@ -19343,9 +19379,14 @@ function bridgeApplyFingerprintSwitch(matched: string, reason: string, cutoffMs:
   }
   // The switch moved us onto another Claude session: rebind the fallback
   // tracker to it (seed always publishes, so the daemon drops whatever the
-  // previous session left behind) before folding this file's own events in.
+  // previous session left behind) before folding this file's events. The whole
+  // drain is folded so switch records beyond the bounded seed tail are still
+  // recovered; the live-proof floor (stronger of the mark cutoff and this CLI
+  // process start) keeps pre-floor history assistant models from falsely
+  // confirming a live post-spawn model. The floor persists in the tracker, so a
+  // later truncation offset-0 replay is gated too.
   seedModelFallbackFromTranscript();
-  observeModelFallbackEvents(matched, drained.events);
+  observeModelFallbackEvents(matched, drained.events, { liveFloorMs: cutoffMs });
   // Fold history into backgroundTaskTracker (and settle historical stops /
   // re-prove duration markers in backgroundAuthorityHold) BEFORE seeding
   // preexisting live tasks, so tasks that already stopped in history do not
@@ -19776,9 +19817,10 @@ function performRotationSwitch(newPath: string, cutoffMs: number, reason: string
     if (typeof fireClaudeRedriveEdge === 'function') fireClaudeRedriveEdge();
   }
   // Same as the fingerprint switch: rebind the fallback tracker to the Claude
-  // session we just rotated onto, then fold this file's own events in.
+  // session we just rotated onto, raise the live-proof floor, then fold the
+  // whole drain (switch records beyond the seed bound included).
   seedModelFallbackFromTranscript();
-  observeModelFallbackEvents(newPath, result.events);
+  observeModelFallbackEvents(newPath, result.events, { liveFloorMs: cutoffMs });
   // Background tasks survive /clear and report their stop into the NEW file,
   // possibly before this switch noticed it. Launches replayed from an older
   // CLI process are ignored by the tracker itself. Fold history first so
@@ -21561,9 +21603,15 @@ function maybeEmitStructuredRateLimit(events: readonly TranscriptEvent[]): void 
 function observeModelFallbackEvents(
   path: string | null | undefined,
   events: readonly TranscriptEvent[],
+  options?: { liveFloorMs?: number },
 ): void {
   if (lastInitConfig?.cliId !== 'claude-code') return;
-  if (!path || events.length === 0) return;
+  if (!path) return;
+  // Raise the persisted live-proof floor even for an empty batch: a switch with
+  // no drained events still establishes the boundary for later drains. It
+  // survives them, so a truncation-driven offset-0 re-read is gated too.
+  if (options?.liveFloorMs !== undefined) modelFallbackTracker.advanceLiveProofFloor(options.liveFloorMs);
+  if (events.length === 0) return;
   const claudeSessionId = sessionIdFromJsonlPath(path);
   if (!claudeSessionId) return;
   if (claudeSessionId !== modelFallbackTracker.boundClaudeSessionId) {
@@ -21612,7 +21660,15 @@ function reportModelFallbackObservation(
   } else if (rec === null) {
     log(`Claude model fallback cleared by the newest session switch record (session=${observed.claudeSessionId})`);
   }
-  send({ type: 'model_fallback', ...observed, ...(opts?.seeded ? { seeded: true } : {}) });
+  // Tag with the current CLI spawn generation so the daemon can correlate a
+  // live proof with a (possibly late-arriving) attestation for the same spawn.
+  const spawnGeneration = typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : undefined;
+  send({
+    type: 'model_fallback',
+    ...observed,
+    ...(opts?.seeded ? { seeded: true } : {}),
+    ...(spawnGeneration !== undefined ? { cliSpawnGeneration: spawnGeneration } : {}),
+  });
 }
 
 function performBridgeIngestAndScheduleQuietEmit(): void {
@@ -21624,9 +21680,19 @@ function performBridgeIngestAndScheduleQuietEmit(): void {
   }
 }
 
-function startBridgeWatcher(jsonlPath: string, opts?: { cliPid?: number; cliCwd?: string; mode?: 'baseline-existing' | 'fresh-empty'; dataDir?: string; liveCliStartedAtMs?: number }): void {
+function startBridgeWatcher(jsonlPath: string, opts?: { cliPid?: number; cliCwd?: string; mode?: 'baseline-existing' | 'fresh-empty'; dataDir?: string; liveCliStartedAtMs?: number; proofFloorMs?: number }): void {
   const attachJsonlPath = jsonlPath;
   bridgeLiveCliStartedAtMs = opts?.liveCliStartedAtMs;
+  // The live-proof floor must be the GENERATION/process boundary (spawn or the
+  // attested process start), NOT the watcher attach time: the CLI can write its
+  // first answer in the window between process start and our (later) attach,
+  // and using Date.now() at attach would wrongly reject that real first proof.
+  // Adopt leaves the floor unset because the pane's history is current.
+  if (lastInitConfig?.cliId === 'claude-code' && !lastInitConfig?.adoptMode
+    && typeof modelFallbackTracker !== 'undefined' && modelFallbackTracker
+    && typeof opts?.proofFloorMs === 'number') {
+    modelFallbackTracker.advanceLiveProofFloor(opts.proofFloorMs);
+  }
   bridgeJsonlPath = jsonlPath;
   bridgeJsonlDir = dirname(jsonlPath);
   bridgeCliPid = opts?.cliPid;
@@ -21736,6 +21802,7 @@ function stopBridgeWatcher(): void {
   if (typeof backgroundAuthorityHold !== 'undefined') backgroundAuthorityHold.reset();
   if (typeof legacyAgentAckPairer !== 'undefined') legacyAgentAckPairer.reset();
   if (typeof clearBackgroundHoldTimer === 'function') clearBackgroundHoldTimer();
+  if (typeof modelFallbackTracker !== 'undefined') modelFallbackTracker.reset();
   // This generation's transcript ends here. A turn whose stop_reason was read
   // but whose duration marker never came is final — settle it before the slate
   // is cleared below (an exit outside drainReliableTerminalBeforeInterrupt:
@@ -44922,6 +44989,16 @@ async function spawnCliBody(
   startupNativeInputSeen = false;
   claudeEffortNotBeforeMs = spawnStartedAtMs;
   claudeEffortObserver.reset();
+  // Every spawn is a new CLI generation. Not every respawn passes through
+  // killCli()/stopBridgeWatcher() (e.g. the retry after a crash-loop park), so
+  // reset the Claude model-fallback dedupe/live-proof state here too; otherwise
+  // a same-model first live turn after the bypassed respawn is deduped away and
+  // the stale fence never clears. startBridgeWatcher re-establishes the floor.
+  // The typeof guard keeps AST function harnesses that extract spawnCliBody
+  // without the module singleton in scope working (production always has it).
+  if (typeof modelFallbackTracker !== 'undefined' && modelFallbackTracker) {
+    modelFallbackTracker.reset();
+  }
   terminalEffortTracker.reset();
   terminalEffortPendingChoice = undefined;
   terminalEffortAwaitingClaudeChoice = undefined;
@@ -46049,6 +46126,11 @@ async function spawnCliBody(
   });
   const scratchRequested = sandboxMode === 'scratch';
   const sandboxRequested = sandboxMode !== 'off';
+  if (runtimePluginSandboxConflict(runtimePlugin !== undefined, sandboxMode)) {
+    // Two execution layers around one CLI conflict (mounts, env, process
+    // tree). Refuse rather than silently drop either isolation.
+    throw new Error(`Runtime plugin cannot be combined with the built-in sandbox (${sandboxMode}); launch refused`);
+  }
   // Retain the resolved mode for bridge activation decisions made later in
   // this worker generation (cursor's host-side transcript reader cannot see
   // files written in scratch's COW overlay).
@@ -46163,6 +46245,14 @@ async function spawnCliBody(
     && credentialIsolationGate.mode !== 'remote-bypass';
   const credentialOnlySeatbelt = credentialIsolationGate.mode === 'seatbelt';
   const credentialOnlyBwrap = credentialIsolationGate.mode === 'bwrap';
+  // The earlier plugin mutex only covers the resolved FILE sandbox. Credential-only
+  // bwrap/Seatbelt is forced by device credentials/markers and wraps the command
+  // further down; a non-forwarding plugin replaces that command and would drop
+  // the credential mask silently. Refuse the combination instead of losing a
+  // mandatory isolation layer (the plugin is opt-in and unreleased).
+  if (runtimePlugin !== undefined && credentialBoundaryActive) {
+    throw new Error('Runtime plugin cannot be combined with mandatory credential-only isolation (bwrap/Seatbelt); launch refused');
+  }
   lastSpawnLinuxBwrap = process.platform === 'linux' && (sandboxRequested || credentialOnlyBwrap);
   /** Flavour of the per-session tree this spawn builds (null: none). */
   const requestedTreeFlavour = requestedSandboxTreeFlavour({
@@ -47257,6 +47347,39 @@ async function spawnCliBody(
   // the configured one (both absent ≡ shared login → historical behaviour).
   // Otherwise kill + cold-spawn so the freshly copied credential takes effect.
   if (willReattachPersistent && persistentSessionName && effectiveBackendType !== 'pty') {
+    // A pane launched under a different runtime plugin (or with/without one)
+    // runs a different execution layer; one that cannot be confirmed is not
+    // reused either. Kill + cold-spawn so the hook wraps the new generation.
+    // A durable retirement tombstone (written outside the swappable sessions
+    // root when a fresh pane could not be confirmed retired) forces the same
+    // cold path even after the sessions root is repaired to an empty dir.
+    const pluginStampCold = runtimePluginRequiresColdStart(
+      readRuntimePluginStamp(config.session.dataDir, cfg.sessionId),
+      runtimePlugin === undefined ? undefined : runtimePluginFingerprint(runtimePlugin),
+      runtimePlugin !== undefined,
+    );
+    const retirement = readRuntimePluginRetirementRecord(config.session.dataDir, cfg.sessionId);
+    if (pluginStampCold || retirement) {
+      if (retirement && 'unreadable' in retirement) {
+        throw new Error(`Runtime plugin retirement evidence for session ${cfg.sessionId} is unreadable; refusing to reattach`);
+      }
+      if (retirement?.generation
+        && runtimePluginTargetKey(retirement.generation.target) !== runtimePluginTargetKey(selectedBackend.persistentBackendTarget)) {
+        throw new Error(`Runtime plugin retirement target mismatch for session ${cfg.sessionId}; refusing to kill or reuse another backend target`);
+      }
+      log(`[runtime-plugin] persistent pane ${cfg.sessionId} is unprovenanced or retirement-pending — killing + cold-spawning`);
+      // Throws unless the exact selected target is probed missing; only then is
+      // the pane gone and the tombstone safe to clear.
+      retireSelectedPersistentPane(persistentSessionName, `[runtime-plugin] refusing to start session ${cfg.sessionId}`);
+      // Clear only the generation whose target was just confirmed missing.
+      try {
+        clearRuntimePluginRetirementTombstone(config.session.dataDir, cfg.sessionId, {
+          generation: retirement?.generation,
+        });
+      } catch (clearErr) { log(`WARN could not clear plugin retirement tombstone: ${(clearErr as Error)?.message ?? clearErr}`); }
+    }
+  }
+  if (willReattachPersistent && persistentSessionName && effectiveBackendType !== 'pty') {
     const launchedWith = readCredentialSourceStamp(config.session.dataDir, cfg.sessionId);
     const envPolicyChanged = envPolicyRequiresColdStart(readEnvPolicyStamp(config.session.dataDir, cfg.sessionId), cfg.envPolicy);
     if (launchedWith !== (credentialSourceDir ?? null) || envPolicyChanged || credentialSourcePreflight?.requiresColdStart) {
@@ -47280,6 +47403,15 @@ async function spawnCliBody(
   }
 
   // Record which credential source this CLI generation launches with. The write
+  // below is deferred until backend selection has settled, so this generation's
+  // target always includes the exact socket/name/agent descriptor.
+  const launchGeneration = createRuntimePluginLaunchGeneration(spawnStartedAtMs, selectedBackend.persistentBackendTarget);
+  // Failure settlement must stay bound to THIS attempt even if a newer spawn
+  // installs its backend in the worker-global slot before this catch runs.
+  const launchBackend = backend;
+  const launchPersistentTarget = selectedBackend.persistentBackendTarget;
+  const launchPersistentSessionName = persistentSessionName;
+  const launchBackendType = effectiveBackendType;
   // is deferred until final validation/publication succeeds, so a late refusal
   // cannot leave a new stamp describing a generation that never launched. A
   // verified reattach keeps the existing record.
@@ -48452,6 +48584,10 @@ async function spawnCliBody(
   delete childEnv.BOTMUX_PROTECTED_EGRESS_REQUIRED;
   applySessionTagPathEnv(childEnv, cfg.sessionTag);
   if (cfg.promptInjection === 'none') clearBotmuxPromptEnv(childEnv);
+  if (!isTMatesSelection(cfg.cliId, cfg.wrapperCli)) {
+    delete childEnv.TMATES_BOT_PROFILE;
+    delete perBotInjectEnv.TMATES_BOT_PROFILE;
+  }
   const runtimeBinding = workerSessionEventScope?.contextBinding();
   if (runtimeBinding) childEnv.BOTMUX_RUNTIME_BINDING_ID = runtimeBinding.bindingId;
   else delete childEnv.BOTMUX_RUNTIME_BINDING_ID;
@@ -50660,6 +50796,15 @@ async function spawnCliBody(
         ? (riffBackendConfig as EffectiveMojoConfig | undefined)?.env
         : undefined,
     });
+    if (isTMatesSelection(cfg.cliId, cfg.wrapperCli)) {
+      // Only the matching, bundled runner should ever receive a TMates profile.
+      readTMatesProfile(effectiveChildEnv.TMATES_BOT_PROFILE);
+      const launch = resolveCliSpawn(resolveRunnerPath('cli.js'), ['tmates-runner']);
+      spawnBin = launch.command;
+      spawnArgs = launch.args;
+      configuredWrapperLaunch = { bin: spawnBin, args: [...spawnArgs] };
+      return { applied: true };
+    }
     let aidenCodexShimDir: string | undefined;
     // Session identity has NO channel other than the shim: when trigger-user
     // auth / Lark tool binding injects the non-prefixed identity keys
@@ -51135,6 +51280,54 @@ async function spawnCliBody(
     return false;
   };
 
+  // A plugin launch whose fingerprint cannot be finalized after the pane exists
+  // is unprovenanced. Retire exactly the fresh persistent pane this spawn
+  // created and authoritatively confirm it is gone; merely throwing would let a
+  // surviving pane be warm-reattached after the operator repairs the sessions
+  // root. Returns confirmed=true only on a 'missing' post-kill probe.
+  const retireUnprovenancedFreshPane = (): { confirmed: boolean } => {
+    // 1. Creation-identity retirement: the backend kills ONLY the exact session
+    // this spawn created (server pid + session id + created time). A present
+    // false/throwing hook never falls through to a name/target kill.
+    const retireCreated = (launchBackend as { retireSessionCreatedBySpawn?: () => boolean } | null)
+      ?.retireSessionCreatedBySpawn;
+    const result = retireRuntimePluginFreshPane({
+      ...(typeof retireCreated === 'function'
+        ? { retireCreated: () => retireCreated.call(launchBackend) }
+        : {}),
+      // 2. Only genuine hook absence reaches this attempt's captured exact-target
+      // fallback (including a custom socket); name-only is the no-target last resort.
+      killTarget: () => {
+        if (launchPersistentTarget) killPersistentBackendTarget(launchPersistentTarget, cfg.sessionId);
+        else if (launchPersistentSessionName) {
+          killPersistentSession(launchBackendType as PersistentBackendType, launchPersistentSessionName, cfg.sessionId);
+        }
+      },
+      probe: () => {
+        if (!launchPersistentSessionName || launchBackendType === 'pty') return 'missing';
+        try {
+          return probePaneAfterKill(launchPersistentSessionName, launchPersistentTarget);
+        } catch {
+          return 'unknown';
+        }
+      },
+      onRetireError: (retireErr) => {
+        log(`WARN retireSessionCreatedBySpawn failed during provenance failure: ${(retireErr as Error)?.message ?? retireErr}`);
+      },
+      onKillError: (killErr) => {
+        log(`WARN target kill of fresh ${launchBackendType} pane failed: ${(killErr as Error)?.message ?? killErr}`);
+      },
+    });
+    if (result.confirmed) {
+      log(`Runtime plugin launch failed; retired the fresh ${launchBackendType} pane${result.creationHookPresent ? '' : ' via target kill'}`);
+    } else if (result.creationHookPresent) {
+      log(`ERROR fresh ${launchBackendType} pane still present after creation-identity retire (probe: ${result.probe}); refusing name-based kill`);
+    } else {
+      log(`ERROR runtime plugin launch failed and the fresh ${launchBackendType} pane was not confirmed gone (probe: ${result.probe})`);
+    }
+    return { confirmed: result.confirmed };
+  };
+
   // Create the asymmetric candidate as late as possible. Persistent backends
   // receive it even on a predicted reattach: an actual reuse ignores the
   // launch env and proves the old key, while an actual fresh start consumes
@@ -51144,10 +51337,34 @@ async function spawnCliBody(
   let programStatusRelayReceipt: ProgramStatusRelayLaunchReceipt | undefined;
   let programStatusRelayLaunched = false;
   let scopePayloadLauncherActive = false;
+  let runtimePluginPendingWritten = false;
+  let runtimePluginFinalized = false;
   try {
     let runtime: Awaited<ReturnType<typeof resolveAgentRuntime>> | undefined;
-    if (runtimePlugin !== undefined) {
-      if (willReattachPersistent || codexRpcEngine || (effectiveBackendType !== 'pty' && effectiveBackendType !== 'tmux')) {
+    // Taken before the hook runs, so the stamp describes the module this launch
+    // used even if the file changes while the launch is in flight.
+    let runtimeFingerprint: string | undefined;
+    // Mark the new generation pending before any pane can be created. If this
+    // launch fails after the pane exists and best-effort cleanup cannot kill it,
+    // the pending marker survives and forces a cold start next time even after
+    // the plugin is switched off; a bare deletion would look like "no plugin"
+    // and let the wrapped pane be reattached. The successful finalize below
+    // replaces this with the fingerprint (or removes it for a plain launch).
+    // A plugin-enabled launch MUST persist provenance: if the sessions root is
+    // unusable it refuses here, before the wrapper pane is created, so the pane
+    // can never later be mistaken for a plain host pane. Plain launches skip the
+    // bookkeeping on an abnormal root instead of bricking relocated layouts.
+    if (!willReattachPersistent) {
+      markRuntimePluginStampPending(config.session.dataDir, cfg.sessionId, {
+        requireProvenance: runtimePlugin !== undefined,
+        generation: launchGeneration,
+      });
+      runtimePluginPendingWritten = runtimePlugin !== undefined;
+    }
+    // A verified reattach (the runtime-plugin gate above matched the pane's
+    // stamp) keeps the pane the hook already wrapped; nothing is launched.
+    if (runtimePlugin !== undefined && !willReattachPersistent) {
+      if (codexRpcEngine || (effectiveBackendType !== 'pty' && effectiveBackendType !== 'tmux')) {
         throw new Error('Runtime plugin cannot replace this launch');
       }
       // Give the hook the composed baseline (child env + policy-filtered
@@ -51156,13 +51373,30 @@ async function spawnCliBody(
       // authenticated host identity/routing keys afterwards so the plugin
       // cannot forge or drop them.
       const hookEnv = composeRuntimeHookEnv(childEnv, perBotInjectEnv);
-      runtime = await resolveAgentRuntime(runtimePlugin, {
-        cliId: effectiveCliId,
-        bin: spawnBin,
-        args: [...spawnArgs],
-        cwd: spawnCwd,
-        env: hookEnv,
-      });
+      try {
+        runtime = await resolveAgentRuntime(runtimePlugin, {
+          cliId: effectiveCliId,
+          bin: spawnBin,
+          args: [...spawnArgs],
+          cwd: spawnCwd,
+          env: hookEnv,
+          adoptMode: cfg.adoptMode === true,
+          ...(cfg.existingAppServerEndpoint ? { existingAppServerEndpoint: cfg.existingAppServerEndpoint } : {}),
+          remote: isRemoteBackendType(effectiveBackendType),
+          backendType: effectiveBackendType,
+        });
+      } catch (err) {
+        // A slow hook can reject (e.g. its 30s timeout) exactly while the session
+        // is closing or a newer spawn generation supersedes this one. Normalize
+        // that overlap to the superseded signal instead of reporting a fatal
+        // hook error / error card for a launch nobody still wants.
+        if (closeRequested || spawnGeneration !== cliSpawnGeneration) throw new CliSpawnSupersededError();
+        throw err;
+      }
+      // Stamp the fingerprint of the module THIS process actually executed
+      // (memoized at first load), not a fresh disk hash that could drift after
+      // an in-life edit while ESM still serves the cached hook.
+      runtimeFingerprint = runtime.fingerprint;
       if (closeRequested) throw new CliSpawnSupersededError();
       ({ bin: spawnBin, args: spawnArgs, cwd: spawnCwd } = runtime);
     }
@@ -51298,6 +51532,47 @@ async function spawnCliBody(
         willReattachPersistent,
       }),
     });
+    // A deferred Pi long prompt is delivered by the bundled extension reading
+    // BOTMUX_PI_INITIAL_PROMPT_FILE at runtime (the argv @file is deliberately
+    // not baked in defer mode). An allowlist runtime plugin can withhold that
+    // host-path key; the extension then only logs an error and sends zero user
+    // messages, silently losing the task. Refuse the launch instead of dropping
+    // the prompt; the operator must forward the key or use a non-allowlist setup.
+    if (deferredPiPromptChannelWithheld({
+      runtimePluginActive: !!runtime,
+      hostEnvHasFile: !!childEnv[PI_INITIAL_PROMPT_FILE_ENV],
+      finalEnvHasFile: !!spawnEnvPlan.childEnv[PI_INITIAL_PROMPT_FILE_ENV],
+    })) {
+      throw new Error(
+        `Runtime plugin removed ${PI_INITIAL_PROMPT_FILE_ENV}, which this deferred Pi prompt needs; `
+        + 'forward that variable to the plugin environment (or disable the allowlist withholding) so the first prompt is delivered',
+      );
+    }
+    // Lifecycle/transport env that the host composed but an allowlist plugin may
+    // strip from the final env. The helper only flags a key when the host set a
+    // non-empty value, so keys that this spawn did not arm are never required.
+    //  - dsh-tui's bridge is the sole runtime env consumer of the ready/turn-idle
+    //    commands (claude-code injectsReadyHook but installs via hookInstall and
+    //    never reads this env), so scope those to dsh-tui.
+    //  - workflow local SessionStart transport (signal file/nonce) is armed for
+    //    workflow nodes; losing it fixes the gate to a ~45s fallback.
+    const lifecycleRequiredKeys: string[] = [
+      ...(cliAdapter.id === 'dsh-tui' ? ['BOTMUX_READY_COMMAND', 'BOTMUX_TURN_IDLE_COMMAND'] : []),
+      'BOTMUX_SESSION_READY_SIGNAL_FILE',
+      'BOTMUX_SESSION_READY_SIGNAL_NONCE',
+    ];
+    const withheldLifecycleKeys = runtimePluginWithheldEnvKeys({
+      runtimePluginActive: !!runtime,
+      requiredKeys: lifecycleRequiredKeys,
+      hostEnv: childEnv,
+      finalEnv: spawnEnvPlan.childEnv,
+    });
+    if (withheldLifecycleKeys.length > 0) {
+      throw new Error(
+        `Runtime plugin removed required lifecycle/transport env key(s) ${withheldLifecycleKeys.join(', ')}; `
+        + 'forward them to the plugin environment (or disable the allowlist withholding) so readiness/idle signaling works',
+      );
+    }
     if (cliAdapter.id === 'dsh-tui') {
       // Value-free audit line: the fresh demotion itself is silent (no CLI
       // error to inspect), so the resolved intent plus exactly what this spawn
@@ -51333,7 +51608,11 @@ async function spawnCliBody(
         ttadkModel: cfg.model,
         ttadkUseDefaultModelFlag,
       });
-      capturedSpawnCommand = runtime || cfg.triggerEnv || cfg.envPolicy?.mode === 'strict' ? null : buildReproduceCommand({
+      capturedSpawnCommand = shouldCaptureSpawnReproduceCommand({
+        runtimePluginConfigured: runtimePlugin !== undefined,
+        triggerEnv: !!cfg.triggerEnv,
+        strictEnvPolicy: cfg.envPolicy?.mode === 'strict',
+      }) ? buildReproduceCommand({
         backendType: effectiveBackendType,
         bin: reproduceLaunch.bin,
         args: reproduceLaunch.args,
@@ -51342,7 +51621,7 @@ async function spawnCliBody(
         injectEnv: spawnEnvPlan.injectEnv,
         unsetEnv: spawnEnvPlan.unsetEnv,
         gitConfigPairs,
-      });
+      }) : null;
     } catch (err: any) {
       capturedSpawnCommand = null;
       log(`Failed to capture reproduce command: ${err?.message ?? err}`);
@@ -51548,6 +51827,29 @@ async function spawnCliBody(
     }
     if (!willReattachPersistent) {
       writeEnvPolicyStamp(config.session.dataDir, cfg.sessionId, cfg.envPolicy);
+      writeRuntimePluginStamp(config.session.dataDir, cfg.sessionId, runtimeFingerprint, {
+        requireProvenance: runtimePlugin !== undefined,
+        generation: launchGeneration,
+      });
+      runtimePluginFinalized = runtimePlugin !== undefined;
+      // A healthy fresh launch also retires the matching old tombstone: the
+      // selected target was already proven missing at selection time, so leaving
+      // it behind would make the NEXT restart kill this healthy replacement.
+      const previousRetirement = readRuntimePluginRetirementRecord(config.session.dataDir, cfg.sessionId);
+      const retirementGeneration = runtimePluginRetirementGenerationToClear(
+        previousRetirement,
+        selectedBackend.persistentBackendTarget,
+        spawnStartedAtMs,
+      );
+      if (retirementGeneration) {
+        try {
+          clearRuntimePluginRetirementTombstone(config.session.dataDir, cfg.sessionId, {
+            generation: retirementGeneration,
+          });
+        } catch (clearErr) {
+          log(`WARN could not clear superseded plugin retirement tombstone: ${(clearErr as Error)?.message ?? clearErr}`);
+        }
+      }
       // Which configured environment this CLI really got (Dashboard marks a
       // running session whose stamp no longer matches the config). A reattach
       // keeps the pane — and its env — so it keeps the old stamp.
@@ -51559,13 +51861,48 @@ async function spawnCliBody(
   } catch (err) {
     cleanupCodexAppControlBootstrap();
     programStatusRelayPlanCleanup?.();
+    if (!willReattachPersistent && runtimePluginPendingWritten && !runtimePluginFinalized) {
+      // Every failure after PENDING, not only fingerprint publication, follows
+      // the same ownership-aware retirement and durable quarantine path.
+      const settlement = settleRuntimePluginLaunchFailure({
+        generationCurrent: spawnGeneration === cliSpawnGeneration,
+        pendingWritten: runtimePluginPendingWritten,
+        finalized: runtimePluginFinalized,
+        retire: retireUnprovenancedFreshPane,
+        writeTombstone: () => {
+          writeRuntimePluginRetirementTombstone(config.session.dataDir, cfg.sessionId, {
+            reason: (err as Error)?.message ?? String(err),
+            backendType: effectiveBackendType,
+            generation: launchGeneration,
+          });
+        },
+        onTombstoneError: (tombErr) => {
+          log(`ERROR could not persist plugin retirement tombstone: ${(tombErr as Error)?.message ?? tombErr}`);
+        },
+      });
+      if (settlement.attempted && !settlement.confirmed) {
+        const evidence = settlement.tombstoneRecorded
+          ? 'a retirement tombstone was recorded outside the sessions root'
+          : 'WARNING: the retirement tombstone could not be persisted; the session needs manual inspection';
+        throw new Error(
+          `Runtime plugin launch failed (${(err as Error)?.message ?? err}); ${evidence}`,
+          { cause: err },
+        );
+      }
+    }
     if (!willReattachPersistent && sandboxTreeOutlivesPane) {
-      // A fresh persistent launch can fail AFTER it created its pane (tmux:
-      // new-session done, then mkfifo / the FIFO wake fd / pipe-pane failed).
-      // That pane would still run the CLI against this tree, so retire exactly
-      // the session this spawn created, and roll the tree back only once the
-      // name authoritatively resolves to nothing. Otherwise keep the tree.
-      sandboxTreeOutlivesWorker = !retireFailedFreshPersistentPane();
+      // A superseded attempt no longer owns the mutable backend/target slot.
+      // Leave both the successor's pane and the tree untouched.
+      if (spawnGeneration !== cliSpawnGeneration) {
+        sandboxTreeOutlivesWorker = true;
+      } else {
+        // A fresh persistent launch can fail AFTER it created its pane (tmux:
+        // new-session done, then mkfifo / the FIFO wake fd / pipe-pane failed).
+        // That pane would still run the CLI against this tree, so retire exactly
+        // the session this spawn created, and roll the tree back only once the
+        // name authoritatively resolves to nothing. Otherwise keep the tree.
+        sandboxTreeOutlivesWorker = !retireFailedFreshPersistentPane();
+      }
     }
     throw err;
   } finally {
@@ -52633,6 +52970,10 @@ async function spawnCliBody(
       mode: effectiveResume ? 'baseline-existing' : 'fresh-empty',
       dataDir: bridgeClaudeDataDir,
       ...(liveCliStartedAtMs !== undefined ? { liveCliStartedAtMs } : {}),
+      // Precise generation boundary: the attested process start when known,
+      // otherwise the spawn mark (earlier than process exec, so the first
+      // post-spawn answer written before watcher attach is still admitted).
+      proofFloorMs: liveCliStartedAtMs ?? spawnStartedAtMs,
     });
   }
 
@@ -53260,16 +53601,24 @@ async function spawnCliBody(
       );
     }
   }, args => ({ turnId: args[1], origin: args[2]?.sessionOrigin })));
-  backend.onPendingFinal?.(bindSessionRuntimeCallback((final) => {
+  backend.onPendingFinal?.(bindSessionRuntimeCallback(async (final) => {
     if (fatalWorkerErrorPending || backend !== observedBackend) return;
     log(`Re-delivering unconfirmed remote final for turn ${final.turnId.substring(0, 12)}`);
     try {
+      const replay = isTMatesSelection(cfg.cliId, cfg.wrapperCli)
+        ? { dispatchAttempt: tmatesFinalAttempt(cfg.remoteBackendState, final.turnId) } : undefined;
+      if (replay) {
+        const mode = await restoreLinkRefModeThroughHost({ turnId: final.turnId, ...replay });
+        if (fatalWorkerErrorPending || backend !== observedBackend) return;
+        rememberTurnLinkRefMode(final.turnId, replay.dispatchAttempt, mode);
+      }
       deliverRemoteTurnFinal(
         final.content,
         final.turnId,
         undefined,
         acknowledgeRemoteFinalWhenPersisted(observedBackend, final.turnId, true),
         true,
+        replay,
       );
     } catch (err) {
       log(`Remote final re-delivery failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -54487,6 +54836,7 @@ function killCli(opts: {
   if (typeof backgroundAuthorityHold !== 'undefined') backgroundAuthorityHold.reset();
   if (typeof legacyAgentAckPairer !== 'undefined') legacyAgentAckPairer.reset();
   if (typeof clearBackgroundHoldTimer === 'function') clearBackgroundHoldTimer();
+  if (typeof modelFallbackTracker !== 'undefined') modelFallbackTracker.reset();
   if (typeof promptReadyDisplacedTurns !== 'undefined') promptReadyDisplacedTurns.length = 0;
   activeTurnAuthority.clear();
   traexNativeContinuation.reset();
@@ -61586,6 +61936,12 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       if (!backend && crashDiagnosticStopped && lastInitConfig && !lastInitConfig.adoptMode) {
         log('Message received after crash-loop stop; retrying CLI start');
         destroyCrashDiagnosticTerminal('retry after message');
+        // This direct retry bypasses killCli(), so tear down the prior bridge
+        // watcher/tracker here; otherwise the old watcher survives and the
+        // startBridgeWatcher inside spawnCli installs a second one, and the
+        // old tracker's live-dedup state can swallow the new generation's
+        // first same-model proof.
+        stopBridgeWatcher();
         stopStuckDetector();
         tuiPromptBlocking = false;
         stopScreenUpdates();

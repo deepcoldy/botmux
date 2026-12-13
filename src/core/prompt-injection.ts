@@ -12,6 +12,7 @@ export {
   type ZeroPromptSandboxValue,
 } from './zero-prompt-support.js';
 import { supportsZeroPromptInjection } from './zero-prompt-support.js';
+import { runtimePluginActive } from './runtime-plugin-setting.js';
 
 export function sessionPromptInjection(ds: Pick<DaemonSession, 'session' | 'initConfig'>): PromptInjection {
   // Historical/adopted sessions predate this setting and retain their original
@@ -67,8 +68,10 @@ export function zeroPromptInjectionForBot(larkAppId?: string, cliId?: string, fr
 }
 
 /** Attachment names and paths are input data, not instructions. Deliberately
- * bypass customizable prompt fragments, even for the attachment label. */
+ * bypass customizable prompt fragments, even for the attachment label. Under a
+ * runtime plugin the host download path is withheld (formatAttachmentsHint). */
 export function buildZeroPromptInput(content: string, attachments?: LarkAttachment[]): string {
   if (!attachments?.length) return content;
-  return [content, ...attachments.map(a => `[${a.type}] ${a.name}: ${a.path}`)].join('\n\n');
+  const withholdPaths = runtimePluginActive();
+  return [content, ...attachments.map(a => withholdPaths ? `[${a.type}] ${a.name}` : `[${a.type}] ${a.name}: ${a.path}`)].join('\n\n');
 }

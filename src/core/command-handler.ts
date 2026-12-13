@@ -4583,8 +4583,14 @@ export async function handleCommand(
         }
         // 卡片只取 summary（聚合 + 规则建议）；span 明细留给 dashboard Insight tab。
         // buildSafeInsightReport 同步、只读、自带 fail-closed 脱敏，raw 永不进结构。
+        let insightBotCliId: CliId | undefined;
+        try {
+          const insightAppId = ds.larkAppId ?? ds.session.larkAppId ?? larkAppId;
+          insightBotCliId = insightAppId ? getBot(insightAppId)?.config?.cliId : undefined;
+        } catch { /* unregistered bot id */ }
+        const insightCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? insightBotCliId ?? 'unknown';
         const report = buildSafeInsightReport({
-          cliId: ds.session.cliId ?? 'unknown',
+          cliId: insightCliId,
           sessionId: ds.session.sessionId,
           cliSessionId: ds.session.cliSessionId,
           cwd: ds.session.workingDir,
@@ -9411,9 +9417,11 @@ export async function handleCommand(
           ...(helpCliId === 'atomcode'
             ? [t('cmd.effort.atomcode_usage', undefined, loc)]
             : helpCliId === 'qodercli'
-              ? [t('cmd.effort.qoder_usage', undefined, loc)]
-              : ['codex', 'codex-app'].includes(helpCliId)
-                ? [t('cmd.effort.usage', undefined, loc)] : []),
+              ? [t('cmd.effort.qoder_usage', undefined, loc), t('cmd.mode.qoder_usage', undefined, loc)]
+              : helpCliId === 'codex-app'
+                ? [t('cmd.effort.usage', undefined, loc), t('help.codex_app_btw', undefined, loc)]
+                : helpCliId === 'codex'
+                  ? [t('cmd.effort.usage', undefined, loc)] : []),
           t('help.close', { cliName }, loc),
           t('help.dismiss', undefined, loc),
           t('help.cleanup_wt', undefined, loc),

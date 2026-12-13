@@ -2731,6 +2731,8 @@ export interface QoderConfigResult {
 export interface QoderModeResult {
   status: 'applied' | 'future_only' | 'invalid' | 'unavailable' | 'error' | 'superseded';
   mode?: import('./services/qoder-acp.js').QoderAcpModeId;
+  /** Correlation id of the daemon→worker control request (present on worker replies). */
+  requestId?: string;
   choices?: string[];
   reason?: string;
   /** Terminal outcome for an earlier future_only acknowledgement. */
@@ -3461,6 +3463,10 @@ export type WorkerToDaemonBase =
       servingModel?: string;
       /** True when re-seeded from historical pre-spawn transcript rather than a live post-spawn turn. */
       seeded?: boolean;
+      /** Worker CLI spawn generation that produced this observation. Lets the
+       *  daemon keep a late attestation for the same generation from re-raising
+       *  the stale fence after a live proof already cleared it. */
+      cliSpawnGeneration?: number;
     }
   | { type: 'native_session_title_generated'; title: string }
   /** Worker-side CLI incarnation is about to restart through a path that

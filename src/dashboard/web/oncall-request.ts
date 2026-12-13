@@ -2,12 +2,12 @@ import { useCallback, useContext, useRef } from 'react';
 import { controlCsrfHeaders } from './control-csrf.js';
 import { BotProfileRequestContext } from './wecom-bot-config.js';
 
-export function useOncallWrite(browser: string) {
+export function useOncallWrite(browser?: string) {
   const send = useContext(BotProfileRequestContext);
   const renewed = useRef<string | undefined>(undefined);
   return useCallback(async (method: 'PUT' | 'POST', url: string, body: unknown) => {
     const submit = () => send(method, url, body, {
-      'x-botmux-oncall-browser': browser,
+      ...(browser ? { 'x-botmux-oncall-browser': browser } : {}),
       ...(renewed.current ? { 'x-botmux-csrf': renewed.current } : controlCsrfHeaders()),
     });
     const result = await submit();

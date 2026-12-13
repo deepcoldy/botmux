@@ -67,6 +67,7 @@ import {
   type RoleProfileSummary,
 } from './roles.js';
 import { confirm } from './confirm-modal.js';
+import { setLeaveGuard } from './leave-guard.js';
 import { botAvatarHtml, loadNameMaps } from './ui.js';
 
 type RolesTab = 'groups' | 'profiles';
@@ -205,7 +206,7 @@ function BotAvatar(props: { bot: { botName?: string; larkAppId?: string; botAvat
   );
 }
 
-function RolesPage(props: { tab: RolesTab }) {
+export function RolesPage(props: { tab: RolesTab }) {
   const tr = useT();
   const alive = useAliveRef();
   const scheduleTimer = useTimers();
@@ -243,6 +244,7 @@ function RolesPage(props: { tab: RolesTab }) {
   const [selectedProfileBotId, setSelectedProfileBotId] = useState<string | null>(null);
   const [profileEntries, setProfileEntries] = useState<RoleProfileEntry[]>([]);
   const [profileEditingContent, setProfileEditingContent] = useState('');
+  const [profileSavedContent, setProfileSavedContent] = useState('');
   const [selectedApplyGroupId, setSelectedApplyGroupId] = useState<string | null>(null);
   const [applyForce, setApplyForce] = useState(false);
   const [selectedApplyBotIds, setSelectedApplyBotIds] = useState<Set<string>>(() => new Set());
@@ -265,7 +267,31 @@ function RolesPage(props: { tab: RolesTab }) {
   const profilesRef = useRef(profiles);
   profilesRef.current = profiles;
   const profileSelectSerial = useRef(0);
+  // Async save continuations close over the render that started the save, so
+  // they cannot see a later A->B->A navigation through state alone. Mirror the
+  // latest selection and editor baseline for reconciliation decisions.
+  const profileSelectionRef = useRef({ profileId: null as string | null, botId: null as string | null });
+  profileSelectionRef.current = { profileId: selectedProfileId, botId: selectedProfileBotId };
+  // Per-row explicit user-edit counters for the profile textarea. Unlike string
+  // equality against the baseline, these survive an edit that happens to revert
+  // to the old text (a real user action must not be treated as "no edit") and
+  // attribute edits to the row they were made on (including the window where a
+  // return GET is still pending but the new row is already selected).
+  const profileRowEditRevRef = useRef(new Map<string, number>());
+  // Row key whose committed content is currently bound to the textarea. The
+  // selection moves before its GET resolves, so this distinguishes "editor is
+  // showing this row" from "selection already moved but content is stale".
+  const profileEditorRowRef = useRef<string | null>(null);
+  // Per-row mutation epoch: a delete bumps the epoch so an in-flight save for
+  // that row loses reconciliation and cannot resurrect the deleted entry.
+  const profileRowEpochRef = useRef(new Map<string, number>());
+  // Monotonic generation for profile entries-list requests so an old response
+  // (e.g. a save's) cannot overwrite a newer delete/refresh result.
+  const profileEntriesGenRef = useRef(0);
+  const profileRowKey = (profileId: string, botId: string) => `${profileId}/${botId}`;
   const profileIdInputRef = useRef<HTMLInputElement | null>(null);
+  const discardConfirmRef = useRef<AbortController | null>(null);
+  useEffect(() => () => { discardConfirmRef.current?.abort(); }, []);
 
   const selectedGroup = selectedGroupId ? groups.find(group => group.chatId === selectedGroupId) : undefined;
   const selectedBot = selectedGroup && selectedBotId
@@ -292,6 +318,55 @@ function RolesPage(props: { tab: RolesTab }) {
   );
   const roleByteLen = byteLength(editingContent);
   const profileByteLen = byteLength(profileEditingContent);
+  const isProfiles = props.tab === 'profiles';
+  const roleDirty = Boolean(
+    selectedRole && (
+      editingContent !== (selectedRole.content ?? '')
+      || editingCompositionMode !== (selectedRole.compositionMode ?? null)
+      || (selectedRole.replyPrivately === true && editingPrivateReplyNotice.trim() !== (selectedRole.privateReplyNotice ?? ''))
+    ),
+  );
+  const profileDirty = Boolean(
+    selectedProfileId && selectedProfileBotId && profileEditingContent !== profileSavedContent,
+  );
+  const hasUnsavedChanges = isProfiles ? profileDirty : roleDirty;
+
+  useEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const cleanup = setLeaveGuard(() => ({
+      title: tr('workspaceAgents.discardTitle'),
+      message: tr('workspaceAgents.discard'),
+      confirmLabel: tr('workspaceAgents.discardConfirm'),
+    }));
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    const hasWindowEvents = typeof window !== 'undefined' && typeof window.addEventListener === 'function';
+    if (hasWindowEvents) window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      cleanup();
+      if (hasWindowEvents) window.removeEventListener?.('beforeunload', onBeforeUnload);
+    };
+  }, [hasUnsavedChanges, tr]);
+
+  async function confirmDiscardUnsaved(): Promise<boolean> {
+    if (discardConfirmRef.current) return false;
+    const controller = new AbortController();
+    discardConfirmRef.current = controller;
+    try {
+      const ok = await confirm({
+        title: tr('workspaceAgents.discardTitle'),
+        message: tr('workspaceAgents.discard'),
+        confirmLabel: tr('workspaceAgents.discardConfirm'),
+        danger: true,
+        signal: controller.signal,
+      });
+      return ok && alive.current && !controller.signal.aborted;
+    } finally {
+      if (discardConfirmRef.current === controller) discardConfirmRef.current = null;
+    }
+  }
 
   const flash = useCallback((setter: Dispatch<SetStateAction<FlashState>>, text: string, isError = false) => {
     const id = Date.now() + Math.random();
@@ -395,7 +470,7 @@ function RolesPage(props: { tab: RolesTab }) {
           const requestedBot = requestedBotId
             ? requestedGroup.memberBots.find(bot => bot.inChat && bot.larkAppId === requestedBotId)
             : undefined;
-          if (requestedBot) void handleSelectBot(requestedGroup.chatId, requestedBot.larkAppId);
+          if (requestedBot) void handleSelectBot(requestedGroup.chatId, requestedBot.larkAppId, { skipDirtyCheck: true });
         }
       }
       setLoadingTree(false);
@@ -428,7 +503,8 @@ function RolesPage(props: { tab: RolesTab }) {
     setApplyStatus({ kind: 'idle' });
   }, [profileEntryKey, selectedApplyBotKey]); // Re-default only when available bots/entries change.
 
-  async function handleSelectBot(groupId: string, botId: string): Promise<void> {
+  async function handleSelectBot(groupId: string, botId: string, opts?: { skipDirtyCheck?: boolean }): Promise<void> {
+    if (!opts?.skipDirtyCheck && roleDirty && !await confirmDiscardUnsaved()) return;
     const serial = ++selectSerial.current;
     fullSaveRetrySerial.current = null;
     setSelectedGroupId(groupId);
@@ -458,8 +534,9 @@ function RolesPage(props: { tab: RolesTab }) {
   }
 
   async function handleGroupRefresh(): Promise<void> {
+    if (roleDirty && !await confirmDiscardUnsaved()) return;
     const detail = roleSaveSerial.current === null && selectedGroupId && selectedBotId
-      ? handleSelectBot(selectedGroupId, selectedBotId)
+      ? handleSelectBot(selectedGroupId, selectedBotId, { skipDirtyCheck: true })
       : undefined;
     await Promise.all([detail, refreshRoleGlobalState()]);
   }
@@ -637,31 +714,57 @@ function RolesPage(props: { tab: RolesTab }) {
     }
   }
 
+  // Load the profile entries list and commit only if this is the newest request.
+  // Save/delete/select/refresh all funnel through this so an older response can
+  // never overwrite a newer result (e.g. a save's entries landing after delete).
+  const refreshProfileEntriesGuarded = async (profileId: string): Promise<void> => {
+    // A late request for a profile the user has already left must not bump the
+    // global generation: doing so would invalidate the active profile's
+    // in-flight load. Re-check synchronously before taking a generation slot.
+    if (profileSelectionRef.current.profileId !== profileId) return;
+    const gen = ++profileEntriesGenRef.current;
+    const entries = await loadProfileEntries(profileId);
+    if (!alive.current || gen !== profileEntriesGenRef.current) return;
+    // A profile switch during the await owns the list now; never let this
+    // response (possibly for the previous profile) clobber the active one.
+    if (profileSelectionRef.current.profileId !== profileId) return;
+    setProfileEntries(entries);
+  };
+
   async function handleSelectProfile(profileId: string): Promise<void> {
     const clean = profileId.trim();
     if (!isValidProfileId(clean)) return;
+    if (profileDirty && !await confirmDiscardUnsaved()) return;
     const serial = ++profileSelectSerial.current;
     setSelectedProfileId(clean);
     setSelectedProfileBotId(null);
+    profileSelectionRef.current = { profileId: clean, botId: null };
     setProfileEditingContent('');
+    setProfileSavedContent('');
+    profileEditorRowRef.current = null;
     setApplyStatus({ kind: 'idle' });
     setSelectedApplyGroupId(current => current ?? groups[0]?.chatId ?? null);
-    const entries = await loadProfileEntries(clean);
+    // Must share the entries generation so a save's older entries response
+    // cannot overwrite this reselect's list (same-profile or cross-profile).
+    await refreshProfileEntriesGuarded(clean);
     if (!alive.current || serial !== profileSelectSerial.current) return;
-    setProfileEntries(entries);
     setProfileFlash(null);
   }
 
   async function handleSelectProfileBot(botId: string): Promise<void> {
     if (!selectedProfileId) return;
+    if (profileDirty && !await confirmDiscardUnsaved()) return;
     const serial = ++profileSelectSerial.current;
     setSelectedProfileBotId(botId);
+    profileSelectionRef.current = { profileId: selectedProfileId, botId };
     const entry = await loadProfileEntry(selectedProfileId, botId);
     if (!alive.current || serial !== profileSelectSerial.current) return;
-    setProfileEditingContent(entry.content ?? '');
-    const entries = await loadProfileEntries(selectedProfileId);
+    const content = entry.content ?? '';
+    setProfileEditingContent(content);
+    setProfileSavedContent(content);
+    profileEditorRowRef.current = profileRowKey(selectedProfileId, botId);
+    await refreshProfileEntriesGuarded(selectedProfileId);
     if (!alive.current || serial !== profileSelectSerial.current) return;
-    setProfileEntries(entries);
     setProfileFlash(null);
   }
 
@@ -671,9 +774,7 @@ function RolesPage(props: { tab: RolesTab }) {
     const nextProfiles = await refreshProfiles();
     if (!alive.current) return;
     if (selectedProfileId) {
-      const entries = await loadProfileEntries(selectedProfileId);
-      if (!alive.current) return;
-      setProfileEntries(entries);
+      await refreshProfileEntriesGuarded(selectedProfileId);
     }
     void refreshRoleContext(snapshot.groups, nextProfiles);
   }
@@ -696,18 +797,67 @@ function RolesPage(props: { tab: RolesTab }) {
   }
 
   async function handleSaveProfileEntry(): Promise<void> {
-    if (!selectedProfileId || !selectedProfileBotId) return;
+    const profileId = selectedProfileId;
+    const botId = selectedProfileBotId;
+    if (!profileId || !botId) return;
+    const key = profileRowKey(profileId, botId);
+    const savedContent = profileEditingContent;
+    const editRevAtStart = profileRowEditRevRef.current.get(key) ?? 0;
+    const epochAtStart = profileRowEpochRef.current.get(key) ?? 0;
     setProfileSaving(true);
     try {
-      const ok = await saveProfileEntry(selectedProfileId, selectedProfileBotId, profileEditingContent);
+      const ok = await saveProfileEntry(profileId, botId, savedContent);
       if (!alive.current) return;
-      const nextProfiles = await refreshProfiles();
-      if (!alive.current) return;
-      const entries = await loadProfileEntries(selectedProfileId);
-      if (!alive.current) return;
-      setProfileEntries(entries);
-      void refreshRoleContext(groups, nextProfiles);
-      flash(setProfileFlash, ok ? tr('roles.saved') : tr('roles.saveFailed'), !ok);
+      // A delete (or newer row epoch) supersedes this save: never resurrect.
+      if ((profileRowEpochRef.current.get(key) ?? 0) !== epochAtStart) return;
+      // Reconcile the editor only when the user is currently viewing this row
+      // (covers staying and A->B->A; a different active row is left untouched).
+      const current = profileSelectionRef.current;
+      if (ok && current.profileId === profileId && current.botId === botId) {
+        // This reconciliation is authoritative for the row: invalidate any GET
+        // (including a same-row reselect) still in flight so its older read
+        // cannot land afterwards and overwrite the committed result.
+        profileSelectSerial.current += 1;
+        const editedAfterStart = (profileRowEditRevRef.current.get(key) ?? 0) > editRevAtStart;
+        if (profileEditorRowRef.current === key) {
+          // Textarea is bound to this row's committed content. Move the baseline
+          // to the committed value; adopt it only if the user made no edit after
+          // starting the save (an explicit revert counts as an edit and is kept).
+          setProfileSavedContent(savedContent);
+          if (!editedAfterStart) setProfileEditingContent(savedContent);
+        } else {
+          // Selection is this row but its GET has not committed yet, so the
+          // textarea still shows the previous row's content.
+          if (editedAfterStart) {
+            // The user already typed a draft for this row during the loading
+            // window: keep it (the edit revision attributes it to this row) and
+            // anchor the baseline to the committed value so it stays dirty.
+            setProfileSavedContent(savedContent);
+            profileEditorRowRef.current = key;
+          } else {
+            // No edit for this row yet: the visible text is the previous row's
+            // discarded draft, so adopt the authoritative saved content.
+            setProfileEditingContent(savedContent);
+            setProfileSavedContent(savedContent);
+            profileEditorRowRef.current = key;
+          }
+        }
+      }
+      // Refresh the profile list/entries only while the same profile is open;
+      // entries commit is generation-guarded against delete/refresh reordering.
+      if (profileSelectionRef.current.profileId === profileId) {
+        const nextProfiles = await refreshProfiles();
+        if (!alive.current) return;
+        // The profile may have changed during the profile-list await; do not
+        // issue a stale entries request that could invalidate the new profile's
+        // in-flight generation.
+        if (profileSelectionRef.current.profileId !== profileId) return;
+        await refreshProfileEntriesGuarded(profileId);
+        if (!alive.current) return;
+        if (profileSelectionRef.current.profileId !== profileId) return;
+        void refreshRoleContext(groups, nextProfiles);
+        flash(setProfileFlash, ok ? tr('roles.saved') : tr('roles.saveFailed'), !ok);
+      }
     } finally {
       if (alive.current) setProfileSaving(false);
     }
@@ -718,14 +868,26 @@ function RolesPage(props: { tab: RolesTab }) {
     if (!await confirm({ title: '删除配置项', message: tr('roles.confirmDeleteProfileEntry'), danger: true })) return;
     setProfileDeleting(true);
     try {
-      await deleteProfileEntry(selectedProfileId, selectedProfileBotId);
+      const deletedOk = await deleteProfileEntry(selectedProfileId, selectedProfileBotId);
       if (!alive.current) return;
+      if (!deletedOk) {
+        // Delete failed: keep the draft/baseline and any in-flight save eligible
+        // to reconcile, so we never end up blank-and-clean while the row exists.
+        flash(setProfileFlash, tr('roles.deleteFailed'), true);
+        return;
+      }
+      // Invalidate any in-flight save for this row so its late success response
+      // cannot reconcile the deleted entry back into the editor.
+      const deletedKey = profileRowKey(selectedProfileId, selectedProfileBotId);
+      profileRowEpochRef.current.set(deletedKey, (profileRowEpochRef.current.get(deletedKey) ?? 0) + 1);
       setProfileEditingContent('');
+      setProfileSavedContent('');
+      profileEditorRowRef.current = null;
       const nextProfiles = await refreshProfiles();
       if (!alive.current) return;
-      const entries = await loadProfileEntries(selectedProfileId);
+      if (profileSelectionRef.current.profileId !== selectedProfileId) return;
+      await refreshProfileEntriesGuarded(selectedProfileId);
       if (!alive.current) return;
-      setProfileEntries(entries);
       void refreshRoleContext(groups, nextProfiles);
     } finally {
       if (alive.current) setProfileDeleting(false);
@@ -770,7 +932,6 @@ function RolesPage(props: { tab: RolesTab }) {
   const savingCurrentRole = roleSaving && roleSaveSerial.current === selectSerial.current;
   const roleSaveDisabled = roleSaving || roleDeleting || roleByteLen > MAX_ROLE_BYTES || editingContent.trim().length === 0;
   const profileSaveDisabled = profileSaving || profileByteLen > MAX_ROLE_BYTES || profileEditingContent.trim().length === 0;
-  const isProfiles = props.tab === 'profiles';
   const tabs = (
     <nav className="roles-subnav insight-tabs" role="tablist" aria-label={tr('roles.title')}>
       <a href="#/roles" className={`itab${isProfiles ? '' : ' on'}`} role="tab" aria-selected={!isProfiles}>{tr('roles.tabGroups')}</a>
@@ -1065,7 +1226,13 @@ function RolesPage(props: { tab: RolesTab }) {
                         placeholder={tr('roles.profileEditorPlaceholder')}
                         rows={12}
                         value={profileEditingContent}
-                        onChange={ev => setProfileEditingContent(ev.target.value)}
+                        onChange={ev => {
+                          if (selectedProfileId && selectedProfileBotId) {
+                            const editKey = profileRowKey(selectedProfileId, selectedProfileBotId);
+                            profileRowEditRevRef.current.set(editKey, (profileRowEditRevRef.current.get(editKey) ?? 0) + 1);
+                          }
+                          setProfileEditingContent(ev.target.value);
+                        }}
                       />
                       <div className="roles-editor-footer">
                         <Flash flash={profileFlash} />

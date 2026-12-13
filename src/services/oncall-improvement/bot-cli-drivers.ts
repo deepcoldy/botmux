@@ -22,6 +22,7 @@ import { buildSeededQoderSettings, QODER_PAT_ENV_KEYS } from '../qoder-isolated-
 import { buildOneShotEnv, hostRequiresCredentialIsolation, oneShotProfileEnv } from '../session-group-title.js';
 import { isCurrentBotCliFailure, type CurrentBotCliFailure } from './cli-diagnostics.js';
 import { canonicalReviewPath, reviewSandboxArgs, withinReviewPath } from './review-sandbox.js';
+import { claudeKeychainLookup, inspectDarwinBinary, readDarwinProfile, runDarwinClaude, sandboxArgs } from './darwin-review.js';
 import { ANALYZER_TIMEOUT_MS, readRegular, runNative, withAnalyzerTimeout, type AnalyzerProvider } from './review-process.js';
 
 type ConfigFailure = CurrentBotCliFailure | 'analyzer_network_policy_unsupported';
@@ -34,10 +35,12 @@ interface ReviewLaunch {
   commandOverride: boolean;
   searchPath?: string;
   home: string;
+  user?: string;
   source: string;
   botCodexHome: boolean;
   sandbox: boolean;
   paths?: BotConfig['sandboxPaths'];
+  loginOnly?: boolean;
   workingDir?: string;
   model?: string;
   env: NodeJS.ProcessEnv;
@@ -62,7 +65,6 @@ const proxyEnv = /^(?:https?_proxy|no_proxy|all_proxy)$/i;
 
 function currentBotCliLaunch(bot: BotConfig, dataDir: string, driver: ReviewCliDriver): ReviewLaunch | ConfigFailure {
   if (analyzerHasNetworkPolicy(bot)) return 'analyzer_network_policy_unsupported';
-  if (process.platform !== 'linux') return 'isolated_cli_platform';
   // wrapperCli selects an alternate launcher protocol. cliPathOverride is
   // the executable entry point and can be a regular script or symlink.
   if (bot.wrapperCli) return 'isolated_cli_native_required';
@@ -98,6 +100,7 @@ function currentBotCliLaunch(bot: BotConfig, dataDir: string, driver: ReviewCliD
       appId: bot.larkAppId, cliId: bot.cliId, backendType: bot.backendType,
       command: expandHomePath(bot.cliPathOverride?.trim() || driver.command),
       commandOverride: !!bot.cliPathOverride?.trim(), searchPath: env.PATH, home, source,
+      user: process.platform === 'darwin' && bot.cliId === 'claude-code' ? env.USER : undefined,
       botCodexHome, sandbox: !driver.preserveCodexLaunch || mode !== 'off',
       paths,
       workingDir: workingDir ? resolve(expandHomePath(workingDir)) : undefined,
@@ -108,14 +111,15 @@ function currentBotCliLaunch(bot: BotConfig, dataDir: string, driver: ReviewCliD
 
 function checkedLaunch(bot: BotConfig, dataDir: string) {
   if (analyzerHasNetworkPolicy(bot)) return 'analyzer_network_policy_unsupported';
-  if (process.platform !== 'linux') return 'isolated_cli_platform';
+  if (!['linux', 'darwin'].includes(process.platform)) return 'isolated_cli_platform';
+  if (process.platform === 'darwin' && !['claude-code', 'codex'].includes(bot.cliId)) return 'isolated_cli_adapter';
   const driver = drivers.get(bot.cliId);
   if (!driver) return 'isolated_cli_adapter';
   const launch = currentBotCliLaunch(bot, dataDir, driver);
   return typeof launch === 'string' ? launch : { driver, launch };
 }
 
-/** Static inspection for Dashboard status. Capability probes run only inside bwrap. */
+/** Static inspection for Dashboard status. Capability probes run only inside the sandbox. */
 export function currentBotCliUnavailableReason(bot: BotConfig, dataDir: string): UnavailableReason | undefined {
   const checked = checkedLaunch(bot, dataDir);
   if (typeof checked === 'string') return checked;
@@ -136,11 +140,11 @@ export function currentBotCliConfigReason(bot: BotConfig, dataDir: string): Conf
   return typeof checked === 'string' ? checked : undefined;
 }
 
-export function currentBotCliAnalyzer(bot: BotConfig, dataDir: string, currentBot: () => BotConfig): AnalyzerProvider {
+export function currentBotCliAnalyzer(bot: BotConfig, dataDir: string, currentBot: () => BotConfig, loginOnly = false): AnalyzerProvider {
   const checked = checkedLaunch(bot, dataDir);
   if (typeof checked === 'string') throw new Error(checked);
   const { launch, driver } = checked;
-  return driver.analyzer(launch, dataDir, () => {
+  return driver.analyzer(loginOnly ? { ...launch, loginOnly } : launch, dataDir, () => {
     const current = checkedLaunch(currentBot(), dataDir);
     if (typeof current === 'string') throw new Error(current);
     if (!isDeepStrictEqual(launch, current.launch)) throw new Error('authority_changed');
@@ -229,11 +233,95 @@ const codexReviewOverrides = [
   '-c', 'developer_instructions=""',
 ];
 
+function inspectMacCodex(launch: ReviewLaunch, dataDir: string) {
+  if (!isAbsolute(dataDir)) throw new Error('invalid_data_directory');
+  if (launch.paths?.deny?.length) throw new Error('isolated_cli_sandbox');
+  const native = inspectDarwinBinary(launch.command, launch.searchPath, true);
+  const source = reviewProfileRoot(launch, dataDir);
+  const settings = parseToml(readDarwinProfile(source, 'config.toml')?.toString() ?? '');
+  if (settings.profile || settings.openai_base_url || settings.chatgpt_base_url || launch.env.OPENAI_BASE_URL
+    || settings.model_catalog_json || typeof settings.model_providers === 'object' && Object.hasOwn(settings.model_providers, 'openai'))
+    throw new Error('isolated_cli_model_provider');
+  const model = launch.model || (typeof settings.model === 'string' ? settings.model : undefined);
+  if (settings.model_reasoning_effort !== undefined && typeof settings.model_reasoning_effort !== 'string')
+    throw new Error('isolated_cli_profile_unreadable');
+  const proxy = Object.fromEntries(Object.entries(launch.env).filter(([key]) => proxyEnv.test(key)));
+  const base = { native, model, proxy: { ...proxy, ...native.proxy },
+    config: { model_reasoning_effort: settings.model_reasoning_effort } };
+  const id = settings.model_provider;
+  if (id && id !== 'openai') {
+    // No auth commands, ambient secrets, alternate login or inherited hooks.
+    const providers = settings.model_providers;
+    const provider = typeof id === 'string' && providers && typeof providers === 'object' && Object.hasOwn(providers, id)
+      ? (providers as Record<string, Record<string, unknown>>)[id] : undefined;
+    if (launch.loginOnly || typeof id !== 'string' || !provider || typeof provider.base_url !== 'string'
+      || provider.wire_api !== 'responses' || provider.auth || provider.requires_openai_auth || provider.env_http_headers
+      || provider.http_headers || provider.query_params || provider.env_key && provider.experimental_bearer_token)
+      throw new Error('isolated_cli_model_provider');
+    const url = new URL(provider.base_url);
+    if (url.username || url.password || url.search || url.hash || (url.protocol !== 'https:'
+      && !(url.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname))))
+      throw new Error('isolated_cli_model_provider');
+    const key = typeof provider.env_key === 'string' && /^(?:OPENAI_API_KEY|[A-Z][A-Z0-9_]*_API_KEY)$/.test(provider.env_key)
+      ? launch.env[provider.env_key] : provider.experimental_bearer_token;
+    if (typeof key !== 'string' || !key) throw new Error('isolated_cli_login_required');
+    return { ...base, auth: undefined, proxy: { ...base.proxy, REVIEW_API_KEY: key },
+      config: { ...base.config, model_provider: id, model_providers: { [id]: { name: id,
+        base_url: provider.base_url, wire_api: 'responses', env_key: 'REVIEW_API_KEY' } } } };
+  }
+  const raw = readDarwinProfile(source, 'auth.json', 128 * 1024);
+  const credential = raw && JSON.parse(raw.toString());
+  const tokens = credential?.tokens;
+  const fileKey = credential?.OPENAI_API_KEY;
+  const envKey = launch.env.OPENAI_API_KEY;
+  const key = envKey || fileKey;
+  const mode = credential?.auth_mode;
+  if (credential?.preferred_auth_method !== undefined || (key && tokens)
+    || (envKey && fileKey && envKey !== fileKey) || (key && mode && mode !== 'apikey')
+    || (tokens && mode && mode !== 'chatgpt')) throw new Error('isolated_cli_login_conflict');
+  let auth;
+  if (typeof key === 'string' && key) {
+    auth = { auth_mode: 'apikey', OPENAI_API_KEY: key };
+  } else if (typeof tokens?.access_token === 'string' && tokens.access_token && typeof tokens.id_token === 'string' && tokens.id_token) {
+    auth = { auth_mode: 'chatgpt', tokens: { access_token: tokens.access_token, id_token: tokens.id_token,
+      account_id: tokens.account_id, refresh_token: '' } };
+  } else throw new Error(launch.botCodexHome ? 'isolated_cli_isolated_login_required' : 'isolated_cli_login_required');
+  return { ...base, auth };
+}
+
+async function macCodexReview(launch: ReviewLaunch, dataDir: string, checkCurrent: () => void,
+  system: string, input: string, signal: AbortSignal) {
+  const initial = inspectMacCodex(launch, dataDir);
+  const { native, model, auth, proxy } = initial;
+  const scratch = realpathSync(await mkdtemp(join(tmpdir(), 'oncall-review-')));
+  try {
+    const work = join(scratch, 'work');
+    const source = join(scratch, 'profile');
+    const catalogPath = join(scratch, 'models.json');
+    await mkdir(work, { mode: 0o700 });
+    await mkdir(source, { mode: 0o700 });
+    if (auth) await writeFile(join(source, 'auth.json'), JSON.stringify({ ...auth, last_refresh: new Date().toISOString() }), { mode: 0o600 });
+    const config = { ...parseToml(CONSTRAINED_CODEX_CONFIG), ...initial.config };
+    await writeFile(join(source, 'config.toml'), stringifyToml(config), { mode: 0o600 });
+    const childEnv = { ...proxy, HOME: scratch, CODEX_HOME: source, TMPDIR: scratch, PATH: '/no-executables', LANG: 'en_US.UTF-8' };
+    applySessionOwnerEnv(childEnv, undefined);
+    const verify = () => {
+      checkCurrent();
+      if (!isDeepStrictEqual(initial, inspectMacCodex(launch, dataDir))) throw new Error('authority_changed');
+    };
+    verify();
+    return await appServerReview({ launch: { ...launch, model }, source, bin: native.sandbox, work, cliWork: work, childEnv,
+      launchArgs: async () => [...sandboxArgs(native, scratch), ...codexReviewOverrides],
+      catalogHostPath: catalogPath, catalogPath, system, input, signal, checkCurrent: verify });
+  } finally { await rm(scratch, { recursive: true, force: true }); }
+}
+
 function currentCodexAnalyzer(launch: ReviewLaunch, dataDir: string,
   checkCurrent: () => void): AnalyzerProvider {
   return withAnalyzerTimeout({
     async analyze(system, input, signal) {
       checkCurrent();
+      if (process.platform === 'darwin') return macCodexReview(launch, dataDir, checkCurrent, system, input, signal);
       const { executable, sandbox } = currentCodexExecutable(launch);
       if (!isAbsolute(dataDir)) throw new Error('invalid_data_directory');
       const scratch = await mkdtemp(join(tmpdir(), 'oncall-analyzer-'));
@@ -364,6 +452,7 @@ interface PrintDriver extends SandboxedDriver {
 type ProfileReader = (file: string, limit?: number) => Buffer | undefined;
 
 function readPinnedProfileFile(root: string, file: string, limit = 1024 * 1024): Buffer | undefined {
+  if (process.platform === 'darwin') return readDarwinProfile(root, file, limit);
   const flags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
   let directory = openSync('/', flags);
   try {
@@ -388,7 +477,8 @@ function reviewProfileRoot(launch: ReviewLaunch, dataDir: string): string {
   const stateRoots = [dirname(dataDir), join(userHome, '.botmux'), join(launch.home, '.botmux')].map(canonicalReviewPath);
   const allowedBotRoot = join(canonicalReviewPath(dirname(dataDir)), 'bots', launch.appId);
   const protectedRoots = ['/usr', '/bin', '/lib', '/lib64', '/etc', '/dev', '/proc', '/sys', '/run', '/work',
-    ...baselineDeniedHostPaths('linux', userHome), ...baselineDeniedHostPaths('linux', canonicalReviewPath(launch.home))];
+    ...baselineDeniedHostPaths(process.platform === 'darwin' ? 'darwin' : 'linux', userHome),
+    ...baselineDeniedHostPaths(process.platform === 'darwin' ? 'darwin' : 'linux', canonicalReviewPath(launch.home))];
   const includes = (path: string, roots: string[]) => roots.some(root => withinReviewPath(path, root));
   if (own !== allowedBotRoot || ['/', '/tmp', '/var/tmp'].includes(source)
     || includes(source, protectedRoots.map(canonicalReviewPath))
@@ -507,15 +597,54 @@ function prepareReviewSandbox(command: string, profileSpec: ReviewCliDriver['pro
   return { argsFor, childEnv };
 }
 
+function inspectMacReview(driver: PrintDriver, launch: ReviewLaunch, dataDir: string, probe = false) {
+  if (launch.cliId !== 'claude-code' || launch.paths?.deny?.length) throw new Error('isolated_cli_sandbox');
+  const native = inspectDarwinBinary(launch.command, launch.searchPath);
+  const source = reviewProfileRoot(launch, dataDir);
+  const { env } = readSandboxedProfile(driver, launch, source);
+  const login = { ...env, ...launch.env };
+  if (launch.loginOnly && (login.ANTHROPIC_BASE_URL || login.ANTHROPIC_AUTH_TOKEN || login.ANTHROPIC_API_KEY))
+    throw new Error('isolated_cli_custom_login');
+  if (login.CLAUDE_CODE_OAUTH_TOKEN && (login.ANTHROPIC_BASE_URL || login.ANTHROPIC_API_KEY || login.ANTHROPIC_AUTH_TOKEN))
+    throw new Error('isolated_cli_login_conflict');
+  if (!login.ANTHROPIC_API_KEY && !login.ANTHROPIC_AUTH_TOKEN && !login.CLAUDE_CODE_OAUTH_TOKEN) {
+    if (login.ANTHROPIC_BASE_URL) throw new Error('isolated_cli_login_required');
+    const keychain = claudeKeychainLookup(source, launch, probe);
+    if (keychain.status === 'unavailable') throw new Error('isolated_cli_login_required');
+    if (!probe || keychain.status === 'absent') {
+      const raw = keychain.status === 'absent' ? readDarwinProfile(source, '.credentials.json', 128 * 1024)
+        : keychain.credential;
+      const oauth = raw && JSON.parse(raw.toString()).claudeAiOauth;
+      if (!(oauth?.expiresAt > Date.now() + 150_000) || typeof oauth.accessToken !== 'string'
+        || !/^sk-ant-oat[0-9]+-[A-Za-z0-9_-]+$/.test(oauth.accessToken)) throw new Error('isolated_cli_login_required');
+      login.CLAUDE_CODE_OAUTH_TOKEN = oauth.accessToken;
+    }
+  }
+  return { ...native, source, env: login };
+}
+
 function printDriver(driver: PrintDriver): ReviewCliDriver {
   return {
     ...driver,
-    inspect(launch, dataDir) { inspectSandboxedLaunch(driver, launch, dataDir); },
+    inspect(launch, dataDir) {
+      if (process.platform === 'darwin') inspectMacReview(driver, launch, dataDir, true);
+      else inspectSandboxedLaunch(driver, launch, dataDir);
+    },
     analyzer(launch, dataDir, checkCurrent) {
       return withAnalyzerTimeout({
         async analyze(system, input, signal) {
           checkCurrent();
           if (!isAbsolute(dataDir)) throw new Error('invalid_data_directory');
+          if (process.platform === 'darwin') {
+            return runDarwinClaude(() => {
+              checkCurrent();
+              return inspectMacReview(driver, launch, dataDir);
+            }, driver.args(system, launch.model), input, signal, (help, bare) => {
+              if ([...(bare ? ['--bare'] : []), '--model', ...driver.requiredFlags].some(flag => !hasHelpFlag(help, flag))) {
+                throw new Error('isolated_cli_no_tool_mode_unverified');
+              }
+            }, driver.answer);
+          }
           const { sandbox, executable, executableIdentity, source, profile } = inspectSandboxedLaunch(driver, launch, dataDir);
           const scratch = await mkdtemp(join(tmpdir(), 'oncall-analyzer-'));
           try {
@@ -586,8 +715,14 @@ const claude = printDriver({
     if (env && Object.keys(env).some(key => !!env[key] && unsupportedLaunchEnv.test(key))) {
       throw new Error('isolated_cli_environment');
     }
-    const connection = Object.fromEntries(Object.entries(env ?? {}).filter(([key, value]) =>
-      typeof value === 'string' && (claudeConnectionEnv.test(key) || proxyEnv.test(key))));
+    const connection = Object.fromEntries(Object.entries(env ?? {}).filter((entry): entry is [string, string] =>
+      typeof entry[1] === 'string' && (claudeConnectionEnv.test(entry[0]) || proxyEnv.test(entry[0]))));
+    if (process.platform === 'darwin') {
+      // No wrapper or login helpers. Pass only the selected connection in memory.
+      const env: NodeJS.ProcessEnv = { ...connection };
+      if (!launch.model && !env.ANTHROPIC_MODEL && !launch.env.ANTHROPIC_MODEL && typeof settings.model === 'string') env.ANTHROPIC_MODEL = settings.model;
+      return { files: new Map(), env };
+    }
     const files = new Map<string, string | Buffer>();
     files.set('settings.json', JSON.stringify({ model: typeof settings.model === 'string' ? settings.model : undefined,
       env: connection, disableAllHooks: true, disableClaudeAiConnectors: true, autoMemoryEnabled: false }));
@@ -609,7 +744,7 @@ const claude = printDriver({
     return { files };
   },
   args: (system, model) => ['--print', ...(model ? [`--model=${model}`] : []), '--tools', '',
-    '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources', 'user',
+    '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources', process.platform === 'darwin' ? '' : 'user',
     '--settings', '{"disableAllHooks":true,"disableClaudeAiConnectors":true}', '--system-prompt', system,
     '--no-session-persistence', '--permission-mode', 'dontAsk', '--disable-slash-commands',
     '--output-format', 'stream-json', '--verbose'],
@@ -787,6 +922,7 @@ const drivers = new Map<string, ReviewCliDriver>([
     preserveCodexLaunch: true,
     validateEnv: env => env.CLI_EXTRA_ARGS?.trim() ? 'isolated_cli_environment' : undefined,
     inspect(launch, dataDir) {
+      if (process.platform === 'darwin') { inspectMacCodex(launch, dataDir); return; }
       const { sandbox } = currentCodexExecutable(launch);
       currentCodexProfile(launch, dataDir, canonicalReviewPath(launch.source), !!sandbox);
     },

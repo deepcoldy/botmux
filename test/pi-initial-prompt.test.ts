@@ -9,9 +9,11 @@ import { shouldQueueInitialPrompt } from '../src/codex-rpc-lifecycle.js';
 import { createPiAdapter } from '../src/adapters/cli/pi.js';
 import {
   PI_INITIAL_PROMPT_ARG_BYTE_LIMIT,
+  deferredPiPromptChannelWithheld,
   piInitialPromptNeedsFile,
   preparePiInitialPromptArg,
 } from '../src/adapters/cli/pi-initial-prompt.js';
+import { freezeRuntimeHostEnv } from '../src/core/agent-runtime.js';
 import {
   PI_INITIAL_PROMPT_COMMAND,
   PI_INITIAL_PROMPT_COMMAND_NAME,
@@ -258,6 +260,56 @@ describe('Pi initial prompt @file delivery', () => {
       prompt: longBotmuxPrompt(),
       sessionId: 'sess-no-dir',
     })).toThrow(/SESSION_DATA_DIR/);
+  });
+});
+
+describe('Pi deferred prompt under a runtime plugin allowlist', () => {
+  it('flags only the plugin case where the host file channel vanished from the final env', () => {
+    const hostFile = '/data/session/pi-initial-prompts/s/initial.prompt.md';
+    // Plain launch: host key present and no plugin → never withheld.
+    expect(deferredPiPromptChannelWithheld({
+      runtimePluginActive: false, hostEnvHasFile: true, finalEnvHasFile: true,
+    })).toBe(false);
+    // Forwarding plugin keeps the key → delivered.
+    expect(deferredPiPromptChannelWithheld({
+      runtimePluginActive: true, hostEnvHasFile: true, finalEnvHasFile: true,
+    })).toBe(false);
+    // Allowlist drops it → worker must refuse rather than lose the prompt.
+    expect(deferredPiPromptChannelWithheld({
+      runtimePluginActive: true, hostEnvHasFile: true, finalEnvHasFile: false,
+    })).toBe(true);
+    // No deferred file channel was prepared → nothing to guard.
+    expect(deferredPiPromptChannelWithheld({
+      runtimePluginActive: true, hostEnvHasFile: false, finalEnvHasFile: false,
+    })).toBe(false);
+  });
+
+  it('an allowlist freeze strips the host-path key and the guard detects it', () => {
+    const hostFile = '/data/session/pi-initial-prompts/s/initial.prompt.md';
+    const hostEnv = {
+      PATH: '/usr/bin',
+      BOTMUX_SESSION_ID: 's',
+      [PI_INITIAL_PROMPT_FILE_ENV]: hostFile,
+    };
+    // Allowlist plugin returns a subset that omits the host-path prompt file.
+    const finalEnv = freezeRuntimeHostEnv({ PATH: '/sandbox/bin' }, hostEnv);
+    expect(finalEnv[PI_INITIAL_PROMPT_FILE_ENV]).toBeUndefined();
+    expect(deferredPiPromptChannelWithheld({
+      runtimePluginActive: true,
+      hostEnvHasFile: !!hostEnv[PI_INITIAL_PROMPT_FILE_ENV],
+      finalEnvHasFile: !!finalEnv[PI_INITIAL_PROMPT_FILE_ENV],
+    })).toBe(true);
+    // A forwarding plugin that keeps the key has it pinned to the host value.
+    const forwarded = freezeRuntimeHostEnv(
+      { PATH: '/sandbox/bin', [PI_INITIAL_PROMPT_FILE_ENV]: '/evil.md' },
+      hostEnv,
+    );
+    expect(forwarded[PI_INITIAL_PROMPT_FILE_ENV]).toBe(hostFile);
+    expect(deferredPiPromptChannelWithheld({
+      runtimePluginActive: true,
+      hostEnvHasFile: true,
+      finalEnvHasFile: !!forwarded[PI_INITIAL_PROMPT_FILE_ENV],
+    })).toBe(false);
   });
 });
 

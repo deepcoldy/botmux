@@ -1,3 +1,4 @@
+import { remoteRunnerForLaunch, sessionWrapperCli } from '../adapters/tmates/selection.js';
 import type { RemoteRunnerConfig } from '../adapters/backend/remote-runner-config.js';
 import type { BackendType } from '../adapters/backend/types.js';
 import type { BotConfig } from '../bot-registry.js';
@@ -11,7 +12,7 @@ import type { DaemonSession } from './types.js';
 /** Routing and help use the same effective backend and provider policy. A live
  * worker keeps its startup configuration; changes apply at its next spawn. */
 export function sessionDelegatedSlashCommands(
-  bot: Pick<BotConfig, 'cliId' | 'backendType' | 'remoteRunner'> | undefined,
+  bot: Pick<BotConfig, 'cliId' | 'backendType' | 'remoteRunner' | 'wrapperCli'> | undefined,
   ds: Pick<DaemonSession, 'session' | 'initConfig' | 'worker'> | undefined,
   defaultBackend: BackendType,
 ): ReadonlySet<string> {
@@ -22,7 +23,7 @@ export function sessionDelegatedSlashCommands(
   );
   const runner = ds?.worker && !ds.worker.killed && ds.initConfig?.backendType === 'remote-runner'
     ? ds.initConfig.backendConfig as RemoteRunnerConfig | undefined
-    : bot?.remoteRunner;
+    : remoteRunnerForLaunch(cliId, sessionWrapperCli(ds?.session, bot?.wrapperCli), bot?.remoteRunner);
   return resolveDelegatedSlashCommands(runner, backend);
 }
 

@@ -447,7 +447,9 @@ import {
   updateTaskWithOptionalPrecondition,
   type SchedulePreconditionMutation,
 } from './schedule-precondition-config.js';
-import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, clearPromptInjectionResumeForExternalSuspend, killWorker, requestSessionRestart, isSessionRestartInFlight, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, refreshStreamingCardUsage, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, hasUnacceptedCliInput, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession } from './worker-pool.js';
+import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, clearPromptInjectionResumeForExternalSuspend, killWorker, requestSessionRestart, isSessionRestartInFlight, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, refreshStreamingCardUsage, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, hasUnacceptedCliInput, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession, isQoderBypassBlocked, updateQoderMode } from './worker-pool.js';
+import { isSharedAdoptSession } from './shared-adopt.js';
+import { QODER_PERMISSION_MODES, normalizeQoderModeInput } from '../services/qoder-live-notifications.js';
 import { dismissSessionGroup, type DismissResult } from './dismiss-command.js';
 import { cleanupDismissWorktrees } from './worktree-cleanup-run.js';
 import { absorbedHostForTurn, sameMergedTurnGroup } from './turn-absorption-state.js';
@@ -618,6 +620,7 @@ import {
   type HeadlessSessionRecord,
 } from '../services/headless-session-store.js';
 import { isTtadkWrapper, resolveCliSelection, selectionKeyForBot } from '../setup/cli-selection.js';
+import { isTMatesSelection } from '../adapters/tmates/selection.js';
 import { authorizeClaudeModelWrite } from '../services/claude-replace-policy.js';
 import { type CliAvailabilityProbe } from '../setup/cli-availability.js';
 import { agentSaveProbePlan, probeAgentSaveAvailability, resolveAgentSaveSelection, AgentSaveProbeError } from '../dashboard/agent-save-probe.js';
@@ -5068,6 +5071,136 @@ ipcRoute('DELETE', '/api/sessions/:sessionId/model-pin', async (req, res, params
       const body = modelPinClearError(error);
       return jsonRes(res, body.error === 'session_not_found' ? 404 : 409, body);
     }
+  });
+});
+
+ipcRoute('POST', '/api/sessions/:sessionId/mode', async (req, res, params) => {
+  if (!ipcHmacAuthorized(req)) return jsonRes(res, 403, { ok: false, error: 'host_management_required' });
+  const body = await readJsonBodyOrBadJson<{ mode?: unknown }>(req, res, 4096);
+  if (body === undefined) return;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return jsonRes(res, 400, { ok: false, error: 'bad_json' });
+  }
+  const targetMode = normalizeQoderModeInput(body.mode);
+  if (!targetMode) {
+    return jsonRes(res, 400, {
+      ok: false,
+      error: 'invalid_mode',
+      choices: [...QODER_PERMISSION_MODES],
+    });
+  }
+  const ds = findActiveBySessionId(params.sessionId);
+  if (!ds) {
+    const persisted = sessionStore.getOwnedSession(params.sessionId);
+    if (persisted?.status === 'closed') {
+      return jsonRes(res, 409, { ok: false, error: 'session_closed' });
+    }
+    return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
+  }
+  if (ds.session.status !== 'active') {
+    return jsonRes(res, 409, { ok: false, error: 'session_not_active' });
+  }
+  let botCfg: { cliId?: string; disableCliBypass?: boolean } | undefined;
+  try { botCfg = getBot(ds.larkAppId).config; } catch { /* orphan */ }
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg?.cliId;
+  if (cliId !== 'qodercli') {
+    return jsonRes(res, 400, { ok: false, error: 'qoder_only' });
+  }
+  if (ds.adoptedFrom || ds.initConfig?.adoptMode || isSharedAdoptSession(ds)) {
+    return jsonRes(res, 409, { ok: false, error: 'shared_adopt_unsupported' });
+  }
+  if (isRemoteBackendSession(ds)) {
+    return jsonRes(res, 409, { ok: false, error: 'remote_backend_unsupported' });
+  }
+  // Hard security ceiling: never permit switching into `yolo` when `disableCliBypass`
+  // is active on the bot config or the session's initConfig.
+  const bypassBlocked = botCfg?.disableCliBypass === true
+    || ds.initConfig?.disableCliBypass === true
+    || isQoderBypassBlocked(ds, botCfg);
+  if (targetMode === 'yolo' && bypassBlocked) {
+    return jsonRes(res, 403, { ok: false, error: 'disable_cli_bypass' });
+  }
+
+  const hotWorker = ds.worker;
+  const hotGeneration = ds.workerGeneration;
+  const hotNativeId = ds.session.cliSessionId;
+  const previousObservedMode = ds.activeRuntimeMode ?? ds.session.qoderMode ?? null;
+  const stillAuthorized = () => findActiveBySessionId(params.sessionId) === ds
+    && ds.worker === hotWorker
+    && ds.workerGeneration === hotGeneration
+    && (hotNativeId === undefined || ds.session.cliSessionId === hotNativeId)
+    && ds.session.status === 'active'
+    && !(targetMode === 'yolo' && isQoderBypassBlocked(ds));
+
+  // A busy switch is acknowledged `future_only` and settles later. The runtimeMode
+  // SSE patch covers the applied case; publish a terminal patch for every other
+  // outcome (superseded/error/worker invalidation) so the Dashboard control does
+  // not keep showing a stale pending mode forever.
+  const publishDeferredTerminal = (deferred: import('../types.js').QoderModeResult): void => {
+    try {
+      dashboardEventBus.publish({
+        type: 'session.update',
+        body: {
+          sessionId: params.sessionId,
+          patch: {
+            qoderModeTerminal: {
+              requestId: deferred.requestId,
+              status: deferred.status,
+              ...(deferred.mode ? { mode: deferred.mode } : {}),
+              ...(deferred.observedMode ? { observedMode: deferred.observedMode } : {}),
+            },
+          },
+        },
+      });
+    } catch { /* best-effort live convergence; the row refresh still reconciles */ }
+  };
+
+  const result = await updateQoderMode(ds, targetMode, undefined, stillAuthorized, publishDeferredTerminal);
+  const currentMode = ds.activeRuntimeMode ?? previousObservedMode;
+  if (result.status === 'applied' || result.status === 'future_only') {
+    const mode = result.mode ?? targetMode;
+    return jsonRes(res, 200, {
+      ok: true,
+      status: result.status,
+      mode,
+      // Only the deferred acknowledgement needs correlation with its terminal SSE patch.
+      ...(result.status === 'future_only' && result.requestId ? { requestId: result.requestId } : {}),
+      currentMode: result.status === 'applied' ? (result.observedMode ?? mode) : currentMode,
+    });
+  }
+  if (result.status === 'invalid') {
+    if (result.reason === 'disable_cli_bypass') {
+      return jsonRes(res, 403, { ok: false, error: 'disable_cli_bypass', currentMode });
+    }
+    return jsonRes(res, 400, {
+      ok: false,
+      error: 'invalid_mode',
+      ...(result.choices ? { choices: result.choices } : {}),
+      ...(result.reason ? { message: result.reason } : {}),
+      currentMode: result.observedMode ?? currentMode,
+      ...(result.rollback ? { rollback: result.rollback } : {}),
+    });
+  }
+  if (result.status === 'unavailable') {
+    const error = result.reason === 'shared_adopt'
+      ? 'shared_adopt_unsupported'
+      : result.reason === 'remote_backend'
+        ? 'remote_backend_unsupported'
+        : 'qoder_unavailable';
+    return jsonRes(res, 409, { ok: false, error, currentMode });
+  }
+  if (result.status === 'superseded') {
+    return jsonRes(res, 409, {
+      ok: false,
+      error: 'mode_superseded',
+      currentMode: result.observedMode ?? currentMode,
+    });
+  }
+  return jsonRes(res, 502, {
+    ok: false,
+    error: result.reason ?? 'mode_switch_failed',
+    currentMode: result.observedMode ?? currentMode,
+    ...(result.rollback ? { rollback: result.rollback } : {}),
   });
 });
 
@@ -16553,6 +16686,13 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       selected = resolveAgentSaveSelection(entry, key, body);
       const backendError = zeroPromptBackendChangeError(entry, selected.cliId, entry.backendType, config.daemon.backendType);
       if (backendError) return { write: false, result: { error: backendError } };
+      // TMates binds one Feishu/Lark human principal. apiOnly entries are local
+      // bots or WeCom-managed bots (WeCom records set apiOnly), which have no
+      // matching Lark caller; reject at the shared write boundary so the Agent
+      // profile sync / direct API cannot bypass the onboarding platform gate.
+      if (isTMatesSelection(selected.cliId, selected.wrapperCli) && entry.apiOnly) {
+        return { write: false, result: { error: 'tmates_requires_lark', message: 'TMates Managed Agent 仅支持飞书/Lark 机器人' } };
+      }
       const nextTraexAutoModel = selected.cliId === 'traex'
         ? (autoFieldPresent ? requestedAuto.config : normalizeTraexAutoModelConfig(entry.traexAutoModel).config)
         : undefined;
@@ -17427,7 +17567,57 @@ botConfigPutRoute<{ launchShell?: unknown }>('/api/bot-launch-shell', 'launchShe
   respond: value => ({ ok: true, launchShell: (value as string | null) ?? '' }),
 });
 
-// 管家（决策看板）：`{ steward: {...} | null }`，校验与「等于默认不写盘」同 /config steward。
+async function oncallTraceRequest(req: IncomingMessage, res: ServerResponse) {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  const appId = cachedLarkAppId;
+  if (!appId || req.headers['x-botmux-oncall-trace-app'] !== appId)
+    return jsonRes(res, 403, { ok: false, error: 'owner_required' });
+  const bot = getBot(appId).config;
+  if (bot.apiOnly || normalizeBrand(bot.brand) !== 'feishu') return jsonRes(res, 404, { ok: false, error: 'feature_unavailable' });
+  const current = () => cachedLarkAppId === appId && getBot(appId).config === bot;
+  if (req.method === 'GET') {
+    const query = new URL(req.url ?? '/', 'http://localhost').searchParams;
+    const sessionId = query.get('session');
+    if (!sessionId && query.get('prompts') === '1') {
+      return jsonRes(res, 200, { ok: true, ...oncallStore.getOncallTracePrompts(appId) });
+    }
+    try {
+      const settings = bot.defaultOncall;
+      const result = await readOncallTraces(bot, sessionStore.listSessionsStrict(), new ProtectedResultStore(config.session.dataDir),
+        sessionId ?? undefined);
+      if (!current() || bot.defaultOncall !== settings)
+        return jsonRes(res, 403, { ok: false, error: 'owner_required' });
+      if (!result) return jsonRes(res, 404, { ok: false, error: 'trace_unavailable' });
+      return jsonRes(res, 200, { ok: true, ...result });
+    } catch { return jsonRes(res, 503, { ok: false, error: 'trace_unavailable' }); }
+  }
+  const body = await readJsonBodyOrBadJson<Record<string, unknown>>(req, res, 24 * 1024);
+  if (body === BAD_JSON) return;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return jsonRes(res, 400, { ok: false, error: 'bad_json' });
+  if (!current()) return jsonRes(res, 403, { ok: false, error: 'owner_required' });
+  try {
+    if ('prompts' in body) {
+      if ('traceDir' in body || 'days' in body || 'traceBytedcli' in body) throw new Error('invalid_trace_settings');
+      const snapshot = await oncallStore.setOncallTracePrompts(appId, body.prompts, body.revision, current);
+      if (!current()) throw new Error('owner_required');
+      return jsonRes(res, 200, { ok: true, ...snapshot });
+    }
+    if ((body.traceBytedcli !== undefined && typeof body.traceBytedcli !== 'boolean') ||
+      typeof body.traceDir !== 'string' || typeof body.days !== 'number' || (body.days && body.confirmExpiry !== true))
+      throw new Error('invalid_trace_settings');
+    const traceDir = body.traceDir.trim();
+    if (traceDir) {
+      const validated = validateOncallTraceDir(traceDir, { createIfMissing: true });
+      if (!validated.ok) return jsonRes(res, 400, { ok: false, error: validated.error });
+    }
+    const defaultOncall = await oncallStore.setOncallTraceSettings(appId, traceDir, body.days, current, body.traceBytedcli);
+    return jsonRes(res, 200, { ok: true, defaultOncall, traceBytedcli: defaultOncall.traceBytedcli === true });
+  } catch (error) {
+    const code = error instanceof Error && /^[a-z_]+$/.test(error.message) ? error.message : 'oncall_improvement_unavailable';
+    return jsonRes(res, code === 'owner_required' ? 403 : code === 'configuration_changed' ? 409 : 400, { ok: false, error: code });
+  }
+}
+
 async function oncallImprovementRequest(req: IncomingMessage, res: ServerResponse, action?: string) {
   if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
   const appId = cachedLarkAppId;
@@ -17454,23 +17644,6 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
   }
   if (!authorized || getStrictOwnerOpenId(appId) !== owner) return jsonRes(res, 403, { ok: false, error: 'owner_required' });
   if (req.method === 'GET') {
-    if (action === 'traces') {
-      const query = new URL(req.url ?? '/', 'http://localhost').searchParams;
-      const sessionId = query.get('session');
-      if (!sessionId && query.get('prompts') === '1') {
-        return jsonRes(res, 200, { ok: true, ...oncallStore.getOncallTracePrompts(appId) });
-      }
-      try {
-        const bot = getBot(appId).config;
-        const settings = bot.defaultOncall;
-        const result = await readOncallTraces(bot, sessionStore.listSessionsStrict(), new ProtectedResultStore(config.session.dataDir),
-          sessionId ?? undefined);
-        if (getStrictOwnerOpenId(appId) !== owner || getBot(appId).config !== bot || bot.defaultOncall !== settings)
-          return jsonRes(res, 403, { ok: false, error: 'owner_required' });
-        if (!result) return jsonRes(res, 404, { ok: false, error: 'trace_unavailable' });
-        return jsonRes(res, 200, { ok: true, ...result });
-      } catch { return jsonRes(res, 503, { ok: false, error: 'trace_unavailable' }); }
-    }
     const before = new URL(req.url ?? '/', 'http://localhost').searchParams.get('before') ?? undefined;
     return jsonRes(res, 200, { ok: true, ...runtime.status(owner, before) });
   }
@@ -17480,26 +17653,6 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
   if (getStrictOwnerOpenId(appId) !== owner) return jsonRes(res, 403, { ok: false, error: 'owner_required' });
   try {
     if (req.method === 'PUT') {
-      if (action === 'traces') {
-        if ('prompts' in body) {
-          if ('traceDir' in body || 'days' in body || 'traceBytedcli' in body) throw new Error('invalid_trace_settings');
-          const snapshot = await oncallStore.setOncallTracePrompts(appId, body.prompts, body.revision,
-            () => getStrictOwnerOpenId(appId) === owner);
-          if (getStrictOwnerOpenId(appId) !== owner) throw new Error('owner_required');
-          return jsonRes(res, 200, { ok: true, ...snapshot });
-        }
-        if ((body.traceBytedcli !== undefined && typeof body.traceBytedcli !== 'boolean') ||
-          typeof body.traceDir !== 'string' || typeof body.days !== 'number' || (body.days && body.confirmExpiry !== true))
-          throw new Error('invalid_trace_settings');
-        const traceDir = body.traceDir.trim();
-        if (traceDir) {
-          const validated = validateOncallTraceDir(traceDir, { createIfMissing: true });
-          if (!validated.ok) return jsonRes(res, 400, { ok: false, error: validated.error });
-        }
-        const defaultOncall = await oncallStore.setOncallTraceSettings(appId, traceDir, body.days,
-          () => getStrictOwnerOpenId(appId) === owner, body.traceBytedcli);
-        return jsonRes(res, 200, { ok: true, defaultOncall, traceBytedcli: defaultOncall.traceBytedcli === true });
-      }
       if (!('config' in body)) return jsonRes(res, 400, { ok: false, error: 'missing_config' });
       const readiness = await saveOncallImprovementConfig(appId, owner, body.config);
       if (getStrictOwnerOpenId(appId) !== owner) return jsonRes(res, 403, { ok: false, error: 'owner_required' });
@@ -17593,7 +17746,7 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
     return jsonRes(res, code === 'owner_required' ? 403 : code === 'configuration_changed' ? 409 : 400, { ok: false, error: code });
   }
 }
-for (const method of ['GET', 'PUT']) ipcRoute(method, '/api/oncall-self-improvement/traces', (req, res) => oncallImprovementRequest(req, res, 'traces'));
+for (const method of ['GET', 'PUT']) ipcRoute(method, '/api/oncall-self-improvement/traces', oncallTraceRequest);
 for (const method of ['GET', 'PUT']) ipcRoute(method, '/api/oncall-self-improvement', (req, res) => oncallImprovementRequest(req, res));
 for (const action of ['check', 'authorize', 'oauth-callback', 'run', 'approve', 'reject', 'rollback', 'pair', 'repair-permissions', 'playbook-skill', 'retry-result-delivery']) {
   ipcRoute('POST', `/api/oncall-self-improvement/${action}`, (req, res) => oncallImprovementRequest(req, res, action));

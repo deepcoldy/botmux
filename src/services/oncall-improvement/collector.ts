@@ -1,3 +1,6 @@
+import type { BotConfig } from '../../bot-registry.js';
+import { validateOncallTraceDir, withStoredOncallTrace } from '../oncall-trace.js';
+import { readTraceSummary } from '../oncall-trace-report.js';
 import { scrubSecrets } from '../insight/scrub.js';
 import { buildSafeInsightConversation } from '../insight/report.js';
 import { evaluateOwnerGroupFollowFilter, type OwnerGroupFollowConfig } from '../owner-group-follow-policy.js';
@@ -8,7 +11,7 @@ import { IMPROVEMENT_ANALYZER_INPUT_LIMIT, REVIEW_ENVELOPE_BYTES, improvementEvi
 import type { Session } from '../../types.js';
 import { sha256, type EvidenceRef, type ImprovementCoverage } from './store.js';
 
-export type Evidence = EvidenceRef & { text: string; context?: true };
+export type Evidence = EvidenceRef & { text: string; context?: true; archivedTrace?: true };
 export type ReadLark = (resource: 'messages' | 'message' | 'chats', parameters: URLSearchParams) => Promise<any>;
 const groupId = /^oc_[\w-]+$/;
 const messageId = /^om_[\w-]+$/;
@@ -292,10 +295,11 @@ export async function collectImprovementEvidence(input: {
   protection: Pick<ProtectedResultStore, 'redactMessage' | 'sessionHasProtection'>;
   selectExpansionChats?: (payload: string) => Promise<unknown[] | undefined>;
   conversation?: typeof sessionConversation;
+  traceBot?: BotConfig;
 }): Promise<{ evidence: Evidence[]; coverage: ImprovementCoverage }> {
   const coverage: ImprovementCoverage = { chatsRead: 0, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false };
   type SizedEvidence = { entry: Evidence; bytes: number; order: number };
-  const groupAnchors: SizedEvidence[] = [];
+  const selectedEvidence: SizedEvidence[] = [];
   const otherEvidence: SizedEvidence[] = [];
   const groupsWithEvidence = new Set<string>();
   const seen = new Set<string>();
@@ -318,22 +322,28 @@ export async function collectImprovementEvidence(input: {
   let anchorBytes = 0;
   let otherBytes = 0;
   let order = 0;
-  function add(ref: Omit<EvidenceRef, 'id'>, identity: string, raw: string, context?: true) {
+  function sizeEvidence(ref: Omit<EvidenceRef, 'id'>, identity: string, raw: string, context?: true): SizedEvidence | undefined {
     if (seen.has(identity)) return;
     const text = evidenceText(raw);
     if (!text) return;
     const entry = { ...ref, id: sha256(identity).slice(0, 24), text, ...(context ? { context } : {}) };
-    const bytes = Buffer.byteLength(improvementEvidenceJson(entry)) + 1;
+    return { entry, bytes: Buffer.byteLength(improvementEvidenceJson(entry)) + 1, order: order++ };
+  }
+
+  function add(ref: Omit<EvidenceRef, 'id'>, identity: string, raw: string, context?: true) {
+    const item = sizeEvidence(ref, identity, raw, context);
+    if (!item) return;
+    const { bytes } = item;
     const chatId = ref.chatId;
     if (chatId && !groupsWithEvidence.has(chatId)) {
       if (anchorBytes + bytes > budget) { truncateChat(chatId, 'evidence_budget'); return; }
       anchorBytes += bytes;
-      groupAnchors.push({ entry, bytes, order: order++ });
+      selectedEvidence.push(item);
       groupsWithEvidence.add(chatId);
     } else {
       if (otherBytes + bytes > budget) { truncateChat(chatId ?? '', 'evidence_budget'); return; }
       otherBytes += bytes;
-      otherEvidence.push({ entry, bytes, order: order++ });
+      otherEvidence.push(item);
     }
     seen.add(identity);
   }
@@ -528,13 +538,46 @@ export async function collectImprovementEvidence(input: {
     }
   }
 
-  // Leave one observation per readable group in the budget before filling
-  // what remains. A large private transcript must not crowd out the selected groups.
+  // Reserve an observation per readable group before selecting the remaining
+  // evidence. Trace context can only supplement that final selection.
   let bytes = anchorBytes;
-  for (const item of otherEvidence) {
-    if (bytes + item.bytes > budget) { truncateChat(item.entry.chatId ?? '', 'evidence_budget'); continue; }
+  function includeWithinBudget(item: SizedEvidence): boolean {
+    if (bytes + item.bytes > budget) {
+      truncateChat(item.entry.chatId ?? '', 'evidence_budget');
+      return false;
+    }
     bytes += item.bytes;
-    groupAnchors.push(item);
+    selectedEvidence.push(item);
+    return true;
   }
-  return { evidence: groupAnchors.sort((a, b) => a.order - b.order).map(item => item.entry), coverage };
+  for (const item of otherEvidence) includeWithinBudget(item);
+
+  const bot = input.traceBot;
+  if (bot?.larkAppId === input.appId && !bot.protectedResults && bot.defaultOncall?.enabled && bot.defaultOncall.traceDir) {
+    const root = validateOncallTraceDir(bot.defaultOncall.traceDir);
+    const admitted = new Set(selectedEvidence.filter(x => !x.entry.context).map(x => x.entry.sessionId));
+    if (root.ok) for (const session of sessions.slice(0, 150)) {
+      input.signal.throwIfAborted();
+      if (!session.oncallTraceDir || !admitted.has(session.sessionId) || session.protectedResults
+        || session.chatType !== 'group' || !chats.has(session.chatId)) continue;
+      try {
+        if (input.protection.sessionHasProtection(input.appId, session.sessionId)) continue;
+        withStoredOncallTrace(bot, session, root.resolvedPath, (files, meta) => {
+          if (meta.status !== 'closed' || !meta.closedAt || meta.expired || ('protectedGap' in meta && meta.protectedGap)) return;
+          const at = Date.parse(meta.closedAt);
+          if (!(at >= input.from && at <= input.to)) return;
+          const report = readTraceSummary(files, meta);
+          if (!report) return;
+          const identity = 'trace:' + session.sessionId;
+          const item = sizeEvidence({ source: 'session', sessionId: session.sessionId, at }, identity,
+            JSON.stringify({ signal: report.signal ?? report.problem, finding: report.finding }), true);
+          if (!item) return;
+          item.entry.archivedTrace = true;
+          if (includeWithinBudget(item)) seen.add(identity);
+        });
+      } catch { /* Missing, changing or inaccessible archives supply no context. */ }
+    }
+  }
+
+  return { evidence: selectedEvidence.sort((a, b) => a.order - b.order).map(item => item.entry), coverage };
 }
