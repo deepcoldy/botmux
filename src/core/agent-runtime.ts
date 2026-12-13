@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, lstatSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { writeFileAtomic0600 } from '../services/cli-credential-source.js';
@@ -364,33 +364,50 @@ function runtimePluginStampPath(dataDir: string, sessionId: string): string {
 
 export function readRuntimePluginStamp(dataDir: string, sessionId: string): string | undefined {
   let path: string;
+  let sessionsDir: string;
   try {
     path = runtimePluginStampPath(dataDir, sessionId);
+    sessionsDir = join(dataDir, 'sessions');
   } catch {
     return RUNTIME_PLUGIN_STAMP_UNREADABLE;
   }
-  // lstat (not stat/read) is the authoritative existence check: a dangling
-  // symlink makes readFileSync throw ENOENT, which must NOT look like "no stamp"
-  // — otherwise a plugin pane behind the link could be reattached after the
-  // plugin is disabled. Only lstat's own ENOENT means genuinely absent.
-  let st: ReturnType<typeof lstatSync>;
+  // The writer (writeFileAtomic0600) requires `sessions` to be a real directory,
+  // never a symlink. Verify the parent the same way: a symlinked/dangling parent
+  // must not masquerade as an absent stamp when the plugin is off. Only a
+  // genuinely missing sessions dir means "no stamp yet".
+  let parentStat: ReturnType<typeof lstatSync>;
   try {
-    st = lstatSync(path);
+    parentStat = lstatSync(sessionsDir);
   } catch (error) {
     return (error as NodeJS.ErrnoException)?.code === 'ENOENT'
       ? undefined
       : RUNTIME_PLUGIN_STAMP_UNREADABLE;
   }
-  // Legitimate stamps are regular files published via atomic rename (O_NOFOLLOW).
-  // A symlink (valid or dangling), directory, socket, etc. is unconfirmable.
-  if (!st.isFile()) return RUNTIME_PLUGIN_STAMP_UNREADABLE;
+  if (!parentStat.isDirectory()) return RUNTIME_PLUGIN_STAMP_UNREADABLE;
+
+  // Bind identity to ONE file object: open O_NOFOLLOW (rejects symlinks, so a
+  // dangling/valid link can never be read as a stamp), fstat the opened fd, and
+  // read from that same fd. A regular→symlink swap between an identity check
+  // and the read therefore cannot change what is read. ENOENT from this open is
+  // the authoritative absence at open time.
+  let fd: number;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') return undefined;
+    // ELOOP (symlink), EACCES, etc. → unconfirmable.
+    return RUNTIME_PLUGIN_STAMP_UNREADABLE;
+  }
   let raw: string;
   try {
-    raw = readFileSync(path, 'utf8');
-  } catch (error) {
-    // An ENOENT here means the leaf was removed between lstat and read: a race,
-    // not a clean absent record → unconfirmable.
+    const st = fstatSync(fd);
+    if (!st.isFile()) return RUNTIME_PLUGIN_STAMP_UNREADABLE;
+    raw = readFileSync(fd, 'utf8');
+  } catch {
     return RUNTIME_PLUGIN_STAMP_UNREADABLE;
+  } finally {
+    try { closeSync(fd); } catch { /* best effort */ }
   }
   const trimmed = raw.trim();
   // We only ever write a 64-hex fingerprint, the pending sentinel, or remove the

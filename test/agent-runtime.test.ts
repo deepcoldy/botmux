@@ -424,6 +424,19 @@ describe('runtime plugin persistent-pane stamp', () => {
     symlinkSync(join(dataDir, 'target-fp'), join(dataDir, 'sessions', 'link.runtime-plugin'));
     expect(readRuntimePluginStamp(dataDir, 'link')).toBe(RUNTIME_PLUGIN_STAMP_UNREADABLE);
 
+    // A symlinked `sessions` parent (dangling or to a real dir) is not the real
+    // directory the writer pins → unconfirmable, never "absent".
+    const linkRoot = mkdtempSync(join(tmpdir(), 'agent-runtime-parent-link-'));
+    roots.push(linkRoot);
+    symlinkSync(join(linkRoot, 'missing-sessions'), join(linkRoot, 'sessions'));
+    expect(readRuntimePluginStamp(linkRoot, 's1')).toBe(RUNTIME_PLUGIN_STAMP_UNREADABLE);
+    const realSessions = join(linkRoot, 'real-sessions');
+    mkdirSync(realSessions, { recursive: true });
+    writeFileSync(join(realSessions, 's1.runtime-plugin'), 'fp-parent');
+    rmSync(join(linkRoot, 'sessions'));
+    symlinkSync(realSessions, join(linkRoot, 'sessions'));
+    expect(readRuntimePluginStamp(linkRoot, 's1')).toBe(RUNTIME_PLUGIN_STAMP_UNREADABLE);
+
     // A genuine absence still means "no plugin ever" and reattaches when off.
     expect(readRuntimePluginStamp(dataDir, 'absent')).toBeUndefined();
     expect(runtimePluginRequiresColdStart(undefined, undefined, false)).toBe(false);
