@@ -958,7 +958,7 @@ import { sessionCliPathOverride } from './core/cli-selection-snapshot.js';
 import { explicitOpeningSnapshot, feishuTemplateRequest, feishuMentionLaunchSnapshot, mentionOpeningBotConfig } from './im/lark/mention-entry-agent.js';
 import { applyTopicModelSpec, resolveTopicSpec, type TopicSpec } from './core/topic-spec.js';
 import { topicHeaderErrorText, topicHeaderReadyText, topicSpecErrorText } from './core/topic-header-messages.js';
-import { SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
+import { SLASH_COMMAND_SHAPE, narrowFramedPassthroughCommands } from './core/passthrough-commands.js';
 import { AutoCompactCoordinator, autoCompactBlockers, formatAutoCompactSkipLog, isAutoCompactEligible, isStaleTakeoverExitToken, reconcileAutoCompactAwaySummaryDeferral, supportsNativeAutoCompactRuntime, type AutoCompactEligibilitySnapshot } from './core/auto-compact.js';
 import { resolveAutoCompactPolicy } from './services/auto-compact-policy.js';
 import type { CommandHandlerDeps } from './core/command-handler.js';
@@ -29886,12 +29886,12 @@ async function runPassthroughCascade(args: {
         // The executeThreadSlash pre-flight only sees the entry state: after
         // an earlier compact item the session can stay working and the settle
         // wait can time out, which sets timedOut and makes the loop skip the
-        // idle wait for later items. A non-idempotent qoder compact must not
-        // be submitted on that busy/timeout path (R3 P2). The item is skipped
-        // (not the whole cascade) so a following body item still goes through
-        // the normal reply path.
-        const cascadeCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
-        if (qoderChatCompactBusy(ds, cascadeCliId, item.cmd)) {
+        // idle wait for later items. A non-idempotent framed ACP compact must
+        // not be submitted on that busy/timeout path (R3 P2). The item is
+        // skipped (not the whole cascade) so a following body item still goes
+        // through the normal reply path.
+        const cascadeCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(larkAppId).config.cliId;
+        if (framedChatCompactBusy(ds, cascadeCliId, item.cmd)) {
           if (!compactBusyNoticeSent) {
             compactBusyNoticeSent = true;
             await notify(tr('card.action.compact_busy', undefined, loc));
@@ -30146,7 +30146,7 @@ function deliverPassthroughToExistingSession(
     // the input never landed — the idle auto-compact sweep would otherwise
     // release its claim and compact the same idle stretch again.
     const compactCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? passthroughBotCfg.cliId;
-    if (compactCliId === 'qodercli' && cmd === '/compact') ds.cliReady = false;
+    if (cmd === '/compact' && narrowFramedPassthroughCommands(compactCliId).includes('/compact')) ds.cliReady = false;
     turn.onDelivered?.();
     // A locally answered CLI command (/model, /cost, …) sends no request, so it
     // must not arm a warm idle-auto-compact stretch or cancel a pending retry.
@@ -37241,23 +37241,24 @@ async function handleThreadReplyAdmittedInner(
  * 推迟、透传送进已有会话。返回 true 表示已处理，入口应直接 return。
  */
 /**
- * Chat `/compact` on the qoder framed runner mirrors the compact card button
- * guard (card-handler `compact_session`): ACP compaction is a separate turn,
- * not interactive steering. While a business turn is active or the session
- * cannot accept a direct command, the chat path must reply `compact_busy` and
- * deliver nothing — otherwise reply ownership and the cliReady fence are
- * rotated for a non-idempotent compaction that would queue behind the active
- * turn. Shared by the single-command passthrough branch and the runtime
- * cascade pre-flight so a `/compact\n/compact` message cannot bypass the guard
- * through the cascade's busy-delivery path. `cmd` is the router's normalized
- * first token, so `/compact <instructions>` matches as well.
+ * Chat `/compact` on a framed ACP runner with narrow `/compact` passthrough
+ * (AtomCode / Qoder CLI) mirrors the compact card button guard (card-handler
+ * `compact_session`): ACP compaction is a separate turn, not interactive
+ * steering. While a business turn is active or the session cannot accept a
+ * direct command, the chat path must reply `compact_busy` and deliver nothing
+ * — otherwise reply ownership and the cliReady fence are rotated for a
+ * non-idempotent compaction that would queue behind the active turn. Shared by
+ * the single-command passthrough branch and the runtime cascade pre-flight so
+ * a `/compact\n/compact` message cannot bypass the guard through the cascade's
+ * busy-delivery path. `cmd` is the router's normalized first token, so
+ * `/compact <instructions>` matches as well.
  */
-function qoderChatCompactBusy(
+function framedChatCompactBusy(
   ds: DaemonSession | undefined,
   cliId: string | undefined,
   cmd: string,
 ): boolean {
-  if (cliId !== 'qodercli' || cmd !== '/compact' || !ds) return false;
+  if (cmd !== '/compact' || !ds || !narrowFramedPassthroughCommands(cliId).includes('/compact')) return false;
   if (!ds.worker || ds.worker.killed || isSessionTransferring(ds)) return false;
   return !ds.cliReady || !sessionAcceptsDirectCommand(ds);
 }
@@ -37471,7 +37472,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
     // and its busy/timeout delivery path could submit several non-idempotent
     // compactions to a session that cannot accept a direct command.
     if (slashDecision.items.some(item => item.kind === 'passthrough'
-      && qoderChatCompactBusy(cascadeDs, passthroughCliId, item.cmd))) {
+      && framedChatCompactBusy(cascadeDs, passthroughCliId, item.cmd))) {
       await cascadeDeps.sessionReply(anchor, tr('card.action.compact_busy', undefined, localeForBot(larkAppId)), 'text', larkAppId);
       return true;
     }
@@ -37759,11 +37760,12 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           await invocationDeps.sessionReply(anchor, tr('daemon.fast_unsupported_backend', undefined, localeForBot(larkAppId)), 'text', larkAppId);
           return true;
         }
-        // Qoder CLI ACP compaction is a framed turn, not interactive steering:
-        // mirror the compact card action guard (same predicate as the cascade
-        // pre-flight) so chat `/compact` (including `/compact <instructions>`)
-        // does not rotate reply ownership while a business turn is active.
-        if (qoderChatCompactBusy(ds, passthroughCliId, cmd)) {
+        // Framed ACP compaction (AtomCode / Qoder CLI) is a separate turn, not
+        // interactive steering: mirror the compact card action guard (same
+        // predicate as the cascade pre-flight) so chat `/compact` (including
+        // `/compact <instructions>`) does not rotate reply ownership while a
+        // business turn is active.
+        if (framedChatCompactBusy(ds, passthroughCliId, cmd)) {
           await invocationDeps.sessionReply(anchor, tr('card.action.compact_busy', undefined, localeForBot(larkAppId)), 'text', larkAppId);
           return true;
         }

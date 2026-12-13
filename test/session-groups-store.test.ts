@@ -370,6 +370,25 @@ describe('resolveOneShotCommand (PR review: full buildWrappedLaunch parity)', ()
       argv: ['/custom/bin/atomcode', '--ephemeral', '--no-tools', '--no-telemetry', '--dev', '-p'],
     });
   });
+
+  it('supports opencode2, codebuddy, and codex-app in ONE_SHOT_ARGV', () => {
+    expect(ONE_SHOT_ARGV.opencode2).toEqual(['opencode2', 'run']);
+    expect(resolveOneShotCommand({ cliPathOverride: '/custom/bin/opencode2' }, ONE_SHOT_ARGV.opencode2)).toEqual({
+      argv: ['/custom/bin/opencode2', 'run'],
+    });
+
+    const codebuddyArgv = ONE_SHOT_ARGV.codebuddy;
+    expect(codebuddyArgv).toEqual(['codebuddy', '-p', '--tools', '', '--']);
+    expect(codebuddyArgv.at(-1)).toBe('--');
+    expect(resolveOneShotCommand({ cliPathOverride: '/custom/bin/codebuddy' }, codebuddyArgv)).toEqual({
+      argv: ['/custom/bin/codebuddy', '-p', '--tools', '', '--'],
+    });
+
+    expect(ONE_SHOT_ARGV['codex-app']).toEqual(['codex', 'exec', '--skip-git-repo-check']);
+    expect(resolveOneShotCommand({ cliPathOverride: '/custom/bin/codex' }, ONE_SHOT_ARGV['codex-app'])).toEqual({
+      argv: ['/custom/bin/codex', 'exec', '--skip-git-repo-check'],
+    });
+  });
 });
 
 describe('buildTitlePrompt', () => {
