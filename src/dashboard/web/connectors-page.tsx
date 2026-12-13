@@ -1,6 +1,7 @@
 import type { AgentAlias } from '../../core/agent-template-selector.js';
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { CONNECTOR_INSTRUCTION_MAX_LENGTH } from '../connector-limits.js';
 import { CreateActionButton, DropdownMenu, FieldTitle, LoadingState, dropdownLabel } from './dashboard-components.js';
 import { jget, jsend } from './dashboard-api.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
@@ -325,6 +326,8 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
   const [editMsg, setEditMsg] = useState<{ id: string; text: string; error?: boolean } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
+  const instruction = form.instruction.trim();
+  const instructionTooLong = instruction.length > CONNECTOR_INSTRUCTION_MAX_LENGTH;
   const groupsForBot = useMemo(() => botGroups(groups, form.botId), [groups, form.botId]);
   const allowlistGroups = useMemo(() => {
     const savedTarget = editingConnector?.target;
@@ -500,6 +503,7 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
       setCreateMsg({ text: tr('connectors.errLegacyWorkflowRetired'), error: true });
       return;
     }
+    if (instructionTooLong) return;
     const topicMessageText = form.topicMessageText.trim();
     if ((form.topicMessageMode === 'custom' || form.topicMessageMode === 'template') && !topicMessageText) {
       setCreateMsg({ text: tr('connectors.errTopicMessage'), error: true });
@@ -528,7 +532,7 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
         agentAliasPath: form.agentAliasPath === editingConnector?.target.agentAliasPath ? undefined : form.agentAliasPath,
         agent: editingConnector && entryAgentKey(form.agent) === entryAgentKey(editingConnector.target.agent) ? undefined : form.agent,
       }),
-      promptEnvelope: { sourceName: name, instruction: form.instruction.trim(), trustPayload: form.trustPayload && trustPayloadAllowed },
+      promptEnvelope: { sourceName: name, instruction, trustPayload: form.trustPayload && trustPayloadAllowed },
       topicMessage: topicMessage.value,
       suppressFinalOutput: form.suppressFinalOutput,
       ...(form.kind === 'turn' ? { hideThinking: form.hideThinking } : {}),
@@ -642,12 +646,15 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
         }));
         await load();
       } else {
-        const e = r.body?.error === 'trust_payload_requires_verification'
-          ? tr('connectors.errTrustPayloadVerify')
-          : r.body?.error === 'trust_payload_requires_turn_target'
-            ? tr('connectors.errTrustPayloadTurn')
-            : r.body?.error || r.status;
-        setCreateMsg({ text: tr('connectors.createFailed', { error: String(e) }), error: true });
+        const code = r.body?.error;
+        const e = code === 'instruction_too_long'
+          ? tr('connectors.errInstructionTooLong', { max: CONNECTOR_INSTRUCTION_MAX_LENGTH })
+          : code === 'trust_payload_requires_verification'
+            ? tr('connectors.errTrustPayloadVerify')
+            : code === 'trust_payload_requires_turn_target'
+              ? tr('connectors.errTrustPayloadTurn')
+              : code ?? r.status;
+        setCreateMsg({ text: tr(editingConnector ? 'connectors.saveFailed' : 'connectors.createFailed', { error: String(e) }), error: true });
       }
     } finally {
       if (mountedRef.current) setCreating(false);
@@ -997,11 +1004,21 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
             </FieldTitle>
             <textarea
               id="cn-instruction"
+              aria-describedby={instructionTooLong ? 'cn-instruction-length cn-instruction-error' : 'cn-instruction-length'}
+              aria-invalid={instructionTooLong}
               rows={3}
               value={form.instruction}
               onChange={e => patchForm({ instruction: e.currentTarget.value })}
               placeholder={tr('connectors.fInstructionPh')}
             />
+            <small id="cn-instruction-length" className={instructionTooLong ? 'form-error' : undefined}>
+              {instruction.length}/{CONNECTOR_INSTRUCTION_MAX_LENGTH}
+            </small>
+            {instructionTooLong ? (
+              <small id="cn-instruction-error" className="form-error">
+                {tr('connectors.errInstructionTooLong', { max: CONNECTOR_INSTRUCTION_MAX_LENGTH })}
+              </small>
+            ) : null}
           </label>
 
           <div className="cn-field cn-field-wide connector-topic-message-config">
