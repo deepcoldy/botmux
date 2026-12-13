@@ -7,7 +7,7 @@
  * moved (owner/claim/app/chat) in the gap. Runs against the real authority
  * store + scheduler; only the fingerprint is scripted.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -25,6 +25,7 @@ const APP = 'cli_cas';
 const CHAT = 'oc_cas';
 let dataDir: string;
 let store: ScheduleAuthorityStore;
+let secondStore: ScheduleAuthorityStore;
 let seq = 0;
 
 beforeEach(() => {
@@ -33,14 +34,17 @@ beforeEach(() => {
   scheduleStore.setScheduleScope(APP);
   store = ScheduleAuthorityStore.open(dataDir);
   store.initializeApp(APP, []);
+  secondStore = ScheduleAuthorityStore.open(dataDir);
   scheduler.setScheduleAuthorityStore(store);
   scheduler.setOwnerFilter(APP, true);
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   scheduler.stopScheduler();
   scheduler.setScheduleAuthorityStore(null);
   store.close();
+  secondStore.close();
   rmSync(join(dataDir, '..'), { recursive: true, force: true });
 });
 
@@ -119,5 +123,149 @@ describe('management verb generation CAS', () => {
   it('does not enforce CAS when no fingerprint is supplied (legacy callers)', () => {
     const task = addTask();
     expect(scheduler.disableTask(task.id)).toBe(true);
+  });
+
+  function transferOnSecondConnection(taskId: string): void {
+    const moved = secondStore.updateTask(APP, taskId, current => ({
+      ...current,
+      ownerOpenId: 'ou_bob',
+      ownerUnionId: 'on_bob',
+    }));
+    expect(moved?.ownerOpenId).toBe('ou_bob');
+  }
+
+  it('checks disableTask again inside the authority write transaction', () => {
+    const task = addTask();
+    const fp = scheduleTaskAuthorizationFingerprint(task);
+    const original = store.updateTask.bind(store);
+    let interleaved = false;
+    vi.spyOn(store, 'updateTask').mockImplementation((appId, taskId, mutate, transition, expected) => {
+      if (!interleaved) {
+        interleaved = true;
+        transferOnSecondConnection(taskId);
+      }
+      return original(appId, taskId, mutate, transition, expected);
+    });
+
+    let error: unknown;
+    try { scheduler.disableTask(task.id, fp); } catch (caught) { error = caught; }
+    expect(error).toBeInstanceOf(ScheduleTaskGenerationConflictError);
+    expect(store.getRecord(APP, task.id)?.task.ownerOpenId).toBe('ou_bob');
+    expect(store.getRecord(APP, task.id)?.task.enabled).toBe(true);
+  });
+
+  it('checks removeTask again inside the authority revoke transaction', () => {
+    const task = addTask();
+    const fp = scheduleTaskAuthorizationFingerprint(task);
+    const original = store.revoke.bind(store);
+    let interleaved = false;
+    vi.spyOn(store, 'revoke').mockImplementation((appId, taskId, expected) => {
+      if (!interleaved) {
+        interleaved = true;
+        transferOnSecondConnection(taskId);
+      }
+      return original(appId, taskId, expected);
+    });
+
+    let error: unknown;
+    try { scheduler.removeTask(task.id, fp); } catch (caught) { error = caught; }
+    expect(error).toBeInstanceOf(ScheduleTaskGenerationConflictError);
+    expect(store.getRecord(APP, task.id)?.task.ownerOpenId).toBe('ou_bob');
+    expect(store.getRecord(APP, task.id)?.state).not.toBe('revoked');
+  });
+
+  it('checks the generation inside the legacy schedule-store file lock', () => {
+    scheduler.setScheduleAuthorityStore(null);
+    const task = addTask();
+    const fp = scheduleTaskAuthorizationFingerprint(task);
+    const original = scheduleStore.updateTask.bind(scheduleStore);
+    let interleaved = false;
+    vi.spyOn(scheduleStore, 'updateTask').mockImplementation((taskId, updates, appId, expected) => {
+      if (!interleaved && updates.enabled === false) {
+        interleaved = true;
+        original(taskId, { chatId: 'oc_moved_before_management_write' }, appId);
+      }
+      return original(taskId, updates, appId, expected);
+    });
+
+    let error: unknown;
+    try { scheduler.disableTask(task.id, fp); } catch (caught) { error = caught; }
+    expect(error).toBeInstanceOf(ScheduleTaskGenerationConflictError);
+    expect(scheduleStore.getTask(task.id, APP)?.chatId).toBe('oc_moved_before_management_write');
+    expect(scheduleStore.getTask(task.id, APP)?.enabled).toBe(true);
+  });
+
+  it('checks legacy removeTask inside the same file lock', () => {
+    scheduler.setScheduleAuthorityStore(null);
+    const task = addTask();
+    const fp = scheduleTaskAuthorizationFingerprint(task);
+    const original = scheduleStore.removeTask.bind(scheduleStore);
+    let interleaved = false;
+    vi.spyOn(scheduleStore, 'removeTask').mockImplementation((taskId, appId, expected) => {
+      if (!interleaved) {
+        interleaved = true;
+        scheduleStore.updateTask(taskId, { chatId: 'oc_moved_before_remove' }, appId);
+      }
+      return original(taskId, appId, expected);
+    });
+
+    let error: unknown;
+    try { scheduler.removeTask(task.id, fp); } catch (caught) { error = caught; }
+    expect(error).toBeInstanceOf(ScheduleTaskGenerationConflictError);
+    expect(scheduleStore.getTask(task.id, APP)?.chatId).toBe('oc_moved_before_remove');
+  });
+
+  it('checks legacy requestRunNow inside the same file lock', () => {
+    scheduler.setScheduleAuthorityStore(null);
+    const task = addTask();
+    const fp = scheduleTaskAuthorizationFingerprint(task);
+    const original = scheduleStore.requestRunNow.bind(scheduleStore);
+    let interleaved = false;
+    vi.spyOn(scheduleStore, 'requestRunNow').mockImplementation((taskId, nextRunAt, appId, expected) => {
+      if (!interleaved) {
+        interleaved = true;
+        scheduleStore.updateTask(taskId, { chatId: 'oc_moved_before_run' }, appId);
+      }
+      return original(taskId, nextRunAt, appId, expected);
+    });
+
+    let error: unknown;
+    try { scheduler.runTaskNow(task.id, fp); } catch (caught) { error = caught; }
+    expect(error).toBeInstanceOf(ScheduleTaskGenerationConflictError);
+    expect(scheduleStore.getTask(task.id, APP)?.chatId).toBe('oc_moved_before_run');
+    expect(scheduleStore.getTask(task.id, APP)?.manualRunRequested).toBeFalsy();
+  });
+
+  it('checks a pending-manual enable no-op instead of reporting stale success', () => {
+    const task = addTask();
+    expect(scheduler.runTaskNow(task.id)).toBe(true);
+    const before = store.getRecord(APP, task.id)!.task;
+    expect(before.enabled).toBe(true);
+    expect(before.manualRunRequested).toBe(true);
+    const fp = scheduleTaskAuthorizationFingerprint(before);
+
+    // Interleave after the scheduler's early snapshot check, before the former
+    // no-op return. Disable the hook before using the second connection so its
+    // own JSON writes cannot recurse into this timing seam.
+    const originalStringify = JSON.stringify;
+    let armed = true;
+    vi.spyOn(JSON as any, 'stringify').mockImplementation((value: unknown, ...rest: unknown[]) => {
+      if (armed && Array.isArray(value) && value.length === 8 && value[0] === CHAT && value[2] === APP) {
+        armed = false;
+        const moved = secondStore.updateTask(APP, task.id, current => ({
+          ...current,
+          ownerOpenId: 'ou_bob', ownerUnionId: 'on_bob',
+          enabled: false, disabledReason: 'manual' as const, manualRunRequested: undefined,
+        }));
+        expect(moved?.enabled).toBe(false);
+      }
+      return (originalStringify as any)(value, ...rest);
+    });
+
+    let error: unknown;
+    try { scheduler.enableTask(task.id, fp); } catch (caught) { error = caught; }
+    expect(error).toBeInstanceOf(ScheduleTaskGenerationConflictError);
+    expect(store.getRecord(APP, task.id)?.task.ownerOpenId).toBe('ou_bob');
+    expect(store.getRecord(APP, task.id)?.task.enabled).toBe(false);
   });
 });

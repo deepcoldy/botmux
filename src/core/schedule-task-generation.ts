@@ -39,3 +39,15 @@ export class ScheduleTaskGenerationConflictError extends Error {
     this.taskId = taskId;
   }
 }
+
+/** Shared by the scheduler's early check and each store's atomic write. The
+ * store invocation must sit inside its SQLite transaction / file lock. */
+export function assertScheduleTaskGeneration(
+  task: ScheduledTask,
+  expectedFingerprint: string | undefined,
+): void {
+  if (expectedFingerprint === undefined) return;
+  if (scheduleTaskAuthorizationFingerprint(task) !== expectedFingerprint) {
+    throw new ScheduleTaskGenerationConflictError(task.id);
+  }
+}

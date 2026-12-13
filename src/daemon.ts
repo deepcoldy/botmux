@@ -32922,7 +32922,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
       // the canOperate gate above — their handlers do not repeat that gate.
       if (slashDecision.sessionPolicy === 'existing_only') {
         await handleCommand(cmd, anchor, { ...parsed, content: commandContent, chatId, chatType }, invocationDeps, larkAppId, undefined, {
-          botSender: isBotSenderType, trustUnionId: teamTrustUnionId, trustAppId: teamTrustAppId,
+          botSender: isBotSenderType, openId: senderOpenId, trustUnionId: teamTrustUnionId, trustAppId: teamTrustAppId,
         });
         return true;
       }
@@ -33053,7 +33053,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
       }
       // Pass mention-stripped content so /command argument parsing works.
       await handleCommand(cmd, anchor, { ...parsed, content: commandContent }, invocationDeps, larkAppId, undefined, {
-        botSender: isBotSenderType, trustUnionId: teamTrustUnionId, trustAppId: teamTrustAppId,
+        botSender: isBotSenderType, openId: senderOpenId, trustUnionId: teamTrustUnionId, trustAppId: teamTrustAppId,
       });
       return true;
     }
@@ -37888,6 +37888,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
         // gate passes isBotSenderType || isForeignBotSender); pass that exact
         // narrowed tuple so the schedule task gate does not re-derive it.
         botSender: isBotSenderType || isForeignBotSender,
+        openId: senderOpenId,
         trustUnionId: teamTrustUnionId,
         trustAppId: teamTrustAppId,
       });

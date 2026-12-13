@@ -259,7 +259,21 @@ describe('handleScheduleCommand task-level management gate', () => {
       senderOpenId: 'ou_peer',
       senderUnionId: peerUnion,
       canOperateBotSender: () => true,
-      operateContext: { botSender: true, trustUnionId: peerUnion, trustAppId: undefined },
+      operateContext: { botSender: true, openId: 'ou_peer', trustUnionId: peerUnion, trustAppId: undefined },
+    });
+    await h.promise;
+    expect(h.canOperateBotSender).toHaveBeenCalledWith(APP, CHAT, 'ou_peer', peerUnion, undefined);
+    expect(h.scheduler.removeTask).toHaveBeenCalledOnce();
+  });
+
+  it('uses the gate openId for a thread peer whose sender_type is missing or unknown', async () => {
+    const peerUnion = 'on_crossref_peer';
+    const h = runCommand('remove task1', {
+      // handleCommand's human-owner arguments are absent for this sender type.
+      senderOpenId: undefined,
+      senderUnionId: undefined,
+      canOperateBotSender: () => true,
+      operateContext: { botSender: true, openId: 'ou_peer', trustUnionId: peerUnion, trustAppId: undefined },
     });
     await h.promise;
     expect(h.canOperateBotSender).toHaveBeenCalledWith(APP, CHAT, 'ou_peer', peerUnion, undefined);
@@ -271,11 +285,24 @@ describe('handleScheduleCommand task-level management gate', () => {
       senderOpenId: 'ou_peer',
       senderUnionId: 'on_crossref_peer',
       canOperate: () => false,
-      operateContext: { botSender: false, trustUnionId: undefined, trustAppId: undefined },
+      operateContext: { botSender: false, openId: 'ou_peer', trustUnionId: undefined, trustAppId: undefined },
     });
     await h.promise;
     expect(h.scope.canOperate).toHaveBeenCalledWith(APP, CHAT, 'ou_peer', undefined);
     expect(h.scheduler.removeTask).not.toHaveBeenCalled();
+  });
+
+  it('does not use a new-topic gate openId as a bot management identity', async () => {
+    const h = runCommand('remove task1', {
+      senderOpenId: undefined,
+      senderUnionId: undefined,
+      canOperateBotSender: () => true,
+      operateContext: { botSender: false, openId: 'ou_peer', trustUnionId: undefined, trustAppId: undefined },
+    });
+    await h.promise;
+    expect(h.canOperateBotSender).not.toHaveBeenCalled();
+    expect(h.scheduler.removeTask).not.toHaveBeenCalled();
+    expect(h.reply).toHaveBeenCalledWith('om_root', 'schedule.management_forbidden', undefined, APP);
   });
 
   it('replies with the conflict message when the CAS mutator rejects the generation', async () => {

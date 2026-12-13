@@ -31,10 +31,7 @@ import type {
   ScheduleMessageTriggerAttachment,
 } from '../types.js';
 import { parseScheduleRunAsClaim } from './schedule-run-as.js';
-import {
-  ScheduleTaskGenerationConflictError,
-  scheduleTaskAuthorizationFingerprint,
-} from './schedule-task-generation.js';
+import { assertScheduleTaskGeneration } from './schedule-task-generation.js';
 import {
   completeUntilDone,
   isUntilDoneClosed,
@@ -719,6 +716,7 @@ function mutateRuntimeTask(
   id: string,
   mutate: (task: ScheduledTask) => ScheduledTask | undefined,
   appId?: string,
+  expectedFingerprint?: string,
 ): ScheduledTask | undefined {
   if (!authorityStore) {
     const before = scheduleStore.getTask(id, appId);
@@ -729,13 +727,16 @@ function mutateRuntimeTask(
     for (const key of new Set([...Object.keys(before), ...Object.keys(next)])) {
       if (!Object.is((before as any)[key], (next as any)[key])) patch[key] = (next as any)[key];
     }
-    if (appId === undefined) scheduleStore.updateTask(id, patch);
+    if (expectedFingerprint !== undefined) scheduleStore.updateTask(id, patch, appId, expectedFingerprint);
+    else if (appId === undefined) scheduleStore.updateTask(id, patch);
     else scheduleStore.updateTask(id, patch, appId);
     return next;
   }
   const effectiveAppId = authorityAppId(appId);
   if (effectiveAppId && authorityStore?.isInitialized(effectiveAppId)) {
-    const task = authorityStore.updateTask(effectiveAppId, id, mutate);
+    const task = expectedFingerprint === undefined
+      ? authorityStore.updateTask(effectiveAppId, id, mutate)
+      : authorityStore.updateTask(effectiveAppId, id, mutate, undefined, expectedFingerprint);
     return task ? project(task) : undefined;
   }
   return undefined;
@@ -3207,30 +3208,19 @@ export function resolveTaskExecutionPosition(
   return task.rootMessageId ? 'topic' : 'top-level';
 }
 
-/** Compare the just-read task generation with the fingerprint the management
- *  gate authorized. The four management verbs are synchronous, so the check
- *  and the following write run in one event-loop turn; a mismatch means
- *  ownership/claim/chat moved after the async authorization and the write must
- *  not land on the new generation. */
-function assertManagementGeneration(
-  id: string,
-  task: ScheduledTask,
-  expectedFingerprint: string | undefined,
-): void {
-  if (expectedFingerprint === undefined) return;
-  if (scheduleTaskAuthorizationFingerprint(task) !== expectedFingerprint) {
-    throw new ScheduleTaskGenerationConflictError(id);
-  }
-}
-
 export function removeTask(id: string, expectedFingerprint?: string): boolean {
   const task = runtimeTask(id);
   if (!task) return false;
-  assertManagementGeneration(id, task, expectedFingerprint);
+  assertScheduleTaskGeneration(task, expectedFingerprint);
   const appId = authorityAppId(task.larkAppId);
-  const removed = appId && authorityStore?.isInitialized(appId)
-    ? authorityStore.revoke(appId, id)
-    : scheduleStore.removeTask(id);
+  const useAuthority = !!(appId && authorityStore?.isInitialized(appId));
+  const removed = useAuthority
+    ? (expectedFingerprint === undefined
+        ? authorityStore!.revoke(appId!, id)
+        : authorityStore!.revoke(appId!, id, expectedFingerprint))
+    : (expectedFingerprint === undefined
+        ? scheduleStore.removeTask(id)
+        : scheduleStore.removeTask(id, undefined, expectedFingerprint));
   if (removed && task.deferredRun) cancelParkedRunForOperator(task, task.deferredRun.runId);
   if (removed && appId && authorityStore?.isInitialized(appId)) {
     scheduleStore.removeAuthoritativeTaskProjection(id, appId);
@@ -3244,39 +3234,52 @@ export function removeTask(id: string, expectedFingerprint?: string): boolean {
 export function enableTask(id: string, expectedFingerprint?: string): boolean {
   const task = runtimeTask(id);
   if (!task) return false;
-  assertManagementGeneration(id, task, expectedFingerprint);
+  assertScheduleTaskGeneration(task, expectedFingerprint);
   // A finished (done / expired) until-done task is closed for good.
   if (isUntilDoneClosed(task)) return false;
   if (durableScheduleGate && finiteRepeatTimes(task)
     && (task.repeat?.completed ?? 0) >= finiteRepeatTimes(task)!) return false;
   // Repeating resume must not move a pending manual request to a future tick.
-  if (task.enabled && task.manualRunRequested) return true;
+  // With an authorization fingerprint even this no-op needs a locked check:
+  // otherwise a concurrent transfer+disable could be reported as success.
+  if (task.enabled && task.manualRunRequested) {
+    if (expectedFingerprint === undefined) return true;
+    const appId = authorityAppId(task.larkAppId);
+    if (appId && authorityStore?.isInitialized(appId)) {
+      return authorityStore.updateTask(appId, id, () => undefined, undefined, expectedFingerprint) !== undefined;
+    }
+    return scheduleStore.updateTask(id, {}, undefined, expectedFingerprint);
+  }
   const next = durableScheduleGate && finiteRepeatTimes(task) && task.nextRunAt
     ? task.nextRunAt
     : untilDoneResumeNextRunAt(task, Date.now()) ?? computeNextRun(task.parsed);
   if (!authorityStore) {
-    scheduleStore.updateTask(id, {
-      enabled: true, disabledReason: undefined, nextRunAt: next ?? undefined, manualRunRequested: undefined,
-    });
+    const updates = {
+      enabled: true as const, disabledReason: undefined, nextRunAt: next ?? undefined, manualRunRequested: undefined,
+    };
+    if (expectedFingerprint === undefined) scheduleStore.updateTask(id, updates);
+    else scheduleStore.updateTask(id, updates, undefined, expectedFingerprint);
     return true;
   }
   mutateRuntimeTask(id, current => ({ ...current,
     enabled: true, disabledReason: undefined, nextRunAt: next ?? undefined,
-    manualRunRequested: undefined }));
+    manualRunRequested: undefined }), undefined, expectedFingerprint);
   return true;
 }
 
 export function disableTask(id: string, expectedFingerprint?: string): boolean {
   const task = runtimeTask(id);
   if (!task) return false;
-  assertManagementGeneration(id, task, expectedFingerprint);
+  assertScheduleTaskGeneration(task, expectedFingerprint);
   if (!authorityStore) {
-    scheduleStore.updateTask(id, { enabled: false, disabledReason: 'manual', manualRunRequested: undefined });
+    const updates = { enabled: false as const, disabledReason: 'manual' as const, manualRunRequested: undefined };
+    if (expectedFingerprint === undefined) scheduleStore.updateTask(id, updates);
+    else scheduleStore.updateTask(id, updates, undefined, expectedFingerprint);
     if (task.deferredRun) cancelParkedRunForOperator(task, task.deferredRun.runId);
     return true;
   }
   mutateRuntimeTask(id, current => ({ ...current,
-    enabled: false, disabledReason: 'manual', manualRunRequested: undefined, manualRunAuthorization: undefined }));
+    enabled: false, disabledReason: 'manual', manualRunRequested: undefined, manualRunAuthorization: undefined }), undefined, expectedFingerprint);
   if (task.deferredRun) cancelParkedRunForOperator(task, task.deferredRun.runId);
   return true;
 }
@@ -3284,7 +3287,7 @@ export function disableTask(id: string, expectedFingerprint?: string): boolean {
 export function runTaskNow(id: string, expectedFingerprint?: string): boolean {
   const task = runtimeTask(id);
   if (!task) return false;
-  assertManagementGeneration(id, task, expectedFingerprint);
+  assertScheduleTaskGeneration(task, expectedFingerprint);
   if (task.lastStatus === 'running') return false;
   // Ask the owning daemon to execute ASAP by advancing nextRunAt.  Its tick
   // (< 30s) will pick it up.  Previously we invoked executeCallback inline,
@@ -3294,10 +3297,12 @@ export function runTaskNow(id: string, expectedFingerprint?: string): boolean {
   // parked on the closing retry (unlike runNow, this path cannot bypass
   // the tick, so no separate check is needed here).
   if (!authorityStore) {
-    const requested = scheduleStore.requestRunNow(id);
+    const requested = expectedFingerprint === undefined
+      ? scheduleStore.requestRunNow(id)
+      : scheduleStore.requestRunNow(id, undefined, undefined, expectedFingerprint);
     if (!requested.ok) return false;
   } else if (!mutateRuntimeTask(id, current => current.lastStatus === 'running'
-    ? undefined : { ...current, nextRunAt: new Date().toISOString(), manualRunRequested: true })) return false;
+    ? undefined : { ...current, nextRunAt: new Date().toISOString(), manualRunRequested: true }, undefined, expectedFingerprint)) return false;
   logger.info(`[scheduler] Marked "${task.name}" (${task.id}) for immediate run`);
   return true;
 }

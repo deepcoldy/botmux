@@ -1463,7 +1463,18 @@ async function handleScheduleCommand(
       task,
       senderOpenId,
       senderUnionId,
-      botSender: managementBot,
+      // A thread cross-ref peer can have an unknown/missing senderType. Use the
+      // identity already narrowed by that entry for management instead of
+      // re-deriving actorlessness from senderType. This is scoped to the gate:
+      // the NL creation arguments above remain human-only, so no bot owner is
+      // stamped. Stamped app/bot evidence keeps its existing explicit branch.
+      botSender: managementBot ?? (operateContext?.botSender
+        ? {
+            openId: operateContext.openId,
+            unionId: operateContext.trustUnionId,
+            appId: operateContext.trustAppId,
+          }
+        : undefined),
       deps: {
         // Mirror the exact operate credential the ingress entry's outer gate
         // narrowed. The thread entry treats an isForeignBot cross-ref peer as a
@@ -6181,7 +6192,13 @@ export async function handleCommand(
       case '/schedule': {
         const scheduleArgs = message.content.replace(/^\/schedule\s*/, '');
         const chatId = ds?.chatId!;
-        const scheduleSenderIsUser = message.senderType === 'user';
+        const scheduleKnownPeerBot = !!larkAppId
+          && message.senderId !== getBot(larkAppId).botOpenId
+          && isKnownPeerBot(config.session.dataDir, larkAppId, message.senderId);
+        // A user-stamped open_id is not human evidence when cross-ref already
+        // identifies it as a peer bot. Keep that bot out of NL task ownership;
+        // its management identity comes from scheduleOperateContext instead.
+        const scheduleSenderIsUser = message.senderType === 'user' && !scheduleKnownPeerBot;
         // Only a Feishu-stamped app/bot sender carries the bot-locked operate
         // union/app evidence. A sender_type='user' cross-ref peer (even one
         // learned as a bot) must stay on the narrowed human/member path.

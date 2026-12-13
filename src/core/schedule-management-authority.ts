@@ -81,6 +81,9 @@ export interface ScheduleManagementBotSender {
  */
 export interface ScheduleOperateContext {
   botSender: boolean;
+  /** The same sender open_id the ingress entry supplied to its outer gate.
+   *  Used only to construct management identity, never as a task-owner stamp. */
+  openId?: string;
   trustUnionId?: string;
   trustAppId?: string;
 }
