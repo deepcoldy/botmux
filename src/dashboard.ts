@@ -2614,6 +2614,7 @@ setDurableConfigCoordinator(dashboardConfigCoordinator);
 const hostedEnrollment = new HostedEnrollmentService({
   botsJsonPath: BOTS_JSON_PATH,
   readBinding: readPlatformBindingByUrl,
+  log: (message, extra) => logger.warn(message, extra),
   isRunning: appId => Boolean(registry.getByAppId(appId)),
   stopBot: spawnStopBotLive,
   startBot: spawnStartBotLive,
