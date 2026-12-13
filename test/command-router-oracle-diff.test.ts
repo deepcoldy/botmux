@@ -54,6 +54,10 @@ const PASSTHROUGH_CONFIGS: Array<{ name: string; cliId?: string; passthrough: Re
   // PR #4273 起 /effort 对 atomcode 登记为 daemon 命令；此前 atomcode 不在 /effort 的
   // cliId 门控内，按透传集/未知转发处理（差异由下方 INTENTIONAL 规则登记）。
   { name: 'atomcode', cliId: 'atomcode', passthrough: BUILTIN, coldStart: new Set() },
+  // AtomCode 窄放行 /compact（与 qodercli #4796 齐平）：把窄放行集喂给冻结 oracle
+  // 与新路由器做穷举差分，覆盖 /compact 及其参数/多行形状；atomcode /effort 的既有
+  // 有意差异仍由下方 INTENTIONAL 的 #4273 规则按 cliId 吸收。
+  { name: 'atomcode 窄放行 /compact', cliId: 'atomcode', passthrough: new Set(['/compact']), coldStart: new Set() },
   // PR #4358 起 /effort 对 qodercli 登记为 existingOnly daemon 命令；该轴先暴露
   // 冻结 oracle 的 forward/unknown 行为，再由下方 INTENTIONAL 精确登记新决策。
   { name: 'qodercli 无 raw 面', cliId: 'qodercli', passthrough: new Set(), coldStart: new Set() },
