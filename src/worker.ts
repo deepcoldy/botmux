@@ -36,6 +36,7 @@ import {
   resolveAgentRuntime,
   runtimePluginFingerprint,
   runtimePluginRequiresColdStart,
+  runtimePluginWithheldEnvKeys,
   writeRuntimePluginStamp,
 } from './core/agent-runtime.js';
 import { runtimePluginSandboxConflict, runtimePluginSetting } from './core/runtime-plugin-setting.js';
@@ -51299,6 +51300,25 @@ async function spawnCliBody(
       throw new Error(
         `Runtime plugin removed ${PI_INITIAL_PROMPT_FILE_ENV}, which this deferred Pi prompt needs; `
         + 'forward that variable to the plugin environment (or disable the allowlist withholding) so the first prompt is delivered',
+      );
+    }
+    // dsh-tui's blinking cursor makes PTY quiescence unusable; its ready and
+    // turn-idle hook commands are the lifecycle edges that release the first and
+    // follow-up prompts. An allowlist stripping them stalls the queue (the
+    // turn-idle loss is permanent for later messages), so refuse pre-launch.
+    const lifecycleRequiredKeys: string[] = [];
+    if (cliAdapter.injectsReadyHook === true) lifecycleRequiredKeys.push('BOTMUX_READY_COMMAND');
+    if (cliAdapter.injectsTurnIdleHook === true) lifecycleRequiredKeys.push('BOTMUX_TURN_IDLE_COMMAND');
+    const withheldLifecycleKeys = runtimePluginWithheldEnvKeys({
+      runtimePluginActive: !!runtime,
+      requiredKeys: lifecycleRequiredKeys,
+      hostEnv: childEnv,
+      finalEnv: spawnEnvPlan.childEnv,
+    });
+    if (withheldLifecycleKeys.length > 0) {
+      throw new Error(
+        `Runtime plugin removed required dsh-tui lifecycle command(s) ${withheldLifecycleKeys.join(', ')}; `
+        + 'forward them to the plugin environment (or disable the allowlist withholding) so ready/turn-idle signaling works',
       );
     }
     if (cliAdapter.id === 'dsh-tui') {

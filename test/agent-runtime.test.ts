@@ -14,6 +14,7 @@ import {
   RUNTIME_ROUTING_ENV_KEYS,
   runtimePluginFingerprint,
   runtimePluginRequiresColdStart,
+  runtimePluginWithheldEnvKeys,
   writeRuntimePluginStamp,
 } from '../src/core/agent-runtime.js';
 import { runtimePluginActive, runtimePluginSandboxConflict, runtimePluginSetting } from '../src/core/runtime-plugin-setting.js';
@@ -269,6 +270,37 @@ describe('runtime plugin hook call', () => {
     // marker instead of being rebound to the ESM-cached module/fingerprint pair
     // (deleting the poison lookup makes this third call resolve and goes red).
     writeFileSync(file, "export function beforeAgentSpawn() { return { bin:'/bin/w', args:[], cwd:'/', env:{ VER:'rollback' } }; }\n");
+    await expect(resolveAgentRuntime(file, launch)).rejects.toThrow(/changed while loading earlier/);
+  }, 15000);
+
+  it('detects an A→A restore via file generation even when the content hash matches', async () => {
+    // ABA shape: the entry is rewritten with IDENTICAL bytes during the load
+    // window. Content hash is unchanged, but the write bumps ctime/mtime (and an
+    // atomic replace changes inode); a content-only comparison would certify the
+    // executed module against the wrong fingerprint.
+    const root = mkdtempSync(join(tmpdir(), 'agent-runtime-aba-'));
+    roots.push(root);
+    const file = join(root, 'hook.mjs');
+    const started = join(root, 'started');
+    const proceed = join(root, 'proceed');
+    const source = [
+      "import { writeFileSync as write, existsSync } from 'node:fs';",
+      `write(${JSON.stringify(started)}, '1');`,
+      'const deadline = Date.now() + 10000;',
+      `while (!existsSync(${JSON.stringify(proceed)})) { if (Date.now() > deadline) throw new Error('load timeout'); await new Promise(r => setTimeout(r, 5)); }`,
+      "export function beforeAgentSpawn() { return { bin:'/bin/w', args:[], cwd:'/', env:{ VER:'A' } }; }",
+      '',
+    ].join('\n');
+    writeFileSync(file, source);
+
+    const load = resolveAgentRuntime(file, launch);
+    await waitForFile(started);
+    // Rewrite the exact same bytes while ESM is still evaluating the TLA module.
+    writeFileSync(file, source);
+    const outcome = load.then(() => 'resolved', (error: unknown) => (error as Error).message);
+    writeFileSync(proceed, '1');
+    await expect(outcome).resolves.toMatch(/changed while loading/);
+    // Poison persists after the ABA drift.
     await expect(resolveAgentRuntime(file, launch)).rejects.toThrow(/changed while loading earlier/);
   }, 15000);
 
@@ -620,6 +652,52 @@ describe('freezeRuntimeHostEnv', () => {
     // A plugin that keeps the key cannot forge a different value.
     const forged = freezeRuntimeHostEnv({ BOTMUX_PI_SUBMIT_READY_NONCE: 'evil' }, hostWithPi);
     expect(forged.BOTMUX_PI_SUBMIT_READY_NONCE).toBe('abc123nonce');
+  });
+
+  it('detects dsh-tui ready/turn-idle lifecycle commands stripped by an allowlist', () => {
+    const keys = ['BOTMUX_READY_COMMAND', 'BOTMUX_TURN_IDLE_COMMAND'] as const;
+    const host = {
+      BOTMUX_READY_COMMAND: '/host/bin/ready-hook',
+      BOTMUX_TURN_IDLE_COMMAND: '/host/bin/idle-hook',
+    };
+    // No plugin → never withhold (normal launch keeps host env).
+    expect(runtimePluginWithheldEnvKeys({ runtimePluginActive: false, requiredKeys: keys, hostEnv: host, finalEnv: {} })).toEqual([]);
+    // Forwarding plugin keeps both → fine.
+    expect(runtimePluginWithheldEnvKeys({
+      runtimePluginActive: true, requiredKeys: keys, hostEnv: host, finalEnv: { ...host },
+    })).toEqual([]);
+    // Allowlist drops the ready command only.
+    expect(runtimePluginWithheldEnvKeys({
+      runtimePluginActive: true, requiredKeys: keys, hostEnv: host, finalEnv: { BOTMUX_TURN_IDLE_COMMAND: host.BOTMUX_TURN_IDLE_COMMAND },
+    })).toEqual(['BOTMUX_READY_COMMAND']);
+    // Allowlist drops turn-idle only (the permanent follow-up stall).
+    expect(runtimePluginWithheldEnvKeys({
+      runtimePluginActive: true, requiredKeys: keys, hostEnv: host, finalEnv: { BOTMUX_READY_COMMAND: host.BOTMUX_READY_COMMAND },
+    })).toEqual(['BOTMUX_TURN_IDLE_COMMAND']);
+    // Drops both.
+    expect(runtimePluginWithheldEnvKeys({ runtimePluginActive: true, requiredKeys: keys, hostEnv: host, finalEnv: {} }))
+      .toEqual(['BOTMUX_READY_COMMAND', 'BOTMUX_TURN_IDLE_COMMAND']);
+    // Empty host value means nothing was composed, so nothing to guard.
+    expect(runtimePluginWithheldEnvKeys({
+      runtimePluginActive: true, requiredKeys: keys, hostEnv: { BOTMUX_READY_COMMAND: '' }, finalEnv: {},
+    })).toEqual([]);
+  });
+
+  it('freeze strips the dsh-tui lifecycle commands and the guard detects them', () => {
+    const hostDsh = {
+      ...host,
+      BOTMUX_READY_COMMAND: '/host/bin/ready-hook',
+      BOTMUX_TURN_IDLE_COMMAND: '/host/bin/idle-hook',
+    };
+    const finalEnv = freezeRuntimeHostEnv({ PATH: '/sandbox/bin' }, hostDsh);
+    expect(finalEnv.BOTMUX_READY_COMMAND).toBeUndefined();
+    expect(finalEnv.BOTMUX_TURN_IDLE_COMMAND).toBeUndefined();
+    expect(runtimePluginWithheldEnvKeys({
+      runtimePluginActive: true,
+      requiredKeys: ['BOTMUX_READY_COMMAND', 'BOTMUX_TURN_IDLE_COMMAND'],
+      hostEnv: hostDsh,
+      finalEnv,
+    })).toHaveLength(2);
   });
 
   it('real git resolves the rebuilt host author over a forged legacy channel', () => {

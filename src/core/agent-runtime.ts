@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { writeFileAtomic0600 } from '../services/cli-credential-source.js';
@@ -73,8 +73,8 @@ async function loadRuntimePluginModule(modulePath: string): Promise<LoadedRuntim
   if (existing) return existing;
 
   const load = (async (): Promise<LoadedRuntimePlugin> => {
-    // Content identity immediately before the async import.
-    const fingerprintBefore = runtimePluginFingerprint(modulePath);
+    // Content + file-generation identity immediately before the async import.
+    const before = captureRuntimePluginBinding(modulePath);
     let mod: { beforeAgentSpawn?: unknown };
     try {
       mod = await import(pathToFileURL(modulePath).href);
@@ -84,12 +84,16 @@ async function loadRuntimePluginModule(modulePath: string): Promise<LoadedRuntim
       throw new Error('Runtime plugin load failed; launch refused', { cause });
     }
     // The import may have read a different snapshot if the entry changed mid-load.
-    const fingerprintAfter = runtimePluginFingerprint(modulePath);
-    if (fingerprintBefore !== fingerprintAfter) {
+    // Compare BOTH content hash and an unconfusable file generation (dev/inode/
+    // ctime/mtime/size): an A→B→A rollback restores the bytes and hash but every
+    // rewrite bumps ctime/mtime (and an atomic rename changes inode), so a
+    // content-only comparison would wrongly certify the executed B as A.
+    const after = captureRuntimePluginBinding(modulePath);
+    if (before.fingerprint !== after.fingerprint || before.generation !== after.generation) {
       runtimePluginPoisoned.add(modulePath);
       throw new Error('Runtime plugin file changed while loading; refusing to start (let the file settle, then restart the daemon)');
     }
-    return { fingerprint: fingerprintBefore, mod };
+    return { fingerprint: before.fingerprint, mod };
   })();
 
   // A plain load failure is retryable; evict the rejected entry. Drift rejects
@@ -155,6 +159,27 @@ export const RUNTIME_ROUTING_ENV_KEYS: readonly string[] = [
   'BOTMUX_PI_SUBMIT_READY_NONCE',
 ];
 const ROUTING_KEYS = new Set(RUNTIME_ROUTING_ENV_KEYS);
+
+/**
+ * Return the adapter-lifecycle env keys that the host composed (non-empty) but
+ * the plugin's final env dropped. A runtime allowlist can withhold host-path
+ * lifecycle commands such as dsh-tui's ready/turn-idle hooks; silently running
+ * without them stalls the first prompt (ready timeout) or later messages
+ * (turn-idle is the only idle edge for a blinking-cursor TUI). The worker uses
+ * this to refuse the launch instead of delivering into a broken lifecycle.
+ */
+export function runtimePluginWithheldEnvKeys(input: {
+  runtimePluginActive: boolean;
+  requiredKeys: readonly string[];
+  hostEnv: NodeJS.ProcessEnv;
+  finalEnv: Record<string, string | undefined>;
+}): string[] {
+  if (!input.runtimePluginActive) return [];
+  return input.requiredKeys.filter((key) => {
+    const hostValue = input.hostEnv[key];
+    return typeof hostValue === 'string' && hostValue.length > 0 && !input.finalEnv[key];
+  });
+}
 
 function hasNul(value: string): boolean {
   return value.includes('\0');
@@ -230,6 +255,24 @@ export function runtimePluginFingerprint(modulePath: string): string | undefined
     return createHash('sha256').update(modulePath).update('\0').update(readFileSync(modulePath)).digest('hex');
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * Content hash plus a file-generation token. The generation catches edits that
+ * restore identical bytes (A→B→A): every write/rename changes ctime/mtime (and
+ * an atomic replace changes inode), even when the final content hash matches.
+ * Undefined when the file cannot be stat/read; callers treat that as unreadable.
+ */
+function captureRuntimePluginBinding(modulePath: string): { fingerprint: string | undefined; generation: string | undefined } {
+  try {
+    const content = readFileSync(modulePath);
+    const fingerprint = createHash('sha256').update(modulePath).update('\0').update(content).digest('hex');
+    const st = statSync(modulePath);
+    const generation = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+    return { fingerprint, generation };
+  } catch {
+    return { fingerprint: undefined, generation: undefined };
   }
 }
 
