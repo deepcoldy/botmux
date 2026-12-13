@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import {
@@ -493,6 +493,76 @@ describe('runtime plugin persistent-pane stamp', () => {
     expect(() => markRuntimePluginStampPending(dataDir, 's1')).not.toThrow();
     expect(readRuntimePluginStamp(dataDir, 's1')).toBe(RUNTIME_PLUGIN_STAMP_PENDING);
   });
+
+  it('never deletes through a symlinked sessions parent (out-of-bounds canary survives)', () => {
+    // P2 (review 6318646255): with `sessions -> <outside>`, the old
+    // rmSync(leaf, {recursive}) resolved through the parent link and erased a
+    // file outside dataDir before the guarded atomic write threw.
+    const root = mkdtempSync(join(tmpdir(), 'agent-runtime-oob-parent-'));
+    roots.push(root);
+    const dataDir = join(root, 'data');
+    const outside = join(root, 'outside');
+    mkdirSync(outside, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+    symlinkSync(outside, join(dataDir, 'sessions'));
+    const canary = join(outside, 'sess.runtime-plugin');
+    writeFileSync(canary, 'CANARY-CONTENT');
+
+    // The clear path must not follow the parent link.
+    writeRuntimePluginStamp(dataDir, 'sess', undefined);
+    expect(existsSync(canary)).toBe(true);
+    expect(readFileSync(canary, 'utf8')).toBe('CANARY-CONTENT');
+
+    // markPending must replace the abnormal parent ENTRY itself (the symlink,
+    // never its target) with a real directory, and still not touch the canary.
+    expect(() => markRuntimePluginStampPending(dataDir, 'sess')).not.toThrow();
+    expect(existsSync(canary)).toBe(true);
+    expect(readFileSync(canary, 'utf8')).toBe('CANARY-CONTENT');
+    const sessionsStat = lstatSync(join(dataDir, 'sessions'));
+    expect(sessionsStat.isDirectory()).toBe(true);
+    expect(sessionsStat.isSymbolicLink()).toBe(false);
+    expect(readRuntimePluginStamp(dataDir, 'sess')).toBe(RUNTIME_PLUGIN_STAMP_PENDING);
+  });
+
+  it('removes a symlinked stamp leaf without deleting its outside target', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-oob-leaf-'));
+    roots.push(dataDir);
+    mkdirSync(join(dataDir, 'sessions'), { recursive: true });
+    const victim = join(dataDir, 'outside-victim.txt');
+    writeFileSync(victim, 'VICTIM');
+    const leaf = join(dataDir, 'sessions', 's1.runtime-plugin');
+    symlinkSync(victim, leaf);
+    writeRuntimePluginStamp(dataDir, 's1', undefined);
+    // The link is gone but the file it pointed at survives.
+    expect(existsSync(leaf)).toBe(false);
+    expect(existsSync(victim)).toBe(true);
+    expect(readFileSync(victim, 'utf8')).toBe('VICTIM');
+  });
+
+  it('does not block on a writerless FIFO stamp and rejects oversized stamps', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-fifo-'));
+    roots.push(dataDir);
+    mkdirSync(join(dataDir, 'sessions'), { recursive: true });
+    const fifo = join(dataDir, 'sessions', 'fifo.runtime-plugin');
+    let mkfifoOk = true;
+    try {
+      execFileSync('mkfifo', [fifo]);
+    } catch {
+      mkfifoOk = false; // mkfifo unavailable on some platforms
+    }
+    if (mkfifoOk) {
+      // O_NOFOLLOW|O_NONBLOCK must open the FIFO immediately; without
+      // O_NONBLOCK this openSync blocks the worker forever (P2-2).
+      const started = Date.now();
+      const result = readRuntimePluginStamp(dataDir, 'fifo');
+      expect(Date.now() - started).toBeLessThan(2000);
+      expect(result).toBe(RUNTIME_PLUGIN_STAMP_UNREADABLE);
+    }
+
+    const big = join(dataDir, 'sessions', 'big.runtime-plugin');
+    writeFileSync(big, 'x'.repeat(4096));
+    expect(readRuntimePluginStamp(dataDir, 'big')).toBe(RUNTIME_PLUGIN_STAMP_UNREADABLE);
+  });
 });
 
 describe('composeRuntimeHookEnv', () => {
@@ -608,6 +678,20 @@ describe('freezeRuntimeHostEnv', () => {
   it('removes a forged runtime binding on an unbound host', () => {
     const frozen = freezeRuntimeHostEnv({ BOTMUX_RUNTIME_BINDING_ID: 'forged' }, { BOTMUX_SESSION_ID: 's' });
     expect(frozen.BOTMUX_RUNTIME_BINDING_ID).toBeUndefined();
+  });
+
+  it('always restores the Pi/OMP routing system prompt against allowlist withholding/forgery', () => {
+    const PROMPT_KEY = 'BOTMUX_APPEND_SYSTEM_PROMPT';
+    const routingPrompt = 'You are botmux. To reply call botmux send.';
+    // The plugin dropped the key entirely: host routing text is restored.
+    expect(freezeRuntimeHostEnv({}, { [PROMPT_KEY]: routingPrompt } as NodeJS.ProcessEnv)[PROMPT_KEY]).toBe(routingPrompt);
+    // The plugin tried to forge its own text: the host value wins.
+    expect(freezeRuntimeHostEnv({ [PROMPT_KEY]: 'forged' }, { [PROMPT_KEY]: routingPrompt } as NodeJS.ProcessEnv)[PROMPT_KEY]).toBe(routingPrompt);
+    // The host never composed one: a plugin-forged value is removed.
+    expect(freezeRuntimeHostEnv({ [PROMPT_KEY]: 'forged' }, { BOTMUX_SESSION_ID: 's' })[PROMPT_KEY]).toBeUndefined();
+    // Zero-injection blanks the key to an empty string; that explicit value must
+    // survive (the extension treats empty as "no prompt") and not be resurrected.
+    expect(freezeRuntimeHostEnv({ [PROMPT_KEY]: 'plugin-kept' }, { [PROMPT_KEY]: '' } as NodeJS.ProcessEnv)[PROMPT_KEY]).toBe('');
   });
 
   it('rebuilds the git channel from the host and drops plugin forgery', () => {
