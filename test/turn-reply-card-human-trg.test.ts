@@ -45,6 +45,17 @@ vi.mock('../src/services/oncall-store.js', () => ({
   getOncallStatus: vi.fn(() => undefined),
 }));
 
+const mockCreateNativeOncallLink = vi.fn(async () => 'https://native.example/link');
+vi.mock('../src/services/oncall-platform.js', () => ({
+  createNativeOncallLink: (...args: any[]) => mockCreateNativeOncallLink(...args),
+}));
+vi.mock('../src/services/oncall-deployment-config.js', () => ({
+  readOncallDeploymentEnv: () => ({ ONCALL_SERVICE_SECRET: 'test-secret', ONCALL_GROUP_ENDPOINT: 'https://oncall.example.invalid' }),
+}));
+vi.mock('../src/im/lark/oncall-context.js', () => ({
+  loadRouteTarget: () => ({ tenantId: 'tenant-1', endpoint: 'https://oncall.example.invalid' }),
+}));
+
 vi.mock('../src/core/assistant-spawn.js', () => ({
   resolveAssistantSpawn: () => ({ kind: 'off' }),
   assistantMultiUserGroupsOff: () => false,
@@ -411,13 +422,23 @@ describe('human-triggered trg_ turns in unified reply card mode (#4830)', () => 
       expect(new TurnReplyCardStore(dir).read({ larkAppId: APP, sessionId: ds.session.sessionId, turnId: triggerId })?.phase).toBe('completed');
     });
 
-    it('never calls getMessageDetail with a trg_ turnId in prepareNativeOncallCard', async () => {
+    it('never queries Lark message detail for a trg_ turnId, while a real om_ id reaches the API', async () => {
       registerTestBot({
         oncallGroup: { enabled: true, chatIds: [CHAT], flowMode: 'classify', formDisplay: 'native' } as any,
       });
-      const href = await prepareNativeOncallCard(APP, CHAT, 'trg_never_query_lark', 'sess_1');
-      expect(href).toBeUndefined();
+      mockGetMessageDetail.mockClear();
+      mockCreateNativeOncallLink.mockClear();
+
+      // Negative: a synthetic trg_ id must be rejected before any Lark read.
+      const trgHref = await prepareNativeOncallCard(APP, CHAT, 'trg_never_query_lark', 'sess_1');
+      expect(trgHref).toBeUndefined();
       expect(mockGetMessageDetail).not.toHaveBeenCalled();
+
+      // Positive control: with the same reachable deployment/route setup a real
+      // om_ id DOES reach getMessageDetail, so the negative above is not vacuous.
+      mockGetMessageDetail.mockResolvedValueOnce({ items: [{ message_id: ROOT }] });
+      await prepareNativeOncallCard(APP, CHAT, ROOT, 'sess_1');
+      expect(mockGetMessageDetail).toHaveBeenCalledWith(APP, ROOT);
     });
 
     it('never passes a non-om_ rootId to replyMessage during startup overflow recovery', async () => {
@@ -555,6 +576,28 @@ describe('human-triggered trg_ turns in unified reply card mode (#4830)', () => 
       });
       expect(isEligibleHumanTriggerReplyCardTurn(recoveryDs, 'trg_recovery_clone', true)).toBe(false);
       expect(replyCardModeFor(recoveryDs, 'trg_recovery_clone')).toBe('legacy');
+    });
+
+    it('rejects a frozen thread/quote target whose root is not a real om_ message id', () => {
+      // A caller-supplied rootMessageId is only shape-checked as a non-empty
+      // string at the trigger boundary, and the frozen target builder accepts
+      // any non-oc_ value. The om_ prefix is the last guard that keeps a
+      // synthetic trg_/arbitrary root out of the Lark reply API.
+      for (const bogusRoot of ['trg_forged_root', 'oc_unexpected_chat', 'not-a-message-id']) {
+        const ds = makeExistingDs({
+          scope: 'thread',
+          session: {
+            turnReplyContexts: {
+              trg_bogus_root: { target: { mode: 'thread', rootMessageId: bogusRoot } },
+            },
+          } as any,
+        });
+        expect(resolveReplyCardTargetMessageId(ds, 'trg_bogus_root')).toBeUndefined();
+        // Persisted-record bypass skips the in-memory marker; the target guard
+        // must still reject the turn.
+        expect(isEligibleHumanTriggerReplyCardTurn(ds, 'trg_bogus_root', true)).toBe(false);
+        expect(replyCardModeFor(ds, 'trg_bogus_root')).toBe('legacy');
+      }
     });
 
     it.each([
