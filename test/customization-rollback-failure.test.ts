@@ -503,4 +503,92 @@ describe('rollbackToSnapshot failure atomicity (full history, oldest target)', (
     expect(readCustomizationState().promptOverrides?.zh?.['ai.routing.intro']).toBe('C1');
     expect(existsSync(join(root, 'skills-swap.json'))).toBe(false);
   });
+
+  it('keeps the undo when activation-catch marker removal fails and later writes self-heal', () => {
+    setSkillOverrideBody(name1, 'A1');
+    setSkillOverrideBody(name2, 'A2');
+    setPromptOverride('zh', 'ai.routing.intro', 'cap-a');
+    const targetId = listSnapshots()[0].id;
+    setSkillOverrideBody(name1, 'B1');
+    setSkillOverrideBody(name2, 'B2');
+    const root = customizationsRoot();
+
+    const realRename = fs.renameSync;
+    const realRm = fs.rmSync;
+    let activationFired = false;
+    const renameSpy = vi.spyOn(fs, 'renameSync').mockImplementation(((from: unknown, to: unknown) => {
+      if (!activationFired && String(from).endsWith('skills.rollback')) {
+        activationFired = true;
+        throw Object.assign(new Error('activation EIO'), { code: 'EIO' });
+      }
+      return realRename(from as string, to as string);
+    }) as typeof fs.renameSync);
+    let markerRmFired = false;
+    const markerRmSpy = vi.spyOn(fs, 'rmSync').mockImplementation(((p: unknown, opts: unknown) => {
+      if (!markerRmFired && String(p).endsWith('skills-swap.json')) {
+        markerRmFired = true;
+        throw Object.assign(new Error('marker rm EIO'), { code: 'EIO' });
+      }
+      return realRm(p as string, opts as any);
+    }) as typeof fs.rmSync);
+
+    expect(() => rollbackToSnapshot(targetId)).toThrow(/activation EIO/);
+    renameSpy.mockRestore();
+    markerRmSpy.mockRestore();
+    invalidateCustomizationCache();
+    // Previous bodies were restored; backup consumed; marker+undo kept.
+    expect(readSkillOverrideBody(name1)).toBe('B1');
+    expect(existsSync(join(root, 'skills-swap.json'))).toBe(true);
+
+    // Two consecutive ordinary writes must self-heal via the retained undo
+    // instead of failing with skills_restore_source_missing.
+    expect(() => setPromptOverride('zh', 'ai.routing.intro', 'W1')).not.toThrow();
+    expect(() => setPromptOverride('zh', 'ai.routing.intro', 'W2')).not.toThrow();
+    invalidateCustomizationCache();
+    expect(readCustomizationState().promptOverrides?.zh?.['ai.routing.intro']).toBe('W2');
+    expect(existsSync(join(root, 'skills-swap.json'))).toBe(false);
+  });
+
+  it('keeps the undo when state-catch marker removal fails and later writes self-heal', () => {
+    setSkillOverrideBody(name1, 'A1');
+    setSkillOverrideBody(name2, 'A2');
+    setPromptOverride('zh', 'ai.routing.intro', 'cap-a');
+    const targetId = listSnapshots()[0].id;
+    setSkillOverrideBody(name1, 'B1');
+    setSkillOverrideBody(name2, 'B2');
+    const root = customizationsRoot();
+
+    const realRename = fs.renameSync;
+    const realRm = fs.rmSync;
+    let stateWriteFired = false;
+    const renameSpy = vi.spyOn(fs, 'renameSync').mockImplementation(((from: unknown, to: unknown) => {
+      const t = String(to);
+      if (!stateWriteFired && t.endsWith('state.json') && !t.includes('history')) {
+        stateWriteFired = true;
+        throw Object.assign(new Error('state EIO'), { code: 'EIO' });
+      }
+      return realRename(from as string, to as string);
+    }) as typeof fs.renameSync);
+    let markerRmFired = false;
+    const markerRmSpy = vi.spyOn(fs, 'rmSync').mockImplementation(((p: unknown, opts: unknown) => {
+      if (!markerRmFired && String(p).endsWith('skills-swap.json')) {
+        markerRmFired = true;
+        throw Object.assign(new Error('marker rm EIO'), { code: 'EIO' });
+      }
+      return realRm(p as string, opts as any);
+    }) as typeof fs.rmSync);
+
+    expect(() => rollbackToSnapshot(targetId)).toThrow(/state EIO/);
+    renameSpy.mockRestore();
+    markerRmSpy.mockRestore();
+    invalidateCustomizationCache();
+    expect(readSkillOverrideBody(name1)).toBe('B1');
+    expect(existsSync(join(root, 'skills-swap.json'))).toBe(true);
+
+    expect(() => setPromptOverride('zh', 'ai.routing.intro', 'W1')).not.toThrow();
+    expect(() => setPromptOverride('zh', 'ai.routing.intro', 'W2')).not.toThrow();
+    invalidateCustomizationCache();
+    expect(readCustomizationState().promptOverrides?.zh?.['ai.routing.intro']).toBe('W2');
+    expect(existsSync(join(root, 'skills-swap.json'))).toBe(false);
+  });
 });

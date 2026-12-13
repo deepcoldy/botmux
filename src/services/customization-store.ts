@@ -564,6 +564,25 @@ function discardUnindexedSnapshot(root: string, id: string | undefined): void {
   try { rmSync(snapshotDir(root, id), { recursive: true, force: true }); } catch { /* orphan is harmless */ }
 }
 
+/** Release a failed swap after the previous bodies have been restored. The
+ *  marker must be removed BEFORE the undo directory is discarded: if marker
+ *  deletion fails we keep the marker and the undo so the next lock entry can
+ *  recover from the undo snapshot instead of failing permanently. Returns
+ *  whether the recovery record was fully released. */
+function releaseRestoredFailedSwap(root: string, undoId: string | undefined, staged: string): boolean {
+  let markerCleared = false;
+  try {
+    removeSkillsSwapMarkerRequired(root);
+    markerCleared = true;
+  } catch {
+    markerCleared = false;
+  }
+  if (!markerCleared) return false;
+  discardUnindexedSnapshot(root, undoId);
+  try { rmSync(staged, { recursive: true, force: true }); } catch { /* ignore */ }
+  return true;
+}
+
 /** Uncached direct disk read — used inside locked sections where the TTL cache
  *  could be stale relative to a sibling process's just-committed write. */
 function readStateFromDisk(root: string): CustomizationState {
@@ -849,9 +868,9 @@ export function rollbackToSnapshot(id: string, scope: CustomizationScope = DEFAU
         } catch { restored = false; }
       }
       if (restored) {
-        clearSkillsSwapMarker(root);
-        discardUnindexedSnapshot(root, undoId);
-        try { rmSync(staged, { recursive: true, force: true }); } catch { /* ignore */ }
+        // Only discard the undo after the marker is durably removed; otherwise
+        // keep both for the next lock entry's undo-snapshot recovery.
+        releaseRestoredFailedSwap(root, undoId, staged);
       }
       throw err;
     }
@@ -873,9 +892,9 @@ export function rollbackToSnapshot(id: string, scope: CustomizationScope = DEFAU
         restored = movedCurrent ? existsSync(skillsDir(root)) : !existsSync(skillsDir(root));
       } catch { restored = false; }
       if (restored) {
-        clearSkillsSwapMarker(root);
-        discardUnindexedSnapshot(root, undoId);
-        try { rmSync(staged, { recursive: true, force: true }); } catch { /* ignore */ }
+        // Marker-first release so a failed marker deletion leaves the undo in
+        // place for recovery instead of a dangling marker.
+        releaseRestoredFailedSwap(root, undoId, staged);
       }
       throw err;
     }
