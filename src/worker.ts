@@ -9849,6 +9849,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         ? () => {
             sendToPty(msg.followUpContent!, msg.followUpTurnId, {
               codexAppInput: msg.followUpCodexAppInput,
+              ...(msg.followUpLocalImages?.length ? { localImages: msg.followUpLocalImages } : {}),
               ...(msg.turnCallerOpenId ? { turnCallerOpenId: msg.turnCallerOpenId } : {}),
             });
             log(`Enqueued follow-up after raw input (${msg.followUpContent!.length} chars)`);
@@ -39462,7 +39463,7 @@ function traexPersistentReattachSteeringFence(item?: PendingCliInput):
   (NonNullable<ReturnType<typeof traexPersistentReattachBusyComposerFence>> & { item: PendingCliInput }) | undefined {
   if (!item || item.turnId?.startsWith('om_') !== true || item.noReplay === true
     || item.durablePrimaryInbox || item.taskContinuation || item.traexAutoModelRecovery || item.traexAutoModelContinuation
-    || item.codexAppInput || item.codexAppDispatchId || item.queuedActivationToken || item.restartNoteOriginalContent
+    || item.codexAppInput || item.localImages?.length || item.codexAppDispatchId || item.queuedActivationToken || item.restartNoteOriginalContent
     || item.trustedCaller?.senderType !== 'user' || item.trustedCaller.source !== undefined
     || !pendingInputAllowsTypeAhead(runtimePtyInputPolicy().supportsTypeAhead, durableTurnInFlight, item,
       directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead())
@@ -40349,7 +40350,7 @@ async function flushPending(): Promise<void> {
         // writeInput would run the same check after this input is dequeued and
         // its turn opened; a refusal there fails the input instead of keeping it.
         if (cliAdapter.settleInputBox && inputBoxJudgeable() && !backend.submitTurn
-          && !(pendingMessages[0]!.codexAppInput && cliAdapter.writeStructuredInput)) {
+          && !((pendingMessages[0]!.codexAppInput || pendingMessages[0]!.localImages?.length) && cliAdapter.writeStructuredInput)) {
           const target: SessionBackend = backend;
           const generation = cliSpawnGeneration;
           const settleHead = pendingMessages[0];
@@ -40646,9 +40647,9 @@ async function flushPending(): Promise<void> {
       let webWireWriteRefused = false;
       let reattachSteerWriteRefused = false;
       let submissionPreparationFailed = false;
-      // Remote-runner, RPC and Codex App runner input bypass the composer.
+      // Remote-runner, RPC and structured runner input bypass the composer.
       const typedIntoComposer = !writeBackend.submitTurn && !writeRpcEngine
-        && !(item.codexAppInput && writeAdapter.writeStructuredInput);
+        && !((item.codexAppInput || item.localImages?.length) && writeAdapter.writeStructuredInput);
       const prepareNormalWrite = (): void => {
         if (normalWritePrepared) return;
         // A backend submission mutex may await after dequeue. Capture again
@@ -41328,6 +41329,31 @@ async function flushPending(): Promise<void> {
           );
           result = transaction.result;
           recoveryFailureReason = transaction.recoveryFailureReason;
+        } else if (item.localImages?.length && writeAdapter.writeStructuredInput) {
+          submissionBackend = writeBackend;
+          const transaction = await runAmbiguousSubmissionTransaction(
+            writeBackend,
+            () => runScheduledCliInputWrite(item, scheduledWriteIsCurrent,
+              isScheduledWrite ? prepareNormalWrite : () => {},
+              () => writeAdapter.writeStructuredInput!(
+              frozenInputHandle,
+              msg,
+              {
+                text: msg,
+                localImages: item.localImages!.map(path => ({ path, detail: 'original' as const })),
+              },
+              {
+                turnId: item.turnId,
+                dispatchAttempt: item.dispatchAttempt,
+                ...(item.trustedCaller ? { trustedCaller: item.trustedCaller } : {}),
+                localImages: item.localImages,
+              },
+            ), recordScheduledHold),
+            settleVerifiableSubmissionForJournal,
+            isScheduledWrite ? undefined : prepareNormalWrite,
+          );
+          result = transaction.result;
+          recoveryFailureReason = transaction.recoveryFailureReason;
         } else {
           submissionBackend = writeBackend;
           const nativeGuard: SubmitGuard | undefined = lastInitConfig?.cliId === 'traex'
@@ -41400,6 +41426,7 @@ async function flushPending(): Promise<void> {
               {
                 turnId: item.turnId,
                 dispatchAttempt: item.dispatchAttempt,
+                ...(item.localImages?.length ? { localImages: item.localImages } : {}),
                 ...(writeAdapter.writeInputDefersPreparation === true ? { beforeSubmit: () => {
                   // The adapter's asynchronous precheck may outlive its CLI
                   // generation. Refuse before committing ANY global turn state
@@ -42543,6 +42570,7 @@ function sendToPty(
     foreignBotInput?: true;
     steeredBotInput?: true;
     codexAppInput?: CodexAppTurnInput;
+    localImages?: string[];
     dispatchAttempt?: number;
     durablePrimaryInbox?: true;
     linkRefMode?: 'observe' | 'enabled';
@@ -42602,6 +42630,7 @@ function sendToPty(
     ...(opts.queuedActivationToken ? { queuedActivationToken: opts.queuedActivationToken } : {}),
     ...(opts.mojoLivePatch ? { mojoLivePatch: opts.mojoLivePatch } : {}),
     ...(opts.codexAppInput ? { codexAppInput: opts.codexAppInput } : {}),
+    ...(opts.localImages?.length ? { localImages: opts.localImages } : {}),
     ...(opts.nativeSessionTitle ? { nativeSessionTitle: opts.nativeSessionTitle } : {}),
     ...(opts.nativeSessionTitlePrompt ? { nativeSessionTitlePrompt: opts.nativeSessionTitlePrompt } : {}),
     ...(opts.trustedCaller ? { trustedCaller: opts.trustedCaller } : {}),
@@ -60852,6 +60881,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             ...((!!(msg.turnId && parseScheduledTurnId(msg.turnId)) || inputForcesSerialTurn({ trustedCaller: msg.trustedCaller }))
               ? { queueAfterActiveTurn: true as const } : {}),
             codexAppInput: effectivePromptCodexAppInput,
+            ...(msg.promptLocalImages?.length ? { localImages: msg.promptLocalImages } : {}),
             // Thread the root's steer authorization so ordered pre-final steer can
             // fold follow-ups into THIS turn (the runner's canSteer requires the
             // group root — accepted[0] — to be steerable). Without this the first
@@ -61591,6 +61621,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           trustedCaller: msg.trustedCaller,
           trustedController: msg.trustedController,
           codexAppInput,
+          ...(msg.localImages?.length ? { localImages: msg.localImages } : {}),
           nativeSessionTitle: postSubmitNativeSessionTitle,
         };
         // process.on('message') does not serialize async listeners. Hold the
@@ -61610,6 +61641,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             ...(msg.foreignBotInput ? { foreignBotInput: true } : {}),
             ...(msg.steeredBotInput ? { steeredBotInput: true } : {}),
             codexAppInput,
+            ...(msg.localImages?.length ? { localImages: msg.localImages } : {}),
             dispatchAttempt: msg.dispatchAttempt,
             durablePrimaryInbox: msg.durablePrimaryInbox,
             linkRefMode: msg.linkRefMode,
@@ -62050,6 +62082,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           if (msg.followUpContent) {
             sendToPty(msg.followUpContent, msg.followUpTurnId, {
               codexAppInput: msg.followUpCodexAppInput,
+              ...(msg.followUpLocalImages?.length ? { localImages: msg.followUpLocalImages } : {}),
               trustedController: msg.trustedController,
               ...(msg.mojoLivePatch ? { mojoLivePatch: msg.mojoLivePatch } : {}),
             });

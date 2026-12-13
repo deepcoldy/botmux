@@ -36,6 +36,11 @@ import {
 import type { QoderConfigResult, QoderModeResult } from './types.js';
 import { QoderCotCollector, batchQoderCotEntries } from './services/qoder-cot.js';
 import { bindQoderTurnBudget, createQoderUserInputHandler } from './services/qoder-user-input.js';
+import {
+  QODER_VISION_MAX_IMAGES,
+  loadQoderLocalImages,
+  parseQoderLocalImagePaths,
+} from './services/qoder-vision.js';
 import { isIgnorableStreamError } from './utils/stdio-epipe-guard.js';
 
 const FRAME_PREFIX = '::botmux-qodercli:';
@@ -363,6 +368,7 @@ interface QueuedTurn {
   readonly kind: 'prompt' | 'message' | 'compact';
   content: string;
   images?: QoderImagePromptBlock[];
+  localImages?: string[];
   turnId?: string;
   dispatchAttempt?: number;
 }
@@ -830,6 +836,24 @@ function launchSlot(turn: QueuedTurn, recovery?: { placeholder: TurnSlot }): voi
   // Preserve the old head-turn contract: cold open/resume belongs to the total
   // turn budget. Only a genuinely pipelined successor waits for activation.
   if (!wasPipelined) armSlotBudget();
+
+  // Resolve local image paths directly at the runner boundary right before
+  // session.runTurn so multi-MB base64 payloads never traverse tmux send-keys
+  // or linger in the pending queue. Invalid/unsafe images degrade safely with
+  // stderr diagnostics while the text turn still runs.
+  if (turn.localImages && turn.localImages.length > 0) {
+    const remainingSlots = Math.max(0, QODER_VISION_MAX_IMAGES - (turn.images?.length ?? 0));
+    const loaded = loadQoderLocalImages(turn.localImages, {
+      maxImages: remainingSlots,
+      onWarning(warning) {
+        output.error(`[qoder-vision] WARN ${warning}\n`);
+      },
+    });
+    if (loaded.length > 0) {
+      turn.images = [...(turn.images ?? []), ...loaded];
+    }
+    turn.localImages = undefined;
+  }
 
   void session.runTurn({
     ...buildTurnPromptBlocks(turn),
@@ -2195,10 +2219,14 @@ function receiveLine(line: string): void {
     if (frame.type === 'prompt') {
       if (typeof frame.text !== 'string') throw new Error('invalid prompt frame');
       const images = parseImages(frame.images);
+      const localImages = parseQoderLocalImagePaths(frame.localImages, warning => {
+        output.error(`[qoder-vision] WARN ${warning}\n`);
+      });
       queue.push({
         kind: 'prompt',
         content: frame.text,
         ...(images ? { images } : {}),
+        ...(localImages ? { localImages } : {}),
         ...(turnId ? { turnId } : {}),
         ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
       });
@@ -2207,9 +2235,13 @@ function receiveLine(line: string): void {
     }
     if (frame.type === 'message') {
       if (typeof frame.content !== 'string') throw new Error('invalid message frame');
+      const localImages = parseQoderLocalImagePaths(frame.localImages, warning => {
+        output.error(`[qoder-vision] WARN ${warning}\n`);
+      });
       queue.push({
         kind: 'message',
         content: frame.content,
+        ...(localImages ? { localImages } : {}),
         ...(turnId ? { turnId } : {}),
         ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
       });

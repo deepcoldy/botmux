@@ -29540,6 +29540,7 @@ function forkReservedInitialRawSession(ds: DaemonSession, availableBots: Availab
         && input.codexAppInput
         ? { codexAppInput: input.codexAppInput }
         : {}),
+      ...(input.localImages?.length ? { localImages: input.localImages } : {}),
       codexAppInputGateFrozen: true,
     };
   }

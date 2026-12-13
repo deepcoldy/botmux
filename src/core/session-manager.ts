@@ -2963,6 +2963,22 @@ export function promptHookRunsInCli(target: PromptHookTarget): boolean {
   return !!effectivePath && hasInstalledPromptHookCached(effectivePath);
 }
 
+/** Extract deduplicated absolute file paths of downloaded image attachments
+ *  for CLIs with native vision passthrough (e.g. qodercli ACP image blocks). */
+export function extractLocalImagePaths(attachments?: readonly LarkAttachment[]): string[] | undefined {
+  if (!attachments?.length) return undefined;
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  for (const attachment of attachments) {
+    if (attachment.type !== 'image') continue;
+    const trimmed = attachment.path?.trim();
+    if (!trimmed || !isAbsolute(trimmed) || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    paths.push(trimmed);
+  }
+  return paths.length > 0 ? paths : undefined;
+}
+
 function finalizeCliTurnInput(
   payload: CliTurnPayload,
   userText: string,
@@ -2989,6 +3005,12 @@ function finalizeCliTurnInput(
   // this metadata is not sent as a new worker control field.
   if (opts?.attachments?.length) {
     payload = { ...payload, attachments: opts.attachments.map(attachment => ({ ...attachment })) };
+  }
+  if (opts?.cliId === 'qodercli' && opts.attachments?.length) {
+    const localImages = extractLocalImagePaths(opts.attachments);
+    if (localImages?.length) {
+      payload = { ...payload, localImages };
+    }
   }
   // Builders only describe explicitly model-visible sources. They do not read
   // mutable rollout configuration: the real fork/send boundary freezes that

@@ -1008,6 +1008,7 @@ export async function commitRepoSelection(
           ...(effectiveCliId === 'codex-app' && botCfg.codexAppCleanInput === true && wrappedInput.codexAppInput
             ? { codexAppInput: wrappedInput.codexAppInput }
             : {}),
+          ...(wrappedInput.localImages?.length ? { localImages: wrappedInput.localImages } : {}),
           codexAppInputGateFrozen: true,
         };
       }
