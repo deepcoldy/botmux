@@ -266,6 +266,43 @@ describe('explicit plugin host shutdown failures', () => {
     await expect(shutdownPluginSupervisor()).resolves.toBeUndefined();
     expect(runtime.signal).not.toHaveBeenCalled();
   });
+  it('accepts host exit during the second pre-signal owner assertion after durable cleanup', async () => {
+    result({ processStart: 'known-birth' });
+    state({ supervisorPid: process.pid, supervisorProcessStart: 'known-birth', procs: [] });
+    let identityCalls = 0;
+    runtime.identity.mockImplementation(() => {
+      identityCalls += 1;
+      if (identityCalls === 2) {
+        // The host disappears while the second identity read is in flight and
+        // durable shutdown state is completed by the exit path.
+        state({ supervisorPid: 0, procs: [] });
+        return undefined;
+      }
+      return 'known-birth';
+    });
+    let zombieCalls = 0;
+    runtime.zombie.mockImplementation(() => {
+      zombieCalls += 1;
+      return zombieCalls >= 3;
+    });
+
+    await expect(shutdownPluginSupervisor()).resolves.toBeUndefined();
+    expect(runtime.signal).not.toHaveBeenCalled();
+    expect(identityCalls).toBe(2);
+  });
+  it('rejects identity loss at the second pre-signal assertion while the host remains live', async () => {
+    result({ processStart: 'known-birth' });
+    state({ supervisorPid: process.pid, supervisorProcessStart: 'known-birth', procs: [] });
+    let identityCalls = 0;
+    runtime.identity.mockImplementation(() => {
+      identityCalls += 1;
+      return identityCalls === 2 ? undefined : 'known-birth';
+    });
+    runtime.zombie.mockReturnValue(false);
+
+    await expect(shutdownPluginSupervisor()).rejects.toThrow('plugin_supervisor_identity_unknown');
+    expect(runtime.signal).not.toHaveBeenCalled();
+  });
   it('does not skip durable cleanup validation after the initial-owner exit race', async () => {
     const unfinished = { name: 'botmux-plugin-lost', appId: '', pid: 0, status: 'launching' };
     result({ processStart: 'known-birth' });
