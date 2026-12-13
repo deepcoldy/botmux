@@ -217,6 +217,11 @@ export function parseClaudeModelPicker(input: unknown): ClaudeModelPickerConfig 
  * 解析 `settings.json` 中 `env.CLAUDE_CODE_MODEL_CAPABILITIES`（分号分隔的
  * `model=caps` 条目），按声明顺序提取非空模型 ID 并去重。
  * 缺失、非字符串或无有效条目时返回 null。
+ *
+ * 上游该变量是「按当前模型匹配的能力覆盖表」：模型键支持结尾 `*` 的前缀匹配
+ * （如 `claude-*=thinking`，单独 `*` 匹配全部）。这类键不是可在下拉中选择的
+ * 具体模型 ID，原样收录会产出 `claude-*` 之类的假选项，因此跳过；全部条目都是
+ * 通配/非法时返回 null，由调用方继续回退磁盘目录。
  */
 export function parseClaudeModelCapabilities(input: unknown): readonly string[] | null {
   if (typeof input !== 'string') return null;
@@ -228,7 +233,7 @@ export function parseClaudeModelCapabilities(input: unknown): readonly string[] 
     const eqIndex = trimmed.indexOf('=');
     if (eqIndex <= 0) continue;
     const slug = trimmed.slice(0, eqIndex).trim();
-    if (slug === '' || seen.has(slug)) continue;
+    if (slug === '' || slug.includes('*') || seen.has(slug)) continue;
     seen.add(slug);
     models.push(slug);
   }

@@ -726,6 +726,14 @@ describe('parseClaudeModelCapabilities', () => {
     expect(parseClaudeModelCapabilities(123)).toBeNull();
     expect(parseClaudeModelCapabilities({})).toBeNull();
   });
+
+  it('跳过带 * 的前缀/全局匹配键（能力匹配规则而非具体模型），只保留精确模型', () => {
+    expect(parseClaudeModelCapabilities('claude-*=thinking;*=tools;claude-opus-5-5=tools')).toEqual([
+      'claude-opus-5-5',
+    ]);
+    // 全部是通配/全局规则时没有可选项，返回 null 让上层继续回退磁盘目录。
+    expect(parseClaudeModelCapabilities('claude-*=thinking;*=tools')).toBeNull();
+  });
 });
 
 describe('detectClaudeModels — env.CLAUDE_CODE_MODEL_CAPABILITIES 兜底与隔离', () => {
