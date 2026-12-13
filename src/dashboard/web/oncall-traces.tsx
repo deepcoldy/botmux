@@ -13,7 +13,7 @@ import { useT } from './react-hooks.js';
 import { formatBytes } from './update-action.js';
 
 type Settings = NonNullable<BotDefaultsRow['defaultOncall']>;
-type Props = { bot: BotDefaultsRow; browser: string };
+type Props = { bot: BotDefaultsRow };
 const endpoint = (bot: BotDefaultsRow) => '/api/bots/' + encodeURIComponent(bot.larkAppId) + '/oncall-self-improvement/traces';
 
 // Keep every dynamic label reachable as a complete literal key so the
@@ -42,7 +42,7 @@ const TRACE_ERROR_KEY: Record<TraceError, string> = { owner: 'ocTrace.owner', un
 const EMPTY_KEY = { empty: 'ocTrace.empty', off: 'ocTrace.off' } as const;
 const EMPTY_HINT_KEY = { empty: 'ocTrace.emptyHint', off: 'ocTrace.offHint' } as const;
 
-function useTraceRead<T>({ bot, browser }: Props, active: boolean, query = '') {
+function useTraceRead<T>({ bot }: Props, active: boolean, query = '') {
   const [data, setData] = useState<T>();
   const [error, setError] = useState<'' | TraceError>('');
   const [revision, setRevision] = useState(0);
@@ -54,13 +54,16 @@ function useTraceRead<T>({ bot, browser }: Props, active: boolean, query = '') {
     if (!active || !dir) return;
     const controller = new AbortController();
     const { signal } = controller;
-    void fetch(url, { headers: { 'x-botmux-oncall-browser': browser }, signal }).then(async res => {
-      if (!res.ok) throw new Error(res.status === 403 ? 'owner' : 'unavailable');
+    void fetch(url, { signal }).then(async res => {
+      if (!res.ok) {
+        if (!signal.aborted) setError(res.status === 401 || res.status === 403 ? 'owner' : 'unavailable');
+        return;
+      }
       const value = await res.json();
       if (!signal.aborted) setData(value);
-    }).catch(e => { if (!signal.aborted) setError(e.message === 'owner' ? 'owner' : 'unavailable'); });
+    }).catch(() => { if (!signal.aborted) setError('unavailable'); });
     return () => controller.abort();
-  }, [active, browser, url, dir, revision]);
+  }, [active, url, dir, revision]);
   return { data, error, refresh: () => setRevision(r => r + 1) };
 }
 
@@ -73,7 +76,7 @@ type PromptSnapshot = {
 
 function TracePromptEditor(props: Props & { initial: PromptSnapshot; reload(): void }) {
   const tr = useT();
-  const write = useOncallWrite(props.browser);
+  const write = useOncallWrite();
   const [saved, setSaved] = useState(props.initial);
   const [draft, setDraft] = useState(saved.prompts);
   const [field, setField] = useState<TracePromptKey>('initial');
@@ -156,8 +159,8 @@ function TracePromptSettings(props: Props) {
 
 export function TraceSettings(props: Props & { usage?: TraceList; saved(value: Settings): void }) {
   const tr = useT();
-  const { bot, browser } = props;
-  const write = useOncallWrite(browser);
+  const { bot } = props;
+  const write = useOncallWrite();
   const settings = bot.defaultOncall!;
   const data = props.usage;
   const [enabled, setEnabled] = useState(!!settings.traceDir);
@@ -226,7 +229,7 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
       <button type="button" className="btn-sm btn-primary" disabled={busy || (enabled && !dir.trim())} data-action="save-traces"
         onClick={() => void save()}>{tr('botDefaults.save')}</button>
     </div>}
-    {settings.traceDir && <div hidden={!enabled}><TracePromptSettings bot={bot} browser={browser} /></div>}
+    {settings.traceDir && <div hidden={!enabled}><TracePromptSettings bot={bot} /></div>}
   </section>;
 }
 

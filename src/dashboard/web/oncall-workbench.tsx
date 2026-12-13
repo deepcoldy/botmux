@@ -9,7 +9,6 @@ import { ownLabel } from './ui.js';
 
 type Proposal = ImprovementView['proposals'][number];
 export interface OncallReviewPanel {
-  browser: string;
   editor: ReactNode;
   history: ReactNode;
   view: ImprovementView | null;
@@ -376,7 +375,7 @@ export function OncallWorkbench(props: {
             title={runReason} onClick={review.run}>
             {icon('play')}{tr(running ? 'oncallBoard.running' : 'oncallBoard.run')}
           </button>}
-          {on && runReason && !busy && !running && !setup && !review.loading && page !== 'review' &&
+          {on && runReason && !busy && !running && !setup && !review.loading && page !== 'review' && page !== 'traces' &&
             <button type="button" className="btn-sm" onClick={() => open('review', review.accessNeeded ? 'access' : 'schedule')}>
               {icon('settings')}{tr('oncallBoard.configure')}</button>}
         </div>
