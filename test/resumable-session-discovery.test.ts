@@ -1688,6 +1688,48 @@ describe('discoverAntigravitySessions', () => {
     expect(out.map((s) => s.cliSessionId)).toEqual(['conv-ext']);
   });
 
+  // Regression (#5211 P2): zero-injection steward prompts lead with the one
+  // retained <botmux_steward> pointer and carry no <user_message> envelope, so
+  // this path must run the narrow display strip before truncating the title —
+  // otherwise the steward boilerplate becomes the /adopt title. Uses the real
+  // prompt builder so the fixture is exactly what Antigravity records.
+  it('strips the retained steward pointer from a zero-injection display title', async () => {
+    const { registerBot } = await import('../src/bot-registry.js');
+    const { buildNewTopicPrompt } = await import('../src/core/session-manager.js');
+    const appId = 'cli_agy_steward_reg';
+    const homeChat = 'oc_agy_home';
+    registerBot({
+      larkAppId: appId,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      promptInjection: 'none',
+      steward: { enabled: true, chatId: homeChat },
+    } as Parameters<typeof registerBot>[0]);
+    const userTask = '推进看板里待办的那件事';
+    const display = buildNewTopicPrompt(
+      userTask, 'agy-steward-title', 'claude-code', undefined, undefined, undefined,
+      undefined, undefined, undefined, 'zh', undefined,
+      { larkAppId: appId, chatId: homeChat, promptInjection: 'none' },
+    );
+    expect(display.startsWith('<botmux_steward')).toBe(true);
+    writeFileSync(historyPath, jsonl(
+      { display, timestamp: 1000, workspace: '/root/agy', conversationId: 'conv-steward' },
+    ));
+    const out = await discoverAntigravitySessions(historyPath, 10);
+    expect(out).toHaveLength(1);
+    expect(out[0]!.title).toBe(userTask);
+    expect(out[0]!.title).not.toContain('botmux_steward');
+    expect(out[0]!.title).not.toContain('board guide');
+  });
+
+  it('skips a display that is only the steward block once stripped', async () => {
+    const display = '<botmux_steward chat_id="oc_agy_home">You are the owner\'s steward and keep the board.</botmux_steward>';
+    writeFileSync(historyPath, jsonl(
+      { display, timestamp: 1000, workspace: '/root/agy', conversationId: 'conv-only-steward' },
+    ));
+    expect(await discoverAntigravitySessions(historyPath, 10)).toEqual([]);
+  });
+
   it('skips entries missing conversationId or workspace', async () => {
     writeFileSync(historyPath, jsonl(
       { display: 'no convo', timestamp: 1, workspace: '/root/p' },

@@ -960,11 +960,17 @@ export async function discoverAntigravitySessions(
     if (isBotmuxInjected(display)) { botmuxConversations.add(conversationId); return; }
     const existing = byConversation.get(conversationId);
     if (!existing) {
-      if (!display.trim()) return; // empty/no-prompt submit — skip
+      // Antigravity records the verbatim submit, which for zero-injection
+      // steward turns LEADS with the retained <botmux_steward> pointer (no
+      // <user_message> envelope). Strip botmux display blocks before deriving
+      // the title so the pointer body never becomes the /adopt title; a submit
+      // that is empty or only such a block has no usable title and is skipped.
+      const title = truncateTitle(stripBotmuxDisplayBlocks(display));
+      if (!title) return;
       byConversation.set(conversationId, {
         cliSessionId: conversationId,
         cwd: workspace,
-        title: truncateTitle(display),
+        title,
         lastActivityAt: ts,
       });
     } else if (ts > existing.lastActivityAt) {
