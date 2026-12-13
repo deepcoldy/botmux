@@ -196,5 +196,11 @@ describe('worker-pool worker_queue_state IPC and queuedActivationTail enqueuedAt
     worker.emit('exit', 0, null);
     expect(getReportedWorkerQueueState(ds)).toBeUndefined();
     expect(composeSessionQueueState(ds)).toBeUndefined();
+
+    // The WeakMap entry itself must be deleted, not merely masked by ds.worker
+    // being nulled: a natural exit leaves child.killed=false until GC, and a
+    // fresh row still referencing the retired process must not read stale state.
+    worker.killed = false;
+    expect(getReportedWorkerQueueState(makeDs(worker))).toBeUndefined();
   });
 });

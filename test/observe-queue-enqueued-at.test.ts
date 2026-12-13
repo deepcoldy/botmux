@@ -343,6 +343,36 @@ describe('worker sendToPty and workerQueueState IPC publication', () => {
     expect(ipc.at(-1)).toEqual({ type: 'worker_queue_state', pendingCount: 0, oldestEnqueuedAt: null });
   });
 
+  it('counts entries across normal, adopt, and raw worker queues and takes the earliest timestamp', () => {
+    // Mutation guard: dropping any one of the three scanned queues must go red.
+    const pendingMessages: PendingCliInput[] = [
+      { content: 'normal', enqueuedAt: 1_700_002_000_000 } as PendingCliInput,
+    ];
+    const pendingAdoptMessages: PendingCliInput[] = [
+      { content: 'adopt', enqueuedAt: 1_700_001_000_000 } as PendingCliInput,
+    ];
+    const pendingRawInputs: Array<{ enqueuedAt?: number }> = [
+      { enqueuedAt: 1_700_003_000_000 },
+      {}, // untimestamped raw entry still counts toward pendingCount
+    ];
+    const scope: Record<string, any> = {
+      pendingMessages,
+      pendingAdoptMessages,
+      pendingRawInputs,
+    };
+    const workerQueueState = loadWorkerFunction<() => { pendingCount: number; oldestEnqueuedAt: number | null }>(
+      'workerQueueState',
+      scope,
+    );
+
+    expect(workerQueueState()).toEqual({ pendingCount: 4, oldestEnqueuedAt: 1_700_001_000_000 });
+
+    pendingMessages.length = 0;
+    pendingAdoptMessages.length = 0;
+    pendingRawInputs.length = 0;
+    expect(workerQueueState()).toEqual({ pendingCount: 0, oldestEnqueuedAt: null });
+  });
+
   it('strips runtime scope from worker_queue_state and admits it through SessionEventGateway across runtime rebinds', () => {
     tmpRoot = mkdtempSync(join(tmpdir(), 'botmux-queue-gw-'));
     const appId = 'cli_queue_gw';
