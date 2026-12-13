@@ -645,6 +645,27 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
       expect(persistedBot()).toMatchObject({ cliId: 'claude-code', promptInjection: 'none', backendType: 'zmx' });
     });
 
+    it('rejects TMates on apiOnly (local/WeCom) bots at the shared agent route and allows it on Lark bots', async () => {
+      const reload = () => {
+        __testOnly_resetBotRegistry();
+        loadBotConfigs().forEach((c: any) => registerBot(c));
+      };
+      writeFileSync(configPath, JSON.stringify([{ larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', apiOnly: true }]));
+      reload();
+      const before = readFileSync(configPath, 'utf8');
+      const denied = await put('/api/bot-agent', '{"cliId":"tmates"}');
+      expect(denied.status).toBe(400);
+      await expect(denied.json()).resolves.toMatchObject({ ok: false, error: 'tmates_requires_lark' });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+
+      // Positive control: a normal Feishu/Lark bot is the supported target.
+      writeFileSync(configPath, JSON.stringify([{ larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code' }]));
+      reload();
+      const allowed = await put('/api/bot-agent', '{"cliId":"tmates"}');
+      expect(allowed.status).toBe(200);
+      expect(persistedBot()).toMatchObject({ cliId: 'remote-runner', wrapperCli: 'botmux tmates-runner' });
+    });
+
     it('validates the inherited backend when removing a working override', async () => {
       config.daemon.backendType = 'zmx';
       setBot('antigravity', 'pty');

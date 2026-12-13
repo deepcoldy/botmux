@@ -153,7 +153,7 @@ export function parseAntigravityInsight(path: string, opts: InsightReaderOptions
     if (entry?.source === 'USER_EXPLICIT' && entry?.type === 'USER_INPUT') {
       currentTurn++;
       turnActivityMs[currentTurn] = ms;
-      const preview = safePromptPreview(extractPrompt(entry.content), opts.promptMax);
+      const preview = safePromptPreview(extractPrompt(entry.content), opts);
       if (preview) turnPrompts[currentTurn] = preview;
       continue;
     }

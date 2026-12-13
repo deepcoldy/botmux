@@ -593,6 +593,54 @@ describe('SafeInsightReport', () => {
     expect(noTurns).toMatchObject({ total: 0, hasMore: false, messages: [] });
   });
 
+  it.each([
+    ['claude', 'claude-code', (text: string) => ({ type: 'user', message: { role: 'user', content: text } })],
+    ['codex', 'codex', (text: string) => ({ type: 'event_msg', payload: { type: 'user_message', message: text } })],
+    ['antigravity', 'antigravity', (text: string) => ({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: text })],
+  ] as const)('searches scrubbed full %s prompts while returning the same paged previews', (kind, cliId, entry) => {
+    const head = `headwordalpha ${'detail '.repeat(110)}`;
+    const tail = 'tailwordomega';
+    const token = 'sk-synthetic-replay-canary';
+    const prompt = `${head}${tail} ${token}`;
+    resolvedKind = kind;
+    resolvedPath = join(dir, 'replay-search.jsonl');
+    // A same-turn agent reply must not inherit the prompt's search text.
+    const reply = kind === 'claude'
+      ? [{ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'acknowledged' }] } }]
+      : [];
+    writeFileSync(resolvedPath, [entry(prompt), ...reply, entry('unrelated turn'), entry(`follow-up ${tail}`)]
+      .map(row => JSON.stringify(row) + '\n').join(''));
+    const query = { cliId, sessionId: 's1', cwd: dir };
+    const preview = expect.objectContaining({
+      turnIndex: 0, role: 'user', text: `${head.slice(0, 399)}…`, truncated: true,
+    });
+
+    const full = buildSafeInsightTurnDetail(query, 0);
+    expect(full.prompt?.text).toContain(`${tail} <redacted>`);
+    expect(full.prompt?.text.includes(token)).toBe(false);
+    expect(buildSafeInsightConversation(query).messages[0]).toEqual(preview);
+    expect(buildSafeInsightConversation(query, { q: ' HEADWORDALPHA ' })).toMatchObject({
+      total: 1, hasMore: false, messages: [preview],
+    });
+    // The synthetic truncation ellipsis in the returned preview stays searchable:
+    // the haystack must union the preview text with the full search text.
+    expect(buildSafeInsightConversation(query, { q: '…' })).toMatchObject({
+      total: 1, messages: [preview],
+    });
+    expect(buildSafeInsightConversation(query, { q: token })).toMatchObject({ total: 0, messages: [] });
+    expect(buildSafeInsightConversation(query, { q: tail, maxTranscriptBytes: 1 })).toMatchObject({
+      partial: true, total: 0, messages: [],
+    });
+
+    const page = buildSafeInsightConversation(query, { q: tail, limit: 1 });
+    expect(page).toMatchObject({ total: 2, hasMore: true, nextOffset: 1, messages: [preview] });
+    expect(JSON.stringify(page).includes(token)).toBe(false);
+    expect(JSON.stringify(page).includes(tail)).toBe(false);
+    expect(buildSafeInsightConversation(query, { q: tail, limit: 1, offset: page.nextOffset })).toMatchObject({
+      total: 2, hasMore: false, messages: [expect.objectContaining({ turnIndex: 2, text: `follow-up ${tail}` })],
+    });
+  });
+
   it('summarizes changed files and commands for detail reports without leaking absolute paths or secrets', () => {
     resolvedKind = 'codex';
     resolvedPath = writeCodexWorkSummaryFixture();

@@ -40,6 +40,22 @@ export function piInitialPromptRootDir(sessionDataDir: string): string {
   return join(sessionDataDir, 'pi-initial-prompts');
 }
 
+/**
+ * The deferred Pi first-prompt channel is the bundled extension reading
+ * BOTMUX_PI_INITIAL_PROMPT_FILE at runtime. A runtime plugin's allowlist may
+ * withhold that host-path key from the final env; the extension then only logs
+ * an error and sends zero user messages, silently losing the task. The worker
+ * must refuse the launch in that case rather than emit a prompt that never
+ * reaches Pi. Plain (non-plugin) launches always retain the host-composed key.
+ */
+export function deferredPiPromptChannelWithheld(input: {
+  runtimePluginActive: boolean;
+  hostEnvHasFile: boolean;
+  finalEnvHasFile: boolean;
+}): boolean {
+  return input.runtimePluginActive && input.hostEnvHasFile && !input.finalEnvHasFile;
+}
+
 export function piInitialPromptDir(sessionDataDir: string, sessionId: string): string {
   return join(piInitialPromptRootDir(sessionDataDir), safeSessionFileStem(sessionId));
 }

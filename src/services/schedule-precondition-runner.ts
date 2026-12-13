@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { TextDecoder } from 'node:util';
 import { logger } from '../utils/logger.js';
+import { runtimePluginActive } from '../core/runtime-plugin-setting.js';
 
 export const SCHEDULE_PRECONDITION_DEFAULT_TIMEOUT_MS = 30_000;
 export const SCHEDULE_PRECONDITION_DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024;
@@ -15,7 +16,8 @@ export type SchedulePreconditionErrorCode =
   | 'timed_out'
   | 'output_limit_exceeded'
   | 'invalid_prompt_encoding'
-  | 'non_zero_exit';
+  | 'non_zero_exit'
+  | 'runtime_plugin_active';
 
 export class SchedulePreconditionError extends Error {
   constructor(
@@ -108,6 +110,15 @@ export function runSchedulePrecondition(
     options.maxPromptBytes ?? SCHEDULE_PRECONDITION_DEFAULT_MAX_PROMPT_BYTES,
     'maxPromptBytes',
   );
+
+  if (runtimePluginActive()) {
+    // The precondition is host Bash whose output can reach the prompt; under a
+    // runtime plugin everything the agent sees must come through the plugin.
+    return Promise.reject(new SchedulePreconditionError(
+      'runtime_plugin_active',
+      'Scheduled task preconditions run on the host and are disabled while BOTMUX_RUNTIME_PLUGIN is set',
+    ));
+  }
 
   return new Promise<SchedulePreconditionResult>((resolve, reject) => {
     const stdout: Buffer[] = [];

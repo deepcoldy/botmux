@@ -390,6 +390,11 @@ export interface TurnPromptPreview {
   source?: TurnPromptSource;
 }
 
+export interface ParsedTurnPrompt extends TurnPromptPreview {
+  /** Scrubbed full prompt for replay filtering only; not part of the projection. */
+  searchText?: string;
+}
+
 export interface TurnPromptSource {
   /** UI filter key. Product surface should expose user / A2A / system buckets. */
   kind: 'user' | 'a2a_agent' | 'system';
@@ -458,7 +463,7 @@ export interface InsightParseResult {
   asOf?: string;
   firstEventMs?: number;
   turnActivityMs?: Array<number | undefined>;
-  turnPrompts?: TurnPromptPreview[];
+  turnPrompts?: ParsedTurnPrompt[];
   turnContext?: TurnContextPoint[];
   /** Per-turn agent narration (assistant text / codex agent_message), scrubbed +
    *  truncated. Fail-closed: only reaches here after safe projection. */
@@ -473,6 +478,7 @@ export interface AgentSay {
 
 export interface InsightReaderOptions {
   promptMax?: number;
+  includePromptSearchText?: boolean;
   maxTranscriptBytes?: number;
 }
 

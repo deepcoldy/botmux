@@ -23,6 +23,9 @@ const boundary = vi.hoisted(() => ({
   envAtFleetModuleLoad: undefined as NodeJS.ProcessEnv | undefined,
   envAtFleetStart: undefined as NodeJS.ProcessEnv | undefined,
   fleetBots: [] as { name: string; appId: string; botIndex: number }[],
+  queuedCommands: [] as unknown[],
+  drainFleetCommandsCalls: 0,
+  readFleetCommandsCalls: 0,
   drainCommands: undefined as ((commands: unknown[]) => Promise<void>) | undefined,
   restartBot: undefined as RestartBot | undefined,
 }));
@@ -62,7 +65,14 @@ vi.mock('../src/core/fleet-runtime.js', () => ({
 }));
 
 vi.mock('../src/core/fleet-command-queue.js', () => ({
-  drainFleetCommands: () => [],
+  drainFleetCommands: () => {
+    boundary.drainFleetCommandsCalls += 1;
+    return boundary.queuedCommands.splice(0);
+  },
+  readFleetCommands: () => {
+    boundary.readFleetCommandsCalls += 1;
+    return [...boundary.queuedCommands];
+  },
   recordFleetCommandResult: () => {},
 }));
 
@@ -110,6 +120,9 @@ afterEach(() => {
     RESTART_FALLBACK,
   ]) delete process.env[key];
   boundary.fleetBots = [];
+  boundary.queuedCommands = [];
+  boundary.drainFleetCommandsCalls = 0;
+  boundary.readFleetCommandsCalls = 0;
   boundary.drainCommands = undefined;
   boundary.restartBot = undefined;
   vi.useRealTimers();
@@ -301,5 +314,29 @@ describe('index-supervisor automatic restart serialization', () => {
     await vi.waitFor(() => expect(drainCalls).toHaveLength(2));
     expect(await secondOutcome).toEqual({ status: 'resolved' });
     expect(callsBeforeRealDrainFinished).toBe(1);
+  });
+
+  it('SIGHUP peeks commands via readFleetCommands instead of pre-emptying the queue before drainCommands (#5004)', async () => {
+    const drainCalls: unknown[][] = [];
+    let releaseDrain!: () => void;
+    const drainBlocked = new Promise<void>(resolve => { releaseDrain = resolve; });
+    boundary.drainCommands = commands => {
+      drainCalls.push(commands);
+      return drainBlocked;
+    };
+    await bootRestartCallback();
+    const stopCmd = { id: 'hup-stop-1', op: 'stop-bot', name: 'botmux-0', appId: 'cli_stuck', botIndex: 0, at: 'T' };
+    boundary.queuedCommands = [stopCmd];
+
+    process.emit('SIGHUP');
+    await vi.waitFor(() => expect(drainCalls).toHaveLength(1));
+    expect(drainCalls[0]).toEqual([stopCmd]);
+    // Queue must NOT be pre-emptied via drainFleetCommands before execution finishes.
+    expect(boundary.drainFleetCommandsCalls).toBe(0);
+    expect(boundary.readFleetCommandsCalls).toBeGreaterThan(0);
+    expect(boundary.queuedCommands).toEqual([stopCmd]);
+
+    releaseDrain();
+    await Promise.resolve();
   });
 });

@@ -8017,6 +8017,42 @@ const server = createServer(async (req, res) => {
       const upstream = await proxyToDaemon(owner, url.pathname, { method: req.method, signal: AbortSignal.timeout(15_000) });
       res.writeHead(upstream.status, { 'content-type': 'application/json' }); res.end(await upstream.text()); return;
     }
+    const qoderModeRoute = url.pathname.match(/^\/api\/sessions\/([^/]+)\/mode$/);
+    if (req.method === 'POST' && qoderModeRoute) {
+      if (!authed) return jsonRes(res, 403, { ok: false, error: 'host_management_required' });
+      if (!sessionWriteOriginAllowed(req, url.pathname)) return jsonRes(res, 403, { ok: false, error: 'invalid_origin' });
+      let sid: string;
+      try { sid = decodeURIComponent(qoderModeRoute[1]!); }
+      catch { return jsonRes(res, 400, { ok: false, error: 'invalid_identity' }); }
+      const owner = aggregator.ownerOf(sid);
+      if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
+      let rawBody: unknown;
+      try { rawBody = await readJsonBody(req, 4096); }
+      catch (err) {
+        return jsonRes(res, err instanceof DashboardJsonBodyTooLargeError ? 413 : 400, {
+          ok: false,
+          error: err instanceof DashboardJsonBodyTooLargeError ? 'body_too_large' : 'bad_json',
+        });
+      }
+      let upstream: Response;
+      try {
+        upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/mode`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(rawBody ?? {}),
+          signal: AbortSignal.timeout(40_000),
+        });
+      } catch (err: any) {
+        const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+        return jsonRes(res, timedOut ? 504 : 502, {
+          ok: false,
+          error: timedOut ? 'daemon_timeout' : (err?.message ?? String(err)),
+        });
+      }
+      res.writeHead(upstream.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(await upstream.text());
+      return;
+    }
     if (req.method === 'POST' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/(close|locate|resume|restart|start)$/))) {
       const sid = decodeURIComponent(m[1]); const op = m[2] as DashboardSessionAction;
       // P1-11：locate 与接管/解锁同属工作台三项操作能力，同样是无 body POST。
