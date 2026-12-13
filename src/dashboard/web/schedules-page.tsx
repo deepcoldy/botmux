@@ -7,6 +7,7 @@ import {
   type RefObject,
 } from 'react';
 import { Cron } from 'croner';
+import { parseChineseCronStep } from '../../core/schedule-cron-step.js';
 import { scheduleSupportLines } from '../../core/schedule-followup.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { ModalDialog } from './modal-dialog.js';
@@ -1136,6 +1137,64 @@ export function scheduleInputHasInstant(raw: string): boolean {
     || /[+-]\d{1,2}(?::?\d{2})?$/.test(core);
 }
 
+const CN_SCHEDULE_WEEKDAY_MAP: Record<string, number> = {
+  一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 日: 0, 天: 0,
+};
+
+function parseChineseTimeHMForCheck(s: string): { hour: number; minute: number } | null {
+  let m = s.match(/^(\d{1,2})[:：](\d{2})$/);
+  if (m) {
+    const hour = parseInt(m[1], 10);
+    const minute = parseInt(m[2], 10);
+    return hour <= 23 && minute <= 59 ? { hour, minute } : null;
+  }
+  m = s.match(/^(\d{1,2})点(\d{1,2})分?$/);
+  if (m) {
+    const hour = parseInt(m[1], 10);
+    const minute = parseInt(m[2], 10);
+    return hour <= 23 && minute <= 59 ? { hour, minute } : null;
+  }
+  m = s.match(/^(\d{1,2})点$/);
+  if (m) {
+    const hour = parseInt(m[1], 10);
+    return hour <= 23 ? { hour, minute: 0 } : null;
+  }
+  return null;
+}
+
+function parseChineseScheduleForCheck(
+  s: string,
+): { kind: 'cron'; expr: string } | { kind: 'once' } | null {
+  let m = s.match(/^(?:每个?工作日|工作日每[天日])\s*(.+)$/);
+  if (m) {
+    const t = parseChineseTimeHMForCheck(m[1]);
+    return t ? { kind: 'cron', expr: `${t.minute} ${t.hour} * * 1-5` } : null;
+  }
+  m = s.match(/^每[天日]\s*(.+)$/);
+  if (m) {
+    const t = parseChineseTimeHMForCheck(m[1]);
+    return t ? { kind: 'cron', expr: `${t.minute} ${t.hour} * * *` } : null;
+  }
+  m = s.match(/^每周([一二三四五六日天])\s*(.+)$/);
+  if (m) {
+    const dow = CN_SCHEDULE_WEEKDAY_MAP[m[1]];
+    const t = parseChineseTimeHMForCheck(m[2]);
+    return dow !== undefined && t ? { kind: 'cron', expr: `${t.minute} ${t.hour} * * ${dow}` } : null;
+  }
+  m = s.match(/^每月(\d{1,2})[号日]\s*(.+)$/);
+  if (m) {
+    const dom = parseInt(m[1], 10);
+    const t = parseChineseTimeHMForCheck(m[2]);
+    return dom >= 1 && dom <= 31 && t ? { kind: 'cron', expr: `${t.minute} ${t.hour} ${dom} * *` } : null;
+  }
+  const step = parseChineseCronStep(s);
+  if (step && !step.rest) return { kind: 'cron', expr: step.expr };
+  if (/^\d+\s*分钟后$/.test(s) || /^\d+\s*小时后$/.test(s)) return { kind: 'once' };
+  m = s.match(/^明天\s*(.+)$/);
+  if (m) return parseChineseTimeHMForCheck(m[1]) ? { kind: 'once' } : null;
+  return null;
+}
+
 export function checkSchedule(
   input: string,
   tr: ReturnType<typeof useT>,
@@ -1144,21 +1203,29 @@ export function checkSchedule(
   const s = input.trim();
   if (!s) return { ok: false, error: tr('schedules.form.errEmpty') };
 
-  // 5 字段 cron：croner 全量校验 + 下次执行预览（在调度器时区计算，避免浏览器时区偏差）
-  const parts = s.split(/\s+/);
-  if (parts.length === 5 && parts.every(p => /^[\d*\-,/]+$/.test(p))) {
+  const checkCronExpr = (expr: string): ScheduleCheck => {
     try {
-      const next = new Cron(s, timeZone ? { timezone: timeZone } : undefined).nextRun();
+      const next = new Cron(expr, timeZone ? { timezone: timeZone } : undefined).nextRun();
       if (!next) return { ok: false, error: tr('schedules.form.errCron') };
       return { ok: true, preview: fmtScheduleDate(next.toISOString(), timeZone) };
     } catch {
       return { ok: false, error: tr('schedules.form.errCron') };
     }
+  };
+
+  // 5 字段 cron：croner 全量校验 + 下次执行预览（在调度器时区计算，避免浏览器时区偏差）
+  const parts = s.split(/\s+/);
+  if (parts.length === 5 && parts.every(p => /^[\d*\-,/]+$/.test(p))) {
+    return checkCronExpr(s);
   }
 
   // every N(m|h|d) — interval
   let m = s.match(/^every\s+(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$/i);
-  if (m) return { ok: true };
+  if (m) {
+    return parseInt(m[1], 10) > 0
+      ? { ok: true }
+      : { ok: false, error: tr('schedules.form.errFormat') };
+  }
 
   // N(m|h|d) — one-shot
   m = s.match(/^(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$/i);
@@ -1177,10 +1244,11 @@ export function checkSchedule(
     }
   }
 
-  // 中文自然语言（对齐服务端 parseChineseSchedule 的前缀族，含工作日变体）。
-  // `每天` 是早期版本和 /schedule 一直支持的存量写法，不能只接受 `每日`。
-  if (/^(每[天日]|每周[一二三四五六日天]|每月\d{1,2}[号日]|每\d+小时|每小时|每\d+分钟|\d+\s*分钟后|\d+\s*小时后|明天|每个?工作日|工作日每[天日])/.test(s)) {
-    return { ok: true };
+  // 中文自然语言：对齐服务端 parseChineseSchedule 的映射与 croner 校验，
+  // 防止越界步长（如每90分钟/每25小时/每0分钟）或非法钟点通过前端表单校验。
+  const zh = parseChineseScheduleForCheck(s);
+  if (zh) {
+    return zh.kind === 'cron' ? checkCronExpr(zh.expr) : { ok: true };
   }
 
   return { ok: false, error: tr('schedules.form.errFormat') };

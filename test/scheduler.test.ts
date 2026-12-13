@@ -7,8 +7,12 @@
  *
  * Run:  pnpm vitest run test/scheduler.test.ts
  */
-import { describe, it, expect } from 'vitest';
-import { parseNaturalSchedule, parseSchedule, computeNextRun, extractDeliveryMode, extractSilentMode, extractScheduleModifiers, planCronRealign } from '../src/core/scheduler.js';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { addTask, parseNaturalSchedule, parseSchedule, computeNextRun, extractDeliveryMode, extractSilentMode, extractScheduleModifiers, planCronRealign, updateTask } from '../src/core/scheduler.js';
+import * as scheduleStore from '../src/services/schedule-store.js';
 
 // ─── Helper ──────────────────────────────────────────────────────────────────
 
@@ -705,6 +709,146 @@ describe('parseSchedule (bare schedule strings)', () => {
 
   it('throws on invalid', () => {
     expect(() => parseSchedule('not a schedule')).toThrow();
+  });
+
+  it.each([
+    '每90分钟',
+    '每61分钟',
+    '每0分钟',
+    '每25小时',
+    '每0小时',
+    '每天25:00',
+    '每日10:65',
+    '每周一24:00',
+    '每月0号9:00',
+    '每月32号9:00',
+    '明天25:00',
+    'every 0m',
+    'every 0h',
+    '0 9 31 2 *',
+  ])('rejects out-of-range or never-firing schedule %s', (input) => {
+    expect(() => parseSchedule(input)).toThrow(/invalid/i);
+  });
+
+  it.each([
+    ['每90分钟 ping'],
+    ['每61分钟 ping'],
+    ['每0分钟 ping'],
+    ['每25小时 巡检'],
+    ['每0小时 巡检'],
+    ['每天25:00 检查'],
+    ['每日10:65 检查'],
+    ['每月0号9:00 月报'],
+    ['每月32号9:00 月报'],
+    ['明天25:00 提醒'],
+  ])('parseNaturalSchedule rejects out-of-range Chinese schedule %s', (input) => {
+    expect(parseNaturalSchedule(input)).toBeNull();
+  });
+
+  it('keeps valid Chinese minute/hour step boundaries computable across timezones', () => {
+    const prev = process.env.BOTMUX_SCHEDULE_TIMEZONE;
+    try {
+      for (const tz of ['Asia/Shanghai', 'UTC', 'America/New_York']) {
+        process.env.BOTMUX_SCHEDULE_TIMEZONE = tz;
+        for (const [input, expr] of [
+          ['每1分钟', '*/1 * * * *'],
+          ['每7分钟', '*/7 * * * *'],
+          ['每30分钟', '*/30 * * * *'],
+          ['每59分钟', '*/59 * * * *'],
+          ['每60分钟', '*/60 * * * *'],
+          ['每小时', '0 * * * *'],
+          ['每1小时', '0 * * * *'],
+          ['每2小时', '0 */2 * * *'],
+          ['每23小时', '0 */23 * * *'],
+          ['每24小时', '0 */24 * * *'],
+        ] as const) {
+          const parsed = parseSchedule(input);
+          expect(parsed.kind).toBe('cron');
+          expect(parsed.expr).toBe(expr);
+          expect(computeNextRun(parsed)).toBeTruthy();
+        }
+      }
+    } finally {
+      if (prev === undefined) delete process.env.BOTMUX_SCHEDULE_TIMEZONE;
+      else process.env.BOTMUX_SCHEDULE_TIMEZONE = prev;
+    }
+  });
+});
+
+describe('schedule persistence guards against never-firing recurring tasks', () => {
+  let tempDir: string | null = null;
+
+  afterEach(() => {
+    scheduleStore.__resetScheduleStoreForTest();
+    vi.unstubAllEnvs();
+    if (tempDir) {
+      rmSync(tempDir, { recursive: true, force: true });
+      tempDir = null;
+    }
+  });
+
+  function setupTempStore(): string {
+    tempDir = mkdtempSync(join(tmpdir(), 'scheduler-step-guard-'));
+    vi.stubEnv('SESSION_DATA_DIR', join(tempDir, 'data'));
+    scheduleStore.__resetScheduleStoreForTest();
+    scheduleStore.setScheduleScope('cli_step_guard');
+    return tempDir;
+  }
+
+  it('addTask rejects out-of-range Chinese steps and uncomputable recurring parsed schedules', () => {
+    setupTempStore();
+    const base = {
+      name: 'guard-test',
+      prompt: 'check',
+      workingDir: '/workspace/project',
+      chatId: 'oc_guard',
+      larkAppId: 'cli_step_guard',
+      owner: { kind: 'human' as const, openId: 'ou_guard' },
+    };
+
+    for (const schedule of ['每90分钟', '每25小时', '每0分钟', '每0小时', 'every 0m']) {
+      expect(() => addTask({ ...base, schedule })).toThrow(/invalid/i);
+    }
+
+    // Even if a caller supplies a pre-built recurring ParsedSchedule that cannot compute a next run,
+    // addTask must refuse to persist an enabled task with nextRunAt: undefined.
+    expect(() => addTask({
+      ...base,
+      schedule: '每90分钟',
+      parsed: { kind: 'cron', expr: '*/90 * * * *', display: '每 90 分钟' },
+    })).toThrow(/invalid_schedule/i);
+
+    expect(() => addTask({
+      ...base,
+      schedule: 'every 0m',
+      parsed: { kind: 'interval', minutes: 0, display: 'every 0m' },
+    })).toThrow(/invalid_schedule/i);
+
+    expect(scheduleStore.listTasks('cli_step_guard')).toHaveLength(0);
+  });
+
+  it('updateTask rejects changing an existing task to an out-of-range Chinese step', () => {
+    setupTempStore();
+    const created = addTask({
+      name: 'valid-task',
+      schedule: '每30分钟',
+      prompt: 'check',
+      workingDir: '/workspace/project',
+      chatId: 'oc_guard',
+      larkAppId: 'cli_step_guard',
+      owner: { kind: 'human', openId: 'ou_guard' },
+    });
+    expect(created.nextRunAt).toBeTruthy();
+
+    for (const bad of ['每90分钟', '每25小时', '每0分钟', '每0小时', 'every 0m', '0 9 31 2 *']) {
+      const res = updateTask(created.id, { schedule: bad });
+      expect(res.ok).toBe(false);
+      expect(res.error).toMatch(/^invalid_schedule:/);
+    }
+
+    const stored = scheduleStore.getTask(created.id, 'cli_step_guard');
+    expect(stored?.schedule).toBe('每30分钟');
+    expect(stored?.nextRunAt).toBe(created.nextRunAt);
   });
 });
 
