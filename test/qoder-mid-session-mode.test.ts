@@ -891,6 +891,41 @@ describe('worker-pool updateQoderMode, persistence, SSE sync, /mode command & /s
     }
   });
 
+  it('advances the durable qoderStartupMode at the accepted /restart commit point (R13 P2-1)', () => {
+    bot.qoderPermissionMode = 'acceptEdits';
+    const { ds, worker, rootId } = makeQoderSession();
+    // A stale durable stamp from an earlier unsafe/yolo adoption.
+    ds.session.qoderStartupMode = 'yolo';
+    store.updateSession(ds.session);
+    worker.connected = true;
+    worker.pid = 12345;
+    worker.stdout = new EventEmitter();
+    worker.stderr = new EventEmitter();
+    initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'),
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+    } as any);
+    setActiveSessionsRegistry(new Map([[sessionKey(rootId, app), ds]]));
+    try {
+      __testOnly_setupWorkerHandlers(ds, worker);
+      const attempt = requestSessionRestart(ds, { source: 'slash', notify: vi.fn() })!;
+      expect(attempt.joined).toBe(false);
+
+      const restartCall = worker.send.mock.calls
+        .map(call => call[0])
+        .find((msg: any) => msg?.type === 'restart');
+      expect(restartCall).toMatchObject({ qoderPermissionMode: 'acceptEdits' });
+      // In-memory stamp advanced at the accepted send...
+      expect(ds.session.qoderStartupMode).toBe('acceptEdits');
+      // ...and durably persisted to the real SQLite session row.
+      expect(store.getSessionFresh(ds.session.sessionId)?.qoderStartupMode).toBe('acceptEdits');
+    } finally {
+      setActiveSessionsRegistry(undefined);
+    }
+  });
+
   it.each(['unavailable', 'error'] as const)('retries an immediate %s restore on the next ready of the same CLI generation', async failureStatus => {
     const { ds, worker } = attachQoderRestartHandler({ qoderMode: 'default', activeRuntimeMode: 'yolo' });
     const modeRequests: any[] = [];

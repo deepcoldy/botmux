@@ -5784,7 +5784,7 @@ export function ensureReadonlyTaskContinuationAttached(
         || (current.trustedController
           && current.trustedController.requestLarkAppId !== ds.larkAppId)) return false;
       try {
-        ds.worker.send({
+        const continuationSent = ds.worker.send({
           type: 'message',
           content: dispatch.prompt,
           turnId: dispatch.turnId,
@@ -5805,6 +5805,9 @@ export function ensureReadonlyTaskContinuationAttached(
             authorizationMode: 'inherited',
           },
         } satisfies Extract<DaemonToWorker, { type: 'message' }>);
+        if (continuationSent !== false && ds.crashDiagnosticParked) {
+          adoptParkedQoderLaunchPatch(ds);
+        }
         if (ds.session.oncallTraceDir) {
           rememberOncallTraceDispatch(ds, dispatch.turnId, dispatch.prompt, dispatch.dispatchAttempt);
         }
@@ -12732,6 +12735,55 @@ export function qoderForkInitFields(
   };
 }
 
+/**
+ * Advance the persisted per-session adopted Qoder startup mode ONLY at a
+ * successful adoption commit point (init delivered / restart or parked message
+ * accepted). `null`/undefined clears the stamp.
+ *
+ * The write is a best-effort durability sidecar for an IPC delivery that has
+ * already been accepted: it must never throw back into the fork/restart/send
+ * path (a throw there would be misread as a delivery failure and could kill a
+ * healthy worker or trigger a duplicate dispatch). If the session write fails,
+ * roll the in-memory stamp back to the last durable value so memory and disk
+ * agree; the live `ds.initConfig` still records the mode actually delivered for
+ * in-process fallbacks, while a later daemon restart uses the rolled-back
+ * durable value.
+ */
+export function commitAdoptedQoderStartupMode(
+  ds: DaemonSession,
+  mode: import('../services/qoder-permission-mode.js').QoderPermissionMode | null | undefined,
+): void {
+  const next = mode ?? undefined;
+  const previous = ds.session.qoderStartupMode;
+  if (previous === next) return;
+  ds.session.qoderStartupMode = next;
+  try {
+    sessionStore.updateSession(ds.session);
+  } catch (error) {
+    ds.session.qoderStartupMode = previous;
+    logger.warn(
+      `[${tag(ds)}] Failed to persist adopted Qoder startup mode `
+      + `(${String(next)}); kept previous durable mode ${String(previous)}: `
+      + `${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+/**
+ * Commit the Qoder launch patch carried by a crash-parked message that was just
+ * accepted: mirror it into the daemon init snapshot (same-process fallback) and
+ * advance the durable adopted mode. Shared by every parked admission path so no
+ * respawn entry point can leave the durable stamp stale. A patch without the
+ * key (non-Qoder / lookup failure) leaves the prior stamp untouched.
+ */
+export function adoptParkedQoderLaunchPatch(ds: DaemonSession): void {
+  const patch = latestQoderLaunchPatchForRespawn(ds);
+  if (ds.initConfig) applyRespawnConfigPatch(ds.initConfig, patch);
+  if (Object.prototype.hasOwnProperty.call(patch, 'qoderPermissionMode')) {
+    commitAdoptedQoderStartupMode(ds, patch.qoderPermissionMode);
+  }
+}
+
 
 export function latestLarkToolBindingForRespawn(ds: DaemonSession): boolean | null | undefined {
   try {
@@ -12940,10 +12992,10 @@ export function requestSessionRestart(
           // shape asserted by crash-loop tests.
           const restartQoderMode = opts.topicEffort ? undefined : latestQoderPermissionModeForRespawn(ds);
           const restartQoderBypass = opts.topicEffort ? undefined : latestDisableCliBypassForRespawn(ds);
-          const restartQoderPatch = restartQoderMode !== undefined
+          const restartQoderPatch: { qoderPermissionMode?: import('../services/qoder-permission-mode.js').QoderPermissionMode | null; disableCliBypass?: boolean } = restartQoderMode !== undefined
             ? { qoderPermissionMode: restartQoderMode, ...(restartQoderBypass !== undefined ? { disableCliBypass: restartQoderBypass } : {}) }
             : {};
-          ds.worker.send({ type: 'restart', attemptId, ...restartIpcReason(observer.source), ...cwdMove,
+          const restartSent = ds.worker.send({ type: 'restart', attemptId, ...restartIpcReason(observer.source), ...cwdMove,
             ...(opts.allowUnconfirmedActivationReplay === true ? { allowUnconfirmedActivationReplay: true as const } : {}),
             ...(opts.launchSettingChange ? { launchSettingChange: true as const } : {}),
             ...(opts.topicEffort ? {} : { ...restartEnv, ...pinEffort, ...(opts.preserveClaudeAdvisor ? preservedClaudeAdvisorForRespawn(ds) : latestClaudeAdvisorForRespawn(ds)) }), model, codexModelPinApply,
@@ -12976,6 +13028,16 @@ export function requestSessionRestart(
               ...(restartQoderMode !== undefined ? { qoderPermissionMode: restartQoderMode } : {}),
               ...(restartBypass !== undefined ? { disableCliBypass: restartBypass } : {}),
             });
+          }
+          // Advance the durable adopted mode only once the restart IPC was
+          // accepted, so a failed send cannot leave a mode the worker never ran.
+          // Only when the patch actually carried the key (including an explicit
+          // null clear): an absent key means a non-Qoder session or a lookup
+          // failure, where the previous stamp must be preserved rather than
+          // blindly cleared.
+          if (restartSent !== false && !opts.topicEffort
+            && Object.prototype.hasOwnProperty.call(restartQoderPatch, 'qoderPermissionMode')) {
+            commitAdoptedQoderStartupMode(ds, restartQoderPatch.qoderPermissionMode);
           }
           ds.cliStartupFailureReason = undefined;
         } catch (sendError) {
@@ -25132,11 +25194,9 @@ function sendWorkerInputUnmetered(
     if (ds.crashDiagnosticParked) {
       ds.cliStartupFailureReason = undefined;
       // The parked message folded the Qoder launch patch into the worker's
-      // lastInitConfig; mirror it into the daemon snapshot too so a later
-      // fallback/refork does not read the stale fork-time mode/bypass.
-      if (ds.initConfig) {
-        applyRespawnConfigPatch(ds.initConfig, latestQoderLaunchPatchForRespawn(ds));
-      }
+      // lastInitConfig; mirror it into the daemon snapshot too and advance the
+      // durable adopted mode only now that the message was accepted.
+      adoptParkedQoderLaunchPatch(ds);
     }
   } catch (error) {
     rollbackAcceptedCodexAppDispatch(
@@ -25723,7 +25783,7 @@ export function promoteQueuedActivationTail(
         admittedExecution = controller.admitInput(head.turnId, head.dispatchAttempt);
       }
     }
-    ds.worker!.send({
+    const promotedParkedSent = ds.worker!.send({
       type: 'message',
       content: exactInput.content,
       ...(promotedTitlePlan?.nativeTitle ? { nativeSessionTitle: promotedTitlePlan.nativeTitle } : {}),
@@ -25762,6 +25822,9 @@ export function promoteQueuedActivationTail(
       ...(vcMeetingImTurnOrigin ? { vcMeetingImTurnOrigin } : {}),
       ...(admittedExecution ? { sessionCommand: { version: 2 as const, execution: admittedExecution } } : {}),
     } as DaemonToWorker);
+    if (promotedParkedSent !== false && ds.crashDiagnosticParked) {
+      adoptParkedQoderLaunchPatch(ds);
+    }
     if (ds.session.oncallTraceDir) {
       rememberOncallTraceDispatch(ds, head.turnId, exactInput.content, head.dispatchAttempt);
     }
@@ -28398,6 +28461,10 @@ function forkWorkerPrepared(
   // The accepted-input queue belongs to the CLI generation being retired.
   clearAcceptedInputTurns(ds);
   ds.protectedLoopbackProxyAttestation = undefined;
+  // Snapshot the last successfully delivered init so a pre-delivery fork failure
+  // can roll the daemon snapshot back: the new initMsg (with its Qoder mode) is
+  // only authoritative once its IPC is accepted, and the catch kills the child.
+  const previousInitConfigBeforeFork = ds.initConfig;
   try {
   // Per-turn authority is never inferred from mutable session state. Human
   // message routes pass their accepted Lark message id explicitly; restore,
@@ -29401,12 +29468,6 @@ function forkWorkerPrepared(
   }
   ds.initConfig = initMsg;
   rememberCredentialRevision(ds);
-  // Persist the Qoder mode this fork actually adopted so a daemon restart (which
-  // loses in-memory initConfig) can preserve a CLI-pinned session's safe mode.
-  if (ds.session.qoderStartupMode !== initMsg.qoderPermissionMode) {
-    ds.session.qoderStartupMode = initMsg.qoderPermissionMode;
-    sessionStore.updateSession(ds.session);
-  }
   void preflightRequesterAuth(ds).catch(error => logger.debug(`Requester auth preflight unavailable: ${String(error)}`));
   // New generation ledger. NOT a plain reset: the previous generation's keys are
   // parked until its worker is observed to exit, because the double-fork guard
@@ -29469,6 +29530,7 @@ function forkWorkerPrepared(
       deliverMojoNoticesForAcceptedInput(ds, prompt, initAttributionTurnId, initDispatchAttempt,
         opts.memoryNoticeAudience === 'owner-only'))) {
       commitAcceptedInputTitle(ds, initTitlePlan);
+      commitAdoptedQoderStartupMode(ds, initMsg.qoderPermissionMode);
     }
   } else {
     afterWorkerIpcBootstrap(worker, () => {
@@ -29487,6 +29549,9 @@ function forkWorkerPrepared(
       // Backpressure is not a refusal: the transport still owns the message.
       if (initAttributionTurnId && ds.worker === worker) acceptQueuedRecoveryReplyCardHandoff(ds, initAttributionTurnId);
       if (sent !== false && ds.worker === worker) {
+        // Init was accepted by the live worker: only now durably advance the
+        // adopted Qoder mode (a failed/pre-delivery startup must not record it).
+        commitAdoptedQoderStartupMode(ds, initMsg.qoderPermissionMode);
         deliverMojoNoticesForAcceptedInput(ds, prompt, initAttributionTurnId, initDispatchAttempt,
           opts.memoryNoticeAudience === 'owner-only');
       }
@@ -29523,6 +29588,10 @@ function forkWorkerPrepared(
   // point are safe to compensate; clear the pre-init compensation handle.
   spawnedWorker = undefined;
   } catch (err) {
+    // The replacement init was never successfully adopted (the child is fenced
+    // below); roll the snapshot back to the last delivered generation so a
+    // same-process fallback/refork cannot read the undelivered Qoder mode.
+    ds.initConfig = previousInitConfigBeforeFork;
     if (ds.worker === spawnedWorker) {
       ds.worker = null;
       ds.workerPort = null;
@@ -29559,10 +29628,6 @@ function forkWorkerPrepared(
     throw err;
   }
   ds.initConfig = initMsg;
-  if (ds.session.qoderStartupMode !== initMsg.qoderPermissionMode) {
-    ds.session.qoderStartupMode = initMsg.qoderPermissionMode;
-    sessionStore.updateSession(ds.session);
-  }
   // New generation ledger. NOT a plain reset: the previous generation's keys are
   // parked until its worker is observed to exit, because the double-fork guard
   // kills asynchronously and spawns the replacement synchronously.
@@ -45354,10 +45419,6 @@ function forkAdoptWorkerUnmetered(
   // IPC handlers capture the contract at registration time, before the child
   // requests its first runtime reservation (including restored adopt sessions).
   ds.initConfig = initMsg;
-  if (ds.session.qoderStartupMode !== initMsg.qoderPermissionMode) {
-    ds.session.qoderStartupMode = initMsg.qoderPermissionMode;
-    sessionStore.updateSession(ds.session);
-  }
   try {
     startNewGenerationEnvLedger(ds, initMsg.env);
   } catch (err) {
@@ -45366,10 +45427,12 @@ function forkAdoptWorkerUnmetered(
   setupWorkerHandlers(ds, worker, startupState, workerGeneration, stderrRing);
   ds.worker = worker;
   initializeWorkerIpcBootstrap(worker);
+  const adoptQoderMode = initMsg.qoderPermissionMode;
   afterWorkerIpcBootstrap(worker, () => {
     if (ds.worker !== worker || ds.workerGeneration !== workerGeneration || !canForkRegisteredSession(ds)) return;
     opts?.onIpcDispatchAttempted?.();
-    worker.send(initMsg);
+    const sent = worker.send(initMsg);
+    if (sent !== false) commitAdoptedQoderStartupMode(ds, adoptQoderMode);
     if (initMsg.type === 'init' && ds.session.oncallTraceDir) {
       rememberOncallTraceDispatch(ds, initMsg.turnId, initMsg.prompt, initMsg.dispatchAttempt);
     }
