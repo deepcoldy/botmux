@@ -2,7 +2,12 @@ import { chownSync, chmodSync, linkSync, mkdirSync, mkdtempSync, realpathSync, r
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { codexLauncher, readDarwinProfile } from '../src/services/oncall-improvement/darwin-review.js';
+import {
+  claudeKeychainServiceFor,
+  codexLauncher,
+  readDarwinProfile,
+  sandboxArgs,
+} from '../src/services/oncall-improvement/darwin-review.js';
 
 let roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -106,5 +111,54 @@ describe('codexLauncher', () => {
   ])('rejects %s', (_label, body) => {
     const path = writeLauncher(body);
     expect(() => codexLauncher(path)).toThrow('isolated_cli_native_required');
+  });
+});
+
+describe('claudeKeychainServiceFor', () => {
+  it('uses the unhashed default service for the canonical ~/.claude dir', () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), 'oncall-keychain-home-')));
+    roots.push(home);
+    mkdirSync(join(home, '.claude'), { mode: 0o700 });
+    const source = realpathSync(join(home, '.claude'));
+    expect(claudeKeychainServiceFor(source, home)).toBe('Claude Code-credentials');
+  });
+
+  it('still resolves the default service when HOME itself is a symlink', () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'oncall-keychain-sym-')));
+    const realHome = join(base, 'real-home');
+    const linkHome = join(base, 'home-link');
+    roots.push(base);
+    mkdirSync(join(realHome, '.claude'), { recursive: true, mode: 0o700 });
+    symlinkSync(realHome, linkHome);
+    // The stored profile source is canonical (reviewProfileRoot realpaths it).
+    const canonicalSource = realpathSync(join(linkHome, '.claude'));
+    expect(claudeKeychainServiceFor(canonicalSource, linkHome)).toBe('Claude Code-credentials');
+  });
+
+  it('hashes a non-default config directory', () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), 'oncall-keychain-home2-')));
+    roots.push(home);
+    const source = join(home, 'custom-claude');
+    expect(claudeKeychainServiceFor(source, home)).toMatch(/^Claude Code-credentials-[0-9a-f]{8}$/);
+  });
+});
+
+describe('darwin seatbelt profile', () => {
+  it('denies exec except the reviewed binary and blocks credential mach services last', () => {
+    const native = {
+      sandbox: '/usr/bin/sandbox-exec', executable: '/opt/homebrew/bin/codex', prefix: [],
+      proxy: {}, identity: [1, 2, 3, 4, 5],
+    } as const;
+    const args = sandboxArgs(native as never, join(tmpdir(), 'oncall-review-profile'));
+    const profile = args[args.indexOf('-p') + 1] as string;
+    // The append rules come after compileToSeatbelt's broad (allow process*).
+    expect(profile.indexOf('(deny process-exec)')).toBeGreaterThan(profile.indexOf('(allow process*)'));
+    expect(profile).toContain('(allow process-exec (literal (param "REVIEW_BIN")))');
+    expect(profile.indexOf('(allow process-exec (literal (param "REVIEW_BIN")))'))
+      .toBeGreaterThan(profile.indexOf('(deny process-exec)'));
+    for (const name of ['com.apple.securityd', 'com.apple.securityd.xpc', 'com.apple.SecurityServer']) {
+      expect(profile).toContain(`"${name}"`);
+    }
+    expect(args).toContain('REVIEW_BIN=/opt/homebrew/bin/codex');
   });
 });

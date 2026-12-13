@@ -22,7 +22,7 @@ import { buildSeededQoderSettings, QODER_PAT_ENV_KEYS } from '../qoder-isolated-
 import { buildOneShotEnv, hostRequiresCredentialIsolation, oneShotProfileEnv } from '../session-group-title.js';
 import { isCurrentBotCliFailure, type CurrentBotCliFailure } from './cli-diagnostics.js';
 import { canonicalReviewPath, reviewSandboxArgs, withinReviewPath } from './review-sandbox.js';
-import { claudeKeychainLogin, inspectDarwinBinary, readDarwinProfile, runDarwinClaude, sandboxArgs } from './darwin-review.js';
+import { claudeKeychainLogin, claudeKeychainProbe, inspectDarwinBinary, readDarwinProfile, runDarwinClaude, sandboxArgs } from './darwin-review.js';
 import { ANALYZER_TIMEOUT_MS, readRegular, runNative, withAnalyzerTimeout, type AnalyzerProvider } from './review-process.js';
 
 type ConfigFailure = CurrentBotCliFailure | 'analyzer_network_policy_unsupported';
@@ -603,8 +603,11 @@ function inspectMacReview(driver: PrintDriver, launch: ReviewLaunch, dataDir: st
     throw new Error('isolated_cli_login_conflict');
   if (!login.ANTHROPIC_API_KEY && !login.ANTHROPIC_AUTH_TOKEN && !login.CLAUDE_CODE_OAUTH_TOKEN) {
     if (login.ANTHROPIC_BASE_URL) throw new Error('isolated_cli_login_required');
-    const keychain = claudeKeychainLogin(source, probe);
-    if (!keychain || !probe) {
+    // The status probe uses a cached existence check; the real run fetches the
+    // secret with -w and never touches the probe cache.
+    const keychainPresent = probe ? claudeKeychainProbe(source) : true;
+    if (!keychainPresent || !probe) {
+      const keychain = probe ? undefined : claudeKeychainLogin(source);
       const raw = keychain ?? readDarwinProfile(source, '.credentials.json', 128 * 1024);
       const oauth = raw && JSON.parse(raw.toString()).claudeAiOauth;
       if (!(oauth?.expiresAt > Date.now() + 150_000) || typeof oauth.accessToken !== 'string'

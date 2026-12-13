@@ -9,6 +9,7 @@ import { secureHostFilePath } from '../../platform/secure-host-file.js';
 import { applySessionOwnerEnv } from '../../utils/child-env.js';
 import { locateExecutable } from '../../utils/executable.js';
 import { claudeKeychainServiceName } from '../cli-credential-source.js';
+import { canonicalReviewPath } from './review-sandbox.js';
 import { readRegular, runNative } from './review-process.js';
 
 // Read only fixed, single-component profile names.
@@ -27,14 +28,52 @@ export function readDarwinProfile(root: string, name: string, limit = 1024 * 102
   }
 }
 
-// A GUI login can be Keychain-only. Status only checks for an entry. Never
-// copy a refresh token, change the login, or fall back to another profile.
-export function claudeKeychainLogin(source: string, probe: boolean): Buffer | undefined {
-  const service = source === join(homedir(), '.claude') ? 'Claude Code-credentials' : claudeKeychainServiceName(source);
+// The default config dir uses the unhashed service name; a custom dir hashes
+// its NFC-normalized path. Compare canonical paths so a symlinked HOME still
+// resolves the same default entry Claude Code uses.
+export function claudeKeychainServiceFor(source: string, home: string = homedir()): string {
+  return source === canonicalReviewPath(join(home, '.claude'))
+    ? 'Claude Code-credentials'
+    : claudeKeychainServiceName(source);
+}
+
+const KEYCHAIN_PROBE_TTL_MS = 30_000;
+const keychainProbeCache = new Map<string, { at: number; available: boolean }>();
+
+// Test-only isolation for the short probe cache.
+export function __resetKeychainProbeCache(): void { keychainProbeCache.clear(); }
+
+function keychainEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { HOME: homedir(), PATH: '/usr/bin:/bin' };
   applySessionOwnerEnv(env, undefined);
-  const result = spawnSync('/usr/bin/security', ['find-generic-password', '-s', service, '-a', userInfo().username,
-    ...(probe ? [] : ['-w'])], { env, timeout: 2500, maxBuffer: 128 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
+  return env;
+}
+
+// Dashboard status polls every few seconds. A synchronous `security` call can
+// block the event loop up to its timeout when the keychain or securityd is
+// unavailable, so cache only the existence boolean for a short window. The
+// actual review never reads this cache: it fetches the secret fresh with -w.
+export function claudeKeychainProbe(source: string, now: number = Date.now()): boolean {
+  const service = claudeKeychainServiceFor(source);
+  const hit = keychainProbeCache.get(service);
+  if (hit && now - hit.at < KEYCHAIN_PROBE_TTL_MS) return hit.available;
+  const result = spawnSync('/usr/bin/security',
+    ['find-generic-password', '-s', service, '-a', userInfo().username],
+    { env: keychainEnv(), timeout: 2500, maxBuffer: 128 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
+  const available = result.status === 0;
+  keychainProbeCache.set(service, { at: now, available });
+  return available;
+}
+
+// A GUI login can be Keychain-only. Fetch the stored credential JSON for the
+// real review. The caller keeps only claudeAiOauth.accessToken; the refresh
+// token never reaches the child environment, the login is unchanged, and no
+// other profile is tried.
+export function claudeKeychainLogin(source: string): Buffer | undefined {
+  const service = claudeKeychainServiceFor(source);
+  const result = spawnSync('/usr/bin/security',
+    ['find-generic-password', '-s', service, '-a', userInfo().username, '-w'],
+    { env: keychainEnv(), timeout: 2500, maxBuffer: 128 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
   return result.status === 0 ? result.stdout : undefined;
 }
 
@@ -87,7 +126,7 @@ function profile(executable: string, scratch: string) {
   rules.push({ path: scratch, access: 'readWrite', source: 'internal' });
   return compileToSeatbelt({ rules, net: true, hideHostProcessInfo: true, writeRegexes: [] })
     + '(deny process-exec)\n(allow process-exec (literal (param "REVIEW_BIN")))\n'
-    + '(deny mach-lookup (global-name "com.apple.securityd") (global-name "com.apple.securityd.xpc"))\n';
+    + '(deny mach-lookup (global-name "com.apple.securityd") (global-name "com.apple.securityd.xpc") (global-name "com.apple.SecurityServer"))\n';
 }
 
 export function sandboxArgs(native: ReturnType<typeof inspectDarwinBinary>, dir: string) {
