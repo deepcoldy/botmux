@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import {
   composeRuntimeHookEnv,
   freezeRuntimeHostEnv,
   markRuntimePluginStampPending,
+  readCappedStamp,
   readRuntimePluginStamp,
   resolveAgentRuntime,
   RUNTIME_PLUGIN_STAMP_PENDING,
@@ -494,34 +495,41 @@ describe('runtime plugin persistent-pane stamp', () => {
     expect(readRuntimePluginStamp(dataDir, 's1')).toBe(RUNTIME_PLUGIN_STAMP_PENDING);
   });
 
-  it('never deletes through a symlinked sessions parent (out-of-bounds canary survives)', () => {
-    // P2 (review 6318646255): with `sessions -> <outside>`, the old
-    // rmSync(leaf, {recursive}) resolved through the parent link and erased a
-    // file outside dataDir before the guarded atomic write threw.
+  it('fails closed on a symlinked shared sessions root without hiding or deleting its state', () => {
+    // P2-1 (review 6318791293): `sessions` is the SHARED metadata root. The
+    // earlier self-heal unlinked the symlink and made an empty dir, hiding every
+    // other session's state that was reachable through the link. The correct
+    // contract is fail-closed: never replace the shared root, never delete
+    // through it.
     const root = mkdtempSync(join(tmpdir(), 'agent-runtime-oob-parent-'));
     roots.push(root);
     const dataDir = join(root, 'data');
     const outside = join(root, 'outside');
     mkdirSync(outside, { recursive: true });
     mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(outside, 'other.env-policy'), 'STATE');
     symlinkSync(outside, join(dataDir, 'sessions'));
     const canary = join(outside, 'sess.runtime-plugin');
     writeFileSync(canary, 'CANARY-CONTENT');
+    const sessionsLink = join(dataDir, 'sessions');
 
-    // The clear path must not follow the parent link.
+    // Clear is best-effort and must not follow the link.
     writeRuntimePluginStamp(dataDir, 'sess', undefined);
     expect(existsSync(canary)).toBe(true);
     expect(readFileSync(canary, 'utf8')).toBe('CANARY-CONTENT');
+    expect(lstatSync(sessionsLink).isSymbolicLink()).toBe(true);
 
-    // markPending must replace the abnormal parent ENTRY itself (the symlink,
-    // never its target) with a real directory, and still not touch the canary.
-    expect(() => markRuntimePluginStampPending(dataDir, 'sess')).not.toThrow();
+    // Pending must fail closed rather than replace the shared root.
+    expect(() => markRuntimePluginStampPending(dataDir, 'sess')).toThrow(/not a real directory/);
     expect(existsSync(canary)).toBe(true);
     expect(readFileSync(canary, 'utf8')).toBe('CANARY-CONTENT');
-    const sessionsStat = lstatSync(join(dataDir, 'sessions'));
-    expect(sessionsStat.isDirectory()).toBe(true);
-    expect(sessionsStat.isSymbolicLink()).toBe(false);
-    expect(readRuntimePluginStamp(dataDir, 'sess')).toBe(RUNTIME_PLUGIN_STAMP_PENDING);
+    // The link and the other session state behind it remain visible.
+    expect(lstatSync(sessionsLink).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(sessionsLink, 'other.env-policy'))).toBe(true);
+    expect(readFileSync(join(sessionsLink, 'other.env-policy'), 'utf8')).toBe('STATE');
+
+    // Reads classify the redirected shared root as unconfirmable, not absent.
+    expect(readRuntimePluginStamp(dataDir, 'sess')).toBe(RUNTIME_PLUGIN_STAMP_UNREADABLE);
   });
 
   it('removes a symlinked stamp leaf without deleting its outside target', () => {
@@ -562,6 +570,50 @@ describe('runtime plugin persistent-pane stamp', () => {
     const big = join(dataDir, 'sessions', 'big.runtime-plugin');
     writeFileSync(big, 'x'.repeat(4096));
     expect(readRuntimePluginStamp(dataDir, 'big')).toBe(RUNTIME_PLUGIN_STAMP_UNREADABLE);
+
+    // Boundary: exactly 256 bytes is readable (a 64-hex fp / sentinel is far
+    // smaller); 257 bytes is rejected even though fstat could be raced.
+    const atCap = join(dataDir, 'sessions', 'cap256.runtime-plugin');
+    writeFileSync(atCap, 'a'.repeat(256));
+    expect(readRuntimePluginStamp(dataDir, 'cap256')).toBe('a'.repeat(256));
+    const overCap = join(dataDir, 'sessions', 'cap257.runtime-plugin');
+    writeFileSync(overCap, 'a'.repeat(257));
+    expect(readRuntimePluginStamp(dataDir, 'cap257')).toBe(RUNTIME_PLUGIN_STAMP_UNREADABLE);
+  });
+
+  it('bounds the synchronous stamp read to MAX+1 bytes even if the file grows', () => {
+    // P2-4 (review 6318791293): the fstat size check is racy against a writer
+    // that appends after the check. The read itself must be capped.
+    const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-cap-'));
+    roots.push(dataDir);
+    const file = join(dataDir, 'grown.runtime-plugin');
+    writeFileSync(file, 'a'.repeat(4098));
+    const fd = openSync(file, 'r');
+    try {
+      const { overflow, text } = readCappedStamp(fd);
+      expect(overflow).toBe(true);
+      expect(text.length).toBe(257);
+    } finally {
+      closeSync(fd);
+    }
+  });
+
+  it('fails fast on a writerless FIFO plugin entry instead of blocking the deadline', () => {
+    // P2-3 (review 6318791293): a FIFO entry used to block the synchronous
+    // readFileSync forever, so the 30s Promise timeout could not fire.
+    const root = mkdtempSync(join(tmpdir(), 'agent-runtime-entry-fifo-'));
+    roots.push(root);
+    const fifo = join(root, 'hook.mjs');
+    let mkfifoOk = true;
+    try {
+      execFileSync('mkfifo', [fifo]);
+    } catch {
+      mkfifoOk = false;
+    }
+    if (!mkfifoOk) return;
+    const started = Date.now();
+    expect(runtimePluginFingerprint(fifo)).toBeUndefined();
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 });
 

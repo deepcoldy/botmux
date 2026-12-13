@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
-import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { writeFileAtomic0600 } from '../services/cli-credential-source.js';
@@ -78,7 +78,9 @@ async function loadRuntimePluginModule(modulePath: string): Promise<LoadedRuntim
     // complete version; the certificate below always matches the snapshot.
     let bytes: Buffer;
     try {
-      bytes = readFileSync(modulePath);
+      // Non-blocking + regular-file fstat: a FIFO/socket entry must fail fast
+      // instead of parking the synchronous read past the 30s deadline.
+      bytes = readRegularEntryBytes(modulePath);
     } catch (cause) {
       throw new Error('Runtime plugin load failed; launch refused', { cause });
     }
@@ -305,13 +307,38 @@ function hashPluginBytes(modulePath: string, content: Buffer | string): string {
 }
 
 /**
+ * Read a plugin ENTRY's bytes without ever blocking on a special file. The
+ * synchronous `readFileSync` used here cannot be interrupted by the 30s Promise
+ * deadline: a writerless FIFO entry would park the event loop forever. Open
+ * O_NONBLOCK so a FIFO/socket returns immediately, fstat the opened fd and
+ * require a regular file, then read from that fd. O_NOFOLLOW is deliberately
+ * absent: a symlinked entry to a regular plugin is a supported setup (the
+ * loader realpaths it and snapshots the target).
+ */
+function readRegularEntryBytes(modulePath: string): Buffer {
+  const fd = openSync(
+    modulePath,
+    fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0),
+  );
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error(`runtime plugin entry is not a regular file: ${modulePath}`);
+    }
+    return readFileSync(fd);
+  } finally {
+    try { closeSync(fd); } catch { /* best effort */ }
+  }
+}
+
+/**
  * Identity of the configured plugin for persistent-pane reuse: the module path
  * plus the entry file's content. Undefined when the file cannot be read, which
  * callers treat as "cannot confirm" (cold start).
  */
 export function runtimePluginFingerprint(modulePath: string): string | undefined {
   try {
-    return hashPluginBytes(modulePath, readFileSync(modulePath));
+    return hashPluginBytes(modulePath, readRegularEntryBytes(modulePath));
   } catch {
     return undefined;
   }
@@ -325,7 +352,7 @@ export function runtimePluginFingerprint(modulePath: string): string | undefined
  */
 function captureRuntimePluginBinding(modulePath: string): { fingerprint: string | undefined; generation: string | undefined } {
   try {
-    const content = readFileSync(modulePath);
+    const content = readRegularEntryBytes(modulePath);
     const fingerprint = createHash('sha256').update(modulePath).update('\0').update(content).digest('hex');
     // bigint nanosecond timestamps avoid the ~1ms quantization of mtimeMs/ctimeMs
     // under a tight rewrite burst. No generation token can be perfect against a
@@ -373,57 +400,59 @@ function assertSafeSessionSegment(sessionId: string): void {
   }
 }
 
-function runtimePluginStampPath(dataDir: string, sessionId: string): string {
+function stampLeafName(sessionId: string): string {
   assertSafeSessionSegment(sessionId);
-  return join(dataDir, 'sessions', sessionId + '.runtime-plugin');
+  return sessionId + '.runtime-plugin';
 }
 
 /**
- * Ensure `<dataDir>/sessions` is a REAL directory before any stamp leaf is
- * created or removed. A symlinked/non-directory `sessions` must never be used as
- * the parent of a recursive delete: `rm -r` through that path would erase a
- * victim outside `dataDir`. Instead the abnormal `sessions` entry itself (a
- * symlink, file or other node) is removed with `unlink`, which never follows it
- * to its target, and replaced with a private real directory. Returns false when
- * the parent cannot be made safe; callers must then NOT touch any leaf.
+ * Pin `<dataDir>/sessions` as a real directory inode before any leaf operation.
+ *
+ * A symlinked/non-directory `sessions` is the SHARED metadata root (other
+ * sessions' env-policy stamps, manifests and transcripts live behind it), so we
+ * must NOT unlink/replace it: doing so silently hides that state from its normal
+ * path. Instead callers fail closed (write/pending throw, read returns
+ * UNREADABLE / clear skips). A genuinely missing directory is created private.
+ *
+ * On Linux the returned `base` is `/proc/self/fd/<fd>`, so every subsequent
+ * leaf open/unlink/rename/rm resolves through the pinned directory inode rather
+ * than the mutable pathname. A concurrent swap of the `sessions` entry between
+ * the check and the syscall therefore cannot redirect an operation outside
+ * `dataDir`. Other platforms have no `/proc/self/fd`; they use the absolute
+ * path after the same lstat guard (the residual same-UID swap race there is the
+ * accepted trust domain; production/CI run Linux).
  */
-function ensureRealSessionsDir(dataDir: string): boolean {
+function openPinnedSessionsDir(dataDir: string, create: boolean): { fd: number; base: string } | null {
   const dir = join(dataDir, 'sessions');
   let st: ReturnType<typeof lstatSync>;
   try {
     st = lstatSync(dir);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') return false;
-    try {
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-      return true;
-    } catch {
-      return false;
-    }
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+    if (!create) return null;
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    st = lstatSync(dir);
   }
-  if (st.isDirectory() && !st.isSymbolicLink()) return true;
-  // The entry itself is a symlink (possibly to a directory) or a non-directory
-  // node. unlink removes only this entry, never the target it points at.
-  try {
-    unlinkSync(dir);
-  } catch {
-    return false;
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error('runtime plugin stamp sessions directory is not a real directory');
   }
-  try {
-    mkdirSync(dir, { mode: 0o700 });
-    return true;
-  } catch {
-    return false;
-  }
+  const fd = openSync(
+    dir,
+    fsConstants.O_RDONLY
+      | (fsConstants.O_DIRECTORY ?? 0)
+      | (fsConstants.O_NOFOLLOW ?? 0),
+  );
+  const base = existsSync('/proc/self/fd') ? join('/proc/self/fd', String(fd)) : dir;
+  return { fd, base };
 }
 
 /**
- * Remove one stamp leaf without ever following a symlink. A symlink/non-directory
- * leaf is unlinked itself; only a genuine directory leaf (the self-heal case for
- * an atomic-rename EISDIR) is removed recursively, and its parent has already
- * been verified as a real directory inside `dataDir`.
+ * Remove one stamp leaf through a pinned directory base. A symlink/non-directory
+ * leaf is unlinked itself (never followed); only a genuine directory leaf (the
+ * self-heal case for an atomic-rename EISDIR) is removed recursively.
  */
-function removeStampLeafSafely(path: string): void {
+function removePinnedLeaf(base: string, name: string): void {
+  const path = join(base, name);
   let st: ReturnType<typeof lstatSync>;
   try {
     st = lstatSync(path);
@@ -438,60 +467,99 @@ function removeStampLeafSafely(path: string): void {
   rmSync(path, { force: true, recursive: true });
 }
 
-export function readRuntimePluginStamp(dataDir: string, sessionId: string): string | undefined {
-  let path: string;
-  let sessionsDir: string;
+/** Atomically publish a stamp leaf inside a pinned directory (same-dir rename). */
+function writePinnedAtomic(base: string, name: string, body: string): void {
+  const tmpName = `${name}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
+  const tmpPath = join(base, tmpName);
+  const fd = openSync(
+    tmpPath,
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
+    0o600,
+  );
   try {
-    path = runtimePluginStampPath(dataDir, sessionId);
-    sessionsDir = join(dataDir, 'sessions');
+    let off = 0;
+    const buf = Buffer.from(body, 'utf8');
+    while (off < buf.length) {
+      const n = writeSync(fd, buf, off, buf.length - off, null);
+      if (n <= 0) throw new Error('short write while publishing runtime plugin stamp');
+      off += n;
+    }
+    try { fchmodSync(fd, 0o600); } catch { /* umask cannot widen 0600 */ }
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(tmpPath, join(base, name));
+}
+
+/**
+ * Read at most MAX+1 bytes from an already-open stamp fd. The bound is the
+ * authoritative guard against a writer that grows the file after fstat.size:
+ * the read never pulls an unbounded EOF stream. Returns overflow when more than
+ * MAX bytes are present.
+ */
+export function readCappedStamp(fd: number): { overflow: boolean; text: string } {
+  const cap = MAX_RUNTIME_PLUGIN_STAMP_BYTES + 1;
+  const buf = Buffer.alloc(cap);
+  let total = 0;
+  while (total < cap) {
+    const n = readSync(fd, buf, total, cap - total, null);
+    if (n <= 0) break;
+    total += n;
+  }
+  return { overflow: total > MAX_RUNTIME_PLUGIN_STAMP_BYTES, text: buf.toString('utf8', 0, total) };
+}
+
+export function readRuntimePluginStamp(dataDir: string, sessionId: string): string | undefined {
+  let name: string;
+  try {
+    name = stampLeafName(sessionId);
   } catch {
     return RUNTIME_PLUGIN_STAMP_UNREADABLE;
   }
-  // The writer (writeFileAtomic0600) requires `sessions` to be a real directory,
-  // never a symlink. Verify the parent the same way: a symlinked/dangling parent
-  // must not masquerade as an absent stamp when the plugin is off. Only a
-  // genuinely missing sessions dir means "no stamp yet".
-  let parentStat: ReturnType<typeof lstatSync>;
+  // Pin the parent inode first: a symlinked/non-directory shared `sessions`
+  // root is unconfirmable (never "absent"), and a concurrent parent swap cannot
+  // redirect the leaf open. A genuinely missing sessions dir means "no stamp".
+  let dir: { fd: number; base: string } | null;
   try {
-    parentStat = lstatSync(sessionsDir);
-  } catch (error) {
-    return (error as NodeJS.ErrnoException)?.code === 'ENOENT'
-      ? undefined
-      : RUNTIME_PLUGIN_STAMP_UNREADABLE;
+    dir = openPinnedSessionsDir(dataDir, false);
+  } catch {
+    return RUNTIME_PLUGIN_STAMP_UNREADABLE;
   }
-  if (!parentStat.isDirectory()) return RUNTIME_PLUGIN_STAMP_UNREADABLE;
+  if (!dir) return undefined;
 
   // Bind identity to ONE file object: open O_NOFOLLOW (rejects symlinks, so a
   // dangling/valid link can never be read as a stamp), fstat the opened fd, and
-  // read from that same fd. A regular→symlink swap between an identity check
-  // and the read therefore cannot change what is read. ENOENT from this open is
-  // the authoritative absence at open time. O_NONBLOCK makes opening a
-  // writerless FIFO return immediately instead of blocking the worker forever;
-  // such an fd is then rejected by the isFile() check below.
+  // read from that same fd. O_NONBLOCK makes opening a writerless FIFO return
+  // immediately instead of blocking the worker; such an fd is rejected by the
+  // isFile() check. ENOENT is the authoritative absence at open time.
   let fd: number;
   try {
-    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    fd = openSync(join(dir.base, name), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
   } catch (error) {
+    closeSync(dir.fd);
     const code = (error as NodeJS.ErrnoException)?.code;
     if (code === 'ENOENT') return undefined;
     // ELOOP (symlink), EACCES, etc. → unconfirmable.
     return RUNTIME_PLUGIN_STAMP_UNREADABLE;
   }
-  let raw: string;
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) return RUNTIME_PLUGIN_STAMP_UNREADABLE;
+    // Cheap early reject; the capped read below is authoritative against a
+    // file that grows after this fstat.
     if (st.size > MAX_RUNTIME_PLUGIN_STAMP_BYTES) return RUNTIME_PLUGIN_STAMP_UNREADABLE;
-    raw = readFileSync(fd, 'utf8');
+    const { overflow, text } = readCappedStamp(fd);
+    if (overflow) return RUNTIME_PLUGIN_STAMP_UNREADABLE;
+    const trimmed = text.trim();
+    // We only ever write a 64-hex fingerprint, the pending sentinel, or remove
+    // the file, so blank content is corruption/tampering, not an intentional record.
+    return trimmed || RUNTIME_PLUGIN_STAMP_UNREADABLE;
   } catch {
     return RUNTIME_PLUGIN_STAMP_UNREADABLE;
   } finally {
     try { closeSync(fd); } catch { /* best effort */ }
+    try { closeSync(dir.fd); } catch { /* best effort */ }
   }
-  const trimmed = raw.trim();
-  // We only ever write a 64-hex fingerprint, the pending sentinel, or remove the
-  // file, so blank content is corruption/tampering, not an intentional record.
-  return trimmed || RUNTIME_PLUGIN_STAMP_UNREADABLE;
 }
 
 /**
@@ -502,44 +570,53 @@ export function readRuntimePluginStamp(dataDir: string, sessionId: string): stri
  * reattach it as a plain pane.
  */
 export function markRuntimePluginStampPending(dataDir: string, sessionId: string): void {
-  const path = runtimePluginStampPath(dataDir, sessionId);
-  // Pin a real `sessions` parent BEFORE any removal: a symlinked parent must be
-  // replaced as the link entry itself, never recursively cleared through it
-  // (which would delete victims outside dataDir).
-  if (!ensureRealSessionsDir(dataDir)) {
-    throw new Error('runtime plugin stamp directory is not safe');
+  const name = stampLeafName(sessionId);
+  // create=true makes a missing sessions dir; a symlink/non-dir shared root
+  // throws instead of being replaced (replacing it would hide other sessions'
+  // state). The dir fd then pins every leaf operation against parent swaps.
+  const dir = openPinnedSessionsDir(dataDir, true);
+  if (!dir) throw new Error('runtime plugin stamp sessions directory unavailable');
+  try {
+    // Self-heal an abnormal directory/symlink at the stamp leaf: the atomic rename
+    // cannot replace a directory (EISDIR) and a failed first write would wedge
+    // every retry. The leaf helper never follows a symlink to its target, and the
+    // pinned base prevents a parent flip from redirecting the removal outside.
+    removePinnedLeaf(dir.base, name);
+    writePinnedAtomic(dir.base, name, RUNTIME_PLUGIN_STAMP_PENDING);
+  } finally {
+    try { closeSync(dir.fd); } catch { /* best effort */ }
   }
-  // Self-heal an abnormal directory/symlink at the stamp leaf: the atomic rename
-  // cannot replace a directory (EISDIR) and a failed first write would wedge
-  // every retry. The session-segment guard keeps this inside the stamp dir, and
-  // the leaf helper never follows a symlink to its target.
-  removeStampLeafSafely(path);
-  writeFileAtomic0600(path, RUNTIME_PLUGIN_STAMP_PENDING);
 }
 
 /** Record which plugin a freshly launched generation ran under (none removes it). */
 export function writeRuntimePluginStamp(dataDir: string, sessionId: string, fingerprint: string | undefined): void {
-  const path = runtimePluginStampPath(dataDir, sessionId);
+  const name = stampLeafName(sessionId);
   if (!fingerprint) {
-    // Clear is best-effort and must never delete through an unverified parent:
-    // if `sessions` is a symlink/non-directory, leave the leaf untouched (the
-    // reader classifies it UNREADABLE and forces a cold start). Only remove a
-    // leaf inside a verified real directory.
-    let parent: ReturnType<typeof lstatSync>;
+    // Clear is best-effort and must never delete through an unsafe/swappable
+    // parent. If the sessions root is a symlink/non-directory, skip silently:
+    // the reader classifies it UNREADABLE and forces a cold start, and the shared
+    // state behind the link is left exactly where it is.
+    let dir: { fd: number; base: string } | null;
     try {
-      parent = lstatSync(join(dataDir, 'sessions'));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+      dir = openPinnedSessionsDir(dataDir, false);
+    } catch {
       return;
     }
-    if (!parent.isDirectory() || parent.isSymbolicLink()) return;
-    removeStampLeafSafely(path);
+    if (!dir) return;
+    try {
+      removePinnedLeaf(dir.base, name);
+    } finally {
+      try { closeSync(dir.fd); } catch { /* best effort */ }
+    }
     return;
   }
-  if (!ensureRealSessionsDir(dataDir)) {
-    throw new Error('runtime plugin stamp directory is not safe');
+  const dir = openPinnedSessionsDir(dataDir, true);
+  if (!dir) throw new Error('runtime plugin stamp sessions directory unavailable');
+  try {
+    writePinnedAtomic(dir.base, name, fingerprint);
+  } finally {
+    try { closeSync(dir.fd); } catch { /* best effort */ }
   }
-  writeFileAtomic0600(path, fingerprint);
 }
 
 /**
