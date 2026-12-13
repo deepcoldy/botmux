@@ -75,10 +75,11 @@ import {
   type TranscriptEvent,
 } from './claude-transcript.js';
 import type { ClaudeOpenTurnQueueEvidence } from './claude-open-turn-watchdog.js';
+import { BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS } from './bridge-turn-journal.js';
 
 // Re-export so existing callers (worker.ts, tests) don't need to change
 // their import path now that these helpers live in claude-transcript.ts.
-export { normaliseForFingerprint };
+export { normaliseForFingerprint, BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS };
 
 /** How long the worker's provisional-exit watchdog waits for a fresh turn's
  *  closing records when NO idle edge ever fires (a background task can keep
@@ -254,6 +255,10 @@ export interface BridgePendingTurn {
    *  chunked write can outlast the TTL, and expiring it then would leave the
    *  reply that follows the eventual submit without a Lark turn. */
   writeInFlight?: boolean;
+  /** Wall-clock millis when {@link BridgeTurnQueue.holdForWrite} armed
+   *  `writeInFlight`. Bounds the hold to {@link WRITE_IN_FLIGHT_HOLD_MAX_MS}
+   *  so a leaked flag cannot block strict FIFO expiry indefinitely (#4960). */
+  writeHoldStartedAtMs?: number;
   /** When that write settled; the TTL runs from here like from a queue release. */
   writeSettledAtMs?: number;
   /** Last prune at which an earlier turn was still running when this mark was
@@ -334,6 +339,11 @@ export interface BridgePendingTurn {
  *  covers an input dropped without any record while Claude stays busy: a stale
  *  mark at the queue head keeps later Lark turns from binding. */
 export const CLI_QUEUE_HOLD_MAX_MS = 30 * 60_000;
+/** Upper bound on holding an unstarted mark while the worker is still writing
+ *  its input ({@link BridgeTurnQueue.holdForWrite}). Normal chunked writes
+ *  settle well inside a few minutes; bounding the hold ensures a leaked
+ *  writeInFlight flag cannot block strict FIFO expiry indefinitely (#4960). */
+export const WRITE_IN_FLIGHT_HOLD_MAX_MS = 10 * 60_000;
 /** Same allowance as the fingerprint scan's floor: an enqueue record is written
  *  after the mark, but clocks and write order can differ slightly. */
 const CLI_QUEUE_MARK_SKEW_MS = 5_000;
@@ -438,6 +448,16 @@ export const BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS = 30_000;
  *  running. Either way the rotation fallback scan only needs the rare cadence. */
 export function isHeldPendingMark(turn: BridgePendingTurn): boolean {
   return !turn.started && (isHeldInCliQueue(turn) || turn.heldWhileBusyAtMs !== undefined);
+}
+
+/** True while an in-flight write hold is still within {@link WRITE_IN_FLIGHT_HOLD_MAX_MS}.
+ *  Once exceeded, the hold stops shielding the mark so a leaked writeInFlight
+ *  flag participates in normal TTL expiry instead of blocking strict FIFO (#4960). */
+function isWriteHoldActive(turn: BridgePendingTurn, now: number): boolean {
+  if (!turn.writeInFlight) return false;
+  const startedAt = turn.writeHoldStartedAtMs ?? turn.markTimeMs;
+  if (startedAt === undefined || !Number.isFinite(startedAt)) return false;
+  return now - startedAt <= WRITE_IN_FLIGHT_HOLD_MAX_MS;
 }
 
 /** Inputs folded into `host` whose reply `ev` may have completed. Feeds `ev` —
@@ -1448,6 +1468,7 @@ export class BridgeTurnQueue {
       extraExactContents?: readonly string[];
     },
   ): string {
+    const safeMarkTimeMs = Number.isFinite(markTimeMs) ? markTimeMs : Date.now();
     this.queue.push({
       turnId,
       dispatchAttempt,
@@ -1457,7 +1478,7 @@ export class BridgeTurnQueue {
       contentFingerprint,
       contentNormalized,
       ...(opts?.extraExactContents?.length ? { extraExactContents: opts.extraExactContents } : {}),
-      markTimeMs,
+      markTimeMs: safeMarkTimeMs,
       ...(opts?.restoredFromJournal ? { restoredFromJournal: true } : {}),
     });
     return turnId;
@@ -1549,11 +1570,16 @@ export class BridgeTurnQueue {
     return dropped;
   }
 
-  /** Hold one exact unstarted mark while the worker writes its input. */
-  holdForWrite(turnId: string, dispatchAttempt?: number): void {
+  /** Hold one exact unstarted mark while the worker writes its input.
+   *  Bounded by {@link WRITE_IN_FLIGHT_HOLD_MAX_MS} so a leaked hold cannot
+   *  stall strict FIFO expiry indefinitely (#4960). */
+  holdForWrite(turnId: string, dispatchAttempt?: number, now?: number): void {
     const turn = this.queue.find(t =>
       t.turnId === turnId && t.dispatchAttempt === dispatchAttempt && !t.started);
-    if (turn) turn.writeInFlight = true;
+    if (!turn) return;
+    turn.writeInFlight = true;
+    const anchor = now ?? turn.markTimeMs ?? Date.now();
+    turn.writeHoldStartedAtMs = Number.isFinite(anchor) ? anchor : Date.now();
   }
 
   /** The write of a held mark settled: its TTL starts now. */
@@ -1562,7 +1588,8 @@ export class BridgeTurnQueue {
       t.turnId === turnId && t.dispatchAttempt === dispatchAttempt && t.writeInFlight);
     if (!turn) return;
     turn.writeInFlight = undefined;
-    turn.writeSettledAtMs = now;
+    turn.writeHoldStartedAtMs = undefined;
+    turn.writeSettledAtMs = Number.isFinite(now) ? now : Date.now();
   }
 
   /**
@@ -1646,6 +1673,23 @@ export class BridgeTurnQueue {
     this.queue = this.queue.filter(t => {
       if (t.started) return true;
       if (t.markTimeMs === undefined) return true;
+      // Guard against backwards clock jumps or far-future restored timestamps:
+      // clamp once to `now` so TTL and bounded holds expire after one normal
+      // window instead of stalling until wall clock catches up (#4960).
+      const maxValidMs = now + BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS;
+      if (!Number.isFinite(t.markTimeMs) || t.markTimeMs > maxValidMs) t.markTimeMs = now;
+      if (t.writeHoldStartedAtMs !== undefined && (!Number.isFinite(t.writeHoldStartedAtMs) || t.writeHoldStartedAtMs > maxValidMs)) {
+        t.writeHoldStartedAtMs = now;
+      }
+      if (t.cliQueueReleasedAtMs !== undefined && (!Number.isFinite(t.cliQueueReleasedAtMs) || t.cliQueueReleasedAtMs > maxValidMs)) {
+        t.cliQueueReleasedAtMs = now;
+      }
+      if (t.writeSettledAtMs !== undefined && (!Number.isFinite(t.writeSettledAtMs) || t.writeSettledAtMs > maxValidMs)) {
+        t.writeSettledAtMs = now;
+      }
+      if (t.heldWhileBusyAtMs !== undefined && (!Number.isFinite(t.heldWhileBusyAtMs) || t.heldWhileBusyAtMs > maxValidMs)) {
+        t.heldWhileBusyAtMs = now;
+      }
       const conflict = this.residueConflictGroupFor(t);
       // Group expiry is atomic and therefore outranks an individual write
       // hold: retaining only the writer would erase the conflict and let a
@@ -1659,7 +1703,11 @@ export class BridgeTurnQueue {
       }
       if (skipFingerprintBearing && t.contentFingerprint) return true;
       if (onlyTurn && t !== onlyTurn) return true;
-      if (t.writeInFlight) return true;
+      if (t.writeInFlight) {
+        if (isWriteHoldActive(t, now)) return true;
+        t.writeInFlight = undefined;
+        t.writeHoldStartedAtMs = undefined;
+      }
       if (isHeldInCliQueue(t) && now - t.cliQueuedAtMs! <= CLI_QUEUE_HOLD_MAX_MS) return true;
       if (busy && t !== ignoreBusyForTurn && now - t.markTimeMs <= CLI_QUEUE_HOLD_MAX_MS) { t.heldWhileBusyAtMs = now; return true; }
       const ttlStartMs = Math.max(
@@ -1695,7 +1743,7 @@ export class BridgeTurnQueue {
         if (now - conflict.sinceMs > CLI_QUEUE_HOLD_MAX_MS) out.push(t);
         continue;
       }
-      if (t.writeInFlight) continue;
+      if (isWriteHoldActive(t, now)) continue;
       if (isHeldInCliQueue(t) && now - t.cliQueuedAtMs! <= CLI_QUEUE_HOLD_MAX_MS) continue;
       if (busy && now - t.markTimeMs <= CLI_QUEUE_HOLD_MAX_MS) continue;
       const ttlStartMs = Math.max(

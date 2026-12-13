@@ -129,6 +129,14 @@ export interface BridgeTurnJournalEntry {
  *  is noise, not recovery. */
 export const BRIDGE_TURN_RESTORE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
+/** Maximum tolerated future lead on a persisted markTimeMs relative to `nowMs`
+ *  when restoring from the journal. Matches the 5s cross-clock skew budget
+ *  used by bridge-turn-queue and fingerprint recovery; any markTimeMs further
+ *  in the future (e.g. from a clock jump or tampered journal) is clamped to
+ *  `nowMs` so strict FIFO TTL expiry cannot stall until wall clock catches up
+ *  (#4960). */
+export const BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS = 5_000;
+
 /** Restart recovery is a best-effort fallback, not permission to load an
  * arbitrarily large append-only transcript into one JavaScript string. Keep
  * the replay window well below V8's platform-dependent MAX_STRING_LENGTH and
@@ -213,8 +221,10 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
   return parsed.pending.filter(entry =>
     typeof entry?.turnId === 'string'
     && typeof entry?.markTimeMs === 'number'
+    && Number.isFinite(entry.markTimeMs)
     && typeof entry?.jsonlPath === 'string'
     && typeof entry?.offsetAtMark === 'number'
+    && Number.isFinite(entry.offsetAtMark)
     // Invalid passed metadata must drop the entry, never sanitize it into an
     // ordinary old-cursor mark that could replay and duplicate its successor.
     && (entry?.passedBySuccessor === undefined
@@ -504,9 +514,8 @@ export function selectRestorableBridgeTurns(
   return entries
     .filter(entry => !entry.pendingNotice
       && entry.jsonlPath === opts.currentJsonlPath
-      && nowMs - entry.markTimeMs <= maxAgeMs
-      && (liveCliStartedAtMs === undefined
-        || (entry.claimedAtMs ?? entry.markTimeMs) >= liveCliStartedAtMs - LIVE_CLI_START_TOLERANCE_MS)
+      && typeof entry.markTimeMs === 'number'
+      && Number.isFinite(entry.markTimeMs)
       // Only PLAIN Lark IM turns are restorable. Durable turns
       // (dispatchAttempt set) have their own cross-restart recovery owner (the
       // daemon's persisted queuedActivation* write-ahead + receipt
@@ -516,6 +525,22 @@ export function selectRestorableBridgeTurns(
       // write side already skips journaling them; this is belt-and-braces for a
       // journal file left behind by a pre-fix build across an upgrade.
       && entry.dispatchAttempt === undefined)
+    .map(entry => {
+      const futureMark = entry.markTimeMs > nowMs + BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS;
+      const futureClaim = entry.claimedAtMs !== undefined
+        && Number.isFinite(entry.claimedAtMs)
+        && entry.claimedAtMs > nowMs + BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS;
+      if (!futureMark && !futureClaim) return entry;
+      return {
+        ...entry,
+        ...(futureMark ? { markTimeMs: nowMs } : {}),
+        ...(futureClaim ? { claimedAtMs: nowMs } : {}),
+      };
+    })
+    .filter(entry =>
+      nowMs - entry.markTimeMs <= maxAgeMs
+      && (liveCliStartedAtMs === undefined
+        || (entry.claimedAtMs ?? entry.markTimeMs) >= liveCliStartedAtMs - LIVE_CLI_START_TOLERANCE_MS))
     .sort((a, b) => a.markTimeMs - b.markTimeMs);
 }
 
