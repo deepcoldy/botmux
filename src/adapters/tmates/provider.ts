@@ -29,6 +29,10 @@ const pendingSchema = z.object({
   anchor: z.string().optional(), userMessage: z.string().optional(),
   waitingSince: z.number().optional(), stopRequested: z.boolean().optional(),
   approvalBoundary: z.string().optional(),
+  // An HIL tunnel was observed, possibly before its approval message was
+  // projected into history. After the tunnel clears we must not mistake the
+  // first agent message (the approval prompt) for the final answer.
+  hilSeen: z.boolean().optional(),
 });
 type Pending = z.infer<typeof pendingSchema>;
 type Turn = Extract<Command, { type: 'turn' }>;
@@ -214,8 +218,13 @@ export class TMatesProvider {
   private async turn(command: Turn): Promise<void> {
     const caller = command.trustedCaller;
     // Synthetic owner-batch and Super-Agent turns can carry a human owner.
-    // Require a Lark message turn as well as the host-attested caller.
-    if (!command.turnId.startsWith('om_') || caller?.senderType !== 'user' ||
+    // Require a human Lark/card turn as well as the host-attested caller.
+    // `retry-*` is the failure-card Retry/Continue/Edit lane and `cct_*` a
+    // signed card click; both carry the attested original human caller below.
+    const humanTurnId = command.turnId.startsWith('om_')
+      || command.turnId.startsWith('retry-')
+      || command.turnId.startsWith('cct_');
+    if (!humanTurnId || caller?.senderType !== 'user' ||
         caller.source !== undefined || caller.taskContinuation || caller.taskId || caller.botOwner ||
         caller.requestLarkAppId !== this.api.actor.requestLarkAppId ||
         caller.requestUserOpenId !== this.api.actor.requestUserOpenId) {
@@ -344,10 +353,21 @@ export class TMatesProvider {
     this.inputObserved = !!history;
     const previousWait = turn.waitingSince;
     const approval = needsAction(run);
-    if (approval && history && turn.approvalBoundary !== history.last) {
-      turn.approvalBoundary = history.last;
-      this.emit({ type: 'progress', turnId: turn.turnId,
-        content: `TMates #${id} requires human input. Review the request in TMates.\n` });
+    if (approval) {
+      const firstHil = !turn.hilSeen;
+      turn.hilSeen = true;
+      // Pin the boundary only to an agent message (the approval request). When
+      // the HIL tunnel arrives before its message is projected, history.last is
+      // the user echo; pinning that would slice away the real post-approval answer.
+      const lastMessage = run.data?.messages?.at(-1);
+      if (history && lastMessage && lastMessage.from[0] !== 'USER'
+          && turn.approvalBoundary !== history.last) {
+        turn.approvalBoundary = history.last;
+      }
+      if (firstHil) {
+        this.emit({ type: 'progress', turnId: turn.turnId,
+          content: `TMates #${id} requires human input. Review the request in TMates.\n` });
+      }
       this.publish();
     }
     if (waiting && !approval && !run.queuedInputs?.length) turn.waitingSince ??= Date.now();
@@ -367,6 +387,18 @@ export class TMatesProvider {
         // A lost stop receipt leaves any text seen before the interruption
         // inconclusive. It must not become a completed answer after restart.
         throw new TMatesError('tmates_stop_unknown', 'Check stop status in TMates.');
+      }
+      // The tunnel was seen before the approval message arrived. The first agent
+      // response after the user is that approval prompt; anchor the boundary to
+      // it and wait for the genuine answer on a later poll instead of finishing.
+      if (turn.hilSeen && !turn.approvalBoundary) {
+        const approvalMessage = history.responses.find(m => m.from[0] === 'MAIN_AGENT');
+        if (approvalMessage) {
+          turn.approvalBoundary = approvalMessage.id;
+          this.publish();
+          this.schedule(turn);
+          return;
+        }
       }
       const reply = history.responses.reverse().find(isAnswer);
       if (reply) {

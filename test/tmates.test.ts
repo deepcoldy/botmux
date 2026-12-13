@@ -333,6 +333,36 @@ describe('TMates Managed Agent', () => {
     expect(finals()).toEqual(['done']);
   });
 
+  it('does not deliver the approval prompt when the HIL tunnel precedes its message', async () => {
+    const hilFirst = detail('WAITING', [user], [{ type: 'HIL_TUNNEL', id: 'ask' }]);
+    await send(turn, { id: '123' }, hilFirst);
+    expect(finals()).toEqual([]);
+    // Tunnel clears; the approval prompt projects only now, the real answer is absent.
+    answers.push(detail('WAITING', [{ ...user }, { ...reply, id: 'hil1', content: 'Approve the action?' }], []));
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(finals()).toEqual([]);
+    // The genuine post-approval answer arrives on a later snapshot.
+    answers.push(detail('WAITING', [
+      { ...user },
+      { ...reply, id: 'hil1', content: 'Approve the action?' },
+      { ...reply, id: 'done', content: 'finished' },
+    ], []));
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(finals()).toEqual(['finished']);
+  });
+
+  it.each(['retry-abc123', 'cct_def456'])('accepts a host-attested human card turn id %s', async turnId => {
+    await send({ ...turn, turnId }, { id: '123' }, detail('PREPARE', []));
+    expect(paths()).toContain('/run/create');
+    expect(events.some(e => e.type === 'failure' && (e as any).code === 'tmates_caller')).toBe(false);
+  });
+
+  it.each(['sa-converge:1', 'board:1', 'schedule:1'])('rejects synthetic turn id %s despite a clean caller', async turnId => {
+    await send({ ...turn, turnId });
+    expect(requests).toEqual([]);
+    expect(events.at(-1)).toMatchObject({ type: 'failure', code: 'tmates_caller' });
+  });
+
   it('pins the first observed input ID even if the same prompt replaces it after a restart', async () => {
     await send(turn, { id: '123' }, detail('RUNNING', [user]));
     await restart();
