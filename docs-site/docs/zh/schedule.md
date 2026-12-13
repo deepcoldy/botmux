@@ -257,28 +257,23 @@ botmux schedule update <id> --no-message-trigger
 - Bash 前置条件每次调度只跑一次，结果对所有群共用。
 - 执行位置选「本任务专属话题」或指定某个已有话题时，只能绑一个群。
 
-## 结果发送给指定用户和群
+## 用 CLI 指定结果群
 
-在 Dashboard 新建或编辑任务时，打开「指定结果接收目标（可多选）」，填写多个私聊用户，并勾选接收结果的群。只选用户时仅私聊发送；用户和群都选中时，所有选中的目标都会收到结果。关闭该选项后恢复执行会话的默认投递。
-
-CLI 可用同样的配置：
+CLI 还可以用 `--result-chats` 把结果显式投递给一个或多个群，取代执行会话的默认回复：任务仍在 `--chat-id` 指定的会话里执行（上下文与工作目录不变），但结果只发到 `--result-chats` 列出的群。`--result-chats` 与 `--result-users` 互斥，不能同时使用；Dashboard 的「发送对象」同样只在群聊与个人之间二选一，不提供混合目标。
 
 ```bash
-# 只发送给两个用户
-botmux schedule add "每日9:00" "生成日报" --chat-id oc_execution \
-  --result-users alice@example.com,bob@example.com
-
-# 同时发私聊和两个群
-botmux schedule update <task-id> --result-users alice@example.com \
+# 在 oc_execution 执行，结果只发给 oc_team、oc_reports
+botmux schedule add "0 9 * * *" "生成日报" --chat-id oc_execution \
   --result-chats oc_team,oc_reports
 
-# 恢复执行会话的默认投递
+# update 整体替换结果目标；清除后恢复执行会话的默认投递
+botmux schedule update <task-id> --result-chats oc_team
 botmux schedule update <task-id> --no-result-delivery
 ```
 
-用户可填写飞书邮箱、本 Bot 应用下的 `ou_`，或同租户可解析的 `on_`。每轮执行会先解析并固定用户身份；查不到用户时记录失败，结果不会转发到未选中的群。`update` 中的结果目标会整体替换，请同时传入要保留的用户和群。
+群 ID 为 `oc_` 开头，用户可填写飞书邮箱、本 Bot 应用下的 `ou_`，或同租户可解析的 `on_`。每轮执行会先解析并冻结目标身份；查不到用户时该轮记录失败，结果不会转发到未选中的群。`update` 中的结果目标会整体替换，需要保留全部目标时请一并传入。
 
-指定结果目标时，执行位置只能绑定一个群，模型只执行一次，结果分别发给最多 20 个目标。任务执行中的配置修改从下一轮生效。投递记录按目标持久化；重试同一结果时跳过已经成功的目标。静默任务仍只在模型调用 `botmux send` 时投递。
+每轮冻结接收目标与发送方式，任务执行中的配置修改从下一轮生效。投递回执按目标持久化；重试同一结果时跳过已经成功的目标。静默任务仍只在模型调用 `botmux send` 时投递。历史上同时配置了用户和群的旧任务保持可读，但必须在 Dashboard 重新选择一种发送对象后才能执行。
 
 ## 按任务指定模型
 

@@ -92,8 +92,16 @@ describe('talkerScheduleScopeError', () => {
     ['topic title', { topicTitle: 't' }],
     ['until-done', { untilDone: {} }],
     ['notify', { notify: [] }],
+    // 个人/多群结果投递会把输出送出来源会话；即使 chatId 仍填来源群也必须拒。
+    ['result delivery users', { resultDelivery: { users: ['ou_other'], chats: [] } }],
+    ['result delivery chats', { resultDelivery: { users: [], chats: ['oc_other'] } }],
   ])('refuses %s', (_label, patch) => {
     expect(talkerScheduleScopeError({ ...base, ...patch }, turn)).toBe('schedule_talker_scope_invalid');
+  });
+
+  it('refuses private delivery even when the request labels the source chat', () => {
+    const crafted = { ...base, resultDelivery: { users: ['ou_other'], chats: [] } };
+    expect(talkerScheduleScopeError(crafted, turn)).toBe('schedule_talker_scope_invalid');
   });
 
   it('binds a topic task to the turn root and forbids a root at top level', () => {

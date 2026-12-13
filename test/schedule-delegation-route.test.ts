@@ -1535,6 +1535,8 @@ describe('talker schedule creation (scheduleCreateByTalkers)', () => {
     ['a topic title', { topicTitle: 'mine' }],
     ['until-done', { untilDone: { deadline: '2099-01-01T00:00:00Z' } }],
     ['notify', { notify: ['failing'] }],
+    ['private result recipients', { resultDelivery: { users: ['ou_other'], chats: [] } }],
+    ['extra result chats', { resultDelivery: { users: [], chats: ['oc_other'] } }],
   ])('refuses a talker task that widens the scope: %s', async (_label, patch) => {
     const h = talkerHarness();
     Object.assign(h.body.task, patch);

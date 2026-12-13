@@ -236,18 +236,23 @@ Like the [Bash precondition](#bash-precondition), these two are only available o
 - The Bash precondition runs once per schedule, and its result applies to every group.
 - With the execution position set to **Dedicated topic for this task** or to a specific existing topic, only one group can be bound.
 
-## Send results to users and chats
+## Send results to specific chats via CLI
 
-In the Dashboard task editor, enable **Choose result recipients**. Enter multiple Feishu emails or user IDs and select the chats that should receive results. Selecting users alone sends only direct messages; selecting users and chats sends to all selected destinations. Turn the option off to restore the task conversation's default delivery.
+The CLI also supports `--result-chats` to deliver results to one or more chats instead of the execution conversation's default reply. The task still runs in the chat bound with `--chat-id` (same context and working directory), but the result goes only to the chats listed in `--result-chats`. `--result-chats` and `--result-users` are mutually exclusive. The Dashboard's **Send to** choice is also a strict group/people radio with no mixed targets.
 
 ```bash
+# Run in oc_execution; deliver the result only to oc_team and oc_reports
 botmux schedule add "0 9 * * *" "Generate a daily report" --chat-id oc_execution \
-  --result-users alice@example.com,bob@example.com
-botmux schedule update <task-id> --result-users alice@example.com --result-chats oc_team,oc_reports
+  --result-chats oc_team,oc_reports
+
+# update replaces the whole result selection; clear it to restore default delivery
+botmux schedule update <task-id> --result-chats oc_team
 botmux schedule update <task-id> --no-result-delivery
 ```
 
-Users may be emails, `ou_` IDs from the task's bot app, or resolvable `on_` IDs. Both flags replace the entire result selection when updating a task. With explicit result destinations, bind one execution chat: the model runs once and sends to up to 20 destinations. Each run freezes its recipients, so edits affect subsequent runs. Retries skip destinations with durable success receipts. Silent tasks still send only when the model calls `botmux send`.
+Chat IDs start with `oc_`. Users may be emails, `ou_` IDs from the task's bot app, or resolvable `on_` IDs. Each run resolves and freezes its destinations; a user that cannot be resolved fails the run instead of being forwarded to an unselected chat. Both flags replace the entire result selection on update, so pass every target you want to keep.
+
+Each run freezes its recipients and placement, so edits affect subsequent runs. Retries skip destinations with durable success receipts. Silent tasks still send only when the model calls `botmux send`. Legacy tasks that stored both users and chats remain readable, but they must be re-saved with one destination type in the Dashboard before they run.
 
 ## Per-task model
 

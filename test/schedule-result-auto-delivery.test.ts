@@ -186,7 +186,7 @@ describe('full automatic final result pipeline', () => {
     { cliId: 'claude-code', replyCardMode: 'legacy', backendType: 'tmux' },
     { cliId: 'codex', replyCardMode: 'unified', backendType: 'tmux' },
     { cliId: 'claude-code', replyCardMode: 'unified', backendType: 'pty' },
-  ])('delivers the model final through real daemon sessionReply to explicit recipients (%j)', async options => {
+  ])('delivers the model final through real daemon sessionReply to explicit users (%j)', async options => {
     registerBot({ larkAppId: APP, larkAppSecret: 'synthetic_secret', cliId: options.cliId,
       replyCardMode: options.replyCardMode, backendType: options.backendType } as any);
     const ds = { larkAppId: APP, chatId: 'oc_execution', chatType: 'group', scope: 'thread',
@@ -195,7 +195,7 @@ describe('full automatic final result pipeline', () => {
         chatType: 'group', scope: 'thread', rootMessageId: 'om_execution', status: 'active',
         title: 'review', createdAt: new Date().toISOString(), cliId: options.cliId,
         backendType: options.backendType, scheduledRun: { taskId: 'abcdef12', runId: 'run_review',
-          turnId: TURN, resultDelivery: { users: ['ou_a', 'ou_b'], chats: ['oc_selected'] } } },
+          turnId: TURN, resultDelivery: { users: ['ou_a', 'ou_b'], chats: [] } } },
     } as DaemonSession;
     activeSessions.set(sessionKey('om_execution', APP), ds);
     initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir,
@@ -206,7 +206,56 @@ describe('full automatic final result pipeline', () => {
     });
     expect(result).toBe(true);
     expect(vi.mocked(sendUserMessage).mock.calls.map(call => call[1])).toEqual(['ou_a', 'ou_b']);
+    expect(sendMessage).not.toHaveBeenCalled();
+    expect(replyMessage).not.toHaveBeenCalled();
+  });
+
+  it('delivers a chats-only route through the real pipeline without user DMs', async () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'synthetic_secret', cliId: 'codex',
+      replyCardMode: 'unified', backendType: 'pty' } as any);
+    const ds = { larkAppId: APP, chatId: 'oc_execution', chatType: 'group', scope: 'thread',
+      workingDir: config.session.dataDir, currentTurnId: TURN,
+      session: { sessionId: 'auto_result_chats', larkAppId: APP, chatId: 'oc_execution',
+        chatType: 'group', scope: 'thread', rootMessageId: 'om_execution', status: 'active',
+        title: 'review', createdAt: new Date().toISOString(), cliId: 'codex', backendType: 'pty',
+        scheduledRun: { taskId: 'abcdef12', runId: 'run_review', turnId: TURN,
+          resultDelivery: { users: [], chats: ['oc_selected'] } } },
+    } as DaemonSession;
+    activeSessions.set(sessionKey('om_execution', APP), ds);
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir,
+      getActiveCount: () => 1, closeSession: vi.fn() });
+    const result = await new Promise<boolean>(resolve => {
+      __testOnly_deliverFinalOutput(ds, { type: 'final_output', sessionId: ds.session.sessionId,
+        turnId: TURN, lastUuid: 'auto_review_chats', content: 'review final answer' }, 'review', 0, resolve);
+    });
+    expect(result).toBe(true);
     expect(vi.mocked(sendMessage).mock.calls.map(call => call[1])).toEqual(['oc_selected']);
+    expect(sendUserMessage).not.toHaveBeenCalled();
+    expect(replyMessage).not.toHaveBeenCalled();
+  });
+
+  it('fails closed on a mixed route instead of delivering to either side', async () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'synthetic_secret', cliId: 'codex',
+      replyCardMode: 'unified', backendType: 'pty' } as any);
+    const ds = { larkAppId: APP, chatId: 'oc_execution', chatType: 'group', scope: 'thread',
+      workingDir: config.session.dataDir, currentTurnId: TURN,
+      session: { sessionId: 'auto_result_mixed', larkAppId: APP, chatId: 'oc_execution',
+        chatType: 'group', scope: 'thread', rootMessageId: 'om_execution', status: 'active',
+        title: 'review', createdAt: new Date().toISOString(), cliId: 'codex', backendType: 'pty',
+        scheduledRun: { taskId: 'abcdef12', runId: 'run_review', turnId: TURN,
+          resultDelivery: { users: ['ou_a'], chats: ['oc_selected'] } } },
+    } as DaemonSession;
+    activeSessions.set(sessionKey('om_execution', APP), ds);
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir,
+      getActiveCount: () => 1, closeSession: vi.fn() });
+    const result = await new Promise<boolean>(resolve => {
+      __testOnly_deliverFinalOutput(ds, { type: 'final_output', sessionId: ds.session.sessionId,
+        turnId: TURN, lastUuid: 'auto_review_mixed', content: 'review final answer' }, 'review', 0, resolve);
+    });
+    // The bridge exhausts its retries and reports non-ownership/non-delivery.
+    expect(result).toBe(false);
+    expect(sendUserMessage).not.toHaveBeenCalled();
+    expect(sendMessage).not.toHaveBeenCalled();
     expect(replyMessage).not.toHaveBeenCalled();
   });
 });
