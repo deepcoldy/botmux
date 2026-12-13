@@ -24,6 +24,10 @@ export type ScheduleManagementDecision =
   | { allowed: true; reason: ScheduleManagementAllowReason }
   | { allowed: false; reason: ScheduleManagementDenyReason };
 
+/** Internal outcome: the synchronous pass reached the membership step and
+ *  needs the (async) live member list before it can decide. */
+type SyncOutcome = ScheduleManagementDecision | { needMembers: true };
+
 export interface ScheduleManagementAuthorityDeps {
   canOperate: (
     appId: string,
@@ -51,9 +55,13 @@ export interface ScheduleManagementAuthorityDeps {
     chatType: 'group' | 'p2p',
   ) => boolean;
   listChatMemberOpenIds?: (chatId: string) => Promise<readonly string[]>;
-  /** Live talker policy for this actor and target chat. Omit in pure unit
-   *  tests when policy gating is not under test. */
-  talkerPolicyEnabled?: boolean;
+  /** Live talker policy for the task under evaluation. A boolean is used once
+   *  by pure unit tests; a getter is re-invoked on the post-wait revalidation so
+   *  a policy switch during the membership read is observed. */
+  talkerPolicyEnabled?: boolean | ((task: ScheduledTask) => boolean);
+  /** Re-read the current task after the membership await. The handler wires
+   *  this to the live scheduler read; without it the snapshot is used (tests). */
+  reloadTask?: (id: string) => ScheduledTask | undefined;
 }
 
 export interface ScheduleManagementBotSender {
@@ -77,19 +85,27 @@ function targetChatType(task: ScheduledTask): 'group' | 'p2p' {
   return task.chatType === 'p2p' ? 'p2p' : 'group';
 }
 
+function policyEnabled(
+  deps: ScheduleManagementAuthorityDeps,
+  task: ScheduledTask,
+): boolean | undefined {
+  const p = deps.talkerPolicyEnabled;
+  if (typeof p === 'function') return p(task);
+  return p;
+}
+
 /**
- * Task-level gate for `/schedule remove|enable|disable|run`.
- *
- * The outer command gate has already decided whether the caller may reach
- * `/schedule`. This gate narrows the id-addressed management verbs: bot
- * operators retain global management power, while a talk-only creator or
- * claimant must still hold a live identity in the task's target chat.
+ * Synchronous decision against one task generation. `members` is undefined on
+ * the first pass, which stops at the membership step with `needMembers`; the
+ * caller fetches the list and runs this again with the live list and a
+ * post-wait reloaded task.
  */
-export async function authorizeScheduleTaskManagement(
+function evaluateSync(
   input: AuthorizeScheduleTaskManagementInput,
-): Promise<ScheduleManagementDecision> {
-  const { appId, task, senderOpenId, senderUnionId, botSender, deps } = input;
-  if (!task) return { allowed: false, reason: 'task_not_found' };
+  task: ScheduledTask,
+  members: readonly string[] | undefined,
+): SyncOutcome {
+  const { appId, senderOpenId, senderUnionId, botSender, deps } = input;
   if (!appId) return { allowed: false, reason: 'actor_missing' };
 
   // Non-human senders reach the handler without a human open_id (the call site
@@ -133,7 +149,7 @@ export async function authorizeScheduleTaskManagement(
   }
 
   const talkerTask = isTalkerScheduledTask(task);
-  if (talkerTask && deps.talkerPolicyEnabled === false) {
+  if (talkerTask && policyEnabled(deps, task) === false) {
     return { allowed: false, reason: 'talker_policy_disabled' };
   }
 
@@ -143,12 +159,7 @@ export async function authorizeScheduleTaskManagement(
   }
 
   if (chatType === 'group' && deps.listChatMemberOpenIds) {
-    let members: readonly string[];
-    try {
-      members = await deps.listChatMemberOpenIds(task.chatId);
-    } catch {
-      return { allowed: false, reason: 'target_membership_unknown' };
-    }
+    if (members === undefined) return { needMembers: true };
     if (!members.includes(senderOpenId)) {
       return { allowed: false, reason: 'not_target_chat_member' };
     }
@@ -156,4 +167,59 @@ export async function authorizeScheduleTaskManagement(
 
   if (isClaimant && !isCreator) return { allowed: true, reason: 'claimant' };
   return { allowed: true, reason: talkerTask ? 'talker_creator' : 'creator' };
+}
+
+/**
+ * Task-level gate for `/schedule remove|enable|disable|run`.
+ *
+ * The outer command gate has already decided whether the caller may reach
+ * `/schedule`. This gate narrows the id-addressed management verbs: bot
+ * operators retain global management power, while a talk-only creator or
+ * claimant must still hold a live identity in the task's target chat.
+ *
+ * The membership read is the one network wait. After it resolves the gate
+ * re-reads the live task and re-runs the whole decision against that generation
+ * (and re-checks live policy/canTalk), so an ownership/claim/talk change
+ * during the wait cannot authorize the mutation. The handler calls the
+ * synchronous scheduler mutator immediately after this promise resolves with no
+ * further await, so the final check and the write run in one microtask drain.
+ */
+export async function authorizeScheduleTaskManagement(
+  input: AuthorizeScheduleTaskManagementInput,
+): Promise<ScheduleManagementDecision> {
+  const { task } = input;
+  if (!task) return { allowed: false, reason: 'task_not_found' };
+
+  const first = evaluateSync(input, task, undefined);
+  if (!('needMembers' in first)) return first;
+
+  let members: readonly string[];
+  try {
+    members = await input.deps.listChatMemberOpenIds!(task.chatId);
+  } catch {
+    return { allowed: false, reason: 'target_membership_unknown' };
+  }
+
+  // Revalidate against the current task generation after the network wait.
+  const fresh = input.deps.reloadTask ? input.deps.reloadTask(task.id) : task;
+  if (!fresh) return { allowed: false, reason: 'task_not_found' };
+
+  // The fetched roster belongs to the snapshot chat. If the target chat moved,
+  // read the roster for the fresh chat before deciding.
+  let freshMembers = members;
+  if (fresh.chatId !== task.chatId && input.deps.listChatMemberOpenIds) {
+    try {
+      freshMembers = await input.deps.listChatMemberOpenIds(fresh.chatId);
+    } catch {
+      return { allowed: false, reason: 'target_membership_unknown' };
+    }
+  }
+
+  const final = evaluateSync(input, fresh, freshMembers);
+  if ('needMembers' in final) {
+    // Supplying a member list should always resolve the membership step; this is
+    // a defensive fail-closed for an unexpected evaluator path.
+    return { allowed: false, reason: 'target_membership_unknown' };
+  }
+  return final;
 }

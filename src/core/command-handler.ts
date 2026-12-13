@@ -1445,21 +1445,6 @@ async function handleScheduleCommand(
     const task = scheduler.getRuntimeTask(id, larkAppId);
     if (!task) return 'not_found';
 
-    // The live talker policy is only meaningful for a human creator/claimant;
-    // identity-less callers are bots and are admitted by operate trust only.
-    let talkerPolicyEnabled: boolean | undefined;
-    if (senderOpenId) {
-      try {
-        const chatType = task.chatType === 'p2p' ? 'p2p' as const : 'group' as const;
-        talkerPolicyEnabled = effectiveTalkerSchedulePolicy(
-          talkerSchedulePolicy(getBot(larkAppId).config),
-          isAssistantOwnerOfChat(larkAppId, task.chatId, chatType, senderOpenId),
-        ).enabled;
-      } catch {
-        talkerPolicyEnabled = false;
-      }
-    }
-
     const decision = await authorizeScheduleTaskManagement({
       appId: larkAppId,
       task,
@@ -1467,14 +1452,36 @@ async function handleScheduleCommand(
       senderUnionId,
       botSender: managementBot,
       deps: {
-        canOperate: (appId, chatId, openId, unionId) =>
-          canOperate(appId, chatId, openId, unionId),
+        // The authority forwards the raw member union here, but that union is
+        // the human/member leg: feeding it to canOperate's teamBot/sibling legs
+        // would let a non-stamped sender (e.g. a sender_type='user' cross-ref
+        // peer whose union was learned as a bot) inherit operate trust the outer
+        // gate never granted. The outer human operate call uses an undefined
+        // bot-locked union; stamped bots go through canOperateBotSender below.
+        canOperate: (appId, chatId, openId) =>
+          canOperate(appId, chatId, openId, undefined),
         canOperateBotSender: (appId, chatId, openId, unionId, senderAppId) =>
           canOperateBotSender(appId, chatId, openId, unionId, senderAppId),
         canTalk: (chatId, openId, unionId, chatType) =>
           canTalk(larkAppId, chatId, openId, undefined, unionId, chatType),
         listChatMemberOpenIds: chatId => listChatMemberOpenIds(larkAppId, chatId),
-        talkerPolicyEnabled,
+        // Re-read the live policy on the post-membership revalidation so a
+        // switch during the member wait is observed (mirrors
+        // authorizeTalkerScheduleRun's second policy read).
+        talkerPolicyEnabled: (liveTask) => {
+          try {
+            const chatType = liveTask.chatType === 'p2p' ? 'p2p' as const : 'group' as const;
+            return effectiveTalkerSchedulePolicy(
+              talkerSchedulePolicy(getBot(larkAppId).config),
+              isAssistantOwnerOfChat(larkAppId, liveTask.chatId, chatType, senderOpenId),
+            ).enabled;
+          } catch {
+            return false;
+          }
+        },
+        // Close the read-after-wait TOCTOU: the authority re-reads the task
+        // generation after the membership await and re-runs the decision.
+        reloadTask: taskId => scheduler.getRuntimeTask(taskId, larkAppId),
       },
     });
     if (decision.allowed) return 'allowed';
@@ -6113,6 +6120,10 @@ export async function handleCommand(
         const scheduleArgs = message.content.replace(/^\/schedule\s*/, '');
         const chatId = ds?.chatId!;
         const scheduleSenderIsUser = message.senderType === 'user';
+        // Only a Feishu-stamped app/bot sender carries the bot-locked operate
+        // union/app evidence. A sender_type='user' cross-ref peer (even one
+        // learned as a bot) must stay on the narrowed human/member path.
+        const scheduleStampedBot = message.senderType === 'app' || message.senderType === 'bot';
         await handleScheduleCommand(
           scheduleArgs, rootId, chatId, deps, larkAppId,
           // Non-human senders (bots, and anything else Lark reports as an app)
@@ -6124,9 +6135,9 @@ export async function handleCommand(
           scheduleSenderIsUser ? message.senderUnionId : undefined,
           // The management gate still needs the Lark-stamped bot identity to
           // distinguish operate-trusted bots from talk-only chat-leg senders.
-          scheduleSenderIsUser
-            ? undefined
-            : { openId: message.senderId || undefined, unionId: message.senderUnionId, appId: message.senderAppId },
+          scheduleStampedBot
+            ? { openId: message.senderId || undefined, unionId: message.senderUnionId, appId: message.senderAppId }
+            : undefined,
         );
         logger.info(`[${logTag}] Schedule command handled`);
         break;

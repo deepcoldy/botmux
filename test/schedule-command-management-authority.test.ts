@@ -48,6 +48,7 @@ interface HarnessOptions {
   senderUnionId?: string;
   botSender?: { openId?: string; unionId?: string; appId?: string };
   canOperateBotSender?: () => boolean;
+  listMembers?: () => Promise<readonly string[]>;
 }
 
 function runCommand(args: string, options: HarnessOptions = {}) {
@@ -73,7 +74,9 @@ function runCommand(args: string, options: HarnessOptions = {}) {
     canOperate: vi.fn(options.canOperate ?? (() => false)),
     canOperateBotSender,
     canTalk: vi.fn(options.canTalk ?? (() => true)),
-    listChatMemberOpenIds: vi.fn(async () => options.members ?? [CREATOR.openId]),
+    listChatMemberOpenIds: vi.fn(
+      options.listMembers ?? (async () => options.members ?? [CREATOR.openId]),
+    ),
   };
   const handlerFactory = new Function('scope', `with(scope){${code}}`) as (
     scope: Record<string, unknown>,
@@ -192,6 +195,34 @@ describe('handleScheduleCommand task-level management gate', () => {
     const h = runCommand('remove task1', { senderOpenId: undefined, senderUnionId: undefined });
     await h.promise;
     expect(h.scheduler.removeTask).not.toHaveBeenCalled();
+    expect(h.reply).toHaveBeenCalledWith('om_root', 'schedule.management_forbidden', undefined, APP);
+  });
+
+  it('does not forward the raw member union into the human operate predicate', async () => {
+    // Regression for the new-topic cross-ref peer case: the raw union is the
+    // member leg, never a bot-trust operate credential. The production adapter
+    // must call canOperate with an undefined bot-locked union (matching the
+    // outer gate's teamTrustUnionId for non-stamped senders).
+    const h = runCommand('remove task1', { senderUnionId: CREATOR.unionId });
+    await h.promise;
+    expect(h.scope.canOperate).toHaveBeenCalledWith(APP, CHAT, CREATOR.openId, undefined);
+  });
+
+  it('does not mutate when ownership changes during the membership wait', async () => {
+    const mutable = task();
+    let releaseMembers: (members: readonly string[]) => void = () => {};
+    const members = new Promise<readonly string[]>(resolve => { releaseMembers = resolve; });
+    const h = runCommand('disable task1', {
+      task: mutable,
+      listMembers: () => members,
+    });
+    await vi.waitFor(() => expect(h.scope.listChatMemberOpenIds).toHaveBeenCalled());
+    // Ownership transfers while the member query is in flight.
+    mutable.ownerOpenId = 'ou_bob';
+    mutable.ownerUnionId = 'on_bob';
+    releaseMembers([CREATOR.openId]);
+    await h.promise;
+    expect(h.scheduler.disableTask).not.toHaveBeenCalled();
     expect(h.reply).toHaveBeenCalledWith('om_root', 'schedule.management_forbidden', undefined, APP);
   });
 });

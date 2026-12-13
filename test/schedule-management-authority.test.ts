@@ -174,4 +174,60 @@ describe('authorizeScheduleTaskManagement', () => {
       appId: APP, task: task(), deps: deps(),
     })).resolves.toEqual({ allowed: false, reason: 'actor_missing' });
   });
+
+  it('revalidates ownership against a task reloaded after the membership wait (TOCTOU)', async () => {
+    const snapshot = task();
+    const fresh = task({ ownerOpenId: 'ou_bob', ownerUnionId: 'on_bob' });
+    let releaseMembers: (members: readonly string[]) => void = () => {};
+    const members = new Promise<readonly string[]>(resolve => { releaseMembers = resolve; });
+    const reloadTask = vi.fn(() => fresh);
+    const decisionP = authorizeScheduleTaskManagement({
+      appId: APP, task: snapshot, senderOpenId: CREATOR.openId, senderUnionId: CREATOR.unionId,
+      deps: deps({ listChatMemberOpenIds: () => members, reloadTask }),
+    });
+    releaseMembers([CREATOR.openId]);
+    await expect(decisionP).resolves.toEqual({ allowed: false, reason: 'identity_mismatch' });
+    expect(reloadTask).toHaveBeenCalledWith('task1');
+  });
+
+  it('allows when the reloaded task still matches the actor', async () => {
+    const fresh = task();
+    const reloadTask = vi.fn(() => fresh);
+    await expect(authorizeScheduleTaskManagement({
+      appId: APP, task: task(), senderOpenId: CREATOR.openId, senderUnionId: CREATOR.unionId,
+      deps: deps({ reloadTask }),
+    })).resolves.toEqual({ allowed: true, reason: 'creator' });
+  });
+
+  it('rechecks live canTalk after the membership wait', async () => {
+    let talkAllowed = true;
+    let releaseMembers: (members: readonly string[]) => void = () => {};
+    const members = new Promise<readonly string[]>(resolve => { releaseMembers = resolve; });
+    const decisionP = authorizeScheduleTaskManagement({
+      appId: APP, task: task(), senderOpenId: CREATOR.openId, senderUnionId: CREATOR.unionId,
+      deps: deps({
+        canTalk: vi.fn(() => talkAllowed),
+        listChatMemberOpenIds: () => members,
+      }),
+    });
+    talkAllowed = false; // revoked while the member query is in flight
+    releaseMembers([CREATOR.openId]);
+    await expect(decisionP).resolves.toEqual({ allowed: false, reason: 'target_talk_forbidden' });
+  });
+
+  it('rechecks a live talker-policy getter after the membership wait', async () => {
+    let policyEnabled = true;
+    let releaseMembers: (members: readonly string[]) => void = () => {};
+    const members = new Promise<readonly string[]>(resolve => { releaseMembers = resolve; });
+    const decisionP = authorizeScheduleTaskManagement({
+      appId: APP, task: task({ ownerAccess: 'talk' }), senderOpenId: CREATOR.openId, senderUnionId: CREATOR.unionId,
+      deps: deps({
+        talkerPolicyEnabled: () => policyEnabled,
+        listChatMemberOpenIds: () => members,
+      }),
+    });
+    policyEnabled = false; // switched off during the wait
+    releaseMembers([CREATOR.openId]);
+    await expect(decisionP).resolves.toEqual({ allowed: false, reason: 'talker_policy_disabled' });
+  });
 });
