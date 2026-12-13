@@ -181,6 +181,33 @@ describe('TMates Managed Agent', () => {
     expect(events).not.toContainEqual(expect.objectContaining({ code: 'tmates_create_unknown' }));
   });
 
+  it.each([
+    ['bun', Object.assign(new TypeError('self signed certificate'), { code: 'DEPTH_ZERO_SELF_SIGNED_CERT' })],
+    ['node', Object.assign(new TypeError('fetch failed'), {
+      cause: Object.assign(new Error('self-signed certificate'), { code: 'DEPTH_ZERO_SELF_SIGNED_CERT' }),
+    })],
+    ['expired', Object.assign(new Error('certificate has expired'), { code: 'CERT_HAS_EXPIRED' })],
+  ])('classifies a pre-send TLS failure (%s) as failed, not an ambiguous wedge', async (_runtime, tlsError) => {
+    await send(turn, tlsError);
+    expect(events.at(-1)).toMatchObject({ type: 'failure', status: 'failed', code: 'tmates_network' });
+    expect(snapshot().providerState?.creating).toBeUndefined();
+    answers.push({ id: '123' }, waiting);
+    await send(follow);
+    expect(paths().filter(p => p === '/run/create')).toHaveLength(2);
+    expect(finals()).toEqual(['first']);
+  });
+
+  it('closes after a provably unsent create failure instead of staying fenced', async () => {
+    const tls = Object.assign(new TypeError('fetch failed'), {
+      cause: Object.assign(new Error('self-signed'), { code: 'DEPTH_ZERO_SELF_SIGNED_CERT' }),
+    });
+    await send(turn, tls);
+    expect(events.at(-1)).toMatchObject({ status: 'failed' });
+    await send(cancel);
+    expect(events.at(-1)).toMatchObject({ type: 'status', status: 'closed' });
+    expect(paths().filter(p => p === '/run/stop' || p === '/run/exit')).toHaveLength(0);
+  });
+
   it('keeps an unclassified create failure ambiguous (possible send) even on retry', async () => {
     await send(turn, new Error('socket hung after send'));
     expect(events.at(-1)).toMatchObject({ status: 'ambiguous', code: 'tmates_create_unknown' });

@@ -54,19 +54,26 @@ export function digest(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-// Connect/DNS failures happen before a byte reaches the gateway, so the write is
-// provably not applied. Bun surfaces the code on the error itself; Node's fetch
-// wraps it as `TypeError: fetch failed` with `cause.code`. Timeouts, resets and
+// These failures occur before the HTTP request is written: connect/DNS errors,
+// and TLS certificate verification (the handshake aborts before the request
+// bytes are sent). Bun surfaces the code on the error itself; Node's fetch wraps
+// it as `TypeError: fetch failed` with `cause.code`. Timeouts, resets and
 // aborts are excluded because the request may already have been sent.
 const PRE_SEND_NETWORK_CODES = new Set([
   'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'EACCES', 'EPERM',
 ]);
+const PRE_SEND_CODE_PREFIXES = [
+  'CERT_', 'DEPTH_ZERO_', 'SELF_SIGNED_CERT', 'ERR_TLS_CERT_', 'UNABLE_TO_VERIFY', 'UNABLE_TO_GET_ISSUER',
+];
 
 export function isProvablyUnsentNetworkError(error: unknown): boolean {
   let current: unknown = error;
   for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth += 1) {
     const code = (current as { code?: unknown }).code;
-    if (typeof code === 'string' && PRE_SEND_NETWORK_CODES.has(code)) return true;
+    if (typeof code === 'string'
+        && (PRE_SEND_NETWORK_CODES.has(code) || PRE_SEND_CODE_PREFIXES.some(prefix => code.startsWith(prefix)))) {
+      return true;
+    }
     current = (current as { cause?: unknown }).cause;
   }
   return false;
