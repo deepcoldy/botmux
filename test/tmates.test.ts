@@ -153,12 +153,25 @@ describe('TMates Managed Agent', () => {
   });
 
   it.each([undefined, { ...actor, senderType: 'bot' }, { ...actor, requestLarkAppId: 'cli_else' },
-    { ...actor, requestUserOpenId: 'ou_else' }, { ...actor, source: 'schedule_creator' }] as const)(
+    { ...actor, requestUserOpenId: 'ou_else' }, { ...actor, source: 'schedule_creator' },
+    { ...actor, taskId: 'task_1' },
+    { ...actor, taskContinuation: { appId: 'cli_test', openId: 'ou_test', sourceSessionId: 's1', sourceTurnId: 'om_1' } }] as const)(
     'rejects an unbound caller %j before contacting the agent', async trustedCaller => {
       await send({ ...turn, trustedCaller });
       expect(requests).toEqual([]);
       expect(events.at(-1)).toMatchObject({ type: 'failure', requestId: turn.requestId, code: 'tmates_caller' });
     });
+
+  it('refuses a detail snapshot that belongs to another run or agent', async () => {
+    const client = new TMatesClient(() => profile);
+    answers.push({ id: '999', managedAgentId: '42', displayStatus: 'WAITING', data: { messages: [] } });
+    await expect(client.detail('123')).rejects.toMatchObject({ code: 'tmates_mismatch' });
+    answers.push({ id: '123', managedAgentId: '77', displayStatus: 'WAITING', data: { messages: [] } });
+    await expect(client.detail('123')).rejects.toMatchObject({ code: 'tmates_mismatch' });
+    answers.push({ id: '123', managedAgentId: '42', managedAgentVersionId: '9', displayStatus: 'WAITING', data: { messages: [] } });
+    const pinned = new TMatesClient(() => ({ ...profile, managedAgentVersionId: '8' }));
+    await expect(pinned.detail('123')).rejects.toMatchObject({ code: 'tmates_mismatch' });
+  });
 
   it('creates muted, reattaches after death, skips notices and follows up once after a stale WAITING and queue', async () => {
     await send(turn, { id: '123' }, detail('PREPARE', []));
