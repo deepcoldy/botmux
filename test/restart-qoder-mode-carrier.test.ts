@@ -149,16 +149,19 @@ describe('commitAdoptedQoderStartupMode', () => {
     expect(d.session.qoderStartupMode).toBeUndefined();
   });
 
-  it('does not throw and never rolls back to the older less-safe authority on write failure', () => {
-    vi.spyOn(sessionStoreMod, 'updateSession').mockImplementation(() => { throw new Error('sqlite busy'); });
+  it('does not throw and never rolls a safer accepted baseline back to yolo on confirm write failure', () => {
+    // Stage write succeeds (durable intent), the confirm write then fails.
+    const update = vi.spyOn(sessionStoreMod, 'updateSession');
+    update.mockImplementation(() => undefined as any);
     const d = ds();
     d.session.qoderStartupMode = 'yolo';
-    // The adoption IPC was already accepted. A durability write failure must not
-    // surface as a delivery failure, and must NOT restore yolo as the authority.
-    expect(() => confirmAdoptedQoderStartupMode(d, 'acceptEdits')).not.toThrow();
+    const seq = stageQoderStartupModeIntent(d, 'acceptEdits');
+    update.mockImplementation(() => { throw new Error('sqlite busy'); });
+    expect(() => confirmAdoptedQoderStartupMode(d, 'acceptEdits', seq)).not.toThrow();
+    // Optimistic baseline stays the safer mode...
     expect(d.session.qoderStartupMode).toBe('acceptEdits');
-    // Retained as pending so a restart merges to the stricter acceptEdits.
-    expect(d.session.qoderStartupModePending).toBe('acceptEdits');
+    // ...and the staged intent remains as the durable fail-closed authority.
+    expect(d.session.qoderStartupModeIntents?.some(i => i.id === seq && i.mode === 'acceptEdits')).toBe(true);
     expect(sessionQoderStartupAuthority(d)).toBe('acceptEdits');
   });
 
@@ -199,28 +202,53 @@ describe('Qoder startup pending/confirmed safety state machine', () => {
     expect(mergeQoderStartupAuthority('dontAsk', undefined)).toBe('dontAsk');
   });
 
-  it('stages a durable pending intent and confirms it at the receipt boundary', () => {
+  it('stages a durable intent and confirms it by token at the receipt boundary', () => {
     const update = vi.spyOn(sessionStoreMod, 'updateSession').mockImplementation(() => undefined as any);
     const d = ds({ qoderStartupMode: 'yolo' });
-    stageQoderStartupModeIntent(d, 'acceptEdits');
-    expect(d.session.qoderStartupModePending).toBe('acceptEdits');
-    // Even before confirm, the recovery authority is the safer pending value.
+    const id = stageQoderStartupModeIntent(d, 'acceptEdits');
+    expect(d.session.qoderStartupModeIntents).toEqual([{ id, mode: 'acceptEdits' }]);
+    // Even before confirm, the recovery authority is the safer intent.
     expect(sessionQoderStartupAuthority(d)).toBe('acceptEdits');
-    confirmAdoptedQoderStartupMode(d, 'acceptEdits');
+    confirmAdoptedQoderStartupMode(d, 'acceptEdits', id);
     expect(d.session.qoderStartupMode).toBe('acceptEdits');
-    expect(d.session.qoderStartupModePending).toBeUndefined();
+    expect(d.session.qoderStartupConfirmedSeq).toBe(id);
+    expect(d.session.qoderStartupModeIntents).toEqual([]);
     expect(sessionQoderStartupAuthority(d)).toBe('acceptEdits');
     expect(update).toHaveBeenCalledTimes(2);
   });
 
-  it('discards a pending intent on terminal/aborted delivery without touching confirmed', () => {
+  it('discards all intents on the no-token compat seam without touching confirmed', () => {
     vi.spyOn(sessionStoreMod, 'updateSession').mockImplementation(() => undefined as any);
     const d = ds({ qoderStartupMode: 'acceptEdits' });
     stageQoderStartupModeIntent(d, 'yolo');
     expect(sessionQoderStartupAuthority(d)).toBe('acceptEdits');
     discardQoderStartupModeIntent(d);
-    expect(d.session.qoderStartupModePending).toBeUndefined();
+    expect(d.session.qoderStartupModeIntents).toEqual([]);
     expect(d.session.qoderStartupMode).toBe('acceptEdits');
+  });
+
+  it('multi-intent: overlapping safe + permissive intents merge to the strictest', () => {
+    vi.spyOn(sessionStoreMod, 'updateSession').mockImplementation(() => undefined as any);
+    const d = ds({ qoderStartupMode: 'yolo' });
+    const safeId = stageQoderStartupModeIntent(d, 'acceptEdits');
+    const looseId = stageQoderStartupModeIntent(d, 'yolo');
+    expect(sessionQoderStartupAuthority(d)).toBe('acceptEdits');
+    // The newer permissive operation is provably never sent: discard only it.
+    discardQoderStartupModeIntent(d, looseId);
+    expect(d.session.qoderStartupModeIntents).toEqual([{ id: safeId, mode: 'acceptEdits' }]);
+    expect(sessionQoderStartupAuthority(d)).toBe('acceptEdits');
+    // The older safe operation's late receipt still settles by its own token.
+    confirmAdoptedQoderStartupMode(d, 'acceptEdits', safeId);
+    expect(d.session.qoderStartupMode).toBe('acceptEdits');
+    expect(d.session.qoderStartupModeIntents).toEqual([]);
+  });
+
+  it('multi-intent: a newer permissive stage cannot overwrite an older safe intent', () => {
+    vi.spyOn(sessionStoreMod, 'updateSession').mockImplementation(() => undefined as any);
+    const d = ds({ qoderStartupMode: 'yolo' });
+    stageQoderStartupModeIntent(d, 'acceptEdits');
+    stageQoderStartupModeIntent(d, 'yolo');
+    expect(sessionQoderStartupAuthority(d)).toBe('acceptEdits');
   });
 
   it('CAS: a late same-generation init receipt cannot overwrite a newer safer restart', () => {
@@ -240,24 +268,39 @@ describe('Qoder startup pending/confirmed safety state machine', () => {
     expect(sessionQoderStartupAuthority(d)).toBe('acceptEdits');
   });
 
-  it('CAS: a stale discard cannot remove a newer adoption pending', () => {
+  it('token-scoped discard removes only that intent and preserves overlapping ones', () => {
     vi.spyOn(sessionStoreMod, 'updateSession').mockImplementation(() => undefined as any);
     const d = ds({ qoderStartupMode: 'acceptEdits' });
     const oldSeq = stageQoderStartupModeIntent(d, 'yolo');
     const newSeq = stageQoderStartupModeIntent(d, 'acceptEdits');
     discardQoderStartupModeIntent(d, oldSeq);
-    expect(d.session.qoderStartupModePending).toBe('acceptEdits');
+    expect(d.session.qoderStartupModeIntents).toEqual([{ id: newSeq, mode: 'acceptEdits' }]);
     discardQoderStartupModeIntent(d, newSeq);
-    expect(d.session.qoderStartupModePending).toBeUndefined();
+    expect(d.session.qoderStartupModeIntents).toEqual([]);
   });
 
-  it('mandatory stage: a durable write failure throws and rolls pending back (caller aborts send)', () => {
+  it('mandatory stage: a durable write failure throws and rolls the intent/counter back', () => {
     vi.spyOn(sessionStoreMod, 'updateSession').mockImplementation(() => { throw new Error('sqlite busy'); });
     const d = ds({ qoderStartupMode: 'yolo' });
     expect(() => stageQoderStartupModeIntent(d, 'acceptEdits')).toThrow('sqlite busy');
-    // In-memory pending restored to its prior value; no unsafe intent staged.
-    expect(d.session.qoderStartupModePending).toBeUndefined();
+    // No intent left behind; the counter rolls back to its pre-stage value (0).
+    expect(d.session.qoderStartupModeIntents ?? []).toEqual([]);
+    expect(d.session.qoderStartupIntentSeq ?? 0).toBe(0);
     expect(d.session.qoderStartupMode).toBe('yolo');
+  });
+
+  it('keeps an older safe intent after a newer intent is staged then discarded', () => {
+    vi.spyOn(sessionStoreMod, 'updateSession').mockImplementation(() => undefined as any);
+    const d = ds({ qoderStartupMode: 'yolo' });
+    const safeId = stageQoderStartupModeIntent(d, 'acceptEdits');
+    const looseId = stageQoderStartupModeIntent(d, 'yolo');
+    // Newer operation is definitively aborted (e.g. pre-send rejection).
+    discardQoderStartupModeIntent(d, looseId);
+    expect(sessionQoderStartupAuthority(d)).toBe('acceptEdits');
+    // Older safe receipt still settles by its token even though it is not latest.
+    confirmAdoptedQoderStartupMode(d, 'acceptEdits', safeId);
+    expect(d.session.qoderStartupMode).toBe('acceptEdits');
+    expect(sessionQoderStartupAuthority(d)).toBe('acceptEdits');
   });
 
   it('allocates monotonic identities across repeated stages', () => {

@@ -12740,14 +12740,21 @@ export function qoderForkInitFields(
 
 /**
  * The mode a daemon restart / cold refork may safely use for this session: the
- * last confirmed authority merged with any still-unconfirmed dispatch intent.
+ * strictest of the last confirmed authority and EVERY outstanding adoption
+ * intent (plus a legacy single pending slot). Multiple overlapping dispatches
+ * each keep their own token, so settling or discarding one never erases another.
  * The merge is fail-closed toward the stricter mode, so a write failure or an
- * undelivered permissive init can never resurrect an older yolo authority.
+ * undelivered permissive intent can never resurrect an older yolo authority.
  */
 export function sessionQoderStartupAuthority(
   ds: DaemonSession,
 ): import('../services/qoder-permission-mode.js').QoderPermissionMode | undefined {
-  return mergeQoderStartupAuthority(ds.session.qoderStartupMode, ds.session.qoderStartupModePending);
+  const intentModes = (ds.session.qoderStartupModeIntents ?? []).map(i => i.mode);
+  return mergeQoderStartupAuthority(
+    ds.session.qoderStartupMode,
+    ds.session.qoderStartupModePending,
+    ...intentModes,
+  );
 }
 
 function persistQoderSessionBestEffort(ds: DaemonSession, what: string): void {
@@ -12755,7 +12762,7 @@ function persistQoderSessionBestEffort(ds: DaemonSession, what: string): void {
     sessionStore.updateSession(ds.session);
   } catch (error) {
     // Used only for best-effort cleanup writes whose failure cannot change the
-    // safety decision (a durable pending already exists or nothing was staged).
+    // safety decision (a durable intent already exists or nothing was staged).
     logger.warn(
       `[${tag(ds)}] Failed to persist Qoder startup-mode ${what}: `
       + `${error instanceof Error ? error.message : String(error)}`,
@@ -12763,94 +12770,116 @@ function persistQoderSessionBestEffort(ds: DaemonSession, what: string): void {
   }
 }
 
-/** Allocate the next monotonic launch/adoption identity for this session. */
-function nextQoderAdoptionSeq(ds: DaemonSession): number {
-  const seq = (ds.qoderStartupAdoptionSeq ?? 0) + 1;
-  ds.qoderStartupAdoptionSeq = seq;
-  return seq;
+function qoderIntentList(ds: DaemonSession): NonNullable<DaemonSession['session']['qoderStartupModeIntents']> {
+  if (!Array.isArray(ds.session.qoderStartupModeIntents)) ds.session.qoderStartupModeIntents = [];
+  return ds.session.qoderStartupModeIntents;
 }
 
 /**
- * Stage the mode about to be dispatched as a durable `pending` intent BEFORE the
- * IPC send, and return its monotonic adoption identity.
+ * Stage the mode about to be dispatched as a durable outstanding intent BEFORE
+ * the IPC send, and return its persisted monotonic adoption identity. Every
+ * overlap keeps its own entry; the single-slot overwrite bug is gone.
  *
- * This pending write is a MANDATORY precondition of sending a mode-bearing IPC:
- * if it cannot be persisted, the caller must abort before `send()` — otherwise a
- * later confirm-write failure or daemon restart could leave only the older,
- * less-safe durable authority. On failure the in-memory pending is restored and
- * the error is rethrown into the caller's pre-send abort path.
- *
- * The pending value is never trusted as a raw launch authority —
- * {@link sessionQoderStartupAuthority} merges it toward the stricter mode.
+ * This write is a MANDATORY precondition of sending a mode-bearing IPC: if it
+ * cannot be persisted, the caller must abort before `send()` — otherwise a later
+ * confirm-write failure or daemon restart could leave only the older, less-safe
+ * durable authority. On failure the counter/list are rolled back and the error
+ * is rethrown into the caller's pre-send abort path.
  */
 export function stageQoderStartupModeIntent(
   ds: DaemonSession,
   mode: import('../services/qoder-permission-mode.js').QoderPermissionMode | null | undefined,
 ): number {
-  const pending = mode ?? undefined;
-  const seq = nextQoderAdoptionSeq(ds);
-  const previousPending = ds.session.qoderStartupModePending;
-  ds.session.qoderStartupModePending = pending;
+  const intentMode = mode ?? null;
+  const previousSeq = ds.session.qoderStartupIntentSeq ?? 0;
+  const id = previousSeq + 1;
+  const intents = qoderIntentList(ds);
+  const previousIntents = intents.slice();
+  ds.session.qoderStartupIntentSeq = id;
+  intents.push({ id, mode: intentMode });
   try {
     sessionStore.updateSession(ds.session);
   } catch (error) {
-    ds.session.qoderStartupModePending = previousPending;
+    ds.session.qoderStartupIntentSeq = previousSeq;
+    ds.session.qoderStartupModeIntents = previousIntents;
     throw error;
   }
-  return seq;
+  return id;
 }
 
 /**
- * Promote a dispatched mode to the CONFIRMED authority at the real delivery
- * boundary (worker receipt / accepted restart / accepted parked message).
- * `null`/undefined clears the stamp.
+ * Settle one staged intent at the real delivery boundary (worker receipt /
+ * accepted restart / accepted parked message). The intent is removed by token;
+ * other outstanding intents are untouched. The confirmed baseline advances only
+ * for the highest confirmed identity, so an older late receipt can never
+ * downgrade a newer adoption (same-generation ABA included).
  *
- * `identity` is the token returned by the matching {@link stageQoderStartupModeIntent}.
- * A stale identity (an older init/restart whose late receipt arrives after a
- * newer adoption) is ignored via CAS, so an out-of-order same-generation receipt
- * cannot overwrite a newer safer mode.
- *
- * On a session-write failure we must NOT roll back to the previous authority:
- * that can be the older, less-safe value the new adoption just replaced. The
- * stage already durably wrote `pending=next`; retain it in memory so a restart
- * still resolves to the stricter intent. Never throws into the delivery path.
+ * On a session-write failure the in-memory settlement is rolled back: the intent
+ * was durably staged, so the disk still protects the stricter authority. Never
+ * throws into the delivery path.
  */
 export function confirmAdoptedQoderStartupMode(
   ds: DaemonSession,
   mode?: import('../services/qoder-permission-mode.js').QoderPermissionMode | null,
   identity?: number,
 ): void {
-  if (identity !== undefined && ds.qoderStartupAdoptionSeq !== identity) return;
-  const next = (mode === undefined ? ds.session.qoderStartupModePending : mode) ?? undefined;
-  if (ds.session.qoderStartupMode === next && ds.session.qoderStartupModePending === undefined) return;
-  ds.session.qoderStartupMode = next;
-  ds.session.qoderStartupModePending = undefined;
+  const intents = qoderIntentList(ds);
+  const idx = identity === undefined ? -1 : intents.findIndex(i => i.id === identity);
+  const storedMode = idx >= 0 ? intents[idx].mode : undefined;
+  const settledIntent = idx >= 0 ? intents[idx] : undefined;
+  const next = (mode === undefined ? storedMode : mode) ?? undefined;
+  const prevConfirmedSeq = ds.session.qoderStartupConfirmedSeq ?? 0;
+  const shouldAdvanceConfirmed = identity === undefined || identity > prevConfirmedSeq;
+
+  // Nothing to settle and no baseline advancement -> avoid a redundant write.
+  if (idx < 0
+    && !(shouldAdvanceConfirmed && ds.session.qoderStartupMode !== next)) {
+    return;
+  }
+
+  if (idx >= 0) intents.splice(idx, 1);
+  if (shouldAdvanceConfirmed) {
+    // Optimistic advancement. If this write fails, the matching intent was
+    // durably staged earlier and remains on disk; re-add it in memory so the
+    // strictest merge stays conservative. Never roll the baseline back to yolo.
+    ds.session.qoderStartupMode = next;
+    ds.session.qoderStartupConfirmedSeq = identity ?? Math.max(prevConfirmedSeq, 0);
+  }
   try {
     sessionStore.updateSession(ds.session);
   } catch (error) {
-    ds.session.qoderStartupMode = next;
-    ds.session.qoderStartupModePending = next;
+    if (settledIntent && !intents.some(i => i.id === settledIntent.id)) {
+      intents.push(settledIntent);
+      intents.sort((a, b) => a.id - b.id);
+    }
     logger.warn(
       `[${tag(ds)}] Failed to confirm adopted Qoder startup mode `
-      + `(${String(next)}); retained it as pending: `
+      + `(${String(next)}); staged intent remains durable: `
       + `${error instanceof Error ? error.message : String(error)}`,
     );
   }
 }
 
 /**
- * Drop an unconfirmed intent ONLY for a provably never-sent adoption — a
- * pre-send rejection or a bootstrap abort before the dispatch closure ran.
- * `identity` CAS ensures a newer adoption is never discarded.
+ * Drop ONE outstanding intent by token ONLY for a provably never-sent adoption
+ * — a pre-send rejection or a bootstrap abort before the dispatch closure ran.
+ * Other intents (including an older safe one) are preserved. With no identity,
+ * all intents are cleared (compat/test seam).
  *
  * Ambiguous outcomes (IPC/receipt timeout, callback error, worker exit after the
  * message was enqueued) must NOT call this: the delivery may have happened, and
- * the fail-closed pending must survive for the stricter merge.
+ * the fail-closed intent must survive for the strictest merge.
  */
 export function discardQoderStartupModeIntent(ds: DaemonSession, identity?: number): void {
-  if (identity !== undefined && ds.qoderStartupAdoptionSeq !== identity) return;
-  if (ds.session.qoderStartupModePending === undefined) return;
-  ds.session.qoderStartupModePending = undefined;
+  const intents = qoderIntentList(ds);
+  if (identity === undefined) {
+    if (intents.length === 0) return;
+    ds.session.qoderStartupModeIntents = [];
+  } else {
+    const next = intents.filter(i => i.id !== identity);
+    if (next.length === intents.length) return;
+    ds.session.qoderStartupModeIntents = next;
+  }
   persistQoderSessionBestEffort(ds, 'intent discard');
 }
 

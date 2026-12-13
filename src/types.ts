@@ -1587,12 +1587,22 @@ export interface Session {
    *  does not reset a CLI-pinned session to legacy yolo. Distinct from qoderMode
    *  (runtime /mode override). */
   qoderStartupMode?: import('./services/qoder-permission-mode.js').QoderPermissionMode;
-  /** Qoder startup mode staged for a dispatch that has not yet been confirmed by
-   *  the worker receipt/restart acceptance. Fail-closed: when present, recovery
-   *  resolves the stricter of this intent and the last confirmed
-   *  {@link qoderStartupMode}, so an undelivered or unconfirmed more-permissive
-   *  (e.g. yolo) intent can never become the recovery authority. Cleared once
-   *  the adoption is durably confirmed. */
+  /** Monotonic counter backing {@link qoderStartupModeIntents} ids. Persisted so
+   *  intent identities stay ordered and unique across a daemon restart. */
+  qoderStartupIntentSeq?: number;
+  /** Seq of the adoption that last advanced {@link qoderStartupMode}; a stale
+   *  late receipt for an older intent must not downgrade the confirmed mode. */
+  qoderStartupConfirmedSeq?: number;
+  /** All outstanding Qoder startup intents (staged but not yet settled by a real
+   *  delivery receipt or a definitive pre-send abort). Multiple overlapping
+   *  adoptions are kept independently: settling one token never erases another.
+   *  Recovery resolves the strictest of the confirmed mode and every intent. */
+  qoderStartupModeIntents?: Array<{
+    id: number;
+    mode: import('./services/qoder-permission-mode.js').QoderPermissionMode | null;
+  }>;
+  /** Legacy single pending slot from earlier review builds. Read only as a
+   *  fallback merge input; new writes use {@link qoderStartupModeIntents}. */
   qoderStartupModePending?: import('./services/qoder-permission-mode.js').QoderPermissionMode;
   /** Last explicit preference edit, only recorded while terminal writeback is enabled. */
   terminalEffortPreferenceEdit?: { atMs: number; source: 'explicit' | 'terminal'; requestedAtMs?: number; enableEpoch?: number; nativeSessionId?: string; nativeModel?: string; nativeEffort?: string; nativeSnapshotHash?: string };

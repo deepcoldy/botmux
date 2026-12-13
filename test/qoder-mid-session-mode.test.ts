@@ -21,6 +21,9 @@ import {
   requestSessionRestart,
   restorePersistedQoderModeIfNeeded,
   sessionQoderStartupAuthority,
+  stageQoderStartupModeIntent,
+  discardQoderStartupModeIntent,
+  confirmAdoptedQoderStartupMode,
   setActiveSessionsRegistry,
   updateQoderMode,
 } from '../src/core/worker-pool.js';
@@ -999,8 +1002,11 @@ describe('worker-pool updateQoderMode, persistence, SSE sync, /mode command & /s
     setActiveSessionsRegistry(new Map([[sessionKey(rootId, app), ds]]));
     const realUpdate = store.updateSession.bind(store);
     vi.spyOn(store, 'updateSession').mockImplementation((s: any) => {
-      // Fail the stage write once the pending intent is present.
-      if (s && s.qoderStartupModePending === 'acceptEdits') throw new Error('injected_disk_full');
+      // Fail the stage write once the acceptEdits intent is present.
+      if (Array.isArray(s?.qoderStartupModeIntents)
+        && s.qoderStartupModeIntents.some((i: any) => i.mode === 'acceptEdits')) {
+        throw new Error('injected_disk_full');
+      }
       return realUpdate(s);
     });
     try {
@@ -1011,14 +1017,36 @@ describe('worker-pool updateQoderMode, persistence, SSE sync, /mode command & /s
         .filter((msg: any) => msg?.type === 'restart');
       // Mandatory stage failed: the mode-bearing restart must never be sent.
       expect(restartCalls).toHaveLength(0);
-      // In-memory pending rolled back; the durable authority stays the old row.
-      expect(ds.session.qoderStartupModePending).toBeUndefined();
+      // Intent/counter rolled back; the durable authority stays the old row.
+      expect(ds.session.qoderStartupModeIntents ?? []).toEqual([]);
       const fresh = store.getSessionFresh(ds.session.sessionId)!;
       expect(fresh.qoderStartupMode).toBe('yolo');
       expect(fresh.qoderStartupModePending).toBeUndefined();
     } finally {
       setActiveSessionsRegistry(undefined);
     }
+  });
+
+  it('keeps overlapping intents across a SQLite reload and settles the older token', () => {
+    const { ds } = makeQoderSession();
+    ds.session.qoderStartupMode = 'yolo';
+    store.updateSession(ds.session);
+    const safeId = stageQoderStartupModeIntent(ds, 'acceptEdits');
+    const looseId = stageQoderStartupModeIntent(ds, 'yolo');
+    // The newer permissive operation is provably never sent.
+    discardQoderStartupModeIntent(ds, looseId);
+
+    // Simulate daemon restart: reload the row from SQLite.
+    const reloaded = store.getSessionFresh(ds.session.sessionId)!;
+    expect(reloaded.qoderStartupModeIntents?.map(i => i.id)).toEqual([safeId]);
+    expect(sessionQoderStartupAuthority({ session: reloaded } as any)).toBe('acceptEdits');
+
+    // The older safe init's late receipt settles by its own token after reload.
+    const reloadedDs = { ...ds, session: reloaded } as any;
+    confirmAdoptedQoderStartupMode(reloadedDs, 'acceptEdits', safeId);
+    const settled = store.getSessionFresh(ds.session.sessionId)!;
+    expect(settled.qoderStartupMode).toBe('acceptEdits');
+    expect(settled.qoderStartupModeIntents ?? []).toEqual([]);
   });
 
   it.each(['unavailable', 'error'] as const)('retries an immediate %s restore on the next ready of the same CLI generation', async failureStatus => {

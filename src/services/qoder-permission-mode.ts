@@ -171,26 +171,36 @@ const QODER_MODE_STRICTNESS_RANK: Record<QoderPermissionMode, number> = {
 };
 
 /**
- * Resolve the durable recovery authority when an adoption may be unconfirmed.
- *
- * `confirmed` is the last receipt-confirmed mode; `pending` is a mode staged for
- * a dispatch whose confirmation did not durably land (write failure, backpressure
- * uncertainty, queued/aborted init). While a pending intent exists, recovery must
- * not loosen safety: return the stricter of the two. This makes both directions
- * safe:
- *   - confirmed=yolo, pending=acceptEdits (safer restart accepted but confirm
- *     write failed) -> acceptEdits (never regress to the older yolo);
- *   - confirmed=acceptEdits, pending=yolo (undelivered permissive init) ->
- *     acceptEdits (never promote an unconfirmed yolo).
- * When there is no pending intent the confirmed authority is returned verbatim.
+ * Return the strictest (least permissive) of the supplied modes. `undefined`
+ * entries are ignored; with no usable mode returns undefined.
+ */
+export function strictestQoderPermissionMode(
+  modes: ReadonlyArray<QoderPermissionMode | null | undefined>,
+): QoderPermissionMode | undefined {
+  let best: QoderPermissionMode | undefined;
+  for (const mode of modes) {
+    if (!mode) continue;
+    if (best === undefined || QODER_MODE_STRICTNESS_RANK[mode] < QODER_MODE_STRICTNESS_RANK[best]) {
+      best = mode;
+    }
+  }
+  return best;
+}
+
+/**
+ * Resolve the durable recovery authority when one or more adoptions may be
+ * unconfirmed. Recovery must never loosen safety while any outstanding intent
+ * exists, so the authority is the strictest of the confirmed mode and every
+ * outstanding intent. This makes all directions safe:
+ *   - confirmed=yolo + outstanding acceptEdits -> acceptEdits (never regress);
+ *   - confirmed=acceptEdits + outstanding yolo -> acceptEdits (never promote an
+ *     unconfirmed permissive intent);
+ *   - two overlapping intents (acceptEdits and yolo) -> acceptEdits, so settling
+ *     one token never erases the other.
+ * With no usable candidate the result is undefined.
  */
 export function mergeQoderStartupAuthority(
-  confirmed: QoderPermissionMode | null | undefined,
-  pending: QoderPermissionMode | null | undefined,
+  ...modes: Array<QoderPermissionMode | null | undefined>
 ): QoderPermissionMode | undefined {
-  const c = confirmed ?? undefined;
-  const p = pending ?? undefined;
-  if (p === undefined) return c;
-  if (c === undefined) return p;
-  return QODER_MODE_STRICTNESS_RANK[p] <= QODER_MODE_STRICTNESS_RANK[c] ? p : c;
+  return strictestQoderPermissionMode(modes);
 }
