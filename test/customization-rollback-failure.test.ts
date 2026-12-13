@@ -19,6 +19,7 @@ import {
   readSkillOverrideBody,
   invalidateCustomizationCache,
   customizationsRoot,
+  MAX_SNAPSHOTS,
 } from '../src/services/customization-store.js';
 import { BUILTIN_SKILLS } from '../src/skills/definitions.js';
 
@@ -39,10 +40,12 @@ afterEach(() => {
   try { rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ }
 });
 
-/** Full 50-entry history whose oldest target holds A1/A2 while live is B1/B2. */
-function seedOldestTarget(): { targetId: string; name1: string; name2: string; root: string } {
-  const name1 = BUILTIN_SKILLS[0].name;
-  const name2 = BUILTIN_SKILLS[1].name;
+const [name1, name2] = BUILTIN_SKILLS.map((skill) => skill.name);
+
+/** Fill history to the cap with `targetId` as the oldest entry. The cap is read
+ *  from the implementation so a future limit change does not silently weaken
+ *  the fixture. */
+function seedFullHistoryWithOldestTarget(): { targetId: string; root: string } {
   setSkillOverrideBody(name1, 'A1');
   setSkillOverrideBody(name2, 'A2');
   setPromptOverride('zh', 'ai.routing.intro', 'target-prompt');
@@ -50,18 +53,18 @@ function seedOldestTarget(): { targetId: string; name1: string; name2: string; r
   const targetId = listSnapshots()[0].id;
   setSkillOverrideBody(name1, 'B1');
   setSkillOverrideBody(name2, 'B2');
-  for (let i = 0; i < 150; i++) {
+  for (let i = 0; i < MAX_SNAPSHOTS * 4; i++) {
     const snaps = listSnapshots();
-    if (snaps.length === 50 && snaps.at(-1)?.id === targetId) break;
+    if (snaps.length === MAX_SNAPSHOTS && snaps.at(-1)?.id === targetId) break;
     setPromptOverride('zh', 'ai.routing.intro', `fill-${i}`);
   }
-  expect(listSnapshots().length).toBe(50);
+  expect(listSnapshots().length).toBe(MAX_SNAPSHOTS);
   expect(listSnapshots().at(-1)?.id).toBe(targetId);
-  return { targetId, name1, name2, root: customizationsRoot() };
+  return { targetId, root: customizationsRoot() };
 }
 
-/** One-shot EIO on the staging -> live rename (the activation rename). */
-function injectActivationRenameFailure(): { injected: () => boolean; restore: () => void } {
+/** One-shot EIO on the staging -> live activation rename. */
+function failActivationRename(): { restore: () => void; fired: () => boolean } {
   const realRename = fs.renameSync;
   let fired = false;
   const spy = vi.spyOn(fs, 'renameSync').mockImplementation(((from: unknown, to: unknown) => {
@@ -71,54 +74,50 @@ function injectActivationRenameFailure(): { injected: () => boolean; restore: ()
     }
     return realRename(from as string, to as string);
   }) as typeof fs.renameSync);
-  return { injected: () => fired, restore: () => spy.mockRestore() };
+  return { fired: () => fired, restore: () => spy.mockRestore() };
 }
 
 describe('rollbackToSnapshot failure atomicity (full history, oldest target)', () => {
-  it('keeps the target retryable and restores live bodies when activation rename fails', () => {
-    const { targetId, name1, name2, root } = seedOldestTarget();
+  it('keeps the oldest target retryable when activation rename fails, then retry restores both bodies', () => {
+    const { targetId, root } = seedFullHistoryWithOldestTarget();
     const stateBefore = readFileSync(join(root, 'state.json'), 'utf8');
-    const fault = injectActivationRenameFailure();
+    const fault = failActivationRename();
 
     expect(() => rollbackToSnapshot(targetId)).toThrow(/injected_rename_failure/);
     fault.restore();
-    expect(fault.injected()).toBe(true);
+    expect(fault.fired()).toBe(true);
     invalidateCustomizationCache();
 
-    // Live state and bodies are restored to the pre-rollback B values.
+    // The failed attempt is atomic: live B bodies and state are restored...
     expect(readFileSync(join(root, 'state.json'), 'utf8')).toBe(stateBefore);
     expect(readSkillOverrideBody(name1)).toBe('B1');
     expect(readSkillOverrideBody(name2)).toBe('B2');
-    // The target survived the failed attempt and keeps both bodies.
+    // ...and the target snapshot was never pruned, so it stays retryable.
     expect(readSnapshotState(targetId)).toBeDefined();
     expect(readSnapshotSkillBody(targetId, name1)).toBe('A1');
     expect(readSnapshotSkillBody(targetId, name2)).toBe('A2');
-    // No staging/backup leftovers and no cap debt from the compensated undo.
+    // The undo point was captured unindexed; no residue and no cap debt.
     expect(existsSync(join(root, 'skills.rollback'))).toBe(false);
     expect(existsSync(join(root, 'skills.pre-rollback'))).toBe(false);
-    expect(listSnapshots().length).toBe(50);
+    expect(listSnapshots().length).toBe(MAX_SNAPSHOTS);
 
-    // Retry now succeeds and applies the target bodies.
+    // A retry after the fault is consumed succeeds and applies A1/A2.
     rollbackToSnapshot(targetId);
     invalidateCustomizationCache();
     expect(readSkillOverrideBody(name1)).toBe('A1');
     expect(readSkillOverrideBody(name2)).toBe('A2');
   });
 
-  it('the follow-up undo rollback restores B and the failed target stays readable first', () => {
-    const { targetId, name1, name2 } = seedOldestTarget();
-    const fault = injectActivationRenameFailure();
+  it('the follow-up undo rollback restores B after an activation failure', () => {
+    const { targetId } = seedFullHistoryWithOldestTarget();
+    const fault = failActivationRename();
     expect(() => rollbackToSnapshot(targetId)).toThrow(/injected_rename_failure/);
     fault.restore();
     invalidateCustomizationCache();
     expect(readSkillOverrideBody(name1)).toBe('B1');
 
-    // The failed target is still recoverable before any further operation.
-    expect(readSnapshotState(targetId)).toBeDefined();
-    expect(readSnapshotSkillBody(targetId, name1)).toBe('A1');
-
     // The newest remaining snapshot holds the live B bodies; the UI undo path
-    // rolls back to it and must succeed without touching the lost-copy bug.
+    // rolls back to it and must succeed.
     const undo = listSnapshots()[0];
     expect(readSnapshotSkillBody(undo.id, name1)).toBe('B1');
     rollbackToSnapshot(undo.id);
@@ -126,5 +125,131 @@ describe('rollbackToSnapshot failure atomicity (full history, oldest target)', (
     expect(readSkillOverrideBody(name1)).toBe('B1');
     expect(readSkillOverrideBody(name2)).toBe('B2');
     expect(existsSync(join(customizationsRoot(), 'skills.rollback'))).toBe(false);
+  });
+
+  it('does not report failure or leave a dangling target when the post-commit index write fails', () => {
+    const { targetId } = seedFullHistoryWithOldestTarget();
+    const realRename = fs.renameSync;
+    let indexWrites = 0;
+    const spy = vi.spyOn(fs, 'renameSync').mockImplementation(((from: unknown, to: unknown) => {
+      // The rollback commits its undo+prune index in a single write; fail it.
+      if (String(to).endsWith('history/index.json')) {
+        indexWrites += 1;
+        if (indexWrites === 1) throw Object.assign(new Error('injected_prune_failure'), { code: 'EIO' });
+      }
+      return realRename(from as string, to as string);
+    }) as typeof fs.renameSync);
+
+    // State and bodies already committed; retention failure must not surface.
+    expect(() => rollbackToSnapshot(targetId)).not.toThrow();
+    spy.mockRestore();
+    invalidateCustomizationCache();
+
+    expect(readSkillOverrideBody(name1)).toBe('A1');
+    expect(readSkillOverrideBody(name2)).toBe('A2');
+    // Index write failed before any directory was removed: target is still
+    // indexed and fully readable, and every indexed entry is intact.
+    expect(listSnapshots().some((s) => s.id === targetId)).toBe(true);
+    expect(readSnapshotState(targetId)).toBeDefined();
+    for (const snap of listSnapshots()) expect(readSnapshotState(snap.id)).toBeDefined();
+  });
+
+  it('keeps every indexed snapshot readable after an activation failure and a later ordinary edit', () => {
+    const { targetId } = seedFullHistoryWithOldestTarget();
+    const fault = failActivationRename();
+    expect(() => rollbackToSnapshot(targetId)).toThrow(/injected_rename_failure/);
+    fault.restore();
+    invalidateCustomizationCache();
+
+    // A normal mutation adds + prunes history; it must never leave an indexed
+    // entry whose directory was removed by failed compensation. The oldest
+    // target may itself be aged out by the cap, which is normal retention.
+    setPromptOverride('zh', 'ai.routing.intro', 'next-ordinary-edit');
+    invalidateCustomizationCache();
+    for (const snap of listSnapshots()) expect(readSnapshotState(snap.id)).toBeDefined();
+  });
+
+  it('recovers the newest live bodies when both activation and backup-restore renames fail', () => {
+    // Short history so B2 exists only in the live directory (then the backup),
+    // with no snapshot containing it.
+    setSkillOverrideBody(name1, 'A1');
+    setSkillOverrideBody(name2, 'A2');
+    setPromptOverride('zh', 'ai.routing.intro', 'target-prompt');
+    setPromptOverride('zh', 'ai.routing.intro', 'after-target-prompt');
+    const targetId = listSnapshots()[0].id;
+    setSkillOverrideBody(name1, 'B1');
+    setSkillOverrideBody(name2, 'B2');
+    for (const snap of listSnapshots()) {
+      expect(readSnapshotSkillBody(snap.id, name2)).not.toBe('B2');
+    }
+    const root = customizationsRoot();
+
+    const realRename = fs.renameSync;
+    let activationFired = false;
+    let restoreFired = false;
+    const spy = vi.spyOn(fs, 'renameSync').mockImplementation(((from: unknown, to: unknown) => {
+      const f = String(from);
+      if (!activationFired && f.endsWith('skills.rollback')) {
+        activationFired = true;
+        throw Object.assign(new Error('injected_activation_failure'), { code: 'EIO' });
+      }
+      if (!restoreFired && f.endsWith('skills.pre-rollback')) {
+        restoreFired = true;
+        throw Object.assign(new Error('injected_restore_failure'), { code: 'EIO' });
+      }
+      return realRename(from as string, to as string);
+    }) as typeof fs.renameSync);
+
+    expect(() => rollbackToSnapshot(targetId)).toThrow(/injected_activation_failure/);
+    spy.mockRestore();
+    invalidateCustomizationCache();
+
+    // The live dir is absent but the backup still holds the newest B2.
+    expect(existsSync(join(root, 'skills'))).toBe(false);
+    expect(readFileSync(join(root, 'skills.pre-rollback', `${name2}.md`), 'utf8')).toBe('B2');
+
+    // The retry must recover the backup before swapping, so B2 stays reachable
+    // from the new undo snapshot instead of being deleted with the backup.
+    rollbackToSnapshot(targetId);
+    invalidateCustomizationCache();
+    expect(readSkillOverrideBody(name2)).toBe('A2');
+    const b2Locations = listSnapshots()
+      .filter((s) => readSnapshotSkillBody(s.id, name2) === 'B2')
+      .map((s) => s.id);
+    expect(b2Locations.length).toBeGreaterThan(0);
+  });
+
+  it('restores the previous bodies when the state write fails, then a retry succeeds', () => {
+    setSkillOverrideBody(name1, 'A1');
+    setSkillOverrideBody(name2, 'A2');
+    // Prompt writes snapshot the current A1/A2 bodies so the target contains both.
+    setPromptOverride('zh', 'ai.routing.intro', 'target-prompt');
+    setPromptOverride('zh', 'ai.routing.intro', 'after-target-prompt');
+    const targetId = listSnapshots()[0].id;
+    setSkillOverrideBody(name1, 'B1');
+    setSkillOverrideBody(name2, 'B2');
+
+    const realRename = fs.renameSync;
+    let stateWriteFired = false;
+    const spy = vi.spyOn(fs, 'renameSync').mockImplementation(((from: unknown, to: unknown) => {
+      const t = String(to);
+      // The live state.json atomic rename (not a history/<id>/state.json).
+      if (!stateWriteFired && t.endsWith('state.json') && !t.includes('history')) {
+        stateWriteFired = true;
+        throw Object.assign(new Error('injected_state_failure'), { code: 'EIO' });
+      }
+      return realRename(from as string, to as string);
+    }) as typeof fs.renameSync);
+
+    expect(() => rollbackToSnapshot(targetId)).toThrow(/injected_state_failure/);
+    spy.mockRestore();
+    invalidateCustomizationCache();
+    expect(readSkillOverrideBody(name1)).toBe('B1');
+    expect(readSkillOverrideBody(name2)).toBe('B2');
+
+    rollbackToSnapshot(targetId);
+    invalidateCustomizationCache();
+    expect(readSkillOverrideBody(name1)).toBe('A1');
+    expect(readSkillOverrideBody(name2)).toBe('A2');
   });
 });
