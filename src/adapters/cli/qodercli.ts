@@ -699,7 +699,7 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
     runnerFramedInput: true,
     reliableTurnTerminal: true,
     supportsProgramStatus: true,
-    supportsTypeAhead: false,
+    supportsTypeAhead: true,
     injectsSessionContext: true,
     readyPattern: /^›\r?$/m,
     staticBusyPattern: /\[Qoder CLI\] running…/,

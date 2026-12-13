@@ -2137,11 +2137,11 @@ export function BotDefaultsCard(props: {
                   </>}
                 </section>
                 <section className="bd-tile bd-tile-wide oncall-v2-panel" hidden={page !== 'traces'} id={botDefaultsSectionDomId('oncall-traces')}>
-                  <TraceViewer bot={bot} browser={review.browser} active={activeTab === 'oncall' && page === 'traces'}
+                  <TraceViewer bot={bot} active={activeTab === 'oncall' && page === 'traces'}
                     expand={page === 'search' || props.oncallTarget?.field === 'botDefaults.oncallTraceDirField'}
                     setup={() => props.onLocate('working-dir')}>
                     {usage => <AgentManagedLock lock={props.linkedAgent} section="workspace">
-                      <TraceSettings bot={bot} browser={review.browser} usage={usage}
+                      <TraceSettings bot={bot} usage={usage}
                         key={JSON.stringify([bot.larkAppId, bot.defaultOncall?.traceDir, bot.defaultOncall?.traceRetentionDays])}
                         saved={defaultOncall => patchBot(bot.larkAppId, { defaultOncall })} />
                     </AgentManagedLock>}
@@ -7701,7 +7701,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary, ren
   </div>;
   if (!renderWorkspace) return <>{editor}{history}</>;
   return renderWorkspace({
-    browser, editor, history, view, saved, pendingCount, loading, runReason, run, notice: liveNotice,
+    editor, history, view, saved, pendingCount, loading, runReason, run, notice: liveNotice,
     busy, running: (busy && runAction) || pendingRun !== null || latestRun?.state === 'running',
     runNotice: runAction && !pendingRun ? liveNotice : '',
     accessNeeded: showAuthorization && !grantComplete, accessReason: ownerRequired ? tr('botDefaults.oncallImproveOwner') : heading,
