@@ -1,4 +1,8 @@
 #!/usr/bin/env node
+import { readProfile as readTMatesProfile } from './adapters/tmates/client.js';
+import { isTMatesSelection } from './adapters/tmates/selection.js';
+import { resolveRunnerPath } from './adapters/cli/runner-path.js';
+import { resolveCliSpawn } from './core/self-spawn.js';
 import { InternalParentParkControl, type InternalParkControlRequest } from './core/internal-parent-park-control.js';
 import { resolveCurrentInternalTaskAuthority, type CurrentInternalTaskAuthorityDocument } from './cli/current-execution.js';
 import { INTERNAL_TASK_AUTHORITY_SCHEMA } from './services/internal-task-authority.js';
@@ -272,6 +276,7 @@ import {
   type InterruptedWork,
 } from './services/restart-interruption.js';
 import { appendUnsentInputs, removeTakenUnsentInputs, isUnsentInputReplayable, saveUnsentInputs, settleTakenUnsentInputs, takeUnsentInputs } from './services/unsent-input-journal.js';
+import { reuseTMatesFinal, tmatesFinalAttempt } from './services/tmates-final-handoff.js';
 import { UniversalOutputHandoff } from './services/universal-output-handoff.js';
 import { WorkerOutputJournal } from './services/worker-output-journal.js';
 import { WorkerFinalOutputHandoff, canHandoffFinalOutput, FINAL_OUTPUT_HANDOFF_MAX_PENDING } from './services/final-output-handoff.js';
@@ -18681,6 +18686,7 @@ function deliverRemoteTurnFinal(
   linkRefMode?: 'observe' | 'enabled',
   onPersisted?: (ok: boolean) => void,
   pendingFinalRedelivery = false,
+  tmatesReplay?: { dispatchAttempt?: number },
 ): void {
   if (!text.trim()) {
     onPersisted?.(true);
@@ -18702,7 +18708,7 @@ function deliverRemoteTurnFinal(
     onPersisted?.(true);
     return;
   }
-  const dispatchAttempt = mark?.dispatchAttempt
+  const dispatchAttempt = tmatesReplay ? tmatesReplay.dispatchAttempt : mark?.dispatchAttempt
     ?? (turnId === currentBotmuxTurnId ? currentBotmuxDispatchAttempt : undefined);
   // adoptMode is structurally impossible for mojo (no pane to adopt); passing
   // the real flag keeps this call identical in shape to the other gate callers.
@@ -18745,6 +18751,12 @@ function deliverRemoteTurnFinal(
     onPersisted?.(true);
     return;
   }
+  if (tmatesReplay && onPersisted && universalOutputHandoff && lastInitConfig?.larkAppId
+      && process.env.SESSION_DATA_DIR && reuseTMatesFinal(
+        process.env.SESSION_DATA_DIR, lastInitConfig.larkAppId,
+        { type: 'final_output', sessionId, turnId, lastUuid: turnId, content: postContent, dispatchAttempt },
+        universalOutputHandoff, onPersisted,
+      )) return;
   const persistAckRequestId = onPersisted ? `final-persist:${randomUUID()}` : undefined;
   if (persistAckRequestId && onPersisted) awaitFinalPersisted(persistAckRequestId, onPersisted);
   send({
@@ -48503,6 +48515,10 @@ async function spawnCliBody(
   delete childEnv.BOTMUX_PROTECTED_EGRESS_REQUIRED;
   applySessionTagPathEnv(childEnv, cfg.sessionTag);
   if (cfg.promptInjection === 'none') clearBotmuxPromptEnv(childEnv);
+  if (!isTMatesSelection(cfg.cliId, cfg.wrapperCli)) {
+    delete childEnv.TMATES_BOT_PROFILE;
+    delete perBotInjectEnv.TMATES_BOT_PROFILE;
+  }
   const runtimeBinding = workerSessionEventScope?.contextBinding();
   if (runtimeBinding) childEnv.BOTMUX_RUNTIME_BINDING_ID = runtimeBinding.bindingId;
   else delete childEnv.BOTMUX_RUNTIME_BINDING_ID;
@@ -50711,6 +50727,15 @@ async function spawnCliBody(
         ? (riffBackendConfig as EffectiveMojoConfig | undefined)?.env
         : undefined,
     });
+    if (isTMatesSelection(cfg.cliId, cfg.wrapperCli)) {
+      // Only the matching, bundled runner should ever receive a TMates profile.
+      readTMatesProfile(effectiveChildEnv.TMATES_BOT_PROFILE);
+      const launch = resolveCliSpawn(resolveRunnerPath('cli.js'), ['tmates-runner']);
+      spawnBin = launch.command;
+      spawnArgs = launch.args;
+      configuredWrapperLaunch = { bin: spawnBin, args: [...spawnArgs] };
+      return { applied: true };
+    }
     let aidenCodexShimDir: string | undefined;
     // Session identity has NO channel other than the shim: when trigger-user
     // auth / Lark tool binding injects the non-prefixed identity keys
@@ -53503,16 +53528,24 @@ async function spawnCliBody(
       );
     }
   }, args => ({ turnId: args[1], origin: args[2]?.sessionOrigin })));
-  backend.onPendingFinal?.(bindSessionRuntimeCallback((final) => {
+  backend.onPendingFinal?.(bindSessionRuntimeCallback(async (final) => {
     if (fatalWorkerErrorPending || backend !== observedBackend) return;
     log(`Re-delivering unconfirmed remote final for turn ${final.turnId.substring(0, 12)}`);
     try {
+      const replay = isTMatesSelection(cfg.cliId, cfg.wrapperCli)
+        ? { dispatchAttempt: tmatesFinalAttempt(cfg.remoteBackendState, final.turnId) } : undefined;
+      if (replay) {
+        const mode = await restoreLinkRefModeThroughHost({ turnId: final.turnId, ...replay });
+        if (fatalWorkerErrorPending || backend !== observedBackend) return;
+        rememberTurnLinkRefMode(final.turnId, replay.dispatchAttempt, mode);
+      }
       deliverRemoteTurnFinal(
         final.content,
         final.turnId,
         undefined,
         acknowledgeRemoteFinalWhenPersisted(observedBackend, final.turnId, true),
         true,
+        replay,
       );
     } catch (err) {
       log(`Remote final re-delivery failed: ${err instanceof Error ? err.message : String(err)}`);

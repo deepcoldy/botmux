@@ -2325,3 +2325,88 @@ describe('restoreActiveSessions — deployment interrupted Codex turn', () => {
     expect(forkWorker).not.toHaveBeenCalled();
   });
 });
+
+describe('restoreActiveSessions — TMates interrupted close recovery', () => {
+  function seedTmatesClose(step: 'checking' | 'stop' | 'exit') {
+    // Match the bot selection so the ordinary CLI-mismatch cleanup does not close
+    // the row before the TMates close-fence recovery under test.
+    bot.cliId = 'remote-runner';
+    bot.wrapperCli = 'botmux tmates-runner';
+    const s = sessionStore.createSession('oc_tmates_chat', `om_tmates_${step}`, 'TMates', 'group');
+    s.larkAppId = 'app_test';
+    s.workingDir = '/tmp/proj';
+    s.scope = 'thread';
+    s.cliId = 'remote-runner';
+    s.wrapperCli = 'botmux tmates-runner';
+    s.backendType = 'remote-runner';
+    sessionStore.updateSession(s);
+    mutatePersistedSessionRow(tempDir, 'app_test', s.sessionId, row => {
+      row.remoteBackendState = {
+        version: 1,
+        provider: 'tmates',
+        generation: 3,
+        remoteSessionId: 'rs-1',
+        agentThreadId: '123',
+        providerState: { binding: 'bind', closingStep: step, pending: { turnId: 'om_one' } },
+      };
+    });
+    sessionStore.init('app_test');
+    return sessionStore.getSessionFresh(s.sessionId)!;
+  }
+
+  it.each(['checking', 'stop', 'exit'] as const)('completes the durable %s close before reattach', async step => {
+    const s = seedTmatesClose(step);
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+    await restoreActiveSessions(map);
+    expect(vi.mocked(closeSession)).toHaveBeenCalledWith(s.sessionId);
+    expect(sessionStore.getSessionFresh(s.sessionId)?.status).toBe('closed');
+    expect([...map.values()].some(ds => ds.session.sessionId === s.sessionId)).toBe(false);
+    expect(vi.mocked(forkWorker).mock.calls.some(([ds]) => ds.session.sessionId === s.sessionId)).toBe(false);
+  });
+
+  it('keeps the owner reachable for an explicit close retry when recovery fails', async () => {
+    const s = seedTmatesClose('stop');
+    vi.mocked(closeSession).mockResolvedValueOnce({ ok: false, error: 'remote_runner_worker_not_ready' } as any);
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+    await restoreActiveSessions(map);
+    const row = sessionStore.getSessionFresh(s.sessionId)!;
+    expect(row.status).toBe('active');
+    expect((row.remoteBackendState as any).providerState.closingStep).toBe('stop');
+    expect(row.restoreQuarantinedAt).toBeTruthy();
+    // The runtime owner stays registered so a later explicit closeSession() can
+    // resolve it and wake a close-control worker (not remote_runner_worker_missing).
+    const registered = [...map.values()].find(ds => ds.session.sessionId === s.sessionId);
+    expect(registered).toBeTruthy();
+    expect(vi.mocked(forkWorker).mock.calls.some(([ds]) => ds.session.sessionId === s.sessionId)).toBe(false);
+    // A second, explicit close uses the faithful mock close and converges.
+    const retry = await closeSession(s.sessionId);
+    expect(retry.ok).toBe(true);
+    expect(vi.mocked(closeSession)).toHaveBeenCalledTimes(2);
+    expect(sessionStore.getSessionFresh(s.sessionId)?.status).toBe('closed');
+  });
+
+  it('does not run TMates close recovery for a tmates row without a close fence', async () => {
+    // Match the bot selection so the ordinary CLI-mismatch cleanup does not close it.
+    bot.cliId = 'remote-runner';
+    bot.wrapperCli = 'botmux tmates-runner';
+    const s = sessionStore.createSession('oc_rr_chat', 'om_rr_plain', 'RR', 'group');
+    s.larkAppId = 'app_test';
+    s.scope = 'thread';
+    s.cliId = 'remote-runner';
+    s.wrapperCli = 'botmux tmates-runner';
+    s.backendType = 'remote-runner';
+    sessionStore.updateSession(s);
+    mutatePersistedSessionRow(tempDir, 'app_test', s.sessionId, row => {
+      row.remoteBackendState = { version: 1, provider: 'tmates', generation: 1, providerState: { binding: 'b' } };
+    });
+    sessionStore.init('app_test');
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+    await restoreActiveSessions(map);
+    expect(vi.mocked(closeSession)).not.toHaveBeenCalledWith(s.sessionId);
+    expect(sessionStore.getSessionFresh(s.sessionId)?.status).toBe('active');
+    expect([...map.values()].some(ds => ds.session.sessionId === s.sessionId)).toBe(true);
+  });
+});

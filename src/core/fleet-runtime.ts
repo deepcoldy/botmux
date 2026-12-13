@@ -22,8 +22,10 @@ import { resolveEntrySpawn } from './self-spawn.js';
 import { readFleetState, readFleetStateSnapshot } from './fleet-state-store.js';
 import { resolveBotmuxDataDir } from './data-dir.js';
 import {
+  clearPendingBotCommands,
   enqueueFleetCommand,
   withdrawFleetCommand,
+  type FleetCommand,
   type FleetCommandResult,
   type FleetMemberCommandOp,
 } from './fleet-command-queue.js';
@@ -632,6 +634,13 @@ export interface RestartFleetOptions extends StartFleetOptions {
 
 export function restartFleet(options: RestartFleetOptions = {}): RestartFleetResult {
   const stop = stopFleet(options.timeoutMs);
+  // Explicit fleet-wide restart supersedes any stale pre-restart single-bot
+  // commands (e.g. a stop-bot persisted while the fleet was previously down)
+  // before spawning the fresh supervisor. Any stop-bot arriving AFTER the spawn
+  // (during the new supervisor's pre-claim bootstrap window) stays durable.
+  if (stop.action !== 'timeout') {
+    clearPendingBotCommands(fleetCommandPath());
+  }
   const start = startFleetViaSupervisor({
     refreshPersistedEnv: options.refreshPersistedEnv,
     readFailureFallback: options.readFailureFallback,
@@ -891,26 +900,37 @@ export function stopBotViaSupervisor(
 ): StopBotSupervisorResult {
   const spec = resolveFleetBotByAppId(appId);
   if (!spec) return { ok: false, reason: 'not_found', message: `appId ${appId} 不在 bots.json 中` };
-  const supervisorTarget = liveSupervisorTarget();
-  if (!supervisorTarget) {
-    return { ok: false, reason: 'fleet_down', message: 'daemon 未在运行', name: spec.name };
-  }
-  const existing = readFleetStatus().rows.filter((r) => matchesFleetMember(spec, r));
-  // Short-circuit as already-stopped ONLY when the bot is genuinely at rest with
-  // no supervisor-side work pending: absent, 'stopped' (pid 0), or 'errored'
-  // (parked, no restart timer). A 'launching' bot is mid-crash-backoff — the
-  // supervisor still holds a pending restart timer that WILL respawn it, so it is
-  // NOT stopped; reporting 'already-stopped' here would be a lie and the bot
-  // reappears ~200ms later. 'online' (with or without a live pid) likewise needs
-  // the supervisor to act. In all those cases we must enqueue + SIGHUP so the
-  // supervisor's stopOneBot cancels the timer and marks it stopped authoritatively.
-  const atRest = existing.every(r => r.status === 'stopped' || r.status === 'errored');
-  if (atRest) {
-    return { ok: true, state: 'already-stopped', name: spec.name };
-  }
-  enqueueFleetCommand(fleetCommandPath(), {
+  const makeCommand = (): FleetCommand => ({
     id: idFactory(), op: 'stop-bot', name: spec.name, appId: spec.appId, botIndex: spec.botIndex, at: nowIso(),
   });
+  let supervisorTarget = liveSupervisorTarget();
+  if (!supervisorTarget) {
+    // Dekker store-load barrier against a slow-bootstrapping supervisor (#5004):
+    // persist the durable stop-bot intent BEFORE re-checking fleet-state. Either
+    // the bootstrapping supervisor reads this command after its ownership claim
+    // (and skips spawning the bot), or our re-check observes its claim and
+    // proceeds to signal SIGHUP.
+    enqueueFleetCommand(fleetCommandPath(), makeCommand());
+    supervisorTarget = liveSupervisorTarget();
+    if (!supervisorTarget) {
+      return { ok: false, reason: 'fleet_down', message: 'daemon 未在运行', name: spec.name };
+    }
+  } else {
+    const existing = readFleetStatus().rows.filter((r) => matchesFleetMember(spec, r));
+    // Short-circuit as already-stopped ONLY when the bot is genuinely at rest with
+    // no supervisor-side work pending: absent, 'stopped' (pid 0), or 'errored'
+    // (parked, no restart timer). A 'launching' bot is mid-crash-backoff — the
+    // supervisor still holds a pending restart timer that WILL respawn it, so it is
+    // NOT stopped; reporting 'already-stopped' here would be a lie and the bot
+    // reappears ~200ms later. 'online' (with or without a live pid) likewise needs
+    // the supervisor to act. In all those cases we must enqueue + SIGHUP so the
+    // supervisor's stopOneBot cancels the timer and marks it stopped authoritatively.
+    const atRest = existing.every(r => r.status === 'stopped' || r.status === 'errored');
+    if (atRest) {
+      return { ok: true, state: 'already-stopped', name: spec.name };
+    }
+    enqueueFleetCommand(fleetCommandPath(), makeCommand());
+  }
   if (!signalAttestedFleetProcess(supervisorTarget, 'SIGHUP')) {
     return { ok: false, reason: 'fleet_down', message: 'supervisor 已不在运行', name: spec.name };
   }

@@ -232,6 +232,26 @@ function configuredSessionDir(file: string): string | undefined {
   }
 }
 
+/** Pi's effective agent profile for a session. A relative override needs the
+ *  session cwd; without it there is no trustworthy identity to read models.json
+ *  from, so callers must fail closed instead of using the daemon cwd. */
+export function piCodingAgentDir(env: NodeJS.ProcessEnv, cwd?: string): string | undefined {
+  const configured = env.PI_CODING_AGENT_DIR;
+  if (cwd === undefined && configured && !isAbsolute(configured)
+    && configured !== '~' && !configured.startsWith('~/') && !configured.startsWith('file://')) {
+    return undefined;
+  }
+  const home = env.HOME || homedir();
+  const actualCwd = cwd ? piCwdVariants(cwd).at(-1)! : process.cwd();
+  const absolute = (path: string) => {
+    if (path === '~') return home;
+    if (path.startsWith('~/')) return join(home, path.slice(2));
+    if (path.startsWith('file://')) return fileURLToPath(path);
+    return resolve(actualCwd, path);
+  };
+  return absolute(configured || join(home, '.pi', 'agent'));
+}
+
 /** Mirror Pi's directory choice for an unsandboxed profile. The worker passes
  *  its own --session-dir separately when a managed sandbox takes precedence. */
 export function piProfileTranscriptDir(env: NodeJS.ProcessEnv, cwd: string, readProjectSettings = true): string | undefined {

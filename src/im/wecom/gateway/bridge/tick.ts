@@ -239,6 +239,14 @@ async function relayDelivered(bridge: WecomBridge, task: Task): Promise<void> {
 
 /** A task that may run and is not delivered yet: dispatch its turn, follow it, deliver its answer. */
 async function advanceTask(bridge: WecomBridge, task: Task, asks: AskDispatches): Promise<Exclude<TaskStep, 'proceed'>> {
+  const pendingStop = bridge.pendingTaskStops.get(task.streamId);
+  if (pendingStop?.locallySettled) {
+    // The off-lane /stop speculatively settled this undispatched task, but the
+    // lane has not committed or rejected it yet. Do not deliver the stop copy
+    // (an irreversible message) until the pending entry is removed: commit lets
+    // delivery proceed, rollback unsets the settlement and the task dispatches.
+    return 'nextTask';
+  }
   if (task.result === undefined && (!task.sessionId || !task.triggerId)) {
     if (await dispatchTask(bridge, task) === 'nextTask') {
       return 'nextTask';
@@ -266,6 +274,13 @@ async function advanceTask(bridge: WecomBridge, task: Task, asks: AskDispatches)
     bridge.revoke(task);
     return 'nextTask';
   }
+  if (bridge.isTaskStopPending(task)) {
+    // A speculative off-lane /stop is still awaiting the lane decision. Publishing
+    // the terminal answer is an irreversible message, so defer until the pending
+    // entry is removed: commit lets the authoritative stop path (and this task's
+    // next tick) finish, rollback leaves the real result for delivery.
+    return 'nextTask';
+  }
   return deliverAnswer(bridge, task);
 }
 
@@ -276,7 +291,7 @@ async function advanceTask(bridge: WecomBridge, task: Task, asks: AskDispatches)
  * not repeated.
  */
 async function sendRelayAck(bridge: WecomBridge, task: Task): Promise<void> {
-  if (task.stopRequested || task.revoked || !bridge.taskAllowed(task)) {
+  if (bridge.isTaskStopEffective(task) || task.revoked || !bridge.taskAllowed(task)) {
     return;
   }
   await recordThenSend(bridge, {
@@ -386,7 +401,7 @@ async function dispatchTask(bridge: WecomBridge, task: Task): Promise<Exclude<Ta
   // reached core. The idempotent replay (same turnIdempotencyKey) recovers the
   // authoritative trigger id, after which followTurn interrupts it — this is the
   // master "lost response then stop" K3 invariant (wecom-bridge durable tests).
-  if (task.stopRequested && !task.dispatchAttempted) {
+  if (bridge.isTaskStopEffective(task) && !task.dispatchAttempted) {
     bridge.settleLocalTerminal(task, '任务已停止。', 'interrupted');
     bridge.save();
     return 'nextTask';
@@ -458,7 +473,10 @@ async function sendRunningCard(bridge: WecomBridge, task: Task): Promise<void> {
  * settled one is recorded and the task goes on to delivery.
  */
 async function followTurn(bridge: WecomBridge, task: Task, asks: AskDispatches): Promise<Exclude<TaskStep, 'endTick'>> {
-  if (task.stopRequested) {
+  // Only a lane-confirmed/authoritative stop may issue the irreversible
+  // core.interrupt. A speculative pending stop waits for the lane /stop to
+  // commit (stopCommand interrupts then); a denied one is rolled back.
+  if (bridge.isTaskStopAuthoritative(task)) {
     await interruptTurn(bridge, task);
   }
   const response = await pollResult(bridge, task);
@@ -471,7 +489,7 @@ async function followTurn(bridge: WecomBridge, task: Task, asks: AskDispatches):
     return 'nextTask';
   }
   // A stop may arrive during result polling, after the pre-poll check.
-  if (task.stopRequested) {
+  if (bridge.isTaskStopAuthoritative(task)) {
     await interruptTurn(bridge, task);
   }
   if (!response.ok || !response.state) {

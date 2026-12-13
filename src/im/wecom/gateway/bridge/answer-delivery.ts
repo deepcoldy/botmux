@@ -87,7 +87,12 @@ async function closeOpenStreamCard(bridge: WecomBridge, task: Task, text: string
  * closes on, once, so the group does not wait for an answer that never comes.
  */
 async function closeRelayAck(bridge: WecomBridge, task: Task): Promise<void> {
-  if (!task.relay || !task.relayAckSent || task.relayCloseSent || task.stopRequested || task.revoked) {
+  if (!task.relay || !task.relayAckSent || task.relayCloseSent || task.revoked) {
+    return;
+  }
+  // Gate on the permission-aware predicate so a provisional /stop that is
+  // later denied does not suppress the one-shot neutral close line.
+  if (bridge.isTaskStopEffective(task)) {
     return;
   }
   await recordThenSend(bridge, {

@@ -217,6 +217,52 @@ describe('buildNewTopicPrompt', () => {
     expect(routing).not.toContain('&amp;lt;');
   });
 
+  it('keeps cloud replies inline only for the frozen TMates launch', () => {
+    const options = { cliId: 'remote-runner' as const, larkAppId: 'app_test', chatId: 'oc_1' };
+    const opening = () => buildNewTopicPrompt(
+      'opening', SESSION_ID, options.cliId, undefined, undefined, undefined,
+      [{ name: 'other', displayName: 'Other Bot', openId: 'ou_other' }], undefined,
+      { name: 'Bot', openId: 'ou_bot' }, 'zh', undefined, options,
+    );
+    try {
+      mockGetSession.mockReturnValue({ cliLaunchSnapshot: { cliId: options.cliId, wrapperCli: 'botmux tmates-runner' } });
+      const first = opening();
+      const next = buildFollowUpContent('follow-up', SESSION_ID, options);
+      expect(first).toContain('opening');
+      expect(next).toContain('follow-up');
+      expect(first + next).not.toMatch(/botmux send|BOTMUX_NOTHING_TO_SEND|<botmux_reminder>|<botmux_lark_tool>/);
+      mockGetSession.mockReturnValue({
+        wrapperCli: 'botmux tmates-runner', cliLaunchSnapshot: { cliId: options.cliId, wrapperCli: null },
+      });
+      expect(opening()).toContain('botmux send');
+      expect(buildFollowUpContent('ordinary', SESSION_ID, options)).toContain('<botmux_reminder>');
+    } finally { mockGetSession.mockReset(); }
+  });
+
+  it.each([true, false])('does not direct a cloud agent to local files or whiteboard commands (solo=%s)', solo => {
+    const attachments = [{ type: 'file' as const, path: '/local-only/file.pdf', name: 'file.pdf' }];
+    const options = { cliId: 'remote-runner' as const, larkAppId: 'app_test', chatId: 'oc_1', whiteboardId: 'wb_test', solo };
+    try {
+      mockBotConfig.summaryMemory = true;
+      mockBotConfig.summaryMemoryPath = '/local-only/memory.md';
+      mockGetSession.mockReturnValue({ cliId: options.cliId, agentFrozen: true, wrapperCli: 'botmux tmates-runner' });
+      const first = buildNewTopicPrompt('opening', SESSION_ID, options.cliId, undefined, attachments,
+        undefined, undefined, undefined, undefined, 'zh', undefined, options);
+      const next = buildFollowUpContent('follow-up', SESSION_ID, { ...options, attachments });
+      expect(first + next).not.toMatch(/botmux whiteboard|\/local-only\//);
+      expect(first).toContain('opening');
+      expect(next).toContain('follow-up');
+      mockGetSession.mockReturnValue({ cliId: options.cliId, agentFrozen: true });
+      const ordinary = buildFollowUpContent('ordinary', SESSION_ID, { ...options, attachments });
+      expect(ordinary).toContain('/local-only/file.pdf');
+      expect(ordinary).toContain('botmux whiteboard');
+    } finally {
+      mockGetSession.mockReset();
+      delete mockBotConfig.summaryMemory;
+      delete mockBotConfig.summaryMemoryPath;
+    }
+  });
+
   it('adds the durable scheduling skill hint to a Remote Runner opening', () => {
     const output = buildNewTopicPrompt(
       '帮我继续修这个问题', SESSION_ID, 'remote-runner', undefined, undefined, undefined, undefined, undefined,

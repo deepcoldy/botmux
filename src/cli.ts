@@ -116,6 +116,7 @@ import {
   disableAutostart,
   autostartStatus,
   refreshAutostart,
+  readAutostartLaunchTargetEpoch,
   resolveLoginShellPath,
   autostartHookFileExists,
   clearWatchdogStopped,
@@ -3654,6 +3655,13 @@ function applyCompanionOptions(argv: string[]): void {
 let watchdogStart = false;
 
 async function cmdStart(): Promise<void> {
+  // Snapshot the macOS autostart launch-target epoch at the earliest possible
+  // point. The preflight below (deployment verification, dependency install,
+  // credential probes) can run for seconds/minutes; a newer process may advance
+  // the epoch in that window. The claim must predate that advancement, or the
+  // stale-epoch guard reads the already-new epoch and cannot tell this in-flight
+  // start apart from the newer writer (same-version/dev overlap regression).
+  const autostartClaimEpoch = readAutostartLaunchTargetEpoch(CONFIG_DIR);
   // FIRST STATEMENT, before any await or dependency probe: those run as child
   // processes and would inherit the marker. See consumeAutostartUnitMarker.
   const bootHookStart = consumeAutostartUnitMarker();
@@ -3715,7 +3723,8 @@ async function cmdStart(): Promise<void> {
   // The boot hook marks itself so purely presentational waiting can be skipped
   // there (see startConfiguredFleet).
   await startConfiguredFleet(botsForCheck, { bootHookStart, watchdogStart, allowEmpty,
-    assertDeploymentCurrent: deploymentPermit?.assertCurrent });
+    assertDeploymentCurrent: deploymentPermit?.assertCurrent,
+    autostartClaimEpoch });
   // Explicit, non-blocking request to name the backend bugfix bot. Interactive
   // starts only: boot/watchdog starts have no reader for stdout.
   if (!bootHookStart && !watchdogStart && process.stdout.isTTY) {
@@ -3771,7 +3780,7 @@ async function preflightConfiguredBotCredentials() {
 
 async function startConfiguredFleet(
   botsForCheck: ReturnType<typeof loadBotsJson>,
-  options: { bootHookStart?: boolean; watchdogStart?: boolean; allowEmpty?: boolean; assertDeploymentCurrent?: () => void } = {},
+  options: { bootHookStart?: boolean; watchdogStart?: boolean; allowEmpty?: boolean; assertDeploymentCurrent?: () => void; autostartClaimEpoch?: number } = {},
 ): Promise<void> {
   let skippedForIntentionalStop = false;
   let startedSupervisor = false;
@@ -3781,6 +3790,10 @@ async function startConfiguredFleet(
   // interactive shell or autostart unit without stalling concurrent lock waiters.
   const { resolveFleetLoginShellPath } = await import('./core/fleet-runtime.js');
   const startLoginShellPath = resolveFleetLoginShellPath();
+  // Use the epoch snapshotted at cmdStart entry (before preflight awaits).
+  // The fallback keeps direct callers correct if they did not snapshot early.
+  const startAutostartEpoch = options.autostartClaimEpoch
+    ?? readAutostartLaunchTargetEpoch(CONFIG_DIR);
 
   await withFileLock(PM2_FLEET_MUTATION_LOCK_TARGET, async () => {
     await withFileLock(BOTS_JSON_FILE, async () => {
@@ -3877,6 +3890,8 @@ async function startConfiguredFleet(
         pkgRoot: PKG_ROOT,
         configDir: CONFIG_DIR,
         logDir: LOG_DIR,
+        version: getVersion(),
+        claimEpoch: startAutostartEpoch,
         // The boot hook's PATH must reflect the user's LOGIN shell, not the
         // environment of whoever happens to run this command — a CLI session's
         // PATH is narrower than the user's shell and would strip tool dirs
@@ -4168,6 +4183,11 @@ async function cmdStop(): Promise<void> {
 }
 
 async function cmdRestart(): Promise<void> {
+  // Snapshot the autostart launch-target epoch BEFORE any await: deployment
+  // verification and the restart/health-gate below can outlast a newer
+  // upgrade+refresh. A late read would observe the advanced epoch and disable
+  // the stale-epoch guard for this in-flight same-version/dev restart.
+  const restartAutostartEpoch = readAutostartLaunchTargetEpoch(CONFIG_DIR);
   const allowEmpty = process.argv.includes('--allow-empty');
   applyCompanionOptions(process.argv.slice(3));
   const { refreshPersistedEnv, readFailureFallback } = prepareRestartDriverContext();
@@ -4318,6 +4338,8 @@ async function cmdRestart(): Promise<void> {
       pkgRoot: PKG_ROOT,
       configDir: CONFIG_DIR,
       logDir: LOG_DIR,
+      version: getVersion(),
+      claimEpoch: restartAutostartEpoch,
       // Same reason as the start path: the unit's PATH must come from the
       // user's login shell, not from this process's (possibly narrowed) PATH.
       // Probed above, outside this lock.
@@ -4378,8 +4400,10 @@ async function ensureBotDaemonStopped(
       if (r.ok) {
         return { ok: true, state: r.state, processName: r.name };
       }
-      // fleet_down maps to already-stopped for a single bot: if no supervisor is
-      // running, that bot isn't running either — the stop intent is satisfied.
+      // fleet_down maps to already-stopped for a single bot: no live supervisor
+      // owns the fleet, and stopBotViaSupervisor() already persisted durable
+      // stop-bot intent before returning fleet_down so any supervisor still in
+      // its pre-claim bootstrap window will honor it instead of spawning (#5004).
       if (r.reason === 'fleet_down') {
         return { ok: true, state: 'already-stopped', processName: r.name ?? appId };
       }
@@ -8765,6 +8789,9 @@ async function readCardUsageSnapshotForSend(
       // BOT_HOME transcript fallback for CLI-data-redirected / sandboxed bots
       // (parity with the daemon reader and the ledger/dashboard consumers).
       larkAppId: resolvedLarkAppId,
+      ...((session.cliId ?? session.adoptedFrom?.cliId) === 'traex'
+        ? { traeHome: sessionTraexHome(session.sessionId, resolvedLarkAppId, cwd) }
+        : {}),
       fresh: true,
       // 定价覆盖：从 bot 配置解析，未配置时 undefined（costCny 缺省）。
       pricing: larkAppId ? resolvePricingForCli(larkAppId) : undefined,
@@ -12232,7 +12259,7 @@ import {
   toCardQuota,
   type StatuslineClaudeSessionIdentity,
 } from './services/statusline-snapshot.js';
-import { resolveSessionTranscriptPath } from './services/transcript-resolver.js';
+import { resolveSessionTranscriptPath, sessionTraexHome } from './services/transcript-resolver.js';
 import {
   resolveQuoteTarget,
   shouldSuppressImplicitReplyTarget,
@@ -24861,6 +24888,11 @@ function getVersion(): string {
 }
 
 const command = process.argv[2];
+if (command === 'tmates-runner') {
+  logger.setSilent(true);
+  await (await import('./tmates-runner.js')).runTMates();
+  process.exit(0);
+}
 
 let sendPreflight: SendPreflight | undefined;
 if (command === 'send') {
@@ -27003,6 +27035,7 @@ switch (command) {
       pkgRoot: PKG_ROOT,
       configDir: CONFIG_DIR,
       logDir: LOG_DIR,
+      version: getVersion(),
       // The boot hook must carry the user's LOGIN-shell PATH — the CLI's own
       // PATH may be narrower (a session), and a narrower PATH would delete
       // the user's tool dirs from the unit.
