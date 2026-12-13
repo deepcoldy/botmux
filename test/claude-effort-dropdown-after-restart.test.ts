@@ -283,6 +283,44 @@ describe('Claude effort dropdown after restart (#5087)', () => {
         servingModel: 'm',
       });
     });
+
+    it('P2-1: binding a new native session preserves the process-generation floor', () => {
+      const oldSid = CLAUDE_SID;
+      const newSid = 'd4d4d4d4-0000-4000-8000-000000005175';
+      const tracker = new ClaudeModelFallbackTracker();
+      tracker.bind(oldSid);
+      // Watcher/CLI generation floor is stronger (10s) than the switch cutoff (5s).
+      tracker.advanceLiveProofFloor(Date.parse('2026-04-01T10:00:10.000Z'));
+      // seed() on the new SID goes through bind()->session reset; the floor survives.
+      expect(tracker.bind(newSid)).toBe(true);
+      // A 7.5s history reply is after the 5s cutoff but before the 10s floor: rejected.
+      const hist = assistantEvent('claude-sonnet-4-6', 'h75', '2026-04-01T10:00:07.500Z');
+      expect(tracker.observe([hist])).toBeNull();
+      // The genuine 12s live reply emits once.
+      expect(tracker.observe([assistantEvent('claude-sonnet-4-6', 'live12', '2026-04-01T10:00:12.000Z')])).toEqual({
+        claudeSessionId: newSid, servingModel: 'claude-sonnet-4-6',
+      });
+    });
+
+    it('P2-2: a fresh-spawn reset (crash-diagnostic retry) re-arms same-model proof', () => {
+      // Reproduces the bypassed respawn sequence: old generation went live on A,
+      // then a direct spawnCli without killCli must reset dedupe so the new
+      // generation's first same-model proof is not swallowed.
+      const tracker = new ClaudeModelFallbackTracker();
+      tracker.bind(CLAUDE_SID);
+      tracker.advanceLiveProofFloor(Date.parse('2026-04-01T10:00:00.000Z'));
+      expect(tracker.observe([assistantEvent('claude-opus-4-6', 'old-live', '2026-04-01T10:01:00.000Z')])).toEqual({
+        claudeSessionId: CLAUDE_SID, servingModel: 'claude-opus-4-6',
+      });
+      // spawnCli's per-generation reset clears dedupe + floor.
+      tracker.reset();
+      // New watcher establishes a fresh floor; seed may be empty/historical.
+      tracker.advanceLiveProofFloor(Date.parse('2026-04-01T10:05:00.000Z'));
+      // First post-floor same-model live turn must emit (not deduped to null).
+      expect(tracker.observe([assistantEvent('claude-opus-4-6', 'new-live', '2026-04-01T10:06:00.000Z')])).toEqual({
+        claudeSessionId: CLAUDE_SID, servingModel: 'claude-opus-4-6',
+      });
+    });
   });
 
   describe('Full restart end-to-end replay (transcript -> tracker -> worker-pool -> Feishu card)', () => {
@@ -617,7 +655,8 @@ describe('PR #5175 review edge regressions (generation/session/floor)', () => {
     expect(ds.statuslineActiveModelStale).toBe(true);
   });
 
-  it('P2-3: a native episode change drops the previous session cached effort', () => {
+  it('P2-3: a native episode change drops stale effort and patches the runtime card', () => {
+    const runtimePatch = vi.fn();
     const ds: any = {
       session: { cliSessionId: 'old-sid', workerGeneration: 1, pendingForkSession: undefined, titleSource: 'cli' },
       activeReasoningEffort: 'high',
@@ -627,17 +666,53 @@ describe('PR #5175 review edge regressions (generation/session/floor)', () => {
       sessionStore: { updateSession: vi.fn() }, recordOwnershipForDaemonSession: vi.fn(),
       noteProjectAssociationChanged: vi.fn(), managedAuxUiSuppressed: () => true,
       syncAntigravityGroupTitle: vi.fn(), cliAutoTitlePoller: { trigger: vi.fn() },
-      scheduleStreamingCardTitlePatch: vi.fn(),
+      scheduleStreamingCardTitlePatch: () => false, // auto-title path is a no-op here
+      scheduleActiveRuntimePatch: runtimePatch,
     });
 
     handle({ type: 'cli_session_id', cliSessionId: 'new-sid' });
     expect(ds.session.cliSessionId).toBe('new-sid');
     expect(ds.activeReasoningEffort).toBeUndefined();
+    // Even when the title patch is suppressed, the runtime card must refresh.
+    expect(runtimePatch).toHaveBeenCalledTimes(1);
 
-    // Same-id refresh is not an episode change: a fresh observation is retained.
+    // Same-id refresh is not an episode change: a fresh observation is retained
+    // and no extra runtime patch is forced by the clearing branch.
+    runtimePatch.mockClear();
     ds.activeReasoningEffort = 'high';
     handle({ type: 'cli_session_id', cliSessionId: 'new-sid' });
     expect(ds.activeReasoningEffort).toBe('high');
+    expect(runtimePatch).not.toHaveBeenCalled();
+  });
+
+  it('P2-4: warm reattach / folded same-gen rollback cannot restore stale over a live proof', () => {
+    for (const shape of ['reattach', 'folded'] as const) {
+      const runtimePatch = vi.fn();
+      const ds: any = {
+        larkAppId: APP_ID, chatId: 'oc', session: { sessionId: 's', cliSessionId: CLAUDE_SID, workerGeneration: 1 },
+        activeModel: 'claude-sonnet-4-6', statuslineActiveModelStale: false, activeModelFromSeed: false,
+        localProcessAttestation: { cliSpawnGeneration: 2 },
+        // Speculative snapshot taken before the live proof.
+        statuslineLaunchFenceRollback: { launchGen: 'g', notBeforeMs: 1, activeModelStale: true, activeModelFromSeed: true },
+        modelLiveProofWorkerGeneration: 1, modelLiveProofSpawnGeneration: 2,
+      };
+      const handle = makeHandler(['local_process_attestation', 'model_fallback'], {
+        ds, effectiveCliId: 'claude-code',
+        resolveStaleWindowLaunchModel, mergeModelFallbackObservation, normalizeClaudeModelId: (m: string) => m,
+        applyClaudeEffortObservation, persistStreamCardState: () => {}, scheduleActiveRuntimePatch: runtimePatch,
+        sessionStore: { updateSession: vi.fn() }, config: { terminalEffortWriteback: false },
+      }).handle;
+
+      if (shape === 'reattach') {
+        handle({ type: 'local_process_attestation', backendType: 'tmux', cliSpawnGeneration: 2, statuslineReattach: true });
+      } else {
+        // same generation as the held attestation -> folded-restart reconciliation
+        handle({ type: 'local_process_attestation', backendType: 'tmux', cliSpawnGeneration: 2 });
+      }
+      expect(ds.statuslineActiveModelStale, `${shape} stale`).toBe(false);
+      expect(ds.activeModelFromSeed, `${shape} fromSeed`).toBe(false);
+      expect(ds.statuslineLaunchFenceRollback, `${shape} rollback consumed`).toBeUndefined();
+    }
   });
 
   it('real observeModelFallbackEvents wrapper binds, forwards events and raises the floor', () => {

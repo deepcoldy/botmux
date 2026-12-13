@@ -33157,13 +33157,25 @@ function setupWorkerHandlers(
             logger.warn(`[${t}] Native program-status relay checkpoint could not be saved: ${String(error)}`);
           }
         }
-        const restoreLaunchFence = (): void => {
+        const proofCoversSpawn = (spawnGen: number | undefined): boolean =>
+          spawnGen !== undefined
+          && ds.modelLiveProofWorkerGeneration === workerGeneration
+          && ds.modelLiveProofSpawnGeneration === spawnGen;
+        const restoreLaunchFence = (spawnGen?: number): void => {
           const previous = ds.statuslineLaunchFenceRollback;
           if (!previous) return;
           ds.statuslineLaunchGen = previous.launchGen;
           ds.statuslineNotBeforeMs = previous.notBeforeMs;
           ds.statuslineActiveModelStale = previous.activeModelStale;
           ds.activeModelFromSeed = previous.activeModelFromSeed;
+          // A live proof for this same spawn may have landed after the
+          // speculative snapshot was taken (folded restart / warm reattach
+          // reconciliation). The snapshot's stale/fromSeed flags must not
+          // re-arm a fence the newer proof already cleared and consumed.
+          if (proofCoversSpawn(spawnGen)) {
+            ds.statuslineActiveModelStale = false;
+            ds.activeModelFromSeed = false;
+          }
           delete ds.statuslineLaunchFenceRollback;
         };
         const isFreshSpawn = msg.cliSpawnGeneration !== undefined
@@ -33173,16 +33185,14 @@ function setupWorkerHandlers(
           // the last attested generation/time/model fences rather than opening
           // the reader to every older dying writer. With no speculative launch
           // there is nothing to roll back, so the current state stays intact.
-          restoreLaunchFence();
+          restoreLaunchFence(msg.cliSpawnGeneration);
         } else {
           if (isFreshSpawn) {
             // A live model proof for THIS spawn may already have arrived before
             // a delayed attestation (native-relay / zellij async PID discovery).
             // Re-arming stale here would leave the dropdown empty until a later
             // model change even though the current process was already proven.
-            const alreadyProvenForSpawn = msg.cliSpawnGeneration !== undefined
-              && ds.modelLiveProofWorkerGeneration === workerGeneration
-              && ds.modelLiveProofSpawnGeneration === msg.cliSpawnGeneration;
+            const alreadyProvenForSpawn = proofCoversSpawn(msg.cliSpawnGeneration);
             if (!alreadyProvenForSpawn) {
               // A fresh CLI process (including the first spawn of a replacement
               // worker) commits its generation and invalidates the pre-spawn
@@ -33193,7 +33203,7 @@ function setupWorkerHandlers(
           } else {
             // A same-generation attestation can be the reconciliation of a
             // folded restart: no new CLI owns the speculative token.
-            restoreLaunchFence();
+            restoreLaunchFence(msg.cliSpawnGeneration);
           }
           if (msg.statuslineLaunchGen) ds.statuslineLaunchGen = msg.statuslineLaunchGen;
         }
@@ -34524,7 +34534,12 @@ function setupWorkerHandlers(
             // render as the new session's confirmed selection until a
             // session-matched claude_effort observation arrives; a model proof
             // for the new session does not prove its effort.
-            ds.activeReasoningEffort = undefined;
+            if (ds.activeReasoningEffort !== undefined) {
+              ds.activeReasoningEffort = undefined;
+              // The auto-title patch may be a no-op when auto-title is off, so
+              // explicitly refresh the runtime card to drop the stale selection.
+              scheduleActiveRuntimePatch(ds);
+            }
           }
         }
         ds.session.cliSessionId = msg.cliSessionId;

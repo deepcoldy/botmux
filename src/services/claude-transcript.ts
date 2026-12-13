@@ -533,15 +533,27 @@ export class ClaudeModelFallbackTracker {
   bind(claudeSessionId: string): boolean {
     if (claudeSessionId === this.claudeSessionId) return false;
     this.claudeSessionId = claudeSessionId;
-    this.reset();
+    // A native-session switch resets dedupe/model state but NOT the live-proof
+    // floor: the floor bounds the current CLI PROCESS generation, which is
+    // unchanged by /clear or a pid/fd SID correction. Dropping it here would
+    // let a weaker switch cutoff admit history older than the watcher/process
+    // boundary. A new process generation clears the floor via {@link reset}.
+    this.resetSessionState();
     return true;
   }
 
-  /** Forget everything remembered about the bound session. */
-  reset(): void {
+  /** Forget everything about the bound session while keeping the
+   *  process-generation live-proof floor. */
+  private resetSessionState(): void {
     this.seenUuids.clear();
     this.reportedServingModel = undefined;
     this.reportedServingModelFromSeed = false;
+  }
+
+  /** Forget everything remembered, including the live-proof floor. Used on
+   *  CLI generation teardown / a fresh spawn. */
+  reset(): void {
+    this.resetSessionState();
     this.liveProofFloorMs = undefined;
   }
 
