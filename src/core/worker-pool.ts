@@ -34958,6 +34958,9 @@ function setupWorkerHandlers(
               ds.activeModelFromSeed = ds.statuslineActiveModelStale === true;
             }
           } else {
+            if (ds.activeModelFromSeed || ds.statuslineActiveModelStale) {
+              runtimeChanged = true;
+            }
             ds.activeModelFromSeed = false;
             ds.statuslineActiveModelStale = false;
             if (ds.activeModel !== servingModel) {

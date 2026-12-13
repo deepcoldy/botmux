@@ -11928,6 +11928,7 @@ function revokeManagedTurnOriginForRestart(): void {
   if (typeof backgroundAuthorityHold !== 'undefined') backgroundAuthorityHold.reset();
   if (typeof legacyAgentAckPairer !== 'undefined') legacyAgentAckPairer.reset();
   if (typeof clearBackgroundHoldTimer === 'function') clearBackgroundHoldTimer();
+  if (typeof modelFallbackTracker !== 'undefined') modelFallbackTracker.reset();
   if (wasBackgroundHeld) activeTurnAuthority.clear();
   completeManagedTurnOriginRevocation(
     revoked,
@@ -19342,9 +19343,11 @@ function bridgeApplyFingerprintSwitch(matched: string, reason: string, cutoffMs:
   }
   // The switch moved us onto another Claude session: rebind the fallback
   // tracker to it (seed always publishes, so the daemon drops whatever the
-  // previous session left behind) before folding this file's own events in.
+  // previous session left behind) before folding this file's post-cutoff live
+  // events in (pre-cutoff history was already covered by the seed and must not
+  // falsely confirm a live post-spawn model).
   seedModelFallbackFromTranscript();
-  observeModelFallbackEvents(matched, drained.events);
+  observeModelFallbackEvents(matched, live);
   // Fold history into backgroundTaskTracker (and settle historical stops /
   // re-prove duration markers in backgroundAuthorityHold) BEFORE seeding
   // preexisting live tasks, so tasks that already stopped in history do not
@@ -19775,9 +19778,9 @@ function performRotationSwitch(newPath: string, cutoffMs: number, reason: string
     if (typeof fireClaudeRedriveEdge === 'function') fireClaudeRedriveEdge();
   }
   // Same as the fingerprint switch: rebind the fallback tracker to the Claude
-  // session we just rotated onto, then fold this file's own events in.
+  // session we just rotated onto, then fold only post-cutoff live events in.
   seedModelFallbackFromTranscript();
-  observeModelFallbackEvents(newPath, result.events);
+  observeModelFallbackEvents(newPath, live);
   // Background tasks survive /clear and report their stop into the NEW file,
   // possibly before this switch noticed it. Launches replayed from an older
   // CLI process are ignored by the tracker itself. Fold history first so
@@ -21735,6 +21738,7 @@ function stopBridgeWatcher(): void {
   if (typeof backgroundAuthorityHold !== 'undefined') backgroundAuthorityHold.reset();
   if (typeof legacyAgentAckPairer !== 'undefined') legacyAgentAckPairer.reset();
   if (typeof clearBackgroundHoldTimer === 'function') clearBackgroundHoldTimer();
+  if (typeof modelFallbackTracker !== 'undefined') modelFallbackTracker.reset();
   // This generation's transcript ends here. A turn whose stop_reason was read
   // but whose duration marker never came is final — settle it before the slate
   // is cleared below (an exit outside drainReliableTerminalBeforeInterrupt:
@@ -54458,6 +54462,7 @@ function killCli(opts: {
   if (typeof backgroundAuthorityHold !== 'undefined') backgroundAuthorityHold.reset();
   if (typeof legacyAgentAckPairer !== 'undefined') legacyAgentAckPairer.reset();
   if (typeof clearBackgroundHoldTimer === 'function') clearBackgroundHoldTimer();
+  if (typeof modelFallbackTracker !== 'undefined') modelFallbackTracker.reset();
   if (typeof promptReadyDisplacedTurns !== 'undefined') promptReadyDisplacedTurns.length = 0;
   activeTurnAuthority.clear();
   traexNativeContinuation.reset();

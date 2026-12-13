@@ -495,6 +495,13 @@ export class ClaudeModelFallbackTracker {
   /** Last serving model reported to the daemon, normalised. `undefined` = none
    *  reported yet for the bound session, so the first one always ships. */
   private reportedServingModel: string | undefined;
+  /** True while `reportedServingModel` was only populated from a historical
+   *  `seed()` scan and has not yet been confirmed by a live `observe()` turn.
+   *  The daemon keeps `statuslineActiveModelStale` raised on `seeded: true`
+   *  observations after a restart/resume, so the FIRST live assistant turn on
+   *  the same model must still ship once (non-seeded) to clear the stale fence,
+   *  while subsequent live turns and repeated seeds remain deduplicated. */
+  private reportedServingModelFromSeed = false;
 
   get boundClaudeSessionId(): string {
     return this.claudeSessionId;
@@ -520,6 +527,7 @@ export class ClaudeModelFallbackTracker {
   reset(): void {
     this.seenUuids.clear();
     this.reportedServingModel = undefined;
+    this.reportedServingModelFromSeed = false;
   }
 
   /** Fold newly-drained events in, newest last, and return what the daemon has
@@ -564,7 +572,7 @@ export class ClaudeModelFallbackTracker {
       const serving = servingModelFromAssistantEvent(ev);
       if (serving) servingModel = serving;
     }
-    return this.report(fallback, servingModel);
+    return this.report(fallback, servingModel, false);
   }
 
   /** Bind to `claudeSessionId` and report what the transcript tail can show
@@ -588,7 +596,7 @@ export class ClaudeModelFallbackTracker {
       this.acceptSwitch(seeded.fallback.uuid);
       fallback = seeded.fallback;
     }
-    return this.report(fallback, seeded.servingModel)
+    return this.report(fallback, seeded.servingModel, true)
       ?? { claudeSessionId: this.claudeSessionId };
   }
 
@@ -604,15 +612,23 @@ export class ClaudeModelFallbackTracker {
   private acceptSwitch(uuid: string): void {
     this.rememberUuid(uuid);
     this.reportedServingModel = undefined;
+    this.reportedServingModelFromSeed = false;
   }
 
   private report(
     fallback: ClaudeModelFallbackRecord | null | undefined,
     servingModel: string | undefined,
+    seeded = false,
   ): ModelFallbackObservation | null {
     const normalized = normalizeClaudeModelId(servingModel);
-    const servingChanged = normalized !== undefined && normalized !== this.reportedServingModel;
-    if (servingChanged) this.reportedServingModel = normalized;
+    const servingChanged = normalized !== undefined && (
+      normalized !== this.reportedServingModel
+      || (!seeded && this.reportedServingModelFromSeed)
+    );
+    if (servingChanged) {
+      this.reportedServingModel = normalized;
+      this.reportedServingModelFromSeed = seeded;
+    }
     if (fallback === undefined && !servingChanged) return null;
     return {
       claudeSessionId: this.claudeSessionId,
