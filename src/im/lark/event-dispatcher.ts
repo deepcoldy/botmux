@@ -6943,7 +6943,13 @@ async function decideRoutingWithSource(
     };
   }
   const regular = regularGroupRouting(larkAppId, messageId, chatId);
-  return resolution.fallback ? { ...regular, chatModeFallback: true } : regular;
+  return {
+    ...regular,
+    ...(resolution.fallback ? { chatModeFallback: true } : {}),
+    // A stale reuse (e.g. expired strict 'group' under regular-group new-topic
+    // routing) must also suppress the redundant forceRefresh below.
+    ...(resolution.stale ? { chatModeStale: true } : {}),
+  };
 }
 
 export async function decideRouting(

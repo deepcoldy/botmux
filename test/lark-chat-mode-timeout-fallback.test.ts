@@ -649,4 +649,80 @@ describe('Lark chat mode timeout fallback + event-dispatcher E2E (#5021)', () =>
     )).toBe(true);
     expect(infoLogs.some(line => line.includes('[chat-mode-converted]'))).toBe(false);
   });
+
+  it('does not let an outer HTTP 4xx mask an inner cause 5xx (wrapped transport failure)', async () => {
+    const chatId = 'oc_e2e_wrapped_outer400_inner503';
+    mockLarkGet.mockResolvedValueOnce({ code: 0, data: { chat_mode: 'topic' } });
+    await getChatModeStrict(APP_ID, chatId);
+    now += TTL_MS + 1;
+
+    const wrapped = Object.assign(new Error('Request failed with status code 400'), {
+      status: 400,
+      response: { status: 400 },
+      cause: { response: { status: 503 }, status: 503 },
+    });
+    mockLarkGet.mockRejectedValueOnce(wrapped);
+    await expect(getChatModeWithFallback(APP_ID, chatId)).resolves.toEqual({
+      mode: 'topic',
+      fallback: false,
+      stale: true,
+    });
+  });
+
+  it('inspects timeout name and disconnect message on wrapped cause layers', async () => {
+    const nameChat = 'oc_e2e_cause_timeout_name';
+    mockLarkGet.mockResolvedValueOnce({ code: 0, data: { chat_mode: 'topic' } });
+    await getChatModeStrict(APP_ID, nameChat);
+    now += TTL_MS + 1;
+    mockLarkGet.mockRejectedValueOnce(
+      Object.assign(new Error('request failed'), { cause: { name: 'TimeoutError', message: 'deadline' } }),
+    );
+    await expect(getChatModeWithFallback(APP_ID, nameChat)).resolves.toEqual({
+      mode: 'topic',
+      fallback: false,
+      stale: true,
+    });
+
+    const msgChat = 'oc_e2e_cause_socket_disconnected';
+    mockLarkGet.mockResolvedValueOnce({ code: 0, data: { chat_mode: 'topic' } });
+    await getChatModeStrict(APP_ID, msgChat);
+    now += TTL_MS + 1;
+    mockLarkGet.mockRejectedValueOnce(
+      Object.assign(new Error('request failed'), {
+        cause: { message: 'Client network socket disconnected before secure TLS connection was established' },
+      }),
+    );
+    await expect(getChatModeWithFallback(APP_ID, msgChat)).resolves.toEqual({
+      mode: 'topic',
+      fallback: false,
+      stale: true,
+    });
+  });
+
+  it('propagates stale through regular-group new-topic routing so no second forceRefresh is issued', async () => {
+    const chatId = 'oc_e2e_newtopic_stale_group';
+    botState.config.regularGroupReplyMode = 'new-topic';
+    const handlers = makeHandlers();
+    startLarkEventDispatcher(APP_ID, 'secret', handlers as any);
+
+    // Last strict confirmation was a flat regular group.
+    mockLarkGet.mockResolvedValueOnce({ code: 0, data: { chat_mode: 'group' } });
+    await getChatModeWithFallback(APP_ID, chatId);
+    now += TTL_MS + 1;
+
+    const etimedout = Object.assign(new Error('timeout of 15000ms exceeded'), { code: 'ETIMEDOUT' });
+    // Only ONE failure is queued for the event: the stale guard must skip the
+    // redundant forceRefresh, otherwise the second chat.get consumes a default
+    // undefined response and the call count becomes 3.
+    mockLarkGet.mockRejectedValueOnce(etimedout);
+    const msgId = 'om_newtopic_stale_1';
+    await capturedHandlers['im.message.receive_v1'](makeGroupMessageEvent({
+      chatId,
+      messageId: msgId,
+      text: 'top-level post in new-topic regular group during timeout',
+    }));
+    await flushEventWork();
+
+    expect(mockLarkGet).toHaveBeenCalledTimes(2);
+  });
 });

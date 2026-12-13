@@ -1456,34 +1456,60 @@ function isTransientTransportCode(code: unknown): code is string {
   return CHAT_MODE_TRANSPORT_CODES.has(upper) || CHAT_MODE_UNDICI_CODE_RE.test(upper);
 }
 
+/** One error layer in a wrapping chain (top-level error or a `cause`). */
+type ChatModeErrorLayer = {
+  name?: unknown;
+  code?: unknown;
+  status?: unknown;
+  message?: unknown;
+  response?: { status?: unknown } | null;
+  cause?: unknown;
+};
+
+/** Walk an error's `cause` chain (bounded against cycles). The SDK/axios can
+ *  wrap the transport failure, so every signal is checked on every layer: a
+ *  non-transient outer layer (e.g. outer HTTP 400) must not mask a transient
+ *  inner layer (5xx / timeout name / reset code / disconnect text). */
+function chatModeErrorLayers(error: unknown): ChatModeErrorLayer[] {
+  const layers: ChatModeErrorLayer[] = [];
+  let current: unknown = error;
+  for (let depth = 0; current && depth < 6; depth++) {
+    const layer = current as ChatModeErrorLayer;
+    layers.push(layer);
+    current = layer.cause;
+  }
+  return layers;
+}
+
 function isTransientChatModeTransportError(error: unknown): boolean {
-  const err = error as {
-    name?: unknown;
-    code?: unknown;
-    status?: unknown;
-    message?: unknown;
-    response?: { status?: unknown } | null;
-    cause?: { code?: unknown; status?: unknown; response?: { status?: unknown } | null } | null;
-  } | null | undefined;
-  if (err?.name === 'LarkCallTimeoutError' || err?.name === 'TimeoutError') return true;
-  // HTTP 5xx (e.g. 502/503/504 gateway errors) thrown by the transport layer
-  // are transient infrastructure failures, distinct from an HTTP 200 response
-  // carrying a non-zero Lark business code (classified as failure='api').
-  const httpStatus = [
-    err?.response?.status,
-    err?.status,
-    err?.cause?.response?.status,
-    err?.cause?.status,
-  ].find((s): s is number => typeof s === 'number');
-  if (httpStatus !== undefined && httpStatus >= 500 && httpStatus < 600) return true;
+  const layers = chatModeErrorLayers(error);
+  if (layers.some(layer => layer?.name === 'LarkCallTimeoutError' || layer?.name === 'TimeoutError')) {
+    return true;
+  }
+  // HTTP 5xx (e.g. 502/503/504 gateway errors) on ANY layer are transient
+  // infrastructure failures, distinct from an HTTP 200 response carrying a
+  // non-zero Lark business code (classified as failure='api'). Checking every
+  // status rather than the first numeric one keeps an outer 4xx from masking an
+  // inner 5xx.
+  if (layers.some(layer => {
+    const statuses = [layer?.response?.status, layer?.status];
+    return statuses.some(status => typeof status === 'number' && status >= 500 && status < 600);
+  })) {
+    return true;
+  }
   // Check EVERY code layer: a non-transport outer code (e.g. axios
   // ERR_BAD_REQUEST) must not mask a transient inner cause code
   // (ECONNRESET / UND_ERR_SOCKET). Structured codes and message tokens share
   // the same transient-code definition.
-  if ([err?.code, err?.cause?.code].some(isTransientTransportCode)) return true;
-  const message = String(err?.message ?? '');
-  if (CHAT_MODE_TRANSPORT_CODE_IN_MESSAGE_RE.test(message)) return true;
-  return /timeout|timed out|network error|connection (?:timed out|reset|refused|closed)|socket hang up|socket disconnected|fetch failed/.test(message.toLowerCase());
+  if (layers.some(layer => isTransientTransportCode(layer?.code))) return true;
+  for (const layer of layers) {
+    const message = String(layer?.message ?? '');
+    if (CHAT_MODE_TRANSPORT_CODE_IN_MESSAGE_RE.test(message)) return true;
+    if (/timeout|timed out|network error|connection (?:timed out|reset|refused|closed)|socket hang up|socket disconnected|fetch failed/.test(message.toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** `strict` records provenance: true only when the mode came from a successful
