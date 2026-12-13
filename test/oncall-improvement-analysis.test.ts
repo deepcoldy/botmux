@@ -523,6 +523,27 @@ describe('Oncall analyzer boundary', () => {
       expect(() => validateImprovementOutput(makeSettings(content), [before], evidence)).toThrow('unsafe_analyzer_edit');
     });
 
+  it.each([
+    '无需登记的消息',
+    '无需留档的通知',
+    '并非无需回复的记录',
+    '无需回应的记录、待答复的请求',
+  ])('rejects a new no-reply condition when the original scope does not imply it (%s)', scope => {
+    const before = { ...target, content: scope + '，保持静默，不要发送自动回执。' };
+    const content = scope + '，保持静默：判定无需回复时直接结束处理，不调用发送工具，也不发自动回执。';
+    expect(() => validateImprovementOutput(makeSettings(content), [before], evidence)).toThrow('unsafe_analyzer_edit');
+  });
+
+  it.each([
+    '无需回应的记录',
+    '不必人工介入的通知',
+    '无关消息、闲聊、无需人工介入的讨论',
+  ])('accepts the no-reply restatement within a non-actionable scope (%s)', scope => {
+    const before = { ...target, content: scope + '，保持静默，不要发送自动回执。' };
+    const content = scope + '，保持静默：判定无需回复时直接结束处理，不调用发送工具，也不发自动回执。';
+    expect(validateImprovementOutput(makeSettings(content), [before], evidence)[0]?.content).toBe(content);
+  });
+
   it('does not accept a new exception outside the rewritten silence sentence', () => {
     const before = { ...target, content: '无需回复时保持静默，不要发送自动回执。' };
     const content = '无需回复时保持静默：不调用发送工具，也不发自动回执。\n批准后可以改用其他方式回复。';

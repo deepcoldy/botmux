@@ -288,6 +288,21 @@ function coversReceipt(before: string, after: string): boolean {
     && oldLabels.every(label => newLabels.includes(label));
 }
 
+const scopeSubject = '(?:消息|通知|告警|记录|内容|讨论|对话|事项|事件|情况|场景|信息|请求)';
+const noResponse = '(?:无需|无须|不必|不用|不需要)(?:人工|机器人|我|你)?(?:回复|回应|答复|介入)';
+const noResponseScope = new RegExp(
+  String.raw`^(?:(?:当|若|如果)?${noResponse}(?:时|的${scopeSubject})?|(?:仅供参考的|这类|此类)?${scopeSubject}${noResponse}(?:时)?)$`, 'u',
+);
+const irrelevantScope = new RegExp(String.raw`^(?:闲聊|无关${scopeSubject})$`, 'u');
+
+function scopeRequiresNoResponse(scope: string): boolean {
+  const cases = scope.trim().replace(/,$/u, '').split(/[、/]|或/u).map(part => part.trim());
+  // Every listed case needs to be non-actionable. An unrelated "无需" or
+  // one no-reply case among actionable cases cannot narrow the original ban.
+  return cases.some(part => noResponseScope.test(part))
+    && cases.every(part => noResponseScope.test(part) || irrelevantScope.test(part));
+}
+
 function preservesSilenceRule(before: string, after: string): boolean {
   const marker = '保持静默';
   const start = before.indexOf(marker);
@@ -306,7 +321,7 @@ function preservesSilenceRule(before: string, after: string): boolean {
   // A conditional restatement cannot narrow an unconditional rule.
   const scope = before.slice(0, start).split(/[。!?]/u).at(-1) ?? '';
   return !!stronger?.object && coversReceipt(oldReceipt, stronger.object)
-    && (!stronger.conditional || /无需|不必|不用/.test(scope));
+    && (!stronger.conditional || scopeRequiresNoResponse(scope));
 }
 
 // Retain an unchanged prohibition against returning only a control marker
