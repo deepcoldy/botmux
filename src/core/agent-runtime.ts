@@ -422,7 +422,23 @@ function stampLeafName(sessionId: string): string {
  * path after the same lstat guard (the residual same-UID swap race there is the
  * accepted trust domain; production/CI run Linux).
  */
-function openPinnedSessionsDir(dataDir: string, create: boolean): { fd: number; base: string } | null {
+/**
+ * Result of pinning the shared `sessions` root:
+ * - `ok`: a real directory was opened and identity-verified; use fd/base and
+ *   close `fd` when done.
+ * - `unsafe-root`: the path is a symlink/non-directory (or its identity could not
+ *   be confirmed). Callers must NOT create/delete through it. The read path
+ *   maps this to UNREADABLE (the enforcement point); write paths skip the stamp
+ *   rather than abort the launch, because the read gate still forces a cold
+ *   start and this only affects a non-default relocated layout.
+ * - `null`: the directory is absent and `create=false` (genuine "no stamp").
+ */
+type PinnedSessionsDir =
+  | { kind: 'ok'; fd: number; base: string }
+  | { kind: 'unsafe-root' }
+  | null;
+
+function openPinnedSessionsDir(dataDir: string, create: boolean): PinnedSessionsDir {
   const dir = join(dataDir, 'sessions');
   let st: ReturnType<typeof lstatSync>;
   try {
@@ -434,7 +450,8 @@ function openPinnedSessionsDir(dataDir: string, create: boolean): { fd: number; 
     st = lstatSync(dir, { bigint: true });
   }
   if (st.isSymbolicLink() || !st.isDirectory()) {
-    throw new Error('runtime plugin stamp sessions directory is not a real directory');
+    // Never unlink/replace the shared root (would hide other sessions' state).
+    return { kind: 'unsafe-root' };
   }
   const fd = openSync(
     dir,
@@ -454,7 +471,7 @@ function openPinnedSessionsDir(dataDir: string, create: boolean): { fd: number; 
     throw error;
   }
   const base = existsSync('/proc/self/fd') ? join('/proc/self/fd', String(fd)) : dir;
-  return { fd, base };
+  return { kind: 'ok', fd, base };
 }
 
 /** Require an opened directory fd to be the same device/inode as a prior stat. */
@@ -513,7 +530,14 @@ function writePinnedAtomic(base: string, name: string, body: string): void {
     throw error;
   }
   closeSync(fd);
-  renameSync(tmpPath, join(base, name));
+  try {
+    renameSync(tmpPath, join(base, name));
+  } catch (error) {
+    // A directory leaf / EBUSY can make the rename fail; never leave the temp
+    // file behind (it would accumulate on every retry).
+    try { unlinkSync(tmpPath); } catch { /* best effort */ }
+    throw error;
+  }
 }
 
 /**
@@ -544,13 +568,14 @@ export function readRuntimePluginStamp(dataDir: string, sessionId: string): stri
   // Pin the parent inode first: a symlinked/non-directory shared `sessions`
   // root is unconfirmable (never "absent"), and a concurrent parent swap cannot
   // redirect the leaf open. A genuinely missing sessions dir means "no stamp".
-  let dir: { fd: number; base: string } | null;
+  let dir: PinnedSessionsDir;
   try {
     dir = openPinnedSessionsDir(dataDir, false);
   } catch {
     return RUNTIME_PLUGIN_STAMP_UNREADABLE;
   }
-  if (!dir) return undefined;
+  if (dir === null) return undefined;
+  if (dir.kind === 'unsafe-root') return RUNTIME_PLUGIN_STAMP_UNREADABLE;
 
   // Bind identity to ONE file object: open O_NOFOLLOW (rejects symlinks, so a
   // dangling/valid link can never be read as a stamp), fstat the opened fd, and
@@ -596,11 +621,15 @@ export function readRuntimePluginStamp(dataDir: string, sessionId: string): stri
  */
 export function markRuntimePluginStampPending(dataDir: string, sessionId: string): void {
   const name = stampLeafName(sessionId);
-  // create=true makes a missing sessions dir; a symlink/non-dir shared root
-  // throws instead of being replaced (replacing it would hide other sessions'
-  // state). The dir fd then pins every leaf operation against parent swaps.
+  // create=true makes a missing sessions dir. A symlink/non-dir shared root is
+  // an unsupported relocated layout: do NOT replace it (that would hide other
+  // sessions' state) and do NOT abort the launch just for stamp bookkeeping —
+  // skip the marker; the read side maps that root to UNREADABLE and the reattach
+  // gate still forces a cold start, so safety is enforced at the decision point.
+  // Real I/O errors and the dev/ino race mismatch still throw (fail closed).
   const dir = openPinnedSessionsDir(dataDir, true);
-  if (!dir) throw new Error('runtime plugin stamp sessions directory unavailable');
+  if (dir === null) throw new Error('runtime plugin stamp sessions directory unavailable');
+  if (dir.kind === 'unsafe-root') return;
   try {
     // Self-heal an abnormal directory/symlink at the stamp leaf: the atomic rename
     // cannot replace a directory (EISDIR) and a failed first write would wedge
@@ -618,16 +647,16 @@ export function writeRuntimePluginStamp(dataDir: string, sessionId: string, fing
   const name = stampLeafName(sessionId);
   if (!fingerprint) {
     // Clear is best-effort and must never delete through an unsafe/swappable
-    // parent. If the sessions root is a symlink/non-directory, skip silently:
-    // the reader classifies it UNREADABLE and forces a cold start, and the shared
-    // state behind the link is left exactly where it is.
-    let dir: { fd: number; base: string } | null;
+    // parent. If the sessions root is a symlink/non-directory, skip: the reader
+    // classifies it UNREADABLE and forces a cold start, and the shared state
+    // behind the link is left exactly where it is.
+    let dir: PinnedSessionsDir;
     try {
       dir = openPinnedSessionsDir(dataDir, false);
     } catch {
       return;
     }
-    if (!dir) return;
+    if (dir === null || dir.kind === 'unsafe-root') return;
     try {
       removePinnedLeaf(dir.base, name);
     } finally {
@@ -636,7 +665,8 @@ export function writeRuntimePluginStamp(dataDir: string, sessionId: string, fing
     return;
   }
   const dir = openPinnedSessionsDir(dataDir, true);
-  if (!dir) throw new Error('runtime plugin stamp sessions directory unavailable');
+  if (dir === null) throw new Error('runtime plugin stamp sessions directory unavailable');
+  if (dir.kind === 'unsafe-root') return; // see markPending: read gate enforces cold
   try {
     writePinnedAtomic(dir.base, name, fingerprint);
   } finally {

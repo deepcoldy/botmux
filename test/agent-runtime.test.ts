@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import {
@@ -496,12 +496,12 @@ describe('runtime plugin persistent-pane stamp', () => {
     expect(readRuntimePluginStamp(dataDir, 's1')).toBe(RUNTIME_PLUGIN_STAMP_PENDING);
   });
 
-  it('fails closed on a symlinked shared sessions root without hiding or deleting its state', () => {
-    // P2-1 (review 6318791293): `sessions` is the SHARED metadata root. The
-    // earlier self-heal unlinked the symlink and made an empty dir, hiding every
-    // other session's state that was reachable through the link. The correct
-    // contract is fail-closed: never replace the shared root, never delete
-    // through it.
+  it('skips stamp writes on a symlinked shared sessions root without hiding or deleting its state', () => {
+    // P2-1 (review 6318791293) + availability refinement: `sessions` is the
+    // SHARED metadata root. We must never unlink/replace the link (that hides
+    // other sessions' state) and must not brick every fresh launch just because
+    // the stamp cannot be written. Writes skip; the read side classifies the
+    // redirected root UNREADABLE so the reattach gate still forces a cold start.
     const root = mkdtempSync(join(tmpdir(), 'agent-runtime-oob-parent-'));
     roots.push(root);
     const dataDir = join(root, 'data');
@@ -514,23 +514,34 @@ describe('runtime plugin persistent-pane stamp', () => {
     writeFileSync(canary, 'CANARY-CONTENT');
     const sessionsLink = join(dataDir, 'sessions');
 
-    // Clear is best-effort and must not follow the link.
-    writeRuntimePluginStamp(dataDir, 'sess', undefined);
-    expect(existsSync(canary)).toBe(true);
-    expect(readFileSync(canary, 'utf8')).toBe('CANARY-CONTENT');
-    expect(lstatSync(sessionsLink).isSymbolicLink()).toBe(true);
+    // Clear / pending / fingerprint writes all degrade to a no-op, no throw.
+    expect(() => writeRuntimePluginStamp(dataDir, 'sess', undefined)).not.toThrow();
+    expect(() => markRuntimePluginStampPending(dataDir, 'sess')).not.toThrow();
+    expect(() => writeRuntimePluginStamp(dataDir, 'sess', 'fp')).not.toThrow();
 
-    // Pending must fail closed rather than replace the shared root.
-    expect(() => markRuntimePluginStampPending(dataDir, 'sess')).toThrow(/not a real directory/);
+    // Nothing behind the link is deleted or overwritten and the link survives.
     expect(existsSync(canary)).toBe(true);
     expect(readFileSync(canary, 'utf8')).toBe('CANARY-CONTENT');
-    // The link and the other session state behind it remain visible.
     expect(lstatSync(sessionsLink).isSymbolicLink()).toBe(true);
     expect(existsSync(join(sessionsLink, 'other.env-policy'))).toBe(true);
     expect(readFileSync(join(sessionsLink, 'other.env-policy'), 'utf8')).toBe('STATE');
 
-    // Reads classify the redirected shared root as unconfirmable, not absent.
+    // The enforcement point still fail-closes: reads are UNREADABLE, which
+    // forces a cold start regardless of the plugin switch.
     expect(readRuntimePluginStamp(dataDir, 'sess')).toBe(RUNTIME_PLUGIN_STAMP_UNREADABLE);
+    expect(runtimePluginRequiresColdStart(RUNTIME_PLUGIN_STAMP_UNREADABLE, 'fp', true)).toBe(true);
+    expect(runtimePluginRequiresColdStart(RUNTIME_PLUGIN_STAMP_UNREADABLE, undefined, false)).toBe(true);
+  });
+
+  it('does not leak a temp file when the atomic rename fails on a directory leaf', () => {
+    // P3-1 (independent adversarial review): a directory at the leaf makes
+    // renameSync fail EISDIR; the unique tmp file must be removed.
+    const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-tmp-leak-'));
+    roots.push(dataDir);
+    mkdirSync(join(dataDir, 'sessions', 's1.runtime-plugin'), { recursive: true });
+    expect(() => writeRuntimePluginStamp(dataDir, 's1', 'fp')).toThrow();
+    const leftover = readdirSync(join(dataDir, 'sessions')).filter((n) => n.startsWith('s1.runtime-plugin.tmp-'));
+    expect(leftover).toEqual([]);
   });
 
   it('rejects a real-directory A→B replacement via dev/ino identity (directory-replace)', () => {
