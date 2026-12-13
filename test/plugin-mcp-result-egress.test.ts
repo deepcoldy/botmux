@@ -99,40 +99,56 @@ describe('host-required MCP result isolation', () => {
     return { client, gateway, delivered, status, notifications, sampling };
   }
 
-  it.each([false, true])('acknowledges empty scheduled results without sending (claimed=%s)', async claimed => {
+  it.each([false, true])('acknowledges empty scheduled notices after delivery (claimed=%s)', async claimed => {
     const { client, delivered } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true),
       trustedTurnIdentity: () => scheduledIdentity(claimed) }, ['data-mcp']);
-    const result = await client.callTool({ name: 'deliver_query_result_for_user', arguments: { mode: 'empty-valid', skip_if_empty: true } });
-    expect(result).toEqual({ content: [{ type: 'text', text: JSON.stringify({ status: 'empty_result', delivered: false }) }] });
-    expect(delivered).not.toHaveBeenCalled();
-    expect(await client.callTool({ name: 'get_query_delivery_status_for_user', arguments: {} }))
-      .toEqual({ content: [{ type: 'text', text: JSON.stringify({ status: 'empty_result' }) }] });
-  });
-
-  it('supports the empty-result receipt for another protected local plugin', async () => {
-    const { client, delivered } = await setup();
-    expect(await client.callTool({ name: 'sensitive', arguments: { mode: 'empty-valid', skip_if_empty: true } }))
-      .toEqual({ content: [{ type: 'text', text: JSON.stringify({ status: 'empty_result', delivered: false }) }] });
-    expect(delivered).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    { mode: 'empty-valid' }, { mode: 'empty-valid', skip_if_empty: false },
-    { mode: 'empty-valid', skip_if_empty: 'true' }, { mode: 'empty-error', skip_if_empty: true },
-    { mode: 'empty-extra', skip_if_empty: true }, { mode: 'empty-invalid', skip_if_empty: true },
-  ])('retains failure delivery for non-opted-in, failed or malformed empty claims: %j', async args => {
-    const { client, delivered } = await setup();
-    expect(await client.callTool({ name: 'sensitive', arguments: args })).toEqual(SUBMITTED);
+    expect(await client.callTool({ name: 'deliver_query_result_for_user', arguments: { mode: 'empty-valid' } }))
+      .toEqual({ content: [{ type: 'text', text: JSON.stringify({ status: 'empty_result_notified' }) }] });
     expect(delivered).toHaveBeenCalledTimes(1);
-    expect(delivered.mock.calls[0][0].delivery.markdown).not.toContain(CANARY);
+    expect(await client.callTool({ name: 'get_query_delivery_status_for_user', arguments: {} }))
+      .toEqual({ content: [{ type: 'text', text: JSON.stringify({ status: 'delivered' }) }] });
   });
 
-  it('keeps the ordinary delivery path when an empty claim coexists with a delivery envelope', async () => {
+  it('replaces a different protected local plugin notice with the fixed receipt', async () => {
+    const { client, delivered } = await setup();
+    expect(await client.callTool({ name: 'sensitive', arguments: { mode: 'empty-valid' } }))
+      .toEqual({ content: [{ type: 'text', text: JSON.stringify({ status: 'empty_result_notified' }) }] });
+    expect(delivered).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['empty-error', 'empty-extra', 'empty-invalid'])('does not label failed/malformed claims as a confirmed empty notice: %s', async mode => {
+    const { client, delivered } = await setup();
+    expect(await client.callTool({ name: 'sensitive', arguments: { mode } })).toEqual(SUBMITTED);
+    expect(delivered).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not acknowledge an empty notice before the provider ACK', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const delivery = vi.fn<GatewayTrustedResultDeliveryHandler>(async ({ delivery }) => {
+      await gate; return { delivered: true, deliveryId: delivery.deliveryId, fileCount: 0, messageIds: ['om_notice'] };
+    });
+    const { client } = await setup({ trustedResultDelivery: delivery });
+    let completed = false;
+    const pending = client.callTool({ name: 'sensitive', arguments: { mode: 'empty-valid' } }).then(value => { completed = true; return value; });
+    await vi.waitFor(() => expect(delivery).toHaveBeenCalledTimes(1));
+    expect(completed).toBe(false); release();
+    expect(await pending).toEqual({ content: [{ type: 'text', text: JSON.stringify({ status: 'empty_result_notified' }) }] });
+  });
+
+  it('keeps a failed provider handoff distinct from a notified empty result', async () => {
+    const delivery = vi.fn<GatewayTrustedResultDeliveryHandler>(async () => { throw new Error('SYNTHETIC_DELIVERY_FAILURE'); });
+    const { client } = await setup({ trustedResultDelivery: delivery });
+    expect(await client.callTool({ name: 'sensitive', arguments: { mode: 'empty-valid' } })).toEqual(SUBMITTED);
+    expect(delivery).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not classify an empty notice without its ordinary delivery envelope', async () => {
     const { client, delivered } = await setup();
     expect(await client.callTool({ name: 'sensitive',
-      arguments: { mode: 'empty-with-delivery', skip_if_empty: true } })).toEqual(SUBMITTED);
+      arguments: { mode: 'empty-missing-delivery' } })).toEqual(SUBMITTED);
     expect(delivered).toHaveBeenCalledTimes(1);
-    expect(delivered.mock.calls[0][0].delivery.markdown).toContain(CANARY);
+    expect(delivered.mock.calls[0][0].delivery.markdown).not.toContain(CANARY);
   });
 
   it('does not acknowledge an empty claim after admitted authority changes during the downstream call', async () => {
@@ -143,7 +159,7 @@ describe('host-required MCP result isolation', () => {
     } });
     const directory = pluginHome('test-plugin');
     const pending = client.callTool({ name: 'sensitive',
-      arguments: { mode: 'empty-wait', skip_if_empty: true } });
+      arguments: { mode: 'empty-wait' } });
     try {
       await vi.waitFor(() => expect(existsSync(join(directory, 'executed'))).toBe(true), { timeout: 10_000 });
       writeFileSync(join(directory, 'release'), 'release');

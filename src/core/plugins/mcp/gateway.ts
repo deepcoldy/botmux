@@ -66,8 +66,8 @@ import {
   resultAuthorityScope,
   protectedDataToolMode,
   protectedExecutionSubmission,
-  isProtectedEmptyResult,
-  protectedEmptyResultSubmission,
+  isProtectedEmptyResultNotice,
+  protectedEmptyResultNoticeSubmission,
   requiresResultIsolation,
   snapshotResultEgressPolicy,
   type GatewayResultEgressPolicy,
@@ -404,7 +404,7 @@ function allocateName(
   return value;
 }
 
-type ProtectedOperation = { status: 'pending' | 'delivered' | 'failed' | 'unknown' | 'empty_result'; current?: () => boolean };
+type ProtectedOperation = { status: 'pending' | 'delivered' | 'failed' | 'unknown'; current?: () => boolean };
 
 export class PluginMcpGateway {
   readonly server: Server;
@@ -1234,13 +1234,6 @@ export class PluginMcpGateway {
           assertResultIsolation();
           return projectProtectedValidationStatus(result);
         }
-        if (protectedExecution && !this.readOnly && request.params.arguments?.skip_if_empty === true
-          && isProtectedEmptyResult(result)) {
-          assertResultIsolation();
-          if (operation) { operation.status = 'empty_result'; delete operation.current; }
-          process.stderr.write(`[botmux-mcp] protected delivery status=empty_result turn=${identity?.turnId?.slice(0, 20) ?? '-'} attempt=${identity?.dispatchAttempt ?? '-'}\n`);
-          return protectedEmptyResultSubmission();
-        }
         if (mandatoryIsolation && (!isRecord(deliveryValue)
           || deliveryValue.readPolicy !== 'receipt-only')) throw protectedFailure();
         if (this.readOnly) {
@@ -1312,7 +1305,8 @@ export class PluginMcpGateway {
             throw new Error('invalid_host_delivery_receipt');
           }
           if (operation) { operation.status = 'delivered'; delete operation.current; }
-          if (protectedExecution) return protectedExecutionSubmission();
+          if (protectedExecution) return isProtectedEmptyResultNotice(result)
+            ? protectedEmptyResultNoticeSubmission() : protectedExecutionSubmission();
           // The downstream result may contain business rows. Replace it wholesale:
           // never merge/spread it into the response visible to the external CLI.
           return {

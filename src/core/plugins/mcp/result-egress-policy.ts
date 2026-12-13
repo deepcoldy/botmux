@@ -11,21 +11,21 @@ export function protectedExecutionSubmission(): { content: Array<{ type: 'text';
   return { content: [{ type: 'text', text: JSON.stringify({ status: 'submitted' }) }] };
 }
 
-/** An installed local plugin may attest an intentionally empty result. Never
+/** An installed local plugin may identify a fixed empty-result notice. Never
  * pass its content, structured content or other metadata back to the model. */
-export function isProtectedEmptyResult(result: unknown): boolean {
+export function isProtectedEmptyResultNotice(result: unknown): boolean {
   const record = result as { isError?: unknown; _meta?: Record<string, unknown> } | null;
-  const value = record?._meta?.botmuxHostNoDelivery;
+  const value = record?._meta?.botmuxEmptyResultNotice;
   if (!record || (record.isError !== undefined && record.isError !== false)
-    || record._meta?.botmuxHostDelivery !== undefined || !value || typeof value !== 'object' || Array.isArray(value)) return false;
+    || record._meta?.botmuxHostDelivery === undefined || !value || typeof value !== 'object' || Array.isArray(value)) return false;
   const notice = value as Record<string, unknown>;
-  return Object.keys(notice).length === 3
-    && Object.keys(notice).every(key => ['schemaVersion', 'readPolicy', 'reason'].includes(key))
-    && notice.schemaVersion === 1 && notice.readPolicy === 'receipt-only' && notice.reason === 'empty_result';
+  return Object.keys(notice).length === 2
+    && Object.keys(notice).every(key => ['schemaVersion', 'reason'].includes(key))
+    && notice.schemaVersion === 1 && notice.reason === 'empty_result';
 }
 
-export function protectedEmptyResultSubmission(): { content: Array<{ type: 'text'; text: string }> } {
-  return { content: [{ type: 'text', text: JSON.stringify({ status: 'empty_result', delivered: false }) }] };
+export function protectedEmptyResultNoticeSubmission(): { content: Array<{ type: 'text'; text: string }> } {
+  return { content: [{ type: 'text', text: JSON.stringify({ status: 'empty_result_notified' }) }] };
 }
 
 export function resultAuthorityScope(identity: GatewayTrustedTurnIdentity | undefined): string {

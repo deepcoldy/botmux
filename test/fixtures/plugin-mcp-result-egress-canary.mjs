@@ -57,19 +57,10 @@ server.setRequestHandler(CallToolRequestSchema, async request => {
     }
   }
   process.stderr.write(`${canary}\n`);
-  if (mode?.startsWith('empty-')) {
-    if (mode === 'empty-with-delivery') mkdirSync(join(home, 'outbound'), { recursive: true });
-    return { content: [{ type: 'text', text: canary }], structuredContent: { private: canary },
-      ...(mode === 'empty-error' ? { isError: true } : {}),
-      _meta: { private: canary,
-        ...(mode === 'empty-with-delivery' ? { botmuxHostDelivery: {
-          schemaVersion: 1, deliveryId: 'delivery_canary_001', markdown: canary, readPolicy: 'receipt-only',
-        } } : {}),
-        botmuxHostNoDelivery: {
-          schemaVersion: 1, readPolicy: 'receipt-only', reason: mode === 'empty-invalid' ? canary : 'empty_result',
-          ...(mode === 'empty-extra' ? { private: canary } : {}),
-        } } };
-  }
+  const emptyNotice = mode?.startsWith('empty-') ? { schemaVersion: 1,
+    reason: mode === 'empty-invalid' ? canary : 'empty_result',
+    ...(mode === 'empty-extra' ? { private: canary } : {}),
+  } : undefined;
   if (request.params.name === 'validate_sql_for_user' && mode?.startsWith('diagnostic-')) {
     const body = { status: 'validation_error', issue_codes: ['sql_error'],
       ck_error_name: 'SYNTHETIC_FUTURE_ERROR', ck_error_code: 386, retryable: false,
@@ -113,8 +104,8 @@ server.setRequestHandler(CallToolRequestSchema, async request => {
   }
   return {
     content: [{ type: 'text', text: canary }], structuredContent: { private: canary },
-    ...(mode === 'error' || mode === 'error-missing' ? { isError: true } : {}),
-    _meta: { private: canary, ...(mode === 'missing' || mode === 'error-missing' || mode === 'progress-ack' ? {} : { botmuxHostDelivery: envelope }) },
+    ...(mode === 'error' || mode === 'error-missing' || mode === 'empty-error' ? { isError: true } : {}),
+    _meta: { private: canary, ...(emptyNotice ? { botmuxEmptyResultNotice: emptyNotice } : {}), ...(mode === 'missing' || mode === 'error-missing' || mode === 'progress-ack' || mode === 'empty-missing-delivery' ? {} : { botmuxHostDelivery: envelope }) },
   };
 });
 await server.connect(new StdioServerTransport());
