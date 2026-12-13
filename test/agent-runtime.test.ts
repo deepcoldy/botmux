@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import {
@@ -8,6 +8,7 @@ import {
   freezeRuntimeHostEnv,
   readRuntimePluginStamp,
   resolveAgentRuntime,
+  RUNTIME_PLUGIN_STAMP_UNREADABLE,
   RUNTIME_ROUTING_ENV_KEYS,
   runtimePluginFingerprint,
   runtimePluginRequiresColdStart,
@@ -34,6 +35,14 @@ function plugin(body: string) {
   const file = join(root, 'hook.mjs');
   writeFileSync(file, body);
   return file;
+}
+
+async function waitForFile(path: string, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!existsSync(path)) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${path}`);
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
 }
 
 // A plugin that exists on disk but is addressed by a RELATIVE path. The
@@ -190,6 +199,52 @@ describe('runtime plugin hook call', () => {
     expect(runtimePluginRequiresColdStart(fp1, diskFp2, true)).toBe(true);
     expect(runtimePluginRequiresColdStart(second.fingerprint, diskFp2, true)).toBe(true);
   });
+
+  it('does not bind overlapping first loads to different fingerprints when the file changes mid-load', async () => {
+    // Deterministic overlap: the v1 module blocks in a top-level await until a
+    // signal file appears, so its import stays in flight while we rewrite the
+    // entry and start a second concurrent load.
+    const root = mkdtempSync(join(tmpdir(), 'agent-runtime-overlap-'));
+    roots.push(root);
+    const file = join(root, 'hook.mjs');
+    const started = join(root, 'started');
+    const proceed = join(root, 'proceed');
+    writeFileSync(file, [
+      "import { writeFileSync as write, existsSync } from 'node:fs';",
+      `write(${JSON.stringify(started)}, '1');`,
+      'const deadline = Date.now() + 10000;',
+      `while (!existsSync(${JSON.stringify(proceed)})) { if (Date.now() > deadline) throw new Error('load timeout'); await new Promise(r => setTimeout(r, 5)); }`,
+      "export function beforeAgentSpawn() { return { bin:'/bin/w', args:[], cwd:'/', env:{ VER:'v1' } }; }",
+      '',
+    ].join('\n'));
+
+    const first = resolveAgentRuntime(file, launch);
+    await waitForFile(started);
+    // Entry changes while the first import is still pending.
+    writeFileSync(file, "export function beforeAgentSpawn() { return { bin:'/bin/w', args:[], cwd:'/', env:{ VER:'v2' } }; }\n");
+    const second = resolveAgentRuntime(file, launch);
+    // Attach handlers immediately (before releasing the blocked module) so the
+    // shared rejection is never momentarily unhandled on either engine.
+    const firstOutcome = first.then(() => 'resolved', (error: unknown) => (error as Error).message);
+    const secondOutcome = second.then(() => 'resolved', (error: unknown) => (error as Error).message);
+    writeFileSync(proceed, '1');
+
+    // The shared in-flight load observes the drift between its two hashes and
+    // fails closed for BOTH callers; the old code returned fp1 to one and fp2
+    // to the other while ESM executed the same v1 module.
+    const [firstMessage, secondMessage] = await Promise.all([firstOutcome, secondOutcome]);
+    expect(firstMessage).toMatch(/changed while loading/);
+    expect(secondMessage).toMatch(/changed while loading/);
+  }, 15000);
+
+  it('rejects a sparse args array instead of materializing an undefined argument', async () => {
+    const file = plugin(`export function beforeAgentSpawn() {
+      const args = ['ok'];
+      args[2] = 'x'; // index 1 is a hole; length becomes 3
+      return { bin:'/bin/w', args, cwd:'/', env:{} };
+    }`);
+    await expect(resolveAgentRuntime(file, launch)).rejects.toThrow();
+  });
 });
 
 describe('runtime plugin persistent-pane stamp', () => {
@@ -233,6 +288,49 @@ describe('runtime plugin persistent-pane stamp', () => {
     expect(runtimePluginRequiresColdStart(stamp, runtimePluginFingerprint(file), true)).toBe(false);
     writeFileSync(file, 'export const beforeAgentSpawn = () => ({});');
     expect(runtimePluginRequiresColdStart(stamp, runtimePluginFingerprint(file), true)).toBe(true);
+  });
+
+  it('treats blank or unreadable stamps as unconfirmable and cold-starts even when the plugin is off', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-bad-stamp-'));
+    roots.push(dataDir);
+    mkdirSync(join(dataDir, 'sessions'), { recursive: true });
+
+    writeFileSync(join(dataDir, 'sessions', 'blank.runtime-plugin'), '   \n');
+    const blank = readRuntimePluginStamp(dataDir, 'blank');
+    expect(blank).toBe(RUNTIME_PLUGIN_STAMP_UNREADABLE);
+    // A pane that may have been plugin-wrapped must not be reattached after the
+    // operator switches the plugin off when its stamp is corrupt.
+    expect(runtimePluginRequiresColdStart(blank, undefined, false)).toBe(true);
+    expect(runtimePluginRequiresColdStart(blank, 'fp', true)).toBe(true);
+
+    mkdirSync(join(dataDir, 'sessions', 'dir.runtime-plugin'));
+    const dirStamp = readRuntimePluginStamp(dataDir, 'dir');
+    expect(dirStamp).toBe(RUNTIME_PLUGIN_STAMP_UNREADABLE);
+    expect(runtimePluginRequiresColdStart(dirStamp, undefined, false)).toBe(true);
+
+    // A genuine absence still means "no plugin ever" and reattaches when off.
+    expect(readRuntimePluginStamp(dataDir, 'absent')).toBeUndefined();
+    expect(runtimePluginRequiresColdStart(undefined, undefined, false)).toBe(false);
+  });
+
+  it('recovers a directory stamp by replacing it on the next unwrapped launch', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-dir-stamp-'));
+    roots.push(dataDir);
+    mkdirSync(join(dataDir, 'sessions', 's1.runtime-plugin'), { recursive: true });
+    // The cold-start clear must remove the abnormal directory, then a fresh stamp
+    // write must succeed instead of failing on rename-over-directory.
+    writeRuntimePluginStamp(dataDir, 's1', undefined);
+    expect(existsSync(join(dataDir, 'sessions', 's1.runtime-plugin'))).toBe(false);
+    writeRuntimePluginStamp(dataDir, 's1', 'fp');
+    expect(readRuntimePluginStamp(dataDir, 's1')).toBe('fp');
+  });
+
+  it('refuses session ids that could escape the stamp directory', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-traversal-'));
+    roots.push(dataDir);
+    expect(readRuntimePluginStamp(dataDir, '../evil')).toBe(RUNTIME_PLUGIN_STAMP_UNREADABLE);
+    expect(() => writeRuntimePluginStamp(dataDir, '../evil', 'fp')).toThrow(/Invalid runtime plugin stamp session id/);
+    expect(() => writeRuntimePluginStamp(dataDir, 'a/b', 'fp')).toThrow();
   });
 });
 

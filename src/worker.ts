@@ -46097,6 +46097,14 @@ async function spawnCliBody(
     && credentialIsolationGate.mode !== 'remote-bypass';
   const credentialOnlySeatbelt = credentialIsolationGate.mode === 'seatbelt';
   const credentialOnlyBwrap = credentialIsolationGate.mode === 'bwrap';
+  // The earlier plugin mutex only covers the resolved FILE sandbox. Credential-only
+  // bwrap/Seatbelt is forced by device credentials/markers and wraps the command
+  // further down; a non-forwarding plugin replaces that command and would drop
+  // the credential mask silently. Refuse the combination instead of losing a
+  // mandatory isolation layer (the plugin is opt-in and unreleased).
+  if (runtimePlugin !== undefined && credentialBoundaryActive) {
+    throw new Error('Runtime plugin cannot be combined with mandatory credential-only isolation (bwrap/Seatbelt); launch refused');
+  }
   lastSpawnLinuxBwrap = process.platform === 'linux' && (sandboxRequested || credentialOnlyBwrap);
   /** Flavour of the per-session tree this spawn builds (null: none). */
   const requestedTreeFlavour = requestedSandboxTreeFlavour({

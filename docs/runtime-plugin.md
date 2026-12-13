@@ -52,7 +52,7 @@ export async function beforeAgentSpawn(input: {
 - 本回合的 git 命令行配置通道（`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` / `GIT_CONFIG_PARAMETERS`）始终按宿主重建。
 - 组装 `input.env` 时，per-bot `env` 里的 `GIT_CONFIG_*` 会按 PTY/tmux 后端过滤 `injectEnv` 的同一规则丢弃，git 身份以宿主 `prepareTurnGitConfigEnv` 写入的本回合 block 为准；`GITHUB_TOKEN` 等普通 per-bot 变量不受影响。
 
-  这些是 CLI 回连 botmux、`botmux send`/审批卡片路由、SessionStart ready 证明（runtime binding）、MCP 能力与 owner/git 身份所依赖的宿主事实，不是 allowlist 可剔除的普通环境变量；allowlist 应收窄的是 `PATH`/`HOME`/代理/凭据等普通环境。
+  其中身份/路由键是 CLI 回连 botmux、`botmux send`/审批卡片路由、SessionStart ready 证明（runtime binding）与 owner 身份所依赖的宿主事实，不允许 allowlist 剔除；MCP 能力通道、`BOTS_CONFIG` 等其余控制键可能携带 token 或宿主路径，allowlist 可以不转发（但保留时无法篡改）。allowlist 同时应收窄 `PATH`/`HOME`/代理/凭据等普通环境变量。
 
 ## 支持的启动形态
 
@@ -63,7 +63,7 @@ export async function beforeAgentSpawn(input: {
 - 非 `pty` / `tmux` 后端（hc、zellij、zmx 等）；
 - 同时开启了内置文件沙盒（见下文）。
 
-持久化会话（tmux）在 daemon 重启后：每次全新启动都会在会话数据目录记一份插件指纹（模块绝对路径 + 入口文件内容的 sha256）。指纹与当前配置一致时直接 reattach 存活窗格、不再调用钩子；指纹不同、插件开关状态变化、旧窗格没有指纹或当前插件文件读不到时，先杀掉窗格并确认已退出，再冷启动并经过钩子。指纹只覆盖入口文件，插件内部 import 的模块变化不会触发冷启动。
+持久化会话（tmux）在 daemon 重启后：每次全新启动都会在会话数据目录记一份插件指纹（模块绝对路径 + 入口文件内容的 sha256），记录的是该 worker 实际加载模块在首次加载时的指纹（交叠的首次加载共享同一份绑定；若入口文件在 `import` 期间发生变化导致前后哈希不一致，本次启动拒绝并把该路径在本 worker 内锁定，需重启 daemon）。指纹与当前配置一致时直接 reattach 存活窗格、不再调用钩子；指纹不同、插件开关状态变化、旧窗格没有指纹、当前插件文件读不到，或指纹戳损坏/空白/不可读（即使此时已关闭插件）时，先杀掉窗格并确认已退出，再冷启动并经过钩子。指纹只覆盖入口文件，插件内部 import 的模块变化不会触发冷启动。
 
 ## 插件启用时 daemon 侧的收敛
 
@@ -109,4 +109,4 @@ export function beforeAgentSpawn(input) {
 
 ## 与内置文件沙盒的关系
 
-`bots.json` / Dashboard 的文件沙盒（oncall / scratch，含 `BOTMUX_SANDBOX` 全局开关）是 botmux 托管的隔离；本插件是任意外部执行层（自带 sandbox、远程执行、trace）。两层叠在同一个 CLI 外面会在挂载、环境和进程树上互相冲突，所以**二者互斥**：插件启用时，解析出的沙盒模式不是 `off` 的会话直接拒绝启动，不会静默丢掉任何一层隔离。botmux 的凭据准备、会话路由和环境边界仍照常执行。
+`bots.json` / Dashboard 的文件沙盒（oncall / scratch，含 `BOTMUX_SANDBOX` 全局开关）是 botmux 托管的隔离；本插件是任意外部执行层（自带 sandbox、远程执行、trace）。两层叠在同一个 CLI 外面会在挂载、环境和进程树上互相冲突，所以**二者互斥**：插件启用时，解析出的沙盒模式不是 `off` 的会话直接拒绝启动，不会静默丢掉任何一层隔离。设备凭据/标记强制的 credential-only bwrap/Seatbelt（即使文件沙盒为 off）同样与插件互斥：凭据边界生效时拒绝启动，避免非转发型插件整体替换命令后丢掉凭据掩码。botmux 的凭据准备、会话路由和环境边界仍照常执行。

@@ -78,4 +78,16 @@ describe('runtime plugin persistent-pane wiring', () => {
     expect(mutex).toBeGreaterThan(-1);
     expect(worker.slice(mutex, mutex + 420)).toContain('Runtime plugin cannot be combined with the built-in sandbox');
   });
+
+  // 源码结构护栏(K2)：credential-only bwrap/Seatbelt 在文件沙盒互斥之后才求值；插件会整体
+  // 替换启动命令，可能丢掉强制的凭据掩码。必须在凭据边界确定后、命令包装/钩子之前拒绝该组合。
+  it('also refuses the plugin when mandatory credential-only isolation is active', () => {
+    const gate = worker.indexOf('const credentialBoundaryActive =');
+    expect(gate).toBeGreaterThan(-1);
+    const guard = worker.indexOf('Runtime plugin cannot be combined with mandatory credential-only isolation');
+    expect(guard).toBeGreaterThan(gate);
+    const hook = worker.indexOf('runtime = await resolveAgentRuntime(');
+    expect(guard).toBeLessThan(hook);
+    expect(worker.slice(gate, guard + 320)).toContain('runtimePlugin !== undefined && credentialBoundaryActive');
+  });
 });

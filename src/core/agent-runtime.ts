@@ -41,34 +41,64 @@ export type BeforeAgentSpawn = (input: Readonly<Launch>) => Command | Promise<Co
 export const RUNTIME_PLUGIN_HOOK_TIMEOUT_MS = 30_000;
 
 /**
- * Process-local memo of the plugin module loaded for a path. ESM already caches
- * modules by URL per process, but the fingerprint is read from disk separately
- * and can drift after an operator edits the entry file mid-life; stamping the
- * fresh disk hash while the cached hook still runs the old code would vouch for
- * a pane the old wrapper actually launched. Memoizing the fingerprint captured
- * at first load keeps the stamp truthful for this worker generation. The
- * cross-process reattach gate still reads the current disk hash, so after a
- * daemon restart the drift forces a cold start. Failed imports are not cached.
+ * Process-local binding of a plugin path to the module actually executed.
+ *
+ * Two races make a bare "hash disk, then import" unsafe for the persistent
+ * fingerprint stamp:
+ *  - Overlapping first loads both miss the cache and hash at different moments;
+ *    ESM hands both the same in-flight module but they can return different
+ *    fingerprints. Sharing one in-flight promise binds every caller to one
+ *    module + one fingerprint.
+ *  - The hash/import window can straddle an edit, so the hashed content and the
+ *    imported module differ. Re-hashing after import detects the drift; the
+ *    path is then poisoned for this process because ESM's own cache may keep
+ *    serving the drifted module even after the file is rolled back. A daemon
+ *    restart clears the poison.
+ *
+ * The cross-process reattach gate still reads the current disk hash, so after a
+ * daemon restart any real drift forces a cold start. Rejected loads (missing
+ * file / syntax) are evicted so a later launch can retry once the file is fixed;
+ * drift poisoning is permanent for the worker generation.
  */
-const runtimePluginLoadCache = new Map<string, { fingerprint: string | undefined; mod: { beforeAgentSpawn?: unknown } }>();
+type LoadedRuntimePlugin = { fingerprint: string | undefined; mod: { beforeAgentSpawn?: unknown } };
+const runtimePluginLoads = new Map<string, Promise<LoadedRuntimePlugin>>();
+const runtimePluginPoisoned = new Set<string>();
 
-async function loadRuntimePluginModule(modulePath: string): Promise<{ fingerprint: string | undefined; mod: { beforeAgentSpawn?: unknown } }> {
-  const cached = runtimePluginLoadCache.get(modulePath);
-  if (cached) return cached;
+async function loadRuntimePluginModule(modulePath: string): Promise<LoadedRuntimePlugin> {
   if (!isAbsolute(modulePath)) throw new Error('Runtime plugin requires an absolute module path');
-  // Capture the content identity of the module this process is about to load.
-  const fingerprint = runtimePluginFingerprint(modulePath);
-  let mod: { beforeAgentSpawn?: unknown };
-  try {
-    mod = await import(pathToFileURL(modulePath).href);
-  } catch (cause) {
-    // Keep the underlying load error (missing file / syntax / permission) so the
-    // operator can diagnose a broken plugin instead of seeing only a generic line.
-    throw new Error('Runtime plugin load failed; launch refused', { cause });
+  if (runtimePluginPoisoned.has(modulePath)) {
+    throw new Error('Runtime plugin file changed while loading earlier; refusing to start until the daemon restarts');
   }
-  const entry = { fingerprint, mod };
-  runtimePluginLoadCache.set(modulePath, entry);
-  return entry;
+  const existing = runtimePluginLoads.get(modulePath);
+  if (existing) return existing;
+
+  const load = (async (): Promise<LoadedRuntimePlugin> => {
+    // Content identity immediately before the async import.
+    const fingerprintBefore = runtimePluginFingerprint(modulePath);
+    let mod: { beforeAgentSpawn?: unknown };
+    try {
+      mod = await import(pathToFileURL(modulePath).href);
+    } catch (cause) {
+      // Keep the underlying load error (missing file / syntax / permission) so the
+      // operator can diagnose a broken plugin instead of seeing only a generic line.
+      throw new Error('Runtime plugin load failed; launch refused', { cause });
+    }
+    // The import may have read a different snapshot if the entry changed mid-load.
+    const fingerprintAfter = runtimePluginFingerprint(modulePath);
+    if (fingerprintBefore !== fingerprintAfter) {
+      runtimePluginPoisoned.add(modulePath);
+      throw new Error('Runtime plugin file changed while loading; refusing to start (let the file settle, then restart the daemon)');
+    }
+    return { fingerprint: fingerprintBefore, mod };
+  })();
+
+  // A plain load failure is retryable; evict the rejected entry. Drift rejects
+  // too but the poison set keeps the path locked regardless of eviction.
+  load.catch(() => {
+    if (runtimePluginLoads.get(modulePath) === load) runtimePluginLoads.delete(modulePath);
+  });
+  runtimePluginLoads.set(modulePath, load);
+  return load;
 }
 
 const GIT_CONFIG_COUNT_KEY = 'GIT_CONFIG_COUNT';
@@ -153,14 +183,20 @@ export async function resolveAgentRuntime(
   );
   if (!plan || typeof plan.bin !== 'string' || !isAbsolute(plan.bin) || hasNul(plan.bin)
     || typeof plan.cwd !== 'string' || !isAbsolute(plan.cwd) || hasNul(plan.cwd)
-    || !Array.isArray(plan.args) || plan.args.some(arg => typeof arg !== 'string' || hasNul(arg))
+    || !Array.isArray(plan.args)
     || !plan.env || Object.getPrototypeOf(plan.env) !== Object.prototype
     || Object.entries(plan.env).some(([key, value]) => !validEnvKey(key) || typeof value !== 'string' || hasNul(value))) {
     throw new Error('Invalid runtime plugin launch; refusing to start');
   }
+  // Materialize first: spreading a sparse array turns holes into `undefined`,
+  // which `.some()` on the original would skip. Validate the materialized copy.
+  const args = [...plan.args];
+  if (args.some(arg => typeof arg !== 'string' || hasNul(arg))) {
+    throw new Error('Invalid runtime plugin launch; refusing to start');
+  }
   // Own copies: the worker stamps and scrubs the env afterwards, and must not
   // write into an object the plugin may share across launches.
-  return { bin: plan.bin, args: [...plan.args], cwd: plan.cwd, env: { ...plan.env }, fingerprint: loadedFingerprint };
+  return { bin: plan.bin, args, cwd: plan.cwd, env: { ...plan.env }, fingerprint: loadedFingerprint };
 }
 
 /**
@@ -176,31 +212,72 @@ export function runtimePluginFingerprint(modulePath: string): string | undefined
   }
 }
 
+/**
+ * Sentinel for a stamp that exists but cannot be read as a usable fingerprint
+ * (blank content, a directory at the path, permission error other than ENOENT).
+ * It is never a legal sha256 hex fingerprint, so it cannot collide with one.
+ * Callers must treat it as "provenance unconfirmable" → cold start.
+ */
+export const RUNTIME_PLUGIN_STAMP_UNREADABLE = '\u0000runtime-plugin-stamp-unreadable';
+
+function assertSafeSessionSegment(sessionId: string): void {
+  // Session ids are randomUUIDs in the plugin launch path; reject anything that
+  // could escape the sessions/ stamp directory or be a path traversal.
+  if (!sessionId || sessionId === '.' || sessionId === '..' || /[\\/\0]/.test(sessionId)) {
+    throw new Error('Invalid runtime plugin stamp session id');
+  }
+}
+
 function runtimePluginStampPath(dataDir: string, sessionId: string): string {
+  assertSafeSessionSegment(sessionId);
   return join(dataDir, 'sessions', sessionId + '.runtime-plugin');
 }
 
 export function readRuntimePluginStamp(dataDir: string, sessionId: string): string | undefined {
-  try { return readFileSync(runtimePluginStampPath(dataDir, sessionId), 'utf8').trim() || undefined; }
-  catch { return undefined; }
+  let path: string;
+  try {
+    path = runtimePluginStampPath(dataDir, sessionId);
+  } catch {
+    return RUNTIME_PLUGIN_STAMP_UNREADABLE;
+  }
+  let raw: string;
+  try {
+    raw = readFileSync(path, 'utf8');
+  } catch (error) {
+    // ENOENT is the legitimate "no stamp" case; every other read failure (EISDIR,
+    // EACCES, …) means a stamp may exist but cannot be trusted → unconfirmable.
+    return (error as NodeJS.ErrnoException)?.code === 'ENOENT'
+      ? undefined
+      : RUNTIME_PLUGIN_STAMP_UNREADABLE;
+  }
+  const trimmed = raw.trim();
+  // We only ever write a 64-hex fingerprint or remove the file, so blank content
+  // is corruption/tampering, not an intentional empty record.
+  return trimmed || RUNTIME_PLUGIN_STAMP_UNREADABLE;
 }
 
 /** Record which plugin a freshly launched generation ran under (none removes it). */
 export function writeRuntimePluginStamp(dataDir: string, sessionId: string, fingerprint: string | undefined): void {
+  const path = runtimePluginStampPath(dataDir, sessionId);
   if (!fingerprint) {
-    rmSync(runtimePluginStampPath(dataDir, sessionId), { force: true });
+    // recursive also clears an abnormal directory placed at the stamp path; the
+    // session segment guard above keeps this inside the stamp directory.
+    rmSync(path, { force: true, recursive: true });
     return;
   }
   mkdirSync(join(dataDir, 'sessions'), { recursive: true, mode: 0o700 });
-  writeFileAtomic0600(runtimePluginStampPath(dataDir, sessionId), fingerprint);
+  writeFileAtomic0600(path, fingerprint);
 }
 
 /**
  * A surviving persistent pane may be reattached only when it was launched
  * under the same plugin state as configured now: same fingerprint, or no
- * plugin on either side. An unreadable plugin cannot be confirmed.
+ * plugin on either side. An unreadable/corrupt stamp or an unreadable plugin
+ * cannot be confirmed, so it always forces a cold start — even when the plugin
+ * has since been switched off (the pane may still run the old wrapper).
  */
 export function runtimePluginRequiresColdStart(stamp: string | undefined, fingerprint: string | undefined, active: boolean): boolean {
+  if (stamp === RUNTIME_PLUGIN_STAMP_UNREADABLE) return true;
   if (!active) return stamp !== undefined;
   return fingerprint === undefined || stamp !== fingerprint;
 }
