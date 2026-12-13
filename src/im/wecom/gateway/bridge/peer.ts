@@ -609,5 +609,10 @@ export async function peerCall(
   if (task.revoked || !this.taskAllowed(task)) {
     throw new Error('wecom_peer_authority_changed');
   }
-  return this.isTaskStopEffective(task) && operation === 'result' ? { ok: true, state: 'interrupted' } : response;
+  // Only a lane-confirmed/host stop may rewrite the peer's real result as
+  // interrupted. A speculative pending stop must preserve the peer response
+  // (e.g. still running): synthesizing interrupted here persists a terminal
+  // "任务已停止。" that a later denied /stop cannot roll back for a dispatched
+  // peer task.
+  return this.isTaskStopAuthoritative(task) && operation === 'result' ? { ok: true, state: 'interrupted' } : response;
 }

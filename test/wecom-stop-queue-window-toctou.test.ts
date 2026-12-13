@@ -1005,4 +1005,66 @@ describe('WeCom /stop queue-window permission TOCTOU & edge cleanups (#5090)', (
     await h.bridge.tick();
     expect(h.bridge.state.tasks[taskKey].modelSends?.settled?.['send-late-revoke']?.state).toBe('delivered');
   });
+
+  it('R3: a pending stop must not synthesize a peer interrupted terminal before lane adjudication', async () => {
+    const peerGate = gate();
+    const laneGate = gate();
+    let firstPeerResult = true;
+    const h = createBridgeHarness(
+      {
+        allowedUsers: ['owner'],
+        canTalkDaemonCommands: ['/status', '/stop'],
+        disableStreamingCard: true,
+      },
+    );
+
+    await h.bridge.receive(groupMsg('grant-alice', '/grant alice talk', 'owner', 'room'));
+    const taskMsg = groupMsg('alice-task-peer', '转交任务', 'alice', 'room');
+    await h.bridge.receive(taskMsg);
+    await h.bridge.tick(); // dispatch the local turn first
+    const taskKey = messageKey(h.bridge, taskMsg);
+    const task = h.bridge.state.tasks[taskKey];
+    task.peer = { id: 'peer-target', requestId: 'req-peer-1', sessionId: 'psess', triggerId: 'pturn' };
+
+    vi.spyOn(h.bridge, 'peerAccepted').mockReturnValue(true);
+    const sendPeer = vi.spyOn(h.bridge, 'sendPeer').mockImplementation(async () => {
+      if (firstPeerResult) {
+        firstPeerResult = false;
+        await peerGate.wait();
+      }
+      return { ok: true, state: 'running' } as never;
+    });
+
+    // The tick parks inside the peer result RPC; the /stop fast path lands while
+    // the peer still reports running and permission is valid.
+    const tickP = h.bridge.tick();
+    await peerGate.waiting;
+    const blockerP = h.bridge.enqueue(() => laneGate.wait());
+    const stopP = h.bridge.receive(groupMsg('alice-stop-peer', '@bot /stop', 'alice', 'room'));
+    expect(h.bridge.pendingTaskStops.has(taskKey)).toBe(true);
+
+    peerGate.open(); // peerCall returns the real running response while still pending
+    await laneGate.waiting; // tick finished; blocker holds the lane
+    h.patchPolicy({ canTalkDaemonCommands: ['/status'] }); // revoke only after the check
+    laneGate.open();
+    await Promise.all([tickP, blockerP, stopP]);
+
+    expect(h.repliesFor('alice-stop-peer')).toEqual(['此操作需要管理权限。']);
+    // No fabricated interrupted terminal was persisted, and no stop copy delivered.
+    expect(task.result).toBeUndefined();
+    expect(task.turnTerminalState).toBeUndefined();
+    expect(h.repliesFor('alice-task-peer')).toEqual([]);
+
+    // A later tick keeps polling the real peer response.
+    await h.bridge.tick();
+    expect(task.result).toBeUndefined();
+    expect(sendPeer).toHaveBeenCalled();
+
+    // Once the lane commits (stopRequested stays true and the pending entry is
+    // removed), the peer result is rewritten to interrupted authoritatively.
+    task.stopRequested = true;
+    h.bridge.pendingTaskStops.delete(taskKey);
+    const committed = await h.bridge.peerCall(task, 'result');
+    expect(committed.state).toBe('interrupted');
+  });
 });
