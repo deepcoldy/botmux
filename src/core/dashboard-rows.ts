@@ -357,7 +357,7 @@ function readSessionRowUsage(s: Session, workingDir?: string, opts?: DashboardRo
     cliSessionId: s.cliSessionId,
     cwd: workingDir ?? s.workingDir,
     larkAppId: s.larkAppId,
-    ...(cliId === 'traex' ? { traeHome: sessionTraexHome(s.sessionId, s.larkAppId) } : {}),
+    ...(cliId === 'traex' ? { traeHome: sessionTraexHome(s.sessionId, s.larkAppId, workingDir ?? s.workingDir) } : {}),
     ...(opts?.fresh !== undefined ? { fresh: opts.fresh } : {}),
   });
   // A Remote Runner transcript lives behind the provider boundary; the

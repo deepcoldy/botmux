@@ -12,7 +12,7 @@
  */
 import { createServer, type Server } from 'node:http';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -36,6 +36,7 @@ import {
 } from '../src/services/pi-transcript.js';
 import { normalizeSessionRow } from '../src/services/session-observe.js';
 import { openDatabaseSyncNow } from '../src/services/sqlite-compat.js';
+import { createSession, init as initSessionStore, updateSession } from '../src/services/session-store.js';
 import { makeKimiSession, wire } from './helpers/kimi-wire-fixture.js';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
@@ -89,6 +90,36 @@ function makeDaemonSession(opts: {
     hasHistory: false,
     workingDir: opts.workingDir,
   } as unknown as DaemonSession;
+}
+
+function persistUsageSession(opts: {
+  cliId: 'pi' | 'kimi' | 'traex';
+  cliSessionId?: string;
+  workingDir: string;
+  larkAppId: string;
+  adopted?: boolean;
+  scratch?: boolean;
+}) {
+  const session = createSession('oc_observe_four_native', 'om_observe_four_native', 'native usage', 'group', 'thread');
+  Object.assign(session, {
+    larkAppId: opts.larkAppId,
+    cliId: opts.cliId,
+    cliSessionId: opts.cliSessionId,
+    workingDir: opts.workingDir,
+    ...(opts.scratch ? { sandbox: 'scratch' as const } : {}),
+    ...(opts.adopted ? {
+      adoptedFrom: {
+        source: 'tmux' as const,
+        tmuxTarget: 'observe-four:1.0',
+        originalCliPid: 4242,
+        sessionId: opts.cliSessionId,
+        cliId: opts.cliId,
+        cwd: opts.workingDir,
+      },
+    } : {}),
+  });
+  updateSession(session);
+  return session;
 }
 
 function createMinimaxFixture(minimaxRoot: string, nativeSid: string, rows: Array<{
@@ -199,10 +230,12 @@ beforeEach(() => {
   prevDataDir = config.session.dataDir;
   config.session.dataDir = join(root, 'botmux-data');
   mkdirSync(config.session.dataDir, { recursive: true });
+  initSessionStore('cli_observe_four', { owner: true });
   prevEnv = {
     MINIMAX_DATA_DIR: process.env.MINIMAX_DATA_DIR,
     KIMI_CODE_HOME: process.env.KIMI_CODE_HOME,
     TRAE_HOME: process.env.TRAE_HOME,
+    PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
   };
   __resetSessionUsageCachesForTest();
   resetMinimaxUsageCacheForTest();
@@ -214,10 +247,12 @@ afterEach(async () => {
     await new Promise<void>(resolve => server!.close(() => resolve()));
     server = undefined;
   }
+  initSessionStore('observe-four-clis-cleanup');
   config.session.dataDir = prevDataDir;
   restoreEnvVar('MINIMAX_DATA_DIR', prevEnv.MINIMAX_DATA_DIR);
   restoreEnvVar('KIMI_CODE_HOME', prevEnv.KIMI_CODE_HOME);
   restoreEnvVar('TRAE_HOME', prevEnv.TRAE_HOME);
+  restoreEnvVar('PI_CODING_AGENT_DIR', prevEnv.PI_CODING_AGENT_DIR);
   __resetSessionUsageCachesForTest();
   resetMinimaxUsageCacheForTest();
   __testOnly_resetBotRegistry();
@@ -910,6 +945,205 @@ describe('botmux observe native context for minimax, kimi, pi, and traex', () =>
       compactions: null,
       measuredAt: T0 + 76_000,
       source: 'traex-jsonl',
+    });
+  });
+
+  it('Pi: adopted sessions do not inherit the bot profile of an unrelated process', () => {
+    const workDir = join(root, 'pi-adopted-work');
+    const defaultProfile = join(root, 'pi-adopted-default-profile');
+    const botProfile = join(root, 'pi-adopted-bot-profile');
+    mkdirSync(workDir, { recursive: true });
+    writePiModelsCatalog(defaultProfile, { team: { models: [{ id: 'shared', contextWindow: 200_000 }] } });
+    writePiModelsCatalog(botProfile, { team: { models: [{ id: 'shared', contextWindow: 999_999 }] } });
+    process.env.PI_CODING_AGENT_DIR = defaultProfile;
+    const larkAppId = 'cli_pi_adopted_profile';
+    registerBot({
+      larkAppId, larkAppSecret: '', apiOnly: true, cliId: 'pi', allowedUsers: [],
+      env: { PI_CODING_AGENT_DIR: botProfile },
+    });
+    const cliSessionId = randomUUID();
+    const stored = persistUsageSession({ cliId: 'pi', cliSessionId, workingDir: workDir, larkAppId, adopted: true });
+    const nativeDir = join(root, 'pi-adopted-native');
+    const measuredAtMs = T0 + 73_000;
+    createPiUsageFixture(nativeDir, cliSessionId, workDir, {
+      provider: 'team', model: 'shared', usedTokens: 51_000, measuredAtMs,
+    });
+    piPersistentTranscriptDir(config.session.dataDir, stored.sessionId, nativeDir, false);
+
+    const row = composeRowFromActive(makeDaemonSession({
+      cliId: 'pi', sessionId: stored.sessionId, cliSessionId, workingDir: workDir, larkAppId,
+    }), { fresh: true });
+    expect(row.contextUsage).toEqual({
+      usedTokens: 51_000, windowTokens: 200_000, compactions: null, measuredAt: measuredAtMs, source: 'pi-jsonl',
+    });
+  });
+
+  it('TraeX: adopted sessions do not inherit the bot TRAE_HOME of an unrelated process', () => {
+    const defaultHome = join(root, 'trae-adopted-default-home');
+    const botHome = join(root, 'trae-adopted-bot-home');
+    const dateDir = join(defaultHome, 'cli', 'sessions', '2026', '10', '21');
+    mkdirSync(dateDir, { recursive: true });
+    process.env.TRAE_HOME = defaultHome;
+    const cliSessionId = randomUUID();
+    writeFileSync(join(dateDir, `rollout-2026-10-21T08-00-00-${cliSessionId}.jsonl`), `${JSON.stringify({
+      timestamp: iso(74), type: 'event_msg', payload: { type: 'token_count', info: {
+        total_token_usage: { input_tokens: 1_000, output_tokens: 100 },
+        last_token_usage: { total_tokens: 500, input_tokens: 400, output_tokens: 100 },
+        model_context_window: 5_000,
+      } },
+    })}\n`);
+    const larkAppId = 'cli_traex_adopted_home';
+    registerBot({
+      larkAppId, larkAppSecret: '', apiOnly: true, cliId: 'traex', allowedUsers: [],
+      env: { TRAE_HOME: botHome },
+    });
+    const stored = persistUsageSession({
+      cliId: 'traex', cliSessionId, workingDir: root, larkAppId, adopted: true,
+    });
+
+    const row = composeRowFromActive(makeDaemonSession({
+      cliId: 'traex', sessionId: stored.sessionId, cliSessionId, workingDir: root, larkAppId,
+    }), { fresh: true });
+    expect(row.contextUsage).toEqual({
+      usedTokens: 500, windowTokens: 5_000, compactions: null, measuredAt: T0 + 74_000, source: 'traex-jsonl',
+    });
+  });
+
+  it('Pi: scratch sessions read models.json from the same clone as the transcript', () => {
+    const hostHome = join(realpathSync(root), 'pi-scratch-host-home');
+    const cloneHome = join(realpathSync(root), 'pi-scratch-clone-home');
+    const hostProfile = join(hostHome, 'pi-profile');
+    const cloneProfile = join(cloneHome, 'pi-profile');
+    writePiModelsCatalog(hostProfile, { team: { models: [{ id: 'shared', contextWindow: 999_999 }] } });
+    writePiModelsCatalog(cloneProfile, { team: { models: [{ id: 'shared', contextWindow: 200_000 }] } });
+    process.env.PI_CODING_AGENT_DIR = hostProfile;
+    const workDir = join(root, 'pi-scratch-work');
+    mkdirSync(workDir, { recursive: true });
+    const larkAppId = 'cli_pi_scratch_profile';
+    const cliSessionId = randomUUID();
+    const stored = persistUsageSession({
+      cliId: 'pi', cliSessionId, workingDir: workDir, larkAppId, scratch: true,
+    });
+    const measuredAtMs = T0 + 75_000;
+    createPiUsageFixture(join(hostHome, 'pi-native'), cliSessionId, workDir, {
+      provider: 'team', model: 'shared', usedTokens: 51_000, measuredAtMs,
+    });
+    createPiUsageFixture(join(cloneHome, 'pi-native'), cliSessionId, workDir, {
+      provider: 'team', model: 'shared', usedTokens: 51_000, measuredAtMs,
+    });
+    piPersistentTranscriptDir(config.session.dataDir, stored.sessionId, join(hostHome, 'pi-native'), false);
+    const sandboxDir = join(config.session.dataDir, 'sandboxes', stored.sessionId);
+    mkdirSync(sandboxDir, { recursive: true });
+    writeFileSync(join(sandboxDir, 'scratch.json'), JSON.stringify({ mappings: [{ from: hostHome, to: cloneHome }] }));
+
+    const row = composeRowFromActive(makeDaemonSession({
+      cliId: 'pi', sessionId: stored.sessionId, cliSessionId, workingDir: workDir, larkAppId,
+    }), { fresh: true });
+    expect(row.contextUsage).toEqual({
+      usedTokens: 51_000, windowTokens: 200_000, compactions: null, measuredAt: measuredAtMs, source: 'pi-jsonl',
+    });
+  });
+
+  it('Kimi: scratch sessions read config.toml from the same clone as the wire log', () => {
+    const hostHome = join(realpathSync(root), 'kimi-scratch-host-home');
+    const cloneHome = join(realpathSync(root), 'kimi-scratch-clone-home');
+    const hostKimiHome = join(hostHome, 'kimi-home');
+    const cloneKimiHome = join(cloneHome, 'kimi-home');
+    mkdirSync(hostKimiHome, { recursive: true });
+    mkdirSync(cloneKimiHome, { recursive: true });
+    writeFileSync(join(hostKimiHome, 'config.toml'), '[models."model-a"]\nmax_context_size = 999999\n');
+    writeFileSync(join(cloneKimiHome, 'config.toml'), '[models."model-a"]\nmax_context_size = 1000\n');
+    process.env.KIMI_CODE_HOME = hostKimiHome;
+    const workDir = join(root, 'kimi-scratch-work');
+    mkdirSync(workDir, { recursive: true });
+    const larkAppId = 'cli_kimi_scratch_home';
+    const stored = persistUsageSession({ cliId: 'kimi', workingDir: workDir, larkAppId, scratch: true });
+    const prompt = `<session_id>${stored.sessionId}</session_id>\nscratch home`;
+    const measuredAt = T0 + 76_000;
+    for (const home of [hostKimiHome, cloneKimiHome]) {
+      makeKimiSession(home, {
+        id: 'session_scratch_kimi', workDir, lastPrompt: prompt,
+        records: [
+          wire.prompt(0, prompt),
+          wire.llmRequest('model-a'),
+          { type: 'token_counting.measured', agentId: 'main', tokens: 100, time: measuredAt },
+        ],
+      });
+    }
+    const sandboxDir = join(config.session.dataDir, 'sandboxes', stored.sessionId);
+    mkdirSync(sandboxDir, { recursive: true });
+    writeFileSync(join(sandboxDir, 'scratch.json'), JSON.stringify({ mappings: [{ from: hostHome, to: cloneHome }] }));
+
+    const row = composeRowFromActive(makeDaemonSession({
+      cliId: 'kimi', sessionId: stored.sessionId, workingDir: workDir, larkAppId,
+    }), { fresh: true });
+    expect(row.contextUsage).toEqual({
+      usedTokens: 100, windowTokens: 1_000, compactions: null, measuredAt, source: 'kimi-wire',
+    });
+  });
+
+  it('TraeX: resolves a relative per-bot TRAE_HOME against the session cwd', () => {
+    const workDir = join(root, 'trae-relative-work');
+    const childHome = join(workDir, '.trae');
+    const dateDir = join(childHome, 'cli', 'sessions', '2026', '10', '21');
+    mkdirSync(dateDir, { recursive: true });
+    process.env.TRAE_HOME = join(root, 'trae-relative-daemon-home');
+    const cliSessionId = randomUUID();
+    writeFileSync(join(dateDir, `rollout-2026-10-21T08-00-00-${cliSessionId}.jsonl`), `${JSON.stringify({
+      timestamp: iso(77), type: 'event_msg', payload: { type: 'token_count', info: {
+        total_token_usage: { input_tokens: 1_000, output_tokens: 100 },
+        last_token_usage: { total_tokens: 500, input_tokens: 400, output_tokens: 100 },
+        model_context_window: 5_000,
+      } },
+    })}\n`);
+    const larkAppId = 'cli_traex_relative_home';
+    registerBot({
+      larkAppId, larkAppSecret: '', apiOnly: true, cliId: 'traex', allowedUsers: [],
+      env: { TRAE_HOME: '.trae' },
+    });
+
+    const row = composeRowFromActive(makeDaemonSession({
+      cliId: 'traex', sessionId: 'traex-relative-home', cliSessionId, workingDir: workDir, larkAppId,
+    }), { fresh: true });
+    expect(row.contextUsage).toEqual({
+      usedTokens: 500, windowTokens: 5_000, compactions: null, measuredAt: T0 + 77_000, source: 'traex-jsonl',
+    });
+  });
+
+  it('TraeX: resolves a missing native id from the child home state database', () => {
+    const childHome = join(root, 'trae-no-id-child-home');
+    const cliDir = join(childHome, 'cli');
+    const dateDir = join(cliDir, 'sessions', '2026', '10', '21');
+    mkdirSync(dateDir, { recursive: true });
+    process.env.TRAE_HOME = join(root, 'trae-no-id-daemon-home');
+    const sessionId = 'traex-no-native-id';
+    const nativeSid = randomUUID();
+    const db = openDatabaseSyncNow(join(cliDir, 'state_5.sqlite'))!;
+    try {
+      db.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, first_user_message TEXT, preview TEXT, created_at INTEGER)');
+      db.prepare('INSERT INTO threads (id, first_user_message, preview, created_at) VALUES (?, ?, ?, ?)')
+        .run(nativeSid, '', `<session_id>${sessionId}</session_id>\nopening prompt`, 1);
+    } finally {
+      db.close();
+    }
+    writeFileSync(join(dateDir, `rollout-2026-10-21T08-00-00-${nativeSid}.jsonl`), `${JSON.stringify({
+      timestamp: iso(78), type: 'event_msg', payload: { type: 'token_count', info: {
+        total_token_usage: { input_tokens: 1_000, output_tokens: 100 },
+        last_token_usage: { total_tokens: 500, input_tokens: 400, output_tokens: 100 },
+        model_context_window: 5_000,
+      } },
+    })}\n`);
+    const larkAppId = 'cli_traex_no_native_id';
+    registerBot({
+      larkAppId, larkAppSecret: '', apiOnly: true, cliId: 'traex', allowedUsers: [],
+      env: { TRAE_HOME: childHome },
+    });
+
+    const row = composeRowFromActive(makeDaemonSession({
+      cliId: 'traex', sessionId, workingDir: root, larkAppId,
+    }), { fresh: true });
+    expect(row.contextUsage).toEqual({
+      usedTokens: 500, windowTokens: 5_000, compactions: null, measuredAt: T0 + 78_000, source: 'traex-jsonl',
     });
   });
 

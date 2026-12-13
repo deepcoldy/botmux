@@ -8766,7 +8766,7 @@ async function readCardUsageSnapshotForSend(
       // (parity with the daemon reader and the ledger/dashboard consumers).
       larkAppId: resolvedLarkAppId,
       ...((session.cliId ?? session.adoptedFrom?.cliId) === 'traex'
-        ? { traeHome: sessionTraexHome(session.sessionId, resolvedLarkAppId) }
+        ? { traeHome: sessionTraexHome(session.sessionId, resolvedLarkAppId, cwd) }
         : {}),
       fresh: true,
       // 定价覆盖：从 bot 配置解析，未配置时 undefined（costCny 缺省）。

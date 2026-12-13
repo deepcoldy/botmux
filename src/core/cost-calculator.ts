@@ -6,6 +6,7 @@ import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, re
 import { dirname, join, resolve } from 'node:path';
 import { logger } from '../utils/logger.js';
 import type { CliId } from '../adapters/cli/types.js';
+import { resolveKimiHome } from '../adapters/cli/kimi-session.js';
 import type { SessionTokenUsageSnapshot } from '../types.js';
 import { findAidenLatestCheckpointByBotmuxSessionId, findAidenLatestCheckpointBySessionId } from '../services/aiden-checkpoints.js';
 import {
@@ -14,6 +15,7 @@ import {
   resolveSessionTranscriptPath,
   resolveSessionTranscriptPaths,
   sessionCliEnv,
+  sessionTranscriptViewPath,
 } from '../services/transcript-resolver.js';
 import { scanJsonlBackward, scanJsonlFromFd, scanJsonlFromOffset, type JsonlCursor } from '../services/jsonl-cursor.js';
 import { estimateCostCny, type ResolvedModelPricing } from '../services/model-pricing.js';
@@ -1646,10 +1648,13 @@ function readSessionUsage(q: SessionTokenUsageQuery): UsageReadResult | null {
   const read = cached ? { ...cached, transcriptPath: resolved.path } : cached;
   if (q.cliId === 'pi' && read) {
     const profile = piCodingAgentDir(sessionCliEnv(q.sessionId, q.larkAppId), q.cwd);
-    return withPiContextWindow(read, profile ? join(profile, 'models.json') : undefined);
+    const modelsPath = profile
+      ? sessionTranscriptViewPath(q.sessionId, join(profile, 'models.json'))
+      : undefined;
+    return withPiContextWindow(read, modelsPath);
   }
   if (q.cliId === 'kimi' && read) {
-    return withKimiContextWindow(read, sessionCliEnv(q.sessionId, q.larkAppId), q.cwd);
+    return withKimiContextWindow(read, sessionCliEnv(q.sessionId, q.larkAppId), q.cwd, q.sessionId);
   }
   if (q.cliId !== 'grok' || !read) return read;
   // signals.json is a small rewritten snapshot beside updates.jsonl. Read it
@@ -1710,11 +1715,17 @@ function readSessionUsage(q: SessionTokenUsageQuery): UsageReadResult | null {
 function withKimiContextWindow(
   read: UsageReadResult,
   env: NodeJS.ProcessEnv,
-  workingDir?: string,
+  workingDir: string | undefined,
+  sessionId: string,
 ): UsageReadResult {
   const used = read.agg.latestContextUsage?.usedTokens;
   if (!used || used <= 0) return read;
-  const windowTokens = readKimiModelContextWindow(read.agg.latestContextModelId || undefined, env, workingDir);
+  const kimiHome = sessionTranscriptViewPath(sessionId, resolveKimiHome(env, workingDir));
+  const windowTokens = readKimiModelContextWindow(
+    read.agg.latestContextModelId || undefined,
+    { ...env, KIMI_CODE_HOME: kimiHome },
+    workingDir,
+  );
   if (!windowTokens) return read;
   const agg = cloneAggregate(read.agg);
   agg.latestContextUsage = {

@@ -54,6 +54,10 @@ export function sessionCliEnv(sessionId: string, larkAppId?: string): NodeJS.Pro
     let session;
     try { session = getSession(sessionId); } catch { return botOneShotEnv(process.env, bot); }
     if (!session) return botOneShotEnv(process.env, bot);
+    // Adopted processes were not launched with this bot/global overlay. Use the
+    // daemon's inherited profile as the conservative fallback, never a profile
+    // configured for a different, bot-managed child.
+    if (session.adoptedFrom) return process.env;
     const resolved = resolveSessionEnv({
       bot,
       backendType: session.backendType ?? bot.backendType ?? 'pty',
@@ -69,8 +73,9 @@ export function sessionCliEnv(sessionId: string, larkAppId?: string): NodeJS.Pro
 /** The TRAE root used by this session's CLI child. Compose the same launch-
  *  aware environment as the other native transcript readers, then preserve its
  *  HOME fallback as well as an explicit TRAE_HOME override. */
-export function sessionTraexHome(sessionId: string, larkAppId?: string): string {
-  return resolveTraexChildHome({ baseEnv: sessionCliEnv(sessionId, larkAppId) });
+export function sessionTraexHome(sessionId: string, larkAppId?: string, workingDir?: string): string {
+  const home = resolveTraexChildHome({ baseEnv: sessionCliEnv(sessionId, larkAppId) });
+  return isAbsolute(home) ? home : resolve(workingDir ?? process.cwd(), home);
 }
 
 export type TranscriptKind = 'claude' | 'codex' | 'coco' | 'cursor' | 'traex' | 'pi' | 'grok' | 'kimi' | 'antigravity' | 'minimax' | 'atomcode' | 'qoder-jsonl';
@@ -550,6 +555,13 @@ function sessionScratchMappings(q: TranscriptPathQuery): ScratchPathMapping[] | 
   }
 }
 
+/** Resolve a host-side catalog path through exactly the same scratch mapping as
+ *  the transcript reader. A covered-but-absent clone path must not fall back to
+ *  the host copy: scratchViewPath preserves that fail-closed behavior. */
+export function sessionTranscriptViewPath(sessionId: string, hostPath: string): string {
+  return scratchViewPath(sessionScratchMappings({ sessionId }), hostPath);
+}
+
 export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTranscriptPath | null {
   const sid = q.cliSessionId || q.sessionId;
   // Scratch: every host-derived root below is read through the per-session
@@ -744,13 +756,18 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
       return path ? { path, kind: 'cursor' } : null;
     }
     case 'traex': {
-      const path = cachedTranscriptPathLookup(`traex:${q.sessionId}:${q.cliSessionId ?? ''}:${q.traeHome ?? ''}`, null, () => {
+      const traeHome = q.traeHome
+        ? v(isAbsolute(q.traeHome) ? q.traeHome : resolve(q.cwd ?? process.cwd(), q.traeHome))
+        : undefined;
+      const path = cachedTranscriptPathLookup(`traex:${q.sessionId}:${q.cliSessionId ?? ''}:${traeHome ?? ''}`, null, () => {
         const mappedSid = q.cliSessionId
           ? undefined
-          : findTraexSessionIdByBotmuxSessionId(q.sessionId);
+          : traeHome
+            ? findTraexSessionIdByBotmuxSessionId(q.sessionId, join(traeHome, 'cli', 'state_5.sqlite'))
+            : findTraexSessionIdByBotmuxSessionId(q.sessionId);
         const traexSid = q.cliSessionId || mappedSid || q.sessionId;
-        const rollout = findTraexRolloutBySessionId(traexSid, q.traeHome && v(q.traeHome));
-        return q.traeHome ? rollout ?? null : foundWrap(rollout, v);
+        const rollout = findTraexRolloutBySessionId(traexSid, traeHome);
+        return traeHome ? rollout ?? null : foundWrap(rollout, v);
       }, { retryMiss: q.fresh, refreshHit: q.fresh });
       return path ? { path, kind: 'traex' } : null;
     }

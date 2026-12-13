@@ -252,7 +252,7 @@ export async function updateTurnReplyCard(
         cliSessionId: ds.session.cliSessionId, cwd: ds.workingDir ?? ds.session.workingDir,
         larkAppId: ds.larkAppId, fresh: event.kind === 'final' || event.kind === 'terminal',
         ...((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? cfg.cliId) === 'traex'
-          ? { traeHome: sessionTraexHome(ds.session.sessionId, ds.larkAppId) }
+          ? { traeHome: sessionTraexHome(ds.session.sessionId, ds.larkAppId, ds.workingDir ?? ds.session.workingDir) }
           : {}),
         pricing: resolvePricingConfig(cfg.pricing),
       });
