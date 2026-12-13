@@ -97,6 +97,9 @@ export function mergeSessionUpdatePatch(
   if (Object.prototype.hasOwnProperty.call(patch, 'runtimeMode') && (patch.runtimeMode === null || patch.runtimeMode === undefined)) {
     delete next.runtimeMode;
   }
+  if (Object.prototype.hasOwnProperty.call(patch, 'qoderModeBypassBlocked') && (patch.qoderModeBypassBlocked === null || patch.qoderModeBypassBlocked === undefined)) {
+    delete next.qoderModeBypassBlocked;
+  }
   if (Object.prototype.hasOwnProperty.call(patch, 'qoderAvailableCommands') && (patch.qoderAvailableCommands === null || patch.qoderAvailableCommands === undefined)) {
     delete next.qoderAvailableCommands;
   }
@@ -444,6 +447,7 @@ export class Store {
           queuedActivationPending: null,
           queuedActivationTailCount: null,
           runtimeMode: null,
+          qoderModeBypassBlocked: null,
           qoderAvailableCommands: null,
         }));
       }

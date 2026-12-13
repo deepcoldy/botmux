@@ -30,6 +30,7 @@ import type {
   ScheduleMessageTrigger,
   ScheduleMessageTriggerAttachment,
 } from '../types.js';
+import { parseChineseCronStep } from './schedule-cron-step.js';
 import { parseScheduleRunAsClaim } from './schedule-run-as.js';
 import { assertScheduleTaskGeneration } from './schedule-task-generation.js';
 import {
@@ -1977,24 +1978,8 @@ function parseChineseSchedule(input: string): { parsed: ParsedSchedule; rest: st
     if (t) return { parsed: cronPS(`${t.minute} ${t.hour} ${dom} * *`, `每月${dom}号 ${t.hour}:${String(t.minute).padStart(2,'0')}`), rest: t.rest };
   }
 
-  // 每N小时 — keep as cron to preserve wall-clock alignment ("0 */N * * *")
-  m = s.match(/^每(\d+)小时\s*(.*)/);
-  if (m) {
-    const h = parseInt(m[1]);
-    const expr = h === 1 ? '0 * * * *' : `0 */${h} * * *`;
-    return { parsed: cronPS(expr, `每 ${h} 小时`), rest: m[2] };
-  }
-
-  // 每小时
-  m = s.match(/^每小时\s*(.*)/);
-  if (m) return { parsed: cronPS('0 * * * *', '每小时'), rest: m[1] };
-
-  // 每N分钟 — keep as cron for wall-clock alignment ("*/N * * * *")
-  m = s.match(/^每(\d+)分钟\s*(.*)/);
-  if (m) {
-    const min = parseInt(m[1]);
-    return { parsed: cronPS(`*/${min} * * * *`, `每 ${min} 分钟`), rest: m[2] };
-  }
+  const step = parseChineseCronStep(s);
+  if (step) return { parsed: cronPS(step.expr, step.display), rest: step.rest };
 
   // N分钟后
   m = s.match(/^(\d+)\s*分钟后\s*(.*)/);

@@ -89,6 +89,7 @@ export function controlSession(
   for (const task of controlTasks) {
     if (input.operation === 'interrupt' || detaches) {
       task.stopRequested = true;
+      this.pendingTaskStops.delete(task.streamId);
     }
     if (detaches) {
       task.revoked = true;

@@ -1,6 +1,7 @@
 import { createElement } from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { computeNextRun, parseSchedule } from '../src/core/scheduler.js';
 import { BotSearchPicker } from '../src/dashboard/web/bot-search-picker.js';
 import { confirm } from '../src/dashboard/web/confirm-modal.js';
 import { fetchGroupsSnapshot } from '../src/dashboard/web/groups-api.js';
@@ -224,6 +225,42 @@ describe('schedules-helpers pure logic', () => {
     // Explicit-offset one-shot previews the exact instant in UTC.
     expect(previewNextScheduleRuns('2028-05-15T10:00+08:00', 5, 'Asia/Shanghai', now, scheduleInputHasInstant))
       .toEqual(['2028-05-15T02:00:00.000Z']);
+  });
+
+  describe('recurring schedule previews from 10:47:23 in Asia/Shanghai', () => {
+    const timeZone = 'Asia/Shanghai';
+    const now = Date.parse('2026-12-07T10:47:23+08:00');
+
+    beforeEach(() => {
+      vi.stubEnv('BOTMUX_SCHEDULE_TIMEZONE', timeZone);
+      vi.spyOn(Date, 'now').mockReturnValue(now);
+    });
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      // The Date.now spy is not restored by unstubAllEnvs; without this the
+      // frozen clock leaks into later tests in this file (vitest does not
+      // restore spies unless restoreMocks is enabled).
+      vi.restoreAllMocks();
+    });
+
+    it.each([
+      ['每小时', '0 * * * *', '2026-12-07T03:00:00.000Z'],
+      ['每1小时', '0 * * * *', '2026-12-07T03:00:00.000Z'],
+      ['每5小时', '0 */5 * * *', '2026-12-07T07:00:00.000Z'],
+      ['每7分钟', '*/7 * * * *', '2026-12-07T02:49:00.000Z'],
+    ])('aligns the preview for %s with the scheduler wall clock', (rule, cron, firstRun) => {
+      const expected = previewNextScheduleRuns(cron, 5, timeZone, now);
+      expect(expected).toHaveLength(5);
+      expect(expected[0]).toBe(firstRun);
+      expect(computeNextRun(parseSchedule(rule))).toBe(firstRun);
+      expect(previewNextScheduleRuns(rule, 5, timeZone, now)).toEqual(expected);
+    });
+
+    it('keeps every 1h a fixed interval from now', () => {
+      const preview = previewNextScheduleRuns('every 1h', 2, timeZone, now);
+      expect(preview).toEqual(['2026-12-07T03:47:23.000Z', '2026-12-07T04:47:23.000Z']);
+      expect(computeNextRun(parseSchedule('every 1h'))).toBe(preview[0]);
+    });
   });
 
   it('maps clone forward-execution config to carried DTO fields vs explicit losses', () => {

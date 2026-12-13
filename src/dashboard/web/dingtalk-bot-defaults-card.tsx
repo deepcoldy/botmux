@@ -4,8 +4,10 @@ import type {
   DingtalkLogsDto, DingtalkLogSource,
 } from '../../im/dingtalk/contract/dashboard-dto.js';
 import { BotProfileLayout } from './bot-profile-ui.js';
+import { confirm } from './confirm-modal.js';
 import { Html, LoadingState } from './dashboard-components.js';
 import { dingtalkErrorCode, dingtalkStore, type DingtalkStore } from './dingtalk-store.js';
+import { setLeaveGuard } from './leave-guard.js';
 import { useT } from './react-hooks.js';
 import { botAvatarHtml } from './ui.js';
 
@@ -63,12 +65,14 @@ export function DingtalkBotDefaultsCard({ connection, client = dingtalkStore }: 
   const access = useSyncExternalStore(client.subscribe, client.snapshot, client.snapshot);
   const [config, setConfig] = useState<DingtalkConfigViewDto>();
   const [users, setUsers] = useState('');
+  const [baseline, setBaseline] = useState<{ config: DingtalkConfigViewDto; users: string }>();
   const [error, setError] = useState<string>();
   const [saved, setSaved] = useState(false);
   const [saving, setSaving] = useState(false);
   const [reload, setReload] = useState(0);
   const sequence = useRef(0);
   const savingRef = useRef(false);
+  const reloadConfirmRef = useRef<AbortController | null>(null);
   const [logs, setLogs] = useState<DingtalkLogsDto>();
   const [logSource, setLogSource] = useState<DingtalkLogSource>('gateway');
   const [logLines, setLogLines] = useState(100);
@@ -76,11 +80,14 @@ export function DingtalkBotDefaultsCard({ connection, client = dingtalkStore }: 
   const [logsError, setLogsError] = useState<string>();
   const logSequence = useRef(0);
 
+  useEffect(() => () => { reloadConfirmRef.current?.abort(); }, []);
+
   useEffect(() => {
     const seq = ++sequence.current;
     const current = () => seq === sequence.current && client.snapshot().enabled && client.snapshot().epoch === access.epoch;
     setConfig(undefined);
     setUsers('');
+    setBaseline(undefined);
     setError(undefined);
     setSaved(false);
     setSaving(false);
@@ -92,8 +99,10 @@ export function DingtalkBotDefaultsCard({ connection, client = dingtalkStore }: 
     if (access.enabled && connection.configuration === 'ready') {
       void client.config(connection.id).then(result => {
         if (!current()) return;
+        const initialUsers = result.allowedUsers.join('\n');
         setConfig(result);
-        setUsers(result.allowedUsers.join('\n'));
+        setUsers(initialUsers);
+        setBaseline({ config: result, users: initialUsers });
       }).catch(reason => {
         if (current()) setError(dingtalkErrorCode(reason));
       });
@@ -101,10 +110,42 @@ export function DingtalkBotDefaultsCard({ connection, client = dingtalkStore }: 
     return () => { sequence.current++; logSequence.current++; };
   }, [client, connection.id, connection.configuration, access.enabled, access.epoch, reload]);
 
-  if (!access.enabled) return null;
   const row = access.connections.find(item => item.id === connection.id) ?? connection;
-  const pending = access.pending.has(row.id) || !!row.operation;
   const readonly = row.notice === 'sandbox_readonly';
+  const dirty = Boolean(
+    access.enabled && !readonly && config && baseline && (
+      config.displayName !== baseline.config.displayName
+      || config.model !== baseline.config.model
+      || config.workingDirectory !== baseline.config.workingDirectory
+      || config.cli !== baseline.config.cli
+      || config.backend !== baseline.config.backend
+      || config.groupSessionMode !== baseline.config.groupSessionMode
+      || config.hideLocalAddresses !== baseline.config.hideLocalAddresses
+      || users !== baseline.users
+    ),
+  );
+
+  useEffect(() => {
+    if (!dirty) return;
+    const cleanup = setLeaveGuard(() => ({
+      title: tr('workspaceAgents.discardTitle'),
+      message: tr('workspaceAgents.discard'),
+      confirmLabel: tr('workspaceAgents.discardConfirm'),
+    }));
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    const hasWindowEvents = typeof window !== 'undefined' && typeof window.addEventListener === 'function';
+    if (hasWindowEvents) window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      cleanup();
+      if (hasWindowEvents) window.removeEventListener?.('beforeunload', onBeforeUnload);
+    };
+  }, [dirty, tr]);
+
+  if (!access.enabled) return null;
+  const pending = access.pending.has(row.id) || !!row.operation;
   const save = async () => {
     if (!config || savingRef.current || readonly) return;
     const seq = sequence.current;
@@ -121,8 +162,10 @@ export function DingtalkBotDefaultsCard({ connection, client = dingtalkStore }: 
     try {
       const result = await client.patch(row.id, patch);
       if (!current()) return;
+      const savedUsers = result.allowedUsers.join('\n');
       setConfig(result);
-      setUsers(result.allowedUsers.join('\n'));
+      setUsers(savedUsers);
+      setBaseline({ config: result, users: savedUsers });
       setSaved(true);
     } catch (reason) {
       if (current()) setError(dingtalkErrorCode(reason));
@@ -151,6 +194,25 @@ export function DingtalkBotDefaultsCard({ connection, client = dingtalkStore }: 
   const update = <K extends keyof DingtalkConfigViewDto>(key: K, value: DingtalkConfigViewDto[K]) => {
     setConfig(current => current ? { ...current, [key]: value } : current);
     setSaved(false);
+  };
+  const reloadConfig = () => {
+    if (!dirty) {
+      setReload(value => value + 1);
+      return;
+    }
+    if (reloadConfirmRef.current) return;
+    const controller = new AbortController();
+    reloadConfirmRef.current = controller;
+    void confirm({
+      title: tr('workspaceAgents.discardTitle'),
+      message: tr('workspaceAgents.discard'),
+      confirmLabel: tr('workspaceAgents.discardConfirm'),
+      danger: true,
+      signal: controller.signal,
+    }).then(ok => {
+      if (reloadConfirmRef.current === controller) reloadConfirmRef.current = null;
+      if (ok && !controller.signal.aborted) setReload(value => value + 1);
+    });
   };
   const displayLabel = dingtalkConnectionLabel(row, tr);
   return (
@@ -239,7 +301,7 @@ export function DingtalkBotDefaultsCard({ connection, client = dingtalkStore }: 
           </form> : null}
           {saved ? <p role="status">{tr('dingtalk.saved')}</p> : null}
           {error ? <p role="alert">{dingtalkErrorText(error, tr)}</p> : null}
-          {row.configuration === 'ready' ? <button type="button" disabled={saving} onClick={() => setReload(value => value + 1)}>{tr('dingtalk.reloadConfig')}</button> : null}
+          {row.configuration === 'ready' ? <button type="button" disabled={saving} onClick={reloadConfig}>{tr('dingtalk.reloadConfig')}</button> : null}
         </section>
         <section className="bd-tile" aria-label={tr('dingtalk.logs')}>
           <h3>{tr('dingtalk.logs')}</h3>
