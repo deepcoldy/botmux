@@ -1707,6 +1707,25 @@ export async function runReconnectingMcpRelay(
     else bufferClientLine(line);
   };
 
+  // Pause further reads, but retain complete responses from the current chunk
+  // across a host replacement. Only the decoder's partial line belongs to the socket.
+  const pendingResponses: string[] = [];
+  let outputBlocked = false;
+  const writeClientLine = (line: string): void => {
+    if (outputBlocked) {
+      pendingResponses.push(line);
+    } else if (!output.write(`${line}\n`)) {
+      outputBlocked = true;
+      socket?.pause();
+      output.once('drain', onDrain);
+    }
+  };
+  const onDrain = (): void => {
+    outputBlocked = false;
+    while (!outputBlocked && pendingResponses.length) writeClientLine(pendingResponses.shift()!);
+    if (!outputBlocked) socket?.resume();
+  };
+
   const onServerLine = (line: string): void => {
     if (line.trim().length === 0) return;
     const parsed = tryParse(line);
@@ -1720,20 +1739,21 @@ export async function runReconnectingMcpRelay(
       // response id would corrupt the client's MCP session.
       if (!initializeResponseForwarded) {
         initializeResponseForwarded = true;
-        output.write(`${line}\n`);
+        writeClientLine(line);
       }
       if (initializedNotificationLine !== undefined) writeServerLine(initializedNotificationLine);
       flushPendingClientLines();
       return;
     }
     if (isInitializeResponse) initializeResponseForwarded = true;
-    output.write(`${line}\n`);
+    writeClientLine(line);
   };
 
   const attachSocket = (fresh: NetSocket): void => {
     socket = fresh;
     connected = true;
     everConnected = true;
+    if (outputBlocked) fresh.pause();
     const decoder = new StringDecoder('utf8');
     let tail = '';
     fresh.on('data', (chunk: Buffer) => {
@@ -1823,6 +1843,9 @@ export async function runReconnectingMcpRelay(
   try {
     await done;
   } finally {
+    output.off('drain', onDrain);
     destroySocket();
+    // Hand the rest of the last read to stdout without waiting for a slow reader on shutdown.
+    for (const line of pendingResponses) output.write(`${line}\n`);
   }
 }
