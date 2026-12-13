@@ -382,6 +382,10 @@ interface SettledOutcome {
 interface TurnSlot {
   readonly turn: QueuedTurn;
   readonly controller: AbortController;
+  /** True when this slot was dispatched behind an already-active head. A late
+   *  rejection/collateral cancel can then find it promoted to head, but it is
+   *  still safe to requeue exactly once. */
+  readonly wasPipelined: boolean;
   activated: boolean;
   startedAtMs: number;
   interrupted: boolean;
@@ -512,6 +516,33 @@ function isPipelineBusyFallbackError(error: unknown): boolean {
       || /busy|already.*running|in progress|concurrent|queue|unsupported|not supported/i.test(error.message);
   }
   return error instanceof Error && error.message === 'qoder_acp_busy';
+}
+
+/** A slot that never reached activation has no model side effects yet, so a
+ *  rejection/collateral cancellation is safe to resend locally. */
+function slotNeverActivated(slot: TurnSlot, controller: AbortController): boolean {
+  return !slot.activated && !slot.interrupted && !controller.signal.aborted;
+}
+
+/** Session-wide cancel driven by a sibling's abort surfaces as a generic abort
+ *  error (the runner slot's own controller was not aborted). */
+function isCollateralAbortError(error: unknown): boolean {
+  if (error instanceof Error) {
+    if (error.message === 'qoder_acp_aborted' || error.message === 'qoder_acp_cancelled') return true;
+    return /session cancel|cancelled|aborted/i.test(error.message);
+  }
+  return false;
+}
+
+/** Requeue a rejected/collateral-cancelled slot in seq order and make sure the
+ *  queue is driven even when no settling head remains to trigger pump. */
+function requeueRecoveredSlot(slot: TurnSlot): void {
+  const idx = inFlight.indexOf(slot);
+  if (idx !== -1) inFlight.splice(idx, 1);
+  requeueTurnInOrder(slot.turn);
+  if (inFlight.length === 0 && !preTurnDrainPending && !postTurnDrainPending) {
+    void pump();
+  }
 }
 
 function canPipelineNextTurn(): boolean {
@@ -731,9 +762,11 @@ async function onInFlightDrained(): Promise<void> {
 
 function launchSlot(turn: QueuedTurn): void {
   const controller = new AbortController();
+  const wasPipelined = inFlight.length > 0;
   const slot: TurnSlot = {
     turn,
     controller,
+    wasPipelined,
     activated: false,
     startedAtMs: Date.now(),
     interrupted: false,
@@ -842,6 +875,25 @@ function launchSlot(turn: QueuedTurn): void {
       return;
     }
     if (result.stopReason === 'cancelled' || slot.interrupted) {
+      // Collateral cancel: a sibling head's budget abort (or other session-wide
+      // cancel) makes Qoder cancel every queued prompt. A never-activated slot
+      // was never executed, so requeue it for a clean sequential retry instead
+      // of emitting a spurious cancelled terminal. User /stop is excluded by
+      // cancellingAll/interrupted; the aborting head itself is excluded by its
+      // own controller.signal (budget reason).
+      if (
+        result.stopReason === 'cancelled'
+        && !closing
+        && !cancellingAll
+        && slot.wasPipelined
+        && session.isConnected()
+        && slotNeverActivated(slot, controller)
+      ) {
+        if (slot.cot && slot.cotGen !== undefined) slot.cot.abort(slot.cotGen);
+        slot.pendingOutputs.length = 0;
+        requeueRecoveredSlot(slot);
+        return;
+      }
       if (slot.cot && slot.cotGen !== undefined) slot.cot.abort(slot.cotGen);
       slot.pendingOutputs.length = 0;
       const message = result.content || 'Qoder CLI 本轮执行已中断。';
@@ -869,24 +921,42 @@ function launchSlot(turn: QueuedTurn): void {
       };
     }
   }, (error) => {
-    // Dynamic fallback: if a pipelined turn (index > 0) fails with a busy or
-    // unsupported concurrent-prompt error while the head is alive, latch
-    // sequential mode for this connection and re-queue locally without failing T1 or T2.
-    const idx = inFlight.indexOf(slot);
+    // Dynamic fallback: a pipelined turn rejected with a busy/unsupported
+    // concurrent-prompt error (including a LATE rejection that arrives after
+    // the head settled and the slot was locally promoted to head) latches
+    // sequential mode and re-queues locally without failing the turn or its
+    // predecessor. A busy RPC rejection means the server never ran the prompt,
+    // so local activation/promotion does not make a resend unsafe. A slot whose
+    // own controller aborted (budget/stop) is excluded.
     if (
-      idx > 0
-      && !slot.activated
+      isPipelineBusyFallbackError(error)
+      && slot.wasPipelined
       && !slot.interrupted
+      && !controller.signal.aborted
       && !closing
       && !cancellingAll
       && session.isConnected()
-      && !inFlight[0]!.interrupted
-      && !inFlight[0]!.settled
-      && isPipelineBusyFallbackError(error)
     ) {
+      if (slot.cot && slot.cotGen !== undefined) slot.cot.abort(slot.cotGen);
+      slot.pendingOutputs.length = 0;
       pipelineDisabledForConnection = true;
-      inFlight.splice(idx, 1);
-      requeueTurnInOrder(slot.turn);
+      requeueRecoveredSlot(slot);
+      return;
+    }
+
+    // Collateral abort from a sibling's session-wide cancel while the
+    // connection stays healthy: same safe requeue as the cancelled-result path.
+    if (
+      !closing
+      && !cancellingAll
+      && slot.wasPipelined
+      && session.isConnected()
+      && slotNeverActivated(slot, controller)
+      && isCollateralAbortError(error)
+    ) {
+      if (slot.cot && slot.cotGen !== undefined) slot.cot.abort(slot.cotGen);
+      slot.pendingOutputs.length = 0;
+      requeueRecoveredSlot(slot);
       return;
     }
 
