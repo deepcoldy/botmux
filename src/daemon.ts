@@ -6480,6 +6480,7 @@ async function sessionReply(
       turnId, content, msgType, opts?.uuid, {
         senderOpenId: opts?.replyContext?.requesterOpenId ?? opts?.replyContext?.replyTargetSenderOpenId ?? ds.session.turnReplyContexts?.[turnId ?? '']?.requesterOpenId ?? ds.session.turnReplyContexts?.[turnId ?? '']?.replyTargetSenderOpenId,
         senderIsBot: opts?.replyContext?.requesterIsBot ?? (opts?.replyContext?.requesterOpenId ? false : opts?.replyContext?.replyTargetSenderIsBot) ?? ds.session.turnReplyContexts?.[turnId ?? '']?.replyTargetSenderIsBot, beforeWrite: opts?.beforeWrite, failClosed: !!opts?.replyContext,
+        responseKind: opts?.responseKind ?? 'auxiliary',
       });
     if (privateMessageId !== undefined) return privateMessageId;
     if (effectiveGroupUuid) {
@@ -13201,7 +13202,8 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
   // binding instead of comparing against the virtual anchor directly.
   const taskBoundToSession = !!ds && !!authority && (
     authority.task.chatId === ds.chatId
-    || authority.task.creatorChatId === ds.chatId
+    || (isSchedulePrivateDelivery(authority.task.resultDelivery)
+      && authority.task.creatorChatId === ds.chatId)
   );
   if (providerActor) {
     const providerTurnId = ds!.managedTurnOrigin?.turnId;

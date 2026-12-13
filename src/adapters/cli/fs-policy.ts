@@ -328,6 +328,20 @@ export function coversPath(p: string, child: string): boolean {
   return child.startsWith(prefix);
 }
 
+/** Existing directories between a writable rule root and a protected leaf.
+ * Linux turns these into same-access self-bind mountpoints (rename → EBUSY);
+ * Seatbelt pins the same chain with file-write-unlink. No access level changes. */
+function writableAncestorChain(root: string, leaf: string, includeRoot: boolean): string[] {
+  const result: string[] = includeRoot ? [root] : [];
+  let current = leaf;
+  while (current !== root && coversPath(root, current) && current !== '/') {
+    result.push(current);
+    const slash = current.lastIndexOf('/');
+    current = slash <= 0 ? '/' : current.slice(0, slash);
+  }
+  return current === root ? result : [];
+}
+
 /**
  * Which adapter `authPaths` survive a CLI-data redirect into BOT_HOME.
  *
@@ -1659,9 +1673,12 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   });
   // The route parent remains host-owned without capping a whole HOME/project
   // grant; unrelated sibling projects retain their existing write permission.
-  push([`${ctx.sessionDataDir}/schedule-result-routes`], 'deny', 'mandatory');
+  const scheduleResultRouteRoot = `${ctx.sessionDataDir}/schedule-result-routes`;
+  const scheduleResultSessionRoot = ctx.sessionId
+    ? `${scheduleResultRouteRoot}/${ctx.sessionId}` : undefined;
+  push([scheduleResultRouteRoot], 'deny', 'mandatory');
   const readonlyCeilings = [...explicitReadonlyCeilings,
-    ...(ctx.sessionId ? [`${ctx.sessionDataDir}/schedule-result-routes/${ctx.sessionId}`] : []),
+    ...(scheduleResultSessionRoot ? [scheduleResultSessionRoot] : []),
   ].map(path => {
     const normalized = normalizeFsPath(path);
     if (!normalized) throw new Error('invalid protected read-only root');
@@ -1690,11 +1707,31 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   const effectiveNativeHostBytedcliPaths = nativeHostBytedcliPaths.filter(path =>
     !nativeForbiddenRoots.some(root => coversPath(root, path)));
   const nativeHostBytedcliPathSet = new Set(effectiveNativeHostBytedcliPaths);
-  const rules = mergeFsRules(candidates.map(rule => rule.access === 'readWrite'
+  // Do NOT downgrade a broad writable ancestor: that would break legitimate
+  // working-dir/home grants and their deeper per-session writable carve-outs.
+  // Instead, make every existing directory on the route's writable ancestor
+  // chain a mountpoint of the SAME access. Renaming any one then fails EBUSY;
+  // Seatbelt uses its equivalent unlink pin below. The top-level grant itself
+  // is already a bind mount on Linux, so only missing intermediate rules are added.
+  const routeRenamePinPaths = scheduleResultSessionRoot ? [...new Set(candidates
+    .filter(rule => rule.access === 'readWrite' && coversPath(rule.path, scheduleResultSessionRoot))
+    .flatMap(rule => writableAncestorChain(rule.path, ctx.sessionDataDir, ctx.platform === 'darwin')))] : [];
+  const transformedCandidates = candidates.map(rule => rule.access === 'readWrite'
     && (coversPath(hostAttachmentsBucket, rule.path)
       || readonlyCeilings.some(root => coversPath(root, rule.path))
       || protectedAncestors.some(root => coversPath(rule.path, root)))
-    ? { ...rule, access: 'readOnly' as const } : rule)).filter(rule =>
+    ? { ...rule, access: 'readOnly' as const } : rule);
+  const transformedCandidateRules = mergeFsRules(transformedCandidates);
+  // A deeper read-only ceiling must stay read-only. Only paths whose effective
+  // access is still readWrite need (and may receive) a same-access mount pin.
+  const effectiveRouteRenamePinPaths = routeRenamePinPaths.filter(path =>
+    accessForPath(transformedCandidateRules, path).access === 'readWrite');
+  const candidatePaths = new Set(transformedCandidates.map(rule => rule.path));
+  const routeMountPins = ctx.platform === 'linux'
+    ? effectiveRouteRenamePinPaths.filter(path => !candidatePaths.has(path))
+      .map(path => ({ path, access: 'readWrite' as const, source: 'internal' as const }))
+    : [];
+  const rules = mergeFsRules([...transformedCandidateRules, ...routeMountPins]).filter(rule =>
     rule.access === 'deny'
     || ![...withheldLarkStores, ...hostOnlyRoots, ...maskedHostBytedcliRoots].some(root =>
       coversPath(root, rule.path) && !nativeHostBytedcliPathSet.has(rule.path)));
@@ -1730,15 +1767,18 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     }
   }
 
+  const pinnedDirs = [...new Set([
+    ...(ctx.platform === 'darwin' ? effectiveRouteRenamePinPaths : []),
+    ...(ctx.withholdSendCredential ? [ctx.botHome, ...(ctx.outbox ? [ctx.outbox] : [])] : []),
+  ])].map(path => normalizeFsPath(path)).filter((path): path is string => !!path);
+
   return {
     rules,
     protectedDenyPaths: ctx.protectedDenyPaths,
     protectedReadOnlyPaths: ctx.protectedReadOnlyPaths,
     net: ctx.net !== false,
     ...(ctx.withholdSendCredential ? { hideHostProcessInfo: true } : {}),
-    ...(ctx.withholdSendCredential
-      ? { pinnedDirs: [ctx.botHome, ...(ctx.outbox ? [ctx.outbox] : [])].map(p => normalizeFsPath(p)).filter((p): p is string => !!p) }
-      : {}),
+    ...(pinnedDirs.length ? { pinnedDirs } : {}),
     writeRegexes: [...(ctx.writeRegexes ?? [])],
     denyRegexes: [...(ctx.mandatoryDenyRegexes ?? [])],
     // The final Seatbelt pass must cover host-only roots (including shared

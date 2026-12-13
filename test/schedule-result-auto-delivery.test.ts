@@ -28,7 +28,7 @@ import { initWorkerPool, __testOnly_deliverFinalOutput, __testOnly_resetOrdinary
   setDurableBridgeFinalOutputHandler } from '../src/core/worker-pool.js';
 import { __testOnly_sessionReply as sessionReply, __testOnly_activeSessions as activeSessions } from '../src/daemon.js';
 import { sessionKey } from '../src/core/types.js';
-import { recordScheduledSessionRun, settleScheduledSessionRun } from '../src/core/scheduled-send.js';
+import { recordScheduledSessionRun, settleScheduledSend, settleScheduledSessionRun } from '../src/core/scheduled-send.js';
 import * as atomicWrite from '../src/utils/atomic-write.js';
 import { buildFsPolicy, accessForPath } from '../src/adapters/cli/fs-policy.js';
 import { scheduleResultRouteDirectory } from '../src/services/schedule-result-route-store.js';
@@ -208,6 +208,8 @@ describe('full automatic final result pipeline', () => {
     expect(vi.mocked(sendUserMessage).mock.calls.map(call => call[1])).toEqual(['ou_a', 'ou_b']);
     expect(sendMessage).not.toHaveBeenCalled();
     expect(replyMessage).not.toHaveBeenCalled();
+    recordScheduledSessionRun(ds.session, ds.session.scheduledRun!);
+    expect(settleScheduledSend(config.session.dataDir, ds.session, TURN)).toMatchObject({ state: 'delivered' });
   });
 
   it('delivers a chats-only route through the real pipeline without user DMs', async () => {

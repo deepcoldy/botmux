@@ -2446,6 +2446,9 @@ export function ScheduleFormModal(props: {
   const personalDelivery = deliveryTarget === 'user';
   const groupDelivery = !localDelivery && deliveryTarget === 'group';
   const [resultUsers, setResultUsers] = useState<string>((source?.resultDelivery?.users ?? []).join(', '));
+  // CLI-created chats-only routes have independent execution and result chats.
+  // Keep the latter read-only in this form instead of merging them into chatIds.
+  const [resultChats] = useState<string[]>(() => [...(source?.resultDelivery?.chats ?? [])]);
   const [resultDeliveryError, setResultDeliveryError] = useState(false);
   const [calendar, setCalendar] = useState(source?.calendar ?? '');
   const [calendarDayType, setCalendarDayType] = useState<'workday' | 'restday'>(source?.calendarDayType ?? 'workday');
@@ -2462,7 +2465,7 @@ export function ScheduleFormModal(props: {
     () => initialPosition,
   );
   const initialChatIds: string[] = clonedFromLocal || initialDeliveryTarget === 'user' ? []
-    : source?.resultDelivery?.chats.length ? source.resultDelivery.chats : scheduleTargetChatIds(source);
+    : scheduleTargetChatIds(source);
   const initialTopicChatId = source && !clonedFromLocal
     && (scheduleExecutionPlacement(source) === 'thread' || scheduleExecutionPlacement(source) === 'task')
     ? initialChatIds[0] ?? ''
@@ -3062,7 +3065,7 @@ export function ScheduleFormModal(props: {
       if (deliveryTarget === 'mixed') throw new Error('schedule_result_mixed_unsupported');
       submitData.resultDelivery = personalDelivery ? normalizeScheduleResultDelivery({
         users: resultUsers.trim() ? resultUsers.split(',') : [], chats: [],
-      }) : null;
+      }) : resultChats.length ? normalizeScheduleResultDelivery({ users: [], chats: resultChats }) : null;
       setResultDeliveryError(false);
     } catch { setResultDeliveryError(true); return; }
 
@@ -3290,6 +3293,11 @@ export function ScheduleFormModal(props: {
           <small className="schedule-form-help">{tr('schedules.form.resultHelp')}</small>
           {resultDeliveryError && <small role="alert" className="schedule-form-error-inline">{tr('schedules.form.resultError')}</small>}
         </div>}
+        {groupDelivery && resultChats.length > 0 && <label className="schedule-form-field">
+          <span className="schedule-form-label">{tr('schedules.form.resultChats')}</span>
+          <input type="text" value={resultChats.join(', ')} readOnly aria-label={tr('schedules.form.resultChats')} />
+          <small className="schedule-form-help">{tr('schedules.form.resultChatsHelp')}</small>
+        </label>}
         {groupDelivery ? (
           <div className="schedule-form-field">
             <span className="schedule-form-label">

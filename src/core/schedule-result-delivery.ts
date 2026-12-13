@@ -3,9 +3,9 @@ import { config } from '../config.js';
 import { sendMessage, sendUserMessage, replyMessage, getMessageChatId } from '../im/lark/client.js';
 import { recordP2pForceTopicRoot } from '../services/p2p-force-topic-store.js';
 import { ensureSchedulePrivateTopic } from '../services/schedule-private-topic-store.js';
-import { TurnSendLedger } from '../services/turn-send-ledger.js';
+import { TurnSendLedger, type TurnSendKind } from '../services/turn-send-ledger.js';
 import { readScheduleResultRoute } from '../services/schedule-result-route-store.js';
-import { scheduledSessionRun } from './scheduled-send.js';
+import { ScheduleSendAttempt, scheduledSessionRun } from './scheduled-send.js';
 import { scheduledExecutionAnchorTurnId } from './schedule-execution-target.js';
 import { parseScheduledTurnId } from './scheduled-turn-id.js';
 import { normalizeScheduleResultDelivery } from './schedule-result-targets.js';
@@ -35,6 +35,7 @@ export function scheduledResultDeliveryForTurn(session: ResultSession, turnId: s
  * provider UUID and skips recipients that already acknowledged this output. */
 export async function sendScheduledResult(session: ResultSession, turnId: string | undefined,
   content: string, msgType: string, uuid?: string, beforeWrite?: () => void | Promise<void>,
+  responseKind: TurnSendKind = 'final',
 ): Promise<string | undefined> {
   const route = scheduledResultDeliveryForTurn(session, turnId);
   if (!route) return undefined;
@@ -51,10 +52,12 @@ export async function sendScheduledResult(session: ResultSession, turnId: string
       // The fence identity excludes the transport uuid: that is a provider
       // idempotency value minted per destination inside the ledger, and a
       // retry that supplies a fresh uuid must still hit the same receipt.
-      // Content stays in the key so distinct outputs in one turn (progress +
-      // final) are separate publications.
+      // Content stays in the key so distinct outputs of the same response kind
+      // are separate publications. The response-kind prefix prevents progress
+      // or auxiliary receipts from satisfying final settlement. Ledger kind
+      // 'final' is the durable per-target receipt mechanism, not that distinction.
       const identity = JSON.stringify([turnId, msgType, content, target]);
-      const targetTurnId = scheduleResultTargetTurnId(turnId, target, identity);
+      const targetTurnId = scheduleResultTargetTurnId(turnId, target, identity, responseKind);
       try {
         const result = await ledger.execute({ larkAppId: session.larkAppId, sessionId: session.sessionId,
           turnId: targetTurnId }, 'final', identity, async providerUuid => {
@@ -91,7 +94,23 @@ export async function sendScheduledResult(session: ResultSession, turnId: string
         receipts.push(result.messageId);
       } catch (error) { errors.push(error); }
     }
-    if (errors.length) throw new AggregateError(errors, `schedule_result_delivery_failed: ${errors.length}/${targets.length} destinations`);
+    if (errors.length) {
+      const failure = new AggregateError(errors,
+        `schedule_result_delivery_failed: ${errors.length}/${targets.length} destinations`);
+      if (responseKind === 'final') {
+        // The automatic raw final_output path has no outer real-turn ledger or
+        // CLI exit hook. Preserve the same failure observation here: ambiguous
+        // provider outcomes stay unknown; definite pre-write rejections fail.
+        try {
+          const attempt = new ScheduleSendAttempt(config.session.dataDir, session, turnId);
+          if (errors.some(error => classifyStreamingCardPostError(error).mayHaveCommitted)) {
+            attempt.providerRequestStarted();
+          }
+          attempt.fail(failure);
+        } catch { /* observability cannot change the delivery exception */ }
+      }
+      throw failure;
+    }
     return receipts[0];
   } finally {
     ledger.close();

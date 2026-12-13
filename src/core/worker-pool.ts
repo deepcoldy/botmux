@@ -1994,6 +1994,9 @@ export interface WorkerSessionReplyOptions {
   /** Per-delivery lookup cache, shared only across this send pipeline. */
   topicMessageLookup?: TopicMessageLookup;
   uuid?: string;
+  /** Scheduled fan-out receipts distinguish an actual final from notices/progress.
+   * Daemon replies default to auxiliary; deliverFinalOutput opts in explicitly. */
+  responseKind?: import('../services/turn-send-ledger.js').TurnSendKind;
   quoteMessageId?: string;
   beforeQuoteFallback?: () => void | Promise<void>;
   /** Do not fan meeting-derived content out through user-configured outbound
@@ -43566,6 +43569,7 @@ function deliverFinalOutput(
     turnId?: string,
     opts?: Omit<WorkerSessionReplyOptions, 'sourceSessionId'>,
   ) => {
+    opts = { ...opts, responseKind: 'final' };
     content = prepareLocalAddressContent(content, msgType ?? 'interactive',
       localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir));
     if (!isStillOwned() || ds.session.status === 'closed') {

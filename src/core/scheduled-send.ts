@@ -249,16 +249,18 @@ export function scheduledSendInFlightRecheckMs(checks: number): number {
 
 /**
  * A private result turn fans out to one durable ledger receipt per destination
- * under stable `schedule-result:<target>` keys. When every frozen target has a
- * confirmed final, the turn is delivered even though the real turn key carries
- * no ordinary final (the raw final_output path does not write one). Returns
- * undefined when the route is absent/tombstoned or not every target is known
- * complete, leaving the caller's other classification in charge.
+ * under stable `schedule-result:<target>` keys. Only an actual-final receipt
+ * counts: progress/auxiliary keys live in another logical dimension. Every
+ * frozen target must confirm final before the turn is delivered. An unfinished
+ * final publication is commit-unknown even though the real turn key carries no
+ * ordinary receipt (the raw final_output path does not write one). Undefined
+ * leaves rejection/silence classification to the caller's other evidence.
  */
 function settlePrivateResultDelivery(
   dataDir: string,
   key: TurnSendLedgerKey,
   ledger: TurnSendLedger,
+  unknown: (error: string) => ScheduledSendSettlement,
 ): ScheduledSendSettlement | undefined {
   let route: ReturnType<typeof readScheduleResultRoute>;
   try {
@@ -278,16 +280,22 @@ function settlePrivateResultDelivery(
     return undefined;
   }
   let messageId: string | undefined;
+  let missingFinal = false;
   for (const target of targets) {
-    const prefix = scheduleResultTargetKeyPrefix(key.turnId, target);
-    // Every publication for this turn+target (progress/final contents) shares
-    // the prefix; one confirmed final per destination proves the fan-out landed.
-    const completed = inspections.find(record => record.state === 'completed'
-      && typeof record.turnId === 'string' && record.turnId.startsWith(`${prefix}:`));
-    if (!completed || completed.state !== 'completed') return undefined;
-    messageId ??= completed.messageId;
+    const prefix = scheduleResultTargetKeyPrefix(key.turnId, target, 'final');
+    const targetRecords = inspections.filter(record => typeof record.turnId === 'string'
+      && record.turnId.startsWith(`${prefix}:`));
+    const completed = targetRecords.find(record => record.state === 'completed');
+    if (completed?.state === 'completed') {
+      messageId ??= completed.messageId;
+      continue;
+    }
+    if (targetRecords.some(record => record.state === 'in_flight' || record.state === 'incomplete')) {
+      return unknown(`scheduled result delivery for ${target.kind}:${target.id} has an unconfirmed final publication`);
+    }
+    missingFinal = true;
   }
-  return { state: 'delivered', messageId: messageId! };
+  return missingFinal ? undefined : { state: 'delivered', messageId: messageId! };
 }
 
 export interface ScheduledSendInFlight {
@@ -353,7 +361,7 @@ export function settleScheduledSend(
   const settle = (): ScheduledSendSettlement => {
     const receipt = ledger.read(key);
     if (receipt?.final) return { state: 'delivered', messageId: receipt.final.messageId };
-    const privateReceipt = settlePrivateResultDelivery(dataDir, key, ledger);
+    const privateReceipt = settlePrivateResultDelivery(dataDir, key, ledger, unknown);
     if (privateReceipt) return privateReceipt;
     // Protected host delivery has its own receipt store and deliberately writes
     // neither the ordinary final ledger nor a ScheduleSendAttempt sidecar. A

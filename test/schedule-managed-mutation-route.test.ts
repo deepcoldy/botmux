@@ -12,6 +12,7 @@ import { parseScheduledTurnId } from '../src/core/scheduled-turn-provenance.js';
 import { isUntilDoneClosed, UNTIL_DONE_NOTE_MAX_CHARS } from '../src/services/schedule-until-done.js';
 import { readManagedScheduleUpdate } from '../src/core/schedule-managed-update.js';
 import { effectiveTalkerSchedulePolicy, isTalkerScheduledTask, talkerSchedulePolicy } from '../src/core/schedule-talker.js';
+import { isSchedulePrivateDelivery } from '../src/core/schedule-result-targets.js';
 import { scheduledTaskExecutionChatMatches } from '../src/core/schedule-execution-target.js';
 
 // A real directory: capabilityScheduleWorkingDir realpaths both sides.
@@ -60,7 +61,7 @@ function harness(action = 'pause', turnId = 'om_human', id = 'a1b2c3d4') {
     isTrustedHostIpcRequest: () => false,
     getDashboardAdminOpenIds: () => ['ou_admin'],
     // Talker policy inputs (core/schedule-talker): off unless a test enables it.
-    isTalkerScheduledTask, talkerSchedulePolicy,
+    isTalkerScheduledTask, talkerSchedulePolicy, isSchedulePrivateDelivery,
     getBot: () => ({ config: {} }),
     parseScheduledTurnId,
     scheduledTaskExecutionChatMatches,
@@ -967,5 +968,15 @@ describe('source-session management of private result tasks', () => {
     if (action === 'pause') expect(h.scheduler.disableTask).toHaveBeenCalledWith('a1b2c3d4');
     if (action === 'run') expect(h.scheduler.runTaskNow).toHaveBeenCalledWith('a1b2c3d4');
     if (action === 'update') expect(h.scope.applyManagedScheduleUpdate).toHaveBeenCalledOnce();
+  });
+
+  it.each(['update', 'pause', 'run'] as const)('does not reopen a retargeted ordinary task from its old source chat (%s)', async action => {
+    const h = harness(action);
+    h.record.kind = 'direct';
+    h.record.task = {
+      id: 'a1b2c3d4', larkAppId: 'cli_target', workingDir: REPO,
+      chatId: 'oc_elsewhere', creatorChatId: 'oc_chat', enabled: true,
+    };
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_mutation_scope_forbidden' } });
   });
 });

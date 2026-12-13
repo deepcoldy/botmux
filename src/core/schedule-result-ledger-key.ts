@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { TurnSendKind } from '../services/turn-send-ledger.js';
 import type { ScheduleResultTarget } from './schedule-result-targets.js';
 
 /**
@@ -11,24 +12,32 @@ function shortHash(value: string, length = 16): string {
 }
 
 /**
- * Stable per-turn/per-destination ledger key prefix. It depends only on the
- * logical turn and destination (not content or the transport uuid), so
- * settlement can enumerate this turn's receipts for a target.
+ * Stable per-turn/per-destination ledger key prefix. Final keeps the original
+ * identity for retry compatibility; progress and auxiliary publications use
+ * separate logical dimensions so their receipts can never settle a final.
+ * Content and transport uuid remain outside this prefix, letting settlement
+ * enumerate the actual-final receipts for one target.
  */
-export function scheduleResultTargetKeyPrefix(turnId: string, target: ScheduleResultTarget): string {
-  return `schedule-result:${shortHash(turnId)}:${shortHash(`${target.kind}:${target.id}`)}`;
+export function scheduleResultTargetKeyPrefix(
+  turnId: string,
+  target: ScheduleResultTarget,
+  responseKind: TurnSendKind = 'final',
+): string {
+  const targetIdentity = responseKind === 'final'
+    ? `${target.kind}:${target.id}` : `${responseKind}:${target.kind}:${target.id}`;
+  return `schedule-result:${shortHash(turnId)}:${shortHash(targetIdentity)}`;
 }
 
 /**
  * Full ledger turn key for one result publication. Different content within
- * one turn (e.g. a progress note and the final answer) gets distinct records,
- * while a retry of the same content even with a fresh transport uuid converges
- * on the same receipt.
+ * one turn gets distinct records, while a retry of the same content even with
+ * a fresh transport uuid converges on the same receipt.
  */
 export function scheduleResultTargetTurnId(
   turnId: string,
   target: ScheduleResultTarget,
   contentIdentity: string,
+  responseKind: TurnSendKind = 'final',
 ): string {
-  return `${scheduleResultTargetKeyPrefix(turnId, target)}:${shortHash(contentIdentity, 12)}`;
+  return `${scheduleResultTargetKeyPrefix(turnId, target, responseKind)}:${shortHash(contentIdentity, 12)}`;
 }

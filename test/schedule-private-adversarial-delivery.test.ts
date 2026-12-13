@@ -154,6 +154,52 @@ describe('private result adversarial persistence review', () => {
     expect(settlement).toMatchObject({ state: 'delivered' });
   });
 
+  it('keeps progress receipts out of final settlement and retries only the rejected final target', async () => {
+    const s = session('task');
+    s.scheduledRun!.resultDelivery = { users: ['ou_a', 'ou_b'], chats: [], position: 'top-level' } as any;
+    recordScheduledSessionRun(s, s.scheduledRun!);
+    await sendScheduledResult(s, TURN, 'working', 'text', 'progress', undefined, 'progress');
+    expect(settleScheduledSend(directory, s, TURN)).toEqual({ state: 'silent' });
+
+    const rejection = Object.assign(new Error('definite rejection'), { response: { status: 400, data: { code: 230099 } } });
+    vi.mocked(sendUserMessage).mockImplementation(async (_app, user) => {
+      if (user === 'ou_b') throw rejection;
+      return `om_final_${user}`;
+    });
+    await expect(sendScheduledResult(s, TURN, 'final answer', 'text', 'final')).rejects.toThrow();
+    expect(settleScheduledSend(directory, s, TURN)).toMatchObject({
+      state: 'failed', errorCode: 'schedule_send_rejected',
+    });
+
+    vi.mocked(sendUserMessage).mockImplementation(async (_app, user) => `om_final_${user}`);
+    await sendScheduledResult(structuredClone(s), TURN, 'final answer', 'text', 'final-retry');
+    expect(vi.mocked(sendUserMessage).mock.calls.filter(call => call[2] === 'final answer').map(call => call[1]))
+      .toEqual(['ou_a', 'ou_b', 'ou_b']);
+    expect(settleScheduledSend(directory, s, TURN)).toMatchObject({ state: 'delivered' });
+  });
+
+  it('classifies an unconfirmed per-target final publication as unknown and reconciles on retry', async () => {
+    const s = session('task');
+    s.scheduledRun!.resultDelivery = { users: ['ou_a'], chats: [], position: 'top-level' } as any;
+    recordScheduledSessionRun(s, s.scheduledRun!);
+    vi.mocked(sendUserMessage).mockRejectedValue(Object.assign(new Error('provider timeout'), {
+      response: { status: 500, data: { code: 2200 } },
+    }));
+    await expect(sendScheduledResult(s, TURN, 'final answer', 'text', 'final')).rejects.toThrow('schedule_result_delivery_failed');
+    // A hard stop can leave only the per-target publication, with no real-turn
+    // failure sidecar. The aggregate inspection must still account unknown.
+    rmSync(new TurnSendLedger(directory).scheduleFailurePath({
+      larkAppId: 'cli_review', sessionId: s.sessionId, turnId: TURN,
+    }), { force: true });
+    expect(settleScheduledSend(directory, s, TURN)).toMatchObject({
+      state: 'failed', errorCode: 'schedule_send_unknown',
+    });
+
+    vi.mocked(sendUserMessage).mockResolvedValue('om_final_late');
+    await sendScheduledResult(structuredClone(s), TURN, 'final answer', 'text', 'final-retry');
+    expect(settleScheduledSend(directory, s, TURN)).toMatchObject({ state: 'delivered', messageId: 'om_final_late' });
+  });
+
   it('does not classify a virtual-chat private turn with no receipts as uncertain failure', async () => {
     const s = session('task');
     recordScheduledSessionRun(s, s.scheduledRun!);
