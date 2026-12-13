@@ -157,6 +157,40 @@ describe('LinkRef turn admission', () => {
     expect(fake.prepareTurn).toHaveBeenCalledOnce();
   });
 
+  it('does not read attachment text on the daemon while a runtime plugin is configured', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-link-ref-attachment-'));
+    dirs.push(dir);
+    const textPath = join(dir, 'source.md');
+    writeFileSync(textPath, `secret ${fullUrl}`);
+    const seen: unknown[] = [];
+    const fake = {
+      prepareTurn: vi.fn(({ payload: p }: { payload: CliTurnPayload }) => { seen.push(p.linkRefs?.sources); return p; }),
+    } as unknown as LinkRefRuntime;
+    const input = (): CliTurnPayload => ({
+      content: 'c',
+      linkRefs: {
+        mode: 'enabled',
+        sources: [
+          { sourceType: 'user_message', kind: 'text', text: 'user' },
+          { sourceType: 'attachment', kind: 'attachment_text', path: textPath, sourceId: 'a' },
+        ],
+      },
+    });
+
+    prepareLinkRefTurnPayload({ runtime: fake, key, mode: 'enabled', payload: input() });
+    vi.stubEnv('BOTMUX_RUNTIME_PLUGIN', '/opt/botmux/runtime.mjs');
+    try {
+      prepareLinkRefTurnPayload({ runtime: fake, key, mode: 'enabled', payload: input() });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(seen[0]).toEqual([
+      { sourceType: 'user_message', kind: 'text', text: 'user' },
+      { sourceType: 'attachment', kind: 'text', text: `secret ${fullUrl}`, sourceId: 'a' },
+    ]);
+    expect(seen[1]).toEqual([{ sourceType: 'user_message', kind: 'text', text: 'user' }]);
+  });
+
   it('reads only bounded regular text attachment files without following symlinks', () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-link-ref-attachment-'));
     dirs.push(dir);

@@ -31,6 +31,38 @@ export interface QoderAvailableCommandSummary {
   inputHint?: string;
 }
 
+export const QODER_PERMISSION_MODES: readonly import('./qoder-acp.js').QoderAcpModeId[] = [
+  'default',
+  'acceptEdits',
+  'auto',
+  'dontAsk',
+  'yolo',
+];
+
+/** Normalize user or API input into one of the 5 canonical Qoder ACP permission modes. */
+export function normalizeQoderModeInput(raw: unknown): import('./qoder-acp.js').QoderAcpModeId | undefined {
+  if (typeof raw !== 'string') return undefined;
+  if (/[\x00-\x1f\x7f-\x9f]/.test(raw)) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if ((QODER_PERMISSION_MODES as readonly string[]).includes(trimmed)) {
+    return trimmed as import('./qoder-acp.js').QoderAcpModeId;
+  }
+  const normalized = trimmed.toLowerCase().replace(/[\s-]+/g, '_');
+  switch (normalized) {
+    case 'default': return 'default';
+    case 'acceptedits':
+    case 'accept_edits': return 'acceptEdits';
+    case 'auto': return 'auto';
+    case 'dontask':
+    case 'dont_ask': return 'dontAsk';
+    case 'yolo':
+    case 'bypass_permissions':
+    case 'bypasspermissions': return 'yolo';
+    default: return undefined;
+  }
+}
+
 /** Validate and normalize a Qoder ACP runtime mode identifier (`currentModeId`).
  *  Rejects non-strings, control characters, empty/whitespace-only values, and
  *  values exceeding `QODER_LIVE_MAX_RUNTIME_MODE_CHARS`. */

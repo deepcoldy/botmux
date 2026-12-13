@@ -447,7 +447,9 @@ import {
   updateTaskWithOptionalPrecondition,
   type SchedulePreconditionMutation,
 } from './schedule-precondition-config.js';
-import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, clearPromptInjectionResumeForExternalSuspend, killWorker, requestSessionRestart, isSessionRestartInFlight, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, refreshStreamingCardUsage, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, hasUnacceptedCliInput, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession } from './worker-pool.js';
+import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, clearPromptInjectionResumeForExternalSuspend, killWorker, requestSessionRestart, isSessionRestartInFlight, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, refreshStreamingCardUsage, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, hasUnacceptedCliInput, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession, isQoderBypassBlocked, updateQoderMode } from './worker-pool.js';
+import { isSharedAdoptSession } from './shared-adopt.js';
+import { QODER_PERMISSION_MODES, normalizeQoderModeInput } from '../services/qoder-live-notifications.js';
 import { dismissSessionGroup, type DismissResult } from './dismiss-command.js';
 import { cleanupDismissWorktrees } from './worktree-cleanup-run.js';
 import { absorbedHostForTurn, sameMergedTurnGroup } from './turn-absorption-state.js';
@@ -5069,6 +5071,136 @@ ipcRoute('DELETE', '/api/sessions/:sessionId/model-pin', async (req, res, params
       const body = modelPinClearError(error);
       return jsonRes(res, body.error === 'session_not_found' ? 404 : 409, body);
     }
+  });
+});
+
+ipcRoute('POST', '/api/sessions/:sessionId/mode', async (req, res, params) => {
+  if (!ipcHmacAuthorized(req)) return jsonRes(res, 403, { ok: false, error: 'host_management_required' });
+  const body = await readJsonBodyOrBadJson<{ mode?: unknown }>(req, res, 4096);
+  if (body === undefined) return;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return jsonRes(res, 400, { ok: false, error: 'bad_json' });
+  }
+  const targetMode = normalizeQoderModeInput(body.mode);
+  if (!targetMode) {
+    return jsonRes(res, 400, {
+      ok: false,
+      error: 'invalid_mode',
+      choices: [...QODER_PERMISSION_MODES],
+    });
+  }
+  const ds = findActiveBySessionId(params.sessionId);
+  if (!ds) {
+    const persisted = sessionStore.getOwnedSession(params.sessionId);
+    if (persisted?.status === 'closed') {
+      return jsonRes(res, 409, { ok: false, error: 'session_closed' });
+    }
+    return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
+  }
+  if (ds.session.status !== 'active') {
+    return jsonRes(res, 409, { ok: false, error: 'session_not_active' });
+  }
+  let botCfg: { cliId?: string; disableCliBypass?: boolean } | undefined;
+  try { botCfg = getBot(ds.larkAppId).config; } catch { /* orphan */ }
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg?.cliId;
+  if (cliId !== 'qodercli') {
+    return jsonRes(res, 400, { ok: false, error: 'qoder_only' });
+  }
+  if (ds.adoptedFrom || ds.initConfig?.adoptMode || isSharedAdoptSession(ds)) {
+    return jsonRes(res, 409, { ok: false, error: 'shared_adopt_unsupported' });
+  }
+  if (isRemoteBackendSession(ds)) {
+    return jsonRes(res, 409, { ok: false, error: 'remote_backend_unsupported' });
+  }
+  // Hard security ceiling: never permit switching into `yolo` when `disableCliBypass`
+  // is active on the bot config or the session's initConfig.
+  const bypassBlocked = botCfg?.disableCliBypass === true
+    || ds.initConfig?.disableCliBypass === true
+    || isQoderBypassBlocked(ds, botCfg);
+  if (targetMode === 'yolo' && bypassBlocked) {
+    return jsonRes(res, 403, { ok: false, error: 'disable_cli_bypass' });
+  }
+
+  const hotWorker = ds.worker;
+  const hotGeneration = ds.workerGeneration;
+  const hotNativeId = ds.session.cliSessionId;
+  const previousObservedMode = ds.activeRuntimeMode ?? ds.session.qoderMode ?? null;
+  const stillAuthorized = () => findActiveBySessionId(params.sessionId) === ds
+    && ds.worker === hotWorker
+    && ds.workerGeneration === hotGeneration
+    && (hotNativeId === undefined || ds.session.cliSessionId === hotNativeId)
+    && ds.session.status === 'active'
+    && !(targetMode === 'yolo' && isQoderBypassBlocked(ds));
+
+  // A busy switch is acknowledged `future_only` and settles later. The runtimeMode
+  // SSE patch covers the applied case; publish a terminal patch for every other
+  // outcome (superseded/error/worker invalidation) so the Dashboard control does
+  // not keep showing a stale pending mode forever.
+  const publishDeferredTerminal = (deferred: import('../types.js').QoderModeResult): void => {
+    try {
+      dashboardEventBus.publish({
+        type: 'session.update',
+        body: {
+          sessionId: params.sessionId,
+          patch: {
+            qoderModeTerminal: {
+              requestId: deferred.requestId,
+              status: deferred.status,
+              ...(deferred.mode ? { mode: deferred.mode } : {}),
+              ...(deferred.observedMode ? { observedMode: deferred.observedMode } : {}),
+            },
+          },
+        },
+      });
+    } catch { /* best-effort live convergence; the row refresh still reconciles */ }
+  };
+
+  const result = await updateQoderMode(ds, targetMode, undefined, stillAuthorized, publishDeferredTerminal);
+  const currentMode = ds.activeRuntimeMode ?? previousObservedMode;
+  if (result.status === 'applied' || result.status === 'future_only') {
+    const mode = result.mode ?? targetMode;
+    return jsonRes(res, 200, {
+      ok: true,
+      status: result.status,
+      mode,
+      // Only the deferred acknowledgement needs correlation with its terminal SSE patch.
+      ...(result.status === 'future_only' && result.requestId ? { requestId: result.requestId } : {}),
+      currentMode: result.status === 'applied' ? (result.observedMode ?? mode) : currentMode,
+    });
+  }
+  if (result.status === 'invalid') {
+    if (result.reason === 'disable_cli_bypass') {
+      return jsonRes(res, 403, { ok: false, error: 'disable_cli_bypass', currentMode });
+    }
+    return jsonRes(res, 400, {
+      ok: false,
+      error: 'invalid_mode',
+      ...(result.choices ? { choices: result.choices } : {}),
+      ...(result.reason ? { message: result.reason } : {}),
+      currentMode: result.observedMode ?? currentMode,
+      ...(result.rollback ? { rollback: result.rollback } : {}),
+    });
+  }
+  if (result.status === 'unavailable') {
+    const error = result.reason === 'shared_adopt'
+      ? 'shared_adopt_unsupported'
+      : result.reason === 'remote_backend'
+        ? 'remote_backend_unsupported'
+        : 'qoder_unavailable';
+    return jsonRes(res, 409, { ok: false, error, currentMode });
+  }
+  if (result.status === 'superseded') {
+    return jsonRes(res, 409, {
+      ok: false,
+      error: 'mode_superseded',
+      currentMode: result.observedMode ?? currentMode,
+    });
+  }
+  return jsonRes(res, 502, {
+    ok: false,
+    error: result.reason ?? 'mode_switch_failed',
+    currentMode: result.observedMode ?? currentMode,
+    ...(result.rollback ? { rollback: result.rollback } : {}),
   });
 });
 

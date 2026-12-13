@@ -11,13 +11,33 @@ export function normalizeToolName(value: unknown): string {
   return raw.slice(0, 80);
 }
 
+// Claude Code / Qoder built-in task-bookkeeping tools. Unlike the genuine
+// subagent delegation tools (`Task` / `Agent`), these only manage task items
+// or inspect/stop background tasks and must not inflate `delegate` or
+// `research`.
+const TASK_BOOKKEEPING_TOOLS = new Set([
+  'taskcreate',
+  'task_create',
+  'taskupdate',
+  'task_update',
+  'tasklist',
+  'task_list',
+  'taskget',
+  'task_get',
+  'taskstop',
+  'task_stop',
+  'taskoutput',
+  'task_output',
+]);
+
 export function phaseForTool(tool: string): InsightPhase {
   const id = toolId(tool);
-  // Planning / bookkeeping tools (the todo list) are neither file reads nor
-  // file writes. Without this guard `TodoWrite` matches `write` → edit and
-  // `TodoRead` matches `read` → research, which silently pollutes the
-  // read/write ratio and can fire a bogus "修改多于阅读" suggestion.
-  if (id.includes('todo')) return 'discuss';
+  // Planning / bookkeeping tools (todo list & built-in task-list management)
+  // are neither file reads/writes nor subagent delegations. Without this guard
+  // `TodoWrite` matches `write` → edit, `TodoRead` / `TaskList` match `read` /
+  // `list` → research, and `TaskCreate` / `TaskUpdate` / `TaskGet` / `TaskStop`
+  // / `TaskOutput` match `task` → delegate.
+  if (id.includes('todo') || TASK_BOOKKEEPING_TOOLS.has(id)) return 'discuss';
   if (
     id.includes('read') ||
     id.includes('grep') ||
@@ -27,19 +47,19 @@ export function phaseForTool(tool: string): InsightPhase {
     id === 'ls'
   ) return 'research';
   if (
-    id.includes('edit') ||
-    id.includes('write') ||
-    id.includes('patch') ||
-    id.includes('apply_patch') ||
-    id.includes('notebookedit')
-  ) return 'edit';
-  if (
     id.includes('bash') ||
     id.includes('shell') ||
     id.includes('exec') ||
     id.includes('command') ||
     id.includes('write_stdin')
   ) return 'run';
+  if (
+    id.includes('edit') ||
+    id.includes('write') ||
+    id.includes('patch') ||
+    id.includes('apply_patch') ||
+    id.includes('notebookedit')
+  ) return 'edit';
   if (id.includes('task') || id.includes('agent') || id.includes('workflow')) return 'delegate';
   return 'discuss';
 }
@@ -48,7 +68,16 @@ export function phaseForTool(tool: string): InsightPhase {
 // wall-clock duration is mostly user idle time, not agent work, so it must not
 // count toward work-time aggregation or slow-span detection — otherwise a user
 // who answers a question 78 minutes later shows up as 78 minutes of "discuss".
-const INTERACTIVE_WAIT_TOOLS = new Set(['askuserquestion', 'exitplanmode']);
+const INTERACTIVE_WAIT_TOOLS = new Set([
+  'askuserquestion',
+  'ask_user_question',
+  'ask_question',
+  'ask_user',
+  'exitplanmode',
+  'exit_plan_mode',
+  'request_user_input',
+  'experimental_request_user_input',
+]);
 export function isInteractiveWaitTool(tool: string): boolean {
   return INTERACTIVE_WAIT_TOOLS.has(toolId(tool));
 }
