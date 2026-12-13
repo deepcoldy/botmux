@@ -273,14 +273,27 @@ export function shouldBlockRemovedStaleProcess(
     && !isRecycledPid(proc, runtime);
 }
 
-/** Match a pending stop-bot command to a configured spec (by non-empty appId or name). */
-function stopCommandMatchesSpec(cmd: FleetCommand, spec: FleetBotSpec): boolean {
-  return (cmd.appId !== '' && spec.appId === cmd.appId) || cmd.name === spec.name;
+/**
+ * Whether a pending stop-bot command addresses a given identity (spec or proc
+ * row). The App ID is the stable identity across renames and MUST be the only
+ * key when the command carries one: a bot that renamed away can leave its old
+ * name free for a DIFFERENT App ID to reuse, and matching on the name alone
+ * would stop that unrelated peer (#5191 review P2, mirrors the live-drain
+ * App-ID alias rule). Name is only the fallback for App-ID-less commands.
+ */
+function stopCommandTargetsIdentity(cmd: FleetCommand, identity: { appId: string; name: string }): boolean {
+  if (cmd.appId !== '') return identity.appId === cmd.appId;
+  return cmd.name === identity.name;
 }
 
-/** Match a pending stop-bot command to a persisted proc row (by non-empty appId or name). */
+/** Match a pending stop-bot command to a configured spec. */
+function stopCommandMatchesSpec(cmd: FleetCommand, spec: FleetBotSpec): boolean {
+  return stopCommandTargetsIdentity(cmd, spec);
+}
+
+/** Match a pending stop-bot command to a persisted proc row. */
 function stopCommandMatchesProc(cmd: FleetCommand, proc: FleetProcState): boolean {
-  return (cmd.appId !== '' && proc.appId === cmd.appId) || cmd.name === proc.name;
+  return stopCommandTargetsIdentity(cmd, proc);
 }
 
 export class FleetSupervisor {
@@ -295,6 +308,15 @@ export class FleetSupervisor {
   private readonly startStaggerTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Keep orphan rows addressable until their exact process generation exits. */
   private readonly orphanStops = new Map<string, Promise<void>>();
+  /**
+   * Stop-bot command ids that `start()` already took ownership of (excluded from
+   * the spawn plan, orphan retirement fired, ack scheduled once durable). The
+   * one-shot post-start drain skips these so its name-keyed `stopOneBot` cannot
+   * cancel a DIFFERENT App ID's pending spawn that reused the same name while
+   * the start-time orphan retirement is still in flight (#5191 review P2).
+   * A later live SIGHUP drain still processes any id left on disk.
+   */
+  private readonly startHandledStopIds = new Set<string>();
   /**
    * Latest stop intent for an in-flight orphan retirement. A stop-bot that joins
    * a start-reconcile retirement (deduped onto the same promise) flips this so
@@ -527,13 +549,14 @@ export class FleetSupervisor {
       const hasEarlierBotCommand = cmdIndex > 0
         && queuedCommands.slice(0, cmdIndex).some((c) => c.op === 'start-bot' || c.op === 'stop-bot');
       if (hasEarlierBotCommand) continue;
+      this.startHandledStopIds.add(cmd.id);
       const inFlightStops: Promise<void>[] = [];
       for (const [name, p] of [...this.orphanStops.entries()]) {
         const stateRow = current.find(x => x.name === name);
         const spec = specByName.get(name);
         if ((stateRow && stopCommandMatchesProc(cmd, stateRow))
           || (spec && stopCommandMatchesSpec(cmd, spec))
-          || name === cmd.name) {
+          || (cmd.appId === '' && name === cmd.name)) {
           inFlightStops.push(p);
         }
       }
@@ -542,7 +565,7 @@ export class FleetSupervisor {
         const spec = specByName.get(name);
         if ((stateRow && stopCommandMatchesProc(cmd, stateRow))
           || (spec && stopCommandMatchesSpec(cmd, spec))
-          || name === cmd.name) {
+          || (cmd.appId === '' && name === cmd.name)) {
           inFlightStops.push(this.stopOneBot(name));
         }
       }
@@ -929,7 +952,10 @@ export class FleetSupervisor {
    *  died before draining it) is dropped with a log line and no outcome: its
    *  caller has given up on it, and carrying it out now could undo an intent
    *  recorded since. The start-bot / stop-bot handling below is unchanged by it. */
-  async drainCommands(commands: readonly FleetCommand[]): Promise<void> {
+  async drainCommands(
+    commands: readonly FleetCommand[],
+    options: { /** One-shot post-start replay: skip stops start() already owns. */ skipStartHandledStops?: boolean } = {},
+  ): Promise<void> {
     for (const cmd of commands) {
       if (isFleetMemberCommandOp(cmd.op)) {
         if (!this.enqueuedSinceStart(cmd)) {
@@ -940,6 +966,14 @@ export class FleetSupervisor {
         const result = await this.applyMemberCommand({ ...cmd, op: cmd.op });
         this.opts.onMemberCommandResult?.(result);
         this.acknowledgeCommandSafely(cmd.id);
+        continue;
+      }
+      // The post-start replay must not re-run a stop that start() already owns:
+      // its name-keyed stopOneBot could cancel a peer's pending spawn when the
+      // name was reused by a different App ID (#5191 review P2). start() acks
+      // the id once the orphan/stop is durable; if that fails it stays queued
+      // for a later live SIGHUP drain (which does not pass this option).
+      if (options.skipStartHandledStops && cmd.op === 'stop-bot' && this.startHandledStopIds.has(cmd.id)) {
         continue;
       }
       // PREFER THE KNOWN SPEC over the command payload. The queue carries only

@@ -26,7 +26,8 @@ const boundary = vi.hoisted(() => ({
   queuedCommands: [] as unknown[],
   drainFleetCommandsCalls: 0,
   readFleetCommandsCalls: 0,
-  drainCommands: undefined as ((commands: unknown[]) => Promise<void>) | undefined,
+  drainCommands: undefined as ((commands: unknown[], options?: unknown) => Promise<void>) | undefined,
+  drainCalls: [] as { commands: unknown[]; options?: unknown }[],
   restartBot: undefined as RestartBot | undefined,
 }));
 
@@ -38,8 +39,9 @@ vi.mock('../src/core/fleet-supervisor.js', () => {
   return {
     FleetSupervisor: class {
       async stopAll(): Promise<void> {}
-      async drainCommands(commands: unknown[]): Promise<void> {
-        await boundary.drainCommands?.(commands);
+      async drainCommands(commands: unknown[], options?: unknown): Promise<void> {
+        boundary.drainCalls.push({ commands, options });
+        await boundary.drainCommands?.(commands, options);
       }
       async reconcileGroup(): Promise<void> {}
       start(): boolean {
@@ -124,6 +126,7 @@ afterEach(() => {
   boundary.drainFleetCommandsCalls = 0;
   boundary.readFleetCommandsCalls = 0;
   boundary.drainCommands = undefined;
+  boundary.drainCalls = [];
   boundary.restartBot = undefined;
   vi.useRealTimers();
   vi.unstubAllEnvs();
@@ -338,5 +341,21 @@ describe('index-supervisor automatic restart serialization', () => {
 
     releaseDrain();
     await Promise.resolve();
+  });
+
+  it('passes skipStartHandledStops only to the one-shot post-start drain, not SIGHUP drains (#5191)', async () => {
+    const bootCmd = { id: 'boot-stop-1', op: 'stop-bot', name: 'botmux-shared', appId: 'cli_a', botIndex: 0, at: 'T' };
+    boundary.queuedCommands = [bootCmd];
+    await bootRestartCallback();
+
+    await vi.waitFor(() => expect(boundary.drainCalls.length).toBeGreaterThan(0));
+    expect(boundary.drainCalls[0].commands).toEqual([bootCmd]);
+    expect(boundary.drainCalls[0].options).toMatchObject({ skipStartHandledStops: true });
+
+    boundary.queuedCommands = [{ id: 'hup-stop-2', op: 'stop-bot', name: 'botmux-x', appId: 'cli_b', botIndex: 1, at: 'T' }];
+    process.emit('SIGHUP');
+    await vi.waitFor(() => expect(boundary.drainCalls.length).toBeGreaterThan(1));
+    const last = boundary.drainCalls[boundary.drainCalls.length - 1];
+    expect(last.options).toMatchObject({ skipStartHandledStops: false });
   });
 });

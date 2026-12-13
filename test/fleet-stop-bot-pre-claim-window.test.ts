@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import type { ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
@@ -17,7 +17,7 @@ import {
   enqueueFleetCommand,
   readFleetCommands,
 } from '../src/core/fleet-command-queue.js';
-import { readFleetState, writeFleetState } from '../src/core/fleet-state-store.js';
+import { mutateFleetState, readFleetState, writeFleetState } from '../src/core/fleet-state-store.js';
 import { FleetSupervisor, pidAlive } from '../src/core/fleet-supervisor.js';
 import {
   spawnSyncTsEvalWithRepoImports,
@@ -582,4 +582,107 @@ describe('fleet stop-bot pre-claim bootstrap window & crash-safe drain (#5004)',
 
     await stopChildCleanly(sup);
   }, 45_000);
+
+  it('a stop carrying a non-empty App ID never matches a different bot that reused the old name', async () => {
+    const { configDir, distDir, markerDir } = makeTempHome('botmux-5004-name-reuse-');
+    writeFakeDaemon(distDir, markerDir);
+    const statePath = join(configDir, 'fleet-state.json');
+    const commandPath = join(configDir, 'fleet-commands.json');
+    // Bot A (cli_a) was renamed away from `botmux-shared`; a different bot B
+    // (cli_b) now reuses that exact name. A stale stop for A still carries the
+    // OLD name + A's App ID.
+    const specA = { name: 'botmux-a-renamed', appId: 'cli_a', botIndex: 0 };
+    const specB = { name: 'botmux-shared', appId: 'cli_b', botIndex: 1 };
+    enqueueFleetCommand(commandPath, {
+      id: 'stale-stop-a', op: 'stop-bot', name: 'botmux-shared', appId: 'cli_a',
+      botIndex: 0, at: '2026-12-13T00:00:00.000Z',
+    });
+
+    const sup = new FleetSupervisor({
+      statePath,
+      commandPath,
+      distDir,
+      daemonEnv: {},
+      cwd: configDir,
+      log: () => {},
+    });
+    try {
+      sup.start([specA, specB]);
+      // Give the synchronous cold spawn a tick to publish liveness.
+      await waitFor(() => {
+        const s = readFleetState(statePath);
+        const b = s?.procs.find((p) => p.appId === 'cli_b');
+        return Boolean(b && b.pid > 1 && pidAlive(b.pid));
+      }, 10_000);
+
+      const s = readFleetState(statePath)!;
+      const rowA = s.procs.find((p) => p.appId === 'cli_a');
+      const rowB = s.procs.find((p) => p.appId === 'cli_b');
+      // The stop is honored for its true App ID (A, now renamed) …
+      expect(rowA?.status).toBe('stopped');
+      expect(rowA?.pid ?? 0).toBe(0);
+      // … but the peer B that reused the name must be spawned and stay alive.
+      expect(rowB?.status).toBe('online');
+      expect(pidAlive(rowB!.pid)).toBe(true);
+      // The single stop command was acknowledged after honoring cli_a.
+      expect(readFleetCommands(commandPath)).toEqual([]);
+    } finally {
+      await sup.stopAll();
+    }
+  }, 30_000);
+
+  it('reclaims an App-ID orphan at start but leaves the peer that reused its name running', async () => {
+    const { configDir, distDir, markerDir } = makeTempHome('botmux-5004-orphan-id-');
+    writeFakeDaemon(distDir, markerDir);
+    const statePath = join(configDir, 'fleet-state.json');
+    const commandPath = join(configDir, 'fleet-commands.json');
+
+    // A live orphan daemon still carries A's stable App ID under the shared name.
+    const orphan = spawn(process.execPath, [join(distDir, 'index-daemon.js')], { stdio: 'ignore' });
+    spawnedChildren.push(orphan);
+    await delay(400);
+    expect(orphan.pid && pidAlive(orphan.pid)).toBe(true);
+    mutateFleetState(statePath, () => ({
+      supervisorPid: 999_999,
+      supervisorStartedAt: 'prior',
+      procs: [{
+        name: 'botmux-shared', appId: 'cli_a', pid: orphan.pid!, generation: 1, status: 'online',
+        restarts: 0, lastExitCode: null, startedAt: 'T',
+      }],
+    }));
+    enqueueFleetCommand(commandPath, {
+      id: 'stale-stop-a', op: 'stop-bot', name: 'botmux-shared', appId: 'cli_a',
+      botIndex: 0, at: '2026-12-13T00:00:00.000Z',
+    });
+
+    const specA = { name: 'botmux-a-renamed', appId: 'cli_a', botIndex: 0 };
+    const specB = { name: 'botmux-shared', appId: 'cli_b', botIndex: 1 };
+    const sup = new FleetSupervisor({
+      statePath,
+      commandPath,
+      distDir,
+      daemonEnv: {},
+      cwd: configDir,
+      log: () => {},
+    });
+    try {
+      sup.start([specA, specB]);
+      // Mirror index-supervisor's one-shot post-start replay: it must skip the
+      // stop start() already owns, otherwise its name-keyed stopOneBot clears
+      // peer B's pending spawn retry and the reused-name bot never comes up.
+      await sup.drainCommands(readFleetCommands(commandPath), { skipStartHandledStops: true });
+      // The App-ID orphan is retired …
+      expect(await waitFor(() => orphan.pid !== undefined && !pidAlive(orphan.pid), 10_000)).toBe(true);
+      // … while the peer B that reused the name is admitted and stays online.
+      const bOnline = await waitFor(() => {
+        const b = readFleetState(statePath)?.procs.find((p) => p.appId === 'cli_b');
+        return Boolean(b && b.status === 'online' && pidAlive(b.pid));
+      }, 10_000);
+      expect(bOnline).toBe(true);
+      expect(readFleetCommands(commandPath)).toEqual([]);
+    } finally {
+      await sup.stopAll();
+      try { orphan.kill('SIGKILL'); } catch { /* gone */ }
+    }
+  }, 30_000);
 });
