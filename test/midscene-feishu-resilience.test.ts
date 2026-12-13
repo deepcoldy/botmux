@@ -327,6 +327,36 @@ describe('topic navigation budgets', () => {
     // fresh 30s window that reaches ~80s.
     expect(now).toBeLessThanOrEqual(60_000 + 2_000);
   });
+
+  it('clamps each filter-tab wait to the shared deadline across two rounds', async () => {
+    process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
+    let now = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const advance = (ms: number) => { now += ms; };
+    const { page, agent } = budgetPage(() => now, advance);
+    const waitTimeouts: number[] = [];
+    agent.aiWaitFor = vi.fn(async (_prompt: string, opts?: { timeoutMs?: number }) => {
+      const ms = opts?.timeoutMs ?? 0;
+      waitTimeouts.push(ms);
+      if (waitTimeouts.length === 1) {
+        // First round rejects early after 6s while its clamped budget was 10s.
+        advance(6_000);
+        throw new Error('filter not ready round 1');
+      }
+      advance(ms);
+      throw new Error('filter not ready round 2');
+    });
+
+    await expect(openThreadForMessage(agent, { page, msgHint: tag, timeoutMs: 20_000 }))
+      .rejects.toBeInstanceOf(Error);
+
+    // List consumed ~10s. Round 1 was clamped to the remaining 10s; after its
+    // early rejection only ~4s remain, so round 2 must request 4s, not 15s.
+    expect(waitTimeouts[0]).toBe(10_000);
+    expect(waitTimeouts[1]).toBe(4_000);
+    expect(now).toBeLessThanOrEqual(20_000 + 100);
+  });
 });
 
 describe('virtualized chat-list scrolling', () => {

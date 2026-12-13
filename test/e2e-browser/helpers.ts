@@ -1817,6 +1817,12 @@ async function openTopicViaFilter(
   // The label is clicked through the DOM first: CI once saw the vision click
   // "succeed" while 「消息」 stayed selected.
   for (let round = 1; ; round++) {
+    // Every filter-tab wait must stay inside the shared absolute deadline; a
+    // fixed 15s wait could overrun it when only a few seconds remain.
+    const roundRemaining = deadlineMs - Date.now();
+    if (roundRemaining <= 0) {
+      throw new Error('openThreadForMessage: 「话题」 filter switch exceeded the shared deadline');
+    }
     if (!(round === 1 && page && (await clickChatFilter(page, TOPICS_FILTER)))) {
       await agent.aiAct(
         'Click the "Topics" filter tab at the top of the left-middle column ' +
@@ -1827,16 +1833,25 @@ async function openTopicViaFilter(
           'switches to the topics list.',
       );
     }
+    const waitMs = Math.min(15_000, deadlineMs - Date.now());
+    if (waitMs <= 0) {
+      throw new Error('openThreadForMessage: 「话题」 filter switch exceeded the shared deadline');
+    }
     try {
       await agent.aiWaitFor(
         'The middle column is now a list of topic/thread entries (a topic list, ' +
           'not the ordinary message/chats list). The active filter tab is Topics ' +
           '(「话题」in Chinese).',
-        { timeoutMs: 15_000, checkIntervalMs: 2_000 },
+        { timeoutMs: waitMs, checkIntervalMs: Math.min(2_000, waitMs) },
       );
       break;
     } catch (error) {
-      if (round >= 2) throw error;
+      if (round >= 2 || deadlineMs - Date.now() <= 0) {
+        if (deadlineMs - Date.now() <= 0) {
+          throw new Error('openThreadForMessage: 「话题」 filter switch exceeded the shared deadline', { cause: error });
+        }
+        throw error;
+      }
       console.warn(`[e2e] The 「话题」 filter did not take (round ${round}); clicking it again`);
     }
   }
@@ -1874,9 +1889,13 @@ async function openTopicViaFilter(
     // into the label itself.
     const labelMatch = tag.match(/^(e2e-[a-z0-9-]+?)-\d{10,}$/i);
     const labelPrefix = labelMatch ? labelMatch[1] : tag;
+    const fallbackRemaining = deadlineMs - Date.now();
+    if (fallbackRemaining <= 0) {
+      throw new Error('openThreadForMessage: 话题 filter AI fallback exceeded the shared deadline');
+    }
     await agent.aiWaitFor(
       `中间"话题"列表里出现了一条条目，其标题或最新消息预览包含"${labelPrefix}"字样`,
-      { timeoutMs: Math.max(1_000, deadlineMs - Date.now()), checkIntervalMs: 3_000 },
+      { timeoutMs: fallbackRemaining, checkIntervalMs: Math.min(3_000, fallbackRemaining) },
     );
     await agent.aiAct(
       `在中间"话题"列表里点击那条预览包含"${labelPrefix}"的条目，把对应话题打开到右侧主内容区`,
