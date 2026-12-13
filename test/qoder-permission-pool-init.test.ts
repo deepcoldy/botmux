@@ -36,10 +36,10 @@ function child() {
   return worker;
 }
 
-function setup(qoderConfig: Record<string, unknown> = {}) {
+function setup(qoderConfig: Record<string, unknown> = {}, cliId: string = 'qodercli') {
   const row = store.createSession('chat-qoder', 'root-qoder', 'existing', 'group', 'thread');
   Object.assign(row, {
-    cliId: 'qodercli',
+    cliId,
     promptInjection: 'default',
     workingDir: dataDir,
     backendType: 'tmux',
@@ -48,11 +48,11 @@ function setup(qoderConfig: Record<string, unknown> = {}) {
   store.updateSession(row);
   const ds = { session: row, larkAppId: appId, chatId: row.chatId, chatType: 'group', workingDir: dataDir,
     worker: child(), workerGeneration: 1, workerReady: true, cliReady: true, lastScreenStatus: 'idle',
-    initConfig: { backendType: 'tmux', cliId: 'qodercli' },
+    initConfig: { backendType: 'tmux', cliId },
   } as unknown as DaemonSession;
   pool.setActiveSessionsRegistry(new Map([[sessionKey(row.rootMessageId, appId), ds]]));
   registerBot({
-    larkAppId: appId, larkAppSecret: '', apiOnly: true, cliId: 'qodercli',
+    larkAppId: appId, larkAppSecret: '', apiOnly: true, cliId,
     backendType: 'tmux', sandbox: false, defaultWorkingDir: dataDir,
     qoderPermissionMode: 'auto',
     ...qoderConfig,
@@ -93,6 +93,29 @@ describe('real worker pool init carries qoderPermissionMode', () => {
     await pool.updateExistingSessionPromptInjection(appId, 'none');
     await tick();
     expect(initMessages()[0]).toMatchObject({ qoderPermissionMode: 'acceptEdits', disableCliBypass: true });
+  });
+
+  it('isolates Qoder intent accounting from a non-Qoder fork (ledger failure cannot block Codex)', async () => {
+    setup({}, 'codex');
+    const realUpdate = store.updateSession.bind(store);
+    const spy = vi.spyOn(store, 'updateSession').mockImplementation((s: any) => {
+      // Fail ONLY if a Qoder intent was actually staged. A Codex fork must never
+      // write the ledger, so this must never be hit.
+      if (Array.isArray(s?.qoderStartupModeIntents) && s.qoderStartupModeIntents.length > 0) {
+        throw new Error('injected_qoder_ledger_failure');
+      }
+      return realUpdate(s);
+    });
+    try {
+      await pool.updateExistingSessionPromptInjection(appId, 'none');
+      await tick();
+      expect(transport.spawn).toHaveBeenCalledTimes(1);
+      const init = initMessages()[0];
+      expect(init).toMatchObject({ type: 'init', cliId: 'codex' });
+      expect(init).not.toHaveProperty('qoderPermissionMode');
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   // The workflow-node -> yolo resolution itself is pinned at the leaf/adapter

@@ -1601,9 +1601,6 @@ export interface Session {
     id: number;
     mode: import('./services/qoder-permission-mode.js').QoderPermissionMode | null;
   }>;
-  /** Legacy single pending slot from earlier review builds. Read only as a
-   *  fallback merge input; new writes use {@link qoderStartupModeIntents}. */
-  qoderStartupModePending?: import('./services/qoder-permission-mode.js').QoderPermissionMode;
   /** Last explicit preference edit, only recorded while terminal writeback is enabled. */
   terminalEffortPreferenceEdit?: { atMs: number; source: 'explicit' | 'terminal'; requestedAtMs?: number; enableEpoch?: number; nativeSessionId?: string; nativeModel?: string; nativeEffort?: string; nativeSnapshotHash?: string };
   /** Codex service tier frozen at session creation; legacy missing means inherit. */

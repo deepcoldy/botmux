@@ -945,7 +945,7 @@ describe('worker-pool updateQoderMode, persistence, SSE sync, /mode command & /s
     const realUpdate = store.updateSession.bind(store);
     vi.spyOn(store, 'updateSession').mockImplementation((s: any) => {
       // Fail only the confirm write that promotes confirmed -> acceptEdits.
-      if (s && s.qoderStartupMode === 'acceptEdits' && s.qoderStartupModePending === undefined) {
+      if (s && s.qoderStartupMode === 'acceptEdits') {
         throw new Error('injected_sqlite_busy');
       }
       return realUpdate(s);
@@ -1021,7 +1021,7 @@ describe('worker-pool updateQoderMode, persistence, SSE sync, /mode command & /s
       expect(ds.session.qoderStartupModeIntents ?? []).toEqual([]);
       const fresh = store.getSessionFresh(ds.session.sessionId)!;
       expect(fresh.qoderStartupMode).toBe('yolo');
-      expect(fresh.qoderStartupModePending).toBeUndefined();
+      expect(fresh.qoderStartupModeIntents ?? []).toEqual([]);
     } finally {
       setActiveSessionsRegistry(undefined);
     }

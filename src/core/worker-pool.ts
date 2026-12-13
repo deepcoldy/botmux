@@ -12749,12 +12749,15 @@ export function qoderForkInitFields(
 export function sessionQoderStartupAuthority(
   ds: DaemonSession,
 ): import('../services/qoder-permission-mode.js').QoderPermissionMode | undefined {
-  const intentModes = (ds.session.qoderStartupModeIntents ?? []).map(i => i.mode);
-  return mergeQoderStartupAuthority(
-    ds.session.qoderStartupMode,
-    ds.session.qoderStartupModePending,
-    ...intentModes,
-  );
+  // Generation boundary: only intents NEWER than the last confirmed adoption can
+  // still represent an unresolved launch. Older intents are superseded by that
+  // confirmation and must not pin the authority forever. confirm() also reaps
+  // them; this filter keeps the invariant even if a reap write failed.
+  const confirmedSeq = ds.session.qoderStartupConfirmedSeq ?? 0;
+  const intentModes = (ds.session.qoderStartupModeIntents ?? [])
+    .filter(i => i.id > confirmedSeq)
+    .map(i => i.mode);
+  return mergeQoderStartupAuthority(ds.session.qoderStartupMode, ...intentModes);
 }
 
 function persistQoderSessionBestEffort(ds: DaemonSession, what: string): void {
@@ -12809,14 +12812,20 @@ export function stageQoderStartupModeIntent(
 
 /**
  * Settle one staged intent at the real delivery boundary (worker receipt /
- * accepted restart / accepted parked message). The intent is removed by token;
- * other outstanding intents are untouched. The confirmed baseline advances only
- * for the highest confirmed identity, so an older late receipt can never
- * downgrade a newer adoption (same-generation ABA included).
+ * accepted restart / accepted parked message).
  *
- * On a session-write failure the in-memory settlement is rolled back: the intent
- * was durably staged, so the disk still protects the stricter authority. Never
- * throws into the delivery path.
+ * Lifecycle reconciliation: confirming identity N means operation N reached a
+ * real delivery boundary and supersedes every OLDER staged operation, so all
+ * intents with id <= N are retired. Newer (id > N) in-flight intents are kept.
+ * The confirmed baseline advances only for a newer identity, so an older late
+ * receipt can never downgrade a newer adoption (same-generation ABA included).
+ *
+ * On a session-write failure the intent list is restored in memory to the
+ * durably-staged state; the optimistic confirmed baseline is kept (never rolled
+ * back to an older yolo). The disk still holds the staged intents, so a reload
+ * merges to the strictest authority. Never throws into the delivery path.
+ *
+ * The no-identity form is a test/compat seam that writes the baseline directly.
  */
 export function confirmAdoptedQoderStartupMode(
   ds: DaemonSession,
@@ -12824,75 +12833,61 @@ export function confirmAdoptedQoderStartupMode(
   identity?: number,
 ): void {
   const intents = qoderIntentList(ds);
-  const idx = identity === undefined ? -1 : intents.findIndex(i => i.id === identity);
-  const storedMode = idx >= 0 ? intents[idx].mode : undefined;
-  const settledIntent = idx >= 0 ? intents[idx] : undefined;
-  const next = (mode === undefined ? storedMode : mode) ?? undefined;
+  const previousIntents = intents.slice();
   const prevConfirmedSeq = ds.session.qoderStartupConfirmedSeq ?? 0;
-  const shouldAdvanceConfirmed = identity === undefined || identity > prevConfirmedSeq;
 
-  // Nothing to settle and no baseline advancement -> avoid a redundant write.
-  if (idx < 0
-    && !(shouldAdvanceConfirmed && ds.session.qoderStartupMode !== next)) {
-    return;
-  }
-
-  if (idx >= 0) intents.splice(idx, 1);
-  if (shouldAdvanceConfirmed) {
-    // Optimistic advancement. If this write fails, the matching intent was
-    // durably staged earlier and remains on disk; re-add it in memory so the
-    // strictest merge stays conservative. Never roll the baseline back to yolo.
+  if (identity === undefined) {
+    const next = mode ?? undefined;
+    if (ds.session.qoderStartupMode === next) return;
     ds.session.qoderStartupMode = next;
-    ds.session.qoderStartupConfirmedSeq = identity ?? Math.max(prevConfirmedSeq, 0);
+    ds.session.qoderStartupConfirmedSeq = Math.max(prevConfirmedSeq, 0);
+  } else {
+    const idx = intents.findIndex(i => i.id === identity);
+    const next = (mode === undefined && idx >= 0 ? intents[idx].mode : mode) ?? undefined;
+    const shouldAdvance = identity > prevConfirmedSeq;
+    // Retire this token and every older superseded intent; keep newer ones.
+    const remaining = intents.filter(i => i.id > identity);
+    if (idx < 0 && remaining.length === intents.length && !shouldAdvance) return;
+    ds.session.qoderStartupModeIntents = remaining;
+    if (shouldAdvance) {
+      ds.session.qoderStartupMode = next;
+      ds.session.qoderStartupConfirmedSeq = identity;
+    }
   }
+
   try {
     sessionStore.updateSession(ds.session);
   } catch (error) {
-    if (settledIntent && !intents.some(i => i.id === settledIntent.id)) {
-      intents.push(settledIntent);
-      intents.sort((a, b) => a.id - b.id);
-    }
+    // Restore the durably-staged intent set so memory matches disk; keep the
+    // optimistic confirmed advancement (the staged intents keep it safe).
+    ds.session.qoderStartupModeIntents = previousIntents;
     logger.warn(
       `[${tag(ds)}] Failed to confirm adopted Qoder startup mode `
-      + `(${String(next)}); staged intent remains durable: `
+      + `(${String(mode)}); staged intents remain durable: `
       + `${error instanceof Error ? error.message : String(error)}`,
     );
   }
 }
 
 /**
- * Drop ONE outstanding intent by token ONLY for a provably never-sent adoption
- * — a pre-send rejection or a bootstrap abort before the dispatch closure ran.
- * Other intents (including an older safe one) are preserved. With no identity,
- * all intents are cleared (compat/test seam).
+ * Drop ONE outstanding intent by explicit token ONLY for a provably never-sent
+ * adoption — a pre-send rejection or a bootstrap abort before the dispatch
+ * closure ran. Other intents (including an older safe one) are preserved.
  *
  * Ambiguous outcomes (IPC/receipt timeout, callback error, worker exit after the
  * message was enqueued) must NOT call this: the delivery may have happened, and
- * the fail-closed intent must survive for the strictest merge.
+ * the fail-closed intent must survive until a newer confirmation reconciles it.
+ *
+ * An explicit token is mandatory: a token-less call would otherwise erase
+ * unrelated outstanding intents from a different (possibly already accepted)
+ * launch.
  */
-export function discardQoderStartupModeIntent(ds: DaemonSession, identity?: number): void {
+export function discardQoderStartupModeIntent(ds: DaemonSession, identity: number): void {
   const intents = qoderIntentList(ds);
-  if (identity === undefined) {
-    if (intents.length === 0) return;
-    ds.session.qoderStartupModeIntents = [];
-  } else {
-    const next = intents.filter(i => i.id !== identity);
-    if (next.length === intents.length) return;
-    ds.session.qoderStartupModeIntents = next;
-  }
+  const next = intents.filter(i => i.id !== identity);
+  if (next.length === intents.length) return;
+  ds.session.qoderStartupModeIntents = next;
   persistQoderSessionBestEffort(ds, 'intent discard');
-}
-
-/**
- * Compatibility alias for the receipt/accepted-delivery confirmation point.
- * New call sites should use {@link confirmAdoptedQoderStartupMode} with a
- * stage identity.
- */
-export function commitAdoptedQoderStartupMode(
-  ds: DaemonSession,
-  mode: import('../services/qoder-permission-mode.js').QoderPermissionMode | null | undefined,
-): void {
-  confirmAdoptedQoderStartupMode(ds, mode ?? null);
 }
 
 /**
@@ -25336,8 +25331,10 @@ function sendWorkerInputUnmetered(
     if (ds.crashDiagnosticParked) parkedQoderSeq = stageParkedQoderLaunchIntent(ds);
     if (!performSend()) {
       // Hard pre-send rejection (no live/current worker or admission reject):
-      // definitively not delivered, so drop this exact staged intent.
-      discardQoderStartupModeIntent(ds, parkedQoderSeq);
+      // definitively not delivered, so drop ONLY this send's own staged intent.
+      // A non-parked send stages nothing (token undefined) and must never erase
+      // unrelated outstanding intents from another launch.
+      if (parkedQoderSeq !== undefined) discardQoderStartupModeIntent(ds, parkedQoderSeq);
       rollbackAcceptedCodexAppDispatch(
         ds,
         codexAppDispatchId,
@@ -29683,31 +29680,34 @@ function forkWorkerPrepared(
     const initCallerOpenId = turnCallerOpenIdFor(ds, initMsg.turnId);
     if (initCallerOpenId) initMsg = { ...initMsg, turnCallerOpenId: initCallerOpenId };
   }
-  // Mandatory durable pending before dispatch; throws (and aborts the fork via
-  // the outer pre-init catch) if the safety intent cannot be persisted. The
-  // returned monotonic identity CAS-guards confirm/discard against a stale
-  // same-generation receipt from an older init after a newer restart.
-  const initAdoptionSeq = stageQoderStartupModeIntent(ds, initMsg.qoderPermissionMode);
+  // Qoder startup-intent accounting is isolated to Qoder launches: a non-Qoder
+  // fork/adopt must not write (or be blocked by a failure of) the Qoder ledger.
+  // For Qoder the mandatory durable stage throws and aborts the fork via the outer
+  // pre-init catch if the safety intent cannot persist. The returned token is
+  // the per-intent settlement identity.
+  const isQoderFork = agentCfg.cliId === 'qodercli';
+  const initAdoptionSeq = isQoderFork
+    ? stageQoderStartupModeIntent(ds, initMsg.qoderPermissionMode)
+    : undefined;
   // Roll back the pre-delivery daemon snapshot when this fork's init is
   // PROVABLY never sent (pre-send rejection / bootstrap abort). Ambiguous
   // outcomes (timeout / callback error / enqueue-then-exit) must NOT call this:
-  // the pending intent stays for the stricter fail-closed merge.
+  // the intent stays for the stricter fail-closed merge.
   const rollbackUndeliveredForkInit = (): void => {
-    // A newer fork may already own ds.initConfig and its own pending intent;
-    // never clobber that generation. Only roll back when this fork is current
-    // and the identity is still the latest adoption.
+    // A newer fork may already own ds.initConfig and its own intent; never clobber
+    // that generation. Only roll back when this fork is current.
     if (ds.worker === worker && ds.workerGeneration === workerGeneration) {
       ds.initConfig = previousInitConfigBeforeFork;
-      discardQoderStartupModeIntent(ds, initAdoptionSeq);
+      if (initAdoptionSeq !== undefined) discardQoderStartupModeIntent(ds, initAdoptionSeq);
     }
   };
   if (shouldTrackOrdinaryImDelivery(ds, initMsg)) {
     // The CONFIRMED advance happens only on the worker receipt ACK below, never
     // on the tracked-delivery boolean (which is also true for a throw-accepted
-    // retry or a mere bootstrap queue). A late receipt is CAS-rejected if a
-    // newer restart already adopted a mode.
+    // retry or a mere bootstrap queue). Reconciliation retires older intents.
     const trackedAccepted = sendOrdinaryImDeliveryTracked(ds, initMsg, onIpcDispatchAttempted, () => {
-      if (ds.worker === worker && ds.workerGeneration === workerGeneration) {
+      if (ds.worker === worker && ds.workerGeneration === workerGeneration
+        && initAdoptionSeq !== undefined) {
         confirmAdoptedQoderStartupMode(ds, initMsg.qoderPermissionMode, initAdoptionSeq);
       }
       deliverMojoNoticesForAcceptedInput(ds, prompt, initAttributionTurnId, initDispatchAttempt,
@@ -29715,7 +29715,7 @@ function forkWorkerPrepared(
     });
     if (trackedAccepted) {
       commitAcceptedInputTitle(ds, initTitlePlan);
-    } else {
+    } else if (initAdoptionSeq !== undefined) {
       // No delivery record was established (bad worker/generation or admission
       // reject): a definitive pre-send refusal, so drop this exact intent.
       discardQoderStartupModeIntent(ds, initAdoptionSeq);
@@ -29746,9 +29746,11 @@ function forkWorkerPrepared(
       if (initAttributionTurnId && ds.worker === worker) acceptQueuedRecoveryReplyCardHandoff(ds, initAttributionTurnId);
       if (ds.worker === worker) {
         // The send handoff did not throw (false is backpressure, not rejection):
-        // this is the real dispatch boundary for the non-tracked init. CAS on
-        // this fork's identity rejects a late callback after a newer adoption.
-        confirmAdoptedQoderStartupMode(ds, initMsg.qoderPermissionMode, initAdoptionSeq);
+        // this is the real dispatch boundary for the non-tracked init. Only Qoder
+        // launches carry an adoption token; confirming reconciles older intents.
+        if (initAdoptionSeq !== undefined) {
+          confirmAdoptedQoderStartupMode(ds, initMsg.qoderPermissionMode, initAdoptionSeq);
+        }
         deliverMojoNoticesForAcceptedInput(ds, prompt, initAttributionTurnId, initDispatchAttempt,
           opts.memoryNoticeAudience === 'owner-only');
       }
@@ -45630,13 +45632,18 @@ function forkAdoptWorkerUnmetered(
   ds.worker = worker;
   initializeWorkerIpcBootstrap(worker);
   const adoptQoderMode = initMsg.qoderPermissionMode;
-  // Mandatory durable pending; a stage write failure throws into the outer
-  // adopt catch (restore snapshot + kill child) before the init is sent.
-  const adoptAdoptionSeq = stageQoderStartupModeIntent(ds, adoptQoderMode);
+  // Isolate Qoder ledger accounting to Qoder adopts; a non-Qoder adopt must not
+  // write the intent ledger or be killed by its failure. For Qoder the mandatory
+  // stage write failure throws into the outer adopt catch (restore snapshot +
+  // kill child) before the init is sent.
+  const isQoderAdopt = adoptedCliId === 'qodercli';
+  const adoptAdoptionSeq = isQoderAdopt
+    ? stageQoderStartupModeIntent(ds, adoptQoderMode)
+    : undefined;
   const rollbackUndeliveredAdoptInit = (): void => {
     if (ds.worker === worker && ds.workerGeneration === workerGeneration) {
       if (ds.initConfig === initMsg) ds.initConfig = previousInitConfig;
-      discardQoderStartupModeIntent(ds, adoptAdoptionSeq);
+      if (adoptAdoptionSeq !== undefined) discardQoderStartupModeIntent(ds, adoptAdoptionSeq);
     }
   };
   const adoptBootstrapArmed = afterWorkerIpcBootstrap(worker, () => {
@@ -45649,7 +45656,9 @@ function forkAdoptWorkerUnmetered(
       throw sendError;
     }
     // No throw => handoff accepted; send()===false is backpressure, not reject.
-    confirmAdoptedQoderStartupMode(ds, adoptQoderMode, adoptAdoptionSeq);
+    if (adoptAdoptionSeq !== undefined) {
+      confirmAdoptedQoderStartupMode(ds, adoptQoderMode, adoptAdoptionSeq);
+    }
     if (initMsg.type === 'init' && ds.session.oncallTraceDir) {
       rememberOncallTraceDispatch(ds, initMsg.turnId, initMsg.prompt, initMsg.dispatchAttempt);
     }

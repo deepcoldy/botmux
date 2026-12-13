@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   adoptParkedQoderLaunchPatch,
-  commitAdoptedQoderStartupMode,
   confirmAdoptedQoderStartupMode,
   discardQoderStartupModeIntent,
   latestDisableCliBypassForRespawn,
@@ -132,21 +131,23 @@ describe('qoder cold-fork mode resolution', () => {
   });
 });
 
-describe('commitAdoptedQoderStartupMode', () => {
+describe('Qoder confirmation durability', () => {
   afterEach(() => vi.restoreAllMocks());
   const ds = () => ({
     larkAppId: 'cli_qoder_carrier',
     session: { sessionId: 's1', cliId: 'qodercli' },
   } as unknown as DaemonSession);
 
-  it('advances the durable stamp on successful adoption and clears on null', () => {
+  it('advances the confirmed stamp by token and clears on an explicit null', () => {
     const update = vi.spyOn(sessionStoreMod, 'updateSession').mockImplementation(() => undefined as any);
     const d = ds();
-    commitAdoptedQoderStartupMode(d, 'acceptEdits');
+    const id = stageQoderStartupModeIntent(d, 'acceptEdits');
+    confirmAdoptedQoderStartupMode(d, 'acceptEdits', id);
     expect(d.session.qoderStartupMode).toBe('acceptEdits');
-    expect(update).toHaveBeenCalledTimes(1);
-    commitAdoptedQoderStartupMode(d, null);
+    const clearId = stageQoderStartupModeIntent(d, null);
+    confirmAdoptedQoderStartupMode(d, null, clearId);
     expect(d.session.qoderStartupMode).toBeUndefined();
+    expect(update).toHaveBeenCalledTimes(4);
   });
 
   it('does not throw and never rolls a safer accepted baseline back to yolo on confirm write failure', () => {
@@ -164,14 +165,6 @@ describe('commitAdoptedQoderStartupMode', () => {
     expect(d.session.qoderStartupModeIntents?.some(i => i.id === seq && i.mode === 'acceptEdits')).toBe(true);
     expect(sessionQoderStartupAuthority(d)).toBe('acceptEdits');
   });
-
-  it('is a no-op when the mode is unchanged and there is no pending intent', () => {
-    const update = vi.spyOn(sessionStoreMod, 'updateSession').mockImplementation(() => undefined as any);
-    const d = ds();
-    d.session.qoderStartupMode = 'auto';
-    commitAdoptedQoderStartupMode(d, 'auto');
-    expect(update).not.toHaveBeenCalled();
-  });
 });
 
 describe('Qoder startup pending/confirmed safety state machine', () => {
@@ -181,15 +174,21 @@ describe('Qoder startup pending/confirmed safety state machine', () => {
     session: { sessionId: 's1', cliId: 'qodercli', ...session },
   } as unknown as DaemonSession);
 
-  it('merges a safer pending over an old yolo confirmed authority', () => {
+  it('merges a safer outstanding intent over an old yolo confirmed authority', () => {
     expect(mergeQoderStartupAuthority('yolo', 'acceptEdits')).toBe('acceptEdits');
-    const d = ds({ qoderStartupMode: 'yolo', qoderStartupModePending: 'acceptEdits' });
+    const d = ds({
+      qoderStartupMode: 'yolo',
+      qoderStartupModeIntents: [{ id: 1, mode: 'acceptEdits' }],
+    });
     expect(sessionQoderStartupAuthority(d)).toBe('acceptEdits');
   });
 
-  it('refuses to promote an unconfirmed yolo pending over a safe confirmed mode', () => {
+  it('refuses to promote an unconfirmed yolo intent over a safe confirmed mode', () => {
     expect(mergeQoderStartupAuthority('acceptEdits', 'yolo')).toBe('acceptEdits');
-    const d = ds({ qoderStartupMode: 'acceptEdits', qoderStartupModePending: 'yolo' });
+    const d = ds({
+      qoderStartupMode: 'acceptEdits',
+      qoderStartupModeIntents: [{ id: 1, mode: 'yolo' }],
+    });
     expect(sessionQoderStartupAuthority(d)).toBe('acceptEdits');
   });
 
@@ -217,14 +216,12 @@ describe('Qoder startup pending/confirmed safety state machine', () => {
     expect(update).toHaveBeenCalledTimes(2);
   });
 
-  it('discards all intents on the no-token compat seam without touching confirmed', () => {
+  it('discarding an unknown token is a no-op and never touches other intents', () => {
     vi.spyOn(sessionStoreMod, 'updateSession').mockImplementation(() => undefined as any);
     const d = ds({ qoderStartupMode: 'acceptEdits' });
-    stageQoderStartupModeIntent(d, 'yolo');
-    expect(sessionQoderStartupAuthority(d)).toBe('acceptEdits');
-    discardQoderStartupModeIntent(d);
-    expect(d.session.qoderStartupModeIntents).toEqual([]);
-    expect(d.session.qoderStartupMode).toBe('acceptEdits');
+    const id = stageQoderStartupModeIntent(d, 'yolo');
+    discardQoderStartupModeIntent(d, 9999);
+    expect(d.session.qoderStartupModeIntents).toEqual([{ id, mode: 'yolo' }]);
   });
 
   it('multi-intent: overlapping safe + permissive intents merge to the strictest', () => {
@@ -249,6 +246,24 @@ describe('Qoder startup pending/confirmed safety state machine', () => {
     stageQoderStartupModeIntent(d, 'acceptEdits');
     stageQoderStartupModeIntent(d, 'yolo');
     expect(sessionQoderStartupAuthority(d)).toBe('acceptEdits');
+  });
+
+  it('lifecycle: a newer confirmed adoption reaps older outstanding intents', () => {
+    vi.spyOn(sessionStoreMod, 'updateSession').mockImplementation(() => undefined as any);
+    const d = ds({ qoderStartupMode: 'yolo' });
+    // Old acceptEdits init is still unresolved.
+    stageQoderStartupModeIntent(d, 'acceptEdits');
+    // Two later explicit yolo adoptions are confirmed at real boundaries.
+    const yolo2 = stageQoderStartupModeIntent(d, 'yolo');
+    confirmAdoptedQoderStartupMode(d, 'yolo', yolo2);
+    expect(d.session.qoderStartupMode).toBe('yolo');
+    expect(d.session.qoderStartupModeIntents?.some(i => i.mode === 'acceptEdits')).toBe(false);
+    const yolo3 = stageQoderStartupModeIntent(d, 'yolo');
+    confirmAdoptedQoderStartupMode(d, 'yolo', yolo3);
+    // The explicit newer choice now takes effect; the stale safe pin is retired.
+    expect(d.session.qoderStartupMode).toBe('yolo');
+    expect(d.session.qoderStartupConfirmedSeq).toBe(yolo3);
+    expect(sessionQoderStartupAuthority(d)).toBe('yolo');
   });
 
   it('CAS: a late same-generation init receipt cannot overwrite a newer safer restart', () => {
