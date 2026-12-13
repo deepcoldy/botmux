@@ -4,7 +4,7 @@
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -26,38 +26,30 @@ function isDeniedErrno(error: unknown): boolean {
 }
 
 /**
- * Find a REAL uid-0 process whose evidence read is denied to this non-root
- * scanner. PID 1 is not guaranteed to be uid 0: inside a user/PID namespace
- * (`unshare --user --map-user=… --pid --fork --mount-proc`) the namespace init
- * is owned by the mapped uid, and a container may run as non-root. Callers skip
- * the real-kernel test when no such fixture exists instead of assuming the
- * host's kernel topology (#5058 review P2).
+ * Whether `/proc/1` is a live uid-0 process whose evidence read is denied to
+ * this non-root scanner. PID 1 is the fixture on purpose: it is immortal, so
+ * selecting it at collection time cannot race with test execution (a short
+ * lived scanned root pid could exit in between). The premise is CHECKED rather
+ * than assumed: inside a user/PID namespace (`unshare --user --map-user=…
+ * --pid --mount-proc`) the namespace init is mapped to the scanner's own uid,
+ * so this returns false and the real-kernel test is statically skipped on both
+ * Vitest and Bun (runtime `ctx.skip()` is unavailable under Bun). The
+ * deterministic synthetic test below still covers the same wiring there
+ * (#5058 review P2/P3).
  */
-function findRealRootDeniedPid(): string | null {
-  if (!isLinuxNonRoot) return null;
-  let entries: string[];
-  try { entries = readdirSync('/proc').filter(entry => /^\d+$/.test(entry)); }
-  catch { return null; }
-  // PID 1 first (the ordinary host case), then numerically.
-  entries.sort((a, b) => (a === '1' ? -1 : b === '1' ? 1 : Number(a) - Number(b)));
-  for (const pid of entries) {
-    let ownership: ReturnType<typeof procEntryOwnership>;
-    try { ownership = procEntryOwnership('/proc', pid); } catch { continue; }
-    if (!ownership.exists || ownership.uid !== 0) continue;
-    let denied = false;
-    try { readFileSync(`/proc/${pid}/environ`); }
-    catch (error) { if (isDeniedErrno(error)) denied = true; }
-    if (!denied) {
-      try { readlinkSync(`/proc/${pid}/cwd`); }
-      catch (error) { if (isDeniedErrno(error)) denied = true; }
-    }
-    if (denied) return pid;
-  }
-  return null;
+function pid1HasRootDenial(): boolean {
+  if (!isLinuxNonRoot) return false;
+  let ownership: ReturnType<typeof procEntryOwnership>;
+  try { ownership = procEntryOwnership('/proc', '1'); } catch { return false; }
+  if (!ownership.exists || ownership.uid !== 0) return false;
+  try { readFileSync('/proc/1/environ'); }
+  catch (error) { if (isDeniedErrno(error)) return true; }
+  try { readlinkSync('/proc/1/cwd'); }
+  catch (error) { if (isDeniedErrno(error)) return true; }
+  return false;
 }
 
-const realRootDeniedPid = findRealRootDeniedPid();
-const itRealRootDenial = isLinuxNonRoot && realRootDeniedPid ? it : it.skip;
+const itRealRootDenial = pid1HasRootDenial() ? it : it.skip;
 
 const children: ChildProcess[] = [];
 const dirs: string[] = [];
@@ -307,21 +299,18 @@ describe('findLiveProcessReferences', () => {
     expect(found?.has(other)).toBe(false);
   });
 
-  itRealRootDenial('returns a live reference set for a non-root scan even when a real uid=0 process denies /proc reads (#5058)', async () => {
-    // On a normal Linux host uid=0 daemons (PID 1 systemd, etc.) deny
-    // /proc/<pid>/{environ,cwd,fd} to a non-root scanner. Use a discovered
-    // fixture rather than assuming PID 1 is uid 0 (a user/PID namespace maps
-    // it to the scanner uid). The fixture runs in an isolated symlink-farm
-    // proc root so unrelated same-user PR_SET_DUMPABLE=0 host processes cannot
-    // poison the completeness proof.
-    const rootPid = realRootDeniedPid as string;
-    expect(procEntryOwnership('/proc', rootPid)).toEqual({ exists: true, uid: 0 });
+  itRealRootDenial('returns a live reference set for a non-root scan even when PID 1 (uid=0) denies /proc reads (#5058)', async () => {
+    // Registered only when pid1HasRootDenial() verified PID 1 is a live uid-0
+    // denier at collection; PID 1 is immortal so that premise stays valid. An
+    // isolated symlink-farm proc root keeps unrelated same-user
+    // PR_SET_DUMPABLE=0 host processes from poisoning the completeness proof.
+    expect(procEntryOwnership('/proc', '1')).toEqual({ exists: true, uid: 0 });
 
     const scratch = tempDir();
     const other = tempDir();
     const child = await sleeper(scratch, { TMPDIR: scratch });
     const procRoot = tempDir();
-    symlinkSync(`/proc/${rootPid}`, join(procRoot, rootPid));
+    symlinkSync('/proc/1', join(procRoot, '1'));
     symlinkSync(`/proc/${child.pid}`, join(procRoot, String(child.pid)));
 
     const found = await findLiveProcessReferences([scratch, other], { procRoot });
@@ -336,8 +325,14 @@ describe('findLiveProcessReferences', () => {
     // (an owner without CAP_DAC_OVERRIDE cannot read it). This exercises the
     // full probe -> ownership -> classification wiring even when the namespace
     // has no real uid=0 process at all.
+    const scratch = tempDir();
+    const other = tempDir();
+    // Create the real sleeper FIRST and pick the fake root pid just above its
+    // pid: a fixed pid (e.g. 3001) could equal the sleeper's pid and make the
+    // later child symlink hit EEXIST (#5058 review R2 P2).
+    const child = await sleeper(scratch, { TMPDIR: scratch });
+    const rootPid = String(child.pid + 1);
     const procRoot = tempDir();
-    const rootPid = '3001';
     const rootDir = join(procRoot, rootPid);
     mkdirSync(rootDir, { recursive: true });
     const environPath = join(rootDir, 'environ');
@@ -345,9 +340,6 @@ describe('findLiveProcessReferences', () => {
     writeFileSync(join(rootDir, 'cmdline'), 'root-daemon\0');
     writeFileSync(environPath, 'PATH=/usr/bin\0', { mode: 0o000 });
     try {
-      const scratch = tempDir();
-      const other = tempDir();
-      const child = await sleeper(scratch, { TMPDIR: scratch });
       symlinkSync(`/proc/${child.pid}`, join(procRoot, String(child.pid)));
 
       const found = await findLiveProcessReferences([scratch, other], { procRoot });
