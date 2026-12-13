@@ -28,7 +28,16 @@ import {
   RuntimeReservationRefusedError,
 } from './services/runtime-reservation.js';
 import { applyWorkerLaunchModel, takeCodexModelPinApply } from './core/worker-launch-model.js';
-import { composeRuntimeHookEnv, freezeRuntimeHostEnv, resolveAgentRuntime } from './core/agent-runtime.js';
+import {
+  composeRuntimeHookEnv,
+  freezeRuntimeHostEnv,
+  readRuntimePluginStamp,
+  resolveAgentRuntime,
+  runtimePluginFingerprint,
+  runtimePluginRequiresColdStart,
+  writeRuntimePluginStamp,
+} from './core/agent-runtime.js';
+import { runtimePluginSetting } from './core/runtime-plugin-setting.js';
 import { shouldDeferAutoCompactForAwaySummary, type AutoCompactMaintenanceMessage } from './core/auto-compact.js';
 import { readTraexEffortComposer, validateTraexTopicEffortRestart, type TraexTopicEffortRestart } from './utils/traex-session-effort.js';
 import { deploymentContinuationTemplate } from './services/deployment-continuation.js';
@@ -1977,7 +1986,9 @@ async function syncFreshCodexNativeSessionTitle(
 
     const sourceText = cfg.nativeSessionTitlePrompt?.trim() ?? '';
     cfg.nativeSessionTitlePrompt = undefined;
-    if (!sourceText) return;
+    // The semantic title runs a second host CLI on the user's text outside the
+    // runtime plugin; keep the fallback title instead.
+    if (!sourceText || runtimePlugin !== undefined) return;
 
     const adapter = createCliAdapterSync('codex', cfg.cliPathOverride);
     const abortController = new AbortController();
@@ -2186,7 +2197,7 @@ async function codexLaunchReasoningEffort(
   return decision.effort;
 }
 
-const runtimePlugin = process.env.BOTMUX_RUNTIME_PLUGIN === 'off' ? undefined : process.env.BOTMUX_RUNTIME_PLUGIN;
+const runtimePlugin = runtimePluginSetting(process.env);
 if (process.env.BOTMUX_RUNTIME_PLUGIN !== undefined) delete process.env.BOTMUX_RUNTIME_PLUGIN;
 
 function sessionBytedcliTracePath(
@@ -45967,6 +45978,11 @@ async function spawnCliBody(
   });
   const scratchRequested = sandboxMode === 'scratch';
   const sandboxRequested = sandboxMode !== 'off';
+  if (runtimePlugin !== undefined && sandboxRequested) {
+    // Two execution layers around one CLI conflict (mounts, env, process
+    // tree). Refuse rather than silently drop either isolation.
+    throw new Error(`Runtime plugin cannot be combined with the built-in sandbox (${sandboxMode}); launch refused`);
+  }
   // Retain the resolved mode for bridge activation decisions made later in
   // this worker generation (cursor's host-side transcript reader cannot see
   // files written in scratch's COW overlay).
@@ -47174,6 +47190,19 @@ async function spawnCliBody(
   // started with. Reattach only when that generation's recorded source equals
   // the configured one (both absent ≡ shared login → historical behaviour).
   // Otherwise kill + cold-spawn so the freshly copied credential takes effect.
+  if (willReattachPersistent && persistentSessionName && effectiveBackendType !== 'pty') {
+    // A pane launched under a different runtime plugin (or with/without one)
+    // runs a different execution layer; one that cannot be confirmed is not
+    // reused either. Kill + cold-spawn so the hook wraps the new generation.
+    if (runtimePluginRequiresColdStart(
+      readRuntimePluginStamp(config.session.dataDir, cfg.sessionId),
+      runtimePlugin === undefined ? undefined : runtimePluginFingerprint(runtimePlugin),
+      runtimePlugin !== undefined,
+    )) {
+      log(`[runtime-plugin] persistent pane ${cfg.sessionId} was not launched under the configured runtime plugin — killing + cold-spawning`);
+      retireSelectedPersistentPane(persistentSessionName, `[runtime-plugin] refusing to start session ${cfg.sessionId}`);
+    }
+  }
   if (willReattachPersistent && persistentSessionName && effectiveBackendType !== 'pty') {
     const launchedWith = readCredentialSourceStamp(config.session.dataDir, cfg.sessionId);
     const envPolicyChanged = envPolicyRequiresColdStart(readEnvPolicyStamp(config.session.dataDir, cfg.sessionId), cfg.envPolicy);
@@ -51064,8 +51093,17 @@ async function spawnCliBody(
   let scopePayloadLauncherActive = false;
   try {
     let runtime: Awaited<ReturnType<typeof resolveAgentRuntime>> | undefined;
-    if (runtimePlugin !== undefined) {
-      if (willReattachPersistent || codexRpcEngine || (effectiveBackendType !== 'pty' && effectiveBackendType !== 'tmux')) {
+    // Taken before the hook runs, so the stamp describes the module this launch
+    // used even if the file changes while the launch is in flight.
+    let runtimeFingerprint: string | undefined;
+    // Drop the previous generation's stamp before a fresh launch: if this
+    // launch fails after the pane exists, an absent stamp forces a cold start
+    // next time instead of vouching for a pane it does not describe.
+    if (!willReattachPersistent) writeRuntimePluginStamp(config.session.dataDir, cfg.sessionId, undefined);
+    // A verified reattach (the runtime-plugin gate above matched the pane's
+    // stamp) keeps the pane the hook already wrapped; nothing is launched.
+    if (runtimePlugin !== undefined && !willReattachPersistent) {
+      if (codexRpcEngine || (effectiveBackendType !== 'pty' && effectiveBackendType !== 'tmux')) {
         throw new Error('Runtime plugin cannot replace this launch');
       }
       // Give the hook the composed baseline (child env + policy-filtered
@@ -51074,12 +51112,17 @@ async function spawnCliBody(
       // authenticated host identity/routing keys afterwards so the plugin
       // cannot forge or drop them.
       const hookEnv = composeRuntimeHookEnv(childEnv, perBotInjectEnv);
+      runtimeFingerprint = runtimePluginFingerprint(runtimePlugin);
       runtime = await resolveAgentRuntime(runtimePlugin, {
         cliId: effectiveCliId,
         bin: spawnBin,
         args: [...spawnArgs],
         cwd: spawnCwd,
         env: hookEnv,
+        adoptMode: cfg.adoptMode === true,
+        ...(cfg.existingAppServerEndpoint ? { existingAppServerEndpoint: cfg.existingAppServerEndpoint } : {}),
+        remote: isRemoteBackendType(effectiveBackendType),
+        backendType: effectiveBackendType,
       });
       if (closeRequested) throw new CliSpawnSupersededError();
       ({ bin: spawnBin, args: spawnArgs, cwd: spawnCwd } = runtime);
@@ -51466,6 +51509,7 @@ async function spawnCliBody(
     }
     if (!willReattachPersistent) {
       writeEnvPolicyStamp(config.session.dataDir, cfg.sessionId, cfg.envPolicy);
+      writeRuntimePluginStamp(config.session.dataDir, cfg.sessionId, runtimeFingerprint);
       // Which configured environment this CLI really got (Dashboard marks a
       // running session whose stamp no longer matches the config). A reattach
       // keeps the pane — and its env — so it keeps the old stamp.

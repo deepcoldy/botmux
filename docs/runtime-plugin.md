@@ -12,10 +12,11 @@
 BOTMUX_RUNTIME_PLUGIN=/opt/botmux/hooks/sandbox.mjs
 ```
 
-- 未设置或设为 `off`：完全走默认启动路径，行为与不装插件一致。
+- 未设置、空值（含纯空白）或设为 `off`：完全走默认启动路径，行为与不装插件一致。
 - 值必须是**绝对路径**，指向一个 ESM 模块（`.mjs`，或 `type: module` 包内的 `.js`）。相对路径、文件不存在、`import` 失败、导出形状不对，都会**拒绝启动该会话**，不会静默回退到裸启动。
 - `BOTMUX_` 前缀是 botmux 保留变量：不能写进 `bots.json` 的 per-bot `env`、Dashboard 会话环境或 `envPolicy.inherit`，因此 bot 配置或会话用户无法自行打开它。
 - 改的是宿主环境与文件，需要重启 daemon 后对新会话生效；模块在每个 worker 内只加载一次，之后每次启动都调用其 `beforeAgentSpawn`。
+- **持久配置请写进 `~/.botmux/.env`**。它属于 fleet 生命周期快照（`DAEMON_ENV_KEYS`）：在会话内或经 Dashboard 触发的 `botmux restart` 以该文件为准，从文件删掉即在下次重启后关闭。只在启动 shell 里 `export` 的值不会带过这类重启（会话里的 CLI 看不到该变量）。
 
 ## 模块契约
 
@@ -26,6 +27,10 @@ export async function beforeAgentSpawn(input: {
   args: readonly string[];
   cwd: string;
   env: Readonly<Record<string, string>>; // botmux 已组合好的环境基线
+  adoptMode: boolean;                     // 恒为 false（adopt 不支持插件）
+  existingAppServerEndpoint?: string;     // 恒为空（外部 app-server 不支持插件）
+  remote: boolean;                        // 恒为 false（只支持本地后端）
+  backendType: 'pty' | 'tmux';
 }): Promise<{
   bin: string;            // 必须是绝对路径
   args: string[];         // 必须全是字符串
@@ -34,14 +39,17 @@ export async function beforeAgentSpawn(input: {
 }>;
 ```
 
-校验失败（缺导出、抛异常、`bin/cwd` 非绝对、`args` 含非字符串、`env` 不是 plain object 或值非字符串）一律拒绝启动。
+校验失败（缺导出、抛异常、超过 30 秒未返回、`bin/cwd` 非绝对、`args` 含非字符串或 NUL、`env` 不是 plain object、键为空或含 `=`/NUL、值非字符串或含 NUL）一律拒绝启动。botmux 使用返回值的副本，之后写入的宿主键不会回写到插件持有的对象。
 
 ### env 是「最终环境」，不是叠加层
 
 - `input.env` 是 botmux 已经按该 bot 的 `envPolicy` 组合好的基线：继承边界、会话/身份戳，以及按策略过滤后的 per-bot `env`（例如默认/inherit bot 显式配置的 `GITHUB_TOKEN` 会保留）。
 - 插件**返回的 `env` 就是子进程的最终环境**（整体替换语义）。普通包装器应原样转发再增改：`env: { ...input.env, EXTRA: '1' }`。
 - 做 env allowlist 的沙箱/远程执行器可以只返回白名单子集；未返回的变量（含宿主凭据）不会进入子进程。可运行的环境通常仍需保留 `PATH`、`HOME`、`TERM` 等基础变量，否则 CLI 或其启动的工具可能找不到可执行文件。
-- botmux 在插件返回后会**强制重新钉住宿主控制面契约**，插件无法覆盖或删除；宿主没设置的键（如 ownerless 会话的 owner）即使插件伪造也会被删掉。受保护的是 botmux 每启动控制键全集 `BOTMUX_INJECTED_ENV_KEYS`（owner 两种拼写、`BOTMUX_SESSION_ID/CHAT_ID/CHAT_TYPE/ROOT_MESSAGE_ID/SCOPE`、`BOTMUX_LARK_APP_ID`、`BOTMUX_RUNTIME_BINDING_ID`、`BOTS_CONFIG`、MCP gateway / AtomCode / card-action 等能力通道、`BOTMUX_DAEMON_IPC_PORT` 等），以及本回合的 git 命令行配置通道（`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`）。
+- botmux 在插件返回后会**重新钉住宿主控制面契约**，插件不能伪造：控制键全集是 `BOTMUX_INJECTED_ENV_KEYS` 加 v3 workflow 键；宿主没设置的键（如 ownerless 会话的 owner）即使插件写了也会被删掉。宿主设置了的键分两类：
+  - **身份/路由键**（`RUNTIME_ROUTING_ENV_KEYS`：owner 两种拼写、`BOTMUX_SESSION_ID/CHAT_ID/CHAT_TYPE/ROOT_MESSAGE_ID/SCOPE`、`BOTMUX_LARK_APP_ID`、`BOTMUX_TURN_ID`、`BOTMUX_RUNTIME_BINDING_ID`、`BOTMUX_DAEMON_IPC_PORT`、workflow run/node 标识等）：不含凭据和宿主路径，插件丢掉也会补回；
+  - **其余控制键**（MCP gateway / AtomCode / card-action 等能力通道、`BOTS_CONFIG` 等宿主路径）：插件保留时强制为宿主值，插件没返回则保持缺省——allowlist 沙箱可以不把可能带 token 的能力通道或宿主路径带进去，但改不了它们的值。
+- 本回合的 git 命令行配置通道（`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` / `GIT_CONFIG_PARAMETERS`）始终按宿主重建。
 - 组装 `input.env` 时，per-bot `env` 里的 `GIT_CONFIG_*` 会按 PTY/tmux 后端过滤 `injectEnv` 的同一规则丢弃，git 身份以宿主 `prepareTurnGitConfigEnv` 写入的本回合 block 为准；`GITHUB_TOKEN` 等普通 per-bot 变量不受影响。
 
   这些是 CLI 回连 botmux、`botmux send`/审批卡片路由、SessionStart ready 证明（runtime binding）、MCP 能力与 owner/git 身份所依赖的宿主事实，不是 allowlist 可剔除的普通环境变量；allowlist 应收窄的是 `PATH`/`HOME`/代理/凭据等普通环境。
@@ -52,8 +60,21 @@ export async function beforeAgentSpawn(input: {
 
 - Codex RPC / app-server 引擎；
 - adopt 模式、已存在的 app-server endpoint；
-- 持久化会话的 reattach；
-- 非 `pty` / `tmux` 后端（hc、zellij、zmx 等）。
+- 非 `pty` / `tmux` 后端（hc、zellij、zmx 等）；
+- 同时开启了内置文件沙盒（见下文）。
+
+持久化会话（tmux）在 daemon 重启后：每次全新启动都会在会话数据目录记一份插件指纹（模块绝对路径 + 入口文件内容的 sha256）。指纹与当前配置一致时直接 reattach 存活窗格、不再调用钩子；指纹不同、插件开关状态变化、旧窗格没有指纹或当前插件文件读不到时，先杀掉窗格并确认已退出，再冷启动并经过钩子。指纹只覆盖入口文件，插件内部 import 的模块变化不会触发冷启动。
+
+## 插件启用时 daemon 侧的收敛
+
+daemon 本身不在插件的执行层里。插件启用时，下列会把宿主上的内容或路径带进 prompt、或在宿主上替会话执行命令的预处理会被关闭：
+
+- 附件提示只给文件名和类型，不写宿主下载路径（`path_withheld="runtime-plugin"`）；Codex App 的本地图片输入同样不再附带宿主路径。附件仍会下载到宿主，插件可以自行决定挂载什么。
+- LinkRef 不再由 daemon 读取文本附件正文。
+- 定时任务的 Bash 前置条件不运行，配置了前置条件的任务按错误记录（`runtime_plugin_active`），未配置的任务照常执行。
+- Codex 原生会话标题不再额外拉起宿主 CLI 生成语义标题，保留兜底标题。
+
+普通聊天文本、群上下文、合并转发展开以及 botmux 自身的生命周期 Hook 不受影响。
 
 插件路径使用 `pathToFileURL(绝对路径)` 动态 `import`，不依赖 `__dirname`，在编译后的单文件二进制里也能加载宿主上的外部 ESM。
 
@@ -88,4 +109,4 @@ export function beforeAgentSpawn(input) {
 
 ## 与内置文件沙盒的关系
 
-`bots.json` / Dashboard 的文件沙盒（oncall / scratch）是 botmux 托管的隔离；本插件是任意外部执行层（自带 sandbox、远程执行、trace）。两者正交：插件改写的是最终启动规格，botmux 的凭据准备、会话路由和环境边界仍照常执行。
+`bots.json` / Dashboard 的文件沙盒（oncall / scratch，含 `BOTMUX_SANDBOX` 全局开关）是 botmux 托管的隔离；本插件是任意外部执行层（自带 sandbox、远程执行、trace）。两层叠在同一个 CLI 外面会在挂载、环境和进程树上互相冲突，所以**二者互斥**：插件启用时，解析出的沙盒模式不是 `off` 的会话直接拒绝启动，不会静默丢掉任何一层隔离。botmux 的凭据准备、会话路由和环境边界仍照常执行。

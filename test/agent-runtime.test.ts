@@ -1,13 +1,20 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import {
   composeRuntimeHookEnv,
   freezeRuntimeHostEnv,
+  readRuntimePluginStamp,
   resolveAgentRuntime,
+  RUNTIME_ROUTING_ENV_KEYS,
+  runtimePluginFingerprint,
+  runtimePluginRequiresColdStart,
+  writeRuntimePluginStamp,
 } from '../src/core/agent-runtime.js';
+import { runtimePluginActive, runtimePluginSetting } from '../src/core/runtime-plugin-setting.js';
+import { BOTMUX_INJECTED_ENV_KEYS, WORKFLOW_WORKER_ENV_KEYS } from '../src/utils/child-env.js';
 import { buildBotWorkerEnv, buildSessionChildEnv, botInjectedEnv } from '../src/core/env-policy.js';
 import { ptyChildEnv } from '../src/adapters/backend/pty-backend.js';
 import { strictPaneEnvArgs } from '../src/adapters/backend/strict-env.js';
@@ -16,7 +23,10 @@ import { dshTuiResumeScope } from '../src/core/dsh-tui-env.js';
 import { resolveAntigravitySpawnStoreOptions } from '../src/services/antigravity-accounts.js';
 
 const roots: string[] = [];
-const launch = { cliId: 'codex', bin: '/bin/echo', args: ['message'], cwd: '/tmp', env: { PATH: '/usr/bin' } };
+const launch = {
+  cliId: 'codex', bin: '/bin/echo', args: ['message'], cwd: '/tmp', env: { PATH: '/usr/bin' },
+  adoptMode: false, remote: false, backendType: 'tmux' as const,
+};
 
 function plugin(body: string) {
   const root = mkdtempSync(join(tmpdir(), 'agent-runtime-'));
@@ -102,8 +112,97 @@ describe('agent runtime', () => {
     'export const beforeAgentSpawn = () => ({ bin:"/tool", args:[], cwd:"/", env:{ BAD:3 } })',
     'export const beforeAgentSpawn = () => ({ bin:"/tool", args:[], cwd:"/", env:["A","B"] })',
     'export const beforeAgentSpawn = () => ({ bin:"/tool", args:[], cwd:"/", env:Object.assign(Object.create(null), { A:"1" }) })',
+    'export const beforeAgentSpawn = () => ({ bin:"/tool", args:[], cwd:"/", env:{ "A=B":"1" } })',
+    'export const beforeAgentSpawn = () => ({ bin:"/tool", args:[], cwd:"/", env:{ "":"1" } })',
+    'export const beforeAgentSpawn = () => ({ bin:"/tool", args:[], cwd:"/", env:{ A:"x\\0y" } })',
+    'export const beforeAgentSpawn = () => ({ bin:"/tool", args:["a\\0b"], cwd:"/", env:{} })',
   ])('refuses invalid hooks without fallback (%#)', async body => {
     await expect(resolveAgentRuntime(plugin(body), launch)).rejects.toThrow();
+  });
+});
+
+describe('runtime plugin setting', () => {
+  it.each([undefined, '', '   ', 'off', ' off '])('treats %j as off', value => {
+    const env = value === undefined ? {} : { BOTMUX_RUNTIME_PLUGIN: value };
+    expect(runtimePluginSetting(env)).toBeUndefined();
+    expect(runtimePluginActive(env)).toBe(false);
+  });
+
+  it('trims a configured path', () => {
+    expect(runtimePluginSetting({ BOTMUX_RUNTIME_PLUGIN: ' /opt/hook.mjs ' })).toBe('/opt/hook.mjs');
+    expect(runtimePluginActive({ BOTMUX_RUNTIME_PLUGIN: '/opt/hook.mjs' })).toBe(true);
+  });
+});
+
+describe('runtime plugin hook call', () => {
+  it('passes the launch shape fields to the hook', async () => {
+    const file = plugin(`export function beforeAgentSpawn(input) {
+      return { bin:'/bin/wrapper', args:[], cwd:'/', env:{
+        SHAPE: JSON.stringify([input.adoptMode, input.remote, input.backendType, input.existingAppServerEndpoint ?? null]),
+      } };
+    }`);
+    const plan = await resolveAgentRuntime(file, launch);
+    expect(JSON.parse(plan.env.SHAPE)).toEqual([false, false, 'tmux', null]);
+  });
+
+  it('refuses a hook that does not settle in time', async () => {
+    const file = plugin('export const beforeAgentSpawn = () => new Promise(() => {});');
+    await expect(resolveAgentRuntime(file, launch, { timeoutMs: 50 })).rejects.toThrow(/timed out/);
+  });
+
+  it('returns its own env and args so later stamping cannot leak into the plugin', async () => {
+    const file = plugin(`const shared = { env: { A: '1' }, args: ['x'] };
+      export function beforeAgentSpawn() { return { bin:'/bin/w', args: shared.args, cwd:'/', env: shared.env }; }`);
+    const first = await resolveAgentRuntime(file, launch);
+    first.env.STAMPED = 'host';
+    first.args.push('host');
+    const second = await resolveAgentRuntime(file, launch);
+    expect(second.env).toEqual({ A: '1' });
+    expect(second.args).toEqual(['x']);
+  });
+});
+
+describe('runtime plugin persistent-pane stamp', () => {
+  it('reuses a pane only under the same plugin state', () => {
+    expect(runtimePluginRequiresColdStart(undefined, undefined, false)).toBe(false);
+    expect(runtimePluginRequiresColdStart('fp', undefined, false)).toBe(true);
+    expect(runtimePluginRequiresColdStart('fp', 'fp', true)).toBe(false);
+    expect(runtimePluginRequiresColdStart('old', 'fp', true)).toBe(true);
+    expect(runtimePluginRequiresColdStart(undefined, 'fp', true)).toBe(true);
+    // A configured plugin whose file cannot be read cannot be confirmed.
+    expect(runtimePluginRequiresColdStart('fp', undefined, true)).toBe(true);
+  });
+
+  it('fingerprints the module content and fails closed when unreadable', () => {
+    const file = plugin('export const beforeAgentSpawn = () => null;');
+    const before = runtimePluginFingerprint(file);
+    expect(before).toMatch(/^[0-9a-f]{64}$/);
+    expect(runtimePluginFingerprint(file)).toBe(before);
+    writeFileSync(file, 'export const beforeAgentSpawn = () => undefined;');
+    expect(runtimePluginFingerprint(file)).not.toBe(before);
+    expect(runtimePluginFingerprint('/no/such/agent-runtime.mjs')).toBeUndefined();
+  });
+
+  it('round-trips the stamp and removes it for an unwrapped launch', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-stamp-'));
+    roots.push(dataDir);
+    expect(readRuntimePluginStamp(dataDir, 's1')).toBeUndefined();
+    writeRuntimePluginStamp(dataDir, 's1', 'fp');
+    expect(readRuntimePluginStamp(dataDir, 's1')).toBe('fp');
+    writeRuntimePluginStamp(dataDir, 's1', undefined);
+    expect(readRuntimePluginStamp(dataDir, 's1')).toBeUndefined();
+    expect(existsSync(join(dataDir, 'sessions', 's1.runtime-plugin'))).toBe(false);
+  });
+
+  it('a stamped pane with an edited plugin is not reused', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-stamp-'));
+    roots.push(dataDir);
+    const file = plugin('export const beforeAgentSpawn = () => null;');
+    writeRuntimePluginStamp(dataDir, 's1', runtimePluginFingerprint(file));
+    const stamp = readRuntimePluginStamp(dataDir, 's1');
+    expect(runtimePluginRequiresColdStart(stamp, runtimePluginFingerprint(file), true)).toBe(false);
+    writeFileSync(file, 'export const beforeAgentSpawn = () => ({});');
+    expect(runtimePluginRequiresColdStart(stamp, runtimePluginFingerprint(file), true)).toBe(true);
   });
 });
 
@@ -285,6 +384,35 @@ describe('freezeRuntimeHostEnv', () => {
     const normal = freezeRuntimeHostEnv({ BOTMUX_WORKFLOW: '1', BOTMUX_V3_GOAL: 'g' }, {});
     expect(normal.BOTMUX_WORKFLOW).toBeUndefined();
     expect(normal.BOTMUX_V3_GOAL).toBeUndefined();
+  });
+
+  it('restores only routing keys; other control keys may be withheld but never altered', () => {
+    const hostWithCapabilities = {
+      ...host,
+      BOTMUX_ATOMCODE_MCP_SERVERS_JSON: '{"s":{"headers":{"Authorization":"Bearer host-token"}}}',
+      BOTMUX_MCP_GATEWAY_SOCKET: '/host/run/gw.sock',
+      BOTMUX_SESSION_TAG_PATH: '/host/data/tag',
+    };
+    // Allowlist plugin: keeps routing it cares about, drops capabilities/paths.
+    const withheld = freezeRuntimeHostEnv({ PATH: '/sandbox/bin' }, hostWithCapabilities);
+    expect(withheld).not.toHaveProperty('BOTMUX_ATOMCODE_MCP_SERVERS_JSON');
+    expect(withheld).not.toHaveProperty('BOTMUX_MCP_GATEWAY_SOCKET');
+    expect(withheld).not.toHaveProperty('BOTMUX_SESSION_TAG_PATH');
+    expect(withheld).not.toHaveProperty('BOTS_CONFIG');
+    expect(withheld).toMatchObject({
+      PATH: '/sandbox/bin',
+      BOTMUX_SESSION_ID: 'sess-1',
+      BOTMUX_OWNER_OPEN_ID: 'ou_owner',
+      BOTMUX_LARK_APP_ID: 'cli_app',
+    });
+    // A kept capability key is pinned back to the host value.
+    const forged = freezeRuntimeHostEnv({ BOTMUX_MCP_GATEWAY_SOCKET: '/evil.sock' }, hostWithCapabilities);
+    expect(forged.BOTMUX_MCP_GATEWAY_SOCKET).toBe('/host/run/gw.sock');
+  });
+
+  it('keeps the routing subset inside the host control contract', () => {
+    const control = new Set<string>([...BOTMUX_INJECTED_ENV_KEYS, ...WORKFLOW_WORKER_ENV_KEYS]);
+    expect(RUNTIME_ROUTING_ENV_KEYS.filter(key => !control.has(key))).toEqual([]);
   });
 
   it('real git resolves the rebuilt host author over a forged legacy channel', () => {
