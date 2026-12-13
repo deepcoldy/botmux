@@ -9,6 +9,10 @@ import { registerPlatformTunnelBridge } from './tunnel-peers.js';
 import { registerWebhookUserKey, clearWebhookUserKey } from './webhook-user.js';
 import { clearHostedLarkIdentityKey, registerHostedLarkIdentityKey } from './hosted-lark-identity.js';
 import { applyPlatformClientDefaults } from './client-defaults.js';
+import {
+  hostedLoopbackHttpAllowed,
+  normalizeHostedPlatformUrl,
+} from '../im/lark/hosted/transport-config.js';
 
 /** 本机一个 botmux bot 的概要（上报给平台，供团队页「人→机器→bot」展示 + 拉群）。 */
 export interface PlatformBotInfo {
@@ -31,6 +35,8 @@ export interface PlatformBotInfo {
   /** Non-secret hosted state for the platform's one-click enrollment page. */
   transportMode?: 'direct' | 'hosted';
   hostedBotId?: string;
+  /** Non-secret hosted platform origin, used to make cross-platform ownership visible. */
+  hostedPlatformUrl?: string;
 }
 
 /** 平台 team-sync 下发的原始负载（校验/落盘在 platform-team-store）。 */
@@ -42,10 +48,21 @@ export interface PlatformTeamSyncMessage {
 /** Exact non-secret transport projection sent in register/heartbeat bots[]. */
 export function platformBotTransportInfo(
   transport: import('../im/lark/hosted/transport-config.js').LarkTransportConfig | undefined,
-): Pick<PlatformBotInfo, 'transportMode' | 'hostedBotId'> {
+): Pick<PlatformBotInfo, 'transportMode' | 'hostedBotId' | 'hostedPlatformUrl'> {
+  let hostedPlatformUrl: string | undefined;
+  if (transport?.mode === 'hosted') {
+    try {
+      hostedPlatformUrl = normalizeHostedPlatformUrl(transport.platformUrl, {
+        allowLoopbackHttp: hostedLoopbackHttpAllowed(),
+      });
+    } catch {
+      // A malformed legacy row must not leak paths, query strings, or tokens in heartbeats.
+    }
+  }
   return {
     transportMode: transport?.mode ?? 'direct',
     ...(transport?.mode === 'hosted' && transport.hostedBotId ? { hostedBotId: transport.hostedBotId } : {}),
+    ...(hostedPlatformUrl ? { hostedPlatformUrl } : {}),
   };
 }
 

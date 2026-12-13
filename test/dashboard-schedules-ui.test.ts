@@ -90,16 +90,60 @@ describe('dashboard schedules React page helpers', () => {
   it.each([
     '每天 09:00',
     '每日 09:00',
+    '每日 9点30分',
     '每周一 09:00',
+    '每周日 9点',
     '每月1号 09:00',
+    '每小时',
+    '每1小时',
     '每2小时',
+    '每24小时',
+    '每1分钟',
+    '每7分钟',
     '每30分钟',
+    '每59分钟',
+    '每60分钟',
     '30分钟后',
+    '2小时后',
     '明天 09:00',
+    '明天9点',
     '每个工作日 09:00',
     '工作日每天 09:00',
-  ])('accepts the server-supported Chinese schedule prefix %s', input => {
+  ])('accepts the server-supported Chinese schedule %s', input => {
     expect(checkSchedule(input, tr, 'Asia/Shanghai').ok).toBe(true);
+  });
+
+  it.each([
+    '每90分钟',
+    '每61分钟',
+    '每0分钟',
+    '每25小时',
+    '每0小时',
+    'every 0m',
+    'every 0h',
+    'every 99999999d',
+    '每天 25:00',
+    '每日 10:65',
+    '每周一 24:00',
+    '每月0号 09:00',
+    '每月32号 09:00',
+    '明天 25:00',
+    '每天',
+    '0 9 31 2 *',
+  ])('rejects out-of-range or invalid schedule %s in dashboard form validation', input => {
+    const res = checkSchedule(input, tr, 'Asia/Shanghai');
+    expect(res.ok).toBe(false);
+    expect(res.error).toBeTruthy();
+    expect(canSubmitSchedule(input, undefined, tr, 'Asia/Shanghai')).toBe(false);
+  });
+
+  it('still lets an unchanged legacy out-of-range schedule save when editing unrelated fields', () => {
+    expect(canSubmitSchedule('每90分钟', '每90分钟', tr, 'Asia/Shanghai')).toBe(true);
+  });
+
+  it('rejects date-overflowing one-shot durations instead of throwing', () => {
+    expect(() => checkSchedule('99999999d', tr, 'Asia/Shanghai')).not.toThrow();
+    expect(checkSchedule('99999999d', tr, 'Asia/Shanghai').ok).toBe(false);
   });
 
   it.each([
