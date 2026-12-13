@@ -1,6 +1,6 @@
 import './helpers/require-fenced-data-dir.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -476,6 +476,32 @@ describe('hosted enrollment service', () => {
     expect(exchange).not.toHaveBeenCalled();
     expect(readFileSync(botsJsonPath, 'utf8')).toBe(previous.bots);
     expect(readFileSync(destination, 'utf8')).toBe('do-not-overwrite');
+  });
+
+  it('keeps the default cross-platform 409 before any credential preflight side effect', async () => {
+    const previous = writeExistingHosted();
+    const destination = join(root, 'credential-destination.json');
+    writeFileSync(destination, 'do-not-overwrite', { mode: 0o600 });
+    rmSync(credentialRef);
+    symlinkSync(destination, credentialRef);
+    // The preflight would chmod this directory to 0700; a denied request must not.
+    const credentialDir = join(root, 'hosted-creds');
+    chmodSync(credentialDir, 0o755);
+    const exchange = vi.fn(async () => ({ hbt: 'hbt-must-not-be-written' }));
+    const { instance, unbindPost } = service({ exchange });
+
+    const error: any = await instance.apply(request())
+      .then(() => null, e => e);
+    expect(error).toMatchObject({
+      code: 'hosted_on_other_platform',
+      statusCode: 409,
+      previousPlatformUrl: PREVIOUS_PLATFORM_URL,
+    });
+    expect(unbindPost).not.toHaveBeenCalled();
+    expect(exchange).not.toHaveBeenCalled();
+    expect(readFileSync(botsJsonPath, 'utf8')).toBe(previous.bots);
+    expect(readFileSync(destination, 'utf8')).toBe('do-not-overwrite');
+    expect(lstatSync(credentialDir).mode & 0o777).toBe(0o755);
   });
 
   it('reports handoff incomplete when the credential path becomes unsafe after unbind', async () => {

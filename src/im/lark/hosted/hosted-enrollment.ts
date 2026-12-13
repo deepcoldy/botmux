@@ -522,11 +522,7 @@ export class HostedEnrollmentService {
     if (previousHostedPlatform && previousHostedPlatform.platformUrl !== request.platformUrl) {
       // Do not perform the irreversible remote release for an already-cancelled job.
       local.beforeCommit?.();
-      // Fail before the remote release when the local credential path is known
-      // unsafe/unwritable: otherwise the old platform is unbound while the new
-      // credential can never be persisted, leaving an unrecoverable handoff.
-      this.assertCredentialPathReady(credentialRef);
-      previousPlatformReleased = await this.releasePreviousPlatform(request, previousHostedPlatform)
+      previousPlatformReleased = await this.releasePreviousPlatform(request, previousHostedPlatform, credentialRef)
         ? previousHostedPlatform.platformUrl
         : undefined;
     }
@@ -896,6 +892,7 @@ export class HostedEnrollmentService {
   private async releasePreviousPlatform(
     request: HostedBotEnrollmentRequest,
     previous: ExistingHostedPlatform,
+    credentialRef: string,
   ): Promise<boolean> {
     const previousPlatformUrl = previous.platformUrl;
     if (request.allowCrossPlatformOverride !== true && request.forceCrossPlatformOverride !== true) {
@@ -906,6 +903,12 @@ export class HostedEnrollmentService {
         previousPlatformUrl,
       );
     }
+
+    // Authorization is confirmed first: a default-deny request must return 409
+    // without creating/chmodding the credential directory. Only now check the
+    // local credential path so an unsafe/unwritable target fails before the
+    // irreversible remote release.
+    this.assertCredentialPathReady(credentialRef);
 
     const oldBinding = this.readBinding(previousPlatformUrl);
     if (!oldBinding || oldBinding.platformUrl !== previousPlatformUrl) {
