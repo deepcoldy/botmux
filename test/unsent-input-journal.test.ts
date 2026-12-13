@@ -131,6 +131,23 @@ it('refreshes an existing legacy scheduledRun with host trigger and recovery evi
   expect(restored[0].scheduledRun).toMatchObject({ trigger: 'dashboard', recoveryOfTurnId: originalTurn });
 });
 
+it('leaves predecessor input bytes unclaimed during capacity observation and available to an ordinary owner', () => {
+  const path = join(dir, 'capacity-observer.unsent.json');
+  const inputs = [{ turnId: 'om_unknown', content: 'original uncertain input' }];
+  saveUnsentInputs(path, inputs);
+  const before = readFileSync(path);
+  const sent: unknown[] = [];
+  const scope = { sessionId: 's', restoredUnsentInputs: new Set(),
+    unsentInputJournalPath: () => path, takeUnsentInputs, removeTakenUnsentInputs,
+    settleTakenUnsentInputs, log: () => {}, send: (message: unknown) => sent.push(message), t: (x: string) => x };
+  const restore = loadWorkerFunction<any>('takeUnsentInputsFromPredecessor', scope);
+  expect(restore({ cliId: 'claude-code', executionCapacityObservation: { identity: {} } })).toEqual([]);
+  expect(readFileSync(path)).toEqual(before);
+  expect(scope.restoredUnsentInputs.size).toBe(0);
+  expect(sent).toEqual([]);
+  expect(restore({ cliId: 'claude-code' })).toEqual(inputs);
+});
+
 it('compacts 341 legacy scheduled inputs at worker restore and never resurrects discarded inputs after another restart', () => {
   const path = join(dir, 'restore341.unsent.json');
   const taskId = 'a1b2c3d4';

@@ -8,6 +8,7 @@ import type { CliTurnPayload, FrozenSessionReplyContext, Session, TrustedCaller 
 import type { ForkResumeOrTurnId, ForkWorkerOptions } from '../core/worker-pool.js';
 import type { ExecutionConcurrencyPolicy } from '../core/execution-capacity-policy.js';
 import { mutateExecutionCapacity, readExecutionCapacityState, freezeLegacySessionCreatorBirth, getOwnedSession } from './session-store.js';
+import { claudePtyTerminalProofMatches, type ClaudePtyTerminalProof } from './claude-pty-capacity-recovery.js';
 
 export type ExecutionCapacityPhase = 'reserved' | 'executing' | 'waiting_for_capacity' | 'idle' | 'reconciliation_required' | 'cancelled' | 'rejected';
 export interface ExecutionCapacityProjection {
@@ -87,6 +88,8 @@ export interface ExecutionCapacityRecord {
   token?: string;
   order: number;
   queuedAt?: number;
+  /** Durable backoff for an exact input refused before any spawn intent. */
+  retryNotBefore?: number;
   reason?: string;
   pending: CapacityRequest[];
   inFlight: CapacityRequest[];
@@ -158,6 +161,7 @@ function reserve(state: ExecutionCapacityState, record: ExecutionCapacityRecord,
   record.reservedAt = Date.now();
   record.phase = 'reserved';
   record.reason = undefined;
+  record.retryNotBefore = undefined;
   record.bootId = bootId;
   record.backgroundTasks = undefined;
   record.sawWorking = false;
@@ -244,6 +248,8 @@ function trimExecutionCapacityPriorNotices(record: ExecutionCapacityRecord): voi
 function archive(record: ExecutionCapacityRecord, request: CapacityRequest): void {
   appendExecutionCapacityHistory(record, [{ ...request, state: 'terminal' }]);
 }
+/** Shared by native terminal observation and exact persisted-terminal recovery. */
+export { archive as archiveExecutionCapacityTerminal };
 function releaseIfSettled(record: ExecutionCapacityRecord): boolean {
   if (!record.token || record.pending.length > 0 || record.inFlight.length > 0 || record.backgroundTasks !== 0) return false;
   record.token = undefined;
@@ -352,6 +358,7 @@ export function admitExecutionCapacity(args: {
       && Object.values(state.records).filter(other => other.phase === 'waiting_for_capacity').length >= args.policy.maxQueuedSessions) return { kind: 'rejected', reason: 'capacity_queue_full' };
     if (record.phase !== 'waiting_for_capacity') {
       record.order = state.nextOrder++;
+      record.retryNotBefore = undefined;
       record.queuedAt = args.request.admittedAt;
       if (record.queueNotice) {
         (record.priorQueueNotices ??= []).push(record.queueNotice);
@@ -419,7 +426,7 @@ export function dequeueExecutionCapacity(args: {
       publish(rows, followup);
     }
     const waiters = Object.values(state.records).filter(record => record.phase === 'waiting_for_capacity'
-      && record.pending.length).sort((a, b) => a.order - b.order);
+      && record.pending.length && (record.retryNotBefore ?? 0) <= args.now).sort((a, b) => a.order - b.order);
     const creators = state.initiators ??= [...new Set(Object.values(state.records).sort((a, b) => a.order - b.order).map(record => record.initiator))];
     for (const record of waiters) if (!creators.includes(record.initiator)) creators.push(record.initiator);
     // Keep the cursor in the complete creator ring even when its queue is empty:
@@ -494,6 +501,28 @@ export function bindExecutionCapacityWorker(botId: string, sessionId: string, to
     publish(rows, record);
   });
 }
+/** Return an unstarted reservation to its exact queue, never replay attempted work. */
+export function deferExecutionCapacityStart(botId: string, sessionId: string,
+  receipt: { token: string; ownerEpoch?: string; requestId: string }, now: number, retryDelayMs: number,
+  maxQueuedSessions = Infinity): boolean {
+  return mutateExecutionCapacity(botId, (state, rows) => {
+    const record = state.records[sessionId];
+    if (!record || rows.get(sessionId)?.status !== 'active' || record.subject?.kind === 'v3_attempt'
+      || record.token !== receipt.token || !capacityEpochMatches(record, receipt.ownerEpoch)
+      || record.spawnAttempted || record.inFlight.length !== 1
+      || record.inFlight[0].id !== receipt.requestId || record.inFlight[0].state !== 'prepared') return false;
+    if (Object.values(state.records).filter(other => other.phase === 'waiting_for_capacity').length >= maxQueuedSessions) return false;
+    record.pending.unshift(...record.inFlight);
+    record.inFlight = [];
+    record.token = undefined;
+    record.phase = 'waiting_for_capacity';
+    record.reason = 'host_memory';
+    record.queuedAt = record.pending[0].admittedAt;
+    record.retryNotBefore = now + Math.max(1, retryDelayMs);
+    publish(rows, record);
+    return true;
+  });
+}
 export function failExecutionCapacityStart(botId: string, sessionId: string, token: string, reason: string, ownerEpoch?: string): void {
   mutateExecutionCapacity(botId, (state, rows) => {
     const record = state.records[sessionId];
@@ -505,7 +534,11 @@ export function failExecutionCapacityStart(botId: string, sessionId: string, tok
       record.phase = 'reconciliation_required';
       record.reason = reason;
     } else {
-      appendExecutionCapacityHistory(record, record.inFlight.map(input => ({ ...input, outcome: 'not_started' as const })));
+      const policyRefusal = reason === 'capacity_wait_expired' || reason === 'permission_revoked';
+      appendExecutionCapacityHistory(record, record.inFlight.map(input => policyRefusal
+        ? { ...input, state: 'terminal' as const, outcome: 'rejected' as const,
+          terminalReason: reason, terminalAt: Date.now(), terminalPreDispatch: true }
+        : { ...input, outcome: 'not_started' as const }));
       record.inFlight = [];
       record.token = undefined;
       record.phase = record.pending.length ? 'waiting_for_capacity' : 'rejected';
@@ -546,11 +579,12 @@ export function settleExecutionCapacityTurn(botId: string, sessionId: string, tu
   });
 }
 export function observeExecutionCapacityScreen(botId: string, sessionId: string, generation: number, status: string, backgroundTasks: number, options: { mainSettled?: boolean; inputsPending?: boolean; ownerEpoch?: string } = {}): boolean {
+  const backgroundCount = Math.max(0, Math.floor(backgroundTasks));
   return mutateExecutionCapacity(botId, (state, rows) => {
     const record = state.records[sessionId];
     if (!record?.token || record.workerGeneration !== generation || !capacityEpochMatches(record, options.ownerEpoch)) return false;
     if (status === 'working' || status === 'analyzing') record.sawWorking = true;
-    record.backgroundTasks = Math.max(0, Math.floor(backgroundTasks));
+    record.backgroundTasks = backgroundCount;
     if (status === 'idle' && options.mainSettled && record.sawWorking) {
       // A display hint can settle dispatched work, never an unsent opening.
       const completed = record.inFlight.filter(request => request.state !== 'prepared');
@@ -567,7 +601,18 @@ export function observeExecutionCapacityScreen(botId: string, sessionId: string,
     const released = status === 'idle' && !options.inputsPending && releaseIfSettled(record);
     publish(rows, record);
     return released;
-  });
+  }, status === 'working' || status === 'analyzing' ? {
+    sessionId,
+    result: false,
+    matches: (state, row) => {
+      const record = state.records[sessionId];
+      return !!record?.token && record.workerGeneration === generation
+        && capacityEpochMatches(record, options.ownerEpoch)
+        && record.sawWorking === true && record.backgroundTasks === backgroundCount
+        // A stale session projection still needs the ordinary publication path.
+        && JSON.stringify(row.executionCapacity) === JSON.stringify(projection(record));
+    },
+  } : undefined);
 }
 export function cancelWaitingExecutionCapacity(botId: string, sessionId: string): boolean {
   return mutateExecutionCapacity(botId, (state, rows) => {
@@ -577,6 +622,7 @@ export function cancelWaitingExecutionCapacity(botId: string, sessionId: string)
       terminalReason: 'capacity_wait_cancelled', terminalAt: Date.now(), terminalPreDispatch: true })));
     record.pending = [];
     record.phase = 'cancelled';
+    record.retryNotBefore = undefined;
     record.reason = 'capacity_wait_cancelled';
     publish(rows, record);
     return true;
@@ -607,7 +653,7 @@ function recoveryExecutionIdentityMatches(current: ExecutionCapacityRecoveryRece
     && current.workerProcStart === receipt.workerProcStart && current.spawnAttempted === receipt.spawnAttempted
     && current.sessionBackendKey === receipt.sessionBackendKey;
 }
-function recoveryReceiptMatches(record: ExecutionCapacityRecord, receipt: ExecutionCapacityRecoveryReceipt, row?: Session): boolean {
+export function recoveryReceiptMatches(record: ExecutionCapacityRecord, receipt: ExecutionCapacityRecoveryReceipt, row?: Session): boolean {
   const current = executionCapacityRecoveryReceipt(record, row, record.recoveryFence?.backendKey ?? receipt.backendKey);
   return recoveryExecutionIdentityMatches(current, receipt) && current.revision === receipt.revision && current.digest === receipt.digest;
 }
@@ -654,7 +700,7 @@ function capacityEpochMatches(record: ExecutionCapacityRecord, ownerEpoch?: stri
  * but keeps uncertain input fenced. A pre-spawn/pre-IPC reservation is replayable.
  * Live/unknown persistent backends retain their single reservation. */
 export function reconcileExecutionCapacity(botId: string, sessionId: string, proof: 'live' | 'absent' | 'unknown', bootId: string, expectedToken?: string,
-  exact?: { receipt: ExecutionCapacityRecoveryReceipt; kind: 'never_spawned' | 'backing_absent' | 'unknown' }): void {
+  exact?: { receipt: ExecutionCapacityRecoveryReceipt; kind: 'never_spawned' | 'backing_absent' | 'pty_terminal' | 'unknown'; ptyTerminal?: ClaudePtyTerminalProof }): void {
   mutateExecutionCapacity(botId, (state, rows) => {
     const record = state.records[sessionId];
     // Stale evidence retains every byte of the newer execution receipt.
@@ -667,6 +713,16 @@ export function reconcileExecutionCapacity(botId: string, sessionId: string, pro
     }
     const attempted = record.inFlight.some(request => request.state !== 'prepared');
     if (proof === 'absent') {
+      if (exact?.kind === 'pty_terminal') {
+        if (!exact.ptyTerminal || !claudePtyTerminalProofMatches(exact.ptyTerminal, rows.get(sessionId), record)) return;
+        record.backgroundTasks = 0;
+        record.token = undefined;
+        record.phase = 'idle';
+        record.reason = 'pty_terminal_tasks_reconciled';
+        record.bootId = bootId;
+        publish(rows, record);
+        return;
+      }
       const neverSpawned = !record.spawnAttempted && record.inFlight.length > 0 && !attempted;
       if (exact ? (exact.kind === 'never_spawned' ? !neverSpawned : exact.kind !== 'backing_absent') : !neverSpawned) return;
       // An unbound spawn intent is UNKNOWN, not an old-PID absence proof.
@@ -689,13 +745,31 @@ export function reconcileExecutionCapacity(botId: string, sessionId: string, pro
     publish(rows, record);
   });
 }
+/** Suspension stops a runtime, not its unanswered inputs. Exact absence may
+ * release the slot, but uncertain inputs remain visible and cannot be replayed. */
+export function releaseExecutionCapacityAfterSuspend(botId: string, sessionId: string, generation: number | undefined,
+  expectedToken: string, receipt: ExecutionCapacityRecoveryReceipt): boolean {
+  return finishExecutionCapacityTeardown(botId, sessionId, generation, expectedToken, receipt, 'suspend');
+}
+
 /** Only authoritative teardown (not .killed, registry removal, or worker loss)
  * proves there can be no main/background execution left. */
 export function releaseExecutionCapacityAfterTeardown(botId: string, sessionId: string, generation?: number, expectedToken?: string | null,
   receipt?: ExecutionCapacityRecoveryReceipt): boolean {
+  return finishExecutionCapacityTeardown(botId, sessionId, generation, expectedToken, receipt, 'cancel');
+}
+function finishExecutionCapacityTeardown(botId: string, sessionId: string, generation: number | undefined,
+  expectedToken: string | null | undefined, receipt: ExecutionCapacityRecoveryReceipt | undefined,
+  disposition: 'cancel' | 'suspend'): boolean {
   return mutateExecutionCapacity(botId, (state, rows) => {
     const record = state.records[sessionId];
     if (!record || (expectedToken !== undefined && (record.token ?? null) !== expectedToken)) return false;
+    const sessionStatus = rows.get(sessionId)?.status;
+    // A concurrent human close owns cancellation. Its retiring worker still
+    // has to release this exact slot when exit arrives; never turn that close
+    // into recoverable work, or act on a missing row / workflow subject.
+    if (disposition === 'suspend' && ((sessionStatus !== 'active' && sessionStatus !== 'closed')
+      || record.subject?.kind === 'v3_attempt' || !receipt)) return false;
     if (record.subject?.kind === 'v3_attempt' && (!receipt || !record.stopProof)) return false;
     if (receipt && (!record.token || !recoveryReceiptMatches(record, receipt, rows.get(sessionId)))) return false;
     if (!receipt && (record.recoveryFence || record.spawnAttempted || record.inFlight.some(input => input.state !== 'prepared'))) {
@@ -712,6 +786,15 @@ export function releaseExecutionCapacityAfterTeardown(botId: string, sessionId: 
     }
     if (record.workerGeneration !== generation) return false;
     const wasHeld = record.token !== undefined;
+    if (disposition === 'suspend' && sessionStatus === 'active') {
+      record.token = undefined;
+      record.backgroundTasks = 0;
+      const unresolved = record.inFlight.length > 0 || record.pending.length > 0;
+      record.phase = unresolved ? 'reconciliation_required' : 'idle';
+      record.reason = unresolved ? 'suspended_input_outcome_unknown' : undefined;
+      publish(rows, record);
+      return wasHeld;
+    }
     const teardownAt = Date.now();
     // Only `prepared` (never reached IPC dispatch) is a provable pre-dispatch
     // cancel eligible for the strict async terminal outbox. `attempted/submitted`

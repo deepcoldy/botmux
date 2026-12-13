@@ -1,7 +1,7 @@
 /** Exact no-start rollback responsibility. This is not a worker stop proof or
  * admission counter. Publish before IPC/SQL; only exact receiver ACK finalizes. */
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { fsyncRegularFileSync, fsyncDirectorySyncPortable } from '../../utils/fs-durability.js';
 import { withFileLockSync } from '../../utils/file-lock.js';
@@ -50,11 +50,12 @@ export function publishExecutionCapacityRollback(g: ExecutionCapacityGrant, reas
   });
 }
 function executionCapacityRollbacks(prepared: ExecutionCapacityPreparation, selectedOwner?: RollbackOwner): ExecutionCapacityRollback[] {
-  return readdirSync(prepared.subject.attemptDir!).filter(name => /^execution-capacity-(?:sender-)?rollback-[a-f0-9]{64}\.json$/.test(name))
+  const attemptDir = realpathSync(prepared.subject.attemptDir!);
+  return readdirSync(attemptDir).filter(name => /^execution-capacity-(?:sender-)?rollback-[a-f0-9]{64}\.json$/.test(name))
     .filter(name => selectedOwner === undefined || (name.startsWith('execution-capacity-sender-') ? 'sender' : 'receiver') === selectedOwner)
     .map(name => {
       const owner: RollbackOwner = name.startsWith('execution-capacity-sender-') ? 'sender' : 'receiver';
-      const file = join(prepared.subject.attemptDir!, name), raw = JSON.parse(readFileSync(file, 'utf8'));
+      const file = join(attemptDir, name), raw = JSON.parse(readFileSync(file, 'utf8'));
       if (raw.grant?.subjectId !== prepared.subject.subjectId || raw.grant?.requestId !== prepared.requestId || rollbackPath(raw.grant, owner) !== file) throw new Error('rollback duty belongs to a different preparation');
       return readExecutionCapacityRollback(raw.grant, owner)!;
     });

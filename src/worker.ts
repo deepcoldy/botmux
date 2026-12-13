@@ -24,6 +24,7 @@ import { admitSessionCommand } from './services/session-command-gateway.js';
 import { contractTerminalStatus, executionObserverSupported, sameExecution, sameRuntime, TRAEX_CONTINUATION_BACKENDS, type RuntimeIdentity, type ExecutionRef,
   type RuntimeExecutionContinuation, type RuntimeExecutionContinuationFailure } from './services/session-contract.js';
 import { RestoredObserverGrantWait } from './services/restored-observer-grant-wait.js';
+import { readClaudeCapacityObservationPrefix, readClaudeCapacityObservationAppend, selectClaudeCapacityObservationReplay } from './services/claude-capacity-observation.js';
 import {
   awaitRuntimeReservation,
   RUNTIME_RESERVATION_DEADLINE_MS,
@@ -203,7 +204,7 @@ import { plausibleConfiguredBotmuxHome } from './core/skills/snapshot.js';
 import { skillStoreDir } from './core/skills/registry-paths.js';
 import { pluginsHome } from './core/plugins/paths.js';
 import { buildCloseResultMessage, normalizeDestroyResult, mayRestoreWriteAdmission, interpretAbortOutcome, classifyRestartTeardown, type RestartTeardownOutcome } from './adapters/backend/destroy-result.js';
-import { isRemoteBackendType, killOwnedPersistentBackendTarget, killPersistentBackendTarget, killPersistentSession, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentSession, resolvePersistentBackendTarget, shouldRejectPersistentPostKillProbe, type PersistentBackendType } from './core/persistent-backend.js';
+import { isRemoteBackendType, killOwnedPersistentBackendTarget as retireOwnedPersistentBackendTarget, killPersistentBackendTarget as retirePersistentBackendTarget, killPersistentSession as retirePersistentSession, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentSession, resolvePersistentBackendTarget, shouldRejectPersistentPostKillProbe, type PersistentBackendType } from './core/persistent-backend.js';
 import { finalizeRawCommandDelivery, typeRawCommandLine, writeRawCommandLine } from './core/raw-command-writer.js';
 import { LocalPassthroughTurnTracker, isLocalPassthroughTurnEligible } from './core/local-passthrough-turn.js';
 import { isCompactCommandContent, isLocalCliCommand } from './core/passthrough-commands.js';
@@ -253,8 +254,8 @@ import { applySessionTempEnv, ensureSessionTempDir, setWorkerSessionTempRoot } f
 // Central no-transport predicate. Aliased because a local `const larkTransportEnabled`
 // (the role-library gate) already binds that name in one function scope.
 import { isHttpVirtualSession, larkTransportEnabled as sessionLarkTransportEnabled } from './core/types.js';
-import { drainTranscript, joinAssistantText, trailingAssistantText, absorbedInputReplyText, AbsorbedReplyCollector, ABSORBED_REPLY_MAX_CHARS, type AbsorbedInputReply, isMidTurnAbsorbedQueuedCommand, isClaudeMemoryToolUse, findJsonlContainingFingerprint, findJsonlsContainingExactContent, findLatestJsonl, extractAssistantTurns, extractLastAssistantTurn, extractTurnStartText, splitTranscriptEventsByCutoff, isTranscriptRateLimitEvent, apiErrorMessageText, ClaudeGoalAbortWatch, extractCotEntries, transcriptFilesSignature, ClaudeModelFallbackTracker, BackgroundTaskTracker, ClaudeModelRequestClock, backgroundTaskSettledIds, backgroundTaskStopsInSiblingTranscripts, eventTimeMs, isClaudeTurnDurationEvent, transcriptShowsTurnDurationMarker, transcriptHoldsConversation, type ModelFallbackObservation, type TranscriptEvent } from './services/claude-transcript.js';
-import { BackgroundTaskPinSnapshot, BridgeTurnQueue, takeAbsorbedReplyCandidates, liveFoldedReplyUuids, noteHostFinalCarried, BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS, BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS, isHeldPendingMark, makeFingerprint, normaliseForFingerprint, PROVISIONAL_EXIT_WATCH_MS, type BackgroundTaskAnchor, type BridgePendingTurn, type BridgeTurnStartEvidence, type PendingWakeCotObserver } from './services/bridge-turn-queue.js';
+import { drainTranscript, normaliseTranscriptFingerprintCandidateSet, isMeaningfulUserEvent, isMeaningfulQueuedCommand, joinAssistantText, trailingAssistantText, absorbedInputReplyText, AbsorbedReplyCollector, ABSORBED_REPLY_MAX_CHARS, type AbsorbedInputReply, isMidTurnAbsorbedQueuedCommand, isClaudeMemoryToolUse, findJsonlContainingFingerprint, findJsonlsContainingExactContent, findLatestJsonl, extractAssistantTurns, extractLastAssistantTurn, extractTurnStartText, splitTranscriptEventsByCutoff, isTranscriptRateLimitEvent, apiErrorMessageText, ClaudeGoalAbortWatch, extractCotEntries, transcriptFilesSignature, ClaudeModelFallbackTracker, BackgroundTaskTracker, ClaudeModelRequestClock, backgroundTaskSettledIds, backgroundTaskStopsInSiblingTranscripts, eventTimeMs, isClaudeTurnDurationEvent, transcriptShowsTurnDurationMarker, transcriptHoldsConversation, type ModelFallbackObservation, type TranscriptEvent } from './services/claude-transcript.js';
+import { BackgroundTaskPinSnapshot, BridgeTurnQueue, takeAbsorbedReplyCandidates, liveFoldedReplyUuids, noteHostFinalCarried, BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS, BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS, isHeldPendingMark, makeFingerprint, normaliseForFingerprint, PROVISIONAL_EXIT_WATCH_MS, type BackgroundTaskAnchor, type BridgePendingTurn, type BridgeNativeAttributionScope, type BridgeTurnStartEvidence, type PendingWakeCotObserver } from './services/bridge-turn-queue.js';
 import { updateClaudeStateFile } from './core/claude-folder-trust.js';
 import { localTurnFailureNotice } from './services/local-turn-failure.js';
 import {
@@ -886,6 +887,7 @@ import { applyCodexInstanceEnv, codexInstanceIdentity } from './services/codex-i
 import { codexLaunchCatalogEnv } from './services/codex-launch-catalog-env.js';
 import { withFileLockSync } from './utils/file-lock.js';
 import { TmuxPipeBackend } from './adapters/backend/tmux-pipe-backend.js';
+import { assertExecutionCapacityObservationInit, assertExecutionCapacityObservationIdentity, assertExecutionCapacityObservationMutationAllowed } from './core/execution-capacity-observation-gate.js';
 import { paneLaunchDir } from './adapters/backend/pane-launch.js';
 import { chatSafeFatalErrorMessage } from './core/startup-failure-reason.js';
 import { ZellijBackend, ZELLIJ_CONFIG_KDL } from './adapters/backend/zellij-backend.js';
@@ -2986,6 +2988,46 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
   }
   return { ...msg, sessionContract: context };
 }
+function killOwnedPersistentBackendTarget(...args: Parameters<typeof retireOwnedPersistentBackendTarget>): ReturnType<typeof retireOwnedPersistentBackendTarget> {
+  assertExecutionCapacityObservationMutationAllowed(lastInitConfig?.executionCapacityObservation);
+  return retireOwnedPersistentBackendTarget(...args);
+}
+function killPersistentBackendTarget(...args: Parameters<typeof retirePersistentBackendTarget>): ReturnType<typeof retirePersistentBackendTarget> {
+  assertExecutionCapacityObservationMutationAllowed(lastInitConfig?.executionCapacityObservation);
+  return retirePersistentBackendTarget(...args);
+}
+function killPersistentSession(...args: Parameters<typeof retirePersistentSession>): ReturnType<typeof retirePersistentSession> {
+  assertExecutionCapacityObservationMutationAllowed(lastInitConfig?.executionCapacityObservation);
+  return retirePersistentSession(...args);
+}
+
+function verifyExecutionCapacityObservationAttachment(cfg: Extract<DaemonToWorker, { type: 'init' }>,
+  selected: { backend: SessionBackend; isReattach?: boolean; persistentBackendTarget?: PersistentBackendTarget },
+  claudeDataDir?: string): void {
+  const intent = cfg.executionCapacityObservation;
+  if (!intent) return;
+  assertExecutionCapacityObservationInit(cfg);
+  if (!(selected.backend instanceof TmuxPipeBackend) || selected.isReattach !== true) {
+    throw new Error('Execution capacity observation refuses a cold CLI launch');
+  }
+  const panePid = selected.backend.getChildPid();
+  const match = panePid ? findCliProcess(panePid, 8, 'claude-code') : undefined;
+  const pid = match?.matchedByComm ? match.pid : match ? findLaunchedCliPid(match.pid, 'claude-code') ?? match.pid : undefined;
+  const start = pid ? readProcessStartIdentity(pid) : undefined;
+  const nativeSessionId = pid && start && claudeDataDir ? readClaudeLiveSessionId(pid, claudeDataDir) : undefined;
+  const actual: RuntimeIdentity | undefined = pid && start && readProcessStartIdentity(pid) === start
+    ? { backend: 'tmux', physicalId: `${pid}:${start}`, proof: 'process_start', nativeSessionId } : undefined;
+  assertExecutionCapacityObservationIdentity(intent, actual, selected.persistentBackendTarget);
+  selected.backend.cliPid = pid;
+}
+
+function authorizeExecutionCapacityObservationTermination(): void {
+  if (!lastInitConfig?.executionCapacityObservation) return;
+  const observed = backend ?? retiredRuntimeBackend;
+  if (!(observed instanceof TmuxPipeBackend)) throw new Error('Observation termination lost its original backend');
+  observed.authorizeObservationTermination();
+}
+
 function runtimeIdentityForContract(binding: RuntimeEventBinding): RuntimeIdentity {
   const observedBackend = backend; const observedScope = workerSessionEventScope;
   const observedBinding = observedScope?.currentBinding(); const backendType = effectiveBackendType;
@@ -3096,6 +3138,10 @@ async function publishRuntimeContract(binding: RuntimeEventBinding, nativeSessio
   // A buffered observation can arrive after the process disappears. Preserve
   // its proven binding so the captured physical exit still stops the runtime.
   if (previous && previous.proof !== 'opaque' && identity.proof === 'opaque') return;
+  if (lastInitConfig?.executionCapacityObservation) {
+    assertExecutionCapacityObservationIdentity(lastInitConfig.executionCapacityObservation, identity, lastInitConfig.persistentBackendTarget);
+  }
+
   let continuesBindingId: string | undefined;
   if (previous && previous.proof !== 'opaque' && (previous.backend !== identity.backend || previous.physicalId !== identity.physicalId
     || previous.proof !== identity.proof || (previous.nativeGeneration !== undefined && previous.nativeGeneration !== identity.nativeGeneration)
@@ -18001,6 +18047,9 @@ function noteCliInputWritten(
 /** Init: take back what the previous worker could not write. Ones saved too
  *  long ago are reported in the thread instead of being typed in. */
 function takeUnsentInputsFromPredecessor(cfg: Extract<DaemonToWorker, { type: 'init' }>): PendingCliInput[] {
+  // Capacity recovery owns observation only. The predecessor journal is not
+  // proof that its inputs never reached the surviving CLI; leave it untouched.
+  if (cfg.executionCapacityObservation) return [];
   const path = unsentInputJournalPath();
   if (!path || cfg.adoptMode || isCodexAppCliId(cfg.cliId)) return [];
   try {
@@ -19119,6 +19168,88 @@ function refreshOrcaClaudeWebHistory(): void {
   setOrcaClaudeWebHistory(paths.flatMap(path => drainTranscript(path, 0).events));
 }
 
+/** Recover attribution for the capacity owner's already-submitted inputs.
+ * This path never queues or writes CLI input, and does not depend on the
+ * best-effort bridge journal surviving its normal expiration policy. */
+function tryRestoreCapacityObservationInputs(): boolean {
+  const cfg = lastInitConfig;
+  const observation = cfg?.executionCapacityObservation;
+  if (!cfg || !observation?.observationTranscript) return false;
+  const frozen = observation.observationTranscript;
+  const inputs = observation.observationInputs;
+  const refuse = (): never => { throw new Error('Capacity observation transcript attribution proof changed'); };
+  if (!inputs?.length || !observation.identity.nativeSessionId || !bridgeJsonlPath || frozen.path !== bridgeJsonlPath
+    || basename(frozen.path) !== `${observation.identity.nativeSessionId}.jsonl`
+    || !Number.isSafeInteger(frozen.frontier) || frozen.frontier < 0
+    || bridgeQueue.peek().length !== 0) return refuse();
+  const selected = { backend: backend!, isReattach: true, persistentBackendTarget: cfg.persistentBackendTarget };
+  verifyExecutionCapacityObservationAttachment(cfg, selected, bridgeDataDir);
+  const identities = new Set<string>();
+  const proofs = new Map<string, NonNullable<(typeof inputs)[number]['nativeUserProof']>>();
+  const contentByUuid = new Map<string, string>();
+  for (const input of inputs) {
+    const key = JSON.stringify([input.turnId, input.dispatchAttempt ?? null]);
+    if (!input.turnId || identities.has(key) || !normaliseForFingerprint(input.content)
+      || !Number.isFinite(input.submittedAtMs) || input.submittedAtMs < 0) return refuse();
+    identities.add(key);
+    const proof = input.nativeUserProof;
+    if (!proof) continue;
+    if (!proof.uuid || proofs.has(proof.uuid) || !Number.isFinite(proof.timestampMs)
+      || !Number.isSafeInteger(proof.transcriptOffset) || proof.transcriptOffset < 0
+      || proof.transcriptOffset >= frozen.frontier) return refuse();
+    proofs.set(proof.uuid, proof);
+    contentByUuid.set(proof.uuid, normaliseForFingerprint(input.content));
+  }
+  const fromOffset = proofs.size ? Math.min(...[...proofs.values()].map(proof => proof.transcriptOffset)) : frozen.frontier;
+  if (frozen.frontier - fromOffset > 64 * 1024 * 1024) return refuse();
+  const prefix = readClaudeCapacityObservationPrefix(frozen);
+  if (!prefix || (fromOffset > 0 && prefix[fromOffset - 1] !== 10)) return refuse();
+  const events: TranscriptEvent[] = [];
+  const found = new Set<string>();
+  let invalid = false;
+  let offset = fromOffset;
+  let text: string;
+  try { text = new TextDecoder('utf-8', { fatal: true }).decode(prefix.subarray(fromOffset)); }
+  catch { return refuse(); }
+  for (const line of text.split('\n').slice(0, -1)) {
+    const lineOffset = offset; offset += Buffer.byteLength(line) + 1;
+    if (!line) continue;
+    let event: TranscriptEvent;
+    try { event = JSON.parse(line); } catch { invalid = true; break; }
+    if (!event || typeof event !== 'object' || Array.isArray(event)) { invalid = true; break; }
+    const proof = event.uuid ? proofs.get(event.uuid) : undefined;
+    const starts = isMeaningfulUserEvent(event) || isMeaningfulQueuedCommand(event) || isMidTurnAbsorbedQueuedCommand(event);
+    if (proof) {
+      if (found.has(event.uuid!) || !starts || event.isSidechain === true
+        || event.sessionId !== observation.identity.nativeSessionId || lineOffset !== proof.transcriptOffset
+        || eventTimeMs(event) !== proof.timestampMs
+        || !normaliseTranscriptFingerprintCandidateSet(extractTurnStartText(event)).exactCandidates.includes(contentByUuid.get(event.uuid!)!)) {
+        invalid = true;
+      } else found.add(event.uuid!);
+    }
+    events.push(event);
+  }
+  const replay = selectClaudeCapacityObservationReplay(events, new Set(proofs.keys()), observation.identity.nativeSessionId);
+  if (invalid || offset !== frozen.frontier || found.size !== proofs.size || !replay
+    || !readClaudeCapacityObservationPrefix(frozen)) return refuse();
+  verifyExecutionCapacityObservationAttachment(cfg, selected, bridgeDataDir);
+  // All proof checks precede the first attribution side effect. Marks without
+  // a native proof cannot consume any event from this frozen historical range.
+  for (const input of inputs) {
+    bridgeQueue.mark(input.turnId, makeFingerprint(input.content), input.submittedAtMs,
+      normaliseForFingerprint(input.content), input.dispatchAttempt, {
+        capacityObservation: { nativeSessionId: observation.identity.nativeSessionId, nativeUserUuid: input.nativeUserProof?.uuid,
+          awaitingLiveFrontier: !input.nativeUserProof },
+      });
+  }
+  if (replay.length) bridgeQueue.ingest(replay, frozen.path);
+  bridgeQueue.finishCapacityObservationReplay();
+  bridgeOffset = frozen.frontier;
+  bridgeBaselineDone = true;
+  log(`Bridge restored ${inputs.length} submitted capacity attribution mark(s), native proofs=${proofs.size}`);
+  return true;
+}
+
 function bridgeAbsorbBaseline(backgroundTasksCursor?: JsonlCursor | null): void {
   // A failed seed has no trustworthy frontier. Stay un-baselined so the next
   // lazy pass retries the replay instead of skipping records up to a later EOF.
@@ -19147,6 +19278,7 @@ function bridgeAbsorbBaseline(backgroundTasksCursor?: JsonlCursor | null): void 
     // baseline BEHIND their recorded offsets instead of skipping to EOF — the
     // interrupted turn's user line and partial assistant output are then
     // re-attributed and delivered through the normal fallback gate.
+    if (tryRestoreCapacityObservationInputs()) return;
     if (tryRestoreInterruptedBridgeTurns(backgroundTasksCursor)) return;
     const cursor = backgroundTasksCursor ?? baselineJsonlCursor(bridgeJsonlPath);
     bridgeOffset = cursor.newOffset;
@@ -19490,6 +19622,7 @@ function bridgeForeignSessionIds(): Set<string> {
 }
 
 function maybeSwitchBridgeJsonl(forcedCandidate?: BridgePendingTurn, forceFullScan = false): boolean {
+  if (lastInitConfig?.executionCapacityObservation?.observationTranscript) return false;
   if (!bridgeJsonlDir) return false;
   const pending = bridgeQueue.peek();
   // Expiry previews are only borrowings of live queue objects. A previous
@@ -19500,7 +19633,7 @@ function maybeSwitchBridgeJsonl(forcedCandidate?: BridgePendingTurn, forceFullSc
   // A fingerprint-less legacy head cannot be located by content scanning, but
   // it still owns attribution order. Do not jump past it to a later mark.
   const candidate = forcedCandidate ?? (fifoHead?.contentFingerprint ? fifoHead : undefined);
-  if (!candidate || !candidate.contentFingerprint) return false;
+  if (!candidate || candidate.nativeAttributionScope || !candidate.contentFingerprint) return false;
   const now = Date.now();
   // Per-fingerprint rate limit — see BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS.
   // An input Claude's own transcript shows queued is not lost, but an in-pane
@@ -19964,6 +20097,7 @@ function maybeFollowQuietRotation(): void {
  *  side-effects into the unit suite. */
 
 function maybeFollowSessionRotationViaPid(): PidFollowResult {
+  if (lastInitConfig?.executionCapacityObservation?.observationTranscript) return 'same';
   if (!bridgeCliPid || !bridgeCliCwd) return 'unavailable';
   const resolved = resolveJsonlFromPid(bridgeCliPid, bridgeCliCwd, bridgeDataDir);
   if (!resolved) return 'unavailable';
@@ -21305,6 +21439,10 @@ function updateProvisionalExitWatch(): void {
 }
 
 function bridgeIngest(): void {
+  const observationTranscript = lastInitConfig?.executionCapacityObservation?.observationTranscript;
+  if (observationTranscript && bridgeJsonlPath !== observationTranscript.path) {
+    throw new Error('Capacity observation transcript attribution proof changed');
+  }
   /** The single primary-path attribution pipeline. Expiry may invoke this
    *  early, but never more than once per tick; the normal tail invokes it only
    *  when expiry did not. */
@@ -21324,7 +21462,10 @@ function bridgeIngest(): void {
       && isHttpVirtualSession(lastInitConfig.chatId)
       ? claudeNativeSessionIdFromJsonlPath(bridgeJsonlPath)
       : undefined;
-    const result = drainTranscript(bridgeJsonlPath, bridgeOffset, managedHttpNativeId !== undefined);
+    const result: ReturnType<typeof drainTranscript> = observationTranscript
+      ? readClaudeCapacityObservationAppend(observationTranscript, bridgeOffset,
+        events => bridgeQueue.validateCapacityObservationEvents(events))
+      : drainTranscript(bridgeJsonlPath, bridgeOffset, managedHttpNativeId !== undefined);
     bridgeOffset = result.newOffset;
     noteFoldReadOffsets(result.events, bridgeJsonlPath, batchOffset);
     if (result.events.length > 0) {
@@ -21336,7 +21477,7 @@ function bridgeIngest(): void {
       managedHttpNativeId && appendStream ? {
         ...appendStream, nativeSessionId: managedHttpNativeId, generation: bridgeTranscriptGeneration, end: bridgeOffset,
       } : undefined,
-      { directSubmitLive: true, skipFingerprintlessHead },
+      { directSubmitLive: true, skipFingerprintlessHead, nativeAttributionScope: bridgeNativeAttributionScope() },
     );
     updateProvisionalExitWatch();
     observeClaudeBackgroundTasks(result.events, { feedAuthorityHold: attributedEvents });
@@ -21474,6 +21615,7 @@ function bridgeIngest(): void {
   // Fingerprint-bearing turns not reached by the FIFO rescue stay pending for
   // the next tick; the final sweep expires only marks without a recovery anchor.
   settleExpiredTurns(bridgeQueue.pruneExpired(BRIDGE_PENDING_TURN_TTL_MS, expiryNow, undefined, canPreviewExpiry));
+  reportUnconsumedBridgeAttribution(expiryNow);
   // Drain secondary paths first so any trailing assistant text on an old
   // jsonl reaches the queue before the rotation check considers retiring
   // the path. Strictly read-only on the polling rotation; never triggers
@@ -21872,6 +22014,40 @@ function stopBridgeWatcher(): void {
   resetThinkingChannel();
 }
 
+/** Freeze only a currently proven managed native process/path. A guessed
+ * resume id or a literal-write attempt is not a native acceptance receipt. */
+function bridgeNativeAttributionScope(): BridgeNativeAttributionScope | undefined {
+  if (lastInitConfig?.cliId !== 'claude-code' || lastInitConfig.adoptMode
+    || lastInitConfig.executionCapacityObservation || effectiveBackendType !== 'tmux'
+    || !bridgeJsonlPath) return undefined;
+  const binding = workerSessionEventScope?.currentBinding();
+  if (!binding) return undefined;
+  const identity = runtimeIdentityForContract(binding);
+  if (identity.proof !== 'process_start' || !identity.nativeSessionId
+    || basename(bridgeJsonlPath) !== `${identity.nativeSessionId}.jsonl`) return undefined;
+  return { nativeSessionId: identity.nativeSessionId, physicalId: identity.physicalId, jsonlPath: bridgeJsonlPath };
+}
+
+function reportUnconsumedBridgeAttribution(now = Date.now()): void {
+  const retired = bridgeQueue.takeRetiredAttributionCandidates();
+  for (const turn of retired) {
+    // Preserve the former expiry's transport cleanup. The retained candidate
+    // grants neither native acceptance nor an execution/capacity terminal.
+    send({ type: 'turn_input_superseded', turnId: turn.turnId,
+      reason: 'submit_unconfirmed_candidate_retained', rememberTerminal: false });
+  }
+  const warnings = [...retired, ...bridgeQueue.takeUnconsumedAttributionWarnings(now)];
+  for (const turn of new Set(warnings)) {
+    const confirmed = turn.nativeEnqueueConfirmedAtMs !== undefined;
+    turn.attributionWarningSent = true;
+    send({ type: 'user_notify', turnId: turn.turnId,
+      message: confirmed
+        ? '这条输入已在原生队列确认，但等待超过 30 分钟仍未观察到开始执行。已保留原输入的只读观察，不会重复提交。'
+        : '这条输入已超过等待确认的窗口，仍没有可核验的原生消费记录。当前状态未知；已保留只读归因候选，没有重放或标为完成。' });
+    log(`Bridge input attribution still unconsumed: turnId=${turn.turnId}, nativeEnqueueConfirmed=${confirmed}`);
+  }
+}
+
 /**
  * Push a pending turn for the next Lark message.
  *
@@ -21949,6 +22125,7 @@ function bridgeMarkPendingTurn(
   bridgeQueue.mark(turnId, fingerprint, markTimeMs, contentNormalized, dispatchAttempt, {
     linkRefMode,
     ...(extraExactContents ? { extraExactContents } : {}),
+    ...(dispatchAttempt === undefined ? { nativeAttributionScope: bridgeNativeAttributionScope() } : {}),
   });
   // Journal the mark so a worker/daemon restart mid-turn can restore it
   // (bridgeAbsorbBaseline). Excluded:
@@ -37987,10 +38164,15 @@ function notifyAmbiguousSubmissionRecovery(
  *  fast transcript append; a failed write must undo only an UNSTARTED mark.
  *  Cleanup itself does not synthesize ready: an unverified mark never blocks,
  *  and any verified pre-start lease is bounded and owns its expiry re-drive. */
-function dropFailedBridgeMark(bridgeTurnId?: string, dispatchAttempt?: number, diagnoseNoStart = false): void {
+function dropFailedBridgeMark(bridgeTurnId?: string, dispatchAttempt?: number, diagnoseNoStart = false, definiteFailure = false): void {
   if (!bridgeTurnId) return;
   structuredTurnsWithSubmitNotice.delete(bridgeTurnId);
-  const dropped = bridgeQueue.dropPendingTurn(bridgeTurnId, dispatchAttempt);
+  const retained = !definiteFailure ? bridgeQueue.quarantineUnconfirmedPendingTurn?.(bridgeTurnId, dispatchAttempt) : undefined;
+  const dropped = retained ? null : bridgeQueue.dropPendingTurn(bridgeTurnId, dispatchAttempt);
+  if (retained === 'new') {
+    send({ type: 'turn_input_superseded', turnId: bridgeTurnId, reason: 'submit_unconfirmed_candidate_retained', rememberTerminal: false });
+    log(`Bridge retained only exact readonly attribution after unconfirmed submit (turnId=${bridgeTurnId})`);
+  }
   const droppedStructured = codexBridgeQueue.dropPendingTurn(bridgeTurnId, dispatchAttempt);
   const preStartDiagnostic = diagnoseNoStart && droppedStructured && typeof preStartDiagnosticReaders !== 'undefined'
     ? preStartDiagnosticReaders.get(droppedStructured)?.() : undefined;
@@ -38137,7 +38319,7 @@ function scheduleSubmitFailureNotify(
       recheckSubmitted: false,
       usageLimitDetected: false,
     });
-    dropFailedBridgeMark(bridgeTurnId, turnIdentity?.dispatchAttempt);
+    dropFailedBridgeMark(bridgeTurnId, turnIdentity?.dispatchAttempt, false, true);
     redriveRejectedStructuredReady();
     const reason = action.kind === 'notify-hard-failure' ? action.reason : failureReason;
     log(`writeInput: submit impossible — notifying user immediately. reason="${reason}" preview="${preview}"`);
@@ -38531,7 +38713,7 @@ function scheduleSubmitFailureNotify(
     if (pendingInputGone) {
       log(`Deferred recheck: ${cliName()} no longer holds the unconfirmed input (empty idle composer on two rechecks) — releasing its quarantine. preview="${preview}"`);
       releaseInputDeliveryQuarantine(quarantineAtSchedule, 'unconfirmed input no longer pending in the CLI', { redriveTerminal: true });
-      dropFailedBridgeMark(bridgeTurnId, turnIdentity?.dispatchAttempt);
+      dropFailedBridgeMark(bridgeTurnId, turnIdentity?.dispatchAttempt, false, true);
       redriveRejectedStructuredReady();
       if (turnIdentity?.queuedActivationToken) {
         log(`Settled cleared queued activation ${turnIdentity.queuedActivationToken.substring(0, 8)} after quarantined draft disappeared`);
@@ -38865,7 +39047,15 @@ function scheduleSubmitFailureNotify(
     const keepMarkForWatchedActivation = !!turnIdentity?.queuedActivationToken
       && typeof queuedActivationReceipts?.has === 'function'
       && queuedActivationReceipts.has(turnIdentity.queuedActivationToken);
-    if (!retainQuarantinedReceipt && !keepMarkForWatchedActivation) {
+    // Claude can write a type-ahead receipt only after its predecessor ends.
+    // The bounded warning must not override the bridge's queue/busy hold:
+    // preserve its journal and late exact-input attribution without replaying
+    // bytes or extending receipt polling. bridgeIngest owns the bounded expiry.
+    const keepMarkForHeldClaudeInput = !structuredTarget
+      && turnIdentity?.dispatchAttempt === undefined
+      && !!bridgeTurnId
+      && bridgeQueue?.hasPendingInputHold?.(bridgeTurnId) === true;
+    if (!retainQuarantinedReceipt && !keepMarkForWatchedActivation && !keepMarkForHeldClaudeInput) {
       // A deferred exact receipt check can finish before the start lease.
       // A read-back tied to this paste can report the same no-start failure
       // without delaying cleanup or treating every unconfirmed input as sent.
@@ -44756,6 +44946,7 @@ function confirmAntigravitySpawnAccount(
 
 /** One-shot guard for the tmux version / crash-exit-code degradation self-check. */
 let hasLoggedTmuxVersionSelfCheck = false;
+let observationAttachmentAttempted = false;
 
 async function spawnCli(
   cfg: Extract<DaemonToWorker, { type: 'init' }>,
@@ -44899,6 +45090,11 @@ async function spawnCliBody(
   cfg: Extract<DaemonToWorker, { type: 'init' }>,
   opts: Parameters<typeof spawnCli>[1] = {},
 ): Promise<SpawnEffectiveInitialPrompt<CodexAppTurnInput>> {
+  assertExecutionCapacityObservationInit(cfg);
+  if (cfg.executionCapacityObservation) {
+    if (observationAttachmentAttempted) throw new Error('Execution capacity observation cannot restart its original CLI');
+    observationAttachmentAttempted = true;
+  }
   const launchEnv = validatedLaunchEnv(cfg);
   if (runtimePlugin !== undefined && (cfg.adoptMode || cfg.existingAppServerEndpoint
     || (cfg.backendType !== 'pty' && cfg.backendType !== 'tmux'))) {
@@ -46424,6 +46620,13 @@ async function spawnCliBody(
     }
   }
   let selectedBackend = selectBackend();
+  if (cfg.executionCapacityObservation) {
+    if (!(selectedBackend.backend instanceof TmuxPipeBackend) || selectedBackend.isReattach !== true) {
+      throw new Error('Execution capacity observation refuses a cold CLI launch');
+    }
+    (selectedBackend.backend as TmuxPipeBackend).requireObservationAttachment(
+      () => verifyExecutionCapacityObservationAttachment(cfg, selectedBackend, claudeDataDir));
+  }
   isTmuxMode = selectedBackend.isTmuxMode;
   isPipeMode = selectedBackend.isPipeMode;
   backend = selectedBackend.backend;
@@ -51764,6 +51967,7 @@ async function spawnCliBody(
         const inheritedPtyGrid = effectiveBackendType === 'pty'
           ? resolveInheritedSpawnGrid(webResizedBackendGrid)
           : null;
+        verifyExecutionCapacityObservationAttachment(cfg, selectedBackend, claudeDataDir);
         backend.spawn(spawnBin, spawnArgs, {
           cwd: spawnCwd,
           cols: inheritedPtyGrid?.cols ?? PTY_COLS,
@@ -51914,6 +52118,7 @@ async function spawnCliBody(
   // unconfirmed kill) must keep the relay tree the live pane is bound to.
   sandboxTreeOutlivesWorker = sandboxTreeOutlivesPane;
   cliOutlivesWorker = cliSurvivesWorkerExit({ backendType: effectiveBackendType, persistentSessionName });
+  verifyExecutionCapacityObservationAttachment(cfg, selectedBackend, claudeDataDir);
   const actuallyReattachedPersistent = 'isReattach' in backend
     && backend.isReattach === true;
   // buildArgs() chose launch capabilities from the PREDICTED reattach intent
@@ -54974,8 +55179,8 @@ async function restartCliProcess(
     settleRespawn('failed');
     return;
   }
-  if (lastInitConfig?.adoptMode || lastInitConfig?.existingAppServerEndpoint) {
-    // Adopt workers never restart in place; no restart consumes the marker.
+  if (lastInitConfig?.executionCapacityObservation || lastInitConfig?.adoptMode || lastInitConfig?.existingAppServerEndpoint) {
+    // Observation/adopt workers never restart in place; no restart consumes the marker.
     lastCliExitServerReplaced = false;
     log(`Restart ignored in shared-adopt mode (${reason})`);
     settleRespawn('failed');
@@ -60651,6 +60856,14 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       break;
     }
     case 'init': {
+      assertExecutionCapacityObservationInit(msg);
+      if (msg.executionCapacityObservation) {
+        // Reattach observes the existing turn; no startup action is a new input.
+        msg.startupCommands = undefined;
+        msg.initialNativeRename = undefined;
+        msg.nativeSessionTitle = undefined;
+        msg.nativeSessionTitlePrompt = undefined;
+      }
       if (msg.bytedcliContainment || bytecloudBrokerEnabled(msg.triggerUserAuth)) {
         if (!msg.bytedcliContainment) throw new Error('ByteCloud broker requires a host cold-generation contract');
         assertBytedcliLaunchSupported({ platform: process.platform, backendType: msg.backendType,
@@ -63448,6 +63661,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         break;
       }
 
+      authorizeExecutionCapacityObservationTermination();
       cancelRetiredRuntimeExit();
       closeRequested = true;
       if (typeof traexStartupWebRecheck !== 'undefined' && traexStartupWebRecheck) { clearTimeout(traexStartupWebRecheck); traexStartupWebRecheck = undefined; }
@@ -63773,6 +63987,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         break;
       }
       log('Suspend requested');
+      // suspendWorker sends this only AFTER its exact backing kill + missing
+      // proof. An observation worker must not require that retired CLI to be
+      // live again, or acquire fresh destructive authority over a successor.
+      const observationDetachOnly = !!lastInitConfig?.executionCapacityObservation;
       // The journal handoff has a new owner from this point. Retire any owned
       // recovery before asynchronous teardown so its old deadline cannot report
       // a false input failure while suspend is still completing.
@@ -63796,8 +64014,14 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       // that rebuilds context from the on-disk transcript (same path the daemon
       // uses to recover sessions after a reboot kills the tmux server).
       revokeManagedTurnOriginForRestart();
-      await stopOwnedProcessesForShutdown();
-      stopOwnedSessionScope('suspend');
+      if (observationDetachOnly) {
+        closeRequested = true;
+        if (backend instanceof TmuxPipeBackend) backend.detachAfterConfirmedBackingTeardown();
+        await stopOwnedProcessesForShutdown({ destroyBackend: false });
+      } else {
+        await stopOwnedProcessesForShutdown();
+        stopOwnedSessionScope('suspend');
+      }
       backend = null;
       if (typeof traexStartupWebRecheck !== 'undefined' && traexStartupWebRecheck) { clearTimeout(traexStartupWebRecheck); traexStartupWebRecheck = undefined; }
       if (typeof traexFirstPromptReadinessPoller !== 'undefined') traexFirstPromptReadinessPoller.stop();
