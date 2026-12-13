@@ -3477,6 +3477,10 @@ export type WorkerToDaemonBase =
       servingModel?: string;
       /** True when re-seeded from historical pre-spawn transcript rather than a live post-spawn turn. */
       seeded?: boolean;
+      /** Worker CLI spawn generation that produced this observation. Lets the
+       *  daemon keep a late attestation for the same generation from re-raising
+       *  the stale fence after a live proof already cleared it. */
+      cliSpawnGeneration?: number;
     }
   | { type: 'native_session_title_generated'; title: string }
   /** Worker-side CLI incarnation is about to restart through a path that

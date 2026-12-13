@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -10,6 +11,7 @@ import {
   sweepOrphanSessionMcpGatewayDirs,
 } from '../src/core/plugins/mcp/socket-dir.js';
 import { readMcpGatewayLaunchRecord, writeMcpGatewayLaunchRecord } from '../src/core/plugins/mcp/launch-record.js';
+import { findLiveProcessReferences } from '../src/utils/dir-process-probe.js';
 
 // Short root: g.sock must stay under the AF_UNIX path limit. Pinned once for
 // this file, exactly like the worker pins its inherited tmpdir().
@@ -18,8 +20,16 @@ pinSessionMcpGatewaySocketRoot(socketRoot);
 const uid = process.getuid?.() ?? 0;
 const servers: Server[] = [];
 const dirs: string[] = [];
+const children: ChildProcess[] = [];
 
 afterEach(async () => {
+  for (const child of children.splice(0)) {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise(resolve => child.once('exit', resolve));
+      child.kill('SIGKILL');
+      await exited;
+    }
+  }
   await Promise.all(servers.splice(0).map(server => new Promise(resolve => server.close(resolve))));
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -133,6 +143,92 @@ describe.skipIf(process.getuid === undefined)('orphan Gateway directory sweep (#
     expect(removed).toEqual([]);
     expect(existsSync(bound)).toBe(true);
   });
+
+  it('passes full resolved/real paths so Linux /proc/<pid>/fd symlinks match without argv/environ mentions (#5058)', async () => {
+    const data = dataDir();
+    const realRoot = mkdtempSync(join(socketRoot, 'real-'));
+    const linkRoot = join(socketRoot, `link-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`);
+    symlinkSync(realRoot, linkRoot);
+    dirs.push(realRoot, linkRoot);
+
+    const makeDir = (hash: string): string => {
+      const dir = join(realRoot, `bmcp-${uid}-${hash}`);
+      mkdirSync(dir, { mode: 0o700 });
+      writeFileSync(join(dir, 'auth'), 'token\n', { mode: 0o600 });
+      utimesSync(dir, new Date(0), new Date(0));
+      return dir;
+    };
+    const heldReal = makeDir('0123456789abcdef');
+    const unusedReal = makeDir('fedcba9876543210');
+
+    // Fake /proc entry whose cmdline, environ, and cwd never mention the
+    // Gateway directory at all — ONLY an open fd symlink targets it.
+    const procRoot = mkdtempSync(join(tmpdir(), 'bmcp-fake-proc-'));
+    dirs.push(procRoot);
+    const pidDir = join(procRoot, '202');
+    mkdirSync(join(pidDir, 'fd'), { recursive: true });
+    writeFileSync(join(pidDir, 'cmdline'), 'node\0relay.js\0');
+    writeFileSync(join(pidDir, 'environ'), 'PATH=/usr/bin\0');
+    symlinkSync('/tmp', join(pidDir, 'cwd'));
+    symlinkSync(join(realpathSync(heldReal), 'g.sock'), join(pidDir, 'fd', '7'));
+
+    const removed = await sweepOrphanSessionMcpGatewayDirs(data, new Set(), {
+      root: linkRoot,
+      liveReferences: needles => findLiveProcessReferences(needles, { platform: 'linux', procRoot }),
+    });
+
+    expect(removed).toEqual([join(linkRoot, basename(unusedReal))]);
+    expect(existsSync(heldReal)).toBe(true);
+    expect(existsSync(unusedReal)).toBe(false);
+  });
+
+  (process.platform === 'linux' ? it : it.skip)(
+    'keeps a Gateway directory held only by a real Linux process open fd (#5058)',
+    async () => {
+      const data = dataDir();
+      const held = gatewayDir('fd-held', data);
+      const unused = gatewayDir('fd-unused', data);
+
+      const authFd = openSync(join(held, 'auth'), 'r');
+      const child = spawn('sh', ['-c', `printf 'fd-ready\\n'; exec sleep 30`], {
+        cwd: tmpdir(),
+        env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+        stdio: ['ignore', 'pipe', 'ignore', authFd],
+      });
+      closeSync(authFd);
+      children.push(child);
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('fd holder did not become ready within 5s')), 5_000);
+        let output = '';
+        child.stdout?.on('data', (chunk: Buffer | string) => {
+          output += String(chunk);
+          if (output.includes('fd-ready')) {
+            clearTimeout(timer);
+            child.stdout?.destroy();
+            resolve();
+          }
+        });
+        child.once('error', error => { clearTimeout(timer); reject(error); });
+      });
+
+      // Confirm argv/environ do not mention the Gateway dir at all: the match
+      // must come exclusively from the inherited /proc/<pid>/fd/3 symlink.
+      expect(readFileSync(`/proc/${child.pid}/cmdline`, 'utf8')).not.toContain(basename(held));
+      expect(readFileSync(`/proc/${child.pid}/environ`, 'utf8')).not.toContain(basename(held));
+
+      const procRoot = mkdtempSync(join(tmpdir(), 'bmcp-real-proc-'));
+      dirs.push(procRoot);
+      symlinkSync(`/proc/${child.pid}`, join(procRoot, String(child.pid)));
+
+      const removed = await sweepOrphanSessionMcpGatewayDirs(data, new Set(), {
+        liveReferences: needles => findLiveProcessReferences(needles, { procRoot }),
+      });
+
+      expect(removed).toEqual([unused]);
+      expect(existsSync(held)).toBe(true);
+      expect(existsSync(unused)).toBe(false);
+    },
+  );
 
   it('keeps a directory a host re-served after the liveness probe ran', async () => {
     const data = dataDir();
