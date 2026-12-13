@@ -713,6 +713,17 @@ describe('runtime plugin persistent-pane stamp', () => {
     expect(readRuntimePluginRetirementTombstone(dataDir, 's1')).toBe(true);
   });
 
+  it('treats a retirement store whose parent cannot be stat/open as pending', () => {
+    // The catch around openPinnedDataDir must fail closed: flipping its
+    // `return true` to `return false` must be caught. A regular file used as
+    // dataDir makes lstat(<file>/runtime-plugin-retirement) fail ENOTDIR.
+    const root = mkdtempSync(join(tmpdir(), 'agent-runtime-tomb-err-'));
+    roots.push(root);
+    const blocker = join(root, 'afile');
+    writeFileSync(blocker, 'not-a-directory');
+    expect(readRuntimePluginRetirementTombstone(blocker, 's1')).toBe(true);
+  });
+
   it('rejects a real-directory A→B replacement via dev/ino identity (directory-replace)', () => {
     // P2 (review 6318843620): O_DIRECTORY|O_NOFOLLOW only rejects symlinks; a
     // concurrent rename can swap real dir A for a different real dir B in the
