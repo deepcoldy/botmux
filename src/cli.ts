@@ -3655,6 +3655,13 @@ function applyCompanionOptions(argv: string[]): void {
 let watchdogStart = false;
 
 async function cmdStart(): Promise<void> {
+  // Snapshot the macOS autostart launch-target epoch at the earliest possible
+  // point. The preflight below (deployment verification, dependency install,
+  // credential probes) can run for seconds/minutes; a newer process may advance
+  // the epoch in that window. The claim must predate that advancement, or the
+  // stale-epoch guard reads the already-new epoch and cannot tell this in-flight
+  // start apart from the newer writer (same-version/dev overlap regression).
+  const autostartClaimEpoch = readAutostartLaunchTargetEpoch(CONFIG_DIR);
   // FIRST STATEMENT, before any await or dependency probe: those run as child
   // processes and would inherit the marker. See consumeAutostartUnitMarker.
   const bootHookStart = consumeAutostartUnitMarker();
@@ -3716,7 +3723,8 @@ async function cmdStart(): Promise<void> {
   // The boot hook marks itself so purely presentational waiting can be skipped
   // there (see startConfiguredFleet).
   await startConfiguredFleet(botsForCheck, { bootHookStart, watchdogStart, allowEmpty,
-    assertDeploymentCurrent: deploymentPermit?.assertCurrent });
+    assertDeploymentCurrent: deploymentPermit?.assertCurrent,
+    autostartClaimEpoch });
   // Explicit, non-blocking request to name the backend bugfix bot. Interactive
   // starts only: boot/watchdog starts have no reader for stdout.
   if (!bootHookStart && !watchdogStart && process.stdout.isTTY) {
@@ -3772,7 +3780,7 @@ async function preflightConfiguredBotCredentials() {
 
 async function startConfiguredFleet(
   botsForCheck: ReturnType<typeof loadBotsJson>,
-  options: { bootHookStart?: boolean; watchdogStart?: boolean; allowEmpty?: boolean; assertDeploymentCurrent?: () => void } = {},
+  options: { bootHookStart?: boolean; watchdogStart?: boolean; allowEmpty?: boolean; assertDeploymentCurrent?: () => void; autostartClaimEpoch?: number } = {},
 ): Promise<void> {
   let skippedForIntentionalStop = false;
   let startedSupervisor = false;
@@ -3782,10 +3790,10 @@ async function startConfiguredFleet(
   // interactive shell or autostart unit without stalling concurrent lock waiters.
   const { resolveFleetLoginShellPath } = await import('./core/fleet-runtime.js');
   const startLoginShellPath = resolveFleetLoginShellPath();
-  // Capture the current macOS autostart launch-target epoch BEFORE waiting on
-  // locks or bringing up the fleet so a newer process that refreshes first
-  // cannot be overwritten by this older in-flight start.
-  const startAutostartEpoch = readAutostartLaunchTargetEpoch(CONFIG_DIR);
+  // Use the epoch snapshotted at cmdStart entry (before preflight awaits).
+  // The fallback keeps direct callers correct if they did not snapshot early.
+  const startAutostartEpoch = options.autostartClaimEpoch
+    ?? readAutostartLaunchTargetEpoch(CONFIG_DIR);
 
   await withFileLock(PM2_FLEET_MUTATION_LOCK_TARGET, async () => {
     await withFileLock(BOTS_JSON_FILE, async () => {
@@ -4175,6 +4183,11 @@ async function cmdStop(): Promise<void> {
 }
 
 async function cmdRestart(): Promise<void> {
+  // Snapshot the autostart launch-target epoch BEFORE any await: deployment
+  // verification and the restart/health-gate below can outlast a newer
+  // upgrade+refresh. A late read would observe the advanced epoch and disable
+  // the stale-epoch guard for this in-flight same-version/dev restart.
+  const restartAutostartEpoch = readAutostartLaunchTargetEpoch(CONFIG_DIR);
   const allowEmpty = process.argv.includes('--allow-empty');
   applyCompanionOptions(process.argv.slice(3));
   const { refreshPersistedEnv, readFailureFallback } = prepareRestartDriverContext();
@@ -4200,10 +4213,6 @@ async function cmdRestart(): Promise<void> {
   // interactive shell and autostart unit.
   const { resolveFleetLoginShellPath } = await import('./core/fleet-runtime.js');
   const restartLoginShellPath = resolveFleetLoginShellPath();
-  // Capture the current macOS autostart launch-target epoch BEFORE taking the
-  // fleet lock and restarting so an older in-flight restart cannot regress
-  // plists written by a newer upgrade/restart.
-  const restartAutostartEpoch = readAutostartLaunchTargetEpoch(CONFIG_DIR);
   let restartedEmptyOnboarding = false;
   await withFileLock(PM2_FLEET_MUTATION_LOCK_TARGET, async () => {
     deploymentPermit.assertCurrent();
