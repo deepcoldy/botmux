@@ -35,6 +35,7 @@ import { createInterface } from 'node:readline';
 const logFile = process.env.QODER_QUEUE_TEST_LOG;
 const scenario = process.env.QODER_QUEUE_SCENARIO ?? 'native';
 const releaseFile = process.env.QODER_QUEUE_RELEASE;
+const cotReleaseFile = process.env.QODER_QUEUE_COT_RELEASE;
 
 const log = (entry) => {
   if (!logFile) return;
@@ -129,6 +130,32 @@ function startHeadIfIdle() {
       log({ type: 'crash_exit', id: head.id });
       process.exit(1);
     }, 60);
+    return;
+  }
+
+  // Split-event promotion probe: settle T1, then wait for the test to observe
+  // T1 final before emitting T2 CoT in a separate stdout event. This pins that
+  // the T2 buffered running line is flushed at promotion (after T1 final)
+  // rather than deferred until T2 itself settles.
+  if (scenario === 'split-cot') {
+    const releaseTimer = setInterval(() => {
+      if (!releaseFile || !existsSync(releaseFile)) return;
+      clearInterval(releaseTimer);
+      head.settled = true;
+      inFlight.shift();
+      sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'reply:split-t1' } });
+      send({ id: head.id, result: { stopReason: 'end_turn' } });
+      const cotTimer = setInterval(() => {
+        if (!cotReleaseFile || !existsSync(cotReleaseFile)) return;
+        clearInterval(cotTimer);
+        const next = inFlight[0];
+        if (!next) return;
+        sendUpdate({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thought:split-t2' } });
+        sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'reply:split-t2' } });
+        send({ id: next.id, result: { stopReason: 'end_turn' } });
+        inFlight.shift();
+      }, 10);
+    }, 10);
     return;
   }
 
@@ -321,8 +348,10 @@ interface RunnerHandle {
   stderr: string;
   log: string;
   releaseFile: string;
+  cotReleaseFile: string;
   sendFrame: (frame: Record<string, unknown>) => void;
   release: () => void;
+  releaseCot: () => void;
 }
 
 const tempDirs: string[] = [];
@@ -355,6 +384,7 @@ function startRunner(opts: {
   const bin = opts.executable ?? makeFakeQoderBin(dir);
   const log = join(dir, 'acp.jsonl');
   const releaseFile = join(dir, 'release.flag');
+  const cotReleaseFile = join(dir, 'cot-release.flag');
   const cwd = opts.cwd ?? join(dir, 'work');
   const configDir = opts.configDir ?? join(dir, 'qoder-config');
   mkdirSync(cwd, { recursive: true });
@@ -373,6 +403,7 @@ function startRunner(opts: {
       QODER_QUEUE_TEST_LOG: log,
       QODER_QUEUE_SCENARIO: opts.scenario ?? 'native',
       QODER_QUEUE_RELEASE: releaseFile,
+      QODER_QUEUE_COT_RELEASE: cotReleaseFile,
       ...(opts.extraEnv ?? {}),
     },
   }) as ChildProcessWithoutNullStreams;
@@ -384,12 +415,16 @@ function startRunner(opts: {
     stderr: '',
     log,
     releaseFile,
+    cotReleaseFile,
     sendFrame(frame) {
       const encoded = Buffer.from(JSON.stringify(frame), 'utf8').toString('base64');
       child.stdin.write(`::botmux-qodercli:${encoded}\n`);
     },
     release() {
       writeFileSync(releaseFile, 'go\n', 'utf8');
+    },
+    releaseCot() {
+      writeFileSync(cotReleaseFile, 'go\n', 'utf8');
     },
   };
   child.stdout.on('data', chunk => { handle.stdout += chunk.toString('utf8'); });
@@ -565,6 +600,54 @@ describe('qoder-runner native promptQueueing pipelining, FIFO settlement, barrie
       expect(c.index).toBeGreaterThan(f1.index);
       expect(c.index).toBeLessThan(f2.index);
     }
+  }, HEAVY_TEST_TIMEOUT_MS);
+
+  it('flushes promoted T2 buffered running line before a later separate-event T2 CoT', async () => {
+    // Regression for the promotion flush: after final(T1) shifts T1 out, T2's
+    // `[Qoder CLI] running…` was buffered while T1 was still head. If the
+    // promotion flush is removed, that line is deferred to T2 settlement and
+    // lands AFTER T2's CoT that arrives in a later stdout event — an intra-turn
+    // reorder. The fake is gated on observing final(T1) before emitting T2 CoT.
+    const r = startRunner({ scenario: 'split-cot' });
+    await waitFor(() => parseOsc7501Events(r.stdout).some(e => e.state === 'idle'), 15_000, 'boot idle');
+
+    r.sendFrame({ type: 'prompt', text: 'split-t1', turnId: 'turn-split-1', dispatchAttempt: 1 });
+    r.sendFrame({ type: 'prompt', text: 'split-t2', turnId: 'turn-split-2', dispatchAttempt: 1 });
+    await waitFor(() => {
+      const promptRpcs = readLog(r.log).filter(e => e.type === 'rpc' && e.method === 'session/prompt');
+      return promptRpcs.length === 2;
+    }, 10_000, 'both prompts pipelined');
+
+    r.release();
+    // Wait until final(T1) bytes are out (T1 slot shifted), then release T2 CoT.
+    await waitFor(
+      () => parseOsc777Markers(r.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-split-1'),
+      15_000,
+      'T1 final observed',
+    );
+    r.releaseCot();
+
+    await waitFor(
+      () => parseOsc777Markers(r.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-split-2'),
+      15_000,
+      'T2 final observed',
+    );
+    await new Promise(resolveDelay => setTimeout(resolveDelay, 100));
+
+    const markers = parseOsc777Markers(r.stdout);
+    const t1Final = markers.find(m => m.kind === 'final' && m.payload.turnId === 'turn-split-1')!;
+    const t2Final = markers.find(m => m.kind === 'final' && m.payload.turnId === 'turn-split-2')!;
+    const t2Cot = markers.find(m => m.kind === 'cot' && m.payload.turnId === 'turn-split-2')!;
+    expect(t2Cot).toBeDefined();
+
+    const firstRunning = r.stdout.indexOf('[Qoder CLI] running…');
+    const t2Running = r.stdout.indexOf('[Qoder CLI] running…', firstRunning + 1);
+    expect(firstRunning).toBeGreaterThan(-1);
+    expect(t2Running).toBeGreaterThan(-1);
+    // T1 final precedes T2 running; T2 running precedes the separately-arrived T2 CoT.
+    expect(t1Final.index).toBeLessThan(t2Running);
+    expect(t2Running).toBeLessThan(t2Cot.index);
+    expect(t2Cot.index).toBeLessThan(t2Final.index);
   }, HEAVY_TEST_TIMEOUT_MS);
 
   it('emits final(T1) strictly before final(T2) on out-of-order ACP queued cancel, cancels local queue T3 in FIFO order, and runs post-stop T4 cleanly', async () => {
