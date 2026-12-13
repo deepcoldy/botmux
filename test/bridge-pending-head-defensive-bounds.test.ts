@@ -426,7 +426,7 @@ describe('#4960-3: finite and future-bounded markTimeMs', () => {
       entry({ turnId: 'far-future', markTimeMs: now + 3_600_000 }),
       entry({ turnId: 'far-future-claimed', markTimeMs: now - 2_000, claimedAtMs: now + 3_600_000 }),
       entry({ turnId: 'stale', markTimeMs: now - BRIDGE_TURN_RESTORE_MAX_AGE_MS - 1 }),
-    ], { currentJsonlPath: '/tmp/session.jsonl', nowMs: now });
+    ], { currentJsonlPath: '/tmp/session.jsonl', nowMs: now, clampFutureTimestamps: true });
 
     expect(selected.map(e => [e.turnId, e.markTimeMs, e.claimedAtMs])).toEqual([
       ['far-future-claimed', now - 2_000, now],
@@ -595,6 +595,19 @@ describe('#4960-4: every TTL anchor timestamp is future-clamped', () => {
       .toEqual(['t-cli-queue-anchor']);
   });
 
+  it('treats a non-finite cliQueuedAtMs consistently in read-only peek and mutating prune', () => {
+    const q = new BridgeTurnQueue();
+    q.mark('t-nan-queue', 'fp', T, 'normalized content for the nan queue probe');
+    headTurn(q).cliQueuedAtMs = Number.NaN;
+    const now = T + CLI_QUEUE_HOLD_MAX_MS + 1;
+    // peek cannot clamp: holdAnchorAgeMs reads a non-finite anchor as age 0 so it
+    // stays held instead of producing a negative/NaN age that could expire early.
+    expect(q.peekExpired(TTL, now)).toEqual([]);
+    // prune clamps the corrupt anchor to `now` and grants one fresh cap window.
+    expect(q.pruneExpired(TTL, now)).toEqual([]);
+    expect(headTurn(q).cliQueuedAtMs).toBe(now);
+  });
+
   it('clamps a far-future residue-conflict sinceMs so the atomic group cap is not stretched', () => {
     const q = new BridgeTurnQueue();
     const textA = 'echo foo\nbar with enough content to identify the turn';
@@ -623,7 +636,10 @@ describe('#4960-4: every TTL anchor timestamp is future-clamped', () => {
       .toEqual(['cf-1', 'cf-2']);
   });
 
-  it('sanitizes a non-finite claimedAtMs (raw 1e309 → Infinity) during restore selection', () => {
+  it('sanitizes a non-finite claimedAtMs passed directly to the selector', () => {
+    // Direct-selector contract only: the production journal reader already drops
+    // non-finite claimedAtMs during normalization, so this branch is defense for
+    // callers that build entries themselves rather than a raw-journal disk path.
     const now = Date.parse('2026-11-02T10:00:00Z');
     const selected = selectRestorableBridgeTurns([
       {
@@ -633,8 +649,26 @@ describe('#4960-4: every TTL anchor timestamp is future-clamped', () => {
         offsetAtMark: 0,
         claimedAtMs: Number.POSITIVE_INFINITY,
       },
-    ], { currentJsonlPath: '/tmp/session.jsonl', nowMs: now });
+    ], { currentJsonlPath: '/tmp/session.jsonl', nowMs: now, clampFutureTimestamps: true });
     expect(selected).toHaveLength(1);
     expect(selected[0]?.claimedAtMs).toBe(now);
+  });
+
+  it('keeps raw future timestamps by default so Codex/structured consumers can reject them', () => {
+    // Regression for the shared-selector clamp: Codex adopt recovery gates on
+    // `entry.markTimeMs <= nowMs`. Clamping before that gate erased the
+    // future-ness and wrongly restored a future checkpoint.
+    const now = Date.parse('2026-11-02T10:00:00Z');
+    const future = now + 3_600_000;
+    const selected = selectRestorableBridgeTurns([
+      { turnId: 'future-mark', markTimeMs: future, jsonlPath: '/tmp/s.jsonl', offsetAtMark: 0 },
+      { turnId: 'future-claim', markTimeMs: now - 1_000, jsonlPath: '/tmp/s.jsonl', offsetAtMark: 0, claimedAtMs: future },
+    ], { currentJsonlPath: '/tmp/s.jsonl', nowMs: now });
+    expect(selected.map(e => [e.turnId, e.markTimeMs, e.claimedAtMs])).toEqual([
+      ['future-claim', now - 1_000, future],
+      ['future-mark', future, undefined],
+    ]);
+    // The Codex caller's own validity gate then rejects the future mark.
+    expect(selected.filter(e => Number.isFinite(e.markTimeMs) && e.markTimeMs <= now)).toHaveLength(1);
   });
 });

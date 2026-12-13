@@ -506,12 +506,24 @@ export const LIVE_CLI_START_TOLERANCE_MS = 2_000;
  *  answered since (#2727). */
 export function selectRestorableBridgeTurns(
   entries: readonly BridgeTurnJournalEntry[],
-  opts: { currentJsonlPath: string; nowMs?: number; maxAgeMs?: number; liveCliStartedAtMs?: number },
+  opts: {
+    currentJsonlPath: string;
+    nowMs?: number;
+    maxAgeMs?: number;
+    liveCliStartedAtMs?: number;
+    /** Clamp far-future / non-finite timestamps to `nowMs`. This is Claude
+     *  bridge recovery policy (a future mark must not stall strict FIFO TTL).
+     *  It is opt-in because other consumers — Codex/structured adopt recovery —
+     *  keep the raw value and reject future checkpoints via their own
+     *  `markTimeMs <= nowMs` validity gate; rewriting it here would erase the
+     *  future-ness and wrongly restore a checkpoint (#5195 review). */
+    clampFutureTimestamps?: boolean;
+  },
 ): BridgeTurnJournalEntry[] {
   const nowMs = opts.nowMs ?? Date.now();
   const maxAgeMs = opts.maxAgeMs ?? BRIDGE_TURN_RESTORE_MAX_AGE_MS;
   const liveCliStartedAtMs = opts.liveCliStartedAtMs;
-  return entries
+  const filtered = entries
     .filter(entry => !entry.pendingNotice
       && entry.jsonlPath === opts.currentJsonlPath
       && typeof entry.markTimeMs === 'number'
@@ -524,8 +536,13 @@ export function selectRestorableBridgeTurns(
       // different lastUuids, so the daemon dedupe can't collapse them). The
       // write side already skips journaling them; this is belt-and-braces for a
       // journal file left behind by a pre-fix build across an upgrade.
-      && entry.dispatchAttempt === undefined)
-    .map(entry => {
+      && entry.dispatchAttempt === undefined);
+  // Default (no opt-in) returns entries with their original timestamps: the
+  // age filter below keeps future entries (negative age) and each consumer
+  // applies its own future-validity rule. Only the Claude bridge requests the
+  // clamp-and-rewrite behavior.
+  const sanitized = opts.clampFutureTimestamps === true
+    ? filtered.map(entry => {
       const futureMark = entry.markTimeMs > nowMs + BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS;
       // Non-finite claims (raw JSON like 1e309 → Infinity) are sanitized too,
       // matching markTimeMs; they otherwise evade the future clamp and are
@@ -541,6 +558,8 @@ export function selectRestorableBridgeTurns(
         ...(futureClaim || badClaim ? { claimedAtMs: nowMs } : {}),
       };
     })
+    : filtered;
+  return sanitized
     .filter(entry =>
       nowMs - entry.markTimeMs <= maxAgeMs
       && (liveCliStartedAtMs === undefined

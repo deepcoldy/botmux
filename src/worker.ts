@@ -19169,6 +19169,10 @@ function tryRestoreInterruptedBridgeTurns(backgroundTasksCursor?: JsonlCursor): 
   const restorable = selectRestorableBridgeTurns(entries, {
     currentJsonlPath: bridgeJsonlPath,
     liveCliStartedAtMs: bridgeLiveCliStartedAtMs,
+    // Claude bridge wants far-future marks clamped so strict FIFO expires after
+    // one TTL and the sanitized journal is written back. Codex/structured
+    // consumers keep the raw timestamp and reject future checkpoints themselves.
+    clampFutureTimestamps: true,
   });
   if (bridgeLiveCliStartedAtMs !== undefined) {
     const predatesLiveCli = selectRestorableBridgeTurns(entries, { currentJsonlPath: bridgeJsonlPath }).length - restorable.length;
