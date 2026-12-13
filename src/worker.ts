@@ -31,6 +31,7 @@ import { applyWorkerLaunchModel, takeCodexModelPinApply } from './core/worker-la
 import {
   composeRuntimeHookEnv,
   freezeRuntimeHostEnv,
+  markRuntimePluginStampPending,
   readRuntimePluginStamp,
   resolveAgentRuntime,
   runtimePluginFingerprint,
@@ -51104,10 +51105,13 @@ async function spawnCliBody(
     // Taken before the hook runs, so the stamp describes the module this launch
     // used even if the file changes while the launch is in flight.
     let runtimeFingerprint: string | undefined;
-    // Drop the previous generation's stamp before a fresh launch: if this
-    // launch fails after the pane exists, an absent stamp forces a cold start
-    // next time instead of vouching for a pane it does not describe.
-    if (!willReattachPersistent) writeRuntimePluginStamp(config.session.dataDir, cfg.sessionId, undefined);
+    // Mark the new generation pending before any pane can be created. If this
+    // launch fails after the pane exists and best-effort cleanup cannot kill it,
+    // the pending marker survives and forces a cold start next time even after
+    // the plugin is switched off; a bare deletion would look like "no plugin"
+    // and let the wrapped pane be reattached. The successful finalize below
+    // replaces this with the fingerprint (or removes it for a plain launch).
+    if (!willReattachPersistent) markRuntimePluginStampPending(config.session.dataDir, cfg.sessionId);
     // A verified reattach (the runtime-plugin gate above matched the pane's
     // stamp) keeps the pane the hook already wrapped; nothing is launched.
     if (runtimePlugin !== undefined && !willReattachPersistent) {

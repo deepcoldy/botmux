@@ -47,7 +47,7 @@ export async function beforeAgentSpawn(input: {
 - 插件**返回的 `env` 就是子进程的最终环境**（整体替换语义）。普通包装器应原样转发再增改：`env: { ...input.env, EXTRA: '1' }`。
 - 做 env allowlist 的沙箱/远程执行器可以只返回白名单子集；未返回的变量（含宿主凭据）不会进入子进程。可运行的环境通常仍需保留 `PATH`、`HOME`、`TERM` 等基础变量，否则 CLI 或其启动的工具可能找不到可执行文件。
 - botmux 在插件返回后会**重新钉住宿主控制面契约**，插件不能伪造：控制键全集是 `BOTMUX_INJECTED_ENV_KEYS` 加 v3 workflow 键；宿主没设置的键（如 ownerless 会话的 owner）即使插件写了也会被删掉。宿主设置了的键分两类：
-  - **身份/路由键**（`RUNTIME_ROUTING_ENV_KEYS`：owner 两种拼写、`BOTMUX_SESSION_ID/CHAT_ID/CHAT_TYPE/ROOT_MESSAGE_ID/SCOPE`、`BOTMUX_LARK_APP_ID`、`BOTMUX_TURN_ID`、`BOTMUX_RUNTIME_BINDING_ID`、`BOTMUX_DAEMON_IPC_PORT`、workflow run/node 标识等）：不含凭据和宿主路径，插件丢掉也会补回；
+  - **身份/路由键**（`RUNTIME_ROUTING_ENV_KEYS`：owner 两种拼写、`BOTMUX_SESSION_ID/CHAT_ID/CHAT_TYPE/ROOT_MESSAGE_ID/SCOPE`、`BOTMUX_LARK_APP_ID`、`BOTMUX_TURN_ID`、`BOTMUX_RUNTIME_BINDING_ID`、`BOTMUX_DAEMON_IPC_PORT`、`BOTMUX_PI_SUBMIT_READY_NONCE`、workflow run/node 标识等）：不含凭据和宿主路径，插件丢掉也会补回；其中 Pi submit-ready nonce 若被 allowlist 剔除，Pi 扩展无法发出就绪标记，首条提示会一直排队。
   - **其余控制键**（MCP gateway / AtomCode / card-action 等能力通道、`BOTS_CONFIG` 等宿主路径）：插件保留时强制为宿主值，插件没返回则保持缺省——allowlist 沙箱可以不把可能带 token 的能力通道或宿主路径带进去，但改不了它们的值。
 - 本回合的 git 命令行配置通道（`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` / `GIT_CONFIG_PARAMETERS`）始终按宿主重建。
 - 组装 `input.env` 时，per-bot `env` 里的 `GIT_CONFIG_*` 会按 PTY/tmux 后端过滤 `injectEnv` 的同一规则丢弃，git 身份以宿主 `prepareTurnGitConfigEnv` 写入的本回合 block 为准；`GITHUB_TOKEN` 等普通 per-bot 变量不受影响。
@@ -63,7 +63,7 @@ export async function beforeAgentSpawn(input: {
 - 非 `pty` / `tmux` 后端（hc、zellij、zmx 等）；
 - 同时开启了内置文件沙盒（见下文）。
 
-持久化会话（tmux）在 daemon 重启后：每次全新启动都会在会话数据目录记一份插件指纹（模块绝对路径 + 入口文件内容的 sha256），记录的是该 worker 实际加载模块在首次加载时的指纹（交叠的首次加载共享同一份绑定；若入口文件在 `import` 期间发生变化导致前后哈希不一致，本次启动拒绝并把该路径在本 worker 内锁定，需重启 daemon）。指纹与当前配置一致时直接 reattach 存活窗格、不再调用钩子；指纹不同、插件开关状态变化、旧窗格没有指纹、当前插件文件读不到，或指纹戳损坏/空白/不可读（即使此时已关闭插件）时，先杀掉窗格并确认已退出，再冷启动并经过钩子。指纹只覆盖入口文件，插件内部 import 的模块变化不会触发冷启动。
+持久化会话（tmux）在 daemon 重启后：每次全新启动在创建窗格前先写一份「pending（未确认）」戳，backend.spawn 成功并完成发布后才定稿为插件指纹（模块绝对路径 + 入口文件内容的 sha256）；成功的非插件启动则删除该戳。指纹与当前配置一致时直接 reattach 存活窗格、不再调用钩子；指纹不同、插件开关状态变化、旧窗格没有指纹、当前插件文件读不到、指纹戳损坏/空白/不可读，或仍停留在 pending（例如启动在写戳前失败且旧窗格清理未成功）时，先杀掉窗格并确认已退出，再冷启动并经过钩子——pending 即使在插件已关闭后也强制冷启动，避免把可能仍被旧包装的窗格当成纯宿主窗格复用。指纹只覆盖入口文件，插件内部 import 的模块变化不会触发冷启动。
 
 ## 插件启用时 daemon 侧的收敛
 

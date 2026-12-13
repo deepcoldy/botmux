@@ -6,8 +6,10 @@ import { join, relative } from 'node:path';
 import {
   composeRuntimeHookEnv,
   freezeRuntimeHostEnv,
+  markRuntimePluginStampPending,
   readRuntimePluginStamp,
   resolveAgentRuntime,
+  RUNTIME_PLUGIN_STAMP_PENDING,
   RUNTIME_PLUGIN_STAMP_UNREADABLE,
   RUNTIME_ROUTING_ENV_KEYS,
   runtimePluginFingerprint,
@@ -173,6 +175,26 @@ describe('runtime plugin hook call', () => {
     const file = plugin(`await new Promise(() => {});
       export const beforeAgentSpawn = () => ({ bin:'/bin/w', args:[], cwd:'/', env:{} });`);
     await expect(resolveAgentRuntime(file, launch, { timeoutMs: 50 })).rejects.toThrow(/timed out/);
+  });
+
+  it('does not start the hook after the deadline elapsed while the module was still loading', async () => {
+    // A slow module load outlives the short deadline. Promise.race cannot cancel
+    // the import, but the not-yet-started hook must not run (its side effects
+    // would outlive the refused launch).
+    const root = mkdtempSync(join(tmpdir(), 'agent-runtime-late-hook-'));
+    roots.push(root);
+    const marker = join(root, 'hook-ran');
+    const file = join(root, 'hook.mjs');
+    writeFileSync(file, [
+      'await new Promise(resolve => setTimeout(resolve, 150));',
+      `import { writeFileSync as write } from 'node:fs';`,
+      `export function beforeAgentSpawn() { write(${JSON.stringify(marker)}, '1'); return { bin:'/bin/w', args:[], cwd:'/', env:{} }; }`,
+      '',
+    ].join('\n'));
+    await expect(resolveAgentRuntime(file, launch, { timeoutMs: 40 })).rejects.toThrow(/timed out/);
+    // Wait well past the delayed load so the continuation would have run the hook.
+    await new Promise(resolve => setTimeout(resolve, 350));
+    expect(existsSync(marker)).toBe(false);
   });
 
   it('returns its own env and args so later stamping cannot leak into the plugin', async () => {
@@ -344,6 +366,28 @@ describe('runtime plugin persistent-pane stamp', () => {
     expect(readRuntimePluginStamp(dataDir, '../evil')).toBe(RUNTIME_PLUGIN_STAMP_UNREADABLE);
     expect(() => writeRuntimePluginStamp(dataDir, '../evil', 'fp')).toThrow(/Invalid runtime plugin stamp session id/);
     expect(() => writeRuntimePluginStamp(dataDir, 'a/b', 'fp')).toThrow();
+  });
+
+  it('forces cold start for a pending generation even after the plugin is switched off', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-pending-'));
+    roots.push(dataDir);
+    markRuntimePluginStampPending(dataDir, 's1');
+    const stamp = readRuntimePluginStamp(dataDir, 's1');
+    expect(stamp).toBe(RUNTIME_PLUGIN_STAMP_PENDING);
+    // A pane created during this generation is unconfirmed: cold regardless of
+    // the current plugin switch or whether a fingerprint is now readable.
+    expect(runtimePluginRequiresColdStart(stamp, undefined, false)).toBe(true);
+    expect(runtimePluginRequiresColdStart(stamp, 'fp', true)).toBe(true);
+    // Successful finalize with a plugin replaces pending with the fingerprint.
+    writeRuntimePluginStamp(dataDir, 's1', 'fp');
+    expect(readRuntimePluginStamp(dataDir, 's1')).toBe('fp');
+    expect(runtimePluginRequiresColdStart('fp', 'fp', true)).toBe(false);
+    // Successful plain launch removes pending; a genuinely absent stamp then
+    // permits the historical no-plugin reattach.
+    markRuntimePluginStampPending(dataDir, 's2');
+    writeRuntimePluginStamp(dataDir, 's2', undefined);
+    expect(readRuntimePluginStamp(dataDir, 's2')).toBeUndefined();
+    expect(runtimePluginRequiresColdStart(undefined, undefined, false)).toBe(false);
   });
 });
 
@@ -554,6 +598,18 @@ describe('freezeRuntimeHostEnv', () => {
   it('keeps the routing subset inside the host control contract', () => {
     const control = new Set<string>([...BOTMUX_INJECTED_ENV_KEYS, ...WORKFLOW_WORKER_ENV_KEYS]);
     expect(RUNTIME_ROUTING_ENV_KEYS.filter(key => !control.has(key))).toEqual([]);
+  });
+
+  it('restores the per-spawn Pi submit-ready nonce even when an allowlist drops it', () => {
+    // Without the nonce the Pi extension cannot emit the submit-ready marker and
+    // the first prompt stays queued indefinitely. It is a non-secret, per-launch
+    // readiness token, so it is unconditionally re-pinned like the routing keys.
+    const hostWithPi = { ...host, BOTMUX_PI_SUBMIT_READY_NONCE: 'abc123nonce' };
+    const frozen = freezeRuntimeHostEnv({ PATH: '/sandbox/bin' }, hostWithPi);
+    expect(frozen.BOTMUX_PI_SUBMIT_READY_NONCE).toBe('abc123nonce');
+    // A plugin that keeps the key cannot forge a different value.
+    const forged = freezeRuntimeHostEnv({ BOTMUX_PI_SUBMIT_READY_NONCE: 'evil' }, hostWithPi);
+    expect(forged.BOTMUX_PI_SUBMIT_READY_NONCE).toBe('abc123nonce');
   });
 
   it('real git resolves the rebuilt host author over a forged legacy channel', () => {

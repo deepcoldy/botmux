@@ -27,15 +27,16 @@ describe('runtime plugin persistent-pane wiring', () => {
     expect(helperBody).toMatch(/if \(willReattachPersistent\)\s*\{\s*throw\b/);
   });
 
-  // 源码结构护栏(K2)：戳的写入时机是持久状态语义的一部分——新鲜启动前先清旧戳（启动中途失败
-  // 时下次必须冷启），backend.spawn 成功后才写新指纹；reattach 路径两者都不动。
-  it('clears the stamp before a fresh launch and records it only after spawn, never on reattach', () => {
-    const clear = worker.indexOf('if (!willReattachPersistent) writeRuntimePluginStamp(');
+  // 源码结构护栏(K2)：戳的写入时机是持久状态语义的一部分——新鲜启动在创建窗格前先写
+  // PENDING（启动中途失败/清理失败时下次必须冷启，即便插件已关），backend.spawn 成功后
+  // 才定稿指纹；reattach 路径两者都不动。
+  it('marks the stamp pending before a fresh launch and finalizes it only after spawn, never on reattach', () => {
+    const pending = worker.indexOf('if (!willReattachPersistent) markRuntimePluginStampPending(');
     const resolve = worker.indexOf('resolveAgentRuntime(');
     const spawn = worker.indexOf('backend.spawn(spawnBin, spawnArgs');
     const write = worker.indexOf('writeRuntimePluginStamp(config.session.dataDir, cfg.sessionId, runtimeFingerprint)');
-    expect(clear).toBeGreaterThan(-1);
-    expect(resolve).toBeGreaterThan(clear);
+    expect(pending).toBeGreaterThan(-1);
+    expect(resolve).toBeGreaterThan(pending);
     expect(spawn).toBeGreaterThan(resolve);
     expect(write).toBeGreaterThan(spawn);
     // The final write sits in the `if (!willReattachPersistent)` publication block.

@@ -149,6 +149,10 @@ export const RUNTIME_ROUTING_ENV_KEYS: readonly string[] = [
   'BOTMUX_WORKFLOW_NODE_ID',
   'BOTMUX_WORKFLOW_NODE_SESSION',
   'BOTMUX_V3_GOAL',
+  // Per-spawn, non-secret Pi startup proof nonce. An allowlist plugin that
+  // withholds it leaves the Pi extension unable to emit the submit-ready marker,
+  // so the first prompt stays queued forever; restore it like the routing keys.
+  'BOTMUX_PI_SUBMIT_READY_NONCE',
 ];
 const ROUTING_KEYS = new Set(RUNTIME_ROUTING_ENV_KEYS);
 
@@ -160,27 +164,44 @@ function validEnvKey(key: string): boolean {
   return key.length > 0 && !key.includes('=') && !hasNul(key);
 }
 
-function withTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`Runtime plugin hook timed out after ${timeoutMs}ms; launch refused`)), timeoutMs);
-    timer.unref?.();
-  });
-  return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
-}
-
 export async function resolveAgentRuntime(
   modulePath: string,
   launch: Launch,
   options: { timeoutMs?: number } = {},
 ): Promise<ResolvedRuntimeCommand> {
-  // One deadline covers loading (including module top-level await) and the hook.
-  const { plan, loadedFingerprint } = await withTimeout((async () => {
-    const { fingerprint, mod } = await loadRuntimePluginModule(modulePath);
-    const { beforeAgentSpawn } = mod;
-    if (typeof beforeAgentSpawn !== 'function') throw new Error('Missing beforeAgentSpawn hook');
-    return { plan: await (beforeAgentSpawn as BeforeAgentSpawn)(launch), loadedFingerprint: fingerprint };
-  })(), options.timeoutMs ?? RUNTIME_PLUGIN_HOOK_TIMEOUT_MS);
+  const timeoutMs = options.timeoutMs ?? RUNTIME_PLUGIN_HOOK_TIMEOUT_MS;
+  const timeoutMessage = `Runtime plugin timed out after ${timeoutMs}ms; launch refused`;
+  // The deadline covers module loading (including top-level await) and the hook.
+  // `deadlineFired` is read by the load continuation so a hook whose load only
+  // finished after the deadline never starts (Promise.race cannot cancel it).
+  let deadlineFired = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      deadlineFired = true;
+      reject(new Error(timeoutMessage));
+    }, timeoutMs);
+    timer.unref?.();
+  });
+
+  let result: { plan: Command; loadedFingerprint: string | undefined };
+  try {
+    const work = (async (): Promise<{ plan: Command; loadedFingerprint: string | undefined }> => {
+      const { fingerprint, mod } = await loadRuntimePluginModule(modulePath);
+      if (deadlineFired) throw new Error(timeoutMessage);
+      const { beforeAgentSpawn } = mod;
+      if (typeof beforeAgentSpawn !== 'function') throw new Error('Missing beforeAgentSpawn hook');
+      const plan = await (beforeAgentSpawn as BeforeAgentSpawn)(launch);
+      return { plan, loadedFingerprint: fingerprint };
+    })();
+    // `work` keeps a rejection handler via the race even if the deadline wins,
+    // so a later post-deadline rejection does not become unhandled.
+    result = await Promise.race([work, deadline]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+
+  const { plan, loadedFingerprint } = result;
   if (!plan || typeof plan.bin !== 'string' || !isAbsolute(plan.bin) || hasNul(plan.bin)
     || typeof plan.cwd !== 'string' || !isAbsolute(plan.cwd) || hasNul(plan.cwd)
     || !Array.isArray(plan.args)
@@ -220,6 +241,15 @@ export function runtimePluginFingerprint(modulePath: string): string | undefined
  */
 export const RUNTIME_PLUGIN_STAMP_UNREADABLE = '\u0000runtime-plugin-stamp-unreadable';
 
+/**
+ * A fresh generation has started but has not yet published its final fingerprint
+ * (the pane may already exist). If the launch fails or best-effort pane cleanup
+ * cannot kill that pane, this marker survives and must force a cold start on the
+ * next attempt — even after the operator switches the plugin off, because the
+ * surviving pane may still run a wrapper. Never a legal sha256 hex fingerprint.
+ */
+export const RUNTIME_PLUGIN_STAMP_PENDING = '\u0000runtime-plugin-stamp-pending';
+
 function assertSafeSessionSegment(sessionId: string): void {
   // Session ids are randomUUIDs in the plugin launch path; reject anything that
   // could escape the sessions/ stamp directory or be a path traversal.
@@ -251,9 +281,22 @@ export function readRuntimePluginStamp(dataDir: string, sessionId: string): stri
       : RUNTIME_PLUGIN_STAMP_UNREADABLE;
   }
   const trimmed = raw.trim();
-  // We only ever write a 64-hex fingerprint or remove the file, so blank content
-  // is corruption/tampering, not an intentional empty record.
+  // We only ever write a 64-hex fingerprint, the pending sentinel, or remove the
+  // file, so blank content is corruption/tampering, not an intentional record.
   return trimmed || RUNTIME_PLUGIN_STAMP_UNREADABLE;
+}
+
+/**
+ * Mark a fresh generation as not-yet-confirmed BEFORE the pane is created. This
+ * replaces the old "delete the stamp up front" behaviour, which could leave a
+ * plugin-wrapped pane with no stamp when a later publication failed and pane
+ * cleanup was best-effort; deleting the stamp then let a plugin-disabled restart
+ * reattach it as a plain pane.
+ */
+export function markRuntimePluginStampPending(dataDir: string, sessionId: string): void {
+  const path = runtimePluginStampPath(dataDir, sessionId);
+  mkdirSync(join(dataDir, 'sessions'), { recursive: true, mode: 0o700 });
+  writeFileAtomic0600(path, RUNTIME_PLUGIN_STAMP_PENDING);
 }
 
 /** Record which plugin a freshly launched generation ran under (none removes it). */
@@ -272,12 +315,13 @@ export function writeRuntimePluginStamp(dataDir: string, sessionId: string, fing
 /**
  * A surviving persistent pane may be reattached only when it was launched
  * under the same plugin state as configured now: same fingerprint, or no
- * plugin on either side. An unreadable/corrupt stamp or an unreadable plugin
- * cannot be confirmed, so it always forces a cold start — even when the plugin
- * has since been switched off (the pane may still run the old wrapper).
+ * plugin on either side. A pending generation, an unreadable/corrupt stamp, or
+ * an unreadable plugin cannot be confirmed, so each always forces a cold start
+ * — even when the plugin has since been switched off (the pane may still run
+ * the old wrapper).
  */
 export function runtimePluginRequiresColdStart(stamp: string | undefined, fingerprint: string | undefined, active: boolean): boolean {
-  if (stamp === RUNTIME_PLUGIN_STAMP_UNREADABLE) return true;
+  if (stamp === RUNTIME_PLUGIN_STAMP_UNREADABLE || stamp === RUNTIME_PLUGIN_STAMP_PENDING) return true;
   if (!active) return stamp !== undefined;
   return fingerprint === undefined || stamp !== fingerprint;
 }
