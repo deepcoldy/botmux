@@ -158,8 +158,9 @@ export interface ObserveSession {
   phase: ObservePhase;
   queued: ObserveQueued;
   /** Per-session pending input queue state. Reports `unknown` (never `0`)
-   *  whenever queue telemetry is unavailable (failed probe, closed/dormant/
-   *  parked session, unreported worker, or older daemon). */
+   *  whenever queue telemetry is unavailable (failed probe, closed/parked
+   *  session, unreported worker, or older daemon). Dormant sessions stay unknown
+   *  except for a daemon-owned pendingRepo opening whose count is explicit. */
   queue: ObserveQueueState;
   /** True while a live worker owns input its CLI has not accepted yet. This is
    * orthogonal to `queued`, which retains its parked-session/liveness meaning. */
@@ -402,7 +403,9 @@ export function normalizeSessionRow(
     backend.adoptCliPid = row.adoptCliPid;
   }
 
-  const queue: ObserveQueueState = hasRuntimeFacts && liveness === 'alive'
+  // Pending-repo input is daemon-owned and can be known before a worker exists.
+  // Other dormant/parked/closed sessions retain the conservative unknown gate.
+  const queue: ObserveQueueState = hasRuntimeFacts && (liveness === 'alive' || row.pendingRepo === true)
     ? normalizeSessionQueueState(row.queueState)
     : UNKNOWN_OBSERVE_QUEUE_STATE;
 

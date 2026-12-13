@@ -5302,6 +5302,9 @@ let cliSubmissionInFlight: {
 let publishedCliInputBacklog: string | undefined;
 /** Last `worker_queue_state` sent; undefined until module init completes. */
 let publishedWorkerQueueState: string | undefined;
+/** Last daemon queue handoff whose message/raw handler has fully completed.
+ *  Included in reports and dedupe keys so even an unchanged 0 can acknowledge it. */
+let lastCompletedQueueHandoffId: string | undefined;
 /** An init prompt exists but spawn/RPC policy has not yet established whether
  * it is argv-baked, RPC-owned, or queued. Concurrent follow-ups may enter the
  * queue during async init, but must not flush ahead of this first turn. */
@@ -9854,6 +9857,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         ? () => {
             sendToPty(msg.followUpContent!, msg.followUpTurnId, {
               codexAppInput: msg.followUpCodexAppInput,
+              ...(msg.followUpEnqueuedAt !== undefined ? { enqueuedAt: msg.followUpEnqueuedAt } : {}),
               ...(msg.turnCallerOpenId ? { turnCallerOpenId: msg.turnCallerOpenId } : {}),
             });
             log(`Enqueued follow-up after raw input (${msg.followUpContent!.length} chars)`);
@@ -58799,7 +58803,7 @@ function publishCliInputBacklog(): void {
 type WorkerQueueState = Omit<Extract<WorkerToDaemon, { type: 'worker_queue_state' }>, 'type'>;
 
 function workerQueueStateKey(state: WorkerQueueState): string {
-  return `${state.pendingCount}:${state.oldestEnqueuedAt ?? 'null'}`;
+  return `${state.pendingCount}:${state.oldestEnqueuedAt ?? 'null'}:${state.queueHandoffId ?? ''}`;
 }
 
 function workerQueueState(): WorkerQueueState {
@@ -58820,11 +58824,16 @@ function workerQueueState(): WorkerQueueState {
   return {
     pendingCount,
     oldestEnqueuedAt: pendingCount > 0 ? oldestEnqueuedAt : null,
+    ...(lastCompletedQueueHandoffId ? { queueHandoffId: lastCompletedQueueHandoffId } : {}),
   };
 }
 
 function publishWorkerQueueState(): void {
-  if (!sessionId) return;
+  // Until init has materialized its opening/recovered/predecessor inputs, the
+  // three arrays are not authoritative. Stay silent so observe reports unknown
+  // instead of a false known-empty queue throughout a slow spawn. The 1s timer
+  // remains the fallback and starts publishing as soon as materialization ends.
+  if (!sessionId || !initPromptMaterialized) return;
   const state = workerQueueState();
   const key = workerQueueStateKey(state);
   if (key === publishedWorkerQueueState) return;
@@ -60374,7 +60383,6 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       else delete process.env[WORKFLOW_NODE_SESSION_ENV];
       captureTurnFailureDiagnostics = msg.captureTurnFailureDiagnostics === true;
       initializeWorkerSessionContract(msg);
-      if (typeof publishWorkerQueueState === 'function' && publishedWorkerQueueState !== undefined) publishWorkerQueueState();
       if (ordinaryImTurnId) {
         const duplicateState = receiveOrdinaryImTurn(ordinaryImTurnId);
         // Receipt is the daemon ↔ worker transport boundary. Publish it before
@@ -60766,6 +60774,9 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         const recoveredAcceptedInputs = recoveredAcceptedEntries
           .map(entry => ({
             content: entry.content,
+            ...(typeof entry.enqueuedAt === 'number' && Number.isFinite(entry.enqueuedAt) && entry.enqueuedAt >= 0
+              ? { enqueuedAt: entry.enqueuedAt }
+              : {}),
             turnId: entry.turnId,
             replyTurnId: entry.replyTurnId,
             dispatchAttempt: entry.dispatchAttempt,
@@ -61187,6 +61198,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         if (!initialTurnCancelled && msg.reconcileQueuedActivation?.evidenceRequired && msg.queuedActivationToken) {
           const item: PendingCliInput = {
             content: msg.reconcileQueuedActivation.submittedText ?? '',
+            ...(msg.enqueuedAt !== undefined ? { enqueuedAt: msg.enqueuedAt } : {}),
             turnId: msg.reconcileQueuedActivation.turnId,
             ...(msg.reconcileQueuedActivation.dispatchAttempt !== undefined
               ? { dispatchAttempt: msg.reconcileQueuedActivation.dispatchAttempt }
@@ -61730,6 +61742,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         }
         enqueueMessage();
       }
+      if (msg.queueHandoffId) {
+        lastCompletedQueueHandoffId = msg.queueHandoffId;
+        publishWorkerQueueState();
+      }
       break;
     }
 
@@ -62094,6 +62110,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     }
 
     case 'raw_input': {
+      try {
       if (!(typeof msg.enqueuedAt === 'number' && Number.isFinite(msg.enqueuedAt) && msg.enqueuedAt >= 0)) {
         msg.enqueuedAt = Date.now();
       }
@@ -62122,6 +62139,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           if (msg.followUpContent) {
             sendToPty(msg.followUpContent, msg.followUpTurnId, {
               codexAppInput: msg.followUpCodexAppInput,
+              ...(msg.followUpEnqueuedAt !== undefined ? { enqueuedAt: msg.followUpEnqueuedAt } : {}),
               trustedController: msg.trustedController,
               ...(msg.mojoLivePatch ? { mojoLivePatch: msg.mojoLivePatch } : {}),
             });
@@ -62129,6 +62147,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         };
         const item: PendingCliInput = {
           content: msg.content,
+          ...(msg.enqueuedAt !== undefined ? { enqueuedAt: msg.enqueuedAt } : {}),
           ...(msg.turnId ? { turnId: msg.turnId } : {}),
           ...(msg.queuedActivationToken ? { queuedActivationToken: msg.queuedActivationToken } : {}),
         };
@@ -62155,6 +62174,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         if (msg.followUpContent) {
           sendToPty(msg.followUpContent, msg.followUpTurnId, {
             codexAppInput: msg.followUpCodexAppInput,
+            ...(msg.followUpEnqueuedAt !== undefined ? { enqueuedAt: msg.followUpEnqueuedAt } : {}),
             trustedController: msg.trustedController,
             ...(msg.mojoLivePatch ? { mojoLivePatch: msg.mojoLivePatch } : {}),
           });
@@ -62247,6 +62267,12 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         if (startupInputGateHolds) void flushPending();
       } else {
         await deliverRawInput(msg);
+      }
+      } finally {
+        if (msg.queueHandoffId) {
+          lastCompletedQueueHandoffId = msg.queueHandoffId;
+          publishWorkerQueueState();
+        }
       }
       break;
     }

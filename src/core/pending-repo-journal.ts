@@ -107,6 +107,7 @@ export function restoreQueuedActivationRawInput(ds: DaemonSession): void {
   const raw = ds.session.queuedActivationRawInput;
   if (raw === undefined) return;
   ds.pendingRawInput = raw;
+  ds.pendingRawInputEnqueuedAt = undefined;
   ds.pendingRawTurnId = ds.session.queuedActivationRawTurnId ?? ds.session.queuedActivationTurnId;
 }
 
@@ -115,7 +116,9 @@ export function restorePendingRepoRuntime(ds: DaemonSession): boolean {
   if (!setup || ds.session.queuedActivationPending) return false;
   ds.pendingRepo = true;
   ds.pendingPrompt = setup.prompt;
+  ds.pendingPromptEnqueuedAt = undefined;
   ds.pendingRawInput = setup.rawInput;
+  ds.pendingRawInputEnqueuedAt = undefined;
   ds.pendingCodexAppText = setup.codexAppText;
   ds.pendingAcceptedInput = setup.acceptedInput ? structuredClone(setup.acceptedInput) : undefined;
   if (ds.pendingAcceptedInput) ds.pendingTrustedCaller = ds.pendingAcceptedInput.trustedCaller;

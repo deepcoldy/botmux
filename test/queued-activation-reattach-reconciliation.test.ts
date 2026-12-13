@@ -711,8 +711,17 @@ describe('Worker tail isolation, reattach type-ahead gate, Case B settlement, an
       finalHandoffAdmissionEnabled: false,
       finalHandoffAdmissions: new Set(),
       pendingMessages: [],
+      pendingAdoptMessages: [],
+      pendingRawInputs: [],
+      sessionId: 'sess_queue_handoff',
+      initPromptMaterialized: true,
+      publishedWorkerQueueState: '',
+      lastCompletedQueueHandoffId: undefined,
       ordinaryImTurnDedupe: { release: vi.fn() },
     };
+    scope.workerQueueStateKey = loadWorkerFunction('workerQueueStateKey', scope);
+    scope.workerQueueState = loadWorkerFunction('workerQueueState', scope);
+    scope.publishWorkerQueueState = loadWorkerFunction('publishWorkerQueueState', scope);
     const handleMessage = loadWorkerMessageHandler('message', scope);
 
     // Cross-principal promoted tail message MUST NOT be rejected or call markNewTurn
@@ -721,12 +730,17 @@ describe('Worker tail isolation, reattach type-ahead gate, Case B settlement, an
       content: 'tail from user B',
       turnId: 'om_turn_tail_2',
       queuedActivationToken: 'tok-tail-2',
+      queueHandoffId: 'handoff-tail-2',
       trustedCaller: userB,
     });
     expect(rejectOrdinaryImTurn).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'turn_input_rejected' }));
     expect(markNewTurn).not.toHaveBeenCalled();
     expect(beginTurn).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledWith({
+      type: 'worker_queue_state', pendingCount: 0, oldestEnqueuedAt: null,
+      queueHandoffId: 'handoff-tail-2',
+    });
     expect(sendToPty).toHaveBeenCalledWith(
       'tail from user B',
       'om_turn_tail_2',

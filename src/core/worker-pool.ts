@@ -23409,6 +23409,7 @@ function acceptCodexAppDispatch(
   ds: DaemonSession,
   payload: {
     content: string;
+    enqueuedAt?: number;
     codexAppInput?: CodexAppTurnInput;
     replyTurnId?: string;
     replyTarget?: FrozenSessionReplyTarget;
@@ -23455,6 +23456,10 @@ function acceptCodexAppDispatch(
       ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
       ...(payload.linkRefMode ? { linkRefMode: payload.linkRefMode } : {}),
       content: payload.content,
+      ...(typeof payload.enqueuedAt === 'number'
+        && Number.isFinite(payload.enqueuedAt) && payload.enqueuedAt >= 0
+        ? { enqueuedAt: payload.enqueuedAt }
+        : {}),
       ...(payload.codexAppInput ? { codexAppInput: payload.codexAppInput } : {}),
       ...(vcMeetingImTurnOrigin ? { vcMeetingImTurnOrigin } : {}),
     },
@@ -24856,6 +24861,10 @@ function sendWorkerInputUnmetered(
     ds,
     {
       content: normalized.content,
+      ...(typeof normalized.enqueuedAt === 'number'
+        && Number.isFinite(normalized.enqueuedAt) && normalized.enqueuedAt >= 0
+        ? { enqueuedAt: normalized.enqueuedAt }
+        : {}),
       ...(codexAppInput ? { codexAppInput } : {}),
       ...(replyTurnId ? { replyTurnId } : {}),
       replyTarget: replyContext.target,
@@ -25482,6 +25491,7 @@ export function promoteQueuedActivationTail(
   }));
   const priorLedger = ds.session.codexAppDispatchLedger?.map(entry => ({ ...entry }));
   const priorPendingPrompt = ds.pendingPrompt;
+  const priorPendingPromptEnqueuedAt = ds.pendingPromptEnqueuedAt;
   const priorInitialStartPending = ds.initialStartPending;
   const priorQueued = ds.session.queued;
   const token = randomUUID();
@@ -25547,6 +25557,7 @@ export function promoteQueuedActivationTail(
     ds.session.queuedActivationTail = undefined;
   }
   ds.pendingPrompt = exactInput.content;
+  ds.pendingPromptEnqueuedAt = head.enqueuedAt;
   ds.initialStartPending = true;
 
   let codexAppDispatchId: string | undefined;
@@ -25555,6 +25566,10 @@ export function promoteQueuedActivationTail(
       ds,
       {
         content: exactInput.content,
+        ...(typeof exactInput.enqueuedAt === 'number'
+          && Number.isFinite(exactInput.enqueuedAt) && exactInput.enqueuedAt >= 0
+          ? { enqueuedAt: exactInput.enqueuedAt }
+          : {}),
         ...(codexAppInput ? { codexAppInput } : {}),
         queuedActivationToken: token,
         replyTarget: replyContext.target,
@@ -25588,6 +25603,7 @@ export function promoteQueuedActivationTail(
     ds.session.queuedActivationTail = priorTail;
     ds.session.codexAppDispatchLedger = priorLedger;
     ds.pendingPrompt = priorPendingPrompt;
+    ds.pendingPromptEnqueuedAt = priorPendingPromptEnqueuedAt;
     ds.initialStartPending = priorInitialStartPending;
     ds.session.queued = priorQueued;
     logger.error(
@@ -25601,6 +25617,9 @@ export function promoteQueuedActivationTail(
   if (head.explicitMention !== undefined) recordTurnExplicitMention(ds, head.turnId, head.explicitMention);
 
   finishPreparedInputTitle(ds, promotedTitleUpdate);
+  const queueHandoffId = opts.send === false ? undefined : randomUUID();
+  if (queueHandoffId) ds.queueHandoff = { id: queueHandoffId, worker: ds.worker! };
+  else ds.queueHandoff = undefined;
   publishQueuedActivationStatePatch(ds);
   if (opts.send === false) return true;
   try {
@@ -25646,6 +25665,7 @@ export function promoteQueuedActivationTail(
         ? { turnCallerOpenId: exactInput.trustedCaller.requestUserOpenId }
         : {}),
       queuedActivationToken: token,
+      ...(queueHandoffId ? { queueHandoffId } : {}),
       ...(typeof head.enqueuedAt === 'number' && Number.isFinite(head.enqueuedAt) && head.enqueuedAt >= 0
         ? { enqueuedAt: head.enqueuedAt }
         : {}),
@@ -26110,6 +26130,7 @@ export function settleOfflineReconciledQueuedActivation(
     }
     ds.hasHistory = true;
     ds.pendingRawInput = undefined;
+    ds.pendingRawInputEnqueuedAt = undefined;
     ds.pendingRawTurnId = undefined;
     publishQueuedActivationStatePatch(ds);
     settledAny = true;
@@ -28285,6 +28306,7 @@ function forkWorkerPrepared(
       }
     : undefined;
   const priorPendingRawInput = ds.pendingRawInput;
+  const priorPendingRawInputEnqueuedAt = ds.pendingRawInputEnqueuedAt;
   const priorPendingRawTurnId = ds.pendingRawTurnId;
   const priorInitialStartPending = ds.initialStartPending;
   const priorInitialStartClaimToken = ds.initialStartClaimToken;
@@ -28694,6 +28716,7 @@ function forkWorkerPrepared(
   if (queuedForkSnapshot) {
     ds.session.queuedActivationInput = {
       content: prompt,
+      ...(initEnqueuedAt !== undefined ? { enqueuedAt: initEnqueuedAt } : {}),
       ...(promptCodexAppInput ? { codexAppInput: promptCodexAppInput } : {}),
       ...(promptPayload.linkRefs ? { linkRefs: promptPayload.linkRefs } : {}),
       // R4-B1: preserve the frozen steer authorization when re-parking N+1 behind
@@ -28717,6 +28740,7 @@ function forkWorkerPrepared(
         ds,
         {
           content: prompt,
+          ...(initEnqueuedAt !== undefined ? { enqueuedAt: initEnqueuedAt } : {}),
           ...(promptCodexAppInput ? { codexAppInput: promptCodexAppInput } : {}),
           ...(queuedActivationToken ? { queuedActivationToken } : {}),
           ...(initReplyTurnId ? { replyTurnId: initReplyTurnId } : {}),
@@ -29348,6 +29372,7 @@ function forkWorkerPrepared(
   }
   if (reconcileQueuedActivation) {
     ds.pendingRawInput = undefined;
+    ds.pendingRawInputEnqueuedAt = undefined;
     ds.pendingRawTurnId = undefined;
   }
   ds.protectedLoopbackProxyAttestation = protectedLoopbackProxyAttestation;
@@ -29432,6 +29457,7 @@ function forkWorkerPrepared(
       rollbackWorkerForkPreInit(ds, queuedForkSnapshot, acceptedForkDispatch);
       if (!queuedForkSnapshot) {
         ds.pendingRawInput = priorPendingRawInput;
+        ds.pendingRawInputEnqueuedAt = priorPendingRawInputEnqueuedAt;
         ds.pendingRawTurnId = priorPendingRawTurnId;
         if (!ds.worker && !ds.quarantinedActivationTailPromotion && ds.session.queuedActivationPending) {
           ds.initialStartPending = false;
@@ -32499,7 +32525,15 @@ function setupWorkerHandlers(
           recordWorkerQueueState(worker, {
             pendingCount: msg.pendingCount,
             oldestEnqueuedAt: msg.oldestEnqueuedAt,
+            ...(msg.queueHandoffId ? { queueHandoffId: msg.queueHandoffId } : {}),
           });
+          if (msg.queueHandoffId && ds.queueHandoff?.worker === worker
+            && ds.queueHandoff.id === msg.queueHandoffId) {
+            // The awaited transfer is now represented by the worker's report.
+            // Do not retain its id: an older async handoff may finish later with
+            // a different id while still reporting the current queue contents.
+            ds.queueHandoff = undefined;
+          }
         }
         break;
       }
@@ -34147,7 +34181,9 @@ function setupWorkerHandlers(
         // above may clear it. Otherwise prompt_ready merely observes the CLI.
         if (ds.pendingRawInput && ds.worker && !ds.worker.killed) {
           const rawInput = ds.pendingRawInput;
+          const rawEnqueuedAt = ds.pendingRawInputEnqueuedAt;
           ds.pendingRawInput = undefined;
+          ds.pendingRawInputEnqueuedAt = undefined;
           const rawTurnId = ds.pendingRawTurnId;
           ds.pendingRawTurnId = undefined;
           // Input buffered while the repo card was pending rides on the SAME
@@ -34157,6 +34193,8 @@ function setupWorkerHandlers(
           // enqueues followUpContent only after the Enter landed.
           const followUp = ds.pendingFollowUpInput;
           ds.pendingFollowUpInput = undefined;
+          const queueHandoffId = randomUUID();
+          ds.queueHandoff = { id: queueHandoffId, worker };
           const followUpCodexAppInput = followUp?.codexAppInputGateFrozen
             ? followUp.codexAppInput
             : codexAppInputForSession(ds, followUp?.codexAppInput);
@@ -34187,6 +34225,8 @@ function setupWorkerHandlers(
               const sentFollowUp = sendWorkerSessionInput(ds, {
                 type: 'message',
                 content: followUp.cliInput,
+                ...(followUp.enqueuedAt !== undefined ? { enqueuedAt: followUp.enqueuedAt } : {}),
+                queueHandoffId,
                 ...(trustedSessionController(ds)
                   ? { trustedController: trustedSessionController(ds) }
                   : {}),
@@ -34206,6 +34246,7 @@ function setupWorkerHandlers(
                 `[${t}] Skipped already-submitted pending raw input after prompt_ready `
                 + `(turn=${effectiveRawTurnId?.substring(0, 16) ?? '-'}, phase=${rawContract.phase ?? '-'})`,
               );
+              if (!followUp && ds.queueHandoff?.id === queueHandoffId) ds.queueHandoff = undefined;
               if (rawAction === 'reconcile_already_submitted' && ds.session.queuedActivationToken) {
                 // Run bundled followUp inside onAcceptedInput: strictly AFTER the
                 // SQLite journal clear succeeds (never on SQLite error) and
@@ -34227,6 +34268,8 @@ function setupWorkerHandlers(
               const sentRaw = sendWorkerSessionInput(ds, {
                 type: 'raw_input',
                 content: rawInput,
+                ...(rawEnqueuedAt !== undefined ? { enqueuedAt: rawEnqueuedAt } : {}),
+                queueHandoffId,
                 ...(trustedSessionController(ds)
                   ? { trustedController: trustedSessionController(ds) }
                   : {}),
@@ -34236,6 +34279,7 @@ function setupWorkerHandlers(
                 ...(mojoLivePatchForSession(ds) ?? {}),
                 ...(effectiveRawTurnId ? { turnId: effectiveRawTurnId } : {}),
                 followUpContent: followUp?.cliInput,
+                ...(followUp?.enqueuedAt !== undefined ? { followUpEnqueuedAt: followUp.enqueuedAt } : {}),
                 ...(followUp?.turnId ? { followUpTurnId: followUp.turnId } : {}),
                 ...(followUpCodexAppInput ? { followUpCodexAppInput } : {}),
                 ...(ds.session.queuedActivationToken

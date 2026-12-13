@@ -494,6 +494,96 @@ describe('session-queue-state + dashboard-rows + normalizeSessionRow', () => {
     expect(afterClear.queue).toEqual(UNKNOWN_OBSERVE_QUEUE_STATE);
   });
 
+  it('counts daemon-owned prompt, raw and bundled follow-up entries with their earliest timestamps', () => {
+    const worker = makeFakeWorker(2101);
+    const tPrompt = 1_700_000_001_000;
+    const tRaw = 1_700_000_002_000;
+    const tFollowUp = 1_700_000_003_000;
+    const ds = makeDaemonSession({
+      worker,
+      pendingPrompt: 'opening behind repo selection',
+      pendingPromptEnqueuedAt: tPrompt,
+      pendingRawInput: '/compact',
+      pendingRawInputEnqueuedAt: tRaw,
+      pendingFollowUpInput: {
+        userPrompt: 'follow up', cliInput: 'wrapped follow up', enqueuedAt: tFollowUp,
+      },
+    });
+    // A live worker without a report still makes its own contribution unknown.
+    expect(composeSessionQueueState(ds)).toBeUndefined();
+
+    recordWorkerQueueState(worker, { pendingCount: 0, oldestEnqueuedAt: null });
+    expect(composeSessionQueueState(ds)).toEqual({
+      status: 'known', pendingCount: 3, oldestEnqueuedAt: tPrompt,
+    });
+
+    ds.pendingPrompt = undefined;
+    ds.pendingPromptEnqueuedAt = undefined;
+    ds.pendingRawInput = undefined;
+    ds.pendingRawInputEnqueuedAt = undefined;
+    ds.pendingFollowUpInput = undefined;
+    expect(composeSessionQueueState(ds)).toEqual({
+      status: 'known', pendingCount: 0, oldestEnqueuedAt: null,
+    });
+  });
+
+  it('does not double-count a live activation prompt mirror or hide an independent follow-up batch', () => {
+    const worker = makeFakeWorker(2201);
+    const tHead = 1_700_000_001_000;
+    const tTail = 1_700_000_002_000;
+    const ds = makeDaemonSession({
+      worker,
+      pendingPrompt: 'promoted head',
+      pendingPromptEnqueuedAt: tHead,
+      sessionOverrides: {
+        queuedActivationPending: true,
+        queuedActivationTail: [{
+          id: 'tail-live', order: 1, enqueuedAt: tTail,
+          userPrompt: 'remaining tail', cliInput: { content: 'remaining tail' }, turnId: 'om_tail_live',
+        }],
+      },
+    });
+    recordWorkerQueueState(worker, { pendingCount: 1, oldestEnqueuedAt: tHead });
+    expect(composeSessionQueueState(ds)).toEqual({
+      status: 'known', pendingCount: 2, oldestEnqueuedAt: tHead,
+    });
+
+    // This follower has not yet been folded into a durable tail entry. The
+    // mirror itself is worker-owned, so an unrepresented follower must not yield 1/0.
+    ds.pendingFollowUps = ['not folded yet'];
+    expect(composeSessionQueueState(ds)).toBeUndefined();
+  });
+
+  it('exposes a daemon-owned pendingRepo opening without a worker, but not a bare empty placeholder', () => {
+    const enqueuedAt = 1_700_000_001_000;
+    const pending = makeDaemonSession({
+      worker: null,
+      pendingRepo: true,
+      pendingPrompt: 'real opening',
+      pendingPromptEnqueuedAt: enqueuedAt,
+      lastScreenStatus: 'idle',
+    });
+    const observed = normalizeSessionRow(
+      composeRowFromActive(pending, { includeTokenUsage: false }) as unknown as RawSessionRow,
+      { observedAt: enqueuedAt + 1_000 },
+    );
+    expect(observed.liveness).toBe('not_running');
+    expect(observed.pendingRepo).toBe(true);
+    expect(observed.queue).toEqual({ status: 'known', pendingCount: 1, oldestEnqueuedAt: enqueuedAt });
+
+    const empty = makeDaemonSession({
+      worker: null,
+      pendingRepo: true,
+      pendingPrompt: '',
+      lastScreenStatus: 'idle',
+    });
+    expect(composeSessionQueueState(empty)).toBeUndefined();
+    expect(normalizeSessionRow(
+      composeRowFromActive(empty, { includeTokenUsage: false }) as unknown as RawSessionRow,
+      { observedAt: enqueuedAt + 1_000 },
+    ).queue).toEqual(UNKNOWN_OBSERVE_QUEUE_STATE);
+  });
+
   it('excludes cancelledActivationTurnIds tombstoned tail entries from count and oldest', () => {
     const worker = makeFakeWorker(6001);
     recordWorkerQueueState(worker, { pendingCount: 0, oldestEnqueuedAt: null });

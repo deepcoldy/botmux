@@ -5109,6 +5109,10 @@ export async function handleCommand(
                   ? [current.pendingCodexAppText ?? '', ...(current.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n')
                   : pendingPrompt || current.pendingFollowUps?.join('\n\n') || '',
                 cliInput: wrappedInput.content,
+                ...(typeof current.pendingPromptEnqueuedAt === 'number'
+                  && Number.isFinite(current.pendingPromptEnqueuedAt) && current.pendingPromptEnqueuedAt >= 0
+                  ? { enqueuedAt: current.pendingPromptEnqueuedAt }
+                  : {}),
                 ...((current.pendingFollowUpTurnIds?.at(-1) ?? current.pendingFollowUpTurnId)
                   ? { turnId: current.pendingFollowUpTurnIds?.at(-1) ?? current.pendingFollowUpTurnId }
                   : {}),
@@ -5144,7 +5148,15 @@ export async function handleCommand(
             }
             const forkAccepted = forkWorker(
               current,
-              pendingRawInput ? '' : (wrappedInput ?? ''),
+              pendingRawInput ? '' : wrappedInput
+                ? {
+                    ...wrappedInput,
+                    ...(typeof current.pendingPromptEnqueuedAt === 'number'
+                      && Number.isFinite(current.pendingPromptEnqueuedAt) && current.pendingPromptEnqueuedAt >= 0
+                      ? { enqueuedAt: current.pendingPromptEnqueuedAt }
+                      : {}),
+                  }
+                : '',
               !emptyStart && !pendingRawInput && pendingTurnId ? {
                 turnId: pendingTurnId,
                 ...(current.pendingTrustedCaller ? { trustedCaller: current.pendingTrustedCaller } : {}),
@@ -5165,6 +5177,7 @@ export async function handleCommand(
             if (emptyStart) markInitialUserTurnPending(current);
             publishAttentionPatch(current);
             current.pendingPrompt = undefined;
+            current.pendingPromptEnqueuedAt = undefined;
             current.pendingCodexAppText = undefined;
             current.pendingAcceptedInput = undefined;
             current.pendingCodexAppApplicationContext = undefined;

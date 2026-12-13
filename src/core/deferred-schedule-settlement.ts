@@ -118,6 +118,7 @@ function clearCancelledActivationJournal(ds: DaemonSession, turnIds: ReadonlySet
   ds.session.queuedActivationRawTurnId = undefined;
   ds.initialStartPending = false;
   ds.pendingPrompt = undefined;
+  ds.pendingPromptEnqueuedAt = undefined;
   return true;
 }
 
@@ -244,6 +245,7 @@ export function cancelPreReadyScheduledWorkers(
       // This prompt belongs to the cancelled scheduled opening itself, not to
       // unrelated queued work that would justify keeping a placeholder alive.
       ds.pendingPrompt = undefined;
+      ds.pendingPromptEnqueuedAt = undefined;
       ds.scheduledStagedInput = undefined;
     }
     const cleanupSnapshot = captureCancellationSnapshot(ds);
