@@ -485,9 +485,12 @@ function writePinnedAtomic(base: string, name: string, body: string): void {
       off += n;
     }
     try { fchmodSync(fd, 0o600); } catch { /* umask cannot widen 0600 */ }
-  } finally {
-    closeSync(fd);
+  } catch (error) {
+    try { closeSync(fd); } catch { /* best effort */ }
+    try { unlinkSync(tmpPath); } catch { /* best effort */ }
+    throw error;
   }
+  closeSync(fd);
   renameSync(tmpPath, join(base, name));
 }
 
