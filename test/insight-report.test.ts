@@ -622,6 +622,11 @@ describe('SafeInsightReport', () => {
     expect(buildSafeInsightConversation(query, { q: ' HEADWORDALPHA ' })).toMatchObject({
       total: 1, hasMore: false, messages: [preview],
     });
+    // The synthetic truncation ellipsis in the returned preview stays searchable:
+    // the haystack must union the preview text with the full search text.
+    expect(buildSafeInsightConversation(query, { q: '…' })).toMatchObject({
+      total: 1, messages: [preview],
+    });
     expect(buildSafeInsightConversation(query, { q: token })).toMatchObject({ total: 0, messages: [] });
     expect(buildSafeInsightConversation(query, { q: tail, maxTranscriptBytes: 1 })).toMatchObject({
       partial: true, total: 0, messages: [],

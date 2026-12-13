@@ -1019,7 +1019,10 @@ function buildConversationProjection(turns: TurnTimelineTurn[]): InsightConversa
 function conversationSearchText(message: InsightConversationMessage, promptSearchText?: string): string {
   const parts = [
     message.author,
-    promptSearchText ?? message.text,
+    // Search the full scrubbed prompt together with the displayed preview. The
+    // full text recovers words past the preview cut; the preview retains the
+    // synthetic truncation ellipsis that older searches could match.
+    ...(promptSearchText ? [promptSearchText, message.text] : [message.text]),
     message.role,
     message.severity,
     ...(message.tags ?? []),
