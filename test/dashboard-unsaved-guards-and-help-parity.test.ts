@@ -565,6 +565,251 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
     expectGuarded(win);
   });
 
+  it('RolesPage profile save: A→B→A after a pending save reconciles to the saved content, never stale OLD clean', async () => {
+    const BOT1 = 'cli_bot_1';
+    const BOT2 = 'cli_bot_2';
+    const PROFILE = 'team-default';
+    const OLD = 'aba old content';
+    const NEW = 'aba new saved content';
+    const win = createFakeWindow('#/roles/profile');
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('window', win);
+    vi.stubGlobal('location', win.location);
+    vi.stubGlobal('history', win.history);
+    vi.stubGlobal('document', { hidden: false, documentElement: { lang: '' }, addEventListener() {}, removeEventListener() {} });
+
+    const entryContent: Record<string, string> = { [BOT1]: OLD, [BOT2]: 'bot2 content' };
+    let resolveBot1Put: ((r: Response) => void) | undefined;
+    const bot1Put = new Promise<Response>(resolve => { resolveBot1Put = resolve; });
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === '/api/groups') {
+        return Response.json({ chats: [], bots: [{ larkAppId: BOT1, botName: 'Bot 1' }, { larkAppId: BOT2, botName: 'Bot 2' }] });
+      }
+      if (url === '/api/role-profiles') {
+        return Response.json({ profiles: [{ profileId: PROFILE, botCount: 2, updatedAt: '2026-12-13T08:00:00Z' }] });
+      }
+      if (url === `/api/role-profiles/${PROFILE}`) {
+        return Response.json({ entries: [
+          { profileId: PROFILE, larkAppId: BOT1, content: entryContent[BOT1], updatedAt: 't' },
+          { profileId: PROFILE, larkAppId: BOT2, content: entryContent[BOT2], updatedAt: 't' },
+        ] });
+      }
+      if (url === `/api/role-profiles/${PROFILE}/${BOT1}`) {
+        if (init?.method === 'PUT') return bot1Put;
+        return Response.json({ profileId: PROFILE, larkAppId: BOT1, content: entryContent[BOT1] });
+      }
+      if (url === `/api/role-profiles/${PROFILE}/${BOT2}`) {
+        return Response.json({ profileId: PROFILE, larkAppId: BOT2, content: entryContent[BOT2] });
+      }
+      return Response.json({ roles: [], profiles: [] });
+    }));
+
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(
+        Fragment, null, createElement(RolesPage, { tab: 'profiles' }), createElement(ConfirmModalRoot),
+      ));
+    });
+    await flushMicrotasks();
+
+    const root = renderer!.root;
+    const textarea = () => root.findByProps({ id: 'roles-profile-textarea' });
+    await act(async () => { root.find(node => node.props?.['data-profile-id'] === PROFILE).props.onClick(); });
+    await flushMicrotasks();
+    await act(async () => { root.find(node => node.props?.['data-profile-bot-id'] === BOT1).props.onClick(); });
+    await flushMicrotasks();
+    expect(textarea().props.value).toBe(OLD);
+
+    // Edit A and start a save whose PUT stays pending.
+    await act(async () => { textarea().props.onChange({ target: { value: NEW } }); });
+    await act(async () => { root.findByProps({ id: 'roles-profile-save' }).props.onClick(); });
+    await flushMicrotasks();
+
+    // A -> B (confirm the dirty discard), then B -> A before the PUT resolves.
+    await act(async () => { root.find(node => node.props?.['data-profile-bot-id'] === BOT2).props.onClick(); });
+    await act(async () => { clickDialogConfirm(root); });
+    await flushMicrotasks();
+    expect(textarea().props.value).toBe('bot2 content');
+    await act(async () => { root.find(node => node.props?.['data-profile-bot-id'] === BOT1).props.onClick(); });
+    await flushMicrotasks();
+    // The re-select GET raced the pending PUT and read the stale OLD value.
+    expect(textarea().props.value).toBe(OLD);
+    expectClean(win);
+
+    // The PUT now commits NEW on the server and its late response arrives.
+    await act(async () => {
+      entryContent[BOT1] = NEW;
+      resolveBot1Put!(Response.json({ ok: true }));
+    });
+    await flushMicrotasks(10);
+
+    // The editor must reconcile to the saved NEW and be clean — never OLD clean.
+    expect(textarea().props.value).toBe(NEW);
+    expectClean(win);
+  });
+
+  it('RolesPage profile save: an ABA re-select GET that resolves after the save is invalidated', async () => {
+    const BOT1 = 'cli_bot_1';
+    const BOT2 = 'cli_bot_2';
+    const PROFILE = 'team-default';
+    const OLD = 'aba old';
+    const NEW = 'aba new';
+    const win = createFakeWindow('#/roles/profile');
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('window', win);
+    vi.stubGlobal('location', win.location);
+    vi.stubGlobal('history', win.history);
+    vi.stubGlobal('document', { hidden: false, documentElement: { lang: '' }, addEventListener() {}, removeEventListener() {} });
+
+    const entryContent: Record<string, string> = { [BOT1]: OLD, [BOT2]: 'bot2' };
+    let resolvePut: ((r: Response) => void) | undefined;
+    const putP = new Promise<Response>(res => { resolvePut = res; });
+    let resolveStaleGet: ((r: Response) => void) | undefined;
+    const staleGetP = new Promise<Response>(res => { resolveStaleGet = res; });
+    let bot1Gets = 0;
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === '/api/groups') {
+        return Response.json({ chats: [], bots: [{ larkAppId: BOT1, botName: 'B1' }, { larkAppId: BOT2, botName: 'B2' }] });
+      }
+      if (url === '/api/role-profiles') {
+        return Response.json({ profiles: [{ profileId: PROFILE, botCount: 2, updatedAt: 't' }] });
+      }
+      if (url === `/api/role-profiles/${PROFILE}`) {
+        return Response.json({ entries: [
+          { profileId: PROFILE, larkAppId: BOT1, content: entryContent[BOT1], updatedAt: 't' },
+          { profileId: PROFILE, larkAppId: BOT2, content: entryContent[BOT2], updatedAt: 't' },
+        ] });
+      }
+      if (url === `/api/role-profiles/${PROFILE}/${BOT1}`) {
+        if (init?.method === 'PUT') return putP;
+        bot1Gets += 1;
+        // The second GET (the B->A return) is held until the test releases it.
+        if (bot1Gets >= 2) return staleGetP;
+        return Response.json({ profileId: PROFILE, larkAppId: BOT1, content: OLD });
+      }
+      if (url === `/api/role-profiles/${PROFILE}/${BOT2}`) {
+        return Response.json({ profileId: PROFILE, larkAppId: BOT2, content: entryContent[BOT2] });
+      }
+      return Response.json({ roles: [], profiles: [] });
+    }));
+
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(
+        Fragment, null, createElement(RolesPage, { tab: 'profiles' }), createElement(ConfirmModalRoot),
+      ));
+    });
+    await flushMicrotasks();
+    const root = renderer!.root;
+    const textarea = () => root.findByProps({ id: 'roles-profile-textarea' });
+    await act(async () => { root.find(node => node.props?.['data-profile-id'] === PROFILE).props.onClick(); });
+    await flushMicrotasks();
+    await act(async () => { root.find(node => node.props?.['data-profile-bot-id'] === BOT1).props.onClick(); });
+    await flushMicrotasks();
+
+    await act(async () => { textarea().props.onChange({ target: { value: NEW } }); });
+    await act(async () => { root.findByProps({ id: 'roles-profile-save' }).props.onClick(); });
+    await flushMicrotasks();
+
+    // A -> B confirmed, then B -> A: its GET is held pending.
+    await act(async () => { root.find(node => node.props?.['data-profile-bot-id'] === BOT2).props.onClick(); });
+    await act(async () => { clickDialogConfirm(root); });
+    await flushMicrotasks();
+    await act(async () => { root.find(node => node.props?.['data-profile-bot-id'] === BOT1).props.onClick(); });
+    await flushMicrotasks();
+
+    // PUT resolves first and reconciles NEW; then the stale OLD GET lands.
+    await act(async () => {
+      entryContent[BOT1] = NEW;
+      resolvePut!(Response.json({ ok: true }));
+    });
+    await flushMicrotasks(10);
+    await act(async () => { resolveStaleGet!(Response.json({ profileId: PROFILE, larkAppId: BOT1, content: OLD })); });
+    await flushMicrotasks(10);
+
+    expect(textarea().props.value).toBe(NEW);
+    expectClean(win);
+  });
+
+  it('RolesPage profile save: a newer edit made after A→B→A is preserved and stays guarded when the save lands', async () => {
+    const BOT1 = 'cli_bot_1';
+    const BOT2 = 'cli_bot_2';
+    const PROFILE = 'team-default';
+    const OLD = 'aba old content';
+    const SAVED = 'aba saved content';
+    const NEW_DRAFT = 'user re-edited after returning';
+    const win = createFakeWindow('#/roles/profile');
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('window', win);
+    vi.stubGlobal('location', win.location);
+    vi.stubGlobal('history', win.history);
+    vi.stubGlobal('document', { hidden: false, documentElement: { lang: '' }, addEventListener() {}, removeEventListener() {} });
+
+    const entryContent: Record<string, string> = { [BOT1]: OLD, [BOT2]: 'bot2 content' };
+    let resolveBot1Put: ((r: Response) => void) | undefined;
+    const bot1Put = new Promise<Response>(resolve => { resolveBot1Put = resolve; });
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === '/api/groups') {
+        return Response.json({ chats: [], bots: [{ larkAppId: BOT1, botName: 'Bot 1' }, { larkAppId: BOT2, botName: 'Bot 2' }] });
+      }
+      if (url === '/api/role-profiles') {
+        return Response.json({ profiles: [{ profileId: PROFILE, botCount: 2, updatedAt: 't' }] });
+      }
+      if (url === `/api/role-profiles/${PROFILE}`) {
+        return Response.json({ entries: [
+          { profileId: PROFILE, larkAppId: BOT1, content: entryContent[BOT1], updatedAt: 't' },
+          { profileId: PROFILE, larkAppId: BOT2, content: entryContent[BOT2], updatedAt: 't' },
+        ] });
+      }
+      if (url === `/api/role-profiles/${PROFILE}/${BOT1}`) {
+        if (init?.method === 'PUT') return bot1Put;
+        return Response.json({ profileId: PROFILE, larkAppId: BOT1, content: entryContent[BOT1] });
+      }
+      if (url === `/api/role-profiles/${PROFILE}/${BOT2}`) {
+        return Response.json({ profileId: PROFILE, larkAppId: BOT2, content: entryContent[BOT2] });
+      }
+      return Response.json({ roles: [], profiles: [] });
+    }));
+
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(
+        Fragment, null, createElement(RolesPage, { tab: 'profiles' }), createElement(ConfirmModalRoot),
+      ));
+    });
+    await flushMicrotasks();
+    const root = renderer!.root;
+    const textarea = () => root.findByProps({ id: 'roles-profile-textarea' });
+    await act(async () => { root.find(node => node.props?.['data-profile-id'] === PROFILE).props.onClick(); });
+    await flushMicrotasks();
+    await act(async () => { root.find(node => node.props?.['data-profile-bot-id'] === BOT1).props.onClick(); });
+    await flushMicrotasks();
+
+    await act(async () => { textarea().props.onChange({ target: { value: SAVED } }); });
+    await act(async () => { root.findByProps({ id: 'roles-profile-save' }).props.onClick(); });
+    await flushMicrotasks();
+
+    await act(async () => { root.find(node => node.props?.['data-profile-bot-id'] === BOT2).props.onClick(); });
+    await act(async () => { clickDialogConfirm(root); });
+    await flushMicrotasks();
+    await act(async () => { root.find(node => node.props?.['data-profile-bot-id'] === BOT1).props.onClick(); });
+    await flushMicrotasks();
+    expect(textarea().props.value).toBe(OLD);
+
+    // The user keeps editing after returning to A; this draft must survive.
+    await act(async () => { textarea().props.onChange({ target: { value: NEW_DRAFT } }); });
+    expectGuarded(win);
+
+    await act(async () => {
+      entryContent[BOT1] = SAVED;
+      resolveBot1Put!(Response.json({ ok: true }));
+    });
+    await flushMicrotasks(10);
+
+    expect(textarea().props.value).toBe(NEW_DRAFT);
+    expectGuarded(win);
+  });
+
   it('CustomizationPage guards prompt fragment and built-in skill drafts across stage/locale switches and clears on cancel/save', async () => {
     const win = createFakeWindow('#/customization');
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);

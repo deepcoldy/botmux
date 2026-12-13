@@ -267,6 +267,13 @@ export function RolesPage(props: { tab: RolesTab }) {
   const profilesRef = useRef(profiles);
   profilesRef.current = profiles;
   const profileSelectSerial = useRef(0);
+  // Async save continuations close over the render that started the save, so
+  // they cannot see a later A->B->A navigation through state alone. Mirror the
+  // latest selection and editor baseline for reconciliation decisions.
+  const profileSelectionRef = useRef({ profileId: null as string | null, botId: null as string | null });
+  profileSelectionRef.current = { profileId: selectedProfileId, botId: selectedProfileBotId };
+  const profileEditorRef = useRef({ editing: profileEditingContent, saved: profileSavedContent });
+  profileEditorRef.current = { editing: profileEditingContent, saved: profileSavedContent };
   const profileIdInputRef = useRef<HTMLInputElement | null>(null);
   const discardConfirmRef = useRef<AbortController | null>(null);
   useEffect(() => () => { discardConfirmRef.current?.abort(); }, []);
@@ -759,24 +766,41 @@ export function RolesPage(props: { tab: RolesTab }) {
     const profileId = selectedProfileId;
     const botId = selectedProfileBotId;
     if (!profileId || !botId) return;
-    // Bind to the selection at save start. If the user switches profile/bot
-    // while the PUT is in flight, a late response must not write this row's
-    // baseline or entries into the new editor: the switch already loaded the
-    // new row's own baseline. The serial is bumped by every selection change.
-    const serial = profileSelectSerial.current;
     const savedContent = profileEditingContent;
     setProfileSaving(true);
     try {
       const ok = await saveProfileEntry(profileId, botId, savedContent);
-      if (!alive.current || serial !== profileSelectSerial.current) return;
-      if (ok) setProfileSavedContent(savedContent);
-      const nextProfiles = await refreshProfiles();
-      if (!alive.current || serial !== profileSelectSerial.current) return;
-      const entries = await loadProfileEntries(profileId);
-      if (!alive.current || serial !== profileSelectSerial.current) return;
-      setProfileEntries(entries);
-      void refreshRoleContext(groups, nextProfiles);
-      flash(setProfileFlash, ok ? tr('roles.saved') : tr('roles.saveFailed'), !ok);
+      if (!alive.current) return;
+      // Reconcile the editor only when the user is currently looking at the
+      // SAME row that was saved. A serial-only gate would also drop the A->B->A
+      // case: returning to A loads a stale pre-commit GET (OLD) and the late
+      // save must still reconcile A to the committed NEW content.
+      const current = profileSelectionRef.current;
+      const sameRow = current.profileId === profileId && current.botId === botId;
+      if (ok && sameRow) {
+        // The committed `savedContent` is authoritative. Bump the generation so
+        // a stale re-select GET for this row (still in flight) cannot apply OLD
+        // over this reconciliation when it resolves afterwards.
+        profileSelectSerial.current += 1;
+        const live = profileEditorRef.current;
+        setProfileSavedContent(savedContent);
+        // Adopt the saved text only when the editor has no newer user edit since
+        // the last load; otherwise keep the draft and let the new baseline keep
+        // it dirty so the guard still protects it.
+        if (live.editing === live.saved) setProfileEditingContent(savedContent);
+      }
+      // Refresh the profile list/entries only while the same profile is open; a
+      // profile switch owns its own list and must not be clobbered.
+      if (profileSelectionRef.current.profileId === profileId) {
+        const nextProfiles = await refreshProfiles();
+        if (!alive.current) return;
+        const entries = await loadProfileEntries(profileId);
+        if (!alive.current) return;
+        if (profileSelectionRef.current.profileId !== profileId) return;
+        setProfileEntries(entries);
+        void refreshRoleContext(groups, nextProfiles);
+        flash(setProfileFlash, ok ? tr('roles.saved') : tr('roles.saveFailed'), !ok);
+      }
     } finally {
       if (alive.current) setProfileSaving(false);
     }
