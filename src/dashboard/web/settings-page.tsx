@@ -2204,9 +2204,50 @@ export function TaskRoutingSettingsEditor(props: {
   );
 }
 
-// Drop float noise without capping decimals: older saves can hold 0.9229999999999999 for 92.3%.
-const memFracToPct = (frac: number): number => Number((frac * 100).toPrecision(12));
-const memPctToFrac = (pct: number): number => Number((pct / 100).toPrecision(12));
+// Move the decimal point of a decimal string by `places` (positive shifts right
+// = ×10^places, negative shifts left = ÷10^|places|). Done on the string so the
+// typed digits survive binary conversion: `92.3 / 100` lands on the neighboring
+// double 0.9229999999999999, and a fixed toPrecision cap would truncate genuine
+// precision such as 99.9999999999999 (rounded to 100).
+function shiftDecimalPoint(text: string, places: number): string {
+  const negative = text.startsWith('-');
+  const t = negative ? text.slice(1) : text;
+  const dot = t.indexOf('.');
+  const intPart = dot === -1 ? t : t.slice(0, dot);
+  const fracPart = dot === -1 ? '' : t.slice(dot + 1);
+  const digits = intPart + fracPart;
+  const dotAt = intPart.length + places;
+  let out: string;
+  if (dotAt <= 0) out = `0.${'0'.repeat(-dotAt)}${digits}`;
+  else if (dotAt >= digits.length) out = `${digits}${'0'.repeat(dotAt - digits.length)}`;
+  else out = `${digits.slice(0, dotAt)}.${digits.slice(dotAt)}`;
+  return (negative ? '-' : '') + out;
+}
+
+// Display a stored fraction as a percent. Start from the exact shortest decimal
+// of the double shifted to a percent (no multiplication artifact), then collapse
+// only provable binary noise: accept a 15-significant-digit rounding solely when
+// it moves the value by at most one ULP. A larger move is real precision the
+// user entered and is shown unchanged. Legacy saves can hold division noise
+// like 0.9229999999999999 for 92.3%; that is exactly one ULP from 92.3 and is
+// cleaned, while 0.999999999999999 (nine ULPs from 1) is preserved.
+const memFracToPct = (frac: number): number => {
+  const asString = String(frac);
+  const pct = /[eE]/.test(asString) ? frac * 100 : Number(shiftDecimalPoint(asString, 2));
+  const rounded = Number(pct.toPrecision(15));
+  const ulp = Number.EPSILON * 2 ** Math.floor(Math.log2(Math.abs(pct) || 1));
+  return Math.abs(rounded - pct) <= ulp ? rounded : pct;
+};
+
+// Save a typed percent as a fraction by shifting the decimal string, so no
+// precision is capped and no division artifact is introduced.
+const memPctToFrac = (draft: string): number => {
+  const trimmed = draft.trim();
+  // <input type="number"> sanitizes to fixed-point decimal; exponent notation
+  // is the only other form and is rare enough for the numeric fallback.
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed)) return Number(trimmed) / 100;
+  return Number(shiftDecimalPoint(trimmed, -2));
+};
 
 export function HostOverloadAlertSettingsEditor(props: {
   value: DashboardSettings['hostOverloadAlert'];
@@ -2246,7 +2287,7 @@ export function HostOverloadAlertSettingsEditor(props: {
   const commitMem = () => {
     const pct = Number(memDraft);
     if (Number.isFinite(pct) && pct > 0 && pct <= 100 && pct !== storedMemPct) {
-      void props.onSave({ enterMemUsedFrac: memPctToFrac(pct) });
+      void props.onSave({ enterMemUsedFrac: memPctToFrac(memDraft) });
     } else {
       setMemDraft(String(storedMemPct));
     }

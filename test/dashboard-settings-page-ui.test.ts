@@ -519,6 +519,22 @@ describe('SettingsBody switches, nav order, and SettingsPage task-routing reconc
     expect(renderOverloadThresholds(0.9250001).memInput.props.value).toBe('92.50001');
   });
 
+  it('does not truncate genuinely precise memory thresholds near 100%', () => {
+    // A fixed toPrecision cap rounded 99.9999999999999 down to 100, silently
+    // turning a just-below-100% line into exactly 100% on save.
+    expect(renderOverloadThresholds(0.999999999999999).memInput.props.value).toBe('99.9999999999999');
+    const { memInput, onSave } = renderOverloadThresholds(0.92);
+    act(() => memInput.props.onChange({ currentTarget: { value: '99.9999999999999' } }));
+    act(() => memInput.props.onBlur());
+    expect(onSave).toHaveBeenCalledWith('hostOverloadAlert', { hostOverloadAlert: { enterMemUsedFrac: 0.999999999999999 } }, expect.any(Function));
+  });
+
+  it('does not rewrite a precise memory threshold on an unedited blur', () => {
+    const { memInput, onSave } = renderOverloadThresholds(0.999999999999999);
+    act(() => memInput.props.onBlur());
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
   it('reads brand-scoped OpenAPI origins, clears them, and blocks invalid input', () => {
     const view = renderBody({ larkOpenApiBaseUrls: {
       feishu: 'https://open-api.example.com', lark: 'https://open-api.example.com:8443',
