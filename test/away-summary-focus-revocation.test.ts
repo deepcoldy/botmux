@@ -7,6 +7,8 @@ import {
   cancelAwaySummaryFocusForBot,
   registerAwaySummaryFocusRevocationHandler,
 } from '../src/services/away-summary-focus-revocation.js';
+import { getBot, loadBotConfigs, registerBot } from '../src/bot-registry.js';
+import { turnRecapIo } from '../src/core/turn-recap-io.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 let dir: string;
@@ -75,6 +77,39 @@ describe('replyCardRecap revocation on committed config writes', () => {
       expect(seen).toEqual(['app_one']);
     } finally {
       dispose();
+    }
+  });
+
+  it('publishes the live false before broadcasting so a settlement in the commit window sees off', async () => {
+    // Absent key = default on; registering the real bot lets the revocation
+    // publish reach the in-memory config the runtime gate reads.
+    writeFileSync(path, JSON.stringify([{
+      larkAppId: 'app_one', larkAppSecret: 'secret', allowedUsers: ['ou_owner'],
+    }]), { mode: 0o600 });
+    const previousBotsConfig = process.env.BOTS_CONFIG;
+    process.env.BOTS_CONFIG = path;
+    loadBotConfigs().forEach(registerBot);
+    const observed: Array<{ published: unknown; gate: boolean }> = [];
+    const dispose = registerAwaySummaryFocusRevocationHandler(appId => {
+      // This runs inside the rename callback, before rmwBotEntry resolves and
+      // before any caller-side memory sync.
+      observed.push({
+        published: getBot(appId).config.replyCardRecap,
+        gate: turnRecapIo.enabled({ larkAppId: appId } as DaemonSession),
+      });
+    });
+    try {
+      await rmwBotEntry('app_one', entry => {
+        entry.replyCardRecap = false;
+        return { write: true, result: null };
+      }, { path });
+      expect(observed).toEqual([{ published: false, gate: false }]);
+      expect(getBot('app_one').config.replyCardRecap).toBe(false);
+      expect(turnRecapIo.enabled({ larkAppId: 'app_one' } as DaemonSession)).toBe(false);
+    } finally {
+      dispose();
+      if (previousBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = previousBotsConfig;
     }
   });
 });

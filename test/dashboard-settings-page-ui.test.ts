@@ -231,6 +231,16 @@ describe('GroupNamePrefixRow & WorktreeRootRow', () => {
   });
 });
 
+describe('Multi-topic default in settings parse', () => {
+  it('resolves an absent/non-boolean multiTopic.enabled to off and preserves explicit true', () => {
+    expect(parseSettings({}).multiTopic?.enabled).toBe(false);
+    expect(parseSettings({ multiTopic: {} }).multiTopic?.enabled).toBe(false);
+    expect(parseSettings({ multiTopic: { enabled: 'yes' } }).multiTopic?.enabled).toBe(false);
+    expect(parseSettings({ multiTopic: { enabled: false } }).multiTopic?.enabled).toBe(false);
+    expect(parseSettings({ multiTopic: { enabled: true } }).multiTopic?.enabled).toBe(true);
+  });
+});
+
 describe('Session temporary directory settings', () => {
   it('parses safe defaults and persisted values', () => {
     expect(parseSettings({}).sessionTmpRoot).toBe('');

@@ -10,6 +10,8 @@ import {
   registerFoldBackgroundUpdatesChangeHandler,
 } from '../src/services/fold-background-updates-change.js';
 import { botDefaultsPayload } from '../src/dashboard/bot-payload.js';
+import { nextStepIo } from '../src/core/next-step-io.js';
+import { turnRecapIo } from '../src/core/turn-recap-io.js';
 import {
   broadcastStreamingCardAutoTitleChange,
   registerStreamingCardAutoTitleChangeHandler,
@@ -399,6 +401,21 @@ describe('replyCardNextStep / replyCardRecap default-ON switches', () => {
     await applyConfigField('cli_recap_default', recapField, false);
     expect(getBotCardPrefs('cli_recap_default').replyCardRecap).toBe(false);
     expect(f()[2].replyCardRecap).toBe(false);
+  });
+
+  it('real runtime gates resolve absent/true as on, explicit false as off, unregistered as off', () => {
+    fixture();
+    const ds = (larkAppId: string) => ({ larkAppId }) as any;
+    // The gates the daemon uses when placing rows/panels and requesting focus.
+    expect(nextStepIo.enabled(ds('cli_next_default'))).toBe(true);
+    expect(nextStepIo.enabled(ds('cli_both_on'))).toBe(true);
+    expect(nextStepIo.enabled(ds('cli_next_off'))).toBe(false);
+    expect(turnRecapIo.enabled(ds('cli_recap_default'))).toBe(true);
+    expect(turnRecapIo.enabled(ds('cli_both_on'))).toBe(true);
+    expect(turnRecapIo.enabled(ds('cli_recap_off'))).toBe(false);
+    // Fail closed when the bot is not registered in this process.
+    expect(nextStepIo.enabled(ds('app_not_registered_5209'))).toBe(false);
+    expect(turnRecapIo.enabled(ds('app_not_registered_5209'))).toBe(false);
   });
 });
 
