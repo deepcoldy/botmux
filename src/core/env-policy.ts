@@ -109,7 +109,7 @@ export function buildBotWorkerEnv(
       'BOTMUX_DATA_DIR', 'BOTMUX_NO_CLAIM', 'BOTMUX_BOT_INDEX',
       'BOTMUX_WORKFLOW_ENABLED', 'BOTMUX_REQUIRE_MENTION_DECISION', 'BOTMUX_LANG',
       'BOTMUX_WORKER_HTTP_HOST', 'BOTMUX_WORKER_HOST', 'LARK_APP_ID', 'LARK_APP_SECRET',
-      'BOTMUX_PROGRAM_STATUS_RELAY',
+      'BOTMUX_PROGRAM_STATUS_RELAY', 'BOTMUX_RUNTIME_PLUGIN',
       // Lark/Feishu OpenAPI 基址是 worker 控制面解析（截图上传、受保护读的
       // 用户 token）所需的 botmux 自身配置；strict 下不随继承进入 worker，
       // 但也不应放宽到 CLI 子进程业务环境（不在 BOTMUX_INJECTED_ENV_KEYS）。

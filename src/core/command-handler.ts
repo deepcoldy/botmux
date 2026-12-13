@@ -104,7 +104,7 @@ import { updateReplyCardNativeThinking, replyCardModeFor, updateTurnReplyCard } 
 import { supportsUnifiedReplyCardCli } from '../services/turn-reply-card.js';
 import { publicReplyCardActivity, publicReplyCardTools } from '../im/lark/turn-reply-card.js';
 import { scheduleTimeZone } from '../utils/timezone.js';
-import { scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, updateQoderConfig, updateQoderEffort, rollbackSessionModelPin, interruptCodexAppTurn, getCodexAppBtwWorker, sendCodexAppBtw, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
+import { scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, updateQoderConfig, updateQoderEffort, updateQoderMode, rollbackSessionModelPin, interruptCodexAppTurn, getCodexAppBtwWorker, sendCodexAppBtw, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
 import {
   expandHome,
   getSessionWorkingDir,
@@ -2923,6 +2923,31 @@ export async function createSlashGroup(opts: {
   }
 }
 
+const QODER_PERMISSION_MODES: readonly import('../services/qoder-acp.js').QoderAcpModeId[] = [
+  'default', 'acceptEdits', 'auto', 'dontAsk', 'yolo',
+];
+
+function normalizeQoderModeInput(raw: string): import('../services/qoder-acp.js').QoderAcpModeId | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if ((QODER_PERMISSION_MODES as readonly string[]).includes(trimmed)) {
+    return trimmed as import('../services/qoder-acp.js').QoderAcpModeId;
+  }
+  const normalized = trimmed.toLowerCase().replace(/[\s-]+/g, '_');
+  switch (normalized) {
+    case 'default': return 'default';
+    case 'acceptedits':
+    case 'accept_edits': return 'acceptEdits';
+    case 'auto': return 'auto';
+    case 'dontask':
+    case 'dont_ask': return 'dontAsk';
+    case 'yolo':
+    case 'bypass_permissions':
+    case 'bypasspermissions': return 'yolo';
+    default: return undefined;
+  }
+}
+
 export async function handleCommand(
   cmd: string,
   rootId: string,
@@ -3455,6 +3480,115 @@ export async function handleCommand(
             }
           }
           if (!accepted) await sessionReply(rootId, t('cmd.effort.task_not_submitted', { task }, loc));
+        }
+        break;
+      }
+      case '/mode': {
+        if (!ds) {
+          await replyNoSession(replyHere, loc);
+          break;
+        }
+        if (!canOperateForCommandMessage(ds.larkAppId, ds.chatId, message)) {
+          await sessionReply(rootId, t('daemon.cmd_allowed_users_only', { cmd }, loc));
+          break;
+        }
+        const botCfg = getBot(ds.larkAppId).config;
+        const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId;
+        if (cliId !== 'qodercli') {
+          await sessionReply(rootId, t('cmd.mode.qoder_only', undefined, loc));
+          break;
+        }
+        if (ds.adoptedFrom || ds.initConfig?.adoptMode || isSharedAdoptSession(ds)) {
+          await sessionReply(rootId, t('cmd.mode.shared_adopt', undefined, loc));
+          break;
+        }
+        if (isRemoteBackendSession(ds)) {
+          await sessionReply(rootId, t('cmd.mode.remote_unsupported', undefined, loc));
+          break;
+        }
+        const modeArgs = message.content.replace(/^\/mode(?:@\S+)?\s*/i, '').trim().split(/\s+/).filter(Boolean);
+        const bypassBlocked = botCfg.disableCliBypass === true || ds.initConfig?.disableCliBypass === true;
+        if (modeArgs.length === 0) {
+          const currentMode = ds.activeRuntimeMode ?? ds.session.qoderMode ?? (bypassBlocked ? 'default' : 'yolo');
+          await sessionReply(rootId, t(
+            bypassBlocked ? 'cmd.mode.current_bypass_blocked' : 'cmd.mode.current',
+            { current: currentMode, modes: QODER_PERMISSION_MODES.join(', ') },
+            loc,
+          ));
+          break;
+        }
+        if (modeArgs.length > 1) {
+          await sessionReply(rootId, t('cmd.mode.invalid', {
+            mode: modeArgs.join(' '),
+            choices: QODER_PERMISSION_MODES.join(', '),
+          }, loc));
+          break;
+        }
+        const targetMode = normalizeQoderModeInput(modeArgs[0]!);
+        if (!targetMode) {
+          await sessionReply(rootId, t('cmd.mode.invalid', {
+            mode: modeArgs[0]!,
+            choices: QODER_PERMISSION_MODES.join(', '),
+          }, loc));
+          break;
+        }
+        if (targetMode === 'yolo' && bypassBlocked) {
+          await sessionReply(rootId, t('cmd.mode.yolo_blocked', undefined, loc));
+          break;
+        }
+        const hotWorker = ds.worker;
+        const hotGeneration = ds.workerGeneration;
+        const hotNativeId = ds.session.cliSessionId;
+        const stillAuthorized = () => activeSessions.get(sessionKey(rootId, larkAppId!)) === ds
+          && ds.worker === hotWorker
+          && ds.workerGeneration === hotGeneration
+          && (hotNativeId === undefined || ds.session.cliSessionId === hotNativeId)
+          && ds.session.status === 'active'
+          && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message);
+        const result = await updateQoderMode(
+          ds,
+          targetMode,
+          undefined,
+          stillAuthorized,
+          async deferred => {
+            if (deferred.status === 'applied' || deferred.status === 'superseded' || !stillAuthorized()) return;
+            const actual = deferred.observedMode ?? ds.activeRuntimeMode ?? 'unknown';
+            await sessionReply(rootId, t('cmd.mode.qoder_deferred_error', {
+              mode: targetMode,
+              detail: deferred.reason ?? deferred.status,
+              actual,
+            }, loc));
+          },
+        );
+        if (result.status === 'applied') {
+          await sessionReply(rootId, t('cmd.mode.applied', { mode: result.mode ?? targetMode }, loc));
+        } else if (result.status === 'future_only') {
+          await sessionReply(rootId, t('cmd.mode.future_only', { mode: result.mode ?? targetMode }, loc));
+        } else if (result.status === 'unavailable') {
+          await sessionReply(rootId, t(
+            result.reason === 'shared_adopt' ? 'cmd.mode.shared_adopt' : 'cmd.mode.qoder_unavailable',
+            undefined,
+            loc,
+          ));
+        } else if ((result.status === 'invalid' || result.status === 'error') && result.rollback === 'failed') {
+          await sessionReply(rootId, t('cmd.mode.rollback_failed', {
+            mode: targetMode,
+            actual: result.observedMode ?? ds.activeRuntimeMode ?? 'unknown',
+          }, loc));
+        } else if (result.status === 'invalid') {
+          if (result.reason === 'disable_cli_bypass') {
+            await sessionReply(rootId, t('cmd.mode.yolo_blocked', undefined, loc));
+          } else {
+            await sessionReply(rootId, t('cmd.mode.invalid', {
+              mode: targetMode,
+              choices: (result.choices?.length ? result.choices : QODER_PERMISSION_MODES).join(', '),
+            }, loc));
+          }
+        } else {
+          await sessionReply(rootId, t('cmd.mode.error', {
+            mode: targetMode,
+            detail: result.reason ?? result.status,
+          }, loc));
         }
         break;
       }
@@ -5854,11 +5988,15 @@ export async function handleCommand(
                 inspection: inspectAntigravityAccounts(),
               })
             : undefined;
+          const qoderModeValue = effectiveCliId === 'qodercli'
+            ? (ds.activeRuntimeMode ?? ds.session.qoderMode)
+            : undefined;
           const lines = [
             `Session: ${ds.session.sessionId}`,
             ...[modelPinText(resolveSessionModelPinView(ds, botCfg))].filter((s): s is string => !!s),
             ...(ds.session.cliInstanceBinding ? [`Codex instance: ${ds.session.cliInstanceBinding.instanceId ?? 'legacy'} (${ds.session.cliInstanceBinding.source}; ${ds.session.creationSource ?? 'legacy'})`] : []),
             ...(agyAccountLine ? [agyAccountLine] : []),
+            ...(qoderModeValue ? [`Mode: ${qoderModeValue}`] : []),
             `Status: ${alive ? t('cmd.status.running', undefined, loc) : t('cmd.status.waiting', undefined, loc)}`,
             `Terminal: ${termUrl}`,
             `CWD: ${getSessionWorkingDir(ds)}`,

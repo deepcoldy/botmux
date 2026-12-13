@@ -1,6 +1,7 @@
 import { validateWecomNativeCoreConfig, WECOM_NATIVE_CORE_KEYS, type WecomNativeCoreConfig } from './native-core-config.js';
 import { validateWecomNativePlatformConfig, PLATFORM_KEYS, type WecomNativePlatformConfig } from './native-platform-config.js';
 import { validateWecomSessionMode, type WecomSessionMode } from './session-mode.js';
+import { normalizeWecomTopicAgentConfig, type WecomTopicAgentConfig } from './topic-agent-config.js';
 import { validateWecomCommandTriggers, wecomTriggerPassthrough } from './command-triggers.js';
 import type { CommandTriggerConfig } from '../../../bot-registry.js';
 import { validateWecomMessageConfig, type WecomMessageConfig } from './message-config.js';
@@ -27,6 +28,8 @@ export interface WecomConfig {
   commandTriggers?: CommandTriggerConfig;
   sessionMode?: WecomSessionMode;
   sessionModeEpoch?: string;
+  /** 频道 Super-Agent（Ticket = 帖子）；缺省关闭。 */
+  topicAgent?: WecomTopicAgentConfig;
   role?: { content: string; injectMode: 'every' | 'once' };
   blockedUsers?: string[];
   managedCore?: WecomManagedCoreSettings;
@@ -172,6 +175,10 @@ export function parseWecomConfig(raw: unknown): WecomConfig {
     && (typeof value.sessionModeEpoch !== 'string' || !/^[a-f0-9-]{36}$/.test(value.sessionModeEpoch))) {
     throw new Error('wecom_invalid_session_mode');
   }
+  if (value.topicAgent !== undefined) {
+    const normalized = normalizeWecomTopicAgentConfig(value.topicAgent);
+    if (!normalized.ok) throw new Error(`wecom_invalid_topic_agent: ${normalized.reason}`);
+  }
   const result = { ...value } as unknown as WecomConfig;
   // The retired local business section (owner, secretary, ledger, hand-over,
   // explicit assist) is dropped whatever it holds; a later save does not write it back.
@@ -191,6 +198,11 @@ export function parseWecomConfig(raw: unknown): WecomConfig {
   }
   if (result.sessionMode !== undefined) {
     result.sessionMode = validateWecomSessionMode(result.sessionMode);
+  }
+  if (result.topicAgent !== undefined) {
+    const normalized = normalizeWecomTopicAgentConfig(result.topicAgent);
+    // 校验已在上方跑过；这里只把归一化结果（null = 关闭）落回配置。
+    (result as unknown as Record<string, unknown>).topicAgent = normalized.ok ? normalized.value ?? undefined : undefined;
   }
   if (result.message !== undefined) {
     result.message = validateWecomMessageConfig(result.message);

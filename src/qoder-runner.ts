@@ -33,7 +33,7 @@ import {
   validateQoderReasoningEffort,
   type QoderAcpModelInfo,
 } from './services/qoder-models.js';
-import type { QoderConfigResult } from './types.js';
+import type { QoderConfigResult, QoderModeResult } from './types.js';
 import { QoderCotCollector, batchQoderCotEntries } from './services/qoder-cot.js';
 import { bindQoderTurnBudget, createQoderUserInputHandler } from './services/qoder-user-input.js';
 import { isIgnorableStreamError } from './utils/stdio-epipe-guard.js';
@@ -376,6 +376,16 @@ interface DeferredQoderConfig {
   cancelled?: boolean;
 }
 
+interface DeferredQoderMode {
+  mode: QoderAcpModeId;
+  /** Only the newest mode intent owns this independent slot; older mode requests settle as superseded. */
+  requestId: string;
+  /** Set when a newer mode request wins while this mode patch is already applying. */
+  superseded?: boolean;
+  /** Set by qoder_control_cancel; after an in-flight RPC, compensate before error. */
+  cancelled?: boolean;
+}
+
 let active: AbortController | undefined;
 let activeBudget: MinimaxTurnBudget | undefined;
 let activeInterrupted = false;
@@ -389,8 +399,15 @@ let processing = false;
 let configUpdateTail: Promise<void> = Promise.resolve();
 let deferredConfig: DeferredQoderConfig | undefined;
 let applyingConfig: DeferredQoderConfig | undefined;
+let deferredMode: DeferredQoderMode | undefined;
+let applyingMode: DeferredQoderMode | undefined;
 const controlCancels = new Map<string, AbortController>();
-const controlSnapshots = new Map<string, { previousModelId?: string; previousEffort?: string }>();
+const controlSnapshots = new Map<string, {
+  kind: 'config' | 'mode';
+  previousModelId?: string;
+  previousEffort?: string;
+  previousModeId?: string;
+}>();
 let buffer = '';
 let bufferBytes = 0;
 let discardingOversized = false;
@@ -456,10 +473,13 @@ async function drain(): Promise<void> {
   let emittedWorking = false;
   try {
     while (queue.length && !closing) {
-      // Wait for any idle-time config/effort RPC to finish before starting a turn.
+      // Wait for any idle-time config/effort/mode RPC to finish before starting a turn.
       await configUpdateTail.catch(() => {});
       if (deferredConfig && !closing) {
         await applyDeferredConfigIfNeeded();
+      }
+      if (deferredMode && !closing) {
+        await applyDeferredModeIfNeeded();
       }
       if (closing) break;
       const turn = queue.shift()!;
@@ -601,6 +621,9 @@ async function drain(): Promise<void> {
       if (deferredConfig && !closing) {
         await applyDeferredConfigIfNeeded();
       }
+      if (deferredMode && !closing) {
+        await applyDeferredModeIfNeeded();
+      }
       if (!closing) {
         finishDisplay();
         // Avoid emitting a premature `idle` / prompt marker when another turn is already queued.
@@ -705,7 +728,7 @@ function isRpcInvalidError(error: unknown): boolean {
   if (!(error instanceof QoderAcpRpcError)) return false;
   return error.code === -32602
     || error.code === -32600
-    || /invalid|unsupported|unknown|not found|does not support|model|effort/i.test(error.message);
+    || /invalid|unsupported|unknown|not found|does not support|model|effort|mode/i.test(error.message);
 }
 
 function maybeEmitStartupEffortRejection(error: unknown): void {
@@ -735,35 +758,72 @@ function validateQoderCommandEffort(
   return validateQoderReasoningEffort(effort, allowed);
 }
 
+function publishObservedModeRuntime(state = session.getState(), fallbackMode?: string): void {
+  const mode = sanitizeQoderRuntimeMode(state.currentModeId ?? fallbackMode ?? observedModeId);
+  if (mode !== undefined) observedModeId = mode;
+  const runtimeFromState: QoderAcpRuntime = {
+    ...(state.currentModelId && state.currentModelId.length <= 256 ? { model: state.currentModelId } : {}),
+    ...(state.currentReasoningEffort && isQoderReasoningEffort(state.currentReasoningEffort)
+      ? { reasoningEffort: state.currentReasoningEffort }
+      : {}),
+  };
+  publishRuntime(runtimeFromState, mode);
+}
+
 async function rollbackQoderRuntime(input: {
   previousModelId?: string;
   previousEffort?: string;
+  previousModeId?: string;
+  restoreModelEffort?: boolean;
+  restoreMode?: boolean;
 }): Promise<'succeeded' | 'failed'> {
   let failed = false;
+  const restoreModelEffort = input.restoreModelEffort !== false;
+  const restoreMode = input.restoreMode === true;
   if (!session.isConnected()) {
     try {
-      // An abort closes the transport. Clear desired overrides before resume,
-      // otherwise reconnect itself replays the cancelled effort before rollback.
-      session.clearDesiredConfig();
+      // An abort closes the transport. Clear/reset desired overrides before resume,
+      // otherwise reconnect itself replays the cancelled setting before rollback.
+      if (restoreModelEffort) {
+        session.clearDesiredConfig(restoreMode ? { mode: true } : undefined);
+      }
+      if (restoreMode) {
+        session.setDesiredMode(input.previousModeId);
+      }
       await session.open();
     } catch { return 'failed'; }
   }
-  // Compare observed state rather than trusting only a successful RPC return:
-  // set_model may have committed and emitted config_option_update before an
-  // error/disconnect made its local result unknown.
-  if (session.getState().currentModelId !== input.previousModelId) {
-    if (!input.previousModelId) failed = true;
-    else {
-      try { await session.setModel(input.previousModelId); } catch { failed = true; }
+  if (restoreModelEffort) {
+    // Compare observed state rather than trusting only a successful RPC return:
+    // set_model may have committed and emitted config_option_update before an
+    // error/disconnect made its local result unknown.
+    if (session.getState().currentModelId !== input.previousModelId) {
+      if (!input.previousModelId) failed = true;
+      else {
+        try { await session.setModel(input.previousModelId); } catch { failed = true; }
+      }
     }
-  }
-  if (session.getState().currentReasoningEffort !== input.previousEffort) {
-    if (!input.previousEffort) failed = true;
-    else {
-      try { await session.setConfigOption('reasoning_effort', input.previousEffort); } catch { failed = true; }
+    if (session.getState().currentReasoningEffort !== input.previousEffort) {
+      if (!input.previousEffort) failed = true;
+      else {
+        try { await session.setConfigOption('reasoning_effort', input.previousEffort); } catch { failed = true; }
+      }
     }
+    emitObservedEffortFromState(session.getState());
   }
-  emitObservedEffortFromState(session.getState());
+  if (restoreMode) {
+    if (session.getState().currentModeId !== input.previousModeId) {
+      if (!input.previousModeId) {
+        session.setDesiredMode(undefined);
+        failed = true;
+      } else {
+        try { await session.setMode(input.previousModeId); } catch { failed = true; }
+      }
+    } else {
+      session.setDesiredMode(input.previousModeId);
+    }
+    publishObservedModeRuntime(session.getState());
+  }
   return failed ? 'failed' : 'succeeded';
 }
 
@@ -778,9 +838,22 @@ function observedQoderConfigFields(): {
   };
 }
 
+function observedQoderModeFields(): {
+  observedMode?: string;
+} {
+  const mode = sanitizeQoderRuntimeMode(session.getState().currentModeId ?? observedModeId);
+  return mode ? { observedMode: mode } : {};
+}
+
 function emitDeferredFinal(requestIds: readonly string[], result: Omit<QoderConfigResult, 'status'> & { status: 'applied' | 'invalid' | 'unavailable' | 'error' | 'superseded' }): void {
   for (const requestId of requestIds) {
     emitQoderResult('config_result', { requestId, ...result, deferredFinal: true as const });
+  }
+}
+
+function emitDeferredModeFinal(requestIds: readonly string[], result: Omit<QoderModeResult, 'status'> & { status: 'applied' | 'invalid' | 'unavailable' | 'error' | 'superseded' }): void {
+  for (const requestId of requestIds) {
+    emitQoderResult('mode_result', { requestId, ...result, deferredFinal: true as const });
   }
 }
 
@@ -796,14 +869,22 @@ function controlFor(requestId: string): AbortController {
 function captureControlSnapshot(requestId: string, previousModelId?: string, previousEffort?: string): void {
   // Queueing and opening are not mutations. Capture only once the real native
   // state is observable, immediately before this request's first change RPC.
-  controlSnapshots.set(requestId, { previousModelId, previousEffort });
+  controlSnapshots.set(requestId, { kind: 'config', previousModelId, previousEffort });
   if (controlSnapshots.size > 64) {
     const oldest = controlSnapshots.keys().next().value;
     if (oldest !== undefined) controlSnapshots.delete(oldest);
   }
 }
 
-function emitQoderResult(kind: 'effort_result' | 'config_result', payload: Record<string, unknown>): void {
+function captureModeControlSnapshot(requestId: string, previousModeId?: string): void {
+  controlSnapshots.set(requestId, { kind: 'mode', previousModeId });
+  if (controlSnapshots.size > 64) {
+    const oldest = controlSnapshots.keys().next().value;
+    if (oldest !== undefined) controlSnapshots.delete(oldest);
+  }
+}
+
+function emitQoderResult(kind: 'effort_result' | 'config_result' | 'mode_result', payload: Record<string, unknown>): void {
   output.marker(kind, payload);
   if (payload.deferredFinal === true || payload.status !== 'future_only') {
     controlCancels.delete(String(payload.requestId));
@@ -827,11 +908,39 @@ function cancelQoderControl(requestId: string): void {
     applyingConfig.cancelled = true;
     return;
   }
+  if (deferredMode?.requestId === requestId) {
+    const patch = deferredMode;
+    deferredMode = undefined;
+    patch.cancelled = true;
+    emitDeferredModeResult(patch, {
+      status: 'error', reason: 'Qoder control cancelled.', ...observedQoderModeFields(),
+    });
+    return;
+  }
+  if (applyingMode?.requestId === requestId) {
+    applyingMode.cancelled = true;
+    return;
+  }
   const snapshot = controlSnapshots.get(requestId);
   if (snapshot) {
     controlSnapshots.delete(requestId);
     configUpdateTail = configUpdateTail.catch(() => {}).then(async () => {
-      const rollback = await rollbackQoderRuntime(snapshot);
+      if (snapshot.kind === 'mode') {
+        const rollback = await rollbackQoderRuntime({
+          previousModeId: snapshot.previousModeId,
+          restoreModelEffort: false,
+          restoreMode: true,
+        });
+        emitQoderResult('mode_result', {
+          requestId, status: 'error', reason: 'Qoder control cancelled.', deferredFinal: true as const, rollback,
+          ...observedQoderModeFields(),
+        });
+        return;
+      }
+      const rollback = await rollbackQoderRuntime({
+        previousModelId: snapshot.previousModelId,
+        previousEffort: snapshot.previousEffort,
+      });
       emitQoderResult('config_result', {
         requestId, status: 'error', deferredFinal: true as const, rollback,
         ...observedQoderConfigFields(),
@@ -864,6 +973,32 @@ function emitDeferredConfigResult(patch: DeferredQoderConfig, result: Parameters
   if (patch.superseded) return;
   if (applyingConfig === patch) applyingConfig = undefined;
   emitDeferredFinal([patch.requestId], result);
+}
+
+function queueDeferredMode(requestId: string, mode: QoderAcpModeId): void {
+  if (applyingMode) {
+    applyingMode.superseded = true;
+    controlFor(applyingMode.requestId).abort('superseded');
+    emitDeferredModeFinal([applyingMode.requestId], {
+      status: 'superseded',
+      reason: `Superseded by Qoder mode request ${requestId}.`,
+    });
+    applyingMode = undefined;
+  }
+  if (deferredMode) {
+    controlFor(deferredMode.requestId).abort('superseded');
+    emitDeferredModeFinal([deferredMode.requestId], {
+      status: 'superseded',
+      reason: `Superseded by Qoder mode request ${requestId}.`,
+    });
+  }
+  deferredMode = { mode, requestId };
+}
+
+function emitDeferredModeResult(patch: DeferredQoderMode, result: Parameters<typeof emitDeferredModeFinal>[1]): void {
+  if (patch.superseded) return;
+  if (applyingMode === patch) applyingMode = undefined;
+  emitDeferredModeFinal([patch.requestId], result);
 }
 
 function toAcpModelInfos(): QoderAcpModelInfo[] {
@@ -985,6 +1120,193 @@ async function applyDeferredConfigIfNeeded(): Promise<void> {
         ...observedQoderConfigFields(),
       });
     }
+  }
+}
+
+async function applyDeferredModeIfNeeded(): Promise<void> {
+  while (deferredMode && !closing) {
+    const patch = deferredMode;
+    deferredMode = undefined;
+    applyingMode = patch;
+    const controller = controlFor(patch.requestId);
+    let previousModeId: string | undefined;
+    try {
+      if (!session.isConnected()) await session.open(controller.signal);
+      const stateBefore = session.getState();
+      previousModeId = stateBefore.currentModeId ?? observedModeId;
+      captureModeControlSnapshot(patch.requestId, previousModeId);
+      if (patch.cancelled || controller.signal.aborted) {
+        const rollback = await rollbackQoderRuntime({
+          previousModeId,
+          restoreModelEffort: false,
+          restoreMode: true,
+        });
+        emitDeferredModeResult(patch, {
+          status: 'error', reason: 'Qoder control cancelled.', rollback,
+          ...observedQoderModeFields(),
+        });
+        continue;
+      }
+      let nextState = stateBefore;
+      if (patch.mode !== stateBefore.currentModeId) {
+        nextState = await session.setMode(patch.mode, controller.signal);
+      } else {
+        session.setDesiredMode(patch.mode);
+      }
+      if (patch.cancelled || controller.signal.aborted) {
+        const rollback = await rollbackQoderRuntime({
+          previousModeId,
+          restoreModelEffort: false,
+          restoreMode: true,
+        });
+        emitDeferredModeResult(patch, {
+          status: 'error', reason: 'Qoder control cancelled.', rollback,
+          ...observedQoderModeFields(),
+        });
+        continue;
+      }
+      publishObservedModeRuntime(nextState, patch.mode);
+      const observed = observedQoderModeFields();
+      const effectiveMode = (observed.observedMode && VALID_PERMISSION_MODES.has(observed.observedMode)
+        ? observed.observedMode
+        : patch.mode) as QoderAcpModeId;
+      emitDeferredModeResult(patch, {
+        status: 'applied',
+        mode: effectiveMode,
+        ...observed,
+      });
+    } catch (error) {
+      const cancelled = patch.cancelled || controller.signal.aborted;
+      const rollback = await rollbackQoderRuntime({
+        previousModeId,
+        restoreModelEffort: false,
+        restoreMode: true,
+      });
+      emitDeferredModeResult(patch, {
+        status: !cancelled && isRpcInvalidError(error) ? 'invalid' : 'error',
+        ...(!cancelled && isRpcInvalidError(error) ? { choices: [...VALID_PERMISSION_MODES] } : {}),
+        reason: cancelled ? 'Qoder control cancelled.' : (error instanceof Error ? error.message : String(error)),
+        rollback,
+        ...observedQoderModeFields(),
+      });
+    }
+  }
+}
+
+async function handleModeCommand(requestId: string, rawMode: string, awaitApplyWhenCold = false): Promise<void> {
+  if (closing) {
+    emitQoderResult('mode_result', { requestId, status: 'unavailable' });
+    return;
+  }
+  const controller = controlFor(requestId);
+  if (controller.signal.aborted) {
+    emitQoderResult('mode_result', {
+      requestId, status: 'error', reason: 'Qoder control cancelled.', ...observedQoderModeFields(),
+    });
+    return;
+  }
+  const trimmedMode = rawMode.trim();
+  if (!trimmedMode || !VALID_PERMISSION_MODES.has(trimmedMode)) {
+    emitQoderResult('mode_result', {
+      requestId,
+      status: 'invalid',
+      choices: [...VALID_PERMISSION_MODES],
+      reason: `Unsupported Qoder permission mode: ${rawMode}`,
+    });
+    return;
+  }
+  const targetMode = trimmedMode as QoderAcpModeId;
+  if (!session.isConnected() && awaitApplyWhenCold && !processing) {
+    const previousModeId = session.getState().currentModeId ?? observedModeId ?? session.getDesiredConfig().modeId;
+    try {
+      await session.open(controller.signal);
+    } catch (error) {
+      const cancelled = controller.signal.aborted;
+      const rollback = await rollbackQoderRuntime({
+        previousModeId,
+        restoreModelEffort: false,
+        restoreMode: true,
+      });
+      emitQoderResult('mode_result', {
+        requestId,
+        status: !cancelled && isRpcInvalidError(error) ? 'invalid' : 'error',
+        ...(!cancelled && isRpcInvalidError(error) ? { choices: [...VALID_PERMISSION_MODES] } : {}),
+        reason: cancelled ? 'Qoder control cancelled.' : (error instanceof Error ? error.message : String(error)),
+        rollback,
+        ...observedQoderModeFields(),
+      });
+      return;
+    }
+  }
+  if (!session.isConnected() || processing) {
+    queueDeferredMode(requestId, targetMode);
+    emitQoderResult('mode_result', {
+      requestId,
+      status: 'future_only',
+      mode: targetMode,
+    });
+    return;
+  }
+  if (deferredMode) {
+    const stale = deferredMode;
+    deferredMode = undefined;
+    controlFor(stale.requestId).abort('superseded');
+    emitDeferredModeFinal([stale.requestId], {
+      status: 'superseded',
+      reason: `Superseded by Qoder mode request ${requestId}.`,
+    });
+  }
+  const stateBefore = session.getState();
+  const previousModeId = stateBefore.currentModeId ?? observedModeId;
+  captureModeControlSnapshot(requestId, previousModeId);
+  try {
+    let nextState = stateBefore;
+    if (targetMode !== stateBefore.currentModeId) {
+      nextState = await session.setMode(targetMode, controller.signal);
+    } else {
+      session.setDesiredMode(targetMode);
+    }
+    if (controller.signal.aborted) {
+      const rollback = await rollbackQoderRuntime({
+        previousModeId,
+        restoreModelEffort: false,
+        restoreMode: true,
+      });
+      emitQoderResult('mode_result', {
+        requestId,
+        status: 'error',
+        reason: 'Qoder control cancelled.',
+        rollback,
+        ...observedQoderModeFields(),
+      });
+      return;
+    }
+    publishObservedModeRuntime(nextState, targetMode);
+    const observed = observedQoderModeFields();
+    const effectiveMode = (observed.observedMode && VALID_PERMISSION_MODES.has(observed.observedMode)
+      ? observed.observedMode
+      : targetMode) as QoderAcpModeId;
+    emitQoderResult('mode_result', {
+      requestId,
+      status: 'applied',
+      mode: effectiveMode,
+      ...observed,
+    });
+  } catch (error) {
+    const cancelled = controller.signal.aborted;
+    const rollback = await rollbackQoderRuntime({
+      previousModeId,
+      restoreModelEffort: false,
+      restoreMode: true,
+    });
+    emitQoderResult('mode_result', {
+      requestId,
+      status: !cancelled && isRpcInvalidError(error) ? 'invalid' : 'error',
+      ...(!cancelled && isRpcInvalidError(error) ? { choices: [...VALID_PERMISSION_MODES] } : {}),
+      reason: cancelled ? 'Qoder control cancelled.' : (error instanceof Error ? error.message : String(error)),
+      rollback,
+      ...observedQoderModeFields(),
+    });
   }
 }
 
@@ -1356,6 +1678,26 @@ function receiveLine(line: string): void {
       const effortOptional = frame.effortOptional === true;
       controlFor(requestId);
       configUpdateTail = configUpdateTail.catch(() => {}).then(() => handleConfigCommand(requestId, model, effort, effortOptional));
+      return;
+    }
+    if (frame.type === 'mode') {
+      if (typeof frame.requestId !== 'string' || !frame.requestId || frame.requestId.length > 128) {
+        throw new Error('invalid mode frame');
+      }
+      if (typeof frame.mode !== 'string'
+        || (frame.awaitApply !== undefined && typeof frame.awaitApply !== 'boolean')) {
+        emitQoderResult('mode_result', {
+          requestId: frame.requestId,
+          status: 'invalid',
+          choices: [...VALID_PERMISSION_MODES],
+        });
+        return;
+      }
+      const requestId = frame.requestId;
+      const mode = frame.mode;
+      const awaitApply = frame.awaitApply === true;
+      controlFor(requestId);
+      configUpdateTail = configUpdateTail.catch(() => {}).then(() => handleModeCommand(requestId, mode, awaitApply));
       return;
     }
     if (frame.type === 'compact') {

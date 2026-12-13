@@ -14,6 +14,7 @@
  */
 import { createHash } from 'node:crypto';
 import { guardControlRequest, type ControlCsrfTokens } from './control-csrf.js';
+import { localPeerRequestAllowed } from './local-peer.js';
 import type { DashboardRequestIdentity } from './request-identity.js';
 import { jsonRes } from './http.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -409,25 +410,19 @@ export async function handleDaemonProxyRoute(
 export async function handleOncallImprovementProxy(
   req: IncomingMessage, res: ServerResponse, url: URL, deps: DaemonProxyDeps,
   identity: DashboardRequestIdentity | null, csrfTokens: ControlCsrfTokens,
+  personalAppId?: string,
 ): Promise<boolean> {
-  const match = /^\/api\/bots\/([^/]+)\/oncall-self-improvement(?:\/(check|authorize|oauth-callback|run|approve|reject|rollback|pair|repair-permissions|playbook-skill|retry-result-delivery))?$/.exec(url.pathname);
+  const match = /^\/api\/bots\/([^/]+)\/oncall-self-improvement(?:\/(traces|check|authorize|oauth-callback|run|approve|reject|rollback|pair|repair-permissions|playbook-skill|retry-result-delivery))?$/.exec(url.pathname);
   if (!match) return false;
   const action = match[2];
   const method = req.method ?? 'GET';
-  if ((action && method !== 'POST') || (!action && method !== 'GET' && method !== 'PUT')) {
+  if (action && action !== 'traces' ? method !== 'POST' : method !== 'GET' && method !== 'PUT') {
     jsonRes(res, 405, { ok: false, error: 'method_not_allowed' });
     return true;
   }
   if (!identity?.canManageHost) {
     jsonRes(res, 403, { ok: false, error: 'owner_required' });
     return true;
-  }
-  if (method !== 'GET') {
-    const guard = guardControlRequest({ headers: req.headers, authSessionId: identity.authSessionId, tokens: csrfTokens });
-    if (!guard.ok) {
-      jsonRes(res, guard.status, { ok: false, error: guard.error });
-      return true;
-    }
   }
   const browserId = req.headers['x-botmux-oncall-browser'];
   const proof = identity.kind === 'legacy-dashboard' && typeof browserId === 'string' && /^[a-f0-9]{32}$/i.test(browserId)
@@ -443,8 +438,23 @@ export async function handleOncallImprovementProxy(
     jsonRes(res, 400, { ok: false, error: 'invalid_app_id' });
     return true;
   }
+  // Personal deployments explicitly trust the management cookie for one bot.
+  // Exclude interface addresses, platform tunnels and forwarded connections.
+  const personal = proof && personalAppId === appId && !principal
+    && localPeerRequestAllowed(true, req.socket.remoteAddress, req.headers.host, () => new Set())
+    && !Object.keys(req.headers).some(name => /^(forwarded$|x-forwarded-|x-real-ip$|x-botmux-role$)/.test(name));
   let body: string | undefined;
   if (method !== 'GET') {
+    const guard = guardControlRequest({ headers: req.headers, authSessionId: identity.authSessionId, tokens: csrfTokens });
+    if (!guard.ok) {
+      // An open local dashboard can outlive the in-memory token table. Only a
+      // same-origin, opted-in manager may renew. Never forward this request.
+      const renew = personal && guard.error === 'control_csrf_invalid' && req.headers['x-botmux-csrf'];
+      res.setHeader('cache-control', 'no-store');
+      jsonRes(res, guard.status, { ok: false, error: guard.error,
+        ...(renew ? { renewedCsrf: csrfTokens.mint(identity.authSessionId) } : {}) });
+      return true;
+    }
     try { body = JSON.stringify(await deps.readJsonBody(req, 24 * 1024)); }
     catch (error) {
       jsonRes(res, deps.isBodyTooLarge(error) ? 413 : 400, { ok: false, error: deps.isBodyTooLarge(error) ? 'body_too_large' : 'bad_json' });
@@ -452,10 +462,24 @@ export async function handleOncallImprovementProxy(
     }
   }
   const before = method === 'GET' ? url.searchParams.get('before') : null;
-  const query = before && /^[0-9a-f-]{36}$/i.test(before) ? `?before=${encodeURIComponent(before)}` : '';
+  let query = before && /^[0-9a-f-]{36}$/i.test(before) ? `?before=${encodeURIComponent(before)}` : '';
+  if (action === 'traces') {
+    query = '';
+    if (method === 'GET' && url.searchParams.get('prompts') === '1' && !url.searchParams.has('session')) {
+      query = '?prompts=1';
+    } else if (method === 'GET' && url.searchParams.has('session')) {
+      const session = url.searchParams.get('session')!;
+      if (!/^[a-z0-9_-]{1,128}$/i.test(session)) {
+        jsonRes(res, 400, { ok: false, error: 'invalid_trace' });
+        return true;
+      }
+      query = '?' + new URLSearchParams({ session });
+    }
+  }
   const response = await deps.proxyToDaemon(appId, '/api/oncall-self-improvement' + (action ? `/${action}` : '') + query, {
     method, body, headers: { 'content-type': 'application/json', ...(principal ? { 'x-botmux-oncall-owner-union': principal } : {}),
-      ...(proof ? { 'x-botmux-oncall-browser-proof': proof } : {}) },
+      ...(proof ? { 'x-botmux-oncall-browser-proof': proof } : {}),
+      ...(personal ? { 'x-botmux-oncall-personal-app': appId } : {}) },
   });
   res.writeHead(response.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
   res.end(await response.text());

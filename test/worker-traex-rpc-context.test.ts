@@ -448,6 +448,10 @@ function engageHarness(opts: {
     codexBridgeMarkPendingTurn: vi.fn(() => 'om_first'), installRpcLifecycleFailClosedOwner: vi.fn(),
     awaitingRpcActivationReplayAnchorMs: () => 1,
     codexRpcEngine: undefined, taskContinuationRpcGeneration: undefined,
+    // The runtime-plugin gate in engageCodexRpc reads the startup-captured
+    // module global; AST-extracted harness functions can't see worker module
+    // bindings, so the fixture explicitly models the default (plugin off).
+    runtimePlugin: undefined,
     remoteWsUrl: undefined, remoteThreadId: undefined, persistCliSessionId: vi.fn(),
     syncFreshCodexNativeSessionTitle: vi.fn(async () => {}),
     deferredPluginSkillCatalog: '<botmux_skills_refresh>catalog</botmux_skills_refresh>',

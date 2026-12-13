@@ -1,6 +1,6 @@
 import './helpers/require-fenced-data-dir.js';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import type { ChildProcess } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -72,7 +72,7 @@ async function request(operation: string, body: unknown, options: { nonce?: stri
   return { status: response.status, body: raw ? JSON.parse(raw) : {} };
 }
 beforeEach(async () => {
-  dataDir = mkdtempSync(join(tmpdir(), 'capacity-ipc-')); baseDir = join(dataDir, 'runs'); boot = generateWorkflowDaemonBootInstanceId(); closed = false; acquisitionPresent = false;
+  dataDir = realpathSync(mkdtempSync(join(tmpdir(), 'capacity-ipc-'))); baseDir = join(dataDir, 'runs'); boot = generateWorkflowDaemonBootInstanceId(); closed = false; acquisitionPresent = false;
   sessions.clear(); child = undefined; nativeInit = undefined; workerMessages = []; workerLogs = []; exitEvidence = {};
   originalConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
   process.env.BOTMUX_GLOBAL_CONFIG_FILE = join(dataDir, 'global.json');

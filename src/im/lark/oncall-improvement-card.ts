@@ -109,6 +109,8 @@ const failureReasons: Record<string, [zh: string, en: string]> = {
   user_authorization_required: ['Owner 的飞书授权缺少读取群历史所需的权限。', 'The owner’s Feishu authorization lacks the permissions required to read group history.'],
   app_permissions_required: ['飞书应用缺少读取权限，或权限尚未随版本发布。', 'The Feishu app lacks read permissions or those permissions have yet to be published.'],
   history_permission_denied: ['飞书拒绝读取群历史，本次没有取得可用于复盘的证据。', 'Feishu denied group history access and no review evidence was available.'],
+  no_oncall_groups: ['还没有绑定的 Oncall 群可用于检查历史。请绑定群后再检查权限。', 'No bound Oncall group is available for a history check. Bind a group and check again.'],
+  no_expansion_groups: ['主人群列表中没有群符合当前采集范围。请核对主人的群和扩展规则。', 'No group in the owner’s list matches the current scope. Check group membership and filters.'],
   group_history_unavailable: ['没有找到能用当前授权读取历史的群。', 'No group history was readable with the current authorization.'],
   temporarily_unavailable: ['暂时无法检查飞书读取权限，请稍后重试。', 'The Feishu read permission check is temporarily unavailable.'],
   lark_temporarily_unavailable: ['飞书群历史接口暂时不可用或返回了限流。', 'Feishu group history is temporarily unavailable or rate limited.'],

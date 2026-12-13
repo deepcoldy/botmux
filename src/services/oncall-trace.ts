@@ -44,6 +44,8 @@ export { suggestOncallTraceDir } from '../utils/oncall-trace-path.js';
 
 export interface OncallTraceMeta {
   schemaVersion: 1;
+  expired?: true;
+  retentionBoundary?: true;
   /** Code and Skill versions when the CLI last started, before any turn. */
   startVersions?: { at: string } & TraceVersionsRef;
   sessionId: string;
@@ -685,7 +687,7 @@ function prepareSessionOncallTraceDir({
       writeMeta(files, {
         ...meta, cliId, cliSessionId, transcriptPath, model, workingDir, loadedSkills, artifactCursor,
         artifactBaselineRequired, artifactBaselineEmpty, startVersionsCaptureId: captureId, startVersions: undefined,
-        status: 'active', closedAt: null, updatedAt: now.toISOString(),
+        status: 'active', expired: undefined, closedAt: null, updatedAt: now.toISOString(),
       });
       return path;
     });
@@ -1010,7 +1012,7 @@ function turnWithSkills(
 
 function traceConversationRange(
   previous: MessageCursor | undefined, transcript: string,
-  projection: ReturnType<typeof buildSafeInsightConversation> | undefined, gap: boolean,
+  projection: ReturnType<typeof buildSafeInsightConversation> | undefined, gap: boolean, retentionBoundary: boolean,
 ) {
   const available = projection?.messages ?? [];
   let offset = previous?.transcript === transcript ? previous.offset : 0;
@@ -1018,7 +1020,11 @@ function traceConversationRange(
   let prefixSha256: string | undefined;
   let messages = available;
   let gapCleared = false;
-  if (gap) {
+  // An expired archive must never re-import the full transcript on rotation
+  // or prefix drift. Establish a new checkpoint before showing more deltas.
+  const unverified = retentionBoundary && (!offset || available.length < offset ||
+    previous?.prefixSha256 !== stablePrefixSha256(available.slice(0, offset)));
+  if (gap || unverified) {
     // A protected turn may have advanced the transcript without publishing
     // conversation. Prove a complete prefix before resuming visible deltas.
     messages = [];
@@ -1171,7 +1177,7 @@ export async function recordOncallTraceTurn({
             try { if (transcriptPath) transcriptPath = realpathSync(expandHomePath(transcriptPath)); }
             catch { /* Use the resolved path as the projection identity. */ }
             const transcript = JSON.stringify([cliId, cliSessionId, transcriptPath]);
-            const range = traceConversationRange(meta.messageCursor, transcript, projection, gap);
+            const range = traceConversationRange(meta.messageCursor, transcript, projection, gap, !!meta.retentionBoundary);
             let { cursor, offset, messages, prefixSha256 } = range;
             const delta = {
               status: projection?.status ?? 'parse_error',
@@ -1293,4 +1299,49 @@ export async function recordOncallTraceClosed({
       });
     });
   } catch (error) { warn('record session close', error); }
+}
+
+/** Only use session-store paths. Never resolve a path supplied by the browser. */
+export function withStoredOncallTrace<T>(
+  bot: BotConfig, session: TraceSession, root: string,
+  use: (files: TraceFiles, meta: OncallTraceMeta) => T, expire = false,
+): T | undefined {
+  const path = session.oncallTraceDir;
+  if (!path || sessionTraceRoot(bot, session) !== root || !/^\d{4}-\d\d-\d\d$/.test(basename(dirname(path)))) return;
+  const read = () => withTraceFiles(root, path, files => {
+    let meta = readMeta(files, bot, session);
+    if (meta.pendingAppend) {
+      if (!expire) throw new Error('trace_write_pending');
+      withEventFile(join(files.dir, 'events.jsonl'), fd => { meta = reconcileAppend(files, fd, meta); });
+      if (meta.sessionId !== session.sessionId || meta.larkAppId !== bot.larkAppId || meta.chatId !== session.chatId) return;
+    }
+    const value = use(files, meta);
+    // Keep cursor watermarks so an explicit resume cannot re-import expired messages.
+    if (expire && value === true) writeMeta(files, {
+      ...meta, expired: true, retentionBoundary: true, artifactBaselineRequired: true, artifactBaselineEmpty: undefined,
+      turnCount: 0, recordedTurnIds: [], startVersions: undefined, loadedSkills: [],
+    });
+    return value;
+  });
+  return expire ? withFileLockSync(traceLockTarget(bot, session), read, { maxWaitMs: 0 }) : read();
+}
+
+/** Serialize report updates with turn settlement, protection changes and retention. */
+export async function withActiveOncallTrace<T>(
+  { bot, session, protection, current }: TraceContext & { protection: Protection; current?(): boolean },
+  use: (files: TraceFiles, meta: OncallTraceMeta) => T,
+): Promise<T | undefined> {
+  const path = session.oncallTraceDir;
+  if (!path || !isOncallTraceEligible(bot, session)) return;
+  return withQueuedTraceLock(traceLockTarget(bot, session), () => {
+    const publish = () => {
+      if (bot.protectedResults || current && !current() || session.status !== 'active' || session.oncallTraceDir !== path ||
+        !isOncallTraceEligible(bot, session) || isProtected(bot, session, protection)) return;
+      return withStoredOncallTrace(bot, session, sessionTraceRoot(bot, session), (files, meta) => {
+        if (meta.expired || meta.status !== 'active') return;
+        return use(files, meta);
+      });
+    };
+    return protection.withTraceProtectionFence ? protection.withTraceProtectionFence(session.chatId, publish) : publish();
+  });
 }

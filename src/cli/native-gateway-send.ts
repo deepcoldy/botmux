@@ -30,15 +30,18 @@ export interface NativeGatewaySendDeps {
   err(line: string): void;
 }
 
-const VALUE_FLAGS = new Set(['--response-kind', '--content-file']);
+const VALUE_FLAGS = new Set(['--response-kind', '--content-file', '--title']);
 const IGNORED_FLAGS = new Set(['--no-mention', '--no-quote', '--no-auto-mention']);
-const KINDS: readonly NativeGatewaySendKind[] = ['progress', 'final', 'auxiliary'];
+/** Flags that are switches, not value flags. */
+const BOOLEAN_FLAGS = new Set(['--topic-post']);
+const KINDS: readonly NativeGatewaySendKind[] = ['progress', 'final', 'auxiliary', 'topic_post'];
 
 export const NATIVE_GATEWAY_SEND_HELP = [
   '用法（企业微信会话）：',
   '  botmux send "进度或答复"                       发一条纯文字消息到当前聊天',
   '  botmux send --response-kind final "完整答复"   本轮最终答复，只发一次',
   '  botmux send --response-kind auxiliary "补充"   最终答复之后的补充',
+  '  botmux send --topic-post --title "标题" "正文"  在频道里开一条新帖（新任务容器），输出新帖 ID',
   '  正文也可以用 stdin（echo … | botmux send - 或 heredoc）或 --content-file <path> 传入；',
   '  --response-kind=final、--content-file=<path> 的等号形式同样支持。',
   '  只支持纯文字：附件、卡片、@ 提及、跨群发送等飞书功能在企业微信会话里不可用。',
@@ -86,6 +89,8 @@ export async function runNativeGatewaySend(args: string[], deps: NativeGatewaySe
         return 2;
       }
       values.set(name, value);
+    } else if (BOOLEAN_FLAGS.has(name)) {
+      values.set(name, 'true');
     } else if (IGNORED_FLAGS.has(name)) {
       continue;
     } else if (arg.startsWith('--')) {
@@ -97,7 +102,8 @@ export async function runNativeGatewaySend(args: string[], deps: NativeGatewaySe
       positionals.push(arg);
     }
   }
-  const kind = (values.get('--response-kind') ?? 'progress') as NativeGatewaySendKind;
+  const topicPost = values.get('--topic-post') === 'true';
+  const kind = (topicPost ? 'topic_post' : values.get('--response-kind') ?? 'progress') as NativeGatewaySendKind;
   if (!KINDS.includes(kind)) {
     deps.err('botmux send: --response-kind 只能是 progress、final 或 auxiliary。');
     return 2;
@@ -133,6 +139,7 @@ export async function runNativeGatewaySend(args: string[], deps: NativeGatewaySe
     sessionId,
     text,
     responseKind: kind,
+    ...(topicPost && values.get('--title') ? { title: values.get('--title') } : {}),
     ...(origin?.turnId ? { originTurnId: origin.turnId } : {}),
     ...(origin?.dispatchAttempt !== undefined ? { originDispatchAttempt: origin.dispatchAttempt } : {}),
   };
@@ -159,10 +166,16 @@ export async function runNativeGatewaySend(args: string[], deps: NativeGatewaySe
   const outcome = (payload as unknown as NativeGatewayCliSendResponse).outcome;
   switch (outcome?.status) {
     case 'delivered': {
+      if (outcome.via === 'topic_post') {
+        deps.out(`✓ 已在频道发新帖（postId: ${outcome.postId}）；它已登记为工单，后续在那个帖子下回复即可继续。`);
+        return 0;
+      }
       deps.out(outcome.via === 'card'
         ? `✓ 已更新到本轮卡片（${kind}）`
         : `✓ 已发送到企业微信（${kind}）`);
-      const hint = sendCompletionHintKey(kind, outcome.via === 'card', undefined, replyDeliveryFromEnv(deps.env));
+      const hint = kind === 'topic_post'
+        ? null
+        : sendCompletionHintKey(kind, outcome.via === 'card', undefined, replyDeliveryFromEnv(deps.env));
       if (hint) {
         deps.out(t(hint));
       }

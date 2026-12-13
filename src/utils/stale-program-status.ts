@@ -203,3 +203,19 @@ export function staleProgramStatusVerdict(e: StaleProgramStatusEvidence): 'stop'
     || e.programStatusQuietMs < STALE_PROGRAM_STATUS_QUIET_MS) return 'wait';
   return 'check-screen';
 }
+
+/** Hard ceiling for a single TRAE unarmed-latch stale-OSC recovery episode.
+ *  The normal multi-signal release lands around STALE_PROGRAM_STATUS_QUIET_MS;
+ *  this only bounds repeated revalidation while rollout evidence is missing. */
+export const TRAEX_STALE_RECOVERY_MAX_MS = 180_000;
+
+/** Whether a TRAE stale-OSC recovery attempt may keep retrying given how long
+ *  the OSC stream has been silent. The bound is measured from the LAST OSC
+ *  report (not a shared episode start) so an overlapping/new working episode
+ *  resets it and a long-lived successor that keeps reporting is never cut off. */
+export function traexStaleRecoveryWithinQuietWindow(
+  programStatusQuietMs: number,
+  maxQuietMs: number = TRAEX_STALE_RECOVERY_MAX_MS,
+): boolean {
+  return Number.isFinite(programStatusQuietMs) && programStatusQuietMs < maxQuietMs;
+}

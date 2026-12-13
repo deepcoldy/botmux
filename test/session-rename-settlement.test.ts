@@ -488,6 +488,20 @@ describe('watchNativeSessionIndex', () => {
     expect(recorded()).toBe(true);
   });
 
+  it('keeps a reattach receipt across index rotation only for the confirmed thread and watcher', () => {
+    const path = index();
+    let id = NATIVE_ID;
+    const recorded = watchNativeSessionIndex(path, TITLE, () => id, 0);
+    writeFileSync(path, record(TITLE));
+    expect(recorded()).toBe(true);
+    writeFileSync(path, '');
+    id = NATIVE_ID.toUpperCase();
+    expect(recorded()).toBe(true);
+    expect(watchNativeSessionIndex(path, TITLE, () => id, 0)()).toBe(false);
+    id = 'another-thread';
+    expect(recorded()).toBe(false);
+  });
+
   it('normalizes known input rewrites in a full-history recovery scan', () => {
     const path = index();
     writeFileSync(path, record('A/C、C ＠Bot'));

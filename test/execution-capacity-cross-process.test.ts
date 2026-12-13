@@ -1,6 +1,6 @@
 import './helpers/require-fenced-data-dir.js';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ChildProcess } from 'node:child_process';
@@ -70,7 +70,7 @@ function authorize(runId: string) {
 async function receiverRows() {
   const response = await fetchDaemonIpc(descriptor.ipcPort, '/api/execution-capacity', {}, SECRET); expect(response.status).toBe(200); return (await response.json() as any).subjects;
 }
-beforeEach(async () => { dataDir = mkdtempSync(join(tmpdir(), 'capacity-process-')); registerBot({ larkAppId: SOURCE, larkAppSecret: '', apiOnly: true, cliId: 'claude-code' }); registerBot({ larkAppId: RECEIVER, larkAppSecret: '', apiOnly: true, cliId: 'claude-code', executionConcurrency: { enabled: true, totalPerBot: 1, defaultPerInitiator: 10 } }); store.init(SOURCE); await startReceiver(); });
+beforeEach(async () => { dataDir = realpathSync(mkdtempSync(join(tmpdir(), 'capacity-process-'))); registerBot({ larkAppId: SOURCE, larkAppSecret: '', apiOnly: true, cliId: 'claude-code' }); registerBot({ larkAppId: RECEIVER, larkAppSecret: '', apiOnly: true, cliId: 'claude-code', executionConcurrency: { enabled: true, totalPerBot: 1, defaultPerInitiator: 10 } }); store.init(SOURCE); await startReceiver(); });
 afterEach(async () => {
   if (child && child.exitCode === null) {
     const process = child; const exited = new Promise<void>(resolve => process.once('exit', () => resolve()));
