@@ -87,6 +87,19 @@ import { readGrokRuntimeObservation } from '../../src/services/grok-runtime-obse
 import { ClaudeEffortObserver } from '../../src/services/claude-effort-observer.js';
 import { TerminalEffortChoiceTracker } from '../../src/services/terminal-effort-choice.js';
 import { shouldSkipScratchResumeProbe } from '../../src/services/atomcode-sessions.js';
+import { runtimePluginSandboxConflict } from '../../src/core/runtime-plugin-setting.js';
+import {
+  freezeRuntimeHostEnv,
+  markRuntimePluginStampPending,
+  readRuntimePluginStamp,
+  resolveAgentRuntime,
+  runtimePluginFingerprint,
+  runtimePluginRequiresColdStart,
+  runtimePluginWithheldEnvKeys,
+  writeRuntimePluginStamp,
+} from '../../src/core/agent-runtime.js';
+import { deferredPiPromptChannelWithheld } from '../../src/adapters/cli/pi-initial-prompt.js';
+import { PI_INITIAL_PROMPT_FILE_ENV } from '../../src/adapters/cli/pi-initial-prompt-extension.js';
 import {
   ATOMCODE_MCP_SERVERS_ENV,
   buildAtomcodeDynamicMcpServersEnv,
@@ -627,6 +640,21 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // pure helpers for both Node/vitest and Bun harness paths.
     if (key === 'envSandboxMode') return envSandboxMode;
     if (key === 'validateCodexConfigHome') return validateCodexConfigHome;
+    // Runtime-plugin lifecycle predicates/helpers are module imports invisible to
+    // the AST-extracted spawnCliBody; wire the real pure implementations (and
+    // the stamp primitives) so Bun harness shards resolve them. The plugin-gated
+    // calls only run when a caller supplies runtimePlugin.
+    if (key === 'runtimePluginSandboxConflict') return runtimePluginSandboxConflict;
+    if (key === 'runtimePluginWithheldEnvKeys') return runtimePluginWithheldEnvKeys;
+    if (key === 'deferredPiPromptChannelWithheld') return deferredPiPromptChannelWithheld;
+    if (key === 'PI_INITIAL_PROMPT_FILE_ENV') return PI_INITIAL_PROMPT_FILE_ENV;
+    if (key === 'freezeRuntimeHostEnv') return freezeRuntimeHostEnv;
+    if (key === 'resolveAgentRuntime') return resolveAgentRuntime;
+    if (key === 'readRuntimePluginStamp') return readRuntimePluginStamp;
+    if (key === 'runtimePluginRequiresColdStart') return runtimePluginRequiresColdStart;
+    if (key === 'runtimePluginFingerprint') return runtimePluginFingerprint;
+    if (key === 'writeRuntimePluginStamp') return writeRuntimePluginStamp;
+    if (key === 'markRuntimePluginStampPending') return markRuntimePluginStampPending;
     // sessionTmpRoot is pinned in the init handler; the AST-extracted function
     // cannot see worker.ts's module import, so wire the real setter (Bun shard
     // worker-absorbed-reply / queued-activation-reattach exercise init).

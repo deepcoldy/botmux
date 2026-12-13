@@ -51114,7 +51114,7 @@ async function spawnCliBody(
     // the plugin is switched off; a bare deletion would look like "no plugin"
     // and let the wrapped pane be reattached. The successful finalize below
     // replaces this with the fingerprint (or removes it for a plain launch).
-    if (!willReattachPersistent) markRuntimePluginStampPending(config.session.dataDir, cfg.sessionId);
+    if (!willReattachPersistent && runtimePlugin !== undefined) markRuntimePluginStampPending(config.session.dataDir, cfg.sessionId);
     // A verified reattach (the runtime-plugin gate above matched the pane's
     // stamp) keeps the pane the hook already wrapped; nothing is launched.
     if (runtimePlugin !== undefined && !willReattachPersistent) {
