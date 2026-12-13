@@ -40,7 +40,7 @@ export function claudeKeychainLogin(source: string, probe: boolean): Buffer | un
 
 // Accept only a transparent launcher (proxy exports + exec). Never run shell
 // code, source a profile or let it supply additional CLI flags.
-function codexLauncher(path: string) {
+export function codexLauncher(path: string) {
   const lines = readRegular(path, 4096).toString().trim().split('\n');
   const exec = /^exec "(\/[^"$`\\]+\/codex)"( --no-daemon)? "\$@"$/.exec(lines.pop() ?? '');
   if (lines.shift() !== '#!/bin/sh' || !exec) throw new Error('isolated_cli_native_required');
