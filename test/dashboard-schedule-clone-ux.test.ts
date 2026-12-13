@@ -533,6 +533,17 @@ describe('ScheduleFormModal clone, visual builder, and dirty-close guard', () =>
     expect(scheduleInput.props.value).toBe('2027-06-15T10:00+08:00');
   });
 
+  it('uses the browser offset after clearing and re-entering the same date/time', async () => {
+    // Clearing the field rebuilds to '' and therefore does not update the
+    // schedule text; the dt-change guard must still drop the preserved
+    // source so re-entering the same wall time adopts the browser offset.
+    const { builder, scheduleInput } = await renderOnceBuilder();
+    const dateTime = builder.findByProps({ type: 'datetime-local' });
+    act(() => dateTime.props.onChange({ target: { value: '' } }));
+    act(() => dateTime.props.onChange({ target: { value: '2027-06-15T10:00' } }));
+    expect(scheduleInput.props.value).toBe('2027-06-15T10:00+08:00');
+  });
+
   it('requires explicit confirmation before cloning tasks with non-copyable forward config', async () => {
     const source = {
       id: 'fwd-1',
