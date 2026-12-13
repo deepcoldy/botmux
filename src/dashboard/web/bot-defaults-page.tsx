@@ -5628,11 +5628,15 @@ export function BotAgentSection(props: {
         setDshRuntimeTouched(false);
         // Re-sync the Qoder draft from the authoritative saved value and clear its
         // dirty flag; otherwise a second unrelated save keeps sending the mode and
-        // can clobber a change made through /botconfig in between. If the daemon
-        // omitted the field (older build), keep the draft + dirty and warn.
-        if (!qoderUnconfirmed) {
+        // can clobber a change made through /botconfig in between. Only overwrite
+        // the draft when the response explicitly carries the key: an older daemon
+        // omits it, and an unedited draft must not be reset to empty. If we sent
+        // the field but it was omitted, qoderUnconfirmed keeps draft + dirty.
+        if (Object.prototype.hasOwnProperty.call(res.body, 'qoderPermissionMode')) {
           setQoderPermissionMode(normalizeQoderPermissionMode(res.body.qoderPermissionMode) ?? '');
           setQoderPermissionModeTouched(false);
+        } else if (qoderFieldSent) {
+          // Unconfirmed save: keep the draft and dirty flag (warning shown).
         }
         setRuntimeTouched(false);
         setCliSelectionTouched(false);

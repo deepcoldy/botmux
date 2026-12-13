@@ -642,6 +642,40 @@ describe('bot-config-store (/botconfig) qoderPermissionMode invariants', () => {
     }
   });
 
+  it('reconciles qoder residual on an unrelated write: illegal -> default, non-qoder -> dropped', async () => {
+    // Case 1: qoder bot with an out-of-process illegal residual. Any unrelated
+    // write must canonicalize disk to default and publish default to memory.
+    const illegalDir = makeTempDir('botmux-qoder-unrelated-illegal-');
+    const illegalPath = join(illegalDir, 'bots.json');
+    const illegalApp = 'test_qoder_unrelated_illegal';
+    setTempBotsConfig(illegalPath);
+    writeFileSync(illegalPath, JSON.stringify([{
+      larkAppId: illegalApp, larkAppSecret: 'secret', cliId: 'qodercli', qoderPermissionMode: 'acceptEdit',
+    }], null, 2));
+    for (const cfg of loadBotConfigs()) registerBot(cfg);
+    const modelSpec = findConfigField('model')!;
+    const unrelated1 = await applyConfigField(illegalApp, modelSpec, 'sonnet');
+    expect(unrelated1.ok).toBe(true);
+    expect(JSON.parse(readFileSync(illegalPath, 'utf8'))[0].qoderPermissionMode).toBe('default');
+    expect(getBot(illegalApp).config.qoderPermissionMode).toBe('default');
+
+    // Case 2: non-qoder bot carrying a residual valid qoder mode. An unrelated
+    // write must drop it from disk and never re-inject it into live memory.
+    const nonQoderDir = makeTempDir('botmux-qoder-unrelated-nonqoder-');
+    const nonQoderPath = join(nonQoderDir, 'bots.json');
+    const nonQoderApp = 'test_qoder_unrelated_nonqoder';
+    setTempBotsConfig(nonQoderPath);
+    writeFileSync(nonQoderPath, JSON.stringify([{
+      larkAppId: nonQoderApp, larkAppSecret: 'secret', cliId: 'claude-code', qoderPermissionMode: 'dontAsk',
+    }], null, 2));
+    for (const cfg of loadBotConfigs()) registerBot(cfg);
+    expect(getBot(nonQoderApp).config.qoderPermissionMode).toBeUndefined();
+    const unrelated2 = await applyConfigField(nonQoderApp, modelSpec, 'sonnet');
+    expect(unrelated2.ok).toBe(true);
+    expect(JSON.parse(readFileSync(nonQoderPath, 'utf8'))[0].qoderPermissionMode).toBeUndefined();
+    expect(getBot(nonQoderApp).config.qoderPermissionMode).toBeUndefined();
+  });
+
   it('keeps in-memory qoder mode aligned with disk under concurrent writes (commit order)', async () => {
     const dir = makeTempDir('botmux-qoder-concurrent-');
     const configPath = join(dir, 'bots.json');

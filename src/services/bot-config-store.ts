@@ -1098,29 +1098,6 @@ async function applyConfigFieldInternal(
     if (spec.configKey === 'cliId' && !isBackendVariantCliId(nextCliId)) {
       delete entry.modelBackendVariant;
     }
-    if (spec.configKey === 'cliId') {
-      if (nextCliId !== 'qodercli') {
-        delete entry.qoderPermissionMode;
-      } else {
-        // Switching TO qoder with the field omitted: reconcile a residual
-        // on-disk value (legacy/hand-edited while the CLI was non-qoder). A
-        // present-but-invalid value is rewritten to `default` (fail closed)
-        // rather than deleted to unset, which would resolve to legacy yolo.
-        const reconcile = reconcilePersistedQoderPermissionMode(
-          entry.qoderPermissionMode,
-          entry.disableCliBypass === true,
-        );
-        if (reconcile.kind === 'mode') {
-          entry.qoderPermissionMode = reconcile.mode;
-        } else {
-          delete entry.qoderPermissionMode;
-        }
-      }
-    }
-    if (spec.configKey === 'disableCliBypass' && nextDisableCliBypass
-        && currentQoderPermissionMode && !isQoderPermissionModeAllowed(currentQoderPermissionMode, true)) {
-      delete entry.qoderPermissionMode;
-    }
     if (clearedRemoteOptions.modelBackendVariant) delete entry.modelBackendVariant;
     if (clearedRemoteOptions.reasoningEffort) delete entry.reasoningEffort;
     // Legacy /botconfig env / envUnset writes share the retained layer budget.
@@ -1135,6 +1112,21 @@ async function applyConfigFieldInternal(
         hideClosedCardWorkingDir: entry.hideClosedCardWorkingDir === true,
         hideClosedCardResumeCommand: entry.hideClosedCardResumeCommand === true,
       };
+    }
+    // Unified Qoder reconciliation for EVERY committed write (not just cliId):
+    // honor CLI scope (non-qoder drops the field like the loader), fail closed
+    // present-invalid values to `default`, and apply the bypass ceiling. This
+    // keeps disk canonical even when an unrelated write observes a stale
+    // out-of-process residual, so onCommitted publishes a safe memory value.
+    if (nextCliId !== 'qodercli') {
+      delete entry.qoderPermissionMode;
+    } else {
+      const qoderReconcile = reconcilePersistedQoderPermissionMode(
+        entry.qoderPermissionMode,
+        entry.disableCliBypass === true,
+      );
+      if (qoderReconcile.kind === 'mode') entry.qoderPermissionMode = qoderReconcile.mode;
+      else delete entry.qoderPermissionMode;
     }
     // Capture the exact committed qoder value (canonical or absent) for ordered
     // memory publication in onCommitted.
