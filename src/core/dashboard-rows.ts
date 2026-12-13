@@ -72,6 +72,10 @@ export interface SessionRow extends SessionMessagePreview {
   sandboxDrift?: { session: SandboxMode; current: SandboxMode };
   cliInstanceId?: string;
   cliInstanceSource?: string;
+  /** Native CLI session id, when known. Lets IPC-spawned CLI consumers read
+   *  transcripts deterministically instead of reverse-mapping via the CLI's
+   *  state DB; omitted when the session has no native id yet. */
+  cliSessionId?: string;
   creationSource?: string;
   workspace?: WorkspaceMetadata | null;
   sessionId: string;
@@ -101,6 +105,14 @@ export interface SessionRow extends SessionMessagePreview {
   entryAgentHit?: Session['entryAgentHit'];
   status: StreamStatus | 'closed' | 'dormant';
   adopt: boolean;
+  /**
+   * Daemon-resolved TraeX child data root for CLI consumers. The daemon holds
+   * the authoritative launch/adoption facts (`adoptedFrom`,
+   * `cliLaunchSnapshot`/skipBotSet) that the compact IPC row omits; a short-lived
+   * CLI re-resolving TRAE_HOME from a second store lookup can miss and fall
+   * back to the bot one-shot env. Only present for TraeX sessions.
+   */
+  traeHome?: string;
   spawnedAt: number;
   lastMessageAt: number;
   closedAt?: number;
@@ -439,6 +451,28 @@ function sessionRuntimeFields(s: Session): Pick<SessionRow, 'runtimeId' | 'runti
   return {};
 }
 
+/** Authoritative TraeX home for the compact IPC row. Computed in the daemon
+ *  process straight from the held session's adoption/launch facts, so the CLI
+ *  never re-derives it from a lookup that may miss. Never throws: a failure
+ *  omits the field and the CLI falls back to its local resolution. */
+function traexHomeRowField(input: {
+  cliId?: string;
+  session: Session;
+  larkAppId?: string;
+  cwd?: string;
+}): Pick<SessionRow, 'traeHome'> | Record<string, never> {
+  if (input.cliId !== 'traex') return {};
+  try {
+    return {
+      traeHome: sessionTraexHome(input.session.sessionId, input.larkAppId, input.cwd, {
+        session: input.session,
+      }),
+    };
+  } catch {
+    return {};
+  }
+}
+
 function isQoderBypassBlockedForRow(ds: DaemonSession): boolean {
   if (ds.initConfig?.disableCliBypass === true) return true;
   try {
@@ -557,6 +591,9 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     } : {}),
     cliInstanceId: ds.session.cliInstanceBinding?.instanceId ?? undefined,
     cliInstanceSource: ds.session.cliInstanceBinding?.source,
+    ...((ds.session.cliSessionId ?? ds.session.adoptedFrom?.sessionId ?? ds.adoptedFrom?.sessionId)
+      ? { cliSessionId: ds.session.cliSessionId ?? ds.session.adoptedFrom?.sessionId ?? ds.adoptedFrom?.sessionId }
+      : {}),
     creationSource: ds.session.creationSource,
     entryAgent: ds.session.entryAgentHit?.agent ?? ds.session.cliLaunchSnapshot?.entryAgent,
     entryAgentHit: ds.session.entryAgentHit,
@@ -574,6 +611,15 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     // spawn — previously sat in「启动中」for minutes; project them as working.
     status,
     adopt: !!ds.adoptedFrom,
+    ...traexHomeRowField({
+      cliId: ds.session.cliLaunchSnapshot?.cliId
+        ?? ds.session.cliId
+        ?? ds.session.adoptedFrom?.cliId
+        ?? ds.adoptedFrom?.cliId,
+      session: ds.session,
+      larkAppId: ds.larkAppId,
+      cwd: ds.workingDir ?? ds.session.workingDir ?? ds.session.adoptedFrom?.cwd ?? ds.adoptedFrom?.cwd,
+    }),
     spawnedAt: sessionCreatedAtMs(ds.session) || ds.spawnedAt,
     lastMessageAt,
     ...(lastActivityAt > 0 ? { lastActivityAt } : {}),
@@ -730,6 +776,9 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     } : {}),
     cliInstanceId: s.cliInstanceBinding?.instanceId ?? undefined,
     cliInstanceSource: s.cliInstanceBinding?.source,
+    ...((s.cliSessionId ?? s.adoptedFrom?.sessionId)
+      ? { cliSessionId: s.cliSessionId ?? s.adoptedFrom?.sessionId }
+      : {}),
     creationSource: s.creationSource,
     entryAgent: s.entryAgentHit?.agent ?? s.cliLaunchSnapshot?.entryAgent,
     entryAgentHit: s.entryAgentHit,
@@ -737,6 +786,12 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     ...modelPinField(s),
     status: s.queued ? 'idle' : 'dormant',
     adopt: !!s.adoptedFrom,
+    ...traexHomeRowField({
+      cliId: s.cliLaunchSnapshot?.cliId ?? s.cliId ?? s.adoptedFrom?.cliId,
+      session: s,
+      larkAppId: s.larkAppId ?? '',
+      cwd: s.workingDir ?? s.adoptedFrom?.cwd,
+    }),
     spawnedAt: sessionCreatedAtMs(s),
     lastMessageAt: sessionLastActivityAtMs(s),
     workingDir: s.workingDir,

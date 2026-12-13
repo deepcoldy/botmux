@@ -7,7 +7,10 @@ import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js
 import { readCardStreamUsageSnapshot } from '../src/cli/card-stream-usage.js';
 import { config } from '../src/config.js';
 import { __resetSessionUsageCachesForTest } from '../src/core/cost-calculator.js';
+import { composeRowFromActive, composeRowFromPersistedActive } from '../src/core/dashboard-rows.js';
+import type { DaemonSession } from '../src/core/types.js';
 import { createSession, init as initSessionStore, updateSession } from '../src/services/session-store.js';
+import type { Session } from '../src/types.js';
 
 describe('readCardStreamUsageSnapshot', () => {
   it('returns four native buckets for an explicit custom stream without built-in card display gating', () => {
@@ -261,6 +264,141 @@ describe('readCardStreamUsageSnapshot', () => {
         cacheCreateTokens: 0,
         totalTokens: 960,
       });
+    });
+
+    it('consumes the real IPC projection for an adopted session (no adoptedFrom on the row)', () => {
+      // The production card-stream CLI gets its session from
+      // GET /api/sessions/:id, whose compact row carries `adopt:true` but drops
+      // adoptedFrom/cliLaunchSnapshot. The daemon must therefore project the
+      // resolved traeHome and native cliSessionId. Build the row from the real
+      // composer and feed THAT to the reader, with no row in this store.
+      const daemonHome = join(root, 'ipc-adopt-daemon');
+      const childHome = join(root, 'ipc-adopt-child');
+      mkdirSync(daemonHome, { recursive: true });
+      process.env.TRAE_HOME = daemonHome;
+
+      const adoptedCliSid = randomUUID();
+      writeTraexRollout(daemonHome, adoptedCliSid, {
+        inputTokens: 900,
+        cachedInputTokens: 300,
+        outputTokens: 60,
+      });
+
+      const larkAppId = 'cli_card_stream_ipc_adopt';
+      registerBot({
+        larkAppId,
+        larkAppSecret: '',
+        apiOnly: true,
+        cliId: 'traex',
+        allowedUsers: [],
+        env: { TRAE_HOME: childHome },
+      });
+
+      const session = {
+        sessionId: 'sid_ipc_adopt',
+        chatId: 'oc_ipc', rootMessageId: 'om_ipc', chatType: 'group', scope: 'thread',
+        status: 'active', createdAt: new Date().toISOString(), title: 't',
+        larkAppId, cliId: 'traex', cliSessionId: adoptedCliSid, workingDir: root,
+        adoptedFrom: {
+          source: 'tmux', tmuxTarget: 'ext:0.0', originalCliPid: 4242,
+          cliId: 'traex', sessionId: adoptedCliSid, cwd: root,
+        },
+      } as unknown as Session;
+
+      const row = composeRowFromPersistedActive(session);
+      expect(row.adopt).toBe(true);
+      expect((row as Record<string, unknown>).adoptedFrom).toBeUndefined();
+      expect(row.cliSessionId).toBe(adoptedCliSid);
+      expect(row.traeHome).toBe(daemonHome);
+
+      const usage = readCardStreamUsageSnapshot(row as unknown as Parameters<typeof readCardStreamUsageSnapshot>[0], larkAppId);
+      expect(usage).toEqual({
+        inputTokens: 600, outputTokens: 60, cacheReadTokens: 300,
+        cacheCreateTokens: 0, totalTokens: 960,
+      });
+    });
+
+    it('projects the inherited TRAE_HOME for a /cli traex session whose bot env must be skipped', () => {
+      const daemonHome = join(root, 'ipc-cli-daemon');
+      const childHome = join(root, 'ipc-cli-child');
+      mkdirSync(daemonHome, { recursive: true });
+      process.env.TRAE_HOME = daemonHome;
+
+      const managedCliSid = randomUUID();
+      writeTraexRollout(daemonHome, managedCliSid, {
+        inputTokens: 900,
+        cachedInputTokens: 300,
+        outputTokens: 60,
+      });
+
+      const larkAppId = 'cli_card_stream_ipc_cli';
+      registerBot({
+        larkAppId,
+        larkAppSecret: '',
+        apiOnly: true,
+        cliId: 'traex',
+        allowedUsers: [],
+        env: { TRAE_HOME: childHome },
+      });
+
+      const session = {
+        sessionId: 'sid_ipc_cli',
+        chatId: 'oc_ipc2', rootMessageId: 'om_ipc2', chatType: 'group', scope: 'thread',
+        status: 'active', createdAt: new Date().toISOString(), title: 't',
+        larkAppId, cliId: 'traex', cliSessionId: managedCliSid, workingDir: root,
+        cliLaunchSnapshot: { cliId: 'traex', launchedAt: new Date().toISOString() },
+      } as unknown as Session;
+
+      const row = composeRowFromPersistedActive(session);
+      // skipBotSet must keep the daemon-inherited home, not the bot child home.
+      expect(row.traeHome).toBe(daemonHome);
+      expect(row.cliSessionId).toBe(managedCliSid);
+
+      const usage = readCardStreamUsageSnapshot(row as unknown as Parameters<typeof readCardStreamUsageSnapshot>[0], larkAppId);
+      expect(usage?.totalTokens).toBe(960);
+    });
+
+    it('populates the authoritative fields on the active-session projection too', () => {
+      const daemonHome = join(root, 'ipc-active-daemon');
+      const childHome = join(root, 'ipc-active-child');
+      mkdirSync(daemonHome, { recursive: true });
+      process.env.TRAE_HOME = daemonHome;
+
+      const cliSid = randomUUID();
+      writeTraexRollout(daemonHome, cliSid, {
+        inputTokens: 900,
+        cachedInputTokens: 300,
+        outputTokens: 60,
+      });
+
+      const larkAppId = 'cli_card_stream_ipc_active';
+      registerBot({
+        larkAppId,
+        larkAppSecret: '',
+        apiOnly: true,
+        cliId: 'traex',
+        allowedUsers: [],
+        env: { TRAE_HOME: childHome },
+      });
+
+      const ds = {
+        session: {
+          sessionId: 'sid_ipc_active',
+          larkAppId, cliId: 'traex', cliSessionId: cliSid, workingDir: root,
+          status: 'active', createdAt: new Date().toISOString(),
+          chatId: 'oc_a', rootMessageId: 'om_a',
+          adoptedFrom: { cliId: 'traex', sessionId: cliSid, cwd: root },
+        },
+        larkAppId, chatId: 'oc_a', chatType: 'group', workingDir: root,
+        adoptedFrom: { cliId: 'traex', sessionId: cliSid, cwd: root },
+        worker: { pid: 1 }, lastScreenStatus: 'working', spawnedAt: 1, lastMessageAt: 2,
+      } as unknown as DaemonSession;
+
+      const row = composeRowFromActive(ds);
+      expect(row.traeHome).toBe(daemonHome);
+      expect(row.cliSessionId).toBe(cliSid);
+      const usage = readCardStreamUsageSnapshot(row as unknown as Parameters<typeof readCardStreamUsageSnapshot>[0], larkAppId);
+      expect(usage?.totalTokens).toBe(960);
     });
   });
 });

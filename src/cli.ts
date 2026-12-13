@@ -5714,6 +5714,9 @@ interface SessionData {
   previewTarget?: import('./core/session-preview.js').SessionPreviewTarget;
   lastCliInput?: string;
   adoptedFrom?: AdoptedFromData;
+  /** Daemon-resolved TraeX home from the compact IPC projection (authoritative
+   *  over a local re-derivation that may miss the store row). */
+  traeHome?: string;
   /** Deliberately suspended by the resident-session cap. No process/backing
    * session is expected until the next message cold-resumes the CLI. */
   suspendedColdResume?: boolean;
@@ -8781,17 +8784,23 @@ async function readCardUsageSnapshotForSend(
     const cliSessionId = session.cliSessionId ?? session.adoptedFrom?.sessionId;
     const cwd = session.workingDir ?? session.adoptedFrom?.cwd;
     const resolvedLarkAppId = larkAppId ?? session.larkAppId;
+    // The IPC projection's daemon-resolved traeHome is authoritative; the compact
+    // row omits adoptedFrom/cliLaunchSnapshot that a local re-derivation needs.
+    const projectedTraeHome = session.traeHome || undefined;
+    const effectiveCliId = (projectedTraeHome
+      ? 'traex'
+      : (session.cliId ?? session.adoptedFrom?.cliId ?? 'unknown')) as CliId | 'unknown';
     const snapshot = getSessionUsageSnapshot({
-      cliId: (session.cliId ?? session.adoptedFrom?.cliId ?? 'unknown') as CliId | 'unknown',
+      cliId: effectiveCliId,
       sessionId: session.sessionId,
       cliSessionId,
       cwd,
       // BOT_HOME transcript fallback for CLI-data-redirected / sandboxed bots
       // (parity with the daemon reader and the ledger/dashboard consumers).
       larkAppId: resolvedLarkAppId,
-      ...((session.cliId ?? session.adoptedFrom?.cliId) === 'traex'
+      ...(effectiveCliId === 'traex'
         ? {
-            traeHome: sessionTraexHome(session.sessionId, resolvedLarkAppId, cwd, {
+            traeHome: projectedTraeHome ?? sessionTraexHome(session.sessionId, resolvedLarkAppId, cwd, {
               adopted: Boolean(session.adoptedFrom),
             }),
           }

@@ -2,6 +2,7 @@ import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import type { CliId } from '../adapters/cli/types.js';
+import type { BackendType } from '../adapters/backend/types.js';
 import { botHomePath } from '../adapters/cli/read-isolation.js';
 import { assistantUserHome, isValidAssistantOpenId } from '../core/assistant-mode.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
@@ -42,17 +43,33 @@ import { botInjectedEnv, buildSessionChildEnv } from '../core/env-policy.js';
 /** Kimi path hits are re-validated after this long (see the `kimi` case). */
 const KIMI_PATH_HIT_TTL_MS = 30_000;
 
+/** The subset of a persisted session `sessionCliEnv` needs. Callers that already
+ *  hold the authoritative row (the daemon composing an IPC projection) pass it
+ *  instead of forcing a second store lookup that can miss in another process. */
+export interface SessionCliEnvFacts {
+  adoptedFrom?: unknown;
+  cliLaunchSnapshot?: unknown;
+  cliInstanceBinding?: unknown;
+  backendType?: BackendType;
+}
+
 /** The env a session's CLI launch uses to resolve its data/config dir
  *  (AtomCode `--data-dir`, Qoder `QODER_CONFIG_DIR`). A `/cli` selection (or
  *  native instance binding) skips the bot's env.set, while removals still
  *  apply. With no persisted launch facts, retain the bot-level one-shot
  *  fallback used by model probes and orphaned/legacy session lookups. */
-export function sessionCliEnv(sessionId: string, larkAppId?: string): NodeJS.ProcessEnv {
+export function sessionCliEnv(
+  sessionId: string,
+  larkAppId?: string,
+  preloaded?: SessionCliEnvFacts,
+): NodeJS.ProcessEnv {
   if (!larkAppId) return process.env;
   try {
     const bot = getBot(larkAppId).config;
-    let session;
-    try { session = getSession(sessionId); } catch { return botOneShotEnv(process.env, bot); }
+    let session: SessionCliEnvFacts | undefined = preloaded;
+    if (!session) {
+      try { session = getSession(sessionId); } catch { return botOneShotEnv(process.env, bot); }
+    }
     if (!session) return botOneShotEnv(process.env, bot);
     // Adopted processes were not launched with this bot/global overlay. Use the
     // daemon's inherited profile as the conservative fallback, never a profile
@@ -74,19 +91,23 @@ export function sessionCliEnv(sessionId: string, larkAppId?: string): NodeJS.Pro
  *  aware environment as the other native transcript readers, then preserve its
  *  HOME fallback as well as an explicit TRAE_HOME override.
  *
- *  `adopted` carries the caller's authoritative adoption fact. Callers that
- *  already hold the resolved session row must pass it: an adopted process was
- *  not launched with this bot's child overlay, and re-deriving adoption from a
- *  second `getSession` lookup can miss (sandboxed/non-owning CLI, unreadable
- *  store) and then wrongly fall back to the bot one-shot env. When the fact is
- *  known, use the daemon-inherited environment directly. */
+ *  Callers that already hold authoritative session facts can pass them via
+ *  `session` (daemon IPC projection) or at least `adopted` (a structural
+ *  adoptedFrom flag). An adopted process was not launched with this bot's child
+ *  overlay, and re-deriving adoption/skipBotSet from a second `getSession`
+ *  lookup can miss (sandboxed/non-owning CLI, unreadable store) and then wrongly
+ *  fall back to the bot one-shot env. */
 export function sessionTraexHome(
   sessionId: string,
   larkAppId?: string,
   workingDir?: string,
-  opts?: { adopted?: boolean },
+  opts?: { adopted?: boolean; session?: SessionCliEnvFacts },
 ): string {
-  const baseEnv = opts?.adopted ? process.env : sessionCliEnv(sessionId, larkAppId);
+  const baseEnv = opts?.session
+    ? sessionCliEnv(sessionId, larkAppId, opts.session)
+    : opts?.adopted
+      ? process.env
+      : sessionCliEnv(sessionId, larkAppId);
   const home = resolveTraexChildHome({ baseEnv });
   return isAbsolute(home) ? home : resolve(workingDir ?? process.cwd(), home);
 }

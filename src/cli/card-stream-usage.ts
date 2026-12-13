@@ -13,6 +13,13 @@ export interface CardStreamUsageSession {
   cliSessionId?: string;
   workingDir?: string;
   adoptedFrom?: { cliId?: string; sessionId?: string; cwd?: string };
+  /**
+   * Daemon-resolved TraeX child home from the IPC session projection. When
+   * present it is authoritative: the compact projection omits adoptedFrom and
+   * cliLaunchSnapshot, so a local re-derivation could miss and fall back to the
+   * wrong bot one-shot env.
+   */
+  traeHome?: string;
 }
 
 /**
@@ -28,14 +35,23 @@ export function readCardStreamUsageSnapshot(
 ): CardStreamUsageSnapshot | null {
   const cliId = (session.cliId ?? session.adoptedFrom?.cliId ?? 'unknown') as CliId | 'unknown';
   const cwd = session.workingDir ?? session.adoptedFrom?.cwd;
+  // The daemon projection resolves the TraeX root with its authoritative
+  // adoption/launch facts. Prefer it: the compact IPC row omits those facts, so
+  // re-deriving here can miss and pick the wrong bot child home. Its presence
+  // also proves the effective CLI is TraeX even if the row's cliId is unknown.
+  const projectedTraeHome = session.traeHome || undefined;
+  const effectiveCliId: CliId | 'unknown' = projectedTraeHome ? 'traex' : cliId;
   const snapshot = reader({
-    cliId,
+    cliId: effectiveCliId,
     sessionId: session.sessionId,
     cliSessionId: session.cliSessionId ?? session.adoptedFrom?.sessionId,
     cwd,
     larkAppId,
-    ...(cliId === 'traex'
-      ? { traeHome: sessionTraexHome(session.sessionId, larkAppId, cwd, { adopted: Boolean(session.adoptedFrom) }) }
+    ...(effectiveCliId === 'traex'
+      ? {
+          traeHome: projectedTraeHome
+            ?? sessionTraexHome(session.sessionId, larkAppId, cwd, { adopted: Boolean(session.adoptedFrom) }),
+        }
       : {}),
     fresh: true,
   });
