@@ -800,12 +800,18 @@ describe('WeCom /stop queue-window permission TOCTOU & edge cleanups (#5090)', (
     sendsGate.open();
     await Promise.all([tickP, stopP]);
 
-    const settled = h.bridge.state.tasks[taskKey].modelSends?.settled?.['send-1'];
-    expect(settled?.state).toBe('delivered');
+    // The pending stop must defer the permanent settlement rather than reject
+    // the send while the lane has not decided.
+    expect(h.bridge.state.tasks[taskKey].modelSends?.settled?.['send-1']?.state).toBeUndefined();
     expect(h.settleSend).not.toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({ outcome: expect.objectContaining({ status: 'rejected' }) }),
     );
+
+    // After the lane denies and rolls the stop back, the next tick delivers it.
+    await h.bridge.tick();
+    const settled = h.bridge.state.tasks[taskKey].modelSends?.settled?.['send-1'];
+    expect(settled?.state).toBe('delivered');
   });
 
   it('P2: a normally completed+d delivered task loses the stale stopRequested when its queued /stop is denied', async () => {
@@ -847,11 +853,16 @@ describe('WeCom /stop queue-window permission TOCTOU & edge cleanups (#5090)', (
     await Promise.all([tickP, stopP]);
 
     const task = h.bridge.state.tasks[taskKey];
-    expect(task.delivered).toBe(true);
     expect(task.turnTerminalState).toBe('completed');
     expect(task.result).toBe('DONE');
     // The denied /stop must not leave the completed task flagged as stopped.
     expect(task.stopRequested).toBeFalsy();
+    // Delivery was deferred while the stop was pending; rollback removed the
+    // pending entry, so the next tick publishes the real DONE answer.
+    expect(task.delivered).toBeFalsy();
+    expect(h.repliesFor('alice-task-done')).not.toContain('DONE');
+    await h.bridge.tick();
+    expect(h.bridge.state.tasks[taskKey].delivered).toBe(true);
     expect(h.repliesFor('alice-task-done')).toContain('DONE');
   });
 
@@ -898,5 +909,100 @@ describe('WeCom /stop queue-window permission TOCTOU & edge cleanups (#5090)', (
       { timeout: 5000 },
     );
     expect(h.repliesFor('alice-stop-recover')).toEqual(['此操作需要管理权限。']);
+  });
+
+  it('R2: a pending stop never calls core.interrupt, even when permission is valid at the check and revoked only afterwards', async () => {
+    const pollGate = gate();
+    const laneGate = gate();
+    let polls = 0;
+    const h = createBridgeHarness(
+      {
+        allowedUsers: ['owner'],
+        canTalkDaemonCommands: ['/status', '/stop'],
+        disableStreamingCard: true,
+      },
+      {
+        resultFn: async () => {
+          polls += 1;
+          if (polls === 2) {
+            await pollGate.wait();
+          }
+          return { ok: true, state: 'running' };
+        },
+      },
+    );
+
+    await h.bridge.receive(groupMsg('grant-alice', '/grant alice talk', 'owner', 'room'));
+    await h.bridge.receive(groupMsg('alice-task-r2int', '长任务', 'alice', 'room'));
+    await h.bridge.tick(); // dispatch + first poll (running)
+    const taskKey = messageKey(h.bridge, groupMsg('alice-task-r2int', '长任务', 'alice', 'room'));
+    expect(h.bridge.state.tasks[taskKey]).toMatchObject({ sessionId: 'sess-1' });
+
+    // Second tick parks inside the result poll while holding the lane.
+    const tickP = h.bridge.tick();
+    await pollGate.waiting;
+    // A blocker sits between the tick and the queued /stop job so we can revoke
+    // permission after the tick's side-effect check but before lane adjudication.
+    const blockerP = h.bridge.enqueue(() => laneGate.wait());
+    const stopP = h.bridge.receive(groupMsg('alice-stop-r2int', '@bot /stop', 'alice', 'room'));
+    expect(h.bridge.state.tasks[taskKey].stopRequested).toBe(true);
+
+    pollGate.open(); // tick runs its post-poll stop check while permission still holds
+    await laneGate.waiting; // blocker now holds the lane
+    h.patchPolicy({ canTalkDaemonCommands: ['/status'] }); // revoke only now
+    laneGate.open();
+    await Promise.all([tickP, blockerP, stopP]);
+
+    expect(h.repliesFor('alice-stop-r2int')).toEqual(['此操作需要管理权限。']);
+    expect(h.bridge.state.tasks[taskKey].stopRequested).toBeFalsy();
+    // The speculative interrupt must not have fired; the denied lane never commits.
+    expect(h.interrupt).toHaveBeenCalledTimes(0);
+  });
+
+  it('R2: a pending stop never permanently rejects a model send; late revocation defers delivery until rollback', async () => {
+    const sendsGate = gate();
+    const laneGate = gate();
+    let firstSends = true;
+    const h = createBridgeHarness(
+      {
+        allowedUsers: ['owner'],
+        canTalkDaemonCommands: ['/status', '/stop'],
+        disableStreamingCard: true,
+      },
+      {
+        sendsFn: async () => {
+          if (firstSends) {
+            firstSends = false;
+            await sendsGate.wait();
+          }
+          return [{ id: 'send-late-revoke', kind: 'final', text: '模型最终答复' }];
+        },
+        settleSendFn: async () => true,
+      },
+    );
+
+    await h.bridge.receive(groupMsg('grant-alice', '/grant alice talk', 'owner', 'room'));
+    await h.bridge.receive(groupMsg('alice-task-r2send', '跑任务', 'alice', 'room'));
+
+    const tickP = h.bridge.tick(); // dispatches and parks inside core.sends
+    await sendsGate.waiting;
+    const blockerP = h.bridge.enqueue(() => laneGate.wait());
+    const stopP = h.bridge.receive(groupMsg('alice-stop-r2send', '@bot /stop', 'alice', 'room'));
+    const taskKey = messageKey(h.bridge, groupMsg('alice-task-r2send', '跑任务', 'alice', 'room'));
+    expect(h.bridge.state.tasks[taskKey].stopRequested).toBe(true);
+
+    sendsGate.open(); // send loop reaches the stop gate while permission still holds
+    await laneGate.waiting;
+    h.patchPolicy({ canTalkDaemonCommands: ['/status'] }); // revoke after the check
+    laneGate.open();
+    await Promise.all([tickP, blockerP, stopP]);
+
+    expect(h.repliesFor('alice-stop-r2send')).toEqual(['此操作需要管理权限。']);
+    // The send must not have been permanently settled as rejected.
+    expect(h.bridge.state.tasks[taskKey].modelSends?.settled?.['send-late-revoke']?.state).toBeUndefined();
+
+    // After rollback the next tick delivers the send normally.
+    await h.bridge.tick();
+    expect(h.bridge.state.tasks[taskKey].modelSends?.settled?.['send-late-revoke']?.state).toBe('delivered');
   });
 });

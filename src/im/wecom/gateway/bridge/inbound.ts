@@ -377,6 +377,26 @@ export function isTaskStopEffective(this: WecomBridge, task: Task): boolean {
 }
 
 /**
+ * Whether `task.stopRequested` is backed by a lane-confirmed or host-authoritative
+ * stop rather than a speculative off-lane fast path. A pending entry exists only
+ * while the `/stop` lane job has not yet committed or rolled the mark back.
+ *
+ * Irreversible actions (`core.interrupt`, a permanent model-send/mention
+ * settlement, an external one-shot message) must key off this predicate:
+ * `isTaskStopEffective` can be true for a still-permitted pending stop, but
+ * permission may be revoked after that check and before the lane decides, in
+ * which case the lane denies and rolls the flag back too late to undo the action.
+ */
+export function isTaskStopAuthoritative(this: WecomBridge, task: Task): boolean {
+  return task.stopRequested === true && !this.pendingTaskStops.has(task.streamId);
+}
+
+/** Whether the task's stop is still a speculative fast-path mark awaiting the lane decision. */
+export function isTaskStopPending(this: WecomBridge, task: Task): boolean {
+  return task.stopRequested === true && this.pendingTaskStops.has(task.streamId);
+}
+
+/**
  * Whether `stopKey` cancelled a peer mention hand-over: either in this process
  * (`stopCancelledMentions`) or before a restart (persisted `cancelledByStopKey`
  * on the cancelled mention receipt so redelivered `/stop` keeps combined copy).

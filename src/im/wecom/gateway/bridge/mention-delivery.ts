@@ -110,11 +110,20 @@ export async function relayMentions(bridge: WecomBridge, task: Task): Promise<vo
     if (intent.status !== 'pending' || (intent.nextAttemptAt ?? 0) > Date.now()) {
       continue;
     }
-    // Re-check the stop through the pending-stop permission gate: a /stop that
-    // is later denied must not permanently cancel the mention intent.
-    if (task.revoked || bridge.isTaskStopEffective(task) || !bridge.taskAllowed(task)) {
+    if (task.revoked || !bridge.taskAllowed(task)) {
       settle(intent, 'rejected', 'cancelled');
       bridge.save();
+      continue;
+    }
+    if (bridge.isTaskStopAuthoritative(task)) {
+      // Only a lane-confirmed/host stop may permanently cancel the intent.
+      settle(intent, 'rejected', 'cancelled');
+      bridge.save();
+      continue;
+    }
+    if (bridge.isTaskStopPending(task)) {
+      // Speculative stop awaiting lane decision: keep the intent pending so a
+      // denied /stop still delivers the mention on a later tick.
       continue;
     }
     if (!bridge.peerAccepted(intent.peerId, 'mention')) {

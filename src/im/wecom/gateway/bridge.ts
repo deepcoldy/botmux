@@ -463,6 +463,14 @@ export class WecomBridge {
     return inbound.isTaskStopEffective.call(this, task);
   }
 
+  isTaskStopAuthoritative(task: Task): boolean {
+    return inbound.isTaskStopAuthoritative.call(this, task);
+  }
+
+  isTaskStopPending(task: Task): boolean {
+    return inbound.isTaskStopPending.call(this, task);
+  }
+
   resultPrivacyKey(policy: WecomBridgePolicy): string {
     return results.resultPrivacyKey.call(this, policy);
   }
