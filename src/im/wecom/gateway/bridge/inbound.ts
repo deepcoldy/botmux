@@ -162,6 +162,7 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
       chatType: message.chatType,
       conversationId: message.conversationId,
       controller: new AbortController(),
+      message,
     }
     : undefined;
   if (admission) this.mediaAdmissions.add(admission);
@@ -447,17 +448,32 @@ function rollbackFastPathStop(bridge: WecomBridge, stopKey: string): boolean {
     }
     bridge.pendingTaskStops.delete(taskId);
     const task = bridge.state.tasks[taskId];
-    if (!task || task.delivered || task.revoked) {
+    if (!task || task.revoked) {
+      continue;
+    }
+    const isLocalStopSettlement = !!pending.locallySettled
+      && task.turnTerminalState === 'interrupted'
+      && task.result === '任务已停止。'
+      && task.terminalSeq === pending.locallySettled.terminalSeq;
+    if (task.delivered) {
+      // The turn already reached the requester. An interrupted/stop outcome is
+      // visible and authoritative even if the lane now denies the /stop (the
+      // stop copy was sent while permission still held), so keep that flag. A
+      // normal completion/failure in the window makes the provisional flag
+      // stale: clear it and force ticket re-aggregation so DONE emoji, cards
+      // and the topic status recover on the next tick.
+      if (task.turnTerminalState !== 'interrupted' && task.stopRequested) {
+        task.stopRequested = false;
+        task.topicTicketSettled = false;
+        stateChanged = true;
+      }
       continue;
     }
     if (task.stopRequested) {
       task.stopRequested = false;
       stateChanged = true;
     }
-    if (pending.locallySettled
-      && task.result === '任务已停止。'
-      && task.turnTerminalState === 'interrupted'
-      && task.terminalSeq === pending.locallySettled.terminalSeq) {
+    if (isLocalStopSettlement) {
       delete task.result;
       delete task.turnTerminalState;
       delete task.completedAt;
@@ -486,9 +502,32 @@ function rollbackFastPathStop(bridge: WecomBridge, stopKey: string): boolean {
     }
   }
   for (const mediaAdmission of marks.mediaAdmissions) {
-    if (mediaAdmission.stopKey === stopKey) {
-      delete mediaAdmission.stopKey;
+    if (mediaAdmission.stopKey !== stopKey) {
+      continue;
     }
+    delete mediaAdmission.stopKey;
+    // The fast path speculatively aborted the download to free the serial lane.
+    // The /stop is now denied, so that abort must not destroy the user's media:
+    // drop the seen marker the cancelled intake wrote and re-run the message
+    // through receive once this lane job settles (the re-enqueued job is behind
+    // the current one). A now-revoked identity fails closed on re-admission.
+    const mediaMessage = mediaAdmission.message;
+    if (!mediaMessage) {
+      continue;
+    }
+    // A sender who is now fully denied (blocked user / expired grant) must fail
+    // closed: do not re-admit, and leave the original seen marker in place.
+    if (bridge.capability(mediaMessage, false) === 'denied') {
+      continue;
+    }
+    const mediaKey = messageKey(bridge, mediaMessage);
+    if (bridge.state.seen[mediaKey]) {
+      delete bridge.state.seen[mediaKey];
+      stateChanged = true;
+    }
+    void bridge.receive(mediaMessage).catch((error: unknown) => {
+      bridge.options.log?.(`[wecom] 权限拒绝的 /stop 媒体恢复失败：${error instanceof Error ? error.message : String(error)}`);
+    });
   }
   return stateChanged;
 }

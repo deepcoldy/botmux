@@ -61,6 +61,8 @@ export interface WecomInflightMediaAdmission {
   controller: AbortController;
   /** Key of the `/stop` message that cancelled this admission, once one did. */
   stopKey?: string;
+  /** The original inbound media message, used to re-admit it if the speculative `/stop` is later denied. */
+  message?: WecomInboundMessage;
 }
 
 /** A peer's group hand-over being taken off the lane before its task exists (see WecomBridge.mentionAdmissions). */

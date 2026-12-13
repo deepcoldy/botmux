@@ -465,7 +465,10 @@ export async function dispatchModelSends(bridge: WecomBridge, task: Task): Promi
       await report(bridge, task, send.id, outcomeOf(prior));
       continue;
     }
-    if (task.revoked || task.stopRequested || !bridge.taskAllowed(task)) {
+    if (task.revoked || bridge.isTaskStopEffective(task) || !bridge.taskAllowed(task)) {
+      // A provisional off-lane /stop whose permission no longer holds must not
+      // settle the model's send as not_allowed: that settlement is permanent and
+      // the later lane denial rolls the stop flag back too late.
       await refuse(bridge, task, send, 'not_allowed');
       continue;
     }

@@ -84,6 +84,8 @@ function createBridgeHarness(initialPolicy: WecomBridgePolicy, opts?: {
   connectionId?: string;
   resultFn?: (sessionId: string, triggerId: string) => Promise<TriggerResponse>;
   triggerFn?: (request: TriggerRequest) => Promise<TriggerResponse>;
+  sendsFn?: (sessionId: string, triggerId: string) => Promise<Array<{ id: string; kind: string; text: string }>>;
+  settleSendFn?: (sessionId: string, settlement: { triggerId: string; id: string; outcome: unknown }) => Promise<boolean>;
 }) {
   const dir = makeTempDir();
   const stateFile = opts?.stateFile ?? join(dir, 'state.json');
@@ -114,7 +116,14 @@ function createBridgeHarness(initialPolicy: WecomBridgePolicy, opts?: {
     state: 'running',
   })));
   const interrupt = vi.fn(async () => {});
-  const core: WecomCore = { trigger, result, interrupt };
+  const settleSend = vi.fn(opts?.settleSendFn ?? (async () => true));
+  const core: WecomCore = {
+    trigger,
+    result,
+    interrupt,
+    ...(opts?.sendsFn ? { sends: opts.sendsFn } : {}),
+    ...(opts?.settleSendFn ? { settleSend } : {}),
+  };
 
   const bridge = new WecomBridge({
     botId: opts?.botId ?? 'bot-main',
@@ -140,6 +149,7 @@ function createBridgeHarness(initialPolicy: WecomBridgePolicy, opts?: {
     trigger,
     result,
     interrupt,
+    settleSend,
     replies,
     sends,
     setPolicy: (next: WecomBridgePolicy) => { policy = { ...next }; },
@@ -751,5 +761,142 @@ describe('WeCom /stop queue-window permission TOCTOU & edge cleanups (#5090)', (
     await h.bridge.tick();
     expect(h.trigger).toHaveBeenCalledTimes(2);
     expect(h.interrupt).toHaveBeenCalledTimes(0);
+  });
+
+  it('P2: a model send is delivered (not permanently rejected) when a pending /stop loses permission mid-dispatch', async () => {
+    const sendsGate = gate();
+    let armSends = false;
+    const h = createBridgeHarness(
+      {
+        allowedUsers: ['owner'],
+        canTalkDaemonCommands: ['/status', '/stop'],
+        disableStreamingCard: true,
+      },
+      {
+        sendsFn: async () => {
+          if (armSends) {
+            armSends = false;
+            await sendsGate.wait();
+          }
+          return [{ id: 'send-1', kind: 'final', text: '模型最终答复' }];
+        },
+        settleSendFn: async () => true,
+      },
+    );
+
+    await h.bridge.receive(groupMsg('grant-alice', '/grant alice talk', 'owner', 'room'));
+    await h.bridge.receive(groupMsg('alice-task-send', '跑一个任务', 'alice', 'room'));
+
+    // The single tick dispatches the turn and parks inside core.sends.
+    armSends = true;
+    const tickP = h.bridge.tick();
+    await sendsGate.waiting;
+
+    const stopP = h.bridge.receive(groupMsg('alice-stop-send', '@bot /stop', 'alice', 'room'));
+    const taskKey = messageKey(h.bridge, groupMsg('alice-task-send', '跑一个任务', 'alice', 'room'));
+    expect(h.bridge.state.tasks[taskKey].stopRequested).toBe(true);
+    // Revoke /stop before the gated send loop re-checks the stop.
+    h.patchPolicy({ canTalkDaemonCommands: ['/status'] });
+    sendsGate.open();
+    await Promise.all([tickP, stopP]);
+
+    const settled = h.bridge.state.tasks[taskKey].modelSends?.settled?.['send-1'];
+    expect(settled?.state).toBe('delivered');
+    expect(h.settleSend).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ outcome: expect.objectContaining({ status: 'rejected' }) }),
+    );
+  });
+
+  it('P2: a normally completed+d delivered task loses the stale stopRequested when its queued /stop is denied', async () => {
+    const pollGate = gate();
+    let polls = 0;
+    const h = createBridgeHarness(
+      {
+        allowedUsers: ['owner'],
+        canTalkDaemonCommands: ['/status', '/stop'],
+        disableStreamingCard: true,
+      },
+      {
+        resultFn: async () => {
+          polls += 1;
+          if (polls === 2) {
+            await pollGate.wait();
+          }
+          return polls === 2
+            ? { ok: true, state: 'completed', output: { content: 'DONE' } }
+            : { ok: true, state: 'running' };
+        },
+      },
+    );
+
+    await h.bridge.receive(groupMsg('grant-alice', '/grant alice talk', 'owner', 'room'));
+    const taskMsg = groupMsg('alice-task-done', '跑一个任务', 'alice', 'room');
+    await h.bridge.receive(taskMsg);
+    await h.bridge.tick(); // dispatch + first poll: running
+    const taskKey = messageKey(h.bridge, taskMsg);
+    expect(h.bridge.state.tasks[taskKey].delivered).toBeFalsy();
+
+    const tickP = h.bridge.tick(); // second poll parks
+    await pollGate.waiting;
+
+    const stopP = h.bridge.receive(groupMsg('alice-stop-done', '@bot /stop', 'alice', 'room'));
+    expect(h.bridge.state.tasks[taskKey].stopRequested).toBe(true);
+    h.patchPolicy({ canTalkDaemonCommands: ['/status'] });
+    pollGate.open();
+    await Promise.all([tickP, stopP]);
+
+    const task = h.bridge.state.tasks[taskKey];
+    expect(task.delivered).toBe(true);
+    expect(task.turnTerminalState).toBe('completed');
+    expect(task.result).toBe('DONE');
+    // The denied /stop must not leave the completed task flagged as stopped.
+    expect(task.stopRequested).toBeFalsy();
+    expect(h.repliesFor('alice-task-done')).toContain('DONE');
+  });
+
+  it('P2: a media download aborted by a soon-to-be-denied /stop is re-admitted after rollback', async () => {
+    const mediaDir = makeTempDir('wecom-media-recover-');
+    const downloadStarted = gate();
+    let downloadCalls = 0;
+    const download = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      downloadCalls += 1;
+      if (downloadCalls === 1) {
+        downloadStarted.wait();
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        });
+      }
+      return new Response(encryptMedia(PNG_BYTES, AES_KEY));
+    }) as unknown as typeof fetch;
+
+    const h = createBridgeHarness(
+      {
+        allowedUsers: ['owner'],
+        canTalkDaemonCommands: ['/status', '/stop'],
+        disableStreamingCard: true,
+      },
+      { mediaDir, download },
+    );
+
+    await h.bridge.receive(groupMsg('grant-alice', '/grant alice talk', 'owner', 'room'));
+    const mediaP = h.bridge.receive(groupMsg('alice-img-recover', '', 'alice', 'room', {
+      attachments: [{ type: 'image', url: 'https://example.test/recover.png', aesKey: AES_KEY }],
+    }));
+    await downloadStarted.waiting;
+
+    const stopP = h.bridge.receive(groupMsg('alice-stop-recover', '@bot /stop', 'alice', 'room'));
+    // Revoke /stop before the queued lane job decides.
+    h.patchPolicy({ canTalkDaemonCommands: ['/status'] });
+    await mediaP;
+    await stopP;
+
+    // Rollback re-runs the media intake: the second download succeeds and a task exists.
+    await vi.waitFor(() => expect(downloadCalls).toBeGreaterThanOrEqual(2), { timeout: 5000 });
+    await vi.waitFor(
+      () => expect(Object.values(h.bridge.state.tasks).some(t => !t.delivered || t.result !== undefined)).toBe(true),
+      { timeout: 5000 },
+    );
+    expect(h.repliesFor('alice-stop-recover')).toEqual(['此操作需要管理权限。']);
   });
 });
