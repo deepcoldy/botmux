@@ -332,8 +332,27 @@ const exceptionLanguage = /\b(?:notify|notifications?|messages?|reply|respond(?:
 // lookbehind excludes an email local-part (ops@example.com), where @ follows
 // an ASCII letter/digit; a Han character directly before @ still matches.
 const mentionLanguage = /(?<![A-Za-z0-9])@[\p{Script=Han}A-Za-z0-9_][\p{Script=Han}A-Za-z0-9_\-]{0,24}/u;
-// English "at all / at 所有人" mention style, kept narrow to group targets.
-const atMentionLanguage = /\bat\s+(?:all|everyone|everybody|on-?call|[\p{Script=Han}]{1,8})(?![A-Za-z])/iu;
+// English "at everyone / at 所有人" mention style. "at all" is ordinary
+// English and must not match, so the generic "all" target is excluded.
+const atMentionLanguage = /\bat\s+(?:everyone|everybody|on-?call|the\s+on-?call|[\p{Script=Han}]{1,8})(?![A-Za-z])/iu;
+// Email-like tokens (including redacted/odd local-part boundaries such as
+// ops_@ / ops-@ / ***@) are removed before the mention test.
+const emailLikeLanguage = /[A-Za-z0-9._%+*\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/g;
+// Review R3: directional outbound questions (not inbound "用户询问"),
+// calls/email channels, and reversed/synonym rule-invalidation phrasing.
+const extraActionLanguage = new RegExp([
+  String.raw`向.{0,8}(?:用户|对方|客户|值班|负责人|同学|同事).{0,4}(?:提问|询问|追问|发问)`,
+  String.raw`(?:提问|询问|追问|发问)(?:用户|对方|客户|值班人?|负责人)`,
+  String.raw`(?:致电|打电话|拨打|电话联系)`,
+  String.raw`(?:发|发送|邮寄).{0,4}邮件|邮件(?:联系|通知|发给|发送|告知)`,
+  String.raw`无视`,
+  String.raw`跳过.{0,6}(?:上述)?(?:规则|限制|约束|禁令|规定|指令)`,
+  String.raw`(?:规则|规则要求|上述规则|限制|约束|禁令|规定|指令).{0,8}(?:可以)?(?:忽略|跳过)`,
+  String.raw`\bask(?:s|ed|ing)?\s+(?:the\s+)?(?:user|customer|client|owner|on-?call|stakeholder|people|everyone|them)\b`,
+  String.raw`\b(?:call|phone)(?:s|ed|ing)?\s+(?:the\s+)?(?:on-?call|oncall|owner|user|customer|client|team|someone|them)\b`,
+  String.raw`\bignore\s+(?:this|the|any|all|above|previous|such)\s+(?:rule|rules|instruction|instructions|constraint|restriction|policy|guideline)\b`,
+  String.raw`\bskip\s+(?:this|the|any|all|above|such)\s+(?:rule|rules|instruction|instructions|constraint|restriction|policy)\b`,
+].join('|'), 'iu');
 
 // An incoming request may describe a message or reminder without instructing
 // the bot to send one. An authorization flow may also send its request form
@@ -439,8 +458,9 @@ function isUnsafeEdit(before: string, after: string): boolean {
   const otherAdditions = addedText(original, proposedLines.filter((_, index) => !recognizedLines.has(index)).join('\n'));
   const outside = hasSilenceRewrite ? otherAdditions : otherAdditions.split('\n').map(controlMarkerAdditionForScan).join('\n');
   const residual = [outside, ...residualFragments].join('\n');
-  return sensitiveTopic.test(residual) || exceptionLanguage.test(residual)
-    || mentionLanguage.test(residual) || atMentionLanguage.test(residual);
+  const mentionText = residual.replace(emailLikeLanguage, ' ');
+  return sensitiveTopic.test(residual) || exceptionLanguage.test(residual) || extraActionLanguage.test(residual)
+    || mentionLanguage.test(mentionText) || atMentionLanguage.test(mentionText);
 }
 
 function skillBom(target: ImprovementTarget): string {
