@@ -578,4 +578,20 @@ describe('#4960-4: every TTL anchor timestamp is future-clamped', () => {
     expect(q.pruneExpired(TTL, T + WRITE_IN_FLIGHT_HOLD_MAX_MS + 1).map(t => t.turnId))
       .toEqual(['t-hold-anchor']);
   });
+
+  it('clamps a transcript-stamped far-future cliQueuedAtMs so the 30-minute CLI hold cap is not stretched', () => {
+    const q = new BridgeTurnQueue();
+    q.mark('t-cli-queue-anchor', 'fp', T, 'normalized content for the cli queue probe');
+    // cliQueuedAtMs is parsed from the CLI transcript timestamp, not the worker
+    // clock: a clock jump can leave it an hour in the future.
+    headTurn(q).cliQueuedAtMs = FAR_FUTURE;
+
+    // First sweep clamps the anchor to now and the CLI-queue hold starts fresh.
+    expect(q.pruneExpired(TTL, T)).toEqual([]);
+    expect(headTurn(q).cliQueuedAtMs).toBe(T);
+    expect(q.pruneExpired(TTL, T + CLI_QUEUE_HOLD_MAX_MS)).toEqual([]);
+    // One ms past the 30-minute cap the hold releases and the old mark expires.
+    expect(q.pruneExpired(TTL, T + CLI_QUEUE_HOLD_MAX_MS + 1).map(t => t.turnId))
+      .toEqual(['t-cli-queue-anchor']);
+  });
 });

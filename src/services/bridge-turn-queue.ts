@@ -1681,6 +1681,12 @@ export class BridgeTurnQueue {
       if (t.writeHoldStartedAtMs !== undefined && (!Number.isFinite(t.writeHoldStartedAtMs) || t.writeHoldStartedAtMs > maxValidMs)) {
         t.writeHoldStartedAtMs = now;
       }
+      if (t.cliQueuedAtMs !== undefined && (!Number.isFinite(t.cliQueuedAtMs) || t.cliQueuedAtMs > maxValidMs)) {
+        // Stamped from the CLI transcript's own timestamp (not the worker
+        // clock): a skewed/future enqueue time must not stretch the 30-minute
+        // CLI-queue hold cap by the clock offset (#4960).
+        t.cliQueuedAtMs = now;
+      }
       if (t.cliQueueReleasedAtMs !== undefined && (!Number.isFinite(t.cliQueueReleasedAtMs) || t.cliQueueReleasedAtMs > maxValidMs)) {
         t.cliQueueReleasedAtMs = now;
       }
