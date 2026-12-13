@@ -161,4 +161,65 @@ describe('MiniMax fragmented final settlement', () => {
         expect(worker.terminal.mock.calls.map(c => [c[0], c[1]])).toEqual([['om_current', 'failed'], ['om_next', 'completed']]);
       } finally { vi.useRealTimers(); }
     });
+
+  it('replaces an overflowed deferred final with an explicit failure at its FIFO position', () => {
+    const deliver = vi.fn(), log = vi.fn();
+    const receiver = new MinimaxFinalReceiver(deliver, log, () => 'Qoder CLI', {
+      shouldDefer: () => true,
+      maxFrames: 1,
+      maxBytes: 1_024,
+    });
+    const current = { turnId: 'turn-current', dispatchAttempt: 1 };
+    receiver.accept('final', { turnId: 'turn-queued-1', dispatchAttempt: 1, content: 'retained' }, current);
+    receiver.accept('final', { turnId: 'turn-queued-2', dispatchAttempt: 1, content: 'overflow' }, current);
+
+    expect(log).toHaveBeenCalledTimes(1);
+    receiver.replayDeferred({ turnId: 'turn-queued-1', dispatchAttempt: 1 });
+    receiver.replayDeferred({ turnId: 'turn-queued-2', dispatchAttempt: 1 });
+    expect(deliver).toHaveBeenCalledTimes(2);
+    expect(deliver.mock.calls[0][0]).toMatchObject({ turnId: 'turn-queued-1', content: 'retained' });
+    expect(deliver.mock.calls[1][0]).toMatchObject({ turnId: 'turn-queued-2', errorCode: 'execution_failed' });
+  });
+
+  it('atomically replaces a partially buffered chunk transaction with one failure outcome', () => {
+    const deliver = vi.fn();
+    const receiver = new MinimaxFinalReceiver(deliver, undefined, () => 'Qoder CLI', {
+      shouldDefer: () => true,
+      maxFrames: 32,
+      maxBytes: 160,
+    });
+    const current = { turnId: 'turn-current', dispatchAttempt: 1 };
+    const owner = { turnId: 'turn-large', dispatchAttempt: 1 };
+    receiver.accept('final-start', { ...owner, id: 'large-tx', total: 2 }, current);
+    receiver.accept('final-chunk', { id: 'large-tx', index: 0, data: Buffer.alloc(256, 65).toString('base64') }, current);
+    // Late fragments of the failed transaction are consumed by its overflow
+    // outcome and must not leak into the current or a subsequent owner.
+    receiver.accept('final-chunk', { id: 'large-tx', index: 1, data: Buffer.alloc(16, 66).toString('base64') }, current);
+    receiver.accept('final-end', { ...owner, id: 'large-tx', total: 2 }, current);
+
+    receiver.replayDeferred(owner);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(deliver.mock.calls[0][0]).toMatchObject({ ...owner, errorCode: 'execution_failed' });
+  });
+
+  it('keeps one compact terminal outcome per overflow owner without a reserve cutoff', () => {
+    const deliver = vi.fn();
+    const receiver = new MinimaxFinalReceiver(deliver, undefined, () => 'Qoder CLI', {
+      shouldDefer: () => true,
+      maxFrames: 1,
+      maxBytes: 1_024,
+    });
+    const current = { turnId: 'turn-current', dispatchAttempt: 1 };
+    const owners = Array.from({ length: 258 }, (_, index) => ({ turnId: `turn-${index}`, dispatchAttempt: 1 }));
+    for (const owner of owners) {
+      receiver.accept('final', { ...owner, content: `content-${owner.turnId}` }, current);
+    }
+    for (const owner of owners) receiver.replayDeferred(owner);
+
+    expect(deliver).toHaveBeenCalledTimes(owners.length);
+    expect(deliver.mock.calls[0][0]).toMatchObject({ turnId: 'turn-0', content: 'content-turn-0' });
+    for (const [index, call] of deliver.mock.calls.slice(1).entries()) {
+      expect(call[0]).toMatchObject({ turnId: `turn-${index + 1}`, errorCode: 'execution_failed' });
+    }
+  });
 });
