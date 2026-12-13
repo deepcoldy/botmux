@@ -11535,23 +11535,6 @@ ipcRoute('POST', '/api/sessions/:sessionId/resume', async (req, res, params) => 
   // session is usable right away. Off by default keeps every existing caller's
   // behaviour unchanged.
   const wake = new URL(req.url ?? '/', 'http://localhost').searchParams.get('wake') === '1';
-  // Tell the dashboard the row flipped back to active (mirror of session.update
-  // emitted by closeSession). Use `null` for closedAt — `undefined` would be
-  // dropped by JSON.stringify on the SSE wire and the aggregator's spread
-  // (`{...cur, ...patch}`) would leave the stale closedAt in place.
-  dashboardEventBus.publish({
-    type: 'session.update',
-    body: {
-      sessionId,
-      patch: {
-        status: 'active',
-        closedAt: null,
-        restoreFailed: null,
-        queuedActivationPending: null,
-        queuedActivationTailCount: null,
-      },
-    },
-  });
 
   // Notify the original chat so humans see why the session is alive again.
   // Routing follows session.scope — thread-scope replies into the thread root
