@@ -1,3 +1,4 @@
+import { isTMatesSelection, remoteRunnerForLaunch, sessionWrapperCli } from './adapters/tmates/selection.js';
 import { recoverInternalParentWakeActions } from './services/internal-parent-recovery.js';
 import { sessionContractPrimary } from './core/session-contract-primary.js';
 import {InternalTaskProgramPump} from './services/internal-task-program-pump.js';
@@ -958,7 +959,7 @@ import { sessionCliPathOverride } from './core/cli-selection-snapshot.js';
 import { explicitOpeningSnapshot, feishuTemplateRequest, feishuMentionLaunchSnapshot, mentionOpeningBotConfig } from './im/lark/mention-entry-agent.js';
 import { applyTopicModelSpec, resolveTopicSpec, type TopicSpec } from './core/topic-spec.js';
 import { topicHeaderErrorText, topicHeaderReadyText, topicSpecErrorText } from './core/topic-header-messages.js';
-import { SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
+import { SLASH_COMMAND_SHAPE, narrowFramedPassthroughCommands } from './core/passthrough-commands.js';
 import { AutoCompactCoordinator, autoCompactBlockers, formatAutoCompactSkipLog, isAutoCompactEligible, isStaleTakeoverExitToken, reconcileAutoCompactAwaySummaryDeferral, supportsNativeAutoCompactRuntime, type AutoCompactEligibilitySnapshot } from './core/auto-compact.js';
 import { resolveAutoCompactPolicy } from './services/auto-compact-policy.js';
 import type { CommandHandlerDeps } from './core/command-handler.js';
@@ -29874,12 +29875,12 @@ async function runPassthroughCascade(args: {
         // The executeThreadSlash pre-flight only sees the entry state: after
         // an earlier compact item the session can stay working and the settle
         // wait can time out, which sets timedOut and makes the loop skip the
-        // idle wait for later items. A non-idempotent qoder compact must not
-        // be submitted on that busy/timeout path (R3 P2). The item is skipped
-        // (not the whole cascade) so a following body item still goes through
-        // the normal reply path.
-        const cascadeCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
-        if (qoderChatCompactBusy(ds, cascadeCliId, item.cmd)) {
+        // idle wait for later items. A non-idempotent framed ACP compact must
+        // not be submitted on that busy/timeout path (R3 P2). The item is
+        // skipped (not the whole cascade) so a following body item still goes
+        // through the normal reply path.
+        const cascadeCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(larkAppId).config.cliId;
+        if (framedChatCompactBusy(ds, cascadeCliId, item.cmd)) {
           if (!compactBusyNoticeSent) {
             compactBusyNoticeSent = true;
             await notify(tr('card.action.compact_busy', undefined, loc));
@@ -30134,7 +30135,7 @@ function deliverPassthroughToExistingSession(
     // the input never landed — the idle auto-compact sweep would otherwise
     // release its claim and compact the same idle stretch again.
     const compactCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? passthroughBotCfg.cliId;
-    if (compactCliId === 'qodercli' && cmd === '/compact') ds.cliReady = false;
+    if (cmd === '/compact' && narrowFramedPassthroughCommands(compactCliId).includes('/compact')) ds.cliReady = false;
     turn.onDelivered?.();
     // A locally answered CLI command (/model, /cost, …) sends no request, so it
     // must not arm a warm idle-auto-compact stretch or cancel a pending retry.
@@ -31861,6 +31862,9 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // 斜杠命令执行段已搬到 executeNewTopicSlash（输入全部显式）；true = 已处理。
   if (!forceTopic) cliLaunchSnapshot = openingSnapshot(cmdContent);
   const botCfg = mentionOpeningBotConfig(selfBotForHeader.config, cliLaunchSnapshot);
+  const tmatesOpening = isTMatesSelection(botCfg.cliId, botCfg.wrapperCli);
+  // A listener observed the sender. That person did not request a TMates run.
+  if (tmatesOpening && messageListener) return;
   if (await executeNewTopicSlash({
     ctx, data, larkAppId, chatId, chatType, scope, anchor, messageId, replyRootId, replyAnchorId, parsed, resources, cmdContent,
     senderOpenId, senderUnionId, teamTrustUnionId, teamTrustAppId, isBotSenderType, isForeignBotSender, substituteTrigger,
@@ -32008,7 +32012,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // text; `content` may instead be the generated workflow prompt on legacy
   // paths. Keep those two lanes separate below. A coalesced forward already
   // carries its own context, so do not prepend a quote hint for the follow-up.
-  const codexAppQuoteContext = ctx.forwardSeedData || zeroPromptInjectionForBot(larkAppId)
+  const codexAppQuoteContext = tmatesOpening || ctx.forwardSeedData || zeroPromptInjectionForBot(larkAppId)
     ? ''
     : buildQuoteHint(parsed, scope, anchor, localeForBot(larkAppId));
   const codexAppApplicationContext = vcMeetingApplicationContext(ctx)
@@ -32023,7 +32027,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // 下载所有历史附件+长话题只取最旧 50 条且把 50 当精确总数的问题）。gate 已证明
   // 这是话题回复，无需再发网络探测。coalesced forward 已自带上下文不注入。仅首轮
   // — 后续 handleThreadReply 回合 CLI 已在首轮拿到该 hint，不重复注入。
-  const topicThreadContext = (!zeroPromptInjectionForBot(larkAppId) && parsed.rootId && parsed.rootId !== parsed.messageId && !ctx.forwardSeedData)
+  const topicThreadContext = (!tmatesOpening && !zeroPromptInjectionForBot(larkAppId) && parsed.rootId && parsed.rootId !== parsed.messageId && !ctx.forwardSeedData)
     ? buildTopicThreadContext(localeForBot(larkAppId))
     : '';
   // 话题 hint 同样前置到 codex-app 结构化 sidecar lane（与 quote hint 一致双 lane
@@ -34529,6 +34533,14 @@ async function handleThreadReplyAdmittedInner(
   const senderUnionIdForPrefix = parsed.senderUnionId || data?.sender?.sender_id?.union_id;
   const foreignBotName = isForeignBot ? lookupForeignBotName(senderOpenIdForPrefix!, larkAppId, senderUnionIdForPrefix) : undefined;
   const inputSession = activeSessions.get(runtimeSessionKey);
+  const usesTMates = (session?: Pick<Session, 'cliLaunchSnapshot' | 'cliId' | 'agentFrozen' | 'wrapperCli'>) => {
+    const live = getBot(larkAppId).config;
+    return isTMatesSelection(session?.cliLaunchSnapshot?.cliId ?? session?.cliId ?? live.cliId,
+      sessionWrapperCli(session, live.wrapperCli));
+  };
+  // Reject before charging quota or remembering a listener execution. A closed
+  // topic can still resume with its own frozen selection below.
+  if (ctx.messageListener && (inputSession || scope === 'chat') && usesTMates(inputSession?.session)) return;
   const zeroInjection = zeroPromptInjectionForBot(larkAppId, undefined,
     inputSession ? sessionPromptInjection(inputSession) : undefined);
   const botSenderPrefix = isForeignBot && !zeroInjection
@@ -34554,38 +34566,27 @@ async function handleThreadReplyAdmittedInner(
     crossChatOrigin,
   });
 
-  // `let` (not const): the v3 grill gate below may replace this with a
-  // skill-trigger prompt when the user sends `/workflow [new] <目标>` mid-thread.
   // A coalesced forward already carries the seed inline in `<forwarded_context>`,
   // so suppress only a quote whose actual parent is that seed. rootId may equal
   // the seed while parentId quotes a different message; that context must stay.
   const suppressForwardSeedQuoteHint = !!ctx.forwardSeedData
     && (!parsed.parentId
       || parsed.parentId === ctx.forwardSeedData.message?.message_id);
-  const baseQuoteAndBotContext = zeroInjection ? ''
-    : (suppressForwardSeedQuoteHint ? '' : buildQuoteHint(
-        parsed,
-        crossChatOrigin ? 'thread' : scope,
-        crossChatOrigin?.followedRootMessageId ?? anchor,
-        localeForBot(larkAppId),
-      ))
-      + botSenderPrefix
-      + buildReportReplyContext(inputSession?.session.reportReplyReferences);
-  const initialCodexAppMessageContext = zeroInjection ? ''
-    : (crossChatOrigin ? `${renderCrossChatReplyHint(crossChatOrigin)}\n` : '')
-      + baseQuoteAndBotContext;
+  const quoteHint = zeroInjection || suppressForwardSeedQuoteHint ? '' : buildQuoteHint(
+    parsed,
+    crossChatOrigin ? 'thread' : scope,
+    crossChatOrigin?.followedRootMessageId ?? anchor,
+    localeForBot(larkAppId),
+  );
+  const reportHint = zeroInjection ? '' : buildReportReplyContext(inputSession?.session.reportReplyReferences);
   const initialCodexAppApplicationContext = vcMeetingApplicationContext(ctx)
     + (zeroInjection || !ctxChatId || ctx.crossChatThreadFollowUp || ctx.oncallPrivateIntake || inputSession?.session.protectedResults
       ? '' : oncallReportHint(getBot(larkAppId).config, ctxChatId, ctxChatType, !!inputSession))
     + ingressGapApplicationContext(ctx.ingressGapDelivery)
     + await dispatchProtocolApplicationContext(larkAppId, ctxChatId, parsed, zeroInjection)
     + await secretaryV2ApplicationContext(larkAppId, ctxChatId, scope, anchor, data, zeroInjection);
-  const initialPromptContent = zeroInjection
-    ? zeroPromptTaskContent(stripCrossPrincipalAsToken(parsed.content).text, larkAppId, parsed.rootId ?? ctx.recoveredThreadRootId ?? parsed.messageId, 'none')
-    : baseQuoteAndBotContext + initialCodexAppApplicationContext
-      + stripCrossPrincipalAsToken(parsed.content).text;
-  let promptContent = initialPromptContent;
-  let rewrittenCodexAppMessageContext: string | undefined;
+  const taskText = stripCrossPrincipalAsToken(parsed.content).text;
+  let workflowPrompt: string | undefined;
   if (!prepared && !ctx.cascadeBodyReentry && !ctx.completionProposalContinuation) {
     const existingHookSession = activeSessions.get(runtimeSessionKey);
     emitHookEvent('thread.reply', {
@@ -34885,16 +34886,7 @@ async function handleThreadReplyAdmittedInner(
       await sessionReply(anchor, WORKFLOW_USAGE, 'text', larkAppId);
       return;
     }
-    const workflowPrompt = buildWorkflowGrillPrompt(threadGrill.goal);
-    // Legacy/non-clean paths still need daemon-owned VC lifecycle context.
-    // For clean Codex App, keep that trusted context in the application lane
-    // and expose only quote/bot prefixes + the generated workflow prompt as
-    // hidden untrusted message context.
-    promptContent = initialCodexAppMessageContext
-      + initialCodexAppApplicationContext
-      + workflowPrompt;
-    rewrittenCodexAppMessageContext = initialCodexAppMessageContext + workflowPrompt;
-    // fall through to normal forwarding with the rewritten promptContent
+    workflowPrompt = buildWorkflowGrillPrompt(threadGrill.goal);
   } else if (isLegacyTemplateCommand(cmdContent)) {
     await sessionReply(anchor, LEGACY_TEMPLATE_RETIRED_MESSAGE, 'text', larkAppId);
     return;
@@ -35411,6 +35403,19 @@ async function handleThreadReplyAdmittedInner(
   }
 
   const ds = dsPre;
+  // Continuity can change the target. Only now can a fresh opening consume
+  // the entry selection. Neither quoted nor report hints work on TMates.
+  const tmatesReply = !!(ctx.messageListener || quoteHint || reportHint)
+    && usesTMates(ds?.session ?? { cliLaunchSnapshot: getOpeningSnapshot() });
+  if (tmatesReply && ctx.messageListener) return;
+  const baseQuoteAndBotContext = tmatesReply ? botSenderPrefix : quoteHint + botSenderPrefix + reportHint;
+  const initialCodexAppMessageContext = zeroInjection ? ''
+    : (crossChatOrigin ? `${renderCrossChatReplyHint(crossChatOrigin)}\n` : '') + baseQuoteAndBotContext;
+  const promptContent = workflowPrompt !== undefined
+    ? initialCodexAppMessageContext + initialCodexAppApplicationContext + workflowPrompt
+    : zeroInjection
+      ? zeroPromptTaskContent(taskText, larkAppId, parsed.rootId ?? ctx.recoveredThreadRootId ?? parsed.messageId, 'none')
+      : baseQuoteAndBotContext + initialCodexAppApplicationContext + taskText;
 
   // Reserve an existing worker:null owner before ANY post-routing await.
   // withBotTurnAdmission permits concurrent turns, so two
@@ -35467,8 +35472,7 @@ async function handleThreadReplyAdmittedInner(
   // keep the Lark-authored bytes visible and move the rewritten instruction
   // into hidden untrusted context. Simple quote/bot prefixes use only the
   // prefix as context, avoiding a duplicate copy of the user text.
-  const codexAppMessageContext = rewrittenCodexAppMessageContext
-    ?? initialCodexAppMessageContext;
+  const codexAppMessageContext = initialCodexAppMessageContext + (workflowPrompt ?? '');
   const codexAppApplicationContext = initialCodexAppApplicationContext;
 
   // 附件落盘也是一次跨 owner 写入，必须早于 download / prepared attachments 交接。
@@ -37215,23 +37219,24 @@ async function handleThreadReplyAdmittedInner(
  * 推迟、透传送进已有会话。返回 true 表示已处理，入口应直接 return。
  */
 /**
- * Chat `/compact` on the qoder framed runner mirrors the compact card button
- * guard (card-handler `compact_session`): ACP compaction is a separate turn,
- * not interactive steering. While a business turn is active or the session
- * cannot accept a direct command, the chat path must reply `compact_busy` and
- * deliver nothing — otherwise reply ownership and the cliReady fence are
- * rotated for a non-idempotent compaction that would queue behind the active
- * turn. Shared by the single-command passthrough branch and the runtime
- * cascade pre-flight so a `/compact\n/compact` message cannot bypass the guard
- * through the cascade's busy-delivery path. `cmd` is the router's normalized
- * first token, so `/compact <instructions>` matches as well.
+ * Chat `/compact` on a framed ACP runner with narrow `/compact` passthrough
+ * (AtomCode / Qoder CLI) mirrors the compact card button guard (card-handler
+ * `compact_session`): ACP compaction is a separate turn, not interactive
+ * steering. While a business turn is active or the session cannot accept a
+ * direct command, the chat path must reply `compact_busy` and deliver nothing
+ * — otherwise reply ownership and the cliReady fence are rotated for a
+ * non-idempotent compaction that would queue behind the active turn. Shared by
+ * the single-command passthrough branch and the runtime cascade pre-flight so
+ * a `/compact\n/compact` message cannot bypass the guard through the cascade's
+ * busy-delivery path. `cmd` is the router's normalized first token, so
+ * `/compact <instructions>` matches as well.
  */
-function qoderChatCompactBusy(
+function framedChatCompactBusy(
   ds: DaemonSession | undefined,
   cliId: string | undefined,
   cmd: string,
 ): boolean {
-  if (cliId !== 'qodercli' || cmd !== '/compact' || !ds) return false;
+  if (cmd !== '/compact' || !ds || !narrowFramedPassthroughCommands(cliId).includes('/compact')) return false;
   if (!ds.worker || ds.worker.killed || isSessionTransferring(ds)) return false;
   return !ds.cliReady || !sessionAcceptsDirectCommand(ds);
 }
@@ -37445,7 +37450,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
     // and its busy/timeout delivery path could submit several non-idempotent
     // compactions to a session that cannot accept a direct command.
     if (slashDecision.items.some(item => item.kind === 'passthrough'
-      && qoderChatCompactBusy(cascadeDs, passthroughCliId, item.cmd))) {
+      && framedChatCompactBusy(cascadeDs, passthroughCliId, item.cmd))) {
       await cascadeDeps.sessionReply(anchor, tr('card.action.compact_busy', undefined, localeForBot(larkAppId)), 'text', larkAppId);
       return true;
     }
@@ -37733,11 +37738,12 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           await invocationDeps.sessionReply(anchor, tr('daemon.fast_unsupported_backend', undefined, localeForBot(larkAppId)), 'text', larkAppId);
           return true;
         }
-        // Qoder CLI ACP compaction is a framed turn, not interactive steering:
-        // mirror the compact card action guard (same predicate as the cascade
-        // pre-flight) so chat `/compact` (including `/compact <instructions>`)
-        // does not rotate reply ownership while a business turn is active.
-        if (qoderChatCompactBusy(ds, passthroughCliId, cmd)) {
+        // Framed ACP compaction (AtomCode / Qoder CLI) is a separate turn, not
+        // interactive steering: mirror the compact card action guard (same
+        // predicate as the cascade pre-flight) so chat `/compact` (including
+        // `/compact <instructions>`) does not rotate reply ownership while a
+        // business turn is active.
+        if (framedChatCompactBusy(ds, passthroughCliId, cmd)) {
           await invocationDeps.sessionReply(anchor, tr('card.action.compact_busy', undefined, localeForBot(larkAppId)), 'text', larkAppId);
           return true;
         }
@@ -39218,12 +39224,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   if (botIndex !== undefined) {
     cfg = reloadExactDaemonBotConfig(idx, selectedAppId, loadBotConfigAtIndex);
   }
+  const launchRunner = remoteRunnerForLaunch(cfg.cliId, cfg.wrapperCli, cfg.remoteRunner);
   if (REMOTE_SHUTDOWN_MODE === 'handoff') {
     if (durableCoordinationRuntime?.mode !== 'primary') {
       throw new Error('BOTMUX_REMOTE_SHUTDOWN_MODE=handoff requires durable coordination primary mode');
     }
     const usesRemoteRunner = cfg.backendType === 'remote-runner' || cfg.cliId === 'remote-runner';
-    if (usesRemoteRunner && !cfg.remoteRunner?.requiredCapabilities?.includes('turn_recovery')) {
+    if (usesRemoteRunner && !launchRunner?.requiredCapabilities?.includes('turn_recovery')) {
       throw new Error('BOTMUX_REMOTE_SHUTDOWN_MODE=handoff requires remoteRunner turn_recovery');
     }
   }
@@ -42910,7 +42917,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           durablePrimaryEventRuntimes.push(eventRuntime);
           durablePrimaryRuntimeByApp.set(cfg.larkAppId, primaryRuntime);
           if ((cfg.backendType === 'remote-runner' || cfg.cliId === 'remote-runner')
-              && cfg.remoteRunner?.requiredCapabilities?.includes('orphan_reconciliation')) {
+              && remoteRunnerForLaunch(cfg.cliId, cfg.wrapperCli, cfg.remoteRunner)?.requiredCapabilities?.includes('orphan_reconciliation')) {
             const recentActivityMs = durableRemoteOrphanRecentActivityMs();
             const reconciler = startDurableRemoteOrphanReconciler({
               store: durableCoordinationRuntime.store,

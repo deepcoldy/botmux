@@ -183,7 +183,10 @@ async function handOverToPeer(
   bridge.save();
   try {
     await bridge.options.core.interrupt(task.sessionId!, task.triggerId!);
-    if (task.stopRequested || task.revoked || !bridge.taskAllowed(task)) {
+    // A speculative pending /stop must not permanently cancel the at-most-once
+    // quota hand-over; only a lane-confirmed/host stop (or revocation/loss of
+    // access) is authoritative. A later denied /stop then leaves the hand-over intact.
+    if (task.revoked || !bridge.taskAllowed(task) || bridge.isTaskStopAuthoritative(task)) {
       task.fallbackIntent.status = 'cancelled';
       bridge.save();
       return;
@@ -203,7 +206,7 @@ async function handOverToPeer(
     };
     task.fallbackIntent.status = 'accepted';
     bridge.save();
-    if (task.stopRequested || task.revoked || !bridge.taskAllowed(task)) {
+    if (task.revoked || !bridge.taskAllowed(task) || bridge.isTaskStopAuthoritative(task)) {
       await bridge.peerCall(task, 'interrupt');
       return;
     }

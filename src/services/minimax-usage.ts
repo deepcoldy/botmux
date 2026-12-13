@@ -4,10 +4,21 @@ import { openDatabaseSyncNow } from './sqlite-compat.js';
 import type { SessionUsageSnapshot, SessionTokenUsage } from '../core/cost-calculator.js';
 import { minimaxUserTurnIds } from './minimax-acp-continuation.js';
 
-const cache = new Map<string, { at: number; snapshot: SessionUsageSnapshot | null }>();
+export interface MinimaxUsageObservation {
+  snapshot: SessionUsageSnapshot | null;
+  /** Epoch ms from `local_runtime_message_rows.created_at_ms` on the selected
+   *  assistant row carrying `context_usage`, or null when unavailable/invalid. */
+  latestContextAtMs: number | null;
+}
+
+const cache = new Map<string, { at: number; snapshot: SessionUsageSnapshot | null; latestContextAtMs: number | null }>();
 const empty = (): SessionUsageSnapshot => ({ context: null, tokens: null, turnTokens: null });
 const copy = (snapshot: SessionUsageSnapshot | null): SessionUsageSnapshot | null => snapshot ? structuredClone(snapshot) : null;
 const integer = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+const positiveEpochMs = (value: unknown): number | null =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= Number.MAX_SAFE_INTEGER
+    ? Math.round(value)
+    : null;
 const label = (value: unknown): string | undefined => typeof value === 'string' && value.trim() ? value.trim().slice(0, 512) : undefined;
 
 function json(value: unknown): Record<string, any> | undefined {
@@ -19,20 +30,25 @@ function json(value: unknown): Record<string, any> | undefined {
 /** Native SQLite is the authoritative source: the exported messages.jsonl
  * omits context_usage. Open read-only, query this exact native Session ID, and
  * never substitute the latest session or estimate context from cumulative usage.
- * Cache live reads briefly; turn boundaries and tests can request a fresh read. */
-export function readMinimaxUsage(databasePath: string, sessionId: string, fresh = false): SessionUsageSnapshot | null {
+ * Cache live reads briefly; turn boundaries and tests can request a fresh read.
+ * Also returns `latestContextAtMs` from `created_at_ms` on the selected context
+ * row so `botmux observe` can report the native measurement timestamp. */
+export function readMinimaxUsageWithObservation(databasePath: string, sessionId: string, fresh = false): MinimaxUsageObservation {
   const key = `${databasePath}\0${sessionId}`;
   const previous = cache.get(key);
-  if (!fresh && previous && Date.now() - previous.at < 1000) return copy(previous.snapshot);
+  if (!fresh && previous && Date.now() - previous.at < 1000) {
+    return { snapshot: copy(previous.snapshot), latestContextAtMs: previous.latestContextAtMs };
+  }
   const db = openDatabaseSyncNow(databasePath, { readOnly: true });
-  if (!db) return null;
+  if (!db) return { snapshot: null, latestContextAtMs: null };
   let snapshot: SessionUsageSnapshot | null = null;
+  let latestContextAtMs: number | null = null;
   try {
     // Keep latest-turn, cumulative and context queries on the same SQLite
     // snapshot while the native CLI commits new WAL records concurrently.
     db.exec('BEGIN');
     const session = db.prepare('SELECT history_relative_dir FROM local_runtime_sessions WHERE session_id = ?').get(sessionId) as { history_relative_dir?: string } | undefined;
-    if (!session) return null;
+    if (!session) return { snapshot: null, latestContextAtMs: null };
     snapshot = empty();
     // A bounded, validated relative path from the native record, not a scan
     // of other sessions. Do not read config.yaml, OAuth or provider credentials.
@@ -79,27 +95,32 @@ export function readMinimaxUsage(databasePath: string, sessionId: string, fresh 
         if (integer(turn.input) && integer(turn.output)) snapshot.turnTokens = { in: turn.input, out: turn.output };
       }
     }
-    const messages = db.prepare(`SELECT data_json FROM local_runtime_message_rows WHERE session_id = ? AND role = 'assistant'
-      ORDER BY created_at_ms DESC, id DESC LIMIT 32`).all(sessionId) as Array<{ data_json?: string }>;
+    const messages = db.prepare(`SELECT data_json, created_at_ms FROM local_runtime_message_rows WHERE session_id = ? AND role = 'assistant'
+      ORDER BY created_at_ms DESC, id DESC LIMIT 32`).all(sessionId) as Array<{ data_json?: string; created_at_ms?: unknown }>;
     for (const row of messages) {
       const message = json(row.data_json);
       const usage = message?.context_usage ?? message?.contextUsage;
       if (!integer(usage?.usedTokens) || !integer(usage?.contextWindowTokens) || usage.contextWindowTokens <= 0) continue;
       snapshot.context = { usedTokens: usage.usedTokens, windowTokens: usage.contextWindowTokens,
-        percentUsed: Math.round(usage.usedTokens / usage.contextWindowTokens * 100) };
+        percentUsed: Math.round(Math.max(0, Math.min(1, usage.usedTokens / usage.contextWindowTokens)) * 100) };
+      latestContextAtMs = positiveEpochMs(row.created_at_ms);
       break;
     }
-    return snapshot;
+    return { snapshot, latestContextAtMs };
   } catch {
     // Unsupported schema, a busy/corrupt database, or a partial native write
     // must never break card delivery or replace missing metrics with zeroes.
-    return snapshot;
+    return { snapshot, latestContextAtMs };
   } finally {
     try { db.exec('ROLLBACK'); } catch { /* no transaction if BEGIN failed */ }
     db.close();
     if (cache.size >= 128 && !cache.has(key)) cache.delete(cache.keys().next().value!);
-    cache.set(key, { at: Date.now(), snapshot: copy(snapshot) });
+    cache.set(key, { at: Date.now(), snapshot: copy(snapshot), latestContextAtMs });
   }
+}
+
+export function readMinimaxUsage(databasePath: string, sessionId: string, fresh = false): SessionUsageSnapshot | null {
+  return readMinimaxUsageWithObservation(databasePath, sessionId, fresh).snapshot;
 }
 
 export function resetMinimaxUsageCacheForTest(): void { cache.clear(); }

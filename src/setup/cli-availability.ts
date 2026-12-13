@@ -1,3 +1,4 @@
+import { isTMatesSelection } from '../adapters/tmates/selection.js';
 import { isAbsolute } from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -63,6 +64,7 @@ export function hasAgentLaunchConfigChanged(
  * Mira and Riff are API-backed and therefore have no local CLI requirement.
  */
 function requiredCommand(input: CliAvailabilityInput, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (isTMatesSelection(input.cliId, input.wrapperCli)) return undefined;
   const wrapperBin = input.wrapperCli ? parseWrapperCli(input.wrapperCli)[0] : undefined;
   if (wrapperBin) return wrapperBin;
 

@@ -2918,8 +2918,13 @@ export function ScheduleFormModal(props: {
   }
 
   function handleVisualBuilderChange(nextState: ScheduleBuilderState): void {
-    setBuilderState(nextState);
-    const expr = buildExpressionFromVisual(nextState);
+    const state = nextState.onceSource && (
+      nextState.mode !== builderState.mode
+      || nextState.onceDateTime !== builderState.onceDateTime
+      || schedule !== nextState.onceSource.expression
+    ) ? { ...nextState, onceSource: undefined } : nextState;
+    setBuilderState(state);
+    const expr = buildExpressionFromVisual(state);
     if (expr) {
       setSchedule(expr);
       setScheduleTouched(true);

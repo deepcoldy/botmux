@@ -1,6 +1,7 @@
 import { createElement } from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { computeNextRun, parseSchedule } from '../src/core/scheduler.js';
 import { BotSearchPicker } from '../src/dashboard/web/bot-search-picker.js';
 import { confirm } from '../src/dashboard/web/confirm-modal.js';
 import { fetchGroupsSnapshot } from '../src/dashboard/web/groups-api.js';
@@ -49,6 +50,7 @@ const BOT_B = {
   schedulePreconditionFileRoot: '/srv/bot-b/trusted',
 };
 const BOTS = [BOT_A, BOT_B];
+const ONCE_RULE = '2027-06-15T10:00+13:00';
 const CHATS = [
   {
     chatId: 'oc_shared',
@@ -70,6 +72,8 @@ function textOf(node: TestRenderer.ReactTestInstance): string {
     .map(child => (typeof child === 'string' ? child : textOf(child)))
     .join('');
 }
+
+afterEach(() => vi.restoreAllMocks());
 
 describe('schedules-helpers pure logic', () => {
   it('builds localized copy names and detects expired one-shot schedules', () => {
@@ -189,6 +193,19 @@ describe('schedules-helpers pure logic', () => {
     expect(previewNextScheduleRuns('2028-05-15T10:00+08:00', 5, 'Asia/Shanghai', now, scheduleInputHasInstant)).toHaveLength(1);
   });
 
+  it.each([
+    ONCE_RULE,
+    '2027-06-15T10:00:45.123Z',
+    '2027-06-15 10:00:45 GMT+1300 (local time)',
+  ])('preserves the explicit instant when rebuilding an unchanged one-shot rule: %s', rule => {
+    vi.spyOn(Date.prototype, 'getTimezoneOffset').mockReturnValue(-480);
+    const state = parseExpressionToVisual(rule)!;
+    expect(state.onceDateTime).toBe('2027-06-15T10:00');
+    expect(buildExpressionFromVisual(state)).toBe(rule);
+    expect(buildExpressionFromVisual({ ...state, onceDateTime: '2027-06-16T11:30' }))
+      .toBe('2027-06-16T11:30+08:00');
+  });
+
   it('orders Sunday last in weekly output and computes exact interval preview instants', () => {
     const base = defaultScheduleBuilderState();
     // Cron dow 0=Sunday; the builder sorts the Sunday sentinel (0) after Saturday (6).
@@ -208,6 +225,42 @@ describe('schedules-helpers pure logic', () => {
     // Explicit-offset one-shot previews the exact instant in UTC.
     expect(previewNextScheduleRuns('2028-05-15T10:00+08:00', 5, 'Asia/Shanghai', now, scheduleInputHasInstant))
       .toEqual(['2028-05-15T02:00:00.000Z']);
+  });
+
+  describe('recurring schedule previews from 10:47:23 in Asia/Shanghai', () => {
+    const timeZone = 'Asia/Shanghai';
+    const now = Date.parse('2026-12-07T10:47:23+08:00');
+
+    beforeEach(() => {
+      vi.stubEnv('BOTMUX_SCHEDULE_TIMEZONE', timeZone);
+      vi.spyOn(Date, 'now').mockReturnValue(now);
+    });
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      // The Date.now spy is not restored by unstubAllEnvs; without this the
+      // frozen clock leaks into later tests in this file (vitest does not
+      // restore spies unless restoreMocks is enabled).
+      vi.restoreAllMocks();
+    });
+
+    it.each([
+      ['每小时', '0 * * * *', '2026-12-07T03:00:00.000Z'],
+      ['每1小时', '0 * * * *', '2026-12-07T03:00:00.000Z'],
+      ['每5小时', '0 */5 * * *', '2026-12-07T07:00:00.000Z'],
+      ['每7分钟', '*/7 * * * *', '2026-12-07T02:49:00.000Z'],
+    ])('aligns the preview for %s with the scheduler wall clock', (rule, cron, firstRun) => {
+      const expected = previewNextScheduleRuns(cron, 5, timeZone, now);
+      expect(expected).toHaveLength(5);
+      expect(expected[0]).toBe(firstRun);
+      expect(computeNextRun(parseSchedule(rule))).toBe(firstRun);
+      expect(previewNextScheduleRuns(rule, 5, timeZone, now)).toEqual(expected);
+    });
+
+    it('keeps every 1h a fixed interval from now', () => {
+      const preview = previewNextScheduleRuns('every 1h', 2, timeZone, now);
+      expect(preview).toEqual(['2026-12-07T03:47:23.000Z', '2026-12-07T04:47:23.000Z']);
+      expect(computeNextRun(parseSchedule('every 1h'))).toBe(preview[0]);
+    });
   });
 
   it('maps clone forward-execution config to carried DTO fields vs explicit losses', () => {
@@ -428,6 +481,104 @@ describe('ScheduleFormModal clone, visual builder, and dirty-close guard', () =>
 
     const previewBox = modal.root.findByProps({ className: 'schedule-preview-runs' });
     expect(previewBox.findAllByType('li')).toHaveLength(5);
+  });
+
+  async function renderBuilder(rule?: string) {
+    const modal = await renderModal(rule === undefined ? {} : { editing: {
+      id: 'scheduled-job',
+      name: 'Scheduled job',
+      schedule: rule,
+      prompt: 'Run the job',
+      larkAppId: 'cli_bot_a',
+      chatIds: ['oc_shared'],
+    } });
+    const { root } = modal;
+    const toggle = root.findByProps({ className: 'schedule-template-chip schedule-builder-toggle' });
+    act(() => toggle.props.onClick());
+    const builder = root.findByProps({ 'data-testid': 'schedule-visual-builder' });
+    const modeTab = (label: string) => builder.findAllByType('button')
+      .find(b => b.props.role === 'tab' && b.children.includes(label))!;
+    const scheduleInput = root.findByProps({ placeholder: tr('schedules.form.scheduleHelp') });
+    return { ...modal, builder, modeTab, scheduleInput };
+  }
+
+  function renderOnceBuilder(rule = ONCE_RULE) {
+    vi.spyOn(Date.prototype, 'getTimezoneOffset').mockReturnValue(-480);
+    return renderBuilder(rule);
+  }
+
+  it.each([ONCE_RULE, '2027-06-15T10:00'])('keeps a one-shot rule byte-for-byte when reselecting its mode: %s', async rule => {
+    const { root, onSubmit, modeTab, scheduleInput } = await renderOnceBuilder(rule);
+    const onceTab = modeTab(tr('schedules.builder.modeOnce'));
+    expect(onceTab.props['aria-selected']).toBe(true);
+    expect(scheduleInput.props.value).toBe(rule);
+
+    act(() => onceTab.props.onClick());
+    expect(scheduleInput.props.value).toBe(rule);
+    act(() => root.findByType('form').props.onSubmit({ preventDefault() {} }));
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ schedule: rule }));
+  });
+
+  it('rebuilds a one-shot rule after applying the hourly template', async () => {
+    const { root, onSubmit, modeTab, scheduleInput } = await renderOnceBuilder();
+    const hourlyCron = '0 * * * *';
+    const templates = root.findByProps({ role: 'group', 'aria-label': tr('schedules.form.templates') });
+    for (const button of templates.findAllByType('button')) {
+      if (button.props['aria-expanded'] !== undefined) continue;
+      act(() => button.props.onClick());
+      if (scheduleInput.props.value === hourlyCron) break;
+    }
+    expect(scheduleInput.props.value).toBe(hourlyCron);
+
+    const onceTab = modeTab(tr('schedules.builder.modeOnce'));
+    expect(onceTab.props['aria-selected']).toBe(true);
+    act(() => onceTab.props.onClick());
+    expect(scheduleInput.props.value).toBe('2027-06-15T10:00+08:00');
+    act(() => root.findByType('form').props.onSubmit({ preventDefault() {} }));
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ schedule: '2027-06-15T10:00+08:00' }));
+  });
+
+  it.each([
+    ['a blank form', undefined],
+    ['a rule the builder cannot represent', '0 6 1 * *'],
+  ] as const)('applies the default daily rule to %s', async (_description, rule) => {
+    const { modeTab, scheduleInput } = await renderBuilder(rule);
+    expect(scheduleInput.props.value).toBe(rule ?? '');
+    const dailyTab = modeTab(tr('schedules.builder.modeDaily'));
+    expect(dailyTab.props['aria-selected']).toBe(true);
+
+    act(() => dailyTab.props.onClick());
+    expect(scheduleInput.props.value).toBe('0 9 * * *');
+  });
+
+  it('switches away from one-shot and back using the browser offset', async () => {
+    const { modeTab, scheduleInput } = await renderOnceBuilder();
+    act(() => modeTab(tr('schedules.builder.modeDaily')).props.onClick());
+    expect(scheduleInput.props.value).toBe('0 10 * * *');
+
+    act(() => modeTab(tr('schedules.builder.modeOnce')).props.onClick());
+    expect(scheduleInput.props.value).toBe('2027-06-15T10:00+08:00');
+  });
+
+  it('uses the browser offset when editing a one-shot date/time, even after changing it back', async () => {
+    const { builder, scheduleInput } = await renderOnceBuilder();
+    const dateTime = builder.findByProps({ type: 'datetime-local' });
+    act(() => dateTime.props.onChange({ target: { value: '2027-06-16T11:30' } }));
+    expect(scheduleInput.props.value).toBe('2027-06-16T11:30+08:00');
+
+    act(() => dateTime.props.onChange({ target: { value: '2027-06-15T10:00' } }));
+    expect(scheduleInput.props.value).toBe('2027-06-15T10:00+08:00');
+  });
+
+  it('uses the browser offset after clearing and re-entering the same date/time', async () => {
+    // Clearing the field rebuilds to '' and therefore does not update the
+    // schedule text; the dt-change guard must still drop the preserved
+    // source so re-entering the same wall time adopts the browser offset.
+    const { builder, scheduleInput } = await renderOnceBuilder();
+    const dateTime = builder.findByProps({ type: 'datetime-local' });
+    act(() => dateTime.props.onChange({ target: { value: '' } }));
+    act(() => dateTime.props.onChange({ target: { value: '2027-06-15T10:00' } }));
+    expect(scheduleInput.props.value).toBe('2027-06-15T10:00+08:00');
   });
 
   it('requires explicit confirmation before cloning tasks with non-copyable forward config', async () => {

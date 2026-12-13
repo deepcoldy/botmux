@@ -167,7 +167,7 @@ export function parseClaudeInsight(path: string, opts: InsightReaderOptions = {}
     if (isUserPromptEvent(entry)) {
       currentTurn++;
       turnActivityMs[currentTurn] = ms;
-      const preview = safePromptPreview(promptText(entry), opts.promptMax);
+      const preview = safePromptPreview(promptText(entry), opts);
       if (preview) turnPrompts[currentTurn] = preview;
     }
 

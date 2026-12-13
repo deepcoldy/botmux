@@ -284,7 +284,7 @@ export function parseCodexInsight(path: string, opts: InsightReaderOptions = {})
     }
     currentTurn++;
     turnActivityMs[currentTurn] = ms;
-    const preview = safePromptPreview(raw, opts.promptMax);
+    const preview = safePromptPreview(raw, opts);
     if (preview) turnPrompts[currentTurn] = preview;
     pendingPromptMirror = { text, ms, dialect, turnId: id };
   };

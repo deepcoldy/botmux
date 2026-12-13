@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { fetchGroupsNamesSnapshot } from './groups-api.js';
 import { previewMarkdownHtml } from './preview-markdown.js';
 import { copyText } from './clipboard.js';
@@ -13,7 +13,7 @@ import { useT } from './react-hooks.js';
 import { formatBytes } from './update-action.js';
 
 type Settings = NonNullable<BotDefaultsRow['defaultOncall']>;
-type Props = { bot: BotDefaultsRow; browser: string };
+type Props = { bot: BotDefaultsRow };
 const endpoint = (bot: BotDefaultsRow) => '/api/bots/' + encodeURIComponent(bot.larkAppId) + '/oncall-self-improvement/traces';
 
 // Keep every dynamic label reachable as a complete literal key so the
@@ -42,7 +42,7 @@ const TRACE_ERROR_KEY: Record<TraceError, string> = { owner: 'ocTrace.owner', un
 const EMPTY_KEY = { empty: 'ocTrace.empty', off: 'ocTrace.off' } as const;
 const EMPTY_HINT_KEY = { empty: 'ocTrace.emptyHint', off: 'ocTrace.offHint' } as const;
 
-function useTraceRead<T>({ bot, browser }: Props, active: boolean, query = '') {
+function useTraceRead<T>({ bot }: Props, active: boolean, query = '') {
   const [data, setData] = useState<T>();
   const [error, setError] = useState<'' | TraceError>('');
   const [revision, setRevision] = useState(0);
@@ -54,13 +54,16 @@ function useTraceRead<T>({ bot, browser }: Props, active: boolean, query = '') {
     if (!active || !dir) return;
     const controller = new AbortController();
     const { signal } = controller;
-    void fetch(url, { headers: { 'x-botmux-oncall-browser': browser }, signal }).then(async res => {
-      if (!res.ok) throw new Error(res.status === 403 ? 'owner' : 'unavailable');
+    void fetch(url, { signal }).then(async res => {
+      if (!res.ok) {
+        if (!signal.aborted) setError(res.status === 401 || res.status === 403 ? 'owner' : 'unavailable');
+        return;
+      }
       const value = await res.json();
       if (!signal.aborted) setData(value);
-    }).catch(e => { if (!signal.aborted) setError(e.message === 'owner' ? 'owner' : 'unavailable'); });
+    }).catch(() => { if (!signal.aborted) setError('unavailable'); });
     return () => controller.abort();
-  }, [active, browser, url, dir, revision]);
+  }, [active, url, dir, revision]);
   return { data, error, refresh: () => setRevision(r => r + 1) };
 }
 
@@ -73,7 +76,7 @@ type PromptSnapshot = {
 
 function TracePromptEditor(props: Props & { initial: PromptSnapshot; reload(): void }) {
   const tr = useT();
-  const write = useOncallWrite(props.browser);
+  const write = useOncallWrite();
   const [saved, setSaved] = useState(props.initial);
   const [draft, setDraft] = useState(saved.prompts);
   const [field, setField] = useState<TracePromptKey>('initial');
@@ -156,8 +159,8 @@ function TracePromptSettings(props: Props) {
 
 export function TraceSettings(props: Props & { usage?: TraceList; saved(value: Settings): void }) {
   const tr = useT();
-  const { bot, browser } = props;
-  const write = useOncallWrite(browser);
+  const { bot } = props;
+  const write = useOncallWrite();
   const settings = bot.defaultOncall!;
   const data = props.usage;
   const [enabled, setEnabled] = useState(!!settings.traceDir);
@@ -226,7 +229,7 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
       <button type="button" className="btn-sm btn-primary" disabled={busy || (enabled && !dir.trim())} data-action="save-traces"
         onClick={() => void save()}>{tr('botDefaults.save')}</button>
     </div>}
-    {settings.traceDir && <div hidden={!enabled}><TracePromptSettings bot={bot} browser={browser} /></div>}
+    {settings.traceDir && <div hidden={!enabled}><TracePromptSettings bot={bot} /></div>}
   </section>;
 }
 
@@ -445,7 +448,10 @@ export function TraceViewer(props: Props & {
   const card = useRef<HTMLElement>(null);
   const [wide, setWide] = useState(false);
   const [selected, select] = useState<string>();
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
   useEffect(() => { select(undefined); }, [props.active, bot.larkAppId]);
+  useEffect(() => { setPage(1); }, [bot.larkAppId]);
   useEffect(() => {
     const el = card.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
@@ -455,7 +461,6 @@ export function TraceViewer(props: Props & {
   }, []);
   const [group, setGroup] = useState('');
   const [range, setRange] = useState('0');
-  const [limit, setLimit] = useState(15);
   const rows = data?.rows ?? [];
   const [resolved, setResolved] = useState<Map<string, string>>(new Map());
   useEffect(() => {
@@ -475,11 +480,31 @@ export function TraceViewer(props: Props & {
   const groupName = (r: TraceRow) => names.get(r.chatId) || tr('oncallBoard.traces');
   const cutoff = Number(range) ? Date.now() - Number(range) * 86400000 : 0;
   const filtered = rows.filter(r => (!group || r.chatId === group) && Date.parse(r.createdAt) >= cutoff);
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const startIndex = (safePage - 1) * pageSize;
+  const visibleRows = filtered.slice(startIndex, startIndex + pageSize);
+  const pageNumbers = totalPages <= 5
+    ? Array.from({ length: totalPages }, (_, i) => i + 1)
+    : [...new Set([1, safePage - 1, safePage, safePage + 1, totalPages].filter(p => p >= 1 && p <= totalPages))];
+  useEffect(() => {
+    if (page > totalPages) setPage(totalPages);
+  }, [page, totalPages]);
   const empty = enabled ? 'empty' : 'off';
   const readable = filtered.filter(r => !r.restricted);
   const index = readable.findIndex(r => r.sessionId === selected);
   const row = readable[index];
   const inline = !!row && wide;
+  function resetPage() {
+    select(undefined);
+    setPage(1);
+  }
+  function goToPage(next: number) {
+    if (next === safePage) return;
+    setPage(next);
+    const el = card.current;
+    if (el && el.getBoundingClientRect().top < 120) el.scrollIntoView({ block: 'start' });
+  }
   function openReader(target: TraceRow) {
     select(target.sessionId);
     if (!wide) return;
@@ -492,11 +517,11 @@ export function TraceViewer(props: Props & {
   }
   function closeReader() {
     select(undefined);
-    if (!wide) return;
     const i = filtered.indexOf(row);
-    setLimit(n => Math.max(n, i + 1));
+    if (i < 0) return;
+    setPage(Math.floor(i / pageSize) + 1);
     requestAnimationFrame(() => {
-      const button = card.current?.querySelectorAll<HTMLButtonElement>('.oc-session')[i];
+      const button = card.current?.querySelectorAll<HTMLButtonElement>('.oc-session')[i % pageSize];
       button?.focus({ preventScroll: true });
       button?.scrollIntoView({ block: 'nearest' });
     });
@@ -511,9 +536,9 @@ export function TraceViewer(props: Props & {
       <h3>{tr('oncallBoard.traces')}{data && <span className="oc-badge">{tr('ocTrace.sessions', { n: filtered.length })}</span>}</h3>
       {!!rows.length && (<div className="oc-filters">
         <DropdownField dataInput="traceGroup" ariaLabel={tr('ocTrace.groups')} value={group} searchable={names.size > 6}
-          options={[{ value: '', label: tr('ocTrace.groups') }, ...Array.from(names, ([value, label]) => ({ value, label }))]} onChange={id => { select(undefined); setGroup(id); }} />
+          options={[{ value: '', label: tr('ocTrace.groups') }, ...Array.from(names, ([value, label]) => ({ value, label }))]} onChange={id => { setGroup(id); resetPage(); }} />
         <DropdownField dataInput="traceTime" ariaLabel={tr('ocTrace.time')} value={range}
-          options={(['0','1','7','30'] as const).map(value => ({ value, label: tr(RANGE_KEY[value]) }))} onChange={days => { select(undefined); setRange(days); }} />
+          options={(['0','1','7','30'] as const).map(value => ({ value, label: tr(RANGE_KEY[value]) }))} onChange={days => { setRange(days); resetPage(); }} />
       </div>)}
       <div className="oc-actions">
         {enabled && <button type="button" className="oc-link" onClick={refresh}>{tr('oncallBoard.refresh')}</button>}
@@ -534,8 +559,8 @@ export function TraceViewer(props: Props & {
     </div>}
     {!!rows.length && !inline && <div className="oc-trace-list">
       {!filtered.length && <div className="oc-blank">{tr('ocTrace.noMatch')}<button type="button" className="oc-link"
-        onClick={() => { setGroup(''); setRange('0'); }}>{tr('ocTrace.clear')}</button></div>}
-      {filtered.slice(0, limit).map(r => <button type="button" className="oc-session" key={r.sessionId}
+        onClick={() => { setGroup(''); setRange('0'); resetPage(); }}>{tr('ocTrace.clear')}</button></div>}
+      {visibleRows.map(r => <button type="button" className="oc-session" key={r.sessionId}
         disabled={r.restricted} title={r.restricted ? tr('ocTrace.protected') : undefined} onClick={() => openReader(r)}>
         <span className="oc-session-icon"><Glyph name="chat" /></span>
         <span className="oc-session-name">
@@ -553,7 +578,35 @@ export function TraceViewer(props: Props & {
           <path d="m6 3 5 5-5 5" fill="none" stroke="currentColor" strokeWidth="1.5" />
         </svg>}
       </button>)}
-      {filtered.length > limit && <button type="button" className="oc-link" onClick={() => setLimit(l => l + 25)}>{tr('ocTrace.more')}</button>}
+      {filtered.length > 0 && <nav className="oc-trace-pagination" aria-label={tr('ocTrace.pagination.label')}>
+        <span className="oc-trace-page-status" aria-live="polite">
+          {tr('ocTrace.pagination.summary', {
+            from: startIndex + 1, to: Math.min(startIndex + pageSize, filtered.length), total: filtered.length,
+          })}
+        </span>
+        <div className="oc-trace-page-controls">
+          <DropdownField dataInput="tracePageSize" ariaLabel={tr('ocTrace.pagination.pageSize')}
+            value={String(pageSize)}
+            options={[10, 20, 50].map(n => ({ value: String(n), label: tr('ocTrace.pagination.perPage', { n }) }))}
+            onChange={value => { setPageSize(Number(value)); resetPage(); }} />
+          <div className="oc-trace-page-buttons">
+            <button type="button" className="oc-page-btn" data-action="trace-page-prev" disabled={safePage <= 1}
+              aria-label={tr('ocTrace.pagination.prev')} title={tr('ocTrace.pagination.prev')} onClick={() => goToPage(safePage - 1)}>
+              <Glyph name="prev" />
+            </button>
+            {pageNumbers.map((p, i) => <Fragment key={p}>
+              {i > 0 && p - pageNumbers[i - 1] > 1 && <span className="oc-page-ellipsis" aria-hidden="true">…</span>}
+              <button type="button" className="oc-page-btn oc-page-num" aria-label={tr('ocTrace.pagination.page', { page: p })}
+                aria-current={p === safePage ? 'page' : undefined} onClick={() => goToPage(p)}>{p}</button>
+            </Fragment>)}
+            <span className="oc-trace-page-compact">{safePage} / {totalPages}</span>
+            <button type="button" className="oc-page-btn" data-action="trace-page-next" disabled={safePage >= totalPages}
+              aria-label={tr('ocTrace.pagination.next')} title={tr('ocTrace.pagination.next')} onClick={() => goToPage(safePage + 1)}>
+              <Glyph name="next" />
+            </button>
+          </div>
+        </div>
+      </nav>}
     </div>}
     {reader}
     {!inline && data?.partial && <small>{tr('ocTrace.limited')}</small>}
