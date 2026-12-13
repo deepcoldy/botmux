@@ -5,15 +5,12 @@ import { spawn } from 'node:child_process';
 import { hostname, homedir } from 'node:os';
 import { join } from 'node:path';
 import {
-  cancelPendingPlatformMachineId,
   resolvePendingPlatformMachineId,
+  unbindPlatformAtomic,
   normalizePlatformUrl,
-  normalizePersistedPlatformUrl,
   readPlatformBinding,
   readPlatformBindingByUrl,
-  readPlatformBindings,
   readPlatformBindingSnapshot,
-  removePlatformBinding,
   setPrimaryPlatformBinding,
   upsertPlatformBinding,
   type PlatformBinding,
@@ -692,41 +689,34 @@ export async function cmdUnbind(
     if (args.length > 1 || (args[0] === '--all' && args.length !== 1)) {
       throw new BindFailure('用法: botmux unbind [平台地址 | --all]');
     }
-    const bindings = readPlatformBindings();
-    let target: string | undefined;
-    if (args[0] === '--all') target = undefined;
-    else if (args[0]) target = normalizePersistedPlatformUrl(args[0]);
-    else if (bindings.length > 1) {
+    // One locked operation收口 binding 删除 / pending 清理 / revision 推进，
+    // 避免「读到空 → approval 提交 → 取消」之类的临界区交叠留下绑定或复活。
+    const outcome = args[0] === '--all'
+      ? unbindPlatformAtomic({ mode: 'all' })
+      : args[0]
+        ? unbindPlatformAtomic({ mode: 'url', url: args[0] })
+        : unbindPlatformAtomic({ mode: 'sole' });
+
+    if (outcome.kind === 'multiple') {
       console.error('当前绑定了多个平台；为避免误删，请指定 <平台地址> 或 --all：');
-      printBindings(bindings, readPlatformBinding()?.platformUrl ?? null);
+      printBindings(outcome.bindings, readPlatformBinding()?.platformUrl ?? null);
       process.exitCode = 1;
       return;
-    } else if (bindings.length === 0) {
-      const clearedPending = cancelPendingPlatformMachineId();
-      console.log(clearedPending
-        ? '当前没有已绑定的平台（已清理待完成的绑定状态）。'
-        : '当前没有已绑定的平台。');
+    }
+    if (outcome.kind === 'empty') {
+      console.log('当前没有已绑定的平台。');
       return;
-    } else {
-      target = bindings[0].platformUrl;
+    }
+    if (outcome.kind === 'pending-only') {
+      console.log(outcome.platformUrl
+        ? `✓ 已清理待完成的平台绑定 ${outcome.platformUrl}`
+        : '当前没有已绑定的平台（已清理待完成的绑定状态）。');
+      return;
     }
 
-    const result = removePlatformBinding(target);
-    if (args[0] && args[0] !== '--all' && result.removed.length === 0) {
-      if (cancelPendingPlatformMachineId(target)) {
-        console.log(`✓ 已清理待完成的平台绑定 ${target}`);
-        return;
-      }
-      // An in-flight Device-Auth approval may have committed in the gap between
-      // the remove and cancel critical sections. Re-check once so unbind stays
-      // authoritative instead of reporting "not bound" while a binding exists.
-      const committedInGap = removePlatformBinding(target);
-      if (committedInGap.removed.length === 0) {
-        throw new BindFailure(`平台尚未绑定: ${target}`);
-      }
-    }
-    console.log(target
-      ? `✓ 已解除平台绑定 ${target}`
+    const targetLabel = outcome.kind === 'removed' ? outcome.platformUrl : undefined;
+    console.log(targetLabel
+      ? `✓ 已解除平台绑定 ${targetLabel}`
       : '✓ 已解除全部平台绑定');
     console.log('  平台下发的客户端默认值已按需清理，用户 config.json 保持不变');
     const notification = await notifyPlatformRebind(dependencies);

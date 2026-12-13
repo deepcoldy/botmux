@@ -26,11 +26,13 @@ import {
 import {
   PLATFORM_BINDING_MAX_BYTES,
   PLATFORM_BINDING_PATH,
+  PLATFORM_BINDING_REVISION_PATH,
   PLATFORM_PENDING_MACHINE_ID_PATH,
   clearPendingPlatformMachineId,
   clearPlatformBinding,
   ensurePendingPlatformMachineId,
   resolvePendingPlatformMachineId,
+  unbindPlatformAtomic,
   readPlatformBindingByUrl,
   readPlatformBindingRevision,
   readPlatformBindings,
@@ -769,5 +771,113 @@ describe('P2 regressions: unbind cancels in-flight Device-Auth and identity reso
     const retryId = resolvePendingPlatformMachineId(serverA.url, () => 'machine-retry-0002');
     expect(retryId).toBe('machine-first-0001');
     expect(readPlatformBindings()).toHaveLength(1);
+  });
+});
+
+describe('R3 atomic unbind: write-ahead revision, corrupt pending, committed binding收口', () => {
+  async function startGatedDeviceAuth(machineId: string) {
+    let release: () => void = () => {};
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let markArrived: () => void = () => {};
+    const pollArrived = new Promise<void>(resolve => { markArrived = resolve; });
+    serverA.setHandler((req, res, body) => {
+      if (req.url === '/api/bind-sessions') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          sessionId: 'sess-r3', pollToken: 'poll-r3', userCode: 'R3-1',
+          verifyUrl: `${serverA.url}/verify`, expiresInSec: 60, intervalSec: 1,
+        }));
+        return;
+      }
+      if (req.url?.startsWith('/api/bind-sessions/sess-r3/poll')) {
+        markArrived();
+        void gate.then(() => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ status: 'approved', machineId: String(body.machineId ?? machineId), machineToken: 'late-r3' }));
+        });
+        return;
+      }
+      res.writeHead(404); res.end();
+    });
+    const bindPromise = cmdBind([serverA.url, '--no-open'], deps({ newMachineId: () => machineId }));
+    return { bindPromise, pollArrived, releasePoll: release };
+  }
+
+  it('corrupt pending + targeted unbind still advances revision and rejects late approval', async () => {
+    const gate = await startGatedDeviceAuth('pending-corrupt-r3');
+    await gate.pollArrived;
+    // Simulate a truncated/corrupt pending file left by a crashed write.
+    writeSecureHostFileSync(PLATFORM_PENDING_MACHINE_ID_PATH, '{truncated-json');
+
+    const revisionBefore = readPlatformBindingRevision();
+    try {
+      await cmdUnbind([serverA.url], deps());
+      expect(readPlatformBindingRevision()).toBeGreaterThan(revisionBefore);
+    } finally {
+      gate.releasePoll();
+    }
+    await gate.bindPromise;
+    expect(process.exitCode).toBe(1);
+    expect(readPlatformBindings()).toEqual([]);
+  });
+
+  it('atomic url unbind removes a committed binding AND a residual pending record and bumps revision', () => {
+    clearPlatformBinding();
+    const id = ensurePendingPlatformMachineId(serverA.url, () => 'residual-id');
+    upsertPlatformBinding({ platformUrl: serverA.url, machineId: id, machineToken: 'tok' }, { makePrimary: true });
+    // Recreate pending after commit to model "binding committed, pending cleanup pending".
+    writeSecureHostFileSync(
+      PLATFORM_PENDING_MACHINE_ID_PATH,
+      JSON.stringify({ version: 1, entries: { [serverA.url]: 'residual-id' } }),
+    );
+    const revBefore = readPlatformBindingRevision();
+    const outcome = unbindPlatformAtomic({ mode: 'url', url: serverA.url });
+    expect(outcome.kind).toBe('removed');
+    expect(readPlatformBindings()).toEqual([]);
+    expect(pendingMachineId(serverA.url)).toBeNull();
+    expect(readPlatformBindingRevision()).toBeGreaterThan(revBefore);
+  });
+
+  it('sole scope reports multiple without mutating when more than one binding exists', () => {
+    clearPlatformBinding();
+    upsertPlatformBinding({ platformUrl: serverA.url, machineId: 'a', machineToken: 'ta' }, { makePrimary: true });
+    upsertPlatformBinding({ platformUrl: serverB.url, machineId: 'b', machineToken: 'tb' });
+    const revBefore = readPlatformBindingRevision();
+    const outcome = unbindPlatformAtomic({ mode: 'sole' });
+    expect(outcome.kind).toBe('multiple');
+    expect(readPlatformBindings()).toHaveLength(2);
+    expect(readPlatformBindingRevision()).toBe(revBefore);
+  });
+
+  it('a revision-store fault fails the unbind without deleting pending and a retry recovers', async () => {
+    const gate = await startGatedDeviceAuth('fault-recovery-r3');
+    await gate.pollArrived;
+    const revisionAtStart = readPlatformBindingRevision();
+    // A symlink at the revision path makes the generation write fail closed.
+    const revisionPath = PLATFORM_BINDING_REVISION_PATH;
+    rmSync(revisionPath, { force: true });
+    symlinkSync(join(scratchDir, 'rev-target'), revisionPath);
+    try {
+      await cmdUnbind([serverA.url], deps());
+      expect(process.exitCode).toBe(1);
+      // Write-ahead order: the pending record must survive the failed revision write.
+      expect(pendingMachineId(serverA.url)).toBe('fault-recovery-r3');
+    } finally {
+      rmSync(revisionPath, { force: true });
+    }
+    // Restore the durable generation baseline; the retry must advance past it so
+    // the in-flight approval holding revisionAtStart is rejected.
+    writeSecureHostFileSync(revisionPath, `${revisionAtStart}\n`);
+
+    process.exitCode = 0;
+    try {
+      await cmdUnbind([serverA.url], deps());
+      expect(process.exitCode).toBe(0);
+      expect(pendingMachineId(serverA.url)).toBeNull();
+    } finally {
+      gate.releasePoll();
+    }
+    await gate.bindPromise;
+    expect(readPlatformBindings()).toEqual([]);
   });
 });

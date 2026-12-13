@@ -817,30 +817,126 @@ export function clearPendingPlatformMachineId(platformUrl?: string): boolean {
   }));
 }
 
-/**
- * Pending-only unbind: drop the pending machineId AND advance the binding
- * generation tombstone in the same critical section.
- *
- * A Device-Auth login that created its session before the unbind captured the
- * old revision and commits through {@link upsertPlatformBinding} with that
- * `expectedRevision`. Clearing only the pending id leaves the revision
- * unchanged, so a late `approved` poll would still write the binding back.
- * Bumping the revision here makes that late commit fail closed.
- *
- * Returns whether a pending record was actually removed.
- */
-export function cancelPendingPlatformMachineId(platformUrl?: string): boolean {
-  let normalized: string | undefined;
-  if (platformUrl !== undefined) {
-    try {
-      normalized = normalizePersistedPlatformUrl(platformUrl);
-    } catch {
-      return false;
-    }
+export type PlatformUnbindScope =
+  | { mode: 'all' }
+  | { mode: 'url'; url: string }
+  | { mode: 'sole' };
+
+export type PlatformUnbindOutcome =
+  | { kind: 'multiple'; bindings: PlatformBinding[] }
+  | { kind: 'all'; removed: PlatformBinding[]; pendingCleared: boolean }
+  | { kind: 'removed'; platformUrl: string; removed: PlatformBinding[]; pendingCleared: boolean }
+  | { kind: 'pending-only'; platformUrl: string | null; pendingCleared: boolean }
+  | { kind: 'empty' };
+
+/** Snapshot the pending store for the invalidation decision; never throws on corrupt content. */
+function inspectPendingForUnbind(normalizedUrl: string | undefined): {
+  fileExists: boolean;
+  relevant: boolean;
+} {
+  if (!pendingMachineIdFileExists()) return { fileExists: false, relevant: false };
+  let raw: string | null;
+  try {
+    raw = readSecureHostFileSync(PLATFORM_PENDING_MACHINE_ID_PATH, PLATFORM_BINDING_MAX_BYTES);
+  } catch {
+    // Unsafe host shape (symlink/0644): fail closed as relevant so the generation
+    // is advanced; the subsequent clear re-raises for the caller to surface.
+    return { fileExists: true, relevant: true };
   }
-  return withLockedBindingState(state => {
-    const cleared = clearPendingPlatformMachineId(normalized);
-    if (cleared) writeRevision(state.revision + 1);
-    return cleared;
+  const { entries, corrupt } = parsePendingMachineIds(raw);
+  if (normalizedUrl === undefined) {
+    return { fileExists: true, relevant: corrupt || Object.keys(entries).length > 0 };
+  }
+  return {
+    fileExists: true,
+    relevant: corrupt || Object.prototype.hasOwnProperty.call(entries, normalizedUrl),
+  };
+}
+
+/**
+ * Atomically perform a CLI unbind,收口 three writes that must agree:
+ * committed-binding deletion, pending machineId cleanup, and generation
+ * revision advance.
+ *
+ * Everything runs inside the single `platform.json` leaf lock. The revision
+ * tombstone is persisted BEFORE either delete (write-ahead), so a crash at any
+ * point leaves the generation invalidated and the operation retryable: the
+ * dangerous half-state "pending removed but revision not advanced" is
+ * structurally unreachable. A corrupt pending record still invalidates the
+ * generation rather than being silently ignored.
+ *
+ * `sole` preserves the multi-platform guard under the lock: >1 bindings yields
+ * `multiple` without mutating; 1 removes that binding; 0 clears orphan pending.
+ */
+export function unbindPlatformAtomic(scope: PlatformUnbindScope): PlatformUnbindOutcome {
+  let requestedUrl: string | undefined;
+  if (scope.mode === 'url') requestedUrl = normalizePersistedPlatformUrl(scope.url);
+
+  return withLockedBindingState((state, parent) => {
+    if (scope.mode === 'sole' && state.bindings.length > 1) {
+      return { kind: 'multiple', bindings: state.bindings };
+    }
+
+    const removeAll = scope.mode === 'all'
+      || (scope.mode === 'sole' && state.bindings.length === 0);
+    // For `sole` with exactly one binding, target that binding's URL.
+    const normalizedUrl = scope.mode === 'url'
+      ? requestedUrl
+      : (!removeAll && scope.mode === 'sole' ? state.bindings[0]!.platformUrl : undefined);
+
+    const removed = removeAll
+      ? [...state.bindings]
+      : state.bindings.filter(binding => binding.platformUrl === normalizedUrl);
+    const remaining = removeAll
+      ? []
+      : state.bindings.filter(binding => binding.platformUrl !== normalizedUrl);
+    const hasBinding = removed.length > 0;
+
+    const pendingScopeUrl = removeAll ? undefined : normalizedUrl;
+    const pending = inspectPendingForUnbind(pendingScopeUrl);
+
+    // Explicit --all always invalidates (historical behaviour). For a targeted /
+    // sole unbind, invalidate when a binding or relevant pending record exists.
+    const invalidate = scope.mode === 'all' || hasBinding || pending.relevant;
+
+    // Write-ahead generation tombstone before any deletion.
+    const nextRevision = state.revision + 1;
+    if (invalidate) writeRevision(nextRevision);
+
+    if (hasBinding) {
+      const previousPrimary = primaryOf(state);
+      if (remaining.length === 0) {
+        parent.removeLeaf(PLATFORM_BINDING_MAX_BYTES);
+        clearPlatformClientDefaults();
+      } else {
+        const primary = previousPrimary && remaining.some(b => b.platformUrl === previousPrimary.platformUrl)
+          ? previousPrimary.platformUrl
+          : remaining[0]!.platformUrl;
+        const nextPrimary = remaining.find(binding => binding.platformUrl === primary)!;
+        if (!sameIdentity(previousPrimary, nextPrimary)) clearPlatformClientDefaultsForRebind();
+        const data = serializeCommit({ revision: nextRevision, primary, bindings: remaining });
+        parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
+      }
+    }
+
+    // Clear pending after the revision is durable. Nested pending lock; lock
+    // order is always binding -> pending (no reverse nesting exists).
+    const pendingCleared = clearPendingPlatformMachineId(pendingScopeUrl);
+
+    if (scope.mode === 'all') {
+      return { kind: 'all', removed, pendingCleared };
+    }
+    if (hasBinding) {
+      return {
+        kind: 'removed',
+        platformUrl: normalizedUrl ?? removed[0]!.platformUrl,
+        removed,
+        pendingCleared,
+      };
+    }
+    if (invalidate) {
+      return { kind: 'pending-only', platformUrl: normalizedUrl ?? null, pendingCleared };
+    }
+    return { kind: 'empty' };
   });
 }

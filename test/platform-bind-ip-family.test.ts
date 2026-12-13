@@ -11,13 +11,13 @@ vi.mock('../src/platform/platform-http.js', () => ({
 const readPlatformBindingByUrl = vi.fn();
 const upsertPlatformBinding = vi.fn();
 const resolvePendingPlatformMachineId = vi.fn();
-const cancelPendingPlatformMachineId = vi.fn();
+const unbindPlatformAtomic = vi.fn();
 vi.mock('../src/platform/binding.js', () => ({
   normalizePlatformUrl: (value: string) => new URL(value).origin,
   readPlatformBindingByUrl: (...a: unknown[]) => readPlatformBindingByUrl(...a),
   upsertPlatformBinding: (...a: unknown[]) => upsertPlatformBinding(...a),
   resolvePendingPlatformMachineId: (...a: unknown[]) => resolvePendingPlatformMachineId(...a),
-  cancelPendingPlatformMachineId: (...a: unknown[]) => cancelPendingPlatformMachineId(...a),
+  unbindPlatformAtomic: (...a: unknown[]) => unbindPlatformAtomic(...a),
 }));
 
 vi.mock('../src/cli/dashboard-endpoint.js', () => ({ callDashboard: vi.fn(async () => ({ ok: false })) }));
@@ -38,7 +38,7 @@ describe('cmdBind 协议族兜底（不落盘 ipFamily）', () => {
     postJson.mockReset();
     readPlatformBindingByUrl.mockReset().mockReturnValue(null);
     resolvePendingPlatformMachineId.mockReset().mockReturnValue('m-pending');
-    cancelPendingPlatformMachineId.mockReset().mockReturnValue(false);
+    unbindPlatformAtomic.mockReset();
     upsertPlatformBinding.mockReset().mockImplementation((binding: { platformUrl: string }) => ({
       primary: binding.platformUrl,
       bindings: [binding],
