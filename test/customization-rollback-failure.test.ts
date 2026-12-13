@@ -5,7 +5,7 @@ vi.mock('node:fs', async (original) => ({
   ...(await original<typeof import('node:fs')>()),
 }));
 import * as fs from 'node:fs';
-import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -344,5 +344,70 @@ describe('rollbackToSnapshot failure atomicity (full history, oldest target)', (
     expect(existsSync(join(root, 'skills.pre-rollback'))).toBe(false);
     expect(readSkillOverrideBody(name1)).toBeUndefined();
     expect(effectiveBuiltinSkillContent(name1, shipped)).toBe(shipped);
+  });
+
+  it('recovers the pre-rollback bodies when the state write and activated-dir cleanup both fail', () => {
+    // Target carries A1/A2; the current live bodies are B1/B2.
+    setSkillOverrideBody(name1, 'A1');
+    setSkillOverrideBody(name2, 'A2');
+    setPromptOverride('zh', 'ai.routing.intro', 'capture-a');
+    const targetId = listSnapshots()[0].id;
+    setSkillOverrideBody(name1, 'B1');
+    setSkillOverrideBody(name2, 'B2');
+    const root = customizationsRoot();
+
+    const realRename = fs.renameSync;
+    const realRm = fs.rmSync;
+    let stateWriteFired = false;
+    let skillsRmFired = false;
+    const renameSpy = vi.spyOn(fs, 'renameSync').mockImplementation(((from: unknown, to: unknown) => {
+      const t = String(to);
+      if (!stateWriteFired && t.endsWith('state.json') && !t.includes('history')) {
+        stateWriteFired = true;
+        throw Object.assign(new Error('injected_state_failure'), { code: 'EIO' });
+      }
+      return realRename(from as string, to as string);
+    }) as typeof fs.renameSync);
+    const rmSpy = vi.spyOn(fs, 'rmSync').mockImplementation(((p: unknown, opts: unknown) => {
+      // The state-failure catch removes the activated live dir (exact path).
+      if (!skillsRmFired && String(p) === join(root, 'skills')) {
+        skillsRmFired = true;
+        throw Object.assign(new Error('injected_skills_rm_failure'), { code: 'EIO' });
+      }
+      return realRm(p as string, opts as any);
+    }) as typeof fs.rmSync);
+
+    expect(() => rollbackToSnapshot(targetId)).toThrow(/injected_state_failure/);
+    renameSpy.mockRestore();
+    rmSpy.mockRestore();
+    invalidateCustomizationCache();
+
+    // Ambiguous现场: activated A still live AND old B2 in backup, marker pending.
+    expect(existsSync(join(root, 'skills'))).toBe(true);
+    expect(existsSync(join(root, 'skills.pre-rollback'))).toBe(true);
+
+    // Retry with healthy filesystem: recovery must replace the activated dir
+    // with the backup before the rollback proceeds, so B2 stays reachable.
+    rollbackToSnapshot(targetId);
+    invalidateCustomizationCache();
+    expect(readSkillOverrideBody(name2)).toBe('A2');
+    const b2Locations = listSnapshots()
+      .filter((s) => readSnapshotSkillBody(s.id, name2) === 'B2')
+      .map((s) => s.id);
+    expect(b2Locations.length).toBeGreaterThan(0);
+  });
+
+  it('fail-closes on an unreadable swap marker instead of deleting the backup', () => {
+    const root = customizationsRoot();
+    setSkillOverrideBody(name1, 'B1');
+    // A stale backup plus a corrupt marker: commit state cannot be determined.
+    mkdirSync(join(root, 'skills.pre-rollback'), { recursive: true });
+    writeFileSync(join(root, 'skills.pre-rollback', `${name1}.md`), 'B1');
+    writeFileSync(join(root, 'skills-swap.json'), '{not-json');
+
+    expect(() => setPromptOverride('zh', 'ai.routing.intro', 'x')).toThrow(/skills_swap_marker/);
+    // Nothing is removed: backup and marker survive for inspection/retry.
+    expect(existsSync(join(root, 'skills.pre-rollback', `${name1}.md`))).toBe(true);
+    expect(existsSync(join(root, 'skills-swap.json'))).toBe(true);
   });
 });

@@ -292,11 +292,30 @@ export function invalidateCustomizationCache(): void {
   readCache.clear();
 }
 
-function writeStateUnlocked(root: string, state: CustomizationState): void {
+function writeStateUnlocked(root: string, state: CustomizationState, commitToken?: string): void {
   ensureRoot(root);
-  const next: CustomizationState = { ...state, schemaVersion: SCHEMA_VERSION, updatedAt: nowIso() };
+  // `__rollbackTx` is a WAL correlation token read only by swap recovery; all
+  // normal reads go through coerceState, which drops unknown fields.
+  const next: Record<string, unknown> = {
+    ...state,
+    schemaVersion: SCHEMA_VERSION,
+    updatedAt: nowIso(),
+    ...(commitToken ? { __rollbackTx: commitToken } : {}),
+  };
   atomicWriteFileSync(statePath(root), JSON.stringify(next, null, 2) + '\n');
   readCache.delete(root);
+}
+
+/** Read the raw rollback correlation token from state.json without coercion. */
+function readRawRollbackToken(root: string): string | undefined {
+  const fp = statePath(root);
+  if (!existsSync(fp)) return undefined;
+  try {
+    const raw = JSON.parse(readFileSync(fp, 'utf-8')) as Record<string, unknown>;
+    return typeof raw?.__rollbackTx === 'string' ? raw.__rollbackTx : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function nowIso(): string {
@@ -332,61 +351,99 @@ function withStateLock<T>(root: string, fn: () => T): T {
 
 /** Name of the directory the rollback swap moves the live `skills/` aside to. */
 const SKILLS_BACKUP_DIRNAME = 'skills.pre-rollback';
-/** Persistent swap marker. Its phase distinguishes an uncommitted interrupted
- *  swap (restore the backup) from a committed rollback whose backup cleanup
- *  failed (the backup is stale and must be removed, never restored). */
+/** Persistent rollback transaction record. Its `tx` is also embedded in
+ *  state.json atomically at commit, so recovery can tell a committed rollback
+ *  from an interrupted one even if the marker record lagged. */
 const SKILLS_SWAP_MARKER = 'skills-swap.json';
+interface SkillsSwapMarker {
+  tx: string;
+  targetId: string;
+  undoId?: string;
+  hadLive: boolean;
+}
 function skillsBackupDir(root: string): string {
   return join(root, SKILLS_BACKUP_DIRNAME);
 }
 function skillsSwapMarkerPath(root: string): string {
   return join(root, SKILLS_SWAP_MARKER);
 }
-function writeSkillsSwapMarker(root: string, phase: 'pending' | 'committed'): void {
-  atomicWriteFileSync(skillsSwapMarkerPath(root), JSON.stringify({ phase, at: nowIso() }) + '\n');
+function writeSkillsSwapMarker(root: string, marker: SkillsSwapMarker): void {
+  atomicWriteFileSync(skillsSwapMarkerPath(root), JSON.stringify(marker) + '\n');
+}
+function readSkillsSwapMarker(root: string): SkillsSwapMarker | undefined {
+  const fp = skillsSwapMarkerPath(root);
+  if (!existsSync(fp)) return undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(fp, 'utf-8')) as Partial<SkillsSwapMarker>;
+    if (typeof parsed.tx !== 'string' || typeof parsed.targetId !== 'string' || typeof parsed.hadLive !== 'boolean') return undefined;
+    return { tx: parsed.tx, targetId: parsed.targetId, undoId: parsed.undoId, hadLive: parsed.hadLive };
+  } catch {
+    return undefined;
+  }
 }
 function clearSkillsSwapMarker(root: string): void {
   try { rmSync(skillsSwapMarkerPath(root), { force: true }); } catch { /* best-effort */ }
 }
 
-/** Recover a body swap interrupted between the two renames, or reconcile a
- *  backup left behind after a committed rollback. Runs under the state lock at
- *  the start of every mutation. The marker is the only way to tell the two
- *  filesystem-identical shapes apart. Throws when an unresolved backup cannot
- *  be restored so callers fail closed instead of deleting the last body copy. */
-function recoverInterruptedSkillsSwap(root: string): void {
+/** Restore the pre-rollback bodies after a rollback that did NOT commit. Uses
+ *  the moved-aside backup first, then the captured undo snapshot. */
+function restorePreviousBodies(root: string, marker: SkillsSwapMarker): void {
   const skills = skillsDir(root);
   const backup = skillsBackupDir(root);
-  const marker = skillsSwapMarkerPath(root);
+  if (existsSync(backup)) {
+    // Backup is the authoritative old copy; any live dir is the uncommitted
+    // activated target and must be replaced.
+    if (existsSync(skills)) rmSync(skills, { recursive: true, force: true });
+    renameSync(backup, skills);
+    return;
+  }
+  if (marker.hadLive) {
+    const undoSkills = marker.undoId ? join(snapshotDir(root, marker.undoId), 'skills') : undefined;
+    if (undoSkills && existsSync(undoSkills)) {
+      if (existsSync(skills)) rmSync(skills, { recursive: true, force: true });
+      cpSync(undoSkills, skills, { recursive: true });
+      return;
+    }
+    throw new Error('skills_restore_source_missing');
+  }
+  // Prior state had no live skills dir; remove any uncommitted activated dir.
+  if (existsSync(skills)) rmSync(skills, { recursive: true, force: true });
+}
 
-  let phase: 'pending' | 'committed' | undefined;
-  if (existsSync(marker)) {
-    try {
-      const parsed = JSON.parse(readFileSync(marker, 'utf8')) as { phase?: string };
-      phase = parsed.phase === 'committed' ? 'committed' : 'pending';
-    } catch { phase = 'pending'; }
+/** Reconcile a body swap left by an interrupted/failed rollback. Runs under the
+ *  state lock at the start of every mutation. The token correlation between the
+ *  marker and atomically-written state.json decides whether the rollback
+ *  committed. When the record is unreadable or the commit cannot be determined,
+ *  fail closed: preserve backup/undo/marker and throw rather than deleting the
+ *  last body copy or restoring stale bodies over committed state. */
+function recoverInterruptedSkillsSwap(root: string): void {
+  const markerPath = skillsSwapMarkerPath(root);
+  const backup = skillsBackupDir(root);
+
+  if (!existsSync(markerPath)) {
+    // No transaction marker: a backup can only be a stale leftover from a
+    // committed rollback whose cleanup failed (marker cleared after commit).
+    // Remove it; never restore it.
+    if (existsSync(backup)) {
+      try { rmSync(backup, { recursive: true, force: true }); } catch { /* retry next time */ }
+    }
+    return;
   }
 
-  if (phase === 'committed') {
-    // The rollback already committed target state; the backup is the old copy
-    // whose cleanup failed. Remove it rather than restoring stale bodies.
+  const marker = readSkillsSwapMarker(root);
+  if (!marker) throw new Error('skills_swap_marker_unreadable');
+
+  if (readRawRollbackToken(root) === marker.tx) {
+    // State commit landed; activation precedes the state write, so live bodies
+    // are already the target. The backup is the stale old copy.
     try { rmSync(backup, { recursive: true, force: true }); } catch { /* retry next time */ }
     clearSkillsSwapMarker(root);
     return;
   }
 
-  if (phase === 'pending') {
-    // An uncommitted swap: restore the previous bodies if the live dir is gone.
-    if (!existsSync(skills) && existsSync(backup)) renameSync(backup, skills);
-    clearSkillsSwapMarker(root);
-    return;
-  }
-
-  // No marker: any backup present is a stale leftover from a committed
-  // rollback (marker removed before backup cleanup). Never restore it.
-  if (existsSync(backup)) {
-    try { rmSync(backup, { recursive: true, force: true }); } catch { /* leave for next run */ }
-  }
+  // State never committed: restore the previous bodies, then clear the marker.
+  restorePreviousBodies(root, marker);
+  clearSkillsSwapMarker(root);
 }
 
 // ─── Master enabled flag ─────────────────────────────────────────────────────
@@ -739,10 +796,12 @@ export function rollbackToSnapshot(id: string, scope: CustomizationScope = DEFAU
     } catch { /* best-effort: the backup still protects the swap window */ }
     const undoId = undo?.id;
 
-    // Persist the unresolved-swap marker before moving anything. Recovery uses
-    // its phase to tell an uncommitted interruption apart from a committed
-    // rollback whose backup cleanup failed.
-    writeSkillsSwapMarker(root, 'pending');
+    // Persist the transaction record before moving anything. Its `tx` is also
+    // embedded in state.json at commit, so recovery can authoritatively tell
+    // whether the state commit landed even across a crash.
+    const tx = `rollback_${randomUUID().replace(/-/g, '')}`;
+    const hadLive = existsSync(skillsDir(root));
+    writeSkillsSwapMarker(root, { tx, targetId: id, undoId, hadLive });
 
     // Swap via two renames. Moving the live directory aside first means a
     // failed activation can rename it back instead of leaving bodies deleted.
@@ -779,7 +838,7 @@ export function rollbackToSnapshot(id: string, scope: CustomizationScope = DEFAU
     // state: always remove the activated directory first, then restore the
     // moved-aside previous bodies if there was one.
     try {
-      writeStateUnlocked(root, target);
+      writeStateUnlocked(root, target, tx);
     } catch (err) {
       let restored = false;
       try {
@@ -808,11 +867,9 @@ export function rollbackToSnapshot(id: string, scope: CustomizationScope = DEFAU
       commitHistoryIndexUnlocked(root, index);
     } catch { /* retention best-effort; the unindexed undo dir is an orphan */ }
 
-    // Mark the swap committed before removing the backup: if backup cleanup
-    // fails, the next recovery sees phase=committed and deletes the stale copy
-    // instead of restoring old bodies over the committed target. Best-effort:
-    // the marker is a recovery hint, not part of the commit.
-    try { writeSkillsSwapMarker(root, 'committed'); } catch { /* ignore */ }
+    // State now carries the commit token, so even if the marker is left behind
+    // the next recovery recognizes the rollback as committed and only removes
+    // the stale backup. Clean up best-effort and clear the marker.
     try { rmSync(backup, { recursive: true, force: true }); } catch { /* retry at next lock entry */ }
     try { rmSync(staged, { recursive: true, force: true }); } catch { /* ignore */ }
     clearSkillsSwapMarker(root);
