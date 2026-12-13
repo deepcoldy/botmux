@@ -917,7 +917,7 @@ import {
 } from './adapters/backend/session-backend-selector.js';
 import { managedTmuxCandidateSockets, normaliseTmuxSocketName, preferredManagedTmuxSocket, tmuxServerLabel, tmuxSocketArgs } from './adapters/backend/tmux-socket.js';
 import { probeTmuxSessionWithLegacyRoot } from './adapters/backend/tmux-socket-root.js';
-import { buildReproduceCommand, selectReproduceLaunch } from './adapters/backend/reproduce-command.js';
+import { buildReproduceCommand, selectReproduceLaunch, shouldCaptureSpawnReproduceCommand } from './adapters/backend/reproduce-command.js';
 import {
   deriveRiffReposFromDirs,
   deriveRiffRepoFromWorkingDir,
@@ -51362,7 +51362,11 @@ async function spawnCliBody(
         ttadkModel: cfg.model,
         ttadkUseDefaultModelFlag,
       });
-      capturedSpawnCommand = runtime || cfg.triggerEnv || cfg.envPolicy?.mode === 'strict' ? null : buildReproduceCommand({
+      capturedSpawnCommand = shouldCaptureSpawnReproduceCommand({
+        runtimePluginConfigured: runtimePlugin !== undefined,
+        triggerEnv: !!cfg.triggerEnv,
+        strictEnvPolicy: cfg.envPolicy?.mode === 'strict',
+      }) ? buildReproduceCommand({
         backendType: effectiveBackendType,
         bin: reproduceLaunch.bin,
         args: reproduceLaunch.args,
@@ -51371,7 +51375,7 @@ async function spawnCliBody(
         injectEnv: spawnEnvPlan.injectEnv,
         unsetEnv: spawnEnvPlan.unsetEnv,
         gitConfigPairs,
-      });
+      }) : null;
     } catch (err: any) {
       capturedSpawnCommand = null;
       log(`Failed to capture reproduce command: ${err?.message ?? err}`);

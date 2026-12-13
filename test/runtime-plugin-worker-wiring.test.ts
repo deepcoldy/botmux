@@ -125,4 +125,16 @@ describe('runtime plugin persistent-pane wiring', () => {
     expect(block).toContain("'BOTMUX_SESSION_READY_SIGNAL_FILE'");
     expect(worker).toContain('Runtime plugin removed required lifecycle/transport env key(s)');
   });
+
+  // 源码结构护栏(K2)：复现命令含宿主权威 env（可能有 allowlist 刻意剥离的凭据）。
+  // 抑制必须按 runtimePlugin 是否已配置（fresh 与 verified-reattach 都覆盖），不能只看
+  // 新鲜路径才存在的 resolved `runtime` 对象。
+  it('suppresses the reproduce command for a configured plugin on reattach too', () => {
+    const call = worker.indexOf('shouldCaptureSpawnReproduceCommand({');
+    expect(call).toBeGreaterThan(-1);
+    const block = worker.slice(call, call + 220);
+    expect(block).toContain('runtimePluginConfigured: runtimePlugin !== undefined');
+    // The old runtime-only condition is gone.
+    expect(worker).not.toMatch(/capturedSpawnCommand = runtime \|\| cfg\.triggerEnv/);
+  });
 });

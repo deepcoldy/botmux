@@ -690,6 +690,16 @@ describe('freezeRuntimeHostEnv', () => {
     expect(forged.BOTMUX_PI_SUBMIT_READY_NONCE).toBe('abc123nonce');
   });
 
+  it('restores the Codex tmux instance binding so reattach identity is not refused', () => {
+    // The fresh tmux session records this control-plane id from the filtered env;
+    // the next reattach re-derives the expected binding from host env. Dropping
+    // it makes assertInstanceIdentity reject the preserved pane even with a
+    // matching plugin fingerprint.
+    const hostWithBinding = { ...host, BOTMUX_CODEX_INSTANCE_BINDING: 'bind-xyz' };
+    const frozen = freezeRuntimeHostEnv({ PATH: '/sandbox/bin' }, hostWithBinding);
+    expect(frozen.BOTMUX_CODEX_INSTANCE_BINDING).toBe('bind-xyz');
+  });
+
   it('detects dsh-tui ready/turn-idle lifecycle commands stripped by an allowlist', () => {
     const keys = ['BOTMUX_READY_COMMAND', 'BOTMUX_TURN_IDLE_COMMAND'] as const;
     const host = {

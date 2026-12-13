@@ -198,6 +198,12 @@ export const RUNTIME_ROUTING_ENV_KEYS: readonly string[] = [
   // withholds it leaves the Pi extension unable to emit the submit-ready marker,
   // so the first prompt stays queued forever; restore it like the routing keys.
   'BOTMUX_PI_SUBMIT_READY_NONCE',
+  // tmux session identity binding: the fresh pane records this from the filtered
+  // env and the next reattach re-derives the expected binding from host env; an
+  // allowlist dropping it makes assertInstanceIdentity refuse the reattach even
+  // when the plugin fingerprint matches. Control-plane correlation id, not a
+  // credential, so it is unconditionally restored.
+  'BOTMUX_CODEX_INSTANCE_BINDING',
 ];
 const ROUTING_KEYS = new Set(RUNTIME_ROUTING_ENV_KEYS);
 
@@ -417,6 +423,15 @@ export function writeRuntimePluginStamp(dataDir: string, sessionId: string, fing
  * an unreadable plugin cannot be confirmed, so each always forces a cold start
  * — even when the plugin has since been switched off (the pane may still run
  * the old wrapper).
+ *
+ * Migration contract: when the plugin is currently OFF and there is NO stamp,
+ * the pane is treated as a plain host pane and reattached (`stamp !== undefined`
+ * is false). This preserves zero-breakchange tmux recovery for the large
+ * non-plugin installed base. Every plugin launch by this code writes PENDING
+ * then a fingerprint, so a plugin-wrapped pane always carries a stamp; the only
+ * un-stamped plugin panes would be from pre-stamp development builds, which
+ * never shipped (the feature is unreleased) and could not reattach under the
+ * earlier code anyway.
  */
 export function runtimePluginRequiresColdStart(stamp: string | undefined, fingerprint: string | undefined, active: boolean): boolean {
   if (stamp === RUNTIME_PLUGIN_STAMP_UNREADABLE || stamp === RUNTIME_PLUGIN_STAMP_PENDING) return true;
