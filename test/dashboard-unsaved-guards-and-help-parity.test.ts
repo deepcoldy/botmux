@@ -1119,6 +1119,145 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
     expect(pendingLeavePrompt()).not.toBeNull();
   });
 
+  it('R5-1 a same-row reselect GET cannot land after the save reconciliation and overwrite NEW', async () => {
+    const P = 'profile-p';
+    const A = 'cli_bot_a';
+    const { win } = profileRaceWindow();
+    let resolvePut: ((r: Response) => void) | undefined;
+    const putP = new Promise<Response>(res => { resolvePut = res; });
+    let resolveReGet: ((r: Response) => void) | undefined;
+    const reGetP = new Promise<Response>(res => { resolveReGet = res; });
+    let aGets = 0;
+
+    const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
+      if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: A }] });
+      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: P }] });
+      if (url === `/api/role-profiles/${P}`) return Response.json({ entries: [{ profileId: P, larkAppId: A, content: 'A-OLD' }] });
+      if (url === `/api/role-profiles/${P}/${A}`) {
+        if (init?.method === 'PUT') return putP;
+        aGets += 1;
+        if (aGets >= 2) return reGetP; // reselect A's GET held
+        return Response.json({ profileId: P, larkAppId: A, content: 'A-OLD' });
+      }
+      return Response.json({ roles: [], profiles: [] });
+    });
+    const ta = () => root.findByProps({ id: 'roles-profile-textarea' });
+    await act(async () => { root.find(n => n.props?.['data-profile-id'] === P).props.onClick(); });
+    await flushMicrotasks();
+    await act(async () => { root.find(n => n.props?.['data-profile-bot-id'] === A).props.onClick(); });
+    await flushMicrotasks();
+    await act(async () => { ta().props.onChange({ target: { value: 'A-NEW' } }); });
+    await act(async () => { root.findByProps({ id: 'roles-profile-save' }).props.onClick(); });
+    await flushMicrotasks();
+
+    // Reselect the same row; the dirty guard asks, confirm; its GET stays held.
+    await act(async () => { root.find(n => n.props?.['data-profile-bot-id'] === A).props.onClick(); });
+    await act(async () => { clickDialogConfirm(root); });
+    await flushMicrotasks();
+
+    // PUT reconciles NEW first.
+    await act(async () => { resolvePut!(Response.json({ ok: true })); });
+    await flushMicrotasks(10);
+    expect(ta().props.value).toBe('A-NEW');
+
+    // The stale OLD reselect GET lands afterwards; it must be invalidated.
+    await act(async () => { resolveReGet!(Response.json({ profileId: P, larkAppId: A, content: 'A-OLD' })); });
+    await flushMicrotasks(10);
+    expect(ta().props.value).toBe('A-NEW');
+    expectClean(win);
+  });
+
+  it('R5-2 a failed DELETE keeps the draft and does not blank-clean when the pending save lands', async () => {
+    const P = 'profile-p';
+    const A = 'cli_bot_a';
+    const { win } = profileRaceWindow();
+    let resolvePut: ((r: Response) => void) | undefined;
+    const putP = new Promise<Response>(res => { resolvePut = res; });
+
+    const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
+      if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: A }] });
+      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: P }] });
+      if (url === `/api/role-profiles/${P}`) return Response.json({ entries: [{ profileId: P, larkAppId: A, content: 'A-OLD' }] });
+      if (url === `/api/role-profiles/${P}/${A}`) {
+        if (init?.method === 'PUT') return putP;
+        if (init?.method === 'DELETE') return new Response(null, { status: 500 });
+        return Response.json({ profileId: P, larkAppId: A, content: 'A-OLD' });
+      }
+      return Response.json({ roles: [], profiles: [] });
+    });
+    const ta = () => root.findByProps({ id: 'roles-profile-textarea' });
+    await act(async () => { root.find(n => n.props?.['data-profile-id'] === P).props.onClick(); });
+    await flushMicrotasks();
+    await act(async () => { root.find(n => n.props?.['data-profile-bot-id'] === A).props.onClick(); });
+    await flushMicrotasks();
+    await act(async () => { ta().props.onChange({ target: { value: 'A-NEW' } }); });
+    await act(async () => { root.findByProps({ id: 'roles-profile-save' }).props.onClick(); });
+    await flushMicrotasks();
+
+    // DELETE fails (500) while the save is pending.
+    await act(async () => { root.findByProps({ id: 'roles-profile-delete' }).props.onClick(); });
+    await act(async () => { clickDialogConfirm(root); });
+    await flushMicrotasks(10);
+    expect(ta().props.value).toBe('A-NEW');
+    expectGuarded(win);
+
+    // The pending save then succeeds and reconciles; the row still exists.
+    await act(async () => { resolvePut!(Response.json({ ok: true })); });
+    await flushMicrotasks(10);
+    expect(ta().props.value).toBe('A-NEW');
+    expectClean(win);
+  });
+
+  it('R5-3 a same-profile reselect entries load supersedes the older save entries response', async () => {
+    const P = 'profile-p';
+    const A = 'cli_bot_a';
+    const { win } = profileRaceWindow();
+    let resolvePut: ((r: Response) => void) | undefined;
+    const putP = new Promise<Response>(res => { resolvePut = res; });
+    let resolveSaveEntries: ((r: Response) => void) | undefined;
+    const saveEntriesP = new Promise<Response>(res => { resolveSaveEntries = res; });
+    // init -> configured; the save's entries call is held; later reselect -> empty.
+    let entriesPhase: 'init' | 'hold-save' | 'after' = 'init';
+
+    const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
+      if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: A }] });
+      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: P }] });
+      if (url === `/api/role-profiles/${P}`) {
+        if (entriesPhase === 'hold-save') { entriesPhase = 'after'; return saveEntriesP; }
+        if (entriesPhase === 'after') return Response.json({ entries: [] });
+        return Response.json({ entries: [{ profileId: P, larkAppId: A, content: 'A-OLD' }] });
+      }
+      if (url === `/api/role-profiles/${P}/${A}`) {
+        if (init?.method === 'PUT') return putP;
+        return Response.json({ profileId: P, larkAppId: A, content: 'A-OLD' });
+      }
+      return Response.json({ roles: [], profiles: [] });
+    });
+    const badgeText = () => collectText(root.find(n => n.props?.['data-profile-bot-id'] === A));
+    await act(async () => { root.find(n => n.props?.['data-profile-id'] === P).props.onClick(); });
+    await flushMicrotasks();
+    await act(async () => { root.find(n => n.props?.['data-profile-bot-id'] === A).props.onClick(); });
+    await flushMicrotasks();
+    const ta = () => root.findByProps({ id: 'roles-profile-textarea' });
+    await act(async () => { ta().props.onChange({ target: { value: 'A-NEW' } }); });
+
+    entriesPhase = 'hold-save';
+    await act(async () => { root.findByProps({ id: 'roles-profile-save' }).props.onClick(); });
+    await act(async () => { resolvePut!(Response.json({ ok: true })); });
+    await flushMicrotasks(10);
+
+    // Reselect the same profile; its entries load (empty) is the newest generation.
+    await act(async () => { root.find(n => n.props?.['data-profile-id'] === P).props.onClick(); });
+    await flushMicrotasks(10);
+    expect(badgeText()).toContain(dashboardT('roles.unconfigured'));
+
+    // The held older save entries (configured) lands late; must not restore badge.
+    await act(async () => { resolveSaveEntries!(Response.json({ entries: [{ profileId: P, larkAppId: A, content: 'A-NEW' }] })); });
+    await flushMicrotasks(10);
+    expect(badgeText()).toContain(dashboardT('roles.unconfigured'));
+    expect(badgeText()).not.toContain(dashboardT('roles.configured'));
+  });
+
   it('CustomizationPage guards prompt fragment and built-in skill drafts across stage/locale switches and clears on cancel/save', async () => {
     const win = createFakeWindow('#/customization');
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);

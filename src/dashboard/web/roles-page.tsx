@@ -734,14 +734,16 @@ export function RolesPage(props: { tab: RolesTab }) {
     const serial = ++profileSelectSerial.current;
     setSelectedProfileId(clean);
     setSelectedProfileBotId(null);
+    profileSelectionRef.current = { profileId: clean, botId: null };
     setProfileEditingContent('');
     setProfileSavedContent('');
     profileEditorRowRef.current = null;
     setApplyStatus({ kind: 'idle' });
     setSelectedApplyGroupId(current => current ?? groups[0]?.chatId ?? null);
-    const entries = await loadProfileEntries(clean);
+    // Must share the entries generation so a save's older entries response
+    // cannot overwrite this reselect's list (same-profile or cross-profile).
+    await refreshProfileEntriesGuarded(clean);
     if (!alive.current || serial !== profileSelectSerial.current) return;
-    setProfileEntries(entries);
     setProfileFlash(null);
   }
 
@@ -750,6 +752,7 @@ export function RolesPage(props: { tab: RolesTab }) {
     if (profileDirty && !await confirmDiscardUnsaved()) return;
     const serial = ++profileSelectSerial.current;
     setSelectedProfileBotId(botId);
+    profileSelectionRef.current = { profileId: selectedProfileId, botId };
     const entry = await loadProfileEntry(selectedProfileId, botId);
     if (!alive.current || serial !== profileSelectSerial.current) return;
     const content = entry.content ?? '';
@@ -807,6 +810,10 @@ export function RolesPage(props: { tab: RolesTab }) {
       // (covers staying and A->B->A; a different active row is left untouched).
       const current = profileSelectionRef.current;
       if (ok && current.profileId === profileId && current.botId === botId) {
+        // This reconciliation is authoritative for the row: invalidate any GET
+        // (including a same-row reselect) still in flight so its older read
+        // cannot land afterwards and overwrite the committed result.
+        profileSelectSerial.current += 1;
         const editedAfterStart = (profileRowEditRevRef.current.get(key) ?? 0) > editRevAtStart;
         if (profileEditorRowRef.current === key) {
           // Textarea is bound to this row's committed content. Move the baseline
@@ -816,9 +823,7 @@ export function RolesPage(props: { tab: RolesTab }) {
           if (!editedAfterStart) setProfileEditingContent(savedContent);
         } else {
           // Selection is this row but its GET has not committed yet, so the
-          // textarea still shows the previous row's content. Invalidate the stale
-          // GET either way.
-          profileSelectSerial.current += 1;
+          // textarea still shows the previous row's content.
           if (editedAfterStart) {
             // The user already typed a draft for this row during the loading
             // window: keep it (the edit revision attributes it to this row) and
@@ -855,8 +860,14 @@ export function RolesPage(props: { tab: RolesTab }) {
     if (!await confirm({ title: '删除配置项', message: tr('roles.confirmDeleteProfileEntry'), danger: true })) return;
     setProfileDeleting(true);
     try {
-      await deleteProfileEntry(selectedProfileId, selectedProfileBotId);
+      const deletedOk = await deleteProfileEntry(selectedProfileId, selectedProfileBotId);
       if (!alive.current) return;
+      if (!deletedOk) {
+        // Delete failed: keep the draft/baseline and any in-flight save eligible
+        // to reconcile, so we never end up blank-and-clean while the row exists.
+        flash(setProfileFlash, tr('roles.deleteFailed'), true);
+        return;
+      }
       // Invalidate any in-flight save for this row so its late success response
       // cannot reconcile the deleted entry back into the editor.
       const deletedKey = profileRowKey(selectedProfileId, selectedProfileBotId);
