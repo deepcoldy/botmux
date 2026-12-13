@@ -3,6 +3,7 @@ import { closeSync, constants, fstatSync, fsyncSync, linkSync, mkdirSync, openSy
 import { join } from 'node:path';
 import type { GatewayTrustedTurnIdentity } from './gateway.js';
 import { parseScheduledTurnId } from '../../scheduled-turn-id.js';
+import { projectProtectedValidationFailure } from './protected-validation-format.js';
 
 export type GatewayResultEgressPolicy = Record<string, readonly string[]>;
 
@@ -32,6 +33,9 @@ export function projectProtectedValidationStatus(result: unknown): {
     throw new Error('invalid_protected_validation_status');
   }
   const value = JSON.parse(record.content[0].text) as Record<string, unknown>;
+  if (value && value.status === 'validation_error') {
+    return { content: [{ type: 'text', text: JSON.stringify(projectProtectedValidationFailure(value)) }] };
+  }
   if (!value || value.status !== 'success' || typeof value.query_plan_id !== 'string'
     || !/^qplan_[A-Za-z0-9_-]{32}$/.test(value.query_plan_id)) {
     throw new Error('invalid_protected_validation_status');

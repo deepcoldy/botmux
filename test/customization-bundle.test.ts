@@ -17,6 +17,7 @@ import {
   setConditionalLine,
   setSkillOverrideBody,
   setSkillDisabled,
+  setResponseStyle,
   readCustomizationState,
   readSkillOverrideBody,
   invalidateCustomizationCache,
@@ -105,5 +106,79 @@ describe('customization bundle', () => {
       schemaVersion: 1, kind: BUNDLE_KIND, promptOverrides: { zh: { 'ai.routing.intro': 'different' } },
     }));
     expect(previewBundleImport(bundleDiff).summary.replaces).toBe(1);
+  });
+
+  it('preview lists the overrides a replace-import would remove', () => {
+    setPromptOverride('zh', 'ai.routing.intro', 'kept-out');
+    setConditionalLine('ai.routing.no_visible_output_ok', true);
+    setResponseStyle('zh', 'style-zh');
+    setResponseStyle('en', 'style-en');
+    setSkillOverrideBody(SKILL, 'BODY-OLD');
+    setSkillDisabled(SKILL, true);
+    setSkillDisabled(BUILTIN_SKILLS[1].name, true);
+    invalidateCustomizationCache();
+    const bundle = parseBundle(JSON.stringify({
+      schemaVersion: 1, kind: BUNDLE_KIND, responseStyle: { en: 'style-en' },
+    }));
+
+    const preview = previewBundleImport(bundle);
+    const removals = preview.diff.filter((d) => d.action === 'remove');
+    expect(removals.map((d) => `${d.kind}:${d.id}${d.locale ? `:${d.locale}` : ''}`).sort()).toEqual([
+      'conditional:ai.routing.no_visible_output_ok',
+      'prompt:ai.routing.intro:zh',
+      'responseStyle:responseStyle:zh',
+      `skill:${SKILL}`,
+      `skill:${BUILTIN_SKILLS[1].name}`,
+    ].sort());
+    expect(preview.summary.removes).toBe(5);
+    const bodyAndDisabled = removals.find((d) => d.id === SKILL)?.before;
+    const disabledOnly = removals.find((d) => d.id === BUILTIN_SKILLS[1].name)?.before;
+    expect(bodyAndDisabled).toContain('BODY-OLD');
+    expect(disabledOnly).toBeTruthy();
+    expect(bodyAndDisabled?.startsWith(disabledOnly!)).toBe(true);
+
+    applyBundle(bundle, 'import');
+    invalidateCustomizationCache();
+    const after = readCustomizationState();
+    expect(after.promptOverrides).toBeUndefined();
+    expect(after.conditionalLines).toBeUndefined();
+    expect(after.responseStyle).toEqual({ en: 'style-en' });
+    expect(after.builtinSkills).toBeUndefined();
+  });
+
+  it('preview reports disabled-flag and body changes on a skill the bundle carries', () => {
+    setSkillOverrideBody(SKILL, 'BODY-X');
+    invalidateCustomizationCache();
+    const exported = parseBundle(serializeBundle(exportBundle({ name: 'before-disable' })));
+    setSkillDisabled(SKILL, true);
+    invalidateCustomizationCache();
+
+    const reenable = previewBundleImport(exported).diff.filter((d) => d.id === SKILL);
+    expect(reenable.map((d) => d.action).sort()).toEqual(['remove', 'unchanged']);
+    expect(reenable.find((d) => d.action === 'remove')?.before).not.toContain('BODY-X');
+    expect(reenable.find((d) => d.action === 'unchanged')?.after).toContain('BODY-X');
+
+    const disableOnly = parseBundle(JSON.stringify({
+      schemaVersion: 1, kind: BUNDLE_KIND, builtinSkills: { [SKILL]: { disabled: true } },
+    }));
+    const dropBody = previewBundleImport(disableOnly).diff.filter((d) => d.id === SKILL);
+    expect(dropBody.map((d) => d.action).sort()).toEqual(['remove', 'unchanged']);
+    expect(dropBody.find((d) => d.action === 'remove')?.before).toContain('BODY-X');
+
+    applyBundle(exported, 'import');
+    invalidateCustomizationCache();
+    expect(readCustomizationState().builtinSkills?.[SKILL]?.disabled).toBeUndefined();
+    expect(readSkillOverrideBody(SKILL)).toBe('BODY-X');
+  });
+
+  it('preview does not list items the bundle carries as removals', () => {
+    setPromptOverride('zh', 'ai.routing.intro', 'same');
+    setSkillOverrideBody(SKILL, 'BODY-X');
+    invalidateCustomizationCache();
+    const bundle = parseBundle(serializeBundle(exportBundle({ name: 'self' })));
+
+    const preview = previewBundleImport(bundle);
+    expect(preview.summary.removes).toBe(0);
+    expect(preview.summary.unchanged).toBe(2);
   });
 });
