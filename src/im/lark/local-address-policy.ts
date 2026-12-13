@@ -691,44 +691,86 @@ export function isLocalAddressUrl(value: string, localHosts?: readonly string[])
   return false;
 }
 
-// A full `scheme://…` span. Unlike a http(s)-only tokenizer this keeps bracket
-// IPv6 authorities (`http://[fd00::1]:8800/…`) and parentheses/brackets that
-// can occur in a path or query (`/s/(x)?viewToken=…`) inside ONE span, so a
-// local endpoint is replaced whole instead of truncating the prefix and leaving
-// the capability token behind.
-const ENDPOINT_URL_SPAN_RE = /[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`，。、；！？]+/gi;
-// Scheme-less endpoints: private/loopback IPv4, bracketed IPv6, or hosts with a
-// definitive local suffix. A bare `word:port` is intentionally NOT matched so
-// ordinary prose like `status:500` is not redacted.
-const BARE_ENDPOINT_SPAN_RE = new RegExp(
-  '(?<![\\w.])(?:'
-  + '\\[[0-9a-fA-F:]+(?:%[\\w.-]+)?\\](?::\\d{1,5})?'
-  + '|(?:\\d{1,3}\\.){3}\\d{1,3}(?::\\d{1,5})?'
-  + '|(?:localhost|home\\.arpa|(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+(?:local|internal|lan|home\\.arpa))(?::\\d{1,5})?'
-  + ')(?:[/?#][^\\s<>"\'`，。、；！？]*)?',
-  'gi',
-);
-const ENDPOINT_TRAILING_PUNCT_RE = /[.,;:!?。，；：！？'")\]\}）】]+$/;
+// One combined pass. The scheme-URL alternative is tried first and consumes the
+// whole span, so the bare-endpoint alternative can never re-carve a public URL's
+// path (e.g. `https://example.com/home.arpa`). The URL class keeps bracket
+// IPv6 authorities (`http://[fd00::1]:8800/…`), dotted-mapped IPv6
+// (`[::ffff:192.168.1.1]`) and parentheses/brackets in a path or query
+// (`/s/(x)?viewToken=…`) inside a single match.
+const ENDPOINT_URL_PART = '[a-z][a-z0-9+.-]*://[^\\s<>"\'`，。、；！？]+';
+const ENDPOINT_BARE_PART = [
+  // A host authority never starts right after `/` (that is a path segment, and
+  // scheme URLs are already consumed by the URL alternative above).
+  '(?<![\\w./])',
+  '(?:',
+  // bracketed IPv6, including dotted mapped form and optional zone
+  '\\[[0-9a-fA-F:.]+(?:%[\\w.-]+)?\\]',
+  // plain IPv4
+  '|(?:\\d{1,3}\\.){3}\\d{1,3}(?!\\d)',
+  // localhost / home.arpa as bare names, or a host under a definitive local
+  // suffix. The trailing boundary stops `local` matching inside `localhost`
+  // and `home.arpa` matching the prefix of `home.arpa.evil.com`.
+  '|(?:localhost|home\\.arpa)(?![A-Za-z0-9.-])',
+  '|(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+(?:localhost|local|internal|lan|home\\.arpa)(?![A-Za-z0-9.-])',
+  ')',
+  // shared optional port + path/query, so host:port/token is one span
+  '(?::\\d{1,5})?(?:[/?#][^\\s<>"\'`，。、；！？]*)?',
+].join('');
+const ENDPOINT_RE = new RegExp(`(?:${ENDPOINT_URL_PART})|(?:${ENDPOINT_BARE_PART})`, 'gi');
+const ENDPOINT_PROSE_PUNCT = new Set([...'.,;:!?。，；：！？\'"]}）】']);
 
-function bareEndpointIsLocal(span: string): boolean {
-  const core = span.replace(ENDPOINT_TRAILING_PUNCT_RE, '');
+function countChar(value: string, ch: string): number {
+  let n = 0;
+  for (const c of value) if (c === ch) n++;
+  return n;
+}
+
+/**
+ * Peel trailing sentence punctuation that belongs to the surrounding prose,
+ * keeping bracket closers that structurally close an IPv6 literal / parenthesised
+ * URL. Returns the endpoint core to classify and the tail to preserve.
+ */
+function splitTrailingProse(whole: string): { core: string; tail: string } {
+  let end = whole.length;
+  let tail = '';
+  while (end > 0) {
+    const ch = whole[end - 1]!;
+    if (ch === ']' || ch === ')' || ch === '}') {
+      const opener = ch === ']' ? '[' : ch === ')' ? '(' : '{';
+      const core = whole.slice(0, end - 1);
+      // An unmatched opener in the core means this closer is part of the endpoint.
+      if (countChar(core, opener) > countChar(core, ch)) break;
+      tail = ch + tail;
+      end--;
+    } else if (ENDPOINT_PROSE_PUNCT.has(ch)) {
+      tail = ch + tail;
+      end--;
+    } else {
+      break;
+    }
+  }
+  return { core: whole.slice(0, end), tail };
+}
+
+/** Classify a scheme-less endpoint core (host[:port][/path…]). */
+function bareEndpointIsLocal(core: string): boolean {
   const authority = core.split(/[/?#]/)[0] ?? '';
   if (authority.startsWith('[')) {
-    const bracket = /^\[([^\]]+)\]/.exec(authority);
-    // Malformed bracketed literal: fail closed for a privacy redaction.
-    return bracket ? isPrivateOrLocalHostname(bracket[1]!) : true;
+    // Canonicalise through WHATWG so dotted-mapped (`::ffff:192.168.1.1`) and
+    // non-compressed loopback (`0:0:0:0:0:0:0:1`) resolve to a normal form.
+    try {
+      const parsed = new URL(`http://${authority}`);
+      return isPrivateOrLocalHostname(normalizedHost(parsed.hostname));
+    } catch {
+      // Malformed bracketed literal: fail closed for a privacy redaction.
+      return true;
+    }
   }
   const portColon = authority.lastIndexOf(':');
   const host = portColon >= 0 && /^\d{1,5}$/.test(authority.slice(portColon + 1))
     ? authority.slice(0, portColon)
     : authority;
   return isPrivateOrLocalHostname(host);
-}
-
-function redactSpan(whole: string, isLocal: (core: string) => boolean, replacement: string): string {
-  const trailing = whole.match(ENDPOINT_TRAILING_PUNCT_RE)?.[0] ?? '';
-  const core = trailing ? whole.slice(0, whole.length - trailing.length) : whole;
-  return isLocal(core) ? `${replacement}${trailing}` : whole;
 }
 
 /**
@@ -740,10 +782,13 @@ function redactSpan(whole: string, isLocal: (core: string) => boolean, replaceme
  */
 export function redactLocalEndpointSpans(text: string, replacement: string): string {
   if (!text) return text;
-  const withUrls = text.replace(ENDPOINT_URL_SPAN_RE, whole =>
-    redactSpan(whole, core => isLocalAddressUrl(core), replacement));
-  return withUrls.replace(BARE_ENDPOINT_SPAN_RE, whole =>
-    redactSpan(whole, bareEndpointIsLocal, replacement));
+  return text.replace(ENDPOINT_RE, whole => {
+    const { core, tail } = splitTrailingProse(whole);
+    if (!core) return whole;
+    const isUrl = /^[a-z][a-z0-9+.-]*:\/\//i.test(core);
+    const local = isUrl ? isLocalAddressUrl(core) : bareEndpointIsLocal(core);
+    return local ? `${replacement}${tail}` : whole;
+  });
 }
 
 /** Card link fields of a body that point at this machine. A body the host

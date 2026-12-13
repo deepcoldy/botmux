@@ -68,7 +68,12 @@ function sanitizeCardLocalProse(
   if (!text) return text;
   const internalFileLabel = t('card.local_address.internal_file', undefined, opts.locale);
   const unavailableLinkLabel = t('card.local_address.unavailable_link', undefined, opts.locale);
-  let out = sanitizeLocalAddressText(text, {
+  // Whole-span endpoint redaction MUST run before the shared policy: the latter
+  // partially rewrites bracket IPv6 authorities (e.g. mapped/expanded loopback)
+  // into a label plus a leftover `:port/path?viewToken=…`, which would break the
+  // endpoint span and leave the capability token behind.
+  let out = redactLocalEndpointSpans(text, internalFileLabel);
+  out = sanitizeLocalAddressText(out, {
     ...(opts.workingDir ? { workspaceRoots: [opts.workingDir] } : {}),
     internalFileLabel,
     unavailableLinkLabel,
@@ -80,10 +85,6 @@ function sanitizeCardLocalProse(
     );
     out = out.replace(dirRe, () => internalFileLabel);
   }
-  // Whole-span endpoint redaction: bracket-IPv6 / parenthesized URLs, non-http
-  // schemes (ssh://…), and bare private endpoints must be removed together with
-  // any query token, not truncated at the first delimiter.
-  out = redactLocalEndpointSpans(out, internalFileLabel);
   if (opts.sessionId && opts.sessionId.length >= 6 && out.includes(opts.sessionId)) {
     const sidRe = new RegExp(
       `(?<![A-Za-z0-9_-])${escapeRegExpLiteral(opts.sessionId)}(?![A-Za-z0-9_-])`,

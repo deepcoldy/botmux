@@ -9,7 +9,7 @@ import { buildOrdinaryRecoveryNoticeCard, buildSessionTurnFailedCard } from '../
 import type { DaemonSession } from '../src/core/types.js';
 import type { SessionWorktreeCleanupOutcome } from '../src/core/session-worktree-cleanup.js';
 import type { Locale } from '../src/i18n/index.js';
-import { t } from '../src/i18n/index.js';
+import { localeForBot, t } from '../src/i18n/index.js';
 import {
   buildRecoveryFailedCard,
   buildSessionClosedCard,
@@ -39,12 +39,17 @@ function setupBot(overrides: Record<string, unknown> = {}) {
   tempDirs.push(dir);
   const botsPath = join(dir, 'bots.json');
   process.env.BOTS_CONFIG = botsPath;
+  // BotConfig's per-bot language field is `lang`; `locale` is only the direct
+  // card-builder option. Map the test shorthand so worker-level cards really
+  // render the requested language instead of silently falling back to zh.
+  const { locale, ...rest } = overrides;
   writeFileSync(botsPath, JSON.stringify([
     {
       larkAppId: APP_ID,
       larkAppSecret: 'fixture-secret',
       cliId: 'claude-code',
-      ...overrides,
+      ...rest,
+      ...(locale !== undefined ? { lang: locale } : {}),
     },
   ]));
   loadBotConfigs().forEach(registerBot);
@@ -196,6 +201,9 @@ describe('default config preserves exact existing card output', () => {
       cliPathOverride: LOCAL_CLI_BIN,
       env: { ATOMCODE_HOME: LOCAL_ENV_HOME },
     });
+    // Precondition: the worker-level card resolves the requested language via
+    // the `lang` config field (the old `locale` override was silently ignored).
+    expect(localeForBot(APP_ID)).toBe(locale);
     setTerminalProxyPort(8800);
     const ds = makeDaemonSession({ cliId: 'atomcode', chatType: 'group' });
 
@@ -721,5 +729,91 @@ describe('R1 review regressions: whole-span endpoint redaction and .home.arpa', 
     expect(out.url).toContain('term.home.arpa');
     expect(out.hasToken).toBe(false);
     expect(out.hasMultiUrl).toBe(false);
+  });
+});
+
+describe('R2 review regressions: canonical IPv6 authorities and suffix boundaries', () => {
+  const MAPPED = 'MAPPEDTOKEN0123456789';
+  const LOOPBACK = 'LOOPBACKTOKEN0123456789';
+  const LOCALHOST = 'LOCALHOSTTOKEN0123456789';
+
+  const localSpans: Array<[string, string[]]> = [
+    ['dotted mapped IPv6 bare', `[::ffff:192.168.1.1]:8800/private?viewToken=${MAPPED}`, ['192.168.1.1', MAPPED, 'viewToken']],
+    ['expanded loopback bare', `[0:0:0:0:0:0:0:1]:8800/private?viewToken=${LOOPBACK}`, ['0:0:0:0:0:0:0:1', LOOPBACK, 'viewToken']],
+    ['*.localhost bare host', `build.localhost:8800/debug?viewToken=${LOCALHOST}`, ['build.localhost', LOCALHOST, 'viewToken']],
+    ['dotted mapped URL', `http://[::ffff:192.168.1.1]:8800/private?viewToken=${MAPPED}`, ['192.168.1.1', MAPPED]],
+    ['expanded loopback URL', `http://[0:0:0:0:0:0:0:1]:8800/private?viewToken=${LOOPBACK}`, [LOOPBACK]],
+  ];
+
+  it('replaces the whole endpoint (authority + port + path + token) in the production turn card', () => {
+    for (const [name, reason, leaked] of localSpans) {
+      const json = buildTurnFailedCard({
+        rootId: 'om_root',
+        sessionId: 'sess-r2-0001',
+        cliId: 'claude-code',
+        cliName: 'Claude',
+        status: 'failed',
+        errorCode: 'cli_exit',
+        reason,
+        hideLocalAddresses: true,
+        locale: 'en',
+      });
+      const md = extractMarkdown(json);
+      for (const literal of leaked) {
+        expect(md, `${name}: ${literal}`).not.toContain(literal);
+      }
+    }
+  });
+
+  it('replaces whole spans at the pure scanner too', () => {
+    for (const [, span, leaked] of localSpans) {
+      const out = redactLocalEndpointSpans(span, '[internal]');
+      for (const literal of leaked) expect(out).not.toContain(literal);
+      expect(out).toContain('[internal]');
+    }
+  });
+
+  it('keeps public look-alikes and public URL paths untouched (positive controls)', () => {
+    const publicCases = [
+      'home.arpa.evil.com',
+      'localhost.evil.com',
+      'http://home.arpa.evil.com/x',
+      'http://localhost.evil.com/x',
+      'https://example.com/home.arpa?a=1',
+      'http://[2001:db8::1]',
+      'http://[2001:db8::1]/x',
+      'https://www.example.com/.localhost/team',
+      'example.com/home.arpa',
+      'status:500 and build:42',
+    ];
+    for (const text of publicCases) {
+      expect(redactLocalEndpointSpans(text, '[internal]'), text).toBe(text);
+      const json = buildTurnFailedCard({
+        rootId: 'om_root',
+        sessionId: 'sess-r2-0002',
+        cliId: 'claude-code',
+        cliName: 'Claude',
+        status: 'failed',
+        errorCode: 'x',
+        reason: text,
+        hideLocalAddresses: true,
+        locale: 'en',
+      });
+      // The public host core must survive in the card; brackets are markdown /
+      // JSON escaped, so assert on the bracket-free authority before the path.
+      const authority = text.replace(/^https?:\/\//, '').split(/[/?#]/)[0]!.replace(/[[\]]/g, '');
+      expect(json, text).toContain(authority);
+      expect(json, text).not.toContain('internal file');
+    }
+  });
+
+  it('classifies canonical IPv6 forms directly', () => {
+    expect(isLocalAddressUrl('http://[::ffff:192.168.1.1]:8800/')).toBe(true);
+    expect(isLocalAddressUrl('http://[0:0:0:0:0:0:0:1]:8800/')).toBe(true);
+    expect(isLocalAddressUrl('http://[::1]/')).toBe(true);
+    expect(isLocalAddressUrl('http://build.localhost:8800/')).toBe(true);
+    expect(isLocalAddressUrl('http://home.arpa.evil.com/')).toBe(false);
+    expect(isLocalAddressUrl('http://localhost.evil.com/')).toBe(false);
+    expect(isLocalAddressUrl('http://[2001:db8::1]/')).toBe(false);
   });
 });
