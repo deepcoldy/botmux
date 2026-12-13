@@ -235,7 +235,13 @@ describe('schedules-helpers pure logic', () => {
       vi.stubEnv('BOTMUX_SCHEDULE_TIMEZONE', timeZone);
       vi.spyOn(Date, 'now').mockReturnValue(now);
     });
-    afterEach(() => vi.unstubAllEnvs());
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      // The Date.now spy is not restored by unstubAllEnvs; without this the
+      // frozen clock leaks into later tests in this file (vitest does not
+      // restore spies unless restoreMocks is enabled).
+      vi.restoreAllMocks();
+    });
 
     it.each([
       ['每小时', '0 * * * *', '2026-12-07T03:00:00.000Z'],
