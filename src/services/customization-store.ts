@@ -332,19 +332,61 @@ function withStateLock<T>(root: string, fn: () => T): T {
 
 /** Name of the directory the rollback swap moves the live `skills/` aside to. */
 const SKILLS_BACKUP_DIRNAME = 'skills.pre-rollback';
+/** Persistent swap marker. Its phase distinguishes an uncommitted interrupted
+ *  swap (restore the backup) from a committed rollback whose backup cleanup
+ *  failed (the backup is stale and must be removed, never restored). */
+const SKILLS_SWAP_MARKER = 'skills-swap.json';
 function skillsBackupDir(root: string): string {
   return join(root, SKILLS_BACKUP_DIRNAME);
 }
+function skillsSwapMarkerPath(root: string): string {
+  return join(root, SKILLS_SWAP_MARKER);
+}
+function writeSkillsSwapMarker(root: string, phase: 'pending' | 'committed'): void {
+  atomicWriteFileSync(skillsSwapMarkerPath(root), JSON.stringify({ phase, at: nowIso() }) + '\n');
+}
+function clearSkillsSwapMarker(root: string): void {
+  try { rmSync(skillsSwapMarkerPath(root), { force: true }); } catch { /* best-effort */ }
+}
 
-/** If a prior rollback moved live bodies to the backup but never restored or
- *  replaced them (the live `skills/` is absent), move the backup back. This is
- *  the only recovery path for a double rename failure; it must run before any
- *  new rollback removes the backup. Throws if the rename fails so callers fail
- *  closed instead of deleting the last body copy. */
+/** Recover a body swap interrupted between the two renames, or reconcile a
+ *  backup left behind after a committed rollback. Runs under the state lock at
+ *  the start of every mutation. The marker is the only way to tell the two
+ *  filesystem-identical shapes apart. Throws when an unresolved backup cannot
+ *  be restored so callers fail closed instead of deleting the last body copy. */
 function recoverInterruptedSkillsSwap(root: string): void {
   const skills = skillsDir(root);
   const backup = skillsBackupDir(root);
-  if (!existsSync(skills) && existsSync(backup)) renameSync(backup, skills);
+  const marker = skillsSwapMarkerPath(root);
+
+  let phase: 'pending' | 'committed' | undefined;
+  if (existsSync(marker)) {
+    try {
+      const parsed = JSON.parse(readFileSync(marker, 'utf8')) as { phase?: string };
+      phase = parsed.phase === 'committed' ? 'committed' : 'pending';
+    } catch { phase = 'pending'; }
+  }
+
+  if (phase === 'committed') {
+    // The rollback already committed target state; the backup is the old copy
+    // whose cleanup failed. Remove it rather than restoring stale bodies.
+    try { rmSync(backup, { recursive: true, force: true }); } catch { /* retry next time */ }
+    clearSkillsSwapMarker(root);
+    return;
+  }
+
+  if (phase === 'pending') {
+    // An uncommitted swap: restore the previous bodies if the live dir is gone.
+    if (!existsSync(skills) && existsSync(backup)) renameSync(backup, skills);
+    clearSkillsSwapMarker(root);
+    return;
+  }
+
+  // No marker: any backup present is a stale leftover from a committed
+  // rollback (marker removed before backup cleanup). Never restore it.
+  if (existsSync(backup)) {
+    try { rmSync(backup, { recursive: true, force: true }); } catch { /* leave for next run */ }
+  }
 }
 
 // ─── Master enabled flag ─────────────────────────────────────────────────────
@@ -697,6 +739,11 @@ export function rollbackToSnapshot(id: string, scope: CustomizationScope = DEFAU
     } catch { /* best-effort: the backup still protects the swap window */ }
     const undoId = undo?.id;
 
+    // Persist the unresolved-swap marker before moving anything. Recovery uses
+    // its phase to tell an uncommitted interruption apart from a committed
+    // rollback whose backup cleanup failed.
+    writeSkillsSwapMarker(root, 'pending');
+
     // Swap via two renames. Moving the live directory aside first means a
     // failed activation can rename it back instead of leaving bodies deleted.
     let movedCurrent = false;
@@ -709,8 +756,8 @@ export function rollbackToSnapshot(id: string, scope: CustomizationScope = DEFAU
       if (hasBodies) renameSync(staged, skillsDir(root));
     } catch (err) {
       // Restore the previous bodies. Only when that is confirmed may we drop
-      // the unindexed undo directory; otherwise keep backup + undo so the next
-      // locked mutation recovers the backup and the bodies stay reachable.
+      // the unindexed undo directory and the marker; otherwise leave both so
+      // the next locked mutation recovers the backup and the bodies stay reachable.
       let restored = !movedCurrent;
       if (movedCurrent) {
         try {
@@ -719,6 +766,7 @@ export function rollbackToSnapshot(id: string, scope: CustomizationScope = DEFAU
         } catch { restored = false; }
       }
       if (restored) {
+        clearSkillsSwapMarker(root);
         discardUnindexedSnapshot(root, undoId);
         try { rmSync(staged, { recursive: true, force: true }); } catch { /* ignore */ }
       }
@@ -742,6 +790,7 @@ export function rollbackToSnapshot(id: string, scope: CustomizationScope = DEFAU
         restored = movedCurrent ? existsSync(skillsDir(root)) : !existsSync(skillsDir(root));
       } catch { restored = false; }
       if (restored) {
+        clearSkillsSwapMarker(root);
         discardUnindexedSnapshot(root, undoId);
         try { rmSync(staged, { recursive: true, force: true }); } catch { /* ignore */ }
       }
@@ -759,10 +808,14 @@ export function rollbackToSnapshot(id: string, scope: CustomizationScope = DEFAU
       commitHistoryIndexUnlocked(root, index);
     } catch { /* retention best-effort; the unindexed undo dir is an orphan */ }
 
-    // Drop the backup and staging copies. The undo directory holds the previous
-    // bodies; if the index commit failed it remains on disk as an orphan.
-    try { rmSync(backup, { recursive: true, force: true }); } catch { /* ignore */ }
+    // Mark the swap committed before removing the backup: if backup cleanup
+    // fails, the next recovery sees phase=committed and deletes the stale copy
+    // instead of restoring old bodies over the committed target. Best-effort:
+    // the marker is a recovery hint, not part of the commit.
+    try { writeSkillsSwapMarker(root, 'committed'); } catch { /* ignore */ }
+    try { rmSync(backup, { recursive: true, force: true }); } catch { /* retry at next lock entry */ }
     try { rmSync(staged, { recursive: true, force: true }); } catch { /* ignore */ }
+    clearSkillsSwapMarker(root);
     return target;
   });
 }

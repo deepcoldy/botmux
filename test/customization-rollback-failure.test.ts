@@ -299,4 +299,50 @@ describe('rollbackToSnapshot failure atomicity (full history, oldest target)', (
     invalidateCustomizationCache();
     expect(readSkillOverrideBody(name1)).toBe('A1');
   });
+
+  it('does not restore a committed rollback backup on the next edit when backup cleanup failed', () => {
+    // A legacy target whose state has an A1 marker but whose snapshot skills
+    // directory is missing (the corruption class this PR fixes).
+    setSkillOverrideBody(name1, 'A1');
+    setPromptOverride('zh', 'ai.routing.intro', 'capture-a1');
+    const targetId = listSnapshots()[0].id;
+    const root = customizationsRoot();
+    rmSync(join(root, 'history', targetId, 'skills'), { recursive: true, force: true });
+
+    // Current live bodies are B1/B2.
+    setSkillOverrideBody(name1, 'B1');
+    setSkillOverrideBody(name2, 'B2');
+    const shipped = BUILTIN_SKILLS.find((s) => s.name === name1)!.content;
+    invalidateCustomizationCache();
+
+    // Fail only the POST-COMMIT backup removal (the 2nd rmSync on the backup
+    // path): the swap-start rmSync is call #1.
+    const realRm = fs.rmSync;
+    let backupRmCalls = 0;
+    const spy = vi.spyOn(fs, 'rmSync').mockImplementation(((p: unknown, opts: unknown) => {
+      if (String(p).endsWith('skills.pre-rollback')) {
+        backupRmCalls += 1;
+        if (backupRmCalls === 2) throw Object.assign(new Error('injected_backup_cleanup_failure'), { code: 'EIO' });
+      }
+      return realRm(p as string, opts as any);
+    }) as typeof fs.rmSync);
+
+    // Rollback commits successfully; only the backup cleanup throws (swallowed).
+    expect(() => rollbackToSnapshot(targetId)).not.toThrow();
+    spy.mockRestore();
+    invalidateCustomizationCache();
+    // Target has no bodies dir, so live skills were moved aside and not replaced.
+    expect(existsSync(join(root, 'skills'))).toBe(false);
+    expect(existsSync(join(root, 'skills.pre-rollback'))).toBe(true);
+    // Marker A1 without a body file falls back to shipped content.
+    expect(effectiveBuiltinSkillContent(name1, shipped)).toBe(shipped);
+
+    // The next ordinary edit must treat the leftover backup as stale (the
+    // rollback committed) and remove it, not restore old B1 over the target.
+    setPromptOverride('zh', 'ai.routing.intro', 'next-edit');
+    invalidateCustomizationCache();
+    expect(existsSync(join(root, 'skills.pre-rollback'))).toBe(false);
+    expect(readSkillOverrideBody(name1)).toBeUndefined();
+    expect(effectiveBuiltinSkillContent(name1, shipped)).toBe(shipped);
+  });
 });
