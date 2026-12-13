@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import {
@@ -16,6 +16,7 @@ import {
   runtimePluginFingerprint,
   runtimePluginRequiresColdStart,
   runtimePluginWithheldEnvKeys,
+  verifyPinnedDirIdentity,
   writeRuntimePluginStamp,
 } from '../src/core/agent-runtime.js';
 import { runtimePluginActive, runtimePluginSandboxConflict, runtimePluginSetting } from '../src/core/runtime-plugin-setting.js';
@@ -530,6 +531,47 @@ describe('runtime plugin persistent-pane stamp', () => {
 
     // Reads classify the redirected shared root as unconfirmable, not absent.
     expect(readRuntimePluginStamp(dataDir, 'sess')).toBe(RUNTIME_PLUGIN_STAMP_UNREADABLE);
+  });
+
+  it('rejects a real-directory A→B replacement via dev/ino identity (directory-replace)', () => {
+    // P2 (review 6318843620): O_DIRECTORY|O_NOFOLLOW only rejects symlinks; a
+    // concurrent rename can swap real dir A for a different real dir B in the
+    // lstat→open window. The post-open fstat identity check must fail closed.
+    const root = mkdtempSync(join(tmpdir(), 'agent-runtime-dir-replace-'));
+    roots.push(root);
+    const dirA = join(root, 'A');
+    const dirB = join(root, 'B');
+    mkdirSync(dirA, { recursive: true });
+    mkdirSync(dirB, { recursive: true });
+    const statA = lstatSync(dirA, { bigint: true });
+    const statB = lstatSync(dirB, { bigint: true });
+    expect(statA.ino).not.toBe(statB.ino);
+
+    const fdA = openSync(dirA, 'r');
+    try {
+      // The fd is A but the pre-open stat observed B (the swap): reject.
+      expect(() => verifyPinnedDirIdentity(fdA, { dev: statB.dev, ino: statB.ino })).toThrow(/replaced while opening/);
+      // Matching identity is accepted.
+      expect(() => verifyPinnedDirIdentity(fdA, { dev: statA.dev, ino: statA.ino })).not.toThrow();
+    } finally {
+      closeSync(fdA);
+    }
+  });
+
+  it('keeps the pin identity consistent for a stable real sessions dir', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-pin-stable-'));
+    roots.push(dataDir);
+    markRuntimePluginStampPending(dataDir, 's1');
+    const dir = join(dataDir, 'sessions');
+    const expected = lstatSync(dir, { bigint: true });
+    const fd = openSync(dir, 'r');
+    try {
+      const opened = fstatSync(fd, { bigint: true });
+      expect(opened.dev).toBe(expected.dev);
+      expect(opened.ino).toBe(expected.ino);
+    } finally {
+      closeSync(fd);
+    }
   });
 
   it('removes a symlinked stamp leaf without deleting its outside target', () => {

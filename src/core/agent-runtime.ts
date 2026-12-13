@@ -426,12 +426,12 @@ function openPinnedSessionsDir(dataDir: string, create: boolean): { fd: number; 
   const dir = join(dataDir, 'sessions');
   let st: ReturnType<typeof lstatSync>;
   try {
-    st = lstatSync(dir);
+    st = lstatSync(dir, { bigint: true });
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
     if (!create) return null;
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    st = lstatSync(dir);
+    st = lstatSync(dir, { bigint: true });
   }
   if (st.isSymbolicLink() || !st.isDirectory()) {
     throw new Error('runtime plugin stamp sessions directory is not a real directory');
@@ -442,8 +442,30 @@ function openPinnedSessionsDir(dataDir: string, create: boolean): { fd: number; 
       | (fsConstants.O_DIRECTORY ?? 0)
       | (fsConstants.O_NOFOLLOW ?? 0),
   );
+  // Close the lstat→open identity gap: O_DIRECTORY|O_NOFOLLOW rejects symlinks
+  // but a concurrent rename can replace real directory A with a DIFFERENT real
+  // directory B in that window, so open would land on B. The opened fd must be
+  // the exact inode we lstat'd; otherwise close and fail closed. Once matched,
+  // the fd pins that inode and later pathname swaps cannot redirect leaf ops.
+  try {
+    verifyPinnedDirIdentity(fd, { dev: st.dev, ino: st.ino });
+  } catch (error) {
+    try { closeSync(fd); } catch { /* best effort */ }
+    throw error;
+  }
   const base = existsSync('/proc/self/fd') ? join('/proc/self/fd', String(fd)) : dir;
   return { fd, base };
+}
+
+/** Require an opened directory fd to be the same device/inode as a prior stat. */
+export function verifyPinnedDirIdentity(
+  fd: number,
+  expected: { dev: bigint; ino: bigint },
+): void {
+  const opened = fstatSync(fd, { bigint: true });
+  if (opened.dev !== expected.dev || opened.ino !== expected.ino) {
+    throw new Error('runtime plugin stamp sessions directory was replaced while opening');
+  }
 }
 
 /**
