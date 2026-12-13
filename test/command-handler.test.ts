@@ -277,6 +277,7 @@ vi.mock('../src/core/scheduler.js', () => ({
   enableTask: vi.fn(),
   disableTask: vi.fn(),
   runTaskNow: vi.fn(),
+  getRuntimeTask: vi.fn(),
   parseNaturalSchedule: vi.fn().mockReturnValue(null),
   parseSchedule: vi.fn(),
   getNextRun: vi.fn(),
@@ -406,6 +407,7 @@ vi.mock('../src/im/lark/client.js', () => ({
   sendMessage: vi.fn(async () => 'card-msg-id'),
   sendUserMessage: vi.fn(async () => 'private-msg-id'),
   uploadImage: vi.fn(async () => 'img_uploaded'),
+  listChatMemberOpenIds: vi.fn(async () => ['ou_sender']),
   // /relay picker replies land anchored at the invocation message / 话题 via
   // replyMessage (reply-at-invocation), not sessionReply. Args mirror the
   // real signature: (appId, messageId, content, msgType, replyInThread).
@@ -9267,6 +9269,13 @@ describe('handleCommand', () => {
 
     it('should remove a task by id', async () => {
       vi.mocked(scheduler.removeTask).mockReturnValue(true);
+      vi.mocked(canOperate).mockReturnValue(true);
+      vi.mocked(scheduler.getRuntimeTask).mockReturnValue({
+        id: 'task-1',
+        chatId: CHAT_ID,
+        larkAppId: LARK_APP_ID,
+        ownerOpenId: 'ou_sender',
+      } as any);
 
       const ds = makeDaemonSession();
       const deps = makeDeps(ds);
@@ -9280,6 +9289,7 @@ describe('handleCommand', () => {
 
     it('should reply not found when removing nonexistent task', async () => {
       vi.mocked(scheduler.removeTask).mockReturnValue(false);
+      vi.mocked(scheduler.getRuntimeTask).mockReturnValue(undefined);
 
       const ds = makeDaemonSession();
       const deps = makeDeps(ds);
@@ -9292,6 +9302,13 @@ describe('handleCommand', () => {
 
     it('should enable a task', async () => {
       vi.mocked(scheduler.enableTask).mockReturnValue(true);
+      vi.mocked(canOperate).mockReturnValue(true);
+      vi.mocked(scheduler.getRuntimeTask).mockReturnValue({
+        id: 'task-1',
+        chatId: CHAT_ID,
+        larkAppId: LARK_APP_ID,
+        ownerOpenId: 'ou_sender',
+      } as any);
 
       const ds = makeDaemonSession();
       const deps = makeDeps(ds);
@@ -9305,6 +9322,13 @@ describe('handleCommand', () => {
 
     it('should disable a task', async () => {
       vi.mocked(scheduler.disableTask).mockReturnValue(true);
+      vi.mocked(canOperate).mockReturnValue(true);
+      vi.mocked(scheduler.getRuntimeTask).mockReturnValue({
+        id: 'task-1',
+        chatId: CHAT_ID,
+        larkAppId: LARK_APP_ID,
+        ownerOpenId: 'ou_sender',
+      } as any);
 
       const ds = makeDaemonSession();
       const deps = makeDeps(ds);
@@ -9318,6 +9342,13 @@ describe('handleCommand', () => {
 
     it('should run a task immediately', async () => {
       vi.mocked(scheduler.runTaskNow).mockReturnValue(true);
+      vi.mocked(canOperate).mockReturnValue(true);
+      vi.mocked(scheduler.getRuntimeTask).mockReturnValue({
+        id: 'task-1',
+        chatId: CHAT_ID,
+        larkAppId: LARK_APP_ID,
+        ownerOpenId: 'ou_sender',
+      } as any);
 
       const ds = makeDaemonSession();
       const deps = makeDeps(ds);

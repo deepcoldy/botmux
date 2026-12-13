@@ -88,7 +88,7 @@ import { resolveCliRuntime, runtimeInstallationKey } from '../adapters/cli/runti
 import { cliSelectionSnapshot, sessionCliPathOverride } from './cli-selection-snapshot.js';
 import { resolveSessionCliConfigDir } from './cli-config-dir.js';
 import { RPC_CAPABLE_CLIS } from '../codex-rpc-lifecycle.js';
-import { addReaction, deleteMessage, sendMessage, sendUserMessage, sendEphemeralCard, replyMessage, listChatBotMembers, resolveUserUnionId, getChatModeStrict, getMessageThreadId, getMessageDetail, uploadImage, UserTokenMissingError, forwardMessage, getChatName } from '../im/lark/client.js';
+import { addReaction, deleteMessage, sendMessage, sendUserMessage, sendEphemeralCard, replyMessage, listChatBotMembers, listChatMemberOpenIds, resolveUserUnionId, getChatModeStrict, getMessageThreadId, getMessageDetail, uploadImage, UserTokenMissingError, forwardMessage, getChatName } from '../im/lark/client.js';
 import type { OutboundMessageOptions } from '../im/lark/client.js';
 import { RECEIVED_REACTION_EMOJI_TYPE } from './pending-response.js';
 import { assertSendTopicsAvailable, TopicSendError } from '../cli/topic-send-guard.js';
@@ -104,6 +104,9 @@ import { updateReplyCardNativeThinking, replyCardModeFor, updateTurnReplyCard } 
 import { supportsUnifiedReplyCardCli } from '../services/turn-reply-card.js';
 import { publicReplyCardActivity, publicReplyCardTools } from '../im/lark/turn-reply-card.js';
 import { scheduleTimeZone } from '../utils/timezone.js';
+import { authorizeScheduleTaskManagement } from './schedule-management-authority.js';
+import { effectiveTalkerSchedulePolicy, talkerSchedulePolicy } from './schedule-talker.js';
+import { isAssistantOwnerOfChat } from './assistant-spawn.js';
 import { scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, updateQoderConfig, updateQoderEffort, updateQoderMode, rollbackSessionModelPin, interruptCodexAppTurn, getCodexAppBtwWorker, sendCodexAppBtw, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
 import {
   expandHome,
@@ -1432,6 +1435,53 @@ async function handleScheduleCommand(
   // difference is just punctuation and digit order.
   const timeLocale = loc === 'en' ? 'en-US' : 'zh-CN';
   const timeZone = scheduleTimeZone();
+  const ensureScheduleManagementAllowed = async (
+    id: string,
+  ): Promise<'allowed' | 'not_found' | 'forbidden'> => {
+    // Non-human callers are stripped to no sender identity at the call site.
+    // They have already passed the daemon command gate; preserve that path.
+    if (!larkAppId || !senderOpenId) return 'allowed';
+    const task = scheduler.getRuntimeTask(id, larkAppId);
+    if (!task) return 'not_found';
+
+    let talkerPolicyEnabled: boolean | undefined;
+    try {
+      const chatType = task.chatType === 'p2p' ? 'p2p' as const : 'group' as const;
+      talkerPolicyEnabled = effectiveTalkerSchedulePolicy(
+        talkerSchedulePolicy(getBot(larkAppId).config),
+        isAssistantOwnerOfChat(larkAppId, task.chatId, chatType, senderOpenId),
+      ).enabled;
+    } catch {
+      talkerPolicyEnabled = false;
+    }
+
+    const decision = await authorizeScheduleTaskManagement({
+      appId: larkAppId,
+      task,
+      senderOpenId,
+      senderUnionId,
+      deps: {
+        canOperate: (appId, chatId, openId, unionId) =>
+          canOperate(appId, chatId, openId, unionId),
+        canTalk: (chatId, openId, unionId, chatType) =>
+          canTalk(larkAppId, chatId, openId, undefined, unionId, chatType),
+        listChatMemberOpenIds: chatId => listChatMemberOpenIds(larkAppId, chatId),
+        talkerPolicyEnabled,
+      },
+    });
+    if (decision.allowed) return 'allowed';
+    return decision.reason === 'task_not_found' ? 'not_found' : 'forbidden';
+  };
+  const replyScheduleManagementDenied = async (
+    id: string,
+    outcome: 'not_found' | 'forbidden',
+  ) => {
+    if (outcome === 'not_found') {
+      await sessionReply(rootId, t('schedule.not_found', { id }, loc));
+      return;
+    }
+    await sessionReply(rootId, t('schedule.management_forbidden', { id }, loc));
+  };
 
   // /schedule list | /schedule 列表
   if (!trimmed || trimmed === 'list' || trimmed === '列表') {
@@ -1466,6 +1516,11 @@ async function handleScheduleCommand(
   const removeMatch = trimmed.match(/^(?:remove|删除)\s+(\S+)/);
   if (removeMatch) {
     const id = removeMatch[1];
+    const access = await ensureScheduleManagementAllowed(id);
+    if (access !== 'allowed') {
+      await replyScheduleManagementDenied(id, access);
+      return;
+    }
     if (scheduler.removeTask(id)) {
       await sessionReply(rootId, t('schedule.removed', { id }, loc));
     } else {
@@ -1478,6 +1533,11 @@ async function handleScheduleCommand(
   const enableMatch = trimmed.match(/^(?:enable|启用)\s+(\S+)/);
   if (enableMatch) {
     const id = enableMatch[1];
+    const access = await ensureScheduleManagementAllowed(id);
+    if (access !== 'allowed') {
+      await replyScheduleManagementDenied(id, access);
+      return;
+    }
     if (scheduler.enableTask(id)) {
       await sessionReply(rootId, t('schedule.enabled', { id }, loc));
     } else {
@@ -1490,6 +1550,11 @@ async function handleScheduleCommand(
   const disableMatch = trimmed.match(/^(?:disable|禁用)\s+(\S+)/);
   if (disableMatch) {
     const id = disableMatch[1];
+    const access = await ensureScheduleManagementAllowed(id);
+    if (access !== 'allowed') {
+      await replyScheduleManagementDenied(id, access);
+      return;
+    }
     if (scheduler.disableTask(id)) {
       await sessionReply(rootId, t('schedule.disabled', { id }, loc));
     } else {
@@ -1502,6 +1567,11 @@ async function handleScheduleCommand(
   const runMatch = trimmed.match(/^(?:run|执行)\s+(\S+)/);
   if (runMatch) {
     const id = runMatch[1];
+    const access = await ensureScheduleManagementAllowed(id);
+    if (access !== 'allowed') {
+      await replyScheduleManagementDenied(id, access);
+      return;
+    }
     if (scheduler.runTaskNow(id)) {
       await sessionReply(rootId, t('schedule.triggered_now', { id }, loc));
     } else {

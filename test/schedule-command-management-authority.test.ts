@@ -1,0 +1,164 @@
+import { describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import ts from 'typescript';
+import { authorizeScheduleTaskManagement } from '../src/core/schedule-management-authority.js';
+import type { ScheduledTask } from '../src/types.js';
+
+const APP = 'cli_schedule_command_auth';
+const CHAT = 'oc_target';
+const CREATOR = { openId: 'ou_creator', unionId: 'on_creator' };
+
+const source = ts.createSourceFile(
+  'command-handler.ts',
+  readFileSync('src/core/command-handler.ts', 'utf8'),
+  ts.ScriptTarget.Latest,
+  true,
+);
+const handler = source.statements.find(
+  node => ts.isFunctionDeclaration(node) && node.name?.text === 'handleScheduleCommand',
+)!;
+const code = ts.transpileModule(handler.getText(source) + '\n return handleScheduleCommand;', {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+}).outputText;
+
+function task(): ScheduledTask {
+  return {
+    id: 'task1',
+    name: 'test',
+    schedule: 'every hour',
+    parsed: {} as ScheduledTask['parsed'],
+    prompt: 'test',
+    workingDir: '/tmp',
+    chatId: CHAT,
+    larkAppId: APP,
+    ownerOpenId: CREATOR.openId,
+    ownerUnionId: CREATOR.unionId,
+    enabled: true,
+    createdAt: '2026-12-13T00:00:00.000Z',
+  } as ScheduledTask;
+}
+
+interface HarnessOptions {
+  task?: ScheduledTask | null;
+  canOperate?: () => boolean;
+  canTalk?: () => boolean;
+  members?: string[];
+  talkerEnabled?: boolean;
+  senderOpenId?: string;
+  senderUnionId?: string;
+}
+
+function runCommand(args: string, options: HarnessOptions = {}) {
+  const reply = vi.fn(async () => undefined);
+  const scheduler = {
+    getRuntimeTask: vi.fn(() => options.task === undefined ? task() : options.task),
+    removeTask: vi.fn(() => true),
+    enableTask: vi.fn(() => true),
+    disableTask: vi.fn(() => true),
+    runTaskNow: vi.fn(() => true),
+  };
+  const scope = {
+    scheduler,
+    t: (key: string) => key,
+    localeForBot: () => 'zh',
+    scheduleTimeZone: () => 'Asia/Shanghai',
+    getBot: () => ({ config: {} }),
+    authorizeScheduleTaskManagement,
+    effectiveTalkerSchedulePolicy: (policy: { enabled: boolean }) => policy,
+    talkerSchedulePolicy: () => ({ enabled: options.talkerEnabled === true, maxTasksPerUser: 5 }),
+    isAssistantOwnerOfChat: () => false,
+    canOperate: vi.fn(options.canOperate ?? (() => false)),
+    canTalk: vi.fn(options.canTalk ?? (() => true)),
+    listChatMemberOpenIds: vi.fn(async () => options.members ?? [CREATOR.openId]),
+  };
+  const handlerFactory = new Function('scope', `with(scope){${code}}`) as (
+    scope: Record<string, unknown>,
+  ) => (
+    args: string,
+    rootId: string,
+    chatId: string,
+    deps: unknown,
+    appId: string,
+    openId?: string,
+    unionId?: string,
+  ) => Promise<void>;
+  const handlerFn = handlerFactory(scope);
+  const senderOpenId = Object.prototype.hasOwnProperty.call(options, 'senderOpenId')
+    ? options.senderOpenId
+    : CREATOR.openId;
+  const senderUnionId = Object.prototype.hasOwnProperty.call(options, 'senderUnionId')
+    ? options.senderUnionId
+    : CREATOR.unionId;
+  const promise = handlerFn(
+    args,
+    'om_root',
+    CHAT,
+    { activeSessions: new Map(), sessionReply: reply },
+    APP,
+    senderOpenId,
+    senderUnionId,
+  );
+  return { promise, reply, scheduler, scope };
+}
+
+describe('handleScheduleCommand task-level management gate', () => {
+  it.each([
+    ['remove task1', 'removeTask'],
+    ['删除 task1', 'removeTask'],
+    ['enable task1', 'enableTask'],
+    ['启用 task1', 'enableTask'],
+    ['disable task1', 'disableTask'],
+    ['禁用 task1', 'disableTask'],
+    ['run task1', 'runTaskNow'],
+    ['执行 task1', 'runTaskNow'],
+  ] as const)('allows the task creator for %s', async (args, method) => {
+    const h = runCommand(args);
+    await h.promise;
+    expect(h.scheduler[method]).toHaveBeenCalledOnce();
+    expect(h.reply).toHaveBeenCalledOnce();
+  });
+
+  it('allows another bot operator without target membership', async () => {
+    const h = runCommand('remove task1', {
+      senderOpenId: 'ou_operator',
+      senderUnionId: 'on_operator',
+      canOperate: () => true,
+      members: [],
+    });
+    await h.promise;
+    expect(h.scheduler.removeTask).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['remove task1'],
+    ['enable task1'],
+    ['disable task1'],
+    ['run task1'],
+  ])('blocks a non-member from %s before touching the scheduler', async command => {
+    const h = runCommand(command, { members: ['ou_other'] });
+    await h.promise;
+    expect(h.scheduler.removeTask).not.toHaveBeenCalled();
+    expect(h.scheduler.enableTask).not.toHaveBeenCalled();
+    expect(h.scheduler.disableTask).not.toHaveBeenCalled();
+    expect(h.scheduler.runTaskNow).not.toHaveBeenCalled();
+    expect(h.reply).toHaveBeenCalledWith(
+      'om_root',
+      'schedule.management_forbidden',
+      undefined,
+      APP,
+    );
+  });
+
+  it('returns not found when the task has already disappeared', async () => {
+    const h = runCommand('remove missing', { task: null });
+    await h.promise;
+    expect(h.scheduler.removeTask).not.toHaveBeenCalled();
+    expect(h.reply).toHaveBeenCalledWith('om_root', 'schedule.not_found', undefined, APP);
+  });
+
+  it('preserves the outer-gate path for a non-human caller without sender identity', async () => {
+    const h = runCommand('remove task1', { senderOpenId: undefined, senderUnionId: undefined });
+    await h.promise;
+    expect(h.scheduler.removeTask).toHaveBeenCalledOnce();
+  });
+});

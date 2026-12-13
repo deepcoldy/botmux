@@ -1641,6 +1641,7 @@ export const messages: Record<string, string> = {
   'schedule.last_label': ' | last: {time}',
   'schedule.removed': 'Removed scheduled task {id}',
   'schedule.not_found': 'Task {id} not found',
+  'schedule.management_forbidden': 'You are not allowed to manage task {id}. Only its creator, current claimant, or a bot operator can do this.',
   'schedule.enabled': 'Enabled scheduled task {id}',
   'schedule.disabled': 'Disabled scheduled task {id}',
   'schedule.triggered_now': 'Triggered scheduled task {id} now',
