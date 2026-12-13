@@ -22676,6 +22676,11 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
         await postAsk(ackBody);
       } catch { /* durable receipt + sweep handles ambiguous delivery */ }
       if (resultKind === 'answered') process.exit(0);
+      const noWaitFailureCode = (settledResult as { failureCode?: string } | null | undefined)?.failureCode;
+      if (noWaitFailureCode === 'click_only_card_not_interactive') {
+        console.error('botmux ask: --no-text-reply 的题目/选项过多，卡片无法保留可点选控件（会降级成无按钮列表）。请减少题目或选项，或去掉 --no-text-reply 允许在话题里文字作答。');
+        process.exit(2);
+      }
       console.error(`botmux ask: --no-wait 登记的卡片已落到 ${typeof resultKind === 'string' ? resultKind : '未知结局'}，未进入等待`);
       process.exit(3);
     }

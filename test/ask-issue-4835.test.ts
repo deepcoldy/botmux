@@ -39,6 +39,8 @@ import type { AskQuestion, AskResult, PendingAsk } from '../src/core/ask-types.j
 import { setBotLookup, setDefaultLocale, t } from '../src/i18n/index.js';
 import {
   ASK_SELECT_ACTION,
+  ASK_SUBMIT_ACTION,
+  ASK_TOGGLE_ACTION,
   CLICK_ONLY_CARD_NOT_INTERACTIVE,
   askCardBodyHasControls,
   buildAskCard,
@@ -1003,4 +1005,180 @@ describe('Part 6: --answerer-label missing value', () => {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
   }, 20_000);
+});
+
+// ---------------------------------------------------------------------------
+// 7. R4: synchronous re-render variants (empty-confirm arm / toggle) must keep
+//    the same click-only control invariant as the first render.
+// ---------------------------------------------------------------------------
+describe('Part 7: click-only invariant across armed/toggle re-renders', () => {
+  function multiSelectQuestions(qCount: number, oCount: number, labelLen: number): AskQuestion[] {
+    return Array.from({ length: qCount }, (_, qi) => ({
+      prompt: `问题 ${qi + 1}：请多选`,
+      multiSelect: true,
+      allowCustom: false,
+      options: Array.from({ length: oCount }, (_, oi) => ({
+        key: `q${qi}o${oi}`,
+        label: `选项${oi + 1}`.padEnd(labelLen, '甲').slice(0, labelLen),
+      })),
+    }));
+  }
+
+  it('send gate also rejects when the confirm-empty ARMED variant loses controls (Kimi R4)', async () => {
+    // Reproduce the boundary found against the real renderer: 15x5 labels at
+    // length 84 keep the normal card interactive but the extra armed confirm
+    // button pushes the armed variant into the control-free list.
+    const qCount = 15;
+    const oCount = 5;
+    const labelLen = 84;
+    const questions: AskQuestion[] = Array.from({ length: qCount }, (_, qi) => ({
+      prompt: `问题 ${qi + 1}：请选择第 ${qi + 1} 项`,
+      multiSelect: true,
+      allowCustom: false,
+      options: Array.from({ length: oCount }, (_, oi) => ({
+        key: `q${qi}o${oi}`,
+        label: `选项${oi + 1}`.padEnd(labelLen, '甲').slice(0, labelLen),
+      })),
+    }));
+    const probeAsk = makePending({
+      questions, allowTextReply: false,
+      chatId: 'oc_536129201a8ee150e21c20790695ebe7',
+      answererOpenId: 'ou_alice_4835', mentionedOpenId: 'ou_alice_4835',
+      dispatchUuid: `ask-${'a'.repeat(40)}`,
+    });
+    // Guard against renderer drift: if this exact boundary no longer diverges,
+    // scan nearby label lengths to keep the regression meaningful.
+    let chosen = questions;
+    if (!(askCardBodyHasControls(buildAskCard(probeAsk))
+      && !askCardBodyHasControls(buildAskCard(probeAsk, undefined, { confirmEmptyArmed: true })))) {
+      let found: AskQuestion[] | undefined;
+      for (let len = 40; len <= 400 && !found; len += 4) {
+        const qs = Array.from({ length: qCount }, (_, qi) => ({
+          prompt: `问题 ${qi + 1}：请选择第 ${qi + 1} 项`, multiSelect: true, allowCustom: false,
+          options: Array.from({ length: oCount }, (_, oi) => ({
+            key: `q${qi}o${oi}`, label: `选项${oi + 1}`.padEnd(len, '甲').slice(0, len),
+          })),
+        }));
+        const a = makePending({ questions: qs, allowTextReply: false, chatId: probeAsk.chatId,
+          answererOpenId: 'ou_alice_4835', mentionedOpenId: 'ou_alice_4835', dispatchUuid: probeAsk.dispatchUuid });
+        if (askCardBodyHasControls(buildAskCard(a))
+          && !askCardBodyHasControls(buildAskCard(a, undefined, { confirmEmptyArmed: true }))) found = qs;
+      }
+      if (found) chosen = found;
+    }
+
+    let sends = 0;
+    const dispatcher = createLarkAskCardDispatcher({
+      replyMessage: async () => { sends += 1; return { messageId: 'om' } as any; },
+      sendMessage: async () => { sends += 1; return { messageId: 'om' } as any; },
+      sendUserMessage: async () => ({ messageId: 'om' } as any),
+      uploadFile: async () => 'fk',
+    } as any);
+    const ask = makePending({
+      questions: chosen,
+      allowTextReply: false,
+      chatId: 'oc_536129201a8ee150e21c20790695ebe7',
+      answererOpenId: 'ou_alice_4835',
+      mentionedOpenId: 'ou_alice_4835',
+      dispatchUuid: `ask-${'a'.repeat(40)}`,
+    });
+    let error: unknown;
+    try { await dispatcher.send(ask); } catch (e) { error = e; }
+    expect((error as { code?: string } | undefined)?.code).toBe(CLICK_ONLY_CARD_NOT_INTERACTIVE);
+    expect(sends).toBe(0);
+  });
+
+  it('empty-submit arm callback never returns a control-free card for an oversized ask', async () => {
+    setCanTalkChecker(() => true);
+    let sent: PendingAsk | undefined;
+    setCardDispatcher({ async send(ask) { sent = ask; return { messageId: 'om_arm' }; } });
+    const questions = multiSelectQuestions(15, 6, 300);
+    void registerAsk({
+      larkAppId: 'cli_4835', chatId: 'oc_4835', rootMessageId: 'om_root', sessionId: 'sess_arm',
+      originKind: 'explicit', allowTextReply: false, timeoutMs: 30_000, questions,
+    });
+    await vi.waitFor(() => expect(sent).toBeDefined());
+
+    const res: any = await handleAskCardAction({
+      operator: { open_id: 'ou_alice_4835' },
+      action: {
+        value: { action: ASK_SUBMIT_ACTION, ask_id: sent!.askId, nonce: sent!.nonce },
+      },
+    });
+    // Either a toast-only fallback (previous card kept) or a card that has controls.
+    if (res?.card?.data) {
+      expect(askCardBodyHasControls(JSON.stringify(res.card.data))).toBe(true);
+    } else {
+      expect(res?.toast?.content).toBeTruthy();
+    }
+  });
+
+  it('toggle redraw never returns a control-free card for an oversized ask', async () => {
+    setCanTalkChecker(() => true);
+    let sent: PendingAsk | undefined;
+    setCardDispatcher({ async send(ask) { sent = ask; return { messageId: 'om_toggle' }; } });
+    const questions = multiSelectQuestions(15, 6, 300);
+    void registerAsk({
+      larkAppId: 'cli_4835', chatId: 'oc_4835', rootMessageId: 'om_root', sessionId: 'sess_toggle',
+      originKind: 'explicit', allowTextReply: false, timeoutMs: 30_000, questions,
+    });
+    await vi.waitFor(() => expect(sent).toBeDefined());
+
+    const res: any = await handleAskCardAction({
+      operator: { open_id: 'ou_alice_4835' },
+      action: {
+        value: {
+          action: ASK_TOGGLE_ACTION, ask_id: sent!.askId, nonce: sent!.nonce,
+          question_index: 0, key: 'q0o0',
+        },
+      },
+    });
+    // The legacy toggle path returns the raw card JSON directly; a toast-only
+    // fallback is the shaped { toast } response.
+    if (res && res.schema) {
+      expect(askCardBodyHasControls(JSON.stringify(res))).toBe(true);
+    } else {
+      expect(res?.toast?.content).toBeTruthy();
+    }
+  });
+
+  it('CLI --no-wait maps the gate failureCode to exit 2 (P3)', async () => {
+    const dataDir = makeTempDir('botmux-4835-nowait-');
+    const server = createServer(async (req, res) => {
+      try {
+        if (!isAskRoute(req)) { req.resume(); res.writeHead(404).end(); return; }
+        const raw = await readRequestBodyJson<Record<string, unknown>>(req, { strict: true });
+        if (raw?.acknowledge === true) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          kind: 'invalidated',
+          reason: 'card dispatch failed: too large',
+          failureCode: CLICK_ONLY_CARD_NOT_INTERACTIVE,
+          selected: null, by: null, comment: null, timedOut: false,
+        }));
+      } catch {
+        res.writeHead(500).end();
+      }
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const registry = join(dataDir, 'dashboard-daemons');
+      mkdirSync(registry, { recursive: true });
+      writeFileSync(
+        join(registry, 'cli_4835.json'),
+        JSON.stringify({ larkAppId: 'cli_4835', ipcPort: (server.address() as AddressInfo).port, lastHeartbeat: Date.now() }),
+      );
+      const cli = await runAskCli(dataDir, [
+        'ask', 'buttons', '--no-wait', '--options', 'a=A,b=B', '--no-text-reply', 'Go?',
+      ]);
+      expect(cli.status).toBe(2);
+      expect(cli.stderr).toMatch(/减少题目或选项|可点选控件/);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }, 30_000);
 });
