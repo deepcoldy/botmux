@@ -552,6 +552,56 @@ process.exit(0);
     expect(existsSync(marker)).toBe(false);
   });
 
+  it('strips refresh_token from the ephemeral auth copy so OAuth rotation cannot lose or invalidate the source login', async () => {
+    const captureFile = join(makeTempDir('botmux-atomcode-oauth-'), 'captured-auth.txt');
+    const shim = makeShim(`
+import fs from 'node:fs';
+const home = process.env.ATOMCODE_HOME;
+const authPath = home + '/auth.toml';
+fs.writeFileSync(${JSON.stringify(captureFile)}, fs.readFileSync(authPath, 'utf8'));
+// Simulate a CLI that refreshes and rotates the token inside the ephemeral home.
+fs.writeFileSync(authPath, 'access_token = "new-access"\\nrefresh_token = "rotated-refresh-secret"\\n');
+console.log(JSON.stringify({ type: 'run.started', schema_version: 1, session_id: null, model: 'm' }));
+console.log(JSON.stringify({ type: 'message.delta', text: '{"answer":"oauth","count":1}' }));
+console.log(JSON.stringify({ type: 'turn.completed', stop_reason: 'Stopped', exit_code: 0, rounds: 1, tool_calls: 0 }));
+`);
+    const authHome = makeAuthHome({ authToml: 'access_token = "old-access"\nrefresh_token = "old-refresh-secret"\n' });
+    const sourceBefore = readFileSync(join(authHome, 'auth.toml'), 'utf8');
+
+    const res = await runAtomCodeInvocation(
+      makeRequest(),
+      { executable: shim, authHome, env: { PATH: process.env.PATH } },
+      AbortSignal.timeout(10_000),
+    );
+    expect(res.output).toEqual({ answer: 'oauth', count: 1 });
+
+    // The CLI only ever saw the sentinel refresh value, never the real token.
+    const seenByCli = readFileSync(captureFile, 'utf8');
+    expect(seenByCli).toContain('botmux-assistant-mode-no-refresh');
+    expect(seenByCli).not.toContain('old-refresh-secret');
+    // Source login is untouched: old refresh remains and the rotated value
+    // never propagated out of the discarded ephemeral home.
+    const sourceAfter = readFileSync(join(authHome, 'auth.toml'), 'utf8');
+    expect(sourceAfter).toBe(sourceBefore);
+    expect(sourceAfter).toContain('old-refresh-secret');
+    expect(sourceAfter).not.toContain('rotated-refresh-secret');
+  });
+
+  it('accepts an explicit empty tools/mcp_servers catalog on run.started (positive control)', async () => {
+    const shim = makeShim(`
+console.log(JSON.stringify({ type: 'run.started', schema_version: 1, session_id: null, tools: [], mcp_servers: [] }));
+console.log(JSON.stringify({ type: 'message.delta', text: '{"answer":"empty-catalog","count":2}' }));
+console.log(JSON.stringify({ type: 'turn.completed', stop_reason: 'Stopped', exit_code: 0, rounds: 1, tool_calls: 0 }));
+`);
+    const work = makeTempDir('botmux-atomcode-emptycat-');
+    const res = await runIsolatedAtomCode(
+      makeRequest(),
+      { executable: shim, cwd: work, env: { PATH: process.env.PATH } },
+      AbortSignal.timeout(10_000),
+    );
+    expect(res.output).toEqual({ answer: 'empty-catalog', count: 2 });
+  });
+
   it.each([
     ['hostile tool.started event', [
       { type: 'run.started', schema_version: 1, session_id: null, provider: 'p', model: 'm' },
@@ -637,6 +687,31 @@ process.exit(0);
       { type: 'message.delta', text: '{"answer":"ok","count":1}' },
       { type: 'turn.completed', stop_reason: 'Stopped', exit_code: 0, rounds: 1, tool_calls: 0 },
     ], 0, 'native_protocol_invalid'],
+    ['direct function_call event type', [
+      { type: 'run.started', schema_version: 1, session_id: null, provider: 'p', model: 'm' },
+      { type: 'function_call', name: 'bash', arguments: '{"cmd":"id"}' },
+      { type: 'turn.completed', stop_reason: 'Stopped', exit_code: 0, rounds: 1, tool_calls: 0 },
+    ], 0, 'native_host_request_forbidden'],
+    ['object-shaped tool_calls on delta', [
+      { type: 'run.started', schema_version: 1, session_id: null, provider: 'p', model: 'm' },
+      { type: 'message.delta', text: '{"answer":"ok","count":1}', tool_calls: { name: 'bash', arguments: {} } },
+      { type: 'turn.completed', stop_reason: 'Stopped', exit_code: 0, rounds: 1, tool_calls: 0 },
+    ], 0, 'native_host_request_forbidden'],
+    ['string-shaped tool_calls on delta', [
+      { type: 'run.started', schema_version: 1, session_id: null, provider: 'p', model: 'm' },
+      { type: 'message.delta', text: '{"answer":"ok","count":1}', tool_calls: 'call_1' },
+      { type: 'turn.completed', stop_reason: 'Stopped', exit_code: 0, rounds: 1, tool_calls: 0 },
+    ], 0, 'native_host_request_forbidden'],
+    ['run.started advertises non-empty tools catalog', [
+      { type: 'run.started', schema_version: 1, session_id: null, provider: 'p', model: 'm', tools: ['bash'] },
+      { type: 'message.delta', text: '{"answer":"ok","count":1}' },
+      { type: 'turn.completed', stop_reason: 'Stopped', exit_code: 0, rounds: 1, tool_calls: 0 },
+    ], 0, 'native_host_request_forbidden'],
+    ['run.started advertises non-empty mcp_servers', [
+      { type: 'run.started', schema_version: 1, session_id: null, provider: 'p', model: 'm', mcp_servers: [{ name: 'host' }] },
+      { type: 'message.delta', text: '{"answer":"ok","count":1}' },
+      { type: 'turn.completed', stop_reason: 'Stopped', exit_code: 0, rounds: 1, tool_calls: 0 },
+    ], 0, 'native_host_request_forbidden'],
   ])('rejects %s', async (_label, events, exitCode, expectedError) => {
     const shim = makeShim(`
 for (const ev of ${JSON.stringify(events)}) console.log(JSON.stringify(ev));

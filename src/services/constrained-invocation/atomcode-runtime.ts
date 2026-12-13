@@ -6,6 +6,7 @@ import { readSecureHostFileSync } from '../../platform/secure-host-file.js';
 import { isObject, matchesSchema, type InvocationRequest, type InvocationResult } from './contract.js';
 import { isolatedModelEnv, NativeInvocationError, type ModelOnlyRuntime, type NativeInvocationOutput } from './runtime.js';
 import { collectNativePrint } from './print-process.js';
+import { stripAtomcodeRefreshToken } from '../atomcode-isolated-home.js';
 
 const MAX_ATOMCODE_CONFIG_BYTES = 256 * 1024;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
@@ -243,13 +244,28 @@ function isForbiddenHostEvent(event: Record<string, unknown>, type: string): boo
 }
 
 const TOOL_TAG_RE = /^(?:server_)?tool(?:[._-]|call|$)/i;
+const FUNCTION_CALL_TAG_RE = /function[._-]?calls?/i;
+
+/** Any tool_calls representation other than the protocol's explicit empty
+ * form (0 / null / empty string / empty array / empty object) is evidence of
+ * a tool call. Object- and string-shaped values are accepted by some streams
+ * and must not slip through the array/number-only check. */
+function hasNonEmptyToolCalls(value: unknown): boolean {
+  if (value === null || value === undefined) return false;
+  if (typeof value === 'number') return value !== 0;
+  if (typeof value === 'string') return value.length > 0;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === 'object') return Object.keys(value as Record<string, unknown>).length > 0;
+  return Boolean(value);
+}
 
 /** Recursively detect any tool/function-call evidence inside a protocol
  * object. Mirrors the real-AtomCode JSONL guard in
- * oncall-improvement/bot-cli-drivers.reviewEvents: only protocol objects and
- * keys are inspected, so tool names spelled inside model text are never
- * flagged. A stream that advertises function calls in any nested position is
- * not a zero-tool model-only result. */
+ * oncall-improvement/bot-cli-drivers.reviewEvents, widened for the direct
+ * function_call event type and non-array tool_calls shapes: only protocol
+ * objects and keys are inspected, so tool names spelled inside model text are
+ * never flagged. A stream that advertises function calls or a non-empty tool
+ * catalog in any position is not a zero-tool model-only result. */
 function assertNoToolEvidence(value: unknown, depth = 0): void {
   if (depth > 20) throw new Error('native_host_request_forbidden');
   if (Array.isArray(value)) {
@@ -262,14 +278,13 @@ function assertNoToolEvidence(value: unknown, depth = 0): void {
     if (
       (lower === 'type' || lower === 'kind' || lower === 'stop_reason'
         || lower === 'finish_reason' || lower === 'stopreason')
-      && typeof entry === 'string' && TOOL_TAG_RE.test(entry)
+      && typeof entry === 'string'
+      && (TOOL_TAG_RE.test(entry) || FUNCTION_CALL_TAG_RE.test(entry))
     ) {
       throw new Error('native_host_request_forbidden');
     }
     if (lower === 'tool_calls') {
-      if ((typeof entry === 'number' && entry > 0) || (Array.isArray(entry) && entry.length > 0)) {
-        throw new Error('native_host_request_forbidden');
-      }
+      if (hasNonEmptyToolCalls(entry)) throw new Error('native_host_request_forbidden');
     } else if (
       (lower === 'tool_call' || lower === 'function_call' || lower === 'function_calls'
         || lower === 'tool_use' || lower === 'tool_name')
@@ -282,9 +297,10 @@ function assertNoToolEvidence(value: unknown, depth = 0): void {
     }
     assertNoToolEvidence(entry, depth + 1);
   }
-  if (value.subtype === 'init'
-    && ((Array.isArray(value.tools) && value.tools.length > 0)
-      || (Array.isArray(value.mcp_servers) && value.mcp_servers.length > 0))) {
+  // A non-empty advertised tool/MCP catalog is exposure regardless of the
+  // event's subtype (AtomCode emits it on run.started, not only init).
+  if ((Array.isArray(value.tools) && value.tools.length > 0)
+    || (Array.isArray(value.mcp_servers) && value.mcp_servers.length > 0)) {
     throw new Error('native_host_request_forbidden');
   }
 }
@@ -323,7 +339,18 @@ export async function runAtomCodeInvocation(
     const work = join(root, 'work');
     for (const dir of [home, atomCodeHome, work]) mkdirSync(dir, { mode: 0o700 });
     if (authRaw !== null) {
-      writeFileSync(join(atomCodeHome, 'auth.toml'), authRaw, { mode: 0o600 });
+      // Never hand the ephemeral copy a live OAuth refresh token: a rotation
+      // writes the new token into this throwaway home and would be discarded,
+      // leaving the source login with a stale (possibly invalidated) token.
+      // Replace it with the same sentinel the isolated launcher/oncall path
+      // uses; an expired access token then fails visibly and asks for re-login.
+      let safeAuth: string;
+      try {
+        safeAuth = stripAtomcodeRefreshToken(authRaw);
+      } catch {
+        throw new Error('native_auth_invalid');
+      }
+      writeFileSync(join(atomCodeHome, 'auth.toml'), safeAuth, { mode: 0o600 });
     }
     let configPath: string | undefined;
     if (sanitizedConfig !== null) {
