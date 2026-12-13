@@ -33704,9 +33704,12 @@ const appRunnerControlDecoder = new RunnerControlDecoder();
 const minimaxFinalReceiver = new MinimaxFinalReceiver(
   payload => {
     void handleTrustedCodexAppMarker('final', payload);
-    // AtomCode only: arm the bounded lost-idle recovery anchored on this
-    // trusted final (no-op for minimax and for chunked duplicates).
-    armAtomcodeRunnerIdleRecovery(payload);
+    // AtomCode / Qoder CLI: arm the bounded lost-idle recovery anchored on this
+    // trusted final, unless a queued type-ahead successor was just promoted and
+    // is now actively running (no-op for minimax and for chunked duplicates).
+    if (typeof payload.turnId !== 'string' || payload.turnId === currentBotmuxTurnId) {
+      armAtomcodeRunnerIdleRecovery(payload);
+    }
   },
   message => log(`${cliName()} ${message}`),
   () => cliName(),
@@ -35061,6 +35064,15 @@ async function handleTrustedCodexAppMarker(
     emitTurnTerminal(turnId, outcome.status, outcome.errorCode, dispatchAttempt, appRunnerSilenceDisposition({
       finalContent, status: outcome.status, nativeGatewayCore: isNativeGatewayCoreProcess(), cliId: lastInitConfig?.cliId,
     }), undefined, completedAtMs);
+    if (lastInitConfig?.cliId === 'qodercli'
+      && cliAdapter?.runnerFramedInput
+      && typeof queuedTypeAheadTurns !== 'undefined'
+      && queuedTypeAheadTurns.length > 0
+      && typeof advanceQueuedTypeAheadTurn === 'function') {
+      // Promote synchronously before appRunnerControlDecoder processes the next
+      // OSC frame in the same stdout chunk (e.g. cot(T2) or final(T2)).
+      advanceQueuedTypeAheadTurn('runner_final_advance');
+    }
     const parkReceipt = internalParkNativeReceipts.get(internalParkReceiptKey(turnId, dispatchAttempt));
     if (parkReceipt && control && !isSuperseded && isCodexAppCliId(lastInitConfig?.cliId)
       && parkReceipt.execution.nativeTurnId === nativeTurnId) internalParentParkControl.terminal(parkReceipt);
