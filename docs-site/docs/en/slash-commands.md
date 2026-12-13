@@ -212,6 +212,10 @@ This supports managed local PTY / tmux sessions with the native `s session` menu
 
 For Claude Code and other CLIs, `/effort` continues to follow the passthrough rules below.
 
+## Change permission mode in a Qoder CLI session
+
+Send `/mode` to inspect the active Qoder permission mode, or `/mode <default|acceptEdits|auto|dontAsk|yolo>` (aliases: `accept_edits`, `dont_ask`, `bypass_permissions`) in an existing Qoder CLI session to hot-switch the permission mode over ACP without restarting the CLI. When a turn is active or the ACP process is cold, the switch is queued and applied automatically after the turn / before the next turn. Switching to `yolo` is blocked whenever `disableCliBypass` is enabled for the bot or session.
+
 ## 🔀 Passthrough to the Underlying CLI
 
 `/compact` `/model` `/clear` `/plugin` `/usage` `/new` `/context` `/cost` `/mcp` `/diff` `/code-review` `/security-review` `/review` `/btw` `/effort` `/fast` — delivered literally to the underlying CLI and handled by its built-in commands (except Codex CLI / App `/effort` and Codex App `/btw`, described above).
