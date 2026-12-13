@@ -1582,6 +1582,11 @@ export interface Session {
   /** Latest explicit Qoder permission mode (`default` | `acceptEdits` | `auto` | `dontAsk` | `yolo`).
    *  Persisted across restarts/crash recoveries (subject to `disableCliBypass`, which blocks `yolo`). */
   qoderMode?: import('./services/qoder-acp.js').QoderAcpModeId;
+  /** Qoder startup permission mode actually adopted by this session's last fork/
+   *  respawn, persisted so a daemon restart (which loses in-memory initConfig)
+   *  does not reset a CLI-pinned session to legacy yolo. Distinct from qoderMode
+   *  (runtime /mode override). */
+  qoderStartupMode?: import('./services/qoder-permission-mode.js').QoderPermissionMode;
   /** Last explicit preference edit, only recorded while terminal writeback is enabled. */
   terminalEffortPreferenceEdit?: { atMs: number; source: 'explicit' | 'terminal'; requestedAtMs?: number; enableEpoch?: number; nativeSessionId?: string; nativeModel?: string; nativeEffort?: string; nativeSnapshotHash?: string };
   /** Codex service tier frozen at session creation; legacy missing means inherit. */

@@ -56,6 +56,7 @@ function restartHarness(s: ReturnType<typeof fixture>) {
     topicEffortRestartReadiness: new Map(), restartIpcReason: () => ({}), restartSessionEnvFields: () => ({}),
     latestModelForRespawn: () => undefined, latestTraexAutoModelForRespawn: () => undefined,
     latestCodexRpcInputForRespawn: () => undefined, latestLarkToolBindingForRespawn: () => undefined, latestReplyDeliveryForRespawn: () => undefined,
+    latestQoderPermissionModeForRespawn: () => undefined, latestDisableCliBypassForRespawn: () => undefined,
     latestTriggerUserAuthForRespawn: () => undefined,
     latestPinEffortForRespawn: () => ({}), latestLaunchCommandsForRespawn: () => ({}), latestClaudeAdvisorForRespawn: () => ({}),
     destroyLivePaneBeforeRestart: vi.fn(), forkWorker: vi.fn(), logger: { warn: vi.fn(), info: vi.fn() }, tag: () => 'test' };

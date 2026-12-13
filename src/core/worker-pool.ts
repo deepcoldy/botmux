@@ -12650,10 +12650,12 @@ export function latestQoderPermissionModeForRespawn(
     if (sessionCliId(ds, botCfg) !== 'qodercli') return undefined;
     if (botCfg.qoderPermissionMode !== undefined) return botCfg.qoderPermissionMode;
     // The Bot default CLI moved off qoder (which drops the bot-level mode), but
-    // this session is pinned to qoder. Preserve the mode captured at its last
-    // fork instead of resetting the pinned session to legacy yolo.
+    // this session is pinned to qoder. Preserve the mode adopted at its last
+    // fork (in-memory snapshot or persisted session field) instead of resetting
+    // the pinned session to legacy yolo. When neither survives, return undefined
+    // so the worker keeps its current safe value rather than being cleared.
     if (botCfg.cliId !== 'qodercli') {
-      return ds.initConfig?.qoderPermissionMode ?? null;
+      return ds.initConfig?.qoderPermissionMode ?? ds.session.qoderStartupMode;
     }
     // Bot still defaults to qoder and the mode was explicitly unset → clear.
     return null;
@@ -12706,7 +12708,9 @@ export function resolveQoderModeForFork(
 ): import('../services/qoder-permission-mode.js').QoderPermissionMode | undefined {
   if (agentCliId !== 'qodercli') return undefined;
   if (botCfg.qoderPermissionMode !== undefined) return botCfg.qoderPermissionMode;
-  if (botCfg.cliId !== 'qodercli') return ds.initConfig?.qoderPermissionMode;
+  if (botCfg.cliId !== 'qodercli') {
+    return ds.initConfig?.qoderPermissionMode ?? ds.session.qoderStartupMode;
+  }
   return undefined;
 }
 
@@ -25125,7 +25129,15 @@ function sendWorkerInputUnmetered(
       rollbackIdleRetry();
       return false;
     }
-    if (ds.crashDiagnosticParked) ds.cliStartupFailureReason = undefined;
+    if (ds.crashDiagnosticParked) {
+      ds.cliStartupFailureReason = undefined;
+      // The parked message folded the Qoder launch patch into the worker's
+      // lastInitConfig; mirror it into the daemon snapshot too so a later
+      // fallback/refork does not read the stale fork-time mode/bypass.
+      if (ds.initConfig) {
+        applyRespawnConfigPatch(ds.initConfig, latestQoderLaunchPatchForRespawn(ds));
+      }
+    }
   } catch (error) {
     rollbackAcceptedCodexAppDispatch(
       ds,
@@ -29389,6 +29401,12 @@ function forkWorkerPrepared(
   }
   ds.initConfig = initMsg;
   rememberCredentialRevision(ds);
+  // Persist the Qoder mode this fork actually adopted so a daemon restart (which
+  // loses in-memory initConfig) can preserve a CLI-pinned session's safe mode.
+  if (ds.session.qoderStartupMode !== initMsg.qoderPermissionMode) {
+    ds.session.qoderStartupMode = initMsg.qoderPermissionMode;
+    sessionStore.updateSession(ds.session);
+  }
   void preflightRequesterAuth(ds).catch(error => logger.debug(`Requester auth preflight unavailable: ${String(error)}`));
   // New generation ledger. NOT a plain reset: the previous generation's keys are
   // parked until its worker is observed to exit, because the double-fork guard
@@ -29541,6 +29559,10 @@ function forkWorkerPrepared(
     throw err;
   }
   ds.initConfig = initMsg;
+  if (ds.session.qoderStartupMode !== initMsg.qoderPermissionMode) {
+    ds.session.qoderStartupMode = initMsg.qoderPermissionMode;
+    sessionStore.updateSession(ds.session);
+  }
   // New generation ledger. NOT a plain reset: the previous generation's keys are
   // parked until its worker is observed to exit, because the double-fork guard
   // kills asynchronously and spawns the replacement synchronously.
@@ -45332,6 +45354,10 @@ function forkAdoptWorkerUnmetered(
   // IPC handlers capture the contract at registration time, before the child
   // requests its first runtime reservation (including restored adopt sessions).
   ds.initConfig = initMsg;
+  if (ds.session.qoderStartupMode !== initMsg.qoderPermissionMode) {
+    ds.session.qoderStartupMode = initMsg.qoderPermissionMode;
+    sessionStore.updateSession(ds.session);
+  }
   try {
     startNewGenerationEnvLedger(ds, initMsg.env);
   } catch (err) {

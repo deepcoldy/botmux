@@ -13,9 +13,9 @@ import type { DaemonSession } from '../src/core/types.js';
 describe('qoder respawn carriers', () => {
   afterEach(() => vi.restoreAllMocks());
 
-  const makeSession = (overrides: Record<string, unknown> = {}): DaemonSession => ({
+  const makeSession = (overrides: Record<string, unknown> = {}, sessionOverrides: Record<string, unknown> = {}): DaemonSession => ({
     larkAppId: 'cli_qoder_carrier',
-    session: { sessionId: 's1', cliId: 'qodercli' },
+    session: { sessionId: 's1', cliId: 'qodercli', ...sessionOverrides },
     ...overrides,
   } as unknown as DaemonSession);
 
@@ -63,6 +63,23 @@ describe('qoder respawn carriers', () => {
       initConfig: { qoderPermissionMode: 'yolo' },
     });
     expect(latestQoderPermissionModeForRespawn(ds)).toBeNull();
+  });
+
+  it('uses the persisted session startup mode after a daemon restart loses initConfig', () => {
+    // Bot default moved off qoder; in-memory initConfig is gone after restart,
+    // but the session record persisted the adopted acceptEdits mode.
+    mockBot({ cliId: 'claude-code', disableCliBypass: false });
+    const ds = makeSession({}, { qoderStartupMode: 'acceptEdits' });
+    expect((ds as any).initConfig).toBeUndefined();
+    expect(latestQoderPermissionModeForRespawn(ds)).toBe('acceptEdits');
+    expect(latestQoderLaunchPatchForRespawn(ds).qoderPermissionMode).toBe('acceptEdits');
+  });
+
+  it('keeps the worker snapshot (undefined) when a pinned session has no surviving mode authority', () => {
+    mockBot({ cliId: 'claude-code', disableCliBypass: false });
+    const ds = makeSession(); // no initConfig, no persisted qoderStartupMode
+    expect(latestQoderPermissionModeForRespawn(ds)).toBeUndefined();
+    expect(latestQoderLaunchPatchForRespawn(ds)).toEqual({});
   });
 
   it('returns undefined when the bot lookup throws (worker keeps its snapshot)', () => {
