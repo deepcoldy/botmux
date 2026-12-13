@@ -261,6 +261,92 @@ afterEach(() => {
 });
 
 describe('TmuxPipeBackend.spawn', () => {
+  it('observation attachment refuses a fresh backend before any tmux or FIFO effect', () => {
+    const be = new TmuxPipeBackend('bmx-observer', { createSession: true, ownsSession: true });
+    const verify = vi.fn();
+    expect(() => be.requireObservationAttachment(verify)).toThrow(/existing managed/);
+    expect(verify).not.toHaveBeenCalled();
+    expect(mockedExecSync).not.toHaveBeenCalled();
+    expect(mockedExecFileSync).not.toHaveBeenCalled();
+    expect(mockedSpawnSync).not.toHaveBeenCalled();
+  });
+
+  it('observation attachment rechecks identity at spawn and cannot destroy the original pane', () => {
+    const be = new TmuxPipeBackend('bmx-observer', { ownsSession: true, isReattach: true });
+    const verify = vi.fn();
+    be.requireObservationAttachment(verify);
+    verify.mockImplementation(() => { throw new Error('original process changed'); });
+    expect(() => be.spawn('/must/not/run', ['input'], spawnOpts())).toThrow(/original process changed/);
+    expect(() => be.destroySession()).toThrow(/cannot destroy/);
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(mockedExecSync).not.toHaveBeenCalled();
+    expect(mockedExecFileSync).not.toHaveBeenCalled();
+    expect(mockedSpawnSync).not.toHaveBeenCalled();
+  });
+
+  it('observation attachment subscribes without a new CLI and rechecks before and after subscription', () => {
+    const be = new TmuxPipeBackend('bmx-observer', { ownsSession: true, isReattach: true });
+    const verify = vi.fn();
+    be.requireObservationAttachment(verify);
+    be.spawn('/must/not/run', ['old-input'], spawnOpts());
+    expect(verify).toHaveBeenCalledTimes(3);
+    const calls = [...mockedExecSync.mock.calls, ...mockedExecFileSync.mock.calls, ...mockedSpawnSync.mock.calls]
+      .map(call => JSON.stringify(call));
+    expect(calls.some(call => call.includes('new-session') || call.includes('/must/not/run'))).toBe(false);
+    expect(calls.some(call => call.includes('pipe-pane'))).toBe(true);
+    expect(() => be.destroySession()).toThrow(/cannot destroy/);
+    be.kill();
+    expect(calls.some(call => call.includes('kill-session'))).toBe(false);
+  });
+
+  it('explicit observation termination revalidates the live process and then destroys the pane', () => {
+    const be = new TmuxPipeBackend('bmx-observer', { ownsSession: true, isReattach: true });
+    const verify = vi.fn();
+    be.requireObservationAttachment(verify);
+    expect(() => be.destroySession()).toThrow(/cannot destroy/);
+    be.authorizeObservationTermination();
+    expect(verify).toHaveBeenCalledTimes(1);
+    be.destroySession();
+    expect(verify).toHaveBeenCalledTimes(2);
+    expect(mockedExecFileSync.mock.calls.some(call => (call[1] as string[]).includes('kill-session'))).toBe(true);
+  });
+
+  it('rechecks explicit termination at the destructive boundary after authorization', () => {
+    const be = new TmuxPipeBackend('bmx-observer', { ownsSession: true, isReattach: true });
+    const verify = vi.fn();
+    be.requireObservationAttachment(verify);
+    be.authorizeObservationTermination();
+    verify.mockImplementation(() => { throw new Error('original process changed after ACK'); });
+    expect(() => be.destroySession()).toThrow(/changed after ACK/);
+    expect(mockedExecFileSync.mock.calls.some(call => (call[1] as string[]).includes('kill-session'))).toBe(false);
+  });
+
+  it('failed explicit termination revalidation never permits a pane kill', () => {
+    const be = new TmuxPipeBackend('bmx-observer', { ownsSession: true, isReattach: true });
+    be.requireObservationAttachment(() => { throw new Error('original process changed'); });
+    expect(() => be.authorizeObservationTermination()).toThrow(/original process changed/);
+    expect(() => be.destroySession()).toThrow(/cannot destroy/);
+    expect(mockedExecFileSync.mock.calls.some(call => (call[1] as string[]).includes('kill-session'))).toBe(false);
+  });
+
+  it('confirmed backing teardown detaches local observers without touching a same-name successor', () => {
+    const be = new TmuxPipeBackend('bmx-observer', { ownsSession: true, isReattach: true });
+    const verify = vi.fn();
+    be.requireObservationAttachment(verify);
+    be.spawn('/must/not/run', [], spawnOpts());
+    expect(__testOnly_liveFifoReaderCount()).toBe(1);
+    verify.mockImplementation(() => { throw new Error('original process gone; successor owns name'); });
+    verify.mockClear();
+    mockedExecSync.mockClear(); mockedExecFileSync.mockClear(); mockedSpawnSync.mockClear();
+    be.detachAfterConfirmedBackingTeardown();
+    be.detachAfterConfirmedBackingTeardown();
+    expect(verify).not.toHaveBeenCalled();
+    expect(mockedExecSync).not.toHaveBeenCalled();
+    expect(mockedExecFileSync).not.toHaveBeenCalled();
+    expect(mockedSpawnSync).not.toHaveBeenCalled();
+    expect(__testOnly_liveFifoReaderCount()).toBe(0);
+  });
+
   it('removes the FIFO and creates no session if opening its read end fails', () => {
     mockedOpenSync.mockImplementationOnce(() => { throw new Error('EACCES: FIFO read denied'); });
     const be = new TmuxPipeBackend('bmx-no-reader', { createSession: true, ownsSession: true });

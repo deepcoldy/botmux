@@ -33,7 +33,7 @@ vi.mock('../src/core/persistent-backend.js', async original => ({
 vi.mock('../src/core/worker-budget.js', async original => {
   const actual = await original<typeof import('../src/core/worker-budget.js')>();
   return { ...actual, checkWorkerAdmission: (config: Parameters<typeof actual.checkWorkerAdmission>[0]) =>
-    actual.checkWorkerAdmission(config, { totalMemoryBytes: 1024,
+    actual.checkWorkerAdmission(config, { platform: 'linux', totalMemoryBytes: 1024,
       readFile: (path: string) => path.endsWith('/meminfo') ? 'MemAvailable: 1 kB\n' : 'full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n' }) };
 });
 import { registerBot } from '../src/bot-registry.js';
@@ -215,6 +215,92 @@ afterEach(async context => {
 });
 
 describe('ordinary capacity: real SQLite and native controller', () => {
+  it('keeps saturated timer ledger reads bounded as the waiting population grows', async () => {
+    const running = make('read-cost-running');
+    expect(pool.forkWorker(running, 'original running input', 'read-cost-running')).toBe(true);
+    await start(running, 'read-cost-running');
+    const enqueue = (from: number, count: number) => {
+      for (let i = from; i < from + count; i++) {
+        const ds = make(`read-cost-waiter-${i}`);
+        expect(pool.forkWorker(ds, `original input ${i}: ${'排队内容'.repeat(1024)}`, `read-cost-${i}`)).toBe(true);
+      }
+    };
+    const measure = async () => {
+      // Let the real first tick establish the fair-queue initiator inventory.
+      await vi.advanceTimersByTimeAsync(1000);
+      const before = state();
+      const originalParse = JSON.parse;
+      let ledgerReads = 0;
+      // Count without retaining decoded ledgers in mock call/result histories.
+      JSON.parse = ((text: string, reviver?: any) => {
+        const result = originalParse(text, reviver);
+        if (result?.botId === APP && result?.records) ledgerReads++;
+        return result;
+      }) as typeof JSON.parse;
+      try { await vi.advanceTimersByTimeAsync(1000); }
+      finally { JSON.parse = originalParse; }
+      expect(state()).toEqual(before);
+      expect(held()).toHaveLength(1);
+      expect(external.spawn).toHaveBeenCalledTimes(1);
+      return ledgerReads;
+    };
+    enqueue(0, 3);
+    const small = await measure();
+    enqueue(3, 24);
+    const large = await measure();
+    expect(small).toBeGreaterThan(0);
+    expect(large, 'more waiting owners must not cause more whole-ledger reads per unchanged tick').toBeLessThanOrEqual(small + 1);
+    expect(Object.values(state().records).filter(r => r.phase === 'waiting_for_capacity')).toHaveLength(27);
+  });
+
+  it('keeps an eight-slot queue replenishing across multiple completion waves and new arrivals', async () => {
+    registerBot({ larkAppId: APP, larkAppSecret: '', apiOnly: true, cliId: 'codex',
+      executionConcurrency: { enabled: true, totalPerBot: 8, defaultPerInitiator: 8, maxWaitMs: 600000 } });
+    const tasks: Array<{ ds: DaemonSession; turnId: string; started: boolean; completed: boolean }> = [];
+    const enqueueTask = (i: number) => {
+      const ds = make(`continuous-${i}`), turnId = `continuous-turn-${i}`;
+      expect(pool.forkWorker(ds, `original-input-${i}`, { resume: false, turnId })).toBe(true);
+      tasks.push({ ds, turnId, started: false, completed: false });
+      expect(held().length).toBeLessThanOrEqual(8);
+    };
+    const startAdmitted = async () => {
+      for (const task of tasks.filter(task => task.ds.worker && !task.started)) {
+        await start(task.ds, task.turnId); task.started = true;
+      }
+    };
+    for (let i = 0; i < 24; i++) enqueueTask(i);
+    await startAdmitted();
+    expect(tasks.filter(task => task.started)).toHaveLength(8);
+    expect(tasks.filter(task => record(task.ds).phase === 'waiting_for_capacity')).toHaveLength(16);
+    let waves = 0;
+    while (tasks.some(task => !task.completed)) {
+      const current = tasks.filter(task => task.started && !task.completed).slice(0, 4);
+      expect(current.length).toBeGreaterThan(0);
+      for (const task of current) {
+        await terminal(task.ds, task.turnId); task.completed = true;
+        expect(held().length).toBeLessThanOrEqual(8);
+      }
+      // Use the production timer and terminal callbacks. No manual drain/resume.
+      await vi.advanceTimersByTimeAsync(1000);
+      await startAdmitted();
+      if (++waves === 2) {
+        enqueueTask(24); enqueueTask(25);
+        expect(tasks.slice(-2).every(task => task.ds.worker === null)).toBe(true);
+        expect(tasks.slice(-2).every(task => record(task.ds).phase === 'waiting_for_capacity')).toBe(true);
+      }
+      const remaining = tasks.filter(task => !task.completed).length;
+      expect(held()).toHaveLength(Math.min(8, remaining));
+      expect(tasks.filter(task => task.started && !task.completed)).toHaveLength(Math.min(8, remaining));
+    }
+    expect(waves).toBeGreaterThanOrEqual(6);
+    expect(external.spawn).toHaveBeenCalledTimes(tasks.length);
+    expect(workers.every(worker => worker.messages.filter(message => message.type === 'init').length === 1)).toBe(true);
+    for (const task of tasks) {
+      expect(record(task.ds)).toMatchObject({ phase: 'idle', pending: [], inFlight: [] });
+      expect(record(task.ds).history.filter(input => input.turnId === task.turnId)).toHaveLength(1);
+    }
+  });
+
   for (const delivery of ['ready', 'timeout'] as const) for (const armed of [false, true]) {
     it(`spawned prepared failure ${delivery} ${armed ? 'must retain' : 'unarmed control'}`, async () => {
       const a = make('physical-original'), w = await liveWorker(); external.spawn.mockImplementationOnce(() => w);
@@ -371,6 +457,29 @@ describe('ordinary capacity: real SQLite and native controller', () => {
         // the successor a second time while the injected hard refusal is armed.
         await terminal(a!, 'hold-turn'); await microtasks();
       }
+      if (mode === 'callback') {
+        expect(notices).toEqual(queued ? ['deferred', 'deferred'] : ['deferred']);
+        const deferred = committed(b);
+        expect(deferred).toMatchObject({ phase: 'waiting_for_capacity', reason: 'host_memory', inFlight: [], history: [] });
+        expect(deferred.token).toBeUndefined();
+        expect(deferred.pending[0]).toMatchObject({ turnId: 'reject-turn', state: 'prepared', payload: { content: 'exact rejected queued input' } });
+        const deadline = deferred.pending[0].admittedAt;
+        writeConfig(false);
+        pool.drainExecutionCapacityQueue(); await microtasks();
+        expect(b.worker).toBeNull();
+        // Other queued work may consume the released reservation during backoff.
+        if (c?.worker) { await start(c, 'turn-next-after-rejection'); await terminal(c, 'turn-next-after-rejection'); }
+        vi.setSystemTime(deferred.retryNotBefore);
+        pool.drainExecutionCapacityQueue(); await microtasks();
+        expect(b.worker).not.toBeNull();
+        expect(record(b).inFlight[0].admittedAt).toBe(deadline);
+        expect(notices.at(-1)).toBe('accepted');
+        expect(notices.filter(value => value === 'accepted')).toHaveLength(1);
+        await start(b, 'reject-turn'); await terminal(b, 'reject-turn');
+        expect(record(b).history[0]).toMatchObject({ turnId: 'reject-turn', state: 'terminal' });
+        expect(held()).toHaveLength(0);
+        return;
+      }
       expect(notices).toEqual(queued ? ['deferred', 'rejected'] : ['rejected']);
       if (!queued) expect(accepted).toBe(mode !== 'false');
       if (mode === 'callback') { expect(decisions).toHaveLength(1); expect(decisions[0].allowed).toBe(false); }
@@ -387,6 +496,45 @@ describe('ordinary capacity: real SQLite and native controller', () => {
       }
     });
   }
+  it('memory retry keeps the original deadline and stops after manual cancellation', async () => {
+    writeConfig(true);
+    const ds = make('memory-cancel'); const failed = vi.fn(); const admissions: string[] = [];
+    expect(pool.forkWorker(ds, 'retained exact payload', 'memory-cancel-turn', {
+      onAdmission: value => admissions.push(value), onDeferredLaunchFailed: failed,
+    })).toBe(true);
+    const first = committed(ds); expect(first.pending).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(admissions).toEqual(['deferred']); expect(external.spawn).not.toHaveBeenCalled();
+    vi.setSystemTime(first.retryNotBefore); pool.drainExecutionCapacityQueue(); await microtasks();
+    expect(admissions).toEqual(['deferred', 'deferred']);
+    const retried = committed(ds);
+    expect(retried.queuedAt).toBe(first.queuedAt);
+    expect(retried.pending).toEqual(first.pending);
+    expect(retried.retryNotBefore).toBeGreaterThan(first.retryNotBefore);
+    expect(failed).not.toHaveBeenCalled();
+    ds.session.status = 'closed'; store.updateSession(ds.session); writeConfig(false);
+    vi.setSystemTime(retried.retryNotBefore); pool.drainExecutionCapacityQueue(); await microtasks();
+    expect(external.spawn).not.toHaveBeenCalled();
+    expect(record(ds)).toMatchObject({ phase: 'cancelled', pending: [], inFlight: [] });
+    expect(record(ds).history[0]).toMatchObject({ turnId: 'memory-cancel-turn', outcome: 'cancelled', terminalReason: 'session_closed' });
+  });
+
+  it('memory retry rejects stale ownership and never requeues an attempted spawn', () => {
+    const ds = make('memory-proof');
+    const request: CapacityRequest = { id: 'proof-request', kind: 'fork', turnId: 'proof-turn', admittedAt: Date.now(), state: 'prepared', payload: { content: 'unchanged' } };
+    const grant = capacity.admitExecutionCapacity({ botId: APP, sessionId: ds.session.sessionId, request, policy, bootId: 'proof' });
+    if (grant.kind !== 'dispatch') throw new Error('expected reservation');
+    const receipt = { token: grant.token, ownerEpoch: grant.ownerEpoch, requestId: request.id };
+    const initial = committed(ds);
+    expect(capacity.deferExecutionCapacityStart(APP, ds.session.sessionId, { ...receipt, ownerEpoch: 'stale' }, Date.now(), 100)).toBe(false);
+    expect(committed(ds)).toEqual(initial);
+    capacity.markExecutionCapacitySpawn(APP, ds.session.sessionId, grant.token, 1, grant.ownerEpoch);
+    const attempted = committed(ds);
+    expect(capacity.deferExecutionCapacityStart(APP, ds.session.sessionId, receipt, Date.now(), 100)).toBe(false);
+    expect(committed(ds)).toEqual(attempted);
+    expect(held()).toHaveLength(1);
+  });
+
   it('queued attempted-start callback fault retains owned receipt and blocks successor', async () => {
     const a = make('holding'), b = make('attempted-queue'), notices: string[] = []; let faults = 0;
     expect(pool.forkWorker(a, 'holding input', { resume: false, turnId: 'hold-turn' })).toBe(true); await start(a, 'hold-turn');

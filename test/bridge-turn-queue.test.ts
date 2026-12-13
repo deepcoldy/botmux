@@ -2999,11 +2999,46 @@ describe('input held in Claude\'s own queue', () => {
     expect(q.pruneExpired(TTL, markAt + CLI_QUEUE_HOLD_MAX_MS + TTL + 1).map(t => t.turnId)).toEqual(['t1']);
   });
 
-  it('stops holding at the upper bound, so a dropped input cannot block the queue for good', () => {
+  it('retains unique whole-exact native acceptance across a three-hour wait and deferred write failure', () => {
     const q = marked();
     q.ingest([queueOp('enqueue', 1_000, text)]);
+    const later = markAt + 3 * 60 * 60_000;
+    expect(q.peekExpired(TTL, later)).toEqual([]);
+    expect(q.pruneExpired(TTL, later)).toEqual([]);
+    expect(q.dropPendingTurn('t1')).toBeNull();
+    q.ingest([queueOp('dequeue', later - markAt),
+      { type: 'user', uuid: 'late-user', message: { role: 'user', content: text } },
+      { type: 'assistant', uuid: 'late-answer', message: { role: 'assistant', content: [{ type: 'text', text: 'done' }], stop_reason: 'end_turn' } },
+      { type: 'system', subtype: 'turn_duration', uuid: 'late-duration' },
+    ] as TranscriptEvent[]);
+    expect(q.drainEmittable({ explicitTerminalOnly: true }).map(t => t.turnId)).toEqual(['t1']);
+  });
+
+  it('bounds a truncated native enqueue without whole-exact acceptance', () => {
+    const q = marked();
+    q.ingest([queueOp('enqueue', 1_000, text.slice(-35))]);
+    expect(isHeldInCliQueue(q.peek()[0])).toBe(true);
     expect(q.pruneExpired(TTL, markAt + 1_000 + CLI_QUEUE_HOLD_MAX_MS)).toEqual([]);
-    expect(q.pruneExpired(TTL, markAt + 1_000 + CLI_QUEUE_HOLD_MAX_MS + 1).map(t => t.turnId)).toEqual(['t1']);
+    expect(q.peekExpired(TTL, markAt + 1_001 + CLI_QUEUE_HOLD_MAX_MS).map(t => t.turnId)).toEqual(['t1']);
+    expect(q.pruneExpired(TTL, markAt + 1_001 + CLI_QUEUE_HOLD_MAX_MS).map(t => t.turnId)).toEqual(['t1']);
+  });
+
+  it('does not give duplicate pending marks durable ownership of one enqueue', () => {
+    const q = marked();
+    q.mark('t2', makeFingerprint(text), markAt, normaliseForFingerprint(text));
+    q.ingest([queueOp('enqueue', 1_000, text), queueOp('enqueue', 2_000, text)]);
+    expect(q.peek().map(isHeldInCliQueue)).toEqual([true, true]);
+    expect(q.pruneExpired(TTL, markAt + 3 * 60 * 60_000).map(t => t.turnId)).toEqual(['t1', 't2']);
+  });
+
+  it('retains exact paste-wrapped acceptance but bounds residue-only acceptance', () => {
+    const q = marked();
+    q.ingest([queueOp('enqueue', 1_000, `<pasted_content id="abc">${text}</pasted_content id="abc">`)]);
+    expect(q.peekExpired(TTL, markAt + 3 * 60 * 60_000)).toEqual([]);
+    const sent = '<user_message>echo foo\\\nbar with enough content</user_message>';
+    const weak = marked(sent);
+    weak.ingest([queueOp('enqueue', 1_000, withSoftNewlineResidue(sent))]);
+    expect(weak.pruneExpired(TTL, markAt + 3 * 60 * 60_000).map(t => t.turnId)).toEqual(['t1']);
   });
 
   it('stops holding when Claude returns to its prompt, then runs the normal TTL from there', () => {

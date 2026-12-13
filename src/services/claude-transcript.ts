@@ -1482,6 +1482,9 @@ export class BackgroundTaskTracker {
     return this.mainTurnOpen ? 0 : this.pending(nowMs);
   }
 
+  /** Native main-turn state, independent of how many background tasks remain. */
+  hasOpenMainTurn(): boolean { return this.mainTurnOpen; }
+
   /** Background agents dispatched since the latest genuine prompt. */
   pendingTurnAgents(): number {
     let n = 0;

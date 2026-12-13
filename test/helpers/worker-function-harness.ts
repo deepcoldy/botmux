@@ -1,5 +1,7 @@
 import { hasDutyPublishPermission, isDutyTurn } from '../../src/utils/duty-turn.js';
+import { readClaudeCapacityObservationPrefix, readClaudeCapacityObservationAppend, selectClaudeCapacityObservationReplay } from '../../src/services/claude-capacity-observation.js';
 import { ActiveTurnAuthority } from '../../src/core/active-turn-authority.js';
+import { assertExecutionCapacityObservationInit, assertExecutionCapacityObservationIdentity, assertExecutionCapacityObservationMutationAllowed } from '../../src/core/execution-capacity-observation-gate.js';
 import { PiSubmitReadyGate, isPiSubmitReadyEvent, shouldArmPiSubmitReadyGate } from '../../src/adapters/cli/pi-submit-ready.js';
 import { PurgeContinuationLease } from '../../src/services/image-purge-recovery.js';
 import { claudeAdvisorRejectedModel, isExplicitClaudeAdvisorRejection } from '../../src/services/claude-advisor-session.js';
@@ -307,6 +309,17 @@ function transpiledWorkerFunction(name: string): string {
  * `undefined` for keys this does not own so callers keep their own fallbacks.
  */
 function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | symbol): unknown {
+  if (key === 'readClaudeCapacityObservationPrefix') return readClaudeCapacityObservationPrefix;
+  if (key === 'readClaudeCapacityObservationAppend') return readClaudeCapacityObservationAppend;
+  if (key === 'selectClaudeCapacityObservationReplay') return selectClaudeCapacityObservationReplay;
+  if (key === 'assertExecutionCapacityObservationInit') return assertExecutionCapacityObservationInit;
+  if (key === 'assertExecutionCapacityObservationIdentity') return assertExecutionCapacityObservationIdentity;
+  if (key === 'assertExecutionCapacityObservationMutationAllowed') return assertExecutionCapacityObservationMutationAllowed;
+  if (key === 'observationAttachmentAttempted') return (scope.observationAttachmentAttempted ??= false);
+  if (key === 'verifyExecutionCapacityObservationAttachment') return loadWorkerFunction(key, scope);
+  if (key === 'bridgeNativeAttributionScope' || key === 'reportUnconsumedBridgeAttribution') return loadWorkerFunction(key, scope);
+  if (key === 'tryRestoreCapacityObservationInputs') return loadWorkerFunction(key, scope);
+  if (key === 'authorizeExecutionCapacityObservationTermination') return loadWorkerFunction(key, scope);
   if (key === 'antigravityQuietFooterTaskHolds') return (scope[key] ??= new WeakMap());
   // The recovery's own tests inject its real controller. Older isolated
   // function fixtures have no backend lifecycle and must not start one.
