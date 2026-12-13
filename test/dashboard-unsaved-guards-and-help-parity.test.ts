@@ -1061,6 +1061,64 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
     expect(badgeFor(B2)).toContain(configuredLabel);
   });
 
+  it('R4-2 text typed for the selected row while its return GET is pending is preserved', async () => {
+    const P = 'profile-p';
+    const A = 'cli_bot_a';
+    const B = 'cli_bot_b';
+    const { win } = profileRaceWindow();
+    let resolvePut: ((r: Response) => void) | undefined;
+    const putP = new Promise<Response>(res => { resolvePut = res; });
+    let resolveReturnGet: ((r: Response) => void) | undefined;
+    const returnGetP = new Promise<Response>(res => { resolveReturnGet = res; });
+    let aGets = 0;
+
+    const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
+      if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: A }, { larkAppId: B }] });
+      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: P }] });
+      if (url === `/api/role-profiles/${P}`) {
+        return Response.json({ entries: [
+          { profileId: P, larkAppId: A, content: 'A-OLD' },
+          { profileId: P, larkAppId: B, content: 'B-OLD' },
+        ] });
+      }
+      if (url === `/api/role-profiles/${P}/${A}`) {
+        if (init?.method === 'PUT') return putP;
+        aGets += 1;
+        if (aGets >= 2) return returnGetP; // B->A return load held
+        return Response.json({ profileId: P, larkAppId: A, content: 'A-OLD' });
+      }
+      if (url === `/api/role-profiles/${P}/${B}`) return Response.json({ profileId: P, larkAppId: B, content: 'B-OLD' });
+      return Response.json({ roles: [], profiles: [] });
+    });
+    const ta = () => root.findByProps({ id: 'roles-profile-textarea' });
+    await act(async () => { root.find(n => n.props?.['data-profile-id'] === P).props.onClick(); });
+    await flushMicrotasks();
+    await act(async () => { root.find(n => n.props?.['data-profile-bot-id'] === A).props.onClick(); });
+    await flushMicrotasks();
+    await act(async () => { ta().props.onChange({ target: { value: 'A-NEW' } }); });
+    await act(async () => { root.findByProps({ id: 'roles-profile-save' }).props.onClick(); });
+    await flushMicrotasks();
+
+    // A -> B (confirm), then B -> A; A's return GET stays pending.
+    await act(async () => { root.find(n => n.props?.['data-profile-bot-id'] === B).props.onClick(); });
+    await act(async () => {
+      root.findByType('dialog').findAllByType('button').find(n => n.props.className !== 'btn-cancel')!.props.onClick();
+    });
+    await flushMicrotasks();
+    await act(async () => { root.find(n => n.props?.['data-profile-bot-id'] === A).props.onClick(); });
+    await flushMicrotasks();
+
+    // User types a fresh A draft in the loading window; it must survive the save.
+    await act(async () => { ta().props.onChange({ target: { value: 'A-LOADING-DRAFT' } }); });
+    await act(async () => { resolvePut!(Response.json({ ok: true })); });
+    await flushMicrotasks(10);
+    await act(async () => { resolveReturnGet!(Response.json({ profileId: P, larkAppId: A, content: 'A-OLD' })); });
+    await flushMicrotasks(10);
+
+    expect(ta().props.value).toBe('A-LOADING-DRAFT');
+    expect(pendingLeavePrompt()).not.toBeNull();
+  });
+
   it('CustomizationPage guards prompt fragment and built-in skill drafts across stage/locale switches and clears on cancel/save', async () => {
     const win = createFakeWindow('#/customization');
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
