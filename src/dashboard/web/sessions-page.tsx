@@ -130,6 +130,7 @@ import { SessionSnapshotBadge } from './session-snapshot-badge.js';
 import { SandboxDriftChip } from './session-sandbox-drift-chip.js';
 import {
   QoderAvailableCommandsPanel,
+  QoderRuntimeModeControl,
   RuntimeModeBadge,
   type DashboardQoderAvailableCommand,
 } from './session-qoder-metadata.js';
@@ -161,6 +162,7 @@ type SessionRow = Record<string, any> & {
   credits?: number | null;
   contextUsage?: SessionRowContextUsage | null;
   runtimeMode?: string | null;
+  qoderModeBypassBlocked?: boolean;
   qoderAvailableCommands?: DashboardQoderAvailableCommand[] | null;
 };
 
@@ -1776,6 +1778,8 @@ export function SessionDetailsDrawer(props: {
   onOpenTerminal?: (row:any) => void;
   interruptSession?: (row: any, button?: HTMLButtonElement) => Promise<boolean>;
   suspendSession?: (row:any,button?:HTMLButtonElement)=>Promise<boolean>;
+  authed?: boolean;
+  onQoderModeApplied?: (sessionId: string, mode: string) => void;
 }): React.JSX.Element {
   const row = props.row;
   // A control request may settle after this drawer has been dismissed and
@@ -1812,7 +1816,7 @@ export function SessionDetailsDrawer(props: {
               <StatusBadge row={row} />
               <TodoBadge row={row} />
               <LockChip row={row} />
-              <RuntimeModeBadge row={row} />
+              <QoderRuntimeModeControl row={row} authed={props.authed} onModeApplied={props.onQoderModeApplied} />
             </span>
             <p className="drawer-session-id"><code title={row.sessionId}>{row.sessionId}</code><CopyButton value={row.sessionId} /></p>
           </header>
@@ -3116,6 +3120,11 @@ export function SessionsPage(): React.JSX.Element {
     }
   }, []);
 
+  const handleQoderModeApplied = useCallback((sessionId: string, mode: string) => {
+    store.applySse('session.update', { sessionId, patch: { runtimeMode: mode } });
+    refresh();
+  }, [store, refresh]);
+
   const suspendSession = useCallback(async (row: any, button?: HTMLButtonElement): Promise<boolean> => {
     if (!isWecomSource(row) || !sessionSupports(row, 'suspend')) return false;
     if (button) button.disabled = true;
@@ -3705,6 +3714,7 @@ export function SessionsPage(): React.JSX.Element {
         onOpenTerminal={openTerminalModal}
         interruptSession={interruptSession}
         suspendSession={suspendSession}
+        onQoderModeApplied={handleQoderModeApplied}
       />
       <TerminalModal state={termState} onClose={() => setTermState(null)} onRename={persistRename} />
       <HistoryModal

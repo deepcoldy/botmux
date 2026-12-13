@@ -2740,6 +2740,8 @@ export interface QoderConfigResult {
 export interface QoderModeResult {
   status: 'applied' | 'future_only' | 'invalid' | 'unavailable' | 'error' | 'superseded';
   mode?: import('./services/qoder-acp.js').QoderAcpModeId;
+  /** Correlation id of the daemon→worker control request (present on worker replies). */
+  requestId?: string;
   choices?: string[];
   reason?: string;
   /** Terminal outcome for an earlier future_only acknowledgement. */

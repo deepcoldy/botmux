@@ -160,6 +160,7 @@ import {
 import { escapeXmlTagLikeTokens } from '../utils/xml.js';
 import { chatAppLink, threadAppLink, normalizeBrand } from '../im/lark/lark-hosts.js';
 import { initialLinkRefSources } from './link-ref-turn.js';
+import { runtimePluginActive } from './runtime-plugin-setting.js';
 import type { LinkRefMode, LinkRefSourceType } from '../services/link-ref-types.js';
 import { removePromptContextForTurn, writePromptContext } from '../services/prompt-context-store.js';
 import { fitRelatedTopicsHintToBudget, relatedTopicsHintForSession } from '../services/related-topics-hint.js';
@@ -1071,6 +1072,9 @@ function renderSubstituteTarget(trigger?: SubstituteTrigger): string {
 
 export function formatAttachmentsHint(attachments?: LarkAttachment[], locale?: Locale, cliId?: string): string {
   if (!attachments || attachments.length === 0) return '';
+  // Daemon download paths are host paths outside the runtime plugin's
+  // execution layer; name the attachment without exposing where it lives.
+  const withholdPaths = runtimePluginActive();
   let imgN = 0, fileN = 0, videoN = 0;
   const items = attachments.map(a => {
     const tag = a.type;
@@ -1078,7 +1082,10 @@ export function formatAttachmentsHint(attachments?: LarkAttachment[], locale?: L
     const mime = a.mimeType ? ` mime_type="${xmlEscape(a.mimeType)}"` : '';
     const sequenceHint = imageSequenceHint(a);
     const hint = sequenceHint ? ` hint="${xmlEscape(sequenceHint)}"` : '';
-    return `  <${tag} n="${n}" path="${xmlEscape(a.path)}"${mime}${hint} />`;
+    const location = withholdPaths
+      ? `name="${xmlEscape(a.name)}" path_withheld="runtime-plugin"`
+      : `path="${xmlEscape(a.path)}"`;
+    return `  <${tag} n="${n}" ${location}${mime}${hint} />`;
   });
   const videoHint = attachments.some(a => a.type === 'video')
     ? `\n  <video_hint>${xmlEscape(t(cliId === 'kimi' ? 'ai.attach.videoHintKimi' : 'ai.attach.videoHint', undefined, locale))}</video_hint>`
@@ -1322,7 +1329,7 @@ function renderAvailableBotsBlock(
   return `<available_bots hint="${xmlEscape(t('ai.available_bots.hint_collapsed', undefined, locale))}" count="${unmentionedBots.length}">\n${xmlEscape(line)}\n</available_bots>`;
 }
 
-function buildCodexAppTurnInput(opts: {
+export function buildCodexAppTurnInput(opts: {
   text: string;
   roleBlock?: string;
   responseStyleBlock?: string;
@@ -1366,7 +1373,7 @@ function buildCodexAppTurnInput(opts: {
   return {
     text: opts.text,
     ...(Object.keys(additionalContext).length > 0 ? { additionalContext } : {}),
-    ...(opts.attachments?.some(a => a.type === 'image')
+    ...(opts.attachments?.some(a => a.type === 'image') && !runtimePluginActive()
       ? { localImages: opts.attachments.filter(a => a.type === 'image').map(a => ({ path: a.path, detail: 'original' as const })) }
       : {}),
   };
@@ -3239,7 +3246,8 @@ export function buildBridgeInputContent(
   const parts: string[] = [opts?.sharedGroupContext, stripLeadingSelfMentions(content)].filter((part): part is string => part !== undefined);
 
   if (opts?.attachments && opts.attachments.length > 0) {
-    const lines = opts.attachments.map(a => `- ${a.name} (${a.path})`);
+    const withholdPaths = runtimePluginActive();
+    const lines = opts.attachments.map(a => withholdPaths ? `- ${a.name}` : `- ${a.name} (${a.path})`);
     parts.push(`\n${t('ai.bridge.attachments_label', undefined, opts.locale)}\n${lines.join('\n')}`);
   }
 

@@ -128,6 +128,13 @@ Dashboard 里的设置都写在 `bots.json` 里，也可以手动改：
 
 其它字段见 [bots.json 配置](/bots-json)。
 
+## 执行轨迹与自我改进
+
+<video src="img/video-oncall-self-improve.mp4" controls preload="metadata" style="width:100%;border-radius:8px"></video>
+
+- 在 Dashboard「Bot 配置 → Oncall → 执行轨迹」中开启记录，设置存储目录和保留期限。列表可以按群或时间筛选，支持翻页和每页显示 10、20 或 50 条。打开一条轨迹可查看原始触发消息、摘要与结论，以及会话启动时的 Git 仓库和 Skill 版本快照。
+- 在「自我改进」中设置定时复盘，也可以点击「立即复盘」。BotMux 根据近期值班会话和群聊上下文生成 Skill 或角色改进建议。Owner 审批并应用所选改动后才会生效，之后可通过快照回滚。需要把已审批的 Skill 改动同步回来源仓库时，按下一节配置发布。
+
 ## 把复盘改动发布回 Skill 来源仓库
 
 打开 **Bot 配置 → Oncall → 自我改进 → 高级设置 → Skill 来源仓库**，填入按仓库名配置的 JSON。手动编辑时，把同一份 JSON 放入该 bot 的 `oncallSelfImprovement.skillRegistries`。留空或填写空对象即关闭发布。

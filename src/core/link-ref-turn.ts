@@ -3,6 +3,7 @@ import { extname } from 'node:path';
 import type { LarkAttachment, CliTurnPayload } from '../types.js';
 import type { LinkRefRuntime } from '../services/link-ref-runtime.js';
 import { rekeyPromptContextWithFallback } from '../services/prompt-context-store.js';
+import { runtimePluginActive } from './runtime-plugin-setting.js';
 import type {
   LinkRefMode,
   LinkRefSourceInput,
@@ -76,8 +77,12 @@ export function initialLinkRefSources(input: {
 }
 
 function materializeAttachmentSources(sources: readonly LinkRefSourceInput[]): LinkRefSourceInput[] {
+  // Under a runtime plugin the daemon does not read attachment content on the
+  // agent's behalf; the plugin's runtime decides what the agent may read.
+  const readAttachments = !runtimePluginActive();
   return sources.flatMap((source): LinkRefSourceInput[] => {
     if (source.kind !== 'attachment_text') return [source];
+    if (!readAttachments) return [];
     const text = readLinkRefAttachmentText(source.path);
     return text === undefined
       ? []

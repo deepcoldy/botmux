@@ -21423,7 +21423,7 @@ function watchQoderDeferredModeResult(
     if (done) return;
     cleanup();
     notify({
-      status: 'error', deferredFinal: true,
+      status: 'error', deferredFinal: true, requestId,
       reason: 'Qoder worker exited before deferred mode switch settled.',
     });
   };
@@ -21442,7 +21442,7 @@ function watchQoderDeferredModeResult(
       || (nativeId !== undefined && ds.session.cliSessionId !== nativeId)
       || ds.session.status !== 'active' || isSharedAdoptSession(ds) || isSessionRestartInFlight(ds)) {
       cleanup();
-      notify({ status: 'error', deferredFinal: true, reason: 'Qoder session changed before deferred mode switch settled.' });
+      notify({ status: 'error', deferredFinal: true, requestId, reason: 'Qoder session changed before deferred mode switch settled.' });
       return;
     }
     cleanup();

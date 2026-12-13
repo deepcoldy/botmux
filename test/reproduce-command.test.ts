@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { buildReproduceCommand, selectReproduceLaunch } from '../src/adapters/backend/reproduce-command.js';
+import { buildReproduceCommand, selectReproduceLaunch, shouldCaptureSpawnReproduceCommand } from '../src/adapters/backend/reproduce-command.js';
 
 // Dashboard「复现命令」跨后端准确性（codex review issue 1）。
 describe('buildReproduceCommand', () => {
@@ -270,5 +270,27 @@ describe('selectReproduceLaunch (never surfaces sandbox wrapper)', () => {
     const r = selectReproduceLaunch({ ...base, sandboxOn: false });
     expect(r.bin).toBe('/opt/claude');
     expect(r.args).toEqual(['--session-id', 's1']);
+  });
+});
+
+describe('shouldCaptureSpawnReproduceCommand (plugin credential leak guard)', () => {
+  it('captures for a plain host launch', () => {
+    expect(shouldCaptureSpawnReproduceCommand({ runtimePluginConfigured: false })).toBe(true);
+  });
+
+  it('suppresses for a configured plugin on the FRESH path (runtime resolved)', () => {
+    expect(shouldCaptureSpawnReproduceCommand({ runtimePluginConfigured: true })).toBe(false);
+  });
+
+  it('suppresses for a configured plugin on the REATTACH path where runtime is undefined', () => {
+    // Regression: the worker previously keyed suppression off the resolved
+    // `runtime` object, which is absent on a verified reattach (hook not
+    // re-run); the host reproduce command then leaked allowlist-stripped creds.
+    expect(shouldCaptureSpawnReproduceCommand({ runtimePluginConfigured: true })).toBe(false);
+  });
+
+  it('still suppresses on trigger env or strict envPolicy even without a plugin', () => {
+    expect(shouldCaptureSpawnReproduceCommand({ runtimePluginConfigured: false, triggerEnv: true })).toBe(false);
+    expect(shouldCaptureSpawnReproduceCommand({ runtimePluginConfigured: false, strictEnvPolicy: true })).toBe(false);
   });
 });

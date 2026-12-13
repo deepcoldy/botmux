@@ -22,11 +22,11 @@ export const AUTO_COMPACT_DEFAULT_MAX_RETRIES = 3;
 export const AUTO_COMPACT_RESTART_HOLD_MAX_MS = 10 * 60_000;
 
 /** CLIs whose native command set is known to include `/compact` (interactive
- * TUI for claude-code/codex; framed ACP runner for qodercli). Human passthrough
- * remains intentionally best-effort across a wider roster; unattended
- * maintenance is narrower because an unknown command would consume a turn
- * without doing useful work. */
-const NATIVE_AUTO_COMPACT_CLIS = new Set(['claude-code', 'codex', 'qodercli']);
+ * TUI for claude-code/codex; framed ACP runners for atomcode/qodercli). Human
+ * passthrough remains intentionally best-effort across a wider roster;
+ * unattended maintenance is narrower because an unknown command would consume
+ * a turn without doing useful work. */
+const NATIVE_AUTO_COMPACT_CLIS = new Set(['claude-code', 'codex', 'atomcode', 'qodercli']);
 
 export function supportsNativeAutoCompact(cliId: string): boolean {
   return NATIVE_AUTO_COMPACT_CLIS.has(cliId);
