@@ -318,8 +318,14 @@ function readRawRollbackToken(root: string): { status: 'ok'; token?: string } | 
     return { status: 'unreadable' };
   }
   try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    return { status: 'ok', token: typeof parsed?.__rollbackTx === 'string' ? parsed.__rollbackTx : undefined };
+    const parsed: unknown = JSON.parse(raw);
+    // A valid JSON value that is not a CustomizationState object (null, array,
+    // string, number) is corruption: it must fail closed, not read as "no token".
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return { status: 'unreadable' };
+    }
+    const token = (parsed as Record<string, unknown>).__rollbackTx;
+    return { status: 'ok', token: typeof token === 'string' ? token : undefined };
   } catch {
     return { status: 'unreadable' };
   }
@@ -490,9 +496,11 @@ function recoverInterruptedSkillsSwap(root: string): void {
 
   if (tokenRead.token === marker.tx) {
     // State commit landed; activation precedes the state write, so live bodies
-    // are already the target. The backup is the stale old copy. Remove it,
-    // then clear the marker as a required precondition for proceeding.
-    try { rmSync(backup, { recursive: true, force: true }); } catch { /* retry next time */ }
+    // are already the target. The backup is the stale old copy. It MUST be
+    // removed before the marker is cleared: otherwise a later transaction could
+    // mistake this unrelated backup for its own old bodies. A removal failure
+    // aborts before clearing the marker so the pair stays linked and is retried.
+    rmSync(backup, { recursive: true, force: true });
     removeSkillsSwapMarkerRequired(root);
     return;
   }

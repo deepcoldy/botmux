@@ -684,4 +684,63 @@ describe('rollbackToSnapshot failure atomicity (full history, oldest target)', (
     expect(effectiveBuiltinSkillContent(name1, shipped)).toBe(shipped);
     expect(existsSync(join(root, 'skills-swap.json'))).toBe(false);
   });
+
+  it('fail-closes on a valid-JSON but non-object state instead of treating it as uncommitted', () => {
+    setSkillOverrideBody(name1, 'B1');
+    const root = customizationsRoot();
+    // Committed-looking marker + backup, but state.json is the JSON null (valid
+    // JSON, not a CustomizationState object).
+    mkdirSync(join(root, 'skills.pre-rollback'), { recursive: true });
+    writeFileSync(join(root, 'skills.pre-rollback', `${name1}.md`), 'OLD');
+    writeFileSync(join(root, 'state.json'), 'null');
+    writeFileSync(join(root, 'skills-swap.json'), JSON.stringify({
+      tx: 'tx-nonobject', targetId: 'snap_t', hadLive: true, phase: 'committed',
+    }));
+
+    expect(() => setPromptOverride('zh', 'ai.routing.intro', 'x')).toThrow(/skills_swap_state_unreadable/);
+    // Fail-closed: marker and backup preserved, nothing restored/deleted.
+    expect(existsSync(join(root, 'skills-swap.json'))).toBe(true);
+    expect(existsSync(join(root, 'skills.pre-rollback', `${name1}.md`))).toBe(true);
+  });
+
+  it('does not clear the marker when the committed backup cannot be removed', () => {
+    // A committed transaction (state token matches marker) with a stale backup
+    // whose removal fails once.
+    setSkillOverrideBody(name1, 'A1');
+    setPromptOverride('zh', 'ai.routing.intro', 'cap-a');
+    const targetId = listSnapshots()[0].id;
+    setSkillOverrideBody(name1, 'B1');
+    const root = customizationsRoot();
+    rollbackToSnapshot(targetId);
+    invalidateCustomizationCache();
+    const tx = (JSON.parse(readFileSync(join(root, 'state.json'), 'utf8')) as { __rollbackTx?: string }).__rollbackTx;
+    // Recreate the committed-marker + backup leftover.
+    mkdirSync(join(root, 'skills.pre-rollback'), { recursive: true });
+    writeFileSync(join(root, 'skills.pre-rollback', `${name1}.md`), 'OLD-BACKUP');
+    writeFileSync(join(root, 'skills-swap.json'), JSON.stringify({ tx, targetId, hadLive: true, phase: 'committed' }));
+
+    const realRm = fs.rmSync;
+    let backupRmFired = false;
+    const rmSpy = vi.spyOn(fs, 'rmSync').mockImplementation(((p: unknown, opts: unknown) => {
+      if (!backupRmFired && String(p).endsWith('skills.pre-rollback')) {
+        backupRmFired = true;
+        throw Object.assign(new Error('backup rm EIO'), { code: 'EIO' });
+      }
+      return realRm(p as string, opts as any);
+    }) as typeof fs.rmSync);
+
+    // Recovery must fail before clearing the marker.
+    expect(() => setPromptOverride('zh', 'ai.routing.intro', 'C1')).toThrow(/backup rm EIO/);
+    rmSpy.mockRestore();
+    invalidateCustomizationCache();
+    expect(existsSync(join(root, 'skills-swap.json'))).toBe(true);
+    expect(existsSync(join(root, 'skills.pre-rollback', `${name1}.md`))).toBe(true);
+
+    // Healthy retry removes the backup, clears the marker, and writes.
+    expect(() => setPromptOverride('zh', 'ai.routing.intro', 'C1')).not.toThrow();
+    invalidateCustomizationCache();
+    expect(existsSync(join(root, 'skills-swap.json'))).toBe(false);
+    expect(existsSync(join(root, 'skills.pre-rollback'))).toBe(false);
+    expect(readCustomizationState().promptOverrides?.zh?.['ai.routing.intro']).toBe('C1');
+  });
 });
