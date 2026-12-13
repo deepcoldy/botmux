@@ -2,12 +2,17 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   adoptParkedQoderLaunchPatch,
   commitAdoptedQoderStartupMode,
+  confirmAdoptedQoderStartupMode,
+  discardQoderStartupModeIntent,
   latestDisableCliBypassForRespawn,
   latestQoderLaunchPatchForRespawn,
   latestQoderPermissionModeForRespawn,
   qoderForkInitFields,
   resolveQoderModeForFork,
+  sessionQoderStartupAuthority,
+  stageQoderStartupModeIntent,
 } from '../src/core/worker-pool.js';
+import { mergeQoderStartupAuthority } from '../src/services/qoder-permission-mode.js';
 import * as sessionStoreMod from '../src/services/session-store.js';
 import * as botRegistry from '../src/bot-registry.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -144,24 +149,78 @@ describe('commitAdoptedQoderStartupMode', () => {
     expect(d.session.qoderStartupMode).toBeUndefined();
   });
 
-  it('rolls the in-memory stamp back and does not throw when the session write fails', () => {
+  it('does not throw and never rolls back to the older less-safe authority on write failure', () => {
     vi.spyOn(sessionStoreMod, 'updateSession').mockImplementation(() => { throw new Error('sqlite busy'); });
     const d = ds();
     d.session.qoderStartupMode = 'yolo';
-    // The commit runs after an IPC delivery was already accepted: a durability
-    // write failure must not surface as a delivery failure (which would kill a
-    // healthy worker or trigger a duplicate dispatch). Memory rolls back to the
-    // last durable value so it agrees with disk.
-    expect(() => commitAdoptedQoderStartupMode(d, 'acceptEdits')).not.toThrow();
-    expect(d.session.qoderStartupMode).toBe('yolo');
+    // The adoption IPC was already accepted. A durability write failure must not
+    // surface as a delivery failure, and must NOT restore yolo as the authority.
+    expect(() => confirmAdoptedQoderStartupMode(d, 'acceptEdits')).not.toThrow();
+    expect(d.session.qoderStartupMode).toBe('acceptEdits');
+    // Retained as pending so a restart merges to the stricter acceptEdits.
+    expect(d.session.qoderStartupModePending).toBe('acceptEdits');
+    expect(sessionQoderStartupAuthority(d)).toBe('acceptEdits');
   });
 
-  it('is a no-op when the mode is unchanged', () => {
+  it('is a no-op when the mode is unchanged and there is no pending intent', () => {
     const update = vi.spyOn(sessionStoreMod, 'updateSession').mockImplementation(() => undefined as any);
     const d = ds();
     d.session.qoderStartupMode = 'auto';
     commitAdoptedQoderStartupMode(d, 'auto');
     expect(update).not.toHaveBeenCalled();
+  });
+});
+
+describe('Qoder startup pending/confirmed safety state machine', () => {
+  afterEach(() => vi.restoreAllMocks());
+  const ds = (session: Record<string, unknown> = {}) => ({
+    larkAppId: 'cli_qoder_carrier',
+    session: { sessionId: 's1', cliId: 'qodercli', ...session },
+  } as unknown as DaemonSession);
+
+  it('merges a safer pending over an old yolo confirmed authority', () => {
+    expect(mergeQoderStartupAuthority('yolo', 'acceptEdits')).toBe('acceptEdits');
+    const d = ds({ qoderStartupMode: 'yolo', qoderStartupModePending: 'acceptEdits' });
+    expect(sessionQoderStartupAuthority(d)).toBe('acceptEdits');
+  });
+
+  it('refuses to promote an unconfirmed yolo pending over a safe confirmed mode', () => {
+    expect(mergeQoderStartupAuthority('acceptEdits', 'yolo')).toBe('acceptEdits');
+    const d = ds({ qoderStartupMode: 'acceptEdits', qoderStartupModePending: 'yolo' });
+    expect(sessionQoderStartupAuthority(d)).toBe('acceptEdits');
+  });
+
+  it('resolves to the stricter of two conflicting non-yolo intents', () => {
+    expect(mergeQoderStartupAuthority('auto', 'default')).toBe('default');
+    expect(mergeQoderStartupAuthority('default', 'auto')).toBe('default');
+  });
+
+  it('uses the confirmed authority verbatim once the pending intent is cleared', () => {
+    expect(mergeQoderStartupAuthority('dontAsk', undefined)).toBe('dontAsk');
+  });
+
+  it('stages a durable pending intent and confirms it at the receipt boundary', () => {
+    const update = vi.spyOn(sessionStoreMod, 'updateSession').mockImplementation(() => undefined as any);
+    const d = ds({ qoderStartupMode: 'yolo' });
+    stageQoderStartupModeIntent(d, 'acceptEdits');
+    expect(d.session.qoderStartupModePending).toBe('acceptEdits');
+    // Even before confirm, the recovery authority is the safer pending value.
+    expect(sessionQoderStartupAuthority(d)).toBe('acceptEdits');
+    confirmAdoptedQoderStartupMode(d, 'acceptEdits');
+    expect(d.session.qoderStartupMode).toBe('acceptEdits');
+    expect(d.session.qoderStartupModePending).toBeUndefined();
+    expect(sessionQoderStartupAuthority(d)).toBe('acceptEdits');
+    expect(update).toHaveBeenCalledTimes(2);
+  });
+
+  it('discards a pending intent on terminal/aborted delivery without touching confirmed', () => {
+    vi.spyOn(sessionStoreMod, 'updateSession').mockImplementation(() => undefined as any);
+    const d = ds({ qoderStartupMode: 'acceptEdits' });
+    stageQoderStartupModeIntent(d, 'yolo');
+    expect(sessionQoderStartupAuthority(d)).toBe('acceptEdits');
+    discardQoderStartupModeIntent(d);
+    expect(d.session.qoderStartupModePending).toBeUndefined();
+    expect(d.session.qoderStartupMode).toBe('acceptEdits');
   });
 });
 

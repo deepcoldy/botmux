@@ -524,7 +524,7 @@ import { nativeFinalPublicationContent, outputDeliveryJournal, type OutputDelive
 import { recordSubstituteRouteReply } from '../services/substitute-route-audit.js';
 import { OutputDeliveryCoordinator, OutputDeliveryTerminalError, type OutputDeliveryControl } from '../services/output-delivery-coordinator.js';
 import { TurnSendLedger, FinalPublicationUnknownError } from '../services/turn-send-ledger.js';
-import { resolveEffectiveQoderPermissionMode } from '../services/qoder-permission-mode.js';
+import { mergeQoderStartupAuthority, resolveEffectiveQoderPermissionMode } from '../services/qoder-permission-mode.js';
 import { createTurnResultRuntime, setTurnResultRuntime } from './turn-result-runtime.js';
 import { PersistentTurnResultStore } from '../services/persistent-turn-result-store.js';
 import type { TurnResult, TurnDeliveryReceipt } from '../services/turn-result.js';
@@ -5784,7 +5784,8 @@ export function ensureReadonlyTaskContinuationAttached(
         || (current.trustedController
           && current.trustedController.requestLarkAppId !== ds.larkAppId)) return false;
       try {
-        const continuationSent = ds.worker.send({
+        if (ds.crashDiagnosticParked) stageParkedQoderLaunchIntent(ds);
+        ds.worker.send({
           type: 'message',
           content: dispatch.prompt,
           turnId: dispatch.turnId,
@@ -5805,7 +5806,9 @@ export function ensureReadonlyTaskContinuationAttached(
             authorizationMode: 'inherited',
           },
         } satisfies Extract<DaemonToWorker, { type: 'message' }>);
-        if (continuationSent !== false && ds.crashDiagnosticParked) {
+        // No throw => transport accepted the handoff; send()===false is
+        // backpressure, not rejection, so confirm even when it returned false.
+        if (ds.crashDiagnosticParked) {
           adoptParkedQoderLaunchPatch(ds);
         }
         if (ds.session.oncallTraceDir) {
@@ -12658,7 +12661,7 @@ export function latestQoderPermissionModeForRespawn(
     // the pinned session to legacy yolo. When neither survives, return undefined
     // so the worker keeps its current safe value rather than being cleared.
     if (botCfg.cliId !== 'qodercli') {
-      return ds.initConfig?.qoderPermissionMode ?? ds.session.qoderStartupMode;
+      return ds.initConfig?.qoderPermissionMode ?? sessionQoderStartupAuthority(ds);
     }
     // Bot still defaults to qoder and the mode was explicitly unset → clear.
     return null;
@@ -12712,7 +12715,7 @@ export function resolveQoderModeForFork(
   if (agentCliId !== 'qodercli') return undefined;
   if (botCfg.qoderPermissionMode !== undefined) return botCfg.qoderPermissionMode;
   if (botCfg.cliId !== 'qodercli') {
-    return ds.initConfig?.qoderPermissionMode ?? ds.session.qoderStartupMode;
+    return ds.initConfig?.qoderPermissionMode ?? sessionQoderStartupAuthority(ds);
   }
   return undefined;
 }
@@ -12736,51 +12739,123 @@ export function qoderForkInitFields(
 }
 
 /**
- * Advance the persisted per-session adopted Qoder startup mode ONLY at a
- * successful adoption commit point (init delivered / restart or parked message
- * accepted). `null`/undefined clears the stamp.
- *
- * The write is a best-effort durability sidecar for an IPC delivery that has
- * already been accepted: it must never throw back into the fork/restart/send
- * path (a throw there would be misread as a delivery failure and could kill a
- * healthy worker or trigger a duplicate dispatch). If the session write fails,
- * roll the in-memory stamp back to the last durable value so memory and disk
- * agree; the live `ds.initConfig` still records the mode actually delivered for
- * in-process fallbacks, while a later daemon restart uses the rolled-back
- * durable value.
+ * The mode a daemon restart / cold refork may safely use for this session: the
+ * last confirmed authority merged with any still-unconfirmed dispatch intent.
+ * The merge is fail-closed toward the stricter mode, so a write failure or an
+ * undelivered permissive init can never resurrect an older yolo authority.
  */
-export function commitAdoptedQoderStartupMode(
+export function sessionQoderStartupAuthority(
   ds: DaemonSession,
-  mode: import('../services/qoder-permission-mode.js').QoderPermissionMode | null | undefined,
-): void {
-  const next = mode ?? undefined;
-  const previous = ds.session.qoderStartupMode;
-  if (previous === next) return;
-  ds.session.qoderStartupMode = next;
+): import('../services/qoder-permission-mode.js').QoderPermissionMode | undefined {
+  return mergeQoderStartupAuthority(ds.session.qoderStartupMode, ds.session.qoderStartupModePending);
+}
+
+function persistQoderSessionBestEffort(ds: DaemonSession, what: string): void {
   try {
     sessionStore.updateSession(ds.session);
   } catch (error) {
-    ds.session.qoderStartupMode = previous;
+    // Durability sidecar only; never throw into an already-accepted delivery.
     logger.warn(
-      `[${tag(ds)}] Failed to persist adopted Qoder startup mode `
-      + `(${String(next)}); kept previous durable mode ${String(previous)}: `
+      `[${tag(ds)}] Failed to persist Qoder startup-mode ${what}: `
       + `${error instanceof Error ? error.message : String(error)}`,
     );
   }
 }
 
 /**
+ * Stage the mode about to be dispatched as a durable `pending` intent BEFORE the
+ * IPC send. This is the safety net for a later confirmation-write failure or a
+ * daemon restart in the acceptance window: the pending value is never trusted as
+ * a raw launch authority — {@link sessionQoderStartupAuthority} merges it toward
+ * the stricter mode. Best-effort and never throws into the dispatch path.
+ */
+export function stageQoderStartupModeIntent(
+  ds: DaemonSession,
+  mode: import('../services/qoder-permission-mode.js').QoderPermissionMode | null | undefined,
+): void {
+  const pending = mode ?? undefined;
+  if (ds.session.qoderStartupModePending === pending) return;
+  ds.session.qoderStartupModePending = pending;
+  persistQoderSessionBestEffort(ds, 'pending intent');
+}
+
+/**
+ * Promote a dispatched mode to the CONFIRMED authority at the real delivery
+ * boundary (worker receipt / accepted restart / accepted parked message).
+ * `null`/undefined clears the stamp.
+ *
+ * On a session-write failure we must NOT roll back to the previous authority:
+ * that can be the older, less-safe yolo the new adoption just replaced (Kimi R14
+ * P2-1). Keep the new value in memory and retain it as `pending` so a restart
+ * still resolves to the stricter intent. Never throws into the delivery path.
+ */
+export function confirmAdoptedQoderStartupMode(
+  ds: DaemonSession,
+  mode?: import('../services/qoder-permission-mode.js').QoderPermissionMode | null,
+): void {
+  const next = (mode === undefined ? ds.session.qoderStartupModePending : mode) ?? undefined;
+  if (ds.session.qoderStartupMode === next && ds.session.qoderStartupModePending === undefined) return;
+  ds.session.qoderStartupMode = next;
+  ds.session.qoderStartupModePending = undefined;
+  try {
+    sessionStore.updateSession(ds.session);
+  } catch (error) {
+    ds.session.qoderStartupMode = next;
+    ds.session.qoderStartupModePending = next;
+    logger.warn(
+      `[${tag(ds)}] Failed to confirm adopted Qoder startup mode `
+      + `(${String(next)}); retained it as pending: `
+      + `${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+/**
+ * Drop an unconfirmed intent when its dispatch is terminally abandoned (delivery
+ * failed after retries, or a generation/admission guard prevented the send).
+ * The last confirmed authority is left untouched. Best-effort.
+ */
+export function discardQoderStartupModeIntent(ds: DaemonSession): void {
+  if (ds.session.qoderStartupModePending === undefined) return;
+  ds.session.qoderStartupModePending = undefined;
+  persistQoderSessionBestEffort(ds, 'intent discard');
+}
+
+/**
+ * Compatibility alias for the receipt/accepted-delivery confirmation point.
+ * New call sites should use {@link confirmAdoptedQoderStartupMode}.
+ */
+export function commitAdoptedQoderStartupMode(
+  ds: DaemonSession,
+  mode: import('../services/qoder-permission-mode.js').QoderPermissionMode | null | undefined,
+): void {
+  confirmAdoptedQoderStartupMode(ds, mode ?? null);
+}
+
+/**
+ * Stage the Qoder patch of an about-to-be-sent crash-parked message as a
+ * durable pending intent (safety net before the send / confirm write).
+ */
+export function stageParkedQoderLaunchIntent(ds: DaemonSession): void {
+  const patch = latestQoderLaunchPatchForRespawn(ds);
+  if (Object.prototype.hasOwnProperty.call(patch, 'qoderPermissionMode')) {
+    stageQoderStartupModeIntent(ds, patch.qoderPermissionMode);
+  }
+}
+
+/**
  * Commit the Qoder launch patch carried by a crash-parked message that was just
  * accepted: mirror it into the daemon init snapshot (same-process fallback) and
- * advance the durable adopted mode. Shared by every parked admission path so no
+ * confirm the durable adopted mode. Shared by every parked admission path so no
  * respawn entry point can leave the durable stamp stale. A patch without the
- * key (non-Qoder / lookup failure) leaves the prior stamp untouched.
+ * key (non-Qoder / lookup failure) leaves the prior stamp untouched. The
+ * caller is responsible for staging the pending intent before the send.
  */
 export function adoptParkedQoderLaunchPatch(ds: DaemonSession): void {
   const patch = latestQoderLaunchPatchForRespawn(ds);
   if (ds.initConfig) applyRespawnConfigPatch(ds.initConfig, patch);
   if (Object.prototype.hasOwnProperty.call(patch, 'qoderPermissionMode')) {
-    commitAdoptedQoderStartupMode(ds, patch.qoderPermissionMode);
+    confirmAdoptedQoderStartupMode(ds, patch.qoderPermissionMode ?? null);
   }
 }
 
@@ -12995,7 +13070,15 @@ export function requestSessionRestart(
           const restartQoderPatch: { qoderPermissionMode?: import('../services/qoder-permission-mode.js').QoderPermissionMode | null; disableCliBypass?: boolean } = restartQoderMode !== undefined
             ? { qoderPermissionMode: restartQoderMode, ...(restartQoderBypass !== undefined ? { disableCliBypass: restartQoderBypass } : {}) }
             : {};
-          const restartSent = ds.worker.send({ type: 'restart', attemptId, ...restartIpcReason(observer.source), ...cwdMove,
+          // Durable fail-closed intent BEFORE the send: if the later confirm
+          // write fails or the daemon restarts in the acceptance window, the
+          // pending mode still merges toward the stricter authority instead of
+          // resurrecting the older, less-safe yolo.
+          if (!opts.topicEffort
+            && Object.prototype.hasOwnProperty.call(restartQoderPatch, 'qoderPermissionMode')) {
+            stageQoderStartupModeIntent(ds, restartQoderPatch.qoderPermissionMode);
+          }
+          ds.worker.send({ type: 'restart', attemptId, ...restartIpcReason(observer.source), ...cwdMove,
             ...(opts.allowUnconfirmedActivationReplay === true ? { allowUnconfirmedActivationReplay: true as const } : {}),
             ...(opts.launchSettingChange ? { launchSettingChange: true as const } : {}),
             ...(opts.topicEffort ? {} : { ...restartEnv, ...pinEffort, ...(opts.preserveClaudeAdvisor ? preservedClaudeAdvisorForRespawn(ds) : latestClaudeAdvisorForRespawn(ds)) }), model, codexModelPinApply,
@@ -13029,15 +13112,16 @@ export function requestSessionRestart(
               ...(restartBypass !== undefined ? { disableCliBypass: restartBypass } : {}),
             });
           }
-          // Advance the durable adopted mode only once the restart IPC was
-          // accepted, so a failed send cannot leave a mode the worker never ran.
-          // Only when the patch actually carried the key (including an explicit
-          // null clear): an absent key means a non-Qoder session or a lookup
-          // failure, where the previous stamp must be preserved rather than
-          // blindly cleared.
-          if (restartSent !== false && !opts.topicEffort
+          // Confirm the durable adopted mode once the restart IPC handoff did
+          // not throw. `send() === false` is backpressure, NOT a rejection (the
+          // transport still owns and may flush the message), so it must not
+          // skip the commit; a thrown send jumps to the catch and leaves the
+          // pending intent fail-closed. Only when the patch carried the key
+          // (including an explicit null clear): an absent key means a
+          // non-Qoder session or a lookup failure, preserving the old stamp.
+          if (!opts.topicEffort
             && Object.prototype.hasOwnProperty.call(restartQoderPatch, 'qoderPermissionMode')) {
-            commitAdoptedQoderStartupMode(ds, restartQoderPatch.qoderPermissionMode);
+            confirmAdoptedQoderStartupMode(ds, restartQoderPatch.qoderPermissionMode ?? null);
           }
           ds.cliStartupFailureReason = undefined;
         } catch (sendError) {
@@ -19855,6 +19939,8 @@ const ORDINARY_IM_MAX_ATTEMPTS = 2;
 type OrdinaryImDelivery = {
   /** Optional cosmetic delivery after this exact input's worker receipt. */
   onInputReceived?: () => void;
+  /** Terminal failure after retries are exhausted (never reached the worker). */
+  onDeliveryFailed?: (reason: string) => void;
   key: string;
   ds: DaemonSession;
   worker: ChildProcess;
@@ -20179,6 +20265,16 @@ function failOrdinaryImDelivery(
 ): void {
   if (pendingOrdinaryImDeliveries.get(record.key) !== record) return;
   clearOrdinaryImDelivery(record);
+  const onDeliveryFailed = record.onDeliveryFailed;
+  if (onDeliveryFailed) {
+    try { onDeliveryFailed(reason); }
+    catch (rollbackErr) {
+      logger.error(
+        `[${tag(record.ds)}] Ordinary delivery failure rollback threw: `
+        + `${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+      );
+    }
+  }
   logger.error(
     `[${tag(record.ds)}] Ordinary IM worker delivery failed `
     + `turn=${record.turnId.substring(0, 16)} generation=${record.workerGeneration} `
@@ -20390,6 +20486,7 @@ function sendOrdinaryImDeliveryTracked(
   message: Extract<DaemonToWorker, { type: 'message' | 'init' }>,
   onIpcDispatchAttempted?: () => void,
   onInputReceived?: () => void,
+  onDeliveryFailed?: (reason: string) => void,
 ): boolean {
   const turnId = message.turnId;
   const worker = ds.worker;
@@ -20412,6 +20509,7 @@ function sendOrdinaryImDeliveryTracked(
     : message;
   const record: OrdinaryImDelivery = {
     ...(onInputReceived ? { onInputReceived } : {}),
+    ...(onDeliveryFailed ? { onDeliveryFailed } : {}),
     key,
     ds,
     worker,
@@ -25181,6 +25279,9 @@ function sendWorkerInputUnmetered(
     return sendWorkerSessionInput(ds, message, { snapshot, onAbort, onIpcDispatched: deliverNotice });
   };
   try {
+    // Stage the parked Qoder intent before the handoff so a failed confirm
+    // write / restart in the window still resolves fail-closed.
+    if (ds.crashDiagnosticParked) stageParkedQoderLaunchIntent(ds);
     if (!performSend()) {
       rollbackAcceptedCodexAppDispatch(
         ds,
@@ -25783,7 +25884,8 @@ export function promoteQueuedActivationTail(
         admittedExecution = controller.admitInput(head.turnId, head.dispatchAttempt);
       }
     }
-    const promotedParkedSent = ds.worker!.send({
+    if (ds.crashDiagnosticParked) stageParkedQoderLaunchIntent(ds);
+    ds.worker!.send({
       type: 'message',
       content: exactInput.content,
       ...(promotedTitlePlan?.nativeTitle ? { nativeSessionTitle: promotedTitlePlan.nativeTitle } : {}),
@@ -25822,7 +25924,8 @@ export function promoteQueuedActivationTail(
       ...(vcMeetingImTurnOrigin ? { vcMeetingImTurnOrigin } : {}),
       ...(admittedExecution ? { sessionCommand: { version: 2 as const, execution: admittedExecution } } : {}),
     } as DaemonToWorker);
-    if (promotedParkedSent !== false && ds.crashDiagnosticParked) {
+    // No throw => transport owns the handoff; false is backpressure, not reject.
+    if (ds.crashDiagnosticParked) {
       adoptParkedQoderLaunchPatch(ds);
     }
     if (ds.session.oncallTraceDir) {
@@ -29525,38 +29628,78 @@ function forkWorkerPrepared(
     const initCallerOpenId = turnCallerOpenIdFor(ds, initMsg.turnId);
     if (initCallerOpenId) initMsg = { ...initMsg, turnCallerOpenId: initCallerOpenId };
   }
+  // Roll back the pre-delivery daemon snapshot when this fork's init never
+  // reached the worker. Generation/identity-guarded so a newer fork that now
+  // owns ds.initConfig is never clobbered. The pending Qoder intent is dropped
+  // too; the last confirmed authority remains and the safety merge is fail-closed.
+  const rollbackUndeliveredForkInit = (): void => {
+    // A newer fork may already own ds.initConfig and its own pending intent;
+    // never clobber that generation. Only roll back when this fork is current.
+    if (ds.worker === worker && ds.workerGeneration === workerGeneration) {
+      ds.initConfig = previousInitConfigBeforeFork;
+      discardQoderStartupModeIntent(ds);
+    }
+  };
   if (shouldTrackOrdinaryImDelivery(ds, initMsg)) {
-    if (sendOrdinaryImDeliveryTracked(ds, initMsg, onIpcDispatchAttempted, () =>
+    // Stage the fail-closed intent before dispatch; the CONFIRMED advance happens
+    // only on the worker receipt ACK below, never on the tracked-delivery boolean
+    // (which is also true for a throw-accepted retry or a mere bootstrap queue).
+    stageQoderStartupModeIntent(ds, initMsg.qoderPermissionMode);
+    const trackedAccepted = sendOrdinaryImDeliveryTracked(ds, initMsg, onIpcDispatchAttempted, () => {
+      if (ds.worker === worker && ds.workerGeneration === workerGeneration) {
+        confirmAdoptedQoderStartupMode(ds, initMsg.qoderPermissionMode);
+      }
       deliverMojoNoticesForAcceptedInput(ds, prompt, initAttributionTurnId, initDispatchAttempt,
-        opts.memoryNoticeAudience === 'owner-only'))) {
+        opts.memoryNoticeAudience === 'owner-only');
+    }, () => {
+      rollbackUndeliveredForkInit();
+    });
+    if (trackedAccepted) {
       commitAcceptedInputTitle(ds, initTitlePlan);
-      commitAdoptedQoderStartupMode(ds, initMsg.qoderPermissionMode);
+    } else {
+      // No delivery record was established (bad worker/generation or admission
+      // reject), so no receipt/failure callback will fire: drop the staged intent.
+      discardQoderStartupModeIntent(ds);
     }
   } else {
-    afterWorkerIpcBootstrap(worker, () => {
+    stageQoderStartupModeIntent(ds, initMsg.qoderPermissionMode);
+    const bootstrapArmed = afterWorkerIpcBootstrap(worker, () => {
       if (ds.worker !== worker || ds.workerGeneration !== workerGeneration || !canForkRegisteredSession(ds)) return;
       // Bootstrap may wait while a human stops, supersedes the task, or rebinds
       // the assistant owner. The fork-time admission does not cover this later
       // IPC boundary; never release the old opening prompt into a stale worker.
-      if (!assistantLiveInputAdmission(ds, initAttributionTurnId, { context: 'worker init delivery' })) return;
+      if (!assistantLiveInputAdmission(ds, initAttributionTurnId, { context: 'worker init delivery' })) {
+        rollbackUndeliveredForkInit();
+        return;
+      }
       // A blank worker can still serve a new input, but must not inherit the claim.
       if (!continuationStillAllowed()) delete initMsg.deploymentContinuation;
       onIpcDispatchAttempted?.();
-      const sent = worker.send(initMsg);
+      try {
+        worker.send(initMsg);
+      } catch (sendError) {
+        rollbackUndeliveredForkInit();
+        throw sendError;
+      }
       if (ds.session.oncallTraceDir) {
         rememberOncallTraceDispatch(ds, initMsg.turnId, initMsg.prompt, initMsg.dispatchAttempt);
       }
       // Backpressure is not a refusal: the transport still owns the message.
       if (initAttributionTurnId && ds.worker === worker) acceptQueuedRecoveryReplyCardHandoff(ds, initAttributionTurnId);
-      if (sent !== false && ds.worker === worker) {
-        // Init was accepted by the live worker: only now durably advance the
-        // adopted Qoder mode (a failed/pre-delivery startup must not record it).
-        commitAdoptedQoderStartupMode(ds, initMsg.qoderPermissionMode);
+      if (ds.worker === worker) {
+        // The send handoff did not throw (false is backpressure, not rejection):
+        // this is the real dispatch boundary for the non-tracked init.
+        confirmAdoptedQoderStartupMode(ds, initMsg.qoderPermissionMode);
         deliverMojoNoticesForAcceptedInput(ds, prompt, initAttributionTurnId, initDispatchAttempt,
           opts.memoryNoticeAudience === 'owner-only');
       }
       commitAcceptedInputTitle(ds, initTitlePlan);
+    }, () => {
+      // Worker exited while the init was still queued behind IPC bootstrap: it
+      // was never sent. Roll the snapshot/intent back (Kimi R14 P2-2).
+      rollbackUndeliveredForkInit();
     });
+    if (!bootstrapArmed) rollbackUndeliveredForkInit();
   }
   if (prompt.length > 0) {
     recordAdmittedOrdinaryUserTurn(ds, initAttributionTurnId ?? `admitted-turn-${randomUUID()}`, {
@@ -45428,15 +45571,32 @@ function forkAdoptWorkerUnmetered(
   ds.worker = worker;
   initializeWorkerIpcBootstrap(worker);
   const adoptQoderMode = initMsg.qoderPermissionMode;
-  afterWorkerIpcBootstrap(worker, () => {
+  stageQoderStartupModeIntent(ds, adoptQoderMode);
+  const rollbackUndeliveredAdoptInit = (): void => {
+    if (ds.worker === worker && ds.workerGeneration === workerGeneration) {
+      if (ds.initConfig === initMsg) ds.initConfig = previousInitConfig;
+      discardQoderStartupModeIntent(ds);
+    }
+  };
+  const adoptBootstrapArmed = afterWorkerIpcBootstrap(worker, () => {
     if (ds.worker !== worker || ds.workerGeneration !== workerGeneration || !canForkRegisteredSession(ds)) return;
     opts?.onIpcDispatchAttempted?.();
-    const sent = worker.send(initMsg);
-    if (sent !== false) commitAdoptedQoderStartupMode(ds, adoptQoderMode);
+    try {
+      worker.send(initMsg);
+    } catch (sendError) {
+      rollbackUndeliveredAdoptInit();
+      throw sendError;
+    }
+    // No throw => handoff accepted; send()===false is backpressure, not reject.
+    confirmAdoptedQoderStartupMode(ds, adoptQoderMode);
     if (initMsg.type === 'init' && ds.session.oncallTraceDir) {
       rememberOncallTraceDispatch(ds, initMsg.turnId, initMsg.prompt, initMsg.dispatchAttempt);
     }
+  }, () => {
+    // Worker exited while the adopt init was queued behind IPC bootstrap.
+    rollbackUndeliveredAdoptInit();
   });
+  if (!adoptBootstrapArmed) rollbackUndeliveredAdoptInit();
   } catch (err) {
     if (ds.initConfig === initMsg) ds.initConfig = previousInitConfig;
     if (ds.worker === worker) ds.worker = null;

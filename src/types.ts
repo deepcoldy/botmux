@@ -1587,6 +1587,13 @@ export interface Session {
    *  does not reset a CLI-pinned session to legacy yolo. Distinct from qoderMode
    *  (runtime /mode override). */
   qoderStartupMode?: import('./services/qoder-permission-mode.js').QoderPermissionMode;
+  /** Qoder startup mode staged for a dispatch that has not yet been confirmed by
+   *  the worker receipt/restart acceptance. Fail-closed: when present, recovery
+   *  resolves the stricter of this intent and the last confirmed
+   *  {@link qoderStartupMode}, so an undelivered or unconfirmed more-permissive
+   *  (e.g. yolo) intent can never become the recovery authority. Cleared once
+   *  the adoption is durably confirmed. */
+  qoderStartupModePending?: import('./services/qoder-permission-mode.js').QoderPermissionMode;
   /** Last explicit preference edit, only recorded while terminal writeback is enabled. */
   terminalEffortPreferenceEdit?: { atMs: number; source: 'explicit' | 'terminal'; requestedAtMs?: number; enableEpoch?: number; nativeSessionId?: string; nativeModel?: string; nativeEffort?: string; nativeSnapshotHash?: string };
   /** Codex service tier frozen at session creation; legacy missing means inherit. */

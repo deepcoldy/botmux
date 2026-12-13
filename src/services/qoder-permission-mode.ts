@@ -153,3 +153,44 @@ export function reconcilePersistedQoderPermissionMode(
   if (!isQoderPermissionModeAllowed(normalized, disableCliBypass)) return { kind: 'unset' };
   return { kind: 'mode', mode: normalized };
 }
+
+/**
+ * Autonomy/permissiveness ordering for the uncertain-adoption merge. Lower is
+ * stricter. `yolo` (bypass every approval) is unambiguously the least safe and
+ * must never win an uncertainty merge over any non-bypass mode. The middle
+ * ordering is conservative: when two non-yolo authorities conflict during a
+ * pending adoption, resolving to the stricter one is fail-closed (it may ask
+ * more than the last confirmed mode, never fewer).
+ */
+const QODER_MODE_STRICTNESS_RANK: Record<QoderPermissionMode, number> = {
+  default: 0,
+  dontAsk: 1,
+  acceptEdits: 2,
+  auto: 3,
+  yolo: 4,
+};
+
+/**
+ * Resolve the durable recovery authority when an adoption may be unconfirmed.
+ *
+ * `confirmed` is the last receipt-confirmed mode; `pending` is a mode staged for
+ * a dispatch whose confirmation did not durably land (write failure, backpressure
+ * uncertainty, queued/aborted init). While a pending intent exists, recovery must
+ * not loosen safety: return the stricter of the two. This makes both directions
+ * safe:
+ *   - confirmed=yolo, pending=acceptEdits (safer restart accepted but confirm
+ *     write failed) -> acceptEdits (never regress to the older yolo);
+ *   - confirmed=acceptEdits, pending=yolo (undelivered permissive init) ->
+ *     acceptEdits (never promote an unconfirmed yolo).
+ * When there is no pending intent the confirmed authority is returned verbatim.
+ */
+export function mergeQoderStartupAuthority(
+  confirmed: QoderPermissionMode | null | undefined,
+  pending: QoderPermissionMode | null | undefined,
+): QoderPermissionMode | undefined {
+  const c = confirmed ?? undefined;
+  const p = pending ?? undefined;
+  if (p === undefined) return c;
+  if (c === undefined) return p;
+  return QODER_MODE_STRICTNESS_RANK[p] <= QODER_MODE_STRICTNESS_RANK[c] ? p : c;
+}

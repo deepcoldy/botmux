@@ -20,6 +20,7 @@ import {
   isSessionEffortChangeInFlight,
   requestSessionRestart,
   restorePersistedQoderModeIfNeeded,
+  sessionQoderStartupAuthority,
   setActiveSessionsRegistry,
   updateQoderMode,
 } from '../src/core/worker-pool.js';
@@ -921,6 +922,64 @@ describe('worker-pool updateQoderMode, persistence, SSE sync, /mode command & /s
       expect(ds.session.qoderStartupMode).toBe('acceptEdits');
       // ...and durably persisted to the real SQLite session row.
       expect(store.getSessionFresh(ds.session.sessionId)?.qoderStartupMode).toBe('acceptEdits');
+    } finally {
+      setActiveSessionsRegistry(undefined);
+    }
+  });
+
+  it('R14 P2-1: a failed confirm write never rolls a safer accepted mode back to old yolo', () => {
+    bot.qoderPermissionMode = 'acceptEdits';
+    const { ds, worker, rootId } = makeQoderSession();
+    ds.session.qoderStartupMode = 'yolo';
+    store.updateSession(ds.session);
+    worker.connected = true; worker.pid = 12345;
+    worker.stdout = new EventEmitter(); worker.stderr = new EventEmitter();
+    initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'), getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1, closeSession: vi.fn(),
+    } as any);
+    setActiveSessionsRegistry(new Map([[sessionKey(rootId, app), ds]]));
+    const realUpdate = store.updateSession.bind(store);
+    vi.spyOn(store, 'updateSession').mockImplementation((s: any) => {
+      // Fail only the confirm write that promotes confirmed -> acceptEdits.
+      if (s && s.qoderStartupMode === 'acceptEdits' && s.qoderStartupModePending === undefined) {
+        throw new Error('injected_sqlite_busy');
+      }
+      return realUpdate(s);
+    });
+    try {
+      __testOnly_setupWorkerHandlers(ds, worker);
+      requestSessionRestart(ds, { source: 'slash', notify: vi.fn() })!;
+      // In-memory authority stays the safer mode (no yolo rollback).
+      expect(ds.session.qoderStartupMode).toBe('acceptEdits');
+      // Simulate daemon restart: reload the row from SQLite and drop initConfig.
+      const fresh = store.getSessionFresh(ds.session.sessionId)!;
+      expect(sessionQoderStartupAuthority({ session: fresh } as any)).toBe('acceptEdits');
+    } finally {
+      setActiveSessionsRegistry(undefined);
+    }
+  });
+
+  it('R14 P2-1: send()===false backpressure still commits the accepted safer mode', () => {
+    bot.qoderPermissionMode = 'acceptEdits';
+    const { ds, worker, rootId } = makeQoderSession();
+    ds.session.qoderStartupMode = 'yolo';
+    store.updateSession(ds.session);
+    worker.connected = true; worker.pid = 12345;
+    worker.stdout = new EventEmitter(); worker.stderr = new EventEmitter();
+    worker.send.mockImplementation(() => false); // backpressure, not rejection
+    initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'), getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1, closeSession: vi.fn(),
+    } as any);
+    setActiveSessionsRegistry(new Map([[sessionKey(rootId, app), ds]]));
+    try {
+      __testOnly_setupWorkerHandlers(ds, worker);
+      requestSessionRestart(ds, { source: 'slash', notify: vi.fn() })!;
+      expect(ds.session.qoderStartupMode).toBe('acceptEdits');
+      const fresh = store.getSessionFresh(ds.session.sessionId)!;
+      expect(fresh.qoderStartupMode).toBe('acceptEdits');
+      expect(sessionQoderStartupAuthority({ session: fresh } as any)).toBe('acceptEdits');
     } finally {
       setActiveSessionsRegistry(undefined);
     }
