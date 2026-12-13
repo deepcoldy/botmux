@@ -466,6 +466,105 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
     expectClean(win);
   });
 
+  it('RolesPage profile save: a late response for the previous bot must not overwrite the current bot baseline', async () => {
+    const BOT1 = 'cli_bot_1';
+    const BOT2 = 'cli_bot_2';
+    const PROFILE = 'team-default';
+    const win = createFakeWindow('#/roles/profile');
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('window', win);
+    vi.stubGlobal('location', win.location);
+    vi.stubGlobal('history', win.history);
+    vi.stubGlobal('document', { hidden: false, documentElement: { lang: '' }, addEventListener() {}, removeEventListener() {} });
+
+    const entryContent: Record<string, string> = {
+      [BOT1]: 'profile bot1 saved',
+      [BOT2]: 'profile bot2 saved',
+    };
+    let resolveBot1Put: ((r: Response) => void) | undefined;
+    const bot1Put = new Promise<Response>(resolve => { resolveBot1Put = resolve; });
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === '/api/groups') {
+        return Response.json({ chats: [], bots: [{ larkAppId: BOT1, botName: 'Bot 1' }, { larkAppId: BOT2, botName: 'Bot 2' }] });
+      }
+      if (url === '/api/role-profiles') {
+        return Response.json({ profiles: [{ profileId: PROFILE, botCount: 2, updatedAt: '2026-12-13T08:00:00Z' }] });
+      }
+      if (url === `/api/role-profiles/${PROFILE}`) {
+        return Response.json({
+          entries: [
+            { profileId: PROFILE, larkAppId: BOT1, content: entryContent[BOT1], updatedAt: '2026-12-13T08:00:00Z' },
+            { profileId: PROFILE, larkAppId: BOT2, content: entryContent[BOT2], updatedAt: '2026-12-13T08:00:00Z' },
+          ],
+        });
+      }
+      if (url === `/api/role-profiles/${PROFILE}/${BOT1}`) {
+        if (init?.method === 'PUT') return bot1Put;
+        return Response.json({ profileId: PROFILE, larkAppId: BOT1, content: entryContent[BOT1] });
+      }
+      if (url === `/api/role-profiles/${PROFILE}/${BOT2}`) {
+        return Response.json({ profileId: PROFILE, larkAppId: BOT2, content: entryContent[BOT2] });
+      }
+      return Response.json({ roles: [], profiles: [] });
+    }));
+
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(
+        Fragment,
+        null,
+        createElement(RolesPage, { tab: 'profiles' }),
+        createElement(ConfirmModalRoot),
+      ));
+    });
+    await flushMicrotasks();
+
+    const root = renderer!.root;
+    await act(async () => { root.find(node => node.props?.['data-profile-id'] === PROFILE).props.onClick(); });
+    await flushMicrotasks();
+    await act(async () => { root.find(node => node.props?.['data-profile-bot-id'] === BOT1).props.onClick(); });
+    await flushMicrotasks();
+
+    const profileTextarea = () => root.findByProps({ id: 'roles-profile-textarea' });
+    expect(profileTextarea().props.value).toBe('profile bot1 saved');
+
+    // Edit Bot A and start a save whose PUT stays pending.
+    await act(async () => {
+      profileTextarea().props.onChange({ target: { value: 'shared draft' } });
+    });
+    expectGuarded(win);
+    await act(async () => {
+      root.findByProps({ id: 'roles-profile-save' }).props.onClick();
+    });
+    await flushMicrotasks();
+    expect(typeof resolveBot1Put).toBe('function');
+
+    // Switch to Bot B through the discard confirm while A's save is in flight.
+    await act(async () => {
+      root.find(node => node.props?.['data-profile-bot-id'] === BOT2).props.onClick();
+    });
+    expect(dialogOf(root).props['aria-labelledby']).toBeDefined();
+    await act(async () => { clickDialogConfirm(root); });
+    await flushMicrotasks();
+    expect(profileTextarea().props.value).toBe('profile bot2 saved');
+
+    // Edit B to the same text A saved; B must stay dirty relative to its own baseline.
+    await act(async () => {
+      profileTextarea().props.onChange({ target: { value: 'shared draft' } });
+    });
+    expectGuarded(win);
+
+    // A's late save response lands after the selection moved.
+    await act(async () => {
+      resolveBot1Put!(Response.json({ ok: true }));
+    });
+    await flushMicrotasks(8);
+
+    // The stale A response must not rewrite B's baseline and clear B's guard.
+    expect(profileTextarea().props.value).toBe('shared draft');
+    expectGuarded(win);
+  });
+
   it('CustomizationPage guards prompt fragment and built-in skill drafts across stage/locale switches and clears on cancel/save', async () => {
     const win = createFakeWindow('#/customization');
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);

@@ -756,17 +756,24 @@ export function RolesPage(props: { tab: RolesTab }) {
   }
 
   async function handleSaveProfileEntry(): Promise<void> {
-    if (!selectedProfileId || !selectedProfileBotId) return;
+    const profileId = selectedProfileId;
+    const botId = selectedProfileBotId;
+    if (!profileId || !botId) return;
+    // Bind to the selection at save start. If the user switches profile/bot
+    // while the PUT is in flight, a late response must not write this row's
+    // baseline or entries into the new editor: the switch already loaded the
+    // new row's own baseline. The serial is bumped by every selection change.
+    const serial = profileSelectSerial.current;
+    const savedContent = profileEditingContent;
     setProfileSaving(true);
     try {
-      const savedContent = profileEditingContent;
-      const ok = await saveProfileEntry(selectedProfileId, selectedProfileBotId, savedContent);
-      if (!alive.current) return;
+      const ok = await saveProfileEntry(profileId, botId, savedContent);
+      if (!alive.current || serial !== profileSelectSerial.current) return;
       if (ok) setProfileSavedContent(savedContent);
       const nextProfiles = await refreshProfiles();
-      if (!alive.current) return;
-      const entries = await loadProfileEntries(selectedProfileId);
-      if (!alive.current) return;
+      if (!alive.current || serial !== profileSelectSerial.current) return;
+      const entries = await loadProfileEntries(profileId);
+      if (!alive.current || serial !== profileSelectSerial.current) return;
       setProfileEntries(entries);
       void refreshRoleContext(groups, nextProfiles);
       flash(setProfileFlash, ok ? tr('roles.saved') : tr('roles.saveFailed'), !ok);
