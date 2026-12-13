@@ -1410,6 +1410,7 @@ describe('transferSession', () => {
 
     expect(replacement.send).toHaveBeenCalledWith({
       type: 'raw_input',
+      queueHandoffId: expect.any(String),
       content: '/goal ship it',
       turnId: 'turn-goal',
       followUpContent: undefined,

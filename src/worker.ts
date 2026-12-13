@@ -30480,7 +30480,7 @@ async function runAdoptMessageForCapturedGeneration(
  * while retaining that turn's caller. */
 async function admitAdoptMessage(item: PendingCliInput): Promise<void> {
   if (!(typeof item.enqueuedAt === 'number' && Number.isFinite(item.enqueuedAt) && item.enqueuedAt >= 0)) {
-    item = { ...item, enqueuedAt: Date.now() };
+    item.enqueuedAt = Date.now();
   }
   // A callerless follow-up must not adopt a live continuation's authority when
   // cross-principal isolation is off. Freeze the serial marker onto the durable

@@ -28102,11 +28102,27 @@ function forkWorkerPrepared(
       const previous = ds.session.queuedActivationTurnId === openingTurnId
         ? ds.session.queuedActivationInput
         : ds.session.queuedActivationTail?.find(entry => entry.turnId === openingTurnId)?.cliInput;
-      if (previous && JSON.stringify(previous) !== JSON.stringify(promptPayload)) {
-        throw new Error('Shared opening turn payload changed');
+      if (previous) {
+        // enqueuedAt is queue telemetry, not opening semantics. Retries may
+        // rebuild it (or omit it), but every content/authority/steer/sidecar
+        // field remains under the strict shared-opening drift guard. Replay
+        // rereads the durable head, so the original wait time stays authoritative.
+        const previousComparable = { ...previous };
+        const promptComparable = { ...promptPayload };
+        delete previousComparable.enqueuedAt;
+        delete promptComparable.enqueuedAt;
+        // Preserve JSON's legacy omission of undefined optional fields, but do
+        // not treat top-level/nested key insertion order as semantic drift.
+        if (!isDeepStrictEqual(
+          JSON.parse(JSON.stringify(previousComparable)),
+          JSON.parse(JSON.stringify(promptComparable)),
+        )) {
+          throw new Error('Shared opening turn payload changed');
+        }
       }
       if (!previous) admitQueuedActivationTail(ds, {
         userPrompt: prompt, cliInput: promptPayload, turnId: openingTurnId,
+        ...(initEnqueuedAt !== undefined ? { enqueuedAt: initEnqueuedAt } : {}),
         ...(initDispatchAttempt !== undefined ? { dispatchAttempt: initDispatchAttempt } : {}),
       }, undefined, { codexAppInputGateFrozen: initCodexAppInputGateFrozen });
     }
