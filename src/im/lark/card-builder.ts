@@ -55,10 +55,7 @@ import {
   type RemoteRunnerTurnTodos,
 } from '../../adapters/backend/remote-runner-protocol.js';
 import { remoteReopenHint, type RemoteReopenPlace } from '../../core/remote-runner-reopen.js';
-import { isLocalAddressUrl, sanitizeLocalAddressText } from './local-address-policy.js';
-
-const PROSE_URL_RE = /https?:\/\/[^\s<>"'`，。、；！？()\[\]{}]+/gi;
-const PROSE_URL_TRAILING_PUNCT = /[.,;:!?。，；：！？'")\]]+$/;
+import { isLocalAddressUrl, redactLocalEndpointSpans, sanitizeLocalAddressText } from './local-address-policy.js';
 
 function escapeRegExpLiteral(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -83,11 +80,10 @@ function sanitizeCardLocalProse(
     );
     out = out.replace(dirRe, () => internalFileLabel);
   }
-  out = out.replace(PROSE_URL_RE, token => {
-    const trailing = token.match(PROSE_URL_TRAILING_PUNCT)?.[0] ?? '';
-    const candidate = trailing ? token.slice(0, -trailing.length) : token;
-    return isLocalAddressUrl(candidate) ? `${internalFileLabel}${trailing}` : token;
-  });
+  // Whole-span endpoint redaction: bracket-IPv6 / parenthesized URLs, non-http
+  // schemes (ssh://…), and bare private endpoints must be removed together with
+  // any query token, not truncated at the first delimiter.
+  out = redactLocalEndpointSpans(out, internalFileLabel);
   if (opts.sessionId && opts.sessionId.length >= 6 && out.includes(opts.sessionId)) {
     const sidRe = new RegExp(
       `(?<![A-Za-z0-9_-])${escapeRegExpLiteral(opts.sessionId)}(?![A-Za-z0-9_-])`,

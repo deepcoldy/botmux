@@ -648,6 +648,8 @@ function isPrivateOrLocalHostname(rawHost: string): boolean {
   if (!host) return true;
   if (host === 'localhost' || host.endsWith('.localhost')
     || host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.lan')
+    // RFC 8375 special-use home network domain (and its subdomains).
+    || host === 'home.arpa' || host.endsWith('.home.arpa')
     || host === '0.0.0.0' || host === '::' || host === '::1') {
     return true;
   }
@@ -687,6 +689,61 @@ export function isLocalAddressUrl(value: string, localHosts?: readonly string[])
     return true;
   }
   return false;
+}
+
+// A full `scheme://…` span. Unlike a http(s)-only tokenizer this keeps bracket
+// IPv6 authorities (`http://[fd00::1]:8800/…`) and parentheses/brackets that
+// can occur in a path or query (`/s/(x)?viewToken=…`) inside ONE span, so a
+// local endpoint is replaced whole instead of truncating the prefix and leaving
+// the capability token behind.
+const ENDPOINT_URL_SPAN_RE = /[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`，。、；！？]+/gi;
+// Scheme-less endpoints: private/loopback IPv4, bracketed IPv6, or hosts with a
+// definitive local suffix. A bare `word:port` is intentionally NOT matched so
+// ordinary prose like `status:500` is not redacted.
+const BARE_ENDPOINT_SPAN_RE = new RegExp(
+  '(?<![\\w.])(?:'
+  + '\\[[0-9a-fA-F:]+(?:%[\\w.-]+)?\\](?::\\d{1,5})?'
+  + '|(?:\\d{1,3}\\.){3}\\d{1,3}(?::\\d{1,5})?'
+  + '|(?:localhost|home\\.arpa|(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+(?:local|internal|lan|home\\.arpa))(?::\\d{1,5})?'
+  + ')(?:[/?#][^\\s<>"\'`，。、；！？]*)?',
+  'gi',
+);
+const ENDPOINT_TRAILING_PUNCT_RE = /[.,;:!?。，；：！？'")\]\}）】]+$/;
+
+function bareEndpointIsLocal(span: string): boolean {
+  const core = span.replace(ENDPOINT_TRAILING_PUNCT_RE, '');
+  const authority = core.split(/[/?#]/)[0] ?? '';
+  if (authority.startsWith('[')) {
+    const bracket = /^\[([^\]]+)\]/.exec(authority);
+    // Malformed bracketed literal: fail closed for a privacy redaction.
+    return bracket ? isPrivateOrLocalHostname(bracket[1]!) : true;
+  }
+  const portColon = authority.lastIndexOf(':');
+  const host = portColon >= 0 && /^\d{1,5}$/.test(authority.slice(portColon + 1))
+    ? authority.slice(0, portColon)
+    : authority;
+  return isPrivateOrLocalHostname(host);
+}
+
+function redactSpan(whole: string, isLocal: (core: string) => boolean, replacement: string): string {
+  const trailing = whole.match(ENDPOINT_TRAILING_PUNCT_RE)?.[0] ?? '';
+  const core = trailing ? whole.slice(0, whole.length - trailing.length) : whole;
+  return isLocal(core) ? `${replacement}${trailing}` : whole;
+}
+
+/**
+ * Replace every local/private endpoint span in free prose with `replacement`.
+ * Covers any `scheme://` URL (http/https/ssh/…) including bracketed IPv6 and
+ * parenthesized paths/queries, plus scheme-less private IP endpoints and
+ * definitive local-suffix hosts. Public endpoints are left untouched. Used by
+ * card prose scrubbing when `hideLocalAddresses` is enabled.
+ */
+export function redactLocalEndpointSpans(text: string, replacement: string): string {
+  if (!text) return text;
+  const withUrls = text.replace(ENDPOINT_URL_SPAN_RE, whole =>
+    redactSpan(whole, core => isLocalAddressUrl(core), replacement));
+  return withUrls.replace(BARE_ENDPOINT_SPAN_RE, whole =>
+    redactSpan(whole, bareEndpointIsLocal, replacement));
 }
 
 /** Card link fields of a body that point at this machine. A body the host

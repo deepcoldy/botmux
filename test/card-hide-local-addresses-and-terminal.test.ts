@@ -17,7 +17,8 @@ import {
   type RecoveryFailedCardOpts,
   type TurnFailedCardOpts,
 } from '../src/im/lark/card-builder.js';
-import { isLocalAddressUrl } from '../src/im/lark/local-address-policy.js';
+import { isLocalAddressUrl, redactLocalEndpointSpans } from '../src/im/lark/local-address-policy.js';
+import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import type { OrdinaryRecoveryNoticeRecord } from '../src/services/ordinary-recovery-notice.js';
 import type { Session } from '../src/types.js';
 
@@ -606,5 +607,119 @@ describe('hideLocalAddresses: true', () => {
     expect(recoveryLocalHidden).not.toContain(LOCAL_WORKDIR);
     expect(extractActions(recoveryLocalHidden).some(a => a.multi_url)).toBe(false);
     expect(extractActions(recoveryLocalHidden).some(a => a.value?.action === 'retry_recovery_turn')).toBe(true);
+  });
+});
+
+describe('R1 review regressions: whole-span endpoint redaction and .home.arpa', () => {
+  // Alphanumeric only so markdown escaping cannot hide a leaked token.
+  const SECRET = 'R1TOKEN0123456789ABCDEF';
+  const SID = 'sess-r1-regression-77';
+
+  it('redacts bracket-IPv6, parenthesized-path, non-http and bare private endpoints through the turn-failed card', () => {
+    const reasons = [
+      `see http://[fd00::1]:8800/s/${SID}?viewToken=${SECRET} now`,
+      `see http://[fe80::1]:8800/s/${SID}?viewToken=${SECRET} now`,
+      `(see http://192.168.1.50:8800/s/${SID}?a=(1)&viewToken=${SECRET})`,
+      `http://192.168.1.50:8800/s/${SID}/(path)?viewToken=${SECRET} tail`,
+      `connect to 10.0.0.2:8800 and retry`,
+      `ssh://10.0.0.2:22/home/alice then exit`,
+      `endpoint 172.16.4.5:9000/debug?viewToken=${SECRET}`,
+    ];
+    const leakedLiterals = ['fd00::1', 'fe80::1', '192.168.1.50', '10.0.0.2', '172.16.4.5', SECRET, 'viewToken'];
+    for (const locale of ['en', 'zh'] as const) {
+      for (const reason of reasons) {
+        const cardJson = buildTurnFailedCard({
+          rootId: 'om_root',
+          sessionId: SID,
+          cliId: 'claude-code',
+          cliName: 'Claude',
+          status: 'failed',
+          errorCode: 'cli_exit',
+          reason,
+          retryOffer: 'caveated',
+          retryTurnId: 'turn-r1',
+          hideLocalAddresses: true,
+          workingDir: LOCAL_WORKDIR,
+          locale,
+        });
+        const md = extractMarkdown(cardJson);
+        for (const literal of leakedLiterals) {
+          expect(md, `${locale} reason=${reason} literal=${literal}`).not.toContain(literal);
+        }
+        expect(cardJson).not.toContain(SECRET);
+        // Retry action remains.
+        expect(extractActions(cardJson).some(a => a.value?.action === 'retry_turn')).toBe(true);
+      }
+    }
+  });
+
+  it('redacts the same spans through the recovery-failed card task field', () => {
+    const task = `Open http://[fd00::1]:8800/s/${SID}?viewToken=${SECRET} and ssh://10.0.0.9:22`;
+    const cardJson = buildRecoveryFailedCard({
+      rootId: 'om_root',
+      sessionId: SID,
+      cliId: 'claude-code',
+      cliName: 'Claude',
+      logicalTurnId: 'om_turn_r1',
+      causeKey: 'card.recovery_failed.cause.provider_server_error',
+      outcomeKey: 'card.recovery_failed.outcome.exhausted',
+      continuations: 1,
+      errorCodes: ['provider_server_error'],
+      task,
+      retry: { kind: 'available' },
+      hideLocalAddresses: true,
+      workingDir: LOCAL_WORKDIR,
+      locale: 'zh',
+    });
+    const md = extractMarkdown(cardJson);
+    expect(md).not.toContain('fd00::1');
+    expect(md).not.toContain('10.0.0.9');
+    expect(cardJson).not.toContain(SECRET);
+  });
+
+  it('keeps public endpoints and ordinary prose intact while hiding local spans', () => {
+    const publicText = 'see https://github.com/org/repo/pull/123 and status:500 / error:429, plus 8.8.8.8:53';
+    expect(redactLocalEndpointSpans(publicText, '[internal]')).toBe(publicText);
+    const localText = 'ssh://10.0.0.2:22 and 192.168.1.1:8080 and http://[fd00::1]:1/x?viewToken=z';
+    const redacted = redactLocalEndpointSpans(localText, '[internal]');
+    expect(redacted).not.toContain('10.0.0.2');
+    expect(redacted).not.toContain('192.168.1.1');
+    expect(redacted).not.toContain('fd00::1');
+    expect(redacted).not.toContain('viewToken');
+    expect(redacted).toContain('[internal]');
+  });
+
+  it('classifies RFC 8375 .home.arpa (and subdomains) as local but not look-alike public domains', () => {
+    for (const url of [
+      `http://term.home.arpa:8800/s/${SID}?viewToken=${SECRET}`,
+      'http://home.arpa:8800/',
+      'http://a.b.home.arpa:8443/',
+    ]) {
+      expect(isLocalAddressUrl(url), url).toBe(true);
+    }
+    expect(isLocalAddressUrl('http://home.arpa.evil.com/')).toBe(false);
+    expect(isLocalAddressUrl('https://example.com/home.arpa')).toBe(false);
+  });
+
+  it('drops the viewToken terminal button for a real WEB_EXTERNAL_HOST=*.home.arpa buildTerminalUrl chain', () => {
+    // Fresh process so config reads WEB_EXTERNAL_HOST at module load; the helper
+    // resolves the right runner for both Node/tsx and Bun.
+    const source = [
+      "process.env.WEB_EXTERNAL_HOST = 'term.home.arpa';",
+      "process.env.BOTMUX_PUBLIC_URL = '';",
+      "const { buildTerminalUrl } = await import('./src/core/terminal-url.js');",
+      "const { buildTurnFailedCard } = await import('./src/im/lark/card-builder.js');",
+      "const url = buildTerminalUrl({ session: { sessionId: 'sess-homearpa-123' }, workerPort: 8800, workerToken: null, workerCardViewToken: 'HOMEARPATOKEN0123456789' });",
+      "const card = buildTurnFailedCard({ rootId: 'r', sessionId: 'sess-homearpa-123', cliId: 'claude-code', cliName: 'Claude', status: 'failed', errorCode: 'x', terminalUrl: url, hideLocalAddresses: true, locale: 'en' });",
+      "process.stdout.write('@@R@@' + JSON.stringify({ url, hasToken: card.includes('HOMEARPATOKEN0123456789'), hasMultiUrl: card.includes('multi_url') }));",
+    ].join('\n');
+    const res = spawnSyncTsEvalWithRepoImports(source, { cwd: process.cwd(), encoding: 'utf8', timeout: 90_000 });
+    expect(res.status, `child stderr: ${res.stderr}`).toBe(0);
+    const match = /@@R@@(\{.*\})/.exec(res.stdout ?? '');
+    expect(match, `missing result marker; stdout=${res.stdout}`).not.toBeNull();
+    const out = JSON.parse(match![1]!) as { url: string; hasToken: boolean; hasMultiUrl: boolean };
+    expect(out.url).toContain('term.home.arpa');
+    expect(out.hasToken).toBe(false);
+    expect(out.hasMultiUrl).toBe(false);
   });
 });
