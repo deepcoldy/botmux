@@ -22604,10 +22604,14 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     // a control-free list (oversized question/option set): text replies are then
     // rejected and the card is unanswerable. Uses the same renderer as the daemon.
     const { askClickOnlyCardInteractive } = await import('./im/lark/ask-card.js');
-    const guardQuestions = (body.questions as import('./core/ask-types.js').AskQuestion[] | undefined)
-      ?? (body.options
-        ? [{ prompt: body.prompt as string, options: body.options as import('./core/ask-types.js').AskOption[], multiSelect: false }]
-        : undefined);
+    // Mirror the questions the body above sends (questions-file, explicit
+    // questions[], or the legacy options+prompt normalized by the daemon).
+    const guardQuestions: import('./core/ask-types.js').AskQuestion[] | undefined = questions
+      ?? ((multiSelect || disableCustom)
+        ? [{ prompt, options: options ?? [], multiSelect, ...(disableCustom ? { allowCustom: false as const } : {}) }]
+        : options
+          ? [{ prompt, options, multiSelect: false }]
+          : undefined);
     if (guardQuestions && !askClickOnlyCardInteractive({
       larkAppId: body.larkAppId as string,
       chatId: body.chatId as string,
