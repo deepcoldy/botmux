@@ -49,6 +49,7 @@ const BOT_B = {
   schedulePreconditionFileRoot: '/srv/bot-b/trusted',
 };
 const BOTS = [BOT_A, BOT_B];
+const ONCE_RULE = '2027-06-15T10:00+13:00';
 const CHATS = [
   {
     chatId: 'oc_shared',
@@ -70,6 +71,8 @@ function textOf(node: TestRenderer.ReactTestInstance): string {
     .map(child => (typeof child === 'string' ? child : textOf(child)))
     .join('');
 }
+
+afterEach(() => vi.restoreAllMocks());
 
 describe('schedules-helpers pure logic', () => {
   it('builds localized copy names and detects expired one-shot schedules', () => {
@@ -187,6 +190,19 @@ describe('schedules-helpers pure logic', () => {
     expect(previewNextScheduleRuns('每2小时', 4, 'Asia/Shanghai', now)).toHaveLength(4);
     expect(previewNextScheduleRuns('2028-05-15T10:00', 5, 'Asia/Shanghai', now, scheduleInputHasInstant)).toEqual([]);
     expect(previewNextScheduleRuns('2028-05-15T10:00+08:00', 5, 'Asia/Shanghai', now, scheduleInputHasInstant)).toHaveLength(1);
+  });
+
+  it.each([
+    ONCE_RULE,
+    '2027-06-15T10:00:45.123Z',
+    '2027-06-15 10:00:45 GMT+1300 (local time)',
+  ])('preserves the explicit instant when rebuilding an unchanged one-shot rule: %s', rule => {
+    vi.spyOn(Date.prototype, 'getTimezoneOffset').mockReturnValue(-480);
+    const state = parseExpressionToVisual(rule)!;
+    expect(state.onceDateTime).toBe('2027-06-15T10:00');
+    expect(buildExpressionFromVisual(state)).toBe(rule);
+    expect(buildExpressionFromVisual({ ...state, onceDateTime: '2027-06-16T11:30' }))
+      .toBe('2027-06-16T11:30+08:00');
   });
 
   it('orders Sunday last in weekly output and computes exact interval preview instants', () => {
@@ -428,6 +444,93 @@ describe('ScheduleFormModal clone, visual builder, and dirty-close guard', () =>
 
     const previewBox = modal.root.findByProps({ className: 'schedule-preview-runs' });
     expect(previewBox.findAllByType('li')).toHaveLength(5);
+  });
+
+  async function renderBuilder(rule?: string) {
+    const modal = await renderModal(rule === undefined ? {} : { editing: {
+      id: 'scheduled-job',
+      name: 'Scheduled job',
+      schedule: rule,
+      prompt: 'Run the job',
+      larkAppId: 'cli_bot_a',
+      chatIds: ['oc_shared'],
+    } });
+    const { root } = modal;
+    const toggle = root.findByProps({ className: 'schedule-template-chip schedule-builder-toggle' });
+    act(() => toggle.props.onClick());
+    const builder = root.findByProps({ 'data-testid': 'schedule-visual-builder' });
+    const modeTab = (label: string) => builder.findAllByType('button')
+      .find(b => b.props.role === 'tab' && b.children.includes(label))!;
+    const scheduleInput = root.findByProps({ placeholder: tr('schedules.form.scheduleHelp') });
+    return { ...modal, builder, modeTab, scheduleInput };
+  }
+
+  function renderOnceBuilder(rule = ONCE_RULE) {
+    vi.spyOn(Date.prototype, 'getTimezoneOffset').mockReturnValue(-480);
+    return renderBuilder(rule);
+  }
+
+  it.each([ONCE_RULE, '2027-06-15T10:00'])('keeps a one-shot rule byte-for-byte when reselecting its mode: %s', async rule => {
+    const { root, onSubmit, modeTab, scheduleInput } = await renderOnceBuilder(rule);
+    const onceTab = modeTab(tr('schedules.builder.modeOnce'));
+    expect(onceTab.props['aria-selected']).toBe(true);
+    expect(scheduleInput.props.value).toBe(rule);
+
+    act(() => onceTab.props.onClick());
+    expect(scheduleInput.props.value).toBe(rule);
+    act(() => root.findByType('form').props.onSubmit({ preventDefault() {} }));
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ schedule: rule }));
+  });
+
+  it('rebuilds a one-shot rule after applying the hourly template', async () => {
+    const { root, onSubmit, modeTab, scheduleInput } = await renderOnceBuilder();
+    const hourlyCron = '0 * * * *';
+    const templates = root.findByProps({ role: 'group', 'aria-label': tr('schedules.form.templates') });
+    for (const button of templates.findAllByType('button')) {
+      if (button.props['aria-expanded'] !== undefined) continue;
+      act(() => button.props.onClick());
+      if (scheduleInput.props.value === hourlyCron) break;
+    }
+    expect(scheduleInput.props.value).toBe(hourlyCron);
+
+    const onceTab = modeTab(tr('schedules.builder.modeOnce'));
+    expect(onceTab.props['aria-selected']).toBe(true);
+    act(() => onceTab.props.onClick());
+    expect(scheduleInput.props.value).toBe('2027-06-15T10:00+08:00');
+    act(() => root.findByType('form').props.onSubmit({ preventDefault() {} }));
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ schedule: '2027-06-15T10:00+08:00' }));
+  });
+
+  it.each([
+    ['a blank form', undefined],
+    ['a rule the builder cannot represent', '0 6 1 * *'],
+  ] as const)('applies the default daily rule to %s', async (_description, rule) => {
+    const { modeTab, scheduleInput } = await renderBuilder(rule);
+    expect(scheduleInput.props.value).toBe(rule ?? '');
+    const dailyTab = modeTab(tr('schedules.builder.modeDaily'));
+    expect(dailyTab.props['aria-selected']).toBe(true);
+
+    act(() => dailyTab.props.onClick());
+    expect(scheduleInput.props.value).toBe('0 9 * * *');
+  });
+
+  it('switches away from one-shot and back using the browser offset', async () => {
+    const { modeTab, scheduleInput } = await renderOnceBuilder();
+    act(() => modeTab(tr('schedules.builder.modeDaily')).props.onClick());
+    expect(scheduleInput.props.value).toBe('0 10 * * *');
+
+    act(() => modeTab(tr('schedules.builder.modeOnce')).props.onClick());
+    expect(scheduleInput.props.value).toBe('2027-06-15T10:00+08:00');
+  });
+
+  it('uses the browser offset when editing a one-shot date/time, even after changing it back', async () => {
+    const { builder, scheduleInput } = await renderOnceBuilder();
+    const dateTime = builder.findByProps({ type: 'datetime-local' });
+    act(() => dateTime.props.onChange({ target: { value: '2027-06-16T11:30' } }));
+    expect(scheduleInput.props.value).toBe('2027-06-16T11:30+08:00');
+
+    act(() => dateTime.props.onChange({ target: { value: '2027-06-15T10:00' } }));
+    expect(scheduleInput.props.value).toBe('2027-06-15T10:00+08:00');
   });
 
   it('requires explicit confirmation before cloning tasks with non-copyable forward config', async () => {
