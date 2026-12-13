@@ -448,5 +448,63 @@ describe('Claude effort dropdown after restart (#5087)', () => {
         servingModel: 'claude-sonnet-4-6',
       });
     });
+
+    it('fd/mtime rotation switch also forwards only post-cutoff live events', () => {
+      const cutoffMs = Date.parse('2026-04-01T10:00:30.000Z');
+      appendJsonl(assistantEvent('claude-sonnet-4-6', 'r-hist', '2026-04-01T10:00:05.000Z'));
+
+      const tracker = new ClaudeModelFallbackTracker();
+      const observedBatches: TranscriptEvent[][] = [];
+      const scope: Record<string, any> = {
+        bridgeJsonlPath: null,
+        bridgeJsonlDir: tmpDir,
+        bridgeBaselineDone: false,
+        bridgeOffset: 0,
+        bridgeWatcher: null,
+        bridgeFallbackTimer: null,
+        recordBackgroundTranscriptRotation: () => {},
+        bindModelRequestClockToTranscript: () => {},
+        drainTranscript,
+        splitTranscriptEventsByCutoff,
+        beginNewBridgeTranscriptGeneration: () => {},
+        bridgeQueue: { absorb: () => {}, ingest: () => {} },
+        ingestClaudeSwitchLiveAndSettleUnreadTurn: () => {},
+        seedModelFallbackFromTranscript: () => { tracker.seed(jsonlPath, CLAUDE_SID); },
+        observeModelFallbackEvents: (_path: string, events: TranscriptEvent[]) => {
+          observedBatches.push(events);
+          tracker.observe(events);
+        },
+        modelRequestClock: { observe: () => {} },
+        bridgeRememberSessionIdForPath: () => {},
+        sessionIdFromJsonlPath: () => CLAUDE_SID,
+        retainSecondaryPathIfStillReferenced: () => {},
+        supersedeBackgroundAuthorityHold: () => {},
+        backgroundAuthorityHold: {
+          isBackgroundHeld: () => false,
+          noteDurationMarkerObserved: () => {},
+          recordHistoricalSettlement: () => {},
+          seedPreexistingLiveTasks: () => {},
+        },
+        backgroundTaskTracker: { observe: () => {}, liveTaskIds: () => [] },
+        observeClaudeBackgroundTasks: () => {},
+        fsWatch: () => ({ close() {} }),
+        performBridgeIngestAndScheduleQuietEmit: () => {},
+        log: () => {},
+      };
+
+      const performRotationSwitch = loadWorkerFunction<(newPath: string, cutoffMs: number, reason: string) => void>(
+        'performRotationSwitch',
+        scope,
+      );
+      performRotationSwitch(jsonlPath, cutoffMs, 'switch_test');
+
+      // Same contract as the fingerprint switch: pre-cutoff history is covered
+      // by the seed and must not be re-forwarded as a non-seeded live proof.
+      expect(observedBatches).toEqual([[]]);
+      expect(tracker.observe([assistantEvent('claude-sonnet-4-6', 'r-live', '2026-04-01T10:01:00.000Z')])).toEqual({
+        claudeSessionId: CLAUDE_SID,
+        servingModel: 'claude-sonnet-4-6',
+      });
+    });
   });
 });
