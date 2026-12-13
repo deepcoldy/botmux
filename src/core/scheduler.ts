@@ -2079,7 +2079,7 @@ export function parseSchedule(input: string): ParsedSchedule {
   if (m) {
     const minutes = durationToMinutes(m[1], m[2]);
     if (minutes <= 0) {
-      throw new Error(`invalid schedule '${input}': interval must be greater than 0`);
+      throw new Error(`invalid schedule '${input}': interval minutes must be a positive integer`);
     }
     return { kind: 'interval', minutes, display: `every ${minutes}m` };
   }
