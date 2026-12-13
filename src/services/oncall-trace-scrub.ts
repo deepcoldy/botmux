@@ -5,7 +5,7 @@ const redacted = '<redacted>';
 // (accessToken, privateKey, aws_secret_access_key, …) and keeps ordinary
 // key-prefix words (keyword/keypoint/keyboard) non-secret. The trace-specific
 // regex adds the URL/query and BOTMUX_/sig/credential families it owns.
-const sensitiveKey = /^(?:api[-_]?key|auth(?:orization)?|cookie|set[-_]?cookie|session[-_]?id|sid|key|pass(?:word|wd)|pwd|(?:access[-_]|refresh[-_]|session[-_]|view[-_]?)?token|secret|sig(?:nature)?|credential|botmux_[\w-]{1,128}|[\w-]{1,128}[-_](?:api[-_]?key|token|secret|password|passwd|pwd|signature|credential))$/i;
+const sensitiveKey = /^(?:api[-_]?key|auth(?:orization)?|cookie|set[-_]?cookie|session[-_]?id|j?sessionid|phpsessid|aspsessionid|sess[-_]?id|sid|key|pass(?:word|wd)|pwd|(?:access[-_]|refresh[-_]|session[-_]|view[-_]?)?token|secret|sig(?:nature)?|credential|botmux_[\w-]{1,128}|[\w-]{1,128}[-_](?:api[-_]?key|token|secret|password|passwd|pwd|signature|credential))$/i;
 
 // Recognize bounded prefixes. Scan values forward to their delimiters so a
 // long credential is removed whole without backtracking or exposing a suffix.
@@ -88,6 +88,20 @@ function isCookieFamilyKey(key: string, parts: string[] = normalizeKeyParts(key)
  *  snake_case carriers are already split into segments and matched above. */
 const compactSessionIdPrefixes = new Set(['', 'request']);
 
+/** Standard web-framework cookie session identifiers whose compact forms do not
+ *  split into `session` + `id` segments (e.g. Java `JSESSIONID`, PHP `PHPSESSID`,
+ *  ASP `ASPSESSIONID`, generic `sessid`). Exact segment matching prevents false
+ *  positives on ordinary stems such as `consider`, `inside`, or `session_count`. */
+const cookieSessionIdSegments = new Set([
+  'jsessionid', 'jsessionids',
+  'phpsessid', 'phpsessids',
+  'aspsessionid', 'aspsessionids',
+  'sessid', 'sessids',
+]);
+const cookieSessionIdPluralSegments = new Set([
+  'jsessionids', 'phpsessids', 'aspsessionids', 'sessids',
+]);
+
 function compactPartIsSessionId(part: string): boolean {
   let m = part.match(/^(.*?)sessionids?$/);
   if (m) return compactSessionIdPrefixes.has(m[1]!);
@@ -100,14 +114,15 @@ function compactPartIsSessionId(part: string): boolean {
  *  (`obsessionId`, `nonsessionIds`) is not treated as a session id. */
 function isIdListKey(key: string, parts: string[] = normalizeKeyParts(key)): boolean {
   if (parts.includes('sid') || parts.includes('sids')) return true;
+  if (parts.some(part => cookieSessionIdSegments.has(part))) return true;
   for (let i = 0; i < parts.length; i++) {
-    if (parts[i] !== 'session') continue;
+    if (parts[i] !== 'session' && parts[i] !== 'sess') continue;
     // The id segment may be `id`/`ids`, or `id` followed by a split plural `s`.
     const next = parts[i + 1];
     if (next === 'id' || next === 'ids') return true;
     if (next === 'id' && parts[i + 2] === 's') return true;
     // Bounded numeric version/index infix: `session2Id` -> session/2/id. Only
-    // an exact `session` segment triggers this, so `status2Id`/`possession2Id`
+    // an exact `session`/`sess` segment triggers this, so `status2Id`/`possession2Id`
     // (whose segment is `status`/`possession`) stay ordinary IDs.
     if (next !== undefined && /^\d{1,4}$/.test(next)) {
       const after = parts[i + 2];
@@ -147,9 +162,13 @@ function compactPartIsPluralSessionId(part: string): boolean {
 function isAssignmentListKey(key: string, parts: string[] = normalizeKeyParts(key)): boolean {
   if (isCookieFamilyKey(key, parts)) return true;
   if (parts.includes('ids') || parts.includes('sids')) return true;
+  if (parts.some(part => cookieSessionIdPluralSegments.has(part))) return true;
   for (let i = 0; i < parts.length; i++) {
-    // `sessionIDs` normalizes to session/id/s; `sidS` style to sid/s.
-    if ((parts[i] === 'id' || parts[i] === 'sid') && parts[i + 1] === 's') return true;
+    // `sessionIDs` normalizes to session/id/s; `sidS` style to sid/s;
+    // `JSESSIONIDs` normalizes to jsessionid/s.
+    if ((parts[i] === 'id' || parts[i] === 'sid' || cookieSessionIdSegments.has(parts[i]!)) && parts[i + 1] === 's') {
+      return true;
+    }
   }
   // Explicit `…IdList` / `…SidList` carriers (`sessionIdList`,
   // `requestSidList`) are comma lists too. Gate on the trusted session/SID
