@@ -4,6 +4,19 @@ import { DASHBOARD_H5_ENV_KEYS, DASHBOARD_H5_ENV_PREFIX } from '../src/utils/chi
 import { resolveDashboardH5AuthConfig } from '../src/dashboard/h5-auth.js';
 import { resolveWorktreeCreateTimeoutMs } from '../src/config.js';
 import { BOT_LOOP_BREAKER_DEFAULT_LIMIT, resolveBotLoopLimit } from '../src/core/bot-loop-breaker-config.js';
+import { runtimePluginSetting } from '../src/core/runtime-plugin-setting.js';
+
+it('carries the runtime plugin through a session-origin restart and clears a removed one to off', () => {
+  // The session's CLI never sees the plugin (the worker deletes it), so the
+  // persisted file is the only source on this restart path.
+  const fromSession = resolveDaemonEnv({ BOTMUX_SESSION_ID: 'session-1' }, 'BOTMUX_RUNTIME_PLUGIN=/opt/botmux/runtime.mjs');
+  expect(runtimePluginSetting(fromSession)).toBe('/opt/botmux/runtime.mjs');
+  const removed = resolveDaemonEnv({ BOTMUX_SESSION_ID: 'session-1', BOTMUX_RUNTIME_PLUGIN: '/opt/old.mjs' }, 'WEB_HOST=0.0.0.0');
+  expect(removed.BOTMUX_RUNTIME_PLUGIN).toBe('');
+  expect(runtimePluginSetting(removed)).toBeUndefined();
+  // A shell start keeps an explicitly exported value.
+  expect(runtimePluginSetting(resolveDaemonEnv({ BOTMUX_RUNTIME_PLUGIN: '/opt/shell.mjs' }, ''))).toBe('/opt/shell.mjs');
+});
 
 it('reloads final-output handoff and clears a removed switch on managed restart', () => {
   expect(resolveDaemonEnv({ BOTMUX_SESSION_ID: 'session-1', BOTMUX_FINAL_OUTPUT_HANDOFF: '0' }, 'BOTMUX_FINAL_OUTPUT_HANDOFF=1'))
