@@ -259,6 +259,70 @@ describe('dashboard-session revocation outbox done-row retention GC (#4627)', ()
     expect(await store.readAuxiliaryState(durableDashboardSessionOutboxKey(sidLongPending))).toBeUndefined();
   });
 
+  it('never GCs done rows whose timestamps are numeric strings even though the shared reader normalizes them', async () => {
+    let nowMs = 1_750_000_000_000;
+    const store = createRealStore(() => nowMs);
+    const sidStringDone = 'sid-string-ts-done-001';
+    const oldTs = nowMs - DASHBOARD_SESSION_OUTBOX_RETENTION_GRACE_MS - 60_000;
+    // The shared parser keeps the historical Number() normalization for reads,
+    // but GC must not treat string timestamps as trustworthy expiry evidence.
+    await seedAux(
+      store,
+      durableDashboardSessionOutboxKey(sidStringDone),
+      validOutboxEnvelope({
+        authSessionId: sidStringDone,
+        status: 'done',
+        createdAt: oldTs,
+        updatedAt: oldTs,
+      }) as DurableJson,
+    );
+    // Rewrite the two timestamps as decimal strings through the raw store.
+    const stringKey = durableDashboardSessionOutboxKey(sidStringDone);
+    const rec = await store.readAuxiliaryState(stringKey);
+    expect(rec).toBeDefined();
+    const lease = await store.acquireSessionLease({ sessionKey: stringKey, ownerId: 'string-writer', leaseDurationMs: 10_000 });
+    if (lease.kind === 'acquired' && rec) {
+      const value = {
+        ...(rec.value as Record<string, unknown>),
+        createdAt: String(oldTs),
+        updatedAt: String(oldTs),
+      };
+      const written = await store.writeAuxiliaryState({ lease: lease.lease, expectedRevision: rec.revision, value: value as DurableJson });
+      expect(written.kind).toBe('written');
+      await store.releaseSessionLease(lease.lease).catch(() => undefined);
+    }
+
+    // Positive control: a canonical numeric done row past grace is deleted.
+    const sidNumericControl = 'sid-numeric-ts-control';
+    await seedAux(
+      store,
+      durableDashboardSessionOutboxKey(sidNumericControl),
+      validOutboxEnvelope({
+        authSessionId: sidNumericControl,
+        status: 'done',
+        createdAt: oldTs,
+        updatedAt: oldTs,
+      }),
+    );
+
+    const gc = createDurableAuxiliaryGc({ store, ownerId: 'gc-string-ts', now: () => nowMs });
+    const res = await gc.sweepOnce();
+    expect(res.byNamespace['dashboard-session-outbox']?.deleted).toBe(1);
+    expect(await store.readAuxiliaryState(stringKey)).toBeDefined();
+    expect(await store.readAuxiliaryState(durableDashboardSessionOutboxKey(sidNumericControl))).toBeUndefined();
+
+    // The read parser still accepts numeric strings (read compatibility).
+    expect(() => parseDurableDashboardSessionRevocationIntent({
+      version: DURABLE_DASHBOARD_SESSION_VERSION,
+      type: 'botmux.dashboard-session.revocation-outbox',
+      authSessionId: sidStringDone,
+      reason: 'logout',
+      status: 'done',
+      createdAt: String(oldTs),
+      updatedAt: String(oldTs),
+    })).not.toThrow();
+  });
+
   it('NEVER deletes pending outbox rows regardless of age and preserves peer fail-closed revocation signal', async () => {
     let nowMs = 1_750_000_000_000;
     const store = createRealStore(() => nowMs);
@@ -484,8 +548,21 @@ describe('dashboard-session revocation outbox done-row retention GC (#4627)', ()
       await seedAux(store, key, value);
     }
 
-    // Verify canonical parser also strictly rejects null/string timestamps directly.
-    expect(() => parseDurableDashboardSessionRevocationIntent({
+    // The shared READ/RECOVERY parser preserves the legacy Number() normalization
+    // so numeric-string timestamps from older/external writers stay recognizable
+    // on the authorization path. Strict real-number validation lives only in the
+    // GC raw-payload gate (the rows above are all retained by the sweep).
+    const stringParsed = parseDurableDashboardSessionRevocationIntent({
+      version: 1,
+      type: 'botmux.dashboard-session.revocation-outbox',
+      authSessionId: 'sid-updated-str-num',
+      reason: 'logout',
+      status: 'done',
+      createdAt: '0',
+      updatedAt: String(oldTs),
+    });
+    expect(stringParsed.updatedAt).toBe(oldTs);
+    const nullParsed = parseDurableDashboardSessionRevocationIntent({
       version: 1,
       type: 'botmux.dashboard-session.revocation-outbox',
       authSessionId: 'sid-updated-null',
@@ -493,7 +570,8 @@ describe('dashboard-session revocation outbox done-row retention GC (#4627)', ()
       status: 'done',
       createdAt: 0,
       updatedAt: null,
-    })).toThrow(/timestamps/);
+    });
+    expect(nullParsed.updatedAt).toBe(0);
 
     // Positive control: one valid expired done row.
     const validKey = durableDashboardSessionOutboxKey('sid-valid-done-control');

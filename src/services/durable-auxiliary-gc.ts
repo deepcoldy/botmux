@@ -316,6 +316,17 @@ function dashboardOutboxExpiry(
   if (!expectedAuthSessionId) {
     return false;
   }
+  // The shared parser intentionally keeps the historical Number() normalization
+  // so the authorization read path and startup recovery still recognize rows
+  // with numeric-string timestamps written by older/external producers. GC must
+  // not treat those coercible values (nor null/""/false) as trustworthy expiry
+  // evidence: require genuine numeric timestamps on the raw payload here.
+  const rawOutbox = asObject(record.value);
+  if (!rawOutbox
+      || typeof rawOutbox.createdAt !== 'number'
+      || typeof rawOutbox.updatedAt !== 'number') {
+    return false;
+  }
   let parsed;
   try {
     parsed = parseDurableDashboardSessionRevocationIntent(record.value, expectedAuthSessionId);
