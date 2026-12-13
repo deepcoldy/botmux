@@ -28,7 +28,7 @@ import {
   SessionDetailsDrawer,
   SessionsTableBase,
 } from '../src/dashboard/web/sessions-page.js';
-import { QoderRuntimeModeControl } from '../src/dashboard/web/session-qoder-metadata.js';
+import { QoderRuntimeModeControl, type QoderModeSwitchResult } from '../src/dashboard/web/session-qoder-metadata.js';
 import { ui } from '../src/dashboard/web/ui.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -930,5 +930,76 @@ describe('Dashboard Qoder interactive mode switcher — React UI rendering & int
     });
     expect(renderer!.root.findByProps({ 'data-qoder-mode-switcher': '' }).props['data-qoder-mode-pending']).toBeUndefined();
     expect(renderer!.root.findByType('select').props.value).toBe('default');
+  });
+
+  it('replays a matching terminal patch that arrived before the POST response established pending', async () => {
+    ui.authed = true;
+    let resolveSwitch: (result: QoderModeSwitchResult) => void = () => {};
+    const onSwitchMode = () => new Promise<QoderModeSwitchResult>(resolve => { resolveSwitch = resolve; });
+
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(QoderRuntimeModeControl, {
+        row: { ...baseQoderRow, runtimeMode: 'default' },
+        authed: true,
+        onSwitchMode,
+      }));
+    });
+    const select = () => renderer!.root.findByType('select');
+
+    // Start the request; the POST promise is still pending so `pending` is null.
+    let changePromise: Promise<void> | undefined;
+    await act(async () => {
+      changePromise = select().props.onChange({ target: { value: 'auto' } });
+      await Promise.resolve();
+    });
+    expect(renderer!.root.findByProps({ 'data-qoder-mode-switcher': '' }).props['data-qoder-mode-pending']).toBeUndefined();
+
+    // The terminal SSE (same requestId) is applied before the POST response resolves.
+    await act(async () => {
+      renderer!.update(createElement(QoderRuntimeModeControl, {
+        row: {
+          ...baseQoderRow,
+          runtimeMode: 'default',
+          qoderModeTerminal: { requestId: 'req-early', status: 'error', mode: 'auto' },
+        },
+        authed: true,
+        onSwitchMode,
+      }));
+    });
+
+    // POST finally resolves future_only with the same requestId.
+    await act(async () => {
+      resolveSwitch({ ok: true, status: 'future_only', mode: 'auto', requestId: 'req-early' });
+      await changePromise;
+    });
+
+    const switcher = renderer!.root.findByProps({ 'data-qoder-mode-switcher': '' });
+    expect(switcher.props['data-qoder-mode-pending']).toBeUndefined();
+    expect(renderer!.root.findByProps({ 'data-qoder-mode-feedback': 'error' })).toBeTruthy();
+    expect(select().props.value).toBe('default');
+  });
+
+  it('does not settle a pending request from a terminal patch carrying a different requestId', async () => {
+    ui.authed = true;
+    const onSwitchMode = async () => ({ ok: true, status: 'future_only' as const, mode: 'auto', requestId: 'req-current' });
+
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(QoderRuntimeModeControl, {
+        row: {
+          ...baseQoderRow,
+          runtimeMode: 'default',
+          qoderModeTerminal: { requestId: 'req-other', status: 'error' },
+        },
+        authed: true,
+        onSwitchMode,
+      }));
+    });
+    await act(async () => {
+      await renderer!.root.findByType('select').props.onChange({ target: { value: 'auto' } });
+    });
+
+    // The stale terminal for another request must not clear the current pending.
+    expect(renderer!.root.findByProps({ 'data-qoder-mode-switcher': '' }).props['data-qoder-mode-pending']).toBe('auto');
+    expect(renderer!.root.findAllByProps({ 'data-qoder-mode-feedback': 'error' })).toHaveLength(0);
   });
 });

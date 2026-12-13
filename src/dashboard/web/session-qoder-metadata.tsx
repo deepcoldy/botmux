@@ -53,6 +53,8 @@ interface PendingDeferred {
   /** Authoritative runtime mode when the deferred request was issued. */
   baseline: string | null;
   requestId?: string;
+  /** Monotonic per-submission id, used as a correlation key when no requestId exists. */
+  seq: number;
 }
 
 function sanitizeSingleLine(raw: unknown, maxChars: number): string | undefined {
@@ -231,10 +233,15 @@ export function QoderRuntimeModeControl(props: {
   const pendingMode = pending?.mode ?? null;
   const [notice, setNotice] = useState<{ kind: 'info' | 'success' | 'error'; text: string } | null>(null);
   const seqRef = useRef(0);
+  // Key of the deferred request already settled, so the runtime-mode and
+  // terminal-SSE paths cannot both settle the same request (incl. same commit).
+  const settledReqRef = useRef<string | null>(null);
   const terminal = row?.qoderModeTerminal as QoderModeTerminalPatch | undefined;
+  const pendingKey = (p: PendingDeferred): string => p.requestId || `seq:${p.seq}`;
 
   useEffect(() => {
     seqRef.current += 1;
+    settledReqRef.current = null;
     setSaving(false);
     setPending(null);
     setNotice(null);
@@ -246,8 +253,9 @@ export function QoderRuntimeModeControl(props: {
   // requested mode it applied; if it moves to ANY other value, another entry
   // superseded the request and the stale choice must not keep overriding truth.
   useEffect(() => {
-    if (!pending) return;
+    if (!pending || settledReqRef.current === pendingKey(pending)) return;
     if (currentMode && currentMode === pending.mode) {
+      settledReqRef.current = pendingKey(pending);
       const appliedMode = pending.mode;
       setPending(null);
       setNotice({
@@ -257,6 +265,7 @@ export function QoderRuntimeModeControl(props: {
       return;
     }
     if (currentMode && currentMode !== pending.baseline) {
+      settledReqRef.current = pendingKey(pending);
       setPending(null);
       setNotice({
         kind: 'info',
@@ -267,11 +276,16 @@ export function QoderRuntimeModeControl(props: {
 
   // Terminal deferred outcome pushed over SSE (superseded / error / worker loss).
   // Correlate by request id when both sides carry one; mock/older-daemon patches
-  // without ids still converge the single outstanding request.
+  // without ids still converge the single outstanding request. The effect also
+  // re-runs when `pending` is established, so a terminal that arrived BEFORE the
+  // POST response (pending was null then) is replayed exactly once.
   useEffect(() => {
     if (!terminal || !pending) return;
     if (pending.requestId && terminal.requestId && pending.requestId !== terminal.requestId) return;
+    const key = pendingKey(pending);
+    if (settledReqRef.current === key) return;
     if (terminal.status === 'applied') return; // runtimeMode effect reports success
+    settledReqRef.current = key;
     if (terminal.status === 'superseded') {
       // The terminal patch's mode may name the superseded request, not the new
       // effective mode; name a mode only from authoritative runtime state.
@@ -290,9 +304,9 @@ export function QoderRuntimeModeControl(props: {
     setPending(null);
     setNotice({ kind: 'error', text: msg });
     emitToast(msg, 'error');
-    // Only re-run when a new terminal patch arrives.
+    // Re-run when a new terminal patch or a newly established pending arrives.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [terminal]);
+  }, [terminal, pending, currentMode]);
 
   // A lost worker / closed session invalidates the in-flight deferred request;
   // drop the pending choice so reviving the session cannot show a stale mode.
@@ -343,7 +357,7 @@ export function QoderRuntimeModeControl(props: {
       const effective = (normalizeDashboardRuntimeMode(result.mode) ?? nextMode) as QoderRuntimeMode;
       const label = runtimeModeDisplayInfo(effective).label;
       if (result.status === 'future_only') {
-        setPending({ mode: effective, baseline: currentMode, requestId: result.requestId });
+        setPending({ mode: effective, baseline: currentMode, requestId: result.requestId, seq: reqSeq });
         const msg = t('sessions.runtimeModeDeferred', { mode: label });
         setNotice({ kind: 'info', text: msg });
         emitToast(msg, 'info');
