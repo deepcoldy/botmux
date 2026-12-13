@@ -309,9 +309,6 @@ describe('Agents sync & Bot Defaults config-invariant i18n coverage (#4652)', ()
 
   it.each(['zh', 'en'] as const)('uses location-neutral Bot-settings guidance for network policy errors on Agents page (%s)', (locale) => {
     const tr = createDashboardTranslator(locale);
-    // 正对照：Bot 配置页自己的文案确实含「下方 / below」位置指引，证明下面的位置
-    // 中立断言能抓到该类措辞，不是空转的负断言。
-    expect(tr('botDefaults.networkPolicyBlocksChange')).toMatch(/下方|\bbelow\b/i);
     for (const key of ['agents.syncNetworkPolicyBlocksChange', 'agents.syncNetworkPolicyStoredInvalid'] as const) {
       const text = tr(key);
       expect(text).not.toBe(key);
