@@ -55,6 +55,9 @@ interface PendingDeferred {
   requestId?: string;
   /** Monotonic per-submission id, used as a correlation key when no requestId exists. */
   seq: number;
+  /** Latest terminal object present at submit time; an idless terminal equal to
+   *  this is stale (from a prior request) and must not settle this one. */
+  terminalBaseline?: QoderModeTerminalPatch;
 }
 
 function sanitizeSingleLine(raw: unknown, maxChars: number): string | undefined {
@@ -237,6 +240,10 @@ export function QoderRuntimeModeControl(props: {
   // terminal-SSE paths cannot both settle the same request (incl. same commit).
   const settledReqRef = useRef<string | null>(null);
   const terminal = row?.qoderModeTerminal as QoderModeTerminalPatch | undefined;
+  // Always-current terminal object, so the submit handler can snapshot the
+  // pre-request terminal even across the await.
+  const terminalRef = useRef<QoderModeTerminalPatch | undefined>(terminal);
+  terminalRef.current = terminal;
   const pendingKey = (p: PendingDeferred): string => p.requestId || `seq:${p.seq}`;
 
   useEffect(() => {
@@ -281,7 +288,16 @@ export function QoderRuntimeModeControl(props: {
   // POST response (pending was null then) is replayed exactly once.
   useEffect(() => {
     if (!terminal || !pending) return;
-    if (pending.requestId && terminal.requestId && pending.requestId !== terminal.requestId) return;
+    if (pending.requestId) {
+      // Identified request: only an identified terminal carrying the SAME id may
+      // settle it. An idless terminal is a stale synthesis (older worker-exit or
+      // a prior request's terminal left on the row) and must not clear this one.
+      if (terminal.requestId !== pending.requestId) return;
+    } else if (terminal === pending.terminalBaseline) {
+      // Legacy idless protocol: the terminal was already on the row when this
+      // request was submitted, so it belongs to an earlier request.
+      return;
+    }
     const key = pendingKey(pending);
     if (settledReqRef.current === key) return;
     if (terminal.status === 'applied') return; // runtimeMode effect reports success
@@ -342,6 +358,9 @@ export function QoderRuntimeModeControl(props: {
     }
     if (saving || (!pendingMode && nextMode === currentMode)) return;
     const reqSeq = ++seqRef.current;
+    // Snapshot the terminal already on the row at submit time (before the await),
+    // so an idless terminal from a previous request cannot settle this one.
+    const terminalAtSubmit = terminalRef.current;
     setSaving(true);
     setNotice(null);
     try {
@@ -357,7 +376,13 @@ export function QoderRuntimeModeControl(props: {
       const effective = (normalizeDashboardRuntimeMode(result.mode) ?? nextMode) as QoderRuntimeMode;
       const label = runtimeModeDisplayInfo(effective).label;
       if (result.status === 'future_only') {
-        setPending({ mode: effective, baseline: currentMode, requestId: result.requestId, seq: reqSeq });
+        setPending({
+          mode: effective,
+          baseline: currentMode,
+          requestId: result.requestId,
+          seq: reqSeq,
+          terminalBaseline: terminalAtSubmit,
+        });
         const msg = t('sessions.runtimeModeDeferred', { mode: label });
         setNotice({ kind: 'info', text: msg });
         emitToast(msg, 'info');

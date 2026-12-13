@@ -513,6 +513,26 @@ describe('Dashboard Qoder interactive mode switcher — real HTTP + SSE E2E', ()
         && ev.data?.body?.patch?.qoderModeTerminal?.status === 'error',
     );
     expect(sseDeferredError.data.body.patch.qoderModeTerminal).toMatchObject({ status: 'error' });
+    expect(sseDeferredError.data.body.patch.qoderModeTerminal.requestId).toBe(deferredRequestId);
+
+    // 2c. A real worker 'exit' after future_only synthesizes an error terminal that
+    // MUST carry the closure requestId, so it can be correlated and never looks idless.
+    const exitRes = await httpJson(`${base}/api/sessions/sess-qoder-normal/mode`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ mode: 'default' }),
+    });
+    expect(exitRes.status).toBe(200);
+    expect(exitRes.body.status).toBe('future_only');
+    const exitRequestId = exitRes.body.requestId as string;
+    expect(exitRequestId).toBeTruthy();
+    normal.worker.emit('exit');
+    const sseExitTerminal = await sse.waitFor(
+      ev => ev.event === 'session.update'
+        && ev.data?.body?.sessionId === 'sess-qoder-normal'
+        && ev.data?.body?.patch?.qoderModeTerminal?.requestId === exitRequestId,
+    );
+    expect(sseExitTerminal.data.body.patch.qoderModeTerminal).toMatchObject({ status: 'error', requestId: exitRequestId });
 
     // 3. Hard security ceiling: disableCliBypass: true rejects `yolo` with 403 and NEVER calls worker!
     bypassBlocked.worker.nextModeReply = msg => ({
@@ -1001,5 +1021,62 @@ describe('Dashboard Qoder interactive mode switcher — React UI rendering & int
     // The stale terminal for another request must not clear the current pending.
     expect(renderer!.root.findByProps({ 'data-qoder-mode-switcher': '' }).props['data-qoder-mode-pending']).toBe('auto');
     expect(renderer!.root.findAllByProps({ 'data-qoder-mode-feedback': 'error' })).toHaveLength(0);
+  });
+
+  it('does not let a stale idless terminal (old worker-exit synthesis) settle a new identified request', async () => {
+    ui.authed = true;
+    // An idless terminal left on the row by an older request / older daemon.
+    const staleIdlessTerminal = { status: 'error', mode: 'auto' } as const;
+    const onSwitchMode = async () => ({ ok: true, status: 'future_only' as const, mode: 'auto', requestId: 'req-new' });
+
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(QoderRuntimeModeControl, {
+        row: { ...baseQoderRow, runtimeMode: 'default', qoderModeTerminal: staleIdlessTerminal },
+        authed: true,
+        onSwitchMode,
+      }));
+    });
+    await act(async () => {
+      await renderer!.root.findByType('select').props.onChange({ target: { value: 'auto' } });
+    });
+
+    // The new identified request must remain pending and show no failure.
+    expect(renderer!.root.findByProps({ 'data-qoder-mode-switcher': '' }).props['data-qoder-mode-pending']).toBe('auto');
+    expect(renderer!.root.findAllByProps({ 'data-qoder-mode-feedback': 'error' })).toHaveLength(0);
+    expect(renderer!.root.findByType('select').props.value).toBe('auto');
+  });
+
+  it('settles the current request when its worker-loss terminal carries the matching requestId', async () => {
+    ui.authed = true;
+    const onSwitchMode = async () => ({ ok: true, status: 'future_only' as const, mode: 'auto', requestId: 'req-wl' });
+
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(QoderRuntimeModeControl, {
+        row: { ...baseQoderRow, runtimeMode: 'default' },
+        authed: true,
+        onSwitchMode,
+      }));
+    });
+    await act(async () => {
+      await renderer!.root.findByType('select').props.onChange({ target: { value: 'auto' } });
+    });
+    expect(renderer!.root.findByProps({ 'data-qoder-mode-switcher': '' }).props['data-qoder-mode-pending']).toBe('auto');
+
+    // Fixed backend worker-exit synthesis now includes the closure requestId.
+    await act(async () => {
+      renderer!.update(createElement(QoderRuntimeModeControl, {
+        row: {
+          ...baseQoderRow,
+          runtimeMode: 'default',
+          qoderModeTerminal: { requestId: 'req-wl', status: 'error', deferredFinal: true },
+        },
+        authed: true,
+        onSwitchMode,
+      }));
+    });
+
+    expect(renderer!.root.findByProps({ 'data-qoder-mode-switcher': '' }).props['data-qoder-mode-pending']).toBeUndefined();
+    expect(renderer!.root.findByProps({ 'data-qoder-mode-feedback': 'error' })).toBeTruthy();
+    expect(renderer!.root.findByType('select').props.value).toBe('default');
   });
 });
