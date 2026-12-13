@@ -32921,7 +32921,9 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
       // permission gates inside their handlers) this branch MUST stay after
       // the canOperate gate above — their handlers do not repeat that gate.
       if (slashDecision.sessionPolicy === 'existing_only') {
-        await handleCommand(cmd, anchor, { ...parsed, content: commandContent, chatId, chatType }, invocationDeps, larkAppId);
+        await handleCommand(cmd, anchor, { ...parsed, content: commandContent, chatId, chatType }, invocationDeps, larkAppId, undefined, {
+          botSender: isBotSenderType, trustUnionId: teamTrustUnionId, trustAppId: teamTrustAppId,
+        });
         return true;
       }
       // `/tw` + 预建型命令：worktree 在后台异步建，命令执行时会话还没有落地目录——
@@ -33050,7 +33052,9 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
         });
       }
       // Pass mention-stripped content so /command argument parsing works.
-      await handleCommand(cmd, anchor, { ...parsed, content: commandContent }, invocationDeps, larkAppId);
+      await handleCommand(cmd, anchor, { ...parsed, content: commandContent }, invocationDeps, larkAppId, undefined, {
+        botSender: isBotSenderType, trustUnionId: teamTrustUnionId, trustAppId: teamTrustAppId,
+      });
       return true;
     }
   }
@@ -37879,7 +37883,14 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
       }
       // 命令路径不打接纳标：handleCommand 内部 catch 吞掉一切异常并记日志
       //（command-handler.ts 收口），异常到不了 ingress catch，标记永远读不到。
-      await handleCommand(cmd, anchor, cmdMessage, invocationDeps, larkAppId);
+      await handleCommand(cmd, anchor, cmdMessage, invocationDeps, larkAppId, undefined, {
+        // The thread entry grants operate to cross-ref foreign peers too (its
+        // gate passes isBotSenderType || isForeignBotSender); pass that exact
+        // narrowed tuple so the schedule task gate does not re-derive it.
+        botSender: isBotSenderType || isForeignBotSender,
+        trustUnionId: teamTrustUnionId,
+        trustAppId: teamTrustAppId,
+      });
       return true;
     }
   }

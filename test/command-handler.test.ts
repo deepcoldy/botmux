@@ -9282,7 +9282,7 @@ describe('handleCommand', () => {
 
       await handleCommand('/schedule', ROOT_ID, makeLarkMessage('/schedule remove task-1'), deps, LARK_APP_ID);
 
-      expect(scheduler.removeTask).toHaveBeenCalledWith('task-1');
+      expect(scheduler.removeTask).toHaveBeenCalledWith('task-1', undefined);
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain('已删除定时任务 task-1');
     });
@@ -9315,7 +9315,7 @@ describe('handleCommand', () => {
 
       await handleCommand('/schedule', ROOT_ID, makeLarkMessage('/schedule enable task-1'), deps, LARK_APP_ID);
 
-      expect(scheduler.enableTask).toHaveBeenCalledWith('task-1');
+      expect(scheduler.enableTask).toHaveBeenCalledWith('task-1', undefined);
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain('已启用定时任务 task-1');
     });
@@ -9335,7 +9335,7 @@ describe('handleCommand', () => {
 
       await handleCommand('/schedule', ROOT_ID, makeLarkMessage('/schedule disable task-1'), deps, LARK_APP_ID);
 
-      expect(scheduler.disableTask).toHaveBeenCalledWith('task-1');
+      expect(scheduler.disableTask).toHaveBeenCalledWith('task-1', undefined);
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain('已禁用定时任务 task-1');
     });
@@ -9355,7 +9355,7 @@ describe('handleCommand', () => {
 
       await handleCommand('/schedule', ROOT_ID, makeLarkMessage('/schedule run task-1'), deps, LARK_APP_ID);
 
-      expect(scheduler.runTaskNow).toHaveBeenCalledWith('task-1');
+      expect(scheduler.runTaskNow).toHaveBeenCalledWith('task-1', undefined);
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain('已触发定时任务 task-1 立即执行');
     });

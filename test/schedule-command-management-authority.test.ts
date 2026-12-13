@@ -2,6 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { authorizeScheduleTaskManagement } from '../src/core/schedule-management-authority.js';
+import {
+  ScheduleTaskGenerationConflictError,
+  scheduleTaskAuthorizationFingerprint,
+} from '../src/core/schedule-task-generation.js';
+import type { ScheduleOperateContext } from '../src/core/schedule-management-authority.js';
 import type { ScheduledTask } from '../src/types.js';
 
 const APP = 'cli_schedule_command_auth';
@@ -49,13 +54,18 @@ interface HarnessOptions {
   botSender?: { openId?: string; unionId?: string; appId?: string };
   canOperateBotSender?: () => boolean;
   listMembers?: () => Promise<readonly string[]>;
+  operateContext?: ScheduleOperateContext;
+  removeThrowsConflict?: boolean;
 }
 
 function runCommand(args: string, options: HarnessOptions = {}) {
   const reply = vi.fn(async () => undefined);
   const scheduler = {
     getRuntimeTask: vi.fn(() => options.task === undefined ? task() : options.task),
-    removeTask: vi.fn(() => true),
+    removeTask: vi.fn((id: string) => {
+      if (options.removeThrowsConflict) throw new ScheduleTaskGenerationConflictError(id);
+      return true;
+    }),
     enableTask: vi.fn(() => true),
     disableTask: vi.fn(() => true),
     runTaskNow: vi.fn(() => true),
@@ -68,6 +78,8 @@ function runCommand(args: string, options: HarnessOptions = {}) {
     scheduleTimeZone: () => 'Asia/Shanghai',
     getBot: () => ({ config: {} }),
     authorizeScheduleTaskManagement,
+    scheduleTaskAuthorizationFingerprint,
+    ScheduleTaskGenerationConflictError,
     effectiveTalkerSchedulePolicy: (policy: { enabled: boolean }) => policy,
     talkerSchedulePolicy: () => ({ enabled: options.talkerEnabled === true, maxTasksPerUser: 5 }),
     isAssistantOwnerOfChat: () => false,
@@ -89,6 +101,7 @@ function runCommand(args: string, options: HarnessOptions = {}) {
     openId?: string,
     unionId?: string,
     managementBot?: { openId?: string; unionId?: string; appId?: string },
+    operateContext?: ScheduleOperateContext,
   ) => Promise<void>;
   const handlerFn = handlerFactory(scope);
   const senderOpenId = Object.prototype.hasOwnProperty.call(options, 'senderOpenId')
@@ -106,6 +119,7 @@ function runCommand(args: string, options: HarnessOptions = {}) {
     senderOpenId,
     senderUnionId,
     options.botSender,
+    options.operateContext,
   );
   return { promise, reply, scheduler, scope, canOperateBotSender };
 }
@@ -224,5 +238,50 @@ describe('handleScheduleCommand task-level management gate', () => {
     await h.promise;
     expect(h.scheduler.disableTask).not.toHaveBeenCalled();
     expect(h.reply).toHaveBeenCalledWith('om_root', 'schedule.management_forbidden', undefined, APP);
+  });
+
+  it('passes an authorization fingerprint to the mutator for ownership access', async () => {
+    const h = runCommand('remove task1');
+    await h.promise;
+    expect(h.scheduler.removeTask).toHaveBeenCalledWith('task1', expect.any(String));
+  });
+
+  it('passes no generation fingerprint for role/bot-operator access', async () => {
+    const h = runCommand('remove task1', { canOperate: () => true, members: [] });
+    await h.promise;
+    expect(h.scheduler.removeTask).toHaveBeenCalledWith('task1', undefined);
+  });
+
+  it('honors the thread entry operate context for a cross-ref team peer', async () => {
+    // Thread gate treats isForeignBot peers as botSender with their learned union.
+    const peerUnion = 'on_crossref_peer';
+    const h = runCommand('remove task1', {
+      senderOpenId: 'ou_peer',
+      senderUnionId: peerUnion,
+      canOperateBotSender: () => true,
+      operateContext: { botSender: true, trustUnionId: peerUnion, trustAppId: undefined },
+    });
+    await h.promise;
+    expect(h.canOperateBotSender).toHaveBeenCalledWith(APP, CHAT, 'ou_peer', peerUnion, undefined);
+    expect(h.scheduler.removeTask).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the new-topic cross-ref peer on the narrowed non-operate leg', async () => {
+    const h = runCommand('remove task1', {
+      senderOpenId: 'ou_peer',
+      senderUnionId: 'on_crossref_peer',
+      canOperate: () => false,
+      operateContext: { botSender: false, trustUnionId: undefined, trustAppId: undefined },
+    });
+    await h.promise;
+    expect(h.scope.canOperate).toHaveBeenCalledWith(APP, CHAT, 'ou_peer', undefined);
+    expect(h.scheduler.removeTask).not.toHaveBeenCalled();
+  });
+
+  it('replies with the conflict message when the CAS mutator rejects the generation', async () => {
+    const h = runCommand('remove task1', { removeThrowsConflict: true });
+    await h.promise;
+    expect(h.scheduler.removeTask).toHaveBeenCalledOnce();
+    expect(h.reply).toHaveBeenCalledWith('om_root', 'schedule.management_conflict', undefined, APP);
   });
 });

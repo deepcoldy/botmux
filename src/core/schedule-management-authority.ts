@@ -70,6 +70,21 @@ export interface ScheduleManagementBotSender {
   appId?: string;
 }
 
+/**
+ * The operate identity the daemon's outer command gate actually narrowed for
+ * this invocation. The two ingress entries differ for cross-ref peers: the
+ * thread entry treats an isForeignBot peer as a bot for operate (and passes its
+ * union as the bot-locked trust union), while the new-topic entry only does so
+ * for a Feishu-stamped app/bot sender. Re-deriving this from senderType inside
+ * the handler cannot reproduce both, so the entry passes the exact tuple it
+ * gave canRunDaemonCommand.
+ */
+export interface ScheduleOperateContext {
+  botSender: boolean;
+  trustUnionId?: string;
+  trustAppId?: string;
+}
+
 export interface AuthorizeScheduleTaskManagementInput {
   appId?: string;
   task: ScheduledTask | undefined;

@@ -105,6 +105,11 @@ import { supportsUnifiedReplyCardCli } from '../services/turn-reply-card.js';
 import { publicReplyCardActivity, publicReplyCardTools } from '../im/lark/turn-reply-card.js';
 import { scheduleTimeZone } from '../utils/timezone.js';
 import { authorizeScheduleTaskManagement } from './schedule-management-authority.js';
+import type { ScheduleOperateContext } from './schedule-management-authority.js';
+import {
+  ScheduleTaskGenerationConflictError,
+  scheduleTaskAuthorizationFingerprint,
+} from './schedule-task-generation.js';
 import { effectiveTalkerSchedulePolicy, talkerSchedulePolicy } from './schedule-talker.js';
 import { isAssistantOwnerOfChat } from './assistant-spawn.js';
 import { scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, updateQoderConfig, updateQoderEffort, updateQoderMode, rollbackSessionModelPin, interruptCodexAppTurn, getCodexAppBtwWorker, sendCodexAppBtw, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
@@ -1425,6 +1430,7 @@ async function handleScheduleCommand(
   senderOpenId?: string,
   senderUnionId?: string,
   managementBot?: { openId?: string; unionId?: string; appId?: string },
+  operateContext?: ScheduleOperateContext,
 ): Promise<void> {
   const { activeSessions } = deps;
   const sessionReply = (rid: string, content: string, msgType?: string) =>
@@ -1436,14 +1442,21 @@ async function handleScheduleCommand(
   // difference is just punctuation and digit order.
   const timeLocale = loc === 'en' ? 'en-US' : 'zh-CN';
   const timeZone = scheduleTimeZone();
+  // Fingerprint of the exact task generation the gate finally authorized.
+  // Passed to the synchronous scheduler mutator for compare-and-set so a
+  // generation change in any async/microtask gap aborts the write.
+  let authorizedFingerprint: string | undefined;
   const ensureScheduleManagementAllowed = async (
     id: string,
   ): Promise<'allowed' | 'not_found' | 'forbidden'> => {
+    authorizedFingerprint = undefined;
     // No Lark app context (non-Lark host / legacy caller): the outer command
-    // gate is the only boundary here, matching the pre-gate behavior.
+    // gate is the only boundary here, matching the pre-gate behavior. No CAS
+    // fingerprint is attached in that path.
     if (!larkAppId) return 'allowed';
     const task = scheduler.getRuntimeTask(id, larkAppId);
     if (!task) return 'not_found';
+    let authorizedTask = task;
 
     const decision = await authorizeScheduleTaskManagement({
       appId: larkAppId,
@@ -1452,14 +1465,20 @@ async function handleScheduleCommand(
       senderUnionId,
       botSender: managementBot,
       deps: {
-        // The authority forwards the raw member union here, but that union is
-        // the human/member leg: feeding it to canOperate's teamBot/sibling legs
-        // would let a non-stamped sender (e.g. a sender_type='user' cross-ref
-        // peer whose union was learned as a bot) inherit operate trust the outer
-        // gate never granted. The outer human operate call uses an undefined
-        // bot-locked union; stamped bots go through canOperateBotSender below.
-        canOperate: (appId, chatId, openId) =>
-          canOperate(appId, chatId, openId, undefined),
+        // Mirror the exact operate credential the ingress entry's outer gate
+        // narrowed. The thread entry treats an isForeignBot cross-ref peer as a
+        // bot (and supplies its union), while the new-topic entry does not;
+        // re-deriving from senderType here cannot reproduce both. When no
+        // entry context is supplied (direct/legacy call), fall back to the
+        // narrowed non-stamped human leg (undefined bot-locked union).
+        canOperate: (appId, chatId, openId) => {
+          if (operateContext?.botSender) {
+            return canOperateBotSender(
+              appId, chatId, openId, operateContext.trustUnionId, operateContext.trustAppId,
+            );
+          }
+          return canOperate(appId, chatId, openId, operateContext ? operateContext.trustUnionId : undefined);
+        },
         canOperateBotSender: (appId, chatId, openId, unionId, senderAppId) =>
           canOperateBotSender(appId, chatId, openId, unionId, senderAppId),
         canTalk: (chatId, openId, unionId, chatType) =>
@@ -1479,13 +1498,26 @@ async function handleScheduleCommand(
             return false;
           }
         },
-        // Close the read-after-wait TOCTOU: the authority re-reads the task
-        // generation after the membership await and re-runs the decision.
-        reloadTask: taskId => scheduler.getRuntimeTask(taskId, larkAppId),
+        // Close the read-after-wait TOCTOU at the decision layer: the authority
+        // re-reads the task generation after the membership await and re-runs
+        // the decision. The captured generation is later CAS-checked by the
+        // synchronous mutator.
+        reloadTask: taskId => {
+          const fresh = scheduler.getRuntimeTask(taskId, larkAppId);
+          if (fresh) authorizedTask = fresh;
+          return fresh;
+        },
       },
     });
-    if (decision.allowed) return 'allowed';
-    return decision.reason === 'task_not_found' ? 'not_found' : 'forbidden';
+    if (!decision.allowed) return decision.reason === 'task_not_found' ? 'not_found' : 'forbidden';
+    // CAS binds ownership-based authorization (creator/claimant/talker). A
+    // role/bot operator is authorized by standing operate trust, which an
+    // ownership move does not revoke, so do not gate their write on the
+    // ownership generation.
+    authorizedFingerprint = decision.reason === 'operator'
+      ? undefined
+      : scheduleTaskAuthorizationFingerprint(authorizedTask);
+    return 'allowed';
   };
   const replyScheduleManagementDenied = async (
     id: string,
@@ -1496,6 +1528,23 @@ async function handleScheduleCommand(
       return;
     }
     await sessionReply(rootId, t('schedule.management_forbidden', { id }, loc));
+  };
+
+  // Run the synchronous scheduler write with the authorized generation CAS.
+  // A conflict means the task moved (ownership/claim/chat) after authorization;
+  // the mutator did not write.
+  const runManagementMutation = (
+    mutate: (expectedFingerprint: string | undefined) => boolean,
+  ): 'ok' | 'missing' | 'conflict' => {
+    try {
+      return mutate(authorizedFingerprint) ? 'ok' : 'missing';
+    } catch (error) {
+      if (error instanceof ScheduleTaskGenerationConflictError) return 'conflict';
+      throw error;
+    }
+  };
+  const replyManagementConflict = async (id: string) => {
+    await sessionReply(rootId, t('schedule.management_conflict', { id }, loc));
   };
 
   // /schedule list | /schedule 列表
@@ -1536,8 +1585,11 @@ async function handleScheduleCommand(
       await replyScheduleManagementDenied(id, access);
       return;
     }
-    if (scheduler.removeTask(id)) {
+    const outcome = runManagementMutation(fp => scheduler.removeTask(id, fp));
+    if (outcome === 'ok') {
       await sessionReply(rootId, t('schedule.removed', { id }, loc));
+    } else if (outcome === 'conflict') {
+      await replyManagementConflict(id);
     } else {
       await sessionReply(rootId, t('schedule.not_found', { id }, loc));
     }
@@ -1553,8 +1605,11 @@ async function handleScheduleCommand(
       await replyScheduleManagementDenied(id, access);
       return;
     }
-    if (scheduler.enableTask(id)) {
+    const outcome = runManagementMutation(fp => scheduler.enableTask(id, fp));
+    if (outcome === 'ok') {
       await sessionReply(rootId, t('schedule.enabled', { id }, loc));
+    } else if (outcome === 'conflict') {
+      await replyManagementConflict(id);
     } else {
       await sessionReply(rootId, t('schedule.not_found', { id }, loc));
     }
@@ -1570,8 +1625,11 @@ async function handleScheduleCommand(
       await replyScheduleManagementDenied(id, access);
       return;
     }
-    if (scheduler.disableTask(id)) {
+    const outcome = runManagementMutation(fp => scheduler.disableTask(id, fp));
+    if (outcome === 'ok') {
       await sessionReply(rootId, t('schedule.disabled', { id }, loc));
+    } else if (outcome === 'conflict') {
+      await replyManagementConflict(id);
     } else {
       await sessionReply(rootId, t('schedule.not_found', { id }, loc));
     }
@@ -1587,8 +1645,11 @@ async function handleScheduleCommand(
       await replyScheduleManagementDenied(id, access);
       return;
     }
-    if (scheduler.runTaskNow(id)) {
+    const outcome = runManagementMutation(fp => scheduler.runTaskNow(id, fp));
+    if (outcome === 'ok') {
       await sessionReply(rootId, t('schedule.triggered_now', { id }, loc));
+    } else if (outcome === 'conflict') {
+      await replyManagementConflict(id);
     } else {
       await sessionReply(rootId, t('schedule.not_found', { id }, loc));
     }
@@ -3040,6 +3101,7 @@ export async function handleCommand(
   deps: CommandHandlerDeps,
   larkAppId?: string,
   queuedFork?: Pick<QueuedFork, 'attempt' | 'nativeSessionId'>,
+  scheduleOperateContext?: ScheduleOperateContext,
 ): Promise<void> {
   const { activeSessions, getActiveCount, lastRepoScan } = deps;
   // Command replies carry the triggering messageId as the turnId so a shared
@@ -6138,6 +6200,9 @@ export async function handleCommand(
           scheduleStampedBot
             ? { openId: message.senderId || undefined, unionId: message.senderUnionId, appId: message.senderAppId }
             : undefined,
+          // The exact operate identity the ingress entry's outer gate narrowed
+          // (thread vs new-topic treat cross-ref peers differently).
+          scheduleOperateContext,
         );
         logger.info(`[${logTag}] Schedule command handled`);
         break;

@@ -32,6 +32,10 @@ import type {
 } from '../types.js';
 import { parseScheduleRunAsClaim } from './schedule-run-as.js';
 import {
+  ScheduleTaskGenerationConflictError,
+  scheduleTaskAuthorizationFingerprint,
+} from './schedule-task-generation.js';
+import {
   completeUntilDone,
   isUntilDoneClosed,
   isUntilDoneFinalRun,
@@ -3203,9 +3207,26 @@ export function resolveTaskExecutionPosition(
   return task.rootMessageId ? 'topic' : 'top-level';
 }
 
-export function removeTask(id: string): boolean {
+/** Compare the just-read task generation with the fingerprint the management
+ *  gate authorized. The four management verbs are synchronous, so the check
+ *  and the following write run in one event-loop turn; a mismatch means
+ *  ownership/claim/chat moved after the async authorization and the write must
+ *  not land on the new generation. */
+function assertManagementGeneration(
+  id: string,
+  task: ScheduledTask,
+  expectedFingerprint: string | undefined,
+): void {
+  if (expectedFingerprint === undefined) return;
+  if (scheduleTaskAuthorizationFingerprint(task) !== expectedFingerprint) {
+    throw new ScheduleTaskGenerationConflictError(id);
+  }
+}
+
+export function removeTask(id: string, expectedFingerprint?: string): boolean {
   const task = runtimeTask(id);
   if (!task) return false;
+  assertManagementGeneration(id, task, expectedFingerprint);
   const appId = authorityAppId(task.larkAppId);
   const removed = appId && authorityStore?.isInitialized(appId)
     ? authorityStore.revoke(appId, id)
@@ -3220,9 +3241,10 @@ export function removeTask(id: string): boolean {
   return removed;
 }
 
-export function enableTask(id: string): boolean {
+export function enableTask(id: string, expectedFingerprint?: string): boolean {
   const task = runtimeTask(id);
   if (!task) return false;
+  assertManagementGeneration(id, task, expectedFingerprint);
   // A finished (done / expired) until-done task is closed for good.
   if (isUntilDoneClosed(task)) return false;
   if (durableScheduleGate && finiteRepeatTimes(task)
@@ -3244,9 +3266,10 @@ export function enableTask(id: string): boolean {
   return true;
 }
 
-export function disableTask(id: string): boolean {
+export function disableTask(id: string, expectedFingerprint?: string): boolean {
   const task = runtimeTask(id);
   if (!task) return false;
+  assertManagementGeneration(id, task, expectedFingerprint);
   if (!authorityStore) {
     scheduleStore.updateTask(id, { enabled: false, disabledReason: 'manual', manualRunRequested: undefined });
     if (task.deferredRun) cancelParkedRunForOperator(task, task.deferredRun.runId);
@@ -3258,9 +3281,10 @@ export function disableTask(id: string): boolean {
   return true;
 }
 
-export function runTaskNow(id: string): boolean {
+export function runTaskNow(id: string, expectedFingerprint?: string): boolean {
   const task = runtimeTask(id);
   if (!task) return false;
+  assertManagementGeneration(id, task, expectedFingerprint);
   if (task.lastStatus === 'running') return false;
   // Ask the owning daemon to execute ASAP by advancing nextRunAt.  Its tick
   // (< 30s) will pick it up.  Previously we invoked executeCallback inline,
