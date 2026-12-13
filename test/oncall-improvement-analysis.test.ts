@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ANALYZER_TIMEOUT_MS, analyzeImprovement, analyzerFor, httpAnalyzer, prepareImprovementTargets, selectImprovementChats, SensitiveTargetContentError, validateImprovementOutput } from '../src/services/oncall-improvement/analyzer.js';
 import type { BotConfig } from '../src/bot-registry.js';
 import { collectImprovementEvidence, evidenceText, type Evidence, type ReadLark } from '../src/services/oncall-improvement/collector.js';
+import { IMPROVEMENT_ANALYZER_INPUT_LIMIT, REVIEW_ENVELOPE_BYTES, improvementEvidenceJson } from '../src/services/oncall-improvement/input-budget.js';
 import { readImprovementTargets } from '../src/services/oncall-improvement/apply.js';
 import { normalizeOncallSelfImprovementConfig } from '../src/services/oncall-improvement/policy.js';
 import { sha256 } from '../src/services/oncall-improvement/store.js';
@@ -643,6 +644,35 @@ describe('Oncall analyzer boundary', () => {
       return '{"edits":[]}';
     });
     await expect(analyzeImprovement({ analyze }, [target], [...privateTurns, ...groupEntries], signal)).resolves.toEqual([]);
+  });
+
+  it('keeps archived context paired with its session evidence in each model payload', async () => {
+    const anchor: Evidence = { ...evidence[0], source: 'session', sessionId: 'retained' };
+    const turn: Evidence = { id: 'new-turn', source: 'session', sessionId: 'trimmed', at, text: 's'.repeat(1_200) };
+    const archived = { ...turn, id: 'archived-summary', text: 'Short archive', context: true, archivedTrace: true } as const;
+    const retained = { ...archived, id: 'retained-summary', sessionId: anchor.sessionId };
+    const overhead = REVIEW_ENVELOPE_BYTES + Buffer.byteLength(JSON.stringify(target))
+      + Buffer.byteLength(improvementEvidenceJson(anchor));
+    const fillerBudget = IMPROVEMENT_ANALYZER_INPUT_LIMIT - overhead - 500;
+    const filler = { id: 'x'.repeat(24), source: 'session', at, text: '' } as const;
+    const cost = Buffer.byteLength(improvementEvidenceJson(filler)) + 1;
+    const count = Math.ceil(fillerBudget / (cost + 1_200));
+    const fillerBytes = fillerBudget - count * cost;
+    const fillers = Array.from({ length: count }, (_, index): Evidence => ({
+      ...filler, id: String(index).padStart(24, 'x'), text: 'f'.repeat(Math.floor((fillerBytes + index) / count)),
+    }));
+    const analyze = vi.fn(async (_system: string, payload: string) => {
+      const ids = JSON.parse(payload).evidence.map((entry: Evidence) => entry.id);
+      expect(ids).toContain(anchor.id);
+      expect(ids).toContain(retained.id);
+      expect(ids).not.toContain(turn.id);
+      expect(ids).not.toContain(archived.id);
+      return '{"edits":[]}';
+    });
+
+    await expect(analyzeImprovement({ analyze }, [target], [anchor, ...fillers, turn, archived, retained], signal))
+      .resolves.toEqual([]);
+    expect(analyze).toHaveBeenCalledOnce();
   });
 
   it('pairs the all-rejected error with the response that produced it across batches', async () => {
