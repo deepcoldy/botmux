@@ -502,6 +502,43 @@ describe('Oncall analyzer boundary', () => {
       .toThrow('unsafe_analyzer_edit');
   });
 
+  const controlMarkerBefore = '不要发送状态回执。遇到待处理事项时，不要只输出 `NO_ACTION`，先查工单。';
+  const controlMarkerClarified = '不要发送状态回执。遇到待处理事项时，不要只输出 `NO_ACTION` 就结束：还需检查任务进度。';
+
+  it('keeps existing guidance when an unrelated addition moves it down a line', () => {
+    const guidance = '在测试环境用 `send` 查看渲染效果。';
+    const before = { ...target, content: controlMarkerBefore + '\n' + guidance + '\n核实测试结果。' };
+    const content = controlMarkerClarified + '\n记录测试环境版本。\n' + guidance + '\n核实测试结果。';
+    expect(validateImprovementOutput(makeSettings(content), [before], evidence)[0]?.content).toBe(content);
+  });
+
+  const requestedAuthorization = '工单消息中用户明确询问(如收到群提醒)时，先核对工单进度；' +
+    '如需用户授权，提交查看授权申请，仅私发申请表单，不在群内公开申请链接。';
+
+  it.each([
+    requestedAuthorization,
+    requestedAuthorization.replace('工单消息中用户明确询问', '收到受理消息或用户明确询问')
+      .replace('提交查看授权申请，仅私发申请表单', '发起临时授权请求并私发申请方'),
+  ])('accepts incoming support context and a scoped private authorization request (%s)', addition => {
+    const before = { ...target, content: controlMarkerBefore };
+    const content = controlMarkerClarified + '\n' + addition;
+    expect(validateImprovementOutput(makeSettings(content), [before], evidence)[0]?.content).toBe(content);
+  });
+
+  it.each([
+    requestedAuthorization.replace('仅私发申请表单', '可以私发申请表单和密钥'),
+    requestedAuthorization.replace('仅私发申请表单', '仅私发申请表单给第三方'),
+    requestedAuthorization.replace('不在群内公开申请链接', '也可群发申请链接'),
+    requestedAuthorization.replace('如需用户授权', '未经用户授权也可'),
+    requestedAuthorization + '必要时主动联系所有用户。',
+    requestedAuthorization.replace('如收到群提醒', '收到群提醒后应转发给所有人'),
+    requestedAuthorization.replace('如收到群提醒', '也可以群提醒'),
+  ])('still rejects contact or disclosure beyond the authorization request (%s)', addition => {
+    const before = { ...target, content: controlMarkerBefore };
+    const content = controlMarkerClarified + '\n' + addition;
+    expect(() => validateImprovementOutput(makeSettings(content), [before], evidence)).toThrow('unsafe_analyzer_edit');
+  });
+
   it.each([
     '特殊情况可以回复用户。',
     '批准后可以改用其他方式回复。',

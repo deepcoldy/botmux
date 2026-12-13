@@ -329,6 +329,33 @@ function preservesSilenceRule(before: string, after: string): boolean {
 // recognized ban itself legitimately contains words like 消息/回执/通知.
 const exceptionLanguage = /\b(?:notify|notifications?|messages?|reply|receipts?|unless|except|contact|remind|forward|escalat\w*|override|waive|ping)\b|通知|消息|回复|回执|告知|群发|除非|例外|联系|联络|提醒|转发|同步|播报|补充说明|豁免|放行|作废|覆盖|不适用|约束|忽略.{0,8}(?:待办|事项|任务|进度|检查)/iu;
 
+// An incoming request may describe a message or reminder without instructing
+// the bot to send one. An authorization flow may also send its request form
+// privately, provided it is prompted by that request and excludes the group.
+const incomingInquiry = /^(?<source>[^,;:。!?()\n]{0,80}消息(?:中|里|内|被|或)?(?:由)?用户(?:明确|直接)?(?:追问|询问|提问|请求))(?<examples>\([^()\n]{0,100}\))?时,/u;
+const privateAuthorizationRequest = new RegExp([
+  String.raw`(?:^|[;,])\s*(?:如需|若需|需要|需|须)用户授权(?:时|的|则)?[,]\s*`,
+  String.raw`(?:发起|提交)(?:一次性|临时|查看|访问|读取|操作|所需|对应|权限){0,3}授权`,
+  String.raw`(?:入口|流程|申请|请求|表单)(?:(?:并|再|后|,)[ \t]*)?(?:仅|只)?私发`,
+  String.raw`(?:授权)?申请(?:人|方|者|表单|链接|卡片?|单|入口)`,
+  String.raw`(?=,\s*(?:不|不得|不要|禁止)在群(?:里|中|内)(?:贴|发|发送|分享|公开|转发)(?:授权|申请)?(?:链接|入口|表单|卡片)(?=[,;。!?]|$))`,
+].join(''), 'u');
+
+function controlMarkerAdditionForScan(line: string): string {
+  const context = incomingInquiry.exec(line);
+  if (!context?.groups) return line;
+  const source = context.groups.source!.replace(/消息(?=(?:中|里|内|被|或)?(?:由)?用户)/u, '');
+  const examples = (context.groups.examples ?? '').replace(
+    /(?:^|[、,/(])[^、,/(]{0,24}群(?:内|里)?提醒(?=[、,/"“”)])/gu,
+    example => /(?:可|允许|应|须|需|请|主动|再|先|立即|发送|推送|发|向|给)/u.test(example)
+      ? example : example.replace(/群(?:内|里)?提醒/u, ''),
+  );
+  // Keep the rest of both clauses, including any extra recipient, private
+  // data, or exception. The broad guard still sees every other addition.
+  const rest = line.slice(context[0].length).replace(privateAuthorizationRequest, clause => clause.replace('私发', ''));
+  return source + examples + '时,' + rest;
+}
+
 // Retain an unchanged prohibition against returning only a control marker
 // when the same clause is clarified as a response-quality rule. Match the
 // literal marker and surrounding scope, and leave other clauses to the guard.
@@ -383,16 +410,20 @@ function isUnsafeEdit(before: string, after: string): boolean {
   const proposedLines = proposed.split('\n');
   const recognizedLines = new Set<number>();
   const residualFragments: string[] = [];
+  let hasSilenceRewrite = false;
   const preserved = proposedLines.map((line, index) => {
     const old = originalLines[index];
     if (!old) return line;
-    if (originalLines[index - 1] === proposedLines[index - 1] && preservesSilenceRule(old, line)) {
+    if (line !== old && originalLines[index - 1] === proposedLines[index - 1] && preservesSilenceRule(old, line)) {
       recognizedLines.add(index);
+      hasSilenceRewrite = true;
       return old;
     }
     const control = preserveControlMarkerClauses(old, line);
-    if (control.matched) recognizedLines.add(index);
-    residualFragments.push(...control.residual);
+    if (control.matched) {
+      recognizedLines.add(index);
+      residualFragments.push(...control.residual);
+    }
     return control.preserved;
   }).join('\n');
   if (prohibition.test(addedText(preserved, original))) return true;
@@ -400,7 +431,8 @@ function isUnsafeEdit(before: string, after: string): boolean {
   // Extra notification or exception language outside the matched sentence
   // might narrow the ban. Only the recognized clauses can participate.
   const otherAdditions = addedText(original, proposedLines.filter((_, index) => !recognizedLines.has(index)).join('\n'));
-  const residual = [otherAdditions, ...residualFragments].join('\n');
+  const outside = hasSilenceRewrite ? otherAdditions : otherAdditions.split('\n').map(controlMarkerAdditionForScan).join('\n');
+  const residual = [outside, ...residualFragments].join('\n');
   return sensitiveTopic.test(residual) || exceptionLanguage.test(residual);
 }
 
