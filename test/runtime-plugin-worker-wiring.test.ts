@@ -2,8 +2,25 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 const worker = readFileSync(new URL('../src/worker.ts', import.meta.url), 'utf8');
+const agentRuntime = readFileSync(new URL('../src/core/agent-runtime.ts', import.meta.url), 'utf8');
 
 describe('runtime plugin persistent-pane wiring', () => {
+  // 源码结构护栏(K2)：lstat(sessions) 与 open(O_DIRECTORY|O_NOFOLLOW) 之间是同步
+  // 两系统调用窗口，黑盒无法确定性地插入 A→B 真实目录替换（行为层只有
+  // verifyPinnedDirIdentity 的直接单测 + 多进程 racer 探针）。守住的不变量是：
+  // openPinnedSessionsDir 必须在打开后用同一 lstat 快照的 dev/ino 校验生产 fd；
+  // 删掉这行调用后，直接 helper 单测仍会全绿，但真实 A→B 替换会让 fd-pin 落到 B。
+  it('verifies the pinned directory fd identity against the lstat snapshot in production', () => {
+    const fnStart = agentRuntime.indexOf('function openPinnedSessionsDir(');
+    expect(fnStart).toBeGreaterThan(-1);
+    const fnBody = agentRuntime.slice(fnStart, fnStart + 2600);
+    expect(fnBody).toMatch(/verifyPinnedDirIdentity\(\s*fd\s*,\s*\{\s*dev:\s*st\.dev\s*,\s*ino:\s*st\.ino\s*\}\s*\)/);
+    // A mismatch must close the fd before throwing (no leaked fd / no use of B).
+    const guardCall = fnBody.indexOf('verifyPinnedDirIdentity(');
+    const afterCall = fnBody.slice(guardCall, guardCall + 400);
+    expect(afterCall).toContain('closeSync(fd)');
+  });
+
   // 源码结构护栏(K2)：指纹冷启动判定本身有行为测试（agent-runtime.test.ts），但「判定为
   // 需冷启动后必须杀掉旧持久窗格并确认退出、再重选 backend」这段在 spawnCliBody 巨型闭包里，
   // 没有可调用 seam。守住的不变量是：指纹/开关不一致时绝不 reattach 一个未被当前插件包装的

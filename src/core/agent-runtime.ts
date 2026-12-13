@@ -426,17 +426,21 @@ function stampLeafName(sessionId: string): string {
  * Result of pinning the shared `sessions` root:
  * - `ok`: a real directory was opened and identity-verified; use fd/base and
  *   close `fd` when done.
- * - `unsafe-root`: the path is a symlink/non-directory (or its identity could not
- *   be confirmed). Callers must NOT create/delete through it. The read path
- *   maps this to UNREADABLE (the enforcement point); write paths skip the stamp
- *   rather than abort the launch, because the read gate still forces a cold
- *   start and this only affects a non-default relocated layout.
- * - `null`: the directory is absent and `create=false` (genuine "no stamp").
+ * - `unsafe-root`: the path is a symlink/non-directory. Callers must NOT
+ *   create/delete through it. The read path maps this to UNREADABLE (the
+ *   enforcement point); write paths skip the stamp rather than abort the
+ *   launch, because the read gate still forces a cold start and this only
+ *   affects a non-default relocated layout.
+ * - `missing`: the directory does not exist (only returned for create=false).
+ *   The read path treats a missing PARENT as UNREADABLE too: its absence cannot
+ *   be distinguished from a root that was just moved away with the old stamp
+ *   inside, so it must not be misread as a stable legacy "no stamp". Only a
+ *   leaf ENOENT after a successful pin of a real directory is genuine absent.
  */
 type PinnedSessionsDir =
   | { kind: 'ok'; fd: number; base: string }
   | { kind: 'unsafe-root' }
-  | null;
+  | { kind: 'missing' };
 
 function openPinnedSessionsDir(dataDir: string, create: boolean): PinnedSessionsDir {
   const dir = join(dataDir, 'sessions');
@@ -445,7 +449,7 @@ function openPinnedSessionsDir(dataDir: string, create: boolean): PinnedSessions
     st = lstatSync(dir, { bigint: true });
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
-    if (!create) return null;
+    if (!create) return { kind: 'missing' };
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     st = lstatSync(dir, { bigint: true });
   }
@@ -574,8 +578,12 @@ export function readRuntimePluginStamp(dataDir: string, sessionId: string): stri
   } catch {
     return RUNTIME_PLUGIN_STAMP_UNREADABLE;
   }
-  if (dir === null) return undefined;
-  if (dir.kind === 'unsafe-root') return RUNTIME_PLUGIN_STAMP_UNREADABLE;
+  if (dir.kind === 'missing' || dir.kind === 'unsafe-root') {
+    // A missing/redirected PARENT is not a stable legacy absence: the old stamp
+    // may live in a moved-away directory. Force cold; only a leaf ENOENT under a
+    // successfully pinned real dir (below) is genuine "no stamp".
+    return RUNTIME_PLUGIN_STAMP_UNREADABLE;
+  }
 
   // Bind identity to ONE file object: open O_NOFOLLOW (rejects symlinks, so a
   // dangling/valid link can never be read as a stamp), fstat the opened fd, and
@@ -586,7 +594,7 @@ export function readRuntimePluginStamp(dataDir: string, sessionId: string): stri
   try {
     fd = openSync(join(dir.base, name), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
   } catch (error) {
-    closeSync(dir.fd);
+    try { closeSync(dir.fd); } catch { /* best effort: preserve classification */ }
     const code = (error as NodeJS.ErrnoException)?.code;
     if (code === 'ENOENT') return undefined;
     // ELOOP (symlink), EACCES, etc. → unconfirmable.
@@ -628,8 +636,7 @@ export function markRuntimePluginStampPending(dataDir: string, sessionId: string
   // gate still forces a cold start, so safety is enforced at the decision point.
   // Real I/O errors and the dev/ino race mismatch still throw (fail closed).
   const dir = openPinnedSessionsDir(dataDir, true);
-  if (dir === null) throw new Error('runtime plugin stamp sessions directory unavailable');
-  if (dir.kind === 'unsafe-root') return;
+  if (dir.kind !== 'ok') return; // unsafe-root / (missing cannot occur with create)
   try {
     // Self-heal an abnormal directory/symlink at the stamp leaf: the atomic rename
     // cannot replace a directory (EISDIR) and a failed first write would wedge
@@ -656,7 +663,7 @@ export function writeRuntimePluginStamp(dataDir: string, sessionId: string, fing
     } catch {
       return;
     }
-    if (dir === null || dir.kind === 'unsafe-root') return;
+    if (dir.kind !== 'ok') return; // missing or unsafe-root: nothing safe to clear
     try {
       removePinnedLeaf(dir.base, name);
     } finally {
@@ -665,8 +672,7 @@ export function writeRuntimePluginStamp(dataDir: string, sessionId: string, fing
     return;
   }
   const dir = openPinnedSessionsDir(dataDir, true);
-  if (dir === null) throw new Error('runtime plugin stamp sessions directory unavailable');
-  if (dir.kind === 'unsafe-root') return; // see markPending: read gate enforces cold
+  if (dir.kind !== 'ok') return; // see markPending: read gate enforces cold
   try {
     writePinnedAtomic(dir.base, name, fingerprint);
   } finally {

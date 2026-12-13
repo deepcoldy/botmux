@@ -376,12 +376,34 @@ describe('runtime plugin persistent-pane stamp', () => {
   it('round-trips the stamp and removes it for an unwrapped launch', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-stamp-'));
     roots.push(dataDir);
-    expect(readRuntimePluginStamp(dataDir, 's1')).toBeUndefined();
+    // A missing PARENT is unconfirmable (the old stamp could be in a moved-away
+    // root), not a stable legacy absence.
+    expect(readRuntimePluginStamp(dataDir, 's1')).toBe(RUNTIME_PLUGIN_STAMP_UNREADABLE);
     writeRuntimePluginStamp(dataDir, 's1', 'fp');
     expect(readRuntimePluginStamp(dataDir, 's1')).toBe('fp');
     writeRuntimePluginStamp(dataDir, 's1', undefined);
+    // After clearing, the real sessions dir remains and only the leaf is gone:
+    // that is genuine absent → undefined (OFF + absent keeps the legacy warm path).
     expect(readRuntimePluginStamp(dataDir, 's1')).toBeUndefined();
     expect(existsSync(join(dataDir, 'sessions', 's1.runtime-plugin'))).toBe(false);
+  });
+
+  it('distinguishes a missing sessions parent from a missing stamp leaf', () => {
+    // P2 (review 6318949829): parent-missing must force cold even when plugin is
+    // off (provenance may have moved); leaf-ENOENT under a pinned real dir is
+    // the stable legacy "no stamp" and stays warm when off.
+    const root = mkdtempSync(join(tmpdir(), 'agent-runtime-parent-missing-'));
+    roots.push(root);
+    const noParent = join(root, 'noparent');
+    mkdirSync(noParent, { recursive: true });
+    const stamp = readRuntimePluginStamp(noParent, 's1');
+    expect(stamp).toBe(RUNTIME_PLUGIN_STAMP_UNREADABLE);
+    expect(runtimePluginRequiresColdStart(stamp, undefined, false)).toBe(true);
+
+    const withDir = join(root, 'withdir');
+    mkdirSync(join(withDir, 'sessions'), { recursive: true });
+    expect(readRuntimePluginStamp(withDir, 's1')).toBeUndefined();
+    expect(runtimePluginRequiresColdStart(undefined, undefined, false)).toBe(false);
   });
 
   it('a stamped pane with an edited plugin is not reused', () => {
