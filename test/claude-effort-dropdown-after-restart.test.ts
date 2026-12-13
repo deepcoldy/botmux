@@ -269,6 +269,21 @@ describe('Claude effort dropdown after restart (#5087)', () => {
       });
     });
 
+    it('P2-1 R3: floor at spawn start admits the first answer written before watcher attach', () => {
+      // CLI spawns at t=0 and writes its first answer at 0.5s; the watcher
+      // attaches at 1s. The floor must be the spawn/process boundary (0), not
+      // the attach time (1s), otherwise that real first proof is rejected and
+      // the offset has already advanced so it can never be recovered.
+      const spawnMs = Date.parse('2026-04-01T10:00:00.000Z');
+      const firstAnswer = assistantEvent('claude-opus-4-6', 'first-0.5s', '2026-04-01T10:00:00.500Z');
+      const tracker = new ClaudeModelFallbackTracker();
+      tracker.bind(CLAUDE_SID);
+      tracker.advanceLiveProofFloor(spawnMs);
+      expect(tracker.observe([firstAnswer])).toEqual({
+        claudeSessionId: CLAUDE_SID, servingModel: 'claude-opus-4-6',
+      });
+    });
+
     it('advanceLiveProofFloor is monotonic and reset clears it', () => {
       const tracker = new ClaudeModelFallbackTracker();
       tracker.bind(CLAUDE_SID);
@@ -695,6 +710,7 @@ describe('PR #5175 review edge regressions (generation/session/floor)', () => {
         // Speculative snapshot taken before the live proof.
         statuslineLaunchFenceRollback: { launchGen: 'g', notBeforeMs: 1, activeModelStale: true, activeModelFromSeed: true },
         modelLiveProofWorkerGeneration: 1, modelLiveProofSpawnGeneration: 2,
+        modelLiveProofClaudeSessionId: CLAUDE_SID,
       };
       const handle = makeHandler(['local_process_attestation', 'model_fallback'], {
         ds, effectiveCliId: 'claude-code',
@@ -715,6 +731,60 @@ describe('PR #5175 review edge regressions (generation/session/floor)', () => {
     }
   });
 
+  it('P2-4b: a proof for session A does not exempt a same-spawn attestation after moving to B', () => {
+    const sidA = CLAUDE_SID;
+    const sidB = 'e5e5e5e5-0000-4000-8000-000000005175';
+    const ds: any = {
+      larkAppId: APP_ID, chatId: 'oc', session: { sessionId: 's', cliSessionId: sidA, workerGeneration: 1 },
+      activeModel: 'claude-sonnet-4-6', statuslineActiveModelStale: false,
+      localProcessAttestation: { cliSpawnGeneration: 1 },
+    };
+    const handle = makeHandler(['local_process_attestation', 'model_fallback', 'cli_session_id'], {
+      ds, effectiveCliId: 'claude-code',
+      resolveStaleWindowLaunchModel, mergeModelFallbackObservation, normalizeClaudeModelId: (m: string) => m,
+      applyClaudeEffortObservation, persistStreamCardState: () => {}, scheduleActiveRuntimePatch: vi.fn(),
+      sessionStore: { updateSession: vi.fn() }, config: { terminalEffortWriteback: false },
+      isLocalCliOpenReady: () => false, recordOwnershipForDaemonSession: vi.fn(),
+      noteProjectAssociationChanged: vi.fn(), managedAuxUiSuppressed: () => true,
+      syncAntigravityGroupTitle: vi.fn(), cliAutoTitlePoller: { trigger: vi.fn() },
+      scheduleStreamingCardTitlePatch: vi.fn(),
+    }).handle;
+
+    // Live proof for spawn 2 while still on session A.
+    handle({ type: 'model_fallback', claudeSessionId: sidA, servingModel: 'claude-sonnet-4-6', cliSpawnGeneration: 2 });
+    expect(ds.statuslineActiveModelStale).toBe(false);
+    // Native episode moves to B (clears the A proof correlation).
+    handle({ type: 'cli_session_id', cliSessionId: sidB });
+    expect(ds.session.cliSessionId).toBe(sidB);
+    // Late gen-2 attestation must re-arm stale for B, not inherit A's proof.
+    handle({ type: 'local_process_attestation', backendType: 'tmux', cliSpawnGeneration: 2 });
+    expect(ds.statuslineActiveModelStale).toBe(true);
+  });
+
+  it('P2-3b: a throwing runtime patch still commits the native session migration', () => {
+    const updateSession = vi.fn();
+    const ds: any = {
+      session: { cliSessionId: 'old-sid', workerGeneration: 1, pendingForkSession: true, titleSource: 'cli' },
+      activeReasoningEffort: 'high',
+    };
+    const handle = loadWorkerPoolMessageHandlers(['cli_session_id'], {
+      ds, effectiveCliId: 'claude-code', isLocalCliOpenReady: () => false,
+      sessionStore: { updateSession }, recordOwnershipForDaemonSession: vi.fn(),
+      noteProjectAssociationChanged: vi.fn(), managedAuxUiSuppressed: () => true,
+      syncAntigravityGroupTitle: vi.fn(), cliAutoTitlePoller: { trigger: vi.fn() },
+      scheduleStreamingCardTitlePatch: vi.fn(),
+      scheduleActiveRuntimePatch: () => { throw new Error('card-build-failed'); },
+      logger: { warn: vi.fn() }, t: '5175-test',
+    });
+
+    expect(() => handle({ type: 'cli_session_id', cliSessionId: 'new-sid' })).not.toThrow();
+    // Core migration committed despite the card patch failure.
+    expect(ds.session.cliSessionId).toBe('new-sid');
+    expect(ds.session.pendingForkSession).toBeUndefined();
+    expect(ds.activeReasoningEffort).toBeUndefined();
+    expect(updateSession).toHaveBeenCalledWith(ds.session);
+  });
+
   it('real observeModelFallbackEvents wrapper binds, forwards events and raises the floor', () => {
     const observe = vi.fn(() => null);
     const advanceFloor = vi.fn();
@@ -732,6 +802,22 @@ describe('PR #5175 review edge regressions (generation/session/floor)', () => {
     expect(advanceFloor).toHaveBeenCalledWith(12345);
     expect(observe).toHaveBeenCalledExactlyOnceWith(events);
     expect(report).toHaveBeenCalledWith(null);
+  });
+
+  it('wrapper raises the floor even for an empty batch (ordering regression)', () => {
+    const observe = vi.fn(() => null);
+    const advanceFloor = vi.fn();
+    const tracker: any = { boundClaudeSessionId: CLAUDE_SID, observe, bind: vi.fn(), advanceLiveProofFloor: advanceFloor };
+    const fn = loadWorkerFunction<(p: string, e: TranscriptEvent[], o?: { liveFloorMs?: number }) => void>('observeModelFallbackEvents', {
+      lastInitConfig: { cliId: 'claude-code' },
+      modelFallbackTracker: tracker,
+      sessionIdFromJsonlPath: () => CLAUDE_SID,
+      reportModelFallbackObservation: vi.fn(),
+      bridgeJsonlPath: `/data/${CLAUDE_SID}.jsonl`,
+    });
+    fn(`/data/${CLAUDE_SID}.jsonl`, [], { liveFloorMs: 999 });
+    expect(advanceFloor).toHaveBeenCalledWith(999);
+    expect(observe).not.toHaveBeenCalled();
   });
 
   it('reportModelFallbackObservation tags the current cliSpawnGeneration', () => {

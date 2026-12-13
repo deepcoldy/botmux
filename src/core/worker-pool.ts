@@ -33160,7 +33160,9 @@ function setupWorkerHandlers(
         const proofCoversSpawn = (spawnGen: number | undefined): boolean =>
           spawnGen !== undefined
           && ds.modelLiveProofWorkerGeneration === workerGeneration
-          && ds.modelLiveProofSpawnGeneration === spawnGen;
+          && ds.modelLiveProofSpawnGeneration === spawnGen
+          && ds.modelLiveProofClaudeSessionId !== undefined
+          && ds.modelLiveProofClaudeSessionId === ds.session.cliSessionId;
         const restoreLaunchFence = (spawnGen?: number): void => {
           const previous = ds.statuslineLaunchFenceRollback;
           if (!previous) return;
@@ -34509,6 +34511,9 @@ function setupWorkerHandlers(
         const wasLocalCliOpenReady = isLocalCliOpenReady(ds, { cliId: effectiveCliId });
         const previousNativeId = ds.session.cliSessionId;
         const nativeEpisodeChanged = !!previousNativeId && previousNativeId !== msg.cliSessionId;
+        // Deferred until after the id assignment + persistence so a card-render
+        // throw can never block the core /clear//resume state migration.
+        let claudeEffortClearedForEpisode = false;
         // Invalidate card promotion without rewriting the canonical session
         // title used by Dashboard/group naming/relay. Keeping the old native id
         // also lets a later /resume back to that conversation reuse its title.
@@ -34536,10 +34541,13 @@ function setupWorkerHandlers(
             // for the new session does not prove its effort.
             if (ds.activeReasoningEffort !== undefined) {
               ds.activeReasoningEffort = undefined;
-              // The auto-title patch may be a no-op when auto-title is off, so
-              // explicitly refresh the runtime card to drop the stale selection.
-              scheduleActiveRuntimePatch(ds);
+              claudeEffortClearedForEpisode = true;
             }
+            // The old session's generation proof must not exempt a late
+            // attestation after the episode move.
+            ds.modelLiveProofWorkerGeneration = undefined;
+            ds.modelLiveProofSpawnGeneration = undefined;
+            ds.modelLiveProofClaudeSessionId = undefined;
           }
         }
         ds.session.cliSessionId = msg.cliSessionId;
@@ -34570,6 +34578,16 @@ function setupWorkerHandlers(
           // Hide the previous episode's automatic/CLI-canonical title before the
           // asynchronous read for the new conversation completes.
           if (nativeEpisodeChanged) scheduleStreamingCardTitlePatch(ds);
+          // The native id migration and persistence above are already committed.
+          // Refresh the runtime card best-effort (auto-title-off otherwise leaves
+          // the stale effort selection); a card-build failure must never roll back
+          // or block the session migration.
+          if (claudeEffortClearedForEpisode) {
+            try { scheduleActiveRuntimePatch(ds); }
+            catch (patchError) {
+              logger.warn(`[${t}] runtime patch after native episode change failed: ${patchError instanceof Error ? patchError.message : String(patchError)}`);
+            }
+          }
           if (previousNativeId && previousNativeId !== msg.cliSessionId) {
             noteProjectAssociationChanged(ds.session);
           }
@@ -34995,11 +35013,13 @@ function setupWorkerHandlers(
             }
             ds.activeModelFromSeed = false;
             ds.statuslineActiveModelStale = false;
-            // Correlate this live proof with its spawn so a late attestation
-            // for the same generation does not re-arm the fence (P2-4).
+            // Correlate this live proof with its spawn AND native session so a
+            // late attestation for the same process generation cannot be
+            // exempted after a /clear /resume moved to another session (P2-4).
             if (typeof msg.cliSpawnGeneration === 'number') {
               ds.modelLiveProofWorkerGeneration = workerGeneration;
               ds.modelLiveProofSpawnGeneration = msg.cliSpawnGeneration;
+              ds.modelLiveProofClaudeSessionId = msg.claudeSessionId;
             }
             if (ds.activeModel !== servingModel) {
               ds.activeModel = servingModel;

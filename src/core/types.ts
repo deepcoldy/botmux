@@ -1063,6 +1063,10 @@ export interface DaemonSession {
    *  reordering on delayed native-relay / zellij PID discovery). */
   modelLiveProofWorkerGeneration?: number;
   modelLiveProofSpawnGeneration?: number;
+  /** Native Claude session id of the latest non-seeded live model proof. A
+   *  proof for one native episode must not exempt a late attestation after a
+   *  /clear or /resume moved the session to another id. */
+  modelLiveProofClaudeSessionId?: string;
   /** State captured before a speculative launch generation is assigned. A real
    * fresh-spawn attestation discards it; a folded restart or warm reattach
    * restores the last attested generation and time/model fences instead of
