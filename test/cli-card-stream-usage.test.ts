@@ -220,5 +220,47 @@ describe('readCardStreamUsageSnapshot', () => {
         totalTokens: 960,
       });
     });
+
+    it('keeps an adopted session on daemon TRAE_HOME even when the local row is invisible', () => {
+      // The caller (resolveSessionAppId) can already hold the authoritative
+      // adopted session from the daemon IPC while this short-lived CLI's own
+      // getSession re-lookup misses (sandboxed/non-owning CLI, unreadable
+      // store). Adoption must then come from the passed fact, not from a
+      // second store read that fails open to the bot one-shot child env.
+      const daemonHome = join(root, 'daemon-default-trae-norow');
+      const childHome = join(root, 'bot-child-trae-norow');
+      mkdirSync(daemonHome, { recursive: true });
+      process.env.TRAE_HOME = daemonHome;
+
+      const adoptedCliSid = randomUUID();
+      writeTraexRollout(daemonHome, adoptedCliSid, {
+        inputTokens: 900,
+        cachedInputTokens: 300,
+        outputTokens: 60,
+      });
+
+      const larkAppId = 'cli_card_stream_traex_adopted_norow';
+      registerBot({
+        larkAppId,
+        larkAppSecret: '',
+        apiOnly: true,
+        cliId: 'traex',
+        allowedUsers: [],
+        env: { TRAE_HOME: childHome },
+      });
+
+      // No createSession/updateSession: the adopted row is deliberately absent
+      // from this process's session store.
+      expect(readCardStreamUsageSnapshot({
+        sessionId: 'sid_adopted_without_local_row',
+        adoptedFrom: { cliId: 'traex', sessionId: adoptedCliSid, cwd: root },
+      }, larkAppId)).toEqual({
+        inputTokens: 600,
+        outputTokens: 60,
+        cacheReadTokens: 300,
+        cacheCreateTokens: 0,
+        totalTokens: 960,
+      });
+    });
   });
 });

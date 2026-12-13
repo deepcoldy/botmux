@@ -34,7 +34,9 @@ export function readCardStreamUsageSnapshot(
     cliSessionId: session.cliSessionId ?? session.adoptedFrom?.sessionId,
     cwd,
     larkAppId,
-    ...(cliId === 'traex' ? { traeHome: sessionTraexHome(session.sessionId, larkAppId, cwd) } : {}),
+    ...(cliId === 'traex'
+      ? { traeHome: sessionTraexHome(session.sessionId, larkAppId, cwd, { adopted: Boolean(session.adoptedFrom) }) }
+      : {}),
     fresh: true,
   });
   const usage = snapshot.tokens;

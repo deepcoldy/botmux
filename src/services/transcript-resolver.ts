@@ -72,9 +72,22 @@ export function sessionCliEnv(sessionId: string, larkAppId?: string): NodeJS.Pro
 
 /** The TRAE root used by this session's CLI child. Compose the same launch-
  *  aware environment as the other native transcript readers, then preserve its
- *  HOME fallback as well as an explicit TRAE_HOME override. */
-export function sessionTraexHome(sessionId: string, larkAppId?: string, workingDir?: string): string {
-  const home = resolveTraexChildHome({ baseEnv: sessionCliEnv(sessionId, larkAppId) });
+ *  HOME fallback as well as an explicit TRAE_HOME override.
+ *
+ *  `adopted` carries the caller's authoritative adoption fact. Callers that
+ *  already hold the resolved session row must pass it: an adopted process was
+ *  not launched with this bot's child overlay, and re-deriving adoption from a
+ *  second `getSession` lookup can miss (sandboxed/non-owning CLI, unreadable
+ *  store) and then wrongly fall back to the bot one-shot env. When the fact is
+ *  known, use the daemon-inherited environment directly. */
+export function sessionTraexHome(
+  sessionId: string,
+  larkAppId?: string,
+  workingDir?: string,
+  opts?: { adopted?: boolean },
+): string {
+  const baseEnv = opts?.adopted ? process.env : sessionCliEnv(sessionId, larkAppId);
+  const home = resolveTraexChildHome({ baseEnv });
   return isAbsolute(home) ? home : resolve(workingDir ?? process.cwd(), home);
 }
 
