@@ -174,13 +174,13 @@ export async function resolveAgentRuntime(
   launch: Launch,
   options: { timeoutMs?: number } = {},
 ): Promise<ResolvedRuntimeCommand> {
-  const { fingerprint: loadedFingerprint, mod } = await loadRuntimePluginModule(modulePath);
-  const { beforeAgentSpawn } = mod;
-  if (typeof beforeAgentSpawn !== 'function') throw new Error('Missing beforeAgentSpawn hook');
-  const plan = await withTimeout(
-    Promise.resolve().then(() => (beforeAgentSpawn as BeforeAgentSpawn)(launch)),
-    options.timeoutMs ?? RUNTIME_PLUGIN_HOOK_TIMEOUT_MS,
-  );
+  // One deadline covers loading (including module top-level await) and the hook.
+  const { plan, loadedFingerprint } = await withTimeout((async () => {
+    const { fingerprint, mod } = await loadRuntimePluginModule(modulePath);
+    const { beforeAgentSpawn } = mod;
+    if (typeof beforeAgentSpawn !== 'function') throw new Error('Missing beforeAgentSpawn hook');
+    return { plan: await (beforeAgentSpawn as BeforeAgentSpawn)(launch), loadedFingerprint: fingerprint };
+  })(), options.timeoutMs ?? RUNTIME_PLUGIN_HOOK_TIMEOUT_MS);
   if (!plan || typeof plan.bin !== 'string' || !isAbsolute(plan.bin) || hasNul(plan.bin)
     || typeof plan.cwd !== 'string' || !isAbsolute(plan.cwd) || hasNul(plan.cwd)
     || !Array.isArray(plan.args)

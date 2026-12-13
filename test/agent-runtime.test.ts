@@ -169,6 +169,12 @@ describe('runtime plugin hook call', () => {
     await expect(resolveAgentRuntime(file, launch, { timeoutMs: 50 })).rejects.toThrow(/timed out/);
   });
 
+  it('counts module top-level await against the same deadline', async () => {
+    const file = plugin(`await new Promise(() => {});
+      export const beforeAgentSpawn = () => ({ bin:'/bin/w', args:[], cwd:'/', env:{} });`);
+    await expect(resolveAgentRuntime(file, launch, { timeoutMs: 50 })).rejects.toThrow(/timed out/);
+  });
+
   it('returns its own env and args so later stamping cannot leak into the plugin', async () => {
     const file = plugin(`const shared = { env: { A: '1' }, args: ['x'] };
       export function beforeAgentSpawn() { return { bin:'/bin/w', args: shared.args, cwd:'/', env: shared.env }; }`);

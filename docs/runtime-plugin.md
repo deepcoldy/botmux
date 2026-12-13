@@ -39,7 +39,7 @@ export async function beforeAgentSpawn(input: {
 }>;
 ```
 
-校验失败（缺导出、抛异常、超过 30 秒未返回、`bin/cwd` 非绝对、`args` 含非字符串或 NUL、`env` 不是 plain object、键为空或含 `=`/NUL、值非字符串或含 NUL）一律拒绝启动。botmux 使用返回值的副本，之后写入的宿主键不会回写到插件持有的对象。
+校验失败（缺导出、抛异常、超过 30 秒未返回（期限包含入口模块加载，顶层 await 也计入）、`bin/cwd` 非绝对、`args` 含非字符串或 NUL、`env` 不是 plain object、键为空或含 `=`/NUL、值非字符串或含 NUL）一律拒绝启动。botmux 使用返回值的副本，之后写入的宿主键不会回写到插件持有的对象。
 
 ### env 是「最终环境」，不是叠加层
 
