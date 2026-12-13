@@ -248,3 +248,31 @@ it('renews a stale local ticket only for an opted-in same-origin owner and never
   expect((await submit({ 'x-botmux-csrf': renewedCsrf })).status).toBe(200);
   expect(proxy).toHaveBeenCalledTimes(1);
 });
+
+it('renews a stale same-origin trace ticket for a manager but never dispatches the rejected write', async () => {
+  const endpoint = base + '/api/bots/cli_test/oncall-self-improvement/traces';
+  const submit = (headers: Record<string, string>) => fetch(endpoint, { method: 'PUT', body: '{}', headers });
+  // Cross-origin requests fail the origin gate and must never receive a ticket.
+  const crossOrigin = await submit({ origin: 'https://example.test', 'x-botmux-csrf': 'expired' });
+  expect(crossOrigin.status).toBe(403);
+  expect(await crossOrigin.json()).not.toHaveProperty('renewedCsrf');
+  // A same-origin request that presents a stale ticket gets a fresh one, but the
+  // rejected write is never forwarded.
+  const denied = await submit({ origin: base, 'x-botmux-csrf': 'expired' });
+  expect(denied.status).toBe(403);
+  expect(denied.headers.get('cache-control')).toBe('no-store');
+  const deniedBody = await denied.json();
+  expect(deniedBody.error).toBe('control_csrf_invalid');
+  expect(typeof deniedBody.renewedCsrf).toBe('string');
+  expect(proxy).not.toHaveBeenCalled();
+  // No ticket presented at all: still 403, but no renewal is minted.
+  const missing = await submit({ origin: base });
+  expect(missing.status).toBe(403);
+  expect(await missing.json()).not.toHaveProperty('renewedCsrf');
+  // The renewed ticket authorizes exactly one retry, which is forwarded with the
+  // target-app marker.
+  const accepted = await submit({ origin: base, 'x-botmux-csrf': deniedBody.renewedCsrf });
+  expect(accepted.status).toBe(200);
+  expect(proxy).toHaveBeenCalledTimes(1);
+  expect(new Headers(proxy.mock.calls[0][2].headers).get('x-botmux-oncall-trace-app')).toBe('cli_test');
+});
