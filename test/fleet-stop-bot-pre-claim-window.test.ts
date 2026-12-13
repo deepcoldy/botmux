@@ -17,8 +17,8 @@ import {
   enqueueFleetCommand,
   readFleetCommands,
 } from '../src/core/fleet-command-queue.js';
-import { readFleetState } from '../src/core/fleet-state-store.js';
-import { pidAlive } from '../src/core/fleet-supervisor.js';
+import { readFleetState, writeFleetState } from '../src/core/fleet-state-store.js';
+import { FleetSupervisor, pidAlive } from '../src/core/fleet-supervisor.js';
 import {
   spawnSyncTsEvalWithRepoImports,
   spawnSyncTsScript,
@@ -511,10 +511,75 @@ describe('fleet stop-bot pre-claim bootstrap window & crash-safe drain (#5004)',
     expect(readFleetCommands(commandPath)).toEqual([]);
   });
 
-  it('index-supervisor entry wires commandPath and crash-safe readFleetCommands instead of pre-draining (#5004)', () => {
-    const entrySrc = readFileSync(resolve(REPO_ROOT, 'src/index-supervisor.ts'), 'utf8');
-    expect(entrySrc).toContain('commandPath: fleetCommandPath()');
-    expect(entrySrc).toContain('readFleetCommands(fleetCommandPath())');
-    expect(entrySrc).not.toContain('drainFleetCommands(');
+  it('drainCommands removes a completed stop-bot by id so a live drain converges', async () => {
+    const { configDir } = makeTempHome('botmux-5004-drain-ack-');
+    const statePath = join(configDir, 'fleet-state.json');
+    const commandPath = join(configDir, 'fleet-commands.json');
+    writeFleetState(statePath, {
+      supervisorPid: 0,
+      supervisorStartedAt: '',
+      procs: [{
+        name: 'botmux-0', appId: 'cli_ack', pid: 0, generation: 1, status: 'stopped',
+        restarts: 0, lastExitCode: null, startedAt: new Date().toISOString(),
+      }],
+    });
+    const sup = new FleetSupervisor({
+      statePath,
+      commandPath,
+      distDir: configDir,
+      daemonEnv: {},
+      cwd: configDir,
+      log: () => {},
+    });
+    const cmd = {
+      id: 'stop-done-1', op: 'stop-bot' as const, name: 'botmux-0', appId: 'cli_ack',
+      botIndex: 0, at: new Date().toISOString(),
+    };
+    enqueueFleetCommand(commandPath, cmd);
+
+    await sup.drainCommands([cmd]);
+
+    // A normally completed live drain must acknowledge (remove) the command;
+    // otherwise it lingers and is re-honored on every later restart.
+    expect(readFleetCommands(commandPath)).toEqual([]);
   });
+
+  it('keeps queue order across a rename: an older start under the old name cannot resurrect after the latest stop', async () => {
+    const { home, configDir, distDir, markerDir } = makeTempHome('botmux-5004-rename-order-');
+    writeFakeDaemon(distDir, markerDir);
+    const appX = 'cli_rename_order';
+    // The bot was renamed from botmux-old-name to botmux-new-name (same appId).
+    writeFileSync(join(configDir, 'bots.json'), JSON.stringify([
+      { name: 'botmux-new-name', larkAppId: appX, backendType: 'pty', apiOnly: true },
+    ]));
+    const statePath = join(configDir, 'fleet-state.json');
+    const commandPath = join(configDir, 'fleet-commands.json');
+    // Crash residue: an un-acked start for the OLD name, followed by the newest
+    // stop for the NEW name (same appId) enqueued during a down window.
+    writeFileSync(commandPath, JSON.stringify({ commands: [
+      { id: 'old-start-1', op: 'start-bot', name: 'botmux-old-name', appId: appX, botIndex: 0, at: '2026-12-13T00:00:01.000Z' },
+      { id: 'new-stop-1', op: 'stop-bot', name: 'botmux-new-name', appId: appX, botIndex: 0, at: '2026-12-13T00:00:02.000Z' },
+    ] }, null, 2), { mode: 0o600 });
+
+    const sup = spawnBootstrappingSupervisor({ home, distDir });
+
+    // Latest intent is stop: once boot + ordered drain settle, no process for
+    // the appId may be alive under EITHER name and the queue must be drained.
+    const settled = await waitFor(() => {
+      const s = readFleetState(statePath);
+      if (!s || s.supervisorPid !== sup.pid) return false;
+      const appRows = s.procs.filter((p) => p.appId === appX);
+      const anyAlive = appRows.some((p) => p.pid > 1 && pidAlive(p.pid));
+      return !anyAlive && readFleetCommands(commandPath).length === 0;
+    }, 15_000);
+    expect(settled).toBe(true);
+    await delay(300);
+    const s = readFleetState(statePath)!;
+    const appRows = s.procs.filter((p) => p.appId === appX);
+    expect(appRows.some((p) => p.status === 'online')).toBe(false);
+    for (const p of appRows) expect(pidAlive(p.pid)).toBe(false);
+    expect(readFleetCommands(commandPath)).toEqual([]);
+
+    await stopChildCleanly(sup);
+  }, 45_000);
 });

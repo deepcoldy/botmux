@@ -333,6 +333,21 @@ export class FleetSupervisor {
     return this.opts.commandPath ?? join(dirname(this.opts.statePath), 'fleet-commands.json');
   }
 
+  /**
+   * Remove one completed command by id without letting a lock/IO failure abort
+   * the rest of a drained snapshot. A failed acknowledgement leaves the command
+   * durable on disk, so the next drain retries it (the stop/start effects are
+   * idempotent); logging keeps the failure visible instead of an unhandled
+   * rejection from the fire-and-forget drain (#5004 review N1).
+   */
+  private acknowledgeCommandSafely(id: string): void {
+    try {
+      acknowledgeFleetCommand(this.commandPath, id);
+    } catch (error) {
+      this.log(`acknowledge fleet command ${id} failed; it stays queued for retry: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   private resolveExternalSpec(spec: FleetBotSpec): FleetBotSpec {
     if (!spec.external?.runtime) return spec;
     if (!this.opts.resolveExternalSpec) throw new Error(`fleet: external runtime resolver required:${spec.name}`);
@@ -501,6 +516,17 @@ export class FleetSupervisor {
     // supervisor is SIGKILLed before retirement completes, the command remains
     // on disk for the next supervisor (#5004).
     for (const cmd of pendingStopCommands) {
+      // Ordering guard (#5004 follow-up): when an earlier bot command is still
+      // in the snapshot, acknowledging this (later) stop here would split the
+      // queue. The post-start drain replays the queue IN ORDER; removing the
+      // stop first leaves the earlier command — e.g. a start-bot carrying the
+      // bot's pre-rename name after a crash residue — to run after the newest
+      // stop was lost, resurrecting the bot under its old handle. Defer the ack
+      // (only the ack; orphan reclamation above still runs) to that drain.
+      const cmdIndex = queuedCommands.indexOf(cmd);
+      const hasEarlierBotCommand = cmdIndex > 0
+        && queuedCommands.slice(0, cmdIndex).some((c) => c.op === 'start-bot' || c.op === 'stop-bot');
+      if (hasEarlierBotCommand) continue;
       const inFlightStops: Promise<void>[] = [];
       for (const [name, p] of [...this.orphanStops.entries()]) {
         const stateRow = current.find(x => x.name === name);
@@ -523,7 +549,7 @@ export class FleetSupervisor {
       if (inFlightStops.length > 0) {
         void Promise.all(inFlightStops).then(
           () => {
-            acknowledgeFleetCommand(this.commandPath, cmd.id);
+            this.acknowledgeCommandSafely(cmd.id);
             this.log(`start: honored pending stop-bot ${cmd.name} (id ${cmd.id}) after stop completed`);
           },
           () => {
@@ -535,7 +561,7 @@ export class FleetSupervisor {
           stopCommandMatchesProc(cmd, p)
           && p.pid > 1 && identityRuntime.pidExists(p.pid) && !isRecycledPid(p, identityRuntime));
         if (!hasLiveUnowned) {
-          acknowledgeFleetCommand(this.commandPath, cmd.id);
+          this.acknowledgeCommandSafely(cmd.id);
           this.log(`start: honored pending stop-bot ${cmd.name} (id ${cmd.id})`);
         }
       }
@@ -908,12 +934,12 @@ export class FleetSupervisor {
       if (isFleetMemberCommandOp(cmd.op)) {
         if (!this.enqueuedSinceStart(cmd)) {
           this.log(`${cmd.op} ${cmd.name}: dropped, enqueued (${cmd.at || 'at an unknown time'}) before this supervisor started`);
-          acknowledgeFleetCommand(this.commandPath, cmd.id);
+          this.acknowledgeCommandSafely(cmd.id);
           continue;
         }
         const result = await this.applyMemberCommand({ ...cmd, op: cmd.op });
         this.opts.onMemberCommandResult?.(result);
-        acknowledgeFleetCommand(this.commandPath, cmd.id);
+        this.acknowledgeCommandSafely(cmd.id);
         continue;
       }
       // PREFER THE KNOWN SPEC over the command payload. The queue carries only
@@ -931,7 +957,7 @@ export class FleetSupervisor {
         } catch (error) {
           this.log(`start-bot ${spec.name} failed: ${error instanceof Error ? error.message : error}`);
         }
-        acknowledgeFleetCommand(this.commandPath, cmd.id);
+        this.acknowledgeCommandSafely(cmd.id);
       } else {
         // A renamed bot may still run under its previous handle. Include all
         // aliases so an operator can also retire duplicates from older builds.
@@ -955,7 +981,7 @@ export class FleetSupervisor {
         // after every alias is confirmed stopped. A SIGKILL before this point
         // leaves the intent durable so the restarted supervisor honors it.
         if (allStopped) {
-          acknowledgeFleetCommand(this.commandPath, cmd.id);
+          this.acknowledgeCommandSafely(cmd.id);
         }
       }
     }
