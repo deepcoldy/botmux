@@ -9937,7 +9937,9 @@ function setCaptureIdentity(
     currentPromotedAbsorbedTurn = false;
   }
   if (changed && (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli')) {
-    minimaxFinalReceiver.reset();
+    minimaxFinalReceiver.reset({
+      preserveDeferred: lastInitConfig?.cliId === 'qodercli' && turnId !== undefined,
+    });
     // typeof guard: unit-test harnesses extract this function and evaluate it
     // in a Proxy scope that does not provide the module-level recovery helper.
     if (typeof clearAtomcodeRunnerIdleRecovery === 'function') clearAtomcodeRunnerIdleRecovery();
@@ -9960,6 +9962,17 @@ function setCaptureIdentity(
     ...(turnId !== undefined ? { turnId } : {}),
     ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
   });
+  if (changed && lastInitConfig?.cliId === 'qodercli') {
+    // Avoid re-entering the receiver while its current final is still being
+    // delivered. Once the stdout chunk unwinds, replay only frames whose exact
+    // queued identity is now current.
+    queueMicrotask(() => {
+      minimaxFinalReceiver.replayDeferred({
+        turnId: currentBotmuxTurnId,
+        dispatchAttempt: currentBotmuxDispatchAttempt,
+      });
+    });
+  }
 }
 let currentVcMeetingImTurnOrigin: VcMeetingImTurnOrigin | undefined;
 let currentTurnSteerPromoted = false;
@@ -10072,6 +10085,12 @@ function retireSkippedQueuedPrefix(skippedCount: number): void {
   const skipped = queuedTypeAheadTurns.slice(0, skippedCount);
   const surviving = queuedTypeAheadTurns.slice(skippedCount);
   for (const record of skipped) {
+    if (lastInitConfig?.cliId === 'qodercli' && typeof minimaxFinalReceiver !== 'undefined') {
+      minimaxFinalReceiver.dropDeferred({
+        turnId: record.turnId,
+        ...(record.dispatchAttempt !== undefined ? { dispatchAttempt: record.dispatchAttempt } : {}),
+      });
+    }
     const hasLiveSibling = surviving.some(q => q.turnId === record.turnId);
     if (!hasLiveSibling && typeof send === 'function') {
       send({ type: 'type_ahead_turn_dropped', turnId: record.turnId });
@@ -33707,12 +33726,24 @@ const minimaxFinalReceiver = new MinimaxFinalReceiver(
     // AtomCode / Qoder CLI: arm the bounded lost-idle recovery anchored on this
     // trusted final, unless a queued type-ahead successor was just promoted and
     // is now actively running (no-op for minimax and for chunked duplicates).
-    if (typeof payload.turnId !== 'string' || payload.turnId === currentBotmuxTurnId) {
+    const qoderHandoffDeferred = lastInitConfig?.cliId === 'qodercli'
+      && queuedTypeAheadTurns.length > 0
+      && payload.turnId === currentBotmuxTurnId;
+    if (!qoderHandoffDeferred
+      && (typeof payload.turnId !== 'string' || payload.turnId === currentBotmuxTurnId)) {
       armAtomcodeRunnerIdleRecovery(payload);
     }
   },
   message => log(`${cliName()} ${message}`),
   () => cliName(),
+  {
+    // Qoder may finish several native turns in one stdout chunk. If an earlier
+    // final cannot advance identity yet (ledger/marker fail-closed), retain only
+    // exact queued-turn finals for bounded replay instead of dropping them.
+    shouldDefer: owner => lastInitConfig?.cliId === 'qodercli'
+      && queuedTypeAheadTurns.some(queued => queued.turnId === owner.turnId
+        && queued.dispatchAttempt === owner.dispatchAttempt),
+  },
 );
 let kiroSessionIdCaptureArmed = false;
 let kiroSessionIdCaptureBuffer = '';
@@ -35071,7 +35102,17 @@ async function handleTrustedCodexAppMarker(
       && typeof advanceQueuedTypeAheadTurn === 'function') {
       // Promote synchronously before appRunnerControlDecoder processes the next
       // OSC frame in the same stdout chunk (e.g. cot(T2) or final(T2)).
+      const turnBeforeAdvance = currentBotmuxTurnId;
+      const attemptBeforeAdvance = currentBotmuxDispatchAttempt;
       advanceQueuedTypeAheadTurn('runner_final_advance');
+      if (currentBotmuxTurnId === turnBeforeAdvance
+        && currentBotmuxDispatchAttempt === attemptBeforeAdvance
+        && queuedTypeAheadTurns.length > 0) {
+        // The evidence/ledger path deliberately failed closed. Exact queued
+        // finals are retained by MinimaxFinalReceiver until a real identity
+        // transition occurs; never pretend this final completed the handoff.
+        log('Qoder runner final handoff deferred; subsequent queued finals will be buffered');
+      }
     }
     const parkReceipt = internalParkNativeReceipts.get(internalParkReceiptKey(turnId, dispatchAttempt));
     if (parkReceipt && control && !isSuperseded && isCodexAppCliId(lastInitConfig?.cliId)
@@ -58269,6 +58310,9 @@ function dropQueuedTurnRecord(
   queuedTypeAheadTurns = queuedTypeAheadTurns.filter(queued => queued.turnId !== turnId
     || (queued.dispatchAttempt !== undefined && queued.dispatchAttempt !== dispatchAttempt));
   if (queuedTypeAheadTurns.length === before) return false;
+  if (lastInitConfig?.cliId === 'qodercli' && typeof minimaxFinalReceiver !== 'undefined') {
+    minimaxFinalReceiver.dropDeferred({ turnId, ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}) });
+  }
   // A retry of the same turn under another attempt is still live work. Its
   // sidecar is keyed by turnId, so only the last queued/current sibling may
   // retire it. A late terminal for attempt N must not kill active attempt N+1.

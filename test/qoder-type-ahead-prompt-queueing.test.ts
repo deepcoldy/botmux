@@ -1,7 +1,7 @@
 import { spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createQodercliAdapter } from '../src/adapters/cli/qodercli.js';
 import { RunnerControlDecoder, RunnerControlWriter } from '../src/adapters/cli/runner-control-channel.js';
@@ -970,12 +970,20 @@ describe('worker synchronous runner_final_advance promotion, chunked finals, /st
     scope.minimaxFinalReceiver = new MinimaxFinalReceiver(
       payload => {
         void scope.handleTrustedCodexAppMarker('final', payload);
-        if (typeof payload.turnId !== 'string' || payload.turnId === scope.currentBotmuxTurnId) {
+        const qoderHandoffDeferred = scope.queuedTypeAheadTurns.length > 0
+          && payload.turnId === scope.currentBotmuxTurnId;
+        if (!qoderHandoffDeferred
+          && (typeof payload.turnId !== 'string' || payload.turnId === scope.currentBotmuxTurnId)) {
           scope.armAtomcodeRunnerIdleRecovery(payload);
         }
       },
       msg => scope.log(`Qoder CLI ${msg}`),
       () => 'Qoder CLI',
+      {
+        shouldDefer: owner => scope.queuedTypeAheadTurns.some(
+          (queued: any) => queued.turnId === owner.turnId && queued.dispatchAttempt === owner.dispatchAttempt,
+        ),
+      },
     );
     const handleOsc = loadWorkerFunction<(body: string) => void>('handleAppRunnerOscMarker', scope);
     const decoder = new RunnerControlDecoder();
@@ -1106,6 +1114,127 @@ describe('worker synchronous runner_final_advance promotion, chunked finals, /st
     ]);
     expect(h.scope.queuedTypeAheadTurns).toEqual([]);
     expect(h.sent.filter(m => m.type === 'capture_identity')).toHaveLength(1);
+  });
+
+  it('buffers a queued T2 final when evidence-driven promotion fails closed, then replays it after real advancement', async () => {
+    const h = createQoderWorkerHarness({
+      activeTurnId: 'om_evidence_1',
+      activeDispatchAttempt: 1,
+      queued: [{ turnId: 'om_evidence_2', dispatchAttempt: 1 }],
+    });
+    h.scope.currentTurnHasFinalEvidence = () => true;
+    h.scope.cliPidMarker = undefined;
+    h.scope.basename = basename;
+
+    h.pushChunk(buildWire(w => {
+      writeMinimaxFinal(w, { content: 'Answer 1', turnId: 'om_evidence_1', dispatchAttempt: 1 });
+      writeMinimaxFinal(w, { content: 'Answer 2', turnId: 'om_evidence_2', dispatchAttempt: 1 });
+    }));
+
+    expect(h.scope.currentBotmuxTurnId).toBe('om_evidence_1');
+    expect(h.sent.filter(m => m.type === 'final_output').map(m => m.turnId)).toEqual(['om_evidence_1']);
+    expect(h.scope.queuedTypeAheadTurns.map((q: any) => q.turnId)).toEqual(['om_evidence_2']);
+    // A fail-closed handoff is not a clean final suitable for idle recovery.
+    expect(h.idleRecoveryCalls).toEqual([]);
+
+    h.scope.currentTurnHasFinalEvidence = () => false;
+    expect(h.scope.advanceQueuedTypeAheadTurn('evidence_recovered')).toBe(true);
+    await new Promise(resolveDelay => setTimeout(resolveDelay, 0));
+
+    expect(h.scope.currentBotmuxTurnId).toBe('om_evidence_2');
+    expect(h.sent.filter(m => m.type === 'final_output').map(m => ({ turnId: m.turnId, content: m.content }))).toEqual([
+      { turnId: 'om_evidence_1', content: 'Answer 1' },
+      { turnId: 'om_evidence_2', content: 'Answer 2' },
+    ]);
+    expect(h.terminals.map(t => t.turnId)).toEqual(['om_evidence_1', 'om_evidence_2']);
+    expect(h.scope.queuedTypeAheadTurns).toEqual([]);
+  });
+
+  it('retains every chunk of a deferred large final and replays it intact after promotion', async () => {
+    const h = createQoderWorkerHarness({
+      activeTurnId: 'om_evidence_chunk_1',
+      activeDispatchAttempt: 1,
+      queued: [{ turnId: 'om_evidence_chunk_2', dispatchAttempt: 1 }],
+    });
+    h.scope.currentTurnHasFinalEvidence = () => true;
+    h.scope.cliPidMarker = undefined;
+    h.scope.basename = basename;
+    const largeAnswer = 'A'.repeat(16_384) + 'B'.repeat(4_096);
+
+    h.pushChunk(buildWire(w => {
+      writeMinimaxFinal(w, { content: 'Answer 1', turnId: 'om_evidence_chunk_1', dispatchAttempt: 1 });
+      writeMinimaxFinal(w, { content: largeAnswer, turnId: 'om_evidence_chunk_2', dispatchAttempt: 1 });
+    }));
+    expect(h.sent.filter(m => m.type === 'final_output')).toHaveLength(1);
+
+    h.scope.currentTurnHasFinalEvidence = () => false;
+    h.scope.advanceQueuedTypeAheadTurn('evidence_recovered');
+    await new Promise(resolveDelay => setTimeout(resolveDelay, 0));
+
+    const finals = h.sent.filter(m => m.type === 'final_output');
+    expect(finals).toHaveLength(2);
+    expect(finals[1]).toMatchObject({ turnId: 'om_evidence_chunk_2', content: largeAnswer });
+    expect(h.terminals.map(t => t.turnId)).toEqual(['om_evidence_chunk_1', 'om_evidence_chunk_2']);
+  });
+
+  it('replays consecutive deferred turns in FIFO after promotion resumes', async () => {
+    const h = createQoderWorkerHarness({
+      activeTurnId: 'om_multi_1',
+      activeDispatchAttempt: 1,
+      queued: [
+        { turnId: 'om_multi_2', dispatchAttempt: 1 },
+        { turnId: 'om_multi_3', dispatchAttempt: 1 },
+      ],
+    });
+    h.scope.currentTurnHasFinalEvidence = () => true;
+    h.scope.cliPidMarker = undefined;
+    h.scope.basename = basename;
+    h.pushChunk(buildWire(w => {
+      for (const index of [1, 2, 3]) {
+        writeMinimaxFinal(w, { content: `Answer ${index}`, turnId: `om_multi_${index}`, dispatchAttempt: 1 });
+      }
+    }));
+    expect(h.sent.filter(m => m.type === 'final_output').map(m => m.turnId)).toEqual(['om_multi_1']);
+
+    h.scope.currentTurnHasFinalEvidence = () => false;
+    h.scope.advanceQueuedTypeAheadTurn('evidence_recovered');
+    await new Promise(resolveDelay => setTimeout(resolveDelay, 0));
+
+    expect(h.sent.filter(m => m.type === 'final_output').map(m => m.turnId)).toEqual(['om_multi_1', 'om_multi_2', 'om_multi_3']);
+    expect(h.terminals.map(t => t.turnId)).toEqual(['om_multi_1', 'om_multi_2', 'om_multi_3']);
+    expect(h.scope.queuedTypeAheadTurns).toEqual([]);
+  });
+
+  it('clears a retired skipped-prefix owner so its deferred frames cannot block the current turn', async () => {
+    const h = createQoderWorkerHarness({
+      activeTurnId: 'om_skip_1',
+      activeDispatchAttempt: 1,
+      queued: [
+        { turnId: 'om_skip_2', dispatchAttempt: 1 },
+        { turnId: 'om_skip_3', dispatchAttempt: 1 },
+      ],
+    });
+    h.scope.currentTurnHasFinalEvidence = () => true;
+    h.scope.cliPidMarker = undefined;
+    h.scope.basename = basename;
+    h.pushChunk(buildWire(w => {
+      for (const index of [1, 2, 3]) {
+        writeMinimaxFinal(w, { content: `Answer ${index}`, turnId: `om_skip_${index}`, dispatchAttempt: 1 });
+      }
+    }));
+    expect(h.sent.filter(m => m.type === 'final_output').map(m => m.turnId)).toEqual(['om_skip_1']);
+
+    // Mirror the PID-marker active-advance path: retire the skipped prefix and
+    // splice it out before installing the attested current identity.
+    loadWorkerFunction('retireSkippedQueuedPrefix', h.scope)(1);
+    h.scope.queuedTypeAheadTurns.splice(0, 1);
+    h.scope.activeTurnAuthority.reserve({ turnId: 'om_skip_3', dispatchAttempt: 1 });
+    h.scope.activeTurnAuthority.markStarted({ turnId: 'om_skip_3', dispatchAttempt: 1 });
+    h.scope.setCaptureIdentity('om_skip_3', 1);
+    await new Promise(resolveDelay => setTimeout(resolveDelay, 0));
+
+    expect(h.sent.filter(m => m.type === 'final_output').map(m => m.turnId)).toEqual(['om_skip_1', 'om_skip_3']);
+    expect(h.terminals.map(t => t.turnId)).toEqual(['om_skip_1', 'om_skip_3']);
   });
 
   it('verifies qodercli supportsTypeAhead=true, safe disableCliBypass policy, queued wait-dispatch, and serial queueAfterActiveTurn/scheduled turns', () => {

@@ -360,7 +360,6 @@ const session = new QoderAcpSession({
 const MAX_PIPELINED_TURNS = 16;
 
 interface QueuedTurn {
-  readonly seq: number;
   readonly kind: 'prompt' | 'message' | 'compact';
   content: string;
   images?: QoderImagePromptBlock[];
@@ -387,6 +386,13 @@ interface TurnSlot {
    *  still safe to requeue exactly once. */
   readonly wasPipelined: boolean;
   activated: boolean;
+  /** Any ACP update or interaction is execution evidence: a later error must
+   *  fail closed rather than replay potentially side-effecting work. */
+  executionEvidence: boolean;
+  /** Safe recovery keeps the slot at its original FIFO position. An awaiting
+   *  placeholder has no live execution; a retrying slot is its one sequential
+   *  replacement and still blocks later finals until it settles. */
+  recoveryState?: 'awaiting_retry' | 'retrying';
   startedAtMs: number;
   interrupted: boolean;
   cot?: QoderCotCollector;
@@ -424,7 +430,6 @@ interface DeferredQoderMode {
 const inFlight: TurnSlot[] = [];
 const queue: QueuedTurn[] = [];
 const cancelledLocalQueue: QueuedTurn[] = [];
-let nextTurnSeq = 0;
 let emittedWorking = false;
 let preTurnDrainPending = false;
 let postTurnDrainPending = false;
@@ -495,33 +500,21 @@ function flushPendingSlotOutputs(slot: TurnSlot): void {
   }
 }
 
-function requeueTurnInOrder(turn: QueuedTurn): void {
-  let insertAt = queue.length;
-  for (let i = 0; i < queue.length; i++) {
-    if (queue[i]!.seq > turn.seq) {
-      insertAt = i;
-      break;
-    }
-  }
-  queue.splice(insertAt, 0, turn);
-}
-
 function isPipelineBusyFallbackError(error: unknown): boolean {
   if (error instanceof QoderAcpRpcError) {
-    return error.code === -32000
-      || error.code === -32001
-      || error.code === -32600
-      || error.code === -32601
-      || error.code === -32602
-      || /busy|already.*running|in progress|concurrent|queue|unsupported|not supported/i.test(error.message);
+    // Protocol-level request/method/parameter rejection happens before prompt
+    // execution. Generic server errors (-32000/-32001) carry no such guarantee:
+    // only an explicit busy/unsupported message may authorize a retry.
+    if (error.code === -32600 || error.code === -32601 || error.code === -32602) return true;
+    return /busy|already.*running|in progress|concurrent|unsupported|not supported/i.test(error.message);
   }
   return error instanceof Error && error.message === 'qoder_acp_busy';
 }
 
-/** A slot that never reached activation has no model side effects yet, so a
- *  rejection/collateral cancellation is safe to resend locally. */
-function slotNeverActivated(slot: TurnSlot, controller: AbortController): boolean {
-  return !slot.activated && !slot.interrupted && !controller.signal.aborted;
+/** A slot with neither activation nor any execution evidence has no known model
+ *  side effects, so confirmed collateral cancellation is safe to resend. */
+function slotNeverExecuted(slot: TurnSlot, controller: AbortController): boolean {
+  return !slot.activated && !slot.executionEvidence && !slot.interrupted && !controller.signal.aborted;
 }
 
 /** Session-wide cancel driven by a sibling's abort surfaces as a generic abort
@@ -534,15 +527,13 @@ function isCollateralAbortError(error: unknown): boolean {
   return false;
 }
 
-/** Requeue a rejected/collateral-cancelled slot in seq order and make sure the
- *  queue is driven even when no settling head remains to trigger pump. */
-function requeueRecoveredSlot(slot: TurnSlot): void {
-  const idx = inFlight.indexOf(slot);
-  if (idx !== -1) inFlight.splice(idx, 1);
-  requeueTurnInOrder(slot.turn);
-  if (inFlight.length === 0 && !preTurnDrainPending && !postTurnDrainPending) {
-    void pump();
-  }
+/** Keep a safe-to-retry slot at its original position in the FIFO chain. Later
+ *  native slots may finish execution, but their outputs/finals stay buffered
+ *  behind this placeholder until its single sequential retry has settled. */
+function deferSlotForOrderedRetry(slot: TurnSlot): void {
+  if (!inFlight.includes(slot)) return;
+  slot.recoveryState = 'awaiting_retry';
+  void pump();
 }
 
 function canPipelineNextTurn(): boolean {
@@ -557,7 +548,7 @@ function canPipelineNextTurn(): boolean {
   if (queue.length === 0) return false;
   const nextTurn = queue[0]!;
   if (nextTurn.kind === 'compact') return false;
-  if (inFlight.some(slot => slot.turn.kind === 'compact' || slot.interrupted || slot.controller.signal.aborted)) {
+  if (inFlight.some(slot => slot.recoveryState || slot.turn.kind === 'compact' || slot.interrupted || slot.controller.signal.aborted)) {
     return false;
   }
   return true;
@@ -633,6 +624,21 @@ function cancelActiveTurns(): void {
     // cannot resume the timer and misclassify user cancel as turn_budget_exhausted.
     slot.budget?.dispose();
     slot.pendingOutputs.length = 0;
+    if (slot.recoveryState === 'awaiting_retry') {
+      // The original execution is already confirmed rejected/cancelled and no
+      // retry is live. Settle the placeholder itself; never leave /stop waiting
+      // for a replacement that will now never be launched.
+      const now = Date.now();
+      const message = 'Qoder CLI 本轮执行已中断。';
+      slot.recoveryState = undefined;
+      slot.settled = {
+        content: message,
+        errorCode: 'cancelled',
+        startedAtMs: slot.startedAtMs,
+        completedAtMs: now,
+        displayMessage: message,
+      };
+    }
   }
   const signalled = session.cancel();
   if (!signalled) {
@@ -642,6 +648,9 @@ function cancelActiveTurns(): void {
       }
     }
   }
+  // An awaiting placeholder has no promise left whose finally could drive the
+  // drain, so /stop must flush any newly settled FIFO prefix explicitly.
+  flushSettledInFlightHead();
 }
 
 function buildTurnPromptBlocks(turn: QueuedTurn): { content?: string; prompt?: QoderPromptBlock[] } {
@@ -707,7 +716,7 @@ function flushSettledInFlightHead(): void {
 
   if (inFlight.length === 0) {
     void onInFlightDrained();
-  } else if (!closing && queue.length > 0) {
+  } else if (!closing && (queue.length > 0 || inFlight.some(slot => slot.recoveryState === 'awaiting_retry'))) {
     void pump();
   }
 }
@@ -716,26 +725,26 @@ async function onInFlightDrained(): Promise<void> {
   if (postTurnDrainPending || inFlight.length > 0) return;
   postTurnDrainPending = true;
   try {
-    if (closing) return;
-
-    if (cancelledLocalQueue.length > 0) {
-      flushCancelledLocalQueue();
-    }
-    cancellingAll = false;
-
-    if (!session.isConnected()) {
-      pipelineDisabledForConnection = false;
-    }
-
-    if (pendingControlCommands > 0) {
-      await configUpdateTail.catch(() => {});
-    }
-    while ((deferredConfig || deferredMode) && !closing) {
-      if (deferredConfig && !closing) {
-        await applyDeferredConfigIfNeeded();
+    if (!closing) {
+      if (cancelledLocalQueue.length > 0) {
+        flushCancelledLocalQueue();
       }
-      if (deferredMode && !closing) {
-        await applyDeferredModeIfNeeded();
+      cancellingAll = false;
+
+      if (!session.isConnected()) {
+        pipelineDisabledForConnection = false;
+      }
+
+      if (pendingControlCommands > 0) {
+        await configUpdateTail.catch(() => {});
+      }
+      while ((deferredConfig || deferredMode) && !closing) {
+        if (deferredConfig && !closing) {
+          await applyDeferredConfigIfNeeded();
+        }
+        if (deferredMode && !closing) {
+          await applyDeferredModeIfNeeded();
+        }
       }
     }
   } finally {
@@ -760,19 +769,26 @@ async function onInFlightDrained(): Promise<void> {
   finishBatchIdle();
 }
 
-function launchSlot(turn: QueuedTurn): void {
+function launchSlot(turn: QueuedTurn, recovery?: { placeholder: TurnSlot }): void {
+  const replaceIndex = recovery ? inFlight.indexOf(recovery.placeholder) : -1;
+  if (recovery && replaceIndex !== 0) return;
   const controller = new AbortController();
-  const wasPipelined = inFlight.length > 0;
+  // A recovery retry is sequential execution behind no live native head, even
+  // though its placeholder remains in the output-order chain.
+  const wasPipelined = recovery ? false : inFlight.length > 0;
   const slot: TurnSlot = {
     turn,
     controller,
     wasPipelined,
     activated: false,
+    executionEvidence: false,
+    ...(recovery ? { recoveryState: 'retrying' as const } : {}),
     startedAtMs: Date.now(),
     interrupted: false,
     pendingOutputs: [],
   };
-  inFlight.push(slot);
+  if (recovery) inFlight[replaceIndex] = slot;
+  else inFlight.push(slot);
 
   const cotEnvelope = {
     ...(turn.turnId ? { turnId: turn.turnId } : {}),
@@ -802,22 +818,30 @@ function launchSlot(turn: QueuedTurn): void {
     env: nativeEnv,
   });
 
+  const armSlotBudget = () => {
+    if (slot.budget) return;
+    const budget = new MinimaxTurnBudget(timeoutMs, () => {
+      if (slot.cot && slot.cotGen !== undefined) slot.cot.abort(slot.cotGen);
+      controller.abort('turn_budget_exhausted');
+    });
+    slot.budget = budget;
+    slot.budgetInteractionHandler = bindQoderTurnBudget(budget, controller.signal);
+  };
+  // Preserve the old head-turn contract: cold open/resume belongs to the total
+  // turn budget. Only a genuinely pipelined successor waits for activation.
+  if (!wasPipelined) armSlotBudget();
+
   void session.runTurn({
     ...buildTurnPromptBlocks(turn),
     onActivated() {
       if (closing || slot.interrupted || controller.signal.aborted) return;
       slot.activated = true;
-      slot.startedAtMs = Date.now();
+      if (wasPipelined) slot.startedAtMs = Date.now();
       const slotCot = new QoderCotCollector();
       const cotGen = slotCot.beginTurn();
       slot.cot = slotCot;
       slot.cotGen = cotGen;
-      const budget = new MinimaxTurnBudget(timeoutMs, () => {
-        slotCot.abort(cotGen);
-        controller.abort('turn_budget_exhausted');
-      });
-      slot.budget = budget;
-      slot.budgetInteractionHandler = bindQoderTurnBudget(budget, controller.signal);
+      armSlotBudget();
       if (!emittedWorking) {
         emitProgramStatus('working');
         emittedWorking = true;
@@ -834,6 +858,7 @@ function launchSlot(turn: QueuedTurn): void {
       }
     },
     onInteractionPending(waiting) {
+      if (waiting) slot.executionEvidence = true;
       if (slot.interrupted || closing) {
         slot.budget?.dispose();
       } else {
@@ -842,6 +867,7 @@ function launchSlot(turn: QueuedTurn): void {
     },
     onUserInput: userInputHandler,
     onUpdate(update) {
+      slot.executionEvidence = true;
       if (closing || slot.interrupted || controller.signal.aborted) return;
       if (update.sessionUpdate === 'agent_message_chunk' && typeof update.content?.text === 'string') {
         const text = update.content.text;
@@ -887,11 +913,11 @@ function launchSlot(turn: QueuedTurn): void {
         && !cancellingAll
         && slot.wasPipelined
         && session.isConnected()
-        && slotNeverActivated(slot, controller)
+        && slotNeverExecuted(slot, controller)
       ) {
         if (slot.cot && slot.cotGen !== undefined) slot.cot.abort(slot.cotGen);
         slot.pendingOutputs.length = 0;
-        requeueRecoveredSlot(slot);
+        deferSlotForOrderedRetry(slot);
         return;
       }
       if (slot.cot && slot.cotGen !== undefined) slot.cot.abort(slot.cotGen);
@@ -921,16 +947,14 @@ function launchSlot(turn: QueuedTurn): void {
       };
     }
   }, (error) => {
-    // Dynamic fallback: a pipelined turn rejected with a busy/unsupported
-    // concurrent-prompt error (including a LATE rejection that arrives after
-    // the head settled and the slot was locally promoted to head) latches
-    // sequential mode and re-queues locally without failing the turn or its
-    // predecessor. A busy RPC rejection means the server never ran the prompt,
-    // so local activation/promotion does not make a resend unsafe. A slot whose
-    // own controller aborted (budget/stop) is excluded.
+    // Dynamic fallback: only an explicit busy/unsupported rejection AND zero
+    // execution evidence prove that resending is side-effect safe. Activation
+    // alone is not evidence (a late rejection can arrive after promotion), but
+    // any update/interaction fails closed instead of replaying tool/model work.
     if (
       isPipelineBusyFallbackError(error)
       && slot.wasPipelined
+      && !slot.executionEvidence
       && !slot.interrupted
       && !controller.signal.aborted
       && !closing
@@ -940,7 +964,7 @@ function launchSlot(turn: QueuedTurn): void {
       if (slot.cot && slot.cotGen !== undefined) slot.cot.abort(slot.cotGen);
       slot.pendingOutputs.length = 0;
       pipelineDisabledForConnection = true;
-      requeueRecoveredSlot(slot);
+      deferSlotForOrderedRetry(slot);
       return;
     }
 
@@ -951,12 +975,12 @@ function launchSlot(turn: QueuedTurn): void {
       && !cancellingAll
       && slot.wasPipelined
       && session.isConnected()
-      && slotNeverActivated(slot, controller)
+      && slotNeverExecuted(slot, controller)
       && isCollateralAbortError(error)
     ) {
       if (slot.cot && slot.cotGen !== undefined) slot.cot.abort(slot.cotGen);
       slot.pendingOutputs.length = 0;
-      requeueRecoveredSlot(slot);
+      deferSlotForOrderedRetry(slot);
       return;
     }
 
@@ -1009,7 +1033,7 @@ function launchSlot(turn: QueuedTurn): void {
     slot.budget?.dispose();
     slot.budget = undefined;
     slot.budgetInteractionHandler = undefined;
-    // Only flush if the slot wasn't removed by dynamic fallback above.
+    // Only flush if the original slot wasn't already replaced by its retry.
     if (inFlight.includes(slot)) {
       flushSettledInFlightHead();
     }
@@ -1022,6 +1046,17 @@ function launchSlot(turn: QueuedTurn): void {
 async function pump(): Promise<void> {
   if (closing || startupForkPending) return;
   if (preTurnDrainPending || postTurnDrainPending) return;
+
+  if (inFlight.some(slot => slot.recoveryState === 'awaiting_retry')) {
+    // A retry may start only after every still-live original execution has
+    // settled. Settled successors remain in place as output-order barriers.
+    if (inFlight.some(slot => slot.recoveryState !== 'awaiting_retry' && slot.settled === undefined)) return;
+    const head = inFlight[0];
+    if (head?.recoveryState === 'awaiting_retry') {
+      launchSlot(head.turn, { placeholder: head });
+    }
+    return;
+  }
 
   if (inFlight.length > 0) {
     while (canPipelineNextTurn()) {
@@ -2149,7 +2184,6 @@ function receiveLine(line: string): void {
     }
     if (frame.type === 'compact') {
       queue.push({
-        seq: ++nextTurnSeq,
         kind: 'compact',
         content: '/compact',
         ...(turnId ? { turnId } : {}),
@@ -2162,7 +2196,6 @@ function receiveLine(line: string): void {
       if (typeof frame.text !== 'string') throw new Error('invalid prompt frame');
       const images = parseImages(frame.images);
       queue.push({
-        seq: ++nextTurnSeq,
         kind: 'prompt',
         content: frame.text,
         ...(images ? { images } : {}),
@@ -2175,7 +2208,6 @@ function receiveLine(line: string): void {
     if (frame.type === 'message') {
       if (typeof frame.content !== 'string') throw new Error('invalid message frame');
       queue.push({
-        seq: ++nextTurnSeq,
         kind: 'message',
         content: frame.content,
         ...(turnId ? { turnId } : {}),
@@ -2197,6 +2229,12 @@ function close(): void {
   queue.length = 0;
   cancelledLocalQueue.length = 0;
   for (const controller of controlCancels.values()) controller.abort('closing');
+  // Awaiting placeholders own no live promise or retry. Discard them during
+  // shutdown so they cannot keep isRunnerBusy true forever; real executions
+  // below still unwind through their normal finally path.
+  for (let i = inFlight.length - 1; i >= 0; i--) {
+    if (inFlight[i]!.recoveryState === 'awaiting_retry') inFlight.splice(i, 1);
+  }
   for (const slot of inFlight) {
     if (slot.cot && slot.cotGen !== undefined) slot.cot.abort(slot.cotGen);
     slot.budget?.dispose();
@@ -2204,6 +2242,7 @@ function close(): void {
     slot.controller.abort('closing');
   }
   startupForkAbort?.abort('closing');
+  flushSettledInFlightHead();
   if (!isRunnerBusy() && !startupForkPending) finalizeShutdown();
 }
 
