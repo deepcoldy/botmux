@@ -14,8 +14,8 @@ import { entrySchema, docSchema, finalEntry, groupEntry, inboundEntry, kindPrior
   type Entry, type TopicDocument, type AnchorLookup } from './documents.js';
 
 const APPLICATION_ID = 0x42545331;
-const SCHEMA_VERSION = 5;
-const TABLES = ['sync_meta', 'sources', 'gc_chat_state', 'gc_pending', 'entries', 'docs', 'recalled',
+const SCHEMA_VERSION = 6;
+const TABLES = ['sync_meta', 'sources', 'gc_chat_state', 'gc_pending', 'entries', 'source_sessions', 'docs', 'recalled',
   'session_tags', 'topic_tags',
   'docs_fts', 'docs_fts_data', 'docs_fts_idx', 'docs_fts_docsize', 'docs_fts_config'];
 
@@ -42,11 +42,19 @@ CREATE TABLE sources(path TEXT PRIMARY KEY,kind TEXT NOT NULL,dev INTEGER,ino IN
 CREATE TABLE gc_chat_state(source_path TEXT NOT NULL,chat_id TEXT NOT NULL,pruned_count INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(source_path,chat_id)) STRICT;
 CREATE TABLE gc_pending(source_path TEXT NOT NULL,seq INTEGER NOT NULL,reason TEXT NOT NULL,anchor TEXT,PRIMARY KEY(source_path,seq)) STRICT;
 CREATE TABLE entries(id INTEGER PRIMARY KEY,source_path TEXT NOT NULL,source_key TEXT NOT NULL,kind TEXT NOT NULL,anchor TEXT NOT NULL,dedup_key TEXT NOT NULL,
- message_id TEXT,session_id TEXT,lark_app_id TEXT,sender_type TEXT,sender_id TEXT,sender_name TEXT,time_ms INTEGER,text TEXT NOT NULL,anchor_explicit INTEGER NOT NULL DEFAULT 0,related_session_ids TEXT,UNIQUE(source_path,source_key)) STRICT;
+ message_id TEXT,session_id TEXT,lark_app_id TEXT,sender_type TEXT,sender_id TEXT,sender_name TEXT,time_ms INTEGER,text TEXT NOT NULL,anchor_explicit INTEGER NOT NULL DEFAULT 0,UNIQUE(source_path,source_key)) STRICT;
 CREATE INDEX ix_entries_merge ON entries(anchor,dedup_key);
+CREATE INDEX ix_entries_dedup ON entries(dedup_key);
+CREATE INDEX ix_entries_session_anchor ON entries(session_id,anchor) WHERE session_id IS NOT NULL;
+CREATE INDEX ix_entries_kind_source_anchor ON entries(kind,source_path,anchor);
+CREATE INDEX ix_entries_inbound_app ON entries(source_path,lark_app_id) WHERE kind='inbound';
+CREATE TABLE source_sessions(source_path TEXT NOT NULL,session_id TEXT NOT NULL,PRIMARY KEY(source_path,session_id)) STRICT;
+CREATE INDEX ix_source_sessions_session ON source_sessions(session_id,source_path);
 CREATE TABLE docs(id INTEGER PRIMARY KEY,anchor TEXT NOT NULL,dedup_key TEXT NOT NULL,kind TEXT NOT NULL,sources TEXT NOT NULL,
- message_id TEXT,session_id TEXT,lark_app_id TEXT,sender_type TEXT,sender_id TEXT,sender_name TEXT,time_ms INTEGER,text TEXT NOT NULL,related_session_ids TEXT,UNIQUE(anchor,dedup_key)) STRICT;
+ message_id TEXT,session_id TEXT,lark_app_id TEXT,sender_type TEXT,sender_id TEXT,sender_name TEXT,time_ms INTEGER,text TEXT NOT NULL,UNIQUE(anchor,dedup_key)) STRICT;
+CREATE INDEX ix_docs_dedup ON docs(dedup_key);
 CREATE TABLE recalled(source_path TEXT NOT NULL,message_id TEXT NOT NULL,PRIMARY KEY(source_path,message_id)) STRICT;
+CREATE INDEX ix_recalled_message ON recalled(message_id);
 CREATE TABLE session_tags(source_path TEXT NOT NULL,session_id TEXT NOT NULL,anchor TEXT NOT NULL,tag_path TEXT NOT NULL,tag_prefix TEXT NOT NULL,
  seq INTEGER NOT NULL,PRIMARY KEY(source_path,session_id,tag_prefix)) STRICT;
 CREATE INDEX ix_session_tags_prefix ON session_tags(tag_prefix,anchor,session_id);
@@ -72,6 +80,46 @@ export function assertTopicIndexEngine(): void {
 }
 function version(db: DatabaseSyncLike): number {
   return z.object({ user_version: z.number() }).parse(db.prepare('PRAGMA user_version').get()).user_version;
+}
+function hasColumn(db: DatabaseSyncLike, table: string, column: string): boolean {
+  return db.prepare(`PRAGMA table_info(${table})`).all()
+    .some(row => z.object({ name: z.string() }).parse(row).name === column);
+}
+function migrateV5ToV6(db: DatabaseSyncLike): boolean {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS source_sessions(source_path TEXT NOT NULL,session_id TEXT NOT NULL,PRIMARY KEY(source_path,session_id)) STRICT;
+    CREATE INDEX IF NOT EXISTS ix_source_sessions_session ON source_sessions(session_id,source_path);
+    CREATE INDEX IF NOT EXISTS ix_entries_dedup ON entries(dedup_key);
+    CREATE INDEX IF NOT EXISTS ix_entries_session_anchor ON entries(session_id,anchor) WHERE session_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS ix_entries_kind_source_anchor ON entries(kind,source_path,anchor);
+    CREATE INDEX IF NOT EXISTS ix_entries_inbound_app ON entries(source_path,lark_app_id) WHERE kind='inbound';
+    CREATE INDEX IF NOT EXISTS ix_docs_dedup ON docs(dedup_key);
+    CREATE INDEX IF NOT EXISTS ix_recalled_message ON recalled(message_id);
+  `);
+  let droppedLegacy = false;
+  if (hasColumn(db, 'entries', 'related_session_ids')) {
+    db.exec(`
+      INSERT OR IGNORE INTO source_sessions(source_path,session_id)
+      SELECT DISTINCT src.source_path, j.value
+      FROM (
+        SELECT source_path, related_session_ids
+        FROM entries
+        WHERE kind='inbound'
+          AND source_path LIKE 'queues/%.jsonl'
+          AND related_session_ids IS NOT NULL
+        GROUP BY source_path, related_session_ids
+      ) src, json_each(src.related_session_ids) j
+      WHERE typeof(j.value)='text'
+    `);
+    db.exec('ALTER TABLE entries DROP COLUMN related_session_ids');
+    droppedLegacy = true;
+  }
+  if (hasColumn(db, 'docs', 'related_session_ids')) {
+    db.exec('ALTER TABLE docs DROP COLUMN related_session_ids');
+    droppedLegacy = true;
+  }
+  db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
+  return droppedLegacy;
 }
 function validateIdentity(db: DatabaseSyncLike): void {
   const id = z.object({ application_id: z.number() }).parse(db.prepare('PRAGMA application_id').get()).application_id;
@@ -134,15 +182,22 @@ export function openTopicIndex(dataDir: string, options: { readOnly?: boolean; b
   const db = openDatabaseSyncOrThrow(path);
   try {
     db.exec('PRAGMA busy_timeout=30000');
+    let migratedLegacyRelations = false;
     indexTransaction(db, () => {
       validateIdentity(db);
-      if (version(db) !== SCHEMA_VERSION) {
+      const currentVersion = version(db);
+      if (currentVersion === 5) {
+        migratedLegacyRelations = migrateV5ToV6(db);
+      } else if (currentVersion !== SCHEMA_VERSION) {
         db.exec('DROP TABLE IF EXISTS docs_fts');
-        for (const name of ['topic_tags','session_tags','recalled','docs','entries','gc_pending','gc_chat_state','sources','sync_meta']) db.exec(`DROP TABLE IF EXISTS ${name}`);
+        for (const name of ['topic_tags','session_tags','recalled','docs','source_sessions','entries','gc_pending','gc_chat_state','sources','sync_meta']) db.exec(`DROP TABLE IF EXISTS ${name}`);
         db.exec(SCHEMA);
         db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
       }
     });
+    if (migratedLegacyRelations) {
+      try { db.exec('VACUUM'); } catch { /* Best-effort compaction after dropping legacy per-row relation payloads. */ }
+    }
     chmodSync(directory, 0o700); chmodSync(path, 0o600);
     db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL');
     return db;
@@ -184,20 +239,19 @@ function removeEntry(db: DatabaseSyncLike, sourcePath: string, sourceKey: string
 function putEntry(db: DatabaseSyncLike, entry: Entry, touched: Set<string>): void {
   touchEntry(db, entry.source_path, entry.source_key, touched);
   touched.add(entry.dedup_key);
-  db.prepare(`INSERT INTO entries(source_path,source_key,kind,anchor,dedup_key,message_id,session_id,lark_app_id,sender_type,sender_id,sender_name,time_ms,text,anchor_explicit,related_session_ids)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_path,source_key) DO UPDATE SET kind=excluded.kind,anchor=excluded.anchor,
+  db.prepare(`INSERT INTO entries(source_path,source_key,kind,anchor,dedup_key,message_id,session_id,lark_app_id,sender_type,sender_id,sender_name,time_ms,text,anchor_explicit)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_path,source_key) DO UPDATE SET kind=excluded.kind,anchor=excluded.anchor,
     dedup_key=excluded.dedup_key,message_id=excluded.message_id,session_id=excluded.session_id,lark_app_id=excluded.lark_app_id,
     sender_type=excluded.sender_type,sender_id=excluded.sender_id,sender_name=excluded.sender_name,time_ms=excluded.time_ms,text=excluded.text,
-    anchor_explicit=excluded.anchor_explicit,related_session_ids=excluded.related_session_ids`)
+    anchor_explicit=excluded.anchor_explicit`)
     .run(entry.source_path,entry.source_key,entry.kind,entry.anchor,entry.dedup_key,entry.message_id,entry.session_id,
-      entry.lark_app_id,entry.sender_type,entry.sender_id,entry.sender_name,entry.time_ms,entry.text,entry.anchor_explicit,
-      entry.related_session_ids === null ? null : JSON.stringify(entry.related_session_ids));
+      entry.lark_app_id,entry.sender_type,entry.sender_id,entry.sender_name,entry.time_ms,entry.text,entry.anchor_explicit);
 }
 function removeSource(db: DatabaseSyncLike, path: string, touched: Set<string>): void {
   for (const raw of db.prepare('SELECT dedup_key FROM entries WHERE source_path=? UNION SELECT message_id AS dedup_key FROM recalled WHERE source_path=?').all(path,path)) {
     touched.add(z.object({ dedup_key: z.string() }).parse(raw).dedup_key);
   }
-  for (const table of ['entries','gc_chat_state','gc_pending','recalled','session_tags','topic_tags']) db.prepare(`DELETE FROM ${table} WHERE source_path=?`).run(path);
+  for (const table of ['entries','source_sessions','gc_chat_state','gc_pending','recalled','session_tags','topic_tags']) db.prepare(`DELETE FROM ${table} WHERE source_path=?`).run(path);
   db.prepare('DELETE FROM sources WHERE path=?').run(path);
 }
 function mergeDocuments(db: DatabaseSyncLike, touched: ReadonlySet<string>): void {
@@ -215,68 +269,174 @@ function mergeDocuments(db: DatabaseSyncLike, touched: ReadonlySet<string>): voi
     const group = groups.get(entry.dedup_key);
     if (group) group.push(entry); else groups.set(entry.dedup_key,[entry]);
   }
+  const isRecalled = db.prepare('SELECT 1 FROM recalled WHERE message_id=? LIMIT 1');
+  const deleteFts = db.prepare("INSERT INTO docs_fts(docs_fts,rowid,text) VALUES('delete',?,?)");
+  const deleteDoc = db.prepare('DELETE FROM docs WHERE id=?');
+  const updateDoc = db.prepare(`UPDATE docs SET anchor=?,kind=?,sources=?,message_id=?,session_id=?,lark_app_id=?,
+    sender_type=?,sender_id=?,sender_name=?,time_ms=? WHERE id=?`);
+  const updateDocWithText = db.prepare(`UPDATE docs SET anchor=?,kind=?,sources=?,message_id=?,session_id=?,lark_app_id=?,
+    sender_type=?,sender_id=?,sender_name=?,time_ms=?,text=? WHERE id=?`);
+  const insertDoc = db.prepare(`INSERT INTO docs(anchor,dedup_key,kind,sources,message_id,session_id,lark_app_id,sender_type,sender_id,sender_name,time_ms,text)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`);
+  const insertFts = db.prepare('INSERT INTO docs_fts(rowid,text) VALUES(?,?)');
   const deleteDocument = (doc: TopicDocument): void => {
-    db.prepare("INSERT INTO docs_fts(docs_fts,rowid,text) VALUES('delete',?,?)").run(doc.id,doc.text);
-    db.prepare('DELETE FROM docs WHERE id=?').run(doc.id);
+    deleteFts.run(doc.id,doc.text);
+    deleteDoc.run(doc.id);
   };
-  interface MergePlan {
-    key: string;
-    oldDocs: TopicDocument[];
-    winner: Entry | undefined;
-    recalled: boolean;
-    sources: string[];
-    relatedJson: string | null;
-  }
-  const plans: MergePlan[] = [];
-  // The in-place fast path is only valid for a homogeneous batch where every
-  // touched key already has exactly one doc and its indexed text is unchanged.
-  // Any content, recall or row-structure change falls back to the legacy
-  // delete-and-rebuild path for the whole batch, preserving id ordering.
-  let metadataOnly = true;
   for (const key of touched) {
     const oldDocs = existing.get(key) ?? [];
     const entries = groups.get(key) ?? [];
     entries.sort((a,b) => kindPriority(a.kind)-kindPriority(b.kind) || a.source_path.localeCompare(b.source_path) || a.source_key.localeCompare(b.source_key));
     const winner = entries[0];
-    const recalled = !winner || (!!winner.message_id &&
-      !!db.prepare('SELECT 1 FROM recalled WHERE message_id=? LIMIT 1').get(winner.message_id));
-    const sources = winner ? [...new Set(entries.map(entry => entry.kind))].sort((a,b) => kindPriority(a)-kindPriority(b)) : [];
-    const related = winner ? [...new Set(entries.flatMap(entry => [
-      ...(entry.session_id ? [entry.session_id] : []),...(entry.related_session_ids ?? []),
-    ]))].sort() : [];
-    plans.push({ key,oldDocs,winner,recalled,sources,relatedJson: related.length ? JSON.stringify(related) : null });
-    if (recalled || oldDocs.length !== 1 || !winner || oldDocs[0].text !== winner.text) metadataOnly = false;
-  }
-  if (metadataOnly) {
-    // docs_fts is an external-content FTS5 table over docs.text only. Relation
-    // backfills can touch every inbound row of an anchor without changing text;
-    // update those docs rows in place and keep their FTS rowids instead of
-    // rebuilding all FTS entries (large delete/insert batches drive segment
-    // merges and index write amplification, see #4873).
-    const updateDocument = db.prepare(`UPDATE docs SET anchor=?,kind=?,sources=?,message_id=?,session_id=?,lark_app_id=?,
-      sender_type=?,sender_id=?,sender_name=?,time_ms=?,text=?,related_session_ids=? WHERE id=?`);
-    for (const plan of plans) {
-      const winner = plan.winner;
-      const oldDoc = plan.oldDocs[0];
-      if (!winner || !oldDoc) continue;
-      updateDocument.run(winner.anchor,winner.kind,JSON.stringify(plan.sources),winner.message_id,winner.session_id,
-        winner.lark_app_id,winner.sender_type,winner.sender_id,winner.sender_name,winner.time_ms,winner.text,
-        plan.relatedJson,oldDoc.id);
+    const recalled = !winner || (!!winner.message_id && !!isRecalled.get(winner.message_id));
+    if (recalled || !winner) {
+      for (const doc of oldDocs) deleteDocument(doc);
+      continue;
     }
-    return;
+    const sources = [...new Set(entries.map(entry => entry.kind))].sort((a,b) => kindPriority(a)-kindPriority(b));
+    const sourcesJson = JSON.stringify(sources);
+    if (oldDocs.length === 1) {
+      const oldDoc = oldDocs[0];
+      if (oldDoc.text === winner.text) {
+        // docs_fts is an external-content FTS5 table over docs.text only.
+        // When indexed text is unchanged, update metadata in place (when any
+        // metadata actually changed) and preserve the existing rowid with zero
+        // FTS5 writes — even inside mixed batches alongside inserts/edits/recalls.
+        const metadataChanged = oldDoc.anchor !== winner.anchor
+          || oldDoc.kind !== winner.kind
+          || JSON.stringify(oldDoc.sources) !== sourcesJson
+          || oldDoc.message_id !== winner.message_id
+          || oldDoc.session_id !== winner.session_id
+          || oldDoc.lark_app_id !== winner.lark_app_id
+          || oldDoc.sender_type !== winner.sender_type
+          || oldDoc.sender_id !== winner.sender_id
+          || oldDoc.sender_name !== winner.sender_name
+          || oldDoc.time_ms !== winner.time_ms;
+        if (metadataChanged) {
+          updateDoc.run(winner.anchor,winner.kind,sourcesJson,winner.message_id,winner.session_id,
+            winner.lark_app_id,winner.sender_type,winner.sender_id,winner.sender_name,winner.time_ms,oldDoc.id);
+        }
+        continue;
+      }
+      // Indexed text changed: remove old FTS entry, update docs in place to
+      // keep rowid ordering stable, then insert the new FTS entry.
+      deleteFts.run(oldDoc.id,oldDoc.text);
+      updateDocWithText.run(winner.anchor,winner.kind,sourcesJson,winner.message_id,winner.session_id,
+        winner.lark_app_id,winner.sender_type,winner.sender_id,winner.sender_name,winner.time_ms,winner.text,oldDoc.id);
+      insertFts.run(oldDoc.id,winner.text);
+      continue;
+    }
+    for (const doc of oldDocs) deleteDocument(doc);
+    const inserted = insertDoc.run(winner.anchor,key,winner.kind,sourcesJson,winner.message_id,winner.session_id,
+      winner.lark_app_id,winner.sender_type,winner.sender_id,winner.sender_name,winner.time_ms,winner.text);
+    insertFts.run(inserted.lastInsertRowid,winner.text);
   }
-  for (const key of touched) {
-    for (const doc of existing.get(key) ?? []) deleteDocument(doc);
+}
+
+function loadEntryRelationLinks(db: DatabaseSyncLike, dedupKeys: readonly string[]): {
+  directByKey: Map<string, Set<string>>;
+  sourcePathsByKey: Map<string, Set<string>>;
+  sessionsBySourcePath: Map<string, string[]>;
+} {
+  const directByKey = new Map<string, Set<string>>();
+  const sourcePathsByKey = new Map<string, Set<string>>();
+  const allSourcePaths = new Set<string>();
+  const linkRowSchema = z.object({
+    dedup_key: z.string(),
+    kind: z.string(),
+    source_path: z.string(),
+    session_id: z.string().nullable(),
+  });
+  for (const raw of db.prepare(`SELECT dedup_key,kind,source_path,session_id FROM entries
+    WHERE dedup_key IN (SELECT value FROM json_each(?))
+      AND (session_id IS NOT NULL OR kind='inbound')`).all(JSON.stringify(dedupKeys))) {
+    const row = linkRowSchema.parse(raw);
+    if (row.session_id) {
+      let set = directByKey.get(row.dedup_key);
+      if (!set) { set = new Set(); directByKey.set(row.dedup_key, set); }
+      set.add(row.session_id);
+    }
+    if (row.kind === 'inbound') {
+      let set = sourcePathsByKey.get(row.dedup_key);
+      if (!set) { set = new Set(); sourcePathsByKey.set(row.dedup_key, set); }
+      set.add(row.source_path);
+      allSourcePaths.add(row.source_path);
+    }
   }
-  for (const plan of plans) {
-    const winner = plan.winner;
-    if (plan.recalled || !winner) continue;
-    const inserted = db.prepare(`INSERT INTO docs(anchor,dedup_key,kind,sources,message_id,session_id,lark_app_id,sender_type,sender_id,sender_name,time_ms,text,related_session_ids)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(winner.anchor,plan.key,winner.kind,JSON.stringify(plan.sources),winner.message_id,winner.session_id,
-        winner.lark_app_id,winner.sender_type,winner.sender_id,winner.sender_name,winner.time_ms,winner.text,
-        plan.relatedJson);
-    db.prepare('INSERT INTO docs_fts(rowid,text) VALUES(?,?)').run(inserted.lastInsertRowid,winner.text);
+  const sessionsBySourcePath = new Map<string, string[]>();
+  if (allSourcePaths.size) {
+    const relRowSchema = z.object({ source_path: z.string(), session_id: z.string() });
+    for (const raw of db.prepare(`SELECT source_path,session_id FROM source_sessions
+      WHERE source_path IN (SELECT value FROM json_each(?))`).all(JSON.stringify([...allSourcePaths]))) {
+      const row = relRowSchema.parse(raw);
+      let list = sessionsBySourcePath.get(row.source_path);
+      if (!list) { list = []; sessionsBySourcePath.set(row.source_path, list); }
+      list.push(row.session_id);
+    }
+    for (const list of sessionsBySourcePath.values()) list.sort();
   }
+  return { directByKey, sourcePathsByKey, sessionsBySourcePath };
+}
+
+/** Collect related session IDs grouped by topic anchor from normalized source_sessions and direct entry ownership. */
+export function collectDocumentRelatedSessionIds(
+  db: DatabaseSyncLike,
+  docs: readonly Pick<TopicDocument, 'anchor' | 'dedup_key' | 'related_session_ids'>[],
+): Map<string, Set<string>> {
+  const byAnchor = new Map<string, Set<string>>();
+  if (!docs.length) return byAnchor;
+  const dedupKeys = [...new Set(docs.map(doc => doc.dedup_key))];
+  const { directByKey, sourcePathsByKey, sessionsBySourcePath } = loadEntryRelationLinks(db, dedupKeys);
+  for (const doc of docs) {
+    let target = byAnchor.get(doc.anchor);
+    const ensureTarget = (): Set<string> => {
+      if (!target) { target = new Set(); byAnchor.set(doc.anchor, target); }
+      return target;
+    };
+    if (doc.related_session_ids?.length) {
+      const set = ensureTarget();
+      for (const id of doc.related_session_ids) set.add(id);
+    }
+    const direct = directByKey.get(doc.dedup_key);
+    if (direct?.size) {
+      const set = ensureTarget();
+      for (const id of direct) set.add(id);
+    }
+    const sourcePaths = sourcePathsByKey.get(doc.dedup_key);
+    if (sourcePaths?.size) {
+      for (const sourcePath of sourcePaths) {
+        const ids = sessionsBySourcePath.get(sourcePath);
+        if (!ids?.length) continue;
+        const set = ensureTarget();
+        for (const id of ids) set.add(id);
+      }
+    }
+  }
+  return byAnchor;
+}
+
+/** Hydrate TopicDocument.related_session_ids from normalized source_sessions and direct entry session ownership. */
+export function hydrateDocumentRelations(db: DatabaseSyncLike, docs: readonly TopicDocument[]): TopicDocument[] {
+  if (!docs.length) return [];
+  const dedupKeys = [...new Set(docs.map(doc => doc.dedup_key))];
+  const { directByKey, sourcePathsByKey, sessionsBySourcePath } = loadEntryRelationLinks(db, dedupKeys);
+  return docs.map(doc => {
+    const direct = directByKey.get(doc.dedup_key);
+    const sourcePaths = sourcePathsByKey.get(doc.dedup_key);
+    if (!doc.related_session_ids?.length && !direct?.size && sourcePaths?.size === 1) {
+      const onlyPath = sourcePaths.values().next().value as string;
+      const shared = sessionsBySourcePath.get(onlyPath);
+      return { ...doc, related_session_ids: shared?.length ? shared.slice() : null };
+    }
+    const ids = new Set<string>(doc.related_session_ids ?? []);
+    if (direct) for (const id of direct) ids.add(id);
+    if (sourcePaths) {
+      for (const sourcePath of sourcePaths) {
+        for (const id of sessionsBySourcePath.get(sourcePath) ?? []) ids.add(id);
+      }
+    }
+    return { ...doc, related_session_ids: ids.size ? [...ids].sort() : null };
+  });
 }
 
 export interface SyncResult {
@@ -368,25 +528,60 @@ function reanchorEntries(db: DatabaseSyncLike, sessions: ReadonlyMap<string,Sess
   }
   mergeDocuments(db,touched);
 }
+function syncSourceSessionsForPath(
+  db: DatabaseSyncLike,
+  sourcePath: string,
+  sessions: readonly Session[],
+  allowDelete: boolean,
+): void {
+  const desired = new Set(sessions.map(session => session.sessionId));
+  const existing = new Set(
+    db.prepare('SELECT session_id FROM source_sessions WHERE source_path=?')
+      .all(sourcePath)
+      .map(raw => z.object({ session_id: z.string() }).parse(raw).session_id),
+  );
+  const insert = db.prepare('INSERT OR IGNORE INTO source_sessions(source_path,session_id) VALUES(?,?)');
+  for (const id of desired) {
+    if (!existing.has(id)) insert.run(sourcePath, id);
+  }
+  if (allowDelete) {
+    const remove = db.prepare('DELETE FROM source_sessions WHERE source_path=? AND session_id=?');
+    for (const id of existing) {
+      if (!desired.has(id)) remove.run(sourcePath, id);
+    }
+  }
+}
+function hasInboundAppMismatch(db: DatabaseSyncLike, sourcePath: string, appId: string | null): boolean {
+  if (appId === null) {
+    return !!db.prepare("SELECT 1 FROM entries WHERE kind='inbound' AND source_path=? AND lark_app_id IS NOT NULL LIMIT 1")
+      .get(sourcePath);
+  }
+  return !!db.prepare("SELECT 1 FROM entries WHERE kind='inbound' AND source_path=? AND (lark_app_id IS NULL OR lark_app_id<? OR lark_app_id>?) LIMIT 1")
+    .get(sourcePath, appId, appId);
+}
 function refreshInboundRelations(db: DatabaseSyncLike, lookupAnchor: AnchorLookup, unreadableAppIds: readonly string[]): void {
-  // related_session_ids may span apps. Freeze the whole refresh whenever any
+  // source_sessions may span apps. Freeze the whole refresh whenever any
   // store is unreadable so a healthy app cannot erase an unreadable app's IDs.
   if (unreadableAppIds.length) return;
+  const queuePaths = db.prepare("SELECT path FROM sources WHERE kind='queue'").all()
+    .map(raw => z.object({ path: z.string() }).parse(raw).path);
+  const queuePathSet = new Set(queuePaths);
+  for (const raw of db.prepare('SELECT DISTINCT source_path FROM source_sessions').all()) {
+    const sourcePath = z.object({ source_path: z.string() }).parse(raw).source_path;
+    if (!queuePathSet.has(sourcePath)) db.prepare('DELETE FROM source_sessions WHERE source_path=?').run(sourcePath);
+  }
   const touched = new Set<string>();
-  const rowSchema = z.object({ source_path: z.string(),source_key: z.string(),dedup_key: z.string(),
-    lark_app_id: z.string().nullable(),related_session_ids: z.string().nullable() });
-  for (const raw of db.prepare("SELECT source_path,source_key,dedup_key,lark_app_id,related_session_ids FROM entries WHERE kind='inbound'").all()) {
-    const row = rowSchema.parse(raw);
-    if (!row.source_path.startsWith('queues/') || !row.source_path.endsWith('.jsonl')) continue;
-    const anchor = row.source_path.slice('queues/'.length,-'.jsonl'.length);
+  const updateApp = db.prepare("UPDATE entries SET lark_app_id=? WHERE kind='inbound' AND source_path=? AND lark_app_id IS NOT ? RETURNING dedup_key");
+  for (const sourcePath of queuePaths) {
+    if (!sourcePath.startsWith('queues/') || !sourcePath.endsWith('.jsonl')) continue;
+    const anchor = sourcePath.slice('queues/'.length,-'.jsonl'.length);
     const sessions = lookupAnchor(anchor);
-    const relatedIds = sessions.map(session => session.sessionId).sort();
-    const related = relatedIds.length ? JSON.stringify(relatedIds) : null;
+    syncSourceSessionsForPath(db, sourcePath, sessions, true);
     const appId = sessions[0]?.larkAppId ?? null;
-    if (row.related_session_ids === related && row.lark_app_id === appId) continue;
-    db.prepare('UPDATE entries SET related_session_ids=?,lark_app_id=? WHERE source_path=? AND source_key=?')
-      .run(related,appId,row.source_path,row.source_key);
-    touched.add(row.dedup_key);
+    if (!hasInboundAppMismatch(db, sourcePath, appId)) continue;
+    for (const raw of updateApp.all(appId, sourcePath, appId)) {
+      touched.add(z.object({ dedup_key: z.string() }).parse(raw).dedup_key);
+    }
   }
   mergeDocuments(db,touched);
 }
@@ -409,7 +604,7 @@ export async function syncTopicIndex(dataDir: string, options: {
     indexTransaction(db, () => {
       if (options.rebuild) {
         db.exec("INSERT INTO docs_fts(docs_fts) VALUES('delete-all')");
-        for (const table of ['entries','docs','recalled','gc_pending','gc_chat_state','sources','session_tags','topic_tags']) db.exec(`DELETE FROM ${table}`);
+        for (const table of ['entries','source_sessions','docs','recalled','gc_pending','gc_chat_state','sources','session_tags','topic_tags']) db.exec(`DELETE FROM ${table}`);
       }
       db.prepare('UPDATE sync_meta SET last_sync_started_at=? WHERE singleton=1').run(Date.now());
     });
@@ -454,10 +649,7 @@ export async function syncTopicIndex(dataDir: string, options: {
       return sessionsById.get(id);
     };
     const lookupAnchor = (anchor: string): readonly Session[] => {
-      if (full) loadSnapshot();
-      if (!snapshot && !sessionsByAnchor.has(anchor)) {
-        sessionsByAnchor.set(anchor,readTopicSessions(dataDir).sessions.filter(session => sessionQueueAnchor(session) === anchor));
-      }
+      loadSnapshot();
       return sessionsByAnchor.get(anchor) ?? [];
     };
     const kinds: SourceKind[] = includesSessionStores ? ['session_store','queue','turn_sends','group_context','output_journal']
@@ -530,6 +722,10 @@ export async function syncTopicIndex(dataDir: string, options: {
               // file. Drop every old offset before replaying from byte zero.
               if (page.reset && old) { removeSource(db,source.relativePath,touched); old = undefined; }
               result.malformedLines += page.malformedLines;
+              if (kind === 'queue' && (firstPage || page.reset)) {
+                const related = lookupAnchor(source.key);
+                syncSourceSessionsForPath(db, source.relativePath, related, !(snapshot?.unreadableAppIds.length));
+              }
               for (const row of page.rows) {
                 const entry = row.row.kind === 'inbound' ? inboundEntry(source,row.offset,row.row.value,lookupAnchor)
                   : replyEntry(source,row.offset,row.row.value,lookupSession);

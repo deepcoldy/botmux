@@ -3034,6 +3034,22 @@ export function promptHookRunsInCli(target: PromptHookTarget): boolean {
   return !!effectivePath && hasInstalledPromptHookCached(effectivePath);
 }
 
+/** Extract deduplicated absolute file paths of downloaded image attachments
+ *  for CLIs with native vision passthrough (e.g. qodercli ACP image blocks). */
+export function extractLocalImagePaths(attachments?: readonly LarkAttachment[]): string[] | undefined {
+  if (!attachments?.length) return undefined;
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  for (const attachment of attachments) {
+    if (attachment.type !== 'image') continue;
+    const trimmed = attachment.path?.trim();
+    if (!trimmed || !isAbsolute(trimmed) || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    paths.push(trimmed);
+  }
+  return paths.length > 0 ? paths : undefined;
+}
+
 function finalizeCliTurnInput(
   payload: CliTurnPayload,
   userText: string,
@@ -3060,6 +3076,12 @@ function finalizeCliTurnInput(
   // this metadata is not sent as a new worker control field.
   if (opts?.attachments?.length) {
     payload = { ...payload, attachments: opts.attachments.map(attachment => ({ ...attachment })) };
+  }
+  if (opts?.cliId === 'qodercli' && opts.attachments?.length) {
+    const localImages = extractLocalImagePaths(opts.attachments);
+    if (localImages?.length) {
+      payload = { ...payload, localImages };
+    }
   }
   // Builders only describe explicitly model-visible sources. They do not read
   // mutable rollout configuration: the real fork/send boundary freezes that
@@ -3614,6 +3636,11 @@ export function rememberLastCliInput(
   else delete ds.session.lastCodexAppInput;
   if (normalized.attachments?.length) ds.session.lastAttachments = structuredClone(normalized.attachments);
   else delete ds.session.lastAttachments;
+  // localImages-only follow-ups (e.g. bundled raw-input follow-up) carry no
+  // attachments; persist the paths separately so retry_last_task / /retry can
+  // rebuild Qoder image blocks instead of clearing the previous image set.
+  if (normalized.localImages?.length) ds.session.lastLocalImages = [...normalized.localImages];
+  else delete ds.session.lastLocalImages;
   ds.session.replyThreadAliases = ds.replyThreadAliases;
   ds.session.currentReplyTarget = ds.currentReplyTarget;
   sessionStore.updateSession(ds.session);
@@ -5810,27 +5837,13 @@ export async function resumeSession(
   // may bring back an older resident; keep the registry pointing at it so
   // /dismiss sees the live resident. No-op for chats that are not session groups.
   if (scope === 'chat' && isSessionGroup(session.chatId)) touchSessionGroup(session.chatId, sessionId);
-  // Flip connected dashboards back to active for every recovery path (close
-  // card, /resume, /adopt <id>, HTTP, durable control). `null`, not undefined,
-  // so the SSE patch actually clears closedAt. Idempotent with callers that
-  // also publish. The startup restore-failure marker is boot-local diagnostic
-  // state: a successful resume means the row is live again, so clear the
-  // server Set and explicitly null the client field (shallow patch merge would
-  // otherwise retain restoreFailed:true and show the failure on the active row).
-  setDashboardRestoreFailure(sessionId, false);
-  dashboardEventBus.publish({
-    type: 'session.update',
-    body: {
-      sessionId,
-      patch: {
-        status: 'active',
-        closedAt: null,
-        restoreFailed: null,
-        queuedActivationPending: null,
-        queuedActivationTailCount: null,
-      },
-    },
-  });
+  // Upsert the full live row on connected dashboards for every recovery path
+  // (close card, /resume, /adopt <id>, HTTP, durable control). A partial patch
+  // would keep fields from the closed row (closedAt-based lastMessageAt, missing
+  // lastTurn, stale workerPid), and a resume that has not started a worker must
+  // show as dormant like the snapshot instead of busy. announceSessionRow also
+  // clears the boot-local restore-failure marker.
+  announceSessionRow(ds);
   return {
     ok: true,
     ds,

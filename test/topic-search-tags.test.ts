@@ -48,7 +48,7 @@ function topic(anchor: string, options: {
 }
 
 describe('topic tag schema and synchronization', () => {
-  it('migrates a v4 index to v5, recreates both STRICT tag tables, and keeps identity validation fail-closed', async () => {
+  it('migrates a v4 index to current schema, recreates both STRICT tag tables, and keeps identity validation fail-closed', async () => {
     topic('om_old', { path: ['proj-a'] });
     await syncTopicIndex(dataDir);
     const old = openTopicIndex(dataDir);
@@ -57,7 +57,7 @@ describe('topic tag schema and synchronization', () => {
 
     const migrated = openTopicIndex(dataDir);
     try {
-      expect(migrated.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 5 });
+      expect(migrated.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 6 });
       for (const table of ['session_tags', 'topic_tags']) {
         expect(migrated.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(table)).toMatchObject({ name: table });
       }
