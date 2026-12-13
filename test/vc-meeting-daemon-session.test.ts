@@ -2488,6 +2488,8 @@ describe('VC meeting daemon session lifecycle', () => {
   });
 
   it('aggregates consecutive stable transcript lines by speaker in listener sync messages', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const stabilizeMs = 1;
     registerBot({
       larkAppId: APP_ID,
       larkAppSecret: 'secret',
@@ -2495,7 +2497,7 @@ describe('VC meeting daemon session lifecycle', () => {
       vcMeetingAgent: {
         enabled: true,
         listenerChatId: 'oc_listener',
-        stabilizeMs: 1,
+        stabilizeMs,
       },
     });
 
@@ -2540,7 +2542,7 @@ describe('VC meeting daemon session lifecycle', () => {
       },
     });
 
-    await new Promise(resolve => setTimeout(resolve, 2));
+    vi.setSystemTime(Date.now() + stabilizeMs);
     const result = await __vcMeetingAgentTest.flushListener(APP_ID, 'm_grouped');
 
     expect(result.ok).toBe(true);
