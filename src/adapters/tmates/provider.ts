@@ -4,6 +4,7 @@ import {
   MAX_REMOTE_RUNNER_PENDING_FINALS, REMOTE_RUNNER_BASE_CAPABILITIES, REMOTE_RUNNER_PROTOCOL, REMOTE_RUNNER_PROTOCOL_VERSION,
   type RemoteRunnerPendingFinal, type RemoteRunnerBackendState, type RemoteRunnerCommand as Command, type RemoteRunnerEvent,
 } from '../backend/remote-runner-protocol.js';
+import { formProofSchema, observeForm, provenFormAnswer } from './hil.js';
 import { digest, TMatesClient, TMatesError, type Run } from './client.js';
 
 const PROVIDER = 'tmates';
@@ -19,15 +20,8 @@ const receiptsSchema = z.array(z.object({
 type Message = NonNullable<NonNullable<Run['data']>['messages']>[number];
 
 function isAnswer(m: Message): m is Message & { content: string } {
-  return m.from.length === 1 && m.from[0] === 'MAIN_AGENT' && !m.notice && !!m.content?.trim();
-}
-
-// The HIL approval request is a real (non-empty, non-notice) MAIN_AGENT text
-// message, never a notice or an empty placeholder projection. Search only the
-// current turn's responses so a previous turn's answer cannot become the
-// boundary for a follow-up HIL. Returns the latest such message.
-function latestApprovalAnchor(messages: Message[]): (Message & { content: string }) | undefined {
-  return messages.filter(isAnswer).at(-1);
+  return m.from.length === 1 && m.from[0] === 'MAIN_AGENT' && !m.notice &&
+    !m.isError && !m.isTransfer && !m.isServerMessage && !!m.content?.trim();
 }
 
 const pendingSchema = z.object({
@@ -36,11 +30,11 @@ const pendingSchema = z.object({
   promptHash: z.string(), stopping: z.boolean(), confirmed: z.boolean(),
   anchor: z.string().optional(), userMessage: z.string().optional(),
   waitingSince: z.number().optional(), stopRequested: z.boolean().optional(),
+  // Older snapshots only recorded a position. It is evidence of a human
+  // interaction, never evidence that a later message completed it.
   approvalBoundary: z.string().optional(),
-  // An HIL tunnel was observed, possibly before its approval message was
-  // projected into history. After the tunnel clears we must not mistake the
-  // first agent message (the approval prompt) for the final answer.
   hilSeen: z.boolean().optional(),
+  form: formProofSchema.optional(),
 });
 type Pending = z.infer<typeof pendingSchema>;
 type Turn = Extract<Command, { type: 'turn' }>;
@@ -81,12 +75,17 @@ function turnHistory(run: Run, turn: Pending) {
       digest(user.content?.trim() ?? '') !== turn.promptHash) {
     throw new TMatesError('tmates_conflict', 'Another input changed this TMates run.');
   }
-  // Once approval is seen, even a snapshot containing an older approval
-  // cannot move the boundary backwards. Wait for a consistent history.
-  const start = fresh.indexOf(user);
-  const boundary = turn.approvalBoundary ? fresh.findIndex(m => m.id === turn.approvalBoundary) : start;
-  if (boundary < start) return;
-  return { last: fresh.at(-1)!.id, userId: user.id, responses: fresh.slice(boundary + 1) };
+  return { last: fresh.at(-1)!.id, userId: user.id, userCreatedAt: user.createdAt,
+    responses: fresh.slice(fresh.indexOf(user) + 1) };
+}
+
+function sawHil(turn: Pending): boolean {
+  return !!(turn.hilSeen || turn.approvalBoundary || turn.form);
+}
+
+function unverifiedHil(id: string): TMatesError {
+  return new TMatesError('tmates_hil_unverified',
+    `Cannot verify the answer after human input. Check TMates #${id} manually before closing the topic. Do not retry the input.`);
 }
 
 // An idle session has no pending prompt to match. Its last observed message
@@ -158,7 +157,12 @@ export class TMatesProvider {
     requireState(this.finalAck);
     const histories = new Map<string, Message[]>();
     await Promise.all([...new Set(this.receipts.map(r => r.runId))].map(async id => {
-      histories.set(id, uniqueHistory(await this.api.detail(id)));
+      const run = await this.api.detail(id);
+      const pending = this.active ?? this.unresolved;
+      // This can be the only snapshot showing a new question. Save it in
+      // ready, without emitting progress or lineage during the handshake.
+      if (pending && id === this.state?.agentThreadId && needsAction(run)) this.observe(run, pending);
+      histories.set(id, uniqueHistory(run));
     }));
     return this.receipts.map(({ turnId, runId, messageId, hash }) => {
       const reply = histories.get(runId)?.find(m => m.id === messageId);
@@ -258,6 +262,11 @@ export class TMatesProvider {
     if (this.receipts.length >= MAX_REMOTE_RUNNER_PENDING_FINALS || this.receipts.some(r => r.turnId === command.turnId)) {
       throw new TMatesError('tmates_delivery', 'Waiting for the host to confirm delivery of previous answers.');
     }
+    // An echo proves receipt of an input, not the outcome of an approval.
+    // This also fences the host's retry and continue buttons after restart.
+    if (this.unresolved && sawHil(this.unresolved) && this.state.agentThreadId) {
+      throw unverifiedHil(this.state.agentThreadId);
+    }
     const content = command.content.trim();
     requireState(content);
     const runId = this.state.agentThreadId;
@@ -275,6 +284,13 @@ export class TMatesProvider {
       if (runId) {
         const run = await this.api.detail(runId);
         if (this.disposed) return;
+        if (this.unresolved && needsAction(run)) {
+          // fail() publishes this evidence after discarding the unsent turn.
+          this.unresolved.hilSeen = true;
+          const prior = turnHistory(run, this.unresolved);
+          if (prior) this.unresolved.userMessage = prior.userId;
+          throw unverifiedHil(runId);
+        }
         if (run.error || run.data?.errors?.length || run.queuedInputs?.length || !['WAITING', 'SLEEPING'].includes(run.displayStatus) || needsAction(run)) {
           throw new TMatesError('tmates_unavailable', 'Check the existing TMates run for pending work or approval.');
         }
@@ -339,18 +355,42 @@ export class TMatesProvider {
   // The first echo may be observed on an error or by a close worker.
   // Persist it before trusting another snapshot or issuing a control write.
   private observe(run: Run, turn: Pending) {
-    const history = turnHistory(run, turn);
-    if (history && !turn.userMessage) {
-      turn.userMessage = history.userId;
-      this.publish();
+    const approval = needsAction(run);
+    const first = approval && !sawHil(turn);
+    const previous = turn.form;
+    if (approval) turn.hilSeen = true;
+    const userBefore = turn.userMessage;
+    try {
+      const history = turnHistory(run, turn);
+      if (history) turn.userMessage = history.userId;
+      if (approval) turn.form = observeForm(run, history?.userCreatedAt, previous, first);
+      if (!history) return;
+      const candidates = history.responses.filter(isAnswer);
+      const reply = sawHil(turn)
+        ? provenFormAnswer(run, turn.form, history.userCreatedAt, candidates)
+        : candidates.at(-1);
+      if (reply === null) turn.form = undefined;
+      return { last: history.last, reply };
+    } catch (error) {
+      // Even a conflicting interrupt recheck can be our only glimpse of HIL.
+      turn.form = undefined;
+      throw error;
+    } finally {
+      // Publish only after invalidating conflicting evidence. A restart
+      // between two snapshots must not restore a previously rejected answer.
+      const firstEcho = userBefore !== turn.userMessage;
+      if (this.mode !== 'initial' && (first || firstEcho || previous !== turn.form)) this.publish();
+      if (first && this.mode === 'ready') {
+        this.emit({ type: 'progress', turnId: turn.turnId,
+          content: `TMates #${run.id} requires human input. Review the request in TMates.\n` });
+      }
     }
-    return history;
   }
 
   private async poll(turn: Pending): Promise<void> {
     const id = this.state?.agentThreadId;
     requireState(id);
-    const run = await this.api.detail(id);
+    const run = await this.api.detail(id, !!turn.form);
     this.errors = 0;
     const status = run.displayStatus;
     const age = Date.now() - turn.startedAtMs;
@@ -376,28 +416,6 @@ export class TMatesProvider {
     this.inputObserved = !!history;
     const previousWait = turn.waitingSince;
     const approval = needsAction(run);
-    if (approval) {
-      const firstHil = !turn.hilSeen;
-      turn.hilSeen = true;
-      // Pin the approval frontier ONCE to the latest real (non-notice) agent
-      // message observed while the tunnel is active. A notice-first snapshot
-      // yields no anchor and waits. Do NOT advance on later HIL snapshots: a
-      // real answer projected before the tunnel clears would otherwise become
-      // the boundary and be sliced away forever. When the tunnel arrives before
-      // its approval message, the post-clear guard below anchors it.
-      if (!turn.approvalBoundary) {
-        // Scope to the current turn's responses: searching the whole run would
-        // pin a follow-up HIL to a previous turn's answer id outside the fresh
-        // interval, permanently hiding this turn's answer.
-        const anchor = latestApprovalAnchor(history?.responses ?? []);
-        if (anchor) turn.approvalBoundary = anchor.id;
-      }
-      if (firstHil) {
-        this.emit({ type: 'progress', turnId: turn.turnId,
-          content: `TMates #${id} requires human input. Review the request in TMates.\n` });
-      }
-      this.publish();
-    }
     if (waiting && !approval && !run.queuedInputs?.length) turn.waitingSince ??= Date.now();
     else turn.waitingSince = undefined;
     const confirmed = turn.confirmed || this.inputObserved;
@@ -416,26 +434,18 @@ export class TMatesProvider {
         // inconclusive. It must not become a completed answer after restart.
         throw new TMatesError('tmates_stop_unknown', 'Check stop status in TMates.');
       }
-      // The tunnel was seen before the approval message arrived. The first agent
-      // response after the user is that approval prompt; anchor the boundary to
-      // it and wait for the genuine answer on a later poll instead of finishing.
-      if (turn.hilSeen && !turn.approvalBoundary) {
-        const approvalMessage = history.responses.find(isAnswer);
-        if (approvalMessage) {
-          turn.approvalBoundary = approvalMessage.id;
-          this.publish();
-          this.schedule(turn);
-          return;
-        }
-      }
-      const reply = history.responses.reverse().find(isAnswer);
-      if (reply) {
+      // The service can briefly show WAITING with the old text and no
+      // tunnels after form submission, even if we missed the form itself.
+      const ready = status !== 'WAITING' || run.data?.tunnels?.some(t => t.type === 'INPUT_TUNNEL' && t.id);
+      const { reply } = history;
+      if (ready && reply) {
         this.finish(reply.id, reply.content);
         return;
       }
     }
     if (age > 2 * 60 * 60_000 || (!turn.confirmed && age > 90_000) ||
         (turn.waitingSince !== undefined && Date.now() - turn.waitingSince > 120_000)) {
+      if (sawHil(turn)) throw unverifiedHil(id);
       throw new TMatesError('tmates_timeout', `Check TMates #${id} before retrying. The remote task may still be running.`);
     }
     this.schedule(turn);
@@ -564,7 +574,9 @@ export class TMatesProvider {
           // The previous poll might refer to work which was already replaced
           // from another client. Never send Ctrl-C based only on cached state.
           const run = await this.api.detail(this.state.agentThreadId);
-          if (this.disposed || run.displayStatus !== 'RUNNING' || run.queuedInputs?.length || !turnHistory(run, this.active)) {
+          if (this.disposed) return;
+          const history = this.observe(run, this.active);
+          if (run.displayStatus !== 'RUNNING' || run.queuedInputs?.length || needsAction(run) || !history) {
             throw new TMatesError('terminal_input_not_ready', 'TMates is not running this turn.');
           }
           this.active.stopRequested = true;

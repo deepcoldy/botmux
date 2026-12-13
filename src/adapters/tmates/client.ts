@@ -91,10 +91,16 @@ const runSchema = z.object({
   error: z.unknown().optional(),
   data: z.object({
     errors: z.array(z.unknown()).nullish(),
+    status: z.string().nullish(),
+    toolcalls: z.array(z.unknown()).nullish(),
     messages: z.array(z.object({
+      createdAt: z.string().nullish(), updatedAt: z.string().nullish(),
+      isError: z.boolean().nullish(), isTransfer: z.boolean().nullish(), isServerMessage: z.boolean().nullish(),
       id: z.string().min(1), from: z.array(z.string()), content: z.string().nullish(), notice: z.unknown().optional(),
     })).nullish(),
-    tunnels: z.array(z.object({ type: z.string(), id: z.string() })).nullish(),
+    tunnels: z.array(z.object({
+      type: z.string(), id: z.string(), createdAt: z.string().nullish(), hilTunnel: z.unknown().optional(),
+    })).nullish(),
   }).nullish(),
 });
 export type Run = z.infer<typeof runSchema>;
@@ -163,9 +169,10 @@ export class TMatesClient {
     return z.object({ id }).parse(result).id;
   }
 
-  async detail(runId: string): Promise<Run> {
+  async detail(runId: string, includeToolCalls = false): Promise<Run> {
     const run = runSchema.parse(await this.post('detail', {
-      runId, include_keys: ['status', 'messages', 'tunnels', 'errors'],
+      // Tool payloads can be large and private. Only a pending form requires them.
+      runId, include_keys: ['status', 'messages', 'tunnels', 'errors', ...(includeToolCalls ? ['toolcalls'] : [])],
     }));
     const { managedAgentId, managedAgentVersionId } = this.target;
     if (run.id !== runId || run.managedAgentId !== managedAgentId ||

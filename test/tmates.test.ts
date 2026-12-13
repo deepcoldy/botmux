@@ -28,7 +28,32 @@ const history = [user, reply];
 function detail(displayStatus: string, messages: object[] = history, tunnels: object[] = []) {
   return { id: '123', managedAgentId: '42', displayStatus, data: { messages, tunnels } };
 }
-const waiting = detail('WAITING', history, [{ type: 'INPUT_TUNNEL', id: 'input' }]);
+function inputReady(messages: object[]) {
+  return detail('WAITING', messages, [{ type: 'INPUT_TUNNEL', id: 'input' }]);
+}
+const waiting = inputReady(history);
+
+// Sanitized form lifecycle: the question is on the tunnel, not a tagged
+// message. The same call goes from RUNNING to SUCCESS with an answered result.
+const form = { type: 'HIL_TUNNEL', id: 'form', createdAt: '300',
+  hilTunnel: { component: 'form', from: ['AskUserQuestion'], content: '{"choice":{"type":"radio"}}' } };
+const call = { from: ['MAIN_AGENT'], id: 'call', name: 'mcp:tmates-tools/AskUserQuestion',
+  status: 'RUNNING', createdAt: '200', updatedAt: '200', output: '' };
+const success = { ...call, status: 'SUCCESS', updatedAt: '400',
+  output: JSON.stringify({ success: true, outcome: 'answered', answers: { choice: 'private choice' } }) };
+const nextInput = { type: 'INPUT_TUNNEL', id: 'next', createdAt: '600' };
+function formDetail(messages: object[], options: {
+  status?: string; tunnels?: object[]; calls?: object[]; completed?: boolean;
+} = {}) {
+  const { status = 'WAITING', completed = false } = options;
+  const timed = messages.map(m => ({ createdAt: '100', updatedAt: '150', ...m }));
+  const result = detail(status, timed, options.tunnels ?? (completed ? [nextInput] : [form]));
+  return { ...result, data: { ...result.data, status, toolcalls: options.calls ?? (completed ? [success] : [call]) } };
+}
+const postForm = { createdAt: '500', updatedAt: '510' };
+function answered(messages: object[], done: object) {
+  return formDetail([...messages, { ...postForm, ...done }], { completed: true });
+}
 
 const providers: TMatesProvider[] = [];
 let events: RemoteRunnerEvent[];
@@ -72,6 +97,13 @@ async function advanceClose() {
   }
   throw new Error('Close did not settle in one minute');
 }
+async function openForm(snapshot: ReturnType<typeof formDetail>) {
+  await send(turn, { id: '123' }, snapshot);
+  expect(requests.at(-1)?.body.include_keys).not.toContain('toolcalls');
+  answers.push(snapshot);
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(requests.at(-1)?.body.include_keys).toContain('toolcalls');
+}
 const paths = () => requests.map(r => r.path);
 const finals = () => events.filter(e => e.type === 'final').map(e => e.content);
 
@@ -84,6 +116,10 @@ beforeEach(async () => {
     const path = new URL(url).pathname;
     requests.push({ path, body: JSON.parse(String(init.body)) });
     const response = await answers.shift();
+    if (path === '/run/detail' && response?.data?.toolcalls &&
+        !(requests.at(-1)?.body.include_keys as string[]).includes('toolcalls')) {
+      return Response.json({ success: true, data: { ...response, data: { ...response.data, toolcalls: undefined } } });
+    }
     if (response instanceof Error) throw response;
     if (response instanceof Response) return response;
     return Response.json({ success: true, data: response });
@@ -244,7 +280,7 @@ describe('TMates Managed Agent', () => {
     await send({ ...hello, type: 'detach' });
     expect(events.at(-1)).toMatchObject({ status: 'detached' });
     await send({ ...hello, type: 'reattach' });
-    const updated = detail('WAITING', [...history, { ...user, id: 'u2' }, { ...reply, id: 'm2', content: 'second' },
+    const updated = inputReady([...history, { ...user, id: 'u2' }, { ...reply, id: 'm2', content: 'second' },
       { ...reply, id: 'note', notice: { kind: 'warning' } }]);
     await send(follow, waiting, {}, waiting, { ...updated, queuedInputs: [{}] }, updated);
     expect(requests.find(r => r.path === '/run/input')?.body).toEqual({ runId: '123', content: 'go', tunnelId: 'input' });
@@ -292,15 +328,214 @@ describe('TMates Managed Agent', () => {
     expect(finals()).toEqual([]);
   });
 
+  it.each(['Approve the action?', 'The task is done.'])(
+    'does not guess whether indistinguishable untyped text is an answer: %s', async content => {
+      await restart('reattach', 'session', true);
+      const tunnels = [{ type: 'HIL_TUNNEL', id: 'ask' }];
+      const messages = [...history, { ...reply, id: 'second', content }];
+      await send(turn, { id: '123' }, detail('WAITING', history, tunnels));
+      answers.push(detail('WAITING', messages, tunnels), inputReady(messages));
+      await vi.advanceTimersByTimeAsync(3000);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(finals()).toEqual([]);
+      await restart('reattach', 'session', true);
+      vi.setSystemTime(Date.now() + 125_000);
+      answers.push(inputReady(messages));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(events.at(-1)).toMatchObject({ type: 'failure', status: 'ambiguous', code: 'tmates_hil_unverified', retryable: false });
+      expect(snapshot().providerState?.unresolved).toMatchObject({ turnId: turn.turnId });
+      expect(snapshot().providerState?.receipts).toBeUndefined();
+      await restart('reattach', 'session', true);
+      expect(events.at(-1)).not.toHaveProperty('pendingFinals');
+      const before = paths();
+      for (const turnId of ['retry-1', 'cct_1', 'om_other']) {
+        await send({ ...follow, turnId });
+        expect(events.at(-1)).toMatchObject({ type: 'failure', code: 'tmates_hil_unverified' });
+      }
+      expect(paths()).toEqual(before);
+      await restart('close-control', 'session', true);
+      await send(cancel, detail('SLEEPING', messages));
+      expect(events.at(-1)).toMatchObject({ status: 'closed' });
+      expect(paths().filter(p => p !== '/run/detail')).toEqual(['/run/create']);
+    });
+
+  it('persists an observed HIL with the first echo, before any crash window', async () => {
+    await send(turn, { id: '123' }, formDetail(history));
+    const first = events.find(e => e.type === 'lineage_changed' &&
+      (e.state.providerState?.pending as { userMessage?: string })?.userMessage);
+    expect(first).toBeDefined();
+    events = [first!];
+    await restart();
+    answers.push(waiting);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(finals()).toEqual([]);
+  });
+
+  it('records a question seen only during the interrupt recheck', async () => {
+    await send(turn, { id: '123' }, detail('RUNNING', [user]));
+    await send(stop, formDetail(history, { status: 'RUNNING' }));
+    expect(paths()).not.toContain('/run/stop');
+    await restart();
+    answers.push(waiting);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(finals()).toEqual([]);
+  });
+
+  it('waits for an input tunnel after reattaching mid-transition without having seen HIL', async () => {
+    await send(turn, { id: '123' }, detail('RUNNING', [user]));
+    await restart();
+    answers.push(detail('WAITING', history), inputReady([...history, { ...reply, id: 'result', content: 'done' }]));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(finals()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(finals()).toEqual(['done']);
+  });
+
+  it('remembers HIL seen only while recovering an earlier unacknowledged final', async () => {
+    await restart('reattach', 'session', true);
+    await send(turn, { id: '123' }, waiting);
+    const messages = [...history, { ...user, id: 'u2' }, { ...reply, id: 'ask', content: 'approve?' }];
+    await send(follow, waiting, {}, detail('RUNNING', history));
+    answers.push(formDetail(messages), inputReady(messages));
+    await restart('reattach', 'session', true);
+    expect(events.map(e => e.type)).toEqual(['hello', 'ready']);
+    expect(events.at(-1)).toMatchObject({ pendingFinals: [{ turnId: turn.turnId, content: 'first' }] });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(finals()).toEqual([]);
+    expect(snapshot().providerState?.pending).toMatchObject({ hilSeen: true, turnId: follow.turnId });
+  });
+
+  it('persists HIL on a conflicting interrupt snapshot before reporting the conflict', async () => {
+    await send(turn, { id: '123' }, detail('RUNNING', [user]));
+    await send(stop, formDetail([{ ...user, id: 'other' }, reply], { status: 'RUNNING' }));
+    expect(events.at(-1)).toMatchObject({ code: 'tmates_conflict' });
+    await restart();
+    answers.push(waiting);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(finals()).toEqual([]);
+    expect(paths()).not.toContain('/run/stop');
+  });
+
+  it('never replays an uncertain input after seeing HIL only in retry preflight', async () => {
+    await send(turn, { id: '123' }, waiting);
+    await send(follow, waiting, new Error('timeout'), waiting);
+    vi.setSystemTime(Date.now() + 93_000);
+    answers.push(waiting);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(events.at(-1)).toMatchObject({ status: 'ambiguous' });
+    const messages = [...history, { ...user, id: 'u2' }, { ...reply, id: 'ask' }];
+    await send({ ...turn, turnId: 'retry-failed' }, formDetail(messages));
+    expect(snapshot().providerState?.unresolved).toMatchObject({ hilSeen: true, userMessage: 'u2', turnId: follow.turnId });
+    await restart();
+    await send({ ...turn, turnId: 'cct_retry' });
+    expect(events.at(-1)).toMatchObject({ code: 'tmates_hil_unverified' });
+    expect(paths().filter(p => p === '/run/input')).toHaveLength(1);
+    await restart('close-control');
+    await send(cancel, detail('RUNNING', [...history, { ...user, id: 'other' }]));
+    expect(events.at(-1)).toMatchObject({ code: 'tmates_conflict' });
+    expect(paths()).not.toContain('/run/stop');
+  });
+
+  it('does not bind a completed call retrospectively if the question closed between reads', async () => {
+    await send(turn, { id: '123' }, formDetail(history));
+    answers.push(answered(history, { ...reply, id: 'result' }));
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(finals()).toEqual([]);
+  });
+
+  it.each([
+    { createdAt: undefined, updatedAt: '550' }, { createdAt: '400', updatedAt: '410' },
+    { createdAt: '350', updatedAt: '450' }, { createdAt: '520', updatedAt: '530' },
+  ])('rejects conflicting or unordered candidates even after a later history rollback (%#)', async times => {
+    await openForm(formDetail(history));
+    const candidate = { ...reply, id: 'interim', ...postForm };
+    const before = events.length;
+    answers.push(answered([...history, candidate], { ...reply, id: 'other', ...times }));
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(finals()).toEqual([]);
+    const firstWrite = events.slice(before).find(e => e.type === 'lineage_changed');
+    expect(firstWrite).toBeDefined();
+    events = [firstWrite!];
+    await restart();
+    answers.push(answered(history, candidate));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(finals()).toEqual([]);
+  });
+
+  it('rejects changes to the creation time of the bound user message', async () => {
+    await openForm(formDetail(history));
+    answers.push(answered([{ ...user, createdAt: '110' }, reply], { ...reply, id: 'done' }));
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(finals()).toEqual([]);
+  });
+
+  it('rejects a stale answered result after an explicit skip', async () => {
+    await openForm(formDetail(history));
+    const done = { ...reply, id: 'done', ...postForm };
+    const skipped = { ...success, output: JSON.stringify({ success: true, outcome: 'skipped', answers: { choice: '' } }) };
+    answers.push(formDetail([...history, done], { completed: true, calls: [skipped] }));
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(finals()).toEqual([]);
+    await restart();
+    answers.push(answered(history, done));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(finals()).toEqual([]);
+  });
+
+  it('does not reinstate a form after observing overlapping questions', async () => {
+    await openForm(formDetail(history));
+    answers.push(formDetail(history, { calls: [{ ...call, id: 'overlap' }, call] }));
+    await vi.advanceTimersByTimeAsync(3000);
+    await restart();
+    answers.push(answered(history, { ...reply, id: 'done' }));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(finals()).toEqual([]);
+  });
+
+  it('waits through a stale WAITING after tunnel removal and confirms only the completed form answer', async () => {
+    await restart('reattach', 'session', true);
+    const done = { ...reply, id: 'done', content: 'result' };
+    await openForm(formDetail(history));
+    answers.push(formDetail(history, { tunnels: [] }), formDetail(history, { status: 'RUNNING', calls: [success], tunnels: [] }));
+    await vi.advanceTimersByTimeAsync(3000);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(finals()).toEqual([]);
+    await restart('reattach', 'session', true);
+    const complete = answered(history, done);
+    answers.push(complete);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(finals()).toEqual(['result']);
+    expect(JSON.stringify(snapshot())).not.toContain('private choice');
+    expect(requests.at(-1)?.body.include_keys).toContain('toolcalls');
+    answers.push(complete);
+    await restart('reattach', 'session', true);
+    expect(events.at(-1)).toMatchObject({ pendingFinals: [{ turnId: turn.turnId, content: 'result' }] });
+  });
+
+  it.each([
+    { calls: [{ ...success, id: 'other' }] }, { calls: [{ ...success, status: 'RUNNING' }] },
+    { calls: [{ ...success, output: 'not-json' }] }, { calls: [{ ...success, output: '{"success":true,"outcome":"skipped"}' }] },
+    { calls: [{ ...success, updatedAt: '510' }] }, { calls: [success, { ...success, id: 'other' }] },
+    { calls: [success, { ...call, id: 'other', createdAt: '480', output: null }] },
+    { calls: [{ ...success, output: JSON.stringify({ success: true, outcome: 'answered', answers: { different: 'value' } }) }] },
+    { tunnels: [] }, { tunnels: [{ ...nextInput, id: '' }] }, { tunnels: [{ ...nextInput, createdAt: '405' }] },
+  ])('withholds a candidate without matching completion and input readiness (%#)', async options => {
+    await openForm(formDetail(history));
+    answers.push(formDetail([...history, { ...reply, ...postForm, id: 'candidate' }], { completed: true, ...options }));
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(finals()).toEqual([]);
+    expect(snapshot().providerState?.receipts).toBeUndefined();
+  });
+
   it('never auto-approves a human request or sends another turn over it', async () => {
-    const hil = detail('WAITING', history, [{ type: 'HIL_TUNNEL', id: 'approval' }]);
+    const hil = formDetail(history);
     await send(turn, { id: '123' }, hil);
     expect(finals()).toEqual([]);
     expect(events.some(e => e.type === 'progress' && e.turnId === turn.turnId)).toBe(true);
     await send(follow);
     expect(paths()).toEqual(['/run/create', '/run/detail']);
     await restart();
-    answers.push(hil, waiting, detail('WAITING', [...history, { ...reply, id: 'approved', content: 'finished' }]));
+    answers.push(hil, waiting, answered(history, { ...reply, id: 'approved', content: 'finished' }));
     vi.setSystemTime(Date.now() + 180_000);
     await vi.advanceTimersByTimeAsync(3001);
     expect(finals()).toEqual([]);
@@ -319,13 +554,12 @@ describe('TMates Managed Agent', () => {
   });
 
   it.each(['RUNNING', 'WAITING', 'SLEEPING'])('never rewinds an approval boundary from %s', async status => {
-    const tunnels = [{ type: 'HIL_TUNNEL', id: 'ask' }];
     const partial = [...history, { ...reply, id: 'mid', content: 'interim' }];
-    await send(turn, { id: '123' }, detail(status, partial, tunnels));
+    await openForm(formDetail(partial, { status }));
     expect(finals()).toEqual([]);
     await restart();
-    answers.push(detail('WAITING', history, tunnels), detail('WAITING', partial),
-      detail('WAITING', [...partial, { ...reply, id: 'fresh', content: 'done' }]));
+    answers.push(formDetail(history), detail('WAITING', partial),
+      answered(partial, { ...reply, id: 'fresh', content: 'done' }));
     await vi.advanceTimersByTimeAsync(1);
     await vi.advanceTimersByTimeAsync(3000);
     expect(finals()).toEqual([]);
@@ -334,19 +568,16 @@ describe('TMates Managed Agent', () => {
   });
 
   it('does not deliver the approval prompt when the HIL tunnel precedes its message', async () => {
-    const hilFirst = detail('WAITING', [user], [{ type: 'HIL_TUNNEL', id: 'ask' }]);
-    await send(turn, { id: '123' }, hilFirst);
+    const hilFirst = formDetail([user]);
+    await openForm(hilFirst);
     expect(finals()).toEqual([]);
     // Tunnel clears; the approval prompt projects only now, the real answer is absent.
     answers.push(detail('WAITING', [{ ...user }, { ...reply, id: 'hil1', content: 'Approve the action?' }], []));
     await vi.advanceTimersByTimeAsync(3000);
     expect(finals()).toEqual([]);
     // The genuine post-approval answer arrives on a later snapshot.
-    answers.push(detail('WAITING', [
-      { ...user },
-      { ...reply, id: 'hil1', content: 'Approve the action?' },
-      { ...reply, id: 'done', content: 'finished' },
-    ], []));
+    answers.push(answered([user, { ...reply, id: 'hil1', content: 'Approve the action?' }],
+      { ...reply, id: 'done', content: 'finished' }));
     await vi.advanceTimersByTimeAsync(3000);
     expect(finals()).toEqual(['finished']);
   });
@@ -355,27 +586,27 @@ describe('TMates Managed Agent', () => {
     const notice = { from: ['MAIN_AGENT'], id: 'n1', content: '', notice: { kind: 'progress' } };
     const ask = { ...reply, id: 'hil1', content: 'Approve the action?' };
     const done = { ...reply, id: 'done', content: 'finished' };
-    await send(turn, { id: '123' }, detail('WAITING', [user, notice], [{ type: 'HIL_TUNNEL', id: 'ask' }]));
+    await openForm(formDetail([user, notice]));
     expect(finals()).toEqual([]);
     answers.push(detail('WAITING', [user, notice, ask], []));
     await vi.advanceTimersByTimeAsync(3000);
     expect(finals()).toEqual([]);
-    answers.push(detail('WAITING', [user, notice, ask, done], []));
+    answers.push(answered([user, notice, ask], done));
     await vi.advanceTimersByTimeAsync(3000);
     expect(finals()).toEqual(['finished']);
   });
 
-  it('does not advance the approval boundary over an answer projected before the tunnel clears', async () => {
+  it('delivers a proven answer even if it appeared before the form vanished', async () => {
     const ask = { ...reply, id: 'hil1', content: 'Approve the action?' };
     const done = { ...reply, id: 'done', content: 'finished' };
-    await send(turn, { id: '123' }, detail('WAITING', [user, ask], [{ type: 'HIL_TUNNEL', id: 'ask' }]));
+    await openForm(formDetail([user, ask]));
     expect(finals()).toEqual([]);
-    // A later still-active HIL snapshot already contains the answer; pin-once
-    // must keep the approval frontier instead of moving to 'done'.
-    answers.push(detail('WAITING', [user, ask, done], [{ type: 'HIL_TUNNEL', id: 'ask' }]));
+    // The answer may be visible before the tunnel clears. Its creation
+    // follows the explicit completion of the same question.
+    answers.push(formDetail([user, ask, { ...postForm, ...done }], { tunnels: [form], completed: true }));
     await vi.advanceTimersByTimeAsync(3000);
     expect(finals()).toEqual([]);
-    answers.push(detail('WAITING', [user, ask, done], []));
+    answers.push(answered([user, ask], done));
     await vi.advanceTimersByTimeAsync(3000);
     expect(finals()).toEqual(['finished']);
   });
@@ -391,13 +622,14 @@ describe('TMates Managed Agent', () => {
     // Follow-up pre-write snapshot ends at the prior answer; the HIL snapshot
     // adds only the new user echo (approval message not projected yet).
     const pre = detail('WAITING', [u1, a1], [{ type: 'INPUT_TUNNEL', id: 'in' }]);
-    const hilBeforeApproval = detail('WAITING', [u1, a1, u2], [{ type: 'HIL_TUNNEL', id: 'ask' }]);
-    await send(follow, pre, {}, hilBeforeApproval);
+    const hilBeforeApproval = formDetail([u1, a1, u2]);
+    await send(follow, pre, {}, hilBeforeApproval, hilBeforeApproval);
+    await vi.advanceTimersByTimeAsync(3000);
     expect(finals()).toEqual(['first answer']);
     answers.push(detail('WAITING', [u1, a1, u2, ask2], []));
     await vi.advanceTimersByTimeAsync(3000);
     expect(finals()).toEqual(['first answer']);
-    answers.push(detail('WAITING', [u1, a1, u2, ask2, a2], []));
+    answers.push(answered([u1, a1, u2, ask2], a2));
     await vi.advanceTimersByTimeAsync(3000);
     expect(finals()).toEqual(['first answer', 'second answer']);
   });
@@ -406,12 +638,12 @@ describe('TMates Managed Agent', () => {
     const empty = { from: ['MAIN_AGENT'], id: 'empty', content: null };
     const ask = { ...reply, id: 'ask', content: 'Approve the next action?' };
     const done = { ...reply, id: 'done', content: 'finished' };
-    await send(turn, { id: '123' }, detail('WAITING', [user, empty], [{ type: 'HIL_TUNNEL', id: 'ask' }]));
+    await openForm(formDetail([user, empty]));
     expect(finals()).toEqual([]);
     answers.push(detail('WAITING', [user, empty, ask], []));
     await vi.advanceTimersByTimeAsync(3000);
     expect(finals()).toEqual([]);
-    answers.push(detail('WAITING', [user, empty, ask, done], []));
+    answers.push(answered([user, empty, ask], done));
     await vi.advanceTimersByTimeAsync(3000);
     expect(finals()).toEqual(['finished']);
   });
@@ -575,7 +807,7 @@ describe('TMates Managed Agent', () => {
     for (let n = 2; n <= 4; n++) {
       const prior = detail('WAITING', [...messages]);
       messages.push({ ...user, id: 'u' + n }, { ...reply, id: 'm' + n });
-      await send({ ...turn, turnId: 'om_' + n }, prior, {}, detail('WAITING', [...messages]));
+      await send({ ...turn, turnId: 'om_' + n }, prior, {}, inputReady([...messages]));
     }
     await send({ ...turn, turnId: 'om_5' });
     expect(events.at(-1)).toMatchObject({ type: 'failure', code: 'tmates_delivery' });
@@ -633,7 +865,7 @@ describe('TMates Managed Agent', () => {
     expect(paths().filter(p => p === '/run/input')).toHaveLength(1);
     const late = [...history, { ...user, id: 'u2' }, { ...reply, id: 'm2', content: 'late' }];
     await send({ ...turn, turnId: 'om_four' }, detail('WAITING', late), {},
-      detail('WAITING', [...late, { ...user, id: 'u4' }, { ...reply, id: 'm4', content: 'fresh' }]));
+      inputReady([...late, { ...user, id: 'u4' }, { ...reply, id: 'm4', content: 'fresh' }]));
     expect(finals()).toEqual(['fresh']);
   });
 
@@ -654,7 +886,7 @@ describe('TMates Managed Agent', () => {
     }
     expect(snapshot().providerState?.pending).toMatchObject({ confirmed: false });
     await restart();
-    answers.push(detail('WAITING', [...history, { ...user, id: 'u2' }, { ...reply, id: 'm2', content: 'second' }]));
+    answers.push(inputReady([...history, { ...user, id: 'u2' }, { ...reply, id: 'm2', content: 'second' }]));
     await vi.advanceTimersByTimeAsync(1);
     expect(paths().filter(p => p === '/run/input' || p === '/run/awaken')).toEqual([
       status === 'SLEEPING' ? '/run/awaken' : '/run/input',
@@ -745,7 +977,7 @@ describe('TMates Managed Agent', () => {
   it('rejects a stale sleep after a completed wake, even in a fresh close worker', async () => {
     await send(turn, { id: '123' }, waiting);
     const fresh = [...history, { ...user, id: 'u2' }, { ...reply, id: 'm2', content: 'second' }];
-    await send(follow, detail('SLEEPING'), {}, detail('WAITING', fresh));
+    await send(follow, detail('SLEEPING'), {}, inputReady(fresh));
     expect(finals()).toEqual(['first', 'second']);
     await restart('close-control');
     answers.push(detail('SLEEPING'), detail('WAITING', fresh), {}, detail('SLEEPING', fresh));
