@@ -460,6 +460,7 @@ describe('Claude effort dropdown after restart (#5087)', () => {
       const tracker = new ClaudeModelFallbackTracker();
       const advanceSpy = vi.spyOn(tracker, 'advanceLiveProofFloor');
       const observedBatches: TranscriptEvent[][] = [];
+      const observedFloors: Array<number | undefined> = [];
       const observedResults: Array<ReturnType<ClaudeModelFallbackTracker['observe']>> = [];
       const scope: Record<string, any> = {
         bridgeJsonlPath: null,
@@ -468,8 +469,6 @@ describe('Claude effort dropdown after restart (#5087)', () => {
         bridgeOffset: 0,
         bridgeWatcher: null,
         bridgeFallbackTimer: null,
-        bridgeLiveCliStartedAtMs: undefined,
-        modelFallbackTracker: tracker,
         recordBackgroundTranscriptRotation: () => {},
         bindModelRequestClockToTranscript: () => {},
         drainTranscript,
@@ -478,8 +477,10 @@ describe('Claude effort dropdown after restart (#5087)', () => {
         bridgeQueue: { absorb: () => {} },
         ingestClaudeSwitchLiveAndSettleUnreadTurn: () => {},
         seedModelFallbackFromTranscript: () => { tracker.seed(jsonlPath, CLAUDE_SID); },
-        observeModelFallbackEvents: (_path: string, events: TranscriptEvent[]) => {
+        observeModelFallbackEvents: (_path: string, events: TranscriptEvent[], options?: { liveFloorMs?: number }) => {
           observedBatches.push(events);
+          observedFloors.push(options?.liveFloorMs);
+          if (options?.liveFloorMs !== undefined) tracker.advanceLiveProofFloor(options.liveFloorMs);
           observedResults.push(tracker.observe(events));
         },
         modelRequestClock: { observe: () => {} },
@@ -497,7 +498,8 @@ describe('Claude effort dropdown after restart (#5087)', () => {
       );
       bridgeApplyFingerprintSwitch(jsonlPath, 'switch_test', cutoffMs);
 
-      // The floor is raised to the cutoff (no precise CLI start in this harness).
+      // The switch passes the cutoff as the live floor to the wrapper.
+      expect(observedFloors).toEqual([cutoffMs]);
       expect(advanceSpy).toHaveBeenCalledWith(cutoffMs);
       // The whole drain is folded (so switch records beyond the seed bound are
       // recovered); the pre-cutoff model yields no live observation.
@@ -518,6 +520,7 @@ describe('Claude effort dropdown after restart (#5087)', () => {
       const tracker = new ClaudeModelFallbackTracker();
       const advanceSpy = vi.spyOn(tracker, 'advanceLiveProofFloor');
       const observedBatches: TranscriptEvent[][] = [];
+      const observedFloors: Array<number | undefined> = [];
       const scope: Record<string, any> = {
         bridgeJsonlPath: null,
         bridgeJsonlDir: tmpDir,
@@ -525,8 +528,6 @@ describe('Claude effort dropdown after restart (#5087)', () => {
         bridgeOffset: 0,
         bridgeWatcher: null,
         bridgeFallbackTimer: null,
-        bridgeLiveCliStartedAtMs: undefined,
-        modelFallbackTracker: tracker,
         recordBackgroundTranscriptRotation: () => {},
         bindModelRequestClockToTranscript: () => {},
         drainTranscript,
@@ -535,8 +536,10 @@ describe('Claude effort dropdown after restart (#5087)', () => {
         bridgeQueue: { absorb: () => {}, ingest: () => {} },
         ingestClaudeSwitchLiveAndSettleUnreadTurn: () => {},
         seedModelFallbackFromTranscript: () => { tracker.seed(jsonlPath, CLAUDE_SID); },
-        observeModelFallbackEvents: (_path: string, events: TranscriptEvent[]) => {
+        observeModelFallbackEvents: (_path: string, events: TranscriptEvent[], options?: { liveFloorMs?: number }) => {
           observedBatches.push(events);
+          observedFloors.push(options?.liveFloorMs);
+          if (options?.liveFloorMs !== undefined) tracker.advanceLiveProofFloor(options.liveFloorMs);
           tracker.observe(events);
         },
         modelRequestClock: { observe: () => {} },
@@ -563,7 +566,8 @@ describe('Claude effort dropdown after restart (#5087)', () => {
       );
       performRotationSwitch(jsonlPath, cutoffMs, 'switch_test');
 
-      // Same contract as the fingerprint switch: floor raised and full drain folded.
+      // Same contract as the fingerprint switch: floor option + full drain.
+      expect(observedFloors).toEqual([cutoffMs]);
       expect(advanceSpy).toHaveBeenCalledWith(cutoffMs);
       expect(observedBatches).toHaveLength(1);
       expect(observedBatches[0]).toHaveLength(1);
@@ -636,11 +640,12 @@ describe('PR #5175 review edge regressions (generation/session/floor)', () => {
     expect(ds.activeReasoningEffort).toBe('high');
   });
 
-  it('real observeModelFallbackEvents wrapper binds the session and forwards events to the tracker', () => {
+  it('real observeModelFallbackEvents wrapper binds, forwards events and raises the floor', () => {
     const observe = vi.fn(() => null);
-    const tracker: any = { boundClaudeSessionId: CLAUDE_SID, observe, bind: vi.fn(() => false) };
+    const advanceFloor = vi.fn();
+    const tracker: any = { boundClaudeSessionId: CLAUDE_SID, observe, bind: vi.fn(() => false), advanceLiveProofFloor: advanceFloor };
     const report = vi.fn();
-    const fn = loadWorkerFunction<(p: string, e: TranscriptEvent[]) => void>('observeModelFallbackEvents', {
+    const fn = loadWorkerFunction<(p: string, e: TranscriptEvent[], o?: { liveFloorMs?: number }) => void>('observeModelFallbackEvents', {
       lastInitConfig: { cliId: 'claude-code' },
       modelFallbackTracker: tracker,
       sessionIdFromJsonlPath: () => CLAUDE_SID,
@@ -648,7 +653,8 @@ describe('PR #5175 review edge regressions (generation/session/floor)', () => {
       bridgeJsonlPath: `/data/${CLAUDE_SID}.jsonl`,
     });
     const events = [assistantEvent('claude-sonnet-4-6', 'x1', '2026-04-01T10:01:00.000Z')];
-    fn(`/data/${CLAUDE_SID}.jsonl`, events);
+    fn(`/data/${CLAUDE_SID}.jsonl`, events, { liveFloorMs: 12345 });
+    expect(advanceFloor).toHaveBeenCalledWith(12345);
     expect(observe).toHaveBeenCalledExactlyOnceWith(events);
     expect(report).toHaveBeenCalledWith(null);
   });

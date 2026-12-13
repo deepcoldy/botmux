@@ -19350,8 +19350,7 @@ function bridgeApplyFingerprintSwitch(matched: string, reason: string, cutoffMs:
   // confirming a live post-spawn model. The floor persists in the tracker, so a
   // later truncation offset-0 replay is gated too.
   seedModelFallbackFromTranscript();
-  modelFallbackTracker.advanceLiveProofFloor(Math.max(cutoffMs, bridgeLiveCliStartedAtMs ?? 0));
-  observeModelFallbackEvents(matched, drained.events);
+  observeModelFallbackEvents(matched, drained.events, { liveFloorMs: cutoffMs });
   // Fold history into backgroundTaskTracker (and settle historical stops /
   // re-prove duration markers in backgroundAuthorityHold) BEFORE seeding
   // preexisting live tasks, so tasks that already stopped in history do not
@@ -19785,8 +19784,7 @@ function performRotationSwitch(newPath: string, cutoffMs: number, reason: string
   // session we just rotated onto, raise the live-proof floor, then fold the
   // whole drain (switch records beyond the seed bound included).
   seedModelFallbackFromTranscript();
-  modelFallbackTracker.advanceLiveProofFloor(Math.max(cutoffMs, bridgeLiveCliStartedAtMs ?? 0));
-  observeModelFallbackEvents(newPath, result.events);
+  observeModelFallbackEvents(newPath, result.events, { liveFloorMs: cutoffMs });
   // Background tasks survive /clear and report their stop into the NEW file,
   // possibly before this switch noticed it. Launches replayed from an older
   // CLI process are ignored by the tracker itself. Fold history first so
@@ -21569,6 +21567,7 @@ function maybeEmitStructuredRateLimit(events: readonly TranscriptEvent[]): void 
 function observeModelFallbackEvents(
   path: string | null | undefined,
   events: readonly TranscriptEvent[],
+  options?: { liveFloorMs?: number },
 ): void {
   if (lastInitConfig?.cliId !== 'claude-code') return;
   if (!path || events.length === 0) return;
@@ -21578,8 +21577,9 @@ function observeModelFallbackEvents(
     if (path !== bridgeJsonlPath) return;
     modelFallbackTracker.bind(claudeSessionId);
   }
-  // The tracker applies its persisted live-proof floor, so a truncation-driven
-  // offset-0 re-read is gated exactly like the initial switch drain.
+  // Raise the persisted live-proof floor before folding. It survives later
+  // drains, so a truncation-driven offset-0 re-read is gated too.
+  if (options?.liveFloorMs !== undefined) modelFallbackTracker.advanceLiveProofFloor(options.liveFloorMs);
   reportModelFallbackObservation(modelFallbackTracker.observe(events));
 }
 
@@ -21650,7 +21650,8 @@ function startBridgeWatcher(jsonlPath: string, opts?: { cliPid?: number; cliCwd?
   // written after this generation's watcher/process boundary clears the stale
   // fence. Adopt attaches to a live pane whose history IS current, so leave its
   // floor unset. The tracker.reset() in stopBridgeWatcher clears this on teardown.
-  if (lastInitConfig?.cliId === 'claude-code' && !lastInitConfig?.adoptMode) {
+  if (lastInitConfig?.cliId === 'claude-code' && !lastInitConfig?.adoptMode
+    && typeof modelFallbackTracker !== 'undefined' && modelFallbackTracker) {
     modelFallbackTracker.advanceLiveProofFloor(Math.max(opts?.liveCliStartedAtMs ?? 0, Date.now()));
   }
   bridgeJsonlPath = jsonlPath;
