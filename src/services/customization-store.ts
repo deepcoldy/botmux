@@ -718,7 +718,10 @@ export function replaceState(
   const root = customizationsRoot(scope);
   return withStateLock(root, () => {
     try { snapshotCurrentUnlocked(root, label); } catch { /* best-effort */ }
+    const prior = readStateFromDisk(root);
     const clean = coerceState(next);
+    // A bundle carries content only; keep the master switch as reset-all does.
+    if (prior.enabled !== undefined) clean.enabled = prior.enabled;
     // Rewrite skill body files to exactly match the incoming set.
     try { rmSync(skillsDir(root), { recursive: true, force: true }); } catch { /* ignore */ }
     if (clean.builtinSkills) {
