@@ -4,6 +4,7 @@ import {
   type SessionUsageSnapshot,
   type SessionTokenUsageQuery,
 } from '../core/cost-calculator.js';
+import { sessionTraexHome } from '../services/transcript-resolver.js';
 import type { CardStreamUsageSnapshot } from './card-stream-dispatch.js';
 
 export interface CardStreamUsageSession {
@@ -25,12 +26,15 @@ export function readCardStreamUsageSnapshot(
   larkAppId: string,
   reader: (query: SessionTokenUsageQuery) => SessionUsageSnapshot = getSessionUsageSnapshot,
 ): CardStreamUsageSnapshot | null {
+  const cliId = (session.cliId ?? session.adoptedFrom?.cliId ?? 'unknown') as CliId | 'unknown';
+  const cwd = session.workingDir ?? session.adoptedFrom?.cwd;
   const snapshot = reader({
-    cliId: (session.cliId ?? session.adoptedFrom?.cliId ?? 'unknown') as CliId | 'unknown',
+    cliId,
     sessionId: session.sessionId,
     cliSessionId: session.cliSessionId ?? session.adoptedFrom?.sessionId,
-    cwd: session.workingDir ?? session.adoptedFrom?.cwd,
+    cwd,
     larkAppId,
+    ...(cliId === 'traex' ? { traeHome: sessionTraexHome(session.sessionId, larkAppId, cwd) } : {}),
     fresh: true,
   });
   const usage = snapshot.tokens;
