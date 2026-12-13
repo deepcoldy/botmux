@@ -1,3 +1,4 @@
+import './helpers/require-fenced-data-dir.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // Forward to the real filesystem first so renameSync stays spyable. Without a
 // vi.mock boundary the ESM namespace is non-configurable and vi.spyOn throws.
