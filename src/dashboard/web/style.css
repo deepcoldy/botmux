@@ -2127,8 +2127,77 @@ button.primary {
 }
 
 .drawer-status-line .session-lock-badge,
-.drawer-status-line .session-runtime-mode-badge {
+.drawer-status-line .session-runtime-mode-badge,
+.drawer-status-line .session-runtime-mode-switcher {
   margin-left: 0;
+}
+
+.session-runtime-mode-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.session-runtime-mode-select {
+  min-height: 24px;
+  max-width: 100%;
+  padding: 2px 24px 2px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.session-runtime-mode-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.session-runtime-mode-select:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.session-runtime-mode-select[data-runtime-mode-tone="yolo"] {
+  border-color: color-mix(in srgb, var(--danger) 38%, var(--border-soft));
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface-muted));
+  color: var(--danger);
+}
+
+.session-runtime-mode-select[data-runtime-mode-tone="warning"] {
+  border-color: color-mix(in srgb, var(--warning) 38%, var(--border-soft));
+  background: color-mix(in srgb, var(--warning) 10%, var(--surface-muted));
+  color: var(--warning);
+}
+
+.session-runtime-mode-select[data-runtime-mode-tone="accent"] {
+  border-color: color-mix(in srgb, var(--accent) 38%, var(--border-soft));
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface-muted));
+  color: var(--accent-strong);
+}
+
+.session-runtime-mode-feedback {
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--muted);
+}
+
+.session-runtime-mode-feedback[data-qoder-mode-feedback="success"] {
+  color: var(--success, var(--accent-strong));
+}
+
+.session-runtime-mode-feedback[data-qoder-mode-feedback="info"] {
+  color: var(--accent-strong);
+}
+
+.session-runtime-mode-feedback[data-qoder-mode-feedback="error"] {
+  color: var(--danger);
 }
 
 .session-runtime-mode-badge {

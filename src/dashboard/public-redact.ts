@@ -184,6 +184,7 @@ const PRIVATE_SESSION_FIELDS = new Set([
   'runtimeId',
   'runtimeDisplayName',
   'runtimeMode',
+  'qoderModeBypassBlocked',
   'qoderAvailableCommands',
   'previewUserText',
   'previewBotText',
