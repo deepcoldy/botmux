@@ -244,6 +244,9 @@ describe('independent submit retention adversarial probes', () => {
     h.mark('second', 'Replacement input belongs to a new lifecycle');
     resolve(false);
     await vi.advanceTimersByTimeAsync(0);
+    // Bun's shim drains one microtask layer per call; the second layer runs the
+    // controller's Promise.finally cleanup after the stale callback returns.
+    await vi.advanceTimersByTimeAsync(0);
     expect(h.q.peek().find(t => t.turnId === 'second')?.contentNormalized).toBe('Replacement input belongs to a new lifecycle');
     expect(h.warnings()).toEqual([]);
     expect(h.scope.dropFailedBridgeMark).not.toHaveBeenCalled();

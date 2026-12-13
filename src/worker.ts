@@ -21553,7 +21553,7 @@ function bridgeIngest(): void {
   // Fingerprint-bearing turns not reached by the FIFO rescue stay pending for
   // the next tick; the final sweep expires only marks without a recovery anchor.
   settleExpiredTurns(bridgeQueue.pruneExpired(BRIDGE_PENDING_TURN_TTL_MS, expiryNow, undefined, canPreviewExpiry));
-  reportUnconsumedBridgeAttribution();
+  reportUnconsumedBridgeAttribution(expiryNow);
   // Drain secondary paths first so any trailing assistant text on an old
   // jsonl reaches the queue before the rotation check considers retiring
   // the path. Strictly read-only on the polling rotation; never triggers
@@ -21941,7 +21941,7 @@ function bridgeNativeAttributionScope(): BridgeNativeAttributionScope | undefine
   return { nativeSessionId: identity.nativeSessionId, physicalId: identity.physicalId, jsonlPath: bridgeJsonlPath };
 }
 
-function reportUnconsumedBridgeAttribution(): void {
+function reportUnconsumedBridgeAttribution(now = Date.now()): void {
   const retired = bridgeQueue.takeRetiredAttributionCandidates();
   for (const turn of retired) {
     // Preserve the former expiry's transport cleanup. The retained candidate
@@ -21949,7 +21949,7 @@ function reportUnconsumedBridgeAttribution(): void {
     send({ type: 'turn_input_superseded', turnId: turn.turnId,
       reason: 'submit_unconfirmed_candidate_retained', rememberTerminal: false });
   }
-  const warnings = [...retired, ...bridgeQueue.takeUnconsumedAttributionWarnings()];
+  const warnings = [...retired, ...bridgeQueue.takeUnconsumedAttributionWarnings(now)];
   for (const turn of new Set(warnings)) {
     const confirmed = turn.nativeEnqueueConfirmedAtMs !== undefined;
     turn.attributionWarningSent = true;
