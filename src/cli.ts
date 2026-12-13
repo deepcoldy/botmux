@@ -22483,7 +22483,6 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
   const questionsFile = argValue(rest, '--questions-file');
   const answererOpenId = argValue(rest, '--answerer');
   const hasAnswererLabel = rest.some(arg => arg === '--answerer-label' || arg.startsWith('--answerer-label='));
-  const answererLabelRaw = argValue(rest, '--answerer-label');
   const optionsRaw = argValue(rest, '--options');
   const timeoutRaw = argValue(rest, '--timeout');
   const mentionRaw = argValue(rest, '--mention');
@@ -22510,7 +22509,21 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
       if (!answererOpenId) {
         throw new AskArgsError('answerer_label_invalid', '--answerer-label 需要同时指定 --answerer <ou_id>');
       }
-      answererLabel = parseAskAnswererLabel(answererLabelRaw ?? '');
+      // The space form must consume a real value; otherwise `--answerer-label --quick`
+      // would swallow `--quick` as the label while `--quick` also stays active.
+      const labelEq = rest.find(arg => arg.startsWith('--answerer-label='));
+      let labelRaw: string | undefined;
+      if (labelEq !== undefined) {
+        labelRaw = labelEq.slice('--answerer-label='.length);
+      } else {
+        const labelIdx = rest.indexOf('--answerer-label');
+        const nextToken = labelIdx >= 0 ? rest[labelIdx + 1] : undefined;
+        if (nextToken === undefined || nextToken.startsWith('--')) {
+          throw new AskArgsError('answerer_label_invalid', '--answerer-label 缺少显示名参数');
+        }
+        labelRaw = nextToken;
+      }
+      answererLabel = parseAskAnswererLabel(labelRaw ?? '');
     }
     if (quickMode && multiSelect) {
       throw new AskArgsError('questions_invalid', '--quick 仅用于单选一击提交，不能与 --multi 混用');
@@ -22585,6 +22598,26 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     // 问题前注入真实 <at> 让对方收到通知；确认不了就只丢掉 @（at 到 bot 会让整卡 100290）。
     ...(mentionedOpenId ? { mentionedOpenId } : {}),
   };
+
+  if (noTextReply) {
+    // Fail fast instead of posting a click-only ask the card renderer degrades to
+    // a control-free list (oversized question/option set): text replies are then
+    // rejected and the card is unanswerable. Uses the same renderer as the daemon.
+    const { askClickOnlyCardInteractive } = await import('./im/lark/ask-card.js');
+    const guardQuestions = (body.questions as import('./core/ask-types.js').AskQuestion[] | undefined)
+      ?? (body.options
+        ? [{ prompt: body.prompt as string, options: body.options as import('./core/ask-types.js').AskOption[], multiSelect: false }]
+        : undefined);
+    if (guardQuestions && !askClickOnlyCardInteractive({
+      larkAppId: body.larkAppId as string,
+      chatId: body.chatId as string,
+      originKind: 'explicit',
+      questions: guardQuestions,
+    })) {
+      console.error('botmux ask: --no-text-reply 要求卡片保留可点选控件；当前题目或选项过多，卡片会降级成没有按钮的纯列表。请减少题目/选项，或去掉 --no-text-reply 以允许在话题里文字作答。');
+      process.exit(2);
+    }
+  }
 
   const protectAskWait = () => {
     console.error('botmux ask: 正在等待真人回答；Ctrl-C 不取消确认，请等待回答或正常超时。');

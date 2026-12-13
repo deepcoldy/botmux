@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import type {
   AskCardDispatcher,
   AskClickOutcome,
+  AskQuestion,
   AskResult,
   PendingAsk,
 } from '../../core/ask-types.js';
@@ -650,6 +651,61 @@ export function renderAskCard(
   return last!;
 }
 
+const ASK_CONTROL_TAGS = new Set([
+  'button', 'form', 'select_static', 'multi_select_static', 'checkbox', 'checker',
+  'picker', 'date_picker', 'time_picker', 'datetime_picker', 'select_person', 'multi_select_person',
+]);
+
+/** Count answer controls inside a rendered card JSON body. Quick one-click rows
+ *  are `interactive_container` nodes carrying ask_select `behaviors`; ordinary
+ *  densities use button/form/select/checkbox tags. */
+function countAskInteractiveNodes(node: unknown): number {
+  if (!node || typeof node !== 'object') return 0;
+  if (Array.isArray(node)) return node.reduce<number>((sum, child) => sum + countAskInteractiveNodes(child), 0);
+  const rec = node as Record<string, unknown>;
+  let count = ASK_CONTROL_TAGS.has(typeof rec.tag === 'string' ? rec.tag : '') ? 1 : 0;
+  if (rec.tag === 'interactive_container' && Array.isArray(rec.behaviors) && rec.behaviors.length > 0) count += 1;
+  for (const value of Object.values(rec)) count += countAskInteractiveNodes(value);
+  return count;
+}
+
+/** Whether a rendered card JSON still contains at least one answer control.
+ *  The size fallback (`density === 'list'`) renders markdown only, so this is
+ *  the ground-truth test for a click-only ask that can actually be answered. */
+export function askCardBodyHasControls(json: string): boolean {
+  let card: { body?: { elements?: unknown } } | undefined;
+  try { card = JSON.parse(json) as typeof card; } catch { return false; }
+  return countAskInteractiveNodes(card?.body?.elements) > 0;
+}
+
+/** Pre-dispatch viability gate for `allowTextReply: false` asks: the real
+ *  renderer must produce controls, otherwise the card degrades to a control-free
+ *  list and thread text is rejected — an unanswerable dead card. Pure and
+ *  deterministic; reuses `renderAskCard` so the threshold cannot drift. */
+export function askClickOnlyCardInteractive(input: {
+  larkAppId?: string;
+  chatId?: string;
+  deliveryTarget?: PendingAsk['deliveryTarget'];
+  originKind?: string;
+  questions: AskQuestion[];
+}): boolean {
+  const synthetic = {
+    askId: 'click-only-capacity-check',
+    nonce: 'capacity-check',
+    larkAppId: input.larkAppId ?? 'cli_capacity_check',
+    chatId: input.chatId ?? 'oc_capacity_check',
+    rootMessageId: null,
+    sessionId: 'capacity-check',
+    originKind: input.originKind ?? 'explicit',
+    questions: input.questions,
+    createdAt: 0,
+    deadlineAt: 0,
+    settled: false,
+    ...(input.deliveryTarget ? { deliveryTarget: input.deliveryTarget } : {}),
+  } as unknown as PendingAsk;
+  return askCardBodyHasControls(renderAskCard(synthetic).json);
+}
+
 /** 二分出 `renderAt(cap)` 仍放得进预算的最大 cap（渲染体积随 cap 单调不减）。 */
 function largestFitting(lo: number, hi: number, renderAt: (cap: number) => string, fits: (json: string) => boolean): string | undefined {
   let best: string | undefined;
@@ -733,9 +789,16 @@ function renderAskCardWithCap(
     const body = buildAskListBody(ask, { locale, prompt, descriptionCap });
     header = pendingHeader(ask, locale, 'text_reply');
     if (mention) elements.push({ tag: 'markdown', content: mention });
+    // A click-only ask that reached the list fallback has no controls and text
+    // replies are rejected: never tell the reader to answer in chat. Intake
+    // validation (askClickOnlyCardInteractive) normally rejects this before send.
+    const listHint = ask.allowTextReply === false
+      ? ''
+      : ask.deliveryTarget || isNativeAsyncAskOrigin(ask.originKind)
+        ? askReplyHint(ask, locale) ?? ''
+        : t('card.ask.list_reply_hint', undefined, locale);
     elements.push(...body.elements, askFooter(deadlineLine(ask, locale), [
-      ask.deliveryTarget || isNativeAsyncAskOrigin(ask.originKind) ? askReplyHint(ask, locale) ?? ''
-        : t('card.ask.list_reply_hint', undefined, locale),
+      listHint,
       body.descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
     ]));
     descriptionsTruncated = body.descriptionsTruncated;

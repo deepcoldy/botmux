@@ -38,6 +38,7 @@ import type { AskQuestion, AskResult, PendingAsk } from '../src/core/ask-types.j
 import { setBotLookup, setDefaultLocale, t } from '../src/i18n/index.js';
 import {
   ASK_SELECT_ACTION,
+  askClickOnlyCardInteractive,
   buildAskCard,
   handleAskCardAction,
 } from '../src/im/lark/ask-card.js';
@@ -745,6 +746,142 @@ describe('Part 4: click-only asks (allowTextReply: false / --no-text-reply)', ()
       expect(cli.status).toBe(0);
       expect(cli.stdout).toBe('go\n');
       expect(capturedBody?.allowTextReply).toBe(false);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }, 20_000);
+});
+
+// ---------------------------------------------------------------------------
+// 5. Oversized click-only asks must be rejected before a control-free dead card
+// ---------------------------------------------------------------------------
+describe('Part 5: click-only capacity gate (P2 dead-card guard)', () => {
+  function choiceQuestions(qCount: number, oCount: number): AskQuestion[] {
+    return Array.from({ length: qCount }, (_, qi) => ({
+      prompt: `问题 ${qi + 1}：请选择第 ${qi + 1} 项`,
+      multiSelect: false,
+      allowCustom: false,
+      options: Array.from({ length: oCount }, (_, oi) => ({ key: `q${qi}o${oi}`, label: `选项 ${oi + 1}` })),
+    }));
+  }
+
+  it.each([
+    [40, 10, false],
+    [20, 10, false],
+    [10, 10, true],
+    [5, 10, true],
+    [1, 10, true],
+    [1, 2, true],
+    [3, 4, true],
+  ])('capacity predicate Q=%s O=%s → interactive=%s', (q, o, expected) => {
+    expect(askClickOnlyCardInteractive({
+      larkAppId: 'cli_4835', chatId: 'oc_4835', questions: choiceQuestions(q, o),
+    })).toBe(expected);
+  });
+
+  it('an oversized click-only card renders no chat-reply hint in the list fallback', () => {
+    const dead = makePending({
+      allowTextReply: false,
+      questions: choiceQuestions(20, 10),
+    });
+    const json = buildAskCard(dead);
+    // The list fallback must not instruct a text reply that the broker rejects.
+    expect(json).not.toContain('请直接在对话里回复你的答案');
+    expect(json).not.toContain('reply with your answer in the chat');
+    // It is still a valid card, just a list; the intake gate is what blocks it.
+    expect(json).toContain('问题 20');
+  });
+
+  it('CLI rejects an oversized --no-text-reply questions-file with exit 2 before posting', async () => {
+    const dataDir = makeTempDir('botmux-4835-capacity-');
+    const file = join(dataDir, 'many.json');
+    writeFileSync(file, JSON.stringify(choiceQuestions(20, 10)));
+    const cli = await runAskCli(dataDir, [
+      'ask', 'buttons', '--questions-file', file, '--no-text-reply',
+    ]);
+    expect(cli.status).toBe(2);
+    expect(cli.stderr).toContain('--no-text-reply');
+    expect(cli.stderr).toMatch(/纯列表|可点选控件/);
+  }, 30_000);
+
+  it('CLI still accepts a small --no-text-reply questions-file', async () => {
+    const dataDir = makeTempDir('botmux-4835-capacity-ok-');
+    const file = join(dataDir, 'small.json');
+    writeFileSync(file, JSON.stringify(choiceQuestions(1, 2)));
+    const server = createServer(async (req, res) => {
+      try {
+        if (!isAskRoute(req)) { req.resume(); res.writeHead(404).end(); return; }
+        await readRequestBodyJson(req, { strict: true });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ kind: 'answered', answers: [['a']], by: 'ou_alice', comment: null, timedOut: false }));
+      } catch {
+        res.writeHead(500).end();
+      }
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const registry = join(dataDir, 'dashboard-daemons');
+      mkdirSync(registry, { recursive: true });
+      writeFileSync(
+        join(registry, 'cli_4835.json'),
+        JSON.stringify({ larkAppId: 'cli_4835', ipcPort: (server.address() as AddressInfo).port, lastHeartbeat: Date.now() }),
+      );
+      const cli = await runAskCli(dataDir, [
+        'ask', 'buttons', '--questions-file', file, '--no-text-reply',
+      ]);
+      expect(cli.status).toBe(0);
+      expect(JSON.parse(cli.stdout).answers).toEqual([['a']]);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }, 30_000);
+});
+
+// ---------------------------------------------------------------------------
+// 6. --answerer-label missing value must not swallow the next flag (P3)
+// ---------------------------------------------------------------------------
+describe('Part 6: --answerer-label missing value', () => {
+  it('rejects `--answerer-label --quick` instead of treating --quick as the label', async () => {
+    const dataDir = makeTempDir('botmux-4835-label-missing-');
+    const cli = await runAskCli(dataDir, [
+      'ask', 'buttons',
+      '--answerer-label', '--quick',
+      '--answerer', 'ou_alice_4835',
+      '--options', 'a=A,b=B',
+      'Go?',
+    ]);
+    expect(cli.status).toBe(2);
+    expect(cli.stderr).toContain('--answerer-label');
+    expect(cli.stderr).toMatch(/缺少显示名|不能为空/);
+  }, 20_000);
+
+  it('accepts the explicit `--answerer-label=Name` form', async () => {
+    const dataDir = makeTempDir('botmux-4835-label-eq-');
+    let capturedBody: Record<string, unknown> | undefined;
+    const server = createServer(async (req, res) => {
+      if (!isAskRoute(req)) { req.resume(); res.writeHead(404).end(); return; }
+      const raw = await readRequestBodyJson<Record<string, unknown>>(req, { strict: true });
+      if (raw && !raw.acknowledge) capturedBody = raw;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ kind: 'answered', answers: [['a']], by: 'ou_alice', comment: null, timedOut: false }));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const registry = join(dataDir, 'dashboard-daemons');
+      mkdirSync(registry, { recursive: true });
+      writeFileSync(
+        join(registry, 'cli_4835.json'),
+        JSON.stringify({ larkAppId: 'cli_4835', ipcPort: (server.address() as AddressInfo).port, lastHeartbeat: Date.now() }),
+      );
+      const cli = await runAskCli(dataDir, [
+        'ask', 'buttons',
+        '--answerer-label=Alice',
+        '--answerer', 'ou_alice_4835',
+        '--options', 'a=A,b=B',
+        'Go?',
+      ]);
+      expect(cli.status).toBe(0);
+      expect(capturedBody?.answererLabel).toBe('Alice');
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
