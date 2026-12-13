@@ -15,6 +15,10 @@ vi.mock('../src/services/constrained-invocation/opencode-runtime.js', async impo
   ...await importOriginal<typeof import('../src/services/constrained-invocation/opencode-runtime.js')>(),
   runOpenCodeInvocation: vi.fn(async (request: any) => ({ output: { content: request.prompt }, configuredModel: request.model, actualModel: null, reasoningEffort: null, usage: null, usageSource: null, startupMs: 1 })),
 }));
+vi.mock('../src/services/constrained-invocation/atomcode-runtime.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/services/constrained-invocation/atomcode-runtime.js')>(),
+  runAtomCodeInvocation: vi.fn(async (request: any) => ({ output: { content: request.prompt }, configuredModel: request.model, actualModel: null, reasoningEffort: null, usage: null, usageSource: null, startupMs: 1 })),
+}));
 import { startIpcServer, setLarkAppId, setIpcAuthSecret, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import { registerBot, __testOnly_resetBotRegistry } from '../src/bot-registry.js';
 import { fetchDaemonIpc } from '../src/core/daemon-ipc-auth.js';
@@ -41,9 +45,9 @@ it('requires host authentication even with core-only public routes enabled', asy
   }
   expect(runCodexInvocation).not.toHaveBeenCalled();
 });
-it.each(['codex', 'codex-app', 'claude-code', 'pi', 'opencode'])('accepts, retrieves and deduplicates with the same contract for %s', async cli => {
+it.each(['codex', 'codex-app', 'claude-code', 'pi', 'opencode', 'atomcode'])('accepts, retrieves and deduplicates with the same contract for %s', async cli => {
   const s = await start(cli); const path = '/api/headless/invocations';
-  const run = cli.startsWith('codex') ? runCodexInvocation : cli === 'pi' ? runPiInvocation : cli === 'opencode' ? runOpenCodeInvocation : runClaudeInvocation;
+  const run = cli.startsWith('codex') ? runCodexInvocation : cli === 'pi' ? runPiInvocation : cli === 'opencode' ? runOpenCodeInvocation : cli === 'atomcode' ? runAtomCodeInvocation : runClaudeInvocation;
   const invocation = { ...request, requestId: `round-${cli}` };
   const call = (method: string, target: string, body?: unknown) => fetchDaemonIpc(s.port, target, { method, ...(body ? { body: JSON.stringify(body), headers: { 'content-type': 'application/json' } } : {}) }, secret);
   expect((await call('POST', path, invocation)).status).toBe(202);
@@ -108,3 +112,4 @@ import { runPiInvocation } from '../src/services/constrained-invocation/pi-runti
 
 
 import { runOpenCodeInvocation } from '../src/services/constrained-invocation/opencode-runtime.js';
+import { runAtomCodeInvocation } from '../src/services/constrained-invocation/atomcode-runtime.js';
