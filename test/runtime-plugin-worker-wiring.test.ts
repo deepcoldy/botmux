@@ -91,4 +91,20 @@ describe('runtime plugin persistent-pane wiring', () => {
     expect(guard).toBeLessThan(hook);
     expect(worker.slice(gate, guard + 320)).toContain('runtimePlugin !== undefined && credentialBoundaryActive');
   });
+
+  // 源码结构护栏(K2)：deferred Pi 长首提示依赖扩展读 BOTMUX_PI_INITIAL_PROMPT_FILE；
+  // allowlist 冻结后该宿主路径键丢失会让扩展只报错、0 条消息。必须在 env 定稿后、spawn 前
+  // 用纯判定拒绝，而不是静默发出无法投递的提示。
+  it('refuses when the frozen env drops the deferred Pi prompt file channel', () => {
+    const plan = worker.indexOf('const spawnEnvPlan = planChildSpawnEnv(');
+    expect(plan).toBeGreaterThan(-1);
+    const guard = worker.indexOf('deferredPiPromptChannelWithheld({');
+    expect(guard).toBeGreaterThan(plan);
+    const spawn = worker.indexOf('backend.spawn(spawnBin, spawnArgs');
+    expect(guard).toBeLessThan(spawn);
+    const block = worker.slice(guard, guard + 420);
+    expect(block).toContain('runtimePluginActive: !!runtime');
+    expect(block).toContain('hostEnvHasFile: !!childEnv[PI_INITIAL_PROMPT_FILE_ENV]');
+    expect(block).toContain('finalEnvHasFile: !!spawnEnvPlan.childEnv[PI_INITIAL_PROMPT_FILE_ENV]');
+  });
 });

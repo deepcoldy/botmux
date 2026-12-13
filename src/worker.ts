@@ -392,6 +392,8 @@ import {
   isPiSubmitReadyEvent,
   shouldArmPiSubmitReadyGate,
 } from './adapters/cli/pi-submit-ready.js';
+import { PI_INITIAL_PROMPT_FILE_ENV } from './adapters/cli/pi-initial-prompt-extension.js';
+import { deferredPiPromptChannelWithheld } from './adapters/cli/pi-initial-prompt.js';
 import { shouldRunStartupCommandsOnSpawn, shouldDeferInitialPromptForStartup, shouldDeferInitialPromptForReattach, judgeStartupCommandAck, STARTUP_COMMAND_ACK_TIMEOUT_MS as DEFAULT_STARTUP_COMMAND_ACK_TIMEOUT_MS } from './core/startup-commands.js';
 import {
   classifyStartupCommandComposer,
@@ -51283,6 +51285,22 @@ async function spawnCliBody(
         willReattachPersistent,
       }),
     });
+    // A deferred Pi long prompt is delivered by the bundled extension reading
+    // BOTMUX_PI_INITIAL_PROMPT_FILE at runtime (the argv @file is deliberately
+    // not baked in defer mode). An allowlist runtime plugin can withhold that
+    // host-path key; the extension then only logs an error and sends zero user
+    // messages, silently losing the task. Refuse the launch instead of dropping
+    // the prompt; the operator must forward the key or use a non-allowlist setup.
+    if (deferredPiPromptChannelWithheld({
+      runtimePluginActive: !!runtime,
+      hostEnvHasFile: !!childEnv[PI_INITIAL_PROMPT_FILE_ENV],
+      finalEnvHasFile: !!spawnEnvPlan.childEnv[PI_INITIAL_PROMPT_FILE_ENV],
+    })) {
+      throw new Error(
+        `Runtime plugin removed ${PI_INITIAL_PROMPT_FILE_ENV}, which this deferred Pi prompt needs; `
+        + 'forward that variable to the plugin environment (or disable the allowlist withholding) so the first prompt is delivered',
+      );
+    }
     if (cliAdapter.id === 'dsh-tui') {
       // Value-free audit line: the fresh demotion itself is silent (no CLI
       // error to inspect), so the resolved intent plus exactly what this spawn
