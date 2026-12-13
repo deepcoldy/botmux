@@ -32,7 +32,7 @@ import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, getCo
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
 import { isSuperAgentDmConversationMode } from '../../core/superagent/model.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
-import { getChatInfo, findCurrentChatUserMembers, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage, type ChatModeEventAttempt } from './client.js';
+import { getChatInfo, findCurrentChatUserMembers, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage, type ChatModeEventAttempt, type ChatModeResolution } from './client.js';
 import { rememberVisibleThreadMessage } from './visible-thread-fallback.js';
 import { threadPositionCache } from './thread-position-cache.js';
 import { buildMarkdownCard } from './md-card.js';
@@ -6645,6 +6645,10 @@ type RoutingDecision = {
   scope: 'thread' | 'chat';
   anchor: string;
   source: RoutingSource;
+  /** True when getChatMode fell back to unconfirmed 'group' (cold cache or non-transport failure). */
+  chatModeFallback?: boolean;
+  /** True when a transient transport failure reused a previously strict-confirmed mode. */
+  chatModeStale?: boolean;
 };
 
 const legacyP2pForceTopicChecks = new BoundedMap<string, Promise<boolean>>(1000);
@@ -6805,16 +6809,57 @@ function privateIntakeDeliveryLane(appId: string, ownerOpenId: string): string {
   return 'oncall-private-intake:' + appId + ':' + ownerOpenId;
 }
 
-function resolveEventChatMode(
+const REAL_GET_CHAT_MODE = Symbol.for('botmux.lark.realGetChatMode');
+const REAL_GET_CHAT_MODE_WITH_FALLBACK = Symbol.for('botmux.lark.realGetChatModeWithFallback');
+
+async function resolveChatModeWithFallbackCompat(
+  larkAppId: string,
+  chatId: string,
+  options?: { forceRefresh?: boolean },
+): Promise<ChatModeResolution> {
+  let withFallback: typeof larkClient.getChatModeWithFallback | undefined;
+  try {
+    withFallback = Object.prototype.hasOwnProperty.call(larkClient, 'getChatModeWithFallback')
+      ? larkClient.getChatModeWithFallback
+      : undefined;
+  } catch {
+    withFallback = undefined;
+  }
+  if (typeof withFallback === 'function') {
+    const withFallbackIsReal = REAL_GET_CHAT_MODE_WITH_FALLBACK in withFallback;
+    const getChatModeIsReal = REAL_GET_CHAT_MODE in getChatMode;
+    // Use getChatModeWithFallback in production / real-client tests or when
+    // explicitly mocked; preserve partial mocks that override only getChatMode.
+    if (!withFallbackIsReal || getChatModeIsReal) {
+      return options ? withFallback(larkAppId, chatId, options) : withFallback(larkAppId, chatId);
+    }
+  }
+  const mode = options ? await getChatMode(larkAppId, chatId, options) : await getChatMode(larkAppId, chatId);
+  return { mode, fallback: false };
+}
+
+async function resolveEventChatModeWithFallback(
+  larkAppId: string,
+  chatId: string,
+  attempt: ChatModeEventAttempt | undefined,
+): Promise<ChatModeResolution> {
+  // A missing or mismatched context is expected after restart/failover and must
+  // never borrow another chat's result. Fall back to the ordinary shared cache.
+  if (attempt?.larkAppId === larkAppId && attempt.chatId === chatId) {
+    if (typeof attempt.resolveLenientWithFallback === 'function') {
+      return attempt.resolveLenientWithFallback();
+    }
+    return { mode: await attempt.resolveLenient(), fallback: false };
+  }
+  return resolveChatModeWithFallbackCompat(larkAppId, chatId);
+}
+
+async function resolveEventChatMode(
   larkAppId: string,
   chatId: string,
   attempt: ChatModeEventAttempt | undefined,
 ) {
-  // A missing or mismatched context is expected after restart/failover and must
-  // never borrow another chat's result. Fall back to the ordinary shared cache.
-  return attempt?.larkAppId === larkAppId && attempt.chatId === chatId
-    ? attempt.resolveLenient()
-    : getChatMode(larkAppId, chatId);
+  return (await resolveEventChatModeWithFallback(larkAppId, chatId, attempt)).mode;
 }
 
 async function decideRoutingWithSource(
@@ -6864,9 +6909,14 @@ async function decideRoutingWithSource(
   }
 
   // Group chat — fetch chat_mode (cached) to disambiguate 话题群 from 普通群.
-  const mode = await resolveEventChatMode(larkAppId, chatId, chatModeAttempt);
-  if (mode === 'topic') {
-    return { scope: 'thread', anchor: messageId, source: 'topic-chat' };
+  const resolution = await resolveEventChatModeWithFallback(larkAppId, chatId, chatModeAttempt);
+  if (resolution.mode === 'topic') {
+    return {
+      scope: 'thread',
+      anchor: messageId,
+      source: 'topic-chat',
+      ...(resolution.stale ? { chatModeStale: true } : {}),
+    };
   }
   // A native topic root in a regular group carries thread_id=omt_* but no
   // root_id. In `chat-topic` mode (顶层平铺连续会话；群内原生话题各自独立会话)
@@ -6885,9 +6935,21 @@ async function decideRoutingWithSource(
   // Keep this after the topic-chat check so 话题群 seeds retain source=topic-chat
   // (and therefore autoStartOnNewTopic semantics).
   if (threadId?.startsWith('omt_') && resolveRegularGroupMode(larkAppId, chatId) === 'chat-topic') {
-    return { scope: 'thread', anchor: messageId, source: 'real-thread' };
+    return {
+      scope: 'thread',
+      anchor: messageId,
+      source: 'real-thread',
+      ...(resolution.fallback ? { chatModeFallback: true } : {}),
+    };
   }
-  return regularGroupRouting(larkAppId, messageId, chatId);
+  const regular = regularGroupRouting(larkAppId, messageId, chatId);
+  return {
+    ...regular,
+    ...(resolution.fallback ? { chatModeFallback: true } : {}),
+    // A stale reuse (e.g. expired strict 'group' under regular-group new-topic
+    // routing) must also suppress the redundant forceRefresh below.
+    ...(resolution.stale ? { chatModeStale: true } : {}),
+  };
 }
 
 export async function decideRouting(
@@ -8430,13 +8492,18 @@ export function createLarkEventDispatcherRuntime(
             // 形态的 opt-in 候选」上——与人分支同样的成本取舍（宁可多一次调用，也不用
             // 一个 5min 错建 session 的窗口换省一次调用）。
             let seedIsTopicChat = seedDecision.source === 'topic-chat';
-            if (seedIsTopicChat && !message.thread_id) {
-              const freshMode = await getChatMode(larkAppId, chatId, { forceRefresh: true });
-              if (freshMode === 'group') {
-                logger.info(
-                  `[chat-mode-converted] ${chatId.substring(0, 12)} chat_mode flipped 'topic' → 'group'; ` +
-                  `跳过 bot 新话题自动开工 msg=${messageId.substring(0, 12)}`,
-                );
+            let seedChatModeFallback = seedDecision.chatModeFallback === true;
+            if (seedIsTopicChat && !message.thread_id && !seedDecision.chatModeStale) {
+              const fresh = await resolveChatModeWithFallbackCompat(larkAppId, chatId, { forceRefresh: true });
+              if (fresh.mode === 'group') {
+                if (fresh.fallback) {
+                  seedChatModeFallback = true;
+                } else {
+                  logger.info(
+                    `[chat-mode-converted] ${chatId.substring(0, 12)} chat_mode flipped 'topic' → 'group'; ` +
+                    `跳过 bot 新话题自动开工 msg=${messageId.substring(0, 12)}`,
+                  );
+                }
                 seedIsTopicChat = false;
               }
             }
@@ -8507,6 +8574,12 @@ export function createLarkEventDispatcherRuntime(
               await dispatchHumanMessage(seedPayload)
                 .catch(err => logger.error(`Error auto-starting on foreign-bot new topic: ${err}`));
               return;
+            }
+            if (seedChatModeFallback) {
+              logger.info(
+                `[chat-mode-fallback] Ignoring unmentioned bot group message because getChatMode fell back to unconfirmed 'group': `
+                + `chat=${chatId} msg=${messageId} autoStartOnNewTopic=true`,
+              );
             }
           }
           return;
@@ -9306,20 +9379,30 @@ export function createLarkEventDispatcherRuntime(
       // can't be cache-stale) or when chatType is p2p (DMs always thread).
       // Runs BEFORE /t override so a `@bot /t …` in a now-flat 普通群 still
       // gets the explicit topic seed it asked for.
+      let chatModeFallback = decision.chatModeFallback === true;
       if (
         !messageListener && !substituteTopicSession &&
         routing.scope === 'thread' &&
         routing.anchor === messageId &&
         !message.thread_id &&
-        chatType === 'group'
+        chatType === 'group' &&
+        !decision.chatModeStale
       ) {
-        const freshMode = await getChatMode(larkAppId, chatId, { forceRefresh: true });
-        if (freshMode === 'group') {
+        const fresh = await resolveChatModeWithFallbackCompat(larkAppId, chatId, { forceRefresh: true });
+        if (fresh.mode === 'group') {
           const rerouted = regularGroupRouting(larkAppId, messageId, chatId);
-          logger.info(
-            `[chat-mode-converted] ${chatId.substring(0, 12)} chat_mode flipped 'topic' → 'group'; ` +
-            `rerouting msg=${messageId.substring(0, 12)} as ${rerouted.scope}-scope`,
-          );
+          if (fresh.fallback) {
+            chatModeFallback = true;
+            logger.warn(
+              `[chat-mode-fallback] ${chatId.substring(0, 12)} forceRefresh fell back to unconfirmed 'group'; ` +
+              `rerouting msg=${messageId.substring(0, 12)} as ${rerouted.scope}-scope`,
+            );
+          } else {
+            logger.info(
+              `[chat-mode-converted] ${chatId.substring(0, 12)} chat_mode flipped 'topic' → 'group'; ` +
+              `rerouting msg=${messageId.substring(0, 12)} as ${rerouted.scope}-scope`,
+            );
+          }
           routing.scope = rerouted.scope;
           routing.anchor = rerouted.anchor;
           routingSource = rerouted.source;
@@ -9841,8 +9924,10 @@ export function createLarkEventDispatcherRuntime(
             // a 话题群 auto-starts a session when the bot opted in. Everything
             // else (regular-group chatter, thread replies, disabled bots) keeps
             // the original ignore. Sender is intentionally not gated (D4).
+            const autoStartEnabled = getBot(larkAppId).config.autoStartOnNewTopic === true
+              && !getBot(larkAppId).config.autoStartExcludedChats?.includes(chatId);
             const autoTopic = shouldAutoStartOnNewTopic({
-              enabled: getBot(larkAppId).config.autoStartOnNewTopic === true && !getBot(larkAppId).config.autoStartExcludedChats?.includes(chatId),
+              enabled: autoStartEnabled,
               scope: autoTopicSeedScope,
               anchor: autoTopicSeedAnchor,
               messageId,
@@ -9850,7 +9935,14 @@ export function createLarkEventDispatcherRuntime(
               ownsSession,
             });
             if (!autoTopic) {
-              logger.debug(`Ignoring group message not addressed to bot: ${messageId}`);
+              if (chatModeFallback) {
+                logger.info(
+                  `[chat-mode-fallback] Ignoring unmentioned group message because getChatMode fell back to unconfirmed 'group': `
+                  + `chat=${chatId} msg=${messageId} autoStartOnNewTopic=${autoStartEnabled}`,
+                );
+              } else {
+                logger.debug(`Ignoring group message not addressed to bot: ${messageId}`);
+              }
               // mention 晚落定补偿（测试版）：正文带 @ 占位符却被 @ 闸忽略时，
               // 延迟权威回读重判再决定是否补派发——见 mention-reverify.ts 头注。
               scheduleMentionReverify({ larkAppId, messageId, chatId, message, source: 'receive-ignore' });
