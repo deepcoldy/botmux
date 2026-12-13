@@ -72,7 +72,7 @@ async function main(): Promise<void> {
     resolveDingtalkGroup,
     fleetDaemonNodeArgs,
   } = await import('./core/fleet-runtime.js');
-  const { drainFleetCommands, recordFleetCommandResult } = await import('./core/fleet-command-queue.js');
+  const { readFleetCommands, recordFleetCommandResult } = await import('./core/fleet-command-queue.js');
   const { logger } = await import('./utils/logger.js');
   const { FLEET_DAEMON_KILL_TIMEOUT_MS } = await import('./core/shutdown-budgets.js');
 
@@ -93,6 +93,7 @@ async function main(): Promise<void> {
 
   const supervisor = new FleetSupervisor({
     statePath: fleetStatePath(),
+    commandPath: fleetCommandPath(),
     distDir: fleetDistDir(),
     daemonEnv,
     cwd: configDir,
@@ -145,6 +146,7 @@ async function main(): Promise<void> {
   // Fleet mutations (SIGHUP queue drains and bugfix-bot restarts) run one at
   // a time so an automatic restart can never interleave with an operator's
   // start-bot / stop-bot.
+  let started = false;
   let fleetOps: Promise<unknown> = Promise.resolve();
   const exclusive = <T>(fn: () => Promise<T>): Promise<T> => {
     const run = fleetOps.then(fn, fn);
@@ -155,16 +157,24 @@ async function main(): Promise<void> {
   let drainAgain = false;
   const drain = async () => {
     if (shuttingDown) return;
+    if (!started) { drainAgain = true; return; }
     if (draining) { drainAgain = true; return; }
     draining = true;
     try {
       do {
         drainAgain = false;
-        const commands = drainFleetCommands(fleetCommandPath());
-        if (commands.length > 0) {
-          logger.info(`[supervisor] SIGHUP → draining ${commands.length} command(s)`);
-          await exclusive(() => supervisor.drainCommands(commands));
-        }
+        // Peek commands without deleting them upfront: each command is
+        // acknowledged by id inside supervisor.drainCommands() ONLY AFTER it
+        // completes, so a SIGKILL mid-drain never drops an uncompleted stop-bot
+        // intent (#5004). drainCommands itself skips a stop whose start-side
+        // retirement is still in flight, across every drain.
+        await exclusive(async () => {
+          const commands = readFleetCommands(fleetCommandPath());
+          if (commands.length > 0) {
+            logger.info(`[supervisor] SIGHUP → draining ${commands.length} command(s)`);
+            await supervisor.drainCommands(commands);
+          }
+        });
         await supervisor.reconcileGroup('wecom');
         await supervisor.reconcileGroup('dingtalk');
       } while (drainAgain);
@@ -188,6 +198,10 @@ async function main(): Promise<void> {
     // overlapped, e.g. the autostart watchdog and a slow first start). It keeps
     // supervising; this duplicate has spawned nothing and simply leaves.
     process.exit(0);
+  }
+  started = true;
+  if (drainAgain || readFleetCommands(fleetCommandPath()).length > 0) {
+    void drain();
   }
   // Topic search disabled: remove a real (non-symlink) index directory. This must
   // stay synchronous immediately after start() and BEFORE any await below: the

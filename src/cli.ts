@@ -4400,8 +4400,10 @@ async function ensureBotDaemonStopped(
       if (r.ok) {
         return { ok: true, state: r.state, processName: r.name };
       }
-      // fleet_down maps to already-stopped for a single bot: if no supervisor is
-      // running, that bot isn't running either — the stop intent is satisfied.
+      // fleet_down maps to already-stopped for a single bot: no live supervisor
+      // owns the fleet, and stopBotViaSupervisor() already persisted durable
+      // stop-bot intent before returning fleet_down so any supervisor still in
+      // its pre-claim bootstrap window will honor it instead of spawning (#5004).
       if (r.reason === 'fleet_down') {
         return { ok: true, state: 'already-stopped', processName: r.name ?? appId };
       }
