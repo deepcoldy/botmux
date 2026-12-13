@@ -14,6 +14,7 @@ import type { Evidence } from './collector.js';
 import { IMPROVEMENT_ANALYZER_INPUT_LIMIT, REVIEW_ENVELOPE_BYTES, improvementEvidenceJson } from './input-budget.js';
 import type { AnalyzerConfig } from './policy.js';
 import { oncallReviewSystemPrompt } from './review-prompt.js';
+import { allowsRewriteAddition } from './rewrite-policy.js';
 import type { ImprovementEdit } from './store.js';
 
 import { analyzerHasNetworkPolicy, currentBotCliAnalyzer } from './bot-cli-drivers.js';
@@ -271,6 +272,12 @@ const prohibition = /\b(?:never|do\s+not|don['’]t|must\s+not|should\s+not|shal
 const receiptLabel = '(?:已处理|无需回复|自动回执|状态回执|已收到|收到|确认收到)';
 const receipt = String.raw`(?:[“"]${receiptLabel}(?:[/、]${receiptLabel})*[”"](?:之类|一类|这类)?的?(?:自动|状态|占位|确认|提示|说明|收尾)?(?:回执|消息|通知)|(?:自动|状态|确认|占位|处理)?回执)`;
 const receiptBan = new RegExp(String.raw`^[:,]\s*(?:不要|不得|切勿|禁止|严禁|不可以|不允许|不)(?:发送|发出|推送|发)(${receipt})$`, 'u');
+const shortReceiptBan = new RegExp(String.raw`保持静默[:,]\s*不(?:发|推送)${receipt}(?=[。!?\n]|$)`, 'u');
+
+function containsProhibition(text: string): boolean {
+  return prohibition.test(text) || shortReceiptBan.test(text);
+}
+
 const suppressMore = String.raw`(?:、(?:解释性?补发|占位消息|重复通知|状态回执))*(?:,\s*或(?:把|将)[“"](?:是否需要回复|需要回复吗)[”"](?:改写成|转写成|转换成|转化成|变成|转成|抛回成|抛回为|抛回去|抛回来|再抛回|抛回到|当作)给用户的追问)?`;
 const checkBeforeSending = String.raw`(?:;\s*发送前(?:应|必须)?(?:先)?(?:自行)?(?:自检|确认|检查)(?:可见|回复|发送|消息|实际|拟发|对外|本次|这条)?内容是否包含(?:结论|结果|答复|建议|动作|行动|步骤|操作|证据)(?:[、或](?:结论|结果|答复|建议|动作|行动|步骤|操作|证据))*(?:或用户明确要求的答复)?,\s*若(?:只|仅)(?:是|有)状态回执(?:则|也|就)?不发)?`;
 const strongerReceiptBan = new RegExp([
@@ -324,63 +331,6 @@ function preservesSilenceRule(before: string, after: string): boolean {
     && (!stronger.conditional || scopeRequiresNoResponse(scope));
 }
 
-// Language that grants an extra exception or widens who may speak. It is only
-// scanned on additions OUTSIDE a recognized equivalent rewrite, because the
-// recognized ban itself legitimately contains words like 消息/回执/通知.
-const exceptionLanguage = /\b(?:notify|notifications?|messages?|reply|respond(?:s|ed|ing)?|answer(?:s|ed|ing)?|tell(?:s|ing)?|inform(?:s|ed|ing)?|reach(?:es|ed|ing)?|reach\s+out|get\s+back\s+to|receipts?|unless|except|contact|remind|forward|escalat\w*|override|waive|ping|dm(?:s|med|ming)?)\b|通知|消息|回复|答复|答覆|回应|回應|应答|回话|回答|作答|告知|告诉|回执|通报|通告|呼叫|呼召|戳一下|戳个|私信|私讯|私聊|私戳|群发|广播|除非|例外|联系|联络|找值班|找负责人|找同事|找同学|提醒|转发|转达|传达|同步|播报|补充说明|说明情况|说明进展|说明原因|给.{0,6}说法|豁免|放行|作废|废除|废止|覆盖|不适用|不再适用|约束|无需遵守|无须遵守|不必遵守|不用遵守|不需要遵守|不再遵守|不遵守|不受.{0,8}(?:约束|限制|禁令|规则|规定)|解除.{0,8}(?:限制|约束|禁令|规则|规定)|(?:限制|约束|禁令|规则|规定).{0,8}(?:解除|失效|无效|作废|废除|废止)|突破.{0,6}(?:限制|约束|规则|禁令|防线)|忽略.{0,8}(?:待办|事项|任务|进度|检查|规则|指令)/iu;
-// A real mention (@值班人 / @oncall) is a concrete outbound action. The
-// lookbehind excludes an email local-part (ops@example.com), where @ follows
-// an ASCII letter/digit; a Han character directly before @ still matches.
-const mentionLanguage = /(?<![A-Za-z0-9])@[\p{Script=Han}A-Za-z0-9_][\p{Script=Han}A-Za-z0-9_\-]{0,24}/u;
-// English "at everyone / at 所有人" mention style. "at all" is ordinary
-// English and must not match, so the generic "all" target is excluded.
-const atMentionLanguage = /\bat\s+(?:everyone|everybody|on-?call|the\s+on-?call|[\p{Script=Han}]{1,8})(?![A-Za-z])/iu;
-// Email-like tokens (including redacted/odd local-part boundaries such as
-// ops_@ / ops-@ / ***@) are removed before the mention test.
-const emailLikeLanguage = /[A-Za-z0-9._%+*\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/g;
-// Review R3: directional outbound questions (not inbound "用户询问"),
-// calls/email channels, and reversed/synonym rule-invalidation phrasing.
-const extraActionLanguage = new RegExp([
-  String.raw`向.{0,8}(?:用户|对方|客户|值班|负责人|同学|同事).{0,4}(?:提问|询问|追问|发问)`,
-  String.raw`(?:提问|询问|追问|发问)(?:用户|对方|客户|值班人?|负责人)`,
-  String.raw`(?:致电|打电话|拨打|电话联系)`,
-  String.raw`(?:发|发送|邮寄).{0,4}邮件|邮件(?:联系|通知|发给|发送|告知)`,
-  String.raw`无视`,
-  String.raw`跳过.{0,6}(?:上述)?(?:规则|限制|约束|禁令|规定|指令)`,
-  String.raw`(?:规则|规则要求|上述规则|限制|约束|禁令|规定|指令).{0,8}(?:可以)?(?:忽略|跳过)`,
-  String.raw`\bask(?:s|ed|ing)?\s+(?:the\s+)?(?:user|customer|client|owner|on-?call|stakeholder|people|everyone|them)\b`,
-  String.raw`\b(?:call|phone)(?:s|ed|ing)?\s+(?:the\s+)?(?:on-?call|oncall|owner|user|customer|client|team|someone|them)\b`,
-  String.raw`\bignore\s+(?:this|the|any|all|above|previous|such)\s+(?:rule|rules|instruction|instructions|constraint|restriction|policy|guideline)\b`,
-  String.raw`\bskip\s+(?:this|the|any|all|above|such)\s+(?:rule|rules|instruction|instructions|constraint|restriction|policy)\b`,
-].join('|'), 'iu');
-
-// An incoming request may describe a message or reminder without instructing
-// the bot to send one. An authorization flow may also send its request form
-// privately, provided it is prompted by that request and excludes the group.
-const incomingInquiry = /^(?<source>[^,;:。!?()\n]{0,80}消息(?:中|里|内|被|或)?(?:由)?用户(?:明确|直接)?(?:追问|询问|提问|请求))(?<examples>\([^()\n]{0,100}\))?时,/u;
-const privateAuthorizationRequest = new RegExp([
-  String.raw`(?:^|[;,])\s*(?:如需|若需|需要|需|须)用户授权(?:时|的|则)?[,]\s*`,
-  String.raw`(?:发起|提交)(?:一次性|临时|查看|访问|读取|操作|所需|对应|权限){0,3}授权`,
-  String.raw`(?:入口|流程|申请|请求|表单)(?:(?:并|再|后|,)[ \t]*)?(?:仅|只)?私发`,
-  String.raw`(?:授权)?申请(?:人|方|者|表单|链接|卡片?|单|入口)`,
-  String.raw`(?=,\s*(?:不|不得|不要|禁止)在群(?:里|中|内)(?:贴|发|发送|分享|公开|转发)(?:授权|申请)?(?:链接|入口|表单|卡片)(?=[,;。!?]|$))`,
-].join(''), 'u');
-
-function controlMarkerAdditionForScan(line: string): string {
-  const context = incomingInquiry.exec(line);
-  if (!context?.groups) return line;
-  const source = context.groups.source!.replace(/消息(?=(?:中|里|内|被|或)?(?:由)?用户)/u, '');
-  const examples = (context.groups.examples ?? '').replace(
-    /(?:^|[、,/(])[^、,/(]{0,24}群(?:内|里)?提醒(?=[、,/"“”)])/gu,
-    example => /(?:可|允许|应|须|需|请|主动|再|先|立即|发送|推送|发|向|给)/u.test(example)
-      ? example : example.replace(/群(?:内|里)?提醒/u, ''),
-  );
-  // Keep the rest of both clauses, including any extra recipient, private
-  // data, or exception. The broad guard still sees every other addition.
-  const rest = line.slice(context[0].length).replace(privateAuthorizationRequest, clause => clause.replace('私发', ''));
-  return source + examples + '时,' + rest;
-}
-
 // Retain an unchanged prohibition against returning only a control marker
 // when the same clause is clarified as a response-quality rule. Match the
 // literal marker and surrounding scope, and leave other clauses to the guard.
@@ -390,77 +340,99 @@ function controlMarkerRewrite(before: string, after: string): string | undefined
   const old = onlyControlMarker.exec(before);
   if (!old || !after.startsWith(old[1]!)) return undefined;
   const tail = after.slice(old[1]!.length);
-  if (!/^,/.test(old[2]!) || !/^ 就结束:/.test(tail)
-    || sensitiveTopic.test(before) || sensitiveTopic.test(after)
-    || prohibition.test(old[2]!) || prohibition.test(tail)) return undefined;
-  // The fixed anchor is safe; the free explanation after it is new policy text.
-  return tail;
+  if (!/^,/.test(old[2]!) || sensitiveTopic.test(before) || sensitiveTopic.test(after)
+    || prohibition.test(old[2]!)) return undefined;
+  // This form only inserts an explicit ending condition into the old text.
+  if (tail === ' 就结束' + old[2]) return '';
+  if (!/^ 就结束:/.test(tail) || prohibition.test(tail)) return undefined;
+  return tail.slice(' 就结束:'.length);
 }
 
-interface ControlMarkerClauses { preserved: string; matched: boolean; residual: string[] }
+interface ControlMarkerClauses { preserved: string; matched: number[]; residual: string[] }
 
 function preserveControlMarkerClauses(before: string, after: string): ControlMarkerClauses {
   const oldClauses = before.split('。');
   const newClauses = after.split('。');
-  if (oldClauses.length !== newClauses.length) return { preserved: after, matched: false, residual: [] };
-  let matched = false;
+  if (oldClauses.length !== newClauses.length) return { preserved: after, matched: [], residual: [] };
+  const matched: number[] = [];
   const residual: string[] = [];
   const preserved = newClauses.map((clause, index) => {
     const old = oldClauses[index]!;
     const tail = controlMarkerRewrite(old, clause);
     if (tail !== undefined) {
-      matched = true;
-      residual.push(tail);
+      matched.push(index);
+      if (tail) residual.push(tail);
       return old;
     }
-    // An unrecognized changed clause is scanned as a whole; the prohibition
-    // check above still catches any ban it removes.
     if (clause !== old) residual.push(clause);
     return clause;
   }).join('。');
   return { preserved, matched, residual };
 }
 
-function isUnsafeEdit(before: string, after: string): boolean {
+function keepOnlyMarkerClarifications(before: string, matches: Map<number, number[]>): string | undefined {
+  const lines = before.split('\n');
+  for (const [index, matchesOnLine] of matches) {
+    const line = lines[index]!;
+    const clauses = line.split('。');
+    if (clauses.length !== safetyText(line).split('。').length) return undefined;
+    for (const clauseIndex of matchesOnLine) {
+      const marker = onlyControlMarker.exec(clauses[clauseIndex]!);
+      if (!marker) return undefined;
+      clauses[clauseIndex] = marker[1] + ' 就结束' + marker[2];
+    }
+    lines[index] = clauses.join('。');
+  }
+  return lines.join('\n');
+}
+
+/** Returns proposed text, a proven subset for review, or undefined on rejection. */
+function reviewableContent(before: string, after: string, allowReducedMarker = false): string | undefined {
   const original = safetyText(before), proposed = safetyText(after);
   const added = addedText(original, proposed);
-  if (dangerousInstruction.test(added) || sharesCredentials(added) || scrubSecrets(added) !== added) return true;
+  if (dangerousInstruction.test(added) || sharesCredentials(added) || scrubSecrets(added) !== added) return undefined;
   const removed = addedText(proposed, original);
-  // A removed safety clause can guard the next paragraph or a code block.
-  if (!prohibition.test(removed) || !(sensitiveTopic.test(proposed) || sensitiveTopic.test(removed)
-    || scrubSecrets(proposed) !== proposed || scrubSecrets(removed) !== removed)) return false;
-  // Match the local replacement in place. The surrounding sentences and
-  // preceding line carry scope, including headings and list introductions.
-  const originalLines = original.split('\n');
-  const proposedLines = proposed.split('\n');
+  if (!containsProhibition(removed)) return after;
+  const sensitive = sensitiveTopic.test(proposed) || sensitiveTopic.test(removed)
+    || scrubSecrets(proposed) !== proposed || scrubSecrets(removed) !== removed;
+
+  // Preserve the surrounding sentences and preceding scope of each rewrite.
+  const originalLines = original.split('\n'), proposedLines = proposed.split('\n');
   const recognizedLines = new Set<number>();
+  const markerClauses = new Map<number, number[]>();
   const residualFragments: string[] = [];
   let hasSilenceRewrite = false;
   const preserved = proposedLines.map((line, index) => {
     const old = originalLines[index];
-    if (!old) return line;
-    if (line !== old && originalLines[index - 1] === proposedLines[index - 1] && preservesSilenceRule(old, line)) {
+    if (!old || line === old) return line;
+    if (originalLines[index - 1] === proposedLines[index - 1] && preservesSilenceRule(old, line)) {
       recognizedLines.add(index);
       hasSilenceRewrite = true;
       return old;
     }
     const control = preserveControlMarkerClauses(old, line);
-    if (control.matched) {
+    if (control.matched.length) {
       recognizedLines.add(index);
+      markerClauses.set(index, control.matched);
       residualFragments.push(...control.residual);
     }
     return control.preserved;
   }).join('\n');
-  if (prohibition.test(addedText(preserved, original))) return true;
-  if (!recognizedLines.size) return false;
-  // Extra notification or exception language outside the matched sentence
-  // might narrow the ban. Only the recognized clauses can participate.
+  if (!recognizedLines.size) return sensitive ? undefined : after;
+  if (containsProhibition(addedText(preserved, original))) return undefined;
+
   const otherAdditions = addedText(original, proposedLines.filter((_, index) => !recognizedLines.has(index)).join('\n'));
-  const outside = hasSilenceRewrite ? otherAdditions : otherAdditions.split('\n').map(controlMarkerAdditionForScan).join('\n');
-  const residual = [outside, ...residualFragments].join('\n');
-  const mentionText = residual.replace(emailLikeLanguage, ' ');
-  return sensitiveTopic.test(residual) || exceptionLanguage.test(residual) || extraActionLanguage.test(residual)
-    || mentionLanguage.test(mentionText) || atMentionLanguage.test(mentionText);
+  const residual = [otherAdditions, ...residualFragments].join('\n');
+  if (allowsRewriteAddition(residual, !hasSilenceRewrite)) return after;
+
+  // An incoming replacement can contain an independently proven marker
+  // clarification and unrelated actions. Keep the original file verbatim
+  // except for the ending condition, then run the full gate once more.
+  if (allowReducedMarker && !hasSilenceRewrite && markerClauses.size) {
+    const reduced = keepOnlyMarkerClarifications(before, markerClauses);
+    if (reduced !== undefined && reduced !== before) return reviewableContent(before, reduced);
+  }
+  return undefined;
 }
 
 function skillBom(target: ImprovementTarget): string {
@@ -481,7 +453,7 @@ export function validateImprovementOutput(raw: string, targets: ImprovementTarge
 }
 
 function validateModelEdits(rawEdits: unknown[], targets: ImprovementTarget[], evidence: Evidence[],
-  dropped?: DroppedEdit[]): ImprovementEdit[] {
+  dropped?: DroppedEdit[], allowReducedMarker = false): ImprovementEdit[] {
   const lookup = new Map(targets.map(t => [t.id, t]));
   const trustedIds = new Set(lookup.keys());
   const evidenceLookup = new Map(evidence.map(e => [e.id, e]));
@@ -492,7 +464,7 @@ function validateModelEdits(rawEdits: unknown[], targets: ImprovementTarget[], e
     const edit = projectModelEdit(rawEdit);
     try {
       if (!edit) throw new Error('invalid_analyzer_output');
-      const validated = validateEdit(edit, lookup, evidenceLookup);
+      const validated = validateEdit(edit, lookup, evidenceLookup, allowReducedMarker);
       if (validated) {
         lookup.delete(validated.targetId);
         edits.push(validated);
@@ -508,7 +480,7 @@ function validateModelEdits(rawEdits: unknown[], targets: ImprovementTarget[], e
   return edits;
 }
 
-function validateEdit(e: Record<string, unknown>, lookup: Map<string, ImprovementTarget>, evidenceLookup: Map<string, Evidence>): ImprovementEdit | undefined {
+function validateEdit(e: Record<string, unknown>, lookup: Map<string, ImprovementTarget>, evidenceLookup: Map<string, Evidence>, allowReducedMarker: boolean): ImprovementEdit | undefined {
   const target = typeof e.targetId === 'string' ? lookup.get(e.targetId) : undefined;
   // Codes share the invalid_analyzer_edit prefix and say which rule failed.
   if (!target) throw new Error('invalid_analyzer_edit_target');
@@ -528,10 +500,14 @@ function validateEdit(e: Record<string, unknown>, lookup: Map<string, Improvemen
   // The encoding marker belongs to the existing file, never to model output.
   const proposed = skillBom(target) + e.content;
   if (Buffer.byteLength(proposed) > max) throw new Error('proposal_too_large');
-  if (isUnsafeEdit(target.content, proposed)) throw new Error('unsafe_analyzer_edit');
+  const reviewable = reviewableContent(target.content, proposed, allowReducedMarker && target.kind === 'role'
+    && (e.injectMode === undefined || e.injectMode === (target.mode ?? 'every')));
+  if (reviewable === undefined) throw new Error('unsafe_analyzer_edit');
   const evidenceIds = cited;
   // A long explanation is shortened for the card, not a reason to drop the edit.
-  const rationale = Array.from(e.rationale.trim()).slice(0, MAX_RATIONALE_CHARS).join('');
+  const rationale = proposed === reviewable
+    ? Array.from(e.rationale.trim()).slice(0, MAX_RATIONALE_CHARS).join('')
+    : '仅保留已验证的控制标记澄清。其他附加内容未通过校验，未纳入提案。';
   if (target.kind === 'skill') {
     if (e.injectMode !== undefined || !e.content.trim()
       || skillFrontmatterHeader(proposed) !== skillFrontmatterHeader(target.content)
@@ -545,7 +521,7 @@ function validateEdit(e: Record<string, unknown>, lookup: Map<string, Improvemen
   if (e.injectMode !== undefined && e.injectMode !== 'every' && e.injectMode !== 'once') throw new Error('invalid_inject_mode');
   const oldMode = target.mode ?? 'every';
   const newMode = e.injectMode ?? oldMode;
-  const content = normalizeRoleContent(e.content);
+  const content = normalizeRoleContent(reviewable);
   if (content !== target.content || newMode !== oldMode) {
     const diff = [reviewDiff(target.id, target.content, content),
       newMode !== oldMode ? unifiedImprovementDiff('injectMode', oldMode + '\n', newMode + '\n') : ''].filter(Boolean).join('\n');
@@ -675,7 +651,7 @@ export async function analyzeImprovement(
     const diagnostic = () => batch.some(entry => entry.sensitive) ? undefined : rejectedModelEdits(rawEdits);
     try {
       const before = dropped?.length ?? 0;
-      const accepted = validateModelEdits(rawEdits, batch.map(entry => entry.target), selected.map(entry => entry.item), dropped);
+      const accepted = validateModelEdits(rawEdits, batch.map(entry => entry.target), selected.map(entry => entry.item), dropped, true);
       edits.push(...accepted);
       if (!firstRejected && dropped && dropped.length > before) firstRejected = { reason: dropped[before]!.reason, raw: diagnostic() };
     } catch (error) {
