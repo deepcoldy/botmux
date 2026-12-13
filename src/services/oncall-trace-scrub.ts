@@ -5,7 +5,7 @@ const redacted = '<redacted>';
 // (accessToken, privateKey, aws_secret_access_key, …) and keeps ordinary
 // key-prefix words (keyword/keypoint/keyboard) non-secret. The trace-specific
 // regex adds the URL/query and BOTMUX_/sig/credential families it owns.
-const sensitiveKey = /^(?:api[-_]?key|auth(?:orization)?|cookie|set[-_]?cookie|session[-_]?id|sid|key|pass(?:word|wd)|pwd|(?:access[-_]|refresh[-_]|session[-_]|view[-_]?)?token|secret|sig(?:nature)?|credential|botmux_[\w-]{1,128}|[\w-]{1,128}[-_](?:api[-_]?key|token|secret|password|passwd|pwd|signature|credential))$/i;
+const sensitiveKey = /^(?:api[-_]?key|auth(?:orization)?|cookie|set[-_]?cookie|session[-_]?id|j?sessionid|phpsessid|aspsessionid|sess[-_]?id|sid|key|pass(?:word|wd)|pwd|(?:access[-_]|refresh[-_]|session[-_]|view[-_]?)?token|secret|sig(?:nature)?|credential|botmux_[\w-]{1,128}|[\w-]{1,128}[-_](?:api[-_]?key|token|secret|password|passwd|pwd|signature|credential))$/i;
 
 // Recognize bounded prefixes. Scan values forward to their delimiters so a
 // long credential is removed whole without backtracking or exposing a suffix.
@@ -14,7 +14,7 @@ const sensitiveKey = /^(?:api[-_]?key|auth(?:orization)?|cookie|set[-_]?cookie|s
 const direct = /\b(?:sk-[\w-]{6}|xox[baprs]-[\w-]{10}|(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[\da-zA-Z]{20}|github_pat_[\w]{20}|[ut]-[\w-]{12}|eyJ[\w-]{8}|(?:Bearer|Basic)\s+)/;
 // The trailing `\\?["']?` also consumes the escaped quote in double-serialized
 // JSON (`\"key\":\"value\"`) so the separator lookahead still lines up.
-const assignment = /(?<![\w-])(?:--?([\w.-]{1,128})\\?["']?(?=[\s=:])|["']?([a-zA-Z][\w.-]{0,127})\\?["']?(?=\s{0,64}[=:]))/;
+const assignment = /(?<![\w-])(?:--?([\w.-]{1,128})\\?["']?(?=[\s=:])|["']?([a-zA-Z_][\w.-]{0,127})\\?["']?(?=\s{0,64}[=:]))/;
 const tokenChar = /[\w-]/;
 const authChar = /[^\s<>"'`&,;\])}]/;
 const urlChar = /[^\s<>"'`]/;
@@ -88,6 +88,39 @@ function isCookieFamilyKey(key: string, parts: string[] = normalizeKeyParts(key)
  *  snake_case carriers are already split into segments and matched above. */
 const compactSessionIdPrefixes = new Set(['', 'request']);
 
+/** Standard web-framework cookie session identifiers whose compact forms do not
+ *  split into `session` + `id` segments (e.g. Java `JSESSIONID`, PHP `PHPSESSID`,
+ *  ASP `ASPSESSIONID`, generic `sessid`). Exact segment matching prevents false
+ *  positives on ordinary stems such as `consider`, `inside`, or `session_count`. */
+const cookieSessionIdSegments = new Set([
+  'jsessionid', 'jsessionids',
+  'phpsessid', 'phpsessids',
+  'aspsessionid', 'aspsessionids',
+  'sessid', 'sessids',
+]);
+const cookieSessionIdPluralSegments = new Set([
+  'jsessionids', 'phpsessids', 'aspsessionids', 'sessids',
+]);
+
+/** Prefix-bearing session stems that pair with a following `id`/`ids` segment
+ *  when separators are present (`jsession_id` → jsession/id, `phpsess-id` →
+ *  phpsess/id, `aspsession.id` → aspsession/id). Exact-segment matching keeps
+ *  ordinary stems (`obsession`, `assess`, `possess`) out. */
+const cookieSessionStemSegments = new Set([
+  'session', 'sess', 'jsession', 'phpsess', 'aspsession',
+]);
+
+/** Canonical classic-ASP wire cookie name: the uppercase `ASPSESSIONID` prefix
+ *  followed by exactly 8 uppercase/digit random chars (e.g.
+ *  `ASPSESSIONIDQSTQBSCD`). The check is case-SENSITIVE on the raw key: the
+ *  all-lower compact form is indistinguishable from ordinary config keys such
+ *  as `aspsessionidtimeout`/`aspsessionidencoding`, which must stay visible.
+ *  Real ASP names in `Cookie:` headers are also covered wholesale by the
+ *  cookie-header scanner regardless of suffix. */
+function isCanonicalAspSessionCookieName(key: string): boolean {
+  return /^ASPSESSIONID[A-Z0-9]{8}$/.test(key);
+}
+
 function compactPartIsSessionId(part: string): boolean {
   let m = part.match(/^(.*?)sessionids?$/);
   if (m) return compactSessionIdPrefixes.has(m[1]!);
@@ -100,14 +133,15 @@ function compactPartIsSessionId(part: string): boolean {
  *  (`obsessionId`, `nonsessionIds`) is not treated as a session id. */
 function isIdListKey(key: string, parts: string[] = normalizeKeyParts(key)): boolean {
   if (parts.includes('sid') || parts.includes('sids')) return true;
+  if (parts.some(part => cookieSessionIdSegments.has(part))) return true;
   for (let i = 0; i < parts.length; i++) {
-    if (parts[i] !== 'session') continue;
+    if (!cookieSessionStemSegments.has(parts[i]!)) continue;
     // The id segment may be `id`/`ids`, or `id` followed by a split plural `s`.
     const next = parts[i + 1];
     if (next === 'id' || next === 'ids') return true;
     if (next === 'id' && parts[i + 2] === 's') return true;
     // Bounded numeric version/index infix: `session2Id` -> session/2/id. Only
-    // an exact `session` segment triggers this, so `status2Id`/`possession2Id`
+    // an exact session-stem segment triggers this, so `status2Id`/`possession2Id`
     // (whose segment is `status`/`possession`) stay ordinary IDs.
     if (next !== undefined && /^\d{1,4}$/.test(next)) {
       const after = parts[i + 2];
@@ -147,9 +181,13 @@ function compactPartIsPluralSessionId(part: string): boolean {
 function isAssignmentListKey(key: string, parts: string[] = normalizeKeyParts(key)): boolean {
   if (isCookieFamilyKey(key, parts)) return true;
   if (parts.includes('ids') || parts.includes('sids')) return true;
+  if (parts.some(part => cookieSessionIdPluralSegments.has(part))) return true;
   for (let i = 0; i < parts.length; i++) {
-    // `sessionIDs` normalizes to session/id/s; `sidS` style to sid/s.
-    if ((parts[i] === 'id' || parts[i] === 'sid') && parts[i + 1] === 's') return true;
+    // `sessionIDs` normalizes to session/id/s; `sidS` style to sid/s;
+    // `JSESSIONIDs` normalizes to jsessionid/s.
+    if ((parts[i] === 'id' || parts[i] === 'sid' || cookieSessionIdSegments.has(parts[i]!)) && parts[i + 1] === 's') {
+      return true;
+    }
   }
   // Explicit `…IdList` / `…SidList` carriers (`sessionIdList`,
   // `requestSidList`) are comma lists too. Gate on the trusted session/SID
@@ -172,12 +210,18 @@ function hasTraceSecretSegment(key: string): boolean {
 
 export function isTraceSecretKey(key: string): boolean {
   if (key.length > 128) return false;
-  // The shared classifier splits only on [-_]; treat '.' as a separator too so
-  // a dotted ordinary word (`zoo.monkey`) inherits the `monkey` exemption rather
-  // than being read as a `*key` compound. Dotted secret segments are still
-  // caught by hasTraceSecretSegment/sensitiveKey.
-  const sharedKey = key.includes('.') ? key.replace(/\./g, '_') : key;
-  return sensitiveKey.test(key) || isSecretIdentifier(sharedKey) || hasTraceSecretSegment(key);
+  // Normalize transport wrappers ONCE while preserving case: dotted paths become
+  // underscore separators and leading/trailing underscore wrappers are removed
+  // (`_ASPSESSIONIDQSTQBSCD_` -> `ASPSESSIONIDQSTQBSCD`). Segment normalization
+  // already ignores wrappers, but the case-sensitive canonical-ASP rule and the
+  // shared classifier's anchored feature-key exemption need the same inner
+  // spelling, otherwise a wrapper makes one rule see the key and another not.
+  const unwrapped = (key.includes('.') ? key.replace(/\./g, '_') : key).replace(/^_+|_+$/g, '');
+  return sensitiveKey.test(key)
+    || sensitiveKey.test(unwrapped)
+    || isCanonicalAspSessionCookieName(unwrapped)
+    || isSecretIdentifier(unwrapped)
+    || hasTraceSecretSegment(key);
 }
 
 function scan(text: string, start: number, predicate: RegExp): number {

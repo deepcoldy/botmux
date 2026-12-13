@@ -374,11 +374,16 @@ function routingDetailLabel(
   return detail;
 }
 
+// Ticket numbers are per Router bot, so a selection only matches the same bot's ticket.
+function isSelected(ticket: SuperAgentDashboardTicket, selection: { routerAppId: string; ticketId: string } | null): boolean {
+  return !!selection && ticket.routerAppId === selection.routerAppId && ticket.ticketId === selection.ticketId;
+}
+
 function SuperAgentPage() {
   const tr = useT();
   const [data, setData] = useState<SuperAgentOverviewResponse | null>(null);
   const [selectedAppId, setSelectedAppId] = useState<string>('');
-  const [selectedTicketId, setSelectedTicketId] = useState<string>('');
+  const [ticketSelection, setTicketSelection] = useState<{ routerAppId: string; ticketId: string; pinned?: true } | null>(null);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('active');
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(true);
@@ -430,9 +435,10 @@ function SuperAgentPage() {
       if (resp.selectedAppId && resp.selectedAppId !== selectedAppId) {
         setSelectedAppId(resp.selectedAppId);
       }
-      setSelectedTicketId(prev => {
-        if (prev && resp.tickets.some(t => t.ticketId === prev)) return prev;
-        return resp.tickets[0]?.ticketId ?? '';
+      setTicketSelection(prev => {
+        if (prev && resp.tickets.some(t => isSelected(t, prev))) return prev;
+        const first = resp.tickets[0];
+        return first ? { routerAppId: first.routerAppId, ticketId: first.ticketId } : null;
       });
     } catch (err) {
       if (gen !== loadGenRef.current) return;
@@ -468,14 +474,26 @@ function SuperAgentPage() {
   }, [data, statusFilter, query]);
 
   const activeTicket: SuperAgentDashboardTicket | undefined = useMemo(
-    () => filteredTickets.find(t => t.ticketId === selectedTicketId)
-      ?? data?.tickets.find(t => t.ticketId === selectedTicketId)
+    () => filteredTickets.find(t => isSelected(t, ticketSelection))
+      ?? (ticketSelection?.pinned ? data?.tickets.find(t => isSelected(t, ticketSelection)) : undefined)
       ?? filteredTickets[0],
-    [data, filteredTickets, selectedTicketId],
+    [data, filteredTickets, ticketSelection],
   );
+
+  // A pinned ticket stays in the detail pane outside the current filter (recent-event jump, or the
+  // ticket just marked done/closed/reopened) until the user changes the filter again.
+  const unpinTicket = () => {
+    setTicketSelection(prev => prev?.pinned ? { routerAppId: prev.routerAppId, ticketId: prev.ticketId } : prev);
+  };
+  const pinTicket = (routerAppId: string, ticketId: string) => setTicketSelection({ routerAppId, ticketId, pinned: true });
 
   useEffect(() => {
     setSummaryExpanded(false);
+    // The detail can switch tickets without a click (filtering); never carry a half-typed
+    // subscription over to another ticket.
+    setSubKind('thread');
+    setSubChatId('');
+    setSubRefId('');
   }, [activeTicket?.routerAppId, activeTicket?.ticketId]);
 
   const botNameMap = useMemo(() => {
@@ -551,6 +569,7 @@ function SuperAgentPage() {
               onChange={e => {
                 const next = e.currentTarget.value;
                 setSelectedAppId(next);
+                unpinTicket();
                 setData(null);
                 setLoading(true);
                 void load(next);
@@ -661,7 +680,11 @@ function SuperAgentPage() {
                   role="tab"
                   aria-selected={statusFilter === tab}
                   className={`sa-tab${statusFilter === tab ? ' is-active' : ''}`}
-                  onClick={() => setStatusFilter(tab)}
+                  onClick={() => {
+                    if (tab === statusFilter) return;
+                    setStatusFilter(tab);
+                    unpinTicket();
+                  }}
                 >
                   {tr(`superAgent.filter.${tab}`)}
                 </button>
@@ -672,7 +695,10 @@ function SuperAgentPage() {
               className="sa-search"
               placeholder={tr('superAgent.searchPlaceholder')}
               value={query}
-              onChange={e => setQuery(e.currentTarget.value)}
+              onChange={e => {
+                setQuery(e.currentTarget.value);
+                unpinTicket();
+              }}
             />
           </div>
 
@@ -687,7 +713,7 @@ function SuperAgentPage() {
                   <li
                     key={ticket.ticketId}
                     className={`sa-ticket-item${isSelected ? ' is-selected' : ''}`}
-                    onClick={() => setSelectedTicketId(ticket.ticketId)}
+                    onClick={() => setTicketSelection({ routerAppId: ticket.routerAppId, ticketId: ticket.ticketId })}
                   >
                     <div className="sa-ticket-row-top">
                       <span className="sa-ticket-id">{ticket.ticketId}</span>
@@ -737,7 +763,8 @@ function SuperAgentPage() {
                     ) : null}
                   </p>
                 </div>
-                <div className="sa-detail-actions">
+                {/* Remount per ticket: a press that started on the previous ticket must not land on this one. */}
+                <div className="sa-detail-actions" key={`${activeTicket.routerAppId}:${activeTicket.ticketId}`}>
                   {activeTicket.jumpUrl ? (
                     <a className="sa-link-btn" href={activeTicket.jumpUrl} target="_blank" rel="noreferrer">
                       🔗 {tr('superAgent.openFeishuThread')}
@@ -754,10 +781,13 @@ function SuperAgentPage() {
                         type="button"
                         className="secondary"
                         disabled={busy}
-                        onClick={() => void runMutation(
-                          () => closeSuperAgentTicket(activeTicket.routerAppId, activeTicket.ticketId, { status: 'done' }).then(() => {}),
-                          `${activeTicket.ticketId} 已标记完成`,
-                        )}
+                        onClick={() => {
+                          pinTicket(activeTicket.routerAppId, activeTicket.ticketId);
+                          void runMutation(
+                            () => closeSuperAgentTicket(activeTicket.routerAppId, activeTicket.ticketId, { status: 'done' }).then(() => {}),
+                            `${activeTicket.ticketId} 已标记完成`,
+                          );
+                        }}
                       >
                         {tr('superAgent.markDone')}
                       </button>
@@ -765,10 +795,13 @@ function SuperAgentPage() {
                         type="button"
                         className="secondary"
                         disabled={busy}
-                        onClick={() => void runMutation(
-                          () => closeSuperAgentTicket(activeTicket.routerAppId, activeTicket.ticketId, { status: 'closed' }).then(() => {}),
-                          `${activeTicket.ticketId} 已关闭`,
-                        )}
+                        onClick={() => {
+                          pinTicket(activeTicket.routerAppId, activeTicket.ticketId);
+                          void runMutation(
+                            () => closeSuperAgentTicket(activeTicket.routerAppId, activeTicket.ticketId, { status: 'closed' }).then(() => {}),
+                            `${activeTicket.ticketId} 已关闭`,
+                          );
+                        }}
                       >
                         {tr('superAgent.closeTicket')}
                       </button>
@@ -778,10 +811,13 @@ function SuperAgentPage() {
                       type="button"
                       className="primary"
                       disabled={busy}
-                      onClick={() => void runMutation(
-                        () => reopenSuperAgentTicket(activeTicket.routerAppId, activeTicket.ticketId).then(() => {}),
-                        `${activeTicket.ticketId} 已重新打开`,
-                      )}
+                      onClick={() => {
+                        pinTicket(activeTicket.routerAppId, activeTicket.ticketId);
+                        void runMutation(
+                          () => reopenSuperAgentTicket(activeTicket.routerAppId, activeTicket.ticketId).then(() => {}),
+                          `${activeTicket.ticketId} 已重新打开`,
+                        );
+                      }}
                     >
                       {tr('superAgent.reopenTicket')}
                     </button>
@@ -991,7 +1027,7 @@ function SuperAgentPage() {
                           <button
                             type="button"
                             className="sa-ticket-link-btn"
-                            onClick={() => setSelectedTicketId(ev.ticketId!)}
+                            onClick={() => pinTicket(ev.routerAppId, ev.ticketId!)}
                           >
                             {ev.ticketId}
                           </button>

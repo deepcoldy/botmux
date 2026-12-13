@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { PlatformPendingCleanupError } from './binding.js';
 import type { PendingPlatformRemoval } from './binding.js';
 import type { PlatformBinding } from './binding.js';
 import type { TunnelClientHandle } from './tunnel-client.js';
@@ -31,7 +32,7 @@ export interface PlatformTunnelSupervisorOptions {
   ) => TunnelClientHandle;
   removeBinding: (
     platformUrl: string,
-    expected: { machineId: string; machineToken: string },
+    expected: { machineId: string; machineToken: string; requestMachineId?: string },
   ) => { removed: PlatformBinding[]; remaining: PlatformBinding[] };
   onBindingRemoved?: (binding: PlatformBinding) => void;
   /** Include primary/default ownership when it changes per-tunnel behaviour. */
@@ -88,12 +89,13 @@ export class PlatformTunnelSupervisor {
     }
   }
 
-  private addPending(source: PlatformBinding): boolean {
+  private addPending(source: PlatformBinding, requestMachineId?: string): boolean {
     const item: PendingPlatformRemoval = {
       removalId: this.options.newRemovalId?.() ?? randomUUID(),
       platformUrl: source.platformUrl,
       machineId: source.machineId,
       machineToken: source.machineToken,
+      ...(requestMachineId !== undefined ? { requestMachineId } : {}),
     };
     try {
       this.options.pendingStore?.add(item);
@@ -161,6 +163,7 @@ export class PlatformTunnelSupervisor {
             this.options.removeBinding(source.platformUrl, {
               machineId: source.machineId,
               machineToken: source.machineToken,
+              requestMachineId: source.requestMachineId,
             });
           } catch (error) {
             this.options.log?.(`重试远端解绑落盘失败 ${source.platformUrl}`, error);
@@ -221,10 +224,14 @@ export class PlatformTunnelSupervisor {
       result = this.options.removeBinding(source.platformUrl, {
         machineId: source.machineId,
         machineToken: source.machineToken,
+        requestMachineId: source.requestMachineId,
       });
     } catch (error) {
       this.options.log?.(`远端解绑落盘失败 ${source.platformUrl}`, error);
-      this.addPending(source);
+      this.addPending(
+        source,
+        error instanceof PlatformPendingCleanupError ? error.requestMachineId : source.requestMachineId,
+      );
       const entry = this.tunnels.get(source.platformUrl);
       if (entry) this.stopEntry(source.platformUrl, entry, true);
       else {

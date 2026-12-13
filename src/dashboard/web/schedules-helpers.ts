@@ -1,4 +1,5 @@
 import { Cron } from 'croner';
+import { parseChineseCronStep } from '../../core/schedule-cron-step.js';
 
 export type ScheduleRowBase = Record<string, any> & {
   id: string;
@@ -347,7 +348,7 @@ const CN_WEEKDAY_MAP: Record<string, number> = {
 
 function parseChineseToCronOrMs(
   s: string,
-): { kind: 'cron'; expr: string } | { kind: 'interval'; ms: number } | { kind: 'once'; ms: number } | null {
+): { kind: 'cron'; expr: string } | { kind: 'once'; ms: number } | null {
   let m = s.match(/^每[天日]\s*(\d{1,2})[:：](\d{2})$/);
   if (m) {
     const h = Number.parseInt(m[1]!, 10);
@@ -378,11 +379,8 @@ function parseChineseToCronOrMs(
       return { kind: 'cron', expr: `${min} ${h} ${dom} * *` };
     }
   }
-  if (s === '每小时') return { kind: 'interval', ms: 3_600_000 };
-  m = s.match(/^每(\d+)小时$/);
-  if (m && Number.parseInt(m[1]!, 10) > 0) return { kind: 'interval', ms: Number.parseInt(m[1]!, 10) * 3_600_000 };
-  m = s.match(/^每(\d+)分钟$/);
-  if (m && Number.parseInt(m[1]!, 10) > 0) return { kind: 'interval', ms: Number.parseInt(m[1]!, 10) * 60_000 };
+  const step = parseChineseCronStep(s);
+  if (step && !step.rest) return { kind: 'cron', expr: step.expr };
   m = s.match(/^(\d+)\s*分钟后$/);
   if (m && Number.parseInt(m[1]!, 10) > 0) return { kind: 'once', ms: Number.parseInt(m[1]!, 10) * 60_000 };
   m = s.match(/^(\d+)\s*小时后$/);
@@ -454,9 +452,6 @@ export function previewNextScheduleRuns(
   const cn = parseChineseToCronOrMs(s);
   if (cn) {
     if (cn.kind === 'cron') return runCron(cn.expr);
-    if (cn.kind === 'interval') {
-      return Array.from({ length: count }, (_, i) => new Date(nowMs + cn.ms * (i + 1)).toISOString());
-    }
     return [new Date(nowMs + cn.ms).toISOString()];
   }
 

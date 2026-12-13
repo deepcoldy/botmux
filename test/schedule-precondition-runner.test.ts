@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -16,6 +16,25 @@ describe('runSchedulePrecondition', () => {
 
   afterEach(() => {
     rmSync(workingDir, { recursive: true, force: true });
+  });
+
+  it('refuses host Bash without running it while a runtime plugin is configured', async () => {
+    vi.stubEnv('BOTMUX_RUNTIME_PLUGIN', '/opt/botmux/runtime.mjs');
+    try {
+      const error = await runSchedulePrecondition('touch ran; printf 1', workingDir).catch(e => e);
+      expect(error).toBeInstanceOf(SchedulePreconditionError);
+      expect((error as SchedulePreconditionError).code).toBe('runtime_plugin_active');
+      expect(existsSync(join(workingDir, 'ran'))).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    // A blank value (the fleet snapshot's "unset") keeps the precondition working.
+    vi.stubEnv('BOTMUX_RUNTIME_PLUGIN', '');
+    try {
+      await expect(runSchedulePrecondition('printf 1', workingDir)).resolves.toEqual({ decision: 'pass' });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('passes only for exit 0 with trimmed stdout exactly equal to 1', async () => {

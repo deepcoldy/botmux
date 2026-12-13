@@ -18,6 +18,24 @@ import { buildWrappedLaunch } from '../../setup/cli-selection.js';
 import { buildForgeTraexLaunch, type CliLaunchMode } from '../../core/cli-launch-mode.js';
 import { isRemoteBackendId } from '../../core/remote-cli-ids.js';
 
+/**
+ * Whether the Dashboard "copy & run" reproduce command must be suppressed for a
+ * spawn. The command embeds the host-composed env (which can contain credentials
+ * an allowlist runtime plugin deliberately withheld). A configured runtime
+ * plugin is the sole execution layer for BOTH fresh and verified-reattach
+ * launches: on reattach the hook is not re-run, so the resolved `runtime` object
+ * is absent even though `runtimePlugin` is configured — keying off that object
+ * alone leaked the host command (with secrets) on the reattach path. Trigger
+ * env and strict envPolicy also suppress it.
+ */
+export function shouldCaptureSpawnReproduceCommand(input: {
+  runtimePluginConfigured: boolean;
+  triggerEnv?: boolean;
+  strictEnvPolicy?: boolean;
+}): boolean {
+  return !input.runtimePluginConfigured && !input.triggerEnv && !input.strictEnvPolicy;
+}
+
 /** POSIX 单引号转义，安全用于 bash 粘贴。 */
 function shq(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;

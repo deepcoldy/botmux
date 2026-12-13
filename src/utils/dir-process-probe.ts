@@ -100,28 +100,39 @@ export type ProcEntryOwnership =
   | { exists: true; uid: number | undefined }
   | { exists: false };
 
+export interface ProcEntryOwnershipDeps {
+  readStatus?: (path: string) => string;
+  statEntry?: (path: string) => { uid: number };
+}
+
 /** Real uid of a proc entry and whether the entry still exists. `/proc/<pid>/status`
  * keeps the Uid line readable even for a PR_SET_DUMPABLE=0 process whose
  * cwd/environ/fd are locked down; fall back to the proc directory owner (the
  * fake-proc tests have no status). A vanished entry is reported separately: a
  * pid that exits in the gap between a denied read and this lookup cannot hold
  * any reference, so its EACCES must not poison the zero-reference proof. */
-export function procEntryOwnership(procRoot: string, pid: string): ProcEntryOwnership {
+export function procEntryOwnership(
+  procRoot: string,
+  pid: string,
+  deps: ProcEntryOwnershipDeps = {},
+): ProcEntryOwnership {
+  const readStatus = deps.readStatus ?? (path => readFileSync(path, 'utf8'));
+  const statEntry = deps.statEntry ?? (path => statSync(path));
   let statusUid: number | undefined;
   try {
-    const status = readFileSync(`${procRoot}/${pid}/status`, 'utf8');
+    const status = readStatus(`${procRoot}/${pid}/status`);
     const line = status.split('\n').find(candidate => candidate.startsWith('Uid:'));
     const realUid = Number.parseInt(line?.slice(4).trim().split(/\s+/)[0] ?? '', 10);
     if (Number.isInteger(realUid)) statusUid = realUid;
   } catch { /* no status (fake proc) or transient denial: fall through to stat */ }
   try {
-    const stat = statSync(`${procRoot}/${pid}`);
+    const stat = statEntry(`${procRoot}/${pid}`);
     return { exists: true, uid: statusUid ?? stat.uid };
   } catch (error) {
     if (isMissingProcEntry(error)) return { exists: false };
-    // The entry is still there but its owner cannot be read: keep the proof
-    // incomplete rather than guessing (fail closed).
-    return { exists: true, uid: undefined };
+    // The entry is still there; preserve any UID already parsed from status
+    // (#5058), and otherwise leave uid undefined so callers fail closed.
+    return { exists: true, uid: statusUid };
   }
 }
 
@@ -130,6 +141,16 @@ export function procEntryOwnership(procRoot: string, pid: string): ProcEntryOwne
  * the zero-reference proof only while the denied process is still alive and
  * is owned by this user (or its ownership cannot be established). A pid that
  * raced away is harmless: it cannot reference the directory anymore.
+ *
+ * Non-root vs. `uid === 0` boundary (#5058): other non-root users cannot
+ * traverse this user's 0700 scratch/Gateway directories, whereas a privileged
+ * `uid === 0` process can technically bypass DAC via CAP_DAC_OVERRIDE. Even so,
+ * non-root scanners deliberately tolerate `uid === 0` denials here: Linux hosts
+ * always run system root daemons (PID 1 systemd, sshd, cron, etc.) whose
+ * `/proc/<pid>/{environ,cwd,fd}` return EACCES to non-root callers, so marking
+ * `uid === 0` denials as incomplete would force every non-root scan on Linux to
+ * return `null` (`unknown`) and permanently disable cleanup.
+ *
  * Pure so the fail-closed truth table is directly testable.
  */
 export function deniedReadRequiresIncompleteProof(
@@ -233,7 +254,10 @@ export async function findLiveProcessReferences(
   // incomplete (e.g. PR_SET_DUMPABLE=0 / missing CAP_SYS_PTRACE): that process
   // may still hold a cwd/fd/environ reference to the private root, so a zero
   // result must be "unknown", never a proven-empty set. Denied reads from other
-  // users stay tolerable: they cannot traverse this user's 0700 scratch root.
+  // users (including system `uid === 0` daemons such as PID 1, which always
+  // deny `/proc/<pid>/fd` to non-root scanners) stay tolerable: non-root users
+  // cannot traverse 0700 roots, and failing closed on `uid === 0` would make
+  // every non-root Linux scan return `null` (see deniedReadRequiresIncompleteProof).
   const myUid = typeof process.getuid === 'function' ? process.getuid() : undefined;
   let incompleteSameUser = false;
   const noteReadError = (error: unknown, pid: string): void => {

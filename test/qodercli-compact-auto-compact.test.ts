@@ -157,7 +157,7 @@ describe('Qoder CLI chat /compact routing & framed bare delivery', () => {
     expect(cliHasNoRawPassthroughSurface('qodercli')).toBe(true);
     expect(cliSupportsCompactAction('qodercli')).toBe(true);
     expect(narrowFramedPassthroughCommands('qodercli')).toEqual(['/compact']);
-    expect(narrowFramedPassthroughCommands('atomcode')).toEqual([]);
+    expect(narrowFramedPassthroughCommands('atomcode')).toEqual(['/compact']);
     expect(narrowFramedPassthroughCommands('minimax')).toEqual([]);
     expect(narrowFramedPassthroughCommands('codex-app')).toEqual([]);
     expect(narrowFramedPassthroughCommands('dsh')).toEqual([]);
@@ -173,10 +173,10 @@ describe('Qoder CLI chat /compact routing & framed bare delivery', () => {
     expect(passthrough.has('/btw')).toBe(false);
     expect(passthrough.has('/custom-cmd')).toBe(false);
 
-    // Other no-raw CLIs remain empty.
-    expect(resolvePassthroughCommands(APP_ID, 'atomcode').size).toBe(0);
+    // Other no-raw CLIs without narrow framed passthrough remain empty.
     expect(resolvePassthroughCommands(APP_ID, 'minimax').size).toBe(0);
     expect(resolvePassthroughCommands(APP_ID, 'codex-app').size).toBe(0);
+    expect(resolvePassthroughCommands(APP_ID, 'dsh').size).toBe(0);
   });
 
   it('routes chat /compact (with or without instructions) as passthrough while keeping non-compact slash commands off passthrough', () => {
@@ -372,19 +372,19 @@ describe('Qoder CLI threshold & idle auto-compact support', () => {
     __testOnly_resetBotRegistry();
   });
 
-  it('enables supportsNativeAutoCompact and supportsNativeAutoCompactRuntime for qodercli without changing atomcode/minimax', () => {
+  it('enables supportsNativeAutoCompact and supportsNativeAutoCompactRuntime for qodercli without changing minimax/codex-app', () => {
     expect(supportsNativeAutoCompact('qodercli')).toBe(true);
     expect(supportsNativeAutoCompact('claude-code')).toBe(true);
     expect(supportsNativeAutoCompact('codex')).toBe(true);
-    expect(supportsNativeAutoCompact('atomcode')).toBe(false);
+    expect(supportsNativeAutoCompact('atomcode')).toBe(true);
     expect(supportsNativeAutoCompact('minimax')).toBe(false);
     expect(supportsNativeAutoCompact('codex-app')).toBe(false);
 
     for (const backendType of ['pty', 'tmux', 'hc', 'zmx', undefined]) {
       expect(supportsNativeAutoCompactRuntime('qodercli', backendType, false)).toBe(true);
     }
-    expect(supportsNativeAutoCompactRuntime('atomcode', 'pty', false)).toBe(false);
     expect(supportsNativeAutoCompactRuntime('minimax', 'tmux', false)).toBe(false);
+    expect(supportsNativeAutoCompactRuntime('codex-app', 'pty', false)).toBe(false);
   });
 
   it('evaluates autoCompactSnapshot.supportsCompact to true for qodercli (and false when bot-disabled or unsupported)', () => {
@@ -402,12 +402,12 @@ describe('Qoder CLI threshold & idle auto-compact support', () => {
     expect(autoCompactBlockers(remoteSnap)).toContain('remote_runner');
     expect(isAutoCompactEligible(remoteSnap)).toBe(false);
 
-    // AtomCode remains unsupported.
-    const atomDs = makeLiveSession('atomcode', { backendType: 'pty' });
-    const atomSnap = autoCompactSnapshot(atomDs);
-    expect(atomSnap.supportsCompact).toBe(false);
-    expect(autoCompactBlockers(atomSnap)).toContain('compact_unsupported');
-    expect(isAutoCompactEligible(atomSnap)).toBe(false);
+    // MiniMax remains unsupported.
+    const minimaxDs = makeLiveSession('minimax', { backendType: 'pty' });
+    const minimaxSnap = autoCompactSnapshot(minimaxDs);
+    expect(minimaxSnap.supportsCompact).toBe(false);
+    expect(autoCompactBlockers(minimaxSnap)).toContain('compact_unsupported');
+    expect(isAutoCompactEligible(minimaxSnap)).toBe(false);
 
     // Explicit bot blacklist disables qodercli auto-compact too.
     setupBot({ cliId: 'qodercli', disabledPassthroughCommands: ['/compact'] });
@@ -450,7 +450,7 @@ describe('Qoder CLI threshold & idle auto-compact support', () => {
       vcMeetingReceiver: false,
     })).toBe(false);
     expect(supportsIdleAutoCompact({
-      cliId: 'atomcode',
+      cliId: 'minimax',
       backendType: 'pty',
       codexRpcInput: false,
       adopted: false,
