@@ -210,16 +210,17 @@ function hasTraceSecretSegment(key: string): boolean {
 
 export function isTraceSecretKey(key: string): boolean {
   if (key.length > 128) return false;
-  // The shared classifier splits only on [-_] and its feature-key exemption is
-  // anchored to the exact `feature_key`/`featureKey` spelling; leading/trailing
-  // underscores from a raw assignment key (`_feature_key`, `__feature_key__`)
-  // would otherwise defeat it. Trim underscore wrappers only for that
-  // classification — segment normalization already ignores them, so secret
-  // families are unaffected.
-  const sharedKey = (key.includes('.') ? key.replace(/\./g, '_') : key).replace(/^_+|_+$/g, '');
+  // Normalize transport wrappers ONCE while preserving case: dotted paths become
+  // underscore separators and leading/trailing underscore wrappers are removed
+  // (`_ASPSESSIONIDQSTQBSCD_` -> `ASPSESSIONIDQSTQBSCD`). Segment normalization
+  // already ignores wrappers, but the case-sensitive canonical-ASP rule and the
+  // shared classifier's anchored feature-key exemption need the same inner
+  // spelling, otherwise a wrapper makes one rule see the key and another not.
+  const unwrapped = (key.includes('.') ? key.replace(/\./g, '_') : key).replace(/^_+|_+$/g, '');
   return sensitiveKey.test(key)
-    || isCanonicalAspSessionCookieName(key)
-    || isSecretIdentifier(sharedKey)
+    || sensitiveKey.test(unwrapped)
+    || isCanonicalAspSessionCookieName(unwrapped)
+    || isSecretIdentifier(unwrapped)
     || hasTraceSecretSegment(key);
 }
 

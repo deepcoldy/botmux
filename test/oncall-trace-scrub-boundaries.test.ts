@@ -246,6 +246,44 @@ describe('oncall-trace-scrub #4810 boundaries', () => {
       expect(siblingOut).not.toContain('SEC_V_9');
       expect(siblingOut).toContain('KEEP_V');
     });
+
+    it('unwraps underscore-wrapped canonical ASP names across raw, JSON, URL, and artifacts', () => {
+      // A wrapper must not make the case-sensitive canonical ASP rule miss while
+      // the segment/shared classifiers see the inner key (review R2 P2).
+      const wrappedKeys = ['_ASPSESSIONIDQSTQBSCD', '__ASPSESSIONIDQSTQBSCD__', 'ASPSESSIONIDQSTQBSCD_'];
+      for (const key of wrappedKeys) {
+        expect(isTraceSecretKey(key), `expected wrapped ASP key secret: ${key}`).toBe(true);
+      }
+
+      const secret = 'WRAP_SECRET_R3';
+      for (const key of wrappedKeys) {
+        const raw = `${key}=${secret}`;
+        const json = JSON.stringify({ [key]: secret });
+        const url = `https://example.test/p?a=1&${key}=${secret}&b=2`;
+        for (const input of [raw, json, url]) {
+          const out = scrubTraceArtifactText(input);
+          expect(out, `expected scrubbed: ${input}`).not.toContain(secret);
+        }
+      }
+
+      // Structured artifact encoder redacts the value via the same key classifier.
+      const artifact = encodeTraceArtifact({ schemaVersion: 1, kind: 'headers' }, {
+        headers: { _ASPSESSIONIDQSTQBSCD: secret, keep: 'PUBLIC_WRAP' },
+      });
+      expect(artifact).not.toContain(secret);
+      expect(artifact).toContain('PUBLIC_WRAP');
+      const parsed = JSON.parse(artifact) as { headers: Record<string, string> };
+      expect(parsed.headers._ASPSESSIONIDQSTQBSCD).toBe('<redacted>');
+
+      // Wrappers must not resurrect the ordinary-config / feature exemptions.
+      expect(isTraceSecretKey('_aspsessionidtimeout')).toBe(false);
+      expect(isTraceSecretKey('_feature_key')).toBe(false);
+
+      // The unwrapped classification also keeps the trace-owned `botmux_*`
+      // family reachable behind an underscore wrapper.
+      expect(isTraceSecretKey('_botmux_scrub_probe')).toBe(true);
+      expect(scrubTraceArtifactText('_botmux_scrub_probe=BOTMUX_WRAP_SECRET')).not.toContain('BOTMUX_WRAP_SECRET');
+    });
   });
 
   describe('2. Non-http(s) scheme URI userinfo credentials', () => {
