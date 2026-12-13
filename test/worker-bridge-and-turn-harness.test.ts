@@ -1037,7 +1037,9 @@ describe('worker fingerprint fallback and queue hold events', () => {
   it('keeps later expired marks after a queue-only rescue until the held head settles', () => {
     vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
     const T = Date.now();
-    const textA = '<user_message>queue only rescued head</user_message>';
+    // Whole-exact native enqueue intentionally survives the hold cap. Keep this
+    // fixture on the bounded soft-newline-residue path to exercise FIFO rescue.
+    const textA = '<user_message>queue only rescued head\nwith bounded native queue residue</user_message>';
     const textB = '<user_message>later expired user turn</user_message>';
     const dir = mkdtempSync(join(tmpdir(), 'bridge-queue-only-final-prune-'));
     tempDirs.push(dir);
@@ -1045,7 +1047,7 @@ describe('worker fingerprint fallback and queue hold events', () => {
     const targetB = join(dir, '55555555-5555-4555-8555-555555555555.jsonl');
     const queueA = {
       type: 'queue-operation', operation: 'enqueue', uuid: 'queue-a',
-      timestamp: new Date(T + 95_000).toISOString(), content: textA,
+      timestamp: new Date(T + 95_000).toISOString(), content: textA.replace(/\r?\n/g, lineBreak => `\\${lineBreak}`),
     };
     const userB = {
       type: 'user', uuid: 'u-b', timestamp: new Date(T + 95_000).toISOString(),
@@ -1088,7 +1090,9 @@ describe('worker fingerprint fallback and queue hold events', () => {
   it('settles a queue-only head whose hold cap expired before rescuing the next mark', () => {
     vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
     const T = Date.now();
-    const textA = '<user_message>queue only head beyond hold cap</user_message>';
+    // Use bounded residue rather than whole-exact acceptance, which is
+    // intentionally retained beyond the native queue hold cap.
+    const textA = '<user_message>queue only head beyond hold cap\nwith bounded native queue residue</user_message>';
     const textB = '<user_message>successor after capped queue head</user_message>';
     const dir = mkdtempSync(join(tmpdir(), 'bridge-capped-queue-only-'));
     tempDirs.push(dir);
@@ -1096,7 +1100,7 @@ describe('worker fingerprint fallback and queue hold events', () => {
     const targetB = join(dir, '55555555-5555-4555-8555-555555555555.jsonl');
     const queueA = {
       type: 'queue-operation', operation: 'enqueue', uuid: 'queue-cap-a',
-      timestamp: new Date(T + 95_000).toISOString(), content: textA,
+      timestamp: new Date(T + 95_000).toISOString(), content: textA.replace(/\r?\n/g, lineBreak => `\\${lineBreak}`),
     };
     const userB = {
       type: 'user', uuid: 'u-cap-b', timestamp: new Date(T + 95_000).toISOString(),

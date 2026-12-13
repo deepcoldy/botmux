@@ -115,6 +115,55 @@ describe('skill packs tab', () => {
     expect(forceDeleteCalls.length).toBe(1);
   });
 
+  it('sends an explicit clear when saving an emptied pack description', async () => {
+    const fetchMock = mockFetch((_url, init) => init?.method === 'PUT'
+      ? jsonRes(200, { ok: true })
+      : jsonRes(500, { error: 'unexpected_fetch' }));
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(SkillPacksTab, {
+        skills: [],
+        packs: [pack({ description: 'Oncall runbooks', revision: 7 })],
+        onRefresh: () => {},
+      }));
+    });
+
+    const edit = renderer.root.findByProps({ className: 'bd-button small' });
+    act(() => { edit.props.onClick(); });
+    const description = renderer.root.findByType('textarea');
+    expect(description.props.value).toBe('Oncall runbooks');
+    act(() => { description.props.onChange({ target: { value: '' } }); });
+    const form = renderer.root.findByType('form');
+    await act(async () => { form.props.onSubmit({ preventDefault: () => {} }); });
+    await flush();
+
+    const put = fetchMock.mock.calls.find(([url, init]) => url === '/api/skill-packs/p1' && init?.method === 'PUT');
+    expect(JSON.parse(String(put?.[1]?.body))).toMatchObject({ description: null, expectedRevision: 7 });
+  });
+
+  it('omits the description when a pack without one is saved unchanged', async () => {
+    const fetchMock = mockFetch((_url, init) => init?.method === 'PUT'
+      ? jsonRes(200, { ok: true })
+      : jsonRes(500, { error: 'unexpected_fetch' }));
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(SkillPacksTab, {
+        skills: [],
+        packs: [pack({ revision: 1 })],
+        onRefresh: () => {},
+      }));
+    });
+
+    const edit = renderer.root.findByProps({ className: 'bd-button small' });
+    act(() => { edit.props.onClick(); });
+    const form = renderer.root.findByType('form');
+    await act(async () => { form.props.onSubmit({ preventDefault: () => {} }); });
+    await flush();
+
+    const put = fetchMock.mock.calls.find(([url, init]) => url === '/api/skill-packs/p1' && init?.method === 'PUT');
+    expect(JSON.parse(String(put?.[1]?.body))).not.toHaveProperty('description');
+  });
+
   it('shows missing members in the editor and lets the user remove them', async () => {
     const fetchMock = mockFetch((_url, init) => init?.method === 'PUT'
       ? jsonRes(200, { ok: true })

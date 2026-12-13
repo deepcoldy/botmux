@@ -1937,11 +1937,22 @@ const WEEKDAY_MAP: Record<string, number> = {
 
 function parseTimeHM(s: string): { hour: number; minute: number; rest: string } | null {
   let m = s.match(/^(\d{1,2})[::：](\d{2})\s*(.*)/s);
-  if (m) return { hour: parseInt(m[1]), minute: parseInt(m[2]), rest: m[3] };
+  if (m) {
+    const hour = parseInt(m[1], 10);
+    const minute = parseInt(m[2], 10);
+    return hour <= 23 && minute <= 59 ? { hour, minute, rest: m[3] } : null;
+  }
   m = s.match(/^(\d{1,2})点(\d{1,2})分?\s*(.*)/s);
-  if (m) return { hour: parseInt(m[1]), minute: parseInt(m[2]), rest: m[3] };
+  if (m) {
+    const hour = parseInt(m[1], 10);
+    const minute = parseInt(m[2], 10);
+    return hour <= 23 && minute <= 59 ? { hour, minute, rest: m[3] } : null;
+  }
   m = s.match(/^(\d{1,2})点\s*(.*)/s);
-  if (m) return { hour: parseInt(m[1]), minute: 0, rest: m[2] };
+  if (m) {
+    const hour = parseInt(m[1], 10);
+    return hour <= 23 ? { hour, minute: 0, rest: m[2] } : null;
+  }
   return null;
 }
 
@@ -1953,14 +1964,20 @@ function parseChineseSchedule(input: string): { parsed: ParsedSchedule; rest: st
   let m = s.match(/^(?:每个?工作日|工作日每[天日])\s*(.*)/);
   if (m) {
     const t = parseTimeHM(m[1]);
-    if (t) return { parsed: cronPS(`${t.minute} ${t.hour} * * 1-5`, `工作日 ${t.hour}:${String(t.minute).padStart(2,'0')}`), rest: t.rest };
+    if (t) {
+      const parsed = validatedCronPS(`${t.minute} ${t.hour} * * 1-5`, `工作日 ${t.hour}:${String(t.minute).padStart(2,'0')}`);
+      if (parsed) return { parsed, rest: t.rest };
+    }
   }
 
   // 每天/每日 HH:MM
   m = s.match(/^每[天日]\s*(.*)/);
   if (m) {
     const t = parseTimeHM(m[1]);
-    if (t) return { parsed: cronPS(`${t.minute} ${t.hour} * * *`, `每天 ${t.hour}:${String(t.minute).padStart(2,'0')}`), rest: t.rest };
+    if (t) {
+      const parsed = validatedCronPS(`${t.minute} ${t.hour} * * *`, `每天 ${t.hour}:${String(t.minute).padStart(2,'0')}`);
+      if (parsed) return { parsed, rest: t.rest };
+    }
   }
 
   // 每周X HH:MM
@@ -1968,19 +1985,28 @@ function parseChineseSchedule(input: string): { parsed: ParsedSchedule; rest: st
   if (m) {
     const day = WEEKDAY_MAP[m[1]] ?? 1;
     const t = parseTimeHM(m[2]);
-    if (t) return { parsed: cronPS(`${t.minute} ${t.hour} * * ${day}`, `每周${m[1]} ${t.hour}:${String(t.minute).padStart(2,'0')}`), rest: t.rest };
+    if (t) {
+      const parsed = validatedCronPS(`${t.minute} ${t.hour} * * ${day}`, `每周${m[1]} ${t.hour}:${String(t.minute).padStart(2,'0')}`);
+      if (parsed) return { parsed, rest: t.rest };
+    }
   }
 
   // 每月X号 HH:MM
   m = s.match(/^每月(\d{1,2})[号日]\s*(.*)/);
   if (m) {
-    const dom = parseInt(m[1]);
+    const dom = parseInt(m[1], 10);
     const t = parseTimeHM(m[2]);
-    if (t) return { parsed: cronPS(`${t.minute} ${t.hour} ${dom} * *`, `每月${dom}号 ${t.hour}:${String(t.minute).padStart(2,'0')}`), rest: t.rest };
+    if (dom >= 1 && dom <= 31 && t) {
+      const parsed = validatedCronPS(`${t.minute} ${t.hour} ${dom} * *`, `每月${dom}号 ${t.hour}:${String(t.minute).padStart(2,'0')}`);
+      if (parsed) return { parsed, rest: t.rest };
+    }
   }
 
   const step = parseChineseCronStep(s);
-  if (step) return { parsed: cronPS(step.expr, step.display), rest: step.rest };
+  if (step) {
+    const parsed = validatedCronPS(step.expr, step.display);
+    if (parsed) return { parsed, rest: step.rest };
+  }
 
   // N分钟后
   m = s.match(/^(\d+)\s*分钟后\s*(.*)/);
@@ -2017,6 +2043,16 @@ function cronPS(expr: string, display: string): ParsedSchedule {
   return { kind: 'cron', expr, display };
 }
 
+function validatedCronPS(expr: string, display: string): ParsedSchedule | null {
+  try {
+    const job = new Cron(expr, { timezone: scheduleTimeZone() });
+    if (!job.nextRun()) return null;
+    return cronPS(expr, display);
+  } catch {
+    return null;
+  }
+}
+
 // ─── Public parser: arbitrary schedule string → ParsedSchedule ──────────────
 
 /**
@@ -2043,6 +2079,14 @@ export function parseSchedule(input: string): ParsedSchedule {
   let m = s.match(/^every\s+(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$/i);
   if (m) {
     const minutes = durationToMinutes(m[1], m[2]);
+    if (minutes <= 0) {
+      throw new Error(`invalid schedule '${input}': interval minutes must be a positive integer`);
+    }
+    // Reject steps so large that the next-run instant exceeds the Date range
+    // (e.g. `every 99999999d`); otherwise computeNextRun would throw RangeError.
+    if (!Number.isFinite(minutes) || Number.isNaN(new Date(Date.now() + minutes * 60_000).getTime())) {
+      throw new Error(`invalid schedule '${input}': interval is too large to compute a future run`);
+    }
     return { kind: 'interval', minutes, display: `every ${minutes}m` };
   }
 
@@ -2050,7 +2094,10 @@ export function parseSchedule(input: string): ParsedSchedule {
   const parts = s.split(/\s+/);
   if (parts.length === 5 && parts.every(p => /^[\d*\-,/]+$/.test(p))) {
     try {
-      new Cron(s);
+      const job = new Cron(s, { timezone: scheduleTimeZone() });
+      if (!job.nextRun()) {
+        throw new Error('expression never produces a future run');
+      }
       return { kind: 'cron', expr: s, display: s };
     } catch (err: any) {
       throw new Error(`invalid cron expression '${s}': ${err.message}`);
@@ -2212,9 +2259,12 @@ export function computeNextRun(parsed: ParsedSchedule, lastRunAt?: string): stri
   }
 
   if (parsed.kind === 'interval') {
-    if (!parsed.minutes) return null;
+    if (!parsed.minutes || !Number.isFinite(parsed.minutes)) return null;
     const base = lastRunAt ? new Date(lastRunAt).getTime() : now;
-    return new Date(base + parsed.minutes * 60_000).toISOString();
+    const next = new Date(base + parsed.minutes * 60_000);
+    // An absurd step (e.g. `every 99999999d`) overflows the Date range; treat
+    // it as "no computable next run" so callers reject rather than hit RangeError.
+    return Number.isNaN(next.getTime()) ? null : next.toISOString();
   }
 
   if (parsed.kind === 'cron') {
@@ -2981,6 +3031,9 @@ export function addTask(params: {
     nowMs: Date.now(),
   });
   const nextRunAt = computeNextRun(parsed) ?? undefined;
+  if (parsed.kind !== 'once' && nextRunAt === undefined) {
+    throw new Error(`invalid_schedule: cannot compute next run for '${params.schedule}'`);
+  }
   const executionPosition: ScheduleExecutionPosition = params.executionPosition
     ?? resultDelivery?.position
     ?? (params.deliver === 'new-topic'
@@ -3120,6 +3173,10 @@ export function commitDelegatedTask(input: {
     || (input.control.runScopes ?? []).length !== 0
     || input.control.selfManage !== false
   ))) throw new Error('delegated_schedule_controller_binding_invalid');
+  const nextRunAt = computeNextRun(parsed) ?? undefined;
+  if (parsed.kind !== 'once' && nextRunAt === undefined) {
+    throw new Error(`invalid_schedule: cannot compute next run for '${params.schedule}'`);
+  }
   const createdAt = new Date().toISOString();
   const task: ScheduledTask = {
     id: params.id,
@@ -3149,7 +3206,7 @@ export function commitDelegatedTask(input: {
     ownerUnionId: undefined,
     enabled: true,
     createdAt,
-    nextRunAt: computeNextRun(parsed) ?? undefined,
+    nextRunAt,
     repeat: params.repeat,
     deliver: 'origin',
     silent: params.silent === true ? true : undefined,
@@ -3850,7 +3907,13 @@ export function updateTask(
   } catch { return { ok: false, error: 'invalid_calendar_day_type' }; }
   if (calendar) {
     try {
-      const effectiveParsed = updates.schedule !== undefined ? parseSchedule(updates.schedule) : task.parsed;
+      // Mirror the main schedule branch's trim-aware change test: the Dashboard
+      // submits schedule together with calendar on every edit, so an unchanged
+      // legacy invalid schedule must not be re-parsed and block unrelated edits.
+      let effectiveParsed = task.parsed;
+      if (updates.schedule !== undefined && updates.schedule.trim() !== task.schedule.trim()) {
+        effectiveParsed = parseSchedule(updates.schedule);
+      }
       if (effectiveParsed.kind === 'once') return { ok: false, error: 'calendar_once_unsupported' };
     } catch (error) {
       return { ok: false, error: `invalid_schedule: ${error instanceof Error ? error.message : String(error)}` };
@@ -4038,7 +4101,10 @@ export function updateTask(
   }
 
   // Re-parse + recompute next run when the schedule expression changes.
-  if (updates.schedule !== undefined && updates.schedule !== task.schedule) {
+  // Compare trimmed forms: a legacy row may carry surrounding whitespace while
+  // the PATCH route trims the incoming value; otherwise an unchanged schedule
+  // would look "changed" and the new guard would block unrelated field edits.
+  if (updates.schedule !== undefined && updates.schedule.trim() !== task.schedule.trim()) {
     let parsed: ParsedSchedule;
     try {
       parsed = parseSchedule(updates.schedule);
@@ -4063,9 +4129,12 @@ export function updateTask(
       && Date.parse(parsed.runAt) > Date.parse(task.untilDone.deadline)) {
       return { ok: false, error: 'until_done_deadline_before_first_run' };
     }
+    const next = computeNextRun(parsed);
+    if (parsed.kind !== 'once' && next === null) {
+      return { ok: false, error: `invalid_schedule: cannot compute next run for '${updates.schedule}'` };
+    }
     patch.schedule = updates.schedule;
     patch.parsed = parsed;
-    const next = computeNextRun(parsed);
     patch.nextRunAt = next ?? undefined;
     patch.manualRunRequested = undefined;
   }

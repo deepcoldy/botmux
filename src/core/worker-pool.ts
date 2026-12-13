@@ -19,13 +19,15 @@ import { executionCapacitySubjectDriver, executionCapacitySubjectDrivers, execut
 import {
   admitExecutionCapacity, dequeueExecutionCapacity, markExecutionCapacityDispatch,
   flushExecutionCapacityTerminals, type ExecutionCapacityState,
-  markExecutionCapacitySpawn, failExecutionCapacityStart, observeExecutionCapacityInput,
+  markExecutionCapacitySpawn, failExecutionCapacityStart, deferExecutionCapacityStart, observeExecutionCapacityInput,
   settleExecutionCapacityTurn, observeExecutionCapacityScreen, reconcileExecutionCapacity,
-  releaseExecutionCapacityAfterTeardown, seedExistingExecutionCapacity, cancelWaitingExecutionCapacity,
+  releaseExecutionCapacityAfterTeardown, releaseExecutionCapacityAfterSuspend, seedExistingExecutionCapacity, cancelWaitingExecutionCapacity,
   claimExecutionCapacityQueueNotice, finishExecutionCapacityQueueNotice, executionCapacityTrustedCaller, type CapacityRequest,
   executionCapacityRecoveryReceipt, refreshExecutionCapacityCloseReceipt, beginExecutionCapacityRecovery, bindExecutionCapacityWorker, assertExecutionCapacityDispatch, type ExecutionCapacityRecoveryReceipt,
 } from '../services/execution-capacity.js';
 import { guidanceQueueSnapshot } from '../utils/duty-steering.js';
+import { prepareExecutionCapacityObservation, reconcileExecutionCapacityObserverWorkerLoss, assertExecutionCapacityObservation, confirmExecutionCapacityObservation, commitExecutionCapacityObservationAliases,
+  type ExecutionCapacityObservationReceipt } from '../services/execution-capacity-observer.js';
 import { recordSessionTurnReplies } from '../services/session-turns.js';
 import { recordGuidanceSteerSuccessor, recordLateGuidanceFailure, recordLateGuidanceFinal, recordSteeredGuidanceFailure, recordSteeredGuidanceFinal } from '../services/private-guidance.js';
 import { dutyStreamingCardSuppressed, isDutyOwnerTurn, isDutyTurn } from '../utils/duty-turn.js';
@@ -374,6 +376,7 @@ import { stuckCardFallbackText, stuckCardInitiatorOpenId, stuckCardPostErrorMean
 import { sandboxNamespaceNotice } from './system-bwrap-notice.js';
 import { settleCodexAppBtwQuota } from '../services/codex-app-btw-quota.js';
 import { claudeJsonlPathForSession } from '../adapters/cli/claude-code.js';
+import { proveClaudePtyTerminal, type ClaudePtyTerminalProof } from '../services/claude-pty-capacity-recovery.js';
 import { findUniqueClaudeSessionByCwd } from './session-discovery.js';
 import {
   buildBtwReplyCard,
@@ -17096,7 +17099,7 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
   }
   if (suspendedCapacity?.token && suspendedReceipt) {
     const { token, workerGeneration } = suspendedCapacity;
-    w.once('exit', () => observeCapacity(ds, () => releaseExecutionCapacityAfterTeardown(
+    w.once('exit', () => observeCapacity(ds, () => releaseExecutionCapacityAfterSuspend(
       ds.larkAppId, ds.session.sessionId, workerGeneration, token, suspendedReceipt)));
   }
   // The daemon verifier already proved the exact backing absent. IPC cleanup
@@ -24184,10 +24187,30 @@ export function applyFailedTurnRewindResult(
   }
 }
 
-interface ExecutionCapacityReceipt { token: string; requestId: string; ownerEpoch?: string }
+interface ExecutionCapacityReceipt { token: string; requestId: string; ownerEpoch?: string; dequeued?: CapacityRequest }
+function queuedExecutionAllowed(appId: string, row: DaemonSession['session'], request: CapacityRequest): boolean {
+  const caller = executionCapacityTrustedCaller(request);
+  return canTalk(appId, row.chatId, row.creatorOpenId, undefined, undefined, row.chatType)
+    && (!caller || canTalk(appId, row.chatId, caller.requestUserOpenId, undefined, caller.requestUserUnionId, row.chatType));
+}
 const executionCapacityOwnerReceipts = new WeakMap<DaemonSession, { token: string; ownerEpoch?: string }>();
+const executionCapacityPendingObservers = new WeakMap<DaemonSession, {
+  receipt: ExecutionCapacityObservationReceipt; worker: ChildProcess; generation: number;
+  retry?: ReturnType<typeof setTimeout>;
+}>();
+function discardPendingCapacityObserver(ds: DaemonSession, worker?: ChildProcess): void {
+  const pending = executionCapacityPendingObservers.get(ds);
+  if (!pending || (worker && pending.worker !== worker)) return;
+  if (pending.retry) clearTimeout(pending.retry);
+  executionCapacityPendingObservers.delete(ds);
+  // These callbacks were captured before physical ownership was confirmed.
+  // They have no authority after that observer is gone or superseded.
+  executionCapacityObservations.delete(ds);
+}
 const executionCapacitySessionOwners = new Map<string, DaemonSession>();
 const executionCapacityWaiterOptions = new Map<string, ForkWorkerOptions>();
+const executionCapacityWaiterKey = (ds: DaemonSession, requestId: string): string =>
+  JSON.stringify([ds.larkAppId, ds.session.sessionId, requestId]);
 const executionCapacityObservations = new Map<DaemonSession, Array<{ token: string; ownerEpoch?: string; observe: (ownerEpoch?: string) => unknown }>>();
 /** Test carrier: detached metadata only, never called by a runtime hot path. */
 export function __testOnly_executionCapacityRuntimeMetadata() {
@@ -24245,28 +24268,51 @@ function executionPolicyFor(appId: string) {
   return resolveExecutionConcurrencyPolicy(readGlobalConfig().executionConcurrency, botExecutionConcurrency);
 }
 const executionCapacityPublished = new WeakMap<DaemonSession, string>();
-function refreshExecutionCapacityOwner(ds: DaemonSession): void {
+function refreshExecutionCapacityOwner(ds: DaemonSession, records?: ExecutionCapacityState['records']): void {
   const id = ds.session.sessionId;
   if (executionCapacitySessionOwners.get(id) !== ds) return;
-  const record = sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[id];
-  if (record?.token || record?.pending.length || executionCapacityObservations.get(ds)?.length) return;
-  executionCapacitySessionOwners.delete(id);
+  const record = records ? records[id] : sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[id];
+  // An earlier cancellation can be followed by a fresh admission before
+  // housekeeping. Drop only the old carriers, never the new live owner.
+  if (!record?.token && !record?.pending.length && !executionCapacityObservations.get(ds)?.length) {
+    executionCapacitySessionOwners.delete(id);
+  }
+  if (!executionCapacityWaiterOptions.size && !executionCapacityAdoptWaiters.size) return;
+  const live = new Set([...(record?.pending ?? []), ...(record?.inFlight ?? [])].map(request => request.id));
   for (const request of [...(record?.history ?? [])]) {
-    executionCapacityWaiterOptions.delete(request.id);
+    if (live.has(request.id)) continue;
+    const options = executionCapacityWaiterOptions.get(executionCapacityWaiterKey(ds, request.id));
+    executionCapacityWaiterOptions.delete(executionCapacityWaiterKey(ds, request.id));
     executionCapacityAdoptWaiters.delete(`${id}:${request.id}`);
+    // A queued fork may terminate without ever re-entering forkWorker (human
+    // cancellation, revoked permission, deadline). Settle the original caller,
+    // after deleting the carrier so re-entrant ticks cannot notify it twice.
+    if (options && request.state === 'terminal'
+      && (request.outcome === 'cancelled' || request.outcome === 'rejected')) {
+      try { options.onAdmission?.('rejected'); }
+      catch (error) { logger.warn(`[${tag(ds)}] Queued admission terminal callback failed: ${String(error)}`); }
+      try { options.onDeferredLaunchFailed?.(request.turnId, new Error(request.terminalReason ?? `capacity_request_${request.outcome}`)); }
+      catch (error) { logger.warn(`[${tag(ds)}] Queued launch terminal callback failed: ${String(error)}`); }
+    }
   }
 }
 function publishExecutionCapacity(ds: DaemonSession): void {
+  refreshExecutionCapacityOwner(ds);
+  publishExecutionCapacityProjection(ds);
+}
+function publishExecutionCapacityProjection(ds: DaemonSession): void {
   const fresh = sessionStore.getOwnedSession(ds.session.sessionId);
   if (fresh) ds.session.executionCapacity = fresh.executionCapacity;
   const value = JSON.stringify(ds.session.executionCapacity ?? null);
-  refreshExecutionCapacityOwner(ds);
   if (executionCapacityPublished.get(ds) === value) return;
   executionCapacityPublished.set(ds, value);
   dashboardEventBus.publish({ type: 'session.update', body: { sessionId: ds.session.sessionId,
     patch: { executionCapacity: ds.session.executionCapacity ?? null } } });
 }
 function flushCapacityObservations(ds: DaemonSession): void {
+  // Startup screen/terminal IPC may precede the proven physical binding. Keep
+  // its original ordering until capacity has accepted this observer generation.
+  if (executionCapacityPendingObservers.has(ds)) return;
   const pending = executionCapacityObservations.get(ds);
   if (!pending) return;
   try {
@@ -24287,7 +24333,7 @@ function flushCapacityObservations(ds: DaemonSession): void {
   }
 }
 function observeCapacity(ds: DaemonSession, observe: (ownerEpoch?: string) => unknown): void {
-  const owner = executionCapacityOwnerReceipts.get(ds);
+  const owner = executionCapacityPendingObservers.get(ds)?.receipt.recovery ?? executionCapacityOwnerReceipts.get(ds);
   const token = owner?.token ?? ds.session.executionCapacity?.token;
   if (!token) return;
   const pending = executionCapacityObservations.get(ds) ?? [];
@@ -24372,7 +24418,8 @@ export function reconcileExecutionCapacityBeforeRestore(sessions: Session[]): vo
     const fence = beginExecutionCapacityRecovery(appId, record.sessionId, snapshot, DAEMON_BOOT_ID);
     if (!fence) continue; // Another owner advanced the same token; retain it.
     let proof: 'absent' | 'live' | 'unknown' = !fence.staleSnapshot && !fence.spawnAttempted && fence.preparedOnly ? 'absent' : 'unknown';
-    let kind: 'never_spawned' | 'backing_absent' | 'unknown' = proof === 'absent' ? 'never_spawned' : 'unknown';
+    let kind: 'never_spawned' | 'backing_absent' | 'pty_terminal' | 'unknown' = proof === 'absent' ? 'never_spawned' : 'unknown';
+    let ptyTerminal: ClaudePtyTerminalProof | undefined;
     if (proof === 'unknown' && !fence.staleSnapshot && fence.workerPid && fence.workerProcStart && session) {
       const birth = readWorkerProcessStart(fence.workerPid);
       if (birth === fence.workerProcStart) proof = 'live';
@@ -24380,9 +24427,20 @@ export function reconcileExecutionCapacityBeforeRestore(sessions: Session[]): vo
         const backing = probePersistentBackendTarget(target);
         proof = backing === 'exists' ? 'live' : backing === 'missing' && !defaultPidLiveness(fence.workerPid) ? 'absent' : 'unknown';
         if (proof === 'absent') kind = 'backing_absent';
+      } else if (birth === undefined && !target && !defaultPidLiveness(fence.workerPid)
+        && !findActiveBySessionId(session.sessionId)?.worker && retiringWorkersForSession(session.sessionId).length === 0) {
+        const current = sessionStore.getOwnedSession(session.sessionId);
+        const currentRecord = sessionStore.readExecutionCapacityState(appId)?.records[session.sessionId];
+        if (current && currentRecord) ptyTerminal = proveClaudePtyTerminal(current, currentRecord);
+        // Recheck after filesystem observation; PID reuse or a live worker is
+        // inconclusive and must retain the reservation.
+        if (ptyTerminal && readWorkerProcessStart(fence.workerPid) === undefined && !defaultPidLiveness(fence.workerPid)
+          && !findActiveBySessionId(session.sessionId)?.worker && retiringWorkersForSession(session.sessionId).length === 0) {
+          proof = 'absent'; kind = 'pty_terminal';
+        }
       }
     }
-    reconcileExecutionCapacity(appId, record.sessionId, proof, DAEMON_BOOT_ID, fence.token, { receipt: fence, kind });
+    reconcileExecutionCapacity(appId, record.sessionId, proof, DAEMON_BOOT_ID, fence.token, { receipt: fence, kind, ptyTerminal });
     const cached = sessionStore.getOwnedSession(record.sessionId);
     if (session && cached) session.executionCapacity = cached.executionCapacity;
   }
@@ -24492,11 +24550,7 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
           return !!ds?.worker && !ds.worker.killed && ds.workerReady === true;
         },
         allowedSubject: (record, request) => executionCapacitySubjectDriver(record.sessionId)?.allowed(request) ?? true,
-        allowed: (row, request) => {
-          const caller = executionCapacityTrustedCaller(request);
-          return canTalk(appId, row.chatId, row.creatorOpenId, undefined, undefined, row.chatType)
-            && (!caller || canTalk(appId, row.chatId, caller.requestUserOpenId, undefined, caller.requestUserUnionId, row.chatType));
-        },
+        allowed: (row, request) => queuedExecutionAllowed(appId, row, request),
       });
         if (!selected) break;
         admissions.push(selected);
@@ -24518,7 +24572,13 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
         if (notice) notices.push({ ds, notice });
       }
     });
-    for (const ds of executionCapacitySessionOwners.values()) if (ds.larkAppId === appId) publishExecutionCapacity(ds);
+    // Housekeeping has committed. Prune runtime owners from that one snapshot
+    // before publishing anything that could invoke a subscriber/new admission.
+    // A per-owner fresh read here repeatedly decoded the entire queued payload
+    // ledger, making a saturated Bot tick quadratic in its waiting population.
+    const owners = [...executionCapacitySessionOwners.values()].filter(ds => ds.larkAppId === appId);
+    for (const ds of owners) refreshExecutionCapacityOwner(ds, terminalRecords);
+    for (const ds of owners) publishExecutionCapacityProjection(ds);
     for (const { ds, notice } of notices) notifyExecutionCapacityQueue(ds, notice);
     for (const { driver, reason } of rejectedSubjects) driver.rejected?.(reason);
     // The reservation batch is committed before any external spawn/IPC/send.
@@ -24540,9 +24600,22 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
           sessionStore.updateSession(ds.session);
         }
         if (ds.worker && !ds.worker.killed && request.payload.content.length > 0) {
-          const accepted = sendWorkerInputUnmetered(ds, request.payload, request.turnId, {
-            ...request.inputOptions, dispatchAttempt: request.dispatchAttempt, trustedCaller,
-          }, receipt);
+          const key = executionCapacityWaiterKey(ds, request.id);
+          const waiter = executionCapacityWaiterOptions.get(key);
+          executionCapacityWaiterOptions.delete(key);
+          let accepted = false;
+          try {
+            accepted = sendWorkerInputUnmetered(ds, request.payload, request.turnId, {
+              ...request.inputOptions, dispatchAttempt: request.dispatchAttempt, trustedCaller,
+            }, receipt);
+          } finally {
+            try { waiter?.onAdmission?.(accepted ? 'accepted' : 'rejected'); }
+            catch (error) { logger.warn(`[${tag(ds)}] Queued input callback failed: ${String(error)}`); }
+            if (!accepted) {
+              try { waiter?.onDeferredLaunchFailed?.(request.turnId, new Error('capacity_input_rejected')); }
+              catch (error) { logger.warn(`[${tag(ds)}] Queued input rejection callback failed: ${String(error)}`); }
+            }
+          }
           if (!accepted) failExecutionCapacityStart(appId, selected.sessionId, selected.token, 'capacity_input_rejected', selected.ownerEpoch);
         } else if (ds.adoptedFrom) {
           const options = executionCapacityAdoptWaiters.get(`${ds.session.sessionId}:${request.id}`) ?? request.adoptOptions ?? {};
@@ -24551,8 +24624,9 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
             atMostOnce: options.atMostOnce ?? request.inputOptions?.atMostOnce,
             trustedCaller }, receipt);
         } else {
-          const options: ForkWorkerOptions = executionCapacityWaiterOptions.get(request.id) ?? request.forkOptions ?? {};
-          executionCapacityWaiterOptions.delete(request.id);
+          const options: ForkWorkerOptions = executionCapacityWaiterOptions.get(executionCapacityWaiterKey(ds, request.id)) ?? request.forkOptions ?? {};
+          // Keep the original callbacks while a resource refusal returns this
+          // exact input to the durable queue; do not retain nested fork wrappers.
           const resume: Exclude<ForkResumeOrTurnId, boolean | string> = typeof request.resume === 'object' && request.resume !== null
             ? request.resume : { resume: typeof request.resume === 'boolean' ? request.resume
               : request.resume === undefined ? ds.hasHistory : false };
@@ -24591,7 +24665,8 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
           try {
             const accepted = forkWorker(ds, request.payload, { ...resume, turnId: request.turnId,
               dispatchAttempt: request.dispatchAttempt, atMostOnce: resume.atMostOnce ?? request.inputOptions?.atMostOnce,
-              trustedCaller }, { ...options, executionCapacityReceipt: receipt, onAdmission: onCapacityForkAdmission });
+              trustedCaller }, { ...options, executionCapacityReceipt: { ...receipt, dequeued: request },
+                onAdmission: onCapacityForkAdmission, onDeferredLaunchFailed: (_id, error) => reportFailure(error) });
             if (!accepted && capacityForkAdmission !== 'deferred') reportFailure();
           } catch (error) {
             reportFailure(error);
@@ -26180,6 +26255,8 @@ export interface WorkerAdmissionBlockedNotice {
 export type ForkWorkerOptions = {
   /** Internal: an already committed executing-session reservation. */
   executionCapacityReceipt?: ExecutionCapacityReceipt;
+  /** Internal: observation of an already submitted physical execution. */
+  executionCapacityObservation?: ExecutionCapacityObservationReceipt;
   /** A terminal cold wake protects this duration while the browser loads and
    * opens its first authorized WebSocket. Carried through deferred fork retries
    * and consumed only if the actual worker attaches before the request settles. */
@@ -26787,16 +26864,21 @@ export function forkWorker(
     const accepted = forkWorkerAdmitted(ds, promptInput, resumeOrTurnId, { ...opts, executionCapacityReceipt: receipt,
       onAdmission: value => {
         admission = value;
+        if (value !== 'deferred') executionCapacityWaiterOptions.delete(executionCapacityWaiterKey(ds, receipt.requestId));
         if (value === 'rejected') failStart('capacity_fork_rejected');
         opts.onAdmission?.(value);
       } });
-    // A deferral retains its exact reservation for the existing continuation.
+    // A deferral retains either its reservation or its exact durable queue input.
     // A false refusal without a callback must still settle the held receipt;
     // failExecutionCapacityStart keeps attempted spawns conservative.
-    if (!accepted && admission !== 'deferred' && admission !== 'rejected') failStart('capacity_fork_rejected');
+    if (!accepted && admission !== 'deferred' && admission !== 'rejected') {
+      executionCapacityWaiterOptions.delete(executionCapacityWaiterKey(ds, receipt.requestId));
+      failStart('capacity_fork_rejected');
+    }
     settleWithoutCallback(accepted);
     return accepted;
   } catch (error) {
+    executionCapacityWaiterOptions.delete(executionCapacityWaiterKey(ds, receipt.requestId));
     failStart(`capacity_start_failed: ${String(error)}`);
     settleWithoutCallback(false);
     throw error;
@@ -26850,7 +26932,28 @@ function forkWorkerAdmitted(
   }
 
   const bot = getBot(ds.larkAppId);
-  if (!opts.executionCapacityReceipt) {
+  if (!opts.executionCapacityReceipt && !opts.executionCapacityObservation
+    && opts.reattachLiveBackend && promptInput === '' && resumeOrTurnId === true
+    && !opts.deploymentContinuation && !ds.worker && !ds.pendingRawInput && !ds.session.queued) {
+    const controller = controllerForSession(ds, true);
+    if (controller) reconcileExecutionCapacityObserverWorkerLoss({ botId: ds.larkAppId,
+      sessionId: ds.session.sessionId, bootId: DAEMON_BOOT_ID, controller });
+    const receipt = controller && prepareExecutionCapacityObservation({ botId: ds.larkAppId,
+      sessionId: ds.session.sessionId, bootId: DAEMON_BOOT_ID, contracts: controller.store });
+    if (receipt) return forkWorker(ds, promptInput, resumeOrTurnId, { ...opts, executionCapacityObservation: receipt });
+  }
+  if (opts.executionCapacityObservation) {
+    const controller = controllerForSession(ds, true);
+    if (!controller || promptInput !== '' || resumeOrTurnId !== true || ds.worker
+      || !opts.reattachLiveBackend || opts.deploymentContinuation || ds.pendingRawInput || ds.session.queued) {
+      opts.onAdmission?.('rejected'); return false;
+    }
+    assertExecutionCapacityObservation({ botId: ds.larkAppId, sessionId: ds.session.sessionId,
+      receipt: opts.executionCapacityObservation, contracts: controller.store });
+    commitExecutionCapacityObservationAliases({ botId: ds.larkAppId, sessionId: ds.session.sessionId,
+      receipt: opts.executionCapacityObservation, contracts: controller.store });
+  }
+  if (!opts.executionCapacityReceipt && !opts.executionCapacityObservation) {
     const turn = protectedHttpEgressForkTurn(resumeOrTurnId);
     const request = capacityRequestFor(ds, promptInput, turn.turnId, 'fork');
     request.dispatchAttempt = turn.dispatchAttempt;
@@ -26868,11 +26971,12 @@ function forkWorkerAdmitted(
       return false;
     }
     if (admission && admission.kind !== 'dispatch') {
-      if (admission.kind === 'waiting') executionCapacityWaiterOptions.set(request.id, opts);
+      if (admission.kind === 'waiting') executionCapacityWaiterOptions.set(executionCapacityWaiterKey(ds, request.id), opts);
       opts.onAdmission?.('deferred');
       return true; // Exact input/identity is committed before callers clear buffers.
     }
     if (admission?.kind === 'dispatch') {
+      executionCapacityWaiterOptions.set(executionCapacityWaiterKey(ds, request.id), opts);
       const forkTurn = turn.turnId || request.payload.content.length === 0 ? resumeOrTurnId
         : typeof resumeOrTurnId === 'object' && resumeOrTurnId !== null
           ? { ...resumeOrTurnId, turnId: request.turnId }
@@ -27624,6 +27728,21 @@ function forkWorkerPrepared(
     return true;
   }
 
+  // A device freeze or asynchronous preparation can outlive the original
+  // deadline and permissions even though the queue already reserved a slot.
+  const queued = opts.executionCapacityReceipt;
+  if (queued?.dequeued) {
+    const row = sessionStore.getSessionFresh(ds.session.sessionId);
+    const reason = Date.now() - queued.dequeued.admittedAt >= executionPolicyFor(ds.larkAppId).maxWaitMs
+      ? 'capacity_wait_expired' : !row || row.status !== 'active' || !queuedExecutionAllowed(ds.larkAppId, row, queued.dequeued)
+        ? 'permission_revoked' : undefined;
+    if (reason) {
+      failExecutionCapacityStart(ds.larkAppId, ds.session.sessionId, queued.token, reason, queued.ownerEpoch);
+      reportAdmission('rejected');
+      return false;
+    }
+  }
+
   // Central quarantine guard — the single source of truth for the tail-only
   // restore quarantine invariant (documented on resolveQuarantinedForkPlan). Runs
   // before ANY prompt derivation or session mutation so a refusal is side-effect
@@ -27684,6 +27803,18 @@ function forkWorkerPrepared(
     const receipt = Object.freeze({ ...opts.executionCapacityReceipt });
     const previousBeforeIpc = onIpcDispatchAttempted;
     onIpcDispatchAttempted = () => withExecutionCapacityIpcBarrier(ds, receipt, previousBeforeIpc);
+  }
+  if (opts.executionCapacityObservation) {
+    const receipt = opts.executionCapacityObservation;
+    onIpcDispatchAttempted = () => {
+      const controller = controllerForSession(ds);
+      if (!controller || ds.initConfig?.prompt !== '' || ds.initConfig.turnId
+        || ds.initConfig.promptCodexAppInput || ds.initConfig.queuedActivationToken) {
+        throw new Error('execution capacity observer init must contain no input');
+      }
+      assertExecutionCapacityObservation({ botId: ds.larkAppId, sessionId: ds.session.sessionId,
+        receipt, contracts: controller.store });
+    };
   }
   if (prompt.length > 0) cancelDeploymentContinuation(ds.session, previous => sessionStore.updateDeploymentContinuation(ds.session, previous));
   const initTrustedCaller = promptPayload.trustedCaller
@@ -27889,6 +28020,23 @@ function forkWorkerPrepared(
         + `${error instanceof Error ? error.message : String(error)}`,
       ));
     };
+    const receipt = opts.executionCapacityReceipt;
+    if (receipt && deferExecutionCapacityStart(ds.larkAppId, ds.session.sessionId, receipt, Date.now(), 30_000,
+      executionPolicyFor(ds.larkAppId).maxQueuedSessions)) {
+      // Memory pressure is transient. The shared timer retries with normal
+      // permission/closed-session/timeout checks; no recursive retry or input loss.
+      logger.warn(`[${tag(ds)}] Memory admission deferred; exact input retained for bounded retry: ${admission.reasons.join('; ')}`);
+      // Post-commit presentation/caller failures cannot turn retained work
+      // into a terminal launch failure while it is still queued for retry.
+      try {
+        recordMemoryWaiting(ds, initTurnId);
+        publishExecutionCapacity(ds);
+        publishWaitingStateChange(ds);
+      } catch (error) { logger.warn(`[${tag(ds)}] Memory deferral publication failed: ${String(error)}`); }
+      try { reportAdmission('deferred'); }
+      catch (error) { logger.warn(`[${tag(ds)}] Memory deferral callback failed: ${String(error)}`); }
+      return true;
+    }
     const tier = tierWorkerAdmission(admission);
     // Marginal band (memory dimension only, shortfall ≤10%) and this is not
     // already the single allowed re-entry: reclaim idle workers under the same
@@ -28342,7 +28490,7 @@ function forkWorkerPrepared(
   // $HOME, and pinning that would let a sibling bot inherit $HOME (launch in the home
   // dir with no repo context) instead of getting its own repo card. Compared via
   // realpath so a symlinked/aliased $HOME is excluded too, not just the literal string.
-  if (!ds.session.workingDir && cwd === rawCwd && !resolvesToHome(cwd)) {
+  if (!opts.executionCapacityObservation && !ds.session.workingDir && cwd === rawCwd && !resolvesToHome(cwd)) {
     ds.session.workingDir = cwd;
     sessionStore.updateSession(ds.session);
   }
@@ -28746,6 +28894,13 @@ function forkWorkerPrepared(
 
   // Node: fork `dist/worker.js`. Standalone binary: re-exec THIS binary with the
   // hidden `__worker` subcommand over the same IPC channel (see self-spawn.ts).
+  if (opts.executionCapacityObservation) {
+    const controller = controllerForSession(ds);
+    if (!controller || prompt !== '' || promptPayload.codexAppInput || initAttributionTurnId
+      || queuedActivationToken || !resume || ds.worker) throw new Error('execution capacity observer cannot spawn an input');
+    assertExecutionCapacityObservation({ botId: ds.larkAppId, sessionId: ds.session.sessionId,
+      receipt: opts.executionCapacityObservation, contracts: controller.store });
+  }
   if (opts.executionCapacityReceipt) markExecutionCapacitySpawn(ds.larkAppId, ds.session.sessionId,
     opts.executionCapacityReceipt.token, ds.workerGeneration ?? ds.session.workerGeneration ?? 0, opts.executionCapacityReceipt.ownerEpoch);
   worker = (workerSpawnerImpl ?? spawnWorker)({
@@ -28789,6 +28944,7 @@ function forkWorkerPrepared(
   // the unhandled event crashes the daemon. It also happens before worker IPC
   // exists, so this daemon-side branch must be the user-visible fallback.
   worker.on('error', (err) => {
+    discardPendingCapacityObserver(ds, worker);
     const reason = (err as Error)?.message ?? String(err);
     if (isRetiredWorkerIpcError(ds, worker, err)) {
       logger.warn(`[${t}] Late IPC error from retiring worker: ${reason}`);
@@ -28893,6 +29049,11 @@ function forkWorkerPrepared(
     ...internalTaskWorkerInitFlags(ds),
     ...(botCfg.internalTaskExecution?.enabled ? { internalParentWaitEnabled: true as const } : {}),
     sessionTmpRoot: pinSessionTempRoot(ds, opts.reattachLiveBackend === true || isSharedAdoptSession(ds)),
+    ...(opts.executionCapacityObservation ? { executionCapacityObservation: {
+      identity: opts.executionCapacityObservation.identity, target: opts.executionCapacityObservation.target,
+      observationInputs: opts.executionCapacityObservation.observationInputs,
+      observationTranscript: opts.executionCapacityObservation.observationTranscript,
+    } } : {}),
     sessionId: ds.session.sessionId,
     ...(ds.triggerEnv ? { triggerEnv: ds.triggerEnv } : {}),
     sessionTag: ds.session.sessionTag ? structuredClone(ds.session.sessionTag) : undefined,
@@ -29254,6 +29415,12 @@ function forkWorkerPrepared(
     ...(ds.session.runnerBuildId ? { persistedRunnerBuildId: ds.session.runnerBuildId } : {}),
     ...(restartAttemptId ? { restartAttemptId } : {}),
   };
+  if (opts.executionCapacityObservation) {
+    initMsg.startupCommands = undefined;
+    initMsg.initialNativeRename = undefined;
+    initMsg.nativeSessionTitle = undefined;
+    initMsg.nativeSessionTitlePrompt = undefined;
+  }
   // A persisted port from an older ZMX implementation must never revive the
   // removed Web TUI or get forwarded as a preferred listen port. The worker
   // will signal lifecycle readiness with port=0 instead.
@@ -29321,6 +29488,13 @@ function forkWorkerPrepared(
   // refork, restore, cold resume, queued activation — clears it exactly once.
   ds.cliReady = false;
   ds.worker = worker;
+  discardPendingCapacityObserver(ds);
+  if (opts.executionCapacityObservation) {
+    // Retired observer frames cannot acquire this successor's generation.
+    executionCapacityObservations.delete(ds);
+    executionCapacityPendingObservers.set(ds, { receipt: opts.executionCapacityObservation, worker, generation: workerGeneration });
+    executionCapacitySessionOwners.set(ds.session.sessionId, ds);
+  }
   // Arm before any attach-side cap trigger. Consuming the request here covers
   // both a direct retry and an earlier ordinary request that won a coalesced
   // replay; cancelled/timed-out terminal requests have no intent left to apply.
@@ -33169,13 +33343,27 @@ function setupWorkerHandlers(
             logger.warn(`[${t}] Native program-status relay checkpoint could not be saved: ${String(error)}`);
           }
         }
-        const restoreLaunchFence = (): void => {
+        const proofCoversSpawn = (spawnGen: number | undefined): boolean =>
+          spawnGen !== undefined
+          && ds.modelLiveProofWorkerGeneration === workerGeneration
+          && ds.modelLiveProofSpawnGeneration === spawnGen
+          && ds.modelLiveProofClaudeSessionId !== undefined
+          && ds.modelLiveProofClaudeSessionId === ds.session.cliSessionId;
+        const restoreLaunchFence = (spawnGen?: number): void => {
           const previous = ds.statuslineLaunchFenceRollback;
           if (!previous) return;
           ds.statuslineLaunchGen = previous.launchGen;
           ds.statuslineNotBeforeMs = previous.notBeforeMs;
           ds.statuslineActiveModelStale = previous.activeModelStale;
           ds.activeModelFromSeed = previous.activeModelFromSeed;
+          // A live proof for this same spawn may have landed after the
+          // speculative snapshot was taken (folded restart / warm reattach
+          // reconciliation). The snapshot's stale/fromSeed flags must not
+          // re-arm a fence the newer proof already cleared and consumed.
+          if (proofCoversSpawn(spawnGen)) {
+            ds.statuslineActiveModelStale = false;
+            ds.activeModelFromSeed = false;
+          }
           delete ds.statuslineLaunchFenceRollback;
         };
         const isFreshSpawn = msg.cliSpawnGeneration !== undefined
@@ -33185,18 +33373,25 @@ function setupWorkerHandlers(
           // the last attested generation/time/model fences rather than opening
           // the reader to every older dying writer. With no speculative launch
           // there is nothing to roll back, so the current state stays intact.
-          restoreLaunchFence();
+          restoreLaunchFence(msg.cliSpawnGeneration);
         } else {
           if (isFreshSpawn) {
-            // A fresh CLI process (including the first spawn of a replacement
-            // worker) commits its generation and invalidates the pre-spawn
-            // activeModel. Repeated attestations for the same spawn do not.
-            ds.statuslineActiveModelStale = true;
+            // A live model proof for THIS spawn may already have arrived before
+            // a delayed attestation (native-relay / zellij async PID discovery).
+            // Re-arming stale here would leave the dropdown empty until a later
+            // model change even though the current process was already proven.
+            const alreadyProvenForSpawn = proofCoversSpawn(msg.cliSpawnGeneration);
+            if (!alreadyProvenForSpawn) {
+              // A fresh CLI process (including the first spawn of a replacement
+              // worker) commits its generation and invalidates the pre-spawn
+              // activeModel. Repeated attestations for the same spawn do not.
+              ds.statuslineActiveModelStale = true;
+            }
             delete ds.statuslineLaunchFenceRollback;
           } else {
             // A same-generation attestation can be the reconciliation of a
             // folded restart: no new CLI owns the speculative token.
-            restoreLaunchFence();
+            restoreLaunchFence(msg.cliSpawnGeneration);
           }
           if (msg.statuslineLaunchGen) ds.statuslineLaunchGen = msg.statuslineLaunchGen;
         }
@@ -34502,6 +34697,9 @@ function setupWorkerHandlers(
         const wasLocalCliOpenReady = isLocalCliOpenReady(ds, { cliId: effectiveCliId });
         const previousNativeId = ds.session.cliSessionId;
         const nativeEpisodeChanged = !!previousNativeId && previousNativeId !== msg.cliSessionId;
+        // Deferred until after the id assignment + persistence so a card-render
+        // throw can never block the core /clear//resume state migration.
+        let claudeEffortClearedForEpisode = false;
         // Invalidate card promotion without rewriting the canonical session
         // title used by Dashboard/group naming/relay. Keeping the old native id
         // also lets a later /resume back to that conversation reuse its title.
@@ -34521,6 +34719,22 @@ function setupWorkerHandlers(
         if (nativeEpisodeChanged) {
           ds.qoderLiveUsage = undefined;
           clearQoderLiveMetadata(ds);
+          if (effectiveCliId === 'claude-code') {
+            // A /clear or /resume onto another native conversation is a new
+            // effort episode. The previous episode's observed effort must not
+            // render as the new session's confirmed selection until a
+            // session-matched claude_effort observation arrives; a model proof
+            // for the new session does not prove its effort.
+            if (ds.activeReasoningEffort !== undefined) {
+              ds.activeReasoningEffort = undefined;
+              claudeEffortClearedForEpisode = true;
+            }
+            // The old session's generation proof must not exempt a late
+            // attestation after the episode move.
+            ds.modelLiveProofWorkerGeneration = undefined;
+            ds.modelLiveProofSpawnGeneration = undefined;
+            ds.modelLiveProofClaudeSessionId = undefined;
+          }
         }
         ds.session.cliSessionId = msg.cliSessionId;
         try {
@@ -34550,6 +34764,16 @@ function setupWorkerHandlers(
           // Hide the previous episode's automatic/CLI-canonical title before the
           // asynchronous read for the new conversation completes.
           if (nativeEpisodeChanged) scheduleStreamingCardTitlePatch(ds);
+          // The native id migration and persistence above are already committed.
+          // Refresh the runtime card best-effort (auto-title-off otherwise leaves
+          // the stale effort selection); a card-build failure must never roll back
+          // or block the session migration.
+          if (claudeEffortClearedForEpisode) {
+            try { scheduleActiveRuntimePatch(ds); }
+            catch (patchError) {
+              logger.warn(`[${t}] runtime patch after native episode change failed: ${patchError instanceof Error ? patchError.message : String(patchError)}`);
+            }
+          }
           if (previousNativeId && previousNativeId !== msg.cliSessionId) {
             noteProjectAssociationChanged(ds.session);
           }
@@ -34970,8 +35194,19 @@ function setupWorkerHandlers(
               ds.activeModelFromSeed = ds.statuslineActiveModelStale === true;
             }
           } else {
+            if (ds.activeModelFromSeed || ds.statuslineActiveModelStale) {
+              runtimeChanged = true;
+            }
             ds.activeModelFromSeed = false;
             ds.statuslineActiveModelStale = false;
+            // Correlate this live proof with its spawn AND native session so a
+            // late attestation for the same process generation cannot be
+            // exempted after a /clear /resume moved to another session (P2-4).
+            if (typeof msg.cliSpawnGeneration === 'number') {
+              ds.modelLiveProofWorkerGeneration = workerGeneration;
+              ds.modelLiveProofSpawnGeneration = msg.cliSpawnGeneration;
+              ds.modelLiveProofClaudeSessionId = msg.claudeSessionId;
+            }
             if (ds.activeModel !== servingModel) {
               ds.activeModel = servingModel;
               runtimeChanged = true;
@@ -41014,6 +41249,7 @@ function setupWorkerHandlers(
     };
     if (msg.type === 'runtime_binding_started' || msg.type === 'runtime_binding' || msg.type === 'runtime_binding_aborted') {
       if (!sessionController.admitsRegistration(msg.type, msg.bindingId, metadata, contractWorker) || ds.worker !== worker) return;
+      let observationProofRefused = false;
       try {
         if (msg.type === 'runtime_binding_started') {
           sessionController.reserveBinding(msg.bindingId, contractWorker, msg.continuation);
@@ -41101,6 +41337,25 @@ function setupWorkerHandlers(
           }
           const mayExecute = isCurrent && ['starting', 'ready'].includes(liveRuntime.phase)
             && !['closed', 'closing', 'suspending', 'suspended'].includes(state.lifecycle);
+          const pendingObserver = executionCapacityPendingObservers.get(ds);
+          if (pendingObserver?.worker === worker && pendingObserver.generation === workerGeneration) {
+            const pid = worker.pid; const procStart = readWorkerProcessStart(pid);
+            if (!mayExecute || !pid || !procStart || !confirmExecutionCapacityObservation({
+              botId: ds.larkAppId, sessionId: ds.session.sessionId, receipt: pendingObserver.receipt,
+              contracts: sessionController.store, runtime: liveRuntime.ref, worker: contractWorker, pid, procStart,
+            })) {
+              observationProofRefused = true;
+              throw new Error('execution capacity observer binding not confirmed');
+            }
+            executionCapacityOwnerReceipts.set(ds, { token: pendingObserver.receipt.recovery.token,
+              ownerEpoch: pendingObserver.receipt.recovery.ownerEpoch });
+            // Keep the retry carrier until cache/publication also succeeds.
+            // A crash after durable CAS re-enters its idempotent branch.
+            publishExecutionCapacity(ds);
+            if (pendingObserver.retry) clearTimeout(pendingObserver.retry);
+            executionCapacityPendingObservers.delete(ds);
+            flushCapacityObservations(ds);
+          }
           const currentObservedExecutions = mayExecute ? observedExecutions.filter(({ runtime, execution }) => {
             const attempt = sessionController.store.execution(sessionController.ref, execution.executionId);
             const cancel = sessionController.store.latestCancel(sessionController.ref, execution.executionId);
@@ -41125,6 +41380,23 @@ function setupWorkerHandlers(
         }
       } catch (error) {
         logger.warn(`[${t}] Runtime contract binding not confirmed: ${String(error)}`);
+        const pendingObserver = executionCapacityPendingObservers.get(ds);
+        if (msg.type === 'runtime_binding' && pendingObserver?.worker === worker) {
+          // Physical binding may have committed before the capacity CAS or
+          // primary checkpoint failed. Never abandon that proved runtime.
+          // Retry transient failed writes with the same receipt and IPC facts;
+          // an explicit proof refusal remains fenced for human intervention.
+          if (!observationProofRefused && !pendingObserver.retry) {
+            pendingObserver.retry = setTimeout(() => {
+              pendingObserver.retry = undefined;
+              if (ds.worker === worker && executionCapacityPendingObservers.get(ds) === pendingObserver) {
+                void handleWorkerMessage(msg).catch(retryError => logger.warn(`[${t}] Observation binding retry failed: ${String(retryError)}`));
+              }
+            }, 1000);
+            pendingObserver.retry.unref?.();
+          }
+          return;
+        }
         if (msg.type === 'runtime_binding_started' && msg.continuation
           && ds.worker === worker && sameWorker(sessionController.store.read(sessionController.ref)!.worker, contractWorker)) {
           worker.send({ type: 'runtime_contract_reserved', bindingId: msg.bindingId, mayStart: false });
@@ -41724,6 +41996,7 @@ function setupWorkerHandlers(
   });
 
   worker.on('exit', (code, signal) => {
+    discardPendingCapacityObserver(ds, worker);
     for (const ac of pendingTraexLoadReadAborts.values()) ac.abort();
     pendingTraexLoadReadAborts.clear();
     cliAutoTitlePoller.dispose();

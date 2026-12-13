@@ -26,7 +26,7 @@ import { ipcRoute, startIpcServer, setLarkAppId, setIpcAuthSecret, setBotRenamer
 } from '../src/core/dashboard-ipc-server.js';
 import { rmwBotEntry } from '../src/services/config-store.js';
 import { cliAuthBind, signCliAuth } from '../src/dashboard/auth.js';
-import { dashboardEventBus } from '../src/core/dashboard-events.js';
+import { dashboardEventBus, type DashboardEvent } from '../src/core/dashboard-events.js';
 import * as groupsStore from '../src/services/groups-store.js';
 import * as runAsModule from '../src/core/run-as.js';
 import { invalidateGlobalConfigCache, setGroupOwnerNoticeEnabled } from '../src/global-config.js';
@@ -6300,6 +6300,7 @@ describe('GET /api/sessions', () => {
         .filter(event => event.type === 'session.update' && event.body?.sessionId === row.sessionId)
         .map(event => event.body.patch);
       expect(closePatches.some(patch => patch?.status === 'closed' && patch.restoreFailed === null)).toBe(true);
+      events.length = 0;
 
       const resumeRes = await fetch(`${base}/sessions/${row.sessionId}/resume`, {
         method: 'POST',
@@ -6309,15 +6310,13 @@ describe('GET /api/sessions', () => {
       expect(resumeRes.status).toBe(200);
       expect(await resumeRes.json()).toMatchObject({ ok: true });
 
-      // The resume patches must explicitly drop the client-side marker: the
-      // browser store shallow-merges session.update patches, so omitting the
-      // key would leave restoreFailed:true and the label would reappear once
-      // status flips back to active.
-      const resumePatches = events
-        .filter(event => event.type === 'session.update' && event.body?.sessionId === row.sessionId)
-        .map(event => event.body.patch)
-        .filter(patch => patch?.status === 'active');
-      expect(resumePatches.some(patch => patch.restoreFailed === null)).toBe(true);
+      // Resume upserts the full live row, which replaces the closed row in the
+      // browser store and must not carry the restore-failure marker.
+      const resumeRows = events
+        .filter(event => event.type === 'session.spawned' && event.body?.session?.sessionId === row.sessionId)
+        .map(event => event.body.session);
+      expect(resumeRows).toContainEqual(expect.objectContaining({ status: 'dormant' }));
+      expect(resumeRows.some(resumed => 'restoreFailed' in resumed)).toBe(false);
 
       // After resume the session is registered as a live runtime row and the
       // detail projection carries no failure marker.
@@ -8194,6 +8193,8 @@ describe('POST /api/sessions/:sessionId/resume', () => {
     const prevConfigDataDir = config.session.dataDir;
     const registry = new Map<string, any>();
     const forkSpy = vi.spyOn(workerPool, 'forkWorker').mockImplementation(() => {});
+    const events: DashboardEvent[] = [];
+    const off = dashboardEventBus.subscribe(event => events.push(event));
     try {
       config.session.dataDir = dataDir;
       sessionStore.init('test-app');
@@ -8218,7 +8219,25 @@ describe('POST /api/sessions/:sessionId/resume', () => {
       expect(body).toMatchObject({ ok: true, sessionId: session.sessionId, wake: false });
       expect(registry.get(sessionKey('om_resume', ''))?.session.sessionId).toBe(session.sessionId);
       expect(forkSpy).not.toHaveBeenCalled();
+
+      const detail = await requestJson(handle.port, `/api/sessions/${session.sessionId}`);
+      expect(detail.json?.session).toMatchObject({ status: 'dormant' });
+      // The live row must match the snapshot: no worker means dormant, and the
+      // closed row's closedAt-based lastMessageAt must not survive the upsert.
+      const rows = events.flatMap(event => event.type === 'session.spawned' && event.body.session?.sessionId === session.sessionId
+        ? [event.body.session]
+        : []);
+      expect(rows).toHaveLength(1);
+      expect(detail.json.session.lastMessageAt).toEqual(expect.any(Number));
+      expect(rows[0]).toMatchObject({
+        status: detail.json.session.status,
+        lastMessageAt: detail.json.session.lastMessageAt,
+      });
+      expect(rows[0].closedAt).toBeUndefined();
+      expect(events.some(event => event.type === 'session.update' && event.body.sessionId === session.sessionId
+        && event.body.patch?.status !== undefined)).toBe(false);
     } finally {
+      off();
       forkSpy.mockRestore();
       workerPool.setActiveSessionsRegistry(new Map());
       sessionStore.init('test-app');
