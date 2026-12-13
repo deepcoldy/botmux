@@ -309,12 +309,20 @@ describe('Agents sync & Bot Defaults config-invariant i18n coverage (#4652)', ()
 
   it.each(['zh', 'en'] as const)('uses location-neutral Bot-settings guidance for network policy errors on Agents page (%s)', (locale) => {
     const tr = createDashboardTranslator(locale);
+    // 正对照：Bot 配置页自己的文案确实含「下方 / below」位置指引，证明下面的位置
+    // 中立断言能抓到该类措辞，不是空转的负断言。
+    expect(tr('botDefaults.networkPolicyBlocksChange')).toMatch(/下方|\bbelow\b/i);
     for (const key of ['agents.syncNetworkPolicyBlocksChange', 'agents.syncNetworkPolicyStoredInvalid'] as const) {
       const text = tr(key);
       expect(text).not.toBe(key);
+      // Agents 页没有「目标 IP 网络策略」控件，不能引用「下方」这类同页相对位置。
       expect(text).not.toMatch(/下方|\bbelow\b/i);
-      if (locale === 'zh') expect(text).toContain('Bot 配置页');
-      else expect(text).toContain('Bot settings page');
+      // 仍要引导到 Bot 配置/设置页；只约束「指向某个 Bot 配置页」这一信息要素，
+      // 用词允许同义（配置/设置、settings/config），不钉死某个字面短语，避免
+      // 「Bot 设置页」这类等价改写误红；必须带「页/page」，以免误中句中偶然的
+      // 「Bot 配置了某策略」。
+      if (locale === 'zh') expect(text).toMatch(/Bot\s*(?:配置|设置)页/);
+      else expect(text).toMatch(/Bot\s+(?:settings|config(?:uration)?)\s+page/i);
     }
   });
 
