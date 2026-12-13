@@ -200,6 +200,35 @@ describe('private result adversarial persistence review', () => {
     expect(settleScheduledSend(directory, s, TURN)).toMatchObject({ state: 'delivered', messageId: 'om_final_late' });
   });
 
+  it('settles a completed fan-out as delivered even when the outer delivery wait expired', async () => {
+    const s = session('task');
+    s.scheduledRun!.resultDelivery = { users: ['ou_a', 'ou_b'], chats: [], position: 'top-level' } as any;
+    recordScheduledSessionRun(s, s.scheduledRun!);
+    await sendScheduledResult(s, TURN, 'final answer', 'text', 'final');
+    expect(settleScheduledSend(directory, s, TURN, { daemonDelivering: true, expired: true }))
+      .toMatchObject({ state: 'delivered' });
+  });
+
+  it('does not let an older completed final hide a different final publication still unknown', async () => {
+    const s = session('task');
+    s.scheduledRun!.resultDelivery = { users: ['ou_a'], chats: [], position: 'top-level' } as any;
+    recordScheduledSessionRun(s, s.scheduledRun!);
+    await sendScheduledResult(s, TURN, 'first final', 'text', 'first');
+    vi.mocked(sendUserMessage).mockRejectedValue(Object.assign(new Error('provider timeout'), {
+      response: { status: 500, data: { code: 2200 } },
+    }));
+    await expect(sendScheduledResult(s, TURN, 'later final', 'text', 'later')).rejects.toThrow();
+    expect(settleScheduledSend(directory, s, TURN)).toMatchObject({
+      state: 'failed', errorCode: 'schedule_send_unknown',
+    });
+
+    vi.mocked(sendUserMessage).mockResolvedValue('om_later_final');
+    await sendScheduledResult(structuredClone(s), TURN, 'later final', 'text', 'later-retry');
+    expect(settleScheduledSend(directory, s, TURN)).toMatchObject({
+      state: 'delivered', messageId: 'om_later_final',
+    });
+  });
+
   it('does not classify a virtual-chat private turn with no receipts as uncertain failure', async () => {
     const s = session('task');
     recordScheduledSessionRun(s, s.scheduledRun!);

@@ -285,13 +285,13 @@ function settlePrivateResultDelivery(
     const prefix = scheduleResultTargetKeyPrefix(key.turnId, target, 'final');
     const targetRecords = inspections.filter(record => typeof record.turnId === 'string'
       && record.turnId.startsWith(`${prefix}:`));
+    if (targetRecords.some(record => record.state === 'in_flight' || record.state === 'incomplete')) {
+      return unknown(`scheduled result delivery for ${target.kind}:${target.id} has an unconfirmed final publication`);
+    }
     const completed = targetRecords.find(record => record.state === 'completed');
     if (completed?.state === 'completed') {
       messageId ??= completed.messageId;
       continue;
-    }
-    if (targetRecords.some(record => record.state === 'in_flight' || record.state === 'incomplete')) {
-      return unknown(`scheduled result delivery for ${target.kind}:${target.id} has an unconfirmed final publication`);
     }
     missingFinal = true;
   }
@@ -352,10 +352,12 @@ export function settleScheduledSend(
   const whileDelivering = (): ScheduledSendSettlement => {
     const receipt = ledger.read(key);
     if (receipt?.final) return { state: 'delivered', messageId: receipt.final.messageId };
+    const privateReceipt = settlePrivateResultDelivery(dataDir, key, ledger, unknown);
+    if (privateReceipt?.state === 'delivered') return privateReceipt;
     const protectedFinal = readProtectedFinal();
     if (protectedFinal.completed?.length) return protectedDelivered({ ...protectedFinal, completed: protectedFinal.completed });
     return inFlight.expired
-      ? unknown('scheduled final delivery was still in flight when settlement stopped waiting')
+      ? privateReceipt ?? unknown('scheduled final delivery was still in flight when settlement stopped waiting')
       : { state: 'in_flight' };
   };
   const settle = (): ScheduledSendSettlement => {
