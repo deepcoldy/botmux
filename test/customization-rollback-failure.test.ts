@@ -14,6 +14,7 @@ import {
   setPromptOverride,
   setSkillOverrideBody,
   listSnapshots,
+  readCustomizationState,
   readSnapshotState,
   readSnapshotSkillBody,
   readSkillOverrideBody,
@@ -409,5 +410,97 @@ describe('rollbackToSnapshot failure atomicity (full history, oldest target)', (
     // Nothing is removed: backup and marker survive for inspection/retry.
     expect(existsSync(join(root, 'skills.pre-rollback', `${name1}.md`))).toBe(true);
     expect(existsSync(join(root, 'skills-swap.json'))).toBe(true);
+  });
+
+  it('fail-closes when the committed state token cannot be read instead of restoring old bodies', () => {
+    // Commit a rollback to A, then reconstruct a leftover matching marker.
+    setSkillOverrideBody(name1, 'A1');
+    setSkillOverrideBody(name2, 'A2');
+    setPromptOverride('zh', 'ai.routing.intro', 'cap-a');
+    const targetId = listSnapshots()[0].id;
+    setSkillOverrideBody(name1, 'B1');
+    setSkillOverrideBody(name2, 'B2');
+    const root = customizationsRoot();
+    rollbackToSnapshot(targetId);
+    invalidateCustomizationCache();
+    expect(readSkillOverrideBody(name1)).toBe('A1');
+
+    const tx = (JSON.parse(readFileSync(join(root, 'state.json'), 'utf8')) as { __rollbackTx?: string }).__rollbackTx;
+    expect(typeof tx).toBe('string');
+    writeFileSync(join(root, 'skills-swap.json'), JSON.stringify({ tx, targetId, hadLive: true }));
+
+    const realRead = fs.readFileSync;
+    let stateReadFired = false;
+    const spy = vi.spyOn(fs, 'readFileSync').mockImplementation(((p: unknown, ...args: unknown[]) => {
+      if (!stateReadFired && String(p).endsWith('state.json')) {
+        stateReadFired = true;
+        throw Object.assign(new Error('injected_state_read_failure'), { code: 'EIO' });
+      }
+      return realRead(p as any, ...(args as []));
+    }) as typeof fs.readFileSync);
+
+    expect(() => setPromptOverride('zh', 'ai.routing.intro', 'x')).toThrow(/skills_swap_state_unreadable/);
+    spy.mockRestore();
+    invalidateCustomizationCache();
+    // Committed A is untouched; the read failure must not trigger an old-body restore.
+    expect(readSkillOverrideBody(name1)).toBe('A1');
+  });
+
+  it('blocks the write when pending marker removal fails during recovery, then recovers on retry', () => {
+    // Build the double-failure scene: state write fails and the catch's live-dir
+    // cleanup fails, leaving live=A, backup=B, marker pending.
+    setSkillOverrideBody(name1, 'A1');
+    setSkillOverrideBody(name2, 'A2');
+    setPromptOverride('zh', 'ai.routing.intro', 'cap-a');
+    const targetId = listSnapshots()[0].id;
+    setSkillOverrideBody(name1, 'B1');
+    setSkillOverrideBody(name2, 'B2');
+    const root = customizationsRoot();
+
+    const realRename = fs.renameSync;
+    const realRm = fs.rmSync;
+    let stateWriteFired = false;
+    let skillsRmFired = false;
+    const renameSpy = vi.spyOn(fs, 'renameSync').mockImplementation(((from: unknown, to: unknown) => {
+      const t = String(to);
+      if (!stateWriteFired && t.endsWith('state.json') && !t.includes('history')) {
+        stateWriteFired = true;
+        throw Object.assign(new Error('state EIO'), { code: 'EIO' });
+      }
+      return realRename(from as string, to as string);
+    }) as typeof fs.renameSync);
+    const rmSpy = vi.spyOn(fs, 'rmSync').mockImplementation(((p: unknown, opts: unknown) => {
+      if (!skillsRmFired && String(p) === join(root, 'skills')) {
+        skillsRmFired = true;
+        throw Object.assign(new Error('skills rm EIO'), { code: 'EIO' });
+      }
+      return realRm(p as string, opts as any);
+    }) as typeof fs.rmSync);
+    expect(() => rollbackToSnapshot(targetId)).toThrow(/state EIO/);
+    renameSpy.mockRestore();
+    rmSpy.mockRestore();
+    invalidateCustomizationCache();
+    expect(existsSync(join(root, 'skills.pre-rollback'))).toBe(true);
+
+    // Marker removal during recovery fails once: the mutation must be blocked
+    // before it can write C1.
+    let markerRmFired = false;
+    const markerRmSpy = vi.spyOn(fs, 'rmSync').mockImplementation(((p: unknown, opts: unknown) => {
+      if (!markerRmFired && String(p).endsWith('skills-swap.json')) {
+        markerRmFired = true;
+        throw Object.assign(new Error('marker rm EIO'), { code: 'EIO' });
+      }
+      return realRm(p as string, opts as any);
+    }) as typeof fs.rmSync);
+    expect(() => setPromptOverride('zh', 'ai.routing.intro', 'C1')).toThrow(/marker rm EIO/);
+    markerRmSpy.mockRestore();
+    invalidateCustomizationCache();
+    expect(readCustomizationState().promptOverrides?.zh?.['ai.routing.intro']).not.toBe('C1');
+
+    // Healthy retry resolves via the undo snapshot fallback and then writes C1.
+    setPromptOverride('zh', 'ai.routing.intro', 'C1');
+    invalidateCustomizationCache();
+    expect(readCustomizationState().promptOverrides?.zh?.['ai.routing.intro']).toBe('C1');
+    expect(existsSync(join(root, 'skills-swap.json'))).toBe(false);
   });
 });

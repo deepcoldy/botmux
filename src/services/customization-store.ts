@@ -306,15 +306,22 @@ function writeStateUnlocked(root: string, state: CustomizationState, commitToken
   readCache.delete(root);
 }
 
-/** Read the raw rollback correlation token from state.json without coercion. */
-function readRawRollbackToken(root: string): string | undefined {
+/** Read the raw rollback correlation token from state.json without coercion.
+ *  Distinguishes a successfully-read state with no token (uncommitted) from an
+ *  unreadable/unparseable state (caller must fail closed). */
+function readRawRollbackToken(root: string): { status: 'ok'; token?: string } | { status: 'unreadable' } {
   const fp = statePath(root);
-  if (!existsSync(fp)) return undefined;
+  let raw: string;
   try {
-    const raw = JSON.parse(readFileSync(fp, 'utf-8')) as Record<string, unknown>;
-    return typeof raw?.__rollbackTx === 'string' ? raw.__rollbackTx : undefined;
+    raw = readFileSync(fp, 'utf-8');
   } catch {
-    return undefined;
+    return { status: 'unreadable' };
+  }
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return { status: 'ok', token: typeof parsed?.__rollbackTx === 'string' ? parsed.__rollbackTx : undefined };
+  } catch {
+    return { status: 'unreadable' };
   }
 }
 
@@ -384,6 +391,12 @@ function readSkillsSwapMarker(root: string): SkillsSwapMarker | undefined {
 function clearSkillsSwapMarker(root: string): void {
   try { rmSync(skillsSwapMarkerPath(root), { force: true }); } catch { /* best-effort */ }
 }
+/** Remove the marker as a required resolution step. Unlike best-effort cleanup,
+ *  a failure propagates so the caller does not proceed to write while a stale
+ *  marker could be re-resolved and clobber the new state on the next mutation. */
+function removeSkillsSwapMarkerRequired(root: string): void {
+  rmSync(skillsSwapMarkerPath(root), { force: true });
+}
 
 /** Restore the pre-rollback bodies after a rollback that did NOT commit. Uses
  *  the moved-aside backup first, then the captured undo snapshot. */
@@ -433,17 +446,28 @@ function recoverInterruptedSkillsSwap(root: string): void {
   const marker = readSkillsSwapMarker(root);
   if (!marker) throw new Error('skills_swap_marker_unreadable');
 
-  if (readRawRollbackToken(root) === marker.tx) {
+  const tokenRead = readRawRollbackToken(root);
+  if (tokenRead.status === 'unreadable') {
+    // We cannot tell whether the state commit landed. Fail closed and preserve
+    // marker/backup/undo rather than restoring stale bodies or deleting data.
+    throw new Error('skills_swap_state_unreadable');
+  }
+
+  if (tokenRead.token === marker.tx) {
     // State commit landed; activation precedes the state write, so live bodies
-    // are already the target. The backup is the stale old copy.
+    // are already the target. The backup is the stale old copy. Remove it,
+    // then clear the marker as a required precondition for proceeding.
     try { rmSync(backup, { recursive: true, force: true }); } catch { /* retry next time */ }
-    clearSkillsSwapMarker(root);
+    removeSkillsSwapMarkerRequired(root);
     return;
   }
 
-  // State never committed: restore the previous bodies, then clear the marker.
+  // State was successfully read but never committed this transaction: restore
+  // the previous bodies, then remove the marker. Marker removal is strict: if
+  // it fails the mutation must not proceed, or the next lock entry would
+  // re-resolve and overwrite whatever this mutation writes.
   restorePreviousBodies(root, marker);
-  clearSkillsSwapMarker(root);
+  removeSkillsSwapMarkerRequired(root);
 }
 
 // ─── Master enabled flag ─────────────────────────────────────────────────────
