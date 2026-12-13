@@ -678,8 +678,20 @@ export function markRuntimePluginStampPending(
   }
 }
 
-/** Record which plugin a freshly launched generation ran under (none removes it). */
-export function writeRuntimePluginStamp(dataDir: string, sessionId: string, fingerprint: string | undefined): void {
+/**
+ * Record which plugin a freshly launched generation ran under (none removes
+ * it). The fingerprint publication is the final provenance: for a plugin launch
+ * `requireProvenance` makes an unusable root fail closed (throw) instead of
+ * silently skipping, so the worker can retire the pane that already exists.
+ * The clear (`fingerprint === undefined`) path stays best-effort for plain
+ * launches.
+ */
+export function writeRuntimePluginStamp(
+  dataDir: string,
+  sessionId: string,
+  fingerprint: string | undefined,
+  options: { requireProvenance?: boolean } = {},
+): void {
   const name = stampLeafName(sessionId);
   if (!fingerprint) {
     // Clear is best-effort and must never delete through an unsafe/swappable
@@ -701,7 +713,14 @@ export function writeRuntimePluginStamp(dataDir: string, sessionId: string, fing
     return;
   }
   const dir = openPinnedSessionsDir(dataDir, true);
-  if (dir.kind !== 'ok') return; // see markPending: read gate enforces cold
+  if (dir.kind !== 'ok') {
+    if (options.requireProvenance) {
+      throw new Error(
+        'Runtime plugin cannot finalize its launch fingerprint in the sessions directory; retiring the unprovenanced pane',
+      );
+    }
+    return; // plain launch: read-side gate enforces cold start
+  }
   try {
     writePinnedAtomic(dir.base, name, fingerprint);
   } finally {

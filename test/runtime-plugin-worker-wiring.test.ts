@@ -51,7 +51,7 @@ describe('runtime plugin persistent-pane wiring', () => {
     const pending = worker.indexOf(pendingCall);
     const resolve = worker.indexOf('resolveAgentRuntime(');
     const spawn = worker.indexOf('backend.spawn(spawnBin, spawnArgs');
-    const write = worker.indexOf('writeRuntimePluginStamp(config.session.dataDir, cfg.sessionId, runtimeFingerprint)');
+    const write = worker.indexOf('writeRuntimePluginStamp(config.session.dataDir, cfg.sessionId, runtimeFingerprint, {');
     expect(pending).toBeGreaterThan(-1);
     // The call stays gated on a fresh (non-reattach) launch and requires
     // provenance precisely when the runtime plugin is configured, so a plugin
@@ -63,10 +63,31 @@ describe('runtime plugin persistent-pane wiring', () => {
     expect(resolve).toBeGreaterThan(pending);
     expect(spawn).toBeGreaterThan(resolve);
     expect(write).toBeGreaterThan(spawn);
+    // The final fingerprint publication is also strict for plugin launches.
+    const writeBlock = worker.slice(write, write + 160);
+    expect(writeBlock).toContain('requireProvenance: runtimePlugin !== undefined');
     // The final write sits in the `if (!willReattachPersistent)` publication block.
     const publicationGuard = worker.lastIndexOf('if (!willReattachPersistent) {', write);
     expect(publicationGuard).toBeGreaterThan(-1);
-    expect(write - publicationGuard).toBeLessThan(400);
+    expect(write - publicationGuard).toBeLessThan(500);
+  });
+
+  // K2：最终指纹定稿失败发生在窗格已创建之后，仅抛错不足以消除暖复用——必须退休该
+  // 新鲜持久窗格并权威确认 missing；确认不了要硬失败。该闭包无行为 seam（真实 tmux），
+  // 用源码结构护栏守住调用链。
+  it('retires and confirms the fresh pane when plugin fingerprint finalize fails', () => {
+    const helper = worker.indexOf('const retireUnprovenancedFreshPane = (): boolean =>');
+    expect(helper).toBeGreaterThan(-1);
+    const helperBody = worker.slice(helper, helper + 1400);
+    expect(helperBody).toContain('retireSessionCreatedBySpawn');
+    expect(helperBody).toMatch(/killPersistentSession\(/);
+    expect(helperBody).toMatch(/probe === 'missing'/);
+    // The finalize catch invokes the helper and hard-fails unless confirmed gone.
+    const finalize = worker.indexOf('writeRuntimePluginStamp(config.session.dataDir, cfg.sessionId, runtimeFingerprint, {');
+    const catchBlock = worker.slice(finalize, finalize + 900);
+    expect(catchBlock).toContain('retireUnprovenancedFreshPane()');
+    expect(catchBlock).toMatch(/if \(!confirmedGone\)/);
+    expect(catchBlock).toContain('could not be confirmed retired');
   });
 
   // 源码结构护栏(K2)：钩子只能在「插件启用且不是已验证 reattach」的新鲜本地 pty/tmux 启动上

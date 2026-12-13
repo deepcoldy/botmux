@@ -51147,6 +51147,35 @@ async function spawnCliBody(
     return false;
   };
 
+  // A plugin launch whose fingerprint cannot be finalized after the pane exists
+  // is unprovenanced. Retire exactly the fresh persistent pane this spawn
+  // created and authoritatively confirm it is gone; merely throwing would let a
+  // surviving pane be warm-reattached after the operator repairs the sessions
+  // root. Returns true only on a 'missing' post-kill probe.
+  const retireUnprovenancedFreshPane = (): boolean => {
+    try {
+      (backend as { retireSessionCreatedBySpawn?: () => boolean } | null)
+        ?.retireSessionCreatedBySpawn?.();
+    } catch (retireErr) {
+      log(`WARN retireSessionCreatedBySpawn failed during provenance failure: ${(retireErr as Error)?.message ?? retireErr}`);
+    }
+    let probe = probeOwnPersistentPane();
+    if (probe !== 'missing' && persistentSessionName && effectiveBackendType !== 'pty') {
+      try {
+        killPersistentSession(effectiveBackendType as PersistentBackendType, persistentSessionName, cfg.sessionId);
+      } catch (killErr) {
+        log(`WARN direct kill of fresh ${effectiveBackendType} pane failed: ${(killErr as Error)?.message ?? killErr}`);
+      }
+      probe = probeOwnPersistentPane();
+    }
+    if (probe === 'missing') {
+      log(`Runtime plugin stamp could not be finalized; retired the fresh ${effectiveBackendType} pane`);
+      return true;
+    }
+    log(`ERROR runtime plugin stamp finalize failed and the fresh ${effectiveBackendType} pane was not confirmed gone (probe: ${probe})`);
+    return false;
+  };
+
   // Create the asymmetric candidate as late as possible. Persistent backends
   // receive it even on a predicted reattach: an actual reuse ignores the
   // launch env and proves the old key, while an actual fresh start consumes
@@ -51642,7 +51671,23 @@ async function spawnCliBody(
     }
     if (!willReattachPersistent) {
       writeEnvPolicyStamp(config.session.dataDir, cfg.sessionId, cfg.envPolicy);
-      writeRuntimePluginStamp(config.session.dataDir, cfg.sessionId, runtimeFingerprint);
+      try {
+        writeRuntimePluginStamp(config.session.dataDir, cfg.sessionId, runtimeFingerprint, {
+          requireProvenance: runtimePlugin !== undefined,
+        });
+      } catch (stampErr) {
+        // The pane already exists for a fresh persistent launch. A plugin
+        // fingerprint that cannot be persisted leaves the pane unprovenanced;
+        // retire it and confirm termination before failing the launch, so a
+        // repaired sessions root cannot later warm-reattach the wrapper.
+        const confirmedGone = retireUnprovenancedFreshPane();
+        if (!confirmedGone) {
+          throw new Error(
+            `Runtime plugin stamp finalize failed (${(stampErr as Error)?.message ?? stampErr}) and the fresh ${effectiveBackendType} pane could not be confirmed retired; refusing to continue`,
+          );
+        }
+        throw stampErr;
+      }
       // Which configured environment this CLI really got (Dashboard marks a
       // running session whose stamp no longer matches the config). A reattach
       // keeps the pane — and its env — so it keeps the old stamp.

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import {
@@ -589,6 +589,39 @@ describe('runtime plugin persistent-pane stamp', () => {
     expect(runtimePluginRequiresColdStart(undefined, undefined, false)).toBe(false);
     // But the plugin launch above was refused, so no plugin-wrapped pane exists
     // to be warmed here; the pre-spawn throw is the enforceable boundary.
+  });
+
+  it('makes strict fingerprint finalize fail when the root flips after PENDING (review 6319054723)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'agent-runtime-finalize-flip-'));
+    roots.push(root);
+    const dataDir = join(root, 'data');
+    const oldSessions = join(root, 'sessions-old');
+    const outside = join(root, 'outside');
+    mkdirSync(join(dataDir, 'sessions'), { recursive: true });
+    mkdirSync(outside, { recursive: true });
+
+    // 1. Safe real root: plugin PENDING is persisted before spawn.
+    markRuntimePluginStampPending(dataDir, 's', { requireProvenance: true });
+    expect(readRuntimePluginStamp(dataDir, 's')).toBe(RUNTIME_PLUGIN_STAMP_PENDING);
+
+    // 2. Mid-launch the real root is moved away and replaced by an outside link.
+    renameSync(join(dataDir, 'sessions'), oldSessions);
+    symlinkSync(outside, join(dataDir, 'sessions'));
+
+    // 3. Strict finalize must fail closed (not silently skip the fingerprint).
+    expect(() => writeRuntimePluginStamp(dataDir, 's', 'fpA', { requireProvenance: true })).toThrow(/cannot finalize/);
+    // The non-strict plain path still skips without throwing.
+    expect(() => writeRuntimePluginStamp(dataDir, 's', 'fpA')).not.toThrow();
+
+    // 4. Operator repairs to a real EMPTY root and switches the plugin off: the
+    // leaf is absent and OFF would warm — which is exactly why the worker must
+    // retire the pane on the strict finalize failure (covered by K2 wiring).
+    rmSync(join(dataDir, 'sessions'), { force: true });
+    mkdirSync(join(dataDir, 'sessions'), { recursive: true });
+    expect(readRuntimePluginStamp(dataDir, 's')).toBeUndefined();
+    expect(runtimePluginRequiresColdStart(undefined, undefined, false)).toBe(false);
+    // The original PENDING survives only in the moved-away root, not the repaired one.
+    expect(existsSync(join(oldSessions, 's.runtime-plugin'))).toBe(true);
   });
 
   it('does not leak a temp file when the atomic rename fails on a directory leaf', () => {
