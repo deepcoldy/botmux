@@ -50,8 +50,10 @@ async function send(
   args: string[],
   options: {
     memberMode?: 'success' | 'fail' | 'success-failure' | 'failure-success';
+    userMemberMode?: 'success' | 'empty' | 'fail';
     coordinator?: boolean;
     dispatchBinding?: boolean;
+    dispatchReplySenderOpenId?: string;
   } = {},
 ): Promise<{ code: number | null; out: string; err: string }> {
   const dataDir = join(dir, 'data');
@@ -73,18 +75,20 @@ async function send(
       rootMessageId: options.coordinator || options.dispatchBinding ? 'om_topic' : undefined,
       // The legacy no-turn send path reads this exact sender for both explicit
       // --mention and --mention-back; leave bot-ness unknown on purpose.
-      quoteTargetSenderOpenId: options.dispatchBinding ? 'ou_a1b2c3d4e5f60718293a4b5c6d7e8f90' : undefined,
+      quoteTargetSenderOpenId: options.dispatchBinding
+        ? (options.dispatchReplySenderOpenId ?? 'ou_a1b2c3d4e5f60718293a4b5c6d7e8f90')
+        : undefined,
       turnReplyContexts: options.dispatchBinding ? {
         om_dispatch_turn: {
           target: { mode: 'thread', rootMessageId: 'om_topic' },
-          replyTargetSenderOpenId: 'ou_a1b2c3d4e5f60718293a4b5c6d7e8f90',
+          replyTargetSenderOpenId: options.dispatchReplySenderOpenId ?? 'ou_a1b2c3d4e5f60718293a4b5c6d7e8f90',
         },
       } : undefined,
       replyTargets: options.dispatchBinding ? {
         om_dispatch_turn: {
           updatedAt: new Date().toISOString(),
-          senderOpenId: 'ou_a1b2c3d4e5f60718293a4b5c6d7e8f90',
-          participants: [{ openId: 'ou_a1b2c3d4e5f60718293a4b5c6d7e8f90' }],
+          senderOpenId: options.dispatchReplySenderOpenId ?? 'ou_a1b2c3d4e5f60718293a4b5c6d7e8f90',
+          participants: [{ openId: options.dispatchReplySenderOpenId ?? 'ou_a1b2c3d4e5f60718293a4b5c6d7e8f90' }],
         },
       } : undefined,
       ownerOpenId: options.dispatchBinding ? undefined : 'ou_owner', createdAt: new Date(0).toISOString(),
@@ -111,6 +115,7 @@ async function send(
     env: {
       PATH: process.env.PATH, HOME: dir, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: botsPath,
       BOTMUX_TEST_BOT_MEMBER_MODE: options.memberMode ?? 'success',
+      BOTMUX_TEST_USER_MEMBER_MODE: options.userMemberMode ?? 'success',
       BOTMUX_LARK_APP_ID: 'cli_test', BOTMUX_SESSION_ID: 'test-handoff', BOTMUX_CHAT_ID: 'oc_test',
       BOTMUX_SESSION_SCOPE: options.coordinator || options.dispatchBinding ? 'thread' : 'chat', BOTMUX_DAEMON_IPC_PORT: String(port),
       ...(options.dispatchBinding ? { BOTMUX_TURN_ID: 'om_dispatch_turn' } : {}),
@@ -288,8 +293,85 @@ describe('botmux send --mention handoff', () => {
       // No provider message is allowed, whether the live member list is absent
       // or merely proves that the target is some bot in the chat.
       expect(result.out).not.toContain('CAPTURE_MESSAGE=');
+      if (memberMode === 'success') {
+        expect(result.out).not.toContain('USER_MEMBER_CALL=');
+      }
     },
   );
+
+  it.each(['success', 'fail'] as const)(
+    'allows explicit --mention of a live-verified human chat member in a verified dispatch topic (bot roster: %s)', async memberMode => {
+      const human = 'ou_323704099e07e1f3291c92166ee5a9a8';
+      const result = await send(['send', '--response-kind', 'final', '--mention', `${human}:Someone`, '已完成，请确认'], {
+        memberMode, dispatchBinding: true,
+      });
+      expect(result.code, result.err + result.out).toBe(0);
+      expect(result.out.match(/^BOT_MEMBER_CALL=/gm)).toHaveLength(1);
+      expect(result.out.match(/^USER_MEMBER_CALL=/gm)).toHaveLength(1);
+      const raw = result.out.match(/^CAPTURE_MESSAGE=(.+)$/m)?.[1];
+      expect(raw).toBeDefined();
+      const card = JSON.parse(JSON.parse(raw!).content);
+      const elements = card.body.elements as Array<any>;
+      expect(elements[0]?.content ?? '').not.toContain(`<at id=${human}></at>`);
+      const footer = elements.find(element => element.element_id === 'botmux_reply_footer');
+      expect(footer?.content ?? '').toContain(`<at id=${human}></at>`);
+    },
+  );
+
+  it('keeps a live-verified human --mention-back when replyTargetSenderIsBot is unknown in a verified dispatch topic', async () => {
+    const human = 'ou_323704099e07e1f3291c92166ee5a9a8';
+    const result = await send(['send', '--response-kind', 'final', '--mention-back', '已完成，请确认'], {
+      dispatchBinding: true,
+      dispatchReplySenderOpenId: human,
+    });
+    expect(result.code, result.err + result.out).toBe(0);
+    const raw = result.out.match(/^CAPTURE_MESSAGE=(.+)$/m)?.[1];
+    expect(raw).toBeDefined();
+    const card = JSON.parse(JSON.parse(raw!).content);
+    const footer = (card.body.elements as Array<any>).find(element => element.element_id === 'botmux_reply_footer');
+    expect(footer?.content ?? '').toContain(`<at id=${human}></at>`);
+  });
+
+  it.each(['empty', 'fail'] as const)(
+    'still fails closed in a verified dispatch topic when the target is not confirmed as a human chat member (user roster: %s)', async userMemberMode => {
+      const unknown = 'ou_323704099e07e1f3291c92166ee5a9a8';
+      const result = await send(['send', '--response-kind', 'final', '--mention', `${unknown}:Unknown`, '请确认'], {
+        dispatchBinding: true, userMemberMode,
+      });
+      expect(result.code).not.toBe(0);
+      expect(result.out).not.toContain('CAPTURE_MESSAGE=');
+    },
+  );
+
+  it('still fails closed when a verified dispatch topic mixes a live-verified human with an unregistered bot', async () => {
+    const human = 'ou_323704099e07e1f3291c92166ee5a9a8';
+    const bot = 'ou_a1b2c3d4e5f60718293a4b5c6d7e8f90';
+    const result = await send(
+      ['send', '--response-kind', 'final', '--mention', `${human}:Someone`, '--mention', `${bot}:Dispatcher`, '请确认'],
+      { dispatchBinding: true },
+    );
+    expect(result.code).not.toBe(0);
+    expect(result.out).not.toContain('CAPTURE_MESSAGE=');
+    expect(result.err).toContain(bot);
+    expect(result.err).not.toContain(human);
+  });
+
+  it('keeps coordinator human scrubbing after the failed-roster human confirmation opens the gate', async () => {
+    // /members confirmation only proves the target is a human (so the hard
+    // fail-closed gate may open). The coordinator policy still removes human
+    // @s except the bound secretary owner; confirming identity must not bypass
+    // that separate policy.
+    const human = 'ou_323704099e07e1f3291c92166ee5a9a8';
+    const result = await send(['send', '--response-kind', 'final', '--mention', `${human}:Someone`, '协调话题请确认'], {
+      coordinator: true, memberMode: 'fail', userMemberMode: 'success',
+    });
+    expect(result.code, result.err + result.out).toBe(0);
+    const raw = result.out.match(/^CAPTURE_MESSAGE=(.+)$/m)?.[1];
+    expect(raw).toBeDefined();
+    const card = JSON.parse(JSON.parse(raw!).content);
+    expect(JSON.stringify(card)).not.toContain(`<at id=${human}>`);
+    expect(result.err).toContain('已去掉这些 @');
+  });
 
   it('a bot woken by an @ written in the text is a handoff target too', async () => {
     const result = await send(['send', '--mention', 'ou_323704099e07e1f3291c92166ee5a9a8:Someone', '请 @Peer 接手这一步']);
@@ -304,6 +386,7 @@ describe('botmux send --mention handoff', () => {
     const result = await send(['send', '--mention', 'ou_323704099e07e1f3291c92166ee5a9a8:Someone', '看一下']);
     expect(result.code, result.err + result.out).toBe(0);
     expect(handoffCalls()).toEqual([]);
+    expect(result.out).not.toContain('USER_MEMBER_CALL=');
   });
 
   it('does not fetch the live bot roster for an ordinary send with --no-mention', async () => {

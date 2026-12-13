@@ -21,12 +21,14 @@
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, writeFileSync, unlinkSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, writeFileSync, unlinkSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { basename, join, dirname } from 'node:path';
 import { isStandaloneBinary } from './core/self-spawn.js';
+import { atomicWriteFileSync } from './utils/atomic-write.js';
 import { isCliIdentityPath } from './utils/child-env.js';
 import { withFileLockSync, FileLockTimeoutError } from './utils/file-lock.js';
+import { bakedBinaryVersion, diskVersionAt } from './utils/install-info.js';
 
 export interface AutostartOpts {
   /** Absolute path to the botmux package root (one level up from dist/). */
@@ -53,6 +55,27 @@ export interface AutostartOpts {
    * authoritative "what the user expects to find" tier of {@link bootHookPath}.
    */
   loginShellPath?: string;
+  /**
+   * Comparable semver version of the botmux installation requesting this
+   * autostart update (e.g. `"3.67.0"`). When omitted, inferred from
+   * `<pkgRoot>/package.json` (or the compiled binary's baked version).
+   */
+  version?: string;
+  /**
+   * Launch-target generation/epoch captured before an async start/restart
+   * sequence (from {@link readAutostartLaunchTargetEpoch}), or an explicit
+   * monotonic generation claim. If another process already advanced the
+   * authoritative macOS launch target to a strictly higher epoch while this
+   * caller was in flight, a refresh with a different launch target will not
+   * overwrite that still-valid target (unless this caller has a strictly newer
+   * semver version or `forceTarget` is set).
+   */
+  claimEpoch?: number;
+  /**
+   * Explicitly override the launch-target downgrade/epoch guard and advance
+   * `epoch` (used by explicit user-initiated `autostart enable` / `install`).
+   */
+  forceTarget?: boolean;
 }
 
 /** Minimal registration state used by the Dashboard toggle. */
@@ -923,10 +946,399 @@ function withMacAutostartLock<T>(configDir: string, fn: () => T, maxWaitMs: numb
   return withFileLockSync(join(configDir, 'autostart'), fn, { maxWaitMs });
 }
 
+/**
+ * Durable macOS launch-target authority record stored under `configDir`
+ * (written atomically under `autostart.lock`).
+ *
+ * WHY THIS EXISTS (#5070): `autostart.lock` enforces mutual exclusion, not
+ * generation ordering. During an overlapping upgrade + restart, the newer
+ * version can finish `refreshAutostart` first (writing `/opt/new-botmux` into
+ * both LaunchAgent plists) while an older in-flight restart acquires the lock
+ * afterwards and overwrites both plists back to `/opt/old-botmux`. Recording
+ * the authoritative `epoch`, `version`, and target paths lets a late older
+ * process detect the regression and leave the newer valid target intact.
+ */
+export const AUTOSTART_LAUNCH_TARGET_FILE = 'autostart-launch-target.json';
+
+export interface AutostartLaunchTargetRecord {
+  schemaVersion: 1;
+  /** Strictly monotonically increasing generation counter for launch-target changes. */
+  epoch: number;
+  /** Comparable semver version of the authoritative launch target, when known. */
+  version?: string;
+  /** Rendered ProgramArguments prefix (`[execPath]` or `[execPath, <pkgRoot>/dist/cli.js]`). */
+  program: string[];
+  /** Executable path (`process.execPath` or compiled binary). */
+  execPath: string;
+  /** Package root directory. */
+  pkgRoot: string;
+  /** True for compiled single-file binary; false for Node script install. */
+  standalone: boolean;
+  /** Primary entry file on disk (`execPath` for standalone, `<pkgRoot>/dist/cli.js` for Node). */
+  entryPath: string;
+  /** ISO-8601 timestamp when this authority record was persisted. */
+  updatedAt: string;
+}
+
+export type MacLaunchTargetGuardDecision =
+  | {
+      allow: true;
+      reason:
+        | 'no-record'
+        | 'forced'
+        | 'newer-version'
+        | 'rollback-recorded-missing'
+        | 'target-changed'
+        | 'same-target';
+      shouldPersistRecord: boolean;
+      nextRecord?: AutostartLaunchTargetRecord;
+    }
+  | {
+      allow: false;
+      reason: 'older-version' | 'stale-epoch';
+    };
+
+export function autostartLaunchTargetPath(configDir: string): string {
+  return join(configDir, AUTOSTART_LAUNCH_TARGET_FILE);
+}
+
+interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  pre: string[];
+}
+
+function parseSemver(raw: string): ParsedSemver | null {
+  if (typeof raw !== 'string') return null;
+  const m = raw.trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/);
+  if (!m) return null;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = Number(m[3]);
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) return null;
+  return { major, minor, patch, pre: m[4] ? m[4].split('.') : [] };
+}
+
+/** Semver §11 precedence: -1 if a < b, 0 if equal, 1 if a > b. */
+function compareSemver(a: string, b: string): number {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa && !pb) return 0;
+  if (!pa) return -1;
+  if (!pb) return 1;
+  for (const k of ['major', 'minor', 'patch'] as const) {
+    if (pa[k] !== pb[k]) return pa[k] < pb[k] ? -1 : 1;
+  }
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1;
+  if (pb.pre.length === 0) return -1;
+  const n = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < n; i++) {
+    const x = pa.pre[i];
+    const y = pb.pre[i];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    if (x === y) continue;
+    const xn = /^\d+$/.test(x);
+    const yn = /^\d+$/.test(y);
+    if (xn && yn) return Number(x) < Number(y) ? -1 : 1;
+    if (xn !== yn) return xn ? -1 : 1;
+    return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+function normalizeComparableVersion(raw: string | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim().replace(/^v/i, '');
+  if (!trimmed || trimmed === '0.0.0' || !parseSemver(trimmed)) return undefined;
+  return trimmed;
+}
+
+function normalizeClaimEpoch(raw: number | undefined): number | undefined {
+  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) return undefined;
+  return raw;
+}
+
+function resolveCallerVersion(opts: AutostartOpts): string | undefined {
+  if (opts.version !== undefined) return normalizeComparableVersion(opts.version);
+  const fromDisk = normalizeComparableVersion(diskVersionAt(opts.pkgRoot));
+  if (fromDisk) return fromDisk;
+  if (opts.execPath === undefined || opts.execPath === process.execPath) {
+    return normalizeComparableVersion(bakedBinaryVersion());
+  }
+  return undefined;
+}
+
+interface CallerLaunchTarget {
+  program: string[];
+  execPath: string;
+  pkgRoot: string;
+  standalone: boolean;
+  entryPath: string;
+  version?: string;
+  claimEpoch?: number;
+  forceTarget: boolean;
+}
+
+function buildCallerLaunchTarget(opts: AutostartOpts, forceTarget = false): CallerLaunchTarget {
+  const execPath = opts.execPath ?? process.execPath;
+  const standalone = opts.standalone ?? isStandaloneBinary();
+  const program = launchProgram(opts);
+  const entryPath = standalone ? execPath : join(opts.pkgRoot, 'dist', 'cli.js');
+  return {
+    program,
+    execPath,
+    pkgRoot: opts.pkgRoot,
+    standalone,
+    entryPath,
+    version: resolveCallerVersion(opts),
+    claimEpoch: normalizeClaimEpoch(opts.claimEpoch),
+    forceTarget: forceTarget || opts.forceTarget === true,
+  };
+}
+
+function sameLaunchProgram(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((item, idx) => item === b[idx]);
+}
+
+function isExistingFile(filePath: string): boolean {
+  if (!filePath || filePath.startsWith('/$bunfs/')) return false;
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function isLaunchTargetPresentOnDisk(
+  target: Pick<AutostartLaunchTargetRecord, 'standalone' | 'execPath' | 'entryPath'>,
+): boolean {
+  if (target.standalone) return isExistingFile(target.execPath);
+  return isExistingFile(target.execPath) && isExistingFile(target.entryPath);
+}
+
+function parseAutostartLaunchTargetRecord(raw: string): AutostartLaunchTargetRecord | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  const obj = parsed as Record<string, unknown>;
+  if (obj.schemaVersion !== 1) return undefined;
+  if (typeof obj.epoch !== 'number' || !Number.isSafeInteger(obj.epoch) || obj.epoch < 1) return undefined;
+  if (!Array.isArray(obj.program) || obj.program.length === 0 || !obj.program.every((p) => typeof p === 'string' && p.length > 0)) {
+    return undefined;
+  }
+  if (typeof obj.execPath !== 'string' || obj.execPath.length === 0) return undefined;
+  if (typeof obj.pkgRoot !== 'string' || obj.pkgRoot.length === 0) return undefined;
+  if (typeof obj.standalone !== 'boolean') return undefined;
+  if (typeof obj.entryPath !== 'string' || obj.entryPath.length === 0) return undefined;
+  const version = typeof obj.version === 'string' ? normalizeComparableVersion(obj.version) : undefined;
+  const updatedAt = typeof obj.updatedAt === 'string' ? obj.updatedAt : '';
+  return {
+    schemaVersion: 1,
+    epoch: obj.epoch,
+    ...(version ? { version } : {}),
+    program: obj.program,
+    execPath: obj.execPath,
+    pkgRoot: obj.pkgRoot,
+    standalone: obj.standalone,
+    entryPath: obj.entryPath,
+    updatedAt,
+  };
+}
+
+export function readAutostartLaunchTarget(
+  configDir: string,
+  options: { warnOnCorrupt?: boolean } = {},
+): AutostartLaunchTargetRecord | undefined {
+  const filePath = autostartLaunchTargetPath(configDir);
+  try {
+    const st = lstatSync(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      if (options.warnOnCorrupt) {
+        console.warn(`⚠️  忽略非普通文件的 autostart launch target 状态，将安全重建: ${filePath}`);
+      }
+      return undefined;
+    }
+    const raw = readFileSync(filePath, 'utf-8');
+    const record = parseAutostartLaunchTargetRecord(raw);
+    if (!record && options.warnOnCorrupt) {
+      console.warn(`⚠️  autostart launch target 状态文件损坏或格式无效，将安全重建: ${filePath}`);
+    }
+    return record;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') return undefined;
+    if (options.warnOnCorrupt) {
+      console.warn(`⚠️  读取 autostart launch target 状态失败，将安全重建: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return undefined;
+  }
+}
+
+/**
+ * Read the current monotonic macOS autostart launch-target epoch (0 if unset or
+ * unreadable). Callers capture this BEFORE async start/restart work so a late
+ * refresh from an earlier generation cannot clobber a newer target even when
+ * both processes share the same version or run unversioned dev builds.
+ */
+export function readAutostartLaunchTargetEpoch(configDir: string): number {
+  return readAutostartLaunchTarget(configDir)?.epoch ?? 0;
+}
+
+function makeLaunchTargetRecord(
+  caller: CallerLaunchTarget,
+  epoch: number,
+  version: string | undefined,
+): AutostartLaunchTargetRecord {
+  return {
+    schemaVersion: 1,
+    epoch,
+    ...(version ? { version } : {}),
+    program: [...caller.program],
+    execPath: caller.execPath,
+    pkgRoot: caller.pkgRoot,
+    standalone: caller.standalone,
+    entryPath: caller.entryPath,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function writeAutostartLaunchTargetBestEffort(configDir: string, record: AutostartLaunchTargetRecord): boolean {
+  try {
+    mkdirSync(configDir, { recursive: true });
+    atomicWriteFileSync(
+      autostartLaunchTargetPath(configDir),
+      `${JSON.stringify(record, null, 2)}\n`,
+      { mode: 0o600, followTargetSymlink: false, durable: true },
+    );
+    return true;
+  } catch (err) {
+    console.warn(`⚠️  写入 autostart launch target 状态失败: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
+}
+
+export function evaluateMacLaunchTargetGuard(
+  recorded: AutostartLaunchTargetRecord | undefined,
+  caller: CallerLaunchTarget,
+  existsCheck: (target: Pick<AutostartLaunchTargetRecord, 'standalone' | 'execPath' | 'entryPath'>) => boolean = isLaunchTargetPresentOnDisk,
+): MacLaunchTargetGuardDecision {
+  if (!recorded) {
+    const nextEpoch = Math.max(1, caller.claimEpoch ?? 1);
+    return {
+      allow: true,
+      reason: 'no-record',
+      shouldPersistRecord: true,
+      nextRecord: makeLaunchTargetRecord(caller, nextEpoch, caller.version),
+    };
+  }
+
+  if (caller.forceTarget) {
+    const nextEpoch = Math.max(recorded.epoch + 1, caller.claimEpoch ?? 0);
+    return {
+      allow: true,
+      reason: 'forced',
+      shouldPersistRecord: true,
+      nextRecord: makeLaunchTargetRecord(caller, nextEpoch, caller.version),
+    };
+  }
+
+  const verCmp = caller.version && recorded.version
+    ? compareSemver(caller.version, recorded.version)
+    : undefined;
+
+  if (verCmp !== undefined && verCmp < 0) {
+    // Strictly older semver: only allow takeover when the recorded newer
+    // installation is gone from disk AND the caller's target actually exists
+    // (genuine user rollback / uninstall of the newer version).
+    if (!existsCheck(recorded) && existsCheck(caller)) {
+      const nextEpoch = Math.max(recorded.epoch + 1, caller.claimEpoch ?? 0);
+      return {
+        allow: true,
+        reason: 'rollback-recorded-missing',
+        shouldPersistRecord: true,
+        nextRecord: makeLaunchTargetRecord(caller, nextEpoch, caller.version),
+      };
+    }
+    return { allow: false, reason: 'older-version' };
+  }
+
+  if (verCmp !== undefined && verCmp > 0) {
+    const nextEpoch = Math.max(recorded.epoch + 1, caller.claimEpoch ?? 0);
+    return {
+      allow: true,
+      reason: 'newer-version',
+      shouldPersistRecord: true,
+      nextRecord: makeLaunchTargetRecord(caller, nextEpoch, caller.version),
+    };
+  }
+
+  const sameProgram = sameLaunchProgram(caller.program, recorded.program);
+
+  // Same version or unversioned/dev build: if another process already advanced
+  // `epoch` past this caller's pre-captured/claimed epoch and the launch target
+  // differs, do not clobber the still-valid recorded target.
+  if (!sameProgram && caller.claimEpoch !== undefined && caller.claimEpoch < recorded.epoch) {
+    if (!existsCheck(recorded) && existsCheck(caller)) {
+      return {
+        allow: true,
+        reason: 'rollback-recorded-missing',
+        shouldPersistRecord: true,
+        nextRecord: makeLaunchTargetRecord(caller, recorded.epoch + 1, caller.version),
+      };
+    }
+    return { allow: false, reason: 'stale-epoch' };
+  }
+
+  if (!sameProgram) {
+    const nextEpoch = Math.max(recorded.epoch + 1, caller.claimEpoch ?? 0);
+    return {
+      allow: true,
+      reason: 'target-changed',
+      shouldPersistRecord: true,
+      nextRecord: makeLaunchTargetRecord(caller, nextEpoch, caller.version),
+    };
+  }
+
+  // Same program target: allow harmless PATH/watchdog maintenance without
+  // regressing recorded version/epoch. Persist only when advancing metadata.
+  const mergedVersion = caller.version ?? recorded.version;
+  const nextEpoch = caller.claimEpoch !== undefined && caller.claimEpoch > recorded.epoch
+    ? caller.claimEpoch
+    : recorded.epoch;
+  const metadataChanged = nextEpoch !== recorded.epoch
+    || mergedVersion !== recorded.version
+    || caller.pkgRoot !== recorded.pkgRoot
+    || caller.standalone !== recorded.standalone
+    || caller.entryPath !== recorded.entryPath;
+
+  return {
+    allow: true,
+    reason: 'same-target',
+    shouldPersistRecord: metadataChanged,
+    ...(metadataChanged ? { nextRecord: makeLaunchTargetRecord(caller, nextEpoch, mergedVersion) } : {}),
+  };
+}
+
 function enableMac(opts: AutostartOpts): void {
   const path = plistPath();
   mkdirSync(dirname(path), { recursive: true });
   mkdirSync(opts.logDir, { recursive: true });
+  // Write-ahead authority: an explicit enable is a forced takeover, so persist
+  // the new generation BEFORE touching the plist. If the authority record
+  // cannot be written, fail loudly and do not write an unprotected plist that a
+  // later stale refresh could regress (the guard is what orders future writes).
+  const recorded = readAutostartLaunchTarget(opts.configDir, { warnOnCorrupt: true });
+  const guard = evaluateMacLaunchTargetGuard(recorded, buildCallerLaunchTarget(opts, true));
+  if (guard.allow && guard.shouldPersistRecord && guard.nextRecord
+      && !writeAutostartLaunchTargetBestEffort(opts.configDir, guard.nextRecord)) {
+    throw new Error(`无法写入 autostart 启动目标状态 ${autostartLaunchTargetPath(opts.configDir)}，为避免启动项被旧版本回退已中止；请检查配置目录权限后重试`);
+  }
   // Re-enabling must not shrink the PATH an existing plist already carries.
   const existing = existsSync(path) ? plistPathFromContent(readFileSync(path, 'utf-8')) : undefined;
   writeFileSync(path, plistContent({
@@ -1659,6 +2071,42 @@ function refreshMacAutostart(opts: AutostartOpts): boolean {
   const daemonExists = existsSync(path);
   const watchdogExists = existsSync(watchdogPath);
   if (!daemonExists && !watchdogExists) return false;
+  if (!daemonExists) {
+    console.warn(`⚠️  检测到孤立的崩溃守护启动项（缺少主 daemon plist），本次不自动加载；如需恢复请运行 botmux autostart enable`);
+    return false;
+  }
+
+  // Enforce generation/version ordering BEFORE touching either plist so an
+  // older or stale in-flight restart cannot regress ProgramArguments back to an
+  // earlier installation while the recorded newer target still exists on disk.
+  const recordedTarget = readAutostartLaunchTarget(opts.configDir, { warnOnCorrupt: true });
+  const callerTarget = buildCallerLaunchTarget(opts);
+  const guard = evaluateMacLaunchTargetGuard(recordedTarget, callerTarget);
+  if (!guard.allow) {
+    const recordedDesc = recordedTarget?.version
+      ? `v${recordedTarget.version} (epoch ${recordedTarget.epoch}, ${recordedTarget.entryPath})`
+      : `epoch ${recordedTarget?.epoch ?? 0} (${recordedTarget?.entryPath ?? 'unknown'})`;
+    const callerDesc = callerTarget.version
+      ? `v${callerTarget.version} (${callerTarget.entryPath})`
+      : callerTarget.entryPath;
+    console.warn(
+      `⚠️  检测到更新的 macOS autostart 启动目标 ${recordedDesc}，跳过旧进程 ${callerDesc} 的 plist 覆盖 (${guard.reason})`,
+    );
+    return false;
+  }
+
+  // Write-ahead authority: persist the next generation BEFORE rewriting either
+  // plist. A crash between this write and the plist write then leaves the record
+  // newer/equal while the plist stays at the previous valid target — the safe
+  // direction (a late older caller is still blocked and the next refresh
+  // self-heals). If the record cannot be persisted, abort without touching the
+  // plists: writing a plist whose authority we could not record would reopen the
+  // exact "new plist, stale/missing record -> old caller regresses" window.
+  if (guard.shouldPersistRecord && guard.nextRecord
+      && !writeAutostartLaunchTargetBestEffort(opts.configDir, guard.nextRecord)) {
+    return false;
+  }
+
   let changed = false;
   // Set only when a reconcile was ATTEMPTED and the watchdog is afterwards
   // positively absent (a real protection gap). Unknown pre-state takes no
@@ -1666,30 +2114,28 @@ function refreshMacAutostart(opts: AutostartOpts): boolean {
   // non-macOS CI host that only renders plists).
   let watchdogGap = false;
 
-  if (daemonExists) {
-    // Only rewrite if content changed, to avoid unnecessary launchctl reload.
-    const prev = readFileSync(path, 'utf-8');
-    const next = plistContent({
-      ...opts,
-      environmentPath: bootHookPath({
-        callerPath: opts.environmentPath,
-        existingPath: plistPathFromContent(prev),
-        loginPath: opts.loginShellPath,
-        targetPlatform: 'darwin',
-      }),
-    });
-    if (prev !== next) {
-      writeFileSync(path, next);
-      changed = true;
-      // The daemon plist is RunAtLoad=true, so actively bootout/bootstrap-
-      // reloading it from a maintenance refresh would immediately run
-      // `botmux start`, which clears the stop marker and can revive a fleet
-      // that an intentional `stop` is concurrently shutting down (including a
-      // stop arriving mid-reload — an entry-time marker check cannot close that
-      // TOCTOU). Refresh therefore only updates the on-disk plist; the new
-      // launch target is picked up by the next explicit start/restart or at
-      // login. The detached running supervisor is unaffected by the rewrite.
-    }
+  // Only rewrite if content changed, to avoid unnecessary launchctl reload.
+  const prev = readFileSync(path, 'utf-8');
+  const next = plistContent({
+    ...opts,
+    environmentPath: bootHookPath({
+      callerPath: opts.environmentPath,
+      existingPath: plistPathFromContent(prev),
+      loginPath: opts.loginShellPath,
+      targetPlatform: 'darwin',
+    }),
+  });
+  if (prev !== next) {
+    writeFileSync(path, next);
+    changed = true;
+    // The daemon plist is RunAtLoad=true, so actively bootout/bootstrap-
+    // reloading it from a maintenance refresh would immediately run
+    // `botmux start`, which clears the stop marker and can revive a fleet
+    // that an intentional `stop` is concurrently shutting down (including a
+    // stop arriving mid-reload — an entry-time marker check cannot close that
+    // TOCTOU). Refresh therefore only updates the on-disk plist; the new
+    // launch target is picked up by the next explicit start/restart or at
+    // login. The detached running supervisor is unaffected by the rewrite.
   }
 
   // The watchdog is a companion of the daemon boot item. It is installed and
@@ -1698,65 +2144,61 @@ function refreshMacAutostart(opts: AutostartOpts): boolean {
   // plist left behind by a failed `disable` (daemon removed, companion kept)
   // must NOT be re-armed by a normal start refresh, or the user's manual
   // bootout would be undone; that state is resolved by explicit `enable`.
-  if (daemonExists) {
-    try {
-      const prevWatchdog = watchdogExists ? readFileSync(watchdogPath, 'utf-8') : '';
-      // Inherit the daemon plist's persisted tool PATH on a legacy daemon-only
-      // upgrade so the watchdog can locate the CLIs.
-      const existingPath = macWatchdogExistingPath(watchdogPath, path);
-      const nextWatchdog = watchdogPlistContent({
-        ...opts,
-        environmentPath: bootHookPath({
-          callerPath: opts.environmentPath,
-          existingPath,
-          loginPath: opts.loginShellPath,
-          targetPlatform: 'darwin',
-        }),
-      });
-      const contentChanged = prevWatchdog !== nextWatchdog;
-      if (contentChanged) {
-        writeFileSync(watchdogPath, nextWatchdog);
-        changed = true;
-      }
-      // Reconcile a loaded watchdog only when the on-disk content is not known
-      // to be the last confirmed registration. The hash cache avoids a needless
-      // destructive bootout of a healthy agent (a transient bootstrap failure
-      // could open a protection gap); a missing/stale/unwritable hash conservatively
-      // reloads, which also retries a previous failed reload once content matches.
-      const contentHash = watchdogContentHash(nextWatchdog);
-      const appliedHash = readWatchdogAppliedHash(opts.configDir);
-      const confirmed = !contentChanged && appliedHash === contentHash;
-      const wdState = launchctlPrintState(launchctlCall(['print', `gui/${userInfo().uid}/${WATCHDOG_LABEL}`]));
-      if (wdState === 'loaded') {
-        if (confirmed) {
-          // Healthy and the applied content hash matches: leave it untouched.
-        } else if (reloadMacAgent(WATCHDOG_LABEL, watchdogPath) === 'reloaded') {
-          writeWatchdogAppliedHash(opts.configDir, contentHash);
-        } else if (launchctlPrintState(launchctlCall(['print', `gui/${userInfo().uid}/${WATCHDOG_LABEL}`])) === 'absent') {
-          // bootout removed the agent but bootstrap did not restore it: gap.
-          watchdogGap = true;
-          console.warn(`⚠️  崩溃守护已卸载但重载失败，存在保护空窗；请运行 botmux autostart enable 或重新登录: ${watchdogPath}`);
-        } else {
-          console.warn(`⚠️  崩溃守护重新加载未确认，旧注册可能仍在运行，将在下次 start/restart 重试: ${watchdogPath}`);
-        }
-      } else if (wdState === 'absent' && existsSync(watchdogPath)) {
-        // Arm the watchdog for upgraded installs / after an unconfirmed load,
-        // equivalent to `systemctl enable --now` for the Linux timer.
-        if (bootstrapMacAgentVerified(WATCHDOG_LABEL, watchdogPath)) {
-          writeWatchdogAppliedHash(opts.configDir, contentHash);
-        } else {
-          watchdogGap = true;
-          console.warn(`⚠️  崩溃守护加载未确认，存在保护空窗；请运行 botmux autostart enable: ${watchdogPath}`);
-        }
-      } else if (wdState === 'unknown') {
-        // No destructive action taken; the file is still updated for next login.
-        console.warn(`⚠️  无法确认崩溃守护的 launchd 状态，本次不重载，下次 start/restart 重试: ${watchdogPath}`);
-      }
-    } catch (err) {
-      console.warn(`⚠️  崩溃守护刷新失败（不影响开机自启主项）: ${err instanceof Error ? err.message : String(err)}`);
+  try {
+    const prevWatchdog = watchdogExists ? readFileSync(watchdogPath, 'utf-8') : '';
+    // Inherit the daemon plist's persisted tool PATH on a legacy daemon-only
+    // upgrade so the watchdog can locate the CLIs.
+    const existingPath = macWatchdogExistingPath(watchdogPath, path);
+    const nextWatchdog = watchdogPlistContent({
+      ...opts,
+      environmentPath: bootHookPath({
+        callerPath: opts.environmentPath,
+        existingPath,
+        loginPath: opts.loginShellPath,
+        targetPlatform: 'darwin',
+      }),
+    });
+    const contentChanged = prevWatchdog !== nextWatchdog;
+    if (contentChanged) {
+      writeFileSync(watchdogPath, nextWatchdog);
+      changed = true;
     }
-  } else if (watchdogExists) {
-    console.warn(`⚠️  检测到孤立的崩溃守护启动项（缺少主 daemon plist），本次不自动加载；如需恢复请运行 botmux autostart enable`);
+    // Reconcile a loaded watchdog only when the on-disk content is not known
+    // to be the last confirmed registration. The hash cache avoids a needless
+    // destructive bootout of a healthy agent (a transient bootstrap failure
+    // could open a protection gap); a missing/stale/unwritable hash conservatively
+    // reloads, which also retries a previous failed reload once content matches.
+    const contentHash = watchdogContentHash(nextWatchdog);
+    const appliedHash = readWatchdogAppliedHash(opts.configDir);
+    const confirmed = !contentChanged && appliedHash === contentHash;
+    const wdState = launchctlPrintState(launchctlCall(['print', `gui/${userInfo().uid}/${WATCHDOG_LABEL}`]));
+    if (wdState === 'loaded') {
+      if (confirmed) {
+        // Healthy and the applied content hash matches: leave it untouched.
+      } else if (reloadMacAgent(WATCHDOG_LABEL, watchdogPath) === 'reloaded') {
+        writeWatchdogAppliedHash(opts.configDir, contentHash);
+      } else if (launchctlPrintState(launchctlCall(['print', `gui/${userInfo().uid}/${WATCHDOG_LABEL}`])) === 'absent') {
+        // bootout removed the agent but bootstrap did not restore it: gap.
+        watchdogGap = true;
+        console.warn(`⚠️  崩溃守护已卸载但重载失败，存在保护空窗；请运行 botmux autostart enable 或重新登录: ${watchdogPath}`);
+      } else {
+        console.warn(`⚠️  崩溃守护重新加载未确认，旧注册可能仍在运行，将在下次 start/restart 重试: ${watchdogPath}`);
+      }
+    } else if (wdState === 'absent' && existsSync(watchdogPath)) {
+      // Arm the watchdog for upgraded installs / after an unconfirmed load,
+      // equivalent to `systemctl enable --now` for the Linux timer.
+      if (bootstrapMacAgentVerified(WATCHDOG_LABEL, watchdogPath)) {
+        writeWatchdogAppliedHash(opts.configDir, contentHash);
+      } else {
+        watchdogGap = true;
+        console.warn(`⚠️  崩溃守护加载未确认，存在保护空窗；请运行 botmux autostart enable: ${watchdogPath}`);
+      }
+    } else if (wdState === 'unknown') {
+      // No destructive action taken; the file is still updated for next login.
+      console.warn(`⚠️  无法确认崩溃守护的 launchd 状态，本次不重载，下次 start/restart 重试: ${watchdogPath}`);
+    }
+  } catch (err) {
+    console.warn(`⚠️  崩溃守护刷新失败（不影响开机自启主项）: ${err instanceof Error ? err.message : String(err)}`);
   }
   return changed && !watchdogGap;
 }

@@ -92,6 +92,8 @@ export interface SessionRow extends SessionMessagePreview {
   runtimeDisplayName?: string;
   /** Live permission/execution mode reported by the executor (e.g. Qoder ACP `currentModeId`). */
   runtimeMode?: string;
+  /** True for Qoder sessions where `disableCliBypass` blocks switching into `yolo` mode. */
+  qoderModeBypassBlocked?: boolean;
   /** Live CLI-native ACP slash commands advertised by Qoder CLI (`available_commands_update`). */
   qoderAvailableCommands?: QoderAvailableCommandSummary[];
   entryAgent?: NonNullable<Session['cliLaunchSnapshot']>['entryAgent'];
@@ -435,16 +437,29 @@ function sessionRuntimeFields(s: Session): Pick<SessionRow, 'runtimeId' | 'runti
   return {};
 }
 
+function isQoderBypassBlockedForRow(ds: DaemonSession): boolean {
+  if (ds.initConfig?.disableCliBypass === true) return true;
+  try {
+    return getBot(ds.larkAppId).config.disableCliBypass === true;
+  } catch {
+    return false;
+  }
+}
+
 function qoderLiveMetadataFields(
   ds: DaemonSession,
-): Pick<SessionRow, 'runtimeMode' | 'qoderAvailableCommands'> {
-  if (ds.session.cliId && ds.session.cliId !== 'qodercli') return {};
-  const out: Pick<SessionRow, 'runtimeMode' | 'qoderAvailableCommands'> = {};
+): Pick<SessionRow, 'runtimeMode' | 'qoderAvailableCommands' | 'qoderModeBypassBlocked'> {
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
+  if (cliId && cliId !== 'qodercli') return {};
+  const out: Pick<SessionRow, 'runtimeMode' | 'qoderAvailableCommands' | 'qoderModeBypassBlocked'> = {};
   const mode = sanitizeQoderRuntimeMode(ds.activeRuntimeMode);
   if (mode !== undefined) out.runtimeMode = mode;
   if (Array.isArray(ds.qoderAvailableCommands)) {
     const bounded = boundQoderAvailableCommands(ds.qoderAvailableCommands);
     if (bounded !== undefined) out.qoderAvailableCommands = bounded;
+  }
+  if (cliId === 'qodercli' && isQoderBypassBlockedForRow(ds)) {
+    out.qoderModeBypassBlocked = true;
   }
   return out;
 }
