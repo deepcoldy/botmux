@@ -3,9 +3,11 @@ import { LoadingState } from './dashboard-components.js';
 import { requestJson } from './dashboard-api.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { confirm } from './confirm-modal.js';
+import { setLeaveGuard } from './leave-guard.js';
 import { copyText } from './clipboard.js';
 import { useProviderRoster } from './provider-roster.js';
 import { controlCsrfHeaders } from './control-csrf.js';
+import { useT } from './react-hooks.js';
 
 // ─── Types (mirror src/dashboard/customization-api.ts payloads) ──────────────
 
@@ -114,19 +116,28 @@ function FragmentRow(props: {
   scope: Scope;
   onSaved: (snap: CustomizationSnapshotPayload) => void;
   onError: (msg: string) => void;
+  onDirtyChange?: (id: string, dirty: boolean) => void;
   /** In search-results mode show which stage/block the row lives in. */
   stageTag?: string;
 }) {
-  const { frag, scope } = props;
+  const { frag, scope, onDirtyChange } = props;
   const locale = rowLocale(frag, props.locale);
   const ls = frag.locales[locale] ?? { factory: '', override: null };
+  const savedValue = ls.override ?? ls.factory;
   const modified = ls.override !== null;
   const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(ls.override ?? ls.factory);
+  const [draft, setDraft] = useState(savedValue);
   const [busy, setBusy] = useState(false);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => { setDraft(ls.override ?? ls.factory); setEditing(false); }, [ls.override, ls.factory, locale]);
+
+  const dirtyId = `frag:${frag.key}`;
+  const isDirty = editing && draft !== savedValue;
+  useEffect(() => {
+    onDirtyChange?.(dirtyId, isDirty);
+  }, [dirtyId, isDirty, onDirtyChange]);
+  useEffect(() => () => { onDirtyChange?.(dirtyId, false); }, [dirtyId, onDirtyChange]);
 
   const save = async (value: string | null) => {
     setBusy(true);
@@ -255,6 +266,7 @@ function BlockGroup(props: {
   scope: Scope;
   onSaved: (snap: CustomizationSnapshotPayload) => void;
   onError: (msg: string) => void;
+  onDirtyChange?: (id: string, dirty: boolean) => void;
   stageTagFor?: (f: Fragment) => string | undefined;
 }) {
   return (
@@ -272,6 +284,7 @@ function BlockGroup(props: {
           scope={props.scope}
           onSaved={props.onSaved}
           onError={props.onError}
+          onDirtyChange={props.onDirtyChange}
           stageTag={props.stageTagFor?.(f)}
         />
       ))}
@@ -285,12 +298,21 @@ function SkillRowView(props: {
   skill: SkillRow;
   onSaved: (snap: CustomizationSnapshotPayload) => void;
   onError: (msg: string) => void;
+  onDirtyChange?: (id: string, dirty: boolean) => void;
 }) {
-  const { skill } = props;
+  const { skill, onDirtyChange } = props;
+  const savedValue = skill.override ?? skill.factory;
   const [open, setOpen] = useState(false);
-  const [draft, setDraft] = useState(skill.override ?? skill.factory);
+  const [draft, setDraft] = useState(savedValue);
   const [busy, setBusy] = useState(false);
   useEffect(() => { setDraft(skill.override ?? skill.factory); }, [skill.override, skill.factory]);
+
+  const dirtyId = `skill:${skill.name}`;
+  const isDirty = draft !== savedValue;
+  useEffect(() => {
+    onDirtyChange?.(dirtyId, isDirty);
+  }, [dirtyId, isDirty, onDirtyChange]);
+  useEffect(() => () => { onDirtyChange?.(dirtyId, false); }, [dirtyId, onDirtyChange]);
 
   const put = async (payload: Record<string, unknown>) => {
     setBusy(true);
@@ -506,12 +528,24 @@ function ScopedCustomization(props: {
   onScope: (scope: Scope) => void;
 }) {
   const { scope, hasWecomBots, data, loadErr } = props;
+  const tr = useT();
   const [toast, setToast] = useState<string | null>(null);
   const [locale, setLocale] = useState<string>('zh');
   const [tab, setTab] = useState<TabId>('new');
   const [query, setQuery] = useState('');
   const [showImport, setShowImport] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
+  const dirtyKeysRef = useRef<Set<string>>(new Set());
+  const [dirtyCount, setDirtyCount] = useState(0);
+  const discardConfirmingRef = useRef(false);
+  const reportDirty = useCallback((id: string, dirty: boolean) => {
+    const set = dirtyKeysRef.current;
+    const had = set.has(id);
+    if (dirty === had) return;
+    if (dirty) set.add(id);
+    else set.delete(id);
+    setDirtyCount(set.size);
+  }, []);
   // Confirm dialogs opened under this scope are withdrawn when it goes away.
   const dialogs = useRef<AbortController | null>(null);
   useEffect(() => {
@@ -519,9 +553,44 @@ function ScopedCustomization(props: {
     dialogs.current = controller;
     return () => controller.abort();
   }, []);
+  useEffect(() => {
+    if (dirtyCount === 0) return;
+    const cleanup = setLeaveGuard(() => ({
+      title: tr('workspaceAgents.discardTitle'),
+      message: tr('workspaceAgents.discard'),
+      confirmLabel: tr('workspaceAgents.discardConfirm'),
+    }));
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    const hasWindowEvents = typeof window !== 'undefined' && typeof window.addEventListener === 'function';
+    if (hasWindowEvents) window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      cleanup();
+      if (hasWindowEvents) window.removeEventListener?.('beforeunload', onBeforeUnload);
+    };
+  }, [dirtyCount, tr]);
   const ask = async (options: Parameters<typeof confirm>[0]): Promise<boolean> => {
     const signal = dialogs.current?.signal;
     return await confirm({ ...options, signal }) && !signal?.aborted;
+  };
+  const switchWithGuard = (apply: () => void) => {
+    if (dirtyKeysRef.current.size === 0) {
+      apply();
+      return;
+    }
+    if (discardConfirmingRef.current) return;
+    discardConfirmingRef.current = true;
+    void ask({
+      title: tr('workspaceAgents.discardTitle'),
+      message: tr('workspaceAgents.discard'),
+      confirmLabel: tr('workspaceAgents.discardConfirm'),
+      danger: true,
+    }).then(ok => {
+      discardConfirmingRef.current = false;
+      if (ok) apply();
+    });
   };
 
   const { commit } = props;
@@ -594,7 +663,7 @@ function ScopedCustomization(props: {
             role="tab"
             aria-selected={scope === id}
             className={`cz-scope-tab${scope === id ? ' cz-scope-tab-on' : ''}`}
-            onClick={() => { if (id !== scope) props.onScope(id); }}
+            onClick={() => { if (id !== scope) switchWithGuard(() => props.onScope(id)); }}
           >
             {label}
           </button>
@@ -665,7 +734,7 @@ function ScopedCustomization(props: {
               key={s.id}
               role="tab"
               className={`cz-stage-tab${activeTab === s.id ? ' cz-stage-tab-on' : ''}`}
-              onClick={() => setTab(s.id)}
+              onClick={() => { if (s.id !== activeTab) switchWithGuard(() => setTab(s.id)); }}
             >
               {s.label}
               {modifiedCountByStage[s.id] > 0 ? <span className="cz-tab-badge">{modifiedCountByStage[s.id]}</span> : null}
@@ -677,7 +746,7 @@ function ScopedCustomization(props: {
               <button
                 role="tab"
                 className={`cz-stage-tab${activeTab === 'skills' ? ' cz-stage-tab-on' : ''}`}
-                onClick={() => setTab('skills')}
+                onClick={() => { if (activeTab !== 'skills') switchWithGuard(() => setTab('skills')); }}
               >
                 内置 Skill
                 {skillsModified > 0 ? <span className="cz-tab-badge">{skillsModified}</span> : null}
@@ -692,7 +761,7 @@ function ScopedCustomization(props: {
             <>
               <div className="cz-locale-tabs">
                 {Object.keys(data.fragments[0]?.locales ?? { zh: 0, en: 0 }).map(loc => (
-                  <button key={loc} className={`cz-tab${locale === loc ? ' cz-tab-on' : ''}`} onClick={() => setLocale(loc)}>{loc.toUpperCase()}</button>
+                  <button key={loc} className={`cz-tab${locale === loc ? ' cz-tab-on' : ''}`} onClick={() => { if (loc !== locale) switchWithGuard(() => setLocale(loc)); }}>{loc.toUpperCase()}</button>
                 ))}
               </div>
               <input
@@ -746,6 +815,7 @@ function ScopedCustomization(props: {
                         scope={scope}
                         onSaved={onSaved}
                         onError={onError}
+                        onDirtyChange={reportDirty}
                         stageTagFor={f => stageLabel.get(f.stage) ?? f.stage}
                       />
                     ))
@@ -764,6 +834,7 @@ function ScopedCustomization(props: {
                     scope={scope}
                     onSaved={onSaved}
                     onError={onError}
+                    onDirtyChange={reportDirty}
                   />
                 </div>
               ))
@@ -787,7 +858,7 @@ function ScopedCustomization(props: {
               <span className="cz-sub">{data.skills.length} 个内置技能 · {skillsModified} 个已改/停用</span>
             </header>
             <div className="cz-section-body">
-              {data.skills.map(s => <SkillRowView key={s.name} skill={s} onSaved={onSaved} onError={onError} />)}
+              {data.skills.map(s => <SkillRowView key={s.name} skill={s} onSaved={onSaved} onError={onError} onDirtyChange={reportDirty} />)}
             </div>
           </div>
         )}

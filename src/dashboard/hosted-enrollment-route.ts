@@ -25,7 +25,12 @@ function writeJson(res: ServerResponse, status: number, body: unknown): void {
 
 function writeError(res: ServerResponse, error: unknown): void {
   if (error instanceof HostedEnrollmentError) {
-    writeJson(res, error.statusCode, { ok: false, error: error.code, message: error.message });
+    writeJson(res, error.statusCode, {
+      ok: false,
+      error: error.code,
+      message: error.message,
+      ...(error.previousPlatformUrl ? { previousPlatformUrl: error.previousPlatformUrl } : {}),
+    });
     return;
   }
   writeJson(res, 500, { ok: false, error: 'hosted_enrollment_failed' });

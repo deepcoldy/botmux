@@ -39,6 +39,37 @@ describe('botmux hosted enroll', () => {
     expect(JSON.parse(output[0]!)).toMatchObject({ ok: true, transportMode: 'hosted' });
   });
 
+  it('maps explicit cross-platform replacement flags onto the enrollment request', async () => {
+    const apply = vi.fn(async (request: HostedBotEnrollmentRequest) => ({
+      ok: true as const, appId: request.appId, hostedBotId: request.hostedBotId,
+      transportMode: 'hosted' as const, restarted: true,
+    }));
+    const dependencies = deps({ apply });
+    const code = await runHostedCommand([
+      'enroll', '--app-id', 'cli_cli1', '--hosted-bot-id', 'hb_cli',
+      '--platform-url', 'https://platform.example.com', '--generation', '2', '--incarnation', '3',
+      '--replace-other-platform', '--force-replace', '--json',
+    ], dependencies);
+
+    expect(code).toBe(0);
+    expect(apply).toHaveBeenCalledWith(expect.objectContaining({
+      allowCrossPlatformOverride: true,
+      forceCrossPlatformOverride: true,
+    }));
+  });
+
+  it('prints both override flags in help without starting enrollment', async () => {
+    const apply = vi.fn();
+    const dependencies = deps({ apply });
+    const output: string[] = [];
+    dependencies.log = message => { output.push(message); };
+
+    await expect(runHostedCommand(['enroll', '--help'], dependencies)).resolves.toBe(0);
+    expect(output.join('\n')).toContain('--replace-other-platform');
+    expect(output.join('\n')).toContain('--force-replace');
+    expect(apply).not.toHaveBeenCalled();
+  });
+
   it('fails before applying in a managed AI context', async () => {
     const apply = vi.fn();
     const dependencies = deps({ apply });

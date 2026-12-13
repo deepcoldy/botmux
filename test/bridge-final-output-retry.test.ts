@@ -72,6 +72,9 @@ vi.mock('../src/im/lark/client.js', () => ({
   MessageWithdrawnError: class MessageWithdrawnError extends Error {
     constructor(id: string) { super(`withdrawn: ${id}`); this.name = 'MessageWithdrawnError'; }
   },
+  MessageUpdateExpiredError: class MessageUpdateExpiredError extends Error {
+    constructor(id: string) { super(`expired: ${id}`); this.name = 'MessageUpdateExpiredError'; }
+  },
 }));
 
 vi.mock('../src/im/lark/doc-comment.js', () => ({
@@ -187,7 +190,7 @@ import {
   __testOnly_resetOrdinaryImDeliveries,
   setActiveSessionsRegistry,
 } from '../src/core/worker-pool.js';
-import { MessageWithdrawnError } from '../src/im/lark/client.js';
+import { MessageWithdrawnError, MessageUpdateExpiredError } from '../src/im/lark/client.js';
 import { markRetryAttempt } from '../src/services/failed-turn-retry.js';
 import { holdPurgeClickRollback, PURGE_CONTINUATION_WITHHELD, PURGE_IMAGES_NOT_APPLIED } from '../src/services/image-purge-recovery.js';
 import { emitSessionLifecycleHook } from '../src/services/session-lifecycle-hooks.js';
@@ -8311,5 +8314,65 @@ describe('purge-and-continue on the daemon side', () => {
     expect(sendWorkerInput(ds, { content: 'continue' }, 'retry-purge', { purgeUndersizedImages: true })).toBe(false);
     expect(ds.session.queuedActivationTail ?? []).toHaveLength(0);
     expect((ds.worker as any).send).not.toHaveBeenCalled();
+  });
+});
+
+describe('streaming card PATCH failure handling in bridge-final-output-retry client mock (#5192)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    updateMessageMock.mockReset();
+    updateMessageMock.mockImplementation(async () => {});
+    initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'),
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    setActiveSessionsRegistry(undefined);
+  });
+
+  it('handles a rejected streaming card PATCH without throwing a missing MessageUpdateExpiredError export', async () => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.streamCardId = 'om_stream_patch';
+    ds.currentTurnId = 'om_turn_patch';
+    setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any, { ready: true, failureNotified: false });
+    updateMessageMock.mockRejectedValueOnce(new Error('transient patch failure'));
+
+    (ds.worker as any).emit('message', {
+      type: 'screen_update',
+      content: 'running step 1',
+      status: 'working',
+      turnId: 'om_turn_patch',
+    } satisfies Extract<WorkerToDaemon, { type: 'screen_update' }>);
+
+    await vi.waitFor(() => expect(updateMessageMock).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(ds.cardPatchInFlight).toBe(false));
+    expect(ds.streamCardId).toBe('om_stream_patch');
+  });
+
+  it('clears ds.streamCardId cleanly when a streaming card PATCH fails with MessageUpdateExpiredError', async () => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.streamCardId = 'om_stream_expired';
+    ds.currentTurnId = 'om_turn_expired';
+    setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any, { ready: true, failureNotified: false });
+    updateMessageMock.mockRejectedValueOnce(new MessageUpdateExpiredError('om_stream_expired'));
+
+    (ds.worker as any).emit('message', {
+      type: 'screen_update',
+      content: 'running step 2',
+      status: 'working',
+      turnId: 'om_turn_expired',
+    } satisfies Extract<WorkerToDaemon, { type: 'screen_update' }>);
+
+    await vi.waitFor(() => expect(updateMessageMock).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(ds.cardPatchInFlight).toBe(false));
+    expect(ds.streamCardId).toBeUndefined();
   });
 });

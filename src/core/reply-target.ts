@@ -738,6 +738,20 @@ export function beginReplyTargetTurn(
   ds.session.currentReplyTarget = undefined;
 }
 
+/** Resolve the real Feishu message_id (`om_…`) that a unified reply card for
+ *  `turnId` anchors/replies against. Never returns a chat id (`oc_…`) or a
+ *  synthetic turn id (`trg_…`, `schedule:…`, …). */
+export function resolveReplyCardTargetMessageId(
+  ds: Pick<DaemonSession, 'scope' | 'chatId' | 'session' | 'currentReplyTarget'>,
+  turnId: string,
+): string | undefined {
+  const target = frozenReplyContextForTurn(ds, turnId).target;
+  if (target.mode === 'thread' || target.mode === 'quote') {
+    return target.rootMessageId.startsWith('om_') ? target.rootMessageId : undefined;
+  }
+  return undefined;
+}
+
 /** Resolve a turn's immutable inbound destination, falling back only for
  * legacy/non-Lark turns that predate the bounded registry. */
 export function frozenReplyContextForTurn(

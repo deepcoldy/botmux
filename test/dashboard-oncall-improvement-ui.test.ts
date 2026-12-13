@@ -5,8 +5,10 @@ import { OncallImprovementSection, WorkingDirSection } from '../src/dashboard/we
 import { t } from '../src/dashboard/web/ui.js';
 import { BotProfileRequestContext } from '../src/dashboard/web/wecom-bot-config.js';
 import { TraceViewer, TraceSettings } from '../src/dashboard/web/oncall-traces.js';
+import { DropdownField } from '../src/dashboard/web/field-controls.js';
 import { OncallWorkbench, type OncallReviewPanel } from '../src/dashboard/web/oncall-workbench.js';
 import { __testOnly_resetGroupsSnapshotCache } from '../src/dashboard/web/groups-api.js';
+import type { TraceRow } from '../src/services/oncall-trace-view.js';
 import type { AuthorizationDiagnostics } from '../src/services/oncall-improvement/authorization-diagnostics.js';
 import type { OncallSelfImprovementConfig } from '../src/services/oncall-improvement/policy.js';
 
@@ -181,6 +183,174 @@ it('edits recording in the trace list without resubmitting the bot working direc
   expect(fetcher.mock.calls[1][0]).toBe('/api/bots/cli_fixture/oncall-self-improvement/traces');
   expect(JSON.parse(String(fetcher.mock.calls[1][1].body))).toEqual({ traceDir: '/repo-oncall-trace', days: 0, confirmExpiry: false, traceBytedcli: true });
   expect(saved).toHaveBeenCalledWith(expect.objectContaining({ traceDir: '/repo-oncall-trace' }));
+});
+
+async function mountTraceList(rows: TraceRow[], options?: Parameters<typeof TestRenderer.create>[1]) {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const props = {
+    bot: { ...bot, defaultOncall: { enabled: true, workingDir: '/repo', traceDir: '/traces' } },
+    browser: '1'.repeat(32), active: true, expand: false, setup: vi.fn(), children: () => null,
+  };
+  const fetcher = vi.fn(async (url: string) => {
+    const session = new URL(url, 'http://localhost').searchParams.get('session');
+    return Response.json(session ? {
+      row: rows.find(row => row.sessionId === session), path: '/traces', repos: [], skills: [], userSkills: [],
+    } : { rows, bytes: 0 });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  await act(async () => { mounted = TestRenderer.create(createElement(TraceViewer, props), options); });
+  const root = mounted!.root;
+  const sessions = () => root.findAllByProps({ className: 'oc-session' });
+  const status = () => root.findByProps({ className: 'oc-trace-page-status' });
+  const arrow = (direction: 'prev' | 'next') => root.findByProps({ 'data-action': 'trace-page-' + direction });
+  const pageButton = (page: number) => root.findByProps({ 'aria-label': t('ocTrace.pagination.page', { page }) });
+  const choose = (dataInput: string, value: string) => act(async () => {
+    root.findAllByType(DropdownField).find(field => field.props.dataInput === dataInput)!.props.onChange(value);
+  });
+  const click = (button: ReactTestInstance) => act(async () => button.props.onClick());
+  function expectPage(page: number, from: number, to: number, total: number) {
+    expect(pageButton(page).props['aria-current']).toBe('page');
+    expect(status().children.join('')).toBe(t('ocTrace.pagination.summary', { from, to, total }));
+    expect(sessions()).toHaveLength(to - from + 1);
+  }
+  return { root, props, fetcher, sessions, arrow, pageButton, choose, click, expectPage };
+}
+
+function traceRows(count: number): TraceRow[] {
+  return Array.from({ length: count }, (_, i) => ({
+    sessionId: 'trace-' + (i + 1), topic: 'Trace ' + (i + 1), chatId: 'oc_recent', chatName: 'Recent group',
+    createdAt: new Date().toISOString(), turnCount: 1,
+  }));
+}
+
+it('paginates traces locally with 20 rows by default and offers all three page sizes', async () => {
+  const scrollIntoView = vi.fn();
+  let top = 120;
+  const list = await mountTraceList(traceRows(45), {
+    createNodeMock: el => el.type === 'section' && el.props.className === 'oc-card oc-traces'
+      ? { getBoundingClientRect: () => ({ top }), scrollIntoView } : null,
+  });
+  const { arrow, pageButton, choose, click, expectPage } = list;
+  expect(list.root.findByType('nav').props['aria-label']).toBe(t('ocTrace.pagination.label'));
+  expect(list.root.findByProps({ className: 'oc-trace-page-status' }).props['aria-live']).toBe('polite');
+  const size = list.root.findAllByType(DropdownField).find(field => field.props.dataInput === 'tracePageSize')!;
+  expect(size.props.options.map((option: { value: string }) => option.value)).toEqual(['10', '20', '50']);
+  expect(size.props.value).toBe('20');
+  expectPage(1, 1, 20, 45);
+  expect(arrow('prev').props.disabled).toBe(true);
+  await click(arrow('next'));
+  expectPage(2, 21, 40, 45);
+  expect(list.sessions()[0].findByType('strong').children).toEqual(['Trace 21']);
+  expect(scrollIntoView).not.toHaveBeenCalled();
+  top = 119;
+  await click(pageButton(3));
+  expectPage(3, 41, 45, 45);
+  expect(scrollIntoView).toHaveBeenCalledWith({ block: 'start' });
+  expect(arrow('next').props.disabled).toBe(true);
+  await click(arrow('prev'));
+  expectPage(2, 21, 40, 45);
+  await choose('tracePageSize', '10');
+  expectPage(1, 1, 10, 45);
+  expect(list.root.findAllByProps({ className: 'oc-page-btn oc-page-num' }).map(node => node.children[0])).toEqual(['1', '2', '3', '4', '5']);
+  await click(pageButton(5));
+  await choose('tracePageSize', '20');
+  expectPage(1, 1, 20, 45);
+  await click(arrow('next'));
+  await choose('tracePageSize', '50');
+  expectPage(1, 1, 45, 45);
+  expect(arrow('prev').props.disabled).toBe(true);
+  expect(arrow('next').props.disabled).toBe(true);
+  expect(list.fetcher).toHaveBeenCalledTimes(1);
+});
+
+it('shows the endpoints, adjacent pages and ellipses in a long trace list', async () => {
+  const { root, pageButton, choose, click, expectPage } = await mountTraceList(traceRows(81));
+  const items = () => root.findByProps({ className: 'oc-trace-page-buttons' })
+    .findAll(node => ['oc-page-btn oc-page-num', 'oc-page-ellipsis'].includes(node.props.className))
+    .map(node => node.children[0]);
+  await choose('tracePageSize', '10');
+  expect(items()).toEqual(['1', '2', '…', '9']);
+  await click(pageButton(2));
+  await click(pageButton(3));
+  await click(pageButton(4));
+  await click(pageButton(5));
+  expect(items()).toEqual(['1', '…', '4', '5', '6', '…', '9']);
+  expectPage(5, 41, 50, 81);
+  expect(root.findAllByProps({ className: 'oc-page-ellipsis', 'aria-hidden': 'true' })).toHaveLength(2);
+  await click(pageButton(9));
+  expect(items()).toEqual(['1', '…', '8', '9']);
+  expectPage(9, 81, 81, 81);
+});
+
+it('resets trace pagination and dismisses the reader on filter and bot changes', async () => {
+  const old = new Date(Date.now() - 45 * 86400000).toISOString();
+  const rows = traceRows(91).map((row, i) => i < 50 ? row
+    : { ...row, chatId: 'oc_old', chatName: 'Archive group', createdAt: old });
+  const { root, props, sessions, arrow, choose, click, expectPage } = await mountTraceList(rows);
+  await click(arrow('next'));
+  await click(sessions()[0]);
+  expect(root.findAllByType('dialog')).toHaveLength(1);
+  await choose('traceGroup', 'oc_recent');
+  expectPage(1, 1, 20, 50);
+  expect(root.findAllByType('dialog')).toHaveLength(0);
+  await click(arrow('next'));
+  await click(sessions()[0]);
+  await choose('traceTime', '7');
+  expectPage(1, 1, 20, 50);
+  expect(root.findAllByType('dialog')).toHaveLength(0);
+  await choose('traceGroup', 'oc_old');
+  expect(root.findAllByType('nav')).toHaveLength(0);
+  const clear = root.findAllByType('button').find(node => node.children.includes(t('ocTrace.clear')))!;
+  await click(clear);
+  expectPage(1, 1, 20, 91);
+  expect(root.findByProps({ 'data-input': 'traceGroup' }).props.value).toBe('');
+  expect(root.findByProps({ 'data-input': 'traceTime' }).props.value).toBe('0');
+  await click(arrow('next'));
+  await click(sessions()[0]);
+  await choose('tracePageSize', '10');
+  expect(root.findAllByType('dialog')).toHaveLength(0);
+  expectPage(1, 1, 10, 91);
+  await click(arrow('next'));
+  await click(sessions()[0]);
+  await act(async () => mounted!.update(createElement(TraceViewer, {
+    ...props, bot: { ...props.bot, larkAppId: 'cli_other' },
+  })));
+  expectPage(1, 1, 10, 91);
+  expect(root.findAllByType('dialog')).toHaveLength(0);
+});
+
+it('returns to the page and focuses the row reached in the inline trace reader', async () => {
+  const rows = traceRows(25);
+  rows[20].restricted = true;
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback));
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(private callback: (entries: { contentRect: { width: number } }[]) => void) {}
+    observe() { this.callback([{ contentRect: { width: 800 } }]); }
+    disconnect() {}
+  });
+  const focus = vi.fn();
+  const scrollIntoView = vi.fn();
+  const card = {
+    getBoundingClientRect: () => ({ top: 200 }),
+    querySelector: () => null,
+    querySelectorAll: () => list.sessions().map(session => {
+      const topic = session.findByType('strong').children[0];
+      return { focus: () => focus(topic), scrollIntoView: (options: ScrollIntoViewOptions) => scrollIntoView(topic, options) };
+    }),
+  };
+  const list = await mountTraceList(rows, { createNodeMock: el => el.type === 'section' && el.props.className === 'oc-card oc-traces' ? card : null });
+  const { root, sessions, click, expectPage } = list;
+  await click(sessions()[19]);
+  await click(root.findByProps({ 'aria-label': t('ocTrace.next') }));
+  expect(root.findByType('article').props['aria-label']).toBe('Trace 22');
+  for (const callback of frames.splice(0)) callback(0);
+  await click(root.findByProps({ 'aria-label': t('ocTrace.back') }));
+  expectPage(2, 21, 25, 25);
+  expect(focus).not.toHaveBeenCalled();
+  for (const callback of frames.splice(0)) callback(0);
+  expect(focus).toHaveBeenCalledExactlyOnceWith('Trace 22');
+  expect(scrollIntoView).toHaveBeenCalledExactlyOnceWith('Trace 22', { block: 'nearest' });
 });
 
 it.each([true, false])('requires explicit confirmation when changing bytedcli capture to %s', async enabled => {

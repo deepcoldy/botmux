@@ -125,8 +125,7 @@ function TargetPicker({ onClose }: { onClose: () => void }): React.JSX.Element {
     void workspace.open(item.target);
   }, [onClose]);
 
-  const onKeyDown = (ev: React.KeyboardEvent) => {
-    if (ev.key === 'Escape') { ev.preventDefault(); onClose(); return; }
+  const onSearchKeyDown = (ev: React.KeyboardEvent<HTMLInputElement>) => {
     if (ev.key === 'ArrowDown') { ev.preventDefault(); setCursor(c => Math.min(c + 1, visible.length - 1)); return; }
     if (ev.key === 'ArrowUp') { ev.preventDefault(); setCursor(c => Math.max(c - 1, 0)); return; }
     if (ev.key === 'Enter' && visible[cursor]) { ev.preventDefault(); choose(visible[cursor]); }
@@ -143,13 +142,19 @@ function TargetPicker({ onClose }: { onClose: () => void }): React.JSX.Element {
   return (
     <>
       <div className="terminal-picker-backdrop" onMouseDown={onClose} />
-      <div className="terminal-picker" role="dialog" aria-label={t('terminal.connect')} onKeyDown={onKeyDown}>
+      <div
+        className="terminal-picker"
+        role="dialog"
+        aria-label={t('terminal.connect')}
+        onKeyDown={ev => { if (ev.key === 'Escape') { ev.preventDefault(); onClose(); } }}
+      >
         <input
           ref={inputRef}
           className="terminal-picker-search"
           placeholder={t('terminal.picker.search')}
           value={query}
           onChange={e => setQuery(e.target.value)}
+          onKeyDown={onSearchKeyDown}
         />
         <div className="terminal-picker-list">
           {!targets && !error ? <div className="terminal-picker-empty">{t('terminal.picker.loading')}</div> : null}

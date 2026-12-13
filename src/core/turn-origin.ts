@@ -10,9 +10,11 @@
  * environment or files it can write.
  */
 import type { DaemonSession } from './types.js';
-import { REPORT_RELAY_CONNECTOR_ID, TRIGGER_SOURCE_TYPES, type TriggerSourceType } from '../services/trigger-types.js';
+import { REPORT_RELAY_CONNECTOR_ID, TRIGGER_SOURCE_TYPES, type TriggerRequest, type TriggerSourceType } from '../services/trigger-types.js';
 import { parseScheduledTurnId } from './scheduled-turn-provenance.js';
 import { registryEntryProvesHumanSender, registryTurnMayAuthenticateHuman } from './reply-target.js';
+import { isDutyOwnerTurn, isDutyTurn } from '../utils/duty-turn.js';
+import { isWebhookCredentialTurn } from './workflow-event-turn.js';
 
 export const TURN_ORIGINS = ['im', 'dispatch', 'schedule', 'trigger', 'recovery', 'unknown'] as const;
 export type TurnOrigin = typeof TURN_ORIGINS[number];
@@ -91,9 +93,62 @@ export function isExternallySubmittedTriggerSource(source: { type: string; conne
     && source.connectorId !== REPORT_RELAY_CONNECTOR_ID;
 }
 
+const NON_HUMAN_UI_CONNECTOR_IDS: ReadonlySet<string> = new Set([
+  REPORT_RELAY_CONNECTOR_ID,
+  'ask-continuation',
+  'project-import',
+  'duty-sessions',
+  'message-listener-preview',
+]);
+
+/** Whether a trigger request dispatched via `trigger-session` represents a
+ *  genuine human-initiated IM turn (e.g. `/ai` dispatch or Dashboard UI turn)
+ *  that may be admitted to the unified reply card when the target session also
+ *  satisfies every Feishu chat/reply-target/CLI/sandbox gate. Fail-closed:
+ *  webhooks, schedules, workflows, VC meetings, headless runs, internal relays,
+ *  HTTP response-mode turns, suppressed-final turns, handoff live cards, and
+ *  private duty turns are all excluded. */
+export function isHumanReplyCardTriggerRequest(
+  req: Pick<TriggerRequest, 'source' | 'options' | 'presentation'>,
+  triggerId: string,
+  context: {
+    verifiedUserWebhook?: boolean;
+    suppressFinalOutput?: boolean;
+    hasMessageListener?: boolean;
+  } = {},
+): boolean {
+  if (!triggerId.startsWith('trg_')) return false;
+  if (isDutyTurn(triggerId) || isDutyOwnerTurn(triggerId)) return false;
+  if (triggerId.startsWith('trg_runas_internal_') || isWebhookCredentialTurn(triggerId)) return false;
+  if (context.verifiedUserWebhook || context.suppressFinalOutput || context.hasMessageListener) return false;
+  if (req.source.type !== 'ui') return false;
+  if (req.source.connectorId && NON_HUMAN_UI_CONNECTOR_IDS.has(req.source.connectorId)) return false;
+  if (req.options?.dryRun || req.options?.waitForFinalOutput || req.options?.asyncReturnSessionId || req.options?.suppressFinalOutput) return false;
+  if (req.presentation?.liveCard === 'on-start') return false;
+  return true;
+}
+
+const humanReplyCardTriggerTurns = new Set<string>();
+
+export function rememberHumanReplyCardTriggerTurn(turnId: string): void {
+  if (!turnId || !turnId.startsWith('trg_')) return;
+  humanReplyCardTriggerTurns.delete(turnId);
+  humanReplyCardTriggerTurns.add(turnId);
+  while (humanReplyCardTriggerTurns.size > TRIGGER_TURN_LIMIT) {
+    const oldest = humanReplyCardTriggerTurns.values().next().value;
+    if (oldest === undefined) break;
+    humanReplyCardTriggerTurns.delete(oldest);
+  }
+}
+
+export function isHumanReplyCardTriggerTurn(turnId: string): boolean {
+  return humanReplyCardTriggerTurns.has(turnId);
+}
+
 export function __testOnly_resetTriggerTurns(): void {
   triggerTurns.clear();
   externalTriggerTurns.clear();
+  humanReplyCardTriggerTurns.clear();
 }
 
 type OriginSession = Pick<DaemonSession, 'activeInteractiveTurn'> & {

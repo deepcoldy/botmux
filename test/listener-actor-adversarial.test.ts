@@ -33,7 +33,7 @@ import { bindMessageListenerExecution } from '../src/services/message-listener-i
 import { evaluateMessageListener, resolveEffectiveMessageListener } from '../src/services/message-listener.js';
 import { resolveBytedcliAuthority, type BytedcliAuthorityDependencies } from '../src/core/bytedcli-broker-authority.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
-import { readProcessStartIdentity } from '../src/utils/process-identity.js';
+import { readAttestedProcessStartIdentity } from '../src/utils/process-identity.js';
 import { triggerSessionTurn } from '../src/core/trigger-session.js';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
 import { __testOnly_activeSessions as daemonActiveSessions, __testOnly_handleThreadReply as handleThreadReply } from '../src/daemon.js';
@@ -72,7 +72,8 @@ async function fixture(senderType: 'bot' | 'user' = 'bot', replyMode: 'thread' |
     messageListenerExecution: bindMessageListenerExecution('om_A', listener(), getBot(appId).config.messageListenerGroupRevisions?.[chatId]),
   });
   session.larkAppId = appId; sessionStore.updateSession(session);
-  const start = readProcessStartIdentity(process.pid)!;
+  // Match the broker's attested process identity, including Darwin's subsecond start time.
+  const start = readAttestedProcessStartIdentity(process.pid)!;
   const ds = { session, larkAppId: appId, chatId, chatType: 'group', scope: replyMode === 'chat' ? 'chat' : 'thread', workerGeneration: 7, cliReady: true,
     worker: { pid: process.pid, killed: false, send: vi.fn() }, localProcessAttestation: { backendType: 'pty',
       workerGeneration: 7, cliPid: process.pid, cliProcStart: start },
@@ -219,7 +220,7 @@ describe('listener actor adversarial sequences', () => {
     Object.assign(f.ds.managedTurnOrigin!.trustedCaller!, { observedByListener: true });
     expect(await f.authorize()).toMatchObject({ ok: false, errorCode: 'actor_required' });
     const auth = await resolveBytedcliAuthority(f.deps, f.ds.session.sessionId,
-      { pid: process.pid, procStart: readProcessStartIdentity(process.pid)! }, parseBytedcliOperation(['auth', 'status']));
+      { pid: process.pid, procStart: readAttestedProcessStartIdentity(process.pid)! }, parseBytedcliOperation(['auth', 'status']));
     expect(auth).toMatchObject({ ok: false, errorCode: 'actor_required' }); expect(f.requested).toEqual([]);
     delete f.ds.managedTurnOrigin!.trustedCaller!.observedByListener;
     f.ds.managedTurnOrigin!.identityTurnId = 'om_direct'; f.ds.managedTurnOrigin!.turnId = 'om_direct';
