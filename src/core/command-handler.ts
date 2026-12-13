@@ -3518,7 +3518,14 @@ export async function handleCommand(
         const modeArgs = message.content.replace(/^\/mode(?:@\S+)?\s*/i, '').trim().split(/\s+/).filter(Boolean);
         const bypassBlocked = botCfg.disableCliBypass === true || ds.initConfig?.disableCliBypass === true;
         if (modeArgs.length === 0) {
-          const currentMode = ds.activeRuntimeMode ?? ds.session.qoderMode ?? (bypassBlocked ? 'default' : 'yolo');
+          // Prefer the observed runtime mode / explicit /mode choice, then the
+          // fork/respawn startup mode (this PR's configured default), before
+          // the legacy yolo fallback — otherwise a bot configured to `auto`
+          // is misreported as yolo when no runtime mode has been observed yet.
+          const currentMode = ds.activeRuntimeMode
+            ?? ds.session.qoderMode
+            ?? ds.initConfig?.qoderPermissionMode
+            ?? (bypassBlocked ? 'default' : 'yolo');
           await sessionReply(rootId, t(
             bypassBlocked ? 'cmd.mode.current_bypass_blocked' : 'cmd.mode.current',
             { current: currentMode, modes: QODER_PERMISSION_MODES.join(', ') },

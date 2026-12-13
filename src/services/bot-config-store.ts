@@ -777,10 +777,12 @@ async function applyConfigFieldInternal(
   // memory in onCommitted so concurrent writes apply in commit order rather than
   // in the (possibly inverted) order their post-lock continuations run.
   let committedQoderPermissionMode: QoderPermissionMode | undefined;
+  let committedDisableCliBypass = false;
   let qoderMemoryPublish = false;
   const r = await rmwBotEntry<string | null>(larkAppId, (entry) => {
     clearedRemoteOptions = {};
     committedQoderPermissionMode = undefined;
+    committedDisableCliBypass = entry.disableCliBypass === true;
     qoderMemoryPublish = false;
     // Snapshot for the pane-argv budget check on env / envUnset below (the
     // callback mutates `entry` in place before the generic write branch).
@@ -1131,12 +1133,17 @@ async function applyConfigFieldInternal(
     // Capture the exact committed qoder value (canonical or absent) for ordered
     // memory publication in onCommitted.
     committedQoderPermissionMode = normalizeQoderPermissionMode(entry.qoderPermissionMode);
+    committedDisableCliBypass = entry.disableCliBypass === true;
     qoderMemoryPublish = true;
     return { write: true, result: null };
   }, {
     onCommitted: () => {
       if (qoderMemoryPublish) {
-        getBot(larkAppId).config.qoderPermissionMode = committedQoderPermissionMode;
+        const committedBot = getBot(larkAppId);
+        committedBot.config.qoderPermissionMode = committedQoderPermissionMode;
+        // Also publish the authoritative ceiling so a cross-process bypass edit
+        // is reflected in memory even when this write was unrelated (model).
+        committedBot.config.disableCliBypass = committedDisableCliBypass;
       }
       if (isClosedCardPrivacy) {
         const currentBot = getBot(larkAppId);

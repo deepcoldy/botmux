@@ -5791,10 +5791,7 @@ export function ensureReadonlyTaskContinuationAttached(
           dispatchAttempt: dispatch.dispatchAttempt,
           ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestLaunchCommandsForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
           ...(ds.crashDiagnosticParked ? { replyDelivery: latestReplyDeliveryForRespawn(ds) } : {}),
-          ...(ds.crashDiagnosticParked ? {
-            qoderPermissionMode: latestQoderPermissionModeForRespawn(ds),
-            disableCliBypass: latestDisableCliBypassForRespawn(ds),
-          } : {}),
+          ...(ds.crashDiagnosticParked ? latestQoderLaunchPatchForRespawn(ds) : {}),
           trustedCaller: current.trustedCaller,
           ...(turnCallerOpenIdFor(ds, dispatch.turnId)
             ? { turnCallerOpenId: turnCallerOpenIdFor(ds, dispatch.turnId)! }
@@ -12651,20 +12648,84 @@ export function latestQoderPermissionModeForRespawn(
   try {
     const botCfg = getBot(ds.larkAppId).config;
     if (sessionCliId(ds, botCfg) !== 'qodercli') return undefined;
-    return botCfg.qoderPermissionMode ?? null;
+    if (botCfg.qoderPermissionMode !== undefined) return botCfg.qoderPermissionMode;
+    // The Bot default CLI moved off qoder (which drops the bot-level mode), but
+    // this session is pinned to qoder. Preserve the mode captured at its last
+    // fork instead of resetting the pinned session to legacy yolo.
+    if (botCfg.cliId !== 'qodercli') {
+      return ds.initConfig?.qoderPermissionMode ?? null;
+    }
+    // Bot still defaults to qoder and the mode was explicitly unset → clear.
+    return null;
   } catch {
     return undefined;
   }
 }
 
-/** Latest disableCliBypass ceiling for an in-worker respawn; false is carried
- *  explicitly so a stale fork-time true/false snapshot is refreshed. */
+/** Latest disableCliBypass ceiling for an in-worker respawn. Only meaningful
+ *  for Qoder (whose permission mode resolves against it); return undefined for
+ *  other CLIs so restart messages keep their exact historical shape. */
 export function latestDisableCliBypassForRespawn(ds: DaemonSession): boolean | undefined {
   try {
-    return getBot(ds.larkAppId).config.disableCliBypass === true;
+    const botCfg = getBot(ds.larkAppId).config;
+    if (sessionCliId(ds, botCfg) !== 'qodercli') return undefined;
+    return botCfg.disableCliBypass === true;
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Qoder launch fields to fold into a parked-worker `message`/restart patch.
+ * Returns `{}` for non-Qoder (or lookup failure) so exact IPC shapes are
+ * unchanged; for Qoder carries the tri-state mode (null = clear) and the fresh
+ * bypass ceiling together.
+ */
+export function latestQoderLaunchPatchForRespawn(
+  ds: DaemonSession,
+): { qoderPermissionMode?: import('../services/qoder-permission-mode.js').QoderPermissionMode | null; disableCliBypass?: boolean } {
+  const mode = latestQoderPermissionModeForRespawn(ds);
+  if (mode === undefined) return {};
+  return {
+    qoderPermissionMode: mode,
+    disableCliBypass: latestDisableCliBypassForRespawn(ds),
+  };
+}
+
+/**
+ * Raw configured Qoder mode for a cold-fork init. Live bot config wins; when the
+ * Bot default CLI moved off qoder (which drops the bot-level mode) but this
+ * session is pinned to qoder, fall back to the mode captured in the frozen
+ * `ds.initConfig` so the pinned session keeps its safe mode instead of yolo.
+ * Returns undefined when there is no mode to send (omit the field).
+ */
+export function resolveQoderModeForFork(
+  ds: DaemonSession,
+  botCfg: BotConfig,
+  agentCliId: string,
+): import('../services/qoder-permission-mode.js').QoderPermissionMode | undefined {
+  if (agentCliId !== 'qodercli') return undefined;
+  if (botCfg.qoderPermissionMode !== undefined) return botCfg.qoderPermissionMode;
+  if (botCfg.cliId !== 'qodercli') return ds.initConfig?.qoderPermissionMode;
+  return undefined;
+}
+
+/** Init spread for a cold/adopted fork: resolved effective Qoder mode or {}. */
+export function qoderForkInitFields(
+  ds: DaemonSession,
+  botCfg: BotConfig,
+  agentCliId: string,
+  workflowNodeSession: boolean,
+): { qoderPermissionMode?: import('../services/qoder-permission-mode.js').QoderPermissionMode } {
+  const mode = resolveQoderModeForFork(ds, botCfg, agentCliId);
+  if (mode === undefined) return {};
+  return {
+    qoderPermissionMode: resolveEffectiveQoderPermissionMode({
+      configuredMode: mode,
+      disableCliBypass: botCfg.disableCliBypass === true,
+      workflowNodeSession,
+    }),
+  };
 }
 
 
@@ -12870,18 +12931,25 @@ export function requestSessionRestart(
         ds.cliReady = false;
         try {
           const restartEnv = opts.topicEffort ? undefined : restartSessionEnvFields(ds);
+          // Only Qoder sessions carry these keys; spreading an explicit
+          // undefined/false onto other CLIs would change the exact restart IPC
+          // shape asserted by crash-loop tests.
+          const restartQoderMode = opts.topicEffort ? undefined : latestQoderPermissionModeForRespawn(ds);
+          const restartQoderBypass = opts.topicEffort ? undefined : latestDisableCliBypassForRespawn(ds);
+          const restartQoderPatch = restartQoderMode !== undefined
+            ? { qoderPermissionMode: restartQoderMode, ...(restartQoderBypass !== undefined ? { disableCliBypass: restartQoderBypass } : {}) }
+            : {};
           ds.worker.send({ type: 'restart', attemptId, ...restartIpcReason(observer.source), ...cwdMove,
             ...(opts.allowUnconfirmedActivationReplay === true ? { allowUnconfirmedActivationReplay: true as const } : {}),
             ...(opts.launchSettingChange ? { launchSettingChange: true as const } : {}),
             ...(opts.topicEffort ? {} : { ...restartEnv, ...pinEffort, ...(opts.preserveClaudeAdvisor ? preservedClaudeAdvisorForRespawn(ds) : latestClaudeAdvisorForRespawn(ds)) }), model, codexModelPinApply,
             ...(opts.topicEffort ? { topicEffort: opts.topicEffort } : {}),
+            ...restartQoderPatch,
             traexAutoModel: opts.topicEffort ? null : latestTraexAutoModelForRespawn(ds),
             ...(opts.topicEffort ? {} : { codexRpcInput: latestCodexRpcInputForRespawn(ds),
               larkToolBinding: latestLarkToolBindingForRespawn(ds),
               triggerUserAuth: latestTriggerUserAuthForRespawn(ds),
               replyDelivery: latestReplyDeliveryForRespawn(ds),
-              qoderPermissionMode: latestQoderPermissionModeForRespawn(ds),
-              disableCliBypass: latestDisableCliBypassForRespawn(ds),
               ...latestLaunchCommandsForRespawn(ds),
               ...(nextStatuslineLaunchGen ? { statuslineLaunchGen: nextStatuslineLaunchGen } : {}) }) } as DaemonToWorker);
           // The Worker folds this tri-state patch into lastInitConfig before
@@ -24975,6 +25043,7 @@ function sendWorkerInputUnmetered(
     ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
     ...(ds.crashDiagnosticParked ? { larkToolBinding: latestLarkToolBindingForRespawn(ds), triggerUserAuth: latestTriggerUserAuthForRespawn(ds) } : {}),
     ...(ds.crashDiagnosticParked ? { replyDelivery: latestReplyDeliveryForRespawn(ds) } : {}),
+    ...(ds.crashDiagnosticParked ? latestQoderLaunchPatchForRespawn(ds) : {}),
     ...(ds.crashDiagnosticParked ? latestLaunchCommandsForRespawn(ds) : {}),
     ...(codexAppInput ? { codexAppInput } : {}),
     ...(admittedLinkRefs.mode === 'disabled' ? {} : { linkRefMode: admittedLinkRefs.mode }),
@@ -25651,6 +25720,7 @@ export function promoteQueuedActivationTail(
       ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
       ...(ds.crashDiagnosticParked ? { larkToolBinding: latestLarkToolBindingForRespawn(ds), triggerUserAuth: latestTriggerUserAuthForRespawn(ds) } : {}),
       ...(ds.crashDiagnosticParked ? { replyDelivery: latestReplyDeliveryForRespawn(ds) } : {}),
+      ...(ds.crashDiagnosticParked ? latestQoderLaunchPatchForRespawn(ds) : {}),
       ...(ds.crashDiagnosticParked ? latestLaunchCommandsForRespawn(ds) : {}),
       ...(codexAppInput ? { codexAppInput } : {}),
       ...(admittedLinkRefs.mode !== 'disabled'
@@ -28987,13 +29057,7 @@ function forkWorkerPrepared(
     dshProfile: botCfg.dshProfile,
     // dsh runtime variant (official runner vs dsh-tui PTY TUI).
     dshRuntime: botCfg.dshRuntime,
-    ...(agentCfg.cliId === 'qodercli' && botCfg.qoderPermissionMode !== undefined ? {
-      qoderPermissionMode: resolveEffectiveQoderPermissionMode({
-        configuredMode: botCfg.qoderPermissionMode,
-        disableCliBypass: botCfg.disableCliBypass === true,
-        workflowNodeSession: isWorkflowNodeSessionMarker(ds.session.workflowNode),
-      }),
-    } : {}),
+    ...qoderForkInitFields(ds, botCfg, agentCfg.cliId, isWorkflowNodeSessionMarker(ds.session.workflowNode)),
     disableCliBypass: botCfg.disableCliBypass === true,
     // Codex App no-progress nudge tuning: read live from bot config so
     // /config set noProgressNotify takes effect on the next worker fork
@@ -45157,13 +45221,7 @@ function forkAdoptWorkerUnmetered(
     turnTimeoutMs: botCfg.turnTimeoutMs,
     dshProfile: botCfg.dshProfile,
     dshRuntime: botCfg.dshRuntime,
-    ...(adoptedCliId === 'qodercli' && botCfg.qoderPermissionMode !== undefined ? {
-      qoderPermissionMode: resolveEffectiveQoderPermissionMode({
-        configuredMode: botCfg.qoderPermissionMode,
-        disableCliBypass: botCfg.disableCliBypass === true,
-        workflowNodeSession: isWorkflowNodeSessionMarker(ds.session.workflowNode),
-      }),
-    } : {}),
+    ...qoderForkInitFields(ds, botCfg, adoptedCliId, isWorkflowNodeSessionMarker(ds.session.workflowNode)),
     disableCliBypass: botCfg.disableCliBypass === true,
     // Same live-read pattern as the primary init: adopt re-forks gate on the
     // adopted CLI id.
