@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, extname, isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { writeFileAtomic0600 } from '../services/cli-credential-source.js';
 import {
@@ -73,27 +73,64 @@ async function loadRuntimePluginModule(modulePath: string): Promise<LoadedRuntim
   if (existing) return existing;
 
   const load = (async (): Promise<LoadedRuntimePlugin> => {
-    // Content + file-generation identity immediately before the async import.
-    const before = captureRuntimePluginBinding(modulePath);
-    let mod: { beforeAgentSpawn?: unknown };
+    // Read the exact bytes we will certify and import in one coherent buffer.
+    // A torn concurrent write either yields a syntax error (refused) or a
+    // complete version; the certificate below always matches the snapshot.
+    let bytes: Buffer;
     try {
-      mod = await import(pathToFileURL(modulePath).href);
+      bytes = readFileSync(modulePath);
     } catch (cause) {
-      // Keep the underlying load error (missing file / syntax / permission) so the
-      // operator can diagnose a broken plugin instead of seeing only a generic line.
       throw new Error('Runtime plugin load failed; launch refused', { cause });
     }
-    // The import may have read a different snapshot if the entry changed mid-load.
-    // Compare BOTH content hash and an unconfusable file generation (dev/inode/
-    // ctime/mtime/size): an A→B→A rollback restores the bytes and hash but every
-    // rewrite bumps ctime/mtime (and an atomic rename changes inode), so a
-    // content-only comparison would wrongly certify the executed B as A.
+    // Generation identity of the original used by the fail-closed drift check.
+    const before = captureRuntimePluginBinding(modulePath);
+    const fingerprint = hashPluginBytes(modulePath, bytes);
+
+    // Race-free byte binding: import an immutable same-directory snapshot of
+    // these bytes. ESM would otherwise read the entry itself in the gap between
+    // our hash and its read, so an A→B→A concurrent rewrite could execute B
+    // while we certify A. Same directory preserves relative imports and
+    // import.meta.url directory resolution. If the plugin directory is not
+    // writable (read-only install), fall back to direct import + generation
+    // drift detection below.
+    let importPath = modulePath;
+    let snapshotPath: string | undefined;
+    try {
+      const ext = extname(modulePath) || '.mjs';
+      const base = basename(modulePath, ext) || 'plugin';
+      snapshotPath = join(dirname(modulePath), `.${base}.botmux-snap-${randomBytes(6).toString('hex')}${ext}`);
+      writeFileSync(snapshotPath, bytes, { mode: 0o600, flag: 'wx' });
+      importPath = snapshotPath;
+    } catch {
+      snapshotPath = undefined;
+    }
+
+    let mod: { beforeAgentSpawn?: unknown };
+    try {
+      mod = await import(pathToFileURL(importPath).href);
+    } catch (cause) {
+      if (snapshotPath) { try { unlinkSync(snapshotPath); } catch { /* best effort */ } }
+      // Keep the underlying load error (missing file / syntax / permission).
+      throw new Error('Runtime plugin load failed; launch refused', { cause });
+    }
+
+    // Fail closed on any detectable change to the original across the load
+    // window (content hash OR file generation). The snapshot already guarantees
+    // certificate==execution even if a sub-quantum race defeats this comparison,
+    // but rejecting visible drift preserves the conservative contract.
     const after = captureRuntimePluginBinding(modulePath);
-    if (before.fingerprint !== after.fingerprint || before.generation !== after.generation) {
+    const drifted = before.fingerprint !== after.fingerprint || before.generation !== after.generation;
+    if (snapshotPath) {
+      // Evaluation (incl. top-level await) is complete. Remove the copy; static
+      // relative imports already resolved, and later relative dynamic imports
+      // resolve against the snapshot URL's directory (the plugin directory).
+      try { unlinkSync(snapshotPath); } catch { /* best effort */ }
+    }
+    if (drifted) {
       runtimePluginPoisoned.add(modulePath);
       throw new Error('Runtime plugin file changed while loading; refusing to start (let the file settle, then restart the daemon)');
     }
-    return { fingerprint: before.fingerprint, mod };
+    return { fingerprint, mod };
   })();
 
   // A plain load failure is retryable; evict the rejected entry. Drift rejects
@@ -245,6 +282,10 @@ export async function resolveAgentRuntime(
   return { bin: plan.bin, args, cwd: plan.cwd, env: { ...plan.env }, fingerprint: loadedFingerprint };
 }
 
+function hashPluginBytes(modulePath: string, content: Buffer | string): string {
+  return createHash('sha256').update(modulePath).update('\0').update(content).digest('hex');
+}
+
 /**
  * Identity of the configured plugin for persistent-pane reuse: the module path
  * plus the entry file's content. Undefined when the file cannot be read, which
@@ -252,7 +293,7 @@ export async function resolveAgentRuntime(
  */
 export function runtimePluginFingerprint(modulePath: string): string | undefined {
   try {
-    return createHash('sha256').update(modulePath).update('\0').update(readFileSync(modulePath)).digest('hex');
+    return hashPluginBytes(modulePath, readFileSync(modulePath));
   } catch {
     return undefined;
   }

@@ -89,6 +89,7 @@ import { TerminalEffortChoiceTracker } from '../../src/services/terminal-effort-
 import { shouldSkipScratchResumeProbe } from '../../src/services/atomcode-sessions.js';
 import { runtimePluginSandboxConflict } from '../../src/core/runtime-plugin-setting.js';
 import {
+  composeRuntimeHookEnv,
   freezeRuntimeHostEnv,
   markRuntimePluginStampPending,
   readRuntimePluginStamp,
@@ -649,6 +650,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'deferredPiPromptChannelWithheld') return deferredPiPromptChannelWithheld;
     if (key === 'PI_INITIAL_PROMPT_FILE_ENV') return PI_INITIAL_PROMPT_FILE_ENV;
     if (key === 'freezeRuntimeHostEnv') return freezeRuntimeHostEnv;
+    if (key === 'composeRuntimeHookEnv') return composeRuntimeHookEnv;
     if (key === 'resolveAgentRuntime') return resolveAgentRuntime;
     if (key === 'readRuntimePluginStamp') return readRuntimePluginStamp;
     if (key === 'runtimePluginRequiresColdStart') return runtimePluginRequiresColdStart;
