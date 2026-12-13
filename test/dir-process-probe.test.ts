@@ -4,7 +4,7 @@
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -16,7 +16,48 @@ import {
   procEntryOwnership,
 } from '../src/utils/dir-process-probe.js';
 
-const itLinuxNonRoot = process.platform === 'linux' && process.getuid?.() !== 0 ? it : it.skip;
+const isLinuxNonRoot = process.platform === 'linux' && (process.getuid?.() ?? 0) !== 0;
+const itLinuxNonRoot = isLinuxNonRoot ? it : it.skip;
+
+/** EACCES/EPERM on a proc evidence read means the evidence is denied. */
+function isDeniedErrno(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+  return code === 'EACCES' || code === 'EPERM';
+}
+
+/**
+ * Find a REAL uid-0 process whose evidence read is denied to this non-root
+ * scanner. PID 1 is not guaranteed to be uid 0: inside a user/PID namespace
+ * (`unshare --user --map-user=… --pid --fork --mount-proc`) the namespace init
+ * is owned by the mapped uid, and a container may run as non-root. Callers skip
+ * the real-kernel test when no such fixture exists instead of assuming the
+ * host's kernel topology (#5058 review P2).
+ */
+function findRealRootDeniedPid(): string | null {
+  if (!isLinuxNonRoot) return null;
+  let entries: string[];
+  try { entries = readdirSync('/proc').filter(entry => /^\d+$/.test(entry)); }
+  catch { return null; }
+  // PID 1 first (the ordinary host case), then numerically.
+  entries.sort((a, b) => (a === '1' ? -1 : b === '1' ? 1 : Number(a) - Number(b)));
+  for (const pid of entries) {
+    let ownership: ReturnType<typeof procEntryOwnership>;
+    try { ownership = procEntryOwnership('/proc', pid); } catch { continue; }
+    if (!ownership.exists || ownership.uid !== 0) continue;
+    let denied = false;
+    try { readFileSync(`/proc/${pid}/environ`); }
+    catch (error) { if (isDeniedErrno(error)) denied = true; }
+    if (!denied) {
+      try { readlinkSync(`/proc/${pid}/cwd`); }
+      catch (error) { if (isDeniedErrno(error)) denied = true; }
+    }
+    if (denied) return pid;
+  }
+  return null;
+}
+
+const realRootDeniedPid = findRealRootDeniedPid();
+const itRealRootDenial = isLinuxNonRoot && realRootDeniedPid ? it : it.skip;
 
 const children: ChildProcess[] = [];
 const dirs: string[] = [];
@@ -266,27 +307,58 @@ describe('findLiveProcessReferences', () => {
     expect(found?.has(other)).toBe(false);
   });
 
-  itLinuxNonRoot('returns a live reference set for a non-root scan even when uid=0 root processes deny /proc/<pid>/fd (#5058)', async () => {
-    // Real Linux hosts always run uid=0 daemons (PID 1 systemd, etc.) whose
-    // /proc/<pid>/{environ,cwd,fd} return EACCES to non-root scanners. Include
-    // real /proc/1 alongside our own sleeper in an isolated symlink-farm proc
-    // root so the test exercises real kernel EACCES from uid=0 without being
-    // poisoned by unrelated same-user PR_SET_DUMPABLE=0 host processes.
-    expect(existsSync('/proc/1')).toBe(true);
-    const pid1Owner = procEntryOwnership('/proc', '1');
-    expect(pid1Owner).toEqual({ exists: true, uid: 0 });
+  itRealRootDenial('returns a live reference set for a non-root scan even when a real uid=0 process denies /proc reads (#5058)', async () => {
+    // On a normal Linux host uid=0 daemons (PID 1 systemd, etc.) deny
+    // /proc/<pid>/{environ,cwd,fd} to a non-root scanner. Use a discovered
+    // fixture rather than assuming PID 1 is uid 0 (a user/PID namespace maps
+    // it to the scanner uid). The fixture runs in an isolated symlink-farm
+    // proc root so unrelated same-user PR_SET_DUMPABLE=0 host processes cannot
+    // poison the completeness proof.
+    const rootPid = realRootDeniedPid as string;
+    expect(procEntryOwnership('/proc', rootPid)).toEqual({ exists: true, uid: 0 });
 
     const scratch = tempDir();
     const other = tempDir();
     const child = await sleeper(scratch, { TMPDIR: scratch });
     const procRoot = tempDir();
-    symlinkSync('/proc/1', join(procRoot, '1'));
+    symlinkSync(`/proc/${rootPid}`, join(procRoot, rootPid));
     symlinkSync(`/proc/${child.pid}`, join(procRoot, String(child.pid)));
 
     const found = await findLiveProcessReferences([scratch, other], { procRoot });
     expect(found).not.toBeNull();
     expect(found?.has(scratch)).toBe(true);
     expect(found?.has(other)).toBe(false);
+  });
+
+  itLinuxNonRoot('tolerates a synthetic uid=0 denial regardless of PID namespace topology (#5058)', async () => {
+    // Deterministic counterpart to the real-host test above: status declares
+    // Uid 0 while environ is mode 000, so a non-root scanner receives EACCES
+    // (an owner without CAP_DAC_OVERRIDE cannot read it). This exercises the
+    // full probe -> ownership -> classification wiring even when the namespace
+    // has no real uid=0 process at all.
+    const procRoot = tempDir();
+    const rootPid = '3001';
+    const rootDir = join(procRoot, rootPid);
+    mkdirSync(rootDir, { recursive: true });
+    const environPath = join(rootDir, 'environ');
+    writeFileSync(join(rootDir, 'status'), 'Name:\trootd\nUid:\t0\t0\t0\t0\n');
+    writeFileSync(join(rootDir, 'cmdline'), 'root-daemon\0');
+    writeFileSync(environPath, 'PATH=/usr/bin\0', { mode: 0o000 });
+    try {
+      const scratch = tempDir();
+      const other = tempDir();
+      const child = await sleeper(scratch, { TMPDIR: scratch });
+      symlinkSync(`/proc/${child.pid}`, join(procRoot, String(child.pid)));
+
+      const found = await findLiveProcessReferences([scratch, other], { procRoot });
+      expect(found).not.toBeNull();
+      expect(found?.has(scratch)).toBe(true);
+      expect(found?.has(other)).toBe(false);
+    } finally {
+      // The parent dir stays writable so recursive cleanup can unlink the
+      // mode-000 file anyway; restore the mode for tidy manual inspection.
+      try { chmodSync(environPath, 0o644); } catch { /* already gone */ }
+    }
   });
 });
 
