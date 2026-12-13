@@ -810,6 +810,210 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
     expectGuarded(win);
   });
 
+  // ── R3 adversarial overlaps (review round 3) ──────────────────────────────
+
+  function profileRaceWindow() {
+    const BOT1 = 'cli_bot_1';
+    const BOT2 = 'cli_bot_2';
+    const PROFILE = 'team-default';
+    const win = createFakeWindow('#/roles/profile');
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('window', win);
+    vi.stubGlobal('location', win.location);
+    vi.stubGlobal('history', win.history);
+    vi.stubGlobal('document', { hidden: false, documentElement: { lang: '' }, addEventListener() {}, removeEventListener() {} });
+    return { BOT1, BOT2, PROFILE, win };
+  }
+
+  async function mountProfiles(win: ReturnType<typeof createFakeWindow>, fetchImpl: typeof fetch) {
+    vi.stubGlobal('fetch', vi.fn(fetchImpl));
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(
+        Fragment, null, createElement(RolesPage, { tab: 'profiles' }), createElement(ConfirmModalRoot),
+      ));
+    });
+    await flushMicrotasks();
+    return renderer!.root;
+  }
+
+  it('R3-1 cross-row transitional: a save for the row now selected adopts its content, not the previous row draft', async () => {
+    const { BOT1, BOT2, PROFILE, win } = profileRaceWindow();
+    const server: Record<string, string> = { [BOT1]: 'A-OLD', [BOT2]: 'B-OLD' };
+    let resolvePutA: ((r: Response) => void) | undefined;
+    const putA = new Promise<Response>(res => { resolvePutA = res; });
+    let resolveGetA2: ((r: Response) => void) | undefined;
+    const getA2 = new Promise<Response>(res => { resolveGetA2 = res; });
+    let getA = 0;
+
+    const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
+      if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: BOT1 }, { larkAppId: BOT2 }] });
+      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: PROFILE, botCount: 2 }] });
+      if (url === `/api/role-profiles/${PROFILE}`) {
+        return Response.json({ entries: [
+          { profileId: PROFILE, larkAppId: BOT1, content: server[BOT1] },
+          { profileId: PROFILE, larkAppId: BOT2, content: server[BOT2] },
+        ] });
+      }
+      if (url === `/api/role-profiles/${PROFILE}/${BOT1}`) {
+        if (init?.method === 'PUT') return putA;
+        getA += 1;
+        if (getA >= 2) return getA2; // B->A return load held until after PUT resolves
+        return Response.json({ profileId: PROFILE, larkAppId: BOT1, content: server[BOT1] });
+      }
+      if (url === `/api/role-profiles/${PROFILE}/${BOT2}`) return Response.json({ profileId: PROFILE, larkAppId: BOT2, content: server[BOT2] });
+      return Response.json({ roles: [], profiles: [] });
+    });
+
+    const ta = () => root.findByProps({ id: 'roles-profile-textarea' });
+    await act(async () => { root.find(n => n.props?.['data-profile-id'] === PROFILE).props.onClick(); });
+    await flushMicrotasks();
+    await act(async () => { root.find(n => n.props?.['data-profile-bot-id'] === BOT1).props.onClick(); });
+    await flushMicrotasks();
+    await act(async () => { ta().props.onChange({ target: { value: 'A-NEW' } }); });
+    await act(async () => { root.findByProps({ id: 'roles-profile-save' }).props.onClick(); });
+    await flushMicrotasks();
+
+    // A -> B (confirm A discard), edit B draft, then B -> A (confirm B discard); A GET held.
+    await act(async () => { root.find(n => n.props?.['data-profile-bot-id'] === BOT2).props.onClick(); });
+    await act(async () => { clickDialogConfirm(root); });
+    await flushMicrotasks();
+    await act(async () => { ta().props.onChange({ target: { value: 'B-DRAFT' } }); });
+    await act(async () => { root.find(n => n.props?.['data-profile-bot-id'] === BOT1).props.onClick(); });
+    await act(async () => { clickDialogConfirm(root); });
+    await flushMicrotasks();
+
+    // PUT A returns while A's GET is still pending and textarea still shows B.
+    await act(async () => { server[BOT1] = 'A-NEW'; resolvePutA!(Response.json({ ok: true })); });
+    await flushMicrotasks(10);
+    expect(ta().props.value).toBe('A-NEW');
+
+    // The held stale GET (OLD) must not revert it.
+    await act(async () => { resolveGetA2!(Response.json({ profileId: PROFILE, larkAppId: BOT1, content: 'A-OLD' })); });
+    await flushMicrotasks(10);
+    expect(ta().props.value).toBe('A-NEW');
+    expectClean(win);
+  });
+
+  it('R3-2 save then explicit revert to baseline is preserved and stays guarded', async () => {
+    const { BOT1, PROFILE, win } = profileRaceWindow();
+    let resolvePut: ((r: Response) => void) | undefined;
+    const putP = new Promise<Response>(res => { resolvePut = res; });
+    const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
+      if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: BOT1 }] });
+      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: PROFILE, botCount: 1 }] });
+      if (url === `/api/role-profiles/${PROFILE}`) return Response.json({ entries: [{ profileId: PROFILE, larkAppId: BOT1, content: 'OLD' }] });
+      if (url === `/api/role-profiles/${PROFILE}/${BOT1}`) {
+        if (init?.method === 'PUT') return putP;
+        return Response.json({ profileId: PROFILE, larkAppId: BOT1, content: 'OLD' });
+      }
+      return Response.json({ roles: [], profiles: [] });
+    });
+    const ta = () => root.findByProps({ id: 'roles-profile-textarea' });
+    await act(async () => { root.find(n => n.props?.['data-profile-id'] === PROFILE).props.onClick(); });
+    await flushMicrotasks();
+    await act(async () => { root.find(n => n.props?.['data-profile-bot-id'] === BOT1).props.onClick(); });
+    await flushMicrotasks();
+    await act(async () => { ta().props.onChange({ target: { value: 'NEW' } }); });
+    await act(async () => { root.findByProps({ id: 'roles-profile-save' }).props.onClick(); });
+    await flushMicrotasks();
+    // Explicitly revert to the old baseline before the save response lands.
+    await act(async () => { ta().props.onChange({ target: { value: 'OLD' } }); });
+    await act(async () => { resolvePut!(Response.json({ ok: true })); });
+    await flushMicrotasks(10);
+    expect(ta().props.value).toBe('OLD');
+    expectGuarded(win);
+  });
+
+  it('R3-3 delete invalidates a late save so the entry is not resurrected clean', async () => {
+    const { BOT1, PROFILE, win } = profileRaceWindow();
+    let resolvePut: ((r: Response) => void) | undefined;
+    const putP = new Promise<Response>(res => { resolvePut = res; });
+    const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
+      if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: BOT1 }] });
+      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: PROFILE, botCount: 1 }] });
+      if (url === `/api/role-profiles/${PROFILE}`) return Response.json({ entries: [{ profileId: PROFILE, larkAppId: BOT1, content: 'OLD' }] });
+      if (url === `/api/role-profiles/${PROFILE}/${BOT1}`) {
+        if (init?.method === 'PUT') return putP;
+        if (init?.method === 'DELETE') return Response.json({ ok: true });
+        return Response.json({ profileId: PROFILE, larkAppId: BOT1, content: 'OLD' });
+      }
+      return Response.json({ roles: [], profiles: [] });
+    });
+    const ta = () => root.findByProps({ id: 'roles-profile-textarea' });
+    await act(async () => { root.find(n => n.props?.['data-profile-id'] === PROFILE).props.onClick(); });
+    await flushMicrotasks();
+    await act(async () => { root.find(n => n.props?.['data-profile-bot-id'] === BOT1).props.onClick(); });
+    await flushMicrotasks();
+    await act(async () => { ta().props.onChange({ target: { value: 'NEW' } }); });
+    await act(async () => { root.findByProps({ id: 'roles-profile-save' }).props.onClick(); });
+    await flushMicrotasks();
+
+    // Delete while PUT is pending.
+    await act(async () => { root.findByProps({ id: 'roles-profile-delete' }).props.onClick(); });
+    await act(async () => { clickDialogConfirm(root); });
+    await flushMicrotasks(10);
+    expect(ta().props.value).toBe('');
+
+    // Late save response must not resurrect NEW.
+    await act(async () => { resolvePut!(Response.json({ ok: true })); });
+    await flushMicrotasks(10);
+    expect(ta().props.value).toBe('');
+    expectClean(win);
+  });
+
+  it('R3-4 stale save entries response cannot restore a deleted bot badge', async () => {
+    const { BOT1, PROFILE, win } = profileRaceWindow();
+    let resolvePut: ((r: Response) => void) | undefined;
+    const putP = new Promise<Response>(res => { resolvePut = res; });
+    let resolveSaveEntries: ((r: Response) => void) | undefined;
+    const saveEntriesP = new Promise<Response>(res => { resolveSaveEntries = res; });
+    let armSaveEntries = false;
+    let saveEntriesTaken = false;
+    const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
+      if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: BOT1 }] });
+      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: PROFILE, botCount: 1 }] });
+      if (url === `/api/role-profiles/${PROFILE}`) {
+        // First entries call after arming is the save's (held stale); the delete's
+        // later call returns the emptied list immediately.
+        if (armSaveEntries && !saveEntriesTaken) { saveEntriesTaken = true; return saveEntriesP; }
+        if (armSaveEntries) return Response.json({ entries: [] });
+        return Response.json({ entries: [{ profileId: PROFILE, larkAppId: BOT1, content: 'OLD' }] });
+      }
+      if (url === `/api/role-profiles/${PROFILE}/${BOT1}`) {
+        if (init?.method === 'PUT') return putP;
+        if (init?.method === 'DELETE') return Response.json({ ok: true });
+        return Response.json({ profileId: PROFILE, larkAppId: BOT1, content: 'OLD' });
+      }
+      return Response.json({ roles: [], profiles: [] });
+    });
+    await act(async () => { root.find(n => n.props?.['data-profile-id'] === PROFILE).props.onClick(); });
+    await flushMicrotasks();
+    await act(async () => { root.find(n => n.props?.['data-profile-bot-id'] === BOT1).props.onClick(); });
+    await flushMicrotasks();
+    await act(async () => { root.findByProps({ id: 'roles-profile-textarea' }).props.onChange({ target: { value: 'NEW' } }); });
+    await act(async () => { root.findByProps({ id: 'roles-profile-save' }).props.onClick(); });
+    await flushMicrotasks();
+
+    // PUT resolves -> save issues an entries GET which we hold.
+    armSaveEntries = true;
+    await act(async () => { resolvePut!(Response.json({ ok: true })); });
+    await flushMicrotasks(10);
+    expect(saveEntriesTaken).toBe(true);
+
+    // Delete -> its entries GET returns empty and commits first.
+    await act(async () => { root.findByProps({ id: 'roles-profile-delete' }).props.onClick(); });
+    await act(async () => { clickDialogConfirm(root); });
+    await flushMicrotasks(10);
+    const badgeText = () => collectText(root.find(n => n.props?.['data-profile-bot-id'] === BOT1));
+    expect(badgeText()).toContain(dashboardT('roles.unconfigured'));
+
+    // The held stale save entries response (still containing BOT1) lands late.
+    await act(async () => { resolveSaveEntries!(Response.json({ entries: [{ profileId: PROFILE, larkAppId: BOT1, content: 'NEW' }] })); });
+    await flushMicrotasks(10);
+    expect(badgeText()).toContain(dashboardT('roles.unconfigured'));
+    expect(badgeText()).not.toContain(dashboardT('roles.configured'));
+  });
+
   it('CustomizationPage guards prompt fragment and built-in skill drafts across stage/locale switches and clears on cancel/save', async () => {
     const win = createFakeWindow('#/customization');
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);

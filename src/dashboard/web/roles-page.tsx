@@ -272,8 +272,21 @@ export function RolesPage(props: { tab: RolesTab }) {
   // latest selection and editor baseline for reconciliation decisions.
   const profileSelectionRef = useRef({ profileId: null as string | null, botId: null as string | null });
   profileSelectionRef.current = { profileId: selectedProfileId, botId: selectedProfileBotId };
-  const profileEditorRef = useRef({ editing: profileEditingContent, saved: profileSavedContent });
-  profileEditorRef.current = { editing: profileEditingContent, saved: profileSavedContent };
+  // Explicit user-edit counter for the profile textarea. Unlike string equality
+  // against the baseline, this survives an edit that happens to revert to the
+  // old text (a real user action must not be treated as "no edit").
+  const profileEditRevRef = useRef(0);
+  // Row key whose committed content is currently bound to the textarea. The
+  // selection moves before its GET resolves, so this distinguishes "editor is
+  // showing this row" from "selection already moved but content is stale".
+  const profileEditorRowRef = useRef<string | null>(null);
+  // Per-row mutation epoch: a delete bumps the epoch so an in-flight save for
+  // that row loses reconciliation and cannot resurrect the deleted entry.
+  const profileRowEpochRef = useRef(new Map<string, number>());
+  // Monotonic generation for profile entries-list requests so an old response
+  // (e.g. a save's) cannot overwrite a newer delete/refresh result.
+  const profileEntriesGenRef = useRef(0);
+  const profileRowKey = (profileId: string, botId: string) => `${profileId}/${botId}`;
   const profileIdInputRef = useRef<HTMLInputElement | null>(null);
   const discardConfirmRef = useRef<AbortController | null>(null);
   useEffect(() => () => { discardConfirmRef.current?.abort(); }, []);
@@ -699,6 +712,16 @@ export function RolesPage(props: { tab: RolesTab }) {
     }
   }
 
+  // Load the profile entries list and commit only if this is the newest request.
+  // Save/delete/select/refresh all funnel through this so an older response can
+  // never overwrite a newer result (e.g. a save's entries landing after delete).
+  const refreshProfileEntriesGuarded = async (profileId: string): Promise<void> => {
+    const gen = ++profileEntriesGenRef.current;
+    const entries = await loadProfileEntries(profileId);
+    if (!alive.current || gen !== profileEntriesGenRef.current) return;
+    setProfileEntries(entries);
+  };
+
   async function handleSelectProfile(profileId: string): Promise<void> {
     const clean = profileId.trim();
     if (!isValidProfileId(clean)) return;
@@ -708,6 +731,7 @@ export function RolesPage(props: { tab: RolesTab }) {
     setSelectedProfileBotId(null);
     setProfileEditingContent('');
     setProfileSavedContent('');
+    profileEditorRowRef.current = null;
     setApplyStatus({ kind: 'idle' });
     setSelectedApplyGroupId(current => current ?? groups[0]?.chatId ?? null);
     const entries = await loadProfileEntries(clean);
@@ -726,9 +750,9 @@ export function RolesPage(props: { tab: RolesTab }) {
     const content = entry.content ?? '';
     setProfileEditingContent(content);
     setProfileSavedContent(content);
-    const entries = await loadProfileEntries(selectedProfileId);
+    profileEditorRowRef.current = profileRowKey(selectedProfileId, botId);
+    await refreshProfileEntriesGuarded(selectedProfileId);
     if (!alive.current || serial !== profileSelectSerial.current) return;
-    setProfileEntries(entries);
     setProfileFlash(null);
   }
 
@@ -738,9 +762,7 @@ export function RolesPage(props: { tab: RolesTab }) {
     const nextProfiles = await refreshProfiles();
     if (!alive.current) return;
     if (selectedProfileId) {
-      const entries = await loadProfileEntries(selectedProfileId);
-      if (!alive.current) return;
-      setProfileEntries(entries);
+      await refreshProfileEntriesGuarded(selectedProfileId);
     }
     void refreshRoleContext(snapshot.groups, nextProfiles);
   }
@@ -766,38 +788,45 @@ export function RolesPage(props: { tab: RolesTab }) {
     const profileId = selectedProfileId;
     const botId = selectedProfileBotId;
     if (!profileId || !botId) return;
+    const key = profileRowKey(profileId, botId);
     const savedContent = profileEditingContent;
+    const editRevAtStart = profileEditRevRef.current;
+    const epochAtStart = profileRowEpochRef.current.get(key) ?? 0;
     setProfileSaving(true);
     try {
       const ok = await saveProfileEntry(profileId, botId, savedContent);
       if (!alive.current) return;
-      // Reconcile the editor only when the user is currently looking at the
-      // SAME row that was saved. A serial-only gate would also drop the A->B->A
-      // case: returning to A loads a stale pre-commit GET (OLD) and the late
-      // save must still reconcile A to the committed NEW content.
+      // A delete (or newer row epoch) supersedes this save: never resurrect.
+      if ((profileRowEpochRef.current.get(key) ?? 0) !== epochAtStart) return;
+      // Reconcile the editor only when the user is currently viewing this row
+      // (covers staying and A->B->A; a different active row is left untouched).
       const current = profileSelectionRef.current;
-      const sameRow = current.profileId === profileId && current.botId === botId;
-      if (ok && sameRow) {
-        // The committed `savedContent` is authoritative. Bump the generation so
-        // a stale re-select GET for this row (still in flight) cannot apply OLD
-        // over this reconciliation when it resolves afterwards.
-        profileSelectSerial.current += 1;
-        const live = profileEditorRef.current;
-        setProfileSavedContent(savedContent);
-        // Adopt the saved text only when the editor has no newer user edit since
-        // the last load; otherwise keep the draft and let the new baseline keep
-        // it dirty so the guard still protects it.
-        if (live.editing === live.saved) setProfileEditingContent(savedContent);
+      if (ok && current.profileId === profileId && current.botId === botId) {
+        const editedAfterStart = profileEditRevRef.current > editRevAtStart;
+        if (profileEditorRowRef.current === key) {
+          // Textarea is bound to this row's committed content. Move the baseline
+          // to the committed value; adopt it only if the user made no edit after
+          // starting the save (an explicit revert counts as an edit and is kept).
+          setProfileSavedContent(savedContent);
+          if (!editedAfterStart) setProfileEditingContent(savedContent);
+        } else {
+          // Selection is this row but its GET has not committed yet, so the
+          // textarea still shows the previous row's already-discarded draft.
+          // Adopt the authoritative saved content and invalidate the stale GET.
+          profileSelectSerial.current += 1;
+          setProfileEditingContent(savedContent);
+          setProfileSavedContent(savedContent);
+          profileEditorRowRef.current = key;
+        }
       }
-      // Refresh the profile list/entries only while the same profile is open; a
-      // profile switch owns its own list and must not be clobbered.
+      // Refresh the profile list/entries only while the same profile is open;
+      // entries commit is generation-guarded against delete/refresh reordering.
       if (profileSelectionRef.current.profileId === profileId) {
         const nextProfiles = await refreshProfiles();
         if (!alive.current) return;
-        const entries = await loadProfileEntries(profileId);
+        await refreshProfileEntriesGuarded(profileId);
         if (!alive.current) return;
         if (profileSelectionRef.current.profileId !== profileId) return;
-        setProfileEntries(entries);
         void refreshRoleContext(groups, nextProfiles);
         flash(setProfileFlash, ok ? tr('roles.saved') : tr('roles.saveFailed'), !ok);
       }
@@ -813,13 +842,17 @@ export function RolesPage(props: { tab: RolesTab }) {
     try {
       await deleteProfileEntry(selectedProfileId, selectedProfileBotId);
       if (!alive.current) return;
+      // Invalidate any in-flight save for this row so its late success response
+      // cannot reconcile the deleted entry back into the editor.
+      const deletedKey = profileRowKey(selectedProfileId, selectedProfileBotId);
+      profileRowEpochRef.current.set(deletedKey, (profileRowEpochRef.current.get(deletedKey) ?? 0) + 1);
       setProfileEditingContent('');
       setProfileSavedContent('');
+      profileEditorRowRef.current = null;
       const nextProfiles = await refreshProfiles();
       if (!alive.current) return;
-      const entries = await loadProfileEntries(selectedProfileId);
+      await refreshProfileEntriesGuarded(selectedProfileId);
       if (!alive.current) return;
-      setProfileEntries(entries);
       void refreshRoleContext(groups, nextProfiles);
     } finally {
       if (alive.current) setProfileDeleting(false);
@@ -1158,7 +1191,7 @@ export function RolesPage(props: { tab: RolesTab }) {
                         placeholder={tr('roles.profileEditorPlaceholder')}
                         rows={12}
                         value={profileEditingContent}
-                        onChange={ev => setProfileEditingContent(ev.target.value)}
+                        onChange={ev => { profileEditRevRef.current += 1; setProfileEditingContent(ev.target.value); }}
                       />
                       <div className="roles-editor-footer">
                         <Flash flash={profileFlash} />
