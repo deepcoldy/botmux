@@ -356,6 +356,23 @@ describe('botmux send --mention handoff', () => {
     expect(result.err).not.toContain(human);
   });
 
+  it('keeps coordinator human scrubbing after the failed-roster human confirmation opens the gate', async () => {
+    // /members confirmation only proves the target is a human (so the hard
+    // fail-closed gate may open). The coordinator policy still removes human
+    // @s except the bound secretary owner; confirming identity must not bypass
+    // that separate policy.
+    const human = 'ou_323704099e07e1f3291c92166ee5a9a8';
+    const result = await send(['send', '--response-kind', 'final', '--mention', `${human}:Someone`, '协调话题请确认'], {
+      coordinator: true, memberMode: 'fail', userMemberMode: 'success',
+    });
+    expect(result.code, result.err + result.out).toBe(0);
+    const raw = result.out.match(/^CAPTURE_MESSAGE=(.+)$/m)?.[1];
+    expect(raw).toBeDefined();
+    const card = JSON.parse(JSON.parse(raw!).content);
+    expect(JSON.stringify(card)).not.toContain(`<at id=${human}>`);
+    expect(result.err).toContain('已去掉这些 @');
+  });
+
   it('a bot woken by an @ written in the text is a handoff target too', async () => {
     const result = await send(['send', '--mention', 'ou_323704099e07e1f3291c92166ee5a9a8:Someone', '请 @Peer 接手这一步']);
     expect(result.code, result.err + result.out).toBe(0);
