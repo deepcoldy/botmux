@@ -212,10 +212,12 @@ describe('insight classification end-to-end transcript replay', () => {
       }),
     ]);
 
-    // commandsRun includes both exec_command and write_stdin
+    // commandsRun keeps the real shell command, but write_stdin's keystroke
+    // payload ({ session_id, chars }) is not a command and must not be projected
+    // as raw JSON command evidence (chars can contain typed secrets).
     const commandTexts = (report.workSummary?.commandsRun ?? []).map(row => row.command.text);
     expect(commandTexts).toContain('npm test');
-    expect(commandTexts.some(text => text.includes('"session_id":42'))).toBe(true);
+    expect(commandTexts.some(text => text.includes('session_id') || text.includes('chars'))).toBe(false);
 
     // 90s request_user_input human wait is counted as an action, never work-time or slow span
     expect(report.agg.phase.discuss.ms).toBe(0);
@@ -403,5 +405,50 @@ describe('insight classification end-to-end transcript replay', () => {
     for (const tool of ['Task', 'task', 'Agent', 'agent']) {
       expect(phaseForTool(tool), tool).toBe('delegate');
     }
+  });
+
+  it('does not project write_stdin keystroke chars (possible typed secrets) into evidence or commandsRun', () => {
+    const secret = 'PR5168_TYPED_SECRET_7f3a9c21';
+    const sessionUuid = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff';
+    writeCodexRollout(sessionUuid, [
+      {
+        type: 'response_item',
+        timestamp: '2026-06-17T01:00:06.000Z',
+        payload: {
+          type: 'function_call',
+          call_id: 'stdin-secret',
+          name: 'write_stdin',
+          arguments: JSON.stringify({ session_id: 7, chars: `${secret}\n` }),
+        },
+      },
+      {
+        type: 'response_item',
+        timestamp: '2026-06-17T01:00:07.000Z',
+        payload: {
+          type: 'function_call_output',
+          call_id: 'stdin-secret',
+          output: 'Wall time: 1s\nProcess exited with code 0',
+        },
+      },
+    ]);
+
+    const report = buildSafeInsightReport(
+      { cliId: 'codex', sessionId: sessionUuid, cliSessionId: sessionUuid, cwd: workspaceDir },
+      { detail: 'spans', now: NOW },
+    );
+    expect(report.status).toBe('ok');
+
+    // The classification fix must survive: write_stdin stays a run-phase action.
+    const stdinSpan = report.spans?.find(s => s.tool === 'write_stdin');
+    expect(stdinSpan).toMatchObject({ tool: 'write_stdin', phase: 'run' });
+    expect(report.agg.phase.run.count).toBe(1);
+
+    // The raw keystroke payload must not reach ANY serialized report path:
+    // span evidence, detail mirror, commandsRun, or turn-timeline events.
+    expect(JSON.stringify(report)).not.toContain(secret);
+    expect(stdinSpan?.evidence?.command).toBeUndefined();
+    expect(report.workSummary?.commandsRun ?? []).toHaveLength(0);
+    const commandTexts = (report.workSummary?.commandsRun ?? []).map(row => row.command.text);
+    expect(commandTexts.some(text => text.includes('chars') || text.includes('session_id'))).toBe(false);
   });
 });
