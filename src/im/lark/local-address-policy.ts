@@ -691,27 +691,28 @@ export function isLocalAddressUrl(value: string, localHosts?: readonly string[])
   return false;
 }
 
-// One combined pass. The scheme-URL alternative is tried first and consumes the
+// One combined pass. The URL-like alternative is tried first and consumes the
 // whole span, so the bare-endpoint alternative can never re-carve a public URL's
-// path (e.g. `https://example.com/home.arpa`). The URL class keeps bracket
-// IPv6 authorities (`http://[fd00::1]:8800/…`), dotted-mapped IPv6
-// (`[::ffff:192.168.1.1]`) and parentheses/brackets in a path or query
-// (`/s/(x)?viewToken=…`) inside a single match.
-const ENDPOINT_URL_PART = '[a-z][a-z0-9+.-]*://[^\\s<>"\'`，。、；！？]+';
+// path (e.g. `https://example.com/home.arpa`). It covers both `scheme://…` and
+// protocol-relative `//…`. The URL class keeps bracket IPv6 authorities
+// (`http://[fd00::1]:8800/…`), dotted-mapped IPv6 (`[::ffff:192.168.1.1]`) and
+// parentheses/brackets in a path or query (`/s/(x)?viewToken=…`) in one match.
+const ENDPOINT_URL_PART = '(?<![\\w.])(?:[a-z][a-z0-9+.-]*:)?//[^\\s<>"\'`，。、；！？]+';
 const ENDPOINT_BARE_PART = [
   // A host authority never starts right after `/` (that is a path segment, and
-  // scheme URLs are already consumed by the URL alternative above).
+  // URL-like spans are already consumed by the alternative above).
   '(?<![\\w./])',
   '(?:',
   // bracketed IPv6, including dotted mapped form and optional zone
   '\\[[0-9a-fA-F:.]+(?:%[\\w.-]+)?\\]',
-  // plain IPv4
-  '|(?:\\d{1,3}\\.){3}\\d{1,3}(?!\\d)',
+  // plain IPv4, optionally with the root trailing dot (`192.168.1.1.`)
+  '|(?:\\d{1,3}\\.){3}\\d{1,3}(?!\\d)\\.?',
   // localhost / home.arpa as bare names, or a host under a definitive local
-  // suffix. The trailing boundary stops `local` matching inside `localhost`
-  // and `home.arpa` matching the prefix of `home.arpa.evil.com`.
-  '|(?:localhost|home\\.arpa)(?![A-Za-z0-9.-])',
-  '|(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+(?:localhost|local|internal|lan|home\\.arpa)(?![A-Za-z0-9.-])',
+  // suffix. The optional root dot (`localhost.`, `build.localhost.`) is consumed;
+  // the boundary stops `local` matching inside `localhost` and `home.arpa`
+  // matching the prefix of `home.arpa.evil.com`.
+  '|(?:localhost|home\\.arpa)\\.?(?![A-Za-z0-9.-])',
+  '|(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+(?:localhost|local|internal|lan|home\\.arpa)\\.?(?![A-Za-z0-9.-])',
   ')',
   // shared optional port + path/query, so host:port/token is one span
   '(?::\\d{1,5})?(?:[/?#][^\\s<>"\'`，。、；！？]*)?',
@@ -719,27 +720,37 @@ const ENDPOINT_BARE_PART = [
 const ENDPOINT_RE = new RegExp(`(?:${ENDPOINT_URL_PART})|(?:${ENDPOINT_BARE_PART})`, 'gi');
 const ENDPOINT_PROSE_PUNCT = new Set([...'.,;:!?。，；：！？\'"]}）】']);
 
-function countChar(value: string, ch: string): number {
-  let n = 0;
-  for (const c of value) if (c === ch) n++;
-  return n;
+type BracketCounts = { '[': number; ']': number; '(': number; ')': number; '{': number; '}': number };
+
+function countBrackets(value: string): BracketCounts {
+  const c: BracketCounts = { '[': 0, ']': 0, '(': 0, ')': 0, '{': 0, '}': 0 };
+  for (const ch of value) {
+    if (ch === '[' || ch === ']' || ch === '(' || ch === ')' || ch === '{' || ch === '}') c[ch]++;
+  }
+  return c;
 }
 
 /**
  * Peel trailing sentence punctuation that belongs to the surrounding prose,
  * keeping bracket closers that structurally close an IPv6 literal / parenthesised
- * URL. Returns the endpoint core to classify and the tail to preserve.
+ * URL. Linear in the span length: bracket counts are computed once and updated
+ * as the suffix is peeled (the previous per-char full rescans were O(n²) on a
+ * long run of unmatched `)`). Returns the endpoint core to classify and the
+ * tail to preserve.
  */
 function splitTrailingProse(whole: string): { core: string; tail: string } {
   let end = whole.length;
   let tail = '';
+  const counts = countBrackets(whole);
   while (end > 0) {
     const ch = whole[end - 1]!;
     if (ch === ']' || ch === ')' || ch === '}') {
       const opener = ch === ']' ? '[' : ch === ')' ? '(' : '{';
-      const core = whole.slice(0, end - 1);
-      // An unmatched opener in the core means this closer is part of the endpoint.
-      if (countChar(core, opener) > countChar(core, ch)) break;
+      // The closer is structural when the prefix before it has an unmatched
+      // opener. With counts describing whole[0..end) (which includes ch), this
+      // is `openCount >= closeCount` (closeCount includes ch).
+      if (counts[opener] >= counts[ch]) break;
+      counts[ch]--;
       tail = ch + tail;
       end--;
     } else if (ENDPOINT_PROSE_PUNCT.has(ch)) {
@@ -785,7 +796,7 @@ export function redactLocalEndpointSpans(text: string, replacement: string): str
   return text.replace(ENDPOINT_RE, whole => {
     const { core, tail } = splitTrailingProse(whole);
     if (!core) return whole;
-    const isUrl = /^[a-z][a-z0-9+.-]*:\/\//i.test(core);
+    const isUrl = /^[a-z][a-z0-9+.-]*:\/\//i.test(core) || core.startsWith('//');
     const local = isUrl ? isLocalAddressUrl(core) : bareEndpointIsLocal(core);
     return local ? `${replacement}${tail}` : whole;
   });

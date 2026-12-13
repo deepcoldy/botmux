@@ -817,3 +817,70 @@ describe('R2 review regressions: canonical IPv6 authorities and suffix boundarie
     expect(isLocalAddressUrl('http://[2001:db8::1]/')).toBe(false);
   });
 });
+
+describe('R3 review regressions: protocol-relative URLs, root-dot FQDNs, linear tail scan', () => {
+  const TOK = 'R3TOKEN0123456789ABCDEF';
+
+  const spans: Array<[string, string[]]> = [
+    ['protocol-relative IPv4', `//192.168.1.50:8800/private?viewToken=${TOK}`, ['192.168.1.50', TOK, 'viewToken']],
+    ['protocol-relative bracket IPv6', `//[fd00::1]:8800/private?viewToken=${TOK}`, ['fd00::1', TOK]],
+    ['root-dot localhost', `localhost.:8080/p?viewToken=${TOK}`, ['localhost', TOK]],
+    ['root-dot *.localhost', `build.localhost.:8800/d?viewToken=${TOK}`, ['build.localhost', TOK]],
+    ['root-dot home.arpa', `home.arpa.:8443/x?viewToken=${TOK}`, ['home.arpa', TOK]],
+    ['root-dot IPv4', `192.168.1.50.:80/p?viewToken=${TOK}`, ['192.168.1.50', TOK]],
+  ];
+
+  it('redacts protocol-relative and root-dot endpoints in the production turn card', () => {
+    for (const [name, reason, needles] of spans) {
+      const json = buildTurnFailedCard({
+        rootId: 'om_root',
+        sessionId: 'sess-r3-0001',
+        cliId: 'claude-code',
+        cliName: 'Claude',
+        status: 'failed',
+        errorCode: 'cli_exit',
+        reason,
+        hideLocalAddresses: true,
+        locale: 'en',
+      });
+      const md = extractMarkdown(json);
+      for (const literal of needles) {
+        expect(md, `${name}: ${literal}`).not.toContain(literal);
+      }
+    }
+  });
+
+  it('redacts the same spans at the scanner level', () => {
+    for (const [, span, needles] of spans) {
+      const out = redactLocalEndpointSpans(span, '[internal]');
+      for (const literal of needles) expect(out, `${span} :: ${literal}`).not.toContain(literal);
+      expect(out).toContain('[internal]');
+    }
+  });
+
+  it('keeps root-dot look-alike public hosts untouched', () => {
+    for (const text of [
+      'localhost.evil.com/x',
+      'home.arpa.evil.com',
+      'http://localhost.evil.com/',
+      '//8.8.8.8/x',
+      '//[2001:db8::1]/',
+    ]) {
+      expect(redactLocalEndpointSpans(text, '[internal]'), text).toBe(text);
+    }
+  });
+
+  it('handles a very long run of unmatched trailing brackets in linear time', () => {
+    // Regression guard for the O(n²) per-character core rescan: 40k `)` after a
+    // private URL used to take ~9-13s and could block the daemon before truncation.
+    const input = `http://10.0.0.1/x?viewToken=${TOK}` + ')'.repeat(40_000);
+    const started = performance.now();
+    const out = redactLocalEndpointSpans(input, '[internal]');
+    const elapsed = performance.now() - started;
+    expect(out).not.toContain('10.0.0.1');
+    expect(out).not.toContain(TOK);
+    // The linear implementation is single-digit milliseconds; the loose bound
+    // only fails if the quadratic rescan regresses (old code exceeded 9s).
+    expect(elapsed).toBeLessThan(5000);
+  });
+});
