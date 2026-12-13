@@ -13195,13 +13195,21 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
     && talkerSchedulePolicyFor(ds!.larkAppId,
       { chatId: ds!.chatId, chatType: ds!.chatType === 'p2p' ? 'p2p' : 'group', openId: caller!.requestUserOpenId }).enabled;
   let providerActorAdmin = false;
+  // A private result task stores the virtual execution anchor as chatId, while
+  // its creator still manages it from the real source conversation recorded in
+  // creatorChatId. Management mutations must accept that authenticated source
+  // binding instead of comparing against the virtual anchor directly.
+  const taskBoundToSession = !!ds && !!authority && (
+    authority.task.chatId === ds.chatId
+    || authority.task.creatorChatId === ds.chatId
+  );
   if (providerActor) {
     const providerTurnId = ds!.managedTurnOrigin?.turnId;
     const providerGeneration = ds!.workerGeneration;
     const providerCapability = ds!.managedTurnOrigin?.capability;
     if (!providerTurnId || providerGeneration === undefined || !providerCapability
       || !authority || authority.kind !== 'direct'
-      || authority.task.chatId !== ds!.chatId
+      || !taskBoundToSession
       || authority.controlOpenId !== remoteRunnerControllerOpenId
       || !getDashboardAdminOpenIds(ds!.larkAppId).includes(remoteRunnerControllerOpenId)) {
       return jsonRes(res, 403, { ok: false, error: 'schedule_mutation_operator_denied' });
@@ -13302,7 +13310,7 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
   // capabilityScheduleWorkingDir closes on create. Self-management of the
   // currently running scheduled task keeps its own authorization above.
   if (!trustedHost && !scheduledSelfManager) {
-    if (!ds || authority.task.chatId !== ds.chatId) {
+    if (!ds || !taskBoundToSession) {
       return jsonRes(res, 403, { ok: false, error: 'schedule_mutation_scope_forbidden' });
     }
     if (!capabilityScheduleWorkingDir(ds, authority.task.workingDir)) {

@@ -6,6 +6,7 @@ import { prepareScheduledRecoveryRun, recordScheduledSessionRun } from '../src/c
 import { attachOrdinaryTurnRecovery, beginOrdinaryTurnRecovery, handleOrdinaryTurnRecoveryTerminal,
   disposeOrdinaryTurnRecovery } from '../src/services/ordinary-turn-recovery.js';
 import type { ScheduleAuthorityRecord } from '../src/services/schedule-authority-store.js';
+import { applyDeferredRunContext } from '../src/services/schedule-store.js';
 
 const originalTurn = 'schedule:abcdef12:00000000-0000-4000-8000-000000000001';
 const nextTurn = 'schedule:abcdef12:00000000-0000-4000-8000-000000000002';
@@ -63,4 +64,21 @@ it('requires an exact persisted original run before admitting recovery and retai
     { ...s, scheduledRuns: { [originalTurn]: { ...original, taskId: 'other' }, [nextTurn]: recovery } },
     { ...s, chatId: 'schedule-private:other' },
   ]) expect(scheduledTaskExecutionChatMatches(task, s.chatId, nextTurn, changed)).toBe(false);
+});
+
+it('overlays the frozen resultDelivery snapshot on a legacy deferred claim, not the edited route', () => {
+  const frozen = { users: ['ou_original'], chats: [], position: 'task' as const };
+  const parked: ScheduledTask = {
+    ...task,
+    resultDelivery: { users: ['ou_new'], chats: [] },
+    deferredRun: {
+      runId: 'run-parked',
+      context: { resultDelivery: frozen } as any,
+    } as any,
+  };
+  const restored = applyDeferredRunContext(parked);
+  expect(restored.resultDelivery).toEqual(frozen);
+  // Deep copy: mutating the live context must not rewrite the restored route.
+  (parked.deferredRun!.context as any).resultDelivery.users.push('ou_tamper');
+  expect(restored.resultDelivery?.users).toEqual(['ou_original']);
 });

@@ -493,12 +493,16 @@ export function applyDeferredRunContext(task: ScheduledTask): ScheduledTask {
     'prompt', 'workingDir', 'chatId', 'chatIds', 'rootMessageId', 'chatType',
     'scope', 'executionPosition', 'topicTitle', 'larkAppId', 'creatorChatId',
     'creatorRootMessageId', 'creatorLarkAppId', 'ownerOpenId', 'ownerUnionId',
-    'runAsClaim', 'model', 'reasoningEffort', 'silent', 'deliver', 'followActive',
+    'runAsClaim', 'model', 'reasoningEffort', 'silent', 'resultDelivery', 'deliver', 'followActive',
   ];
   for (const key of keys) {
     const value = (context as any)[key];
     if (value === undefined) delete (next as any)[key];
-    else (next as any)[key] = Array.isArray(value) ? [...value] : value;
+    else if (key === 'resultDelivery') {
+      // Frozen recipient snapshot must not share nested arrays with the live
+      // context or the task's current (possibly edited) route.
+      (next as any)[key] = structuredClone(value);
+    } else (next as any)[key] = Array.isArray(value) ? [...value] : value;
   }
   return next;
 }

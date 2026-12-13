@@ -229,26 +229,33 @@ function restoreUpdatedTaskRow(
     patch.calendarDayType = before.calendarDayType;
     patch.lastCalendarCheck = before.lastCalendarCheck;
   }
-  if (
-    updates.deliver !== undefined
+  // A resultDelivery change makes scheduler.updateTask derive the whole route
+  // cluster (virtual chatId/chatIds, executionPosition/scope, topicTitle,
+  // followActive). Roll every derived field back together, otherwise a failed
+  // precondition rebind leaves a self-contradictory row (virtual chat but the
+  // restored/cleared delivery route).
+  const routeDerivedChanged = updates.deliver !== undefined
     || updates.executionPosition !== undefined
     || updates.rootMessageId !== undefined
     || updates.chatId !== undefined
     || updates.chatIds !== undefined
-  ) {
+    || updates.resultDelivery !== undefined;
+  if (routeDerivedChanged) {
     patch.deliver = before.deliver;
     patch.scope = before.scope;
     patch.executionPosition = before.executionPosition;
     patch.rootMessageId = before.rootMessageId;
+    patch.topicTitle = before.topicTitle;
   }
   if (
     updates.followActive !== undefined
     || updates.executionPosition !== undefined
     || updates.deliver !== undefined
+    || updates.resultDelivery !== undefined
   ) {
     patch.followActive = before.followActive;
   }
-  if (updates.chatId !== undefined || updates.chatIds !== undefined) {
+  if (updates.chatId !== undefined || updates.chatIds !== undefined || updates.resultDelivery !== undefined) {
     patch.chatId = before.chatId;
     patch.chatIds = before.chatIds ?? null;
   }

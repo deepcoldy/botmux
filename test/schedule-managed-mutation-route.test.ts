@@ -12,6 +12,7 @@ import { parseScheduledTurnId } from '../src/core/scheduled-turn-provenance.js';
 import { isUntilDoneClosed, UNTIL_DONE_NOTE_MAX_CHARS } from '../src/services/schedule-until-done.js';
 import { readManagedScheduleUpdate } from '../src/core/schedule-managed-update.js';
 import { effectiveTalkerSchedulePolicy, isTalkerScheduledTask, talkerSchedulePolicy } from '../src/core/schedule-talker.js';
+import { scheduledTaskExecutionChatMatches } from '../src/core/schedule-execution-target.js';
 
 // A real directory: capabilityScheduleWorkingDir realpaths both sides.
 const REPO = realpathSync(mkdtempSync(join(tmpdir(), 'botmux-sched-repo-')));
@@ -62,6 +63,7 @@ function harness(action = 'pause', turnId = 'om_human', id = 'a1b2c3d4') {
     isTalkerScheduledTask, talkerSchedulePolicy,
     getBot: () => ({ config: {} }),
     parseScheduledTurnId,
+    scheduledTaskExecutionChatMatches,
     isUntilDoneClosed,
     UNTIL_DONE_NOTE_MAX_CHARS,
     authorizeScheduleSelfManage, assertScheduleBotGrantActive,
@@ -940,5 +942,30 @@ describe('resultDelivery updates through the managed route', () => {
     expect((await h.run()).status).toBe(200);
     expect(h.scope.applyManagedScheduleUpdate).toHaveBeenCalledWith('a1b2c3d4', 'cli_target',
       { resultDelivery: { users: ['ou_recipient'], chats: [] } });
+  });
+});
+
+describe('source-session management of private result tasks', () => {
+  it.each(['update', 'pause', 'run'] as const)('lets the source-chat admin %s a virtual-anchor private task', async action => {
+    const h = harness(action);
+    h.record.kind = 'direct';
+    h.record.controlOpenId = 'ou_admin';
+    h.record.controlUnionId = 'on_admin';
+    h.record.task = {
+      id: 'a1b2c3d4', larkAppId: 'cli_target', workingDir: REPO,
+      chatId: 'schedule-private:a1b2c3d4',
+      creatorChatId: 'oc_chat',
+      executionPosition: 'top-level',
+      resultDelivery: { users: ['ou_recipient'], chats: [] },
+      enabled: true,
+    };
+    // The admin issues the command from the real source group session.
+    h.ds.chatId = 'oc_chat';
+    h.ds.session.chatId = 'oc_chat';
+    const res = await h.run();
+    expect(res.status).toBe(200);
+    if (action === 'pause') expect(h.scheduler.disableTask).toHaveBeenCalledWith('a1b2c3d4');
+    if (action === 'run') expect(h.scheduler.runTaskNow).toHaveBeenCalledWith('a1b2c3d4');
+    if (action === 'update') expect(h.scope.applyManagedScheduleUpdate).toHaveBeenCalledOnce();
   });
 });
