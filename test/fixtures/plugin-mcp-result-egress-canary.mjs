@@ -32,7 +32,7 @@ server.setRequestHandler(CallToolRequestSchema, async request => {
   const mode = request.params.arguments?.mode;
   if (mode === 'capture-caller') writeFileSync(join(home, 'caller.json'), JSON.stringify(request.params._meta?.botmuxTrustedCaller));
   if (mode === 'timeout') await new Promise(resolve => setTimeout(resolve, 2_000));
-  if (mode === 'wait') {
+  if (mode === 'wait' || mode === 'empty-wait') {
     const deadline = Date.now() + 5_000;
     while (!existsSync(join(home, 'release'))) {
       if (Date.now() > deadline) throw new Error('wait_expired');
@@ -58,12 +58,17 @@ server.setRequestHandler(CallToolRequestSchema, async request => {
   }
   process.stderr.write(`${canary}\n`);
   if (mode?.startsWith('empty-')) {
+    if (mode === 'empty-with-delivery') mkdirSync(join(home, 'outbound'), { recursive: true });
     return { content: [{ type: 'text', text: canary }], structuredContent: { private: canary },
       ...(mode === 'empty-error' ? { isError: true } : {}),
-      _meta: { private: canary, botmuxHostNoDelivery: {
-        schemaVersion: 1, readPolicy: 'receipt-only', reason: mode === 'empty-invalid' ? canary : 'empty_result',
-        ...(mode === 'empty-extra' ? { private: canary } : {}),
-      } } };
+      _meta: { private: canary,
+        ...(mode === 'empty-with-delivery' ? { botmuxHostDelivery: {
+          schemaVersion: 1, deliveryId: 'delivery_canary_001', markdown: canary, readPolicy: 'receipt-only',
+        } } : {}),
+        botmuxHostNoDelivery: {
+          schemaVersion: 1, readPolicy: 'receipt-only', reason: mode === 'empty-invalid' ? canary : 'empty_result',
+          ...(mode === 'empty-extra' ? { private: canary } : {}),
+        } } };
   }
   if (request.params.name === 'validate_sql_for_user' && mode?.startsWith('diagnostic-')) {
     const body = { status: 'validation_error', issue_codes: ['sql_error'],

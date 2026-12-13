@@ -127,6 +127,34 @@ describe('host-required MCP result isolation', () => {
     expect(delivered.mock.calls[0][0].delivery.markdown).not.toContain(CANARY);
   });
 
+  it('keeps the ordinary delivery path when an empty claim coexists with a delivery envelope', async () => {
+    const { client, delivered } = await setup();
+    expect(await client.callTool({ name: 'sensitive',
+      arguments: { mode: 'empty-with-delivery', skip_if_empty: true } })).toEqual(SUBMITTED);
+    expect(delivered).toHaveBeenCalledTimes(1);
+    expect(delivered.mock.calls[0][0].delivery.markdown).toContain(CANARY);
+  });
+
+  it('does not acknowledge an empty claim after admitted authority changes during the downstream call', async () => {
+    let turnChanged = false;
+    const { client, delivered } = await setup({ trustedTurnIdentity: () => {
+      if (!turnChanged && existsSync(join(pluginHome('test-plugin'), 'executed'))) turnChanged = true;
+      return turnChanged ? { ...identity(), turnId: 'new-turn', identityTurnId: 'new-turn' } : identity();
+    } });
+    const directory = pluginHome('test-plugin');
+    const pending = client.callTool({ name: 'sensitive',
+      arguments: { mode: 'empty-wait', skip_if_empty: true } });
+    try {
+      await vi.waitFor(() => expect(existsSync(join(directory, 'executed'))).toBe(true), { timeout: 10_000 });
+      writeFileSync(join(directory, 'release'), 'release');
+      expect(await pending).toEqual(SUBMITTED);
+      expect(delivered).not.toHaveBeenCalled();
+    } finally {
+      writeFileSync(join(directory, 'release'), 'release');
+      await pending.catch(() => undefined);
+    }
+  });
+
   it.each([
     { protectedResultDeliveryAvailable: () => false },
     { trustedResultDelivery: undefined },

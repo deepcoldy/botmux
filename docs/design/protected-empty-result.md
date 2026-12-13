@@ -1,24 +1,18 @@
-# Protected empty-result acknowledgements
+# 受保护空结果回执
 
-An installed local plugin can attest that an explicitly requested conditional
-query succeeded with no rows. This is a no-delivery outcome, not a failed query
-or a provider delivery. Conditions stay in the data service SQL; the generic
-host does not interpret business predicates or inspect result rows.
+已安装的本地插件可以证明一次显式请求的条件查询成功且零行。这是「不投递」结果，
+不是查询失败，也不是 provider 已投递。条件判断留在数据服务的 SQL 内；通用宿主不解释
+业务谓词，也不检查结果行。
 
-For a protected call with `skip_if_empty: true`, accept the private
-`_meta.botmuxHostNoDelivery` object only when it contains exactly
-`schemaVersion: 1`, `readPolicy: receipt-only`, and `reason: empty_result`,
-without an error flag or a simultaneous delivery envelope. Recheck the same
-trusted authority before acknowledging. Replace all returned content with the
-fixed receipt `{status: empty_result, delivered: false}`. Do not hand off a
-provider send, materialize an artifact, or forward source metadata or text.
-The existing per-call status can report `empty_result`; it is not persisted as
-successful provider delivery. Existing silent-task completion semantics apply.
+对于带 `skip_if_empty: true` 的受保护调用，仅当私有 `_meta.botmuxHostNoDelivery`
+对象严格包含 `schemaVersion: 1`、`readPolicy: receipt-only`、`reason: empty_result`
+三个字段，且没有错误标记、没有同时出现交付信封时，才接受该标记。确认前以同一受信
+权威复查。接受后把全部返回内容替换为固定回执
+`{status: empty_result, delivered: false}`：不转交 provider 发送、不物化产物、不转发
+来源文本或元数据。现有按调用查询的状态可以报告 `empty_result`，但不得登记为 provider
+已成功投递。既有静默任务完成语义不变。
 
-This is a common protected MCP gateway path, independent of plugin, CLI,
-backend, platform, or scheduled/immediate invocation. It adds no caller identity
-source, configuration, scheduler rule, business schema, or new error/rejection
-path. Missing opt-in and failed or malformed claims keep the existing fallback.
-Deploy host support before producers start emitting the marker. An older host
-cannot acknowledge this optional protocol and will retain its existing failure
-handling. Real IM acceptance remains separate from gateway/component tests.
+这是通用的受保护 MCP 网关路径，与插件、CLI、后端、平台以及定时/即时调用无关。它不新增
+调用方身份来源、配置、调度规则、业务 schema 或新的错误/拒绝路径。缺少 opt-in、标记失败
+或畸形时，保持既有回退处理。先部署宿主支持，再让生产者发出该标记；旧宿主无法识别此可选
+协议，仍走既有失败处理。真实 IM 行为验收独立于网关/组件测试。
