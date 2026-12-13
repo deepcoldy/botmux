@@ -186,7 +186,7 @@ describe('Codex item_completed insight', () => {
     ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
     const parsed = parseCodexInsight(path);
     expect(parsed.spans.map(span => [span.tool, span.phase, span.status])).toEqual([
-      ['write_stdin', 'edit', 'error'],
+      ['write_stdin', 'run', 'error'],
       ['exec_command', 'run', 'ok'],
       ['apply_patch', 'edit', 'ok'],
       ['apply_patch', 'edit', 'ok'],
