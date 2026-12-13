@@ -395,6 +395,38 @@ esac
     });
   });
 
+  it('epoch rollback for unversioned/dev builds: deleted recorded target lets a stale-claim caller take over', () => {
+    seedExistingPlists();
+    const newDevBin = createFakeBinary('epoch-rollback-new');
+    const oldDevBin = createFakeBinary('epoch-rollback-old');
+
+    // Dev builds carry no comparable version (0.0.0 normalizes away); the record
+    // is therefore ordered by epoch alone.
+    expect(refreshAutostart(baseOpts({
+      execPath: newDevBin,
+      pkgRoot: join(home, 'installs', 'epoch-rollback-new'),
+      version: '0.0.0',
+      claimEpoch: 0,
+    }))).toBe(true);
+    expect(readAutostartLaunchTarget(configDir())).toMatchObject({ epoch: 1, execPath: newDevBin });
+    expect(readAutostartLaunchTarget(configDir())?.version).toBeUndefined();
+
+    // The recorded newer dev install is removed (genuine uninstall/rollback).
+    unlinkSync(newDevBin);
+
+    // A late older dev process carries its pre-captured epoch 0 (< 1) but its
+    // own target is valid on disk: it must be allowed to take over.
+    expect(refreshAutostart(baseOpts({
+      execPath: oldDevBin,
+      pkgRoot: join(home, 'installs', 'epoch-rollback-old'),
+      version: '0.0.0',
+      claimEpoch: 0,
+    }))).toBe(true);
+    expect(extractProgramArguments(readFileSync(daemonPlist(), 'utf-8'))).toEqual([oldDevBin, 'start']);
+    expect(extractProgramArguments(readFileSync(watchdogPlist(), 'utf-8'))).toEqual([oldDevBin, '__watchdog']);
+    expect(readAutostartLaunchTarget(configDir())).toMatchObject({ epoch: 2, execPath: oldDevBin });
+  });
+
   it('normal upgrade (older -> newer) advances both plists and increments epoch even with pre-captured claimEpoch', () => {
     seedExistingPlists();
     const oldBin = createFakeBinary('upgrade-old');
