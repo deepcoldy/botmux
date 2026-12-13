@@ -628,6 +628,67 @@ export function sanitizeLocalAddressNode<T>(node: T, context: LocalAddressContex
   return scrubNode(node, undefined, contextFor(context)) as T;
 }
 
+function isPrivateOrLocalIpv4(host: string): boolean {
+  const parts = host.split('.');
+  if (parts.length !== 4) return false;
+  const nums = parts.map(Number);
+  if (nums.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = nums as [number, number, number, number];
+  return a === 0
+    || a === 10
+    || a === 127
+    || (a === 100 && b >= 64 && b <= 127)
+    || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168);
+}
+
+function isPrivateOrLocalHostname(rawHost: string): boolean {
+  const host = normalizedHost(rawHost);
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost')
+    || host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.lan')
+    || host === '0.0.0.0' || host === '::' || host === '::1') {
+    return true;
+  }
+  if (isPrivateOrLocalIpv4(host)) return true;
+  const mappedDotted = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(host);
+  if (mappedDotted && isPrivateOrLocalIpv4(mappedDotted[1]!)) return true;
+  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(host);
+  if (mappedHex) {
+    const hi = parseInt(mappedHex[1]!, 16);
+    const lo = parseInt(mappedHex[2]!, 16);
+    const ipv4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+    if (isPrivateOrLocalIpv4(ipv4)) return true;
+  }
+  if (/^f[cd][0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host)) return true;
+  // Bare single-label hostname (e.g. `http://devbox:8800/...`) has no public DNS suffix.
+  if (!host.includes('.') && !host.includes(':')) return true;
+  return false;
+}
+
+/**
+ * Whether `value` targets a local/private/loopback/this-host address (without
+ * host-capability-link exemption). Used when `BotConfig.hideLocalAddresses` is
+ * enabled to keep local terminal URLs and local addresses off public failure /
+ * recovery cards.
+ */
+export function isLocalAddressUrl(value: string, localHosts?: readonly string[]): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  const ctx = contextFor(localHosts?.length ? { localHosts } : {});
+  if (localDestination(trimmed, ctx)) return true;
+  const wrapped = larkWebUrlTarget(trimmed);
+  if (wrapped !== undefined) return isLocalAddressUrl(wrapped, localHosts);
+  try {
+    const parsed = new URL(trimmed.startsWith('//') ? `https:${trimmed}` : trimmed);
+    if (isPrivateOrLocalHostname(parsed.hostname)) return true;
+  } catch {
+    return true;
+  }
+  return false;
+}
+
 /** Card link fields of a body that point at this machine. A body the host
  * vetted before persisting it for replay trusts these when it is sent again. */
 export function localJumpTargets(content: string, msgType: string, context: LocalAddressContext = {}): string[] {

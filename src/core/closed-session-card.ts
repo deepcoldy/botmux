@@ -179,6 +179,11 @@ export function buildClosedSessionCard(
       );
     } catch { return null; }
   })();
+  const hideLocalAddresses = botCfg.hideLocalAddresses === true;
+  const hideWorkingDir = botCfg.hideClosedCardWorkingDir === true || hideLocalAddresses;
+  const hideResumeCommand = botCfg.hideClosedCardResumeCommand === true
+    || hideLocalAddresses
+    || suppressUnprobedTtadkResume;
   return buildSessionClosedCard(
     closedSessionId,
     live ? sessionAnchorId(live) : storedSessionAnchorId(session),
@@ -204,7 +209,7 @@ export function buildClosedSessionCard(
       worktreeCleanupState,
       !worktreeCleanupState && sessionWorktreeOffer(session) !== undefined,
       locale,
-      botCfg.hideClosedCardWorkingDir === true,
+      hideWorkingDir,
     ),
     closedCliId === 'remote-runner'
       ? {
@@ -214,8 +219,9 @@ export function buildClosedSessionCard(
         }
       : undefined,
     {
-      hideWorkingDir: botCfg.hideClosedCardWorkingDir === true,
-      hideResumeCommand: botCfg.hideClosedCardResumeCommand === true || suppressUnprobedTtadkResume,
+      hideWorkingDir,
+      hideResumeCommand,
+      ...(hideLocalAddresses ? { hideLocalAddresses: true } : {}),
     },
   );
 }
