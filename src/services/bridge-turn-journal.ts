@@ -218,22 +218,32 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
     label: 'bridge-turn-journal',
   });
   if (!parsed) return [];
-  return parsed.pending.filter(entry =>
-    typeof entry?.turnId === 'string'
-    && typeof entry?.markTimeMs === 'number'
-    && Number.isFinite(entry.markTimeMs)
-    && typeof entry?.jsonlPath === 'string'
-    && typeof entry?.offsetAtMark === 'number'
-    && Number.isFinite(entry.offsetAtMark)
+  return parsed.pending.filter(entry => {
+    // Pinned obligations (a pending final handoff / notice) are delivered
+    // independently of business-turn replay: their mark/offset are not used to
+    // bound replay, so a corrupted/clock-jumped non-finite mark must not make
+    // the reader silently drop a user-visible obligation (#4960 R2 P2-2). They
+    // still pass the pin-specific validation in the map below. Ordinary
+    // business turns keep the strict finite-cursor requirement.
+    const pinned = !!(entry?.pendingFinal || entry?.pendingNotice);
+    const finiteMark = typeof entry?.markTimeMs === 'number'
+      && (pinned || Number.isFinite(entry.markTimeMs));
+    const finiteOffset = typeof entry?.offsetAtMark === 'number'
+      && (pinned || Number.isFinite(entry.offsetAtMark));
+    return typeof entry?.turnId === 'string'
+      && finiteMark
+      && typeof entry?.jsonlPath === 'string'
+      && finiteOffset
     // Invalid passed metadata must drop the entry, never sanitize it into an
     // ordinary old-cursor mark that could replay and duplicate its successor.
-    && (entry?.passedBySuccessor === undefined
-      || (isJsonObject(entry.passedBySuccessor)
-        && Number.isFinite(entry.passedBySuccessor.replayFloorMs)
-        && entry.passedBySuccessor.replayFloorMs >= 0))
-    && (entry?.linkRefMode === undefined
-      || entry.linkRefMode === 'observe'
-      || entry.linkRefMode === 'enabled'))
+      && (entry?.passedBySuccessor === undefined
+        || (isJsonObject(entry.passedBySuccessor)
+          && Number.isFinite(entry.passedBySuccessor.replayFloorMs)
+          && entry.passedBySuccessor.replayFloorMs >= 0))
+      && (entry?.linkRefMode === undefined
+        || entry.linkRefMode === 'observe'
+        || entry.linkRefMode === 'enabled');
+  })
     .map(entry => {
       if (entry.pendingFinal && (!canHandoffFinalOutput(entry.pendingFinal.output)
         || !/^[a-f0-9]{64}$/.test(entry.pendingFinal.intentId)
@@ -506,24 +516,19 @@ export const LIVE_CLI_START_TOLERANCE_MS = 2_000;
  *  answered since (#2727). */
 export function selectRestorableBridgeTurns(
   entries: readonly BridgeTurnJournalEntry[],
-  opts: {
-    currentJsonlPath: string;
-    nowMs?: number;
-    maxAgeMs?: number;
-    liveCliStartedAtMs?: number;
-    /** Clamp far-future / non-finite timestamps to `nowMs`. This is Claude
-     *  bridge recovery policy (a future mark must not stall strict FIFO TTL).
-     *  It is opt-in because other consumers — Codex/structured adopt recovery —
-     *  keep the raw value and reject future checkpoints via their own
-     *  `markTimeMs <= nowMs` validity gate; rewriting it here would erase the
-     *  future-ness and wrongly restore a checkpoint (#5195 review). */
-    clampFutureTimestamps?: boolean;
-  },
+  opts: { currentJsonlPath: string; nowMs?: number; maxAgeMs?: number; liveCliStartedAtMs?: number },
 ): BridgeTurnJournalEntry[] {
   const nowMs = opts.nowMs ?? Date.now();
   const maxAgeMs = opts.maxAgeMs ?? BRIDGE_TURN_RESTORE_MAX_AGE_MS;
   const liveCliStartedAtMs = opts.liveCliStartedAtMs;
-  const filtered = entries
+  // This is a pure filter: it never rewrites timestamps. `markTimeMs` is the
+  // attribution/replay lower bound for every consumer (Claude fingerprint scan
+  // + cutoff, Codex future-checkpoint gate), so clamping it here would erase the
+  // original evidence boundary. Future/non-finite expiry handling is the queue's
+  // job via the separate `expiryAnchorMs` (#4960 R2 P2-1); Codex keeps its own
+  // `markTimeMs <= nowMs` rejection. Non-finite marks are still excluded because
+  // they cannot drive a valid replay cursor.
+  return entries
     .filter(entry => !entry.pendingNotice
       && entry.jsonlPath === opts.currentJsonlPath
       && typeof entry.markTimeMs === 'number'
@@ -536,30 +541,7 @@ export function selectRestorableBridgeTurns(
       // different lastUuids, so the daemon dedupe can't collapse them). The
       // write side already skips journaling them; this is belt-and-braces for a
       // journal file left behind by a pre-fix build across an upgrade.
-      && entry.dispatchAttempt === undefined);
-  // Default (no opt-in) returns entries with their original timestamps: the
-  // age filter below keeps future entries (negative age) and each consumer
-  // applies its own future-validity rule. Only the Claude bridge requests the
-  // clamp-and-rewrite behavior.
-  const sanitized = opts.clampFutureTimestamps === true
-    ? filtered.map(entry => {
-      const futureMark = entry.markTimeMs > nowMs + BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS;
-      // Non-finite claims (raw JSON like 1e309 → Infinity) are sanitized too,
-      // matching markTimeMs; they otherwise evade the future clamp and are
-      // written back unchanged because Infinity !== Infinity.
-      const badClaim = entry.claimedAtMs !== undefined && !Number.isFinite(entry.claimedAtMs);
-      const futureClaim = entry.claimedAtMs !== undefined
-        && Number.isFinite(entry.claimedAtMs)
-        && entry.claimedAtMs > nowMs + BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS;
-      if (!futureMark && !futureClaim && !badClaim) return entry;
-      return {
-        ...entry,
-        ...(futureMark ? { markTimeMs: nowMs } : {}),
-        ...(futureClaim || badClaim ? { claimedAtMs: nowMs } : {}),
-      };
-    })
-    : filtered;
-  return sanitized
+      && entry.dispatchAttempt === undefined)
     .filter(entry =>
       nowMs - entry.markTimeMs <= maxAgeMs
       && (liveCliStartedAtMs === undefined

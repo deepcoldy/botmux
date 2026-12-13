@@ -331,6 +331,56 @@ describe('worker fingerprint fallback and queue hold events', () => {
     expect(appliedPath).toBe(target);
   });
 
+  it('does not let a future-mark TTL latch move the attribution scan bound and switch to an old sibling (R2 P2-1)', () => {
+    // A fast host clock stamped the mark at T+1h; the sibling user line was
+    // written 60s BEFORE that mark in the same clock domain, so the correct
+    // attribution lower bound (fastMark - 5s) excludes it. The TTL fix must use
+    // a separate expiry anchor and must NOT rewrite markTimeMs, otherwise the
+    // bound moves to T-5s and the stale sibling event is re-included, causing a
+    // wrong jsonl switch.
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const T = Date.now();
+    const fastMark = T + 3_600_000;
+    const siblingText = 'future clock sibling attribution boundary phrase 4960';
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-p2-1-attrib-'));
+    tempDirs.push(dir);
+    const sibling = join(dir, '22222222-3333-4444-5555-666666666666.jsonl');
+    const own = join(dir, 'own.jsonl');
+    writeFileSync(own, '');
+    writeFileSync(sibling, JSON.stringify({
+      type: 'user',
+      timestamp: new Date(fastMark - 60_000).toISOString(),
+      message: { role: 'user', content: siblingText },
+    }) + '\n');
+
+    const queue = new BridgeTurnQueue();
+    queue.mark('t-future-mark', makeFingerprint(siblingText), fastMark, normaliseForFingerprint(siblingText));
+    // First TTL sweep at the corrected clock T latches an expiry anchor.
+    expect(queue.pruneExpired(120_000, T)).toEqual([]);
+    // The attribution stamp is untouched.
+    expect(queue.peek()[0]?.markTimeMs).toBe(fastMark);
+
+    let appliedPath: string | undefined;
+    const scope: Record<string, unknown> = {
+      bridgeJsonlDir: dir, bridgeJsonlPath: own, bridgeQueue: queue,
+      bridgeFingerprintScanLastMs: new Map<string, number>(),
+      bridgeFingerprintLastFullScanMs: new Map<string, number>(),
+      bridgeFingerprintLastAbstain: new Map<string, unknown>(),
+      BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS,
+      BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      isHeldPendingMark, bridgeKnownSessionIds: new Set<string>(),
+      bridgeCliProvenSessionIds: new Set<string>(),
+      decideFingerprintSwitch, findJsonlContainingFingerprint, findJsonlsContainingExactContent,
+      bridgeApplyFingerprintSwitch: (p: string) => { appliedPath = p; }, log: () => {},
+    };
+    const scan = loadWorkerFunction<(c?: unknown, force?: boolean) => boolean>('maybeSwitchBridgeJsonl', scope);
+    const candidate = queue.peek()[0]!;
+    expect(scan(candidate, true)).toBe(false);
+    expect(appliedPath).toBeUndefined();
+  });
+
   it('runs the expiry rescue before pruneExpired in bridgeIngest', () => {
     const queue = new BridgeTurnQueue();
     queue.mark('t-wired', makeFingerprint('wired rescue prompt'), Date.now() - 300_000, 'wired rescue prompt');

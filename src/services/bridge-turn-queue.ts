@@ -259,6 +259,13 @@ export interface BridgePendingTurn {
    *  `writeInFlight`. Bounds the hold to {@link WRITE_IN_FLIGHT_HOLD_MAX_MS}
    *  so a leaked flag cannot block strict FIFO expiry indefinitely (#4960). */
   writeHoldStartedAtMs?: number;
+  /** Latch the TTL start for a `markTimeMs` that is non-finite or far in the
+   *  future (host clock jump / tampered journal). This is deliberately SEPARATE
+   *  from `markTimeMs`: the latter is the attribution/replay lower bound for
+   *  fingerprint scans and history cutoff and must keep its original stamped
+   *  value, while TTL expiry needs a sane anchor (#4960 R2 P2-1). Set explicitly
+   *  by journal restore at its reference time, or latched on the first prune. */
+  expiryAnchorMs?: number;
   /** When that write settled; the TTL runs from here like from a queue release. */
   writeSettledAtMs?: number;
   /** Last prune at which an earlier turn was still running when this mark was
@@ -469,6 +476,17 @@ function isWriteHoldActive(turn: BridgePendingTurn, now: number): boolean {
 function holdAnchorAgeMs(anchorMs: number | undefined, now: number): number {
   if (anchorMs === undefined || !Number.isFinite(anchorMs)) return 0;
   return now - Math.min(anchorMs, now);
+}
+
+/** TTL anchor for a turn's mark. The attribution `markTimeMs` is never rewritten
+ *  (it bounds fingerprint scans / replay cutoff); for a non-finite or far-future
+ *  stamp we use the latched {@link BridgePendingTurn.expiryAnchorMs}, or — for a
+ *  read-only preview before the first prune latches it — `now` so the age is
+ *  non-negative and a future mark cannot make TTL never elapse (#4960 R2 P2-1). */
+function markTtlAnchorMs(turn: BridgePendingTurn, now: number, skewMs: number): number {
+  if (turn.expiryAnchorMs !== undefined && Number.isFinite(turn.expiryAnchorMs)) return turn.expiryAnchorMs;
+  if (turn.markTimeMs === undefined || !Number.isFinite(turn.markTimeMs) || turn.markTimeMs > now + skewMs) return now;
+  return turn.markTimeMs;
 }
 
 /** Inputs folded into `host` whose reply `ev` may have completed. Feeds `ev` —
@@ -1477,6 +1495,10 @@ export class BridgeTurnQueue {
       restoredFromJournal?: boolean;
       linkRefMode?: 'observe' | 'enabled';
       extraExactContents?: readonly string[];
+      /** Sanitized TTL anchor for a far-future/non-finite `markTimeMs`. The
+       *  original `markTimeMs` is preserved for attribution; this only drives
+       *  expiry (#4960 R2 P2-1). */
+      expiryAnchorMs?: number;
     },
   ): string {
     const safeMarkTimeMs = Number.isFinite(markTimeMs) ? markTimeMs : Date.now();
@@ -1490,6 +1512,9 @@ export class BridgeTurnQueue {
       contentNormalized,
       ...(opts?.extraExactContents?.length ? { extraExactContents: opts.extraExactContents } : {}),
       markTimeMs: safeMarkTimeMs,
+      ...(opts?.expiryAnchorMs !== undefined && Number.isFinite(opts.expiryAnchorMs)
+        ? { expiryAnchorMs: opts.expiryAnchorMs }
+        : {}),
       ...(opts?.restoredFromJournal ? { restoredFromJournal: true } : {}),
     });
     return turnId;
@@ -1684,11 +1709,15 @@ export class BridgeTurnQueue {
     this.queue = this.queue.filter(t => {
       if (t.started) return true;
       if (t.markTimeMs === undefined) return true;
-      // Guard against backwards clock jumps or far-future restored timestamps:
-      // clamp once to `now` so TTL and bounded holds expire after one normal
-      // window instead of stalling until wall clock catches up (#4960).
       const maxValidMs = now + BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS;
-      if (!Number.isFinite(t.markTimeMs) || t.markTimeMs > maxValidMs) t.markTimeMs = now;
+      // A far-future/non-finite mark must not stall TTL, but we must NOT rewrite
+      // `markTimeMs`: it is also the fingerprint-scan lower bound and replay
+      // cutoff (attribution evidence). Latch a separate expiry anchor once so
+      // the TTL window starts at first observation while the original stamp is
+      // preserved for attribution (#4960 R2 P2-1).
+      if (!Number.isFinite(t.markTimeMs) || t.markTimeMs > maxValidMs) {
+        if (t.expiryAnchorMs === undefined) t.expiryAnchorMs = now;
+      }
       if (t.writeHoldStartedAtMs !== undefined && (!Number.isFinite(t.writeHoldStartedAtMs) || t.writeHoldStartedAtMs > maxValidMs)) {
         t.writeHoldStartedAtMs = now;
       }
@@ -1730,9 +1759,10 @@ export class BridgeTurnQueue {
         t.writeHoldStartedAtMs = undefined;
       }
       if (isHeldInCliQueue(t) && now - t.cliQueuedAtMs! <= CLI_QUEUE_HOLD_MAX_MS) return true;
-      if (busy && t !== ignoreBusyForTurn && now - t.markTimeMs <= CLI_QUEUE_HOLD_MAX_MS) { t.heldWhileBusyAtMs = now; return true; }
+      const markAnchorMs = markTtlAnchorMs(t, now, BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS);
+      if (busy && t !== ignoreBusyForTurn && now - markAnchorMs <= CLI_QUEUE_HOLD_MAX_MS) { t.heldWhileBusyAtMs = now; return true; }
       const ttlStartMs = Math.max(
-        t.markTimeMs,
+        markAnchorMs,
         t.cliQueueReleasedAtMs ?? 0,
         t.writeSettledAtMs ?? 0,
         t.heldWhileBusyAtMs ?? 0,
@@ -1766,9 +1796,10 @@ export class BridgeTurnQueue {
       }
       if (isWriteHoldActive(t, now)) continue;
       if (isHeldInCliQueue(t) && holdAnchorAgeMs(t.cliQueuedAtMs, now) <= CLI_QUEUE_HOLD_MAX_MS) continue;
-      if (busy && now - t.markTimeMs <= CLI_QUEUE_HOLD_MAX_MS) continue;
+      const markAnchorMs = markTtlAnchorMs(t, now, BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS);
+      if (busy && now - markAnchorMs <= CLI_QUEUE_HOLD_MAX_MS) continue;
       const ttlStartMs = Math.max(
-        t.markTimeMs,
+        markAnchorMs,
         t.cliQueueReleasedAtMs ?? 0,
         t.writeSettledAtMs ?? 0,
         t.heldWhileBusyAtMs ?? 0,

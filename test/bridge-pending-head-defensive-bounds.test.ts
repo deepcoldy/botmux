@@ -9,7 +9,7 @@
  *      `BridgeTurnQueue` so non-finite or far-future timestamps cannot stall
  *      strict FIFO TTL expiry until wall clock catches up.
  */
-import { mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -22,6 +22,7 @@ import {
   planBridgeTurnRecovery,
   readBridgeTurnJournal,
   selectRestorableBridgeTurns,
+  stageBridgeTurnNotice,
   writeBridgeTurnJournal,
   type BridgeTurnJournalEntry,
 } from '../src/services/bridge-turn-journal.js';
@@ -408,7 +409,7 @@ describe('#4960-3: finite and future-bounded markTimeMs', () => {
     expect(loaded.map(e => e.turnId)).toEqual(['good']);
   });
 
-  it('rejects non-finite markTimeMs and clamps far-future markTimeMs on selectRestorableBridgeTurns', () => {
+  it('rejects non-finite markTimeMs but preserves far-future stamps as attribution evidence', () => {
     const now = Date.parse('2026-11-02T10:00:00Z');
     const entry = (overrides: Partial<BridgeTurnJournalEntry>): BridgeTurnJournalEntry => ({
       turnId: 't',
@@ -426,12 +427,15 @@ describe('#4960-3: finite and future-bounded markTimeMs', () => {
       entry({ turnId: 'far-future', markTimeMs: now + 3_600_000 }),
       entry({ turnId: 'far-future-claimed', markTimeMs: now - 2_000, claimedAtMs: now + 3_600_000 }),
       entry({ turnId: 'stale', markTimeMs: now - BRIDGE_TURN_RESTORE_MAX_AGE_MS - 1 }),
-    ], { currentJsonlPath: '/tmp/session.jsonl', nowMs: now, clampFutureTimestamps: true });
+    ], { currentJsonlPath: '/tmp/session.jsonl', nowMs: now });
 
+    // The selector is a pure filter: future timestamps stay verbatim so every
+    // consumer (Claude attribution cutoff, Codex future gate) keeps the original
+    // evidence boundary. Expiry clamping lives in the queue's expiryAnchorMs.
     expect(selected.map(e => [e.turnId, e.markTimeMs, e.claimedAtMs])).toEqual([
-      ['far-future-claimed', now - 2_000, now],
-      ['far-future', now, undefined],
+      ['far-future-claimed', now - 2_000, now + 3_600_000],
       ['within-skew', now + BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS, undefined],
+      ['far-future', now + 3_600_000, undefined],
     ]);
   });
 
@@ -469,6 +473,7 @@ describe('#4960-3: finite and future-bounded markTimeMs', () => {
       selectRestorableBridgeTurns,
       writeBridgeTurnJournal,
       clearBridgeTurnJournal,
+      BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS,
       planBridgeTurnRecovery,
       baselineJsonlCursor,
       statSync,
@@ -483,10 +488,13 @@ describe('#4960-3: finite and future-bounded markTimeMs', () => {
     const restore = loadWorkerFunction<() => boolean>('tryRestoreInterruptedBridgeTurns', restoreScope);
     expect(restore()).toBe(true);
 
-    // Restored mark in memory and sanitized journal on disk are both clamped to T.
+    // The original future attribution stamp is PRESERVED in memory and on disk
+    // (it bounds fingerprint scans / replay cutoff); expiry uses a separate
+    // latched anchor at restore time T so FIFO still unblocks after one TTL.
     expect(queue.peek()[0]?.turnId).toBe('future-head');
-    expect(queue.peek()[0]?.markTimeMs).toBe(T);
-    expect(readBridgeTurnJournal(journalPath)[0]?.markTimeMs).toBe(T);
+    expect(queue.peek()[0]?.markTimeMs).toBe(T + 3_600_000);
+    expect(queue.peek()[0]?.expiryAnchorMs).toBe(T);
+    expect(readBridgeTurnJournal(journalPath)[0]?.markTimeMs).toBe(T + 3_600_000);
 
     // Enqueue a normal successor behind the restored fingerprint-less head.
     queue.mark('successor', makeFingerprint(textB), T, normaliseForFingerprint(textB));
@@ -528,9 +536,11 @@ describe('#4960-3: finite and future-bounded markTimeMs', () => {
 
     // Simulate a host clock jump backwards by 1 hour after mark().
     q.mark('t-clock-jump', undefined, T + 3_600_000);
-    // First prune at T clamps the far-future timestamp once to T and keeps it for 1 TTL.
+    // First prune at T latches a separate expiry anchor at T and keeps the turn
+    // for 1 TTL, but the original attribution markTimeMs is preserved untouched.
     expect(q.pruneExpired(TTL, T)).toEqual([]);
-    expect(q.peek()[0]?.markTimeMs).toBe(T);
+    expect(q.peek()[0]?.markTimeMs).toBe(T + 3_600_000);
+    expect(q.peek()[0]?.expiryAnchorMs).toBe(T);
     expect(q.pruneExpired(TTL, T + TTL)).toEqual([]);
     // Expires promptly after 1 normal TTL rather than waiting 1 hour.
     expect(q.pruneExpired(TTL, T + TTL + 1).map(t => t.turnId)).toEqual(['t-clock-jump']);
@@ -636,22 +646,32 @@ describe('#4960-4: every TTL anchor timestamp is future-clamped', () => {
       .toEqual(['cf-1', 'cf-2']);
   });
 
-  it('sanitizes a non-finite claimedAtMs passed directly to the selector', () => {
-    // Direct-selector contract only: the production journal reader already drops
-    // non-finite claimedAtMs during normalization, so this branch is defense for
-    // callers that build entries themselves rather than a raw-journal disk path.
-    const now = Date.parse('2026-11-02T10:00:00Z');
-    const selected = selectRestorableBridgeTurns([
-      {
-        turnId: 'inf-claim',
-        markTimeMs: now - 1_000,
-        jsonlPath: '/tmp/session.jsonl',
-        offsetAtMark: 0,
-        claimedAtMs: Number.POSITIVE_INFINITY,
-      },
-    ], { currentJsonlPath: '/tmp/session.jsonl', nowMs: now, clampFutureTimestamps: true });
-    expect(selected).toHaveLength(1);
-    expect(selected[0]?.claimedAtMs).toBe(now);
+  it('drops a non-finite claimedAtMs during reader normalization but keeps the entry', () => {
+    const dir = makeTempDir('bridge-4960-claim-inf-');
+    const p = join(dir, 'session.json');
+    writeBridgeTurnJournal(p, [{
+      turnId: 'inf-claim', markTimeMs: 1700000000000, jsonlPath: '/tmp/s.jsonl', offsetAtMark: 0,
+      claimedAtMs: Number.POSITIVE_INFINITY,
+    }]);
+    const loaded = readBridgeTurnJournal(p);
+    expect(loaded).toHaveLength(1);
+    expect(loaded[0]?.claimedAtMs).toBeUndefined();
+  });
+
+  it('keeps a pinned notice readable when its markTimeMs is non-finite (R2 P2-2)', () => {
+    const dir = makeTempDir('bridge-4960-notice-inf-');
+    const p = join(dir, 'turn-marks', 'session.json');
+    stageBridgeTurnNotice(p, {
+      turnId: 'om_notice_1', noticeId: 'a'.repeat(32), message: 'a pinned notice', createdAtMs: 1700000000000,
+    });
+    // Inject the literal token 1e309 (JSON.parse → Infinity); JSON.stringify would
+    // instead emit null, which is a different corruption.
+    const rawText = readFileSync(p, 'utf8').replace(/"markTimeMs":\s*-?[0-9.eE+]+/, '"markTimeMs":1e309');
+    expect(rawText).toContain('"markTimeMs":1e309');
+    writeFileSync(p, rawText);
+    const loaded = readBridgeTurnJournal(p);
+    expect(loaded).toHaveLength(1);
+    expect(loaded[0]?.pendingNotice?.noticeId).toBe('a'.repeat(32));
   });
 
   it('keeps raw future timestamps by default so Codex/structured consumers can reject them', () => {
