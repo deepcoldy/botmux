@@ -31,6 +31,9 @@ import {
   clearPendingPlatformMachineId,
   clearPlatformBinding,
   ensurePendingPlatformMachineId,
+  readPendingPlatformRemovals,
+  addPendingPlatformRemoval,
+  removePendingPlatformRemoval,
   resolvePendingPlatformMachineId,
   unbindPlatformAtomic,
   removePlatformBinding,
@@ -38,7 +41,9 @@ import {
   readPlatformBindingRevision,
   readPlatformBindings,
   upsertPlatformBinding,
+  type PlatformBinding,
 } from '../src/platform/binding.js';
+import { PlatformTunnelSupervisor } from '../src/platform/tunnel-supervisor.js';
 import { readSecureHostFileSync, writeSecureHostFileSync } from '../src/platform/secure-host-file.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
 
@@ -389,13 +394,15 @@ describe('botmux bind --token-file & --token-stdin', () => {
     });
 
     expect(exitCode, `stdout=${stdout}\nstderr=${stderr}`).toBe(0);
-    // The IP-family fallback may repeat the POST under load; every attempt must
-    // carry the same credential and the same resolved machineId.
-    expect(serverA.requests.length).toBeGreaterThanOrEqual(1);
-    for (const request of serverA.requests) {
-      expect(request.url).toBe('/api/bind');
+    // The IP-family fallback may repeat the POST under load; every bind attempt
+    // must carry the same credential and the same resolved machineId. Filter to
+    // the bind endpoint so unrelated late probes on the shared server cannot
+    // perturb the assertion.
+    const bindRequests = serverA.requests.filter(request => request.url === '/api/bind');
+    expect(bindRequests.length).toBeGreaterThanOrEqual(1);
+    for (const request of bindRequests) {
       expect(request.body.code).toBe('subprocess-piped-secret');
-      expect(request.body.machineId).toBe(serverA.requests[0]!.body.machineId);
+      expect(request.body.machineId).toBe(bindRequests[0]!.body.machineId);
     }
 
     const subPlatformPath = join(subHome, '.botmux', 'platform.json');
@@ -900,7 +907,7 @@ describe('R4 generation-safe pending cleanup', () => {
     expect(pendingMachineId(serverA.url)).toBe('new-id');
   });
 
-  it('removePlatformBinding retries pending cleanup after a permission failure and rebinds to a new id', () => {
+  it('removePlatformBinding surfaces pending cleanup failure and retries on the next call', () => {
     clearPlatformBinding();
     upsertPlatformBinding(
       { platformUrl: serverA.url, machineId: 'old-id', machineToken: 'tok' },
@@ -911,11 +918,11 @@ describe('R4 generation-safe pending cleanup', () => {
       PLATFORM_PENDING_MACHINE_ID_PATH,
       JSON.stringify({ version: 1, entries: { [serverA.url]: 'old-id' } }),
     );
-    // Make the pending leaf fail the strict 0600 check (fail-closed) so the
-    // first cleanup throws inside the best-effort swallow.
+    // Make the pending leaf fail the strict 0600 check (fail-closed). The binding
+    // removal is durable, but the cleanup error must be visible so a durable
+    // removal ledger can retry instead of being cleared.
     chmodSync(PLATFORM_PENDING_MACHINE_ID_PATH, 0o644);
-    const first = removePlatformBinding(serverA.url);
-    expect(first.removed).toHaveLength(1);
+    expect(() => removePlatformBinding(serverA.url)).toThrow(/machineId 状态清理失败/);
 
     // Restore permissions and retry the same unbind: binding is already gone,
     // but the leftover pending must still be reconciled.
@@ -943,5 +950,81 @@ describe('R4 generation-safe pending cleanup', () => {
     // The unrelated existing binding is untouched.
     expect(readPlatformBindingByUrl(serverA.url)?.machineId).toBe('keep-a');
     expect(readPlatformBindings()).toHaveLength(1);
+  });
+});
+
+describe('R5 identity variants and production retry', () => {
+  it('conditional cleanup removes an exact-match target despite a corrupt sibling entry', () => {
+    clearPlatformBinding();
+    writeSecureHostFileSync(
+      PLATFORM_PENDING_MACHINE_ID_PATH,
+      JSON.stringify({ version: 1, entries: { [serverA.url]: 'old-id', [serverB.url]: 42 } }),
+    );
+    const removed = clearPendingPlatformMachineId(serverA.url, 'old-id');
+    expect(removed).toBe(true);
+    // The matching target is gone and the corrupt sibling is purified.
+    expect(pendingMachineId(serverA.url)).toBeNull();
+    expect(existsSync(PLATFORM_PENDING_MACHINE_ID_PATH)).toBe(false);
+  });
+
+  it('clears the REQUEST pending id when the platform returns a different server-assigned id', async () => {
+    const blob = makeBlob(serverA.url, 'server-id-code');
+    serverA.setHandler((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ machineId: 'server-assigned-id', machineToken: 'tok-server' }));
+    });
+    process.exitCode = 0;
+    await cmdBind([blob], deps({ newMachineId: () => 'requested-id' }));
+    expect(process.exitCode).toBe(0);
+    expect(readPlatformBindingByUrl(serverA.url)?.machineId).toBe('server-assigned-id');
+    // Pending stores the request id; the commit cleanup must target that id.
+    expect(pendingMachineId(serverA.url)).toBeNull();
+    expect(existsSync(PLATFORM_PENDING_MACHINE_ID_PATH)).toBe(false);
+  });
+
+  it('supervisor keeps the durable removal until pending cleanup succeeds, then reconciles to a new id', () => {
+    clearPlatformBinding();
+    // Committed binding with the persisted/server id and a residual request-id pending.
+    upsertPlatformBinding(
+      { platformUrl: serverA.url, machineId: 'old-id', machineToken: 'tok-old' },
+      { makePrimary: true },
+    );
+    writeSecureHostFileSync(
+      PLATFORM_PENDING_MACHINE_ID_PATH,
+      JSON.stringify({ version: 1, entries: { [serverA.url]: 'old-id' } }),
+    );
+    chmodSync(PLATFORM_PENDING_MACHINE_ID_PATH, 0o644);
+
+    const hooks: Array<{ onUnbound: (b: PlatformBinding) => void }> = [];
+    const supervisor = new PlatformTunnelSupervisor({
+      readBindings: readPlatformBindings,
+      removeBinding: removePlatformBinding,
+      startTunnel: (_binding, h) => {
+        hooks.push(h);
+        return { stop: vi.fn() };
+      },
+      pendingStore: {
+        load: readPendingPlatformRemovals,
+        add: addPendingPlatformRemoval,
+        remove: removePendingPlatformRemoval,
+      },
+    });
+    supervisor.reconcile();
+    expect(hooks).toHaveLength(1);
+
+    // Remote unbound while pending cleanup is blocked by the 0644 mode.
+    hooks[0]!.onUnbound({ platformUrl: serverA.url, machineId: 'old-id', machineToken: 'tok-old' });
+    expect(readPlatformBindings()).toEqual([]);
+    // The durable removal intent must survive the failed pending cleanup.
+    expect(readPendingPlatformRemovals()).toHaveLength(1);
+
+    // Restore permissions and reconcile: the durable intent retries and cleans up.
+    chmodSync(PLATFORM_PENDING_MACHINE_ID_PATH, 0o600);
+    supervisor.reconcile();
+    expect(readPendingPlatformRemovals()).toEqual([]);
+    expect(pendingMachineId(serverA.url)).toBeNull();
+
+    // A fresh bind allocates a new id rather than reusing the stranded old one.
+    expect(resolvePendingPlatformMachineId(serverA.url, () => 'new-id')).toBe('new-id');
   });
 });

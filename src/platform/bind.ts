@@ -327,8 +327,9 @@ async function finishSuccessfulBinding(
   makePrimary: boolean,
   deps: BindCommandDependencies,
   expectedRevision?: number,
+  pendingMachineId?: string,
 ): Promise<void> {
-  const saved = upsertPlatformBinding(binding, { makePrimary, expectedRevision });
+  const saved = upsertPlatformBinding(binding, { makePrimary, expectedRevision, pendingMachineId });
   const isPrimary = saved.primary === binding.platformUrl;
 
   // 只有用户从未显式设置过时，首次/后续绑定才默认打开远程访问。
@@ -408,7 +409,7 @@ async function bindWithCredential(
     machineId: existing?.machineId || body.machineId || machineId,
     machineToken: body.machineToken,
     name,
-  }, makePrimary, deps);
+  }, makePrimary, deps, undefined, machineId);
 }
 
 async function bindWithUrlLogin(
@@ -522,7 +523,7 @@ async function bindWithUrlLogin(
         machineId: existing?.machineId || body.machineId || machineId,
         machineToken: body.machineToken,
         name,
-      }, makePrimary, deps, bindingRevision);
+      }, makePrimary, deps, bindingRevision, machineId);
       return;
     }
   } finally {

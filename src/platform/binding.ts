@@ -344,7 +344,7 @@ export function writePlatformBinding(binding: PlatformBinding): void {
 /** 按规范化 platformUrl 新增或覆盖一个平台；默认不改变已有主平台。 */
 export function upsertPlatformBinding(
   binding: PlatformBinding,
-  opts: { makePrimary?: boolean; expectedRevision?: number } = {},
+  opts: { makePrimary?: boolean; expectedRevision?: number; pendingMachineId?: string } = {},
 ): { primary: string; bindings: PlatformBinding[] } {
   const normalized = normalizeBinding(binding);
   if (!normalized) throw new Error('平台绑定字段无效');
@@ -372,11 +372,16 @@ export function upsertPlatformBinding(
     parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
     return { primary, bindings };
   });
-  // Conditional cleanup: only remove the pending allocation that matches the
-  // identity this commit persisted. A stale/delayed completion from an older
-  // generation must not delete a newer generation's pending record.
+  // Conditional cleanup: remove the pending allocation that matches the id the
+  // request actually used. The platform may return a different server-assigned
+  // machineId persisted on the binding, while pending still holds the request
+  // id, so prefer opts.pendingMachineId. A stale/delayed completion must not
+  // delete a newer generation's pending record.
   try {
-    clearPendingPlatformMachineId(normalized.platformUrl, normalized.machineId);
+    clearPendingPlatformMachineId(
+      normalized.platformUrl,
+      opts.pendingMachineId ?? normalized.machineId,
+    );
   } catch { /* best effort: platform.json is already durably committed */ }
   return saved;
 }
@@ -455,22 +460,24 @@ export function removePlatformBinding(
       cleanup: normalized === undefined ? ('all' as const) : ('removed-url' as const),
     };
   });
-  // Reconcile pending. A cleanup failure here must not undo the durable binding
-  // removal, but the next unbind/remove retry reaches the 'absent-url' branch and
-  // attempts the cleanup again, so a permission glitch cannot strand the id.
-  try {
-    if (result.cleanup === 'all') {
-      clearPendingPlatformMachineId();
-    } else if (result.cleanup === 'absent-url') {
-      // Retry of an already-absent unbind: clear the leftover record. When the
-      // caller knows the expected identity, compare first to protect a newer one.
-      clearPendingPlatformMachineId(normalized, expected.machineId);
-    } else if (result.cleanup === 'removed-url') {
-      // Conditional on the identity just removed so a stale remove cannot drop
-      // a newer generation's pending allocation.
-      clearPendingPlatformMachineId(normalized, result.removed[0]?.machineId);
+  // Reconcile pending. For an authorized URL unbind the expected-identity
+  // guard above already proved we are removing the current binding, so clear
+  // that URL's pending unconditionally: the pending value is the REQUEST
+  // machineId and may differ from the server-assigned id persisted on the
+  // binding (conditional-by-persisted-id would never match it). A cleanup
+  // failure is surfaced (after the binding removal is durable) so callers with
+  // a durable removal ledger — PlatformTunnelSupervisor — keep the intent and
+  // retry; the next call lands in 'absent-url' and reconciles again.
+  if (result.cleanup !== 'none') {
+    try {
+      if (result.cleanup === 'all') clearPendingPlatformMachineId();
+      else clearPendingPlatformMachineId(normalized);
+    } catch (error) {
+      throw new Error(
+        `平台绑定已解除，但待完成 machineId 状态清理失败，将重试: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
-  } catch { /* best effort; retried on the next remove/unbind */ }
+  }
   return result;
 }
 
@@ -840,10 +847,20 @@ export function clearPendingPlatformMachineId(
     if (raw === null) return false;
     const { entries, corrupt } = parsePendingMachineIds(raw);
     const current = Object.prototype.hasOwnProperty.call(entries, normalized) ? entries[normalized]! : undefined;
-    // Conditional cleanup from a bind completion: leave a newer generation
-    // (or an unreadable/corrupt record we cannot compare) untouched.
     if (expectedMachineId !== undefined) {
-      if (corrupt || current === undefined || current !== expectedMachineId) return false;
+      // Conditional cleanup from a bind completion. A missing or mismatched
+      // entry belongs to a newer generation and must be preserved.
+      if (current === undefined || current !== expectedMachineId) return false;
+      // Exact match: remove the target. If a sibling entry was corrupt, the
+      // parsed `entries` already dropped it; rewrite the surviving valid rows so
+      // the corrupt sibling is purified instead of freezing the whole file.
+      delete entries[normalized];
+      if (Object.keys(entries).length === 0) {
+        parent.removeLeaf(PLATFORM_BINDING_MAX_BYTES);
+      } else {
+        parent.writeLeaf(serializePendingMachineIds(entries), PLATFORM_BINDING_MAX_BYTES);
+      }
+      return true;
     }
     const hadEntry = current !== undefined;
     delete entries[normalized];
