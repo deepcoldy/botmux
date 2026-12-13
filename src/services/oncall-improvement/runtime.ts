@@ -670,7 +670,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
             analyze: async (system, payload, analysisSignal) => {
               if (!valid(epoch, owner)) throw new Error('authority_changed');
               // Follow the Bot's live launch for each model call, including directory selection.
-              const active = settings.analyzer.kind === 'bot-cli'
+              const active = settings.analyzer.kind === 'bot-cli' || (process.platform === 'darwin' && settings.analyzer.kind === 'isolated-cli')
                 ? deps.analyzer(settings.analyzer, deps.bot(), dataDir, () => {
                   if (!valid(epoch, owner)) throw new Error('authority_changed');
                   return deps.bot();
@@ -684,6 +684,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
           const { evidence, coverage } = await deps.collect({ appId, botOpenId: deps.botOpenId?.(), owner, from: window.startAt,
             to: end, groups: deps.groups(), sessions: deps.sessions(), expansion,
             read: check.read, protection, signal,
+            traceBot: settings.analyzer.kind === 'bot-cli' ? current.bot : undefined,
             selectExpansionChats: expansion
               ? payload => selectImprovementChats(provider, payload, signal, settings.reviewPrompt)
               : undefined });
@@ -724,7 +725,8 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
               const ids = new Set(edits.flatMap(edit => edit.evidenceIds));
               store.addProposal(state, { id: runId, version: sha256(JSON.stringify(edits)), nonce: randomUUID(),
                 epoch, owner, createdAt: deps.now(), state: 'pending', edits, coverage,
-                evidence: evidence.filter(e => ids.has(e.id)).map(({ text: _text, context: _context, ...ref }) => ref),
+                evidence: evidence.filter(e => ids.has(e.id))
+                  .map(({ text: _text, context: _context, archivedTrace: _archive, ...ref }) => ref),
                 notification: { state: 'pending' }, ...(dropped.length ? { dropped: dropped.slice(0, 12) } : {}) });
               store.enqueueResult(state, state.run, owner, { proposal: true });
             } else {

@@ -17408,11 +17408,15 @@ async function cmdSend(
       && !sendInto && !sendTopLevel && !overrideChatId
       ? resolveDispatchDispatcherAppId({ dataDir, dispatchRoot: dispatchTopicRoot, selfAppId: appId })
       : undefined;
+    const confirmedHumanOpenIds = new Set<string>();
+    if (replyTargetSenderOpenId && replyTargetSenderIsBot === false) {
+      confirmedHumanOpenIds.add(replyTargetSenderOpenId);
+    }
     // Explicit --mention targets whose bot-ness is not proven by the local
     // cross-ref or by confirmed-human reply evidence.
     const unprovenExplicit = [...explicitMentionOpenIds].filter(openId =>
       !knownBotOpenIds.has(openId)
-      && !(openId === replyTargetSenderOpenId && replyTargetSenderIsBot === false));
+      && !confirmedHumanOpenIds.has(openId));
     // The live group bot-membership snapshot is fetched AT MOST once and only
     // when a decision or the coordinator mention filter actually needs it:
     //   1. an explicit --mention target lacks cross-ref/human-reply proof (the
@@ -17454,26 +17458,52 @@ async function cmdSend(
         // liveBotMembershipFailed / liveBotMembershipError are set in ensure.
       }
       if (dispatchDispatcherAppId || (coordinator && liveBotMembershipFailed)) {
-        // Live membership proves only that the target is SOME bot, never that it is
-        // NOT the dispatcher named by the signed binding. In a verified dispatch
-        // topic an unproven explicit target therefore fails before sending. The
-        // same rule protects coordinator topics when their live snapshot is absent.
-        const reason = liveBotMembershipFailed
-          ? ` 实时成员名单错误：${liveBotMembershipError instanceof Error ? liveBotMembershipError.message : String(liveBotMembershipError)}`
-          : '';
-        console.error(
-          `botmux send: 当前已验证派单/协调话题无法确认显式 --mention 目标不是派单 Bot 或真人`
-          + `（${unprovenExplicit.join('、')}）。为避免错误唤醒或误 @，本次未发送。`
-          + `请先让目标身份进入当前 App 的 cross-ref，再原样重试。${reason}`,
-        );
-        process.exit(1);
+        // 仅对未被实时 Bot 名单认出的显式目标，通过群真人成员列表 (/members，不含 Bot)
+        // 做一次权威核验：确认为本群真人时，不可能是派单 Bot，放行正常 @ 真人；
+        // 仍未确认者（未进 cross-ref 的 Bot 或成员名单拉取失败）继续 fail closed。
+        const humanCandidates = unprovenExplicit.filter(openId => !bodyBotOpenIds.has(openId));
+        let humanLookupError: unknown;
+        if (humanCandidates.length > 0) {
+          try {
+            const { findCurrentChatUserMembers } = await import('./im/lark/client.js');
+            const humanMembers = await findCurrentChatUserMembers(appId, targetChatId, humanCandidates);
+            for (const openId of humanMembers) confirmedHumanOpenIds.add(openId);
+          } catch (error) {
+            humanLookupError = error;
+          }
+        }
+        const remainingUnproven = unprovenExplicit.filter(openId => !confirmedHumanOpenIds.has(openId));
+        if (remainingUnproven.length > 0) {
+          // Live membership proves only that the target is SOME bot, never that it is
+          // NOT the dispatcher named by the signed binding. In a verified dispatch
+          // topic an unproven explicit target therefore fails before sending. The
+          // same rule protects coordinator topics when their live snapshot is absent.
+          const errors = [
+            liveBotMembershipFailed
+              ? `实时 Bot 名单错误：${liveBotMembershipError instanceof Error ? liveBotMembershipError.message : String(liveBotMembershipError)}`
+              : '',
+            humanLookupError
+              ? `实时群成员名单错误：${humanLookupError instanceof Error ? humanLookupError.message : String(humanLookupError)}`
+              : '',
+          ].filter(Boolean);
+          const reason = errors.length > 0 ? ` ${errors.join('；')}` : '';
+          console.error(
+            `botmux send: 当前已验证派单/协调话题无法确认显式 --mention 目标不是派单 Bot 或真人`
+            + `（${remainingUnproven.join('、')}）。为避免错误唤醒或误 @，本次未发送。`
+            + `请先让目标身份进入当前 App 的 cross-ref，再原样重试。${reason}`,
+          );
+          process.exit(1);
+        }
       }
     }
     if (liveBotMembershipFailed) {
       // Outside coordinator/verified-dispatch topics an explicit target is
       // intentional even when bot-ness is unknown. Keep it executable in the
       // body rather than emitting a footer-only card the receiver suppresses.
-      for (const openId of unprovenExplicit) bodyBotOpenIds.add(openId);
+      // Targets positively confirmed as human members stay on the human path.
+      for (const openId of unprovenExplicit) {
+        if (!confirmedHumanOpenIds.has(openId)) bodyBotOpenIds.add(openId);
+      }
     }
     const allowedHumanOpenIds = new Set<string>();
     if (topicRoot && coordinator && !noMention) {
@@ -17526,7 +17556,7 @@ async function cmdSend(
         // The current reply target is per-turn identity evidence independent of
         // the learned cross-ref. Unless explicitly human, do not promote that
         // possible dispatcher into a body @ inside the verified dispatch topic.
-        openId !== replyTargetSenderOpenId || replyTargetSenderIsBot === false);
+        openId !== replyTargetSenderOpenId || confirmedHumanOpenIds.has(openId));
       // 派单 Bot 在本话题里已有会话时照常寻址：@ 落到这个现有会话，不会另起无上下文会话。
       // 只在这条消息确实 @ 了派单 Bot 时才读会话，且读此刻的状态而不是前段的 allSessions
       // （那份快照读在图片上传等等待之前）

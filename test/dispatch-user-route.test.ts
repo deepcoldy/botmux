@@ -28,6 +28,7 @@ import { authorizeSessionScopedIpc } from '../src/core/daemon-ipc-session-auth.j
 import { readJsonBody, JsonBodyTooLargeError } from '../src/core/dashboard-ipc-server.js';
 import { decideQueuedReadyTransition } from '../src/core/queued-ready-transition.js';
 import { minimaxCompactQueueSuppressesPromptReady } from '../src/core/inject-queue-policy.js';
+import { narrowFramedPassthroughCommands } from '../src/core/passthrough-commands.js';
 import { buildDispatchKickoffDelivery } from '../src/core/dispatch.js';
 
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
@@ -172,6 +173,9 @@ function deliverPassthrough(h: ReturnType<typeof harness>, messageId: string, tu
     passthroughRequiresArgsReply: () => undefined,
     // The accepted passthrough fences its raw input (card command queue).
     rawInputFenceFor: loadWorkerPoolFunction('rawInputFenceFor', {}),
+    // The delivery fence resolves narrow framed /compact support from the same
+    // table as production; this harness session has no cliId, so it returns [].
+    narrowFramedPassthroughCommands,
 
     logger: { info: vi.fn(), warn: vi.fn() },
   });

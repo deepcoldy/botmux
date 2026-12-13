@@ -170,6 +170,7 @@ export function cliSupportsCompactAction(
  * `/list-slash-command` stay in lockstep while preserving
  * `cliHasNoRawPassthroughSurface(cliId) === true` for TUI-only surfaces. */
 const NARROW_FRAMED_PASSTHROUGH_COMMANDS: Readonly<Record<string, readonly string[]>> = {
+  atomcode: ['/compact'],
   qodercli: ['/compact'],
 };
 
@@ -185,8 +186,9 @@ export function narrowFramedPassthroughCommands(cliId: string | undefined): read
  * `/compact` maintenance line. The worker's compact-specific safety gates
  * (busy queue hold, prompt-ready suppression, untouched-write recovery) keyed
  * on an exact bare-string comparison and otherwise let the argument form —
- * which the qoder narrow chat route permits — bypass those gates. Matching by
- * first token also avoids prefix false positives such as `/compactness`.
+ * which the atomcode/qoder narrow chat route permits — bypass those gates.
+ * Matching by first token also avoids prefix false positives such as
+ * `/compactness`.
  */
 export function isCompactCommandContent(content: string | undefined | null): boolean {
   if (!content) return false;
