@@ -219,6 +219,7 @@ export interface ScheduleBuilderState {
   intervalUnit: 'm' | 'h' | 'd';
   /** Local datetime-local value: YYYY-MM-DDTHH:MM */
   onceDateTime: string;
+  onceSource?: { dateTime: string; expression: string };
 }
 
 function pad2(n: number): string {
@@ -267,6 +268,7 @@ export function buildExpressionFromVisual(state: ScheduleBuilderState): string {
   }
   const dtStr = state.onceDateTime.trim();
   if (!dtStr) return '';
+  if (state.onceSource?.dateTime === dtStr) return state.onceSource.expression;
   const parsed = new Date(dtStr);
   if (Number.isNaN(parsed.getTime())) return dtStr;
   return `${dtStr}${localOffsetString(parsed)}`;
@@ -321,13 +323,18 @@ export function parseExpressionToVisual(
 
   const isoMatch = s.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})/);
   if (isoMatch) {
+    const onceDateTime = `${isoMatch[1]}T${isoMatch[2]}`;
+    const onceSource = Number.isNaN(Date.parse(s))
+      ? undefined
+      : { dateTime: onceDateTime, expression: expr };
     return {
       mode: 'once',
       time: isoMatch[2]!,
       weekdays: [1, 3, 5],
       intervalValue: 30,
       intervalUnit: 'm',
-      onceDateTime: `${isoMatch[1]}T${isoMatch[2]}`,
+      onceDateTime,
+      onceSource,
     };
   }
 

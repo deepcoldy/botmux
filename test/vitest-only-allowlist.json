@@ -304,6 +304,7 @@
   "test/oncall-form-callback.test.ts",
   "test/oncall-improvement-bot-cli.test.ts",
   "test/oncall-improvement-draft-fence.test.ts",
+  "test/oncall-improvement-keychain-probe.test.ts",
   "test/oncall-native-completion-review.test.ts",
   "test/oncall-native-submission.test.ts",
   "test/orca-adopt-discovery.test.ts",

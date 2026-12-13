@@ -24,6 +24,7 @@ import { isTalkerScheduledTask } from '../core/schedule-talker.js';
 import { isSchedulePersonalRunAuthorizationRevision, schedulePersonalRunAuthorizationTaskKey, type SchedulePersonalRunAuthorizationSnapshot,
   type SchedulePersonalRunAuthorizationUpdate, type SchedulePersonalRunActor } from '../core/schedule-personal-run-authorization.js';
 import { reserveManagedDirectories } from './managed-directory-retention.js';
+import { assertScheduleTaskGeneration } from '../core/schedule-task-generation.js';
 
 export type ScheduleAuthorityKind = 'legacy' | 'direct' | 'delegated';
 export type ScheduleAuthorityState = 'active' | 'paused' | 'completed' | 'revoked';
@@ -788,6 +789,7 @@ export class ScheduleAuthorityStore {
     taskId: string,
     mutate: (task: ScheduledTask) => ScheduledTask | undefined,
     runtimeRootTransition?: { reason: ScheduleRuntimeRootTransitionReason; afterRoot: string; awaitSession?: boolean },
+    expectedFingerprint?: string,
   ): ScheduledTask | undefined {
     this.db.exec('BEGIN IMMEDIATE;');
     let retired: string[] = [];
@@ -798,6 +800,9 @@ export class ScheduleAuthorityStore {
         this.db.exec('COMMIT;');
         return;
       }
+      // The early scheduler check is only an optimization. This comparison is
+      // authoritative because BEGIN IMMEDIATE pins the row across connections.
+      assertScheduleTaskGeneration(record.task, expectedFingerprint);
       const next = mutate(structuredClone(record.task));
       if (!next) {
         this.db.exec('COMMIT;');
@@ -1006,10 +1011,14 @@ export class ScheduleAuthorityStore {
     if (Number(result.changes) !== 1) throw new Error('schedule_runtime_root_session_completion_conflict');
   }
 
-  revoke(appId: string, taskId: string): boolean {
+  revoke(appId: string, taskId: string, expectedFingerprint?: string): boolean {
     // Job reads join the authority row, so this atomic tombstone also retires jobs.
     this.db.exec('BEGIN IMMEDIATE;');
     try {
+      if (expectedFingerprint !== undefined) {
+        const current = this.getRecord(appId, taskId);
+        if (current) assertScheduleTaskGeneration(current.task, expectedFingerprint);
+      }
       const result = this.db.prepare(`
         UPDATE schedule_authority_tasks SET state = 'revoked', updated_at = ?
         WHERE app_id = ? AND task_id = ? AND state != 'revoked'
