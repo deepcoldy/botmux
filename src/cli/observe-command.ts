@@ -104,6 +104,7 @@ const HELP_TEXT = `botmux observe — 读取 daemon 实时 SessionRow 投影（v
   identity/cli/backend, liveness (alive|not_running|closed|unknown),
   turn (working|idle|starting|analyzing|limited|stalled|interrupted|unknown),
   phase (仅 'unknown'), queued/parkedOrSuspended/closed (boolean|'unknown'),
+  queue: 每会话排队状态 { status: 'known', pendingCount, oldestEnqueuedAt|null } 或 { status: 'unknown', pendingCount: 'unknown', oldestEnqueuedAt: 'unknown' }（按排队条目计数而非原始消息数；不可用时报 unknown，不填 0）。
   inputPending: live worker 尚有未被 CLI 接受的输入（可选 true）；waiting: 当前等待原因与时长。
   executionActivity: 已验证阶段(tool|model_queue|unknown)、来源、运行时长与最后活动；缺少时长时不填 0。
   backgroundTaskCount, pendingRepo, queuedActivationPending, queuedActivationTailCount, lastActivityAt, workingDirectory, rawStatus, context, credits.

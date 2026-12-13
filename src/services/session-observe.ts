@@ -21,8 +21,11 @@ import { normalizeSessionWaiting, type SessionWaiting } from '../core/session-wa
 //   is resumable. Anything unrecognized is `unknown`.
 // - phase is always `unknown`: idle-detector only publishes screen-derived
 //   working/idle edges, which are not a reliable thinking/tool/input source.
-// - queued is `boolean | 'unknown'`; the daemon never publishes a queue length
-//   and the observe contract will not synthesize one.
+// - queued is `boolean | 'unknown'` (parked/todo session flag).
+// - queue exposes per-session pending entry queue state: `{ status: 'known',
+//   pendingCount, oldestEnqueuedAt }` when proven from live worker telemetry,
+//   or `{ status: 'unknown', pendingCount: 'unknown', oldestEnqueuedAt: 'unknown' }`
+//   when unavailable — never synthesizing 0.
 // - rawStatus/raw fields let diagnostics keep the original SessionRow view
 //   without any consumer re-inferring canonical fields.
 
@@ -32,6 +35,11 @@ import {
   type SessionTaskKind,
 } from '../core/session-task-status.js';
 import { normalizeExecutionActivity, type ExecutionActivity } from '../core/execution-activity.js';
+import {
+  normalizeSessionQueueState,
+  UNKNOWN_SESSION_QUEUE_STATE,
+  type SessionQueueState,
+} from '../core/session-queue-state.js';
 
 export const OBSERVE_SCHEMA_VERSION = 1 as const;
 
@@ -50,6 +58,8 @@ export type ObserveTurn =
 export type ObservePhase = 'unknown';
 
 export type ObserveQueued = boolean | 'unknown';
+export type ObserveQueueState = SessionQueueState;
+export const UNKNOWN_OBSERVE_QUEUE_STATE: ObserveQueueState = UNKNOWN_SESSION_QUEUE_STATE;
 /** JSON consumers must compare these with `=== true` / `=== false`; truthiness
  *  treats the string `'unknown'` as true and turns unknown facts into false
  *  positives. */
@@ -147,6 +157,10 @@ export interface ObserveSession {
   turn: ObserveTurn;
   phase: ObservePhase;
   queued: ObserveQueued;
+  /** Per-session pending input queue state. Reports `unknown` (never `0`)
+   *  whenever queue telemetry is unavailable (failed probe, closed/dormant/
+   *  parked session, unreported worker, or older daemon). */
+  queue: ObserveQueueState;
   /** True while a live worker owns input its CLI has not accepted yet. This is
    * orthogonal to `queued`, which retains its parked-session/liveness meaning. */
   inputPending?: boolean;
@@ -388,6 +402,10 @@ export function normalizeSessionRow(
     backend.adoptCliPid = row.adoptCliPid;
   }
 
+  const queue: ObserveQueueState = hasRuntimeFacts && liveness === 'alive'
+    ? normalizeSessionQueueState(row.queueState)
+    : UNKNOWN_OBSERVE_QUEUE_STATE;
+
   const observe: ObserveSession = {
     schemaVersion: OBSERVE_SCHEMA_VERSION,
     observedAt: options.observedAt,
@@ -399,6 +417,7 @@ export function normalizeSessionRow(
     turn,
     phase: 'unknown',
     queued,
+    queue,
     parkedOrSuspended: queued === true ? true : hasKnownStatus ? dormant : 'unknown',
     closed,
   };
@@ -493,6 +512,7 @@ export interface RawSessionRow {
   adoptCliPid?: unknown;
   adopt?: unknown;
   queued?: unknown;
+  queueState?: unknown;
   inputPending?: unknown;
   queuedActivationPending?: unknown;
   queuedActivationTailCount?: unknown;

@@ -114,6 +114,8 @@ import { streamCardExecutionLabel } from './stream-card-activity.js';
 import { sessionWaiting, recordMemoryWaiting, clearMemoryWaiting } from './session-waiting.js';
 import { clearWorkerCliInputBacklog, hasReportedCliInputBacklog, recordWorkerCliInputBacklog } from './cli-input-backlog.js';
 export { recordWorkerCliInputBacklog } from './cli-input-backlog.js';
+import { clearWorkerQueueState, recordWorkerQueueState } from './session-queue-state.js';
+export { clearWorkerQueueState, recordWorkerQueueState } from './session-queue-state.js';
 import { sessionWaitingMatchesCardStatus } from './session-wait-state.js';
 import { listPendingAsks } from './ask-broker.js';
 import { isHookPermissionAsk } from './ask-hook/types.js';
@@ -20460,6 +20462,7 @@ function settleWorkerCliInputBacklog(
   options: { notify: boolean; ownedByDeliveryTracker: ReadonlySet<string> },
 ): void {
   const turnId = clearWorkerCliInputBacklog(worker)?.writingTurnId;
+  clearWorkerQueueState(worker);
   const committedTurns = workerCommittedTurnIds.get(worker);
   workerCommittedTurnIds.delete(worker);
   if (!turnId || !options.notify || options.ownedByDeliveryTracker.has(turnId)) return;
@@ -25632,6 +25635,9 @@ export function promoteQueuedActivationTail(
         ? { turnCallerOpenId: exactInput.trustedCaller.requestUserOpenId }
         : {}),
       queuedActivationToken: token,
+      ...(typeof head.enqueuedAt === 'number' && Number.isFinite(head.enqueuedAt) && head.enqueuedAt >= 0
+        ? { enqueuedAt: head.enqueuedAt }
+        : {}),
       ...(vcMeetingImTurnOrigin ? { vcMeetingImTurnOrigin } : {}),
       ...(admittedExecution ? { sessionCommand: { version: 2 as const, execution: admittedExecution } } : {}),
     } as DaemonToWorker);
@@ -25792,6 +25798,9 @@ export function admitQueuedActivationTail(
     id: fifoReservation.id,
     order: fifoReservation.order,
     ...entry,
+    enqueuedAt: typeof entry.enqueuedAt === 'number' && Number.isFinite(entry.enqueuedAt) && entry.enqueuedAt >= 0
+      ? entry.enqueuedAt
+      : Date.now(),
     ...(fifoReservation.ownerRuntime ? { ownerRuntime: fifoReservation.ownerRuntime } : {}),
     cliInput: {
       content: frozenInput.content,
@@ -32463,6 +32472,15 @@ function setupWorkerHandlers(
         // Dashboard, observe rows and the waiting card without changing status.
         publishWaitingStateChange(ds);
         if (!msg.pending) queueMicrotask(() => runPendingSuspendIfSettled(ds, ownsWorkerSession));
+        break;
+      }
+      case 'worker_queue_state': {
+        if (ds.worker === worker) {
+          recordWorkerQueueState(worker, {
+            pendingCount: msg.pendingCount,
+            oldestEnqueuedAt: msg.oldestEnqueuedAt,
+          });
+        }
         break;
       }
       case 'turn_input_received': {
