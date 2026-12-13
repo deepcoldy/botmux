@@ -5,8 +5,9 @@ import { join } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
 import { handleCustomizationApi } from '../src/dashboard/customization-api.js';
-import { invalidateCustomizationCache, readCustomizationState } from '../src/services/customization-store.js';
+import { invalidateCustomizationCache, readCustomizationState, readSkillOverrideBody } from '../src/services/customization-store.js';
 import { setPromptOverrideResolver } from '../src/i18n/index.js';
+import { effectiveBuiltinSkillContent } from '../src/skills/effective-builtins.js';
 
 let tmp: string;
 let prevDataDir: string | undefined;
@@ -105,6 +106,44 @@ describe('customization dashboard API', () => {
     const r2 = await call('PUT', '/api/customization/skill', { name: 'botmux-send', body: 'NEW BODY' });
     expect(r2.status).toBe(200);
     expect(r2.body.snapshot.skills.find((s: any) => s.name === 'botmux-send').override).toBe('NEW BODY');
+  });
+
+  it.each([
+    ['empty body', '', false],
+    ['whitespace-only body', ' \t\n', false],
+    ['empty body on a disabled skill', '', true],
+    ['whitespace-only body on a disabled skill', ' \t\n', true],
+    ['explicit reset on a disabled skill', null, true],
+  ])('PUT skill clears a body override: %s', async (_case, body, disabled) => {
+    const name = 'botmux-send';
+    const path = '/api/customization/skill';
+    const custom = '\n  CUSTOM SKILL BODY\n';
+    const seed = await call('PUT', path, { name, body: custom, disabled });
+    expect(seed.status).toBe(200);
+    const seededSkill = seed.body.snapshot.skills.find((s: { name: string }) => s.name === name);
+    const factory: string = seededSkill.factory;
+    expect(factory).not.toBe('');
+    expect(seededSkill.override).toBe(custom);
+    expect(seededSkill.disabled).toBe(disabled);
+    expect(readSkillOverrideBody(name)).toBe(custom);
+    expect(effectiveBuiltinSkillContent(name, factory)).toBe(disabled ? undefined : custom);
+
+    const saved = await call('PUT', path, { name, body });
+    expect(saved.status).toBe(200);
+    invalidateCustomizationCache();
+    const reloaded = await call('GET', '/api/customization');
+    const reloadedSkill = reloaded.body.skills.find((s: { name: string }) => s.name === name);
+    expect(reloadedSkill.override).toBe(null);
+    expect(reloadedSkill.disabled).toBe(disabled);
+    expect(readCustomizationState().builtinSkills?.[name]?.body).toBeUndefined();
+    expect(readSkillOverrideBody(name)).toBe(undefined);
+    expect(effectiveBuiltinSkillContent(name, factory)).toBe(disabled ? undefined : factory);
+
+    if (disabled) {
+      const enabled = await call('PUT', path, { name, disabled: false });
+      expect(enabled.status).toBe(200);
+      expect(effectiveBuiltinSkillContent(name, factory)).toBe(factory);
+    }
   });
 
   it('PUT skill rejects unknown name', async () => {
