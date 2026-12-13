@@ -4732,18 +4732,27 @@ async function restoreActiveSessionsBeforeCapacityReady(
         );
         continue;
       }
-      // Recovery did not converge: fence the runtime owner so no ordinary
-      // reattach/new-message fork resumes the turn. The durable row and its
-      // closingStep are retained for an explicit /close retry; the provider guard
-      // rejects any non-close-control resume with tmates_close_recovery_required.
+      // Recovery did not converge. Keep the runtime owner REGISTERED (do not
+      // delete it) so a later explicit /close can resolve the same ds and wake a
+      // close-control worker; deleting it makes closeSession() see only the
+      // stored row and return remote_runner_worker_missing with wakeCalls=0.
+      // Skip the ordinary reattach/fork list (continue before push), persist the
+      // quarantine marker and retain closingStep. Any lazy normal reattach is
+      // rejected by the provider's tmates_close_recovery_required guard, so a new
+      // turn cannot enter the model until an explicit close converges.
       logger.error(
         `[${session.sessionId.substring(0, 8)}] TMates close recovery not converged `
-        + `(step=${tmatesCloseStep}, error=${recoveredClose?.error ?? 'unknown'}); keeping fence for explicit close retry`,
+        + `(step=${tmatesCloseStep}, error=${recoveredClose?.error ?? 'unknown'}); keeping registered fence for explicit close retry`,
       );
-      if (activeSessions.get(activeSessionKey(ds)) === ds) {
-        activeSessions.delete(activeSessionKey(ds));
+      session.restoreQuarantinedAt ??= new Date().toISOString();
+      try {
+        sessionStore.updateSession(session);
+      } catch (err) {
+        logger.error(
+          `[${session.sessionId.substring(0, 8)}] Could not persist TMates close-recovery fence: `
+          + `${err instanceof Error ? err.message : String(err)}`,
+        );
       }
-      quarantineUnregisteredRestoreSession(session, 'tmates_close_recovery_failed');
       continue;
     }
     restoredByThisInvocation.push(ds);

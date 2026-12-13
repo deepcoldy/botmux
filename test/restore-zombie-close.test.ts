@@ -2365,7 +2365,7 @@ describe('restoreActiveSessions — TMates interrupted close recovery', () => {
     expect(vi.mocked(forkWorker).mock.calls.some(([ds]) => ds.session.sessionId === s.sessionId)).toBe(false);
   });
 
-  it('fences and preserves the close step when recovery does not converge', async () => {
+  it('keeps the owner reachable for an explicit close retry when recovery fails', async () => {
     const s = seedTmatesClose('stop');
     vi.mocked(closeSession).mockResolvedValueOnce({ ok: false, error: 'remote_runner_worker_not_ready' } as any);
     const map = new Map<string, DaemonSession>();
@@ -2375,8 +2375,16 @@ describe('restoreActiveSessions — TMates interrupted close recovery', () => {
     expect(row.status).toBe('active');
     expect((row.remoteBackendState as any).providerState.closingStep).toBe('stop');
     expect(row.restoreQuarantinedAt).toBeTruthy();
-    expect([...map.values()].some(ds => ds.session.sessionId === s.sessionId)).toBe(false);
+    // The runtime owner stays registered so a later explicit closeSession() can
+    // resolve it and wake a close-control worker (not remote_runner_worker_missing).
+    const registered = [...map.values()].find(ds => ds.session.sessionId === s.sessionId);
+    expect(registered).toBeTruthy();
     expect(vi.mocked(forkWorker).mock.calls.some(([ds]) => ds.session.sessionId === s.sessionId)).toBe(false);
+    // A second, explicit close uses the faithful mock close and converges.
+    const retry = await closeSession(s.sessionId);
+    expect(retry.ok).toBe(true);
+    expect(vi.mocked(closeSession)).toHaveBeenCalledTimes(2);
+    expect(sessionStore.getSessionFresh(s.sessionId)?.status).toBe('closed');
   });
 
   it('does not run TMates close recovery for a tmates row without a close fence', async () => {

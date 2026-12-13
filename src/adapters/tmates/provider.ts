@@ -22,6 +22,17 @@ function isAnswer(m: Message): m is Message & { content: string } {
   return m.from.length === 1 && m.from[0] === 'MAIN_AGENT' && !m.notice && !!m.content?.trim();
 }
 
+// The HIL approval request is a real MAIN_AGENT text message, never a notice
+// projection. Returns the latest such message so a notice-first snapshot does
+// not pin the boundary to the notice and later deliver the approval text.
+function latestApprovalAnchor(messages: Message[]): Message | undefined {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i]!;
+    if (m.from.length === 1 && m.from[0] === 'MAIN_AGENT' && !m.notice) return m;
+  }
+  return undefined;
+}
+
 const pendingSchema = z.object({
   turnId: z.string().min(1), dispatchAttempt: z.number().int().optional(),
   startedAtMs: z.number().int(), offset: z.number().int().nonnegative(),
@@ -231,11 +242,16 @@ export class TMatesProvider {
     // Require a human Lark/card turn as well as the host-attested caller.
     // `retry-*` is the failure-card Retry/Continue/Edit lane and `cct_*` a
     // signed card click; both carry the attested original human caller below.
-    const humanTurnId = command.turnId.startsWith('om_')
-      || command.turnId.startsWith('retry-')
-      || command.turnId.startsWith('cct_');
-    if (!humanTurnId || caller?.senderType !== 'user' ||
-        caller.source !== undefined || caller.taskContinuation || caller.taskId || caller.botOwner ||
+    const cardRetryLane = command.turnId.startsWith('retry-') || command.turnId.startsWith('cct_');
+    const humanTurnId = command.turnId.startsWith('om_') || cardRetryLane;
+    // The host tags a failure-card retry with source=failed_turn_recovery while
+    // preserving the exact attested human principal. That single recovery source
+    // is allowed only on the card/retry lanes; scheduled/internal sources such
+    // as schedule_creator stay rejected.
+    const recoverySourceAllowed = cardRetryLane && caller?.source === 'failed_turn_recovery';
+    const sourceAllowed = caller?.source === undefined || recoverySourceAllowed;
+    if (!humanTurnId || caller?.senderType !== 'user' || !sourceAllowed ||
+        caller.taskContinuation || caller.taskId || caller.botOwner ||
         caller.requestLarkAppId !== this.api.actor.requestLarkAppId ||
         caller.requestUserOpenId !== this.api.actor.requestUserOpenId) {
       throw new TMatesError('tmates_caller', 'This TMates profile only accepts its configured human caller.');
@@ -366,13 +382,15 @@ export class TMatesProvider {
     if (approval) {
       const firstHil = !turn.hilSeen;
       turn.hilSeen = true;
-      // Pin the boundary only to an agent message (the approval request). When
-      // the HIL tunnel arrives before its message is projected, history.last is
-      // the user echo; pinning that would slice away the real post-approval answer.
-      const lastMessage = run.data?.messages?.at(-1);
-      if (history && lastMessage && lastMessage.from[0] !== 'USER'
-          && turn.approvalBoundary !== history.last) {
-        turn.approvalBoundary = history.last;
+      // Pin the approval frontier ONCE to the latest real (non-notice) agent
+      // message observed while the tunnel is active. A notice-first snapshot
+      // yields no anchor and waits. Do NOT advance on later HIL snapshots: a
+      // real answer projected before the tunnel clears would otherwise become
+      // the boundary and be sliced away forever. When the tunnel arrives before
+      // its approval message, the post-clear guard below anchors it.
+      if (!turn.approvalBoundary) {
+        const anchor = latestApprovalAnchor(run.data?.messages ?? []);
+        if (anchor) turn.approvalBoundary = anchor.id;
       }
       if (firstHil) {
         this.emit({ type: 'progress', turnId: turn.turnId,
@@ -402,7 +420,7 @@ export class TMatesProvider {
       // response after the user is that approval prompt; anchor the boundary to
       // it and wait for the genuine answer on a later poll instead of finishing.
       if (turn.hilSeen && !turn.approvalBoundary) {
-        const approvalMessage = history.responses.find(m => m.from[0] === 'MAIN_AGENT');
+        const approvalMessage = history.responses.find(m => m.from[0] === 'MAIN_AGENT' && !m.notice);
         if (approvalMessage) {
           turn.approvalBoundary = approvalMessage.id;
           this.publish();

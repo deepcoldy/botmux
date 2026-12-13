@@ -351,6 +351,47 @@ describe('TMates Managed Agent', () => {
     expect(finals()).toEqual(['finished']);
   });
 
+  it('does not pin the boundary to a notice before the approval text', async () => {
+    const notice = { from: ['MAIN_AGENT'], id: 'n1', content: '', notice: { kind: 'progress' } };
+    const ask = { ...reply, id: 'hil1', content: 'Approve the action?' };
+    const done = { ...reply, id: 'done', content: 'finished' };
+    await send(turn, { id: '123' }, detail('WAITING', [user, notice], [{ type: 'HIL_TUNNEL', id: 'ask' }]));
+    expect(finals()).toEqual([]);
+    answers.push(detail('WAITING', [user, notice, ask], []));
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(finals()).toEqual([]);
+    answers.push(detail('WAITING', [user, notice, ask, done], []));
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(finals()).toEqual(['finished']);
+  });
+
+  it('does not advance the approval boundary over an answer projected before the tunnel clears', async () => {
+    const ask = { ...reply, id: 'hil1', content: 'Approve the action?' };
+    const done = { ...reply, id: 'done', content: 'finished' };
+    await send(turn, { id: '123' }, detail('WAITING', [user, ask], [{ type: 'HIL_TUNNEL', id: 'ask' }]));
+    expect(finals()).toEqual([]);
+    // A later still-active HIL snapshot already contains the answer; pin-once
+    // must keep the approval frontier instead of moving to 'done'.
+    answers.push(detail('WAITING', [user, ask, done], [{ type: 'HIL_TUNNEL', id: 'ask' }]));
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(finals()).toEqual([]);
+    answers.push(detail('WAITING', [user, ask, done], []));
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(finals()).toEqual(['finished']);
+  });
+
+  it('accepts the host failed_turn_recovery source only on the retry lane', async () => {
+    const recoveryCaller = { ...actor, source: 'failed_turn_recovery' };
+    await send({ ...turn, turnId: 'retry-abc', trustedCaller: recoveryCaller }, { id: '123' }, detail('PREPARE', []));
+    expect(paths()).toContain('/run/create');
+    expect(events.some(e => e.type === 'failure' && (e as any).code === 'tmates_caller')).toBe(false);
+    const scheduleCaller = { ...actor, source: 'schedule_creator' };
+    const requestsBeforeReject = requests.length;
+    await send({ ...turn, turnId: 'retry-def', trustedCaller: scheduleCaller });
+    expect(requests).toHaveLength(requestsBeforeReject); // rejected before any HTTP call
+    expect(events.at(-1)).toMatchObject({ type: 'failure', code: 'tmates_caller' });
+  });
+
   it.each(['retry-abc123', 'cct_def456'])('accepts a host-attested human card turn id %s', async turnId => {
     await send({ ...turn, turnId }, { id: '123' }, detail('PREPARE', []));
     expect(paths()).toContain('/run/create');
