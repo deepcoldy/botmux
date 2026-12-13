@@ -152,11 +152,17 @@ if (process.env.SHIM_EVIDENCE_PATH) {
     },
   }));
 }
+if (mode === 'failstdout') {
+  // Non-zero exit WITH non-empty stdout: the stdout is an error message, not a title.
+  process.stdout.write('upstream gateway unavailable\\n');
+  process.exit(7);
+}
 if (mode === 'fail') {
   process.stderr.write('opencode2 upstream gateway unavailable\\n');
   process.exit(1);
 }
-if (mode === 'timeout') {
+if (mode === 'timeout' || mode === 'partialtimeout') {
+  if (mode === 'partialtimeout') process.stdout.write('partial title before timeout\\n');
   setTimeout(() => process.exit(0), 30_000);
 } else if (mode === 'matcher') {
   process.stdout.write('[2026-12-13T10:00:00Z] opencode2 run\\n{"selectedAppId":"cli_worker_low","confidence":"high","reason":"opencode2 matched"}\\n');
@@ -660,5 +666,107 @@ if (mode === 'timeout') {
     );
     expect(timeoutMatch.ok).toBe(false);
     if (!timeoutMatch.ok) expect(timeoutMatch.errorCode).toBe('matcher_timeout');
+  });
+
+  it('rejects a non-zero exit that still carries stdout instead of publishing the error as a title, and retries', async () => {
+    const attempts = join(rootDir, 'failstdout-attempts.log');
+    registerBot({
+      larkAppId: 'cli_fail_stdout',
+      larkAppSecret: 'secret',
+      cliId: 'opencode2',
+      sandbox: 'off',
+      allowedUsers: ['ou_owner'],
+      env: { SHIM_MODE: 'failstdout', SHIM_ATTEMPT_PATH: attempts },
+    } as BotConfig);
+
+    await expect(generateOneShotTitle({
+      larkAppId: 'cli_fail_stdout',
+      chatId: 'oc_fail_stdout',
+      userText: 'test non-zero exit with stdout',
+      maxLen: 20,
+      logTag: 'e2e-fail-stdout',
+      retryDelayMs: 20,
+    })).rejects.toThrow(/upstream gateway unavailable/);
+
+    // Two attempts prove the first failure entered the retry path (the old
+    // `err && !out` guard resolved the stdout on the first attempt and never retried).
+    expect(readFileSync(attempts, 'utf8').trim().split('\n')).toHaveLength(2);
+  });
+
+  it('rejects partial stdout produced before a timeout instead of using the fragment as a title', async () => {
+    const attempts = join(rootDir, 'partial-timeout-attempts.log');
+    registerBot({
+      larkAppId: 'cli_partial_timeout',
+      larkAppSecret: 'secret',
+      cliId: 'opencode2',
+      sandbox: 'off',
+      allowedUsers: ['ou_owner'],
+      env: { SHIM_MODE: 'partialtimeout', SHIM_ATTEMPT_PATH: attempts },
+    } as BotConfig);
+
+    await expect(generateOneShotTitle({
+      larkAppId: 'cli_partial_timeout',
+      chatId: 'oc_partial_timeout',
+      userText: 'test timeout with partial stdout',
+      maxLen: 20,
+      logTag: 'e2e-partial-timeout',
+      timeoutMs: 150,
+      retryDelayMs: 20,
+    })).rejects.toThrow();
+
+    expect(readFileSync(attempts, 'utf8').trim().split('\n')).toHaveLength(2);
+  });
+
+  it('refuses one-shot titles and matcher routing for codex/codex-app bots bound to an existing app-server endpoint', async () => {
+    const endpoint = `unix://${join(rootDir, 'existing-app-server.sock')}`;
+    for (const cliId of ['codex-app', 'codex'] as const) {
+      expect(oneShotTitleAllowed({
+        cliId,
+        sandbox: 'off',
+        existingAppServer: { endpoint },
+      } as Parameters<typeof oneShotTitleAllowed>[0])).toBe(false);
+    }
+
+    // End-to-end for codex-app: the gate must reject before spawning any local codex.
+    const evidencePath = join(rootDir, 'existing-appserver-evidence.json');
+    registerBot({
+      larkAppId: 'cli_existing_appserver',
+      larkAppSecret: 'secret',
+      cliId: 'codex-app',
+      sandbox: 'off',
+      allowedUsers: ['ou_owner'],
+      existingAppServer: { endpoint },
+      env: { SHIM_EVIDENCE_PATH: evidencePath },
+    } as BotConfig);
+
+    const title = await generateOneShotTitle({
+      larkAppId: 'cli_existing_appserver',
+      chatId: 'oc_existing_appserver',
+      userText: 'must not spawn a local codex',
+      maxLen: 20,
+      logTag: 'e2e-existing-appserver',
+    });
+    expect(title).toBeNull();
+    expect(existsSync(evidencePath)).toBe(false);
+
+    // The semantic matcher shares the same gate and must report not-allowed.
+    const candidates = evaluateCandidates([
+      makeCandidateSnapshot('cli_worker_low', 'WorkerLow', 'low'),
+    ], {}, NOW).eligible;
+    const match = await runBotOneShotMatcher(
+      { task: 'route via bound app-server', candidates },
+      {
+        botConfig: {
+          larkAppId: 'cli_judge_existing_appserver',
+          larkAppSecret: 'secret',
+          cliId: 'codex-app',
+          sandbox: 'off',
+          existingAppServer: { endpoint },
+        } as BotConfig,
+        timeoutMs: 2_000,
+      },
+    );
+    expect(match.ok).toBe(false);
+    if (!match.ok) expect(match.errorCode).toBe('matcher_bot_not_allowed');
   });
 });

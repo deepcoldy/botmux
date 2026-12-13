@@ -269,10 +269,17 @@ export function oneShotTitleAllowed(cfg: {
   codexAuthSync?: string;
   codexInstancePool?: unknown;
   credentialsSourceDir?: unknown;
+  existingAppServer?: unknown;
   plugins?: string[];
 }): boolean {
   if (!supportsOneShotTitle(cfg.cliId)) return false;
   if (cfg.cliLaunchMode || cfg.codexAuthSync === 'isolated' || cfg.codexInstancePool) return false;
+  // A bound existing app-server endpoint belongs to a shared/remote account the
+  // one-shot title and matcher launchers cannot address (they always spawn a
+  // local CLI / `codex app-server`). Running anyway would ignore the configured
+  // endpoint and bill or read as the host Codex account, so fail closed until
+  // the one-shot path learns the endpoint.
+  if (cfg.existingAppServer) return false;
   // Any configured value, valid or not: never title under the shared login a
   // bot was configured away from.
   const source = cfg.credentialsSourceDir;
@@ -368,11 +375,18 @@ export async function generateOneShotTitle(opts: {
       cwd: tmpdir(),
       env,
     }, (err, out, errOut) => {
-      if (err && !out) {
-        // Surface stderr — execFile's bare "Command failed: …" hides the
-        // actual CLI error (API failures, auth, rate limits).
-        const detail = String(errOut ?? '').trim().split('\n').slice(-2).join(' ').slice(0, 200);
-        return reject(new Error(`${err.message.split('\n')[0]}${detail ? ` | stderr: ${detail}` : ''}`));
+      if (err) {
+        // Any non-zero exit / signal / timeout is a failure even when stdout is
+        // non-empty: that output is an error line, progress noise, or a partial
+        // fragment killed mid-write — never a verified title. Resolving it would
+        // publish the error text as the group name and skip the retry.
+        // Surface the tail of whichever stream carries the real cause — execFile's
+        // bare "Command failed: …" hides API failures, auth and rate limits.
+        const stderrTail = String(errOut ?? '').trim().split('\n').slice(-2).join(' ').slice(0, 200);
+        const stdoutTail = String(out ?? '').trim().split('\n').slice(-1)[0]?.slice(0, 200) ?? '';
+        const detail = stderrTail || stdoutTail;
+        const channel = stderrTail ? 'stderr' : stdoutTail ? 'stdout' : '';
+        return reject(new Error(`${err.message.split('\n')[0]}${detail ? ` | ${channel}: ${detail}` : ''}`));
       }
       resolve(String(out ?? ''));
     });
