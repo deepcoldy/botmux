@@ -2408,8 +2408,8 @@ export function setActiveSessionsRegistry(m: Map<string, DaemonSession> | undefi
   activeSessionsRegistry = m;
   if (!awaySummaryFocusRevocationRegistered) {
     awaySummaryFocusRevocationRegistered = true;
-    registerAwaySummaryFocusRevocationHandler(larkAppId => {
-      if (activeSessionsRegistry) cancelAwaySummaryFocusForBot(activeSessionsRegistry.values(), larkAppId);
+    registerAwaySummaryFocusRevocationHandler((larkAppId, transition) => {
+      if (activeSessionsRegistry) cancelAwaySummaryFocusForBot(activeSessionsRegistry.values(), larkAppId, transition);
     });
   }
   if (!m && finalOutputHandoffTimer) { clearInterval(finalOutputHandoffTimer); finalOutputHandoffTimer = undefined; }

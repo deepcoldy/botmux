@@ -15505,6 +15505,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     replyCardActions: cardPrefs.replyCardActions,
     replyCardNextStep: cardPrefs.replyCardNextStep,
     replyCardRecap: cardPrefs.replyCardRecap,
+    replyCardRecapDefault: cardPrefs.replyCardRecapDefault,
     taskProgressInCard: cardPrefs.taskProgressInCard,
     taskProgressMinSteps: cardPrefs.taskProgressMinSteps,
     cotEnabled: cardPrefs.cotEnabled,

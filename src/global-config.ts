@@ -2000,9 +2000,8 @@ export function isDispatchTaskTreeCardEnabled(env: NodeJS.ProcessEnv = process.e
  * allowlist alone only forwards whatever stale value is already present). Pass
  * the resolved env explicitly so tests can stub it instead of process.env.
  * Covers the workflow feature, multi-topic orchestration and dispatch
- * task-tree card switches (the latter two default the opposite way: multiTopic
- * is off unless enabled === true, the card is off unless true — the readers
- * already encode that, so this only stringifies their result).
+ * task-tree card switches (all three default off unless explicitly enabled;
+ * the readers already encode that, so this only stringifies their result).
  */
 export function paneSwitchEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
   return {

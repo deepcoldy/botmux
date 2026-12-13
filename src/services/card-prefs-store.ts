@@ -47,6 +47,7 @@ import { REPLY_FOOTER_KEYS, normalizeReplyFooter, type ReplyFooterPreferences } 
  *                                  (see chat-reply-mode-store). Default 'chat'.
  */
 import { rmwBotEntry } from './config-store.js';
+import { replyCardRecapDefaultOn, resolveReplyCardRecap } from './reply-card-recap-policy.js';
 import { REACTION_EMOJI_KEYS, parseReactionEmoji, readReactionEmoji, type ReactionEmojiKey } from '../core/reaction-emoji.js';
 import {
   getBot,
@@ -134,8 +135,11 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
    *  Default TRUE (absent = on; only an explicit false persists). */
   replyCardNextStep: boolean;
   /** Collapsed「本轮回顾」panel on the last reply card of a turn.
-   *  Default TRUE (absent = on; only an explicit false persists). */
+   *  Ordinary bots default on; isolated bots retain the legacy opt-in default. */
   replyCardRecap: boolean;
+  /** Context-dependent absence default, exposed so UI dirty state can tell an
+   *  isolated default-off from an explicit user override. */
+  replyCardRecapDefault: boolean;
   /** Per-bot override for in-card task & sub-session progress: null = inherit global, true = on, false = off. */
   taskProgressInCard: boolean | null;
   /** Per-bot step threshold override (2..10): null = inherit global. */
@@ -206,9 +210,9 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
 }
 
 /** Current card prefs for a bot (`usageDisplay` defaults to 'streaming';
- * `botToBotSameDir`, `cotEnabled`, `replyCardNextStep`, `replyCardRecap` and a
- * few other booleans default true — each field's own comment states which;
- * the remaining booleans default false). */
+ * `botToBotSameDir`, `cotEnabled`, `replyCardNextStep` and a few other booleans
+ * default true — each field's own comment states which; recap's default also
+ * depends on isolation, and the remaining booleans default false). */
 export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
   try {
     const c = getBot(larkAppId).config;
@@ -245,7 +249,8 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       privateCard: c.privateCard === true,
       replyCardActions: c.replyCardActions === true,
       replyCardNextStep: c.replyCardNextStep !== false,
-      replyCardRecap: c.replyCardRecap !== false,
+      replyCardRecap: resolveReplyCardRecap(c),
+      replyCardRecapDefault: replyCardRecapDefaultOn(c),
       taskProgressInCard: typeof c.taskProgressInCard === 'boolean' ? c.taskProgressInCard : null,
       taskProgressMinSteps: typeof c.taskProgressMinSteps === 'number'
         && Number.isFinite(c.taskProgressMinSteps)
@@ -311,6 +316,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       replyCardActions: false,
       replyCardNextStep: true,
       replyCardRecap: true,
+      replyCardRecapDefault: true,
       taskProgressInCard: null,
       taskProgressMinSteps: null,
       botToBotSerialInput: null,
@@ -341,8 +347,10 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
 
 /**
  * Persist a partial card-prefs change. Only the keys present in `patch` are
- * touched; a `false` value removes the key (keeps bots.json tidy — absent means
- * the default). Returns the full resolved prefs after the write.
+ * touched. Sparse storage is field-specific: most booleans persist only their
+ * non-default side, while recap preserves explicit true as well as false so a
+ * frozen-isolated or future-isolated session cannot lose its opt-in. Returns
+ * the full resolved prefs after the write.
  */
 export async function updateBotCardPrefs(
   larkAppId: string,
@@ -490,9 +498,13 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'foldBackgroundUpdates', patch.foldBackgroundUpdates);
     apply(entry, 'privateCard', patch.privateCard);
     apply(entry, 'replyCardActions', patch.replyCardActions);
-    // Default-TRUE switches: explicit false persists, true/absent clears the key.
+    // Next step is default-TRUE: false persists, true/absent clears the key.
     applyDefaultTrue(entry, 'replyCardNextStep', patch.replyCardNextStep);
-    applyDefaultTrue(entry, 'replyCardRecap', patch.replyCardRecap);
+    if (patch.replyCardRecap !== undefined) {
+      // Preserve explicit ON for frozen-isolated sessions and future isolation
+      // changes; deleting true can silently turn those sessions off.
+      entry.replyCardRecap = patch.replyCardRecap;
+    }
     if (patch.taskProgressInCard !== undefined) {
       if (typeof patch.taskProgressInCard === 'boolean') entry.taskProgressInCard = patch.taskProgressInCard;
       else delete entry.taskProgressInCard;
@@ -585,7 +597,8 @@ async function updateBotCardPrefsInternal(
         privateCard: entry.privateCard === true,
         replyCardActions: entry.replyCardActions === true,
         replyCardNextStep: entry.replyCardNextStep !== false,
-        replyCardRecap: entry.replyCardRecap !== false,
+        replyCardRecap: resolveReplyCardRecap(entry),
+        replyCardRecapDefault: replyCardRecapDefaultOn(entry),
         taskProgressInCard: typeof entry.taskProgressInCard === 'boolean' ? entry.taskProgressInCard : null,
         taskProgressMinSteps: typeof entry.taskProgressMinSteps === 'number'
           && Number.isFinite(entry.taskProgressMinSteps)
@@ -712,8 +725,8 @@ async function updateBotCardPrefsInternal(
     bot.config.replyCardNextStep = patch.replyCardNextStep === false ? false : undefined;
   }
   if (patch.replyCardRecap !== undefined) {
-    // Default true: store false explicitly, clear (→ default on) when true.
-    bot.config.replyCardRecap = patch.replyCardRecap === false ? false : undefined;
+    // Mirror the locked-file representation, including explicit true.
+    bot.config.replyCardRecap = patch.replyCardRecap;
   }
   if (patch.taskProgressInCard !== undefined) {
     bot.config.taskProgressInCard = typeof patch.taskProgressInCard === 'boolean' ? patch.taskProgressInCard : undefined;
