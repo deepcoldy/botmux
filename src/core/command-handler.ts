@@ -5059,7 +5059,7 @@ export async function handleCommand(
               || (current.pendingFollowUps?.length ?? 0) > 0
               || current.pendingChatContext !== undefined
               || current.pendingGroupJoinContext !== undefined;
-            let wrappedInput: { content: string; codexAppInput?: CodexAppTurnInput } | undefined;
+            let wrappedInput: { content: string; codexAppInput?: CodexAppTurnInput; localImages?: string[] } | undefined;
             if (hasBufferedInput) {
               const { buildNewTopicCliInput: buildInput, ensureSessionWhiteboard, getAvailableBots } = await import('./session-manager.js');
               ensureSessionWhiteboard(current);
@@ -5121,6 +5121,7 @@ export async function handleCommand(
                 ...(effectiveCliId === 'codex-app' && botCfg.codexAppCleanInput === true && wrappedInput.codexAppInput
                   ? { codexAppInput: wrappedInput.codexAppInput }
                   : {}),
+                ...(wrappedInput.localImages?.length ? { localImages: wrappedInput.localImages } : {}),
                 codexAppInputGateFrozen: true,
               };
             }
@@ -5698,6 +5699,12 @@ export async function handleCommand(
           ...(failedTurn.isFollowUp ? { isFollowUp: true as const } : {}),
           ...(replayed.hookEnvelope ? { hookEnvelope: replayed.hookEnvelope } : {}),
           ...(retryCodexAppInput ? { codexAppInput: retryCodexAppInput } : {}),
+          // FailedTurnRecord retains the exact attachments for replay; carry
+          // them so Qoder native vision paths are rebuilt (localImages is
+          // derived from attachments at the worker-pool/fork boundary).
+          ...(failedTurn.attachments?.length ? { attachments: structuredClone(failedTurn.attachments) } : {}),
+          // localImages-only follow-ups have no attachment records.
+          ...(failedTurn.localImages?.length ? { localImages: structuredClone(failedTurn.localImages) } : {}),
         };
         const rollbackReplyRouting = inheritTurnReplyRouting(ds, failedTurn.turnId, retryTurnId);
         let accepted = false;

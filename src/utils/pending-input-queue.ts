@@ -62,6 +62,7 @@ export interface PendingCliInput {
   /** Stable authenticated controller of the surrounding session/task. */
   trustedController?: TrustedCaller;
   codexAppInput?: CodexAppTurnInput;
+  localImages?: string[];
   /** Best-effort CLI-native title to apply after this exact user input has
    * reached the CLI. Used by terminal Codex-family CLIs so their resume picker
    * does not fall back to Botmux's injected routing envelope. */
@@ -244,6 +245,7 @@ export function mergeQueuedCliInput(
     || tail.queuedActivationToken || next.queuedActivationToken
     || tail.vcMeetingImTurnOrigin || next.vcMeetingImTurnOrigin
     || tail.codexAppInput || next.codexAppInput
+    || tail.localImages?.length || next.localImages?.length
     || tail.nativeSessionTitle || next.nativeSessionTitle
     || tail.nativeSessionTitlePrompt || next.nativeSessionTitlePrompt
     || tail.logicalContent || next.logicalContent
