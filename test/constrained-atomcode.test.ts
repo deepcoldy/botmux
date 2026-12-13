@@ -105,6 +105,37 @@ function listTree(dir: string, prefix = ''): string[] {
   return out;
 }
 
+/** Abort resolves as soon as the group is signalled; the native child can be a
+ * zombie for a few milliseconds until its guard parent reaps it, and kill(0)
+ * still succeeds on a zombie. Poll until ESRCH (or a Linux zombie state), so a
+ * real failure to kill a running process still times out and goes red. */
+async function waitForProcessTerminated(pid: number, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let lastState = 'unknown';
+  for (;;) {
+    let exists = true;
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      exists = false;
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return;
+    }
+    if (exists) {
+      try {
+        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+        lastState = stat.slice(stat.lastIndexOf(')') + 2).trim().split(' ')[0] ?? 'unknown';
+        if (lastState === 'Z') return;
+      } catch {
+        return; // /proc unavailable or the pid vanished between calls
+      }
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`atomcode child pid ${pid} still present after abort (state=${lastState})`);
+    }
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+}
+
 afterEach(async () => {
   await closeConstrainedInvocations();
   if (ipcServer) {
@@ -233,10 +264,18 @@ enabled = true
     expect(sanitized.configToml).not.toContain('telemetry');
 
     expect(resolveAtomCodeReasoningEffort('none')).toBe('off');
-    expect(() => resolveAtomCodeReasoningEffort('minimal')).toThrow('native_reasoning_effort_unsupported');
-    expect(() => resolveAtomCodeReasoningEffort('ultra')).toThrow('native_reasoning_effort_unsupported');
+    expect(resolveAtomCodeReasoningEffort('high')).toBe('high');
+    expect(resolveAtomCodeReasoningEffort('max')).toBe('max');
+    // AtomCode 5.2.9 verified matrix is off|high|max; the broader codex set
+    // is rejected fail-closed until the headless jsonl path proves otherwise.
+    for (const unsupported of ['minimal', 'low', 'medium', 'xhigh', 'ultra'] as const) {
+      expect(() => resolveAtomCodeReasoningEffort(unsupported)).toThrow('native_reasoning_effort_unsupported');
+    }
     expect(() => sanitizeAtomCodeConfig('[providers.bad]\napi_key = "!cat /etc/passwd"\n')).toThrow('native_auth_helper_unsupported');
     expect(() => sanitizeAtomCodeConfig('[providers.bad]\napi_key_cmd = "echo secret"\n')).toThrow('native_auth_helper_unsupported');
+    // An unsupported effort must fail before spawning even with valid routing.
+    expect(() => sanitizeAtomCodeConfig(raw, { selectedModel: 'fixture-provider', reasoningEffort: 'low' }))
+      .toThrow('native_reasoning_effort_unsupported');
   });
 });
 
@@ -496,10 +535,8 @@ setInterval(() => {}, 1000);
     await expect(promise).rejects.toThrow(NativeInvocationError);
     await expect(promise).rejects.toThrow('invocation_aborted');
 
-    // Process must be dead shortly after abort resolves.
-    let alive = true;
-    try { process.kill(childPid, 0); } catch { alive = false; }
-    expect(alive).toBe(false);
+    // Process must be terminated (or already a reaped zombie) shortly after abort.
+    await waitForProcessTerminated(childPid);
   });
 
   it('routes cli: atomcode end-to-end through InvocationService, daemon.ts, and IPC server', async () => {

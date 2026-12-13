@@ -31,12 +31,13 @@ const CREDENTIAL_VALUE_KEYS = new Set([
   'token',
   'key',
 ]);
+// AtomCode 5.2.9 的 Config/逻辑模型只接受 off|high|max（见
+// services/atomcode-models.ts 的 5.2.9 实测结论；ACP 对 low/medium/xhigh
+// 返回 -32602）。无头 jsonl 路径共用同一份 reasoning_effort 配置，未取得
+// 该路径放宽的真机反证前按同一矩阵 fail-closed，避免把原生必拒的值发出去。
 const ALLOWED_REASONING_EFFORTS: Readonly<Record<string, string>> = {
   none: 'off',
-  low: 'low',
-  medium: 'medium',
   high: 'high',
-  xhigh: 'xhigh',
   max: 'max',
 };
 
