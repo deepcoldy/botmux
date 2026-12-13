@@ -296,6 +296,30 @@ describe('botmux observe native context for minimax, kimi, pi, and traex', () =>
     expect(buildContextUsage(zeroUsage)).toBeUndefined();
   });
 
+  it('MiniMax: clamps a used-above-window measurement to 100% instead of reporting overfull', () => {
+    // A stale row can carry usedTokens larger than the current window after a
+    // model/window switch. The native gauge must never emit > 100%.
+    const clampRoot = join(root, 'minimax-clamp');
+    process.env.MINIMAX_DATA_DIR = clampRoot;
+    const nativeSid = 'mvs_observe_clamp_1';
+    createMinimaxFixture(clampRoot, nativeSid, [
+      { usedTokens: 600_000, windowTokens: 512_000, createdAtMs: T0 + 12_000 },
+    ]);
+    resetMinimaxUsageCacheForTest();
+    const direct = readMinimaxUsageWithObservation(
+      join(clampRoot, 'v2', 'sqlite', 'runtime-state.sqlite'), nativeSid, true,
+    );
+    expect(direct.snapshot?.context?.percentUsed).toBe(100);
+    const usage = getSessionUsageWithContext({
+      cliId: 'minimax',
+      sessionId: 'botmux-minimax-clamp',
+      cliSessionId: nativeSid,
+      fresh: true,
+    });
+    expect(usage.snapshot.context?.percentUsed).toBe(100);
+    expect(usage.contextObservation).toBeDefined();
+  });
+
   it('Kimi: reads real config.toml max_context_size and wire.jsonl context end-to-end, and handles missing window gracefully', () => {
     const kimiHome = join(root, 'kimi-home');
     mkdirSync(kimiHome, { recursive: true });
