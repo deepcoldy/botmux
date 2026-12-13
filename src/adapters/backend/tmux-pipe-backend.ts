@@ -1238,6 +1238,26 @@ export class TmuxPipeBackend implements SessionBackend {
     this.fifoPath = join(tmpdir(), `botmux-pipe-${randomBytes(8).toString('hex')}.fifo`);
   }
 
+  private observationAttachmentGuard?: () => void;
+  private observationTerminationAuthorized = false;
+
+  /** Narrow startup authority: this instance may only subscribe to the already
+   * running managed CLI. A policy migration must never retire it behind the
+   * capacity journal's back. Normal later input remains independently gated. */
+  requireObservationAttachment(verify: () => void): void {
+    if (this.createSession || !this.ownsSession || !this._isReattach) {
+      throw new Error('Observation attachment requires an existing managed tmux pane');
+    }
+    this.observationAttachmentGuard = verify;
+  }
+
+  /** Only the worker's explicit close/suspend IPC grants this authority. The
+   * original live process must still own the target at the decision boundary. */
+  authorizeObservationTermination(): void {
+    this.observationAttachmentGuard?.();
+    this.observationTerminationAuthorized = true;
+  }
+
   /** Recheck process birth at the effect boundary without another tmux client. */
   private requirePinnedBirth(): void {
     if (process.platform === 'linux' && this.nativeStatusRelayWitness
@@ -1327,6 +1347,7 @@ export class TmuxPipeBackend implements SessionBackend {
 
   /** Prepare the reader before a managed CLI can emit its startup bytes. */
   spawn(bin: string, args: string[], opts: SpawnOpts): void {
+    this.observationAttachmentGuard?.();
     // Pin the socket root to an ABSOLUTE path at the worker control-plane
     // boundary, BEFORE any tmux command runs. A relative $TMUX_TMPDIR
     // resolves per-cwd: the launch cwd below (sandbox cold start) differs
@@ -1540,6 +1561,7 @@ export class TmuxPipeBackend implements SessionBackend {
         }
       }
       try {
+        this.observationAttachmentGuard?.();
         // Count a failed queued subscription as the first attach attempt.
         // Retry only pipe-pane: the session has already been created.
         if (queuedPipeError) {
@@ -1573,6 +1595,7 @@ export class TmuxPipeBackend implements SessionBackend {
           );
         }
         this.pipeAttached = true;
+        this.observationAttachmentGuard?.();
         this.startLifecycleWatcher();
         break;
       } catch (err: any) {
@@ -2182,7 +2205,19 @@ export class TmuxPipeBackend implements SessionBackend {
     this.teardownFifoReader();
   }
 
+  /** The daemon already destroyed this backing and may have started a
+   * successor at the same name. Retire only local observers; even pipe-pane
+   * would address the successor on an unpinned legacy tmux target. */
+  detachAfterConfirmedBackingTeardown(): void {
+    this.pipeAttached = false;
+    this.kill();
+  }
+
   destroySession(): void {
+    if (this.observationAttachmentGuard && !this.observationTerminationAuthorized) {
+      throw new Error('Observation attachment cannot destroy its original pane');
+    }
+    this.observationAttachmentGuard?.();
     this.kill();
     if (this.ownsSession) {
       if (this.nativeStatusRelayWitness) {
@@ -2901,7 +2936,7 @@ export class TmuxPipeBackend implements SessionBackend {
    *  Best-effort and bounded: the pane is already dead, so failing here only
    *  leaves a stale session that the orphan reaper owns. */
   private killDeadPaneRemnant(): void {
-    if (!this.ownsSession) return;
+    if (this.observationAttachmentGuard || !this.ownsSession) return;
     if (this.nativeStatusRelayWitness) {
       // A retained corpse has no live image left to attest. Require proof of
       // relay retirement plus the same server incarnation, then let the tmux

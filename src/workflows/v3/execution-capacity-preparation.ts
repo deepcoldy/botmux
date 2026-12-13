@@ -28,8 +28,12 @@ export function readExecutionCapacityPreparation(binding: AttemptLeaseBinding): 
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
   const prepared = parseExecutionCapacityPreparation(JSON.parse(raw));
   const subject = prepared.subject;
-  if (subject.runId !== binding.runId || subject.attemptId !== binding.attemptId || subject.attemptDir !== binding.attemptDir
-    || subject.subjectId !== JSON.stringify(['v3_attempt', subject.receiverBot, binding.runId, binding.attemptId, realpathSync(binding.attemptDir)])
+  // Receipts retain their original path spelling, while rollback bindings come
+  // from the canonical path encoded in subjectId. Accept aliases only for that
+  // same physical directory; a copied receipt or retargeted link still fails.
+  const attemptDir = realpathSync(binding.attemptDir);
+  if (subject.runId !== binding.runId || subject.attemptId !== binding.attemptId || realpathSync(subject.attemptDir!) !== attemptDir
+    || subject.subjectId !== JSON.stringify(['v3_attempt', subject.receiverBot, binding.runId, binding.attemptId, attemptDir])
     || prepared.requestId !== subject.subjectId) throw new Error('durable capacity preparation identity mismatch');
   return prepared;
 }
