@@ -892,7 +892,7 @@ describe('worker-pool updateQoderMode, persistence, SSE sync, /mode command & /s
     }
   });
 
-  it('advances the durable qoderStartupMode at the accepted /restart commit point (R13 P2-1)', () => {
+  it('advances the durable qoderStartupMode at the accepted /restart commit point', () => {
     bot.qoderPermissionMode = 'acceptEdits';
     const { ds, worker, rootId } = makeQoderSession();
     // A stale durable stamp from an earlier unsafe/yolo adoption.
@@ -927,7 +927,7 @@ describe('worker-pool updateQoderMode, persistence, SSE sync, /mode command & /s
     }
   });
 
-  it('R14 P2-1: a failed confirm write never rolls a safer accepted mode back to old yolo', () => {
+  it('a failed confirm write never rolls a safer accepted mode back to old yolo', () => {
     bot.qoderPermissionMode = 'acceptEdits';
     const { ds, worker, rootId } = makeQoderSession();
     ds.session.qoderStartupMode = 'yolo';
@@ -960,7 +960,7 @@ describe('worker-pool updateQoderMode, persistence, SSE sync, /mode command & /s
     }
   });
 
-  it('R14 P2-1: send()===false backpressure still commits the accepted safer mode', () => {
+  it('send()===false backpressure still commits the accepted safer mode', () => {
     bot.qoderPermissionMode = 'acceptEdits';
     const { ds, worker, rootId } = makeQoderSession();
     ds.session.qoderStartupMode = 'yolo';
@@ -980,6 +980,42 @@ describe('worker-pool updateQoderMode, persistence, SSE sync, /mode command & /s
       const fresh = store.getSessionFresh(ds.session.sessionId)!;
       expect(fresh.qoderStartupMode).toBe('acceptEdits');
       expect(sessionQoderStartupAuthority({ session: fresh } as any)).toBe('acceptEdits');
+    } finally {
+      setActiveSessionsRegistry(undefined);
+    }
+  });
+
+  it('aborts the restart send when the mandatory durable pending write fails', () => {
+    bot.qoderPermissionMode = 'acceptEdits';
+    const { ds, worker, rootId } = makeQoderSession();
+    ds.session.qoderStartupMode = 'yolo';
+    store.updateSession(ds.session);
+    worker.connected = true; worker.pid = 12345;
+    worker.stdout = new EventEmitter(); worker.stderr = new EventEmitter();
+    initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'), getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1, closeSession: vi.fn(),
+    } as any);
+    setActiveSessionsRegistry(new Map([[sessionKey(rootId, app), ds]]));
+    const realUpdate = store.updateSession.bind(store);
+    vi.spyOn(store, 'updateSession').mockImplementation((s: any) => {
+      // Fail the stage write once the pending intent is present.
+      if (s && s.qoderStartupModePending === 'acceptEdits') throw new Error('injected_disk_full');
+      return realUpdate(s);
+    });
+    try {
+      __testOnly_setupWorkerHandlers(ds, worker);
+      requestSessionRestart(ds, { source: 'slash', notify: vi.fn() })!;
+      const restartCalls = worker.send.mock.calls
+        .map(call => call[0])
+        .filter((msg: any) => msg?.type === 'restart');
+      // Mandatory stage failed: the mode-bearing restart must never be sent.
+      expect(restartCalls).toHaveLength(0);
+      // In-memory pending rolled back; the durable authority stays the old row.
+      expect(ds.session.qoderStartupModePending).toBeUndefined();
+      const fresh = store.getSessionFresh(ds.session.sessionId)!;
+      expect(fresh.qoderStartupMode).toBe('yolo');
+      expect(fresh.qoderStartupModePending).toBeUndefined();
     } finally {
       setActiveSessionsRegistry(undefined);
     }

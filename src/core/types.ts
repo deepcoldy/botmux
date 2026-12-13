@@ -94,6 +94,11 @@ export interface DaemonSession {
   /** In-memory environment overrides supplied by the authenticated trigger client. */
   triggerEnv?: Record<string, string>;
   session: Session;
+  /** Monotonic per-session Qoder launch/adoption identity. In-memory only: each
+   *  stage allocates a fresh token so a late receipt from an older init/restart
+   *  cannot confirm over a newer adoption even when the worker generation is
+   *  unchanged (in-place restart ABA). stage/confirm/discard CAS on this token. */
+  qoderStartupAdoptionSeq?: number;
   /** Last session-tag sequence whose compact related-topic catalog was offered.
    * In-memory only: a daemon restart may show the catalog once more. */
   lastInjectedRelatedTopicsTagSeq?: number;

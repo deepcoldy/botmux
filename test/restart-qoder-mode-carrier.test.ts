@@ -222,6 +222,54 @@ describe('Qoder startup pending/confirmed safety state machine', () => {
     expect(d.session.qoderStartupModePending).toBeUndefined();
     expect(d.session.qoderStartupMode).toBe('acceptEdits');
   });
+
+  it('CAS: a late same-generation init receipt cannot overwrite a newer safer restart', () => {
+    vi.spyOn(sessionStoreMod, 'updateSession').mockImplementation(() => undefined as any);
+    const d = ds({ qoderStartupMode: 'acceptEdits' });
+    // Old tracked init (yolo) stages identity 1 and its receipt is delayed.
+    const oldInitSeq = stageQoderStartupModeIntent(d, 'yolo');
+    // A same-worker in-place /restart (worker generation unchanged) adopts
+    // acceptEdits with a newer identity and confirms it.
+    const restartSeq = stageQoderStartupModeIntent(d, 'acceptEdits');
+    expect(restartSeq).toBeGreaterThan(oldInitSeq);
+    confirmAdoptedQoderStartupMode(d, 'acceptEdits', restartSeq);
+    expect(d.session.qoderStartupMode).toBe('acceptEdits');
+    // The old init's late receipt now arrives carrying yolo.
+    confirmAdoptedQoderStartupMode(d, 'yolo', oldInitSeq);
+    expect(d.session.qoderStartupMode).toBe('acceptEdits');
+    expect(sessionQoderStartupAuthority(d)).toBe('acceptEdits');
+  });
+
+  it('CAS: a stale discard cannot remove a newer adoption pending', () => {
+    vi.spyOn(sessionStoreMod, 'updateSession').mockImplementation(() => undefined as any);
+    const d = ds({ qoderStartupMode: 'acceptEdits' });
+    const oldSeq = stageQoderStartupModeIntent(d, 'yolo');
+    const newSeq = stageQoderStartupModeIntent(d, 'acceptEdits');
+    discardQoderStartupModeIntent(d, oldSeq);
+    expect(d.session.qoderStartupModePending).toBe('acceptEdits');
+    discardQoderStartupModeIntent(d, newSeq);
+    expect(d.session.qoderStartupModePending).toBeUndefined();
+  });
+
+  it('mandatory stage: a durable write failure throws and rolls pending back (caller aborts send)', () => {
+    vi.spyOn(sessionStoreMod, 'updateSession').mockImplementation(() => { throw new Error('sqlite busy'); });
+    const d = ds({ qoderStartupMode: 'yolo' });
+    expect(() => stageQoderStartupModeIntent(d, 'acceptEdits')).toThrow('sqlite busy');
+    // In-memory pending restored to its prior value; no unsafe intent staged.
+    expect(d.session.qoderStartupModePending).toBeUndefined();
+    expect(d.session.qoderStartupMode).toBe('yolo');
+  });
+
+  it('allocates monotonic identities across repeated stages', () => {
+    vi.spyOn(sessionStoreMod, 'updateSession').mockImplementation(() => undefined as any);
+    const d = ds();
+    const a = stageQoderStartupModeIntent(d, 'default');
+    const b = stageQoderStartupModeIntent(d, 'auto');
+    const c = stageQoderStartupModeIntent(d, 'acceptEdits');
+    expect(a).toBe(1);
+    expect(b).toBe(2);
+    expect(c).toBe(3);
+  });
 });
 
 describe('adoptParkedQoderLaunchPatch commit point', () => {
