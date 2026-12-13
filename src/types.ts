@@ -2841,7 +2841,9 @@ type DaemonToWorkerBase =
       /** Per-spawn statusline generation token handed to the replacement CLI process. */
       statuslineLaunchGen?: string;
       /** Latest effective replyDelivery for the respawned CLI's prompt and gate (undefined = keep the snapshot). */
-      replyDelivery?: 'send' | 'transcript' }
+      replyDelivery?: 'send' | 'transcript';
+      /** Latest Qoder permission mode for the respawn (tri-state; null clears the fork snapshot). */
+      qoderPermissionMode?: import('./services/qoder-permission-mode.js').QoderPermissionMode | null }
   /** Lease watchdog fencing: only the exact still-running durable attempt may
    * tear down/restart the CLI. A late command after terminal/current-turn
    * advance is ignored worker-side. */

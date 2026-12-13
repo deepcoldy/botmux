@@ -1352,4 +1352,70 @@ describe('BotAgentSection qoderPermissionMode dirty flag resets after save', () 
     expect(saveBodies).toHaveLength(2);
     expect(saveBodies[1]).toMatchObject({ qoderPermissionMode: 'acceptEdits' });
   });
+
+  it('preserves the unconfirmed Qoder draft across a parent resync that patches model/cliId', async () => {
+    const appKey = 'cli_qoder_parent_resync';
+    const initialBot = {
+      larkAppId: appKey, larkAppSecret: 'fixture', cliId: 'qodercli', model: 'old-model',
+    } as BotDefaultsRow;
+    let currentBot: BotDefaultsRow = initialBot;
+
+    // Old-daemon-like response: ok but no qoderPermissionMode key, with a model
+    // change that makes the parent patch the bot prop and re-run the resync effect.
+    vi.stubGlobal('fetch', (async (url: string, init?: RequestInit) => {
+      const path = String(url);
+      if (path === `/api/bots/${appKey}/agent` && init?.method === 'PUT') {
+        saveBodies.push(JSON.parse(String(init.body)));
+        return new Response(JSON.stringify({ ok: true, cliId: 'qodercli', model: 'new-model' }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (path.startsWith('/api/cli-options/models')) {
+        return new Response(JSON.stringify({ models: [] }), { status: 200 });
+      }
+      if (path.startsWith('/api/cli-options/availability')) {
+        return new Response(JSON.stringify({ status: 'unknown' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as typeof fetch);
+
+    function Wrapper(): React.ReactElement {
+      return React.createElement(BotAgentSection, {
+        bot: currentBot,
+        sessionFallback: 'qodercli',
+        cliState: {
+          options: [{ id: 'qodercli', label: 'qodercli', modelChoices: [] }],
+          ttadkModelDefault: '',
+          ttadkModelSuggestions: [],
+        },
+        patchBot: (_key: string, patch: Partial<BotDefaultsRow>) => {
+          currentBot = { ...currentBot, ...patch };
+          act(() => renderer?.update(React.createElement(Wrapper)));
+        },
+      });
+    }
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(Wrapper));
+    });
+    act(() => renderer!.root.findByProps({ id: 'bd-menu-agentQoderPermissionMode' }).props.onChange('default'));
+
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-action': 'save-agent' }).props.onClick();
+      await new Promise(resolve => setTimeout(resolve, 30));
+    });
+    expect(saveBodies).toHaveLength(1);
+    expect(saveBodies[0]).toMatchObject({ qoderPermissionMode: 'default' });
+
+    // The parent resync (model patch) must not clear the unconfirmed draft/dirty.
+    const menu = renderer!.root.findByProps({ id: 'bd-menu-agentQoderPermissionMode' });
+    expect(menu.props.value).toBe('default');
+
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-action': 'save-agent' }).props.onClick();
+      await new Promise(resolve => setTimeout(resolve, 30));
+    });
+    expect(saveBodies).toHaveLength(2);
+    expect(saveBodies[1]).toMatchObject({ qoderPermissionMode: 'default' });
+  });
 });

@@ -95,6 +95,21 @@ describe('applyRespawnConfigPatch', () => {
     expect(cfg.replyDelivery).toBe('transcript');
   });
 
+  it('qoderPermissionMode follows the tri-state contract so /restart picks up the latest mode', () => {
+    // Fork-time snapshot carried the old yolo; a /botconfig change to acceptEdits
+    // must ride the restart patch and replace it.
+    const cfg: Cfg = { ...forkSnapshot(), cliId: 'qodercli', qoderPermissionMode: 'yolo' };
+    applyRespawnConfigPatch(cfg, { qoderPermissionMode: 'acceptEdits' });
+    expect(cfg.qoderPermissionMode).toBe('acceptEdits');
+    // null explicitly clears the snapshot back to legacy resolution.
+    applyRespawnConfigPatch(cfg, { qoderPermissionMode: null });
+    expect(cfg.qoderPermissionMode).toBeUndefined();
+    // undefined (older daemon / lookup failure) keeps the existing snapshot.
+    cfg.qoderPermissionMode = 'auto';
+    applyRespawnConfigPatch(cfg, {});
+    expect(cfg.qoderPermissionMode).toBe('auto');
+  });
+
   it('an empty workingDir is ignored; traex reconfigure follows traexAutoModel or codexRpcInput', () => {
     const cfg = forkSnapshot();
     expect(applyRespawnConfigPatch(cfg, { workingDir: '' }).traexReconfigure).toBe(false);

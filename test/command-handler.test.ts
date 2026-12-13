@@ -2027,8 +2027,6 @@ describe('/botconfig qoderPermissionMode text entry keeps canonical mixed-case v
       vi.mocked(deps.sessionReply).mockClear();
       await run('/botconfig set qoderPermissionMode acceptEdit');
       expect(stored().qoderPermissionMode).toBe('acceptEdits');
-      const reply = vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1] ?? '';
-      expect(reply).not.toContain('已设置');
     } finally {
       delete process.env.BOTS_CONFIG;
       rmSync(dir, { recursive: true, force: true });

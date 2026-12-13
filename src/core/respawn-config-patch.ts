@@ -23,6 +23,7 @@
  */
 import type { TraexAutoModelConfig } from '../services/traex-auto-model.js';
 import type { TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
+import type { QoderPermissionMode } from '../services/qoder-permission-mode.js';
 
 export interface RespawnConfigPatch {
   /** Role-switch cwd move (restart IPC `updateWorkingDir`). Empty → ignored. */
@@ -42,6 +43,9 @@ export interface RespawnConfigPatch {
    *  rebuilt on spawn, and the worker gate follows it). No null: an absent
    *  value keeps the snapshot. */
   replyDelivery?: 'send' | 'transcript';
+  /** Qoder startup permission mode. Tri-state like model: undefined keeps the
+   *  fork snapshot; null clears it (legacy default); a value uses it. */
+  qoderPermissionMode?: QoderPermissionMode | null;
 }
 
 /** The `lastInitConfig` fields this patch may write. */
@@ -58,6 +62,7 @@ export interface RespawnPatchTarget {
   startupCommands?: string[];
   launchShell?: string;
   replyDelivery?: 'send' | 'transcript';
+  qoderPermissionMode?: QoderPermissionMode;
 }
 
 export interface RespawnPatchResult {
@@ -118,6 +123,9 @@ export function applyRespawnConfigPatch(cfg: RespawnPatchTarget, patch: RespawnC
   }
   if (patch.launchShell !== undefined) cfg.launchShell = patch.launchShell || undefined;
   if (patch.replyDelivery !== undefined) cfg.replyDelivery = patch.replyDelivery;
+  if (patch.qoderPermissionMode !== undefined) {
+    cfg.qoderPermissionMode = patch.qoderPermissionMode === null ? undefined : patch.qoderPermissionMode;
+  }
   return {
     traexReconfigure: patch.traexAutoModel !== undefined || patch.codexRpcInput !== undefined,
     startupCommandsChanged,

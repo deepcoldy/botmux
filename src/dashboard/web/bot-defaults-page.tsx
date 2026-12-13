@@ -5078,6 +5078,9 @@ export function BotAgentSection(props: {
     normalizeQoderPermissionMode(bot.qoderPermissionMode) ?? '',
   );
   const [qoderPermissionModeTouched, setQoderPermissionModeTouched] = useState(false);
+  // Set to the bot key while a Qoder save is unconfirmed by an older daemon.
+  // The parent resync effect must not clear the local draft/dirty in that window.
+  const qoderUnconfirmedAppRef = useRef<string | null>(null);
   const [dshProfile, setDshProfile] = useState(bot.dshProfile ?? '');
   const [dshProfileTouched, setDshProfileTouched] = useState(false);
   const [cliConfigDir, setCliConfigDir] = useState(bot.cliConfigDir ?? '');
@@ -5130,8 +5133,13 @@ export function BotAgentSection(props: {
     setTurnTimeoutError(null);
     setDshRuntime(bot.dshRuntime === 'tui' ? 'tui' : 'official');
     setDshRuntimeTouched(false);
-    setQoderPermissionMode(normalizeQoderPermissionMode(bot.qoderPermissionMode) ?? '');
-    setQoderPermissionModeTouched(false);
+    // Preserve an unconfirmed Qoder draft across the parent resync triggered by
+    // syncSavedBot (model/cliId patch). A different bot clears the marker.
+    if (qoderUnconfirmedAppRef.current !== providerBotKey(bot)) {
+      qoderUnconfirmedAppRef.current = null;
+      setQoderPermissionMode(normalizeQoderPermissionMode(bot.qoderPermissionMode) ?? '');
+      setQoderPermissionModeTouched(false);
+    }
     setDshProfile(bot.dshProfile ?? '');
     setDshProfileTouched(false);
     setCliConfigDir(bot.cliConfigDir ?? '');
@@ -5512,6 +5520,7 @@ export function BotAgentSection(props: {
       // and warn instead of showing a successful save that never persisted.
       const qoderUnconfirmed = qoderFieldSent
         && res.ok && res.body && !Object.prototype.hasOwnProperty.call(res.body, 'qoderPermissionMode');
+      qoderUnconfirmedAppRef.current = qoderUnconfirmed ? providerBotKey(bot) : null;
       const syncSavedBot = () => patchBot(providerBotKey(bot), {
           cliId: res.body.cliId,
           cliRuntime: res.body.cliRuntime === undefined

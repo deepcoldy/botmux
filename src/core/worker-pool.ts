@@ -12635,6 +12635,24 @@ export function latestReplyDeliveryForRespawn(ds: DaemonSession): 'send' | 'tran
   }
 }
 
+/**
+ * Latest Qoder permission mode for an in-worker respawn. The restart IPC does
+ * not re-fork, so without this the replacement CLI keeps the fork-time snapshot.
+ * Returns null for a qoder bot whose mode is unset (clear a stale snapshot);
+ * undefined for lookup failure / non-qoder (do not carry, keep the snapshot).
+ */
+export function latestQoderPermissionModeForRespawn(
+  ds: DaemonSession,
+): import('../services/qoder-permission-mode.js').QoderPermissionMode | null | undefined {
+  try {
+    const botCfg = getBot(ds.larkAppId).config;
+    if (sessionCliId(ds, botCfg) !== 'qodercli') return undefined;
+    return botCfg.qoderPermissionMode ?? null;
+  } catch {
+    return undefined;
+  }
+}
+
 
 export function latestLarkToolBindingForRespawn(ds: DaemonSession): boolean | null | undefined {
   try {
@@ -12848,6 +12866,7 @@ export function requestSessionRestart(
               larkToolBinding: latestLarkToolBindingForRespawn(ds),
               triggerUserAuth: latestTriggerUserAuthForRespawn(ds),
               replyDelivery: latestReplyDeliveryForRespawn(ds),
+              qoderPermissionMode: latestQoderPermissionModeForRespawn(ds),
               ...latestLaunchCommandsForRespawn(ds),
               ...(nextStatuslineLaunchGen ? { statuslineLaunchGen: nextStatuslineLaunchGen } : {}) }) } as DaemonToWorker);
           // The Worker folds this tri-state patch into lastInitConfig before
@@ -12860,6 +12879,14 @@ export function requestSessionRestart(
             applyRespawnConfigPatch(ds.initConfig, {
               ...restartEnv, workingDir: cwdMove.updateWorkingDir,
             });
+          }
+          // Mirror the Qoder mode actually carried in the restart message so the
+          // daemon snapshot stays aligned with the worker's patched lastInitConfig.
+          if (ds.initConfig && !opts.topicEffort) {
+            const restartQoderMode = latestQoderPermissionModeForRespawn(ds);
+            if (restartQoderMode !== undefined) {
+              applyRespawnConfigPatch(ds.initConfig, { qoderPermissionMode: restartQoderMode });
+            }
           }
           ds.cliStartupFailureReason = undefined;
         } catch (sendError) {
