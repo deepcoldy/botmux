@@ -320,6 +320,88 @@ describe('showUsageQuota card preference', () => {
   });
 });
 
+describe('replyCardNextStep / replyCardRecap default-ON switches', () => {
+  const fixture = () => createBotsFixture('reply-card-default-on-', [
+    { larkAppId: 'cli_next_default', larkAppSecret: 'fixture', cliId: 'claude-code' },
+    { larkAppId: 'cli_next_off', larkAppSecret: 'fixture', cliId: 'claude-code', replyCardNextStep: false },
+    { larkAppId: 'cli_recap_default', larkAppSecret: 'fixture', cliId: 'claude-code' },
+    { larkAppId: 'cli_recap_off', larkAppSecret: 'fixture', cliId: 'claude-code', replyCardRecap: false },
+    { larkAppId: 'cli_both_on', larkAppSecret: 'fixture', cliId: 'claude-code', replyCardNextStep: true, replyCardRecap: true },
+  ]);
+
+  it('resolve absent/true as on and only explicit false as off (prefs + dashboard payload)', () => {
+    const f = fixture();
+    expect(getBotCardPrefs('cli_next_default').replyCardNextStep).toBe(true);
+    expect(getBotCardPrefs('cli_recap_default').replyCardRecap).toBe(true);
+    expect(getBotCardPrefs('cli_both_on').replyCardNextStep).toBe(true);
+    expect(getBotCardPrefs('cli_both_on').replyCardRecap).toBe(true);
+    expect(getBotCardPrefs('cli_next_off').replyCardNextStep).toBe(false);
+    expect(getBotCardPrefs('cli_recap_off').replyCardRecap).toBe(false);
+
+    expect(botDefaultsPayload({ larkAppId: 'cli_next_default' }, getBotCardPrefs('cli_next_default')).replyCardNextStep).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'cli_recap_off' }, getBotCardPrefs('cli_recap_off')).replyCardRecap).toBe(false);
+    // Raw-config projection (the Dashboard payload may carry the raw entry).
+    expect(botDefaultsPayload({ larkAppId: 'x' }, {} as any).replyCardNextStep).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'x' }, { replyCardRecap: false } as any).replyCardRecap).toBe(false);
+
+    expect(f.read().map(e => e.larkAppId)).toHaveLength(5);
+  });
+
+  it('persists explicit false, keeps it across reload, and restores default on when switched back', async () => {
+    const f = fixture();
+
+    // A fresh bot (no key): turning off writes false and publishes false live.
+    expect((await updateBotCardPrefs('cli_next_default', { replyCardNextStep: false })).ok).toBe(true);
+    expect(getBot('cli_next_default').config.replyCardNextStep).toBe(false);
+    expect(f.read()[0].replyCardNextStep).toBe(false);
+    expect(getBotCardPrefs('cli_next_default').replyCardNextStep).toBe(false);
+
+    // The off bot survives a registry reload.
+    loadBotConfigs().forEach(registerBot);
+    expect(getBotCardPrefs('cli_next_off').replyCardNextStep).toBe(false);
+    expect(getBotCardPrefs('cli_next_default').replyCardNextStep).toBe(false);
+    expect(getBot('cli_next_default').config.replyCardNextStep).toBe(false);
+
+    // Switching back on drops the key (absent === default on), matching cotEnabled.
+    expect((await updateBotCardPrefs('cli_next_default', { replyCardNextStep: true })).ok).toBe(true);
+    expect(f.read()[0]).not.toHaveProperty('replyCardNextStep');
+    expect(getBot('cli_next_default').config.replyCardNextStep).toBeUndefined();
+    expect(getBotCardPrefs('cli_next_default').replyCardNextStep).toBe(true);
+
+    // Same lifecycle for the recap switch.
+    expect((await updateBotCardPrefs('cli_recap_default', { replyCardRecap: false })).ok).toBe(true);
+    expect(getBot('cli_recap_default').config.replyCardRecap).toBe(false);
+    expect(f.read()[2].replyCardRecap).toBe(false);
+    expect(getBotCardPrefs('cli_recap_default').replyCardRecap).toBe(false);
+
+    expect((await updateBotCardPrefs('cli_recap_off', { replyCardRecap: true })).ok).toBe(true);
+    expect(f.read()[3]).not.toHaveProperty('replyCardRecap');
+    expect(getBot('cli_recap_off').config.replyCardRecap).toBeUndefined();
+    expect(getBotCardPrefs('cli_recap_off').replyCardRecap).toBe(true);
+  });
+
+  it('aligns the /config field specs with defaultOn and the same false/clear persistence', async () => {
+    fixture();
+    const nextStepField = findConfigField('replyCardNextStep')!;
+    const recapField = findConfigField('replyCardRecap')!;
+    expect(nextStepField).toMatchObject({ kind: 'boolean', defaultOn: true });
+    expect(recapField).toMatchObject({ kind: 'boolean', defaultOn: true });
+
+    const f = () => JSON.parse(readFileSync(process.env.BOTS_CONFIG!, 'utf8'));
+    await applyConfigField('cli_next_default', nextStepField, false);
+    expect(getBotCardPrefs('cli_next_default').replyCardNextStep).toBe(false);
+    expect(f()[0].replyCardNextStep).toBe(false);
+
+    await applyConfigField('cli_next_default', nextStepField, true);
+    expect(getBotCardPrefs('cli_next_default').replyCardNextStep).toBe(true);
+    expect(f()[0]).not.toHaveProperty('replyCardNextStep');
+
+    await applyConfigField('cli_recap_default', recapField, false);
+    expect(getBotCardPrefs('cli_recap_default').replyCardRecap).toBe(false);
+    expect(f()[2].replyCardRecap).toBe(false);
+  });
+});
+
 describe('streamingCardAutoTitle bot switch persistence and /config alignment', () => {
   const fixture = () => createBotsFixture('streaming-card-auto-title-store-', [
     { larkAppId: 'cli_title_off', larkAppSecret: 'fixture', cliId: 'antigravity' },

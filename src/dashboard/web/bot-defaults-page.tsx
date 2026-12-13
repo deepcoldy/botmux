@@ -10554,8 +10554,8 @@ export function CardBehaviorSection(props: {
   const [foldBackgroundUpdates, setFoldBackgroundUpdates] = useState(bot.foldBackgroundUpdates === true);
   const [privateCard, setPrivateCard] = useState(bot.privateCard === true);
   const [replyActions, setReplyActions] = useState(bot.replyCardActions === true);
-  const [nextStep, setNextStep] = useState(bot.replyCardNextStep === true);
-  const [recap, setRecap] = useState(bot.replyCardRecap === true);
+  const [nextStep, setNextStep] = useState(bot.replyCardNextStep !== false);
+  const [recap, setRecap] = useState(bot.replyCardRecap !== false);
   const toTaskProgressChoice = (v: boolean | null | undefined): 'inherit' | 'on' | 'off' =>
     v === true ? 'on' : v === false ? 'off' : 'inherit';
   const toMinStepsChoice = (v: number | null | undefined): string =>
@@ -10588,8 +10588,8 @@ export function CardBehaviorSection(props: {
     setFoldBackgroundUpdates(bot.foldBackgroundUpdates === true);
     setPrivateCard(bot.privateCard === true);
     setReplyActions(bot.replyCardActions === true);
-    setNextStep(bot.replyCardNextStep === true);
-    setRecap(bot.replyCardRecap === true);
+    setNextStep(bot.replyCardNextStep !== false);
+    setRecap(bot.replyCardRecap !== false);
     setTaskProgressChoice(toTaskProgressChoice(bot.taskProgressInCard));
     setTaskProgressMinStepsChoice(toMinStepsChoice(bot.taskProgressMinSteps));
     setCotEnabled(bot.cotEnabled !== false);

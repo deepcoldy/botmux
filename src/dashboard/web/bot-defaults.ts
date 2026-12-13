@@ -1039,7 +1039,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
       || bot.streamingCardFoldedLayout === false || bot.claudeEffortApplyNow || bot.claudeAdvisorButton || bot.streamingCardAutoTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.receivedReactionEmoji || bot.doneReactionEmoji || bot.suppressResumeSuccessNotice || bot.hideClosedCardWorkingDir || bot.hideClosedCardResumeCommand || bot.goalStatusCard
       || bot.followUpReply || bot.foldBackgroundUpdates || bot.privateCard || bot.writableTerminalLinkInCard
       || bot.showReplyTiming || bot.showUsageQuota === false || (bot.usageDisplay != null && bot.usageDisplay !== 'streaming')
-      || bot.replyCardActions || bot.replyCardNextStep || bot.replyCardRecap || bot.taskProgressInCard != null || bot.taskProgressMinSteps != null || bot.cotEnabled === false
+      || bot.replyCardActions || bot.replyCardNextStep === false || bot.replyCardRecap === false || bot.taskProgressInCard != null || bot.taskProgressMinSteps != null || bot.cotEnabled === false
       || bot.replyCardShowTools === false || bot.replyCardNativeCot || REPLY_FOOTER_KEYS.some(key => bot[key] === false)],
     ['long-task-reminder', bot.longTaskReminder && (bot.longTaskReminder.enabled
       || bot.longTaskReminder.thresholdMinutes !== DEFAULT_LONG_TASK_REMINDER.thresholdMinutes

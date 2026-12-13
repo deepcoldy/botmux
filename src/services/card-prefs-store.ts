@@ -131,10 +131,10 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
    *  Default false; only an explicit true enables it. */
   replyCardActions: boolean;
   /** Next-input suggestion button on the last reply card of a turn.
-   *  Default false; only an explicit true enables it. */
+   *  Default TRUE (absent = on; only an explicit false persists). */
   replyCardNextStep: boolean;
   /** Collapsed「本轮回顾」panel on the last reply card of a turn.
-   *  Default false; only an explicit true enables it. */
+   *  Default TRUE (absent = on; only an explicit false persists). */
   replyCardRecap: boolean;
   /** Per-bot override for in-card task & sub-session progress: null = inherit global, true = on, false = off. */
   taskProgressInCard: boolean | null;
@@ -206,7 +206,9 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
 }
 
 /** Current card prefs for a bot (`usageDisplay` defaults to 'streaming';
- * `botToBotSameDir` defaults true; other booleans default false). */
+ * `botToBotSameDir`, `cotEnabled`, `replyCardNextStep`, `replyCardRecap` and a
+ * few other booleans default true — each field's own comment states which;
+ * the remaining booleans default false). */
 export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
   try {
     const c = getBot(larkAppId).config;
@@ -242,8 +244,8 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       foldBackgroundUpdates: c.foldBackgroundUpdates === true,
       privateCard: c.privateCard === true,
       replyCardActions: c.replyCardActions === true,
-      replyCardNextStep: c.replyCardNextStep === true,
-      replyCardRecap: c.replyCardRecap === true,
+      replyCardNextStep: c.replyCardNextStep !== false,
+      replyCardRecap: c.replyCardRecap !== false,
       taskProgressInCard: typeof c.taskProgressInCard === 'boolean' ? c.taskProgressInCard : null,
       taskProgressMinSteps: typeof c.taskProgressMinSteps === 'number'
         && Number.isFinite(c.taskProgressMinSteps)
@@ -307,8 +309,8 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       foldBackgroundUpdates: false,
       privateCard: false,
       replyCardActions: false,
-      replyCardNextStep: false,
-      replyCardRecap: false,
+      replyCardNextStep: true,
+      replyCardRecap: true,
       taskProgressInCard: null,
       taskProgressMinSteps: null,
       botToBotSerialInput: null,
@@ -488,8 +490,9 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'foldBackgroundUpdates', patch.foldBackgroundUpdates);
     apply(entry, 'privateCard', patch.privateCard);
     apply(entry, 'replyCardActions', patch.replyCardActions);
-    apply(entry, 'replyCardNextStep', patch.replyCardNextStep);
-    apply(entry, 'replyCardRecap', patch.replyCardRecap);
+    // Default-TRUE switches: explicit false persists, true/absent clears the key.
+    applyDefaultTrue(entry, 'replyCardNextStep', patch.replyCardNextStep);
+    applyDefaultTrue(entry, 'replyCardRecap', patch.replyCardRecap);
     if (patch.taskProgressInCard !== undefined) {
       if (typeof patch.taskProgressInCard === 'boolean') entry.taskProgressInCard = patch.taskProgressInCard;
       else delete entry.taskProgressInCard;
@@ -581,8 +584,8 @@ async function updateBotCardPrefsInternal(
         foldBackgroundUpdates: entry.foldBackgroundUpdates === true,
         privateCard: entry.privateCard === true,
         replyCardActions: entry.replyCardActions === true,
-        replyCardNextStep: entry.replyCardNextStep === true,
-        replyCardRecap: entry.replyCardRecap === true,
+        replyCardNextStep: entry.replyCardNextStep !== false,
+        replyCardRecap: entry.replyCardRecap !== false,
         taskProgressInCard: typeof entry.taskProgressInCard === 'boolean' ? entry.taskProgressInCard : null,
         taskProgressMinSteps: typeof entry.taskProgressMinSteps === 'number'
           && Number.isFinite(entry.taskProgressMinSteps)
@@ -705,10 +708,12 @@ async function updateBotCardPrefsInternal(
     bot.config.replyCardActions = patch.replyCardActions || undefined;
   }
   if (patch.replyCardNextStep !== undefined) {
-    bot.config.replyCardNextStep = patch.replyCardNextStep || undefined;
+    // Default true: store false explicitly, clear (→ default on) when true.
+    bot.config.replyCardNextStep = patch.replyCardNextStep === false ? false : undefined;
   }
   if (patch.replyCardRecap !== undefined) {
-    bot.config.replyCardRecap = patch.replyCardRecap || undefined;
+    // Default true: store false explicitly, clear (→ default on) when true.
+    bot.config.replyCardRecap = patch.replyCardRecap === false ? false : undefined;
   }
   if (patch.taskProgressInCard !== undefined) {
     bot.config.taskProgressInCard = typeof patch.taskProgressInCard === 'boolean' ? patch.taskProgressInCard : undefined;

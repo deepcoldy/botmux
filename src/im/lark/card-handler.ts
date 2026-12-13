@@ -2466,7 +2466,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     // A reply card's「下一步」row. Its notice is unsigned and only selects the
     // acknowledgement below; turning the bot switch off disables earlier rows.
     const nextStep = value.notice === NEXT_STEP_CLICK_NOTICE;
-    if (!deps.cardClickTurn || (nextStep && getBot(larkAppId).config.replyCardNextStep !== true)) {
+    if (!deps.cardClickTurn || (nextStep && getBot(larkAppId).config.replyCardNextStep === false)) {
       return { toast: { type: 'error', content: t('card.click_turn.unavailable', undefined, loc) } };
     }
     const accepted = await deps.cardClickTurn({

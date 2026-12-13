@@ -311,8 +311,9 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     foldBackgroundUpdates: j?.foldBackgroundUpdates === true,
     privateCard: j?.privateCard === true,
     replyCardActions: j?.replyCardActions === true,
-    replyCardNextStep: j?.replyCardNextStep === true,
-    replyCardRecap: j?.replyCardRecap === true,
+    // Default ON: absent/true resolve to on; only an explicit false is off.
+    replyCardNextStep: j?.replyCardNextStep !== false,
+    replyCardRecap: j?.replyCardRecap !== false,
     taskProgressInCard: typeof j?.taskProgressInCard === 'boolean' ? j.taskProgressInCard : null,
     taskProgressInCardDefault: readGlobalConfig().dashboard?.taskProgressInCard === true,
     taskProgressMinSteps: typeof j?.taskProgressMinSteps === 'number'

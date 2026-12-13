@@ -18,7 +18,12 @@ function botConfig(ds: Parameters<RecapIo['enabled']>[0]) {
 }
 
 export const turnRecapIo: RecapIo = {
-  enabled: ds => botConfig(ds)?.replyCardRecap === true,
+  // Default ON: only an explicit false disables the panel; an unregistered bot
+  // still resolves to off (botConfig() returns undefined).
+  enabled: ds => {
+    const cfg = botConfig(ds);
+    return !!cfg && cfg.replyCardRecap !== false;
+  },
   // The panel switch also gets the recap written, in Claude Code sessions
   // only (the worker checks the rest: version, backend, adopt).
   awaySummaryWanted: ds => ds.initConfig?.cliId === 'claude-code',

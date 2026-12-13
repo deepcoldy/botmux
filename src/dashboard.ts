@@ -2584,7 +2584,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
     promptCache: global.promptCache ?? null,
     providerRecovery: global.providerRecovery ?? null,
     multiTopic: {
-      enabled: global.multiTopic?.enabled !== false, // default ON
+      enabled: global.multiTopic?.enabled === true, // default OFF
       taskTreeCard: global.multiTopic?.taskTreeCard === true, // default OFF
     },
     taskRouting: {

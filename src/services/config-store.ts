@@ -75,14 +75,21 @@ export function findEntryIndex(raw: any[], larkAppId: string): number {
   return raw.findIndex((e: any) => e?.larkAppId === larkAppId);
 }
 
+function recapSwitchOn(entry: any): boolean {
+  // Default ON: absent / true are on; only an explicit false is off.
+  return entry?.replyCardRecap !== false;
+}
+
 function notifyReplyCardRecapRevocation(previousRaw: any[], nextRaw: any[], larkAppId: string): void {
-  const wasEnabled = previousRaw.find(entry => entry?.larkAppId === larkAppId)?.replyCardRecap === true;
-  const isEnabled = nextRaw.find(entry => entry?.larkAppId === larkAppId)?.replyCardRecap === true;
+  const wasEnabled = recapSwitchOn(previousRaw.find(entry => entry?.larkAppId === larkAppId));
+  const isEnabled = recapSwitchOn(nextRaw.find(entry => entry?.larkAppId === larkAppId));
   if (wasEnabled && !isEnabled) {
     // Publish the live value BEFORE notifying workers. The await that follows
     // the commit lets queued card settlements run before the caller's own
     // post-rmw sync; they must see off here rather than issue a fresh request.
-    try { getBot(larkAppId).config.replyCardRecap = undefined; } catch { /* CLI process / unregistered bot */ }
+    // false (not undefined) is the off representation under the default-ON
+    // semantics — undefined/absent resolves back to on.
+    try { getBot(larkAppId).config.replyCardRecap = false; } catch { /* CLI process / unregistered bot */ }
     notifyAwaySummaryFocusRevoked(larkAppId);
   }
 }

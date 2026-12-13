@@ -2950,7 +2950,7 @@ export const messages: Record<string, string> = {
   'settings.sectionMaintenance': '维护',
   'settings.publicReadOnly': '公开只读模式',
   'settings.publicReadOnlyHelp': '允许无 token 访问只读 API。',
-  'settings.openTerminalInFeishu': '飞书内打开 Web 终端',
+  'settings.openTerminalInFeishu': '在飞书侧边栏打开 Web 终端',
   'settings.openTerminalInFeishuHelp': '终端链接默认在飞书 webview 打开。',
   'settings.taskProgressInCard': '卡片内展示任务与子会话进度',
   'settings.taskProgressInCardHelp': '默认关闭。旁路读取 CLI 步骤计划与关联子话题/子会话进度，嵌入流式卡与统一回复卡。',

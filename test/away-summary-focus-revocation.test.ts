@@ -29,13 +29,15 @@ describe('replyCardRecap revocation on committed config writes', () => {
     const seen: string[] = [];
     const dispose = registerAwaySummaryFocusRevocationHandler(appId => { seen.push(appId); });
     try {
+      // Default ON semantics: off is persisted as an explicit false (not a key
+      // deletion, which now means "back to default on").
       await rmwBotEntry('app_one', entry => {
-        delete entry.replyCardRecap;
+        entry.replyCardRecap = false;
         return { write: true, result: null };
       }, { path });
       // Repeating off, and changing an unrelated field, are not new revocations.
       await rmwBotEntry('app_one', entry => {
-        delete entry.replyCardRecap;
+        entry.replyCardRecap = false;
         entry.allowedUsers = ['ou_owner', 'ou_other'];
         return { write: true, result: null };
       }, { path });
@@ -47,11 +49,30 @@ describe('replyCardRecap revocation on committed config writes', () => {
       }, { path });
       expect(seen).toEqual(['app_one']);
       await rmwBotEntry('app_one', entry => {
-        delete entry.replyCardRecap;
+        entry.replyCardRecap = false;
         return { write: true, result: null };
       }, { path });
       expect(seen).toEqual(['app_one', 'app_one']);
-      expect(readFileSync(path, 'utf8')).not.toContain('replyCardRecap');
+      expect(readFileSync(path, 'utf8')).toMatch(/"replyCardRecap": false/);
+    } finally {
+      dispose();
+    }
+  });
+
+  it('treats an absent key as on and notifies when the first explicit false is written', async () => {
+    // Fresh configs carry no key; the new default is ON, so turning the switch
+    // off must still revoke an in-flight focus request.
+    writeFileSync(path, JSON.stringify([{
+      larkAppId: 'app_one', larkAppSecret: 'secret', allowedUsers: ['ou_owner'],
+    }]), { mode: 0o600 });
+    const seen: string[] = [];
+    const dispose = registerAwaySummaryFocusRevocationHandler(appId => { seen.push(appId); });
+    try {
+      await rmwBotEntry('app_one', entry => {
+        entry.replyCardRecap = false;
+        return { write: true, result: null };
+      }, { path });
+      expect(seen).toEqual(['app_one']);
     } finally {
       dispose();
     }

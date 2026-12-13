@@ -2725,9 +2725,10 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   replyCardActions?: boolean;
   /**
-   * Per-bot opt-in for the「下一步」row above the last reply card's footer.
+   * Per-bot switch for the「下一步」row above the last reply card's footer.
    * Claude Code uses its native prompt suggestion. Codex generates a draft
-   * after replying that the user can edit and confirm. Off by default.
+   * after replying that the user can edit and confirm. Default ON (absent =
+   * on); only an explicit false persists and disables the row.
    */
   replyCardNextStep?: boolean;
   /**
@@ -2739,8 +2740,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * away summary only then, about 3 minutes after the turn) and reports focus
    * back on the next input, a web terminal opening, or the summary landing —
    * one extra background model call per recapped turn. A turn the CLI does
-   * not recap, and every other CLI, gets no panel. Default (undefined) keeps
-   * reply cards unchanged.
+   * not recap, and every other CLI, gets no panel. Default ON (undefined =
+   * on); an explicit false disables the panel and persists as false.
    */
   replyCardRecap?: boolean;
   /** Tri-state override for in-card task & sub-session progress display:
@@ -5740,8 +5741,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       foldBackgroundUpdates: entry.foldBackgroundUpdates === true || undefined,
       privateCard: entry.privateCard === true || undefined,
       replyCardActions: entry.replyCardActions === true || undefined,
-      replyCardNextStep: entry.replyCardNextStep === true || undefined,
-      replyCardRecap: entry.replyCardRecap === true || undefined,
+      // Default ON: only an explicit false is meaningful/persisted (undefined = on).
+      replyCardNextStep: entry.replyCardNextStep === false ? false : undefined,
+      replyCardRecap: entry.replyCardRecap === false ? false : undefined,
       taskProgressInCard: typeof entry.taskProgressInCard === 'boolean' ? entry.taskProgressInCard : undefined,
       taskProgressMinSteps: typeof entry.taskProgressMinSteps === 'number'
         && Number.isFinite(entry.taskProgressMinSteps)
