@@ -67,6 +67,7 @@ import {
   type RoleProfileSummary,
 } from './roles.js';
 import { confirm } from './confirm-modal.js';
+import { setLeaveGuard } from './leave-guard.js';
 import { botAvatarHtml, loadNameMaps } from './ui.js';
 
 type RolesTab = 'groups' | 'profiles';
@@ -205,7 +206,7 @@ function BotAvatar(props: { bot: { botName?: string; larkAppId?: string; botAvat
   );
 }
 
-function RolesPage(props: { tab: RolesTab }) {
+export function RolesPage(props: { tab: RolesTab }) {
   const tr = useT();
   const alive = useAliveRef();
   const scheduleTimer = useTimers();
@@ -243,6 +244,7 @@ function RolesPage(props: { tab: RolesTab }) {
   const [selectedProfileBotId, setSelectedProfileBotId] = useState<string | null>(null);
   const [profileEntries, setProfileEntries] = useState<RoleProfileEntry[]>([]);
   const [profileEditingContent, setProfileEditingContent] = useState('');
+  const [profileSavedContent, setProfileSavedContent] = useState('');
   const [selectedApplyGroupId, setSelectedApplyGroupId] = useState<string | null>(null);
   const [applyForce, setApplyForce] = useState(false);
   const [selectedApplyBotIds, setSelectedApplyBotIds] = useState<Set<string>>(() => new Set());
@@ -266,6 +268,8 @@ function RolesPage(props: { tab: RolesTab }) {
   profilesRef.current = profiles;
   const profileSelectSerial = useRef(0);
   const profileIdInputRef = useRef<HTMLInputElement | null>(null);
+  const discardConfirmRef = useRef<AbortController | null>(null);
+  useEffect(() => () => { discardConfirmRef.current?.abort(); }, []);
 
   const selectedGroup = selectedGroupId ? groups.find(group => group.chatId === selectedGroupId) : undefined;
   const selectedBot = selectedGroup && selectedBotId
@@ -292,6 +296,55 @@ function RolesPage(props: { tab: RolesTab }) {
   );
   const roleByteLen = byteLength(editingContent);
   const profileByteLen = byteLength(profileEditingContent);
+  const isProfiles = props.tab === 'profiles';
+  const roleDirty = Boolean(
+    selectedRole && (
+      editingContent !== (selectedRole.content ?? '')
+      || editingCompositionMode !== (selectedRole.compositionMode ?? null)
+      || (selectedRole.replyPrivately === true && editingPrivateReplyNotice.trim() !== (selectedRole.privateReplyNotice ?? ''))
+    ),
+  );
+  const profileDirty = Boolean(
+    selectedProfileId && selectedProfileBotId && profileEditingContent !== profileSavedContent,
+  );
+  const hasUnsavedChanges = isProfiles ? profileDirty : roleDirty;
+
+  useEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const cleanup = setLeaveGuard(() => ({
+      title: tr('workspaceAgents.discardTitle'),
+      message: tr('workspaceAgents.discard'),
+      confirmLabel: tr('workspaceAgents.discardConfirm'),
+    }));
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    const hasWindowEvents = typeof window !== 'undefined' && typeof window.addEventListener === 'function';
+    if (hasWindowEvents) window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      cleanup();
+      if (hasWindowEvents) window.removeEventListener?.('beforeunload', onBeforeUnload);
+    };
+  }, [hasUnsavedChanges, tr]);
+
+  async function confirmDiscardUnsaved(): Promise<boolean> {
+    if (discardConfirmRef.current) return false;
+    const controller = new AbortController();
+    discardConfirmRef.current = controller;
+    try {
+      const ok = await confirm({
+        title: tr('workspaceAgents.discardTitle'),
+        message: tr('workspaceAgents.discard'),
+        confirmLabel: tr('workspaceAgents.discardConfirm'),
+        danger: true,
+        signal: controller.signal,
+      });
+      return ok && alive.current && !controller.signal.aborted;
+    } finally {
+      if (discardConfirmRef.current === controller) discardConfirmRef.current = null;
+    }
+  }
 
   const flash = useCallback((setter: Dispatch<SetStateAction<FlashState>>, text: string, isError = false) => {
     const id = Date.now() + Math.random();
@@ -395,7 +448,7 @@ function RolesPage(props: { tab: RolesTab }) {
           const requestedBot = requestedBotId
             ? requestedGroup.memberBots.find(bot => bot.inChat && bot.larkAppId === requestedBotId)
             : undefined;
-          if (requestedBot) void handleSelectBot(requestedGroup.chatId, requestedBot.larkAppId);
+          if (requestedBot) void handleSelectBot(requestedGroup.chatId, requestedBot.larkAppId, { skipDirtyCheck: true });
         }
       }
       setLoadingTree(false);
@@ -428,7 +481,8 @@ function RolesPage(props: { tab: RolesTab }) {
     setApplyStatus({ kind: 'idle' });
   }, [profileEntryKey, selectedApplyBotKey]); // Re-default only when available bots/entries change.
 
-  async function handleSelectBot(groupId: string, botId: string): Promise<void> {
+  async function handleSelectBot(groupId: string, botId: string, opts?: { skipDirtyCheck?: boolean }): Promise<void> {
+    if (!opts?.skipDirtyCheck && roleDirty && !await confirmDiscardUnsaved()) return;
     const serial = ++selectSerial.current;
     fullSaveRetrySerial.current = null;
     setSelectedGroupId(groupId);
@@ -458,8 +512,9 @@ function RolesPage(props: { tab: RolesTab }) {
   }
 
   async function handleGroupRefresh(): Promise<void> {
+    if (roleDirty && !await confirmDiscardUnsaved()) return;
     const detail = roleSaveSerial.current === null && selectedGroupId && selectedBotId
-      ? handleSelectBot(selectedGroupId, selectedBotId)
+      ? handleSelectBot(selectedGroupId, selectedBotId, { skipDirtyCheck: true })
       : undefined;
     await Promise.all([detail, refreshRoleGlobalState()]);
   }
@@ -640,10 +695,12 @@ function RolesPage(props: { tab: RolesTab }) {
   async function handleSelectProfile(profileId: string): Promise<void> {
     const clean = profileId.trim();
     if (!isValidProfileId(clean)) return;
+    if (profileDirty && !await confirmDiscardUnsaved()) return;
     const serial = ++profileSelectSerial.current;
     setSelectedProfileId(clean);
     setSelectedProfileBotId(null);
     setProfileEditingContent('');
+    setProfileSavedContent('');
     setApplyStatus({ kind: 'idle' });
     setSelectedApplyGroupId(current => current ?? groups[0]?.chatId ?? null);
     const entries = await loadProfileEntries(clean);
@@ -654,11 +711,14 @@ function RolesPage(props: { tab: RolesTab }) {
 
   async function handleSelectProfileBot(botId: string): Promise<void> {
     if (!selectedProfileId) return;
+    if (profileDirty && !await confirmDiscardUnsaved()) return;
     const serial = ++profileSelectSerial.current;
     setSelectedProfileBotId(botId);
     const entry = await loadProfileEntry(selectedProfileId, botId);
     if (!alive.current || serial !== profileSelectSerial.current) return;
-    setProfileEditingContent(entry.content ?? '');
+    const content = entry.content ?? '';
+    setProfileEditingContent(content);
+    setProfileSavedContent(content);
     const entries = await loadProfileEntries(selectedProfileId);
     if (!alive.current || serial !== profileSelectSerial.current) return;
     setProfileEntries(entries);
@@ -699,8 +759,10 @@ function RolesPage(props: { tab: RolesTab }) {
     if (!selectedProfileId || !selectedProfileBotId) return;
     setProfileSaving(true);
     try {
-      const ok = await saveProfileEntry(selectedProfileId, selectedProfileBotId, profileEditingContent);
+      const savedContent = profileEditingContent;
+      const ok = await saveProfileEntry(selectedProfileId, selectedProfileBotId, savedContent);
       if (!alive.current) return;
+      if (ok) setProfileSavedContent(savedContent);
       const nextProfiles = await refreshProfiles();
       if (!alive.current) return;
       const entries = await loadProfileEntries(selectedProfileId);
@@ -721,6 +783,7 @@ function RolesPage(props: { tab: RolesTab }) {
       await deleteProfileEntry(selectedProfileId, selectedProfileBotId);
       if (!alive.current) return;
       setProfileEditingContent('');
+      setProfileSavedContent('');
       const nextProfiles = await refreshProfiles();
       if (!alive.current) return;
       const entries = await loadProfileEntries(selectedProfileId);
@@ -770,7 +833,6 @@ function RolesPage(props: { tab: RolesTab }) {
   const savingCurrentRole = roleSaving && roleSaveSerial.current === selectSerial.current;
   const roleSaveDisabled = roleSaving || roleDeleting || roleByteLen > MAX_ROLE_BYTES || editingContent.trim().length === 0;
   const profileSaveDisabled = profileSaving || profileByteLen > MAX_ROLE_BYTES || profileEditingContent.trim().length === 0;
-  const isProfiles = props.tab === 'profiles';
   const tabs = (
     <nav className="roles-subnav insight-tabs" role="tablist" aria-label={tr('roles.title')}>
       <a href="#/roles" className={`itab${isProfiles ? '' : ' on'}`} role="tab" aria-selected={!isProfiles}>{tr('roles.tabGroups')}</a>
