@@ -188,6 +188,122 @@ describe('SessionEnvEditor (bot scope)', () => {
   });
 });
 
+describe('SessionEnvEditor (set dialog)', () => {
+  const getSave = (v: TestRenderer.ReactTestRenderer) => v.root.findByProps({ 'data-action': 'submit-session-env' });
+  const submit = (v: TestRenderer.ReactTestRenderer) => act(async () => {
+    const form = v.root.find(n => n.type === 'form' && n.findAllByProps({ 'data-action': 'submit-session-env' }).length > 0);
+    form.props.onSubmit({ preventDefault() {} });
+  });
+  const puts = (fetcher: ReturnType<typeof stubFetch>) => fetcher.mock.calls
+    .filter(([, init]) => init?.method === 'PUT')
+    .map(([url, init]) => [url, JSON.parse(String(init?.body))]);
+
+  it.each(['bot', 'global'] as const)('does not save an untouched masked value in %s scope', async (kind) => {
+    const view = botView(false);
+    const fetcher = stubFetch({ ...view, scope: kind, rows: [{ ...view.rows[0], source: kind }] });
+    const scope = kind === 'bot' ? { kind, larkAppId: 'app_a' } : { kind };
+    const v = await render(React.createElement(SessionEnvEditor, { scope }));
+    act(() => button(row(v, 'ANTHROPIC_AUTH_TOKEN'), 'edit-session-env')[0]!.props.onClick());
+    expect(v.root.findByProps({ 'data-input': 'session-env-value' }).props.value).toBe('');
+    const disabled = getSave(v).props.disabled;
+    await submit(v);
+    expect(puts(fetcher)).toEqual([]);
+    expect(disabled).toBe(true);
+    act(() => v.unmount());
+  });
+
+  it.each([
+    ['a replacement value', 'replacement'],
+    ['an intentionally empty value', ''],
+  ])('saves %s after editing a masked value', async (_label, value) => {
+    const fetcher = stubFetch(botView(false));
+    const v = await render(React.createElement(SessionEnvEditor, { scope: { kind: 'bot', larkAppId: 'app_a' } }));
+    act(() => button(row(v, 'ANTHROPIC_AUTH_TOKEN'), 'edit-session-env')[0]!.props.onClick());
+    const textarea = v.root.findByProps({ 'data-input': 'session-env-value' });
+    act(() => textarea.props.onChange({ currentTarget: { value: 'replacement' } }));
+    if (value === '') act(() => textarea.props.onChange({ currentTarget: { value: '' } }));
+    expect(getSave(v).props.disabled).toBe(false);
+    await submit(v);
+    expect(puts(fetcher)).toEqual([
+      ['/api/bots/app_a/session-env', { ops: [{ op: 'set', key: 'ANTHROPIC_AUTH_TOKEN', value }] }],
+    ]);
+    act(() => v.unmount());
+  });
+
+  describe.each(['bot', 'global'] as const)('add variable in %s scope', (kind) => {
+    const scope = kind === 'bot' ? { kind, larkAppId: 'app_a' } : { kind };
+    const url = kind === 'bot' ? '/api/bots/app_a/session-env' : '/api/session-env';
+    const ownKey = 'ANTHROPIC_AUTH_TOKEN';
+    const inheritedKey = 'INHERITED_TOKEN';
+
+    async function openAddDialog(key: string) {
+      const view = botView(false);
+      const fetcher = stubFetch({
+        ...view,
+        scope: kind,
+        rows: [
+          { key: ownKey, state: 'set', source: kind, entry: 'set', value: '••••••9999', masked: true },
+          { key: inheritedKey, state: kind === 'bot' ? 'set' : 'inherited', source: kind === 'bot' ? 'global' : 'host', value: '••••••', masked: true },
+        ],
+      });
+      const v = await render(React.createElement(SessionEnvEditor, { scope }));
+      expect(shownRows(v)).toEqual([ownKey]);
+      act(() => v.root.findByProps({ 'data-input': 'session-env-filter' }).props.onChange({ currentTarget: { value: inheritedKey } }));
+      expect(shownRows(v)).toEqual([inheritedKey]);
+      act(() => v.root.findByProps({ 'data-action': 'add-session-env' }).props.onClick());
+      act(() => v.root.findByProps({ 'data-input': 'session-env-key' }).props.onChange({ currentTarget: { value: key } }));
+      return { v, fetcher, textarea: v.root.findByProps({ 'data-input': 'session-env-value' }) };
+    }
+
+    it('blocks saving an untouched value for a filtered-out same-layer masked key', async () => {
+      const { v, fetcher, textarea } = await openAddDialog(` ${ownKey} `);
+      const disabled = getSave(v).props.disabled;
+      const placeholder = textarea.props.placeholder;
+      await submit(v);
+      expect(puts(fetcher)).toEqual([]);
+      expect(disabled).toBe(true);
+      expect(placeholder).toBe(zh('sessionEnv.maskedValuePlaceholder'));
+      act(() => v.unmount());
+    });
+
+    it('blocks clearing a same-layer masked key after editing the value under a different name', async () => {
+      const { v, fetcher, textarea } = await openAddDialog('MY_VAR');
+      act(() => textarea.props.onChange({ currentTarget: { value: 'replacement' } }));
+      act(() => textarea.props.onChange({ currentTarget: { value: '' } }));
+      const keyInput = v.root.findByProps({ 'data-input': 'session-env-key' });
+      act(() => keyInput.props.onChange({ currentTarget: { value: ownKey } }));
+      const disabled = getSave(v).props.disabled;
+      await submit(v);
+      expect({ disabled, puts: puts(fetcher) }).toEqual({ disabled: true, puts: [] });
+      act(() => v.unmount());
+    });
+
+    it.each([
+      ['a replacement value', 'replacement'],
+      ['an intentionally empty value', ''],
+    ])('saves %s for a same-layer masked key after editing', async (_label, value) => {
+      const { v, fetcher, textarea } = await openAddDialog(` ${ownKey} `);
+      act(() => textarea.props.onChange({ currentTarget: { value: 'replacement' } }));
+      if (value === '') act(() => textarea.props.onChange({ currentTarget: { value: '' } }));
+      expect(getSave(v).props.disabled).toBe(false);
+      await submit(v);
+      expect(puts(fetcher)).toEqual([[url, { ops: [{ op: 'set', key: ownKey, value }] }]]);
+      act(() => v.unmount());
+    });
+
+    it.each([
+      ['a new key', 'MY_VAR'],
+      ['a masked key inherited from a lower layer', inheritedKey],
+    ])('saves an untouched empty value for %s', async (_label, key) => {
+      const { v, fetcher } = await openAddDialog(key);
+      expect(getSave(v).props.disabled).toBe(false);
+      await submit(v);
+      expect(puts(fetcher)).toEqual([[url, { ops: [{ op: 'set', key, value: '' }] }]]);
+      act(() => v.unmount());
+    });
+  });
+});
+
 describe('SessionEnvEditor (global scope)', () => {
   it('shows only the global entries and keeps both tmux server tables collapsed until opened', async () => {
     stubFetch({

@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -7,10 +7,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BotConfig } from '../src/bot-registry.js';
 import { ANALYZER_TIMEOUT_MS, analyzerFor, currentBotCliUnavailableReason, supportsCurrentBotCli } from '../src/services/oncall-improvement/analyzer.js';
 
-const deps = vi.hoisted(() => ({ spawn: vi.fn(), locate: vi.fn(), managedSettings: [] as string[] }));
-vi.mock('node:child_process', async importOriginal => ({
-  ...await importOriginal<typeof import('node:child_process')>(), spawn: deps.spawn,
-}));
+const deps = vi.hoisted(() => ({ spawn: vi.fn(), security: vi.fn(), locate: vi.fn(), managedSettings: [] as string[] }));
+vi.mock('node:child_process', async importOriginal => {
+  const original = await importOriginal<typeof import('node:child_process')>();
+  return { ...original, spawn: deps.spawn,
+    spawnSync: (file: string, ...args: unknown[]) => file === '/usr/bin/security'
+      ? deps.security(...args) : Reflect.apply(original.spawnSync, undefined, [file, ...args]) };
+});
 vi.mock('../src/services/cli-credential-source.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/services/cli-credential-source.js')>(),
   CLAUDE_MANAGED_SETTINGS_PATHS: deps.managedSettings,
@@ -193,7 +196,7 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
   it('reports the unsupported platform before checking the executable', () => {
     const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
     try {
-      Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
+      Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
       expect(currentBotCliUnavailableReason(fixture('codex'), reviewDataDir)).toBe('isolated_cli_platform');
       expect(() => analyzerFor(settings, fixture('codex'), reviewDataDir)).toThrow('isolated_cli_platform');
     } finally { Object.defineProperty(process, 'platform', platform); }
@@ -497,5 +500,91 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     await expect(analyzerFor({ kind: 'isolated-cli' }, fixture('codex'), root).analyze('Review', 'fixture evidence', signal))
       .resolves.toBe(answer);
     expect(deps.spawn.mock.calls[1]![1]).not.toContain('--model=fixture-model');
+  });
+});
+
+describe('macOS current Bot analyzer', () => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+
+  beforeEach(() => {
+    Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
+    const native = Buffer.alloc(8192);
+    native.writeUInt32BE(0xcffaedfe);
+    writeFileSync(binary, native);
+    deps.security.mockReset();
+  });
+  afterEach(() => Object.defineProperty(process, 'platform', platform));
+
+  it('looks up the Bot default Claude service and account in its effective home', async () => {
+    const home = join(root, 'bot-home');
+    const user = 'bot-review';
+    const token = 'sk-ant-oat01-bot-account';
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    const bot = fixture('claude-code', { cliConfigDir: undefined, env: { HOME: home, USER: user } });
+    deps.security.mockReturnValue({ status: 0, stdout: Buffer.from(JSON.stringify({
+      claudeAiOauth: { expiresAt: Date.now() + 360_000, accessToken: token },
+    })) });
+    deps.spawn.mockReturnValueOnce(childReturning(claudeHelp).child).mockReturnValueOnce(childReturning(claudeAnswer).child);
+
+    expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBeUndefined();
+    expect(deps.security).toHaveBeenNthCalledWith(1,
+      ['find-generic-password', '-s', 'Claude Code-credentials', '-a', user],
+      expect.objectContaining({ env: expect.objectContaining({ HOME: home, USER: user }) }));
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'fixture evidence', signal)).resolves.toBe(answer);
+    expect(deps.security).toHaveBeenNthCalledWith(2,
+      ['find-generic-password', '-s', 'Claude Code-credentials', '-a', user, '-w'],
+      expect.objectContaining({ env: expect.objectContaining({ HOME: home, USER: user }) }));
+    expect(deps.spawn.mock.calls[1]?.[2].env).toMatchObject({ CLAUDE_CODE_OAUTH_TOKEN: token });
+  });
+
+  it.each([
+    { status: 1 },
+    { status: 36 },
+    { status: null, error: new Error('ETIMEDOUT') },
+  ])('rejects an unreadable Claude Keychain entry even with a usable profile file (%j)', async result => {
+    const bot = fixture('claude-code');
+    deps.security.mockReturnValue(result);
+    expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBe('isolated_cli_login_required');
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'fixture evidence', signal))
+      .rejects.toThrow('isolated_cli_login_required');
+    expect(deps.spawn).not.toHaveBeenCalled();
+  });
+
+  it('uses the Claude profile file when the Keychain item is absent', async () => {
+    const bot = fixture('claude-code');
+    deps.security.mockReturnValue({ status: 44 });
+    deps.spawn.mockReturnValueOnce(childReturning(claudeHelp).child).mockReturnValueOnce(childReturning(claudeAnswer).child);
+
+    expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBeUndefined();
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'fixture evidence', signal)).resolves.toBe(answer);
+    expect(deps.spawn.mock.calls[1]?.[2].env).toMatchObject({ CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-fixture' });
+  });
+
+  it('uses the effective Codex API key in the isolated default-provider profile', async () => {
+    const key = 'fixture-effective-api-key';
+    const bot = fixture('codex', { sandbox: 'off', env: { CODEX_HOME: profile, OPENAI_API_KEY: key } });
+    let launch: { auth: unknown; env: NodeJS.ProcessEnv; profile: string } | undefined;
+    deps.spawn.mockImplementationOnce((_file, _args, { env }) => {
+      launch = { auth: JSON.parse(readFileSync(join(env.CODEX_HOME, 'auth.json'), 'utf8')), env, profile: env.CODEX_HOME };
+      return childReturning('invalid model catalog').child;
+    });
+
+    expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBeUndefined();
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'fixture evidence', signal)).rejects.toBeInstanceOf(SyntaxError);
+    expect(launch?.auth).toMatchObject({ auth_mode: 'apikey', OPENAI_API_KEY: key });
+    expect(launch?.env).not.toHaveProperty('OPENAI_API_KEY');
+    expect(launch?.profile).not.toBe(profile);
+  });
+
+  it.each([
+    { auth_mode: 'apikey', OPENAI_API_KEY: 'fixture-stored-key' },
+    { auth_mode: 'chatgpt', tokens: { access_token: 'fixture-access', id_token: 'fixture-id' } },
+  ])('rejects a Codex environment key that conflicts with the stored login (%j)', async stored => {
+    writeFileSync(join(profile, 'auth.json'), JSON.stringify(stored));
+    const bot = fixture('codex', { sandbox: 'off', env: { CODEX_HOME: profile, OPENAI_API_KEY: 'fixture-env-key' } });
+    expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBe('isolated_cli_login_conflict');
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'fixture evidence', signal))
+      .rejects.toThrow('isolated_cli_login_conflict');
+    expect(deps.spawn).not.toHaveBeenCalled();
   });
 });
