@@ -705,8 +705,10 @@ const ENDPOINT_BARE_PART = [
   '(?:',
   // bracketed IPv6, including dotted mapped form and optional zone
   '\\[[0-9a-fA-F:.]+(?:%[\\w.-]+)?\\]',
-  // plain IPv4, optionally with the root trailing dot (`192.168.1.1.`)
-  '|(?:\\d{1,3}\\.){3}\\d{1,3}(?!\\d)\\.?',
+  // plain IPv4, optionally with the root trailing dot (`192.168.1.1.`). The
+  // trailing boundary rejects `10.0.0.2.evil.com` (the dot starts another
+  // label) while still allowing `10.0.0.2.:80` / `10.0.0.2.` at an end.
+  '|(?:\\d{1,3}\\.){3}\\d{1,3}(?!\\d)\\.?(?![A-Za-z0-9.-])',
   // localhost / home.arpa as bare names, or a host under a definitive local
   // suffix. The optional root dot (`localhost.`, `build.localhost.`) is consumed;
   // the boundary stops `local` matching inside `localhost` and `home.arpa`

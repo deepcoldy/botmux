@@ -862,6 +862,7 @@ describe('R3 review regressions: protocol-relative URLs, root-dot FQDNs, linear 
     for (const text of [
       'localhost.evil.com/x',
       'home.arpa.evil.com',
+      '10.0.0.2.evil.com/path',
       'http://localhost.evil.com/',
       '//8.8.8.8/x',
       '//[2001:db8::1]/',
@@ -870,17 +871,46 @@ describe('R3 review regressions: protocol-relative URLs, root-dot FQDNs, linear 
     }
   });
 
+  it('redacts a bare private IPv4 root dot but not an IP-looking public FQDN in a card', () => {
+    const hidden = buildTurnFailedCard({
+      rootId: 'om_root',
+      sessionId: 'sess-r3b-0001',
+      cliId: 'claude-code',
+      cliName: 'Claude',
+      status: 'failed',
+      errorCode: 'cli_exit',
+      reason: 'connect 10.0.0.2.:80/p?viewToken=R3BTOKEN0123456789 now',
+      hideLocalAddresses: true,
+      locale: 'en',
+    });
+    expect(extractMarkdown(hidden)).not.toContain('10.0.0.2');
+    expect(hidden).not.toContain('R3BTOKEN0123456789');
+
+    const kept = buildTurnFailedCard({
+      rootId: 'om_root',
+      sessionId: 'sess-r3b-0002',
+      cliId: 'claude-code',
+      cliName: 'Claude',
+      status: 'failed',
+      errorCode: 'cli_exit',
+      reason: 'see 10.0.0.2.evil.com/path',
+      hideLocalAddresses: true,
+      locale: 'en',
+    });
+    expect(extractMarkdown(kept)).toContain('10.0.0.2.evil.com');
+  });
+
   it('handles a very long run of unmatched trailing brackets in linear time', () => {
-    // Regression guard for the O(n²) per-character core rescan: 40k `)` after a
-    // private URL used to take ~9-13s and could block the daemon before truncation.
-    const input = `http://10.0.0.1/x?viewToken=${TOK}` + ')'.repeat(40_000);
+    // Regression guard for the O(n²) per-character core rescan. At 160k `)` the
+    // quadratic implementation takes ~75-145s while the linear one is ~20ms, so
+    // the wide bound still bites the regression on both Node and Bun without
+    // relying on a tight timing margin (40k/5s could false-green on Node).
+    const input = `http://10.0.0.1/x?viewToken=${TOK}` + ')'.repeat(160_000);
     const started = performance.now();
     const out = redactLocalEndpointSpans(input, '[internal]');
     const elapsed = performance.now() - started;
     expect(out).not.toContain('10.0.0.1');
     expect(out).not.toContain(TOK);
-    // The linear implementation is single-digit milliseconds; the loose bound
-    // only fails if the quadratic rescan regresses (old code exceeded 9s).
-    expect(elapsed).toBeLessThan(5000);
-  });
+    expect(elapsed).toBeLessThan(15_000);
+  }, 60_000);
 });
