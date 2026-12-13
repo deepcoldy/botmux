@@ -5687,27 +5687,13 @@ export async function resumeSession(
   // may bring back an older resident; keep the registry pointing at it so
   // /dismiss sees the live resident. No-op for chats that are not session groups.
   if (scope === 'chat' && isSessionGroup(session.chatId)) touchSessionGroup(session.chatId, sessionId);
-  // Flip connected dashboards back to active for every recovery path (close
-  // card, /resume, /adopt <id>, HTTP, durable control). `null`, not undefined,
-  // so the SSE patch actually clears closedAt. Idempotent with callers that
-  // also publish. The startup restore-failure marker is boot-local diagnostic
-  // state: a successful resume means the row is live again, so clear the
-  // server Set and explicitly null the client field (shallow patch merge would
-  // otherwise retain restoreFailed:true and show the failure on the active row).
-  setDashboardRestoreFailure(sessionId, false);
-  dashboardEventBus.publish({
-    type: 'session.update',
-    body: {
-      sessionId,
-      patch: {
-        status: 'active',
-        closedAt: null,
-        restoreFailed: null,
-        queuedActivationPending: null,
-        queuedActivationTailCount: null,
-      },
-    },
-  });
+  // Upsert the full live row on connected dashboards for every recovery path
+  // (close card, /resume, /adopt <id>, HTTP, durable control). A partial patch
+  // would keep fields from the closed row (closedAt-based lastMessageAt, missing
+  // lastTurn, stale workerPid), and a resume that has not started a worker must
+  // show as dormant like the snapshot instead of busy. announceSessionRow also
+  // clears the boot-local restore-failure marker.
+  announceSessionRow(ds);
   return {
     ok: true,
     ds,
