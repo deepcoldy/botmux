@@ -204,6 +204,61 @@ describe('dashboard-session revocation outbox done-row retention GC (#4627)', ()
     expect(reCreated?.status).toBe('pending');
   });
 
+  it('bases done-row retention on updatedAt (completion time), not the older createdAt of a long-pending intent', async () => {
+    let nowMs = 1_750_000_000_000;
+    const store = createRealStore(() => nowMs);
+
+    // An intent that stayed pending for 10 days before the sid/tok revocation
+    // finally published and the row was marked done one hour ago. Retention must
+    // run from the completion (updatedAt), so the post-done safety window is the
+    // full grace even though createdAt is already far older than the grace.
+    const sidLongPending = 'sid-long-pending-updated-basis';
+    const createdAt = nowMs - 10 * 24 * 60 * 60_000;
+    const doneAt = nowMs - 60 * 60_000;
+    await seedAux(
+      store,
+      durableDashboardSessionOutboxKey(sidLongPending),
+      validOutboxEnvelope({
+        authSessionId: sidLongPending,
+        status: 'done',
+        createdAt,
+        updatedAt: doneAt,
+      }),
+    );
+
+    // Positive control: a done row whose updatedAt is already past grace is deleted.
+    const sidControl = 'sid-updated-basis-control';
+    const expiredAt = nowMs - DASHBOARD_SESSION_OUTBOX_RETENTION_GRACE_MS - 60_000;
+    await seedAux(
+      store,
+      durableDashboardSessionOutboxKey(sidControl),
+      validOutboxEnvelope({
+        authSessionId: sidControl,
+        status: 'done',
+        createdAt: expiredAt,
+        updatedAt: expiredAt,
+      }),
+    );
+
+    const gc = createDurableAuxiliaryGc({ store, ownerId: 'gc-updated-basis', now: () => nowMs });
+    const passFresh = await gc.sweepOnce();
+    expect(passFresh.byNamespace['dashboard-session-outbox']).toEqual({
+      scanned: 2,
+      deleted: 1,
+      skippedLive: 1,
+      skippedConflict: 0,
+      skippedOccupied: 0,
+    });
+    expect(await store.readAuxiliaryState(durableDashboardSessionOutboxKey(sidLongPending))).toBeDefined();
+    expect(await store.readAuxiliaryState(durableDashboardSessionOutboxKey(sidControl))).toBeUndefined();
+
+    // Once updatedAt itself crosses the grace boundary, the row is removed.
+    nowMs = doneAt + DASHBOARD_SESSION_OUTBOX_RETENTION_GRACE_MS + 1;
+    const passOld = await gc.sweepOnce();
+    expect(passOld.byNamespace['dashboard-session-outbox']?.deleted).toBe(1);
+    expect(await store.readAuxiliaryState(durableDashboardSessionOutboxKey(sidLongPending))).toBeUndefined();
+  });
+
   it('NEVER deletes pending outbox rows regardless of age and preserves peer fail-closed revocation signal', async () => {
     let nowMs = 1_750_000_000_000;
     const store = createRealStore(() => nowMs);
