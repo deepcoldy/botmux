@@ -13,6 +13,8 @@ export interface ScheduleResultDelivery {
 /** Internal execution target, never a Lark chat or a recipient. */
 export const SCHEDULE_PRIVATE_CHAT_ID = 'schedule-private';
 
+export type ScheduleResultTarget = { kind: 'user' | 'chat'; id: string };
+
 export function privateScheduleExecutionAnchor(taskId: string, position: ScheduleExecutionPosition, turnId: string): string {
   if (parseScheduledTurnId(turnId) !== taskId || position === 'topic') throw new Error('schedule_private_turn_invalid');
   return position === 'new-topic'

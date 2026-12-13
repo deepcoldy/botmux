@@ -12,6 +12,7 @@ import { sendScheduledResult } from '../src/core/schedule-result-delivery.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import * as atomicWrite from '../src/utils/atomic-write.js';
 import { __resetP2pForceTopicRootsForTest, isP2pForceTopicRoot } from '../src/services/p2p-force-topic-store.js';
+import { recordScheduledSessionRun, settleScheduledSend } from '../src/core/scheduled-send.js';
 
 const TURN = 'schedule:abcdef12:00000000-0000-4000-8000-000000000001';
 function session(position: 'new-topic' | 'task' = 'task'): Session {
@@ -142,5 +143,30 @@ describe('private result adversarial persistence review', () => {
     expect(vi.mocked(replyMessage).mock.calls.map(call => [call[1], call[2], call[4]])).toEqual([
       ['om_private_root', 'first', true], ['om_private_root', 'second', true], ['om_private_root', 'last', true],
     ]);
+  });
+
+  it('settles a fully delivered private fan-out as delivered instead of protected unknown', async () => {
+    const s = session('task');
+    s.scheduledRun!.resultDelivery = { users: ['ou_a', 'ou_b'], chats: [], position: 'top-level' } as any;
+    recordScheduledSessionRun(s, s.scheduledRun!);
+    await sendScheduledResult(s, TURN, 'answer', 'text', 'stable');
+    const settlement = settleScheduledSend(directory, s, TURN);
+    expect(settlement).toMatchObject({ state: 'delivered' });
+  });
+
+  it('does not classify a virtual-chat private turn with no receipts as uncertain failure', async () => {
+    const s = session('task');
+    recordScheduledSessionRun(s, s.scheduledRun!);
+    const settlement = settleScheduledSend(directory, s, TURN);
+    expect(settlement.state).not.toBe('failed');
+    expect(settlement).not.toMatchObject({ errorCode: 'schedule_send_unknown' });
+  });
+
+  it('keeps one physical send per recipient when a retry mints a fresh transport uuid', async () => {
+    const s = session('task');
+    s.scheduledRun!.resultDelivery = { users: ['ou_a'], chats: [], position: 'top-level' } as any;
+    await sendScheduledResult(s, TURN, 'same answer', 'text', 'uuid-one');
+    await sendScheduledResult(structuredClone(s), TURN, 'same answer', 'text', 'uuid-two');
+    expect(sendUserMessage).toHaveBeenCalledTimes(1);
   });
 });

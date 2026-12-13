@@ -914,3 +914,31 @@ describe('message trigger updates through the managed route', () => {
     expect(await h.run()).toMatchObject({ status: 400, value: { error: 'invalid_message_trigger_senders' } });
   });
 });
+
+describe('resultDelivery updates through the managed route', () => {
+  const resultBody = (h: ReturnType<typeof harness>, resultDelivery: unknown) => {
+    h.scope.readJsonBody = async () => ({ sessionId: 's1', originCapability: 'c'.repeat(64),
+      originTurnId: 'om_human', action: 'update', id: 'a1b2c3d4', resultDelivery });
+  };
+
+  it.each([
+    ['private users', { users: ['ou_victim'], chats: [] }],
+    ['extra chats', { users: [], chats: ['oc_victim_group'] }],
+    ['a clear', null],
+  ])('refuses a talker owner changing resultDelivery (%s)', async (_label, resultDelivery) => {
+    const h = talkerOwnerHarness('update');
+    resultBody(h, resultDelivery);
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_scope_invalid' } });
+    expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
+  });
+
+  it('lets an administrator set resultDelivery', async () => {
+    const h = harness('update');
+    h.record.kind = 'direct';
+    h.record.task.enabled = true;
+    resultBody(h, { users: ['ou_recipient'], chats: [] });
+    expect((await h.run()).status).toBe(200);
+    expect(h.scope.applyManagedScheduleUpdate).toHaveBeenCalledWith('a1b2c3d4', 'cli_target',
+      { resultDelivery: { users: ['ou_recipient'], chats: [] } });
+  });
+});

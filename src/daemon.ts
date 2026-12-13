@@ -13331,6 +13331,14 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
     // precondition is kept and rebound to the edited task input.
     const parsedUpdate = readManagedScheduleUpdate(body);
     if (!parsedUpdate.ok) return jsonRes(res, 400, { ok: false, error: parsedUpdate.error });
+    // The create route applies talkerScheduleScopeError; the update verb must
+    // enforce the same boundary so a talker cannot first create an ordinary
+    // task and then inject private users / extra result chats (which route
+    // output outside the source conversation). Administrators and the trusted
+    // host keep the full field set.
+    if (currentHumanTalkerOwner && parsedUpdate.updates.resultDelivery !== undefined) {
+      return jsonRes(res, 403, { ok: false, error: 'schedule_talker_scope_invalid' });
+    }
     const result = applyManagedScheduleUpdate(id, appId, parsedUpdate.updates);
     return result.ok
       ? jsonRes(res, 200, { ok: true, task: result.task })

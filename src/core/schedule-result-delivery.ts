@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import type { Session } from '../types.js';
 import { config } from '../config.js';
 import { sendMessage, sendUserMessage, replyMessage, getMessageChatId } from '../im/lark/client.js';
@@ -10,6 +9,7 @@ import { scheduledSessionRun } from './scheduled-send.js';
 import { scheduledExecutionAnchorTurnId } from './schedule-execution-target.js';
 import { parseScheduledTurnId } from './scheduled-turn-id.js';
 import { normalizeScheduleResultDelivery } from './schedule-result-targets.js';
+import { scheduleResultTargetTurnId } from './schedule-result-ledger-key.js';
 import { classifyStreamingCardPostError } from './streaming-card-post-slot.js';
 
 type ResultSession = Pick<Session, 'sessionId' | 'larkAppId' | 'chatId' | 'scheduledRun' | 'scheduledRuns' | 'scheduledResultRouting'>;
@@ -48,11 +48,16 @@ export async function sendScheduledResult(session: ResultSession, turnId: string
   const receipts: string[] = [];
   try {
     for (const target of targets) {
-      const identity = JSON.stringify([turnId, uuid ?? null, msgType, content, target]);
-      const digest = createHash('sha256').update(identity).digest('hex');
+      // The fence identity excludes the transport uuid: that is a provider
+      // idempotency value minted per destination inside the ledger, and a
+      // retry that supplies a fresh uuid must still hit the same receipt.
+      // Content stays in the key so distinct outputs in one turn (progress +
+      // final) are separate publications.
+      const identity = JSON.stringify([turnId, msgType, content, target]);
+      const targetTurnId = scheduleResultTargetTurnId(turnId, target, identity);
       try {
         const result = await ledger.execute({ larkAppId: session.larkAppId, sessionId: session.sessionId,
-          turnId: `schedule-result:${digest}` }, 'final', identity, async providerUuid => {
+          turnId: targetTurnId }, 'final', identity, async providerUuid => {
           // Recheck even after waiting on the per-destination ledger/transport gate.
           const options = { beforeWrite };
           if (target.kind === 'user' && route.position && route.position !== 'top-level') {
