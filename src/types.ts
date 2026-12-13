@@ -1579,6 +1579,9 @@ export interface Session {
     effort: import('./services/qoder-model-catalog.js').QoderReasoningEffort;
     model?: string;
   };
+  /** Latest explicit Qoder permission mode (`default` | `acceptEdits` | `auto` | `dontAsk` | `yolo`).
+   *  Persisted across restarts/crash recoveries (subject to `disableCliBypass`, which blocks `yolo`). */
+  qoderMode?: import('./services/qoder-acp.js').QoderAcpModeId;
   /** Last explicit preference edit, only recorded while terminal writeback is enabled. */
   terminalEffortPreferenceEdit?: { atMs: number; source: 'explicit' | 'terminal'; requestedAtMs?: number; enableEpoch?: number; nativeSessionId?: string; nativeModel?: string; nativeEffort?: string; nativeSnapshotHash?: string };
   /** Codex service tier frozen at session creation; legacy missing means inherit. */
@@ -2715,6 +2718,19 @@ export interface QoderConfigResult {
   observedReasoningEffort?: string | null;
 }
 
+export interface QoderModeResult {
+  status: 'applied' | 'future_only' | 'invalid' | 'unavailable' | 'error' | 'superseded';
+  mode?: import('./services/qoder-acp.js').QoderAcpModeId;
+  choices?: string[];
+  reason?: string;
+  /** Terminal outcome for an earlier future_only acknowledgement. */
+  deferredFinal?: true;
+  /** Whether the pre-switch mode was actually restored after a rejection/cancellation. */
+  rollback?: 'succeeded' | 'failed';
+  /** Observed mode after the operation/compensation, including failures. */
+  observedMode?: string;
+}
+
 /** Messages sent from Daemon to Worker */
 type DaemonToWorkerBase =
   | ({ type: 'internal_parent_park' } & import('./core/internal-parent-park-control.js').InternalParkControlRequest)
@@ -2753,6 +2769,7 @@ type DaemonToWorkerBase =
   | { type: 'qoder_effort'; requestId: string; effort: string; awaitApply?: boolean }
   | { type: 'qoder_control_cancel'; requestId: string }
   | { type: 'qoder_config'; requestId: string; model?: string; effort?: string; effortOptional?: boolean }
+  | { type: 'qoder_mode'; requestId: string; mode: import('./services/qoder-acp.js').QoderAcpModeId; awaitApply?: boolean }
   | { type: 'codex_app_guide_queue'; requestId: string; generation: string; turnEpoch: number; tailId: string }
   | { type: 'codex_app_interrupt'; requestId: string; generation: string; turnEpoch: number }
   | { type: 'worker_ipc_probe' }
@@ -3166,6 +3183,7 @@ export type WorkerToDaemonBase =
   | { type: 'atomcode_session_info'; nativeSessionId: string; info: import('./services/atomcode-acp.js').AtomcodeAcpSessionInfo }
   | ({ type: 'qoder_effort_result'; requestId: string } & CodexAppEffortResult)
   | ({ type: 'qoder_config_result'; requestId: string } & QoderConfigResult)
+  | ({ type: 'qoder_mode_result'; requestId: string } & QoderModeResult)
   | { type: 'qoder_usage_update'; nativeSessionId: string; usage: import('./services/qoder-acp.js').QoderAcpUsageUpdate }
   | { type: 'qoder_session_info'; nativeSessionId: string; info: import('./services/qoder-acp.js').QoderAcpSessionInfo }
   | { type: 'qoder_available_commands'; nativeSessionId: string; commands: import('./services/qoder-live-notifications.js').QoderAvailableCommandSummary[] }

@@ -20995,6 +20995,178 @@ function cancelQoderControlRequest(worker: NonNullable<DaemonSession['worker']>,
   try { worker.send({ type: 'qoder_control_cancel', requestId } satisfies DaemonToWorker); } catch { /* timeout receipt remains local */ }
 }
 
+type QoderDeferredModeResultCallback = (result: import('../types.js').QoderModeResult) => void | Promise<void>;
+
+const QODER_VALID_PERMISSION_MODES = new Set<string>(['default', 'acceptEdits', 'auto', 'dontAsk', 'yolo']);
+const restoredQoderModeByWorker = new WeakMap<ChildProcess, number>();
+const qoderModeRestoreInFlightByWorker = new WeakMap<ChildProcess, {
+  workerGeneration: number;
+  cliGeneration: number;
+}>();
+const pendingQoderModeRestoreByWorker = new WeakMap<ChildProcess, {
+  attemptId: string;
+  workerGeneration: number;
+  cliGeneration: number;
+}>();
+
+export function isQoderBypassBlocked(ds: DaemonSession, botCfg?: { disableCliBypass?: boolean }): boolean {
+  if (ds.initConfig?.disableCliBypass === true) return true;
+  if (botCfg?.disableCliBypass === true) return true;
+  try {
+    return getBot(ds.larkAppId).config.disableCliBypass === true;
+  } catch {
+    return false;
+  }
+}
+
+function publishQoderRuntimeModeUpdate(ds: DaemonSession, rawMode: string | undefined): void {
+  const runtimeMode = rawMode !== undefined ? sanitizeQoderRuntimeMode(rawMode) : undefined;
+  if (!runtimeMode || ds.activeRuntimeMode === runtimeMode) return;
+  ds.activeRuntimeMode = runtimeMode;
+  try {
+    dashboardEventBus.publish({
+      type: 'session.update',
+      body: {
+        sessionId: ds.session.sessionId,
+        patch: { runtimeMode },
+      },
+    });
+  } catch { /* best-effort live SSE runtime mode patch */ }
+}
+
+function watchQoderDeferredModeResult(
+  ds: DaemonSession,
+  worker: NonNullable<DaemonSession['worker']>,
+  requestId: string,
+  generation: number | undefined,
+  nativeId: string | undefined,
+  canApply: () => boolean,
+  onResult?: QoderDeferredModeResultCallback,
+): void {
+  let done = false;
+  const cleanup = (): void => {
+    if (done) return;
+    done = true;
+    worker.off('message', onMessage);
+    worker.off('exit', onExit);
+    worker.off('disconnect', onExit);
+  };
+  const onExit = (): void => {
+    if (done) return;
+    cleanup();
+    notify({
+      status: 'error', deferredFinal: true,
+      reason: 'Qoder worker exited before deferred mode switch settled.',
+    });
+  };
+  const notify = (result: import('../types.js').QoderModeResult): void => {
+    if (onResult) {
+      void Promise.resolve().then(() => onResult(result)).catch(error => {
+        logger.warn(`[${tag(ds)}] Qoder deferred mode notification failed: ${String(error)}`);
+      });
+    } else if (result.status !== 'applied' && result.status !== 'superseded' && effortAuthorityAllowed(canApply)) {
+      logger.warn(`[${tag(ds)}] Qoder deferred mode switch ended as ${result.status}: ${result.reason ?? 'no detail'}`);
+    }
+  };
+  const onMessage = (msg: WorkerToDaemon): void => {
+    if (msg.type !== 'qoder_mode_result' || msg.requestId !== requestId || msg.deferredFinal !== true) return;
+    if (ds.worker !== worker || ds.workerGeneration !== generation
+      || (nativeId !== undefined && ds.session.cliSessionId !== nativeId)
+      || ds.session.status !== 'active' || isSharedAdoptSession(ds) || isSessionRestartInFlight(ds)) {
+      cleanup();
+      notify({ status: 'error', deferredFinal: true, reason: 'Qoder session changed before deferred mode switch settled.' });
+      return;
+    }
+    cleanup();
+    if (msg.status === 'superseded') {
+      notify(msg);
+      return;
+    }
+    publishQoderRuntimeModeUpdate(ds, msg.observedMode ?? msg.mode);
+    try { scheduleActiveRuntimePatch(ds); } catch { /* cosmetic refresh */ }
+    notify(msg);
+  };
+  worker.on('message', onMessage);
+  worker.once('exit', onExit);
+  worker.once('disconnect', onExit);
+}
+
+export function restorePersistedQoderModeIfNeeded(
+  ds: DaemonSession,
+  botCfg: { disableCliBypass?: boolean } | undefined,
+  worker: ChildProcess,
+  workerGeneration: number,
+  cliGeneration = 0,
+): Promise<import('../types.js').QoderModeResult | undefined> {
+  const effectiveCli = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
+  const persistedMode = effectiveCli === 'qodercli' ? ds.session.qoderMode : undefined;
+  if (!persistedMode || !QODER_VALID_PERMISSION_MODES.has(persistedMode) || isSharedAdoptSession(ds) || isRemoteBackendSession(ds)) {
+    return Promise.resolve(undefined);
+  }
+  if (restoredQoderModeByWorker.get(worker) === cliGeneration) {
+    return Promise.resolve(undefined);
+  }
+  const existingInFlight = qoderModeRestoreInFlightByWorker.get(worker);
+  if (existingInFlight?.workerGeneration === workerGeneration && existingInFlight.cliGeneration === cliGeneration) {
+    return Promise.resolve(undefined);
+  }
+  // A newer CLI generation supersedes an older restore. Identity checks below
+  // prevent the old completion from clearing or marking the newer generation.
+  if (existingInFlight) qoderModeRestoreInFlightByWorker.delete(worker);
+  if (persistedMode === 'yolo' && isQoderBypassBlocked(ds, botCfg)) {
+    // A policy refusal is terminal for this generation: do not repeatedly warn
+    // on every ready, and never turn a later ready into an implicit yolo grant.
+    restoredQoderModeByWorker.set(worker, cliGeneration);
+    logger.warn(`[${tag(ds)}] Skipped restoring persisted Qoder mode 'yolo' because disableCliBypass is enabled`);
+    return Promise.resolve(undefined);
+  }
+  if (ds.activeRuntimeMode === persistedMode) {
+    restoredQoderModeByWorker.set(worker, cliGeneration);
+    return Promise.resolve(undefined);
+  }
+
+  const inFlight = { workerGeneration, cliGeneration };
+  qoderModeRestoreInFlightByWorker.set(worker, inFlight);
+  const settleRestore = (res: import('../types.js').QoderModeResult): void => {
+    if (qoderModeRestoreInFlightByWorker.get(worker) !== inFlight) return;
+    if (res.status === 'future_only') return;
+    if (res.status === 'applied'
+      && ds.worker === worker
+      && ds.workerGeneration === workerGeneration
+      && ds.session.qoderMode === persistedMode) {
+      restoredQoderModeByWorker.set(worker, cliGeneration);
+    }
+    // Immediate/deferred failures and supersession release only the in-flight
+    // gate. The next same-generation prompt_ready may retry; a stale completion
+    // does not mark a newer explicit mode choice as successfully restored.
+    qoderModeRestoreInFlightByWorker.delete(worker);
+  };
+  return updateQoderMode(
+    ds,
+    persistedMode,
+    undefined,
+    () => ds.worker === worker && ds.workerGeneration === workerGeneration && ds.session.status === 'active',
+    res => {
+      settleRestore(res);
+      if (res.status !== 'applied' && res.status !== 'superseded') {
+        logger.warn(`[${tag(ds)}] Failed deferred restore of Qoder mode '${persistedMode}': ${res.status}${res.reason ? ` (${res.reason})` : ''}`);
+      }
+    },
+  ).then(res => {
+    settleRestore(res);
+    if (res.status !== 'applied' && res.status !== 'future_only') {
+      logger.warn(`[${tag(ds)}] Failed to restore persisted Qoder mode '${persistedMode}': ${res.status}${res.reason ? ` (${res.reason})` : ''}`);
+    }
+    return res;
+  }).catch(err => {
+    if (qoderModeRestoreInFlightByWorker.get(worker) === inFlight) {
+      qoderModeRestoreInFlightByWorker.delete(worker);
+    }
+    logger.warn(`[${tag(ds)}] Error restoring persisted Qoder mode '${persistedMode}': ${err instanceof Error ? err.message : String(err)}`);
+    return undefined;
+  });
+}
+
 /** A native menu receipt saves a future-turn preference, never activeRuntime. */
 export function updateCodexCliEffort(
   ds: DaemonSession, effort: string, timeoutMs = 35_000, canApply: () => boolean = () => true, actor?: PinEffortActor,
@@ -21651,6 +21823,123 @@ export function updateQoderConfig(
             ...(patch.model !== undefined ? { model: patch.model } : {}),
             ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
             ...(patch.effortOptional ? { effortOptional: true } : {}),
+          } satisfies DaemonToWorker);
+        } catch {
+          finish({ status: 'error' });
+        }
+      })) {
+        finish({ status: 'unavailable' });
+      }
+    } catch {
+      finish({ status: 'error' });
+    }
+  });
+}
+
+/** Hot-switch Qoder CLI permission mode on a running ACP session without restarting the CLI. */
+export function updateQoderMode(
+  ds: DaemonSession,
+  mode: import('../services/qoder-acp.js').QoderAcpModeId,
+  timeoutMs = 35_000,
+  canApply: () => boolean = () => true,
+  onDeferredResult?: QoderDeferredModeResultCallback,
+  awaitApplyWhenCold = false,
+): Promise<import('../types.js').QoderModeResult> {
+  const worker = ds.worker;
+  if (isSharedAdoptSession(ds)) return Promise.resolve({ status: 'unavailable', reason: 'shared_adopt' });
+  if (isRemoteBackendSession(ds)) return Promise.resolve({ status: 'unavailable', reason: 'remote_backend' });
+  if (!QODER_VALID_PERMISSION_MODES.has(mode)) {
+    return Promise.resolve({
+      status: 'invalid',
+      choices: [...QODER_VALID_PERMISSION_MODES],
+      reason: `Unsupported Qoder permission mode: ${String(mode)}`,
+    });
+  }
+  if (mode === 'yolo' && isQoderBypassBlocked(ds)) {
+    return Promise.resolve({ status: 'invalid', reason: 'disable_cli_bypass' });
+  }
+  if ((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) !== 'qodercli'
+    || !worker || worker.killed || !ds.workerReady || !ds.cliReady
+    || ds.session.status !== 'active' || isSessionTransferring(ds)
+    || isSessionRestartInFlight(ds) || isSessionEffortChangeInFlight(ds) || !effortAuthorityAllowed(canApply)) {
+    return Promise.resolve({ status: 'unavailable' });
+  }
+  const generation = ds.workerGeneration;
+  const nativeId = ds.session.cliSessionId;
+  const previousQoderMode = ds.session.qoderMode;
+  pendingQoderConfig.add(ds);
+  const requestId = randomUUID();
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = (result: import('../types.js').QoderModeResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      worker.off('message', onMessage);
+      worker.off('exit', onExit);
+      worker.off('disconnect', onExit);
+      pendingQoderConfig.delete(ds);
+      resolve(result);
+    };
+    const onMessage = (msg: WorkerToDaemon): void => {
+      if (msg.type !== 'qoder_mode_result' || msg.requestId !== requestId) return;
+      if (ds.worker !== worker || ds.workerGeneration !== generation
+        || (nativeId !== undefined && ds.session.cliSessionId !== nativeId)
+        || ds.session.status !== 'active' || isSharedAdoptSession(ds) || isSessionRestartInFlight(ds)
+        || !effortAuthorityAllowed(canApply)) {
+        return finish({ status: 'error' });
+      }
+      if (msg.status !== 'future_only') {
+        publishQoderRuntimeModeUpdate(ds, msg.observedMode ?? msg.mode);
+        if (msg.rollback === 'failed' && msg.observedMode && QODER_VALID_PERMISSION_MODES.has(msg.observedMode)) {
+          const observedAsMode = msg.observedMode as import('../services/qoder-acp.js').QoderAcpModeId;
+          if (!(observedAsMode === 'yolo' && isQoderBypassBlocked(ds))) {
+            ds.session.qoderMode = observedAsMode;
+            try { sessionStore.updateSession(ds.session); }
+            catch { ds.session.qoderMode = previousQoderMode; }
+          }
+        }
+        try { scheduleActiveRuntimePatch(ds); } catch { /* ignore */ }
+      }
+      if (msg.status === 'applied' || msg.status === 'future_only') {
+        const effectiveMode = (msg.mode && QODER_VALID_PERMISSION_MODES.has(msg.mode)
+          ? msg.mode
+          : mode) as import('../services/qoder-acp.js').QoderAcpModeId;
+        ds.session.qoderMode = effectiveMode;
+        try {
+          sessionStore.updateSession(ds.session);
+        } catch {
+          ds.session.qoderMode = previousQoderMode;
+          return finish({ status: 'error', reason: 'mode_persist_failed' });
+        }
+        if (msg.status === 'applied') {
+          publishQoderRuntimeModeUpdate(ds, msg.observedMode ?? effectiveMode);
+          try { scheduleActiveRuntimePatch(ds); } catch { /* ignore */ }
+        } else {
+          watchQoderDeferredModeResult(ds, worker, requestId, generation, nativeId, canApply, onDeferredResult);
+        }
+      }
+      finish(msg);
+    };
+    const onExit = (): void => finish({ status: 'error' });
+    const timer = setTimeout(() => {
+      cancelQoderControlRequest(worker, requestId);
+      finish({ status: 'error' });
+    }, timeoutMs);
+    timer.unref?.();
+    worker.on('message', onMessage);
+    worker.once('exit', onExit);
+    worker.once('disconnect', onExit);
+    try {
+      if (!afterWorkerIpcBootstrap(worker, () => {
+        if (settled) return;
+        if (ds.worker !== worker || isSharedAdoptSession(ds)) return finish({ status: 'unavailable' });
+        try {
+          worker.send({
+            type: 'qoder_mode',
+            requestId,
+            mode,
+            ...(awaitApplyWhenCold ? { awaitApply: true } : {}),
           } satisfies DaemonToWorker);
         } catch {
           finish({ status: 'error' });
@@ -33782,6 +34071,24 @@ function setupWorkerHandlers(
         } catch (hookError) {
           logger.warn(`[${t}] cli-ready callback failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
         }
+        if (effectiveCliId === 'qodercli') {
+          const cliGeneration = msg.cliGeneration ?? 0;
+          const restartAttemptId = restartCoordinator.activeAttemptId(ds.session.sessionId);
+          if (restartAttemptId) {
+            // markPromptReady() publishes prompt_ready BEFORE restart_result.
+            // Defer until that correlated receipt lifts workerReady and closes
+            // the restart gate; calling updateQoderMode now would return
+            // unavailable after consuming the per-generation restore dedupe.
+            pendingQoderModeRestoreByWorker.set(worker, {
+              attemptId: restartAttemptId,
+              workerGeneration,
+              cliGeneration,
+            });
+          } else {
+            pendingQoderModeRestoreByWorker.delete(worker);
+            void restorePersistedQoderModeIfNeeded(ds, botCfg, worker, workerGeneration, cliGeneration);
+          }
+        }
         // Advisor note (bots.json claudeAdvisorButton): an `/advisor` sent from IM
         // or the card may have just run; its output line can trail this edge.
         if (botCfg.claudeAdvisorButton === true && sessionTakesCardCommands(ds)) {
@@ -34078,6 +34385,24 @@ function setupWorkerHandlers(
           if (ds.lastScreenStatus === 'interrupted' && !ds.cliStartupFailureReason) {
             ds.lastScreenStatus = 'idle';
             bumpStreamCardStatusRevision(ds);
+          }
+        }
+        const pendingQoderRestore = pendingQoderModeRestoreByWorker.get(worker);
+        if (restartSettled && pendingQoderRestore?.attemptId === msg.attemptId) {
+          pendingQoderModeRestoreByWorker.delete(worker);
+          if (effectiveStatus === 'succeeded'
+            && pendingQoderRestore.workerGeneration === workerGeneration
+            && ds.workerGeneration === workerGeneration) {
+            // The receipt is the authoritative edge that releases both fences
+            // which made the earlier prompt_ready restoration unavailable.
+            // Use the same restore path so disableCliBypass remains enforced.
+            void restorePersistedQoderModeIfNeeded(
+              ds,
+              botCfg,
+              worker,
+              workerGeneration,
+              pendingQoderRestore.cliGeneration,
+            );
           }
         }
         if (restartSettled && currentSettingsAttempt) {

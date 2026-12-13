@@ -2574,20 +2574,27 @@ export class QoderAcpSession {
     return !!this.connection?.isAlive();
   }
 
-  /** Return the pending desired model/effort applied on the next connection open. */
-  getDesiredConfig(): { model?: string; effort?: string } {
+  /** Return the pending desired model/effort/mode applied on the next connection open. */
+  getDesiredConfig(): { model?: string; effort?: string; modeId?: string } {
     return {
       ...(this.desiredModel !== undefined ? { model: this.desiredModel } : {}),
       ...(this.desiredEffort !== undefined ? { effort: this.desiredEffort } : {}),
+      ...(this.desiredModeId !== undefined ? { modeId: this.desiredModeId } : {}),
     };
   }
 
   /** Clear launch-time overrides before an authoritative cancellation/restart
    *  probe, so reconnect observes native state without replaying them. */
-  clearDesiredConfig(): void {
+  clearDesiredConfig(opts?: { mode?: boolean }): void {
     this.desiredModel = undefined;
     this.desiredEffort = undefined;
     this.desiredEffortOptional = true;
+    if (opts?.mode) this.desiredModeId = undefined;
+  }
+
+  /** Update or clear the pending desired permission mode for subsequent reconnects. */
+  setDesiredMode(modeId?: string): void {
+    this.desiredModeId = modeId?.trim() || undefined;
   }
 
   /** Eagerly open or resume the ACP connection and return the initial observed state. */

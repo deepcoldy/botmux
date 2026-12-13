@@ -212,6 +212,10 @@ step_model_switching = true
 
 Claude Code 等其它 CLI 的 `/effort` 仍按下面的透传规则处理。
 
+## Qoder CLI 会话内调整权限模式
+
+在已有的 Qoder CLI 会话中，发送 `/mode` 可查看当前权限模式；发送 `/mode <default|acceptEdits|auto|dontAsk|yolo>`（支持别名 `accept_edits`、`dont_ask`、`bypass_permissions`）可通过 ACP 零重启热切权限模式。当会话正忙或 ACP 尚未拉起时，切换会自动排队并在本轮结束后 / 下一轮开始前生效。若机器人或会话启用了 `disableCliBypass`，切换至 `yolo` 会被拦截。
+
 ## 🔀 透传给底层 CLI
 
 `/compact` `/model` `/clear` `/plugin` `/usage` `/new` `/context` `/cost` `/mcp` `/diff` `/code-review` `/security-review` `/review` `/btw` `/effort` `/fast` —— 字面送达底层 CLI，交给它的内置命令处理（Codex CLI / App 的 `/effort` 和 Codex App 的 `/btw` 例外，见上文）。
