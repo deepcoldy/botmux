@@ -51167,7 +51167,15 @@ async function spawnCliBody(
     // the plugin is switched off; a bare deletion would look like "no plugin"
     // and let the wrapped pane be reattached. The successful finalize below
     // replaces this with the fingerprint (or removes it for a plain launch).
-    if (!willReattachPersistent) markRuntimePluginStampPending(config.session.dataDir, cfg.sessionId);
+    // A plugin-enabled launch MUST persist provenance: if the sessions root is
+    // unusable it refuses here, before the wrapper pane is created, so the pane
+    // can never later be mistaken for a plain host pane. Plain launches skip the
+    // bookkeeping on an abnormal root instead of bricking relocated layouts.
+    if (!willReattachPersistent) {
+      markRuntimePluginStampPending(config.session.dataDir, cfg.sessionId, {
+        requireProvenance: runtimePlugin !== undefined,
+      });
+    }
     // A verified reattach (the runtime-plugin gate above matched the pane's
     // stamp) keeps the pane the hook already wrapped; nothing is launched.
     if (runtimePlugin !== undefined && !willReattachPersistent) {

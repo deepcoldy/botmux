@@ -411,8 +411,12 @@ function stampLeafName(sessionId: string): string {
  * A symlinked/non-directory `sessions` is the SHARED metadata root (other
  * sessions' env-policy stamps, manifests and transcripts live behind it), so we
  * must NOT unlink/replace it: doing so silently hides that state from its normal
- * path. Instead callers fail closed (write/pending throw, read returns
- * UNREADABLE / clear skips). A genuinely missing directory is created private.
+ * path. It is reported as `unsafe-root`; the read path returns UNREADABLE and
+ * forces a cold start, plain writes skip, and plugin-required pending writes
+ * throw (refuse before pane creation). A missing root is `missing`: the reader
+ * also treats it as UNREADABLE (the old stamp may be in a moved-away root),
+ * while `create=true` fresh launches create the directory. Only a leaf ENOENT
+ * after a successful pin of a real directory is genuine "no stamp".
  *
  * On Linux the returned `base` is `/proc/self/fd/<fd>`, so every subsequent
  * leaf open/unlink/rename/rm resolves through the pinned directory inode rather
@@ -519,6 +523,7 @@ function writePinnedAtomic(base: string, name: string, body: string): void {
     fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
     0o600,
   );
+  const unlinkTmp = () => { try { unlinkSync(tmpPath); } catch { /* best effort */ } };
   try {
     let off = 0;
     const buf = Buffer.from(body, 'utf8');
@@ -530,16 +535,23 @@ function writePinnedAtomic(base: string, name: string, body: string): void {
     try { fchmodSync(fd, 0o600); } catch { /* umask cannot widen 0600 */ }
   } catch (error) {
     try { closeSync(fd); } catch { /* best effort */ }
-    try { unlinkSync(tmpPath); } catch { /* best effort */ }
+    unlinkTmp();
     throw error;
   }
-  closeSync(fd);
+  // A close failure (e.g. EIO) must still remove the tmp file; preserve the
+  // original close error as the thrown classification.
+  try {
+    closeSync(fd);
+  } catch (error) {
+    unlinkTmp();
+    throw error;
+  }
   try {
     renameSync(tmpPath, join(base, name));
   } catch (error) {
     // A directory leaf / EBUSY can make the rename fail; never leave the temp
     // file behind (it would accumulate on every retry).
-    try { unlinkSync(tmpPath); } catch { /* best effort */ }
+    unlinkTmp();
     throw error;
   }
 }
@@ -569,9 +581,10 @@ export function readRuntimePluginStamp(dataDir: string, sessionId: string): stri
   } catch {
     return RUNTIME_PLUGIN_STAMP_UNREADABLE;
   }
-  // Pin the parent inode first: a symlinked/non-directory shared `sessions`
-  // root is unconfirmable (never "absent"), and a concurrent parent swap cannot
-  // redirect the leaf open. A genuinely missing sessions dir means "no stamp".
+  // Pin the parent inode first: a missing or symlinked/non-directory shared
+  // `sessions` root is unconfirmable (never a stable "absent"), and a concurrent
+  // parent swap cannot redirect the leaf open. Only a leaf ENOENT under a
+  // successfully pinned real directory means "no stamp".
   let dir: PinnedSessionsDir;
   try {
     dir = openPinnedSessionsDir(dataDir, false);
@@ -626,17 +639,33 @@ export function readRuntimePluginStamp(dataDir: string, sessionId: string): stri
  * plugin-wrapped pane with no stamp when a later publication failed and pane
  * cleanup was best-effort; deleting the stamp then let a plugin-disabled restart
  * reattach it as a plain pane.
+ *
+ * `requireProvenance` is true for a plugin-enabled launch. On an unsafe/missing
+ * `sessions` root that cannot persist PENDING/fingerprint provenance, such a
+ * launch MUST refuse before creating the pane: otherwise the wrapped pane would
+ * later be indistinguishable from a plain host pane once the root is repaired
+ * to an empty real directory and the plugin switched off. A plain non-plugin
+ * launch passes false and may skip the bookkeeping (the read-side UNREADABLE
+ * gate still forces a cold start for an abnormal root), so default/relocated
+ * layouts are not bricked.
  */
-export function markRuntimePluginStampPending(dataDir: string, sessionId: string): void {
+export function markRuntimePluginStampPending(
+  dataDir: string,
+  sessionId: string,
+  options: { requireProvenance?: boolean } = {},
+): void {
   const name = stampLeafName(sessionId);
-  // create=true makes a missing sessions dir. A symlink/non-dir shared root is
-  // an unsupported relocated layout: do NOT replace it (that would hide other
-  // sessions' state) and do NOT abort the launch just for stamp bookkeeping —
-  // skip the marker; the read side maps that root to UNREADABLE and the reattach
-  // gate still forces a cold start, so safety is enforced at the decision point.
-  // Real I/O errors and the dev/ino race mismatch still throw (fail closed).
   const dir = openPinnedSessionsDir(dataDir, true);
-  if (dir.kind !== 'ok') return; // unsafe-root / (missing cannot occur with create)
+  if (dir.kind !== 'ok') {
+    if (options.requireProvenance) {
+      throw new Error(
+        'Runtime plugin cannot persist its launch stamp in the sessions directory; refusing to start the plugin-wrapped session',
+      );
+    }
+    // Plain launch on an unsafe/absent root: skip stamp bookkeeping. The read
+    // side maps an abnormal root to UNREADABLE and forces a cold start.
+    return;
+  }
   try {
     // Self-heal an abnormal directory/symlink at the stamp leaf: the atomic rename
     // cannot replace a directory (EISDIR) and a failed first write would wedge

@@ -47,11 +47,19 @@ describe('runtime plugin persistent-pane wiring', () => {
   // 源码结构护栏(K2)：插件启动在创建窗格前先写 PENDING（启动中途失败/清理失败时，下次即便
   // 插件已关也强制冷启），backend.spawn 成功后才定稿指纹；非插件启动不写该戳、reattach 不动。
   it('marks the stamp pending for every fresh launch and finalizes it only after spawn', () => {
-    const pending = worker.indexOf('if (!willReattachPersistent) markRuntimePluginStampPending(');
+    const pendingCall = 'markRuntimePluginStampPending(config.session.dataDir, cfg.sessionId,';
+    const pending = worker.indexOf(pendingCall);
     const resolve = worker.indexOf('resolveAgentRuntime(');
     const spawn = worker.indexOf('backend.spawn(spawnBin, spawnArgs');
     const write = worker.indexOf('writeRuntimePluginStamp(config.session.dataDir, cfg.sessionId, runtimeFingerprint)');
     expect(pending).toBeGreaterThan(-1);
+    // The call stays gated on a fresh (non-reattach) launch and requires
+    // provenance precisely when the runtime plugin is configured, so a plugin
+    // launch cannot run without a persistable stamp.
+    const pendingLineStart = worker.lastIndexOf('if (!willReattachPersistent)', pending);
+    expect(pending - pendingLineStart).toBeLessThan(120);
+    const pendingBlock = worker.slice(pending, pending + 220);
+    expect(pendingBlock).toContain('requireProvenance: runtimePlugin !== undefined');
     expect(resolve).toBeGreaterThan(pending);
     expect(spawn).toBeGreaterThan(resolve);
     expect(write).toBeGreaterThan(spawn);

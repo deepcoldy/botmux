@@ -540,6 +540,11 @@ describe('runtime plugin persistent-pane stamp', () => {
     expect(() => writeRuntimePluginStamp(dataDir, 'sess', undefined)).not.toThrow();
     expect(() => markRuntimePluginStampPending(dataDir, 'sess')).not.toThrow();
     expect(() => writeRuntimePluginStamp(dataDir, 'sess', 'fp')).not.toThrow();
+    // A PLUGIN-enabled launch must refuse before the pane is created when it
+    // cannot persist provenance (review 6319024066): otherwise repairing the
+    // root to an empty real dir and switching the plugin off would let the
+    // wrapped pane be warm-reattached as a plain host pane.
+    expect(() => markRuntimePluginStampPending(dataDir, 'sess', { requireProvenance: true })).toThrow(/cannot persist its launch stamp/);
 
     // Nothing behind the link is deleted or overwritten and the link survives.
     expect(existsSync(canary)).toBe(true);
@@ -553,6 +558,37 @@ describe('runtime plugin persistent-pane stamp', () => {
     expect(readRuntimePluginStamp(dataDir, 'sess')).toBe(RUNTIME_PLUGIN_STAMP_UNREADABLE);
     expect(runtimePluginRequiresColdStart(RUNTIME_PLUGIN_STAMP_UNREADABLE, 'fp', true)).toBe(true);
     expect(runtimePluginRequiresColdStart(RUNTIME_PLUGIN_STAMP_UNREADABLE, undefined, false)).toBe(true);
+  });
+
+  it('refuses a plugin launch on an unsafe root so repairing the root cannot hide its wrapper', () => {
+    // Review 6319024066 sequence: symlink root -> skip writes + read UNREADABLE;
+    // if the root is later repaired to a real EMPTY dir and the plugin switched
+    // off, the missing leaf reads as legacy absent (warm). The only sound
+    // prevention is to reject the plugin-enabled fresh launch BEFORE its pane is
+    // created when provenance cannot be persisted. A plain launch still skips.
+    const root = mkdtempSync(join(tmpdir(), 'agent-runtime-provenance-'));
+    roots.push(root);
+    const dataDir = join(root, 'data');
+    const outside = join(root, 'outside');
+    mkdirSync(outside, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+    symlinkSync(outside, join(dataDir, 'sessions'));
+
+    // Plain (non-plugin) launch: best-effort skip, no throw.
+    expect(() => markRuntimePluginStampPending(dataDir, 'sess')).not.toThrow();
+    // Plugin launch: refused before any pane/provenance.
+    expect(() => markRuntimePluginStampPending(dataDir, 'sess', { requireProvenance: true })).toThrow(/cannot persist/);
+    // Nothing was written through the link.
+    expect(existsSync(join(outside, 'sess.runtime-plugin'))).toBe(false);
+
+    // Operator repairs the root: replace the link with a real empty dir.
+    rmSync(join(dataDir, 'sessions'), { force: true });
+    mkdirSync(join(dataDir, 'sessions'), { recursive: true });
+    // The repaired root has no leaf → stable legacy absent for a plain host pane.
+    expect(readRuntimePluginStamp(dataDir, 'sess')).toBeUndefined();
+    expect(runtimePluginRequiresColdStart(undefined, undefined, false)).toBe(false);
+    // But the plugin launch above was refused, so no plugin-wrapped pane exists
+    // to be warmed here; the pre-spawn throw is the enforceable boundary.
   });
 
   it('does not leak a temp file when the atomic rename fails on a directory leaf', () => {
