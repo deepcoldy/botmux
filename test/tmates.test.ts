@@ -398,7 +398,7 @@ describe('TMates Managed Agent', () => {
   it('keeps a requested close fenced even when its initial read failed', async () => {
     await send(turn, { id: '123' }, detail('RUNNING', [user]));
     await send(cancel, new Error('timeout'));
-    await restart();
+    await restart('close-control');
     await vi.advanceTimersByTimeAsync(1);
     expect(events.some(e => e.type === 'ready' && e.recoveredTurn)).toBe(false);
     expect(paths().filter(p => p === '/run/detail')).toHaveLength(2);
@@ -435,12 +435,25 @@ describe('TMates Managed Agent', () => {
   it('does not resume polling a turn after a lost close receipt', async () => {
     await send(turn, { id: '123' }, detail('RUNNING'));
     await send(cancel, detail('RUNNING'), new Error('timeout'));
-    await restart();
+    await restart('close-control');
     answers.push(waiting);
     await vi.advanceTimersByTimeAsync(1);
     expect(finals()).toEqual([]);
     expect(events.some(e => e.type === 'ready' && e.recoveredTurn)).toBe(false);
     expect(paths().filter(p => p === '/run/stop')).toHaveLength(1);
+  });
+
+  it.each(['checking', 'stop', 'exit'])('rejects a plain reattach with a durable %s close fence', async step => {
+    await send(turn, { id: '123' }, detail('RUNNING', [user]));
+    const crashed = structuredClone(snapshot());
+    (crashed.providerState as any).closingStep = step;
+    runner.dispose();
+    events = [];
+    runner = spawn();
+    await runner.accept(hello);
+    await runner.accept({ ...start, type: 'resume', state: crashed, resumeMode: 'reattach', sessionId: 'session' });
+    expect(events.some(e => e.type === 'ready')).toBe(false);
+    expect(events.at(-1)).toMatchObject({ type: 'failure', code: 'tmates_close_recovery_required' });
   });
 
   it('redelivers the exact unacknowledged answer on resume without persisting its text', async () => {

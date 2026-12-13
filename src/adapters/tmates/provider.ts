@@ -173,6 +173,16 @@ export class TMatesProvider {
       this.receipts = receiptsSchema.parse(previous.providerState?.receipts ?? []);
       requireState(!previous.agentThreadId || /^[1-9]\d{0,31}$/.test(previous.agentThreadId));
     }
+    // A durable close fence must be reconciled by the host through a
+    // close-control resume (which drives stop/exit and commits the local row).
+    // A normal reattach or an unexpected rebuild must never silently resume the
+    // turn or clear the fence; fail the handshake closed so the host restores via
+    // close recovery instead of admitting new input.
+    const persistedCloseStep = z.enum(['checking', 'stop', 'exit'])
+      .optional().parse(previous?.providerState?.closingStep);
+    if (persistedCloseStep && mode !== 'close-control') {
+      throw new TMatesError('tmates_close_recovery_required', 'TMates close recovery must complete through a close-control resume.');
+    }
     if (previous && mode !== 'rebuild') {
       this.state = previous;
       this.lastTurn = z.string().optional().parse(previous.providerState?.lastTurn);

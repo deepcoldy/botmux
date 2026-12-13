@@ -1510,6 +1510,17 @@ function remoteAttachmentNotice(files?: LarkAttachment[]): string {
   return files?.length ? `<attachments count="${files.length}" available="false" />` : '';
 }
 
+// A durable TMates close fence left by a daemon/worker crash inside the remote
+// stop/exit transaction. The host must complete that close via the normal
+// close-control orchestration before any ordinary reattach. Returns the valid
+// step, or undefined for non-TMates / corrupt / absent fences.
+function tmatesPendingCloseStep(session: Session): 'checking' | 'stop' | 'exit' | undefined {
+  const state = normalizeRemoteRunnerBackendState(session.remoteBackendState);
+  if (state?.provider !== 'tmates') return undefined;
+  const step = (state.providerState as { closingStep?: unknown } | undefined)?.closingStep;
+  return step === 'checking' || step === 'stop' || step === 'exit' ? step : undefined;
+}
+
 // Managed Agents return a final over the runner protocol. They cannot invoke
 // the local botmux CLI. A frozen null wrapper explicitly means no wrapper.
 function isTMatesPrompt(session: Session | undefined, cliId?: string, appId?: string): boolean {
@@ -4695,6 +4706,44 @@ async function restoreActiveSessionsBeforeCapacityReady(
         );
         quarantineUnregisteredRestoreSession(session, 'restore_collision_close_failed');
       }
+      continue;
+    }
+    // TMates crash recovery: a durable closingStep means the previous daemon died
+    // inside the remote stop/exit transaction. Complete that exact close through
+    // the existing close-control orchestration (forks a close-control worker,
+    // sends cancel/stop/exit, commits the local row and reaps the worker) BEFORE
+    // this session joins the ordinary reattach/fork list. Otherwise a generic
+    // reattach parks the provider in 'closing' and rejects every new turn.
+    const tmatesCloseStep = tmatesPendingCloseStep(session);
+    if (tmatesCloseStep) {
+      let recoveredClose: Awaited<ReturnType<typeof closeSession>> | undefined;
+      try {
+        recoveredClose = await closeSession(session.sessionId);
+      } catch (err) {
+        logger.error(
+          `[${session.sessionId.substring(0, 8)}] TMates close recovery threw during restore: `
+          + `${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (recoveredClose?.ok) {
+        logger.info(
+          `[${session.sessionId.substring(0, 8)}] Recovered interrupted TMates close `
+          + `(step=${tmatesCloseStep}) during restore`,
+        );
+        continue;
+      }
+      // Recovery did not converge: fence the runtime owner so no ordinary
+      // reattach/new-message fork resumes the turn. The durable row and its
+      // closingStep are retained for an explicit /close retry; the provider guard
+      // rejects any non-close-control resume with tmates_close_recovery_required.
+      logger.error(
+        `[${session.sessionId.substring(0, 8)}] TMates close recovery not converged `
+        + `(step=${tmatesCloseStep}, error=${recoveredClose?.error ?? 'unknown'}); keeping fence for explicit close retry`,
+      );
+      if (activeSessions.get(activeSessionKey(ds)) === ds) {
+        activeSessions.delete(activeSessionKey(ds));
+      }
+      quarantineUnregisteredRestoreSession(session, 'tmates_close_recovery_failed');
       continue;
     }
     restoredByThisInvocation.push(ds);
