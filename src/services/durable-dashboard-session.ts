@@ -235,7 +235,7 @@ export function parseDurableDashboardSessionIndex(
   };
 }
 
-interface DurableDashboardSessionRevocationIntent {
+export interface DurableDashboardSessionRevocationIntent {
   version: typeof DURABLE_DASHBOARD_SESSION_VERSION;
   type: 'botmux.dashboard-session.revocation-outbox';
   authSessionId: string;
@@ -247,7 +247,7 @@ interface DurableDashboardSessionRevocationIntent {
   sourceReplicaId?: string;
 }
 
-function parseDurableDashboardSessionRevocationIntent(
+export function parseDurableDashboardSessionRevocationIntent(
   value: unknown,
   expectedAuthSessionId?: string,
 ): DurableDashboardSessionRevocationIntent {

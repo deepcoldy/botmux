@@ -6,6 +6,8 @@ import type { DurableAuxiliaryStateRecord, DurableCoordinationStore, DurableJson
 import {
   createDurableAuxiliaryGc,
   createDefaultAuxiliaryGcNamespaces,
+  DASHBOARD_SESSION_OUTBOX_GC_PREFIX,
+  DASHBOARD_SESSION_OUTBOX_RETENTION_GRACE_MS,
   DASHBOARD_SESSION_SID_GC_PREFIX,
   DASHBOARD_SESSION_TOK_GC_PREFIX,
   DASHBOARD_SESSION_RETENTION_GRACE_MS,
@@ -329,9 +331,9 @@ describe('unified durable auxiliary retention GC', () => {
 
     if (heldLease.kind === 'acquired') await store.releaseSessionLease(heldLease.lease);
 
-    // With maxDeletesPerPass=5 across 7 namespaces, terminal-route cannot starve webhook-idempotency!
+    // With maxDeletesPerPass=5 across 8 namespaces, terminal-route cannot starve webhook-idempotency!
     const fairRes = await gc.sweepOnce({ maxDeletesPerPass: 5 });
-    expect(fairRes.deleted).toBe(3); // 1 from terminal-route (fair share ceil(5/7)=1) + 2 from webhook-idempotency!
+    expect(fairRes.deleted).toBe(3); // 1 from terminal-route (fair share ceil(5/8)=1) + 2 from webhook-idempotency!
     expect(fairRes.byNamespace['terminal-route']?.deleted).toBe(1);
     expect(fairRes.byNamespace['webhook-idempotency']?.deleted).toBe(2);
 
@@ -343,7 +345,7 @@ describe('unified durable auxiliary retention GC', () => {
       ownerId: 'active-writer',
       leaseDurationMs: 10_000,
     });
-    // Fair share with 7 namespaces is ceil(20/7) = 3 attempts: 1 occupied (old-1) + 2 deleted (old-2, old-3).
+    // Fair share with 8 namespaces is ceil(20/8) = 3 attempts: 1 occupied (old-1) + 2 deleted (old-2, old-3).
     const nextRes = await gc.sweepOnce({ maxDeletesPerPass: 20 });
     expect(nextRes.skippedOccupied).toBe(1);
     expect(nextRes.byNamespace['terminal-route']?.deleted).toBe(2);
@@ -581,7 +583,7 @@ describe('unified durable auxiliary retention GC', () => {
   }, 30_000);
 
   it('applies every namespace retention grace as a strict boundary with canonical key identity', async () => {
-    const nowMs = 53_000_000;
+    const nowMs = 200_000_000;
     const { store, deletedKeys } = createDeletableTestStore(() => nowMs);
     const tokHashIn = 'c'.repeat(43);
     const tokHashOut = 'd'.repeat(43);
@@ -622,6 +624,19 @@ describe('unified durable auxiliary retention GC', () => {
         prefix: DASHBOARD_SESSION_SID_GC_PREFIX, grace: DASHBOARD_SESSION_RETENTION_GRACE_MS,
         insideId: sidIdIn, outsideId: sidIdOut,
         value: (id, exp) => validDashboardSid(exp, 'revoked', id),
+      },
+      {
+        prefix: DASHBOARD_SESSION_OUTBOX_GC_PREFIX, grace: DASHBOARD_SESSION_OUTBOX_RETENTION_GRACE_MS,
+        insideId: 'sid-outbox-grace-in', outsideId: 'sid-outbox-grace-out',
+        value: (id, updatedAt) => ({
+          version: 1,
+          type: 'botmux.dashboard-session.revocation-outbox',
+          authSessionId: id,
+          reason: 'logout',
+          status: 'done',
+          createdAt: Math.max(0, updatedAt - 1_000),
+          updatedAt,
+        }),
       },
       {
         prefix: WEBHOOK_IDEMPOTENCY_GC_PREFIX, grace: WEBHOOK_IDEMPOTENCY_RETENTION_GRACE_MS,
