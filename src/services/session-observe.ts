@@ -21,7 +21,9 @@ import { normalizeSessionWaiting, type SessionWaiting } from '../core/session-wa
 //   is resumable. Anything unrecognized is `unknown`.
 // - phase is always `unknown`: idle-detector only publishes screen-derived
 //   working/idle edges, which are not a reliable thinking/tool/input source.
-// - queued is `boolean | 'unknown'` (parked/todo session flag).
+// - queued is the legacy parked-session flag, not the execution-capacity queue.
+//   executionCapacity carries the daemon's separate durable projection; count
+//   waiting_for_capacity sessions there without filtering dormant sessions.
 // - queue exposes per-session pending entry queue state: `{ status: 'known',
 //   pendingCount, oldestEnqueuedAt }` when proven from live worker telemetry,
 //   or `{ status: 'unknown', pendingCount: 'unknown', oldestEnqueuedAt: 'unknown' }`
@@ -91,7 +93,7 @@ export interface ObserveProbe {
  *    report ratio-only occupancy without exposing token counts (e.g. Qoder hosted models).
  *  - `compactions`: how many times the context was compacted; null = unknown.
  *  - `measuredAt`: epoch ms of the native measurement (or file-mtime bound).
- *  - `source`: 'claude-transcript' | 'codex-rollout' | 'atomcode-index' | 'qoder-jsonl'. */
+ *  - `source`: 'claude-transcript' | 'codex-rollout' | 'atomcode-index' | 'qoder-jsonl' | 'minimax-sqlite' | 'kimi-wire' | 'pi-jsonl' | 'traex-jsonl'. */
 export interface ObserveContext {
   usedTokens: number;
   windowTokens: number | null;
@@ -121,6 +123,18 @@ export interface ObserveTask {
 }
 
 export interface ObserveSession {
+  /** Capacity responsibility is independent of CLI liveness and legacy queued.
+   * Missing means unavailable, not an empty queue. Never exposes owner tokens. */
+  executionCapacity?: {
+    phase: string;
+    held: boolean;
+    pendingInputs: number;
+    queuedAt?: number;
+    /** Position recorded on enqueue, not a live FIFO rank: scheduling is fair
+     * across initiators. Present only while waiting for capacity. */
+    enqueuePosition?: number;
+    reason?: string;
+  };
   waiting?: SessionWaiting;
   executionActivity?: ExecutionActivity;
   schemaVersion: typeof OBSERVE_SCHEMA_VERSION;
@@ -192,9 +206,9 @@ export interface ObserveSession {
    *  resumed it, or started fresh (and why). Absent for a first session. */
   continuity?: { mode: string; previousSessionId?: string; reason?: string; at?: string };
   /** Present only for a single-session probe (`--session`) of a supported CLI
-   *  session (Claude Code, Codex, AtomCode, Qoder CLI) whose transcript has a
-   *  usable measurement; bulk listings skip transcript scans and therefore
-   *  never carry it. */
+   *  session (Claude Code, Codex, AtomCode, Qoder CLI, MiniMax, Kimi, Pi, TraeX)
+   *  whose transcript has a usable measurement; bulk listings skip transcript
+   *  scans and therefore never carry it. */
   context?: ObserveContext;
   /** Cumulative provider credit consumption (e.g. Qoder hosted subscription
    *  models), present only when reported for a single-session probe and > 0. */
@@ -312,6 +326,7 @@ export function observeTaskFromRow(row: RawSessionRow, now: number): ObserveTask
 /** `--active` / `--since`: not closed, and either resident or active within the window. */
 export function isRecentlyActiveObserveSession(session: ObserveSession, cutoff: number): boolean {
   if (session.closed === true) return false;
+  if (session.executionCapacity?.held || session.executionCapacity?.phase === 'waiting_for_capacity') return true;
   if (session.liveness === 'alive') return true;
   return session.lastActivityAt !== undefined && session.lastActivityAt >= cutoff;
 }
@@ -424,6 +439,27 @@ export function normalizeSessionRow(
     parkedOrSuspended: queued === true ? true : hasKnownStatus ? dormant : 'unknown',
     closed,
   };
+
+  if (hasRuntimeFacts && row.executionCapacity && typeof row.executionCapacity === 'object') {
+    const capacity = row.executionCapacity as Record<string, unknown>;
+    const phases = ['reserved', 'executing', 'waiting_for_capacity', 'idle', 'reconciliation_required', 'cancelled', 'rejected'];
+    if (typeof capacity.phase === 'string' && phases.includes(capacity.phase)
+      && typeof capacity.pendingInputs === 'number' && Number.isSafeInteger(capacity.pendingInputs)
+      && capacity.pendingInputs >= 0) {
+      observe.executionCapacity = {
+        phase: capacity.phase,
+        held: typeof capacity.token === 'string' && capacity.token.length > 0,
+        pendingInputs: capacity.pendingInputs,
+      };
+      if (typeof capacity.reason === 'string') observe.executionCapacity.reason = capacity.reason;
+      if (capacity.phase === 'waiting_for_capacity') {
+        if (typeof capacity.queuedAt === 'number' && Number.isFinite(capacity.queuedAt) && capacity.queuedAt > 0)
+          observe.executionCapacity.queuedAt = capacity.queuedAt;
+        if (typeof capacity.queuePosition === 'number' && Number.isSafeInteger(capacity.queuePosition) && capacity.queuePosition > 0)
+          observe.executionCapacity.enqueuePosition = capacity.queuePosition;
+      }
+    }
+  }
 
   if (hasRuntimeFacts && closed !== true) {
     if (row.inputPending === true) observe.inputPending = true;

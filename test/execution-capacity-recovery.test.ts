@@ -20,7 +20,7 @@ import {
   admitExecutionCapacity, dequeueExecutionCapacity, markExecutionCapacityDispatch, markExecutionCapacitySpawn,
   settleExecutionCapacityTurn, observeExecutionCapacityScreen, observeExecutionCapacityInput,
   cancelWaitingExecutionCapacity, failExecutionCapacityStart, reconcileExecutionCapacity,
-  releaseExecutionCapacityAfterTeardown, executionCapacityRecoveryReceipt, beginExecutionCapacityRecovery,
+  releaseExecutionCapacityAfterTeardown, releaseExecutionCapacityAfterSuspend, executionCapacityRecoveryReceipt, beginExecutionCapacityRecovery,
   refreshExecutionCapacityCloseReceipt,
   bindExecutionCapacityWorker, type ExecutionCapacityRecoveryReceipt, type CapacityRequest,
 } from '../src/services/execution-capacity.js';
@@ -93,6 +93,56 @@ afterEach(() => {
 // This covers the durable ledger/reopen boundary; routing-level restore is a
 // separate recipient-owned gate, not inferred from these component controls.
 describe('capacity recovery original-session input controls', () => {
+  it.each(['attempted', 'submitted'] as const)('suspend releases its slot but preserves %s inputs across reopen without replay', status => {
+    const s = row(1), a = started(s, 'unknown-head', policy(), input('unknown-head', 'original content'), true);
+    if (status === 'submitted') observeExecutionCapacityInput(APP, s.sessionId, 'unknown-head', 1);
+    admit(s, 'unknown-followup', policy(), input('unknown-followup', 'followup content'));
+    const waiting = row(2);
+    expect(admit(waiting, 'other-task').kind).toBe('waiting');
+    const original = structuredClone(state().records[s.sessionId]);
+    const receipt = executionCapacityRecoveryReceipt(original, store.getOwnedSession(s.sessionId));
+    expect(releaseExecutionCapacityAfterSuspend(APP, s.sessionId, 1, a.token, receipt)).toBe(true);
+    const after = state().records[s.sessionId];
+    expect(after.token).toBeUndefined();
+    expect(after.phase).toBe('reconciliation_required');
+    expect(after.inFlight).toEqual(original.inFlight);
+    expect(after.pending).toEqual(original.pending);
+    expect(after.history).toEqual(original.history);
+    expect(store.getOwnedSession(s.sessionId)?.status).toBe('active');
+    store.init(APP);
+    expect(state().records[s.sessionId]).toEqual(after);
+    expect(dequeue()?.sessionId).toBe(waiting.sessionId);
+    expect(held()).toHaveLength(1);
+    expect(admit(s, 'unknown-head', policy(), input('unknown-head', 'original content')).kind).toBe('duplicate');
+    expect(dequeue()).toBeUndefined();
+  });
+  it('an automatic suspend receipt cannot erase a later queued arrival', () => {
+    const s = row(1), a = started(s, 'head', policy(), input('head'), true);
+    const receipt = executionCapacityRecoveryReceipt(state().records[s.sessionId], store.getOwnedSession(s.sessionId));
+    admit(s, 'late-input');
+    const before = structuredClone(state().records[s.sessionId]);
+    expect(releaseExecutionCapacityAfterSuspend(APP, s.sessionId, 1, a.token, receipt)).toBe(false);
+    expect(state().records[s.sessionId]).toEqual(before);
+  });
+  it('a retiring suspended owner releases its exact slot as cancelled after a human close', () => {
+    const s = row(1), a = started(s, 'head', policy(), input('head'), true);
+    const receipt = executionCapacityRecoveryReceipt(state().records[s.sessionId], store.getOwnedSession(s.sessionId));
+    s.status = 'closed'; store.updateSession(s);
+    expect(releaseExecutionCapacityAfterSuspend(APP, s.sessionId, 1, a.token, receipt)).toBe(true);
+    expect(state().records[s.sessionId]).toMatchObject({ phase: 'cancelled', pending: [], inFlight: [],
+      history: [{ turnId: 'head', outcome: 'cancelled' }] });
+    expect(state().records[s.sessionId].token).toBeUndefined();
+    expect(dequeue()).toBeUndefined();
+    expect(store.getOwnedSession(s.sessionId)?.status).toBe('closed');
+  });
+  it('explicit teardown still cancels unresolved inputs instead of re-enqueuing them', () => {
+    const s = row(1), a = started(s, 'head', policy(), input('head'), true);
+    const receipt = executionCapacityRecoveryReceipt(state().records[s.sessionId], store.getOwnedSession(s.sessionId));
+    expect(releaseExecutionCapacityAfterTeardown(APP, s.sessionId, 1, a.token, receipt)).toBe(true);
+    expect(state().records[s.sessionId]).toMatchObject({ phase: 'cancelled', pending: [], inFlight: [],
+      history: [{ turnId: 'head', outcome: 'cancelled' }] });
+    expect(dequeue()).toBeUndefined();
+  });
   it('a late absence proof cannot release a successor reservation in the same generation', () => {
     const s=row(1); const a=admit(s,'old');
     if(a.kind!=='dispatch') throw new Error('fixture');

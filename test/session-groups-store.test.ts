@@ -487,6 +487,24 @@ describe('oneShotTitleAllowed (/g auto title runs on the host)', () => {
     expect(oneShotTitleAllowed({ cliId: 'claude-code', credentialsSourceDir: '  ' })).toBe(true);
   });
 
+  it('disables the host one-shot title when a runtime plugin is the execution layer', () => {
+    const prev = process.env.BOTMUX_RUNTIME_PLUGIN;
+    delete process.env.BOTMUX_RUNTIME_PLUGIN;
+    try {
+      expect(oneShotTitleAllowed({ cliId: 'codex', sandbox: 'off' })).toBe(true);
+      process.env.BOTMUX_RUNTIME_PLUGIN = '/opt/hooks/sandbox.mjs';
+      expect(oneShotTitleAllowed({ cliId: 'codex', sandbox: 'off' })).toBe(false);
+      // Blank/whitespace and "off" resolve to disabled.
+      process.env.BOTMUX_RUNTIME_PLUGIN = '   ';
+      expect(oneShotTitleAllowed({ cliId: 'codex', sandbox: 'off' })).toBe(true);
+      process.env.BOTMUX_RUNTIME_PLUGIN = 'off';
+      expect(oneShotTitleAllowed({ cliId: 'codex', sandbox: 'off' })).toBe(true);
+    } finally {
+      if (prev === undefined) delete process.env.BOTMUX_RUNTIME_PLUGIN;
+      else process.env.BOTMUX_RUNTIME_PLUGIN = prev;
+    }
+  });
+
   it('refuses on a host with mandatory device-credential isolation', () => {
     expect(oneShotTitleAllowed({ cliId: 'claude-code' })).toBe(true);
     mkdirSync(join(home, '.botmux', 'device-auth'), { recursive: true });

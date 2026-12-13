@@ -1,3 +1,4 @@
+import { isTMatesSelection } from '../../adapters/tmates/selection.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { createServer } from 'node:net';
@@ -241,7 +242,7 @@ export async function allocateWecomCorePort(deps: {
 /** Run all local validation before contacting the platform or accepting credentials. */
 export async function preflightWecomOnboarding(raw: Record<string, unknown>): Promise<Input> {
   const selection = resolveCliSelection(typeof raw.cliId === 'string' && raw.cliId.trim() ? raw.cliId.trim() : 'codex');
-  if (!checkCliAvailability(selection).available) {
+  if (isTMatesSelection(selection.cliId, selection.wrapperCli) || !checkCliAvailability(selection).available) {
     throw new Error('wecom_cli_unavailable');
   }
   const backend = raw.backend ?? 'pty';

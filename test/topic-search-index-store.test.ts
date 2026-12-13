@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { once } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { openTopicIndex, syncTopicIndex, topicIndexPath } from '../src/services/topic-search/index-store.js';
+import { hydrateDocumentRelations, openTopicIndex, syncTopicIndex, topicIndexPath } from '../src/services/topic-search/index-store.js';
 import { searchTopics, showTopic } from '../src/services/topic-search/query.js';
 import { docSchema } from '../src/services/topic-search/documents.js';
 import { createSession, init, updateSession } from '../src/services/session-store.js';
@@ -49,7 +49,7 @@ function group(text: string,messageId = 'om_message',extra: { msgType?: string; 
 }
 function documents() {
   const db = openTopicIndex(dataDir,{ readOnly: true });
-  try { return db.prepare('SELECT * FROM docs ORDER BY id').all().map(row => docSchema.parse(row)); }
+  try { return hydrateDocumentRelations(db, db.prepare('SELECT * FROM docs ORDER BY id').all().map(row => docSchema.parse(row))); }
   finally { db.close(); }
 }
 

@@ -31,6 +31,7 @@ import {
 } from '../services/qoder-live-notifications.js';
 import type { ObserveContext } from '../services/session-observe.js';
 import { readStatuslineSnapshot } from '../services/statusline-snapshot.js';
+import { sessionTraexHome } from '../services/transcript-resolver.js';
 import { config } from '../config.js';
 import { readSessionOpenTodos } from '../services/todo-state.js';
 import { normalizeRemoteRunnerTurnTodos } from '../adapters/backend/remote-runner-protocol.js';
@@ -93,6 +94,8 @@ export interface SessionRow extends SessionMessagePreview {
   runtimeDisplayName?: string;
   /** Live permission/execution mode reported by the executor (e.g. Qoder ACP `currentModeId`). */
   runtimeMode?: string;
+  /** True for Qoder sessions where `disableCliBypass` blocks switching into `yolo` mode. */
+  qoderModeBypassBlocked?: boolean;
   /** Live CLI-native ACP slash commands advertised by Qoder CLI (`available_commands_update`). */
   qoderAvailableCommands?: QoderAvailableCommandSummary[];
   entryAgent?: NonNullable<Session['cliLaunchSnapshot']>['entryAgent'];
@@ -361,6 +364,7 @@ function readSessionRowUsage(s: Session, workingDir?: string, opts?: DashboardRo
     cliSessionId: s.cliSessionId,
     cwd: workingDir ?? s.workingDir,
     larkAppId: s.larkAppId,
+    ...(cliId === 'traex' ? { traeHome: sessionTraexHome(s.sessionId, s.larkAppId, workingDir ?? s.workingDir) } : {}),
     ...(opts?.fresh !== undefined ? { fresh: opts.fresh } : {}),
   });
   // A Remote Runner transcript lives behind the provider boundary; the
@@ -440,16 +444,29 @@ function sessionRuntimeFields(s: Session): Pick<SessionRow, 'runtimeId' | 'runti
   return {};
 }
 
+function isQoderBypassBlockedForRow(ds: DaemonSession): boolean {
+  if (ds.initConfig?.disableCliBypass === true) return true;
+  try {
+    return getBot(ds.larkAppId).config.disableCliBypass === true;
+  } catch {
+    return false;
+  }
+}
+
 function qoderLiveMetadataFields(
   ds: DaemonSession,
-): Pick<SessionRow, 'runtimeMode' | 'qoderAvailableCommands'> {
-  if (ds.session.cliId && ds.session.cliId !== 'qodercli') return {};
-  const out: Pick<SessionRow, 'runtimeMode' | 'qoderAvailableCommands'> = {};
+): Pick<SessionRow, 'runtimeMode' | 'qoderAvailableCommands' | 'qoderModeBypassBlocked'> {
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
+  if (cliId && cliId !== 'qodercli') return {};
+  const out: Pick<SessionRow, 'runtimeMode' | 'qoderAvailableCommands' | 'qoderModeBypassBlocked'> = {};
   const mode = sanitizeQoderRuntimeMode(ds.activeRuntimeMode);
   if (mode !== undefined) out.runtimeMode = mode;
   if (Array.isArray(ds.qoderAvailableCommands)) {
     const bounded = boundQoderAvailableCommands(ds.qoderAvailableCommands);
     if (bounded !== undefined) out.qoderAvailableCommands = bounded;
+  }
+  if (cliId === 'qodercli' && isQoderBypassBlockedForRow(ds)) {
+    out.qoderModeBypassBlocked = true;
   }
   return out;
 }

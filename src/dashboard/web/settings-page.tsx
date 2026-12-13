@@ -2204,6 +2204,51 @@ export function TaskRoutingSettingsEditor(props: {
   );
 }
 
+// Move the decimal point of a decimal string by `places` (positive shifts right
+// = ×10^places, negative shifts left = ÷10^|places|). Done on the string so the
+// typed digits survive binary conversion: `92.3 / 100` lands on the neighboring
+// double 0.9229999999999999, and a fixed toPrecision cap would truncate genuine
+// precision such as 99.9999999999999 (rounded to 100).
+function shiftDecimalPoint(text: string, places: number): string {
+  const negative = text.startsWith('-');
+  const t = negative ? text.slice(1) : text;
+  const dot = t.indexOf('.');
+  const intPart = dot === -1 ? t : t.slice(0, dot);
+  const fracPart = dot === -1 ? '' : t.slice(dot + 1);
+  const digits = intPart + fracPart;
+  const dotAt = intPart.length + places;
+  let out: string;
+  if (dotAt <= 0) out = `0.${'0'.repeat(-dotAt)}${digits}`;
+  else if (dotAt >= digits.length) out = `${digits}${'0'.repeat(dotAt - digits.length)}`;
+  else out = `${digits.slice(0, dotAt)}.${digits.slice(dotAt)}`;
+  return (negative ? '-' : '') + out;
+}
+
+// Display a stored fraction as a percent. Start from the exact shortest decimal
+// of the double shifted to a percent (no multiplication artifact), then collapse
+// only provable binary noise: accept a 15-significant-digit rounding solely when
+// it moves the value by at most one ULP. A larger move is real precision the
+// user entered and is shown unchanged. Legacy saves can hold division noise
+// like 0.9229999999999999 for 92.3%; that is exactly one ULP from 92.3 and is
+// cleaned, while 0.999999999999999 (nine ULPs from 1) is preserved.
+const memFracToPct = (frac: number): number => {
+  const asString = String(frac);
+  const pct = /[eE]/.test(asString) ? frac * 100 : Number(shiftDecimalPoint(asString, 2));
+  const rounded = Number(pct.toPrecision(15));
+  const ulp = Number.EPSILON * 2 ** Math.floor(Math.log2(Math.abs(pct) || 1));
+  return Math.abs(rounded - pct) <= ulp ? rounded : pct;
+};
+
+// Save a typed percent as a fraction by shifting the decimal string, so no
+// precision is capped and no division artifact is introduced.
+const memPctToFrac = (draft: string): number => {
+  const trimmed = draft.trim();
+  // <input type="number"> sanitizes to fixed-point decimal; exponent notation
+  // is the only other form and is rare enough for the numeric fallback.
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed)) return Number(trimmed) / 100;
+  return Number(shiftDecimalPoint(trimmed, -2));
+};
+
 export function HostOverloadAlertSettingsEditor(props: {
   value: DashboardSettings['hostOverloadAlert'];
   disabled: boolean;
@@ -2229,9 +2274,10 @@ export function HostOverloadAlertSettingsEditor(props: {
   // until a target is chosen; the editor is how you choose one.
   // Local draft for the threshold inputs so typing doesn't fire a save per keystroke.
   const [loadDraft, setLoadDraft] = useState(String(props.value.enterLoadRatio));
-  const [memDraft, setMemDraft] = useState(String(Math.round(props.value.enterMemUsedFrac * 100)));
+  const storedMemPct = memFracToPct(props.value.enterMemUsedFrac);
+  const [memDraft, setMemDraft] = useState(String(storedMemPct));
   useEffect(() => { setLoadDraft(String(props.value.enterLoadRatio)); }, [props.value.enterLoadRatio]);
-  useEffect(() => { setMemDraft(String(Math.round(props.value.enterMemUsedFrac * 100))); }, [props.value.enterMemUsedFrac]);
+  useEffect(() => { setMemDraft(String(storedMemPct)); }, [storedMemPct]);
 
   const commitLoad = () => {
     const n = Number(loadDraft);
@@ -2240,9 +2286,11 @@ export function HostOverloadAlertSettingsEditor(props: {
   };
   const commitMem = () => {
     const pct = Number(memDraft);
-    const frac = pct / 100;
-    if (Number.isFinite(pct) && pct > 0 && pct <= 100 && frac !== props.value.enterMemUsedFrac) void props.onSave({ enterMemUsedFrac: frac });
-    else setMemDraft(String(Math.round(props.value.enterMemUsedFrac * 100)));
+    if (Number.isFinite(pct) && pct > 0 && pct <= 100 && pct !== storedMemPct) {
+      void props.onSave({ enterMemUsedFrac: memPctToFrac(memDraft) });
+    } else {
+      setMemDraft(String(storedMemPct));
+    }
   };
 
   return (
@@ -2286,7 +2334,7 @@ export function HostOverloadAlertSettingsEditor(props: {
           <div className="settings-field-row">
             <FieldTitle help={tr('settings.hostOverloadAlertEnterMemHelp')}>{tr('settings.hostOverloadAlertEnterMem')}</FieldTitle>
             <input
-              type="number" min={1} max={100} step={1} className="settings-text-input"
+              type="number" min={1} max={100} step="any" className="settings-text-input"
               value={memDraft} disabled={controlsDisabled}
               onChange={e => setMemDraft(e.currentTarget.value)}
               onBlur={commitMem}

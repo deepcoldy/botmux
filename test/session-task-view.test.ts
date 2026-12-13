@@ -78,8 +78,9 @@ describe('restoreFailed task semantics are consistent across column/tone/filter'
 });
 
 // Kimi 复审 P2-1：close→resume 生命周期里，客户端缓存经 session.update 浅合并
-// 会保留旧 restoreFailed:true；后端必须在 close/resume patch 中显式下发 null
-// 清除字段，Store 合并后标记为假值，失败文案不得在 active 会话上重现。
+// 会保留旧 restoreFailed:true；lifecycle patch 必须显式下发 null 清除字段
+// （resume 现在推送完整的 session.spawned 行，不再依赖 patch），Store 合并后
+// 标记为假值，失败文案不得在 active 会话上重现。
 describe('Store clears a stale restoreFailed marker via lifecycle patches', () => {
   it('applies restoreFailed:null on close and resume patches so the label cannot return', () => {
     const store = new Store();
