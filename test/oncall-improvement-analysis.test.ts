@@ -804,6 +804,19 @@ describe('Oncall analyzer boundary', () => {
     expect(edits[0]?.diff).not.toContain(unverified);
   });
 
+  it('does not approve a recovery item whose lookup key is absent from the original', async () => {
+    const intro = '以 `event_key` 作为记录键。\n\n';
+    const before = { ...target, content: intro + reviewList(controlMarkerBefore) };
+    const fabricated = '同一事件的恢复记录，首先依据 `missing_key` 核对本地台账中既有记录，' +
+      '仅记录当前工单证据，结论注明“与 T 时 K 属同组、已恢复”，不重复 @值班人。';
+    const content = intro + reviewList(controlMarkerClarified, fabricated);
+    const edits = await analyzeImprovement({ analyze: async () => makeSettings(content) }, [before], evidence, signal);
+    expect(edits).toHaveLength(1);
+    expect(edits[0]?.content).not.toContain('missing_key');
+    expect(edits[0]?.content).not.toContain('恢复记录');
+    expect(edits[0]?.content).toContain(controlMarkerClarified);
+  });
+
   it.each([
     ['只有审批通过才可执行以下操作。', '核对本地台账。'],
     ['核对本地台账。', '上述步骤需在放行后执行。'],
