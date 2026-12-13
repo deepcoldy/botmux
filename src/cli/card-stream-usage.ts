@@ -14,6 +14,13 @@ export interface CardStreamUsageSession {
   workingDir?: string;
   adoptedFrom?: { cliId?: string; sessionId?: string; cwd?: string };
   /**
+   * Legacy compact-row adoption flag. Older daemon projections expose only
+   * `adopt:true` (no adoptedFrom/traeHome); treat it as the authoritative
+   * adopted signal for the local fallback so an old-daemon row does not get
+   * the bot-managed child TRAE_HOME.
+   */
+  adopt?: boolean;
+  /**
    * Daemon-resolved TraeX child home from the IPC session projection. When
    * present it is authoritative: the compact projection omits adoptedFrom and
    * cliLaunchSnapshot, so a local re-derivation could miss and fall back to the
@@ -35,6 +42,8 @@ export function readCardStreamUsageSnapshot(
 ): CardStreamUsageSnapshot | null {
   const cliId = (session.cliId ?? session.adoptedFrom?.cliId ?? 'unknown') as CliId | 'unknown';
   const cwd = session.workingDir ?? session.adoptedFrom?.cwd;
+  // `adopt` covers rows from older daemons that project only the boolean.
+  const isAdopted = Boolean(session.adoptedFrom || session.adopt);
   // The daemon projection resolves the TraeX root with its authoritative
   // adoption/launch facts. Prefer it: the compact IPC row omits those facts, so
   // re-deriving here can miss and pick the wrong bot child home. Its presence
@@ -50,7 +59,7 @@ export function readCardStreamUsageSnapshot(
     ...(effectiveCliId === 'traex'
       ? {
           traeHome: projectedTraeHome
-            ?? sessionTraexHome(session.sessionId, larkAppId, cwd, { adopted: Boolean(session.adoptedFrom) }),
+            ?? sessionTraexHome(session.sessionId, larkAppId, cwd, { adopted: isAdopted }),
         }
       : {}),
     fresh: true,

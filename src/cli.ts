@@ -5717,6 +5717,8 @@ interface SessionData {
   /** Daemon-resolved TraeX home from the compact IPC projection (authoritative
    *  over a local re-derivation that may miss the store row). */
   traeHome?: string;
+  /** Legacy projection adoption boolean (older daemons omit adoptedFrom). */
+  adopt?: boolean;
   /** Deliberately suspended by the resident-session cap. No process/backing
    * session is expected until the next message cold-resumes the CLI. */
   suspendedColdResume?: boolean;
@@ -8801,7 +8803,7 @@ async function readCardUsageSnapshotForSend(
       ...(effectiveCliId === 'traex'
         ? {
             traeHome: projectedTraeHome ?? sessionTraexHome(session.sessionId, resolvedLarkAppId, cwd, {
-              adopted: Boolean(session.adoptedFrom),
+              adopted: Boolean(session.adoptedFrom || session.adopt),
             }),
           }
         : {}),

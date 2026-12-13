@@ -7,7 +7,7 @@ import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js
 import { readCardStreamUsageSnapshot } from '../src/cli/card-stream-usage.js';
 import { config } from '../src/config.js';
 import { __resetSessionUsageCachesForTest } from '../src/core/cost-calculator.js';
-import { composeRowFromActive, composeRowFromPersistedActive } from '../src/core/dashboard-rows.js';
+import { composeRowFromActive, composeRowFromClosed, composeRowFromPersistedActive } from '../src/core/dashboard-rows.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { createSession, init as initSessionStore, updateSession } from '../src/services/session-store.js';
 import type { Session } from '../src/types.js';
@@ -399,6 +399,128 @@ describe('readCardStreamUsageSnapshot', () => {
       expect(row.cliSessionId).toBe(cliSid);
       const usage = readCardStreamUsageSnapshot(row as unknown as Parameters<typeof readCardStreamUsageSnapshot>[0], larkAppId);
       expect(usage?.totalTokens).toBe(960);
+    });
+
+    it('projects authoritative fields on the closed-session projection too', () => {
+      // card stream snapshot can read an existing stream after the session is
+      // closed; GET /api/sessions/:id then uses composeRowFromClosed.
+      const daemonHome = join(root, 'ipc-closed-daemon');
+      const childHome = join(root, 'ipc-closed-child');
+      mkdirSync(daemonHome, { recursive: true });
+      process.env.TRAE_HOME = daemonHome;
+
+      const closedCliSid = randomUUID();
+      writeTraexRollout(daemonHome, closedCliSid, {
+        inputTokens: 900,
+        cachedInputTokens: 300,
+        outputTokens: 60,
+      });
+
+      const larkAppId = 'cli_card_stream_ipc_closed';
+      registerBot({
+        larkAppId,
+        larkAppSecret: '',
+        apiOnly: true,
+        cliId: 'traex',
+        allowedUsers: [],
+        env: { TRAE_HOME: childHome },
+      });
+
+      const session = {
+        sessionId: 'sid_ipc_closed',
+        chatId: 'oc_c', rootMessageId: 'om_c', chatType: 'group', scope: 'thread',
+        status: 'closed', createdAt: new Date().toISOString(), closedAt: new Date().toISOString(),
+        title: 't', larkAppId, cliId: 'traex', cliSessionId: closedCliSid, workingDir: root,
+        adoptedFrom: { cliId: 'traex', sessionId: closedCliSid, cwd: root },
+      } as unknown as Session;
+
+      const row = composeRowFromClosed(session);
+      expect(row.adopt).toBe(true);
+      expect(row.cliSessionId).toBe(closedCliSid);
+      expect(row.traeHome).toBe(daemonHome);
+
+      const usage = readCardStreamUsageSnapshot(row as unknown as Parameters<typeof readCardStreamUsageSnapshot>[0], larkAppId);
+      expect(usage?.totalTokens).toBe(960);
+    });
+
+    it('honors the legacy adopt boolean from an older daemon row without new fields', () => {
+      // Rolling upgrade: a new CLI can receive an old daemon row that has
+      // adopt:true but no adoptedFrom/traeHome. The boolean alone must select
+      // the daemon-inherited home instead of the bot child home.
+      const daemonHome = join(root, 'legacy-adopt-daemon');
+      const childHome = join(root, 'legacy-adopt-child');
+      mkdirSync(daemonHome, { recursive: true });
+      process.env.TRAE_HOME = daemonHome;
+
+      const adoptedCliSid = randomUUID();
+      writeTraexRollout(daemonHome, adoptedCliSid, {
+        inputTokens: 900,
+        cachedInputTokens: 300,
+        outputTokens: 60,
+      });
+
+      const larkAppId = 'cli_card_stream_legacy_adopt';
+      registerBot({
+        larkAppId,
+        larkAppSecret: '',
+        apiOnly: true,
+        cliId: 'traex',
+        allowedUsers: [],
+        env: { TRAE_HOME: childHome },
+      });
+
+      const legacyRow = {
+        sessionId: 'sid_legacy_adopt',
+        cliId: 'traex',
+        cliSessionId: adoptedCliSid,
+        larkAppId,
+        workingDir: root,
+        adopt: true,
+      };
+      const usage = readCardStreamUsageSnapshot(legacyRow, larkAppId);
+      expect(usage?.totalTokens).toBe(960);
+    });
+
+    it('does not resolve traeHome on bulk list rows (includeTokenUsage:false)', () => {
+      // Fleet bulk composition must not perform per-row synchronous env/config
+      // I/O; the field is only needed on the single-session detail route.
+      const daemonHome = join(root, 'bulk-daemon');
+      const childHome = join(root, 'bulk-child');
+      mkdirSync(daemonHome, { recursive: true });
+      process.env.TRAE_HOME = daemonHome;
+
+      const cliSid = randomUUID();
+      writeTraexRollout(childHome, cliSid, { inputTokens: 1, cachedInputTokens: 0, outputTokens: 1 });
+
+      const larkAppId = 'cli_card_stream_bulk';
+      registerBot({
+        larkAppId,
+        larkAppSecret: '',
+        apiOnly: true,
+        cliId: 'traex',
+        allowedUsers: [],
+        env: { TRAE_HOME: childHome },
+      });
+
+      const session = {
+        sessionId: 'sid_bulk',
+        chatId: 'oc_b', rootMessageId: 'om_b', chatType: 'group', scope: 'thread',
+        status: 'active', createdAt: new Date().toISOString(), title: 't',
+        larkAppId, cliId: 'traex', cliSessionId: cliSid, workingDir: root,
+      } as unknown as Session;
+      const bulkOpts = { includeTokenUsage: false, includeTranscriptTodos: false, includeTurnReplyContexts: false };
+
+      expect(composeRowFromPersistedActive(session, bulkOpts).traeHome).toBeUndefined();
+      expect(composeRowFromClosed({ ...session, status: 'closed', closedAt: new Date().toISOString() } as unknown as Session, bulkOpts).traeHome).toBeUndefined();
+
+      const ds = {
+        session, larkAppId, chatId: 'oc_b', chatType: 'group', workingDir: root,
+        worker: { pid: 1 }, lastScreenStatus: 'working', spawnedAt: 1, lastMessageAt: 2,
+      } as unknown as DaemonSession;
+      expect(composeRowFromActive(ds, bulkOpts).traeHome).toBeUndefined();
+
+      // The single-session (no opts) path still projects it.
+      expect(composeRowFromPersistedActive(session).traeHome).toBe(childHome);
     });
   });
 });

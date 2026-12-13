@@ -611,15 +611,20 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     // spawn — previously sat in「启动中」for minutes; project them as working.
     status,
     adopt: !!ds.adoptedFrom,
-    ...traexHomeRowField({
-      cliId: ds.session.cliLaunchSnapshot?.cliId
-        ?? ds.session.cliId
-        ?? ds.session.adoptedFrom?.cliId
-        ?? ds.adoptedFrom?.cliId,
-      session: ds.session,
-      larkAppId: ds.larkAppId,
-      cwd: ds.workingDir ?? ds.session.workingDir ?? ds.session.adoptedFrom?.cwd ?? ds.adoptedFrom?.cwd,
-    }),
+    // traeHome resolution does synchronous env/config work; only the
+    // per-session detail path (opts unset) needs it. Bulk list snapshots pass
+    // includeTokenUsage:false and must not pay one config read per row.
+    ...(opts?.includeTokenUsage !== false
+      ? traexHomeRowField({
+          cliId: ds.session.cliLaunchSnapshot?.cliId
+            ?? ds.session.cliId
+            ?? ds.session.adoptedFrom?.cliId
+            ?? ds.adoptedFrom?.cliId,
+          session: ds.session,
+          larkAppId: ds.larkAppId,
+          cwd: ds.workingDir ?? ds.session.workingDir ?? ds.session.adoptedFrom?.cwd ?? ds.adoptedFrom?.cwd,
+        })
+      : {}),
     spawnedAt: sessionCreatedAtMs(ds.session) || ds.spawnedAt,
     lastMessageAt,
     ...(lastActivityAt > 0 ? { lastActivityAt } : {}),
@@ -708,6 +713,9 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
     } : {}),
     cliInstanceId: s.cliInstanceBinding?.instanceId ?? undefined,
     cliInstanceSource: s.cliInstanceBinding?.source,
+    ...((s.cliSessionId ?? s.adoptedFrom?.sessionId)
+      ? { cliSessionId: s.cliSessionId ?? s.adoptedFrom?.sessionId }
+      : {}),
     creationSource: s.creationSource,
     entryAgent: s.entryAgentHit?.agent ?? s.cliLaunchSnapshot?.entryAgent,
     entryAgentHit: s.entryAgentHit,
@@ -717,6 +725,14 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
     ...closedResumabilityFields(s),
     ...(s.continuity ? { continuity: s.continuity } : {}),
     adopt: !!s.adoptedFrom,
+    ...(opts?.includeTokenUsage !== false
+      ? traexHomeRowField({
+          cliId: s.cliLaunchSnapshot?.cliId ?? s.cliId ?? s.adoptedFrom?.cliId,
+          session: s,
+          larkAppId: s.larkAppId ?? '',
+          cwd: s.workingDir ?? s.adoptedFrom?.cwd,
+        })
+      : {}),
     spawnedAt: sessionCreatedAtMs(s),
     lastMessageAt: s.closedAt ? (parseSessionTime(s.closedAt) ?? sessionLastActivityAtMs(s)) : sessionLastActivityAtMs(s),
     closedAt: s.closedAt ? Date.parse(s.closedAt) : undefined,
@@ -786,12 +802,14 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     ...modelPinField(s),
     status: s.queued ? 'idle' : 'dormant',
     adopt: !!s.adoptedFrom,
-    ...traexHomeRowField({
-      cliId: s.cliLaunchSnapshot?.cliId ?? s.cliId ?? s.adoptedFrom?.cliId,
-      session: s,
-      larkAppId: s.larkAppId ?? '',
-      cwd: s.workingDir ?? s.adoptedFrom?.cwd,
-    }),
+    ...(opts?.includeTokenUsage !== false
+      ? traexHomeRowField({
+          cliId: s.cliLaunchSnapshot?.cliId ?? s.cliId ?? s.adoptedFrom?.cliId,
+          session: s,
+          larkAppId: s.larkAppId ?? '',
+          cwd: s.workingDir ?? s.adoptedFrom?.cwd,
+        })
+      : {}),
     spawnedAt: sessionCreatedAtMs(s),
     lastMessageAt: sessionLastActivityAtMs(s),
     workingDir: s.workingDir,
