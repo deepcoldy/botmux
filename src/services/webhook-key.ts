@@ -97,12 +97,15 @@ function decryptSecret(record: WebhookSecretRecord, key: Buffer): string {
   ]).toString('utf-8');
 }
 
+export function newWebhookSecretRef(): string {
+  return `whsec_${randomUUID()}`;
+}
+
 export function createWebhookSecret(
   plaintext: string,
   dataDir: string = config.session.dataDir,
 ): WebhookSecretRecord {
-  const ref = `whsec_${randomUUID()}`;
-  return setWebhookSecret(ref, plaintext, dataDir);
+  return setWebhookSecret(newWebhookSecretRef(), plaintext, dataDir);
 }
 
 export function generateWebhookSecretPlaintext(): string {

@@ -1,6 +1,8 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
+import { CONNECTOR_INSTRUCTION_MAX_LENGTH } from '../src/dashboard/connector-limits.js';
 import { DropdownField } from '../src/dashboard/web/field-controls.js';
+import { t, ui } from '../src/dashboard/web/ui.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -183,6 +185,76 @@ describe('dashboard connector payload logging controls', () => {
 });
 
 describe('dashboard connector instruction editing', () => {
+  let renderer: TestRenderer.ReactTestRenderer | undefined;
+  const originalLocale = ui.locale;
+
+  afterEach(async () => {
+    if (renderer) await act(async () => renderer!.unmount());
+    renderer = undefined;
+    ui.setLocale(originalLocale);
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ['create', 'zh'], ['create', 'en'], ['edit', 'zh'], ['edit', 'en'],
+  ] as const)('shows a live inline instruction error, blocks %s, and keeps the draft (%s)', async (mode, locale) => {
+    vi.stubGlobal('window', { localStorage: { setItem() {} } });
+    vi.stubGlobal('document', { documentElement: { lang: '' } });
+    vi.stubGlobal('location', { origin: 'https://dashboard.example' });
+    ui.setLocale(locale);
+    const max = CONNECTOR_INSTRUCTION_MAX_LENGTH;
+    const atLimit = 'a'.repeat(max);
+    const overLimit = mode === 'create' ? 'a'.repeat(256 * 1024 + 1) : `${atLimit}!`;
+    const writes: Array<{ url: string; method: string; instruction: string }> = [];
+    const connector = {
+      id: 'conn_instruction', name: 'Alerts', enabled: true, verify: { type: 'token' },
+      target: { mode: 'dynamic', kind: 'turn', botId: 'app1' },
+      promptEnvelope: { sourceName: 'alerts' },
+    };
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST' || init?.method === 'PUT') {
+        const { promptEnvelope } = JSON.parse(String(init.body));
+        writes.push({ url, method: init.method, instruction: promptEnvelope.instruction });
+        return jsonResponse({ ok: true, connector });
+      }
+      if (url === '/api/bots') return jsonResponse({ bots: [{ larkAppId: 'app1', botName: 'Alert Bot' }] });
+      if (url === '/api/groups') return jsonResponse({ chats: [] });
+      if (url === '/api/connectors') return jsonResponse({ connectors: [connector] });
+      return jsonResponse({});
+    }));
+
+    await act(async () => { renderer = TestRenderer.create(React.createElement(ConnectorsPage, { tab: 'webhooks' })); });
+    const root = renderer!.root;
+    const openLabel = t(mode === 'create' ? 'connectors.createTitle' : 'connectors.btnEdit');
+    const open = root.findAllByType('button').find(button => text(button) === openLabel)!;
+    await act(async () => open.props.onClick());
+    if (mode === 'create') {
+      await act(async () => root.findByProps({ id: 'cn-name' }).props.onChange({ currentTarget: { value: connector.name } }));
+    }
+    const field = () => root.findByProps({ id: 'cn-instruction' });
+    const fieldDescriptions = () => field().parent!.findAllByType('small').map(text);
+    const setInstruction = (value: string) => act(async () => field().props.onChange({ currentTarget: { value } }));
+    const submit = () => act(async () => root.findByProps({ id: 'cn-create' }).props.onClick());
+    const draft = ` ${overLimit} `;
+    const message = t('connectors.errInstructionTooLong', { max });
+    await setInstruction(draft);
+    expect(fieldDescriptions()).toEqual([`${overLimit.length}/${max}`, message]);
+    await submit();
+
+    expect(writes).toHaveLength(0);
+    expect(field().props.value).toBe(draft);
+    expect(fieldDescriptions()).toContain(message);
+
+    await setInstruction(` ${atLimit} `);
+    expect(fieldDescriptions()).toEqual([`${max}/${max}`]);
+    await submit();
+    expect(writes).toEqual([{
+      url: mode === 'create' ? '/api/connectors' : '/api/connectors/conn_instruction',
+      method: mode === 'create' ? 'POST' : 'PUT',
+      instruction: atLimit,
+    }]);
+  });
+
   it('keeps the legacy workflow kind visible but disabled in the create surface', () => {
     const options = buildConnectorKindOptions((key) => key);
     expect(options).toEqual([
