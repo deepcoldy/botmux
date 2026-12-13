@@ -25,6 +25,7 @@ import { botHomePath } from '../adapters/cli/read-isolation.js';
 import type { ScheduledTask, ParsedSchedule, ScheduleDeferredTargetState, ScheduleExecutionPosition, ScheduleNotifyEvent, ScheduleRunStats, ScheduledTaskDeferredContext, ScheduledTaskDeferredRun, ScheduleUntilDone } from '../types.js';
 import { normalizeMessageTrigger, normalizeMessageTriggerState } from '../core/schedule-message-trigger-shape.js';
 import { parseScheduleRunAsClaim } from '../core/schedule-run-as.js';
+import { assertScheduleTaskGeneration } from '../core/schedule-task-generation.js';
 import {
   absorbLegacyFailureStats,
   normalizeScheduleNotify,
@@ -1028,10 +1029,13 @@ export function getTask(id: string, appId?: string): ScheduledTask | undefined {
   return stateFor(getFilePath(appId)).tasks.get(id);
 }
 
-export function removeTask(id: string, appId?: string): boolean {
+export function removeTask(id: string, appId?: string, expectedFingerprint?: string): boolean {
   const existed = mutateTasks(working => {
-    const removed = working.delete(id);
-    return { result: removed, changed: removed };
+    const task = working.get(id);
+    if (!task) return { result: false, changed: false };
+    assertScheduleTaskGeneration(task, expectedFingerprint);
+    working.delete(id);
+    return { result: true, changed: true };
   }, appId);
   if (existed) logger.info(`[schedule-store] Removed task ${id}`);
   return existed;
@@ -1044,10 +1048,13 @@ export function updateTask(
     | 'runStats' | 'untilDone' | 'notify' | 'deferredRun' | 'messageTrigger' | 'messageTriggerState'
   >> & { chatIds?: readonly string[] | null },
   appId?: string,
+  expectedFingerprint?: string,
 ): boolean {
   return mutateTasks(working => {
     const task = working.get(id);
     if (!task) return { result: false, changed: false };
+    // mutateTasks holds the cross-process file lock and has just re-read disk.
+    assertScheduleTaskGeneration(task, expectedFingerprint);
     const targetUpdate = updates.chatId !== undefined || updates.chatIds !== undefined;
     const targets = targetUpdate
       ? normalizeScheduleChatTargets({
@@ -1159,10 +1166,12 @@ export function requestRunNow(
   id: string,
   nextRunAt = new Date().toISOString(),
   appId?: string,
+  expectedFingerprint?: string,
 ): { ok: true } | { ok: false; error: 'not_found' | 'already_running' | 'disabled' } {
   return mutateTasks<{ ok: true } | { ok: false; error: 'not_found' | 'already_running' | 'disabled' }>(working => {
     const task = working.get(id);
     if (!task) return { result: { ok: false, error: 'not_found' } as const, changed: false };
+    assertScheduleTaskGeneration(task, expectedFingerprint);
     if (task.lastStatus === 'running') {
       return { result: { ok: false, error: 'already_running' } as const, changed: false };
     }

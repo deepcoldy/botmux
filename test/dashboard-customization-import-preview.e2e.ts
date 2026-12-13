@@ -50,7 +50,7 @@ describe('Dashboard customization importpreview', () => {
   afterEach(async () => { await page.close(); });
   afterAll(async () => { await browser.close(); });
 
-  const summary = { adds: 1, replaces: 0, disables: 0, unchanged: 0 };
+  const summary = { adds: 1, replaces: 0, disables: 0, removes: 0, unchanged: 0 };
   function preview(after: string) {
     return { ok: true, applied: false, preview: { summary, diff: [{ kind: 'prompt', id: 'ai.routing.intro', locale: 'zh', action: 'add', after }] } };
   }
@@ -224,4 +224,18 @@ describe('Dashboard customization importpreview', () => {
     await page.locator('.cz-modal').waitFor({ state: 'detached' });
   });
 
+
+  it('shows the overrides a replace-import would remove with their current value', async () => {
+    await page.getByRole('button', { name: '导入 bundle' }).click();
+    await input().fill(JSON.stringify({ schemaVersion: 1, kind: 'botmux-customization-bundle' }));
+    await page.getByRole('button', { name: '预览差异' }).click();
+    await expect.poll(() => writes.length).toBe(1);
+    await writes[0].fulfill({ json: { ok: true, applied: false, preview: {
+      summary: { adds: 0, replaces: 0, disables: 0, removes: 1, unchanged: 0 },
+      diff: [{ kind: 'skill', id: 'botmux-send', action: 'remove', before: 'CURRENT-BODY' }],
+    } } });
+    const row = page.locator('.cz-diff-remove');
+    await row.waitFor();
+    expect(await row.locator('.cz-diff-after').textContent()).toBe('CURRENT-BODY');
+  });
 });
