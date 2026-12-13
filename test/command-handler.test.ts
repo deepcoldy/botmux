@@ -277,6 +277,7 @@ vi.mock('../src/core/scheduler.js', () => ({
   enableTask: vi.fn(),
   disableTask: vi.fn(),
   runTaskNow: vi.fn(),
+  getRuntimeTask: vi.fn(),
   parseNaturalSchedule: vi.fn().mockReturnValue(null),
   parseSchedule: vi.fn(),
   getNextRun: vi.fn(),
@@ -406,6 +407,7 @@ vi.mock('../src/im/lark/client.js', () => ({
   sendMessage: vi.fn(async () => 'card-msg-id'),
   sendUserMessage: vi.fn(async () => 'private-msg-id'),
   uploadImage: vi.fn(async () => 'img_uploaded'),
+  listChatMemberOpenIds: vi.fn(async () => ['ou_sender']),
   // /relay picker replies land anchored at the invocation message / 话题 via
   // replyMessage (reply-at-invocation), not sessionReply. Args mirror the
   // real signature: (appId, messageId, content, msgType, replyInThread).
@@ -9159,6 +9161,8 @@ describe('handleCommand', () => {
   // ─── /schedule ──────────────────────────────────────────────────────────
 
   describe('/schedule', () => {
+    afterEach(() => { vi.mocked(isKnownPeerBot).mockReturnValue(false); });
+
     it.each([
       { enabled: true, chatType: 'group', senderId: 'ou_sender', redacted: true },
       { enabled: false, chatType: 'group', senderId: 'ou_sender', redacted: false },
@@ -9267,19 +9271,54 @@ describe('handleCommand', () => {
 
     it('should remove a task by id', async () => {
       vi.mocked(scheduler.removeTask).mockReturnValue(true);
+      vi.mocked(canOperate).mockReturnValue(true);
+      vi.mocked(scheduler.getRuntimeTask).mockReturnValue({
+        id: 'task-1',
+        chatId: CHAT_ID,
+        larkAppId: LARK_APP_ID,
+        ownerOpenId: 'ou_sender',
+      } as any);
 
       const ds = makeDaemonSession();
       const deps = makeDeps(ds);
 
       await handleCommand('/schedule', ROOT_ID, makeLarkMessage('/schedule remove task-1'), deps, LARK_APP_ID);
 
-      expect(scheduler.removeTask).toHaveBeenCalledWith('task-1');
+      expect(scheduler.removeTask).toHaveBeenCalledWith('task-1', undefined);
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain('已删除定时任务 task-1');
     });
 
+    it.each([
+      { entry: 'thread cross-ref', botSender: true, trustUnionId: 'on_peer', manages: true },
+      { entry: 'new-topic cross-ref', botSender: false, trustUnionId: undefined, manages: false },
+    ])('uses the narrowed gate identity for an unknown-type $entry peer', async ({ botSender, trustUnionId, manages }) => {
+      vi.mocked(canOperate).mockReturnValue(false);
+      vi.mocked(canOperateBotSender).mockReturnValue(true);
+      vi.mocked(scheduler.removeTask).mockReturnValue(true);
+      vi.mocked(scheduler.getRuntimeTask).mockReturnValue({
+        id: 'task-1', chatId: CHAT_ID, larkAppId: LARK_APP_ID, ownerOpenId: 'ou_creator',
+      } as any);
+      const deps = makeDeps(makeDaemonSession());
+
+      await handleCommand('/schedule', ROOT_ID, makeLarkMessage('/schedule remove task-1', {
+        senderId: 'ou_peer', senderUnionId: 'on_peer', senderType: 'unknown',
+      }), deps, LARK_APP_ID, undefined, {
+        botSender, openId: 'ou_peer', trustUnionId, trustAppId: undefined,
+      });
+
+      expect(scheduler.removeTask).toHaveBeenCalledTimes(manages ? 1 : 0);
+      if (manages) {
+        expect(canOperateBotSender).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID, 'ou_peer', 'on_peer', undefined);
+        expect(scheduler.removeTask).toHaveBeenCalledWith('task-1', undefined);
+      } else {
+        expect(canOperateBotSender).not.toHaveBeenCalled();
+      }
+    });
+
     it('should reply not found when removing nonexistent task', async () => {
       vi.mocked(scheduler.removeTask).mockReturnValue(false);
+      vi.mocked(scheduler.getRuntimeTask).mockReturnValue(undefined);
 
       const ds = makeDaemonSession();
       const deps = makeDeps(ds);
@@ -9292,39 +9331,60 @@ describe('handleCommand', () => {
 
     it('should enable a task', async () => {
       vi.mocked(scheduler.enableTask).mockReturnValue(true);
+      vi.mocked(canOperate).mockReturnValue(true);
+      vi.mocked(scheduler.getRuntimeTask).mockReturnValue({
+        id: 'task-1',
+        chatId: CHAT_ID,
+        larkAppId: LARK_APP_ID,
+        ownerOpenId: 'ou_sender',
+      } as any);
 
       const ds = makeDaemonSession();
       const deps = makeDeps(ds);
 
       await handleCommand('/schedule', ROOT_ID, makeLarkMessage('/schedule enable task-1'), deps, LARK_APP_ID);
 
-      expect(scheduler.enableTask).toHaveBeenCalledWith('task-1');
+      expect(scheduler.enableTask).toHaveBeenCalledWith('task-1', undefined);
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain('已启用定时任务 task-1');
     });
 
     it('should disable a task', async () => {
       vi.mocked(scheduler.disableTask).mockReturnValue(true);
+      vi.mocked(canOperate).mockReturnValue(true);
+      vi.mocked(scheduler.getRuntimeTask).mockReturnValue({
+        id: 'task-1',
+        chatId: CHAT_ID,
+        larkAppId: LARK_APP_ID,
+        ownerOpenId: 'ou_sender',
+      } as any);
 
       const ds = makeDaemonSession();
       const deps = makeDeps(ds);
 
       await handleCommand('/schedule', ROOT_ID, makeLarkMessage('/schedule disable task-1'), deps, LARK_APP_ID);
 
-      expect(scheduler.disableTask).toHaveBeenCalledWith('task-1');
+      expect(scheduler.disableTask).toHaveBeenCalledWith('task-1', undefined);
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain('已禁用定时任务 task-1');
     });
 
     it('should run a task immediately', async () => {
       vi.mocked(scheduler.runTaskNow).mockReturnValue(true);
+      vi.mocked(canOperate).mockReturnValue(true);
+      vi.mocked(scheduler.getRuntimeTask).mockReturnValue({
+        id: 'task-1',
+        chatId: CHAT_ID,
+        larkAppId: LARK_APP_ID,
+        ownerOpenId: 'ou_sender',
+      } as any);
 
       const ds = makeDaemonSession();
       const deps = makeDeps(ds);
 
       await handleCommand('/schedule', ROOT_ID, makeLarkMessage('/schedule run task-1'), deps, LARK_APP_ID);
 
-      expect(scheduler.runTaskNow).toHaveBeenCalledWith('task-1');
+      expect(scheduler.runTaskNow).toHaveBeenCalledWith('task-1', undefined);
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain('已触发定时任务 task-1 立即执行');
     });
@@ -9712,6 +9772,33 @@ describe('handleCommand', () => {
       expect(callArgs.owner).toEqual({ kind: 'ownerless' });
       expect(JSON.stringify(callArgs)).not.toContain('ou_bot_sender');
       expect(JSON.stringify(callArgs)).not.toContain('on_bot_sender');
+    });
+
+    it.each([
+      { entry: 'new-topic', botSender: false, trustUnionId: undefined },
+      { entry: 'thread', botSender: true, trustUnionId: 'on_peer_bot' },
+    ])('keeps a user-typed cross-ref peer bot ownerless for $entry NL creation', async ({ botSender, trustUnionId }) => {
+      vi.mocked(isKnownPeerBot).mockReturnValue(true);
+      vi.mocked(scheduler.parseNaturalSchedule).mockReturnValue({
+        parsed: { kind: 'cron', expr: '0 9 * * *', display: '每日 09:00' },
+        prompt: '生成日报', name: '生成日报',
+      });
+      vi.mocked(scheduler.extractScheduleModifiers).mockImplementation((prompt: string) => ({
+        deliver: 'origin' as const, silent: false, prompt,
+      }));
+      vi.mocked(scheduler.addTask).mockReturnValue({ id: 'task-peer-bot' } as any);
+      vi.mocked(scheduler.getNextRun).mockReturnValue(new Date('2026-03-28T09:00:00+08:00'));
+
+      await handleCommand('/schedule', ROOT_ID, makeLarkMessage('/schedule 每日9:00 生成日报', {
+        senderId: 'ou_peer_bot', senderUnionId: 'on_peer_bot', senderType: 'user',
+      }), makeDeps(makeDaemonSession()), LARK_APP_ID, undefined, {
+        botSender, openId: 'ou_peer_bot', trustUnionId, trustAppId: undefined,
+      });
+
+      const callArgs = (scheduler.addTask as ReturnType<typeof vi.fn>).mock.calls[0][0];
+      expect(callArgs.owner).toEqual({ kind: 'ownerless' });
+      expect(JSON.stringify(callArgs)).not.toContain('ou_peer_bot');
+      expect(JSON.stringify(callArgs)).not.toContain('on_peer_bot');
     });
   });
 
