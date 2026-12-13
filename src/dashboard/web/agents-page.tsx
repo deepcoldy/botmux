@@ -233,6 +233,8 @@ export function AgentsPage() {
   const tr = useT();
   const mountedRef = useRef(true);
   const gateRef = useRef(createRefreshGate());
+  const editorDirtyRef = useRef(false);
+  const refreshConfirmationRef = useRef<AbortController | null>(null);
   const [snapshot, setSnapshot] = useState<AgentsSnapshot>({ agents: [], links: {} });
   const [bots, setBots] = useState<BotDefaultsRow[]>([]);
   const [cliState, setCliState] = useState<CliOptionsState>(fallbackCliOptionsState);
@@ -269,7 +271,11 @@ export function AgentsPage() {
     mountedRef.current = true;
     void refresh();
     const off = store.onBotsChanged(() => { if (mountedRef.current) void refresh(); });
-    return () => { mountedRef.current = false; off(); };
+    return () => {
+      mountedRef.current = false;
+      refreshConfirmationRef.current?.abort();
+      off();
+    };
   }, [refresh]);
 
   const statuses = useMemo(() => computeStatuses(snapshot, bots), [snapshot, bots]);
@@ -280,6 +286,29 @@ export function AgentsPage() {
     if (selectedId && !snapshot.agents.some(agent => agent.id === selectedId)) setSelectedId(null);
     else if (!selectedId && snapshot.agents.length) setSelectedId(snapshot.agents[0]!.id);
   }, [loading, snapshot.agents, selectedId]);
+
+  async function refreshManually() {
+    if (refreshConfirmationRef.current) return;
+    if (editorDirtyRef.current) {
+      const controller = new AbortController();
+      refreshConfirmationRef.current = controller;
+      try {
+        const ok = await confirm({
+          title: tr('agents.confirmRefreshTitle'),
+          message: tr('agents.confirmRefreshBody'),
+          confirmLabel: tr('agents.refresh'),
+          cancelLabel: tr('agents.cancel'),
+          danger: true,
+          signal: controller.signal,
+        });
+        if (!ok || !mountedRef.current) return;
+      } finally {
+        refreshConfirmationRef.current = null;
+      }
+    }
+    setRefreshing(true);
+    await refresh().finally(() => setRefreshing(false));
+  }
 
   const openAgent = (id: string) => { setSelectedId(id); setView('list'); };
 
@@ -321,6 +350,7 @@ export function AgentsPage() {
         cliState={cliState}
         canEdit={canEdit}
         selectedId={selectedId}
+        editorDirtyRef={editorDirtyRef}
         onSelect={setSelectedId}
         onCreate={() => setCreateOpen(true)}
         onOpenLink={(appId, agentId) => setLinkTarget({ appId, agentId })}
@@ -362,10 +392,7 @@ export function AgentsPage() {
             label={tr('agents.refresh')}
             busy={refreshing}
             disabled={refreshing}
-            onClick={() => {
-              setRefreshing(true);
-              void refresh().finally(() => setRefreshing(false));
-            }}
+            onClick={() => void refreshManually()}
           />
           {canEdit ? (
             <CreateActionButton className="page-primary-action" onClick={() => setCreateOpen(true)}>
@@ -635,6 +662,7 @@ function AgentListView(props: {
   cliState: CliOptionsState;
   canEdit: boolean;
   selectedId: string | null;
+  editorDirtyRef: React.RefObject<boolean>;
   onSelect(id: string): void;
   onCreate(): void;
   onOpenLink(appId: string, agentId: string | null): void;
@@ -685,6 +713,7 @@ function AgentListView(props: {
             statuses={props.statuses}
             cliState={cliState}
             canEdit={props.canEdit}
+            editorDirtyRef={props.editorDirtyRef}
             onOpenLink={props.onOpenLink}
             onSaved={props.onSaved}
             onDeleted={props.onDeleted}
@@ -769,6 +798,7 @@ function AgentEditor(props: {
   statuses: Map<string, AgentLinkStatus>;
   cliState: CliOptionsState;
   canEdit: boolean;
+  editorDirtyRef: React.RefObject<boolean>;
   onOpenLink(appId: string, agentId: string | null): void;
   onSaved(next: AgentsSnapshot, agent: AgentSectionsConfig | null, targets: readonly BotDefaultsRow[]): Promise<void>;
   onDeleted(next: AgentsSnapshot): void;
@@ -776,7 +806,7 @@ function AgentEditor(props: {
   onLinked(next: AgentsSnapshot): Promise<void>;
 }) {
   const tr = useT();
-  const { agent, cliState, canEdit } = props;
+  const { agent, cliState, canEdit, editorDirtyRef } = props;
   const initial = useMemo(() => draftFromAgent(agent), [agent]);
   const [draft, setDraft] = useState<Draft>(initial);
   const [busy, setBusy] = useState(false);
@@ -786,6 +816,11 @@ function AgentEditor(props: {
   useEffect(() => { setDraft(initial); setError(null); }, [initial]);
 
   const dirty = JSON.stringify(inputFromDraft(draft)) !== JSON.stringify(inputFromDraft(initial));
+  useEffect(() => {
+    editorDirtyRef.current = dirty;
+    return () => { editorDirtyRef.current = false; };
+  }, [dirty, editorDirtyRef]);
+
   const linkedIds = agentLinkedBots(props.snapshot, agent.id);
   const linkedBots = props.bots.filter(bot => linkedIds.includes(bot.larkAppId));
   const otherBots = props.bots.filter(bot => !linkedIds.includes(bot.larkAppId));
