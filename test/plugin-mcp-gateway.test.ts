@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { createServer } from 'node:net';
+import { createServer, type Socket } from 'node:net';
 import { PassThrough, Writable } from 'node:stream';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -39,6 +39,32 @@ import { acceptMcpGatewayHandshake, mcpGatewayAuthTokenPath } from '../src/core/
 import { buildSeatbeltProfile } from '../src/adapters/cli/read-isolation.js';
 import { prepareProtectedMcpWorkerProvisioning } from '../src/core/protected-mcp-capabilities.js';
 import { isBunRuntime, spawnSyncTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
+
+// Writable that parks every _write callback until the test releases it, so the
+// relay's backpressure state can be held open deterministically.
+class GatedWritable extends Writable {
+  readonly chunks: string[] = [];
+  private parked: Array<(error?: Error | null) => void> = [];
+  constructor() {
+    super({ highWaterMark: 1 });
+  }
+  override _write(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
+    this.chunks.push(chunk.toString());
+    this.parked.push(callback);
+  }
+  get held(): number {
+    return this.parked.length;
+  }
+  releaseOne(): void {
+    this.parked.shift()?.();
+  }
+  async flush(): Promise<void> {
+    for (let guard = 0; guard < 500 && this.parked.length > 0; guard++) {
+      this.releaseOne();
+      await new Promise(resolve => setTimeout(resolve, 2));
+    }
+  }
+}
 
 describe('plugin MCP Gateway', () => {
   let home: string;
@@ -1455,6 +1481,140 @@ describe('plugin MCP Gateway', () => {
     } finally {
       input.end();
       server.close();
+    }
+  });
+
+  it('keeps complete responses across a Gateway replacement while stdout is blocked', async () => {
+    const sockPath = join(home, 'g-bp-reconnect.sock');
+    writeFileSync(mcpGatewayAuthTokenPath(sockPath), 'test-token');
+    const gateway = createServer();
+    gateway.listen(sockPath);
+    await once(gateway, 'listening');
+
+    // Handshake then attach the data listener BEFORE resume, matching the
+    // handshake helper's pause/resume contract (early bytes must not be dropped).
+    const acceptConn = async (): Promise<Socket> => {
+      const [socket] = await once(gateway, 'connection') as [Socket];
+      if (!(await acceptMcpGatewayHandshake(socket, 'test-token'))) {
+        socket.destroy();
+        throw new Error('handshake rejected');
+      }
+      return socket;
+    };
+    const waitForInitialize = (socket: Socket, label: string): Promise<void> => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`${label} did not reach gateway`)), 10_000);
+      socket.on('data', (chunk: Buffer) => {
+        if (chunk.toString().includes('"initialize"')) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+
+    const output = new GatedWritable();
+    const input = new PassThrough();
+    const conn1Event = once(gateway, 'connection') as Promise<[Socket]>;
+    const relay = runReconnectingMcpRelay(sockPath, {
+      input,
+      output,
+      env: { BOTMUX_MCP_RELAY_BACKOFF_MS: '5' },
+    });
+    try {
+      const [conn1] = await conn1Event;
+      if (!(await acceptMcpGatewayHandshake(conn1, 'test-token'))) {
+        conn1.destroy();
+        throw new Error('handshake rejected');
+      }
+      const initRequest = JSON.stringify({ jsonrpc: '2.0', id: 100, method: 'initialize', params: {} }) + '\n';
+      const initSeen = waitForInitialize(conn1, 'initialize');
+      conn1.resume();
+      input.write(initRequest);
+      await initSeen;
+
+      // First response parks the slow stdout; two more complete responses queue
+      // in the relay; the trailing partial line belongs to this dying connection.
+      const initResponse = JSON.stringify({ jsonrpc: '2.0', id: 100, result: { serverInfo: { name: 'g' } } }) + '\n';
+      const response = (id: number): string => JSON.stringify({ jsonrpc: '2.0', id, result: {} }) + '\n';
+      conn1.write(initResponse + response(1) + response(2) + '{"jsonrpc":"2.0","id":3,"result":{"text":"partial');
+      await vi.waitFor(() => expect(output.held).toBe(1), { timeout: 10_000 });
+      await new Promise(resolve => setTimeout(resolve, 20));
+
+      // The host dies and a fresh gateway accepts the reconnect on the same path.
+      const conn2Promise = acceptConn();
+      conn1.destroy();
+      const conn2 = await conn2Promise;
+      const replaySeen = waitForInitialize(conn2, 'initialize replay');
+      conn2.resume();
+      await replaySeen;
+
+      await output.flush();
+      await vi.waitFor(() => expect(output.held).toBe(0), { timeout: 10_000 });
+
+      // The replayed initialize response must be suppressed (client already saw
+      // the original); a new response after the drain must still flow in order.
+      conn2.write(JSON.stringify({ jsonrpc: '2.0', id: 100, result: { serverInfo: { name: 'g2' } } }) + '\n');
+      conn2.write(response(6));
+      await vi.waitFor(() => expect(output.chunks.some(chunk => JSON.parse(chunk).id === 6)).toBe(true), { timeout: 10_000 });
+      await new Promise(resolve => setTimeout(resolve, 20));
+
+      const ids = output.chunks.map(chunk => JSON.parse(chunk).id);
+      expect(ids).toEqual([100, 1, 2, 6]);
+      expect(output.chunks.every(chunk => {
+        try { JSON.parse(chunk); return true; } catch { return false; }
+      })).toBe(true);
+      expect(output.chunks.filter(chunk => JSON.parse(chunk).id === 100)).toHaveLength(1);
+    } finally {
+      input.end();
+      gateway.close();
+      await relay.catch(() => undefined);
+      expect(output.listenerCount('drain')).toBe(0);
+    }
+  });
+
+  it('removes the drain listener when the relay settles while stdout remains blocked', async () => {
+    const sockPath = join(home, 'g-bp-end.sock');
+    writeFileSync(mcpGatewayAuthTokenPath(sockPath), 'test-token');
+    const gateway = createServer();
+    const conns: Socket[] = [];
+    gateway.on('connection', async (socket) => {
+      if (!(await acceptMcpGatewayHandshake(socket, 'test-token'))) {
+        socket.destroy();
+        return;
+      }
+      socket.resume();
+      conns.push(socket);
+    });
+    gateway.listen(sockPath);
+    await once(gateway, 'listening');
+
+    const output = new GatedWritable();
+    const input = new PassThrough();
+    const relay = runReconnectingMcpRelay(sockPath, {
+      input,
+      output,
+      env: { BOTMUX_MCP_RELAY_BACKOFF_MS: '5' },
+    });
+    try {
+      const deadline = Date.now() + 10_000;
+      while (conns.length === 0) {
+        if (Date.now() > deadline) throw new Error('gateway connection timeout');
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      conns[0].write(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }) + '\n');
+      conns[0].write(JSON.stringify({ jsonrpc: '2.0', id: 2, result: {} }) + '\n');
+      await vi.waitFor(() => expect(output.held).toBe(1), { timeout: 10_000 });
+      expect(output.listenerCount('drain')).toBe(1);
+
+      // Stdin ends before drain ever fires: the relay must settle and detach.
+      input.end();
+      conns[0].destroy();
+      await relay.catch(() => undefined);
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(output.listenerCount('drain')).toBe(0);
+    } finally {
+      input.end();
+      for (const conn of conns) conn.destroy();
+      gateway.close();
     }
   });
 
