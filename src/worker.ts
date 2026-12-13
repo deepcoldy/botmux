@@ -44930,7 +44930,11 @@ async function spawnCliBody(
   // reset the Claude model-fallback dedupe/live-proof state here too; otherwise
   // a same-model first live turn after the bypassed respawn is deduped away and
   // the stale fence never clears. startBridgeWatcher re-establishes the floor.
-  modelFallbackTracker.reset();
+  // The typeof guard keeps AST function harnesses that extract spawnCliBody
+  // without the module singleton in scope working (production always has it).
+  if (typeof modelFallbackTracker !== 'undefined' && modelFallbackTracker) {
+    modelFallbackTracker.reset();
+  }
   terminalEffortTracker.reset();
   terminalEffortPendingChoice = undefined;
   terminalEffortAwaitingClaudeChoice = undefined;
