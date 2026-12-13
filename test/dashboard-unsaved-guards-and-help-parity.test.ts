@@ -1258,6 +1258,71 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
     expect(badgeText()).not.toContain(dashboardT('roles.configured'));
   });
 
+  it('R6-1 a late stale-profile entries call must not invalidate the active profile in-flight entries', async () => {
+    const P = 'profile-p';
+    const Q = 'profile-q';
+    const A = 'cli_bot_a';
+    const B2 = 'cli_bot_b2'; // only configured in Q, so it distinguishes Q's commit from stale P entries
+    const { win } = profileRaceWindow();
+    let resolvePut: ((r: Response) => void) | undefined;
+    const putP = new Promise<Response>(res => { resolvePut = res; });
+    let resolveListAfterSave: ((r: Response) => void) | undefined;
+    const listP = new Promise<Response>(res => { resolveListAfterSave = res; });
+    let holdList = false;
+    let releaseQ: (() => void) | undefined;
+    const qGate = new Promise<void>(res => { releaseQ = res; });
+
+    const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
+      if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: A }, { larkAppId: B2 }] });
+      if (url === '/api/role-profiles') {
+        // The save's post-PUT profile-list refresh is held until the switch is done.
+        if (holdList) { holdList = false; return listP; }
+        return Response.json({ profiles: [{ profileId: P }, { profileId: Q }] });
+      }
+      if (url === `/api/role-profiles/${P}`) return Response.json({ entries: [{ profileId: P, larkAppId: A, content: 'P' }] });
+      if (url === `/api/role-profiles/${Q}`) {
+        // Hold Q's load; build a fresh Response per fetch after release so a
+        // shared body stream cannot be consumed twice.
+        await qGate;
+        return Response.json({ entries: [{ profileId: Q, larkAppId: B2, content: 'Q' }] });
+      }
+      if (url === `/api/role-profiles/${P}/${A}`) {
+        if (init?.method === 'PUT') return putP;
+        return Response.json({ profileId: P, larkAppId: A, content: 'P' });
+      }
+      return Response.json({ roles: [], profiles: [] });
+    });
+    const ta = () => root.findByProps({ id: 'roles-profile-textarea' });
+    const badgeB2 = () => collectText(root.findAll(n => n.props?.['data-profile-bot-id'] === B2).at(-1) ?? null);
+    await act(async () => { root.find(n => n.props?.['data-profile-id'] === P).props.onClick(); });
+    await flushMicrotasks();
+    await act(async () => { root.find(n => n.props?.['data-profile-bot-id'] === A).props.onClick(); });
+    await flushMicrotasks();
+    await act(async () => { ta().props.onChange({ target: { value: 'P-NEW' } }); });
+
+    // Save P; hold its post-success profile-list refresh.
+    holdList = true;
+    await act(async () => { root.findByProps({ id: 'roles-profile-save' }).props.onClick(); });
+    await act(async () => { resolvePut!(Response.json({ ok: true })); });
+    await flushMicrotasks(10);
+
+    // Switch to Q; Q's entries request is in flight (held). B2 is absent from P.
+    await act(async () => { root.find(n => n.props?.['data-profile-id'] === Q).props.onClick(); });
+    await flushMicrotasks(10);
+    expect(badgeB2()).toContain(dashboardT('roles.unconfigured'));
+
+    // Release P's list refresh; P's late entries helper runs and (on the buggy
+    // code) bumps the global generation, invalidating Q's held request.
+    await act(async () => { resolveListAfterSave!(Response.json({ profiles: [{ profileId: P }, { profileId: Q }] })); });
+    await flushMicrotasks(10);
+
+    // Q's valid entries (B2 configured) must still be allowed to commit.
+    await act(async () => { releaseQ!(); });
+    await flushMicrotasks(10);
+    expect(badgeB2()).toContain(dashboardT('roles.configured'));
+    expect(badgeB2()).not.toContain(dashboardT('roles.unconfigured'));
+  });
+
   it('CustomizationPage guards prompt fragment and built-in skill drafts across stage/locale switches and clears on cancel/save', async () => {
     const win = createFakeWindow('#/customization');
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);

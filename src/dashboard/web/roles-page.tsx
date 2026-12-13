@@ -718,6 +718,10 @@ export function RolesPage(props: { tab: RolesTab }) {
   // Save/delete/select/refresh all funnel through this so an older response can
   // never overwrite a newer result (e.g. a save's entries landing after delete).
   const refreshProfileEntriesGuarded = async (profileId: string): Promise<void> => {
+    // A late request for a profile the user has already left must not bump the
+    // global generation: doing so would invalidate the active profile's
+    // in-flight load. Re-check synchronously before taking a generation slot.
+    if (profileSelectionRef.current.profileId !== profileId) return;
     const gen = ++profileEntriesGenRef.current;
     const entries = await loadProfileEntries(profileId);
     if (!alive.current || gen !== profileEntriesGenRef.current) return;
@@ -844,6 +848,10 @@ export function RolesPage(props: { tab: RolesTab }) {
       if (profileSelectionRef.current.profileId === profileId) {
         const nextProfiles = await refreshProfiles();
         if (!alive.current) return;
+        // The profile may have changed during the profile-list await; do not
+        // issue a stale entries request that could invalidate the new profile's
+        // in-flight generation.
+        if (profileSelectionRef.current.profileId !== profileId) return;
         await refreshProfileEntriesGuarded(profileId);
         if (!alive.current) return;
         if (profileSelectionRef.current.profileId !== profileId) return;
@@ -877,6 +885,7 @@ export function RolesPage(props: { tab: RolesTab }) {
       profileEditorRowRef.current = null;
       const nextProfiles = await refreshProfiles();
       if (!alive.current) return;
+      if (profileSelectionRef.current.profileId !== selectedProfileId) return;
       await refreshProfileEntriesGuarded(selectedProfileId);
       if (!alive.current) return;
       void refreshRoleContext(groups, nextProfiles);
