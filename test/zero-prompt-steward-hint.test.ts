@@ -289,3 +289,30 @@ describe('the steward pointer never leaks into human-facing title/preview text',
     expect(narrow).toContain(USER_TEXT);
   });
 });
+
+describe('narrow display strip stays linear on malformed repeated blocks', () => {
+  // Regression (#5211 R2 P2): the chained lazy regexes rescanned the whole tail
+  // for a close from every repeated UNCLOSED opener -> O(N^2) (~1.6s at 272k
+  // chars). The cursor walker must handle the same input in single-digit ms.
+  it('does not blow up on many unclosed steward openers', () => {
+    const evil = '<botmux_steward chat_id="oc_home">'.repeat(10_000) + '实际任务';
+    const started = performance.now();
+    const out = stripBotmuxDisplayBlocks(evil);
+    const elapsedMs = performance.now() - started;
+    // Generous ceiling: the linear walk is tens of ms even under load, while
+    // the old regex took multiple seconds at this size.
+    expect(elapsedMs).toBeLessThan(1000);
+    // Malformed/unclosed input is preserved (no close to pair), but the real
+    // trailing user text survives and the call terminates.
+    expect(out).toContain('实际任务');
+  });
+
+  it('still strips a well-formed block that follows an unclosed run', () => {
+    const mixed = '<botmux_steward chat_id="oc_home">'.repeat(5)
+      + '<botmux_steward chat_id="oc_home">real pointer</botmux_steward>'
+      + '实际任务';
+    const out = stripBotmuxDisplayBlocks(mixed);
+    expect(out).toContain('实际任务');
+    expect(out).not.toContain('real pointer');
+  });
+});

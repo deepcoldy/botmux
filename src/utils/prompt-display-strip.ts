@@ -1,4 +1,22 @@
 /**
+ * Paired (open … close) display blocks removed whole by the narrow title
+ * cleaner. Keep this set narrow on purpose: it is the title/preview mirror of
+ * the blocks that can lead an envelope-less prompt, not the full envelope set
+ * (see {@link BOTMUX_ENVELOPE_TAGS}).
+ */
+const DISPLAY_PAIRED_TAGS: ReadonlySet<string> = new Set([
+  'botmux_formatting',
+  'botmux_response_style',
+  'botmux_steward',
+  'cross_chat_reply_hint',
+]);
+
+/** Self-closing-only display blocks (`<tag … />`). */
+const DISPLAY_SELF_CLOSING_TAGS: ReadonlySet<string> = new Set([
+  'message_location',
+]);
+
+/**
  * Strip botmux-internal prompt blocks from text that is shown back to a human
  * as the user's own words (/adopt titles, /rewind previews, card excerpts).
  *
@@ -9,24 +27,95 @@
  * strip removes the angle brackets but leaves the block's body in the visible
  * text, so the whole element (tags + body) must go.
  *
- * Scope is deliberately limited to `<botmux_formatting>`: other leading blocks
- * (e.g. `<session_id>` on envelope-less codex shapes) pre-date this feature on
- * the same unreachable-in-practice picker path and changing their handling here
- * would mix an unrelated behavior change into the feature.
+ * Linear O(N) cursor walk. The previous implementation chained lazy regexes
+ * (`<tag>[\s\S]*?</tag>`); on a run of repeated UNCLOSED opens each opener
+ * rescanned the whole tail for a close, which is O(N²) (measured ~1.6s at
+ * 272k chars). A missing close marks that tag dead so later same-tag opens are
+ * emitted verbatim without another tail scan. Malformed input only — every
+ * block botmux itself renders is well-formed.
  */
 export function stripBotmuxDisplayBlocks(text: string): string {
-  return text
-    .replace(/<botmux_formatting>[\s\S]*?<\/botmux_formatting>/g, ' ')
-    // response-style rides the same appended-after-user shape in bare
-    // (transcript + solo) turns, so title/picker mirrors must drop it too.
-    .replace(/<botmux_response_style>[\s\S]*?<\/botmux_response_style>/g, ' ')
-    // The steward pointer is the one block retained in zero-injection input and
-    // therefore LEADS an envelope-less zero prompt (no <user_message> to key on);
-    // transcript/picker title extractors using this narrow strip must drop it
-    // whole as well, or its body becomes the session title.
-    .replace(/<botmux_steward\b[^>]*>[\s\S]*?<\/botmux_steward>/g, ' ')
-    .replace(/<message_location\b[^>]*\/>/g, ' ')
-    .replace(/<cross_chat_reply_hint\b[^>]*>[\s\S]*?<\/cross_chat_reply_hint>/g, ' ');
+  const out: string[] = [];
+  const dead = new Set<string>();
+  const n = text.length;
+  let i = 0;
+  while (i < n) {
+    if (text[i] !== '<') {
+      out.push(text[i]!);
+      i++;
+      continue;
+    }
+    // Parse the tag name up to its first delimiter. Including '<' as a
+    // delimiter bounds the inner scan on runs of '<'.
+    let nameEnd = -1;
+    for (let j = i + 1; j < n; j++) {
+      const ch = text[j]!;
+      if (ch === '>' || ch === ' ' || ch === '\n' || ch === '\t' || ch === '\r' || ch === '/' || ch === '<') {
+        nameEnd = j;
+        break;
+      }
+    }
+    if (nameEnd === -1) {
+      out.push(text.slice(i));
+      break;
+    }
+    const delim = text[nameEnd]!;
+    if (delim === '<') {
+      out.push('<');
+      i++;
+      continue;
+    }
+    const tag = text.slice(i + 1, nameEnd);
+    const paired = DISPLAY_PAIRED_TAGS.has(tag);
+    const selfClosingTag = DISPLAY_SELF_CLOSING_TAGS.has(tag);
+    if ((!paired && !selfClosingTag) || dead.has(tag)) {
+      out.push('<');
+      i++;
+      continue;
+    }
+    const gt = text.indexOf('>', nameEnd);
+    if (gt === -1) {
+      out.push(text.slice(i));
+      break;
+    }
+    // A '<' inside the opening tag before its '>' means this is not a real
+    // opening tag (mirrors the old `[^>]*` attribute scan being bounded by '>').
+    const nextLt = text.indexOf('<', nameEnd);
+    if (nextLt !== -1 && nextLt < gt) {
+      out.push('<');
+      i++;
+      continue;
+    }
+    const selfClosing = text[gt - 1] === '/';
+    if (selfClosingTag) {
+      // message_location is only ever matched in its self-closing form.
+      if (selfClosing) {
+        out.push(' ');
+        i = gt + 1;
+      } else {
+        out.push('<');
+        i++;
+      }
+      continue;
+    }
+    // A paired tag written self-closing (`<tag … />`) is a complete element.
+    if (selfClosing) {
+      out.push(' ');
+      i = gt + 1;
+      continue;
+    }
+    const closeTag = `</${tag}>`;
+    const closeIdx = text.indexOf(closeTag, gt + 1);
+    if (closeIdx === -1) {
+      dead.add(tag);
+      out.push('<');
+      i++;
+      continue;
+    }
+    out.push(' ');
+    i = closeIdx + closeTag.length;
+  }
+  return out.join('');
 }
 
 /**

@@ -1730,6 +1730,21 @@ describe('discoverAntigravitySessions', () => {
     expect(await discoverAntigravitySessions(historyPath, 10)).toEqual([]);
   });
 
+  // The timestamp must be merged per conversation independently of title
+  // candidates: a block-only first submit still carries the newest activity.
+  // Dropping its timestamp let a later normal submit lower lastActivityAt and
+  // changed the limit=1 slice to the wrong conversation.
+  it('keeps the max timestamp when an early display has no usable title', async () => {
+    writeFileSync(historyPath, jsonl(
+      { display: '<botmux_steward chat_id="oc_agy_home">steward only</botmux_steward>', timestamp: 9000, workspace: '/root/agy', conversationId: 'conv-target' },
+      { display: 'normal target task', timestamp: 1000, workspace: '/root/agy', conversationId: 'conv-target' },
+      { display: 'other conversation', timestamp: 5000, workspace: '/root/other', conversationId: 'conv-other' },
+    ));
+    const out = await discoverAntigravitySessions(historyPath, 1);
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ cliSessionId: 'conv-target', title: 'normal target task', lastActivityAt: 9000 });
+  });
+
   it('skips entries missing conversationId or workspace', async () => {
     writeFileSync(historyPath, jsonl(
       { display: 'no convo', timestamp: 1, workspace: '/root/p' },
