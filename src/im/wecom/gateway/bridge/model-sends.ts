@@ -465,8 +465,20 @@ export async function dispatchModelSends(bridge: WecomBridge, task: Task): Promi
       await report(bridge, task, send.id, outcomeOf(prior));
       continue;
     }
-    if (task.revoked || task.stopRequested || !bridge.taskAllowed(task)) {
+    if (task.revoked || !bridge.taskAllowed(task)) {
       await refuse(bridge, task, send, 'not_allowed');
+      continue;
+    }
+    if (bridge.isTaskStopAuthoritative(task)) {
+      // A lane-confirmed/host stop: settle the send as not_allowed.
+      await refuse(bridge, task, send, 'not_allowed');
+      continue;
+    }
+    if (bridge.isTaskStopPending(task)) {
+      // The off-lane /stop is still awaiting lane confirmation. Refusing here is
+      // a permanent settlement that a later denial cannot undo, so leave the send
+      // unsettled: a later tick delivers it after rollback, or the committed stop
+      // settles it as not_allowed.
       continue;
     }
     if (send.kind === 'progress' && modelStreamCardOpen(task)) {

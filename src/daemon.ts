@@ -1,3 +1,4 @@
+import { isTMatesSelection, remoteRunnerForLaunch, sessionWrapperCli } from './adapters/tmates/selection.js';
 import { recoverInternalParentWakeActions } from './services/internal-parent-recovery.js';
 import { sessionContractPrimary } from './core/session-contract-primary.js';
 import {InternalTaskProgramPump} from './services/internal-task-program-pump.js';
@@ -31903,6 +31904,9 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // 斜杠命令执行段已搬到 executeNewTopicSlash（输入全部显式）；true = 已处理。
   if (!forceTopic) cliLaunchSnapshot = openingSnapshot(cmdContent);
   const botCfg = mentionOpeningBotConfig(selfBotForHeader.config, cliLaunchSnapshot);
+  const tmatesOpening = isTMatesSelection(botCfg.cliId, botCfg.wrapperCli);
+  // A listener observed the sender. That person did not request a TMates run.
+  if (tmatesOpening && messageListener) return;
   if (await executeNewTopicSlash({
     ctx, data, larkAppId, chatId, chatType, scope, anchor, messageId, replyRootId, replyAnchorId, parsed, resources, cmdContent,
     senderOpenId, senderUnionId, teamTrustUnionId, teamTrustAppId, isBotSenderType, isForeignBotSender, substituteTrigger,
@@ -32050,7 +32054,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // text; `content` may instead be the generated workflow prompt on legacy
   // paths. Keep those two lanes separate below. A coalesced forward already
   // carries its own context, so do not prepend a quote hint for the follow-up.
-  const codexAppQuoteContext = ctx.forwardSeedData || zeroPromptInjectionForBot(larkAppId)
+  const codexAppQuoteContext = tmatesOpening || ctx.forwardSeedData || zeroPromptInjectionForBot(larkAppId)
     ? ''
     : buildQuoteHint(parsed, scope, anchor, localeForBot(larkAppId));
   const codexAppApplicationContext = vcMeetingApplicationContext(ctx)
@@ -32065,7 +32069,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // 下载所有历史附件+长话题只取最旧 50 条且把 50 当精确总数的问题）。gate 已证明
   // 这是话题回复，无需再发网络探测。coalesced forward 已自带上下文不注入。仅首轮
   // — 后续 handleThreadReply 回合 CLI 已在首轮拿到该 hint，不重复注入。
-  const topicThreadContext = (!zeroPromptInjectionForBot(larkAppId) && parsed.rootId && parsed.rootId !== parsed.messageId && !ctx.forwardSeedData)
+  const topicThreadContext = (!tmatesOpening && !zeroPromptInjectionForBot(larkAppId) && parsed.rootId && parsed.rootId !== parsed.messageId && !ctx.forwardSeedData)
     ? buildTopicThreadContext(localeForBot(larkAppId))
     : '';
   // 话题 hint 同样前置到 codex-app 结构化 sidecar lane（与 quote hint 一致双 lane
@@ -34571,6 +34575,14 @@ async function handleThreadReplyAdmittedInner(
   const senderUnionIdForPrefix = parsed.senderUnionId || data?.sender?.sender_id?.union_id;
   const foreignBotName = isForeignBot ? lookupForeignBotName(senderOpenIdForPrefix!, larkAppId, senderUnionIdForPrefix) : undefined;
   const inputSession = activeSessions.get(runtimeSessionKey);
+  const usesTMates = (session?: Pick<Session, 'cliLaunchSnapshot' | 'cliId' | 'agentFrozen' | 'wrapperCli'>) => {
+    const live = getBot(larkAppId).config;
+    return isTMatesSelection(session?.cliLaunchSnapshot?.cliId ?? session?.cliId ?? live.cliId,
+      sessionWrapperCli(session, live.wrapperCli));
+  };
+  // Reject before charging quota or remembering a listener execution. A closed
+  // topic can still resume with its own frozen selection below.
+  if (ctx.messageListener && (inputSession || scope === 'chat') && usesTMates(inputSession?.session)) return;
   const zeroInjection = zeroPromptInjectionForBot(larkAppId, undefined,
     inputSession ? sessionPromptInjection(inputSession) : undefined);
   const botSenderPrefix = isForeignBot && !zeroInjection
@@ -34596,38 +34608,27 @@ async function handleThreadReplyAdmittedInner(
     crossChatOrigin,
   });
 
-  // `let` (not const): the v3 grill gate below may replace this with a
-  // skill-trigger prompt when the user sends `/workflow [new] <目标>` mid-thread.
   // A coalesced forward already carries the seed inline in `<forwarded_context>`,
   // so suppress only a quote whose actual parent is that seed. rootId may equal
   // the seed while parentId quotes a different message; that context must stay.
   const suppressForwardSeedQuoteHint = !!ctx.forwardSeedData
     && (!parsed.parentId
       || parsed.parentId === ctx.forwardSeedData.message?.message_id);
-  const baseQuoteAndBotContext = zeroInjection ? ''
-    : (suppressForwardSeedQuoteHint ? '' : buildQuoteHint(
-        parsed,
-        crossChatOrigin ? 'thread' : scope,
-        crossChatOrigin?.followedRootMessageId ?? anchor,
-        localeForBot(larkAppId),
-      ))
-      + botSenderPrefix
-      + buildReportReplyContext(inputSession?.session.reportReplyReferences);
-  const initialCodexAppMessageContext = zeroInjection ? ''
-    : (crossChatOrigin ? `${renderCrossChatReplyHint(crossChatOrigin)}\n` : '')
-      + baseQuoteAndBotContext;
+  const quoteHint = zeroInjection || suppressForwardSeedQuoteHint ? '' : buildQuoteHint(
+    parsed,
+    crossChatOrigin ? 'thread' : scope,
+    crossChatOrigin?.followedRootMessageId ?? anchor,
+    localeForBot(larkAppId),
+  );
+  const reportHint = zeroInjection ? '' : buildReportReplyContext(inputSession?.session.reportReplyReferences);
   const initialCodexAppApplicationContext = vcMeetingApplicationContext(ctx)
     + (zeroInjection || !ctxChatId || ctx.crossChatThreadFollowUp || ctx.oncallPrivateIntake || inputSession?.session.protectedResults
       ? '' : oncallReportHint(getBot(larkAppId).config, ctxChatId, ctxChatType, !!inputSession))
     + ingressGapApplicationContext(ctx.ingressGapDelivery)
     + await dispatchProtocolApplicationContext(larkAppId, ctxChatId, parsed, zeroInjection)
     + await secretaryV2ApplicationContext(larkAppId, ctxChatId, scope, anchor, data, zeroInjection);
-  const initialPromptContent = zeroInjection
-    ? zeroPromptTaskContent(stripCrossPrincipalAsToken(parsed.content).text, larkAppId, parsed.rootId ?? ctx.recoveredThreadRootId ?? parsed.messageId, 'none')
-    : baseQuoteAndBotContext + initialCodexAppApplicationContext
-      + stripCrossPrincipalAsToken(parsed.content).text;
-  let promptContent = initialPromptContent;
-  let rewrittenCodexAppMessageContext: string | undefined;
+  const taskText = stripCrossPrincipalAsToken(parsed.content).text;
+  let workflowPrompt: string | undefined;
   if (!prepared && !ctx.cascadeBodyReentry && !ctx.completionProposalContinuation) {
     const existingHookSession = activeSessions.get(runtimeSessionKey);
     emitHookEvent('thread.reply', {
@@ -34927,16 +34928,7 @@ async function handleThreadReplyAdmittedInner(
       await sessionReply(anchor, WORKFLOW_USAGE, 'text', larkAppId);
       return;
     }
-    const workflowPrompt = buildWorkflowGrillPrompt(threadGrill.goal);
-    // Legacy/non-clean paths still need daemon-owned VC lifecycle context.
-    // For clean Codex App, keep that trusted context in the application lane
-    // and expose only quote/bot prefixes + the generated workflow prompt as
-    // hidden untrusted message context.
-    promptContent = initialCodexAppMessageContext
-      + initialCodexAppApplicationContext
-      + workflowPrompt;
-    rewrittenCodexAppMessageContext = initialCodexAppMessageContext + workflowPrompt;
-    // fall through to normal forwarding with the rewritten promptContent
+    workflowPrompt = buildWorkflowGrillPrompt(threadGrill.goal);
   } else if (isLegacyTemplateCommand(cmdContent)) {
     await sessionReply(anchor, LEGACY_TEMPLATE_RETIRED_MESSAGE, 'text', larkAppId);
     return;
@@ -35453,6 +35445,19 @@ async function handleThreadReplyAdmittedInner(
   }
 
   const ds = dsPre;
+  // Continuity can change the target. Only now can a fresh opening consume
+  // the entry selection. Neither quoted nor report hints work on TMates.
+  const tmatesReply = !!(ctx.messageListener || quoteHint || reportHint)
+    && usesTMates(ds?.session ?? { cliLaunchSnapshot: getOpeningSnapshot() });
+  if (tmatesReply && ctx.messageListener) return;
+  const baseQuoteAndBotContext = tmatesReply ? botSenderPrefix : quoteHint + botSenderPrefix + reportHint;
+  const initialCodexAppMessageContext = zeroInjection ? ''
+    : (crossChatOrigin ? `${renderCrossChatReplyHint(crossChatOrigin)}\n` : '') + baseQuoteAndBotContext;
+  const promptContent = workflowPrompt !== undefined
+    ? initialCodexAppMessageContext + initialCodexAppApplicationContext + workflowPrompt
+    : zeroInjection
+      ? zeroPromptTaskContent(taskText, larkAppId, parsed.rootId ?? ctx.recoveredThreadRootId ?? parsed.messageId, 'none')
+      : baseQuoteAndBotContext + initialCodexAppApplicationContext + taskText;
 
   // Reserve an existing worker:null owner before ANY post-routing await.
   // withBotTurnAdmission permits concurrent turns, so two
@@ -35509,8 +35514,7 @@ async function handleThreadReplyAdmittedInner(
   // keep the Lark-authored bytes visible and move the rewritten instruction
   // into hidden untrusted context. Simple quote/bot prefixes use only the
   // prefix as context, avoiding a duplicate copy of the user text.
-  const codexAppMessageContext = rewrittenCodexAppMessageContext
-    ?? initialCodexAppMessageContext;
+  const codexAppMessageContext = initialCodexAppMessageContext + (workflowPrompt ?? '');
   const codexAppApplicationContext = initialCodexAppApplicationContext;
 
   // 附件落盘也是一次跨 owner 写入，必须早于 download / prepared attachments 交接。
@@ -39262,12 +39266,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   if (botIndex !== undefined) {
     cfg = reloadExactDaemonBotConfig(idx, selectedAppId, loadBotConfigAtIndex);
   }
+  const launchRunner = remoteRunnerForLaunch(cfg.cliId, cfg.wrapperCli, cfg.remoteRunner);
   if (REMOTE_SHUTDOWN_MODE === 'handoff') {
     if (durableCoordinationRuntime?.mode !== 'primary') {
       throw new Error('BOTMUX_REMOTE_SHUTDOWN_MODE=handoff requires durable coordination primary mode');
     }
     const usesRemoteRunner = cfg.backendType === 'remote-runner' || cfg.cliId === 'remote-runner';
-    if (usesRemoteRunner && !cfg.remoteRunner?.requiredCapabilities?.includes('turn_recovery')) {
+    if (usesRemoteRunner && !launchRunner?.requiredCapabilities?.includes('turn_recovery')) {
       throw new Error('BOTMUX_REMOTE_SHUTDOWN_MODE=handoff requires remoteRunner turn_recovery');
     }
   }
@@ -42954,7 +42959,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           durablePrimaryEventRuntimes.push(eventRuntime);
           durablePrimaryRuntimeByApp.set(cfg.larkAppId, primaryRuntime);
           if ((cfg.backendType === 'remote-runner' || cfg.cliId === 'remote-runner')
-              && cfg.remoteRunner?.requiredCapabilities?.includes('orphan_reconciliation')) {
+              && remoteRunnerForLaunch(cfg.cliId, cfg.wrapperCli, cfg.remoteRunner)?.requiredCapabilities?.includes('orphan_reconciliation')) {
             const recentActivityMs = durableRemoteOrphanRecentActivityMs();
             const reconciler = startDurableRemoteOrphanReconciler({
               store: durableCoordinationRuntime.store,

@@ -17,10 +17,11 @@ import { findCursorTranscriptByChatId } from './cursor-transcript.js';
 import { resolveAntigravityTranscriptPath } from './antigravity-transcript.js';
 import { antigravitySessionStateDir } from './antigravity-acp-state.js';
 import { findTraexRolloutBySessionId, findTraexSessionIdByBotmuxSessionId } from './traex-transcript.js';
+import { resolveTraexChildHome } from './traex-paths.js';
 import { findPiTranscriptBySessionId, piPreviousTranscriptDir } from './pi-transcript.js';
 import { findGrokUpdatesBySessionId } from './grok-transcript.js';
 import { findKimiWireBySessionId, findKimiWireForBotmuxSession, kimiSessionIndexStamp } from './kimi-transcript.js';
-import { isKimiSessionId } from '../adapters/cli/kimi-session.js';
+import { isKimiSessionId, resolveKimiHome } from '../adapters/cli/kimi-session.js';
 import { minimaxDataDirForBot } from './minimax-paths.js';
 import { atomcodeDataDir } from './atomcode-models.js';
 import {
@@ -41,25 +42,22 @@ import { botInjectedEnv, buildSessionChildEnv } from '../core/env-policy.js';
 /** Kimi path hits are re-validated after this long (see the `kimi` case). */
 const KIMI_PATH_HIT_TTL_MS = 30_000;
 
-/** The env a bot's Kimi runs with (a bot may relocate KIMI_CODE_HOME in its
- *  bots.json `env`), so usage reads the same data dir the worker spawned on. */
-export function kimiEnvForBot(larkAppId?: string): NodeJS.ProcessEnv {
-  if (!larkAppId) return process.env;
-  try { return botOneShotEnv(process.env, getBot(larkAppId).config); } catch { return process.env; }
-}
-
 /** The env a session's CLI launch uses to resolve its data/config dir
  *  (AtomCode `--data-dir`, Qoder `QODER_CONFIG_DIR`). A `/cli` selection (or
  *  native instance binding) skips the bot's env.set, while removals still
  *  apply. With no persisted launch facts, retain the bot-level one-shot
  *  fallback used by model probes and orphaned/legacy session lookups. */
-function sessionCliEnv(sessionId: string, larkAppId?: string): NodeJS.ProcessEnv {
+export function sessionCliEnv(sessionId: string, larkAppId?: string): NodeJS.ProcessEnv {
   if (!larkAppId) return process.env;
   try {
     const bot = getBot(larkAppId).config;
     let session;
     try { session = getSession(sessionId); } catch { return botOneShotEnv(process.env, bot); }
     if (!session) return botOneShotEnv(process.env, bot);
+    // Adopted processes were not launched with this bot/global overlay. Use the
+    // daemon's inherited profile as the conservative fallback, never a profile
+    // configured for a different, bot-managed child.
+    if (session.adoptedFrom) return process.env;
     const resolved = resolveSessionEnv({
       bot,
       backendType: session.backendType ?? bot.backendType ?? 'pty',
@@ -70,6 +68,14 @@ function sessionCliEnv(sessionId: string, larkAppId?: string): NodeJS.ProcessEnv
       ...botInjectedEnv(resolved.env, bot.envPolicy),
     };
   } catch { return process.env; }
+}
+
+/** The TRAE root used by this session's CLI child. Compose the same launch-
+ *  aware environment as the other native transcript readers, then preserve its
+ *  HOME fallback as well as an explicit TRAE_HOME override. */
+export function sessionTraexHome(sessionId: string, larkAppId?: string, workingDir?: string): string {
+  const home = resolveTraexChildHome({ baseEnv: sessionCliEnv(sessionId, larkAppId) });
+  return isAbsolute(home) ? home : resolve(workingDir ?? process.cwd(), home);
 }
 
 export type TranscriptKind = 'claude' | 'codex' | 'coco' | 'cursor' | 'traex' | 'pi' | 'grok' | 'kimi' | 'antigravity' | 'minimax' | 'atomcode' | 'qoder-jsonl';
@@ -549,6 +555,13 @@ function sessionScratchMappings(q: TranscriptPathQuery): ScratchPathMapping[] | 
   }
 }
 
+/** Resolve a host-side catalog path through exactly the same scratch mapping as
+ *  the transcript reader. A covered-but-absent clone path must not fall back to
+ *  the host copy: scratchViewPath preserves that fail-closed behavior. */
+export function sessionTranscriptViewPath(sessionId: string, hostPath: string): string {
+  return scratchViewPath(sessionScratchMappings({ sessionId }), hostPath);
+}
+
 export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTranscriptPath | null {
   const sid = q.cliSessionId || q.sessionId;
   // Scratch: every host-derived root below is read through the per-session
@@ -743,13 +756,18 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
       return path ? { path, kind: 'cursor' } : null;
     }
     case 'traex': {
-      const path = cachedTranscriptPathLookup(`traex:${q.sessionId}:${q.cliSessionId ?? ''}:${q.traeHome ?? ''}`, null, () => {
+      const traeHome = q.traeHome
+        ? v(isAbsolute(q.traeHome) ? q.traeHome : resolve(q.cwd ?? process.cwd(), q.traeHome))
+        : undefined;
+      const path = cachedTranscriptPathLookup(`traex:${q.sessionId}:${q.cliSessionId ?? ''}:${traeHome ?? ''}`, null, () => {
         const mappedSid = q.cliSessionId
           ? undefined
-          : findTraexSessionIdByBotmuxSessionId(q.sessionId);
+          : traeHome
+            ? findTraexSessionIdByBotmuxSessionId(q.sessionId, join(traeHome, 'cli', 'state_5.sqlite'))
+            : findTraexSessionIdByBotmuxSessionId(q.sessionId);
         const traexSid = q.cliSessionId || mappedSid || q.sessionId;
-        const rollout = findTraexRolloutBySessionId(traexSid, q.traeHome && v(q.traeHome));
-        return q.traeHome ? rollout ?? null : foundWrap(rollout, v);
+        const rollout = findTraexRolloutBySessionId(traexSid, traeHome);
+        return traeHome ? rollout ?? null : foundWrap(rollout, v);
       }, { retryMiss: q.fresh, refreshHit: q.fresh });
       return path ? { path, kind: 'traex' } : null;
     }
@@ -777,12 +795,12 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
       // rows and the like) ride the TTL. Wire-log misses are cached per log
       // size/mtime inside the lookup, so the repeated scan stays cheap.
       const kimiSid = q.cliSessionId && isKimiSessionId(q.cliSessionId) ? q.cliSessionId : undefined;
-      const kimiEnv = kimiEnvForBot(q.larkAppId);
+      const kimiEnv = sessionCliEnv(q.sessionId, q.larkAppId);
       const path = cachedTranscriptPathLookup(
-        `kimi:${q.sessionId}:${kimiSid ?? ''}:${q.cwd ?? ''}:${kimiEnv.KIMI_CODE_HOME ?? ''}:${kimiSessionIndexStamp(kimiEnv)}`,
+        `kimi:${q.sessionId}:${kimiSid ?? ''}:${q.cwd ?? ''}:${resolveKimiHome(kimiEnv, q.cwd)}:${kimiSessionIndexStamp(kimiEnv, q.cwd)}`,
         KIMI_PATH_HIT_TTL_MS,
         () => foundWrap(kimiSid
-          ? findKimiWireBySessionId(kimiSid, kimiEnv)
+          ? findKimiWireBySessionId(kimiSid, kimiEnv, q.cwd)
           : findKimiWireForBotmuxSession(q.sessionId, q.cwd, { env: kimiEnv }), v),
         { retryMiss: q.fresh, refreshHit: q.fresh },
       );
