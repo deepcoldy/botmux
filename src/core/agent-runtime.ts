@@ -258,6 +258,7 @@ export async function resolveAgentRuntime(
   // finished after the deadline never starts (Promise.race cannot cancel it).
   let deadlineFired = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const startedAt = Date.now();
   const deadline = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       deadlineFired = true;
@@ -279,6 +280,14 @@ export async function resolveAgentRuntime(
     // `work` keeps a rejection handler via the race even if the deadline wins,
     // so a later post-deadline rejection does not become unhandled.
     result = await Promise.race([work, deadline]);
+    // The timer cannot preempt a synchronous block (e.g. a finite busy-wait):
+    // it only runs after the block yields, by which time `work` may already
+    // have won the race with a plan. Re-check the actual elapsed time so a
+    // finite overrun is still rejected. A true infinite synchronous loop
+    // cannot be interrupted from this process and needs process isolation.
+    if (deadlineFired || Date.now() - startedAt >= timeoutMs) {
+      throw new Error(timeoutMessage);
+    }
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -726,6 +735,50 @@ export function writeRuntimePluginStamp(
   } finally {
     try { closeSync(dir.fd); } catch { /* best effort */ }
   }
+}
+
+/**
+ * Durable "this session's fresh plugin pane was unprovenanced and its
+ * retirement was not confirmed" marker. It lives in a SIBLING directory of
+ * `sessions/` (`<dataDir>/runtime-plugin-retirement/`), so swapping/repairing
+ * the `sessions` root (the exact root the stamp lives in) cannot erase it.
+ * The reattach gate treats it as a forced cold start until the exact backend
+ * target is probed missing and the marker is cleared.
+ */
+const RUNTIME_PLUGIN_RETIREMENT_DIR = 'runtime-plugin-retirement';
+
+function runtimePluginRetirementPath(dataDir: string, sessionId: string): string {
+  assertSafeSessionSegment(sessionId);
+  return join(dataDir, RUNTIME_PLUGIN_RETIREMENT_DIR, `${sessionId}.json`);
+}
+
+export function writeRuntimePluginRetirementTombstone(
+  dataDir: string,
+  sessionId: string,
+  detail: { reason: string; backendType?: string },
+): void {
+  const path = runtimePluginRetirementPath(dataDir, sessionId);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeFileAtomic0600(path, JSON.stringify({
+    sessionId,
+    reason: detail.reason,
+    backendType: detail.backendType,
+    createdAt: new Date().toISOString(),
+  }));
+}
+
+export function readRuntimePluginRetirementTombstone(dataDir: string, sessionId: string): boolean {
+  try {
+    return existsSync(runtimePluginRetirementPath(dataDir, sessionId));
+  } catch {
+    return false;
+  }
+}
+
+export function clearRuntimePluginRetirementTombstone(dataDir: string, sessionId: string): void {
+  try {
+    rmSync(runtimePluginRetirementPath(dataDir, sessionId), { force: true });
+  } catch { /* best effort */ }
 }
 
 /**

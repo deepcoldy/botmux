@@ -4,10 +4,12 @@ import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, op
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import {
+  clearRuntimePluginRetirementTombstone,
   composeRuntimeHookEnv,
   freezeRuntimeHostEnv,
   markRuntimePluginStampPending,
   readCappedStamp,
+  readRuntimePluginRetirementTombstone,
   readRuntimePluginStamp,
   resolveAgentRuntime,
   RUNTIME_PLUGIN_STAMP_PENDING,
@@ -17,6 +19,7 @@ import {
   runtimePluginRequiresColdStart,
   runtimePluginWithheldEnvKeys,
   verifyPinnedDirIdentity,
+  writeRuntimePluginRetirementTombstone,
   writeRuntimePluginStamp,
 } from '../src/core/agent-runtime.js';
 import { runtimePluginActive, runtimePluginSandboxConflict, runtimePluginSetting } from '../src/core/runtime-plugin-setting.js';
@@ -198,6 +201,21 @@ describe('runtime plugin hook call', () => {
     // Wait well past the delayed load so the continuation would have run the hook.
     await new Promise(resolve => setTimeout(resolve, 350));
     expect(existsSync(marker)).toBe(false);
+  });
+
+  it('rejects a finite synchronous hook overrun even though it eventually returns a plan', async () => {
+    // Review 6319185659 P2-4: a blocking busy-wait prevents the deadline timer
+    // from firing until the hook returns; Promise.race would otherwise accept
+    // the late plan. The post-settle elapsed check must reject it. A truly
+    // infinite synchronous loop still cannot be preempted in-process.
+    const file = plugin(`export function beforeAgentSpawn() {
+      const until = Date.now() + 120;
+      while (Date.now() < until) { /* finite busy wait */ }
+      return { bin:'/bin/w', args:[], cwd:'/', env:{} };
+    }`);
+    const started = Date.now();
+    await expect(resolveAgentRuntime(file, launch, { timeoutMs: 25 })).rejects.toThrow(/timed out/);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(100);
   });
 
   it('resolves relative dependencies for a symlinked plugin via the real target directory', async () => {
@@ -633,6 +651,35 @@ describe('runtime plugin persistent-pane stamp', () => {
     expect(() => writeRuntimePluginStamp(dataDir, 's1', 'fp')).toThrow();
     const leftover = readdirSync(join(dataDir, 'sessions')).filter((n) => n.startsWith('s1.runtime-plugin.tmp-'));
     expect(leftover).toEqual([]);
+  });
+
+  it('keeps a retirement tombstone outside the swappable sessions root', () => {
+    // P2-3 (review 6319185659): the unconfirmed-retirement marker must survive
+    // the sessions root being renamed away / replaced by an empty real dir.
+    const root = mkdtempSync(join(tmpdir(), 'agent-runtime-tomb-'));
+    roots.push(root);
+    const dataDir = join(root, 'data');
+    mkdirSync(join(dataDir, 'sessions'), { recursive: true });
+    writeRuntimePluginRetirementTombstone(dataDir, 's1', { reason: 'finalize failed', backendType: 'tmux' });
+    expect(readRuntimePluginRetirementTombstone(dataDir, 's1')).toBe(true);
+
+    // Operator swaps/repairs the sessions root; the sibling tombstone remains.
+    renameSync(join(dataDir, 'sessions'), join(dataDir, 'sessions-old'));
+    mkdirSync(join(dataDir, 'sessions'), { recursive: true });
+    expect(readRuntimePluginRetirementTombstone(dataDir, 's1')).toBe(true);
+
+    // Clearing only happens after the exact target is probed missing.
+    clearRuntimePluginRetirementTombstone(dataDir, 's1');
+    expect(readRuntimePluginRetirementTombstone(dataDir, 's1')).toBe(false);
+    // Idempotent clear.
+    expect(() => clearRuntimePluginRetirementTombstone(dataDir, 's1')).not.toThrow();
+  });
+
+  it('rejects traversal session ids for the tombstone store', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-tomb-id-'));
+    roots.push(dataDir);
+    expect(() => writeRuntimePluginRetirementTombstone(dataDir, '../evil', { reason: 'x' })).toThrow(/Invalid runtime plugin stamp session id/);
+    expect(readRuntimePluginRetirementTombstone(dataDir, '../evil')).toBe(false);
   });
 
   it('rejects a real-directory A→B replacement via dev/ino identity (directory-replace)', () => {

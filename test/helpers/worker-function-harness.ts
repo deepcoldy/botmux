@@ -91,14 +91,17 @@ import { TerminalEffortChoiceTracker } from '../../src/services/terminal-effort-
 import { shouldSkipScratchResumeProbe } from '../../src/services/atomcode-sessions.js';
 import { runtimePluginSandboxConflict } from '../../src/core/runtime-plugin-setting.js';
 import {
+  clearRuntimePluginRetirementTombstone,
   composeRuntimeHookEnv,
   freezeRuntimeHostEnv,
   markRuntimePluginStampPending,
+  readRuntimePluginRetirementTombstone,
   readRuntimePluginStamp,
   resolveAgentRuntime,
   runtimePluginFingerprint,
   runtimePluginRequiresColdStart,
   runtimePluginWithheldEnvKeys,
+  writeRuntimePluginRetirementTombstone,
   writeRuntimePluginStamp,
 } from '../../src/core/agent-runtime.js';
 import { deferredPiPromptChannelWithheld } from '../../src/adapters/cli/pi-initial-prompt.js';
@@ -659,6 +662,9 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'runtimePluginFingerprint') return runtimePluginFingerprint;
     if (key === 'writeRuntimePluginStamp') return writeRuntimePluginStamp;
     if (key === 'markRuntimePluginStampPending') return markRuntimePluginStampPending;
+    if (key === 'writeRuntimePluginRetirementTombstone') return writeRuntimePluginRetirementTombstone;
+    if (key === 'readRuntimePluginRetirementTombstone') return readRuntimePluginRetirementTombstone;
+    if (key === 'clearRuntimePluginRetirementTombstone') return clearRuntimePluginRetirementTombstone;
     if (key === 'shouldCaptureSpawnReproduceCommand') return shouldCaptureSpawnReproduceCommand;
     if (key === 'selectReproduceLaunch') return selectReproduceLaunch;
     if (key === 'buildReproduceCommand') return buildReproduceCommand;

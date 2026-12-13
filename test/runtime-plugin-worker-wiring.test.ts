@@ -26,13 +26,18 @@ describe('runtime plugin persistent-pane wiring', () => {
   // 没有可调用 seam。守住的不变量是：指纹/开关不一致时绝不 reattach 一个未被当前插件包装的
   // 存活 tmux 窗格（否则插件执行层被静默绕过）。与 credential-source 闸门共用 retire 闭包。
   it('kills and re-selects a persistent pane when the plugin fingerprint requires a cold start', () => {
-    const gate = worker.indexOf('if (runtimePluginRequiresColdStart(');
+    const gate = worker.indexOf('const pluginStampCold = runtimePluginRequiresColdStart(');
     expect(gate).toBeGreaterThan(-1);
     // The stamp is read from the session data dir right next to the predicate.
-    const gateBlock = worker.slice(gate, gate + 900);
+    const gateBlock = worker.slice(gate, gate + 1400);
     expect(gateBlock).toContain('readRuntimePluginStamp(');
     expect(gateBlock).toContain('runtimePluginFingerprint(');
+    // A durable retirement tombstone (outside the sessions root) also forces
+    // cold and is cleared only after the target is probed missing.
+    expect(gateBlock).toContain('readRuntimePluginRetirementTombstone(');
+    expect(gateBlock).toContain('pluginRetirementPending');
     expect(gateBlock).toContain('retireSelectedPersistentPane(');
+    expect(gateBlock).toContain('clearRuntimePluginRetirementTombstone(');
 
     // The shared retire closure must only return after an authoritative missing
     // probe and must guarantee the re-selected backend is not a reattach.
@@ -72,21 +77,32 @@ describe('runtime plugin persistent-pane wiring', () => {
     expect(write - publicationGuard).toBeLessThan(500);
   });
 
-  // K2：最终指纹定稿失败发生在窗格已创建之后，仅抛错不足以消除暖复用——必须退休该
-  // 新鲜持久窗格并权威确认 missing；确认不了要硬失败。该闭包无行为 seam（真实 tmux），
-  // 用源码结构护栏守住调用链。
-  it('retires and confirms the fresh pane when plugin fingerprint finalize fails', () => {
-    const helper = worker.indexOf('const retireUnprovenancedFreshPane = (): boolean =>');
+  // 源码结构护栏(K2)：最终指纹定稿失败发生在窗格已创建之后，仅抛错不足以消除暖复用——
+  // 必须退休该新鲜持久窗格并权威确认 missing；确认不了要写持久 tombstone 并硬失败。该闭包无
+  // 行为 seam（真实 tmux），用源码结构护栏守住调用链。
+  it('retires the fresh pane safely and records a tombstone when unconfirmed', () => {
+    const helper = worker.indexOf('const retireUnprovenancedFreshPane = (): { confirmed: boolean } =>');
     expect(helper).toBeGreaterThan(-1);
-    const helperBody = worker.slice(helper, helper + 1400);
+    const helperBody = worker.slice(helper, helper + 2400);
+    // Creation-identity retirement first...
     expect(helperBody).toContain('retireSessionCreatedBySpawn');
-    expect(helperBody).toMatch(/killPersistentSession\(/);
+    // ...and after it reports success but a same-named pane remains, do NOT
+    // name-kill (could be a worker-B replacement): return unconfirmed.
+    expect(helperBody).toMatch(/if \(createdRetired\)\s*\{[\s\S]*return \{ confirmed: false \};/);
+    // No creation hook: kill via the selected backend TARGET (custom socket),
+    // not the default tmux server; name-only is the no-target fallback.
+    expect(helperBody).toContain('killPersistentBackendTarget(target, cfg.sessionId)');
+    expect(helperBody).toContain('selectedBackend.persistentBackendTarget');
+    expect(helperBody).toMatch(/else if \(persistentSessionName\)[\s\S]*killPersistentSession\(/);
     expect(helperBody).toMatch(/probe === 'missing'/);
-    // The finalize catch invokes the helper and hard-fails unless confirmed gone.
+
+    // The finalize catch uses the new result shape, writes a durable tombstone
+    // outside the sessions root when unconfirmed, then hard-fails.
     const finalize = worker.indexOf('writeRuntimePluginStamp(config.session.dataDir, cfg.sessionId, runtimeFingerprint, {');
-    const catchBlock = worker.slice(finalize, finalize + 900);
+    const catchBlock = worker.slice(finalize, finalize + 2000);
     expect(catchBlock).toContain('retireUnprovenancedFreshPane()');
-    expect(catchBlock).toMatch(/if \(!confirmedGone\)/);
+    expect(catchBlock).toMatch(/if \(!retirement\.confirmed\)/);
+    expect(catchBlock).toContain('writeRuntimePluginRetirementTombstone(');
     expect(catchBlock).toContain('could not be confirmed retired');
   });
 
