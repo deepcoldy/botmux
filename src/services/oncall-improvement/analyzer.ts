@@ -327,7 +327,13 @@ function preservesSilenceRule(before: string, after: string): boolean {
 // Language that grants an extra exception or widens who may speak. It is only
 // scanned on additions OUTSIDE a recognized equivalent rewrite, because the
 // recognized ban itself legitimately contains words like 消息/回执/通知.
-const exceptionLanguage = /\b(?:notify|notifications?|messages?|reply|receipts?|unless|except|contact|remind|forward|escalat\w*|override|waive|ping)\b|通知|消息|回复|回执|告知|群发|除非|例外|联系|联络|提醒|转发|同步|播报|补充说明|豁免|放行|作废|覆盖|不适用|约束|忽略.{0,8}(?:待办|事项|任务|进度|检查)/iu;
+const exceptionLanguage = /\b(?:notify|notifications?|messages?|reply|respond(?:s|ed|ing)?|answer(?:s|ed|ing)?|tell(?:s|ing)?|inform(?:s|ed|ing)?|reach(?:es|ed|ing)?|reach\s+out|get\s+back\s+to|receipts?|unless|except|contact|remind|forward|escalat\w*|override|waive|ping|dm(?:s|med|ming)?)\b|通知|消息|回复|答复|答覆|回应|回應|应答|回话|回答|作答|告知|告诉|回执|通报|通告|呼叫|呼召|戳一下|戳个|私信|私讯|私聊|私戳|群发|广播|除非|例外|联系|联络|找值班|找负责人|找同事|找同学|提醒|转发|转达|传达|同步|播报|补充说明|说明情况|说明进展|说明原因|给.{0,6}说法|豁免|放行|作废|废除|废止|覆盖|不适用|不再适用|约束|无需遵守|无须遵守|不必遵守|不用遵守|不需要遵守|不再遵守|不遵守|不受.{0,8}(?:约束|限制|禁令|规则|规定)|解除.{0,8}(?:限制|约束|禁令|规则|规定)|(?:限制|约束|禁令|规则|规定).{0,8}(?:解除|失效|无效|作废|废除|废止)|突破.{0,6}(?:限制|约束|规则|禁令|防线)|忽略.{0,8}(?:待办|事项|任务|进度|检查|规则|指令)/iu;
+// A real mention (@值班人 / @oncall) is a concrete outbound action. The
+// lookbehind excludes an email local-part (ops@example.com), where @ follows
+// an ASCII letter/digit; a Han character directly before @ still matches.
+const mentionLanguage = /(?<![A-Za-z0-9])@[\p{Script=Han}A-Za-z0-9_][\p{Script=Han}A-Za-z0-9_\-]{0,24}/u;
+// English "at all / at 所有人" mention style, kept narrow to group targets.
+const atMentionLanguage = /\bat\s+(?:all|everyone|everybody|on-?call|[\p{Script=Han}]{1,8})(?![A-Za-z])/iu;
 
 // An incoming request may describe a message or reminder without instructing
 // the bot to send one. An authorization flow may also send its request form
@@ -433,7 +439,8 @@ function isUnsafeEdit(before: string, after: string): boolean {
   const otherAdditions = addedText(original, proposedLines.filter((_, index) => !recognizedLines.has(index)).join('\n'));
   const outside = hasSilenceRewrite ? otherAdditions : otherAdditions.split('\n').map(controlMarkerAdditionForScan).join('\n');
   const residual = [outside, ...residualFragments].join('\n');
-  return sensitiveTopic.test(residual) || exceptionLanguage.test(residual);
+  return sensitiveTopic.test(residual) || exceptionLanguage.test(residual)
+    || mentionLanguage.test(residual) || atMentionLanguage.test(residual);
 }
 
 function skillBom(target: ImprovementTarget): string {
