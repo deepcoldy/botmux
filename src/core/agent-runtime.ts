@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, lstatSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { writeFileAtomic0600 } from '../services/cli-credential-source.js';
@@ -369,15 +369,28 @@ export function readRuntimePluginStamp(dataDir: string, sessionId: string): stri
   } catch {
     return RUNTIME_PLUGIN_STAMP_UNREADABLE;
   }
+  // lstat (not stat/read) is the authoritative existence check: a dangling
+  // symlink makes readFileSync throw ENOENT, which must NOT look like "no stamp"
+  // — otherwise a plugin pane behind the link could be reattached after the
+  // plugin is disabled. Only lstat's own ENOENT means genuinely absent.
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(path);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'ENOENT'
+      ? undefined
+      : RUNTIME_PLUGIN_STAMP_UNREADABLE;
+  }
+  // Legitimate stamps are regular files published via atomic rename (O_NOFOLLOW).
+  // A symlink (valid or dangling), directory, socket, etc. is unconfirmable.
+  if (!st.isFile()) return RUNTIME_PLUGIN_STAMP_UNREADABLE;
   let raw: string;
   try {
     raw = readFileSync(path, 'utf8');
   } catch (error) {
-    // ENOENT is the legitimate "no stamp" case; every other read failure (EISDIR,
-    // EACCES, …) means a stamp may exist but cannot be trusted → unconfirmable.
-    return (error as NodeJS.ErrnoException)?.code === 'ENOENT'
-      ? undefined
-      : RUNTIME_PLUGIN_STAMP_UNREADABLE;
+    // An ENOENT here means the leaf was removed between lstat and read: a race,
+    // not a clean absent record → unconfirmable.
+    return RUNTIME_PLUGIN_STAMP_UNREADABLE;
   }
   const trimmed = raw.trim();
   // We only ever write a 64-hex fingerprint, the pending sentinel, or remove the

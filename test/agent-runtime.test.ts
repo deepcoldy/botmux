@@ -411,6 +411,19 @@ describe('runtime plugin persistent-pane stamp', () => {
     expect(dirStamp).toBe(RUNTIME_PLUGIN_STAMP_UNREADABLE);
     expect(runtimePluginRequiresColdStart(dirStamp, undefined, false)).toBe(true);
 
+    // A dangling symlink must not read as ENOENT/"absent": readFileSync follows
+    // the link and throws ENOENT, but lstat sees the link itself.
+    symlinkSync(join(dataDir, 'missing-target'), join(dataDir, 'sessions', 'dangling.runtime-plugin'));
+    const dangling = readRuntimePluginStamp(dataDir, 'dangling');
+    expect(dangling).toBe(RUNTIME_PLUGIN_STAMP_UNREADABLE);
+    expect(runtimePluginRequiresColdStart(dangling, undefined, false)).toBe(true);
+
+    // Even a valid symlink to a regular file is not a published stamp (legit
+    // stamps are O_NOFOLLOW atomic files) → unconfirmable.
+    writeFileSync(join(dataDir, 'target-fp'), 'fp123');
+    symlinkSync(join(dataDir, 'target-fp'), join(dataDir, 'sessions', 'link.runtime-plugin'));
+    expect(readRuntimePluginStamp(dataDir, 'link')).toBe(RUNTIME_PLUGIN_STAMP_UNREADABLE);
+
     // A genuine absence still means "no plugin ever" and reattaches when off.
     expect(readRuntimePluginStamp(dataDir, 'absent')).toBeUndefined();
     expect(runtimePluginRequiresColdStart(undefined, undefined, false)).toBe(false);

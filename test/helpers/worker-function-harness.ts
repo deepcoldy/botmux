@@ -69,7 +69,7 @@ import { clearStatuslineSnapshot } from '../../src/services/statusline-snapshot.
 import { contractTerminalStatus, executionObserverSupported } from '../../src/services/session-contract.js';
 import * as runtimeReservation from '../../src/services/runtime-reservation.js';
 import { isRemoteBackendType } from '../../src/core/persistent-backend.js';
-import { shouldCaptureSpawnReproduceCommand } from '../../src/adapters/backend/reproduce-command.js';
+import { buildReproduceCommand, selectReproduceLaunch, shouldCaptureSpawnReproduceCommand } from '../../src/adapters/backend/reproduce-command.js';
 import { TmuxPipeBackend } from '../../src/adapters/backend/tmux-pipe-backend.js';
 import { migrateLegacySandboxFields } from '../../src/adapters/cli/fs-policy.js';
 import { envSandboxMode } from '../../src/adapters/cli/sandbox-mode.js';
@@ -659,6 +659,8 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'writeRuntimePluginStamp') return writeRuntimePluginStamp;
     if (key === 'markRuntimePluginStampPending') return markRuntimePluginStampPending;
     if (key === 'shouldCaptureSpawnReproduceCommand') return shouldCaptureSpawnReproduceCommand;
+    if (key === 'selectReproduceLaunch') return selectReproduceLaunch;
+    if (key === 'buildReproduceCommand') return buildReproduceCommand;
     // sessionTmpRoot is pinned in the init handler; the AST-extracted function
     // cannot see worker.ts's module import, so wire the real setter (Bun shard
     // worker-absorbed-reply / queued-activation-reattach exercise init).
