@@ -5074,11 +5074,17 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         hookEnvelope: ds.lastHookEnvelope ?? ds.session.lastHookEnvelope,
         willUseLiveWorker,
       });
+      // The last turn's attachments are the canonical source for Qoder native
+      // vision paths (rememberLastCliInput persists attachments, not the
+      // derived top-level localImages). Carry them so sendWorkerInput's
+      // localImagesForSession rebuilds image blocks on live and cold replays.
+      const retryAttachments = ds.session.lastAttachments;
       const retryInput = {
         content: replayed.content,
         ...((ds.lastCliInputIsFollowUp ?? ds.session.lastCliInputIsFollowUp) ? { isFollowUp: true as const } : {}),
         ...(replayed.hookEnvelope ? { hookEnvelope: replayed.hookEnvelope } : {}),
         ...(retryCodexAppInput ? { codexAppInput: retryCodexAppInput } : {}),
+        ...(retryAttachments?.length ? { attachments: structuredClone(retryAttachments) } : {}),
       };
       const rollbackReplyRouting = inheritTurnReplyRouting(ds, ds.lastCliInputTurnId, retryTurnId);
       let accepted = false;

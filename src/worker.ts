@@ -62116,6 +62116,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         if (msg.followUpContent) {
           sendToPty(msg.followUpContent, msg.followUpTurnId, {
             codexAppInput: msg.followUpCodexAppInput,
+            ...(msg.followUpLocalImages?.length ? { localImages: msg.followUpLocalImages } : {}),
             trustedController: msg.trustedController,
             ...(msg.mojoLivePatch ? { mojoLivePatch: msg.mojoLivePatch } : {}),
           });

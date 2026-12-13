@@ -847,14 +847,21 @@ function launchSlot(turn: QueuedTurn, recovery?: { placeholder: TurnSlot }): voi
   // open here to read the negotiated capability before deciding to load bytes.
   void (async () => {
     if (turn.localImages && turn.localImages.length > 0) {
+      // Open once to read the negotiated capability before spending bytes on
+      // base64. A failed open is NOT a capability verdict: keep the paths and
+      // load them anyway so a reconnect/retry on a capable connection still
+      // sends the images. The ACP connection applies the authoritative
+      // capability filter immediately before session/prompt.
+      let openSucceeded = false;
       try {
         await session.open(controller.signal);
+        openSucceeded = true;
       } catch {
-        // runTurn re-opens / surfaces the open failure through the same
-        // settlement path below; leave localImages untouched only if aborted.
+        openSucceeded = false;
       }
       if (!controller.signal.aborted && !closing) {
-        if (!session.supportsImagePrompt()) {
+        const capabilityKnown = openSucceeded && session.isConnected();
+        if (capabilityKnown && !session.supportsImagePrompt()) {
           output.error('[qoder-vision] WARN skipping local images: qodercli did not advertise promptCapabilities.image; using text path\n');
         } else {
           const remainingSlots = Math.max(0, QODER_VISION_MAX_IMAGES - (turn.images?.length ?? 0));

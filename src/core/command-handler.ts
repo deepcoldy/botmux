@@ -5693,6 +5693,10 @@ export async function handleCommand(
           ...(failedTurn.isFollowUp ? { isFollowUp: true as const } : {}),
           ...(replayed.hookEnvelope ? { hookEnvelope: replayed.hookEnvelope } : {}),
           ...(retryCodexAppInput ? { codexAppInput: retryCodexAppInput } : {}),
+          // FailedTurnRecord retains the exact attachments for replay; carry
+          // them so Qoder native vision paths are rebuilt (localImages is
+          // derived from attachments at the worker-pool/fork boundary).
+          ...(failedTurn.attachments?.length ? { attachments: structuredClone(failedTurn.attachments) } : {}),
         };
         const rollbackReplyRouting = inheritTurnReplyRouting(ds, failedTurn.turnId, retryTurnId);
         let accepted = false;

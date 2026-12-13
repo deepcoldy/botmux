@@ -2610,3 +2610,39 @@ describe('Production wiring & adversarial regression probes (P0/P1/P2)', () => {
     expect(sessionStore.getSession(sRestore.sessionId)?.queuedActivationPending).toBeUndefined();
   });
 });
+
+describe('raw_input bundled follow-up image forwarding (skip already-submitted branch)', () => {
+  it('forwards followUpLocalImages when an already-submitted raw input is skipped', async () => {
+    const sendToPty = vi.fn(() => true);
+    const acknowledgeQueuedActivationToken = vi.fn();
+    const scope: Record<string, any> = {
+      lastInitConfig: { cliId: 'qodercli' },
+      isCodexAppCliId: () => false,
+      decideRawInputSubmissionReconciliation,
+      workerSessionEventScope: {
+        currentBinding: () => undefined,
+        inspectSubmissionGate: () => ({ canSubmit: false, reason: 'persisted_non_queued', phase: 'accepted' }),
+      },
+      acknowledgeQueuedActivationToken,
+      sendToPty,
+      log: vi.fn(),
+    };
+    const handle = loadWorkerMessageHandler('raw_input', scope);
+    await handle({
+      type: 'raw_input',
+      content: 'already submitted main turn',
+      turnId: 'om_main',
+      queuedActivationToken: 'tok-skip-image',
+      followUpContent: 'bundled follow-up with image',
+      followUpTurnId: 'om_follow',
+      followUpLocalImages: ['/tmp/follow-image.png'],
+    });
+    expect(acknowledgeQueuedActivationToken).toHaveBeenCalledWith('tok-skip-image');
+    expect(sendToPty).toHaveBeenCalledTimes(1);
+    expect(sendToPty).toHaveBeenCalledWith(
+      'bundled follow-up with image',
+      'om_follow',
+      expect.objectContaining({ localImages: ['/tmp/follow-image.png'] }),
+    );
+  });
+});

@@ -63,7 +63,7 @@ const VALID_WEBP = Buffer.from(
 );
 
 const FAKE_VISION_ACP = `
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 const logFile = process.env.QODER_VISION_TEST_LOG;
@@ -84,6 +84,16 @@ rl.on('line', (line) => {
   const { id, method, params } = msg;
 
   if (method === 'initialize') {
+    // Optional fault injection: the first spawned process exits before
+    // answering initialize; the counter file lets the second spawn succeed.
+    const countFile = process.env.QODER_VISION_INIT_COUNT_FILE;
+    if (process.env.QODER_VISION_FAIL_FIRST_INIT === '1' && countFile) {
+      let count = 0;
+      try { count = Number(readFileSync(countFile, 'utf8')) || 0; } catch { count = 0; }
+      count += 1;
+      try { writeFileSync(countFile, String(count)); } catch { /* best effort */ }
+      if (count === 1) process.exit(1);
+    }
     send({
       id,
       result: {
@@ -483,6 +493,104 @@ describe('Qoder native vision passthrough — runner-side loading & magic-byte v
     expect(rpcCalls[0]!.msg.params.prompt).toEqual([
       { type: 'text', text: 'Image should stay on the text path for old qodercli.' },
     ]);
+  });
+
+  it('keeps and delivers images when the first open() fails and a reconnect advertises image support', async () => {
+    const fixture = createFakeAcpFixture();
+    const imgDir = makeTempDir('botmux-qoder-reopen-');
+    const pngPath = join(imgDir, 'photo.png');
+    writeFileSync(pngPath, VALID_PNG);
+    const countFile = join(imgDir, 'init-count');
+
+    const runner = spawnQoderRunner({
+      executable: fixture.executable,
+      cwd: fixture.root,
+      env: {
+        QODER_VISION_TEST_LOG: fixture.log,
+        QODER_VISION_FAIL_FIRST_INIT: '1',
+        QODER_VISION_INIT_COUNT_FILE: countFile,
+      },
+    });
+
+    await waitFor(() => runner.getStdout().includes('›'), 15_000, 'initial prompt');
+
+    runner.sendFrame({
+      type: 'message',
+      content: 'retry-open-image',
+      localImages: [pngPath],
+      replyTurnId: 'turn-reopen-image',
+    });
+
+    await waitFor(
+      () => parseOsc777Markers(runner.getStdout()).some(m => m.kind === 'final' && m.payload.turnId === 'turn-reopen-image'),
+      20_000,
+      'reconnect vision turn final',
+    );
+
+    const finalMarker = parseOsc777Markers(runner.getStdout()).find(
+      m => m.kind === 'final' && m.payload.turnId === 'turn-reopen-image',
+    );
+    expect(finalMarker?.payload.errorCode).toBeUndefined();
+
+    // A failed open must not be misreported as "unsupported capability".
+    expect(runner.getStderr()).not.toContain('did not advertise promptCapabilities.image');
+
+    const rpcCalls = readJsonl(fixture.log).filter(e => e.type === 'rpc' && e.msg.method === 'session/prompt');
+    expect(rpcCalls).toHaveLength(1);
+    // The successful second connection advertised image:true, so the image
+    // loaded despite the first open failure must be delivered exactly once.
+    expect(rpcCalls[0]!.msg.params.prompt).toEqual([
+      { type: 'text', text: 'retry-open-image' },
+      { type: 'image', mimeType: 'image/png', data: VALID_PNG.toString('base64') },
+    ]);
+  });
+
+  it('authoritative connection gate drops images when the reconnect advertises no image capability', async () => {
+    const fixture = createFakeAcpFixture();
+    const imgDir = makeTempDir('botmux-qoder-reopen-nocap-');
+    const pngPath = join(imgDir, 'photo.png');
+    writeFileSync(pngPath, VALID_PNG);
+    const countFile = join(imgDir, 'init-count');
+
+    const runner = spawnQoderRunner({
+      executable: fixture.executable,
+      cwd: fixture.root,
+      env: {
+        QODER_VISION_TEST_LOG: fixture.log,
+        QODER_VISION_FAIL_FIRST_INIT: '1',
+        QODER_VISION_INIT_COUNT_FILE: countFile,
+        QODER_FAKE_IMAGE_CAP: 'false',
+      },
+    });
+
+    await waitFor(() => runner.getStdout().includes('›'), 15_000, 'initial prompt');
+
+    runner.sendFrame({
+      type: 'message',
+      content: 'reconnect but no vision cap',
+      localImages: [pngPath],
+      replyTurnId: 'turn-reopen-nocap',
+    });
+
+    await waitFor(
+      () => parseOsc777Markers(runner.getStdout()).some(m => m.kind === 'final' && m.payload.turnId === 'turn-reopen-nocap'),
+      20_000,
+      'reconnect no-cap turn final',
+    );
+
+    const finalMarker = parseOsc777Markers(runner.getStdout()).find(
+      m => m.kind === 'final' && m.payload.turnId === 'turn-reopen-nocap',
+    );
+    expect(finalMarker?.payload.errorCode).toBeUndefined();
+
+    const rpcCalls = readJsonl(fixture.log).filter(e => e.type === 'rpc' && e.msg.method === 'session/prompt');
+    expect(rpcCalls).toHaveLength(1);
+    // The second (live) connection declared no image support: the authoritative
+    // send-time filter must remove the image even though the failed probe kept it.
+    expect(rpcCalls[0]!.msg.params.prompt).toEqual([
+      { type: 'text', text: 'reconnect but no vision cap' },
+    ]);
+    expect(runner.getStderr()).toContain('promptCapabilities.image');
   });
 
   it('enforces max image count and total byte budget caps deterministically', () => {

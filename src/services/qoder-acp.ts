@@ -1072,6 +1072,7 @@ class QoderAcpConnection {
   private readonly onStderr?: (chunk: string) => void;
   private readonly onStdinWrite?: (chunk: string) => void;
   private readonly onDisconnected?: () => void;
+  private readonly onWarning?: (warning: string) => void;
   private readonly earlyUpdates: Json[] = [];
 
   private sessionId = '';
@@ -1121,6 +1122,7 @@ class QoderAcpConnection {
     this.onStderr = opts.onStderr;
     this.onStdinWrite = opts.onStdinWrite;
     this.onDisconnected = opts.onDisconnected;
+    this.onWarning = opts.onWarning;
 
     let markExited!: () => void;
     this.exited = new Promise<void>(resolve => {
@@ -1765,7 +1767,22 @@ class QoderAcpConnection {
     if (this.inFlightTurns.some(turn => turn.cancelRequested)) {
       throw new Error('qoder_acp_busy');
     }
-    const promptBlocks = normalizePromptBlocks(turn);
+    let promptBlocks = normalizePromptBlocks(turn);
+    // Authoritative capability gate on the exact connection that sends this
+    // prompt: the negotiated flag belongs to this initialize (so a reconnect
+    // that supports images is not blocked by an earlier failed probe), and it
+    // covers every image source, including the legacy frame.images channel.
+    if (!this.promptImageSupported) {
+      const imageCount = promptBlocks.filter(block => block.type === 'image').length;
+      if (imageCount > 0) {
+        promptBlocks = promptBlocks.filter(block => block.type !== 'image');
+        try {
+          this.onWarning?.(
+            `[qoder-vision] qodercli did not advertise promptCapabilities.image; dropped ${imageCount} image block(s), sending text only`,
+          );
+        } catch { /* diagnostic observer must not block the turn */ }
+      }
+    }
 
     const turnLifetime = new AbortController();
     const signals: AbortSignal[] = [turnLifetime.signal, this.lifetime.signal];
