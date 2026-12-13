@@ -427,19 +427,30 @@ function resolveUncommittedSwap(root: string, marker: SkillsSwapMarker): string 
   const liveExists = existsSync(skills);
   const backupExists = existsSync(backup);
 
+  // hadLive=false first: there was no previous live dir, so any live present at
+  // recovery can only be the uncommitted activated target and must be removed.
+  if (!marker.hadLive) {
+    if (backupExists) {
+      // Defensive: a backup should not exist without a prior live, but it is
+      // the authoritative complete copy if it does.
+      if (liveExists) rmSync(skills, { recursive: true, force: true });
+      renameSync(backup, skills);
+      return 'restored-backup';
+    }
+    if (liveExists) rmSync(skills, { recursive: true, force: true });
+    return 'removed-activated-live';
+  }
+
   if (backupExists) {
     if (liveExists) rmSync(skills, { recursive: true, force: true });
     renameSync(backup, skills);
     return 'restored-backup';
   }
   if (liveExists) {
-    // No backup: activation/move did not leave an authoritative replacement,
-    // so the existing live is the intact previous content. Keep it.
+    // hadLive=true, no backup: the move did not complete (or an in-process
+    // restore already put the complete old dir back). The live is the intact
+    // previous content; never overwrite it with the partial best-effort undo.
     return 'kept-intact-live';
-  }
-  if (!marker.hadLive) {
-    // The previous state had no live skills directory; absent is correct.
-    return 'absent-as-expected';
   }
   // had live but neither live nor backup remains: cannot recover reliably
   // (the captured undo copy is best-effort and may be incomplete). Fail closed.

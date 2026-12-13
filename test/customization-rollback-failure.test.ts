@@ -652,4 +652,36 @@ describe('rollbackToSnapshot failure atomicity (full history, oldest target)', (
     expect(existsSync(join(root, 'skills-swap.json'))).toBe(false);
     expect(readCustomizationState().promptOverrides?.zh?.['ai.routing.intro']).toBe('after-crash');
   });
+
+  it('removes an activated live when hadLive=false even if no backup exists', () => {
+    // Target snapshot T carries A1.
+    setSkillOverrideBody(name1, 'A1');
+    setPromptOverride('zh', 'ai.routing.intro', 'cap-a');
+    const targetId = listSnapshots()[0].id;
+    // Current state has a B marker but the live dir is missing (legacy shape).
+    setSkillOverrideBody(name1, 'B1');
+    const root = customizationsRoot();
+    rmSync(join(root, 'skills'), { recursive: true, force: true });
+    const shipped = BUILTIN_SKILLS.find((s) => s.name === name1)!.content;
+    invalidateCustomizationCache();
+    expect(effectiveBuiltinSkillContent(name1, shipped)).toBe(shipped);
+
+    // Interrupted activation with hadLive=false: the target A1 was renamed into
+    // live after the marker, but state never committed; no backup exists because
+    // there was no previous live to move aside.
+    mkdirSync(join(root, 'skills'), { recursive: true });
+    writeFileSync(join(root, 'skills', `${name1}.md`), 'A1');
+    writeFileSync(join(root, 'skills-swap.json'), JSON.stringify({
+      tx: 'tx-hadlive-false', targetId, hadLive: false, phase: 'activated',
+    }));
+
+    expect(() => setPromptOverride('zh', 'ai.routing.intro', 'after-crash')).not.toThrow();
+    invalidateCustomizationCache();
+    // The uncommitted A1 must be removed: back to the legacy no-live shape,
+    // whose B marker resolves to the shipped body.
+    expect(existsSync(join(root, 'skills'))).toBe(false);
+    expect(readSkillOverrideBody(name1)).toBeUndefined();
+    expect(effectiveBuiltinSkillContent(name1, shipped)).toBe(shipped);
+    expect(existsSync(join(root, 'skills-swap.json'))).toBe(false);
+  });
 });
