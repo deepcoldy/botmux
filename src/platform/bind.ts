@@ -5,8 +5,8 @@ import { spawn } from 'node:child_process';
 import { hostname, homedir } from 'node:os';
 import { join } from 'node:path';
 import {
-  clearPendingPlatformMachineId,
-  ensurePendingPlatformMachineId,
+  cancelPendingPlatformMachineId,
+  resolvePendingPlatformMachineId,
   normalizePlatformUrl,
   normalizePersistedPlatformUrl,
   readPlatformBinding,
@@ -390,7 +390,7 @@ async function bindWithCredential(
     code = credential;
   }
   const existing = readPlatformBindingByUrl(platformUrl);
-  const machineId = existing?.machineId || ensurePendingPlatformMachineId(platformUrl, deps.newMachineId);
+  const machineId = resolvePendingPlatformMachineId(platformUrl, deps.newMachineId);
   const name = nameOverride || existing?.name || (deps.hostname ?? hostname)();
   const response = await postWithIpFamilyFallback(
     deps.postJson ?? postJson,
@@ -423,7 +423,7 @@ async function bindWithUrlLogin(
   const snapshot = readPlatformBindingSnapshot();
   const existing = snapshot.bindings.find(binding => binding.platformUrl === platformUrl) ?? null;
   const bindingRevision = snapshot.revision;
-  const machineId = existing?.machineId || ensurePendingPlatformMachineId(platformUrl, deps.newMachineId);
+  const machineId = resolvePendingPlatformMachineId(platformUrl, deps.newMachineId);
   const name = nameOverride || existing?.name || (deps.hostname ?? hostname)();
   const post = deps.postJson ?? postJson;
   const controller = new AbortController();
@@ -702,7 +702,7 @@ export async function cmdUnbind(
       process.exitCode = 1;
       return;
     } else if (bindings.length === 0) {
-      const clearedPending = clearPendingPlatformMachineId();
+      const clearedPending = cancelPendingPlatformMachineId();
       console.log(clearedPending
         ? '当前没有已绑定的平台（已清理待完成的绑定状态）。'
         : '当前没有已绑定的平台。');
@@ -713,11 +713,17 @@ export async function cmdUnbind(
 
     const result = removePlatformBinding(target);
     if (args[0] && args[0] !== '--all' && result.removed.length === 0) {
-      if (clearPendingPlatformMachineId(target)) {
+      if (cancelPendingPlatformMachineId(target)) {
         console.log(`✓ 已清理待完成的平台绑定 ${target}`);
         return;
       }
-      throw new BindFailure(`平台尚未绑定: ${target}`);
+      // An in-flight Device-Auth approval may have committed in the gap between
+      // the remove and cancel critical sections. Re-check once so unbind stays
+      // authoritative instead of reporting "not bound" while a binding exists.
+      const committedInGap = removePlatformBinding(target);
+      if (committedInGap.removed.length === 0) {
+        throw new BindFailure(`平台尚未绑定: ${target}`);
+      }
     }
     console.log(target
       ? `✓ 已解除平台绑定 ${target}`

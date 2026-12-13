@@ -737,28 +737,6 @@ function pendingMachineIdFileExists(): boolean {
   }
 }
 
-/** Read a persisted per-platform pending machineId; returns null when absent or corrupt JSON. */
-export function readPendingPlatformMachineId(platformUrl: string): string | null {
-  let normalized: string;
-  try {
-    normalized = normalizePersistedPlatformUrl(platformUrl);
-  } catch {
-    return null;
-  }
-  try {
-    const raw = readSecureHostFileSync(PLATFORM_PENDING_MACHINE_ID_PATH, PLATFORM_BINDING_MAX_BYTES);
-    const { entries } = parsePendingMachineIds(raw);
-    return Object.prototype.hasOwnProperty.call(entries, normalized) ? entries[normalized]! : null;
-  } catch (error) {
-    if (error instanceof UnsafeHostAuthorityFileError) {
-      console.error(
-        `[platform-binding] 拒绝读取 ${PLATFORM_PENDING_MACHINE_ID_PATH}: ${error.message}`,
-      );
-    }
-    return null;
-  }
-}
-
 /**
  * Durably allocate or reuse a per-platform pending machineId BEFORE sending
  * network bind requests so retries after crashes/timeouts stay idempotent.
@@ -784,6 +762,28 @@ export function ensurePendingPlatformMachineId(
     parent.writeLeaf(serializePendingMachineIds(entries), PLATFORM_BINDING_MAX_BYTES);
     return machineId;
   }));
+}
+
+/**
+ * Resolve the stable machineId for a platform atomically across BOTH the
+ * committed binding store and the pre-request pending store.
+ *
+ * The read-and-allocate runs inside the same `platform.json` leaf lock that
+ * serializes {@link upsertPlatformBinding} commits. Without that critical
+ * section a concurrent bind could commit its binding and clear the pending
+ * entry between a caller's "read existing" and its pending allocation, making
+ * the late caller mint a second machineId. A committed binding always wins.
+ */
+export function resolvePendingPlatformMachineId(
+  platformUrl: string,
+  generate?: () => string,
+): string {
+  const normalized = normalizePlatformUrl(platformUrl);
+  return withLockedBindingState(state => {
+    const committed = state.bindings.find(binding => binding.platformUrl === normalized);
+    if (committed?.machineId) return committed.machineId;
+    return ensurePendingPlatformMachineId(normalized, generate);
+  });
 }
 
 /** Clear one platform's pending machineId (or all when platformUrl is omitted). */
@@ -815,4 +815,32 @@ export function clearPendingPlatformMachineId(platformUrl?: string): boolean {
     }
     return hadEntry;
   }));
+}
+
+/**
+ * Pending-only unbind: drop the pending machineId AND advance the binding
+ * generation tombstone in the same critical section.
+ *
+ * A Device-Auth login that created its session before the unbind captured the
+ * old revision and commits through {@link upsertPlatformBinding} with that
+ * `expectedRevision`. Clearing only the pending id leaves the revision
+ * unchanged, so a late `approved` poll would still write the binding back.
+ * Bumping the revision here makes that late commit fail closed.
+ *
+ * Returns whether a pending record was actually removed.
+ */
+export function cancelPendingPlatformMachineId(platformUrl?: string): boolean {
+  let normalized: string | undefined;
+  if (platformUrl !== undefined) {
+    try {
+      normalized = normalizePersistedPlatformUrl(platformUrl);
+    } catch {
+      return false;
+    }
+  }
+  return withLockedBindingState(state => {
+    const cleared = clearPendingPlatformMachineId(normalized);
+    if (cleared) writeRevision(state.revision + 1);
+    return cleared;
+  });
 }

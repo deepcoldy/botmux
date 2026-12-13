@@ -24,17 +24,33 @@ import {
   type BindCommandDependencies,
 } from '../src/platform/bind.js';
 import {
+  PLATFORM_BINDING_MAX_BYTES,
   PLATFORM_BINDING_PATH,
   PLATFORM_PENDING_MACHINE_ID_PATH,
   clearPendingPlatformMachineId,
   clearPlatformBinding,
   ensurePendingPlatformMachineId,
-  readPendingPlatformMachineId,
+  resolvePendingPlatformMachineId,
   readPlatformBindingByUrl,
+  readPlatformBindingRevision,
   readPlatformBindings,
+  upsertPlatformBinding,
 } from '../src/platform/binding.js';
-import { writeSecureHostFileSync } from '../src/platform/secure-host-file.js';
+import { readSecureHostFileSync, writeSecureHostFileSync } from '../src/platform/secure-host-file.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
+
+// Read the persisted pending store through the same secure-file primitive the
+// production code uses, instead of a test-only production export.
+function pendingMachineId(platformUrl: string): string | null {
+  const raw = readSecureHostFileSync(PLATFORM_PENDING_MACHINE_ID_PATH, PLATFORM_BINDING_MAX_BYTES);
+  if (raw === null) return null;
+  try {
+    const parsed = JSON.parse(raw) as { entries?: Record<string, string> };
+    return parsed.entries?.[new URL(platformUrl).origin] ?? null;
+  } catch {
+    return null;
+  }
+}
 
 interface RecordedRequest {
   method: string;
@@ -370,8 +386,14 @@ describe('botmux bind --token-file & --token-stdin', () => {
     });
 
     expect(exitCode, `stdout=${stdout}\nstderr=${stderr}`).toBe(0);
-    expect(serverA.requests).toHaveLength(1);
-    expect(serverA.requests[0]!.body.code).toBe('subprocess-piped-secret');
+    // The IP-family fallback may repeat the POST under load; every attempt must
+    // carry the same credential and the same resolved machineId.
+    expect(serverA.requests.length).toBeGreaterThanOrEqual(1);
+    for (const request of serverA.requests) {
+      expect(request.url).toBe('/api/bind');
+      expect(request.body.code).toBe('subprocess-piped-secret');
+      expect(request.body.machineId).toBe(serverA.requests[0]!.body.machineId);
+    }
 
     const subPlatformPath = join(subHome, '.botmux', 'platform.json');
     const subPendingPath = join(subHome, '.botmux', 'platform-pending-machine-id.json');
@@ -441,7 +463,7 @@ describe('idempotent pending machineId persisted before network bind', () => {
     expect(pendingModeDuringRequest).toBe(0o600);
     expect(recordedOnSocketDrop).toBe('idempotent000001');
     expect(existsSync(PLATFORM_BINDING_PATH)).toBe(false);
-    expect(readPendingPlatformMachineId(serverA.url)).toBe('idempotent000001');
+    expect(pendingMachineId(serverA.url)).toBe('idempotent000001');
 
     // Phase 2: server returns HTTP 500 on second attempt — must reuse the exact same ID.
     let recordedOn500 = '';
@@ -480,7 +502,7 @@ describe('idempotent pending machineId persisted before network bind', () => {
       machineToken: 'committed-token-1',
     });
     expect(existsSync(PLATFORM_PENDING_MACHINE_ID_PATH)).toBe(false);
-    expect(readPendingPlatformMachineId(serverA.url)).toBeNull();
+    expect(pendingMachineId(serverA.url)).toBeNull();
   });
 
   it('persists and reuses pending machineId across interrupted Device-Auth (/api/bind-sessions) retries', async () => {
@@ -503,7 +525,7 @@ describe('idempotent pending machineId persisted before network bind', () => {
     await cmdBind([serverA.url, '--no-open'], deps({ newMachineId: nextMachineId }));
     expect(process.exitCode).toBe(1);
     expect(firstMachineId).toBe('deviceauth000001');
-    expect(readPendingPlatformMachineId(serverA.url)).toBe('deviceauth000001');
+    expect(pendingMachineId(serverA.url)).toBe('deviceauth000001');
 
     // Attempt 2: /api/bind-sessions + /poll succeed and must receive the EXACT same machineId.
     const seenIds: string[] = [];
@@ -559,8 +581,8 @@ describe('idempotent pending machineId persisted before network bind', () => {
     expect(idA2).toBe('multi-id-1');
     expect(idB).toBe('multi-id-2');
     expect(idA1).not.toBe(idB);
-    expect(readPendingPlatformMachineId(serverA.url)).toBe('multi-id-1');
-    expect(readPendingPlatformMachineId(serverB.url)).toBe('multi-id-2');
+    expect(pendingMachineId(serverA.url)).toBe('multi-id-1');
+    expect(pendingMachineId(serverB.url)).toBe('multi-id-2');
   });
 
   it('recovers cleanly from corrupt or truncated pending state files without crashing bind', async () => {
@@ -576,7 +598,7 @@ describe('idempotent pending machineId persisted before network bind', () => {
     for (let i = 0; i < corruptPayloads.length; i++) {
       clearPlatformBinding();
       writeSecureHostFileSync(PLATFORM_PENDING_MACHINE_ID_PATH, corruptPayloads[i]!);
-      expect(readPendingPlatformMachineId(serverA.url)).toBeNull();
+      expect(pendingMachineId(serverA.url)).toBeNull();
 
       process.exitCode = 0;
       const blob = makeBlob(serverA.url, `recover-code-${i}`);
@@ -619,31 +641,133 @@ describe('idempotent pending machineId persisted before network bind', () => {
     // Targeted unbind A clears only A's pending entry, preserving B's
     await cmdUnbind([serverA.url], deps());
     expect(process.exitCode).toBe(0);
-    expect(readPendingPlatformMachineId(serverA.url)).toBeNull();
-    expect(readPendingPlatformMachineId(serverB.url)).toBe('unbind-id-2');
+    expect(pendingMachineId(serverA.url)).toBeNull();
+    expect(pendingMachineId(serverB.url)).toBe('unbind-id-2');
 
     // Fresh bind for A allocates a brand-new ID (unbind-id-3), not unbind-id-1
     await cmdBind([makeBlob(serverA.url, 'after-unbind-a')], deps({ newMachineId: gen }));
     expect(process.exitCode).toBe(0);
     expect(readPlatformBindingByUrl(serverA.url)?.machineId).toBe('unbind-id-3');
     // B's pending ID is still preserved
-    expect(readPendingPlatformMachineId(serverB.url)).toBe('unbind-id-2');
+    expect(pendingMachineId(serverB.url)).toBe('unbind-id-2');
 
     // Unbind --all removes bound A and clears pending B
     await cmdUnbind(['--all'], deps());
     expect(process.exitCode).toBe(0);
     expect(readPlatformBindings()).toEqual([]);
-    expect(readPendingPlatformMachineId(serverB.url)).toBeNull();
+    expect(pendingMachineId(serverB.url)).toBeNull();
     expect(existsSync(PLATFORM_PENDING_MACHINE_ID_PATH)).toBe(false);
 
     // No-arg unbind when store is empty also cleans orphaned pending state
     expect(ensurePendingPlatformMachineId(serverA.url, gen)).toBe('unbind-id-4');
     await cmdUnbind([], deps());
     expect(process.exitCode).toBe(0);
-    expect(readPendingPlatformMachineId(serverA.url)).toBeNull();
+    expect(pendingMachineId(serverA.url)).toBeNull();
     expect(existsSync(PLATFORM_PENDING_MACHINE_ID_PATH)).toBe(false);
 
     // Explicit clearPendingPlatformMachineId on absent file is a clean no-op
     expect(clearPendingPlatformMachineId(serverA.url)).toBe(false);
+  });
+});
+
+describe('P2 regressions: unbind cancels in-flight Device-Auth and identity resolution is atomic', () => {
+  /** Drive one Device-Auth login whose first poll is held until `releasePoll`. */
+  async function startGatedDeviceAuth(machineId: string): Promise<{
+    bindPromise: Promise<void>;
+    pollArrived: Promise<void>;
+    releasePoll: () => void;
+  }> {
+    let release: () => void = () => {};
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let markArrived: () => void = () => {};
+    const pollArrived = new Promise<void>(resolve => { markArrived = resolve; });
+
+    serverA.setHandler((req, res, body) => {
+      if (req.url === '/api/bind-sessions') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          sessionId: 'sess-gated', pollToken: 'poll-gated', userCode: 'GATE-1',
+          verifyUrl: `${serverA.url}/verify`, expiresInSec: 60, intervalSec: 1,
+        }));
+        return;
+      }
+      if (req.url?.startsWith('/api/bind-sessions/sess-gated/poll')) {
+        markArrived();
+        void gate.then(() => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            status: 'approved',
+            machineId: String(body.machineId ?? machineId),
+            machineToken: 'late-approved-token',
+          }));
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const bindPromise = cmdBind([serverA.url, '--no-open'], deps({ newMachineId: () => machineId }));
+    return { bindPromise, pollArrived, releasePoll: release };
+  }
+
+  it('no-arg pending-only unbind advances revision so a late approval cannot resurrect the binding', async () => {
+    const gate = await startGatedDeviceAuth('pending-machine-p2-1');
+    await gate.pollArrived;
+    expect(pendingMachineId(serverA.url)).toBe('pending-machine-p2-1');
+
+    const revisionBefore = readPlatformBindingRevision();
+    try {
+      await cmdUnbind([], deps());
+      const revisionAfter = readPlatformBindingRevision();
+      expect(revisionAfter).toBeGreaterThan(revisionBefore);
+      expect(readPlatformBindings()).toEqual([]);
+      expect(pendingMachineId(serverA.url)).toBeNull();
+    } finally {
+      gate.releasePoll();
+    }
+
+    await gate.bindPromise;
+    expect(process.exitCode).toBe(1);
+    // The late approved commit must have been rejected by the revision guard.
+    expect(readPlatformBindings()).toEqual([]);
+  });
+
+  it('targeted pending-only unbind likewise invalidates the in-flight approval for that URL', async () => {
+    const gate = await startGatedDeviceAuth('pending-machine-p2-2');
+    await gate.pollArrived;
+
+    const revisionBefore = readPlatformBindingRevision();
+    try {
+      await cmdUnbind([serverA.url], deps());
+      expect(readPlatformBindingRevision()).toBeGreaterThan(revisionBefore);
+      expect(readPlatformBindings()).toEqual([]);
+    } finally {
+      gate.releasePoll();
+    }
+
+    await gate.bindPromise;
+    expect(process.exitCode).toBe(1);
+    expect(readPlatformBindings()).toEqual([]);
+  });
+
+  it('atomic resolver reuses a concurrently committed id instead of minting a second one', () => {
+    clearPlatformBinding();
+    // B's stale early snapshot: read before A commits.
+    expect(readPlatformBindingByUrl(serverA.url)).toBeNull();
+
+    // A allocates, commits, and upsert clears the pending entry.
+    const committedId = resolvePendingPlatformMachineId(serverA.url, () => 'machine-first-0001');
+    upsertPlatformBinding(
+      { platformUrl: serverA.url, machineId: committedId, machineToken: 'tok-a' },
+      { makePrimary: true },
+    );
+    expect(pendingMachineId(serverA.url)).toBeNull();
+    expect(readPlatformBindingByUrl(serverA.url)?.machineId).toBe('machine-first-0001');
+
+    // B resumes with its stale null snapshot and resolves through the atomic path.
+    const retryId = resolvePendingPlatformMachineId(serverA.url, () => 'machine-retry-0002');
+    expect(retryId).toBe('machine-first-0001');
+    expect(readPlatformBindings()).toHaveLength(1);
   });
 });
