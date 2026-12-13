@@ -587,7 +587,7 @@ console.log(JSON.stringify({ type: 'turn.completed', stop_reason: 'Stopped', exi
     expect(sourceAfter).not.toContain('rotated-refresh-secret');
   });
 
-  it('accepts an explicit empty tools/mcp_servers catalog on run.started (positive control)', async () => {
+  it('accepts explicit empty tools/mcp_servers catalogs (array/object) on run.started', async () => {
     const shim = makeShim(`
 console.log(JSON.stringify({ type: 'run.started', schema_version: 1, session_id: null, tools: [], mcp_servers: [] }));
 console.log(JSON.stringify({ type: 'message.delta', text: '{"answer":"empty-catalog","count":2}' }));
@@ -600,6 +600,19 @@ console.log(JSON.stringify({ type: 'turn.completed', stop_reason: 'Stopped', exi
       AbortSignal.timeout(10_000),
     );
     expect(res.output).toEqual({ answer: 'empty-catalog', count: 2 });
+
+    // Empty object maps are the equivalent zero-catalog form and must also pass.
+    const shimObj = makeShim(`
+console.log(JSON.stringify({ type: 'run.started', schema_version: 1, session_id: null, tools: {}, mcp_servers: {} }));
+console.log(JSON.stringify({ type: 'message.delta', text: '{"answer":"empty-object","count":3}' }));
+console.log(JSON.stringify({ type: 'turn.completed', stop_reason: 'Stopped', exit_code: 0, rounds: 1, tool_calls: 0 }));
+`);
+    const resObj = await runIsolatedAtomCode(
+      makeRequest(),
+      { executable: shimObj, cwd: makeTempDir('botmux-atomcode-emptyobj-'), env: { PATH: process.env.PATH } },
+      AbortSignal.timeout(10_000),
+    );
+    expect(resObj.output).toEqual({ answer: 'empty-object', count: 3 });
   });
 
   it.each([
@@ -709,6 +722,21 @@ console.log(JSON.stringify({ type: 'turn.completed', stop_reason: 'Stopped', exi
     ], 0, 'native_host_request_forbidden'],
     ['run.started advertises non-empty mcp_servers', [
       { type: 'run.started', schema_version: 1, session_id: null, provider: 'p', model: 'm', mcp_servers: [{ name: 'host' }] },
+      { type: 'message.delta', text: '{"answer":"ok","count":1}' },
+      { type: 'turn.completed', stop_reason: 'Stopped', exit_code: 0, rounds: 1, tool_calls: 0 },
+    ], 0, 'native_host_request_forbidden'],
+    ['run.started tools as non-empty object map', [
+      { type: 'run.started', schema_version: 1, session_id: null, provider: 'p', model: 'm', tools: { bash: {} } },
+      { type: 'message.delta', text: '{"answer":"ok","count":1}' },
+      { type: 'turn.completed', stop_reason: 'Stopped', exit_code: 0, rounds: 1, tool_calls: 0 },
+    ], 0, 'native_host_request_forbidden'],
+    ['run.started mcp_servers as non-empty object map', [
+      { type: 'run.started', schema_version: 1, session_id: null, provider: 'p', model: 'm', mcp_servers: { host: {} } },
+      { type: 'message.delta', text: '{"answer":"ok","count":1}' },
+      { type: 'turn.completed', stop_reason: 'Stopped', exit_code: 0, rounds: 1, tool_calls: 0 },
+    ], 0, 'native_host_request_forbidden'],
+    ['run.started tools as non-empty string', [
+      { type: 'run.started', schema_version: 1, session_id: null, provider: 'p', model: 'm', tools: 'bash' },
       { type: 'message.delta', text: '{"answer":"ok","count":1}' },
       { type: 'turn.completed', stop_reason: 'Stopped', exit_code: 0, rounds: 1, tool_calls: 0 },
     ], 0, 'native_host_request_forbidden'],
@@ -970,6 +998,36 @@ command = "touch ${hookMarker}"
     });
     const beforeAuthTree = listTree(authHome).sort();
 
+    // Wrap the real binary so we can snapshot the EPHEMERAL ATOMCODE_HOME
+    // after the CLI exits but before runAtomCodeInvocation's finally removes
+    // the temp root. Without this the test could not prove zero session writes
+    // inside the actual isolated home (the tree is deleted on return).
+    const tempTreeCapture = join(makeTempDir('botmux-atomcode-tree-'), 'atom-home-tree.json');
+    const recordingWrapper = makeShim(`
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+const realBin = ${JSON.stringify(realAtomCodeBin!)};
+const capturePath = ${JSON.stringify(tempTreeCapture)};
+const run = spawnSync(realBin, process.argv.slice(2), { stdio: 'inherit', env: process.env });
+try {
+  const home = process.env.ATOMCODE_HOME || '';
+  const entries = [];
+  const walk = (dir, rel) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const r = rel ? rel + '/' + ent.name : ent.name;
+      entries.push(r + (ent.isDirectory() ? '/' : ''));
+      if (ent.isDirectory()) walk(path.join(dir, ent.name), r);
+    }
+  };
+  try { walk(home, ''); } catch {}
+  fs.writeFileSync(capturePath, JSON.stringify({ entries, sessionEntries: entries.filter(e => e.startsWith('sessions/')) }));
+} catch (error) {
+  try { fs.writeFileSync(capturePath, JSON.stringify({ error: String(error) })); } catch {}
+}
+process.exit(r.status === null ? 1 : r.status);
+`);
+
     const result = await runAtomCodeInvocation(
       makeRequest({
         prompt: '--help Return structured answer for real atomcode probe.',
@@ -977,7 +1035,7 @@ command = "touch ${hookMarker}"
         reasoningEffort: 'high',
       }),
       {
-        executable: realAtomCodeBin!,
+        executable: recordingWrapper,
         authHome,
         env: {
           PATH: process.env.PATH,
@@ -1013,6 +1071,12 @@ command = "touch ${hookMarker}"
     expect(listTree(authHome).sort()).toEqual(beforeAuthTree);
     expect(existsSync(join(authHome, 'sessions'))).toBe(false);
     expect(existsSync(join(decoyHome, '.atomcode', 'sessions'))).toBe(false);
+    // The actual ephemeral ATOMCODE_HOME observed right after the real CLI
+    // exited must contain no session tree (recorder wrapper snapshot).
+    const treeCapture = JSON.parse(readFileSync(tempTreeCapture, 'utf8')) as { entries?: string[]; sessionEntries?: string[]; error?: string };
+    expect(treeCapture.error).toBeUndefined();
+    expect(treeCapture.sessionEntries ?? []).toEqual([]);
+    expect((treeCapture.entries ?? []).some(entry => entry.startsWith('sessions/'))).toBe(false);
   });
 
   it.skipIf(!realAtomCodeBin)('rejects hostile tool_calls from real atomcode without executing any host command', async () => {
@@ -1065,19 +1129,26 @@ command = "touch ${hookMarker}"
     const authHome = makeAuthHome({
       configToml: `default_provider = "loopback"\n[providers.loopback]\ntype = "openai"\nbase_url = "http://127.0.0.1:${port}/v1"\napi_key = "sk-loopback"\nmodel = "loopback-wire"\n`,
     });
+    const controller = new AbortController();
     const started = Date.now();
-    await expect(
-      runAtomCodeInvocation(
-        makeRequest({ model: 'loopback', deadlineMs: 400 }),
-        {
-          executable: realAtomCodeBin!,
-          authHome,
-          env: { PATH: process.env.PATH, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' },
-        },
-        AbortSignal.timeout(400),
-      ),
-    ).rejects.toThrow('invocation_aborted');
-    expect(Date.now() - started).toBeLessThan(5_000);
+    const invocation = runAtomCodeInvocation(
+      makeRequest({ model: 'loopback', deadlineMs: 30_000 }),
+      {
+        executable: realAtomCodeBin!,
+        authHome,
+        env: { PATH: process.env.PATH, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' },
+      },
+      controller.signal,
+    );
+    // Wait until the request actually reaches the hanging loopback server
+    // before aborting, so a slow process start cannot race a fixed 400ms timer.
+    const requestDeadline = Date.now() + 15_000;
+    while (requests.length < 1 && Date.now() < requestDeadline) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
     expect(requests.length).toBeGreaterThanOrEqual(1);
+    controller.abort();
+    await expect(invocation).rejects.toThrow('invocation_aborted');
+    expect(Date.now() - started).toBeLessThan(8_000);
   });
 });

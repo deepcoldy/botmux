@@ -246,11 +246,12 @@ function isForbiddenHostEvent(event: Record<string, unknown>, type: string): boo
 const TOOL_TAG_RE = /^(?:server_)?tool(?:[._-]|call|$)/i;
 const FUNCTION_CALL_TAG_RE = /function[._-]?calls?/i;
 
-/** Any tool_calls representation other than the protocol's explicit empty
- * form (0 / null / empty string / empty array / empty object) is evidence of
- * a tool call. Object- and string-shaped values are accepted by some streams
- * and must not slip through the array/number-only check. */
-function hasNonEmptyToolCalls(value: unknown): boolean {
+/** Any protocol entry other than the explicit empty form (0 / null /
+ * undefined / empty string / empty array / empty object) is non-empty
+ * evidence. tool_calls, tools and mcp_servers all arrive as arrays in the
+ * common case but some streams encode them as a name→definition object map or
+ * a bare string; those must fail closed too. */
+function hasNonEmptyProtocolValue(value: unknown): boolean {
   if (value === null || value === undefined) return false;
   if (typeof value === 'number') return value !== 0;
   if (typeof value === 'string') return value.length > 0;
@@ -284,7 +285,7 @@ function assertNoToolEvidence(value: unknown, depth = 0): void {
       throw new Error('native_host_request_forbidden');
     }
     if (lower === 'tool_calls') {
-      if (hasNonEmptyToolCalls(entry)) throw new Error('native_host_request_forbidden');
+      if (hasNonEmptyProtocolValue(entry)) throw new Error('native_host_request_forbidden');
     } else if (
       (lower === 'tool_call' || lower === 'function_call' || lower === 'function_calls'
         || lower === 'tool_use' || lower === 'tool_name')
@@ -298,9 +299,10 @@ function assertNoToolEvidence(value: unknown, depth = 0): void {
     assertNoToolEvidence(entry, depth + 1);
   }
   // A non-empty advertised tool/MCP catalog is exposure regardless of the
-  // event's subtype (AtomCode emits it on run.started, not only init).
-  if ((Array.isArray(value.tools) && value.tools.length > 0)
-    || (Array.isArray(value.mcp_servers) && value.mcp_servers.length > 0)) {
+  // event's subtype or encoding (AtomCode emits it on run.started; MCP config
+  // is often a name→definition object map). Empty array/object/string are the
+  // allowed zero-tool forms.
+  if (hasNonEmptyProtocolValue(value.tools) || hasNonEmptyProtocolValue(value.mcp_servers)) {
     throw new Error('native_host_request_forbidden');
   }
 }
