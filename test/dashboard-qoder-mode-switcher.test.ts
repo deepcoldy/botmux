@@ -477,6 +477,7 @@ describe('Dashboard Qoder interactive mode switcher — real HTTP + SSE E2E', ()
       ok: true,
       status: 'future_only',
       mode: 'auto',
+      requestId: deferredRequestId,
       currentMode: 'acceptEdits',
     });
     expect(deferredRequestId).not.toBe('');
@@ -492,6 +493,26 @@ describe('Dashboard Qoder interactive mode switcher — real HTTP + SSE E2E', ()
         && ev.data?.body?.patch?.runtimeMode === 'auto',
     );
     expect(sseDeferred.data.body.patch.runtimeMode).toBe('auto');
+
+    // 2b. Deferred terminal failure (worker invalidated / rejected after the turn)
+    // must reach the Dashboard as a terminal patch so the UI stops showing a stale pending mode.
+    const deferredErrorRes = await httpJson(`${base}/api/sessions/sess-qoder-normal/mode`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ mode: 'dontAsk' }),
+    });
+    expect(deferredErrorRes.status).toBe(200);
+    expect(deferredErrorRes.body.status).toBe('future_only');
+    normal.worker.emitDeferredModeResult(deferredRequestId, {
+      status: 'error',
+      reason: 'Qoder worker exited before deferred mode switch settled.',
+    });
+    const sseDeferredError = await sse.waitFor(
+      ev => ev.event === 'session.update'
+        && ev.data?.body?.sessionId === 'sess-qoder-normal'
+        && ev.data?.body?.patch?.qoderModeTerminal?.status === 'error',
+    );
+    expect(sseDeferredError.data.body.patch.qoderModeTerminal).toMatchObject({ status: 'error' });
 
     // 3. Hard security ceiling: disableCliBypass: true rejects `yolo` with 403 and NEVER calls worker!
     bypassBlocked.worker.nextModeReply = msg => ({
@@ -799,5 +820,115 @@ describe('Dashboard Qoder interactive mode switcher — React UI rendering & int
     });
     expect(renderer!.root.findByProps({ 'data-qoder-mode-feedback': 'error' })).toBeTruthy();
     expect(select().props.value).toBe('auto');
+  });
+
+  it('stops showing a stale deferred mode when another entry applies a different authoritative mode', async () => {
+    ui.authed = true;
+    const onSwitchMode = async () => ({ ok: true, status: 'future_only' as const, mode: 'auto' });
+
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(QoderRuntimeModeControl, {
+        row: { ...baseQoderRow, runtimeMode: 'default' },
+        authed: true,
+        onSwitchMode,
+      }));
+    });
+    const switcher = () => renderer!.root.findByProps({ 'data-qoder-mode-switcher': '' });
+    const select = () => renderer!.root.findByType('select');
+
+    await act(async () => {
+      await select().props.onChange({ target: { value: 'auto' } });
+    });
+    expect(switcher().props['data-qoder-mode-pending']).toBe('auto');
+
+    // Another entry supersedes the deferred `auto` and the daemon broadcasts the applied `yolo`.
+    await act(async () => {
+      renderer!.update(createElement(QoderRuntimeModeControl, {
+        row: { ...baseQoderRow, runtimeMode: 'yolo' },
+        authed: true,
+        onSwitchMode,
+      }));
+    });
+
+    expect(switcher().props['data-qoder-mode-pending']).toBeUndefined();
+    expect(select().props.value).toBe('yolo');
+    // The stale request must not be reported as successfully applied.
+    expect(renderer!.root.findAllByProps({ 'data-qoder-mode-feedback': 'success' })).toHaveLength(0);
+  });
+
+  it('clears pending and reports an error when the backend terminal patch says the deferred switch failed', async () => {
+    ui.authed = true;
+    const onSwitchMode = async () => ({ ok: true, status: 'future_only' as const, mode: 'auto' });
+
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(QoderRuntimeModeControl, {
+        row: { ...baseQoderRow, runtimeMode: 'default' },
+        authed: true,
+        onSwitchMode,
+      }));
+    });
+    const switcher = () => renderer!.root.findByProps({ 'data-qoder-mode-switcher': '' });
+    const select = () => renderer!.root.findByType('select');
+
+    await act(async () => {
+      await select().props.onChange({ target: { value: 'auto' } });
+    });
+    expect(switcher().props['data-qoder-mode-pending']).toBe('auto');
+
+    // Terminal deferred-failure patch (worker invalidated / CLI rejected after the turn).
+    await act(async () => {
+      renderer!.update(createElement(QoderRuntimeModeControl, {
+        row: {
+          ...baseQoderRow,
+          runtimeMode: 'default',
+          qoderModeTerminal: { status: 'error', mode: 'auto' },
+        },
+        authed: true,
+        onSwitchMode,
+      }));
+    });
+
+    expect(switcher().props['data-qoder-mode-pending']).toBeUndefined();
+    expect(select().props.value).toBe('default');
+    expect(renderer!.root.findByProps({ 'data-qoder-mode-feedback': 'error' })).toBeTruthy();
+  });
+
+  it('drops a pending selection when the session becomes dormant (worker lost) and restores truth on revive', async () => {
+    ui.authed = true;
+    const onSwitchMode = async () => ({ ok: true, status: 'future_only' as const, mode: 'auto' });
+
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(QoderRuntimeModeControl, {
+        row: { ...baseQoderRow, runtimeMode: 'default' },
+        authed: true,
+        onSwitchMode,
+      }));
+    });
+    const select = () => renderer!.root.findByType('select');
+    await act(async () => {
+      await select().props.onChange({ target: { value: 'auto' } });
+    });
+
+    // Worker dies -> row dormant -> read-only badge, no stale select.
+    await act(async () => {
+      renderer!.update(createElement(QoderRuntimeModeControl, {
+        row: { ...baseQoderRow, status: 'dormant', runtimeMode: 'default' },
+        authed: true,
+        onSwitchMode,
+      }));
+    });
+    expect(renderer!.root.findAllByType('select')).toHaveLength(0);
+    expect(renderer!.root.findByProps({ className: 'session-runtime-mode-badge' })).toBeTruthy();
+
+    // New worker revives the session: the select returns showing authoritative mode, not the stale pending.
+    await act(async () => {
+      renderer!.update(createElement(QoderRuntimeModeControl, {
+        row: { ...baseQoderRow, status: 'working', runtimeMode: 'default' },
+        authed: true,
+        onSwitchMode,
+      }));
+    });
+    expect(renderer!.root.findByProps({ 'data-qoder-mode-switcher': '' }).props['data-qoder-mode-pending']).toBeUndefined();
+    expect(renderer!.root.findByType('select').props.value).toBe('default');
   });
 });

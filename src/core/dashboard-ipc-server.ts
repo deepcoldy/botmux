@@ -5131,7 +5131,30 @@ ipcRoute('POST', '/api/sessions/:sessionId/mode', async (req, res, params) => {
     && ds.session.status === 'active'
     && !(targetMode === 'yolo' && isQoderBypassBlocked(ds));
 
-  const result = await updateQoderMode(ds, targetMode, undefined, stillAuthorized);
+  // A busy switch is acknowledged `future_only` and settles later. The runtimeMode
+  // SSE patch covers the applied case; publish a terminal patch for every other
+  // outcome (superseded/error/worker invalidation) so the Dashboard control does
+  // not keep showing a stale pending mode forever.
+  const publishDeferredTerminal = (deferred: import('../types.js').QoderModeResult): void => {
+    try {
+      dashboardEventBus.publish({
+        type: 'session.update',
+        body: {
+          sessionId: params.sessionId,
+          patch: {
+            qoderModeTerminal: {
+              requestId: deferred.requestId,
+              status: deferred.status,
+              ...(deferred.mode ? { mode: deferred.mode } : {}),
+              ...(deferred.observedMode ? { observedMode: deferred.observedMode } : {}),
+            },
+          },
+        },
+      });
+    } catch { /* best-effort live convergence; the row refresh still reconciles */ }
+  };
+
+  const result = await updateQoderMode(ds, targetMode, undefined, stillAuthorized, publishDeferredTerminal);
   const currentMode = ds.activeRuntimeMode ?? previousObservedMode;
   if (result.status === 'applied' || result.status === 'future_only') {
     const mode = result.mode ?? targetMode;
@@ -5139,6 +5162,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/mode', async (req, res, params) => {
       ok: true,
       status: result.status,
       mode,
+      // Only the deferred acknowledgement needs correlation with its terminal SSE patch.
+      ...(result.status === 'future_only' && result.requestId ? { requestId: result.requestId } : {}),
       currentMode: result.status === 'applied' ? (result.observedMode ?? mode) : currentMode,
     });
   }

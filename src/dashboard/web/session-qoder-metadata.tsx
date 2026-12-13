@@ -36,6 +36,23 @@ export interface QoderModeSwitchResult {
   error?: string;
   message?: string;
   httpStatus?: number;
+  requestId?: string;
+}
+
+/** Terminal outcome of a `future_only` deferred switch, pushed via SSE
+ *  `session.update` patch `qoderModeTerminal`. */
+export interface QoderModeTerminalPatch {
+  requestId?: string;
+  status: 'applied' | 'superseded' | 'error' | 'unavailable' | 'invalid';
+  mode?: string;
+  observedMode?: string;
+}
+
+interface PendingDeferred {
+  mode: QoderRuntimeMode;
+  /** Authoritative runtime mode when the deferred request was issued. */
+  baseline: string | null;
+  requestId?: string;
 }
 
 function sanitizeSingleLine(raw: unknown, maxChars: number): string | undefined {
@@ -115,6 +132,7 @@ async function defaultSwitchQoderMode(row: any, mode: QoderRuntimeMode): Promise
     mode: typeof body.mode === 'string' ? body.mode : mode,
     currentMode: typeof body.currentMode === 'string' ? body.currentMode : null,
     httpStatus: response.status,
+    requestId: typeof body.requestId === 'string' ? body.requestId : undefined,
   };
 }
 
@@ -209,26 +227,80 @@ export function QoderRuntimeModeControl(props: {
   const currentMode = normalizeDashboardRuntimeMode(row?.runtimeMode);
   const bypassBlocked = isQoderBypassBlockedRow(row);
   const [saving, setSaving] = useState(false);
-  const [pendingMode, setPendingMode] = useState<QoderRuntimeMode | null>(null);
+  const [pending, setPending] = useState<PendingDeferred | null>(null);
+  const pendingMode = pending?.mode ?? null;
   const [notice, setNotice] = useState<{ kind: 'info' | 'success' | 'error'; text: string } | null>(null);
   const seqRef = useRef(0);
+  const terminal = row?.qoderModeTerminal as QoderModeTerminalPatch | undefined;
 
   useEffect(() => {
     seqRef.current += 1;
     setSaving(false);
-    setPendingMode(null);
+    setPending(null);
     setNotice(null);
   }, [row?.sessionId]);
 
+  // Converge a deferred selection against authoritative runtime state. The
+  // baseline is the mode observed when the request was issued: while the mode
+  // stays at the baseline the switch is still pending; once it moves to the
+  // requested mode it applied; if it moves to ANY other value, another entry
+  // superseded the request and the stale choice must not keep overriding truth.
   useEffect(() => {
-    if (pendingMode && currentMode === pendingMode) {
-      setPendingMode(null);
+    if (!pending) return;
+    if (currentMode && currentMode === pending.mode) {
+      const appliedMode = pending.mode;
+      setPending(null);
       setNotice({
         kind: 'success',
-        text: t('sessions.runtimeModeApplied', { mode: runtimeModeDisplayInfo(pendingMode).label }),
+        text: t('sessions.runtimeModeApplied', { mode: runtimeModeDisplayInfo(appliedMode).label }),
+      });
+      return;
+    }
+    if (currentMode && currentMode !== pending.baseline) {
+      setPending(null);
+      setNotice({
+        kind: 'info',
+        text: t('sessions.runtimeModeSuperseded', { mode: runtimeModeDisplayInfo(currentMode).label }),
       });
     }
-  }, [currentMode, pendingMode]);
+  }, [currentMode, pending]);
+
+  // Terminal deferred outcome pushed over SSE (superseded / error / worker loss).
+  // Correlate by request id when both sides carry one; mock/older-daemon patches
+  // without ids still converge the single outstanding request.
+  useEffect(() => {
+    if (!terminal || !pending) return;
+    if (pending.requestId && terminal.requestId && pending.requestId !== terminal.requestId) return;
+    if (terminal.status === 'applied') return; // runtimeMode effect reports success
+    if (terminal.status === 'superseded') {
+      // The terminal patch's mode may name the superseded request, not the new
+      // effective mode; name a mode only from authoritative runtime state.
+      const observed = normalizeDashboardRuntimeMode(terminal.observedMode)
+        ?? (currentMode && currentMode !== pending.baseline ? currentMode : undefined);
+      const text = observed
+        ? t('sessions.runtimeModeSuperseded', { mode: runtimeModeDisplayInfo(observed).label })
+        : t('sessions.runtimeModeSupersededNote');
+      setPending(null);
+      setNotice({ kind: 'info', text });
+      emitToast(text, 'info');
+      return;
+    }
+    // error / unavailable / invalid: the deferred switch never took effect.
+    const msg = qoderModeErrorText('deferred_failed');
+    setPending(null);
+    setNotice({ kind: 'error', text: msg });
+    emitToast(msg, 'error');
+    // Only re-run when a new terminal patch arrives.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [terminal]);
+
+  // A lost worker / closed session invalidates the in-flight deferred request;
+  // drop the pending choice so reviving the session cannot show a stale mode.
+  useEffect(() => {
+    if (pending && (row?.status === 'closed' || row?.status === 'dormant')) {
+      setPending(null);
+    }
+  }, [pending, row?.status]);
 
   if (!canSwitchQoderRuntimeMode(row, authed)) {
     return <RuntimeModeBadge row={row} />;
@@ -271,12 +343,12 @@ export function QoderRuntimeModeControl(props: {
       const effective = (normalizeDashboardRuntimeMode(result.mode) ?? nextMode) as QoderRuntimeMode;
       const label = runtimeModeDisplayInfo(effective).label;
       if (result.status === 'future_only') {
-        setPendingMode(effective);
+        setPending({ mode: effective, baseline: currentMode, requestId: result.requestId });
         const msg = t('sessions.runtimeModeDeferred', { mode: label });
         setNotice({ kind: 'info', text: msg });
         emitToast(msg, 'info');
       } else {
-        setPendingMode(null);
+        setPending(null);
         const msg = t('sessions.runtimeModeApplied', { mode: label });
         setNotice({ kind: 'success', text: msg });
         emitToast(msg, 'success');
