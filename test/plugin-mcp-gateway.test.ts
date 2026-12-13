@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer, type Socket } from 'node:net';
+import { createInterface } from 'node:readline';
 import { PassThrough, Writable } from 'node:stream';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -1616,6 +1617,68 @@ describe('plugin MCP Gateway', () => {
       input.end();
       for (const conn of conns) conn.destroy();
       gateway.close();
+    }
+  });
+
+  it.each([
+    'EOF during authentication',
+    'initialized before disconnect',
+    'initialized during replay',
+  ])('handles relay host replacement with %s', async scenario => {
+    const path = join(home, 'g.sock');
+    writeFileSync(mcpGatewayAuthTokenPath(path), 'test-token');
+    const server = createServer();
+    server.listen(path);
+    await once(server, 'listening');
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const connected = once(server, 'connection');
+    const relay = runReconnectingMcpRelay(path, { input, output });
+    const initialize = '{"jsonrpc":"2.0","id":1,"method":"initialize"}';
+    const response = '{"jsonrpc":"2.0","id":1,"result":{}}\n';
+    const initialized = '{"jsonrpc":"2.0","method":"notifications/initialized"}';
+    const list = '{"jsonrpc":"2.0","id":2,"method":"tools/list"}';
+    const endDuringAuth = scenario === 'EOF during authentication';
+    try {
+      const [first] = await connected as [Socket];
+      expect(await acceptMcpGatewayHandshake(first, 'test-token')).toBe(true);
+      const ready = once(output, 'data');
+      const request = once(first, 'data');
+      first.resume();
+      input.write(initialize + '\n');
+      await request;
+      first.write(response);
+      await ready;
+      if (scenario === 'initialized before disconnect') {
+        const notified = once(first, 'data');
+        input.write(initialized + '\n');
+        await notified;
+      }
+
+      const replacing = once(server, 'connection');
+      first.destroy();
+      const [next] = await replacing as [Socket];
+      if (endDuringAuth) {
+        input.end();
+        await relay;
+      }
+      expect(await acceptMcpGatewayHandshake(next, 'test-token')).toBe(true);
+      const lines = createInterface({ input: next })[Symbol.asyncIterator]();
+      if (endDuringAuth) {
+        expect((await lines.next()).done).toBe(true);
+        return;
+      }
+
+      expect((await lines.next()).value).toBe(initialize);
+      if (scenario === 'initialized during replay') input.write(initialized + '\n');
+      input.write(list + '\n');
+      next.write(response);
+      expect((await lines.next()).value).toBe(initialized);
+      expect((await lines.next()).value).toBe(list);
+    } finally {
+      input.end();
+      await relay;
+      server.close();
     }
   });
 
