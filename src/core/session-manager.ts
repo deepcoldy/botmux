@@ -1443,14 +1443,14 @@ function credentialBoundaryForPrompt(
   resume: boolean,
   locale?: Locale,
   speakers?: ReadonlyArray<{ openId: string; name?: string }>,
+  localTools = true,
 ): string {
   if (!larkAppId) return '';
   try {
     const policy = getBot(larkAppId).config.triggerUserAuth;
     return buildManagedLarkToolPromptBlocks(
       policy,
-      isTMatesPrompt(sessionId, undefined, larkAppId)
-        ? undefined : managedLarkToolAppIdForPrompt(larkAppId, sessionId, chatId, resume),
+      localTools ? managedLarkToolAppIdForPrompt(larkAppId, sessionId, chatId, resume) : undefined,
       locale,
       sessionIsNoTransport(larkAppId, chatId),
       speakers,
@@ -1504,12 +1504,17 @@ function replyDeliveryFor(
   } catch { return 'send'; }
 }
 
+// File paths in the local workspace are meaningless on an isolated agent.
+// Preserve the fact that files were attached without telling it to read them.
+function remoteAttachmentNotice(files?: LarkAttachment[]): string {
+  return files?.length ? `<attachments count="${files.length}" available="false" />` : '';
+}
+
 // Managed Agents return a final over the runner protocol. They cannot invoke
 // the local botmux CLI. A frozen null wrapper explicitly means no wrapper.
-function isTMatesPrompt(sessionId: string, cliId?: string, appId?: string): boolean {
+function isTMatesPrompt(session: Session | undefined, cliId?: string, appId?: string): boolean {
   if (cliId && cliId !== 'remote-runner') return false;
   try {
-    const session = sessionStore.getSession(sessionId);
     const selected = session?.cliLaunchSnapshot?.cliId ?? session?.cliId ?? cliId;
     const frozen = session?.cliLaunchSnapshot || session?.agentFrozen || session?.wrapperCli;
     const bot = !frozen && appId ? getBot(appId).config : undefined;
@@ -1790,9 +1795,9 @@ function buildNewTopicBlocks(
   // replyDelivery=transcript 只在有传输的会话上生效（noTransport 优先）；bare =
   // transcript + solo，首轮同样去壳。
   const noTransport = noTransportOpening;
-  const tmates = isTMatesPrompt(sessionId, cliId, opts?.larkAppId);
-  const replyDelivery: ReplyDelivery = tmates ? 'transcript' : noTransport ? 'send' : replyDeliveryFor(opts?.larkAppId, cliId, opts?.promptInjection);
   const session = sessionStore.getSession(sessionId);
+  const tmates = isTMatesPrompt(session, cliId, opts?.larkAppId);
+  const replyDelivery: ReplyDelivery = tmates ? 'transcript' : noTransport ? 'send' : replyDeliveryFor(opts?.larkAppId, cliId, opts?.promptInjection);
   const attentionSupported = attentionSendSupported({
     noTransport,
     coordinationMode: process.env.BOTMUX_COORDINATION_MODE,
@@ -1818,7 +1823,7 @@ function buildNewTopicBlocks(
   const sessionKind: WorkflowSessionKind = opts?.workflowNodeSession ? 'botNode' : 'ordinary';
   // cliId only adds the Cursor background-task note (#1504); every other CLI's
   // hint list is unchanged.
-  const hints = adapter.injectsSessionContext
+  const hints = tmates || adapter.injectsSessionContext
     ? []
     : compactTraexRpcContext
       ? buildCompactTraexRoutingHints(locale, noTransport, replyDelivery, attentionSupported)
@@ -1842,7 +1847,7 @@ function buildNewTopicBlocks(
   // A native gateway's core offers no built-in skills (builtinSkillsOffered):
   // no catalog and no help pointer either.
   let skillBlock = '';
-  const remoteRunnerSkillCatalog = (cliId === 'remote-runner' || opts?.sessionBackendType === 'remote-runner') && !noTransport;
+  const remoteRunnerSkillCatalog = !tmates && (cliId === 'remote-runner' || opts?.sessionBackendType === 'remote-runner') && !noTransport;
   if (!builtinSkillsOffered()) {
     // Only the ask hint, for a CLI that used to learn about `botmux ask` from
     // this catalog / help pointer or from an ask skill file in its plugin or
@@ -1925,7 +1930,7 @@ function buildNewTopicBlocks(
     sessionId,
     senderOpenId: sender?.openId,
   });
-  const whiteboardBlock = renderWhiteboardBlock({
+  const whiteboardBlock = tmates ? '' : renderWhiteboardBlock({
     whiteboardId: opts?.whiteboardId,
     noTransport,
     replyDelivery,
@@ -1934,7 +1939,7 @@ function buildNewTopicBlocks(
     cliId,
     larkAppId: opts?.larkAppId,
   });
-  const summaryMemoryBlock = renderSummaryMemoryBlock(opts?.larkAppId, locale);
+  const summaryMemoryBlock = tmates ? '' : renderSummaryMemoryBlock(opts?.larkAppId, locale);
   // Session-level Feishu formatting rule: injectsSessionContext CLIs declare it
   // once in their system prompt / runner instructions; inline-prompt CLIs get
   // it once here on the opening turn (and on cold refork) instead of repeating
@@ -1965,7 +1970,7 @@ function buildNewTopicBlocks(
   // 理由同 follow-up：会话发现主防线是 collectBotmuxSessionIdentities 按文件名排除，
   // 标题提取有 ?? rawContent 兜底。inline 且非 bare 时保持原样。
   const userBlock = bare
-    ? buildBridgeInputContent(mergedMessage, { attachments, mentions, selfMention: opts?.selfMention, locale })
+    ? buildBridgeInputContent(mergedMessage, { attachments: tmates ? undefined : attachments, mentions, selfMention: opts?.selfMention, locale })
     : hookMode ? mergedMessage : `<user_message>\n${mergedMessage}\n</user_message>`;
   const blocks: Array<{ key: NewTopicBlockKey; text: string }> = [];
 
@@ -2005,7 +2010,7 @@ function buildNewTopicBlocks(
       sessionId,
       opts?.chatId,
       opts?.larkToolResume !== false,
-      locale,
+      locale, undefined, !tmates,
     );
     if (credentialBoundary) blocks.push({ key: 'credentials', text: credentialBoundary });
     blocks.push({ key: 'sessionId', text: `<session_id>${xmlEscape(sessionId)}</session_id>` });
@@ -2031,7 +2036,8 @@ function buildNewTopicBlocks(
   const senderNote = bare ? '' : renderCursorSenderNote(cliId, !!senderBlock, locale);
   if (senderNote) blocks.push({ key: 'senderNote', text: senderNote });
 
-  const attachHint = bare ? '' : formatAttachmentsHint(attachments, locale, cliId);
+  const attachHint = tmates ? remoteAttachmentNotice(attachments)
+    : bare ? '' : formatAttachmentsHint(attachments, locale, cliId);
   if (attachHint) blocks.push({ key: 'attachments', text: attachHint });
 
   // CLIs with injectsSessionContext (Claude Code) get Lark routing/identity
@@ -2406,7 +2412,7 @@ function buildFollowUpBlocks(
   // transcript（next-session-only 改动），但这个 worker 仍在 scratch overlay 里、
   // 采集关闭，按 live 改口不 send 会静默（见 replyDeliveryFor 注释）。
   const noTransport = sessionIsNoTransport(opts?.larkAppId, opts?.chatId);
-  const tmates = isTMatesPrompt(sessionId, opts?.cliId, opts?.larkAppId);
+  const tmates = isTMatesPrompt(session, opts?.cliId, opts?.larkAppId);
   const transcript = tmates
     || (!noTransport && replyDeliveryFor(opts?.larkAppId, opts?.cliId, opts?.promptInjection, frozenSessionSandbox(sessionId)) === 'transcript');
   const bare = transcript && opts?.solo === true && !opts?.traexRpcContext;
@@ -2417,7 +2423,7 @@ function buildFollowUpBlocks(
     sessionId,
     senderOpenId: opts?.sender?.openId,
   });
-  const whiteboardBlock = renderWhiteboardBlock({
+  const whiteboardBlock = tmates ? '' : renderWhiteboardBlock({
     whiteboardId: opts?.whiteboardId,
     noTransport,
     replyDelivery: transcript ? 'transcript' : 'send',
@@ -2426,7 +2432,7 @@ function buildFollowUpBlocks(
     cliId: opts?.cliId,
     larkAppId: opts?.larkAppId,
   });
-  const summaryMemoryBlock = renderSummaryMemoryBlock(opts?.larkAppId, opts?.locale);
+  const summaryMemoryBlock = tmates ? '' : renderSummaryMemoryBlock(opts?.larkAppId, opts?.locale);
   const effectiveCliId = opts?.cliId === 'dsh' && opts?.larkAppId
     ? (() => { try { return resolveEffectiveCliId(opts.cliId!, getBot(opts.larkAppId!).config.dshRuntime); } catch { return opts.cliId!; } })()
     : opts?.cliId;
@@ -2456,7 +2462,7 @@ function buildFollowUpBlocks(
   {
     const resume = !!session?.cliId || !!session?.lastCliInput || !!session?.backendType;
     const speakers = turnSpeakersForPrompt(opts?.larkAppId, sessionId, opts?.sender);
-    if (noTransport && needsInlineCredentialBoundary && managedLarkToolAppIdForPrompt(opts?.larkAppId, sessionId, opts?.chatId, resume)) {
+    if (!tmates && noTransport && needsInlineCredentialBoundary && managedLarkToolAppIdForPrompt(opts?.larkAppId, sessionId, opts?.chatId, resume)) {
       const credentialBoundary = credentialBoundaryForPrompt(opts?.larkAppId, sessionId, opts?.chatId, resume, opts?.locale, speakers);
       if (credentialBoundary) blocks.push({ key: 'credentials', text: credentialBoundary });
     } else if (speakers) {
@@ -2535,7 +2541,7 @@ function buildFollowUpBlocks(
     key: 'userMessage',
     text: bare
       ? buildBridgeInputContent(content, {
-        attachments: opts?.attachments,
+        attachments: tmates ? undefined : opts?.attachments,
         mentions: opts?.mentions,
         selfMention: opts?.selfMention,
         locale: opts?.locale,
@@ -2558,9 +2564,8 @@ function buildFollowUpBlocks(
   const senderNote = bare ? '' : renderCursorSenderNote(opts?.cliId, !!senderBlock, opts?.locale);
   if (senderNote) blocks.push({ key: 'senderNote', text: senderNote });
 
-  const attachHint = !bare && opts?.attachments && opts.attachments.length > 0
-    ? formatAttachmentsHint(opts.attachments, opts.locale, opts.cliId)
-    : '';
+  const attachHint = tmates ? remoteAttachmentNotice(opts?.attachments)
+    : bare ? '' : formatAttachmentsHint(opts?.attachments, opts?.locale, opts?.cliId);
   if (attachHint) blocks.push({ key: 'attachments', text: attachHint });
 
   const mentionBlock = bare ? '' : renderMentionBlock(opts?.mentions);

@@ -1,20 +1,34 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
-  REMOTE_RUNNER_BASE_CAPABILITIES, REMOTE_RUNNER_PROTOCOL, REMOTE_RUNNER_PROTOCOL_VERSION,
-  type RemoteRunnerBackendState, type RemoteRunnerCommand as Command, type RemoteRunnerEvent,
+  MAX_REMOTE_RUNNER_PENDING_FINALS, REMOTE_RUNNER_BASE_CAPABILITIES, REMOTE_RUNNER_PROTOCOL, REMOTE_RUNNER_PROTOCOL_VERSION,
+  type RemoteRunnerPendingFinal, type RemoteRunnerBackendState, type RemoteRunnerCommand as Command, type RemoteRunnerEvent,
 } from '../backend/remote-runner-protocol.js';
 import { digest, TMatesClient, TMatesError, type Run } from './client.js';
 
 const PROVIDER = 'tmates';
-const CLOSED = new Set(['RELEASED', 'KILLED', 'FAILED', 'SLEEPING']);
+const TERMINAL = new Set(['RELEASED', 'KILLED', 'FAILED']);
 const BUSY = new Set(['PENDING', 'PREPARE', 'RUNNING', 'EXITING']);
+// Leave headroom for the state and envelope in a single 4 MiB ready frame.
+const FINAL_BUDGET = 3 * 1024 * 1024;
+const receiptsSchema = z.array(z.object({
+  turnId: z.string().min(1), messageId: z.string().min(1),
+  hash: z.string().length(64), bytes: z.number().int().positive(),
+  dispatchAttempt: z.number().int().optional(), runId: z.string().regex(/^[1-9]\d{0,31}$/),
+})).max(MAX_REMOTE_RUNNER_PENDING_FINALS);
+type Message = NonNullable<NonNullable<Run['data']>['messages']>[number];
+
+function isAnswer(m: Message): m is Message & { content: string } {
+  return m.from.length === 1 && m.from[0] === 'MAIN_AGENT' && !m.notice && !!m.content?.trim();
+}
+
 const pendingSchema = z.object({
   turnId: z.string().min(1), dispatchAttempt: z.number().int().optional(),
   startedAtMs: z.number().int(), offset: z.number().int().nonnegative(),
   promptHash: z.string(), stopping: z.boolean(), confirmed: z.boolean(),
-  anchor: z.string().optional(),
+  anchor: z.string().optional(), userMessage: z.string().optional(),
   waitingSince: z.number().optional(), stopRequested: z.boolean().optional(),
+  approvalBoundary: z.string().optional(),
 });
 type Pending = z.infer<typeof pendingSchema>;
 type Turn = Extract<Command, { type: 'turn' }>;
@@ -34,17 +48,46 @@ function requireState(condition: unknown): asserts condition {
   if (!condition) throw new TMatesError('tmates_state', 'Incompatible TMates session or provider configuration.');
 }
 
+function uniqueHistory(run: Run): Message[] {
+  const messages = run.data?.messages ?? [];
+  if (new Set(messages.map(m => m.id)).size !== messages.length) {
+    throw new TMatesError('tmates_conflict', 'Repeated message IDs in TMates history.');
+  }
+  return messages;
+}
+
 // A status can lag behind input/awaken. Only trust events beyond the
 // recorded history boundary that belong to this exact input.
 function turnHistory(run: Run, turn: Pending) {
   const messages = run.data?.messages ?? [];
   if (turn.offset && messages[turn.offset - 1]?.id !== turn.anchor) return;
-  const fresh = messages.slice(turn.offset);
+  const fresh = uniqueHistory(run).slice(turn.offset);
   const users = fresh.filter(m => m.from[0] === 'USER');
-  if (users.length > 1 || (users.length && digest(users[0].content?.trim() ?? '') !== turn.promptHash)) {
+  const user = users[0];
+  if (!user) return;
+  if (users.length > 1 || (turn.userMessage && user.id !== turn.userMessage) ||
+      digest(user.content?.trim() ?? '') !== turn.promptHash) {
     throw new TMatesError('tmates_conflict', 'Another input changed this TMates run.');
   }
-  if (users.length) return { last: messages.at(-1)!.id, responses: fresh.slice(fresh.indexOf(users[0]) + 1) };
+  // Once approval is seen, even a snapshot containing an older approval
+  // cannot move the boundary backwards. Wait for a consistent history.
+  const start = fresh.indexOf(user);
+  const boundary = turn.approvalBoundary ? fresh.findIndex(m => m.id === turn.approvalBoundary) : start;
+  if (boundary < start) return;
+  return { last: fresh.at(-1)!.id, userId: user.id, responses: fresh.slice(boundary + 1) };
+}
+
+// An idle session has no pending prompt to match. Its last observed message
+// is still needed to distinguish old snapshots from a new, external input.
+function idleHistory(run: Run, lastMessage?: string) {
+  const history = uniqueHistory(run);
+  if (!history.length || !lastMessage) return;
+  const index = history.findIndex(message => message.id === lastMessage);
+  if (index < 0) return;
+  if (history.slice(index + 1).some(message => message.from[0] === 'USER')) {
+    throw new TMatesError('tmates_history', 'Another input changed this TMates run.');
+  }
+  return history;
 }
 
 // Polls and control commands share one lane. A stop cannot race the next input,
@@ -53,7 +96,9 @@ export class TMatesProvider {
   private state?: RemoteRunnerBackendState;
   private active?: Pending;
   private unresolved?: Pending;
-  private closingStep?: 'stop' | 'exit';
+  private finalAck = false;
+  private receipts: z.infer<typeof receiptsSchema> = [];
+  private closingStep?: 'checking' | 'stop' | 'exit';
   private inputObserved = false;
   private lastTurn?: string;
   private lastMessage?: string;
@@ -81,6 +126,7 @@ export class TMatesProvider {
       ...this.state,
       providerState: {
         binding: this.binding,
+        ...(this.receipts.length ? { receipts: this.receipts.map(r => ({ ...r })) } : {}),
         ...(this.unresolved ? { unresolved: { ...this.unresolved } } : {}),
         ...(this.closingStep ? { closingStep: this.closingStep } : {}),
         ...(this.creating ? { creating: true } : {}),
@@ -93,7 +139,25 @@ export class TMatesProvider {
 
   private publish(): void { this.emit({ type: 'lineage_changed', state: this.snapshot() }); }
 
-  private start(command: Start): void {
+  // A host may disappear after saving the final's state but before handing
+  // off its text. Recover by exact message identity without storing the text.
+  private async recoverFinals(): Promise<RemoteRunnerPendingFinal[]> {
+    if (!this.receipts.length || this.controlOnly) return [];
+    requireState(this.finalAck);
+    const histories = new Map<string, Message[]>();
+    await Promise.all([...new Set(this.receipts.map(r => r.runId))].map(async id => {
+      histories.set(id, uniqueHistory(await this.api.detail(id)));
+    }));
+    return this.receipts.map(({ turnId, runId, messageId, hash }) => {
+      const reply = histories.get(runId)?.find(m => m.id === messageId);
+      if (!reply || !isAnswer(reply) || digest(reply.content) !== hash) {
+        throw new TMatesError('tmates_delivery', 'Cannot verify an unacknowledged answer. Check the TMates run.');
+      }
+      return { turnId, content: reply.content };
+    });
+  }
+
+  private async start(command: Start): Promise<void> {
     requireState(!this.state);
     const previous = command.type === 'resume' ? command.state : undefined;
     const mode = command.type === 'resume' ? command.resumeMode : undefined;
@@ -101,6 +165,8 @@ export class TMatesProvider {
     this.binding = digest(JSON.stringify([this.api.binding, command.sessionId]));
     if (previous) {
       requireState(previous.provider === PROVIDER && previous.providerState?.binding === this.binding);
+      // A rebuild replaces the run, but an earlier handoff can still be pending.
+      this.receipts = receiptsSchema.parse(previous.providerState?.receipts ?? []);
       requireState(!previous.agentThreadId || /^[1-9]\d{0,31}$/.test(previous.agentThreadId));
     }
     if (previous && mode !== 'rebuild') {
@@ -108,7 +174,7 @@ export class TMatesProvider {
       this.lastTurn = z.string().optional().parse(previous.providerState?.lastTurn);
       this.creating = previous.providerState?.creating === true;
       this.lastMessage = z.string().optional().parse(previous.providerState?.lastMessage);
-      this.closingStep = z.enum(['stop', 'exit']).optional().parse(previous.providerState?.closingStep);
+      this.closingStep = z.enum(['checking', 'stop', 'exit']).optional().parse(previous.providerState?.closingStep);
       this.unresolved = pendingSchema.optional().parse(previous.providerState?.unresolved);
       this.active = pendingSchema.optional().parse(previous.providerState?.pending);
       requireState(!this.active || previous.agentThreadId || this.creating);
@@ -119,13 +185,15 @@ export class TMatesProvider {
     }
     this.model = command.model;
     this.effort = command.reasoningEffort;
-    this.controlOnly = mode === 'close-control';
+    this.controlOnly = mode === 'close-control' || !!this.closingStep;
+    const pendingFinals = await this.recoverFinals();
     this.mode = this.controlOnly ? 'closing' : 'ready';
     const pending = this.mode === 'ready' ? this.active : undefined;
     // The host may process ready and an immediate failure in a single
     // read. Its ready snapshot must already contain the settled state.
     if (pending && this.creating) this.settle();
     this.emit({ type: 'ready', requestId: command.requestId, state: this.snapshot(),
+      ...(pendingFinals.length ? { pendingFinals } : {}),
       ...(pending ? { recoveredTurn: {
         generation: this.state.generation, turnId: pending.turnId, startedAtMs: pending.startedAtMs,
         dispatchAttempt: pending.dispatchAttempt, trustedCaller: this.api.actor,
@@ -145,14 +213,19 @@ export class TMatesProvider {
 
   private async turn(command: Turn): Promise<void> {
     const caller = command.trustedCaller;
-    if (caller?.senderType !== 'user' || caller.source !== undefined || caller.taskContinuation || caller.taskId ||
-        caller.botOwner ||
+    // Synthetic owner-batch and Super-Agent turns can carry a human owner.
+    // Require a Lark message turn as well as the host-attested caller.
+    if (!command.turnId.startsWith('om_') || caller?.senderType !== 'user' ||
+        caller.source !== undefined || caller.taskContinuation || caller.taskId || caller.botOwner ||
         caller.requestLarkAppId !== this.api.actor.requestLarkAppId ||
         caller.requestUserOpenId !== this.api.actor.requestUserOpenId) {
       throw new TMatesError('tmates_caller', 'This TMates profile only accepts its configured human caller.');
     }
     if (this.creating) throw this.unknownCreate();
     requireState(this.state && this.mode === 'ready' && !this.active && !this.closingStep && command.turnId !== this.lastTurn);
+    if (this.receipts.length >= MAX_REMOTE_RUNNER_PENDING_FINALS || this.receipts.some(r => r.turnId === command.turnId)) {
+      throw new TMatesError('tmates_delivery', 'Waiting for the host to confirm delivery of previous answers.');
+    }
     const content = command.content.trim();
     requireState(content);
     const runId = this.state.agentThreadId;
@@ -181,9 +254,8 @@ export class TMatesProvider {
           this.lastMessage = prior.last;
           this.unresolved = undefined;
         }
-        const history = run.data?.messages;
-        const last = history?.findIndex(m => m.id === this.lastMessage) ?? -1;
-        if (!history?.length || (this.lastMessage && (last < 0 || history.slice(last + 1).some(m => m.from[0] === 'USER')))) {
+        const history = idleHistory(run, this.lastMessage);
+        if (!history) {
           throw new TMatesError('tmates_history', 'Missing TMates history. Check the run before continuing.');
         }
         turn.offset = history.length;
@@ -232,6 +304,17 @@ export class TMatesProvider {
     }, delay);
   }
 
+  // The first echo may be observed on an error or by a close worker.
+  // Persist it before trusting another snapshot or issuing a control write.
+  private observe(run: Run, turn: Pending) {
+    const history = turnHistory(run, turn);
+    if (history && !turn.userMessage) {
+      turn.userMessage = history.userId;
+      this.publish();
+    }
+    return history;
+  }
+
   private async poll(turn: Pending): Promise<void> {
     const id = this.state?.agentThreadId;
     requireState(id);
@@ -239,10 +322,16 @@ export class TMatesProvider {
     this.errors = 0;
     const status = run.displayStatus;
     const age = Date.now() - turn.startedAtMs;
+    const history = this.observe(run, turn);
     const waiting = status === 'WAITING' || status === 'SLEEPING' || status === 'RELEASED';
     if (run.error || run.data?.errors?.length || (!BUSY.has(status) && !waiting)) {
-      if (turn.stopping && status === 'KILLED') this.stopped();
-      else this.fail(new TMatesError('tmates_run_failed', `Check TMates run ${id} for errors.`), 'failed');
+      if (turn.stopRequested && status === 'KILLED') this.stopped();
+      else {
+        // Keep the input proof even on a failed turn. A later close or retry
+        // must not take ownership of work submitted elsewhere.
+        this.unresolved = turn;
+        this.fail(new TMatesError('tmates_run_failed', `Check TMates run ${id} for errors.`), 'failed');
+      }
       return;
     }
     if (status !== this.lastProgress) {
@@ -252,10 +341,16 @@ export class TMatesProvider {
     // WAITING may still be a stale snapshot from the previous turn, or a HIL
     // prompt. Neither proves this input was answered. Check the boundary and
     // user echo, including when an identical question was asked twice.
-    const history = turnHistory(run, turn);
     this.inputObserved = !!history;
     const previousWait = turn.waitingSince;
-    if (waiting && !run.queuedInputs?.length) turn.waitingSince ??= Date.now();
+    const approval = needsAction(run);
+    if (approval && history && turn.approvalBoundary !== history.last) {
+      turn.approvalBoundary = history.last;
+      this.emit({ type: 'progress', turnId: turn.turnId,
+        content: `TMates #${id} requires human input. Review the request in TMates.\n` });
+      this.publish();
+    }
+    if (waiting && !approval && !run.queuedInputs?.length) turn.waitingSince ??= Date.now();
     else turn.waitingSince = undefined;
     const confirmed = turn.confirmed || this.inputObserved;
     if (confirmed !== turn.confirmed || previousWait !== turn.waitingSince) {
@@ -268,17 +363,14 @@ export class TMatesProvider {
         this.stopped();
         return;
       }
-      if (needsAction(run)) {
-        this.finish(`TMates #${id} requires human input. Review the request in TMates before continuing.`);
-        return;
+      if (turn.stopRequested) {
+        // A lost stop receipt leaves any text seen before the interruption
+        // inconclusive. It must not become a completed answer after restart.
+        throw new TMatesError('tmates_stop_unknown', 'Check stop status in TMates.');
       }
-      const reply = history.responses.reverse()
-        .find(m => m.from.length === 1 && m.from[0] === 'MAIN_AGENT' && !m.notice && m.content?.trim());
-      if (reply?.content) {
-        if (Buffer.byteLength(JSON.stringify(reply.content)) > 3 * 1024 * 1024) {
-          throw new TMatesError('tmates_size', 'Read the oversized answer in TMates.');
-        }
-        this.finish(reply.content);
+      const reply = history.responses.reverse().find(isAnswer);
+      if (reply) {
+        this.finish(reply.id, reply.content);
         return;
       }
     }
@@ -297,8 +389,16 @@ export class TMatesProvider {
     return this.lastTurn;
   }
 
-  private finish(content: string): void {
+  private finish(messageId: string, content: string): void {
+    const bytes = Buffer.byteLength(JSON.stringify(content));
+    if (this.receipts.reduce((total, r) => total + r.bytes, bytes) > FINAL_BUDGET) {
+      throw new TMatesError('tmates_size', 'Read the oversized answer in TMates.');
+    }
+    const runId = this.state?.agentThreadId;
+    requireState(runId && this.active);
+    const { dispatchAttempt } = this.active;
     const turnId = this.settle();
+    if (this.finalAck) this.receipts.push({ turnId, dispatchAttempt, runId, messageId, hash: digest(content), bytes });
     this.emit({ type: 'final', turnId, content, state: this.snapshot() });
   }
 
@@ -322,6 +422,10 @@ export class TMatesProvider {
     if (this.creating) throw this.unknownCreate();
     const id = this.state?.agentThreadId;
     if (id) {
+      if (!this.closingStep) {
+        this.closingStep = 'checking';
+        this.publish();
+      }
       // stop and exit are asynchronous. Never repeat a write on stale reads,
       // nor report closed while the sandbox is still being archived.
       const deadline = Date.now() + 55_000;
@@ -329,13 +433,17 @@ export class TMatesProvider {
       for (;;) {
         const run = await this.api.detail(id);
         const status = run.displayStatus;
-        const current = !pending || !!turnHistory(run, pending);
         const idle = !run.queuedInputs?.length;
-        if (CLOSED.has(status) && idle && (status !== 'SLEEPING' || current)) break;
+        // Permanent terminal states need no control write or history proof.
+        // SLEEPING is different: it can predate a successful awaken.
+        if (idle && TERMINAL.has(status)) break;
+        const current = pending ? this.observe(run, pending) : idleHistory(run, this.lastMessage);
+        if (idle && status === 'SLEEPING' && current) break;
         if (this.disposed || Date.now() >= deadline) {
           throw new TMatesError('tmates_close_pending', 'TMates has not confirmed close. Retry after the run settles.');
         }
-        const stop = status === 'RUNNING' && !this.closingStep && !pending?.stopRequested;
+        // A completed turn cannot own a later RUNNING snapshot.
+        const stop: boolean = status === 'RUNNING' && idle && this.closingStep === 'checking' && !!pending && !pending.stopRequested;
         const exit = status === 'WAITING' && this.closingStep !== 'exit' && idle;
         if (current && (stop || exit)) {
           const previous = this.closingStep;
@@ -368,11 +476,20 @@ export class TMatesProvider {
     const { requestId } = command;
     switch (command.type) {
       case 'hello':
+        this.finalAck = command.requiredCapabilities.includes('final_ack') || !!command.optionalCapabilities?.includes('final_ack');
         this.emit({ type: 'hello', requestId, provider: PROVIDER,
-          capabilities: [...REMOTE_RUNNER_BASE_CAPABILITIES, 'terminal_input', 'turn_recovery'] });
+          capabilities: [...REMOTE_RUNNER_BASE_CAPABILITIES, 'terminal_input', 'turn_recovery',
+            ...(this.finalAck ? ['final_ack' as const] : [])] });
         return;
       case 'start':
-      case 'resume': this.start(command); return;
+      case 'resume': return this.start(command);
+      case 'final_ack':
+        requireState(this.finalAck && this.state);
+        if (this.receipts.some(r => r.turnId === command.turnId)) {
+          this.receipts = this.receipts.filter(r => r.turnId !== command.turnId);
+          this.publish();
+        }
+        break;
       case 'turn': return this.turn(command);
       case 'terminal_input':
         if (command.data !== '\x03' || command.generation !== this.state?.generation || !this.active) {
@@ -383,6 +500,12 @@ export class TMatesProvider {
           if (this.active.stopRequested) throw new TMatesError('tmates_stop_unknown', 'Check stop status in TMates.');
           if (!this.state.agentThreadId || !this.inputObserved || this.lastProgress !== 'RUNNING') {
             throw new TMatesError('terminal_input_not_ready', 'TMates is not running yet.');
+          }
+          // The previous poll might refer to work which was already replaced
+          // from another client. Never send Ctrl-C based only on cached state.
+          const run = await this.api.detail(this.state.agentThreadId);
+          if (this.disposed || run.displayStatus !== 'RUNNING' || run.queuedInputs?.length || !turnHistory(run, this.active)) {
+            throw new TMatesError('terminal_input_not_ready', 'TMates is not running this turn.');
           }
           this.active.stopRequested = true;
           this.publish();

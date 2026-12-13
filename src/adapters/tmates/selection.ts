@@ -24,7 +24,7 @@ export function remoteRunnerForLaunch(
   // A previous custom runner's provider, capabilities and delegated
   // commands do not apply to the bundled provider.
   return {
-    expectedProvider: 'tmates', requiredCapabilities: ['turn_recovery'],
+    expectedProvider: 'tmates', requiredCapabilities: ['turn_recovery'], handshakeTimeoutMs: 30_000,
     operationTimeoutMs: Math.max(120_000, config?.operationTimeoutMs ?? 0),
   };
 }

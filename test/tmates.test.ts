@@ -18,8 +18,8 @@ const { subject: _, ...settings } = profile;
 const hello = { protocol: 'botmux.remote-runner' as const, version: 1 as const, requestId: 'hello',
   type: 'hello' as const, sessionId: 'session', requiredCapabilities: [] };
 const start = { ...hello, type: 'start' as const, requestId: 'start', cwd: '/' };
-const turn = { ...hello, type: 'turn' as const, requestId: 't1', turnId: 'one', content: 'go', trustedCaller: actor };
-const follow = { ...turn, requestId: 't2', turnId: 'two' };
+const turn = { ...hello, type: 'turn' as const, requestId: 't1', turnId: 'om_one', content: 'go', trustedCaller: actor };
+const follow = { ...turn, requestId: 't2', turnId: 'om_two' };
 const cancel = { ...hello, type: 'cancel' as const, requestId: 'cancel' };
 const stop = { ...hello, type: 'terminal_input' as const, data: '\x03', generation: 1, requestId: 'stop' };
 const user = { from: ['USER'], id: 'u', content: 'go' };
@@ -50,12 +50,12 @@ function snapshot(): RemoteRunnerBackendState {
   if (!last || !('state' in last) || !last.state) throw Error('no state');
   return structuredClone(last.state);
 }
-async function restart(mode: 'close-control' | 'reattach' | 'rebuild' = 'reattach', sessionId = 'session') {
+async function restart(mode: 'close-control' | 'reattach' | 'rebuild' = 'reattach', sessionId = 'session', ack = false) {
   const state = snapshot();
   runner.dispose();
   events = [];
   runner = spawn();
-  await runner.accept(hello);
+  await runner.accept(ack ? { ...hello, optionalCapabilities: ['final_ack'] } : hello);
   await runner.accept({ ...start, type: 'resume', state, resumeMode: mode, sessionId });
 }
 async function send(command: RemoteRunnerCommand, ...responses: unknown[]) {
@@ -109,7 +109,7 @@ describe('TMates Managed Agent', () => {
     const old = { expectedProvider: 'old', operationTimeoutMs: 3000, delegatedSlashCommands: ['/detach' as const] };
     expect(remoteRunnerForLaunch('remote-runner', undefined, old)).toEqual(old);
     expect(remoteRunnerForLaunch(choice.cliId, choice.wrapperCli, old)).toEqual({
-      expectedProvider: 'tmates', requiredCapabilities: ['turn_recovery'], operationTimeoutMs: 120_000,
+      expectedProvider: 'tmates', requiredCapabilities: ['turn_recovery'], handshakeTimeoutMs: 30_000, operationTimeoutMs: 120_000,
     });
     expect(remoteRunnerForLaunch(choice.cliId, choice.wrapperCli, { operationTimeoutMs: 180_000 })?.operationTimeoutMs).toBe(180_000);
     expect(resolveCliSelection('remote-runner')).toEqual({ cliId: 'remote-runner' });
@@ -197,13 +197,20 @@ describe('TMates Managed Agent', () => {
     await expect(pinned.detail('123')).rejects.toMatchObject({ code: 'tmates_mismatch' });
   });
 
+  it.each(['sa-ext:request', 'sa-init:request', 'board:batch', 'handoff:other', 'bmx-recovery-old'])(
+    'does not let an owner-derived turn %s borrow a personal agent', async turnId => {
+      await send({ ...turn, turnId });
+      expect(events.at(-1)).toMatchObject({ type: 'failure', requestId: turn.requestId, code: 'tmates_caller' });
+      expect(requests).toEqual([]);
+    });
+
   it('creates muted, reattaches after death, skips notices and follows up once after a stale WAITING and queue', async () => {
     await send(turn, { id: '123' }, detail('PREPARE', []));
     expect(requests[0].body).toMatchObject({ managedAgentId: '42', notificationMuted: true, prompt: 'go' });
     expect(events.at(-1)).toMatchObject({ type: 'progress' });
     expect(JSON.stringify(snapshot())).not.toContain(profile.jwt);
     await restart();
-    expect(events.at(-1)).toMatchObject({ type: 'ready', recoveredTurn: { turnId: 'one', trustedCaller: actor } });
+    expect(events.at(-1)).toMatchObject({ type: 'ready', recoveredTurn: { turnId: 'om_one', trustedCaller: actor } });
     answers.push(waiting);
     await vi.advanceTimersByTimeAsync(1);
     expect(finals()).toEqual(['first']);
@@ -225,7 +232,7 @@ describe('TMates Managed Agent', () => {
 
   it('does not publish another session’s answer or a partial failure', async () => {
     await send(turn, { id: '123' }, { ...waiting, data: { ...waiting.data, errors: [{ errorCategory: 'model_timeout' }] } });
-    expect(events.at(-1)).toMatchObject({ type: 'failure', turnId: 'one' });
+    expect(events.at(-1)).toMatchObject({ type: 'failure', turnId: 'om_one' });
     await restart('reattach', 'foreign');
     expect(events.at(-1)).toMatchObject({ type: 'failure' });
     expect(finals()).toEqual([]);
@@ -249,7 +256,7 @@ describe('TMates Managed Agent', () => {
     await send(turn, { id: '123' }, waiting);
     await send(follow, waiting, {}, detail('WAITING', [user, { ...reply, id: 'changed' }, ...history]));
     expect(finals()).toEqual(['first']);
-    expect(snapshot().providerState?.pending).toMatchObject({ turnId: 'two' });
+    expect(snapshot().providerState?.pending).toMatchObject({ turnId: 'om_two' });
   });
 
   it.each([[{ ...user, content: 'someone else' }], [user, user]])('rejects conflicting user echoes (%#)', async (...users) => {
@@ -261,10 +268,184 @@ describe('TMates Managed Agent', () => {
   it('never auto-approves a human request or sends another turn over it', async () => {
     const hil = detail('WAITING', history, [{ type: 'HIL_TUNNEL', id: 'approval' }]);
     await send(turn, { id: '123' }, hil);
-    expect(finals()).toHaveLength(1);
-    expect(finals()[0]).not.toBe(reply.content);
-    await send(follow, hil);
+    expect(finals()).toEqual([]);
+    expect(events.some(e => e.type === 'progress' && e.turnId === turn.turnId)).toBe(true);
+    await send(follow);
+    expect(paths()).toEqual(['/run/create', '/run/detail']);
+    await restart();
+    answers.push(hil, waiting, detail('WAITING', [...history, { ...reply, id: 'approved', content: 'finished' }]));
+    vi.setSystemTime(Date.now() + 180_000);
+    await vi.advanceTimersByTimeAsync(3001);
+    expect(finals()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(finals()).toEqual(['finished']);
+    expect(paths().slice(1).every(p => p === '/run/detail')).toBe(true);
+  });
+
+  it('does not use an older snapshot after an approval boundary disappears', async () => {
+    const hil = detail('WAITING', [...history, { ...reply, id: 'approval' }], [{ type: 'HIL_TUNNEL', id: 'ask' }]);
+    await send(turn, { id: '123' }, hil);
+    answers.push(waiting);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(finals()).toEqual([]);
+    expect(snapshot().providerState?.pending).toMatchObject({ turnId: turn.turnId });
+  });
+
+  it.each(['RUNNING', 'WAITING', 'SLEEPING'])('never rewinds an approval boundary from %s', async status => {
+    const tunnels = [{ type: 'HIL_TUNNEL', id: 'ask' }];
+    const partial = [...history, { ...reply, id: 'mid', content: 'interim' }];
+    await send(turn, { id: '123' }, detail(status, partial, tunnels));
+    expect(finals()).toEqual([]);
+    await restart();
+    answers.push(detail('WAITING', history, tunnels), detail('WAITING', partial),
+      detail('WAITING', [...partial, { ...reply, id: 'fresh', content: 'done' }]));
+    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(finals()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(finals()).toEqual(['done']);
+  });
+
+  it('pins the first observed input ID even if the same prompt replaces it after a restart', async () => {
+    await send(turn, { id: '123' }, detail('RUNNING', [user]));
+    await restart();
+    answers.push(detail('WAITING', [{ ...user, id: 'foreign' }, reply]));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(events.at(-1)).toMatchObject({ status: 'ambiguous', code: 'tmates_conflict' });
+    expect(finals()).toEqual([]);
+  });
+
+  it('refuses an echoed copy of a previous history page', async () => {
+    await send(turn, { id: '123' }, waiting);
+    await send(follow, waiting, {}, detail('WAITING', [...history, ...history]));
+    expect(events.at(-1)).toMatchObject({ status: 'ambiguous', code: 'tmates_conflict' });
+    expect(finals()).toEqual(['first']);
+  });
+
+  it('does not stop a new external input after an error on the first turn', async () => {
+    await send(turn, { id: '123' }, { ...waiting, error: 'failed' });
+    await restart('close-control');
+    await send(cancel, detail('RUNNING', [...history, { ...user, id: 'other' }]));
+    expect(paths()).not.toContain('/run/stop');
+    expect(events.at(-1)).toMatchObject({ status: 'ambiguous' });
+  });
+
+  it('pins an input observed only on a failed snapshot before retrying', async () => {
+    await send(turn, { id: '123' }, { ...waiting, error: 'failed' });
+    await restart();
+    await send(follow, detail('WAITING', [{ ...user, id: 'foreign' }, reply]));
+    expect(paths()).not.toContain('/run/input');
+    expect(events.at(-1)).toMatchObject({ code: 'tmates_conflict' });
+  });
+
+  it('keeps a requested close fenced even when its initial read failed', async () => {
+    await send(turn, { id: '123' }, detail('RUNNING', [user]));
+    await send(cancel, new Error('timeout'));
+    await restart();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(events.some(e => e.type === 'ready' && e.recoveredTurn)).toBe(false);
+    expect(paths().filter(p => p === '/run/detail')).toHaveLength(2);
+    await send(cancel, detail('SLEEPING'));
+    expect(events.at(-1)).toMatchObject({ status: 'closed' });
+  });
+
+  it('does not stop a cancelled turn again on a stale running snapshot', async () => {
+    await send(turn, { id: '123' }, detail('RUNNING'));
+    await send(stop, detail('RUNNING'), {});
+    answers.push(waiting);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(events.at(-1)).toMatchObject({ status: 'cancelled' });
+    await restart('close-control');
+    answers.push(detail('RUNNING'), detail('SLEEPING'));
+    const closing = runner.accept(cancel);
+    await advanceClose();
+    await closing;
+    expect(paths().filter(p => p === '/run/stop')).toHaveLength(1);
+    expect(events.at(-1)).toMatchObject({ status: 'closed' });
+  });
+
+  it('pins the input first seen by a close worker before a stop whose receipt is lost', async () => {
+    await send(turn, { id: '123' }, detail('PREPARE', []));
+    await restart('close-control');
+    await send(cancel, detail('RUNNING', [user]), new Error('timeout'));
+    expect(events.at(-1)).toMatchObject({ status: 'ambiguous' });
+    await restart('close-control');
+    await send(cancel, detail('WAITING', [{ ...user, id: 'foreign' }, reply]));
+    expect(paths()).not.toContain('/run/exit');
+    expect(events.at(-1)).toMatchObject({ status: 'ambiguous', code: 'tmates_conflict' });
+  });
+
+  it('does not resume polling a turn after a lost close receipt', async () => {
+    await send(turn, { id: '123' }, detail('RUNNING'));
+    await send(cancel, detail('RUNNING'), new Error('timeout'));
+    await restart();
+    answers.push(waiting);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(finals()).toEqual([]);
+    expect(events.some(e => e.type === 'ready' && e.recoveredTurn)).toBe(false);
+    expect(paths().filter(p => p === '/run/stop')).toHaveLength(1);
+  });
+
+  it('redelivers the exact unacknowledged answer on resume without persisting its text', async () => {
+    await restart('reattach', 'session', true);
+    await send(turn, { id: '123' }, waiting);
+    expect(finals()).toEqual(['first']);
+    expect(JSON.stringify(snapshot())).not.toContain(reply.content);
+    answers.push(detail('SLEEPING', [...history, { ...reply, id: 'other', content: 'newer' }]));
+    await restart('reattach', 'session', true);
+    expect(events.at(-1)).toMatchObject({ type: 'ready', pendingFinals: [{ turnId: turn.turnId, content: 'first' }] });
+    const ack = { ...hello, type: 'final_ack' as const, turnId: turn.turnId };
+    await send(ack);
+    expect(events.at(-2)?.type).toBe('lineage_changed');
+    expect(snapshot().providerState?.receipts).toBeUndefined();
+    await send(ack);
+    expect(events.at(-1)?.type).toBe('status');
+    await restart('reattach', 'session', true);
+    expect(events.at(-1)?.type).toBe('ready');
+    expect(events.at(-1)).not.toHaveProperty('pendingFinals');
     expect(paths()).toEqual(['/run/create', '/run/detail', '/run/detail']);
+  });
+
+  it('keeps unacknowledged finals and their original attempts across a control close and rebuild', async () => {
+    await restart('reattach', 'session', true);
+    await send({ ...turn, dispatchAttempt: 5 }, { id: '123' }, waiting);
+    await restart('close-control', 'session', true);
+    await send(cancel, detail('SLEEPING'));
+    answers.push(detail('SLEEPING'));
+    await restart('rebuild', 'session', true);
+    expect(events.at(-1)).toMatchObject({ type: 'ready', pendingFinals: [{ turnId: turn.turnId, content: 'first' }] });
+    expect(snapshot()).toMatchObject({ generation: 2, providerState: { receipts: [{ dispatchAttempt: 5 }] } });
+    expect(snapshot().agentThreadId).toBeUndefined();
+    await send({ ...hello, type: 'final_ack', turnId: turn.turnId });
+    expect(snapshot().providerState?.receipts).toBeUndefined();
+    expect(paths().filter(p => p === '/run/create')).toHaveLength(1);
+  });
+
+  it('bounds unacknowledged answers and never resubmits a blocked turn', async () => {
+    await restart('reattach', 'session', true);
+    await send(turn, { id: '123' }, waiting);
+    const messages = [...history];
+    for (let n = 2; n <= 4; n++) {
+      const prior = detail('WAITING', [...messages]);
+      messages.push({ ...user, id: 'u' + n }, { ...reply, id: 'm' + n });
+      await send({ ...turn, turnId: 'om_' + n }, prior, {}, detail('WAITING', [...messages]));
+    }
+    await send({ ...turn, turnId: 'om_5' });
+    expect(events.at(-1)).toMatchObject({ type: 'failure', code: 'tmates_delivery' });
+    expect(paths().filter(p => p === '/run/input')).toHaveLength(3);
+    expect(finals()).toHaveLength(4);
+  });
+
+  it('refuses a substituted final on recovery and never replays in close-control mode', async () => {
+    await restart('reattach', 'session', true);
+    await send(turn, { id: '123' }, waiting);
+    await restart('close-control', 'session', true);
+    expect(events.at(-1)?.type).toBe('ready');
+    expect(events.at(-1)).not.toHaveProperty('pendingFinals');
+    expect(paths()).toHaveLength(2);
+    answers.push(detail('WAITING', [user, { ...reply, content: 'changed' }]));
+    await restart('reattach', 'session', true);
+    expect(events.at(-1)).toMatchObject({ type: 'failure', code: 'tmates_delivery' });
   });
 
   it('recovers an uncertain create without a duplicate or false close', async () => {
@@ -284,9 +465,9 @@ describe('TMates Managed Agent', () => {
     events = [beforeReceipt];
     await restart();
     const ready = events.find(e => e.type === 'ready');
-    expect(ready?.recoveredTurn?.turnId).toBe('one');
+    expect(ready?.recoveredTurn?.turnId).toBe('om_one');
     expect(ready?.state.providerState?.pending).toBeUndefined();
-    expect(events.at(-1)).toMatchObject({ status: 'ambiguous', turnId: 'one' });
+    expect(events.at(-1)).toMatchObject({ status: 'ambiguous', turnId: 'om_one' });
     await restart();
     expect(events.at(-1)).toMatchObject({ type: 'ready' });
     expect(requests).toHaveLength(1);
@@ -298,13 +479,13 @@ describe('TMates Managed Agent', () => {
     vi.setSystemTime(Date.now() + 93_000);
     answers.push(waiting);
     await vi.advanceTimersByTimeAsync(3000);
-    expect(events.at(-1)).toMatchObject({ status: 'ambiguous', turnId: 'two' });
+    expect(events.at(-1)).toMatchObject({ status: 'ambiguous', turnId: 'om_two' });
     await restart();
-    await send({ ...turn, turnId: 'three' }, waiting);
+    await send({ ...turn, turnId: 'om_three' }, waiting);
     expect(events.at(-1)).toMatchObject({ code: 'tmates_input_unknown' });
     expect(paths().filter(p => p === '/run/input')).toHaveLength(1);
     const late = [...history, { ...user, id: 'u2' }, { ...reply, id: 'm2', content: 'late' }];
-    await send({ ...turn, turnId: 'four' }, detail('WAITING', late), {},
+    await send({ ...turn, turnId: 'om_four' }, detail('WAITING', late), {},
       detail('WAITING', [...late, { ...user, id: 'u4' }, { ...reply, id: 'm4', content: 'fresh' }]));
     expect(finals()).toEqual(['fresh']);
   });
@@ -348,7 +529,7 @@ describe('TMates Managed Agent', () => {
     expect(events.at(-1)).toMatchObject({ code: 'terminal_input_not_ready', retryable: true });
     answers.push(detail('RUNNING', [user]));
     await vi.advanceTimersByTimeAsync(3000);
-    await send(stop, new Error('no response'));
+    await send(stop, detail('RUNNING', [user]), new Error('no response'));
     expect(events.at(-1)).toMatchObject({ status: 'ambiguous', requestId: 'stop' });
     await restart();
     answers.push(detail('RUNNING', [user]));
@@ -367,7 +548,7 @@ describe('TMates Managed Agent', () => {
 
   it('confirms stop only once the matching input leaves the queue', async () => {
     await send(turn, { id: '123' }, detail('RUNNING', [user]));
-    await send(stop, {});
+    await send(stop, detail('RUNNING', [user]), {});
     await restart();
     answers.push({ ...waiting, queuedInputs: [{}] }, detail('WAITING', [user]));
     await vi.advanceTimersByTimeAsync(1);
@@ -391,7 +572,7 @@ describe('TMates Managed Agent', () => {
   });
 
   it.each(['RUNNING', 'WAITING'])('persists close intent across lost %s receipts', async status => {
-    await send(turn, { id: '123' }, waiting);
+    await send(turn, { id: '123' }, detail('RUNNING'));
     await send(cancel, detail(status), new Error('timeout'));
     expect(events.at(-1)).toMatchObject({ status: 'ambiguous' });
     await restart('close-control');
@@ -412,6 +593,58 @@ describe('TMates Managed Agent', () => {
     await Promise.all([closing, interrupt]);
     expect(paths().filter(p => p === '/run/stop')).toHaveLength(1);
     expect(events.at(-1)).toMatchObject({ type: 'failure', code: 'tmates_closing' });
+  });
+
+  it('rejects a stale sleep after a completed wake, even in a fresh close worker', async () => {
+    await send(turn, { id: '123' }, waiting);
+    const fresh = [...history, { ...user, id: 'u2' }, { ...reply, id: 'm2', content: 'second' }];
+    await send(follow, detail('SLEEPING'), {}, detail('WAITING', fresh));
+    expect(finals()).toEqual(['first', 'second']);
+    await restart('close-control');
+    answers.push(detail('SLEEPING'), detail('WAITING', fresh), {}, detail('SLEEPING', fresh));
+    const closing = runner.accept(cancel);
+    await advanceClose();
+    await closing;
+    expect(paths().slice(-4)).toEqual(['/run/detail', '/run/detail', '/run/exit', '/run/detail']);
+    expect(events.at(-1)).toMatchObject({ status: 'closed' });
+  });
+
+  it.each(['RUNNING', 'WAITING'])('does not close over a manual input in %s', async status => {
+    await send(turn, { id: '123' }, waiting);
+    const foreign = detail(status, [...history, { ...user, id: 'other', content: 'manual' }]);
+    answers.push(foreign, {}, detail('RELEASED'));
+    const closing = runner.accept(cancel);
+    await advanceClose();
+    await closing;
+    expect(paths().slice(2)).toEqual(['/run/detail']);
+    expect(events.at(-1)).toMatchObject({ status: 'ambiguous' });
+  });
+
+  it('can retire a conflicted run once the sandbox has been released', async () => {
+    await send(turn, { id: '123' }, detail('RUNNING', [user, { ...user, id: 'other' }]));
+    expect(events.at(-1)).toMatchObject({ code: 'tmates_conflict' });
+    await restart('close-control');
+    await send(cancel, detail('RELEASED', [user, { ...user, id: 'other' }]));
+    expect(events.at(-1)).toMatchObject({ status: 'closed' });
+    expect(paths().slice(2)).toEqual(['/run/detail']);
+  });
+
+  it('does not publish a partial answer after losing the stop receipt across restart', async () => {
+    await send(turn, { id: '123' }, detail('RUNNING'));
+    await send(stop, detail('RUNNING'), new Error('disconnected'));
+    await restart();
+    answers.push(waiting);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(finals()).toEqual([]);
+    expect(events.at(-1)).toMatchObject({ status: 'ambiguous', code: 'tmates_stop_unknown', turnId: 'om_one' });
+    expect(paths().filter(p => p === '/run/stop')).toHaveLength(1);
+  });
+
+  it('checks the input again before interrupting a run with a newer manual turn', async () => {
+    await send(turn, { id: '123' }, detail('RUNNING', [user]));
+    await send(stop, detail('RUNNING', [...history, { ...user, id: 'other' }]));
+    expect(paths()).not.toContain('/run/stop');
+    expect(events.at(-1)).toMatchObject({ type: 'failure', requestId: 'stop' });
   });
 
   it('bounds an unconfirmed close without repeatedly writing exit', async () => {
