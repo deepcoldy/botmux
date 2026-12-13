@@ -6,7 +6,10 @@ import {
   ensureMessengerVisionReady,
   messengerShellReady,
   navigateToMessenger,
+  openThreadForMessage,
   revealNewMessages,
+  scrollChatListToLatest,
+  waitForReplyLine,
 } from './e2e-browser/helpers.js';
 
 const originalGroupUrl = process.env.FEISHU_TEST_GROUP_URL;
@@ -220,6 +223,94 @@ describe('bounded Messenger loading', () => {
     const page = { evaluate } as any;
     await expect(ensureMessengerVisionReady(page)).resolves.toBeUndefined();
     expect(evaluate).toHaveBeenCalledOnce();
+  });
+});
+
+describe('closed view recovery', () => {
+  it('preserves the navigation error instead of continuing on a closed page', async () => {
+    let closed = false;
+    const navigationError = new Error('Feishu Messenger chat list did not load');
+    const page = {
+      isClosed: () => closed,
+      locator: () => ({ innerText: async () => {
+        if (closed) throw new Error('Target page, context or browser has been closed');
+        return '';
+      } }),
+      getByText: () => ({ count: async () => 0, nth: () => ({ isVisible: async () => false }) }),
+    } as any;
+    let now = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => {
+      const current = now;
+      now = 100_001;
+      return current;
+    });
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    await expect(waitForReplyLine(page, 'ACK-e2e-test-1 reply', {
+      timeoutMs: 200_000,
+      reopen: async () => {
+        closed = true;
+        throw navigationError;
+      },
+    })).rejects.toBe(navigationError);
+  });
+});
+
+describe('topic navigation budgets', () => {
+  it('deducts a slow readiness reload from the filter fallback budget', async () => {
+    process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
+    let now = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const locator: any = {
+      first: () => locator,
+      waitFor: async () => { throw new Error('not visible'); },
+      scrollIntoViewIfNeeded: async () => {},
+      click: async () => {},
+    };
+    const page = {
+      evaluate: async (fn: unknown) => typeof fn === 'function' ? true : [],
+      waitForFunction: async () => {},
+      goto: async () => { now += 90_000; },
+      waitForTimeout: async (ms: number) => { now += ms; },
+      viewportSize: () => ({ width: 1920, height: 1080 }),
+      mouse: {
+        move: async () => {}, wheel: async () => {}, click: async () => {},
+      },
+      getByText: () => locator,
+    } as any;
+    const agent = {
+      aiAct: vi.fn(async () => {}),
+      aiWaitFor: vi.fn(async () => {}),
+    } as any;
+
+    const error = await openThreadForMessage(agent, {
+      page,
+      msgHint: 'e2e-dmthread-codex-2-1234567890123',
+      timeoutMs: 180_000,
+    }).catch((cause: unknown) => cause as Error);
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error.message).toMatch(/within \d+ms/);
+    const budget = Number(error.message.match(/within (\d+)ms/)?.[1]);
+    expect(budget).toBeGreaterThan(30_000);
+    expect(budget).toBeLessThan(60_000);
+  });
+});
+
+describe('virtualized chat-list scrolling', () => {
+  it('scrolls the list column, not the open conversation, back toward the newest topics', async () => {
+    const move = vi.fn(async () => {});
+    const wheel = vi.fn(async () => {});
+    const page = {
+      viewportSize: () => ({ width: 1920, height: 1080 }),
+      mouse: { move, wheel },
+    } as any;
+    await scrollChatListToLatest(page);
+    expect(move).toHaveBeenCalledWith(384, 540);
+    expect(wheel).toHaveBeenCalledOnce();
+    expect(wheel.mock.calls[0][0]).toBe(0);
+    expect(wheel.mock.calls[0][1]).toBeLessThan(-10_000);
   });
 });
 

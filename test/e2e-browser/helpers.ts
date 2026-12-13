@@ -1,4 +1,4 @@
-import { AGENT_DESTROY_TIMEOUT_MS, boundedCleanup, registerScenarioResource, scenarioSignal } from './scenario-lifecycle.js';
+import { AGENT_DESTROY_TIMEOUT_MS, SCENARIO_CLEANUP_TIMEOUT_MS, boundedCleanup, registerScenarioResource, scenarioSignal } from './scenario-lifecycle.js';
 import {
   chromium,
   type Browser,
@@ -123,10 +123,53 @@ export function checkPrerequisites(): void {
 
 export async function createBrowser(headless = true, retainOnSuccess = false): Promise<Browser> {
   scenarioSignal()?.throwIfAborted();
-  const browser = await chromium.launch({ headless });
+  // launchServer keeps a public handle to the exact Chromium this case owns.
+  // Plain launch() exposes no process handle, so a hung close could only be
+  // raced (leaking the browser) or swept with an unsafe process-name kill.
+  const server = await chromium.launchServer({ headless });
+  let browser: Browser;
+  try {
+    browser = await chromium.connect(server.wsEndpoint());
+  } catch (error) {
+    await server.kill().catch(() => {});
+    throw error;
+  }
   const close = browser.close.bind(browser);
+  const closeServer = server.close.bind(server);
+  const killServer = server.kill.bind(server);
+  const killOwnedBrowser = () => boundedCleanup('Browser forced kill', killServer, 5_000);
   let closing: Promise<void> | undefined;
-  browser.close = (...args) => closing ??= boundedCleanup('Browser close', () => close(...args));
+  browser.close = (...args) => closing ??= (async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      let outcome: 'closed' | 'timeout';
+      try {
+        outcome = await Promise.race([
+          Promise.all([close(...args), closeServer()]).then(() => 'closed' as const),
+          new Promise<'timeout'>((resolve) => {
+            timer = setTimeout(() => resolve('timeout'), SCENARIO_CLEANUP_TIMEOUT_MS);
+          }),
+        ]);
+      } catch (error) {
+        console.warn('[e2e] Browser graceful close failed; killing only its owned Chromium');
+        try {
+          await killOwnedBrowser();
+        } catch (killError) {
+          throw new AggregateError([error, killError], 'Browser graceful and forced close both failed');
+        }
+        // Preserve the existing cleanup-failure result, but never leave the
+        // owned process alive merely because graceful close rejected early.
+        throw error;
+      }
+      if (outcome === 'closed') return;
+      console.warn(`[e2e] Browser close timed out after ${SCENARIO_CLEANUP_TIMEOUT_MS}ms; killing only its owned Chromium`);
+      // BrowserServer.kill terminates the process spawned above, never a
+      // same-named process belonging to another lane or the host fleet.
+      await killOwnedBrowser();
+    } finally {
+      clearTimeout(timer);
+    }
+  })();
   registerScenarioResource(() => browser.close(), retainOnSuccess);
   scenarioSignal()?.throwIfAborted();
   return browser;
@@ -180,7 +223,10 @@ export async function createPage(
 }
 
 export function createAgent(page: Page): PlaywrightAgent {
-  const agent = new PlaywrightAgent(page);
+  // Feishu is a rich web app, not a native-select form. Midscene's optional
+  // base-select stylesheet is cosmetic here, and its fire-and-forget injection
+  // races Messenger navigation (Execution context was destroyed on every load).
+  const agent = new PlaywrightAgent(page, { forceChromeSelectRendering: false });
   attachAgentToReportScope(agent);
   const destroy = agent.destroy.bind(agent);
   let destroying: Promise<void> | undefined;
@@ -1618,8 +1664,10 @@ export interface TopicListDeps {
   /** Text nodes reading 「话题」/"Topic" (TEXT_NODE_BOXES). */
   headers: () => Promise<ScreenBox[]>;
   click: (box: ScreenBox) => Promise<void>;
-  /** Load Messenger afresh (navigateToMessenger). */
+  /** Load Messenger afresh and wait until its list is renderable again. */
   reload: () => Promise<void>;
+  /** Scroll a virtualized chat list back toward its newest entries. */
+  scrollToLatest?: () => Promise<void>;
   viewport: { width: number; height: number };
   now: () => number;
   sleep: (ms: number) => Promise<void>;
@@ -1643,10 +1691,15 @@ export async function openTopicFromList(deps: TopicListDeps, budgetMs: number): 
   const started = deps.now();
   const deadline = started + budgetMs;
   let reloaded = false;
+  let lastScroll = Number.NEGATIVE_INFINITY;
   while (deps.now() < deadline) {
     if (!reloaded && deps.now() - started >= TOPIC_LIST_STALE_MS) {
       reloaded = true;
       await deps.reload();
+      lastScroll = Number.NEGATIVE_INFINITY;
+      // navigateToMessenger has its own recovery budget. If that consumed the
+      // list's whole allotment, do not poll, scroll or sleep once more.
+      if (deps.now() >= deadline) return false;
     }
     const texts = await deps.tagTexts();
     const entry = pickTopicEntry(texts, deps.viewport);
@@ -1655,6 +1708,12 @@ export async function openTopicFromList(deps: TopicListDeps, budgetMs: number): 
       // the main area already showed this topic. Without a listed entry to
       // click, accept the topic only by its root message.
       if (topicRootInMain(await deps.headers(), texts, deps.viewport)) return true;
+      // A newly-created second topic can be above the virtualized viewport.
+      // Return to the newest rows before deciding that the list is stale.
+      if (deps.scrollToLatest && deps.now() - lastScroll >= 10_000) {
+        lastScroll = deps.now();
+        await deps.scrollToLatest();
+      }
       await deps.sleep(2_000);
       continue;
     }
@@ -1663,6 +1722,13 @@ export async function openTopicFromList(deps: TopicListDeps, budgetMs: number): 
     if (topicOpenInMain(await deps.headers(), await deps.tagTexts(), deps.viewport)) return true;
   }
   return false;
+}
+
+/** Scroll the left-middle chat list, never the main conversation, to its newest rows. */
+export async function scrollChatListToLatest(page: Page): Promise<void> {
+  const viewport = page.viewportSize() ?? BROWSER_CONFIG.viewport;
+  await page.mouse.move(Math.round(viewport.width * 0.2), Math.round(viewport.height * 0.5));
+  await page.mouse.wheel(0, -Math.max(viewport.height * 20, 20_000));
 }
 
 function topicListDeps(page: Page, tag: string): TopicListDeps {
@@ -1675,11 +1741,10 @@ function topicListDeps(page: Page, tag: string): TopicListDeps {
     click: async (box) => {
       await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
     },
-    // One page load, not navigateToMessenger's four 60s attempts: the list is
-    // polled right after, and the budget is the list path's, not a full load's.
-    reload: async () => {
-      await page.goto(getMessengerUrl(), { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
-    },
+    // Reload through the same readiness gate as initial navigation. A bare
+    // goto returned while the list was still blank and raced later DOM reads.
+    reload: () => navigateToMessenger(page),
+    scrollToLatest: () => scrollChatListToLatest(page),
     viewport: page.viewportSize() ?? BROWSER_CONFIG.viewport,
     now: () => Date.now(),
     sleep: (ms) => page.waitForTimeout(ms),
@@ -1781,6 +1846,7 @@ export async function openThreadForMessage(
   opts?: { timeoutMs?: number; msgHint?: string; page?: Page },
 ): Promise<void> {
   const timeoutMs = opts?.timeoutMs ?? 60_000;
+  const deadline = Date.now() + timeoutMs;
   const rawMsg = opts?.msgHint ?? '';
   const tag = rawMsg ? messageTag(rawMsg) : '';
 
@@ -1797,19 +1863,29 @@ export async function openThreadForMessage(
   // failed both attempts). The filter steps stay as the fallback.
   const page = opts?.page;
   if (page) await ensureMessengerVisionReady(page);
-  const listBudget = Math.max(timeoutMs - 30_000, timeoutMs / 2);
+  // Keep a full minute for the filter fallback: 30s was not enough after a
+  // slow second-topic render, while the list path now scrolls and reloads.
+  const listBudget = Math.max(timeoutMs - 60_000, timeoutMs / 2);
   if (!(page && (await openTopicFromList(topicListDeps(page, tag), listBudget)))) {
-    if (page) console.warn(`[e2e] No chat-list entry opened the topic of "${tag}" in ${listBudget}ms; trying the 「话题」 filter`);
-    await openTopicViaFilter(agent, page, tag, page ? timeoutMs - listBudget : timeoutMs);
+    const remainingMs = Math.max(deadline - Date.now(), 0);
+    if (page && remainingMs === 0) {
+      throw new Error(`openThreadForMessage: couldn't find topic entry containing "${tag}" within ${timeoutMs}ms`);
+    }
+    if (page) console.warn(`[e2e] No chat-list entry opened the topic of "${tag}" in ${listBudget}ms; trying the 「话题」 filter for ${remainingMs}ms`);
+    await openTopicViaFilter(agent, page, tag, page ? remainingMs : timeoutMs);
   }
 
   // Step 4: Confirm the topic is loaded in the wide main area. This is the
   // anchor point for every subsequent assertion — subsequent prompts refer
   // to "主内容区正在显示的测试话题".
+  const confirmationMs = Math.min(35_000, Math.max(deadline - Date.now(), 0));
+  if (confirmationMs === 0) {
+    throw new Error(`openThreadForMessage: topic "${tag}" did not finish opening within ${timeoutMs}ms`);
+  }
   await agent.aiWaitFor(
     `页面右侧主内容区（宽版，占据页面大部分空间，不是那一条窄的侧栏）已经打开包含"${tag}"的测试话题；` +
       '区域内可见该测试消息，以及下方的机器人相关内容（普通文本气泡、"项目仓库管理"卡、"直接开启会话"按钮或流式卡片之一）',
-    { timeoutMs: 35_000, checkIntervalMs: 3_000 },
+    { timeoutMs: confirmationMs, checkIntervalMs: 3_000 },
   );
 
   await scrollThreadToBottom(agent);
@@ -2384,6 +2460,9 @@ export async function waitForReplyLine(
         await opts.reopen();
       } catch (error) {
         console.warn(`[e2e] Re-opening the view failed: ${(error as Error).message.split('\n')[0]}`);
+        // navigateToMessenger closes a poisoned context. Continuing the loop
+        // would replace its actionable navigation error with Target closed.
+        if (page.isClosed?.()) throw error;
       }
       continue;
     }

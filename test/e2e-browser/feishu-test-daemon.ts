@@ -111,17 +111,64 @@ export async function restoreDmModeViaDaemon(
 
 const groupChatIds = new Map<string, string>();
 
+function configuredGroupChatId(): string | undefined {
+  const raw = process.env.FEISHU_TEST_GROUP_URL;
+  if (!raw) return undefined;
+  try {
+    const url = new URL(raw);
+    const fromQuery = url.searchParams.get('chatId') ?? url.searchParams.get('chat_id');
+    const candidate = fromQuery ?? url.pathname.split('/').find((part) => /^oc_[A-Za-z0-9_-]+$/.test(part));
+    return candidate && /^oc_[A-Za-z0-9_-]+$/.test(candidate) ? candidate : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Resolve only the regular E2E group, never an arbitrary same-named topic
+ * group. The browser helper already tries [configured name, 普通群聊], because
+ * the tenant's visible name can drift from the Actions secret. A direct group
+ * URL is stronger evidence and also covers a renamed group. Diagnostics never
+ * include any of those names, the URL, or its query string.
+ */
+function findTestGroupChat(chats: any[], groupName: string): { chat?: any; ambiguous: boolean } {
+  const eligible = chats.filter((candidate) => candidate?.chatMode !== 'topic' && typeof candidate?.chatId === 'string');
+  const expectedChatId = configuredGroupChatId();
+  if (expectedChatId) {
+    const matches = eligible.filter((candidate) => candidate.chatId === expectedChatId);
+    // A direct URL is identity evidence, not merely another name hint. If its
+    // chatId is absent, fail closed so the caller uses the UI instead of
+    // mutating a different group that happens to share the fallback name.
+    return { chat: matches.length === 1 ? matches[0] : undefined, ambiguous: matches.length > 1 };
+  }
+  const names = [...new Set([groupName, '普通群聊'].map((name) => name.trim()).filter(Boolean))];
+  for (const name of names) {
+    const matches = eligible.filter((candidate) => typeof candidate.name === 'string' && candidate.name.trim() === name);
+    if (matches.length === 1) return { chat: matches[0], ambiguous: false };
+    if (matches.length > 1) return { ambiguous: true };
+  }
+  return { ambiguous: false };
+}
+
 async function groupChatId(
   bot: ChatModeBot,
   groupName: string,
   deps: FeishuTestDaemonDeps,
 ): Promise<{ chatId: string; chats: any[] }> {
   const daemon = oneDaemon(bot, deps);
-  const body = await daemonJson(bot, '/api/groups', {}, deps);
+  let body: any;
+  try {
+    body = await daemonJson(bot, '/api/groups', {}, deps);
+  } catch {
+    throw new Error(`${bot} daemon could not list the configured E2E regular group`);
+  }
   const chats = Array.isArray(body.chats) ? body.chats : [];
-  const chat = chats.find((candidate: any) => candidate?.name === groupName);
-  if (!chat || typeof chat.chatId !== 'string') {
-    throw new Error(`${bot} daemon did not list the test group ${groupName}`);
+  const { chat, ambiguous } = findTestGroupChat(chats, groupName);
+  if (ambiguous) {
+    throw new Error(`${bot} daemon group lookup was ambiguous; refusing to choose a same-named chat`);
+  }
+  if (!chat) {
+    throw new Error(`${bot} daemon did not list the configured E2E regular group`);
   }
   groupChatIds.set(`${daemon.larkAppId}\0${groupName}`, chat.chatId);
   return { chatId: chat.chatId, chats };
@@ -146,8 +193,12 @@ export async function readGroupModeViaDaemon(
   const { chatId, chats } = await groupChatId(bot, groupName, deps);
   const chat = chats.find((candidate: any) => candidate?.chatId === chatId);
   const mode = kind === 'reply' ? chat?.replyMode?.effective : chat?.mentionMode;
-  if (typeof mode !== 'string' || !mode) throw new Error(`Missing ${kind} mode for ${groupName}`);
-  return mode;
+  if (typeof mode !== 'string' || !mode) {
+    throw new Error(`${bot} daemon returned no ${kind} mode for the configured E2E regular group`);
+  }
+  // Daemon `shared` is written and confirmed as `topic` in the chat UI. Keep
+  // the baseline in UI terms so a later IPC failure can restore it by command.
+  return kind === 'reply' && mode === 'shared' ? 'topic' : mode;
 }
 
 export async function restoreGroupModeViaDaemon(
@@ -161,9 +212,52 @@ export async function restoreGroupModeViaDaemon(
   const path = kind === 'reply'
     ? `/api/group-reply-mode/${encodeURIComponent(chatId)}`
     : `/api/group-mention-mode/${encodeURIComponent(chatId)}`;
-  await daemonJson(bot, path, {
-    method: 'PUT',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ mode }),
-  }, deps);
+  try {
+    await daemonJson(bot, path, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode }),
+    }, deps);
+  } catch {
+    throw new Error(`${bot} daemon could not restore the configured E2E regular group's ${kind} mode`);
+  }
+}
+
+function logGroupUiFallback(bot: ChatModeBot, action: string): void {
+  // Do not echo the caught error: daemon/OpenAPI failures may contain private
+  // chat names, direct URLs, chatIds or request tokens.
+  console.warn(`[chat-modes] ${bot} daemon could not ${action} the configured E2E regular group; using in-chat commands`);
+}
+
+/** The IPC read is an optimization; the chat UI remains the safe source of truth. */
+export async function readGroupModeWithUiFallback(
+  bot: ChatModeBot,
+  groupName: string,
+  kind: 'reply' | 'mention',
+  readUi: () => Promise<string>,
+  deps: FeishuTestDaemonDeps = defaultDeps,
+): Promise<string> {
+  try {
+    return await readGroupModeViaDaemon(bot, groupName, kind, deps);
+  } catch {
+    logGroupUiFallback(bot, `read the ${kind} mode for`);
+    return readUi();
+  }
+}
+
+/** Restoring through the UI is idempotent even if a daemon write timed out after landing. */
+export async function restoreGroupModeWithUiFallback(
+  bot: ChatModeBot,
+  groupName: string,
+  kind: 'reply' | 'mention',
+  mode: string,
+  restoreUi: () => Promise<void>,
+  deps: FeishuTestDaemonDeps = defaultDeps,
+): Promise<void> {
+  try {
+    await restoreGroupModeViaDaemon(bot, groupName, kind, mode, deps);
+  } catch {
+    logGroupUiFallback(bot, `restore the ${kind} mode for`);
+    await restoreUi();
+  }
 }
