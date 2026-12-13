@@ -22,6 +22,7 @@ import {
   MAX_SNAPSHOTS,
 } from '../src/services/customization-store.js';
 import { BUILTIN_SKILLS } from '../src/skills/definitions.js';
+import { effectiveBuiltinSkillContent } from '../src/skills/effective-builtins.js';
 
 let tmp: string;
 let prevDataDir: string | undefined;
@@ -251,5 +252,51 @@ describe('rollbackToSnapshot failure atomicity (full history, oldest target)', (
     invalidateCustomizationCache();
     expect(readSkillOverrideBody(name1)).toBe('A1');
     expect(readSkillOverrideBody(name2)).toBe('A2');
+  });
+
+  it('removes activated target bodies when the state write fails with no pre-existing live skills dir', () => {
+    // Target snapshot carries A1.
+    setSkillOverrideBody(name1, 'A1');
+    setPromptOverride('zh', 'ai.routing.intro', 'capture-a1');
+    const targetId = listSnapshots()[0].id;
+
+    // Move live to B1, then recreate the legacy corruption left by the old
+    // bug: state.json keeps a body marker but the live skills/ directory is
+    // missing, so effective content falls back to the shipped body.
+    setSkillOverrideBody(name1, 'B1');
+    const root = customizationsRoot();
+    const stateBefore = readFileSync(join(root, 'state.json'), 'utf8');
+    rmSync(join(root, 'skills'), { recursive: true, force: true });
+    expect(existsSync(join(root, 'skills'))).toBe(false);
+    const shipped = BUILTIN_SKILLS.find((s) => s.name === name1)!.content;
+    invalidateCustomizationCache();
+    expect(effectiveBuiltinSkillContent(name1, shipped)).toBe(shipped);
+
+    const realRename = fs.renameSync;
+    let stateWriteFired = false;
+    const spy = vi.spyOn(fs, 'renameSync').mockImplementation(((from: unknown, to: unknown) => {
+      const t = String(to);
+      if (!stateWriteFired && t.endsWith('state.json') && !t.includes('history')) {
+        stateWriteFired = true;
+        throw Object.assign(new Error('injected_state_failure'), { code: 'EIO' });
+      }
+      return realRename(from as string, to as string);
+    }) as typeof fs.renameSync);
+
+    expect(() => rollbackToSnapshot(targetId)).toThrow(/injected_state_failure/);
+    spy.mockRestore();
+    invalidateCustomizationCache();
+
+    // State is unchanged and the activated A1 directory must be undone so the
+    // failed rollback does not change effective content.
+    expect(readFileSync(join(root, 'state.json'), 'utf8')).toBe(stateBefore);
+    expect(existsSync(join(root, 'skills'))).toBe(false);
+    expect(readSkillOverrideBody(name1)).toBeUndefined();
+    expect(effectiveBuiltinSkillContent(name1, shipped)).toBe(shipped);
+
+    // The target stays retryable.
+    rollbackToSnapshot(targetId);
+    invalidateCustomizationCache();
+    expect(readSkillOverrideBody(name1)).toBe('A1');
   });
 });

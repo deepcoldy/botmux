@@ -725,19 +725,22 @@ export function rollbackToSnapshot(id: string, scope: CustomizationScope = DEFAU
       throw err;
     }
 
-    // State write is atomic (temp + rename). If it fails, put the prior bodies
-    // back using the same confirmed-restore gate.
+    // State write is atomic (temp + rename). If it fails, the activation rename
+    // has already landed (skills = target), even when there was no previous
+    // live directory (movedCurrent=false). Undo it to match the unchanged prior
+    // state: always remove the activated directory first, then restore the
+    // moved-aside previous bodies if there was one.
     try {
       writeStateUnlocked(root, target);
     } catch (err) {
-      let restored = !movedCurrent;
-      if (movedCurrent) {
-        try {
-          rmSync(skillsDir(root), { recursive: true, force: true });
-          if (existsSync(backup)) renameSync(backup, skillsDir(root));
-          restored = existsSync(skillsDir(root));
-        } catch { restored = false; }
-      }
+      let restored = false;
+      try {
+        rmSync(skillsDir(root), { recursive: true, force: true });
+        if (movedCurrent && existsSync(backup)) renameSync(backup, skillsDir(root));
+        // With a backup the previous dir is back; without one the prior state
+        // had no live skills dir, so removal itself is the restore.
+        restored = movedCurrent ? existsSync(skillsDir(root)) : !existsSync(skillsDir(root));
+      } catch { restored = false; }
       if (restored) {
         discardUnindexedSnapshot(root, undoId);
         try { rmSync(staged, { recursive: true, force: true }); } catch { /* ignore */ }
