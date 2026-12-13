@@ -196,6 +196,22 @@ describe('history / rollback (non-destructive)', () => {
     expect(readCustomizationState().promptOverrides?.zh?.['ai.routing.intro']).toBe('keep-me');
     expect(readSkillOverrideBody(BUILTIN_SKILLS[0].name)).toBe('skill-body');
   });
+
+  it('restores skill bodies when rolling back to the oldest snapshot of a full history', () => {
+    const name = BUILTIN_SKILLS[0].name;
+    setSkillOverrideBody(name, 'body-A');
+    setSkillOverrideBody(name, 'body-B');
+    const holdsA = listSnapshots()[0];
+    for (let i = 0; i < 100 && listSnapshots().at(-1)?.id !== holdsA.id; i++) {
+      setPromptOverride('zh', 'ai.routing.intro', `fill-${i}`);
+    }
+    expect(listSnapshots().at(-1)?.id).toBe(holdsA.id);
+
+    rollbackToSnapshot(holdsA.id);
+    invalidateCustomizationCache();
+    expect(readCustomizationState().builtinSkills?.[name]?.body).toBeDefined();
+    expect(readSkillOverrideBody(name)).toBe('body-A');
+  });
 });
 
 describe('replaceState (bundle import)', () => {

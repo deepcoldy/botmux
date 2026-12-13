@@ -48,7 +48,7 @@
  * CLI sessions of that core (core/native-gateway-session.ts).
  */
 import {
-  existsSync, mkdirSync, readFileSync, rmSync, cpSync,
+  existsSync, mkdirSync, readFileSync, rmSync, cpSync, renameSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -602,17 +602,29 @@ export function resetAllToFactory(scope: CustomizationScope = DEFAULT_CUSTOMIZAT
  *  pre-rollback state is snapshotted first, so a rollback can itself be undone
  *  by rolling forward to that new snapshot. */
 export function rollbackToSnapshot(id: string, scope: CustomizationScope = DEFAULT_CUSTOMIZATION_SCOPE): CustomizationState {
-  const target = readSnapshotState(id, scope);
-  if (!target) throw new Error('snapshot_not_found');
   const root = customizationsRoot(scope);
   return withStateLock(root, () => {
-    try { snapshotCurrentUnlocked(root, `rollback to ${id}`); } catch { /* best-effort */ }
-    // Restore skill bodies from the snapshot dir.
-    try { rmSync(skillsDir(root), { recursive: true, force: true }); } catch { /* ignore */ }
+    const target = readSnapshotState(id, scope);
+    if (!target) throw new Error('snapshot_not_found');
+    // Stage the target's skill bodies before taking the pre-rollback snapshot:
+    // with a full history that snapshot prunes the oldest entry, which can be
+    // the target itself. Nothing has changed yet, so a failed copy aborts.
+    const staged = join(root, 'skills.rollback');
+    rmSync(staged, { recursive: true, force: true });
     const snapSkills = join(snapshotDir(root, id), 'skills');
-    if (existsSync(snapSkills)) {
-      try { cpSync(snapSkills, skillsDir(root), { recursive: true }); } catch { /* best-effort */ }
+    const hasBodies = existsSync(snapSkills);
+    if (hasBodies) {
+      try {
+        cpSync(snapSkills, staged, { recursive: true });
+      } catch (err) {
+        try { rmSync(staged, { recursive: true, force: true }); } catch { /* ignore */ }
+        throw err;
+      }
     }
+    try { snapshotCurrentUnlocked(root, `rollback to ${id}`); } catch { /* best-effort */ }
+    // Failing to swap the bodies must not commit the target state as success.
+    rmSync(skillsDir(root), { recursive: true, force: true });
+    if (hasBodies) renameSync(staged, skillsDir(root));
     writeStateUnlocked(root, target);
     return target;
   });
