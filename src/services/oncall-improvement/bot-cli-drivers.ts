@@ -22,7 +22,7 @@ import { buildSeededQoderSettings, QODER_PAT_ENV_KEYS } from '../qoder-isolated-
 import { buildOneShotEnv, hostRequiresCredentialIsolation, oneShotProfileEnv } from '../session-group-title.js';
 import { isCurrentBotCliFailure, type CurrentBotCliFailure } from './cli-diagnostics.js';
 import { canonicalReviewPath, reviewSandboxArgs, withinReviewPath } from './review-sandbox.js';
-import { claudeKeychainLogin, claudeKeychainProbe, inspectDarwinBinary, readDarwinProfile, runDarwinClaude, sandboxArgs } from './darwin-review.js';
+import { claudeKeychainLookup, inspectDarwinBinary, readDarwinProfile, runDarwinClaude, sandboxArgs } from './darwin-review.js';
 import { ANALYZER_TIMEOUT_MS, readRegular, runNative, withAnalyzerTimeout, type AnalyzerProvider } from './review-process.js';
 
 type ConfigFailure = CurrentBotCliFailure | 'analyzer_network_policy_unsupported';
@@ -35,6 +35,7 @@ interface ReviewLaunch {
   commandOverride: boolean;
   searchPath?: string;
   home: string;
+  user?: string;
   source: string;
   botCodexHome: boolean;
   sandbox: boolean;
@@ -99,6 +100,7 @@ function currentBotCliLaunch(bot: BotConfig, dataDir: string, driver: ReviewCliD
       appId: bot.larkAppId, cliId: bot.cliId, backendType: bot.backendType,
       command: expandHomePath(bot.cliPathOverride?.trim() || driver.command),
       commandOverride: !!bot.cliPathOverride?.trim(), searchPath: env.PATH, home, source,
+      user: process.platform === 'darwin' && bot.cliId === 'claude-code' ? env.USER : undefined,
       botCodexHome, sandbox: !driver.preserveCodexLaunch || mode !== 'off',
       paths,
       workingDir: workingDir ? resolve(expandHomePath(workingDir)) : undefined,
@@ -270,9 +272,13 @@ function inspectMacCodex(launch: ReviewLaunch, dataDir: string) {
   const raw = readDarwinProfile(source, 'auth.json', 128 * 1024);
   const credential = raw && JSON.parse(raw.toString());
   const tokens = credential?.tokens;
-  const key = credential?.OPENAI_API_KEY;
-  if (credential?.preferred_auth_method !== undefined || (key && tokens) || (key && credential.auth_mode && credential.auth_mode !== 'apikey')
-    || (tokens && credential.auth_mode && credential.auth_mode !== 'chatgpt')) throw new Error('isolated_cli_login_conflict');
+  const fileKey = credential?.OPENAI_API_KEY;
+  const envKey = launch.env.OPENAI_API_KEY;
+  const key = envKey || fileKey;
+  const mode = credential?.auth_mode;
+  if (credential?.preferred_auth_method !== undefined || (key && tokens)
+    || (envKey && fileKey && envKey !== fileKey) || (key && mode && mode !== 'apikey')
+    || (tokens && mode && mode !== 'chatgpt')) throw new Error('isolated_cli_login_conflict');
   let auth;
   if (typeof key === 'string' && key) {
     auth = { auth_mode: 'apikey', OPENAI_API_KEY: key };
@@ -603,12 +609,11 @@ function inspectMacReview(driver: PrintDriver, launch: ReviewLaunch, dataDir: st
     throw new Error('isolated_cli_login_conflict');
   if (!login.ANTHROPIC_API_KEY && !login.ANTHROPIC_AUTH_TOKEN && !login.CLAUDE_CODE_OAUTH_TOKEN) {
     if (login.ANTHROPIC_BASE_URL) throw new Error('isolated_cli_login_required');
-    // The status probe uses a cached existence check; the real run fetches the
-    // secret with -w and never touches the probe cache.
-    const keychainPresent = probe ? claudeKeychainProbe(source) : true;
-    if (!keychainPresent || !probe) {
-      const keychain = probe ? undefined : claudeKeychainLogin(source);
-      const raw = keychain ?? readDarwinProfile(source, '.credentials.json', 128 * 1024);
+    const keychain = claudeKeychainLookup(source, launch, probe);
+    if (keychain.status === 'unavailable') throw new Error('isolated_cli_login_required');
+    if (!probe || keychain.status === 'absent') {
+      const raw = keychain.status === 'absent' ? readDarwinProfile(source, '.credentials.json', 128 * 1024)
+        : keychain.credential;
       const oauth = raw && JSON.parse(raw.toString()).claudeAiOauth;
       if (!(oauth?.expiresAt > Date.now() + 150_000) || typeof oauth.accessToken !== 'string'
         || !/^sk-ant-oat[0-9]+-[A-Za-z0-9_-]+$/.test(oauth.accessToken)) throw new Error('isolated_cli_login_required');

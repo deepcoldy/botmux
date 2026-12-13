@@ -725,7 +725,8 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
               const ids = new Set(edits.flatMap(edit => edit.evidenceIds));
               store.addProposal(state, { id: runId, version: sha256(JSON.stringify(edits)), nonce: randomUUID(),
                 epoch, owner, createdAt: deps.now(), state: 'pending', edits, coverage,
-                evidence: evidence.filter(e => ids.has(e.id)).map(({ text: _text, context: _context, ...ref }) => ref),
+                evidence: evidence.filter(e => ids.has(e.id))
+                  .map(({ text: _text, context: _context, archivedTrace: _archive, ...ref }) => ref),
                 notification: { state: 'pending' }, ...(dropped.length ? { dropped: dropped.slice(0, 12) } : {}) });
               store.enqueueResult(state, state.run, owner, { proposal: true });
             } else {

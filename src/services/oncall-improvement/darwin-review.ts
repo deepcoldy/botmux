@@ -1,14 +1,14 @@
 import { spawnSync } from 'node:child_process';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
-import { homedir, tmpdir, userInfo } from 'node:os';
+import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { compileToSeatbelt, type FsRule } from '../../adapters/cli/fs-policy.js';
 import { secureHostFilePath } from '../../platform/secure-host-file.js';
 import { applySessionOwnerEnv } from '../../utils/child-env.js';
 import { locateExecutable } from '../../utils/executable.js';
-import { claudeKeychainServiceName } from '../cli-credential-source.js';
+import { claudeKeychainServiceName, SECURITY_ITEM_NOT_FOUND } from '../cli-credential-source.js';
 import { canonicalReviewPath } from './review-sandbox.js';
 import { readRegular, runNative } from './review-process.js';
 
@@ -31,50 +31,37 @@ export function readDarwinProfile(root: string, name: string, limit = 1024 * 102
 // The default config dir uses the unhashed service name; a custom dir hashes
 // its NFC-normalized path. Compare canonical paths so a symlinked HOME still
 // resolves the same default entry Claude Code uses.
-export function claudeKeychainServiceFor(source: string, home: string = homedir()): string {
+export function claudeKeychainServiceFor(source: string, home: string): string {
   return source === canonicalReviewPath(join(home, '.claude'))
     ? 'Claude Code-credentials'
     : claudeKeychainServiceName(source);
 }
 
+type KeychainStatus = 'found' | 'absent' | 'unavailable';
 const KEYCHAIN_PROBE_TTL_MS = 30_000;
-const keychainProbeCache = new Map<string, { at: number; available: boolean }>();
+const keychainProbeCache = new Map<string, { at: number; status: KeychainStatus }>();
 
 // Test-only isolation for the short probe cache.
 export function __resetKeychainProbeCache(): void { keychainProbeCache.clear(); }
 
-function keychainEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { HOME: homedir(), PATH: '/usr/bin:/bin' };
+// Status polling caches only the lookup outcome. The real review looks up the
+// Bot's account afresh and the caller forwards only its short-lived access token.
+export function claudeKeychainLookup(source: string, { home, user }: { home: string; user?: string },
+  probe = false, now = Date.now()): { status: KeychainStatus; credential?: Buffer } {
+  const service = claudeKeychainServiceFor(source, home);
+  const account = user || userInfo().username;
+  const key = JSON.stringify([home, account, service]);
+  const cached = probe ? keychainProbeCache.get(key) : undefined;
+  if (cached && now >= cached.at && now - cached.at < KEYCHAIN_PROBE_TTL_MS) return { status: cached.status };
+  const env: NodeJS.ProcessEnv = { HOME: home, USER: account, PATH: '/usr/bin:/bin' };
   applySessionOwnerEnv(env, undefined);
-  return env;
-}
-
-// Dashboard status polls every few seconds. A synchronous `security` call can
-// block the event loop up to its timeout when the keychain or securityd is
-// unavailable, so cache only the existence boolean for a short window. The
-// actual review never reads this cache: it fetches the secret fresh with -w.
-export function claudeKeychainProbe(source: string, now: number = Date.now()): boolean {
-  const service = claudeKeychainServiceFor(source);
-  const hit = keychainProbeCache.get(service);
-  if (hit && now - hit.at < KEYCHAIN_PROBE_TTL_MS) return hit.available;
   const result = spawnSync('/usr/bin/security',
-    ['find-generic-password', '-s', service, '-a', userInfo().username],
-    { env: keychainEnv(), timeout: 2500, maxBuffer: 128 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
-  const available = result.status === 0;
-  keychainProbeCache.set(service, { at: now, available });
-  return available;
-}
-
-// A GUI login can be Keychain-only. Fetch the stored credential JSON for the
-// real review. The caller keeps only claudeAiOauth.accessToken; the refresh
-// token never reaches the child environment, the login is unchanged, and no
-// other profile is tried.
-export function claudeKeychainLogin(source: string): Buffer | undefined {
-  const service = claudeKeychainServiceFor(source);
-  const result = spawnSync('/usr/bin/security',
-    ['find-generic-password', '-s', service, '-a', userInfo().username, '-w'],
-    { env: keychainEnv(), timeout: 2500, maxBuffer: 128 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
-  return result.status === 0 ? result.stdout : undefined;
+    ['find-generic-password', '-s', service, '-a', account, ...(probe ? [] : ['-w'])],
+    { env, timeout: 2500, maxBuffer: 128 * 1024, stdio: ['ignore', probe ? 'ignore' : 'pipe', 'ignore'] });
+  const status = result.error ? 'unavailable' : result.status === 0 ? 'found'
+    : result.status === SECURITY_ITEM_NOT_FOUND ? 'absent' : 'unavailable';
+  if (probe) keychainProbeCache.set(key, { at: now, status });
+  return status === 'found' && !probe ? { status, credential: result.stdout } : { status };
 }
 
 // Accept only a transparent launcher (proxy exports + exec). Never run shell

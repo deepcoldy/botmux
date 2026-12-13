@@ -8,6 +8,7 @@ import { recordTraceOrigin, traceReportRequest, type TraceReportContext, type Si
 import { oncallReportHint, resolveOncallReference, stageOncallOrigin, flushOncallOrigin } from '../src/im/lark/oncall-trace-origin.js';
 import { readOncallTraces, expireOncallTraces } from '../src/services/oncall-trace-view.js';
 import { collectImprovementEvidence } from '../src/services/oncall-improvement/collector.js';
+import { IMPROVEMENT_ANALYZER_INPUT_LIMIT, REVIEW_ENVELOPE_BYTES, improvementEvidenceJson } from '../src/services/oncall-improvement/input-budget.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { oncallReportCommand } from '../src/cli/oncall-report.js';
 import type { Session } from '../src/types.js';
@@ -372,4 +373,45 @@ it('limits review background to admitted archived signals and findings, excludin
   expect(await collect(false, false)).toEqual([]);
   session.larkAppId = 'cli_other';
   expect(await collect()).toEqual([]);
+});
+
+it('omits an archived summary when group anchors displace all its session evidence', async () => {
+  await traceReportRequest(ctx, { operation: 'report', revision: await setup(), report });
+  const session = ctx.session as Session;
+  const closed = new Date('2026-11-03');
+  const to = closed.getTime();
+  await recordOncallTraceClosed({ ...ctx, reason: 'closed', now: closed });
+
+  const anchor = 'a'.repeat(1_200);
+  const filler = 'f'.repeat(1_200);
+  const charge = (source: 'oncall' | 'session', text: string) =>
+    Buffer.byteLength(improvementEvidenceJson({ id: 'x'.repeat(24), source, text, at: to })) + 1;
+  const budget = IMPROVEMENT_ANALYZER_INPUT_LIMIT - REVIEW_ENVELOPE_BYTES + 1;
+  // After the anchor and filler, a short summary fits in 400 bytes but
+  // the 1,000-character turn from its session does not.
+  const fillerBudget = budget - charge('oncall', anchor) - 400;
+  const count = Math.ceil(fillerBudget / charge('session', filler));
+  const fillerBytes = fillerBudget - count * charge('session', '');
+  const fillerText = Array.from({ length: count }, (_, index) => 'f'.repeat(Math.floor((fillerBytes + index) / count)));
+  const fillSessions = Array.from({ length: Math.ceil(count / 100) }, (_, index) => ({
+    ...session, sessionId: `fill-${index}`, lastMessageAt: closed.toISOString(), oncallTraceDir: undefined, scope: 'chat' as const,
+  }));
+  const { evidence, coverage } = await collectImprovementEvidence({
+    appId: ctx.bot.larkAppId, groups: [session.chatId], sessions: [...fillSessions, session], owner: 'ou_fixture',
+    from: to - 1000, to, traceBot: ctx.bot, signal: new AbortController().signal,
+    protection: { sessionHasProtection: () => false, redactMessage: item => item },
+    read: async resource => ({ code: 0, data: { items: resource === 'messages' ? [{
+      message_id: 'om_feedback', msg_type: 'text', create_time: String(to - 500), body: { content: JSON.stringify({ text: anchor }) },
+    }] : [], has_more: false } }),
+    conversation: current => {
+      const index = fillSessions.indexOf(current);
+      const texts = index === -1 ? ['s'.repeat(1_000)] : fillerText.slice(index * 100, (index + 1) * 100);
+      return { status: 'ok', sessionId: current.sessionId, cliId: 'codex', offset: 0, limit: 100, total: texts.length, hasMore: false,
+        messages: texts.map((text, index) => ({ id: `turn-${index}`, role: 'user', turnAtMs: to - 100, turnIndex: index, text })) };
+    },
+  });
+
+  expect(coverage.truncated).toBe(true);
+  expect(evidence).toContainEqual(expect.objectContaining({ chatId: session.chatId, text: anchor }));
+  expect(evidence.filter(item => item.sessionId === session.sessionId)).toEqual([]);
 });

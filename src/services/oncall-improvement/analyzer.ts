@@ -415,13 +415,19 @@ export async function analyzeImprovement(
       offset++;
     }
     const omitted: Evidence[] = [];
+    const sessionsWithEvidence = new Set<string>();
     const selected = indexed.filter(entry => {
-      if (entry === anchor) return true;
-      if (bytes + entry.bytes + 1 > IMPROVEMENT_ANALYZER_INPUT_LIMIT) {
-        omitted.push(entry.item);
+      const { item } = entry;
+      const size = entry === anchor ? 0 : entry.bytes + 1;
+      // Background is ordered after all current evidence. Target content
+      // can consume the space that the collector reserved for a session.
+      const unsupportedTrace = item.archivedTrace && (!item.sessionId || !sessionsWithEvidence.has(item.sessionId));
+      if (unsupportedTrace || bytes + size > IMPROVEMENT_ANALYZER_INPUT_LIMIT) {
+        omitted.push(item);
         return false;
       }
-      bytes += entry.bytes + 1;
+      bytes += size;
+      if (!item.context && item.sessionId) sessionsWithEvidence.add(item.sessionId);
       return true;
     });
     if (omitted.length) options?.onEvidenceOmitted?.(omitted);
