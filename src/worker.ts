@@ -1,4 +1,8 @@
 #!/usr/bin/env node
+import { readProfile as readTMatesProfile } from './adapters/tmates/client.js';
+import { isTMatesSelection } from './adapters/tmates/selection.js';
+import { resolveRunnerPath } from './adapters/cli/runner-path.js';
+import { resolveCliSpawn } from './core/self-spawn.js';
 import { InternalParentParkControl, type InternalParkControlRequest } from './core/internal-parent-park-control.js';
 import { resolveCurrentInternalTaskAuthority, type CurrentInternalTaskAuthorityDocument } from './cli/current-execution.js';
 import { INTERNAL_TASK_AUTHORITY_SCHEMA } from './services/internal-task-authority.js';
@@ -48423,6 +48427,10 @@ async function spawnCliBody(
   delete childEnv.BOTMUX_PROTECTED_EGRESS_REQUIRED;
   applySessionTagPathEnv(childEnv, cfg.sessionTag);
   if (cfg.promptInjection === 'none') clearBotmuxPromptEnv(childEnv);
+  if (!isTMatesSelection(cfg.cliId, cfg.wrapperCli)) {
+    delete childEnv.TMATES_BOT_PROFILE;
+    delete perBotInjectEnv.TMATES_BOT_PROFILE;
+  }
   const runtimeBinding = workerSessionEventScope?.contextBinding();
   if (runtimeBinding) childEnv.BOTMUX_RUNTIME_BINDING_ID = runtimeBinding.bindingId;
   else delete childEnv.BOTMUX_RUNTIME_BINDING_ID;
@@ -50631,6 +50639,15 @@ async function spawnCliBody(
         ? (riffBackendConfig as EffectiveMojoConfig | undefined)?.env
         : undefined,
     });
+    if (isTMatesSelection(cfg.cliId, cfg.wrapperCli)) {
+      // Only the matching, bundled runner should ever receive a TMates profile.
+      readTMatesProfile(effectiveChildEnv.TMATES_BOT_PROFILE);
+      const launch = resolveCliSpawn(resolveRunnerPath('cli.js'), ['tmates-runner']);
+      spawnBin = launch.command;
+      spawnArgs = launch.args;
+      configuredWrapperLaunch = { bin: spawnBin, args: [...spawnArgs] };
+      return { applied: true };
+    }
     let aidenCodexShimDir: string | undefined;
     // Session identity has NO channel other than the shim: when trigger-user
     // auth / Lark tool binding injects the non-prefixed identity keys

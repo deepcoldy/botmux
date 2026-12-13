@@ -1,3 +1,4 @@
+import { isTMatesSelection, remoteRunnerForLaunch, sessionWrapperCli } from '../adapters/tmates/selection.js';
 import { isDutyTurn } from '../utils/duty-turn.js';
 import { cancelTerminalWakeHoldForFork } from './terminal-viewer-presence.js';
 import { sessionCliPathOverride } from './cli-selection-snapshot.js';
@@ -1448,7 +1449,8 @@ function credentialBoundaryForPrompt(
     const policy = getBot(larkAppId).config.triggerUserAuth;
     return buildManagedLarkToolPromptBlocks(
       policy,
-      managedLarkToolAppIdForPrompt(larkAppId, sessionId, chatId, resume),
+      isTMatesPrompt(sessionId, undefined, larkAppId)
+        ? undefined : managedLarkToolAppIdForPrompt(larkAppId, sessionId, chatId, resume),
       locale,
       sessionIsNoTransport(larkAppId, chatId),
       speakers,
@@ -1500,6 +1502,19 @@ function replyDeliveryFor(
     return effectiveReplyDelivery(larkAppId, cliId, promptInjection,
       sessionSandbox !== undefined ? { sessionSandbox } : undefined);
   } catch { return 'send'; }
+}
+
+// Managed Agents return a final over the runner protocol. They cannot invoke
+// the local botmux CLI. A frozen null wrapper explicitly means no wrapper.
+function isTMatesPrompt(sessionId: string, cliId?: string, appId?: string): boolean {
+  if (cliId && cliId !== 'remote-runner') return false;
+  try {
+    const session = sessionStore.getSession(sessionId);
+    const selected = session?.cliLaunchSnapshot?.cliId ?? session?.cliId ?? cliId;
+    const frozen = session?.cliLaunchSnapshot || session?.agentFrozen || session?.wrapperCli;
+    const bot = !frozen && appId ? getBot(appId).config : undefined;
+    return isTMatesSelection(selected ?? bot?.cliId, sessionWrapperCli(session, bot?.wrapperCli));
+  } catch { return false; }
 }
 
 /** 已存活会话续轮用的冻结沙箱（无 session 行 / store poisoned → undefined，
@@ -1775,7 +1790,8 @@ function buildNewTopicBlocks(
   // replyDelivery=transcript 只在有传输的会话上生效（noTransport 优先）；bare =
   // transcript + solo，首轮同样去壳。
   const noTransport = noTransportOpening;
-  const replyDelivery: ReplyDelivery = noTransport ? 'send' : replyDeliveryFor(opts?.larkAppId, cliId, opts?.promptInjection);
+  const tmates = isTMatesPrompt(sessionId, cliId, opts?.larkAppId);
+  const replyDelivery: ReplyDelivery = tmates ? 'transcript' : noTransport ? 'send' : replyDeliveryFor(opts?.larkAppId, cliId, opts?.promptInjection);
   const session = sessionStore.getSession(sessionId);
   const attentionSupported = attentionSendSupported({
     noTransport,
@@ -1959,7 +1975,7 @@ function buildNewTopicBlocks(
   // context (a tool/usage hint for this round), so it goes before the user's
   // message — same position as in follow-ups — not after it, where it could be
   // misread as part of the user's text.
-  if (!adapter.injectsSessionContext) {
+  if (!adapter.injectsSessionContext && !tmates) {
     if (routingBlock) blocks.push({ key: 'routing', text: routingBlock });
     if (skillBlock) blocks.push({ key: 'skill', text: skillBlock });
     if (identityBlock) blocks.push({ key: 'identity', text: identityBlock });
@@ -2021,7 +2037,7 @@ function buildNewTopicBlocks(
   // CLIs with injectsSessionContext (Claude Code) get Lark routing/identity
   // and session ID via system prompt, so skip those blocks here.
   if (mentionBlock && !bare) blocks.push({ key: 'mentions', text: mentionBlock });
-  if (botBlock) blocks.push({ key: 'availableBots', text: botBlock });
+  if (!tmates && botBlock) blocks.push({ key: 'availableBots', text: botBlock });
   // The per-session skill catalog block is appended later in the worker-pool
   // fork path (prepareSessionSkillPrompt), which also writes the manifest and
   // resolves delivery — keeping a single injection site avoids double-rendering.
@@ -2390,7 +2406,9 @@ function buildFollowUpBlocks(
   // transcript（next-session-only 改动），但这个 worker 仍在 scratch overlay 里、
   // 采集关闭，按 live 改口不 send 会静默（见 replyDeliveryFor 注释）。
   const noTransport = sessionIsNoTransport(opts?.larkAppId, opts?.chatId);
-  const transcript = !noTransport && replyDeliveryFor(opts?.larkAppId, opts?.cliId, opts?.promptInjection, frozenSessionSandbox(sessionId)) === 'transcript';
+  const tmates = isTMatesPrompt(sessionId, opts?.cliId, opts?.larkAppId);
+  const transcript = tmates
+    || (!noTransport && replyDeliveryFor(opts?.larkAppId, opts?.cliId, opts?.promptInjection, frozenSessionSandbox(sessionId)) === 'transcript');
   const bare = transcript && opts?.solo === true && !opts?.traexRpcContext;
   const attentionSupported = resolveFollowUpAttentionSupport(sessionId, opts, noTransport, session);
   const roleBlock = renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId, {
@@ -2500,7 +2518,7 @@ function buildFollowUpBlocks(
   // spawn-time gating. Supported turns stay byte-for-byte unchanged; noTransport
   // already has its own no-send contract. Hook mode deliberately keeps this
   // block in PTY text (outside ENVELOPE_KEYS), so it cannot be stripped.
-  if (!noTransport && !attentionSupported) {
+  if (!tmates && !noTransport && !attentionSupported) {
     blocks.push({
       key: 'attentionPolicy',
       text: `<botmux_reminder>${t('ai.followup.attention_unsupported', undefined, opts?.locale)}</botmux_reminder>`,
@@ -5118,7 +5136,11 @@ function activeCanonicalTakeoverUnsupportedReason(
   }
   let requiredCapabilities: readonly string[] | undefined;
   try {
-    requiredCapabilities = getBot(session.larkAppId).config.remoteRunner?.requiredCapabilities;
+    const bot = getBot(session.larkAppId).config;
+    requiredCapabilities = remoteRunnerForLaunch(
+      session.cliLaunchSnapshot?.cliId ?? session.cliId ?? bot.cliId,
+      sessionWrapperCli(session, bot.wrapperCli), bot.remoteRunner,
+    )?.requiredCapabilities;
   } catch {
     return 'canonical Session application is not configured on this replica';
   }

@@ -1,3 +1,4 @@
+import { remoteRunnerForLaunch } from '../adapters/tmates/selection.js';
 import { recordInternalWorkerOutputException } from '../services/internal-task-output-policy.js';
 import { hasInternalTaskWorkerSession } from '../services/internal-task-transport.js';
 import { InternalParentWaitStore } from './internal-parent-wait.js';
@@ -29072,7 +29073,7 @@ function forkWorkerPrepared(
     // or resume it against a different tenant/workspace than the one holding its
     // remote session.
     backendConfig: botCfg.backendType === 'remote-runner' || agentCfg.cliId === 'remote-runner'
-      ? botCfg.remoteRunner
+      ? remoteRunnerForLaunch(agentCfg.cliId, agentCfg.wrapperCli, botCfg.remoteRunner)
       : botCfg.backendType === 'mojo' || agentCfg.cliId === 'mojo'
         ? sessionMojoConfig(ds, botCfg, { freeze: true }).config
         // Decide herdr from the resolved backend: it can come from the session

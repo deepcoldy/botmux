@@ -254,6 +254,9 @@ describe('Wecom onboarding private receipt and exact activation', () => {
     expect(f.start).not.toHaveBeenCalled();
     expect(readdirSync(join(f.root, 'onboarding')).filter(file => file.endsWith('.secret'))).toHaveLength(1);
   });
+  it('rejects Lark-only managed agents before registration', async () => {
+    await expect(preflightWecomOnboarding({ cliId: ' tmates ', backend: 'pty' })).rejects.toThrow('wecom_cli_unavailable');
+  });
   it('checks local inputs before producing any platform QR', async () => {
     await expect(preflightWecomOnboarding({
       cliId: 'definitely-unknown-cli'

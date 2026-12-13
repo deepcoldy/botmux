@@ -229,6 +229,8 @@ describe('supported CLI selection', () => {
 });
 
 describe('setup add --local', () => {
+  // A real executable on both Linux and macOS. No CLI is launched by setup.
+  const executable = process.execPath;
   it('writes a startable local bot and leaves Feishu fields unset', async () => {
     const home = mkdtempSync(join(tmpdir(), 'botmux-local-home-'));
     homes.push(home);
@@ -287,19 +289,18 @@ describe('setup add --local', () => {
     homes.push(home);
     const work = mkdtempSync(join(tmpdir(), 'botmux-local-trae-work-'));
     homes.push(work);
-    // /bin/true only satisfies the existing executable check. It is not Trae.
     const { stdout } = await runCli(home, [
       'setup', 'add', '--local',
       '--name', 'Trae Choice',
       '--cli', 'traecli',
-      '--cli-path', '/bin/true',
+      '--cli-path', executable,
       '--default-working-dir', work,
       '--json',
     ]);
     const payload = JSON.parse(stdout);
     expect(payload.ok).toBe(true);
     expect(payload.bot.cliId).toBe('traex');
-    expect(payload.bot.cliPathOverride).toBe('/bin/true');
+    expect(payload.bot.cliPathOverride).toBe(executable);
     expect(payload.bot.larkAppId).toBe('local_trae_choice');
     const raw = JSON.parse(readFileSync(join(home, '.botmux', 'bots.json'), 'utf8'));
     expect(raw[0].cliId).toBe('traex');
@@ -313,7 +314,7 @@ describe('setup add --local', () => {
       'setup', 'add', '--local',
       '--name', 'Custom Runtime',
       '--cli', 'codex',
-      '--cli-runtime', JSON.stringify({ id: 'vendor', executable: '/bin/true' }),
+      '--cli-runtime', JSON.stringify({ id: 'vendor', executable }),
       '--default-working-dir', home,
       '--json',
     ]);
@@ -322,16 +323,16 @@ describe('setup add --local', () => {
     const raw = JSON.parse(readFileSync(join(home, '.botmux', 'bots.json'), 'utf8'));
     expect(raw[0]).toMatchObject({
       cliId: 'codex',
-      cliRuntime: { id: 'vendor', executable: '/bin/true' },
-      cliPathOverride: '/bin/true',
+      cliRuntime: { id: 'vendor', executable },
+      cliPathOverride: executable,
     });
     expect(() => parseBotConfigsFromText(JSON.stringify(raw))).not.toThrow();
   }, 60_000);
 
   it('rejects null and conflicting runtime sources without writing a bot', async () => {
-    const runtime = JSON.stringify({ id: 'vendor', executable: '/bin/true' });
+    const runtime = JSON.stringify({ id: 'vendor', executable });
     for (const testCase of [
-      { name: 'json-null', runtime: 'null', cliPath: '/bin/true', expected: '--cli-runtime 必须是 JSON 对象或 -' },
+      { name: 'json-null', runtime: 'null', cliPath: executable, expected: '--cli-runtime 必须是 JSON 对象或 -' },
       { name: 'dual-source', runtime, cliPath: '/bin/false', expected: 'cliRuntime conflicts with cliPathOverride' },
     ]) {
       const home = mkdtempSync(join(tmpdir(), `botmux-local-runtime-${testCase.name}-`));
