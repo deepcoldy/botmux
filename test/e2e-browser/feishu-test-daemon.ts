@@ -111,17 +111,52 @@ export async function restoreDmModeViaDaemon(
 
 const groupChatIds = new Map<string, string>();
 
-function configuredGroupChatId(): string | undefined {
+const OC_CHAT_ID_RE = /^oc_[A-Za-z0-9_-]+$/;
+
+/**
+ * The daemon could not be reached or answered (discovery / HTTP / timeout).
+ * The in-chat command path is a safe fallback for this class: the browser is
+ * already parked on the group the scenario opened.
+ */
+export class GroupDaemonTransportError extends Error {}
+
+/**
+ * The daemon answered but group identity could not be resolved uniquely
+ * (same-name ambiguity, configured chatId absent, malformed URL identity).
+ * Degrading to name-based UI clicks could mutate the wrong same-named group,
+ * so callers must fail rather than guess.
+ */
+export class GroupIdentityError extends Error {}
+
+type ConfiguredGroupChatId =
+  | { kind: 'none' }
+  | { kind: 'id'; id: string }
+  | { kind: 'invalid' };
+
+/**
+ * Read the identity anchor from FEISHU_TEST_GROUP_URL. An empty `chatId=`
+ * query is treated as absent so a valid path id still wins; a non-empty but
+ * malformed query is an explicit bad identity and fails closed.
+ */
+function configuredGroupChatId(): ConfiguredGroupChatId {
   const raw = process.env.FEISHU_TEST_GROUP_URL;
-  if (!raw) return undefined;
+  if (!raw) return { kind: 'none' };
+  let url: URL;
   try {
-    const url = new URL(raw);
-    const fromQuery = url.searchParams.get('chatId') ?? url.searchParams.get('chat_id');
-    const candidate = fromQuery ?? url.pathname.split('/').find((part) => /^oc_[A-Za-z0-9_-]+$/.test(part));
-    return candidate && /^oc_[A-Za-z0-9_-]+$/.test(candidate) ? candidate : undefined;
+    url = new URL(raw);
   } catch {
-    return undefined;
+    return { kind: 'none' };
   }
+  const queryRaw = url.searchParams.get('chatId') ?? url.searchParams.get('chat_id');
+  if (queryRaw !== null) {
+    const query = queryRaw.trim();
+    if (query) {
+      return OC_CHAT_ID_RE.test(query) ? { kind: 'id', id: query } : { kind: 'invalid' };
+    }
+    // Empty query: fall through to the path id instead of shadowing it.
+  }
+  const pathId = url.pathname.split('/').find((part) => OC_CHAT_ID_RE.test(part));
+  return pathId ? { kind: 'id', id: pathId } : { kind: 'none' };
 }
 
 /**
@@ -131,23 +166,28 @@ function configuredGroupChatId(): string | undefined {
  * URL is stronger evidence and also covers a renamed group. Diagnostics never
  * include any of those names, the URL, or its query string.
  */
-function findTestGroupChat(chats: any[], groupName: string): { chat?: any; ambiguous: boolean } {
+function resolveTestGroupChat(chats: any[], groupName: string): { chat: any } {
   const eligible = chats.filter((candidate) => candidate?.chatMode !== 'topic' && typeof candidate?.chatId === 'string');
-  const expectedChatId = configuredGroupChatId();
-  if (expectedChatId) {
-    const matches = eligible.filter((candidate) => candidate.chatId === expectedChatId);
+  const configured = configuredGroupChatId();
+  if (configured.kind === 'invalid') {
+    throw new GroupIdentityError('configured E2E group URL carries an invalid chat identity');
+  }
+  if (configured.kind === 'id') {
+    const matches = eligible.filter((candidate) => candidate.chatId === configured.id);
     // A direct URL is identity evidence, not merely another name hint. If its
-    // chatId is absent, fail closed so the caller uses the UI instead of
-    // mutating a different group that happens to share the fallback name.
-    return { chat: matches.length === 1 ? matches[0] : undefined, ambiguous: matches.length > 1 };
+    // chatId is absent or duplicated, fail closed instead of name-guessing.
+    if (matches.length === 1) return { chat: matches[0] };
+    throw new GroupIdentityError('configured E2E group URL chatId is not uniquely present in the daemon list');
   }
   const names = [...new Set([groupName, '普通群聊'].map((name) => name.trim()).filter(Boolean))];
   for (const name of names) {
     const matches = eligible.filter((candidate) => typeof candidate.name === 'string' && candidate.name.trim() === name);
-    if (matches.length === 1) return { chat: matches[0], ambiguous: false };
-    if (matches.length > 1) return { ambiguous: true };
+    if (matches.length === 1) return { chat: matches[0] };
+    if (matches.length > 1) {
+      throw new GroupIdentityError('daemon group lookup was ambiguous; refusing to choose a same-named chat');
+    }
   }
-  return { ambiguous: false };
+  throw new GroupIdentityError('daemon did not list the configured E2E regular group');
 }
 
 async function groupChatId(
@@ -155,20 +195,22 @@ async function groupChatId(
   groupName: string,
   deps: FeishuTestDaemonDeps,
 ): Promise<{ chatId: string; chats: any[] }> {
-  const daemon = oneDaemon(bot, deps);
+  let daemon: OnlineDaemonInfo;
+  try {
+    daemon = oneDaemon(bot, deps);
+  } catch {
+    throw new GroupDaemonTransportError(`${bot} daemon discovery failed`);
+  }
   let body: any;
   try {
     body = await daemonJson(bot, '/api/groups', {}, deps);
   } catch {
-    throw new Error(`${bot} daemon could not list the configured E2E regular group`);
+    throw new GroupDaemonTransportError(`${bot} daemon could not list the configured E2E regular group`);
   }
   const chats = Array.isArray(body.chats) ? body.chats : [];
-  const { chat, ambiguous } = findTestGroupChat(chats, groupName);
-  if (ambiguous) {
-    throw new Error(`${bot} daemon group lookup was ambiguous; refusing to choose a same-named chat`);
-  }
-  if (!chat) {
-    throw new Error(`${bot} daemon did not list the configured E2E regular group`);
+  const { chat } = resolveTestGroupChat(chats, groupName);
+  if (typeof chat.chatId !== 'string') {
+    throw new GroupIdentityError('daemon group entry is missing a chatId');
   }
   groupChatIds.set(`${daemon.larkAppId}\0${groupName}`, chat.chatId);
   return { chatId: chat.chatId, chats };
@@ -179,7 +221,12 @@ async function cachedGroupChatId(
   groupName: string,
   deps: FeishuTestDaemonDeps,
 ): Promise<string> {
-  const daemon = oneDaemon(bot, deps);
+  let daemon: OnlineDaemonInfo;
+  try {
+    daemon = oneDaemon(bot, deps);
+  } catch {
+    throw new GroupDaemonTransportError(`${bot} daemon discovery failed`);
+  }
   return groupChatIds.get(`${daemon.larkAppId}\0${groupName}`)
     ?? (await groupChatId(bot, groupName, deps)).chatId;
 }
@@ -219,7 +266,7 @@ export async function restoreGroupModeViaDaemon(
       body: JSON.stringify({ mode }),
     }, deps);
   } catch {
-    throw new Error(`${bot} daemon could not restore the configured E2E regular group's ${kind} mode`);
+    throw new GroupDaemonTransportError(`${bot} daemon could not restore the configured E2E regular group's ${kind} mode`);
   }
 }
 
@@ -229,7 +276,11 @@ function logGroupUiFallback(bot: ChatModeBot, action: string): void {
   console.warn(`[chat-modes] ${bot} daemon could not ${action} the configured E2E regular group; using in-chat commands`);
 }
 
-/** The IPC read is an optimization; the chat UI remains the safe source of truth. */
+/**
+ * The IPC read is an optimization; the chat UI remains the fallback for a
+ * transport failure (the browser is already on the opened group). An identity
+ * conflict must propagate: the UI name match could target a different group.
+ */
 export async function readGroupModeWithUiFallback(
   bot: ChatModeBot,
   groupName: string,
@@ -239,13 +290,17 @@ export async function readGroupModeWithUiFallback(
 ): Promise<string> {
   try {
     return await readGroupModeViaDaemon(bot, groupName, kind, deps);
-  } catch {
+  } catch (error) {
+    if (!(error instanceof GroupDaemonTransportError)) throw error;
     logGroupUiFallback(bot, `read the ${kind} mode for`);
     return readUi();
   }
 }
 
-/** Restoring through the UI is idempotent even if a daemon write timed out after landing. */
+/**
+ * Restoring through the UI is idempotent even if a daemon write timed out
+ * after landing. Identity conflicts are not swallowed (see read wrapper).
+ */
 export async function restoreGroupModeWithUiFallback(
   bot: ChatModeBot,
   groupName: string,
@@ -256,7 +311,8 @@ export async function restoreGroupModeWithUiFallback(
 ): Promise<void> {
   try {
     await restoreGroupModeViaDaemon(bot, groupName, kind, mode, deps);
-  } catch {
+  } catch (error) {
+    if (!(error instanceof GroupDaemonTransportError)) throw error;
     logGroupUiFallback(bot, `restore the ${kind} mode for`);
     await restoreUi();
   }

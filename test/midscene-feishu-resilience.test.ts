@@ -257,44 +257,75 @@ describe('closed view recovery', () => {
 });
 
 describe('topic navigation budgets', () => {
-  it('deducts a slow readiness reload from the filter fallback budget', async () => {
-    process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
-    let now = 0;
-    vi.spyOn(Date, 'now').mockImplementation(() => now);
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const tag = 'e2e-dmthread-codex-2-1234567890123';
+
+  function budgetPage(now: () => number, advance: (ms: number) => void, opts: { readinessMs?: number; filterStepMs?: number } = {}) {
     const locator: any = {
       first: () => locator,
       waitFor: async () => { throw new Error('not visible'); },
       scrollIntoViewIfNeeded: async () => {},
       click: async () => {},
     };
-    const page = {
-      evaluate: async (fn: unknown) => typeof fn === 'function' ? true : [],
-      waitForFunction: async () => {},
-      goto: async () => { now += 90_000; },
-      waitForTimeout: async (ms: number) => { now += ms; },
-      viewportSize: () => ({ width: 1920, height: 1080 }),
-      mouse: {
-        move: async () => {}, wheel: async () => {}, click: async () => {},
-      },
-      getByText: () => locator,
-    } as any;
-    const agent = {
-      aiAct: vi.fn(async () => {}),
-      aiWaitFor: vi.fn(async () => {}),
-    } as any;
+    return {
+      locator,
+      page: {
+        evaluate: async (fn: unknown) => {
+          if (typeof fn === 'function') {
+            if (opts.readinessMs) advance(opts.readinessMs);
+            return true;
+          }
+          return [];
+        },
+        waitForFunction: async () => {},
+        goto: async () => {},
+        waitForTimeout: async (ms: number) => { advance(ms); },
+        viewportSize: () => ({ width: 1920, height: 1080 }),
+        mouse: {
+          move: async () => {}, wheel: async () => {}, click: async () => {},
+        },
+        getByText: () => locator,
+      } as any,
+      agent: {
+        aiAct: vi.fn(async () => {}),
+        aiWaitFor: vi.fn(async () => { if (opts.filterStepMs) advance(opts.filterStepMs); }),
+      } as any,
+    };
+  }
 
-    const error = await openThreadForMessage(agent, {
-      page,
-      msgHint: 'e2e-dmthread-codex-2-1234567890123',
-      timeoutMs: 180_000,
-    }).catch((cause: unknown) => cause as Error);
+  it('does not stack a fresh full list budget after readiness already overran the deadline', async () => {
+    process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
+    let now = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const advance = (ms: number) => { now += ms; };
+    const { page, agent } = budgetPage(() => now, advance, { readinessMs: 200_000 });
+
+    const error = await openThreadForMessage(agent, { page, msgHint: tag, timeoutMs: 180_000 })
+      .catch((cause: unknown) => cause as Error);
 
     expect(error).toBeInstanceOf(Error);
-    expect(error.message).toMatch(/within \d+ms/);
-    const budget = Number(error.message.match(/within (\d+)ms/)?.[1]);
-    expect(budget).toBeGreaterThan(30_000);
-    expect(budget).toBeLessThan(60_000);
+    expect(error.message).toMatch(/within 180000ms/);
+    // Readiness alone consumed 200s; the old static 120s list budget stacked
+    // to 320s. The fix must not add another full list window.
+    expect(now).toBeLessThan(250_000);
+  });
+
+  it('does not re-arm the filter item window after the filter-tab step spent budget', async () => {
+    process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
+    let now = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const advance = (ms: number) => { now += ms; };
+    // List consumes its 30s floor; filter-tab readiness consumes another 20s.
+    const { page, agent } = budgetPage(() => now, advance, { filterStepMs: 20_000 });
+
+    const error = await openThreadForMessage(agent, { page, msgHint: tag, timeoutMs: 60_000 })
+      .catch((cause: unknown) => cause as Error);
+
+    expect(error).toBeInstanceOf(Error);
+    // The filter item loop must stop at the shared 60s deadline, not open a
+    // fresh 30s window that reaches ~80s.
+    expect(now).toBeLessThanOrEqual(60_000 + 2_000);
   });
 });
 

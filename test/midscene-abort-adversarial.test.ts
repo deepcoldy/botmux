@@ -242,7 +242,25 @@ describe('Midscene abort resource boundaries', () => {
     const run = runWithScenarioLifecycle(controller.signal, async () => { await createBrowser(); fake.body(); }).catch(error => error);
     await flush(); controller.abort(new Error('launch cancelled')); await run;
     finishLaunch(late.server); await flush();
-    expect(late.closeSpy).toHaveBeenCalledOnce(); expect(fake.body).not.toHaveBeenCalled();
+    // The attempt was already aborted before launch finished, so the owned
+    // server is reaped directly via its bounded kill rather than a graceful close.
+    expect(late.server.kill).toHaveBeenCalledOnce();
+    expect(fake.body).not.toHaveBeenCalled();
+  });
+
+  it('kills the owned server when connect hangs after abort, without leaving a Chromium', async () => {
+    const rig = browserRig();
+    fake.launch.mockResolvedValue(rig.server);
+    const { chromium } = await import('playwright');
+    const connectSpy = vi.spyOn(chromium, 'connect').mockImplementation(() => new Promise(() => {}));
+    const controller = new AbortController();
+    const run = runWithScenarioLifecycle(controller.signal, async () => { await createBrowser(); return 'passed'; }).catch(error => error);
+    await flush();
+    controller.abort(new Error('connect cancelled'));
+    await flush();
+    expect(rig.server.kill).toHaveBeenCalled();
+    connectSpy.mockRestore();
+    await run;
   });
 
   it('preserves registered setup timeout and gives the retry fresh resource ownership', async () => {

@@ -121,31 +121,57 @@ export function checkPrerequisites(): void {
 // Browser / page / agent creation
 // ---------------------------------------------------------------------------
 
+/** Bound the localhost connect handshake; Playwright's connect() has no default deadline. */
+const BROWSER_CONNECT_TIMEOUT_MS = 30_000;
+
+function abortableConnect<T>(connect: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return connect;
+  const sig: AbortSignal = signal;
+  if (sig.aborted) return Promise.reject(sig.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      cleanup();
+      reject(sig.reason);
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`Browser connect timed out after ${BROWSER_CONNECT_TIMEOUT_MS}ms`));
+    }, BROWSER_CONNECT_TIMEOUT_MS);
+    function cleanup() {
+      clearTimeout(timer);
+      sig.removeEventListener('abort', onAbort);
+    }
+    sig.addEventListener('abort', onAbort, { once: true });
+    connect.then((value) => { cleanup(); resolve(value); }, (error) => { cleanup(); reject(error); });
+  });
+}
+
 export async function createBrowser(headless = true, retainOnSuccess = false): Promise<Browser> {
   scenarioSignal()?.throwIfAborted();
   // launchServer keeps a public handle to the exact Chromium this case owns.
   // Plain launch() exposes no process handle, so a hung close could only be
   // raced (leaking the browser) or swept with an unsafe process-name kill.
   const server = await chromium.launchServer({ headless });
-  let browser: Browser;
-  try {
-    browser = await chromium.connect(server.wsEndpoint());
-  } catch (error) {
-    await server.kill().catch(() => {});
-    throw error;
-  }
-  const close = browser.close.bind(browser);
   const closeServer = server.close.bind(server);
   const killServer = server.kill.bind(server);
   const killOwnedBrowser = () => boundedCleanup('Browser forced kill', killServer, 5_000);
+  let browser: Browser | undefined;
+  let nativeBrowserClose: ((...args: any[]) => Promise<void>) | undefined;
   let closing: Promise<void> | undefined;
-  browser.close = (...args) => closing ??= (async () => {
+  // One memoized closer owns the server from the instant launchServer resolves,
+  // including the connect window where `browser` does not exist yet.
+  const closeOwned = (...args: any[]): Promise<void> => closing ??= (async () => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
+      if (!browser) {
+        // Connect never finished (timeout/abort/rejection): only the server exists.
+        await killOwnedBrowser();
+        return;
+      }
       let outcome: 'closed' | 'timeout';
       try {
         outcome = await Promise.race([
-          Promise.all([close(...args), closeServer()]).then(() => 'closed' as const),
+          Promise.all([nativeBrowserClose?.(...args), closeServer()]).then(() => 'closed' as const),
           new Promise<'timeout'>((resolve) => {
             timer = setTimeout(() => resolve('timeout'), SCENARIO_CLEANUP_TIMEOUT_MS);
           }),
@@ -170,7 +196,26 @@ export async function createBrowser(headless = true, retainOnSuccess = false): P
       clearTimeout(timer);
     }
   })();
-  registerScenarioResource(() => browser.close(), retainOnSuccess);
+  registerScenarioResource(() => closeOwned(), retainOnSuccess);
+
+  try {
+    browser = await abortableConnect(
+      chromium.connect(server.wsEndpoint(), { timeout: BROWSER_CONNECT_TIMEOUT_MS }),
+      scenarioSignal(),
+    );
+  } catch (error) {
+    // Bounded reap of the server we own; preserve the original connect error.
+    await closeOwned().catch(() => {});
+    throw error;
+  }
+  const abortSignal = scenarioSignal();
+  if (abortSignal?.aborted) {
+    await closeOwned().catch(() => {});
+    abortSignal.throwIfAborted();
+  }
+
+  nativeBrowserClose = browser.close.bind(browser);
+  browser.close = ((...args: any[]) => closeOwned(...args)) as Browser['close'];
   scenarioSignal()?.throwIfAborted();
   return browser;
 }
@@ -1754,12 +1799,14 @@ function topicListDeps(page: Page, tag: string): TopicListDeps {
 /**
  * Steps 1–3 of openThreadForMessage the way they ran before the chat-list
  * path: switch to the 「话题」 filter, then click the entry holding the tag.
+ * `deadlineMs` is the caller's absolute deadline; every wait is clamped to it so
+ * the filter cannot open a fresh budget window after the filter-tab step.
  */
 async function openTopicViaFilter(
   agent: PlaywrightAgent,
   page: Page | undefined,
   tag: string,
-  timeoutMs: number,
+  deadlineMs: number,
 ): Promise<void> {
   // Step 1: Switch to the 「话题 / Topics」filter tab on the left-middle
   // column. The saved Feishu account can render either the Chinese UI (tab
@@ -1799,26 +1846,28 @@ async function openTopicViaFilter(
   // full tag. Playwright's DOM locator sees the full text even when it's
   // clipped by CSS, so we use it when page is available.
   if (page) {
-    const deadline = Date.now() + timeoutMs;
     let clicked = false;
-    while (Date.now() < deadline) {
+    // Use the caller's absolute deadline (not Date.now()+remaining): the
+    // filter-tab step above already consumed part of the shared budget.
+    while (Date.now() < deadlineMs) {
+      const remaining = deadlineMs - Date.now();
       const loc = page.getByText(tag, { exact: false }).first();
       try {
-        await loc.waitFor({ state: 'visible', timeout: 3_000 });
-        await loc.scrollIntoViewIfNeeded({ timeout: 2_000 });
-        await loc.click({ timeout: 3_000 });
+        await loc.waitFor({ state: 'visible', timeout: Math.min(3_000, remaining) });
+        await loc.scrollIntoViewIfNeeded({ timeout: Math.min(2_000, deadlineMs - Date.now()) });
+        await loc.click({ timeout: Math.min(3_000, deadlineMs - Date.now()) });
         clicked = true;
         break;
       } catch {
-        await page.waitForTimeout(2_000);
+        await page.waitForTimeout(Math.min(2_000, Math.max(0, deadlineMs - Date.now())));
       }
     }
     if (!clicked) {
       throw new Error(
-        `openThreadForMessage: couldn't find topic entry containing "${tag}" within ${timeoutMs}ms`,
+        `openThreadForMessage: couldn't find topic entry containing "${tag}" within the shared deadline`,
       );
     }
-    await page.waitForTimeout(1_500);
+    await page.waitForTimeout(Math.min(1_500, Math.max(0, deadlineMs - Date.now())));
   } else {
     // Fallback: AI match on label prefix (label-only, without timestamp —
     // e.g. "e2e-mention-one"). Less reliable because truncation may cut
@@ -1827,7 +1876,7 @@ async function openTopicViaFilter(
     const labelPrefix = labelMatch ? labelMatch[1] : tag;
     await agent.aiWaitFor(
       `中间"话题"列表里出现了一条条目，其标题或最新消息预览包含"${labelPrefix}"字样`,
-      { timeoutMs, checkIntervalMs: 3_000 },
+      { timeoutMs: Math.max(1_000, deadlineMs - Date.now()), checkIntervalMs: 3_000 },
     );
     await agent.aiAct(
       `在中间"话题"列表里点击那条预览包含"${labelPrefix}"的条目，把对应话题打开到右侧主内容区`,
@@ -1862,17 +1911,24 @@ export async function openThreadForMessage(
   // 「普通群聊」/「话题群聊」 shortcuts above the list and the topic-list check
   // failed both attempts). The filter steps stay as the fallback.
   const page = opts?.page;
+  const readinessStarted = Date.now();
   if (page) await ensureMessengerVisionReady(page);
   // Keep a full minute for the filter fallback: 30s was not enough after a
   // slow second-topic render, while the list path now scrolls and reloads.
-  const listBudget = Math.max(timeoutMs - 60_000, timeoutMs / 2);
+  const staticListBudget = Math.max(timeoutMs - 60_000, timeoutMs / 2);
+  // Readiness (including its own Messenger reload) already spent real time on
+  // the shared deadline; subtract it instead of handing the list a fresh full
+  // static budget that would stack on top and overrun the total.
+  const listBudget = Math.max(0, staticListBudget - (Date.now() - readinessStarted));
   if (!(page && (await openTopicFromList(topicListDeps(page, tag), listBudget)))) {
     const remainingMs = Math.max(deadline - Date.now(), 0);
     if (page && remainingMs === 0) {
       throw new Error(`openThreadForMessage: couldn't find topic entry containing "${tag}" within ${timeoutMs}ms`);
     }
     if (page) console.warn(`[e2e] No chat-list entry opened the topic of "${tag}" in ${listBudget}ms; trying the 「话题」 filter for ${remainingMs}ms`);
-    await openTopicViaFilter(agent, page, tag, page ? remainingMs : timeoutMs);
+    // Pass the SAME absolute deadline: the filter must not re-arm a fresh
+    // window after its filter-tab step already spent time.
+    await openTopicViaFilter(agent, page, tag, page ? deadline : Date.now() + timeoutMs);
   }
 
   // Step 4: Confirm the topic is loaded in the wide main area. This is the
