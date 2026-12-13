@@ -417,7 +417,7 @@ describe('botmux bind --token-file & --token-stdin', () => {
       name: string;
     };
     expect(persisted.platformUrl).toBe(serverA.url);
-    expect(persisted.machineId).toBe(serverA.requests[0]!.body.machineId);
+    expect(persisted.machineId).toBe(bindRequests[0]!.body.machineId);
     expect(persisted.name).toBe('piped-child');
   });
 
@@ -977,6 +977,7 @@ describe('R5 identity variants and production retry', () => {
     await cmdBind([blob], deps({ newMachineId: () => 'requested-id' }));
     expect(process.exitCode).toBe(0);
     expect(readPlatformBindingByUrl(serverA.url)?.machineId).toBe('server-assigned-id');
+    expect(readPlatformBindingByUrl(serverA.url)?.requestMachineId).toBe('requested-id');
     // Pending stores the request id; the commit cleanup must target that id.
     expect(pendingMachineId(serverA.url)).toBeNull();
     expect(existsSync(PLATFORM_PENDING_MACHINE_ID_PATH)).toBe(false);
