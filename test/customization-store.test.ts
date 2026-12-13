@@ -215,4 +215,18 @@ describe('replaceState (bundle import)', () => {
     expect(readSkillOverrideBody(name)).toBe('imported-skill-body');
     expect(effectiveBuiltinSkillContent(name, 'SHIPPED')).toBe('imported-skill-body');
   });
+
+  it('keeps the master switch as it was', () => {
+    const next = { schemaVersion: 1 as const, promptOverrides: { zh: { 'ai.routing.intro': 'imported' } } };
+    setCustomizationEnabled(false);
+    replaceState(next, {}, 'import bundle');
+    invalidateCustomizationCache();
+    expect(customizationEnabled()).toBe(false);
+    expect(readCustomizationState().promptOverrides?.zh?.['ai.routing.intro']).toBe('imported');
+
+    setCustomizationEnabled(true);
+    replaceState(next, {}, 'import bundle');
+    invalidateCustomizationCache();
+    expect(customizationEnabled()).toBe(true);
+  });
 });
