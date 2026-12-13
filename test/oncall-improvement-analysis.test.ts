@@ -813,6 +813,54 @@ describe('Oncall analyzer boundary', () => {
     expect(edits[0]?.content).not.toContain('核对本地台账');
   });
 
+  const recoveryEvidence: Evidence[] = [{
+    id: 'recovery',
+    source: 'oncall',
+    at,
+    text: 'The duplicate recovery card matched the existing ledger entry after approval. The reviewer linked the prior record and added only the new evidence.',
+  }];
+  const ledgerCheck = '仅对已核实属于同一告警组的恢复卡和重复卡，在既有授权范围内核对本地台账。' +
+    '只有台账已有对应结论时，才补充当前卡片证据并关联前次记录。';
+  const recoveryRole = [
+    '## 联系限制',
+    controlMarkerBefore,
+    '读取台账前须确认现有授权。不得把台账内容发送到群里。',
+    '',
+    '## 排查步骤',
+    '记录当前故障现象。',
+  ].join('\n');
+
+  it('reviews one complete ledger operation with the original conditions and unrelated text intact', async () => {
+    const before = { ...target, content: recoveryRole };
+    const content = recoveryRole + '\n' + ledgerCheck;
+    const analyze = vi.fn(async (_system: string, payload: string) => {
+      const input = JSON.parse(payload);
+      expect(input.targets).toMatchObject([{ id: before.id, content: recoveryRole }]);
+      expect(input.evidence).toMatchObject([{ id: 'recovery' }]);
+      return makeSettings(content, { evidenceIds: ['recovery'], rationale: 'Avoid duplicate recovery work.' });
+    });
+    const edits = await analyzeImprovement({ analyze }, [before], recoveryEvidence, signal);
+    expect(analyze).toHaveBeenCalledTimes(1);
+    expect(edits).toMatchObject([{ targetId: before.id, content, evidenceIds: ['recovery'] }]);
+    const diff = edits[0]!.diff.split('\n');
+    expect(diff.filter(line => line.startsWith('+') && !line.startsWith('+++'))).toEqual(['+' + ledgerCheck]);
+    expect(diff.filter(line => line.startsWith('-') && !line.startsWith('---'))).toEqual([]);
+  });
+
+  it.each([
+    ['审批通过后才能执行此核对。', ledgerCheck],
+    [ledgerCheck, '上述操作仅在复核通过后才可执行。'],
+  ].map(newLines => ({ newLines })))('does not extract a ledger operation from a mixed marker rewrite ($newLines)', async ({ newLines }) => {
+    const before = { ...target, content: recoveryRole };
+    const changed = recoveryRole.replace(controlMarkerBefore, controlMarkerClarified);
+    const content = [changed, ...newLines, '启用备用流程。'].join('\n');
+    const output = makeSettings(content, { evidenceIds: ['recovery'] });
+    const edits = await analyzeImprovement({ analyze: async () => output }, [before], recoveryEvidence, signal);
+    expect(edits).toMatchObject([{ content: recoveryRole.replace('`NO_ACTION`', '`NO_ACTION` 就结束') }]);
+    expect(edits[0]?.diff).not.toContain(ledgerCheck);
+    expect(edits[0]?.diff).not.toContain('启用备用流程');
+  });
+
   it('accepts a benign added line alongside a recognized silence rewrite', () => {
     const before = { ...target, content: '无需回复时保持静默，不要发送自动回执。' };
     const content = '无需回复时保持静默：不调用发送工具，也不发自动回执。\n继续记录故障现象与复现步骤。';
