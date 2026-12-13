@@ -652,4 +652,18 @@ describe('PR #5175 review edge regressions (generation/session/floor)', () => {
     expect(observe).toHaveBeenCalledExactlyOnceWith(events);
     expect(report).toHaveBeenCalledWith(null);
   });
+
+  it('reportModelFallbackObservation tags the current cliSpawnGeneration', () => {
+    const send = vi.fn();
+    const fn = loadWorkerFunction<(obs: any, opts?: { seeded?: boolean }) => void>('reportModelFallbackObservation', {
+      send,
+      log: () => {},
+      cliSpawnGeneration: 7,
+    });
+    fn({ claudeSessionId: CLAUDE_SID, servingModel: 'claude-sonnet-4-6' });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][0]).toMatchObject({
+      type: 'model_fallback', claudeSessionId: CLAUDE_SID, servingModel: 'claude-sonnet-4-6', cliSpawnGeneration: 7,
+    });
+  });
 });
