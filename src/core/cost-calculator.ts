@@ -29,7 +29,7 @@ import { antigravitySessionStateDir } from '../services/antigravity-acp-state.js
 import { persistedScratchMappings, scratchViewPath } from '../services/scratch-host-view.js';
 import { readZcodeUsage } from '../services/zcode-usage.js';
 import { readZcodeSessionMarker, zcodeSessionDbPath } from '../services/zcode-session.js';
-import { readMinimaxUsage } from '../services/minimax-usage.js';
+import { readMinimaxUsageWithObservation } from '../services/minimax-usage.js';
 import { readAtomcodeUsageWithMtime } from '../services/atomcode-usage.js';
 import { readQoderUsageWithMtime } from '../services/qoder-usage.js';
 import { readCursorUsage } from '../services/cursor-usage.js';
@@ -115,7 +115,15 @@ export interface SessionUsageSnapshot {
 export interface SessionContextObservation {
   measuredAtMs: number;
   compactions: number | null;
-  source: 'claude-transcript' | 'codex-rollout' | 'atomcode-index' | 'qoder-jsonl';
+  source:
+    | 'claude-transcript'
+    | 'codex-rollout'
+    | 'atomcode-index'
+    | 'qoder-jsonl'
+    | 'minimax-sqlite'
+    | 'kimi-wire'
+    | 'pi-jsonl'
+    | 'traex-jsonl';
 }
 
 export interface SessionTokenUsageQuery {
@@ -296,7 +304,7 @@ interface TokenUsageAggregate {
   latestCodexUsage: SessionTokenUsage | null;
   latestContextUsage: SessionContextUsage | null;
   /** Epoch ms of the transcript entry `latestContextUsage` came from (null when
-   *  the entry carried no parseable timestamp). Claude Code / Codex only. */
+   *  the entry carried no parseable timestamp). */
   latestContextAtMs: number | null;
   /** `system/compact_boundary` entries seen (Claude Code). Codex compactions are
    *  counted separately — see services/codex-compaction-count.ts. */
@@ -740,6 +748,7 @@ function foldPiLine(agg: TokenUsageAggregate, seenMessageIds: Set<string>, entry
   // the last native context measurement.
   if (contextTokens > 0) {
     agg.latestContextUsage = buildPiContextUsage(contextTokens, typeof msg.model === 'string' ? msg.model : '', typeof msg.provider === 'string' ? msg.provider : '');
+    agg.latestContextAtMs = entryTimestampMs(entry) ?? entryTimestampMs(msg);
   }
   if (!agg.model && typeof msg.model === 'string') agg.model = msg.model;
   agg.turns++;
@@ -749,7 +758,10 @@ function foldPiLine(agg: TokenUsageAggregate, seenMessageIds: Set<string>, entry
  *  pinned down — keep the tolerant multi-shape extraction for them. */
 function foldGenericLine(agg: TokenUsageAggregate, seenMessageIds: Set<string>, entry: any): void {
   const contextUsage = extractCodexContextUsage(entry);
-  if (contextUsage) agg.latestContextUsage = contextUsage;
+  if (contextUsage) {
+    agg.latestContextUsage = contextUsage;
+    agg.latestContextAtMs = entryTimestampMs(entry);
+  }
 
   const codexUsage = extractCodexTokenCountUsage(entry);
   if (codexUsage) {
@@ -1955,14 +1967,26 @@ export function getSessionTokenUsage(q: SessionTokenUsageQuery, includeCheckpoin
   return result;
 }
 
-/** Provenance of the latest context measurement for `botmux observe`: only the
- *  two CLIs whose "latest prompt size" is a native, absolute measurement
- *  (Claude Code transcript usage, Codex `last_token_usage`). Everything else
- *  stays unreported rather than guessed. */
+/** Provenance of the latest context measurement for `botmux observe`: only CLIs
+ *  whose "latest prompt size" is a native, absolute measurement (Claude Code
+ *  transcript usage, Codex/TraeX `last_token_usage`, Kimi `token_counting.*`,
+ *  Pi assistant `usage`). AtomCode, Qoder CLI, and MiniMax emit their own
+ *  observations from their native readers in `getSessionUsageWithContext`.
+ *  Everything else stays unreported rather than guessed. */
 function observeContext(q: SessionTokenUsageQuery, read: UsageReadResult): SessionContextObservation | undefined {
   const agg = read.agg;
-  if (!agg.latestContextUsage || agg.latestContextUsage.usedTokens <= 0) return undefined;
-  if (q.cliId !== 'claude-code' && q.cliId !== 'codex') return undefined;
+  if (!agg.latestContextUsage || !Number.isFinite(agg.latestContextUsage.usedTokens) || agg.latestContextUsage.usedTokens <= 0) {
+    return undefined;
+  }
+  if (
+    q.cliId !== 'claude-code'
+    && q.cliId !== 'codex'
+    && q.cliId !== 'kimi'
+    && q.cliId !== 'pi'
+    && q.cliId !== 'traex'
+  ) {
+    return undefined;
+  }
   let measuredAtMs = agg.latestContextAtMs;
   if (measuredAtMs === null && read.transcriptPath) {
     // The entry carried no timestamp: the file's last write is the tightest
@@ -1970,13 +1994,51 @@ function observeContext(q: SessionTokenUsageQuery, read: UsageReadResult): Sessi
     try { measuredAtMs = statSync(read.transcriptPath).mtimeMs; } catch { /* unknown */ }
   }
   if (measuredAtMs === null || !Number.isFinite(measuredAtMs) || measuredAtMs <= 0) return undefined;
+  const roundedMeasuredAtMs = Math.round(measuredAtMs);
   if (q.cliId === 'claude-code') {
-    return { measuredAtMs: Math.round(measuredAtMs), compactions: agg.compactions, source: 'claude-transcript' };
+    return { measuredAtMs: roundedMeasuredAtMs, compactions: agg.compactions, source: 'claude-transcript' };
   }
-  const compactions = read.transcriptPath
-    ? readCodexCompactionCount(read.transcriptPath, { maxColdScanBytes: MAX_USAGE_TRANSCRIPT_BYTES })
+  if (q.cliId === 'codex') {
+    const compactions = read.transcriptPath
+      ? readCodexCompactionCount(read.transcriptPath, { maxColdScanBytes: MAX_USAGE_TRANSCRIPT_BYTES })
+      : null;
+    return { measuredAtMs: roundedMeasuredAtMs, compactions, source: 'codex-rollout' };
+  }
+  if (q.cliId === 'kimi') {
+    return { measuredAtMs: roundedMeasuredAtMs, compactions: null, source: 'kimi-wire' };
+  }
+  if (q.cliId === 'pi') {
+    return { measuredAtMs: roundedMeasuredAtMs, compactions: null, source: 'pi-jsonl' };
+  }
+  return { measuredAtMs: roundedMeasuredAtMs, compactions: null, source: 'traex-jsonl' };
+}
+
+function readMinimaxSessionUsage(q: SessionTokenUsageQuery): {
+  snapshot: SessionUsageSnapshot;
+  measuredAtMs?: number;
+} {
+  const resolved = resolveSessionTranscriptPath(q);
+  const result = resolved
+    ? readMinimaxUsageWithObservation(resolved.path, q.cliSessionId || q.sessionId, q.fresh)
     : null;
-  return { measuredAtMs: Math.round(measuredAtMs), compactions, source: 'codex-rollout' };
+  const snapshot = result?.snapshot ?? null;
+  const costCny = snapshot?.tokens ? estimateCostCny(snapshot.tokens, q.pricing) : null;
+  let measuredAtMs = result?.latestContextAtMs ?? null;
+  if (measuredAtMs === null && resolved && snapshot?.context && snapshot.context.usedTokens > 0) {
+    try {
+      const mtime = statSync(resolved.path).mtimeMs;
+      if (Number.isFinite(mtime) && mtime > 0) measuredAtMs = mtime;
+    } catch { /* unknown */ }
+  }
+  return {
+    snapshot: {
+      ...(snapshot ?? { context: null, tokens: null, turnTokens: null }),
+      ...(costCny !== null && Number.isFinite(costCny) ? { costCny } : {}),
+    },
+    ...(measuredAtMs !== null && Number.isFinite(measuredAtMs) && measuredAtMs > 0
+      ? { measuredAtMs }
+      : {}),
+  };
 }
 
 function readAtomcodeSessionUsage(q: SessionTokenUsageQuery): {
@@ -2032,13 +2094,7 @@ export function getSessionUsageSnapshot(q: SessionTokenUsageQuery): SessionUsage
     return readCursorUsage(cursorConfigDirForBot(q.larkAppId), config.session.dataDir,
       q.sessionId, q.cliSessionId || q.sessionId, q.fresh, q.pricing);
   }
-  if (q.cliId === 'minimax') {
-    const resolved = resolveSessionTranscriptPath(q);
-    const snapshot = resolved ? readMinimaxUsage(resolved.path, q.cliSessionId || q.sessionId, q.fresh) : null;
-    const costCny = snapshot?.tokens ? estimateCostCny(snapshot.tokens, q.pricing) : null;
-    return { ...(snapshot ?? { context: null, tokens: null, turnTokens: null }),
-      ...(costCny !== null && Number.isFinite(costCny) ? { costCny } : {}) };
-  }
+  if (q.cliId === 'minimax') return readMinimaxSessionUsage(q).snapshot;
   if (q.cliId === 'atomcode') return readAtomcodeSessionUsage(q).snapshot;
   if (q.cliId === 'qodercli') return readQoderSessionUsage(q).snapshot;
   return usageSnapshotFromRead(q, readSessionUsage(q));
@@ -2076,7 +2132,22 @@ export function getSessionUsageWithContext(q: SessionTokenUsageQuery): {
     }
     return { snapshot, ...(contextObservation ? { contextObservation } : {}) };
   }
-  if (q.cliId === 'cursor' || q.cliId === 'minimax') return { snapshot: getSessionUsageSnapshot(q) };
+  if (q.cliId === 'minimax') {
+    const { snapshot, measuredAtMs } = readMinimaxSessionUsage(q);
+    let contextObservation: SessionContextObservation | undefined;
+    if (
+      measuredAtMs !== undefined
+      && snapshot.context
+      && Number.isFinite(snapshot.context.usedTokens)
+      && snapshot.context.usedTokens > 0
+    ) {
+      contextObservation = {
+        measuredAtMs: Math.round(measuredAtMs), compactions: null, source: 'minimax-sqlite',
+      };
+    }
+    return { snapshot, ...(contextObservation ? { contextObservation } : {}) };
+  }
+  if (q.cliId === 'cursor') return { snapshot: getSessionUsageSnapshot(q) };
   const read = readSessionUsage(q);
   const contextObservation = read ? observeContext(q, read) : undefined;
   return {

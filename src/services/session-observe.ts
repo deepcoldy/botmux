@@ -81,7 +81,7 @@ export interface ObserveProbe {
  *    report ratio-only occupancy without exposing token counts (e.g. Qoder hosted models).
  *  - `compactions`: how many times the context was compacted; null = unknown.
  *  - `measuredAt`: epoch ms of the native measurement (or file-mtime bound).
- *  - `source`: 'claude-transcript' | 'codex-rollout' | 'atomcode-index' | 'qoder-jsonl'. */
+ *  - `source`: 'claude-transcript' | 'codex-rollout' | 'atomcode-index' | 'qoder-jsonl' | 'minimax-sqlite' | 'kimi-wire' | 'pi-jsonl' | 'traex-jsonl'. */
 export interface ObserveContext {
   usedTokens: number;
   windowTokens: number | null;
@@ -177,9 +177,9 @@ export interface ObserveSession {
    *  resumed it, or started fresh (and why). Absent for a first session. */
   continuity?: { mode: string; previousSessionId?: string; reason?: string; at?: string };
   /** Present only for a single-session probe (`--session`) of a supported CLI
-   *  session (Claude Code, Codex, AtomCode, Qoder CLI) whose transcript has a
-   *  usable measurement; bulk listings skip transcript scans and therefore
-   *  never carry it. */
+   *  session (Claude Code, Codex, AtomCode, Qoder CLI, MiniMax, Kimi, Pi, TraeX)
+   *  whose transcript has a usable measurement; bulk listings skip transcript
+   *  scans and therefore never carry it. */
   context?: ObserveContext;
   /** Cumulative provider credit consumption (e.g. Qoder hosted subscription
    *  models), present only when reported for a single-session probe and > 0. */
