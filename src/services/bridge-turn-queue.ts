@@ -460,6 +460,17 @@ function isWriteHoldActive(turn: BridgePendingTurn, now: number): boolean {
   return now - startedAt <= WRITE_IN_FLIGHT_HOLD_MAX_MS;
 }
 
+/** Read-only counterpart of the prune-time future clamp for a hold-cap anchor
+ *  that is stamped from a transcript clock (`cliQueuedAtMs`, residue-conflict
+ *  `sinceMs`). A non-finite or far-future anchor is read as `now`, so its age
+ *  is never negative — a negative age would make `age <= cap` true forever and
+ *  stall strict FIFO until the wall clock catches up. `peekExpired` cannot
+ *  mutate the anchor, hence the `Math.min` here (#4960). */
+function holdAnchorAgeMs(anchorMs: number | undefined, now: number): number {
+  if (anchorMs === undefined || !Number.isFinite(anchorMs)) return 0;
+  return now - Math.min(anchorMs, now);
+}
+
 /** Inputs folded into `host` whose reply `ev` may have completed. Feeds `ev` —
  *  the next record attributed to the running host turn — to the collector of
  *  each folded turn not yet checked, and returns the turns whose collector now
@@ -1701,6 +1712,10 @@ export class BridgeTurnQueue {
       // hold: retaining only the writer would erase the conflict and let a
       // competitor's late line become its legacy full-content proof.
       if (conflict) {
+        // `sinceMs` is stamped from transcript event timestamps (CLI clock), so
+        // a skewed/future value must be clamped like the turn anchors or the
+        // 30-minute atomic-group cap is stretched by the clock offset (#4960).
+        if (!Number.isFinite(conflict.sinceMs) || conflict.sinceMs > maxValidMs) conflict.sinceMs = now;
         if (skipFingerprintBearing && this.queue.some(turn => conflict.turns.has(turn) && !!turn.contentFingerprint)) return true;
         if (onlyTurn && !conflict.turns.has(onlyTurn)) return true;
         if (now - conflict.sinceMs <= CLI_QUEUE_HOLD_MAX_MS) return true;
@@ -1746,11 +1761,11 @@ export class BridgeTurnQueue {
       if (t.started || t.markTimeMs === undefined) continue;
       const conflict = this.residueConflictGroupFor(t);
       if (conflict) {
-        if (now - conflict.sinceMs > CLI_QUEUE_HOLD_MAX_MS) out.push(t);
+        if (holdAnchorAgeMs(conflict.sinceMs, now) > CLI_QUEUE_HOLD_MAX_MS) out.push(t);
         continue;
       }
       if (isWriteHoldActive(t, now)) continue;
-      if (isHeldInCliQueue(t) && now - t.cliQueuedAtMs! <= CLI_QUEUE_HOLD_MAX_MS) continue;
+      if (isHeldInCliQueue(t) && holdAnchorAgeMs(t.cliQueuedAtMs, now) <= CLI_QUEUE_HOLD_MAX_MS) continue;
       if (busy && now - t.markTimeMs <= CLI_QUEUE_HOLD_MAX_MS) continue;
       const ttlStartMs = Math.max(
         t.markTimeMs,

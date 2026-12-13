@@ -594,4 +594,47 @@ describe('#4960-4: every TTL anchor timestamp is future-clamped', () => {
     expect(q.pruneExpired(TTL, T + CLI_QUEUE_HOLD_MAX_MS + 1).map(t => t.turnId))
       .toEqual(['t-cli-queue-anchor']);
   });
+
+  it('clamps a far-future residue-conflict sinceMs so the atomic group cap is not stretched', () => {
+    const q = new BridgeTurnQueue();
+    const textA = 'echo foo\nbar with enough content to identify the turn';
+    const textB = 'echo foo\\\nbar with enough content to identify the turn';
+    const withSoftNewlineResidue = (s: string) => s.replace(/\n/g, '\\\n');
+    q.mark('cf-1', makeFingerprint(textA), T, normaliseForFingerprint(textA));
+    q.mark('cf-2', makeFingerprint(textB), T + 1_000, normaliseForFingerprint(textB));
+    // Queue-operation timestamps carry the fast clock's far-future time; the
+    // conflict group's sinceMs is the min of these.
+    q.ingest([
+      { type: 'queue-operation', operation: 'enqueue', timestamp: new Date(FAR_FUTURE + 500).toISOString(), content: withSoftNewlineResidue(textA) } as unknown as TranscriptEvent,
+      { type: 'queue-operation', operation: 'enqueue', timestamp: new Date(FAR_FUTURE + 1_000).toISOString(), content: withSoftNewlineResidue(textB) } as unknown as TranscriptEvent,
+    ]);
+    const groups = (q as unknown as { residueConflictGroups: Array<{ sinceMs: number }> }).residueConflictGroups;
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.sinceMs).toBe(FAR_FUTURE + 500);
+
+    // Even at T + the normal 30-minute cap the future anchor still reads as a
+    // negative age; the first sweep clamps it and grants one fresh cap window.
+    const now1 = T + CLI_QUEUE_HOLD_MAX_MS;
+    expect(q.peekExpired(TTL, now1)).toEqual([]);
+    expect(q.pruneExpired(TTL, now1)).toEqual([]);
+    expect(groups[0]?.sinceMs).toBe(now1);
+    // Past the fresh cap the whole atomic group drops together.
+    expect(q.pruneExpired(TTL, now1 + CLI_QUEUE_HOLD_MAX_MS + 1).map(t => t.turnId).sort())
+      .toEqual(['cf-1', 'cf-2']);
+  });
+
+  it('sanitizes a non-finite claimedAtMs (raw 1e309 → Infinity) during restore selection', () => {
+    const now = Date.parse('2026-11-02T10:00:00Z');
+    const selected = selectRestorableBridgeTurns([
+      {
+        turnId: 'inf-claim',
+        markTimeMs: now - 1_000,
+        jsonlPath: '/tmp/session.jsonl',
+        offsetAtMark: 0,
+        claimedAtMs: Number.POSITIVE_INFINITY,
+      },
+    ], { currentJsonlPath: '/tmp/session.jsonl', nowMs: now });
+    expect(selected).toHaveLength(1);
+    expect(selected[0]?.claimedAtMs).toBe(now);
+  });
 });

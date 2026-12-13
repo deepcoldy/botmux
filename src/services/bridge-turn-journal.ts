@@ -527,14 +527,18 @@ export function selectRestorableBridgeTurns(
       && entry.dispatchAttempt === undefined)
     .map(entry => {
       const futureMark = entry.markTimeMs > nowMs + BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS;
+      // Non-finite claims (raw JSON like 1e309 → Infinity) are sanitized too,
+      // matching markTimeMs; they otherwise evade the future clamp and are
+      // written back unchanged because Infinity !== Infinity.
+      const badClaim = entry.claimedAtMs !== undefined && !Number.isFinite(entry.claimedAtMs);
       const futureClaim = entry.claimedAtMs !== undefined
         && Number.isFinite(entry.claimedAtMs)
         && entry.claimedAtMs > nowMs + BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS;
-      if (!futureMark && !futureClaim) return entry;
+      if (!futureMark && !futureClaim && !badClaim) return entry;
       return {
         ...entry,
         ...(futureMark ? { markTimeMs: nowMs } : {}),
-        ...(futureClaim ? { claimedAtMs: nowMs } : {}),
+        ...(futureClaim || badClaim ? { claimedAtMs: nowMs } : {}),
       };
     })
     .filter(entry =>
