@@ -459,6 +459,52 @@ describe('hosted enrollment service', () => {
     expect(readFileSync(credentialRef, 'utf8')).toBe(previous.credential);
   });
 
+  it('preflights an unsafe credential path before releasing the previous platform', async () => {
+    const previous = writeExistingHosted();
+    const destination = join(root, 'credential-destination.json');
+    writeFileSync(destination, 'do-not-overwrite', { mode: 0o600 });
+    rmSync(credentialRef);
+    symlinkSync(destination, credentialRef);
+    const exchange = vi.fn(async () => ({ hbt: 'hbt-must-not-be-written' }));
+    const { instance, unbindPost } = service({ exchange });
+
+    const error: any = await instance.apply(request({ allowCrossPlatformOverride: true }))
+      .then(() => null, e => e);
+    expect(error).toMatchObject({ code: 'credential_write_failed', statusCode: 500 });
+    expect(error.previousPlatformUrl).toBeUndefined();
+    expect(unbindPost).not.toHaveBeenCalled();
+    expect(exchange).not.toHaveBeenCalled();
+    expect(readFileSync(botsJsonPath, 'utf8')).toBe(previous.bots);
+    expect(readFileSync(destination, 'utf8')).toBe('do-not-overwrite');
+  });
+
+  it('reports handoff incomplete when the credential path becomes unsafe after unbind', async () => {
+    const previous = writeExistingHosted();
+    const destination = join(root, 'credential-destination.json');
+    writeFileSync(destination, JSON.stringify({
+      hbt: 'hbt-previous-canary', hostedBotId: 'hb_previous', generation: 1, incarnation: 1,
+    }), { mode: 0o600 });
+    const exchange = vi.fn(async () => {
+      // Simulate a TOCTOU swap after the preflight and the old-platform release.
+      rmSync(credentialRef);
+      symlinkSync(destination, credentialRef);
+      return { hbt: 'hbt-new-platform' };
+    });
+    const { instance, unbindPost } = service({ exchange });
+
+    const error: any = await instance.apply(request({ allowCrossPlatformOverride: true }))
+      .then(() => null, e => e);
+    expect(error).toMatchObject({
+      code: 'cross_platform_handoff_incomplete',
+      statusCode: 500,
+      previousPlatformUrl: PREVIOUS_PLATFORM_URL,
+    });
+    expect(unbindPost).toHaveBeenCalledTimes(1);
+    expect(exchange).toHaveBeenCalledTimes(1);
+    expect(readFileSync(botsJsonPath, 'utf8')).toBe(previous.bots);
+    expect(readFileSync(destination, 'utf8')).toContain('hbt-previous-canary');
+  });
+
   it('unbinds the previous platform before exchanging and restarting on an allowed override', async () => {
     writeExistingHosted();
     const events: string[] = [];

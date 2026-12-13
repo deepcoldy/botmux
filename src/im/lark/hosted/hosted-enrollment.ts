@@ -522,6 +522,10 @@ export class HostedEnrollmentService {
     if (previousHostedPlatform && previousHostedPlatform.platformUrl !== request.platformUrl) {
       // Do not perform the irreversible remote release for an already-cancelled job.
       local.beforeCommit?.();
+      // Fail before the remote release when the local credential path is known
+      // unsafe/unwritable: otherwise the old platform is unbound while the new
+      // credential can never be persisted, leaving an unrecoverable handoff.
+      this.assertCredentialPathReady(credentialRef);
       previousPlatformReleased = await this.releasePreviousPlatform(request, previousHostedPlatform)
         ? previousHostedPlatform.platformUrl
         : undefined;
@@ -602,9 +606,38 @@ export class HostedEnrollmentService {
     try {
       previousCredential = readSecureHostFileSync(credentialRef);
     } catch {
-      throw new HostedEnrollmentError('credential_write_failed', '现有托管凭证文件不安全，已拒绝覆盖', 500);
+      const unsafe = new HostedEnrollmentError('credential_write_failed', '现有托管凭证文件不安全，已拒绝覆盖', 500);
+      if (previousPlatformReleased) {
+        throw this.crossPlatformHandoffIncomplete(
+          previousPlatformReleased,
+          '旧平台已解绑，但本地旧凭证安全校验未通过、新凭证未写入；请检查凭证文件后重新执行接入',
+          500,
+        );
+      }
+      throw unsafe;
     }
-    writeCredential(credentialRef, `${JSON.stringify(credential)}\n`);
+    try {
+      writeCredential(credentialRef, `${JSON.stringify(credential)}\n`);
+    } catch {
+      if (!previousPlatformReleased) throw new HostedEnrollmentError(
+        'credential_write_failed', '托管凭证无法按 0600 原子写入', 500);
+      // The old origin is already released, so never leave the caller with a
+      // raw local write error that hides the handoff. Restore the prior
+      // credential best-effort and report whether that restore was confirmed.
+      let restoreFailed = false;
+      try {
+        restoreCredential(credentialRef, previousCredential);
+      } catch {
+        restoreFailed = true;
+      }
+      throw this.crossPlatformHandoffIncomplete(
+        previousPlatformReleased,
+        restoreFailed
+          ? '旧平台已解绑，新凭证写入失败且旧凭证恢复未确认；请检查凭证文件后继续完成切换'
+          : '旧平台已解绑，新凭证写入失败，已保留原凭证；请重新执行接入以完成切换',
+        restoreFailed ? 500 : 409,
+      );
+    }
 
     let previousRecord: Record<string, unknown> | null | undefined;
     let committedRecord: Record<string, unknown> | undefined;
@@ -832,6 +865,17 @@ export class HostedEnrollmentService {
       statusCode,
       previousPlatformUrl,
     );
+  }
+
+  private assertCredentialPathReady(credentialRef: string): void {
+    assertCredentialDirectory(dirname(credentialRef));
+    try {
+      // A present leaf must pass the same strict authority checks as the later
+      // read; null means the file is absent and is safe to create.
+      readSecureHostFileSync(credentialRef);
+    } catch {
+      throw new HostedEnrollmentError('credential_write_failed', '现有托管凭证文件不安全，已拒绝覆盖', 500);
+    }
   }
 
   private previousHostedBotId(
