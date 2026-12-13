@@ -505,7 +505,13 @@ function holdAnchorAgeMs(anchorMs: number | undefined, now: number): number {
  *  read-only preview before the first prune latches it — `now` so the age is
  *  non-negative and a future mark cannot make TTL never elapse (#4960 R2 P2-1). */
 function markTtlAnchorMs(turn: BridgePendingTurn, now: number, skewMs: number): number {
-  if (turn.expiryAnchorMs !== undefined && Number.isFinite(turn.expiryAnchorMs)) return turn.expiryAnchorMs;
+  if (turn.expiryAnchorMs !== undefined && Number.isFinite(turn.expiryAnchorMs)) {
+    // A clock rollback can leave the latched anchor in the future. Clamp it to
+    // `now` so a negative age cannot stretch TTL until the wall clock catches
+    // up; pruneExpired persists the reset, and this keeps read-only peekExpired
+    // consistent with it (#5216).
+    return Math.min(turn.expiryAnchorMs, now);
+  }
   if (turn.markTimeMs === undefined || !Number.isFinite(turn.markTimeMs) || turn.markTimeMs > now + skewMs) return now;
   return turn.markTimeMs;
 }
@@ -1845,6 +1851,13 @@ export class BridgeTurnQueue {
       // preserved for attribution (#4960 R2 P2-1).
       if (!Number.isFinite(t.markTimeMs) || t.markTimeMs > maxValidMs) {
         if (t.expiryAnchorMs === undefined) t.expiryAnchorMs = now;
+      }
+      // A clock rollback (or a restored future anchor) can leave an existing
+      // latched anchor in the future. Persist the correction to the rolled-back
+      // present so TTL is not stalled until the wall clock catches up (#5216).
+      if (t.expiryAnchorMs !== undefined
+        && (!Number.isFinite(t.expiryAnchorMs) || t.expiryAnchorMs > now)) {
+        t.expiryAnchorMs = now;
       }
       if (t.writeHoldStartedAtMs !== undefined && (!Number.isFinite(t.writeHoldStartedAtMs) || t.writeHoldStartedAtMs > maxValidMs)) {
         t.writeHoldStartedAtMs = now;
