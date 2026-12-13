@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -19,6 +19,7 @@ import {
   listSnapshots,
   replaceState,
   invalidateCustomizationCache,
+  customizationsRoot,
   MAX_SKILL_BODY_BYTES,
 } from '../src/services/customization-store.js';
 import {
@@ -211,6 +212,23 @@ describe('history / rollback (non-destructive)', () => {
     invalidateCustomizationCache();
     expect(readCustomizationState().builtinSkills?.[name]?.body).toBeDefined();
     expect(readSkillOverrideBody(name)).toBe('body-A');
+  });
+
+  it('clears a leftover skills.rollback staging dir before staging the target', () => {
+    const name = BUILTIN_SKILLS[0].name;
+    setSkillOverrideBody(name, 'target-body');
+    setSkillOverrideBody(name, 'current-body'); // its pre-write snapshot holds target-body
+    const target = listSnapshots()[0];
+    const root = customizationsRoot();
+    const staged = join(root, 'skills.rollback');
+    mkdirSync(join(staged, 'junk'), { recursive: true });
+    writeFileSync(join(staged, 'junk', 'leftover.txt'), 'junk');
+
+    rollbackToSnapshot(target.id);
+    invalidateCustomizationCache();
+    expect(readSkillOverrideBody(name)).toBe('target-body');
+    expect(existsSync(staged)).toBe(false);
+    expect(existsSync(join(root, 'skills', 'junk', 'leftover.txt'))).toBe(false);
   });
 });
 
