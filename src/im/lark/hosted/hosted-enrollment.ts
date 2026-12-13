@@ -5,6 +5,7 @@
  * call. Only the four runtime credential fields reach the 0600 file; bots.json
  * receives a path reference and non-secret identity, never code/hbt.
  */
+import { createHash } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -33,6 +34,7 @@ import {
 export const HOSTED_BOT_APPLY_ENROLLMENT_PATH = '/api/hosted-bots/apply-enrollment';
 export const HOSTED_BOT_ENROLL_PATH = '/v1/hosted-bot/enroll';
 export const HOSTED_BOT_MACHINE_CLAIM_PATH = '/v1/hosted-bot/machine-claim';
+export const HOSTED_BOT_MACHINE_UNBIND_PATH = '/v1/hosted-bot/machine-unbind';
 
 const ENROLLMENT_CODE_MAX_LENGTH = 4096;
 const HOSTED_TOKEN_MAX_LENGTH = 16_384;
@@ -84,13 +86,19 @@ export type HostedEnrollmentErrorCode =
   | 'credential_write_failed'
   | 'config_write_failed'
   | 'lifecycle_failed'
-  | 'rollback_failed';
+  | 'rollback_failed'
+  | 'hosted_on_other_platform'
+  | 'previous_platform_not_bound'
+  | 'previous_platform_unbind_unsupported'
+  | 'previous_platform_unbind_failed'
+  | 'cross_platform_handoff_incomplete';
 
 export class HostedEnrollmentError extends Error {
   constructor(
     readonly code: HostedEnrollmentErrorCode,
     message: string,
     readonly statusCode = 400,
+    readonly previousPlatformUrl?: string,
   ) {
     super(message);
     this.name = 'HostedEnrollmentError';
@@ -108,6 +116,10 @@ export interface HostedBotEnrollmentRequest {
   incarnation: number | string;
   mode: 'ws';
   authMode: 'client_assertion' | 'app_secret';
+  /** Explicit permission to replace a different hosted platform after unbinding it. */
+  allowCrossPlatformOverride?: boolean;
+  /** Continue even when the previous platform cannot confirm the unbind. */
+  forceCrossPlatformOverride?: boolean;
 }
 
 export interface HostedBotEnrollmentResult {
@@ -143,6 +155,8 @@ export interface HostedEnrollmentServiceOptions {
   botsJsonPath: string;
   readBinding?: (platformUrl: string) => PlatformBinding | null;
   exchange?: (binding: PlatformBinding, request: HostedBotEnrollmentRequest) => Promise<ExchangeResult>;
+  unbindPost?: typeof postJson;
+  log?: (message: string, extra?: Record<string, unknown>) => void;
   runConfigMutation?: <T>(mutation: () => Promise<T>) => Promise<T>;
   isRunning: (appId: string) => boolean;
   stopBot: (appId: string) => Promise<LifecycleResult>;
@@ -175,9 +189,15 @@ export function parseHostedBotEnrollmentRequest(raw: unknown): HostedBotEnrollme
   const allowed = new Set([
     'platformUrl', 'hostedBotId', 'appId', 'brand', 'openApiBaseUrl',
     'enrollmentCode', 'generation', 'incarnation', 'mode', 'authMode',
+    'allowCrossPlatformOverride', 'forceCrossPlatformOverride',
   ]);
   if (Object.keys(value).some(key => !allowed.has(key))) {
     throw new HostedEnrollmentError('invalid_enrollment_request', '托管接入请求包含未知字段');
+  }
+  for (const field of ['allowCrossPlatformOverride', 'forceCrossPlatformOverride'] as const) {
+    if (value[field] !== undefined && typeof value[field] !== 'boolean') {
+      throw new HostedEnrollmentError('invalid_enrollment_request', `${field} 必须是布尔值`);
+    }
   }
   const appId = token(value.appId, 'appId', 80);
   if (!/^cli_[A-Za-z0-9]{1,64}$/.test(appId)) {
@@ -211,6 +231,10 @@ export function parseHostedBotEnrollmentRequest(raw: unknown): HostedBotEnrollme
     incarnation: fence(value.incarnation, 'incarnation'),
     mode: 'ws',
     authMode: value.authMode,
+    ...(value.allowCrossPlatformOverride !== undefined
+      ? { allowCrossPlatformOverride: value.allowCrossPlatformOverride as boolean } : {}),
+    ...(value.forceCrossPlatformOverride !== undefined
+      ? { forceCrossPlatformOverride: value.forceCrossPlatformOverride as boolean } : {}),
   };
 }
 
@@ -413,16 +437,58 @@ function isCancellationError(error: unknown): boolean {
   return error instanceof Error && error.name === 'OnboardingCancelledError';
 }
 
+interface ExistingHostedPlatform {
+  platformUrl: string;
+  hostedBotId?: string;
+  credentialRef?: string;
+}
+
+function existingHostedPlatform(row: Record<string, unknown> | undefined): ExistingHostedPlatform | undefined {
+  const transport = row?.larkTransport;
+  if (!transport || typeof transport !== 'object' || Array.isArray(transport)) return undefined;
+  const value = transport as Record<string, unknown>;
+  if (value.mode !== 'hosted') return undefined;
+  try {
+    return {
+      platformUrl: normalizeHostedPlatformUrl(value.platformUrl),
+      ...(typeof value.hostedBotId === 'string' ? { hostedBotId: value.hostedBotId } : {}),
+      ...(typeof value.credentialRef === 'string' ? { credentialRef: value.credentialRef } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function crossPlatformOperationId(
+  request: HostedBotEnrollmentRequest,
+  previous: ExistingHostedPlatform,
+): string {
+  // Stable across process restarts and one-time-code retries: the old platform
+  // can deduplicate a repeated release even if the first response was lost.
+  const digest = createHash('sha256').update(JSON.stringify([
+    previous.platformUrl,
+    request.platformUrl,
+    request.appId,
+    previous.hostedBotId ?? null,
+    request.hostedBotId,
+    request.generation,
+    request.incarnation,
+  ])).digest('base64url');
+  return `hosted-cross-platform-${digest}`;
+}
+
 export class HostedEnrollmentService {
   private readonly inFlight = new Map<string, Promise<HostedBotEnrollmentResult>>();
   private readonly readBinding: (platformUrl: string) => PlatformBinding | null;
   private readonly exchange: (binding: PlatformBinding, request: HostedBotEnrollmentRequest) => Promise<ExchangeResult>;
   private readonly runConfigMutation: <T>(mutation: () => Promise<T>) => Promise<T>;
+  private readonly log: (message: string, extra?: Record<string, unknown>) => void;
 
   constructor(private readonly options: HostedEnrollmentServiceOptions) {
     this.readBinding = options.readBinding ?? readPlatformBindingByUrl;
     this.exchange = options.exchange ?? ((selected, request) =>
       exchangeHostedEnrollmentCode(selected, request.enrollmentCode));
+    this.log = options.log ?? ((message, extra) => console.warn(message, extra ?? {}));
     this.runConfigMutation = options.runConfigMutation ?? (<T>(mutation: () => Promise<T>) => runDurableConfigMutation({
       scope: 'bots', path: options.botsJsonPath, mutation,
     }));
@@ -447,7 +513,40 @@ export class HostedEnrollmentService {
       throw new HostedEnrollmentError('platform_not_bound', '本机未绑定该平台，请先执行 botmux bind <平台地址>', 403);
     }
     const credentialRef = credentialPath(this.options.botsJsonPath, request.appId);
-    local.beforeCommit?.();
+    const initialRow = this.currentRow(request.appId);
+    const initialTransport = initialRow?.larkTransport;
+    const previousHostedPlatform = existingHostedPlatform(initialRow);
+    const crossPlatformOverride = previousHostedPlatform?.platformUrl !== undefined
+      && previousHostedPlatform.platformUrl !== request.platformUrl;
+    let previousPlatformReleased: string | undefined;
+    if (previousHostedPlatform && previousHostedPlatform.platformUrl !== request.platformUrl) {
+      // Do not perform the irreversible remote release for an already-cancelled job.
+      local.beforeCommit?.();
+      previousPlatformReleased = await this.releasePreviousPlatform(request, previousHostedPlatform)
+        ? previousHostedPlatform.platformUrl
+        : undefined;
+    }
+    try {
+      if (crossPlatformOverride) {
+        this.assertEnrollmentTransportUnchanged(
+          initialTransport,
+          this.currentRow(request.appId),
+          request,
+          previousHostedPlatform,
+        );
+      }
+      local.beforeCommit?.();
+    } catch (error) {
+      if (previousPlatformReleased
+        && !(error instanceof HostedEnrollmentError && error.code === 'enrollment_conflict')) {
+        throw this.crossPlatformHandoffIncomplete(
+          previousPlatformReleased,
+          '旧平台已解绑，但切换在换码前中止；本地保留原配置与凭据，请重新执行接入以完成切换',
+          409,
+        );
+      }
+      throw error;
+    }
     if (this.isAlreadyApplied(request, credentialRef)) {
       local.onCommitted?.();
       const row = this.currentRow(request.appId);
@@ -471,15 +570,27 @@ export class HostedEnrollmentService {
         transportMode: 'hosted', restarted: false,
       };
     }
-    const exchanged = await this.exchange(binding, request);
-    if ((exchanged.hostedBotId !== undefined && exchanged.hostedBotId !== request.hostedBotId)
-      || (exchanged.appId !== undefined && exchanged.appId !== request.appId)
-      || (exchanged.machineId !== undefined && exchanged.machineId !== binding.machineId)
-      || (exchanged.generation !== undefined && exchanged.generation !== request.generation)
-      || (exchanged.incarnation !== undefined && exchanged.incarnation !== request.incarnation)) {
-      throw new HostedEnrollmentError('invalid_enrollment_response', '平台托管凭证与请求身份不一致', 502);
+    let exchanged: ExchangeResult;
+    try {
+      exchanged = await this.exchange(binding, request);
+      if ((exchanged.hostedBotId !== undefined && exchanged.hostedBotId !== request.hostedBotId)
+        || (exchanged.appId !== undefined && exchanged.appId !== request.appId)
+        || (exchanged.machineId !== undefined && exchanged.machineId !== binding.machineId)
+        || (exchanged.generation !== undefined && exchanged.generation !== request.generation)
+        || (exchanged.incarnation !== undefined && exchanged.incarnation !== request.incarnation)) {
+        throw new HostedEnrollmentError('invalid_enrollment_response', '平台托管凭证与请求身份不一致', 502);
+      }
+      local.beforeCommit?.();
+    } catch (error) {
+      if (previousPlatformReleased) {
+        throw this.crossPlatformHandoffIncomplete(
+          previousPlatformReleased,
+          '旧平台已解绑，但新平台换码未完成；本地保留原配置与凭据，请重新获取接入码并继续完成切换',
+          409,
+        );
+      }
+      throw error;
     }
-    local.beforeCommit?.();
     const credential = normalizeHostedCredential({
       hbt: exchanged.hbt,
       hostedBotId: request.hostedBotId,
@@ -510,6 +621,7 @@ export class HostedEnrollmentService {
       local.beforeCommit?.();
       const index = previous.findIndex(entry => entry?.larkAppId === request.appId);
       const existing = index >= 0 ? previous[index] as Record<string, unknown> : undefined;
+      this.assertEnrollmentTransportUnchanged(initialTransport, existing, request, previousHostedPlatform);
       if (!existing && !local.createBot) {
         throw new HostedEnrollmentError('bot_not_found', '目标 Bot 不存在，请先完成本机 Bot 配置', 404);
       }
@@ -567,6 +679,8 @@ export class HostedEnrollmentService {
       await mutate();
     } catch (error) {
       const cancelled = isCancellationError(error);
+      const sourceConflict = error instanceof HostedEnrollmentError
+        && (error.code === 'enrollment_conflict' || error.code === 'hosted_on_other_platform');
       // A durable coordinator can lose the post-rename ACK. Reconcile the exact
       // row before rolling back; otherwise a retry would consume another code.
       const committed = committedRecord && this.currentRow(request.appId);
@@ -574,10 +688,24 @@ export class HostedEnrollmentService {
         let restoreFailed = false;
         try { restoreCredential(credentialRef, previousCredential); } catch { restoreFailed = true; }
         if (restoreFailed) {
+          if (previousPlatformReleased) {
+            throw this.crossPlatformHandoffIncomplete(
+              previousPlatformReleased,
+              '旧平台已解绑，新平台配置写入失败，且旧凭据恢复未确认；请检查凭证文件后继续完成切换',
+              500,
+            );
+          }
           throw new HostedEnrollmentError(
             'rollback_failed',
             '托管配置写入失败，且旧托管凭证恢复也未确认成功；请检查该 Bot 的凭证与配置',
             500,
+          );
+        }
+        if (previousPlatformReleased && !sourceConflict) {
+          throw this.crossPlatformHandoffIncomplete(
+            previousPlatformReleased,
+            '旧平台已解绑，但新平台配置尚未提交；本地保留原配置与凭据，请重新执行接入以完成切换',
+            409,
           );
         }
         // Clean the staged credential, but preserve the cooperative-cancel
@@ -585,7 +713,16 @@ export class HostedEnrollmentService {
         if (cancelled) throw error;
         throw publicError(error);
       }
-      if (cancelled) throw error;
+      if (cancelled) {
+        if (previousPlatformReleased) {
+          throw this.crossPlatformHandoffIncomplete(
+            previousPlatformReleased,
+            '旧平台已解绑，新平台配置与凭据已落盘，但启动 reconciliation 尚未完成；请重试完成切换',
+            409,
+          );
+        }
+        throw error;
+      }
     }
 
     const wasRunning = this.options.isRunning(request.appId);
@@ -599,6 +736,22 @@ export class HostedEnrollmentService {
         if (!started.ok) throw new Error('start failed');
       }
     } catch {
+      if (previousPlatformReleased) {
+        let stopFailed = false;
+        // Never restore the released old origin. Keep the committed new row and
+        // credential so an identical retry can reconcile startup without a new code.
+        try {
+          const stopped = await this.options.stopBot(request.appId);
+          if (!stopped.ok) stopFailed = true;
+        } catch { stopFailed = true; }
+        throw this.crossPlatformHandoffIncomplete(
+          previousPlatformReleased,
+          stopFailed
+            ? '旧平台已解绑，新平台配置与凭据已保留，但新 Bot 启动及停止状态均未确认；请检查进程后重试完成切换'
+            : '旧平台已解绑，新平台配置与凭据已保留，但启动未确认成功；请重试完成切换，不会回滚到已解绑平台',
+          500,
+        );
+      }
       let rollbackFailed = false;
       // Stop an uncertain partial start before restoring direct credentials.
       try {
@@ -630,6 +783,174 @@ export class HostedEnrollmentService {
       transportMode: 'hosted',
       restarted: wasRunning && !activationPending,
     };
+  }
+
+  private assertEnrollmentTransportUnchanged(
+    initialTransport: unknown,
+    currentRow: Record<string, unknown> | undefined,
+    request: HostedBotEnrollmentRequest,
+    initialHostedPlatform: ExistingHostedPlatform | undefined,
+  ): void {
+    if (initialHostedPlatform) {
+      if (!samePersistedSnapshot(initialTransport, currentRow?.larkTransport)) {
+        throw new HostedEnrollmentError(
+          'enrollment_conflict',
+          '目标 Bot 的托管平台在接入期间已变化，本次过期操作已中止；请按最新平台状态重新发起',
+          409,
+        );
+      }
+      return;
+    }
+    const currentHostedPlatform = existingHostedPlatform(currentRow);
+    if (!currentHostedPlatform || currentHostedPlatform.platformUrl === request.platformUrl) return;
+    if (request.allowCrossPlatformOverride !== true && request.forceCrossPlatformOverride !== true) {
+      throw new HostedEnrollmentError(
+        'hosted_on_other_platform',
+        '目标 Bot 在接入期间已由其它平台托管，已拒绝覆盖新配置',
+        409,
+        currentHostedPlatform.platformUrl,
+      );
+    }
+    // This request did not unbind the newly appeared origin. It must restart
+    // from that origin rather than treating an allow/force flag as a blank cheque.
+    throw new HostedEnrollmentError(
+      'enrollment_conflict',
+      '目标 Bot 在接入期间改由其它平台托管，请先按最新平台重新执行解绑',
+      409,
+      currentHostedPlatform.platformUrl,
+    );
+  }
+
+  private crossPlatformHandoffIncomplete(
+    previousPlatformUrl: string,
+    message: string,
+    statusCode: 409 | 500,
+  ): HostedEnrollmentError {
+    return new HostedEnrollmentError(
+      'cross_platform_handoff_incomplete',
+      message,
+      statusCode,
+      previousPlatformUrl,
+    );
+  }
+
+  private previousHostedBotId(
+    request: HostedBotEnrollmentRequest,
+    previous: ExistingHostedPlatform,
+  ): string | undefined {
+    if (previous.hostedBotId) return previous.hostedBotId;
+    const path = previous.credentialRef ?? credentialPath(this.options.botsJsonPath, request.appId);
+    try {
+      const raw = readSecureHostFileSync(path);
+      if (raw === null) return undefined;
+      return normalizeHostedCredential(JSON.parse(raw)).hostedBotId;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async releasePreviousPlatform(
+    request: HostedBotEnrollmentRequest,
+    previous: ExistingHostedPlatform,
+  ): Promise<boolean> {
+    const previousPlatformUrl = previous.platformUrl;
+    if (request.allowCrossPlatformOverride !== true && request.forceCrossPlatformOverride !== true) {
+      throw new HostedEnrollmentError(
+        'hosted_on_other_platform',
+        '该 Bot 已由其它平台托管，已拒绝静默覆盖；如需切换，请显式允许跨平台覆盖',
+        409,
+        previousPlatformUrl,
+      );
+    }
+
+    const oldBinding = this.readBinding(previousPlatformUrl);
+    if (!oldBinding || oldBinding.platformUrl !== previousPlatformUrl) {
+      this.previousPlatformUnbindFailed(
+        request,
+        previousPlatformUrl,
+        'previous_platform_not_bound',
+        '旧平台未绑定本机，无法确认解绑',
+        409,
+      );
+      return false;
+    }
+
+    const hostedBotId = this.previousHostedBotId(request, previous);
+    if (!hostedBotId) {
+      this.previousPlatformUnbindFailed(
+        request,
+        previousPlatformUrl,
+        'previous_platform_unbind_failed',
+        '旧托管配置与凭据均无法确认 hostedBotId，未发送解绑请求',
+        409,
+      );
+      return false;
+    }
+    const previousIdentity = { ...previous, hostedBotId };
+
+    let response: PostJsonResult;
+    try {
+      response = await (this.options.unbindPost ?? postJson)(
+        `${previousPlatformUrl}${HOSTED_BOT_MACHINE_UNBIND_PATH}`,
+        {
+          appId: request.appId,
+          hostedBotId,
+          operationId: crossPlatformOperationId(request, previousIdentity),
+        },
+        {
+          headers: { authorization: `Bearer ${oldBinding.machineToken}` },
+          timeoutMs: 10_000,
+          freshConnection: true,
+        },
+      );
+    } catch {
+      this.previousPlatformUnbindFailed(
+        request,
+        previousPlatformUrl,
+        'previous_platform_unbind_failed',
+        '旧平台解绑网络请求失败',
+        502,
+      );
+      return false;
+    }
+    if (response.status >= 200 && response.status < 300) return true;
+    if (response.status === 404) {
+      this.previousPlatformUnbindFailed(
+        request,
+        previousPlatformUrl,
+        'previous_platform_unbind_unsupported',
+        '旧平台尚未支持机器端解绑',
+        409,
+      );
+      return false;
+    }
+    this.previousPlatformUnbindFailed(
+      request,
+      previousPlatformUrl,
+      'previous_platform_unbind_failed',
+      '旧平台未确认解绑成功',
+      502,
+    );
+    return false;
+  }
+
+  private previousPlatformUnbindFailed(
+    request: HostedBotEnrollmentRequest,
+    previousPlatformUrl: string,
+    code: 'previous_platform_not_bound' | 'previous_platform_unbind_unsupported' | 'previous_platform_unbind_failed',
+    message: string,
+    statusCode: 409 | 502,
+  ): void {
+    if (request.forceCrossPlatformOverride !== true) {
+      throw new HostedEnrollmentError(code, `${message}，已中止跨平台覆盖`, statusCode, previousPlatformUrl);
+    }
+    // Never log the upstream error/response: it can reflect tokens or enrollment material.
+    this.log('[hosted-enrollment] 旧平台解绑未确认，按 forceCrossPlatformOverride 继续切换', {
+      appId: request.appId,
+      previousPlatformUrl,
+      nextPlatformUrl: request.platformUrl,
+      reason: code,
+    });
   }
 
   private isAlreadyApplied(request: HostedBotEnrollmentRequest, credentialRef: string): boolean {
