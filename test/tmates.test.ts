@@ -155,12 +155,36 @@ describe('TMates Managed Agent', () => {
   it.each([undefined, { ...actor, senderType: 'bot' }, { ...actor, requestLarkAppId: 'cli_else' },
     { ...actor, requestUserOpenId: 'ou_else' }, { ...actor, source: 'schedule_creator' },
     { ...actor, taskId: 'task_1' },
-    { ...actor, taskContinuation: { appId: 'cli_test', openId: 'ou_test', sourceSessionId: 's1', sourceTurnId: 'om_1' } }] as const)(
+    { ...actor, taskContinuation: { appId: 'cli_test', openId: 'ou_test', sourceSessionId: 's1', sourceTurnId: 'om_1' } },
+    { ...actor, botOwner: { appId: 'cli_test', openId: 'ou_test' } }] as const)(
     'rejects an unbound caller %j before contacting the agent', async trustedCaller => {
       await send({ ...turn, trustedCaller });
       expect(requests).toEqual([]);
       expect(events.at(-1)).toMatchObject({ type: 'failure', requestId: turn.requestId, code: 'tmates_caller' });
     });
+
+  it('recovers from a provably unsent create network failure without wedging', async () => {
+    const refused = Object.assign(new TypeError('fetch failed'), {
+      cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }),
+    });
+    await send(turn, refused);
+    expect(events.at(-1)).toMatchObject({ type: 'failure', status: 'failed', code: 'tmates_network' });
+    // The definite pre-send failure must clear `creating`: a later turn creates again.
+    answers.push({ id: '123' }, waiting);
+    await send(follow);
+    expect(paths().filter(p => p === '/run/create')).toHaveLength(2);
+    expect(finals()).toEqual(['first']);
+    // The cleared flag is absent from the persisted lineage and survives restart.
+    expect(snapshot().providerState?.creating).toBeUndefined();
+    await restart();
+    expect(events.at(-1)).toMatchObject({ type: 'ready' });
+    expect(events).not.toContainEqual(expect.objectContaining({ code: 'tmates_create_unknown' }));
+  });
+
+  it('keeps an unclassified create failure ambiguous (possible send) even on retry', async () => {
+    await send(turn, new Error('socket hung after send'));
+    expect(events.at(-1)).toMatchObject({ status: 'ambiguous', code: 'tmates_create_unknown' });
+  });
 
   it('refuses a detail snapshot that belongs to another run or agent', async () => {
     const client = new TMatesClient(() => profile);

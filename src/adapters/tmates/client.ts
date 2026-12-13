@@ -54,6 +54,24 @@ export function digest(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
+// Connect/DNS failures happen before a byte reaches the gateway, so the write is
+// provably not applied. Bun surfaces the code on the error itself; Node's fetch
+// wraps it as `TypeError: fetch failed` with `cause.code`. Timeouts, resets and
+// aborts are excluded because the request may already have been sent.
+const PRE_SEND_NETWORK_CODES = new Set([
+  'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'EACCES', 'EPERM',
+]);
+
+export function isProvablyUnsentNetworkError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth += 1) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === 'string' && PRE_SEND_NETWORK_CODES.has(code)) return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
 function binding(profile: TMatesProfile): string {
   const { baseUrl, managedAgentId, managedAgentVersionId, larkAppId, userOpenId } = profile;
   return digest(JSON.stringify([baseUrl, profile.domain, profile.subject, managedAgentId, managedAgentVersionId, larkAppId, userOpenId]));
@@ -120,6 +138,11 @@ export class TMatesClient {
       return result.data;
     } catch (error) {
       if (error instanceof TMatesError) throw error;
+      if (isProvablyUnsentNetworkError(error)) {
+        // Definite pre-send failure: the caller may safely clear its in-flight
+        // create marker and report a normal failure instead of an ambiguous wedge.
+        throw new TMatesError('tmates_network', `No valid response to TMates ${action}.`, true, true);
+      }
       throw new TMatesError('tmates_network', `No valid response to TMates ${action}.`, true);
     }
   }

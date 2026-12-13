@@ -146,6 +146,7 @@ export class TMatesProvider {
   private async turn(command: Turn): Promise<void> {
     const caller = command.trustedCaller;
     if (caller?.senderType !== 'user' || caller.source !== undefined || caller.taskContinuation || caller.taskId ||
+        caller.botOwner ||
         caller.requestLarkAppId !== this.api.actor.requestLarkAppId ||
         caller.requestUserOpenId !== this.api.actor.requestUserOpenId) {
       throw new TMatesError('tmates_caller', 'This TMates profile only accepts its configured human caller.');
