@@ -19345,10 +19345,13 @@ function bridgeApplyFingerprintSwitch(matched: string, reason: string, cutoffMs:
   // tracker to it (seed always publishes, so the daemon drops whatever the
   // previous session left behind) before folding this file's events. The whole
   // drain is folded so switch records beyond the bounded seed tail are still
-  // recovered; `liveSinceCutoffMs` keeps pre-cutoff history assistant models
-  // from falsely confirming a live post-spawn model.
+  // recovered; the live-proof floor (stronger of the mark cutoff and this CLI
+  // process start) keeps pre-floor history assistant models from falsely
+  // confirming a live post-spawn model. The floor persists in the tracker, so a
+  // later truncation offset-0 replay is gated too.
   seedModelFallbackFromTranscript();
-  observeModelFallbackEvents(matched, drained.events, { liveSinceCutoffMs: cutoffMs });
+  modelFallbackTracker.advanceLiveProofFloor(Math.max(cutoffMs, bridgeLiveCliStartedAtMs ?? 0));
+  observeModelFallbackEvents(matched, drained.events);
   // Fold history into backgroundTaskTracker (and settle historical stops /
   // re-prove duration markers in backgroundAuthorityHold) BEFORE seeding
   // preexisting live tasks, so tasks that already stopped in history do not
@@ -19779,10 +19782,11 @@ function performRotationSwitch(newPath: string, cutoffMs: number, reason: string
     if (typeof fireClaudeRedriveEdge === 'function') fireClaudeRedriveEdge();
   }
   // Same as the fingerprint switch: rebind the fallback tracker to the Claude
-  // session we just rotated onto, then fold the whole drain (switch records
-  // beyond the seed bound included) while gating live model proof by cutoff.
+  // session we just rotated onto, raise the live-proof floor, then fold the
+  // whole drain (switch records beyond the seed bound included).
   seedModelFallbackFromTranscript();
-  observeModelFallbackEvents(newPath, result.events, { liveSinceCutoffMs: cutoffMs });
+  modelFallbackTracker.advanceLiveProofFloor(Math.max(cutoffMs, bridgeLiveCliStartedAtMs ?? 0));
+  observeModelFallbackEvents(newPath, result.events);
   // Background tasks survive /clear and report their stop into the NEW file,
   // possibly before this switch noticed it. Launches replayed from an older
   // CLI process are ignored by the tracker itself. Fold history first so
@@ -21565,7 +21569,6 @@ function maybeEmitStructuredRateLimit(events: readonly TranscriptEvent[]): void 
 function observeModelFallbackEvents(
   path: string | null | undefined,
   events: readonly TranscriptEvent[],
-  options?: { liveSinceCutoffMs?: number },
 ): void {
   if (lastInitConfig?.cliId !== 'claude-code') return;
   if (!path || events.length === 0) return;
@@ -21575,7 +21578,9 @@ function observeModelFallbackEvents(
     if (path !== bridgeJsonlPath) return;
     modelFallbackTracker.bind(claudeSessionId);
   }
-  reportModelFallbackObservation(modelFallbackTracker.observe(events, options));
+  // The tracker applies its persisted live-proof floor, so a truncation-driven
+  // offset-0 re-read is gated exactly like the initial switch drain.
+  reportModelFallbackObservation(modelFallbackTracker.observe(events));
 }
 
 /** Bind the tracker to the CURRENT primary path's Claude session and publish
@@ -21617,7 +21622,15 @@ function reportModelFallbackObservation(
   } else if (rec === null) {
     log(`Claude model fallback cleared by the newest session switch record (session=${observed.claudeSessionId})`);
   }
-  send({ type: 'model_fallback', ...observed, ...(opts?.seeded ? { seeded: true } : {}) });
+  // Tag with the current CLI spawn generation so the daemon can correlate a
+  // live proof with a (possibly late-arriving) attestation for the same spawn.
+  const spawnGeneration = typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : undefined;
+  send({
+    type: 'model_fallback',
+    ...observed,
+    ...(opts?.seeded ? { seeded: true } : {}),
+    ...(spawnGeneration !== undefined ? { cliSpawnGeneration: spawnGeneration } : {}),
+  });
 }
 
 function performBridgeIngestAndScheduleQuietEmit(): void {
@@ -21632,6 +21645,14 @@ function performBridgeIngestAndScheduleQuietEmit(): void {
 function startBridgeWatcher(jsonlPath: string, opts?: { cliPid?: number; cliCwd?: string; mode?: 'baseline-existing' | 'fresh-empty'; dataDir?: string; liveCliStartedAtMs?: number }): void {
   const attachJsonlPath = jsonlPath;
   bridgeLiveCliStartedAtMs = opts?.liveCliStartedAtMs;
+  // A restart/resume watcher must not treat pre-existing transcript history as
+  // a live model proof: the seed owns historical model state and only a turn
+  // written after this generation's watcher/process boundary clears the stale
+  // fence. Adopt attaches to a live pane whose history IS current, so leave its
+  // floor unset. The tracker.reset() in stopBridgeWatcher clears this on teardown.
+  if (lastInitConfig?.cliId === 'claude-code' && !lastInitConfig?.adoptMode) {
+    modelFallbackTracker.advanceLiveProofFloor(Math.max(opts?.liveCliStartedAtMs ?? 0, Date.now()));
+  }
   bridgeJsonlPath = jsonlPath;
   bridgeJsonlDir = dirname(jsonlPath);
   bridgeCliPid = opts?.cliPid;

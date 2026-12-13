@@ -229,8 +229,8 @@ describe('Claude effort dropdown after restart (#5087)', () => {
       expect(tracker.observe([assistantEvent('claude-opus-4-6', 'a3')])).toBeNull();
     });
 
-    it('cutoff observe still folds pre-cutoff fallback records while gating history models', () => {
-      const cutoffMs = Date.parse('2026-04-01T10:00:30.000Z');
+    it('live-proof floor keeps deep records but rejects pre-floor / untimestamped models', () => {
+      const floorMs = Date.parse('2026-04-01T10:00:30.000Z');
       // A session-scoped switch record can sit beyond the bounded seed tail in a
       // long-lived transcript; narrowing the feed to live events alone would drop it.
       const deepRecord: TranscriptEvent = {
@@ -244,20 +244,43 @@ describe('Claude effort dropdown after restart (#5087)', () => {
         trigger: 'rate_limit',
       } as unknown as TranscriptEvent;
       const historyAssistant = assistantEvent('claude-sonnet-4-6', 'old-a', '2026-04-01T10:00:05.000Z');
+      // No timestamp: under a floor this must NOT be accepted as live proof.
+      const untimestampedAssistant = assistantEvent('claude-sonnet-4-6', 'no-ts');
 
       const tracker = new ClaudeModelFallbackTracker();
       tracker.bind(CLAUDE_SID);
-      const obs = tracker.observe([deepRecord, historyAssistant], { liveSinceCutoffMs: cutoffMs });
+      tracker.advanceLiveProofFloor(floorMs);
+      const obs = tracker.observe([deepRecord, historyAssistant, untimestampedAssistant]);
 
       // The record is recovered from history...
       expect(obs?.fallback).toMatchObject({ uuid: 'deep-rec-1', kind: 'unavailable' });
-      // ...but the pre-cutoff assistant model is not treated as live proof.
+      // ...but pre-floor and untimestamped assistant models are not live proof.
       expect(obs?.servingModel).toBeUndefined();
-      // The history model did not consume the one-shot: the first later live
-      // turn on the same model still ships once.
+
+      // The floor persists on the tracker: a truncation-driven offset-0 replay
+      // (a plain observe with no options) is gated the same way.
+      const shrinkReplay = tracker.observe([historyAssistant]);
+      expect(shrinkReplay).toBeNull();
+
+      // A genuine post-floor turn still ships once and clears the fence.
       expect(tracker.observe([assistantEvent('claude-sonnet-4-6', 'new-a', '2026-04-01T10:01:00.000Z')])).toEqual({
         claudeSessionId: CLAUDE_SID,
         servingModel: 'claude-sonnet-4-6',
+      });
+    });
+
+    it('advanceLiveProofFloor is monotonic and reset clears it', () => {
+      const tracker = new ClaudeModelFallbackTracker();
+      tracker.bind(CLAUDE_SID);
+      tracker.advanceLiveProofFloor(1000);
+      tracker.advanceLiveProofFloor(500); // lower bound ignored
+      // 900 <= 1000 floor -> excluded
+      expect(tracker.observe([assistantEvent('m', 'a', new Date(900).toISOString())])).toBeNull();
+      tracker.reset();
+      // reset drops the floor: the same event is now live.
+      expect(tracker.observe([assistantEvent('m', 'a', new Date(900).toISOString())])).toEqual({
+        claudeSessionId: CLAUDE_SID,
+        servingModel: 'm',
       });
     });
   });
@@ -418,10 +441,8 @@ describe('Claude effort dropdown after restart (#5087)', () => {
         expect(turn2Obs).toEqual({ claudeSessionId: CLAUDE_SID, servingModel: modelId });
         expect(patchSpy).toHaveBeenCalledTimes(1);
         expect(sessionReasoningControl(ds)).toMatchObject({ selected: 'high', pending: false });
-        expect(effortSelect.options).toContainEqual({
-          text: { tag: 'plain_text', content: '思考强度: 高' },
-          value: 'high',
-        });
+        // Assert the behavior (a high option exists and is selected), not the localized label.
+        expect(effortSelect.options?.some((o: any) => o?.value === 'high')).toBe(true);
 
         // ── Turn 3 (steady state on SAME model) must NOT spam model_fallback ─
         appendJsonl(userEvent('steady state turn', 'u3', '2026-04-01T10:02:00.000Z'));
@@ -437,7 +458,9 @@ describe('Claude effort dropdown after restart (#5087)', () => {
       appendJsonl(assistantEvent('claude-sonnet-4-6', 'a-hist', '2026-04-01T10:00:05.000Z'));
 
       const tracker = new ClaudeModelFallbackTracker();
-      const observedCalls: Array<{ events: TranscriptEvent[]; cutoff?: number }> = [];
+      const advanceSpy = vi.spyOn(tracker, 'advanceLiveProofFloor');
+      const observedBatches: TranscriptEvent[][] = [];
+      const observedResults: Array<ReturnType<ClaudeModelFallbackTracker['observe']>> = [];
       const scope: Record<string, any> = {
         bridgeJsonlPath: null,
         bridgeJsonlDir: null,
@@ -445,6 +468,8 @@ describe('Claude effort dropdown after restart (#5087)', () => {
         bridgeOffset: 0,
         bridgeWatcher: null,
         bridgeFallbackTimer: null,
+        bridgeLiveCliStartedAtMs: undefined,
+        modelFallbackTracker: tracker,
         recordBackgroundTranscriptRotation: () => {},
         bindModelRequestClockToTranscript: () => {},
         drainTranscript,
@@ -453,9 +478,9 @@ describe('Claude effort dropdown after restart (#5087)', () => {
         bridgeQueue: { absorb: () => {} },
         ingestClaudeSwitchLiveAndSettleUnreadTurn: () => {},
         seedModelFallbackFromTranscript: () => { tracker.seed(jsonlPath, CLAUDE_SID); },
-        observeModelFallbackEvents: (_path: string, events: TranscriptEvent[], options?: { liveSinceCutoffMs?: number }) => {
-          observedCalls.push({ events, cutoff: options?.liveSinceCutoffMs });
-          tracker.observe(events, options);
+        observeModelFallbackEvents: (_path: string, events: TranscriptEvent[]) => {
+          observedBatches.push(events);
+          observedResults.push(tracker.observe(events));
         },
         modelRequestClock: { observe: () => {} },
         bridgeRememberSessionIdForPath: () => {},
@@ -472,13 +497,14 @@ describe('Claude effort dropdown after restart (#5087)', () => {
       );
       bridgeApplyFingerprintSwitch(jsonlPath, 'switch_test', cutoffMs);
 
+      // The floor is raised to the cutoff (no precise CLI start in this harness).
+      expect(advanceSpy).toHaveBeenCalledWith(cutoffMs);
       // The whole drain is folded (so switch records beyond the seed bound are
-      // recovered) but the cutoff is passed through to gate serving models.
-      expect(observedCalls).toHaveLength(1);
-      expect(observedCalls[0].events).toHaveLength(2);
-      expect(observedCalls[0].cutoff).toBe(cutoffMs);
-      // The pre-cutoff historical model did NOT consume the one-shot: the first
-      // real post-cutoff live turn on the same model still emits once.
+      // recovered); the pre-cutoff model yields no live observation.
+      expect(observedBatches).toHaveLength(1);
+      expect(observedBatches[0]).toHaveLength(2);
+      expect(observedResults[0]).toBeNull();
+      // Therefore the first real post-cutoff live turn on the same model emits once.
       expect(tracker.observe([assistantEvent('claude-sonnet-4-6', 'a-live', '2026-04-01T10:01:00.000Z')])).toEqual({
         claudeSessionId: CLAUDE_SID,
         servingModel: 'claude-sonnet-4-6',
@@ -490,7 +516,8 @@ describe('Claude effort dropdown after restart (#5087)', () => {
       appendJsonl(assistantEvent('claude-sonnet-4-6', 'r-hist', '2026-04-01T10:00:05.000Z'));
 
       const tracker = new ClaudeModelFallbackTracker();
-      const observedCalls: Array<{ events: TranscriptEvent[]; cutoff?: number }> = [];
+      const advanceSpy = vi.spyOn(tracker, 'advanceLiveProofFloor');
+      const observedBatches: TranscriptEvent[][] = [];
       const scope: Record<string, any> = {
         bridgeJsonlPath: null,
         bridgeJsonlDir: tmpDir,
@@ -498,6 +525,8 @@ describe('Claude effort dropdown after restart (#5087)', () => {
         bridgeOffset: 0,
         bridgeWatcher: null,
         bridgeFallbackTimer: null,
+        bridgeLiveCliStartedAtMs: undefined,
+        modelFallbackTracker: tracker,
         recordBackgroundTranscriptRotation: () => {},
         bindModelRequestClockToTranscript: () => {},
         drainTranscript,
@@ -506,9 +535,9 @@ describe('Claude effort dropdown after restart (#5087)', () => {
         bridgeQueue: { absorb: () => {}, ingest: () => {} },
         ingestClaudeSwitchLiveAndSettleUnreadTurn: () => {},
         seedModelFallbackFromTranscript: () => { tracker.seed(jsonlPath, CLAUDE_SID); },
-        observeModelFallbackEvents: (_path: string, events: TranscriptEvent[], options?: { liveSinceCutoffMs?: number }) => {
-          observedCalls.push({ events, cutoff: options?.liveSinceCutoffMs });
-          tracker.observe(events, options);
+        observeModelFallbackEvents: (_path: string, events: TranscriptEvent[]) => {
+          observedBatches.push(events);
+          tracker.observe(events);
         },
         modelRequestClock: { observe: () => {} },
         bridgeRememberSessionIdForPath: () => {},
@@ -534,10 +563,10 @@ describe('Claude effort dropdown after restart (#5087)', () => {
       );
       performRotationSwitch(jsonlPath, cutoffMs, 'switch_test');
 
-      // Same contract as the fingerprint switch: full drain + cutoff passed.
-      expect(observedCalls).toHaveLength(1);
-      expect(observedCalls[0].events).toHaveLength(1);
-      expect(observedCalls[0].cutoff).toBe(cutoffMs);
+      // Same contract as the fingerprint switch: floor raised and full drain folded.
+      expect(advanceSpy).toHaveBeenCalledWith(cutoffMs);
+      expect(observedBatches).toHaveLength(1);
+      expect(observedBatches[0]).toHaveLength(1);
       // Pre-cutoff history model did not consume the one-shot; the first live
       // post-cutoff turn on the same model still emits once.
       expect(tracker.observe([assistantEvent('claude-sonnet-4-6', 'r-live', '2026-04-01T10:01:00.000Z')])).toEqual({
@@ -545,5 +574,82 @@ describe('Claude effort dropdown after restart (#5087)', () => {
         servingModel: 'claude-sonnet-4-6',
       });
     });
+  });
+});
+
+describe('PR #5175 review edge regressions (generation/session/floor)', () => {
+  function makeHandler(names: string[], scope: Record<string, any>) {
+    const worker: any = { killed: false, send: vi.fn() };
+    const ds: any = scope.ds;
+    ds.worker = worker;
+    ds.workerGeneration = 1;
+    ds.session.workerGeneration = 1;
+    return { worker, handle: loadWorkerPoolMessageHandlers(names, { worker, workerGeneration: 1, ...scope }), ds };
+  }
+
+  it('P2-4: a live proof for spawn G before its late attestation must not be re-armed', () => {
+    const ds: any = {
+      larkAppId: APP_ID, chatId: 'oc', session: { sessionId: 's', cliSessionId: CLAUDE_SID, workerGeneration: 1 },
+      activeModel: 'claude-sonnet-4-6', statuslineActiveModelStale: false,
+      localProcessAttestation: { cliSpawnGeneration: 1 },
+    };
+    const { handle } = makeHandler(['local_process_attestation', 'model_fallback'], {
+      ds, effectiveCliId: 'claude-code',
+      resolveStaleWindowLaunchModel, mergeModelFallbackObservation, normalizeClaudeModelId: (m: string) => m,
+      applyClaudeEffortObservation, persistStreamCardState: () => {}, scheduleActiveRuntimePatch: vi.fn(),
+      sessionStore: { updateSession: vi.fn() }, config: { terminalEffortWriteback: false },
+    });
+
+    // Live proof for generation 2 arrives while the daemon still holds gen 1 attestation.
+    handle({ type: 'model_fallback', claudeSessionId: CLAUDE_SID, servingModel: 'claude-sonnet-4-6', cliSpawnGeneration: 2 });
+    expect(ds.statuslineActiveModelStale).toBe(false);
+
+    // The delayed gen-2 attestation lands: must NOT re-arm the fence.
+    handle({ type: 'local_process_attestation', backendType: 'tmux', cliSpawnGeneration: 2 });
+    expect(ds.statuslineActiveModelStale).toBe(false);
+
+    // A genuinely newer generation with no live proof still arms.
+    handle({ type: 'local_process_attestation', backendType: 'tmux', cliSpawnGeneration: 3 });
+    expect(ds.statuslineActiveModelStale).toBe(true);
+  });
+
+  it('P2-3: a native episode change drops the previous session cached effort', () => {
+    const ds: any = {
+      session: { cliSessionId: 'old-sid', workerGeneration: 1, pendingForkSession: undefined, titleSource: 'cli' },
+      activeReasoningEffort: 'high',
+    };
+    const handle = loadWorkerPoolMessageHandlers(['cli_session_id'], {
+      ds, effectiveCliId: 'claude-code', isLocalCliOpenReady: () => false,
+      sessionStore: { updateSession: vi.fn() }, recordOwnershipForDaemonSession: vi.fn(),
+      noteProjectAssociationChanged: vi.fn(), managedAuxUiSuppressed: () => true,
+      syncAntigravityGroupTitle: vi.fn(), cliAutoTitlePoller: { trigger: vi.fn() },
+      scheduleStreamingCardTitlePatch: vi.fn(),
+    });
+
+    handle({ type: 'cli_session_id', cliSessionId: 'new-sid' });
+    expect(ds.session.cliSessionId).toBe('new-sid');
+    expect(ds.activeReasoningEffort).toBeUndefined();
+
+    // Same-id refresh is not an episode change: a fresh observation is retained.
+    ds.activeReasoningEffort = 'high';
+    handle({ type: 'cli_session_id', cliSessionId: 'new-sid' });
+    expect(ds.activeReasoningEffort).toBe('high');
+  });
+
+  it('real observeModelFallbackEvents wrapper binds the session and forwards events to the tracker', () => {
+    const observe = vi.fn(() => null);
+    const tracker: any = { boundClaudeSessionId: CLAUDE_SID, observe, bind: vi.fn(() => false) };
+    const report = vi.fn();
+    const fn = loadWorkerFunction<(p: string, e: TranscriptEvent[]) => void>('observeModelFallbackEvents', {
+      lastInitConfig: { cliId: 'claude-code' },
+      modelFallbackTracker: tracker,
+      sessionIdFromJsonlPath: () => CLAUDE_SID,
+      reportModelFallbackObservation: report,
+      bridgeJsonlPath: `/data/${CLAUDE_SID}.jsonl`,
+    });
+    const events = [assistantEvent('claude-sonnet-4-6', 'x1', '2026-04-01T10:01:00.000Z')];
+    fn(`/data/${CLAUDE_SID}.jsonl`, events);
+    expect(observe).toHaveBeenCalledExactlyOnceWith(events);
+    expect(report).toHaveBeenCalledWith(null);
   });
 });

@@ -33176,10 +33176,19 @@ function setupWorkerHandlers(
           restoreLaunchFence();
         } else {
           if (isFreshSpawn) {
-            // A fresh CLI process (including the first spawn of a replacement
-            // worker) commits its generation and invalidates the pre-spawn
-            // activeModel. Repeated attestations for the same spawn do not.
-            ds.statuslineActiveModelStale = true;
+            // A live model proof for THIS spawn may already have arrived before
+            // a delayed attestation (native-relay / zellij async PID discovery).
+            // Re-arming stale here would leave the dropdown empty until a later
+            // model change even though the current process was already proven.
+            const alreadyProvenForSpawn = msg.cliSpawnGeneration !== undefined
+              && ds.modelLiveProofWorkerGeneration === workerGeneration
+              && ds.modelLiveProofSpawnGeneration === msg.cliSpawnGeneration;
+            if (!alreadyProvenForSpawn) {
+              // A fresh CLI process (including the first spawn of a replacement
+              // worker) commits its generation and invalidates the pre-spawn
+              // activeModel. Repeated attestations for the same spawn do not.
+              ds.statuslineActiveModelStale = true;
+            }
             delete ds.statuslineLaunchFenceRollback;
           } else {
             // A same-generation attestation can be the reconciliation of a
@@ -34509,6 +34518,14 @@ function setupWorkerHandlers(
         if (nativeEpisodeChanged) {
           ds.qoderLiveUsage = undefined;
           clearQoderLiveMetadata(ds);
+          if (effectiveCliId === 'claude-code') {
+            // A /clear or /resume onto another native conversation is a new
+            // effort episode. The previous episode's observed effort must not
+            // render as the new session's confirmed selection until a
+            // session-matched claude_effort observation arrives; a model proof
+            // for the new session does not prove its effort.
+            ds.activeReasoningEffort = undefined;
+          }
         }
         ds.session.cliSessionId = msg.cliSessionId;
         try {
@@ -34963,6 +34980,12 @@ function setupWorkerHandlers(
             }
             ds.activeModelFromSeed = false;
             ds.statuslineActiveModelStale = false;
+            // Correlate this live proof with its spawn so a late attestation
+            // for the same generation does not re-arm the fence (P2-4).
+            if (typeof msg.cliSpawnGeneration === 'number') {
+              ds.modelLiveProofWorkerGeneration = workerGeneration;
+              ds.modelLiveProofSpawnGeneration = msg.cliSpawnGeneration;
+            }
             if (ds.activeModel !== servingModel) {
               ds.activeModel = servingModel;
               runtimeChanged = true;

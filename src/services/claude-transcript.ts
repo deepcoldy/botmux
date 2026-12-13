@@ -502,9 +502,23 @@ export class ClaudeModelFallbackTracker {
    *  the same model must still ship once (non-seeded) to clear the stale fence,
    *  while subsequent live turns and repeated seeds remain deduplicated. */
   private reportedServingModelFromSeed = false;
+  /** Earliest event timestamp (ms) that may count as a genuine LIVE model
+   *  proof for the current bridge generation. Set at watcher start / jsonl
+   *  switches from the stronger of the mark cutoff and the current CLI process
+   *  start. Persisted across drains so a truncation-triggered offset-0 re-read
+   *  cannot feed pre-floor history back as a non-seeded proof. `undefined` = no
+   *  floor (fresh tracker / adopt), in which case every observed event is live. */
+  private liveProofFloorMs: number | undefined;
 
   get boundClaudeSessionId(): string {
     return this.claudeSessionId;
+  }
+
+  /** Raise the live-proof floor to at least `floorMs` (monotonic within a
+   *  generation). A lower/undefined value is ignored. */
+  advanceLiveProofFloor(floorMs: number | undefined): void {
+    if (typeof floorMs !== 'number' || !Number.isFinite(floorMs)) return;
+    this.liveProofFloorMs = Math.max(this.liveProofFloorMs ?? -Infinity, floorMs);
   }
 
   /** Bind to `claudeSessionId`, returning true when that was a SWITCH. A
@@ -528,6 +542,7 @@ export class ClaudeModelFallbackTracker {
     this.seenUuids.clear();
     this.reportedServingModel = undefined;
     this.reportedServingModelFromSeed = false;
+    this.liveProofFloorMs = undefined;
   }
 
   /** Fold newly-drained events in, newest last, and return what the daemon has
@@ -540,19 +555,17 @@ export class ClaudeModelFallbackTracker {
    *  Whatever the batch holds, the NEWEST session-scoped record in it decides:
    *  an older one is only reported when no newer record follows it here.
    *
-   *  `liveSinceCutoffMs` is used at a jsonl switch: the whole drained file is
-   *  folded (so switch records beyond the bounded seed tail are still recovered
-   *  and the newest-record decision stays correct), but assistant models at or
-   *  before the cutoff are HISTORY and must not act as the non-seeded live
-   *  confirmation that clears the restart stale fence. Events without a usable
-   *  timestamp count as live, matching {@link splitTranscriptEventsByCutoff}. */
-  observe(
-    events: readonly TranscriptEvent[],
-    options?: { liveSinceCutoffMs?: number },
-  ): ModelFallbackObservation | null {
+   *  `liveProofFloorMs` (see {@link advanceLiveProofFloor}) is used at a jsonl
+   *  switch / restart: the whole drained file is folded (so switch records
+   *  beyond the bounded seed tail are still recovered and the newest-record
+   *  decision stays correct), but assistant models at or before the floor are
+   *  HISTORY and must not act as the non-seeded live confirmation that clears
+   *  the restart stale fence. Under a floor, events without a usable timestamp
+   *  also cannot prove liveness (fail closed); without a floor every event is
+   *  live, matching the default tail-drain path. */
+  observe(events: readonly TranscriptEvent[]): ModelFallbackObservation | null {
     let fallback: ClaudeModelFallbackRecord | null | undefined;
     let servingModel: string | undefined;
-    const cutoffMs = options?.liveSinceCutoffMs;
     for (const ev of events) {
       const rec = parseClaudeModelFallbackEvent(ev);
       if (rec) {
@@ -581,23 +594,26 @@ export class ClaudeModelFallbackTracker {
         continue;
       }
       const serving = servingModelFromAssistantEvent(ev);
-      // At a switch cutoff, pre-cutoff assistant replies are history: they
-      // must not be folded as a live (non-seeded) confirmation of the restart
-      // fence. Switch records above are still processed regardless of cutoff.
-      if (serving && this.isLiveServingEvent(ev, cutoffMs)) servingModel = serving;
+      // Under a live-proof floor (restart/switch generation), pre-floor assistant
+      // replies are history and must not be folded as a live (non-seeded)
+      // confirmation of the stale fence. Switch records above are still processed
+      // regardless of the floor.
+      if (serving && this.isLiveServingEvent(ev)) servingModel = serving;
     }
     return this.report(fallback, servingModel, false);
   }
 
-  /** Whether an assistant event is post-cutoff LIVE evidence. Without a cutoff
-   *  every event is live (the default ingest path). With one, the rule mirrors
-   *  {@link splitTranscriptEventsByCutoff}: a finite timestamp <= cutoff is
-   *  history; a missing/unparseable timestamp or a later time is live. */
-  private isLiveServingEvent(ev: TranscriptEvent, cutoffMs: number | undefined): boolean {
-    if (cutoffMs === undefined) return true;
-    if (typeof ev.timestamp !== 'string') return true;
+  /** Whether an assistant event is post-floor LIVE evidence. With no floor set
+   *  every event is live (the default tail-drain / adopt path). With a floor,
+   *  the event must carry a finite timestamp strictly after it; a missing or
+   *  unparseable timestamp fails closed because it cannot prove the current
+   *  process answered. */
+  private isLiveServingEvent(ev: TranscriptEvent): boolean {
+    const floorMs = this.liveProofFloorMs;
+    if (floorMs === undefined) return true;
+    if (typeof ev.timestamp !== 'string') return false;
     const ms = Date.parse(ev.timestamp);
-    return !Number.isFinite(ms) || ms > cutoffMs;
+    return Number.isFinite(ms) && ms > floorMs;
   }
 
   /** Bind to `claudeSessionId` and report what the transcript tail can show
