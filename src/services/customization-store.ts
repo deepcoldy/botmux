@@ -436,10 +436,11 @@ function recoverInterruptedSkillsSwap(root: string): void {
   if (!existsSync(markerPath)) {
     // No transaction marker: a backup can only be a stale leftover from a
     // committed rollback whose cleanup failed (marker cleared after commit).
-    // Remove it; never restore it.
-    if (existsSync(backup)) {
-      try { rmSync(backup, { recursive: true, force: true }); } catch { /* retry next time */ }
-    }
+    // It must be removed BEFORE any new transaction publishes a marker, or a
+    // later interrupted rollback could mistake this unrelated backup for its
+    // own old bodies. Removal is strict: a failure aborts the mutation rather
+    // than proceeding into an ambiguous state.
+    if (existsSync(backup)) rmSync(backup, { recursive: true, force: true });
     return;
   }
 

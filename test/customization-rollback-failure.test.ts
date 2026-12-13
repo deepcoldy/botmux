@@ -591,4 +591,38 @@ describe('rollbackToSnapshot failure atomicity (full history, oldest target)', (
     expect(readCustomizationState().promptOverrides?.zh?.['ai.routing.intro']).toBe('W2');
     expect(existsSync(join(root, 'skills-swap.json'))).toBe(false);
   });
+
+  it('aborts before a new transaction when a marker-less stale backup cannot be removed', () => {
+    // A stale backup from a committed rollback whose cleanup failed, with no marker.
+    setSkillOverrideBody(name1, 'B1');
+    const root = customizationsRoot();
+    mkdirSync(join(root, 'skills.pre-rollback'), { recursive: true });
+    writeFileSync(join(root, 'skills.pre-rollback', `${name1}.md`), 'OLD-STALE');
+    expect(existsSync(join(root, 'skills-swap.json'))).toBe(false);
+
+    const realRm = fs.rmSync;
+    let staleRmFired = false;
+    const rmSpy = vi.spyOn(fs, 'rmSync').mockImplementation(((p: unknown, opts: unknown) => {
+      if (!staleRmFired && String(p).endsWith('skills.pre-rollback')) {
+        staleRmFired = true;
+        throw Object.assign(new Error('stale backup rm EIO'), { code: 'EIO' });
+      }
+      return realRm(p as string, opts as any);
+    }) as typeof fs.rmSync);
+
+    // Recovery must fail closed rather than swallow the cleanup error and proceed.
+    expect(() => setPromptOverride('zh', 'ai.routing.intro', 'C1')).toThrow(/stale backup rm EIO/);
+    rmSpy.mockRestore();
+    invalidateCustomizationCache();
+    // The mutation did not commit and no new transaction marker was published.
+    expect(readCustomizationState().promptOverrides?.zh?.['ai.routing.intro']).not.toBe('C1');
+    expect(existsSync(join(root, 'skills-swap.json'))).toBe(false);
+    expect(existsSync(join(root, 'skills.pre-rollback'))).toBe(true);
+
+    // Healthy retry removes the stale backup and the write proceeds.
+    expect(() => setPromptOverride('zh', 'ai.routing.intro', 'C1')).not.toThrow();
+    invalidateCustomizationCache();
+    expect(readCustomizationState().promptOverrides?.zh?.['ai.routing.intro']).toBe('C1');
+    expect(existsSync(join(root, 'skills.pre-rollback'))).toBe(false);
+  });
 });
