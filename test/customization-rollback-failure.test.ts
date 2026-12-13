@@ -625,4 +625,31 @@ describe('rollbackToSnapshot failure atomicity (full history, oldest target)', (
     expect(readCustomizationState().promptOverrides?.zh?.['ai.routing.intro']).toBe('C1');
     expect(existsSync(join(root, 'skills.pre-rollback'))).toBe(false);
   });
+
+  it('keeps an intact live directory when recovery stops before the first rename and undo is partial', () => {
+    // Complete current live bodies B1/B2.
+    setSkillOverrideBody(name1, 'B1');
+    setSkillOverrideBody(name2, 'B2');
+    const root = customizationsRoot();
+
+    // Simulate the crash window "marker written, before the first rename":
+    // no backup exists, but the best-effort undo snapshot is incomplete
+    // (only name1 was copied).
+    const undoId = 'snap_partialundo';
+    const undoSkills = join(root, 'history', undoId, 'skills');
+    mkdirSync(undoSkills, { recursive: true });
+    writeFileSync(join(undoSkills, `${name1}.md`), 'B1'); // intentionally no name2
+    writeFileSync(join(root, 'skills-swap.json'), JSON.stringify({
+      tx: 'tx-crash-prepare', targetId: 'snap_target', undoId, hadLive: true, phase: 'prepared',
+    }));
+
+    // The next write's recovery must NOT delete the complete live and overwrite
+    // it with the partial undo; it should keep B1/B2 and clear the marker.
+    expect(() => setPromptOverride('zh', 'ai.routing.intro', 'after-crash')).not.toThrow();
+    invalidateCustomizationCache();
+    expect(readSkillOverrideBody(name1)).toBe('B1');
+    expect(readSkillOverrideBody(name2)).toBe('B2');
+    expect(existsSync(join(root, 'skills-swap.json'))).toBe(false);
+    expect(readCustomizationState().promptOverrides?.zh?.['ai.routing.intro']).toBe('after-crash');
+  });
 });

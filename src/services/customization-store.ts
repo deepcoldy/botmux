@@ -362,11 +362,17 @@ const SKILLS_BACKUP_DIRNAME = 'skills.pre-rollback';
  *  state.json atomically at commit, so recovery can tell a committed rollback
  *  from an interrupted one even if the marker record lagged. */
 const SKILLS_SWAP_MARKER = 'skills-swap.json';
+/** Swap phases. `prepared` = marker written before any rename; `moved` = the
+ *  complete live dir was atomically renamed to backup; `activated` = the
+ *  staged target was renamed into live. Phase updates are best-effort and may
+ *  lag, so recovery always cross-checks the actual directories. */
+type SkillsSwapPhase = 'prepared' | 'moved' | 'activated';
 interface SkillsSwapMarker {
   tx: string;
   targetId: string;
   undoId?: string;
   hadLive: boolean;
+  phase?: SkillsSwapPhase;
 }
 function skillsBackupDir(root: string): string {
   return join(root, SKILLS_BACKUP_DIRNAME);
@@ -377,13 +383,20 @@ function skillsSwapMarkerPath(root: string): string {
 function writeSkillsSwapMarker(root: string, marker: SkillsSwapMarker): void {
   atomicWriteFileSync(skillsSwapMarkerPath(root), JSON.stringify(marker) + '\n');
 }
+function updateSkillsSwapPhase(root: string, marker: SkillsSwapMarker, phase: SkillsSwapPhase): void {
+  try {
+    writeSkillsSwapMarker(root, { ...marker, phase });
+  } catch {
+    // A stale earlier phase is conservative; directory presence is authoritative.
+  }
+}
 function readSkillsSwapMarker(root: string): SkillsSwapMarker | undefined {
   const fp = skillsSwapMarkerPath(root);
   if (!existsSync(fp)) return undefined;
   try {
     const parsed = JSON.parse(readFileSync(fp, 'utf-8')) as Partial<SkillsSwapMarker>;
     if (typeof parsed.tx !== 'string' || typeof parsed.targetId !== 'string' || typeof parsed.hadLive !== 'boolean') return undefined;
-    return { tx: parsed.tx, targetId: parsed.targetId, undoId: parsed.undoId, hadLive: parsed.hadLive };
+    return { tx: parsed.tx, targetId: parsed.targetId, undoId: parsed.undoId, hadLive: parsed.hadLive, phase: parsed.phase };
   } catch {
     return undefined;
   }
@@ -398,29 +411,39 @@ function removeSkillsSwapMarkerRequired(root: string): void {
   rmSync(skillsSwapMarkerPath(root), { force: true });
 }
 
-/** Restore the pre-rollback bodies after a rollback that did NOT commit. Uses
- *  the moved-aside backup first, then the captured undo snapshot. */
-function restorePreviousBodies(root: string, marker: SkillsSwapMarker): void {
+/** Resolve an uncommitted swap from the authoritative on-disk directories.
+ *
+ *  The backup is created by an atomic rename of the ENTIRE live directory, so
+ *  when it exists it is the complete previous body set and must be restored.
+ *  When there is no backup but a live directory exists, the move never
+ *  completed (or an in-process restore already put the complete old dir back);
+ *  we must NOT delete that live or overwrite it with the best-effort, possibly
+ *  partial undo snapshot. Returns a short action label for diagnostics. Throws
+ *  only when a previously-present live is gone together with its backup, an
+ *  unrecoverable loss that requires fail-closed preservation. */
+function resolveUncommittedSwap(root: string, marker: SkillsSwapMarker): string {
   const skills = skillsDir(root);
   const backup = skillsBackupDir(root);
-  if (existsSync(backup)) {
-    // Backup is the authoritative old copy; any live dir is the uncommitted
-    // activated target and must be replaced.
-    if (existsSync(skills)) rmSync(skills, { recursive: true, force: true });
+  const liveExists = existsSync(skills);
+  const backupExists = existsSync(backup);
+
+  if (backupExists) {
+    if (liveExists) rmSync(skills, { recursive: true, force: true });
     renameSync(backup, skills);
-    return;
+    return 'restored-backup';
   }
-  if (marker.hadLive) {
-    const undoSkills = marker.undoId ? join(snapshotDir(root, marker.undoId), 'skills') : undefined;
-    if (undoSkills && existsSync(undoSkills)) {
-      if (existsSync(skills)) rmSync(skills, { recursive: true, force: true });
-      cpSync(undoSkills, skills, { recursive: true });
-      return;
-    }
-    throw new Error('skills_restore_source_missing');
+  if (liveExists) {
+    // No backup: activation/move did not leave an authoritative replacement,
+    // so the existing live is the intact previous content. Keep it.
+    return 'kept-intact-live';
   }
-  // Prior state had no live skills dir; remove any uncommitted activated dir.
-  if (existsSync(skills)) rmSync(skills, { recursive: true, force: true });
+  if (!marker.hadLive) {
+    // The previous state had no live skills directory; absent is correct.
+    return 'absent-as-expected';
+  }
+  // had live but neither live nor backup remains: cannot recover reliably
+  // (the captured undo copy is best-effort and may be incomplete). Fail closed.
+  throw new Error('skills_restore_source_missing');
 }
 
 /** Reconcile a body swap left by an interrupted/failed rollback. Runs under the
@@ -463,11 +486,12 @@ function recoverInterruptedSkillsSwap(root: string): void {
     return;
   }
 
-  // State was successfully read but never committed this transaction: restore
-  // the previous bodies, then remove the marker. Marker removal is strict: if
-  // it fails the mutation must not proceed, or the next lock entry would
+  // State was successfully read but never committed this transaction: resolve
+  // the bodies from the authoritative directories (never overwrite an intact
+  // live with a partial undo), then remove the marker. Marker removal is strict:
+  // if it fails the mutation must not proceed, or the next lock entry would
   // re-resolve and overwrite whatever this mutation writes.
-  restorePreviousBodies(root, marker);
+  resolveUncommittedSwap(root, marker);
   removeSkillsSwapMarkerRequired(root);
 }
 
@@ -845,7 +869,8 @@ export function rollbackToSnapshot(id: string, scope: CustomizationScope = DEFAU
     // whether the state commit landed even across a crash.
     const tx = `rollback_${randomUUID().replace(/-/g, '')}`;
     const hadLive = existsSync(skillsDir(root));
-    writeSkillsSwapMarker(root, { tx, targetId: id, undoId, hadLive });
+    const marker: SkillsSwapMarker = { tx, targetId: id, undoId, hadLive, phase: 'prepared' };
+    writeSkillsSwapMarker(root, marker);
 
     // Swap via two renames. Moving the live directory aside first means a
     // failed activation can rename it back instead of leaving bodies deleted.
@@ -855,8 +880,12 @@ export function rollbackToSnapshot(id: string, scope: CustomizationScope = DEFAU
       if (existsSync(skillsDir(root))) {
         renameSync(skillsDir(root), backup);
         movedCurrent = true;
+        updateSkillsSwapPhase(root, marker, 'moved');
       }
-      if (hasBodies) renameSync(staged, skillsDir(root));
+      if (hasBodies) {
+        renameSync(staged, skillsDir(root));
+        updateSkillsSwapPhase(root, marker, 'activated');
+      }
     } catch (err) {
       // Restore the previous bodies. Only when that is confirmed may we drop
       // the unindexed undo directory and the marker; otherwise leave both so
