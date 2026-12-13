@@ -406,7 +406,7 @@ export async function handleDaemonProxyRoute(
   return false;
 }
 
-/** Owner-only surface. Construct trusted identity headers from authenticated Dashboard state. */
+/** Construct trusted identity headers from authenticated Dashboard state. */
 export async function handleOncallImprovementProxy(
   req: IncomingMessage, res: ServerResponse, url: URL, deps: DaemonProxyDeps,
   identity: DashboardRequestIdentity | null, csrfTokens: ControlCsrfTokens,
@@ -424,11 +424,13 @@ export async function handleOncallImprovementProxy(
     jsonRes(res, 403, { ok: false, error: 'owner_required' });
     return true;
   }
-  const browserId = req.headers['x-botmux-oncall-browser'];
+  // Only self-improvement requires a paired browser or a Feishu principal.
+  const traces = action === 'traces';
+  const browserId = traces ? undefined : req.headers['x-botmux-oncall-browser'];
   const proof = identity.kind === 'legacy-dashboard' && typeof browserId === 'string' && /^[a-f0-9]{32}$/i.test(browserId)
     ? createHash('sha256').update(JSON.stringify([identity.authSessionId, browserId])).digest('hex') : undefined;
-  const principal = identity.principalUnionId;
-  if (!principal && !proof) {
+  const principal = traces ? undefined : identity.principalUnionId;
+  if (!traces && !principal && !proof) {
     jsonRes(res, 403, { ok: false, error: 'owner_required' });
     return true;
   }
@@ -448,8 +450,8 @@ export async function handleOncallImprovementProxy(
     const guard = guardControlRequest({ headers: req.headers, authSessionId: identity.authSessionId, tokens: csrfTokens });
     if (!guard.ok) {
       // An open local dashboard can outlive the in-memory token table. Only a
-      // same-origin, opted-in manager may renew. Never forward this request.
-      const renew = personal && guard.error === 'control_csrf_invalid' && req.headers['x-botmux-csrf'];
+      // same-origin, authorized manager may renew. Never forward this request.
+      const renew = (personal || traces) && guard.error === 'control_csrf_invalid' && req.headers['x-botmux-csrf'];
       res.setHeader('cache-control', 'no-store');
       jsonRes(res, guard.status, { ok: false, error: guard.error,
         ...(renew ? { renewedCsrf: csrfTokens.mint(identity.authSessionId) } : {}) });
@@ -479,7 +481,8 @@ export async function handleOncallImprovementProxy(
   const response = await deps.proxyToDaemon(appId, '/api/oncall-self-improvement' + (action ? `/${action}` : '') + query, {
     method, body, headers: { 'content-type': 'application/json', ...(principal ? { 'x-botmux-oncall-owner-union': principal } : {}),
       ...(proof ? { 'x-botmux-oncall-browser-proof': proof } : {}),
-      ...(personal ? { 'x-botmux-oncall-personal-app': appId } : {}) },
+      ...(personal ? { 'x-botmux-oncall-personal-app': appId } : {}),
+      ...(traces ? { 'x-botmux-oncall-trace-app': appId } : {}) },
   });
   res.writeHead(response.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
   res.end(await response.text());

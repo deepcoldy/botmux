@@ -134,8 +134,8 @@ const failureReasons: Record<string, [zh: string, en: string]> = {
     '隔离模式读不到可用的 CLI 登录凭据。',
     'Isolated mode could not find a usable CLI login.'],
   isolated_cli_unavailable: [
-    '本机找不到隔离模式需要的 CLI 或 bwrap。',
-    'The CLI or bwrap needed by isolated mode is not available on this machine.'],
+    '本机找不到隔离模式需要的 CLI 或系统沙箱。',
+    'The CLI or system sandbox needed by isolated mode is not available on this machine.'],
   isolated_cli_failed: ['隔离 CLI 执行异常退出。', 'The isolated CLI exited unexpectedly.'],
   isolated_cli_file_unsupported: ['CLI 凭据文件格式不受支持或超出大小限制。', 'The CLI credential file is unsupported or too large.'],
 };
