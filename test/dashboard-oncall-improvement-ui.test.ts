@@ -35,7 +35,6 @@ it('loads groups on demand and binds only the chosen bot and chat after confirma
   });
   vi.stubGlobal('fetch', fetcher);
   const review: OncallReviewPanel = {
-    browser: '1'.repeat(32),
     view: null, editor: null, history: null, run: vi.fn(), pendingCount: 0, notice: '', busy: false, running: false, runNotice: '', accessNeeded: false, accessReason: '',
     loading: false, runReason: 'disabled', saved: null, schedule: '', preview: vi.fn(), firstPage: vi.fn(), proposalLabel: vi.fn(),
   };
@@ -71,7 +70,6 @@ it('falls back for prototype-key run states instead of indexing Object.prototype
   };
   for (const state of ['constructor', '__proto__', 'future_state']) {
     const review: OncallReviewPanel = {
-      browser: '1'.repeat(32),
       view: { proposals: [], run: { id: 'run-1', state, startedAt: 1796731900000 } } as OncallReviewPanel['view'],
       editor: null, history: null, run: vi.fn(), pendingCount: 0, notice: '', busy: false, running: false, runNotice: '',
       accessNeeded: false, accessReason: '', loading: false, runReason: 'disabled', saved: null, schedule: '',
@@ -88,6 +86,34 @@ it('falls back for prototype-key run states instead of indexing Object.prototype
     expect(text).toContain(t('botDefaults.oncallImproveRunResult', { state }));
     await act(async () => renderer?.unmount());
   }
+});
+
+it('keeps the trace tab independent of self-improvement authorization', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const value = { ...bot, oncallChatCount: 1, defaultOncall: { ...bot.defaultOncall!, traceDir: '/fixture' } };
+  const review: OncallReviewPanel = {
+    view: null, editor: null, history: null, run: vi.fn(), pendingCount: 0, notice: '', busy: false, running: false, runNotice: '',
+    accessNeeded: true, accessReason: 'Missing review authorization', loading: false, runReason: 'Owner required',
+    saved: null, schedule: '', preview: vi.fn(), firstPage: vi.fn(), proposalLabel: vi.fn(),
+  };
+  const fetcher = vi.fn(async () => Response.json({ error: 'owner_required' }, { status: 403 }));
+  vi.stubGlobal('fetch', fetcher);
+  const render = (panel: OncallReviewPanel) => createElement(OncallWorkbench, {
+    bot: value, review: panel, active: true, filtering: false, onClear: vi.fn(), onAdjustDirectory: vi.fn(),
+    children: page => page === 'traces' && createElement(TraceViewer, {
+      bot: value, active: true, expand: false, setup: vi.fn(), children: () => null,
+    }),
+  });
+  await act(async () => { mounted = TestRenderer.create(render(review)); });
+  const root = mounted!.root;
+  const configure = () => root.findAllByType('button').filter(button => button.children.includes(t('oncallBoard.configure')));
+  expect(configure()).toHaveLength(1);
+  await act(async () => root.findByProps({ 'data-oncall-page': 'traces' }).props.onClick());
+  expect(configure()).toHaveLength(0);
+  expect(root.findByProps({ role: 'alert' }).children).toEqual([t('ocTrace.owner')]);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  await act(async () => mounted!.update(render({ ...review, accessNeeded: false, runReason: '' })));
+  expect(root.findByProps({ 'data-action': 'oncall-run' }).props.disabled).toBe(false);
 });
 
 it('shows the trace field only in Oncall mode and saves the generated sibling directory', async () => {
@@ -131,7 +157,6 @@ it('shows the trace field only in Oncall mode and saves the generated sibling di
 
 it('edits recording in the trace list without resubmitting the bot working directory', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-  const browser = '1'.repeat(32);
   const settings = { enabled: true, workingDir: '/repo', traceDir: '/custom' };
   const value = { ...bot, defaultOncall: settings };
   const saved = vi.fn();
@@ -140,8 +165,8 @@ it('edits recording in the trace list without resubmitting the bot working direc
     : { ok: true, rows: [], bytes: 0 }));
   vi.stubGlobal('fetch', fetcher);
   await act(async () => { mounted = TestRenderer.create(createElement(TraceViewer, {
-    bot: value, browser, active: true, expand: false, setup: vi.fn(),
-    children: () => createElement(TraceSettings, { bot: value, browser, saved }),
+    bot: value, active: true, expand: false, setup: vi.fn(),
+    children: () => createElement(TraceSettings, { bot: value, saved }),
   })); });
   const root = mounted!.root;
   expect(root.findByProps({ id: 'oc-record-settings' }).props.hidden).toBe(true);
@@ -152,6 +177,7 @@ it('edits recording in the trace list without resubmitting the bot working direc
   await act(async () => root.findByProps({ 'data-input': 'oncallTraceBytedcli' }).props.onChange({ currentTarget: { checked: true } }));
   await act(async () => root.findByProps({ 'data-action': 'save-traces' }).props.onClick());
   expect(fetcher).toHaveBeenCalledTimes(2);
+  for (const [, init] of fetcher.mock.calls) expect(new Headers(init.headers).has('x-botmux-oncall-browser')).toBe(false);
   expect(fetcher.mock.calls[1][0]).toBe('/api/bots/cli_fixture/oncall-self-improvement/traces');
   expect(JSON.parse(String(fetcher.mock.calls[1][1].body))).toEqual({ traceDir: '/repo-oncall-trace', days: 0, confirmExpiry: false, traceBytedcli: true });
   expect(saved).toHaveBeenCalledWith(expect.objectContaining({ traceDir: '/repo-oncall-trace' }));
@@ -1137,7 +1163,7 @@ it.each(['legacy', 'open', 'diagnosed'])('separates original input, observations
   });
   await act(async () => { mounted = TestRenderer.create(createElement(TraceViewer, {
     bot: { ...bot, defaultOncall: { enabled: true, workingDir: '/work', traceDir: '/work/trace' } },
-    browser: '1'.repeat(32), active: true, expand: false, setup: vi.fn(), children: () => null,
+    active: true, expand: false, setup: vi.fn(), children: () => null,
   })); });
   const root = mounted!.root;
   const entry = root.findByProps({ className: 'oc-session' });
