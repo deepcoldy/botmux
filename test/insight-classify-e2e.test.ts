@@ -384,4 +384,24 @@ describe('insight classification end-to-end transcript replay', () => {
     expect(isInteractiveWaitTool('write_stdin')).toBe(false);
     expect(isInteractiveWaitTool('exec_command')).toBe(false);
   });
+
+  it('classifies every Task bookkeeping spelling (camelCase and snake_case) as discuss', () => {
+    // The classifier normalizes CamelCase by lowercasing with no separator, so the
+    // PascalCase and snake_case spellings are distinct ids; both must be pinned.
+    const bookkeeping = [
+      'TaskCreate', 'taskcreate', 'task_create',
+      'TaskUpdate', 'taskupdate', 'task_update',
+      'TaskList', 'tasklist', 'task_list',
+      'TaskGet', 'taskget', 'task_get',
+      'TaskStop', 'taskstop', 'task_stop',
+      'TaskOutput', 'taskoutput', 'task_output',
+    ];
+    for (const tool of bookkeeping) {
+      expect(phaseForTool(tool), tool).toBe('discuss');
+    }
+    // Genuine subagent delegation must remain delegate for every spelling.
+    for (const tool of ['Task', 'task', 'Agent', 'agent']) {
+      expect(phaseForTool(tool), tool).toBe('delegate');
+    }
+  });
 });
