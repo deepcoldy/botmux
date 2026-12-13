@@ -20,6 +20,11 @@ export function stripBotmuxDisplayBlocks(text: string): string {
     // response-style rides the same appended-after-user shape in bare
     // (transcript + solo) turns, so title/picker mirrors must drop it too.
     .replace(/<botmux_response_style>[\s\S]*?<\/botmux_response_style>/g, ' ')
+    // The steward pointer is the one block retained in zero-injection input and
+    // therefore LEADS an envelope-less zero prompt (no <user_message> to key on);
+    // transcript/picker title extractors using this narrow strip must drop it
+    // whole as well, or its body becomes the session title.
+    .replace(/<botmux_steward\b[^>]*>[\s\S]*?<\/botmux_steward>/g, ' ')
     .replace(/<message_location\b[^>]*\/>/g, ' ')
     .replace(/<cross_chat_reply_hint\b[^>]*>[\s\S]*?<\/cross_chat_reply_hint>/g, ' ');
 }
