@@ -145,6 +145,14 @@ export const DAEMON_ENV_KEYS = [
   // overrides inherited keys), and deleting the key cannot restore unset.
   'BOTMUX_PREVIEW_ACTION_HOOK',
   'BOTMUX_ON_SESSION_CLOSE_HOOK',
+  // Opt-in runtime launch plugin (core/agent-runtime.ts), an absolute module
+  // path. The worker deletes it before spawning the CLI, so a restart issued
+  // from a session never inherits it: without this entry such a restart only
+  // kept it if the daemon's own dotenv load happened to find it, and a value
+  // set only in the starting shell was silently lost, so sessions launched
+  // unwrapped. An unset key resolves to '' and runtimePluginSetting() treats
+  // blank as off.
+  'BOTMUX_RUNTIME_PLUGIN',
 ] as const;
 
 export type DaemonEnvKey = (typeof DAEMON_ENV_KEYS)[number];

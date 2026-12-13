@@ -50,6 +50,7 @@ import { logger } from '../utils/logger.js';
 import { dashboardEventBus } from '../core/dashboard-events.js';
 import { generateCodexAppThreadTitle } from './codex-app-threads.js';
 import type { Session } from '../types.js';
+import { runtimePluginActive } from '../core/runtime-plugin-setting.js';
 
 // Generous: one-shot CLIs pay cold-start + API latency (codex regularly
 // exceeds 15s); the rename is async so a slow title costs nothing visible.
@@ -67,9 +68,14 @@ export const ONE_SHOT_ARGV: Record<string, string[]> = {
   // title. A title call needs no tools, so never inherit bypass either way.
   'claude-code': ['claude', '-p', '--permission-mode', 'dontAsk'],
   codex: ['codex', 'exec', '--skip-git-repo-check'],
+  // Codex App uses the same underlying `codex` binary (`generateCodexAppThreadTitle`
+  // for session/group titles, `codex exec` for one-shot task-routing matcher).
+  'codex-app': ['codex', 'exec', '--skip-git-repo-check'],
   // TRAE CLI is a codex fork — same exec surface and bare-answer stdout.
   traex: ['traex', 'exec', '--skip-git-repo-check'],
   opencode: ['opencode', 'run'],
+  // OpenCode 2.0 keeps the `run` subcommand for non-interactive one-shot prompts.
+  opencode2: ['opencode2', 'run'],
   antigravity: ['agy', '-p'],
   grok: ['grok', '-p'],
   // pi / oh-my-pi share the same `-p`/`--print` non-interactive print mode —
@@ -86,6 +92,10 @@ export const ONE_SHOT_ARGV: Record<string, string[]> = {
   // writing session state, `--no-tools` exposes no tools/MCP/skills,
   // `--no-telemetry` suppresses telemetry, and `--dev` disables auto-update.
   atomcode: ['atomcode', '--ephemeral', '--no-tools', '--no-telemetry', '--dev', '-p'],
+  // CodeBuddy Code (`@tencent-ai/codebuddy-code`): Claude-style `-p` print mode
+  // with `--tools ""` disabling built-in tools; trailing `--` terminates option
+  // parsing so variadic `--tools` cannot swallow the appended prompt argument.
+  codebuddy: ['codebuddy', '-p', '--tools', '', '--'],
 };
 
 /** One in-flight title job per chat — birth and the heal-on-activity path
@@ -260,10 +270,22 @@ export function oneShotTitleAllowed(cfg: {
   codexAuthSync?: string;
   codexInstancePool?: unknown;
   credentialsSourceDir?: unknown;
+  existingAppServer?: unknown;
   plugins?: string[];
 }): boolean {
   if (!supportsOneShotTitle(cfg.cliId)) return false;
+  // A runtime plugin is the sole execution layer; a host one-shot title/semantic
+  // routing CLI would take user text and host credentials outside it (same
+  // bypass class as the Codex native title and scheduled preconditions). Keep the
+  // placeholder/fallback title instead.
+  if (runtimePluginActive()) return false;
   if (cfg.cliLaunchMode || cfg.codexAuthSync === 'isolated' || cfg.codexInstancePool) return false;
+  // A bound existing app-server endpoint belongs to a shared/remote account the
+  // one-shot title and matcher launchers cannot address (they always spawn a
+  // local CLI / `codex app-server`). Running anyway would ignore the configured
+  // endpoint and bill or read as the host Codex account, so fail closed until
+  // the one-shot path learns the endpoint.
+  if (cfg.existingAppServer) return false;
   // Any configured value, valid or not: never title under the shared login a
   // bot was configured away from.
   const source = cfg.credentialsSourceDir;
@@ -310,14 +332,18 @@ export async function generateOneShotTitle(opts: {
   maxLen: number;
   logTag: string;
   model?: string;
+  timeoutMs?: number;
+  retryDelayMs?: number;
 }): Promise<string | null> {
   const { larkAppId, chatId, userText, maxLen, logTag } = opts;
+  const timeoutMs = opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : TITLE_TIMEOUT_MS;
+  const retryDelayMs = opts.retryDelayMs !== undefined && opts.retryDelayMs >= 0 ? opts.retryDelayMs : 3000;
   const cfg = getBot(larkAppId).config;
   // Both title schedulers and CLI launch paths share this host-process
   // boundary. A caller-side check or isolated CODEX_HOME cannot replace the
   // mandatory host credential-isolation gate.
   if (!oneShotTitleAllowed(cfg)) return null;
-  if (cfg.cliId === 'codex') {
+  if (cfg.cliId === 'codex' || cfg.cliId === 'codex-app') {
     const model = opts.model?.trim() || cfg.model;
     const { argv, env: wrapperEnv } = resolveOneShotCommand({ ...cfg, model }, ['codex']);
     const title = await generateCodexAppThreadTitle({
@@ -326,7 +352,7 @@ export async function generateOneShotTitle(opts: {
       codexArgs: argv.slice(1),
       env: { ...buildOneShotEnv(cfg), ...wrapperEnv },
       model,
-      timeoutMs: TITLE_TIMEOUT_MS,
+      timeoutMs,
       detached: true,
     });
     return title ? sanitizeTitleOutput(title, maxLen) : null;
@@ -350,16 +376,23 @@ export async function generateOneShotTitle(opts: {
     // A title runs unattended and must not replace the interactive agy executable.
     if (cfg.cliId === 'antigravity') env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
     const child = execFile(argv[0], [...argv.slice(1), prompt], {
-      timeout: TITLE_TIMEOUT_MS,
+      timeout: timeoutMs,
       maxBuffer: 1024 * 1024,
       cwd: tmpdir(),
       env,
     }, (err, out, errOut) => {
-      if (err && !out) {
-        // Surface stderr — execFile's bare "Command failed: …" hides the
-        // actual CLI error (API failures, auth, rate limits).
-        const detail = String(errOut ?? '').trim().split('\n').slice(-2).join(' ').slice(0, 200);
-        return reject(new Error(`${err.message.split('\n')[0]}${detail ? ` | stderr: ${detail}` : ''}`));
+      if (err) {
+        // Any non-zero exit / signal / timeout is a failure even when stdout is
+        // non-empty: that output is an error line, progress noise, or a partial
+        // fragment killed mid-write — never a verified title. Resolving it would
+        // publish the error text as the group name and skip the retry.
+        // Surface the tail of whichever stream carries the real cause — execFile's
+        // bare "Command failed: …" hides API failures, auth and rate limits.
+        const stderrTail = String(errOut ?? '').trim().split('\n').slice(-2).join(' ').slice(0, 200);
+        const stdoutTail = String(out ?? '').trim().split('\n').slice(-1)[0]?.slice(0, 200) ?? '';
+        const detail = stderrTail || stdoutTail;
+        const channel = stderrTail ? 'stderr' : stdoutTail ? 'stdout' : '';
+        return reject(new Error(`${err.message.split('\n')[0]}${detail ? ` | ${channel}: ${detail}` : ''}`));
       }
       resolve(String(out ?? ''));
     });
@@ -378,7 +411,7 @@ export async function generateOneShotTitle(opts: {
     stdout = await runOnce();
   } catch (firstErr) {
     logger.info(`[${logTag}] AI title attempt 1 failed for chat=${chatId.substring(0, 12)} (retrying): ${firstErr}`);
-    await new Promise(r => setTimeout(r, 3000));
+    await new Promise(r => setTimeout(r, retryDelayMs));
     stdout = await runOnce();
   }
   if (stdout === null) return null;

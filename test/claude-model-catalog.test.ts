@@ -14,6 +14,7 @@ import {
   detectClaudeModels,
   detectModelsViaEndpoint,
   endpointTarget,
+  parseClaudeModelCapabilities,
   parseClaudeModelCatalog,
   parseClaudeModelPicker,
   parseEndpointModelsJson,
@@ -697,5 +698,260 @@ describe('detectClaudeModels — settings.json modelPicker 探测与隔离', () 
 
     // 仅 root:size:mtimeMs 的指纹会保持不变；内容哈希必须让身份变化以触发缓存失效。
     expect(claudeConfigIdentity({}, root)).not.toBe(identityBefore);
+  });
+});
+
+describe('parseClaudeModelCapabilities', () => {
+  it('按声明顺序解析分号分隔的 model=caps 条目并去重，保留带冒号模型 ID', () => {
+    expect(parseClaudeModelCapabilities(
+      ' agent-plan:0:doubao-seed-2-1-pro-260915 = tools,vision ; '
+      + 'team-plan:62:gpt-6-2-sol=tools,thinking; '
+      + 'agent-plan:0:doubao-seed-2-1-pro-260915=tools; '
+      + 'team-plan:62:claude-opus=ctx=1m,tools;',
+    )).toEqual([
+      'agent-plan:0:doubao-seed-2-1-pro-260915',
+      'team-plan:62:gpt-6-2-sol',
+      'team-plan:62:claude-opus',
+    ]);
+  });
+
+  it('忽略空白片段、缺少等号或空模型名的非法条目；无有效条目或非字符串返回 null', () => {
+    expect(parseClaudeModelCapabilities(' ; invalid-entry ; =caps ;   =tools ; model-ok=tools ')).toEqual([
+      'model-ok',
+    ]);
+    expect(parseClaudeModelCapabilities('')).toBeNull();
+    expect(parseClaudeModelCapabilities('  ; ; invalid ; =only-caps ')).toBeNull();
+    expect(parseClaudeModelCapabilities(null)).toBeNull();
+    expect(parseClaudeModelCapabilities(undefined)).toBeNull();
+    expect(parseClaudeModelCapabilities(123)).toBeNull();
+    expect(parseClaudeModelCapabilities({})).toBeNull();
+  });
+
+  it('跳过带 * 的前缀/全局匹配键（能力匹配规则而非具体模型），只保留精确模型', () => {
+    expect(parseClaudeModelCapabilities('claude-*=thinking;*=tools;claude-opus-5-5=tools')).toEqual([
+      'claude-opus-5-5',
+    ]);
+    // 全部是通配/全局规则时没有可选项，返回 null 让上层继续回退磁盘目录。
+    expect(parseClaudeModelCapabilities('claude-*=thinking;*=tools')).toBeNull();
+  });
+});
+
+describe('detectClaudeModels — env.CLAUDE_CODE_MODEL_CAPABILITIES 兜底与隔离', () => {
+  it('/v1/models 返回 404 且缺少 modelPicker.options 时，兜底返回 env.CLAUDE_CODE_MODEL_CAPABILITIES 模型列表', async () => {
+    const root = tempRoot();
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      env: {
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425',
+        ANTHROPIC_AUTH_TOKEN: 'proxy-tok',
+        CLAUDE_CODE_MODEL_CAPABILITIES:
+          'agent-plan:0:doubao-seed-2-1-pro=tools,vision;team-plan:62:gpt-6-2-sol=tools,thinking',
+      },
+    }));
+    writeCatalog(root, 'published-a.json', catalogDocument([
+      { id: 'claude-opus-5-5' },
+    ]));
+    const notFoundFetch = vi.fn(async () => ({
+      ok: false,
+      status: 404,
+      text: async () => 'Not Found',
+    })) as unknown as typeof fetch;
+
+    const models = await detectClaudeModels({ env: {}, configDir: root, fetchImpl: notFoundFetch });
+    expect(models).toEqual([
+      'agent-plan:0:doubao-seed-2-1-pro',
+      'team-plan:62:gpt-6-2-sol',
+    ]);
+    expect(notFoundFetch).toHaveBeenCalledOnce();
+  });
+
+  it('/v1/models 成功时仍优先返回端点模型，不用 CLAUDE_CODE_MODEL_CAPABILITIES 覆盖', async () => {
+    const root = tempRoot();
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      env: {
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425',
+        ANTHROPIC_AUTH_TOKEN: 'proxy-tok',
+        CLAUDE_CODE_MODEL_CAPABILITIES: 'team-plan:62:gpt-6-2-sol=tools',
+      },
+    }));
+    const okFetch = vi.fn(async () => ({
+      ok: true,
+      text: async () => JSON.stringify({ data: [{ id: 'live-endpoint-model' }] }),
+    })) as unknown as typeof fetch;
+
+    expect(await detectClaudeModels({ env: {}, configDir: root, fetchImpl: okFetch }))
+      .toEqual(['live-endpoint-model']);
+    expect(okFetch).toHaveBeenCalledOnce();
+  });
+
+  it('modelPicker.options 为空或全非法且端点 404 时，仍兜底使用 env.CLAUDE_CODE_MODEL_CAPABILITIES', async () => {
+    const root = tempRoot();
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      modelPicker: { options: [] },
+      env: {
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425',
+        ANTHROPIC_AUTH_TOKEN: 'proxy-tok',
+        CLAUDE_CODE_MODEL_CAPABILITIES: 'agent-plan:0:seed-pro=tools;team-plan:62:sol=tools',
+      },
+    }));
+    const notFoundFetch = (async () => ({
+      ok: false,
+      status: 404,
+      text: async () => 'Not Found',
+    })) as unknown as typeof fetch;
+
+    expect(await detectClaudeModels({ env: {}, configDir: root, fetchImpl: notFoundFetch }))
+      .toEqual(['agent-plan:0:seed-pro', 'team-plan:62:sol']);
+  });
+
+  it('replaceBuiltInOptions=true 时在端点请求前短路，直接用 picker 而非 CAPABILITIES', async () => {
+    const root = tempRoot();
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      modelPicker: {
+        replaceBuiltInOptions: true,
+        options: [{ model: 'picker-model-a' }],
+      },
+      env: {
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425',
+        ANTHROPIC_AUTH_TOKEN: 'proxy-tok',
+        CLAUDE_CODE_MODEL_CAPABILITIES: 'cap-only-model=tools',
+      },
+    }));
+    const fetchSpy = vi.fn(async () => ({
+      ok: false,
+      status: 404,
+      text: async () => 'Not Found',
+    })) as unknown as typeof fetch;
+
+    expect(await detectClaudeModels({ env: {}, configDir: root, fetchImpl: fetchSpy }))
+      .toEqual(['picker-model-a']);
+    // replace 短路发生在端点探测之前，不应发起任何 /v1/models 请求。
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('append 模式（replaceBuiltInOptions=false）端点 404 时合并 picker 与磁盘目录，不让 CAPABILITIES 独占', async () => {
+    const root = tempRoot();
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      modelPicker: {
+        replaceBuiltInOptions: false,
+        options: [{ model: 'picker-model-a' }],
+      },
+      env: {
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425',
+        ANTHROPIC_AUTH_TOKEN: 'proxy-tok',
+        CLAUDE_CODE_MODEL_CAPABILITIES: 'cap-only-model=tools',
+      },
+    }));
+    writeCatalog(root, 'published-a.json', catalogDocument([{ id: 'disk-model-x' }]));
+    const notFoundFetch = vi.fn(async () => ({
+      ok: false,
+      status: 404,
+      text: async () => 'Not Found',
+    })) as unknown as typeof fetch;
+
+    // append 语义：picker 自定义项在前，端点失败后接磁盘目录；CAPABILITIES 不参与
+    // 这个分支，更不能把磁盘目录顶替掉（回归 Kimi P3：此前没有用例覆盖该分支）。
+    expect(await detectClaudeModels({ env: {}, configDir: root, fetchImpl: notFoundFetch }))
+      .toEqual(['picker-model-a', 'disk-model-x']);
+    expect(notFoundFetch).toHaveBeenCalledOnce();
+  });
+
+  it('无端点目标（官方账户/本机 CLI）时，局部 CAPABILITIES 覆盖不得盖掉磁盘签名目录', async () => {
+    const root = tempRoot();
+    // 只有一条局部能力覆盖（还是前缀/精确匹配器），没有任何 ANTHROPIC_BASE_URL。
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      env: { CLAUDE_CODE_MODEL_CAPABILITIES: 'claude-sonnet-5=-thinking' },
+    }));
+    writeCatalog(root, 'published-a.json', catalogDocument([
+      { id: 'claude-opus-5-5' },
+      { id: 'claude-sonnet-5-5' },
+      { id: 'claude-haiku-4-5' },
+    ]));
+    const fetchSpy = vi.fn(async () => ({ ok: true, text: async () => JSON.stringify({ data: [] }) })) as unknown as typeof fetch;
+
+    expect(await detectClaudeModels({ env: {}, configDir: root, fetchImpl: fetchSpy }))
+      .toEqual(['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-4-5']);
+    // 没有端点目标 → 探测根本不应发起。
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('无端点目标且无磁盘目录时，CAPABILITIES 也不被当作目录，返回 null 交上层静态表', async () => {
+    const root = tempRoot();
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      env: { CLAUDE_CODE_MODEL_CAPABILITIES: 'claude-sonnet-5=-thinking' },
+    }));
+    expect(await detectClaudeModels({ env: {}, configDir: root })).toBeNull();
+  });
+
+  it('只有 base URL 没有凭据时探测不会发起，CAPABILITIES 同样不启用，仍回退磁盘目录', async () => {
+    const root = tempRoot();
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      env: {
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425',
+        CLAUDE_CODE_MODEL_CAPABILITIES: 'cap-only-model=tools',
+      },
+    }));
+    writeCatalog(root, 'published-a.json', catalogDocument([{ id: 'disk-model-y' }]));
+    const fetchSpy = vi.fn(async () => ({ ok: true, text: async () => JSON.stringify({ data: [] }) })) as unknown as typeof fetch;
+
+    expect(await detectClaudeModels({ env: {}, configDir: root, fetchImpl: fetchSpy }))
+      .toEqual(['disk-model-y']);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('显式 configDir 账号隔离：不串读 ~/.claude 或 CLAUDE_CONFIG_DIR 的 CLAUDE_CODE_MODEL_CAPABILITIES', async () => {
+    const homeClaudeDir = join(homedir(), '.claude');
+    mkdirSync(homeClaudeDir, { recursive: true });
+    const homeSettingsPath = join(homeClaudeDir, 'settings.json');
+    writeFileSync(homeSettingsPath, JSON.stringify({
+      env: { CLAUDE_CODE_MODEL_CAPABILITIES: 'host-home-cap-model=tools' },
+    }));
+    const envRoot = tempRoot();
+    writeFileSync(join(envRoot, 'settings.json'), JSON.stringify({
+      env: { CLAUDE_CODE_MODEL_CAPABILITIES: 'env-root-cap-model=tools' },
+    }));
+    const explicitEmpty = tempRoot();
+
+    try {
+      expect(await detectClaudeModels({ configDir: explicitEmpty, env: { CLAUDE_CONFIG_DIR: envRoot } }))
+        .toBeNull();
+      expect(await detectClaudeModels({ env: {}, allowImplicitConfigRoot: false })).toBeNull();
+    } finally {
+      rmSync(homeSettingsPath, { force: true });
+    }
+  });
+
+  it('显式覆盖 ANTHROPIC_BASE_URL 且端点失败时，不回退到配置根的 CLAUDE_CODE_MODEL_CAPABILITIES', async () => {
+    const root = tempRoot();
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      env: { CLAUDE_CODE_MODEL_CAPABILITIES: 'host-cap-model=tools' },
+    }));
+    const notFoundFetch = (async () => ({
+      ok: false,
+      status: 404,
+      text: async () => 'Not Found',
+    })) as unknown as typeof fetch;
+    const overlay = { ANTHROPIC_BASE_URL: 'https://gw.example.com', ANTHROPIC_AUTH_TOKEN: 'gw-tok' };
+
+    expect(await detectClaudeModels({
+      env: overlay,
+      settingsEnv: overlay,
+      configDir: root,
+      fetchImpl: notFoundFetch,
+    })).toBeNull();
+  });
+
+  it('CLAUDE_CODE_MODEL_CAPABILITIES 非法或为空时 fail-soft 回退到官方缓存目录或 null', async () => {
+    const rootWithCatalog = tempRoot();
+    writeFileSync(join(rootWithCatalog, 'settings.json'), JSON.stringify({
+      env: { CLAUDE_CODE_MODEL_CAPABILITIES: 'not-valid;=empty;  ' },
+    }));
+    writeCatalog(rootWithCatalog, 'published-a.json', catalogDocument([{ id: 'claude-sonnet-5-5' }]));
+    expect(await detectClaudeModels({ env: {}, configDir: rootWithCatalog })).toEqual(['claude-sonnet-5-5']);
+
+    const rootWithoutCatalog = tempRoot();
+    writeFileSync(join(rootWithoutCatalog, 'settings.json'), JSON.stringify({
+      env: { CLAUDE_CODE_MODEL_CAPABILITIES: '   ' },
+    }));
+    expect(await detectClaudeModels({ env: {}, configDir: rootWithoutCatalog })).toBeNull();
   });
 });
