@@ -1,5 +1,5 @@
 import { createServer, type Server } from 'node:http';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -401,6 +401,68 @@ describe('connector-api write routes', () => {
       body: JSON.stringify({ promptEnvelope: { sourceName: 'alerts', instruction: '' } }),
     }));
     expect(cleared.connector.promptEnvelope.instruction).toBeUndefined();
+  });
+
+  describe('processing instruction length', () => {
+    const atLimit = `${'a'.repeat(7997)}end`;
+    const create = (instruction: string, secret?: string) => fetch(`${baseUrl}/api/connectors`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Alert handler',
+        target: { mode: 'fixed', kind: 'turn', botId: 'app1', chatId: 'oc_1' },
+        promptEnvelope: { instruction },
+        secret,
+      }),
+    });
+    const update = (id: string, instruction: string, rotateSecret = false) => fetch(`${baseUrl}/api/connectors/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ promptEnvelope: { instruction }, rotateSecret }),
+    });
+
+    it('rejects an overlong instruction on POST without creating a connector or secret', async () => {
+      const before = readdirSync(dataDir);
+      const res = await create(` ${atLimit}! `);
+
+      expect(res.status).toBe(400);
+      expect(await json(res)).toMatchObject({ ok: false, error: 'instruction_too_long' });
+      expect(readdirSync(dataDir)).toEqual(before);
+      expect((await json(await fetch(`${baseUrl}/api/connectors`))).connectors).toEqual([]);
+      expect((await json(await fetch(`${baseUrl}/api/webhook-secrets`))).secrets).toEqual([]);
+    });
+
+    it('rejects an overlong instruction on PUT without changing the stored instruction or rotating the secret', async () => {
+      const { getWebhookSecret } = await import('../src/services/webhook-key.js');
+      const original = 'Summarize the alert';
+      const created = await create(original, 'test-original-secret');
+      expect(created.status).toBe(201);
+      const { connector } = await json(created);
+      const ref = connector.verify.secretRef;
+      expect(connector.promptEnvelope.instruction).toBe(original);
+      expect(getWebhookSecret(ref) === 'test-original-secret').toBe(true);
+
+      const res = await update(connector.id, `${atLimit}!`, true);
+
+      expect(res.status).toBe(400);
+      expect(await json(res)).toMatchObject({ ok: false, error: 'instruction_too_long' });
+      const stored = await json(await fetch(`${baseUrl}/api/connectors/${encodeURIComponent(connector.id)}`));
+      expect(stored.connector.promptEnvelope.instruction).toBe(original);
+      expect(getWebhookSecret(ref) === 'test-original-secret').toBe(true);
+    });
+
+    it('stores exactly 8000 characters after trimming on POST and PUT', async () => {
+      const created = await create(` ${atLimit} `);
+      expect(created.status).toBe(201);
+      const { connector } = await json(created);
+      const url = `${baseUrl}/api/connectors/${encodeURIComponent(connector.id)}`;
+      expect((await json(await fetch(url))).connector.promptEnvelope.instruction).toBe(atLimit);
+
+      const newInstruction = `${atLimit.slice(0, -3)}new`;
+      const updated = await update(connector.id, ` ${newInstruction} `);
+      expect(updated.status).toBe(200);
+      expect((await json(await fetch(url))).connector.promptEnvelope.instruction).toBe(newInstruction);
+    });
   });
 
   it('supports default, custom, and disabled topic messages as a product setting', async () => {
