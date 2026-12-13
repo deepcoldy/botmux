@@ -110,11 +110,15 @@ const cookieSessionStemSegments = new Set([
   'session', 'sess', 'jsession', 'phpsess', 'aspsession',
 ]);
 
-/** Classic ASP cookie names are `ASPSESSIONID` plus a short random suffix on
- *  the wire (e.g. `ASPSESSIONIDQSTQBSCD`). The suffix is bounded so this stays
- *  a fixed-shape prefix check instead of an arbitrary `*sessionid*` heuristic. */
-function isAspSessionCookieSegment(part: string): boolean {
-  return /^aspsessionid[a-z0-9]{1,16}$/.test(part);
+/** Canonical classic-ASP wire cookie name: the uppercase `ASPSESSIONID` prefix
+ *  followed by exactly 8 uppercase/digit random chars (e.g.
+ *  `ASPSESSIONIDQSTQBSCD`). The check is case-SENSITIVE on the raw key: the
+ *  all-lower compact form is indistinguishable from ordinary config keys such
+ *  as `aspsessionidtimeout`/`aspsessionidencoding`, which must stay visible.
+ *  Real ASP names in `Cookie:` headers are also covered wholesale by the
+ *  cookie-header scanner regardless of suffix. */
+function isCanonicalAspSessionCookieName(key: string): boolean {
+  return /^ASPSESSIONID[A-Z0-9]{8}$/.test(key);
 }
 
 function compactPartIsSessionId(part: string): boolean {
@@ -129,7 +133,7 @@ function compactPartIsSessionId(part: string): boolean {
  *  (`obsessionId`, `nonsessionIds`) is not treated as a session id. */
 function isIdListKey(key: string, parts: string[] = normalizeKeyParts(key)): boolean {
   if (parts.includes('sid') || parts.includes('sids')) return true;
-  if (parts.some(part => cookieSessionIdSegments.has(part) || isAspSessionCookieSegment(part))) return true;
+  if (parts.some(part => cookieSessionIdSegments.has(part))) return true;
   for (let i = 0; i < parts.length; i++) {
     if (!cookieSessionStemSegments.has(parts[i]!)) continue;
     // The id segment may be `id`/`ids`, or `id` followed by a split plural `s`.
@@ -206,12 +210,17 @@ function hasTraceSecretSegment(key: string): boolean {
 
 export function isTraceSecretKey(key: string): boolean {
   if (key.length > 128) return false;
-  // The shared classifier splits only on [-_]; treat '.' as a separator too so
-  // a dotted ordinary word (`zoo.monkey`) inherits the `monkey` exemption rather
-  // than being read as a `*key` compound. Dotted secret segments are still
-  // caught by hasTraceSecretSegment/sensitiveKey.
-  const sharedKey = key.includes('.') ? key.replace(/\./g, '_') : key;
-  return sensitiveKey.test(key) || isSecretIdentifier(sharedKey) || hasTraceSecretSegment(key);
+  // The shared classifier splits only on [-_] and its feature-key exemption is
+  // anchored to the exact `feature_key`/`featureKey` spelling; leading/trailing
+  // underscores from a raw assignment key (`_feature_key`, `__feature_key__`)
+  // would otherwise defeat it. Trim underscore wrappers only for that
+  // classification — segment normalization already ignores them, so secret
+  // families are unaffected.
+  const sharedKey = (key.includes('.') ? key.replace(/\./g, '_') : key).replace(/^_+|_+$/g, '');
+  return sensitiveKey.test(key)
+    || isCanonicalAspSessionCookieName(key)
+    || isSecretIdentifier(sharedKey)
+    || hasTraceSecretSegment(key);
 }
 
 function scan(text: string, start: number, predicate: RegExp): number {

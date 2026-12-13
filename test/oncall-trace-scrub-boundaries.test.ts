@@ -179,15 +179,13 @@ describe('oncall-trace-scrub #4810 boundaries', () => {
         .toBe('I like cookies and cookie dough; consider inside session_count');
     });
 
-    it('covers separator variants, suffixed classic-ASP names, and leading-underscore keys', () => {
+    it('covers separator variants, canonical ASP names, and leading-underscore keys', () => {
       // Separators/case variants of the compact prefixed stems normalize to a
       // stem segment plus an `id` segment.
       const variantKeys = [
         'jsession_id', 'JSESSION_ID', 'jsession-id', 'jsession.id', 'Jsession_Id',
         'phpsess_id', 'PHPSESS_ID', 'phpsess-id', 'phpsess.id',
         'aspsession_id', 'ASPSESSION_ID', 'aspsession-id',
-        // Classic ASP wire cookie name: `ASPSESSIONID` plus a short random suffix.
-        'ASPSESSIONIDQSTQBSCD', 'ASPSESSIONIDASDCDRDD', 'aspsessionidqstqbscd',
         // Leading underscore is a legal key start the assignment scanner must reach.
         '_session_id', '_jsessionid', '_api_key', '_token', '_password',
       ];
@@ -195,11 +193,26 @@ describe('oncall-trace-scrub #4810 boundaries', () => {
         expect(isTraceSecretKey(key), `expected secret key: ${key}`).toBe(true);
       }
 
-      // Exact-stem matching must not classify near-miss ordinary identifiers.
+      // Classic ASP wire cookie names are the case-sensitive canonical shape
+      // `ASPSESSIONID` + exactly 8 uppercase/digit random chars.
+      const canonicalAspKeys = ['ASPSESSIONIDQSTQBSCD', 'ASPSESSIONIDASDCDRDD', 'ASPSESSIONIDACCRDTDB'];
+      for (const key of canonicalAspKeys) {
+        expect(isTraceSecretKey(key), `expected canonical ASP cookie: ${key}`).toBe(true);
+      }
+
+      // Exact-stem / canonical-shape matching must not classify near-miss
+      // ordinary identifiers or config keys.
       const nearMissKeys = [
         'jsessionTimeout', 'jsessionName', 'myjsession', 'phpsessional', 'phpsession',
         'aspsessionally', 'sessionalId', 'sessional_id', 'obsession_id', 'assess_id',
         'possess_id', 'consider_id', '_id',
+        // Compact lowercase `aspsessionid` + English config suffix is not the
+        // canonical uppercase wire name and must stay visible (review P2).
+        'aspsessionidtimeout', 'aspsessionidlength', 'aspsessionidencoding',
+        'aspsessionidenabled',
+        // Feature-gating switch keys keep their shared-classifier exemption even
+        // when underscore wrappers reach the raw assignment scanner (review P3).
+        '_feature_key', '_featureKey', '__feature_key__',
       ];
       for (const key of nearMissKeys) {
         expect(isTraceSecretKey(key), `expected non-secret key: ${key}`).toBe(false);
@@ -220,7 +233,15 @@ describe('oncall-trace-scrub #4810 boundaries', () => {
         expect(out, `expected ${input} to be scrubbed`).not.toContain(secret);
       }
 
-      // A singular suffixed-ASP scalar must still release a quoted JSON sibling.
+      // Ordinary config values must survive the narrowed rules.
+      expect(scrubTraceArtifactText('_feature_key=lark.suite.demo.foo'))
+        .toBe('_feature_key=lark.suite.demo.foo');
+      expect(scrubTraceArtifactText('aspsessionidtimeout=30'))
+        .toBe('aspsessionidtimeout=30');
+      expect(scrubTraceArtifactText('aspsessionidencoding=UTF-8'))
+        .toBe('aspsessionidencoding=UTF-8');
+
+      // A singular canonical-ASP scalar must still release a quoted JSON sibling.
       const siblingOut = scrubTraceArtifactText('{"ASPSESSIONIDQSTQBSCD":"SEC_V_9","after":"KEEP_V"}');
       expect(siblingOut).not.toContain('SEC_V_9');
       expect(siblingOut).toContain('KEEP_V');
