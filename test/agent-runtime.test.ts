@@ -17,6 +17,7 @@ import {
   resolveAgentRuntime,
   retireRuntimePluginFreshPane,
   RUNTIME_PLUGIN_STAMP_PENDING,
+  RUNTIME_PLUGIN_STAMP_PLAIN_PENDING,
   RUNTIME_PLUGIN_STAMP_UNREADABLE,
   RUNTIME_ROUTING_ENV_KEYS,
   runtimePluginFingerprint,
@@ -836,7 +837,7 @@ describe('runtime plugin persistent-pane stamp', () => {
   it('forces cold start for a pending generation even after the plugin is switched off', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-pending-'));
     roots.push(dataDir);
-    markRuntimePluginStampPending(dataDir, 's1');
+    markRuntimePluginStampPending(dataDir, 's1', { requireProvenance: true });
     const stamp = readRuntimePluginStamp(dataDir, 's1');
     expect(stamp).toBe(RUNTIME_PLUGIN_STAMP_PENDING);
     // A pane created during this generation is unconfirmed: cold regardless of
@@ -855,6 +856,27 @@ describe('runtime plugin persistent-pane stamp', () => {
     expect(runtimePluginRequiresColdStart(undefined, undefined, false)).toBe(false);
   });
 
+  it('lets a plugin-off restart keep a plain pane whose worker died before the final clear', () => {
+    // A plain launch's worker can be killed between pane creation and the final
+    // clear (crash, daemon restart). That pane never ran a wrapper, so a
+    // plugin-off restart reattaches it as before; a plugin-on restart cannot
+    // trust it and cold-starts.
+    const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-plain-pending-'));
+    roots.push(dataDir);
+    writeRuntimePluginStamp(dataDir, 's1', 'fp-A');
+    const generation = createRuntimePluginLaunchGeneration(100);
+    markRuntimePluginStampPending(dataDir, 's1', { generation });
+    const stamp = readRuntimePluginStamp(dataDir, 's1');
+    expect(stamp).toBe(RUNTIME_PLUGIN_STAMP_PLAIN_PENDING);
+    expect(runtimePluginRequiresColdStart(stamp, undefined, false)).toBe(false);
+    // The older plugin fingerprint is gone, so re-enabling that plugin cannot
+    // warm-reattach the plain pane as its own.
+    expect(runtimePluginRequiresColdStart(stamp, 'fp-A', true)).toBe(true);
+    // The owning generation still compare-and-deletes its marker.
+    writeRuntimePluginStamp(dataDir, 's1', undefined, { generation });
+    expect(readRuntimePluginStamp(dataDir, 's1')).toBeUndefined();
+  });
+
   it('markPending self-heals a directory placed at the stamp leaf', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-pending-dir-'));
     roots.push(dataDir);
@@ -862,7 +884,7 @@ describe('runtime plugin persistent-pane stamp', () => {
     // Without the recursive clear this atomic rename throws EISDIR and wedges
     // every retry of the session launch.
     expect(() => markRuntimePluginStampPending(dataDir, 's1')).not.toThrow();
-    expect(readRuntimePluginStamp(dataDir, 's1')).toBe(RUNTIME_PLUGIN_STAMP_PENDING);
+    expect(readRuntimePluginStamp(dataDir, 's1')).toBe(RUNTIME_PLUGIN_STAMP_PLAIN_PENDING);
   });
 
   it('skips stamp writes on a symlinked shared sessions root without hiding or deleting its state', () => {

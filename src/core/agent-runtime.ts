@@ -400,6 +400,16 @@ export const RUNTIME_PLUGIN_STAMP_UNREADABLE = '\u0000runtime-plugin-stamp-unrea
 export const RUNTIME_PLUGIN_STAMP_PENDING = '\u0000runtime-plugin-stamp-pending';
 
 /**
+ * In-flight marker of a plain (non-plugin) fresh launch. It invalidates any older
+ * plugin fingerprint before the pane exists and keeps generation ownership for
+ * the final compare-and-delete, but it only describes a pane that never ran a
+ * wrapper: a plugin-off restart may reattach it (a worker killed between pane
+ * creation and the final clear must not lose its pane), while a plugin-on
+ * restart still cold-starts it.
+ */
+export const RUNTIME_PLUGIN_STAMP_PLAIN_PENDING = '\u0000runtime-plugin-stamp-plain-pending';
+
+/**
  * Stamps are only ever a 64-hex fingerprint or one of the short sentinels
  * (~40 chars). Anything larger is corruption/tampering; reject it before
  * reading so an oversized regular file cannot turn the synchronous read into a
@@ -1129,7 +1139,7 @@ export function markRuntimePluginStampPending(
     withPinnedStampUpdate(dir.base, name, {
       kind: 'write',
       body: serializeRuntimePluginStamp(
-        RUNTIME_PLUGIN_STAMP_PENDING,
+        options.requireProvenance ? RUNTIME_PLUGIN_STAMP_PENDING : RUNTIME_PLUGIN_STAMP_PLAIN_PENDING,
         options.generation,
         !options.requireProvenance,
       ),
@@ -1378,6 +1388,7 @@ export function clearRuntimePluginRetirementTombstone(
  */
 export function runtimePluginRequiresColdStart(stamp: string | undefined, fingerprint: string | undefined, active: boolean): boolean {
   if (stamp === RUNTIME_PLUGIN_STAMP_UNREADABLE || stamp === RUNTIME_PLUGIN_STAMP_PENDING) return true;
+  if (stamp === RUNTIME_PLUGIN_STAMP_PLAIN_PENDING) return active;
   if (!active) return stamp !== undefined;
   return fingerprint === undefined || stamp !== fingerprint;
 }
