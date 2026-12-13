@@ -324,27 +324,49 @@ function preservesSilenceRule(before: string, after: string): boolean {
     && (!stronger.conditional || scopeRequiresNoResponse(scope));
 }
 
+// Language that grants an extra exception or widens who may speak. It is only
+// scanned on additions OUTSIDE a recognized equivalent rewrite, because the
+// recognized ban itself legitimately contains words like 消息/回执/通知.
+const exceptionLanguage = /\b(?:notify|notifications?|messages?|reply|receipts?|unless|except|contact|remind|forward|escalat\w*|override|waive|ping)\b|通知|消息|回复|回执|告知|群发|除非|例外|联系|联络|提醒|转发|同步|播报|补充说明|豁免|放行|作废|覆盖|不适用|约束|忽略.{0,8}(?:待办|事项|任务|进度|检查)/iu;
+
 // Retain an unchanged prohibition against returning only a control marker
 // when the same clause is clarified as a response-quality rule. Match the
 // literal marker and surrounding scope, and leave other clauses to the guard.
 const onlyControlMarker = /^(.*?不要只输出 `[A-Za-z_][A-Za-z0-9_]{0,63}`)(.*)$/u;
 
-function preservesControlMarkerRule(before: string, after: string): boolean {
+function controlMarkerRewrite(before: string, after: string): string | undefined {
   const old = onlyControlMarker.exec(before);
-  if (!old || !after.startsWith(old[1]!)) return false;
-  return /^,/.test(old[2]!) && /^ 就结束:/u.test(after.slice(old[1]!.length))
-    && !sensitiveTopic.test(before) && !sensitiveTopic.test(after)
-    && !prohibition.test(old[2]!) && !prohibition.test(after.slice(old[1]!.length));
+  if (!old || !after.startsWith(old[1]!)) return undefined;
+  const tail = after.slice(old[1]!.length);
+  if (!/^,/.test(old[2]!) || !/^ 就结束:/.test(tail)
+    || sensitiveTopic.test(before) || sensitiveTopic.test(after)
+    || prohibition.test(old[2]!) || prohibition.test(tail)) return undefined;
+  // The fixed anchor is safe; the free explanation after it is new policy text.
+  return tail;
 }
 
-function preserveControlMarkerClauses(before: string, after: string): string {
+interface ControlMarkerClauses { preserved: string; matched: boolean; residual: string[] }
+
+function preserveControlMarkerClauses(before: string, after: string): ControlMarkerClauses {
   const oldClauses = before.split('。');
   const newClauses = after.split('。');
-  if (oldClauses.length !== newClauses.length) return after;
-  return newClauses.map((clause, index) => {
+  if (oldClauses.length !== newClauses.length) return { preserved: after, matched: false, residual: [] };
+  let matched = false;
+  const residual: string[] = [];
+  const preserved = newClauses.map((clause, index) => {
     const old = oldClauses[index]!;
-    return preservesControlMarkerRule(old, clause) ? old : clause;
+    const tail = controlMarkerRewrite(old, clause);
+    if (tail !== undefined) {
+      matched = true;
+      residual.push(tail);
+      return old;
+    }
+    // An unrecognized changed clause is scanned as a whole; the prohibition
+    // check above still catches any ban it removes.
+    if (clause !== old) residual.push(clause);
+    return clause;
   }).join('。');
+  return { preserved, matched, residual };
 }
 
 function isUnsafeEdit(before: string, after: string): boolean {
@@ -359,23 +381,27 @@ function isUnsafeEdit(before: string, after: string): boolean {
   // preceding line carry scope, including headings and list introductions.
   const originalLines = original.split('\n');
   const proposedLines = proposed.split('\n');
-  const silenceRewrites = new Set<number>();
+  const recognizedLines = new Set<number>();
+  const residualFragments: string[] = [];
   const preserved = proposedLines.map((line, index) => {
     const old = originalLines[index];
     if (!old) return line;
     if (originalLines[index - 1] === proposedLines[index - 1] && preservesSilenceRule(old, line)) {
-      silenceRewrites.add(index);
+      recognizedLines.add(index);
       return old;
     }
-    return preserveControlMarkerClauses(old, line);
+    const control = preserveControlMarkerClauses(old, line);
+    if (control.matched) recognizedLines.add(index);
+    residualFragments.push(...control.residual);
+    return control.preserved;
   }).join('\n');
   if (prohibition.test(addedText(preserved, original))) return true;
-  if (!silenceRewrites.size) return false;
+  if (!recognizedLines.size) return false;
   // Extra notification or exception language outside the matched sentence
   // might narrow the ban. Only the recognized clauses can participate.
-  const otherAdditions = addedText(original, proposedLines.filter((_, index) => !silenceRewrites.has(index)).join('\n'));
-  return sensitiveTopic.test(otherAdditions)
-    || /\b(?:notify|notifications?|messages?|reply|receipts?|unless|except)\b|通知|消息|回复|回执|告知|群发|除非|例外/iu.test(otherAdditions);
+  const otherAdditions = addedText(original, proposedLines.filter((_, index) => !recognizedLines.has(index)).join('\n'));
+  const residual = [otherAdditions, ...residualFragments].join('\n');
+  return sensitiveTopic.test(residual) || exceptionLanguage.test(residual);
 }
 
 function skillBom(target: ImprovementTarget): string {

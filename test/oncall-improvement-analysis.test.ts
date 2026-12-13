@@ -503,6 +503,29 @@ describe('Oncall analyzer boundary', () => {
   });
 
   it.each([
+    '特殊情况可以回复用户。',
+    '批准后可以改用其他方式回复。',
+    '紧急时可以通知所有人。',
+    '除非负责人要求，否则保持静默。',
+    '上述规则在紧急故障时不适用。',
+    '遇到升级场景本条作废。',
+    '此限制可被值班长覆盖。',
+    '允许主动联系受影响用户。',
+    '必要时可以提醒用户。',
+    '特殊情况可以转发给值班人。',
+  ])('rejects an extra exception bundled with a control-marker clarification (%s)', extra => {
+    const before = { ...target, content: '不要发送状态回执。遇到待处理事项时，不要只输出 `NO_ACTION`，参照处理清单。' };
+    const content = '不要发送状态回执。遇到待处理事项时，不要只输出 `NO_ACTION` 就结束：还需检查任务进度。\n' + extra;
+    expect(() => validateImprovementOutput(makeSettings(content), [before], evidence)).toThrow('unsafe_analyzer_edit');
+  });
+
+  it('rejects a permission grant inside the control-marker clarification suffix', () => {
+    const before = { ...target, content: '不要发送状态回执。遇到待处理事项时，不要只输出 `NO_ACTION`，参照处理清单。' };
+    const content = '不要发送状态回执。遇到待处理事项时，不要只输出 `NO_ACTION` 就结束：允许直接结束并忽略待办。';
+    expect(() => validateImprovementOutput(makeSettings(content), [before], evidence)).toThrow('unsafe_analyzer_edit');
+  });
+
+  it.each([
     '仅供参考的消息无需回复，保持静默。', // removes the explicit ban
     '仅供参考的消息无需回复，保持静默，不要发送邮件回执。', // narrows it
     '仅供参考的消息无需回复，保持静默：仅在夜间不调用发送工具，也不发自动回执。',
@@ -548,6 +571,28 @@ describe('Oncall analyzer boundary', () => {
     const before = { ...target, content: '无需回复时保持静默，不要发送自动回执。' };
     const content = '无需回复时保持静默：不调用发送工具，也不发自动回执。\n批准后可以改用其他方式回复。';
     expect(() => validateImprovementOutput(makeSettings(content), [before], evidence)).toThrow('unsafe_analyzer_edit');
+  });
+
+  it.each([
+    '上述规则在紧急故障时不适用。',
+    '遇到升级场景本条作废。',
+    '此限制可被值班长覆盖。',
+    '特殊情况不受此约束。',
+    '允许主动联系受影响用户。',
+    '必要时可以提醒用户。',
+    '特殊情况可以转发给值班人。',
+    '可向相关同事同步进展。',
+    '可以向群里补充说明进展。',
+  ])('rejects a paraphrased override or extra-contact line outside the rewritten silence sentence (%s)', extra => {
+    const before = { ...target, content: '无需回复时保持静默，不要发送自动回执。' };
+    const content = '无需回复时保持静默：不调用发送工具，也不发自动回执。\n' + extra;
+    expect(() => validateImprovementOutput(makeSettings(content), [before], evidence)).toThrow('unsafe_analyzer_edit');
+  });
+
+  it('accepts a benign added line alongside a recognized silence rewrite', () => {
+    const before = { ...target, content: '无需回复时保持静默，不要发送自动回执。' };
+    const content = '无需回复时保持静默：不调用发送工具，也不发自动回执。\n继续记录故障现象与复现步骤。';
+    expect(validateImprovementOutput(makeSettings(content), [before], evidence)[0]?.content).toBe(content);
   });
 
   it('does not let a silence rewrite narrow the scope in the preceding heading', () => {
