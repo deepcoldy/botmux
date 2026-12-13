@@ -138,6 +138,38 @@ export function withdrawFleetCommand(path: string, id: string): boolean {
 }
 
 /**
+ * Acknowledge (remove) one completed command by id under the file lock.
+ * Unlike `drainFleetCommands`, which empties the whole queue before execution,
+ * pairing `readFleetCommands` with `acknowledgeFleetCommand` after each command
+ * finishes keeps uncompleted commands (especially `stop-bot`) durable across a
+ * mid-drain supervisor crash/SIGKILL (#5004), while leaving any newer command
+ * enqueued concurrently (even for the same bot) untouched.
+ */
+export function acknowledgeFleetCommand(path: string, id: string): boolean {
+  return withdrawFleetCommand(path, id);
+}
+
+/**
+ * Remove all pending single-bot commands (`start-bot` / `stop-bot`) under the
+ * file lock, leaving group member ops (`start-member` / `stop-member`) intact.
+ * Called by an explicit fleet-wide restart before spawning the fresh supervisor
+ * so stale pre-restart stop intent does not trip the restart health gate, while
+ * any stop-bot arriving AFTER the restart spawn is still honored.
+ */
+export function clearPendingBotCommands(path: string): number {
+  if (!existsSync(path)) return 0;
+  return withFileLockSync(path, () => {
+    const cur = readFleetCommands(path);
+    const kept = cur.filter((c) => isFleetMemberCommandOp(c.op));
+    const removed = cur.length - kept.length;
+    if (removed > 0) {
+      atomicWriteFileSync(path, JSON.stringify({ commands: kept }, null, 2), { mode: 0o600 });
+    }
+    return removed;
+  });
+}
+
+/**
  * Atomically take ALL pending commands (returns them, leaves an empty queue).
  * The supervisor calls this on SIGHUP so a command is executed at most once even
  * if a second SIGHUP races in mid-drain.

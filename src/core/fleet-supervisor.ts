@@ -15,7 +15,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { feedbackMaintenanceActive } from '../services/feedback-maintenance.js';
 import { resolveBotmuxDataDir } from './data-dir.js';
 import { closeSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { openRotatedAppendLog } from '../utils/log-rotate.js';
 import { isStandaloneBinary, resolveEntrySpawn, type BotmuxEntry } from './self-spawn.js';
 import { scrubExternalMemberEnv } from '../utils/child-env.js';
@@ -52,7 +52,9 @@ import {
 } from './fleet-supervisor-policy.js';
 import { mutateFleetState, readFleetState } from './fleet-state-store.js';
 import {
+  acknowledgeFleetCommand,
   isFleetMemberCommandOp,
+  readFleetCommands,
   type FleetCommand,
   type FleetCommandResult,
   type FleetMemberCommandOp,
@@ -188,6 +190,9 @@ export interface FleetBotSpec {
 
 export interface FleetSupervisorOptions {
   statePath: string;
+  /** Path to the CLI→supervisor command queue. Defaults to `fleet-commands.json`
+   *  next to `statePath` so both production and isolated-HOME tests share it. */
+  commandPath?: string;
   distDir: string;
   /** Base env every daemon child inherits (already scrubbed by the caller). */
   daemonEnv: NodeJS.ProcessEnv;
@@ -268,6 +273,16 @@ export function shouldBlockRemovedStaleProcess(
     && !isRecycledPid(proc, runtime);
 }
 
+/** Match a pending stop-bot command to a configured spec (by non-empty appId or name). */
+function stopCommandMatchesSpec(cmd: FleetCommand, spec: FleetBotSpec): boolean {
+  return (cmd.appId !== '' && spec.appId === cmd.appId) || cmd.name === spec.name;
+}
+
+/** Match a pending stop-bot command to a persisted proc row (by non-empty appId or name). */
+function stopCommandMatchesProc(cmd: FleetCommand, proc: FleetProcState): boolean {
+  return (cmd.appId !== '' && proc.appId === cmd.appId) || cmd.name === proc.name;
+}
+
 export class FleetSupervisor {
   private readonly children = new Map<string, ChildProcess>();
   private readonly spawnReady = new WeakMap<ChildProcess, Promise<void>>();
@@ -312,6 +327,10 @@ export class FleetSupervisor {
     this.killTimeoutMs = opts.killTimeoutMs ?? FLEET_DAEMON_KILL_TIMEOUT_MS;
     this.log = opts.log ?? ((m) => console.error(`[fleet-supervisor] ${m}`));
     this.now = opts.now ?? Date.now;
+  }
+
+  private get commandPath(): string {
+    return this.opts.commandPath ?? join(dirname(this.opts.statePath), 'fleet-commands.json');
   }
 
   private resolveExternalSpec(spec: FleetBotSpec): FleetBotSpec {
@@ -383,6 +402,24 @@ export class FleetSupervisor {
     // A full fleet start clears any explicit-stop marks — `botmux start` means
     // "bring everything up", overriding a prior single-bot stop.
     this.explicitStop.clear();
+    // Dekker load-after-store barrier (#5004): read pending stop-bot commands
+    // STRICTLY AFTER claimFleetOwnership() persisted supervisorPid to disk.
+    // Any stop-bot issued during our pre-claim slow bootstrap window (when
+    // liveSupervisorTarget() saw no owner) or left uncompleted by a SIGKILLed
+    // predecessor is honored here instead of spawning the stopped bot.
+    const queuedCommands = readFleetCommands(this.commandPath);
+    // Keep only stop-bot commands not superseded by a later start-bot for the
+    // same bot (covers bot renames where name changed while appId stayed identical).
+    const pendingStopCommands = queuedCommands.filter((cmd, idx) => {
+      if (cmd.op !== 'stop-bot') return false;
+      return !queuedCommands.slice(idx + 1).some((later) =>
+        later.op === 'start-bot'
+        && (later.name === cmd.name || (cmd.appId !== '' && later.appId === cmd.appId)));
+    });
+    const isPendingStopSpec = (spec: FleetBotSpec): boolean =>
+      pendingStopCommands.some((cmd) => stopCommandMatchesSpec(cmd, spec));
+    const isPendingStopProc = (proc: FleetProcState): boolean =>
+      pendingStopCommands.some((cmd) => stopCommandMatchesProc(cmd, proc));
     // Record our supervisor identity + reconcile the persisted proc set against
     // reality before deciding what to (re)spawn.
     //
@@ -418,7 +455,8 @@ export class FleetSupervisor {
       if (spec && (p.status === 'online' || (p.status === 'launching' && p.pid > 1)) && !this.children.has(p.name)) {
         // Include every alias of a configured App ID, not only its chosen name.
         // stopUnowned records failures; preserve the row and continue with peers.
-        void this.stopUnowned(p, spec, retireOnly).catch(() => {});
+        const stopIntent = isPendingStopProc(p) || (configured !== undefined && isPendingStopSpec(configured));
+        void this.stopUnowned(p, spec, retireOnly, stopIntent).catch(() => {});
       }
     }
     mutateFleetState(this.opts.statePath, (cur) => {
@@ -430,12 +468,17 @@ export class FleetSupervisor {
         ownedOrRetiring: this.children.has(p.name) || this.orphanStops.has(p.name),
       }, identityRuntime));
       for (const p of cur.procs) {
+        const stopIntent = isPendingStopProc(p)
+          || (specByName.has(p.name) && isPendingStopSpec(specByName.get(p.name)!));
         if (shouldMarkFleetProcStoppedAtStart(p, identityRuntime)) {
           p.pid = 0;
           // Configured members are about to be started by this same start() pass;
           // keep them 'launching' (pid 0) instead of briefly flashing 'stopped',
           // which would let stopBotViaSupervisor() short-circuit as already-stopped (#4865).
-          p.status = statusForDeadProcAtStart(specByName.has(p.name));
+          // When a durable pending stop-bot applies, mark 'stopped' authoritatively (#5004).
+          p.status = stopIntent ? 'stopped' : statusForDeadProcAtStart(specByName.has(p.name));
+        } else if (stopIntent && p.pid <= 1 && !this.children.has(p.name)) {
+          if (p.status !== 'errored') { p.status = 'stopped'; p.pid = 0; }
         } else if (p.pid > 1 && !this.children.has(p.name) && (this.specForProc(p) || this.orphanStops.has(p.name))) {
           // Retirement admission may have failed its first write. A successful
           // reconcile still cannot publish an unowned PID as healthy.
@@ -446,8 +489,57 @@ export class FleetSupervisor {
     });
 
     const current = readFleetState(this.opts.statePath)?.procs ?? [];
-    const toStart = planStart([...specByName.keys()], current,
+    const stoppedSpecNames = new Set(
+      [...specByName.values()].filter(isPendingStopSpec).map((s) => s.name),
+    );
+    const startCandidateNames = [...specByName.keys()].filter((name) => !stoppedSpecNames.has(name));
+    const toStart = planStart(startCandidateNames, current,
       p => p.status === 'online' && pidAlive(p.pid) && this.children.has(p.name));
+
+    // Acknowledge each honored pending stop-bot ONLY once its target is durably
+    // stopped (no live child or orphan retirement still running). If this
+    // supervisor is SIGKILLed before retirement completes, the command remains
+    // on disk for the next supervisor (#5004).
+    for (const cmd of pendingStopCommands) {
+      const inFlightStops: Promise<void>[] = [];
+      for (const [name, p] of [...this.orphanStops.entries()]) {
+        const stateRow = current.find(x => x.name === name);
+        const spec = specByName.get(name);
+        if ((stateRow && stopCommandMatchesProc(cmd, stateRow))
+          || (spec && stopCommandMatchesSpec(cmd, spec))
+          || name === cmd.name) {
+          inFlightStops.push(p);
+        }
+      }
+      for (const name of [...this.children.keys()]) {
+        const stateRow = current.find(x => x.name === name);
+        const spec = specByName.get(name);
+        if ((stateRow && stopCommandMatchesProc(cmd, stateRow))
+          || (spec && stopCommandMatchesSpec(cmd, spec))
+          || name === cmd.name) {
+          inFlightStops.push(this.stopOneBot(name));
+        }
+      }
+      if (inFlightStops.length > 0) {
+        void Promise.all(inFlightStops).then(
+          () => {
+            acknowledgeFleetCommand(this.commandPath, cmd.id);
+            this.log(`start: honored pending stop-bot ${cmd.name} (id ${cmd.id}) after stop completed`);
+          },
+          () => {
+            // Stop/retirement failed; keep stop-bot command durable on disk.
+          },
+        );
+      } else {
+        const hasLiveUnowned = current.some(p =>
+          stopCommandMatchesProc(cmd, p)
+          && p.pid > 1 && identityRuntime.pidExists(p.pid) && !isRecycledPid(p, identityRuntime));
+        if (!hasLiveUnowned) {
+          acknowledgeFleetCommand(this.commandPath, cmd.id);
+          this.log(`start: honored pending stop-bot ${cmd.name} (id ${cmd.id})`);
+        }
+      }
+    }
     // Stagger the cold-start spawns. Bun 1.4.4 aborts on a fraction of cold starts
     // when every daemon is spawned in the same tick, and each abort costs a
     // supervisor restart attempt. Spreading them over a few hundred ms keeps the
@@ -816,10 +908,12 @@ export class FleetSupervisor {
       if (isFleetMemberCommandOp(cmd.op)) {
         if (!this.enqueuedSinceStart(cmd)) {
           this.log(`${cmd.op} ${cmd.name}: dropped, enqueued (${cmd.at || 'at an unknown time'}) before this supervisor started`);
+          acknowledgeFleetCommand(this.commandPath, cmd.id);
           continue;
         }
         const result = await this.applyMemberCommand({ ...cmd, op: cmd.op });
         this.opts.onMemberCommandResult?.(result);
+        acknowledgeFleetCommand(this.commandPath, cmd.id);
         continue;
       }
       // PREFER THE KNOWN SPEC over the command payload. The queue carries only
@@ -837,6 +931,7 @@ export class FleetSupervisor {
         } catch (error) {
           this.log(`start-bot ${spec.name} failed: ${error instanceof Error ? error.message : error}`);
         }
+        acknowledgeFleetCommand(this.commandPath, cmd.id);
       } else {
         // A renamed bot may still run under its previous handle. Include all
         // aliases so an operator can also retire duplicates from older builds.
@@ -844,15 +939,23 @@ export class FleetSupervisor {
           ? [...(readFleetState(this.opts.statePath)?.procs ?? []), ...this.knownSpecs.values()]
             .filter(p => p.appId === spec.appId).map(p => p.name)
           : [cmd.name];
+        let allStopped = true;
         for (const name of new Set(aliases)) {
           try {
             await this.stopOneBot(name);
           } catch (error) {
+            allStopped = false;
             // The durable row remains launching/online, so the CLI keeps waiting
             // instead of seeing a false stop. Do not reject the SIGHUP drain or
             // skip unrelated commands queued behind this failed alias.
             this.log(`stop-bot ${name} failed: ${error instanceof Error ? error.message : error}`);
           }
+        }
+        // Crash-safe acknowledgement (#5004): remove stop-bot from disk ONLY
+        // after every alias is confirmed stopped. A SIGKILL before this point
+        // leaves the intent durable so the restarted supervisor honors it.
+        if (allStopped) {
+          acknowledgeFleetCommand(this.commandPath, cmd.id);
         }
       }
     }
