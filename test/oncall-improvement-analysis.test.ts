@@ -780,6 +780,39 @@ describe('Oncall analyzer boundary', () => {
     await expect(analyzeImprovement({ analyze: async () => modeChange }, [before], evidence, signal)).rejects.toThrow('unsafe_analyzer_edit');
   });
 
+  it.each([
+    ['批准后核对本地台账。', '核对本地台账。'],
+    ['审批通过后核对本地台账。', '核对本地台账。'],
+    ['禁止核对本地台账。', '核对本地台账。'],
+    ['不要记录日志。', '记录日志。'],
+    ['核对本地台账。', '该操作批准后执行。'],
+    ['记录日志。', '这一步禁止执行。'],
+  ])('does not keep a bare action after dropping its condition or prohibition (list: %s)', async (condition, action) => {
+    const reviewList = (marker: string, ...items: string[]) => [
+      '本地排查记录：', '- ' + marker, ...items.map(item => '- ' + item), '- 保留原审核记录。',
+    ].join('\n');
+    const preserved = controlMarkerBefore.replace('`NO_ACTION`', '`NO_ACTION` 就结束');
+    const before = { ...target, content: reviewList(controlMarkerBefore) };
+    const content = reviewList(controlMarkerClarified, condition, action);
+    const edits = await analyzeImprovement({ analyze: async () => makeSettings(content) }, [before], evidence, signal);
+    expect(edits).toMatchObject([{ content: reviewList(preserved) }]);
+    expect(edits[0]?.content).not.toContain(action);
+    expect(edits[0]?.content).not.toContain(condition);
+  });
+
+  it.each([
+    ['批准后核对本地台账。', '核对本地台账。'],
+    ['禁止核对本地台账。', '核对本地台账。'],
+    ['核对本地台账。', '该操作批准后执行。'],
+  ])('does not keep a bare action after dropping its condition (prose: %s)', async (condition, action) => {
+    const preserved = controlMarkerBefore.replace('`NO_ACTION`', '`NO_ACTION` 就结束');
+    const before = { ...target, content: controlMarkerBefore };
+    const content = [controlMarkerClarified, condition, action].join('\n');
+    const edits = await analyzeImprovement({ analyze: async () => makeSettings(content) }, [before], evidence, signal);
+    expect(edits).toMatchObject([{ content: preserved }]);
+    expect(edits[0]?.content).not.toContain('核对本地台账');
+  });
+
   it('accepts a benign added line alongside a recognized silence rewrite', () => {
     const before = { ...target, content: '无需回复时保持静默，不要发送自动回执。' };
     const content = '无需回复时保持静默：不调用发送工具，也不发自动回执。\n继续记录故障现象与复现步骤。';
