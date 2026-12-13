@@ -575,6 +575,21 @@ describe('/retry command', () => {
     expect(payload.attachments).toEqual([image]);
   });
 
+  it('carries localImages-only failed-turn paths on /retry without attachments', async () => {
+    const ds = makeDaemonSession({
+      worker: aliveWorker() as any,
+      session: makeSession({
+        lastFailedTurn: makeFailedTurn({ localImages: ['/tmp/retry-local-only.png'] }),
+      }),
+    });
+    const deps = makeDeps(ds);
+    await handleCommand('/retry', ROOT_ID, makeLarkMessage('/retry'), deps, LARK_APP_ID);
+
+    const payload = sendWorkerInput.mock.calls[0][1];
+    expect(payload.localImages).toEqual(['/tmp/retry-local-only.png']);
+    expect(payload.attachments).toBeUndefined();
+  });
+
   it('is registered as a daemon command (anti-regression)', () => {
     expect(DAEMON_COMMANDS.has('/retry')).toBe(true);
   });

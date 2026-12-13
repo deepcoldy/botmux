@@ -5697,6 +5697,8 @@ export async function handleCommand(
           // them so Qoder native vision paths are rebuilt (localImages is
           // derived from attachments at the worker-pool/fork boundary).
           ...(failedTurn.attachments?.length ? { attachments: structuredClone(failedTurn.attachments) } : {}),
+          // localImages-only follow-ups have no attachment records.
+          ...(failedTurn.localImages?.length ? { localImages: structuredClone(failedTurn.localImages) } : {}),
         };
         const rollbackReplyRouting = inheritTurnReplyRouting(ds, failedTurn.turnId, retryTurnId);
         let accepted = false;

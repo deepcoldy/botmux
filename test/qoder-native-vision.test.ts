@@ -102,6 +102,9 @@ rl.on('line', (line) => {
         agentCapabilities: {
           loadSession: true,
           promptCapabilities: { image: process.env.QODER_FAKE_IMAGE_CAP !== 'false', embeddedContext: true },
+          ...(process.env.QODER_VISION_FAKE_QUEUEING === '1'
+            ? { _meta: { qoder: { promptQueueing: true } } }
+            : {}),
           sessionCapabilities: { resume: {}, close: {}, fork: {}, list: {}, delete: {} },
         },
       },
@@ -132,17 +135,38 @@ rl.on('line', (line) => {
     const texts = blocks.filter(b => b.type === 'text').map(b => b.text);
     const images = blocks.filter(b => b.type === 'image');
     const summary = 'vision_ok|text=' + texts.join(',') + '|images=' + images.map(i => i.mimeType + ':' + i.data.length).join(',');
-    send({
-      method: 'session/update',
-      params: {
-        sessionId,
-        update: {
-          sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text: summary },
+    const respond = () => {
+      send({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: summary },
+          },
         },
-      },
-    });
-    send({ id, result: { stopReason: 'end_turn' } });
+      });
+      send({ id, result: { stopReason: 'end_turn' } });
+    };
+    // Async head hold: keep this prompt unanswered until the release file
+    // appears, without blocking the readline loop so a pipelined successor
+    // prompt is still parsed and logged while the head is in flight.
+    const holdText = process.env.QODER_VISION_HOLD_TEXT;
+    const releaseFile = process.env.QODER_VISION_HOLD_RELEASE_FILE;
+    if (holdText && releaseFile && texts.includes(holdText)) {
+      const startedAt = Date.now();
+      const timer = setInterval(() => {
+        let released = false;
+        try { released = Boolean(readFileSync(releaseFile, 'utf8')); } catch { released = false; }
+        if (released || Date.now() - startedAt > 30_000) {
+          clearInterval(timer);
+          respond();
+        }
+      }, 20);
+      timer.unref?.();
+      return;
+    }
+    respond();
   }
 });
 `;
@@ -591,6 +615,66 @@ describe('Qoder native vision passthrough — runner-side loading & magic-byte v
       { type: 'text', text: 'reconnect but no vision cap' },
     ]);
     expect(runner.getStderr()).toContain('promptCapabilities.image');
+  });
+
+  it('pipelines a text successor behind a warm image head without a redundant open() busy collision', async () => {
+    const fixture = createFakeAcpFixture();
+    const imgDir = makeTempDir('botmux-qoder-pipeline-');
+    const pngPath = join(imgDir, 'shot.png');
+    writeFileSync(pngPath, VALID_PNG);
+    const releaseFile = join(imgDir, 'release');
+    const holdText = 'held-image-head';
+
+    const runner = spawnQoderRunner({
+      executable: fixture.executable,
+      cwd: fixture.root,
+      env: {
+        QODER_VISION_TEST_LOG: fixture.log,
+        QODER_VISION_FAKE_QUEUEING: '1',
+        QODER_VISION_HOLD_TEXT: holdText,
+        QODER_VISION_HOLD_RELEASE_FILE: releaseFile,
+      },
+    });
+    await waitFor(() => runner.getStdout().includes('›'), 15_000, 'initial prompt');
+
+    // Warm the connection so the image turn takes the warm-capability path.
+    runner.sendFrame({ type: 'message', content: 'warmup turn', replyTurnId: 'turn-warm' });
+    await waitFor(
+      () => parseOsc777Markers(runner.getStdout()).some(m => m.kind === 'final' && m.payload.turnId === 'turn-warm'),
+      15_000,
+      'warmup final',
+    );
+
+    // One stdin chunk carrying an image head (held) + a plain text successor.
+    const frame = (payload: Record<string, unknown>) =>
+      `::botmux-qodercli:${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64')}\n`;
+    runner.child.stdin.write(
+      frame({ type: 'message', content: holdText, localImages: [pngPath], replyTurnId: 'turn-head' })
+      + frame({ type: 'message', content: 'pipelined-text-successor', replyTurnId: 'turn-successor' }),
+    );
+
+    const promptTexts = () => readJsonl(fixture.log)
+      .filter(e => e.type === 'rpc' && e.msg.method === 'session/prompt')
+      .map(e => (e.msg.params?.prompt ?? []).filter((b: any) => b.type === 'text').map((b: any) => b.text).join(','));
+
+    // The successor must reach the wire WHILE the image head is still held.
+    // A redundant warm session.open() holds the exclusive op and makes the
+    // successor fail qoder_acp_busy and defer until the head settles.
+    await waitFor(() => promptTexts().includes('pipelined-text-successor'), 10_000, 'pipelined successor prompt');
+    expect(promptTexts()).toContain(holdText);
+
+    writeFileSync(releaseFile, 'go');
+    await waitFor(
+      () => ['turn-head', 'turn-successor'].every(id =>
+        parseOsc777Markers(runner.getStdout()).some(m => m.kind === 'final' && m.payload.turnId === id)),
+      15_000,
+      'both pipeline turns final',
+    );
+    for (const id of ['turn-head', 'turn-successor']) {
+      const marker = parseOsc777Markers(runner.getStdout()).find(m => m.kind === 'final' && m.payload.turnId === id);
+      expect(marker?.payload.errorCode).toBeUndefined();
+    }
+    expect(runner.getStderr()).not.toContain('qoder_acp_busy');
   });
 
   it('enforces max image count and total byte budget caps deterministically', () => {

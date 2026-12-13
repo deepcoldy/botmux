@@ -5078,13 +5078,16 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // vision paths (rememberLastCliInput persists attachments, not the
       // derived top-level localImages). Carry them so sendWorkerInput's
       // localImagesForSession rebuilds image blocks on live and cold replays.
+      // localImages-only follow-ups persist their own paths separately.
       const retryAttachments = ds.session.lastAttachments;
+      const retryLocalImages = ds.session.lastLocalImages;
       const retryInput = {
         content: replayed.content,
         ...((ds.lastCliInputIsFollowUp ?? ds.session.lastCliInputIsFollowUp) ? { isFollowUp: true as const } : {}),
         ...(replayed.hookEnvelope ? { hookEnvelope: replayed.hookEnvelope } : {}),
         ...(retryCodexAppInput ? { codexAppInput: retryCodexAppInput } : {}),
         ...(retryAttachments?.length ? { attachments: structuredClone(retryAttachments) } : {}),
+        ...(retryLocalImages?.length ? { localImages: [...retryLocalImages] } : {}),
       };
       const rollbackReplyRouting = inheritTurnReplyRouting(ds, ds.lastCliInputTurnId, retryTurnId);
       let accepted = false;
@@ -5312,6 +5315,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         ...(failedTurn.isFollowUp ? { isFollowUp: true as const } : {}),
         ...(replayed?.hookEnvelope ? { hookEnvelope: replayed.hookEnvelope } : {}),
         ...(!continueMode && failedTurn.attachments ? { attachments: structuredClone(failedTurn.attachments) } : {}),
+        ...(!continueMode && failedTurn.localImages?.length ? { localImages: structuredClone(failedTurn.localImages) } : {}),
         ...(failedTurn.trustedCaller ? { trustedCaller: { ...failedTurn.trustedCaller } } : {}),
         // codexAppInput 描述的是「原样重发那条结构化输入」。续跑发的是一条新指令，
         // 带上旧 sidecar 会让 CLI 收到与正文不符的结构化载荷。

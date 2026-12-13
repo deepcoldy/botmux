@@ -3564,6 +3564,11 @@ export function rememberLastCliInput(
   else delete ds.session.lastCodexAppInput;
   if (normalized.attachments?.length) ds.session.lastAttachments = structuredClone(normalized.attachments);
   else delete ds.session.lastAttachments;
+  // localImages-only follow-ups (e.g. bundled raw-input follow-up) carry no
+  // attachments; persist the paths separately so retry_last_task / /retry can
+  // rebuild Qoder image blocks instead of clearing the previous image set.
+  if (normalized.localImages?.length) ds.session.lastLocalImages = [...normalized.localImages];
+  else delete ds.session.lastLocalImages;
   ds.session.replyThreadAliases = ds.replyThreadAliases;
   ds.session.currentReplyTarget = ds.currentReplyTarget;
   sessionStore.updateSession(ds.session);

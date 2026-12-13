@@ -457,6 +457,26 @@ describe('retry_turn — happy path', () => {
     expect(payload.attachments).toEqual([image]);
   });
 
+  it('retry_last_task preserves localImages-only follow-up paths when no attachments are stored', async () => {
+    // Production bundled raw-input follow-ups call rememberLastCliInput with
+    // only { content, localImages } and no attachments; the persisted
+    // lastLocalImages must survive and be replayed (the R2 P2 regression).
+    const ds = makeDs({
+      worker: null,
+      streamCardId: undefined,
+      lastCliInput: 'follow-up with image',
+      lastUserPrompt: 'follow-up with image',
+      lastCliInputTurnId: 'om_last',
+      usageLimit: { retryReady: true, retryAtMs: 0 },
+      sessionOverrides: { lastLocalImages: ['/tmp/local-only.png'] },
+    } as any);
+    await handleCardAction(actionData(TURN, null, 'retry_last_task'), depsWith(ds), LARK_APP_ID);
+    expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+    const payload = forkWorkerMock.mock.calls[0][1] as any;
+    expect(payload.localImages).toEqual(['/tmp/local-only.png']);
+    expect(payload.attachments).toBeUndefined();
+  });
+
   it('strips clientUserMessageId so a resend cannot be deduped away', async () => {
     const ds = makeDs({
       sessionOverrides: {

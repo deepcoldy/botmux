@@ -847,21 +847,27 @@ function launchSlot(turn: QueuedTurn, recovery?: { placeholder: TurnSlot }): voi
   // open here to read the negotiated capability before deciding to load bytes.
   void (async () => {
     if (turn.localImages && turn.localImages.length > 0) {
-      // Open once to read the negotiated capability before spending bytes on
-      // base64. A failed open is NOT a capability verdict: keep the paths and
-      // load them anyway so a reconnect/retry on a capable connection still
-      // sends the images. The ACP connection applies the authoritative
-      // capability filter immediately before session/prompt.
-      let openSucceeded = false;
-      try {
-        await session.open(controller.signal);
-        openSucceeded = true;
-      } catch {
-        openSucceeded = false;
+      // Resolve the negotiated image capability without perturbing launch
+      // ordering. On a warm connection the capability is already known from
+      // initialize: reading it directly keeps this IIFE synchronous up to
+      // runTurn, so a same-batch pipelined successor cannot overtake or hit
+      // qoder_acp_busy from a redundant open(). On a cold connection we open
+      // once to learn the cap; a failed open is NOT a verdict (leave the
+      // capability unknown and load anyway — the send-time connection gate
+      // filters on whichever reconnect actually sends the prompt).
+      let imageCapable: boolean | undefined;
+      if (session.isConnected()) {
+        imageCapable = session.supportsImagePrompt();
+      } else {
+        try {
+          await session.open(controller.signal);
+          if (session.isConnected()) imageCapable = session.supportsImagePrompt();
+        } catch {
+          imageCapable = undefined;
+        }
       }
       if (!controller.signal.aborted && !closing) {
-        const capabilityKnown = openSucceeded && session.isConnected();
-        if (capabilityKnown && !session.supportsImagePrompt()) {
+        if (imageCapable === false) {
           output.error('[qoder-vision] WARN skipping local images: qodercli did not advertise promptCapabilities.image; using text path\n');
         } else {
           const remainingSlots = Math.max(0, QODER_VISION_MAX_IMAGES - (turn.images?.length ?? 0));
