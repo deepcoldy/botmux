@@ -24952,6 +24952,11 @@ function sendWorkerInputUnmetered(
     ...(opts.trustedCaller ? { trustedCaller: opts.trustedCaller } : {}),
     ...(trustedController ? { trustedController } : {}),
     ...(normalized.rerouteEnvelope ? { rerouteEnvelope: normalized.rerouteEnvelope } : {}),
+    ...(typeof normalized.enqueuedAt === 'number'
+      && Number.isFinite(normalized.enqueuedAt)
+      && normalized.enqueuedAt >= 0
+      ? { enqueuedAt: normalized.enqueuedAt }
+      : {}),
     // A peer bot may deliver several followed cross-chat replies for
     // different source humans/tasks. Each attested continuation is a
     // separate principal and must reach the worker as an independent turn,
@@ -25492,6 +25497,12 @@ export function promoteQueuedActivationTail(
   );
   let exactInput: CliTurnPayload = {
     content: head.cliInput.content,
+    // Carry the original enqueue time into the durable queuedActivationInput
+    // journal so a crash/daemon-restart cold fork replays init with the same
+    // timestamp instead of stamping the recovery moment.
+    ...(typeof head.enqueuedAt === 'number' && Number.isFinite(head.enqueuedAt) && head.enqueuedAt >= 0
+      ? { enqueuedAt: head.enqueuedAt }
+      : {}),
     ...(head.cliInput.isFollowUp ? { isFollowUp: true as const } : {}),
     ...(head.cliInput.hookEnvelope ? { hookEnvelope: head.cliInput.hookEnvelope } : {}),
     ...(codexAppInput ? { codexAppInput } : {}),
@@ -27644,6 +27655,14 @@ function forkWorkerPrepared(
   // Re-read after the group background is committed at the real execution
   // boundary below (after every defer/queue/admission return).
   let prompt = promptPayload.content;
+  // Preserve the original enqueue time across a durable-journal cold fork.
+  // A bare-string prompt (ordinary spawn) has no stamp; the worker falls back
+  // to its own receipt time.
+  const initEnqueuedAt = typeof promptPayload.enqueuedAt === 'number'
+    && Number.isFinite(promptPayload.enqueuedAt)
+    && promptPayload.enqueuedAt >= 0
+    ? promptPayload.enqueuedAt
+    : undefined;
   // R4-B1: the frozen steer authorization rides on the CliTurnPayload (computed
   // once by the daemon at admission, COPIED here). A bare-string promptInput or a
   // system/recovery opening carries no flag ⇒ forced serial. Never re-inferred.
@@ -29097,6 +29116,7 @@ function forkWorkerPrepared(
     ...(nativeSessionTitle ? { nativeSessionTitle } : {}),
     ...(nativeSessionTitlePrompt ? { nativeSessionTitlePrompt } : {}),
     prompt,
+    ...(initEnqueuedAt !== undefined ? { enqueuedAt: initEnqueuedAt } : {}),
     ...(promptCodexAppInput ? { promptCodexAppInput } : {}),
     ...(ds.session.traexNativeContextReceipt ? { traexNativeContextReceipt: ds.session.traexNativeContextReceipt } : {}),
     ...(admittedOpeningLinkRefs.mode === 'disabled'

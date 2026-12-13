@@ -86,7 +86,13 @@ export function composeSessionQueueState(
   const workerState = getReportedWorkerQueueState(ds);
   if (!workerState) return undefined;
 
-  const tail = ds.session.queuedActivationTail ?? [];
+  // Mirror promoteQueuedActivationTail's cancellation filter: a write-ahead
+  // cancel tombstone can be persisted while the physical tail entry is still
+  // being pruned (or after a crash before the cleanup write). Counting it would
+  // over-report and could let a cancelled entry's timestamp win oldest.
+  const cancelledTurnIds = new Set(ds.session.cancelledActivationTurnIds ?? []);
+  const tail = (ds.session.queuedActivationTail ?? [])
+    .filter(entry => !cancelledTurnIds.has(entry.turnId));
   const pendingCount = workerState.pendingCount + tail.length;
   let oldestEnqueuedAt: number | null = workerState.oldestEnqueuedAt;
   for (const entry of tail) {

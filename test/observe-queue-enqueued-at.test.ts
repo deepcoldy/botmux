@@ -288,6 +288,7 @@ describe('worker sendToPty and workerQueueState IPC publication', () => {
       shouldHoldCodexRunnerInput: () => false,
       piSubmitReadyGate: { shouldHold: () => false },
       mergeQueuedCliInput,
+      summarizePendingCliInputQueue,
       coalescePendingScheduledInputs: () => {},
       preemptActiveTurnForNewMessage: () => false,
       tuiPromptBlocking: false,
@@ -359,6 +360,7 @@ describe('worker sendToPty and workerQueueState IPC publication', () => {
       pendingMessages,
       pendingAdoptMessages,
       pendingRawInputs,
+      summarizePendingCliInputQueue,
     };
     const workerQueueState = loadWorkerFunction<() => { pendingCount: number; oldestEnqueuedAt: number | null }>(
       'workerQueueState',
@@ -490,6 +492,36 @@ describe('session-queue-state + dashboard-rows + normalizeSessionRow', () => {
       { observedAt: 1_700_000_025_000 },
     );
     expect(afterClear.queue).toEqual(UNKNOWN_OBSERVE_QUEUE_STATE);
+  });
+
+  it('excludes cancelledActivationTurnIds tombstoned tail entries from count and oldest', () => {
+    const worker = makeFakeWorker(6001);
+    recordWorkerQueueState(worker, { pendingCount: 0, oldestEnqueuedAt: null });
+    const ds = makeDaemonSession({
+      worker,
+      lastScreenStatus: 'working',
+      sessionOverrides: {
+        cancelledActivationTurnIds: ['om_cancelled'],
+        queuedActivationTail: [
+          {
+            id: 'tail-cancelled', order: 1, enqueuedAt: 1_700_000_001_000,
+            userPrompt: 'cancelled first', cliInput: { content: 'cancelled' }, turnId: 'om_cancelled',
+          },
+          {
+            id: 'tail-live', order: 2, enqueuedAt: 1_700_000_009_000,
+            userPrompt: 'live second', cliInput: { content: 'live' }, turnId: 'om_live',
+          },
+        ],
+      },
+    });
+
+    // The write-ahead cancel tombstone may coexist with the physical tail entry
+    // until prune; composition must apply the same filter as promotion.
+    expect(composeSessionQueueState(ds)).toEqual({
+      status: 'known',
+      pendingCount: 1,
+      oldestEnqueuedAt: 1_700_000_009_000,
+    });
   });
 
   it('reports unknown for killed worker, adopted unreported, dormant, parked, closed, failed probe, and malformed wire payloads', () => {

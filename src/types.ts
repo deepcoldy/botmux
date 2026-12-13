@@ -2614,6 +2614,10 @@ export interface CodexAppGenerationCommit {
 /** A legacy CLI prompt plus an optional backend-specific structured sidecar. */
 export interface CliTurnPayload {
   content: string;
+  /** Epoch ms when this turn first entered the queue. Carried on the frozen
+   *  payload so the durable activation journal and a later cold-fork `init`
+   *  replay keep the original enqueue time instead of resetting to recovery. */
+  enqueuedAt?: number;
   /** Daemon-side provenance for a prompt built by buildFollowUpCliInput.
    *  Persisted with queued/replay records so a later cold fork can restore the
    *  once-per-process declarations without changing the live slim payload.

@@ -68,6 +68,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({
 
 import {
   admitQueuedActivationTail,
+  promoteQueuedActivationTail,
   initWorkerPool,
   __testOnly_setupWorkerHandlers,
 } from '../src/core/worker-pool.js';
@@ -202,5 +203,33 @@ describe('worker-pool worker_queue_state IPC and queuedActivationTail enqueuedAt
     // fresh row still referencing the retired process must not read stale state.
     worker.killed = false;
     expect(getReportedWorkerQueueState(makeDs(worker))).toBeUndefined();
+  });
+
+  it('carries enqueuedAt into the durable queuedActivationInput journal on promotion for init recovery', () => {
+    vi.useFakeTimers();
+    const tTail = 1_700_010_002_000;
+    vi.setSystemTime(tTail);
+
+    const worker = makeFakeWorker();
+    const ds = makeDs(worker);
+    __testOnly_setupWorkerHandlers(ds, worker);
+
+    const admitted = admitQueuedActivationTail(ds, {
+      userPrompt: 'tail turn',
+      turnId: 'om_tail_journal',
+      cliInput: { content: 'tail turn' },
+    });
+    expect(admitted?.enqueuedAt).toBe(tTail);
+
+    // send:false runs the same durable journal transition used by worker-detach
+    // reconciliation and daemon restart recovery without a live IPC send.
+    expect(promoteQueuedActivationTail(ds, { send: false })).toBe(true);
+    expect(ds.session.queuedActivationPending).toBe(true);
+    expect(ds.session.queuedActivationInput?.enqueuedAt).toBe(tTail);
+    expect(ds.session.queuedActivationTail).toBeUndefined();
+
+    // The stamp survives a JSON persistence round-trip (SQLite/JSON journal).
+    const restored = JSON.parse(JSON.stringify(ds.session));
+    expect(restored.queuedActivationInput.enqueuedAt).toBe(tTail);
   });
 });
