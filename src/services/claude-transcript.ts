@@ -538,10 +538,21 @@ export class ClaudeModelFallbackTracker {
    *  positive "no notice here" the daemon clears on.
    *
    *  Whatever the batch holds, the NEWEST session-scoped record in it decides:
-   *  an older one is only reported when no newer record follows it here. */
-  observe(events: readonly TranscriptEvent[]): ModelFallbackObservation | null {
+   *  an older one is only reported when no newer record follows it here.
+   *
+   *  `liveSinceCutoffMs` is used at a jsonl switch: the whole drained file is
+   *  folded (so switch records beyond the bounded seed tail are still recovered
+   *  and the newest-record decision stays correct), but assistant models at or
+   *  before the cutoff are HISTORY and must not act as the non-seeded live
+   *  confirmation that clears the restart stale fence. Events without a usable
+   *  timestamp count as live, matching {@link splitTranscriptEventsByCutoff}. */
+  observe(
+    events: readonly TranscriptEvent[],
+    options?: { liveSinceCutoffMs?: number },
+  ): ModelFallbackObservation | null {
     let fallback: ClaudeModelFallbackRecord | null | undefined;
     let servingModel: string | undefined;
+    const cutoffMs = options?.liveSinceCutoffMs;
     for (const ev of events) {
       const rec = parseClaudeModelFallbackEvent(ev);
       if (rec) {
@@ -570,9 +581,23 @@ export class ClaudeModelFallbackTracker {
         continue;
       }
       const serving = servingModelFromAssistantEvent(ev);
-      if (serving) servingModel = serving;
+      // At a switch cutoff, pre-cutoff assistant replies are history: they
+      // must not be folded as a live (non-seeded) confirmation of the restart
+      // fence. Switch records above are still processed regardless of cutoff.
+      if (serving && this.isLiveServingEvent(ev, cutoffMs)) servingModel = serving;
     }
     return this.report(fallback, servingModel, false);
+  }
+
+  /** Whether an assistant event is post-cutoff LIVE evidence. Without a cutoff
+   *  every event is live (the default ingest path). With one, the rule mirrors
+   *  {@link splitTranscriptEventsByCutoff}: a finite timestamp <= cutoff is
+   *  history; a missing/unparseable timestamp or a later time is live. */
+  private isLiveServingEvent(ev: TranscriptEvent, cutoffMs: number | undefined): boolean {
+    if (cutoffMs === undefined) return true;
+    if (typeof ev.timestamp !== 'string') return true;
+    const ms = Date.parse(ev.timestamp);
+    return !Number.isFinite(ms) || ms > cutoffMs;
   }
 
   /** Bind to `claudeSessionId` and report what the transcript tail can show

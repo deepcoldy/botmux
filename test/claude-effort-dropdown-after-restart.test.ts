@@ -228,6 +228,38 @@ describe('Claude effort dropdown after restart (#5087)', () => {
       });
       expect(tracker.observe([assistantEvent('claude-opus-4-6', 'a3')])).toBeNull();
     });
+
+    it('cutoff observe still folds pre-cutoff fallback records while gating history models', () => {
+      const cutoffMs = Date.parse('2026-04-01T10:00:30.000Z');
+      // A session-scoped switch record can sit beyond the bounded seed tail in a
+      // long-lived transcript; narrowing the feed to live events alone would drop it.
+      const deepRecord: TranscriptEvent = {
+        type: 'system',
+        subtype: 'model_fallback',
+        uuid: 'deep-rec-1',
+        sessionId: CLAUDE_SID,
+        timestamp: '2026-04-01T09:00:00.000Z',
+        originalModel: 'claude-fable-5',
+        fallbackModel: 'claude-sonnet-4-6',
+        trigger: 'rate_limit',
+      } as unknown as TranscriptEvent;
+      const historyAssistant = assistantEvent('claude-sonnet-4-6', 'old-a', '2026-04-01T10:00:05.000Z');
+
+      const tracker = new ClaudeModelFallbackTracker();
+      tracker.bind(CLAUDE_SID);
+      const obs = tracker.observe([deepRecord, historyAssistant], { liveSinceCutoffMs: cutoffMs });
+
+      // The record is recovered from history...
+      expect(obs?.fallback).toMatchObject({ uuid: 'deep-rec-1', kind: 'unavailable' });
+      // ...but the pre-cutoff assistant model is not treated as live proof.
+      expect(obs?.servingModel).toBeUndefined();
+      // The history model did not consume the one-shot: the first later live
+      // turn on the same model still ships once.
+      expect(tracker.observe([assistantEvent('claude-sonnet-4-6', 'new-a', '2026-04-01T10:01:00.000Z')])).toEqual({
+        claudeSessionId: CLAUDE_SID,
+        servingModel: 'claude-sonnet-4-6',
+      });
+    });
   });
 
   describe('Full restart end-to-end replay (transcript -> tracker -> worker-pool -> Feishu card)', () => {
@@ -399,13 +431,13 @@ describe('Claude effort dropdown after restart (#5087)', () => {
       },
     );
 
-    it('fingerprint/rotation switch only forwards post-cutoff live events so historical turns do not prematurely clear stale', () => {
+    it('fingerprint switch folds the whole drain with a cutoff so history models do not confirm live', () => {
       const cutoffMs = Date.parse('2026-04-01T10:00:30.000Z');
       appendJsonl(userEvent('historical prompt', 'u-hist', '2026-04-01T10:00:00.000Z'));
       appendJsonl(assistantEvent('claude-sonnet-4-6', 'a-hist', '2026-04-01T10:00:05.000Z'));
 
       const tracker = new ClaudeModelFallbackTracker();
-      const observedBatches: TranscriptEvent[][] = [];
+      const observedCalls: Array<{ events: TranscriptEvent[]; cutoff?: number }> = [];
       const scope: Record<string, any> = {
         bridgeJsonlPath: null,
         bridgeJsonlDir: null,
@@ -421,9 +453,9 @@ describe('Claude effort dropdown after restart (#5087)', () => {
         bridgeQueue: { absorb: () => {} },
         ingestClaudeSwitchLiveAndSettleUnreadTurn: () => {},
         seedModelFallbackFromTranscript: () => { tracker.seed(jsonlPath, CLAUDE_SID); },
-        observeModelFallbackEvents: (_path: string, events: TranscriptEvent[]) => {
-          observedBatches.push(events);
-          tracker.observe(events);
+        observeModelFallbackEvents: (_path: string, events: TranscriptEvent[], options?: { liveSinceCutoffMs?: number }) => {
+          observedCalls.push({ events, cutoff: options?.liveSinceCutoffMs });
+          tracker.observe(events, options);
         },
         modelRequestClock: { observe: () => {} },
         bridgeRememberSessionIdForPath: () => {},
@@ -440,21 +472,25 @@ describe('Claude effort dropdown after restart (#5087)', () => {
       );
       bridgeApplyFingerprintSwitch(jsonlPath, 'switch_test', cutoffMs);
 
-      // Historical events before cutoff were NOT forwarded as live observations.
-      expect(observedBatches).toEqual([[]]);
-      // Therefore the first real post-cutoff live turn on the same model still emits!
+      // The whole drain is folded (so switch records beyond the seed bound are
+      // recovered) but the cutoff is passed through to gate serving models.
+      expect(observedCalls).toHaveLength(1);
+      expect(observedCalls[0].events).toHaveLength(2);
+      expect(observedCalls[0].cutoff).toBe(cutoffMs);
+      // The pre-cutoff historical model did NOT consume the one-shot: the first
+      // real post-cutoff live turn on the same model still emits once.
       expect(tracker.observe([assistantEvent('claude-sonnet-4-6', 'a-live', '2026-04-01T10:01:00.000Z')])).toEqual({
         claudeSessionId: CLAUDE_SID,
         servingModel: 'claude-sonnet-4-6',
       });
     });
 
-    it('fd/mtime rotation switch also forwards only post-cutoff live events', () => {
+    it('fd/mtime rotation switch folds the whole drain with a cutoff for live gating', () => {
       const cutoffMs = Date.parse('2026-04-01T10:00:30.000Z');
       appendJsonl(assistantEvent('claude-sonnet-4-6', 'r-hist', '2026-04-01T10:00:05.000Z'));
 
       const tracker = new ClaudeModelFallbackTracker();
-      const observedBatches: TranscriptEvent[][] = [];
+      const observedCalls: Array<{ events: TranscriptEvent[]; cutoff?: number }> = [];
       const scope: Record<string, any> = {
         bridgeJsonlPath: null,
         bridgeJsonlDir: tmpDir,
@@ -470,9 +506,9 @@ describe('Claude effort dropdown after restart (#5087)', () => {
         bridgeQueue: { absorb: () => {}, ingest: () => {} },
         ingestClaudeSwitchLiveAndSettleUnreadTurn: () => {},
         seedModelFallbackFromTranscript: () => { tracker.seed(jsonlPath, CLAUDE_SID); },
-        observeModelFallbackEvents: (_path: string, events: TranscriptEvent[]) => {
-          observedBatches.push(events);
-          tracker.observe(events);
+        observeModelFallbackEvents: (_path: string, events: TranscriptEvent[], options?: { liveSinceCutoffMs?: number }) => {
+          observedCalls.push({ events, cutoff: options?.liveSinceCutoffMs });
+          tracker.observe(events, options);
         },
         modelRequestClock: { observe: () => {} },
         bridgeRememberSessionIdForPath: () => {},
@@ -498,9 +534,12 @@ describe('Claude effort dropdown after restart (#5087)', () => {
       );
       performRotationSwitch(jsonlPath, cutoffMs, 'switch_test');
 
-      // Same contract as the fingerprint switch: pre-cutoff history is covered
-      // by the seed and must not be re-forwarded as a non-seeded live proof.
-      expect(observedBatches).toEqual([[]]);
+      // Same contract as the fingerprint switch: full drain + cutoff passed.
+      expect(observedCalls).toHaveLength(1);
+      expect(observedCalls[0].events).toHaveLength(1);
+      expect(observedCalls[0].cutoff).toBe(cutoffMs);
+      // Pre-cutoff history model did not consume the one-shot; the first live
+      // post-cutoff turn on the same model still emits once.
       expect(tracker.observe([assistantEvent('claude-sonnet-4-6', 'r-live', '2026-04-01T10:01:00.000Z')])).toEqual({
         claudeSessionId: CLAUDE_SID,
         servingModel: 'claude-sonnet-4-6',

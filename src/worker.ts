@@ -19343,11 +19343,12 @@ function bridgeApplyFingerprintSwitch(matched: string, reason: string, cutoffMs:
   }
   // The switch moved us onto another Claude session: rebind the fallback
   // tracker to it (seed always publishes, so the daemon drops whatever the
-  // previous session left behind) before folding this file's post-cutoff live
-  // events in (pre-cutoff history was already covered by the seed and must not
-  // falsely confirm a live post-spawn model).
+  // previous session left behind) before folding this file's events. The whole
+  // drain is folded so switch records beyond the bounded seed tail are still
+  // recovered; `liveSinceCutoffMs` keeps pre-cutoff history assistant models
+  // from falsely confirming a live post-spawn model.
   seedModelFallbackFromTranscript();
-  observeModelFallbackEvents(matched, live);
+  observeModelFallbackEvents(matched, drained.events, { liveSinceCutoffMs: cutoffMs });
   // Fold history into backgroundTaskTracker (and settle historical stops /
   // re-prove duration markers in backgroundAuthorityHold) BEFORE seeding
   // preexisting live tasks, so tasks that already stopped in history do not
@@ -19778,9 +19779,10 @@ function performRotationSwitch(newPath: string, cutoffMs: number, reason: string
     if (typeof fireClaudeRedriveEdge === 'function') fireClaudeRedriveEdge();
   }
   // Same as the fingerprint switch: rebind the fallback tracker to the Claude
-  // session we just rotated onto, then fold only post-cutoff live events in.
+  // session we just rotated onto, then fold the whole drain (switch records
+  // beyond the seed bound included) while gating live model proof by cutoff.
   seedModelFallbackFromTranscript();
-  observeModelFallbackEvents(newPath, live);
+  observeModelFallbackEvents(newPath, result.events, { liveSinceCutoffMs: cutoffMs });
   // Background tasks survive /clear and report their stop into the NEW file,
   // possibly before this switch noticed it. Launches replayed from an older
   // CLI process are ignored by the tracker itself. Fold history first so
@@ -21563,6 +21565,7 @@ function maybeEmitStructuredRateLimit(events: readonly TranscriptEvent[]): void 
 function observeModelFallbackEvents(
   path: string | null | undefined,
   events: readonly TranscriptEvent[],
+  options?: { liveSinceCutoffMs?: number },
 ): void {
   if (lastInitConfig?.cliId !== 'claude-code') return;
   if (!path || events.length === 0) return;
@@ -21572,7 +21575,7 @@ function observeModelFallbackEvents(
     if (path !== bridgeJsonlPath) return;
     modelFallbackTracker.bind(claudeSessionId);
   }
-  reportModelFallbackObservation(modelFallbackTracker.observe(events));
+  reportModelFallbackObservation(modelFallbackTracker.observe(events, options));
 }
 
 /** Bind the tracker to the CURRENT primary path's Claude session and publish
