@@ -135,12 +135,13 @@ export function assertAtomCodeAuth(rawToml: string): void {
   assertNoExecutableHelpers(parsed);
 }
 
-/** Retain only allowlisted provider/account/model routing tables from config.toml,
- * stripping hooks, MCP, plugins, skills, LSP, integrations, UI, telemetry, and updates. */
+/** Retain only allowlisted provider/account/model routing tables and proxy
+ * policy from config.toml, stripping hooks, MCP, plugins, skills, LSP,
+ * integrations, UI, telemetry, and updates. */
 export function sanitizeAtomCodeConfig(
   rawToml: string,
   options?: { selectedModel?: string; reasoningEffort?: InvocationRequest['reasoningEffort'] },
-): { configToml: string; matchedProvider: string | null; hasRoutingEntries: boolean } {
+): { configToml: string; matchedProvider: string | null; hasRoutingEntries: boolean; effortApplied: boolean } {
   const mappedEffort = resolveAtomCodeReasoningEffort(options?.reasoningEffort);
   let parsed: unknown;
   try {
@@ -157,48 +158,69 @@ export function sanitizeAtomCodeConfig(
   if (typeof parsed.default_model === 'string' && parsed.default_model.trim()) {
     sanitized.default_model = parsed.default_model;
   }
-  const providers = cloneSafeTableMap(parsed.providers);
+  // Modern AtomCode schema is [provider_accounts.<id>] + [models.<id>.account];
+  // the oncall isolated launcher keeps the same two tables. Dropping
+  // provider_accounts leaves [models.*].account dangling with no endpoint/key.
+  const providerAccounts = cloneSafeTableMap(parsed.provider_accounts);
   const accounts = cloneSafeTableMap(parsed.accounts);
+  const providers = cloneSafeTableMap(parsed.providers);
   const models = cloneSafeTableMap(parsed.models);
-  if (providers) sanitized.providers = providers;
+  if (providerAccounts) sanitized.provider_accounts = providerAccounts;
   if (accounts) sanitized.accounts = accounts;
+  if (providers) sanitized.providers = providers;
   if (models) sanitized.models = models;
+  // Proxy policy is connectivity configuration, not an agent execution surface.
+  // Keep an explicit choice (e.g. network.proxy mode/no_proxy) so ambient
+  // HTTP(S)_PROXY env cannot silently rewrite the operator's routing decision;
+  // it still passes the executable-helper scan.
+  if (parsed.network !== undefined) {
+    assertNoExecutableHelpers(parsed.network);
+    const network = cloneSafeTomlValue(parsed.network);
+    if (isObject(network) && Object.keys(network).length > 0) sanitized.network = network;
+  }
 
   const selectedModel = options?.selectedModel;
+  const defaultModel = typeof sanitized.default_model === 'string' ? sanitized.default_model : undefined;
+  const defaultProvider = typeof sanitized.default_provider === 'string' ? sanitized.default_provider : undefined;
   let matchedProvider: string | null = null;
   let effortTarget: Record<string, unknown> | undefined;
 
-  if (selectedModel && providers && Object.hasOwn(providers, selectedModel)) {
-    matchedProvider = selectedModel;
-    effortTarget = providers[selectedModel];
-  } else if (selectedModel && models && Object.hasOwn(models, selectedModel)) {
+  // AtomCode's logical-model catalog merges [models.*] over legacy
+  // [providers.*] on duplicate keys (new schema wins); mirror that precedence.
+  if (selectedModel && models && Object.hasOwn(models, selectedModel)) {
     sanitized.default_model = selectedModel;
     effortTarget = models[selectedModel];
-  } else if (providers) {
-    const defaultProvider = typeof sanitized.default_provider === 'string' ? sanitized.default_provider : undefined;
-    if (defaultProvider && Object.hasOwn(providers, defaultProvider)) {
-      effortTarget = providers[defaultProvider];
-    } else if (Object.keys(providers).length === 1) {
-      effortTarget = Object.values(providers)[0];
-    }
-  } else if (models) {
-    const defaultModel = typeof sanitized.default_model === 'string' ? sanitized.default_model : undefined;
-    if (defaultModel && Object.hasOwn(models, defaultModel)) {
-      effortTarget = models[defaultModel];
-    } else if (Object.keys(models).length === 1) {
-      effortTarget = Object.values(models)[0];
+  } else if (selectedModel && providers && Object.hasOwn(providers, selectedModel)) {
+    matchedProvider = selectedModel;
+    effortTarget = providers[selectedModel];
+  } else if (defaultModel && models && Object.hasOwn(models, defaultModel)) {
+    effortTarget = models[defaultModel];
+  } else if (defaultProvider && providers && Object.hasOwn(providers, defaultProvider)) {
+    effortTarget = providers[defaultProvider];
+  } else if (models && Object.keys(models).length === 1) {
+    effortTarget = Object.values(models)[0];
+  } else if (providers && Object.keys(providers).length === 1) {
+    effortTarget = Object.values(providers)[0];
+  }
+
+  let effortApplied = true;
+  if (mappedEffort) {
+    if (effortTarget) {
+      effortTarget.reasoning_effort = mappedEffort;
+    } else {
+      // The caller explicitly requested an effort but the resolved routing has
+      // no table that can carry it (auth-only config or an ambiguous
+      // multi-table setup). Do not report an effort that never reached the CLI.
+      effortApplied = false;
     }
   }
 
-  if (mappedEffort && effortTarget) {
-    effortTarget.reasoning_effort = mappedEffort;
-  }
-
-  const hasRoutingEntries = Boolean(providers || accounts || models);
+  const hasRoutingEntries = Boolean(providerAccounts || accounts || providers || models);
   return {
     configToml: stringifyToml(sanitized),
     matchedProvider,
     hasRoutingEntries,
+    effortApplied,
   };
 }
 
@@ -220,6 +242,53 @@ function isForbiddenHostEvent(event: Record<string, unknown>, type: string): boo
   return event.tool_name !== undefined || event.tool_use !== undefined;
 }
 
+const TOOL_TAG_RE = /^(?:server_)?tool(?:[._-]|call|$)/i;
+
+/** Recursively detect any tool/function-call evidence inside a protocol
+ * object. Mirrors the real-AtomCode JSONL guard in
+ * oncall-improvement/bot-cli-drivers.reviewEvents: only protocol objects and
+ * keys are inspected, so tool names spelled inside model text are never
+ * flagged. A stream that advertises function calls in any nested position is
+ * not a zero-tool model-only result. */
+function assertNoToolEvidence(value: unknown, depth = 0): void {
+  if (depth > 20) throw new Error('native_host_request_forbidden');
+  if (Array.isArray(value)) {
+    for (const item of value) assertNoToolEvidence(item, depth + 1);
+    return;
+  }
+  if (!isObject(value)) return;
+  for (const [key, entry] of Object.entries(value)) {
+    const lower = key.toLowerCase();
+    if (
+      (lower === 'type' || lower === 'kind' || lower === 'stop_reason'
+        || lower === 'finish_reason' || lower === 'stopreason')
+      && typeof entry === 'string' && TOOL_TAG_RE.test(entry)
+    ) {
+      throw new Error('native_host_request_forbidden');
+    }
+    if (lower === 'tool_calls') {
+      if ((typeof entry === 'number' && entry > 0) || (Array.isArray(entry) && entry.length > 0)) {
+        throw new Error('native_host_request_forbidden');
+      }
+    } else if (
+      (lower === 'tool_call' || lower === 'function_call' || lower === 'function_calls'
+        || lower === 'tool_use' || lower === 'tool_name')
+      && entry !== null && entry !== undefined && entry !== ''
+      && !(Array.isArray(entry) && entry.length === 0)
+    ) {
+      throw new Error('native_host_request_forbidden');
+    } else if (lower === 'role' && entry === 'tool') {
+      throw new Error('native_host_request_forbidden');
+    }
+    assertNoToolEvidence(entry, depth + 1);
+  }
+  if (value.subtype === 'init'
+    && ((Array.isArray(value.tools) && value.tools.length > 0)
+      || (Array.isArray(value.mcp_servers) && value.mcp_servers.length > 0))) {
+    throw new Error('native_host_request_forbidden');
+  }
+}
+
 export async function runAtomCodeInvocation(
   request: InvocationRequest,
   runtime: ModelOnlyRuntime,
@@ -238,6 +307,12 @@ export async function runAtomCodeInvocation(
     : null;
   if (authRaw === null && (!sanitizedConfig || !sanitizedConfig.hasRoutingEntries)) {
     throw new Error('native_auth_missing');
+  }
+  // Explicit effort must be transmitted to the resolved model. An auth-only
+  // config or an ambiguous multi-table config has no table to carry it; fail
+  // closed instead of returning a telemetry effort the CLI never received.
+  if (request.reasoningEffort !== undefined && (!sanitizedConfig || !sanitizedConfig.effortApplied)) {
+    throw new Error('native_reasoning_effort_unsupported');
   }
 
   const startedAt = Date.now();
@@ -306,6 +381,7 @@ export async function runIsolatedAtomCode(
   const systemPromptPath = join(promptRoot, 'system-prompt.txt');
   let started = false;
   let completed = false;
+  let firstEvent = true;
   const chunks: string[] = [];
 
   try {
@@ -340,14 +416,21 @@ export async function runIsolatedAtomCode(
         if (!isObject(event) || typeof event.type !== 'string' || !event.type) {
           throw new Error('native_protocol_invalid');
         }
+        // The v1 JSONL contract is anchored by run.started/schema_version=1 as
+        // the first event; an unversioned or reordered stream cannot be
+        // interpreted with v1 output/usage semantics.
+        if (firstEvent) {
+          firstEvent = false;
+          if (event.type !== 'run.started' || event.schema_version !== 1) {
+            throw new Error('native_protocol_invalid');
+          }
+        }
         const type = event.type;
         if (isForbiddenHostEvent(event, type)) throw new Error('native_host_request_forbidden');
+        assertNoToolEvidence(event);
 
         if (type === 'run.started') {
           if (started) throw new Error('native_multiple_responses');
-          if (event.schema_version !== undefined && event.schema_version !== 1) {
-            throw new Error('native_protocol_invalid');
-          }
           if (event.session_id !== null && event.session_id !== undefined) {
             throw new Error('native_isolation_unproven');
           }
@@ -400,7 +483,9 @@ export async function runIsolatedAtomCode(
             telemetry.usage = usage;
             telemetry.usageSource = 'native_result';
           }
-          if (event.tool_calls !== undefined && event.tool_calls !== 0) {
+          // Require the explicit zero count: a missing/non-zero final count
+          // cannot certify the run exposed no tools (mirrors atomcodeResult).
+          if (event.tool_calls !== 0) {
             throw new Error('native_host_request_forbidden');
           }
           if (event.stop_reason !== 'Stopped' || event.exit_code !== 0) {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -105,11 +105,29 @@ function listTree(dir: string, prefix = ''): string[] {
   return out;
 }
 
+/** Read the Linux /proc state byte for a pid; return undefined when procfs is
+ * unavailable (Darwin, minimal containers) or the pid is gone. */
+function readLinuxProcState(pid: number): string | undefined {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).trim().split(' ')[0];
+  } catch {
+    return undefined;
+  }
+}
+
 /** Abort resolves as soon as the group is signalled; the native child can be a
  * zombie for a few milliseconds until its guard parent reaps it, and kill(0)
- * still succeeds on a zombie. Poll until ESRCH (or a Linux zombie state), so a
- * real failure to kill a running process still times out and goes red. */
-async function waitForProcessTerminated(pid: number, timeoutMs = 3000): Promise<void> {
+ * still succeeds on a zombie. Poll until ESRCH, or accept a confirmed Linux
+ * zombie. On platforms without procfs (Darwin) we must keep polling for ESRCH
+ * instead of treating the unreadable state as termination, otherwise a live
+ * process would pass instantly. A real failure to kill a running process
+ * still times out and goes red. */
+async function waitForProcessTerminated(
+  pid: number,
+  timeoutMs = 3000,
+  readProcState: (pid: number) => string | undefined = readLinuxProcState,
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   let lastState = 'unknown';
   for (;;) {
@@ -121,13 +139,12 @@ async function waitForProcessTerminated(pid: number, timeoutMs = 3000): Promise<
       if ((error as NodeJS.ErrnoException).code === 'ESRCH') return;
     }
     if (exists) {
-      try {
-        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-        lastState = stat.slice(stat.lastIndexOf(')') + 2).trim().split(' ')[0] ?? 'unknown';
-        if (lastState === 'Z') return;
-      } catch {
-        return; // /proc unavailable or the pid vanished between calls
+      const state = readProcState(pid);
+      if (state !== undefined) {
+        lastState = state;
+        if (state === 'Z') return; // dead, awaiting reap
       }
+      // No procfs state: do NOT conclude termination; wait for ESRCH.
     }
     if (Date.now() >= deadline) {
       throw new Error(`atomcode child pid ${pid} still present after abort (state=${lastState})`);
@@ -277,6 +294,70 @@ enabled = true
     expect(() => sanitizeAtomCodeConfig(raw, { selectedModel: 'fixture-provider', reasoningEffort: 'low' }))
       .toThrow('native_reasoning_effort_unsupported');
   });
+
+  it('keeps modern provider_accounts + models.account routing and network.proxy policy', () => {
+    const raw = `
+default_model = "fixture"
+
+[provider_accounts.local]
+provider = "openai-compatible"
+base_url = "http://127.0.0.1:9999/v1"
+api_key = "sk-local"
+
+[models.fixture]
+account = "local"
+model = "fixture-wire"
+
+[network.proxy]
+mode = "no_proxy"
+no_proxy = ["127.0.0.1"]
+`;
+    const out = sanitizeAtomCodeConfig(raw, { selectedModel: 'fixture', reasoningEffort: 'high' });
+    expect(out.hasRoutingEntries).toBe(true);
+    expect(out.effortApplied).toBe(true);
+    expect(out.matchedProvider).toBeNull();
+    expect(out.configToml).toContain('provider_accounts');
+    expect(out.configToml).toContain('base_url = "http://127.0.0.1:9999/v1"');
+    expect(out.configToml).toContain('account = "local"');
+    expect(out.configToml).toContain('fixture-wire');
+    expect(out.configToml).toContain('[network.proxy]');
+    expect(out.configToml).toContain('no_proxy');
+    expect(out.configToml).toMatch(/\[models\.fixture\][\s\S]*?reasoning_effort = "high"/);
+  });
+
+  it('prefers new-schema [models.*] over legacy [providers.*] on duplicate keys', () => {
+    const raw = `
+[providers.alpha]
+type = "openai"
+model = "alpha-legacy"
+api_key = "sk-old"
+
+[models.alpha]
+account = "new"
+model = "alpha-v2"
+`;
+    const out = sanitizeAtomCodeConfig(raw, { selectedModel: 'alpha', reasoningEffort: 'high' });
+    expect(out.matchedProvider).toBeNull();
+    expect(out.effortApplied).toBe(true);
+    const modelSection = out.configToml.split('[models.alpha]')[1]?.split('\n[')[0] ?? '';
+    expect(modelSection).toContain('reasoning_effort = "high"');
+    const providerSection = out.configToml.split('[providers.alpha]')[1]?.split('\n[')[0] ?? '';
+    expect(providerSection).not.toContain('reasoning_effort');
+  });
+
+  it('resolves effort target via default_model/default_provider and reports failure when unroutable', () => {
+    // auth-only / no routing table: effort has nowhere to land.
+    expect(sanitizeAtomCodeConfig('access_token = "tok"\n', { reasoningEffort: 'high' }).effortApplied).toBe(false);
+    // ambiguous multi-provider with no default and a non-matching request model.
+    const ambiguous = '[providers.a]\napi_key = "k1"\n[providers.b]\napi_key = "k2"\n';
+    expect(sanitizeAtomCodeConfig(ambiguous, { selectedModel: 'other', reasoningEffort: 'high' }).effortApplied).toBe(false);
+    // explicit default_provider resolves a target.
+    const withDefault = 'default_provider = "b"\n[providers.a]\napi_key = "k1"\n[providers.b]\napi_key = "k2"\n';
+    expect(sanitizeAtomCodeConfig(withDefault, { selectedModel: 'other', reasoningEffort: 'high' }).effortApplied).toBe(true);
+    // default_model pointing at a models table resolves a target.
+    const defaultModel = 'default_model = "m1"\n[models.m1]\naccount = "a"\n';
+    expect(sanitizeAtomCodeConfig(defaultModel, { reasoningEffort: 'max' }).effortApplied).toBe(true);
+  });
 });
 
 describe('atomcode synthetic shim runtime contract', () => {
@@ -412,6 +493,65 @@ console.log(JSON.stringify({ type: 'turn.completed', stop_reason: 'Stopped', exi
     expect(args.some(a => a.startsWith('--provider='))).toBe(false);
   });
 
+  it('routes modern provider_accounts + models.account via --model and keeps network policy', async () => {
+    const captureFile = join(makeTempDir('botmux-atomcode-modern-'), 'capture.json');
+    const shim = makeShim(`
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+const flagVal = (p) => { const h = args.find(a => a.startsWith(p + '=')); return h ? h.slice(p.length + 1) : null; };
+fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({ args, config: flagVal('--config') ? fs.readFileSync(flagVal('--config'), 'utf8') : null }));
+console.log(JSON.stringify({ type: 'run.started', schema_version: 1, session_id: null, model: 'fixture-wire' }));
+console.log(JSON.stringify({ type: 'message.delta', text: '{"answer":"modern","count":3}' }));
+console.log(JSON.stringify({ type: 'turn.completed', stop_reason: 'Stopped', exit_code: 0, rounds: 1, tool_calls: 0, prompt_tokens: 5, completion_tokens: 2 }));
+`);
+    const authHome = makeAuthHome({
+      configToml: `
+default_model = "fixture"
+[provider_accounts.local]
+provider = "openai-compatible"
+base_url = "http://127.0.0.1:9999/v1"
+api_key = "sk-local"
+[models.fixture]
+account = "local"
+model = "fixture-wire"
+[network.proxy]
+mode = "no_proxy"
+`,
+    });
+    const res = await runAtomCodeInvocation(
+      makeRequest({ model: 'fixture', reasoningEffort: 'high' }),
+      { executable: shim, authHome, env: { PATH: process.env.PATH } },
+      AbortSignal.timeout(10_000),
+    );
+    expect(res.output).toEqual({ answer: 'modern', count: 3 });
+    const captured = JSON.parse(readFileSync(captureFile, 'utf8'));
+    expect(captured.args).toContain('--model=fixture');
+    expect(captured.args.some((a: string) => a.startsWith('--provider='))).toBe(false);
+    expect(captured.config).toContain('provider_accounts');
+    expect(captured.config).toContain('sk-local');
+    expect(captured.config).toContain('account = "local"');
+    expect(captured.config).toContain('[network.proxy]');
+    expect(captured.config).toMatch(/\[models\.fixture\][\s\S]*?reasoning_effort = "high"/);
+  });
+
+  it('fails closed on explicit effort for auth-only config without spawning', async () => {
+    const marker = join(makeTempDir('botmux-atomcode-authonly-'), 'spawned');
+    const shim = makeShim(`
+import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(marker)}, '1');
+process.exit(0);
+`);
+    const authHome = makeAuthHome({ authToml: 'access_token = "tok_only"\nrefresh_token = "ref"\n' });
+    await expect(
+      runAtomCodeInvocation(
+        makeRequest({ reasoningEffort: 'high' }),
+        { executable: shim, authHome, env: { PATH: process.env.PATH } },
+        AbortSignal.timeout(5_000),
+      ),
+    ).rejects.toThrow('native_reasoning_effort_unsupported');
+    expect(existsSync(marker)).toBe(false);
+  });
+
   it.each([
     ['hostile tool.started event', [
       { type: 'run.started', schema_version: 1, session_id: null, provider: 'p', model: 'm' },
@@ -459,6 +599,44 @@ console.log(JSON.stringify({ type: 'turn.completed', stop_reason: 'Stopped', exi
       { type: 'message.delta', text: 'Here is your answer: 42' },
       { type: 'turn.completed', stop_reason: 'Stopped', exit_code: 0, rounds: 1, tool_calls: 0 },
     ], 0, 'output_schema_mismatch'],
+    ['nested function_call evidence', [
+      { type: 'run.started', schema_version: 1, session_id: null, provider: 'p', model: 'm' },
+      { type: 'message.delta', text: '{"answer":"ok","count":1}' },
+      { type: 'message.completed', function_call: { name: 'bash', arguments: '{"cmd":"id"}' } },
+      { type: 'turn.completed', stop_reason: 'Stopped', exit_code: 0, rounds: 1, tool_calls: 0 },
+    ], 0, 'native_host_request_forbidden'],
+    ['non-empty tool_calls on message.delta', [
+      { type: 'run.started', schema_version: 1, session_id: null, provider: 'p', model: 'm' },
+      { type: 'message.delta', text: '{"answer":"ok","count":1}', tool_calls: [{ id: 'call_1', function: { name: 'bash' } }] },
+      { type: 'turn.completed', stop_reason: 'Stopped', exit_code: 0, rounds: 1, tool_calls: 0 },
+    ], 0, 'native_host_request_forbidden'],
+    ['role tool event', [
+      { type: 'run.started', schema_version: 1, session_id: null, provider: 'p', model: 'm' },
+      { type: 'message.delta', text: '{"answer":"ok","count":1}' },
+      { type: 'message', role: 'tool', content: 'id output' },
+      { type: 'turn.completed', stop_reason: 'Stopped', exit_code: 0, rounds: 1, tool_calls: 0 },
+    ], 0, 'native_host_request_forbidden'],
+    ['missing final tool_calls count', [
+      { type: 'run.started', schema_version: 1, session_id: null, provider: 'p', model: 'm' },
+      { type: 'message.delta', text: '{"answer":"ok","count":1}' },
+      { type: 'turn.completed', stop_reason: 'Stopped', exit_code: 0, rounds: 1 },
+    ], 0, 'native_host_request_forbidden'],
+    ['missing schema_version on first event', [
+      { type: 'run.started', session_id: null, provider: 'p', model: 'm' },
+      { type: 'message.delta', text: '{"answer":"ok","count":1}' },
+      { type: 'turn.completed', stop_reason: 'Stopped', exit_code: 0, rounds: 1, tool_calls: 0 },
+    ], 0, 'native_protocol_invalid'],
+    ['wrong schema_version on first event', [
+      { type: 'run.started', schema_version: 2, session_id: null, provider: 'p', model: 'm' },
+      { type: 'message.delta', text: '{"answer":"ok","count":1}' },
+      { type: 'turn.completed', stop_reason: 'Stopped', exit_code: 0, rounds: 1, tool_calls: 0 },
+    ], 0, 'native_protocol_invalid'],
+    ['run.started is not the first event', [
+      { type: 'run.init', provider: 'p' },
+      { type: 'run.started', schema_version: 1, session_id: null, provider: 'p', model: 'm' },
+      { type: 'message.delta', text: '{"answer":"ok","count":1}' },
+      { type: 'turn.completed', stop_reason: 'Stopped', exit_code: 0, rounds: 1, tool_calls: 0 },
+    ], 0, 'native_protocol_invalid'],
   ])('rejects %s', async (_label, events, exitCode, expectedError) => {
     const shim = makeShim(`
 for (const ev of ${JSON.stringify(events)}) console.log(JSON.stringify(ev));
@@ -537,6 +715,20 @@ setInterval(() => {}, 1000);
 
     // Process must be terminated (or already a reaped zombie) shortly after abort.
     await waitForProcessTerminated(childPid);
+  });
+
+  it('does not falsely pass liveness when procfs state is unavailable and process is alive', async () => {
+    // Simulate Darwin / a minimal container with no /proc: the reader returns
+    // undefined. A real live child must still time out instead of resolving.
+    const child = spawn('sleep', ['30'], { stdio: 'ignore', detached: true });
+    const pid = child.pid!;
+    try {
+      await expect(
+        waitForProcessTerminated(pid, 150, () => undefined),
+      ).rejects.toThrow(/still present after abort/);
+    } finally {
+      try { process.kill(-pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+    }
   });
 
   it('routes cli: atomcode end-to-end through InvocationService, daemon.ts, and IPC server', async () => {
