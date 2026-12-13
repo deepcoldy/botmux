@@ -13097,6 +13097,38 @@ export function requestSessionRestart(
     } catch (hookError) {
       logger.warn(`[${tag(ds)}] restart-begin lifecycle hook failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
     }
+    // Shared start-failure reconciliation for BOTH the synchronous throw path
+    // and a send throw that surfaces later inside the bootstrap FIFO flush (which
+    // runs outside execute()'s stack). Restores the optimistic readiness clears
+    // and fires the restart-abort hold rollback exactly once per attempt.
+    const handleRestartStartFailure = (error: unknown): void => {
+      start.failure = { error };
+      const priorReadiness = untouchedRestartReadiness.get(attemptId);
+      if (priorReadiness) {
+        ds.workerReady = priorReadiness.workerReady;
+        ds.cliReady = priorReadiness.cliReady;
+      }
+      untouchedRestartReadiness.delete(attemptId);
+      try {
+        callbacks?.onSessionRestartAborted?.(ds, { workerGeneration: ds.workerGeneration, error });
+      } catch (hookError) {
+        logger.warn(`[${tag(ds)}] restart-aborted callback failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
+      }
+      if (isSessionLaunchModelBlockedError(error) && callbacks && observer.source !== 'cli_crash') {
+        const content = tr('worker.traex_auto_model.catalog_empty', {}, botLocale(getBot(ds.larkAppId).config));
+        void callbacks.sessionReply(sessionAnchorId(ds), content, 'text', ds.larkAppId,
+          ds.currentReplyTarget?.turnId, { sourceSessionId: ds.session.sessionId }).catch(replyError => {
+            logger.error(`[${tag(ds)}] Failed to report empty TraeX model pool: ${String(replyError)}`);
+          });
+      }
+      const before = topicEffortRestartReadiness.get(ds.session.sessionId);
+      if (opts.topicEffort && before?.attemptId === attemptId && before.worker === ds.worker
+        && before.workerGeneration === ds.workerGeneration) {
+        ds.workerReady = before.workerReady;
+        ds.cliReady = before.cliReady;
+        topicEffortRestartReadiness.delete(ds.session.sessionId);
+      }
+    };
     try {
       if (ds.worker && !ds.worker.killed) {
         const restartTarget = ds.worker;
@@ -13170,6 +13202,11 @@ export function requestSessionRestart(
               confirmAdoptedQoderStartupMode(ds, restartQoderPatch.qoderPermissionMode ?? null, restartQoderSeq);
             }
             ds.cliStartupFailureReason = undefined;
+            // Fence late writes only once the restart IPC actually dispatched.
+            // For a bootstrap-queued restart this runs at flush success; a queued
+            // send failure must not advance the generation (else stale quota/
+            // statusline filtering hides the old CLI).
+            if (nextStatuslineLaunchGen) speculateStatuslineLaunchGen(ds, nextStatuslineLaunchGen);
           };
           // Order behind any init still queued in the standalone IPC-bootstrap
           // FIFO. Without this a restart could overtake the fork init, reach the
@@ -13202,8 +13239,10 @@ export function requestSessionRestart(
               }
               if (queued) {
                 // This runs later inside the FIFO flush whose try/catch only logs;
-                // settle the coordinator explicitly so readiness/observer recover
-                // and the next restart gets a fresh attempt instead of joining.
+                // reuse the exact synchronous start-failure reconciliation
+                // (readiness restore + restart-abort) then settle the coordinator
+                // so observer/readiness recover and the next restart is fresh.
+                handleRestartStartFailure(sendError);
                 restartCoordinator.resolve(ds.session.sessionId, attemptId, 'failed');
                 logger.warn(
                   `[${tag(ds)}] queued restart IPC dispatch failed for attempt ${attemptId}: `
@@ -13238,11 +13277,10 @@ export function requestSessionRestart(
           }
           throw sendError;
         }
-        // Fence late writes while the replacement is being negotiated, but do
-        // not clear the snapshot or mark the active model stale yet: a folded
-        // restart may keep the current CLI, and a warm reattach may reuse an
-        // older pane. The worker's attestation commits the actual outcome.
-        if (!opts.topicEffort && nextStatuslineLaunchGen) speculateStatuslineLaunchGen(ds, nextStatuslineLaunchGen);
+        // The statusline-generation fence is advanced inside settleRestartDispatch
+        // only after a successful dispatch (including the bootstrap-flush success),
+        // so a queued send failure cannot leave a stale generation filtering the
+        // old CLI's quota/statusline.
         return;
       }
       if (opts.applyModelPinNow) throw new Error('Codex model pin worker changed before restart');
@@ -13269,41 +13307,7 @@ export function requestSessionRestart(
         restartAttemptId: attemptId,
       });
     } catch (error) {
-      start.failure = { error };
-      // Roll back the optimistic readiness clears before the abort callback
-      // re-observes the healthy old CLI (R19 P2-2); the snapshot is absent
-      // when the failure happened before the clears (e.g. model persistence).
-      const priorReadiness = untouchedRestartReadiness.get(attemptId);
-      if (priorReadiness) {
-        ds.workerReady = priorReadiness.workerReady;
-        ds.cliReady = priorReadiness.cliReady;
-      }
-      untouchedRestartReadiness.delete(attemptId);
-      // The restart-begin hold was opened before the attempt failed to start
-      // (persistence/send/fork error): let the daemon roll it back and re-arm
-      // the still-healthy old CLI instead of holding until the TTL.
-      try {
-        callbacks?.onSessionRestartAborted?.(ds, { workerGeneration: ds.workerGeneration, error });
-      } catch (hookError) {
-        logger.warn(`[${tag(ds)}] restart-aborted callback failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
-      }
-      if (isSessionLaunchModelBlockedError(error) && callbacks && observer.source !== 'cli_crash') {
-        const content = tr('worker.traex_auto_model.catalog_empty', {}, botLocale(getBot(ds.larkAppId).config));
-        // The coordinator settles the restart observer as failed; this notice
-        // carries the machine-readable catalog_empty reason to the same turn.
-        void callbacks.sessionReply(sessionAnchorId(ds), content, 'text', ds.larkAppId,
-          ds.currentReplyTarget?.turnId, { sourceSessionId: ds.session.sessionId }).catch(replyError => {
-            logger.error(`[${tag(ds)}] Failed to report empty TraeX model pool: ${String(replyError)}`);
-          });
-      }
-      const before = topicEffortRestartReadiness.get(ds.session.sessionId);
-      if (opts.topicEffort && before?.attemptId === attemptId && before.worker === ds.worker
-        && before.workerGeneration === ds.workerGeneration) {
-        ds.workerReady = before.workerReady;
-        ds.cliReady = before.cliReady;
-        topicEffortRestartReadiness.delete(ds.session.sessionId);
-      }
-
+      handleRestartStartFailure(error);
       // Rethrow: the coordinator settles this fresh attempt as `failed`.
       throw error;
     }
