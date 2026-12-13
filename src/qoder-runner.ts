@@ -356,6 +356,13 @@ const session = new QoderAcpSession({
     publishUsageUpdate(usage);
   },
   onWarning(warning) {
+    // qoder-vision diagnostics carry their own tag; keep them on that channel
+    // instead of prefixing the generic mcp-gateway label (which misleads triage).
+    const visionMatch = /^\[qoder-vision\]\s*([\s\S]*)$/.exec(warning);
+    if (visionMatch) {
+      output.error(`[qoder-vision] WARN ${visionMatch[1]}\n`);
+      return;
+    }
     // Non-fatal gateway reconcile diagnostic (the turn still runs; the
     // gateway entry may be absent, e.g. a refused symlink path).
     output.error(`[mcp-gateway] WARN ${warning}\n`);

@@ -24800,6 +24800,12 @@ function sendWorkerInputUnmetered(
   let nativeSessionTitle: string | undefined;
 
   if (hasQueuedActivationAdmissionGate(ds)) {
+    // Derive Qoder image paths (including the attachments-only fallback)
+    // BEFORE staging into the durable activation tail: the tail copy below only
+    // persists `localImages`, and this branch returns before the later
+    // localImagesForSession derivation. Without this an attachments-only retry
+    // would lose both image carriers across admit -> promote.
+    const stagedLocalImages = localImagesForSession(ds, effectiveCliId, normalized);
     const queuedTurnId = effectiveTurnId
       ?? routingTurnId
       ?? `queued-activation-followup-${randomUUID()}`;
@@ -24813,8 +24819,8 @@ function sendWorkerInputUnmetered(
           ...(normalized.codexAppInput
             ? { codexAppInput: normalized.codexAppInput }
             : {}),
-          ...(normalized.localImages?.length
-            ? { localImages: [...normalized.localImages] }
+          ...(stagedLocalImages?.length
+            ? { localImages: [...stagedLocalImages] }
             : {}),
           ...(normalized.linkRefs ? { linkRefs: normalized.linkRefs } : {}),
           // R4-B1: freeze the admission-time steer authorization into the queued
