@@ -45,7 +45,10 @@ vi.mock('./e2e-browser/helpers.js', async (original) => ({
   },
 }));
 
-vi.mock('playwright', () => ({ chromium: { launch: fake.launch } }));
+vi.mock('playwright', () => ({ chromium: {
+  launchServer: fake.launch,
+  connect: async (endpoint: { browser: any }) => endpoint.browser,
+} }));
 vi.mock('@midscene/web/playwright', () => ({
   PlaywrightAgent: class {
     destroy = vi.fn(async () => { await delay(fake.timings.destroy); });
@@ -76,10 +79,15 @@ function rig() {
   const browser = {
     once: () => {},
     newContext: vi.fn(async () => context),
-    close: vi.fn(async () => { await delay(fake.timings.browserClose); }),
+    close: vi.fn(async () => {}),
   } as any;
-  fake.launch.mockResolvedValue(browser);
-  return { browser, context, page };
+  const server = {
+    wsEndpoint: () => ({ browser }),
+    close: vi.fn(async () => { await delay(fake.timings.browserClose); }),
+    kill: vi.fn(async () => {}),
+  } as any;
+  fake.launch.mockResolvedValue(server);
+  return { browser, context, page, server };
 }
 
 beforeEach(() => {
