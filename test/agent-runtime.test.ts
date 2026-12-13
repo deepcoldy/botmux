@@ -241,6 +241,13 @@ describe('runtime plugin hook call', () => {
     const [firstMessage, secondMessage] = await Promise.all([firstOutcome, secondOutcome]);
     expect(firstMessage).toMatch(/changed while loading/);
     expect(secondMessage).toMatch(/changed while loading/);
+
+    // Roll the entry back to a valid module. The path stays poisoned for this
+    // worker generation: a later launch must still be refused with the "earlier"
+    // marker instead of being rebound to the ESM-cached module/fingerprint pair
+    // (deleting the poison lookup makes this third call resolve and goes red).
+    writeFileSync(file, "export function beforeAgentSpawn() { return { bin:'/bin/w', args:[], cwd:'/', env:{ VER:'rollback' } }; }\n");
+    await expect(resolveAgentRuntime(file, launch)).rejects.toThrow(/changed while loading earlier/);
   }, 15000);
 
   it('rejects a sparse args array instead of materializing an undefined argument', async () => {
