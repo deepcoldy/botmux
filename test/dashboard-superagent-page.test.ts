@@ -138,6 +138,21 @@ describe('Super-Agent 工单筛选', () => {
     expect(detailTitle()).toBe(alpha.title);
   });
 
+  it('重复点击当前已激活的状态页签不解除置顶工单', () => {
+    // 默认「进行中」页签只含 alpha；从近期记录置顶 closed 的 beta。
+    const eventLink = view!.root.findByProps({ className: 'sa-ticket-link-btn' });
+    click(eventLink);
+    expect(detailTitle()).toBe(beta.title);
+    expect(enabledActions()).toEqual([tr('superAgent.reopenTicket')]);
+
+    // 点击当前已激活的「进行中」页签不改变筛选，置顶的 beta 应继续留在详情。
+    const activeTab = list().find(node =>
+      node.props.role === 'tab' && node.children[0] === tr('superAgent.filter.active'));
+    click(activeTab);
+    expect(detailTitle()).toBe(beta.title);
+    expect(enabledActions()).toEqual([tr('superAgent.reopenTicket')]);
+  });
+
   it('标记完成后仍显示该工单，可直接重新打开', async () => {
     let alphaStatus: SuperAgentDashboardTicket['status'] = 'open';
     const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
