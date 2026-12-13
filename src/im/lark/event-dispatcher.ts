@@ -3499,13 +3499,21 @@ export interface AskCustomReplyCandidate {
  * 一致：让**判据本身**能被回归测试直接咬住。拦截命中后的鉴权仍在 broker 内由
  * canTalkChecker 判定，本函数不涉及权限。
  */
+/** Whether a pending ask permits free-text thread replies to settle it (defaults to true). */
+export function askAcceptsTextReply(ask: { allowTextReply?: boolean } | undefined): boolean {
+  return ask !== undefined && ask.allowTextReply !== false;
+}
+
 export function askCustomReplyCandidate(input: {
   senderOpenId: string | undefined;
   chatId: string | undefined;
   cmdContent: string;
   resourceCount: number;
   isWorkflowGrillTrigger: boolean;
+  /** When false (click-only ask), free-text replies must never be intercepted as answers. */
+  allowTextReply?: boolean;
 }): AskCustomReplyCandidate | undefined {
+  if (input.allowTextReply === false) return undefined;
   if (!input.senderOpenId || !input.chatId) return undefined;
   if (input.isWorkflowGrillTrigger) return undefined;
   if (input.resourceCount > 0) return undefined;

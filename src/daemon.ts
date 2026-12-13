@@ -1472,7 +1472,7 @@ function startAdminUnionsPublisher(larkAppId: string): void {
   void publisher.publish();
 }
 let vcMeetingTerminalReconciler: VcMeetingTerminalReconciler | undefined;
-import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
+import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, askAcceptsTextReply, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
 import { ingressGapApplicationContext } from './im/lark/ingress-gap-recovery.js';
 import { commitDocCommentPollCursor, docCommentThreadAnchor, getDocSubscription, isDocNativeWatchSubscription, isPollingDocTriggerMode, listAllDocSubscriptions, normalizeDocNativeWatchSubscription, putDocSubscription, recordDocWatchActivity, removeDocSubscription, settleDocCommentWsDelivery, type DocSubscription } from './services/doc-subs-store.js';
 import { BOT_REPLY_SENTINEL, subscribeDocFile, unsubscribeDocFile, addCommentReactionChecked, removeCommentReaction, hasBotSentinel, isBotAuthoredReply, listDocComments, polledReplyTriggerAllowed, type DocCommentReactionIdentity } from './im/lark/doc-comment.js';
@@ -14247,6 +14247,8 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
         originKind: 'host_explicit',
         requestId: boundAsk.requestId,
         ...(boundAsk.answererOpenId ? { answererOpenId: boundAsk.answererOpenId } : {}),
+        ...(boundAsk.answererLabel ? { answererLabel: boundAsk.answererLabel } : {}),
+        ...(boundAsk.allowTextReply !== undefined ? { allowTextReply: boundAsk.allowTextReply } : {}),
       })
       : undefined;
     return jsonRes(res, 200, recorded ?? askRoute.result);
@@ -14407,6 +14409,8 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
     ...(boundAsk.permissionRequest !== undefined ? { permissionRequest: boundAsk.permissionRequest } : {}),
     ...((documentDelivery?.openId ?? asyncCaller ?? boundAsk.answererOpenId)
       ? { answererOpenId: documentDelivery?.openId ?? asyncCaller ?? boundAsk.answererOpenId } : {}),
+    ...(boundAsk.answererLabel ? { answererLabel: boundAsk.answererLabel } : {}),
+    ...(boundAsk.allowTextReply !== undefined ? { allowTextReply: boundAsk.allowTextReply } : {}),
     // Authoritative persistence gate (codex P1-4): derive resumability from the
     // authenticated session's FROZEN backend, not the client's origin string. A
     // PTY-backed session dies with the daemon, so its ask must NOT persist; only
@@ -34984,7 +34988,7 @@ async function handleThreadReplyAdmittedInner(
       blockCrossPrincipalBusinessFallback = true;
       await notifyAmbiguous();
     }
-    if (pendingAsk) {
+    if (pendingAsk && askAcceptsTextReply(pendingAsk)) {
       const hostChoiceAllowsText = hostChoiceTextAllowed(pendingAsk.originKind, hostChoiceText);
       // A host-owned cross-principal card is a classification/approval gate,
       // not a blanket "next text answers the ask" prompt. Arbitrary business

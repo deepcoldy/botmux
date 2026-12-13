@@ -283,6 +283,12 @@ export interface CreateAskInput {
   /** Exact responder for system approvals. Explicit agent asks additionally
    * admit the host-verified task owner with existing management authority. */
   answererOpenId?: string;
+  /** Optional sanitized display label for `answererOpenId` (e.g. from `--answerer-label`),
+   *  used in unauthorized-click rejection toasts when set. */
+  answererLabel?: string;
+  /** Whether free-text thread replies may settle this ask. Defaults to true when omitted;
+   *  when false, the card omits the reply-in-thread hint and text replies never settle it. */
+  allowTextReply?: boolean;
   /** 显式 `botmux ask --mention <open_id>` 要 @ 的人。daemon 只在通讯录确认是本应用的
    *  真人后填入（at 到 bot 会让整卡 100290），卡片在第一问前注入真实 `<at>`。
    *  带点名的 ask 走独立卡：嵌进回复卡是 PATCH，不会触发通知。 */
@@ -322,6 +328,10 @@ export interface PendingAsk {
   /** Exact responder for system approvals; ordinary explicit asks also admit
    * the live task owner when the host verifies their management authority. */
   answererOpenId?: string;
+  /** Optional sanitized display label for `answererOpenId` shown in unauthorized toasts. */
+  answererLabel?: string;
+  /** Whether free-text thread replies may settle this ask (defaults to true when omitted). */
+  allowTextReply?: boolean;
   /** Runtime-only presentation of the host-verified task owner. Never accepted
    * from IPC or persisted as authority; the broker resolves it on every answer. */
   ownerAnswererOpenId?: string;

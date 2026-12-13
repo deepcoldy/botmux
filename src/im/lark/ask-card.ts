@@ -12,6 +12,7 @@ import type {
 } from '../../core/ask-types.js';
 import { AskDispatchError, isNativeAsyncAskOrigin } from '../../core/ask-types.js';
 import { applyAskForm, getAskSnapshot, isPermissionAskOriginCurrent, submitAsk, submitAskChoices, submitAskForm, toggleAsk, tryResolveAsk } from '../../core/ask-broker.js';
+import { sanitizeAskAnswererLabel } from '../../core/ask-args.js';
 import { askChoiceProblem } from '../../core/ask-choice.js';
 import { logger } from '../../utils/logger.js';
 import { t, localeForBot, type Locale } from '../../i18n/index.js';
@@ -26,6 +27,7 @@ import { TRANSIENT_LARK_CODES } from './api-gate.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from './turn-reply-card-size.js';
 import { larkCodeFromMessage, structuredLarkCode } from './lark-errors.js';
 import { requestGrantForAskClicker } from './ask-grant-request.js';
+import { getIdentity } from './identity-cache.js';
 import { isBotAdmin } from './grant-owner.js';
 import { publishReplyCardAsk, replyCardAskCanAct } from '../../core/turn-reply-ask.js';
 import {
@@ -95,6 +97,9 @@ export interface AskCardActionDeps {
   requestGrant?: typeof requestGrantForAskClicker;
   larkAppId?: string;
   isBotAdmin?: (larkAppId: string, openId: string | undefined) => boolean;
+  /** Optional display-name lookup for the designated responder in unauthorized-click toasts.
+   *  Defaults to the local identity cache (`getIdentity(larkAppId, openId)?.name`). */
+  resolveAnswererName?: (larkAppId: string, openId: string) => string | undefined;
   setAutoApprovePermissionRequests?: (
     larkAppId: string,
     enabled: boolean,
@@ -347,12 +352,18 @@ export async function handleAskCardAction(
   if (deps.larkAppId && pending && pending.larkAppId !== deps.larkAppId) return staleToast(locale);
   if (pending?.replyCardTarget && !replyCardAskCanAct(pending, data.context?.open_message_id ?? data.open_message_id)) return staleToast(locale);
 
-  /** unauthorized 不再是死胡同：复用对话路径的授权卡向 owner 申请，toast 告诉点击者
-   *  「已申请、通过后再点一次」。其余 outcome 原样交给 toastForOutcome。 */
-  const outcomeResponse = (outcome: AskClickOutcome) =>
-    outcome === 'unauthorized' && (!pending?.answererOpenId || pending.answererOpenId === by)
-      ? escalateUnauthorized(askId, nonce, by, locale, deps)
-      : toastForOutcome(outcome, locale);
+  /** unauthorized 不再是死胡同：
+   *  - 若因指定答复人锁（`answererOpenId !== by` 且非允许代答的任务主人）被拒，不向 owner 弹授权卡，
+   *    直接返回指名提示「仅 {who} 可提交此确认」（优先 `answererLabel`，其次本地身份缓存，找不到则回落通用无权限文案）。
+   *  - 其余 unauthorized（一般 canTalk 拒绝）复用对话路径的授权卡向 owner 申请。
+   *  - 其余 outcome 原样交给 toastForOutcome。 */
+  const outcomeResponse = (outcome: AskClickOutcome) => {
+    if (outcome !== 'unauthorized') return toastForOutcome(outcome, locale);
+    if (pending?.answererOpenId && pending.answererOpenId !== by && pending.ownerAnswererOpenId !== by) {
+      return answererLockedToast(pending, locale, deps);
+    }
+    return escalateUnauthorized(askId, nonce, by, locale, deps);
+  };
 
   if (action === ASK_FORM_ACTION) {
     const read = pending && hasAskForm(pending.questions) ? inputFormValues(pending, data.action?.form_value) : undefined;
@@ -895,6 +906,33 @@ function toastForOutcome(outcome: AskClickOutcome, locale?: Locale): { toast: { 
       // 兜底给个 warning toast，避免静默。
       return { toast: { type: 'warning', content: t('card.ask.toast.empty_confirm_needed', undefined, locale) } };
   }
+}
+
+function answererLockedToast(
+  pending: PendingAsk,
+  locale: Locale | undefined,
+  deps: AskCardActionDeps,
+): { toast: { type: string; content: string } } {
+  const answererOpenId = pending.answererOpenId;
+  let rawWho = pending.answererLabel;
+  if (!rawWho && answererOpenId) {
+    try {
+      rawWho = deps.resolveAnswererName
+        ? deps.resolveAnswererName(pending.larkAppId, answererOpenId)
+        : getIdentity(pending.larkAppId, answererOpenId)?.name;
+    } catch {
+      rawWho = undefined;
+    }
+  }
+  const who = rawWho ? sanitizeAskAnswererLabel(rawWho) : undefined;
+  return {
+    toast: {
+      type: 'warning',
+      content: who
+        ? t('card.ask.toast.unauthorized_only_answerer', { who }, locale)
+        : t('card.ask.toast.unauthorized', undefined, locale),
+    },
+  };
 }
 
 function staleToast(locale?: Locale): { toast: { type: string; content: string } } {

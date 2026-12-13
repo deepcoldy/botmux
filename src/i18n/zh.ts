@@ -3000,15 +3000,16 @@ export const messages: Record<string, string> = {
   'card.ask.document_reply_hint': '💬 这是文档评论任务的提问。文字作答请使用“回复”引用这张卡片；仅原评论发起人可答复。',
   'card.ask.title': 'botmux ask',
   'card.ask.title_done': 'botmux ask 已结束',
-  'card.ask.toast.unauthorized': '你没有权限回答这个 ask',
+  'card.ask.toast.unauthorized': '你没有权限提交此确认',
+  'card.ask.toast.unauthorized_only_answerer': '仅 {who} 可提交此确认',
   // 未授权点击已升级成向 owner 申请授权。措辞必须点明「通过后要再点一次」——ask 的答案
   // 取决于点了哪个按钮，授权通过不会自动替用户作答（与对话路径的重放语义不同）。
   'card.ask.toast.grant_requested': '已向 owner 申请授权，通过后请再点一次',
   'card.ask.toast.grant_pending': '授权申请已提交，等 owner 处理后再点一次',
   // 与 grant_pending 分开：owner 已明确拒绝、还在冷却期内，不能谎报成「等 owner 处理」。
   'card.ask.toast.grant_denied': 'owner 已拒绝你的授权申请，如需答复请直接联系 ta',
-  'card.ask.toast.already_settled': '这个 ask 已经被回答或结束',
-  'card.ask.toast.stale': '⚠️ 此 ask 已失效',
+  'card.ask.toast.already_settled': '此确认已经被回答或结束',
+  'card.ask.toast.stale': '⚠️ 此确认已失效',
   'card.ask.custom_reply': '自定义回复',
   'card.ask.q_summary_line': '问题{n}：{labels}',
   'card.ask.q_unparseable': '问题{n}：（无法解析）',

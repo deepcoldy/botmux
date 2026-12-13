@@ -9729,6 +9729,9 @@ const SEND_HELP_BODY = [
 const ASK_HELP_BODY = [
   '  ask buttons --questions-file <file>   多题/文本/数值表单，支持预选；一次提交，返回 answers/inputs JSON',
   '  ask buttons --answerer <ou_id>       指定答题人；有管理权限的任务主人也可答（不授予业务批准权）',
+  '  ask buttons --answerer-label <text>  指定答题人的显示名（需配合 --answerer，未授权点击时在 toast 中提示）',
+  '  ask buttons --no-custom | --quick    关闭自定义输入；单选无预选时渲染为一击即提交的 quick 卡片',
+  '  ask buttons --no-text-reply          仅允许点击卡片作答，禁止话题文字回复自动结算并隐藏文字回复提示',
   '  ask buttons --timeout 0              显式无限等待（需 CLI/daemon 同时支持）；省略仍默认 300 秒',
   '  ask buttons --no-wait               只登记卡片、确认送达后立即返回 pending JSON 并退出；作答后 daemon 经原会话续跑；长等待须同时给 --timeout 3600 或 0，否则仍按默认 300 秒超时',
   '  ask buttons --request-id <id>        显式稳定调用身份，重连同参数不创建第二张卡',
@@ -22462,7 +22465,7 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     process.exit(2);
   }
 
-  const { findMissingAskEnv, parseAskOptions, parseAskQuestionsFile, parseAskTimeoutSeconds, parseAskMention, parseAskRequestId, AskArgsError } =
+  const { findMissingAskEnv, parseAskOptions, parseAskQuestionsFile, parseAskTimeoutSeconds, parseAskMention, parseAskRequestId, parseAskAnswererLabel, AskArgsError } =
     await import('./core/ask-args.js');
   type AskJsonOutput = import('./core/ask-types.js').AskJsonOutput;
   const { toLegacySelected, isCustomReply } = await import('./core/ask-types.js');
@@ -22479,26 +22482,41 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
   const hasQuestionsFile = rest.some(arg => arg === '--questions-file' || arg.startsWith('--questions-file='));
   const questionsFile = argValue(rest, '--questions-file');
   const answererOpenId = argValue(rest, '--answerer');
+  const hasAnswererLabel = rest.some(arg => arg === '--answerer-label' || arg.startsWith('--answerer-label='));
+  const answererLabelRaw = argValue(rest, '--answerer-label');
   const optionsRaw = argValue(rest, '--options');
   const timeoutRaw = argValue(rest, '--timeout');
   const mentionRaw = argValue(rest, '--mention');
   const useJson = rest.includes('--json') || questionsFile !== undefined;
   const multiSelect = rest.includes('--multi');
+  const noCustom = rest.includes('--no-custom');
+  const quickMode = rest.includes('--quick');
+  const noTextReply = rest.includes('--no-text-reply');
   const noWait = rest.some(arg => arg === '--no-wait' || arg === '--no-wait=true');
-  const positionalArgs = positionals(rest, ['--json', '--multi', '--no-wait']);
+  const positionalArgs = positionals(rest, ['--json', '--multi', '--no-wait', '--no-custom', '--quick', '--no-text-reply']);
 
   let options;
   let questions;
   let timeoutMs;
   let mentionedOpenId;
+  let answererLabel;
   let requestId;
   try {
     if (rest.some(a => a === '--answerer' || a.startsWith('--answerer='))
       && (!answererOpenId || !/^ou_[A-Za-z0-9_-]{1,128}$/.test(answererOpenId))) {
       throw new AskArgsError('questions_invalid', '--answerer 需要当前应用下已核验的 ou_ 用户标识');
     }
-    if (hasQuestionsFile && (!questionsFile || rest.some(arg => arg === '--options' || arg.startsWith('--options=')) || multiSelect || positionalArgs.length)) {
-      throw new AskArgsError('questions_invalid', '--questions-file 需要文件路径，且不能与 --options、--multi 或位置参数混用');
+    if (hasAnswererLabel) {
+      if (!answererOpenId) {
+        throw new AskArgsError('answerer_label_invalid', '--answerer-label 需要同时指定 --answerer <ou_id>');
+      }
+      answererLabel = parseAskAnswererLabel(answererLabelRaw ?? '');
+    }
+    if (quickMode && multiSelect) {
+      throw new AskArgsError('questions_invalid', '--quick 仅用于单选一击提交，不能与 --multi 混用');
+    }
+    if (hasQuestionsFile && (!questionsFile || rest.some(arg => arg === '--options' || arg.startsWith('--options=')) || multiSelect || noCustom || quickMode || positionalArgs.length)) {
+      throw new AskArgsError('questions_invalid', '--questions-file 需要文件路径，且不能与 --options、--multi、--no-custom、--quick 或位置参数混用');
     }
     if (questionsFile) {
       const { readFileSync } = await import('node:fs');
@@ -22507,6 +22525,9 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
       catch { throw new AskArgsError('questions_invalid', '--questions-file 无法读取'); }
       questions = parseAskQuestionsFile(raw);
     } else options = parseAskOptions(optionsRaw);
+    if (noTextReply && questions?.some(q => q.inputMode === 'text')) {
+      throw new AskArgsError('questions_invalid', '--no-text-reply 不能用于纯文本回复问题（inputMode: "text"）');
+    }
     timeoutMs = parseAskTimeoutSeconds(timeoutRaw);
     mentionedOpenId = parseAskMention(mentionRaw);
     requestId = parseAskRequestId(argValue(rest, '--request-id'));
@@ -22536,6 +22557,7 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     askRelayDir,
     process.env.BOTMUX_ORIGIN_CHANNEL_ID,
   )?.capability;
+  const disableCustom = noCustom || quickMode;
   const body = {
     sessionId: askSessionId,
     chatId: process.env.BOTMUX_CHAT_ID!,
@@ -22543,14 +22565,16 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     rootMessageId: process.env.BOTMUX_SESSION_SCOPE === 'chat'
       ? null
       : process.env.BOTMUX_ROOT_MESSAGE_ID || null,
-    ...(questions ? { questions } : multiSelect
-      ? { questions: [{ prompt, options, multiSelect: true }] }
+    ...(questions ? { questions } : (multiSelect || disableCustom)
+      ? { questions: [{ prompt, options, multiSelect, ...(disableCustom ? { allowCustom: false } : {}) }] }
       : { options, prompt }),
     timeoutMs,
     // Stable invocation identity: reconnect without posting a second card.
     originKind: 'explicit',
     ...(noWait ? { noWait: true } : {}),
     ...(answererOpenId ? { answererOpenId } : {}),
+    ...(answererLabel ? { answererLabel } : {}),
+    ...(noTextReply ? { allowTextReply: false } : {}),
     requestId: requestId ?? randomUUID(),
     ...(liveAskOrigin?.turnId ? { originTurnId: liveAskOrigin.turnId } : {}),
     ...(liveAskOrigin?.dispatchAttempt !== undefined
