@@ -529,7 +529,8 @@ export async function detectModelsViaEndpoint(
  * - 否则读取有效配置根下的 `settings.json`：
  *   - `modelPicker.replaceBuiltInOptions === true` 且 `options` 非空 → 直接返回自定义列表；
  *   - 存在 `modelPicker.options` → 探测端点 → 磁盘 `published-*.json`，自定义项在前保序合并去重；
- *   - 否则探测端点 → 若失败/为空，兜底解析 `env.CLAUDE_CODE_MODEL_CAPABILITIES` → 磁盘 `published-*.json`；
+ *   - 否则探测端点 → 仅当存在有效端点目标且探测失败/为空时，兜底解析 `env.CLAUDE_CODE_MODEL_CAPABILITIES`
+ *     → 磁盘 `published-*.json`；没有端点目标时跳过 CAPS（它只是能力覆盖表，不能盖掉磁盘目录）；
  * - 都不可用时返回 null（调用方回退静态表）。绝不抛异常。
  */
 export async function detectClaudeModels(
@@ -591,10 +592,19 @@ export async function detectClaudeModels(
 
     if (viaEndpoint) return viaEndpoint;
 
-    const capabilityModels = snapshot
-      ? parseClaudeModelCapabilities(snapshot.env.CLAUDE_CODE_MODEL_CAPABILITIES)
-      : null;
-    if (capabilityModels) return capabilityModels;
+    // CAPABILITIES 是「按当前模型匹配的能力覆盖表」（模型键还是前缀匹配器），
+    // 不是完整可用目录。只有在有效端点目标确实存在、且 /v1/models 探测已实际
+    // 发起并失败时，才把它当作网关模型的兜底；没有端点目标（官方账户/本机 CLI，
+    // 探测根本不会发起，fetchCalls=0）时绝不能用它盖掉磁盘签名目录——否则用户
+    // 只写一条局部能力覆盖（如 `claude-sonnet-5=-thinking`）就会让其余既有模型
+    // 从下拉里消失。判定条件与 detectModelsViaEndpoint 真正发请求的前置一致
+    // （合法 base + 凭据），避免把「没探测」误当成「探测失败」。
+    if (endpointTarget(endpointEnv) !== null) {
+      const capabilityModels = snapshot
+        ? parseClaudeModelCapabilities(snapshot.env.CLAUDE_CODE_MODEL_CAPABILITIES)
+        : null;
+      if (capabilityModels) return capabilityModels;
+    }
 
     return root ? readClaudeModelCatalogFromRoot(root) : null;
   } catch {

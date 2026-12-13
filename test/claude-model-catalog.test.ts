@@ -803,7 +803,7 @@ describe('detectClaudeModels — env.CLAUDE_CODE_MODEL_CAPABILITIES 兜底与隔
       .toEqual(['agent-plan:0:seed-pro', 'team-plan:62:sol']);
   });
 
-  it('modelPicker.options 非空且端点 404 时优先使用 modelPicker.options 而非 CLAUDE_CODE_MODEL_CAPABILITIES', async () => {
+  it('replaceBuiltInOptions=true 时在端点请求前短路，直接用 picker 而非 CAPABILITIES', async () => {
     const root = tempRoot();
     writeFileSync(join(root, 'settings.json'), JSON.stringify({
       modelPicker: {
@@ -816,14 +816,86 @@ describe('detectClaudeModels — env.CLAUDE_CODE_MODEL_CAPABILITIES 兜底与隔
         CLAUDE_CODE_MODEL_CAPABILITIES: 'cap-only-model=tools',
       },
     }));
-    const notFoundFetch = (async () => ({
+    const fetchSpy = vi.fn(async () => ({
       ok: false,
       status: 404,
       text: async () => 'Not Found',
     })) as unknown as typeof fetch;
 
-    expect(await detectClaudeModels({ env: {}, configDir: root, fetchImpl: notFoundFetch }))
+    expect(await detectClaudeModels({ env: {}, configDir: root, fetchImpl: fetchSpy }))
       .toEqual(['picker-model-a']);
+    // replace 短路发生在端点探测之前，不应发起任何 /v1/models 请求。
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('append 模式（replaceBuiltInOptions=false）端点 404 时合并 picker 与磁盘目录，不让 CAPABILITIES 独占', async () => {
+    const root = tempRoot();
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      modelPicker: {
+        replaceBuiltInOptions: false,
+        options: [{ model: 'picker-model-a' }],
+      },
+      env: {
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425',
+        ANTHROPIC_AUTH_TOKEN: 'proxy-tok',
+        CLAUDE_CODE_MODEL_CAPABILITIES: 'cap-only-model=tools',
+      },
+    }));
+    writeCatalog(root, 'published-a.json', catalogDocument([{ id: 'disk-model-x' }]));
+    const notFoundFetch = vi.fn(async () => ({
+      ok: false,
+      status: 404,
+      text: async () => 'Not Found',
+    })) as unknown as typeof fetch;
+
+    // append 语义：picker 自定义项在前，端点失败后接磁盘目录；CAPABILITIES 不参与
+    // 这个分支，更不能把磁盘目录顶替掉（回归 Kimi P3：此前没有用例覆盖该分支）。
+    expect(await detectClaudeModels({ env: {}, configDir: root, fetchImpl: notFoundFetch }))
+      .toEqual(['picker-model-a', 'disk-model-x']);
+    expect(notFoundFetch).toHaveBeenCalledOnce();
+  });
+
+  it('无端点目标（官方账户/本机 CLI）时，局部 CAPABILITIES 覆盖不得盖掉磁盘签名目录', async () => {
+    const root = tempRoot();
+    // 只有一条局部能力覆盖（还是前缀/精确匹配器），没有任何 ANTHROPIC_BASE_URL。
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      env: { CLAUDE_CODE_MODEL_CAPABILITIES: 'claude-sonnet-5=-thinking' },
+    }));
+    writeCatalog(root, 'published-a.json', catalogDocument([
+      { id: 'claude-opus-5-5' },
+      { id: 'claude-sonnet-5-5' },
+      { id: 'claude-haiku-4-5' },
+    ]));
+    const fetchSpy = vi.fn(async () => ({ ok: true, text: async () => JSON.stringify({ data: [] }) })) as unknown as typeof fetch;
+
+    expect(await detectClaudeModels({ env: {}, configDir: root, fetchImpl: fetchSpy }))
+      .toEqual(['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-4-5']);
+    // 没有端点目标 → 探测根本不应发起。
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('无端点目标且无磁盘目录时，CAPABILITIES 也不被当作目录，返回 null 交上层静态表', async () => {
+    const root = tempRoot();
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      env: { CLAUDE_CODE_MODEL_CAPABILITIES: 'claude-sonnet-5=-thinking' },
+    }));
+    expect(await detectClaudeModels({ env: {}, configDir: root })).toBeNull();
+  });
+
+  it('只有 base URL 没有凭据时探测不会发起，CAPABILITIES 同样不启用，仍回退磁盘目录', async () => {
+    const root = tempRoot();
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      env: {
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425',
+        CLAUDE_CODE_MODEL_CAPABILITIES: 'cap-only-model=tools',
+      },
+    }));
+    writeCatalog(root, 'published-a.json', catalogDocument([{ id: 'disk-model-y' }]));
+    const fetchSpy = vi.fn(async () => ({ ok: true, text: async () => JSON.stringify({ data: [] }) })) as unknown as typeof fetch;
+
+    expect(await detectClaudeModels({ env: {}, configDir: root, fetchImpl: fetchSpy }))
+      .toEqual(['disk-model-y']);
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   it('显式 configDir 账号隔离：不串读 ~/.claude 或 CLAUDE_CONFIG_DIR 的 CLAUDE_CODE_MODEL_CAPABILITIES', async () => {
