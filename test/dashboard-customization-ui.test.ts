@@ -89,6 +89,14 @@ function findTab(label: string) {
     .find(b => collectText(b).includes(label))!;
 }
 
+async function openSkillEditor() {
+  vi.stubGlobal('window', { setTimeout: () => 0 });
+  await mount();
+  await act(async () => { findTab('内置 Skill').props.onClick(); });
+  await act(async () => { renderer.root.findByProps({ className: 'cz-skill-head' }).props.onClick(); });
+  return () => renderer.root.findByType('textarea');
+}
+
 describe('customization page stage UX', () => {
   it('no longer hosts the per-bot zero-injection picker (moved to Bot / Agent config)', async () => {
     await mount();
@@ -158,6 +166,59 @@ describe('customization page stage UX', () => {
     expect(t).toContain('出厂默认');
     // stage blurb not rendered on skills tab
     expect(t).not.toContain('BLURB-NEW');
+  });
+
+  it('restores the factory text in an already-default skill editor after a blank save', async () => {
+    const skill = snapshot.skills[0];
+    const textarea = await openSkillEditor();
+    expect(textarea().props.value).toBe(skill.factory);
+    await act(async () => { textarea().props.onChange({ target: { value: '' } }); });
+    expect(textarea().props.value).toBe('');
+
+    const save = renderer.root.findByProps({ className: 'cz-skill-body' }).findByType('button');
+    await act(async () => { save.props.onClick(); });
+
+    expect(fetch).toHaveBeenCalledWith('/api/customization/skill', expect.objectContaining({
+      method: 'PUT', body: JSON.stringify({ name: skill.name, body: '' }),
+    }));
+    expect(textarea().props.value).toBe(skill.factory);
+  });
+
+  it('makes the skill editor read-only only while a body save is pending', async () => {
+    let resolveSave!: (response: Response) => void;
+    const pendingSave = new Promise<Response>(resolve => { resolveSave = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => url === '/api/customization/skill'
+      ? pendingSave
+      : new Response(JSON.stringify(snapshot))));
+    const textarea = await openSkillEditor();
+    expect(textarea().props.readOnly).not.toBe(true);
+    await act(async () => { textarea().props.onChange({ target: { value: '' } }); });
+
+    const save = renderer.root.findByProps({ className: 'cz-skill-body' }).findByType('button');
+    await act(async () => { save.props.onClick(); });
+    expect(textarea().props.readOnly).toBe(true);
+    expect(textarea().props.disabled).toBe(false);
+
+    await act(async () => { resolveSave(new Response(JSON.stringify({ ok: true, snapshot }))); });
+    expect(textarea().props.readOnly).toBe(false);
+  });
+
+  it('preserves an unsaved skill draft when toggling only the disabled flag', async () => {
+    const skill = snapshot.skills[0];
+    const disabledSnapshot = { ...snapshot, skills: [{ ...skill, disabled: true }] };
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => ({
+      ok: true,
+      json: async () => url === '/api/customization' ? snapshot : { ok: true, snapshot: disabledSnapshot },
+    })));
+    const textarea = await openSkillEditor();
+    const draft = 'unsaved skill body';
+    await act(async () => { textarea().props.onChange({ target: { value: draft } }); });
+
+    const toggle = renderer.root.findByProps({ className: 'cz-skill-head' }).findByType('button');
+    await act(async () => { toggle.props.onClick({ stopPropagation() {} }); });
+
+    expect(textarea().props.disabled).toBe(true);
+    expect(textarea().props.value).toBe(draft);
   });
 
   it('global search matches across stages and tags the fragment stage', async () => {

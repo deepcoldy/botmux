@@ -308,7 +308,21 @@ export async function shutdownPluginSupervisor(): Promise<void> {
     assertComplete();
     return;
   }
-  const processStart = assertSupervisorOwner(result);
+  let processStart: string;
+  try {
+    processStart = assertSupervisorOwner(result);
+  } catch (error) {
+    // The host can exit and be reaped between the liveness check and this
+    // second owner assertion. Accept only the known-exit race after durable
+    // cleanup is complete; a still-live or contradictory identity stays fatal.
+    if (error instanceof Error
+      && error.message === `plugin_supervisor_identity_unknown:${result.pid}`
+      && supervisorProcessExited(result.pid)) {
+      assertComplete();
+      return;
+    }
+    throw error;
+  }
   if (!signalAttestedFleetProcess({ pid: result.pid, processStart }, 'SIGTERM')) {
     if (!supervisorProcessExited(result.pid)) {
       try {
