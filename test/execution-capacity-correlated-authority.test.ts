@@ -1,6 +1,6 @@
 import './helpers/require-fenced-data-dir.js';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer, type Server } from 'node:http';
@@ -38,7 +38,7 @@ const bot = () => ({ larkAppId: APP, larkAppSecret: '', apiOnly: true, cliId: 'c
 const provider: AttemptLeaseProvider = { acquire() { throw new Error('birth probes never acquire/spawn'); }, lookup: () => ({ status: 'absent' }), closeBeforeExecution() {}, drainExternallyOwned: () => ({ status: 'pending' }), cleanupSettled() {} };
 let servers: Server[];
 beforeEach(() => {
-  dataDir = mkdtempSync(join(tmpdir(), 'receiver-birth-authority-')); servers = [];
+  dataDir = realpathSync(mkdtempSync(join(tmpdir(), 'receiver-birth-authority-'))); servers = [];
   store.init(APP); registerBot({ ...bot(), executionConcurrency: { enabled: true, totalPerBot: 20, defaultPerInitiator: 20 } });
 });
 afterEach(async () => {

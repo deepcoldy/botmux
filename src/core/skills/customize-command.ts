@@ -359,10 +359,11 @@ function cmdImport(args: string[]): CustomizeCommandResult {
   const { diff, summary } = previewBundleImport(bundle);
   const diffLines = diff.map((d) => {
     const loc = d.locale ? ` (${d.locale})` : '';
-    const arrow = d.action === 'unchanged' ? '＝' : d.action === 'add' ? '＋' : d.action === 'disable' ? '⊘' : '↻';
+    const arrow = d.action === 'unchanged' ? '＝' : d.action === 'add' ? '＋' : d.action === 'disable' ? '⊘' : d.action === 'remove' ? '－' : '↻';
+    if (d.action === 'remove') return `${arrow} ${d.kind}:${d.id}${loc}${d.before ? `  ✕  ${d.before}` : ''}`;
     return `${arrow} ${d.kind}:${d.id}${loc}${d.after ? `  →  ${d.after}` : ''}`;
   });
-  const header = `# 导入预览${bundle.name ? `：${bundle.name}` : ''}\n新增 ${summary.adds} · 替换 ${summary.replaces} · 停用 ${summary.disables} · 无变化 ${summary.unchanged}`;
+  const header = `# 导入预览${bundle.name ? `：${bundle.name}` : ''}\n新增 ${summary.adds} · 替换 ${summary.replaces} · 停用 ${summary.disables} · 移除 ${summary.removes} · 无变化 ${summary.unchanged}`;
 
   if (!hasFlag(args, '--yes')) {
     return ok(`${header}\n${diffLines.join('\n')}\n\n确认无误后加 --yes 落盘应用。`);

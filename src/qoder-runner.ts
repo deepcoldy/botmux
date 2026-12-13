@@ -33,7 +33,7 @@ import {
   validateQoderReasoningEffort,
   type QoderAcpModelInfo,
 } from './services/qoder-models.js';
-import type { QoderConfigResult } from './types.js';
+import type { QoderConfigResult, QoderModeResult } from './types.js';
 import { QoderCotCollector, batchQoderCotEntries } from './services/qoder-cot.js';
 import { bindQoderTurnBudget, createQoderUserInputHandler } from './services/qoder-user-input.js';
 import { isIgnorableStreamError } from './utils/stdio-epipe-guard.js';
@@ -357,11 +357,52 @@ const session = new QoderAcpSession({
   },
 });
 
+const MAX_PIPELINED_TURNS = 16;
+
 interface QueuedTurn {
+  readonly kind: 'prompt' | 'message' | 'compact';
   content: string;
   images?: QoderImagePromptBlock[];
   turnId?: string;
   dispatchAttempt?: number;
+}
+
+interface SettledOutcome {
+  content: string;
+  errorCode?: string;
+  startedAtMs: number;
+  completedAtMs: number;
+  latestUsage?: QoderAcpUsageUpdate;
+  sessionInfo?: QoderAcpSessionInfo;
+  displayMessage?: string;
+  trailingCot?: ReturnType<QoderCotCollector['flush']>;
+}
+
+interface TurnSlot {
+  readonly turn: QueuedTurn;
+  readonly controller: AbortController;
+  /** True when this slot was dispatched behind an already-active head. A late
+   *  rejection/collateral cancel can then find it promoted to head, but it is
+   *  still safe to requeue exactly once. */
+  readonly wasPipelined: boolean;
+  activated: boolean;
+  /** Any ACP update or interaction is execution evidence: a later error must
+   *  fail closed rather than replay potentially side-effecting work. */
+  executionEvidence: boolean;
+  /** Safe recovery keeps the slot at its original FIFO position. An awaiting
+   *  placeholder has no live execution; a retrying slot is its one sequential
+   *  replacement and still blocks later finals until it settles. */
+  recoveryState?: 'awaiting_retry' | 'retrying';
+  startedAtMs: number;
+  interrupted: boolean;
+  cot?: QoderCotCollector;
+  cotGen?: number;
+  budget?: MinimaxTurnBudget;
+  budgetInteractionHandler?: (waiting: boolean) => void;
+  /** Buffered display/CoT emits produced after activation while the preceding head
+   *  slot is still flushing its final microtask, preserving strict wire ordering. */
+  pendingOutputs: Array<() => void>;
+  settled?: SettledOutcome;
 }
 
 interface DeferredQoderConfig {
@@ -376,27 +417,50 @@ interface DeferredQoderConfig {
   cancelled?: boolean;
 }
 
-let active: AbortController | undefined;
-let activeBudget: MinimaxTurnBudget | undefined;
-let activeInterrupted = false;
-const cot = new QoderCotCollector();
-let activeCotGen: number | undefined;
+interface DeferredQoderMode {
+  mode: QoderAcpModeId;
+  /** Only the newest mode intent owns this independent slot; older mode requests settle as superseded. */
+  requestId: string;
+  /** Set when a newer mode request wins while this mode patch is already applying. */
+  superseded?: boolean;
+  /** Set by qoder_control_cancel; after an in-flight RPC, compensate before error. */
+  cancelled?: boolean;
+}
+
+const inFlight: TurnSlot[] = [];
+const queue: QueuedTurn[] = [];
+const cancelledLocalQueue: QueuedTurn[] = [];
+let emittedWorking = false;
+let preTurnDrainPending = false;
+let postTurnDrainPending = false;
+let pendingControlCommands = 0;
+let cancellingAll = false;
+let pipelineDisabledForConnection = false;
 let startupForkPending = forkSessionFlag;
 let startupForkAbort: AbortController | undefined;
 let closing = false;
 let shutdownExiting = false;
-let processing = false;
 let configUpdateTail: Promise<void> = Promise.resolve();
 let deferredConfig: DeferredQoderConfig | undefined;
 let applyingConfig: DeferredQoderConfig | undefined;
+let deferredMode: DeferredQoderMode | undefined;
+let applyingMode: DeferredQoderMode | undefined;
 const controlCancels = new Map<string, AbortController>();
-const controlSnapshots = new Map<string, { previousModelId?: string; previousEffort?: string }>();
+const controlSnapshots = new Map<string, {
+  kind: 'config' | 'mode';
+  previousModelId?: string;
+  previousEffort?: string;
+  previousModeId?: string;
+}>();
 let buffer = '';
 let bufferBytes = 0;
 let discardingOversized = false;
-const queue: QueuedTurn[] = [];
 const prompt = () => output.line('›');
 let displayLineStart = true;
+
+function isRunnerBusy(): boolean {
+  return inFlight.length > 0 || preTurnDrainPending || postTurnDrainPending;
+}
 
 // Prefix every displayed line and strip control bytes so model text can neither clear readyPattern nor forge OSC frames.
 function displayText(text: string): void {
@@ -420,22 +484,173 @@ function finalizeShutdown(): void {
   void session.close(true).finally(() => process.exit(0));
 }
 
-/** Cooperatively cancel the active turn via ACP `session/cancel` so the warm
- *  subprocess survives for subsequent turns; fall back to aborting the turn
- *  controller if cancellation arrives while the connection is still opening. */
-function cancelActiveTurn(): void {
-  if (!active || active.signal.aborted) return;
-  activeInterrupted = true;
-  // Fence CoT immediately so late session/update chunks arriving during
-  // cooperative session/cancel cannot emit into the aborted turn.
-  if (activeCotGen !== undefined) cot.abort(activeCotGen);
-  // Dispose turn budget immediately so unwinding an Ask wait during cancel
-  // cannot resume the timer and misclassify user cancel as turn_budget_exhausted.
-  activeBudget?.dispose();
+function emitOrBuffer(slot: TurnSlot, fn: () => void): void {
+  if (inFlight[0] === slot) {
+    fn();
+  } else {
+    slot.pendingOutputs.push(fn);
+  }
+}
+
+function flushPendingSlotOutputs(slot: TurnSlot): void {
+  if (slot.pendingOutputs.length === 0) return;
+  const callbacks = slot.pendingOutputs.splice(0, slot.pendingOutputs.length);
+  for (const fn of callbacks) {
+    fn();
+  }
+}
+
+function isPipelineBusyFallbackError(error: unknown): boolean {
+  if (error instanceof QoderAcpRpcError) {
+    // Protocol-level request/method/parameter rejection happens before prompt
+    // execution. Generic server errors (-32000/-32001) carry no such guarantee:
+    // only an explicit busy/unsupported message may authorize a retry.
+    if (error.code === -32600 || error.code === -32601 || error.code === -32602) return true;
+    return /busy|already.*running|in progress|concurrent|unsupported|not supported/i.test(error.message);
+  }
+  return error instanceof Error && error.message === 'qoder_acp_busy';
+}
+
+/** A slot with neither activation nor any execution evidence has no known model
+ *  side effects, so confirmed collateral cancellation is safe to resend. */
+function slotNeverExecuted(slot: TurnSlot, controller: AbortController): boolean {
+  return !slot.activated && !slot.executionEvidence && !slot.interrupted && !controller.signal.aborted;
+}
+
+/** Session-wide cancel driven by a sibling's abort surfaces as a generic abort
+ *  error (the runner slot's own controller was not aborted). */
+function isCollateralAbortError(error: unknown): boolean {
+  if (error instanceof Error) {
+    if (error.message === 'qoder_acp_aborted' || error.message === 'qoder_acp_cancelled') return true;
+    return /session cancel|cancelled|aborted/i.test(error.message);
+  }
+  return false;
+}
+
+/** Keep a safe-to-retry slot at its original position in the FIFO chain. Later
+ *  native slots may finish execution, but their outputs/finals stay buffered
+ *  behind this placeholder until its single sequential retry has settled. */
+function deferSlotForOrderedRetry(slot: TurnSlot): void {
+  if (!inFlight.includes(slot)) return;
+  slot.recoveryState = 'awaiting_retry';
+  void pump();
+}
+
+function canPipelineNextTurn(): boolean {
+  if (closing || startupForkPending || cancellingAll) return false;
+  if (preTurnDrainPending || postTurnDrainPending) return false;
+  if (pendingControlCommands > 0) return false;
+  if (deferredConfig || deferredMode || applyingConfig || applyingMode) return false;
+  if (idleTimeoutMs === 0) return false;
+  if (pipelineDisabledForConnection) return false;
+  if (!session.supportsPromptQueueing()) return false;
+  if (inFlight.length === 0 || inFlight.length >= MAX_PIPELINED_TURNS) return false;
+  if (queue.length === 0) return false;
+  const nextTurn = queue[0]!;
+  if (nextTurn.kind === 'compact') return false;
+  if (inFlight.some(slot => slot.recoveryState || slot.turn.kind === 'compact' || slot.interrupted || slot.controller.signal.aborted)) {
+    return false;
+  }
+  return true;
+}
+
+function emitCancelledLocalTurn(turn: QueuedTurn): void {
+  if (closing) return;
+  const now = Date.now();
+  const message = 'Qoder CLI 本轮执行已中断。';
+  finishDisplay();
+  displayText(message);
+  finishDisplay();
+  writeMinimaxFinal(output, {
+    content: message,
+    errorCode: 'cancelled',
+    ...(turn.turnId ? { turnId: turn.turnId } : {}),
+    ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+    startedAtMs: now,
+    completedAtMs: now,
+  });
+}
+
+function flushCancelledLocalQueue(): void {
+  while (cancelledLocalQueue.length > 0) {
+    const turn = cancelledLocalQueue.shift()!;
+    emitCancelledLocalTurn(turn);
+  }
+}
+
+function finishBatchIdle(): void {
+  if (closing) return;
+  finishDisplay();
+  prompt();
+  emitProgramStatus('idle');
+  emittedWorking = false;
+}
+
+/** Cooperatively cancel all in-flight turns via ACP `session/cancel` so the warm
+ *  subprocess survives for subsequent turns, and snapshot any already-queued
+ *  local turns to settle as `cancelled` in strict FIFO order after the in-flight
+ *  batch drains (never cancelling brand-new turns that arrive after this stop). */
+function cancelActiveTurns(): void {
+  if (closing) return;
+  const hasQueuedLocal = !startupForkPending && queue.length > 0;
+  if (inFlight.length === 0 && !hasQueuedLocal) return;
+
+  if (hasQueuedLocal) {
+    cancelledLocalQueue.push(...queue.splice(0, queue.length));
+  }
+
+  if (inFlight.length === 0) {
+    // Only pre-turn / post-turn drain is active with queued turns (or idle queue):
+    // if no drain is running, settle immediately; otherwise the drain will flush
+    // cancelledLocalQueue right before launching or returning to idle.
+    if (!preTurnDrainPending && !postTurnDrainPending) {
+      flushCancelledLocalQueue();
+      cancellingAll = false;
+      finishBatchIdle();
+    } else {
+      cancellingAll = true;
+    }
+    return;
+  }
+
+  cancellingAll = true;
+  for (const slot of inFlight) {
+    if (slot.settled !== undefined) continue;
+    slot.interrupted = true;
+    // Fence CoT immediately so late session/update chunks arriving during
+    // cooperative session/cancel cannot emit into the aborted turn.
+    if (slot.cot && slot.cotGen !== undefined) slot.cot.abort(slot.cotGen);
+    // Dispose turn budget immediately so unwinding an Ask wait during cancel
+    // cannot resume the timer and misclassify user cancel as turn_budget_exhausted.
+    slot.budget?.dispose();
+    slot.pendingOutputs.length = 0;
+    if (slot.recoveryState === 'awaiting_retry') {
+      // The original execution is already confirmed rejected/cancelled and no
+      // retry is live. Settle the placeholder itself; never leave /stop waiting
+      // for a replacement that will now never be launched.
+      const now = Date.now();
+      const message = 'Qoder CLI 本轮执行已中断。';
+      slot.recoveryState = undefined;
+      slot.settled = {
+        content: message,
+        errorCode: 'cancelled',
+        startedAtMs: slot.startedAtMs,
+        completedAtMs: now,
+        displayMessage: message,
+      };
+    }
+  }
   const signalled = session.cancel();
   if (!signalled) {
-    active.abort('cancelled');
+    for (const slot of inFlight) {
+      if (slot.settled === undefined && !slot.controller.signal.aborted) {
+        slot.controller.abort('cancelled');
+      }
+    }
   }
+  // An awaiting placeholder has no promise left whose finally could drive the
+  // drain, so /stop must flush any newly settled FIFO prefix explicitly.
+  flushSettledInFlightHead();
 }
 
 function buildTurnPromptBlocks(turn: QueuedTurn): { content?: string; prompt?: QoderPromptBlock[] } {
@@ -449,181 +664,450 @@ function buildTurnPromptBlocks(turn: QueuedTurn): { content?: string; prompt?: Q
   return { prompt: blocks };
 }
 
-/** Process queued framed turns sequentially on the persistent ACP session. */
-async function drain(): Promise<void> {
-  if (processing || closing || startupForkPending) return;
-  processing = true;
-  let emittedWorking = false;
-  try {
-    while (queue.length && !closing) {
-      // Wait for any idle-time config/effort RPC to finish before starting a turn.
-      await configUpdateTail.catch(() => {});
-      if (deferredConfig && !closing) {
-        await applyDeferredConfigIfNeeded();
+function flushSettledInFlightHead(): void {
+  while (inFlight.length > 0 && inFlight[0]!.settled !== undefined) {
+    const slot = inFlight[0]!;
+    const settled = slot.settled!;
+    if (!closing) {
+      if (settled.errorCode !== 'cancelled' && settled.errorCode !== 'turn_budget_exhausted') {
+        flushPendingSlotOutputs(slot);
+      } else {
+        slot.pendingOutputs.length = 0;
       }
-      if (closing) break;
-      const turn = queue.shift()!;
-      const startedAtMs = Date.now();
-      const controller = new AbortController();
-      active = controller;
-      activeInterrupted = false;
-      const cotGen = cot.beginTurn();
-      activeCotGen = cotGen;
-      const cotEnvelope = {
-        ...(turn.turnId ? { turnId: turn.turnId } : {}),
-        ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
-      };
-      const emitCot = (entries: ReturnType<QoderCotCollector['observe']>) => {
-        if (closing || activeInterrupted || controller.signal.aborted || entries.length === 0) return;
-        for (const batch of batchQoderCotEntries(entries, cotEnvelope)) {
-          output.marker('cot', {
-            entries: batch,
-            ...cotEnvelope,
-          });
-        }
-      };
-      const budget = new MinimaxTurnBudget(timeoutMs, () => {
-        cot.abort(cotGen);
-        controller.abort('turn_budget_exhausted');
-      });
-      activeBudget = budget;
-      if (!emittedWorking) {
-        emitProgramStatus('working');
-        emittedWorking = true;
-      }
-      output.line('[Qoder CLI] running…');
-      try {
-        const userInputHandler = createQoderUserInputHandler({
-          sessionId: nativeEnv.BOTMUX_SESSION_ID ?? '',
-          larkAppId: nativeEnv.BOTMUX_LARK_APP_ID ?? '',
-          chatId: nativeEnv.BOTMUX_CHAT_ID ?? '',
-          rootMessageId: nativeEnv.BOTMUX_ROOT_MESSAGE_ID,
-          originTurnId: turn.turnId,
-          originDispatchAttempt: turn.dispatchAttempt,
-          env: nativeEnv,
-        });
-        const budgetInteractionHandler = bindQoderTurnBudget(budget, controller.signal);
-        const result = await session.runTurn({
-          ...buildTurnPromptBlocks(turn),
-          onInteractionPending: waiting => {
-            if (activeInterrupted || closing) budget.dispose();
-            else budgetInteractionHandler(waiting);
-          },
-          onUserInput: userInputHandler,
-          onUpdate(update) {
-            if (closing) return;
-            if (update.sessionUpdate === 'agent_message_chunk' && typeof update.content?.text === 'string') {
-              displayText(update.content.text);
-            } else if (update.sessionUpdate === 'tool_call') {
-              finishDisplay();
-              displayText(`[tool] ${update.title ?? 'tool'}`);
-              finishDisplay();
-            }
-            // CoT is strictly cosmetic: never let a display error tear down the ACP wire.
-            try { emitCot(cot.observe(update, cotGen)); } catch { /* ignore */ }
-          },
-        }, controller.signal);
-        if (!closing) {
-          if (result.latestUsage) publishUsageUpdate(result.latestUsage);
-          if (result.sessionInfo) publishSessionInfo(result.sessionInfo);
-          if (result.stopReason === 'cancelled' || activeInterrupted) {
-            // Fence CoT on ACP-reported cancel so no trailing entries leak after cancel.
-            cot.abort(cotGen);
-            const message = result.content || 'Qoder CLI 本轮执行已中断。';
-            if (!result.content) {
-              finishDisplay();
-              displayText(message);
-              finishDisplay();
-            }
-            writeMinimaxFinal(output, {
-              content: message,
-              errorCode: 'cancelled',
-              ...(turn.turnId ? { turnId: turn.turnId } : {}),
-              ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
-              startedAtMs,
-              completedAtMs: Date.now(),
-            });
-          } else {
-            // Flush trailing reasoning and close open tool nodes before final settles
-            // the reply card without leaking final assistant text into CoT.
-            try { emitCot(cot.flush(cotGen)); } catch { /* ignore */ }
-            writeMinimaxFinal(output, {
-              content: result.content,
-              ...(turn.turnId ? { turnId: turn.turnId } : {}),
-              ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
-              startedAtMs,
-              completedAtMs: Date.now(),
+      if (settled.latestUsage) publishUsageUpdate(settled.latestUsage);
+      if (settled.sessionInfo) publishSessionInfo(settled.sessionInfo);
+      if (settled.trailingCot && settled.trailingCot.length > 0) {
+        const cotEnvelope = {
+          ...(slot.turn.turnId ? { turnId: slot.turn.turnId } : {}),
+          ...(slot.turn.dispatchAttempt !== undefined ? { dispatchAttempt: slot.turn.dispatchAttempt } : {}),
+        };
+        try {
+          for (const batch of batchQoderCotEntries(settled.trailingCot, cotEnvelope)) {
+            output.marker('cot', {
+              entries: batch,
+              ...cotEnvelope,
             });
           }
-        }
-      } catch (error) {
-        maybeEmitStartupEffortRejection(error);
-        if (!closing) {
-          const errorCode = activeInterrupted
-            ? 'cancelled'
-            : controller.signal.reason === 'turn_budget_exhausted'
-              ? 'turn_budget_exhausted'
-              : controller.signal.aborted
-                ? 'cancelled'
-                : 'execution_failed';
-          // Never flush trailing CoT on an aborted/cancelled/budget-exhausted turn whose
-          // terminal may already be settled; flush trailing progress only on execution_failed.
-          if (errorCode === 'execution_failed') {
-            try { emitCot(cot.flush(cotGen)); } catch { /* ignore */ }
-          } else {
-            cot.abort(cotGen);
-          }
-          const message = errorCode === 'turn_budget_exhausted'
-            ? `Qoder CLI 单轮总预算已耗尽（${timeoutMs}ms）。模型输出和工具进度不会重置此预算；可在机器人设置中调大或清空单轮总预算后重新拉起会话。`
-            : errorCode === 'cancelled'
-              ? 'Qoder CLI 本轮执行已中断。'
-              : `Qoder CLI 执行失败：${(error instanceof Error ? error.message : String(error)).slice(0, 16_384)}`;
-          finishDisplay();
-          displayText(message);
-          finishDisplay();
-          writeMinimaxFinal(output, {
-            content: message,
-            errorCode,
-            ...(turn.turnId ? { turnId: turn.turnId } : {}),
-            ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
-            startedAtMs,
-            completedAtMs: Date.now(),
-          });
-        }
-      } finally {
-        cot.abort(cotGen);
-        activeCotGen = undefined;
-        budget.dispose();
-        activeBudget = undefined;
-        active = undefined;
-        activeInterrupted = false;
+        } catch { /* ignore */ }
       }
-      if (deferredConfig && !closing) {
-        await applyDeferredConfigIfNeeded();
-      }
-      if (!closing) {
+      if (settled.displayMessage) {
         finishDisplay();
-        // Avoid emitting a premature `idle` / prompt marker when another turn is already queued.
-        if (queue.length === 0) {
-          prompt();
-          emitProgramStatus('idle');
-          emittedWorking = false;
+        displayText(settled.displayMessage);
+        finishDisplay();
+      } else {
+        finishDisplay();
+      }
+      writeMinimaxFinal(output, {
+        content: settled.content,
+        ...(settled.errorCode ? { errorCode: settled.errorCode } : {}),
+        ...(slot.turn.turnId ? { turnId: slot.turn.turnId } : {}),
+        ...(slot.turn.dispatchAttempt !== undefined ? { dispatchAttempt: slot.turn.dispatchAttempt } : {}),
+        startedAtMs: settled.startedAtMs,
+        completedAtMs: settled.completedAtMs,
+      });
+    }
+    inFlight.shift();
+    // Flush any buffered head outputs of the newly promoted slot strictly AFTER
+    // the previous slot's final marker.
+    if (!closing && inFlight.length > 0 && inFlight[0]!.settled === undefined) {
+      flushPendingSlotOutputs(inFlight[0]!);
+    }
+  }
+
+  if (inFlight.length === 0) {
+    void onInFlightDrained();
+  } else if (!closing && (queue.length > 0 || inFlight.some(slot => slot.recoveryState === 'awaiting_retry'))) {
+    void pump();
+  }
+}
+
+async function onInFlightDrained(): Promise<void> {
+  if (postTurnDrainPending || inFlight.length > 0) return;
+  postTurnDrainPending = true;
+  try {
+    if (!closing) {
+      if (cancelledLocalQueue.length > 0) {
+        flushCancelledLocalQueue();
+      }
+      cancellingAll = false;
+
+      if (!session.isConnected()) {
+        pipelineDisabledForConnection = false;
+      }
+
+      if (pendingControlCommands > 0) {
+        await configUpdateTail.catch(() => {});
+      }
+      while ((deferredConfig || deferredMode) && !closing) {
+        if (deferredConfig && !closing) {
+          await applyDeferredConfigIfNeeded();
+        }
+        if (deferredMode && !closing) {
+          await applyDeferredModeIfNeeded();
         }
       }
     }
   } finally {
-    processing = false;
+    postTurnDrainPending = false;
+  }
+
+  if (closing) {
+    if (!isRunnerBusy() && !startupForkPending) finalizeShutdown();
+    return;
+  }
+
+  if (cancelledLocalQueue.length > 0) {
+    flushCancelledLocalQueue();
+    cancellingAll = false;
+  }
+
+  finishDisplay();
+  if (queue.length > 0) {
+    void pump();
+    return;
+  }
+  finishBatchIdle();
+}
+
+function launchSlot(turn: QueuedTurn, recovery?: { placeholder: TurnSlot }): void {
+  const replaceIndex = recovery ? inFlight.indexOf(recovery.placeholder) : -1;
+  if (recovery && replaceIndex !== 0) return;
+  const controller = new AbortController();
+  // A recovery retry is sequential execution behind no live native head, even
+  // though its placeholder remains in the output-order chain.
+  const wasPipelined = recovery ? false : inFlight.length > 0;
+  const slot: TurnSlot = {
+    turn,
+    controller,
+    wasPipelined,
+    activated: false,
+    executionEvidence: false,
+    ...(recovery ? { recoveryState: 'retrying' as const } : {}),
+    startedAtMs: Date.now(),
+    interrupted: false,
+    pendingOutputs: [],
+  };
+  if (recovery) inFlight[replaceIndex] = slot;
+  else inFlight.push(slot);
+
+  const cotEnvelope = {
+    ...(turn.turnId ? { turnId: turn.turnId } : {}),
+    ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+  };
+
+  const emitCotForSlot = (entries: ReturnType<QoderCotCollector['observe']>) => {
+    if (closing || slot.interrupted || controller.signal.aborted || entries.length === 0) return;
+    emitOrBuffer(slot, () => {
+      if (closing || slot.interrupted || controller.signal.aborted) return;
+      for (const batch of batchQoderCotEntries(entries, cotEnvelope)) {
+        output.marker('cot', {
+          entries: batch,
+          ...cotEnvelope,
+        });
+      }
+    });
+  };
+
+  const userInputHandler = createQoderUserInputHandler({
+    sessionId: nativeEnv.BOTMUX_SESSION_ID ?? '',
+    larkAppId: nativeEnv.BOTMUX_LARK_APP_ID ?? '',
+    chatId: nativeEnv.BOTMUX_CHAT_ID ?? '',
+    rootMessageId: nativeEnv.BOTMUX_ROOT_MESSAGE_ID,
+    originTurnId: turn.turnId,
+    originDispatchAttempt: turn.dispatchAttempt,
+    env: nativeEnv,
+  });
+
+  const armSlotBudget = () => {
+    if (slot.budget) return;
+    const budget = new MinimaxTurnBudget(timeoutMs, () => {
+      if (slot.cot && slot.cotGen !== undefined) slot.cot.abort(slot.cotGen);
+      controller.abort('turn_budget_exhausted');
+    });
+    slot.budget = budget;
+    slot.budgetInteractionHandler = bindQoderTurnBudget(budget, controller.signal);
+  };
+  // Preserve the old head-turn contract: cold open/resume belongs to the total
+  // turn budget. Only a genuinely pipelined successor waits for activation.
+  if (!wasPipelined) armSlotBudget();
+
+  void session.runTurn({
+    ...buildTurnPromptBlocks(turn),
+    onActivated() {
+      if (closing || slot.interrupted || controller.signal.aborted) return;
+      slot.activated = true;
+      if (wasPipelined) slot.startedAtMs = Date.now();
+      const slotCot = new QoderCotCollector();
+      const cotGen = slotCot.beginTurn();
+      slot.cot = slotCot;
+      slot.cotGen = cotGen;
+      armSlotBudget();
+      if (!emittedWorking) {
+        emitProgramStatus('working');
+        emittedWorking = true;
+      }
+      emitOrBuffer(slot, () => {
+        if (!closing && !slot.interrupted && !controller.signal.aborted) {
+          output.line('[Qoder CLI] running…');
+        }
+      });
+      // Once the head turn has opened the connection and written its prompt,
+      // check whether queued turns can now be pipelined behind it.
+      if (queue.length > 0) {
+        queueMicrotask(() => { void pump(); });
+      }
+    },
+    onInteractionPending(waiting) {
+      if (waiting) slot.executionEvidence = true;
+      if (slot.interrupted || closing) {
+        slot.budget?.dispose();
+      } else {
+        slot.budgetInteractionHandler?.(waiting);
+      }
+    },
+    onUserInput: userInputHandler,
+    onUpdate(update) {
+      slot.executionEvidence = true;
+      if (closing || slot.interrupted || controller.signal.aborted) return;
+      if (update.sessionUpdate === 'agent_message_chunk' && typeof update.content?.text === 'string') {
+        const text = update.content.text;
+        emitOrBuffer(slot, () => {
+          if (!closing && !slot.interrupted && !controller.signal.aborted) {
+            displayText(text);
+          }
+        });
+      } else if (update.sessionUpdate === 'tool_call') {
+        const title = String(update.title ?? 'tool');
+        emitOrBuffer(slot, () => {
+          if (!closing && !slot.interrupted && !controller.signal.aborted) {
+            finishDisplay();
+            displayText(`[tool] ${title}`);
+            finishDisplay();
+          }
+        });
+      }
+      // CoT is strictly cosmetic: never let a display error tear down the ACP wire.
+      if (slot.cot && slot.cotGen !== undefined) {
+        try { emitCotForSlot(slot.cot.observe(update, slot.cotGen)); } catch { /* ignore */ }
+      }
+    },
+  }, controller.signal).then((result) => {
     if (closing) {
-      finalizeShutdown();
-    } else if (emittedWorking) {
-      // Guaranteed fallback: never leave worker.ts wedged in `working` even if an unexpected error escapes.
-      try {
-        finishDisplay();
-        prompt();
-        emitProgramStatus('idle');
-      } catch { /* stream error handler will close */ }
-      emittedWorking = false;
+      slot.settled = {
+        content: '',
+        startedAtMs: slot.startedAtMs,
+        completedAtMs: Date.now(),
+      };
+      return;
     }
+    if (result.stopReason === 'cancelled' || slot.interrupted) {
+      // Collateral cancel: a sibling head's budget abort (or other session-wide
+      // cancel) makes Qoder cancel every queued prompt. A never-activated slot
+      // was never executed, so requeue it for a clean sequential retry instead
+      // of emitting a spurious cancelled terminal. User /stop is excluded by
+      // cancellingAll/interrupted; the aborting head itself is excluded by its
+      // own controller.signal (budget reason).
+      if (
+        result.stopReason === 'cancelled'
+        && !closing
+        && !cancellingAll
+        && slot.wasPipelined
+        && session.isConnected()
+        && slotNeverExecuted(slot, controller)
+      ) {
+        if (slot.cot && slot.cotGen !== undefined) slot.cot.abort(slot.cotGen);
+        slot.pendingOutputs.length = 0;
+        deferSlotForOrderedRetry(slot);
+        return;
+      }
+      if (slot.cot && slot.cotGen !== undefined) slot.cot.abort(slot.cotGen);
+      slot.pendingOutputs.length = 0;
+      const message = result.content || 'Qoder CLI 本轮执行已中断。';
+      slot.settled = {
+        content: message,
+        errorCode: 'cancelled',
+        startedAtMs: slot.startedAtMs,
+        completedAtMs: Date.now(),
+        latestUsage: result.latestUsage,
+        sessionInfo: result.sessionInfo,
+        displayMessage: !result.content ? message : undefined,
+      };
+    } else {
+      let trailingCot: ReturnType<QoderCotCollector['flush']> | undefined;
+      if (slot.cot && slot.cotGen !== undefined) {
+        try { trailingCot = slot.cot.flush(slot.cotGen); } catch { /* ignore */ }
+      }
+      slot.settled = {
+        content: result.content,
+        startedAtMs: slot.startedAtMs,
+        completedAtMs: Date.now(),
+        latestUsage: result.latestUsage,
+        sessionInfo: result.sessionInfo,
+        trailingCot,
+      };
+    }
+  }, (error) => {
+    // Dynamic fallback: only an explicit busy/unsupported rejection AND zero
+    // execution evidence prove that resending is side-effect safe. Activation
+    // alone is not evidence (a late rejection can arrive after promotion), but
+    // any update/interaction fails closed instead of replaying tool/model work.
+    if (
+      isPipelineBusyFallbackError(error)
+      && slot.wasPipelined
+      && !slot.executionEvidence
+      && !slot.interrupted
+      && !controller.signal.aborted
+      && !closing
+      && !cancellingAll
+      && session.isConnected()
+    ) {
+      if (slot.cot && slot.cotGen !== undefined) slot.cot.abort(slot.cotGen);
+      slot.pendingOutputs.length = 0;
+      pipelineDisabledForConnection = true;
+      deferSlotForOrderedRetry(slot);
+      return;
+    }
+
+    // Collateral abort from a sibling's session-wide cancel while the
+    // connection stays healthy: same safe requeue as the cancelled-result path.
+    if (
+      !closing
+      && !cancellingAll
+      && slot.wasPipelined
+      && session.isConnected()
+      && slotNeverExecuted(slot, controller)
+      && isCollateralAbortError(error)
+    ) {
+      if (slot.cot && slot.cotGen !== undefined) slot.cot.abort(slot.cotGen);
+      slot.pendingOutputs.length = 0;
+      deferSlotForOrderedRetry(slot);
+      return;
+    }
+
+    maybeEmitStartupEffortRejection(error);
+    if (closing) {
+      slot.settled = {
+        content: '',
+        startedAtMs: slot.startedAtMs,
+        completedAtMs: Date.now(),
+      };
+      return;
+    }
+
+    const errorCode = slot.interrupted
+      ? 'cancelled'
+      : controller.signal.reason === 'turn_budget_exhausted'
+        ? 'turn_budget_exhausted'
+        : controller.signal.aborted
+          ? 'cancelled'
+          : 'execution_failed';
+
+    let trailingCot: ReturnType<QoderCotCollector['flush']> | undefined;
+    // Never flush trailing CoT on an aborted/cancelled/budget-exhausted turn whose
+    // terminal may already be settled; flush trailing progress only on execution_failed.
+    if (errorCode === 'execution_failed') {
+      if (slot.cot && slot.cotGen !== undefined) {
+        try { trailingCot = slot.cot.flush(slot.cotGen); } catch { /* ignore */ }
+      }
+    } else {
+      if (slot.cot && slot.cotGen !== undefined) slot.cot.abort(slot.cotGen);
+      slot.pendingOutputs.length = 0;
+    }
+
+    const message = errorCode === 'turn_budget_exhausted'
+      ? `Qoder CLI 单轮总预算已耗尽（${timeoutMs}ms）。模型输出和工具进度不会重置此预算；可在机器人设置中调大或清空单轮总预算后重新拉起会话。`
+      : errorCode === 'cancelled'
+        ? 'Qoder CLI 本轮执行已中断。'
+        : `Qoder CLI 执行失败：${(error instanceof Error ? error.message : String(error)).slice(0, 16_384)}`;
+
+    slot.settled = {
+      content: message,
+      errorCode,
+      startedAtMs: slot.startedAtMs,
+      completedAtMs: Date.now(),
+      displayMessage: message,
+      trailingCot,
+    };
+  }).finally(() => {
+    if (slot.cot && slot.cotGen !== undefined) slot.cot.abort(slot.cotGen);
+    slot.budget?.dispose();
+    slot.budget = undefined;
+    slot.budgetInteractionHandler = undefined;
+    // Only flush if the original slot wasn't already replaced by its retry.
+    if (inFlight.includes(slot)) {
+      flushSettledInFlightHead();
+    }
+  });
+}
+
+/** Dispatch queued turns onto the persistent ACP session: pipeline behind an
+ *  active head when `promptQueueing` is supported and no barrier is active;
+ *  otherwise hold turns locally and drain sequentially. */
+async function pump(): Promise<void> {
+  if (closing || startupForkPending) return;
+  if (preTurnDrainPending || postTurnDrainPending) return;
+
+  if (inFlight.some(slot => slot.recoveryState === 'awaiting_retry')) {
+    // A retry may start only after every still-live original execution has
+    // settled. Settled successors remain in place as output-order barriers.
+    if (inFlight.some(slot => slot.recoveryState !== 'awaiting_retry' && slot.settled === undefined)) return;
+    const head = inFlight[0];
+    if (head?.recoveryState === 'awaiting_retry') {
+      launchSlot(head.turn, { placeholder: head });
+    }
+    return;
+  }
+
+  if (inFlight.length > 0) {
+    while (canPipelineNextTurn()) {
+      const nextTurn = queue.shift()!;
+      launchSlot(nextTurn);
+    }
+    return;
+  }
+
+  if (queue.length === 0) return;
+
+  preTurnDrainPending = true;
+  try {
+    // Wait for any idle-time config/effort/mode RPC to finish before starting a turn.
+    await configUpdateTail.catch(() => {});
+    if (deferredConfig && !closing) {
+      await applyDeferredConfigIfNeeded();
+    }
+    if (deferredMode && !closing) {
+      await applyDeferredModeIfNeeded();
+    }
+  } finally {
+    preTurnDrainPending = false;
+  }
+
+  if (closing) {
+    if (!isRunnerBusy() && !startupForkPending) finalizeShutdown();
+    return;
+  }
+
+  if (cancelledLocalQueue.length > 0) {
+    flushCancelledLocalQueue();
+    cancellingAll = false;
+    if (queue.length === 0) {
+      finishBatchIdle();
+      return;
+    }
+  }
+
+  if (queue.length === 0) return;
+
+  if (!session.isConnected()) {
+    pipelineDisabledForConnection = false;
+  }
+
+  const headTurn = queue.shift()!;
+  launchSlot(headTurn);
+
+  while (canPipelineNextTurn()) {
+    const nextTurn = queue.shift()!;
+    launchSlot(nextTurn);
   }
 }
 
@@ -705,7 +1189,7 @@ function isRpcInvalidError(error: unknown): boolean {
   if (!(error instanceof QoderAcpRpcError)) return false;
   return error.code === -32602
     || error.code === -32600
-    || /invalid|unsupported|unknown|not found|does not support|model|effort/i.test(error.message);
+    || /invalid|unsupported|unknown|not found|does not support|model|effort|mode/i.test(error.message);
 }
 
 function maybeEmitStartupEffortRejection(error: unknown): void {
@@ -735,35 +1219,72 @@ function validateQoderCommandEffort(
   return validateQoderReasoningEffort(effort, allowed);
 }
 
+function publishObservedModeRuntime(state = session.getState(), fallbackMode?: string): void {
+  const mode = sanitizeQoderRuntimeMode(state.currentModeId ?? fallbackMode ?? observedModeId);
+  if (mode !== undefined) observedModeId = mode;
+  const runtimeFromState: QoderAcpRuntime = {
+    ...(state.currentModelId && state.currentModelId.length <= 256 ? { model: state.currentModelId } : {}),
+    ...(state.currentReasoningEffort && isQoderReasoningEffort(state.currentReasoningEffort)
+      ? { reasoningEffort: state.currentReasoningEffort }
+      : {}),
+  };
+  publishRuntime(runtimeFromState, mode);
+}
+
 async function rollbackQoderRuntime(input: {
   previousModelId?: string;
   previousEffort?: string;
+  previousModeId?: string;
+  restoreModelEffort?: boolean;
+  restoreMode?: boolean;
 }): Promise<'succeeded' | 'failed'> {
   let failed = false;
+  const restoreModelEffort = input.restoreModelEffort !== false;
+  const restoreMode = input.restoreMode === true;
   if (!session.isConnected()) {
     try {
-      // An abort closes the transport. Clear desired overrides before resume,
-      // otherwise reconnect itself replays the cancelled effort before rollback.
-      session.clearDesiredConfig();
+      // An abort closes the transport. Clear/reset desired overrides before resume,
+      // otherwise reconnect itself replays the cancelled setting before rollback.
+      if (restoreModelEffort) {
+        session.clearDesiredConfig(restoreMode ? { mode: true } : undefined);
+      }
+      if (restoreMode) {
+        session.setDesiredMode(input.previousModeId);
+      }
       await session.open();
     } catch { return 'failed'; }
   }
-  // Compare observed state rather than trusting only a successful RPC return:
-  // set_model may have committed and emitted config_option_update before an
-  // error/disconnect made its local result unknown.
-  if (session.getState().currentModelId !== input.previousModelId) {
-    if (!input.previousModelId) failed = true;
-    else {
-      try { await session.setModel(input.previousModelId); } catch { failed = true; }
+  if (restoreModelEffort) {
+    // Compare observed state rather than trusting only a successful RPC return:
+    // set_model may have committed and emitted config_option_update before an
+    // error/disconnect made its local result unknown.
+    if (session.getState().currentModelId !== input.previousModelId) {
+      if (!input.previousModelId) failed = true;
+      else {
+        try { await session.setModel(input.previousModelId); } catch { failed = true; }
+      }
     }
-  }
-  if (session.getState().currentReasoningEffort !== input.previousEffort) {
-    if (!input.previousEffort) failed = true;
-    else {
-      try { await session.setConfigOption('reasoning_effort', input.previousEffort); } catch { failed = true; }
+    if (session.getState().currentReasoningEffort !== input.previousEffort) {
+      if (!input.previousEffort) failed = true;
+      else {
+        try { await session.setConfigOption('reasoning_effort', input.previousEffort); } catch { failed = true; }
+      }
     }
+    emitObservedEffortFromState(session.getState());
   }
-  emitObservedEffortFromState(session.getState());
+  if (restoreMode) {
+    if (session.getState().currentModeId !== input.previousModeId) {
+      if (!input.previousModeId) {
+        session.setDesiredMode(undefined);
+        failed = true;
+      } else {
+        try { await session.setMode(input.previousModeId); } catch { failed = true; }
+      }
+    } else {
+      session.setDesiredMode(input.previousModeId);
+    }
+    publishObservedModeRuntime(session.getState());
+  }
   return failed ? 'failed' : 'succeeded';
 }
 
@@ -778,9 +1299,22 @@ function observedQoderConfigFields(): {
   };
 }
 
+function observedQoderModeFields(): {
+  observedMode?: string;
+} {
+  const mode = sanitizeQoderRuntimeMode(session.getState().currentModeId ?? observedModeId);
+  return mode ? { observedMode: mode } : {};
+}
+
 function emitDeferredFinal(requestIds: readonly string[], result: Omit<QoderConfigResult, 'status'> & { status: 'applied' | 'invalid' | 'unavailable' | 'error' | 'superseded' }): void {
   for (const requestId of requestIds) {
     emitQoderResult('config_result', { requestId, ...result, deferredFinal: true as const });
+  }
+}
+
+function emitDeferredModeFinal(requestIds: readonly string[], result: Omit<QoderModeResult, 'status'> & { status: 'applied' | 'invalid' | 'unavailable' | 'error' | 'superseded' }): void {
+  for (const requestId of requestIds) {
+    emitQoderResult('mode_result', { requestId, ...result, deferredFinal: true as const });
   }
 }
 
@@ -796,14 +1330,22 @@ function controlFor(requestId: string): AbortController {
 function captureControlSnapshot(requestId: string, previousModelId?: string, previousEffort?: string): void {
   // Queueing and opening are not mutations. Capture only once the real native
   // state is observable, immediately before this request's first change RPC.
-  controlSnapshots.set(requestId, { previousModelId, previousEffort });
+  controlSnapshots.set(requestId, { kind: 'config', previousModelId, previousEffort });
   if (controlSnapshots.size > 64) {
     const oldest = controlSnapshots.keys().next().value;
     if (oldest !== undefined) controlSnapshots.delete(oldest);
   }
 }
 
-function emitQoderResult(kind: 'effort_result' | 'config_result', payload: Record<string, unknown>): void {
+function captureModeControlSnapshot(requestId: string, previousModeId?: string): void {
+  controlSnapshots.set(requestId, { kind: 'mode', previousModeId });
+  if (controlSnapshots.size > 64) {
+    const oldest = controlSnapshots.keys().next().value;
+    if (oldest !== undefined) controlSnapshots.delete(oldest);
+  }
+}
+
+function emitQoderResult(kind: 'effort_result' | 'config_result' | 'mode_result', payload: Record<string, unknown>): void {
   output.marker(kind, payload);
   if (payload.deferredFinal === true || payload.status !== 'future_only') {
     controlCancels.delete(String(payload.requestId));
@@ -827,11 +1369,39 @@ function cancelQoderControl(requestId: string): void {
     applyingConfig.cancelled = true;
     return;
   }
+  if (deferredMode?.requestId === requestId) {
+    const patch = deferredMode;
+    deferredMode = undefined;
+    patch.cancelled = true;
+    emitDeferredModeResult(patch, {
+      status: 'error', reason: 'Qoder control cancelled.', ...observedQoderModeFields(),
+    });
+    return;
+  }
+  if (applyingMode?.requestId === requestId) {
+    applyingMode.cancelled = true;
+    return;
+  }
   const snapshot = controlSnapshots.get(requestId);
   if (snapshot) {
     controlSnapshots.delete(requestId);
     configUpdateTail = configUpdateTail.catch(() => {}).then(async () => {
-      const rollback = await rollbackQoderRuntime(snapshot);
+      if (snapshot.kind === 'mode') {
+        const rollback = await rollbackQoderRuntime({
+          previousModeId: snapshot.previousModeId,
+          restoreModelEffort: false,
+          restoreMode: true,
+        });
+        emitQoderResult('mode_result', {
+          requestId, status: 'error', reason: 'Qoder control cancelled.', deferredFinal: true as const, rollback,
+          ...observedQoderModeFields(),
+        });
+        return;
+      }
+      const rollback = await rollbackQoderRuntime({
+        previousModelId: snapshot.previousModelId,
+        previousEffort: snapshot.previousEffort,
+      });
       emitQoderResult('config_result', {
         requestId, status: 'error', deferredFinal: true as const, rollback,
         ...observedQoderConfigFields(),
@@ -864,6 +1434,32 @@ function emitDeferredConfigResult(patch: DeferredQoderConfig, result: Parameters
   if (patch.superseded) return;
   if (applyingConfig === patch) applyingConfig = undefined;
   emitDeferredFinal([patch.requestId], result);
+}
+
+function queueDeferredMode(requestId: string, mode: QoderAcpModeId): void {
+  if (applyingMode) {
+    applyingMode.superseded = true;
+    controlFor(applyingMode.requestId).abort('superseded');
+    emitDeferredModeFinal([applyingMode.requestId], {
+      status: 'superseded',
+      reason: `Superseded by Qoder mode request ${requestId}.`,
+    });
+    applyingMode = undefined;
+  }
+  if (deferredMode) {
+    controlFor(deferredMode.requestId).abort('superseded');
+    emitDeferredModeFinal([deferredMode.requestId], {
+      status: 'superseded',
+      reason: `Superseded by Qoder mode request ${requestId}.`,
+    });
+  }
+  deferredMode = { mode, requestId };
+}
+
+function emitDeferredModeResult(patch: DeferredQoderMode, result: Parameters<typeof emitDeferredModeFinal>[1]): void {
+  if (patch.superseded) return;
+  if (applyingMode === patch) applyingMode = undefined;
+  emitDeferredModeFinal([patch.requestId], result);
 }
 
 function toAcpModelInfos(): QoderAcpModelInfo[] {
@@ -988,6 +1584,193 @@ async function applyDeferredConfigIfNeeded(): Promise<void> {
   }
 }
 
+async function applyDeferredModeIfNeeded(): Promise<void> {
+  while (deferredMode && !closing) {
+    const patch = deferredMode;
+    deferredMode = undefined;
+    applyingMode = patch;
+    const controller = controlFor(patch.requestId);
+    let previousModeId: string | undefined;
+    try {
+      if (!session.isConnected()) await session.open(controller.signal);
+      const stateBefore = session.getState();
+      previousModeId = stateBefore.currentModeId ?? observedModeId;
+      captureModeControlSnapshot(patch.requestId, previousModeId);
+      if (patch.cancelled || controller.signal.aborted) {
+        const rollback = await rollbackQoderRuntime({
+          previousModeId,
+          restoreModelEffort: false,
+          restoreMode: true,
+        });
+        emitDeferredModeResult(patch, {
+          status: 'error', reason: 'Qoder control cancelled.', rollback,
+          ...observedQoderModeFields(),
+        });
+        continue;
+      }
+      let nextState = stateBefore;
+      if (patch.mode !== stateBefore.currentModeId) {
+        nextState = await session.setMode(patch.mode, controller.signal);
+      } else {
+        session.setDesiredMode(patch.mode);
+      }
+      if (patch.cancelled || controller.signal.aborted) {
+        const rollback = await rollbackQoderRuntime({
+          previousModeId,
+          restoreModelEffort: false,
+          restoreMode: true,
+        });
+        emitDeferredModeResult(patch, {
+          status: 'error', reason: 'Qoder control cancelled.', rollback,
+          ...observedQoderModeFields(),
+        });
+        continue;
+      }
+      publishObservedModeRuntime(nextState, patch.mode);
+      const observed = observedQoderModeFields();
+      const effectiveMode = (observed.observedMode && VALID_PERMISSION_MODES.has(observed.observedMode)
+        ? observed.observedMode
+        : patch.mode) as QoderAcpModeId;
+      emitDeferredModeResult(patch, {
+        status: 'applied',
+        mode: effectiveMode,
+        ...observed,
+      });
+    } catch (error) {
+      const cancelled = patch.cancelled || controller.signal.aborted;
+      const rollback = await rollbackQoderRuntime({
+        previousModeId,
+        restoreModelEffort: false,
+        restoreMode: true,
+      });
+      emitDeferredModeResult(patch, {
+        status: !cancelled && isRpcInvalidError(error) ? 'invalid' : 'error',
+        ...(!cancelled && isRpcInvalidError(error) ? { choices: [...VALID_PERMISSION_MODES] } : {}),
+        reason: cancelled ? 'Qoder control cancelled.' : (error instanceof Error ? error.message : String(error)),
+        rollback,
+        ...observedQoderModeFields(),
+      });
+    }
+  }
+}
+
+async function handleModeCommand(requestId: string, rawMode: string, awaitApplyWhenCold = false): Promise<void> {
+  if (closing) {
+    emitQoderResult('mode_result', { requestId, status: 'unavailable' });
+    return;
+  }
+  const controller = controlFor(requestId);
+  if (controller.signal.aborted) {
+    emitQoderResult('mode_result', {
+      requestId, status: 'error', reason: 'Qoder control cancelled.', ...observedQoderModeFields(),
+    });
+    return;
+  }
+  const trimmedMode = rawMode.trim();
+  if (!trimmedMode || !VALID_PERMISSION_MODES.has(trimmedMode)) {
+    emitQoderResult('mode_result', {
+      requestId,
+      status: 'invalid',
+      choices: [...VALID_PERMISSION_MODES],
+      reason: `Unsupported Qoder permission mode: ${rawMode}`,
+    });
+    return;
+  }
+  const targetMode = trimmedMode as QoderAcpModeId;
+  if (!session.isConnected() && awaitApplyWhenCold && !isRunnerBusy()) {
+    const previousModeId = session.getState().currentModeId ?? observedModeId ?? session.getDesiredConfig().modeId;
+    try {
+      await session.open(controller.signal);
+    } catch (error) {
+      const cancelled = controller.signal.aborted;
+      const rollback = await rollbackQoderRuntime({
+        previousModeId,
+        restoreModelEffort: false,
+        restoreMode: true,
+      });
+      emitQoderResult('mode_result', {
+        requestId,
+        status: !cancelled && isRpcInvalidError(error) ? 'invalid' : 'error',
+        ...(!cancelled && isRpcInvalidError(error) ? { choices: [...VALID_PERMISSION_MODES] } : {}),
+        reason: cancelled ? 'Qoder control cancelled.' : (error instanceof Error ? error.message : String(error)),
+        rollback,
+        ...observedQoderModeFields(),
+      });
+      return;
+    }
+  }
+  if (!session.isConnected() || isRunnerBusy()) {
+    queueDeferredMode(requestId, targetMode);
+    emitQoderResult('mode_result', {
+      requestId,
+      status: 'future_only',
+      mode: targetMode,
+    });
+    return;
+  }
+  if (deferredMode) {
+    const stale = deferredMode;
+    deferredMode = undefined;
+    controlFor(stale.requestId).abort('superseded');
+    emitDeferredModeFinal([stale.requestId], {
+      status: 'superseded',
+      reason: `Superseded by Qoder mode request ${requestId}.`,
+    });
+  }
+  const stateBefore = session.getState();
+  const previousModeId = stateBefore.currentModeId ?? observedModeId;
+  captureModeControlSnapshot(requestId, previousModeId);
+  try {
+    let nextState = stateBefore;
+    if (targetMode !== stateBefore.currentModeId) {
+      nextState = await session.setMode(targetMode, controller.signal);
+    } else {
+      session.setDesiredMode(targetMode);
+    }
+    if (controller.signal.aborted) {
+      const rollback = await rollbackQoderRuntime({
+        previousModeId,
+        restoreModelEffort: false,
+        restoreMode: true,
+      });
+      emitQoderResult('mode_result', {
+        requestId,
+        status: 'error',
+        reason: 'Qoder control cancelled.',
+        rollback,
+        ...observedQoderModeFields(),
+      });
+      return;
+    }
+    publishObservedModeRuntime(nextState, targetMode);
+    const observed = observedQoderModeFields();
+    const effectiveMode = (observed.observedMode && VALID_PERMISSION_MODES.has(observed.observedMode)
+      ? observed.observedMode
+      : targetMode) as QoderAcpModeId;
+    emitQoderResult('mode_result', {
+      requestId,
+      status: 'applied',
+      mode: effectiveMode,
+      ...observed,
+    });
+  } catch (error) {
+    const cancelled = controller.signal.aborted;
+    const rollback = await rollbackQoderRuntime({
+      previousModeId,
+      restoreModelEffort: false,
+      restoreMode: true,
+    });
+    emitQoderResult('mode_result', {
+      requestId,
+      status: !cancelled && isRpcInvalidError(error) ? 'invalid' : 'error',
+      ...(!cancelled && isRpcInvalidError(error) ? { choices: [...VALID_PERMISSION_MODES] } : {}),
+      reason: cancelled ? 'Qoder control cancelled.' : (error instanceof Error ? error.message : String(error)),
+      rollback,
+      ...observedQoderModeFields(),
+    });
+  }
+}
+
 async function handleEffortCommand(requestId: string, rawEffort: string, awaitApplyWhenCold = false): Promise<void> {
   if (closing) {
     emitQoderResult('effort_result', { requestId, status: 'unavailable' });
@@ -1009,7 +1792,7 @@ async function handleEffortCommand(requestId: string, rawEffort: string, awaitAp
   const stateBefore = session.getState();
   let previousModelId = stateBefore.currentModelId;
   let previousEffort = stateBefore.currentReasoningEffort;
-  if (!session.isConnected() && awaitApplyWhenCold && !processing) {
+  if (!session.isConnected() && awaitApplyWhenCold && !isRunnerBusy()) {
     try {
       // An attached task is the only turn that could drain a cold deferred
       // patch. Open it here so confirmation precedes daemon-side submission.
@@ -1030,7 +1813,7 @@ async function handleEffortCommand(requestId: string, rawEffort: string, awaitAp
   previousModelId = openedState.currentModelId;
   previousEffort = openedState.currentReasoningEffort;
   captureControlSnapshot(requestId, previousModelId, previousEffort);
-  if (awaitApplyWhenCold && deferredConfig && !processing) {
+  if (awaitApplyWhenCold && deferredConfig && !isRunnerBusy()) {
     // A cold deferred intent from a previous command must never execute before
     // this attached task. Register the newest intent first, then settle it now
     // instead of taking the immediate effort-only branch.
@@ -1043,7 +1826,7 @@ async function handleEffortCommand(requestId: string, rawEffort: string, awaitAp
     await applyDeferredConfigIfNeeded();
     return;
   }
-  if (!session.isConnected() || processing) {
+  if (!session.isConnected() || isRunnerBusy()) {
     queueDeferredConfig(requestId, {
       ...(applyingConfig?.model !== undefined || deferredConfig?.model !== undefined
         ? { model: applyingConfig?.model ?? deferredConfig!.model }
@@ -1107,7 +1890,7 @@ async function handleConfigCommand(
       });
       return;
     }
-    if (!session.isConnected() || processing) {
+    if (!session.isConnected() || isRunnerBusy()) {
       queueDeferredConfig(requestId, {
         ...(applyingConfig?.model !== undefined || deferredConfig?.model !== undefined
           ? { model: applyingConfig?.model ?? deferredConfig!.model }
@@ -1181,7 +1964,7 @@ async function handleConfigCommand(
     }
   }
 
-  if (!session.isConnected() || processing) {
+  if (!session.isConnected() || isRunnerBusy()) {
     let normalizedEffort: string | undefined;
     if (effectiveHasEffort) {
       const check = validateQoderCommandEffort(rawEffort!, builtin?.verifiedReasoningEfforts);
@@ -1314,7 +2097,7 @@ function receiveLine(line: string): void {
     const dispatchAttempt = parseFrameDispatchAttempt(frame);
 
     if (frame.type === 'interrupt') {
-      cancelActiveTurn();
+      cancelActiveTurns();
       return;
     }
     if (frame.type === 'cancel_config') {
@@ -1337,7 +2120,14 @@ function receiveLine(line: string): void {
       const effort = frame.effort;
       const awaitApply = frame.awaitApply === true;
       controlFor(requestId);
-      configUpdateTail = configUpdateTail.catch(() => {}).then(() => handleEffortCommand(requestId, effort, awaitApply));
+      pendingControlCommands++;
+      configUpdateTail = configUpdateTail
+        .catch(() => {})
+        .then(() => handleEffortCommand(requestId, effort, awaitApply))
+        .finally(() => {
+          pendingControlCommands--;
+          if (!closing && pendingControlCommands === 0 && queue.length > 0) void pump();
+        });
       return;
     }
     if (frame.type === 'config') {
@@ -1355,38 +2145,75 @@ function receiveLine(line: string): void {
       const effort = frame.effort as string | undefined;
       const effortOptional = frame.effortOptional === true;
       controlFor(requestId);
-      configUpdateTail = configUpdateTail.catch(() => {}).then(() => handleConfigCommand(requestId, model, effort, effortOptional));
+      pendingControlCommands++;
+      configUpdateTail = configUpdateTail
+        .catch(() => {})
+        .then(() => handleConfigCommand(requestId, model, effort, effortOptional))
+        .finally(() => {
+          pendingControlCommands--;
+          if (!closing && pendingControlCommands === 0 && queue.length > 0) void pump();
+        });
+      return;
+    }
+    if (frame.type === 'mode') {
+      if (typeof frame.requestId !== 'string' || !frame.requestId || frame.requestId.length > 128) {
+        throw new Error('invalid mode frame');
+      }
+      if (typeof frame.mode !== 'string'
+        || (frame.awaitApply !== undefined && typeof frame.awaitApply !== 'boolean')) {
+        emitQoderResult('mode_result', {
+          requestId: frame.requestId,
+          status: 'invalid',
+          choices: [...VALID_PERMISSION_MODES],
+        });
+        return;
+      }
+      const requestId = frame.requestId;
+      const mode = frame.mode;
+      const awaitApply = frame.awaitApply === true;
+      controlFor(requestId);
+      pendingControlCommands++;
+      configUpdateTail = configUpdateTail
+        .catch(() => {})
+        .then(() => handleModeCommand(requestId, mode, awaitApply))
+        .finally(() => {
+          pendingControlCommands--;
+          if (!closing && pendingControlCommands === 0 && queue.length > 0) void pump();
+        });
       return;
     }
     if (frame.type === 'compact') {
       queue.push({
+        kind: 'compact',
         content: '/compact',
         ...(turnId ? { turnId } : {}),
         ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
       });
-      void drain();
+      void pump();
       return;
     }
     if (frame.type === 'prompt') {
       if (typeof frame.text !== 'string') throw new Error('invalid prompt frame');
       const images = parseImages(frame.images);
       queue.push({
+        kind: 'prompt',
         content: frame.text,
         ...(images ? { images } : {}),
         ...(turnId ? { turnId } : {}),
         ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
       });
-      void drain();
+      void pump();
       return;
     }
     if (frame.type === 'message') {
       if (typeof frame.content !== 'string') throw new Error('invalid message frame');
       queue.push({
+        kind: 'message',
         content: frame.content,
         ...(turnId ? { turnId } : {}),
         ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
       });
-      void drain();
+      void pump();
       return;
     }
     throw new Error('invalid frame type');
@@ -1395,16 +2222,28 @@ function receiveLine(line: string): void {
   }
 }
 
-/** Initiate runner shutdown: drop queued turns, abort any active turn, and
- *  gracefully close the ACP session once drain() unwinds. */
+/** Initiate runner shutdown: drop queued turns, abort all in-flight turns, and
+ *  gracefully close the ACP session once in-flight turns unwind. */
 function close(): void {
   closing = true;
   queue.length = 0;
+  cancelledLocalQueue.length = 0;
   for (const controller of controlCancels.values()) controller.abort('closing');
-  if (activeCotGen !== undefined) cot.abort(activeCotGen);
+  // Awaiting placeholders own no live promise or retry. Discard them during
+  // shutdown so they cannot keep isRunnerBusy true forever; real executions
+  // below still unwind through their normal finally path.
+  for (let i = inFlight.length - 1; i >= 0; i--) {
+    if (inFlight[i]!.recoveryState === 'awaiting_retry') inFlight.splice(i, 1);
+  }
+  for (const slot of inFlight) {
+    if (slot.cot && slot.cotGen !== undefined) slot.cot.abort(slot.cotGen);
+    slot.budget?.dispose();
+    slot.pendingOutputs.length = 0;
+    slot.controller.abort('closing');
+  }
   startupForkAbort?.abort('closing');
-  active?.abort('closing');
-  if (!processing && !startupForkPending) finalizeShutdown();
+  flushSettledInFlightHead();
+  if (!isRunnerBusy() && !startupForkPending) finalizeShutdown();
 }
 
 // Swallow broken-pipe / closed-PTY writes (EPIPE/EIO) and enter graceful shutdown.
@@ -1420,10 +2259,10 @@ for (const stream of [process.stdout, process.stderr]) {
 
 process.on('SIGTERM', close);
 process.on('SIGHUP', close);
-// SIGINT while busy cancels only the active turn (keeping the runner alive for
+// SIGINT while busy cancels active/queued turns (keeping the runner alive for
 // follow-up messages); SIGINT while idle exits cleanly.
 process.on('SIGINT', () => {
-  if (active) cancelActiveTurn();
+  if (inFlight.length > 0 || (!startupForkPending && queue.length > 0)) cancelActiveTurns();
   else close();
 });
 if (process.stdin.isTTY) process.stdin.setRawMode(true);
@@ -1460,7 +2299,7 @@ process.stdin.on('data', (data: string) => {
     const ch = match[0];
     cursor = match.index + 1;
     if (ch === '\x03') {
-      cancelActiveTurn();
+      cancelActiveTurns();
       buffer = '';
       bufferBytes = 0;
       discardingOversized = false;
@@ -1512,7 +2351,7 @@ if (forkSessionFlag) {
     output.line('Qoder CLI runner ready (qodercli ACP).');
     prompt();
     emitProgramStatus('idle');
-    if (queue.length > 0) void drain();
+    if (queue.length > 0) void pump();
   }, (error) => {
     clearTimeout(forkTimer);
     startupForkAbort = undefined;

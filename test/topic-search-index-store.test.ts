@@ -13,7 +13,7 @@ import * as groupReader from '../src/services/topic-search/group-context.js';
 import * as outputReader from '../src/services/topic-search/output-journal.js';
 import { _resetGroupContextStoreForTest, groupContextDbPath, markGroupContextMessageDeleted,
   pruneGroupContext, upsertGroupContextMessage } from '../src/services/group-context-store.js';
-import { OutputDeliveryJournal } from '../src/services/output-delivery-journal.js';
+import { OutputDeliveryJournal, type OutputDeliveryRecord } from '../src/services/output-delivery-journal.js';
 import { outputSnapshot } from '../src/services/universal-output-handoff.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
@@ -129,20 +129,27 @@ describe('topic index synchronization and merge', () => {
         inbound(`om_race_${queue}_${row}`,'rebuild race queue')));
     }
     journal = new OutputDeliveryJournal(dataDir,app);
-    for (let i = 0; i < 2001; i++) {
-      const snapshot = outputSnapshot(app,{ type: 'final_output',sessionId: own.sessionId,
-        turnId: `turn_race_${i}`,lastUuid: `uuid_race_${i}`,content: `final answer ${i}` });
-      journal.accept(snapshot,{ kind: 'im',context: { target: { mode: 'thread',rootMessageId: 'om_root' } },
-        chatId: 'oc_chat',chatType: 'group' });
-      journal.claim(snapshot.id,'owner');
-      journal.complete(snapshot.id,'owner',{ status: 'delivered',messageId: `om_final_race_${i}` });
-    }
+    // Seed two real pages in one transaction to avoid 6,003 durable commits before sync starts.
+    const db = openDatabaseSyncOrThrow(journal.filename);
+    try {
+      db.exec('BEGIN');
+      const insert = db.prepare("INSERT INTO outputs(id,session_id,turn_id,value,state,created_at,updated_at) VALUES(?,?,?,?,'settled',?,?)");
+      for (let i = 0; i < 2001; i++) {
+        const snapshot = outputSnapshot(app,{ type: 'final_output',sessionId: own.sessionId,
+          turnId: `turn_race_${i}`,lastUuid: `uuid_race_${i}`,content: `final answer ${i}` });
+        const record: OutputDeliveryRecord = { ...snapshot,state: 'settled',
+          sink: { kind: 'im',context: { target: { mode: 'thread',rootMessageId: 'om_root' } },chatId: 'oc_chat',chatType: 'group' },
+          receipt: { status: 'delivered',messageId: `om_final_race_${i}` } };
+        insert.run(snapshot.id,own.sessionId,snapshot.output.turnId,JSON.stringify(record),snapshot.createdAt,snapshot.createdAt);
+      }
+      db.exec('COMMIT');
+    } finally { db.close(); }
     const readPage = outputReader.readOutputJournalPage;
     let rebuild: ReturnType<typeof syncTopicIndex> | undefined;
     let scheduled = false;
     vi.spyOn(outputReader,'readOutputJournalPage').mockImplementation((...args) => {
       const page = readPage(...args);
-      if (!scheduled) {
+      if (!scheduled && page.hasMore) {
         scheduled = true;
         setImmediate(() => { rebuild = syncTopicIndex(dataDir,{ rebuild: true }); });
       }

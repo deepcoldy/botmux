@@ -69,7 +69,7 @@ describe('Qoder CLI adapter', () => {
     expect(adapter.runnerFramedInput).toBe(true);
     expect(adapter.reliableTurnTerminal).toBe(true);
     expect(adapter.supportsProgramStatus).toBe(true);
-    expect(adapter.supportsTypeAhead).toBe(false);
+    expect(adapter.supportsTypeAhead).toBe(true);
     expect(adapter.allowExtraArgs).toBe(false);
     expect(adapter.resumeRequiresCliSessionId).toBe(true);
     expect(adapter.supportsReadIsolation).toBe(true);

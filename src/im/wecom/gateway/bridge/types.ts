@@ -28,6 +28,7 @@ import type { FeedbackPolicy } from '../../../../services/feedback-policy.js';
 import type { WecomInboundMessage, WecomTemplateCard, WecomCardEvent } from '../../protocol/types.js';
 import type { WecomSessionOperation } from '../../contract/gateway-control.js';
 import type { WecomMentionKind, WecomMentionRejection } from '../mention-relay.js';
+import type { WecomTopicTicket, WecomTopicAgentConfig } from '../topic-agent/router.js';
 
 // Session control operations and their result are wire types of the gateway
 // control server; the contract owns them.
@@ -38,6 +39,12 @@ export interface BridgeTransport {
   send(conversationId: string, text: string): Promise<void>;
   sendCard?(conversationId: string, card: WecomTemplateCard): Promise<void>;
   updateCard?(event: WecomCardEvent, card: WecomTemplateCard, options?: { everyone?: boolean }): Promise<void>;
+  /** 频道贴表情：1 贴、0 取消（`aibot/topic/post_emoji`）。 */
+  postEmoji?(context: {topicId: string; postId: string; replyId?: string}, emojiType: number, action: 0 | 1): Promise<void>;
+  /** 频道发新帖（`aibot/topic/send_post`），返回新帖子 ID。 */
+  sendTopicPost?(topicId: string, content: string): Promise<string>;
+  /** 频道回复（`aibot/topic/send_reply`）。 */
+  replyToTopic?(context: {topicId: string; postId: string; replyId?: string}, text: string): Promise<void>;
 }
 
 export interface WecomCore {
@@ -86,6 +93,28 @@ export interface Task {
    *  saying (the BOTMUX_NOTHING_TO_SEND sentinel settles as empty output). Set
    *  together with `result: ''` in one save; nothing is posted for it. */
   silent?: boolean;
+  /** 频道任务已完成并贴过「DONE」表情（只贴一次）。 */
+  topicDoneEmoji?: boolean;
+  /** 频道任务结束时已把工单状态回写过（只写一次）。 */
+  topicTicketSettled?: boolean;
+  /** 这一轮的输出已由另一轮代答（CLI 把它折进了那一轮）：不再单独投递。 */
+  absorbedIntoTurnId?: string;
+  /**
+   * 被吸收轮自己拿到的宿主合并答复原文（已脱敏）。正常情况下由宿主轮投递；
+   * 宿主缺失/撤销/不可交付时，用它向被吸收者回退投递，也供 /summary 记忆
+   * 写入真实摘要（不能像旧实现那样把 result 清空后写出空摘要）。
+   */
+  absorbedOutput?: string;
+  /** core 终态（completed/interrupted/failed），用于频道工单状态与 DONE 表情判定。 */
+  turnTerminalState?: string;
+  /**
+   * 终态记录的单调序号（连接内持久）。同一毫秒结束的多个任务据此决胜
+   * 「谁更晚终态」，避免稳定排序在 completedAt 相等时回退到插入顺序（旧任务赢）。
+   */
+  terminalSeq?: number;
+  /** 频道 Super-Agent 注入的上下文块（Worker 协议 / Router 工单表）。
+   *  随任务保存，派发前重建请求（改投会话、会话失效重开）时原样带上。 */
+  topicContext?: string;
   /** Attempts to close this task's open stream card without an answer (a
    *  silent turn). Bounded: stream
    *  frames update one message in place, so a repeat after a restart cannot add
@@ -105,6 +134,14 @@ export interface Task {
    *  after the acknowledgement. */
   streamFrameAcknowledged?: boolean;
   delivered?: boolean;
+  /**
+   * The turn's answer was actually committed to the platform (normal stream /
+   * proactive send succeeded or the model sent its final itself). Distinct from
+   * `delivered`, which `revoke()` also sets to mean "no more processing": an
+   * absorbed member uses this to tell "host posted the merged answer" apart
+   * from "host was revoked before posting".
+   */
+  answerDelivered?: boolean;
   revoked?: boolean;
   proactive?: boolean;
   nextPart?: number;
@@ -217,8 +254,10 @@ export interface ModelSends {
   settled: Record<string, {
     kind: NativeGatewaySendKind;
     state: 'attempted' | 'delivered' | 'rejected' | 'uncertain';
-    via?: 'card' | 'message';
-    reason?: 'rate_limited' | 'send_failed' | 'not_allowed';
+    via?: 'card' | 'message' | 'topic_post';
+    reason?: 'rate_limited' | 'send_failed' | 'not_allowed' | 'topic_unavailable';
+    /** `topic_post` 成功时新建的帖子 ID。 */
+    postId?: string;
   }>;
   /** The progress written into the stream card, in order. */
   card: string[];
@@ -274,6 +313,15 @@ export interface State  extends WecomReminderState, WecomPlatformState, NativeFe
    *  own time (bridge/prune.ts). Readers only test for presence. */
   seen: Record<string, true | number>;
   tasks: Record<string, Task>;
+  /**
+   * 频道工单（Super-Agent：Ticket = 帖子），按频道 ID 分组。
+   * 缺省表示从未启用过 topicAgent，读写都按空处理。
+   */
+  topicTickets?: Record<string, WecomTopicTicket[]>;
+  /** 连接级单调工单号水位，保证跨频道（entry/worker 分频道）Ticket ID 无歧义。 */
+  topicTicketSeq?: number;
+  /** 连接级单调终态序号水位，给同一毫秒结束的任务一个明确的终态先后。 */
+  terminalSeq?: number;
 }
 
 export interface WecomBridgePolicy  extends WecomMessageConfig, WecomNativeCoreConfig, WecomNativePlatformConfig {
@@ -283,6 +331,8 @@ export interface WecomBridgePolicy  extends WecomMessageConfig, WecomNativeCoreC
   commandTriggers?: CommandTriggerConfig;
   sessionMode?: WecomSessionMode;
   sessionModeEpoch?: string;
+  /** 频道 Super-Agent（Ticket = 帖子）；缺省关闭，关闭时频道行为与之前一致。 */
+  topicAgent?: WecomTopicAgentConfig;
   senderTag?: boolean;
   hideLocalAddresses?: boolean;
   workingDirectory?: string;

@@ -1,5 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import { extractHttpUrlSpans, hasExcessiveLinkLabelWork } from '../src/services/link-ref-extractor.js';
+import { measureWork } from './helpers/bounded-work.js';
+
+// CPU-time ceilings for the ~1 MB ReDoS shapes. Wall-clock thresholds were
+// repeatedly crossed by scheduler preemption inside 50-file Bun batches
+// (observed 1663 ms wall for a ~0.3-0.5 s CPU scan), so the bound below is on
+// on-CPU time, which preemption does not inflate. The deterministic
+// budget-gate assertion above each timing check is what fails immediately when
+// the budget guard itself is switched off; the CPU ceiling keeps the
+// end-to-end linear/bounded regression protection (with neutralization bypassed
+// the shapes cost ~1.4 s / ~3.8 s / ~0.38 s CPU respectively, so the bounds
+// sit in the measured gap with several-fold margin over the guarded path).
+const ESCAPED_PSEUDO_CLOSE_MAX_CPU_MS = 1_600;
+const CONSECUTIVE_BRACKET_MAX_CPU_MS = 2_500;
+const SPACED_UNCLOSED_MAX_CPU_MS = 350;
 
 describe('extractHttpUrlSpans', () => {
   it.each([
@@ -190,29 +204,32 @@ describe('extractHttpUrlSpans', () => {
 
     it('bounds the escaped-pseudo-close bypass at 1MB', () => {
       const source = '['.repeat(349_000) + String.raw`\]`.repeat(349_000) + '](https://example.test/path)';
-      const started = Date.now();
-      const spans = extractHttpUrlSpans(source);
-      expect(Date.now() - started).toBeLessThan(1000);
-      expect(spans.map((span) => span.originalUrl)).toEqual(['https://example.test/path']);
+      // Deterministic gate: this input must cross the shared work budget.
+      // Asserting it independently of timing keeps the guard-off mutation red
+      // even on a fast, uncontended host.
+      expect(hasExcessiveLinkLabelWork(source)).toBe(true);
+      const measured = measureWork(() => extractHttpUrlSpans(source));
+      expect(measured.cpuMs).toBeLessThan(ESCAPED_PSEUDO_CLOSE_MAX_CPU_MS);
+      expect(measured.value.map((span) => span.originalUrl)).toEqual(['https://example.test/path']);
     });
 
     it('falls back to generic scanning for a 1MB consecutive bracket run', () => {
       // 1MB is the upstream per-input cap; without the guard this shape takes
-      // seconds of synchronous markdown-it parsing (measured >4s).
+      // seconds of synchronous markdown-it parsing (measured >4s wall / >2.7s CPU).
       const source = '['.repeat(1024 * 1024) + '](https://example.test/path?x=1)';
-      const started = Date.now();
-      const spans = extractHttpUrlSpans(source);
-      expect(Date.now() - started).toBeLessThan(1000);
-      expect(spans.map((span) => span.originalUrl)).toEqual(['https://example.test/path?x=1']);
+      expect(hasExcessiveLinkLabelWork(source)).toBe(true);
+      const measured = measureWork(() => extractHttpUrlSpans(source));
+      expect(measured.cpuMs).toBeLessThan(CONSECUTIVE_BRACKET_MAX_CPU_MS);
+      expect(measured.value.map((span) => span.originalUrl)).toEqual(['https://example.test/path?x=1']);
     });
 
     it('bounds the spaced unclosed-bracket bypass at 1MB', () => {
       const source = ('[' + 'x'.repeat(15)).repeat(62_500) + '](https://example.test/path)';
-      const started = Date.now();
-      const spans = extractHttpUrlSpans(source);
-      // Without the unmatched-count guard this takes ~1.2-1.6s synchronously.
-      expect(Date.now() - started).toBeLessThan(500);
-      expect(spans.map((span) => span.originalUrl)).toEqual(['https://example.test/path']);
+      expect(hasExcessiveLinkLabelWork(source)).toBe(true);
+      const measured = measureWork(() => extractHttpUrlSpans(source));
+      // Without the unmatched-count guard this takes ~1.2-1.6s wall / ~0.5s CPU.
+      expect(measured.cpuMs).toBeLessThan(SPACED_UNCLOSED_MAX_CPU_MS);
+      expect(measured.value.map((span) => span.originalUrl)).toEqual(['https://example.test/path']);
     });
 
     it('keeps bold-link boundaries exact even when the guard engages', () => {

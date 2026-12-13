@@ -763,6 +763,16 @@ export class IdleDetector {
     return working;
   }
 
+  /** Whether the current `working` hold arrived after the latest transcript
+   *  terminal note. A busy report clears `transcriptTerminalObservedAtMs`;
+   *  {@link noteTranscriptTerminal} sets it. This separates a successor's new
+   *  working (which fireIdle() must not attribute to the completed predecessor)
+   *  from the predecessor's own lingering working that predates its terminal
+   *  and that fireIdle() is allowed to supersede via the transcript terminal. */
+  hasWorkingAfterTranscriptTerminal(): boolean {
+    return this.programStatusHeldWorking() && this.transcriptTerminalObservedAtMs === undefined;
+  }
+
   /** Milliseconds since the last accepted OSC 7501 report. */
   programStatusQuietMs(now: number = Date.now()): number {
     return this.programStatusLastAtMs === 0 ? Number.POSITIVE_INFINITY : now - this.programStatusLastAtMs;

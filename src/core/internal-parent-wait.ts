@@ -1,6 +1,7 @@
 import { compactInternalRecords, readHotRecord, terminalReceipt, visitTerminalReceipts } from '../services/internal-task-terminal-records.js';
 import {listInternalActiveRecords,updateInternalActiveRecord} from '../services/internal-task-active-records.js';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
@@ -43,6 +44,31 @@ interface ParentOwnership {
 }
 const dutyKey=(origin:InternalWaitOrigin)=>hash([origin.chatId,origin.rootMessageId??null,origin.sourceMessageId,origin.requesterOpenId,origin.authContextRef]);
 const tuple = (key: InternalWaitTurn) => [key.larkAppId, key.sessionId, key.turnId, key.dispatchAttempt ?? null];
+const wakeTurnId = (request: InternalWaitRequest, intentId: string) =>
+  `trg_runas_internal_${hash([request.turn.larkAppId, request.parentTaskId, intentId])}`;
+
+/** A resumed projection alone cannot prove that this executor owns delivery.
+ * The original plan revision may have advanced after an accepted continuation. */
+function verifyResumedOwner(row: InternalParentWaitRecord, head: ParentOwnership['heads'][string],
+  document: ParentOwnership, claim: ParentOwnership['claims'][string] | undefined): void {
+  const wake = row.wake;
+  if (row.phase !== 'resumed' || !wake?.execution) return;
+  const request = head.request;
+  const dispatch = wake.dispatch;
+  if (row.parentTaskId !== document.parentTaskId || request.parentTaskId !== row.parentTaskId
+    || row.turn.larkAppId !== document.appId || dutyKey(request.origin) !== dutyKey(row.origin)
+    || !sameExecution(request.execution, row.execution) || head.preparedAt !== row.preparedAt
+    || !Number.isSafeInteger(request.planRevision) || request.planRevision < 1 || request.planRevision > row.planRevision
+    || !claim || claim !== document.claims[hash(wake.intentId)] || claim.phase !== 'accepted'
+    || !wake.intentId || claim.intentId !== wake.intentId || claim.stableTurnId !== wake.stableTurnId
+    || wake.stableTurnId !== wakeTurnId(row, wake.intentId) || claim.acceptedAt !== wake.acceptedAt
+    || claim.claimedAt !== wake.issuedAt || !isDeepStrictEqual(claim.execution, wake.execution)
+    || !isDeepStrictEqual(claim.dispatch, dispatch)
+    || (dispatch && (dispatch.sessionId !== wake.execution.sessionId || dispatch.workerGeneration !== wake.execution.workerGeneration
+      || dispatch.dispatchAttempt !== wake.execution.dispatchAttempt))) {
+    throw new Error('inconsistent internal wake ownership');
+  }
+}
 function sameExecution(a: InternalWaitExecution, b: InternalWaitExecution): boolean {
   return a.workerGeneration === b.workerGeneration && a.nativeSessionId === b.nativeSessionId && a.nativeTurnId === b.nativeTurnId && a.runtimeBindingId === b.runtimeBindingId;
 }
@@ -134,7 +160,9 @@ export class InternalParentWaitStore {
       if(['cancelled_waiting_delivery','delivered','aborted'].includes(current.phase))return current;
       const claims=Object.values(document.claims).filter(c=>JSON.stringify(tuple(c.turn))===JSON.stringify(tuple(current.turn)));
       if(claims.length>1)throw new Error('multiple wake claims for one native wait');
-      const claim=claims[0];if(!claim)return current;
+      const claim=claims[0];
+      verifyResumedOwner(current,head,document,claim);
+      if(!claim)return current;
       const intentId=claim.intentId??current.wake?.intentId;
       if(!intentId)throw new Error('wake claim missing intent; manual reconciliation required');
       // The claim journal is independent of the reconstructible wait projection.
@@ -249,7 +277,7 @@ export class InternalParentWaitStore {
         if(previous.phase==='delivered'||previous.phase==='cancelled_waiting_delivery')return previous;
         if(previous.wake){if(previous.wake.intentId!==intentId)throw new Error('wake intent conflict');return previous;}
         return {...previous,updatedAt:now,phase:previous.phase==='stopping'?'stopping':'wake_pending',
-          wake:{intentId,stableTurnId:`trg_runas_internal_${hash([previous.turn.larkAppId,previous.parentTaskId,intentId])}`}};
+          wake:{intentId,stableTurnId:wakeTurnId(previous,intentId)}};
       });
     });
   }
@@ -381,6 +409,25 @@ export class InternalParentWaitStore {
       if (previous.phase === 'delivered' && previous.delivery) return previous;
       return { ...previous, phase: 'delivered', updatedAt: now, delivery: { messageId: receipt.messageId, deliveredAt: now } };
     });
+  }
+  isAcceptedWake(key: InternalWaitTurn, workerGeneration?: number,
+    onCorrupt: (path: string, error: unknown) => void = path => console.warn('[internal-parent] corrupt wait retained', path)): boolean {
+    if (!/^trg_runas_internal_[a-f0-9]{64}$/.test(key.turnId) || key.dispatchAttempt === undefined) return false;
+    const accepted = (record: InternalParentWaitRecord) => record.turn.larkAppId === key.larkAppId
+      && record.phase === 'resumed' && record.wake?.stableTurnId === key.turnId && !!record.wake.acceptedAt
+      && record.wake.execution?.sessionId === key.sessionId && record.wake.execution.dispatchAttempt === key.dispatchAttempt
+      && (workerGeneration === undefined || workerGeneration === record.wake.execution.workerGeneration);
+    const matches = this.listActive(onCorrupt, true).filter(accepted);
+    if (matches.length !== 1) return false;
+    // The projection can be cancelled or replaced between the scan and the
+    // ownership read. Revalidate the full live record under the ownership lookup.
+    try {
+      const owner = this.currentOwner(matches[0]);
+      return !!owner && JSON.stringify(tuple(owner.turn)) === JSON.stringify(tuple(matches[0].turn)) && accepted(owner);
+    } catch (error) {
+      onCorrupt(this.ownershipPath(matches[0]), error);
+      return false;
+    }
   }
   ownsDelivery(key: InternalWaitTurn): boolean {
     const row = this.read(key); return !!row && row.phase !== 'aborted' && row.phase !== 'delivered';

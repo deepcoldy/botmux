@@ -53,7 +53,7 @@ interface ReminderDeps {
   current(task: ReminderTask): boolean;
   recipient?(task: ReminderTask): string;
   reminderState?(sessionId: string, triggerId: string): Promise<CoreOnlyReminderState | undefined>;
-  send(recipient: string, text: string): Promise<void>;
+  send(recipient: string, text: string, task?: ReminderTask): Promise<void>;
   sanitize(text: string): string;
   save(): void;
   now(): number;
@@ -73,7 +73,7 @@ export class WecomReminderController {
   }
 
   /** One latched notice (bridge/outbox.ts) whose record is the cycle itself. */
-  private async deliver(cycle: ReminderDelivery, recipient: string, text: string): Promise<void> {
+  private async deliver(cycle: ReminderDelivery, recipient: string, text: string, task?: ReminderTask): Promise<void> {
     const prior = cycle.lastAt;
     await deliverLatchedNotice({
       intend: () => {
@@ -81,7 +81,7 @@ export class WecomReminderController {
         cycle.status = 'sending';
         delete cycle.retryAt;
       },
-      send: () => this.deps.send(recipient, this.deps.sanitize(text)),
+      send: () => this.deps.send(recipient, this.deps.sanitize(text), task),
       sent: () => {
         cycle.lastAt = this.deps.now();
         cycle.status = 'sent';
@@ -150,6 +150,7 @@ export class WecomReminderController {
       cycle,
       this.deps.recipient?.(task) ?? task.message.conversationId,
       `任务已执行 ${Math.floor((this.deps.now() - progress.executionStartedAtMs) / 60_000)} 分钟，仍在运行。`,
+      task,
     );
   }
 

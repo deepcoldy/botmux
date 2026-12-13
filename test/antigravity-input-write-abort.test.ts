@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, appendFileSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -306,16 +306,108 @@ describe('Antigravity soft-newline input stops at the first rejected write', () 
 });
 
 // The live-process proof reads Linux procfs (/proc/<pid>/exe); a real child
-// running a copy of a system binary named `agy` stands in for the pane's CLI.
+// running a copy of a standalone system binary named `agy` stands in for the
+// pane's CLI. The copy must stay alive under the foreign argv[0] name:
+// Ubuntu 26.04's /bin/sleep is the uutils rust-coreutils MULTI-CALL binary,
+// which dispatches the utility from its own basename and exits 1 ("unknown
+// program 'agy'") when copied to any other name. The stand-in then dies
+// before the exe proof, the adapter fails closed onto the line path (the
+// positive paste assertion goes red), and a negative assertion can false-pass
+// for the wrong reason. Dash/bash are ordinary single-purpose ELFs that do
+// not dispatch on argv[0]; the test runtime itself is the universal fallback.
 const onLinux = process.platform === 'linux';
 const sleeperDir = mkdtempSync(join(tmpdir(), 'agy-live-'));
 const fakeAgy = join(sleeperDir, 'agy');
 let sleeper: ChildProcess | undefined;
-if (onLinux) {
-  copyFileSync('/bin/sleep', fakeAgy);
-  chmodSync(fakeAgy, 0o755);
+let sleeperStdin: NonNullable<ChildProcess['stdin']> | undefined;
+let sleeperStderr = '';
+let fakeAgyLaunch: { args: string[] } | undefined;
+let fakeAgySetupError: string | undefined;
+
+interface FakeAgyCandidate {
+  source: string;
+  kind: 'shell' | 'runtime';
 }
-afterEach(() => { sleeper?.kill('SIGKILL'); sleeper = undefined; });
+
+/**
+ * Resolve a real executable that runs when copied to the foreign name `agy`.
+ * Every candidate is copied to fakeAgy and probed with a renamed-copy
+ * invocation before it is accepted, so an argv[0]-dispatched multi-call binary
+ * (uutils coreutils, busybox) is rejected instead of becoming a flaky fixture.
+ * The chosen process is later parked with the shell builtin `read _` on a
+ * parent-held stdin pipe (same pid, no child process) or, for the runtime
+ * fallback, an event-loop interval — both block until afterEach kills it.
+ */
+function prepareFakeAgy(): { args: string[] } {
+  if (fakeAgyLaunch) return fakeAgyLaunch;
+  if (fakeAgySetupError) throw new Error(fakeAgySetupError);
+  const candidates: FakeAgyCandidate[] = [
+    { source: '/bin/dash', kind: 'shell' },
+    { source: '/usr/bin/dash', kind: 'shell' },
+    { source: '/bin/bash', kind: 'shell' },
+    { source: '/usr/bin/bash', kind: 'shell' },
+    // /bin/sh is dash on Debian/Ubuntu and bash on macOS; on busybox-only
+    // hosts it is a multi-call binary and the renamed probe rejects it.
+    { source: '/bin/sh', kind: 'shell' },
+    { source: process.execPath, kind: 'runtime' },
+  ];
+  const tried: string[] = [];
+  for (const candidate of candidates) {
+    const { source, kind } = candidate;
+    let stats: ReturnType<typeof statSync>;
+    try {
+      stats = statSync(source);
+    } catch (error) {
+      tried.push(`${source}: ${(error as NodeJS.ErrnoException | null)?.code ?? 'stat failed'}`);
+      continue;
+    }
+    if (!stats.isFile() || (stats.mode & 0o111) === 0) {
+      tried.push(`${source}: not an executable regular file`);
+      continue;
+    }
+    try {
+      copyFileSync(source, fakeAgy);
+      chmodSync(fakeAgy, 0o755);
+    } catch (error) {
+      tried.push(`${source}: copy failed: ${(error as Error).message}`);
+      continue;
+    }
+    // Probe the RENAMED copy: a multi-call binary that only recognizes its own
+    // basename exits non-zero here regardless of the arguments.
+    const probeArgs = kind === 'shell' ? ['-c', 'exit 0'] : ['-e', 'process.exit(0)'];
+    let probe: ReturnType<typeof spawnSync>;
+    try {
+      probe = spawnSync(fakeAgy, probeArgs, { encoding: 'utf8', timeout: 5_000 });
+    } catch (error) {
+      tried.push(`${source}: probe threw: ${(error as Error).message}`);
+      continue;
+    }
+    if (probe.error) {
+      tried.push(`${source}: probe error ${probe.error.message}`);
+      continue;
+    }
+    if (probe.status === 0) {
+      fakeAgyLaunch = {
+        args: kind === 'shell'
+          ? ['-c', 'read _']
+          : ['-e', 'setInterval(() => {}, 600_000)'],
+      };
+      return fakeAgyLaunch;
+    }
+    const detail = String(probe.stderr ?? '').trim().replace(/\s+/g, ' ').slice(0, 200);
+    tried.push(`${source}: renamed copy exited ${probe.status ?? probe.signal}${detail ? ` (${detail})` : ''}`);
+  }
+  fakeAgySetupError = `no standalone executable could stand in for fake agy — ${tried.join('; ')}`;
+  throw new Error(fakeAgySetupError);
+}
+
+afterEach(() => {
+  sleeper?.kill('SIGKILL');
+  try { sleeperStdin?.destroy(); } catch { /* stdin already closed */ }
+  sleeper = undefined;
+  sleeperStdin = undefined;
+  sleeperStderr = '';
+});
 afterAll(() => rmSync(sleeperDir, { recursive: true, force: true }));
 
 /**
@@ -324,9 +416,10 @@ afterAll(() => rmSync(sleeperDir, { recursive: true, force: true }));
  * binary proof reads that symlink (inode identity), so returning the pid
  * immediately raced the first proof read on a loaded CI host: the proof saw
  * the runner executable, answered false, and the adapter fell back to the
- * line-by-line path (test at the :377 assertion). Wait for the spawn event
- * and for the exe inode to actually switch to fakeAgy before handing the pid
- * to the adapter. Fail loudly instead of silently reintroducing the race.
+ * line-by-line path (the positive paste assertion below). Wait for the spawn
+ * event and for the exe inode to actually switch to fakeAgy before handing
+ * the pid to the adapter. Fail loudly instead of silently reintroducing the
+ * race.
  *
  * The deadline is deliberately a generous bound rather than a tight 5s: the
  * hosted bun shard oversubscribes a 4-vCPU runner with several concurrent batch
@@ -356,14 +449,49 @@ function procState(pid: number): string {
   }
 }
 
+function fakeAgyStderrSuffix(): string {
+  const stderr = sleeperStderr.trim().slice(0, 800);
+  return stderr ? `, stderr=${stderr}` : ', stderr=<empty>';
+}
+
+/**
+ * Anti-false-green guard. A live-proof assertion only proves the intended
+ * behavior while the stand-in is still alive: if the fixture exited at once
+ * (e.g. a multi-call binary refusing its foreign name), the adapter falls
+ * back to the line path and a NEGATIVE assertion such as "never pastes into
+ * a pre-1.5.4 binary" passes for the wrong reason. Call this right after the
+ * exercised write in every test that depends on the live process.
+ */
+function assertFakeAgyAlive(label: string): void {
+  const child = sleeper;
+  if (!child || child.pid === undefined) {
+    throw new Error(`${label}: fake agy handle is missing`);
+  }
+  if (child.exitCode !== null || child.signalCode !== null) {
+    throw new Error(
+      `${label}: fake agy (pid ${child.pid}) already exited after the write `
+      + `(code=${child.exitCode}, signal=${child.signalCode})${fakeAgyStderrSuffix()}`,
+    );
+  }
+}
+
 async function liveAgyPid(): Promise<number> {
-  // 120s lifetime: comfortably longer than the readiness bound and the write,
-  // so a stalled/starved host never lets the stand-in exit mid-test.
-  const child = spawn(fakeAgy, ['120'], { stdio: 'ignore' });
+  const launch = prepareFakeAgy();
+  // stdin is a pipe held open by the parent (child.stdin); the shell shape's
+  // `read _` blocks on it. stderr is captured so an immediate multi-call exit
+  // is diagnosed with the binary's own message instead of a generic ENOENT.
+  const child = spawn(fakeAgy, launch.args, { stdio: ['pipe', 'ignore', 'pipe'] });
   sleeper = child;
-  const pid = child.pid!;
+  sleeperStdin = child.stdin ?? undefined;
+  sleeperStderr = '';
+  child.stderr?.setEncoding('utf8');
+  child.stderr?.on('data', (chunk: string) => { sleeperStderr += chunk; });
+  const pid = child.pid;
+  if (!pid) throw new Error(`failed to spawn fake agy from ${fakeAgy}`);
   let exited: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+  let spawnError: Error | undefined;
   child.on('exit', (code, signal) => { exited = { code, signal }; });
+  child.on('error', (error) => { spawnError = error; });
   if (!onLinux) return pid;
   await new Promise<void>((resolve, reject) => {
     child.once('spawn', () => resolve());
@@ -375,8 +503,12 @@ async function liveAgyPid(): Promise<number> {
     if (exited) {
       throw new Error(
         `fake agy (pid ${pid}) exited before /proc/${pid}/exe proved the binary `
-        + `(code=${exited.code}, signal=${exited.signal}, state=${procState(pid)})`,
+        + `(code=${exited.code}, signal=${exited.signal}, state=${procState(pid)}`
+        + `${fakeAgyStderrSuffix()})`,
       );
+    }
+    if (spawnError) {
+      throw new Error(`fake agy (pid ${pid}) spawn error: ${spawnError.message}`);
     }
     if (Date.now() >= deadline) {
       let link = '<unreadable>';
@@ -384,7 +516,8 @@ async function liveAgyPid(): Promise<number> {
       catch (error) { readError = (error as NodeJS.ErrnoException | null)?.code ?? String(error); }
       throw new Error(
         `timed out waiting ${LIVE_EXE_READY_TIMEOUT_MS}ms for /proc/${pid}/exe to become ${fakeAgy} `
-        + `(last link: ${link}, readError: ${readError || 'none'}, state: ${procState(pid)})`,
+        + `(last link: ${link}, readError: ${readError || 'none'}, state: ${procState(pid)}`
+        + `${fakeAgyStderrSuffix()})`,
       );
     }
     await new Promise(resolve => setTimeout(resolve, 5));
@@ -405,6 +538,7 @@ describe('bracketed paste on a reattached pane without a persisted launch versio
   it.skipIf(!onLinux)('pastes when the live executable is proven to be the on-disk binary', async () => {
     const { pty, ops } = tmuxLikePty({ cliPid: await liveAgyPid() });
     await reattached('1.5.12').writeInput(pty, longInput);
+    assertFakeAgyAlive('pastes when the live executable is proven to be the on-disk binary');
     expect(ops[0]).toEqual(['paste', longInput]);
   }, 60_000);
 
@@ -419,6 +553,10 @@ describe('bracketed paste on a reattached pane without a persisted launch versio
   it.skipIf(!onLinux)('never pastes into a pre-1.5.4 binary, even a proven one', async () => {
     const { pty, ops } = tmuxLikePty({ cliPid: await liveAgyPid() });
     await reattached('1.5.3').writeInput(pty, 'a\nb');
+    // The negative assertion below only means something while the stand-in is
+    // alive: a dead fixture makes the adapter fall back to the line path, which
+    // also satisfies "no paste" and would false-pass (the Ubuntu 26.04 bug).
+    assertFakeAgyAlive('never pastes into a pre-1.5.4 binary, even a proven one');
     expect(ops.some(op => op[0] === 'paste')).toBe(false);
   }, 60_000);
 
@@ -429,6 +567,7 @@ describe('bracketed paste on a reattached pane without a persisted launch versio
     expect(first.ops.some(op => op[0] === 'paste')).toBe(false);
     const second = tmuxLikePty({ cliPid: await liveAgyPid() });
     await adapter.writeInput(second.pty, 'c\nd');
+    assertFakeAgyAlive('waits for the pane pid before deciding');
     expect(second.ops[0]).toEqual(['paste', 'c\nd']);
   }, 60_000);
 

@@ -1,7 +1,7 @@
 import './helpers/require-fenced-data-dir.js';
 import { createHash } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -116,7 +116,10 @@ async function setupReceiver(disabled: boolean, nativeLease = false, expectedRes
   return remote;
 }
 beforeEach(() => {
-  vi.useRealTimers(); dataDir = mkdtempSync(join(tmpdir(), 'v3-startup-races-')); oldConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+  vi.useRealTimers();
+  // The receiver requires a canonical attempt path. macOS tmpdir() can start with /var rather than /private/var.
+  dataDir = realpathSync(mkdtempSync(join(tmpdir(), 'v3-startup-races-')));
+  oldConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
   const global = join(dataDir, 'global.json'); writeFileSync(global, JSON.stringify({ worker: { memoryAdmissionEnabled: false } }));
   process.env.BOTMUX_GLOBAL_CONFIG_FILE = global; invalidateGlobalConfigCache();
   acquired = []; nativeStarts = []; timeline = []; executions = []; ordinary = undefined; running = undefined; child = undefined;
