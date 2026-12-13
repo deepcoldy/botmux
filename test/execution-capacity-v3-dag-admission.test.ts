@@ -243,16 +243,32 @@ describe('v3 pending admission through native DAG/journal and two receiver SQLit
   });
   it('V3-DAG-A-FULL-B-FREE: one durable capacity wait cannot block an independent free B in the SAME workflow', async () => {
     await fixture('v3-same-dag', ['A', 'B']); await durableAWait();
-    await sleep(500); capture('V3-DAG-A-FULL-B-FREE', { boundedObservationMs: 500 });
+    // The scheduler notices journal/queue progress on a ~250ms poll cadence; a
+    // one-shot 500ms sleep is only two beats and reds under full-suite load.
+    // Wait for the positive fact (B actually dispatched) instead of a wall clock.
+    await ready(() => nativeStarts.includes('B'), 'independent free B dispatch while A remains capacity-blocked');
+    capture('V3-DAG-A-FULL-B-FREE', { readiness: 'nativeStarts includes B', boundMs: 5000 });
     expect(nativeStarts, 'real ready B must dispatch while A has zero attempt lease/worker').toEqual(['B']);
     expect(acquired.filter(b => b.attemptId.startsWith('A#'))).toEqual([]);
     expect(acquired.filter(b => b.attemptId.startsWith('B#'))).toHaveLength(1);
+    // Negative invariant re-checked after B moved: A is still durably queued with
+    // no token, and the unrelated ordinary holder was never released.
+    expect(aRow()?.phase).toBe('waiting_for_capacity');
+    expect(aRow()?.token).toBeUndefined();
+    expect(sqlState(observerA!)!.records[ordinary!.id].token).toBe(ordinary!.token);
   });
   it('V3-DAG-JOURNAL-CANCEL: a durable journal cut must cancel pending admission without releasing the unrelated ordinary holder', async () => {
     await fixture('v3-journal-cancel', ['A', 'B']); await durableAWait();
     const holder = { ...ordinary! };
     appendEventDurable(join(runDir, 'journal.ndjson'), { type: 'runCancelRequested', cancelRequestId: 'v3-durable-cancel', by: 'ou_v3_controller' });
-    await sleep(500); capture('V3-DAG-JOURNAL-CANCEL', { boundedObservationMs: 500 });
+    // Cancellation traverses the 250ms journal wake poll, the pending-capacity
+    // withdrawal (durable prepare number + ledger write) and a second tick
+    // before runCancelled is appended. Under full-suite load that chain can
+    // exceed 500ms (CI run 49084209667 / job 150987140663 observed
+    // 'cancelling' at the fixed 500ms mark); poll for the terminal state.
+    await ready(() => materialize(events()).runStatus === 'cancelled' && aRow()?.phase === 'cancelled',
+      'durable journal cancel reaches terminal cancelled and withdraws the pending row');
+    capture('V3-DAG-JOURNAL-CANCEL', { readiness: 'runStatus cancelled + row cancelled', boundMs: 5000 });
     expect(materialize(events()).runStatus, 'scheduler must consume journal controls while capacity reserve is unresolved').toBe('cancelled');
     expect(aRow().phase).toBe('cancelled'); expect(aRow().token).toBeUndefined();
     expect(sqlState(observerA!)!.records[holder.id].token).toBe(holder.token);
@@ -265,7 +281,10 @@ describe('v3 pending admission through native DAG/journal and two receiver SQLit
     const gate = events().find(event => event.type === 'gateDispatched' && event.nodeId === 'B') as Extract<ReturnType<typeof events>[number], { type: 'gateDispatched' }>;
     appendEventDurable(join(runDir, 'journal.ndjson'), { type: 'gateResolved', nodeId: 'B', instanceId: gate.instanceId,
       waitId: gate.waitId, resolution: 'approved', by: 'ou_v3_owner' });
-    await sleep(500); capture('V3-DAG-JOURNAL-GATE');
+    // Gate resolution is another journal-control wake through the same ~250ms
+    // poll; wait for the real dispatch instead of a fixed 500ms observation.
+    await ready(() => nativeStarts.includes('B'), 'gate resolution wakes the scheduler and dispatches free B');
+    capture('V3-DAG-JOURNAL-GATE', { readiness: 'nativeStarts includes B', boundMs: 5000 });
     expect(nativeStarts, 'ordinary journal controls must wake the scheduler, not only cancellation/revision').toEqual(['B']);
     expect(aRow().phase).toBe('waiting_for_capacity'); expect(acquired.filter(binding => binding.attemptId.startsWith('A#'))).toEqual([]);
   });

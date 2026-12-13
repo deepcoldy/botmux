@@ -993,7 +993,10 @@ describe('per-node remote acknowledgement progress', () => {
       const gate = events().find(e => e.type === 'gateDispatched' && e.nodeId === 'B') as Extract<ReturnType<typeof events>[number], { type: 'gateDispatched' }>;
       expect(gate).toBeDefined();
       appendEventDurable(join(runDir, 'journal.ndjson'), { type: 'gateResolved', nodeId: 'B', instanceId: gate.instanceId, waitId: gate.waitId, resolution: 'approved', by: 'ou_v3_owner' });
-      await sleep(400);
+      // Same journal-control wake path as V3-DAG-JOURNAL-GATE (~250ms poll
+      // plus multi-tick dispatch): poll for the real start instead of a fixed
+      // 400ms window that can red under full-suite load.
+      await ready(() => nativeStarts.includes('B'), `independent ready B after ${phase} ACK withheld`);
       captureStartup(`ASYNC-${phase}-held`, aPrepared()!, { phase, hit, nativeWorkers: nativeChildProjection() });
       expect(nativeStarts, 'independent ready B must not wait behind A remote IPC').toContain('B');
       expect(nativeStarts).not.toContain('A');
