@@ -308,6 +308,14 @@ export class FleetSupervisor {
   private readonly startStaggerTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Keep orphan rows addressable until their exact process generation exits. */
   private readonly orphanStops = new Map<string, Promise<void>>();
+  /** Full identity behind each name-keyed orphanStops promise. A same-name
+   *  request for another App/PID/generation must never join that retirement. */
+  private readonly orphanStopIdentities = new Map<string, {
+    appId: string;
+    pid: number;
+    generation: number;
+    processStart: string | undefined;
+  }>();
   /**
    * Stop-bot command ids whose start()-side retirement is still in flight (the
    * orphan/child stop has not settled and the command is not acknowledged yet).
@@ -670,19 +678,42 @@ export class FleetSupervisor {
   }
 
   private stopUnowned(proc: FleetProcState, spec: FleetBotSpec, retireOnly = false, explicitStop = false): Promise<void> {
+    const identity = {
+      appId: proc.appId,
+      pid: proc.pid,
+      generation: proc.generation,
+      processStart: proc.processStart,
+    };
     const pending = this.orphanStops.get(proc.name);
     if (pending) {
+      const owner = this.orphanStopIdentities.get(proc.name);
+      const sameIdentity = owner !== undefined
+        && owner.appId === identity.appId
+        && owner.pid === identity.pid
+        && owner.generation === identity.generation
+        && owner.processStart === identity.processStart;
+      if (!sameIdentity) {
+        // A name is only a handle. Joining a different App/PID/generation's
+        // promise would let this command finish without ever inspecting its
+        // own target. Refuse the join; the caller keeps its command durable and
+        // can retry after the current retirement settles.
+        return Promise.reject(new Error(
+          `fleet: refusing to join ${proc.name} retirement owned by another process identity`,
+        ));
+      }
       // A later explicit stop joins the in-flight retirement; record the newer
       // intent so its completion write (which runs after this join) is 'stopped'.
       if (explicitStop) this.orphanStopExplicit.set(proc.name, true);
       return pending;
     }
+    this.orphanStopIdentities.set(proc.name, identity);
     this.orphanStopExplicit.set(proc.name, explicitStop);
     const stop = this.retireUnowned(proc, spec, retireOnly, explicitStop).catch(error => {
       this.log(`${error.message}; leaving this member untouched`);
       throw error;
     }).finally(() => {
       this.orphanStops.delete(proc.name);
+      this.orphanStopIdentities.delete(proc.name);
       this.orphanStopExplicit.delete(proc.name);
     });
     this.orphanStops.set(proc.name, stop);
@@ -919,7 +950,60 @@ export class FleetSupervisor {
    *  Cancels a pending restart, marks it explicit-stop so the ensuing SIGTERM exit
    *  is not treated as a crash, then SIGTERM→(kill_timeout)→SIGKILL. Resolves when
    *  the child is gone. A no-op (marks stopped in state) if nothing is live. */
-  async stopOneBot(name: string): Promise<void> {
+  async stopOneBot(name: string, expectedAppId?: string): Promise<void> {
+    if (expectedAppId) {
+      const proc = readFleetState(this.opts.statePath)?.procs.find(p => p.name === name);
+      const known = this.knownSpecs.get(name);
+      const hasIdentityConflict = (proc !== undefined && proc.appId !== expectedAppId)
+        || (known !== undefined && known.appId !== expectedAppId);
+      if (hasIdentityConflict) {
+        // The generic path below clears name-keyed timers BEFORE looking up a
+        // process. Those timers may already belong to the different App ID that
+        // reused this name. On conflict, touch only a strict App-ID proc match.
+        const targetProc = proc?.appId === expectedAppId ? proc : undefined;
+        if (!targetProc) {
+          // An absent matching row is not proof that A has no live owned child,
+          // pending start/stop, or failed admission under this name. Never ack
+          // such a half-written state as already stopped: fail closed, leave
+          // the command durable, and let a later consistent snapshot retry.
+          const hasNameKeyedWork = this.children.has(name)
+            || this.restartTimers.has(name)
+            || this.startStaggerTimers.has(name)
+            || this.orphanStops.has(name)
+            || [...this.failedAdmissions.keys()].some(failed => failed.name === name);
+          if (hasNameKeyedWork) {
+            throw new Error(`fleet: cannot resolve App ID ${expectedAppId} ownership for ${name}`);
+          }
+          return;
+        }
+        // A conflicting name/known-spec pair cannot prove which App owns the
+        // name-keyed child and timers. Fail closed and leave the command queued
+        // rather than acknowledging a guess or cancelling the peer's retry.
+        if (this.children.has(name)) {
+          throw new Error(`fleet: cannot prove owned child ${name} belongs to App ID ${expectedAppId}`);
+        }
+        if (targetProc.pid > 1) {
+          const resolved = this.specForProc(targetProc);
+          const configuredTarget = resolved?.appId === expectedAppId ? resolved : undefined;
+          const targetSpec: FleetBotSpec = configuredTarget
+            ?? { name: targetProc.name, appId: expectedAppId, botIndex: -1 };
+          // Unlike stopOneBot's generic entry, stopUnowned performs process
+          // identity/generation verification and does not clear the peer timer.
+          // A synthetic spec for a removed/unconfigured A must additionally
+          // re-prove the built-in command: a stale live non-daemon is left
+          // untouched and the command remains queued instead of being acked.
+          await this.stopUnowned(targetProc, targetSpec, configuredTarget === undefined, true);
+        } else {
+          mutateFleetState(this.opts.statePath, (cur) => {
+            const row = cur.procs.find(p => p.name === name && p.appId === expectedAppId
+              && p.generation === targetProc.generation);
+            if (row && row.status !== 'errored') { row.status = 'stopped'; row.pid = 0; }
+            return cur;
+          });
+        }
+        return;
+      }
+    }
     const timer = this.restartTimers.get(name);
     if (timer) { clearTimeout(timer); this.restartTimers.delete(name); }
     // A cold start still waiting for its stagger slot is exactly the "nothing
@@ -999,14 +1083,17 @@ export class FleetSupervisor {
       } else {
         // A renamed bot may still run under its previous handle. Include all
         // aliases so an operator can also retire duplicates from older builds.
-        const aliases = !spec.external && (spec.entry ?? 'daemon') === 'daemon' && spec.appId
+        const appIdScopedStop = !spec.external && (spec.entry ?? 'daemon') === 'daemon' && spec.appId
+          ? spec.appId
+          : undefined;
+        const aliases = appIdScopedStop
           ? [...(readFleetState(this.opts.statePath)?.procs ?? []), ...this.knownSpecs.values()]
-            .filter(p => p.appId === spec.appId).map(p => p.name)
+            .filter(p => p.appId === appIdScopedStop).map(p => p.name)
           : [cmd.name];
         let allStopped = true;
         for (const name of new Set(aliases)) {
           try {
-            await this.stopOneBot(name);
+            await this.stopOneBot(name, appIdScopedStop);
           } catch (error) {
             allStopped = false;
             // The durable row remains launching/online, so the CLI keeps waiting

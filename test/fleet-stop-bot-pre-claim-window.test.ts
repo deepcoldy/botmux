@@ -19,6 +19,7 @@ import {
 } from '../src/core/fleet-command-queue.js';
 import { mutateFleetState, readFleetState, writeFleetState } from '../src/core/fleet-state-store.js';
 import { FleetSupervisor, pidAlive } from '../src/core/fleet-supervisor.js';
+import { fleetProcessIdentityRuntime } from '../src/core/fleet-process-identity.js';
 import {
   spawnSyncTsEvalWithRepoImports,
   spawnSyncTsScript,
@@ -696,10 +697,253 @@ describe('fleet stop-bot pre-claim bootstrap window & crash-safe drain (#5004)',
         return Boolean(b && b.status === 'online' && pidAlive(b.pid));
       }, 10_000);
       expect(bOnline).toBe(true);
-      expect(readFleetCommands(commandPath)).toEqual([]);
+      expect(await waitFor(() => readFleetCommands(commandPath).length === 0, 2_000)).toBe(true);
     } finally {
       await sup.stopAll();
       try { orphan.kill('SIGKILL'); } catch { /* gone */ }
+    }
+  }, 45_000);
+
+  it('keeps a name-reusing peer startable when a failed start-side stop is retried by a live drain', async () => {
+    const { configDir, distDir, markerDir } = makeTempHome('botmux-5004-failed-stop-retry-');
+    writeFakeDaemon(distDir, markerDir, { trapSigtermMs: 2500 });
+    const statePath = join(configDir, 'fleet-state.json');
+    const commandPath = join(configDir, 'fleet-commands.json');
+    const stopCmd = {
+      id: 'stale-stop-a-retry', op: 'stop-bot' as const, name: 'botmux-shared', appId: 'cli_a',
+      botIndex: 0, at: '2026-12-13T00:00:00.000Z',
+    };
+    const orphan = spawn(process.execPath, [join(distDir, 'index-daemon.js')], { stdio: 'ignore' });
+    spawnedChildren.push(orphan);
+    await delay(400);
+    expect(orphan.pid && pidAlive(orphan.pid)).toBe(true);
+    mutateFleetState(statePath, () => ({
+      supervisorPid: 999_999,
+      supervisorStartedAt: 'prior',
+      procs: [{
+        name: 'botmux-shared', appId: 'cli_a', pid: orphan.pid!, generation: 1, status: 'online',
+        restarts: 0, lastExitCode: null, startedAt: 'T',
+      }],
+    }));
+    enqueueFleetCommand(commandPath, stopCmd);
+
+    // Fail only the first real orphan inspection, then restore the production
+    // runtime. This drives the same durable retry path as a transient identity
+    // verification failure without reaching into FleetSupervisor internals.
+    let failFirstOrphanInspection = true;
+    const combined = fleetProcessIdentityRuntime.readIdentityAndCommandLine;
+    const sup = new FleetSupervisor({
+      statePath,
+      commandPath,
+      distDir,
+      daemonEnv: {},
+      cwd: configDir,
+      killTimeoutMs: 10_000,
+      log: () => {},
+      processIdentityRuntime: {
+        ...fleetProcessIdentityRuntime,
+        readIdentityAndCommandLine: (pid, recordedProcessStart, timeoutMs) => {
+          if (pid === orphan.pid && failFirstOrphanInspection) {
+            failFirstOrphanInspection = false;
+            return undefined;
+          }
+          return combined?.(pid, recordedProcessStart, timeoutMs) ?? 'unsupported';
+        },
+      },
+    });
+    try {
+      sup.start([
+        { name: 'botmux-a-renamed', appId: 'cli_a', botIndex: 0 },
+        { name: 'botmux-shared', appId: 'cli_b', botIndex: 1 },
+      ]);
+      // The injected inspection fails before retireUnowned's first await. A
+      // macrotask drains the rejection/finally chain without asserting log text.
+      await delay(0);
+      expect(failFirstOrphanInspection).toBe(false);
+      expect(pidAlive(orphan.pid!)).toBe(true);
+      expect(readFleetCommands(commandPath).map(command => command.id)).toEqual([stopCmd.id]);
+
+      // An unrelated command drives the post-failure live drain. The retry must
+      // retire A by its strict App ID without cancelling B's same-name retry.
+      enqueueFleetCommand(commandPath, {
+        id: 'start-c-after-failure', op: 'start-bot', name: 'botmux-c', appId: 'cli_c',
+        botIndex: 2, at: '2026-12-13T00:00:03.000Z',
+      });
+      await sup.drainCommands(readFleetCommands(commandPath));
+
+      expect(await waitFor(() => orphan.pid !== undefined && !pidAlive(orphan.pid), 12_000)).toBe(true);
+      for (const appId of ['cli_b', 'cli_c']) {
+        expect(await waitFor(() => {
+          const row = readFleetState(statePath)?.procs.find(proc => proc.appId === appId);
+          return Boolean(row && row.status === 'online' && pidAlive(row.pid));
+        }, 10_000)).toBe(true);
+      }
+      expect(await waitFor(() => readFleetCommands(commandPath).length === 0, 2_000)).toBe(true);
+    } finally {
+      await sup.stopAll();
+      try { orphan.kill('SIGKILL'); } catch { /* gone */ }
+    }
+  }, 45_000);
+
+  for (const mode of ['owned-child', 'restart-backoff'] as const) {
+    it(`keeps stop durable when an App-ID conflict hides ${mode}, then retries after identity is restored`, async () => {
+      const { configDir, distDir, markerDir } = makeTempHome(`botmux-5004-hidden-${mode}-`);
+      writeFakeDaemon(distDir, markerDir);
+      const statePath = join(configDir, 'fleet-state.json');
+      const commandPath = join(configDir, 'fleet-commands.json');
+      const sup = new FleetSupervisor({
+        statePath, commandPath, distDir, daemonEnv: {}, cwd: configDir, killTimeoutMs: 100,
+        policy: { maxRestarts: 10, restartDelayMs: 1200 }, log: () => {},
+      });
+      let firstPid = 0;
+      try {
+        sup.start([{ name: 'botmux-shared', appId: 'cli_a', botIndex: 0 }]);
+        expect(await waitFor(() => {
+          firstPid = readFleetState(statePath)?.procs[0]?.pid ?? 0;
+          return firstPid > 1 && pidAlive(firstPid);
+        })).toBe(true);
+        if (mode === 'restart-backoff') {
+          process.kill(firstPid, 'SIGKILL');
+          expect(await waitFor(() => readFleetState(statePath)?.procs[0]?.status === 'launching')).toBe(true);
+        }
+
+        // Controlled half-write: A still owns the child/backoff and known spec,
+        // but the durable name row temporarily says B. Stop must not ack a guess.
+        mutateFleetState(statePath, cur => {
+          cur.procs.find(proc => proc.name === 'botmux-shared')!.appId = 'cli_b';
+          return cur;
+        });
+        const id = `stop-hidden-${mode}`;
+        enqueueFleetCommand(commandPath, {
+          id, op: 'stop-bot', name: 'botmux-shared', appId: 'cli_a', botIndex: 0,
+          at: new Date().toISOString(),
+        });
+        await sup.drainCommands(readFleetCommands(commandPath));
+        expect(readFleetCommands(commandPath).map(command => command.id)).toEqual([id]);
+        if (mode === 'owned-child') expect(pidAlive(firstPid)).toBe(true);
+
+        // Once the durable identity is coherent, the same command retries through
+        // the normal owned path and actually stops/cancels A before acknowledgement.
+        mutateFleetState(statePath, cur => {
+          cur.procs.find(proc => proc.name === 'botmux-shared')!.appId = 'cli_a';
+          return cur;
+        });
+        await sup.drainCommands(readFleetCommands(commandPath));
+        expect(await waitFor(() => readFleetCommands(commandPath).length === 0, 2_000)).toBe(true);
+        if (mode === 'owned-child') {
+          expect(await waitFor(() => !pidAlive(firstPid))).toBe(true);
+        } else {
+          await delay(1300);
+          expect(readFleetState(statePath)?.procs[0]).toMatchObject({ appId: 'cli_a', status: 'stopped', pid: 0 });
+        }
+      } finally {
+        await sup.stopAll();
+        if (firstPid > 1 && pidAlive(firstPid)) {
+          try { process.kill(firstPid, 'SIGKILL'); } catch { /* gone */ }
+        }
+      }
+    }, 30_000);
+  }
+
+  it('does not acknowledge a synthetic-spec stop for a stale live non-daemon', async () => {
+    const { configDir, distDir, markerDir } = makeTempHome('botmux-5004-synthetic-stale-');
+    writeFakeDaemon(distDir, markerDir);
+    const statePath = join(configDir, 'fleet-state.json');
+    const commandPath = join(configDir, 'fleet-commands.json');
+    const sup = new FleetSupervisor({
+      statePath, commandPath, distDir, daemonEnv: {}, cwd: configDir, killTimeoutMs: 100, log: () => {},
+    });
+    const unrelated = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    spawnedChildren.push(unrelated);
+    await delay(100);
+    try {
+      sup.start([{ name: 'botmux-shared', appId: 'cli_b', botIndex: 1 }]);
+      expect(await waitFor(() => readFleetState(statePath)?.procs[0]?.status === 'online')).toBe(true);
+      await sup.stopOneBot('botmux-shared');
+      mutateFleetState(statePath, cur => {
+        const row = cur.procs.find(proc => proc.name === 'botmux-shared')!;
+        row.appId = 'cli_a';
+        row.pid = unrelated.pid!;
+        row.status = 'online';
+        row.generation += 1;
+        delete row.processStart;
+        return cur;
+      });
+      enqueueFleetCommand(commandPath, {
+        id: 'stop-a-stale', op: 'stop-bot', name: 'botmux-shared', appId: 'cli_a', botIndex: 0,
+        at: new Date().toISOString(),
+      });
+      await sup.drainCommands(readFleetCommands(commandPath));
+
+      expect(pidAlive(unrelated.pid!)).toBe(true);
+      expect(readFleetCommands(commandPath).map(command => command.id)).toEqual(['stop-a-stale']);
+      const row = readFleetState(statePath)?.procs.find(proc => proc.name === 'botmux-shared');
+      expect(row?.pid).toBe(unrelated.pid);
+      expect(row?.status).not.toBe('stopped');
+    } finally {
+      await sup.stopAll();
+      try { unrelated.kill('SIGKILL'); } catch { /* gone */ }
+    }
+  }, 30_000);
+
+  it('rejects a cross-App orphan join and retries A after B retirement settles', async () => {
+    const { configDir, distDir, markerDir } = makeTempHome('botmux-5004-cross-app-orphan-');
+    writeFakeDaemon(distDir, markerDir, { trapSigtermMs: 2000 });
+    const statePath = join(configDir, 'fleet-state.json');
+    const commandPath = join(configDir, 'fleet-commands.json');
+    const orphanB = spawn(process.execPath, [join(distDir, 'index-daemon.js')], { stdio: 'ignore' });
+    const orphanA = spawn(process.execPath, [join(distDir, 'index-daemon.js')], { stdio: 'ignore' });
+    spawnedChildren.push(orphanA, orphanB);
+    await delay(400);
+    mutateFleetState(statePath, () => ({
+      supervisorPid: 999_999,
+      supervisorStartedAt: 'prior',
+      procs: [{
+        name: 'botmux-shared', appId: 'cli_b', pid: orphanB.pid!, generation: 7, status: 'online',
+        restarts: 0, lastExitCode: null, startedAt: 'T',
+      }],
+    }));
+    const sup = new FleetSupervisor({
+      statePath, commandPath, distDir, daemonEnv: {}, cwd: configDir, killTimeoutMs: 5000, log: () => {},
+    });
+    try {
+      sup.start([{ name: 'botmux-shared', appId: 'cli_b', botIndex: 1 }]);
+      await delay(250);
+      expect(pidAlive(orphanB.pid!)).toBe(true);
+      mutateFleetState(statePath, cur => {
+        const row = cur.procs.find(proc => proc.name === 'botmux-shared')!;
+        row.appId = 'cli_a';
+        row.pid = orphanA.pid!;
+        row.generation = 8;
+        row.status = 'online';
+        delete row.processStart;
+        return cur;
+      });
+      enqueueFleetCommand(commandPath, {
+        id: 'stop-a-cross-dedupe', op: 'stop-bot', name: 'botmux-shared', appId: 'cli_a', botIndex: 0,
+        at: new Date().toISOString(),
+      });
+
+      await sup.drainCommands(readFleetCommands(commandPath));
+      expect(readFleetCommands(commandPath).map(command => command.id)).toEqual(['stop-a-cross-dedupe']);
+      expect(pidAlive(orphanA.pid!)).toBe(true);
+      expect(pidAlive(orphanB.pid!)).toBe(true);
+
+      expect(await waitFor(() => !pidAlive(orphanB.pid!), 10_000)).toBe(true);
+      // PID death can precede retireUnowned's 50ms confirmation/finally. Drive
+      // real bounded retries until the B promise settles and one drain owns A.
+      const retryDeadline = Date.now() + 10_000;
+      while (readFleetCommands(commandPath).length > 0 && Date.now() < retryDeadline) {
+        await sup.drainCommands(readFleetCommands(commandPath));
+        if (readFleetCommands(commandPath).length > 0) await delay(25);
+      }
+      expect(readFleetCommands(commandPath)).toEqual([]);
+      expect(await waitFor(() => !pidAlive(orphanA.pid!), 10_000)).toBe(true);
+    } finally {
+      await sup.stopAll();
+      for (const child of [orphanA, orphanB]) {
+        try { child.kill('SIGKILL'); } catch { /* gone */ }
+      }
     }
   }, 45_000);
 });
