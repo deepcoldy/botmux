@@ -74,6 +74,10 @@ vi.mock('../src/im/lark/client.js', () => ({
   getChatMode: vi.fn(async () => 'topic'),
   replyMessage: (...a: any[]) => replyMessageMock(...a),
   deleteMessage: (...a: any[]) => deleteMessageMock(...a),
+  // session-manager resolves multi-user result routes through this export;
+  // ordinary workerless-owner tasks have no route but the argument is read
+  // eagerly, so the mock must expose it even when unused.
+  resolveAllowedUsersWithMap: vi.fn(async () => ({ map: new Map<string, string>(), resolved: [], errored: false })),
   UserTokenMissingError: class extends Error {},
 }));
 
