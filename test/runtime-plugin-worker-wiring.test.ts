@@ -1,0 +1,81 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+
+const worker = readFileSync(new URL('../src/worker.ts', import.meta.url), 'utf8');
+
+describe('runtime plugin persistent-pane wiring', () => {
+  // 源码结构护栏(K2)：指纹冷启动判定本身有行为测试（agent-runtime.test.ts），但「判定为
+  // 需冷启动后必须杀掉旧持久窗格并确认退出、再重选 backend」这段在 spawnCliBody 巨型闭包里，
+  // 没有可调用 seam。守住的不变量是：指纹/开关不一致时绝不 reattach 一个未被当前插件包装的
+  // 存活 tmux 窗格（否则插件执行层被静默绕过）。与 credential-source 闸门共用 retire 闭包。
+  it('kills and re-selects a persistent pane when the plugin fingerprint requires a cold start', () => {
+    const gate = worker.indexOf('if (runtimePluginRequiresColdStart(');
+    expect(gate).toBeGreaterThan(-1);
+    // The stamp is read from the session data dir right next to the predicate.
+    const gateBlock = worker.slice(gate, gate + 900);
+    expect(gateBlock).toContain('readRuntimePluginStamp(');
+    expect(gateBlock).toContain('runtimePluginFingerprint(');
+    expect(gateBlock).toContain('retireSelectedPersistentPane(');
+
+    // The shared retire closure must only return after an authoritative missing
+    // probe and must guarantee the re-selected backend is not a reattach.
+    const helper = worker.indexOf('const retireSelectedPersistentPane = ');
+    expect(helper).toBeGreaterThan(-1);
+    expect(helper).toBeLessThan(gate);
+    const helperBody = worker.slice(helper, gate);
+    expect(helperBody).toMatch(/postKillProbe !== 'missing'\)\s*\{\s*throw\b/);
+    expect(helperBody).toMatch(/if \(willReattachPersistent\)\s*\{\s*throw\b/);
+  });
+
+  // 源码结构护栏(K2)：戳的写入时机是持久状态语义的一部分——新鲜启动前先清旧戳（启动中途失败
+  // 时下次必须冷启），backend.spawn 成功后才写新指纹；reattach 路径两者都不动。
+  it('clears the stamp before a fresh launch and records it only after spawn, never on reattach', () => {
+    const clear = worker.indexOf('if (!willReattachPersistent) writeRuntimePluginStamp(');
+    const resolve = worker.indexOf('resolveAgentRuntime(');
+    const spawn = worker.indexOf('backend.spawn(spawnBin, spawnArgs');
+    const write = worker.indexOf('writeRuntimePluginStamp(config.session.dataDir, cfg.sessionId, runtimeFingerprint)');
+    expect(clear).toBeGreaterThan(-1);
+    expect(resolve).toBeGreaterThan(clear);
+    expect(spawn).toBeGreaterThan(resolve);
+    expect(write).toBeGreaterThan(spawn);
+    // The final write sits in the `if (!willReattachPersistent)` publication block.
+    const publicationGuard = worker.lastIndexOf('if (!willReattachPersistent) {', write);
+    expect(publicationGuard).toBeGreaterThan(-1);
+    expect(write - publicationGuard).toBeLessThan(400);
+  });
+
+  // 源码结构护栏(K2)：钩子只能在「插件启用且不是已验证 reattach」的新鲜本地 pty/tmux 启动上
+  // 调用；adopt / 外部 app-server / 非本地后端在 spawnCliBody 入口就拒绝。
+  it('invokes the hook only for a fresh local launch and rejects unsupported shapes up front', () => {
+    const entryGuard = worker.indexOf("throw new Error('Runtime plugin requires a fresh local PTY or tmux launch')");
+    const spawnBody = worker.indexOf('async function spawnCliBody(');
+    expect(entryGuard).toBeGreaterThan(spawnBody);
+    const hookGuard = worker.indexOf('if (runtimePlugin !== undefined && !willReattachPersistent) {');
+    expect(hookGuard).toBeGreaterThan(-1);
+    // The rpc/backend re-check immediately before the hook remains.
+    const hookBlock = worker.slice(hookGuard, hookGuard + 900);
+    expect(hookBlock).toContain('codexRpcEngine');
+    expect(hookBlock).toContain("effectiveBackendType !== 'pty' && effectiveBackendType !== 'tmux'");
+  });
+
+  // 源码结构护栏(K2)：钩子 30s 超时拒绝可能与关闭/代次取代交叠；该拒绝必须归一为
+  // CliSpawnSupersededError，而不是走致命错误卡片/退出。闭包内分支无行为 seam。
+  it('normalizes a hook rejection that races close or a newer generation to superseded', () => {
+    const resolve = worker.indexOf('runtime = await resolveAgentRuntime(');
+    const after = worker.indexOf('runtimeFingerprint = runtime.fingerprint;', resolve);
+    const block = worker.slice(resolve, after);
+    expect(block).toMatch(/catch \(err\)/);
+    expect(block).toContain('closeRequested || spawnGeneration !== cliSpawnGeneration');
+    expect(block).toContain('throw new CliSpawnSupersededError()');
+    expect(block).toContain('throw err;');
+  });
+
+  // 源码结构护栏(K2)：插件与内置文件沙盒互斥的判定抽成了纯函数（有行为测试），这里钉住 worker
+  // 确实调用它，防止重构时把 fail-closed 互斥检查丢掉。
+  it('routes the plugin/sandbox mutex through the tested pure predicate', () => {
+    expect(worker).toContain('runtimePluginSandboxConflict(runtimePlugin !== undefined, sandboxMode)');
+    const mutex = worker.indexOf('runtimePluginSandboxConflict(');
+    expect(mutex).toBeGreaterThan(-1);
+    expect(worker.slice(mutex, mutex + 420)).toContain('Runtime plugin cannot be combined with the built-in sandbox');
+  });
+});

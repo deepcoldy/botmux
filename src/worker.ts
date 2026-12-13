@@ -37,7 +37,7 @@ import {
   runtimePluginRequiresColdStart,
   writeRuntimePluginStamp,
 } from './core/agent-runtime.js';
-import { runtimePluginSetting } from './core/runtime-plugin-setting.js';
+import { runtimePluginSandboxConflict, runtimePluginSetting } from './core/runtime-plugin-setting.js';
 import { shouldDeferAutoCompactForAwaySummary, type AutoCompactMaintenanceMessage } from './core/auto-compact.js';
 import { readTraexEffortComposer, validateTraexTopicEffortRestart, type TraexTopicEffortRestart } from './utils/traex-session-effort.js';
 import { deploymentContinuationTemplate } from './services/deployment-continuation.js';
@@ -45978,7 +45978,7 @@ async function spawnCliBody(
   });
   const scratchRequested = sandboxMode === 'scratch';
   const sandboxRequested = sandboxMode !== 'off';
-  if (runtimePlugin !== undefined && sandboxRequested) {
+  if (runtimePluginSandboxConflict(runtimePlugin !== undefined, sandboxMode)) {
     // Two execution layers around one CLI conflict (mounts, env, process
     // tree). Refuse rather than silently drop either isolation.
     throw new Error(`Runtime plugin cannot be combined with the built-in sandbox (${sandboxMode}); launch refused`);
@@ -51112,18 +51112,30 @@ async function spawnCliBody(
       // authenticated host identity/routing keys afterwards so the plugin
       // cannot forge or drop them.
       const hookEnv = composeRuntimeHookEnv(childEnv, perBotInjectEnv);
-      runtimeFingerprint = runtimePluginFingerprint(runtimePlugin);
-      runtime = await resolveAgentRuntime(runtimePlugin, {
-        cliId: effectiveCliId,
-        bin: spawnBin,
-        args: [...spawnArgs],
-        cwd: spawnCwd,
-        env: hookEnv,
-        adoptMode: cfg.adoptMode === true,
-        ...(cfg.existingAppServerEndpoint ? { existingAppServerEndpoint: cfg.existingAppServerEndpoint } : {}),
-        remote: isRemoteBackendType(effectiveBackendType),
-        backendType: effectiveBackendType,
-      });
+      try {
+        runtime = await resolveAgentRuntime(runtimePlugin, {
+          cliId: effectiveCliId,
+          bin: spawnBin,
+          args: [...spawnArgs],
+          cwd: spawnCwd,
+          env: hookEnv,
+          adoptMode: cfg.adoptMode === true,
+          ...(cfg.existingAppServerEndpoint ? { existingAppServerEndpoint: cfg.existingAppServerEndpoint } : {}),
+          remote: isRemoteBackendType(effectiveBackendType),
+          backendType: effectiveBackendType,
+        });
+      } catch (err) {
+        // A slow hook can reject (e.g. its 30s timeout) exactly while the session
+        // is closing or a newer spawn generation supersedes this one. Normalize
+        // that overlap to the superseded signal instead of reporting a fatal
+        // hook error / error card for a launch nobody still wants.
+        if (closeRequested || spawnGeneration !== cliSpawnGeneration) throw new CliSpawnSupersededError();
+        throw err;
+      }
+      // Stamp the fingerprint of the module THIS process actually executed
+      // (memoized at first load), not a fresh disk hash that could drift after
+      // an in-life edit while ESM still serves the cached hook.
+      runtimeFingerprint = runtime.fingerprint;
       if (closeRequested) throw new CliSpawnSupersededError();
       ({ bin: spawnBin, args: spawnArgs, cwd: spawnCwd } = runtime);
     }

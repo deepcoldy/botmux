@@ -13,7 +13,7 @@ import {
   runtimePluginRequiresColdStart,
   writeRuntimePluginStamp,
 } from '../src/core/agent-runtime.js';
-import { runtimePluginActive, runtimePluginSetting } from '../src/core/runtime-plugin-setting.js';
+import { runtimePluginActive, runtimePluginSandboxConflict, runtimePluginSetting } from '../src/core/runtime-plugin-setting.js';
 import { BOTMUX_INJECTED_ENV_KEYS, WORKFLOW_WORKER_ENV_KEYS } from '../src/utils/child-env.js';
 import { buildBotWorkerEnv, buildSessionChildEnv, botInjectedEnv } from '../src/core/env-policy.js';
 import { ptyChildEnv } from '../src/adapters/backend/pty-backend.js';
@@ -65,9 +65,11 @@ describe('agent runtime', () => {
     const file = plugin(`export async function beforeAgentSpawn(input) {
       return { bin:'/bin/wrapper', args:[input.bin, ...input.args], cwd:input.cwd, env:{ CLI: input.cliId } };
     }`);
-    expect(await resolveAgentRuntime(file, launch)).toEqual({
+    const plan = await resolveAgentRuntime(file, launch);
+    expect(plan).toMatchObject({
       bin: '/bin/wrapper', args: ['/bin/echo', 'message'], cwd: '/tmp', env: { CLI: 'codex' },
     });
+    expect(plan.fingerprint).toMatch(/^[0-9a-f]{64}$/);
   });
 
   it('passes the composed baseline env to the hook and honors a forwarded final env', async () => {
@@ -132,6 +134,14 @@ describe('runtime plugin setting', () => {
     expect(runtimePluginSetting({ BOTMUX_RUNTIME_PLUGIN: ' /opt/hook.mjs ' })).toBe('/opt/hook.mjs');
     expect(runtimePluginActive({ BOTMUX_RUNTIME_PLUGIN: '/opt/hook.mjs' })).toBe(true);
   });
+
+  it('conflicts only when the plugin is active and a non-off sandbox resolves', () => {
+    expect(runtimePluginSandboxConflict(false, 'scratch')).toBe(false);
+    expect(runtimePluginSandboxConflict(false, 'oncall')).toBe(false);
+    expect(runtimePluginSandboxConflict(true, 'off')).toBe(false);
+    expect(runtimePluginSandboxConflict(true, 'scratch')).toBe(true);
+    expect(runtimePluginSandboxConflict(true, 'oncall')).toBe(true);
+  });
 });
 
 describe('runtime plugin hook call', () => {
@@ -159,6 +169,26 @@ describe('runtime plugin hook call', () => {
     const second = await resolveAgentRuntime(file, launch);
     expect(second.env).toEqual({ A: '1' });
     expect(second.args).toEqual(['x']);
+  });
+
+  it('keeps the stamped fingerprint truthful to the module loaded in this process after an in-life edit', async () => {
+    const file = plugin(`export function beforeAgentSpawn() { return { bin:'/bin/w', args:[], cwd:'/', env:{ VER:'v1' } }; }`);
+    const first = await resolveAgentRuntime(file, launch);
+    const fp1 = runtimePluginFingerprint(file);
+    expect(first.env.VER).toBe('v1');
+    expect(first.fingerprint).toBe(fp1);
+    // Edit the entry file mid-life. ESM/memo still serves the v1 hook; the
+    // resolved fingerprint must stay fp1 so the stamp never vouches for a pane
+    // the old hook did not wrap.
+    writeFileSync(file, `export function beforeAgentSpawn() { return { bin:'/bin/w', args:[], cwd:'/', env:{ VER:'v2' } }; }`);
+    const second = await resolveAgentRuntime(file, launch);
+    const diskFp2 = runtimePluginFingerprint(file);
+    expect(diskFp2).not.toBe(fp1);
+    expect(second.env.VER).toBe('v1');
+    expect(second.fingerprint).toBe(fp1);
+    // A future worker (fresh process) reads the new disk hash and must cold-start.
+    expect(runtimePluginRequiresColdStart(fp1, diskFp2, true)).toBe(true);
+    expect(runtimePluginRequiresColdStart(second.fingerprint, diskFp2, true)).toBe(true);
   });
 });
 

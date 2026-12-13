@@ -15,7 +15,7 @@ BOTMUX_RUNTIME_PLUGIN=/opt/botmux/hooks/sandbox.mjs
 - 未设置、空值（含纯空白）或设为 `off`：完全走默认启动路径，行为与不装插件一致。
 - 值必须是**绝对路径**，指向一个 ESM 模块（`.mjs`，或 `type: module` 包内的 `.js`）。相对路径、文件不存在、`import` 失败、导出形状不对，都会**拒绝启动该会话**，不会静默回退到裸启动。
 - `BOTMUX_` 前缀是 botmux 保留变量：不能写进 `bots.json` 的 per-bot `env`、Dashboard 会话环境或 `envPolicy.inherit`，因此 bot 配置或会话用户无法自行打开它。
-- 改的是宿主环境与文件，需要重启 daemon 后对新会话生效；模块在每个 worker 内只加载一次，之后每次启动都调用其 `beforeAgentSpawn`。
+- 改 `BOTMUX_RUNTIME_PLUGIN` 的路径或开关属于 fleet 生命周期配置，需要重启 daemon 后对新会话生效。入口模块在每个 worker 进程内只加载一次（ESM 缓存 + botmux 按路径的加载备忘），之后每次启动都调用其 `beforeAgentSpawn`；持久化指纹记录的是该 worker 实际加载模块在首次加载时的内容哈希，因此进程内改文件不会让戳失真。重启 daemon 后新进程读到磁盘新哈希，与旧戳不一致即冷启动。插件内部 `import` 的本地模块沿用 ESM 默认缓存，不在指纹覆盖范围内。
 - **持久配置请写进 `~/.botmux/.env`**。它属于 fleet 生命周期快照（`DAEMON_ENV_KEYS`）：在会话内或经 Dashboard 触发的 `botmux restart` 以该文件为准，从文件删掉即在下次重启后关闭。只在启动 shell 里 `export` 的值不会带过这类重启（会话里的 CLI 看不到该变量）。
 
 ## 模块契约

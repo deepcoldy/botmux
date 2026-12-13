@@ -17,3 +17,14 @@ export function runtimePluginSetting(env: NodeJS.ProcessEnv): string | undefined
 export function runtimePluginActive(env: NodeJS.ProcessEnv = process.env): boolean {
   return runtimePluginSetting(env) !== undefined;
 }
+
+/**
+ * The runtime plugin is an external execution layer and the built-in file
+ * sandbox is a second one around the same CLI; stacking them conflicts on
+ * mounts, env and process tree. The resolved sandbox mode is `off` for every
+ * path that does not isolate (including the global switch), so only a
+ * non-`off` mode conflicts. Pure seam so the worker gate is behavior-tested.
+ */
+export function runtimePluginSandboxConflict(pluginActive: boolean, sandboxMode: string): boolean {
+  return pluginActive && sandboxMode !== 'off';
+}

@@ -26,7 +26,7 @@ vi.mock('../src/im/lark/client.js', () => {
 import { downloadMessageResource, UserTokenMissingError } from '../src/im/lark/client.js';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { downloadResources, formatAttachmentsHint } from '../src/core/session-manager.js';
+import { buildCodexAppTurnInput, downloadResources, formatAttachmentsHint } from '../src/core/session-manager.js';
 import { buildZeroPromptInput } from '../src/core/prompt-injection.js';
 
 const img = { type: 'image' as const, key: 'k', name: 'k.jpg' };
@@ -142,9 +142,16 @@ describe('video attachments and CLI media hints', () => {
       expect(withheld).not.toContain('/host/attachments');
       expect(buildZeroPromptInput('hi', [{ type: 'file', path: '/host/attachments/a/report.pdf', name: 'report.pdf' }]))
         .toBe('hi\n\n[file] report.pdf');
+      const image = { type: 'image' as const, path: '/host/attachments/a/shot.png', name: 'shot.png' };
+      expect(buildCodexAppTurnInput({ text: 'see', attachments: [image] }).localImages).toBeUndefined();
     } finally {
       vi.unstubAllEnvs();
     }
+    // Without the plugin the Codex App image input keeps the host path.
+    expect(buildCodexAppTurnInput({
+      text: 'see',
+      attachments: [{ type: 'image', path: '/host/attachments/a/shot.png', name: 'shot.png' }],
+    }).localImages).toEqual([{ path: '/host/attachments/a/shot.png', detail: 'original' }]);
     expect(formatAttachmentsHint(video, 'en', 'codex')).not.toContain('ReadMediaFile');
     expect(formatAttachmentsHint([{ type: 'image', path: '/tmp/img.png', name: 'img.png' }], 'en', 'codex'))
       .not.toContain('<video_hint>');

@@ -32,10 +32,44 @@ type Launch = {
   backendType: 'pty' | 'tmux';
 };
 type Command = { bin: string; args: string[]; cwd: string; env: Record<string, string> };
+/** The validated launch plus the fingerprint of the module actually executed
+ *  in this process (see {@link loadRuntimePluginModule}). */
+export type ResolvedRuntimeCommand = Command & { fingerprint: string | undefined };
 export type BeforeAgentSpawn = (input: Readonly<Launch>) => Command | Promise<Command>;
 
 /** How long a hook may take before the launch is refused. */
 export const RUNTIME_PLUGIN_HOOK_TIMEOUT_MS = 30_000;
+
+/**
+ * Process-local memo of the plugin module loaded for a path. ESM already caches
+ * modules by URL per process, but the fingerprint is read from disk separately
+ * and can drift after an operator edits the entry file mid-life; stamping the
+ * fresh disk hash while the cached hook still runs the old code would vouch for
+ * a pane the old wrapper actually launched. Memoizing the fingerprint captured
+ * at first load keeps the stamp truthful for this worker generation. The
+ * cross-process reattach gate still reads the current disk hash, so after a
+ * daemon restart the drift forces a cold start. Failed imports are not cached.
+ */
+const runtimePluginLoadCache = new Map<string, { fingerprint: string | undefined; mod: { beforeAgentSpawn?: unknown } }>();
+
+async function loadRuntimePluginModule(modulePath: string): Promise<{ fingerprint: string | undefined; mod: { beforeAgentSpawn?: unknown } }> {
+  const cached = runtimePluginLoadCache.get(modulePath);
+  if (cached) return cached;
+  if (!isAbsolute(modulePath)) throw new Error('Runtime plugin requires an absolute module path');
+  // Capture the content identity of the module this process is about to load.
+  const fingerprint = runtimePluginFingerprint(modulePath);
+  let mod: { beforeAgentSpawn?: unknown };
+  try {
+    mod = await import(pathToFileURL(modulePath).href);
+  } catch (cause) {
+    // Keep the underlying load error (missing file / syntax / permission) so the
+    // operator can diagnose a broken plugin instead of seeing only a generic line.
+    throw new Error('Runtime plugin load failed; launch refused', { cause });
+  }
+  const entry = { fingerprint, mod };
+  runtimePluginLoadCache.set(modulePath, entry);
+  return entry;
+}
 
 const GIT_CONFIG_COUNT_KEY = 'GIT_CONFIG_COUNT';
 // Legacy shell-quoted `-c` channel. Git gives it precedence over the numbered
@@ -109,16 +143,8 @@ export async function resolveAgentRuntime(
   modulePath: string,
   launch: Launch,
   options: { timeoutMs?: number } = {},
-): Promise<Command> {
-  if (!isAbsolute(modulePath)) throw new Error('Runtime plugin requires an absolute module path');
-  let mod: { beforeAgentSpawn?: unknown };
-  try {
-    mod = await import(pathToFileURL(modulePath).href);
-  } catch (cause) {
-    // Keep the underlying load error (missing file / syntax / permission) so the
-    // operator can diagnose a broken plugin instead of seeing only a generic line.
-    throw new Error('Runtime plugin load failed; launch refused', { cause });
-  }
+): Promise<ResolvedRuntimeCommand> {
+  const { fingerprint: loadedFingerprint, mod } = await loadRuntimePluginModule(modulePath);
   const { beforeAgentSpawn } = mod;
   if (typeof beforeAgentSpawn !== 'function') throw new Error('Missing beforeAgentSpawn hook');
   const plan = await withTimeout(
@@ -134,7 +160,7 @@ export async function resolveAgentRuntime(
   }
   // Own copies: the worker stamps and scrubs the env afterwards, and must not
   // write into an object the plugin may share across launches.
-  return { bin: plan.bin, args: [...plan.args], cwd: plan.cwd, env: { ...plan.env } };
+  return { bin: plan.bin, args: [...plan.args], cwd: plan.cwd, env: { ...plan.env }, fingerprint: loadedFingerprint };
 }
 
 /**

@@ -1329,7 +1329,7 @@ function renderAvailableBotsBlock(
   return `<available_bots hint="${xmlEscape(t('ai.available_bots.hint_collapsed', undefined, locale))}" count="${unmentionedBots.length}">\n${xmlEscape(line)}\n</available_bots>`;
 }
 
-function buildCodexAppTurnInput(opts: {
+export function buildCodexAppTurnInput(opts: {
   text: string;
   roleBlock?: string;
   responseStyleBlock?: string;
