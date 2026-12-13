@@ -93,14 +93,20 @@ import { runtimePluginSandboxConflict } from '../../src/core/runtime-plugin-sett
 import {
   clearRuntimePluginRetirementTombstone,
   composeRuntimeHookEnv,
+  createRuntimePluginLaunchGeneration,
   freezeRuntimeHostEnv,
   markRuntimePluginStampPending,
+  readRuntimePluginRetirementRecord,
   readRuntimePluginRetirementTombstone,
   readRuntimePluginStamp,
   resolveAgentRuntime,
+  retireRuntimePluginFreshPane,
   runtimePluginFingerprint,
   runtimePluginRequiresColdStart,
+  runtimePluginRetirementGenerationToClear,
+  runtimePluginTargetKey,
   runtimePluginWithheldEnvKeys,
+  settleRuntimePluginLaunchFailure,
   writeRuntimePluginRetirementTombstone,
   writeRuntimePluginStamp,
 } from '../../src/core/agent-runtime.js';
@@ -656,13 +662,19 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'PI_INITIAL_PROMPT_FILE_ENV') return PI_INITIAL_PROMPT_FILE_ENV;
     if (key === 'freezeRuntimeHostEnv') return freezeRuntimeHostEnv;
     if (key === 'composeRuntimeHookEnv') return composeRuntimeHookEnv;
+    if (key === 'createRuntimePluginLaunchGeneration') return createRuntimePluginLaunchGeneration;
     if (key === 'resolveAgentRuntime') return resolveAgentRuntime;
+    if (key === 'retireRuntimePluginFreshPane') return retireRuntimePluginFreshPane;
+    if (key === 'settleRuntimePluginLaunchFailure') return settleRuntimePluginLaunchFailure;
     if (key === 'readRuntimePluginStamp') return readRuntimePluginStamp;
     if (key === 'runtimePluginRequiresColdStart') return runtimePluginRequiresColdStart;
     if (key === 'runtimePluginFingerprint') return runtimePluginFingerprint;
+    if (key === 'runtimePluginRetirementGenerationToClear') return runtimePluginRetirementGenerationToClear;
+    if (key === 'runtimePluginTargetKey') return runtimePluginTargetKey;
     if (key === 'writeRuntimePluginStamp') return writeRuntimePluginStamp;
     if (key === 'markRuntimePluginStampPending') return markRuntimePluginStampPending;
     if (key === 'writeRuntimePluginRetirementTombstone') return writeRuntimePluginRetirementTombstone;
+    if (key === 'readRuntimePluginRetirementRecord') return readRuntimePluginRetirementRecord;
     if (key === 'readRuntimePluginRetirementTombstone') return readRuntimePluginRetirementTombstone;
     if (key === 'clearRuntimePluginRetirementTombstone') return clearRuntimePluginRetirementTombstone;
     if (key === 'shouldCaptureSpawnReproduceCommand') return shouldCaptureSpawnReproduceCommand;

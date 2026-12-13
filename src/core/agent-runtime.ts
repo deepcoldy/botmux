@@ -1,8 +1,10 @@
-import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeSync } from 'node:fs';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, lstatSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { writeFileAtomic0600 } from '../services/cli-credential-source.js';
+import { persistentBackendTargetKey } from './persistent-backend.js';
+import type { PersistentBackendTarget } from '../adapters/backend/types.js';
 import {
   BOTMUX_INJECTED_ENV_KEYS,
   GIT_CONFIG_PAIR_ENV_KEY,
@@ -271,7 +273,11 @@ export async function resolveAgentRuntime(
   try {
     const work = (async (): Promise<{ plan: Command; loadedFingerprint: string | undefined }> => {
       const { fingerprint, mod } = await loadRuntimePluginModule(modulePath);
-      if (deadlineFired) throw new Error(timeoutMessage);
+      if (deadlineFired || Date.now() - startedAt >= timeoutMs) {
+        // A synchronous module evaluation can finish after the deadline before
+        // the timer gets a turn. Do not invoke the hook in that case either.
+        throw new Error(timeoutMessage);
+      }
       const { beforeAgentSpawn } = mod;
       if (typeof beforeAgentSpawn !== 'function') throw new Error('Missing beforeAgentSpawn hook');
       const plan = await (beforeAgentSpawn as BeforeAgentSpawn)(launch);
@@ -400,6 +406,10 @@ export const RUNTIME_PLUGIN_STAMP_PENDING = '\u0000runtime-plugin-stamp-pending'
  * resource stall.
  */
 const MAX_RUNTIME_PLUGIN_STAMP_BYTES = 256;
+// Tombstones carry a full generation and exact backend target, so they need a
+// separate (still strictly bounded) record limit; the 256/257-byte stamp rule
+// remains unchanged.
+const MAX_RUNTIME_PLUGIN_RETIREMENT_BYTES = 4096;
 
 function assertSafeSessionSegment(sessionId: string): void {
   // Session ids are randomUUIDs in the plugin launch path; reject anything that
@@ -407,6 +417,151 @@ function assertSafeSessionSegment(sessionId: string): void {
   if (!sessionId || sessionId === '.' || sessionId === '..' || /[\\/\0]/.test(sessionId)) {
     throw new Error('Invalid runtime plugin stamp session id');
   }
+}
+
+export interface RuntimePluginLaunchGeneration {
+  /** Unique per fresh launch, not a per-worker counter (workers restart). */
+  id: string;
+  /** Wall-clock start used only to reject stale publication; never an ownership proof. */
+  startedAtMs: number;
+  /** Exact backend target (socket/name/agent descriptor), not just backendType. */
+  target?: PersistentBackendTarget;
+}
+
+export function createRuntimePluginLaunchGeneration(
+  startedAtMs: number,
+  target?: PersistentBackendTarget,
+): RuntimePluginLaunchGeneration {
+  return { id: randomUUID(), startedAtMs, ...(target ? { target } : {}) };
+}
+
+// Fixed positional target tuple keeps a UUID + fingerprint + full target below
+// the existing 256-byte stamp cap for normal tmux socket paths. Empty strings
+// preserve positions across all backend variants.
+type PackedRuntimePluginTarget = [
+  backendType: string, sessionName: string,
+  tmuxSocketName: string, tmuxSocketRoot: string,
+  herdrAgentName: string, herdrSessionId: string,
+  zmxSocketDir: string, hcSession: string, hcSocket: string,
+];
+
+function packRuntimePluginTarget(target: PersistentBackendTarget): PackedRuntimePluginTarget {
+  return [
+    target.backendType, target.sessionName,
+    target.backendType === 'tmux' ? target.socketName ?? '' : '',
+    target.backendType === 'tmux' ? target.socketRoot ?? '' : '',
+    target.backendType === 'herdr' ? target.agentName ?? '' : '',
+    target.backendType === 'herdr' ? target.sessionId ?? '' : '',
+    target.backendType === 'zmx' ? target.socketDir ?? '' : '',
+    target.backendType === 'hc' ? target.hcSession : '',
+    target.backendType === 'hc' ? target.socket : '',
+  ];
+}
+
+function unpackRuntimePluginTarget(value: unknown): PersistentBackendTarget | undefined {
+  if (!Array.isArray(value) || value.length !== 9 || value.some((part) => typeof part !== 'string')) return undefined;
+  const [backendType, sessionName, tmuxSocketName, tmuxSocketRoot, herdrAgentName, herdrSessionId, zmxSocketDir, hcSession, hcSocket] = value as PackedRuntimePluginTarget;
+  if (!sessionName) return undefined;
+  switch (backendType) {
+    case 'tmux':
+      return {
+        backendType, sessionName,
+        ...(tmuxSocketName ? { socketName: tmuxSocketName } : {}),
+        ...(tmuxSocketRoot ? { socketRoot: tmuxSocketRoot } : {}),
+      };
+    case 'zellij': return { backendType, sessionName };
+    case 'zmx': return { backendType, sessionName, ...(zmxSocketDir ? { socketDir: zmxSocketDir } : {}) };
+    case 'herdr':
+      return {
+        backendType, sessionName,
+        ...(herdrAgentName ? { agentName: herdrAgentName } : {}),
+        ...(herdrSessionId ? { sessionId: herdrSessionId } : {}),
+      };
+    case 'hc': return hcSession && hcSocket ? { backendType, sessionName, hcSession, socket: hcSocket } : undefined;
+    default: return undefined;
+  }
+}
+
+export function runtimePluginTargetKey(target: PersistentBackendTarget | undefined): string {
+  return target ? persistentBackendTargetKey(target) : '';
+}
+
+export type RuntimePluginPaneProbe = 'missing' | 'exists' | 'unknown';
+
+/**
+ * Retire a fresh pane without ever converting an ambiguous creation-identity
+ * result into a name/target kill. Only a genuinely absent creation hook may use
+ * the caller's exact-target fallback.
+ */
+export function retireRuntimePluginFreshPane(input: {
+  retireCreated?: () => boolean;
+  killTarget: () => void;
+  probe: () => RuntimePluginPaneProbe;
+  onRetireError?: (error: unknown) => void;
+  onKillError?: (error: unknown) => void;
+}): { confirmed: boolean; creationHookPresent: boolean; probe: RuntimePluginPaneProbe } {
+  const creationHookPresent = typeof input.retireCreated === 'function';
+  if (creationHookPresent) {
+    try {
+      input.retireCreated!();
+    } catch (error) {
+      input.onRetireError?.(error);
+    }
+    // False and throw are intentionally indistinguishable here from true: an
+    // existing same-named pane may be a healthy replacement, so never name-kill.
+    const probe = input.probe();
+    return { confirmed: probe === 'missing', creationHookPresent, probe };
+  }
+  try {
+    input.killTarget();
+  } catch (error) {
+    input.onKillError?.(error);
+  }
+  const probe = input.probe();
+  return { confirmed: probe === 'missing', creationHookPresent, probe };
+}
+
+/** One idempotent failure settlement for every post-PENDING/pre-finalize error. */
+export function settleRuntimePluginLaunchFailure(input: {
+  generationCurrent: boolean;
+  pendingWritten: boolean;
+  finalized: boolean;
+  retire: () => { confirmed: boolean };
+  writeTombstone: () => void;
+  onTombstoneError?: (error: unknown) => void;
+}): { attempted: false } | { attempted: true; confirmed: boolean; tombstoneRecorded: boolean } {
+  // Missing/false is fail-closed: a late stale attempt must never settle against
+  // its successor's backend, target, or durable evidence.
+  if (input.generationCurrent !== true || !input.pendingWritten || input.finalized) return { attempted: false };
+  const retirement = input.retire();
+  if (retirement.confirmed) return { attempted: true, confirmed: true, tombstoneRecorded: false };
+  try {
+    input.writeTombstone();
+    return { attempted: true, confirmed: false, tombstoneRecorded: true };
+  } catch (error) {
+    input.onTombstoneError?.(error);
+    return { attempted: true, confirmed: false, tombstoneRecorded: false };
+  }
+}
+
+function sameRuntimePluginGeneration(
+  existing: RuntimePluginLaunchGeneration | undefined,
+  current: RuntimePluginLaunchGeneration | undefined,
+): boolean {
+  // Compare-and-delete is strict whenever either side is generation-owned. In
+  // particular, a legacy clear (no generation) must not delete a newer record.
+  if (!existing || !current) return existing === undefined && current === undefined;
+  return existing.id === current.id;
+}
+
+function generationCanBeReplacedBy(
+  existing: RuntimePluginLaunchGeneration | undefined,
+  current: RuntimePluginLaunchGeneration,
+): boolean {
+  if (!existing) return true;
+  if (existing.startedAtMs > current.startedAtMs) return false;
+  if (existing.startedAtMs === current.startedAtMs) return existing.id === current.id;
+  return true;
 }
 
 function stampLeafName(sessionId: string): string {
@@ -534,8 +689,77 @@ function removePinnedLeaf(base: string, name: string): void {
   rmSync(path, { force: true, recursive: true });
 }
 
-/** Atomically publish a stamp leaf inside a pinned directory (same-dir rename). */
-function writePinnedAtomic(base: string, name: string, body: string): void {
+/**
+ * Reconcile a crash in the quarantine/publication sequence BEFORE any reader
+ * interprets canonical ENOENT. A lone quarantine is the old authoritative
+ * record and must be restored; an initial publication's lone temporary is
+ * recovered and validated by the normal bounded parser. If the canonical leaf
+ * exists, publication won and other artifacts are superseded. Multiple possible
+ * sources with no canonical leaf are ambiguous and fail closed.
+ */
+function recoverPinnedStampUpdate(
+  base: string,
+  name: string,
+  read: (path: string) => PinnedUpdateRecord = readPinnedStampFile,
+): void {
+  const quarantines = readdirSync(base).filter((leaf) => leaf.startsWith(`${name}.update-`));
+  const temporaries = readdirSync(base).filter((leaf) => leaf.startsWith(`${name}.tmp-`));
+  if (quarantines.length === 0 && temporaries.length === 0) return;
+  const canonical = join(base, name);
+  const discardSupersededQuarantine = (quarantineName: string): void => {
+    // A concurrent canonical publication wins only if it is at least as new as
+    // the quarantined authoritative record. Never delete a newer/unknown record.
+    const current = read(canonical);
+    const old = read(join(base, quarantineName));
+    if (current.unreadable || old.unreadable
+      || (old.generation && (!current.generation
+        || !generationCanBeReplacedBy(old.generation, current.generation)))) {
+      throw new Error('runtime plugin provenance has an ambiguous concurrent recovery winner');
+    }
+    removePinnedLeaf(base, quarantineName);
+  };
+  const restoreNoClobber = (leaf: string, authoritative: boolean): void => {
+    try {
+      // link(2) publishes only while canonical is absent. Unlike rename(), it
+      // can never overwrite a generation that won after our lstat(ENOENT).
+      linkSync(join(base, leaf), canonical);
+      try { unlinkSync(join(base, leaf)); } catch { /* canonical + old hard link are identical */ }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') throw error;
+      if (authoritative) discardSupersededQuarantine(leaf);
+      else removePinnedLeaf(base, leaf); // an unlinked temporary was never authoritative
+    }
+  };
+  let originalPresent = true;
+  try {
+    lstatSync(canonical);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+    originalPresent = false;
+  }
+  if (originalPresent) {
+    for (const quarantine of quarantines) discardSupersededQuarantine(quarantine);
+    for (const temporary of temporaries) removePinnedLeaf(base, temporary);
+    return;
+  }
+  if (quarantines.length === 1) {
+    // The quarantined old record is authoritative; an unlinked temporary is a
+    // never-published replacement attempt (possibly partial).
+    restoreNoClobber(quarantines[0], true);
+    for (const temporary of temporaries) removePinnedLeaf(base, temporary);
+    return;
+  }
+  if (quarantines.length === 0 && temporaries.length === 1) {
+    // Initial publication has no old quarantine. Recover the temporary inode and
+    // let the normal bounded parser decide whether its bytes are complete.
+    restoreNoClobber(temporaries[0], false);
+    return;
+  }
+  throw new Error('runtime plugin provenance has ambiguous crash-recovery state');
+}
+
+/** Atomically publish a stamp leaf inside a pinned directory (same-dir rename or no-clobber hard link). */
+function writePinnedAtomic(base: string, name: string, body: string, linkOnly = false): void {
   const tmpName = `${name}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
   const tmpPath = join(base, tmpName);
   const fd = openSync(
@@ -567,12 +791,153 @@ function writePinnedAtomic(base: string, name: string, body: string): void {
     throw error;
   }
   try {
-    renameSync(tmpPath, join(base, name));
+    if (linkOnly) {
+      linkSync(tmpPath, join(base, name));
+      // link() leaves the temporary name as a second hard link. Publication is
+      // already durable, so removing that extra name is best-effort only.
+      try { unlinkSync(tmpPath); } catch { /* best effort */ }
+    } else {
+      renameSync(tmpPath, join(base, name));
+    }
   } catch (error) {
     // A directory leaf / EBUSY can make the rename fail; never leave the temp
     // file behind (it would accumulate on every retry).
     unlinkTmp();
     throw error;
+  }
+}
+
+type PinnedUpdateRecord = {
+  generation?: RuntimePluginLaunchGeneration;
+  unreadable?: true;
+  /** A symlink/non-directory cannot be a legitimate generation-owned file. */
+  disposable?: true;
+};
+
+function readPinnedStampFile(path: string): RuntimePluginStampRecord & PinnedUpdateRecord {
+  let fd: number;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ELOOP') {
+      return { fingerprint: RUNTIME_PLUGIN_STAMP_UNREADABLE, unreadable: true, disposable: true };
+    }
+    throw error;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      return { fingerprint: RUNTIME_PLUGIN_STAMP_UNREADABLE, unreadable: true, disposable: true };
+    }
+    if (st.size > MAX_RUNTIME_PLUGIN_STAMP_BYTES) {
+      return { fingerprint: RUNTIME_PLUGIN_STAMP_UNREADABLE, unreadable: true };
+    }
+    const { overflow, text } = readCappedStamp(fd);
+    if (overflow) return { fingerprint: RUNTIME_PLUGIN_STAMP_UNREADABLE, unreadable: true };
+    const record = parseRuntimePluginStampText(text);
+    return record.fingerprint === RUNTIME_PLUGIN_STAMP_UNREADABLE
+      ? { ...record, unreadable: true }
+      : record;
+  } finally {
+    try { closeSync(fd); } catch { /* best effort */ }
+  }
+}
+
+/**
+ * Read/compare/publish as one generation-aware transition. The old leaf is first
+ * moved aside, so a newer writer can publish at the original path without being
+ * overwritten by this transition. Publication uses a hard link (EEXIST when a
+ * newer generation already won) instead of rename-overwrite.
+ */
+function withPinnedStampUpdate(
+  base: string,
+  name: string,
+  action:
+    | { kind: 'clear'; generation?: RuntimePluginLaunchGeneration; read?: (path: string) => PinnedUpdateRecord }
+    | { kind: 'write'; body: string; generation?: RuntimePluginLaunchGeneration; requireProvenance?: boolean; read?: (path: string) => PinnedUpdateRecord },
+): void {
+  recoverPinnedStampUpdate(base, name, action.read);
+  const original = join(base, name);
+  const quarantineName = `${name}.update-${process.pid}-${randomBytes(6).toString('hex')}`;
+  const quarantine = join(base, quarantineName);
+  let moved = false;
+  try {
+    renameSync(original, quarantine);
+    moved = true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+  }
+  const restoreOrDiscard = (): void => {
+    if (!moved) return;
+    let originalPresent = true;
+    try {
+      lstatSync(original);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+      originalPresent = false;
+    }
+    if (originalPresent) removePinnedLeaf(base, quarantineName);
+    else renameSync(quarantine, original);
+  };
+  if (action.kind === 'clear') {
+    if (moved) {
+      let existing: PinnedUpdateRecord;
+      try {
+        existing = (action.read ?? readPinnedStampFile)(quarantine);
+      } catch {
+        restoreOrDiscard();
+        return;
+      }
+      const disposableLegacyLeaf = existing.disposable === true && !existing.generation && !action.generation;
+      if ((!disposableLegacyLeaf && existing.unreadable)
+        || !sameRuntimePluginGeneration(existing.generation, action.generation)) {
+        restoreOrDiscard();
+        return;
+      }
+      removePinnedLeaf(base, quarantineName);
+    }
+    return;
+  }
+
+  if (moved) {
+    let existing: PinnedUpdateRecord;
+    try {
+      existing = (action.read ?? readPinnedStampFile)(quarantine);
+    } catch (error) {
+      restoreOrDiscard();
+      if (action.requireProvenance) {
+        throw new Error('Runtime plugin could not read the existing launch generation', { cause: error });
+      }
+      return;
+    }
+    const unreadable = existing.unreadable === true && existing.disposable !== true;
+    const stale = !!existing.generation && (!action.generation
+      || !generationCanBeReplacedBy(existing.generation, action.generation));
+    if (unreadable || stale) {
+      restoreOrDiscard();
+      if (action.requireProvenance) {
+        throw new Error(unreadable
+          ? 'Runtime plugin cannot replace unreadable existing provenance'
+          : 'Runtime plugin launch generation is stale; refusing to overwrite a newer record');
+      }
+      return;
+    }
+  }
+
+  try {
+    writePinnedAtomic(base, name, action.body, true);
+  } catch (error) {
+    restoreOrDiscard();
+    if ((error as NodeJS.ErrnoException)?.code === 'EEXIST') {
+      if (action.requireProvenance) {
+        throw new Error('Runtime plugin launch generation was already finalized by a newer launch', { cause: error });
+      }
+      return;
+    }
+    throw error;
+  }
+  if (moved) {
+    try { removePinnedLeaf(base, quarantineName); } catch { /* publication already won */ }
   }
 }
 
@@ -582,8 +947,8 @@ function writePinnedAtomic(base: string, name: string, body: string): void {
  * the read never pulls an unbounded EOF stream. Returns overflow when more than
  * MAX bytes are present.
  */
-export function readCappedStamp(fd: number): { overflow: boolean; text: string } {
-  const cap = MAX_RUNTIME_PLUGIN_STAMP_BYTES + 1;
+export function readCappedStamp(fd: number, maxBytes = MAX_RUNTIME_PLUGIN_STAMP_BYTES): { overflow: boolean; text: string } {
+  const cap = maxBytes + 1;
   const buf = Buffer.alloc(cap);
   let total = 0;
   while (total < cap) {
@@ -591,15 +956,47 @@ export function readCappedStamp(fd: number): { overflow: boolean; text: string }
     if (n <= 0) break;
     total += n;
   }
-  return { overflow: total > MAX_RUNTIME_PLUGIN_STAMP_BYTES, text: buf.toString('utf8', 0, total) };
+  return { overflow: total > maxBytes, text: buf.toString('utf8', 0, total) };
 }
 
-export function readRuntimePluginStamp(dataDir: string, sessionId: string): string | undefined {
+export type RuntimePluginStampRecord = {
+  fingerprint: string;
+  generation?: RuntimePluginLaunchGeneration;
+};
+
+function parseRuntimePluginStampText(text: string): RuntimePluginStampRecord {
+  const trimmed = text.trim();
+  if (!trimmed) return { fingerprint: RUNTIME_PLUGIN_STAMP_UNREADABLE };
+  if (!trimmed.startsWith('[')) return { fingerprint: trimmed };
+  try {
+    const value = JSON.parse(trimmed) as unknown;
+    if (!Array.isArray(value) || (value.length !== 4 && value.length !== 5)
+      || value[0] !== 1 || typeof value[1] !== 'string'
+      || typeof value[2] !== 'string' || !value[2]
+      || typeof value[3] !== 'number' || !Number.isFinite(value[3])) {
+      return { fingerprint: RUNTIME_PLUGIN_STAMP_UNREADABLE };
+    }
+    const target = value.length === 5 ? unpackRuntimePluginTarget(value[4]) : undefined;
+    if (value.length === 5 && !target) return { fingerprint: RUNTIME_PLUGIN_STAMP_UNREADABLE };
+    return {
+      fingerprint: value[1],
+      generation: {
+        id: value[2],
+        startedAtMs: value[3],
+        ...(target ? { target } : {}),
+      },
+    };
+  } catch {
+    return { fingerprint: RUNTIME_PLUGIN_STAMP_UNREADABLE };
+  }
+}
+
+export function readRuntimePluginStampRecord(dataDir: string, sessionId: string): RuntimePluginStampRecord | undefined {
   let name: string;
   try {
     name = stampLeafName(sessionId);
   } catch {
-    return RUNTIME_PLUGIN_STAMP_UNREADABLE;
+    return { fingerprint: RUNTIME_PLUGIN_STAMP_UNREADABLE };
   }
   // Pin the parent inode first: a missing or symlinked/non-directory shared
   // `sessions` root is unconfirmable (never a stable "absent"), and a concurrent
@@ -609,13 +1006,20 @@ export function readRuntimePluginStamp(dataDir: string, sessionId: string): stri
   try {
     dir = openPinnedSessionsDir(dataDir, false);
   } catch {
-    return RUNTIME_PLUGIN_STAMP_UNREADABLE;
+    return { fingerprint: RUNTIME_PLUGIN_STAMP_UNREADABLE };
   }
   if (dir.kind === 'missing' || dir.kind === 'unsafe-root') {
     // A missing/redirected PARENT is not a stable legacy absence: the old stamp
     // may live in a moved-away directory. Force cold; only a leaf ENOENT under a
     // successfully pinned real dir (below) is genuine "no stamp".
-    return RUNTIME_PLUGIN_STAMP_UNREADABLE;
+    return { fingerprint: RUNTIME_PLUGIN_STAMP_UNREADABLE };
+  }
+
+  try {
+    recoverPinnedStampUpdate(dir.base, name);
+  } catch {
+    try { closeSync(dir.fd); } catch { /* best effort */ }
+    return { fingerprint: RUNTIME_PLUGIN_STAMP_UNREADABLE };
   }
 
   // Bind identity to ONE file object: open O_NOFOLLOW (rejects symlinks, so a
@@ -631,26 +1035,57 @@ export function readRuntimePluginStamp(dataDir: string, sessionId: string): stri
     const code = (error as NodeJS.ErrnoException)?.code;
     if (code === 'ENOENT') return undefined;
     // ELOOP (symlink), EACCES, etc. → unconfirmable.
-    return RUNTIME_PLUGIN_STAMP_UNREADABLE;
+    return { fingerprint: RUNTIME_PLUGIN_STAMP_UNREADABLE };
   }
   try {
     const st = fstatSync(fd);
-    if (!st.isFile()) return RUNTIME_PLUGIN_STAMP_UNREADABLE;
+    if (!st.isFile()) return { fingerprint: RUNTIME_PLUGIN_STAMP_UNREADABLE };
     // Cheap early reject; the capped read below is authoritative against a
     // file that grows after this fstat.
-    if (st.size > MAX_RUNTIME_PLUGIN_STAMP_BYTES) return RUNTIME_PLUGIN_STAMP_UNREADABLE;
+    if (st.size > MAX_RUNTIME_PLUGIN_STAMP_BYTES) return { fingerprint: RUNTIME_PLUGIN_STAMP_UNREADABLE };
     const { overflow, text } = readCappedStamp(fd);
-    if (overflow) return RUNTIME_PLUGIN_STAMP_UNREADABLE;
-    const trimmed = text.trim();
+    if (overflow) return { fingerprint: RUNTIME_PLUGIN_STAMP_UNREADABLE };
     // We only ever write a 64-hex fingerprint, the pending sentinel, or remove
     // the file, so blank content is corruption/tampering, not an intentional record.
-    return trimmed || RUNTIME_PLUGIN_STAMP_UNREADABLE;
+    return parseRuntimePluginStampText(text);
   } catch {
-    return RUNTIME_PLUGIN_STAMP_UNREADABLE;
+    return { fingerprint: RUNTIME_PLUGIN_STAMP_UNREADABLE };
   } finally {
     try { closeSync(fd); } catch { /* best effort */ }
     try { closeSync(dir.fd); } catch { /* best effort */ }
   }
+}
+
+export function readRuntimePluginStamp(dataDir: string, sessionId: string): string | undefined {
+  return readRuntimePluginStampRecord(dataDir, sessionId)?.fingerprint;
+}
+
+function serializeRuntimePluginStamp(
+  fingerprint: string,
+  generation?: RuntimePluginLaunchGeneration,
+  allowTargetOmission = false,
+): string {
+  if (!generation) return fingerprint;
+  const encode = (fp: string, includeTarget: boolean): string => JSON.stringify([
+    1, fp, generation.id, generation.startedAtMs,
+    ...(includeTarget && generation.target ? [packRuntimePluginTarget(generation.target)] : []),
+  ]);
+  let includeTarget = generation.target !== undefined;
+  let body = encode(fingerprint, includeTarget);
+  // PENDING is shorter than a real fingerprint. Reserve the final 64-hex size
+  // now so an over-cap target is rejected BEFORE the wrapper pane is created.
+  let sizedBody = fingerprint === RUNTIME_PLUGIN_STAMP_PENDING ? encode('0'.repeat(64), includeTarget) : body;
+  if (Buffer.byteLength(sizedBody) > MAX_RUNTIME_PLUGIN_STAMP_BYTES && allowTargetOmission && includeTarget) {
+    // Best-effort plain launches may omit the optional target tuple; generation
+    // id/start still make their PENDING + clear a matching ownership pair.
+    includeTarget = false;
+    body = encode(fingerprint, includeTarget);
+    sizedBody = fingerprint === RUNTIME_PLUGIN_STAMP_PENDING ? encode('0'.repeat(64), includeTarget) : body;
+  }
+  if (Buffer.byteLength(sizedBody) > MAX_RUNTIME_PLUGIN_STAMP_BYTES) {
+    throw new Error('Runtime plugin launch generation and exact target exceed the 256-byte stamp limit');
+  }
+  return body;
 }
 
 /**
@@ -672,7 +1107,7 @@ export function readRuntimePluginStamp(dataDir: string, sessionId: string): stri
 export function markRuntimePluginStampPending(
   dataDir: string,
   sessionId: string,
-  options: { requireProvenance?: boolean } = {},
+  options: { requireProvenance?: boolean; generation?: RuntimePluginLaunchGeneration } = {},
 ): void {
   const name = stampLeafName(sessionId);
   const dir = openPinnedSessionsDir(dataDir, true);
@@ -691,8 +1126,16 @@ export function markRuntimePluginStampPending(
     // cannot replace a directory (EISDIR) and a failed first write would wedge
     // every retry. The leaf helper never follows a symlink to its target, and the
     // pinned base prevents a parent flip from redirecting the removal outside.
-    removePinnedLeaf(dir.base, name);
-    writePinnedAtomic(dir.base, name, RUNTIME_PLUGIN_STAMP_PENDING);
+    withPinnedStampUpdate(dir.base, name, {
+      kind: 'write',
+      body: serializeRuntimePluginStamp(
+        RUNTIME_PLUGIN_STAMP_PENDING,
+        options.generation,
+        !options.requireProvenance,
+      ),
+      generation: options.generation,
+      requireProvenance: options.requireProvenance,
+    });
   } finally {
     try { closeSync(dir.fd); } catch { /* best effort */ }
   }
@@ -710,7 +1153,7 @@ export function writeRuntimePluginStamp(
   dataDir: string,
   sessionId: string,
   fingerprint: string | undefined,
-  options: { requireProvenance?: boolean } = {},
+  options: { requireProvenance?: boolean; generation?: RuntimePluginLaunchGeneration } = {},
 ): void {
   const name = stampLeafName(sessionId);
   if (!fingerprint) {
@@ -726,7 +1169,7 @@ export function writeRuntimePluginStamp(
     }
     if (dir.kind !== 'ok') return; // missing or unsafe-root: nothing safe to clear
     try {
-      removePinnedLeaf(dir.base, name);
+      withPinnedStampUpdate(dir.base, name, { kind: 'clear', generation: options.generation });
     } finally {
       try { closeSync(dir.fd); } catch { /* best effort */ }
     }
@@ -742,7 +1185,12 @@ export function writeRuntimePluginStamp(
     return; // plain launch: read-side gate enforces cold start
   }
   try {
-    writePinnedAtomic(dir.base, name, fingerprint);
+    withPinnedStampUpdate(dir.base, name, {
+      kind: 'write',
+      body: serializeRuntimePluginStamp(fingerprint, options.generation),
+      generation: options.generation,
+      requireProvenance: options.requireProvenance,
+    });
   } finally {
     try { closeSync(dir.fd); } catch { /* best effort */ }
   }
@@ -763,10 +1211,57 @@ function runtimePluginRetirementLeaf(sessionId: string): string {
   return `${sessionId}.json`;
 }
 
+export type RuntimePluginRetirementRecord = {
+  sessionId: string;
+  reason: string;
+  backendType?: string;
+  createdAt: string;
+  generation?: RuntimePluginLaunchGeneration;
+};
+
+export type RuntimePluginRetirementEvidence = RuntimePluginRetirementRecord | { unreadable: true } | undefined;
+
+/**
+ * A successful fresh replacement consumes only the older tombstone for the same
+ * exact target. Unreadable, newer, or target-mismatched evidence stays active.
+ */
+export function runtimePluginRetirementGenerationToClear(
+  evidence: RuntimePluginRetirementEvidence,
+  currentTarget: PersistentBackendTarget | undefined,
+  currentStartedAtMs: number,
+): RuntimePluginLaunchGeneration | undefined {
+  if (!evidence || 'unreadable' in evidence || !evidence.generation) return undefined;
+  if (evidence.generation.startedAtMs >= currentStartedAtMs) return undefined;
+  if (runtimePluginTargetKey(evidence.generation.target) !== runtimePluginTargetKey(currentTarget)) return undefined;
+  return evidence.generation;
+}
+
+function readPinnedRetirementFile(path: string): RuntimePluginRetirementRecord | { unreadable: true } {
+  const fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_RUNTIME_PLUGIN_RETIREMENT_BYTES) return { unreadable: true };
+    const { overflow, text } = readCappedStamp(fd, MAX_RUNTIME_PLUGIN_RETIREMENT_BYTES);
+    if (overflow) return { unreadable: true };
+    const value = JSON.parse(text) as Partial<RuntimePluginRetirementRecord>;
+    if (typeof value.sessionId !== 'string' || typeof value.reason !== 'string' || typeof value.createdAt !== 'string') {
+      return { unreadable: true };
+    }
+    if (value.generation && (typeof value.generation.id !== 'string' || !Number.isFinite(value.generation.startedAtMs))) {
+      return { unreadable: true };
+    }
+    return value as RuntimePluginRetirementRecord;
+  } catch {
+    return { unreadable: true };
+  } finally {
+    try { closeSync(fd); } catch { /* best effort */ }
+  }
+}
+
 export function writeRuntimePluginRetirementTombstone(
   dataDir: string,
   sessionId: string,
-  detail: { reason: string; backendType?: string },
+  detail: { reason: string; backendType?: string; generation?: RuntimePluginLaunchGeneration },
 ): void {
   const leaf = runtimePluginRetirementLeaf(sessionId);
   // Pin/create the retirement parent as a REAL directory. A symlink/non-dir
@@ -777,12 +1272,20 @@ export function writeRuntimePluginRetirementTombstone(
     throw new Error('runtime plugin retirement directory is not a real directory');
   }
   try {
-    writePinnedAtomic(dir.base, leaf, JSON.stringify({
-      sessionId,
-      reason: detail.reason,
-      backendType: detail.backendType,
-      createdAt: new Date().toISOString(),
-    }));
+    withPinnedStampUpdate(dir.base, leaf, {
+      kind: 'write',
+      body: JSON.stringify({
+        v: 1,
+        sessionId,
+        reason: detail.reason,
+        backendType: detail.backendType,
+        generation: detail.generation,
+        createdAt: new Date().toISOString(),
+      }),
+      generation: detail.generation,
+      requireProvenance: true,
+      read: readPinnedRetirementFile,
+    });
   } finally {
     try { closeSync(dir.fd); } catch { /* best effort */ }
   }
@@ -794,31 +1297,35 @@ export function writeRuntimePluginRetirementTombstone(
  * unsafe/dangling parent, a stat/open error, or an unexpected leaf type means
  * absence cannot be proven, so return true to keep forcing a cold start.
  */
-export function readRuntimePluginRetirementTombstone(dataDir: string, sessionId: string): boolean {
+export function readRuntimePluginRetirementRecord(dataDir: string, sessionId: string): RuntimePluginRetirementEvidence {
   try {
     const leaf = runtimePluginRetirementLeaf(sessionId);
     let dir: PinnedDataDir;
     try {
       dir = openPinnedDataDir(dataDir, RUNTIME_PLUGIN_RETIREMENT_DIR, false);
     } catch {
-      return true;
+      return { unreadable: true };
     }
-    if (dir.kind === 'missing') return false;
-    if (dir.kind !== 'ok') return true;
+    if (dir.kind === 'missing') return undefined;
+    if (dir.kind !== 'ok') return { unreadable: true };
     try {
       try {
-        lstatSync(join(dir.base, leaf));
-        return true; // any leaf (regular/symlink) is an active marker
+        recoverPinnedStampUpdate(dir.base, leaf, readPinnedRetirementFile);
+        return readPinnedRetirementFile(join(dir.base, leaf));
       } catch (error) {
-        return (error as NodeJS.ErrnoException)?.code !== 'ENOENT';
+        return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? undefined : { unreadable: true };
       }
     } finally {
       try { closeSync(dir.fd); } catch { /* best effort */ }
     }
   } catch {
     // Invalid id / any unexpected failure: cannot prove absence → cold start.
-    return true;
+    return { unreadable: true };
   }
+}
+
+export function readRuntimePluginRetirementTombstone(dataDir: string, sessionId: string): boolean {
+  return readRuntimePluginRetirementRecord(dataDir, sessionId) !== undefined;
 }
 
 /**
@@ -826,7 +1333,11 @@ export function readRuntimePluginRetirementTombstone(dataDir: string, sessionId:
  * deleter (a symlink leaf is unlinked, never followed). An unsafe/missing parent
  * is skipped rather than deleted through, preserving the isolation evidence.
  */
-export function clearRuntimePluginRetirementTombstone(dataDir: string, sessionId: string): void {
+export function clearRuntimePluginRetirementTombstone(
+  dataDir: string,
+  sessionId: string,
+  options: { generation?: RuntimePluginLaunchGeneration } = {},
+): void {
   const leaf = runtimePluginRetirementLeaf(sessionId);
   let dir: PinnedDataDir;
   try {
@@ -836,7 +1347,11 @@ export function clearRuntimePluginRetirementTombstone(dataDir: string, sessionId
   }
   if (dir.kind !== 'ok') return; // missing: nothing; unsafe-root: preserve evidence
   try {
-    removePinnedLeaf(dir.base, leaf);
+    withPinnedStampUpdate(dir.base, leaf, {
+      kind: 'clear',
+      generation: options.generation,
+      read: readPinnedRetirementFile,
+    });
   } finally {
     try { closeSync(dir.fd); } catch { /* best effort */ }
   }

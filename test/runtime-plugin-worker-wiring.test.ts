@@ -34,15 +34,17 @@ describe('runtime plugin persistent-pane wiring', () => {
     const gate = worker.indexOf('const pluginStampCold = runtimePluginRequiresColdStart(');
     expect(gate).toBeGreaterThan(-1);
     // The stamp is read from the session data dir right next to the predicate.
-    const gateBlock = worker.slice(gate, gate + 1400);
+    const gateBlock = worker.slice(gate, gate + 1900);
     expect(gateBlock).toContain('readRuntimePluginStamp(');
     expect(gateBlock).toContain('runtimePluginFingerprint(');
     // A durable retirement tombstone (outside the sessions root) also forces
     // cold and is cleared only after the target is probed missing.
-    expect(gateBlock).toContain('readRuntimePluginRetirementTombstone(');
-    expect(gateBlock).toContain('pluginRetirementPending');
+    expect(gateBlock).toContain('readRuntimePluginRetirementRecord(');
+    expect(gateBlock).toContain('retirement?.generation');
+    expect(gateBlock).toContain('runtimePluginTargetKey(retirement.generation.target)');
     expect(gateBlock).toContain('retireSelectedPersistentPane(');
     expect(gateBlock).toContain('clearRuntimePluginRetirementTombstone(');
+    expect(gateBlock).toContain('generation: retirement?.generation');
 
     // The shared retire closure must only return after an authoritative missing
     // probe and must guarantee the re-selected backend is not a reattach.
@@ -68,14 +70,18 @@ describe('runtime plugin persistent-pane wiring', () => {
     // launch cannot run without a persistable stamp.
     const pendingLineStart = worker.lastIndexOf('if (!willReattachPersistent)', pending);
     expect(pending - pendingLineStart).toBeLessThan(120);
-    const pendingBlock = worker.slice(pending, pending + 220);
+    const pendingBlock = worker.slice(pending, pending + 280);
     expect(pendingBlock).toContain('requireProvenance: runtimePlugin !== undefined');
+    expect(pendingBlock).toContain('generation: launchGeneration');
+    expect(pendingBlock).toContain('runtimePluginPendingWritten = runtimePlugin !== undefined');
     expect(resolve).toBeGreaterThan(pending);
     expect(spawn).toBeGreaterThan(resolve);
     expect(write).toBeGreaterThan(spawn);
     // The final fingerprint publication is also strict for plugin launches.
-    const writeBlock = worker.slice(write, write + 160);
+    const writeBlock = worker.slice(write, write + 300);
     expect(writeBlock).toContain('requireProvenance: runtimePlugin !== undefined');
+    expect(writeBlock).toContain('generation: launchGeneration');
+    expect(writeBlock).toContain('runtimePluginFinalized = runtimePlugin !== undefined');
     // The final write sits in the `if (!willReattachPersistent)` publication block.
     const publicationGuard = worker.lastIndexOf('if (!willReattachPersistent) {', write);
     expect(publicationGuard).toBeGreaterThan(-1);
@@ -88,27 +94,40 @@ describe('runtime plugin persistent-pane wiring', () => {
   it('retires the fresh pane safely and records a tombstone when unconfirmed', () => {
     const helper = worker.indexOf('const retireUnprovenancedFreshPane = (): { confirmed: boolean } =>');
     expect(helper).toBeGreaterThan(-1);
+    const capture = worker.indexOf('const launchBackend = backend;');
+    expect(capture).toBeGreaterThan(-1);
+    expect(capture).toBeLessThan(helper);
+    expect(worker.slice(capture, capture + 400)).toContain('const launchPersistentTarget = selectedBackend.persistentBackendTarget;');
+    expect(worker.slice(capture, capture + 400)).toContain('const launchPersistentSessionName = persistentSessionName;');
     const helperBody = worker.slice(helper, helper + 2400);
     // Creation-identity retirement first...
     expect(helperBody).toContain('retireSessionCreatedBySpawn');
-    // ...and after it reports success but a same-named pane remains, do NOT
-    // name-kill (could be a worker-B replacement): return unconfirmed.
-    expect(helperBody).toMatch(/if \(createdRetired\)\s*\{[\s\S]*return \{ confirmed: false \};/);
-    // No creation hook: kill via the selected backend TARGET (custom socket),
-    // not the default tmux server; name-only is the no-target fallback.
-    expect(helperBody).toContain('killPersistentBackendTarget(target, cfg.sessionId)');
-    expect(helperBody).toContain('selectedBackend.persistentBackendTarget');
-    expect(helperBody).toMatch(/else if \(persistentSessionName\)[\s\S]*killPersistentSession\(/);
-    expect(helperBody).toMatch(/probe === 'missing'/);
+    // The callable production helper receives a creation hook only when it is
+    // genuinely present; its false/throw behavior is covered by fault injection.
+    expect(helperBody).toContain('retireRuntimePluginFreshPane({');
+    expect(helperBody).toContain("typeof retireCreated === 'function'");
+    expect(helperBody).toContain('retireCreated.call(launchBackend)');
+    // No creation hook: kill via this attempt's captured backend TARGET (custom
+    // socket), not a successor's mutable global backend or the default server.
+    expect(helperBody).toContain('killPersistentBackendTarget(launchPersistentTarget, cfg.sessionId)');
+    expect(helperBody).toContain('launchPersistentTarget');
+    expect(helperBody).toMatch(/else if \(launchPersistentSessionName\)[\s\S]*killPersistentSession\(/);
+    expect(helperBody).toContain('probe: () => {');
+    expect(helperBody).toContain('probePaneAfterKill(launchPersistentSessionName, launchPersistentTarget)');
+    expect(helperBody).toContain('confirmed: result.confirmed');
 
-    // The finalize catch uses the new result shape, writes a durable tombstone
-    // outside the sessions root when unconfirmed, then hard-fails.
+    // The single post-PENDING/pre-finalize catch uses the result shape, writes
+    // a durable generation+target tombstone when unconfirmed, then hard-fails.
     const finalize = worker.indexOf('writeRuntimePluginStamp(config.session.dataDir, cfg.sessionId, runtimeFingerprint, {');
-    const catchBlock = worker.slice(finalize, finalize + 2000);
-    expect(catchBlock).toContain('retireUnprovenancedFreshPane()');
-    expect(catchBlock).toMatch(/if \(!retirement\.confirmed\)/);
+    const catchBlock = worker.slice(finalize, finalize + 3200);
+    expect(catchBlock).toContain('runtimePluginPendingWritten && !runtimePluginFinalized');
+    expect(catchBlock).toContain('settleRuntimePluginLaunchFailure({');
+    expect(catchBlock).toContain('generationCurrent: spawnGeneration === cliSpawnGeneration');
+    expect(catchBlock).toContain('retire: retireUnprovenancedFreshPane');
+    expect(catchBlock).toMatch(/if \(settlement\.attempted && !settlement\.confirmed\)/);
     expect(catchBlock).toContain('writeRuntimePluginRetirementTombstone(');
-    expect(catchBlock).toContain('could not be confirmed retired');
+    expect(catchBlock).toContain('generation: launchGeneration');
+    expect(catchBlock).toContain('a retirement tombstone was recorded outside the sessions root');
   });
 
   // 源码结构护栏(K2)：钩子只能在「插件启用且不是已验证 reattach」的新鲜本地 pty/tmux 启动上

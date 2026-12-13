@@ -31,14 +31,19 @@ import { applyWorkerLaunchModel, takeCodexModelPinApply } from './core/worker-la
 import {
   clearRuntimePluginRetirementTombstone,
   composeRuntimeHookEnv,
+  createRuntimePluginLaunchGeneration,
   freezeRuntimeHostEnv,
   markRuntimePluginStampPending,
-  readRuntimePluginRetirementTombstone,
+  readRuntimePluginRetirementRecord,
   readRuntimePluginStamp,
   resolveAgentRuntime,
+  retireRuntimePluginFreshPane,
   runtimePluginFingerprint,
   runtimePluginRequiresColdStart,
+  runtimePluginRetirementGenerationToClear,
+  runtimePluginTargetKey,
   runtimePluginWithheldEnvKeys,
+  settleRuntimePluginLaunchFailure,
   writeRuntimePluginRetirementTombstone,
   writeRuntimePluginStamp,
 } from './core/agent-runtime.js';
@@ -47270,16 +47275,25 @@ async function spawnCliBody(
       runtimePlugin === undefined ? undefined : runtimePluginFingerprint(runtimePlugin),
       runtimePlugin !== undefined,
     );
-    const pluginRetirementPending = readRuntimePluginRetirementTombstone(config.session.dataDir, cfg.sessionId);
-    if (pluginStampCold || pluginRetirementPending) {
+    const retirement = readRuntimePluginRetirementRecord(config.session.dataDir, cfg.sessionId);
+    if (pluginStampCold || retirement) {
+      if (retirement && 'unreadable' in retirement) {
+        throw new Error(`Runtime plugin retirement evidence for session ${cfg.sessionId} is unreadable; refusing to reattach`);
+      }
+      if (retirement?.generation
+        && runtimePluginTargetKey(retirement.generation.target) !== runtimePluginTargetKey(selectedBackend.persistentBackendTarget)) {
+        throw new Error(`Runtime plugin retirement target mismatch for session ${cfg.sessionId}; refusing to kill or reuse another backend target`);
+      }
       log(`[runtime-plugin] persistent pane ${cfg.sessionId} is unprovenanced or retirement-pending — killing + cold-spawning`);
       // Throws unless the exact selected target is probed missing; only then is
       // the pane gone and the tombstone safe to clear.
       retireSelectedPersistentPane(persistentSessionName, `[runtime-plugin] refusing to start session ${cfg.sessionId}`);
-      // Pane confirmed missing; best-effort clear of the isolation marker. A
-      // failure here only leaves an extra forced cold start next time.
-      try { clearRuntimePluginRetirementTombstone(config.session.dataDir, cfg.sessionId); }
-      catch (clearErr) { log(`WARN could not clear plugin retirement tombstone: ${(clearErr as Error)?.message ?? clearErr}`); }
+      // Clear only the generation whose target was just confirmed missing.
+      try {
+        clearRuntimePluginRetirementTombstone(config.session.dataDir, cfg.sessionId, {
+          generation: retirement?.generation,
+        });
+      } catch (clearErr) { log(`WARN could not clear plugin retirement tombstone: ${(clearErr as Error)?.message ?? clearErr}`); }
     }
   }
   if (willReattachPersistent && persistentSessionName && effectiveBackendType !== 'pty') {
@@ -47306,6 +47320,15 @@ async function spawnCliBody(
   }
 
   // Record which credential source this CLI generation launches with. The write
+  // below is deferred until backend selection has settled, so this generation's
+  // target always includes the exact socket/name/agent descriptor.
+  const launchGeneration = createRuntimePluginLaunchGeneration(spawnStartedAtMs, selectedBackend.persistentBackendTarget);
+  // Failure settlement must stay bound to THIS attempt even if a newer spawn
+  // installs its backend in the worker-global slot before this catch runs.
+  const launchBackend = backend;
+  const launchPersistentTarget = selectedBackend.persistentBackendTarget;
+  const launchPersistentSessionName = persistentSessionName;
+  const launchBackendType = effectiveBackendType;
   // is deferred until final validation/publication succeeds, so a late refusal
   // cannot leave a new stamp describing a generation that never launched. A
   // verified reattach keeps the existing record.
@@ -51168,45 +51191,45 @@ async function spawnCliBody(
   // root. Returns confirmed=true only on a 'missing' post-kill probe.
   const retireUnprovenancedFreshPane = (): { confirmed: boolean } => {
     // 1. Creation-identity retirement: the backend kills ONLY the exact session
-    // this spawn created (server pid + session id + created time).
-    let createdRetired = false;
-    try {
-      createdRetired = (backend as { retireSessionCreatedBySpawn?: () => boolean } | null)
-        ?.retireSessionCreatedBySpawn?.() === true;
-    } catch (retireErr) {
-      log(`WARN retireSessionCreatedBySpawn failed during provenance failure: ${(retireErr as Error)?.message ?? retireErr}`);
+    // this spawn created (server pid + session id + created time). A present
+    // false/throwing hook never falls through to a name/target kill.
+    const retireCreated = (launchBackend as { retireSessionCreatedBySpawn?: () => boolean } | null)
+      ?.retireSessionCreatedBySpawn;
+    const result = retireRuntimePluginFreshPane({
+      ...(typeof retireCreated === 'function'
+        ? { retireCreated: () => retireCreated.call(launchBackend) }
+        : {}),
+      // 2. Only genuine hook absence reaches this attempt's captured exact-target
+      // fallback (including a custom socket); name-only is the no-target last resort.
+      killTarget: () => {
+        if (launchPersistentTarget) killPersistentBackendTarget(launchPersistentTarget, cfg.sessionId);
+        else if (launchPersistentSessionName) {
+          killPersistentSession(launchBackendType as PersistentBackendType, launchPersistentSessionName, cfg.sessionId);
+        }
+      },
+      probe: () => {
+        if (!launchPersistentSessionName || launchBackendType === 'pty') return 'missing';
+        try {
+          return probePaneAfterKill(launchPersistentSessionName, launchPersistentTarget);
+        } catch {
+          return 'unknown';
+        }
+      },
+      onRetireError: (retireErr) => {
+        log(`WARN retireSessionCreatedBySpawn failed during provenance failure: ${(retireErr as Error)?.message ?? retireErr}`);
+      },
+      onKillError: (killErr) => {
+        log(`WARN target kill of fresh ${launchBackendType} pane failed: ${(killErr as Error)?.message ?? killErr}`);
+      },
+    });
+    if (result.confirmed) {
+      log(`Runtime plugin launch failed; retired the fresh ${launchBackendType} pane${result.creationHookPresent ? '' : ' via target kill'}`);
+    } else if (result.creationHookPresent) {
+      log(`ERROR fresh ${launchBackendType} pane still present after creation-identity retire (probe: ${result.probe}); refusing name-based kill`);
+    } else {
+      log(`ERROR runtime plugin launch failed and the fresh ${launchBackendType} pane was not confirmed gone (probe: ${result.probe})`);
     }
-    let probe = probeOwnPersistentPane();
-    if (probe === 'missing') {
-      log(`Runtime plugin stamp could not be finalized; retired the fresh ${effectiveBackendType} pane`);
-      return { confirmed: true };
-    }
-    // 2. Our creation was reported retired but a same-named pane still exists:
-    // it may be a worker-B replacement. NEVER name-kill it (would kill the
-    // replacement). Leave it unconfirmed so the caller persists a tombstone.
-    if (createdRetired) {
-      log(`ERROR fresh ${effectiveBackendType} pane still present after creation-identity retire (probe: ${probe}); refusing name-based kill`);
-      return { confirmed: false };
-    }
-    // 3. No creation hook (e.g. plain tmux): kill via the SELECTED backend
-    // target so a custom socket is hit, not the default tmux server. Name-only
-    // fallback only when there is no target descriptor.
-    try {
-      const target = selectedBackend.persistentBackendTarget;
-      if (target) killPersistentBackendTarget(target, cfg.sessionId);
-      else if (persistentSessionName) {
-        killPersistentSession(effectiveBackendType as PersistentBackendType, persistentSessionName, cfg.sessionId);
-      }
-    } catch (killErr) {
-      log(`WARN target kill of fresh ${effectiveBackendType} pane failed: ${(killErr as Error)?.message ?? killErr}`);
-    }
-    probe = probeOwnPersistentPane();
-    if (probe === 'missing') {
-      log(`Runtime plugin stamp could not be finalized; retired the fresh ${effectiveBackendType} pane via target kill`);
-      return { confirmed: true };
-    }
-    log(`ERROR runtime plugin stamp finalize failed and the fresh ${effectiveBackendType} pane was not confirmed gone (probe: ${probe})`);
-    return { confirmed: false };
+    return { confirmed: result.confirmed };
   };
 
   // Create the asymmetric candidate as late as possible. Persistent backends
@@ -51218,6 +51241,8 @@ async function spawnCliBody(
   let programStatusRelayReceipt: ProgramStatusRelayLaunchReceipt | undefined;
   let programStatusRelayLaunched = false;
   let scopePayloadLauncherActive = false;
+  let runtimePluginPendingWritten = false;
+  let runtimePluginFinalized = false;
   try {
     let runtime: Awaited<ReturnType<typeof resolveAgentRuntime>> | undefined;
     // Taken before the hook runs, so the stamp describes the module this launch
@@ -51236,7 +51261,9 @@ async function spawnCliBody(
     if (!willReattachPersistent) {
       markRuntimePluginStampPending(config.session.dataDir, cfg.sessionId, {
         requireProvenance: runtimePlugin !== undefined,
+        generation: launchGeneration,
       });
+      runtimePluginPendingWritten = runtimePlugin !== undefined;
     }
     // A verified reattach (the runtime-plugin gate above matched the pane's
     // stamp) keeps the pane the hook already wrapped; nothing is launched.
@@ -51704,40 +51731,28 @@ async function spawnCliBody(
     }
     if (!willReattachPersistent) {
       writeEnvPolicyStamp(config.session.dataDir, cfg.sessionId, cfg.envPolicy);
-      try {
-        writeRuntimePluginStamp(config.session.dataDir, cfg.sessionId, runtimeFingerprint, {
-          requireProvenance: runtimePlugin !== undefined,
-        });
-      } catch (stampErr) {
-        // The pane already exists for a fresh persistent launch. A plugin
-        // fingerprint that cannot be persisted leaves the pane unprovenanced;
-        // retire it and confirm termination before failing the launch, so a
-        // repaired sessions root cannot later warm-reattach the wrapper.
-        const retirement = retireUnprovenancedFreshPane();
-        if (!retirement.confirmed) {
-          // The pane may survive (or be a replacement we must not name-kill).
-          // Persist durable isolation evidence OUTSIDE the swappable sessions
-          // root so the reattach gate keeps forcing cold until the exact target
-          // is probed missing, even after the operator repairs the root.
-          let tombstoneRecorded = false;
-          try {
-            writeRuntimePluginRetirementTombstone(config.session.dataDir, cfg.sessionId, {
-              reason: (stampErr as Error)?.message ?? String(stampErr),
-              backendType: effectiveBackendType,
-            });
-            tombstoneRecorded = true;
-          } catch (tombErr) {
-            log(`ERROR could not persist plugin retirement tombstone: ${(tombErr as Error)?.message ?? tombErr}`);
-          }
-          // Never claim the tombstone was recorded when the write failed.
-          const evidence = tombstoneRecorded
-            ? 'a retirement tombstone was recorded outside the sessions root'
-            : 'WARNING: the retirement tombstone could not be persisted; the session needs manual inspection';
-          throw new Error(
-            `Runtime plugin stamp finalize failed (${(stampErr as Error)?.message ?? stampErr}) and the fresh ${effectiveBackendType} pane could not be confirmed retired; ${evidence}`,
-          );
+      writeRuntimePluginStamp(config.session.dataDir, cfg.sessionId, runtimeFingerprint, {
+        requireProvenance: runtimePlugin !== undefined,
+        generation: launchGeneration,
+      });
+      runtimePluginFinalized = runtimePlugin !== undefined;
+      // A healthy fresh launch also retires the matching old tombstone: the
+      // selected target was already proven missing at selection time, so leaving
+      // it behind would make the NEXT restart kill this healthy replacement.
+      const previousRetirement = readRuntimePluginRetirementRecord(config.session.dataDir, cfg.sessionId);
+      const retirementGeneration = runtimePluginRetirementGenerationToClear(
+        previousRetirement,
+        selectedBackend.persistentBackendTarget,
+        spawnStartedAtMs,
+      );
+      if (retirementGeneration) {
+        try {
+          clearRuntimePluginRetirementTombstone(config.session.dataDir, cfg.sessionId, {
+            generation: retirementGeneration,
+          });
+        } catch (clearErr) {
+          log(`WARN could not clear superseded plugin retirement tombstone: ${(clearErr as Error)?.message ?? clearErr}`);
         }
-        throw stampErr;
       }
       // Which configured environment this CLI really got (Dashboard marks a
       // running session whose stamp no longer matches the config). A reattach
@@ -51750,13 +51765,48 @@ async function spawnCliBody(
   } catch (err) {
     cleanupCodexAppControlBootstrap();
     programStatusRelayPlanCleanup?.();
+    if (!willReattachPersistent && runtimePluginPendingWritten && !runtimePluginFinalized) {
+      // Every failure after PENDING, not only fingerprint publication, follows
+      // the same ownership-aware retirement and durable quarantine path.
+      const settlement = settleRuntimePluginLaunchFailure({
+        generationCurrent: spawnGeneration === cliSpawnGeneration,
+        pendingWritten: runtimePluginPendingWritten,
+        finalized: runtimePluginFinalized,
+        retire: retireUnprovenancedFreshPane,
+        writeTombstone: () => {
+          writeRuntimePluginRetirementTombstone(config.session.dataDir, cfg.sessionId, {
+            reason: (err as Error)?.message ?? String(err),
+            backendType: effectiveBackendType,
+            generation: launchGeneration,
+          });
+        },
+        onTombstoneError: (tombErr) => {
+          log(`ERROR could not persist plugin retirement tombstone: ${(tombErr as Error)?.message ?? tombErr}`);
+        },
+      });
+      if (settlement.attempted && !settlement.confirmed) {
+        const evidence = settlement.tombstoneRecorded
+          ? 'a retirement tombstone was recorded outside the sessions root'
+          : 'WARNING: the retirement tombstone could not be persisted; the session needs manual inspection';
+        throw new Error(
+          `Runtime plugin launch failed (${(err as Error)?.message ?? err}); ${evidence}`,
+          { cause: err },
+        );
+      }
+    }
     if (!willReattachPersistent && sandboxTreeOutlivesPane) {
-      // A fresh persistent launch can fail AFTER it created its pane (tmux:
-      // new-session done, then mkfifo / the FIFO wake fd / pipe-pane failed).
-      // That pane would still run the CLI against this tree, so retire exactly
-      // the session this spawn created, and roll the tree back only once the
-      // name authoritatively resolves to nothing. Otherwise keep the tree.
-      sandboxTreeOutlivesWorker = !retireFailedFreshPersistentPane();
+      // A superseded attempt no longer owns the mutable backend/target slot.
+      // Leave both the successor's pane and the tree untouched.
+      if (spawnGeneration !== cliSpawnGeneration) {
+        sandboxTreeOutlivesWorker = true;
+      } else {
+        // A fresh persistent launch can fail AFTER it created its pane (tmux:
+        // new-session done, then mkfifo / the FIFO wake fd / pipe-pane failed).
+        // That pane would still run the CLI against this tree, so retire exactly
+        // the session this spawn created, and roll the tree back only once the
+        // name authoritatively resolves to nothing. Otherwise keep the tree.
+        sandboxTreeOutlivesWorker = !retireFailedFreshPersistentPane();
+      }
     }
     throw err;
   } finally {

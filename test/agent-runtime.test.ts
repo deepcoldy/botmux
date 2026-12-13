@@ -6,18 +6,25 @@ import { join, relative } from 'node:path';
 import {
   clearRuntimePluginRetirementTombstone,
   composeRuntimeHookEnv,
+  createRuntimePluginLaunchGeneration,
   freezeRuntimeHostEnv,
   markRuntimePluginStampPending,
   readCappedStamp,
+  readRuntimePluginRetirementRecord,
   readRuntimePluginRetirementTombstone,
   readRuntimePluginStamp,
+  readRuntimePluginStampRecord,
   resolveAgentRuntime,
+  retireRuntimePluginFreshPane,
   RUNTIME_PLUGIN_STAMP_PENDING,
   RUNTIME_PLUGIN_STAMP_UNREADABLE,
   RUNTIME_ROUTING_ENV_KEYS,
   runtimePluginFingerprint,
   runtimePluginRequiresColdStart,
+  runtimePluginRetirementGenerationToClear,
+  runtimePluginTargetKey,
   runtimePluginWithheldEnvKeys,
+  settleRuntimePluginLaunchFailure,
   verifyPinnedDirIdentity,
   writeRuntimePluginRetirementTombstone,
   writeRuntimePluginStamp,
@@ -30,6 +37,7 @@ import { strictPaneEnvArgs } from '../src/adapters/backend/strict-env.js';
 import { planChildSpawnEnv } from '../src/core/child-spawn-env.js';
 import { dshTuiResumeScope } from '../src/core/dsh-tui-env.js';
 import { resolveAntigravitySpawnStoreOptions } from '../src/services/antigravity-accounts.js';
+import type { PersistentBackendTarget } from '../src/adapters/backend/types.js';
 
 const roots: string[] = [];
 const launch = {
@@ -213,6 +221,10 @@ describe('runtime plugin hook call', () => {
       while (Date.now() < until) { /* finite busy wait */ }
       return { bin:'/bin/w', args:[], cwd:'/', env:{} };
     }`);
+    // Warm the immutable module snapshot first: otherwise a cold import under
+    // heavy test load can itself exceed 25ms and reject BEFORE entering the hook,
+    // which is the different deadline path covered by the previous tests.
+    await resolveAgentRuntime(file, launch, { timeoutMs: 500 });
     const started = Date.now();
     await expect(resolveAgentRuntime(file, launch, { timeoutMs: 25 })).rejects.toThrow(/timed out/);
     expect(Date.now() - started).toBeGreaterThanOrEqual(100);
@@ -360,6 +372,27 @@ describe('runtime plugin hook call', () => {
     await expect(resolveAgentRuntime(file, launch)).rejects.toThrow(/changed while loading earlier/);
   }, 15000);
 
+  it('does not invoke the hook after a finite synchronous module-load overrun', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'agent-runtime-sync-deadline-'));
+    roots.push(root);
+    const loaded = join(root, 'loaded');
+    const hookCalled = join(root, 'hook-called');
+    const file = join(root, 'hook.mjs');
+    writeFileSync(file, `
+      import { writeFileSync } from 'node:fs';
+      writeFileSync(${JSON.stringify(loaded)}, 'loaded');
+      const until = Date.now() + 100;
+      while (Date.now() < until) { /* finite synchronous evaluation overrun */ }
+      export function beforeAgentSpawn() {
+        writeFileSync(${JSON.stringify(hookCalled)}, 'called');
+        return null;
+      }
+    `);
+    await expect(resolveAgentRuntime(file, launch, { timeoutMs: 20 })).rejects.toThrow(/timed out/);
+    expect(readFileSync(loaded, 'utf8')).toBe('loaded');
+    expect(existsSync(hookCalled)).toBe(false);
+  });
+
   it('rejects a sparse args array instead of materializing an undefined argument', async () => {
     const file = plugin(`export function beforeAgentSpawn() {
       const args = ['ok'];
@@ -404,6 +437,302 @@ describe('runtime plugin persistent-pane stamp', () => {
     // that is genuine absent → undefined (OFF + absent keeps the legacy warm path).
     expect(readRuntimePluginStamp(dataDir, 's1')).toBeUndefined();
     expect(existsSync(join(dataDir, 'sessions', 's1.runtime-plugin'))).toBe(false);
+  });
+
+  it('protects generation-owned stamps from stale finalizers and compare-and-deletes by id', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-generation-stamp-'));
+    roots.push(dataDir);
+    const target: PersistentBackendTarget = {
+      backendType: 'tmux', sessionName: 'session-a', socketName: 'socket-a', socketRoot: '/tmp/socket-a',
+    };
+    const older = createRuntimePluginLaunchGeneration(100, target);
+    const newer = createRuntimePluginLaunchGeneration(200, target);
+    expect(older.id).not.toBe(newer.id);
+
+    markRuntimePluginStampPending(dataDir, 's1', { requireProvenance: true, generation: older });
+    expect(readRuntimePluginStampRecord(dataDir, 's1')).toMatchObject({
+      fingerprint: RUNTIME_PLUGIN_STAMP_PENDING,
+      generation: { id: older.id, target },
+    });
+    writeRuntimePluginStamp(dataDir, 's1', 'fp-old', { requireProvenance: true, generation: older });
+    markRuntimePluginStampPending(dataDir, 's1', { requireProvenance: true, generation: newer });
+    writeRuntimePluginStamp(dataDir, 's1', 'fp-new', { requireProvenance: true, generation: newer });
+
+    expect(() => writeRuntimePluginStamp(dataDir, 's1', 'fp-stale', {
+      requireProvenance: true, generation: older,
+    })).toThrow(/stale|newer/);
+    expect(readRuntimePluginStamp(dataDir, 's1')).toBe('fp-new');
+
+    // Neither a legacy plain clear nor an older generation may delete the new
+    // fingerprint. Only the owning generation can compare-and-delete it.
+    writeRuntimePluginStamp(dataDir, 's1', undefined);
+    expect(readRuntimePluginStamp(dataDir, 's1')).toBe('fp-new');
+    writeRuntimePluginStamp(dataDir, 's1', undefined, { generation: older });
+    expect(readRuntimePluginStamp(dataDir, 's1')).toBe('fp-new');
+    writeRuntimePluginStamp(dataDir, 's1', undefined, { generation: newer });
+    expect(readRuntimePluginStamp(dataDir, 's1')).toBeUndefined();
+  });
+
+  it('round-trips realistic full targets within the stamp cap and rejects oversized targets pre-PENDING', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-target-size-'));
+    roots.push(dataDir);
+    const sessionId = '123e4567-e89b-42d3-a456-426614174000';
+    const target: PersistentBackendTarget = {
+      backendType: 'tmux',
+      sessionName: 'botmux-12345678',
+      socketName: 'botmux-strict-12345678',
+      socketRoot: '/tmp/botmux-12345678',
+    };
+    const generation = createRuntimePluginLaunchGeneration(Date.now(), target);
+    markRuntimePluginStampPending(dataDir, sessionId, { requireProvenance: true, generation });
+    writeRuntimePluginStamp(dataDir, sessionId, 'a'.repeat(64), { requireProvenance: true, generation });
+    expect(readRuntimePluginStampRecord(dataDir, sessionId)).toMatchObject({
+      fingerprint: 'a'.repeat(64), generation: { id: generation.id, target },
+    });
+
+    const oversized = createRuntimePluginLaunchGeneration(Date.now() + 1, {
+      ...target, socketRoot: `/tmp/${'x'.repeat(300)}`,
+    });
+    expect(() => markRuntimePluginStampPending(dataDir, 'too-large', {
+      requireProvenance: true, generation: oversized,
+    })).toThrow(/256-byte stamp limit/);
+    expect(readRuntimePluginStamp(dataDir, 'too-large')).toBeUndefined();
+
+    // The legacy best-effort plain path remains available and retains a
+    // generation-owned PENDING/clear pair even when its target tuple is omitted.
+    markRuntimePluginStampPending(dataDir, 'plain-large', { generation: oversized });
+    expect(readRuntimePluginStampRecord(dataDir, 'plain-large')?.generation?.id).toBe(oversized.id);
+    writeRuntimePluginStamp(dataDir, 'plain-large', undefined, { generation: oversized });
+    expect(readRuntimePluginStamp(dataDir, 'plain-large')).toBeUndefined();
+  });
+
+  it('recovers a crash-quarantined PENDING stamp before considering legacy warm reattach', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-crash-stamp-'));
+    roots.push(dataDir);
+    const generation = createRuntimePluginLaunchGeneration(100, {
+      backendType: 'tmux', sessionName: 's', socketName: 'private-crash',
+    });
+    markRuntimePluginStampPending(dataDir, 's1', { requireProvenance: true, generation });
+    const leaf = join(dataDir, 'sessions', 's1.runtime-plugin');
+    const quarantine = `${leaf}.update-12345-crash`;
+    // Exact post-rename/pre-publication crash shape: canonical absent, old
+    // provenance survives only in the quarantine name.
+    renameSync(leaf, quarantine);
+    expect(existsSync(leaf)).toBe(false);
+
+    const recovered = readRuntimePluginStampRecord(dataDir, 's1');
+    expect(recovered).toMatchObject({
+      fingerprint: RUNTIME_PLUGIN_STAMP_PENDING,
+      generation: { id: generation.id },
+    });
+    expect(runtimePluginRequiresColdStart(recovered?.fingerprint, undefined, false)).toBe(true);
+    expect(existsSync(leaf)).toBe(true);
+    expect(existsSync(quarantine)).toBe(false);
+  });
+
+  it('keeps a published fingerprint when a crash leaves its superseded quarantine behind', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-crash-published-'));
+    roots.push(dataDir);
+    const generation = createRuntimePluginLaunchGeneration(100, {
+      backendType: 'tmux', sessionName: 's', socketName: 'private-crash',
+    });
+    markRuntimePluginStampPending(dataDir, 's1', { requireProvenance: true, generation });
+    const leaf = join(dataDir, 'sessions', 's1.runtime-plugin');
+    const oldPending = readFileSync(leaf, 'utf8');
+    writeRuntimePluginStamp(dataDir, 's1', 'f'.repeat(64), { requireProvenance: true, generation });
+    const quarantine = `${leaf}.update-12345-crash`;
+    // Post-link/pre-cleanup crash shape: canonical new record + old quarantine.
+    writeFileSync(quarantine, oldPending);
+
+    expect(readRuntimePluginStampRecord(dataDir, 's1')).toMatchObject({
+      fingerprint: 'f'.repeat(64), generation: { id: generation.id },
+    });
+    expect(existsSync(quarantine)).toBe(false);
+  });
+
+  it('never lets crash recovery overwrite or discard a newer concurrent generation', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-recovery-generations-'));
+    roots.push(dataDir);
+    const target: PersistentBackendTarget = { backendType: 'tmux', sessionName: 's', socketName: 'private-race' };
+    const older = createRuntimePluginLaunchGeneration(100, target);
+    const newer = createRuntimePluginLaunchGeneration(200, target);
+    markRuntimePluginStampPending(dataDir, 's1', { requireProvenance: true, generation: older });
+    writeRuntimePluginStamp(dataDir, 's1', 'a'.repeat(64), { requireProvenance: true, generation: older });
+    const leaf = join(dataDir, 'sessions', 's1.runtime-plugin');
+    const olderBody = readFileSync(leaf, 'utf8');
+    markRuntimePluginStampPending(dataDir, 's1', { requireProvenance: true, generation: newer });
+    writeRuntimePluginStamp(dataDir, 's1', 'b'.repeat(64), { requireProvenance: true, generation: newer });
+    const newerBody = readFileSync(leaf, 'utf8');
+    const quarantine = `${leaf}.update-12345-race`;
+
+    // Anomalous older canonical + newer quarantine cannot be reconciled safely.
+    writeFileSync(leaf, olderBody);
+    writeFileSync(quarantine, newerBody);
+    expect(readRuntimePluginStamp(dataDir, 's1')).toBe(RUNTIME_PLUGIN_STAMP_UNREADABLE);
+    expect(readFileSync(leaf, 'utf8')).toBe(olderBody);
+    expect(readFileSync(quarantine, 'utf8')).toBe(newerBody);
+
+    // If the newer canonical wins the lstat/link race, the older quarantine is
+    // discarded and the reader must never roll the fingerprint back to A.
+    writeFileSync(leaf, newerBody);
+    writeFileSync(quarantine, olderBody);
+    expect(readRuntimePluginStampRecord(dataDir, 's1')).toMatchObject({
+      fingerprint: 'b'.repeat(64), generation: { id: newer.id },
+    });
+    expect(existsSync(quarantine)).toBe(false);
+  });
+
+  it('recovers a crash-quarantined retirement tombstone instead of reporting absence', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-crash-tomb-'));
+    roots.push(dataDir);
+    const generation = createRuntimePluginLaunchGeneration(100, {
+      backendType: 'tmux', sessionName: 's', socketName: 'private-crash',
+    });
+    writeRuntimePluginRetirementTombstone(dataDir, 's1', {
+      reason: 'unconfirmed retirement', backendType: 'tmux', generation,
+    });
+    const leaf = join(dataDir, 'runtime-plugin-retirement', 's1.json');
+    const quarantine = `${leaf}.update-12345-crash`;
+    renameSync(leaf, quarantine);
+    expect(existsSync(leaf)).toBe(false);
+
+    expect(readRuntimePluginRetirementRecord(dataDir, 's1')).toMatchObject({
+      reason: 'unconfirmed retirement', generation: { id: generation.id },
+    });
+    expect(existsSync(leaf)).toBe(true);
+    expect(existsSync(quarantine)).toBe(false);
+  });
+
+  it('recovers the initial tombstone temporary when a crash precedes its first hard link', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-crash-tomb-tmp-'));
+    roots.push(dataDir);
+    const generation = createRuntimePluginLaunchGeneration(100, {
+      backendType: 'tmux', sessionName: 's', socketName: 'private-crash',
+    });
+    writeRuntimePluginRetirementTombstone(dataDir, 's1', {
+      reason: 'initial unconfirmed retirement', backendType: 'tmux', generation,
+    });
+    const leaf = join(dataDir, 'runtime-plugin-retirement', 's1.json');
+    const temporary = `${leaf}.tmp-12345-crash`;
+    // No old record exists on the first write, so this crash has a temporary but
+    // no quarantine. Ignoring it would make unconfirmed retirement look absent.
+    renameSync(leaf, temporary);
+    expect(readRuntimePluginRetirementRecord(dataDir, 's1')).toMatchObject({
+      reason: 'initial unconfirmed retirement', generation: { id: generation.id },
+    });
+    expect(existsSync(leaf)).toBe(true);
+    expect(existsSync(temporary)).toBe(false);
+  });
+
+  it('replaces and clears retirement tombstones by generation, preserving newer evidence', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-generation-tomb-'));
+    roots.push(dataDir);
+    const target: PersistentBackendTarget = { backendType: 'tmux', sessionName: 's', socketName: 'private-a' };
+    const first = createRuntimePluginLaunchGeneration(100, target);
+    const second = createRuntimePluginLaunchGeneration(200, target);
+    writeRuntimePluginRetirementTombstone(dataDir, 's1', {
+      reason: 'first failure', backendType: 'tmux', generation: first,
+    });
+    writeRuntimePluginRetirementTombstone(dataDir, 's1', {
+      reason: 'second failure', backendType: 'tmux', generation: second,
+    });
+    expect(readRuntimePluginRetirementRecord(dataDir, 's1')).toMatchObject({
+      reason: 'second failure', generation: { id: second.id, target },
+    });
+
+    expect(() => writeRuntimePluginRetirementTombstone(dataDir, 's1', {
+      reason: 'stale failure', backendType: 'tmux', generation: first,
+    })).toThrow(/stale|newer/);
+    clearRuntimePluginRetirementTombstone(dataDir, 's1', { generation: first });
+    clearRuntimePluginRetirementTombstone(dataDir, 's1');
+    expect(readRuntimePluginRetirementRecord(dataDir, 's1')).toMatchObject({
+      reason: 'second failure', generation: { id: second.id },
+    });
+    clearRuntimePluginRetirementTombstone(dataDir, 's1', { generation: second });
+    expect(readRuntimePluginRetirementRecord(dataDir, 's1')).toBeUndefined();
+  });
+
+  it('consumes a successful replacement tombstone only for the same exact older target', () => {
+    const target: PersistentBackendTarget = {
+      backendType: 'tmux', sessionName: 's', socketName: 'private-a', socketRoot: '/tmp/a',
+    };
+    const generation = createRuntimePluginLaunchGeneration(100, target);
+    const evidence = {
+      sessionId: 's', reason: 'unconfirmed', createdAt: new Date(100).toISOString(), generation,
+    };
+    expect(runtimePluginRetirementGenerationToClear(evidence, target, 200)).toEqual(generation);
+    expect(runtimePluginRetirementGenerationToClear(evidence, {
+      backendType: 'tmux', sessionName: 's', socketName: 'private-b', socketRoot: '/tmp/a',
+    }, 200)).toBeUndefined();
+    expect(runtimePluginRetirementGenerationToClear(evidence, target, 100)).toBeUndefined();
+    expect(runtimePluginRetirementGenerationToClear({ unreadable: true }, target, 200)).toBeUndefined();
+
+    const herdrA: PersistentBackendTarget = { backendType: 'herdr', sessionName: 'grid', agentName: 'agent-a' };
+    const herdrB: PersistentBackendTarget = { backendType: 'herdr', sessionName: 'grid', agentName: 'agent-b' };
+    expect(runtimePluginTargetKey(herdrA)).not.toBe(runtimePluginTargetKey(herdrB));
+  });
+
+  it('never uses target fallback when a creation-retirement hook is present but false or throwing', () => {
+    for (const mode of ['false', 'throw'] as const) {
+      let targetKills = 0;
+      let probes = 0;
+      const result = retireRuntimePluginFreshPane({
+        retireCreated: () => {
+          if (mode === 'throw') throw new Error('ambiguous retirement');
+          return false;
+        },
+        killTarget: () => { targetKills++; },
+        probe: () => { probes++; return 'exists'; },
+      });
+      expect(result).toEqual({ confirmed: false, creationHookPresent: true, probe: 'exists' });
+      expect(targetKills).toBe(0);
+      expect(probes).toBe(1);
+    }
+
+    let fallbackKills = 0;
+    expect(retireRuntimePluginFreshPane({
+      killTarget: () => { fallbackKills++; },
+      probe: () => 'missing',
+    })).toEqual({ confirmed: true, creationHookPresent: false, probe: 'missing' });
+    expect(fallbackKills).toBe(1);
+  });
+
+  it('settles post-PENDING failures only for the current pre-finalize generation', () => {
+    let retirements = 0;
+    let tombstones = 0;
+    const retire = () => { retirements++; return { confirmed: false }; };
+    const writeTombstone = () => { tombstones++; };
+
+    expect(settleRuntimePluginLaunchFailure({
+      generationCurrent: true, pendingWritten: false, finalized: false, retire, writeTombstone,
+    })).toEqual({ attempted: false });
+    expect(settleRuntimePluginLaunchFailure({
+      generationCurrent: true, pendingWritten: true, finalized: true, retire, writeTombstone,
+    })).toEqual({ attempted: false });
+    expect(settleRuntimePluginLaunchFailure({
+      generationCurrent: false, pendingWritten: true, finalized: false, retire, writeTombstone,
+    })).toEqual({ attempted: false });
+    expect(retirements).toBe(0);
+    expect(tombstones).toBe(0);
+
+    // This is the common path for spawn/EEXIST, receipt-write, env-policy-write,
+    // and final-fingerprint failures: all are post-PENDING/pre-finalize errors.
+    expect(settleRuntimePluginLaunchFailure({
+      generationCurrent: true, pendingWritten: true, finalized: false, retire, writeTombstone,
+    })).toEqual({ attempted: true, confirmed: false, tombstoneRecorded: true });
+    expect(retirements).toBe(1);
+    expect(tombstones).toBe(1);
+
+    let tombstoneErrors = 0;
+    expect(settleRuntimePluginLaunchFailure({
+      generationCurrent: true,
+      pendingWritten: true,
+      finalized: false,
+      retire,
+      writeTombstone: () => { throw new Error('disk full'); },
+      onTombstoneError: () => { tombstoneErrors++; },
+    })).toEqual({ attempted: true, confirmed: false, tombstoneRecorded: false });
+    expect(tombstoneErrors).toBe(1);
   });
 
   it('distinguishes a missing sessions parent from a missing stamp leaf', () => {
@@ -642,14 +971,16 @@ describe('runtime plugin persistent-pane stamp', () => {
     expect(existsSync(join(oldSessions, 's.runtime-plugin'))).toBe(true);
   });
 
-  it('does not leak a temp file when the atomic rename fails on a directory leaf', () => {
-    // P3-1 (independent adversarial review): a directory at the leaf makes
-    // renameSync fail EISDIR; the unique tmp file must be removed.
+  it('self-heals a directory leaf without leaving temporary publication files', () => {
+    // The quarantine transition moves an abnormal directory aside and publishes
+    // with a no-clobber hard link; both its temporary names must be cleaned up.
     const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-tmp-leak-'));
     roots.push(dataDir);
     mkdirSync(join(dataDir, 'sessions', 's1.runtime-plugin'), { recursive: true });
-    expect(() => writeRuntimePluginStamp(dataDir, 's1', 'fp')).toThrow();
-    const leftover = readdirSync(join(dataDir, 'sessions')).filter((n) => n.startsWith('s1.runtime-plugin.tmp-'));
+    writeRuntimePluginStamp(dataDir, 's1', 'fp');
+    expect(readRuntimePluginStamp(dataDir, 's1')).toBe('fp');
+    const leftover = readdirSync(join(dataDir, 'sessions')).filter((n) =>
+      n.startsWith('s1.runtime-plugin.tmp-') || n.startsWith('s1.runtime-plugin.update-'));
     expect(leftover).toEqual([]);
   });
 
