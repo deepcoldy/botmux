@@ -474,6 +474,7 @@ export interface AgentSay {
 export interface InsightReaderOptions {
   promptMax?: number;
   maxTranscriptBytes?: number;
+  writableTreeRoot?: string;
 }
 
 export const INSIGHT_PHASES: InsightPhase[] = ['research', 'edit', 'run', 'delegate', 'discuss'];

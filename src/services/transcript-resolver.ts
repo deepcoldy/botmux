@@ -556,10 +556,16 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
   // transcript for a scratch session (it belongs to a different state).
   const svMappings = sessionScratchMappings(q);
   const v = (hostPath: string): string => scratchViewPath(svMappings, hostPath);
+  const withWritableRoot = (path: string | null, kind: TranscriptKind): ResolvedTranscriptPath | null => {
+    if (!path) return null;
+    const writableTreeRoot = claudeWritableTreeRoot(path, svMappings, q.larkAppId);
+    if (writableTreeRoot && noFollowRegularFileMtime(writableTreeRoot, path) === null) return null;
+    return { path, kind, ...(writableTreeRoot ? { writableTreeRoot } : {}) };
+  };
   switch (q.cliId) {
     case 'minimax': {
       const path = join(v(minimaxDataDirForBot(q.larkAppId)), 'v2', 'sqlite', 'runtime-state.sqlite');
-      return existsSync(path) ? { path, kind: 'minimax' } : null;
+      return existsSync(path) ? withWritableRoot(path, 'minimax') : null;
     }
     case 'atomcode': {
       const nativeId = normalizeAtomcodeNativeSessionId(q.cliSessionId);
@@ -671,28 +677,26 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
       const scratchCwd = svMappings && q.cwd ? v(q.cwd) : q.cwd;
       const sq: TranscriptPathQuery = scratchCwd === q.cwd ? q : { ...q, cwd: scratchCwd };
       const path = svMappings
-        ? (scratchCwd ? getClaudeSessionJsonlPath(sid, scratchCwd, homeRoot) : null)
+        ? (scratchCwd ? getClaudeSessionJsonlPath(sid, scratchCwd, homeRoot, { noFollow: true }) : null)
         : claudeJsonlWithBotHomeFallback(sid, sq, dataRoot);
-      if (!path) return null;
-      const writableTreeRoot = claudeWritableTreeRoot(path, svMappings, q.larkAppId);
-      return { path, kind: 'claude', ...(writableTreeRoot ? { writableTreeRoot } : {}) };
+      return withWritableRoot(path, 'claude');
     }
     case 'aiden': {
       const homeRoot = v(join(homedir(), '.claude'));
       const scratchCwd = svMappings && q.cwd ? v(q.cwd) : q.cwd;
       const sq: TranscriptPathQuery = scratchCwd === q.cwd ? q : { ...q, cwd: scratchCwd };
       const path = svMappings
-        ? (scratchCwd ? getClaudeSessionJsonlPath(sid, scratchCwd, homeRoot) : null)
+        ? (scratchCwd ? getClaudeSessionJsonlPath(sid, scratchCwd, homeRoot, { noFollow: true }) : null)
         : claudeJsonlWithBotHomeFallback(sid, sq, join(homedir(), '.claude'));
-      return path ? { path, kind: 'claude' } : null;
+      return withWritableRoot(path, 'claude');
     }
     case 'seed':
     case 'relay': {
       const scratchCwd = svMappings && q.cwd ? v(q.cwd) : q.cwd;
       const path = svMappings
-        ? (scratchCwd ? getClaudeSessionJsonlPath(sid, scratchCwd, v(claudeForkDataDir(q.cliId))) : null)
+        ? (scratchCwd ? getClaudeSessionJsonlPath(sid, scratchCwd, v(claudeForkDataDir(q.cliId)), { noFollow: true }) : null)
         : claudeJsonlWithBotHomeFallback(sid, q, claudeForkDataDir(q.cliId));
-      return path ? { path, kind: 'claude' } : null;
+      return withWritableRoot(path, 'claude');
     }
     case 'codex': {
       const session = getSession(q.sessionId);
@@ -702,17 +706,17 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
       const binding = session ? effectiveCodexInstanceBinding(rawBinding, session) : rawBinding;
       if (binding) {
         const path = codexRolloutInHome(q, binding.codexHome, binding.source !== 'legacy');
-        return path ? { path, kind: 'codex' } : null;
+        return withWritableRoot(path, 'codex');
       }
       if (frozenHome) {
         const path = codexRolloutInHome(q, frozenHome, false);
-        return path ? { path, kind: 'codex' } : null;
+        return withWritableRoot(path, 'codex');
       }
       // Resolve on every call: CODEX_HOME is intentionally dynamic, and the
       // absolute path is part of the cache key so changing it cannot reuse a
       // rollout discovered under a previous root.
       const globalCodexHome = resolve(configuredCodexHome());
-      const globalPath = codexRolloutInHome(q, svMappings ? v(globalCodexHome) : globalCodexHome, false);
+      const globalPath = codexRolloutInHome(q, svMappings ? v(globalCodexHome) : globalCodexHome, Boolean(svMappings));
       // Scratch uses the NATIVE codex home (no BOT_HOME redirect); scanning a
       // host-real BOT_HOME could only surface a stale rollout, so skip it.
       const botHomeDir = svMappings ? null : botHomeCliDataDir(q.larkAppId, 'codex');
@@ -731,16 +735,16 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
           ? noFollowRegularFileMtime(resolvedBotHomeDir, candidate)
           : null,
       );
-      return path ? { path, kind: 'codex' } : null;
+      return withWritableRoot(path, 'codex');
     }
     case 'coco': {
       const found = cocoEventsPathForSession(sid);
       const path = found ? v(found) : null;
-      return path ? { path, kind: 'coco' } : null;
+      return withWritableRoot(path, 'coco');
     }
     case 'cursor': {
       const path = cachedTranscriptPathLookup(`cursor:${sid}`, null, () => foundWrap(findCursorTranscriptByChatId(sid), v), { retryMiss: q.fresh });
-      return path ? { path, kind: 'cursor' } : null;
+      return withWritableRoot(path, 'cursor');
     }
     case 'traex': {
       const path = cachedTranscriptPathLookup(`traex:${q.sessionId}:${q.cliSessionId ?? ''}:${q.traeHome ?? ''}`, null, () => {
@@ -751,7 +755,7 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
         const rollout = findTraexRolloutBySessionId(traexSid, q.traeHome && v(q.traeHome));
         return q.traeHome ? rollout ?? null : foundWrap(rollout, v);
       }, { retryMiss: q.fresh, refreshHit: q.fresh });
-      return path ? { path, kind: 'traex' } : null;
+      return withWritableRoot(path, 'traex');
     }
     case 'grok': {
       const path = cachedTranscriptPathLookup(
@@ -760,7 +764,7 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
         () => foundWrap(findGrokUpdatesBySessionId(sid, q.cwd), v),
         { retryMiss: q.fresh },
       );
-      return path ? { path, kind: 'grok' } : null;
+      return withWritableRoot(path, 'grok');
     }
     case 'kimi': {
       // Kimi mints its own `session_<uuid>` ids. Without a persisted one, the
@@ -786,13 +790,13 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
           : findKimiWireForBotmuxSession(q.sessionId, q.cwd, { env: kimiEnv }), v),
         { retryMiss: q.fresh, refreshHit: q.fresh },
       );
-      return path ? { path, kind: 'kimi' } : null;
+      return withWritableRoot(path, 'kimi');
     }
     case 'pi': {
       const nativeDir = piPreviousTranscriptDir(config.session.dataDir, q.sessionId);
       const path = cachedTranscriptPathLookup(`pi:${sid}:${q.cwd ?? ''}:${nativeDir ?? ''}`, null,
         () => foundWrap(findPiTranscriptBySessionId(sid, q.cwd, undefined, nativeDir), v), { retryMiss: q.fresh });
-      return path ? { path, kind: 'pi' } : null;
+      return withWritableRoot(path, 'pi');
     }
     case 'antigravity': {
       // The conversation id is interpolated into the brain path; the helper
@@ -803,7 +807,7 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
       const p = resolveAntigravityTranscriptPath(q.cliSessionId, {
         brainDir: join(antigravitySessionStateDir(q.sessionId, undefined, v), 'brain'), mapPath: v,
       });
-      return p ? { path: p, kind: 'antigravity' } : null;
+      return withWritableRoot(p, 'antigravity');
     }
     default:
       return null;
