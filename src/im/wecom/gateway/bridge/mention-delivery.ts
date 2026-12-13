@@ -215,7 +215,7 @@ async function tellUntaken(bridge: WecomBridge, task: Task): Promise<void> {
           intent.noticeSent = true;
         }
       },
-      send: () => text ? bridge.options.transport.send(bridge.recipient(task), text) : Promise.resolve(),
+      send: () => text ? bridge.sendToTask(task, text) : Promise.resolve(),
       onFailure: 'ignore',
     });
   }

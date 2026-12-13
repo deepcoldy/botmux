@@ -1,7 +1,7 @@
 import './helpers/require-fenced-data-dir.js';
 import { createHash } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -64,7 +64,7 @@ async function fixture(remote = false, wrap?: (native: typeof fetch) => typeof f
   const g = await port.reserve(p); await port.createIntent(g);
   return { port, p, g, external };
 }
-beforeEach(() => { dataDir = mkdtempSync(join(tmpdir(), 'rollback-rollback-')); oldConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE; const global = join(dataDir, 'global.json'); writeFileSync(global, '{}'); process.env.BOTMUX_GLOBAL_CONFIG_FILE = global; invalidateGlobalConfigCache(); child = undefined; childExit = undefined; db = undefined; });
+beforeEach(() => { dataDir = realpathSync(mkdtempSync(join(tmpdir(), 'rollback-rollback-'))); oldConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE; const global = join(dataDir, 'global.json'); writeFileSync(global, '{}'); process.env.BOTMUX_GLOBAL_CONFIG_FILE = global; invalidateGlobalConfigCache(); child = undefined; childExit = undefined; db = undefined; });
 afterEach(async () => { db?.close(); if (child?.connected) child.send({ kind: 'stop' }); if (childExit) { const code = await Promise.race([childExit, sleep(5000).then(() => 'timeout')]); if (code === 'timeout') { child?.kill('SIGKILL'); await childExit; throw new Error('owned receiver cleanup timeout'); } expect(code).toBe(0); } if (oldConfig === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE; else process.env.BOTMUX_GLOBAL_CONFIG_FILE = oldConfig; invalidateGlobalConfigCache(); rmSync(dataDir, { recursive: true, force: true }); });
 describe('exact unexecuted rollback through real local and signed native receivers', () => {
   for (const status of ['present', 'unknown'] as const) it(`NOABSENCE-remote-${status}: receiver conserves actual external ownership`, async () => {

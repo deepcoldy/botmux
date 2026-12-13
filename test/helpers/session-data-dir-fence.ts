@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, beforeEach } from 'vitest';
 
@@ -14,7 +14,12 @@ import { afterAll, beforeEach } from 'vitest';
  */
 export function installSessionDataDirFence(parentRoot: string, prefix: string): { fileRoot: string; dataDir: string } {
   const inheritedDataDir = process.env.SESSION_DATA_DIR;
-  const fileRoot = mkdtempSync(join(parentRoot, prefix));
+  // Canonicalize the root: TMPDIR may itself contain a symlink component
+  // (macOS /var -> /private/var). Capacity receivers compare
+  // realpathSync(attemptDir) against the literal path, and child probes
+  // compare paths against SESSION_DATA_DIR, so a non-canonical fence root
+  // makes every directory derived from it fail those equal-form checks.
+  const fileRoot = realpathSync(mkdtempSync(join(parentRoot, prefix)));
   const dataDir = join(fileRoot, 'data');
   mkdirSync(dataDir);
 

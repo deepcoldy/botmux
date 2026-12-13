@@ -1396,13 +1396,15 @@ describe('launch provenance', () => {
     const worker = ds.worker as any;
     let releaseOld!: () => void;
     let capturedOld!: () => void;
+    let oldCaptureSettled!: () => void;
     const gate = new Promise<void>(resolve => { releaseOld = resolve; });
     const captured = new Promise<void>(resolve => { capturedOld = resolve; });
+    const oldSettled = new Promise<void>(resolve => { oldCaptureSettled = resolve; });
     const capture = snapshotModule.captureTraexReleaseIdentity;
     let first = true;
     const spy = vi.spyOn(snapshotModule, 'captureTraexReleaseIdentity').mockImplementation(async (...args) => {
       const content = await capture(...args);
-      if (first) { first = false; capturedOld(); await gate; }
+      if (first) { first = false; capturedOld(); await gate; oldCaptureSettled(); }
       return content;
     });
     try {
@@ -1410,14 +1412,34 @@ describe('launch provenance', () => {
       await captured;
       for (let n = 0; n < 5; n++) expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(0);
       expect(spy).toHaveBeenCalledTimes(1);
-      const releaseB = join(f.entry, '..', 'release-b');
-      for (const leaf of ['traex', 'traex-code-mode-host', 'trae-installation.json']) copyFileSync(join(f.releaseA, leaf), join(releaseB, leaf));
+      const releaseB = dirname(f.install.path);
+      // The rewrite MUST advance traexReleaseSignature (dev:ino:size:mtimeNs),
+      // otherwise observeReattachedTraexSnapshot reuses the gated first check
+      // and never starts the second capture, deadlocking finishSnapshotContentCheck.
+      // A plain in-place copyFileSync keeps the inode and, on coarse timestamp
+      // clocks (HZ=250 -> ~4ms buckets), can keep the same mtimeNs when the
+      // overwrite lands in the same tick; releaseA/releaseB are also exactly
+      // size-equal. Publish each file via temp file + rename instead: the
+      // replacement inode is fresh deterministically, matching the atomic
+      // publish layout of real release updaters.
+      const signatureBeforeRewrite = snapshotModule.traexReleaseSignature(releaseB, join(releaseB, 'traex'));
+      for (const leaf of ['traex', 'traex-code-mode-host', 'trae-installation.json']) {
+        const target = join(releaseB, leaf);
+        const temporary = `${target}.bm5083-tmp-${process.pid}-${Math.random().toString(36).slice(2)}`;
+        copyFileSync(join(f.releaseA, leaf), temporary);
+        renameSync(temporary, target);
+      }
+      const signatureAfterRewrite = snapshotModule.traexReleaseSignature(releaseB, join(releaseB, 'traex'));
+      expect(signatureAfterRewrite).not.toBe(signatureBeforeRewrite);
       expect(observeTraexInstall(ds, 'traex').state).toBe('unknown');
       await finishSnapshotContentCheck(ds);
       expect(observeTraexInstall(ds, 'traex').state).toBe('current');
       expect(spy).toHaveBeenCalledTimes(2);
       releaseOld();
-      await new Promise(resolve => setTimeout(resolve, 10));
+      // Deterministically flush the obsolete capture and its completion
+      // continuation before asserting it could not publish over the new check.
+      await oldSettled;
+      await new Promise(resolve => setImmediate(resolve));
       for (let n = 0; n < 4; n++) {
         expect(observeTraexInstall(ds, 'traex').state).toBe('current');
         expect(sweepTraexInstallChanges([ds], { cliId: 'traex' }, Date.now() + n * 60000)).toBe(0);

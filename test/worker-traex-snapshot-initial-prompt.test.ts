@@ -1,4 +1,4 @@
-import { dirname, isAbsolute, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { appendFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -31,7 +31,7 @@ import {
 import { spawnHasStartupWork } from '../src/core/initial-native-rename.js';
 import { shouldSkipScratchResumeProbe } from '../src/services/atomcode-sessions.js';
 import { withCodexAppContext } from '../src/utils/codex-app-context.js';
-import { applyOncallTraceDirEnv } from '../src/utils/child-env.js';
+import { applyOncallBytedcliTraceBinEnv, applyOncallTraceDirEnv, ONCALL_BYTEDCLI_TRACE_BIN_ENV } from '../src/utils/child-env.js';
 import type { CodexAppTurnInput } from '../src/types.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
@@ -181,9 +181,10 @@ async function runRealSpawnBody(opts: {
   promptCodexAppInput?: CodexAppTurnInput;
   turnId?: string;
   willReattachPersistent?: boolean;
+  traceBytedcli?: 'ordinary' | 'trigger';
 }) {
   const createdOverrides: Array<string | undefined> = [];
-  const buildArgsCalls: Array<{ initialPrompt?: string }> = [];
+  const buildArgsCalls: Array<{ initialPrompt?: string; path?: string; shellSubprocessEnv?: Record<string, string> }> = [];
   const observedCodexRpcEligibleOverrides: Array<string | undefined> = [];
   const noop = () => {};
 
@@ -191,8 +192,8 @@ async function runRealSpawnBody(opts: {
     id: 'traex',
     resolvedBin: override ?? '/opt/traex/current/traex',
     passesInitialPromptViaArgs: false,
-    buildArgs: (ctx: { initialPrompt?: string }) => {
-      buildArgsCalls.push({ initialPrompt: ctx.initialPrompt });
+    buildArgs: (ctx: { initialPrompt?: string; env?: NodeJS.ProcessEnv; shellSubprocessEnv?: Record<string, string> }) => {
+      buildArgsCalls.push({ initialPrompt: ctx.initialPrompt, path: ctx.env?.PATH, shellSubprocessEnv: ctx.shellSubprocessEnv });
       throw new Error(STOP_AFTER_BUILD_ARGS);
     },
   });
@@ -212,6 +213,10 @@ async function runRealSpawnBody(opts: {
     resume: false,
     larkAppId: 'app-traex',
     larkAppSecret: '',
+    ...(opts.traceBytedcli ? {
+      oncallTraceBytedcli: true, oncallTraceDir: '/fixture/trace',
+      ...(opts.traceBytedcli === 'trigger' ? { triggerEnv: { PATH: '/fixture/bytedcli:/usr/bin' } } : {}),
+    } : {}),
   };
 
   const h = buildInitHandlerHarness({
@@ -320,7 +325,7 @@ async function runRealSpawnBody(opts: {
     decideBackendGate: () => ({ action: 'proceed' }),
     localSandboxApplies: () => true,
     resolveLocalSandboxMode: () => 'off',
-    resolveSpawnNetworkShape: () => ({ mode: 'host' }),
+    resolveSpawnNetworkShape: () => ({ mode: 'host', loopbackShared: opts.traceBytedcli !== undefined }),
     autoWorktreeFallbackSandboxError: () => undefined,
     backendSandboxCompatibilityError: () => undefined,
     evaluateCredentialOnlyIsolationGate: () => ({ required: false, mode: 'none' }),
@@ -352,7 +357,7 @@ async function runRealSpawnBody(opts: {
     shouldColdStartCodexAppReattach: () => false,
     isRemoteBackendType: () => false,
     resolveCommandEntry: (entry: string) => entry,
-    botInjectedEnv: () => ({}),
+    botInjectedEnv: (env: Record<string, string> = {}) => opts.traceBytedcli ? env : {},
     readProcessStartIdentity: () => undefined,
     isTraexProcess: () => false,
     resolveInstallIdentity: () => undefined,
@@ -409,8 +414,12 @@ async function runRealSpawnBody(opts: {
         diagnostics: [],
       };
     }),
+    delimiter,
+    applyOncallBytedcliTraceBinEnv,
+    sessionBytedcliTracePath: (_cfg: unknown, env: NodeJS.ProcessEnv) => '/fixture/trace:' + env.PATH,
   });
 
+  h.scope.applySpawnOncallBytedcliTracePath = loadWorkerFunction('applySpawnOncallBytedcliTracePath', h.scope);
   const sharedSpawnBody = loadWorkerFunction<(cfg: any, spawnOpts?: any) => Promise<any>>('spawnCliBody', h.scope);
   const sharedRefresh = loadWorkerFunction<(cfg: any, adapter: any, preserve?: boolean) => void>('refreshCliPluginGeneration', h.scope);
   h.scope.prepareCliPluginGenerationAndGateway = async (cfg: any, adapter: any, preserve?: boolean) => {
@@ -441,6 +450,22 @@ async function runRealSpawnBody(opts: {
     observedCodexRpcEligibleOverrides,
   };
 }
+
+it('injects the trace locator before buildArgs serializes tool-shell env', async () => {
+  const result = await runRealSpawnBody({ initialPrompt: 'trace this turn', traceBytedcli: 'trigger' });
+  expect(result.buildArgsCalls).toHaveLength(1);
+  expect(result.buildArgsCalls[0]!.shellSubprocessEnv?.[ONCALL_BYTEDCLI_TRACE_BIN_ENV]).toBe('/fixture/trace');
+});
+
+it('keeps the real base PATH when neither bot nor trigger overrides PATH', async () => {
+  const result = await runRealSpawnBody({ initialPrompt: 'trace ordinary turn', traceBytedcli: 'ordinary' });
+  expect(result.buildArgsCalls).toHaveLength(1);
+  const path = result.buildArgsCalls[0]!.path;
+  expect(path).toBeDefined();
+  expect(path).not.toBe('/fixture/trace:');
+  expect(path!.startsWith('/fixture/trace:')).toBe(true);
+  expect(path!.split(delimiter)).toContain('/usr/bin');
+});
 
 describe('pure initial prompt delivery helpers', () => {
   it('routes non-argv adapters directly to queuedContent even when defer is false', () => {
@@ -536,7 +561,7 @@ describe('TraeX direct PTY initial prompt', () => {
     expect(result.initMsg.cliPathOverride).toBe(configuredPath);
     expect(result.scope.lastInitConfig.cliPathOverride).toBe(configuredPath);
     expect(result.observedCodexRpcEligibleOverrides).toContain(configuredPath);
-    expect(result.buildArgsCalls).toEqual([{ initialPrompt: undefined }]);
+    expect(result.buildArgsCalls).toMatchObject([{ initialPrompt: undefined }]);
     expect(result.pendingMessages).toHaveLength(1);
     expect(result.pendingMessages[0].content).toBe(`请帮我排查线上问题
 
@@ -558,7 +583,7 @@ ${SKILL_CATALOG}`);
     });
 
     expect(result.scope.lastSpawnDeferInitialPrompt).toBe(true);
-    expect(result.buildArgsCalls).toEqual([{ initialPrompt: undefined }]);
+    expect(result.buildArgsCalls).toMatchObject([{ initialPrompt: undefined }]);
     expect(result.pendingMessages).toHaveLength(1);
     expect(result.pendingMessages[0]).toMatchObject({
       content: `每日巡检任务\n\n${SKILL_CATALOG}`,
@@ -578,7 +603,7 @@ ${SKILL_CATALOG}`);
     expect(result.scope.deferredPluginSkillCatalog).toBe(SKILL_CATALOG);
     expect(result.scope.deferredPluginSkillCatalogFingerprint).toBe('fp-traex-1');
     expect(result.scope.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
-    expect(result.buildArgsCalls).toEqual([{ initialPrompt: undefined }]);
+    expect(result.buildArgsCalls).toMatchObject([{ initialPrompt: undefined }]);
   });
 
   it('keeps persistent reattach skipping plugin generation and preserving original opening prompt', async () => {

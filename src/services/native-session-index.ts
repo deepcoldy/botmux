@@ -89,13 +89,18 @@ export function watchNativeSessionIndex(
   // Zero is a real live baseline when the index was absent/empty at arm time;
   // only the explicitly requested full-history recovery scan uses title match.
   const mode = fromByte === 0 ? 'historical' : 'live';
+  let confirmedThread: string | undefined;
   return () => {
     // Identity can be proven AFTER a persistent reattach armed this probe.
     // Keep the original baseline so the valid receipt written meanwhile still
     // counts; while no id is proven, no record can release input.
-    const sessionId = getSessionId();
-    return sessionId?.trim()
-      ? nativeSessionIndexNamedSince(path, baseline, title, sessionId, mode)
-      : false;
+    const sessionId = getSessionId()?.toLowerCase();
+    if (!sessionId?.trim()) return false;
+    // Rotation or unrelated appends can push a confirmed rename out of the
+    // bounded history scan. Keep that proof for this watcher and thread only.
+    if (sessionId === confirmedThread) return true;
+    const recorded = nativeSessionIndexNamedSince(path, baseline, title, sessionId, mode);
+    if (recorded && mode === 'historical') confirmedThread = sessionId;
+    return recorded;
   };
 }

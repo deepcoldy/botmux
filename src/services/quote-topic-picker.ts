@@ -22,7 +22,8 @@
  *   • A flat top-level message has neither.
  * So the group key is `thread_id ?? root_id`, and messages with neither are
  * top-level chatter that belongs to no 话题 — excluded, since there is nothing
- * to "pick".
+ * to "pick". The one exception is a 普通群 chain head: it also has neither, and
+ * is attached to its chain afterwards as the opening message.
  *
  * NOTE on counts: the chat container returns only a 话题's ROOT message, never
  * its replies (confirmed live: a 46-message page held 8 `thread_id` messages
@@ -143,6 +144,15 @@ export function groupChatMessagesIntoTopics(
     const isRoot = containerKind === 'thread' ? !rootId : m?.message_id === containerId;
     if (isRoot) b.rootMsg = m;
   }
+  // A 普通群 chain head carries neither field, exactly like flat chatter, so the
+  // loop above skips it and the chain was titled from a reply — for a mention
+  // the bot answered, the bot's own bubble. Attach it only as the chain's
+  // opening message: which chains are listed is still decided by the replies.
+  // Only a chain head's own id can be a bucket key (a 话题 is keyed by omt_).
+  for (const m of rawMessages) {
+    const b = buckets.get(m?.message_id);
+    if (b) b.rootMsg = m;
+  }
 
   const entries: QuoteTopicEntry[] = [];
   for (const b of buckets.values()) {
@@ -160,7 +170,7 @@ export function groupChatMessagesIntoTopics(
     // same useless "[图片]请升级至最新版本客户端", so the picker would show
     // several identical rows the user cannot tell apart.
     const rootIsBotCard = b.rootMsg?.sender?.sender_type === 'app' && b.rootMsg?.msg_type === 'interactive';
-    const titleMsg = (rootIsBotCard ? b.oldestHumanMsg : b.rootMsg)
+    const titleMsg = (rootIsBotCard ? b.oldestHumanMsg ?? b.oldestMsg : b.rootMsg)
       ?? b.rootMsg ?? b.oldestHumanMsg ?? b.oldestMsg;
     if (!titleMsg) continue;
     const parsed = parseApiMessage(titleMsg);

@@ -9,11 +9,13 @@ import { readProcessStartIdentity } from '../utils/process-identity.js';
 import { attestInternalTaskWorkerExecution, internalTaskExecutionPrincipal, INTERNAL_TASK_AUTHORITY_SCHEMA, isInternalTaskAuthorityContext, type InternalTaskAuthorityContext, type InternalTaskExecutor } from '../services/internal-task-authority.js';
 import { parseAgentAliases, parseAlias, type ConnectorAgent } from './agent-template-selector.js';
 import { INTERNAL_TASK_CONTROL_ROUTE, type InternalTaskCaller } from './internal-task-control.js';
+import { LOCAL_SIGNAL_ROUTE, type createInternalSignalReceiver } from '../services/internal-task-local-signal.js';
 import { ensurePlaybookSkill, inspectPlaybookSkill } from '../services/oncall-improvement/playbook-skill.js';
 import { resolveEntryAgent, validateEntryAgent } from './resolve-entry-agent.js';
 import { getOncallImprovementRuntime, saveOncallImprovementConfig } from '../services/oncall-improvement/runtime.js';
 import { SensitiveTargetContentError } from '../services/oncall-improvement/analyzer.js';
 import { normalizeOncallSelfImprovementConfig } from '../services/oncall-improvement/policy.js';
+import { requireInternalTaskLocalBot } from '../services/internal-task-local-bot.js';
 import { getStrictOwnerOpenId, ownerUnionIdVerdict } from '../bot-registry.js';
 import { modelRemovalObservation, shouldInterruptRemovedModel, type ModelRemovalTarget } from './model-removal-interrupt.js';
 import { turnResultBinding, observeTurnResultDelivery } from './turn-result-session.js';
@@ -43,6 +45,7 @@ import {
 import {
   awaitNativeGatewaySend,
   enqueueNativeGatewaySend,
+  isValidNativeGatewaySendOutcome,
   pendingNativeGatewaySends,
   settleNativeGatewaySend,
 } from './native-gateway-sends.js';
@@ -239,7 +242,12 @@ import {
 import { GROUP_SEND_BODY_MAX_BYTES, parseGroupSendBody, readRequestBoundGroupMessage, sendRequestBoundGroupMessage, sendRequestBoundMessage, type GroupSendInput } from '../services/request-bound-group-send.js';
 import { createGroupWithBots, transferGroupOwner } from '../services/group-creator.js';
 import * as oncallStore from '../services/oncall-store.js';
-import { validateOncallTraceDir } from '../services/oncall-trace.js';
+import { readOncallTraces } from '../services/oncall-trace-view.js';
+import { traceReportRequest } from '../services/oncall-trace-report.js';
+import { captureOncallBytedcliTrace, validateOncallTraceDir } from '../services/oncall-trace.js';
+import { ONCALL_BYTEDCLI_TRACE_ROUTE, parseBytedcliTrace } from '../services/oncall-trace-bytedcli.js';
+import { maxArtifactBytes } from '../services/oncall-trace-artifact.js';
+import { ProtectedResultStore } from '../services/protected-result-store.js';
 import * as brandStore from '../services/brand-store.js';
 import * as sandboxStore from '../services/sandbox-store.js';
 import { findForbiddenReadWritePaths, findReadOnlyLauncherMountCovers } from '../services/sandbox-path-guard.js';
@@ -442,7 +450,7 @@ import {
 import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, clearPromptInjectionResumeForExternalSuspend, killWorker, requestSessionRestart, isSessionRestartInFlight, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, refreshStreamingCardUsage, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, hasUnacceptedCliInput, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession } from './worker-pool.js';
 import { dismissSessionGroup, type DismissResult } from './dismiss-command.js';
 import { cleanupDismissWorktrees } from './worktree-cleanup-run.js';
-import { sameMergedTurnGroup } from './turn-absorption-state.js';
+import { absorbedHostForTurn, sameMergedTurnGroup } from './turn-absorption-state.js';
 import {
   awaitReadonlyTaskContinuationUser,
   cancelReadonlyTaskContinuationExplicit,
@@ -644,6 +652,8 @@ import { getAskSnapshot, listPendingAsks, submitAskFromDesktop } from './ask-bro
 import { isHookPermissionAsk, PERMISSION_ALLOW_ALWAYS_KEY, permissionAnswerAllowsAlways } from './ask-hook/types.js';
 import { setBotAutoApprovePermissionRequests } from '../services/permission-auto-approve-store.js';
 import { getGlobalMessageListenerConfig, getGroupMessageListenerMode, getMessageListenerConfig, hasUntrustedPrecheckField, messageListenerConfigFromUpdate, sanitizeMessageListenerUpdate, saveCustomGroupMessageListener, updateGlobalMessageListenerConfig, updateGroupMessageListenerMode, updateMessageListenerConfig, validateMessageListenerUpdate } from '../services/message-listener-store.js';
+import { MESSAGE_LISTENER_CREATOR_HEADER, resolveMessageListenerCreator, retargetMessageListenerExecution,
+  type MessageListenerExecution } from '../services/message-listener-identity.js';
 import { getCommandTriggerConfig, setCommandTriggerChatEnabled, updateCommandTriggerConfig } from '../services/command-trigger-store.js';
 import { reservedCommandKind } from '../services/command-trigger.js';
 import { resolvePassthroughCommands } from './command-handler.js';
@@ -1797,7 +1807,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // 该会话的 rotating per-turn
   // capability 并绑定到 URL 里的 sessionId（同 /api/asks 姿势）——capability 只
   // 证明「我是这个会话当前这一轮的 CLI」，选不了别的会话。
-  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|superagent|task-routing|project-dispatch-policy|continuation|self-continue|dispatch-handoff|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status|auth-check|native-gateway-send)$/.test(pathname)) return true;
+  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|superagent|task-routing|project-dispatch-policy|continuation|self-continue|dispatch-handoff|oncall-trace|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status|auth-check|native-gateway-send)$/.test(pathname)) return true;
   // UserPromptSubmit hook 的 envelope claim：沙箱内 hook 读不到 host secret，
   // 走 body 里的 per-turn capability；handler 内 sessionCliIpcAuth 绑定到 URL 的
   // sessionId + 按 managedTurnOrigin.turnId 权威取（同 /close 姿势）。
@@ -1839,6 +1849,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // capability because those are writable by an unconfined same-UID Agent.
   if (method === 'POST' && pathname === CURRENT_ACTOR_ROUTE) return true;
   if (method === 'POST' && pathname === CURRENT_EXECUTION_ROUTE) return true;
+  if (method === 'POST' && pathname === ONCALL_BYTEDCLI_TRACE_ROUTE) return true;
   if (method === 'POST' && pathname === CURRENT_INTERNAL_TASK_AUTHORITY_ROUTE) return true;
   if (method === 'POST' && pathname === BYTEDCLI_EXEC_ROUTE) return true;
   // Same lineage proof as current-execution; the reply carries identity env
@@ -2189,6 +2200,22 @@ ipcRoute('POST', MANAGED_ORIGIN_ATTEST_ROUTE, async (req, res) => {
 const requestBytedcliBrokers = new WeakMap<IncomingMessage, BytedcliBroker>();
 type InternalTaskControlHandler = (caller: InternalTaskCaller, command: unknown, session: DaemonSession, continuation?: { parentTaskId: string; planRevision: number }) => unknown | Promise<unknown>;
 const internalTaskControlHandlers = new Map<string, InternalTaskControlHandler>();
+const internalSignals = new Map<string, ReturnType<typeof createInternalSignalReceiver>>();
+export function setInternalSignalReceiver(appId: string, receiver: ReturnType<typeof createInternalSignalReceiver>) {
+  internalSignals.set(appId, receiver);
+  return () => { if (internalSignals.get(appId) === receiver) internalSignals.delete(appId); };
+}
+ipcRoute('POST', LOCAL_SIGNAL_ROUTE, async (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, {ok:false});
+  const receive = internalSignals.get(cachedLarkAppId);
+  if (!receive) return jsonRes(res, 404, {ok:false});
+  try {
+    const proof = await receive(req);
+    if (!proof) return jsonRes(res, 403, {ok:false});
+    res.setHeader('x-botmux-signal-proof', proof.signature);
+    res.end(proof.body);
+  } catch { return jsonRes(res, 503, {ok:false}); }
+});
 export function setInternalTaskControlHandler(appId: string, handler: InternalTaskControlHandler): void { internalTaskControlHandlers.set(appId, handler); }
 type InternalTaskReportHandler = (session: DaemonSession, report: unknown) => unknown | Promise<unknown>;
 const internalTaskReportHandlers = new Map<string, InternalTaskReportHandler>();
@@ -2343,6 +2370,40 @@ ipcRoute('POST', CURRENT_INTERNAL_TASK_AUTHORITY_ROUTE, async (req, res) => {
   return jsonRes(res, 200, { schema: CURRENT_INTERNAL_TASK_AUTHORITY_SCHEMA, larkAppId: executor.appId, sessionId,
     turnId: executor.turnId, workerGeneration: executor.workerGeneration,
     ...(authority ? { status: 'internal', authority } : { status: 'ordinary' }) });
+});
+
+// Write-only diagnostic route. The session and destination come from the
+// daemon's live execution proof and its own session store.
+ipcRoute('POST', ONCALL_BYTEDCLI_TRACE_ROUTE, async (req, res) => {
+  const sessionId = req.headers['x-botmux-session'];
+  const refused = { ok: false, error: 'oncall_trace_execution_unverified' };
+  if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 256) return jsonRes(res, 403, refused);
+  const candidate = findActiveBySessionId(sessionId);
+  if (!candidate?.initConfig?.oncallTraceBytedcli || candidate.session.protectedResults
+    || candidate.initConfig.bytedcliContainment || candidate.larkAppId !== cachedLarkAppId) {
+    return jsonRes(res, 403, refused);
+  }
+  let body: unknown, raw: Buffer;
+  try { ({ body, raw } = await readBoundedJsonBodyWithRaw(req, maxArtifactBytes, 1000)); }
+  catch {
+    closeUntrustedRequestAfterResponse(req, res);
+    return jsonRes(res, 400, { ok: false, error: 'invalid_oncall_trace' });
+  }
+  const peer = await resolveProtectedExecutionPeer(req, raw, sessionId, 'oncall-trace-bytedcli', findActiveBySessionId);
+  if (!peer.ok || peer.current?.() === false) return jsonRes(res, 403, refused);
+  const proof = attestCurrentExecutionLoopbackPeer({ sessionId, peer: peer.peer, findSession: findActiveBySessionId });
+  if (!proof || proof.ds !== candidate) return jsonRes(res, 403, refused);
+  const evidence = parseBytedcliTrace(body);
+  if (!evidence) return jsonRes(res, 400, { ok: false, error: 'invalid_oncall_trace' });
+  const session = sessionStore.getSessionFresh(sessionId);
+  if (!session || session.chatId !== candidate.chatId || session.oncallTraceDir !== candidate.session.oncallTraceDir
+    || candidate.session.protectedResults) return jsonRes(res, 403, refused);
+  const accepted = captureOncallBytedcliTrace({
+    bot: getBot(candidate.larkAppId).config, session, evidence, turn: proof,
+    protection: new ProtectedResultStore(config.session.dataDir),
+  });
+  if (!accepted) return jsonRes(res, 409, { ok: false, error: 'oncall_trace_evidence_unavailable' });
+  return jsonRes(res, 200, { ok: true });
 });
 
 ipcRoute('POST', CURRENT_EXECUTION_ROUTE, async (req, res) => {
@@ -2568,7 +2629,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
           && authority?.status === 'verified' && proof?.status === 'verified' && proof.authorityId === authority.authorityId;
       };
       const internal = await resolveInternalToolIdentity({ authority, executor, tool, dataDir: config.session.dataDir,
-        sourceBot: appId => getBot(appId).config, isCurrent: current, requestedAs });
+        sourceBot: appId => requireInternalTaskLocalBot(appId, getBot(executor.appId).config.internalTaskExecution?.hostId ?? ''), isCurrent: current, requestedAs });
       if (internal.kind === 'blocked') {
         if (internal.reason.includes('authorization_required')) {
           if (sessionStore.hasInternalTaskSessionBinding(ds.session) || ds.initConfig?.internalTaskExecution === true)
@@ -3496,6 +3557,29 @@ ipcRoute('POST', '/api/sessions/:sessionId/reply-card-ready', async (req, res, p
   // The CLI persists this with the barrier; absent (older daemon) means the
   // answer card keeps showing progress.
   return jsonRes(res, 200, { ok: true, nativeThinkingVisible: nativeThinkingVisible === true });
+});
+
+ipcRoute('POST', '/api/sessions/:sessionId/oncall-trace', async (req, res, params) => {
+  res.setHeader('cache-control', 'no-store');
+  const body = await readJsonBody<Record<string, unknown>>(req, 48 * 1024).catch(() => undefined);
+  if (!body) return jsonRes(res, 400, { ok: false, error: 'bad_request' });
+  const ds = findActiveBySessionId(params.sessionId);
+  if (!ds || !sessionCliIpcAuth(req, ds, params.sessionId, body).ok || ds.larkAppId !== cachedLarkAppId)
+    return jsonRes(res, 403, { ok: false, error: 'session_required' });
+  try {
+    const bot = getBot(ds.larkAppId).config;
+    const result = await traceReportRequest({ bot, session: ds.session, protection: new ProtectedResultStore(config.session.dataDir),
+      current: () => {
+        const live = findActiveBySessionId(params.sessionId);
+        const fresh = sessionStore.getSessionFresh(params.sessionId);
+        return live === ds && sessionCliIpcAuth(req, live, params.sessionId, body).ok
+          && fresh?.status === 'active' && !fresh.protectedResults && fresh.oncallTraceDir === ds.session.oncallTraceDir
+          && getBot(ds.larkAppId).config === bot;
+      },
+    }, body);
+    if (result) return jsonRes(res, result.ok ? 200 : 400, result);
+  } catch { /* Invalid archive or revoked access. */ }
+  return jsonRes(res, 403, { ok: false, error: 'trace_unavailable' });
 });
 
 /** Session-bound single-message delivery through the primary durable outbox.
@@ -6357,7 +6441,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
           && proof?.status === 'verified' && proof.authorityId === authority.authorityId;
       };
       const internal = await resolveInternalToolIdentity({ authority, executor, tool: 'lark-cli', dataDir: config.session.dataDir,
-        sourceBot: appId => getBot(appId).config, isCurrent: current, ...(typeof body.as === 'string' ? { requestedAs: body.as } : {}) });
+        sourceBot: appId => requireInternalTaskLocalBot(appId, getBot(executor.appId).config.internalTaskExecution?.hostId ?? ''), isCurrent: current, ...(typeof body.as === 'string' ? { requestedAs: body.as } : {}) });
       if (internal.kind !== 'ready' || !internal.lark) {
         if (internal.kind === 'blocked' && (internal.reason.includes('authorization_required'))) {
           if (sessionStore.hasInternalTaskSessionBinding(ds.session) || ds.initConfig?.internalTaskExecution === true)
@@ -9790,7 +9874,7 @@ async function buildAsyncTriggerLookupResponseWithRecovery(
   const needsRecovery = candidate?.ownerLarkAppId === cachedLarkAppId
     && (asyncTriggerStore.canRecoverCompletion(candidate.result)
       || (candidate.result.status === 'pending' && !!candidate.result.steerParkedBy));
-  if (!needsRecovery) return buildAsyncTriggerLookupResponse(sessionId, triggerId, opts);
+  if (!needsRecovery) return withAbsorption(sessionId, triggerId, buildAsyncTriggerLookupResponse(sessionId, triggerId, opts));
 
   const ds = findActiveBySessionId(sessionId);
   const stored = ds?.session ?? sessionStore.getSession(sessionId);
@@ -9800,9 +9884,33 @@ async function buildAsyncTriggerLookupResponseWithRecovery(
   } catch (err) {
     logger.warn(`[dashboard-ipc] async result repair deferred for session=${sessionId}: ${ipcErrorText(err)}`);
   }
-  return buildAsyncTriggerLookupResponse(sessionId, triggerId, {
+  return withAbsorption(sessionId, triggerId, buildAsyncTriggerLookupResponse(sessionId, triggerId, {
     ...opts, recoverySession: recoverySession ?? null,
-  });
+  }));
+}
+
+/**
+ * 把「这一轮被折进了哪一轮」补进结果（见 TriggerResponse.absorbedIntoTurnId）。
+ *
+ * Feishu 靠 transcript 观察到 `attachment(queued_command)` 才抑制被吸收轮的
+ * 回复卡（`shouldFoldAbsorbedTurnReplyCard`）；核心之外只有那些自带 transcript
+ * 观察者的网关能做到这件事。原生网关（企微 / 钉钉 / riff）拿不到 transcript，
+ * 所以由核心把这个事实随结果一并给出，由网关决定不重复投递。
+ *
+ * 只在 LIVE 会话上查：吸收关系是内存态，进程重启后事实消失，此时按「没被吸收」
+ * 处理更安全 —— 宁可多投一次，也不能吞掉一条真实答复。
+ */
+function withAbsorption(
+  sessionId: string,
+  triggerId: string | undefined,
+  response: TriggerResponse,
+): TriggerResponse {
+  if (!triggerId || response.absorbedIntoTurnId) return response;
+  const ds = findActiveBySessionId(sessionId);
+  if (!ds) return response;
+  const host = absorbedHostForTurn(ds, triggerId);
+  if (!host || host.hostTurnId === triggerId) return response;
+  return { ...response, absorbedIntoTurnId: host.hostTurnId };
 }
 
 const workflowRecoveryInFlight = new Map<string, Promise<void>>();
@@ -10637,7 +10745,7 @@ const NATIVE_GATEWAY_SEND_WAIT_MS = 55_000;
  * would refuse every send. projectCoreOnlyProgress falls back to the same rule
  * for such ownerless sessions.
  */
-function liveNativeGatewaySendTurn(sessionId: string): string | undefined {
+function nativeGatewaySendContext(sessionId: string): { ds: NonNullable<ReturnType<typeof findActiveBySessionId>> } | undefined {
   const ds = findActiveBySessionId(sessionId);
   let apiOnly = false;
   try {
@@ -10647,8 +10755,39 @@ function liveNativeGatewaySendTurn(sessionId: string): string | undefined {
     || ds.session.larkAppId !== cachedLarkAppId || !isHttpVirtualSession(ds.chatId) || !ds.workerGeneration) {
     return undefined;
   }
-  const turnId = ds.latestAsyncTriggerId;
-  return turnId && ds.asyncTriggerResults?.get(turnId)?.status === 'pending' ? turnId : undefined;
+  return { ds };
+}
+
+/** The turn of a native gateway core's session that is running now: the last
+ *  turn its gateway dispatched (core/trigger-session.ts beginAsyncTrigger),
+ *  while that turn's result is still pending.
+ *
+ *  Not the active interactive turn: a gateway session has no Lark owner, so its
+ *  turns carry no trusted caller and the core never records one — checking it
+ *  would refuse every send. projectCoreOnlyProgress falls back to the same rule
+ *  for such ownerless sessions.
+ */
+function liveNativeGatewaySendTurn(sessionId: string): string | undefined {
+  const ctx = nativeGatewaySendContext(sessionId);
+  const turnId = ctx?.ds.latestAsyncTriggerId;
+  return turnId && ctx.ds.asyncTriggerResults?.get(turnId)?.status === 'pending' ? turnId : undefined;
+}
+
+/**
+ * A turn may still be the executing one even when a later trigger has become
+ * `latestAsyncTriggerId` (concurrent/steered turns share one session): the
+ * earlier turn's CLI process still owns the managed execution origin and its
+ * capability. Require the result still pending AND that this turn is either the
+ * latest pending trigger or the actual managed origin. Ended turns fail closed
+ * so an old rotating capability can never be reused.
+ */
+function pendingNativeGatewaySendTurn(sessionId: string, turnId: string | undefined): boolean {
+  if (!turnId) return false;
+  const ctx = nativeGatewaySendContext(sessionId);
+  if (!ctx || ctx.ds.asyncTriggerResults?.get(turnId)?.status !== 'pending') return false;
+  if (ctx.ds.latestAsyncTriggerId === turnId) return true;
+  const originTurnId = ctx.ds.managedTurnOrigin?.identityTurnId ?? ctx.ds.managedTurnOrigin?.turnId;
+  return originTurnId === turnId;
 }
 
 /**
@@ -10666,7 +10805,14 @@ ipcRoute('POST', NATIVE_GATEWAY_CLI_SEND_PATTERN, async (req, res, params) => {
   const ds = findActiveBySessionId(params.sessionId);
   const auth = sessionCliIpcAuth(req, ds, params.sessionId, body);
   if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
-  const turnId = liveNativeGatewaySendTurn(params.sessionId);
+  const latestTurnId = liveNativeGatewaySendTurn(params.sessionId);
+  const claimedTurnId = typeof body.originTurnId === 'string' && body.originTurnId ? body.originTurnId : undefined;
+  // 多 turn 并存（连续消息/steer）时，latest 可能已是排队的 t2，而仍在执行的
+  // t1 CLI 持自己的有效 capability。鉴权已通过；只要调用方声明的 turn 仍 pending
+  // 就按它入队。已结束 turn 因 status!=pending 被拒，旧 capability 不能复用。
+  const turnId = (claimedTurnId && pendingNativeGatewaySendTurn(params.sessionId, claimedTurnId))
+    ? claimedTurnId
+    : latestTurnId;
   if (!turnId) {
     return jsonRes(res, 409, { ok: false, error: 'turn_not_live' });
   }
@@ -10675,7 +10821,6 @@ ipcRoute('POST', NATIVE_GATEWAY_CLI_SEND_PATTERN, async (req, res, params) => {
   // re-bound to the one live now. (The capability rotates per turn; a host
   // HMAC caller is not bound to a turn by it.) A dispatch attempt is compared
   // only while the core numbers this turn's attempts.
-  const claimedTurnId = typeof body.originTurnId === 'string' && body.originTurnId ? body.originTurnId : undefined;
   const claimedAttempt = typeof body.originDispatchAttempt === 'number' ? body.originDispatchAttempt : undefined;
   const attemptHighWater = ds!.turnDispatchAttemptHighWater?.turnId === turnId
     ? ds!.turnDispatchAttemptHighWater.dispatchAttempt
@@ -10685,11 +10830,18 @@ ipcRoute('POST', NATIVE_GATEWAY_CLI_SEND_PATTERN, async (req, res, params) => {
     return jsonRes(res, 409, { ok: false, error: 'turn_not_live' });
   }
   const kind = body.responseKind ?? 'progress';
-  if (kind !== 'progress' && kind !== 'final' && kind !== 'auxiliary') {
+  if (kind !== 'progress' && kind !== 'final' && kind !== 'auxiliary' && kind !== 'topic_post') {
     return jsonRes(res, 400, { ok: false, error: 'invalid_response_kind' });
   }
   if (typeof body.text !== 'string') return jsonRes(res, 400, { ok: false, error: 'invalid_text' });
-  const queued = enqueueNativeGatewaySend({ sessionId: params.sessionId, turnId, kind: kind as NativeGatewaySendKind, text: body.text });
+  const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim() : undefined;
+  const queued = enqueueNativeGatewaySend({
+    sessionId: params.sessionId,
+    turnId,
+    kind: kind as NativeGatewaySendKind,
+    text: body.text,
+    ...(kind === 'topic_post' && title ? { title } : {}),
+  });
   if (!queued.ok) return jsonRes(res, 409, { ok: false, error: queued.error });
   const outcome = await awaitNativeGatewaySend(params.sessionId, turnId, queued.id, NATIVE_GATEWAY_SEND_WAIT_MS);
   const response: NativeGatewayCliSendResponse = { ok: true, id: queued.id, outcome };
@@ -10703,7 +10855,9 @@ ipcRoute('GET', NATIVE_GATEWAY_ROUTE_PATTERNS.sends, (req, res, params) => {
   if (values.length !== 1 || url.searchParams.size !== 1 || !values[0] || values[0].length > 256) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_trigger_id' });
   }
-  const live = liveNativeGatewaySendTurn(params.sessionId) === values[0];
+  // 多 turn 并存时，网关可能轮询一个非 latest 但仍 pending 的早期 turn；只要该
+  // turn 未结束就返回它的待发消息。已结束 turn 的队列本就已结算/清空。
+  const live = pendingNativeGatewaySendTurn(params.sessionId, values[0]);
   res.setHeader('cache-control', 'no-store');
   const body: NativeGatewaySendsResponse = {
     ok: true,
@@ -10719,10 +10873,7 @@ ipcRoute('POST', NATIVE_GATEWAY_ROUTE_PATTERNS.sends, async (req, res, params) =
   const outcome = body.outcome as NativeGatewaySendOutcome | undefined;
   const valid = typeof body.triggerId === 'string' && !!body.triggerId && body.triggerId.length <= 256
     && typeof body.id === 'string' && /^send_[0-9a-f-]{36}$/.test(body.id)
-    && !!outcome && typeof outcome === 'object'
-    && ((outcome.status === 'delivered' && (outcome.via === 'card' || outcome.via === 'message'))
-      || (outcome.status === 'rejected' && ['rate_limited', 'send_failed', 'not_allowed'].includes(outcome.reason))
-      || outcome.status === 'uncertain');
+    && isValidNativeGatewaySendOutcome(outcome);
   if (!valid) return jsonRes(res, 400, { ok: false, error: 'invalid_settlement' });
   // Settled for the turn the gateway names: a message is only ever held under
   // its own turn, so a wrong name finds nothing.
@@ -13876,6 +14027,24 @@ ipcRoute('DELETE', '/api/roles/:chatId', requireBoundBot(async (_req, res, p) =>
   jsonRes(res, 200, { ok: true, existed, changed: existed });
 }));
 
+async function listenerCreatorForRequest(req: IncomingMessage, chatId: string) {
+  try {
+    return await resolveMessageListenerCreator({
+      trustedHost: isTrustedHostIpcRequest(req), header: req.headers[MESSAGE_LISTENER_CREATOR_HEADER],
+      larkAppId: cachedLarkAppId, chatId, ownerOpenId: getStrictOwnerOpenId(cachedLarkAppId),
+      resolveOpenId: async (app, unionId) => {
+        const result = await resolveTargetAppOpenId(app, unionId);
+        return result.status === 'resolved' ? result.openId : undefined;
+      },
+      resolveUnionId: async (app, openId) => await resolveUnionIdFromOpenId(app, openId) ?? undefined,
+      canOperate: (app, chat, openId, unionId) => canOperate(app, chat, openId, unionId),
+    });
+  } catch {
+    logger.warn('[message-listener] creator identity unavailable while saving listener');
+    return undefined;
+  }
+}
+
 ipcRoute('GET', '/api/message-listeners/:chatId', requireBoundBot(async (_req, res, p) => {
   if (!isValidRoleChatId(p.chatId)) return jsonRes(res, 400, { ok: false, error: 'invalid_chat_id' });
   jsonRes(res, 200, {
@@ -13897,7 +14066,7 @@ ipcRoute('PUT', '/api/message-listeners/:chatId', requireBoundBot(async (req, re
   if (update.prompt && Buffer.byteLength(update.prompt, 'utf-8') > MAX_MESSAGE_LISTENER_PROMPT_BYTES) {
     return jsonRes(res, 400, { ok: false, error: 'prompt_too_large' });
   }
-  const result = await updateMessageListenerConfig(cachedLarkAppId, p.chatId, update);
+  const result = await updateMessageListenerConfig(cachedLarkAppId, p.chatId, update, await listenerCreatorForRequest(req, p.chatId));
   if (!result.ok) return jsonRes(res, ['prompt_required', 'sender_required', 'preflight_codex_required'].includes(result.reason) ? 400 : 500, { ok: false, error: result.reason });
   jsonRes(res, 200, { ok: true, listener: result.listener });
 }));
@@ -13966,7 +14135,12 @@ async function collectMessageListenerPreviewMatches(
   // Blank prompt => nothing worth previewing: findMessageListenerForChat never
   // matches it, even once enabled.
   if (!configured) return [];
-  const previewListener: MessageListenerConfig = { ...configured, enabled: true };
+  // Only the saved rule can supply personal authority. Unsaved preview changes
+  // produce a different revision and cannot execute as its creator.
+  const saved = resolveEffectiveMessageListener(bot, chatId);
+  const previewListener: MessageListenerConfig = { ...configured, enabled: true,
+    ...(saved?.creator ? { creator: saved.creator } : {}),
+    ...(saved?.executionRevision ? { executionRevision: saved.executionRevision } : {}) };
   const previewBot = {
     ...bot,
     config: {
@@ -14066,10 +14240,12 @@ ipcRoute('POST', '/api/message-listeners/:chatId/preview', requireBoundBot(async
 /** Receiver preview action options; history sender metadata is not this action's creator proof. */
 export function messageListenerRunPreviewTriggerOptions(triggerId: string, _receiverBot: string, match: {
   messageId: string; senderOpenId?: string; senderType?: 'user' | 'bot'; replyMode?: string; autoCloseAfterCompletion?: boolean;
+  execution?: MessageListenerExecution;
 }): NonNullable<Parameters<typeof triggerSessionTurn>[2]> {
   return {
     stableTurnId: triggerId,
     creatorBirthAlarm: 'run_preview_history_is_not_birth_event',
+    messageListenerExecution: retargetMessageListenerExecution(triggerId, match.execution),
     ...(match.replyMode === 'none' ? { messageListenerRun: { sourceMessageId: match.messageId, replyMode: 'none' as const } } : {}),
     messageListenerAutoClose: match.autoCloseAfterCompletion,
   };
@@ -14423,7 +14599,7 @@ ipcRoute('PUT', '/api/global-message-listener', requireBoundBot(async (req, res)
   const validation = validateMessageListenerUpdate(update);
   if (!validation.ok) return jsonRes(res, 400, { ok: false, error: validation.reason });
   if (update.prompt && Buffer.byteLength(update.prompt, 'utf-8') > MAX_MESSAGE_LISTENER_PROMPT_BYTES) return jsonRes(res, 400, { ok: false, error: 'prompt_too_large' });
-  const result = await updateGlobalMessageListenerConfig(cachedLarkAppId, update);
+  const result = await updateGlobalMessageListenerConfig(cachedLarkAppId, update, await listenerCreatorForRequest(req, ''));
   if (!result.ok) return jsonRes(res, result.reason === 'preflight_group_only' ? 400 : 500, { ok: false, error: result.reason });
   jsonRes(res, 200, { ok: true, listener: result.listener });
 }));
@@ -14457,7 +14633,7 @@ ipcRoute('PUT', '/api/group-message-listeners/:chatId', requireBoundBot(async (r
   if (update.prompt && Buffer.byteLength(update.prompt, 'utf-8') > MAX_MESSAGE_LISTENER_PROMPT_BYTES) {
     return jsonRes(res, 400, { ok: false, error: 'prompt_too_large' });
   }
-  const result = await saveCustomGroupMessageListener(cachedLarkAppId, p.chatId, update);
+  const result = await saveCustomGroupMessageListener(cachedLarkAppId, p.chatId, update, await listenerCreatorForRequest(req, p.chatId));
   if (!result.ok) return jsonRes(res, ['prompt_required', 'sender_required', 'preflight_codex_required'].includes(result.reason) ? 400 : 500, { ok: false, error: result.reason });
   // Answer from the same reads as GET: the page takes this as what the group now runs.
   jsonRes(res, 200, { ok: true, mode: getGroupMessageListenerMode(cachedLarkAppId, p.chatId), listener: getMessageListenerConfig(cachedLarkAppId, p.chatId) });
@@ -17266,7 +17442,8 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
     const code = await runtime.requestDashboardPair(proof);
     return jsonRes(res, code ? 202 : 409, { ok: !!code, code, state: 'owner_confirmation_pending' });
   }
-  let authorized = !!proof && runtime.dashboardPaired(proof, owner);
+  const personal = req.headers['x-botmux-oncall-personal-app'] === appId;
+  let authorized = !!proof && (personal || runtime.dashboardPaired(proof, owner));
   if (!authorized && typeof union === 'string' && /^on_[A-Za-z0-9]+$/.test(union)) {
     const verdict = ownerUnionIdVerdict(appId, owner, union);
     if (verdict === 'match') authorized = true;
@@ -17277,6 +17454,23 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
   }
   if (!authorized || getStrictOwnerOpenId(appId) !== owner) return jsonRes(res, 403, { ok: false, error: 'owner_required' });
   if (req.method === 'GET') {
+    if (action === 'traces') {
+      const query = new URL(req.url ?? '/', 'http://localhost').searchParams;
+      const sessionId = query.get('session');
+      if (!sessionId && query.get('prompts') === '1') {
+        return jsonRes(res, 200, { ok: true, ...oncallStore.getOncallTracePrompts(appId) });
+      }
+      try {
+        const bot = getBot(appId).config;
+        const settings = bot.defaultOncall;
+        const result = await readOncallTraces(bot, sessionStore.listSessionsStrict(), new ProtectedResultStore(config.session.dataDir),
+          sessionId ?? undefined);
+        if (getStrictOwnerOpenId(appId) !== owner || getBot(appId).config !== bot || bot.defaultOncall !== settings)
+          return jsonRes(res, 403, { ok: false, error: 'owner_required' });
+        if (!result) return jsonRes(res, 404, { ok: false, error: 'trace_unavailable' });
+        return jsonRes(res, 200, { ok: true, ...result });
+      } catch { return jsonRes(res, 503, { ok: false, error: 'trace_unavailable' }); }
+    }
     const before = new URL(req.url ?? '/', 'http://localhost').searchParams.get('before') ?? undefined;
     return jsonRes(res, 200, { ok: true, ...runtime.status(owner, before) });
   }
@@ -17286,6 +17480,26 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
   if (getStrictOwnerOpenId(appId) !== owner) return jsonRes(res, 403, { ok: false, error: 'owner_required' });
   try {
     if (req.method === 'PUT') {
+      if (action === 'traces') {
+        if ('prompts' in body) {
+          if ('traceDir' in body || 'days' in body || 'traceBytedcli' in body) throw new Error('invalid_trace_settings');
+          const snapshot = await oncallStore.setOncallTracePrompts(appId, body.prompts, body.revision,
+            () => getStrictOwnerOpenId(appId) === owner);
+          if (getStrictOwnerOpenId(appId) !== owner) throw new Error('owner_required');
+          return jsonRes(res, 200, { ok: true, ...snapshot });
+        }
+        if ((body.traceBytedcli !== undefined && typeof body.traceBytedcli !== 'boolean') ||
+          typeof body.traceDir !== 'string' || typeof body.days !== 'number' || (body.days && body.confirmExpiry !== true))
+          throw new Error('invalid_trace_settings');
+        const traceDir = body.traceDir.trim();
+        if (traceDir) {
+          const validated = validateOncallTraceDir(traceDir, { createIfMissing: true });
+          if (!validated.ok) return jsonRes(res, 400, { ok: false, error: validated.error });
+        }
+        const defaultOncall = await oncallStore.setOncallTraceSettings(appId, traceDir, body.days,
+          () => getStrictOwnerOpenId(appId) === owner, body.traceBytedcli);
+        return jsonRes(res, 200, { ok: true, defaultOncall, traceBytedcli: defaultOncall.traceBytedcli === true });
+      }
       if (!('config' in body)) return jsonRes(res, 400, { ok: false, error: 'missing_config' });
       const readiness = await saveOncallImprovementConfig(appId, owner, body.config);
       if (getStrictOwnerOpenId(appId) !== owner) return jsonRes(res, 403, { ok: false, error: 'owner_required' });
@@ -17379,6 +17593,7 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
     return jsonRes(res, code === 'owner_required' ? 403 : code === 'configuration_changed' ? 409 : 400, { ok: false, error: code });
   }
 }
+for (const method of ['GET', 'PUT']) ipcRoute(method, '/api/oncall-self-improvement/traces', (req, res) => oncallImprovementRequest(req, res, 'traces'));
 for (const method of ['GET', 'PUT']) ipcRoute(method, '/api/oncall-self-improvement', (req, res) => oncallImprovementRequest(req, res));
 for (const action of ['check', 'authorize', 'oauth-callback', 'run', 'approve', 'reject', 'rollback', 'pair', 'repair-permissions', 'playbook-skill', 'retry-result-delivery']) {
   ipcRoute('POST', `/api/oncall-self-improvement/${action}`, (req, res) => oncallImprovementRequest(req, res, action));
@@ -18707,7 +18922,7 @@ ipcRoute('POST', '/api/bot-config/reload', requireBoundBot(async (_req, res) => 
 ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) => {
   const body = await readJsonBodyOrBadJson<{
     mode?: unknown; workingDir?: unknown; autoWorktree?: unknown; autoWorktreeNotify?: unknown;
-    traceDir?: unknown; createTraceDir?: unknown;
+    traceDir?: unknown; createTraceDir?: unknown; traceBytedcli?: unknown;
   }>(req, res);
   if (body === BAD_JSON) return;
 
@@ -18727,6 +18942,9 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
   if (body.createTraceDir !== undefined && typeof body.createTraceDir !== 'boolean') {
     return jsonRes(res, 400, { ok: false, error: 'invalid_create_trace_dir' });
   }
+  if (body.traceBytedcli !== undefined && typeof body.traceBytedcli !== 'boolean') {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_trace_bytedcli' });
+  }
 
   // 非「关闭」模式必须给一个真实存在的目录。
   let resolvedPath = '';
@@ -18744,7 +18962,7 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
     if (!v.ok) return jsonRes(res, 400, { ok: false, error: v.error });
     resolvedTraceDir = v.resolvedPath;
   }
-  const r = await oncallStore.setWorkingDirMode(cachedLarkAppId, mode, workingDir, autoWorktree, body.autoWorktreeNotify, traceDir);
+  const r = await oncallStore.setWorkingDirMode(cachedLarkAppId, mode, workingDir, autoWorktree, body.autoWorktreeNotify, traceDir, body.traceBytedcli);
   if (!r.ok) return jsonRes(res, 400, r);
   return jsonRes(res, 200, {
     ok: true, mode,
@@ -18752,6 +18970,7 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
     defaultWorkingDirAutoWorktree: r.defaultWorkingDirAutoWorktree,
     defaultWorkingDirAutoWorktreeNotify: r.defaultWorkingDirAutoWorktreeNotify,
     defaultOncall: r.defaultOncall,
+    traceBytedcli: r.defaultOncall.traceBytedcli === true,
     resolvedPath: resolvedPath || undefined,
     resolvedTraceDir,
   });
@@ -19116,6 +19335,9 @@ export function startIpcServer(opts: {
     },
     internalSourcePolicy: appId => getBot(appId).config.triggerUserAuth,
     canTalk: (ds, openId, unionId) => canTalk(ds.larkAppId, ds.chatId, openId, undefined, unionId, ds.chatType),
+    canOperate: (ds, openId, unionId) => canOperate(ds.larkAppId, ds.chatId, openId, unionId),
+    messageListener: ds => resolveEffectiveMessageListener(getBot(ds.larkAppId), ds.chatId),
+    messageListenerGroupRevision: ds => getBot(ds.larkAppId).config.messageListenerGroupRevisions?.[ds.chatId],
     identity: resolveVerifiedUserIdentity, unionIdentity: resolveVerifiedUserIdentityByUnionId,
     schedule: (app, taskId) => scheduler.getScheduleAuthorityRecord(taskId, app),
     requestActorAuthorization:requestBrokerActorAuthorization,

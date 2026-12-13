@@ -1650,7 +1650,6 @@ export async function runReconnectingMcpRelay(
   // Captured MCP handshake for replay onto fresh Gateway connections.
   let initializeLine: string | undefined;
   let initializeId: string | number | null | undefined;
-  let initializeSentToServer = false;
   let initializeResponseForwarded = false;
   let initializedNotificationLine: string | undefined;
 
@@ -1671,9 +1670,13 @@ export async function runReconnectingMcpRelay(
 
   const writeServerLine = (line: string): void => {
     socket?.write(`${line}\n`);
+    // Only replay what we sent. Queued handshake lines are flushed separately.
     const parsed = tryParse(line);
-    if (parsed?.method === 'initialize' && idEquals(parsed.id, initializeId)) {
-      initializeSentToServer = true;
+    if (parsed?.method === 'initialize' && parsed.id !== undefined && initializeLine === undefined) {
+      initializeLine = line;
+      initializeId = parsed.id;
+    } else if (parsed?.method === 'notifications/initialized') {
+      initializedNotificationLine = line;
     }
   };
 
@@ -1696,15 +1699,27 @@ export async function runReconnectingMcpRelay(
 
   const onClientLine = (line: string): void => {
     if (line.trim().length === 0) return;
-    const parsed = tryParse(line);
-    if (parsed?.method === 'initialize' && parsed.id !== undefined && initializeLine === undefined) {
-      initializeLine = line;
-      initializeId = parsed.id;
-    } else if (parsed?.method === 'notifications/initialized') {
-      initializedNotificationLine = line;
-    }
     if (connected && !replayAwaitingResponse) writeServerLine(line);
     else bufferClientLine(line);
+  };
+
+  // Pause further reads, but retain complete responses from the current chunk
+  // across a host replacement. Only the decoder's partial line belongs to the socket.
+  const pendingResponses: string[] = [];
+  let outputBlocked = false;
+  const writeClientLine = (line: string): void => {
+    if (outputBlocked) {
+      pendingResponses.push(line);
+    } else if (!output.write(`${line}\n`)) {
+      outputBlocked = true;
+      socket?.pause();
+      output.once('drain', onDrain);
+    }
+  };
+  const onDrain = (): void => {
+    outputBlocked = false;
+    while (!outputBlocked && pendingResponses.length) writeClientLine(pendingResponses.shift()!);
+    if (!outputBlocked) socket?.resume();
   };
 
   const onServerLine = (line: string): void => {
@@ -1714,26 +1729,27 @@ export async function runReconnectingMcpRelay(
       && parsed.method === undefined
       && idEquals(parsed.id, initializeId);
     if (replayAwaitingResponse && isInitializeResponse) {
-      replayAwaitingResponse = false;
       // Forward the replayed response only when the client never saw the
       // original (disconnect raced the first response); otherwise a duplicate
       // response id would corrupt the client's MCP session.
       if (!initializeResponseForwarded) {
         initializeResponseForwarded = true;
-        output.write(`${line}\n`);
+        writeClientLine(line);
       }
       if (initializedNotificationLine !== undefined) writeServerLine(initializedNotificationLine);
+      replayAwaitingResponse = false;
       flushPendingClientLines();
       return;
     }
     if (isInitializeResponse) initializeResponseForwarded = true;
-    output.write(`${line}\n`);
+    writeClientLine(line);
   };
 
   const attachSocket = (fresh: NetSocket): void => {
     socket = fresh;
     connected = true;
     everConnected = true;
+    if (outputBlocked) fresh.pause();
     const decoder = new StringDecoder('utf8');
     let tail = '';
     fresh.on('data', (chunk: Buffer) => {
@@ -1758,7 +1774,7 @@ export async function runReconnectingMcpRelay(
       }
       void reconnectLoop(false);
     });
-    if (initializeSentToServer && initializeLine !== undefined) {
+    if (initializeLine !== undefined) {
       // Fresh Gateway connection = fresh MCP server: replay the handshake the
       // client already performed. Pending client lines stay queued until the
       // replayed response arrives so the server never sees requests
@@ -1779,9 +1795,13 @@ export async function runReconnectingMcpRelay(
     for (;;) {
       if (inputEnded || settled) { finish(); return; }
       try {
-        attachSocket(await connectMcpGatewaySocket(socketPath));
+        const fresh = await connectMcpGatewaySocket(socketPath);
+        // Input can end while the new host is authenticating.
+        if (settled) fresh.destroy();
+        else attachSocket(fresh);
         return;
       } catch (error) {
+        if (settled) return;
         if (Date.now() - startedAt + delayMs > budgetMs) {
           fatal(new Error(
             `Botmux MCP Gateway unreachable for ${Math.round(budgetMs / 1000)}s `
@@ -1823,6 +1843,9 @@ export async function runReconnectingMcpRelay(
   try {
     await done;
   } finally {
+    output.off('drain', onDrain);
     destroySocket();
+    // Hand the rest of the last read to stdout without waiting for a slow reader on shutdown.
+    for (const line of pendingResponses) output.write(`${line}\n`);
   }
 }

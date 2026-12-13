@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import ts from 'typescript';
 import { larkToolBindingPath } from '../src/core/lark-tool-binding.js';
 import { isMessageListenerTaskAnchor } from '../src/core/message-listener-silence.js';
@@ -20,8 +20,16 @@ import {
 } from '../src/core/cli-identity.js';
 import { capabilityOn } from '../src/services/trigger-user-auth.js';
 import { buildSessionChildEnv } from '../src/core/env-policy.js';
+import { isRemoteBackendType } from '../src/core/persistent-backend.js';
 import { migrateLegacySandboxFields } from '../src/adapters/cli/fs-policy.js';
-import { applyOncallTraceDirEnv } from '../src/utils/child-env.js';
+import { applyOncallBytedcliTraceBinEnv, applyOncallTraceDirEnv } from '../src/utils/child-env.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+
+const applySpawnOncallBytedcliTracePath = loadWorkerFunction('applySpawnOncallBytedcliTracePath', {
+  applyOncallBytedcliTraceBinEnv,
+  delimiter,
+  sessionBytedcliTracePath: () => { throw new Error('Capture should be disabled for this fixture'); },
+});
 
 // worker.ts is a process entrypoint: execute its actual environment-assembly
 // block without starting a worker, rather than recreating that block in a fixture.
@@ -59,6 +67,8 @@ const assemble = new Function('cfg', 'process', 'sessionIdentityBinDir', 'join',
   // returns right after the migration no-op; bind the two real helpers and
   // the scratch flag the executed path references.
   'buildSessionChildEnv', 'migrateLegacySandboxFields', 'scratchRequested',
+  'applySpawnOncallBytedcliTracePath', 'sessionScratchDir', 'willReattachPersistent',
+  'isRemoteBackendType', 'effectiveBackendType', 'spawnNetworkShape', 'launchEnv',
   `${assembly}\nreturn identityShellEnv;`);
 
 function workerShellEnv(sessionDataDir: string | undefined, enabled = true, tools = ['bytedcli'], boundLark = false, path?: string, sandboxRequested = false, launch: { cliId?: string; wrapperCli?: string; path?: string; oncallTraceDir?: string } = {}): Record<string, string> {
@@ -78,6 +88,8 @@ function workerShellEnv(sessionDataDir: string | undefined, enabled = true, tool
     undefined,
     // PR #4757 slice-tail bindings (see the Function parameter list).
     buildSessionChildEnv, migrateLegacySandboxFields, false,
+    applySpawnOncallBytedcliTracePath, sessionDataDir, false,
+    isRemoteBackendType, 'pty', { loopbackShared: true }, { PATH: launch.path },
   );
 }
 

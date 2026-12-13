@@ -2440,6 +2440,7 @@ interface SessionCreationIntent {
   source?: SessionCreationSource;
   inherit?: Session;
   messageListenerRun?: Session['messageListenerRun'];
+  messageListenerExecution?: Session['messageListenerExecution'];
   cliLaunchSnapshot?: Session['cliLaunchSnapshot'];
   entryAgentModel?: string;
   webhookEntry?: { connectorId: string; groupChatId?: string };
@@ -2675,6 +2676,10 @@ function buildNewSession(
     sessionId: randomUUID(),
     ...(triggerEnvDigest ? { triggerEnvDigest } : {}),
     ...(intent.messageListenerRun ? { messageListenerRun: { ...intent.messageListenerRun } } : {}),
+    ...(intent.messageListenerExecution ? { messageListenerExecution: { ...intent.messageListenerExecution } } : {}),
+    ...(intent.messageListenerExecution ? { messageListenerExecutions: {
+      [intent.messageListenerExecution.turnId]: { ...intent.messageListenerExecution },
+    } } : {}),
     chatId,
     chatType,
     rootMessageId,
@@ -4766,7 +4771,7 @@ function shadowRoutingAnchor(sourceSessionId: string, laneId: string): string {
 
 const PRINCIPAL_LANE_RUNTIME_KEYS = [
   'cliId', 'promptInjection', 'cliLaunchSnapshot', 'cliInstanceBinding', 'cliRuntime', 'cliPathOverride',
-  'codexProfile', 'codexProfileHome', 'cliConfigDir', 'wrapperCli', 'agentFrozen', 'model', 'modelPin', 'reasoningEffort', 'qoderEffortIntent', 'modelBackendVariant',
+  'codexProfile', 'codexProfileHome', 'cliConfigDir', 'wrapperCli', 'agentFrozen', 'model', 'modelPin', 'reasoningEffort', 'qoderEffortIntent', 'qoderMode', 'modelBackendVariant',
   'backendType', 'mojoIdentity', 'mojoIdentityHostDefault',
   'sandbox', 'sandboxPaths', 'sandboxHidePaths',
   'sandboxReadonlyPaths', 'sandboxNetwork', 'sandboxNetworkPolicy', 'sandboxWithholdBotSecret', 'protectedResults', 'protectedResultTools',

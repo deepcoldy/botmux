@@ -6,6 +6,7 @@ import { ensureQoderGatewayForAcpSession } from '../core/plugins/mcp/gateway-ins
 type Json = Record<string, any>;
 
 const MAX_EARLY_UPDATES = 32;
+const MAX_IN_FLIGHT_PROMPTS = 16;
 const MAX_RUNTIME_MODEL_CHARS = 256;
 const MAX_AVAILABLE_COMMANDS = 256;
 // Command `name` is the ACP identifier (schema: required string, no maxLength).
@@ -206,6 +207,10 @@ export interface QoderAcpTurnOptions {
   prompt?: readonly QoderPromptBlock[];
   /** Optional client-assigned messageId forwarded to `session/prompt`. */
   messageId?: string;
+  /** Invoked synchronously when this turn becomes the active head of the
+   *  in-flight prompt pipeline (immediately if the queue was empty, or at the
+   *  exact response boundary when the preceding head turn settles). */
+  onActivated?: () => void;
   onUpdate?: (update: Json) => void;
   onUserInput?: QoderUserInputHandler;
   onInteractionPending?: (waiting: boolean) => void;
@@ -955,11 +960,26 @@ function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T
   });
 }
 
+function parsePromptQueueingCapability(init: Json): boolean {
+  const capMeta = isObject(init.agentCapabilities) && isObject(init.agentCapabilities._meta)
+    ? init.agentCapabilities._meta
+    : undefined;
+  if (isObject(capMeta?.qoder) && capMeta.qoder.promptQueueing === true) {
+    return true;
+  }
+  const rootMeta = isObject(init._meta) ? init._meta : undefined;
+  if (isObject(rootMeta?.qoder) && rootMeta.qoder.promptQueueing === true) {
+    return true;
+  }
+  return false;
+}
+
 interface PendingRpc {
   method: string;
   resolve: (value: Json) => void;
   reject: (error: Error) => void;
   onResult?: (value: Json) => void;
+  onError?: (error: Error) => void;
   timer?: ReturnType<typeof setTimeout>;
 }
 
@@ -968,6 +988,10 @@ interface ActiveTurnState {
   inputSignal: AbortSignal;
   aborted: boolean;
   cancelRequested: boolean;
+  cancelReason?: string;
+  /** A coalesced `session/cancel` frame has already been written for this turn. */
+  cancelFrameSent?: boolean;
+  activated: boolean;
   closed: boolean;
   interactionPending: boolean;
   content: string;
@@ -978,9 +1002,15 @@ interface ActiveTurnState {
   cancelTimer?: ReturnType<typeof setTimeout>;
   turnSettled: Promise<void>;
   resolveTurnSettled: () => void;
+  onActivated?: () => void;
   onUpdate?: (update: Json) => void;
   onUserInput?: QoderUserInputHandler;
   onInteractionPending?: (waiting: boolean) => void;
+  // Metadata routed to this turn while it was head. Pipelined turns share the
+  // connection-level snapshots, so each result must read its own frozen copy
+  // instead of the mutable global after an await.
+  latestUsage?: QoderAcpUsageUpdate;
+  sessionInfo?: QoderAcpSessionInfo;
 }
 
 interface OpenConnectionOptions {
@@ -1035,6 +1065,7 @@ class QoderAcpConnection {
 
   private sessionId = '';
   private agentCapabilities: Json = {};
+  private promptQueueingSupported = false;
   private canClose = true;
   private nextId = 1;
   private childExited = false;
@@ -1045,7 +1076,7 @@ class QoderAcpConnection {
   private exitDrainDeadline?: number;
   private hardKill?: ReturnType<typeof setTimeout>;
   private cancelGraceWait?: () => void;
-  private activeTurn?: ActiveTurnState;
+  private readonly inFlightTurns: ActiveTurnState[] = [];
   private closedPromise?: Promise<void>;
   private state: QoderAcpObservedState = createEmptyObservedState();
   private stateSettled = false;
@@ -1162,7 +1193,7 @@ class QoderAcpConnection {
         this.destroyStreams();
         return;
       }
-      if ((this.pending.size === 0 && !this.activeTurn)
+      if ((this.pending.size === 0 && this.inFlightTurns.length === 0)
         || this.child.stdout.readableEnded
         || this.child.stdout.destroyed) {
         finalizeExitFailure();
@@ -1208,6 +1239,7 @@ class QoderAcpConnection {
         throw new Error('qoder_acp_version_unsupported');
       }
       conn.agentCapabilities = isObject(init.agentCapabilities) ? init.agentCapabilities : {};
+      conn.promptQueueingSupported = parsePromptQueueingCapability(init);
       const sessionCaps = isObject(conn.agentCapabilities.sessionCapabilities)
         ? conn.agentCapabilities.sessionCapabilities
         : undefined;
@@ -1324,6 +1356,14 @@ class QoderAcpConnection {
     return this.sessionId;
   }
 
+  get supportsPromptQueueing(): boolean {
+    return this.promptQueueingSupported;
+  }
+
+  private headTurn(): ActiveTurnState | undefined {
+    return this.inFlightTurns[0];
+  }
+
   getObservedState(): QoderAcpObservedState {
     return cloneObservedState(this.state);
   }
@@ -1357,11 +1397,17 @@ class QoderAcpConnection {
       && !this.closingRequested
       && !this.wireClosed
       && !this.childExited
-      && !this.activeTurn
+      && this.inFlightTurns.length === 0
       && this.child.exitCode === null
       && this.child.signalCode === null
       && !this.child.stdin.destroyed
       && !this.child.stdin.writableEnded;
+  }
+
+  canPipelinePrompt(): boolean {
+    return this.isAlive()
+      && this.promptQueueingSupported
+      && this.inFlightTurns.length < MAX_IN_FLIGHT_PROMPTS;
   }
 
   isAlive(): boolean {
@@ -1447,7 +1493,7 @@ class QoderAcpConnection {
     onCommit?: (sessionId: string) => void;
   }): Promise<QoderAcpForkResult> {
     if (!this.isAlive()) throw this.failure ?? new Error('qoder_acp_closed');
-    if (this.activeTurn) throw new Error('qoder_acp_busy');
+    if (this.inFlightTurns.length > 0) throw new Error('qoder_acp_busy');
     const sourceSessionId = params.sessionId ?? this.sessionId;
     if (!sourceSessionId) throw new Error('qoder_acp_session_invalid');
     const switchToFork = params.switchToFork === true;
@@ -1614,19 +1660,93 @@ class QoderAcpConnection {
     await this.request('session/delete', { sessionId: sessionId.trim() }, this.requestTimeoutMs);
   }
 
-  /** Send a `session/cancel` notification for the currently running turn so Qoder
-   *  cancels cooperatively and returns `{ stopReason: 'cancelled' }` while keeping
-   *  the connection alive and reusable. */
+  /** Send a `session/cancel` notification for the currently running (and any
+   *  pipelined) turns so Qoder cancels cooperatively and returns
+   *  `{ stopReason: 'cancelled' }` while keeping the connection alive and reusable. */
   cancelActiveTurn(): boolean {
-    const state = this.activeTurn;
-    if (!state || state.closed) return false;
-    return this.dispatchCancelNotification(state, false);
+    return this.requestPipelineCancel('qoder_acp_cancelled');
+  }
+
+  /**
+   * Cancel the whole in-flight pipeline batch. ACP `session/cancel` carries no
+   * turn id and Qoder cancels queued prompts too (observed with qodercli
+   * 1.1.104), so per-turn wire isolation is impossible. We therefore mark every
+   * turn cancelling, abort their input signals, and emit a single coalesced
+   * cancel for the head (which also resolves its pending reverse requests).
+   * One drain deadline is armed on the head; if the server never settles the
+   * batch, it escalates to a connection teardown that rejects every turn.
+   */
+  private requestPipelineCancel(reason: string): boolean {
+    const head = this.headTurn();
+    if (!head || head.closed) return false;
+    for (const turn of this.inFlightTurns) {
+      if (turn.closed) continue;
+      turn.cancelRequested = true;
+      turn.cancelReason ??= reason;
+      if (!turn.turnLifetime.signal.aborted) {
+        turn.turnLifetime.abort(new Error(reason));
+      }
+    }
+    if (this.sessionId && !this.failure && !this.wireClosed
+      && !this.child.stdin.destroyed && !this.child.stdin.writableEnded) {
+      try {
+        this.writeCoalescedCancel(head);
+        this.armCancelTimer(head, reason);
+        return true;
+      } catch { /* fall through to fail */ }
+    }
+    this.fail(new Error(reason));
+    return false;
+  }
+
+  private activateTurn(turn: ActiveTurnState): void {
+    if (turn.activated || turn.closed || this.failure || this.wireClosed || this.closingRequested) return;
+    turn.activated = true;
+    // Inherit the latest session-scoped snapshots at promotion so a turn that
+    // emits no new metadata still returns the current values (serial carryover).
+    // Later notifications routed to this head overwrite these per-turn copies.
+    // A queued turn that is cancelled out-of-order never reaches activation and
+    // therefore does not inherit the head's snapshot.
+    if (turn.latestUsage === undefined && this.latestUsageSnapshot) {
+      turn.latestUsage = { ...this.latestUsageSnapshot };
+    }
+    if (turn.sessionInfo === undefined && this.sessionInfoSnapshot) {
+      turn.sessionInfo = { ...this.sessionInfoSnapshot };
+    }
+    try {
+      turn.onActivated?.();
+    } catch { /* activation observer must not break pipeline promotion */ }
+  }
+
+  private removeInFlightTurn(state: ActiveTurnState): number {
+    const idx = this.inFlightTurns.indexOf(state);
+    if (idx === -1) return -1;
+    this.inFlightTurns.splice(idx, 1);
+    if (idx === 0 && !this.failure && !this.wireClosed) {
+      const next = this.inFlightTurns[0];
+      if (next && !next.closed) {
+        if (!this.closingRequested && !next.aborted && !next.cancelRequested) {
+          this.activateTurn(next);
+        }
+        this.maybeDispatchFollowUpCancel(next);
+      }
+    }
+    return idx;
   }
 
   async prompt(turn: QoderAcpTurnOptions, signal?: AbortSignal): Promise<QoderAcpTurnResult> {
     signal?.throwIfAborted();
-    if (!this.isReusable()) {
+    if (!this.isAlive()) {
       throw this.failure ?? new Error('qoder_acp_closed');
+    }
+    if (this.inFlightTurns.length > 0 && !this.canPipelinePrompt()) {
+      throw new Error('qoder_acp_busy');
+    }
+    // A cancellation drain is in progress for the current batch. Do not admit a
+    // new turn into it: a stale session-wide cancel could otherwise settle the
+    // newcomer as cancelled. Callers retry once the old batch has drained.
+    if (this.inFlightTurns.some(turn => turn.cancelRequested)) {
+      throw new Error('qoder_acp_busy');
     }
     const promptBlocks = normalizePromptBlocks(turn);
 
@@ -1642,6 +1762,7 @@ class QoderAcpConnection {
       inputSignal,
       aborted: false,
       cancelRequested: false,
+      activated: false,
       closed: false,
       interactionPending: false,
       content: '',
@@ -1651,22 +1772,32 @@ class QoderAcpConnection {
       incoming: new Map<number | string, QoderUserInputMethod>(),
       turnSettled,
       resolveTurnSettled,
+      onActivated: turn.onActivated,
       onUpdate: turn.onUpdate,
       onUserInput: turn.onUserInput,
       onInteractionPending: turn.onInteractionPending,
     };
-    this.activeTurn = state;
+    this.inFlightTurns.push(state);
 
     const onTurnAbort = () => {
-      if (state.aborted) return;
+      // A late abort delivered after the response boundary must not rewrite an
+      // already settled turn (it can fire reentrantly from a sibling's
+      // onActivated promotion in the same stdout chunk).
+      if (state.aborted || state.closed) return;
       state.aborted = true;
-      this.dispatchCancelNotification(state, true);
+      // `session/cancel` is session-scoped and qoder also cancels queued
+      // prompts, so one turn's signal abort drains the whole pipeline batch.
+      this.requestPipelineCancel('qoder_acp_aborted');
     };
-    signal?.addEventListener('abort', onTurnAbort, { once: true });
 
     let keepConnectionHealthy = false;
     try {
-      if (signal?.aborted) onTurnAbort();
+      if (signal?.aborted) {
+        keepConnectionHealthy = true;
+        throw new Error('qoder_acp_aborted');
+      }
+      signal?.addEventListener('abort', onTurnAbort, { once: true });
+
       const params: Json = {
         sessionId: this.sessionId,
         prompt: promptBlocks,
@@ -1675,7 +1806,25 @@ class QoderAcpConnection {
         params.messageId = turn.messageId;
       }
 
-      const result = await this.request('session/prompt', params, false);
+      const onSettled = () => {
+        state.closed = true;
+        clearTimeout(state.cancelTimer);
+        state.cancelTimer = undefined;
+        // Detach before promotion: removeInFlightTurn() may synchronously run
+        // the next turn's onActivated, which can abort this already-finished
+        // turn's controller.
+        signal?.removeEventListener('abort', onTurnAbort);
+        this.removeInFlightTurn(state);
+      };
+
+      // Write the prompt frame first, then activate the head. Firing
+      // onActivated before the write lets a synchronous reentrant runTurn()
+      // overtake this turn on the wire (P2 written before P1).
+      const requestPromise = this.request('session/prompt', params, false, onSettled, onSettled);
+      if (this.inFlightTurns[0] === state) {
+        this.activateTurn(state);
+      }
+      const result = await requestPromise;
       if (this.failure) {
         throw this.failure;
       }
@@ -1688,8 +1837,10 @@ class QoderAcpConnection {
 
       // If caller cancelled via AbortSignal, Qoder may still have settled cleanly with
       // `stopReason: 'cancelled'` inside the grace window — keep the session reusable
-      // while honoring the AbortSignal rejection contract.
-      if (state.aborted || signal?.aborted) {
+      // while honoring the AbortSignal rejection contract. `state.aborted` is frozen
+      // at the response boundary (the listener is detached in onSettled), so an abort
+      // arriving after settlement cannot rewrite this result.
+      if (state.aborted) {
         if (stopReason === 'cancelled' && !this.failure && !this.wireClosed) {
           keepConnectionHealthy = true;
         }
@@ -1697,16 +1848,23 @@ class QoderAcpConnection {
       }
 
       keepConnectionHealthy = true;
-      const latestUsage = this.getLatestUsage();
-      const sessionInfo = this.getSessionInfo();
       return {
         sessionId: this.sessionId,
         content: state.content,
         stopReason,
         ...(isObject(result.usage) ? { usage: result.usage } : {}),
-        ...(latestUsage ? { latestUsage } : {}),
-        ...(sessionInfo ? { sessionInfo } : {}),
+        ...(state.latestUsage ? { latestUsage: state.latestUsage } : {}),
+        ...(state.sessionInfo ? { sessionInfo: state.sessionInfo } : {}),
       };
+    } catch (error) {
+      if (error instanceof QoderAcpRpcError
+        && !this.failure
+        && !this.wireClosed
+        && !this.closingRequested
+        && state.incoming.size === 0) {
+        keepConnectionHealthy = true;
+      }
+      throw error;
     } finally {
       clearTimeout(state.cancelTimer);
       state.cancelTimer = undefined;
@@ -1717,7 +1875,7 @@ class QoderAcpConnection {
         state.interactionPending = false;
         try { state.onInteractionPending?.(false); } catch { /* cleanup must complete */ }
       }
-      if (this.activeTurn === state) this.activeTurn = undefined;
+      this.removeInFlightTurn(state);
       state.resolveTurnSettled();
       if (!keepConnectionHealthy) {
         turnLifetime.abort(new Error('qoder_acp_closed'));
@@ -1728,16 +1886,21 @@ class QoderAcpConnection {
 
   close(graceful: boolean): Promise<void> {
     this.closingRequested = true;
-    const cooperativeCancel = graceful && this.activeTurn && (this.activeTurn.aborted || this.activeTurn.cancelRequested)
-      ? this.activeTurn.turnSettled
+    const hasInFlight = this.inFlightTurns.length > 0;
+    const allCancelling = hasInFlight && this.inFlightTurns.every(turn => turn.aborted || turn.cancelRequested);
+    const cooperativeCancel = graceful && allCancelling
+      ? Promise.all(this.inFlightTurns.map(turn => turn.turnSettled)).then(() => {})
       : undefined;
-    const effectiveGraceful = graceful && (!this.activeTurn || !!cooperativeCancel);
+    const effectiveGraceful = graceful && (!hasInFlight || !!cooperativeCancel);
     if (!effectiveGraceful && !cooperativeCancel) {
-      if (this.activeTurn && !this.activeTurn.cancelRequested && this.sessionId && !this.failure && !this.wireClosed
+      const head = this.headTurn();
+      if (head && !head.cancelRequested && this.sessionId && !this.failure && !this.wireClosed
         && !this.child.stdin.destroyed && !this.child.stdin.writableEnded) {
-        this.activeTurn.cancelRequested = true;
+        for (const turn of this.inFlightTurns) {
+          turn.cancelRequested = true;
+        }
         try {
-          this.writeCoalescedCancel(this.activeTurn);
+          this.writeCoalescedCancel(head);
         } catch { /* process teardown follows */ }
       }
       this.cancelGraceWait?.();
@@ -1773,30 +1936,31 @@ class QoderAcpConnection {
       params: { sessionId: this.sessionId },
     })}\n`);
     this.writeStdin(frames.join(''));
+    state.cancelFrameSent = true;
   }
 
-  private dispatchCancelNotification(state: ActiveTurnState, isAbort: boolean): boolean {
-    if (state.closed) return false;
-    const reason = isAbort ? 'qoder_acp_aborted' : 'qoder_acp_cancelled';
-    if (!state.turnLifetime.signal.aborted) {
-      state.turnLifetime.abort(new Error(reason));
-    }
-    if (state.cancelRequested) return true;
-    state.cancelRequested = true;
+  private armCancelTimer(state: ActiveTurnState, reason: string): void {
+    if (state.cancelTimer || state.closed) return;
+    state.cancelTimer = setTimeout(() => {
+      this.fail(new Error(reason));
+    }, this.cancelGraceTimeoutMs);
+    state.cancelTimer.unref?.();
+  }
 
-    if (this.sessionId && this.activeTurn === state && !this.failure && !this.wireClosed
-      && !this.child.stdin.destroyed && !this.child.stdin.writableEnded) {
+  private maybeDispatchFollowUpCancel(next: ActiveTurnState): void {
+    if (next.closed || !next.cancelRequested || this.failure || this.wireClosed) return;
+    // The promotion activation may already have emitted the cancel for this turn
+    // (e.g. its onActivated aborted its own signal); never write a duplicate.
+    if (next.cancelFrameSent) return;
+    const reason = next.cancelReason ?? (next.aborted ? 'qoder_acp_aborted' : 'qoder_acp_cancelled');
+    if (this.sessionId && !this.child.stdin.destroyed && !this.child.stdin.writableEnded) {
       try {
-        this.writeCoalescedCancel(state);
-        state.cancelTimer = setTimeout(() => {
-          this.fail(new Error(reason));
-        }, this.cancelGraceTimeoutMs);
-        state.cancelTimer.unref?.();
-        return true;
+        this.writeCoalescedCancel(next);
+        this.armCancelTimer(next, reason);
+        return;
       } catch { /* fall through to fail */ }
     }
     this.fail(new Error(reason));
-    return false;
   }
 
   private async performClose(graceful: boolean, waitForCancel?: Promise<void>): Promise<void> {
@@ -1804,7 +1968,7 @@ class QoderAcpConnection {
       if (waitForCancel) {
         await waitForCancel;
       }
-      if (graceful && !this.failure && !this.childExited && this.canClose && this.sessionId && !this.activeTurn) {
+      if (graceful && !this.failure && !this.childExited && this.canClose && this.sessionId && this.inFlightTurns.length === 0) {
         await this.request('session/close', { sessionId: this.sessionId }, CLOSE_REQUEST_TIMEOUT_MS)
           .catch(() => {});
       }
@@ -1924,6 +2088,10 @@ class QoderAcpConnection {
     clearTimeout(this.exitDrainTimer);
     this.exitDrainTimer = undefined;
     this.exitDrainDeadline = undefined;
+    for (const turn of this.inFlightTurns) {
+      clearTimeout(turn.cancelTimer);
+      turn.cancelTimer = undefined;
+    }
     this.lifetime.abort(error);
     this.rejectPending(this.failure);
     if (!this.childExited) {
@@ -1956,6 +2124,7 @@ class QoderAcpConnection {
     params: Json,
     timeoutMs: number | false = this.requestTimeoutMs,
     onResult?: (result: Json) => void,
+    onError?: (error: Error) => void,
   ): Promise<Json> {
     if (this.failure || this.wireClosed || this.lifetime.signal.aborted) {
       return Promise.reject(this.failure ?? new Error('qoder_acp_closed'));
@@ -1966,7 +2135,7 @@ class QoderAcpConnection {
         ? undefined
         : setTimeout(() => this.fail(new Error(`qoder ACP ${method} 超时`)), timeoutMs);
       timer?.unref?.();
-      this.pending.set(id, { method, resolve, reject, onResult, timer });
+      this.pending.set(id, { method, resolve, reject, onResult, onError, timer });
       try {
         this.write({ id, method, params });
       } catch (error) {
@@ -2049,15 +2218,21 @@ class QoderAcpConnection {
     } catch { /* cosmetic observers must not break execution */ }
   }
 
-  private handleSessionMetadataUpdate(update: Json): void {
+  private handleSessionMetadataUpdate(update: Json, turn?: ActiveTurnState): void {
     if (update.sessionUpdate === 'config_option_update' || update.sessionUpdate === 'current_mode_update') {
       this.observeState(update);
     } else if (update.sessionUpdate === 'available_commands_update') {
       this.observeAvailableCommands(update);
     } else if (update.sessionUpdate === 'session_info_update') {
       this.observeSessionInfo(update);
+      if (turn && !turn.closed && this.sessionInfoSnapshot) {
+        turn.sessionInfo = { ...this.sessionInfoSnapshot };
+      }
     } else if (update.sessionUpdate === 'usage_update') {
       this.observeUsageUpdate(update);
+      if (turn && !turn.closed && this.latestUsageSnapshot) {
+        turn.latestUsage = { ...this.latestUsageSnapshot };
+      }
     }
   }
 
@@ -2129,12 +2304,14 @@ class QoderAcpConnection {
         : typeof message.error.message === 'string'
           ? message.error.message
           : 'request failed';
-      entry.reject(new QoderAcpRpcError(
+      const rpcErr = new QoderAcpRpcError(
         detail,
         typeof message.error.code === 'number' ? message.error.code : undefined,
         message.error.data,
         entry.method,
-      ));
+      );
+      entry.onError?.(rpcErr);
+      entry.reject(rpcErr);
     } else if (isObject(message.result) || message.result === null) {
       const value: Json = isObject(message.result) ? message.result : {};
       try {
@@ -2151,7 +2328,7 @@ class QoderAcpConnection {
   }
 
   private handleReverseRequest(message: Json): void {
-    const turn = this.activeTurn;
+    const turn = this.headTurn();
     if (!turn || turn.closed) {
       throw new Error('qoder_acp_question_session_mismatch');
     }
@@ -2187,7 +2364,7 @@ class QoderAcpConnection {
     void Promise.resolve()
       .then(() => handler(method, params, turn.inputSignal))
       .then(result => {
-        if (turn.closed || turn.inputSignal.aborted || this.failure || this.wireClosed || this.activeTurn !== turn) return;
+        if (turn.closed || turn.inputSignal.aborted || this.failure || this.wireClosed || this.headTurn() !== turn) return;
         this.write({ id, result });
       }, error => {
         if (turn.closed || turn.aborted || turn.cancelRequested) return;
@@ -2218,7 +2395,7 @@ class QoderAcpConnection {
       }
       return;
     }
-    const turn = this.activeTurn;
+    const turn = this.headTurn();
     if (!isObject(params) || !isObject(params.update)) {
       if (!turn) return;
       throw new Error('qoder_acp_update_session_mismatch');
@@ -2242,7 +2419,7 @@ class QoderAcpConnection {
   }
 
   private handleSessionUpdate(update: Json, turn: ActiveTurnState | undefined): void {
-    this.handleSessionMetadataUpdate(update);
+    this.handleSessionMetadataUpdate(update, turn);
     if (!turn || turn.closed) {
       this.emitReplayUpdate(update);
       return;
@@ -2302,7 +2479,8 @@ export class QoderAcpSession {
   private teardownPromise?: Promise<void>;
   private idleTimer?: ReturnType<typeof setTimeout>;
   private activeOps = 0;
-  private busy = false;
+  private activeTurnCount = 0;
+  private exclusiveOpInFlight = false;
   private disposed = false;
 
   private observedState: QoderAcpObservedState;
@@ -2380,24 +2558,43 @@ export class QoderAcpSession {
     return this.connection ? this.connection.getStderrDiagnostics() : this.lastStderr;
   }
 
+  private get busy(): boolean {
+    return this.activeTurnCount > 0 || this.exclusiveOpInFlight;
+  }
+
+  isBusy(): boolean {
+    return this.busy;
+  }
+
+  supportsPromptQueueing(): boolean {
+    return Boolean(this.connection?.isAlive() && this.connection.supportsPromptQueueing);
+  }
+
   isConnected(): boolean {
     return !!this.connection?.isAlive();
   }
 
-  /** Return the pending desired model/effort applied on the next connection open. */
-  getDesiredConfig(): { model?: string; effort?: string } {
+  /** Return the pending desired model/effort/mode applied on the next connection open. */
+  getDesiredConfig(): { model?: string; effort?: string; modeId?: string } {
     return {
       ...(this.desiredModel !== undefined ? { model: this.desiredModel } : {}),
       ...(this.desiredEffort !== undefined ? { effort: this.desiredEffort } : {}),
+      ...(this.desiredModeId !== undefined ? { modeId: this.desiredModeId } : {}),
     };
   }
 
   /** Clear launch-time overrides before an authoritative cancellation/restart
    *  probe, so reconnect observes native state without replaying them. */
-  clearDesiredConfig(): void {
+  clearDesiredConfig(opts?: { mode?: boolean }): void {
     this.desiredModel = undefined;
     this.desiredEffort = undefined;
     this.desiredEffortOptional = true;
+    if (opts?.mode) this.desiredModeId = undefined;
+  }
+
+  /** Update or clear the pending desired permission mode for subsequent reconnects. */
+  setDesiredMode(modeId?: string): void {
+    this.desiredModeId = modeId?.trim() || undefined;
   }
 
   /** Eagerly open or resume the ACP connection and return the initial observed state. */
@@ -2425,43 +2622,55 @@ export class QoderAcpSession {
 
   async runTurn(turn: QoderAcpTurnOptions, signal?: AbortSignal): Promise<QoderAcpTurnResult> {
     if (this.disposed) throw new Error('qoder_acp_closed');
-    if (this.busy) throw new Error('qoder_acp_busy');
+    if (this.exclusiveOpInFlight) throw new Error('qoder_acp_busy');
+    const warmConn = !this.teardownPromise && !this.openingPromise && this.connection?.isAlive()
+      ? this.connection
+      : undefined;
+    if (this.activeTurnCount > 0) {
+      if (!warmConn?.canPipelinePrompt() || this.activeTurnCount >= MAX_IN_FLIGHT_PROMPTS) {
+        throw new Error('qoder_acp_busy');
+      }
+    }
     signal?.throwIfAborted();
-    this.busy = true;
+    this.activeTurnCount++;
     this.clearIdleTimer();
 
     const turnSignal = signal ? AbortSignal.any([signal, this.lifecycle.signal]) : this.lifecycle.signal;
     let conn: QoderAcpConnection | undefined;
     let armIdle = false;
     try {
-      const reused = !!this.connection?.isReusable();
-      conn = await this.ensureConnection(turnSignal);
+      const reused = !!warmConn?.isReusable();
+      conn = warmConn ?? await this.ensureConnection(turnSignal);
       if (reused) {
         this.replayWarmRuntime(conn);
       }
 
       const result = await conn.prompt(turn, turnSignal);
-      if (this.idleTimeoutMs === 0 || this.disposed) {
-        const closingConn = conn;
-        const escalate = () => { void closingConn.close(false); };
-        turnSignal.addEventListener('abort', escalate, { once: true });
-        try {
-          await this.detachAndClose(closingConn, !turnSignal.aborted);
-        } finally {
-          turnSignal.removeEventListener('abort', escalate);
+      if (this.activeTurnCount === 1) {
+        if (this.idleTimeoutMs === 0 || this.disposed) {
+          const closingConn = conn;
+          const escalate = () => { void closingConn.close(false); };
+          turnSignal.addEventListener('abort', escalate, { once: true });
+          try {
+            await this.detachAndClose(closingConn, !turnSignal.aborted);
+          } finally {
+            turnSignal.removeEventListener('abort', escalate);
+          }
+        } else {
+          armIdle = true;
         }
-      } else {
-        armIdle = true;
       }
       return result;
     } catch (error) {
       if (conn) {
-        if (conn.isReusable() && !this.disposed) {
-          // Cooperative cancel settled cleanly on AbortSignal: keep the warm connection alive.
-          if (this.idleTimeoutMs === 0) {
-            await this.detachAndClose(conn, true);
-          } else {
-            armIdle = true;
+        if (conn.isAlive() && !this.disposed) {
+          // Cooperative cancel / RPC error / sibling turn still running: keep the warm connection alive.
+          if (this.activeTurnCount === 1 && conn.isReusable()) {
+            if (this.idleTimeoutMs === 0) {
+              await this.detachAndClose(conn, true);
+            } else {
+              armIdle = true;
+            }
           }
         } else {
           await this.detachAndClose(conn, false);
@@ -2469,8 +2678,10 @@ export class QoderAcpSession {
       }
       throw error;
     } finally {
-      this.busy = false;
-      if (armIdle) this.armIdleTimer();
+      this.activeTurnCount--;
+      if (armIdle && !this.busy && this.activeOps === 0) {
+        this.armIdleTimer();
+      }
     }
   }
 
@@ -2809,7 +3020,7 @@ export class QoderAcpSession {
     if (this.busy) throw new Error('qoder_acp_busy');
     if (!sessionId.trim()) throw new Error('qoder_acp_session_invalid');
     signal?.throwIfAborted();
-    this.busy = true;
+    this.exclusiveOpInFlight = true;
     this.activeOps++;
     this.clearIdleTimer();
     const targetSessionId = sessionId.trim();
@@ -2911,8 +3122,8 @@ export class QoderAcpSession {
       throw error;
     } finally {
       this.activeOps--;
-      this.busy = false;
-      if (this.activeOps === 0) this.armIdleTimer();
+      this.exclusiveOpInFlight = false;
+      if (this.activeOps === 0 && !this.busy) this.armIdleTimer();
     }
   }
 
@@ -2924,7 +3135,7 @@ export class QoderAcpSession {
     if (this.busy) throw new Error('qoder_acp_busy');
     signal?.throwIfAborted();
     const opSignal = signal ? AbortSignal.any([signal, this.lifecycle.signal]) : this.lifecycle.signal;
-    this.busy = true;
+    this.exclusiveOpInFlight = true;
     this.activeOps++;
     this.clearIdleTimer();
     return opSignal;
@@ -2932,8 +3143,8 @@ export class QoderAcpSession {
 
   private endExclusiveOperation(): void {
     this.activeOps--;
-    this.busy = false;
-    if (this.activeOps === 0) this.armIdleTimer();
+    this.exclusiveOpInFlight = false;
+    if (this.activeOps === 0 && !this.busy) this.armIdleTimer();
   }
 
   private async awaitExclusiveOperation<T>(
@@ -3168,10 +3379,10 @@ export class QoderAcpSession {
 
   private armIdleTimer(): void {
     this.clearIdleTimer();
-    if (this.disposed || this.busy || this.activeOps > 0 || !this.connection || this.idleTimeoutMs <= 0) return;
+    if (this.disposed || this.busy || this.activeOps > 0 || !this.connection || !this.connection.isReusable() || this.idleTimeoutMs <= 0) return;
     this.idleTimer = setTimeout(() => {
       this.idleTimer = undefined;
-      if (this.busy || this.activeOps > 0 || !this.connection) return;
+      if (this.busy || this.activeOps > 0 || !this.connection || !this.connection.isReusable()) return;
       void this.detachAndClose(this.connection, true);
     }, this.idleTimeoutMs);
     this.idleTimer.unref?.();

@@ -341,6 +341,8 @@ Grok Build、Reasonix、OpenCode 2、DeepSeek Harness（dsh / dsh-tui）、MiniM
 | AtomCode | `atomcode` | `atomcode` |
 | CodeBuddy Code | `codebuddy` | `codebuddy` |
 
+**Grok Build**：Dashboard 从探测环境的 `GROK_HOME`（默认 `~/.grok`）下的 `models_cache.json` 读取可见模型。找不到 `grok` 可执行文件或缓存不可用时，模型选择器回退到内置候选，包括 `grok-4.7` 和 `grok-4.7-build-fast`。
+
 **OpenCode 2**：Botmux 默认通过 `OPENCODE_CLI_CONFIG_CONTENT` 关闭升级说明弹窗，优先于本地 `cli.json`，不修改文件。若要显示弹窗，在该 Bot 的 `env` 中设置 `"OPENCODE_CLI_CONFIG_CONTENT": "{\"highlights\":true}"`。出现弹窗时，首条消息会留在队列中，直到你在 Web 终端关闭弹窗。
 
 **Forge × TraeX**：想经 Forge 启动 TraeX，在 `botmux setup` 或 Dashboard 的 CLI 菜单里选「Forge x TraeX」，或在 `bots.json` 写 `"cliId": "traex", "cliLaunchMode": "forge-traex"`。botmux 会改用 `forge run --agent traex --agent-args ...` 启动，所以 `forge` 要在 PATH 上。这种启动方式只能配 `cliId: "traex"`，而且不能和 `wrapperCli`、`cliRuntime`、`cliPathOverride`、文件沙盒或 `readIsolation` 一起用，否则配置会被拒绝。

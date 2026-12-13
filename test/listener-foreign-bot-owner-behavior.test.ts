@@ -125,6 +125,7 @@ function makeCtx(anchor: string, messageId: string): any {
     // message-listener authorized path: bypasses the allowedUsers quota gate so
     // a third-party bot's card actually spawns a topic (that's the feature).
     messageListener: {
+      execution: { turnId: messageId, revision: 'listener-generation-one' },
       name: 'Argos',
       prompt: 'analyze this alert',
       messageText: 'alert fired: disk 95%',
@@ -165,6 +166,7 @@ describe('handleNewTopic — foreign-bot sender never owns the session (review P
 
     expect(mocks.createSession).toHaveBeenCalledTimes(1);
     const session = mocks.created[0];
+    expect(session.messageListenerExecutions?.om_alert_1).toEqual({ turnId: 'om_alert_1', revision: 'listener-generation-one' });
     // The whole point: a bot must NOT be the owner.
     expect(session.ownerOpenId).toBeUndefined();
     expect(session.ownerUnionId).toBeUndefined();

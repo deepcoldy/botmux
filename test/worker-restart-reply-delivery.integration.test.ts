@@ -34,8 +34,10 @@ setInterval(()=>{},1000);
   const child = spawnNodeTsScript(resolve('src/worker.ts'), [], { env, cwd: resolve('.'), stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
   let logs = ''; child.stdout?.on('data', b => logs += b); child.stderr?.on('data', b => logs += b);
   const exit = new Promise(r => child.once('exit', r));
+  // The parent can read while the fake CLI is still appending. A newline
+  // marks a complete record, so leave an unfinished tail for the next poll.
   const lines = (): any[] => existsSync(output)
-    ? readFileSync(output, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
+    ? readFileSync(output, 'utf8').split('\n').slice(0, -1).filter(Boolean).map(l => JSON.parse(l))
     : [];
   const waitFor = async (n: number) => {
     const deadline = Date.now() + WAIT_MS;

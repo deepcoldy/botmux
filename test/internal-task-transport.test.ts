@@ -1,6 +1,8 @@
 import { InternalTaskRuntimeStore } from '../src/core/internal-task-runtime-store.js';
 import { reconcileInternalWorkerExecutions } from '../src/services/internal-task-worker-runtime.js';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { hydrateInternalTaskOffer } from '../src/services/internal-task-artifact-context.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -8,6 +10,8 @@ import { InternalTaskTransport, InternalTaskWorkerInbox, createLarkInternalTaskP
 import { INTERNAL_TASK_PREFIX, internalTaskFingerprint, type InternalTaskEnvelope } from '../src/services/internal-task-protocol.js';
 import { InternalTaskInboxStore } from '../src/core/internal-task-inbox-store.js';
 import { InternalTaskConsumer } from '../src/services/internal-task-consumer.js';
+import { renderInternalTaskCard, readInternalTaskCard } from '../src/im/lark/internal-task-card.js';
+import { INTERNAL_TASK_KINDS, admitInternalTaskMessage, validInternalTaskIngressConfig } from '../src/services/internal-task-protocol.js';
 
 const native = vi.hoisted(() => ({ create: vi.fn(), reply: vi.fn(), detail: vi.fn(), uploadImage: vi.fn(), uploadFile: vi.fn(), download: vi.fn(), client: vi.fn() }));
 vi.mock('../src/bot-registry.js', () => ({ getBotClient: native.client }));
@@ -89,6 +93,120 @@ describe('fixed-group program transport', () => {
 });
 
 describe('native Lark adapter boundaries', () => {
+  it('round trips every kind through collapsed cards without active mentions from task data', async () => {
+    const transport = new InternalTaskTransport(directory(), config, createLarkInternalTaskProvider('card'));
+    native.detail.mockResolvedValue({ items: [{ message_id: 'om_topic', chat_id: 'oc_internal', deleted: false }] });
+    native.reply.mockResolvedValue({ code: 0, data: { message_id: 'om_reply' } });
+    for (const kind of INTERNAL_TASK_KINDS) {
+      const e = envelope(kind);
+      e.payload.spec = { instruction: '乘法 <at id=all></at>\n🚀', input: { x: 317, y: 29 } };
+      e.payload.output = { content: '9193 <at id=ou_intruder></at>' };
+      e.payload.outcome = 'completed';
+      await transport.sendEnvelope(e);
+      const sent = native.reply.mock.calls.at(-1)![0];
+      expect(sent.path.message_id).toBe(e.executionRootId);
+      expect(sent.data).toMatchObject({ msg_type: 'interactive', reply_in_thread: true });
+      const card = JSON.parse(sent.data.content);
+      const front = card.body.elements.slice(0, -1);
+      const details = card.body.elements.at(-1);
+      expect(details.expanded).toBe(false);
+      expect(JSON.stringify([front, card.config, details.header])).not.toContain(INTERNAL_TASK_PREFIX);
+      expect([...front, ...details.elements].filter(x => x.tag === 'markdown').map(x => x.content))
+        .toEqual(['<at id=ou_remote_in_main_domain></at>']);
+      if (kind === 'RESULT') expect(JSON.stringify(front)).toContain('9193');
+      if (kind === 'OFFER') expect(JSON.stringify(front)).toContain('317');
+      const read = readInternalTaskCard(JSON.stringify({ user_dsl: sent.data.content }));
+      if (read.kind !== 'protocol') throw Error('missing data');
+      const host = { senderType: 'bot', verifiedSourceAppId: e.sourceAppId, receiverAppId: e.targetAppId,
+        chatId: e.executionChatId, rootId: e.executionRootId, fixedChatId: e.executionChatId,
+        allowedAppIds: new Set([e.sourceAppId,e.targetAppId]) };
+      expect(admitInternalTaskMessage(read.text, host)).toEqual({kind:'accepted',envelope:e,fingerprint:internalTaskFingerprint(e)});
+      expect(admitInternalTaskMessage(read.text, {...host, rootId: 'other'}).kind).toEqual('rejected');
+    }
+  });
+  it('reuses the original text topic and receipt after upgrading, including redelivery', async () => {
+    const dir = directory();
+    const e = envelope();
+    const legacy = new InternalTaskTransport(dir, config, createLarkInternalTaskProvider(), () => 1);
+    native.detail.mockResolvedValue({ items: [{ message_id: 'om_topic', chat_id: 'oc_internal', deleted: false }] });
+    native.create.mockResolvedValue({ code: 0, data: { message_id: 'om_topic' } });
+    native.reply.mockResolvedValue({ code: 0, data: { message_id: 'om_original' } });
+    await legacy.ensureTopic('parent','task',1,1);
+    await legacy.sendEnvelope(e);
+    const card = new InternalTaskTransport(dir, config, createLarkInternalTaskProvider('card'), () => 32_000);
+    expect(await card.ensureTopic('parent','task',1,1,{instruction:'核算'})).toBe('om_topic');
+    expect(await card.sendEnvelope(e)).toBe('om_original');
+    expect(native.create).toHaveBeenCalledOnce();
+    expect(native.reply).toHaveBeenCalledOnce();
+    expect(await card.retransmitUnconfirmed()).toBe(1);
+    const retry = native.reply.mock.calls[1][0].data;
+    const first = JSON.parse(native.reply.mock.calls[0][0].data.content).text;
+    expect(readInternalTaskCard(retry.content)).toEqual({ kind: 'protocol', text: first.slice(first.indexOf(INTERNAL_TASK_PREFIX)) });
+    expect(retry.uuid).not.toEqual(native.reply.mock.calls[0][0].data.uuid);
+  });
+  it('keeps the seed inert and refuses duplicate slots and ordinary card lookalikes', () => {
+    const seed = renderInternalTaskCard(INTERNAL_TASK_PREFIX + JSON.stringify({ kind: 'TOPIC_SEED' }), { instruction:'核算 55' });
+    expect(seed).toContain('55');
+    expect(seed).not.toContain(INTERNAL_TASK_PREFIX);
+    expect(readInternalTaskCard(seed).kind).toBe('consume');
+    const wire = INTERNAL_TASK_PREFIX + JSON.stringify(envelope());
+    const card = JSON.parse(renderInternalTaskCard('<at user_id="ou_remote"></at> ' + wire));
+    const panel = card.body.elements.at(-1);
+    panel.elements.push(panel.elements[0]);
+    expect(readInternalTaskCard(JSON.stringify(card)).kind).toBe('consume');
+    card.body.elements = [{tag:'markdown',content:wire}];
+    expect(readInternalTaskCard(JSON.stringify(card)).kind).toBe('ordinary');
+    expect(validInternalTaskIngressConfig({...config,enabled:true,presentation:'card'})).toBe(true);
+    expect(validInternalTaskIngressConfig({...config,enabled:true,presentation:'wrong'})).toBe(false);
+  });
+  it.each(['"', '\\'])('budgets the final escaped request and reuses the file after switching formats (%s)', async char => {
+    const dir = directory();
+    const e = envelope('RESULT');
+    e.payload = {outcome:'completed',output:{content:char.repeat(5400)},evidence:['checked'],sideEffect:'none'};
+    expect(Buffer.byteLength(JSON.stringify(e))).toBeLessThan(20_000);
+    native.detail.mockResolvedValue({ items: [{ message_id: 'om_topic', chat_id: 'oc_internal', deleted: false }] });
+    native.uploadFile.mockResolvedValue('file_key');
+    native.reply.mockImplementation(async ({data}) => ({code:0,data:{message_id:'om_' + data.msg_type}}));
+    const send = (format: 'card'|'text') => new InternalTaskTransport(dir, config, createLarkInternalTaskProvider(format)).sendEnvelope(e);
+    expect(await send('card')).toBe('om_interactive');
+    expect(await send('text')).toBe('om_interactive');
+    const requests = native.reply.mock.calls.map(([arg]) => arg.data);
+    expect(requests.map(r => r.msg_type)).toEqual(['file','interactive']);
+    for (const req of requests) expect(Buffer.byteLength(JSON.stringify(req))).toBeLessThanOrEqual(30_000);
+    const decoded = readInternalTaskCard(requests[1].content);
+    if (decoded.kind !== 'protocol') throw Error('missing file wire');
+    const ref = JSON.parse(decoded.text.slice(INTERNAL_TASK_PREFIX.length)).payload.contextArtifact;
+    expect(ref.messageId).toBe('om_file');
+    expect(ref.size).toBe(Buffer.byteLength(JSON.stringify(e.payload)));
+  });
+  it.each([false,true])('hydrates an escaped legacy OFFER across restart and format change (old upload=%s)', async oldUpload => {
+    const dir = directory(), e = envelope();
+    e.payload = {instruction:'"'.repeat(5400)};
+    expect(Buffer.byteLength(JSON.stringify(e))).toBeLessThan(20_000);
+    const upload = vi.fn(async (_app:string,_type:string,_bytes:Buffer) => 'file_key');
+    const {write} = wireProvider();
+    const provider:InternalTaskWireProvider = {
+      requiresArtifact:createLarkInternalTaskProvider('card').requiresArtifact, write, upload,
+      download:async ({savePath})=>{writeFileSync(savePath,upload.mock.calls[0][2]);},
+    };
+    if (oldUpload) {
+      const id='context_'+createHash('sha256').update(e.eventId).digest('hex');
+      await new InternalTaskTransport(dir,config,provider).publishArtifact(e.executionRootId,id,
+        {type:'file',name:'task-context.json',bytes:Buffer.from(JSON.stringify(e.payload))});
+    }
+    const transport = new InternalTaskTransport(dir,config,provider);
+    await transport.sendEnvelope(e);
+    await new InternalTaskTransport(dir,config,{...provider,requiresArtifact:()=>false}).sendEnvelope(e);
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledTimes(2);
+    const expected = {...e.payload,identityMode:'independent_remote'};
+    expect(JSON.parse(upload.mock.calls[0][2].toString())).toEqual(oldUpload ? e.payload : expected);
+    const outer = JSON.parse(write.mock.calls[1][0].content.split(INTERNAL_TASK_PREFIX)[1]);
+    expect(outer.payload.identityMode).toBe('independent_remote');
+    expect((await hydrateInternalTaskOffer(outer,transport,directory())).payload).toEqual(expected);
+    outer.payload.identityMode='original_local';
+    await expect(hydrateInternalTaskOffer(outer,transport,directory())).rejects.toThrow('identity_mismatch');
+  });
   it('uses only local app credentials, exact replies, and no top-level fallback', async () => {
     native.detail.mockResolvedValue({ items: [{ message_id: 'om_topic', chat_id: 'oc_internal', deleted: false }] });
     native.reply.mockResolvedValue({ code: 0, data: { message_id: 'om_reply' } });
@@ -203,6 +321,7 @@ describe('durable worker controls', () => {
     expect(()=>restarted.queueReport(claim.sessionId,'STARTED',{})).toThrow('unavailable');
   });
   it('program heartbeat waits for native receipt, coalesces by minute and never claims execution from fork admission', () => {
+    vi.useFakeTimers();vi.setSystemTime(1100);
     const controls = new InternalTaskWorkerInbox(directory(),'cli_remote');
     controls.acceptControl(envelope(),'a'.repeat(64));const [claim]=controls.claimOffers();controls.completeStart(claim);
     reconcileInternalWorkerExecutions(controls,()=>({live:false,terminal:false,preparing:true}),1000);
@@ -234,17 +353,26 @@ describe('durable worker controls', () => {
     expect(controls.pendingReports().find(r=>r.kind==='RESULT')?.payload.sideEffect).toBe('unknown');
   });
   it('100 persistent heartbeat reports update host state without creating parent wake actions', () => {
+    vi.useFakeTimers();vi.setSystemTime(0);
     const dir=directory(),controls=new InternalTaskWorkerInbox(dir,'cli_remote'),runtime=new InternalTaskRuntimeStore(dir,'cli_main');
     runtime.transition({kind:'plan',parentTaskId:'parent',planRevision:1,eventId:'plan',tasks:[{taskId:'task',operationId:'read',producerId:'cli_remote',dependencies:[],inputDigest:'i',contractDigest:'c'}]});
     runtime.bindExecutionRoute('parent','task',1,1,{producerId:'cli_remote',chatId:'oc_internal',rootId:'om_topic'});
     controls.acceptControl(envelope(),'a'.repeat(64));const [claim]=controls.claimOffers();controls.completeStart(claim);controls.queueReport(claim.sessionId,'STARTED',{});
-    for(let i=0;i<100;i++) reconcileInternalWorkerExecutions(controls,()=>({live:true,terminal:false}),i*60_000);
-    const reports=controls.pendingReports();expect(reports.filter(r=>r.kind==='HEARTBEAT')).toHaveLength(100);
-    reports.forEach((r,i)=>expect(runtime.acceptReport(r,i.toString(16).padStart(64,'0'))).toBe('processed'));
+    for(let i=0;i<100;i++) {
+      vi.setSystemTime(i*60_000);
+      reconcileInternalWorkerExecutions(controls,()=>({live:true,terminal:false}),Date.now());
+      const reports=controls.pendingReports();expect(reports.filter(r=>r.kind==='HEARTBEAT')).toHaveLength(1);
+      for(const report of reports) {
+        expect(runtime.acceptReport(report,internalTaskFingerprint(report))).toBe('processed');
+        controls.reportSent(report.eventId);
+      }
+      expect(runtime.expireExecutions('parent')).toBe(0);
+    }
     expect(runtime.pendingActions('parent').filter(a=>a.kind==='wake_review')).toEqual([]);
     expect(runtime.snapshot('parent')?.tasks.task.status).toBe('running');
   });
   it('persists peer presence, ignores stale sequence and rejects same-sequence conflicting load', () => {
+    vi.useFakeTimers();vi.setSystemTime(120_001);
     const root=directory(),sender=new InternalTaskWorkerInbox(root,'cli_main'),receiver=new InternalTaskWorkerInbox(root,'cli_remote');
     sender.queuePresence('cli_remote','oc_internal','om_presence',0,2,120_000);
     sender.queuePresence('cli_remote','oc_internal','om_presence',2,2,120_001);
@@ -257,10 +385,38 @@ describe('durable worker controls', () => {
     expect(receiver.acceptControl({...presence,eventId:'conflict',payload:{online:true,running:1,capacity:2}},'c'.repeat(64))).toBe('rejected');
     expect(receiver.claimOffers()).toEqual([]);
   });
+  it('expires only old samples on restart, preserving receipts and results and bounding presence by sample time', () => {
+    vi.useFakeTimers();vi.setSystemTime(120_001);
+    const root=directory(),sender=new InternalTaskWorkerInbox(root,'cli_remote'),receiver=new InternalTaskWorkerInbox(root,'cli_main');
+    sender.queuePresence('cli_main','oc_internal','om_presence',0,2);
+    const [presence] = sender.pendingReports();
+    sender.acceptControl(envelope(),internalTaskFingerprint(envelope()));
+    const [claim]=sender.claimOffers();sender.completeStart(claim);
+    sender.queueReceipt(envelope(),internalTaskFingerprint(envelope()));
+    sender.queueReport(claim.sessionId,'ACK',{});
+    sender.queueHeartbeat(claim.sessionId);
+    sender.queueReport(claim.sessionId,'RESULT',{outcome:'completed',evidence:['done'],output:'ok',sideEffect:'none'});
+    expect(sender.pendingReports().map(r=>r.kind)).toContain('HEARTBEAT');
+    vi.setSystemTime(7_320_001);
+    const restarted = new InternalTaskWorkerInbox(root,'cli_remote');
+    expect(restarted.pendingReports().map(r=>r.kind).sort()).toEqual(['ACK','RECEIPT','RESULT']);
+    expect(receiver.acceptControl(presence,internalTaskFingerprint(presence))).toBe('processed');
+    expect(receiver.observedPeers()).toEqual([]);
+    const future={...presence,seq:99999,eventId:'future'};
+    receiver.acceptControl(future,internalTaskFingerprint(future));
+    expect(receiver.observedPeers()).toEqual([]);
+    restarted.queuePresence('cli_main','oc_internal','om_presence',1,2);
+    const fresh=restarted.pendingReports().find(r=>r.kind==='PRESENCE')!;
+    vi.setSystemTime(7_499_999);
+    receiver.acceptControl(fresh,internalTaskFingerprint(fresh));
+    expect(receiver.observedPeers()[0].presence.expiresAt).toBe(7_500_000);
+    vi.setSystemTime(7_500_000);
+    expect(receiver.observedPeers()).toEqual([]);
+  });
   it('trusted presence is consumed by host controls without parent runtime or model dispatch', async () => {
     vi.useFakeTimers();const root=directory(),inbox=new InternalTaskInboxStore(root,'cli_remote'),controls=new InternalTaskWorkerInbox(root,'cli_remote');
     const runtime={acceptReport:vi.fn(()=> 'processed' as const)},consumer=new InternalTaskConsumer({getResources:()=>({inbox,runtime,controls})});consumers.push(consumer);consumer.start();
-    inbox.accept({...envelope('PRESENCE'),payload:{online:true,running:0,capacity:1}},'a'.repeat(64));
+    inbox.accept({...envelope('PRESENCE'),seq:Math.floor(Date.now()/60_000),payload:{online:true,running:0,capacity:1}},'a'.repeat(64));
     await vi.advanceTimersByTimeAsync(1);expect(runtime.acceptReport).not.toHaveBeenCalled();expect(controls.observedPeers()).toHaveLength(1);
   });
   it('redelivers a lost IM event without a new business attempt, stops on durable application receipt, and bounds retry', async () => {

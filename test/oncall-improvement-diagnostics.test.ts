@@ -74,3 +74,15 @@ it('accepts the user im:chat grant as satisfying im:chat:read', async () => {
   });
   expect(fromConsole.appPermissions.scopes.find(s => s.scope === 'im:chat:read')?.status).toBe('granted');
 });
+
+it('distinguishes permissions needed only by follow from the active review scope', async () => {
+  const follow = { ...bot, ownerGroupFollow: { enabled: true } };
+  const options = { readConsole: noConsole, fetcher: vi.fn(async (url: string | URL | Request) =>
+    String(url).endsWith('/internal') ? Response.json({ code: 0, tenant_access_token: 'fixture' })
+      : Response.json({ code: 0, data: { scopes: [] } })) };
+  const bound = await oncallAuthorizationDiagnostics(follow, draft, 'local', options);
+  expect(bound.appPermissions.scopes.filter(s => s.followOnly && s.status === 'missing').map(s => s.scope))
+    .toEqual(['im:chat:read', 'im:chat.members:write_only']);
+  const expanded = await oncallAuthorizationDiagnostics(follow, { ...draft, expansion: { kind: 'all' } }, 'local', options);
+  expect(expanded.appPermissions.scopes.filter(s => s.followOnly).map(s => s.scope)).toEqual(['im:chat.members:write_only']);
+});
