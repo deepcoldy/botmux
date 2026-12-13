@@ -4,7 +4,7 @@
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -15,6 +15,8 @@ import {
   parseLsofCwdOutput,
   procEntryOwnership,
 } from '../src/utils/dir-process-probe.js';
+
+const itLinuxNonRoot = process.platform === 'linux' && process.getuid?.() !== 0 ? it : it.skip;
 
 const children: ChildProcess[] = [];
 const dirs: string[] = [];
@@ -160,13 +162,12 @@ describe('findLiveProcessReferences', () => {
     expect(await findLiveProcessReferences(['/x'], { platform: 'linux', procRoot: proc })).toBeNull();
   });
 
-  it.runIf(process.platform === 'linux')('returns unknown when a same-user process denies evidence reads', async () => {
+  itLinuxNonRoot('returns unknown when a same-user process denies evidence reads', async () => {
     // PR_SET_DUMPABLE=0 / missing CAP_SYS_PTRACE makes cwd/environ/fd EACCES
     // even for the process owner. A global "some process was observed" flag
     // must not turn that incomplete proof into a proven-empty reference set.
-    // Root bypasses DAC, so this is a no-op locally; the unprivileged CI runner
-    // exercises the real EACCES path (verified separately with a nobody probe).
-    if (typeof process.getuid === 'function' && process.getuid() === 0) return;
+    // Root bypasses DAC, so this test is explicitly skipped under uid 0 via
+    // itLinuxNonRoot instead of silently passing with an early return (#5058).
     const proc = tempDir();
     // Positive control: a fully readable sibling makes observedAnyProcess=true,
     // so the null below can only come from the same-user denial flag rather
@@ -264,6 +265,29 @@ describe('findLiveProcessReferences', () => {
     expect(found?.has(scratch)).toBe(true);
     expect(found?.has(other)).toBe(false);
   });
+
+  itLinuxNonRoot('returns a live reference set for a non-root scan even when uid=0 root processes deny /proc/<pid>/fd (#5058)', async () => {
+    // Real Linux hosts always run uid=0 daemons (PID 1 systemd, etc.) whose
+    // /proc/<pid>/{environ,cwd,fd} return EACCES to non-root scanners. Include
+    // real /proc/1 alongside our own sleeper in an isolated symlink-farm proc
+    // root so the test exercises real kernel EACCES from uid=0 without being
+    // poisoned by unrelated same-user PR_SET_DUMPABLE=0 host processes.
+    expect(existsSync('/proc/1')).toBe(true);
+    const pid1Owner = procEntryOwnership('/proc', '1');
+    expect(pid1Owner).toEqual({ exists: true, uid: 0 });
+
+    const scratch = tempDir();
+    const other = tempDir();
+    const child = await sleeper(scratch, { TMPDIR: scratch });
+    const procRoot = tempDir();
+    symlinkSync('/proc/1', join(procRoot, '1'));
+    symlinkSync(`/proc/${child.pid}`, join(procRoot, String(child.pid)));
+
+    const found = await findLiveProcessReferences([scratch, other], { procRoot });
+    expect(found).not.toBeNull();
+    expect(found?.has(scratch)).toBe(true);
+    expect(found?.has(other)).toBe(false);
+  });
 });
 
 describe('denied-read completeness classification (#5044)', () => {
@@ -281,8 +305,9 @@ describe('denied-read completeness classification (#5044)', () => {
     expect(deniedReadRequiresIncompleteProof(deniedError, { exists: true, uid: 1000 }, 1000)).toBe(true);
   });
 
-  it('tolerates a live denial from another user', () => {
+  it('tolerates a live denial from another user, including uid=0 system daemons for non-root scanners (#5058)', () => {
     expect(deniedReadRequiresIncompleteProof(deniedError, { exists: true, uid: 2000 }, 1000)).toBe(false);
+    expect(deniedReadRequiresIncompleteProof(deniedError, { exists: true, uid: 0 }, 1000)).toBe(false);
   });
 
   it('fails closed when ownership or scanner uid is unknown on a live entry', () => {
@@ -301,5 +326,32 @@ describe('denied-read completeness classification (#5044)', () => {
     const ownership = procEntryOwnership(proc, '4242');
     expect(ownership.exists).toBe(true);
     if (ownership.exists) expect(typeof ownership.uid).toBe('number');
+  });
+
+  it('preserves statusUid when stat fails with a non-missing error like EACCES (#5058)', () => {
+    const proc = tempDir();
+    const pidDir = join(proc, '4242');
+    mkdirSync(pidDir, { recursive: true });
+    writeFileSync(join(pidDir, 'status'), 'Name:\tdaemon\nUid:\t2000\t2000\t2000\t2000\n');
+
+    const ownership = procEntryOwnership(proc, '4242', {
+      statEntry: () => { throw Object.assign(new Error('EACCES'), { code: 'EACCES' }); },
+    });
+    expect(ownership).toEqual({ exists: true, uid: 2000 });
+    expect(deniedReadRequiresIncompleteProof(deniedError, ownership, 1000)).toBe(false);
+
+    // Missing proc entry errors must still report exists: false even after status was read.
+    for (const code of ['ENOENT', 'ESRCH'] as const) {
+      expect(procEntryOwnership(proc, '4242', {
+        statEntry: () => { throw Object.assign(new Error(code), { code }); },
+      })).toEqual({ exists: false });
+    }
+
+    // Without a readable status UID, a non-missing stat error still fails closed with uid: undefined.
+    const noStatusDir = join(proc, '4243');
+    mkdirSync(noStatusDir, { recursive: true });
+    expect(procEntryOwnership(proc, '4243', {
+      statEntry: () => { throw Object.assign(new Error('EACCES'), { code: 'EACCES' }); },
+    })).toEqual({ exists: true, uid: undefined });
   });
 });
