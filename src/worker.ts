@@ -51302,13 +51302,16 @@ async function spawnCliBody(
         + 'forward that variable to the plugin environment (or disable the allowlist withholding) so the first prompt is delivered',
       );
     }
-    // dsh-tui's blinking cursor makes PTY quiescence unusable; its ready and
-    // turn-idle hook commands are the lifecycle edges that release the first and
-    // follow-up prompts. An allowlist stripping them stalls the queue (the
-    // turn-idle loss is permanent for later messages), so refuse pre-launch.
-    const lifecycleRequiredKeys: string[] = [];
-    if (cliAdapter.injectsReadyHook === true) lifecycleRequiredKeys.push('BOTMUX_READY_COMMAND');
-    if (cliAdapter.injectsTurnIdleHook === true) lifecycleRequiredKeys.push('BOTMUX_TURN_IDLE_COMMAND');
+    // dsh-tui's blinking cursor makes PTY quiescence unusable; its bridge reads
+    // the ready and turn-idle commands FROM THE ENV (the only runtime env
+    // consumers of these keys). An allowlist stripping them stalls the first
+    // prompt (ready timeout) and, for turn-idle, every later message. Other
+    // injectsReadyHook adapters such as claude-code install the command via
+    // hookInstall/settings.json and never read this env, so they are excluded.
+    // Refuse pre-launch instead of running into a broken lifecycle.
+    const lifecycleRequiredKeys: string[] = cliAdapter.id === 'dsh-tui'
+      ? ['BOTMUX_READY_COMMAND', 'BOTMUX_TURN_IDLE_COMMAND']
+      : [];
     const withheldLifecycleKeys = runtimePluginWithheldEnvKeys({
       runtimePluginActive: !!runtime,
       requiredKeys: lifecycleRequiredKeys,

@@ -268,8 +268,13 @@ function captureRuntimePluginBinding(modulePath: string): { fingerprint: string 
   try {
     const content = readFileSync(modulePath);
     const fingerprint = createHash('sha256').update(modulePath).update('\0').update(content).digest('hex');
-    const st = statSync(modulePath);
-    const generation = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+    // bigint nanosecond timestamps avoid the ~1ms quantization of mtimeMs/ctimeMs
+    // under a tight rewrite burst. No generation token can be perfect against a
+    // concurrent writer that already owns write access to this trusted plugin
+    // path (that writer can run arbitrary code anyway); this closes ordinary
+    // editor/deploy A→B→A rollback windows.
+    const st = statSync(modulePath, { bigint: true });
+    const generation = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
     return { fingerprint, generation };
   } catch {
     return { fingerprint: undefined, generation: undefined };

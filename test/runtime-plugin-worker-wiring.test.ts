@@ -108,19 +108,19 @@ describe('runtime plugin persistent-pane wiring', () => {
     expect(block).toContain('finalEnvHasFile: !!spawnEnvPlan.childEnv[PI_INITIAL_PROMPT_FILE_ENV]');
   });
 
-  // 源码结构护栏(K2)：dsh-tui 的 ready/turn-idle 命令是闪烁光标 TUI 仅有的生命周期
-  // 释放边；allowlist 冻结剥除后必须在 spawn 前拒绝，而不是让首/后续提示永久排队。
-  it('refuses when the frozen env drops dsh-tui ready/turn-idle commands', () => {
-    const buildKeys = worker.indexOf('const lifecycleRequiredKeys: string[] = []');
+  // 源码结构护栏(K2)：dsh-tui 的 ready/turn-idle 命令由桥从 env 读取，是闪烁光标 TUI
+  // 仅有的生命周期释放边；allowlist 冻结剥除后必须在 spawn 前拒绝。注意必须按
+  // cliAdapter.id==='dsh-tui' 收窄——claude-code 也有 injectsReadyHook 但走 hookInstall，
+  // 不读该 env，不能被误拒。
+  it('refuses only dsh-tui when the frozen env drops its lifecycle commands', () => {
+    const buildKeys = worker.indexOf("const lifecycleRequiredKeys: string[] = cliAdapter.id === 'dsh-tui'");
     expect(buildKeys).toBeGreaterThan(-1);
     const guard = worker.indexOf('runtimePluginWithheldEnvKeys({');
     expect(guard).toBeGreaterThan(buildKeys);
     const spawn = worker.indexOf('backend.spawn(spawnBin, spawnArgs');
     expect(guard).toBeLessThan(spawn);
     const block = worker.slice(buildKeys, guard + 420);
-    expect(block).toContain('cliAdapter.injectsReadyHook === true');
     expect(block).toContain("'BOTMUX_READY_COMMAND'");
-    expect(block).toContain('cliAdapter.injectsTurnIdleHook === true');
     expect(block).toContain("'BOTMUX_TURN_IDLE_COMMAND'");
     expect(worker).toContain('Runtime plugin removed required dsh-tui lifecycle command(s)');
   });
