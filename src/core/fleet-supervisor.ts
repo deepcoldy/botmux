@@ -309,14 +309,16 @@ export class FleetSupervisor {
   /** Keep orphan rows addressable until their exact process generation exits. */
   private readonly orphanStops = new Map<string, Promise<void>>();
   /**
-   * Stop-bot command ids that `start()` already took ownership of (excluded from
-   * the spawn plan, orphan retirement fired, ack scheduled once durable). The
-   * one-shot post-start drain skips these so its name-keyed `stopOneBot` cannot
-   * cancel a DIFFERENT App ID's pending spawn that reused the same name while
-   * the start-time orphan retirement is still in flight (#5191 review P2).
-   * A later live SIGHUP drain still processes any id left on disk.
+   * Stop-bot command ids whose start()-side retirement is still in flight (the
+   * orphan/child stop has not settled and the command is not acknowledged yet).
+   * EVERY drain — the one-shot post-start replay and any later live-SIGHUP
+   * drain — skips an id in this set so a concurrent replay cannot run the
+   * name-keyed stopOneBot and cancel a DIFFERENT App ID's pending spawn that
+   * reused the old name (#5191 review P2). The id is released when retirement
+   * settles: success acks it; failure/ack-error leaves it queued and releases
+   * the guard so a later drain or next boot retries safely.
    */
-  private readonly startHandledStopIds = new Set<string>();
+  private readonly inFlightStopIds = new Set<string>();
   /**
    * Latest stop intent for an in-flight orphan retirement. A stop-bot that joins
    * a start-reconcile retirement (deduped onto the same promise) flips this so
@@ -549,7 +551,6 @@ export class FleetSupervisor {
       const hasEarlierBotCommand = cmdIndex > 0
         && queuedCommands.slice(0, cmdIndex).some((c) => c.op === 'start-bot' || c.op === 'stop-bot');
       if (hasEarlierBotCommand) continue;
-      this.startHandledStopIds.add(cmd.id);
       const inFlightStops: Promise<void>[] = [];
       for (const [name, p] of [...this.orphanStops.entries()]) {
         const stateRow = current.find(x => x.name === name);
@@ -570,15 +571,21 @@ export class FleetSupervisor {
         }
       }
       if (inFlightStops.length > 0) {
+        // Hold the universal drain guard for the whole retirement so neither the
+        // startup replay nor a later live SIGHUP re-runs this stop by name.
+        this.inFlightStopIds.add(cmd.id);
         void Promise.all(inFlightStops).then(
           () => {
             this.acknowledgeCommandSafely(cmd.id);
             this.log(`start: honored pending stop-bot ${cmd.name} (id ${cmd.id}) after stop completed`);
           },
           () => {
-            // Stop/retirement failed; keep stop-bot command durable on disk.
+            // Stop/retirement failed; keep stop-bot command durable on disk and
+            // release the guard so a later drain/boot can retry it.
           },
-        );
+        ).finally(() => {
+          this.inFlightStopIds.delete(cmd.id);
+        });
       } else {
         const hasLiveUnowned = current.some(p =>
           stopCommandMatchesProc(cmd, p)
@@ -952,10 +959,7 @@ export class FleetSupervisor {
    *  died before draining it) is dropped with a log line and no outcome: its
    *  caller has given up on it, and carrying it out now could undo an intent
    *  recorded since. The start-bot / stop-bot handling below is unchanged by it. */
-  async drainCommands(
-    commands: readonly FleetCommand[],
-    options: { /** One-shot post-start replay: skip stops start() already owns. */ skipStartHandledStops?: boolean } = {},
-  ): Promise<void> {
+  async drainCommands(commands: readonly FleetCommand[]): Promise<void> {
     for (const cmd of commands) {
       if (isFleetMemberCommandOp(cmd.op)) {
         if (!this.enqueuedSinceStart(cmd)) {
@@ -968,12 +972,12 @@ export class FleetSupervisor {
         this.acknowledgeCommandSafely(cmd.id);
         continue;
       }
-      // The post-start replay must not re-run a stop that start() already owns:
-      // its name-keyed stopOneBot could cancel a peer's pending spawn when the
-      // name was reused by a different App ID (#5191 review P2). start() acks
-      // the id once the orphan/stop is durable; if that fails it stays queued
-      // for a later live SIGHUP drain (which does not pass this option).
-      if (options.skipStartHandledStops && cmd.op === 'stop-bot' && this.startHandledStopIds.has(cmd.id)) {
+      // A stop whose start()-side retirement is still in flight is owned by
+      // that path; skip it in EVERY drain (startup replay or a later live
+      // SIGHUP) so a concurrent name-keyed stopOneBot cannot cancel a peer's
+      // pending spawn that reused the name. The guard is released on settle;
+      // failure/ack-error leaves the command queued for a later retry.
+      if (cmd.op === 'stop-bot' && this.inFlightStopIds.has(cmd.id)) {
         continue;
       }
       // PREFER THE KNOWN SPEC over the command payload. The queue carries only

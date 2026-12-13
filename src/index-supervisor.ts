@@ -155,7 +155,7 @@ async function main(): Promise<void> {
   };
   let draining = false;
   let drainAgain = false;
-  const drain = async (options: { startup?: boolean } = {}) => {
+  const drain = async () => {
     if (shuttingDown) return;
     if (!started) { drainAgain = true; return; }
     if (draining) { drainAgain = true; return; }
@@ -166,14 +166,13 @@ async function main(): Promise<void> {
         // Peek commands without deleting them upfront: each command is
         // acknowledged by id inside supervisor.drainCommands() ONLY AFTER it
         // completes, so a SIGKILL mid-drain never drops an uncompleted stop-bot
-        // intent (#5004). The one-shot post-start replay skips stops that
-        // start() already owns so its name-keyed stop cannot hit a peer that
-        // reused the old name.
+        // intent (#5004). drainCommands itself skips a stop whose start-side
+        // retirement is still in flight, across every drain.
         await exclusive(async () => {
           const commands = readFleetCommands(fleetCommandPath());
           if (commands.length > 0) {
             logger.info(`[supervisor] SIGHUP → draining ${commands.length} command(s)`);
-            await supervisor.drainCommands(commands, { skipStartHandledStops: options.startup === true });
+            await supervisor.drainCommands(commands);
           }
         });
         await supervisor.reconcileGroup('wecom');
@@ -202,7 +201,7 @@ async function main(): Promise<void> {
   }
   started = true;
   if (drainAgain || readFleetCommands(fleetCommandPath()).length > 0) {
-    void drain({ startup: true });
+    void drain();
   }
   // Topic search disabled: remove a real (non-symlink) index directory. This must
   // stay synchronous immediately after start() and BEFORE any await below: the

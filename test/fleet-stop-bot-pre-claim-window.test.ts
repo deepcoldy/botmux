@@ -631,13 +631,19 @@ describe('fleet stop-bot pre-claim bootstrap window & crash-safe drain (#5004)',
     }
   }, 30_000);
 
-  it('reclaims an App-ID orphan at start but leaves the peer that reused its name running', async () => {
-    const { configDir, distDir, markerDir } = makeTempHome('botmux-5004-orphan-id-');
-    writeFakeDaemon(distDir, markerDir);
+  it('a later live drain never replays an in-flight start-owned stop beside an unrelated start', async () => {
+    const { configDir, distDir, markerDir } = makeTempHome('botmux-5004-inflight-drain-');
+    // Trap SIGTERM long enough to keep start()'s orphan retirement in flight while
+    // we drive a second, live-SIGHUP-style drain.
+    writeFakeDaemon(distDir, markerDir, { trapSigtermMs: 2500 });
     const statePath = join(configDir, 'fleet-state.json');
     const commandPath = join(configDir, 'fleet-commands.json');
+    const stopCmd = {
+      id: 'stale-stop-a', op: 'stop-bot' as const, name: 'botmux-shared', appId: 'cli_a',
+      botIndex: 0, at: '2026-12-13T00:00:00.000Z',
+    };
 
-    // A live orphan daemon still carries A's stable App ID under the shared name.
+    // A live trapped orphan still carries A's App ID under the shared name.
     const orphan = spawn(process.execPath, [join(distDir, 'index-daemon.js')], { stdio: 'ignore' });
     spawnedChildren.push(orphan);
     await delay(400);
@@ -650,10 +656,7 @@ describe('fleet stop-bot pre-claim bootstrap window & crash-safe drain (#5004)',
         restarts: 0, lastExitCode: null, startedAt: 'T',
       }],
     }));
-    enqueueFleetCommand(commandPath, {
-      id: 'stale-stop-a', op: 'stop-bot', name: 'botmux-shared', appId: 'cli_a',
-      botIndex: 0, at: '2026-12-13T00:00:00.000Z',
-    });
+    enqueueFleetCommand(commandPath, stopCmd);
 
     const specA = { name: 'botmux-a-renamed', appId: 'cli_a', botIndex: 0 };
     const specB = { name: 'botmux-shared', appId: 'cli_b', botIndex: 1 };
@@ -663,17 +666,31 @@ describe('fleet stop-bot pre-claim bootstrap window & crash-safe drain (#5004)',
       distDir,
       daemonEnv: {},
       cwd: configDir,
+      killTimeoutMs: 10_000,
       log: () => {},
     });
     try {
       sup.start([specA, specB]);
-      // Mirror index-supervisor's one-shot post-start replay: it must skip the
-      // stop start() already owns, otherwise its name-keyed stopOneBot clears
-      // peer B's pending spawn retry and the reused-name bot never comes up.
-      await sup.drainCommands(readFleetCommands(commandPath), { skipStartHandledStops: true });
-      // The App-ID orphan is retired …
-      expect(await waitFor(() => orphan.pid !== undefined && !pidAlive(orphan.pid), 10_000)).toBe(true);
-      // … while the peer B that reused the name is admitted and stays online.
+
+      // A later unrelated `start-bot C` triggers a live-SIGHUP drain that still
+      // sees the not-yet-acked stop. Every drain must skip the in-flight id so
+      // its name-keyed stopOneBot cannot clear peer B's spawn retry.
+      const startC = {
+        id: 'start-c', op: 'start-bot' as const, name: 'botmux-c', appId: 'cli_c',
+        botIndex: 2, at: '2026-12-13T00:00:03.000Z',
+      };
+      await sup.drainCommands([stopCmd, startC]);
+
+      // The unrelated start C is carried out immediately …
+      const cOnline = await waitFor(() => {
+        const c = readFleetState(statePath)?.procs.find((p) => p.appId === 'cli_c');
+        return Boolean(c && c.status === 'online' && pidAlive(c.pid));
+      }, 10_000);
+      expect(cOnline).toBe(true);
+
+      // … the trapped A orphan is eventually retired …
+      expect(await waitFor(() => orphan.pid !== undefined && !pidAlive(orphan.pid), 12_000)).toBe(true);
+      // … and the name-reusing peer B is admitted once the orphan clears.
       const bOnline = await waitFor(() => {
         const b = readFleetState(statePath)?.procs.find((p) => p.appId === 'cli_b');
         return Boolean(b && b.status === 'online' && pidAlive(b.pid));
@@ -684,5 +701,5 @@ describe('fleet stop-bot pre-claim bootstrap window & crash-safe drain (#5004)',
       await sup.stopAll();
       try { orphan.kill('SIGKILL'); } catch { /* gone */ }
     }
-  }, 30_000);
+  }, 45_000);
 });
