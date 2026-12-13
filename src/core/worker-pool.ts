@@ -5791,6 +5791,10 @@ export function ensureReadonlyTaskContinuationAttached(
           dispatchAttempt: dispatch.dispatchAttempt,
           ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestLaunchCommandsForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
           ...(ds.crashDiagnosticParked ? { replyDelivery: latestReplyDeliveryForRespawn(ds) } : {}),
+          ...(ds.crashDiagnosticParked ? {
+            qoderPermissionMode: latestQoderPermissionModeForRespawn(ds),
+            disableCliBypass: latestDisableCliBypassForRespawn(ds),
+          } : {}),
           trustedCaller: current.trustedCaller,
           ...(turnCallerOpenIdFor(ds, dispatch.turnId)
             ? { turnCallerOpenId: turnCallerOpenIdFor(ds, dispatch.turnId)! }
@@ -12653,6 +12657,16 @@ export function latestQoderPermissionModeForRespawn(
   }
 }
 
+/** Latest disableCliBypass ceiling for an in-worker respawn; false is carried
+ *  explicitly so a stale fork-time true/false snapshot is refreshed. */
+export function latestDisableCliBypassForRespawn(ds: DaemonSession): boolean | undefined {
+  try {
+    return getBot(ds.larkAppId).config.disableCliBypass === true;
+  } catch {
+    return undefined;
+  }
+}
+
 
 export function latestLarkToolBindingForRespawn(ds: DaemonSession): boolean | null | undefined {
   try {
@@ -12867,6 +12881,7 @@ export function requestSessionRestart(
               triggerUserAuth: latestTriggerUserAuthForRespawn(ds),
               replyDelivery: latestReplyDeliveryForRespawn(ds),
               qoderPermissionMode: latestQoderPermissionModeForRespawn(ds),
+              disableCliBypass: latestDisableCliBypassForRespawn(ds),
               ...latestLaunchCommandsForRespawn(ds),
               ...(nextStatuslineLaunchGen ? { statuslineLaunchGen: nextStatuslineLaunchGen } : {}) }) } as DaemonToWorker);
           // The Worker folds this tri-state patch into lastInitConfig before
@@ -12884,9 +12899,11 @@ export function requestSessionRestart(
           // daemon snapshot stays aligned with the worker's patched lastInitConfig.
           if (ds.initConfig && !opts.topicEffort) {
             const restartQoderMode = latestQoderPermissionModeForRespawn(ds);
-            if (restartQoderMode !== undefined) {
-              applyRespawnConfigPatch(ds.initConfig, { qoderPermissionMode: restartQoderMode });
-            }
+            const restartBypass = latestDisableCliBypassForRespawn(ds);
+            applyRespawnConfigPatch(ds.initConfig, {
+              ...(restartQoderMode !== undefined ? { qoderPermissionMode: restartQoderMode } : {}),
+              ...(restartBypass !== undefined ? { disableCliBypass: restartBypass } : {}),
+            });
           }
           ds.cliStartupFailureReason = undefined;
         } catch (sendError) {

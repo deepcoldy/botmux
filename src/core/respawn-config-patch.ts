@@ -46,6 +46,9 @@ export interface RespawnConfigPatch {
   /** Qoder startup permission mode. Tri-state like model: undefined keeps the
    *  fork snapshot; null clears it (legacy default); a value uses it. */
   qoderPermissionMode?: QoderPermissionMode | null;
+  /** Latest CLI approval-bypass ceiling. A stale fork-time `false` would let a
+   *  cleared qoder mode resolve back to yolo, so restart must refresh it. */
+  disableCliBypass?: boolean;
 }
 
 /** The `lastInitConfig` fields this patch may write. */
@@ -63,6 +66,7 @@ export interface RespawnPatchTarget {
   launchShell?: string;
   replyDelivery?: 'send' | 'transcript';
   qoderPermissionMode?: QoderPermissionMode;
+  disableCliBypass?: boolean;
 }
 
 export interface RespawnPatchResult {
@@ -79,7 +83,7 @@ export interface RespawnPatchResult {
  * when this message will trigger a crash-park respawn: applying them to a live
  * pane would change the worker gate without rebuilding that pane's prompt. */
 export function respawnConfigPatchFromMessage(
-  msg: Pick<RespawnConfigPatch, 'model' | 'larkToolBinding' | 'triggerUserAuth' | 'startupCommands' | 'launchShell' | 'replyDelivery'>,
+  msg: Pick<RespawnConfigPatch, 'model' | 'larkToolBinding' | 'triggerUserAuth' | 'startupCommands' | 'launchShell' | 'replyDelivery' | 'qoderPermissionMode' | 'disableCliBypass'>,
   parkedRespawnPending: boolean,
 ): RespawnConfigPatch {
   return {
@@ -90,6 +94,8 @@ export function respawnConfigPatchFromMessage(
       startupCommands: msg.startupCommands,
       launchShell: msg.launchShell,
       replyDelivery: msg.replyDelivery,
+      qoderPermissionMode: msg.qoderPermissionMode,
+      disableCliBypass: msg.disableCliBypass,
     } : {}),
   };
 }
@@ -125,6 +131,9 @@ export function applyRespawnConfigPatch(cfg: RespawnPatchTarget, patch: RespawnC
   if (patch.replyDelivery !== undefined) cfg.replyDelivery = patch.replyDelivery;
   if (patch.qoderPermissionMode !== undefined) {
     cfg.qoderPermissionMode = patch.qoderPermissionMode === null ? undefined : patch.qoderPermissionMode;
+  }
+  if (patch.disableCliBypass !== undefined) {
+    cfg.disableCliBypass = patch.disableCliBypass;
   }
   return {
     traexReconfigure: patch.traexAutoModel !== undefined || patch.codexRpcInput !== undefined,

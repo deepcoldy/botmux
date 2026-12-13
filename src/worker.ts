@@ -62222,6 +62222,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           launchShell: msg.launchShell,
           replyDelivery: msg.replyDelivery,
           qoderPermissionMode: msg.qoderPermissionMode,
+          disableCliBypass: msg.disableCliBypass,
         });
         if (patched.traexReconfigure) configureTraexAutoModel({ ...lastInitConfig, prompt: '' });
         if (patched.startupCommandsChanged) {
