@@ -223,7 +223,8 @@ owner 改了 #31、#27、#12 → 每项草稿自动存进 board_drafts（不往�
   `<botmux_steward>你是本群 owner 的管家，用 botmux board 维护决策看板；开工先跑 botmux board guide 读规则（预置 + owner 自定义）。</botmux_steward>`
   大约 50–80 token/轮。别的 bot、管家 bot 的其它群都不变。
 - 规则正文由 `botmux board guide` 按需输出：预置 + 追加（或替换后的内容）。预置随 botmux 升级更新，用户的追加不丢。每次开工读一遍，约 1.5–2k token。
-- 零注入的 bot 会跳过这行提示（零注入本来的语义）。批次消息自己带着「先跑 `botmux board guide`」，所以收批次照样能执行；owner 在群里交代任务时按零注入的惯例把话说全。
+- 零注入的 bot 原本会跳过这行提示（零注入本来的语义）。批次消息自己带着「先跑 `botmux board guide`」，所以收批次照样能执行；owner 在群里交代任务时按零注入的惯例把话说全。
+  - **2026-12-14 产品决定修订**：零注入管家在**它自己的管家群**里仍保留这一行指针（首轮与续轮、缓冲折叠、codex-app 旧版内容回退与 internal-task 直构路径同口径），作为零注入的唯一例外；非管家群与未开管家的 bot 仍绝对零注入。起因是 owner 在管家群直接发普通消息（新会话首轮或 `/compact` 后续轮）时，零注入管家完全收不到身份提示，只有批次/任务/巡检 prompt 才带看板规则。实现见 `buildZeroInjectionPromptText`（`src/core/session-manager.ts`），边界测试见 `test/zero-prompt-steward-hint.test.ts`。
 - 不用「角色」或内置 skill：角色只能整段替换、没有追加；内置 skill 的覆盖是整机的，不能按 bot；两者都会被零注入跳过。
 - 预置文本编进代码常量。编译版单文件二进制里没有 dist 目录，不能按 `__dirname` 去读文件。
 

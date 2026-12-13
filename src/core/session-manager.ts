@@ -1146,7 +1146,8 @@ export function renderProjectGroupModeBlock(
 
 /**
  * 管家群里唯一常驻的一行：只有「开了管家的 bot × 它的管家群」才有，别的 bot、别的群一律空。
- * 规则正文不常驻，由 `botmux board guide` 按需输出。零注入的会话在更早处整体返回，不走到这里。
+ * 规则正文不常驻，由 `botmux board guide` 按需输出。零注入的首轮/续轮虽然在构造块时
+ * 提前整体返回，仍经 {@link buildZeroInjectionPromptText} 保留这一行（零注入的唯一例外）。
  */
 export function renderStewardContextBlock(larkAppId: string | undefined, chatId: string | undefined): string {
   if (!larkAppId || !chatId) return '';
@@ -1157,6 +1158,24 @@ export function renderStewardContextBlock(larkAppId: string | undefined, chatId:
   } catch {
     return '';
   }
+}
+
+/**
+ * 构造零注入输入。零注入契约是「除用户原文/附件外什么都不注入」，唯一放行的是
+ * {@link renderStewardContextBlock} 那一行管家身份指针：仅当它非空（该 bot 开启
+ * steward 且当前会话所在群正是它的管家群）时前置到正文之前；其余所有情形逐字等于
+ * {@link buildZeroPromptInput} 的结果——非管家 bot、管家 bot 在非管家群（普通群/私聊/
+ * 任务群）以及任何未配置 steward 的场景都保持绝对零注入。
+ */
+function buildZeroInjectionPromptText(
+  larkAppId: string | undefined,
+  chatId: string | undefined,
+  content: string,
+  attachments?: LarkAttachment[],
+): string {
+  const zeroInput = buildZeroPromptInput(content, attachments);
+  const stewardHint = renderStewardContextBlock(larkAppId, chatId);
+  return stewardHint ? `${stewardHint}\n\n${zeroInput}` : zeroInput;
 }
 
 export type SuperAgentContextBlockProvider = (input: {
@@ -1777,7 +1796,15 @@ function buildNewTopicBlocks(
   hookMode = false,
 ): Array<{ key: NewTopicBlockKey; text: string }> {
   if (zeroPromptInjectionForBot(opts?.larkAppId, cliId, opts?.promptInjection)) {
-    return [{ key: 'userMessage', text: buildZeroPromptInput([userMessage, ...(followUps ?? [])].join('\n\n'), attachments) }];
+    return [{
+      key: 'userMessage',
+      text: buildZeroInjectionPromptText(
+        opts?.larkAppId,
+        opts?.chatId,
+        [userMessage, ...(followUps ?? [])].join('\n\n'),
+        attachments,
+      ),
+    }];
   }
   const effectiveCliId = cliId === 'dsh' && opts?.larkAppId
     ? (() => { try { return resolveEffectiveCliId(cliId, getBot(opts.larkAppId!).config.dshRuntime); } catch { return cliId; } })()
@@ -2419,7 +2446,10 @@ function buildFollowUpBlocks(
   hookMode = false,
 ): Array<{ key: FollowUpBlockKey; text: string }> {
   if (zeroPromptInjectionForBot(opts?.larkAppId, opts?.cliId, opts?.promptInjection)) {
-    return [{ key: 'userMessage', text: buildZeroPromptInput(content, opts?.attachments) }];
+    return [{
+      key: 'userMessage',
+      text: buildZeroInjectionPromptText(opts?.larkAppId, opts?.chatId, content, opts?.attachments),
+    }];
   }
   const blocks: Array<{ key: FollowUpBlockKey; text: string }> = [];
   const session = sessionStore.getSession(sessionId);
@@ -7465,7 +7495,7 @@ export async function launchInternalTaskSession(input: InternalTaskSessionLaunch
     const dispatchToken = randomUUID();
     if (!sessionStore.claimInternalTaskSessionStart(session.sessionId, dispatchToken, authority)) return { sessionId: session.sessionId, state: 'uncertain', reason: 'internal_dispatch_already_claimed' };
     if (!setActiveSessionIfActive(activeSessions, key, ds)) return { sessionId: session.sessionId, state: 'uncertain', reason: 'internal_active_registration_lost' };
-    const payload: CliTurnPayload = { content: buildZeroPromptInput(input.prompt, input.attachments), attachments: input.attachments,
+    const payload: CliTurnPayload = { content: buildZeroInjectionPromptText(input.larkAppId, input.chatId, input.prompt, input.attachments), attachments: input.attachments,
       trustedCaller: { requestLarkAppId: input.larkAppId, senderType: 'bot' } };
     // Keep the real sender a bot even with same-host authority. The dedicated
     // authority binding, not an invented human sender, is the credential source.
