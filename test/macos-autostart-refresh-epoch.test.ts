@@ -427,6 +427,51 @@ esac
     expect(readAutostartLaunchTarget(configDir())).toMatchObject({ epoch: 2, execPath: oldDevBin });
   });
 
+  it('fails closed before touching plists when the authority record cannot be persisted', () => {
+    seedExistingPlists();
+    const newBin = createFakeBinary('fault-new');
+    const oldBin = createFakeBinary('fault-old');
+
+    // The record path itself is a directory: reads see "not a regular file" and
+    // every atomic rename onto it fails with EISDIR. This models a persistent
+    // record-write failure (immutable file / read-only config dir / wrong type).
+    mkdirSync(configDir(), { recursive: true });
+    mkdirSync(autostartLaunchTargetPath(configDir()));
+
+    const newerChanged = refreshAutostart(baseOpts({
+      execPath: newBin,
+      pkgRoot: join(home, 'installs', 'fault-new'),
+      version: '3.67.0',
+    }));
+    expect(newerChanged).toBe(false);
+    expect(readFileSync(daemonPlist(), 'utf-8')).not.toContain(newBin);
+
+    // A late older caller in the same broken state must also abort instead of
+    // writing its older target over the plist.
+    const olderChanged = refreshAutostart(baseOpts({
+      execPath: oldBin,
+      pkgRoot: join(home, 'installs', 'fault-old'),
+      version: '3.66.0',
+      claimEpoch: 1,
+    }));
+    expect(olderChanged).toBe(false);
+    expect(readFileSync(daemonPlist(), 'utf-8')).not.toContain(oldBin);
+  });
+
+  it('explicit enable refuses to claim authority when its record cannot be persisted', () => {
+    const newBin = createFakeBinary('enable-fault-new');
+    mkdirSync(configDir(), { recursive: true });
+    mkdirSync(autostartLaunchTargetPath(configDir()));
+
+    expect(() => enableAutostart(baseOpts({
+      execPath: newBin,
+      pkgRoot: join(home, 'installs', 'enable-fault-new'),
+      version: '3.67.0',
+    }))).toThrow();
+    // The plist must not be written ahead of the authority record.
+    expect(existsSync(daemonPlist())).toBe(false);
+  });
+
   it('normal upgrade (older -> newer) advances both plists and increments epoch even with pre-captured claimEpoch', () => {
     seedExistingPlists();
     const oldBin = createFakeBinary('upgrade-old');

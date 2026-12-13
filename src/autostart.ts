@@ -1208,7 +1208,7 @@ function makeLaunchTargetRecord(
   };
 }
 
-function writeAutostartLaunchTargetBestEffort(configDir: string, record: AutostartLaunchTargetRecord): void {
+function writeAutostartLaunchTargetBestEffort(configDir: string, record: AutostartLaunchTargetRecord): boolean {
   try {
     mkdirSync(configDir, { recursive: true });
     atomicWriteFileSync(
@@ -1216,8 +1216,10 @@ function writeAutostartLaunchTargetBestEffort(configDir: string, record: Autosta
       `${JSON.stringify(record, null, 2)}\n`,
       { mode: 0o600, followTargetSymlink: false, durable: true },
     );
+    return true;
   } catch (err) {
     console.warn(`⚠️  写入 autostart launch target 状态失败: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
   }
 }
 
@@ -1327,6 +1329,16 @@ function enableMac(opts: AutostartOpts): void {
   const path = plistPath();
   mkdirSync(dirname(path), { recursive: true });
   mkdirSync(opts.logDir, { recursive: true });
+  // Write-ahead authority: an explicit enable is a forced takeover, so persist
+  // the new generation BEFORE touching the plist. If the authority record
+  // cannot be written, fail loudly and do not write an unprotected plist that a
+  // later stale refresh could regress (the guard is what orders future writes).
+  const recorded = readAutostartLaunchTarget(opts.configDir, { warnOnCorrupt: true });
+  const guard = evaluateMacLaunchTargetGuard(recorded, buildCallerLaunchTarget(opts, true));
+  if (guard.allow && guard.shouldPersistRecord && guard.nextRecord
+      && !writeAutostartLaunchTargetBestEffort(opts.configDir, guard.nextRecord)) {
+    throw new Error(`无法写入 autostart 启动目标状态 ${autostartLaunchTargetPath(opts.configDir)}，为避免启动项被旧版本回退已中止；请检查配置目录权限后重试`);
+  }
   // Re-enabling must not shrink the PATH an existing plist already carries.
   const existing = existsSync(path) ? plistPathFromContent(readFileSync(path, 'utf-8')) : undefined;
   writeFileSync(path, plistContent({
@@ -1338,13 +1350,6 @@ function enableMac(opts: AutostartOpts): void {
       targetPlatform: 'darwin',
     }),
   }));
-  // Explicit user-initiated `autostart enable`/`install` intentionally becomes
-  // the authoritative launch target and monotonically bumps `epoch`.
-  const recorded = readAutostartLaunchTarget(opts.configDir, { warnOnCorrupt: true });
-  const guard = evaluateMacLaunchTargetGuard(recorded, buildCallerLaunchTarget(opts, true));
-  if (guard.allow && guard.shouldPersistRecord && guard.nextRecord) {
-    writeAutostartLaunchTargetBestEffort(opts.configDir, guard.nextRecord);
-  }
   console.log(`✅ 已写入 LaunchAgent: ${path}`);
   // The daemon plist is RunAtLoad=true. We intentionally do NOT bootout/
   // bootstrap it here: reloading would immediately run `botmux start` (which
@@ -2090,6 +2095,18 @@ function refreshMacAutostart(opts: AutostartOpts): boolean {
     return false;
   }
 
+  // Write-ahead authority: persist the next generation BEFORE rewriting either
+  // plist. A crash between this write and the plist write then leaves the record
+  // newer/equal while the plist stays at the previous valid target — the safe
+  // direction (a late older caller is still blocked and the next refresh
+  // self-heals). If the record cannot be persisted, abort without touching the
+  // plists: writing a plist whose authority we could not record would reopen the
+  // exact "new plist, stale/missing record -> old caller regresses" window.
+  if (guard.shouldPersistRecord && guard.nextRecord
+      && !writeAutostartLaunchTargetBestEffort(opts.configDir, guard.nextRecord)) {
+    return false;
+  }
+
   let changed = false;
   // Set only when a reconcile was ATTEMPTED and the watchdog is afterwards
   // positively absent (a real protection gap). Unknown pre-state takes no
@@ -2119,10 +2136,6 @@ function refreshMacAutostart(opts: AutostartOpts): boolean {
     // TOCTOU). Refresh therefore only updates the on-disk plist; the new
     // launch target is picked up by the next explicit start/restart or at
     // login. The detached running supervisor is unaffected by the rewrite.
-  }
-
-  if (guard.shouldPersistRecord && guard.nextRecord) {
-    writeAutostartLaunchTargetBestEffort(opts.configDir, guard.nextRecord);
   }
 
   // The watchdog is a companion of the daemon boot item. It is installed and
