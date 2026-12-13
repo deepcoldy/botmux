@@ -203,7 +203,7 @@ import { fileURLToPath } from 'node:url';
 import { ensureSkills, ensureAskSkill, ensurePluginSkills, ensureWhiteboardSkill, ensureChatManagerSkill, removeWorkflowSkills, removeGlobalBotmuxSkills } from '../skills/installer.js';
 import { builtinSkillsOffered, shouldInstallGlobalSkills } from '../skills/injection-mode.js';
 import { whiteboardEnabled } from '../services/whiteboard-store.js';
-import { cliSupportsNativeUsage, resolveSessionTranscriptPath } from '../services/transcript-resolver.js';
+import { cliSupportsNativeUsage, resolveSessionTranscriptPath, sessionTraexHome } from '../services/transcript-resolver.js';
 import { effectiveCodexInstanceBinding, resolveSessionFrozenCodexHome } from '../services/codex-instance-pool.js';
 import { confirmCodexModelLaunch, confirmCodexModelPinApplication, readCodexModelLaunchReceipt, readCodexModelSettingsCursor, refreshCodexModelSelection, recordCodexModelLaunch, resetCodexModelSelection, supportsCodexModelSelection } from '../services/codex-model-selection.js';
 import {
@@ -1009,6 +1009,7 @@ function readDaemonSessionUsageSnapshot(
       // it a read-isolated bot's transcript is invisible and the card shows no
       // usage even though it exists under BOT_HOME.
       larkAppId,
+      ...(resolvedCliId === 'traex' ? { traeHome: sessionTraexHome(ds.session.sessionId, larkAppId, cwd) } : {}),
       // Reply cards read at the exact turn boundary (fresh); the live streaming
       // card refreshes on every status tick and rides the reader's reparse
       // throttle instead (fresh:false) to stay off the disk.

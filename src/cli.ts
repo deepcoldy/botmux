@@ -8789,6 +8789,9 @@ async function readCardUsageSnapshotForSend(
       // BOT_HOME transcript fallback for CLI-data-redirected / sandboxed bots
       // (parity with the daemon reader and the ledger/dashboard consumers).
       larkAppId: resolvedLarkAppId,
+      ...((session.cliId ?? session.adoptedFrom?.cliId) === 'traex'
+        ? { traeHome: sessionTraexHome(session.sessionId, resolvedLarkAppId, cwd) }
+        : {}),
       fresh: true,
       // 定价覆盖：从 bot 配置解析，未配置时 undefined（costCny 缺省）。
       pricing: larkAppId ? resolvePricingForCli(larkAppId) : undefined,
@@ -12256,7 +12259,7 @@ import {
   toCardQuota,
   type StatuslineClaudeSessionIdentity,
 } from './services/statusline-snapshot.js';
-import { resolveSessionTranscriptPath } from './services/transcript-resolver.js';
+import { resolveSessionTranscriptPath, sessionTraexHome } from './services/transcript-resolver.js';
 import {
   resolveQuoteTarget,
   shouldSuppressImplicitReplyTarget,

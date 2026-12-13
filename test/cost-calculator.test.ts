@@ -90,7 +90,8 @@ vi.mock('../src/services/traex-transcript.js', () => ({
   findTraexSessionIdByBotmuxSessionId: vi.fn(() => undefined),
 }));
 
-vi.mock('../src/services/pi-transcript.js', () => ({
+vi.mock('../src/services/pi-transcript.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/services/pi-transcript.js')>()),
   findPiTranscriptBySessionId: vi.fn(() => undefined),
   piPreviousTranscriptDir: vi.fn(() => undefined),
 }));
