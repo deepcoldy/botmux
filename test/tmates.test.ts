@@ -380,6 +380,42 @@ describe('TMates Managed Agent', () => {
     expect(finals()).toEqual(['finished']);
   });
 
+  it('does not pin a follow-up HIL boundary to the previous turn answer', async () => {
+    const u1 = { from: ['USER'], id: 'u1', content: 'go' };
+    const a1 = { from: ['MAIN_AGENT'], id: 'a1', content: 'first answer' };
+    const u2 = { from: ['USER'], id: 'u2', content: 'go' };
+    const ask2 = { from: ['MAIN_AGENT'], id: 'ask2', content: 'Approve second?' };
+    const a2 = { from: ['MAIN_AGENT'], id: 'a2', content: 'second answer' };
+    await send(turn, { id: '123' }, detail('WAITING', [u1, a1], [{ type: 'INPUT_TUNNEL', id: 'in' }]));
+    expect(finals()).toEqual(['first answer']);
+    // Follow-up pre-write snapshot ends at the prior answer; the HIL snapshot
+    // adds only the new user echo (approval message not projected yet).
+    const pre = detail('WAITING', [u1, a1], [{ type: 'INPUT_TUNNEL', id: 'in' }]);
+    const hilBeforeApproval = detail('WAITING', [u1, a1, u2], [{ type: 'HIL_TUNNEL', id: 'ask' }]);
+    await send(follow, pre, {}, hilBeforeApproval);
+    expect(finals()).toEqual(['first answer']);
+    answers.push(detail('WAITING', [u1, a1, u2, ask2], []));
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(finals()).toEqual(['first answer']);
+    answers.push(detail('WAITING', [u1, a1, u2, ask2, a2], []));
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(finals()).toEqual(['first answer', 'second answer']);
+  });
+
+  it('does not use a content-null placeholder as the HIL anchor', async () => {
+    const empty = { from: ['MAIN_AGENT'], id: 'empty', content: null };
+    const ask = { ...reply, id: 'ask', content: 'Approve the next action?' };
+    const done = { ...reply, id: 'done', content: 'finished' };
+    await send(turn, { id: '123' }, detail('WAITING', [user, empty], [{ type: 'HIL_TUNNEL', id: 'ask' }]));
+    expect(finals()).toEqual([]);
+    answers.push(detail('WAITING', [user, empty, ask], []));
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(finals()).toEqual([]);
+    answers.push(detail('WAITING', [user, empty, ask, done], []));
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(finals()).toEqual(['finished']);
+  });
+
   it('accepts the host failed_turn_recovery source only on the retry lane', async () => {
     const recoveryCaller = { ...actor, source: 'failed_turn_recovery' };
     await send({ ...turn, turnId: 'retry-abc', trustedCaller: recoveryCaller }, { id: '123' }, detail('PREPARE', []));

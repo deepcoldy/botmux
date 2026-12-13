@@ -22,15 +22,12 @@ function isAnswer(m: Message): m is Message & { content: string } {
   return m.from.length === 1 && m.from[0] === 'MAIN_AGENT' && !m.notice && !!m.content?.trim();
 }
 
-// The HIL approval request is a real MAIN_AGENT text message, never a notice
-// projection. Returns the latest such message so a notice-first snapshot does
-// not pin the boundary to the notice and later deliver the approval text.
-function latestApprovalAnchor(messages: Message[]): Message | undefined {
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const m = messages[i]!;
-    if (m.from.length === 1 && m.from[0] === 'MAIN_AGENT' && !m.notice) return m;
-  }
-  return undefined;
+// The HIL approval request is a real (non-empty, non-notice) MAIN_AGENT text
+// message, never a notice or an empty placeholder projection. Search only the
+// current turn's responses so a previous turn's answer cannot become the
+// boundary for a follow-up HIL. Returns the latest such message.
+function latestApprovalAnchor(messages: Message[]): (Message & { content: string }) | undefined {
+  return messages.filter(isAnswer).at(-1);
 }
 
 const pendingSchema = z.object({
@@ -389,7 +386,10 @@ export class TMatesProvider {
       // the boundary and be sliced away forever. When the tunnel arrives before
       // its approval message, the post-clear guard below anchors it.
       if (!turn.approvalBoundary) {
-        const anchor = latestApprovalAnchor(run.data?.messages ?? []);
+        // Scope to the current turn's responses: searching the whole run would
+        // pin a follow-up HIL to a previous turn's answer id outside the fresh
+        // interval, permanently hiding this turn's answer.
+        const anchor = latestApprovalAnchor(history?.responses ?? []);
         if (anchor) turn.approvalBoundary = anchor.id;
       }
       if (firstHil) {
@@ -420,7 +420,7 @@ export class TMatesProvider {
       // response after the user is that approval prompt; anchor the boundary to
       // it and wait for the genuine answer on a later poll instead of finishing.
       if (turn.hilSeen && !turn.approvalBoundary) {
-        const approvalMessage = history.responses.find(m => m.from[0] === 'MAIN_AGENT' && !m.notice);
+        const approvalMessage = history.responses.find(isAnswer);
         if (approvalMessage) {
           turn.approvalBoundary = approvalMessage.id;
           this.publish();
