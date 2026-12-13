@@ -1640,6 +1640,8 @@ export const messages: Record<string, string> = {
   'schedule.last_label': ' | 上次: {time}',
   'schedule.removed': '已删除定时任务 {id}',
   'schedule.not_found': '未找到任务 {id}',
+  'schedule.management_forbidden': '❌ 你无权管理任务 {id}：仅任务创建人、当前认领人或本 Bot 管理员可操作该任务。',
+  'schedule.management_conflict': '⚠️ 任务 {id} 在你授权后已被他人修改（创建人或认领人变化），本次操作未执行，请刷新后重试。',
   'schedule.enabled': '已启用定时任务 {id}',
   'schedule.disabled': '已禁用定时任务 {id}',
   'schedule.triggered_now': '已触发定时任务 {id} 立即执行',
