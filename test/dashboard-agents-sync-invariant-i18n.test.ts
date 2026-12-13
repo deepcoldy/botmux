@@ -238,6 +238,9 @@ const SYNC_INVARIANT_SCENARIOS: readonly SyncInvariantScenario[] = [
 ];
 
 describe('Agents sync & Bot Defaults config-invariant i18n coverage (#4652)', () => {
+  // 源码结构护栏(K4)：BotConfigInvariantError 是纯类型联合、没有运行时常量可导入，
+  // 只能从联合声明提取全部成员，与场景表逐一比对；守的是「新增不变量错误码必须补翻译
+  // 与可达场景」这一机器可校验的一致性，改名/重排联合成员时这里会同步要求更新场景表。
   it('tracks every BotConfigInvariantError member declared in bot-config-invariants.ts', () => {
     const source = readFileSync(
       fileURLToPath(new URL('../src/services/bot-config-invariants.ts', import.meta.url)),
