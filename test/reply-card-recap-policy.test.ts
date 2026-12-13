@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  canonicalSandboxWire,
   replyCardRecapDefaultOn,
   replyCardRecapIsolated,
   resolveReplyCardRecap,
@@ -49,5 +50,14 @@ describe('reply card recap isolation policy', () => {
     expect(resolveSessionReplyCardRecap(ordinary, { cliId: 'claude-code', sandbox: false })).toBe(true);
     expect(resolveSessionReplyCardRecap({ ...isolated, replyCardRecap: true }, { cliId: 'claude-code' })).toBe(true);
     expect(resolveSessionReplyCardRecap({ ...ordinary, replyCardRecap: false }, { cliId: 'claude-code' })).toBe(false);
+  });
+});
+
+describe('canonicalSandboxWire', () => {
+  it.each([
+    [undefined, false], [false, false], ['off', false], ['', false], ['typo', false],
+    [true, true], ['oncall', true], ['scratch', 'scratch'],
+  ])('maps %j to parser wire form %j', (raw, expected) => {
+    expect(canonicalSandboxWire(raw)).toBe(expected);
   });
 });

@@ -6,7 +6,7 @@ import { withManagedDirectoriesAsync } from './managed-directory-retention.js';
 import { promises as fsp } from 'node:fs';
 import { getBot, getLoadedConfigPath } from '../bot-registry.js';
 import { notifyAwaySummaryFocusRevoked } from './away-summary-focus-revocation.js';
-import { normalizeReplyCardRecapConfig, replyCardRecapTransitionMayRevoke } from './reply-card-recap-policy.js';
+import { canonicalSandboxWire, normalizeReplyCardRecapConfig, replyCardRecapTransitionMayRevoke } from './reply-card-recap-policy.js';
 import { assertQuotaFallbackGraphAcyclic } from './quota-fallback.js';
 import { withFileLock } from '../utils/file-lock.js';
 import { assertCodexInstanceConfigWrite } from './codex-instance-config-guard.js';
@@ -91,7 +91,7 @@ function publishReplyCardRecapCommit(previousRaw: any[], nextRaw: any[], larkApp
     const cfg = getBot(larkAppId).config;
     if (nextEntry) {
       cfg.cliId = next.cliId as typeof cfg.cliId;
-      cfg.sandbox = next.sandbox as typeof cfg.sandbox;
+      cfg.sandbox = canonicalSandboxWire(next.sandbox) as typeof cfg.sandbox;
       cfg.readIsolation = next.readIsolation;
       cfg.credentialsSourceDir = next.credentialsSourceDir as typeof cfg.credentialsSourceDir;
     }

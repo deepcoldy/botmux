@@ -1,5 +1,14 @@
-import { resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
+import { frozenSessionSandboxMode, resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { credentialSourceForcesBotHome } from './cli-credential-source.js';
+
+/** Canonical parser wire form for a live `BotConfig.sandbox`: oncall → `true`,
+ *  scratch → `'scratch'`, every other value (including raw `'off'`/invalid) →
+ *  `false`. Publishing the raw string would leave a truthy `'off'` in memory and
+ *  trip bare-truthy consumers until the next registry reload. Never throws. */
+export function canonicalSandboxWire(raw: unknown): boolean | 'scratch' {
+  const mode = frozenSessionSandboxMode(raw);
+  return mode === 'oncall' ? true : mode === 'scratch' ? 'scratch' : false;
+}
 
 /** The launch/config fields that decide recap's context-dependent default.
  * Runtime combines the bot config with the session's frozen init config;

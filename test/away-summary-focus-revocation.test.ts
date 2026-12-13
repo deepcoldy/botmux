@@ -275,10 +275,33 @@ describe('replyCardRecap revocation on committed config writes', () => {
       expect(gatesDuringCommit).toEqual([false]);
       expect(ipc.map(msg => msg.type)).toEqual(['away_summary_focus_cancel']);
       expect(turnRecapIo.enabled(ds)).toBe(false);
-      expect(getBot('app_one').config.sandbox).toBe('oncall');
+      // Live config gets the parser's canonical wire form (oncall → true); the
+      // raw file keeps the authored 'oncall' string.
+      expect(getBot('app_one').config.sandbox).toBe(true);
       expect(JSON.parse(readFileSync(path, 'utf8'))[0].sandbox).toBe('oncall');
     } finally {
       dispose();
+      if (previousBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = previousBotsConfig;
+    }
+  });
+
+  it('canonicalizes a raw sandbox "off" to false when publishing the commit to memory', async () => {
+    writeFileSync(path, JSON.stringify([{
+      larkAppId: 'app_one', larkAppSecret: 'secret', cliId: 'claude-code', allowedUsers: ['ou_owner'],
+    }]), { mode: 0o600 });
+    const previousBotsConfig = process.env.BOTS_CONFIG;
+    process.env.BOTS_CONFIG = path;
+    loadBotConfigs().forEach(registerBot);
+    try {
+      await rmwBotEntry('app_one', entry => {
+        entry.sandbox = 'off';
+        return { write: true, result: null };
+      }, { path });
+      // Parser wire form is false, never the truthy raw string 'off'.
+      expect(getBot('app_one').config.sandbox).toBe(false);
+      expect(JSON.parse(readFileSync(path, 'utf8'))[0].sandbox).toBe('off');
+    } finally {
       if (previousBotsConfig === undefined) delete process.env.BOTS_CONFIG;
       else process.env.BOTS_CONFIG = previousBotsConfig;
     }
