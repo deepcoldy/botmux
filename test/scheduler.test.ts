@@ -887,6 +887,35 @@ describe('schedule persistence guards against never-firing recurring tasks', () 
     const stored = scheduleStore.getTask(id, 'cli_step_guard');
     expect(stored?.prompt).toBe('check updated');
   });
+
+  it('calendar tasks keep the unchanged legacy invalid-schedule edit exemption', () => {
+    setupTempStore();
+    const seedCalendarLegacy = (id: string, schedule: string) => scheduleStore.createTask({
+      id,
+      name: 'calendar-legacy',
+      schedule,
+      calendar: 'demo',
+      parsed: { kind: 'cron', expr: '*/90 * * * *', display: '每 90 分钟' },
+      prompt: 'before',
+      workingDir: '/workspace/project',
+      chatId: 'oc_guard',
+      larkAppId: 'cli_step_guard',
+      owner: { kind: 'human' as const, openId: 'ou_guard' },
+      nextRunAt: undefined,
+    });
+
+    // Exact unchanged invalid schedule submitted together with the calendar.
+    seedCalendarLegacy('cal_legacy_1', '每90分钟');
+    const r1 = updateTask('cal_legacy_1', { schedule: '每90分钟', prompt: 'after' });
+    expect(r1.ok).toBe(true);
+    expect(scheduleStore.getTask('cal_legacy_1', 'cli_step_guard')?.prompt).toBe('after');
+
+    // Whitespace-padded stored value vs trimmed incoming (Dashboard trims).
+    seedCalendarLegacy('cal_legacy_2', '每90分钟 ');
+    const r2 = updateTask('cal_legacy_2', { schedule: '每90分钟', prompt: 'after2' });
+    expect(r2.ok).toBe(true);
+    expect(scheduleStore.getTask('cal_legacy_2', 'cli_step_guard')?.prompt).toBe('after2');
+  });
 });
 
 function baseGuardParams() {

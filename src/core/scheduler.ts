@@ -3895,7 +3895,13 @@ export function updateTask(
   } catch { return { ok: false, error: 'invalid_calendar_day_type' }; }
   if (calendar) {
     try {
-      const effectiveParsed = updates.schedule !== undefined ? parseSchedule(updates.schedule) : task.parsed;
+      // Mirror the main schedule branch's trim-aware change test: the Dashboard
+      // submits schedule together with calendar on every edit, so an unchanged
+      // legacy invalid schedule must not be re-parsed and block unrelated edits.
+      let effectiveParsed = task.parsed;
+      if (updates.schedule !== undefined && updates.schedule.trim() !== task.schedule.trim()) {
+        effectiveParsed = parseSchedule(updates.schedule);
+      }
       if (effectiveParsed.kind === 'once') return { ok: false, error: 'calendar_once_unsupported' };
     } catch (error) {
       return { ok: false, error: `invalid_schedule: ${error instanceof Error ? error.message : String(error)}` };
