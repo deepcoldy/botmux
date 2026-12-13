@@ -46,6 +46,8 @@ interface HarnessOptions {
   talkerEnabled?: boolean;
   senderOpenId?: string;
   senderUnionId?: string;
+  botSender?: { openId?: string; unionId?: string; appId?: string };
+  canOperateBotSender?: () => boolean;
 }
 
 function runCommand(args: string, options: HarnessOptions = {}) {
@@ -57,6 +59,7 @@ function runCommand(args: string, options: HarnessOptions = {}) {
     disableTask: vi.fn(() => true),
     runTaskNow: vi.fn(() => true),
   };
+  const canOperateBotSender = vi.fn(options.canOperateBotSender ?? (() => false));
   const scope = {
     scheduler,
     t: (key: string) => key,
@@ -68,6 +71,7 @@ function runCommand(args: string, options: HarnessOptions = {}) {
     talkerSchedulePolicy: () => ({ enabled: options.talkerEnabled === true, maxTasksPerUser: 5 }),
     isAssistantOwnerOfChat: () => false,
     canOperate: vi.fn(options.canOperate ?? (() => false)),
+    canOperateBotSender,
     canTalk: vi.fn(options.canTalk ?? (() => true)),
     listChatMemberOpenIds: vi.fn(async () => options.members ?? [CREATOR.openId]),
   };
@@ -81,6 +85,7 @@ function runCommand(args: string, options: HarnessOptions = {}) {
     appId: string,
     openId?: string,
     unionId?: string,
+    managementBot?: { openId?: string; unionId?: string; appId?: string },
   ) => Promise<void>;
   const handlerFn = handlerFactory(scope);
   const senderOpenId = Object.prototype.hasOwnProperty.call(options, 'senderOpenId')
@@ -97,8 +102,9 @@ function runCommand(args: string, options: HarnessOptions = {}) {
     APP,
     senderOpenId,
     senderUnionId,
+    options.botSender,
   );
-  return { promise, reply, scheduler, scope };
+  return { promise, reply, scheduler, scope, canOperateBotSender };
 }
 
 describe('handleScheduleCommand task-level management gate', () => {
@@ -156,9 +162,36 @@ describe('handleScheduleCommand task-level management gate', () => {
     expect(h.reply).toHaveBeenCalledWith('om_root', 'schedule.not_found', undefined, APP);
   });
 
-  it('preserves the outer-gate path for a non-human caller without sender identity', async () => {
-    const h = runCommand('remove task1', { senderOpenId: undefined, senderUnionId: undefined });
+  it('denies an identity-less talk-only bot before touching the scheduler', async () => {
+    const bot = { openId: 'ou_external_bot', unionId: 'on_external_bot', appId: 'cli_external' };
+    const h = runCommand('remove task1', {
+      senderOpenId: undefined,
+      senderUnionId: undefined,
+      botSender: bot,
+      canOperateBotSender: () => false,
+    });
+    await h.promise;
+    expect(h.canOperateBotSender).toHaveBeenCalledWith(APP, CHAT, bot.openId, bot.unionId, bot.appId);
+    expect(h.scheduler.removeTask).not.toHaveBeenCalled();
+    expect(h.reply).toHaveBeenCalledWith('om_root', 'schedule.management_forbidden', undefined, APP);
+  });
+
+  it('allows an operate-trusted bot to manage tasks without a human identity', async () => {
+    const bot = { openId: 'ou_sibling_bot', unionId: 'on_sibling_bot', appId: 'cli_sibling' };
+    const h = runCommand('remove task1', {
+      senderOpenId: undefined,
+      senderUnionId: undefined,
+      botSender: bot,
+      canOperateBotSender: () => true,
+    });
     await h.promise;
     expect(h.scheduler.removeTask).toHaveBeenCalledOnce();
+  });
+
+  it('fails closed when a non-human caller carries no bot identity at all', async () => {
+    const h = runCommand('remove task1', { senderOpenId: undefined, senderUnionId: undefined });
+    await h.promise;
+    expect(h.scheduler.removeTask).not.toHaveBeenCalled();
+    expect(h.reply).toHaveBeenCalledWith('om_root', 'schedule.management_forbidden', undefined, APP);
   });
 });

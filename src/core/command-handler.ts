@@ -1424,6 +1424,7 @@ async function handleScheduleCommand(
   larkAppId?: string,
   senderOpenId?: string,
   senderUnionId?: string,
+  managementBot?: { openId?: string; unionId?: string; appId?: string },
 ): Promise<void> {
   const { activeSessions } = deps;
   const sessionReply = (rid: string, content: string, msgType?: string) =>
@@ -1438,21 +1439,25 @@ async function handleScheduleCommand(
   const ensureScheduleManagementAllowed = async (
     id: string,
   ): Promise<'allowed' | 'not_found' | 'forbidden'> => {
-    // Non-human callers are stripped to no sender identity at the call site.
-    // They have already passed the daemon command gate; preserve that path.
-    if (!larkAppId || !senderOpenId) return 'allowed';
+    // No Lark app context (non-Lark host / legacy caller): the outer command
+    // gate is the only boundary here, matching the pre-gate behavior.
+    if (!larkAppId) return 'allowed';
     const task = scheduler.getRuntimeTask(id, larkAppId);
     if (!task) return 'not_found';
 
+    // The live talker policy is only meaningful for a human creator/claimant;
+    // identity-less callers are bots and are admitted by operate trust only.
     let talkerPolicyEnabled: boolean | undefined;
-    try {
-      const chatType = task.chatType === 'p2p' ? 'p2p' as const : 'group' as const;
-      talkerPolicyEnabled = effectiveTalkerSchedulePolicy(
-        talkerSchedulePolicy(getBot(larkAppId).config),
-        isAssistantOwnerOfChat(larkAppId, task.chatId, chatType, senderOpenId),
-      ).enabled;
-    } catch {
-      talkerPolicyEnabled = false;
+    if (senderOpenId) {
+      try {
+        const chatType = task.chatType === 'p2p' ? 'p2p' as const : 'group' as const;
+        talkerPolicyEnabled = effectiveTalkerSchedulePolicy(
+          talkerSchedulePolicy(getBot(larkAppId).config),
+          isAssistantOwnerOfChat(larkAppId, task.chatId, chatType, senderOpenId),
+        ).enabled;
+      } catch {
+        talkerPolicyEnabled = false;
+      }
     }
 
     const decision = await authorizeScheduleTaskManagement({
@@ -1460,9 +1465,12 @@ async function handleScheduleCommand(
       task,
       senderOpenId,
       senderUnionId,
+      botSender: managementBot,
       deps: {
         canOperate: (appId, chatId, openId, unionId) =>
           canOperate(appId, chatId, openId, unionId),
+        canOperateBotSender: (appId, chatId, openId, unionId, senderAppId) =>
+          canOperateBotSender(appId, chatId, openId, unionId, senderAppId),
         canTalk: (chatId, openId, unionId, chatType) =>
           canTalk(larkAppId, chatId, openId, undefined, unionId, chatType),
         listChatMemberOpenIds: chatId => listChatMemberOpenIds(larkAppId, chatId),
@@ -6114,6 +6122,11 @@ export async function handleCommand(
           // ownerless and fails closed later.
           scheduleSenderIsUser ? message.senderId : undefined,
           scheduleSenderIsUser ? message.senderUnionId : undefined,
+          // The management gate still needs the Lark-stamped bot identity to
+          // distinguish operate-trusted bots from talk-only chat-leg senders.
+          scheduleSenderIsUser
+            ? undefined
+            : { openId: message.senderId || undefined, unionId: message.senderUnionId, appId: message.senderAppId },
         );
         logger.info(`[${logTag}] Schedule command handled`);
         break;

@@ -29,6 +29,7 @@ function task(overrides: Partial<ScheduledTask> = {}): ScheduledTask {
 function deps(overrides: Parameters<typeof authorizeScheduleTaskManagement>[0]['deps'] = {}) {
   return {
     canOperate: vi.fn(() => false),
+    canOperateBotSender: vi.fn(() => false),
     canTalk: vi.fn(() => true),
     listChatMemberOpenIds: vi.fn(async () => [CREATOR.openId, CLAIMANT.openId]),
     ...overrides,
@@ -117,5 +118,60 @@ describe('authorizeScheduleTaskManagement', () => {
       appId: APP, task: talker, senderOpenId: CREATOR.openId, senderUnionId: CREATOR.unionId,
       deps: deps({ talkerPolicyEnabled: false }),
     })).resolves.toEqual({ allowed: false, reason: 'talker_policy_disabled' });
+  });
+
+  it('denies a creator whose live union_id disagrees with the recorded one', async () => {
+    await expect(authorizeScheduleTaskManagement({
+      appId: APP, task: task(), senderOpenId: CREATOR.openId, senderUnionId: 'on_other_union', deps: deps(),
+    })).resolves.toEqual({ allowed: false, reason: 'union_mismatch' });
+  });
+
+  it('denies a claimant whose live union_id disagrees with the claim', async () => {
+    const claimed = task({
+      ownerOpenId: CREATOR.openId,
+      runAsClaim: { ...CLAIMANT, larkAppId: APP, claimedAt: '2026-12-12T00:00:00.000Z' },
+    });
+    await expect(authorizeScheduleTaskManagement({
+      appId: APP, task: claimed, senderOpenId: CLAIMANT.openId, senderUnionId: 'on_other_union', deps: deps(),
+    })).resolves.toEqual({ allowed: false, reason: 'union_mismatch' });
+  });
+
+  it('allows a creator when no union_id is present (same-app open_id match suffices)', async () => {
+    await expect(authorizeScheduleTaskManagement({
+      appId: APP, task: task(), senderOpenId: CREATOR.openId, deps: deps(),
+    })).resolves.toEqual({ allowed: true, reason: 'creator' });
+  });
+
+  it('skips the group membership probe for p2p tasks', async () => {
+    const listMembers = vi.fn(async () => []);
+    const d = deps({ listChatMemberOpenIds: listMembers });
+    await expect(authorizeScheduleTaskManagement({
+      appId: APP, task: task({ chatType: 'p2p' }), senderOpenId: CREATOR.openId, senderUnionId: CREATOR.unionId, deps: d,
+    })).resolves.toEqual({ allowed: true, reason: 'creator' });
+    expect(listMembers).not.toHaveBeenCalled();
+  });
+
+  it('admits a Lark-stamped bot only through operate-level bot trust', async () => {
+    const trusted = deps({ canOperateBotSender: vi.fn(() => true) });
+    const bot = { openId: 'ou_bot', unionId: 'on_bot', appId: 'cli_bot' };
+    await expect(authorizeScheduleTaskManagement({
+      appId: APP, task: task(), botSender: bot, deps: trusted,
+    })).resolves.toEqual({ allowed: true, reason: 'operator' });
+    expect(trusted.canOperateBotSender).toHaveBeenCalledWith(APP, CHAT, bot.openId, bot.unionId, bot.appId);
+  });
+
+  it('denies a talk-only bot that fails operate trust even under a talk downgrade', async () => {
+    const d = deps({ canOperateBotSender: vi.fn(() => false) });
+    await expect(authorizeScheduleTaskManagement({
+      appId: APP, task: task(),
+      botSender: { openId: 'ou_external_bot', unionId: 'on_external_bot', appId: 'cli_external' },
+      deps: d,
+    })).resolves.toEqual({ allowed: false, reason: 'bot_operate_required' });
+  });
+
+  it('fails closed when an identity-less caller has no bot identity at all', async () => {
+    await expect(authorizeScheduleTaskManagement({
+      appId: APP, task: task(), deps: deps(),
+    })).resolves.toEqual({ allowed: false, reason: 'actor_missing' });
   });
 });

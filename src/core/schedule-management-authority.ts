@@ -11,6 +11,7 @@ export type ScheduleManagementAllowReason =
 export type ScheduleManagementDenyReason =
   | 'task_not_found'
   | 'actor_missing'
+  | 'bot_operate_required'
   | 'identity_mismatch'
   | 'identity_app_mismatch'
   | 'union_mismatch'
@@ -30,6 +31,17 @@ export interface ScheduleManagementAuthorityDeps {
     openId: string,
     unionId?: string,
   ) => boolean;
+  /** Operate gate for a Lark-stamped bot sender. Identity-less callers are
+   *  bots (the handler strips bot identity from the human-owner creation path);
+   *  chat-dimension talk legs must not grant them task management, so they are
+   *  admitted only through this strong bot-trust predicate. */
+  canOperateBotSender?: (
+    appId: string,
+    chatId: string,
+    openId: string | undefined,
+    unionId: string | undefined,
+    senderAppId: string | undefined,
+  ) => boolean;
   /** Human talk gate. The production adapter passes the human union as the
    *  memberUnionId leg, not the bot-trust senderUnionId leg. */
   canTalk?: (
@@ -44,11 +56,20 @@ export interface ScheduleManagementAuthorityDeps {
   talkerPolicyEnabled?: boolean;
 }
 
+export interface ScheduleManagementBotSender {
+  openId?: string;
+  unionId?: string;
+  appId?: string;
+}
+
 export interface AuthorizeScheduleTaskManagementInput {
   appId?: string;
   task: ScheduledTask | undefined;
   senderOpenId?: string;
   senderUnionId?: string;
+  /** Lark-stamped identity of a non-human sender. Present only when the
+   *  caller is a bot/app; such callers never match a task creator/claimant. */
+  botSender?: ScheduleManagementBotSender;
   deps: ScheduleManagementAuthorityDeps;
 }
 
@@ -67,9 +88,24 @@ function targetChatType(task: ScheduledTask): 'group' | 'p2p' {
 export async function authorizeScheduleTaskManagement(
   input: AuthorizeScheduleTaskManagementInput,
 ): Promise<ScheduleManagementDecision> {
-  const { appId, task, senderOpenId, senderUnionId, deps } = input;
+  const { appId, task, senderOpenId, senderUnionId, botSender, deps } = input;
   if (!task) return { allowed: false, reason: 'task_not_found' };
-  if (!appId || !senderOpenId) return { allowed: false, reason: 'actor_missing' };
+  if (!appId) return { allowed: false, reason: 'actor_missing' };
+
+  // Non-human senders reach the handler without a human open_id (the call site
+  // strips bot identity so a bot can never be stamped as a task creator). They
+  // may manage a task only through operate-level bot trust; a talk-only
+  // downgrade admits bots via sender-independent chat legs, which is not enough
+  // for id-addressed management. A completely unidentified actor fails closed.
+  if (!senderOpenId) {
+    if (botSender
+      && deps.canOperateBotSender?.(
+        appId, task.chatId, botSender.openId, botSender.unionId, botSender.appId,
+      )) {
+      return { allowed: true, reason: 'operator' };
+    }
+    return { allowed: false, reason: botSender ? 'bot_operate_required' : 'actor_missing' };
+  }
 
   if (deps.canOperate(appId, task.chatId, senderOpenId, senderUnionId)) {
     return { allowed: true, reason: 'operator' };
