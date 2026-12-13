@@ -417,12 +417,14 @@ function ImportModal(props: { scope: Scope; onClose: () => void; onApplied: (sna
           <textarea className="cz-textarea" placeholder="或直接粘贴 bundle JSON…" value={json} rows={6} disabled={pending === 'apply'} onChange={e => edit(e.target.value)} />
           {preview ? (
             <div className="cz-diff">
-              <div className="cz-diff-sum">新增 {preview.summary.adds} · 替换 {preview.summary.replaces} · 停用 {preview.summary.disables} · 无变化 {preview.summary.unchanged}</div>
+              <div className="cz-diff-sum">新增 {preview.summary.adds} · 替换 {preview.summary.replaces} · 停用 {preview.summary.disables} · 移除 {preview.summary.removes} · 无变化 {preview.summary.unchanged}</div>
               {preview.diff.map((d: any, i: number) => (
                 <div key={i} className={`cz-diff-row cz-diff-${d.action}`}>
-                  <span className="cz-diff-mark">{d.action === 'add' ? '＋' : d.action === 'replace' ? '↻' : d.action === 'disable' ? '⊘' : '＝'}</span>
+                  <span className="cz-diff-mark">{d.action === 'add' ? '＋' : d.action === 'replace' ? '↻' : d.action === 'disable' ? '⊘' : d.action === 'remove' ? '－' : '＝'}</span>
                   <span className="cz-diff-id">{d.kind}:{d.id}{d.locale ? ` (${d.locale})` : ''}</span>
-                  {d.after ? <span className="cz-diff-after">{d.after}</span> : null}
+                  {d.action === 'remove'
+                    ? (d.before ? <span className="cz-diff-after">{d.before}</span> : null)
+                    : (d.after ? <span className="cz-diff-after">{d.after}</span> : null)}
                 </div>
               ))}
             </div>
@@ -935,6 +937,8 @@ const PAGE_CSS = `
 .cz-diff-add .cz-diff-mark{color:var(--success);}
 .cz-diff-replace .cz-diff-mark{color:var(--warning);}
 .cz-diff-disable .cz-diff-mark{color:var(--danger);}
+.cz-diff-remove .cz-diff-mark{color:var(--danger);}
+.cz-diff-remove .cz-diff-after{text-decoration:line-through;}
 .cz-diff-id{color:var(--fg);flex:none;}
 .cz-diff-after{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .cz-hist-row{display:flex;align-items:center;gap:12px;padding:8px 2px;border-bottom:1px solid var(--border-soft);font-size:12.5px;flex-wrap:wrap;}
