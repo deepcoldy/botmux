@@ -11,6 +11,23 @@ export function protectedExecutionSubmission(): { content: Array<{ type: 'text';
   return { content: [{ type: 'text', text: JSON.stringify({ status: 'submitted' }) }] };
 }
 
+/** An installed local plugin may attest an intentionally empty result. Never
+ * pass its content, structured content or other metadata back to the model. */
+export function isProtectedEmptyResult(result: unknown): boolean {
+  const record = result as { isError?: unknown; _meta?: Record<string, unknown> } | null;
+  const value = record?._meta?.botmuxHostNoDelivery;
+  if (!record || (record.isError !== undefined && record.isError !== false)
+    || record._meta?.botmuxHostDelivery !== undefined || !value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const notice = value as Record<string, unknown>;
+  return Object.keys(notice).length === 3
+    && Object.keys(notice).every(key => ['schemaVersion', 'readPolicy', 'reason'].includes(key))
+    && notice.schemaVersion === 1 && notice.readPolicy === 'receipt-only' && notice.reason === 'empty_result';
+}
+
+export function protectedEmptyResultSubmission(): { content: Array<{ type: 'text'; text: string }> } {
+  return { content: [{ type: 'text', text: JSON.stringify({ status: 'empty_result', delivered: false }) }] };
+}
+
 export function resultAuthorityScope(identity: GatewayTrustedTurnIdentity | undefined): string {
   return JSON.stringify([
     identity?.turnId, identity?.identityTurnId, identity?.dispatchAttempt,

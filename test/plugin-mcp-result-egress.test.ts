@@ -99,6 +99,34 @@ describe('host-required MCP result isolation', () => {
     return { client, gateway, delivered, status, notifications, sampling };
   }
 
+  it.each([false, true])('acknowledges empty scheduled results without sending (claimed=%s)', async claimed => {
+    const { client, delivered } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true),
+      trustedTurnIdentity: () => scheduledIdentity(claimed) }, ['data-mcp']);
+    const result = await client.callTool({ name: 'deliver_query_result_for_user', arguments: { mode: 'empty-valid', skip_if_empty: true } });
+    expect(result).toEqual({ content: [{ type: 'text', text: JSON.stringify({ status: 'empty_result', delivered: false }) }] });
+    expect(delivered).not.toHaveBeenCalled();
+    expect(await client.callTool({ name: 'get_query_delivery_status_for_user', arguments: {} }))
+      .toEqual({ content: [{ type: 'text', text: JSON.stringify({ status: 'empty_result' }) }] });
+  });
+
+  it('supports the empty-result receipt for another protected local plugin', async () => {
+    const { client, delivered } = await setup();
+    expect(await client.callTool({ name: 'sensitive', arguments: { mode: 'empty-valid', skip_if_empty: true } }))
+      .toEqual({ content: [{ type: 'text', text: JSON.stringify({ status: 'empty_result', delivered: false }) }] });
+    expect(delivered).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { mode: 'empty-valid' }, { mode: 'empty-valid', skip_if_empty: false },
+    { mode: 'empty-valid', skip_if_empty: 'true' }, { mode: 'empty-error', skip_if_empty: true },
+    { mode: 'empty-extra', skip_if_empty: true }, { mode: 'empty-invalid', skip_if_empty: true },
+  ])('retains failure delivery for non-opted-in, failed or malformed empty claims: %j', async args => {
+    const { client, delivered } = await setup();
+    expect(await client.callTool({ name: 'sensitive', arguments: args })).toEqual(SUBMITTED);
+    expect(delivered).toHaveBeenCalledTimes(1);
+    expect(delivered.mock.calls[0][0].delivery.markdown).not.toContain(CANARY);
+  });
+
   it.each([
     { protectedResultDeliveryAvailable: () => false },
     { trustedResultDelivery: undefined },

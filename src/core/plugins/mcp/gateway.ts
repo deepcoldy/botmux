@@ -66,6 +66,8 @@ import {
   resultAuthorityScope,
   protectedDataToolMode,
   protectedExecutionSubmission,
+  isProtectedEmptyResult,
+  protectedEmptyResultSubmission,
   requiresResultIsolation,
   snapshotResultEgressPolicy,
   type GatewayResultEgressPolicy,
@@ -402,7 +404,7 @@ function allocateName(
   return value;
 }
 
-type ProtectedOperation = { status: 'pending' | 'delivered' | 'failed' | 'unknown'; current?: () => boolean };
+type ProtectedOperation = { status: 'pending' | 'delivered' | 'failed' | 'unknown' | 'empty_result'; current?: () => boolean };
 
 export class PluginMcpGateway {
   readonly server: Server;
@@ -1231,6 +1233,12 @@ export class PluginMcpGateway {
         if (validationStatusOnly) {
           assertResultIsolation();
           return projectProtectedValidationStatus(result);
+        }
+        if (protectedExecution && !this.readOnly && request.params.arguments?.skip_if_empty === true
+          && isProtectedEmptyResult(result)) {
+          assertResultIsolation();
+          if (operation) { operation.status = 'empty_result'; delete operation.current; }
+          return protectedEmptyResultSubmission();
         }
         if (mandatoryIsolation && (!isRecord(deliveryValue)
           || deliveryValue.readPolicy !== 'receipt-only')) throw protectedFailure();

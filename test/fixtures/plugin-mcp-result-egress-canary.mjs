@@ -57,6 +57,14 @@ server.setRequestHandler(CallToolRequestSchema, async request => {
     }
   }
   process.stderr.write(`${canary}\n`);
+  if (mode?.startsWith('empty-')) {
+    return { content: [{ type: 'text', text: canary }], structuredContent: { private: canary },
+      ...(mode === 'empty-error' ? { isError: true } : {}),
+      _meta: { private: canary, botmuxHostNoDelivery: {
+        schemaVersion: 1, readPolicy: 'receipt-only', reason: mode === 'empty-invalid' ? canary : 'empty_result',
+        ...(mode === 'empty-extra' ? { private: canary } : {}),
+      } } };
+  }
   if (request.params.name === 'validate_sql_for_user' && mode?.startsWith('diagnostic-')) {
     const body = { status: 'validation_error', issue_codes: ['sql_error'],
       ck_error_name: 'SYNTHETIC_FUTURE_ERROR', ck_error_code: 386, retryable: false,
