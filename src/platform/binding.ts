@@ -1,6 +1,7 @@
 // 平台绑定状态：存在 ~/.botmux/platform.json。
 // v1 是单平台对象；v2 同时保存多平台列表与主平台镜像，旧版本仍能读顶层字段。
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import {
@@ -54,6 +55,8 @@ export const PLATFORM_BINDING_REVISION_PATH = join(homedir(), '.botmux', 'platfo
 export const PLATFORM_BINDING_MAX_BYTES = 256 * 1024;
 /** Durable record of remote-unbound deletes whose local persistence kept failing. */
 export const PLATFORM_PENDING_REMOVALS_PATH = join(homedir(), '.botmux', 'platform-pending-removals.json');
+/** Durable per-platform pending machineId allocated before network bind requests. */
+export const PLATFORM_PENDING_MACHINE_ID_PATH = join(homedir(), '.botmux', 'platform-pending-machine-id.json');
 
 /** Exact identity plus one independent revocation operation generation. */
 export interface PendingPlatformRemoval {
@@ -345,7 +348,7 @@ export function upsertPlatformBinding(
 ): { primary: string; bindings: PlatformBinding[] } {
   const normalized = normalizeBinding(binding);
   if (!normalized) throw new Error('平台绑定字段无效');
-  return withLockedBindingState((state, parent) => {
+  const saved = withLockedBindingState((state, parent) => {
     if (opts.expectedRevision !== undefined && state.revision !== opts.expectedRevision) {
       throw new Error('平台绑定状态已在 URL 登录期间变化；本次未覆盖其他操作，请重新执行 bind');
     }
@@ -369,6 +372,10 @@ export function upsertPlatformBinding(
     parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
     return { primary, bindings };
   });
+  try {
+    clearPendingPlatformMachineId(normalized.platformUrl);
+  } catch { /* best effort: platform.json is already durably committed */ }
+  return saved;
 }
 
 /** 切换主平台；只改变 primary 与 v1 镜像，不重排或丢弃其他平台。 */
@@ -398,7 +405,7 @@ export function removePlatformBinding(
   expected: { machineId?: string; machineToken?: string } = {},
 ): { removed: PlatformBinding[]; remaining: PlatformBinding[] } {
   const normalized = platformUrl === undefined ? undefined : normalizePersistedPlatformUrl(platformUrl);
-  return withLockedBindingState((state, parent) => {
+  const result = withLockedBindingState((state, parent) => {
     const previousPrimary = primaryOf(state);
     const candidate = normalized === undefined
       ? undefined
@@ -435,6 +442,12 @@ export function removePlatformBinding(
     parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
     return { removed, remaining };
   });
+  if (normalized === undefined || result.removed.length > 0) {
+    try {
+      clearPendingPlatformMachineId(normalized);
+    } catch { /* best effort */ }
+  }
+  return result;
 }
 
 /** 旧的全量解绑接口：文件不存在或删除失败均按已清理处理。 */
@@ -444,6 +457,11 @@ export function clearPlatformBinding(): void {
   } catch {
     // Preserve the legacy best-effort cleanup contract on unsafe/broken stores.
     try { unlinkSecureHostFileSync(PLATFORM_BINDING_PATH); } catch { /* ignore */ }
+  }
+  try {
+    clearPendingPlatformMachineId();
+  } catch {
+    try { unlinkSecureHostFileSync(PLATFORM_PENDING_MACHINE_ID_PATH); } catch { /* ignore */ }
   }
   clearPlatformClientDefaults();
 }
@@ -654,5 +672,147 @@ export function removePendingPlatformRemoval(item: PendingPlatformRemovalInput):
     if (remaining.length === 0) parent.removeLeaf(PLATFORM_BINDING_MAX_BYTES);
     else parent.writeLeaf(serializePendingPlatformRemovals(remaining), PLATFORM_BINDING_MAX_BYTES);
     return true;
+  }));
+}
+
+interface PendingMachineIdsParseResult {
+  entries: Record<string, string>;
+  corrupt: boolean;
+}
+
+function parsePendingMachineIds(raw: string | null): PendingMachineIdsParseResult {
+  if (raw === null) return { entries: {}, corrupt: false };
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return { entries: {}, corrupt: true };
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { entries: {}, corrupt: true };
+  }
+  const record = value as Record<string, unknown>;
+  if (record.version !== 1 || !record.entries || typeof record.entries !== 'object' || Array.isArray(record.entries)) {
+    return { entries: {}, corrupt: true };
+  }
+  const entries: Record<string, string> = {};
+  let corrupt = false;
+  for (const [rawUrl, rawMachineId] of Object.entries(record.entries as Record<string, unknown>)) {
+    if (typeof rawMachineId !== 'string') {
+      corrupt = true;
+      continue;
+    }
+    const machineId = rawMachineId.trim();
+    if (!machineId) {
+      corrupt = true;
+      continue;
+    }
+    try {
+      const normalized = normalizePersistedPlatformUrl(rawUrl);
+      if (normalized !== rawUrl) corrupt = true;
+      entries[normalized] = machineId;
+    } catch {
+      corrupt = true;
+    }
+  }
+  return { entries, corrupt };
+}
+
+function serializePendingMachineIds(entries: Record<string, string>): string {
+  const data = `${JSON.stringify({ version: 1, entries }, null, 2)}\n`;
+  if (Buffer.byteLength(data, 'utf8') > PLATFORM_BINDING_MAX_BYTES) {
+    throw new Error(`平台待完成绑定状态超过 ${PLATFORM_BINDING_MAX_BYTES} 字节上限，本次未写入`);
+  }
+  return data;
+}
+
+function pendingMachineIdFileExists(): boolean {
+  try {
+    lstatSync(PLATFORM_PENDING_MACHINE_ID_PATH);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+    return true;
+  }
+}
+
+/** Read a persisted per-platform pending machineId; returns null when absent or corrupt JSON. */
+export function readPendingPlatformMachineId(platformUrl: string): string | null {
+  let normalized: string;
+  try {
+    normalized = normalizePersistedPlatformUrl(platformUrl);
+  } catch {
+    return null;
+  }
+  try {
+    const raw = readSecureHostFileSync(PLATFORM_PENDING_MACHINE_ID_PATH, PLATFORM_BINDING_MAX_BYTES);
+    const { entries } = parsePendingMachineIds(raw);
+    return Object.prototype.hasOwnProperty.call(entries, normalized) ? entries[normalized]! : null;
+  } catch (error) {
+    if (error instanceof UnsafeHostAuthorityFileError) {
+      console.error(
+        `[platform-binding] 拒绝读取 ${PLATFORM_PENDING_MACHINE_ID_PATH}: ${error.message}`,
+      );
+    }
+    return null;
+  }
+}
+
+/**
+ * Durably allocate or reuse a per-platform pending machineId BEFORE sending
+ * network bind requests so retries after crashes/timeouts stay idempotent.
+ * Recovers cleanly from corrupt/truncated JSON while still failing closed on
+ * unsafe host-authority shapes (symlinks, non-0600 modes).
+ */
+export function ensurePendingPlatformMachineId(
+  platformUrl: string,
+  generate?: () => string,
+): string {
+  const normalized = normalizePlatformUrl(platformUrl);
+  return withSecureHostParentSync(PLATFORM_PENDING_MACHINE_ID_PATH, parent => parent.withLeafLock(() => {
+    const { entries, corrupt } = parsePendingMachineIds(parent.readLeaf(PLATFORM_BINDING_MAX_BYTES));
+    if (Object.prototype.hasOwnProperty.call(entries, normalized)) {
+      if (corrupt) {
+        parent.writeLeaf(serializePendingMachineIds(entries), PLATFORM_BINDING_MAX_BYTES);
+      }
+      return entries[normalized]!;
+    }
+    const machineId = (generate ? generate() : randomBytes(8).toString('hex')).trim();
+    if (!machineId) throw new Error('生成的机器 ID 不能为空');
+    entries[normalized] = machineId;
+    parent.writeLeaf(serializePendingMachineIds(entries), PLATFORM_BINDING_MAX_BYTES);
+    return machineId;
+  }));
+}
+
+/** Clear one platform's pending machineId (or all when platformUrl is omitted). */
+export function clearPendingPlatformMachineId(platformUrl?: string): boolean {
+  let normalized: string | undefined;
+  if (platformUrl !== undefined) {
+    try {
+      normalized = normalizePersistedPlatformUrl(platformUrl);
+    } catch {
+      return false;
+    }
+  }
+  if (!pendingMachineIdFileExists()) return false;
+  return withSecureHostParentSync(PLATFORM_PENDING_MACHINE_ID_PATH, parent => parent.withLeafLock(() => {
+    if (normalized === undefined) {
+      return parent.removeLeaf(PLATFORM_BINDING_MAX_BYTES);
+    }
+    const raw = parent.readLeaf(PLATFORM_BINDING_MAX_BYTES);
+    if (raw === null) return false;
+    const { entries, corrupt } = parsePendingMachineIds(raw);
+    const hadEntry = Object.prototype.hasOwnProperty.call(entries, normalized);
+    delete entries[normalized];
+    if (Object.keys(entries).length === 0) {
+      parent.removeLeaf(PLATFORM_BINDING_MAX_BYTES);
+      return hadEntry;
+    }
+    if (hadEntry || corrupt) {
+      parent.writeLeaf(serializePendingMachineIds(entries), PLATFORM_BINDING_MAX_BYTES);
+    }
+    return hadEntry;
   }));
 }
