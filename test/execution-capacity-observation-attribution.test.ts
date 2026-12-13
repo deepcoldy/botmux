@@ -117,6 +117,25 @@ describe('capacity observation strict queue attribution', () => {
     expect(q.clearPending().map(t => t.turnId)).toEqual(['om_1']);
     expect(q.peek()).toEqual([]);
   });
+
+  for (const [name, event] of [
+    ['user follow-up', () => user(2)],
+    ['mid-turn absorbed queued command', () => ({ type: 'attachment', uuid: 'u2', sessionId: nativeSessionId, renderedRole: 'system',
+      attachment: { type: 'queued_command', commandMode: 'prompt', prompt: contents[1] } } as TranscriptEvent)],
+  ] as const) it(`attributes an ordinary ${name} after every capacity input has started`, () => {
+    const q = new BridgeTurnQueue(); mark(q, 1);
+    q.ingest([user(1), answer(1, false)]);
+    q.mark('ordinary', makeFingerprint(contents[1]!), submittedAtMs, normaliseForFingerprint(contents[1]!));
+    expect(() => q.ingest([event()])).not.toThrow();
+    const ordinary = q.peek().find(turn => turn.turnId === 'ordinary');
+    expect(ordinary).toMatchObject({ started: true, exactContentMatch: true });
+    expect(() => q.validateCapacityObservationEvents([])).not.toThrow();
+    if (name === 'mid-turn absorbed queued command') {
+      expect(ordinary).toMatchObject({ absorbedIntoTurnId: 'om_1' });
+      q.ingest([answer(2), duration(1)]);
+      expect(q.drainEmittable({ explicitTerminalOnly: true }).map(turn => turn.turnId)).toEqual(['om_1', 'ordinary']);
+    }
+  });
 });
 
 function fixture(events: TranscriptEvent[], proven: number[] = [1]) {
@@ -256,6 +275,59 @@ describe('worker restores frozen attribution without replaying input', () => {
     expect(f.restore).toThrow(/attribution proof changed/);
     expect(f.scope.bridgeQueue.peek()).toEqual([]);
   });
+  it('commits an append cursor only after validation accepts the whole batch', () => {
+    const f = fixture([user(1)], [1]);
+    const proof = f.scope.lastInitConfig.executionCapacityObservation.observationTranscript;
+    appendFileSync(f.path, `${JSON.stringify(user(2))}\n`);
+    let reject = true;
+    const validate = () => {
+      if (!reject) return;
+      reject = false;
+      throw new Error('injected validation failure');
+    };
+    expect(() => readClaudeCapacityObservationAppend(proof, f.frontier, validate)).toThrow('injected validation failure');
+    const retried = readClaudeCapacityObservationAppend(proof, f.frontier, validate);
+    expect(retried.events).toEqual([user(2)]);
+    appendFileSync(f.path, `${JSON.stringify(answer(2))}\n`);
+    expect(readClaudeCapacityObservationAppend(proof, retried.newOffset).events).toEqual([answer(2)]);
+  });
+
+  it('bridge ingest retries the same offset when observation validation rejects a batch', () => {
+    const f = fixture([user(1)], [1]);
+    appendFileSync(f.path, `${JSON.stringify(user(2))}\n`);
+    mark(f.scope.bridgeQueue, 2);
+    Object.assign(f.scope, {
+      bridgeBaselineDone: true,
+      bridgeOffset: f.frontier,
+      BRIDGE_PENDING_TURN_TTL_MS: 120_000,
+      bridgeFingerprintScanLastMs: new Map(), bridgeFingerprintLastFullScanMs: new Map(), bridgeFingerprintLastAbstain: new Map(),
+      bridgeNativeAttributionScope: () => undefined,
+      noteFoldReadOffsets: () => {}, updateProvisionalExitWatch: () => {}, observeClaudeBackgroundTasks: () => {},
+      modelRequestClock: { observe: () => {} }, maybeEmitStructuredRateLimit: () => {}, maybeFailWorkflowOnGoalAbort: () => {},
+      observeModelFallbackEvents: () => {}, observeCurrentCliRecap: () => undefined,
+      claudeTranscriptTurnEnd: { observe: () => {}, endedForMs: () => undefined }, emitReadyTurns: () => {},
+      reportUnconsumedBridgeAttribution: () => {}, drainSecondaryPaths: () => {}, bridgeProbeOpenSessionIds: () => {},
+      maybeFollowSessionRotationViaPid: () => 'unavailable', maybeSwitchBridgeJsonl: () => false, shouldRunQuietRotation: () => false,
+      send: vi.fn(),
+    });
+    const queue = f.scope.bridgeQueue;
+    const validate = queue.validateCapacityObservationEvents.bind(queue);
+    let reject = true;
+    queue.validateCapacityObservationEvents = events => {
+      if (reject) {
+        reject = false;
+        throw new Error('injected worker validation failure');
+      }
+      validate(events);
+    };
+    const ingest = loadWorkerFunction<() => void>('bridgeIngest', f.scope);
+    expect(ingest).toThrow('injected worker validation failure');
+    expect(f.scope.bridgeOffset).toBe(f.frontier);
+    expect(ingest).not.toThrow();
+    expect(f.scope.bridgeOffset).toBe(statSync(f.path).size);
+    expect(queue.peek().find(turn => turn.turnId === 'om_2')).toMatchObject({ started: true, exactContentMatch: true });
+  });
+
   it('rejects same-inode edits to the previously consumed owner between append batches', () => {
     const f = fixture([user(1), answer(1), duration(1)], [1]);
     expect(f.restore()).toBe(true);

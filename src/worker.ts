@@ -21401,9 +21401,9 @@ function bridgeIngest(): void {
       ? claudeNativeSessionIdFromJsonlPath(bridgeJsonlPath)
       : undefined;
     const result: ReturnType<typeof drainTranscript> = observationTranscript
-      ? readClaudeCapacityObservationAppend(observationTranscript, bridgeOffset)
+      ? readClaudeCapacityObservationAppend(observationTranscript, bridgeOffset,
+        events => bridgeQueue.validateCapacityObservationEvents(events))
       : drainTranscript(bridgeJsonlPath, bridgeOffset, managedHttpNativeId !== undefined);
-    if (observationTranscript) bridgeQueue.validateCapacityObservationEvents(result.events);
     bridgeOffset = result.newOffset;
     noteFoldReadOffsets(result.events, bridgeJsonlPath, batchOffset);
     if (result.events.length > 0) {

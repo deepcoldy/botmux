@@ -2060,10 +2060,12 @@ export class BridgeTurnQueue {
       }
       const uuid = ev.uuid;
       if (!uuid || this.seen.has(uuid)) continue;
-      // A readonly observer cannot repair unknown input by guessing FIFO or
-      // by treating a later terminal as completion of the frozen owner. Stop
-      // attribution until detach if a real input has no unique exact owner.
-      if (this.queue.some(turn => turn.capacityObservation)
+      // While an observed input is still unbound, a readonly observer cannot
+      // repair unknown input by guessing FIFO or by treating a later terminal as
+      // completion of the frozen owner. Started observation marks stay queued
+      // for terminal accounting, but must not block ordinary follow-ups after
+      // every observed input has bound its exact native user record.
+      if (this.queue.some(turn => turn.capacityObservation && !turn.started)
         && (isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev) || isMidTurnAbsorbedQueuedCommand(ev))
         && !this.nextMarkForNativeEvent(ev, sourceJsonlPath, internal?.nativeAttributionScope)?.capacityObservation) {
         this.capacityObservationAttributionBlocked = true;

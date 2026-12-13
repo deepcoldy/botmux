@@ -118,9 +118,19 @@ function observationFileSignature(file: Stats): string {
 }
 
 /** Read appended bytes through one proven fd. Nothing from a replacement
- * path or rewritten frozen prefix may reach attribution, even after attach. */
+ * path or rewritten frozen prefix may reach attribution, even after attach.
+ * The cursor advances only after the optional whole-batch validator returns;
+ * validation errors propagate unchanged and leave the old offset retryable. */
 export function readClaudeCapacityObservationAppend(proof: ClaudeCapacityObservationProof,
-  fromOffset: number): { events: TranscriptEvent[]; newOffset: number; pendingTail: string } {
+  fromOffset: number, validateEvents?: (events: readonly TranscriptEvent[]) => void): { events: TranscriptEvent[]; newOffset: number; pendingTail: string } {
+  const { commit, ...batch } = readClaudeCapacityObservationAppendUncommitted(proof, fromOffset);
+  validateEvents?.(batch.events);
+  commit();
+  return batch;
+}
+
+function readClaudeCapacityObservationAppendUncommitted(proof: ClaudeCapacityObservationProof,
+  fromOffset: number): { events: TranscriptEvent[]; newOffset: number; pendingTail: string; commit: () => void } {
   const refuse = (): never => { throw new Error('Capacity observation transcript attribution proof changed'); };
   const cursor = observationCursors.get(proof);
   const prefix = cursor?.prefix ?? proof;
@@ -132,7 +142,7 @@ export function readClaudeCapacityObservationAppend(proof: ClaudeCapacityObserva
     const current = statSync(proof.path);
     if (current.isFile() && current.size === fromOffset
       && cursor?.idleSignature === observationFileSignature(current)) {
-      return { events: [], newOffset: fromOffset, pendingTail: '' };
+      return { events: [], newOffset: fromOffset, pendingTail: '', commit: () => {} };
     }
   } catch { return refuse(); }
   const consumed = readClaudeCapacityObservationPrefix(prefix);
@@ -167,8 +177,12 @@ export function readClaudeCapacityObservationAppend(proof: ClaudeCapacityObserva
     const pathAfter = statSync(proof.path);
     const stable = observationFileSignature(before) === observationFileSignature(after)
       && observationFileSignature(after) === observationFileSignature(pathAfter);
-    observationCursors.set(proof, { prefix: next, idleSignature: stable ? observationFileSignature(after) : undefined });
-    return { events, newOffset: fromOffset + frontier, pendingTail: bytes.subarray(frontier).toString('utf8') };
+    return {
+      events, newOffset: fromOffset + frontier, pendingTail: bytes.subarray(frontier).toString('utf8'),
+      commit: () => {
+        observationCursors.set(proof, { prefix: next, idleSignature: stable ? observationFileSignature(after) : undefined });
+      },
+    };
   } catch { return refuse(); }
   finally { if (fd !== undefined) closeSync(fd); }
 }
