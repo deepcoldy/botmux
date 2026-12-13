@@ -1,5 +1,5 @@
 import { INTERNAL_TASK_BLOCK_ROUTE, handleInternalTaskBlock, type InternalTaskBlockCommand } from '../services/internal-task-blocked-runtime.js';
-import { normalizeScheduleResultDelivery, type ScheduleResultDelivery } from './schedule-result-targets.js';
+import { normalizeScheduleResultDelivery, resolveScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID, type ScheduleResultDelivery } from './schedule-result-targets.js';
 import { validateInternalTaskBlockRequest } from '../services/internal-task-blocked-store.js';
 import { assertInternalWorkerImAllowed } from '../services/internal-task-output-policy.js';
 import { registerInternalTaskBlock } from '../services/internal-task-blocked-runtime.js';
@@ -11730,6 +11730,7 @@ export interface ScheduleRow {
   notify?: ScheduledTask['notify'];
   ownerOpenId?: ScheduledTask['ownerOpenId'];
   deliver?: 'origin' | 'local' | 'new-topic';
+  resultDelivery?: ScheduleResultDelivery;
   silent?: boolean;
   followActive?: boolean;
   /** Per-task CLI model / effort; absent means "the bot's configuration". */
@@ -11937,11 +11938,12 @@ function composeScheduleRow(t: ScheduledTask): ScheduleRow {
     ownerOpenId: t.ownerOpenId,
     deliver: t.deliver ?? 'origin',
     silent: t.silent,
+    resultDelivery: t.resultDelivery,
     followActive: t.followActive === true ? true : undefined,
     model: t.model,
     reasoningEffort: t.reasoningEffort,
     ...schedulePreconditionProjection(t),
-    feishuChatLink: feishuChatLink(t.chatId, getBotBrand(t.larkAppId)),
+    feishuChatLink: isSchedulePrivateDelivery(t.resultDelivery) ? '' : feishuChatLink(t.chatId, getBotBrand(t.larkAppId)),
     personalRunAuthorizationTaskKey: schedulePersonalRunAuthorizationTaskKey(t),
     personalRunAuthorizationMode: authorizationMode,
   };
@@ -12381,7 +12383,9 @@ ipcRoute('POST', '/api/schedules', requireBoundBot(async (req, res) => {
   const name = typeof b.name === 'string' ? b.name.trim() : '';
   const schedule = typeof b.schedule === 'string' ? b.schedule.trim() : '';
   const prompt = typeof b.prompt === 'string' ? b.prompt : '';
-  const chatTargets = parseScheduleChatTargets(b, true)!;
+  const chatTargets = isSchedulePrivateDelivery(resultDelivery)
+    ? { ok: true as const, chatId: SCHEDULE_PRIVATE_CHAT_ID, chatIds: [SCHEDULE_PRIVATE_CHAT_ID] }
+    : parseScheduleChatTargets(b, true)!;
   const rootMessageId = typeof b.rootMessageId === 'string' ? b.rootMessageId.trim() : '';
   let calendar: string | undefined;
   try { calendar = normalizeCalendarBinding(b.calendar); }
@@ -12489,6 +12493,10 @@ ipcRoute('POST', '/api/schedules', requireBoundBot(async (req, res) => {
   // a clear lastError, which is the pre-existing behavior for CLI-created
   // tasks. Adding a flaky gate here would block valid creates.
   try {
+    if (isSchedulePrivateDelivery(resultDelivery)) {
+      try { await resolveScheduleResultDelivery(resultDelivery, cachedLarkAppId, resolveAllowedUsersWithMap); }
+      catch { return jsonRes(res, 400, { ok: false, error: 'schedule_result_user_unresolved', field: 'resultDelivery' }); }
+    }
     // Signed in through the platform with Feishu: that person is the creator.
     // Otherwise (token login, or the person cannot operate this bot) keep the
     // historical attribution to the bot owner below.
@@ -12568,7 +12576,9 @@ ipcRoute('PATCH', '/api/schedules/:id', async (req, res, p) => {
     model?: string | null; reasoningEffort?: ScheduleReasoningEffort | null;
     creator?: { openId: string; unionId: string };
   } = {};
-  const chatTargets = parseScheduleChatTargets(b, false);
+  const chatTargets = isSchedulePrivateDelivery(b.resultDelivery as ScheduleResultDelivery)
+    ? { ok: true as const, chatId: SCHEDULE_PRIVATE_CHAT_ID, chatIds: [SCHEDULE_PRIVATE_CHAT_ID] }
+    : parseScheduleChatTargets(b, false);
   if (b.resultDelivery !== undefined) {
     try { updates.resultDelivery = normalizeScheduleResultDelivery(b.resultDelivery) ?? null; }
     catch { return jsonRes(res, 400, { ok: false, error: 'invalid_field', field: 'resultDelivery' }); }
@@ -12657,6 +12667,10 @@ ipcRoute('PATCH', '/api/schedules/:id', async (req, res, p) => {
     }
     if (modelWrite.model !== undefined) updates.model = modelWrite.model;
     if (modelWrite.reasoningEffort !== undefined) updates.reasoningEffort = modelWrite.reasoningEffort;
+  }
+  if (isSchedulePrivateDelivery(updates.resultDelivery)) {
+    try { await resolveScheduleResultDelivery(updates.resultDelivery, cachedLarkAppId, resolveAllowedUsersWithMap); }
+    catch { return jsonRes(res, 400, { ok: false, error: 'schedule_result_user_unresolved', field: 'resultDelivery' }); }
   }
   // The chat the creator check runs against comes from the host authority;
   // schedules.json is writable from inside a sandbox.

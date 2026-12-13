@@ -71,7 +71,7 @@ function localTime(iso: string): string {
 describe('managed schedule frequency update', () => {
   it('replaces and clears result targets without losing the protected precondition or execution history', () => {
     const before = patrolTask();
-    const resultDelivery = { users: ['ou_recipient'], chats: ['oc_results'] };
+    const resultDelivery = { users: [], chats: ['oc_results'] };
     expect(readManagedScheduleUpdate({ resultDelivery })).toEqual({ ok: true, updates: { resultDelivery } });
     expect(applyManagedScheduleUpdate(before.id, APP_ID, { resultDelivery }))
       .toMatchObject({ ok: true, task: { resultDelivery } });

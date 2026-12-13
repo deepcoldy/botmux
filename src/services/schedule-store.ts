@@ -179,7 +179,9 @@ export function canonicalScheduleInput(t: {
     // `silent: false`/absent normalizes to undefined (dropped by
     // computeInputHash) so pre-existing tasks keep their canonical hash.
     silent: t.silent === true ? true : undefined,
-    resultDelivery: normalizeScheduleResultDelivery(t.resultDelivery),
+    // Historical mixed targets remain readable/hash-compatible; new writes
+    // and execution validate the mutually exclusive destination rule.
+    resultDelivery: normalizeScheduleResultDelivery(t.resultDelivery, { allowMixed: true }),
     followActive: t.followActive === true ? true : undefined,
     // Which model this task's runs ask for is caller input, not runtime state.
     // Absent on every pre-existing task, so `computeInputHash` drops both slots

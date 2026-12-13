@@ -3166,7 +3166,7 @@ export function isResumeRecoveryPlaceholder(ds: DaemonSession): boolean {
 export function streamingCardDisabled(ds: DaemonSession, turnId?: string): boolean {
   if (dutyStreamingCardSuppressed(ds, turnId)) return true;
   if (isSilentMessageListenerSession(ds.session)) return true;
-  if (privateReplyEnabled(ds.session)) return true;
+  if (privateReplyEnabled(ds.session, turnId ?? ds.currentTurnId)) return true;
   if (isDocNativeSession(ds) || handoffCardBlocksStreaming(ds, turnId)) return true;
   if (ds.streamingCardForced) return false;
   try {

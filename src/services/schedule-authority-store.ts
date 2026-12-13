@@ -13,6 +13,7 @@ import type { ScheduledTask } from '../types.js';
 import type { TriggerUserAuthTool } from './trigger-user-auth.js';
 import { computeInputHash } from '../utils/canonical-input-hash.js';
 import { canonicalScheduleInput } from './schedule-store.js';
+import { normalizeScheduleResultDelivery } from '../core/schedule-result-targets.js';
 import { absorbLegacyFailureStats } from './schedule-until-done.js';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.js';
 import { backgroundAuthorityKey, backgroundPeerBelongsToJob, type BackgroundExecutionRegistration } from '../core/background-execution-policy.js';
@@ -645,6 +646,7 @@ export class ScheduleAuthorityStore {
         this.db.exec('COMMIT;');
         return existing.task;
       }
+      normalizeScheduleResultDelivery(task.resultDelivery);
       if (maxLiveTasksPerOwner !== undefined) {
         // Identical replay returned above before this count. BEGIN IMMEDIATE
         // serializes competing creators, so two turns cannot both pass the
@@ -802,6 +804,9 @@ export class ScheduleAuthorityStore {
       if (!next) {
         this.db.exec('COMMIT;');
         return record.task;
+      }
+      if (JSON.stringify(next.resultDelivery) !== JSON.stringify(record.task.resultDelivery)) {
+        normalizeScheduleResultDelivery(next.resultDelivery);
       }
       if (next.enabled !== record.task.enabled
         || backgroundAuthorityKey(next) !== backgroundAuthorityKey(record.task)

@@ -14,7 +14,7 @@ import {
 } from './core/reply-message.js';
 import { assertMessageTopicAvailable, assertSendTopicsAvailable, createTopicMessageLookupCache, TopicSendError, type TopicMessageLookup } from './cli/topic-send-guard.js';
 import { privateReplyEnabled, sendPrivateReply } from './core/private-reply.js';
-import { normalizeScheduleResultDelivery } from './core/schedule-result-targets.js';
+import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID } from './core/schedule-result-targets.js';
 import { scheduledResultDeliveryForTurn } from './core/schedule-result-delivery.js';
 import { isMessageListenerTaskAnchor, isSilentMessageListenerSession, messageListenerSendBlocked } from './core/message-listener-silence.js';
 import { buildReplyConsoleUrl } from './core/dashboard-url.js';
@@ -10948,7 +10948,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
       console.error('--id 只接受 8 位小写十六进制任务 ID。');
       process.exit(1);
     }
-    const chatId = trustedRemoteRunnerRelay ? cur?.chatId : argValue(rest, '--chat-id') ?? cur?.chatId;
+    let chatId = trustedRemoteRunnerRelay ? cur?.chatId : argValue(rest, '--chat-id') ?? cur?.chatId;
     const explicitRootMessageId = trustedRemoteRunnerRelay ? undefined : argValue(rest, '--root-msg-id');
     const rootMessageId = explicitRootMessageId
       ?? (chatId && chatId === cur?.chatId
@@ -10991,8 +10991,23 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
     if (flagPresentButValueMissing(rest, '--result-users') || flagPresentButValueMissing(rest, '--result-chats')) {
       throw new Error('--result-users / --result-chats 需要逗号分隔的收件人');
     }
+    const resultPosition = argValue(rest, '--result-position');
+    if (flagPresentButValueMissing(rest, '--result-position') || resultPosition !== undefined
+      && (!resultUsers || !['direct', 'new-topic', 'task'].includes(resultPosition))) {
+      throw new Error('--result-position 只接受 direct、new-topic、task，并需要 --result-users');
+    }
     const resultDelivery = resultUsers !== undefined || resultChats !== undefined
-      ? normalizeScheduleResultDelivery({ users: resultUsers?.split(',') ?? [], chats: resultChats?.split(',') ?? [] }) : undefined;
+      ? normalizeScheduleResultDelivery({ users: resultUsers?.split(',') ?? [], chats: resultChats?.split(',') ?? [],
+        ...(resultPosition !== undefined ? { position: resultPosition === 'direct' ? 'top-level' : resultPosition } : {}),
+      }) : undefined;
+    const privateDelivery = isSchedulePrivateDelivery(resultDelivery);
+    if (privateDelivery) {
+      if (wantsTopic || wantsFollowActive) throw new Error('个人任务不支持指定已有话题或跟随群聊话题');
+      if (resultPosition && ((wantsNewTopic && resultPosition !== 'new-topic') || (wantsTopLevel && resultPosition !== 'direct'))) {
+        throw new Error('--result-position 与执行位置参数冲突');
+      }
+      chatId = SCHEDULE_PRIVATE_CHAT_ID;
+    }
     // Per-task model / effort. Only shape is checked here: whether the bot's CLI
     // takes an override, and whether the model offers that effort level, depends
     // on bot config this process may not be able to read (a sandboxed session
@@ -11048,7 +11063,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
       followActive: wantsFollowActive, untilDone: rest.includes('--until-done'),
       chatId, currentChatId: cur?.chatId, currentChatType: cur?.chatType, currentScope: cur?.scope, rootMessageId,
     });
-    const executionPosition = placement.position;
+    const executionPosition = privateDelivery ? resultDelivery?.position ?? (wantsNewTopic ? 'new-topic' : 'top-level') : placement.position;
     const scope: 'thread' | 'chat' = executionPosition === 'topic' ? 'thread' : 'chat';
     if (scope === 'thread' && !rootMessageId) {
       console.error(wantsFollowActive
@@ -11057,7 +11072,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
       process.exit(1);
     }
     const topicTitle = argValue(rest, '--topic-title');
-    if (topicTitle && executionPosition !== 'new-topic') {
+    if (topicTitle && executionPosition !== 'new-topic' && !(privateDelivery && executionPosition === 'task')) {
       console.error('--topic-title 仅可与 --new-topic 一起使用。');
       process.exit(1);
     }

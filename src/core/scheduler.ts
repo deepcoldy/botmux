@@ -1,6 +1,6 @@
 import { Cron } from 'croner';
 import { randomUUID } from 'node:crypto';
-import { normalizeScheduleResultDelivery, type ScheduleResultDelivery } from './schedule-result-targets.js';
+import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID, type ScheduleResultDelivery } from './schedule-result-targets.js';
 import { realpathSync } from 'node:fs';
 import * as scheduleStore from '../services/schedule-store.js';
 import type { ScheduleOwner, ScheduleReasoningEffort } from '../services/schedule-store.js';
@@ -2966,7 +2966,9 @@ export function addTask(params: {
     && !(params.larkAppId && authorityStore?.isInitialized(params.larkAppId))) {
     throw new Error('schedule_authority_unavailable');
   }
-  const targets = params.chatIds === undefined
+  const resultDelivery = normalizeScheduleResultDelivery(params.resultDelivery);
+  const privateDelivery = isSchedulePrivateDelivery(resultDelivery);
+  const targets = privateDelivery ? { chatId: SCHEDULE_PRIVATE_CHAT_ID } : params.chatIds === undefined
     ? { chatId: params.chatId }
     : scheduleStore.normalizeScheduleChatTargets({
         chatId: params.chatId,
@@ -2974,7 +2976,6 @@ export function addTask(params: {
       });
   assertScheduleChatTargetLimit(targets.chatIds ?? [targets.chatId]);
   const parsed = params.parsed ?? parseSchedule(params.schedule);
-  const resultDelivery = normalizeScheduleResultDelivery(params.resultDelivery);
   if (resultDelivery && (targets.chatIds?.length ?? 1) > 1) throw new Error('schedule_result_requires_single_execution_chat');
   if (resultDelivery && params.deliver === 'local') throw new Error('schedule_result_local_conflict');
   const calendar = normalizeCalendarBinding(params.calendar);
@@ -2991,11 +2992,14 @@ export function addTask(params: {
   });
   const nextRunAt = computeNextRun(parsed) ?? undefined;
   const executionPosition: ScheduleExecutionPosition = params.executionPosition
+    ?? resultDelivery?.position
     ?? (params.deliver === 'new-topic'
       ? 'new-topic'
       : params.scope === 'chat'
         ? 'top-level'
         : params.rootMessageId ? 'topic' : 'top-level');
+  if (privateDelivery && executionPosition === 'topic') throw new Error('schedule_private_topic_unsupported');
+  if (!privateDelivery && targets.chatId === SCHEDULE_PRIVATE_CHAT_ID) throw new Error('schedule_group_required');
   if (executionPosition === 'topic' && (targets.chatIds?.length ?? 1) > 1) {
     throw new Error('multiple_chats_topic_unsupported');
   }
@@ -3012,7 +3016,7 @@ export function addTask(params: {
   if (params.followActive === true && executionPosition !== 'topic') {
     throw new Error('follow_active_requires_topic');
   }
-  const topicTitle = normalizeTopicTitle(params.topicTitle, {
+  const topicTitle = normalizeTopicTitle(params.topicTitle ?? resultDelivery?.topicTitle, {
     executionPosition,
     rootMessageId: executionPosition === 'task' ? undefined : params.rootMessageId,
     silent: params.silent,
@@ -3875,8 +3879,8 @@ export function updateTask(
   const legacyPosition = updates.deliver === 'new-topic'
     ? 'new-topic'
     : undefined;
-  const executionPosition = updates.executionPosition ?? legacyPosition;
-  const targetUpdate = updates.chatId !== undefined || updates.chatIds !== undefined;
+  const executionPosition = updates.executionPosition ?? legacyPosition ?? updates.resultDelivery?.position;
+  let targetUpdate = updates.chatId !== undefined || updates.chatIds !== undefined;
   let targets: scheduleStore.ScheduleChatTargets;
   try {
     targets = targetUpdate
@@ -3897,10 +3901,20 @@ export function updateTask(
   const storedPosition: ScheduleExecutionPosition = task.executionPosition === 'task'
     ? 'task'
     : resolveTaskExecutionPosition(task);
-  const finalExecutionPosition = executionPosition ?? storedPosition;
-  const targetChatIds = targets.chatIds ?? [targets.chatId];
+  const finalExecutionPosition = executionPosition ?? updates.resultDelivery?.position ?? storedPosition;
   const finalResultDelivery = updates.resultDelivery === null ? undefined
     : updates.resultDelivery ?? task.resultDelivery;
+  const privateDelivery = isSchedulePrivateDelivery(finalResultDelivery);
+  if (privateDelivery) {
+    targets = { chatId: SCHEDULE_PRIVATE_CHAT_ID };
+    targetUpdate = true;
+    if (finalExecutionPosition === 'topic') return { ok: false, error: 'schedule_private_topic_unsupported' };
+  } else if (targets.chatId === SCHEDULE_PRIVATE_CHAT_ID) {
+    if (!finalResultDelivery?.chats.length) return { ok: false, error: 'schedule_group_required' };
+    targets = { chatId: finalResultDelivery.chats[0]! };
+    targetUpdate = true;
+  }
+  const targetChatIds = targets.chatIds ?? [targets.chatId];
   if (finalResultDelivery && targetChatIds.length > 1) return { ok: false, error: 'schedule_result_requires_single_execution_chat' };
   if (finalResultDelivery && task.deliver === 'local') return { ok: false, error: 'schedule_result_local_conflict' };
   if (finalExecutionPosition === 'topic' && targetChatIds.length > 1) {
@@ -3954,15 +3968,16 @@ export function updateTask(
     // multi-chat array when an edit collapses back to one target.
     eventPatch.chatIds = targets.chatIds ?? null;
   }
+  const topicTitleUpdate = updates.topicTitle ?? updates.resultDelivery?.topicTitle;
   if (
-    updates.topicTitle !== undefined
+    topicTitleUpdate !== undefined
     || updates.silent !== undefined
     || executionPosition !== undefined
     || targetUpdate
   ) {
     try {
       const normalizedTopicTitle = normalizeTopicTitle(
-        updates.topicTitle !== undefined ? updates.topicTitle : task.topicTitle,
+        topicTitleUpdate !== undefined ? topicTitleUpdate : task.topicTitle,
         {
           executionPosition: finalExecutionPosition,
           rootMessageId: rootAfterPatch,
@@ -3970,7 +3985,7 @@ export function updateTask(
           ownerOpenId: task.ownerOpenId,
         },
       );
-      if (updates.topicTitle !== undefined) patch.topicTitle = normalizedTopicTitle;
+      if (topicTitleUpdate !== undefined) patch.topicTitle = normalizedTopicTitle;
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }

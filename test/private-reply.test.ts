@@ -125,17 +125,17 @@ describe('private delivery with the existing group session', () => {
 });
 
 describe('durable private output', () => {
-  it('delivers a scheduled result to all selected users and groups without borrowing a human sender', async () => {
+  it('delivers a scheduled result to all selected users without borrowing a human sender', async () => {
     const s = session();
     const turnId = 'schedule:abcdef12:00000000-0000-4000-8000-000000000001';
     s.scheduledRun = { taskId: 'abcdef12', runId: 'run-a', turnId,
-      resultDelivery: { users: ['ou_first', 'ou_second'], chats: ['oc_selected'] } } as any;
+      resultDelivery: { users: ['ou_first', 'ou_second'], chats: [] } } as any;
     const client = await import('../src/im/lark/client.js');
     const id = await sendPrivateReply(s, turnId, 'scheduled answer', 'text', 'result-a');
     expect(id).toBeTruthy();
     expect(sendUserMessage).toHaveBeenCalledWith(APP, 'ou_first', 'scheduled answer', 'text', expect.any(String), undefined, expect.any(Object));
     expect(sendUserMessage).toHaveBeenCalledWith(APP, 'ou_second', 'scheduled answer', 'text', expect.any(String), undefined, expect.any(Object));
-    expect((client as any).sendMessage).toHaveBeenCalledWith(APP, 'oc_selected', 'scheduled answer', 'text', expect.any(String), undefined, expect.any(Object));
+    expect((client as any).sendMessage).not.toHaveBeenCalled();
     expect(replyMessage).not.toHaveBeenCalled();
     expect(await sendPrivateReply(s, 'turn_a', 'human answer')).toBeUndefined();
   });

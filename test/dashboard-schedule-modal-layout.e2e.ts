@@ -120,20 +120,34 @@ describe('schedule form modal interaction and sizing', () => {
     await page?.close();
   });
 
-  it('submits multiple DM users alone, then selected users and chats together', async () => {
-    await page.getByLabel('指定结果接收目标（可多选）', { exact: true }).check();
-    await page.getByLabel('私聊用户（飞书邮箱或本 Bot 的用户 ID，逗号分隔）', { exact: true }).fill('alice@example.com, bob@example.com');
+  it('selects personal recipients before placement and submits without a group binding', async () => {
+    await page.getByRole('radio', { name: '个人', exact: true }).check();
+    expect(await page.locator('.schedule-chat-picker').count()).toBe(0);
+    await page.getByLabel('接收用户', { exact: true }).fill('alice@example.com, bob@example.com');
+    await page.getByRole('radio', { name: '每次新话题', exact: true }).check();
     await page.locator('button[type="submit"]').click();
-    expect(await page.evaluate(() => (window as any).lastScheduleSubmit.resultDelivery))
-      .toEqual({ users: ['alice@example.com', 'bob@example.com'], chats: [] });
-    const targets = page.getByRole('group', { name: '接收结果的群聊', exact: true });
-    await targets.locator('label').filter({ hasText: 'oc_modal_1' }).getByRole('checkbox').check();
-    await targets.locator('label').filter({ hasText: 'oc_modal_2' }).getByRole('checkbox').check();
+    const submitted = await page.evaluate(() => (window as any).lastScheduleSubmit);
+    expect(submitted.resultDelivery).toEqual({ users: ['alice@example.com', 'bob@example.com'], chats: [] });
+    expect(submitted.chatIds).toEqual(['schedule-private']);
+    expect(submitted.executionPosition).toBe('new-topic');
+    expect(submitted.rootMessageId).toBe('');
+    await page.getByRole('radio', { name: '个人', exact: true }).scrollIntoViewIfNeeded();
+    await page.screenshot({ path: '/tmp/botmux-schedule-personal-delivery.png', fullPage: true });
+  });
+
+  it('requires personal recipients and discards them when switching back to groups', async () => {
+    await page.getByRole('radio', { name: '个人', exact: true }).check();
     await page.locator('button[type="submit"]').click();
-    expect(await page.evaluate(() => (window as any).lastScheduleSubmit.resultDelivery))
-      .toEqual({ users: ['alice@example.com', 'bob@example.com'], chats: ['oc_modal_1', 'oc_modal_2'] });
-    await page.getByLabel('指定结果接收目标（可多选）', { exact: true }).scrollIntoViewIfNeeded();
-    await page.screenshot({ path: '/tmp/botmux-schedule-result-targets.png', fullPage: true });
+    expect(await page.evaluate(() => (window as any).lastScheduleSubmit)).toBeUndefined();
+    expect(await page.locator('[role="alert"]').count()).toBeGreaterThan(0);
+    await page.getByLabel('接收用户', { exact: true }).fill('ou_private');
+    await page.getByRole('radio', { name: '本任务专属话题', exact: true }).check();
+    await page.locator('button[type="submit"]').click();
+    expect(await page.evaluate(() => (window as any).lastScheduleSubmit.executionPosition)).toBe('task');
+    await page.getByRole('radio', { name: '群聊', exact: true }).check();
+    await page.locator('button[type="submit"]').click();
+    expect(await page.evaluate(() => (window as any).lastScheduleSubmit.resultDelivery)).toBeNull();
+    expect(await page.evaluate(() => (window as any).lastScheduleSubmit.chatIds)).toEqual(['oc_modal_long']);
   });
 
   it('keeps edits open for an inner padding click but closes for an outside backdrop click', async () => {

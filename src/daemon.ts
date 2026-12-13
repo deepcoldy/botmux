@@ -105,7 +105,8 @@ import {
 import { hasOncallGroupChat, oncallPrivateIntakeEnabled } from './services/oncall-group-policy.js';
 import { privateReplyEnabled, sendPrivateReply } from './core/private-reply.js';
 import { scheduledResultDeliveryForTurn } from './core/schedule-result-delivery.js';
-import { normalizeScheduleResultDelivery } from './core/schedule-result-targets.js';
+import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID } from './core/schedule-result-targets.js';
+import { scheduledTaskExecutionChatMatches } from './core/schedule-execution-target.js';
 import { buildZeroPromptInput, zeroPromptInjectionForBot, sessionPromptInjection, assertCodexAppAdoptPromptInjection, type PromptInjection } from './core/prompt-injection.js';
 import { plannedOpeningBackendType } from './core/opening-backend.js';
 import { stripDispatchCompletionProtocol } from './core/dispatch.js';
@@ -5161,7 +5162,7 @@ function startMemoryDiagnostics(): ReturnType<typeof setInterval> | undefined {
 export function streamingCardDisabledFor(ds: DaemonSession, turnId?: string): boolean {
   if (dutyStreamingCardSuppressed(ds, turnId)) return true;
   if (isSilentMessageListenerSession(ds.session)) return true;
-  if (privateReplyEnabled(ds.session)) return true;
+  if (privateReplyEnabled(ds.session, turnId ?? ds.currentTurnId)) return true;
   if (ds.streamingCardForced) return false;
   try {
     const cfg = getBot(ds.larkAppId).config;
@@ -5739,7 +5740,7 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
     throw new Error(`schedule authority state is ${authority.state}; refusing identity`);
   }
   if ((task.larkAppId && task.larkAppId !== ds.larkAppId)
-    || !scheduleStore.effectiveScheduleChatIds(task).includes(ds.chatId)) {
+    || !scheduledTaskExecutionChatMatches(task, ds.chatId, turnId, ds.session)) {
     throw new Error('scheduled turn target does not match its authority');
   }
   // The claimant from the claim card, else the creator (scheduledTaskRunAs).
@@ -5888,7 +5889,7 @@ async function prepareNativeScheduledControlIdentity(ds: DaemonSession, turnId: 
     return;
   }
   const actor = await resolveNativeScheduledControlActor({
-    turnId, appId: ds.larkAppId, chatId: ds.chatId, authority,
+    turnId, appId: ds.larkAppId, chatId: ds.chatId, authority, executionSession: ds.session,
     cliConfig: () => getBot(ds.larkAppId).config,
     deps: delegatedScheduleRuntimeDeps(ds.larkAppId),
     resolveDirectActor: () => resolveScheduledRunIdentity(authority.task, ds.larkAppId,
@@ -9396,6 +9397,7 @@ const v3GateRunner = createV3GateRunner({
   isWorkflowGateActorAllowed: approval => authorizeWorkflowGateActor(approval, {
     canOperate,
     loadScheduledTask: loadV3ScheduledTaskFromHost,
+    loadExecutionSession: sessionId => findActiveBySessionId(sessionId)?.session ?? sessionStore.getOwnedSession(sessionId),
   }),
   // Handed to the runtime only for runs whose run.json pins nodeExecutor "bot".
   externalExecutor: workflowNodeDaemon.executor,
@@ -11678,6 +11680,7 @@ ipcRoute('POST', SECRETARY_V2_ROUTE, async (req, res) => {
           turnId,
           sessionLarkAppId: current.larkAppId,
           sessionChatId: current.chatId,
+          executionSession: current.session,
           loadTask: (appId, taskId) => readScheduledTaskFromAuthority(scheduleAuthorityStore, appId, taskId),
           isOwnerAllowed: (appId, ownerOpenId) => canOperate(appId, current.chatId, ownerOpenId),
           isScheduledTurnLive: liveTurnId => current.scheduledTurnCallers?.has(liveTurnId) === true,
@@ -12362,8 +12365,10 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
     || typeof task.prompt !== 'string' || !task.prompt.trim()
     || typeof task.name !== 'string' || !task.name.trim()
     || typeof task.workingDir !== 'string' || !task.workingDir.trim()
-    || typeof task.chatId !== 'string' || !/^oc_[A-Za-z0-9_-]{1,128}$/.test(task.chatId)
-    || !['top-level', 'topic', 'new-topic'].includes(task.executionPosition)
+    || typeof task.chatId !== 'string' || (!/^oc_[A-Za-z0-9_-]{1,128}$/.test(task.chatId)
+      && !(task.chatId === SCHEDULE_PRIVATE_CHAT_ID && isSchedulePrivateDelivery(task.resultDelivery)))
+    || (!['top-level', 'topic', 'new-topic'].includes(task.executionPosition)
+      && !(task.executionPosition === 'task' && isSchedulePrivateDelivery(task.resultDelivery)))
     || (task.deliver !== undefined && task.deliver !== 'origin' && task.deliver !== 'local')
     || (task.calendar !== undefined && task.calendar !== null && typeof task.calendar !== 'string')
     || (task.calendarDayType !== undefined
@@ -12379,6 +12384,10 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
   }
   try { task.resultDelivery = normalizeScheduleResultDelivery(task.resultDelivery); }
   catch { return jsonRes(res, 400, { ok: false, error: 'invalid_schedule_result_delivery' }); }
+  const privateTask = isSchedulePrivateDelivery(task.resultDelivery);
+  if (privateTask && task.executionPosition === 'topic') {
+    return jsonRes(res, 400, { ok: false, error: 'schedule_private_topic_unsupported' });
+  }
   // Until-done configuration reaches addTask only from a direct human turn or
   // the host terminal; addTask re-validates it against the parsed schedule.
   const untilDoneParams = {
@@ -12462,7 +12471,7 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
     try { expectedWorkingDir = rawExpectedWorkingDir ? realpathSync(rawExpectedWorkingDir) : undefined; }
     catch { expectedWorkingDir = undefined; }
     if (!expectedWorkingDir
-      || task.chatId !== ds.chatId
+      || (task.chatId !== ds.chatId && !(privateTask && task.chatId === SCHEDULE_PRIVATE_CHAT_ID))
       || task.workingDir !== expectedWorkingDir
       || task.deliver === 'local') {
       return jsonRes(res, 403, { ok: false, error: 'schedule_session_tool_scope_invalid' });
@@ -12575,6 +12584,7 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
         turnId,
         sessionLarkAppId: ds.larkAppId,
         sessionChatId: ds.chatId,
+        executionSession: ds.session,
         loadTask: (appId, taskId) => readScheduledTaskFromAuthority(scheduleAuthorityStore, appId, taskId),
         isOwnerAllowed: (appId, ownerOpenId) => getDashboardAdminOpenIds(appId).includes(ownerOpenId),
         isScheduledTurnLive: liveTurnId => ds.scheduledTurnCallers?.has(liveTurnId) === true,
@@ -12681,18 +12691,19 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
     // 两头都要是这个人的——否则 --chat-id 能把任务投进别人的助理群、在对方目录里
     // 执行。沙盒里的 CLI 检查可被会话内进程绕过，不能作数。
     const assistantOwner = ds.session.assistantOwnerOpenId;
-    const targetChatType = task.chatId === ds.chatId && ds.chatType === 'p2p' ? 'p2p' : 'group';
+    const authorizationChatId = privateTask ? ds.chatId : task.chatId;
+    const targetChatType = authorizationChatId === ds.chatId && ds.chatType === 'p2p' ? 'p2p' : 'group';
     const botAdmin = !!controlOpenId && getDashboardAdminOpenIds(ds.larkAppId).includes(controlOpenId);
     if (!botAdmin && ((assistantOwner && controlOpenId !== assistantOwner)
-      || !assistantScheduleCreatorAllowed(ds.larkAppId, task.chatId, targetChatType, controlOpenId))) {
+      || !assistantScheduleCreatorAllowed(ds.larkAppId, authorizationChatId, targetChatType, controlOpenId))) {
       return jsonRes(res, 403, { ok: false, error: 'schedule_assistant_owner_only' });
     }
     if (!controlOpenId || !controlUnionId
       || !(talkerOwner || getDashboardAdminOpenIds(ds.larkAppId).includes(controlOpenId))
       // A capability-only caller in a p2p turn must not aim the task at another
       // chat the bot happens to be in unless the operator is a member there.
-      || ((ds.chatType === 'group' || (!trustedHost && task.chatId !== ds.chatId))
-        && !(await listChatMemberOpenIds(ds.larkAppId, task.chatId)).includes(controlOpenId))) {
+      || ((ds.chatType === 'group' || (!trustedHost && !privateTask && task.chatId !== ds.chatId))
+        && !(await listChatMemberOpenIds(ds.larkAppId, authorizationChatId)).includes(controlOpenId))) {
       return jsonRes(res, 403, { ok: false, error: talkerOwner
         ? 'schedule_talker_operator_denied' : 'schedule_delegation_operator_denied' });
     }
@@ -13206,15 +13217,18 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
         selfManageEnabled: readGlobalConfig().scheduleDelegation?.selfManageEnabled === true,
         validateBotGrant: record => assertScheduleBotGrantActive(record, readGlobalConfig().scheduleDelegation),
         targetChatId: ds!.chatId,
+        scheduledTurnId: cleanupTurnId,
+        executionSession: ds!.session,
         allowPaused: botPolicyTopicManager,
         adminOpenIds: getDashboardAdminOpenIds(appId),
+        currentAdminOpenIds: () => getDashboardAdminOpenIds(appId),
         resolveTargetOpenId: async unionId => {
           const resolved = await resolveTargetAppOpenId(appId, unionId);
           return resolved.status === 'resolved' ? resolved.openId : undefined;
         },
         listChatMemberOpenIds: chatId => listChatMemberOpenIds(appId, chatId),
       });
-      if (botPolicyTopicManager && (ds!.managedTurnOrigin?.turnId !== cleanupTurnId
+      if ((botPolicyTopicManager || scheduledTaskId === id) && (ds!.managedTurnOrigin?.turnId !== cleanupTurnId
         || ds!.managedTurnOrigin?.capability !== cleanupCapability
         || ds!.workerGeneration !== cleanupGeneration)) {
         return jsonRes(res, 409, { ok: false, error: 'schedule_mutation_turn_changed' });
@@ -13860,6 +13874,7 @@ function v3RelayScheduleAuth(ds: DaemonSession | undefined) {
       return getDashboardAdminOpenIds(larkAppId).includes(ownerOpenId);
     },
     isTurnLive: turnId => ds?.scheduledTurnCallers?.has(turnId) === true,
+    executionSession: ds?.session,
   });
 }
 
@@ -14018,10 +14033,12 @@ function asyncAskAudience(ds: DaemonSession, originTurnId: string | undefined):
   if (taskId) {
     const task = scheduleAuthorityStore?.getRecord(ds.larkAppId, taskId)?.task;
     if (!task || (task.larkAppId && task.larkAppId !== ds.larkAppId)
-      || !scheduleStore.effectiveScheduleChatIds(task).includes(ds.chatId)) return { kind: 'unavailable' };
+      || !scheduledTaskExecutionChatMatches(task, ds.chatId, originTurnId!, ds.session)) return { kind: 'unavailable' };
     // silent means no IM side effects, including unsolicited interactive cards.
     if (task.silent) return { kind: 'silent' };
     const owner = task.ownerOpenId ?? ds.session.ownerOpenId;
+    if (isSchedulePrivateDelivery(task.resultDelivery)) return owner && canOperate(ds.larkAppId, ds.chatId, owner)
+      ? { kind: 'human', answererOpenId: owner } : { kind: 'unavailable' };
     return owner && canOperate(ds.larkAppId, ds.chatId, owner)
       ? { kind: 'shared' } : { kind: 'unavailable' };
   }

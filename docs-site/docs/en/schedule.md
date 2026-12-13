@@ -61,6 +61,17 @@ If the server and you are in different time zones (say the host is overseas and 
 
 The exception is an explicit date-time: `2026-12-01T10:00` without an offset is read in the host time zone, not this setting. To pin a zone, include the offset, e.g. `2026-12-01T10:00+08:00`.
 
+## Send to group chats or people
+
+In the Dashboard, choose the destination before binding a group chat. Group chats keep their existing placement options. For people, enter up to 20 comma-separated Lark emails or user IDs for the selected bot; no group binding is required. Each occurrence runs once and sends the same result privately to every recipient. Group chats and people are mutually exclusive.
+
+Personal delivery supports a direct message (default), a new private topic per run, or one dedicated task topic per recipient. Topic replies stay in that topic. Execution uses the task’s own context and identity, without reading recipients’ ordinary private conversations. Confirmed deliveries are skipped on retries.
+
+```bash
+botmux schedule add "every 2h" "Check services" --result-users user@example.com --result-position task --topic-title "Service checks"
+botmux schedule update <id> --result-users user@example.com --result-position new-topic --result-topic-title "Daily report"
+```
+
 ## Where results go: execution position
 
 **By default a task runs at the chat's top level**, even if you created it inside a topic. It does not automatically return to that topic. To change that, pick one of these:

@@ -172,6 +172,24 @@ describe('resolveCurrentTurnProvenance', () => {
   });
 
   describe('scheduled turns (schedule: prefix)', () => {
+    it('reads the original private execution binding for a persisted recovery continuation', () => {
+      const next = `schedule:${SCHED_TASK_ID}:00000000-0000-4000-8000-000000000002`;
+      const chatId = `schedule-private:${SCHED_TASK_ID}:12345678-1234-1234-1234-123456789abc`;
+      const original = { taskId: SCHED_TASK_ID, runId: 'run-original', turnId: SCHED_TURN_ID };
+      writeMarker('sess-1', next);
+      writeScheduledTask({ chatId: 'schedule-private', executionPosition: 'new-topic',
+        resultDelivery: { users: ['ou_recipient'], chats: [] } });
+      writeSession({ chatId, scope: 'chat', quoteTargetId: undefined, lastCallerOpenId: undefined,
+        scheduledRuns: { [SCHED_TURN_ID]: original, [next]: { ...original, turnId: next, recoveryOfTurnId: SCHED_TURN_ID } } });
+      expect(resolveCurrentTurnProvenance({ dataDir, envSessionId: 'sess-1', startPid: process.pid }))
+        .toMatchObject({ turnId: next, callerOpenId: 'ou_task_owner', chatId });
+      writeSession({ chatId, scope: 'chat', scheduledRuns: {
+        [next]: { ...original, turnId: next, recoveryOfTurnId: SCHED_TURN_ID },
+      } });
+      expect(() => resolveCurrentTurnProvenance({ dataDir, envSessionId: 'sess-1', startPid: process.pid }))
+        .toThrow(CurrentTurnProvenanceError);
+    });
+
     it('authenticates a scheduled turn as the task owner without human inbound fields', () => {
       writeMarker('sess-1', SCHED_TURN_ID);
       // A fresh scheduled session has NO quoteTargetId/lastCallerOpenId.

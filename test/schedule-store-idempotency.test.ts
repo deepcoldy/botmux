@@ -56,8 +56,8 @@ afterEach(() => {
 
 describe('createTask — no id (legacy path)', () => {
   it('parses replacement output destinations and an explicit return to the original conversation', () => {
-    expect(readScheduleUpdate(['abcdef12', '--result-users', 'ou_b,ou_a', '--result-chats', 'oc_results']))
-      .toEqual({ resultDelivery: { users: ['ou_a', 'ou_b'], chats: ['oc_results'] } });
+    expect(readScheduleUpdate(['abcdef12', '--result-users', 'ou_b,ou_a']))
+      .toEqual({ resultDelivery: { users: ['ou_a', 'ou_b'], chats: [] } });
     expect(readScheduleUpdate(['abcdef12', '--no-result-delivery'])).toEqual({ resultDelivery: null });
   });
   it('assigns randomUUID 8-char id when id omitted', async () => {
@@ -72,7 +72,7 @@ describe('createTask — id provided, task absent', () => {
   it('persists multiple result destinations and rejects a retry with changed destinations', async () => {
     const { createTask } = await freshImport();
     const input = { ...BASE_PARAMS, id: 'result_destinations',
-      resultDelivery: { users: ['a@example.com', 'ou_a'], chats: ['oc_result'] } };
+      resultDelivery: { users: ['a@example.com', 'ou_a'], chats: [] } };
     createTask(input);
     const reload = await freshImport();
     expect(reload.getTask(input.id)?.resultDelivery).toEqual(input.resultDelivery);

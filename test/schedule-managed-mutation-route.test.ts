@@ -114,6 +114,64 @@ function configureProviderActor(
 }
 
 describe('managed schedule mutation route', () => {
+  it.each(['done', 'pause', 'remove'] as const)('allows %s self for group and all personal placements', async action => {
+    const turnId = 'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc';
+    for (const position of ['group', 'top-level', 'task', 'new-topic'] as const) {
+      const h = harness(action, turnId, 'self');
+      h.ds.activeInteractiveTurn.caller.senderType = 'bot';
+      Object.assign(h.record, { kind: 'direct', controlOpenId: 'ou_admin', controlUnionId: 'on_admin', runScopes: [] });
+      h.record.task = { id: 'a1b2c3d4', larkAppId: 'cli_target', workingDir: REPO,
+        chatId: position === 'group' ? 'oc_chat' : 'schedule-private', enabled: true,
+        executionPosition: position === 'group' ? 'top-level' : position,
+        ...(position !== 'group' ? { resultDelivery: { users: ['ou_recipient'], chats: [] } } : {}),
+        ownerOpenId: 'ou_admin', ownerUnionId: 'on_admin', untilDone: { status: 'open', attempts: 1 } };
+      h.ds.chatId = position === 'group' ? 'oc_chat' : position === 'new-topic'
+        ? 'schedule-private:a1b2c3d4:12345678-1234-1234-1234-123456789abc' : 'schedule-private:a1b2c3d4';
+      h.ds.session.chatId = h.ds.chatId;
+      h.ds.chatType = position === 'group' ? 'group' : 'p2p';
+      h.scope.authorizeScheduleSelfManage = realAuthorizeSelfManage;
+      h.scope.listChatMemberOpenIds = vi.fn(async (_app: string, chat: string) => chat === 'oc_chat' ? ['ou_admin'] : []);
+      expect((await h.run()).status).toBe(200);
+      if (position !== 'group') expect(h.scope.listChatMemberOpenIds).not.toHaveBeenCalled();
+    }
+  });
+
+  it('refuses self-management if the live turn changes during controller lookup', async () => {
+    const turnId = 'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc';
+    const h = harness('done', turnId, 'self');
+    h.ds.activeInteractiveTurn.caller.senderType = 'bot';
+    Object.assign(h.record, { kind: 'direct', controlOpenId: 'ou_admin', controlUnionId: 'on_admin' });
+    Object.assign(h.record.task, { chatId: 'schedule-private', executionPosition: 'task',
+      resultDelivery: { users: ['ou_recipient'], chats: [] } });
+    h.ds.chatId = 'schedule-private:a1b2c3d4';
+    h.scope.authorizeScheduleSelfManage = realAuthorizeSelfManage;
+    h.scope.resolveTargetAppOpenId = async () => {
+      h.ds.managedTurnOrigin.turnId = 'om_next';
+      return { status: 'resolved', openId: 'ou_admin' };
+    };
+    expect(await h.run()).toMatchObject({ status: 409, value: { error: 'schedule_mutation_turn_changed' } });
+    expect(h.scheduler.completeTask).not.toHaveBeenCalled();
+  });
+
+  it('refuses self-management if the administrator is revoked during controller lookup', async () => {
+    const turnId = 'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc';
+    const h = harness('done', turnId, 'self');
+    let admins = ['ou_admin'];
+    h.scope.getDashboardAdminOpenIds = () => [...admins];
+    h.ds.activeInteractiveTurn.caller.senderType = 'bot';
+    Object.assign(h.record, { kind: 'direct', controlOpenId: 'ou_admin', controlUnionId: 'on_admin' });
+    Object.assign(h.record.task, { chatId: 'schedule-private', executionPosition: 'task',
+      resultDelivery: { users: ['ou_recipient'], chats: [] } });
+    h.ds.chatId = 'schedule-private:a1b2c3d4';
+    h.scope.authorizeScheduleSelfManage = realAuthorizeSelfManage;
+    h.scope.resolveTargetAppOpenId = async () => {
+      admins = [];
+      return { status: 'resolved', openId: 'ou_admin' };
+    };
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_self_manage_denied' } });
+    expect(h.scheduler.completeTask).not.toHaveBeenCalled();
+  });
+
   it.each(['pause', 'remove'])('lets the owning bot %s its policy task in the original topic after a report', async action => {
     const h = harness(action, 'report:1');
     h.ds.activeInteractiveTurn.caller.senderType = 'bot';

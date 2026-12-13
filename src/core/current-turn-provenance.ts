@@ -1,4 +1,5 @@
 import { readSessionRowCopiesAcrossStores } from '../services/session-store.js';
+import type { Session } from '../types.js';
 import { findAuthenticatedAncestorSessionContext } from './session-marker.js';
 import {
   registryCrossChatHumanSender,
@@ -24,6 +25,8 @@ interface PersistedTurnSession {
   larkAppId?: string;
   chatId?: string;
   chatType?: 'group' | 'p2p';
+  scheduledRun?: Session['scheduledRun'];
+  scheduledRuns?: Session['scheduledRuns'];
   rootMessageId?: string;
   lastCallerOpenId?: string;
   quoteTargetId?: string;
@@ -288,6 +291,7 @@ export function resolveCurrentTurnProvenance(
       dataDir: options.dataDir,
       sessionLarkAppId: session.larkAppId,
       sessionChatId: session.chatId,
+      executionSession: session,
       isOwnerAllowed: () => true,
       ...(options.isScheduledTurnLive
         ? { isScheduledTurnLive: options.isScheduledTurnLive }
