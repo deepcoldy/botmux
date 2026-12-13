@@ -1571,7 +1571,7 @@ describe('plugin MCP Gateway', () => {
     }
   });
 
-  it('removes the drain listener when the relay settles while stdout remains blocked', async () => {
+  it('hands off complete responses and removes the drain listener on EOF while stdout is blocked', async () => {
     const sockPath = join(home, 'g-bp-end.sock');
     writeFileSync(mcpGatewayAuthTokenPath(sockPath), 'test-token');
     const gateway = createServer();
@@ -1600,17 +1600,18 @@ describe('plugin MCP Gateway', () => {
         if (Date.now() > deadline) throw new Error('gateway connection timeout');
         await new Promise(resolve => setTimeout(resolve, 5));
       }
-      conns[0].write(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }) + '\n');
-      conns[0].write(JSON.stringify({ jsonrpc: '2.0', id: 2, result: {} }) + '\n');
+      const lines = [1, 2].map(id => JSON.stringify({ jsonrpc: '2.0', id, result: {} }) + '\n');
+      conns[0].write(lines.join(''));
       await vi.waitFor(() => expect(output.held).toBe(1), { timeout: 10_000 });
       expect(output.listenerCount('drain')).toBe(1);
 
       // Stdin ends before drain ever fires: the relay must settle and detach.
       input.end();
       conns[0].destroy();
-      await relay.catch(() => undefined);
-      await new Promise(resolve => setTimeout(resolve, 20));
+      await relay;
       expect(output.listenerCount('drain')).toBe(0);
+      await output.flush();
+      expect(output.chunks).toEqual(lines);
     } finally {
       input.end();
       for (const conn of conns) conn.destroy();

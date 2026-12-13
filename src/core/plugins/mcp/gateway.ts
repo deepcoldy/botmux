@@ -1845,5 +1845,7 @@ export async function runReconnectingMcpRelay(
   } finally {
     output.off('drain', onDrain);
     destroySocket();
+    // Hand the rest of the last read to stdout without waiting for a slow reader on shutdown.
+    for (const line of pendingResponses) output.write(`${line}\n`);
   }
 }
