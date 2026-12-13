@@ -1,7 +1,7 @@
 import './helpers/require-fenced-data-dir.js';
 import { createHash } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import type { ChildProcess } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -90,7 +90,7 @@ async function prefix(runId: string, stage: typeof legal[number]['stage'], lease
 }
 
 beforeEach(async () => {
-  dataDir = mkdtempSync(join(tmpdir(), 'prefix-seal-')); priorConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+  dataDir = realpathSync(mkdtempSync(join(tmpdir(), 'prefix-seal-'))); priorConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
   process.env.BOTMUX_GLOBAL_CONFIG_FILE = join(dataDir, 'global.json');
   writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE, JSON.stringify({ worker: { memoryAdmissionEnabled: false } }));
   invalidateGlobalConfigCache(); store.init(APP);

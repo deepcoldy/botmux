@@ -1,5 +1,5 @@
 import './helpers/require-fenced-data-dir.js';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -53,7 +53,7 @@ async function signed(operation: string, body: unknown) {
   return { status: response.status, body: JSON.parse(raw) };
 }
 beforeEach(() => {
-  dataDir = mkdtempSync(join(tmpdir(), 'capacity-preparation-schema-')); baseDir = join(dataDir, 'runs'); boot = generateWorkflowDaemonBootInstanceId();
+  dataDir = realpathSync(mkdtempSync(join(tmpdir(), 'capacity-preparation-schema-'))); baseDir = join(dataDir, 'runs'); boot = generateWorkflowDaemonBootInstanceId();
   registerBot({ larkAppId: APP, larkAppSecret: '', apiOnly: true, cliId: 'claude-code', executionConcurrency: { enabled: true, totalPerBot: 2, defaultPerInitiator: 2 } });
   store.init(APP); ordinary();
   db = openDatabaseSyncOrThrow(join(dataDir, 'session-stores', APP, 'sessions.db'), { readOnly: true });
