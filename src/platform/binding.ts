@@ -372,8 +372,11 @@ export function upsertPlatformBinding(
     parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
     return { primary, bindings };
   });
+  // Conditional cleanup: only remove the pending allocation that matches the
+  // identity this commit persisted. A stale/delayed completion from an older
+  // generation must not delete a newer generation's pending record.
   try {
-    clearPendingPlatformMachineId(normalized.platformUrl);
+    clearPendingPlatformMachineId(normalized.platformUrl, normalized.machineId);
   } catch { /* best effort: platform.json is already durably committed */ }
   return saved;
 }
@@ -413,13 +416,17 @@ export function removePlatformBinding(
     // A delayed frame from a replaced tunnel must not delete the new identity.
     if (candidate && ((expected.machineId !== undefined && candidate.machineId !== expected.machineId)
       || (expected.machineToken !== undefined && candidate.machineToken !== expected.machineToken))) {
-      return { removed: [], remaining: state.bindings };
+      // A replacement identity is present: never touch its pending record.
+      return { removed: [], remaining: state.bindings, cleanup: 'none' as const };
     }
     const removed = normalized === undefined
       ? [...state.bindings]
       : state.bindings.filter(binding => binding.platformUrl === normalized);
     if (normalized !== undefined && removed.length === 0) {
-      return { removed: [], remaining: state.bindings };
+      // Already absent (idempotent retry after a prior partial cleanup). The
+      // pending reconciliation below must still run so a leftover record from a
+      // failed first cleanup gets retried instead of being skipped forever.
+      return { removed: [], remaining: state.bindings, cleanup: 'absent-url' as const };
     }
     const remaining = normalized === undefined
       ? []
@@ -429,7 +436,10 @@ export function removePlatformBinding(
       writeRevision(state.revision + 1);
       parent.removeLeaf(PLATFORM_BINDING_MAX_BYTES);
       clearPlatformClientDefaults();
-      return { removed, remaining };
+      return {
+        removed, remaining,
+        cleanup: normalized === undefined ? ('all' as const) : ('removed-url' as const),
+      };
     }
     const primary = previousPrimary && remaining.some(binding => binding.platformUrl === previousPrimary.platformUrl)
       ? previousPrimary.platformUrl
@@ -440,13 +450,27 @@ export function removePlatformBinding(
     const data = serializeCommit({ revision: nextRevision, primary, bindings: remaining });
     writeRevision(nextRevision);
     parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
-    return { removed, remaining };
+    return {
+      removed, remaining,
+      cleanup: normalized === undefined ? ('all' as const) : ('removed-url' as const),
+    };
   });
-  if (normalized === undefined || result.removed.length > 0) {
-    try {
-      clearPendingPlatformMachineId(normalized);
-    } catch { /* best effort */ }
-  }
+  // Reconcile pending. A cleanup failure here must not undo the durable binding
+  // removal, but the next unbind/remove retry reaches the 'absent-url' branch and
+  // attempts the cleanup again, so a permission glitch cannot strand the id.
+  try {
+    if (result.cleanup === 'all') {
+      clearPendingPlatformMachineId();
+    } else if (result.cleanup === 'absent-url') {
+      // Retry of an already-absent unbind: clear the leftover record. When the
+      // caller knows the expected identity, compare first to protect a newer one.
+      clearPendingPlatformMachineId(normalized, expected.machineId);
+    } else if (result.cleanup === 'removed-url') {
+      // Conditional on the identity just removed so a stale remove cannot drop
+      // a newer generation's pending allocation.
+      clearPendingPlatformMachineId(normalized, result.removed[0]?.machineId);
+    }
+  } catch { /* best effort; retried on the next remove/unbind */ }
   return result;
 }
 
@@ -786,8 +810,19 @@ export function resolvePendingPlatformMachineId(
   });
 }
 
-/** Clear one platform's pending machineId (or all when platformUrl is omitted). */
-export function clearPendingPlatformMachineId(platformUrl?: string): boolean {
+/**
+ * Clear one platform's pending machineId (or all when platformUrl is omitted).
+ *
+ * When `expectedMachineId` is supplied for a single-URL clear, the entry is
+ * deleted only if it still holds that exact id. This is the generation guard
+ * for a stale bind-completion cleanup: an old attempt must never remove a
+ * newer generation's pending allocation. Omit it for an explicit unbind that
+ * has already advanced the generation tombstone.
+ */
+export function clearPendingPlatformMachineId(
+  platformUrl?: string,
+  expectedMachineId?: string,
+): boolean {
   let normalized: string | undefined;
   if (platformUrl !== undefined) {
     try {
@@ -804,7 +839,13 @@ export function clearPendingPlatformMachineId(platformUrl?: string): boolean {
     const raw = parent.readLeaf(PLATFORM_BINDING_MAX_BYTES);
     if (raw === null) return false;
     const { entries, corrupt } = parsePendingMachineIds(raw);
-    const hadEntry = Object.prototype.hasOwnProperty.call(entries, normalized);
+    const current = Object.prototype.hasOwnProperty.call(entries, normalized) ? entries[normalized]! : undefined;
+    // Conditional cleanup from a bind completion: leave a newer generation
+    // (or an unreadable/corrupt record we cannot compare) untouched.
+    if (expectedMachineId !== undefined) {
+      if (corrupt || current === undefined || current !== expectedMachineId) return false;
+    }
+    const hadEntry = current !== undefined;
     delete entries[normalized];
     if (Object.keys(entries).length === 0) {
       parent.removeLeaf(PLATFORM_BINDING_MAX_BYTES);

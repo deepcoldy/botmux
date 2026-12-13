@@ -8,6 +8,7 @@ import {
   resolvePendingPlatformMachineId,
   unbindPlatformAtomic,
   normalizePlatformUrl,
+  normalizePersistedPlatformUrl,
   readPlatformBinding,
   readPlatformBindingByUrl,
   readPlatformBindingSnapshot,
@@ -704,6 +705,12 @@ export async function cmdUnbind(
       return;
     }
     if (outcome.kind === 'empty') {
+      // Explicit `unbind <url>` on a platform with neither binding nor pending
+      // restores the baseline non-zero "not bound" failure (even when other
+      // platforms remain), instead of claiming there are no bindings.
+      if (args[0] && args[0] !== '--all') {
+        throw new BindFailure(`平台尚未绑定: ${normalizePersistedPlatformUrl(args[0])}`);
+      }
       console.log('当前没有已绑定的平台。');
       return;
     }

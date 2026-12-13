@@ -33,6 +33,7 @@ import {
   ensurePendingPlatformMachineId,
   resolvePendingPlatformMachineId,
   unbindPlatformAtomic,
+  removePlatformBinding,
   readPlatformBindingByUrl,
   readPlatformBindingRevision,
   readPlatformBindings,
@@ -879,5 +880,68 @@ describe('R3 atomic unbind: write-ahead revision, corrupt pending, committed bin
     }
     await gate.bindPromise;
     expect(readPlatformBindings()).toEqual([]);
+  });
+});
+
+describe('R4 generation-safe pending cleanup', () => {
+  it('a stale upsert completion does not delete a newer generation pending', () => {
+    clearPlatformBinding();
+    // New generation already allocated after an unbind + re-resolve.
+    writeSecureHostFileSync(
+      PLATFORM_PENDING_MACHINE_ID_PATH,
+      JSON.stringify({ version: 1, entries: { [serverA.url]: 'new-id' } }),
+    );
+    // A delayed old-generation bind completion commits its old identity and
+    // runs its post-commit pending cleanup.
+    upsertPlatformBinding(
+      { platformUrl: serverA.url, machineId: 'old-id', machineToken: 'old-tok' },
+      { makePrimary: true },
+    );
+    expect(pendingMachineId(serverA.url)).toBe('new-id');
+  });
+
+  it('removePlatformBinding retries pending cleanup after a permission failure and rebinds to a new id', () => {
+    clearPlatformBinding();
+    upsertPlatformBinding(
+      { platformUrl: serverA.url, machineId: 'old-id', machineToken: 'tok' },
+      { makePrimary: true },
+    );
+    // Model a stranded residual pending left by an earlier cleanup failure.
+    writeSecureHostFileSync(
+      PLATFORM_PENDING_MACHINE_ID_PATH,
+      JSON.stringify({ version: 1, entries: { [serverA.url]: 'old-id' } }),
+    );
+    // Make the pending leaf fail the strict 0600 check (fail-closed) so the
+    // first cleanup throws inside the best-effort swallow.
+    chmodSync(PLATFORM_PENDING_MACHINE_ID_PATH, 0o644);
+    const first = removePlatformBinding(serverA.url);
+    expect(first.removed).toHaveLength(1);
+
+    // Restore permissions and retry the same unbind: binding is already gone,
+    // but the leftover pending must still be reconciled.
+    chmodSync(PLATFORM_PENDING_MACHINE_ID_PATH, 0o600);
+    const second = removePlatformBinding(serverA.url);
+    expect(second.removed).toHaveLength(0);
+    expect(pendingMachineId(serverA.url)).toBeNull();
+
+    // A fresh bind must allocate a brand-new id, not reuse the stranded one.
+    const rebound = resolvePendingPlatformMachineId(serverA.url, () => 'new-id');
+    expect(rebound).toBe('new-id');
+  });
+
+  it('targeted unbind of a platform that has nothing fails non-zero while other bindings remain', async () => {
+    clearPlatformBinding();
+    upsertPlatformBinding(
+      { platformUrl: serverA.url, machineId: 'keep-a', machineToken: 'tok-a' },
+      { makePrimary: true },
+    );
+    process.exitCode = 0;
+    await cmdUnbind([serverB.url], deps());
+    expect(process.exitCode).toBe(1);
+    const errCalls = vi.mocked(console.error).mock.calls.map(c => String(c[0])).join('\n');
+    expect(errCalls).toContain('平台尚未绑定');
+    // The unrelated existing binding is untouched.
+    expect(readPlatformBindingByUrl(serverA.url)?.machineId).toBe('keep-a');
+    expect(readPlatformBindings()).toHaveLength(1);
   });
 });
