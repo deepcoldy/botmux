@@ -362,11 +362,40 @@ function summarize(state: CustomizationState): CustomizationSnapshot['summary'] 
   return { promptKeys, skills, enabled: state.enabled !== false };
 }
 
+/** Enforce the snapshot cap: drop the oldest entries and delete their dirs.
+ *  Callers may instead add a snapshot without pruning ({@link snapshotCurrentUnlocked}
+ *  with `prune: false`) and invoke this only after a rollback commits, so a
+ *  failed rollback never prunes the target it was asked to restore. */
+function pruneHistoryUnlocked(root: string, index?: HistoryIndex): HistoryIndex {
+  const current = index ?? readHistoryIndex(root);
+  while (current.snapshots.length > MAX_SNAPSHOTS) {
+    const dropped = current.snapshots.pop();
+    if (dropped) { try { rmSync(snapshotDir(root, dropped.id), { recursive: true, force: true }); } catch { /* ignore */ } }
+  }
+  writeHistoryIndex(root, current);
+  return current;
+}
+
+/** Remove one snapshot from the index and delete its directory. Used to undo
+ *  the best-effort undo snapshot when a rollback fails, leaving no cap debt
+ *  that could age out the rollback target. Best-effort: cleanup must never
+ *  mask the original rollback error. */
+function removeSnapshotUnlocked(root: string, id: string): void {
+  try {
+    const index = readHistoryIndex(root);
+    const next = index.snapshots.filter((s) => s.id !== id);
+    if (next.length !== index.snapshots.length) writeHistoryIndex(root, { ...index, snapshots: next });
+  } catch { /* best-effort index cleanup */ }
+  try { rmSync(snapshotDir(root, id), { recursive: true, force: true }); } catch { /* ignore */ }
+}
+
 /** Capture the CURRENT on-disk state (+ its skill bodies) as a new snapshot.
  *  Must be called *before* a mutation writes the new state, so the snapshot
- *  preserves the prior point-in-time. Prunes to MAX_SNAPSHOTS. Best-effort:
- *  a snapshot failure never blocks the mutation itself (caller ignores throw). */
-function snapshotCurrentUnlocked(root: string, label: string): CustomizationSnapshot {
+ *  preserves the prior point-in-time. Prunes to MAX_SNAPSHOTS unless
+ *  `prune: false` (the rollback path defers pruning until its swap commits).
+ *  Best-effort: a snapshot failure never blocks the mutation itself
+ *  (caller ignores throw). */
+function snapshotCurrentUnlocked(root: string, label: string, options: { prune?: boolean } = {}): CustomizationSnapshot {
   const current = existsSync(statePath(root)) ? readStateFromDisk(root) : emptyState();
   const id = `snap_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
   const dir = snapshotDir(root, id);
@@ -380,12 +409,8 @@ function snapshotCurrentUnlocked(root: string, label: string): CustomizationSnap
   const snap: CustomizationSnapshot = { id, at: nowIso(), label: label.slice(0, 200), summary: summarize(current) };
   const index = readHistoryIndex(root);
   index.snapshots.unshift(snap);
-  // Prune oldest beyond the cap and delete their dirs.
-  while (index.snapshots.length > MAX_SNAPSHOTS) {
-    const dropped = index.snapshots.pop();
-    if (dropped) { try { rmSync(snapshotDir(root, dropped.id), { recursive: true, force: true }); } catch { /* ignore */ } }
-  }
-  writeHistoryIndex(root, index);
+  if (options.prune !== false) pruneHistoryUnlocked(root, index);
+  else writeHistoryIndex(root, index);
   return snap;
 }
 
@@ -600,19 +625,27 @@ export function resetAllToFactory(scope: CustomizationScope = DEFAULT_CUSTOMIZAT
 
 /** Roll the current state back to a snapshot's contents. Non-destructive: the
  *  pre-rollback state is snapshotted first, so a rollback can itself be undone
- *  by rolling forward to that new snapshot. */
+ *  by rolling forward to that new snapshot.
+ *
+ *  The body swap is failure-atomic: target bodies are staged first, the live
+ *  directory is renamed aside (never deleted in place), and a failed rename or
+ *  state write restores the previous bodies. The cap prune is deferred until
+ *  the new state is committed, so a failed rollback can never prune the target
+ *  it was asked to restore (which would make it un-retryable and, combined
+ *  with the staging cleanup, permanently lose its bodies). */
 export function rollbackToSnapshot(id: string, scope: CustomizationScope = DEFAULT_CUSTOMIZATION_SCOPE): CustomizationState {
   const root = customizationsRoot(scope);
   return withStateLock(root, () => {
     const target = readSnapshotState(id, scope);
     if (!target) throw new Error('snapshot_not_found');
-    // Stage the target's skill bodies before taking the pre-rollback snapshot:
-    // with a full history that snapshot prunes the oldest entry, which can be
-    // the target itself. Nothing has changed yet, so a failed copy aborts.
+    // Stage the target's skill bodies before touching the live directory or
+    // history. The target snapshot stays on disk until commit, so this staging
+    // copy is always re-derivable if a prior attempt left one behind.
     const staged = join(root, 'skills.rollback');
-    rmSync(staged, { recursive: true, force: true });
+    const backup = join(root, 'skills.pre-rollback');
     const snapSkills = join(snapshotDir(root, id), 'skills');
     const hasBodies = existsSync(snapSkills);
+    rmSync(staged, { recursive: true, force: true });
     if (hasBodies) {
       try {
         cpSync(snapSkills, staged, { recursive: true });
@@ -621,11 +654,53 @@ export function rollbackToSnapshot(id: string, scope: CustomizationScope = DEFAU
         throw err;
       }
     }
-    try { snapshotCurrentUnlocked(root, `rollback to ${id}`); } catch { /* best-effort */ }
-    // Failing to swap the bodies must not commit the target state as success.
-    rmSync(skillsDir(root), { recursive: true, force: true });
-    if (hasBodies) renameSync(staged, skillsDir(root));
-    writeStateUnlocked(root, target);
+    // Undo point for the current state. Add it without pruning: with a full
+    // history the prune would remove the oldest entry, which can be the target
+    // itself, before the swap has committed.
+    let undoId: string | undefined;
+    try {
+      undoId = snapshotCurrentUnlocked(root, `rollback to ${id}`, { prune: false }).id;
+    } catch { /* best-effort */ }
+
+    // Swap via two renames. Moving the live directory aside first means a
+    // failed activation can rename it back instead of leaving bodies deleted.
+    let movedCurrent = false;
+    try {
+      rmSync(backup, { recursive: true, force: true });
+      if (existsSync(skillsDir(root))) {
+        renameSync(skillsDir(root), backup);
+        movedCurrent = true;
+      }
+      if (hasBodies) renameSync(staged, skillsDir(root));
+    } catch (err) {
+      try {
+        if (movedCurrent && !existsSync(skillsDir(root))) renameSync(backup, skillsDir(root));
+      } catch { /* best-effort restore */ }
+      if (undoId) removeSnapshotUnlocked(root, undoId);
+      try { rmSync(staged, { recursive: true, force: true }); } catch { /* ignore */ }
+      throw err;
+    }
+
+    // State write is atomic (temp + rename). If it fails, put the prior bodies
+    // back and drop the undo entry so the failed attempt leaves no cap debt.
+    try {
+      writeStateUnlocked(root, target);
+    } catch (err) {
+      try {
+        rmSync(skillsDir(root), { recursive: true, force: true });
+        if (movedCurrent && existsSync(backup)) renameSync(backup, skillsDir(root));
+      } catch { /* best-effort restore */ }
+      if (undoId) removeSnapshotUnlocked(root, undoId);
+      try { rmSync(staged, { recursive: true, force: true }); } catch { /* ignore */ }
+      throw err;
+    }
+
+    // Committed: the target bodies are live. The backup is redundant (the undo
+    // snapshot preserves the pre-rollback bodies), and the target snapshot may
+    // now be pruned because its content is the current state.
+    try { rmSync(backup, { recursive: true, force: true }); } catch { /* ignore */ }
+    try { rmSync(staged, { recursive: true, force: true }); } catch { /* ignore */ }
+    pruneHistoryUnlocked(root);
     return target;
   });
 }
