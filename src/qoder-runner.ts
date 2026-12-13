@@ -840,23 +840,40 @@ function launchSlot(turn: QueuedTurn, recovery?: { placeholder: TurnSlot }): voi
   // Resolve local image paths directly at the runner boundary right before
   // session.runTurn so multi-MB base64 payloads never traverse tmux send-keys
   // or linger in the pending queue. Invalid/unsafe images degrade safely with
-  // stderr diagnostics while the text turn still runs.
-  if (turn.localImages && turn.localImages.length > 0) {
-    const remainingSlots = Math.max(0, QODER_VISION_MAX_IMAGES - (turn.images?.length ?? 0));
-    const loaded = loadQoderLocalImages(turn.localImages, {
-      maxImages: remainingSlots,
-      onWarning(warning) {
-        output.error(`[qoder-vision] WARN ${warning}\n`);
-      },
-    });
-    if (loaded.length > 0) {
-      turn.images = [...(turn.images ?? []), ...loaded];
+  // stderr diagnostics while the text turn still runs. Native image blocks are
+  // only emitted when initialize advertised promptCapabilities.image; older
+  // qodercli stays on the text + local-path fallback (the pre-vision behavior).
+  // The ACP connection is opened lazily by the first runTurn, so await its
+  // open here to read the negotiated capability before deciding to load bytes.
+  void (async () => {
+    if (turn.localImages && turn.localImages.length > 0) {
+      try {
+        await session.open(controller.signal);
+      } catch {
+        // runTurn re-opens / surfaces the open failure through the same
+        // settlement path below; leave localImages untouched only if aborted.
+      }
+      if (!controller.signal.aborted && !closing) {
+        if (!session.supportsImagePrompt()) {
+          output.error('[qoder-vision] WARN skipping local images: qodercli did not advertise promptCapabilities.image; using text path\n');
+        } else {
+          const remainingSlots = Math.max(0, QODER_VISION_MAX_IMAGES - (turn.images?.length ?? 0));
+          const loaded = loadQoderLocalImages(turn.localImages, {
+            maxImages: remainingSlots,
+            onWarning(warning) {
+              output.error(`[qoder-vision] WARN ${warning}\n`);
+            },
+          });
+          if (loaded.length > 0) {
+            turn.images = [...(turn.images ?? []), ...loaded];
+          }
+        }
+      }
+      turn.localImages = undefined;
     }
-    turn.localImages = undefined;
-  }
 
-  void session.runTurn({
-    ...buildTurnPromptBlocks(turn),
+    return session.runTurn({
+      ...buildTurnPromptBlocks(turn),
     onActivated() {
       if (closing || slot.interrupted || controller.signal.aborted) return;
       slot.activated = true;
@@ -1062,6 +1079,7 @@ function launchSlot(turn: QueuedTurn, recovery?: { placeholder: TurnSlot }): voi
       flushSettledInFlightHead();
     }
   });
+  })();
 }
 
 /** Dispatch queued turns onto the persistent ACP session: pipeline behind an

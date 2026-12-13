@@ -974,6 +974,17 @@ function parsePromptQueueingCapability(init: Json): boolean {
   return false;
 }
 
+/** ACP advertises native image prompt blocks via
+ *  `agentCapabilities.promptCapabilities.image === true`. Anything else
+ *  (missing field, older qodercli) must stay on the text+path fallback. */
+function parsePromptImageCapability(init: Json): boolean {
+  const promptCapabilities = isObject(init.agentCapabilities)
+    && isObject(init.agentCapabilities.promptCapabilities)
+    ? init.agentCapabilities.promptCapabilities
+    : undefined;
+  return promptCapabilities?.image === true;
+}
+
 interface PendingRpc {
   method: string;
   resolve: (value: Json) => void;
@@ -1066,6 +1077,7 @@ class QoderAcpConnection {
   private sessionId = '';
   private agentCapabilities: Json = {};
   private promptQueueingSupported = false;
+  private promptImageSupported = false;
   private canClose = true;
   private nextId = 1;
   private childExited = false;
@@ -1240,6 +1252,7 @@ class QoderAcpConnection {
       }
       conn.agentCapabilities = isObject(init.agentCapabilities) ? init.agentCapabilities : {};
       conn.promptQueueingSupported = parsePromptQueueingCapability(init);
+      conn.promptImageSupported = parsePromptImageCapability(init);
       const sessionCaps = isObject(conn.agentCapabilities.sessionCapabilities)
         ? conn.agentCapabilities.sessionCapabilities
         : undefined;
@@ -1358,6 +1371,10 @@ class QoderAcpConnection {
 
   get supportsPromptQueueing(): boolean {
     return this.promptQueueingSupported;
+  }
+
+  get supportsImagePrompt(): boolean {
+    return this.promptImageSupported;
   }
 
   private headTurn(): ActiveTurnState | undefined {
@@ -2568,6 +2585,10 @@ export class QoderAcpSession {
 
   supportsPromptQueueing(): boolean {
     return Boolean(this.connection?.isAlive() && this.connection.supportsPromptQueueing);
+  }
+
+  supportsImagePrompt(): boolean {
+    return Boolean(this.connection?.isAlive() && this.connection.supportsImagePrompt);
   }
 
   isConnected(): boolean {

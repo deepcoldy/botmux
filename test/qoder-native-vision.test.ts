@@ -91,7 +91,7 @@ rl.on('line', (line) => {
         agentInfo: { name: 'qodercli', version: '1.1.104' },
         agentCapabilities: {
           loadSession: true,
-          promptCapabilities: { image: true, embeddedContext: true },
+          promptCapabilities: { image: process.env.QODER_FAKE_IMAGE_CAP !== 'false', embeddedContext: true },
           sessionCapabilities: { resume: {}, close: {}, fork: {}, list: {}, delete: {} },
         },
       },
@@ -441,6 +441,50 @@ describe('Qoder native vision passthrough — runner-side loading & magic-byte v
     ]);
   });
 
+  it('degrades to text-only with a capability warning when initialize omits promptCapabilities.image', async () => {
+    const fixture = createFakeAcpFixture();
+    const imgDir = makeTempDir('botmux-qoder-nocap-');
+    const pngPath = join(imgDir, 'photo.png');
+    writeFileSync(pngPath, VALID_PNG);
+
+    const runner = spawnQoderRunner({
+      executable: fixture.executable,
+      cwd: fixture.root,
+      env: { QODER_VISION_TEST_LOG: fixture.log, QODER_FAKE_IMAGE_CAP: 'false' },
+    });
+
+    await waitFor(() => runner.getStdout().includes('›'), 15_000, 'initial prompt');
+
+    runner.sendFrame({
+      type: 'message',
+      content: 'Image should stay on the text path for old qodercli.',
+      localImages: [pngPath],
+      replyTurnId: 'turn-no-image-cap',
+    });
+
+    await waitFor(
+      () => parseOsc777Markers(runner.getStdout()).some(m => m.kind === 'final' && m.payload.turnId === 'turn-no-image-cap'),
+      15_000,
+      'no-capability turn final',
+    );
+
+    const finalMarker = parseOsc777Markers(runner.getStdout()).find(
+      m => m.kind === 'final' && m.payload.turnId === 'turn-no-image-cap',
+    );
+    expect(finalMarker?.payload.errorCode).toBeUndefined();
+
+    const stderr = runner.getStderr();
+    expect(stderr).toContain('[qoder-vision] WARN');
+    expect(stderr).toContain('promptCapabilities.image');
+
+    const rpcCalls = readJsonl(fixture.log).filter(e => e.type === 'rpc' && e.msg.method === 'session/prompt');
+    expect(rpcCalls).toHaveLength(1);
+    // No image block may reach an agent that did not advertise image support.
+    expect(rpcCalls[0]!.msg.params.prompt).toEqual([
+      { type: 'text', text: 'Image should stay on the text path for old qodercli.' },
+    ]);
+  });
+
   it('enforces max image count and total byte budget caps deterministically', () => {
     const dir = makeTempDir('botmux-qoder-caps-');
     const paths: string[] = [];
@@ -607,12 +651,32 @@ describe('Qoder native vision passthrough — upstream wiring (runner-input, qod
   });
 
   it('keeps queued turns with localImages unmerged in PendingCliInput queue', () => {
+    // Use the same authenticated principal so the trusted-caller gate does not
+    // decide the merge; the localImages barrier itself must be the blocker.
+    const caller = { senderType: 'user' as const, requestUserOpenId: 'ou_vision_merge_test' };
+
     const pending: PendingCliInput[] = [
-      { content: 'turn 1', turnId: 'om_1', localImages: ['/tmp/a.png'] },
+      { content: 'turn 1', turnId: 'om_1', trustedCaller: caller, localImages: ['/tmp/a.png'] },
     ];
-    const merged = mergeQueuedCliInput(pending, { content: 'turn 2', turnId: 'om_2' });
-    expect(merged).toBe(false);
+    expect(mergeQueuedCliInput(pending, { content: 'turn 2', turnId: 'om_2', trustedCaller: caller })).toBe(false);
     expect(pending).toHaveLength(1);
+    expect(pending[0]!.content).toBe('turn 1');
+
+    // Images on the NEXT item must also block: merging would retain only the
+    // tail and silently drop the next turn's paths.
+    const pendingNext: PendingCliInput[] = [
+      { content: 'turn 3', turnId: 'om_3', trustedCaller: caller },
+    ];
+    expect(
+      mergeQueuedCliInput(pendingNext, {
+        content: 'turn 4',
+        turnId: 'om_4',
+        trustedCaller: caller,
+        localImages: ['/tmp/b.png'],
+      }),
+    ).toBe(false);
+    expect(pendingNext).toHaveLength(1);
+    expect(pendingNext[0]!.content).toBe('turn 3');
   });
 });
 
