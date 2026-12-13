@@ -12,8 +12,13 @@ const DISPLAY_TAG_SPECS: readonly DisplayTagSpec[] = [
   { tag: 'botmux_formatting', attrs: false, form: 'paired' },
   { tag: 'botmux_response_style', attrs: false, form: 'paired' },
   { tag: 'botmux_steward', attrs: true, form: 'paired' },
-  { tag: 'cross_chat_reply_hint', attrs: true, form: 'paired' },
+  // Order is load-bearing and must match the legacy regex chain:
+  // message_location runs BEFORE cross_chat_reply_hint. Removing an inner
+  // self-closing <message_location/> first changes where the outer
+  // cross_chat opener's first '>' falls; reversing the order over-strips
+  // nested malformed overlaps.
   { tag: 'message_location', attrs: true, form: 'self' },
+  { tag: 'cross_chat_reply_hint', attrs: true, form: 'paired' },
 ];
 
 /**

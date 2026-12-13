@@ -362,4 +362,14 @@ describe('narrow display strip preserves legacy opening-boundary semantics', () 
     const input = '<botmux_stewardX>x</botmux_stewardX>keep';
     expect(stripBotmuxDisplayBlocks(input)).toBe(input);
   });
+
+  // R4 P2: the per-pattern chain must keep the legacy order, with
+  // message_location BEFORE cross_chat_reply_hint. Removing the inner
+  // self-closing <message_location/> first changes where the outer
+  // cross_chat opener's first '>' falls; reversing the order over-strips the
+  // nested overlap. Pins the exact legacy output.
+  it('runs message_location before cross_chat_reply_hint', () => {
+    const input = '<cross_chat_reply_hint <message_location/></cross_chat_reply_hint>task';
+    expect(stripBotmuxDisplayBlocks(input)).toBe('<cross_chat_reply_hint  </cross_chat_reply_hint>task');
+  });
 });
