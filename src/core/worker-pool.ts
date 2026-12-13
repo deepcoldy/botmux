@@ -13099,6 +13099,7 @@ export function requestSessionRestart(
     }
     try {
       if (ds.worker && !ds.worker.killed) {
+        const restartTarget = ds.worker;
         const previousSessionModel = ds.session.model;
         const previousInitModel = ds.initConfig?.model;
         const applyPin = opts.applyModelPinNow && ds.session.cliId === 'codex' ? ds.session.modelPin : undefined;
@@ -13139,55 +13140,83 @@ export function requestSessionRestart(
             && Object.prototype.hasOwnProperty.call(restartQoderPatch, 'qoderPermissionMode')) {
             restartQoderSeq = stageQoderStartupModeIntent(ds, restartQoderPatch.qoderPermissionMode);
           }
-          ds.worker.send({ type: 'restart', attemptId, ...restartIpcReason(observer.source), ...cwdMove,
-            ...(opts.allowUnconfirmedActivationReplay === true ? { allowUnconfirmedActivationReplay: true as const } : {}),
-            ...(opts.launchSettingChange ? { launchSettingChange: true as const } : {}),
-            ...(opts.topicEffort ? {} : { ...restartEnv, ...pinEffort, ...(opts.preserveClaudeAdvisor ? preservedClaudeAdvisorForRespawn(ds) : latestClaudeAdvisorForRespawn(ds)) }), model, codexModelPinApply,
-            ...(opts.topicEffort ? { topicEffort: opts.topicEffort } : {}),
-            ...restartQoderPatch,
-            traexAutoModel: opts.topicEffort ? null : latestTraexAutoModelForRespawn(ds),
-            ...(opts.topicEffort ? {} : { codexRpcInput: latestCodexRpcInputForRespawn(ds),
-              larkToolBinding: latestLarkToolBindingForRespawn(ds),
-              triggerUserAuth: latestTriggerUserAuthForRespawn(ds),
-              replyDelivery: latestReplyDeliveryForRespawn(ds),
-              ...latestLaunchCommandsForRespawn(ds),
-              ...(nextStatuslineLaunchGen ? { statuslineLaunchGen: nextStatuslineLaunchGen } : {}) }) } as DaemonToWorker);
-          // The Worker folds this tri-state patch into lastInitConfig before
-          // respawning. Mirror exactly the fields that were actually sent into
-          // the Daemon snapshot too: host-side TraeX catalog readers derive
-          // their environment, cache-key fingerprint and cwd from ds.initConfig.
-          // Do this only after send succeeds; undefined keeps the old snapshot,
-          // while null explicitly clears it just as it does in the Worker.
-          if (ds.initConfig && (restartEnv?.env !== undefined || cwdMove.updateWorkingDir)) {
-            applyRespawnConfigPatch(ds.initConfig, {
-              ...restartEnv, workingDir: cwdMove.updateWorkingDir,
-            });
+          // Post-send snapshot mirror + ledger confirmation. Runs only once the
+          // restart IPC has actually been handed to the ordered transport.
+          const settleRestartDispatch = (): void => {
+            // The Worker folds this tri-state patch into lastInitConfig before
+            // respawning. Mirror exactly the fields actually sent into the Daemon
+            // snapshot too: host-side TraeX catalog readers derive env/cache/cwd.
+            if (ds.initConfig && (restartEnv?.env !== undefined || cwdMove.updateWorkingDir)) {
+              applyRespawnConfigPatch(ds.initConfig, {
+                ...restartEnv, workingDir: cwdMove.updateWorkingDir,
+              });
+            }
+            // Mirror the Qoder mode actually carried so the daemon snapshot stays
+            // aligned with the worker's patched lastInitConfig.
+            if (ds.initConfig && !opts.topicEffort) {
+              const restartQoderMode = latestQoderPermissionModeForRespawn(ds);
+              const restartBypass = latestDisableCliBypassForRespawn(ds);
+              applyRespawnConfigPatch(ds.initConfig, {
+                ...(restartQoderMode !== undefined ? { qoderPermissionMode: restartQoderMode } : {}),
+                ...(restartBypass !== undefined ? { disableCliBypass: restartBypass } : {}),
+              });
+            }
+            // Under bootstrap FIFO ordering the older init was delivered before
+            // this restart, so reconciling/retiring older intents here is valid.
+            if (!opts.topicEffort
+              && Object.prototype.hasOwnProperty.call(restartQoderPatch, 'qoderPermissionMode')) {
+              confirmAdoptedQoderStartupMode(ds, restartQoderPatch.qoderPermissionMode ?? null, restartQoderSeq);
+            }
+            ds.cliStartupFailureReason = undefined;
+          };
+          const rollbackRestartDispatch = (sendError: unknown): void => {
+            // IPC send failed before the worker was told to respawn: roll back the
+            // pre-persisted launch model so the still-running CLI keeps identity.
+            if (!opts.topicEffort && ds.session.model !== previousSessionModel) {
+              ds.session.model = previousSessionModel;
+              try { sessionStore.updateSession(ds.session); } catch { /* best-effort rollback */ }
+            }
+            if (!opts.topicEffort && ds.initConfig && ds.initConfig.model !== previousInitModel) {
+              ds.initConfig.model = previousInitModel;
+            }
+            throw sendError;
+          };
+          // Order behind any init still queued in the standalone IPC-bootstrap
+          // FIFO. Without this a restart could overtake the fork init, reach the
+          // worker before lastInitConfig exists, and make token order diverge from
+          // real delivery order. When no bootstrap queue exists this dispatches
+          // synchronously (and preserves the historical throw path).
+          const dispatchRestart = (): void => {
+            try {
+              restartTarget.send({ type: 'restart', attemptId, ...restartIpcReason(observer.source), ...cwdMove,
+                ...(opts.allowUnconfirmedActivationReplay === true ? { allowUnconfirmedActivationReplay: true as const } : {}),
+                ...(opts.launchSettingChange ? { launchSettingChange: true as const } : {}),
+                ...(opts.topicEffort ? {} : { ...restartEnv, ...pinEffort, ...(opts.preserveClaudeAdvisor ? preservedClaudeAdvisorForRespawn(ds) : latestClaudeAdvisorForRespawn(ds)) }), model, codexModelPinApply,
+                ...(opts.topicEffort ? { topicEffort: opts.topicEffort } : {}),
+                ...restartQoderPatch,
+                traexAutoModel: opts.topicEffort ? null : latestTraexAutoModelForRespawn(ds),
+                ...(opts.topicEffort ? {} : { codexRpcInput: latestCodexRpcInputForRespawn(ds),
+                  larkToolBinding: latestLarkToolBindingForRespawn(ds),
+                  triggerUserAuth: latestTriggerUserAuthForRespawn(ds),
+                  replyDelivery: latestReplyDeliveryForRespawn(ds),
+                  ...latestLaunchCommandsForRespawn(ds),
+                  ...(nextStatuslineLaunchGen ? { statuslineLaunchGen: nextStatuslineLaunchGen } : {}) }) } as DaemonToWorker);
+            } catch (sendError) {
+              rollbackRestartDispatch(sendError);
+              return;
+            }
+            settleRestartDispatch();
+          };
+          const restartArmed = afterWorkerIpcBootstrap(restartTarget, dispatchRestart, () => {
+            // Worker exited while the restart was still queued behind bootstrap:
+            // it was provably never sent, so release this send's own intent.
+            if (restartQoderSeq !== undefined) discardQoderStartupModeIntent(ds, restartQoderSeq);
+          });
+          if (!restartArmed) {
+            rollbackRestartDispatch(new Error('restart worker unavailable'));
           }
-          // Mirror the Qoder mode actually carried in the restart message so the
-          // daemon snapshot stays aligned with the worker's patched lastInitConfig.
-          if (ds.initConfig && !opts.topicEffort) {
-            const restartQoderMode = latestQoderPermissionModeForRespawn(ds);
-            const restartBypass = latestDisableCliBypassForRespawn(ds);
-            applyRespawnConfigPatch(ds.initConfig, {
-              ...(restartQoderMode !== undefined ? { qoderPermissionMode: restartQoderMode } : {}),
-              ...(restartBypass !== undefined ? { disableCliBypass: restartBypass } : {}),
-            });
-          }
-          // Confirm the durable adopted mode once the restart IPC handoff did
-          // not throw. `send() === false` is backpressure, NOT a rejection (the
-          // transport still owns and may flush the message), so it must not skip
-          // the commit; a thrown send or a failed mandatory stage jumps to the
-          // catch and leaves the pending intent fail-closed. CAS on the stage
-          // identity so a stale same-generation init receipt cannot undo it.
-          if (!opts.topicEffort
-            && Object.prototype.hasOwnProperty.call(restartQoderPatch, 'qoderPermissionMode')) {
-            confirmAdoptedQoderStartupMode(ds, restartQoderPatch.qoderPermissionMode ?? null, restartQoderSeq);
-          }
-          ds.cliStartupFailureReason = undefined;
         } catch (sendError) {
-          // IPC send failed before the worker was told to respawn: roll back
-          // the pre-persisted launch model so the still-running CLI keeps its
-          // real model identity and statusline snapshot intact.
+          // Synchronous (non-deferred) dispatch failure from dispatchRestart.
           if (!opts.topicEffort && ds.session.model !== previousSessionModel) {
             ds.session.model = previousSessionModel;
             try { sessionStore.updateSession(ds.session); } catch { /* best-effort rollback */ }

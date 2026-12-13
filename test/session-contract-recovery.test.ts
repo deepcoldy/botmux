@@ -53,6 +53,9 @@ function restartHarness(s: ReturnType<typeof fixture>) {
   const worker = { killed: false, send: vi.fn((_message: any) => true) }; s.ds.worker = worker as any;
   const scope: any = { RestartCoordinator, findActiveBySessionId: () => s.ds, controllerForSession: () => s.controller,
     isSessionTransferring: () => false, sessionContractPrimary: () => false, isSessionRestartInFlight: () => false,
+    // The restart dispatch now orders behind the IPC-bootstrap FIFO; unit harness
+    // has no bootstrap state, so dispatch synchronously as the historical path.
+    afterWorkerIpcBootstrap: (_worker: unknown, send: () => void) => { send(); return true; },
     topicEffortRestartReadiness: new Map(), restartIpcReason: () => ({}), restartSessionEnvFields: () => ({}),
     latestModelForRespawn: () => undefined, latestTraexAutoModelForRespawn: () => undefined,
     latestCodexRpcInputForRespawn: () => undefined, latestLarkToolBindingForRespawn: () => undefined, latestReplyDeliveryForRespawn: () => undefined,
