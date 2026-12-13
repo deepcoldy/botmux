@@ -193,7 +193,7 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
   it('reports the unsupported platform before checking the executable', () => {
     const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
     try {
-      Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
+      Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
       expect(currentBotCliUnavailableReason(fixture('codex'), reviewDataDir)).toBe('isolated_cli_platform');
       expect(() => analyzerFor(settings, fixture('codex'), reviewDataDir)).toThrow('isolated_cli_platform');
     } finally { Object.defineProperty(process, 'platform', platform); }

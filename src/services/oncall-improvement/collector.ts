@@ -1,3 +1,6 @@
+import type { BotConfig } from '../../bot-registry.js';
+import { validateOncallTraceDir, withStoredOncallTrace } from '../oncall-trace.js';
+import { readTraceSummary } from '../oncall-trace-report.js';
 import { scrubSecrets } from '../insight/scrub.js';
 import { buildSafeInsightConversation } from '../insight/report.js';
 import { evaluateOwnerGroupFollowFilter, type OwnerGroupFollowConfig } from '../owner-group-follow-policy.js';
@@ -292,6 +295,7 @@ export async function collectImprovementEvidence(input: {
   protection: Pick<ProtectedResultStore, 'redactMessage' | 'sessionHasProtection'>;
   selectExpansionChats?: (payload: string) => Promise<unknown[] | undefined>;
   conversation?: typeof sessionConversation;
+  traceBot?: BotConfig;
 }): Promise<{ evidence: Evidence[]; coverage: ImprovementCoverage }> {
   const coverage: ImprovementCoverage = { chatsRead: 0, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false };
   type SizedEvidence = { entry: Evidence; bytes: number; order: number };
@@ -525,6 +529,30 @@ export async function collectImprovementEvidence(input: {
         ?? (message.event?.status === 'error' ? `Tool failure: ${message.event.label.id}` : '') : '';
       add({ source: 'session', at: message.turnAtMs, sessionId: session.sessionId, turnIndex: message.turnIndex },
         `session:${session.sessionId}:${message.id}`, text ?? '', message.turnAtMs < input.from ? true : undefined);
+    }
+  }
+
+  // Only supplement in-window evidence already admitted above. A trace
+  // summary is background, never independent justification for a change.
+  const bot = input.traceBot;
+  if (bot?.larkAppId === input.appId && !bot.protectedResults && bot.defaultOncall?.enabled && bot.defaultOncall.traceDir) {
+    const root = validateOncallTraceDir(bot.defaultOncall.traceDir);
+    const admitted = new Set(otherEvidence.filter(x => !x.entry.context).map(x => x.entry.sessionId));
+    if (root.ok) for (const session of sessions.slice(0, 150)) {
+      input.signal.throwIfAborted();
+      if (!session.oncallTraceDir || !admitted.has(session.sessionId) || session.protectedResults
+        || session.chatType !== 'group' || !chats.has(session.chatId)) continue;
+      try {
+        if (input.protection.sessionHasProtection(input.appId, session.sessionId)) continue;
+        withStoredOncallTrace(bot, session, root.resolvedPath, (files, meta) => {
+          if (meta.status !== 'closed' || !meta.closedAt || meta.expired || ('protectedGap' in meta && meta.protectedGap)) return;
+          const at = Date.parse(meta.closedAt);
+          if (!(at >= input.from && at <= input.to)) return;
+          const report = readTraceSummary(files, meta);
+          if (report) add({ source: 'session', sessionId: session.sessionId, at }, 'trace:' + session.sessionId,
+            JSON.stringify({ signal: report.signal ?? report.problem, finding: report.finding }), true);
+        });
+      } catch { /* Missing, changing or inaccessible archives supply no context. */ }
     }
   }
 

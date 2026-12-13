@@ -549,7 +549,8 @@ function resolveAnalyzerBinary(candidate: string | null): string {
   return binary;
 }
 
-export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string): AnalyzerProvider {
+export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string, currentBot = () => bot): AnalyzerProvider {
+  if (process.platform === 'darwin') return currentBotCliAnalyzer(bot, dataDir, currentBot, true);
   return withAnalyzerTimeout({
     async analyze(system, input, signal) {
       const codex = bot.cliId === 'codex';
@@ -649,5 +650,5 @@ export function analyzerFor(config: AnalyzerConfig, bot: BotConfig, dataDir: str
   if (config.kind === 'unsupported') throw new Error('analyzer_unsupported');
   if (analyzerHasNetworkPolicy(bot)) throw new Error('analyzer_network_policy_unsupported');
   if (config.kind === 'bot-cli') return currentBotCliAnalyzer(bot, dataDir, currentBot);
-  return config.kind === 'openai-compatible' ? httpAnalyzer(config) : isolatedCliAnalyzer(bot, dataDir);
+  return config.kind === 'openai-compatible' ? httpAnalyzer(config) : isolatedCliAnalyzer(bot, dataDir, currentBot);
 }

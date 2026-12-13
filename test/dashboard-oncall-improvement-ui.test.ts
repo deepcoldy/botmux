@@ -698,7 +698,7 @@ it.each([false, true])('only offers the current Bot CLI when the backend marks i
   vi.stubGlobal('fetch', fetcher);
   await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot, active: true, patchBot: vi.fn() })); });
   const root = mounted!.root;
-  const analyzer = root.findAllByType('select').find(select => select.props.value === 'isolated-cli')!;
+  const analyzer = root.findAllByType('select').find(select => select.props.value === (botCliEligible ? 'bot-cli' : 'isolated-cli'))!;
   expect(analyzer.findByProps({ value: 'bot-cli' }).props.disabled).toBe(!botCliEligible);
   if (!botCliEligible) {
     const hint = t('botDefaults.oncallImproveRunError.isolated_cli_model_provider');
@@ -707,7 +707,6 @@ it.each([false, true])('only offers the current Bot CLI when the backend marks i
     expect(description.children).toContain(hint);
     return;
   }
-  await act(async () => analyzer.props.onChange({ currentTarget: { value: 'bot-cli' } }));
   const save = root.findAllByType('button').find(button => button.children.includes(t('botDefaults.oncallV2Save')))!;
   await act(async () => save.props.onClick());
   const request = fetcher.mock.calls.find(([, init]) => init?.method === 'PUT');
@@ -1238,4 +1237,25 @@ it('pairs diagnostics with the same snapshot as the winning readiness', async ()
   });
   const root = mounted!.root;
   expect(improvementButton(root, 'oncallV2RunOnce').props.disabled).toBe(false);
+});
+
+it('keeps a saved isolated analyzer until the user explicitly switches the failed review', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const config: OncallSelfImprovementConfig = {
+    enabled: true, time: '18:00', timezone: 'UTC', teamRole: true, skillPaths: [], analyzer: { kind: 'isolated-cli' },
+  };
+  const fetcher = vi.fn(async (_url: string, _init?: RequestInit) => Response.json({
+    config, botCliEligible: true, candidates: [], proposals: [],
+    run: { id: 'old', state: 'failed', error: 'isolated_cli_unsupported' },
+  }));
+  vi.stubGlobal('fetch', fetcher);
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+    bot: { ...bot, oncallSelfImprovement: config }, active: true, patchBot: vi.fn(),
+  })); });
+  const root = mounted!.root;
+  const analyzer = root.findAllByType('select').find(select => select.props.value === 'isolated-cli')!;
+  expect(analyzer.props.value).toBe('isolated-cli');
+  await act(async () => root.findByProps({ 'data-action': 'switch-oncall-bot-analyzer' }).props.onClick());
+  expect(analyzer.props.value).toBe('bot-cli');
+  expect(fetcher.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
 });

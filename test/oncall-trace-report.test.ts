@@ -7,6 +7,7 @@ import { ensureSessionOncallTraceDir, recordOncallTraceClosed } from '../src/ser
 import { recordTraceOrigin, traceReportRequest, type TraceReportContext, type Signal } from '../src/services/oncall-trace-report.js';
 import { oncallReportHint, resolveOncallReference, stageOncallOrigin, flushOncallOrigin } from '../src/im/lark/oncall-trace-origin.js';
 import { readOncallTraces, expireOncallTraces } from '../src/services/oncall-trace-view.js';
+import { collectImprovementEvidence } from '../src/services/oncall-improvement/collector.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { oncallReportCommand } from '../src/cli/oncall-report.js';
 import type { Session } from '../src/types.js';
@@ -346,4 +347,29 @@ it('does not commit invalid prompts or a write that loses its owner before commi
   await expect(save({ ...prompts, initial: 'never publish' }, () => ++check === 1)).rejects.toThrow('owner_required');
   expect(loadBotConfigs()[0].oncallTracePrompts).toBeUndefined();
   expect(ctx.bot.oncallTracePrompts).toBeUndefined();
+});
+
+it('limits review background to admitted archived signals and findings, excluding protected results', async () => {
+  await traceReportRequest(ctx, { operation: 'report', revision: await setup(), report });
+  const session = ctx.session as Session;
+  const closed = new Date('2026-11-03');
+  const to = closed.getTime();
+  const collect = async (protectedResult = false, include = true) => {
+    const result = await collectImprovementEvidence({
+      appId: ctx.bot.larkAppId, groups: [session.chatId], sessions: [session], owner: 'ou_fixture',
+      from: to - 1000, to, traceBot: include ? ctx.bot : undefined, signal: new AbortController().signal,
+      protection: { sessionHasProtection: () => protectedResult, redactMessage: vi.fn() },
+      read: async () => ({ code: 0, data: { items: [], has_more: false } }),
+      conversation: () => ({ status: 'ok', sessionId: session.sessionId, cliId: 'codex', offset: 0, limit: 100, total: 1,
+        messages: [{ id: 'turn', role: 'user', turnAtMs: to, turnIndex: 0, text: 'Investigate' }], hasMore: false }),
+    });
+    return result.evidence.filter(item => item.context).map(item => JSON.parse(item.text));
+  };
+  expect(await collect()).toEqual([]);
+  await recordOncallTraceClosed({ ...ctx, reason: 'closed', now: closed });
+  expect(await collect()).toEqual([{ signal: report.signal, finding: report.finding }]);
+  expect(await collect(true)).toEqual([]);
+  expect(await collect(false, false)).toEqual([]);
+  session.larkAppId = 'cli_other';
+  expect(await collect()).toEqual([]);
 });
