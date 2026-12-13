@@ -303,6 +303,45 @@ describe('explicit plugin host shutdown failures', () => {
     await expect(shutdownPluginSupervisor()).rejects.toThrow('plugin_supervisor_identity_unknown');
     expect(runtime.signal).not.toHaveBeenCalled();
   });
+  it('does not accept the second-assertion exit race while durable cleanup is unfinished', async () => {
+    const unfinished = { name: 'botmux-plugin-lost', appId: '', pid: 0, status: 'launching' };
+    result({ processStart: 'known-birth' });
+    state({ supervisorPid: process.pid, supervisorProcessStart: 'known-birth', procs: [] });
+    let identityCalls = 0;
+    runtime.identity.mockImplementation(() => {
+      identityCalls += 1;
+      if (identityCalls === 2) {
+        // The host exits and its state write clears the supervisor pid but
+        // leaves a member still launching; the identity read then loses proc.
+        state({ supervisorPid: 0, procs: [unfinished] });
+        return undefined;
+      }
+      return 'known-birth';
+    });
+    runtime.zombie
+      .mockReturnValueOnce(false) // common exit check before the first owner assertion
+      .mockReturnValueOnce(false) // liveness recheck before the second owner assertion
+      .mockReturnValue(true); // recheck inside the second-assertion catch
+    await expect(shutdownPluginSupervisor()).rejects.toThrow('plugin_supervisor_shutdown_incomplete');
+    expect(runtime.signal).not.toHaveBeenCalled();
+  });
+  it('keeps an identity contradiction fatal at the second pre-signal assertion', async () => {
+    result({ processStart: 'known-birth' });
+    state({ supervisorPid: process.pid, supervisorProcessStart: 'known-birth', procs: [] });
+    let identityCalls = 0;
+    runtime.identity.mockImplementation(() => {
+      identityCalls += 1;
+      // The second read returns a different birth (e.g. a recycled pid); the
+      // exact identity_unknown whitelist must not swallow the mismatch.
+      return identityCalls === 2 ? 'different-birth' : 'known-birth';
+    });
+    runtime.zombie
+      .mockReturnValueOnce(false)
+      .mockReturnValueOnce(false)
+      .mockReturnValue(true);
+    await expect(shutdownPluginSupervisor()).rejects.toThrow('plugin_supervisor_identity_mismatch');
+    expect(runtime.signal).not.toHaveBeenCalled();
+  });
   it('does not skip durable cleanup validation after the initial-owner exit race', async () => {
     const unfinished = { name: 'botmux-plugin-lost', appId: '', pid: 0, status: 'launching' };
     result({ processStart: 'known-birth' });
