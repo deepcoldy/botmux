@@ -3716,6 +3716,13 @@ export function runExecutionCapacityHousekeeping<T>(botId: string, decide: () =>
 export function mutateExecutionCapacity<T>(
   botId: string,
   mutate: (state: ExecutionCapacityState, fresh: Map<string, Session>) => T,
+  unchanged?: {
+    sessionId: string;
+    result: T;
+    /** Pure proof against the fresh ledger and exact row, inside the same
+     * occupancy-checked transaction. Never use a cached screen tuple here. */
+    matches(state: Readonly<ExecutionCapacityState>, row: Readonly<Session>): boolean;
+  },
 ): T {
   if (executionCapacityBatch) {
     if (executionCapacityBatch.botId !== botId) throw new Error('execution capacity batch receiver mismatch');
@@ -3734,11 +3741,19 @@ export function mutateExecutionCapacity<T>(
     const hit = store.db.prepare('SELECT value FROM executing_session_capacity WHERE id = 1').get() as { value: string } | undefined;
     const state: ExecutionCapacityState = hit ? parseExecutionCapacityState(hit.value, botId)
       : { version: 1, botId, nextOrder: 1, records: Object.create(null) };
-    const recordBefore = new Map(Object.entries(state.records).map(([id, record]) => {
+    // A read-only observation must retain the same receiver and revision
+    // fences as a mutation, even when no ledger value would change.
+    for (const record of Object.values(state.records)) {
       const revision = record.revision ?? 0;
       if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('invalid execution capacity CAS revision');
-      return [id, { value: JSON.stringify(record), revision }] as const;
-    }));
+    }
+    if (unchanged) {
+      const entry = store.db.prepare('SELECT row FROM sessions WHERE session_id = ?').get(unchanged.sessionId) as { row: string } | undefined;
+      const row = entry ? JSON.parse(entry.row) as Session : undefined;
+      if (row?.sessionId === unchanged.sessionId && unchanged.matches(state, row)) return unchanged.result;
+    }
+    const recordBefore = new Map(Object.entries(state.records).map(([id, record]) =>
+      [id, { value: JSON.stringify(record), revision: record.revision ?? 0 }] as const));
     const rows = new Map<string, Session>();
     const before = new Map<string, string>();
     for (const entry of store.selectAll.all() as { session_id: string; row: string }[]) {

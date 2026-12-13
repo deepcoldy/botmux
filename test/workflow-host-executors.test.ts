@@ -524,8 +524,22 @@ describe('botmuxScheduleExecutor invoke()', () => {
     });
     expect(() => parseScheduleInput({ ...base, schedule: 'every 0m' }))
       .toThrow(/positive integer/);
+    // Out-of-range Chinese steps are rejected by the shared parser before the
+    // host executor's structural check, so the string path surfaces the
+    // parser's invalid-schedule error. The executor's tailored wording still
+    // applies to pre-resolved frozen sidecars (recovery path) below.
     expect(() => parseScheduleInput({ ...base, schedule: '每0分钟' }))
-      .toThrow(/valid future occurrence/);
+      .toThrow(/invalid schedule/);
+    expect(() => parseScheduleInput({
+      ...base,
+      schedule: '每0分钟',
+      parsed: { kind: 'cron', expr: '*/0 * * * *', display: '每 0 分钟' },
+    })).toThrow(/valid future occurrence/);
+    expect(() => parseScheduleInput({
+      ...base,
+      schedule: 'every 0m',
+      parsed: { kind: 'interval', minutes: 0, display: 'every 0m' },
+    })).toThrow(/positive integer/);
     const past = parseScheduleInput({ ...base, schedule: '2020-01-01T00:00:00Z' });
     expect(botmuxScheduleExecutor.validateBeforeIntent!(past, Date.now())).toMatchObject({
       ok: false,

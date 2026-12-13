@@ -5,7 +5,8 @@ import { sessionQueueAnchor, type InboundRow, type ReplyRow, type SourceFile } f
 import type { FinalOutput } from './output-journal.js';
 import type { GroupMessage } from './group-context.js';
 
-const relatedSessionIdsSchema = z.string().nullable().transform(value => value === null ? null : z.array(z.string()).parse(JSON.parse(value)));
+const relatedSessionIdsSchema = z.string().nullable().optional()
+  .transform(value => value == null ? null : z.array(z.string()).parse(JSON.parse(value)));
 export const entryKindSchema = z.enum(['inbound', 'reply', 'final', 'group', 'title']);
 export const entrySchema = z.object({
   source_path: z.string(), source_key: z.string(), kind: entryKindSchema,
@@ -34,7 +35,7 @@ function base(source: SourceFile, key: string): Entry {
 export function inboundEntry(source: SourceFile, offset: number, row: InboundRow, lookupAnchor: AnchorLookup): Entry {
   const related = lookupAnchor(source.key);
   return { ...base(source, String(offset)), kind: 'inbound', anchor: row.rootId || row.chatId || source.key, dedup_key: row.messageId,
-    message_id: row.messageId, lark_app_id: related[0]?.larkAppId ?? null, related_session_ids: related.length ? related.map(session => session.sessionId) : null,
+    message_id: row.messageId, lark_app_id: related[0]?.larkAppId ?? null, related_session_ids: null,
     sender_type: row.senderType ?? null, sender_id: row.senderId ?? null,
     sender_name: row.senderName ?? null, time_ms: timeMs(row.createTime), text: row.content };
 }

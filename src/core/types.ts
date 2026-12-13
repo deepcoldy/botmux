@@ -1057,6 +1057,16 @@ export interface DaemonSession {
    *  generation publishes a fresh live `activeModel`, so statusline model
    *  checks compare against the new launch model instead of a pre-restart `activeModel`. */
   statuslineActiveModelStale?: boolean;
+  /** Worker generation + CLI spawn generation of the latest NON-seeded live
+   *  model proof. A late attestation for the same spawn must not re-raise the
+   *  stale fence after that proof already cleared it (attestation/proof
+   *  reordering on delayed native-relay / zellij PID discovery). */
+  modelLiveProofWorkerGeneration?: number;
+  modelLiveProofSpawnGeneration?: number;
+  /** Native Claude session id of the latest non-seeded live model proof. A
+   *  proof for one native episode must not exempt a late attestation after a
+   *  /clear or /resume moved the session to another id. */
+  modelLiveProofClaudeSessionId?: string;
   /** State captured before a speculative launch generation is assigned. A real
    * fresh-spawn attestation discards it; a folded restart or warm reattach
    * restores the last attested generation and time/model fences instead of
