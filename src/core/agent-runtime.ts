@@ -296,6 +296,11 @@ export function readRuntimePluginStamp(dataDir: string, sessionId: string): stri
 export function markRuntimePluginStampPending(dataDir: string, sessionId: string): void {
   const path = runtimePluginStampPath(dataDir, sessionId);
   mkdirSync(join(dataDir, 'sessions'), { recursive: true, mode: 0o700 });
+  // Self-heal an abnormal directory at the stamp leaf: the atomic rename below
+  // cannot replace a directory (EISDIR) and a failed first write would wedge
+  // every retry. recursive rm removes the leaf only (a symlink to a directory
+  // is unlinked, not followed); the session-segment guard keeps it inside here.
+  rmSync(path, { force: true, recursive: true });
   writeFileAtomic0600(path, RUNTIME_PLUGIN_STAMP_PENDING);
 }
 

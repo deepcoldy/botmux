@@ -389,6 +389,16 @@ describe('runtime plugin persistent-pane stamp', () => {
     expect(readRuntimePluginStamp(dataDir, 's2')).toBeUndefined();
     expect(runtimePluginRequiresColdStart(undefined, undefined, false)).toBe(false);
   });
+
+  it('markPending self-heals a directory placed at the stamp leaf', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-pending-dir-'));
+    roots.push(dataDir);
+    mkdirSync(join(dataDir, 'sessions', 's1.runtime-plugin'), { recursive: true });
+    // Without the recursive clear this atomic rename throws EISDIR and wedges
+    // every retry of the session launch.
+    expect(() => markRuntimePluginStampPending(dataDir, 's1')).not.toThrow();
+    expect(readRuntimePluginStamp(dataDir, 's1')).toBe(RUNTIME_PLUGIN_STAMP_PENDING);
+  });
 });
 
 describe('composeRuntimeHookEnv', () => {
