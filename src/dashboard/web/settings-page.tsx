@@ -2204,6 +2204,10 @@ export function TaskRoutingSettingsEditor(props: {
   );
 }
 
+// Drop float noise without capping decimals: older saves can hold 0.9229999999999999 for 92.3%.
+const memFracToPct = (frac: number): number => Number((frac * 100).toPrecision(12));
+const memPctToFrac = (pct: number): number => Number((pct / 100).toPrecision(12));
+
 export function HostOverloadAlertSettingsEditor(props: {
   value: DashboardSettings['hostOverloadAlert'];
   disabled: boolean;
@@ -2229,9 +2233,10 @@ export function HostOverloadAlertSettingsEditor(props: {
   // until a target is chosen; the editor is how you choose one.
   // Local draft for the threshold inputs so typing doesn't fire a save per keystroke.
   const [loadDraft, setLoadDraft] = useState(String(props.value.enterLoadRatio));
-  const [memDraft, setMemDraft] = useState(String(Math.round(props.value.enterMemUsedFrac * 100)));
+  const storedMemPct = memFracToPct(props.value.enterMemUsedFrac);
+  const [memDraft, setMemDraft] = useState(String(storedMemPct));
   useEffect(() => { setLoadDraft(String(props.value.enterLoadRatio)); }, [props.value.enterLoadRatio]);
-  useEffect(() => { setMemDraft(String(Math.round(props.value.enterMemUsedFrac * 100))); }, [props.value.enterMemUsedFrac]);
+  useEffect(() => { setMemDraft(String(storedMemPct)); }, [storedMemPct]);
 
   const commitLoad = () => {
     const n = Number(loadDraft);
@@ -2240,9 +2245,11 @@ export function HostOverloadAlertSettingsEditor(props: {
   };
   const commitMem = () => {
     const pct = Number(memDraft);
-    const frac = pct / 100;
-    if (Number.isFinite(pct) && pct > 0 && pct <= 100 && frac !== props.value.enterMemUsedFrac) void props.onSave({ enterMemUsedFrac: frac });
-    else setMemDraft(String(Math.round(props.value.enterMemUsedFrac * 100)));
+    if (Number.isFinite(pct) && pct > 0 && pct <= 100 && pct !== storedMemPct) {
+      void props.onSave({ enterMemUsedFrac: memPctToFrac(pct) });
+    } else {
+      setMemDraft(String(storedMemPct));
+    }
   };
 
   return (
@@ -2286,7 +2293,7 @@ export function HostOverloadAlertSettingsEditor(props: {
           <div className="settings-field-row">
             <FieldTitle help={tr('settings.hostOverloadAlertEnterMemHelp')}>{tr('settings.hostOverloadAlertEnterMem')}</FieldTitle>
             <input
-              type="number" min={1} max={100} step={1} className="settings-text-input"
+              type="number" min={1} max={100} step="any" className="settings-text-input"
               value={memDraft} disabled={controlsDisabled}
               onChange={e => setMemDraft(e.currentTarget.value)}
               onBlur={commitMem}
