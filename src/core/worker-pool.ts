@@ -13151,14 +13151,16 @@ export function requestSessionRestart(
                 ...restartEnv, workingDir: cwdMove.updateWorkingDir,
               });
             }
-            // Mirror the Qoder mode actually carried so the daemon snapshot stays
-            // aligned with the worker's patched lastInitConfig.
-            if (ds.initConfig && !opts.topicEffort) {
-              const restartQoderMode = latestQoderPermissionModeForRespawn(ds);
-              const restartBypass = latestDisableCliBypassForRespawn(ds);
+            // Mirror EXACTLY the Qoder fields captured in the enqueued IPC (not a
+            // fresh config read): while queued the bot config may change, and the
+            // worker must not be mirrored a different mode/bypass than it receives.
+            if (ds.initConfig && !opts.topicEffort
+              && Object.prototype.hasOwnProperty.call(restartQoderPatch, 'qoderPermissionMode')) {
               applyRespawnConfigPatch(ds.initConfig, {
-                ...(restartQoderMode !== undefined ? { qoderPermissionMode: restartQoderMode } : {}),
-                ...(restartBypass !== undefined ? { disableCliBypass: restartBypass } : {}),
+                qoderPermissionMode: restartQoderPatch.qoderPermissionMode,
+                ...(Object.prototype.hasOwnProperty.call(restartQoderPatch, 'disableCliBypass')
+                  ? { disableCliBypass: restartQoderPatch.disableCliBypass }
+                  : {}),
               });
             }
             // Under bootstrap FIFO ordering the older init was delivered before
@@ -13169,24 +13171,12 @@ export function requestSessionRestart(
             }
             ds.cliStartupFailureReason = undefined;
           };
-          const rollbackRestartDispatch = (sendError: unknown): void => {
-            // IPC send failed before the worker was told to respawn: roll back the
-            // pre-persisted launch model so the still-running CLI keeps identity.
-            if (!opts.topicEffort && ds.session.model !== previousSessionModel) {
-              ds.session.model = previousSessionModel;
-              try { sessionStore.updateSession(ds.session); } catch { /* best-effort rollback */ }
-            }
-            if (!opts.topicEffort && ds.initConfig && ds.initConfig.model !== previousInitModel) {
-              ds.initConfig.model = previousInitModel;
-            }
-            throw sendError;
-          };
           // Order behind any init still queued in the standalone IPC-bootstrap
           // FIFO. Without this a restart could overtake the fork init, reach the
           // worker before lastInitConfig exists, and make token order diverge from
           // real delivery order. When no bootstrap queue exists this dispatches
-          // synchronously (and preserves the historical throw path).
-          const dispatchRestart = (): void => {
+          // synchronously.
+          const dispatchRestart = (queued?: boolean): void => {
             try {
               restartTarget.send({ type: 'restart', attemptId, ...restartIpcReason(observer.source), ...cwdMove,
                 ...(opts.allowUnconfirmedActivationReplay === true ? { allowUnconfirmedActivationReplay: true as const } : {}),
@@ -13202,8 +13192,28 @@ export function requestSessionRestart(
                   ...latestLaunchCommandsForRespawn(ds),
                   ...(nextStatuslineLaunchGen ? { statuslineLaunchGen: nextStatuslineLaunchGen } : {}) }) } as DaemonToWorker);
             } catch (sendError) {
-              rollbackRestartDispatch(sendError);
-              return;
+              // Roll back the model in both paths.
+              if (!opts.topicEffort && ds.session.model !== previousSessionModel) {
+                ds.session.model = previousSessionModel;
+                try { sessionStore.updateSession(ds.session); } catch { /* best-effort rollback */ }
+              }
+              if (!opts.topicEffort && ds.initConfig && ds.initConfig.model !== previousInitModel) {
+                ds.initConfig.model = previousInitModel;
+              }
+              if (queued) {
+                // This runs later inside the FIFO flush whose try/catch only logs;
+                // settle the coordinator explicitly so readiness/observer recover
+                // and the next restart gets a fresh attempt instead of joining.
+                restartCoordinator.resolve(ds.session.sessionId, attemptId, 'failed');
+                logger.warn(
+                  `[${tag(ds)}] queued restart IPC dispatch failed for attempt ${attemptId}: `
+                  + `${sendError instanceof Error ? sendError.message : String(sendError)}`,
+                );
+                return;
+              }
+              // Synchronous dispatch: preserve the historical throw so the execute
+              // stack / coordinator catch and higher layers (502, kill fallback) behave.
+              throw sendError;
             }
             settleRestartDispatch();
           };
@@ -13213,7 +13223,9 @@ export function requestSessionRestart(
             if (restartQoderSeq !== undefined) discardQoderStartupModeIntent(ds, restartQoderSeq);
           });
           if (!restartArmed) {
-            rollbackRestartDispatch(new Error('restart worker unavailable'));
+            // Synchronous pre-send unavailability: settle via the same path the
+            // old throw-through-execute used (the outer catch also rolls back).
+            throw new Error('restart worker unavailable');
           }
         } catch (sendError) {
           // Synchronous (non-deferred) dispatch failure from dispatchRestart.
