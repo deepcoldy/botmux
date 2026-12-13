@@ -695,4 +695,61 @@ describe('WeCom /stop queue-window permission TOCTOU & edge cleanups (#5090)', (
       ]);
     }
   });
+
+  it('P2: a tick sweep parked on an earlier task must not deliver a revoked fast-path stop to a later undispatched task', async () => {
+    const pollGate = gate();
+    let parkNextPoll = false;
+    const h = createBridgeHarness(
+      {
+        allowedUsers: ['owner'],
+        canTalkDaemonCommands: ['/status', '/stop'],
+        disableStreamingCard: true,
+      },
+      {
+        resultFn: async () => {
+          if (parkNextPoll) {
+            parkNextPoll = false;
+            await pollGate.wait();
+          }
+          return { ok: true, state: 'running' };
+        },
+      },
+    );
+
+    await h.bridge.receive(groupMsg('grant-alice', '/grant alice talk', 'owner', 'room'));
+    // A is dispatched first and iterated first; B stays undispatched behind it.
+    await h.bridge.receive(groupMsg('task-a', '任务 A', 'alice', 'room'));
+    await h.bridge.tick();
+    const keyA = messageKey(h.bridge, groupMsg('task-a', '任务 A', 'alice', 'room'));
+    expect(h.bridge.state.tasks[keyA]).toMatchObject({ sessionId: 'sess-1' });
+    await h.bridge.receive(groupMsg('task-b', '任务 B', 'alice', 'room'));
+    const keyB = messageKey(h.bridge, groupMsg('task-b', '任务 B', 'alice', 'room'));
+    expect(h.bridge.state.tasks[keyB].sessionId).toBeUndefined();
+
+    // One tick sweep parks inside A's result poll while it holds the lane.
+    parkNextPoll = true;
+    const tickP = h.bridge.tick();
+    await pollGate.waiting;
+
+    // /stop for B lands off-lane mid-sweep and locally settles B; then the
+    // talk permission for /stop is revoked before the queued lane job runs.
+    const stopP = h.bridge.receive(groupMsg('stop-b', '@bot /stop', 'alice', 'room'));
+    expect(h.bridge.state.tasks[keyB].result).toBe('任务已停止。');
+    h.patchPolicy({ canTalkDaemonCommands: ['/status'] });
+
+    pollGate.open();
+    await Promise.all([tickP, stopP]);
+
+    // The sweep must defer B's stop copy until the lane decides; the denied
+    // /stop then rolls the local settlement back, so B never got a stop reply.
+    expect(h.repliesFor('task-b')).toEqual([]);
+    expect(h.bridge.state.tasks[keyB].result).toBeUndefined();
+    expect(h.bridge.state.tasks[keyB].delivered).toBeFalsy();
+    expect(h.repliesFor('stop-b')).toEqual(['此操作需要管理权限。']);
+
+    // The next tick dispatches B normally instead of replaying the stop text.
+    await h.bridge.tick();
+    expect(h.trigger).toHaveBeenCalledTimes(2);
+    expect(h.interrupt).toHaveBeenCalledTimes(0);
+  });
 });
