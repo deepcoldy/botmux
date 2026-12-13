@@ -11956,6 +11956,7 @@ function revokeManagedTurnOriginForRestart(): void {
   if (typeof backgroundAuthorityHold !== 'undefined') backgroundAuthorityHold.reset();
   if (typeof legacyAgentAckPairer !== 'undefined') legacyAgentAckPairer.reset();
   if (typeof clearBackgroundHoldTimer === 'function') clearBackgroundHoldTimer();
+  if (typeof modelFallbackTracker !== 'undefined') modelFallbackTracker.reset();
   if (wasBackgroundHeld) activeTurnAuthority.clear();
   completeManagedTurnOriginRevocation(
     revoked,
@@ -19377,9 +19378,14 @@ function bridgeApplyFingerprintSwitch(matched: string, reason: string, cutoffMs:
   }
   // The switch moved us onto another Claude session: rebind the fallback
   // tracker to it (seed always publishes, so the daemon drops whatever the
-  // previous session left behind) before folding this file's own events in.
+  // previous session left behind) before folding this file's events. The whole
+  // drain is folded so switch records beyond the bounded seed tail are still
+  // recovered; the live-proof floor (stronger of the mark cutoff and this CLI
+  // process start) keeps pre-floor history assistant models from falsely
+  // confirming a live post-spawn model. The floor persists in the tracker, so a
+  // later truncation offset-0 replay is gated too.
   seedModelFallbackFromTranscript();
-  observeModelFallbackEvents(matched, drained.events);
+  observeModelFallbackEvents(matched, drained.events, { liveFloorMs: cutoffMs });
   // Fold history into backgroundTaskTracker (and settle historical stops /
   // re-prove duration markers in backgroundAuthorityHold) BEFORE seeding
   // preexisting live tasks, so tasks that already stopped in history do not
@@ -19810,9 +19816,10 @@ function performRotationSwitch(newPath: string, cutoffMs: number, reason: string
     if (typeof fireClaudeRedriveEdge === 'function') fireClaudeRedriveEdge();
   }
   // Same as the fingerprint switch: rebind the fallback tracker to the Claude
-  // session we just rotated onto, then fold this file's own events in.
+  // session we just rotated onto, raise the live-proof floor, then fold the
+  // whole drain (switch records beyond the seed bound included).
   seedModelFallbackFromTranscript();
-  observeModelFallbackEvents(newPath, result.events);
+  observeModelFallbackEvents(newPath, result.events, { liveFloorMs: cutoffMs });
   // Background tasks survive /clear and report their stop into the NEW file,
   // possibly before this switch noticed it. Launches replayed from an older
   // CLI process are ignored by the tracker itself. Fold history first so
@@ -21595,9 +21602,15 @@ function maybeEmitStructuredRateLimit(events: readonly TranscriptEvent[]): void 
 function observeModelFallbackEvents(
   path: string | null | undefined,
   events: readonly TranscriptEvent[],
+  options?: { liveFloorMs?: number },
 ): void {
   if (lastInitConfig?.cliId !== 'claude-code') return;
-  if (!path || events.length === 0) return;
+  if (!path) return;
+  // Raise the persisted live-proof floor even for an empty batch: a switch with
+  // no drained events still establishes the boundary for later drains. It
+  // survives them, so a truncation-driven offset-0 re-read is gated too.
+  if (options?.liveFloorMs !== undefined) modelFallbackTracker.advanceLiveProofFloor(options.liveFloorMs);
+  if (events.length === 0) return;
   const claudeSessionId = sessionIdFromJsonlPath(path);
   if (!claudeSessionId) return;
   if (claudeSessionId !== modelFallbackTracker.boundClaudeSessionId) {
@@ -21646,7 +21659,15 @@ function reportModelFallbackObservation(
   } else if (rec === null) {
     log(`Claude model fallback cleared by the newest session switch record (session=${observed.claudeSessionId})`);
   }
-  send({ type: 'model_fallback', ...observed, ...(opts?.seeded ? { seeded: true } : {}) });
+  // Tag with the current CLI spawn generation so the daemon can correlate a
+  // live proof with a (possibly late-arriving) attestation for the same spawn.
+  const spawnGeneration = typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : undefined;
+  send({
+    type: 'model_fallback',
+    ...observed,
+    ...(opts?.seeded ? { seeded: true } : {}),
+    ...(spawnGeneration !== undefined ? { cliSpawnGeneration: spawnGeneration } : {}),
+  });
 }
 
 function performBridgeIngestAndScheduleQuietEmit(): void {
@@ -21658,9 +21679,19 @@ function performBridgeIngestAndScheduleQuietEmit(): void {
   }
 }
 
-function startBridgeWatcher(jsonlPath: string, opts?: { cliPid?: number; cliCwd?: string; mode?: 'baseline-existing' | 'fresh-empty'; dataDir?: string; liveCliStartedAtMs?: number }): void {
+function startBridgeWatcher(jsonlPath: string, opts?: { cliPid?: number; cliCwd?: string; mode?: 'baseline-existing' | 'fresh-empty'; dataDir?: string; liveCliStartedAtMs?: number; proofFloorMs?: number }): void {
   const attachJsonlPath = jsonlPath;
   bridgeLiveCliStartedAtMs = opts?.liveCliStartedAtMs;
+  // The live-proof floor must be the GENERATION/process boundary (spawn or the
+  // attested process start), NOT the watcher attach time: the CLI can write its
+  // first answer in the window between process start and our (later) attach,
+  // and using Date.now() at attach would wrongly reject that real first proof.
+  // Adopt leaves the floor unset because the pane's history is current.
+  if (lastInitConfig?.cliId === 'claude-code' && !lastInitConfig?.adoptMode
+    && typeof modelFallbackTracker !== 'undefined' && modelFallbackTracker
+    && typeof opts?.proofFloorMs === 'number') {
+    modelFallbackTracker.advanceLiveProofFloor(opts.proofFloorMs);
+  }
   bridgeJsonlPath = jsonlPath;
   bridgeJsonlDir = dirname(jsonlPath);
   bridgeCliPid = opts?.cliPid;
@@ -21770,6 +21801,7 @@ function stopBridgeWatcher(): void {
   if (typeof backgroundAuthorityHold !== 'undefined') backgroundAuthorityHold.reset();
   if (typeof legacyAgentAckPairer !== 'undefined') legacyAgentAckPairer.reset();
   if (typeof clearBackgroundHoldTimer === 'function') clearBackgroundHoldTimer();
+  if (typeof modelFallbackTracker !== 'undefined') modelFallbackTracker.reset();
   // This generation's transcript ends here. A turn whose stop_reason was read
   // but whose duration marker never came is final — settle it before the slate
   // is cleared below (an exit outside drainReliableTerminalBeforeInterrupt:
@@ -44928,6 +44960,16 @@ async function spawnCliBody(
   startupNativeInputSeen = false;
   claudeEffortNotBeforeMs = spawnStartedAtMs;
   claudeEffortObserver.reset();
+  // Every spawn is a new CLI generation. Not every respawn passes through
+  // killCli()/stopBridgeWatcher() (e.g. the retry after a crash-loop park), so
+  // reset the Claude model-fallback dedupe/live-proof state here too; otherwise
+  // a same-model first live turn after the bypassed respawn is deduped away and
+  // the stale fence never clears. startBridgeWatcher re-establishes the floor.
+  // The typeof guard keeps AST function harnesses that extract spawnCliBody
+  // without the module singleton in scope working (production always has it).
+  if (typeof modelFallbackTracker !== 'undefined' && modelFallbackTracker) {
+    modelFallbackTracker.reset();
+  }
   terminalEffortTracker.reset();
   terminalEffortPendingChoice = undefined;
   terminalEffortAwaitingClaudeChoice = undefined;
@@ -52899,6 +52941,10 @@ async function spawnCliBody(
       mode: effectiveResume ? 'baseline-existing' : 'fresh-empty',
       dataDir: bridgeClaudeDataDir,
       ...(liveCliStartedAtMs !== undefined ? { liveCliStartedAtMs } : {}),
+      // Precise generation boundary: the attested process start when known,
+      // otherwise the spawn mark (earlier than process exec, so the first
+      // post-spawn answer written before watcher attach is still admitted).
+      proofFloorMs: liveCliStartedAtMs ?? spawnStartedAtMs,
     });
   }
 
@@ -54761,6 +54807,7 @@ function killCli(opts: {
   if (typeof backgroundAuthorityHold !== 'undefined') backgroundAuthorityHold.reset();
   if (typeof legacyAgentAckPairer !== 'undefined') legacyAgentAckPairer.reset();
   if (typeof clearBackgroundHoldTimer === 'function') clearBackgroundHoldTimer();
+  if (typeof modelFallbackTracker !== 'undefined') modelFallbackTracker.reset();
   if (typeof promptReadyDisplacedTurns !== 'undefined') promptReadyDisplacedTurns.length = 0;
   activeTurnAuthority.clear();
   traexNativeContinuation.reset();
@@ -61859,6 +61906,12 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       if (!backend && crashDiagnosticStopped && lastInitConfig && !lastInitConfig.adoptMode) {
         log('Message received after crash-loop stop; retrying CLI start');
         destroyCrashDiagnosticTerminal('retry after message');
+        // This direct retry bypasses killCli(), so tear down the prior bridge
+        // watcher/tracker here; otherwise the old watcher survives and the
+        // startBridgeWatcher inside spawnCli installs a second one, and the
+        // old tracker's live-dedup state can swallow the new generation's
+        // first same-model proof.
+        stopBridgeWatcher();
         stopStuckDetector();
         tuiPromptBlocking = false;
         stopScreenUpdates();
