@@ -328,8 +328,16 @@ function readRawRollbackToken(root: string): { status: 'ok'; token?: string } | 
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
       return { status: 'unreadable' };
     }
-    const token = (parsed as Record<string, unknown>).__rollbackTx;
-    return { status: 'ok', token: typeof token === 'string' ? token : undefined };
+    const state = parsed as Record<string, unknown>;
+    // The property being absent is the legitimate uncommitted state. A present
+    // but malformed token (null/number/bool/array/object/empty string) is
+    // corruption and must fail closed rather than be read as "no token".
+    if (!Object.prototype.hasOwnProperty.call(state, '__rollbackTx')) {
+      return { status: 'ok', token: undefined };
+    }
+    const token = state.__rollbackTx;
+    if (typeof token !== 'string' || token.length === 0) return { status: 'unreadable' };
+    return { status: 'ok', token };
   } catch {
     return { status: 'unreadable' };
   }

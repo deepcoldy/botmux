@@ -703,6 +703,48 @@ describe('rollbackToSnapshot failure atomicity (full history, oldest target)', (
     expect(existsSync(join(root, 'skills.pre-rollback', `${name1}.md`))).toBe(true);
   });
 
+  it('fail-closes on a present but malformed __rollbackTx (null) distinct from an absent token', () => {
+    // Live currently holds B1; a backup holds stale OLD. State is a valid object
+    // with a committed A marker but a malformed null token.
+    setSkillOverrideBody(name1, 'B1');
+    const root = customizationsRoot();
+    mkdirSync(join(root, 'skills.pre-rollback'), { recursive: true });
+    writeFileSync(join(root, 'skills.pre-rollback', `${name1}.md`), 'OLD-BACKUP');
+    writeFileSync(join(root, 'state.json'), JSON.stringify({
+      schemaVersion: 1,
+      builtinSkills: { [name1]: { body: 'A1' } },
+      __rollbackTx: null,
+    }));
+    writeFileSync(join(root, 'skills-swap.json'), JSON.stringify({
+      tx: 'tx-malformed', targetId: 'snap_t', hadLive: true, phase: 'committed',
+    }));
+
+    expect(() => setPromptOverride('zh', 'ai.routing.intro', 'x')).toThrow(/skills_swap_state_unreadable/);
+    invalidateCustomizationCache();
+    // Fail-closed before any restore: live B1 is untouched and the stale backup
+    // / marker are preserved.
+    expect(readSkillOverrideBody(name1)).toBe('B1');
+    expect(existsSync(join(root, 'skills-swap.json'))).toBe(true);
+    expect(existsSync(join(root, 'skills.pre-rollback', `${name1}.md`))).toBe(true);
+  });
+
+  it('treats an absent __rollbackTx property as uncommitted (no false corruption)', () => {
+    // Valid object state without the token property: legitimate uncommitted shape.
+    setSkillOverrideBody(name1, 'B1');
+    const root = customizationsRoot();
+    mkdirSync(join(root, 'skills.pre-rollback'), { recursive: true });
+    writeFileSync(join(root, 'skills.pre-rollback', `${name1}.md`), 'B1');
+    writeFileSync(join(root, 'state.json'), JSON.stringify({ schemaVersion: 1 }));
+    writeFileSync(join(root, 'skills-swap.json'), JSON.stringify({
+      tx: 'tx-absent', targetId: 'snap_t', hadLive: true, phase: 'prepared',
+    }));
+    // backup exists -> restored from backup; no throw.
+    expect(() => setPromptOverride('zh', 'ai.routing.intro', 'ok')).not.toThrow();
+    invalidateCustomizationCache();
+    expect(readSkillOverrideBody(name1)).toBe('B1');
+    expect(existsSync(join(root, 'skills-swap.json'))).toBe(false);
+  });
+
   it('does not clear the marker when the committed backup cannot be removed', () => {
     // A committed transaction (state token matches marker) with a stale backup
     // whose removal fails once.
