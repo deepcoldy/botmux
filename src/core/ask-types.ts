@@ -144,7 +144,7 @@ export type AskResult =
        *  worker or turn that asked changed before the answer was returned, so
        *  the answer is not applied. */
       failureCode?: 'card_delivery_failed' | 'claimant_gone' | 'answer_undelivered' | 'cli_resolved' | 'execution_ended'
-        | 'permission_origin_changed';
+        | 'permission_origin_changed' | 'click_only_card_not_interactive';
       cliOutcome?: CliPermissionOutcome;
       selected: null;
       by: null;
@@ -154,7 +154,7 @@ export type AskResult =
 
 const ASK_FAILURE_CODES: ReadonlySet<string> = new Set([
   'card_delivery_failed', 'claimant_gone', 'answer_undelivered', 'cli_resolved', 'execution_ended',
-  'permission_origin_changed',
+  'permission_origin_changed', 'click_only_card_not_interactive',
 ]);
 function askNullableStringArray(value: unknown, questionCount?: number): boolean {
   return value === undefined || (Array.isArray(value) && value.every(item => item === null || typeof item === 'string')
@@ -445,15 +445,23 @@ export interface AskCardDispatcher {
  */
 export class AskDispatchError extends Error {
   readonly retryable: boolean;
+  /** Stable machine-readable reason (e.g. `click_only_card_not_interactive`),
+   *  propagated to the terminal AskResult failureCode for callers that can act. */
+  readonly code?: string;
   /** The dispatcher released this pending send because the broker settled the
    *  ask (its `onSettle` ran). Nothing is waiting on the card any more, so the
    *  broker does not record it as a delivery failure. Only the native gateway
    *  dispatcher sets this; every other failure is reported as before. */
   readonly releasedBySettle: boolean;
-  constructor(message: string, retryable: boolean, options: { releasedBySettle?: boolean } = {}) {
+  constructor(
+    message: string,
+    retryable: boolean,
+    options: { releasedBySettle?: boolean; code?: string } = {},
+  ) {
     super(message);
     this.name = 'AskDispatchError';
     this.retryable = retryable;
+    this.code = options.code;
     this.releasedBySettle = options.releasedBySettle === true;
   }
 }

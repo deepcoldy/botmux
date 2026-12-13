@@ -22599,30 +22599,6 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     ...(mentionedOpenId ? { mentionedOpenId } : {}),
   };
 
-  if (noTextReply) {
-    // Fail fast instead of posting a click-only ask the card renderer degrades to
-    // a control-free list (oversized question/option set): text replies are then
-    // rejected and the card is unanswerable. Uses the same renderer as the daemon.
-    const { askClickOnlyCardInteractive } = await import('./im/lark/ask-card.js');
-    // Mirror the questions the body above sends (questions-file, explicit
-    // questions[], or the legacy options+prompt normalized by the daemon).
-    const guardQuestions: import('./core/ask-types.js').AskQuestion[] | undefined = questions
-      ?? ((multiSelect || disableCustom)
-        ? [{ prompt, options: options ?? [], multiSelect, ...(disableCustom ? { allowCustom: false as const } : {}) }]
-        : options
-          ? [{ prompt, options, multiSelect: false }]
-          : undefined);
-    if (guardQuestions && !askClickOnlyCardInteractive({
-      larkAppId: body.larkAppId as string,
-      chatId: body.chatId as string,
-      originKind: 'explicit',
-      questions: guardQuestions,
-    })) {
-      console.error('botmux ask: --no-text-reply 要求卡片保留可点选控件；当前题目或选项过多，卡片会降级成没有按钮的纯列表。请减少题目/选项，或去掉 --no-text-reply 以允许在话题里文字作答。');
-      process.exit(2);
-    }
-  }
-
   const protectAskWait = () => {
     console.error('botmux ask: 正在等待真人回答；Ctrl-C 不取消确认，请等待回答或正常超时。');
   };
@@ -22786,6 +22762,10 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
       console.error(`botmux ask: 超时（${timeoutMs / 1000}s），无回复`);
       process.exit(124);
     case 'invalidated':
+      if (result.failureCode === 'click_only_card_not_interactive') {
+        console.error('botmux ask: --no-text-reply 的题目/选项过多，卡片无法保留可点选控件（会降级成无按钮列表）。请减少题目或选项，或去掉 --no-text-reply 允许在话题里文字作答。');
+        process.exit(2);
+      }
       console.error(`botmux ask: 已失效 (${result.reason})`);
       process.exit(3);
   }

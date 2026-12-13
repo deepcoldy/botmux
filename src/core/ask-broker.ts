@@ -730,9 +730,12 @@ function sendCardForAsk(ask: InternalPending): void {
         logger.warn?.(
           `ask-broker: ${ask.askId} card dispatch failed (${retryable ? 'transient, retries exhausted' : 'not retryable'}): ${msg}`,
         );
+        const dispatchCode = err instanceof AskDispatchError && err.code === 'click_only_card_not_interactive'
+          ? 'click_only_card_not_interactive'
+          : 'card_delivery_failed';
         settle(ask.askId, {
           kind: 'invalidated', reason: `card dispatch failed: ${msg}`,
-          failureCode: 'card_delivery_failed',
+          failureCode: dispatchCode,
           selected: null, by: null, comment: null, timedOut: false,
         });
         return;

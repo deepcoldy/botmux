@@ -7,7 +7,6 @@ import { join } from 'node:path';
 import type {
   AskCardDispatcher,
   AskClickOutcome,
-  AskQuestion,
   AskResult,
   PendingAsk,
 } from '../../core/ask-types.js';
@@ -138,6 +137,20 @@ export function createLarkAskCardDispatcher(
         }
       }
       const { json: cardJson, promptTruncated, descriptionsTruncated, fits } = renderAskCard(ask);
+      // Authoritative dead-card guard: a click-only ask (thread text is rejected)
+      // must ship with real answer controls. At the size limit the renderer falls
+      // back to a markdown-only list; sending that would leave a card nobody can
+      // answer. Check the ACTUAL rendered card here (not a synthetic pre-render —
+      // the wire budget depends on chat id / uuid / mention / envelope and flips
+      // borderline cases). Throw before any attachment or send so no dead card is
+      // posted; the broker invalidates the ask and the CLI reports the reason.
+      if (ask.allowTextReply === false && !askCardBodyHasControls(cardJson)) {
+        throw new AskDispatchError(
+          'this click-only confirmation is too large to render clickable options; reduce the questions/options or allow text replies (remove --no-text-reply)',
+          false,
+          { code: CLICK_ONLY_CARD_NOT_INTERACTIVE },
+        );
+      }
       if (ask.literalPrompt && (promptTruncated || descriptionsTruncated || !fits)) {
         throw new AskDispatchError('Exact-intent confirmation cannot be shortened', false);
       }
@@ -671,40 +684,19 @@ function countAskInteractiveNodes(node: unknown): number {
 
 /** Whether a rendered card JSON still contains at least one answer control.
  *  The size fallback (`density === 'list'`) renders markdown only, so this is
- *  the ground-truth test for a click-only ask that can actually be answered. */
+ *  the ground-truth test that a click-only ask can actually be answered. It is
+ *  applied to the REAL rendered card in the dispatcher — a synthetic pre-render
+ *  cannot reproduce the wire byte budget (chat id / uuid / mention / envelope),
+ *  which flips borderline cases in both directions. */
 export function askCardBodyHasControls(json: string): boolean {
   let card: { body?: { elements?: unknown } } | undefined;
   try { card = JSON.parse(json) as typeof card; } catch { return false; }
   return countAskInteractiveNodes(card?.body?.elements) > 0;
 }
 
-/** Pre-dispatch viability gate for `allowTextReply: false` asks: the real
- *  renderer must produce controls, otherwise the card degrades to a control-free
- *  list and thread text is rejected — an unanswerable dead card. Pure and
- *  deterministic; reuses `renderAskCard` so the threshold cannot drift. */
-export function askClickOnlyCardInteractive(input: {
-  larkAppId?: string;
-  chatId?: string;
-  deliveryTarget?: PendingAsk['deliveryTarget'];
-  originKind?: string;
-  questions: AskQuestion[];
-}): boolean {
-  const synthetic = {
-    askId: 'click-only-capacity-check',
-    nonce: 'capacity-check',
-    larkAppId: input.larkAppId ?? 'cli_capacity_check',
-    chatId: input.chatId ?? 'oc_capacity_check',
-    rootMessageId: null,
-    sessionId: 'capacity-check',
-    originKind: input.originKind ?? 'explicit',
-    questions: input.questions,
-    createdAt: 0,
-    deadlineAt: 0,
-    settled: false,
-    ...(input.deliveryTarget ? { deliveryTarget: input.deliveryTarget } : {}),
-  } as unknown as PendingAsk;
-  return askCardBodyHasControls(renderAskCard(synthetic).json);
-}
+/** Stable failure code for a click-only ask whose real card lost all controls
+ *  to the size fallback. Surfaced via AskResult.failureCode to the CLI. */
+export const CLICK_ONLY_CARD_NOT_INTERACTIVE = 'click_only_card_not_interactive';
 
 /** 二分出 `renderAt(cap)` 仍放得进预算的最大 cap（渲染体积随 cap 单调不减）。 */
 function largestFitting(lo: number, hi: number, renderAt: (cap: number) => string, fits: (json: string) => boolean): string | undefined {
@@ -790,8 +782,8 @@ function renderAskCardWithCap(
     header = pendingHeader(ask, locale, 'text_reply');
     if (mention) elements.push({ tag: 'markdown', content: mention });
     // A click-only ask that reached the list fallback has no controls and text
-    // replies are rejected: never tell the reader to answer in chat. Intake
-    // validation (askClickOnlyCardInteractive) normally rejects this before send.
+    // replies are rejected: never tell the reader to answer in chat. The
+    // dispatcher's post-render control gate rejects this card before send.
     const listHint = ask.allowTextReply === false
       ? ''
       : ask.deliveryTarget || isNativeAsyncAskOrigin(ask.originKind)

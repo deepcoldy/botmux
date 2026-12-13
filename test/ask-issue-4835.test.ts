@@ -34,12 +34,15 @@ import {
   submitCustomReply,
 } from '../src/core/ask-broker.js';
 import { createAskPersistStore } from '../src/core/ask-persist-store.js';
+import { AskDispatchError } from '../src/core/ask-types.js';
 import type { AskQuestion, AskResult, PendingAsk } from '../src/core/ask-types.js';
 import { setBotLookup, setDefaultLocale, t } from '../src/i18n/index.js';
 import {
   ASK_SELECT_ACTION,
-  askClickOnlyCardInteractive,
+  CLICK_ONLY_CARD_NOT_INTERACTIVE,
+  askCardBodyHasControls,
   buildAskCard,
+  createLarkAskCardDispatcher,
   handleAskCardAction,
 } from '../src/im/lark/ask-card.js';
 import {
@@ -755,28 +758,114 @@ describe('Part 4: click-only asks (allowTextReply: false / --no-text-reply)', ()
 // ---------------------------------------------------------------------------
 // 5. Oversized click-only asks must be rejected before a control-free dead card
 // ---------------------------------------------------------------------------
-describe('Part 5: click-only capacity gate (P2 dead-card guard)', () => {
-  function choiceQuestions(qCount: number, oCount: number): AskQuestion[] {
+describe('Part 5: click-only capacity gate on the REAL rendered card (P2 dead-card guard)', () => {
+  function choiceQuestions(qCount: number, oCount: number, labelLength = 4): AskQuestion[] {
     return Array.from({ length: qCount }, (_, qi) => ({
       prompt: `问题 ${qi + 1}：请选择第 ${qi + 1} 项`,
       multiSelect: false,
       allowCustom: false,
-      options: Array.from({ length: oCount }, (_, oi) => ({ key: `q${qi}o${oi}`, label: `选项 ${oi + 1}` })),
+      options: Array.from({ length: oCount }, (_, oi) => ({
+        key: `q${qi}o${oi}`,
+        label: `选项${oi + 1}`.padEnd(labelLength, '甲').slice(0, labelLength),
+      })),
     }));
   }
 
+  /** Drive the real Lark dispatcher with transport mocks and return the
+   *  interactive card it actually sent (or the rejection + send count). */
+  async function dispatchClickOnly(questions: AskQuestion[], opts: { chatId?: string; mention?: boolean } = {}) {
+    let cardJson = '';
+    let sendCalls = 0;
+    const transport = {
+      sendMessage: async (_app: string, _chat: string, content: unknown, msgType?: string) => {
+        sendCalls += 1;
+        if (msgType === 'interactive') cardJson = String(content);
+        return { messageId: 'om_sent' };
+      },
+      replyMessage: async (_app: string, _root: string, content: unknown, msgType?: string) => {
+        sendCalls += 1;
+        if (msgType === 'interactive') cardJson = String(content);
+        return { messageId: 'om_sent' };
+      },
+      sendUserMessage: async () => ({ messageId: 'om_sent' }),
+      uploadFile: async () => 'file_key',
+    };
+    const ask = makePending({
+      questions,
+      allowTextReply: false,
+      // Realistic long app-scoped chat id + the verified mention/answerer that
+      // add wire bytes the synthetic pre-render used to omit.
+      chatId: opts.chatId ?? 'oc_536129201a8ee150e21c20790695ebe7',
+      answererOpenId: 'ou_alice_4835',
+      ...(opts.mention === false ? {} : { mentionedOpenId: 'ou_alice_4835' }),
+      dispatchUuid: `ask-${'a'.repeat(40)}`,
+    });
+    const dispatcher = createLarkAskCardDispatcher(transport as any);
+    let error: unknown;
+    try {
+      await dispatcher.send(ask);
+    } catch (err) {
+      error = err;
+    }
+    return { error, sendCalls, cardJson, controls: cardJson ? askCardBodyHasControls(cardJson) : false };
+  }
+
+  it('rejects the huge-label card (Kimi R3 case A) and never sends a control-free card', async () => {
+    const huge = '甲'.repeat(4721);
+    const questions: AskQuestion[] = [{
+      prompt: '确认执行发布吗？', multiSelect: false, allowCustom: false,
+      options: [{ key: 'a', label: huge }, { key: 'b', label: '乙'.repeat(4721) }],
+    }];
+    const out = await dispatchClickOnly(questions);
+    expect(out.error).toBeDefined();
+    expect((out.error as { code?: string }).code).toBe(CLICK_ONLY_CARD_NOT_INTERACTIVE);
+    expect(out.sendCalls).toBe(0);
+    expect(out.cardJson).toBe('');
+  });
+
+  it('sends a normal small click-only card with controls', async () => {
+    const out = await dispatchClickOnly(choiceQuestions(1, 2));
+    expect(out.error).toBeUndefined();
+    expect(out.sendCalls).toBeGreaterThan(0);
+    expect(out.controls).toBe(true);
+  });
+
   it.each([
-    [40, 10, false],
-    [20, 10, false],
-    [10, 10, true],
-    [5, 10, true],
-    [1, 10, true],
-    [1, 2, true],
-    [3, 4, true],
-  ])('capacity predicate Q=%s O=%s → interactive=%s', (q, o, expected) => {
-    expect(askClickOnlyCardInteractive({
-      larkAppId: 'cli_4835', chatId: 'oc_4835', questions: choiceQuestions(q, o),
-    })).toBe(expected);
+    [40, 10, 4],
+    [20, 10, 4],
+    [10, 10, 4],
+    [5, 10, 476],
+    [5, 10, 4],
+    [1, 10, 476],
+    [3, 4, 4],
+  ])('invariant Q=%s O=%s labelLen=%s: never send a control-free click-only card', async (q, o, len) => {
+    const out = await dispatchClickOnly(choiceQuestions(q, o, len));
+    if (out.error) {
+      // Rejected exactly by the control gate, before any transport call.
+      expect((out.error as { code?: string }).code).toBe(CLICK_ONLY_CARD_NOT_INTERACTIVE);
+      expect(out.sendCalls).toBe(0);
+    } else {
+      // Resolved send must carry real controls.
+      expect(out.controls).toBe(true);
+    }
+  });
+
+  it('propagates the gate code through the broker as AskResult.failureCode', async () => {
+    setCanTalkChecker(() => true);
+    setCardDispatcher({
+      async send() {
+        throw new AskDispatchError('click-only card has no controls', false, {
+          code: CLICK_ONLY_CARD_NOT_INTERACTIVE,
+        });
+      },
+    });
+    const result = await registerAsk({
+      larkAppId: 'cli_4835', chatId: 'oc_4835', rootMessageId: 'om_root', sessionId: 'sess_code',
+      originKind: 'explicit', allowTextReply: false, timeoutMs: 30_000,
+      questions: choiceQuestions(2, 2),
+    });
+    expect(result.kind).toBe('invalidated');
+    expect((result as { failureCode?: string }).failureCode).toBe(CLICK_ONLY_CARD_NOT_INTERACTIVE);
   });
 
   it('an oversized click-only card renders no chat-reply hint in the list fallback', () => {
@@ -788,23 +877,11 @@ describe('Part 5: click-only capacity gate (P2 dead-card guard)', () => {
     // The list fallback must not instruct a text reply that the broker rejects.
     expect(json).not.toContain('请直接在对话里回复你的答案');
     expect(json).not.toContain('reply with your answer in the chat');
-    // It is still a valid card, just a list; the intake gate is what blocks it.
+    // It is still a valid card, just a list; the dispatcher gate blocks it.
     expect(json).toContain('问题 20');
   });
 
-  it('CLI rejects an oversized --no-text-reply questions-file with exit 2 before posting', async () => {
-    const dataDir = makeTempDir('botmux-4835-capacity-');
-    const file = join(dataDir, 'many.json');
-    writeFileSync(file, JSON.stringify(choiceQuestions(20, 10)));
-    const cli = await runAskCli(dataDir, [
-      'ask', 'buttons', '--questions-file', file, '--no-text-reply',
-    ]);
-    expect(cli.status).toBe(2);
-    expect(cli.stderr).toContain('--no-text-reply');
-    expect(cli.stderr).toMatch(/纯列表|可点选控件/);
-  }, 30_000);
-
-  it('CLI still accepts a small --no-text-reply questions-file', async () => {
+  it('CLI still accepts a small --no-text-reply questions-file end to end', async () => {
     const dataDir = makeTempDir('botmux-4835-capacity-ok-');
     const file = join(dataDir, 'small.json');
     writeFileSync(file, JSON.stringify(choiceQuestions(1, 2)));
@@ -831,6 +908,46 @@ describe('Part 5: click-only capacity gate (P2 dead-card guard)', () => {
       ]);
       expect(cli.status).toBe(0);
       expect(JSON.parse(cli.stdout).answers).toEqual([['a']]);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }, 30_000);
+  it('CLI maps the gate failureCode to a actionable exit 2', async () => {
+    const dataDir = makeTempDir('botmux-4835-cli-code-');
+    const server = createServer(async (req, res) => {
+      try {
+        if (!isAskRoute(req)) { req.resume(); res.writeHead(404).end(); return; }
+        const raw = await readRequestBodyJson<Record<string, unknown>>(req, { strict: true });
+        if (raw?.acknowledge === true) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          kind: 'invalidated',
+          reason: 'card dispatch failed: click-only confirmation is too large',
+          failureCode: CLICK_ONLY_CARD_NOT_INTERACTIVE,
+          selected: null, by: null, comment: null, timedOut: false,
+        }));
+      } catch {
+        res.writeHead(500).end();
+      }
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const registry = join(dataDir, 'dashboard-daemons');
+      mkdirSync(registry, { recursive: true });
+      writeFileSync(
+        join(registry, 'cli_4835.json'),
+        JSON.stringify({ larkAppId: 'cli_4835', ipcPort: (server.address() as AddressInfo).port, lastHeartbeat: Date.now() }),
+      );
+      const cli = await runAskCli(dataDir, [
+        'ask', 'buttons', '--options', 'a=A,b=B', '--no-text-reply', 'Too many?',
+      ]);
+      expect(cli.status).toBe(2);
+      expect(cli.stderr).toContain('--no-text-reply');
+      expect(cli.stderr).toMatch(/减少题目或选项|可点选控件/);
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }

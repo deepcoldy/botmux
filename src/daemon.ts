@@ -1566,7 +1566,7 @@ import { shouldReturnAskStartupNotReady, isNativeAsyncAskOrigin, NATIVE_STANDALO
 import { isHookPermissionAsk } from './core/ask-hook/types.js';
 import { getHookAdapter } from './core/ask-hook/registry.js';
 import { computeCocoPickerKeys } from './core/coco-picker-keys.js';
-import { askClickOnlyCardInteractive, createLarkAskCardDispatcher } from './im/lark/ask-card.js';
+import { createLarkAskCardDispatcher } from './im/lark/ask-card.js';
 import { replyCardAskTarget } from './core/turn-reply-ask.js';
 import { normalizeVcMeetingEvents } from './vc-agent/normalizer.js';
 import {
@@ -14447,18 +14447,6 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
   }
   const managedExplicit = askInput.originKind === 'explicit' && !!askInput.requestId && !!askSession;
   const explicitInput = { ...askInput, originKind: 'host_explicit', requestId: askInput.requestId! };
-  // Click-only asks must stay answerable from the card: an oversized question
-  // set degrades to a control-free list, while allowTextReply:false rejects the
-  // text fallback → dead card. Reject before registration/dispatch (P2 guard).
-  if (boundAsk.allowTextReply === false && !askClickOnlyCardInteractive({
-    larkAppId: boundAsk.larkAppId,
-    chatId: boundAsk.chatId,
-    deliveryTarget: askInput.deliveryTarget,
-    originKind: boundAsk.originKind,
-    questions: boundAsk.questions,
-  })) {
-    return jsonRes(res, 400, { ok: false, error: 'click_only_card_not_interactive' });
-  }
   if (body.acknowledge === true) {
     if (!managedExplicit) return jsonRes(res, 400, { error: 'invalid_acknowledgement' });
     const result = explicitAskContinuation.acknowledge(explicitInput, receipt => {
