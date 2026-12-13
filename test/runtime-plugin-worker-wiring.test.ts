@@ -11,7 +11,9 @@ describe('runtime plugin persistent-pane wiring', () => {
   // openPinnedSessionsDir 必须在打开后用同一 lstat 快照的 dev/ino 校验生产 fd；
   // 删掉这行调用后，直接 helper 单测仍会全绿，但真实 A→B 替换会让 fd-pin 落到 B。
   it('verifies the pinned directory fd identity against the lstat snapshot in production', () => {
-    const fnStart = agentRuntime.indexOf('function openPinnedSessionsDir(');
+    // The generic pin implementation carries the identity guard; the sessions
+    // and tombstone roots both delegate to it.
+    const fnStart = agentRuntime.indexOf('function openPinnedDataDir(');
     expect(fnStart).toBeGreaterThan(-1);
     const fnBody = agentRuntime.slice(fnStart, fnStart + 2600);
     expect(fnBody).toMatch(/verifyPinnedDirIdentity\(\s*fd\s*,\s*\{\s*dev:\s*st\.dev\s*,\s*ino:\s*st\.ino\s*\}\s*\)/);
@@ -19,6 +21,9 @@ describe('runtime plugin persistent-pane wiring', () => {
     const guardCall = fnBody.indexOf('verifyPinnedDirIdentity(');
     const afterCall = fnBody.slice(guardCall, guardCall + 400);
     expect(afterCall).toContain('closeSync(fd)');
+    // Both roots use the guarded generic pin.
+    expect(agentRuntime).toContain("openPinnedDataDir(dataDir, 'sessions', create)");
+    expect(agentRuntime).toContain("openPinnedDataDir(dataDir, RUNTIME_PLUGIN_RETIREMENT_DIR,");
   });
 
   // 源码结构护栏(K2)：指纹冷启动判定本身有行为测试（agent-runtime.test.ts），但「判定为

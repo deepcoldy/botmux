@@ -47276,7 +47276,10 @@ async function spawnCliBody(
       // Throws unless the exact selected target is probed missing; only then is
       // the pane gone and the tombstone safe to clear.
       retireSelectedPersistentPane(persistentSessionName, `[runtime-plugin] refusing to start session ${cfg.sessionId}`);
-      clearRuntimePluginRetirementTombstone(config.session.dataDir, cfg.sessionId);
+      // Pane confirmed missing; best-effort clear of the isolation marker. A
+      // failure here only leaves an extra forced cold start next time.
+      try { clearRuntimePluginRetirementTombstone(config.session.dataDir, cfg.sessionId); }
+      catch (clearErr) { log(`WARN could not clear plugin retirement tombstone: ${(clearErr as Error)?.message ?? clearErr}`); }
     }
   }
   if (willReattachPersistent && persistentSessionName && effectiveBackendType !== 'pty') {
@@ -51716,16 +51719,22 @@ async function spawnCliBody(
           // Persist durable isolation evidence OUTSIDE the swappable sessions
           // root so the reattach gate keeps forcing cold until the exact target
           // is probed missing, even after the operator repairs the root.
+          let tombstoneRecorded = false;
           try {
             writeRuntimePluginRetirementTombstone(config.session.dataDir, cfg.sessionId, {
               reason: (stampErr as Error)?.message ?? String(stampErr),
               backendType: effectiveBackendType,
             });
+            tombstoneRecorded = true;
           } catch (tombErr) {
             log(`ERROR could not persist plugin retirement tombstone: ${(tombErr as Error)?.message ?? tombErr}`);
           }
+          // Never claim the tombstone was recorded when the write failed.
+          const evidence = tombstoneRecorded
+            ? 'a retirement tombstone was recorded outside the sessions root'
+            : 'WARNING: the retirement tombstone could not be persisted; the session needs manual inspection';
           throw new Error(
-            `Runtime plugin stamp finalize failed (${(stampErr as Error)?.message ?? stampErr}) and the fresh ${effectiveBackendType} pane could not be confirmed retired; a retirement tombstone was recorded`,
+            `Runtime plugin stamp finalize failed (${(stampErr as Error)?.message ?? stampErr}) and the fresh ${effectiveBackendType} pane could not be confirmed retired; ${evidence}`,
           );
         }
         throw stampErr;

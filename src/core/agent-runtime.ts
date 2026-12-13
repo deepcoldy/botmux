@@ -450,13 +450,18 @@ function stampLeafName(sessionId: string): string {
  *   inside, so it must not be misread as a stable legacy "no stamp". Only a
  *   leaf ENOENT after a successful pin of a real directory is genuine absent.
  */
-type PinnedSessionsDir =
+type PinnedDataDir =
   | { kind: 'ok'; fd: number; base: string }
   | { kind: 'unsafe-root' }
   | { kind: 'missing' };
 
-function openPinnedSessionsDir(dataDir: string, create: boolean): PinnedSessionsDir {
-  const dir = join(dataDir, 'sessions');
+/**
+ * Pin `<dataDir>/<dirName>` as a real directory inode before any leaf op.
+ * Shared by the `sessions` stamp root and the sibling retirement-tombstone
+ * root so both get the same symlink/identity containment guarantees.
+ */
+function openPinnedDataDir(dataDir: string, dirName: string, create: boolean): PinnedDataDir {
+  const dir = join(dataDir, dirName);
   let st: ReturnType<typeof lstatSync>;
   try {
     st = lstatSync(dir, { bigint: true });
@@ -489,6 +494,12 @@ function openPinnedSessionsDir(dataDir: string, create: boolean): PinnedSessions
   }
   const base = existsSync('/proc/self/fd') ? join('/proc/self/fd', String(fd)) : dir;
   return { kind: 'ok', fd, base };
+}
+
+type PinnedSessionsDir = PinnedDataDir;
+
+function openPinnedSessionsDir(dataDir: string, create: boolean): PinnedSessionsDir {
+  return openPinnedDataDir(dataDir, 'sessions', create);
 }
 
 /** Require an opened directory fd to be the same device/inode as a prior stat. */
@@ -747,9 +758,9 @@ export function writeRuntimePluginStamp(
  */
 const RUNTIME_PLUGIN_RETIREMENT_DIR = 'runtime-plugin-retirement';
 
-function runtimePluginRetirementPath(dataDir: string, sessionId: string): string {
+function runtimePluginRetirementLeaf(sessionId: string): string {
   assertSafeSessionSegment(sessionId);
-  return join(dataDir, RUNTIME_PLUGIN_RETIREMENT_DIR, `${sessionId}.json`);
+  return `${sessionId}.json`;
 }
 
 export function writeRuntimePluginRetirementTombstone(
@@ -757,28 +768,78 @@ export function writeRuntimePluginRetirementTombstone(
   sessionId: string,
   detail: { reason: string; backendType?: string },
 ): void {
-  const path = runtimePluginRetirementPath(dataDir, sessionId);
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  writeFileAtomic0600(path, JSON.stringify({
-    sessionId,
-    reason: detail.reason,
-    backendType: detail.backendType,
-    createdAt: new Date().toISOString(),
-  }));
-}
-
-export function readRuntimePluginRetirementTombstone(dataDir: string, sessionId: string): boolean {
+  const leaf = runtimePluginRetirementLeaf(sessionId);
+  // Pin/create the retirement parent as a REAL directory. A symlink/non-dir
+  // parent must make this throw rather than write through it (the worker then
+  // honestly reports that no durable evidence was recorded).
+  const dir = openPinnedDataDir(dataDir, RUNTIME_PLUGIN_RETIREMENT_DIR, true);
+  if (dir.kind !== 'ok') {
+    throw new Error('runtime plugin retirement directory is not a real directory');
+  }
   try {
-    return existsSync(runtimePluginRetirementPath(dataDir, sessionId));
-  } catch {
-    return false;
+    writePinnedAtomic(dir.base, leaf, JSON.stringify({
+      sessionId,
+      reason: detail.reason,
+      backendType: detail.backendType,
+      createdAt: new Date().toISOString(),
+    }));
+  } finally {
+    try { closeSync(dir.fd); } catch { /* best effort */ }
   }
 }
 
-export function clearRuntimePluginRetirementTombstone(dataDir: string, sessionId: string): void {
+/**
+ * Whether a retirement tombstone is active. FAIL-CLOSED: a missing retirement
+ * directory (the normal never-failed state) means no tombstone; but an
+ * unsafe/dangling parent, a stat/open error, or an unexpected leaf type means
+ * absence cannot be proven, so return true to keep forcing a cold start.
+ */
+export function readRuntimePluginRetirementTombstone(dataDir: string, sessionId: string): boolean {
   try {
-    rmSync(runtimePluginRetirementPath(dataDir, sessionId), { force: true });
-  } catch { /* best effort */ }
+    const leaf = runtimePluginRetirementLeaf(sessionId);
+    let dir: PinnedDataDir;
+    try {
+      dir = openPinnedDataDir(dataDir, RUNTIME_PLUGIN_RETIREMENT_DIR, false);
+    } catch {
+      return true;
+    }
+    if (dir.kind === 'missing') return false;
+    if (dir.kind !== 'ok') return true;
+    try {
+      try {
+        lstatSync(join(dir.base, leaf));
+        return true; // any leaf (regular/symlink) is an active marker
+      } catch (error) {
+        return (error as NodeJS.ErrnoException)?.code !== 'ENOENT';
+      }
+    } finally {
+      try { closeSync(dir.fd); } catch { /* best effort */ }
+    }
+  } catch {
+    // Invalid id / any unexpected failure: cannot prove absence → cold start.
+    return true;
+  }
+}
+
+/**
+ * Remove the tombstone only through a pinned REAL parent and the safe leaf
+ * deleter (a symlink leaf is unlinked, never followed). An unsafe/missing parent
+ * is skipped rather than deleted through, preserving the isolation evidence.
+ */
+export function clearRuntimePluginRetirementTombstone(dataDir: string, sessionId: string): void {
+  const leaf = runtimePluginRetirementLeaf(sessionId);
+  let dir: PinnedDataDir;
+  try {
+    dir = openPinnedDataDir(dataDir, RUNTIME_PLUGIN_RETIREMENT_DIR, false);
+  } catch {
+    return;
+  }
+  if (dir.kind !== 'ok') return; // missing: nothing; unsafe-root: preserve evidence
+  try {
+    removePinnedLeaf(dir.base, leaf);
+  } finally {
+    try { closeSync(dir.fd); } catch { /* best effort */ }
+  }
 }
 
 /**

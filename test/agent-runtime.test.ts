@@ -679,7 +679,38 @@ describe('runtime plugin persistent-pane stamp', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'agent-runtime-tomb-id-'));
     roots.push(dataDir);
     expect(() => writeRuntimePluginRetirementTombstone(dataDir, '../evil', { reason: 'x' })).toThrow(/Invalid runtime plugin stamp session id/);
-    expect(readRuntimePluginRetirementTombstone(dataDir, '../evil')).toBe(false);
+    // An unresolvable/invalid id cannot prove absence → fail closed.
+    expect(readRuntimePluginRetirementTombstone(dataDir, '../evil')).toBe(true);
+  });
+
+  it('never clears or writes through a symlinked retirement parent and reads it as pending', () => {
+    // Review 6319230933 P2-1/P2-2: the retirement dir itself can be swapped
+    // to an outside symlink. Clear must not delete the external canary; read
+    // must force cold (not report "no tombstone"); write must throw.
+    const root = mkdtempSync(join(tmpdir(), 'agent-runtime-tomb-sym-'));
+    roots.push(root);
+    const dataDir = join(root, 'data');
+    const outside = join(root, 'outside');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    symlinkSync(outside, join(dataDir, 'runtime-plugin-retirement'));
+    const canary = join(outside, 's1.json');
+    writeFileSync(canary, 'CANARY');
+
+    // Read: dangling/redirected parent is unconfirmable → active.
+    expect(readRuntimePluginRetirementTombstone(dataDir, 's1')).toBe(true);
+    // Write through the link is rejected (no false "recorded").
+    expect(() => writeRuntimePluginRetirementTombstone(dataDir, 's1', { reason: 'x' })).toThrow(/not a real directory/);
+    expect(existsSync(canary)).toBe(true);
+    // Clear must skip (not follow the link) and preserve the external canary.
+    expect(() => clearRuntimePluginRetirementTombstone(dataDir, 's1')).not.toThrow();
+    expect(existsSync(canary)).toBe(true);
+    expect(readFileSync(canary, 'utf8')).toBe('CANARY');
+
+    // A DANGLING retirement symlink is likewise read as pending (fail closed).
+    rmSync(join(dataDir, 'runtime-plugin-retirement'), { force: true });
+    symlinkSync(join(root, 'missing-target'), join(dataDir, 'runtime-plugin-retirement'));
+    expect(readRuntimePluginRetirementTombstone(dataDir, 's1')).toBe(true);
   });
 
   it('rejects a real-directory A→B replacement via dev/ino identity (directory-replace)', () => {
