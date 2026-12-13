@@ -178,6 +178,53 @@ describe('oncall-trace-scrub #4810 boundaries', () => {
       expect(scrubTraceArtifactText('I like cookies and cookie dough; consider inside session_count'))
         .toBe('I like cookies and cookie dough; consider inside session_count');
     });
+
+    it('covers separator variants, suffixed classic-ASP names, and leading-underscore keys', () => {
+      // Separators/case variants of the compact prefixed stems normalize to a
+      // stem segment plus an `id` segment.
+      const variantKeys = [
+        'jsession_id', 'JSESSION_ID', 'jsession-id', 'jsession.id', 'Jsession_Id',
+        'phpsess_id', 'PHPSESS_ID', 'phpsess-id', 'phpsess.id',
+        'aspsession_id', 'ASPSESSION_ID', 'aspsession-id',
+        // Classic ASP wire cookie name: `ASPSESSIONID` plus a short random suffix.
+        'ASPSESSIONIDQSTQBSCD', 'ASPSESSIONIDASDCDRDD', 'aspsessionidqstqbscd',
+        // Leading underscore is a legal key start the assignment scanner must reach.
+        '_session_id', '_jsessionid', '_api_key', '_token', '_password',
+      ];
+      for (const key of variantKeys) {
+        expect(isTraceSecretKey(key), `expected secret key: ${key}`).toBe(true);
+      }
+
+      // Exact-stem matching must not classify near-miss ordinary identifiers.
+      const nearMissKeys = [
+        'jsessionTimeout', 'jsessionName', 'myjsession', 'phpsessional', 'phpsession',
+        'aspsessionally', 'sessionalId', 'sessional_id', 'obsession_id', 'assess_id',
+        'possess_id', 'consider_id', '_id',
+      ];
+      for (const key of nearMissKeys) {
+        expect(isTraceSecretKey(key), `expected non-secret key: ${key}`).toBe(false);
+      }
+
+      const assignments: Array<[string, string]> = [
+        ['jsession_id=SEC_V_1', 'SEC_V_1'],
+        ['JSESSION_ID: SEC_V_2', 'SEC_V_2'],
+        ['phpsess-id=SEC_V_3', 'SEC_V_3'],
+        ['ASPSESSIONIDQSTQBSCD=SEC_V_4', 'SEC_V_4'],
+        ['{"ASPSESSIONIDQSTQBSCD":"SEC_V_5"}', 'SEC_V_5'],
+        ['_api_key=SEC_V_6', 'SEC_V_6'],
+        ['_token: SEC_V_7', 'SEC_V_7'],
+        ['_session_id=SEC_V_8', 'SEC_V_8'],
+      ];
+      for (const [input, secret] of assignments) {
+        const out = scrubTraceArtifactText(input);
+        expect(out, `expected ${input} to be scrubbed`).not.toContain(secret);
+      }
+
+      // A singular suffixed-ASP scalar must still release a quoted JSON sibling.
+      const siblingOut = scrubTraceArtifactText('{"ASPSESSIONIDQSTQBSCD":"SEC_V_9","after":"KEEP_V"}');
+      expect(siblingOut).not.toContain('SEC_V_9');
+      expect(siblingOut).toContain('KEEP_V');
+    });
   });
 
   describe('2. Non-http(s) scheme URI userinfo credentials', () => {

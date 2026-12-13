@@ -14,7 +14,7 @@ const sensitiveKey = /^(?:api[-_]?key|auth(?:orization)?|cookie|set[-_]?cookie|s
 const direct = /\b(?:sk-[\w-]{6}|xox[baprs]-[\w-]{10}|(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[\da-zA-Z]{20}|github_pat_[\w]{20}|[ut]-[\w-]{12}|eyJ[\w-]{8}|(?:Bearer|Basic)\s+)/;
 // The trailing `\\?["']?` also consumes the escaped quote in double-serialized
 // JSON (`\"key\":\"value\"`) so the separator lookahead still lines up.
-const assignment = /(?<![\w-])(?:--?([\w.-]{1,128})\\?["']?(?=[\s=:])|["']?([a-zA-Z][\w.-]{0,127})\\?["']?(?=\s{0,64}[=:]))/;
+const assignment = /(?<![\w-])(?:--?([\w.-]{1,128})\\?["']?(?=[\s=:])|["']?([a-zA-Z_][\w.-]{0,127})\\?["']?(?=\s{0,64}[=:]))/;
 const tokenChar = /[\w-]/;
 const authChar = /[^\s<>"'`&,;\])}]/;
 const urlChar = /[^\s<>"'`]/;
@@ -102,6 +102,21 @@ const cookieSessionIdPluralSegments = new Set([
   'jsessionids', 'phpsessids', 'aspsessionids', 'sessids',
 ]);
 
+/** Prefix-bearing session stems that pair with a following `id`/`ids` segment
+ *  when separators are present (`jsession_id` → jsession/id, `phpsess-id` →
+ *  phpsess/id, `aspsession.id` → aspsession/id). Exact-segment matching keeps
+ *  ordinary stems (`obsession`, `assess`, `possess`) out. */
+const cookieSessionStemSegments = new Set([
+  'session', 'sess', 'jsession', 'phpsess', 'aspsession',
+]);
+
+/** Classic ASP cookie names are `ASPSESSIONID` plus a short random suffix on
+ *  the wire (e.g. `ASPSESSIONIDQSTQBSCD`). The suffix is bounded so this stays
+ *  a fixed-shape prefix check instead of an arbitrary `*sessionid*` heuristic. */
+function isAspSessionCookieSegment(part: string): boolean {
+  return /^aspsessionid[a-z0-9]{1,16}$/.test(part);
+}
+
 function compactPartIsSessionId(part: string): boolean {
   let m = part.match(/^(.*?)sessionids?$/);
   if (m) return compactSessionIdPrefixes.has(m[1]!);
@@ -114,15 +129,15 @@ function compactPartIsSessionId(part: string): boolean {
  *  (`obsessionId`, `nonsessionIds`) is not treated as a session id. */
 function isIdListKey(key: string, parts: string[] = normalizeKeyParts(key)): boolean {
   if (parts.includes('sid') || parts.includes('sids')) return true;
-  if (parts.some(part => cookieSessionIdSegments.has(part))) return true;
+  if (parts.some(part => cookieSessionIdSegments.has(part) || isAspSessionCookieSegment(part))) return true;
   for (let i = 0; i < parts.length; i++) {
-    if (parts[i] !== 'session' && parts[i] !== 'sess') continue;
+    if (!cookieSessionStemSegments.has(parts[i]!)) continue;
     // The id segment may be `id`/`ids`, or `id` followed by a split plural `s`.
     const next = parts[i + 1];
     if (next === 'id' || next === 'ids') return true;
     if (next === 'id' && parts[i + 2] === 's') return true;
     // Bounded numeric version/index infix: `session2Id` -> session/2/id. Only
-    // an exact `session`/`sess` segment triggers this, so `status2Id`/`possession2Id`
+    // an exact session-stem segment triggers this, so `status2Id`/`possession2Id`
     // (whose segment is `status`/`possession`) stay ordinary IDs.
     if (next !== undefined && /^\d{1,4}$/.test(next)) {
       const after = parts[i + 2];
