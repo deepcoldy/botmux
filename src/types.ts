@@ -1534,6 +1534,15 @@ export interface Session {
   codexProfile?: string | null;
   codexProfileHome?: string;
   cliConfigDir?: string;
+  /**
+   * TraeX data root frozen for the worker generation that wrote this session's
+   * rollouts. Resolved from the spawn-time env (bot `env.TRAE_HOME` + policy +
+   * unset), never recomputed from current bot config: editing `env.TRAE_HOME`
+   * while the CLI keeps running must not redirect readers to an empty new root.
+   * Absent for adopted sessions and older rows; consumers then use the
+   * conservative inherited/default root.
+   */
+  traeHome?: string;
   /** Optional wrapper launcher frozen at creation, e.g. `ttadk codex` or `aiden x claude`. */
   wrapperCli?: string;
   /** Optional first-class launch mode frozen at creation, e.g. Forge x TraeX. */

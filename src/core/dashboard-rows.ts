@@ -31,7 +31,7 @@ import {
 } from '../services/qoder-live-notifications.js';
 import type { ObserveContext } from '../services/session-observe.js';
 import { readStatuslineSnapshot } from '../services/statusline-snapshot.js';
-import { sessionTraexHome } from '../services/transcript-resolver.js';
+import { inheritedTraexHome, sessionTraexHome } from '../services/transcript-resolver.js';
 import { config } from '../config.js';
 import { readSessionOpenTodos } from '../services/todo-state.js';
 import { normalizeRemoteRunnerTurnTodos } from '../adapters/backend/remote-runner-protocol.js';
@@ -371,7 +371,7 @@ function readSessionRowUsage(s: Session, workingDir?: string, opts?: DashboardRo
     cliSessionId: s.cliSessionId,
     cwd: workingDir ?? s.workingDir,
     larkAppId: s.larkAppId,
-    ...(cliId === 'traex' ? { traeHome: sessionTraexHome(s.sessionId, s.larkAppId, workingDir ?? s.workingDir) } : {}),
+    ...(cliId === 'traex' ? { traeHome: s.traeHome ?? sessionTraexHome(s.sessionId, s.larkAppId, workingDir ?? s.workingDir) } : {}),
     ...(opts?.fresh !== undefined ? { fresh: opts.fresh } : {}),
   });
   // A Remote Runner transcript lives behind the provider boundary; the
@@ -451,23 +451,23 @@ function sessionRuntimeFields(s: Session): Pick<SessionRow, 'runtimeId' | 'runti
   return {};
 }
 
-/** Authoritative TraeX home for the compact IPC row. Computed in the daemon
- *  process straight from the held session's adoption/launch facts, so the CLI
- *  never re-derives it from a lookup that may miss. Never throws: a failure
- *  omits the field and the CLI falls back to its local resolution. */
+/** Authoritative TraeX home for the compact IPC row. Prefer the home frozen
+ *  at the worker generation's spawn (durable on the session); without that
+ *  proof use the conservative inherited root rather than re-reading mutable
+ *  current bot config, which may have drifted after spawn. Computed in the
+ *  daemon process; never throws (a failure omits the field and the CLI falls
+ *  back to its local resolution). */
 function traexHomeRowField(input: {
   cliId?: string;
   session: Session;
-  larkAppId?: string;
   cwd?: string;
 }): Pick<SessionRow, 'traeHome'> | Record<string, never> {
   if (input.cliId !== 'traex') return {};
   try {
-    return {
-      traeHome: sessionTraexHome(input.session.sessionId, input.larkAppId, input.cwd, {
-        session: input.session,
-      }),
-    };
+    if (typeof input.session.traeHome === 'string' && input.session.traeHome) {
+      return { traeHome: input.session.traeHome };
+    }
+    return { traeHome: inheritedTraexHome(input.cwd ?? input.session.workingDir) };
   } catch {
     return {};
   }
@@ -621,7 +621,6 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
             ?? ds.session.adoptedFrom?.cliId
             ?? ds.adoptedFrom?.cliId,
           session: ds.session,
-          larkAppId: ds.larkAppId,
           cwd: ds.workingDir ?? ds.session.workingDir ?? ds.session.adoptedFrom?.cwd ?? ds.adoptedFrom?.cwd,
         })
       : {}),
@@ -729,7 +728,6 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
       ? traexHomeRowField({
           cliId: s.cliLaunchSnapshot?.cliId ?? s.cliId ?? s.adoptedFrom?.cliId,
           session: s,
-          larkAppId: s.larkAppId ?? '',
           cwd: s.workingDir ?? s.adoptedFrom?.cwd,
         })
       : {}),
@@ -806,7 +804,6 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
       ? traexHomeRowField({
           cliId: s.cliLaunchSnapshot?.cliId ?? s.cliId ?? s.adoptedFrom?.cliId,
           session: s,
-          larkAppId: s.larkAppId ?? '',
           cwd: s.workingDir ?? s.adoptedFrom?.cwd,
         })
       : {}),

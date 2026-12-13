@@ -205,7 +205,7 @@ import { fileURLToPath } from 'node:url';
 import { ensureSkills, ensureAskSkill, ensurePluginSkills, ensureWhiteboardSkill, ensureChatManagerSkill, removeWorkflowSkills, removeGlobalBotmuxSkills } from '../skills/installer.js';
 import { builtinSkillsOffered, shouldInstallGlobalSkills } from '../skills/injection-mode.js';
 import { whiteboardEnabled } from '../services/whiteboard-store.js';
-import { cliSupportsNativeUsage, resolveSessionTranscriptPath, sessionTraexHome } from '../services/transcript-resolver.js';
+import { cliSupportsNativeUsage, resolveSessionTranscriptPath, sessionTraexHome, traexHomeFromSpawn } from '../services/transcript-resolver.js';
 import { effectiveCodexInstanceBinding, resolveSessionFrozenCodexHome } from '../services/codex-instance-pool.js';
 import { confirmCodexModelLaunch, confirmCodexModelPinApplication, readCodexModelLaunchReceipt, readCodexModelSettingsCursor, refreshCodexModelSelection, recordCodexModelLaunch, resetCodexModelSelection, supportsCodexModelSelection } from '../services/codex-model-selection.js';
 import {
@@ -28695,6 +28695,27 @@ function forkWorkerPrepared(
     sessionStore.updateSession(ds.session);
   }
   const initSessionEnv = resolveSessionEnvForSession(ds, botCfg, resolvedBackendType);
+
+  // Freeze the TraeX root this generation's child will actually use. Readers
+  // (card-stream usage, dashboard projection) must resolve the home from this
+  // spawn-time snapshot rather than re-reading current bot config: editing
+  // env.TRAE_HOME while the CLI keeps running would otherwise point them at an
+  // empty new root and lose the running child's rollouts. Mirrors the Codex
+  // cliConfigDir freeze. Adopted panes keep the inherited root (other path).
+  if (agentCfg.cliId === 'traex' && !ds.session.adoptedFrom) {
+    try {
+      const frozenTraeHome = traexHomeFromSpawn({
+        env: initSessionEnv.env,
+        envUnset: initSessionEnv.envUnset,
+        envPolicy: botCfg.envPolicy,
+        cwd,
+      });
+      if (frozenTraeHome && ds.session.traeHome !== frozenTraeHome) {
+        ds.session.traeHome = frozenTraeHome;
+        sessionStore.updateSession(ds.session);
+      }
+    } catch { /* freeze is best-effort; readers fall back conservatively */ }
+  }
 
   // Prepend the botmux wrapper bin dir to PATH so CLIs can call `botmux send` etc.
   // Single source of truth (resolveBotmuxWrapperBinDir): core-only → dedicated

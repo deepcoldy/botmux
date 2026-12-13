@@ -10,6 +10,7 @@ import { __resetSessionUsageCachesForTest } from '../src/core/cost-calculator.js
 import { composeRowFromActive, composeRowFromClosed, composeRowFromPersistedActive } from '../src/core/dashboard-rows.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { createSession, init as initSessionStore, updateSession } from '../src/services/session-store.js';
+import { traexHomeFromSpawn } from '../src/services/transcript-resolver.js';
 import type { Session } from '../src/types.js';
 
 describe('readCardStreamUsageSnapshot', () => {
@@ -519,8 +520,100 @@ describe('readCardStreamUsageSnapshot', () => {
       } as unknown as DaemonSession;
       expect(composeRowFromActive(ds, bulkOpts).traeHome).toBeUndefined();
 
-      // The single-session (no opts) path still projects it.
-      expect(composeRowFromPersistedActive(session).traeHome).toBe(childHome);
+      // The single-session (no opts) path still projects a home. Without a
+      // generation freeze it is the conservative inherited root, not a
+      // possibly-drifted current bot config.
+      expect(composeRowFromPersistedActive(session).traeHome).toBe(daemonHome);
+
+      // A generation-frozen home wins and survives later bot-config drift.
+      const frozen = { ...session, traeHome: childHome } as unknown as Session;
+      expect(composeRowFromPersistedActive(frozen).traeHome).toBe(childHome);
+      expect(composeRowFromActive({ ...ds, session: frozen } as unknown as DaemonSession).traeHome).toBe(childHome);
     });
+
+    it('keeps the running generation home after bot config drifts (R4)', () => {
+      // A session started with no TRAE_HOME writes rollouts under the inherited
+      // root. Editing env.TRAE_HOME afterwards must not redirect the projection
+      // to the new empty child root. A spawn-frozen home is authoritative; an
+      // unfrozen row falls back to the conservative inherited root.
+      const oldHome = join(root, 'drift-old-home');
+      const newChildHome = join(root, 'drift-new-child');
+      mkdirSync(oldHome, { recursive: true });
+      mkdirSync(newChildHome, { recursive: true });
+      process.env.TRAE_HOME = oldHome;
+
+      const cliSid = randomUUID();
+      writeTraexRollout(oldHome, cliSid, {
+        inputTokens: 900,
+        cachedInputTokens: 300,
+        outputTokens: 60,
+      });
+
+      const larkAppId = 'cli_card_stream_drift';
+      registerBot({
+        larkAppId,
+        larkAppSecret: '',
+        apiOnly: true,
+        cliId: 'traex',
+        allowedUsers: [],
+      });
+
+      const session = {
+        sessionId: 'sid_drift',
+        chatId: 'oc_d', rootMessageId: 'om_d', chatType: 'group', scope: 'thread',
+        status: 'active', createdAt: new Date().toISOString(), title: 't',
+        larkAppId, cliId: 'traex', cliSessionId: cliSid, workingDir: root,
+      } as unknown as Session;
+
+      // Config drift after spawn: bot now points at an empty new child home.
+      __testOnly_resetBotRegistry();
+      registerBot({
+        larkAppId,
+        larkAppSecret: '',
+        apiOnly: true,
+        cliId: 'traex',
+        allowedUsers: [],
+        env: { TRAE_HOME: newChildHome },
+      });
+
+      // Unfrozen row: conservative inherited root (the home the generation had).
+      const driftRow = composeRowFromPersistedActive(session);
+      expect(driftRow.traeHome).toBe(oldHome);
+      expect(readCardStreamUsageSnapshot(driftRow as unknown as Parameters<typeof readCardStreamUsageSnapshot>[0], larkAppId)?.totalTokens).toBe(960);
+
+      // Frozen row (what new spawns persist) stays on the generation home even
+      // though current config now points elsewhere.
+      const frozenSession = { ...session, traeHome: oldHome } as unknown as Session;
+      const frozenRow = composeRowFromPersistedActive(frozenSession);
+      expect(frozenRow.traeHome).toBe(oldHome);
+      expect(readCardStreamUsageSnapshot(frozenRow as unknown as Parameters<typeof readCardStreamUsageSnapshot>[0], larkAppId)?.totalTokens).toBe(960);
+    });
+  });
+});
+
+describe('traexHomeFromSpawn', () => {
+  const prevTraeHome = process.env.TRAE_HOME;
+  afterEach(() => {
+    if (prevTraeHome === undefined) delete process.env.TRAE_HOME;
+    else process.env.TRAE_HOME = prevTraeHome;
+  });
+
+  it('uses the spawn env override and absolutizes relative paths against cwd', () => {
+    process.env.TRAE_HOME = '/daemon/inherited';
+    expect(traexHomeFromSpawn({ env: { TRAE_HOME: '/bot/child' }, cwd: '/work' })).toBe('/bot/child');
+    expect(traexHomeFromSpawn({ env: { TRAE_HOME: './local-trae' }, cwd: '/work' })).toBe('/work/local-trae');
+  });
+
+  it('honors envUnset for an inherited key the bot does not re-set', () => {
+    process.env.TRAE_HOME = '/daemon/inherited';
+    const unset = traexHomeFromSpawn({ envUnset: ['TRAE_HOME'], cwd: '/work' });
+    expect(unset.endsWith('.trae')).toBe(true);
+    expect(unset).not.toBe('/daemon/inherited');
+  });
+
+  it('falls back to ~/.trae when no TRAE_HOME is composed', () => {
+    delete process.env.TRAE_HOME;
+    const home = traexHomeFromSpawn({ cwd: '/work' });
+    expect(home.endsWith('.trae')).toBe(true);
   });
 });
