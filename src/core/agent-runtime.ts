@@ -427,11 +427,13 @@ export function writeRuntimePluginStamp(dataDir: string, sessionId: string, fing
  * Migration contract: when the plugin is currently OFF and there is NO stamp,
  * the pane is treated as a plain host pane and reattached (`stamp !== undefined`
  * is false). This preserves zero-breakchange tmux recovery for the large
- * non-plugin installed base. Every plugin launch by this code writes PENDING
- * then a fingerprint, so a plugin-wrapped pane always carries a stamp; the only
- * un-stamped plugin panes would be from pre-stamp development builds, which
- * never shipped (the feature is unreleased) and could not reattach under the
- * earlier code anyway.
+ * non-plugin installed base. A stamp-free pane can also originate from
+ * v3.70.0, which shipped the runtime plugin hook (#5118) without the fingerprint
+ * stamp and hard-refused plugin reattach; such a pane may still carry the old
+ * wrapper. Keeping the OFF+absent behavior avoids breaking ordinary recovery,
+ * and operators moving off the plugin are advised to restart those pre-existing
+ * sessions. Every plugin launch by this code writes PENDING then a fingerprint,
+ * so new plugin panes always carry a stamp.
  */
 export function runtimePluginRequiresColdStart(stamp: string | undefined, fingerprint: string | undefined, active: boolean): boolean {
   if (stamp === RUNTIME_PLUGIN_STAMP_UNREADABLE || stamp === RUNTIME_PLUGIN_STAMP_PENDING) return true;
