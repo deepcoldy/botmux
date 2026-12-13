@@ -272,10 +272,12 @@ export function RolesPage(props: { tab: RolesTab }) {
   // latest selection and editor baseline for reconciliation decisions.
   const profileSelectionRef = useRef({ profileId: null as string | null, botId: null as string | null });
   profileSelectionRef.current = { profileId: selectedProfileId, botId: selectedProfileBotId };
-  // Explicit user-edit counter for the profile textarea. Unlike string equality
-  // against the baseline, this survives an edit that happens to revert to the
-  // old text (a real user action must not be treated as "no edit").
-  const profileEditRevRef = useRef(0);
+  // Per-row explicit user-edit counters for the profile textarea. Unlike string
+  // equality against the baseline, these survive an edit that happens to revert
+  // to the old text (a real user action must not be treated as "no edit") and
+  // attribute edits to the row they were made on (including the window where a
+  // return GET is still pending but the new row is already selected).
+  const profileRowEditRevRef = useRef(new Map<string, number>());
   // Row key whose committed content is currently bound to the textarea. The
   // selection moves before its GET resolves, so this distinguishes "editor is
   // showing this row" from "selection already moved but content is stale".
@@ -793,7 +795,7 @@ export function RolesPage(props: { tab: RolesTab }) {
     if (!profileId || !botId) return;
     const key = profileRowKey(profileId, botId);
     const savedContent = profileEditingContent;
-    const editRevAtStart = profileEditRevRef.current;
+    const editRevAtStart = profileRowEditRevRef.current.get(key) ?? 0;
     const epochAtStart = profileRowEpochRef.current.get(key) ?? 0;
     setProfileSaving(true);
     try {
@@ -805,7 +807,7 @@ export function RolesPage(props: { tab: RolesTab }) {
       // (covers staying and A->B->A; a different active row is left untouched).
       const current = profileSelectionRef.current;
       if (ok && current.profileId === profileId && current.botId === botId) {
-        const editedAfterStart = profileEditRevRef.current > editRevAtStart;
+        const editedAfterStart = (profileRowEditRevRef.current.get(key) ?? 0) > editRevAtStart;
         if (profileEditorRowRef.current === key) {
           // Textarea is bound to this row's committed content. Move the baseline
           // to the committed value; adopt it only if the user made no edit after
@@ -814,12 +816,22 @@ export function RolesPage(props: { tab: RolesTab }) {
           if (!editedAfterStart) setProfileEditingContent(savedContent);
         } else {
           // Selection is this row but its GET has not committed yet, so the
-          // textarea still shows the previous row's already-discarded draft.
-          // Adopt the authoritative saved content and invalidate the stale GET.
+          // textarea still shows the previous row's content. Invalidate the stale
+          // GET either way.
           profileSelectSerial.current += 1;
-          setProfileEditingContent(savedContent);
-          setProfileSavedContent(savedContent);
-          profileEditorRowRef.current = key;
+          if (editedAfterStart) {
+            // The user already typed a draft for this row during the loading
+            // window: keep it (the edit revision attributes it to this row) and
+            // anchor the baseline to the committed value so it stays dirty.
+            setProfileSavedContent(savedContent);
+            profileEditorRowRef.current = key;
+          } else {
+            // No edit for this row yet: the visible text is the previous row's
+            // discarded draft, so adopt the authoritative saved content.
+            setProfileEditingContent(savedContent);
+            setProfileSavedContent(savedContent);
+            profileEditorRowRef.current = key;
+          }
         }
       }
       // Refresh the profile list/entries only while the same profile is open;
@@ -1194,7 +1206,13 @@ export function RolesPage(props: { tab: RolesTab }) {
                         placeholder={tr('roles.profileEditorPlaceholder')}
                         rows={12}
                         value={profileEditingContent}
-                        onChange={ev => { profileEditRevRef.current += 1; setProfileEditingContent(ev.target.value); }}
+                        onChange={ev => {
+                          if (selectedProfileId && selectedProfileBotId) {
+                            const editKey = profileRowKey(selectedProfileId, selectedProfileBotId);
+                            profileRowEditRevRef.current.set(editKey, (profileRowEditRevRef.current.get(editKey) ?? 0) + 1);
+                          }
+                          setProfileEditingContent(ev.target.value);
+                        }}
                       />
                       <div className="roles-editor-footer">
                         <Flash flash={profileFlash} />
