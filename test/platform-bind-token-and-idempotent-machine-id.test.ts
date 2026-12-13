@@ -314,6 +314,32 @@ describe('botmux bind --token-file & --token-stdin', () => {
     expect(serverA.requests).toHaveLength(1);
   });
 
+  it('returns on the first newline without waiting for stdin EOF (interactive PTY shape)', async () => {
+    const blob = makeBlob(serverA.url, 'enter-only-token');
+    // A TTY-like stream: delivers the credential line once but never ends until destroyed.
+    let pushed = false;
+    const lingering = new Readable({
+      read() {
+        if (!pushed) {
+          pushed = true;
+          this.push(`${blob}\n`);
+        }
+      },
+    });
+    try {
+      const bindDone = cmdBind(['--token-stdin'], deps({ stdin: lingering }));
+      const outcome = await Promise.race([
+        bindDone.then(() => 'resolved' as const),
+        new Promise<'timeout'>(resolve => setTimeout(() => resolve('timeout'), 3000)),
+      ]);
+      expect(outcome).toBe('resolved');
+      expect(serverA.requests).toHaveLength(1);
+      expect(serverA.requests[0]!.body.code).toBe('enter-only-token');
+    } finally {
+      lingering.destroy();
+    }
+  });
+
   it('binds end-to-end via real CLI subprocess with piped stdin and no credential in argv', async () => {
     const subHome = join(scratchDir, 'sub-home');
     mkdirSync(subHome, { mode: 0o700 });

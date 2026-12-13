@@ -136,6 +136,14 @@ async function readTokenFromStdin(
       stream.off('end', onEnd);
       stream.off('error', onError);
     };
+    const finish = (value: string): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      // Stop consuming a lingering TTY/pipe after the credential line.
+      if ('pause' in stream && typeof stream.pause === 'function') stream.pause();
+      resolve(value);
+    };
     const fail = (err: Error): void => {
       if (settled) return;
       settled = true;
@@ -146,11 +154,26 @@ async function readTokenFromStdin(
     const onData = (chunk: Buffer | string): void => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
       total += buf.length;
+      chunks.push(buf);
+      // Credentials are single-line. Resolve on the first line ending so an
+      // interactive terminal does not wait for EOF (Ctrl-D) after Enter.
+      const all = Buffer.concat(chunks, total);
+      const nl = Math.min(
+        all.indexOf(0x0a) === -1 ? Infinity : all.indexOf(0x0a),
+        all.indexOf(0x0d) === -1 ? Infinity : all.indexOf(0x0d),
+      );
+      if (nl !== Infinity) {
+        if (nl > maxBytes) {
+          fail(new BindFailure(`标准输入绑定凭证超过 ${maxBytes} 字节上限。`));
+          return;
+        }
+        finish(all.subarray(0, nl).toString('utf8'));
+        return;
+      }
       if (total > maxBytes) {
         fail(new BindFailure(`标准输入绑定凭证超过 ${maxBytes} 字节上限。`));
         return;
       }
-      chunks.push(buf);
     };
     const onEnd = (): void => {
       if (settled) return;
@@ -529,6 +552,7 @@ function bindUsage(log: (line: string) => void = console.error): void {
   log('  botmux bind --token-stdin [--platform <平台地址>] [--primary|--default] [--name <机器名>]');
   log('  botmux bind list [--json]');
   log('  botmux bind default <平台地址>');
+  log('  --token-stdin 读取标准输入首行凭证（管道输入或终端粘贴后回车即可，无需 Ctrl-D）。');
 }
 
 export async function cmdBind(
