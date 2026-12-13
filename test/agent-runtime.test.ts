@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import {
@@ -196,6 +196,42 @@ describe('runtime plugin hook call', () => {
     // Wait well past the delayed load so the continuation would have run the hook.
     await new Promise(resolve => setTimeout(resolve, 350));
     expect(existsSync(marker)).toBe(false);
+  });
+
+  it('resolves relative dependencies for a symlinked plugin via the real target directory', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'agent-runtime-symlink-'));
+    roots.push(root);
+    const targetDir = join(root, 'target');
+    const linkDir = join(root, 'links');
+    mkdirSync(targetDir, { recursive: true });
+    mkdirSync(linkDir, { recursive: true });
+    writeFileSync(join(targetDir, 'dep.mjs'), 'export const depValue = "dependency-ok";\n');
+    writeFileSync(join(targetDir, 'plugin.mjs'), [
+      "import { depValue } from './dep.mjs';",
+      'export function beforeAgentSpawn() { return { bin:"/bin/w", args:[], cwd:"/", env:{ DEP: depValue } }; }',
+      '',
+    ].join('\n'));
+    const linkPath = join(linkDir, 'plugin.mjs');
+    symlinkSync(join(targetDir, 'plugin.mjs'), linkPath);
+    const plan = await resolveAgentRuntime(linkPath, launch);
+    expect(plan.env.DEP).toBe('dependency-ok');
+  });
+
+  it('keeps import.meta.url self-read working because the snapshot is retained', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'agent-runtime-selfread-'));
+    roots.push(root);
+    const file = join(root, 'hook.mjs');
+    writeFileSync(file, [
+      "import { readFileSync } from 'node:fs';",
+      "import { fileURLToPath } from 'node:url';",
+      'export function beforeAgentSpawn() {',
+      '  const src = readFileSync(fileURLToPath(import.meta.url), "utf8");',
+      '  return { bin:"/bin/w", args:[], cwd:"/", env:{ SELF: src.includes("beforeAgentSpawn") ? "self-read-ok" : "bad" } };',
+      '}',
+      '',
+    ].join('\n'));
+    const plan = await resolveAgentRuntime(file, launch);
+    expect(plan.env.SELF).toBe('self-read-ok');
   });
 
   it('returns its own env and args so later stamping cannot leak into the plugin', async () => {

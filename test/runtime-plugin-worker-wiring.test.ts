@@ -29,8 +29,8 @@ describe('runtime plugin persistent-pane wiring', () => {
 
   // 源码结构护栏(K2)：插件启动在创建窗格前先写 PENDING（启动中途失败/清理失败时，下次即便
   // 插件已关也强制冷启），backend.spawn 成功后才定稿指纹；非插件启动不写该戳、reattach 不动。
-  it('marks the stamp pending for a plugin fresh launch and finalizes it only after spawn', () => {
-    const pending = worker.indexOf('if (!willReattachPersistent && runtimePlugin !== undefined) markRuntimePluginStampPending(');
+  it('marks the stamp pending for every fresh launch and finalizes it only after spawn', () => {
+    const pending = worker.indexOf('if (!willReattachPersistent) markRuntimePluginStampPending(');
     const resolve = worker.indexOf('resolveAgentRuntime(');
     const spawn = worker.indexOf('backend.spawn(spawnBin, spawnArgs');
     const write = worker.indexOf('writeRuntimePluginStamp(config.session.dataDir, cfg.sessionId, runtimeFingerprint)');
@@ -111,16 +111,18 @@ describe('runtime plugin persistent-pane wiring', () => {
   // 仅有的生命周期释放边；allowlist 冻结剥除后必须在 spawn 前拒绝。注意必须按
   // cliAdapter.id==='dsh-tui' 收窄——claude-code 也有 injectsReadyHook 但走 hookInstall，
   // 不读该 env，不能被误拒。
-  it('refuses only dsh-tui when the frozen env drops its lifecycle commands', () => {
-    const buildKeys = worker.indexOf("const lifecycleRequiredKeys: string[] = cliAdapter.id === 'dsh-tui'");
+  it('guards dsh-tui commands and workflow signal keys after freeze', () => {
+    const buildKeys = worker.indexOf('const lifecycleRequiredKeys: string[] = [');
     expect(buildKeys).toBeGreaterThan(-1);
     const guard = worker.indexOf('runtimePluginWithheldEnvKeys({');
     expect(guard).toBeGreaterThan(buildKeys);
     const spawn = worker.indexOf('backend.spawn(spawnBin, spawnArgs');
     expect(guard).toBeLessThan(spawn);
-    const block = worker.slice(buildKeys, guard + 420);
+    const block = worker.slice(buildKeys, guard + 520);
+    expect(block).toContain("cliAdapter.id === 'dsh-tui'");
     expect(block).toContain("'BOTMUX_READY_COMMAND'");
     expect(block).toContain("'BOTMUX_TURN_IDLE_COMMAND'");
-    expect(worker).toContain('Runtime plugin removed required dsh-tui lifecycle command(s)');
+    expect(block).toContain("'BOTMUX_SESSION_READY_SIGNAL_FILE'");
+    expect(worker).toContain('Runtime plugin removed required lifecycle/transport env key(s)');
   });
 });

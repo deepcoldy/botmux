@@ -51114,7 +51114,7 @@ async function spawnCliBody(
     // the plugin is switched off; a bare deletion would look like "no plugin"
     // and let the wrapped pane be reattached. The successful finalize below
     // replaces this with the fingerprint (or removes it for a plain launch).
-    if (!willReattachPersistent && runtimePlugin !== undefined) markRuntimePluginStampPending(config.session.dataDir, cfg.sessionId);
+    if (!willReattachPersistent) markRuntimePluginStampPending(config.session.dataDir, cfg.sessionId);
     // A verified reattach (the runtime-plugin gate above matched the pane's
     // stamp) keeps the pane the hook already wrapped; nothing is launched.
     if (runtimePlugin !== undefined && !willReattachPersistent) {
@@ -51302,16 +51302,19 @@ async function spawnCliBody(
         + 'forward that variable to the plugin environment (or disable the allowlist withholding) so the first prompt is delivered',
       );
     }
-    // dsh-tui's blinking cursor makes PTY quiescence unusable; its bridge reads
-    // the ready and turn-idle commands FROM THE ENV (the only runtime env
-    // consumers of these keys). An allowlist stripping them stalls the first
-    // prompt (ready timeout) and, for turn-idle, every later message. Other
-    // injectsReadyHook adapters such as claude-code install the command via
-    // hookInstall/settings.json and never read this env, so they are excluded.
-    // Refuse pre-launch instead of running into a broken lifecycle.
-    const lifecycleRequiredKeys: string[] = cliAdapter.id === 'dsh-tui'
-      ? ['BOTMUX_READY_COMMAND', 'BOTMUX_TURN_IDLE_COMMAND']
-      : [];
+    // Lifecycle/transport env that the host composed but an allowlist plugin may
+    // strip from the final env. The helper only flags a key when the host set a
+    // non-empty value, so keys that this spawn did not arm are never required.
+    //  - dsh-tui's bridge is the sole runtime env consumer of the ready/turn-idle
+    //    commands (claude-code injectsReadyHook but installs via hookInstall and
+    //    never reads this env), so scope those to dsh-tui.
+    //  - workflow local SessionStart transport (signal file/nonce) is armed for
+    //    workflow nodes; losing it fixes the gate to a ~45s fallback.
+    const lifecycleRequiredKeys: string[] = [
+      ...(cliAdapter.id === 'dsh-tui' ? ['BOTMUX_READY_COMMAND', 'BOTMUX_TURN_IDLE_COMMAND'] : []),
+      'BOTMUX_SESSION_READY_SIGNAL_FILE',
+      'BOTMUX_SESSION_READY_SIGNAL_NONCE',
+    ];
     const withheldLifecycleKeys = runtimePluginWithheldEnvKeys({
       runtimePluginActive: !!runtime,
       requiredKeys: lifecycleRequiredKeys,
@@ -51320,8 +51323,8 @@ async function spawnCliBody(
     });
     if (withheldLifecycleKeys.length > 0) {
       throw new Error(
-        `Runtime plugin removed required dsh-tui lifecycle command(s) ${withheldLifecycleKeys.join(', ')}; `
-        + 'forward them to the plugin environment (or disable the allowlist withholding) so ready/turn-idle signaling works',
+        `Runtime plugin removed required lifecycle/transport env key(s) ${withheldLifecycleKeys.join(', ')}; `
+        + 'forward them to the plugin environment (or disable the allowlist withholding) so readiness/idle signaling works',
       );
     }
     if (cliAdapter.id === 'dsh-tui') {

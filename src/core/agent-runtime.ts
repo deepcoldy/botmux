@@ -1,5 +1,5 @@
-import { createHash, randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { writeFileAtomic0600 } from '../services/cli-credential-source.js';
@@ -86,30 +86,40 @@ async function loadRuntimePluginModule(modulePath: string): Promise<LoadedRuntim
     const before = captureRuntimePluginBinding(modulePath);
     const fingerprint = hashPluginBytes(modulePath, bytes);
 
-    // Race-free byte binding: import an immutable same-directory snapshot of
-    // these bytes. ESM would otherwise read the entry itself in the gap between
-    // our hash and its read, so an A→B→A concurrent rewrite could execute B
-    // while we certify A. Same directory preserves relative imports and
-    // import.meta.url directory resolution. If the plugin directory is not
-    // writable (read-only install), fall back to direct import + generation
-    // drift detection below.
+    // Race-free byte binding: import an immutable snapshot of these bytes. ESM
+    // would otherwise read the entry itself in the gap between our read and its
+    // import, so an A→B→A concurrent rewrite could execute B while we certify A.
+    //
+    // The snapshot lives next to the REAL entry (realpath resolves symlinks) so
+    // relative imports and import.meta.url directory resolution keep working.
+    // It is content-addressed and retained for the worker lifetime: deleting it
+    // would break a hook that re-reads its own import.meta.url / derives
+    // resources from it. Same content reuses one file; a plugin update adds one
+    // hidden snapshot per content version.
     let importPath = modulePath;
     let snapshotPath: string | undefined;
     try {
-      const ext = extname(modulePath) || '.mjs';
-      const base = basename(modulePath, ext) || 'plugin';
-      snapshotPath = join(dirname(modulePath), `.${base}.botmux-snap-${randomBytes(6).toString('hex')}${ext}`);
-      writeFileSync(snapshotPath, bytes, { mode: 0o600, flag: 'wx' });
+      const realEntry = realpathSync(modulePath);
+      const realDir = dirname(realEntry);
+      const ext = extname(realEntry) || '.mjs';
+      const base = basename(realEntry, ext) || 'plugin';
+      const tag = createHash('sha256').update(bytes).digest('hex').slice(0, 16);
+      snapshotPath = join(realDir, `.${base}.botmux-snap-${tag}${ext}`);
+      writeFileAtomic0600(snapshotPath, bytes.toString('utf8'));
       importPath = snapshotPath;
-    } catch {
-      snapshotPath = undefined;
+    } catch (cause) {
+      // Cannot establish an immutable byte binding (e.g. read-only plugin dir
+      // and no writable snapshot location). A direct import cannot rule out a
+      // same-quantum ABA rewrite, so fail closed rather than certify unverified
+      // bytes. Operators should make the plugin directory writable or install
+      // the plugin in a user-writable location.
+      throw new Error('Runtime plugin cannot create an immutable load snapshot; refusing to start (make the plugin directory writable)', { cause });
     }
 
     let mod: { beforeAgentSpawn?: unknown };
     try {
       mod = await import(pathToFileURL(importPath).href);
     } catch (cause) {
-      if (snapshotPath) { try { unlinkSync(snapshotPath); } catch { /* best effort */ } }
       // Keep the underlying load error (missing file / syntax / permission).
       throw new Error('Runtime plugin load failed; launch refused', { cause });
     }
@@ -120,12 +130,6 @@ async function loadRuntimePluginModule(modulePath: string): Promise<LoadedRuntim
     // but rejecting visible drift preserves the conservative contract.
     const after = captureRuntimePluginBinding(modulePath);
     const drifted = before.fingerprint !== after.fingerprint || before.generation !== after.generation;
-    if (snapshotPath) {
-      // Evaluation (incl. top-level await) is complete. Remove the copy; static
-      // relative imports already resolved, and later relative dynamic imports
-      // resolve against the snapshot URL's directory (the plugin directory).
-      try { unlinkSync(snapshotPath); } catch { /* best effort */ }
-    }
     if (drifted) {
       runtimePluginPoisoned.add(modulePath);
       throw new Error('Runtime plugin file changed while loading; refusing to start (let the file settle, then restart the daemon)');

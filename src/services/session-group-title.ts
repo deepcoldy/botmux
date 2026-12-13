@@ -50,6 +50,7 @@ import { logger } from '../utils/logger.js';
 import { dashboardEventBus } from '../core/dashboard-events.js';
 import { generateCodexAppThreadTitle } from './codex-app-threads.js';
 import type { Session } from '../types.js';
+import { runtimePluginActive } from '../core/runtime-plugin-setting.js';
 
 // Generous: one-shot CLIs pay cold-start + API latency (codex regularly
 // exceeds 15s); the rename is async so a slow title costs nothing visible.
@@ -263,6 +264,11 @@ export function oneShotTitleAllowed(cfg: {
   plugins?: string[];
 }): boolean {
   if (!supportsOneShotTitle(cfg.cliId)) return false;
+  // A runtime plugin is the sole execution layer; a host one-shot title/semantic
+  // routing CLI would take user text and host credentials outside it (same
+  // bypass class as the Codex native title and scheduled preconditions). Keep the
+  // placeholder/fallback title instead.
+  if (runtimePluginActive()) return false;
   if (cfg.cliLaunchMode || cfg.codexAuthSync === 'isolated' || cfg.codexInstancePool) return false;
   // Any configured value, valid or not: never title under the shared login a
   // bot was configured away from.
