@@ -1092,7 +1092,8 @@ export function buildSeatbeltProfile(
 // 26 stamps the current hosted/direct transport on every spawn. A persistent
 // pane launched without that marker cannot safely survive a transport switch:
 // its old environment could otherwise resurrect a stale direct send-cred file.
-export const ISOLATION_PANE_MARKER_VERSION = 26;
+// 27 masks the hosted dispatch launch signing-key directory.
+export const ISOLATION_PANE_MARKER_VERSION = 27;
 
 export type IsolationCapability = 'credential' | 'read' | 'write';
 
