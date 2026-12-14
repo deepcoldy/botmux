@@ -464,6 +464,63 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
     expect(shouldRenderTaskProgress(readSessionTaskProgress(session))).toBe(false);
   });
 
+  it("does not re-stamp an already-settled Codex child from a repeated status map in a later turn", () => {
+    // The wait/status tool result can be delivered again for the same agent in a
+    // later turn. Settlement turn/time must stay bound to the first transition,
+    // otherwise the repeated terminal map reopens the previous turn's row.
+    process.env.SESSION_DATA_DIR = join(root, "data");
+    process.env.CODEX_HOME = join(root, "codex-home");
+    const day = join(process.env.CODEX_HOME, "sessions", "2026", "12", "14");
+    const cliSessionId = "01234567-89ab-4def-8123-456789abce10";
+    const oldAgent = "01234567-89ab-4def-8123-456789abce11";
+    const newAgent = "01234567-89ab-4def-8123-456789abce12";
+    const rollout = join(day, `rollout-2026-12-14T13-00-00-${cliSessionId}.jsonl`);
+    const first = Date.parse("2026-12-14T13:00:00Z");
+    const second = first + 60_000;
+    const event = (timestamp: number, payload: unknown) => ({
+      timestamp: new Date(timestamp).toISOString(), type: "event_msg", payload,
+    });
+    const item = (payload: unknown) => ({ type: "response_item", payload });
+    const spawn = (callId: string, agentId: string) => [
+      item({ type: "function_call", name: "spawn_agent", call_id: callId, arguments: JSON.stringify({ task_name: callId }) }),
+      item({ type: "function_call_output", call_id: callId, output: JSON.stringify({ agent_id: agentId }) }),
+    ];
+    const statusMap = (callId: string, status: Record<string, unknown>) => item({
+      type: "function_call_output", call_id: callId, output: JSON.stringify({ status }),
+    });
+    const append = (...entries: unknown[]) =>
+      writeFileSync(rollout, entries.map(entry => JSON.stringify(entry)).join("\n") + "\n", { flag: "a" });
+    mkdirSync(day, { recursive: true });
+    append(
+      { type: "session_meta", payload: { id: cliSessionId, cwd: "/repo" } },
+      event(first, { type: "task_started", turn_id: "first" }),
+      ...spawn("sp-old", oldAgent),
+      statusMap("wait-1", { [oldAgent]: { completed: "done" } }),
+    );
+    const session = { sessionId: "botmux-turn-scope-status", cliId: "codex-app" as const, cliSessionId, cwd: "/repo" };
+    expect(readSessionTaskProgress(session).children).toMatchObject([
+      { id: oldAgent, state: "done" },
+    ]);
+
+    append(
+      event(second, { type: "task_started", turn_id: "second" }),
+      // Re-delivered terminal map for the OLD agent after the turn boundary.
+      statusMap("wait-2", { [oldAgent]: { completed: "done" } }),
+    );
+    expect(readSessionTaskProgress(session).children).toEqual([]);
+    __resetTaskProgressCacheForTest();
+    expect(readSessionTaskProgress(session).children).toEqual([]);
+
+    // Positive control: a genuinely new child settled in the current turn shows.
+    append(
+      ...spawn("sp-new", newAgent),
+      statusMap("wait-3", { [newAgent]: { completed: "done" } }),
+    );
+    expect(readSessionTaskProgress(session).children).toMatchObject([
+      { id: newAgent, state: "done" },
+    ]);
+  });
+
   it("reopens a completed Codex row across incremental appends for a followup second turn", () => {
     process.env.SESSION_DATA_DIR = join(root, "data");
     process.env.CODEX_HOME = join(root, "codex-home");
