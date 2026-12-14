@@ -233,12 +233,15 @@ export function createLarkAskCardDispatcher(
       try {
         // 问题正文或选项说明超出整卡预算时卡片内只展示截断版，全文先作为附件发出，
         // 让审批人始终能看到完整信息（对齐 turn reply card 的 sendOverflow）。
+        // Diff 评审统一在首发就送完整附件：终态卡为压进 30KB 可能进一步截断
+        // prompt/选项说明/diff，任何「见附件」提示都必须已有同收件人的真实文件兜底。
         // 附件先于卡片发送：瞬时失败整体按同一分类重试，附件 uuid 由 dispatchUuid
         // 派生，重试/重启重发都会被飞书去重；普通提问卡的确定性附件失败不阻断发卡
         // （宁可只看到截断版，也不能让提问整张发不出）。权限确认卡（hook 与
         // native-permission）例外：附件失败或全文不可见就整张不发，由 broker 以
         // 投递失败结束、bridge 回绝操作。
-        if (truncated && fits) {
+        const attachBeforeCard = review || (truncated && fits);
+        if (attachBeforeCard) {
           try { await sendAttachment(); } catch (err) {
             if (permissionApproval || review || classifyAskDispatchError(err).retryable) throw err;
             attachmentFailed(err);
@@ -274,23 +277,10 @@ export function createLarkAskCardDispatcher(
         return;
       }
       try {
-        const settled = renderAskCard(ask, result);
-        if (ask.questions[0]?.diff !== undefined && settled.diffTruncated) {
-          // The terminal render shrank the diff. If the pending card had shown the
-          // WHOLE patch, the pending send did not attach the full file; deliver it
-          // now before the PATCH so the card's "full diff in attachment" notice is
-          // backed by a real message in the thread (stable uuid → idempotent).
-          let pendingTruncated: boolean | undefined;
-          try { pendingTruncated = askDiffPreview(ask)?.truncated; } catch { pendingTruncated = true; }
-          if (settleNeedsDiffAttachment(pendingTruncated, settled.diffTruncated)) {
-            try { await deliverFullAttachment(ask); }
-            catch (err) {
-              logger.warn(`[ask:${ask.askId}] failed to deliver settle-time diff attachment: ${
-                err instanceof Error ? err.message : String(err)}`);
-            }
-          }
-        }
-        await update(ask.larkAppId, ask.cardMessageId, settled.json);
+        // The full question/options/diff attachment was already delivered at
+        // first send for every diff review (stable uuid), so any truncation the
+        // terminal card introduces here — prompt, descriptions or diff — is backed.
+        await update(ask.larkAppId, ask.cardMessageId, buildAskCard(ask, result));
       } catch (err) {
         logger.warn(
           `[ask:${ask.askId}] failed to patch settled card: ${
@@ -701,18 +691,6 @@ function inlineAskResponse(ask: PendingAsk, result?: AskResult, confirmEmptyArme
  * form、一个「提交」按钮，勾选只在客户端本地生效；单问单选且无自填、无预选的卡保留「点一下即提交」。
  * 已 settle：保留每问的题型、问题与作答（✓ 选项 / 自填内容 / 输入值），审批人仍能回看问了什么、答了什么。
  */
-/** Whether a settle PATCH must make up a diff attachment. The terminal card
- *  truncated the diff while the pending card had shown the whole patch, so the
- *  first dispatch never sent the full file and the terminal "see attachment"
- *  notice would otherwise dangle. When the pending diff was already truncated,
- *  the pending send already delivered the attachment (stable uuid dedupes). */
-export function settleNeedsDiffAttachment(
-  pendingDiffTruncated: boolean | undefined,
-  settledDiffTruncated: boolean | undefined,
-): boolean {
-  return settledDiffTruncated === true && pendingDiffTruncated === false;
-}
-
 export function buildAskCard(ask: PendingAsk, result?: AskResult, opts?: { confirmEmptyArmed?: boolean }): string {
   return renderAskCard(ask, result, opts).json;
 }

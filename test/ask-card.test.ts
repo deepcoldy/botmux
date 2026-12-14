@@ -29,7 +29,6 @@ import {
   buildAskCard,
   createLarkAskCardDispatcher,
   renderAskCard,
-  settleNeedsDiffAttachment,
   handleAskCardAction,
   parseFormSelections,
 } from '../src/im/lark/ask-card.js';
@@ -1525,14 +1524,17 @@ describe('ask buttons --diff', () => {
     return ask;
   }
 
-  it('keeps escaped changes on both the actionable and the settled card', async () => {
+  it('always ships the full patch attachment and keeps escaped changes on both cards', async () => {
     const ask = review(patch);
-    const upload = vi.fn();
+    const upload = vi.fn(async () => 'file_key');
     const reply = vi.fn(async (..._args: unknown[]) => 'om_review');
     await createLarkAskCardDispatcher({ replyMessage: reply, uploadFile: upload }).send(ask);
-    expect(upload).not.toHaveBeenCalled();
-    expect(reply).toHaveBeenCalledTimes(1);
-    const json = reply.mock.calls[0]![2] as string;
+    // Diff reviews always deliver the full question+diff file at first send so a
+    // later settled-card truncation of prompt/description/diff stays backed.
+    expect(upload).toHaveBeenCalledTimes(1);
+    const cardCalls = reply.mock.calls.filter(call => call[3] === 'interactive');
+    expect(cardCalls).toHaveLength(1);
+    const json = cardCalls[0]![2] as string;
     expect(askCardBodyHasControls(json)).toBe(true);
     const settled = buildAskCard(ask, { kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true });
     for (const card of [json, settled]) {
@@ -1647,10 +1649,39 @@ describe('ask buttons --diff', () => {
     expect(uploadFile).not.toHaveBeenCalled();
   });
 
-  it('decides when settle must make up a diff attachment', () => {
-    expect(settleNeedsDiffAttachment(false, true)).toBe(true);
-    expect(settleNeedsDiffAttachment(true, true)).toBe(false);
-    expect(settleNeedsDiffAttachment(false, false)).toBe(false);
-    expect(settleNeedsDiffAttachment(undefined, true)).toBe(false);
+  it('ships one full-text attachment at first send that backs later prompt/desc truncation', async () => {
+    // Fourth review P2: a long answer can force the SETTLED card to truncate the
+    // prompt/option descriptions even though the pending card showed them whole.
+    // The uniform first-send attachment (full prompt + options + diff) backs any
+    // such later notice and is delivered before the card.
+    const ask = review('--- a/demo.ts\n+++ b/demo.ts\n@@ -1 +1 @@\n-old\n+new\n');
+    ask.questions[0]!.prompt = '字'.repeat(704);
+    ask.questions[0]!.options = [
+      { key: 'y', label: '采纳', description: '描'.repeat(400) },
+      { key: 'n', label: '拒绝', description: '述'.repeat(400) },
+    ];
+    ask.questions[0]!.allowCustom = false;
+    const files: string[] = [];
+    const upload = vi.fn(async (_app: string, path: string) => { files.push(readFileSync(path, 'utf8')); return 'file_key'; });
+    const reply = vi.fn(async (..._args: unknown[]) => 'om_review');
+    await createLarkAskCardDispatcher({ replyMessage: reply, uploadFile: upload }).send(ask);
+    expect(upload).toHaveBeenCalledTimes(1);
+    // The single attachment carries the complete prompt, descriptions and diff.
+    expect(files[0]).toContain('字'.repeat(704));
+    expect(files[0]).toContain('描'.repeat(400));
+    expect(files[0]).toContain('述'.repeat(400));
+    expect(files[0]).toContain('-old');
+    const fileIndex = reply.mock.calls.findIndex(call => call[3] === 'file');
+    const cardIndex = reply.mock.calls.findIndex(call => call[3] === 'interactive');
+    expect(fileIndex).toBeGreaterThanOrEqual(0);
+    expect(cardIndex).toBeGreaterThan(fileIndex);
+
+    const result: AskResult = {
+      kind: 'answered', answers: [['y']], by: 'ou_test', comment: 'a'.repeat(20_000),
+      customAnswers: null, inputs: null, notes: null, timedOut: false,
+    };
+    const settled = buildAskCard(ask, result);
+    expect(turnReplyCardRequestBytes(settled, ask.chatId, ask.dispatchUuid)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    expect(askCardBodyHasControls(settled)).toBe(false);
   });
 });
