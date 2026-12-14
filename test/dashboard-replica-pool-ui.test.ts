@@ -336,7 +336,7 @@ describe('dashboard replica pool panel', () => {
         liveFenceClaims: 3,
         settledRetainedClaims: 12,
         reclaimableClaims: 1,
-        gcEligibleClaims: 0,
+        gcEligibleClaims: 4,
         quarantined: 2,
         truncated: false,
         recentClaims: [
@@ -383,6 +383,9 @@ describe('dashboard replica pool panel', () => {
     expect(obsRow).toHaveLength(1);
     const obsText = textContent(obsRow[0]!);
     expect(obsText).toContain('9/42+');
+    const gcEligiblePill = renderer.root.findAllByProps({ 'data-cluster-schedule-gc-eligible': '' });
+    expect(gcEligiblePill).toHaveLength(1);
+    expect(textContent(gcEligiblePill[0]!)).toContain('4');
     expect(obsText).toContain('28.4% / 45.9%');
     expect(obsText).toContain('4.0 GiB / 16.0 GiB');
     // Quarantined total = 4 (replicas) + 1 (sessions) + 2 (schedules) = 7.

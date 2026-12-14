@@ -9,8 +9,9 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { expect, it } from 'vitest';
 import { spawnTsScript } from './helpers/ts-runner.js';
-import { createApiToken } from '../src/dashboard/api-tokens.js';
+import { createApiToken, revokeApiToken } from '../src/dashboard/api-tokens.js';
 import { loadOrCreatePersistedToken } from '../src/dashboard/auth.js';
+import { callDashboard } from '../src/cli/dashboard-endpoint.js';
 import { loopbackFetch } from '../src/core/loopback-fetch.js';
 
 async function request(base: string, path: string, headers: Record<string, string>, method = 'GET') {
@@ -190,6 +191,65 @@ it('projects online and offline /api/bots rows for status tokens and keeps them 
     });
     expect(malformed.contentType).toContain('application/json');
     expect((await request(base, '/api/bots', bearer, 'HEAD')).status).toBe(403);
+
+    // Route-level HMAC loopback check on POST /__cli/sync-api-tokens:
+    // 1) Unsigned request is rejected with 400 missing_headers.
+    expect((await request(base, '/__cli/sync-api-tokens', {}, 'POST')).status).toBe(400);
+    // 2) Tampered HMAC headers are rejected with 401 unauthorized.
+    expect((await request(base, '/__cli/sync-api-tokens', {
+      'x-botmux-cli-ts': String(Date.now()),
+      'x-botmux-cli-nonce': 'bad-nonce',
+      'x-botmux-cli-auth': 'deadbeef',
+    }, 'POST')).status).toBe(401);
+    // 3) Valid signed loopback call tears down an active /events SSE connection for a revoked API token.
+    const sseToken = createApiToken({
+      name: 'sse-watcher',
+      scopes: ['sessions:read'],
+      ttl: '1h',
+      tokensPath: join(configDir, '.api-tokens.json'),
+    });
+    const sseController = new AbortController();
+    const sseRes = await loopbackFetch(`${base}/events`, {
+      method: 'GET',
+      headers: { authorization: `Bearer ${sseToken.token}` },
+      signal: sseController.signal,
+    });
+    expect(sseRes.status).toBe(200);
+    const reader = sseRes.body?.getReader();
+    expect(reader).toBeDefined();
+    // Wait until the SSE stream sends its initial frame so authSessionConnections has registered it.
+    const firstChunk = await Promise.race([
+      reader!.read(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('sse initial frame timeout')), 5_000)),
+    ]);
+    expect(firstChunk.done).toBe(false);
+
+    revokeApiToken({ id: sseToken.record.id, tokensPath: join(configDir, '.api-tokens.json') });
+    const dashboardPort = Number(readFileSync(join(configDir, '.dashboard-port'), 'utf8').trim());
+    const syncRes = await callDashboard({
+      configDir,
+      defaultPort: dashboardPort,
+      path: '/__cli/sync-api-tokens',
+      requestTimeoutMs: 5_000,
+    });
+    expect(syncRes.ok).toBe(true);
+
+    // The revoked token's live SSE stream must close promptly after /__cli/sync-api-tokens.
+    const streamClosed = await Promise.race([
+      (async () => {
+        try {
+          for (;;) {
+            const next = await reader!.read();
+            if (next.done) return true;
+          }
+        } catch {
+          return true;
+        }
+      })(),
+      new Promise<boolean>(resolve => setTimeout(() => resolve(false), 5_000)),
+    ]);
+    sseController.abort();
+    expect(streamClosed).toBe(true);
   } finally {
     if (dashboard && dashboard.exitCode === null && dashboard.signalCode === null) {
       const closed = once(dashboard, 'close');

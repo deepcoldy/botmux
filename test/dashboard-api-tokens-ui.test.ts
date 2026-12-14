@@ -164,4 +164,94 @@ describe('ApiTokensSection UI', () => {
     const row = renderer.root.findByProps({ 'data-api-token-row': 'tok_0123456789abcdef' });
     expect(row.props['data-api-token-status']).toBe('revoked');
   });
+
+  it('maps 503 token_store_unavailable and revocation_sync_unavailable to localized guidance and supports retry sync', async () => {
+    vi.stubGlobal('document', {
+      querySelector: (selector: string) =>
+        selector === 'meta[name="botmux-csrf"]'
+          ? { getAttribute: () => 'csrf-test-ticket' }
+          : null,
+    });
+
+    const record: UiApiTokenRecord = {
+      id: 'tok_abcdef0123456789',
+      name: 'cluster-ci',
+      tokenHint: 'secret',
+      scopes: ['status:read'],
+      createdAt: 1_750_000_000_000,
+      expiresAt: null,
+      revokedAt: null,
+      status: 'active',
+    };
+    let deleteAttempts = 0;
+    let listOutage = true;
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'GET' && url === '/api/tokens') {
+        if (listOutage) {
+          return jsonResponse({ ok: false, error: 'token_store_unavailable', message: 'provider timeout' }, 503);
+        }
+        return jsonResponse({ ok: true, tokens: [{ ...record }] });
+      }
+      if (method === 'DELETE' && url === `/api/tokens/${record.id}`) {
+        deleteAttempts += 1;
+        if (deleteAttempts === 1) {
+          record.status = 'revoked';
+          record.revokedAt = 1_750_000_010_000;
+          return jsonResponse({ ok: false, error: 'revocation_sync_unavailable', id: record.id }, 503);
+        }
+        return jsonResponse({ ok: true, found: true, revoked: true, alreadyRevoked: true, id: record.id });
+      }
+      return jsonResponse({ ok: false, error: 'unexpected' }, 404);
+    }));
+
+    const confirmSpy = vi.spyOn(confirmModal, 'confirm').mockResolvedValue(true);
+
+    const renderer = mount(React.createElement(ApiTokensSection));
+    await flushMicrotasks();
+
+    // 503 token_store_unavailable on initial GET renders friendly localized copy instead of raw error code.
+    const loadErr = renderer.root.findByProps({ 'data-api-tokens-error': '' });
+    expect(loadErr.children.join('')).not.toBe('token_store_unavailable');
+    expect(loadErr.children.join('')).toContain('重试');
+
+    // Refresh succeeds and renders token row.
+    listOutage = false;
+    const refreshBtn = renderer.root.findByProps({ 'data-action': 'refresh-api-tokens' });
+    await act(async () => {
+      refreshBtn.props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderer.root.findAllByProps({ 'data-api-token-row': record.id })).toHaveLength(1);
+
+    // First DELETE fails with 503 revocation_sync_unavailable -> shows localized retry guidance and Retry Sync button.
+    const revokeBtn = renderer.root.findByProps({ 'data-action': 'revoke-api-token' });
+    await act(async () => {
+      revokeBtn.props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    const syncErr = renderer.root.findByProps({ 'data-api-tokens-error': '' });
+    expect(syncErr.children.join('')).not.toBe('revocation_sync_unavailable');
+    expect(syncErr.children.join('')).toContain('重试同步');
+
+    // Clicking "Retry sync" retries DELETE without re-prompting confirmation modal and clears pending state.
+    const retryBtn = renderer.root.findByProps({ 'data-action': 'retry-revoke-sync' });
+    expect(retryBtn.props.disabled).toBe(false);
+    await act(async () => {
+      retryBtn.props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(deleteAttempts).toBe(2);
+    expect(renderer.root.findAllByProps({ 'data-action': 'retry-revoke-sync' })).toHaveLength(0);
+    expect(renderer.root.findAllByProps({ 'data-api-tokens-error': '' })).toHaveLength(0);
+  });
 });

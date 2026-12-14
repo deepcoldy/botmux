@@ -275,6 +275,12 @@ export function ReplicaPoolPanel({
                     <strong>{activeOverview.schedules.settledRetainedClaims}</strong>
                   </span>
                 ) : null}
+                {activeOverview.schedules.gcEligibleClaims > 0 ? (
+                  <span className="resource-pill" data-cluster-schedule-gc-eligible="">
+                    <span>{tr('monitoring.replicas.scheduleGcEligible')}</span>
+                    <strong>{activeOverview.schedules.gcEligibleClaims}</strong>
+                  </span>
+                ) : null}
               </>
             ) : null}
             {activeOverview.resources?.avgCpuPercent !== undefined ? (

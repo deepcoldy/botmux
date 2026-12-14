@@ -181,6 +181,20 @@ function CreateTokenDialog(props: {
   );
 }
 
+export function formatApiTokenError(
+  body: { error?: string; message?: string } | undefined,
+  status: number,
+  tr: (key: string) => string,
+): string {
+  if (body?.error === 'revocation_sync_unavailable') {
+    return tr('apiTokens.error.revocationSyncUnavailable');
+  }
+  if (body?.error === 'token_store_unavailable' || status === 503) {
+    return tr('apiTokens.error.storeUnavailable');
+  }
+  return body?.message ?? body?.error ?? `HTTP ${status}`;
+}
+
 export function ApiTokensSection(): React.JSX.Element {
   const tr = useT();
   const [tokens, setTokens] = useState<UiApiTokenRecord[]>([]);
@@ -192,19 +206,20 @@ export function ApiTokensSection(): React.JSX.Element {
   const [formError, setFormError] = useState<string | null>(null);
   const [createdBanner, setCreatedBanner] = useState<CreatedTokenBannerState | null>(null);
   const [copied, setCopied] = useState(false);
+  const [pendingSyncIds, setPendingSyncIds] = useState<ReadonlySet<string>>(() => new Set());
 
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await sendJson<{ ok?: boolean; tokens?: UiApiTokenRecord[]; error?: string }>('GET', '/api/tokens');
+      const res = await sendJson<{ ok?: boolean; tokens?: UiApiTokenRecord[]; error?: string; message?: string }>('GET', '/api/tokens');
       if (res.status === 403) {
         setOwnerOnly(true);
         setTokens([]);
         return;
       }
       if (!res.ok) {
-        setError(res.body?.error ?? `HTTP ${res.status}`);
+        setError(formatApiTokenError(res.body, res.status, tr));
         return;
       }
       setOwnerOnly(false);
@@ -214,7 +229,7 @@ export function ApiTokensSection(): React.JSX.Element {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [tr]);
 
   useEffect(() => {
     void load();
@@ -232,7 +247,7 @@ export function ApiTokensSection(): React.JSX.Element {
         message?: string;
       }>('POST', '/api/tokens', payload, controlCsrfHeaders());
       if (!res.ok || !res.body?.token || !res.body?.record) {
-        setFormError(res.body?.message ?? res.body?.error ?? `HTTP ${res.status}`);
+        setFormError(formatApiTokenError(res.body, res.status, tr));
         return;
       }
       setCreatingOpen(false);
@@ -246,15 +261,17 @@ export function ApiTokensSection(): React.JSX.Element {
     }
   };
 
-  const handleRevoke = async (record: UiApiTokenRecord) => {
-    const ok = await confirm({
-      title: tr('apiTokens.revokeConfirmTitle'),
-      message: tr('apiTokens.revokeConfirmBody', { name: record.name, id: record.id }),
-      confirmLabel: tr('apiTokens.revoke'),
-      cancelLabel: tr('apiTokens.cancel'),
-      danger: true,
-    });
-    if (!ok) return;
+  const handleRevoke = async (record: UiApiTokenRecord, options?: { skipConfirm?: boolean }) => {
+    if (!options?.skipConfirm) {
+      const ok = await confirm({
+        title: tr('apiTokens.revokeConfirmTitle'),
+        message: tr('apiTokens.revokeConfirmBody', { name: record.name, id: record.id }),
+        confirmLabel: tr('apiTokens.revoke'),
+        cancelLabel: tr('apiTokens.cancel'),
+        danger: true,
+      });
+      if (!ok) return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -265,9 +282,18 @@ export function ApiTokensSection(): React.JSX.Element {
         controlCsrfHeaders(),
       );
       if (!res.ok) {
-        setError(res.body?.message ?? res.body?.error ?? `HTTP ${res.status}`);
+        if (res.body?.error === 'revocation_sync_unavailable') {
+          setPendingSyncIds(prev => new Set(prev).add(record.id));
+        }
+        setError(formatApiTokenError(res.body, res.status, tr));
         return;
       }
+      setPendingSyncIds((prev) => {
+        if (!prev.has(record.id)) return prev;
+        const next = new Set(prev);
+        next.delete(record.id);
+        return next;
+      });
       if (createdBanner?.record.id === record.id) {
         setCreatedBanner(null);
       }
@@ -402,16 +428,29 @@ export function ApiTokensSection(): React.JSX.Element {
                 </td>
                 <td className="se-actions">
                   <div className="se-actions-inner">
-                    <button
-                      type="button"
-                      className="btn-link danger"
-                      data-action="revoke-api-token"
-                      data-token-id={rec.id}
-                      disabled={busy || rec.status === 'revoked'}
-                      onClick={() => void handleRevoke(rec)}
-                    >
-                      {rec.status === 'revoked' ? tr('apiTokens.status.revoked') : tr('apiTokens.revoke')}
-                    </button>
+                    {pendingSyncIds.has(rec.id) ? (
+                      <button
+                        type="button"
+                        className="btn-link danger"
+                        data-action="retry-revoke-sync"
+                        data-token-id={rec.id}
+                        disabled={busy}
+                        onClick={() => void handleRevoke(rec, { skipConfirm: true })}
+                      >
+                        {tr('apiTokens.retrySync')}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-link danger"
+                        data-action="revoke-api-token"
+                        data-token-id={rec.id}
+                        disabled={busy || rec.status === 'revoked'}
+                        onClick={() => void handleRevoke(rec)}
+                      >
+                        {rec.status === 'revoked' ? tr('apiTokens.status.revoked') : tr('apiTokens.revoke')}
+                      </button>
+                    )}
                   </div>
                 </td>
               </tr>
