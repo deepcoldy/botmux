@@ -356,4 +356,96 @@ describe('hosted revert-to-direct service', () => {
     expect(validateDirectCredentials).not.toHaveBeenCalled();
     expect(readFileSync(botsJsonPath, 'utf8')).toBe(before);
   });
+
+  it('aborts inside the atomic commit when the hosted row changed during the unbind window', async () => {
+    writeHosted();
+    const otherPlatform = 'https://platform-other.example.com';
+    const runConfigMutation = async <T>(mutation: () => Promise<T>): Promise<T> => {
+      // Out-of-band writer commits a different platform binding after the
+      // pre-release recheck but before our atomic callback reads the row.
+      mutateBotsJsonAtomic(botsJsonPath, rows => {
+        rows[0]!.larkTransport = {
+          mode: 'hosted', platformUrl: otherPlatform, hostedBotId: 'hb_other', credentialRef,
+        };
+        return { bots: rows, result: undefined };
+      });
+      return mutation();
+    };
+    const { instance, unbindPost, startBot } = service({ runConfigMutation });
+
+    const error = await instance.revertToDirect(request()).then(() => null, caught => caught);
+    expect(error).toMatchObject({ code: 'enrollment_conflict', statusCode: 409 });
+    // The concurrent platform binding must not be overwritten by the direct row.
+    const row = JSON.parse(readFileSync(botsJsonPath, 'utf8'))[0];
+    expect(row.larkTransport.platformUrl).toBe(otherPlatform);
+    expect(row).not.toHaveProperty('larkAppSecret');
+    expect(existsSync(credentialRef)).toBe(true);
+    expect(startBot).not.toHaveBeenCalled();
+    expect(unbindPost).toHaveBeenCalledTimes(1);
+  });
+
+  it('aborts before unbinding when the managed credential file changed during validation', async () => {
+    writeHosted();
+    const validateDirectCredentials = vi.fn(async () => {
+      writeFileSync(credentialRef, `${JSON.stringify({
+        hbt: 'rotated-hbt-canary', hostedBotId: 'hb_revert', generation: 9, incarnation: 1,
+      })}\n`, { mode: 0o600 });
+      return { ok: true, tenantAccessToken: 'validated-token', tokenExpiresIn: 7200 };
+    });
+    const { instance, unbindPost } = service({ validateDirectCredentials });
+
+    const error = await instance.revertToDirect(request()).then(() => null, caught => caught);
+    expect(error).toMatchObject({ code: 'enrollment_conflict', statusCode: 409 });
+    expect(unbindPost).not.toHaveBeenCalled();
+    expect(readFileSync(credentialRef, 'utf8')).toContain('rotated-hbt-canary');
+  });
+
+  it('does not adopt an ACK-lost direct commit whose row now carries a different secret', async () => {
+    writeHosted();
+    let mutations = 0;
+    const runConfigMutation = async <T>(mutation: () => Promise<T>): Promise<T> => {
+      mutations += 1;
+      const result = await mutation();
+      if (mutations === 1) {
+        // A concurrent operation finished the same appId with another secret.
+        mutateBotsJsonAtomic(botsJsonPath, rows => {
+          rows[0]!.larkAppSecret = 'concurrent-secret-canary';
+          return { bots: rows, result: undefined };
+        });
+        throw new Error('direct commit ACK lost after a concurrent secret change');
+      }
+      return result;
+    };
+    const { instance, startBot } = service({ runConfigMutation });
+
+    const error = await instance.revertToDirect(request()).then(() => null, caught => caught);
+    expect(error).toMatchObject({ code: 'config_write_failed' });
+    expect(startBot).not.toHaveBeenCalled();
+    expect(existsSync(credentialRef)).toBe(true);
+    expect(JSON.parse(readFileSync(botsJsonPath, 'utf8'))[0].larkAppSecret)
+      .toBe('concurrent-secret-canary');
+  });
+
+  it('treats a bare 404 without an error code as an already-released platform record', async () => {
+    writeHosted();
+    const { instance } = service({ unbindPost: vi.fn(async () => ({ status: 404, json: {} })) });
+    await expect(instance.revertToDirect(request())).resolves.toMatchObject({
+      ok: true, transportMode: 'direct', platformUnbindConfirmed: true,
+    });
+    expect(existsSync(credentialRef)).toBe(false);
+  });
+
+  it('does not start a previously stopped bot when the direct switch fails and rolls back', async () => {
+    writeHosted();
+    const startBot = vi.fn()
+      .mockResolvedValueOnce({ ok: false })
+      .mockResolvedValue({ ok: true });
+    const { instance } = service({ isRunning: false, startBot });
+
+    const error = await instance.revertToDirect(request()).then(() => null, caught => caught);
+    expect(error).toMatchObject({ code: 'lifecycle_failed', statusCode: 500 });
+    // Only the failed forward attempt; rollback must not pull a stopped bot back up.
+    expect(startBot).toHaveBeenCalledTimes(1);
+    expect(readFileSync(credentialRef, 'utf8')).toContain('hbt-revert-canary');
+  });
 });
