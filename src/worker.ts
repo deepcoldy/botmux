@@ -48657,6 +48657,8 @@ async function spawnCliBody(
     codexProfile: cfg.codexProfile,
     serviceTier: cfg.serviceTier,
     disableCliBypass: cfg.disableCliBypass === true,
+    qoderPermissionMode: cfg.qoderPermissionMode,
+    workflowNodeSession: cfg.workflowNodeSession === true,
     // OpenCode 2 probes the configured native binary. A wrapper may run a different installation.
     cliVersion: cfg.cliId === 'opencode2' && cfg.wrapperCli?.trim() ? undefined : cfg.cliVersion,
     settingsEnv: perBotSettingsEnv,
@@ -62899,6 +62901,8 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           startupCommands: msg.startupCommands,
           launchShell: msg.launchShell,
           replyDelivery: msg.replyDelivery,
+          qoderPermissionMode: msg.qoderPermissionMode,
+          disableCliBypass: msg.disableCliBypass,
         });
         if (patched.traexReconfigure) configureTraexAutoModel({ ...lastInitConfig, prompt: '' });
         if (patched.startupCommandsChanged) {

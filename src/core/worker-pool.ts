@@ -529,6 +529,7 @@ import { nativeFinalPublicationContent, outputDeliveryJournal, type OutputDelive
 import { recordSubstituteRouteReply } from '../services/substitute-route-audit.js';
 import { OutputDeliveryCoordinator, OutputDeliveryTerminalError, type OutputDeliveryControl } from '../services/output-delivery-coordinator.js';
 import { TurnSendLedger, FinalPublicationUnknownError } from '../services/turn-send-ledger.js';
+import { mergeQoderStartupAuthority, resolveEffectiveQoderPermissionMode } from '../services/qoder-permission-mode.js';
 import { createTurnResultRuntime, setTurnResultRuntime } from './turn-result-runtime.js';
 import { PersistentTurnResultStore } from '../services/persistent-turn-result-store.js';
 import type { TurnResult, TurnDeliveryReceipt } from '../services/turn-result.js';
@@ -1601,6 +1602,7 @@ import { settlePrincipalLaneOutboundProvenance } from './principal-lane-outbound
 import { hasPendingSessionTurns } from './session-turn-queue.js';
 import { DONE_REACTION_EMOJI_TYPE } from './pending-response.js';
 import { buildTerminalUrl, getTerminalProxyPort } from './terminal-url.js';
+import { isLocalAddressUrl } from '../im/lark/local-address-policy.js';
 import { prependBotmuxBin, resolveBotmuxWrapperBinDir } from './botmux-wrapper.js';
 import { snapshotProcessIdentities } from './current-actor-attestation.js';
 import { sameTrustedPrincipal } from './active-turn-authority.js';
@@ -2416,8 +2418,8 @@ export function setActiveSessionsRegistry(m: Map<string, DaemonSession> | undefi
   activeSessionsRegistry = m;
   if (!awaySummaryFocusRevocationRegistered) {
     awaySummaryFocusRevocationRegistered = true;
-    registerAwaySummaryFocusRevocationHandler(larkAppId => {
-      if (activeSessionsRegistry) cancelAwaySummaryFocusForBot(activeSessionsRegistry.values(), larkAppId);
+    registerAwaySummaryFocusRevocationHandler((larkAppId, transition) => {
+      if (activeSessionsRegistry) cancelAwaySummaryFocusForBot(activeSessionsRegistry.values(), larkAppId, transition);
     });
   }
   if (!m && finalOutputHandoffTimer) { clearInterval(finalOutputHandoffTimer); finalOutputHandoffTimer = undefined; }
@@ -4590,6 +4592,17 @@ function ordinaryTurnRecoveryWarning(
   return tr('worker.ordinary_recovery_non_retryable', { cliName }, locale);
 }
 
+/** Terminal URL for turn-failed / ordinary-recovery notice cards:
+ *  respects `hiddenStreamingCardButtons` (`'terminal'`) and omits local/private
+ *  terminal URLs when `hideLocalAddresses` is enabled (#4893). */
+function failureCardTerminalUrlFor(ds: DaemonSession, botCfg: BotConfig): string | undefined {
+  if (resolveHiddenStreamingCardButtons(botCfg).includes('terminal')) return undefined;
+  const url = readableTerminalUrlFor(ds);
+  if (!url) return undefined;
+  if (botCfg.hideLocalAddresses === true && isLocalAddressUrl(url)) return undefined;
+  return url;
+}
+
 /** 构造一张通用失败卡。两条通知路径（recovery warn / claude 终态兜底）共用它，
  *  以免同一件事在两处长得不一样。
  *
@@ -4597,7 +4610,7 @@ function ordinaryTurnRecoveryWarning(
  *  一次性凭据（handler 用 turnId 逐字比对），没有它就只剩「去看 Web 终端」。
  *  记录缺失是正常情况——turn 在 prompt 被 wrap 前就死掉时 buildFailedTurnRecord
  *  返回 undefined。 */
-function buildSessionTurnFailedCard(
+export function buildSessionTurnFailedCard(
   ds: DaemonSession,
   opts: {
     status: 'failed' | 'ambiguous';
@@ -4626,6 +4639,10 @@ function buildSessionTurnFailedCard(
   // 绝不 @ bot——那会触发对方新一轮）。
   const mentionOpenId = daemonCardFooterRecipientOpenId(ds)
     ?? failureNoticeFallbackMentionOpenId(ds);
+  const hiddenButtons = resolveHiddenStreamingCardButtons(botCfg);
+  const hideLocalAddresses = botCfg.hideLocalAddresses === true;
+  const terminalUrl = failureCardTerminalUrlFor(ds, botCfg);
+  const workingDir = ds.workingDir ?? ds.session.workingDir;
   const card = buildTurnFailedCard({
     rootId: sessionAnchorId(ds),
     sessionId: ds.session.sessionId,
@@ -4643,7 +4660,9 @@ function buildSessionTurnFailedCard(
     ...(directFailure ? { directFailure: true } : {}),
     ...(failedTurn ? { retryTurnId: failedTurn.turnId } : {}),
     ...(mentionOpenId ? { mentionOpenId } : {}),
-    terminalUrl: readableTerminalUrlFor(ds),
+    ...(terminalUrl ? { terminalUrl } : {}),
+    ...(hiddenButtons.length > 0 ? { hiddenButtons } : {}),
+    ...(hideLocalAddresses ? { hideLocalAddresses: true, ...(workingDir ? { workingDir } : {}) } : {}),
     locale: localeForBot(ds.larkAppId),
   });
   return appendFailedPromptActions(card, {
@@ -5111,6 +5130,10 @@ export function buildOrdinaryRecoveryNoticeCard(
     ?? daemonCardFooterRecipientOpenId(ds)
     ?? failureNoticeFallbackMentionOpenId(ds);
   const retried = record.retried?.state === 'accepted' ? record.retried : undefined;
+  const hiddenButtons = resolveHiddenStreamingCardButtons(botCfg);
+  const hideLocalAddresses = botCfg.hideLocalAddresses === true;
+  const terminalUrl = failureCardTerminalUrlFor(ds, botCfg);
+  const workingDir = ds.workingDir ?? ds.session.workingDir;
   return buildRecoveryFailedCard({
     rootId: sessionAnchorId(ds),
     sessionId: ds.session.sessionId,
@@ -5160,7 +5183,9 @@ export function buildOrdinaryRecoveryNoticeCard(
               ? 'scheduled'
               : cliId === 'claude-code' ? 'no_input' : 'unsupported',
           },
-    terminalUrl: readableTerminalUrlFor(ds),
+    ...(terminalUrl ? { terminalUrl } : {}),
+    ...(hiddenButtons.length > 0 ? { hiddenButtons } : {}),
+    ...(hideLocalAddresses ? { hideLocalAddresses: true, ...(workingDir ? { workingDir } : {}) } : {}),
     locale: localeForBot(ds.larkAppId),
   });
 }
@@ -5792,6 +5817,7 @@ export function ensureReadonlyTaskContinuationAttached(
         || (current.trustedController
           && current.trustedController.requestLarkAppId !== ds.larkAppId)) return false;
       try {
+        const parkedQoderSeq = ds.crashDiagnosticParked ? stageParkedQoderLaunchIntent(ds) : undefined;
         ds.worker.send({
           type: 'message',
           content: dispatch.prompt,
@@ -5799,6 +5825,7 @@ export function ensureReadonlyTaskContinuationAttached(
           dispatchAttempt: dispatch.dispatchAttempt,
           ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestLaunchCommandsForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
           ...(ds.crashDiagnosticParked ? { replyDelivery: latestReplyDeliveryForRespawn(ds) } : {}),
+          ...(ds.crashDiagnosticParked ? latestQoderLaunchPatchForRespawn(ds) : {}),
           trustedCaller: current.trustedCaller,
           ...(turnCallerOpenIdFor(ds, dispatch.turnId)
             ? { turnCallerOpenId: turnCallerOpenIdFor(ds, dispatch.turnId)! }
@@ -5812,6 +5839,11 @@ export function ensureReadonlyTaskContinuationAttached(
             authorizationMode: 'inherited',
           },
         } satisfies Extract<DaemonToWorker, { type: 'message' }>);
+        // No throw => transport accepted the handoff; send()===false is
+        // backpressure, not rejection, so confirm even when it returned false.
+        if (ds.crashDiagnosticParked) {
+          adoptParkedQoderLaunchPatch(ds, parkedQoderSeq);
+        }
         if (ds.session.oncallTraceDir) {
           rememberOncallTraceDispatch(ds, dispatch.turnId, dispatch.prompt, dispatch.dispatchAttempt);
         }
@@ -12645,6 +12677,283 @@ export function latestReplyDeliveryForRespawn(ds: DaemonSession): 'send' | 'tran
   }
 }
 
+/**
+ * Latest Qoder permission mode for an in-worker respawn. The restart IPC does
+ * not re-fork, so without this the replacement CLI keeps the fork-time snapshot.
+ * Returns null for a qoder bot whose mode is unset (clear a stale snapshot);
+ * undefined for lookup failure / non-qoder (do not carry, keep the snapshot).
+ */
+export function latestQoderPermissionModeForRespawn(
+  ds: DaemonSession,
+): import('../services/qoder-permission-mode.js').QoderPermissionMode | null | undefined {
+  try {
+    const botCfg = getBot(ds.larkAppId).config;
+    if (sessionCliId(ds, botCfg) !== 'qodercli') return undefined;
+    if (botCfg.qoderPermissionMode !== undefined) return botCfg.qoderPermissionMode;
+    // The Bot default CLI moved off qoder (which drops the bot-level mode), but
+    // this session is pinned to qoder. Preserve the mode adopted at its last
+    // fork (in-memory snapshot or persisted session field) instead of resetting
+    // the pinned session to legacy yolo. When neither survives, return undefined
+    // so the worker keeps its current safe value rather than being cleared.
+    if (botCfg.cliId !== 'qodercli') {
+      return ds.initConfig?.qoderPermissionMode ?? sessionQoderStartupAuthority(ds);
+    }
+    // Bot still defaults to qoder and the mode was explicitly unset → clear.
+    return null;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Latest disableCliBypass ceiling for an in-worker respawn. Only meaningful
+ *  for Qoder (whose permission mode resolves against it); return undefined for
+ *  other CLIs so restart messages keep their exact historical shape. */
+export function latestDisableCliBypassForRespawn(ds: DaemonSession): boolean | undefined {
+  try {
+    const botCfg = getBot(ds.larkAppId).config;
+    if (sessionCliId(ds, botCfg) !== 'qodercli') return undefined;
+    return botCfg.disableCliBypass === true;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Qoder launch fields to fold into a parked-worker `message`/restart patch.
+ * Returns `{}` for non-Qoder (or lookup failure) so exact IPC shapes are
+ * unchanged; for Qoder carries the tri-state mode (null = clear) and the fresh
+ * bypass ceiling together.
+ */
+export function latestQoderLaunchPatchForRespawn(
+  ds: DaemonSession,
+): { qoderPermissionMode?: import('../services/qoder-permission-mode.js').QoderPermissionMode | null; disableCliBypass?: boolean } {
+  const mode = latestQoderPermissionModeForRespawn(ds);
+  if (mode === undefined) return {};
+  return {
+    qoderPermissionMode: mode,
+    disableCliBypass: latestDisableCliBypassForRespawn(ds),
+  };
+}
+
+/**
+ * Raw configured Qoder mode for a cold-fork init. Live bot config wins; when the
+ * Bot default CLI moved off qoder (which drops the bot-level mode) but this
+ * session is pinned to qoder, fall back to the mode captured in the frozen
+ * `ds.initConfig` so the pinned session keeps its safe mode instead of yolo.
+ * Returns undefined when there is no mode to send (omit the field).
+ */
+export function resolveQoderModeForFork(
+  ds: DaemonSession,
+  botCfg: BotConfig,
+  agentCliId: string,
+): import('../services/qoder-permission-mode.js').QoderPermissionMode | undefined {
+  if (agentCliId !== 'qodercli') return undefined;
+  if (botCfg.qoderPermissionMode !== undefined) return botCfg.qoderPermissionMode;
+  if (botCfg.cliId !== 'qodercli') {
+    return ds.initConfig?.qoderPermissionMode ?? sessionQoderStartupAuthority(ds);
+  }
+  return undefined;
+}
+
+/** Init spread for a cold/adopted fork: resolved effective Qoder mode or {}. */
+export function qoderForkInitFields(
+  ds: DaemonSession,
+  botCfg: BotConfig,
+  agentCliId: string,
+  workflowNodeSession: boolean,
+): { qoderPermissionMode?: import('../services/qoder-permission-mode.js').QoderPermissionMode } {
+  const mode = resolveQoderModeForFork(ds, botCfg, agentCliId);
+  if (mode === undefined) return {};
+  return {
+    qoderPermissionMode: resolveEffectiveQoderPermissionMode({
+      configuredMode: mode,
+      disableCliBypass: botCfg.disableCliBypass === true,
+      workflowNodeSession,
+    }),
+  };
+}
+
+/**
+ * The mode a daemon restart / cold refork may safely use for this session: the
+ * strictest of the last confirmed authority and EVERY outstanding adoption
+ * intent (plus a legacy single pending slot). Multiple overlapping dispatches
+ * each keep their own token, so settling or discarding one never erases another.
+ * The merge is fail-closed toward the stricter mode, so a write failure or an
+ * undelivered permissive intent can never resurrect an older yolo authority.
+ */
+export function sessionQoderStartupAuthority(
+  ds: DaemonSession,
+): import('../services/qoder-permission-mode.js').QoderPermissionMode | undefined {
+  // Generation boundary: only intents NEWER than the last confirmed adoption can
+  // still represent an unresolved launch. Older intents are superseded by that
+  // confirmation and must not pin the authority forever. confirm() also reaps
+  // them; this filter keeps the invariant even if a reap write failed.
+  const confirmedSeq = ds.session.qoderStartupConfirmedSeq ?? 0;
+  const intentModes = (ds.session.qoderStartupModeIntents ?? [])
+    .filter(i => i.id > confirmedSeq)
+    .map(i => i.mode);
+  return mergeQoderStartupAuthority(ds.session.qoderStartupMode, ...intentModes);
+}
+
+function persistQoderSessionBestEffort(ds: DaemonSession, what: string): void {
+  try {
+    sessionStore.updateSession(ds.session);
+  } catch (error) {
+    // Used only for best-effort cleanup writes whose failure cannot change the
+    // safety decision (a durable intent already exists or nothing was staged).
+    logger.warn(
+      `[${tag(ds)}] Failed to persist Qoder startup-mode ${what}: `
+      + `${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+function qoderIntentList(ds: DaemonSession): NonNullable<DaemonSession['session']['qoderStartupModeIntents']> {
+  if (!Array.isArray(ds.session.qoderStartupModeIntents)) ds.session.qoderStartupModeIntents = [];
+  return ds.session.qoderStartupModeIntents;
+}
+
+/**
+ * Stage the mode about to be dispatched as a durable outstanding intent BEFORE
+ * the IPC send, and return its persisted monotonic adoption identity. Every
+ * overlap keeps its own entry; the single-slot overwrite bug is gone.
+ *
+ * This write is a MANDATORY precondition of sending a mode-bearing IPC: if it
+ * cannot be persisted, the caller must abort before `send()` — otherwise a later
+ * confirm-write failure or daemon restart could leave only the older, less-safe
+ * durable authority. On failure the counter/list are rolled back and the error
+ * is rethrown into the caller's pre-send abort path.
+ */
+export function stageQoderStartupModeIntent(
+  ds: DaemonSession,
+  mode: import('../services/qoder-permission-mode.js').QoderPermissionMode | null | undefined,
+): number {
+  const intentMode = mode ?? null;
+  const previousSeq = ds.session.qoderStartupIntentSeq ?? 0;
+  const id = previousSeq + 1;
+  const intents = qoderIntentList(ds);
+  const previousIntents = intents.slice();
+  ds.session.qoderStartupIntentSeq = id;
+  intents.push({ id, mode: intentMode });
+  try {
+    sessionStore.updateSession(ds.session);
+  } catch (error) {
+    ds.session.qoderStartupIntentSeq = previousSeq;
+    ds.session.qoderStartupModeIntents = previousIntents;
+    throw error;
+  }
+  return id;
+}
+
+/**
+ * Settle one staged intent at the real delivery boundary (worker receipt /
+ * accepted restart / accepted parked message).
+ *
+ * Lifecycle reconciliation: confirming identity N means operation N reached a
+ * real delivery boundary and supersedes every OLDER staged operation, so all
+ * intents with id <= N are retired. Newer (id > N) in-flight intents are kept.
+ * The confirmed baseline advances only for a newer identity, so an older late
+ * receipt can never downgrade a newer adoption (same-generation ABA included).
+ *
+ * On a session-write failure the intent list is restored in memory to the
+ * durably-staged state; the optimistic confirmed baseline is kept (never rolled
+ * back to an older yolo). The disk still holds the staged intents, so a reload
+ * merges to the strictest authority. Never throws into the delivery path.
+ *
+ * The no-identity form is a test/compat seam that writes the baseline directly.
+ */
+export function confirmAdoptedQoderStartupMode(
+  ds: DaemonSession,
+  mode?: import('../services/qoder-permission-mode.js').QoderPermissionMode | null,
+  identity?: number,
+): void {
+  const intents = qoderIntentList(ds);
+  const previousIntents = intents.slice();
+  const prevConfirmedSeq = ds.session.qoderStartupConfirmedSeq ?? 0;
+
+  if (identity === undefined) {
+    const next = mode ?? undefined;
+    if (ds.session.qoderStartupMode === next) return;
+    ds.session.qoderStartupMode = next;
+    ds.session.qoderStartupConfirmedSeq = Math.max(prevConfirmedSeq, 0);
+  } else {
+    const idx = intents.findIndex(i => i.id === identity);
+    const next = (mode === undefined && idx >= 0 ? intents[idx].mode : mode) ?? undefined;
+    const shouldAdvance = identity > prevConfirmedSeq;
+    // Retire this token and every older superseded intent; keep newer ones.
+    const remaining = intents.filter(i => i.id > identity);
+    if (idx < 0 && remaining.length === intents.length && !shouldAdvance) return;
+    ds.session.qoderStartupModeIntents = remaining;
+    if (shouldAdvance) {
+      ds.session.qoderStartupMode = next;
+      ds.session.qoderStartupConfirmedSeq = identity;
+    }
+  }
+
+  try {
+    sessionStore.updateSession(ds.session);
+  } catch (error) {
+    // Restore the durably-staged intent set so memory matches disk; keep the
+    // optimistic confirmed advancement (the staged intents keep it safe).
+    ds.session.qoderStartupModeIntents = previousIntents;
+    logger.warn(
+      `[${tag(ds)}] Failed to confirm adopted Qoder startup mode `
+      + `(${String(mode)}); staged intents remain durable: `
+      + `${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+/**
+ * Drop ONE outstanding intent by explicit token ONLY for a provably never-sent
+ * adoption — a pre-send rejection or a bootstrap abort before the dispatch
+ * closure ran. Other intents (including an older safe one) are preserved.
+ *
+ * Ambiguous outcomes (IPC/receipt timeout, callback error, worker exit after the
+ * message was enqueued) must NOT call this: the delivery may have happened, and
+ * the fail-closed intent must survive until a newer confirmation reconciles it.
+ *
+ * An explicit token is mandatory: a token-less call would otherwise erase
+ * unrelated outstanding intents from a different (possibly already accepted)
+ * launch.
+ */
+export function discardQoderStartupModeIntent(ds: DaemonSession, identity: number): void {
+  const intents = qoderIntentList(ds);
+  const next = intents.filter(i => i.id !== identity);
+  if (next.length === intents.length) return;
+  ds.session.qoderStartupModeIntents = next;
+  persistQoderSessionBestEffort(ds, 'intent discard');
+}
+
+/**
+ * Stage the Qoder patch of an about-to-be-sent crash-parked message as a
+ * durable pending intent (mandatory pre-send safety net). Returns the adoption
+ * identity, or `undefined` when the patch carries no Qoder key.
+ */
+export function stageParkedQoderLaunchIntent(ds: DaemonSession): number | undefined {
+  const patch = latestQoderLaunchPatchForRespawn(ds);
+  if (Object.prototype.hasOwnProperty.call(patch, 'qoderPermissionMode')) {
+    return stageQoderStartupModeIntent(ds, patch.qoderPermissionMode);
+  }
+  return undefined;
+}
+
+/**
+ * Commit the Qoder launch patch carried by a crash-parked message that was just
+ * accepted: mirror it into the daemon init snapshot (same-process fallback) and
+ * confirm the durable adopted mode. Shared by every parked admission path so no
+ * respawn entry point can leave the durable stamp stale. A patch without the
+ * key (non-Qoder / lookup failure) leaves the prior stamp untouched. The
+ * caller is responsible for staging the pending intent before the send.
+ */
+export function adoptParkedQoderLaunchPatch(ds: DaemonSession, identity?: number): void {
+  const patch = latestQoderLaunchPatchForRespawn(ds);
+  if (ds.initConfig) applyRespawnConfigPatch(ds.initConfig, patch);
+  if (Object.prototype.hasOwnProperty.call(patch, 'qoderPermissionMode')) {
+    confirmAdoptedQoderStartupMode(ds, patch.qoderPermissionMode ?? null, identity);
+  }
+}
+
 
 export function latestLarkToolBindingForRespawn(ds: DaemonSession): boolean | null | undefined {
   try {
@@ -12823,8 +13132,41 @@ export function requestSessionRestart(
     } catch (hookError) {
       logger.warn(`[${tag(ds)}] restart-begin lifecycle hook failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
     }
+    // Shared start-failure reconciliation for BOTH the synchronous throw path
+    // and a send throw that surfaces later inside the bootstrap FIFO flush (which
+    // runs outside execute()'s stack). Restores the optimistic readiness clears
+    // and fires the restart-abort hold rollback exactly once per attempt.
+    const handleRestartStartFailure = (error: unknown): void => {
+      start.failure = { error };
+      const priorReadiness = untouchedRestartReadiness.get(attemptId);
+      if (priorReadiness) {
+        ds.workerReady = priorReadiness.workerReady;
+        ds.cliReady = priorReadiness.cliReady;
+      }
+      untouchedRestartReadiness.delete(attemptId);
+      try {
+        callbacks?.onSessionRestartAborted?.(ds, { workerGeneration: ds.workerGeneration, error });
+      } catch (hookError) {
+        logger.warn(`[${tag(ds)}] restart-aborted callback failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
+      }
+      if (isSessionLaunchModelBlockedError(error) && callbacks && observer.source !== 'cli_crash') {
+        const content = tr('worker.traex_auto_model.catalog_empty', {}, botLocale(getBot(ds.larkAppId).config));
+        void callbacks.sessionReply(sessionAnchorId(ds), content, 'text', ds.larkAppId,
+          ds.currentReplyTarget?.turnId, { sourceSessionId: ds.session.sessionId }).catch(replyError => {
+            logger.error(`[${tag(ds)}] Failed to report empty TraeX model pool: ${String(replyError)}`);
+          });
+      }
+      const before = topicEffortRestartReadiness.get(ds.session.sessionId);
+      if (opts.topicEffort && before?.attemptId === attemptId && before.worker === ds.worker
+        && before.workerGeneration === ds.workerGeneration) {
+        ds.workerReady = before.workerReady;
+        ds.cliReady = before.cliReady;
+        topicEffortRestartReadiness.delete(ds.session.sessionId);
+      }
+    };
     try {
       if (ds.worker && !ds.worker.killed) {
+        const restartTarget = ds.worker;
         const previousSessionModel = ds.session.model;
         const previousInitModel = ds.initConfig?.model;
         const applyPin = opts.applyModelPinNow && ds.session.cliId === 'codex' ? ds.session.modelPin : undefined;
@@ -12848,34 +13190,119 @@ export function requestSessionRestart(
         ds.cliReady = false;
         try {
           const restartEnv = opts.topicEffort ? undefined : restartSessionEnvFields(ds);
-          ds.worker.send({ type: 'restart', attemptId, ...restartIpcReason(observer.source), ...cwdMove,
-            ...(opts.allowUnconfirmedActivationReplay === true ? { allowUnconfirmedActivationReplay: true as const } : {}),
-            ...(opts.launchSettingChange ? { launchSettingChange: true as const } : {}),
-            ...(opts.topicEffort ? {} : { ...restartEnv, ...pinEffort, ...(opts.preserveClaudeAdvisor ? preservedClaudeAdvisorForRespawn(ds) : latestClaudeAdvisorForRespawn(ds)) }), model, codexModelPinApply,
-            ...(opts.topicEffort ? { topicEffort: opts.topicEffort } : {}),
-            traexAutoModel: opts.topicEffort ? null : latestTraexAutoModelForRespawn(ds),
-            ...(opts.topicEffort ? {} : { codexRpcInput: latestCodexRpcInputForRespawn(ds),
-              larkToolBinding: latestLarkToolBindingForRespawn(ds),
-              triggerUserAuth: latestTriggerUserAuthForRespawn(ds),
-              replyDelivery: latestReplyDeliveryForRespawn(ds),
-              ...latestLaunchCommandsForRespawn(ds),
-              ...(nextStatuslineLaunchGen ? { statuslineLaunchGen: nextStatuslineLaunchGen } : {}) }) } as DaemonToWorker);
-          // The Worker folds this tri-state patch into lastInitConfig before
-          // respawning. Mirror exactly the fields that were actually sent into
-          // the Daemon snapshot too: host-side TraeX catalog readers derive
-          // their environment, cache-key fingerprint and cwd from ds.initConfig.
-          // Do this only after send succeeds; undefined keeps the old snapshot,
-          // while null explicitly clears it just as it does in the Worker.
-          if (ds.initConfig && (restartEnv?.env !== undefined || cwdMove.updateWorkingDir)) {
-            applyRespawnConfigPatch(ds.initConfig, {
-              ...restartEnv, workingDir: cwdMove.updateWorkingDir,
-            });
+          // Only Qoder sessions carry these keys; spreading an explicit
+          // undefined/false onto other CLIs would change the exact restart IPC
+          // shape asserted by crash-loop tests.
+          const restartQoderMode = opts.topicEffort ? undefined : latestQoderPermissionModeForRespawn(ds);
+          const restartQoderBypass = opts.topicEffort ? undefined : latestDisableCliBypassForRespawn(ds);
+          const restartQoderPatch: { qoderPermissionMode?: import('../services/qoder-permission-mode.js').QoderPermissionMode | null; disableCliBypass?: boolean } = restartQoderMode !== undefined
+            ? { qoderPermissionMode: restartQoderMode, ...(restartQoderBypass !== undefined ? { disableCliBypass: restartQoderBypass } : {}) }
+            : {};
+          // Durable fail-closed intent BEFORE the send. The stage write is a
+          // mandatory precondition: if it throws, control jumps to the catch
+          // and the restart IPC is never sent. The returned identity CAS-guards
+          // the confirm against a stale same-generation init receipt.
+          let restartQoderSeq: number | undefined;
+          if (!opts.topicEffort
+            && Object.prototype.hasOwnProperty.call(restartQoderPatch, 'qoderPermissionMode')) {
+            restartQoderSeq = stageQoderStartupModeIntent(ds, restartQoderPatch.qoderPermissionMode);
           }
-          ds.cliStartupFailureReason = undefined;
+          // Post-send snapshot mirror + ledger confirmation. Runs only once the
+          // restart IPC has actually been handed to the ordered transport.
+          const settleRestartDispatch = (): void => {
+            // The Worker folds this tri-state patch into lastInitConfig before
+            // respawning. Mirror exactly the fields actually sent into the Daemon
+            // snapshot too: host-side TraeX catalog readers derive env/cache/cwd.
+            if (ds.initConfig && (restartEnv?.env !== undefined || cwdMove.updateWorkingDir)) {
+              applyRespawnConfigPatch(ds.initConfig, {
+                ...restartEnv, workingDir: cwdMove.updateWorkingDir,
+              });
+            }
+            // Mirror EXACTLY the Qoder fields captured in the enqueued IPC (not a
+            // fresh config read): while queued the bot config may change, and the
+            // worker must not be mirrored a different mode/bypass than it receives.
+            if (ds.initConfig && !opts.topicEffort
+              && Object.prototype.hasOwnProperty.call(restartQoderPatch, 'qoderPermissionMode')) {
+              applyRespawnConfigPatch(ds.initConfig, {
+                qoderPermissionMode: restartQoderPatch.qoderPermissionMode,
+                ...(Object.prototype.hasOwnProperty.call(restartQoderPatch, 'disableCliBypass')
+                  ? { disableCliBypass: restartQoderPatch.disableCliBypass }
+                  : {}),
+              });
+            }
+            // Under bootstrap FIFO ordering the older init was delivered before
+            // this restart, so reconciling/retiring older intents here is valid.
+            if (!opts.topicEffort
+              && Object.prototype.hasOwnProperty.call(restartQoderPatch, 'qoderPermissionMode')) {
+              confirmAdoptedQoderStartupMode(ds, restartQoderPatch.qoderPermissionMode ?? null, restartQoderSeq);
+            }
+            ds.cliStartupFailureReason = undefined;
+            // Fence late writes only once the restart IPC actually dispatched.
+            // For a bootstrap-queued restart this runs at flush success; a queued
+            // send failure must not advance the generation (else stale quota/
+            // statusline filtering hides the old CLI).
+            if (nextStatuslineLaunchGen) speculateStatuslineLaunchGen(ds, nextStatuslineLaunchGen);
+          };
+          // Order behind any init still queued in the standalone IPC-bootstrap
+          // FIFO. Without this a restart could overtake the fork init, reach the
+          // worker before lastInitConfig exists, and make token order diverge from
+          // real delivery order. When no bootstrap queue exists this dispatches
+          // synchronously.
+          const dispatchRestart = (queued?: boolean): void => {
+            try {
+              restartTarget.send({ type: 'restart', attemptId, ...restartIpcReason(observer.source), ...cwdMove,
+                ...(opts.allowUnconfirmedActivationReplay === true ? { allowUnconfirmedActivationReplay: true as const } : {}),
+                ...(opts.launchSettingChange ? { launchSettingChange: true as const } : {}),
+                ...(opts.topicEffort ? {} : { ...restartEnv, ...pinEffort, ...(opts.preserveClaudeAdvisor ? preservedClaudeAdvisorForRespawn(ds) : latestClaudeAdvisorForRespawn(ds)) }), model, codexModelPinApply,
+                ...(opts.topicEffort ? { topicEffort: opts.topicEffort } : {}),
+                ...restartQoderPatch,
+                traexAutoModel: opts.topicEffort ? null : latestTraexAutoModelForRespawn(ds),
+                ...(opts.topicEffort ? {} : { codexRpcInput: latestCodexRpcInputForRespawn(ds),
+                  larkToolBinding: latestLarkToolBindingForRespawn(ds),
+                  triggerUserAuth: latestTriggerUserAuthForRespawn(ds),
+                  replyDelivery: latestReplyDeliveryForRespawn(ds),
+                  ...latestLaunchCommandsForRespawn(ds),
+                  ...(nextStatuslineLaunchGen ? { statuslineLaunchGen: nextStatuslineLaunchGen } : {}) }) } as DaemonToWorker);
+            } catch (sendError) {
+              // Roll back the model in both paths.
+              if (!opts.topicEffort && ds.session.model !== previousSessionModel) {
+                ds.session.model = previousSessionModel;
+                try { sessionStore.updateSession(ds.session); } catch { /* best-effort rollback */ }
+              }
+              if (!opts.topicEffort && ds.initConfig && ds.initConfig.model !== previousInitModel) {
+                ds.initConfig.model = previousInitModel;
+              }
+              if (queued) {
+                // This runs later inside the FIFO flush whose try/catch only logs;
+                // reuse the exact synchronous start-failure reconciliation
+                // (readiness restore + restart-abort) then settle the coordinator
+                // so observer/readiness recover and the next restart is fresh.
+                handleRestartStartFailure(sendError);
+                restartCoordinator.resolve(ds.session.sessionId, attemptId, 'failed');
+                logger.warn(
+                  `[${tag(ds)}] queued restart IPC dispatch failed for attempt ${attemptId}: `
+                  + `${sendError instanceof Error ? sendError.message : String(sendError)}`,
+                );
+                return;
+              }
+              // Synchronous dispatch: preserve the historical throw so the execute
+              // stack / coordinator catch and higher layers (502, kill fallback) behave.
+              throw sendError;
+            }
+            settleRestartDispatch();
+          };
+          const restartArmed = afterWorkerIpcBootstrap(restartTarget, dispatchRestart, () => {
+            // Worker exited while the restart was still queued behind bootstrap:
+            // it was provably never sent, so release this send's own intent.
+            if (restartQoderSeq !== undefined) discardQoderStartupModeIntent(ds, restartQoderSeq);
+          });
+          if (!restartArmed) {
+            // Synchronous pre-send unavailability: settle via the same path the
+            // old throw-through-execute used (the outer catch also rolls back).
+            throw new Error('restart worker unavailable');
+          }
         } catch (sendError) {
-          // IPC send failed before the worker was told to respawn: roll back
-          // the pre-persisted launch model so the still-running CLI keeps its
-          // real model identity and statusline snapshot intact.
+          // Synchronous (non-deferred) dispatch failure from dispatchRestart.
           if (!opts.topicEffort && ds.session.model !== previousSessionModel) {
             ds.session.model = previousSessionModel;
             try { sessionStore.updateSession(ds.session); } catch { /* best-effort rollback */ }
@@ -12885,11 +13312,10 @@ export function requestSessionRestart(
           }
           throw sendError;
         }
-        // Fence late writes while the replacement is being negotiated, but do
-        // not clear the snapshot or mark the active model stale yet: a folded
-        // restart may keep the current CLI, and a warm reattach may reuse an
-        // older pane. The worker's attestation commits the actual outcome.
-        if (!opts.topicEffort && nextStatuslineLaunchGen) speculateStatuslineLaunchGen(ds, nextStatuslineLaunchGen);
+        // The statusline-generation fence is advanced inside settleRestartDispatch
+        // only after a successful dispatch (including the bootstrap-flush success),
+        // so a queued send failure cannot leave a stale generation filtering the
+        // old CLI's quota/statusline.
         return;
       }
       if (opts.applyModelPinNow) throw new Error('Codex model pin worker changed before restart');
@@ -12916,41 +13342,7 @@ export function requestSessionRestart(
         restartAttemptId: attemptId,
       });
     } catch (error) {
-      start.failure = { error };
-      // Roll back the optimistic readiness clears before the abort callback
-      // re-observes the healthy old CLI (R19 P2-2); the snapshot is absent
-      // when the failure happened before the clears (e.g. model persistence).
-      const priorReadiness = untouchedRestartReadiness.get(attemptId);
-      if (priorReadiness) {
-        ds.workerReady = priorReadiness.workerReady;
-        ds.cliReady = priorReadiness.cliReady;
-      }
-      untouchedRestartReadiness.delete(attemptId);
-      // The restart-begin hold was opened before the attempt failed to start
-      // (persistence/send/fork error): let the daemon roll it back and re-arm
-      // the still-healthy old CLI instead of holding until the TTL.
-      try {
-        callbacks?.onSessionRestartAborted?.(ds, { workerGeneration: ds.workerGeneration, error });
-      } catch (hookError) {
-        logger.warn(`[${tag(ds)}] restart-aborted callback failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
-      }
-      if (isSessionLaunchModelBlockedError(error) && callbacks && observer.source !== 'cli_crash') {
-        const content = tr('worker.traex_auto_model.catalog_empty', {}, botLocale(getBot(ds.larkAppId).config));
-        // The coordinator settles the restart observer as failed; this notice
-        // carries the machine-readable catalog_empty reason to the same turn.
-        void callbacks.sessionReply(sessionAnchorId(ds), content, 'text', ds.larkAppId,
-          ds.currentReplyTarget?.turnId, { sourceSessionId: ds.session.sessionId }).catch(replyError => {
-            logger.error(`[${tag(ds)}] Failed to report empty TraeX model pool: ${String(replyError)}`);
-          });
-      }
-      const before = topicEffortRestartReadiness.get(ds.session.sessionId);
-      if (opts.topicEffort && before?.attemptId === attemptId && before.worker === ds.worker
-        && before.workerGeneration === ds.workerGeneration) {
-        ds.workerReady = before.workerReady;
-        ds.cliReady = before.cliReady;
-        topicEffortRestartReadiness.delete(ds.session.sessionId);
-      }
-
+      handleRestartStartFailure(error);
       // Rethrow: the coordinator settles this fresh attempt as `failed`.
       throw error;
     }
@@ -25047,6 +25439,7 @@ function sendWorkerInputUnmetered(
     ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
     ...(ds.crashDiagnosticParked ? { larkToolBinding: latestLarkToolBindingForRespawn(ds), triggerUserAuth: latestTriggerUserAuthForRespawn(ds) } : {}),
     ...(ds.crashDiagnosticParked ? { replyDelivery: latestReplyDeliveryForRespawn(ds) } : {}),
+    ...(ds.crashDiagnosticParked ? latestQoderLaunchPatchForRespawn(ds) : {}),
     ...(ds.crashDiagnosticParked ? latestLaunchCommandsForRespawn(ds) : {}),
     ...(codexAppInput ? { codexAppInput } : {}),
     ...(localImages ? { localImages } : {}),
@@ -25118,8 +25511,17 @@ function sendWorkerInputUnmetered(
     }
     return sendWorkerSessionInput(ds, message, { snapshot, onAbort, onIpcDispatched: deliverNotice });
   };
+  let parkedQoderSeq: number | undefined;
   try {
+    // Mandatory durable pending before the handoff; a stage write failure
+    // throws into the catch and aborts the send.
+    if (ds.crashDiagnosticParked) parkedQoderSeq = stageParkedQoderLaunchIntent(ds);
     if (!performSend()) {
+      // Hard pre-send rejection (no live/current worker or admission reject):
+      // definitively not delivered, so drop ONLY this send's own staged intent.
+      // A non-parked send stages nothing (token undefined) and must never erase
+      // unrelated outstanding intents from another launch.
+      if (parkedQoderSeq !== undefined) discardQoderStartupModeIntent(ds, parkedQoderSeq);
       rollbackAcceptedCodexAppDispatch(
         ds,
         codexAppDispatchId,
@@ -25129,7 +25531,13 @@ function sendWorkerInputUnmetered(
       rollbackIdleRetry();
       return false;
     }
-    if (ds.crashDiagnosticParked) ds.cliStartupFailureReason = undefined;
+    if (ds.crashDiagnosticParked) {
+      ds.cliStartupFailureReason = undefined;
+      // The parked message folded the Qoder launch patch into the worker's
+      // lastInitConfig; mirror it into the daemon snapshot too and confirm the
+      // durable adopted mode only now that the handoff was accepted.
+      adoptParkedQoderLaunchPatch(ds, parkedQoderSeq);
+    }
   } catch (error) {
     rollbackAcceptedCodexAppDispatch(
       ds,
@@ -25716,6 +26124,7 @@ export function promoteQueuedActivationTail(
         admittedExecution = controller.admitInput(head.turnId, head.dispatchAttempt);
       }
     }
+    const promotedParkedQoderSeq = ds.crashDiagnosticParked ? stageParkedQoderLaunchIntent(ds) : undefined;
     ds.worker!.send({
       type: 'message',
       content: exactInput.content,
@@ -25725,6 +26134,7 @@ export function promoteQueuedActivationTail(
       ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
       ...(ds.crashDiagnosticParked ? { larkToolBinding: latestLarkToolBindingForRespawn(ds), triggerUserAuth: latestTriggerUserAuthForRespawn(ds) } : {}),
       ...(ds.crashDiagnosticParked ? { replyDelivery: latestReplyDeliveryForRespawn(ds) } : {}),
+      ...(ds.crashDiagnosticParked ? latestQoderLaunchPatchForRespawn(ds) : {}),
       ...(ds.crashDiagnosticParked ? latestLaunchCommandsForRespawn(ds) : {}),
       ...(codexAppInput ? { codexAppInput } : {}),
       ...(localImagesForSession(ds, sessionCliId(ds, getBot(ds.larkAppId).config), exactInput)
@@ -25757,6 +26167,10 @@ export function promoteQueuedActivationTail(
       ...(vcMeetingImTurnOrigin ? { vcMeetingImTurnOrigin } : {}),
       ...(admittedExecution ? { sessionCommand: { version: 2 as const, execution: admittedExecution } } : {}),
     } as DaemonToWorker);
+    // No throw => transport owns the handoff; false is backpressure, not reject.
+    if (ds.crashDiagnosticParked) {
+      adoptParkedQoderLaunchPatch(ds, promotedParkedQoderSeq);
+    }
     if (ds.session.oncallTraceDir) {
       rememberOncallTraceDispatch(ds, head.turnId, exactInput.content, head.dispatchAttempt);
     }
@@ -28471,6 +28885,10 @@ function forkWorkerPrepared(
   // The accepted-input queue belongs to the CLI generation being retired.
   clearAcceptedInputTurns(ds);
   ds.protectedLoopbackProxyAttestation = undefined;
+  // Snapshot the last successfully delivered init so a pre-delivery fork failure
+  // can roll the daemon snapshot back: the new initMsg (with its Qoder mode) is
+  // only authoritative once its IPC is accepted, and the catch kills the child.
+  const previousInitConfigBeforeFork = ds.initConfig;
   try {
   // Per-turn authority is never inferred from mutable session state. Human
   // message routes pass their accepted Lark message id explicitly; restore,
@@ -29157,6 +29575,7 @@ function forkWorkerPrepared(
     dshProfile: botCfg.dshProfile,
     // dsh runtime variant (official runner vs dsh-tui PTY TUI).
     dshRuntime: botCfg.dshRuntime,
+    ...qoderForkInitFields(ds, botCfg, agentCfg.cliId, isWorkflowNodeSessionMarker(ds.session.workflowNode)),
     disableCliBypass: botCfg.disableCliBypass === true,
     // Codex App no-progress nudge tuning: read live from bot config so
     // /config set noProgressNotify takes effect on the next worker fork
@@ -29559,34 +29978,87 @@ function forkWorkerPrepared(
     const initCallerOpenId = turnCallerOpenIdFor(ds, initMsg.turnId);
     if (initCallerOpenId) initMsg = { ...initMsg, turnCallerOpenId: initCallerOpenId };
   }
+  // Qoder startup-intent accounting is isolated to Qoder launches: a non-Qoder
+  // fork/adopt must not write (or be blocked by a failure of) the Qoder ledger.
+  // For Qoder the mandatory durable stage throws and aborts the fork via the outer
+  // pre-init catch if the safety intent cannot persist. The returned token is
+  // the per-intent settlement identity.
+  const isQoderFork = agentCfg.cliId === 'qodercli';
+  const initAdoptionSeq = isQoderFork
+    ? stageQoderStartupModeIntent(ds, initMsg.qoderPermissionMode)
+    : undefined;
+  // Roll back the pre-delivery daemon snapshot when this fork's init is
+  // PROVABLY never sent (pre-send rejection / bootstrap abort). Ambiguous
+  // outcomes (timeout / callback error / enqueue-then-exit) must NOT call this:
+  // the intent stays for the stricter fail-closed merge.
+  const rollbackUndeliveredForkInit = (): void => {
+    // A newer fork may already own ds.initConfig and its own intent; never clobber
+    // that generation. Only roll back when this fork is current.
+    if (ds.worker === worker && ds.workerGeneration === workerGeneration) {
+      ds.initConfig = previousInitConfigBeforeFork;
+      if (initAdoptionSeq !== undefined) discardQoderStartupModeIntent(ds, initAdoptionSeq);
+    }
+  };
   if (shouldTrackOrdinaryImDelivery(ds, initMsg)) {
-    if (sendOrdinaryImDeliveryTracked(ds, initMsg, onIpcDispatchAttempted, () =>
+    // The CONFIRMED advance happens only on the worker receipt ACK below, never
+    // on the tracked-delivery boolean (which is also true for a throw-accepted
+    // retry or a mere bootstrap queue). Reconciliation retires older intents.
+    const trackedAccepted = sendOrdinaryImDeliveryTracked(ds, initMsg, onIpcDispatchAttempted, () => {
+      if (ds.worker === worker && ds.workerGeneration === workerGeneration
+        && initAdoptionSeq !== undefined) {
+        confirmAdoptedQoderStartupMode(ds, initMsg.qoderPermissionMode, initAdoptionSeq);
+      }
       deliverMojoNoticesForAcceptedInput(ds, prompt, initAttributionTurnId, initDispatchAttempt,
-        opts.memoryNoticeAudience === 'owner-only'))) {
+        opts.memoryNoticeAudience === 'owner-only');
+    });
+    if (trackedAccepted) {
       commitAcceptedInputTitle(ds, initTitlePlan);
+    } else if (initAdoptionSeq !== undefined) {
+      // No delivery record was established (bad worker/generation or admission
+      // reject): a definitive pre-send refusal, so drop this exact intent.
+      discardQoderStartupModeIntent(ds, initAdoptionSeq);
     }
   } else {
-    afterWorkerIpcBootstrap(worker, () => {
+    const bootstrapArmed = afterWorkerIpcBootstrap(worker, () => {
       if (ds.worker !== worker || ds.workerGeneration !== workerGeneration || !canForkRegisteredSession(ds)) return;
       // Bootstrap may wait while a human stops, supersedes the task, or rebinds
       // the assistant owner. The fork-time admission does not cover this later
       // IPC boundary; never release the old opening prompt into a stale worker.
-      if (!assistantLiveInputAdmission(ds, initAttributionTurnId, { context: 'worker init delivery' })) return;
+      if (!assistantLiveInputAdmission(ds, initAttributionTurnId, { context: 'worker init delivery' })) {
+        rollbackUndeliveredForkInit();
+        return;
+      }
       // A blank worker can still serve a new input, but must not inherit the claim.
       if (!continuationStillAllowed()) delete initMsg.deploymentContinuation;
       onIpcDispatchAttempted?.();
-      const sent = worker.send(initMsg);
+      try {
+        worker.send(initMsg);
+      } catch (sendError) {
+        rollbackUndeliveredForkInit();
+        throw sendError;
+      }
       if (ds.session.oncallTraceDir) {
         rememberOncallTraceDispatch(ds, initMsg.turnId, initMsg.prompt, initMsg.dispatchAttempt);
       }
       // Backpressure is not a refusal: the transport still owns the message.
       if (initAttributionTurnId && ds.worker === worker) acceptQueuedRecoveryReplyCardHandoff(ds, initAttributionTurnId);
-      if (sent !== false && ds.worker === worker) {
+      if (ds.worker === worker) {
+        // The send handoff did not throw (false is backpressure, not rejection):
+        // this is the real dispatch boundary for the non-tracked init. Only Qoder
+        // launches carry an adoption token; confirming reconciles older intents.
+        if (initAdoptionSeq !== undefined) {
+          confirmAdoptedQoderStartupMode(ds, initMsg.qoderPermissionMode, initAdoptionSeq);
+        }
         deliverMojoNoticesForAcceptedInput(ds, prompt, initAttributionTurnId, initDispatchAttempt,
           opts.memoryNoticeAudience === 'owner-only');
       }
       commitAcceptedInputTitle(ds, initTitlePlan);
+    }, () => {
+      // Worker exited while the init was still queued behind IPC bootstrap: the
+      // dispatch closure never ran, so the init was provably never sent.
+      rollbackUndeliveredForkInit();
     });
+    if (!bootstrapArmed) rollbackUndeliveredForkInit();
   }
   if (prompt.length > 0) {
     recordAdmittedOrdinaryUserTurn(ds, initAttributionTurnId ?? `admitted-turn-${randomUUID()}`, {
@@ -29618,6 +30090,10 @@ function forkWorkerPrepared(
   // point are safe to compensate; clear the pre-init compensation handle.
   spawnedWorker = undefined;
   } catch (err) {
+    // The replacement init was never successfully adopted (the child is fenced
+    // below); roll the snapshot back to the last delivered generation so a
+    // same-process fallback/refork cannot read the undelivered Qoder mode.
+    ds.initConfig = previousInitConfigBeforeFork;
     if (ds.worker === spawnedWorker) {
       ds.worker = null;
       ds.workerPort = null;
@@ -45444,6 +45920,7 @@ function forkAdoptWorkerUnmetered(
     turnTimeoutMs: botCfg.turnTimeoutMs,
     dshProfile: botCfg.dshProfile,
     dshRuntime: botCfg.dshRuntime,
+    ...qoderForkInitFields(ds, botCfg, adoptedCliId, isWorkflowNodeSessionMarker(ds.session.workflowNode)),
     disableCliBypass: botCfg.disableCliBypass === true,
     // Same live-read pattern as the primary init: adopt re-forks gate on the
     // adopted CLI id.
@@ -45562,14 +46039,42 @@ function forkAdoptWorkerUnmetered(
   setupWorkerHandlers(ds, worker, startupState, workerGeneration, stderrRing);
   ds.worker = worker;
   initializeWorkerIpcBootstrap(worker);
-  afterWorkerIpcBootstrap(worker, () => {
+  const adoptQoderMode = initMsg.qoderPermissionMode;
+  // Isolate Qoder ledger accounting to Qoder adopts; a non-Qoder adopt must not
+  // write the intent ledger or be killed by its failure. For Qoder the mandatory
+  // stage write failure throws into the outer adopt catch (restore snapshot +
+  // kill child) before the init is sent.
+  const isQoderAdopt = adoptedCliId === 'qodercli';
+  const adoptAdoptionSeq = isQoderAdopt
+    ? stageQoderStartupModeIntent(ds, adoptQoderMode)
+    : undefined;
+  const rollbackUndeliveredAdoptInit = (): void => {
+    if (ds.worker === worker && ds.workerGeneration === workerGeneration) {
+      if (ds.initConfig === initMsg) ds.initConfig = previousInitConfig;
+      if (adoptAdoptionSeq !== undefined) discardQoderStartupModeIntent(ds, adoptAdoptionSeq);
+    }
+  };
+  const adoptBootstrapArmed = afterWorkerIpcBootstrap(worker, () => {
     if (ds.worker !== worker || ds.workerGeneration !== workerGeneration || !canForkRegisteredSession(ds)) return;
     opts?.onIpcDispatchAttempted?.();
-    worker.send(initMsg);
+    try {
+      worker.send(initMsg);
+    } catch (sendError) {
+      rollbackUndeliveredAdoptInit();
+      throw sendError;
+    }
+    // No throw => handoff accepted; send()===false is backpressure, not reject.
+    if (adoptAdoptionSeq !== undefined) {
+      confirmAdoptedQoderStartupMode(ds, adoptQoderMode, adoptAdoptionSeq);
+    }
     if (initMsg.type === 'init' && ds.session.oncallTraceDir) {
       rememberOncallTraceDispatch(ds, initMsg.turnId, initMsg.prompt, initMsg.dispatchAttempt);
     }
+  }, () => {
+    // Worker exited while the adopt init was queued behind IPC bootstrap.
+    rollbackUndeliveredAdoptInit();
   });
+  if (!adoptBootstrapArmed) rollbackUndeliveredAdoptInit();
   } catch (err) {
     if (ds.initConfig === initMsg) ds.initConfig = previousInitConfig;
     if (ds.worker === worker) ds.worker = null;

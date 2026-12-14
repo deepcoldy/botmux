@@ -1,5 +1,10 @@
 import { tracePromptOverrides, type TracePrompts } from './utils/oncall-trace-prompts.js';
 import { validInternalTaskHostConfig } from './services/internal-agent-registry.js';
+import {
+  isQoderPermissionModeAllowed,
+  normalizeQoderPermissionMode,
+  type QoderPermissionMode,
+} from './services/qoder-permission-mode.js';
 import { parseAgentAliases, type AgentAlias } from './core/agent-template-selector.js';
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
 import { normalizeBotLoopBreakerConfig, type BotLoopBreakerConfig } from './core/bot-loop-breaker-config.js';
@@ -1778,6 +1783,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * toggle; the worker resolves the effective adapter at spawn time.
    */
   dshRuntime?: 'official' | 'tui';
+  /**
+   * Qoder CLI startup permission mode (`default` | `acceptEdits` | `auto` | `dontAsk` | `yolo`).
+   * Only meaningful when `cliId === 'qodercli'`; non-`qodercli` bots drop it on load.
+   * Subject to `disableCliBypass` as a hard security ceiling (`yolo` is forbidden when
+   * `disableCliBypass === true`). Unset preserves legacy behavior (`disableCliBypass ? 'default' : 'yolo'`).
+   */
+  qoderPermissionMode?: QoderPermissionMode;
   /** Default reasoning effort for newly created sessions on CLIs that support it. */
   reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
   /** Named Codex config layer. Frozen with its home when a session is created. */
@@ -2725,9 +2737,10 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   replyCardActions?: boolean;
   /**
-   * Per-bot opt-in for the「下一步」row above the last reply card's footer.
+   * Per-bot switch for the「下一步」row above the last reply card's footer.
    * Claude Code uses its native prompt suggestion. Codex generates a draft
-   * after replying that the user can edit and confirm. Off by default.
+   * after replying that the user can edit and confirm. Default ON (absent =
+   * on); only an explicit false persists and disables the row.
    */
   replyCardNextStep?: boolean;
   /**
@@ -2739,8 +2752,10 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * away summary only then, about 3 minutes after the turn) and reports focus
    * back on the next input, a web terminal opening, or the summary landing —
    * one extra background model call per recapped turn. A turn the CLI does
-   * not recap, and every other CLI, gets no panel. Default (undefined) keeps
-   * reply cards unchanged.
+   * not recap, and every other CLI, gets no panel. Ordinary sessions default
+   * ON (undefined = on); sandboxed / credential-isolated sessions retain the
+   * legacy default OFF and require an explicit true to opt in. Explicit false
+   * disables the panel and persists as false in both cases.
    */
   replyCardRecap?: boolean;
   /** Tri-state override for in-card task & sub-session progress display:
@@ -5439,6 +5454,26 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       turnTimeoutMs: normalizeTurnTimeoutMs(entry.turnTimeoutMs),
       // dsh-only runtime variant; non-dsh CLIs drop it (same pattern as turnTimeoutMs).
       dshRuntime: entryCliId === 'dsh' ? normalizeDshRuntime(entry.dshRuntime) : undefined,
+      // Qoder-only startup permission mode; non-qodercli bots drop it and disableCliBypass caps 'yolo'.
+      qoderPermissionMode: (() => {
+        if (entryCliId !== 'qodercli') return undefined;
+        const raw = entry.qoderPermissionMode;
+        const normalized = normalizeQoderPermissionMode(raw);
+        if (normalized) {
+          return isQoderPermissionModeAllowed(normalized, entry.disableCliBypass === true)
+            ? normalized
+            // A valid yolo under disableCliBypass is dropped; the launch resolver caps it to default.
+            : undefined;
+        }
+        // Absent/empty means "unset" and keeps the legacy default (yolo unless bypass is on).
+        if (raw === undefined || raw === null || (typeof raw === 'string' && raw.trim() === '')) {
+          return undefined;
+        }
+        // Present but unrecognized (e.g. a typo "acceptEdit") must fail closed to the
+        // safest non-bypass mode, not be conflated with unset and escalate to legacy yolo.
+        logger.warn(`bot ${entry.larkAppId ?? entry.botName ?? '?'}: ignoring unrecognized qoderPermissionMode ${JSON.stringify(raw)}; falling back to "default"`);
+        return 'default';
+      })(),
       // dsh profile names match the Dashboard profile-create contract.
       dshProfile: entryCliId === 'dsh' ? normalizeDshProfile(entry.dshProfile) : undefined,
       reasoningEffort: isConfigurableReasoningCliId(entryCliId)
@@ -5740,8 +5775,11 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       foldBackgroundUpdates: entry.foldBackgroundUpdates === true || undefined,
       privateCard: entry.privateCard === true || undefined,
       replyCardActions: entry.replyCardActions === true || undefined,
-      replyCardNextStep: entry.replyCardNextStep === true || undefined,
-      replyCardRecap: entry.replyCardRecap === true || undefined,
+      // Default ON: only an explicit false is meaningful/persisted (undefined = on).
+      replyCardNextStep: entry.replyCardNextStep === false ? false : undefined,
+      // Recap's default depends on isolation: explicit true must survive reload
+      // so a sandboxed / credential-isolated bot's legacy opt-in stays enabled.
+      replyCardRecap: typeof entry.replyCardRecap === 'boolean' ? entry.replyCardRecap : undefined,
       taskProgressInCard: typeof entry.taskProgressInCard === 'boolean' ? entry.taskProgressInCard : undefined,
       taskProgressMinSteps: typeof entry.taskProgressMinSteps === 'number'
         && Number.isFinite(entry.taskProgressMinSteps)

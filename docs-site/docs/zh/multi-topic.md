@@ -92,17 +92,17 @@ review 类子话题会带「［审查］」标记。卡片头部还可以显示�
 - 关着时，不发卡片，派活行为和没有这个功能时完全一样。
 - 部署环境也可以设环境变量 `BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED=true`，环境变量优先于 Dashboard 设置。
 
-## 关闭多话题协作
+## 开启与关闭多话题协作
 
-多话题协作**默认开启**。不需要的话，在 Dashboard「全局设置 → 通用设置 → 多话题协作」关掉「启用多话题协作」。从下一个会话开始生效，不用重启。
+多话题协作**默认关闭**。需要时，在 Dashboard「全局设置 → 通用设置 → 多话题协作」打开「启用多话题协作」，从下一个会话开始生效，不用重启。升级前已在配置里显式写过 `multiTopic.enabled: true` 的环境会继续保持开启，不受默认值变化影响。
 
-关掉以后：
+开启后，bot 会拿到编排技能（`botmux-orchestrate`）并可以新开子项目话题。关掉以后：
 
-- bot 不会再拿到编排技能（`botmux-orchestrate`），也就不会主动开子话题；
+- bot 不再拿到编排技能（`botmux-orchestrate`），也就不会主动开子话题；
 - 新开子项目话题会被拒绝；
 - 往**已有**话题追加内容仍然可用，普通的 bot 接力不受影响。
 
-部署环境也可以设 `BOTMUX_MULTI_TOPIC_ENABLED=false`，环境变量优先于 Dashboard 设置。
+部署环境也可以设 `BOTMUX_MULTI_TOPIC_ENABLED=true` 强制开启、`=false` 强制关闭，环境变量优先于 Dashboard 设置。
 
 ## 进阶：命令参考
 

@@ -80,6 +80,8 @@ describe('other source-group write paths from silent listener tasks', () => {
           // Mirror the worker freeze: a silent task's BOTMUX_CHAT_ID is its own
           // source chat, never an inherited ambient value.
           BOTMUX_CHAT_ID: 'oc_test',
+          // Fixture pins the listener default-target block, not the multi-topic default.
+          BOTMUX_MULTI_TOPIC_ENABLED: 'true',
           BOTMUX_SESSION_ID: 'silent', BOTMUX_TURN_ID: 'om_turn', BOTMUX_LARK_APP_ID: 'cli_test',
           BOTMUX_TEST_TOPIC_STATES: JSON.stringify({ 'ml:om_source': 'missing', om_source: 'live', om_human: 'live', om_target: 'live' }),
           ...extraEnv },
