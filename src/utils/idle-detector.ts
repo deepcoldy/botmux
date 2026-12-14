@@ -99,6 +99,18 @@ export function stripAnsiScreenText(str: string): string {
     .replace(/[\x0e\x0f]/g, '');
 }
 
+interface PredecessorHold {
+  defer: () => boolean;
+  folded: boolean;
+  /** Monotonic deadline (performance.now ms) anchoring the original arm so a
+   *  carry/re-arm never extends the bound and a wall-clock step cannot move it. */
+  deadlineMonotonic: number;
+}
+
+/** Monotonic clock for timer bounds. `Date.now()` is wall time and can step
+ *  backwards (NTP/manual); the watchdog must track the monotonic clock. */
+const monotonicNowMs = (): number => performance.now();
+
 export class IdleDetector {
   private outputTail = '';
   private lastSpinnerAt = 0;
@@ -193,17 +205,19 @@ export class IdleDetector {
    * terminal, a new input cycle, or the worker's bounded start-grace recheck
    * taking over via fireIdle().
    */
-  private predecessorHold?: { defer: () => boolean; folded: boolean; deadlineAt: number };
+  private predecessorHold?: PredecessorHold;
   /**
    * A predecessor guard carried across `reset({ inputCycle: true })`. The
-   * worker runs that reset at the start of every queued write immediately
-   * before the literal-write hook, so without this a defer-less type-ahead
-   * write would find the hold already gone. The carried guard is adopted only
-   * by the next `noteClaudePtyWrite`; `observeProgramStatus` never reads it,
-   * so a terminal arriving before adoption keeps the ordinary publish path
-   * (the existing "a new input cycle clears the hold" semantics).
+   * worker runs that reset more than once around one write (flush entry and
+   * immediately before the item's literal-write hook), so reset alone cannot
+   * tell a same-write reset from a genuinely new cycle. The guard survives
+   * those resets here and is adopted by the next `noteClaudePtyWrite`; a root
+   * terminal or folded successor busy that arrives before adoption settles
+   * the old cycle and drops the carry. The watchdog deadline is anchored on
+   * the monotonic clock and re-armed for its remaining span at adoption, so
+   * the bound is unaffected by wall-clock changes.
    */
-  private pendingPredecessorInheritance?: { defer: () => boolean; folded: boolean; deadlineAt: number };
+  private pendingPredecessorInheritance?: PredecessorHold;
   private predecessorHoldTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(cli: CliAdapter, private readonly captureStartupScreen?: () => string) {
@@ -425,23 +439,31 @@ export class IdleDetector {
    *  reach the CLI (or a flush is about to try one); it also ends the startup
    *  phase of `programStatusFollowsInputCycle`. */
   reset(opts: { inputCycle?: boolean } = {}): void {
+    // When a folded guard is carried across this reset, its folded root
+    // terminal record is the evidence the watchdog/defer still has to publish
+    // on release; keep it instead of deleting it with the stale terminals.
+    const preserveFoldedRootTerminal = opts.inputCycle
+      && !!this.predecessorHold?.folded;
     if (opts.inputCycle) {
       this.previousClaudeDone = undefined;
-      // Carry an armed predecessor guard across this per-write cycle reset.
-      // beginCliWriteCycle() calls this immediately before the literal-write
-      // hook; moving the hold aside lets a defer-less type-ahead write inherit
-      // the original defer/watchdog instead of losing all protection. The
-      // watchdog is disarmed here and re-armed with its remaining bound when
-      // the next write adopts the carry. A reset with no active hold drops any
-      // carry a previous reset left unadopted (e.g. a write refused between
-      // its reset and its write hook).
+      // The worker issues this reset more than once around one write (flush
+      // entry and again immediately before the item's literal-write hook), so a
+      // reset cannot distinguish a same-write reset from a new cycle. Move an
+      // active guard into the carry and leave it there across repeated resets;
+      // the next noteClaudePtyWrite adopts it. The watchdog is disarmed while
+      // carried and re-armed for the remaining monotonic span on adoption, so
+      // its bound stays anchored to the first arm and is wall-clock immune.
+      // A terminal or folded successor busy before adoption, an explicit
+      // release, or a new defer-bearing write drops the carry instead.
       if (this.predecessorHold) {
         this.pendingPredecessorInheritance = this.predecessorHold;
-      } else {
-        this.pendingPredecessorInheritance = undefined;
+        this.predecessorHold = undefined;
+        // Disarm the relative timer while the guard is only a carry; the
+        // deadline stays on the hold and the next write re-arms the remaining
+        // monotonic span. A second same-write reset finds no active hold and
+        // leaves the carry untouched.
+        this.clearPredecessorHoldTimer();
       }
-      this.predecessorHold = undefined;
-      this.clearPredecessorHoldTimer();
       this.inputCycleStarted = true;
       this.transcriptTerminalObservedAtMs = undefined;
     }
@@ -462,6 +484,8 @@ export class IdleDetector {
     // the fallback timer — silence under an ongoing operation never takes fallback.
     for (const [id, rec] of [...this.programStatusRecords]) {
       if (rec.state === 'idle' || rec.state === 'done' || rec.state === 'error') {
+        // Keep the folded root terminal that a carried guard still owns.
+        if (preserveFoldedRootTerminal && id === '') continue;
         this.programStatusRecords.delete(id);
       }
     }
@@ -598,14 +622,18 @@ export class IdleDetector {
       // the normal path now; the carry must not survive into a later write.
       this.pendingPredecessorInheritance = undefined;
     }
-    if (event.id === undefined && busyReport && this.predecessorHold?.folded) {
+    if (event.id === undefined && busyReport
+      && (this.predecessorHold?.folded || this.pendingPredecessorInheritance?.folded)) {
       // A root busy report arriving AFTER a folded predecessor terminal is
       // the new turn's own start evidence. A busy re-report that precedes
       // the first folded terminal arrives while folded=false and stays on
       // the normal path (it may still be the predecessor wrapping up).
       // The folded old terminal is superseded; normal busy processing takes
-      // over and the new turn's terminal publishes in due course.
+      // over and the new turn's terminal publishes in due course. This applies
+      // equally to a guard the cycle reset moved into pending inheritance and
+      // the next write has not adopted yet.
       this.predecessorHold = undefined;
+      this.pendingPredecessorInheritance = undefined;
     }
     if (event.id === undefined) {
       this.rootClearedAwaitingChildren = false;
@@ -743,6 +771,8 @@ export class IdleDetector {
         this.pendingPredecessorInheritance = undefined;
         if (this.predecessorHold !== inherited) {
           this.predecessorHold = inherited;
+          // Re-arm only the remaining monotonic span: the bound is anchored to
+          // the first arm and is immune to wall-clock steps.
           this.rearmPredecessorHoldWatchdog(inherited);
         }
         this.rootDoneAvailableForWrite = false;
@@ -756,7 +786,7 @@ export class IdleDetector {
     const hold = defer && this.programStatusAuthority
       && this.lastRootReport !== undefined
       && (this.lastRootReport.state === 'working' || this.lastRootReport.state === 'blocked')
-      ? { defer, folded: false, deadlineAt: 0 } : undefined;
+      ? { defer, folded: false, deadlineMonotonic: 0 } : undefined;
     this.predecessorHold = hold;
     if (hold) this.armPredecessorHoldWatchdog(hold);
     this.rootDoneAvailableForWrite = false;
@@ -773,31 +803,34 @@ export class IdleDetector {
     this.clearPredecessorHoldTimer();
   }
 
-  private armPredecessorHoldWatchdog(hold: { defer: () => boolean; folded: boolean; deadlineAt: number }): void {
+  private armPredecessorHoldWatchdog(hold: PredecessorHold): void {
     const ms = effectivePredecessorHoldWatchdogMs();
-    // Anchor the outer bound to the first arm so a burst of type-ahead writes
-    // that keep inheriting the hold cannot extend it beyond the original span.
-    hold.deadlineAt = Date.now() + ms;
+    // Anchor the outer bound to the first arm on the monotonic clock so a
+    // burst of inheriting writes cannot extend it and a wall-clock step cannot
+    // move it.
+    hold.deadlineMonotonic = monotonicNowMs() + ms;
     this.schedulePredecessorHoldWatchdog(hold, ms);
   }
 
   /** Re-arm a carried guard after its cycle reset disarmed the timer, keeping
-   *  the original deadline (remaining time) rather than a fresh full bound. */
-  private rearmPredecessorHoldWatchdog(hold: { defer: () => boolean; folded: boolean; deadlineAt: number }): void {
-    const remainingMs = Math.max(0, hold.deadlineAt - Date.now());
+   *  the original monotonic deadline (remaining span) rather than a fresh bound. */
+  private rearmPredecessorHoldWatchdog(hold: PredecessorHold): void {
+    const remainingMs = Math.max(0, hold.deadlineMonotonic - monotonicNowMs());
     this.schedulePredecessorHoldWatchdog(hold, remainingMs);
   }
 
-  private schedulePredecessorHoldWatchdog(hold: { defer: () => boolean; folded: boolean; deadlineAt: number }, delayMs: number): void {
+  private schedulePredecessorHoldWatchdog(hold: PredecessorHold, delayMs: number): void {
     this.predecessorHoldTimer = setTimeout(() => {
       this.predecessorHoldTimer = null;
-      // A newer write or an explicit release replaced the hold.
-      if (this.predecessorHold !== hold) return;
+      // A newer write or an explicit release replaced the hold; it may live in
+      // either the active slot or the reset carry.
+      if (this.predecessorHold !== hold && this.pendingPredecessorInheritance !== hold) return;
       // Bounded fail-open backstop for recheck exits that consumed their
       // timer without driving an idle edge. Release and re-evaluate the
       // folded terminal through the normal publish path (applyProgramStatus
       // still refuses while busy).
       this.predecessorHold = undefined;
+      this.pendingPredecessorInheritance = undefined;
       this.applyProgramStatus();
     }, delayMs);
     this.predecessorHoldTimer.unref?.();
@@ -1130,7 +1163,8 @@ export class IdleDetector {
     // non-program-status sources, so this guard is what closes the OSC
     // bypass. External/screen edges are not blocked — fireIdle() clears the
     // hold before the bounded recheck takes over.
-    if (source === 'program-status' && this.predecessorHold?.folded) return;
+    if (source === 'program-status'
+      && (this.predecessorHold?.folded || this.pendingPredecessorInheritance?.folded)) return;
     this.isIdle = true;
     // One-shot, permanent for this spawn: reset()/resetReadyEvidence() do not
     // clear it, so the extended first-prompt window never applies twice.

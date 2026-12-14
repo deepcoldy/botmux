@@ -458,7 +458,31 @@ describe('IdleDetector program status', () => {
     detector.dispose();
   });
 
-  it('drops an unadopted carry when the next cycle reset starts without a write', () => {
+  // Production topology: flushPending calls beginCliWriteCycle() at flush entry
+  // and again immediately before the item's literal-write hook, so one write
+  // sees two inputCycle resets before noteClaudePtyWrite. The carry must survive
+  // both; reset count alone cannot mark it stale.
+  it('inherits the hold across the flush-entry and per-item double reset', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true }); // B
+    const defer = vi.fn(() => true);
+    detector.noteClaudePtyWrite(defer); // B arms
+    detector.reset({ inputCycle: true }); // C flush entry (worker.ts flushPending)
+    detector.reset({ inputCycle: true }); // C per-item (worker.ts item loop)
+    detector.noteClaudePtyWrite(); // C defer-less type-ahead
+    detector.observeProgramStatus({ state: 'done', msg: 'predecessor' });
+    expect(defer).toHaveBeenCalledOnce();
+    expect(idle).not.toHaveBeenCalled();
+    detector.dispose();
+  });
+
+  // A write refused after its resets but before the write hook leaves no note
+  // to adopt the carry; the next root terminal settles the old cycle normally
+  // instead of consulting the old defer.
+  it('publishes when a terminal arrives after double reset with no adopting write', () => {
     const detector = new IdleDetector(makeCli());
     const idle = vi.fn();
     detector.onIdle(idle);
@@ -466,12 +490,52 @@ describe('IdleDetector program status', () => {
     detector.reset({ inputCycle: true });
     const defer = vi.fn(() => true);
     detector.noteClaudePtyWrite(defer);
-    detector.reset({ inputCycle: true }); // carry pending, but this write is refused
-    detector.reset({ inputCycle: true }); // next cycle starts: stale carry dropped
-    detector.noteClaudePtyWrite();        // a later defer-less write
+    detector.reset({ inputCycle: true }); // flush entry
+    detector.reset({ inputCycle: true }); // per-item, then the write is refused
     detector.observeProgramStatus({ state: 'done', msg: 'old predecessor' });
     expect(defer).not.toHaveBeenCalled();
     expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  // A root busy report that arrives while a FOLDED guard is sitting in the
+  // reset carry (before the next write adopts it) is the successor turn's own
+  // start evidence and must invalidate the stale folded carry. Otherwise the
+  // adoption re-folds the successor's terminal and delays its idle edge.
+  it('invalidates a folded carry when successor root busy arrives before adoption', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    const defer = vi.fn(() => true);
+    detector.noteClaudePtyWrite(defer);
+    detector.observeProgramStatus({ state: 'done', msg: 'Predecessor A' }); // fold
+    detector.reset({ inputCycle: true }); // folded hold -> carry
+    detector.observeProgramStatus({ state: 'working', msg: 'Successor B start' });
+    detector.noteClaudePtyWrite(); // defer-less write adopts... nothing stale
+    detector.observeProgramStatus({ state: 'done', msg: 'Successor B done' });
+    expect(defer).toHaveBeenCalledOnce(); // only the original fold consulted it
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  // A non-folded carry must survive a root busy re-report: that working may
+  // still be the predecessor wrapping up before its first terminal.
+  it('keeps a non-folded carry across a root busy report before adoption', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    const defer = vi.fn(() => true);
+    detector.noteClaudePtyWrite(defer); // folded=false
+    detector.reset({ inputCycle: true });
+    detector.observeProgramStatus({ state: 'working', msg: 'predecessor still working' });
+    detector.noteClaudePtyWrite();
+    detector.observeProgramStatus({ state: 'done', msg: 'Predecessor late' });
+    expect(defer).toHaveBeenCalledOnce();
+    expect(idle).not.toHaveBeenCalled();
     detector.dispose();
   });
 
@@ -613,6 +677,28 @@ describe('IdleDetector program status', () => {
     vi.advanceTimersByTime(699); // t=999 from the first arm
     expect(idle).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1); // t=1000: original bound, not a fresh full window
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  // The watchdog tracks a monotonic deadline, so a backward wall-clock step
+  // (Date/setSystemTime) must not extend its relative bound. The carry re-arms
+  // the remaining monotonic span at adoption.
+  it('keeps the relative watchdog bound across a wall-clock rollback while carried', () => {
+    vi.stubEnv('BOTMUX_TEST_PREDECESSOR_HOLD_MS', '1000');
+    vi.setSystemTime(1_000_000);
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'done', msg: 'A root' });
+    vi.advanceTimersByTime(200);
+    detector.reset({ inputCycle: true });
+    vi.setSystemTime(400_000); // wall clock steps back 600s; monotonic clock stays at 200
+    detector.noteClaudePtyWrite(); // adopt and re-arm the ~800ms monotonic remainder
+    vi.advanceTimersByTime(800); // total relative elapsed since arm = 1000ms
     expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
     detector.dispose();
   });
