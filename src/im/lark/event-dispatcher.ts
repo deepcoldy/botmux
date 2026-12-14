@@ -6368,7 +6368,7 @@ export function externalAuthorizationCommandExempt(text: string): boolean {
 }
 
 // Only classify captions we can read in full. Other rich nodes may contain the request.
-function substitutePostCaption(raw: string): string | undefined {
+export function substitutePostCaption(raw: string): string | undefined {
   try {
     const body = resolvePostBody(JSON.parse(raw));
     if (typeof body.title !== 'string' || !body.content.every(row => Array.isArray(row) && row.every(node =>

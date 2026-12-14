@@ -348,7 +348,7 @@ vi.mock('../src/im/lark/transport/resilient-ws-client.js', () => ({
 import { __resetAnchorQueues } from '../src/utils/anchor-serializer.js';
 import { clearVisibleThreadMessages, getVisibleThreadMessage } from '../src/im/lark/visible-thread-fallback.js';
 import { threadPositionCache } from '../src/im/lark/thread-position-cache.js';
-import { __pollMessageListenersOnceForTest, __recoverDurablePrimaryIngressOnceForTest, __resetListenerCircuitsForTest, __setListenerClockForTest, __resetMessageListenerPollCursorForTest, __resetEventClaimsForTest, __resetChatStatsForTest, canOperate, canTalk, createLarkEventDispatcherRuntime, decideRouting, ensureBotOpenId, getGroupStats, isBotMentioned, learnSameOwnerSiblingCrossRef, maybeApplyForceTopicOverride, mentionsAnotherInChatMember, mentionsAnotherMember, markForwardFollowupsSessionsReady, primaryIngressRecoveryScope, rawMessageIngressAnchor, startLarkEventDispatcher, updateBotOpenIdCrossRef, writeBotInfoFile, type EventHandlers } from '../src/im/lark/event-dispatcher.js';
+import { __pollMessageListenersOnceForTest, __recoverDurablePrimaryIngressOnceForTest, __resetListenerCircuitsForTest, __setListenerClockForTest, __resetMessageListenerPollCursorForTest, __resetEventClaimsForTest, __resetChatStatsForTest, canOperate, canTalk, createLarkEventDispatcherRuntime, decideRouting, ensureBotOpenId, getGroupStats, isBotMentioned, learnSameOwnerSiblingCrossRef, maybeApplyForceTopicOverride, mentionsAnotherInChatMember, mentionsAnotherMember, markForwardFollowupsSessionsReady, primaryIngressRecoveryScope, rawMessageIngressAnchor, startLarkEventDispatcher, substitutePostCaption, updateBotOpenIdCrossRef, writeBotInfoFile, type EventHandlers } from '../src/im/lark/event-dispatcher.js';
 import * as secretaryV2Command from '../src/secretary-v2/command.js';
 import { resetAssistantMultiUserNoticesForTest } from '../src/im/lark/assistant-command.js';
 import { setAssistantOwner } from '../src/services/assistant-owner-store.js';
@@ -9649,6 +9649,8 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     ['owned thanks', '', '谢谢', 'classifier_ignore', true, 'existing_session'],
     ['plain post', '', '收到', 'classifier_ignore', false, 'non_text'],
     ['file with caption', '', '收到', 'classifier_ignore', false, 'non_text'],
+    ['image and file', '', '收到', 'classifier_ignore', false, 'non_text'],
+    ['image and link', '', '看下这个', 'classifier_ignore', false, 'non_text'],
   ] as const)('routes a substitute image post by its caption: %s', async (label, title, text, decision, owned, reason) => {
     setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'always',
       substituteMode: { enabled: true, targets: [{ openId: 'ou_sub' }] },
@@ -9657,12 +9659,18 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     handlers.isSessionOwner.mockReturnValue(owned);
     mockClassifySubstituteIntent.mockReset().mockResolvedValue(decision);
     mockRecordSubstituteRoute.mockClear();
-    const media = label === 'file with caption' ? { tag: 'file', file_key: 'not-a-caption' } : { tag: 'img', image_key: 'not-a-caption' };
+    const mediaNodes = label === 'file with caption'
+      ? [{ tag: 'file', file_key: 'not-a-caption' }]
+      : label === 'image and file'
+        ? [{ tag: 'img', image_key: 'not-a-caption' }, { tag: 'file', file_key: 'not-a-caption' }]
+        : label === 'image and link'
+          ? [{ tag: 'img', image_key: 'not-a-caption' }, { tag: 'a', text: '链接', href: 'https://example.com' }]
+          : [{ tag: 'img', image_key: 'not-a-caption' }];
     const event = makeUserMessageEvent({
       senderOpenId: USER_OPEN_ID, messageId: 'om_post', chatId: 'oc_post', rootId: owned ? 'om_parent' : undefined,
       mentions: [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }],
       content: JSON.stringify({ zh_cn: { title, content: [
-        [{ tag: 'at', user_id: '@_sub' }], label === 'plain post' ? [] : [media], [{ tag: 'text', text }],
+        [{ tag: 'at', user_id: '@_sub' }], label === 'plain post' ? [] : mediaNodes, [{ tag: 'text', text }],
       ] } }),
     });
     event.message.message_type = 'post';
@@ -9673,6 +9681,42 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     } else expect(mockClassifySubstituteIntent).not.toHaveBeenCalled();
     expect(mockRecordSubstituteRoute.mock.calls.at(-1)?.[2]).toMatchObject({ reason, ignored: reason === 'classifier_ignore' });
     expect([...handlers.handleNewTopic.mock.calls, ...handlers.handleThreadReply.mock.calls]).toHaveLength(reason === 'classifier_ignore' ? 0 : 1);
+  });
+
+  describe('substitutePostCaption', () => {
+    const post = (content: unknown, title = '') => JSON.stringify({ zh_cn: { title, content } });
+    const img = { tag: 'img', image_key: 'img-key' };
+    const text = (t: string) => ({ tag: 'text', text: t });
+    const at = { tag: 'at', user_id: '@_sub' };
+
+    it('joins title and text nodes and never projects image keys or mentions', () => {
+      const raw = post([[at], [img], [text('任务完成')]], '标题');
+      expect(substitutePostCaption(raw)).toBe('标题\n任务完成');
+      expect(substitutePostCaption(raw)).not.toContain('img-key');
+    });
+
+    it('accepts text-only caption with an image in another paragraph', () => {
+      expect(substitutePostCaption(post([[img], [text('看图')]]))).toBe('看图');
+    });
+
+    it.each([
+      ['no image', post([[text('收到')]])],
+      ['image plus file', post([[img], [{ tag: 'file', file_key: 'f-key' }], [text('收到')]])],
+      ['image plus link', post([[img], [{ tag: 'a', text: '链接', href: 'https://example.com' }], [text('收到')]])],
+      ['image plus media', post([[img], [{ tag: 'media', file_key: 'm-key' }], [text('收到')]])],
+      ['image plus code block', post([[img], [{ tag: 'code_block', text: 'x' }], [text('收到')]])],
+      ['emoji only caption', post([[img], [text('👍')]])],
+      ['slash prefix', post([[img], [text('/do-thing now')]])],
+      ['non-string text node', post([[img], [{ tag: 'text' }]])],
+    ])('returns undefined for %s so routing stays unchanged', (_label, raw) => {
+      expect(substitutePostCaption(raw)).toBeUndefined();
+    });
+
+    it('returns undefined for malformed or non-post content', () => {
+      expect(substitutePostCaption('not-json')).toBeUndefined();
+      expect(substitutePostCaption(JSON.stringify(null))).toBeUndefined();
+      expect(substitutePostCaption(JSON.stringify({ text: 'plain text shape' }))).toBeUndefined();
+    });
   });
 
   it('honors a per-chat disable that arrives during classification', async () => {
