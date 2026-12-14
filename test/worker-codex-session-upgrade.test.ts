@@ -53,6 +53,10 @@ function harness() {
     // exercise legacy IPC, so the identifier must exist and be unset — `with`
     // throws ReferenceError on a name the scope object does not carry at all.
     workerSessionEventScope: undefined,
+    // settleRestartAttemptOnReady carries these worker globals on its success
+    // receipt. Codex upgrade fixtures are cold spawns without a TraeX home.
+    lastSpawnPersistentReattach: false,
+    confirmedSpawnTraeHome: undefined,
     isCodexAppCliId,
     lastInitConfig: {
       cliId: 'codex', cliSessionId: threadId, sessionId: 'botmux-session',
