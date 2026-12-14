@@ -548,6 +548,7 @@ import {
 } from './bot-registry.js';
 import { resolveBoundLarkUserCredential } from './core/lark-tool-platform-credential.js';
 import { resolveUserToken } from './utils/user-token.js';
+import { syncHostedOAuthTransport } from './im/lark/hosted/hosted-oauth-client.js';
 import { syncClientAssertionApp } from './im/lark/lark-auth.js';
 import { normalizeBrand } from './im/lark/lark-hosts.js';
 import { protectedSessionToolRelayOptions } from './services/protected-session-tool-read.js';
@@ -12073,6 +12074,9 @@ async function authorizeProtectedSessionToolRead(origin: {
   try {
     const bot = loadBotConfigs().find(candidate => candidate.larkAppId === cfg.larkAppId);
     if (!bot || !current()) return undefined;
+    // This worker has its own process-local registry. Rebuild the hosted OAuth
+    // transport from the same freshly loaded config before refreshing a token.
+    syncHostedOAuthTransport(bot);
     const credential = await resolveBoundLarkUserCredential({ bot, openId: actor.requestUserOpenId!,
       unionId: actor.requestUserUnionId!, sessionId, turnId: origin.turnId, delegated: false,
       botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId, undefined, bot.openApiBaseUrl) });

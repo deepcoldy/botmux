@@ -88,6 +88,32 @@ export function normalizeHostedGenerationState(value: unknown): HostedGeneration
   return { generation, incarnation };
 }
 
+export interface HostedRequestIdentity {
+  credential: HostedCredential;
+  generation: HostedGenerationState;
+  hostedBotId: string;
+}
+
+/** Resolve one consistent credential + runtime-fence snapshot for a hosted
+ * platform OAuth request. This uses the same normalizers and precedence rules as
+ * the SDK adapter, so every call observes current file rotation/fence updates. */
+export async function resolveHostedRequestIdentity(options: {
+  credentialProvider: HostedCredentialProvider;
+  generationProvider?: HostedGenerationProvider;
+  hostedBotId?: string;
+}): Promise<HostedRequestIdentity> {
+  const credential = normalizeHostedCredential(await options.credentialProvider());
+  const hostedBotId = options.hostedBotId ?? credential.hostedBotId;
+  if (!hostedBotId) throw new Error('Hosted bot id is not configured');
+  if (options.hostedBotId && credential.hostedBotId && options.hostedBotId !== credential.hostedBotId) {
+    throw new Error('Hosted bot id does not match credentialRef');
+  }
+  const generation = options.generationProvider
+    ? normalizeHostedGenerationState(await options.generationProvider())
+    : normalizeHostedGenerationState(credential);
+  return { credential, generation, hostedBotId };
+}
+
 export function assertHostedCredentialRef(value: unknown): string {
   if (typeof value !== 'string' || !value.trim() || !isAbsolute(value)) {
     throw new Error('larkTransport.credentialRef must be an absolute file path');

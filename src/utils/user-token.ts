@@ -38,10 +38,19 @@ import {
   hostedOAuthAppMarked,
   hostedOAuthTransportFor,
   hostedOAuthUnavailableError,
+  HOSTED_DEVICE_FLOW_UNSUPPORTED_MESSAGE,
+  isHostedDeviceFlowUnsupported,
   type HostedOAuthDevicePayload,
 } from './hosted-oauth-transport.js';
 import type { LarkClientAssertionConfig } from '../im/lark/client-assertion.js';
 import { postOAuthWithClientAuth, registeredClientAssertionFor } from '../im/lark/lark-auth.js';
+
+export class HostedDeviceFlowUnsupportedError extends Error {
+  constructor() {
+    super(HOSTED_DEVICE_FLOW_UNSUPPORTED_MESSAGE);
+    this.name = 'HostedDeviceFlowUnsupportedError';
+  }
+}
 
 // ─── Token paths ──────────────────────────────────────────────────────────────
 
@@ -719,7 +728,9 @@ async function refreshToken(
     const now = new Date();
     const updated: TokenStore = {
       access_token: data.access_token,
-      refresh_token: data.refresh_token,
+      // A hosted refresh response may omit offline credentials; retain the
+      // existing refresh token instead of silently making the next expiry final.
+      refresh_token: hostedTransport ? (data.refresh_token || token.refresh_token) : data.refresh_token,
       token_type: data.token_type,
       expires_at: new Date(now.getTime() + data.expires_in * 1000).toISOString(),
       refresh_expires_at: data.refresh_token_expires_in > 0
@@ -979,6 +990,7 @@ export async function requestUserAuthorization(
       appId, brand, scopes, ...(openApiBaseUrl ? { openApiBaseUrl } : {}),
       signal: AbortSignal.timeout(8_000),
     });
+    if (isHostedDeviceFlowUnsupported(result)) throw new HostedDeviceFlowUnsupportedError();
     responseOK = result.ok;
     device = result.body;
   } else if (assertionConfig) {
@@ -1031,6 +1043,9 @@ export async function requestUserAuthorization(
         const result = await hostedTransport.pollDevice({
           appId, brand, deviceCode, ...(openApiBaseUrl ? { openApiBaseUrl } : {}), signal,
         });
+        if (isHostedDeviceFlowUnsupported(result)) {
+          return { status: 'failed', error: 'device_flow_unsupported' };
+        }
         tokenResponseOK = result.ok;
         data = result.body;
       } else if (assertionConfig) {
