@@ -17,6 +17,8 @@ import type {
   ControlOperationMutationResult,
   DeleteAuxiliaryStateInput,
   DeleteAuxiliaryStateResult,
+  DeleteSessionInput,
+  DeleteSessionResult,
   DurableAuxiliaryStateRecord,
   DurableCoordinationStore,
   DurableControlOperationRecord,
@@ -86,6 +88,13 @@ CREATE TABLE IF NOT EXISTS durable_sessions (
   value_json TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS durable_session_revision_floor (
+  singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+  min_create_revision INTEGER NOT NULL DEFAULT 0 CHECK(min_create_revision >= 0)
+);
+INSERT OR IGNORE INTO durable_session_revision_floor(singleton, min_create_revision)
+  VALUES(1, 0);
 
 CREATE TABLE IF NOT EXISTS durable_auxiliary_state (
   state_key TEXT PRIMARY KEY,
@@ -631,7 +640,14 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
       if (input.expectedRevision === null ? !!row : !row || Number(row.revision) !== input.expectedRevision) {
         return { kind: 'conflict' as const, ...(row ? { current: sessionRecord(row) } : {}) };
       }
-      const revision = row ? Number(row.revision) + 1 : 1;
+      const revision = row
+        ? Number(row.revision) + 1
+        : (() => {
+          const floorRow = this.db.prepare(
+            'SELECT min_create_revision FROM durable_session_revision_floor WHERE singleton = 1',
+          ).get() as { min_create_revision: number } | undefined;
+          return (floorRow ? Number(floorRow.min_create_revision) : 0) + 1;
+        })();
       this.db.prepare(
         'INSERT INTO durable_sessions(session_key, revision, value_json, updated_at) VALUES(?, ?, ?, ?) '
         + 'ON CONFLICT(session_key) DO UPDATE SET revision = excluded.revision, '
@@ -641,6 +657,32 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
         kind: 'written' as const,
         record: { sessionKey: input.lease.sessionKey, revision, value: input.value, updatedAt: now },
       };
+    });
+  }
+
+  async deleteSession(input: DeleteSessionInput): Promise<DeleteSessionResult> {
+    if (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1) {
+      throw new Error('expectedRevision must be a positive safe integer');
+    }
+    return this.transaction(() => {
+      // Sample the clock AFTER BEGIN IMMEDIATE acquired the write lock: a busy
+      // wait can consume wall-clock time and a lease may expire during it, so a
+      // timestamp captured before the transaction would be stale.
+      const now = this.now();
+      if (!this.leaseIsCurrent(input.lease, now)) return { kind: 'stale_lease' as const };
+      const row = this.db.prepare(
+        'SELECT session_key, revision, value_json, updated_at FROM durable_sessions WHERE session_key = ?',
+      ).get(input.lease.sessionKey) as SessionRow | undefined;
+      if (!row) return { kind: 'not_found' as const };
+      if (Number(row.revision) !== input.expectedRevision) {
+        return { kind: 'conflict' as const, current: sessionRecord(row) };
+      }
+      this.db.prepare(
+        'INSERT INTO durable_session_revision_floor(singleton, min_create_revision) VALUES(1, ?) '
+        + 'ON CONFLICT(singleton) DO UPDATE SET min_create_revision = MAX(min_create_revision, excluded.min_create_revision)',
+      ).run(Number(row.revision));
+      this.db.prepare('DELETE FROM durable_sessions WHERE session_key = ?').run(input.lease.sessionKey);
+      return { kind: 'deleted' as const };
     });
   }
 

@@ -26,6 +26,7 @@ export interface ClusterObservabilityApiDeps {
   jsonRes(res: ServerResponse, status: number, body: unknown): void;
   now?: () => number;
   timeoutMs?: number;
+  sessionCapacityLimit?: number;
   onWarn?(message: string): void;
 }
 
@@ -285,6 +286,7 @@ export async function handleClusterObservabilityApi(
       localFallback: deps.localFallback,
       ...(larkAppId ? { larkAppId } : {}),
       ...(deps.now ? { now: deps.now } : {}),
+      ...(deps.sessionCapacityLimit !== undefined ? { sessionCapacityLimit: deps.sessionCapacityLimit } : {}),
       signal: disconnect.signal,
       timeoutMs,
       onWarn: deps.onWarn,
