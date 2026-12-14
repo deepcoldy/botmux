@@ -269,7 +269,7 @@ const EXCLUDED_HTTP_STATUSES: ReadonlySet<number> = new Set([
 ]);
 
 const PROVIDER_QUOTA_CODE_RE =
-  /^(?:provider_|codex_|claude_|anthropic_|openai_|gemini_|antigravity_|traex_|grok_)(?:rate_limit(?:ed|_exceeded)?|quota_(?:exhausted|exceeded|limited)|insufficient_quota|usage_limit(?:ed|_exceeded)?|too_many_requests)$/;
+  /^(?:provider_|codex_|claude_|anthropic_|openai_|gemini_|antigravity_|traex_|grok_)(?:rate_limit(?:ed|_exceeded|_error)?|quota_(?:exhausted|exceeded|limited)|insufficient_quota|usage_limit(?:ed|_exceeded)?|too_many_requests)$/;
 
 const PROVIDER_OVERLOAD_CODE_RE =
   /^(?:provider_|codex_|claude_|anthropic_|openai_|gemini_|antigravity_|traex_|grok_)(?:overloaded(?:_error)?|service_unavailable|capacity_(?:exceeded|exhausted|unavailable)|server_overloaded)$/;
@@ -278,7 +278,7 @@ const REASON_QUOTA_RE =
   /(?:^\s*429\b|\b(?:http(?:\s+status)?\s*429|status(?:\s*code)?\s*[:=]?\s*429|api\s+error:\s*429|error\s+429)\b|\b(?:rate[\s_-]?limit(?:ed|\s+exceeded)?|too\s+many\s+requests|quota[\s_-]?(?:exhausted|exceeded|reached)|insufficient[\s_-]?quota|usage[\s_-]?limit(?:ed|\s+(?:exceeded|reached))?)\b)/i;
 
 const REASON_OVERLOAD_RE =
-  /(?:^\s*(?:503|529)\b|\b(?:http(?:\s+status)?\s*(?:503|529)|status(?:\s*code)?\s*[:=]?\s*(?:503|529)|api\s+error:\s*(?:503|529)|error\s+(?:503|529))\b|\b(?:overloaded(?:_error)?|service\s+unavailable|server_overloaded|temporarily\s+unavailable|no\s+eligible\s+upstream\s+account|at\s+capacity|capacity\s+(?:exceeded|exhausted|unavailable|limit)|high\s+demand|upstream\s+(?:overloaded|unavailable))\b)/i;
+  /(?:^\s*(?:503|529)\b|\b(?:http(?:\s+status)?\s*(?:503|529)|status(?:\s*code)?\s*[:=]?\s*(?:503|529)|api\s+error:\s*(?:503|529)|error\s+(?:503|529))\b|\b(?:overloaded(?:_error)?|service\s+unavailable|server_overloaded|no\s+eligible\s+upstream\s+account|at\s+capacity|capacity\s+(?:exceeded|exhausted|unavailable|limit)|high\s+demand|upstream\s+(?:temporarily\s+)?(?:overloaded|unavailable))\b)/i;
 
 const RETRY_AFTER_SCALAR_RE =
   /^(-?\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)?$/i;

@@ -40,6 +40,7 @@ describe('classifyProviderFailureFamily', () => {
       { reason: 'API Error: 529 Overloaded' },
       { reason: 'API Error: 503 no eligible upstream account is currently available' },
       { reason: '503 Service Unavailable: upstream temporarily unavailable' },
+      { reason: 'upstream temporarily unavailable' },
       { reason: 'Model is currently at capacity; please retry later' },
     ];
     for (const input of overloadCases) {
@@ -54,6 +55,7 @@ describe('classifyProviderFailureFamily', () => {
       { errorCode: 'provider_rate_limited' },
       { errorCode: 'codex_rate_limited' },
       { errorCode: 'rate_limit_exceeded' },
+      { errorCode: 'anthropic_rate_limit_error' },
       { errorCode: 'quota_exhausted' },
       { errorCode: 'insufficient_quota' },
       { errorCode: 'usage_limited' },
@@ -101,6 +103,12 @@ describe('classifyProviderFailureFamily', () => {
       { errorCode: 'provider_authentication_failed', reason: '429 rate limit mentioned in doc link' },
       { httpStatus: 401, reason: '529 Overloaded' },
       { httpStatus: 403, reason: 'quota exhausted' },
+      // Generic "temporarily unavailable" phrasing from local/IM/bridge subsystems
+      // must not be treated as an upstream provider outage when no provider
+      // signal (code/status/5xx/upstream qualifier) is present.
+      { reason: 'terminal bridge temporarily unavailable' },
+      { reason: 'Feishu API temporarily unavailable, please retry later' },
+      { reason: 'a local plugin service is temporarily unavailable' },
     ];
     for (const input of ignoredCases) {
       expect(classifyProviderFailureFamily(input), JSON.stringify(input)).toBeNull();
