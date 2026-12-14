@@ -659,6 +659,42 @@ describe('IdleDetector program status', () => {
     detector.dispose();
   });
 
+  // After a post-fold plain reset preserves the root, an explicit
+  // releasePredecessorHold() must still hand the terminal back to a bounded
+  // release path instead of clearing the guard/timer and stranding authority.
+  it('re-drives the preserved terminal via fallback on explicit release (active)', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'done', msg: 'A' }); // folded
+    detector.reset(); // plain reset preserves root
+    detector.releasePredecessorHold();
+    detector.feed('prompt redraw ❯');
+    vi.advanceTimersByTime(17_000); // 15s fallback + 2s quiescence
+    expect(idle).toHaveBeenCalledExactlyOnceWith('screen');
+    detector.dispose();
+  });
+
+  it('re-drives the preserved terminal via fallback on explicit release (carry)', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'done', msg: 'A' }); // folded
+    detector.reset({ inputCycle: true }); // -> carry
+    detector.reset(); // plain reset while pending
+    detector.releasePredecessorHold();
+    detector.feed('prompt redraw ❯');
+    vi.advanceTimersByTime(17_000);
+    expect(idle).toHaveBeenCalledExactlyOnceWith('screen');
+    detector.dispose();
+  });
+
   // A root busy report that arrives while a FOLDED guard is sitting in the
   // reset carry (before the next write adopts it) is the successor turn's own
   // start evidence and must invalidate the stale folded carry. Otherwise the

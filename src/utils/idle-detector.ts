@@ -846,9 +846,16 @@ export class IdleDetector {
    * later child closure or root terminal takes the normal publish path.
    */
   releasePredecessorHold(): void {
+    // A folded guard may have preserved the root terminal across resets. Once
+    // released explicitly, hand that terminal back to the normal settlement
+    // path (empty-table fallback, or retained root for a busy child drain) so
+    // the release cannot strand authority with no timer.
+    const hadFolded = !!this.predecessorHold?.folded
+      || !!this.pendingPredecessorInheritance?.folded;
     this.predecessorHold = undefined;
     this.pendingPredecessorInheritance = undefined;
     this.clearPredecessorHoldTimer();
+    if (hadFolded) this.releaseCarriedFoldedTerminal();
   }
 
   private armPredecessorHoldWatchdog(hold: PredecessorHold): void {
