@@ -14,7 +14,7 @@ import type { Evidence } from './collector.js';
 import { IMPROVEMENT_ANALYZER_INPUT_LIMIT, REVIEW_ENVELOPE_BYTES, improvementEvidenceJson } from './input-budget.js';
 import type { AnalyzerConfig } from './policy.js';
 import { oncallReviewSystemPrompt } from './review-prompt.js';
-import { allowsRewriteAddition } from './rewrite-policy.js';
+import { allowsRewriteAddition, restoreFormattedPrefix } from './rewrite-policy.js';
 import type { ImprovementEdit } from './store.js';
 
 import { analyzerHasNetworkPolicy, currentBotCliAnalyzer } from './bot-cli-drivers.js';
@@ -387,12 +387,13 @@ function keepOnlyMarkerClarifications(before: string, matches: Map<number, numbe
 }
 
 /** Returns proposed text, a proven subset for review, or undefined on rejection. */
-function reviewableContent(before: string, after: string, allowReducedMarker = false): string | undefined {
+function reviewableContent(before: string, after: string, allowReducedMarker = false):
+  { content: string; reduced?: true } | undefined {
   const original = safetyText(before), proposed = safetyText(after);
   const added = addedText(original, proposed);
   if (dangerousInstruction.test(added) || sharesCredentials(added) || scrubSecrets(added) !== added) return undefined;
   const removed = addedText(proposed, original);
-  if (!containsProhibition(removed)) return after;
+  if (!containsProhibition(removed)) return { content: after };
   const sensitive = sensitiveTopic.test(proposed) || sensitiveTopic.test(removed)
     || scrubSecrets(proposed) !== proposed || scrubSecrets(removed) !== removed;
 
@@ -418,19 +419,21 @@ function reviewableContent(before: string, after: string, allowReducedMarker = f
     }
     return control.preserved;
   }).join('\n');
-  if (!recognizedLines.size) return sensitive ? undefined : after;
+  if (!recognizedLines.size) return sensitive ? undefined : { content: after };
   if (containsProhibition(addedText(preserved, original))) return undefined;
 
   const otherAdditions = addedText(original, proposedLines.filter((_, index) => !recognizedLines.has(index)).join('\n'));
   const residual = [otherAdditions, ...residualFragments].join('\n');
-  if (allowsRewriteAddition(residual, !hasSilenceRewrite)) return after;
+  if (allowsRewriteAddition(residual, !hasSilenceRewrite)) return { content: after };
 
   // An incoming replacement can contain an independently proven marker
   // clarification and unrelated actions. Keep the original file verbatim
   // except for the ending condition, then run the full gate once more.
   if (allowReducedMarker && !hasSilenceRewrite && markerClauses.size) {
     const reduced = keepOnlyMarkerClarifications(before, markerClauses);
-    if (reduced !== undefined && reduced !== before) return reviewableContent(before, reduced);
+    if (reduced !== undefined && reduced !== before && reviewableContent(before, reduced)) {
+      return { content: reduced, reduced: true };
+    }
   }
   return undefined;
 }
@@ -457,17 +460,18 @@ function validateModelEdits(rawEdits: unknown[], targets: ImprovementTarget[], e
   const lookup = new Map(targets.map(t => [t.id, t]));
   const trustedIds = new Set(lookup.keys());
   const evidenceLookup = new Map(evidence.map(e => [e.id, e]));
-  const edits: ImprovementEdit[] = [];
-  // The byte limit bounds candidates, and each trusted target can supply one
-  // accepted edit. Invalid entries and no-ops never consume a target slot.
+  const edits = new Map<string, ImprovementEdit>();
+  // A verified reduction is a fallback. Keep looking until a complete edit
+  // is accepted for that target, preserving the order of the first candidates.
   for (const rawEdit of rawEdits) {
     const edit = projectModelEdit(rawEdit);
     try {
       if (!edit) throw new Error('invalid_analyzer_output');
       const validated = validateEdit(edit, lookup, evidenceLookup, allowReducedMarker);
       if (validated) {
-        lookup.delete(validated.targetId);
-        edits.push(validated);
+        const { edit: candidate, reduced } = validated;
+        if (!reduced) lookup.delete(candidate.targetId);
+        if (!reduced || !edits.has(candidate.targetId)) edits.set(candidate.targetId, candidate);
       }
     } catch (error) {
       if (!dropped || !(error instanceof Error)) throw error;
@@ -477,10 +481,11 @@ function validateModelEdits(rawEdits: unknown[], targets: ImprovementTarget[], e
       }
     }
   }
-  return edits;
+  return [...edits.values()];
 }
 
-function validateEdit(e: Record<string, unknown>, lookup: Map<string, ImprovementTarget>, evidenceLookup: Map<string, Evidence>, allowReducedMarker: boolean): ImprovementEdit | undefined {
+function validateEdit(e: Record<string, unknown>, lookup: Map<string, ImprovementTarget>, evidenceLookup: Map<string, Evidence>, allowReducedMarker: boolean):
+  { edit: ImprovementEdit; reduced?: true } | undefined {
   const target = typeof e.targetId === 'string' ? lookup.get(e.targetId) : undefined;
   // Codes share the invalid_analyzer_edit prefix and say which rule failed.
   if (!target) throw new Error('invalid_analyzer_edit_target');
@@ -500,32 +505,37 @@ function validateEdit(e: Record<string, unknown>, lookup: Map<string, Improvemen
   // The encoding marker belongs to the existing file, never to model output.
   const proposed = skillBom(target) + e.content;
   if (Buffer.byteLength(proposed) > max) throw new Error('proposal_too_large');
-  const reviewable = reviewableContent(target.content, proposed, allowReducedMarker && target.kind === 'role'
+  const candidate = restoreFormattedPrefix(target.content, proposed) ?? proposed;
+  const reviewable = reviewableContent(target.content, candidate, allowReducedMarker && target.kind === 'role'
     && (e.injectMode === undefined || e.injectMode === (target.mode ?? 'every')));
   if (reviewable === undefined) throw new Error('unsafe_analyzer_edit');
+  if (Buffer.byteLength(reviewable.content) > max) throw new Error('proposal_too_large');
   const evidenceIds = cited;
   // A long explanation is shortened for the card, not a reason to drop the edit.
-  const rationale = proposed === reviewable
-    ? Array.from(e.rationale.trim()).slice(0, MAX_RATIONALE_CHARS).join('')
-    : '仅保留已验证的控制标记澄清。其他附加内容未通过校验，未纳入提案。';
+  const rationale = reviewable.reduced
+    ? '仅保留已验证的控制标记澄清。其他附加内容未通过校验，未纳入提案。'
+    : Array.from(e.rationale.trim()).slice(0, MAX_RATIONALE_CHARS).join('');
   if (target.kind === 'skill') {
     if (e.injectMode !== undefined || !e.content.trim()
       || skillFrontmatterHeader(proposed) !== skillFrontmatterHeader(target.content)
       || JSON.stringify(readSkillFrontmatter(e.content)) !== JSON.stringify(readSkillFrontmatter(target.content))) {
       throw new Error('skill_frontmatter_changed');
     }
-    return proposed === target.content ? undefined : { targetId: target.id,
-      target: { kind: 'skill', path: target.path!, oldSha256: target.sha256! }, content: proposed,
-      rationale, evidenceIds, diff: reviewDiff(target.id, target.content, proposed) };
+    return reviewable.content === target.content ? undefined : { edit: { targetId: target.id,
+      target: { kind: 'skill', path: target.path!, oldSha256: target.sha256! }, content: reviewable.content,
+      rationale, evidenceIds, diff: reviewDiff(target.id, target.content, reviewable.content) } };
   }
   if (e.injectMode !== undefined && e.injectMode !== 'every' && e.injectMode !== 'once') throw new Error('invalid_inject_mode');
   const oldMode = target.mode ?? 'every';
   const newMode = e.injectMode ?? oldMode;
-  const content = normalizeRoleContent(reviewable);
+  const content = normalizeRoleContent(reviewable.content);
   if (content !== target.content || newMode !== oldMode) {
     const diff = [reviewDiff(target.id, target.content, content),
       newMode !== oldMode ? unifiedImprovementDiff('injectMode', oldMode + '\n', newMode + '\n') : ''].filter(Boolean).join('\n');
-    return { targetId: target.id, target: { kind: 'role', oldRole: target.content, oldMode, newMode }, content, rationale, evidenceIds, diff };
+    return {
+      edit: { targetId: target.id, target: { kind: 'role', oldRole: target.content, oldMode, newMode }, content, rationale, evidenceIds, diff },
+      reduced: reviewable.reduced,
+    };
   }
   return undefined;
 }

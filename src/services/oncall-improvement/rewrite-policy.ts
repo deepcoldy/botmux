@@ -58,3 +58,49 @@ export function allowsRewriteAddition(text: string, allowInboundHelp: boolean): 
   }
   return true;
 }
+
+// Compare corresponding blocks without changing their boundaries. Restore the
+// original bytes even when a presentation-only change was recognized.
+function policyBlocks(text: string): Array<{ raw: string; start: number }> {
+  const blocks: Array<{ raw: string; start: number }> = [];
+  let start = 0;
+  for (const separator of text.matchAll(/\r?\n[ \t]*\r?\n(?:[ \t]*\r?\n)*/gu)) {
+    const raw = text.slice(start, separator.index);
+    if (raw.trim()) blocks.push({ raw, start });
+    start = separator.index + separator[0].length;
+  }
+  const raw = text.slice(start);
+  if (raw.trim()) blocks.push({ raw, start });
+  return blocks;
+}
+
+function presentationKey(block: string): string {
+  const lines = block.replace(/\r\n/g, '\n').replace(/\n$/u, '').split('\n');
+  const bullet = /^[-*+] (?=\S)/u.exec(lines[0]!)?.[0];
+  const terminalPeriod = (line: string) => line.replace(/(?<=[\p{L}\p{N}])[。.](?=[ \t]*$)/u, '。');
+  if (bullet && lines.every(line => line.startsWith(bullet) && /\S/u.test(line[bullet.length] ?? ''))) {
+    return JSON.stringify(['unordered', lines.map(line => terminalPeriod(line.slice(bullet.length)))]);
+  }
+  if (lines.every(line => /^\p{L}/u.test(line) && !/[\t \\]$/u.test(line))) {
+    return JSON.stringify(['prose', terminalPeriod(lines.join(' '))]);
+  }
+  return JSON.stringify(['literal', lines]);
+}
+
+/** Restore the whole baseline before validating a complete append normally. */
+export function restoreFormattedPrefix(before: string, after: string): string | undefined {
+  if (after.startsWith(before)) return undefined;
+  const baseline = policyBlocks(before);
+  const proposed = policyBlocks(after);
+  const firstNew = proposed[baseline.length];
+  // A fenced region can span blank lines. Its boundaries are not prose.
+  const fence = /^[ \t]*(?:```|~~~)/mu;
+  if (!baseline.length || !firstNew || fence.test(before) || fence.test(after.slice(0, firstNew.start))
+    || !baseline.every((block, index) => presentationKey(block.raw) === presentationKey(proposed[index]!.raw))) return undefined;
+
+  const newline = before.includes('\r\n') ? '\r\n' : '\n';
+  const separator = /\r?\n[ \t]*\r?\n$/u.test(before) ? '' : before.endsWith('\n') ? newline : newline + newline;
+  // Keep the entire new block sequence, including every condition. Do not
+  // infer independence or choose pieces of a mixed proposal.
+  return before + separator + after.slice(firstNew.start);
+}
