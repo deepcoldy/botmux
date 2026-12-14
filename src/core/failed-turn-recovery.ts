@@ -242,7 +242,8 @@ export function recordLimitedFailedTurn(ds: DaemonSession, turnId: string | unde
     isFollowUp: ds.lastCliInputIsFollowUp ?? ds.session.lastCliInputIsFollowUp,
     hookEnvelope: ds.lastHookEnvelope ?? ds.session.lastHookEnvelope,
     codexAppInput: ds.lastCodexAppInput,
-    attachments: ds.session.lastAttachments, trustedCaller: caller, silent: isSilentScheduledTurn(ds, turnId),
+    attachments: ds.session.lastAttachments, localImages: ds.session.lastLocalImages,
+    trustedCaller: caller, silent: isSilentScheduledTurn(ds, turnId),
     originalTurnId: ds.session.failedTurnRecovery?.turnId === turnId
       ? ds.session.failedTurnRecovery.originalTurnId : turnId,
   });
@@ -335,7 +336,8 @@ export function recordFailedTurnTerminal(
     isFollowUp: ds.lastCliInputIsFollowUp ?? ds.session.lastCliInputIsFollowUp,
     hookEnvelope: ds.lastHookEnvelope ?? ds.session.lastHookEnvelope,
     codexAppInput: ds.lastCodexAppInput,
-    attachments: ds.session.lastAttachments, trustedCaller: context.caller, silent: context.silent,
+    attachments: ds.session.lastAttachments, localImages: ds.session.lastLocalImages,
+    trustedCaller: context.caller, silent: context.silent,
     originalTurnId,
   });
   // Where its answer was to go is known only now (HTTP and suppression state
@@ -537,10 +539,16 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
             ...(record.isFollowUp ? { isFollowUp: true as const } : {}),
             ...(codexAppInput ? { codexAppInput } : {}),
             ...(record.attachments?.length ? { attachments: structuredClone(record.attachments) } : {}),
+            ...(record.localImages?.length ? { localImages: structuredClone(record.localImages) } : {}),
           };
         if (request.mode === 'fresh' && codexAppInput) {
           input.codexAppInput = { ...(input.codexAppInput ?? { text: codexAppInput.text }),
             ...(codexAppInput.localImages ? { localImages: structuredClone(codexAppInput.localImages) } : {}) };
+        }
+        if (request.mode === 'fresh' && record.localImages?.length && !input.localImages) {
+          // buildFollowUpCliInput derives localImages only from attachments;
+          // preserve a localImages-only Qoder follow-up explicitly.
+          input.localImages = structuredClone(record.localImages);
         }
         store.updateSession(target.session);
         persistRecord();

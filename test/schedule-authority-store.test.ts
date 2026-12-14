@@ -74,6 +74,33 @@ afterEach(() => {
 });
 
 describe('host-only schedule authority store', () => {
+  it('rejects newly created or changed mixed recipients at the authority boundary', () => {
+    store.initializeApp(APP, []);
+    const mixed = { users: ['ou_new'], chats: ['oc_new'] };
+    expect(() => store.createDirect(task('newmixed', { resultDelivery: mixed })))
+      .toThrow('schedule_result_mixed_unsupported');
+    store.createDirect(task('ordinary'));
+    expect(() => store.updateTask(APP, 'ordinary', current => ({ ...current, resultDelivery: mixed })))
+      .toThrow('schedule_result_mixed_unsupported');
+  });
+  it('keeps old mixed-recipient records readable without blocking other tasks or edits', () => {
+    store.initializeApp(APP, []);
+    store.createDirect(task('mixedold'));
+    store.createDirect(task('ordinary'));
+    const original = store.getRecord(APP, 'mixedold')!.task;
+    const legacy = { users: ['ou_legacy'], chats: ['oc_legacy'] };
+    const mixed = { ...original, resultDelivery: legacy };
+    // This hash is the baseline wire format: both recipient arrays were legal.
+    const hash = computeInputHash({ ...canonicalScheduleInput(original), resultDelivery: legacy });
+    const raw = new DatabaseSync(scheduleAuthorityDbPath(dataDir));
+    try { raw.prepare('UPDATE schedule_authority_tasks SET task_json = ?, canonical_hash = ? WHERE app_id = ? AND task_id = ?')
+      .run(JSON.stringify(mixed), hash, APP, mixed.id); } finally { raw.close(); }
+    expect(() => store.getRecord(APP, mixed.id)).not.toThrow();
+    expect(store.listTasks(APP).map(t => t.id).sort()).toEqual(['mixedold', 'ordinary']);
+    expect(() => store.updateTask(APP, mixed.id, current => ({ ...current, lastStatus: 'error' }))).not.toThrow();
+    store.updateTask(APP, mixed.id, current => ({ ...current, resultDelivery: { users: ['ou_new'], chats: [] } }));
+    expect(store.getRecord(APP, mixed.id)?.task.resultDelivery).toEqual({ users: ['ou_new'], chats: [] });
+  });
   it('freezes the one-time legacy inventory and never admits later unknown rows', () => {
     store.initializeApp(APP, [task('legacy01', { ownerOpenId: 'ou_old', ownerUnionId: 'on_old' })]);
     store.initializeApp(APP, [task('forged01')]);

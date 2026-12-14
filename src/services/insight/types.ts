@@ -480,6 +480,7 @@ export interface InsightReaderOptions {
   promptMax?: number;
   includePromptSearchText?: boolean;
   maxTranscriptBytes?: number;
+  writableTreeRoot?: string;
 }
 
 export const INSIGHT_PHASES: InsightPhase[] = ['research', 'edit', 'run', 'delegate', 'discuss'];

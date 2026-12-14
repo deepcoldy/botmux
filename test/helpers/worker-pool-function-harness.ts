@@ -29,6 +29,7 @@ import { recordSubstituteRouteReply } from '../../src/services/substitute-route-
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from '../../src/core/session-mutation-guard.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSessionRun } from '../../src/core/scheduled-send.js';
+import { scheduledResultDeliveryForTurn } from '../../src/core/schedule-result-delivery.js';
 import { hasPendingSessionTurns } from '../../src/core/session-turn-queue.js';
 import { findScheduleRunTrigger } from '../../src/services/schedule-run-log-store.js';
 import { notifySessionClose } from '../../src/features/preview-card/lifecycle-hook.js';
@@ -115,6 +116,9 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'activeSessionKey') return activeSessionKey;
   if (key === 'parseScheduledTurnId') return parseScheduledTurnId;
   if (key === 'scheduledSessionRun') return scheduledSessionRun;
+  // PR #5164: managedAuxUiSuppressedFor consults the result-route seam; sliced
+  // closures erase the import, so wire the real binding (no route → undefined).
+  if (key === 'scheduledResultDeliveryForTurn') return scheduledResultDeliveryForTurn;
   if (key === 'runtimeStartRefusal') return runtimeStartRefusal;
   if (key === 'cotMessageFinishStatus') return cotMessageFinishStatus;
   if (key === 'hasCotMessageForTurn') return () => false;
@@ -200,6 +204,19 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // closure needs a fresh per-scope Map instead of a globalThis miss.
   if (key === 'untouchedRestartReadiness') return scope.untouchedRestartReadiness ??= new Map();
   if (key === 'collectSessionTurnGarbage') return () => {};
+  // Qoder startup-mode durability is a session-store side effect of the real
+  // fork/restart closures; sliced harnesses exercise admission/contract
+  // boundaries, so no-op the state machine here (the helpers are covered
+  // directly in restart-qoder-mode-carrier.test.ts).
+  if (key === 'commitAdoptedQoderStartupMode') return () => {};
+  if (key === 'confirmAdoptedQoderStartupMode') return () => {};
+  if (key === 'stageQoderStartupModeIntent') return () => {};
+  if (key === 'discardQoderStartupModeIntent') return () => {};
+  if (key === 'stageParkedQoderLaunchIntent') return () => {};
+  // The parked-patch commit mirrors initConfig + the durable stamp; sliced
+  // harnesses exercise admission/contract boundaries, so no-op it here (the
+  // carrier helpers are covered directly in restart-qoder-mode-carrier.test.ts).
+  if (key === 'adoptParkedQoderLaunchPatch') return () => {};
   // The sliced legacy message handler fans presentation-only waiting updates
   // (Dashboard patch + card repaint) through these helpers. Slice harnesses
   // exercise contract/admission boundaries; the fan-out itself is covered by

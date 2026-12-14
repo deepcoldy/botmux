@@ -39,6 +39,11 @@ describe('dispatch launch final worker identity fence', () => {
       initial: { cliId: 'claude-code', cliConfigDir: '/profile/a' },
       next: { cliConfigDir: '/profile/b' },
     },
+    {
+      kind: 'Qoder',
+      initial: { cliId: 'qodercli', qoderPermissionMode: 'default' },
+      next: { qoderPermissionMode: 'yolo' },
+    },
   ])('blocks $kind hot reload while start is awaiting directory revalidation', async ({ kind, initial: variant, next }) => {
     const appId = `cli_FinalFence${kind}`;
     const initial = {

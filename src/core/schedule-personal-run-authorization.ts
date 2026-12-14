@@ -38,7 +38,7 @@ export function schedulePersonalRunAuthorizationTaskKey(task: ScheduledTask): st
     preconditionRef: task.preconditionRef, model: task.model, reasoningEffort: task.reasoningEffort,
     repeatTimes: task.repeat?.times,
     untilDone: task.untilDone ? { deadline: task.untilDone.deadline, retryMinutes: task.untilDone.retryMinutes } : undefined,
-    deliver: task.deliver, silent: task.silent, topicTitle: task.topicTitle, messageTrigger: task.messageTrigger });
+    deliver: task.deliver, silent: task.silent, resultDelivery: task.resultDelivery, topicTitle: task.topicTitle, messageTrigger: task.messageTrigger });
 }
 
 export type SchedulePersonalRunAuthorizationReason = 'dashboard_person_required' | 'cannot_operate'

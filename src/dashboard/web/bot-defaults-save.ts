@@ -44,6 +44,8 @@ export const CONFIG_INVARIANT_TEXT_KEYS: Readonly<Record<ConfigInvariantErrorCod
   invalid_doneReactionEmoji: 'reactionEmoji.invalid',
   read_isolation_active_sessions: 'botDefaults.readIsolationClearActiveSessions',
   read_isolation_teardown_unverified: 'botDefaults.readIsolationClearTeardownUnverified',
+  invalid_qoder_permission_mode: 'botDefaults.qoderPermissionModeInvalid',
+  qoder_permission_mode_blocked_by_disable_cli_bypass: 'botDefaults.qoderPermissionModeBypassDisabledNote',
 };
 
 /** {@link responseErrorText}, with known config-invariant codes translated. */

@@ -343,6 +343,29 @@ describe('configured business execution identity', () => {
   expect(await resolveBytedcliAuthority({...actorRead(f),schedule:()=>record},'s-authority',peer,read)).toMatchObject({errorCode:'actor_required'});
   record.runScopes=['bytedcli'];expect((await resolveBytedcliAuthority({...actorRead(f),schedule:()=>record},'s-authority',peer,read)).ok).toBe(true);
  });
+ it.each(['top-level','new-topic','task'] as const)('binds personal %s machine reads to the exact task and live authority',async position=>{
+  const f=setup();const turn='schedule:ab12:12345678-1234-1234-1234-123456789abc';
+  f.ds.managedTurnOrigin.turnId=turn;f.ds.managedTurnOrigin.identityTurnId=turn;f.ds.managedTurnOrigin.trustedCaller=null;
+  const chatId=position==='new-topic'?'schedule-private:ab12:12345678-1234-1234-1234-123456789abc':'schedule-private:ab12';
+  f.ds.chatId=chatId;
+  const record:any={kind:'direct',state:'active',selfManage:false,runScopes:[],task:{id:'ab12',enabled:true,
+   larkAppId:'cli_authority',chatId:'schedule-private',executionPosition:position,prompt:'read',resultDelivery:{users:['ou_recipient'],chats:[]}}};
+  const deps={...f.deps,schedule:()=>record},peer={pid:process.pid,procStart:readProcessStartIdentity(process.pid)!};
+  const admitted=await resolveBytedcliAuthority(deps,'s-authority',peer,read);
+  expect(admitted).toMatchObject({ok:true,authority:{executionIdentity:'machine'}});
+  expect(f.identities()).toBe(0);
+  if(!admitted.ok)return;
+  expect(await admitted.authority.recheck()).toBeUndefined();
+  for(const invalidChat of ['schedule-private','schedule-private:other',
+   'schedule-private:ab12:aaaaaaaa-1234-1234-1234-123456789abc']){
+   f.ds.chatId=invalidChat;
+   expect(await resolveBytedcliAuthority(deps,'s-authority',peer,read)).toMatchObject({ok:false,errorCode:'permission_denied'});
+   expect(await admitted.authority.recheck()).toBe('delegation_revoked');
+  }
+  f.ds.chatId=chatId;record.state='paused';record.task.enabled=false;
+  expect(await admitted.authority.recheck()).toBe('delegation_revoked');
+  expect(await resolveBytedcliAuthority(deps,'s-authority',peer,read)).toMatchObject({ok:false,errorCode:'permission_denied'});
+ });
  it('does not invoke host policy in disabled/legacy modes',async()=>{
   const f=setup();let calls=0;const deps={...f.deps,policy:()=>({...f.deps.policy(f.ds)!,bytecloudExecution:'actor' as const}),operationPolicy:()=>{calls++;throw new Error('must stay dormant');}};
   expect(await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},read)).toMatchObject({errorCode:'broker_disabled'});expect(calls).toBe(0);

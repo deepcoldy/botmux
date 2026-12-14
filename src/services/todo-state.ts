@@ -13,11 +13,12 @@
 //
 // 读不到（其它 CLI、无 transcript、从未写过 todo）返回 null —— 由调用方标「未知/不
 // 支持」，绝不硬猜完成度。纯解析函数 parseOpenTodos 无 fs 依赖，便于单测。
-import { closeSync, fstatSync, statSync, type Stats } from 'node:fs';
-import { scanJsonlFromFd, scanJsonlFromOffset } from './jsonl-cursor.js';
+import { closeSync, fstatSync, type Stats } from 'node:fs';
+import { scanJsonlFromFd } from './jsonl-cursor.js';
 import { resolveSessionTranscriptPath, type TranscriptPathQuery } from './transcript-resolver.js';
 import { CursorFooterRunTracker } from './cursor-footer-run.js';
 import { openQoderJsonlNoSymlinks } from './qoder-usage.js';
+import { openSafeRegularFileFd } from './safe-transcript-open.js';
 import type { CliId } from '../adapters/cli/types.js';
 
 export type TodoStatus = 'pending' | 'in_progress' | 'completed';
@@ -467,41 +468,53 @@ export function todoKindForCli(cliId: CliId | 'unknown' | undefined): TodoDialec
 /** 直接按已知文件路径 + 方言增量读取 OpenTodos（供子会话 transcript 复用同一游标缓存）。
  *  `cursorFooter` 仅 Cursor 主会话使用：Cursor 下一轮会截掉并重写末尾
  *  turn_ended footer，缓存 offset 必须钳在 trailing footer 起点，否则重写后
- *  旧 offset 落在新行中间，增量折叠永久漏掉新快照。 */
+ *  旧 offset 落在新行中间，增量折叠永久漏掉新快照。
+ *  全方言统一走单 fd 非阻塞 no-follow 安全打开（含 `writableTreeRoot` 逐级防逃逸校验）、
+ *  `fstatSync(fd).isFile()` 与 32 MiB 上限；命中 symlink / FIFO / 越界时清理缓存并 fail-closed。 */
 export function readOpenTodosFromPath(
   path: string,
   kind: TodoDialect,
   opts: { cursorFooter?: boolean; writableTreeRoot?: string } = {},
 ): OpenTodos | null {
-  if (kind === 'qoder') {
-    return readQoderOpenTodosFromPath(path, opts.writableTreeRoot);
-  }
-  let st: Stats | null = null;
+  let fd: number | undefined;
   try {
-    st = statSync(path);
+    let st: Stats;
+    if (kind === 'qoder') {
+      fd = openQoderJsonlNoSymlinks(path, opts.writableTreeRoot);
+      st = fstatSync(fd);
+    } else {
+      const opened = openSafeRegularFileFd(path, opts.writableTreeRoot);
+      fd = opened.fd;
+      st = opened.stat;
+    }
+
+    // 非普通文件或 >32MiB 一律 fail-closed 返 null，绝不返旧 cache。
+    if (!st.isFile() || st.size > MAX_TODO_TRANSCRIPT_BYTES) {
+      todoFileCache.delete(path);
+      return null;
+    }
+
+    const cached = todoFileCache.get(path);
+    const sameFile = !!cached
+      && cached.dev === st.dev
+      && cached.ino === st.ino
+      && cached.fold.kind === kind
+      && cached.writableTreeRoot === opts.writableTreeRoot;
+
+    if (sameFile && st.size >= cached!.offset) {
+      if (st.size === cached!.offset) return cached!.todos;
+      return readIncrementalFromFd(fd, path, st, cached!, opts);
+    }
+
+    return readColdFromFd(fd, path, st, kind, opts);
   } catch {
-    st = null;
-  }
-  if (!st || !st.isFile()) {
     todoFileCache.delete(path);
     return null;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* already closed */ }
+    }
   }
-
-  // >32MiB 一律 fail-closed 返 null，绝不返旧 cache。
-  if (st.size > MAX_TODO_TRANSCRIPT_BYTES) {
-    todoFileCache.delete(path);
-    return null;
-  }
-
-  const cached = todoFileCache.get(path);
-  const sameFile = !!cached && cached.dev === st.dev && cached.ino === st.ino && cached.fold.kind === kind;
-
-  if (sameFile && st.size >= cached!.offset) {
-    if (st.size === cached!.offset) return cached!.todos;
-    return readIncremental(path, st, cached!, opts);
-  }
-
-  return readCold(path, st, kind, opts);
 }
 
 type TodoTranscriptQuery = Omit<TranscriptPathQuery, 'cliId'> & {
@@ -535,98 +548,16 @@ export function readSessionOpenTodos(q: TodoTranscriptQuery): OpenTodos | null {
   });
 }
 
-/** Symlink-safe & bounded incremental Qoder JSONL reader: pins a single no-follow,
- *  non-blocking fd (honoring BOT_HOME/scratch `writableTreeRoot`), enforces the
- *  32 MiB ceiling on that fd, and scans only newly appended complete lines. */
-function readQoderOpenTodosFromPath(path: string, writableTreeRoot?: string): OpenTodos | null {
-  let fd: number | undefined;
-  try {
-    fd = openQoderJsonlNoSymlinks(path, writableTreeRoot);
-    const st = fstatSync(fd);
-    if (!st.isFile() || st.size > MAX_TODO_TRANSCRIPT_BYTES) {
-      todoFileCache.delete(path);
-      return null;
-    }
-
-    const cached = todoFileCache.get(path);
-    const sameFile = !!cached
-      && cached.dev === st.dev
-      && cached.ino === st.ino
-      && cached.fold.kind === 'qoder'
-      && cached.writableTreeRoot === writableTreeRoot;
-
-    if (sameFile && st.size >= cached!.offset) {
-      if (st.size === cached!.offset) return cached!.todos;
-      let scanError = false;
-      const cursor = scanJsonlFromFd(fd, cached!.offset, {
-        endOffset: st.size,
-        onLine: line => foldJsonLine(cached!.fold, line),
-        onError: () => { scanError = true; },
-      });
-      if (!cursor || scanError) {
-        todoFileCache.delete(path);
-        return readColdQoderFromFd(fd, path, st, writableTreeRoot);
-      }
-      cached!.dev = st.dev;
-      cached!.ino = st.ino;
-      cached!.offset = cursor.newOffset;
-      cached!.todos = finalizeTodoFold(cached!.fold);
-      return cached!.todos;
-    }
-
-    return readColdQoderFromFd(fd, path, st, writableTreeRoot);
-  } catch {
-    todoFileCache.delete(path);
-    return null;
-  } finally {
-    if (fd !== undefined) {
-      try { closeSync(fd); } catch { /* already closed */ }
-    }
-  }
-}
-
-function readColdQoderFromFd(
+function readIncrementalFromFd(
   fd: number,
   path: string,
   st: Stats,
-  writableTreeRoot?: string,
-): OpenTodos | null {
-  const fold = newTodoFoldState('qoder');
-  let scanError = false;
-  const cursor = scanJsonlFromFd(fd, 0, {
-    endOffset: st.size,
-    onLine: line => foldJsonLine(fold, line),
-    onError: () => { scanError = true; },
-  });
-  if (!cursor || scanError) {
-    todoFileCache.delete(path);
-    return null;
-  }
-  const todos = finalizeTodoFold(fold);
-  if (todoFileCache.size >= TODO_CACHE_MAX_ENTRIES && !todoFileCache.has(path)) {
-    const oldest = todoFileCache.keys().next().value;
-    if (oldest !== undefined) todoFileCache.delete(oldest);
-  }
-  todoFileCache.set(path, {
-    dev: st.dev,
-    ino: st.ino,
-    offset: cursor.newOffset,
-    fold,
-    todos,
-    writableTreeRoot,
-  });
-  return todos;
-}
-
-function readIncremental(
-  path: string,
-  st: Stats,
   cached: TodoCacheEntry,
-  opts: { cursorFooter?: boolean } = {},
+  opts: { cursorFooter?: boolean; writableTreeRoot?: string } = {},
 ): OpenTodos | null {
   let scanError = false;
   const footerRun = new CursorFooterRunTracker();
-  const cursor = scanJsonlFromOffset(path, cached.offset, {
+  const cursor = scanJsonlFromFd(fd, cached.offset, {
     endOffset: st.size,
     onLine: (line, lineStart) => {
       foldJsonLine(cached.fold, line);
@@ -636,7 +567,7 @@ function readIncremental(
   });
   if (!cursor || scanError) {
     todoFileCache.delete(path);
-    return readCold(path, st, cached.fold.kind, opts);
+    return readColdFromFd(fd, path, st, cached.fold.kind, opts);
   }
   cached.dev = st.dev;
   cached.ino = st.ino;
@@ -645,16 +576,17 @@ function readIncremental(
   return cached.todos;
 }
 
-function readCold(
+function readColdFromFd(
+  fd: number,
   path: string,
   st: Stats,
   kind: TodoDialect,
-  opts: { cursorFooter?: boolean } = {},
+  opts: { cursorFooter?: boolean; writableTreeRoot?: string } = {},
 ): OpenTodos | null {
   const fold = newTodoFoldState(kind);
   let scanError = false;
   const footerRun = new CursorFooterRunTracker();
-  const cursor = scanJsonlFromOffset(path, 0, {
+  const cursor = scanJsonlFromFd(fd, 0, {
     endOffset: st.size,
     onLine: (line, lineStart) => {
       foldJsonLine(fold, line);
@@ -672,7 +604,14 @@ function readCold(
     if (oldest !== undefined) todoFileCache.delete(oldest);
   }
   const offset = opts.cursorFooter ? (footerRun.start ?? cursor.newOffset) : cursor.newOffset;
-  todoFileCache.set(path, { dev: st.dev, ino: st.ino, offset, fold, todos });
+  todoFileCache.set(path, {
+    dev: st.dev,
+    ino: st.ino,
+    offset,
+    fold,
+    todos,
+    writableTreeRoot: opts.writableTreeRoot,
+  });
   return todos;
 }
 

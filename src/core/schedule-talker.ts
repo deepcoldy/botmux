@@ -13,6 +13,11 @@
  * created in, no persistent run scopes, no delegation, a per-person quota, and
  * the whole feature stops firing the moment the bot-level switch is turned off
  * or the person loses talk access / leaves the group.
+ *
+ * Explicit result destinations (`resultDelivery`: private users or extra
+ * chats) widen who receives the output beyond the source chat, so they are
+ * refused here even when the request labels the source chat as `chatId`; the
+ * host rewrites a private task onto its virtual anchor after this check.
  */
 import type { ScheduledTask } from '../types.js';
 import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
@@ -80,6 +85,7 @@ export function talkerScheduleScopeError(
     topicTitle?: unknown;
     untilDone?: unknown;
     notify?: unknown;
+    resultDelivery?: unknown;
   },
   turn: { chatId: string; rootMessageId: string | undefined },
 ): TalkerScheduleScopeError | undefined {
@@ -90,7 +96,10 @@ export function talkerScheduleScopeError(
     || task.followActive === true
     || task.topicTitle !== undefined
     || task.untilDone !== undefined
-    || task.notify !== undefined) {
+    || task.notify !== undefined
+    // Explicit recipients/chats route output outside the source conversation;
+    // the host rewrites private tasks to a virtual anchor after this check.
+    || task.resultDelivery !== undefined) {
     return 'schedule_talker_scope_invalid';
   }
   if (task.executionPosition === 'topic' && (!turn.rootMessageId || task.rootMessageId !== turn.rootMessageId)) {

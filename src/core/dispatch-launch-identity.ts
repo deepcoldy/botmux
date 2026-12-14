@@ -7,6 +7,7 @@ import { canonicalJson } from '../utils/canonical-input-hash.js';
 import { resolveCliRuntime, snapshotCliRuntime } from '../adapters/cli/runtime.js';
 import { rawCliExecutable, createCliAdapterSync, resolveEffectiveCliId } from '../adapters/cli/registry.js';
 import { resolvePairedSpawnBackendType } from './persistent-backend.js';
+import { resolveEffectiveQoderPermissionMode } from '../services/qoder-permission-mode.js';
 import {
   DISPATCH_LAUNCH_BACKEND_TYPES,
   dispatchLaunchIdentityDigest,
@@ -73,6 +74,18 @@ export function resolveDispatchLaunchIdentity(bot: BotConfig, targetDefaults = f
       modelBackendVariant: bot.modelBackendVariant ?? null,
       backendType, model: bot.model ?? null, reasoningEffort: bot.reasoningEffort ?? null,
       workingDir: bot.defaultWorkingDir ?? bot.workingDir ?? null,
+      // Qoder's startup permission mode changes the emitted --permission-mode
+      // argv, so the final identity fence must cover its effective value
+      // (including the disableCliBypass ceiling); otherwise a default->yolo
+      // hot reload after preparation passes the digest unchanged.
+      ...(bot.cliId === 'qodercli'
+        ? {
+          qoderEffectivePermissionMode: resolveEffectiveQoderPermissionMode({
+            configuredMode: bot.qoderPermissionMode,
+            disableCliBypass: bot.disableCliBypass === true,
+          }),
+        }
+        : {}),
     }),
     policyDigest: policy ? dispatchLaunchPolicyDigest(policy) : digest('target-default-topic-start'),
   };
