@@ -432,6 +432,7 @@ import {
   type QuotaFallbackBotConfig,
 } from './services/quota-fallback.js';
 import { addChatToFeedGroup, createFeedGroup, FEED_GROUP_SCOPES, FeedGroupApiError, isFeedGroupUserAuthError, listFeedGroups } from './dashboard/feed-groups.js';
+import { consumeDashboardOAuthCallback } from './dashboard/oauth-callback-consumer.js';
 import { generateAuthUrl, handleCallbackUrl, handleCallbackUrlDetailed, isCallbackUrl, callbackOrigin } from './utils/user-token.js';
 import { answerOAuthLoopbackCallback, dashboardOAuthCallbackBody } from './utils/oauth-loopback-page.js';
 import { findEntryIndex, readRawConfig, requireConfigPath, rmwBotEntry, writeRawConfigAtomic } from './services/config-store.js';
@@ -516,6 +517,8 @@ import {
   credentialPreparationError,
   larkRequestIdentityFromBot,
 } from './im/lark/hosted/request-executor.js';
+import { syncHostedOAuthTransport } from './im/lark/hosted/hosted-oauth-client.js';
+import { reconcileDashboardH5OAuthAuthority } from './dashboard/h5-oauth-authority.js';
 import { buildResourceMonitorDaemonSeeds, createResourceMonitorService, handleResourceMonitorApi, toResourceMonitorSessionSeed } from './dashboard/resource-monitor-service.js';
 import { handleReplicaPoolApi } from './dashboard/replica-pool-api.js';
 import {
@@ -655,6 +658,15 @@ const SECRET = loadOrCreateSecret();
 
 const dashboardControlAudit = new FileControlAuditSink();
 const dashboardH5AuthConfig = resolveDashboardH5AuthConfig();
+// H5 login runs in the Dashboard process, not in the selected bot daemon.
+// Seed its process-local registry and persistent hosted tombstone through the
+// same authority path used by every route/exchange.
+if (dashboardH5AuthConfig.appId) {
+  reconcileDashboardH5OAuthAuthority({
+    appId: dashboardH5AuthConfig.appId,
+    loadConfigs: loadBotConfigs,
+  });
+}
 const dashboardSessions = new DashboardSessionStore({
   ttlMs: dashboardH5AuthConfig.sessionTtlMs,
   acceptIdentity: identity => dashboardH5SessionPolicyAllows(dashboardH5AuthConfig, identity),
@@ -666,6 +678,7 @@ const dashboardH5Auth = createDashboardH5AuthController({
   sessions: dashboardSessions,
   audit: dashboardControlAudit,
   sessionSync: () => durableDashboardSessionSync,
+  loadConfigs: loadBotConfigs,
 });
 const pluginResultArtifacts = new PluginResultArtifactStore({ dataDir: resolveBotmuxDataDir() });
 const workflowSidebarMembership = new WorkflowSidebarMembershipCache();
@@ -9762,6 +9775,7 @@ const server = createServer(async (req, res) => {
         const e = error as FeedGroupApiError;
         return jsonRes(res, e.status, { ok: false, error: e.code, message: e.message });
       }
+      syncHostedOAuthTransport(bot);
       const { authUrl } = generateAuthUrl(
         bot.larkAppId,
         bot.larkAppSecret,
@@ -9785,7 +9799,12 @@ const server = createServer(async (req, res) => {
       if (!isCallbackUrl(callbackUrl)) {
         return jsonRes(res, 400, { ok: false, error: 'invalid_callback_url', message: '请粘贴完整的 127.0.0.1 OAuth 回调 URL。' });
       }
-      const message = await handleCallbackUrl(callbackUrl);
+      // A different Dashboard process may receive the callback from the one
+      // that generated the link. The pending file carries only appId, never
+      // hbt or AppSecret; the shared consumer assembles the current transport.
+      const message = await consumeDashboardOAuthCallback({
+        callbackUrl, loadConfigs: loadBotConfigs, consume: handleCallbackUrl,
+      });
       const ok = typeof message === 'string' && message.startsWith('✅');
       return jsonRes(res, ok ? 200 : 400, { ok, error: ok ? undefined : 'oauth_exchange_failed', message });
     }
@@ -10219,7 +10238,11 @@ const oauthCallbackServer = createServer(async (req, res) => {
   // to send it.
   const page = await answerOAuthLoopbackCallback(url.toString(), {
     origin: callbackOrigin,
-    consume: handleCallbackUrlDetailed,
+    // This listener can receive a daemon-issued hosted /login in a fresh
+    // Dashboard process; use the same reconciling consumer as manual callbacks.
+    consume: callbackUrl => consumeDashboardOAuthCallback({
+      callbackUrl, loadConfigs: loadBotConfigs, consume: handleCallbackUrlDetailed,
+    }),
     onError: error => logger.warn(`[dashboard] OAuth loopback callback failed: ${(error as Error).message}`),
   });
   res.writeHead(page.status, {

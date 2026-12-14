@@ -396,7 +396,8 @@ async function publishDelegated(tool: TriggerUserAuthTool, args: PublishTurnIden
   } else if (!identity && tool === 'lark-cli') {
     const home = await resolveLarkCliHomeForTurn(user.credentialOpenId);
     if (home) identity = { tool, mode: 'user-home', home };
-    else if (user.targetOpenId && args.botConfig.larkAppId && (args.botConfig.larkAppSecret || args.botConfig.clientAssertion)) {
+    else if (user.targetOpenId && args.botConfig.larkAppId
+      && (args.botConfig.larkAppSecret || args.botConfig.clientAssertion || args.botConfig.larkTransport?.mode === 'hosted')) {
       // Legacy bot-app OAuth is application-bound: only a target-app token is
       // valid here. A source-app OAuth token is never presented as a target one.
       const token = await resolveUserToken(args.botConfig.larkAppId, args.botConfig.larkAppSecret,
@@ -1590,7 +1591,10 @@ async function resolveIdentityFor(
       return { tool: 'lark-cli', mode: 'user-home', home };
     }
     // Back-compat: a bot-app OAuth user token already stored server-side.
-    if (!botConfig.larkAppId || (!botConfig.larkAppSecret && !botConfig.clientAssertion)) return null;
+    // Hosted bots have no AppSecret by design; resolveUserToken selects the
+    // registered platform transport and keeps the legacy token application-bound.
+    // clientAssertion bots may also omit the static secret.
+    if (!botConfig.larkAppId || (!botConfig.larkAppSecret && !botConfig.clientAssertion && botConfig.larkTransport?.mode !== 'hosted')) return null;
     const token = await resolveUserToken(
       botConfig.larkAppId,
       botConfig.larkAppSecret,

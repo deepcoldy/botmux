@@ -10485,6 +10485,25 @@ describe('handleCommand', () => {
       });
     });
 
+    it('allows a hosted bot without AppSecret to start the authorization-code login', async () => {
+      const previous = vi.mocked(getBot).getMockImplementation()!;
+      vi.mocked(getBot).mockImplementation(((id?: string) => {
+        const bot = defaultGetBot(id);
+        return { ...bot, config: {
+          ...bot.config,
+          larkAppSecret: '',
+          larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.test', credentialRef: '/private/hosted.json' },
+        } };
+      }) as any);
+      onTestFinished(() => vi.mocked(getBot).mockImplementation(previous));
+      const deps = makeDeps();
+      await handleCommand('/login', ROOT_ID, makeLarkMessage('/login', { chatType: 'p2p' }), deps, LARK_APP_ID);
+      expect(generateAuthUrl).toHaveBeenCalledWith('app-1', '', 'feishu', [], 'ou_sender', undefined);
+      const reply = vi.mocked(deps.sessionReply).mock.calls[0]?.[1] as string;
+      expect(reply).toContain('https://open.feishu.cn/auth/v1/test');
+      expect(reply).not.toContain(t('cmd.login.no_credentials', undefined, 'zh'));
+    });
+
     it('should return OAuth URL', async () => {
       const ds = makeDaemonSession({ chatType: 'p2p' });
       const deps = makeDeps(ds);
