@@ -1,6 +1,14 @@
 import type React from 'react';
 import { useEffect, useState } from 'react';
-import { dashboardAuthDenialText, loadFailureText, loadJson, readJsonBody, LoadFailureNotice, type LoadFailure } from './load-failure.js';
+import {
+  dashboardAuthDenialText,
+  loadFailureText,
+  loadJson,
+  readJsonBody,
+  workbenchScopeDenialText,
+  LoadFailureNotice,
+  type LoadFailure,
+} from './load-failure.js';
 
 /**
  * 飞书标签（feed group）的读取 + 用户授权状态机，供「新建群聊」（groups 页）与
@@ -116,9 +124,10 @@ export function useFeedGroups(options: UseFeedGroupsOptions) {
     const query = targetAppId ? `?larkAppId=${encodeURIComponent(targetAppId)}` : '';
     const response = await fetch(`/api/feed-groups/auth-url${query}`);
     const read = await readJsonBody(response);
-    // body 流中断是网络失败，不能折叠成空 body 后误报成 Dashboard 登录失效。
+    // body 流中断：未标记 scope 的 401 按网络失败处理；workbench scope 由响应头
+    // 权威标识，仍给工作台权限指引（全局守卫对该 scope 是 ignore，这是唯一提示）。
     if ('streamFailure' in read) {
-      options.onAuthError('open', loadFailureText({ kind: 'network' }));
+      options.onAuthError('open', workbenchScopeDenialText(response) ?? loadFailureText({ kind: 'network' }));
       return;
     }
     const body: any = read.body ?? {};
@@ -139,7 +148,9 @@ export function useFeedGroups(options: UseFeedGroupsOptions) {
         body: JSON.stringify({ callbackUrl: pastedUrl.trim() }),
       });
       const read = await readJsonBody(response);
-      if ('streamFailure' in read) throw new Error(loadFailureText({ kind: 'network' }));
+      if ('streamFailure' in read) {
+        throw new Error(workbenchScopeDenialText(response) ?? loadFailureText({ kind: 'network' }));
+      }
       const body: any = read.body ?? {};
       if (!response.ok || !body.ok) {
         throw new Error(dashboardAuthDenialText(response, read.body) ?? body.message ?? body.error ?? `HTTP ${response.status}`);

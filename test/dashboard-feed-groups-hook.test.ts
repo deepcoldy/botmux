@@ -9,7 +9,7 @@ import {
   type FeedGroupsState,
   type UseFeedGroupsOptions,
 } from '../src/dashboard/web/feed-groups.js';
-import { loadFailureText, type LoadFailure } from '../src/dashboard/web/load-failure.js';
+import { dashboardAuthDenialText, loadFailureText, type LoadFailure } from '../src/dashboard/web/load-failure.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -41,14 +41,17 @@ function dashboardAuthResponse(): Response {
  * JSON 后以 TypeError 报错。`response.json()` 因此以非 SyntaxError 拒绝，必须按
  * 网络失败处理，不能折叠成空 body 后误判成 Dashboard 登录失效。
  */
-function truncatedStream401(): Response {
+function truncatedStream401(headers: Record<string, string> = {}): Response {
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       controller.enqueue(new TextEncoder().encode('{"ok":false,"error":"unauthor'));
       controller.error(new TypeError('terminated'));
     },
   });
-  return new Response(stream, { status: 401, headers: { 'content-type': 'application/json' } });
+  return new Response(stream, {
+    status: 401,
+    headers: { 'content-type': 'application/json', ...headers },
+  });
 }
 
 let calls: Call[];
@@ -251,6 +254,29 @@ describe('useFeedGroups — 授权', () => {
     expect(onAuthError).toHaveBeenNthCalledWith(1, 'open', networkText);
     expect(onAuthError).toHaveBeenNthCalledWith(2, 'complete', networkText);
     expect(onAuthError.mock.calls.flat().join(' ')).not.toContain('botmux dashboard');
+    h.unmount();
+  });
+
+  it('401 断流但带 workbench scope 头时保留工作台权限指引，不退化成网络错误', async () => {
+    const onAuthError = vi.fn();
+    handler = call => {
+      if (call.url.startsWith('/api/feed-groups/auth-url')) return truncatedStream401({ 'x-botmux-auth-scope': 'workbench' });
+      if (call.url === '/api/feed-groups/oauth-callback') return truncatedStream401({ 'x-botmux-auth-scope': 'workbench' });
+      return jsonResponse(listBody([]));
+    };
+    const h = mountHook({ onAuthError });
+    await flush();
+    await act(async () => { await h.feed.openLogin(); });
+    await act(async () => { await h.feed.completeLogin('https://open.feishu.cn/callback?code=x'); });
+    // workbench 分类由响应头决定，body 断流不应覆盖它；期望值取自同一个分类器。
+    const workbenchText = dashboardAuthDenialText(
+      { status: 401, headers: new Headers({ 'x-botmux-auth-scope': 'workbench' }) },
+      undefined,
+    );
+    expect(workbenchText).toBeTruthy();
+    expect(onAuthError).toHaveBeenNthCalledWith(1, 'open', workbenchText);
+    expect(onAuthError).toHaveBeenNthCalledWith(2, 'complete', workbenchText);
+    expect(onAuthError.mock.calls.flat().join(' ')).not.toContain(loadFailureText({ kind: 'network' }));
     h.unmount();
   });
 

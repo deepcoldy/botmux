@@ -39,7 +39,12 @@ import { toast } from './toast.js';
 import { confirm } from './confirm-modal.js';
 import { FeedGroupPicker } from './feed-group-picker.js';
 import { FeedGroupAuthOverlay, FeedGroupAuthPrompt, useFeedGroups } from './feed-groups.js';
-import { dashboardAuthDenialText, loadFailureText, readJsonBody } from './load-failure.js';
+import {
+  dashboardAuthDenialText,
+  loadFailureText,
+  readJsonBody,
+  workbenchScopeDenialText,
+} from './load-failure.js';
 import { BotMultiSelect } from './bot-multi-select.js';
 import {
   CreateActionButton,
@@ -489,7 +494,11 @@ export function CreateDialog(props: {
       // body 流中途断开是网络失败，不能折叠成空 body 误报成登录失效。
       const read = await readJsonBody(r);
       if ('streamFailure' in read) {
-        setError({ title: '网络错误', reason: loadFailureText({ kind: 'network' }) });
+        // workbench scope 由响应头权威标识，断流也保留工作台指引；其余按网络失败。
+        const workbenchText = workbenchScopeDenialText(r);
+        setError(workbenchText
+          ? { title: '创建失败', reason: workbenchText }
+          : { title: '网络错误', reason: loadFailureText({ kind: 'network' }) });
         setSubmitting(false);
         return;
       }

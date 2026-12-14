@@ -18,7 +18,7 @@ import {
 } from '../src/dashboard/web/groups.js';
 import { toast } from '../src/dashboard/web/toast.js';
 import { confirm } from '../src/dashboard/web/confirm-modal.js';
-import { loadFailureText } from '../src/dashboard/web/load-failure.js';
+import { dashboardAuthDenialText, loadFailureText } from '../src/dashboard/web/load-failure.js';
 import { summarizeBotSettings } from '../src/dashboard/web/group-settings-summary.js';
 import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 
@@ -850,6 +850,27 @@ describe('CreateDialog — Dashboard login denial on submit', () => {
     const rendered = await submitWith(truncated);
     expect(rendered).toContain(loadFailureText({ kind: 'network' }));
     expect(rendered).not.toContain(loadFailureText({ kind: 'dashboard-auth' }));
+  });
+
+  it('keeps the Workbench-only guidance when a workbench-scope 401 body truncates', async () => {
+    // 响应头带 workbench scope：该分类由头决定，body 断流不能退化成网络错误。
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('<html>partial'));
+        controller.error(new TypeError('terminated'));
+      },
+    });
+    const truncated = new Response(stream, {
+      status: 401,
+      headers: { 'content-type': 'text/html', 'x-botmux-auth-scope': 'workbench' },
+    });
+    const rendered = await submitWith(truncated);
+    const workbenchText = dashboardAuthDenialText(
+      { status: 401, headers: new Headers({ 'x-botmux-auth-scope': 'workbench' }) },
+      undefined,
+    );
+    expect(rendered).toContain(workbenchText);
+    expect(rendered).not.toContain(loadFailureText({ kind: 'network' }));
   });
 });
 
