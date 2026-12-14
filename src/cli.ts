@@ -5714,6 +5714,7 @@ interface SessionData {
   previewTarget?: import('./core/session-preview.js').SessionPreviewTarget;
   lastCliInput?: string;
   adoptedFrom?: AdoptedFromData;
+  projectImportSource?: 'relay' | 'bind' | 'adopt' | 'resume_import' | 'fork';
   /** Daemon-resolved TraeX home from the compact IPC projection (authoritative
    *  over a local re-derivation that may miss the store row). */
   traeHome?: string;
@@ -8783,7 +8784,10 @@ async function readCardUsageSnapshotForSend(
   }
 
   try {
-    const cliSessionId = session.adoptedFrom?.sessionId ?? session.cliSessionId;
+    const isManagedResumeImport = session.projectImportSource === 'resume_import';
+    const cliSessionId = isManagedResumeImport
+      ? session.cliSessionId
+      : session.adoptedFrom?.sessionId ?? session.cliSessionId;
     const cwd = session.workingDir ?? session.adoptedFrom?.cwd;
     const resolvedLarkAppId = larkAppId ?? session.larkAppId;
     // The IPC projection's daemon-resolved traeHome is authoritative; the compact
@@ -8804,7 +8808,7 @@ async function readCardUsageSnapshotForSend(
       ...(effectiveCliId === 'traex'
         ? {
             traeHome: projectedTraeHome ?? sessionTraexHome(session.sessionId, resolvedLarkAppId, cwd, {
-              adopted: Boolean(session.adoptedFrom || session.adopt),
+              adopted: !isManagedResumeImport && Boolean(session.adoptedFrom || session.adopt),
             }),
           }
         : {}),

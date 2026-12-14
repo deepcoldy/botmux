@@ -4128,9 +4128,10 @@ async function restoreActiveSessionsBeforeCapacityReady(
     // 'thread' — that matches the legacy thread-only behaviour.
     const scope: 'thread' | 'chat' = session.scope === 'chat' ? 'chat' : 'thread';
 
-    // Persisted metadata is the authoritative adopt marker. The title is
-    // user-editable via /rename and must not change restore semantics.
-    if (session.adoptedFrom) {
+    // A deferred managed import may retain old A adoption for pre-restart
+    // routing, but restore must honor the selected B intent: queued/capacity or
+    // ordinary managed recovery below owns it, never adopt-target attach to A.
+    if (session.adoptedFrom && session.projectImportSource !== 'resume_import') {
       const adopted = session.adoptedFrom as NonNullable<DaemonSession['adoptedFrom']>;
       // Fail-closed BEFORE building an adopt DaemonSession: a sandbox-enabled
       // session (frozen `session.sandbox`, or a bot that now requires the
@@ -4291,8 +4292,9 @@ async function restoreActiveSessionsBeforeCapacityReady(
       }
     }
     // Title-only adopt sessions have no target metadata and can only come from
-    // legacy records. They cannot be validated or safely restored.
-    if (session.title?.startsWith('Adopt:')) {
+    // legacy records. They cannot be validated or safely restored. A managed
+    // import may legitimately retain its previous title until replacement.
+    if (session.title?.startsWith('Adopt:') && session.projectImportSource !== 'resume_import') {
       logger.debug(`Closing adopt session ${session.sessionId} (no persisted metadata)`);
       sessionStore.closeSession(session.sessionId);
       continue;
@@ -4989,7 +4991,11 @@ async function restoreActiveSessionsBeforeCapacityReady(
     const tag = ds.session.sessionId.substring(0, 8);
     logger.info(`[${tag}] ${backendType} session alive, queued for re-attach`);
     toReattach.push(ds);
-    liveBackendReattach.add(ds);
+    // A pending external import selects a new native target. Never reattach the
+    // previous managed backing merely because it is still alive; launch fresh B.
+    if (!(ds.session.projectImportSource === 'resume_import' && ds.session.pendingSharedResumeImport)) {
+      liveBackendReattach.add(ds);
+    }
   }
 
   // Staggered re-fork (see staggeredRecoveryFork): empty prompt = re-attach

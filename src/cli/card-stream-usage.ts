@@ -12,6 +12,7 @@ export interface CardStreamUsageSession {
   cliId?: string;
   cliSessionId?: string;
   workingDir?: string;
+  projectImportSource?: string;
   adoptedFrom?: { cliId?: string; sessionId?: string; cwd?: string };
   /**
    * Legacy compact-row adoption flag. Older daemon projections expose only
@@ -40,10 +41,11 @@ export function readCardStreamUsageSnapshot(
   larkAppId: string,
   reader: (query: SessionTokenUsageQuery) => SessionUsageSnapshot = getSessionUsageSnapshot,
 ): CardStreamUsageSnapshot | null {
+  const isManagedResumeImport = session.projectImportSource === 'resume_import';
   const cliId = (session.cliId ?? session.adoptedFrom?.cliId ?? 'unknown') as CliId | 'unknown';
   const cwd = session.workingDir ?? session.adoptedFrom?.cwd;
   // `adopt` covers rows from older daemons that project only the boolean.
-  const isAdopted = Boolean(session.adoptedFrom || session.adopt);
+  const isAdopted = !isManagedResumeImport && Boolean(session.adoptedFrom || session.adopt);
   // The daemon projection resolves the TraeX root with its authoritative
   // adoption/launch facts. Prefer it: the compact IPC row omits those facts, so
   // re-deriving here can miss and pick the wrong bot child home. Its presence
@@ -54,8 +56,11 @@ export function readCardStreamUsageSnapshot(
   const snapshot = reader({
     cliId: effectiveCliId,
     sessionId: session.sessionId,
-    // An adopted target id is authoritative over a stale pre-adopt managed id.
-    cliSessionId: session.adoptedFrom?.sessionId ?? session.cliSessionId,
+    // Managed resume-import addresses its selected native id even while the
+    // old adoption metadata is retained for live routing until replacement ready.
+    cliSessionId: isManagedResumeImport
+      ? session.cliSessionId
+      : session.adoptedFrom?.sessionId ?? session.cliSessionId,
     cwd,
     larkAppId,
     ...(effectiveCliId === 'traex'

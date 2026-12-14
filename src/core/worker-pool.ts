@@ -2977,7 +2977,7 @@ function provenStructurallyPossible(ds: DaemonSession): boolean {
     chatId: ds.chatId,
     apiOnly: bot.apiOnly,
     headless: ds.session.headless,
-    adoptMode: !!ds.session.adoptedFrom,
+    adoptMode: !!ds.session.adoptedFrom && ds.session.projectImportSource !== 'resume_import',
     existingAppServerEndpoint: ds.session.existingAppServerEndpoint,
     backendType: ds.session.backendType ?? bot.backendType ?? config.daemon.backendType,
     larkToolBinding: true,
@@ -24671,7 +24671,7 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
             }
           }
           if (!accepted) failExecutionCapacityStart(appId, selected.sessionId, selected.token, 'capacity_input_rejected', selected.ownerEpoch);
-        } else if (ds.adoptedFrom) {
+        } else if (ds.adoptedFrom && ds.session.projectImportSource !== 'resume_import') {
           const options = executionCapacityAdoptWaiters.get(`${ds.session.sessionId}:${request.id}`) ?? request.adoptOptions ?? {};
           executionCapacityAdoptWaiters.delete(`${ds.session.sessionId}:${request.id}`);
           startCapacityAdopt(ds, { ...options, payload: request.payload, turnId: request.turnId,
@@ -24785,7 +24785,8 @@ export function sendWorkerInput(
     request.inputOptions = { ...opts };
     const admission = capacityAdmissionFor(ds, request);
     if (admission?.kind === 'rejected') return false;
-    if (admission?.kind === 'dispatch' && ds.adoptedFrom) return startCapacityAdopt(ds, {
+    if (admission?.kind === 'dispatch' && ds.adoptedFrom
+      && ds.session.projectImportSource !== 'resume_import') return startCapacityAdopt(ds, {
       payload: request.payload, turnId: request.turnId, atMostOnce: opts.atMostOnce,
       trustedCaller: opts.trustedCaller,
     }, { token: admission.token, requestId: request.id, ownerEpoch: admission.ownerEpoch }) === 'accepted';
@@ -27414,6 +27415,7 @@ function rollbackResumeImportWithoutCallback(ds: DaemonSession): 'restored' | 'f
   const imported = {
     workingDir: ds.session.workingDir,
     cliSessionId: ds.session.cliSessionId,
+    cliConfigDir: ds.session.cliConfigDir,
     adoptedFrom: ds.session.adoptedFrom ? structuredClone(ds.session.adoptedFrom) : undefined,
     title: ds.session.title,
     projectRouteRevision: ds.session.projectRouteRevision,
@@ -27446,6 +27448,7 @@ function rollbackResumeImportWithoutCallback(ds: DaemonSession): 'restored' | 'f
   Object.assign(ds.session, previousSession);
   // Optional fields absent in the old snapshot must clear the imported value.
   ds.session.cliSessionId = previous.cliSessionId;
+  ds.session.cliConfigDir = previous.cliConfigDir;
   ds.session.adoptedFrom = previous.adoptedFrom ? structuredClone(previous.adoptedFrom) : undefined;
   ds.session.projectRouteRevision = previous.projectRouteRevision;
   ds.session.projectImportSource = previous.projectImportSource;
@@ -27528,7 +27531,20 @@ function resolveSharedResumeImportGeneration(
   const previousImportPrevious = ds.session.pendingSharedResumeImportPrevious;
   const previousFork = ds.session.pendingForkSession;
   const previousInitFork = ds.initConfig?.forkSession;
+  const previousRuntimeAdoptedFrom = ds.adoptedFrom;
+  const previousSessionAdoptedFrom = ds.session.adoptedFrom;
+  const previousInitAdoptMode = ds.initConfig?.adoptMode;
+  const previousConfirmedTraeHome = ds.confirmedTraeHome;
+  const previousPersistentReattachUnconfirmed = ds.persistentReattachUnconfirmedTraeHome;
   if (bind) {
+    // Reservation invalidates the old worker and is the atomic A→B routing
+    // handoff. All subsequent launch-config, retry, card and native-id paths
+    // must see a managed B generation, never the retained external A route.
+    ds.adoptedFrom = undefined;
+    ds.session.adoptedFrom = undefined;
+    if (ds.initConfig) ds.initConfig.adoptMode = false;
+    ds.confirmedTraeHome = undefined;
+    ds.persistentReattachUnconfirmedTraeHome = false;
     ds.session.pendingSharedResumeImportGeneration = workerGeneration;
     // An explicit external import replaces a still-pending native fork. Never
     // launch with both one-shot capabilities: their receipt ids have different
@@ -27548,6 +27564,11 @@ function resolveSharedResumeImportGeneration(
     ds.session.pendingSharedResumeImportPrevious = previousImportPrevious;
     ds.session.pendingForkSession = previousFork;
     if (ds.initConfig) ds.initConfig.forkSession = previousInitFork;
+    ds.adoptedFrom = previousRuntimeAdoptedFrom;
+    ds.session.adoptedFrom = previousSessionAdoptedFrom;
+    if (ds.initConfig) ds.initConfig.adoptMode = previousInitAdoptMode;
+    ds.confirmedTraeHome = previousConfirmedTraeHome;
+    ds.persistentReattachUnconfirmedTraeHome = previousPersistentReattachUnconfirmed;
     throw error;
   }
 }
@@ -31660,7 +31681,9 @@ function setupWorkerHandlers(
 
   // Adopt mode flags — computed once, used in all buildStreamingCard calls.
   // Bridge mode (the v3 default for /adopt) hides the legacy takeover button.
-  const isAdopt = isSharedAdoptSession(ds);
+  // Resume-import handoff can clear retained adoption after this handler was
+  // installed (notably an upgraded in-flight row). Resolve at every card build.
+  const isAdopt = () => isSharedAdoptSession(ds);
   const showTakeover = false;
 
   const processFinalOutput = async (msg: Extract<WorkerToDaemon, { type: 'final_output' }>, outputControl?: OutputDeliveryControl): Promise<OutputReceipt | undefined> => {
@@ -33619,12 +33642,44 @@ function setupWorkerHandlers(
             ds.confirmedTraeHome = undefined;
           }
         }
-        const sharedImportClear = sharedResumeImportReceiptAuthorized(ds, workerGeneration)
+        const sharedImportClear = !msg.persistentReattach
+          && sharedResumeImportReceiptAuthorized(ds, workerGeneration)
           ? clearSharedResumeImportIntent(ds)
           : undefined;
+        // A deferred import leaves the old adopted worker current. Clear its
+        // routing identity only for the authorized managed replacement. The
+        // native-id receipt may consume the pending intent before ready, so use
+        // the frozen managed init and exact native target as the durable proof.
+        const managedImportReplacementReady = ds.worker === worker
+          && ds.workerGeneration === workerGeneration
+          && ds.session.workerGeneration === workerGeneration
+          && !msg.persistentReattach
+          && ds.session.projectImportSource === 'resume_import'
+          && ds.initConfig !== undefined
+          && ds.initConfig.adoptMode !== true
+          && ds.initConfig.cliId === ds.session.cliId
+          && ds.initConfig.cliSessionId === ds.session.cliSessionId;
+        const managedImportAdoptionClear = managedImportReplacementReady
+          && (ds.adoptedFrom || ds.session.adoptedFrom)
+          ? {
+              runtime: ds.adoptedFrom,
+              persisted: ds.session.adoptedFrom,
+              initAdoptMode: ds.initConfig?.adoptMode,
+            }
+          : undefined;
+        if (managedImportAdoptionClear) {
+          ds.adoptedFrom = undefined;
+          ds.session.adoptedFrom = undefined;
+          if (ds.initConfig) ds.initConfig.adoptMode = false;
+        }
         try {
           sessionStore.updateSession(ds.session);
         } catch (error) {
+          if (managedImportAdoptionClear) {
+            ds.adoptedFrom = managedImportAdoptionClear.runtime;
+            ds.session.adoptedFrom = managedImportAdoptionClear.persisted;
+            if (ds.initConfig) ds.initConfig.adoptMode = managedImportAdoptionClear.initAdoptMode;
+          }
           // Keep the exact receipt retryable: durable pending state and the
           // in-memory one-shot capability must roll back together.
           if (sharedImportClear) restoreSharedResumeImportIntent(ds, sharedImportClear);
@@ -33760,7 +33815,7 @@ function setupWorkerHandlers(
               ds.displayMode ?? 'hidden',
               ds.streamCardNonce,
               streamingCardPresentationImageKey(ds),
-              isAdopt,
+              isAdopt(),
               showTakeover,
               loc,
               initStatus === 'limited' ? ds.usageLimit : undefined,
@@ -33988,7 +34043,7 @@ function setupWorkerHandlers(
             ds.displayMode ?? 'hidden',
             ds.streamCardNonce,
             streamingCardPresentationImageKey(ds),
-            isAdopt,
+            isAdopt(),
             showTakeover,
             loc,
             initStatus === 'limited' ? ds.usageLimit : undefined,
@@ -34871,11 +34926,35 @@ function setupWorkerHandlers(
             && sharedResumeImportReceiptAuthorized(ds, workerGeneration, msg.cliSessionId)
             ? clearSharedResumeImportIntent(ds)
             : undefined;
-          if (ds.adoptedFrom) ds.adoptedFrom.sessionId = msg.cliSessionId;
-          if (ds.session.adoptedFrom) ds.session.adoptedFrom.sessionId = msg.cliSessionId;
+          const managedImportNativeHandoff = sharedImportClear
+            && ds.session.projectImportSource === 'resume_import'
+            && (ds.adoptedFrom || ds.session.adoptedFrom)
+            ? {
+                runtime: ds.adoptedFrom,
+                persisted: ds.session.adoptedFrom,
+                initAdoptMode: ds.initConfig?.adoptMode,
+              }
+            : undefined;
+          if (managedImportNativeHandoff) {
+            ds.adoptedFrom = undefined;
+            ds.session.adoptedFrom = undefined;
+            if (ds.initConfig) ds.initConfig.adoptMode = false;
+          }
+          // A managed B receipt must never rewrite retained A's external
+          // target lineage. Normal post-reservation launches already cleared
+          // A; this guard also protects an upgraded in-flight legacy row.
+          if (ds.session.projectImportSource !== 'resume_import') {
+            if (ds.adoptedFrom) ds.adoptedFrom.sessionId = msg.cliSessionId;
+            if (ds.session.adoptedFrom) ds.session.adoptedFrom.sessionId = msg.cliSessionId;
+          }
           try {
             sessionStore.updateSession(ds.session);
           } catch (error) {
+            if (managedImportNativeHandoff) {
+              ds.adoptedFrom = managedImportNativeHandoff.runtime;
+              ds.session.adoptedFrom = managedImportNativeHandoff.persisted;
+              if (ds.initConfig) ds.initConfig.adoptMode = managedImportNativeHandoff.initAdoptMode;
+            }
             if (sharedImportClear) restoreSharedResumeImportIntent(ds, sharedImportClear);
             throw error;
           }
@@ -36128,7 +36207,7 @@ function setupWorkerHandlers(
             mode,
             ds.streamCardNonce,
             streamingCardPresentationImageKey(ds),
-            isAdopt,
+            isAdopt(),
             showTakeover,
             loc,
             cardUsageLimit(ds),
@@ -36342,7 +36421,7 @@ function setupWorkerHandlers(
             mode,
             ds.streamCardNonce,
             streamingCardPresentationImageKey(ds),
-            isAdopt,
+            isAdopt(),
             showTakeover,
             loc,
             cardUsageLimit(ds),
@@ -36655,7 +36734,7 @@ function setupWorkerHandlers(
           mode,
           ds.streamCardNonce,
           streamingCardPresentationImageKey(ds),
-          isAdopt,
+          isAdopt(),
           showTakeover,
           loc,
           cardUsageLimit(ds),
@@ -37319,7 +37398,7 @@ function setupWorkerHandlers(
               ds.session.sessionId, sessionAnchorId(ds), readUrl, turnTitle,
               ds.lastScreenContent ?? '', 'idle', effectiveCliId,
               ds.displayMode ?? 'hidden', ds.streamCardNonce, ds.currentImageKey,
-              isAdopt, showTakeover, loc, undefined, writableTerminalLinkFor(ds),
+              isAdopt(), showTakeover, loc, undefined, writableTerminalLinkFor(ds),
               isLocalCliOpenReady(ds, { cliId: effectiveCliId }),
               getDaemonStreamingCardUsageSnapshot(ds, effectiveCliId, { fresh: true }),
               sessionRuntimeDisplayName(ds, botCfg),
@@ -37555,7 +37634,7 @@ function setupWorkerHandlers(
               ds.session.sessionId, sessionAnchorId(ds), readUrl, turnTitle,
               ds.lastScreenContent ?? '', 'idle', effectiveCliId,
               ds.displayMode ?? 'hidden', ds.streamCardNonce, ds.currentImageKey,
-              isAdopt, showTakeover, loc, undefined, writableTerminalLinkFor(ds),
+              isAdopt(), showTakeover, loc, undefined, writableTerminalLinkFor(ds),
               isLocalCliOpenReady(ds, { cliId: effectiveCliId }),
               getDaemonStreamingCardUsageSnapshot(ds, effectiveCliId, { fresh: true }),
               sessionRuntimeDisplayName(ds, botCfg),

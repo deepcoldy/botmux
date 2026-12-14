@@ -165,7 +165,7 @@ describe('adopt and resume-import identity transitions (R6 P2-3 & P2-4)', () => 
     expect(ds.workingDir).toBe(origDir);
     expect(ds.session.workingDir).toBe(origDir);
     expect(ds.session.title).toBe('Original Title');
-    expect(ds.session.projectImportPending).toBeFalsy();
+    expect(ds.session.projectImportPending).toBe(false);
 
     const persisted = getSession(session.sessionId);
     expect(persisted?.cliSessionId).toBe(managedId);
@@ -173,7 +173,7 @@ describe('adopt and resume-import identity transitions (R6 P2-3 & P2-4)', () => 
     expect(persisted?.workingDir).toBe(origDir);
   });
 
-  it('clears stale adoptedFrom when resume-importing B over adopted A, and restores A on rejection (R6 P2-4)', async () => {
+  it('keeps adopted A routing during deferred B import while usage follows B, and restores A on rejection', async () => {
     const daemonHome = join(root, 'r6-p24-daemon');
     const childHome = join(root, 'r6-p24-child');
     mkdirSync(daemonHome, { recursive: true });
@@ -211,15 +211,17 @@ describe('adopt and resume-import identity transitions (R6 P2-3 & P2-4)', () => 
         session, larkAppId, chatId: session.chatId, chatType: 'group', scope: 'thread',
         workingDir: dirA, worker: null, workerPort: null, workerToken: null,
         hasHistory: true, lastScreenStatus: 'idle', spawnedAt: 1, lastMessageAt: 2,
-        adoptedFrom: { ...session.adoptedFrom },
+        adoptedFrom: { ...session.adoptedFrom }, confirmedTraeHome: daemonHome,
+        initConfig: { cliId: 'traex', cliSessionId: adoptedA, adoptMode: true },
       } as unknown as DaemonSession;
       return ds;
     };
 
-    // Case 1: accepted resume-import B supersedes adopted A across composers & usage.
+    // Case 1: deferred import B keeps old A as the live routing owner, while
+    // both composers and the card reader address the selected managed B usage.
     const dsAccepted = makeAdoptedDs('ok');
     const activeOk = new Map<string, DaemonSession>([[activeSessionKey(dsAccepted), dsAccepted]]);
-    forkWorkerAdmission = 'accepted';
+    forkWorkerAdmission = 'deferred';
     await startResumeImportSession(
       { cliSessionId: importedB, cwd: dirB, title: 'Import B', updatedAt: Date.now() },
       dsAccepted,
@@ -227,8 +229,9 @@ describe('adopt and resume-import identity transitions (R6 P2-3 & P2-4)', () => 
       larkAppId,
     );
 
-    expect(dsAccepted.adoptedFrom).toBeUndefined();
-    expect(dsAccepted.session.adoptedFrom).toBeUndefined();
+    expect(dsAccepted.adoptedFrom?.sessionId).toBe(adoptedA);
+    expect(dsAccepted.session.adoptedFrom?.sessionId).toBe(adoptedA);
+    expect(dsAccepted.confirmedTraeHome).toBe(daemonHome);
     expect(dsAccepted.session.cliSessionId).toBe(importedB);
     const activeRow = composeRowFromActive(dsAccepted);
     const persistedRow = composeRowFromPersistedActive(getSession(dsAccepted.session.sessionId)!);

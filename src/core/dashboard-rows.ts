@@ -76,6 +76,8 @@ export interface SessionRow extends SessionMessagePreview {
    *  transcripts deterministically instead of reverse-mapping via the CLI's
    *  state DB; omitted when the session has no native id yet. */
   cliSessionId?: string;
+  /** Distinguishes managed import usage from retained old-worker adoption. */
+  projectImportSource?: Session['projectImportSource'];
   creationSource?: string;
   workspace?: WorkspaceMetadata | null;
   sessionId: string;
@@ -489,13 +491,20 @@ function traexHomeRowField(input: {
 }): Pick<SessionRow, 'traeHome'> | Record<string, never> {
   if (input.cliId !== 'traex') return {};
   try {
-    if (input.confirmedTraeHome) {
+    // While an import is deferred (or its native-id receipt beat ready), the
+    // confirmed home and adopt init still belong to the old external worker.
+    // Usage addresses the selected managed target instead. Ready commits the
+    // replacement's confirmed home and clears adoption in the same update.
+    const managedImportAwaitingHandoff = input.session.projectImportSource === 'resume_import'
+      && (input.adopted === true || Boolean(input.session.adoptedFrom) || input.spawnInit?.adoptMode === true);
+    if (input.confirmedTraeHome && !managedImportAwaitingHandoff) {
       return { traeHome: input.confirmedTraeHome };
     }
-    const isAdopted = input.adopted === true
-      || Boolean(input.session.adoptedFrom)
-      || input.spawnInit?.adoptMode === true;
-    if (!isAdopted && input.allowSpawnInitFallback !== false) {
+    const isAdopted = input.session.projectImportSource !== 'resume_import'
+      && (input.adopted === true
+        || Boolean(input.session.adoptedFrom)
+        || input.spawnInit?.adoptMode === true);
+    if (!isAdopted && !managedImportAwaitingHandoff && input.allowSpawnInitFallback !== false) {
       const init = input.spawnInit;
       if (init && (init.env || init.envUnset || init.envPolicy)) {
         return {
@@ -637,6 +646,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     } : {}),
     cliInstanceId: ds.session.cliInstanceBinding?.instanceId ?? undefined,
     cliInstanceSource: ds.session.cliInstanceBinding?.source,
+    ...(ds.session.projectImportSource ? { projectImportSource: ds.session.projectImportSource } : {}),
     // For an adopted session the adopted target's native id is authoritative,
     // except while a managed resume-import supersedes it.
     ...(effectiveNativeSessionId(ds.session, ds.adoptedFrom)
@@ -664,10 +674,12 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     // includeTokenUsage:false and must not pay one config read per row.
     ...(opts?.includeTokenUsage !== false
       ? traexHomeRowField({
-          cliId: ds.session.adoptedFrom?.cliId
-            ?? ds.adoptedFrom?.cliId
-            ?? ds.session.cliLaunchSnapshot?.cliId
-            ?? ds.session.cliId,
+          cliId: ds.session.projectImportSource === 'resume_import'
+            ? ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId
+            : ds.session.adoptedFrom?.cliId
+              ?? ds.adoptedFrom?.cliId
+              ?? ds.session.cliLaunchSnapshot?.cliId
+              ?? ds.session.cliId,
           session: ds.session,
           cwd: ds.workingDir ?? ds.session.workingDir ?? ds.session.adoptedFrom?.cwd ?? ds.adoptedFrom?.cwd,
           adopted: Boolean(ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig?.adoptMode),
@@ -764,6 +776,7 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
     } : {}),
     cliInstanceId: s.cliInstanceBinding?.instanceId ?? undefined,
     cliInstanceSource: s.cliInstanceBinding?.source,
+    ...(s.projectImportSource ? { projectImportSource: s.projectImportSource } : {}),
     // Adopted target id wins over a stale pre-adopt managed cliSessionId,
     // except when a managed resume-import supersedes it.
     ...(effectiveNativeSessionId(s)
@@ -780,7 +793,9 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
     adopt: !!s.adoptedFrom,
     ...(opts?.includeTokenUsage !== false
       ? traexHomeRowField({
-          cliId: s.adoptedFrom?.cliId ?? s.cliLaunchSnapshot?.cliId ?? s.cliId,
+          cliId: s.projectImportSource === 'resume_import'
+            ? s.cliLaunchSnapshot?.cliId ?? s.cliId
+            : s.adoptedFrom?.cliId ?? s.cliLaunchSnapshot?.cliId ?? s.cliId,
           session: s,
           cwd: s.workingDir ?? s.adoptedFrom?.cwd,
         })
@@ -844,6 +859,7 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     } : {}),
     cliInstanceId: s.cliInstanceBinding?.instanceId ?? undefined,
     cliInstanceSource: s.cliInstanceBinding?.source,
+    ...(s.projectImportSource ? { projectImportSource: s.projectImportSource } : {}),
     // Adopted target id wins over a stale pre-adopt managed cliSessionId,
     // except when a managed resume-import supersedes it.
     ...(effectiveNativeSessionId(s)
@@ -858,7 +874,9 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     adopt: !!s.adoptedFrom,
     ...(opts?.includeTokenUsage !== false
       ? traexHomeRowField({
-          cliId: s.adoptedFrom?.cliId ?? s.cliLaunchSnapshot?.cliId ?? s.cliId,
+          cliId: s.projectImportSource === 'resume_import'
+            ? s.cliLaunchSnapshot?.cliId ?? s.cliId
+            : s.adoptedFrom?.cliId ?? s.cliLaunchSnapshot?.cliId ?? s.cliId,
           session: s,
           cwd: s.workingDir ?? s.adoptedFrom?.cwd,
         })

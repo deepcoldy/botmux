@@ -51,6 +51,7 @@ export interface SessionCliEnvFacts {
   cliLaunchSnapshot?: unknown;
   cliInstanceBinding?: unknown;
   backendType?: BackendType;
+  projectImportSource?: string;
 }
 
 /** The env a session's CLI launch uses to resolve its data/config dir
@@ -74,7 +75,7 @@ export function sessionCliEnv(
     // Adopted processes were not launched with this bot/global overlay. Use the
     // daemon's inherited profile as the conservative fallback, never a profile
     // configured for a different, bot-managed child.
-    if (session.adoptedFrom) return process.env;
+    if (session.adoptedFrom && session.projectImportSource !== 'resume_import') return process.env;
     const resolved = resolveSessionEnv({
       bot,
       backendType: session.backendType ?? bot.backendType ?? 'pty',

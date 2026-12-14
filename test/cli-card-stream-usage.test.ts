@@ -629,6 +629,26 @@ describe('readCardStreamUsageSnapshot', () => {
       expect(usage?.totalTokens).toBe(220);
     });
 
+    it('uses managed B id/home when old adoption is retained only for deferred routing', () => {
+      const daemonHome = join(root, 'deferred-reader-daemon');
+      const childHome = join(root, 'deferred-reader-child');
+      process.env.TRAE_HOME = daemonHome;
+      const larkAppId = 'cli_card_stream_deferred_reader';
+      registerBot({
+        larkAppId, larkAppSecret: '', apiOnly: true, cliId: 'traex', allowedUsers: [],
+        env: { TRAE_HOME: childHome },
+      });
+      const reader = vi.fn(() => ({ tokens: null }));
+      readCardStreamUsageSnapshot({
+        sessionId: 'sid_deferred_reader', cliId: 'traex', cliSessionId: 'native-b',
+        adoptedFrom: { cliId: 'traex', sessionId: 'native-a', cwd: root },
+        projectImportSource: 'resume_import', adopt: true, workingDir: root,
+      }, larkAppId, reader);
+
+      expect(reader.mock.calls[0][0].cliSessionId).toBe('native-b');
+      expect(reader.mock.calls[0][0].traeHome).toBe(childHome);
+    });
+
     it('never forces TraeX for an explicit non-TraeX cliId even with a stale home (R5-4)', () => {
       const reader = vi.fn(() => ({ tokens: null }));
       readCardStreamUsageSnapshot({

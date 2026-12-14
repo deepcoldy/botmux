@@ -1474,6 +1474,7 @@ export interface Session {
   pendingSharedResumeImportPrevious?: {
     workingDir: string;
     cliSessionId?: string;
+    cliConfigDir?: string;
     adoptedFrom?: Session['adoptedFrom'];
     title: string;
     projectRouteRevision?: number;

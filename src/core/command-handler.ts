@@ -9866,6 +9866,9 @@ export async function startAdoptSession(
           ? structuredClone(previousAdoptLineage.session.adoptedFrom)
           : undefined,
       });
+      // An absent old marker is a durable cleared notification. Preserve an
+      // already-pending notification from an earlier import instead of losing it.
+      current.session.projectImportPending = previousAdoptLineage.session.projectImportPending ?? false;
       try {
         sessionStore.updateSession(current.session);
       } catch (err) {
@@ -9991,6 +9994,7 @@ interface ResumeImportLineage {
   session: Pick<DaemonSession['session'],
     | 'workingDir'
     | 'cliSessionId'
+    | 'cliConfigDir'
     | 'adoptedFrom'
     | 'title'
     | 'projectRouteRevision'
@@ -10013,6 +10017,7 @@ function captureResumeImportLineage(ds: DaemonSession): ResumeImportLineage {
     session: {
       workingDir: ds.session.workingDir,
       cliSessionId: ds.session.cliSessionId,
+      cliConfigDir: ds.session.cliConfigDir,
       adoptedFrom: ds.session.adoptedFrom ? structuredClone(ds.session.adoptedFrom) : undefined,
       title: ds.session.title,
       projectRouteRevision: ds.session.projectRouteRevision,
@@ -10098,14 +10103,10 @@ export async function startResumeImportSession(
       hasHistory: previousLineage.hasHistory,
     };
     current.workingDir = target.cwd;
-    // Managed resume-import owns the CLI directly (not observe-adopt), so clear
-    // any prior adoption metadata; previousLineage + pendingSharedResumeImportPrevious
-    // restore it atomically if admission is rejected or fails.
-    current.adoptedFrom = undefined;
-    current.confirmedTraeHome = undefined;
-    current.persistentReattachUnconfirmedTraeHome = false;
+    // Deferred admission leaves the old adopted worker current. Keep its routing
+    // identity and confirmed home until the authorized managed replacement is
+    // ready; projectImportSource lets usage address the newly selected target.
     current.session.workingDir = target.cwd;
-    current.session.adoptedFrom = undefined;
     current.session.cliSessionId = target.cliSessionId;
     current.session.title = target.title || `Import: ${project}`;
     current.session.projectRouteRevision = (current.session.projectRouteRevision ?? 1) + 1;
@@ -10124,7 +10125,7 @@ export async function startResumeImportSession(
     current.hasHistory = true;
     sessionStore.updateSession(current.session);
 
-    const importedLineage = captureResumeImportLineage(current);
+    let importedLineage = captureResumeImportLineage(current);
     const importedRevision = current.session.projectRouteRevision;
     const replies: Promise<void>[] = [];
     const queueReply = (content: string): void => {
@@ -10168,6 +10169,12 @@ export async function startResumeImportSession(
     const reject = (): void => {
       if (terminal) return;
       terminal = true;
+      // Generation reservation durably commits managed B after the initial
+      // import write. If a later launch refusal cannot persist its compensating
+      // rollback, memory must restore that latest bound image, not pre-fork A.
+      if (current.session.pendingSharedResumeImportGeneration !== undefined) {
+        importedLineage = captureResumeImportLineage(current);
+      }
       const outcome = rollback();
       if (outcome === 'stale') return;
       queueReply(t(outcome === 'failed'
