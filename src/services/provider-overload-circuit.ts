@@ -35,6 +35,12 @@ export const DEFAULT_BASE_COOLDOWN_MS = 60_000;
 export const DEFAULT_MAX_COOLDOWN_MS = 30 * 60_000;
 /** Maximum time a single half-open probe may remain in flight before another probe is allowed (5 minutes). */
 export const DEFAULT_HALF_OPEN_PROBE_TIMEOUT_MS = 5 * 60_000;
+/**
+ * Maximum time a card POST may stay pending (decision emitted, receipt not
+ * recorded) before its generation is considered dead and a replacement post is
+ * allowed. Bounds a forgotten `cancelPendingCardPost`/lost receipt.
+ */
+export const DEFAULT_CARD_POST_PENDING_TIMEOUT_MS = 2 * 60_000;
 
 export const MAX_ERROR_CODE_CHARS = 128;
 export const MAX_TRIGGER_SUMMARY_CHARS = 240;
@@ -76,6 +82,17 @@ export interface ProviderOverloadCircuitState {
   cardPostedAt?: number;
   /** Remembered across `markEpisodeCardUneditable` so fallback replacements suppress `@`-mentions. */
   episodeCardEverPosted?: boolean;
+  /**
+   * Monotonic generation of the latest card POST decision. Every `post_new`
+   * (new episode or replacement) bumps it; async post receipts must echo the
+   * generation from the decision they settle so a stale/late receipt from an
+   * older family or card cannot register onto the current episode.
+   */
+  cardGeneration?: number;
+  /** Generation of a card POST currently in flight (receipt not yet recorded). */
+  pendingCardGeneration?: number;
+  /** Epoch ms when the pending card POST was emitted (stale-pending self-heal). */
+  pendingCardAt?: number;
   halfOpenProbeInFlight?: boolean;
   halfOpenProbeStartedAt?: number;
   manualPause?: ProviderManualPauseState;
@@ -111,6 +128,7 @@ export interface ProviderOverloadCircuitOptions {
   baseCooldownMs?: number;
   maxCooldownMs?: number;
   halfOpenProbeTimeoutMs?: number;
+  cardPostPendingTimeoutMs?: number;
 }
 
 export interface ProviderFailureRecordInput extends ProviderFailureClassificationInput {
@@ -122,8 +140,15 @@ export interface ProviderFailureRecordInput extends ProviderFailureClassificatio
 }
 
 export interface ProviderFailureCardDecision {
-  action: 'post_new' | 'update_in_place';
+  /**
+   * - `post_new`: caller should create a new card (a `cardGeneration` is minted).
+   * - `update_in_place`: caller should patch `cardMessageId`.
+   * - `coalesce_pending`: a card POST for this episode is already in flight and
+   *   its id is not yet known; caller must NOT post another card or mention.
+   */
+  action: 'post_new' | 'update_in_place' | 'coalesce_pending';
   cardMessageId?: string;
+  cardGeneration?: number;
   suppressMention: boolean;
   consecutiveCount: number;
   family: ProviderFailureFamily;
@@ -166,6 +191,7 @@ export interface AutomatedTriggerAdmissionResult {
 const QUOTA_ERROR_CODES: ReadonlySet<string> = new Set([
   '429',
   'http_429',
+  'rate_limit_error',
   'provider_rate_limited',
   'codex_rate_limited',
   'rate_limit_exceeded',
@@ -274,11 +300,28 @@ const PROVIDER_QUOTA_CODE_RE =
 const PROVIDER_OVERLOAD_CODE_RE =
   /^(?:provider_|codex_|claude_|anthropic_|openai_|gemini_|antigravity_|traex_|grok_)(?:overloaded(?:_error)?|service_unavailable|capacity_(?:exceeded|exhausted|unavailable)|server_overloaded)$/;
 
-const REASON_QUOTA_RE =
-  /(?:^\s*429\b|\b(?:http(?:\s+status)?\s*429|status(?:\s*code)?\s*[:=]?\s*429|api\s+error:\s*429|error\s+429)\b|\b(?:rate[\s_-]?limit(?:ed|\s+exceeded)?|too\s+many\s+requests|quota[\s_-]?(?:exhausted|exceeded|reached)|insufficient[\s_-]?quota|usage[\s_-]?limit(?:ed|\s+(?:exceeded|reached))?)\b)/i;
+// Explicit numeric status signals in free text are precise on their own.
+const REASON_QUOTA_STATUS_RE =
+  /(?:^\s*429\b|\b(?:http(?:\s+status)?\s*429|status(?:\s*code)?\s*[:=]?\s*429|api\s+error:\s*429|error\s+429)\b)/i;
+const REASON_OVERLOAD_STATUS_RE =
+  /(?:^\s*(?:503|529)\b|\b(?:http(?:\s+status)?\s*(?:503|529)|status(?:\s*code)?\s*[:=]?\s*(?:503|529)|api\s+error:\s*(?:503|529)|error\s+(?:503|529))\b)/i;
 
-const REASON_OVERLOAD_RE =
-  /(?:^\s*(?:503|529)\b|\b(?:http(?:\s+status)?\s*(?:503|529)|status(?:\s*code)?\s*[:=]?\s*(?:503|529)|api\s+error:\s*(?:503|529)|error\s+(?:503|529))\b|\b(?:overloaded(?:_error)?|service\s+unavailable|server_overloaded|no\s+eligible\s+upstream\s+account|at\s+capacity|capacity\s+(?:exceeded|exhausted|unavailable|limit)|high\s+demand|upstream\s+(?:temporarily\s+)?(?:overloaded|unavailable))\b)/i;
+// Strong phrases that are specific to upstream model-provider quota/capacity and
+// rarely appear in local auth / IM / bridge subsystems.
+const REASON_QUOTA_STRONG_RE =
+  /\b(?:rate[\s_-]?limit[\s_-]?exceeded|too\s+many\s+requests|quota[\s_-]?(?:exhausted|exceeded|reached)|insufficient[\s_-]?quota|usage[\s_-]?limit(?:ed|\s+(?:exceeded|reached))?)\b/i;
+const REASON_OVERLOAD_STRONG_RE =
+  /\b(?:overloaded(?:_error)?|server_overloaded|no\s+eligible\s+upstream\s+account|at\s+capacity|capacity\s+(?:exceeded|exhausted|unavailable|limit)|high\s+demand)\b/i;
+
+// Generic HTTP reason phrases are shared by local authorization, IM, and plugin
+// services ("bytedcli authorization service unavailable", "Feishu API ... rate
+// limited"). They only count when the same text carries a credible upstream
+// provider-origin cue, so a reason-only local failure cannot trip the breaker.
+const REASON_QUOTA_GENERIC_RE = /\brate[\s_-]?limited?\b/i;
+const REASON_OVERLOAD_GENERIC_RE = /\b(?:service\s+unavailable|temporarily\s+unavailable)\b/i;
+
+const PROVIDER_ORIGIN_RE =
+  /\b(?:upstream|provider|gateway|inference|model|api\s+error|anthropic|openai|claude|gemini|google|codex|grok|antigravity|traex|qoder|deepseek|qwen|doubao|kimi|ark|azure|bedrock|vertex)\b/i;
 
 const RETRY_AFTER_SCALAR_RE =
   /^(-?\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)?$/i;
@@ -349,7 +392,13 @@ function resolveOptions(opts?: ProviderOverloadCircuitOptions): Required<Provide
     && opts.halfOpenProbeTimeoutMs >= 1
       ? Math.round(opts.halfOpenProbeTimeoutMs)
       : DEFAULT_HALF_OPEN_PROBE_TIMEOUT_MS;
-  return { tripThreshold, baseCooldownMs, maxCooldownMs, halfOpenProbeTimeoutMs };
+  const cardPostPendingTimeoutMs =
+    typeof opts?.cardPostPendingTimeoutMs === 'number'
+    && Number.isFinite(opts.cardPostPendingTimeoutMs)
+    && opts.cardPostPendingTimeoutMs >= 1
+      ? Math.round(opts.cardPostPendingTimeoutMs)
+      : DEFAULT_CARD_POST_PENDING_TIMEOUT_MS;
+  return { tripThreshold, baseCooldownMs, maxCooldownMs, halfOpenProbeTimeoutMs, cardPostPendingTimeoutMs };
 }
 
 function computeExponentialBackoffMs(openCount: number, baseCooldownMs: number, maxCooldownMs: number): number {
@@ -409,18 +458,38 @@ export function classifyProviderFailureFamily(
     const scanned = input.reason.length > REASON_SCAN_MAX_CHARS
       ? input.reason.slice(0, REASON_SCAN_MAX_CHARS)
       : input.reason;
-    if (REASON_QUOTA_RE.test(scanned)) return 'quota';
-    if (REASON_OVERLOAD_RE.test(scanned)) return 'overload';
+    return classifyReasonText(scanned);
   }
 
   return null;
 }
 
 /**
+ * Tiered free-text classification. Explicit status numbers and provider-specific
+ * phrases are high precision; generic HTTP reason phrases ("service
+ * unavailable", "rate limited") require a provider-origin cue so local / IM /
+ * auth subsystem wording cannot trip the breaker on its own.
+ */
+function classifyReasonText(scanned: string): ProviderFailureFamily | null {
+  if (REASON_QUOTA_STATUS_RE.test(scanned)) return 'quota';
+  if (REASON_OVERLOAD_STATUS_RE.test(scanned)) return 'overload';
+  if (REASON_QUOTA_STRONG_RE.test(scanned)) return 'quota';
+  if (REASON_OVERLOAD_STRONG_RE.test(scanned)) return 'overload';
+  if (PROVIDER_ORIGIN_RE.test(scanned)) {
+    if (REASON_QUOTA_GENERIC_RE.test(scanned)) return 'quota';
+    if (REASON_OVERLOAD_GENERIC_RE.test(scanned)) return 'overload';
+  }
+  return null;
+}
+
+/**
  * Extract a provider-supplied retry delay in milliseconds from structured
  * fields, HTTP `Retry-After` values, epoch hints, or diagnostic text.
- * Clamps any valid result to `[0, maxCooldownMs]` and returns `undefined` when
- * no valid/finite hint is present.
+ *
+ * Every parseable hint is collected and the LATEST (largest delay) wins: a
+ * smaller structured header must not shadow a later hint embedded in the
+ * diagnostic text. The result is clamped to `[0, maxCooldownMs]`; `undefined`
+ * means no valid/finite hint was present.
  */
 export function extractProviderRetryAfterMs(
   opts: ExtractProviderRetryAfterOptions | null | undefined,
@@ -433,63 +502,55 @@ export function extractProviderRetryAfterMs(
       : DEFAULT_MAX_COOLDOWN_MS;
   const now = typeof opts.now === 'number' && Number.isFinite(opts.now) ? opts.now : Date.now();
 
-  if (typeof opts.retryAfterMs === 'number' && Number.isFinite(opts.retryAfterMs)) {
-    return clampCooldownMs(opts.retryAfterMs, maxCooldownMs);
-  }
+  const candidates: number[] = [];
+  const addCandidate = (ms: unknown): void => {
+    if (typeof ms === 'number' && Number.isFinite(ms)) candidates.push(ms);
+  };
 
-  if (typeof opts.retryAfterSeconds === 'number' && Number.isFinite(opts.retryAfterSeconds)) {
-    return clampCooldownMs(opts.retryAfterSeconds * 1_000, maxCooldownMs);
-  }
+  addCandidate(opts.retryAfterMs);
+  if (typeof opts.retryAfterSeconds === 'number') addCandidate(opts.retryAfterSeconds * 1_000);
 
   if (opts.retryAfter !== undefined && opts.retryAfter !== null) {
-    if (typeof opts.retryAfter === 'number' && Number.isFinite(opts.retryAfter)) {
-      return clampCooldownMs(opts.retryAfter * 1_000, maxCooldownMs);
-    }
-    if (typeof opts.retryAfter === 'string') {
+    if (typeof opts.retryAfter === 'number') {
+      addCandidate(opts.retryAfter * 1_000);
+    } else if (typeof opts.retryAfter === 'string') {
       const trimmed = opts.retryAfter.trim();
       if (trimmed) {
         const scalar = RETRY_AFTER_SCALAR_RE.exec(trimmed);
         if (scalar) {
           const amount = Number(scalar[1]);
-          if (Number.isFinite(amount)) {
-            return clampCooldownMs(amount * unitToMs(scalar[2]), maxCooldownMs);
-          }
-        }
-        const parsedDate = Date.parse(trimmed);
-        if (Number.isFinite(parsedDate)) {
-          return clampCooldownMs(parsedDate - now, maxCooldownMs);
+          if (Number.isFinite(amount)) addCandidate(amount * unitToMs(scalar[2]));
+        } else {
+          const parsedDate = Date.parse(trimmed);
+          if (Number.isFinite(parsedDate)) addCandidate(parsedDate - now);
         }
       }
     }
   }
 
-  if (typeof opts.providerRetryAtMs === 'number' && Number.isFinite(opts.providerRetryAtMs)) {
-    return clampCooldownMs(opts.providerRetryAtMs - now, maxCooldownMs);
+  if (typeof opts.providerRetryAtMs === 'number') {
+    addCandidate(opts.providerRetryAtMs - now);
   }
 
   if (typeof opts.reason === 'string' && opts.reason.trim()) {
+    // Absolute/relative hints understood by the shared retry-hint parser. Its
+    // forward window drops hints more than 6h out, so the raw header scan below
+    // still contributes those (and they get clamped to maxCooldownMs).
     const parsedAt = parseProviderRetryAtMs(opts.reason, now);
-    if (parsedAt !== undefined && Number.isFinite(parsedAt)) {
-      return clampCooldownMs(parsedAt - now, maxCooldownMs);
-    }
-    // Fallback for explicit `Retry-After: <large seconds>` headers exceeding
-    // `PROVIDER_RETRY_HINT_MAX_AHEAD_MS`: still honor by clamping to `maxCooldownMs`.
+    if (parsedAt !== undefined) addCandidate(parsedAt - now);
+
     const scanned = opts.reason.length > REASON_SCAN_MAX_CHARS
       ? opts.reason.slice(0, REASON_SCAN_MAX_CHARS)
       : opts.reason;
-    let bestMs: number | undefined;
     for (const match of scanned.matchAll(RETRY_AFTER_HEADER_IN_TEXT_RE)) {
       const amount = Number(match[1]);
       if (!Number.isFinite(amount)) continue;
-      const ms = amount * unitToMs(match[2]);
-      if (bestMs === undefined || ms > bestMs) bestMs = ms;
-    }
-    if (bestMs !== undefined) {
-      return clampCooldownMs(bestMs, maxCooldownMs);
+      addCandidate(amount * unitToMs(match[2]));
     }
   }
 
-  return undefined;
+  if (candidates.length === 0) return undefined;
+  return clampCooldownMs(Math.max(...candidates), maxCooldownMs);
 }
 
 // ─── Circuit State Factory & Transitions ─────────────────────────────────────
@@ -607,6 +668,42 @@ export function recordProviderFailure(
   const cardPostedAt = sameFamily ? prev.cardPostedAt : undefined;
   const episodeCardEverPosted = sameFamily ? (prev.episodeCardEverPosted === true || !!prev.cardMessageId) : false;
 
+  // Card-post generation fencing. Every `post_new` mints a fresh monotonic
+  // generation; async receipts must echo it. While a post is in flight the
+  // same episode coalesces further failures instead of minting a second card.
+  const prevCardGeneration =
+    typeof prev.cardGeneration === 'number' && Number.isSafeInteger(prev.cardGeneration) && prev.cardGeneration >= 0
+      ? prev.cardGeneration
+      : 0;
+  const pendingGeneration = sameFamily ? prev.pendingCardGeneration : undefined;
+  const pendingAt = sameFamily ? prev.pendingCardAt : undefined;
+  const pendingLive =
+    pendingGeneration !== undefined
+    && (pendingAt === undefined
+      || !Number.isFinite(pendingAt)
+      || effectiveNow - pendingAt < resolved.cardPostPendingTimeoutMs);
+
+  let cardGeneration = prevCardGeneration;
+  let nextPendingGeneration: number | undefined;
+  let nextPendingAt: number | undefined;
+  let cardAction: ProviderFailureCardDecision['action'];
+  let decisionGeneration: number | undefined;
+
+  if (cardMessageId) {
+    cardAction = 'update_in_place';
+  } else if (pendingLive) {
+    cardAction = 'coalesce_pending';
+    decisionGeneration = pendingGeneration;
+    nextPendingGeneration = pendingGeneration;
+    nextPendingAt = pendingAt;
+  } else {
+    cardAction = 'post_new';
+    cardGeneration = prevCardGeneration + 1;
+    decisionGeneration = cardGeneration;
+    nextPendingGeneration = cardGeneration;
+    nextPendingAt = effectiveNow;
+  }
+
   const nextState: ProviderOverloadCircuitState = {
     version: PROVIDER_OVERLOAD_CIRCUIT_SCHEMA_VERSION,
     status: nextStatus,
@@ -621,28 +718,43 @@ export function recordProviderFailure(
     ...(cardMessageId ? { cardMessageId } : {}),
     ...(cardPostedAt !== undefined ? { cardPostedAt } : {}),
     ...(episodeCardEverPosted ? { episodeCardEverPosted: true } : {}),
+    cardGeneration,
+    ...(nextPendingGeneration !== undefined
+      ? { pendingCardGeneration: nextPendingGeneration, pendingCardAt: nextPendingAt }
+      : {}),
     ...(prev.manualPause ? { manualPause: { ...prev.manualPause } } : {}),
   };
 
   const paused = nextState.manualPause?.paused === true;
-  const cardDecision: ProviderFailureCardDecision = cardMessageId
-    ? {
-        action: 'update_in_place',
-        cardMessageId,
-        suppressMention: true,
-        consecutiveCount,
-        family,
-        ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
-        paused,
-      }
-    : {
-        action: 'post_new',
-        suppressMention: episodeCardEverPosted,
-        consecutiveCount,
-        family,
-        ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
-        paused,
-      };
+  const cardBase = {
+    consecutiveCount,
+    family,
+    ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
+    paused,
+  };
+  let cardDecision: ProviderFailureCardDecision;
+  if (cardAction === 'update_in_place') {
+    cardDecision = {
+      action: 'update_in_place',
+      cardMessageId,
+      suppressMention: true,
+      ...cardBase,
+    };
+  } else if (cardAction === 'coalesce_pending') {
+    cardDecision = {
+      action: 'coalesce_pending',
+      cardGeneration: decisionGeneration,
+      suppressMention: true,
+      ...cardBase,
+    };
+  } else {
+    cardDecision = {
+      action: 'post_new',
+      cardGeneration: decisionGeneration,
+      suppressMention: episodeCardEverPosted,
+      ...cardBase,
+    };
+  }
 
   return {
     classified: true,
@@ -656,24 +768,66 @@ export function recordProviderFailure(
 /**
  * Record the Feishu message ID of a newly posted episode card so subsequent
  * same-family failures update it in place.
+ *
+ * `cardGeneration` is the generation echoed from the `post_new` decision that
+ * produced this card. A receipt is accepted only when it settles the current
+ * pending generation (or matches the latest settled generation); a delayed
+ * receipt from an older family/card returns the state unchanged so it can never
+ * attach the old card to the new episode.
  */
 export function recordEpisodeCardPosted(
   state: ProviderOverloadCircuitState | undefined,
   cardMessageId: string,
   now: number,
+  cardGeneration: number,
 ): ProviderOverloadCircuitState {
   const prev = state ?? createInitialProviderOverloadCircuitState();
   const cleanId = sanitizeBoundedToken(cardMessageId, MAX_ID_CHARS);
   if (!cleanId || !prev.family || prev.consecutiveCount <= 0) {
     return prev;
   }
+  if (!Number.isSafeInteger(cardGeneration) || cardGeneration < 0) return prev;
+
+  if (prev.pendingCardGeneration !== undefined) {
+    if (cardGeneration !== prev.pendingCardGeneration) return prev;
+  } else if (prev.cardGeneration !== undefined && cardGeneration !== prev.cardGeneration) {
+    return prev;
+  }
+
   const postedAt = Number.isFinite(now) && now >= 0 ? now : prev.lastFailedAt;
+  const {
+    pendingCardGeneration: _settledPending,
+    pendingCardAt: _settledPendingAt,
+    ...rest
+  } = prev;
   return {
-    ...prev,
+    ...rest,
     cardMessageId: cleanId,
     ...(postedAt !== undefined ? { cardPostedAt: postedAt } : {}),
     episodeCardEverPosted: true,
+    cardGeneration,
   };
+}
+
+/**
+ * Cancel an in-flight card POST after the publish failed (or its caller-side
+ * timeout fired). Only clears the pending marker when `cardGeneration` matches
+ * the current pending post, so a newer post is never cancelled by a stale
+ * failure callback.
+ */
+export function cancelPendingCardPost(
+  state: ProviderOverloadCircuitState | undefined,
+  cardGeneration?: number,
+): ProviderOverloadCircuitState {
+  const prev = state ?? createInitialProviderOverloadCircuitState();
+  if (prev.pendingCardGeneration === undefined) return prev;
+  if (cardGeneration !== undefined && cardGeneration !== prev.pendingCardGeneration) return prev;
+  const {
+    pendingCardGeneration: _cancelledPending,
+    pendingCardAt: _cancelledPendingAt,
+    ...rest
+  } = prev;
+  return rest;
 }
 
 /**
@@ -690,7 +844,13 @@ export function markEpisodeCardUneditable(
   const cleanId = sanitizeBoundedToken(cardMessageId, MAX_ID_CHARS);
   if (!cleanId || prev.cardMessageId !== cleanId) return prev;
 
-  const { cardMessageId: _droppedId, cardPostedAt: _droppedAt, ...rest } = prev;
+  const {
+    cardMessageId: _droppedId,
+    cardPostedAt: _droppedAt,
+    pendingCardGeneration: _droppedPending,
+    pendingCardAt: _droppedPendingAt,
+    ...rest
+  } = prev;
   return {
     ...rest,
     episodeCardEverPosted: true,
@@ -840,22 +1000,33 @@ export function resumeAutomatedTriggers(
 }
 
 /**
- * Cleanly clear active episode, streak, cooldown, manual pause, and probe state.
+ * Clear active episode, streak, cooldown, card, and probe state.
+ *
+ * `turn_succeeded` (an automatic turn completing, possibly one already in flight
+ * when a human paused) clears the failure episode but deliberately KEEPS an
+ * explicit `manualPause`: an operator pause is lifted only by a human reply, an
+ * accepted manual retry, or `manual_resume`. The other reasons are human
+ * actions and clear the pause as well.
  */
 export function resetProviderOverloadCircuit(
-  _state: ProviderOverloadCircuitState | undefined,
+  state: ProviderOverloadCircuitState | undefined,
   reason: ProviderCircuitResetReason,
   now?: number,
 ): ProviderOverloadCircuitState {
   const validReason = VALID_RESET_REASONS.has(reason) ? reason : 'turn_succeeded';
-  return {
+  const resetAt = typeof now === 'number' && Number.isFinite(now) && now >= 0 ? now : undefined;
+  const base: ProviderOverloadCircuitState = {
     version: PROVIDER_OVERLOAD_CIRCUIT_SCHEMA_VERSION,
     status: 'closed',
     consecutiveCount: 0,
     openCount: 0,
     lastResetReason: validReason,
-    ...(typeof now === 'number' && Number.isFinite(now) && now >= 0 ? { lastResetAt: now } : {}),
+    ...(resetAt !== undefined ? { lastResetAt: resetAt } : {}),
   };
+  if (validReason === 'turn_succeeded' && state?.manualPause?.paused === true) {
+    return { ...base, manualPause: { ...state.manualPause } };
+  }
+  return base;
 }
 
 // ─── Strict Persisted JSON Sanitizer ─────────────────────────────────────────
@@ -963,6 +1134,27 @@ export function sanitizeProviderOverloadCircuitState(
     return undefined;
   }
 
+  const parseOptionalGeneration = (raw: unknown): { ok: true; value: number | undefined } | { ok: false } => {
+    if (raw === undefined) return { ok: true, value: undefined };
+    if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) return { ok: false };
+    return { ok: true, value: raw };
+  };
+  const cardGeneration = parseOptionalGeneration(obj.cardGeneration);
+  const pendingCardGeneration = parseOptionalGeneration(obj.pendingCardGeneration);
+  if (!cardGeneration.ok || !pendingCardGeneration.ok) return undefined;
+  const pendingCardAt = parseNonNegativeTimestamp(obj.pendingCardAt);
+  if (!pendingCardAt.ok) return undefined;
+  // A pending post must carry its generation + timestamp and match the latest
+  // generation; a timestamp without a pending generation is inconsistent.
+  if (pendingCardGeneration.value !== undefined) {
+    if (pendingCardAt.value === undefined) return undefined;
+    if (cardGeneration.value === undefined || cardGeneration.value !== pendingCardGeneration.value) {
+      return undefined;
+    }
+  } else if (pendingCardAt.value !== undefined) {
+    return undefined;
+  }
+
   let lastResetReason: ProviderCircuitResetReason | undefined;
   if (obj.lastResetReason !== undefined) {
     if (typeof obj.lastResetReason !== 'string' || !VALID_RESET_REASONS.has(obj.lastResetReason)) {
@@ -1012,6 +1204,9 @@ export function sanitizeProviderOverloadCircuitState(
     if (cooldownUntil.value !== undefined) return undefined;
   }
 
+  // A settled card id and an in-flight post are mutually exclusive.
+  if (cardMessageId.value && pendingCardGeneration.value !== undefined) return undefined;
+
   const episodeCardEverPosted = obj.episodeCardEverPosted === true || Boolean(cardMessageId.value);
 
   return {
@@ -1028,6 +1223,10 @@ export function sanitizeProviderOverloadCircuitState(
     ...(cardMessageId.value ? { cardMessageId: cardMessageId.value } : {}),
     ...(cardMessageId.value && cardPostedAt.value !== undefined ? { cardPostedAt: cardPostedAt.value } : {}),
     ...(episodeCardEverPosted ? { episodeCardEverPosted: true } : {}),
+    ...(cardGeneration.value !== undefined ? { cardGeneration: cardGeneration.value } : {}),
+    ...(pendingCardGeneration.value !== undefined
+      ? { pendingCardGeneration: pendingCardGeneration.value, pendingCardAt: pendingCardAt.value }
+      : {}),
     ...(status === 'half_open' ? { halfOpenProbeInFlight: true, halfOpenProbeStartedAt: halfOpenProbeStartedAt.value } : {}),
     ...(manualPause ? { manualPause } : {}),
     ...(lastResetReason ? { lastResetReason } : {}),

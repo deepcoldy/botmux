@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_BASE_COOLDOWN_MS,
+  DEFAULT_CARD_POST_PENDING_TIMEOUT_MS,
   DEFAULT_HALF_OPEN_PROBE_TIMEOUT_MS,
   DEFAULT_MAX_COOLDOWN_MS,
   DEFAULT_TRIP_THRESHOLD,
   MAX_TRIGGER_SUMMARY_CHARS,
   PROVIDER_OVERLOAD_CIRCUIT_SCHEMA_VERSION,
+  cancelPendingCardPost,
   classifyProviderFailureFamily,
   createInitialProviderOverloadCircuitState,
   evaluateAutomatedTriggerAdmission,
@@ -41,6 +43,7 @@ describe('classifyProviderFailureFamily', () => {
       { reason: 'API Error: 503 no eligible upstream account is currently available' },
       { reason: '503 Service Unavailable: upstream temporarily unavailable' },
       { reason: 'upstream temporarily unavailable' },
+      { reason: 'upstream stream error: service unavailable' },
       { reason: 'Model is currently at capacity; please retry later' },
     ];
     for (const input of overloadCases) {
@@ -55,6 +58,7 @@ describe('classifyProviderFailureFamily', () => {
       { errorCode: 'provider_rate_limited' },
       { errorCode: 'codex_rate_limited' },
       { errorCode: 'rate_limit_exceeded' },
+      { errorCode: 'rate_limit_error' },
       { errorCode: 'anthropic_rate_limit_error' },
       { errorCode: 'quota_exhausted' },
       { errorCode: 'insufficient_quota' },
@@ -63,6 +67,8 @@ describe('classifyProviderFailureFamily', () => {
       { reason: 'HTTP 429 Too Many Requests' },
       { reason: 'rate limit exceeded for organization' },
       { reason: 'Insufficient quota remaining for this billing period' },
+      // Generic reason phrase still classifies when a provider origin is present.
+      { reason: 'provider rate limited by gateway' },
     ];
     for (const input of quotaCases) {
       expect(classifyProviderFailureFamily(input), JSON.stringify(input)).toBe('quota');
@@ -108,7 +114,13 @@ describe('classifyProviderFailureFamily', () => {
       // signal (code/status/5xx/upstream qualifier) is present.
       { reason: 'terminal bridge temporarily unavailable' },
       { reason: 'Feishu API temporarily unavailable, please retry later' },
+      { reason: 'Feishu API is temporarily unavailable or rate-limited. Please try again later.' },
       { reason: 'a local plugin service is temporarily unavailable' },
+      // Real local auth / IM wording that shares generic HTTP reason phrases.
+      { reason: 'bytedcli authorization service unavailable (status)' },
+      { reason: 'Meego authorization service unavailable; retry shortly.' },
+      { reason: 'Feishu API service unavailable' },
+      { reason: 'Feishu group history is temporarily unavailable or rate limited.' },
     ];
     for (const input of ignoredCases) {
       expect(classifyProviderFailureFamily(input), JSON.stringify(input)).toBeNull();
@@ -178,6 +190,23 @@ describe('extractProviderRetryAfterMs', () => {
     expect(extractProviderRetryAfterMs({ reason: 'try again in a moment', now: baseNow })).toBeUndefined();
     expect(extractProviderRetryAfterMs(null)).toBeUndefined();
   });
+
+  it('takes the latest of multiple Retry-After hints and clamps the large one', () => {
+    const now = Date.parse('2026-11-13T11:00:00Z');
+    // The shared parser drops the 24h hint (>6h window) but keeps 60s; the
+    // raw-header fallback must still contribute 86400s, which clamps to 30m.
+    expect(
+      extractProviderRetryAfterMs({ reason: 'HTTP 429, Retry-After: 60; Retry-After: 86400', now }),
+    ).toBe(DEFAULT_MAX_COOLDOWN_MS);
+    // A small structured hint must not shadow a larger diagnostic hint.
+    expect(
+      extractProviderRetryAfterMs({ retryAfter: 60, reason: 'Retry-After: 86400', now }),
+    ).toBe(DEFAULT_MAX_COOLDOWN_MS);
+    // When every hint is small, the largest wins.
+    expect(
+      extractProviderRetryAfterMs({ reason: 'Retry-After: 30; Retry-After: 120', now }),
+    ).toBe(120_000);
+  });
 });
 
 describe('ProviderOverloadCircuit lifecycle', () => {
@@ -210,12 +239,13 @@ describe('ProviderOverloadCircuit lifecycle', () => {
     expect(r1.state.lastFailedAt).toBe(now);
     expect(r1.cardDecision).toEqual({
       action: 'post_new',
+      cardGeneration: 1,
       suppressMention: false,
       consecutiveCount: 1,
       family: 'overload',
       paused: false,
     });
-    state = recordEpisodeCardPosted(r1.state, 'om_episode_1', now + 100);
+    state = recordEpisodeCardPosted(r1.state, 'om_episode_1', now + 100, r1.cardDecision.cardGeneration!);
     expect(evaluateAutomatedTriggerAdmission(state, now + 200).decision).toBe('allow');
 
     // Failure 2 (same family) -> still closed, updates card in place without @ mention
@@ -430,7 +460,7 @@ describe('failure-family switching & card coalescing', () => {
 
     // Two overload failures -> still closed
     const o1 = recordProviderFailure(state, { errorCode: '529' }, 10_000);
-    state = recordEpisodeCardPosted(o1.state, 'om_overload_card', 10_100);
+    state = recordEpisodeCardPosted(o1.state, 'om_overload_card', 10_100, o1.cardDecision.cardGeneration!);
     const o2 = recordProviderFailure(state, { errorCode: '503' }, 20_000);
     expect(o2.state.consecutiveCount).toBe(2);
     expect(o2.cardDecision).toMatchObject({
@@ -451,12 +481,13 @@ describe('failure-family switching & card coalescing', () => {
     expect(q1.state.cardMessageId).toBeUndefined();
     expect(q1.cardDecision).toEqual({
       action: 'post_new',
+      cardGeneration: 2,
       suppressMention: false,
       consecutiveCount: 1,
       family: 'quota',
       paused: false,
     });
-    state = recordEpisodeCardPosted(q1.state, 'om_quota_card', 30_100);
+    state = recordEpisodeCardPosted(q1.state, 'om_quota_card', 30_100, q1.cardDecision.cardGeneration!);
 
     // Second & third quota failures coalesce into om_quota_card and trip on the 3rd
     const q2 = recordProviderFailure(state, { errorCode: '429' }, 40_000);
@@ -484,7 +515,7 @@ describe('failure-family switching & card coalescing', () => {
     // Failure 1 -> post_new with mention
     const f1 = recordProviderFailure(state, { errorCode: 'provider_server_error' }, 1_000);
     expect(f1.cardDecision).toMatchObject({ action: 'post_new', suppressMention: false });
-    state = recordEpisodeCardPosted(f1.state, 'om_card_v1', 1_100);
+    state = recordEpisodeCardPosted(f1.state, 'om_card_v1', 1_100, f1.cardDecision.cardGeneration!);
 
     // Failure 2 -> update_in_place with suppressMention: true
     const f2 = recordProviderFailure(state, { errorCode: 'provider_server_error' }, 2_000);
@@ -507,6 +538,7 @@ describe('failure-family switching & card coalescing', () => {
     const f3 = recordProviderFailure(state, { errorCode: '529' }, 3_000);
     expect(f3.cardDecision).toEqual({
       action: 'post_new',
+      cardGeneration: 2,
       suppressMention: true,
       consecutiveCount: 3,
       family: 'overload',
@@ -515,7 +547,7 @@ describe('failure-family switching & card coalescing', () => {
     });
 
     // After recording replacement card, failure 4 updates replacement in place
-    state = recordEpisodeCardPosted(f3.state, 'om_card_v2', 3_100);
+    state = recordEpisodeCardPosted(f3.state, 'om_card_v2', 3_100, f3.cardDecision.cardGeneration!);
     const f4 = recordProviderFailure(state, { errorCode: '529' }, 4_000);
     expect(f4.cardDecision).toMatchObject({
       action: 'update_in_place',
@@ -527,7 +559,7 @@ describe('failure-family switching & card coalescing', () => {
 
   it('keeps recordEpisodeCardPosted as a safe no-op when there is no active episode', () => {
     const clean = createInitialProviderOverloadCircuitState();
-    expect(recordEpisodeCardPosted(clean, 'om_orphan', 1_000)).toBe(clean);
+    expect(recordEpisodeCardPosted(clean, 'om_orphan', 1_000, 1)).toBe(clean);
   });
 
   it('sanitizes control characters and bounds triggerSummary', () => {
@@ -542,6 +574,108 @@ describe('failure-family switching & card coalescing', () => {
     expect(res.state.lastTriggerSummary).toBeDefined();
     expect(res.state.lastTriggerSummary!.length).toBeLessThanOrEqual(MAX_TRIGGER_SUMMARY_CHARS);
     expect(/[\u0000-\u001f\u007f]/.test(res.state.lastTriggerSummary!)).toBe(false);
+  });
+});
+
+describe('card post generation & in-flight coalescing', () => {
+  it('coalesces a same-episode failure while the first card POST is still in flight (no second card / @)', () => {
+    let state = createInitialProviderOverloadCircuitState();
+
+    const f1 = recordProviderFailure(state, { errorCode: '529' }, 1_000);
+    expect(f1.cardDecision).toMatchObject({ action: 'post_new', cardGeneration: 1, suppressMention: false });
+    state = f1.state;
+    expect(state.pendingCardGeneration).toBe(1);
+
+    // Second failure arrives before the first POST receipt.
+    const f2 = recordProviderFailure(state, { errorCode: '503' }, 2_000);
+    expect(f2.cardDecision.action).toBe('coalesce_pending');
+    expect(f2.cardDecision.suppressMention).toBe(true);
+    expect(f2.cardDecision.cardGeneration).toBe(1);
+    expect(f2.cardDecision.cardMessageId).toBeUndefined();
+    // The pending generation is not bumped by a coalesced failure.
+    expect(f2.state.pendingCardGeneration).toBe(1);
+    expect(f2.state.cardGeneration).toBe(1);
+
+    // A third failure while still pending also coalesces.
+    const f3 = recordProviderFailure(f2.state, { errorCode: 'overloaded_error' }, 3_000);
+    expect(f3.cardDecision.action).toBe('coalesce_pending');
+    expect(f3.state.consecutiveCount).toBe(3);
+
+    // The correct receipt settles the pending post; later failures update in place.
+    state = recordEpisodeCardPosted(f3.state, 'om_card_v1', 3_100, 1);
+    expect(state.cardMessageId).toBe('om_card_v1');
+    expect(state.pendingCardGeneration).toBeUndefined();
+    const f4 = recordProviderFailure(state, { errorCode: '529' }, 4_000);
+    expect(f4.cardDecision).toMatchObject({ action: 'update_in_place', cardMessageId: 'om_card_v1' });
+  });
+
+  it('rejects a receipt whose generation does not match the pending post', () => {
+    const f1 = recordProviderFailure(createInitialProviderOverloadCircuitState(), { errorCode: '529' }, 1_000);
+    const wrong = recordEpisodeCardPosted(f1.state, 'om_card_wrong', 1_100, 999);
+    expect(wrong).toBe(f1.state);
+    expect(wrong.cardMessageId).toBeUndefined();
+    // Correct generation accepts.
+    const ok = recordEpisodeCardPosted(f1.state, 'om_card_ok', 1_100, 1);
+    expect(ok.cardMessageId).toBe('om_card_ok');
+  });
+
+  it('fences a stale receipt from the old family after a family switch', () => {
+    let state = createInitialProviderOverloadCircuitState();
+    const o1 = recordProviderFailure(state, { errorCode: '529' }, 1_000);
+    state = o1.state; // overload post gen 1 in flight
+
+    // Switch to quota before the overload receipt lands -> new episode gen 2.
+    const q1 = recordProviderFailure(state, { errorCode: '429' }, 2_000);
+    expect(q1.cardDecision).toMatchObject({ action: 'post_new', cardGeneration: 2, family: 'quota' });
+    state = q1.state;
+
+    // Late overload receipt (gen 1) must not attach the old card to quota state.
+    const stale = recordEpisodeCardPosted(state, 'om_old_overload', 3_000, 1);
+    expect(stale).toBe(state);
+    expect(stale.cardMessageId).toBeUndefined();
+
+    // The quota receipt (gen 2) settles; the next quota failure updates quota card.
+    state = recordEpisodeCardPosted(state, 'om_quota', 3_100, 2);
+    const q2 = recordProviderFailure(state, { errorCode: '429' }, 4_000);
+    expect(q2.cardDecision).toMatchObject({ action: 'update_in_place', cardMessageId: 'om_quota' });
+  });
+
+  it('does not let an old-generation receipt overwrite a newer settled card', () => {
+    let state = createInitialProviderOverloadCircuitState();
+    const f1 = recordProviderFailure(state, { errorCode: '529' }, 1_000);
+    state = recordEpisodeCardPosted(f1.state, 'om_v1', 1_100, 1);
+    // Card becomes uneditable -> replacement post gen 2 settles as om_v2.
+    state = markEpisodeCardUneditable(state, 'om_v1');
+    const f3 = recordProviderFailure(state, { errorCode: '529' }, 2_000);
+    expect(f3.cardDecision.cardGeneration).toBe(2);
+    state = recordEpisodeCardPosted(f3.state, 'om_v2', 2_100, 2);
+    // A delayed gen-1 receipt for om_v1 is rejected.
+    const late = recordEpisodeCardPosted(state, 'om_v1', 2_200, 1);
+    expect(late.cardMessageId).toBe('om_v2');
+  });
+
+  it('cancelPendingCardPost clears only the matching pending generation', () => {
+    const f1 = recordProviderFailure(createInitialProviderOverloadCircuitState(), { errorCode: '529' }, 1_000);
+    // A stale cancel for a different generation is a no-op.
+    expect(cancelPendingCardPost(f1.state, 2)).toBe(f1.state);
+    const cancelled = cancelPendingCardPost(f1.state, 1);
+    expect(cancelled.pendingCardGeneration).toBeUndefined();
+    // After cancel, the next failure posts a fresh card (new generation).
+    const f2 = recordProviderFailure(cancelled, { errorCode: '503' }, 2_000);
+    expect(f2.cardDecision).toMatchObject({ action: 'post_new', cardGeneration: 2 });
+  });
+
+  it('self-heals a pending post that exceeds the pending timeout', () => {
+    const f1 = recordProviderFailure(createInitialProviderOverloadCircuitState(), { errorCode: '529' }, 1_000);
+    const fresh = recordProviderFailure(f1.state, { errorCode: '503' }, 1_000 + DEFAULT_CARD_POST_PENDING_TIMEOUT_MS - 1);
+    expect(fresh.cardDecision.action).toBe('coalesce_pending');
+    const afterTimeout = recordProviderFailure(
+      f1.state,
+      { errorCode: '503' },
+      1_000 + DEFAULT_CARD_POST_PENDING_TIMEOUT_MS + 1,
+    );
+    expect(afterTimeout.cardDecision.action).toBe('post_new');
+    expect(afterTimeout.cardDecision.cardGeneration).toBe(2);
   });
 });
 
@@ -581,17 +715,13 @@ describe('manual pause, resume, and reset transitions', () => {
     expect(evaluateAutomatedTriggerAdmission(resumed, 30_001).decision).toBe('allow');
   });
 
-  it('clears episode, streak, cooldown, pause, card, and probe state on every reset reason', () => {
-    const reasons: ProviderCircuitResetReason[] = [
-      'turn_succeeded',
-      'human_reply',
-      'manual_retry',
-      'manual_resume',
-    ];
-    for (const reason of reasons) {
+  it('clears episode/streak/cooldown/probe on every reset reason; only human actions lift manual pause', () => {
+    const humanReasons: ProviderCircuitResetReason[] = ['human_reply', 'manual_retry', 'manual_resume'];
+    for (const reason of humanReasons) {
       let state = createInitialProviderOverloadCircuitState();
-      state = recordProviderFailure(state, { errorCode: '529' }, 1_000, { tripThreshold: 1 }).state;
-      state = recordEpisodeCardPosted(state, 'om_card_1', 1_100);
+      const first = recordProviderFailure(state, { errorCode: '529' }, 1_000, { tripThreshold: 1 });
+      state = first.state;
+      state = recordEpisodeCardPosted(state, 'om_card_1', 1_100, first.cardDecision.cardGeneration!);
       state = evaluateAutomatedTriggerAdmission(state, 1_000 + DEFAULT_BASE_COOLDOWN_MS).state;
       expect(state.status).toBe('half_open');
       state = pauseAutomatedTriggers(state, 'ou_admin_1', 70_000, 'operator pause');
@@ -608,6 +738,24 @@ describe('manual pause, resume, and reset transitions', () => {
       });
       expect(evaluateAutomatedTriggerAdmission(cleared, 80_001).decision).toBe('allow');
     }
+
+    // A stale in-flight automatic success must NOT lift an explicit pause.
+    let state = createInitialProviderOverloadCircuitState();
+    const first = recordProviderFailure(state, { errorCode: '529' }, 1_000, { tripThreshold: 1 });
+    state = first.state;
+    state = recordEpisodeCardPosted(state, 'om_card_1', 1_100, first.cardDecision.cardGeneration!);
+    state = evaluateAutomatedTriggerAdmission(state, 1_000 + DEFAULT_BASE_COOLDOWN_MS).state;
+    state = pauseAutomatedTriggers(state, 'ou_admin_1', 70_000, 'operator pause');
+    const succeeded = resetProviderOverloadCircuit(state, 'turn_succeeded', 80_000);
+    expect(succeeded.status).toBe('closed');
+    expect(succeeded.consecutiveCount).toBe(0);
+    expect(succeeded.manualPause?.paused).toBe(true);
+    expect(succeeded.manualPause?.actorOpenId).toBe('ou_admin_1');
+    expect(evaluateAutomatedTriggerAdmission(succeeded, 80_001).decision).toBe('block_manual_pause');
+    // A later human reply lifts it.
+    const lifted = resetProviderOverloadCircuit(succeeded, 'human_reply', 81_000);
+    expect(lifted.manualPause).toBeUndefined();
+    expect(evaluateAutomatedTriggerAdmission(lifted, 81_001).decision).toBe('allow');
   });
 });
 
@@ -615,7 +763,7 @@ describe('sanitizeProviderOverloadCircuitState', () => {
   it('round-trips every valid state cleanly through JSON serialization', () => {
     const closed = createInitialProviderOverloadCircuitState();
     const f1 = recordProviderFailure(closed, { errorCode: '529', triggerSummary: 'cron:sync' }, 1_000).state;
-    const withCard = recordEpisodeCardPosted(f1, 'om_card_1', 1_050);
+    const withCard = recordEpisodeCardPosted(f1, 'om_card_1', 1_050, f1.cardGeneration!);
     const tripped = recordProviderFailure(
       recordProviderFailure(withCard, { errorCode: '503' }, 2_000).state,
       { errorCode: '529' },
@@ -759,6 +907,49 @@ describe('sanitizeProviderOverloadCircuitState', () => {
         consecutiveCount: 0,
         openCount: 0,
         lastResetReason: 'alien_reason',
+      },
+      // Generation / pending invariants
+      {
+        version: 1,
+        status: 'closed',
+        consecutiveCount: 0,
+        openCount: 0,
+        cardGeneration: -1,
+      },
+      {
+        version: 1,
+        status: 'closed',
+        consecutiveCount: 0,
+        openCount: 0,
+        pendingCardGeneration: 2,
+        pendingCardAt: 1_000,
+        cardGeneration: 1, // pending generation must equal cardGeneration
+      },
+      {
+        version: 1,
+        status: 'closed',
+        consecutiveCount: 0,
+        openCount: 0,
+        cardGeneration: 2,
+        pendingCardGeneration: 2, // pending without timestamp
+      },
+      {
+        version: 1,
+        status: 'closed',
+        consecutiveCount: 0,
+        openCount: 0,
+        pendingCardAt: 1_000, // timestamp without pending generation
+      },
+      {
+        version: 1,
+        status: 'closed',
+        consecutiveCount: 1,
+        openCount: 0,
+        family: 'overload',
+        cardMessageId: 'om_x',
+        cardGeneration: 1,
+        pendingCardGeneration: 1,
+        pendingCardAt: 1_000, // settled id and in-flight pending are mutually exclusive
       },
     ];
 
