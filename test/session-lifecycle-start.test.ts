@@ -11699,6 +11699,43 @@ describe('worker startup failure delivery', () => {
     expect(ds.adoptedFrom).toEqual(adopted);
   });
 
+  it('retries managed B before ready instead of returning to retained adopt A', async () => {
+    vi.useFakeTimers();
+    const adoptedFrom = {
+      source: 'tmux' as const, tmuxTarget: 'original:0.0', originalCliPid: 4242,
+      sessionId: 'native-a', cliId: 'codex' as const, cwd: REPO,
+    };
+    const ds = makeDs({ adoptedFrom, hasHistory: true });
+    ds.session.adoptedFrom = adoptedFrom;
+    ds.session.cliId = 'codex';
+    ds.session.cliSessionId = 'native-b';
+    ds.session.projectImportSource = 'resume_import';
+    ds.session.pendingSharedResumeImport = 'native-b';
+    ds.session.pendingSharedResumeImportPrevious = {
+      workingDir: REPO, cliSessionId: 'native-a', adoptedFrom, title: 'A', hasHistory: true,
+    };
+
+    forkWorker(ds, '', true);
+    const first = ds.worker as any;
+    const firstInit = first.send.mock.calls.map(([msg]: any[]) => msg).find((msg: any) => msg.type === 'init');
+    expect(firstInit).toMatchObject({ cliSessionId: 'native-b', resume: true });
+    expect(firstInit.adoptMode).not.toBe(true);
+    expect(ds.adoptedFrom).toBeUndefined();
+    first.emit('message', { type: 'error', message: 'spawnSync tmux ETIMEDOUT' });
+    await vi.advanceTimersByTimeAsync(0);
+    first.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    const replacement = ds.worker as any;
+    expect(replacement).not.toBe(first);
+    const retryInit = replacement.send.mock.calls.map(([msg]: any[]) => msg).find((msg: any) => msg.type === 'init');
+    expect(retryInit).toMatchObject({ cliSessionId: 'native-b', resume: true });
+    expect(retryInit.adoptMode).not.toBe(true);
+    expect(retryInit.adoptTmuxTarget).toBeUndefined();
+    expect(ds.session.pendingSharedResumeImport).toBe('native-b');
+    expect(ds.session.adoptedFrom).toBeUndefined();
+  });
+
   it('keeps an adopted startup retry bounded without launching a managed CLI', async () => {
     vi.useFakeTimers();
     const ds = makeDs({ adoptedFrom: {

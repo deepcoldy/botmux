@@ -17,6 +17,7 @@ import { decideCodexAppSettlementActivationToken } from '../../src/services/queu
 import { hasConfirmedNativeGrokEffort, noteExplicitEffortPreferenceEdit } from '../../src/core/terminal-effort-writeback.js';
 import { assertSessionLaunchModelChoiceAllowed, resolveQoderEffortIntent } from '../../src/core/session-model.js';
 import { applyRespawnConfigPatch } from '../../src/core/respawn-config-patch.js';
+import { traexHomeFromSpawn } from '../../src/services/transcript-resolver.js';
 import { resolveNextForkLaunchFacts } from '../../src/core/assistant-mode.js';
 import { cliModelMayKeepReasoningEffort } from '../../src/services/codex-reasoning-effort.js';
 import { runtimeStartRefusal } from '../../src/services/runtime-reservation.js';
@@ -170,6 +171,10 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'noteExplicitEffortPreferenceEdit') return noteExplicitEffortPreferenceEdit;
   if (key === 'assertSessionLaunchModelChoiceAllowed') return assertSessionLaunchModelChoiceAllowed;
   if (key === 'applyRespawnConfigPatch') return applyRespawnConfigPatch;
+  if (key === 'traexHomeFromSpawn') return traexHomeFromSpawn;
+  if (key === 'isAdoptedActiveSession' || key === 'isTraexActiveSession') {
+    return scope[key] ??= loadWorkerPoolFunction(key, scope);
+  }
   // PR #4740: sessionAgentConfig/latestPinEffortForRespawn call the Qoder
   // intent resolver; sliced worker-pool functions lose the import, so provide
   // the real binding for harness scopes (terminal-effort-writeback cold launch).
@@ -208,6 +213,8 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // worker-pool.ts); sliced requestSessionRestart references it, so the AST
   // closure needs a fresh per-scope Map instead of a globalThis miss.
   if (key === 'untouchedRestartReadiness') return scope.untouchedRestartReadiness ??= new Map();
+  // Confirmed-home restart receipts use the same per-attempt lifecycle.
+  if (key === 'pendingRestartTraeHome') return scope.pendingRestartTraeHome ??= new Map();
   if (key === 'collectSessionTurnGarbage') return () => {};
   // Qoder startup-mode durability is a session-store side effect of the real
   // fork/restart closures; sliced harnesses exercise admission/contract

@@ -3110,3 +3110,125 @@ describe('R5 retained source live contradiction acceptance (control)', () => {
     expect(canExpectFreshStreamingScreenshot(ds)).toBe(true);
   });
 });
+
+describe('managed resume-import adoption handoff', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    getBotMock.mockReturnValue({
+      config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'traex' },
+      resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'TestBot',
+    } as any);
+    initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_unused'),
+      getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn(),
+    });
+    setActiveSessionsRegistry(new Map());
+  });
+
+  const adoptedFrom = {
+    source: 'tmux' as const, tmuxTarget: 'old:0.0', cliId: 'traex' as const,
+    sessionId: 'native-a', cwd: '/repo',
+  };
+
+  function makeImportDs(worker: any) {
+    return makeDs({
+      worker,
+      adoptedFrom,
+      confirmedTraeHome: '/old/trae',
+      initConfig: { cliId: 'traex', cliSessionId: 'native-a', adoptMode: true } as any,
+      session: {
+        ...makeDs().session,
+        cliId: 'traex', cliSessionId: 'native-b', adoptedFrom,
+        projectImportSource: 'resume_import',
+      } as any,
+    });
+  }
+
+  function authorizeManagedReplacement(ds: DaemonSession): void {
+    ds.session.pendingSharedResumeImport = 'native-b';
+    ds.session.pendingSharedResumeImportGeneration = ds.workerGeneration;
+    ds.initConfig = {
+      ...ds.initConfig, adoptMode: false, allowSharedResumeImport: true, cliSessionId: 'native-b',
+    } as any;
+  }
+
+  it('clears adoption when the authorized managed replacement is ready', async () => {
+    const worker = makeFakeWorker();
+    const ds = makeImportDs(worker);
+    setupActiveWorkerHandlers(ds, worker);
+    authorizeManagedReplacement(ds);
+
+    worker.emit('message', { type: 'ready', persistentReattach: false, traeHome: '/new/trae' });
+    await flush();
+
+    expect(ds.adoptedFrom).toBeUndefined();
+    expect(ds.session.adoptedFrom).toBeUndefined();
+    expect(ds.initConfig?.adoptMode).toBe(false);
+    expect(ds.confirmedTraeHome).toBe('/new/trae');
+    expect(vi.mocked(buildStreamingCard)).toHaveBeenCalled();
+    expect(vi.mocked(buildStreamingCard).mock.calls.at(-1)?.[10]).toBe(false);
+    expect(sessionStore.updateSession).toHaveBeenCalledWith(ds.session);
+  });
+
+  it('clears adoption on ready after the native-id receipt consumed the import intent', async () => {
+    const worker = makeFakeWorker();
+    const ds = makeImportDs(worker);
+    setupActiveWorkerHandlers(ds, worker);
+    authorizeManagedReplacement(ds);
+
+    worker.emit('message', { type: 'cli_session_id', cliSessionId: 'native-b' });
+    await flush();
+    expect(ds.session.pendingSharedResumeImport).toBeUndefined();
+    worker.emit('message', { type: 'ready', persistentReattach: false, traeHome: '/new/trae' });
+    await flush();
+
+    expect(ds.adoptedFrom).toBeUndefined();
+    expect(ds.session.adoptedFrom).toBeUndefined();
+  });
+
+  it('keeps persistent ready atomic before and after the authorized native-id receipt', async () => {
+    const worker = makeFakeWorker();
+    const ds = makeImportDs(worker);
+    setupActiveWorkerHandlers(ds, worker);
+    authorizeManagedReplacement(ds);
+    ds.session.pendingSharedResumeImportPrevious = {
+      workingDir: '/repo', cliSessionId: 'native-a', adoptedFrom, title: 'A', hasHistory: true,
+    };
+
+    worker.emit('message', { type: 'ready', persistentReattach: true, traeHome: '/old/trae' });
+    await flush();
+    expect(ds.session.pendingSharedResumeImport).toBe('native-b');
+    expect(ds.session.pendingSharedResumeImportPrevious).toBeDefined();
+    expect(ds.session.adoptedFrom).toEqual(adoptedFrom);
+    expect(ds.initConfig?.allowSharedResumeImport).toBe(true);
+
+    worker.emit('message', { type: 'cli_session_id', cliSessionId: 'native-b' });
+    await flush();
+    expect(ds.session.pendingSharedResumeImport).toBeUndefined();
+    expect(ds.adoptedFrom).toBeUndefined();
+    expect(ds.session.adoptedFrom).toBeUndefined();
+
+    worker.emit('message', { type: 'ready', persistentReattach: true, traeHome: '/new/trae' });
+    await flush();
+    expect(ds.adoptedFrom).toBeUndefined();
+    expect(ds.session.cliSessionId).toBe('native-b');
+  });
+
+  it('keeps adoption for persistent reattach and for an old deferred worker ready', async () => {
+    for (const persistentReattach of [true, false]) {
+      const worker = makeFakeWorker();
+      const ds = makeImportDs(worker);
+      ds.session.pendingSharedResumeImport = 'native-b';
+      ds.session.pendingSharedResumeImportGeneration = undefined;
+      setupActiveWorkerHandlers(ds, worker);
+
+      worker.emit('message', { type: 'ready', persistentReattach, traeHome: '/old/trae' });
+      await flush();
+
+      expect(ds.adoptedFrom).toEqual(adoptedFrom);
+      expect(ds.session.adoptedFrom).toEqual(adoptedFrom);
+      expect(ds.initConfig?.adoptMode).toBe(true);
+      expect(ds.session.pendingSharedResumeImport).toBe('native-b');
+    }
+  });
+});
