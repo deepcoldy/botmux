@@ -2556,6 +2556,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   showUsageQuota?: boolean;
   replyFooterEnabled?: boolean;
   replyFooterBrand?: boolean;
+  /** Show the platform Console link beside the brand signature in reply footers. Default on; display only. */
+  replyFooterConsole?: boolean;
   replyFooterModel?: boolean;
   /** Show selected/last-execution qualifiers beside reasoning effort. Default on; display only. */
   replyFooterEffortSource?: boolean;
