@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { writeWorkerSendCred } from '../src/adapters/cli/read-isolation.js';
-import { registerSelfFromCredFile } from '../src/cli/self-credential-registration.js';
+import { hasLiveHostedRegistration, registerSelfFromCredFile } from '../src/cli/self-credential-registration.js';
 import {
   __testOnly_resetBotRegistry,
   getBot,
@@ -104,5 +104,22 @@ describe('send-cred transport/isolation transitions', () => {
     writeWorkerSendCred(dataDir, { larkAppId: APP_ID, larkAppSecret: 'stale-direct-secret' });
     current(true, true);
     await expect(registerSelfFromCredFile()).rejects.toThrow('托管凭据不可用');
+  });
+
+  it('hosted non-sandbox pane can use its live hosted entry without a host relay', () => {
+    liveBot(true);
+    current(true, false);
+    expect(hasLiveHostedRegistration(APP_ID)).toBe(true);
+  });
+
+  it('isolated, direct or unknown panes do not count as a live hosted registration', () => {
+    liveBot(true);
+    current(true, true);
+    expect(hasLiveHostedRegistration(APP_ID)).toBe(false);
+    current(true, false);
+    expect(hasLiveHostedRegistration('cli_other_app')).toBe(false);
+    expect(hasLiveHostedRegistration(undefined)).toBe(false);
+    liveBot(false);
+    expect(hasLiveHostedRegistration(APP_ID)).toBe(false);
   });
 });

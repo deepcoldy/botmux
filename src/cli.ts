@@ -59,7 +59,7 @@ import { planScheduleFinalCleanup } from './cli/schedule-final-cleanup.js';
 import { execSync, execFileSync, spawnSync, spawn } from 'node:child_process';
 import { constants as fsConstants, existsSync, mkdirSync, copyFileSync, createReadStream, readFileSync, writeFileSync, renameSync, readdirSync, statSync, unlinkSync, rmSync, realpathSync, openSync, fstatSync, readSync, closeSync } from 'node:fs';
 import { underReadIsolation, sendCredFilePath, readSendCredJsonWithRetry } from './adapters/cli/read-isolation.js';
-import { registerSelfFromCredFile, resolveCliHostedTransport } from './cli/self-credential-registration.js';
+import { hasLiveHostedRegistration, registerSelfFromCredFile, resolveCliHostedTransport } from './cli/self-credential-registration.js';
 import { addPreviewImages, buildPreviewCard, isPreviewImageKey, parsePreviewCardArgs, previewCardHelp, previewCardUsage, type PreviewCardOptions } from './features/preview-card/card.js';
 import { createPreviewCardUpsert, previewCardPath, upsertPreviewCard } from './features/preview-card/store.js';
 import { atomicWriteFileSync } from './utils/atomic-write.js';
@@ -11845,7 +11845,9 @@ async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest
   // direct; only an unavailable registry (filesystem isolation) falls back to cred.
   const hostedCredential = resolveCliHostedTransport(appId, cred);
   if (!relayDir) {
-    if (hostedCredential) throw new Error('托管凭据不可用：当前沙箱缺少认证宿主 relay');
+    if (hostedCredential && !hasLiveHostedRegistration(appId)) {
+      throw new Error('托管凭据不可用：当前沙箱缺少认证宿主 relay');
+    }
     return;
   }
   // Only a watcher that serves session tools advertises it. Hosted panes must

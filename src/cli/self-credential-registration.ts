@@ -42,6 +42,20 @@ export function resolveCliHostedTransport(
   return cred?.larkHosted === true;
 }
 
+/**
+ * True when this non-isolated process can read a live hosted entry for the app.
+ * registerSelfFromCredFile registers that entry directly, so a plain host pane
+ * (no sandbox, hence no BOTMUX_SEND_RELAY) does not need the host relay.
+ */
+export function hasLiveHostedRegistration(appId: string | undefined): boolean {
+  if (!appId || underReadIsolation()) return false;
+  try {
+    return loadBotConfigs().find(candidate => candidate.larkAppId === appId)?.larkTransport?.mode === 'hosted';
+  } catch {
+    return false;
+  }
+}
+
 /** Under read isolation the CLI is denied bots.json, so the worker writes this
  *  bot's credential capability for the CURRENT isolated spawn. Hosted panes use
  *  only their authenticated relay; direct panes reconstruct the direct client.
