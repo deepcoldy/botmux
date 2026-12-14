@@ -28,10 +28,15 @@ import { readGlobalConfig } from '../global-config.js';
 import { resolveBotToBotSerialInput } from '../core/bot-to-bot-serial-input.js';
 import { resolveBotLoopBreaker } from '../core/bot-loop-breaker-config.js';
 import { resolveBotCodexRpcInput } from '../services/codex-rpc-input-policy.js';
+import { replyCardRecapDefaultOn, resolveReplyCardRecap } from '../services/reply-card-recap-policy.js';
 import { normalizeBotTaskRoutingConfig } from '../core/task-routing/model.js';
 import { normalizeSuperAgentConfig } from '../core/superagent/model.js';
 import { normalizeSessionOwnerReminderConfig } from '../core/session-owner-reminder.js';
 import type { SessionOwnerReminderConfig } from '../core/session-owner-reminder-config.js';
+import {
+  normalizeQoderPermissionMode,
+  type QoderPermissionMode,
+} from '../services/qoder-permission-mode.js';
 
 /** Shared parser so a malformed payload can't reach the selector half-shaped;
  *  anything invalid degrades to the registry default (`inherit`). */
@@ -67,6 +72,10 @@ export interface DashboardBotDescriptor {
   turnTimeoutMs?: number;
   /** dsh runtime variant ('official' | 'tui'); dashboard exposes it for the dsh CLI only. */
   dshRuntime?: 'official' | 'tui' | null;
+  /** Qoder CLI startup permission mode; dashboard exposes it for qodercli only. */
+  qoderPermissionMode?: QoderPermissionMode | null;
+  /** When true, CLI approval/sandbox bypass flags (and Qoder 'yolo') are forbidden. */
+  disableCliBypass?: boolean;
   /** dsh profile name; dashboard exposes it for the dsh CLI only. */
   dshProfile?: string | null;
   /** CLI config profile dir (claude-code: CLAUDE_CONFIG_DIR). */
@@ -161,6 +170,19 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     ? j.codexRpcInputDefault : readGlobalConfig().dashboard?.codexRpcInput === true;
   const auto = j && Object.prototype.hasOwnProperty.call(j, 'traexAutoModel') ? j.traexAutoModel : bot.traexAutoModel;
   const rpcCliId = j?.cliId ?? bot.cliId;
+  const recapCfg = {
+    cliId: rpcCliId,
+    sandbox: j?.sandbox,
+    readIsolation: j?.readIsolation,
+    credentialsSourceDir: j?.credentialsSourceDir,
+    replyCardRecap: j?.replyCardRecap,
+  };
+  const resolvedDisableCliBypass = j && Object.prototype.hasOwnProperty.call(j, 'disableCliBypass')
+    ? j.disableCliBypass === true
+    : bot.disableCliBypass === true;
+  const resolvedQoderPermissionMode = j && Object.prototype.hasOwnProperty.call(j, 'qoderPermissionMode')
+    ? (normalizeQoderPermissionMode(j.qoderPermissionMode) ?? null)
+    : (normalizeQoderPermissionMode(bot.qoderPermissionMode) ?? null);
   const base = {
     larkAppId: bot.larkAppId,
     botName: bot.botName,
@@ -190,6 +212,8 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     ...(bot.nativeSubagentRuntime ? { nativeSubagentRuntime: bot.nativeSubagentRuntime } : {}),
     ...(typeof bot.turnTimeoutMs === 'number' ? { turnTimeoutMs: bot.turnTimeoutMs } : {}),
     ...(bot.dshRuntime ? { dshRuntime: bot.dshRuntime } : {}),
+    ...(resolvedQoderPermissionMode ? { qoderPermissionMode: resolvedQoderPermissionMode } : {}),
+    ...(resolvedDisableCliBypass ? { disableCliBypass: true } : {}),
     ...(bot.dshProfile ? { dshProfile: bot.dshProfile } : {}),
     ...(bot.cliConfigDir ? { cliConfigDir: bot.cliConfigDir } : {}),
     // 「修改 CLI」下拉的当前选中项（cliId+wrapperCli → 选择键），wrapper 网关形态
@@ -311,8 +335,12 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     foldBackgroundUpdates: j?.foldBackgroundUpdates === true,
     privateCard: j?.privateCard === true,
     replyCardActions: j?.replyCardActions === true,
-    replyCardNextStep: j?.replyCardNextStep === true,
-    replyCardRecap: j?.replyCardRecap === true,
+    // Next step defaults ON everywhere. Recap preserves the legacy opt-in
+    // default for isolated sessions; the daemon supplies both resolved values.
+    replyCardNextStep: j?.replyCardNextStep !== false,
+    replyCardRecap: resolveReplyCardRecap(recapCfg),
+    replyCardRecapDefault: typeof j?.replyCardRecapDefault === 'boolean'
+      ? j.replyCardRecapDefault : replyCardRecapDefaultOn(recapCfg),
     taskProgressInCard: typeof j?.taskProgressInCard === 'boolean' ? j.taskProgressInCard : null,
     taskProgressInCardDefault: readGlobalConfig().dashboard?.taskProgressInCard === true,
     taskProgressMinSteps: typeof j?.taskProgressMinSteps === 'number'
@@ -483,6 +511,8 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   autoApprovePermissionRequests: boolean | undefined;
   disableStreamingCard: boolean;
   replyCardMode: 'legacy' | 'unified';
+  replyCardRecap: boolean;
+  replyCardRecapDefault: boolean;
   streamingCardFoldedLayout: boolean | undefined;
   streamingCardAutoTitle: boolean | undefined;
   foldBackgroundUpdates: boolean | undefined;
@@ -523,6 +553,10 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
     // rows. Match the loader's migration of the retired final-only mode.
     disableStreamingCard: rawEntry?.disableStreamingCard === true || rawEntry?.replyCardMode === 'final-only',
     replyCardMode: rawEntry?.replyCardMode === 'unified' || rawEntry?.replyCardMode === 'final-only' ? 'unified' : 'legacy',
+    // Offline rows need the same context-dependent effective/default pair as
+    // the live daemon, including a preserved isolated explicit true.
+    replyCardRecap: resolveReplyCardRecap(rawEntry ?? {}),
+    replyCardRecapDefault: replyCardRecapDefaultOn(rawEntry ?? {}),
     streamingCardFoldedLayout: typeof rawEntry?.streamingCardFoldedLayout === 'boolean'
       ? rawEntry.streamingCardFoldedLayout : undefined,
     streamingCardAutoTitle: typeof rawEntry?.streamingCardAutoTitle === 'boolean'
@@ -579,7 +613,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
 export type ConfiguredBotAgentFields = Partial<Pick<BotConfig,
   'cliRuntime' | 'cliPathOverride' | 'wrapperCli' | 'cliLaunchMode' | 'model'
   | 'modelBackendVariant' | 'reasoningEffort' | 'codexProfile' | 'serviceTier' | 'nativeSubagentRuntime'
-  | 'traexAutoModel' | 'turnTimeoutMs' | 'dshRuntime' | 'dshProfile' | 'cliConfigDir' | 'apiOnly'
+  | 'traexAutoModel' | 'turnTimeoutMs' | 'dshRuntime' | 'dshProfile' | 'qoderPermissionMode' | 'disableCliBypass' | 'cliConfigDir' | 'apiOnly'
 >> & { cliId?: string };
 
 /** Merge registry descriptors with config fallbacks without losing transport identity. */
@@ -607,6 +641,8 @@ export function withConfiguredCliId<T extends { larkAppId: string } & Configured
     turnTimeoutMs: bot.turnTimeoutMs ?? fallback?.turnTimeoutMs,
     dshRuntime: bot.dshRuntime ?? fallback?.dshRuntime,
     dshProfile: bot.dshProfile ?? fallback?.dshProfile,
+    qoderPermissionMode: bot.qoderPermissionMode ?? fallback?.qoderPermissionMode,
+    disableCliBypass: bot.disableCliBypass ?? fallback?.disableCliBypass,
     cliConfigDir: bot.cliConfigDir ?? fallback?.cliConfigDir,
   };
 }
@@ -638,5 +674,9 @@ export function mergeBotOncallFields(d: DashboardBotDescriptor, j: Record<string
     nativeSubagentRuntime: own('nativeSubagentRuntime') ? j.nativeSubagentRuntime ?? undefined : d.nativeSubagentRuntime,
     turnTimeoutMs: typeof j.turnTimeoutMs === 'number' ? j.turnTimeoutMs : d.turnTimeoutMs,
     dshRuntime: (typeof j.dshRuntime === 'string' ? j.dshRuntime : d.dshRuntime) as DashboardBotDescriptor['dshRuntime'],
+    qoderPermissionMode: own('qoderPermissionMode')
+      ? (normalizeQoderPermissionMode(j.qoderPermissionMode) ?? null)
+      : d.qoderPermissionMode,
+    disableCliBypass: own('disableCliBypass') ? j.disableCliBypass === true : d.disableCliBypass,
   };
 }

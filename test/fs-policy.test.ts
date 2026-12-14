@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import {
   buildFsPolicy,
   canonicalizeUserAllowRules,
@@ -39,6 +40,7 @@ import { protectedMcpHomePaths, type ProtectedMcpWorkerPolicy } from '../src/cor
 import { sessionSkillManifestPath } from '../src/core/skills/manifest-store.js';
 import { sessionSkillSnapshotRoot } from '../src/core/skills/snapshot.js';
 import { workflowNodePluginDir } from '../src/skills/workflow-node-plugin-dir.js';
+import { compileHostBwrap, hostBwrapLaunch } from './helpers/host-bwrap.js';
 
 const ctx = (o: Partial<FsPolicyContext> = {}): FsPolicyContext => ({
   platform: 'darwin',
@@ -51,6 +53,123 @@ const ctx = (o: Partial<FsPolicyContext> = {}): FsPolicyContext => ({
   botHome: '/Users/u/.botmux/bots/cli_self',
   redirectedCliData: true,
   ...o,
+});
+
+describe('scheduled result route ownership', () => {
+  it.each(['linux', 'darwin'] as const)('keeps own routes read-only despite wider and deeper write grants on %s', platform => {
+    const options = ctx({ platform });
+    const root = `${options.sessionDataDir}/schedule-result-routes/${options.sessionId}`;
+    const file = `${root}/result-route.json`;
+    const policy = buildFsPolicy({ ...options, userPaths: { readWrite: [options.sessionDataDir, file] } });
+    expect(accessForPath(policy.rules, file).access).toBe('readOnly');
+    expect(accessForPath(policy.rules, `${options.sessionDataDir}/turn-send-ledger/${options.sessionId}/receipt.json`).access).toBe('readWrite');
+  });
+
+  it('pins Darwin route ancestors without narrowing broad write grants', () => {
+    const stateDir = '/tmp/pr5164-fs/state';
+    const dataDir = `${stateDir}/data`;
+    const options = ctx({
+      platform: 'darwin', homeDir: '/tmp/pr5164-fs/home',
+      botmuxHome: '/tmp/pr5164-fs/home/.botmux', sessionDataDir: dataDir,
+      workingDir: '/tmp/pr5164-fs', botHome: '/tmp/pr5164-fs/home/.botmux/bots/cli_self',
+    });
+    const policy = buildFsPolicy(options);
+    expect(accessForPath(policy.rules, stateDir).access).toBe('readWrite');
+    expect(accessForPath(policy.rules, dataDir).access).toBe('readWrite');
+    expect(accessForPath(policy.rules, `${dataDir}/turn-send-ledger/${options.sessionId}/receipt.json`).access).toBe('readWrite');
+    expect(accessForPath(policy.rules, `${dataDir}/schedule-result-routes/${options.sessionId}/result.json`).access).toBe('readOnly');
+    expect(policy.pinnedDirs).toEqual(expect.arrayContaining([stateDir, dataDir]));
+    const profile = compileToSeatbelt(policy);
+    for (const path of [stateDir, dataDir]) {
+      expect(profile).toContain(`(deny file-write-unlink (literal "${path}"))`);
+    }
+  });
+
+  it.each(['linux', 'darwin'] as const)('does not widen a deeper read-only ceiling while pinning route ancestors on %s', platform => {
+    const stateDir = '/tmp/pr5164-readonly/state';
+    const dataDir = `${stateDir}/data`;
+    const options = ctx({
+      platform, homeDir: '/tmp/pr5164-readonly/home',
+      botmuxHome: '/tmp/pr5164-readonly/home/.botmux', sessionDataDir: dataDir,
+      workingDir: '/tmp/pr5164-readonly', botHome: '/tmp/pr5164-readonly/home/.botmux/bots/cli_self',
+      userPaths: { readOnly: [stateDir] },
+    });
+    const policy = buildFsPolicy(options);
+    expect(accessForPath(policy.rules, stateDir).access).toBe('readOnly');
+    expect(accessForPath(policy.rules, dataDir).access).toBe('readOnly');
+    expect(accessForPath(policy.rules, `${dataDir}/turn-send-ledger/${options.sessionId}/receipt.json`).access).toBe('readWrite');
+    expect(policy.pinnedDirs ?? []).not.toContain(stateDir);
+    expect(policy.pinnedDirs ?? []).not.toContain(dataDir);
+  });
+
+  it.skipIf(process.platform !== 'linux')('blocks route ancestor renames in real bwrap while preserving writable grants', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-route-ancestor-pins-'));
+    try {
+      const stateDir = join(root, 'state');
+      const dataDir = join(stateDir, 'data');
+      const sessionId = 'route_pins';
+      const sessionRoot = join(dataDir, 'schedule-result-routes', sessionId);
+      const routeFile = join(sessionRoot, 'result-route.json');
+      const receiptFile = join(dataDir, 'turn-send-ledger', sessionId, 'receipt.json');
+      const homeDir = join(root, 'home');
+      const botmuxHome = join(homeDir, '.botmux');
+      const botHome = join(botmuxHome, 'bots', 'cli_route_pins');
+      const emptyDir = join(root, 'empty');
+      const emptiesDir = join(root, 'empties');
+      for (const dir of [sessionRoot, dirname(receiptFile), homeDir, botHome, emptyDir, emptiesDir]) {
+        mkdirSync(dir, { recursive: true });
+      }
+      writeFileSync(routeFile, 'original');
+      const policy = buildFsPolicy({
+        platform: 'linux', homeDir, botmuxHome, sessionDataDir: dataDir,
+        workingDir: root, currentAppId: 'cli_route_pins', sessionId,
+        botHome, redirectedCliData: true,
+      });
+      expect(accessForPath(policy.rules, stateDir).access).toBe('readWrite');
+      expect(accessForPath(policy.rules, dataDir).access).toBe('readWrite');
+      const existingPolicy = { ...policy, rules: mergeFsRules([
+        ...policy.rules.filter(rule => rule.access === 'deny' || existsSync(rule.path)),
+        ...['/bin', '/usr', '/lib', '/lib64'].filter(path => existsSync(path))
+          .map(path => ({ path, access: 'readOnly' as const, source: 'baseline' as const })),
+      ]) };
+      const compiled = compileHostBwrap(existingPolicy, { emptyDir, emptiesDir, chdir: root });
+      for (const empty of compiled.emptyFiles) {
+        mkdirSync(dirname(empty.maskedPath), { recursive: true });
+        writeFileSync(empty.path, '');
+      }
+      for (const mask of compiled.maskMounts) {
+        if (mask.kind === 'dir') mkdirSync(mask.path, { recursive: true });
+        else {
+          mkdirSync(dirname(mask.path), { recursive: true });
+          writeFileSync(mask.path, '');
+        }
+      }
+      const [bin, args] = hostBwrapLaunch([
+        ...compiled.args, '/bin/sh', '-c',
+        `set +e
+mv "$1" "$1.moved" 2>/dev/null
+data_status=$?
+mv "$2" "$2.moved" 2>/dev/null
+state_status=$?
+set -e
+printf receipt > "$1/turn-send-ledger/route_pins/receipt.json"
+printf work > "$3/work-file"
+test "$data_status" -ne 0
+test "$state_status" -ne 0
+test "$(cat "$1/schedule-result-routes/route_pins/result-route.json")" = original`,
+        'sh', dataDir, stateDir, root,
+      ]);
+      const result = spawnSync(bin, args, { encoding: 'utf8', timeout: 30_000 });
+      expect(result.status, result.stderr).toBe(0);
+      expect(readFileSync(routeFile, 'utf8')).toBe('original');
+      expect(readFileSync(receiptFile, 'utf8')).toBe('receipt');
+      expect(readFileSync(join(root, 'work-file'), 'utf8')).toBe('work');
+      expect(existsSync(`${dataDir}.moved`)).toBe(false);
+      expect(existsSync(`${stateDir}.moved`)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('Linux 沙箱 lark-cli 数据根', () => {

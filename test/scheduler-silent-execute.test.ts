@@ -30,7 +30,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
-import { setScheduleAuthorityStore } from '../src/core/scheduler.js';
+import { setScheduleAuthorityStore, updateTask } from '../src/core/scheduler.js';
 import { isSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
 import { scheduledTaskTurnOpen } from '../src/core/scheduled-send.js';
 import { turnDispatchedAt } from '../src/core/turn-outcome.js';
@@ -104,6 +104,7 @@ vi.mock('../src/im/lark/client.js', () => ({
   resolveCurrentChatBotOpenIdsByLarkAppIds: vi.fn(async () => ({ ok: true, openIds: [] })),
   addChatGrant: vi.fn(async () => ({ ok: true })),
   removeChatGrant: vi.fn(async () => ({ ok: true })),
+  resolveAllowedUsersWithMap: vi.fn(async (_app: string, users: string[]) => ({ map: new Map(users.map(user => [user, user])) })),
   UserTokenMissingError: class extends Error {},
   getMessageChatId: vi.fn(),
 }));
@@ -236,7 +237,7 @@ import { executeScheduledTask, rememberLastCliInput, restoreActiveSessions } fro
 import { createTaskWithOptionalPrecondition, updateTaskWithOptionalPrecondition } from '../src/core/schedule-precondition-config.js';
 import { executeScheduledTaskWithPrecondition } from '../src/services/schedule-precondition-gate.js';
 import { recordDispatchInputCommit, foldableChatSessionAppIds } from '../src/core/dispatch.js';
-import { sessionKey } from '../src/core/types.js';
+import { sessionKey, sessionAnchorId, storedSessionAnchorId } from '../src/core/types.js';
 import { writeDeferredTopicBinding, removeDeferredTopicBinding } from '../src/core/deferred-topic-binding.js';
 import { config } from '../src/config.js';
 import { assistantOwnerStorePath, setAssistantOwner } from '../src/services/assistant-owner-store.js';
@@ -312,6 +313,55 @@ beforeEach(() => {
   getMessageThreadIdMock.mockClear();
   getMessageThreadIdMock.mockResolvedValue('omt_target_thread');
   delete (BOT.config as typeof BOT.config & { regularGroupReplyMode?: string }).regularGroupReplyMode;
+});
+
+describe('personal result task execution', () => {
+  it('applies an explicit placement edit to the next run despite an older result route position', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-12-13T00:00:00Z'));
+      const task = baseTask({ id: 'abcdef12', executionPosition: 'task',
+        resultDelivery: { users: ['ou_a'], chats: [], position: 'task' } });
+      expect(updateTask(task.id, { executionPosition: 'new-topic' })).toMatchObject({ ok: true });
+      const updated = scheduleTasks.get(task.id)!;
+      vi.setSystemTime(new Date(Date.now() + 30_000));
+      const active = new Map<string, DaemonSession>();
+      await executeScheduledTask(updated, active, refreshCliVersion, undefined,
+        { runId: 'run-edit', turnId: 'schedule:abcdef12:00000000-0000-4000-8000-000000000001' });
+      const ds = [...active.values()][0]!;
+      expect(ds.session.scheduledRun?.resultDelivery?.position).toBe('new-topic');
+      expect(ds.chatId).toBe('schedule-private:abcdef12:00000000-0000-4000-8000-000000000001');
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['top-level', 'new-topic', 'task'] as const)('executes once for two recipients and restores the %s virtual anchor', async position => {
+    const active = new Map<string, DaemonSession>();
+    await executeScheduledTask(baseTask({ executionPosition: position,
+      resultDelivery: { users: ['ou_a', 'ou_b'], chats: [] } }), active, refreshCliVersion,
+      undefined, { runId: 'personal-run' });
+    expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+    expect(sendMessageMock).not.toHaveBeenCalled();
+    expect(replyMessageMock).not.toHaveBeenCalled();
+    expect(getChatModeMock).not.toHaveBeenCalled();
+    const [key, ds] = [...active.entries()][0]!;
+    expect(key).toBe(sessionKey(sessionAnchorId(ds), APP));
+    expect(key).toBe(sessionKey(storedSessionAnchorId(ds.session), APP));
+    expect(ds.session.chatId).toBe(sessionAnchorId(ds));
+    expect(ds.session.scheduledRun?.resultDelivery).toEqual({ users: ['ou_a', 'ou_b'], chats: [], position });
+    expect(ds.session.deferredScheduleRun).toBeUndefined();
+  });
+
+  it('keeps two private tasks in separate execution conversations', async () => {
+    const active = new Map<string, DaemonSession>();
+    const first = baseTask({ executionPosition: 'task', resultDelivery: { users: ['ou_a'], chats: [] } });
+    await executeScheduledTask(first, active, refreshCliVersion, undefined, { runId: 'first' });
+    await executeScheduledTask({ ...first, id: 'task0002' }, active, refreshCliVersion, undefined, { runId: 'second' });
+    const sessions = [...active.values()].map(ds => ds.session);
+    expect(sessions).toHaveLength(2);
+    expect(new Set(sessions.map(storedSessionAnchorId)).size).toBe(2);
+    expect(new Set(sessions.map(session => session.chatId)).size).toBe(2);
+    expect(forkWorkerMock).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('retained-topic scheduled send policy', () => {

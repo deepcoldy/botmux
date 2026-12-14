@@ -303,6 +303,61 @@ describe('explicit plugin host shutdown failures', () => {
     await expect(shutdownPluginSupervisor()).rejects.toThrow('plugin_supervisor_identity_unknown');
     expect(runtime.signal).not.toHaveBeenCalled();
   });
+  it('accepts a state-cleared mismatch at the second pre-signal assertion after durable cleanup', async () => {
+    result({ processStart: 'known-birth' });
+    state({ supervisorPid: process.pid, supervisorProcessStart: 'known-birth', procs: [] });
+    let identityCalls = 0;
+    runtime.identity.mockImplementation(() => {
+      identityCalls += 1;
+      if (identityCalls === 2) {
+        // Birth identity was read successfully, but the exit path clears the
+        // durable supervisor PID before owner-state validation runs.
+        state({ supervisorPid: 0, procs: [] });
+      }
+      return 'known-birth';
+    });
+    let zombieCalls = 0;
+    runtime.zombie.mockImplementation(() => {
+      zombieCalls += 1;
+      return zombieCalls >= 3;
+    });
+
+    await expect(shutdownPluginSupervisor()).resolves.toBeUndefined();
+    expect(runtime.signal).not.toHaveBeenCalled();
+    expect(identityCalls).toBe(2);
+  });
+  it('rejects a mismatch at the second pre-signal assertion while the host remains live', async () => {
+    result({ processStart: 'known-birth' });
+    state({ supervisorPid: process.pid, supervisorProcessStart: 'known-birth', procs: [] });
+    let identityCalls = 0;
+    runtime.identity.mockImplementation(() => {
+      identityCalls += 1;
+      return identityCalls === 2 ? 'different-birth' : 'known-birth';
+    });
+    runtime.zombie.mockReturnValue(false);
+
+    await expect(shutdownPluginSupervisor()).rejects.toThrow('plugin_supervisor_identity_mismatch');
+    expect(runtime.signal).not.toHaveBeenCalled();
+  });
+  it('rejects a state-cleared mismatch at the second assertion when cleanup is durable but the host is still live', async () => {
+    result({ processStart: 'known-birth' });
+    state({ supervisorPid: process.pid, supervisorProcessStart: 'known-birth', procs: [] });
+    let identityCalls = 0;
+    runtime.identity.mockImplementation(() => {
+      identityCalls += 1;
+      if (identityCalls === 2) {
+        // Birth identity still matches the live PID; only the durable owner PID
+        // was cleared. Durable completeness alone must not declare the host gone.
+        state({ supervisorPid: 0, procs: [] });
+      }
+      return 'known-birth';
+    });
+    runtime.zombie.mockReturnValue(false);
+
+    await expect(shutdownPluginSupervisor()).rejects.toThrow('plugin_supervisor_identity_mismatch');
+    expect(runtime.signal).not.toHaveBeenCalled();
+    expect(identityCalls).toBe(2);
+  });
   it('does not accept the second-assertion exit race while durable cleanup is unfinished', async () => {
     const unfinished = { name: 'botmux-plugin-lost', appId: '', pid: 0, status: 'launching' };
     result({ processStart: 'known-birth' });

@@ -723,6 +723,10 @@ describe('target daemon consumes signed message authority', () => {
       noteScheduledIdentityRestored: vi.fn(),
       isAutoCompletedSchedule, buildUntilDoneRunPrompt, scheduleTimeZone, admitSubstituteRoute,
       scheduleStore: { effectiveScheduleChatIds: (task: any) => task.chatIds ?? [task.chatId] },
+      // The PR routed prepareScheduledTurnCliIdentity through the execution
+      // matcher; this harness keeps its group-task effective-chat seam.
+      scheduledTaskExecutionChatMatches: (task: any, chatId: string) =>
+        (task?.chatIds ?? [task?.chatId]).includes(chatId),
       randomUUID,
       getDashboardAdminOpenIds: () => [ALICE],
       canOperate: vi.fn((_appId: string, _chatId: string, openId?: string) => openId === ALICE),

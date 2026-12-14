@@ -36,6 +36,11 @@ import {
 import type { QoderConfigResult, QoderModeResult } from './types.js';
 import { QoderCotCollector, batchQoderCotEntries } from './services/qoder-cot.js';
 import { bindQoderTurnBudget, createQoderUserInputHandler } from './services/qoder-user-input.js';
+import {
+  QODER_VISION_MAX_IMAGES,
+  loadQoderLocalImages,
+  parseQoderLocalImagePaths,
+} from './services/qoder-vision.js';
 import { isIgnorableStreamError } from './utils/stdio-epipe-guard.js';
 
 const FRAME_PREFIX = '::botmux-qodercli:';
@@ -351,6 +356,13 @@ const session = new QoderAcpSession({
     publishUsageUpdate(usage);
   },
   onWarning(warning) {
+    // qoder-vision diagnostics carry their own tag; keep them on that channel
+    // instead of prefixing the generic mcp-gateway label (which misleads triage).
+    const visionMatch = /^\[qoder-vision\]\s*([\s\S]*)$/.exec(warning);
+    if (visionMatch) {
+      output.error(`[qoder-vision] WARN ${visionMatch[1]}\n`);
+      return;
+    }
     // Non-fatal gateway reconcile diagnostic (the turn still runs; the
     // gateway entry may be absent, e.g. a refused symlink path).
     output.error(`[mcp-gateway] WARN ${warning}\n`);
@@ -363,6 +375,7 @@ interface QueuedTurn {
   readonly kind: 'prompt' | 'message' | 'compact';
   content: string;
   images?: QoderImagePromptBlock[];
+  localImages?: string[];
   turnId?: string;
   dispatchAttempt?: number;
 }
@@ -831,8 +844,56 @@ function launchSlot(turn: QueuedTurn, recovery?: { placeholder: TurnSlot }): voi
   // turn budget. Only a genuinely pipelined successor waits for activation.
   if (!wasPipelined) armSlotBudget();
 
-  void session.runTurn({
-    ...buildTurnPromptBlocks(turn),
+  // Resolve local image paths directly at the runner boundary right before
+  // session.runTurn so multi-MB base64 payloads never traverse tmux send-keys
+  // or linger in the pending queue. Invalid/unsafe images degrade safely with
+  // stderr diagnostics while the text turn still runs. Native image blocks are
+  // only emitted when initialize advertised promptCapabilities.image; older
+  // qodercli stays on the text + local-path fallback (the pre-vision behavior).
+  // The ACP connection is opened lazily by the first runTurn, so await its
+  // open here to read the negotiated capability before deciding to load bytes.
+  void (async () => {
+    if (turn.localImages && turn.localImages.length > 0) {
+      // Resolve the negotiated image capability without perturbing launch
+      // ordering. On a warm connection the capability is already known from
+      // initialize: reading it directly keeps this IIFE synchronous up to
+      // runTurn, so a same-batch pipelined successor cannot overtake or hit
+      // qoder_acp_busy from a redundant open(). On a cold connection we open
+      // once to learn the cap; a failed open is NOT a verdict (leave the
+      // capability unknown and load anyway — the send-time connection gate
+      // filters on whichever reconnect actually sends the prompt).
+      let imageCapable: boolean | undefined;
+      if (session.isConnected()) {
+        imageCapable = session.supportsImagePrompt();
+      } else {
+        try {
+          await session.open(controller.signal);
+          if (session.isConnected()) imageCapable = session.supportsImagePrompt();
+        } catch {
+          imageCapable = undefined;
+        }
+      }
+      if (!controller.signal.aborted && !closing) {
+        if (imageCapable === false) {
+          output.error('[qoder-vision] WARN skipping local images: qodercli did not advertise promptCapabilities.image; using text path\n');
+        } else {
+          const remainingSlots = Math.max(0, QODER_VISION_MAX_IMAGES - (turn.images?.length ?? 0));
+          const loaded = loadQoderLocalImages(turn.localImages, {
+            maxImages: remainingSlots,
+            onWarning(warning) {
+              output.error(`[qoder-vision] WARN ${warning}\n`);
+            },
+          });
+          if (loaded.length > 0) {
+            turn.images = [...(turn.images ?? []), ...loaded];
+          }
+        }
+      }
+      turn.localImages = undefined;
+    }
+
+    return session.runTurn({
+      ...buildTurnPromptBlocks(turn),
     onActivated() {
       if (closing || slot.interrupted || controller.signal.aborted) return;
       slot.activated = true;
@@ -1038,6 +1099,7 @@ function launchSlot(turn: QueuedTurn, recovery?: { placeholder: TurnSlot }): voi
       flushSettledInFlightHead();
     }
   });
+  })();
 }
 
 /** Dispatch queued turns onto the persistent ACP session: pipeline behind an
@@ -2195,10 +2257,14 @@ function receiveLine(line: string): void {
     if (frame.type === 'prompt') {
       if (typeof frame.text !== 'string') throw new Error('invalid prompt frame');
       const images = parseImages(frame.images);
+      const localImages = parseQoderLocalImagePaths(frame.localImages, warning => {
+        output.error(`[qoder-vision] WARN ${warning}\n`);
+      });
       queue.push({
         kind: 'prompt',
         content: frame.text,
         ...(images ? { images } : {}),
+        ...(localImages ? { localImages } : {}),
         ...(turnId ? { turnId } : {}),
         ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
       });
@@ -2207,9 +2273,13 @@ function receiveLine(line: string): void {
     }
     if (frame.type === 'message') {
       if (typeof frame.content !== 'string') throw new Error('invalid message frame');
+      const localImages = parseQoderLocalImagePaths(frame.localImages, warning => {
+        output.error(`[qoder-vision] WARN ${warning}\n`);
+      });
       queue.push({
         kind: 'message',
         content: frame.content,
+        ...(localImages ? { localImages } : {}),
         ...(turnId ? { turnId } : {}),
         ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
       });

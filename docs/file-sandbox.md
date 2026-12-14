@@ -210,7 +210,7 @@ Linux 依赖 bubblewrap（bwrap），macOS 用同一份 policy 经 Seatbelt（`s
     `statusLine` 等都不继承；
   - `~/.claude` 下的 `CLAUDE.md`、`skills`、`agents`、`commands`、`plugins` 不会带过去；
   - `.claude.json` 按「全局减去 `projects`」seed 一次；
-  - 和沙盒 bot 一样关闭 turn recap；`/g` 一次性标题也不会用全局登录去跑，保留占位名。
+  - 和沙盒 bot 一样，turn recap 默认关闭（显式 `replyCardRecap: true` 仍可开启，保留旧版 opt-in 语义）；`/g` 一次性标题也不会用全局登录去跑，保留占位名。
 - **token 刷新不归 botmux 管**：外部脚本负责刷新来源目录里的凭证（必须赶在 CLI 自己
   刷新之前），并 suspend 使用该账号的 bot 让其冷启动取新凭证。
 - 修改某个 bot 的 `credentialsSourceDir`（或换掉它背后的账号）前，先 suspend 该 bot 的

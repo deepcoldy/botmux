@@ -129,6 +129,9 @@ export interface WriteInputContext {
   trustedCaller?: TrustedCaller;
   /** codex-app only: this turn is authorized to steer into an active turn. */
   codexAppSteerable?: true;
+  /** Optional local image file paths for runner adapters that load and encode
+   *  vision attachments directly at the runner boundary (avoiding base64 over tmux). */
+  localImages?: readonly string[];
   /** Asked right before each submit key: has the CLI's input surface been
    *  taken over meanwhile — TRAE's question page popping up between the paste
    *  and its Enter — so the key would answer that page instead of submitting?
@@ -422,6 +425,13 @@ export interface CliAdapter {
     modelBackendVariant?: 'standard' | 'max';
     /** When true, do not add adapter-default flags that bypass CLI approvals or disable sandboxing. */
     disableCliBypass?: boolean;
+    /** Qoder CLI only: startup permission mode ('default' | 'acceptEdits' | 'auto' | 'dontAsk' | 'yolo').
+     *  Subject to `disableCliBypass` as a hard ceiling (never emits 'yolo' when disableCliBypass is true). */
+    qoderPermissionMode?: string;
+    /** True when spawning an unattended workflow-node session. Adapters that support
+     *  configurable startup permission modes (Qoder) use this to avoid stalling on
+     *  interactive Ask cards unless `disableCliBypass` explicitly caps elevation. */
+    workflowNodeSession?: boolean;
     /** Version of the CLI binary this spawn will run ("1.17.11", "2.1.4", …), as
      *  last probed by the daemon (`getCurrentCliVersion`). Adapters use it to gate
      *  flags that only newer releases accept — passing an unknown flag makes some

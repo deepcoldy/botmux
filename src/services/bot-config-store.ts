@@ -10,6 +10,14 @@ import { normalizeBotTaskRoutingConfig } from '../core/task-routing/model.js';
 import { normalizeIdleSpinSuspendConfig } from '../core/idle-spin-config.js';
 import { formatZcodeModelChoice, resolveZcodeModelReference, zcodeAmbiguousModelIds } from './zcode-models.js';
 import { buildQoderModelChoiceLabels } from './qoder-model-catalog.js';
+import {
+  QODER_PERMISSION_MODES,
+  isQoderPermissionModeAllowed,
+  normalizeQoderPermissionMode,
+  reconcilePersistedQoderPermissionMode,
+  resolveEffectiveQoderPermissionMode,
+  type QoderPermissionMode,
+} from './qoder-permission-mode.js';
 import { parseSandboxNetworkPolicy, networkPolicySupportError } from '../core/sandbox-network-policy.js';
 /**
  * `/config` 远程编辑 bot 运营字段。与 oncall-store / grant-prefs-store / brand-store
@@ -43,6 +51,7 @@ import { config } from '../config.js';
 import { resolvePairedBackendId } from '../core/remote-cli-ids.js';
 import { readAllowedUsersResolveCache, writeAllowedUsersResolveCache } from '../utils/allowed-users-cache.js';
 import { rmwBotEntry } from './config-store.js';
+import { resolveReplyCardRecap } from './reply-card-recap-policy.js';
 import { resolveAllowedUsersWithMap } from '../im/lark/client.js';
 import { detectUnusableOwnerEntries } from '../setup/owner-identity.js';
 import { CLI_SELECT_OPTIONS, isTtadkWrapper, resolveCliSelection, selectionKeyForBot, ttadkAcceptsModel } from '../setup/cli-selection.js';
@@ -169,6 +178,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'reasoningEffort', configKey: 'reasoningEffort', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], hint: '支持的 CLI 上新会话默认思考强度 low|medium|high|xhigh|max|ultra；unset 回 CLI 默认' },
   { key: 'modelBackendVariant', configKey: 'modelBackendVariant', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['standard', 'max'], hint: '支持的 CLI / Remote Runner 新会话后端档位 standard|max；模型不支持的档位会被拒绝，改模型时自动清掉；unset 跟随默认' },
   { key: 'serviceTier', configKey: 'serviceTier', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['default', 'priority', 'ultrafast'], hint: 'Codex 新会话速度档位 default|priority|ultrafast；default 显式覆盖原生加速配置；unset 回 Codex 原生配置' },
+  { key: 'qoderPermissionMode', configKey: 'qoderPermissionMode', kind: 'enum', effect: 'next-session', clearable: true, enumValues: QODER_PERMISSION_MODES, enumDefault: cfg => resolveEffectiveQoderPermissionMode({ disableCliBypass: cfg.disableCliBypass === true }), hint: 'Qoder CLI 新会话默认权限模式 default|acceptEdits|auto|dontAsk|yolo；disableCliBypass 开启时禁止 yolo，缺省按 disableCliBypass 解析为 default/yolo；unset 回默认' },
   { key: 'cli', configKey: 'cliId', kind: 'cli', effect: 'next-session', clearable: false, hint: 'CLI 适配器（序号 1-16 或 id，如 claude-code）' },
   { key: 'launchShell', configKey: 'launchShell', kind: 'string', effect: 'next-session', clearable: true, hint: '启动 CLI 用的 shell（zsh|bash|fish|sh 或绝对路径），覆盖 $SHELL；用于 .bashrc/.zshrc 里 exec 切到别的 shell 导致会话起不来的场景；fish 用户把 PATH/nvm 放进 ~/.config/fish/config.fish，无需回填 bash/zsh；unset 回 $SHELL' },
   { key: 'lang', configKey: 'lang', kind: 'enum', effect: 'immediate', clearable: true, enumValues: ['zh', 'en'], hint: '机器人 UI 语言 zh|en；unset 回全局默认' },
@@ -222,11 +232,11 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'foldBackgroundUpdates', configKey: 'foldBackgroundUpdates', kind: 'boolean', effect: 'immediate', clearable: false, hint: '折叠后台任务的等待进展 on|off（默认 off）：AI 帮你在后台盯着 CI、构建、日志等长任务时，等待期间的中间进展收进思考/进度折叠区，不再刷屏发新消息；开头的回复、需人工介入的提问以及任务完成/失败/超时后的最终汇报照常发送；立即生效' },
   { key: 'privateCard', configKey: 'privateCard', kind: 'boolean', effect: 'immediate', clearable: false, hint: '/card 发 owner-only 私有快照 on|off' },
   { key: 'replyCardActions', configKey: 'replyCardActions', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复卡右下角操作菜单（打开终端/切换模型/关闭会话）on|off，默认关闭' },
-  { key: 'replyCardNextStep', configKey: 'replyCardNextStep', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复卡「下一步」按钮 on|off，默认关闭：把 CLI 给出的下一轮推荐输入（目前是 Claude Code 输入框里的置灰提示）放在本轮最后一张回复卡签名上方，点击即以点击人身份发给本会话；不支持的 CLI 不显示' },
+  { key: 'replyCardNextStep', configKey: 'replyCardNextStep', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复卡「下一步」按钮 on|off（默认 on）：把 CLI 给出的下一轮推荐输入（目前是 Claude Code 输入框里的置灰提示）放在本轮最后一张回复卡签名上方，点击即以点击人身份发给本会话；不支持的 CLI 不显示；显式 off 会持久化，on 恢复默认' },
   { key: 'taskProgressInCard', configKey: 'taskProgressInCard', kind: 'boolean', effect: 'immediate', clearable: true, hint: '卡片内嵌话题任务与子会话进度 on|off；unset 跟随全局设置（默认 off）：旁路读取 CLI 步骤计划（TodoWrite/update_plan/update_steps）与关联子话题/原生 Subagent 进度，嵌入流式卡与统一回复卡；零额外提示词与模型开销' },
   { key: 'botToBotSerialInput', configKey: 'botToBotSerialInput', kind: 'boolean', effect: 'immediate', clearable: true, hint: 'Bot 间消息串行排队 on|off；unset 跟随全局 config.json 的 botToBotSerialInput（默认 on）：on 时其他 Bot 发来的消息在本 Bot 当前回合结束后再输入，仅正文首行显式 @steer 可插队；off 时其他 Bot 的消息与真人一样，在支持忙时输入的 CLI（Claude Code、Codex、Codex App、Remote Runner）上可直接插入当前回合；群级 groupSerialInput 仍独立生效；立即生效，无需重启' },
   { key: 'taskProgressMinSteps', configKey: 'taskProgressMinSteps', kind: 'number', effect: 'immediate', clearable: true, min: 2, max: 10, hint: '卡片内展示任务进度的最少步数阈值（2–10，unset 跟随全局默认 3）：步骤数达到阈值或存在关联子话题/子会话时自动显示' },
-  { key: 'replyCardRecap', configKey: 'replyCardRecap', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复卡「本轮回顾」on|off，默认关闭：Claude Code 会话每轮结束、空闲且输入框为空时，botmux 让它认为终端失焦，它约 3 分钟后自己写一段回顾，放到本轮最后一张回复卡签名上方的折叠面板里；下一条消息、打开 Web 终端或回顾写完时恢复聚焦。每轮多一次后台总结（主模型以缓存读取的方式读一遍当前上下文，输出几十 token）；Claude 跳过的回合、其它 CLI 都不出面板' },
+  { key: 'replyCardRecap', configKey: 'replyCardRecap', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复卡「本轮回顾」on|off（普通会话默认 on；沙箱/独立凭据目录会话默认 off，可显式 on）：Claude Code 会话每轮结束、空闲且输入框为空时，botmux 让它认为终端失焦，它约 3 分钟后自己写一段回顾，放到本轮最后一张回复卡签名上方的折叠面板里；下一条消息、打开 Web 终端或回顾写完时恢复聚焦。每轮多一次后台总结（主模型以缓存读取的方式读一遍当前上下文，输出几十 token）；Claude 跳过的回合、其它 CLI 都不出面板；显式 off 会持久化；on 也保留显式 true，避免冻结或后续隔离会话丢失 opt-in' },
   { key: 'summaryMemory', configKey: 'summaryMemory', kind: 'boolean', effect: 'immediate', clearable: false, hint: '/summary 写入当前项目 summary.md 的问题解决记录 on|off' },
   { key: 'summaryMemoryPath', configKey: 'summaryMemoryPath', kind: 'string', effect: 'immediate', clearable: true, hint: '/summary 记忆文件路径，支持相对当前项目根目录或绝对路径；unset 回 summary.md' },
   { key: 'autoStartOnGroupJoin', configKey: 'autoStartOnGroupJoin', kind: 'boolean', effect: 'immediate', clearable: false, hint: '被拉进新群即主动开工 on|off' },
@@ -322,16 +332,22 @@ export function parseBooleanValue(raw: string): boolean | undefined {
   return undefined;
 }
 
-/** 布尔字段的当前生效值：默认 ON（defaultOn）的字段只有显式 false 才算关（内存里存的是
- *  false / undefined，见 applyConfigField），其余字段只有显式 true 才算开。 */
-export function configBooleanOn(spec: Pick<ConfigFieldSpec, 'defaultOn'>, value: unknown): boolean {
+/** 布尔字段的当前生效值：默认 ON（defaultOn）的字段只有显式 false 才算关，
+ * 其余字段只有显式 true 才算开。Recap 的缺省还取决于 bot 的隔离形态，调用方
+ * 在展示/切换该字段时传入当前 cfg，由统一策略求值。 */
+export function configBooleanOn(
+  spec: Pick<ConfigFieldSpec, 'defaultOn'> & Partial<Pick<ConfigFieldSpec, 'configKey'>>,
+  value: unknown,
+  cfg?: BotConfig,
+): boolean {
+  if (spec.configKey === 'replyCardRecap' && cfg) return resolveReplyCardRecap(cfg);
   return spec.defaultOn ? value !== false : value === true;
 }
 
 /** 展示某字段当前值的人类可读文本。`cfg` 供 enumDefault 为函数的字段求缺省值。 */
 function formatFieldValue(spec: ConfigFieldSpec, value: unknown, cfg: BotConfig): string {
   if ((spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard' || spec.configKey === 'botToBotSerialInput') && typeof value !== 'boolean') return 'inherit';
-  if (spec.kind === 'boolean') return configBooleanOn(spec, value) ? 'on' : 'off';
+  if (spec.kind === 'boolean') return configBooleanOn(spec, value, cfg) ? 'on' : 'off';
   if (spec.kind === 'allowedUsers' || spec.kind === 'stringList') {
     const arr = Array.isArray(value) ? value : [];
     return arr.length ? arr.join(', ') : '∅';
@@ -445,13 +461,17 @@ export function getConfigSnapshot(
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false }; }
   const cfg = bot.config;
-  const rows: ConfigSnapshotRow[] = CONFIG_FIELDS.map(spec => ({
-    key: spec.key,
-    value: spec.kind === 'cli'
-      ? selectionKeyForBot(cfg.cliId, cfg.wrapperCli, cfg.cliLaunchMode)
-      : formatFieldValue(spec, snapshotFieldValue(spec, cfg, showPath, scrubText), cfg),
-    effect: spec.effect,
-  }));
+  const rows: ConfigSnapshotRow[] = CONFIG_FIELDS
+    // qoderPermissionMode is consumed only by qodercli; listing it for another
+    // CLI would show a misleading effective default (e.g. yolo) that nothing reads.
+    .filter(spec => spec.key !== 'qoderPermissionMode' || cfg.cliId === 'qodercli')
+    .map(spec => ({
+      key: spec.key,
+      value: spec.kind === 'cli'
+        ? selectionKeyForBot(cfg.cliId, cfg.wrapperCli, cfg.cliLaunchMode)
+        : formatFieldValue(spec, snapshotFieldValue(spec, cfg, showPath, scrubText), cfg),
+      effect: spec.effect,
+    }));
   return {
     ok: true,
     rows,
@@ -709,6 +729,14 @@ async function applyConfigFieldInternal(
   // 其余=send），只有 unset 才删 key。
   const effective = spec.kind === 'stringList' && Array.isArray(value) && value.length === 0 ? null
     : value;
+  const cliSelection = spec.kind === 'cli' && effective !== null
+    ? typeof effective === 'string'
+      ? resolveCliSelection(effective)
+      : effective && typeof effective === 'object' && !Array.isArray(effective)
+        ? effective as ReturnType<typeof resolveCliSelection>
+        : undefined
+    : undefined;
+  let committedCliPreviousId: string | undefined;
   const nextCliId = spec.kind === 'cli' && typeof effective === 'string'
     ? resolveCliSelection(effective).cliId
     : bot.config.cliId;
@@ -760,8 +788,17 @@ async function applyConfigFieldInternal(
   }
 
   let clearedRemoteOptions: RemoteRunnerModelOptions = {};
+  // Authoritative committed qoder value captured under the lock; published to
+  // memory in onCommitted so concurrent writes apply in commit order rather than
+  // in the (possibly inverted) order their post-lock continuations run.
+  let committedQoderPermissionMode: QoderPermissionMode | undefined;
+  let committedDisableCliBypass = false;
+  let qoderMemoryPublish = false;
   const r = await rmwBotEntry<string | null>(larkAppId, (entry) => {
     clearedRemoteOptions = {};
+    committedQoderPermissionMode = undefined;
+    committedDisableCliBypass = entry.disableCliBypass === true;
+    qoderMemoryPublish = false;
     // Snapshot for the pane-argv budget check on env / envUnset below (the
     // callback mutates `entry` in place before the generic write branch).
     const prevEnvLayer = spec.configKey === 'env' || spec.configKey === 'envUnset'
@@ -771,13 +808,6 @@ async function applyConfigFieldInternal(
       entry.replyCardMode = 'unified';
       entry.disableStreamingCard = true;
     }
-    const cliSelection = spec.kind === 'cli' && effective !== null
-      ? typeof effective === 'string'
-        ? resolveCliSelection(effective)
-        : effective && typeof effective === 'object' && !Array.isArray(effective)
-          ? effective as ReturnType<typeof resolveCliSelection>
-          : undefined
-      : undefined;
     const currentCliId = typeof entry.cliId === 'string' && entry.cliId.trim()
       ? entry.cliId.trim()
       : bot.config.cliId;
@@ -981,6 +1011,24 @@ async function applyConfigFieldInternal(
         && (!nextServiceTier || !isCodexServiceTierCliId(nextCliId))) {
       return { write: false, result: 'service_tier_not_supported' };
     }
+    const currentQoderPermissionMode = normalizeQoderPermissionMode(entry.qoderPermissionMode);
+    const nextQoderPermissionMode = spec.configKey === 'qoderPermissionMode'
+      ? (effective === null ? undefined : normalizeQoderPermissionMode(effective))
+      : currentQoderPermissionMode;
+    const nextDisableCliBypass = spec.configKey === 'disableCliBypass'
+      ? effective === true
+      : entry.disableCliBypass === true;
+    if (spec.configKey === 'qoderPermissionMode' && effective !== null) {
+      if (nextCliId !== 'qodercli') {
+        return { write: false, result: 'qoder_permission_mode_not_supported' };
+      }
+      if (!nextQoderPermissionMode) {
+        return { write: false, result: 'invalid_enum' };
+      }
+      if (!isQoderPermissionModeAllowed(nextQoderPermissionMode, nextDisableCliBypass)) {
+        return { write: false, result: 'qoder_permission_mode_blocked_by_disable_cli_bypass' };
+      }
+    }
     // transcript 依赖 CLI 有转写采集通道；没有的 CLI（或当前沙箱下采集不可用）拒绝
     // 写入，而不是落盘后运行时静默回落 send（会让模型以为不用 send 却没人转发）。
     if (spec.configKey === 'replyDelivery' && effective === 'transcript'
@@ -988,6 +1036,7 @@ async function applyConfigFieldInternal(
       return { write: false, result: 'reply_delivery_unsupported' };
     }
     if (cliSelection) {
+      committedCliPreviousId = currentCliId;
       const adapterChanged = currentCliId !== cliSelection.cliId;
       entry.cliId = cliSelection.cliId;
       if (cliSelection.wrapperCli) entry.wrapperCli = cliSelection.wrapperCli;
@@ -1032,6 +1081,10 @@ async function applyConfigFieldInternal(
       // false 删 key；默认 ON（defaultOn）的字段 false 才写、true 删 key。
       if (spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard' || spec.configKey === 'botToBotSerialInput') {
         entry[spec.configKey] = effective === true;
+      } else if (spec.configKey === 'replyCardRecap') {
+        // Explicit ON is meaningful to frozen/future isolated sessions even
+        // when the current bot config is ordinary; never collapse it to absent.
+        entry.replyCardRecap = effective === true;
       } else if (spec.defaultOn) {
         if (effective === false) entry[spec.configKey] = false;
         else delete entry[spec.configKey];
@@ -1045,6 +1098,9 @@ async function applyConfigFieldInternal(
         if (stored.capabilities) delete (stored as Partial<TriggerUserAuthConfig>).tools;
         entry[spec.configKey] = stored as any;
       } else entry[spec.configKey] = effective as any;
+    } else if (spec.configKey === 'qoderPermissionMode') {
+      if (nextQoderPermissionMode) entry.qoderPermissionMode = nextQoderPermissionMode;
+      else delete entry.qoderPermissionMode;
     } else {
       entry[spec.configKey] = effective;
     }
@@ -1072,9 +1128,53 @@ async function applyConfigFieldInternal(
         hideClosedCardResumeCommand: entry.hideClosedCardResumeCommand === true,
       };
     }
+    // Unified Qoder reconciliation for EVERY committed write (not just cliId):
+    // honor CLI scope (non-qoder drops the field like the loader), fail closed
+    // present-invalid values to `default`, and apply the bypass ceiling. This
+    // keeps disk canonical even when an unrelated write observes a stale
+    // out-of-process residual, so onCommitted publishes a safe memory value.
+    if (nextCliId !== 'qodercli') {
+      delete entry.qoderPermissionMode;
+    } else {
+      const qoderReconcile = reconcilePersistedQoderPermissionMode(
+        entry.qoderPermissionMode,
+        entry.disableCliBypass === true,
+      );
+      if (qoderReconcile.kind === 'mode') entry.qoderPermissionMode = qoderReconcile.mode;
+      else delete entry.qoderPermissionMode;
+    }
+    // Capture the exact committed qoder value (canonical or absent) for ordered
+    // memory publication in onCommitted.
+    committedQoderPermissionMode = normalizeQoderPermissionMode(entry.qoderPermissionMode);
+    committedDisableCliBypass = entry.disableCliBypass === true;
+    qoderMemoryPublish = true;
     return { write: true, result: null };
   }, {
     onCommitted: () => {
+      if (cliSelection) {
+        // Publish the complete committed selection to the CURRENT registry
+        // object. A reload may have replaced the caller's captured bot, and a
+        // later post-rename failure must not leave the new cliId with the old
+        // adapter's runtime/path shadow.
+        const currentConfig = getBot(larkAppId).config;
+        const adapterChanged = committedCliPreviousId !== cliSelection.cliId;
+        currentConfig.cliId = cliSelection.cliId;
+        currentConfig.wrapperCli = cliSelection.wrapperCli;
+        currentConfig.cliLaunchMode = cliSelection.cliLaunchMode;
+        dropConfiguredCliRuntime(currentConfig, adapterChanged);
+        if (!isConfigurableReasoningCliId(cliSelection.cliId)) currentConfig.reasoningEffort = undefined;
+        if (!isCodexServiceTierCliId(cliSelection.cliId)) currentConfig.serviceTier = undefined;
+        if (!isBackendVariantCliId(cliSelection.cliId)) currentConfig.modelBackendVariant = undefined;
+        if (clearedRemoteOptions.modelBackendVariant) currentConfig.modelBackendVariant = undefined;
+        if (clearedRemoteOptions.reasoningEffort) currentConfig.reasoningEffort = undefined;
+      }
+      if (qoderMemoryPublish) {
+        const committedBot = getBot(larkAppId);
+        committedBot.config.qoderPermissionMode = committedQoderPermissionMode;
+        // Also publish the authoritative ceiling so a cross-process bypass edit
+        // is reflected in memory even when this write was unrelated (model).
+        committedBot.config.disableCliBypass = committedDisableCliBypass;
+      }
       if (isClosedCardPrivacy) {
         const currentBot = getBot(larkAppId);
         currentBot.config.hideClosedCardWorkingDir = committedClosedCardPrivacy!.hideClosedCardWorkingDir || undefined;
@@ -1091,49 +1191,40 @@ async function applyConfigFieldInternal(
   if (r.result) return { ok: false, reason: r.result };
 
   // 同步内存 config（与 oncall/grant-prefs store 一致，路由/spawn 不重启即生效）。
-  const cliSelection = spec.kind === 'cli' && effective !== null
-    ? typeof effective === 'string'
-      ? resolveCliSelection(effective)
-      : effective && typeof effective === 'object' && !Array.isArray(effective)
-        ? effective as ReturnType<typeof resolveCliSelection>
-        : undefined
-    : undefined;
   if (isClosedCardPrivacy) {
     // Published inside the write lock. A delayed older request must not
     // overwrite a newer committed privacy choice after unlocking.
   } else if (cliSelection) {
-    const adapterChanged = bot.config.cliId !== cliSelection.cliId;
-    bot.config.cliId = cliSelection.cliId;
-    bot.config.wrapperCli = cliSelection.wrapperCli;
-    bot.config.cliLaunchMode = cliSelection.cliLaunchMode;
-    // Keep the in-memory config identical to what was persisted above.
-    dropConfiguredCliRuntime(bot.config, adapterChanged);
-  } else if (effective === null) {
+    // Complete selection and dependent cleanup were published onCommitted to
+    // the current registry object; never repeat them on a captured stale bot.
+  } else if (effective === null && spec.configKey !== 'qoderPermissionMode') {
+    // qoderPermissionMode memory is published in commit order via onCommitted.
     (bot.config as any)[spec.configKey] = undefined;
   } else if (spec.kind === 'boolean') {
-    (bot.config as any)[spec.configKey] = spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard' || spec.configKey === 'botToBotSerialInput'
-      ? effective === true : spec.defaultOn
-      ? (effective === false ? false : undefined)
-      : (effective || undefined);
+    if (spec.configKey === 'replyCardRecap') {
+      bot.config.replyCardRecap = effective === true;
+    } else {
+      (bot.config as any)[spec.configKey] = spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard' || spec.configKey === 'botToBotSerialInput'
+        ? effective === true : spec.defaultOn
+        ? (effective === false ? false : undefined)
+        : (effective || undefined);
+    }
   } else if (spec.kind === 'json') {
     (bot.config as any)[spec.configKey] = effective;
+  } else if (spec.configKey === 'qoderPermissionMode') {
+    // Memory is published in commit order via onCommitted (see above); assigning
+    // here post-lock could apply an older call after a newer concurrent commit.
   } else {
     (bot.config as any)[spec.configKey] = effective;
   }
-  if (spec.configKey === 'cliId' && !isConfigurableReasoningCliId(bot.config.cliId)) {
-    bot.config.reasoningEffort = undefined;
-  }
-  if (spec.configKey === 'cliId' && !isCodexServiceTierCliId(bot.config.cliId)) {
-    bot.config.serviceTier = undefined;
-  }
-  if (spec.configKey === 'cliId' && !isBackendVariantCliId(bot.config.cliId)) {
-    bot.config.modelBackendVariant = undefined;
-  }
-  if (clearedRemoteOptions.modelBackendVariant) bot.config.modelBackendVariant = undefined;
-  if (clearedRemoteOptions.reasoningEffort) bot.config.reasoningEffort = undefined;
+  // CLI selection cleanup (reasoning/service-tier/backend-variant/remote
+  // options) is published in onCommitted against the CURRENT registry object.
+  // qoderPermissionMode memory is likewise published in onCommitted in order.
+  if (!cliSelection && clearedRemoteOptions.modelBackendVariant) bot.config.modelBackendVariant = undefined;
+  if (!cliSelection && clearedRemoteOptions.reasoningEffort) bot.config.reasoningEffort = undefined;
   const cleared = formatClearedRemoteRunnerOptions(clearedRemoteOptions) ? clearedRemoteOptions : undefined;
   const newText = spec.kind === 'cli'
-    ? selectionKeyForBot(bot.config.cliId, bot.config.wrapperCli, bot.config.cliLaunchMode)
+    ? cliSelection ? selectionKeyForBot(cliSelection.cliId, cliSelection.wrapperCli, cliSelection.cliLaunchMode) : oldText
     : formatFieldValue(spec, isClosedCardPrivacy ? effective : (bot.config as any)[spec.configKey], bot.config);
   if (spec.configKey === 'feedback') {
     try {
@@ -1604,10 +1695,15 @@ export function coerceConfigValue(spec: ConfigFieldSpec, raw: unknown): CoerceRe
       const arr = (spec.parseList ?? parseCustomPassthroughInput)(s);
       return arr.length ? { ok: true, value: arr } : { ok: false, reason: 'empty' };
     }
-    case 'enum':
+    case 'enum': {
+      if (spec.configKey === 'qoderPermissionMode') {
+        const normalized = normalizeQoderPermissionMode(s);
+        return normalized ? { ok: true, value: normalized } : { ok: false, reason: 'invalid_enum' };
+      }
       return spec.enumValues?.includes(s.toLowerCase())
         ? { ok: true, value: s.toLowerCase() }
         : { ok: false, reason: 'invalid_enum' };
+    }
     case 'cli': {
       try {
         return { ok: true, value: resolveCliSelection(s) };
@@ -1872,7 +1968,7 @@ export function getConfigCardData(larkAppId: string, modelChoices: readonly stri
     quota: typeof q === 'number' && Number.isInteger(q) && q > 0 ? q : null,
     admins: bot.resolvedAllowedUsers.length,
     booleans: CONFIG_FIELDS.filter(f => f.kind === 'boolean').map(f => ({
-      key: f.key, on: configBooleanOn(f, (cfg as any)[f.configKey]),
+      key: f.key, on: configBooleanOn(f, (cfg as any)[f.configKey], cfg),
     })),
     ...(() => {
       // p2pMode='group' session groups carry an oncall binding that only pins

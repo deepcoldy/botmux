@@ -92,17 +92,17 @@ Review child topics carry a "［审查］" (review) tag. The card header can als
 - When off, no card is posted and dispatch behaves exactly as if the feature didn't exist.
 - In deployment environments you can set `BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED=true`; the environment variable wins over the Dashboard setting.
 
-## Turning multi-topic orchestration off
+## Turning multi-topic orchestration on or off
 
-Multi-topic orchestration is **on by default**. If you don't need it, turn off "Enable multi-topic collaboration" under **Global Settings → General → Multi-topic collaboration** in the Dashboard. It applies from the next session, no restart.
+Multi-topic orchestration is **off by default**. Turn on "Enable multi-topic collaboration" under **Global Settings → General → Multi-topic collaboration** in the Dashboard when you need it. It applies from the next session, no restart. Environments that already explicitly set `multiTopic.enabled: true` in their config keep it enabled after upgrading.
 
-When it's off:
+When it's on, bots get the orchestration skill (`botmux-orchestrate`) and may create new sub-project topics. When it's off:
 
 - bots no longer get the orchestration skill (`botmux-orchestrate`), so they won't open child topics on their own;
 - creating a new sub-project topic is refused;
 - appending to an **existing** topic still works, so ordinary bot handoffs are unaffected.
 
-In deployment environments you can also set `BOTMUX_MULTI_TOPIC_ENABLED=false`; the environment variable wins over the Dashboard setting.
+In deployment environments you can also set `BOTMUX_MULTI_TOPIC_ENABLED=true` to force it on or `=false` to force it off; the environment variable wins over the Dashboard setting.
 
 ## Advanced: command reference
 

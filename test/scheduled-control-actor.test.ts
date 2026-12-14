@@ -21,6 +21,18 @@ function fixture() {
 }
 
 describe('native scheduled control actor', () => {
+  it.each(['task', 'new-topic'] as const)('publishes the direct personal task controller on its %s execution conversation', async position => {
+    const { input } = fixture();
+    input.authority.kind = 'direct';
+    input.authority.task.chatId = 'schedule-private';
+    input.authority.task.resultDelivery = { users: ['ou_recipient'], chats: [] };
+    input.authority.task.executionPosition = position;
+    input.chatId = position === 'new-topic'
+      ? 'schedule-private:abcd1234:12345678-1234-1234-1234-123456789abc' : 'schedule-private:abcd1234';
+    expect(await resolveNativeScheduledControlActor(input)).toEqual({ openId: 'ou_direct', unionId: 'on_direct' });
+    input.chatId = 'schedule-private:other001';
+    expect(await resolveNativeScheduledControlActor(input)).toBeUndefined();
+  });
   it('returns the host-revalidated controller without acquiring task ownership', async () => {
     const { input, authority } = fixture(); const before = JSON.stringify(authority);
     const resolve = vi.spyOn(input.deps, 'resolveTargetOpenId');

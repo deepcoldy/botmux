@@ -183,7 +183,7 @@ export interface ResolvedDashboardSettingsView {
     olderThanHours: SessionCleanupHours;
     intervalMinutes: number;
   };
-  /** Machine-wide multi-topic orchestration switch. Default ON. The nested
+  /** Machine-wide multi-topic orchestration switch. Default OFF. The nested
    *  task-tree card switch is default OFF and optional. */
   multiTopic: { enabled: boolean; taskTreeCard?: boolean };
   /** Machine-wide task-routing config; enabled defaults false. */

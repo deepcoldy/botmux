@@ -516,6 +516,7 @@ export interface DaemonSession {
     enqueuedAt?: number;
     turnId?: string;
     codexAppInput?: CodexAppTurnInput;
+    localImages?: string[];
     /** The clean-input feature gate was evaluated when this follow-up was
      * staged; prompt_ready must not re-read a later config value. */
     codexAppInputGateFrozen?: true;
