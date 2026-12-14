@@ -124,6 +124,34 @@ describe('PageErrorBoundary', () => {
     expect(text(panel[0])).toContain('bad-stack');
   });
 
+  it('stack/message 的 getter 自身抛错时，详情格式化也不向边界外抛错', () => {
+    const throwingStack = new Error('getter-boom');
+    Object.defineProperty(throwingStack, 'stack', {
+      configurable: true,
+      get() { throw new Error('stack-getter-threw'); },
+    });
+    let root!: TestRenderer.ReactTestRenderer;
+    expect(() => {
+      act(() => { root = TestRenderer.create(h(PageErrorBoundary, null, h(ThrowValue, { value: throwingStack }))); });
+    }).not.toThrow();
+    renderers.push(root);
+    expect(byClass(root, 'page-error-card')).toHaveLength(1);
+    // stack getter 抛错不应抹掉仍可读的 message，诊断文本要保留。
+    expect(text(byClass(root, 'page-error-detail')[0])).toContain('getter-boom');
+
+    const throwingMessage = new Error('msg-getter-boom');
+    Object.defineProperty(throwingMessage, 'message', {
+      configurable: true,
+      get() { throw new Error('message-getter-threw'); },
+    });
+    let root2!: TestRenderer.ReactTestRenderer;
+    expect(() => {
+      act(() => { root2 = TestRenderer.create(h(PageErrorBoundary, null, h(ThrowValue, { value: throwingMessage }))); });
+    }).not.toThrow();
+    renderers.push(root2);
+    expect(byClass(root2, 'page-error-card')).toHaveLength(1);
+  });
+
   it('错误文本不重复表头：stack 首行已含 name/message 时只保留一份', () => {
     shouldThrow = true;
     const root = mount();

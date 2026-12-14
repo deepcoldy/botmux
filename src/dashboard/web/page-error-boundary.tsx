@@ -27,10 +27,23 @@ function toErrorMessage(error: unknown): string {
     serialized = undefined;
   }
   if (typeof serialized === 'string') return serialized;
+  return safeString(error);
+}
+
+function safeString(value: unknown): string {
   try {
-    return String(error);
+    return String(value);
   } catch {
     return 'Unserializable error';
+  }
+}
+
+// 读取 Error 字段时 getter 本身可能抛错（如被污染的 stack/message）；逐字段兜底。
+function readErrorField(error: unknown, field: 'name' | 'message' | 'stack'): unknown {
+  try {
+    return (error as Record<string, unknown> | null | undefined)?.[field];
+  } catch {
+    return undefined;
   }
 }
 
@@ -70,21 +83,29 @@ export class PageErrorBoundary extends React.Component<PageErrorBoundaryProps, P
   }
 
   private errorText(): string {
-    const error = this.state.error;
-    if (!error) return '';
-    // 抛出值可能把 name/message/stack 改写成非字符串（如 e.stack = 42），
-    // 这里逐字段归一化，保证格式化本身不会再向边界外抛错。
-    const name = typeof error.name === 'string' && error.name ? error.name : 'Error';
-    const message = typeof error.message === 'string' ? error.message : String(error.message);
-    const header = `${name}: ${message}`;
-    const stack = typeof error.stack === 'string' ? error.stack.trim() : '';
-    if (!stack) return header.slice(0, ERROR_DETAIL_LIMIT);
-    // V8 系 stack 首行通常就是 `name: message`，JSC 部分版本首行只有 message；
-    // 都不要再拼一次表头，避免重复占用 2000 字预算、挤掉真正的栈帧。
-    if (stack.startsWith(header) || (message && stack.startsWith(message))) {
-      return stack.slice(0, ERROR_DETAIL_LIMIT);
+    // 最外层兜底：详情格式化在任何情况下都不能再向边界外抛错，否则错误面板自己
+    // 渲染失败会把整棵树再次打回白屏。
+    try {
+      const error = this.state.error;
+      if (!error) return '';
+      const nameRaw = readErrorField(error, 'name');
+      const messageRaw = readErrorField(error, 'message');
+      const stackRaw = readErrorField(error, 'stack');
+      // 抛出值可能把 name/message/stack 改写成非字符串或带抛错 getter，逐字段归一化。
+      const name = typeof nameRaw === 'string' && nameRaw ? nameRaw : 'Error';
+      const message = typeof messageRaw === 'string' ? messageRaw : safeString(messageRaw);
+      const header = `${name}: ${message}`;
+      const stack = typeof stackRaw === 'string' ? stackRaw.trim() : '';
+      if (!stack) return header.slice(0, ERROR_DETAIL_LIMIT);
+      // V8 系 stack 首行通常就是 `name: message`，JSC 部分版本首行只有 message；
+      // 都不要再拼一次表头，避免重复占用 2000 字预算、挤掉真正的栈帧。
+      if (stack.startsWith(header) || (message && stack.startsWith(message))) {
+        return stack.slice(0, ERROR_DETAIL_LIMIT);
+      }
+      return `${header}\n${stack}`.slice(0, ERROR_DETAIL_LIMIT);
+    } catch {
+      return 'An error occurred, but its details could not be read.';
     }
-    return `${header}\n${stack}`.slice(0, ERROR_DETAIL_LIMIT);
   }
 
   private handleRetry = (): void => {
