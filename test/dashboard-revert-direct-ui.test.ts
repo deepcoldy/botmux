@@ -1,8 +1,9 @@
 import React from 'react';
-import TestRenderer, { act, type ReactTestInstance } from 'react-test-renderer';
+import TestRenderer, { act } from 'react-test-renderer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BotDefaultsCard, BotDefaultsPage } from '../src/dashboard/web/bot-defaults-page.js';
 import { RevertDirectDialog } from '../src/dashboard/web/revert-direct.js';
+import { ui } from '../src/dashboard/web/ui.js';
 import {
   normalizeRevertDirectLocation,
   openPlatformBaseinfoUrl,
@@ -28,16 +29,13 @@ async function mount(element: React.ReactElement): Promise<TestRenderer.ReactTes
   return renderer!;
 }
 
-function textOf(node: ReactTestInstance | string): string {
-  if (typeof node === 'string') return node;
-  return node.children.map(child => textOf(child as ReactTestInstance | string)).join('');
-}
-
 afterEach(async () => {
   if (renderer) await act(async () => renderer!.unmount());
   renderer = undefined;
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  ui.authed = true;
+  ui.hostTerminal = false;
 });
 
 describe('revert-direct links and dialog', () => {
@@ -112,8 +110,8 @@ describe('revert-direct links and dialog', () => {
     expect(requests[1]!.body).toEqual({ appSecret: SECRET, forceLocal: true });
     expect(requests.every(call => call.headers['x-botmux-csrf'] === 'csrf-revert-test')).toBe(true);
     expect(onReverted).toHaveBeenCalledTimes(1);
+    expect(page.root.findByProps({ 'data-platform-unbind-confirmed': 'false' })).toBeDefined();
     expect(page.root.findAllByProps({ id: 'revert-direct-secret' })).toHaveLength(0);
-    expect(textOf(page.root)).toContain('平台手动解绑');
     await act(async () => page.root.findByProps({ 'data-action': 'close-revert-direct' }).props.onClick());
     await act(async () => page.update(React.createElement(RevertDirectDialog, {
       open: false, bot: { larkAppId: APP_ID, brand: 'feishu' }, onClose: vi.fn(), onReverted,
@@ -126,7 +124,9 @@ describe('revert-direct links and dialog', () => {
 });
 
 describe('Bot Defaults hosted recovery entry', () => {
-  function stubPage(hosted = true, hash = `#/bot-defaults?bot=${APP_ID}`) {
+  function stubPage(hosted = true, hash = `#/bot-defaults?bot=${APP_ID}`, pending = false) {
+    ui.authed = true;
+    ui.hostTerminal = true;
     const location = { hash, search: '', pathname: '/' };
     vi.stubGlobal('location', location);
     vi.stubGlobal('history', {
@@ -140,6 +140,7 @@ describe('Bot Defaults hosted recovery entry', () => {
       if (url === '/api/bots') return Response.json({ bots: [{
         larkAppId: APP_ID, botName: 'Hosted bot', cliId: 'codex', brand: 'lark', online: true,
         ...(hosted ? { transportMode: 'hosted' } : { transportMode: 'direct' }),
+        ...(pending ? { revertDirectPending: true } : {}),
       }] });
       return Response.json({}, { status: 404 });
     }));
@@ -167,5 +168,22 @@ describe('Bot Defaults hosted recovery entry', () => {
     const direct = await mount(React.createElement(BotDefaultsPage));
     expect(direct.root.findAllByProps({ 'data-action': 'open-revert-direct' })).toHaveLength(0);
     expect(direct.root.findAllByType(RevertDirectDialog)).toHaveLength(0);
+  });
+
+  it('keeps the recovery action and deep link available for a direct pending row', async () => {
+    stubPage(false, `#/bot-defaults?bot=${APP_ID}&action=revert-direct`, true);
+    const page = await mount(React.createElement(BotDefaultsPage));
+    expect(page.root.findAllByType(RevertDirectDialog)).toHaveLength(1);
+    expect(page.root.findByProps({ 'data-hosted-transport': 'pending' })).toBeDefined();
+  });
+
+  it('hides both the hosted action and its deep link from a co-manager without host authority', async () => {
+    stubPage(true, `#/bot-defaults?bot=${APP_ID}&action=revert-direct`);
+    ui.authed = true;
+    ui.hostTerminal = false;
+    const page = await mount(React.createElement(BotDefaultsPage));
+    expect(page.root.findByType(BotDefaultsCard).props.bot.larkAppId).toBe(APP_ID);
+    expect(page.root.findAllByType(RevertDirectDialog)).toHaveLength(0);
+    expect(page.root.findAllByProps({ 'data-action': 'open-revert-direct' })).toHaveLength(0);
   });
 });

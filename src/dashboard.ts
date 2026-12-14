@@ -3968,6 +3968,17 @@ function configuredTransportModes(): Map<string, 'direct' | 'hosted'> {
   }
 }
 
+/** Raw-only boolean projection: recovery metadata itself never leaves the service. */
+function configuredRevertDirectPending(): Set<string> {
+  try {
+    return new Set(readBotsJsonOrEmpty(BOTS_JSON_PATH)
+      .filter(row => typeof row?.larkAppId === 'string' && row.hostedRevertPending !== undefined)
+      .map(row => String(row.larkAppId)));
+  } catch {
+    return new Set();
+  }
+}
+
 function configuredBotAgentFields(): Map<string, ConfiguredBotAgentFields> {
   try {
     return new Map(loadBotConfigs().map(b => [b.larkAppId, {
@@ -4053,6 +4064,7 @@ async function configuredBotDefaultsRecoveryRows(
           apiOnly: bot.apiOnly,
           brand: bot.brand,
           transportMode: bot.larkTransport?.mode === 'hosted' ? 'hosted' : 'direct',
+          revertDirectPending: rawEntry?.hostedRevertPending !== undefined,
           cliRuntime: bot.cliRuntime,
           cliPathOverride: bot.cliRuntime ? undefined : bot.cliPathOverride,
           wrapperCli: bot.wrapperCli,
@@ -9516,12 +9528,14 @@ const server = createServer(async (req, res) => {
       // 供前端派生飞书后台深链 host;缺配置时前端 normalizeBrand 兜底 feishu。
       const brandByAppId = configuredBrands();
       const transportModeByAppId = configuredTransportModes();
+      const revertDirectPending = configuredRevertDirectPending();
       const onlineBots = [...registry.list()]
         .map(b => withConfiguredCliId(b, agentFields))
         .map(b => ({
           ...b,
           brand: brandByAppId.get(b.larkAppId),
           transportMode: transportModeByAppId.get(b.larkAppId),
+          revertDirectPending: revertDirectPending.has(b.larkAppId),
         }))
         .sort((a, b) => a.botIndex - b.botIndex);
       const onlineOut = await Promise.all(onlineBots.map(async d => {

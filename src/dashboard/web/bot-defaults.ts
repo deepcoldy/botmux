@@ -615,6 +615,7 @@ export type BotDefaultsRow = {
   brand?: string;
   /** Hosted rows expose the local recovery action; no credentialRef or platform credential is sent. */
   transportMode?: 'direct' | 'hosted';
+  revertDirectPending?: boolean;
   /** Absent/null is the built-in runtime. Older dashboard payloads omit it. */
   cliRuntime?: CliRuntimeConfig | null;
   /** Legacy path-only executable override, returned only by private Bot Defaults APIs. */

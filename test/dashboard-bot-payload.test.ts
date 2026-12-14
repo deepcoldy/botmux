@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
-import { botDefaultsPayload, botSummaryPayload, brandMapByAppId, mergeBotOncallFields, sparseOverridesFromRawBotConfig, withConfiguredCliId } from '../src/dashboard/bot-payload.js';
+import { botDefaultsPayload, botStatusPayload, botSummaryPayload, brandMapByAppId, mergeBotOncallFields, sparseOverridesFromRawBotConfig, withConfiguredCliId } from '../src/dashboard/bot-payload.js';
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../src/core/session-owner-reminder-config.js';
 
 describe('dashboard bot payload helpers', () => {
@@ -802,6 +802,13 @@ describe('dashboard bot payload helpers', () => {
     expect(botDefaultsPayload({ larkAppId: 'cli_hosted', transportMode: 'hosted' }, undefined, 'offline'))
       .toMatchObject({ transportMode: 'hosted', error: 'offline' });
     expect(botDefaultsPayload({ larkAppId: 'cli_direct' }, {})).not.toHaveProperty('transportMode');
+    expect(botDefaultsPayload({ larkAppId: 'cli_pending', transportMode: 'direct', revertDirectPending: true }, {}))
+      .toMatchObject({ transportMode: 'direct', revertDirectPending: true });
+    const scoped = botStatusPayload({
+      larkAppId: 'cli_pending', transportMode: 'direct', revertDirectPending: true,
+    });
+    expect(scoped).not.toHaveProperty('transportMode');
+    expect(scoped).not.toHaveProperty('revertDirectPending');
   });
 
   it('brandMapByAppId maps appId→brand and fails safe to an empty map when config is unreadable', () => {

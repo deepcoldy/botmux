@@ -1288,7 +1288,8 @@ export function BotDefaultsPage() {
     // One-shot handoff: retain bot selection, but do not reopen a closed dialog
     // on every refresh. Direct/missing rows fail closed without showing a form.
     clearHashQueryParam('action');
-    if (target?.transportMode === 'hosted') setRevertDirectAppId(target.larkAppId);
+    if ((target?.transportMode === 'hosted' || target?.revertDirectPending === true)
+      && ui.hostTerminal) setRevertDirectAppId(target.larkAppId);
   }, [bots, loading, pendingRevertDirectAppId]);
 
   useEffect(() => {
@@ -1670,7 +1671,7 @@ export function BotDefaultsPage() {
         onModifiedOnly={setModifiedOnly}
         onClearFilter={clearFilter}
         linkedAgent={linkedAgentNames[selectedBot.larkAppId] ?? null}
-        onRevertDirect={ui.authed ? () => setRevertDirectAppId(selectedBot.larkAppId) : undefined}
+        onRevertDirect={ui.hostTerminal ? () => setRevertDirectAppId(selectedBot.larkAppId) : undefined}
       />
     );
   } else {
@@ -2057,14 +2058,15 @@ export function BotDefaultsCard(props: {
     return res;
   }, [bot.larkAppId, cardPrefsUrl, patchBot]);
 
-  const hostedTransportControl = bot.transportMode === 'hosted' && props.onRevertDirect ? (
-    <div className="bd-hosted-transport" data-hosted-transport="hosted">
+  const hostedTransportControl = (bot.transportMode === 'hosted' || bot.revertDirectPending === true)
+    && props.onRevertDirect ? (
+    <div className="bd-hosted-transport" data-hosted-transport={bot.revertDirectPending === true ? 'pending' : 'hosted'}>
       <div>
-        <strong>{tr('revertDirect.hostedTitle')}</strong>
-        <small>{tr('revertDirect.hostedDescription')}</small>
+        <strong>{tr(bot.revertDirectPending === true ? 'revertDirect.pendingTitle' : 'revertDirect.hostedTitle')}</strong>
+        <small>{tr(bot.revertDirectPending === true ? 'revertDirect.pendingDescription' : 'revertDirect.hostedDescription')}</small>
       </div>
       <button type="button" data-action="open-revert-direct" onClick={props.onRevertDirect}>
-        {tr('revertDirect.button')}
+        {tr(bot.revertDirectPending === true ? 'revertDirect.pendingButton' : 'revertDirect.button')}
       </button>
     </div>
   ) : null;

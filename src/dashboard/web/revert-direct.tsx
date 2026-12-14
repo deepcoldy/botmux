@@ -102,7 +102,10 @@ export function RevertDirectDialog(props: {
           <p>{tr('revertDirect.subtitle', { bot: props.bot.botName ?? props.bot.larkAppId })}</p>
         </header>
         {result ? (
-          <div className="revert-direct-result">
+          <div
+            className="revert-direct-result"
+            data-platform-unbind-confirmed={result.platformUnbindConfirmed ? 'true' : 'false'}
+          >
             <p className="onboarding-status status-completed" role="status">{tr('revertDirect.success')}</p>
             {result.platformUnbindConfirmed ? (
               <p className="onboarding-meta">{tr('revertDirect.successUnbound')}</p>

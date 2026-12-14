@@ -81,6 +81,88 @@ describe('single-bot control follows App ID across names', () => {
     });
     expect(startBotViaSupervisor('cli_a', () => 'start', () => 'T', 0)).toMatchObject({ ok: true, state: 'started', name: 'botmux-0' });
   });
+  it('rejects an old launching incarnation even when it carries the current command id', () => {
+    state.procs[0].status = 'launching';
+    state.procs[0].pid = 0;
+    state.procs[0].generation = 3;
+    writeFleetState(fleetStatePath(), state);
+    vi.mocked(signalAttestedFleetProcess).mockImplementation(() => {
+      const command = readFleetCommands(fleetCommandPath())[0];
+      state.procs[0].status = 'online';
+      state.procs[0].pid = process.pid;
+      state.procs[0].startCommandId = command.startCommandId;
+      writeFleetState(fleetStatePath(), state);
+      return true;
+    });
+    expect(startBotViaSupervisor('cli_a', () => 'start', () => 'T', 0, {
+      requireFreshIncarnation: true,
+    })).toMatchObject({ ok: false, reason: 'timeout' });
+  });
+
+  it('rejects a newer generation produced by a different start command', () => {
+    state.procs[0].status = 'launching';
+    state.procs[0].pid = 0;
+    state.procs[0].generation = 3;
+    writeFleetState(fleetStatePath(), state);
+    vi.mocked(signalAttestedFleetProcess).mockImplementation(() => {
+      state.procs[0].status = 'online';
+      state.procs[0].pid = process.pid;
+      state.procs[0].generation = 4;
+      state.procs[0].startCommandId = 'another-command';
+      writeFleetState(fleetStatePath(), state);
+      return true;
+    });
+    expect(startBotViaSupervisor('cli_a', () => 'start', () => 'T', 0, {
+      requireFreshIncarnation: true,
+    })).toMatchObject({ ok: false, reason: 'timeout' });
+  });
+
+  it('compares fresh generation only with the configured name, not a stopped legacy alias', () => {
+    state.procs[0] = freshProc('botmux-renamed', 'cli_a', 0, 'T');
+    state.procs[0].status = 'launching';
+    state.procs[0].generation = 1;
+    const legacy = freshProc('botmux-0', 'cli_a', 0, 'T');
+    legacy.status = 'stopped';
+    legacy.generation = 50;
+    state.procs.push(legacy);
+    writeFleetState(fleetStatePath(), state);
+    vi.mocked(signalAttestedFleetProcess).mockImplementation(() => {
+      const command = readFleetCommands(fleetCommandPath())[0];
+      state.procs[0].status = 'online';
+      state.procs[0].pid = process.pid;
+      state.procs[0].generation = 2;
+      state.procs[0].startCommandId = command.startCommandId;
+      writeFleetState(fleetStatePath(), state);
+      return true;
+    });
+    expect(startBotViaSupervisor('cli_a', () => 'start', () => 'T', 0, {
+      requireFreshIncarnation: true,
+    })).toMatchObject({
+      ok: true, state: 'started', freshIncarnation: true, generation: 2,
+    });
+  });
+
+  it('acknowledges fresh recovery only after the command id matches and generation advances', () => {
+    state.procs[0].status = 'launching';
+    state.procs[0].pid = 0;
+    state.procs[0].generation = 3;
+    writeFleetState(fleetStatePath(), state);
+    vi.mocked(signalAttestedFleetProcess).mockImplementation(() => {
+      const command = readFleetCommands(fleetCommandPath())[0];
+      state.procs[0].status = 'online';
+      state.procs[0].pid = process.pid;
+      state.procs[0].generation = 4;
+      state.procs[0].startCommandId = command.startCommandId;
+      writeFleetState(fleetStatePath(), state);
+      return true;
+    });
+    expect(startBotViaSupervisor('cli_a', () => 'start', () => 'T', 0, {
+      requireFreshIncarnation: true,
+    })).toMatchObject({
+      ok: true, state: 'started', freshIncarnation: true, generation: 4,
+    });
+  });
+
   it('requests stop for a renamed daemon and waits for every old alias', () => {
     state.procs.push(freshProc('botmux-renamed', 'cli_a', process.ppid, 'T'));
     writeFleetState(fleetStatePath(), state);

@@ -57,6 +57,8 @@ export interface DashboardBotDescriptor {
   brand?: string;
   /** Private Bot Defaults only: controls hosted-to-direct recovery UI without exposing credentialRef. */
   transportMode?: 'direct' | 'hosted';
+  /** A one-way direct handoff needs retry; never expose its operation/credential metadata. */
+  revertDirectPending?: boolean;
   cliRuntime?: CliRuntimeConfig;
   /** Legacy executable override. Private Bot Defaults payload only. */
   cliPathOverride?: string;
@@ -192,6 +194,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     ...(bot.cliId ? { cliId: bot.cliId } : {}),
     ...(bot.brand ? { brand: bot.brand } : {}),
     ...(bot.transportMode ? { transportMode: bot.transportMode } : {}),
+    ...(bot.revertDirectPending === true ? { revertDirectPending: true } : {}),
     ...(bot.cliRuntime ? { cliRuntime: bot.cliRuntime } : {}),
     ...(bot.cliPathOverride ? { cliPathOverride: bot.cliPathOverride } : {}),
     ...(bot.wrapperCli ? { wrapperCli: bot.wrapperCli } : {}),
