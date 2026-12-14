@@ -12,8 +12,23 @@ import {
   type PendingAsk,
 } from './ask-types.js';
 
+/** Receipt schema versions this build reads.
+ * - 1: baseline receipt.
+ * - 2: input carries `questions[].diff` (`ask buttons --diff`). The sweep and
+ *   reconnect paths re-register `input`, so a receipt containing a patch must be
+ *   stamped 2: an older build only accepts `version === 1` and skips/throws on a
+ *   2 receipt instead of re-registering it as a patch-less approval card. */
+export const EXPLICIT_RECEIPT_VERSION = 1;
+export const EXPLICIT_RECEIPT_VERSION_WITH_DIFF = 2;
+
+export function explicitReceiptVersionForInput(input: CreateAskInput): 1 | 2 {
+  return input.questions?.some(q => q.diff !== undefined)
+    ? EXPLICIT_RECEIPT_VERSION_WITH_DIFF
+    : EXPLICIT_RECEIPT_VERSION;
+}
+
 export interface ExplicitAskReceipt {
-  version: 1;
+  version: 1 | 2;
   input: CreateAskInput & { requestId: string };
   result?: AskResult;
   settledAt?: number;
@@ -88,7 +103,7 @@ export function readExplicitAskReceipt(dir: string, identity: Pick<CreateAskInpu
   let value: ExplicitAskReceipt;
   try { value = JSON.parse(readFileSync(join(dir, `${explicitReceiptKey(identity)}.json`), 'utf8')) as ExplicitAskReceipt; }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
-  if (value.version !== 1 || !value.input || value.input.larkAppId !== identity.larkAppId
+  if ((value.version !== 1 && value.version !== 2) || !value.input || value.input.larkAppId !== identity.larkAppId
     || value.input.sessionId !== identity.sessionId || value.input.requestId !== identity.requestId) throw new Error('Invalid explicit Ask receipt identity');
   return value;
 }
@@ -120,7 +135,7 @@ export function readExplicitAskCardResult(dir: string, ask: PendingAsk, messageI
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') readError ??= error;
       continue;
     }
-    if (receipt.version !== 1 || receipt.result === undefined || receipt.card?.askId !== ask.askId || !receipt.input
+    if ((receipt.version !== 1 && receipt.version !== 2) || receipt.result === undefined || receipt.card?.askId !== ask.askId || !receipt.input
       || receipt.input.originKind !== 'host_explicit' || receipt.input.nativeGatewayOrigin || receipt.input.deliveryTarget
       || typeof receipt.input.requestId !== 'string' || file !== `${explicitReceiptKey(receipt.input)}.json`
       || receipt.input.larkAppId !== ask.larkAppId || receipt.input.sessionId !== ask.sessionId
@@ -335,7 +350,7 @@ export function createExplicitAskContinuation(deps: {
       write(key, { ...original, result, settledAt: now() });
       return Promise.resolve(result);
     }
-    if (!original) write(key, { version: 1, input, ...(origin ? { origin } : {}) });
+    if (!original) write(key, { version: explicitReceiptVersionForInput(input), input, ...(origin ? { origin } : {}) });
     const frozenInput = original?.input ?? input;
     const registerInput = original
       ? (presentation?.cardRootMessageId ? { ...frozenInput, cardRootMessageId: presentation.cardRootMessageId } : frozenInput)
@@ -443,7 +458,7 @@ export function createExplicitAskContinuation(deps: {
         try {
           const key = file.slice(0, -5);
           const receipt = read(key)!;
-          if (receipt.version !== 1 || receipt.input.larkAppId !== deps.appId
+          if ((receipt.version !== 1 && receipt.version !== 2) || receipt.input.larkAppId !== deps.appId
             || keyFor(receipt.input) !== key) continue;
           // A durable result makes the broker handoff redundant; this also
           // finishes a release interrupted after the receipt write.
@@ -579,11 +594,15 @@ export function explicitAskRecoveryRequest(receipt: ExplicitAskReceipt, key: str
   if (receipt.input.deliveryTarget || receipt.input.chatId.startsWith('doc:')) {
     throw new Error('Document ask automatic recovery requires a bound document turn; reconnect to the original ask');
   }
+  // Retain revision identity without copying a potentially large patch into
+  // the next model turn. The original receipt remains intact for replay.
+  const questions = receipt.input.questions.map(({ diff, ...question }) => diff === undefined
+    ? question : { ...question, diffSha256: createHash('sha256').update(diff).digest('hex') });
   return {
     source: { type: 'ui', connectorId: 'ask-continuation', requestId: key },
     target: { kind: 'turn', sessionId: receipt.input.sessionId },
     envelope: { format: 'json', sourceName: 'Ask result recovery', trusted: false,
-      payload: { requestId: receipt.input.requestId, questions: receipt.input.questions, result: receipt.result } },
+      payload: { requestId: receipt.input.requestId, questions, result: receipt.result } },
     instruction: 'Recover the result of this existing Ask in the original task and session. Read current task state and verify the question, scope and solution revision before consuming this decision. Do not ask it again, create a new task, or replay completed development, tests or deployment. A timeout or invalidation is not approval. Record the existing decision and continue only already-authorized pending work; if scope no longer matches, retain the evidence and report the conflict.',
     options: { asyncReturnSessionId: true, turnIdempotencyKey: key,
       allowChatMessages: chatType === 'group', suppressFinalOutput: true },
