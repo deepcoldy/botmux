@@ -11885,18 +11885,34 @@ async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest
   process.exit(1);
 }
 
-async function readCurrentDashboardHistory(session: SessionData) {
-  if (!session.dutyPrivateTranscript) return [];
+type DashboardHistoryRead = {
+  messages: ReturnType<typeof dashboardHistoryMessages>;
+  /** Non-private notice when the optional dashboard record could not be read. */
+  dashboardError?: string;
+};
+
+async function readCurrentDashboardHistory(session: SessionData): Promise<DashboardHistoryRead> {
+  if (!session.dutyPrivateTranscript) return { messages: [] };
   const dataDir = resolveDataDir();
   let origin: ReturnType<typeof findAuthenticatedAncestorSessionContext>;
   try { origin = findAuthenticatedAncestorSessionContext(dataDir); }
   catch (err) {
-    if (err instanceof SessionMarkerAuthenticationError) return [];
+    if (err instanceof SessionMarkerAuthenticationError) return { messages: [] };
     throw err;
   }
-  if (origin?.sessionId !== session.sessionId) return [];
-  const { readGuidanceTurns } = await import('./services/private-guidance.js');
-  return dashboardHistoryMessages(readGuidanceTurns(dataDir, session));
+  if (origin?.sessionId !== session.sessionId) return { messages: [] };
+  // The dashboard transcript is an optional enrichment layered on top of the
+  // already-fetched Feishu window. A corrupt/unreadable record or an unexpected
+  // shape must degrade to Feishu-only instead of failing the whole history read;
+  // the notice carries no record content.
+  try {
+    const { readGuidanceTurns } = await import('./services/private-guidance.js');
+    const turns = readGuidanceTurns(dataDir, session);
+    if (!Array.isArray(turns)) return { messages: [], dashboardError: '后台记录形状异常，本次仅返回飞书记录' };
+    return { messages: dashboardHistoryMessages(turns) };
+  } catch {
+    return { messages: [], dashboardError: '后台记录读取或解析失败，本次仅返回飞书记录' };
+  }
 }
 
 async function cmdHistory(rest: string[]): Promise<void> {
@@ -12000,7 +12016,11 @@ async function cmdHistory(rest: string[]): Promise<void> {
       // the surfaced `resources` order (same contract as parseEventMessage).
       // Resources carry key+name only — no download here; `botmux quoted <om_id>`
       // fetches any message's full text AND downloads its attachments locally.
-      const dashboard = scopeArg === 'session' ? await readCurrentDashboardHistory(s) : [];
+      const dashboardRead: DashboardHistoryRead = scopeArg === 'session'
+        ? await readCurrentDashboardHistory(s)
+        : { messages: [] };
+      const dashboard = dashboardRead.messages;
+      const dashboardNotice = dashboardRead.dashboardError ? { dashboardError: dashboardRead.dashboardError } : {};
       const window = dashboard.length ? selectSessionHistoryWindow(raw, dashboard, limit) : undefined;
       const { messages, retrieval } = await readHistoryMessages(appId, window?.feishu ?? raw, readOptions, withCardJson, {
         expandMergeForward, resolveMergedCard: resolveMergedCardContent,
@@ -12063,11 +12083,11 @@ async function cmdHistory(rest: string[]): Promise<void> {
           ...decorated.messages.map(message => ({ ...message, source: 'feishu' as const })),
           ...filterDashboardHistory(window.dashboard, readOptions),
         ].sort((a, b) => (Number(a.createTime) || 0) - (Number(b.createTime) || 0));
-        console.log(JSON.stringify({ ...decorated, messages: combined, total: combined.length,
+        console.log(JSON.stringify({ ...decorated, ...dashboardNotice, messages: combined, total: combined.length,
           contextHint: '飞书和后台记录按同一会话的时间顺序返回。dashboard 记录是内部工作依据。引用或转发后台内容须走现有的后台发布或授权代发流程。retrieval 中的消息计数与详情状态仅描述飞书记录。',
         }, null, 2));
       } else {
-        console.log(JSON.stringify(decorated, null, 2));
+        console.log(JSON.stringify({ ...decorated, ...dashboardNotice }, null, 2));
       }
     });
     await runProtectedHostSessionToolRead({ appId, sessionId: sid, chatId: s.chatId, work: read });
