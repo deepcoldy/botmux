@@ -100,6 +100,50 @@ function useRunAsTurn(allowedUsers: string[]) {
   return botConfig;
 }
 describe('session application identity route', () => {
+  it('returns hosted transport instead of an SDK-local tenant token', async () => {
+    vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', larkTransport: {
+      mode: 'hosted', platformUrl: 'https://platform.example', hostedBotId: 'hosted-bound', credentialRef: '/private/credential',
+    } } } as any);
+    const response = await request('bot');
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true, appId: 'cli_bound', mode: 'bot', hosted: true });
+    expect(botToken).not.toHaveBeenCalled();
+  });
+  it('forwards bound hosted API bytes while keeping transport credentials on the host', async () => {
+    vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', larkTransport: { mode: 'hosted' } } } as any);
+    const forward = vi.fn().mockResolvedValue({ status: 201, data: Buffer.from('{"code":0,"data":{"message_id":"om_created"}}'),
+      headers: { 'content-type': 'application/json', 'x-tt-logid': 'fixture-log' } });
+    vi.mocked(bots.getBotClient).mockReturnValue({ httpInstance: { request: forward } } as any);
+    const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/lark-tool-identity`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+      body: JSON.stringify({ mode: 'bot', botRequest: { method: 'POST', path: '/open-apis/im/v1/messages?receive_id_type=chat_id',
+        headers: { 'content-type': 'application/json' }, body: Buffer.from('{"receive_id":"oc_chat"}').toString('base64') } }),
+    });
+    expect(response.status).toBe(200);
+    const result = await response.json();
+    expect(result.botResponse.status).toBe(201);
+    expect(Buffer.from(result.botResponse.body, 'base64').toString()).toContain('om_created');
+    expect(forward).toHaveBeenCalledWith(expect.objectContaining({ method: 'POST',
+      url: 'https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id', data: Buffer.from('{"receive_id":"oc_chat"}') }));
+    expect(botToken).not.toHaveBeenCalled();
+  });
+  it.each(['withheld', 'disabled', 'closed'])('withholds hosted API results after the live session becomes %s during the request', async change => {
+    const cfg: any = { larkAppId: 'cli_bound', larkTransport: { mode: 'hosted' } };
+    vi.mocked(bots.getBot).mockImplementation(() => ({ config: cfg }) as any);
+    const forward = vi.fn().mockImplementation(async () => {
+      if (change === 'withheld') cfg.assistantMode = true;
+      if (change === 'disabled') cfg.larkToolBinding = false;
+      if (change === 'closed') session.session.status = 'closed';
+      return { status: 200, data: Buffer.from('private-result'), headers: {} };
+    });
+    vi.mocked(bots.getBotClient).mockReturnValue({ httpInstance: { request: forward } } as any);
+    const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/lark-tool-identity`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+      body: JSON.stringify({ mode: 'bot', botRequest: { method: 'GET', path: '/open-apis/im/v1/chats', headers: {}, body: '' } }),
+    });
+    expect(response.status).toBe(403);
+    expect(await response.text()).not.toContain('private-result');
+  });
   it.each([
     [{}, undefined, 200], [{ sandboxWithholdBotSecret: true }, true, 403], [{ assistantMode: true }, true, 403],
   ])('keeps loader-derived protected-result credentials separate from explicit withholding: %j', async (extra, expectedWithhold, botStatus) => {

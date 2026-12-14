@@ -902,6 +902,7 @@ import {
 } from './detached-scheduled-identity.js';
 import { noteSenderUnionId } from './platform-credential-source.js';
 import { larkToolBindingPath, readLarkToolBinding } from './lark-tool-binding.js';
+import { validateLarkToolProxyRequest, executeHostedLarkToolRequest } from './lark-tool-proxy.js';
 import { larkBotDocumentDeliveryEnabled } from './lark-document-delivery-policy.js';
 import { LarkDocumentDeliveryStore, documentDigest, nativeDocument, type LarkDocumentRequest } from './lark-document-delivery-store.js';
 import { parseScheduledTurnId, assertScheduledAuthorityCurrent } from './scheduled-turn-provenance.js';
@@ -6552,13 +6553,14 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     || !boundLarkToolRequest(req, params.sessionId, targetLarkAppId, botConfig)) {
     return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' });
   }
-  if (!body || Object.keys(body).some(key => !['mode', 'as', 'policyOnly', 'machineCredential', 'documentRequest', 'documentId'].includes(key)) || !['bot', 'user'].includes(String(body.mode))
+  if (!body || Object.keys(body).some(key => !['mode', 'as', 'policyOnly', 'machineCredential', 'documentRequest', 'documentId', 'botRequest'].includes(key)) || !['bot', 'user'].includes(String(body.mode))
     || body.policyOnly !== undefined && typeof body.policyOnly !== 'boolean'
     || body.machineCredential !== undefined && (body.machineCredential !== true || body.mode !== 'user' || body.policyOnly === true)
     || (body.as !== undefined && (body.mode !== 'user' || typeof body.as !== 'string'))
     || body.documentId !== undefined && (typeof body.documentId !== 'string' || !larkDocumentId(body.documentId))
     || body.documentRequest !== undefined && (body.policyOnly === true || body.machineCredential === true || body.as !== undefined)
-    || body.documentRequest === undefined && rawBody.length > 4096) {
+    || body.botRequest !== undefined && (body.mode !== 'bot' || body.policyOnly !== undefined || body.documentRequest !== undefined || body.documentId !== undefined || body.machineCredential !== undefined || body.as !== undefined)
+    || body.documentRequest === undefined && body.botRequest === undefined && rawBody.length > 4096) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_lark_tool_request' });
   }
   res.setHeader('cache-control', 'no-store');
@@ -6693,11 +6695,13 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     const deadline = documentDeadline!, controller = deadline.controller;
     const current = documentRequestCurrent;
     try {
-      const token = await deadline.wait(() => getBotClient(bot.larkAppId).tokenManager.getTenantAccessToken());
-      if (!current() || typeof token !== 'string' || !token) throw new Error('document_delivery_policy_changed');
+      const hostedClient = bot.larkTransport?.mode === 'hosted' ? getBotClient(bot.larkAppId) : undefined;
+      const token = hostedClient ? undefined : await deadline.wait(() => getBotClient(bot.larkAppId).tokenManager.getTenantAccessToken());
+      if (!current() || !hostedClient && (typeof token !== 'string' || !token)) throw new Error('document_delivery_policy_changed');
       const execute = (value: LarkDocumentRequest) => {
         if (!current()) throw new Error('document_delivery_policy_changed');
-        return deadline.wait(() => executeHostLarkDocument(value, { appId: bot.larkAppId, brand: normalizeBrand(bot.brand), token, signal: controller.signal }));
+        return deadline.wait(() => executeHostLarkDocument(value, { appId: bot.larkAppId, brand: normalizeBrand(bot.brand), token,
+          ...(hostedClient ? { hostedClient, isCurrent: current } : {}), signal: controller.signal }));
       };
       let result: Record<string, unknown>;
       if (request.options['dry-run'] === true || request.options['dry-run'] === 'true') {
@@ -6828,6 +6832,36 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       || cfg.assistantMode === true;
     if (botSecretWithheld(bot)) {
       return jsonRes(res, 403, { ok: false, error: 'lark_tool_bot_identity_withheld' });
+    }
+    if (body.botRequest !== undefined || bot.larkTransport?.mode === 'hosted') {
+      if (bot.larkTransport?.mode !== 'hosted') return jsonRes(res, 409, { ok: false, error: 'lark_tool_transport_changed' });
+      const current = () => {
+        try {
+          const live = getBot(targetLarkAppId!).config;
+          return live.larkTransport?.mode === 'hosted' && live.apiOnly !== true && !botSecretWithheld(live)
+            && boundLarkToolRequest(req, params.sessionId, live.larkAppId, live)
+            && (ds ? findActiveBySessionId(params.sessionId) === ds && ds.session.status === 'active'
+              && ds.larkAppId === live.larkAppId && (validHeadlessSession || !sessionTransportDisabled(ds))
+              : !!backgroundInput && !!detachedScheduled && backgroundContextStillValid(backgroundInput, detachedScheduled)
+                && !sessionTransportDisabled(detachedScheduled));
+        } catch { return false; }
+      };
+      if (!current()) return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' });
+      let botResponse;
+      if (body.botRequest !== undefined) {
+        try { validateLarkToolProxyRequest(body.botRequest); }
+        catch { return jsonRes(res, 400, { ok: false, error: 'invalid_lark_tool_proxy_request' }); }
+        const controller = new AbortController();
+        const onClose = () => { if (!res.writableEnded) controller.abort(); };
+        res.once('close', onClose);
+        try { botResponse = await executeHostedLarkToolRequest(getBotClient(bot.larkAppId), body.botRequest, controller.signal); }
+        catch { return jsonRes(res, 502, { ok: false, error: 'lark_tool_hosted_request_failed' }); }
+        finally { res.removeListener('close', onClose); }
+        if (!current()) return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' });
+      }
+      return jsonRes(res, 200, { ok: true, appId: bot.larkAppId, mode: 'bot', hosted: true,
+        ...(botResponse ? { botResponse } : {}),
+        ...(larkBotDocumentDeliveryEnabled(bot) ? { documentDelivery: documentCurrent(), documentDeliveryRequired: true } : {}) });
     }
     let token: unknown;
     try {
