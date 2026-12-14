@@ -190,6 +190,40 @@ export function diagnoseSubmitFailure(input: SubmitFailureDiagnosisInput): Submi
   return { reason: 'unknown', evidence: 'none' };
 }
 
+/**
+ * Whether OSC 7501 program status already shows that a write made at `sinceMs`
+ * was never taken, so plain PTY output must not count as "the CLI is still
+ * active" for it.
+ *
+ * A CLI whose every accepted input reports `working`/`blocked` (adapter
+ * `programStatusProvesSubmitStart`) keeps repainting while idle: status line
+ * refreshes, cursor/footer redraws and the OSC reports themselves all land as
+ * PTY bytes. On 2026-12-14 a paste swallowed by Antigravity's feedback survey
+ * produced only an `idle` report, yet those repaints held the warning for
+ * ~100s as `still_active` and told the user it was "still processing".
+ *
+ * Only rules out activity when the CLI has proven it reports status this spawn
+ * (a reattached pane that has not reported yet keeps the old behaviour) and is
+ * not still holding a busy report from before the write (type-ahead into a
+ * running turn).
+ */
+export function programStatusRulesOutPtyActivity(state: {
+  /** Adapter declares `programStatusProvesSubmitStart`. */
+  provesSubmitStart: boolean;
+  /** At least one program-status report was accepted this spawn. */
+  reportedThisSpawn: boolean;
+  /** Program status is still holding working/blocked right now. */
+  heldBusyNow: boolean;
+  /** Epoch ms of the latest working/blocked report this spawn; 0 = none. */
+  lastBusyAtMs: number;
+  /** When the submit being checked was written. */
+  sinceMs: number;
+}): boolean {
+  if (!state.provesSubmitStart || !state.reportedThisSpawn) return false;
+  if (state.heldBusyNow) return false;
+  return state.lastBusyAtMs <= state.sinceMs;
+}
+
 /** Worker-side inputs: the backend decides whether a captured screen is even
  *  authoritative. ZMX pane history is not a live view, so its text must never
  *  trip a screen gate (logged-out / menu / parked draft). */

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
 import {
   countAntigravityUserInputMatches,
   findCompletedAntigravityTurnIdsPaired,
@@ -64,6 +65,10 @@ function plannerToolCallRecord(stepIndex: number): string {
     content: '',
     tool_calls: [{ name: 'run_command', args: { CommandLine: '"echo hi"' } }],
   });
+}
+
+function legacyRawHash(text: string): string {
+  return createHash('sha256').update(text.replace(/\r\n?/g, '\n')).digest('hex');
 }
 
 function workerHarness(opts: {
@@ -276,6 +281,76 @@ describe('findCompletedAntigravityTurnIdsPaired', () => {
           { turnId: 'schedule:check:2', submittedText: staticPrompt, minByteOffset: offsetBeforeSecondSubmit },
         ]).completed,
       ]).toEqual(['schedule:check:2']);
+    });
+  });
+
+  it('matches a persisted pre-normalization raw reconcile hash after the hash algorithm changes', () => {
+    withTempWorkspace(dir => {
+      // Private-use citation marker (U+E201) and a semantic ZWJ emoji family.
+      const legacyText = '带引用标记的长消息 👨‍👩‍👧 收尾';
+      // Current raw identity is byte-for-byte the pre-normalization algorithm.
+      expect(hashAntigravitySubmittedText(legacyText))
+        .toBe(legacyRawHash(legacyText));
+      const transcript = writePairedTranscript(dir, [
+        userInputRecord(1, legacyText),
+        plannerDoneRecord(2),
+      ].join('\n') + '\n');
+
+      const legacyHash = legacyRawHash(legacyText);
+      const completed = findCompletedAntigravityTurnIdsPaired(transcript, [
+        { turnId: 'om_legacy', submittedTextSha256: legacyHash },
+      ]).completed;
+      expect([...completed]).toEqual(['om_legacy']);
+    });
+  });
+
+  it('prefers the raw-exact owner over a weak current candidate in a mixed legacy queue', () => {
+    withTempWorkspace(dir => {
+      const legacyText = '相同正文';
+      const transcript = writePairedTranscript(dir, [
+        userInputRecord(1, legacyText),
+        plannerDoneRecord(2),
+      ].join('\n') + '\n');
+      const completed = findCompletedAntigravityTurnIdsPaired(transcript, [
+        { turnId: 'new-current', submittedText: '相同正文' },
+        { turnId: 'old-legacy', submittedTextSha256: legacyRawHash(legacyText) },
+      ]).completed;
+      expect([...completed]).toEqual(['old-legacy']);
+    });
+  });
+
+  it('allows one unambiguous weak candidate but fails closed for a stripped-key collision', () => {
+    withTempWorkspace(dir => {
+      const transcript = writePairedTranscript(dir, [
+        userInputRecord(1, '相同正文'),
+        plannerDoneRecord(2),
+      ].join('\n') + '\n');
+      expect([...findCompletedAntigravityTurnIdsPaired(transcript, [
+        { turnId: 'weak-only', submittedText: '相同正文' },
+      ]).completed]).toEqual(['weak-only']);
+      expect([...findCompletedAntigravityTurnIdsPaired(transcript, [
+        { turnId: 'weak-a', submittedText: '相同正文' },
+        { turnId: 'weak-b', submittedText: '相同正文' },
+      ]).completed]).toEqual([]);
+    });
+  });
+
+  it('counts an unflushed pre-upgrade identical raw text toward skipPriorMatches', () => {
+    withTempWorkspace(dir => {
+      const transcript = join(dir, 'transcript_full.jsonl');
+      writeFileSync(transcript, '{}\n');
+      const h = workerHarness({ markerPath: join(dir, 'marker.json'), transcriptPath: transcript, cliSessionId: 'conv-legacy' });
+      const content = '相同正文';
+      h.setCaptureIdentity('schedule:new');
+      h.queuedTypeAheadTurns.push({
+        turnId: 'schedule:old',
+        antigravityReconcileHint: {
+          textSha256: legacyRawHash(content), sampledTranscriptPath: transcript, minByteOffset: 0,
+        },
+      });
+      const hint = h.rememberSubmittedTurnText('schedule:new', content, undefined, { isTypeAhead: true });
+      expect(hint.textSha256).toBe(legacyRawHash(content));
+      expect(hint.skipPriorMatches).toBe(1);
     });
   });
 
