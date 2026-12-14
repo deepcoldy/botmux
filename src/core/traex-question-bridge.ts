@@ -37,9 +37,11 @@ import {
   traexQuestionSignature,
   traexQuestionState,
   traexQuestionStepAllowed,
+  stepOpensInlineOther,
   traexPendingAsyncQuestionCount,
   type TraexQuestionAnswer,
   type TraexQuestionPage,
+  type TraexQuestionStep,
 } from '../utils/traex-question-page.js';
 
 /** Debounce for kicks from PTY chunks / OSC reports / screen ticks. */
@@ -413,13 +415,14 @@ export class TraexQuestionBridge {
     // Esc would interrupt the turn once the notes are closed), so the page is
     // left as it was found and the next card's option still works.
     let notesOpenedHere = false;
-    // Inline-editor ownership for the destructive rollback Tab. Plain-text
-    // captures cannot tell the native dimmed placeholder ("Type your answer")
-    // from a human who typed those exact words, so an inline editor already open
-    // at the first capture is treated as the human's and never auto-cleared.
-    // Only an editor THIS answer navigated into (closed -> inline) is known to
-    // hold just the native placeholder, so exiting it on failure is safe.
-    let answerStartedInline: boolean | undefined;
+    // Causal inline ownership for the destructive rollback Tab. A plain capture
+    // cannot tell the native dimmed placeholder from a human who typed the same
+    // words, so ownership is derived per transition: an inline observed after a
+    // closed page is ours only if the immediately preceding key targeted the
+    // Other row. An inline already present on the first capture is the human's;
+    // a human opening Other after an unrelated option digit stays unowned.
+    let prevPage: TraexQuestionPage | undefined;
+    let lastStep: TraexQuestionStep | undefined;
     let inlineOwnedHere = false;
     const stop = async (reason: string, kind: NotWrittenKind): Promise<false> => {
       if (notesOpenedHere || inlineOwnedHere) await this.closeOwnNotes(card, answer, notesOpenedHere);
@@ -432,10 +435,16 @@ export class TraexQuestionBridge {
     for (let count = 0; count < maxSteps; count++) {
       const page = await this.freshPage(card);
       if (!('index' in page)) return stop(page.reason, page.kind);
-      if (answerStartedInline === undefined) answerStartedInline = page.otherInline === true;
-      if (page.otherInline && answerStartedInline === false) inlineOwnedHere = true;
+      const isInline = page.otherInline === true;
+      if (!isInline) {
+        inlineOwnedHere = false;
+      } else if (prevPage === undefined) {
+        inlineOwnedHere = false;
+      } else if (!prevPage.otherInline) {
+        inlineOwnedHere = lastStep ? stepOpensInlineOther(lastStep, prevPage) : false;
+      }
       const step = nextTraexQuestionStep(page, answer, {
-        inlineOwned: page.otherInline === true && inlineOwnedHere,
+        inlineOwned: isInline && inlineOwnedHere,
       });
       if (step.kind === 'fail') return stop(step.reason, stepFailureKind(step.reason));
       if (!traexQuestionStepAllowed(page, step)) return stop('input not allowed on this page', 'failed');
@@ -449,6 +458,9 @@ export class TraexQuestionBridge {
       const written = step.kind === 'paste' ? await this.deps.paste(step.text, page) : await this.deps.writeKey(step.key, page);
       if (!written) return stop('the terminal did not take the input', 'failed');
       if (step.kind === 'paste' || (step.kind === 'key' && step.key === 'Tab')) notesOpenedHere = true;
+      // This (page, step) is the transition pair the next capture reflects.
+      prevPage = page;
+      lastStep = step;
       this.deps.log(`TraeX question ${page.index}/${page.total}: entered ${step.kind === 'paste' ? 'note text' : `key ${step.key}`}`);
       const outcome = await this.settle(card, traexQuestionState(page), final);
       if (outcome === 'advanced') {

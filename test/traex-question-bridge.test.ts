@@ -625,6 +625,8 @@ class FakeTraex219Multi {
   submitted: Array<{ kind: 'custom' | 'options'; text?: string; note?: string; ticks: number[] }> = [];
   refusePaste = false;
   gone = false;
+  /** Test hook: simulate a human acting between the bridge's write and capture. */
+  afterWriteKey?: (key: string) => void;
   private readonly labels = ['Caching', 'Metrics', 'Tracing'];
 
   screen(): string {
@@ -714,7 +716,7 @@ function harness219(tui: FakeTraex219Multi) {
       asks.push({ question, signal, answer: resolve, fail: reject });
       signal.addEventListener('abort', () => reject(new Error('aborted')));
     }),
-    writeKey: async key => { tui.key(key); return true; },
+    writeKey: async key => { tui.key(key); tui.afterWriteKey?.(key); return true; },
     paste: async text => { if (tui.refusePaste) return false; tui.paste(text); return true; },
     notify: key => notices.push(key),
     log: m => logs.push(m),
@@ -767,6 +769,33 @@ describe('TraexQuestionBridge 0.219 inline Other overlap regressions', () => {
     expect(h.tui.submitted).toEqual([{ kind: 'custom', text: 'Audit log', ticks: [] }]);
     expect(h.notices).toEqual([]);
     h.bridge.dispose();
+  });
+
+  it('does not attribute a mid-answer human-opened inline to the bridge', async () => {
+    // Caching + Metrics ticked. The bridge legally unticks Caching ('1'); before
+    // the next capture the HUMAN opens Other and types placeholder-identical text.
+    // That inline must stay unowned: the planner fails instead of running the
+    // Tab recovery that would delete the human text.
+    for (const humanText of ['Type your answer', 'Type your answer (optional)']) {
+      const tui = new FakeTraex219Multi();
+      tui.ticks.add(1);
+      tui.ticks.add(2);
+      tui.pointer = 1;
+      tui.mode = 'closed';
+      tui.afterWriteKey = key => {
+        if (key === '1') { tui.mode = 'inline'; tui.pointer = 4; tui.inlineText = humanText; }
+      };
+      const h = harness219(tui);
+      h.bridge.kick();
+      await vi.advanceTimersByTimeAsync(TRAEX_QUESTION_STABLE_MS * 2 + 400);
+      h.asks[0]!.answer(answered([], { customAnswers: ['Audit log'] }));
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(h.tui.inputs, humanText).toEqual(['1']);
+      expect(h.tui.mode, humanText).toBe('inline');
+      expect(h.tui.inlineText, humanText).toBe(humanText);
+      expect(h.tui.submitted, humanText).toEqual([]);
+      h.bridge.dispose();
+    }
   });
 
   it('preserves a human-opened inline editor when option-plus-note fails closed', async () => {

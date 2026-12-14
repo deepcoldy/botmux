@@ -14,6 +14,7 @@ import {
   traexQuestionSignature,
   traexQuestionState,
   traexQuestionStepAllowed,
+  stepOpensInlineOther,
   type TraexQuestionPage,
 } from '../src/utils/traex-question-page.js';
 
@@ -486,6 +487,26 @@ describe('parseTraexQuestionPage on real traecli 0.219.0 screens (issue #5253)',
         .replace('    [ ] 4. Other', '  ❯ [ ] 4. Other'),
     )!;
     expect(nextTraexQuestionStep(dClosed, answer)).toEqual({ kind: 'key', key: 'Tab', final: false });
+  });
+
+  it('attributes a closed->inline transition only to a key targeting Other', () => {
+    // 4 options (3 real + Other). Closed multi page with pointer on option 1.
+    const closed = page('traex-0.219.0-multiselect-160x50.txt');
+    expect(closed.options).toHaveLength(4);
+    const at = (highlighted: number): TraexQuestionPage => ({ ...closed, highlighted });
+    // The Other digit, the wrap Up from row 1, the Down from row 3, and Tab on
+    // the focused Other row open the inline editor.
+    expect(stepOpensInlineOther({ kind: 'key', key: '4', final: false }, at(1))).toBe(true);
+    expect(stepOpensInlineOther({ kind: 'key', key: 'Up', final: false }, at(1))).toBe(true);
+    expect(stepOpensInlineOther({ kind: 'key', key: 'Down', final: false }, at(3))).toBe(true);
+    expect(stepOpensInlineOther({ kind: 'key', key: 'Tab', final: false }, at(4))).toBe(true);
+    // Unrelated option digits / arrows do not target Other (a human opening
+    // inline right after them must stay unowned).
+    expect(stepOpensInlineOther({ kind: 'key', key: '1', final: false }, at(1))).toBe(false);
+    expect(stepOpensInlineOther({ kind: 'key', key: '2', final: false }, at(1))).toBe(false);
+    expect(stepOpensInlineOther({ kind: 'key', key: 'Down', final: false }, at(1))).toBe(false);
+    expect(stepOpensInlineOther({ kind: 'key', key: 'Tab', final: false }, at(1))).toBe(false);
+    expect(stepOpensInlineOther({ kind: 'paste', text: 'x' }, at(4))).toBe(false);
   });
 
   it('maps card results and refuses the inline placeholder as a custom answer', () => {

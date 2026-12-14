@@ -617,6 +617,21 @@ function moveTowards(page: TraexQuestionPage, target: number): TraexQuestionStep
   return { kind: 'key', key: down <= up ? 'Down' : 'Up', final: false };
 }
 
+/** Whether the last key step moved the pointer onto TRAE's own Other row, which
+ *  is what opens the 0.219 inline editor. The bridge uses this to attribute an
+ *  observed closed -> inline transition to its own navigation: a human opening
+ *  Other after an unrelated option digit must stay unowned. */
+export function stepOpensInlineOther(step: TraexQuestionStep, before: TraexQuestionPage): boolean {
+  if (step.kind !== 'key') return false;
+  const other = before.options[before.options.length - 1]!.number;
+  const count = before.options.length;
+  if (/^[1-9]$/.test(step.key)) return Number(step.key) === other;
+  if (step.key === 'Tab') return before.highlighted === other;
+  if (step.key === 'Up') return (before.highlighted === 1 ? count : before.highlighted - 1) === other;
+  if (step.key === 'Down') return (before.highlighted === count ? 1 : before.highlighted + 1) === other;
+  return false;
+}
+
 /** Plain captures cannot distinguish these native placeholders from the same
  * typed text, including immediately before Enter. Callers must fail closed. */
 function asyncQuestionPlaceholder(page: TraexQuestionPage): string | undefined {
