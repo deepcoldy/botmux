@@ -7000,9 +7000,6 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   };
   const originSender = botActorOwner?.openId ?? ownerFallback?.openId ?? turnPrincipal;
   const sender = delegated?.targetOpenId ?? originSender;
-  // BOTMUX_AS changes both the person and the exact inbound message that owns
-  // their hosted grant. Never resolve a steered speaker against the principal's proof.
-  const senderTurnId = botActorOwner || ownerFallback ? fallbackTurnId : choice.speaker?.turnId ?? fallbackTurnId;
   if (!sender) {
     if (typeof logOriginAuthRefusal === 'function') {
       logOriginAuthRefusal(params.sessionId, 'lark_tool_user', 'no_sender', ds);
@@ -7050,6 +7047,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   // A follow-up authorization step must name the same person, or its entry goes to the turn's default speaker.
   const asPrefix = body.as !== undefined ? `BOTMUX_AS=${body.as} ` : '';
   const larkPolicy = boundLarkPlatformPolicy(bot);
+  // BOTMUX_AS changes both the person and the exact inbound message that owns
+  // their hosted grant. Never resolve a steered speaker against the principal's proof.
+  const senderTurnId = botActorOwner || ownerFallback ? fallbackTurnId : choice.speaker?.turnId ?? fallbackTurnId;
   const resolved = await resolveBoundLarkUserCredential({
     bot, openId: sender, sessionId: params.sessionId, turnId: senderTurnId, delegated: !!delegated,
     ...(delegated ? { unionId: delegated.unionId } : {}),
