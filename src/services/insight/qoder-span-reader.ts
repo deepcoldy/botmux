@@ -267,6 +267,12 @@ export function parseQoderInsight(path: string, opts: InsightReaderOptions = {})
   const spans: RawInsightSpan[] = [];
   const pending = new Map<string, RawInsightSpan>();
   const usageByAlias = new Map<string, UsageAccumulator>();
+  // Pins each assistant message identity (mid:/rid: alias) to the turn it was
+  // first observed in. Qoder can persist a queued/pipelined user prompt while
+  // an earlier assistant message is still streaming; its later chunks (tool
+  // calls, final text, final usage) must stay on the original turn instead of
+  // inheriting the newest currentTurn.
+  const turnByAlias = new Map<string, number>();
   let firstEventMs: number | undefined;
   let currentTurn = -1;
   let compactions = 0;
@@ -275,6 +281,16 @@ export function parseQoderInsight(path: string, opts: InsightReaderOptions = {})
   const turnActivityMs: Array<number | undefined> = [];
   const turnContext: TurnContextPoint[] = [];
   const sayBuf: string[][] = [];
+
+  const pinOwnTurn = (aliases: string[]): number => {
+    const pinned = aliases
+      .map(a => turnByAlias.get(a))
+      .filter((v): v is number => v !== undefined);
+    // Aliases that merge onto one message must agree on the earliest owning turn.
+    const own = pinned.length ? Math.min(...pinned) : Math.max(currentTurn, 0);
+    for (const a of aliases) turnByAlias.set(a, own);
+    return own;
+  };
 
   for (const entry of read.entries) {
     if (!entry || typeof entry !== 'object') continue;
@@ -305,18 +321,25 @@ export function parseQoderInsight(path: string, opts: InsightReaderOptions = {})
     }
 
     const isAssistant = entry.type === 'assistant' || entry.message?.role === 'assistant';
+    // Turn this entry's blocks are attributed to. Assistant rows pin to the
+    // message's owning turn (see pinOwnTurn); other rows (tool results) fall
+    // back to the latest turn, though tool_result pairing carries the span's
+    // own turnIndex.
+    let entryTurn = Math.max(currentTurn, 0);
     if (isAssistant) {
-      if (currentTurn >= 0 && ms !== undefined) {
-        turnActivityMs[currentTurn] = Math.max(ms, turnActivityMs[currentTurn] ?? ms);
+      const msg = entry.message;
+      const messageId = typeof msg?.id === 'string' && msg.id.trim() ? `mid:${msg.id.trim()}` : '';
+      const usage = msg?.usage;
+      const rawReqId = usage?.request_id ?? entry.requestId ?? entry.request_id;
+      const requestId = typeof rawReqId === 'string' && rawReqId.trim() ? `rid:${rawReqId.trim()}` : '';
+      const aliases = [messageId, requestId].filter(Boolean);
+      entryTurn = pinOwnTurn(aliases);
+
+      if (ms !== undefined) {
+        turnActivityMs[entryTurn] = Math.max(ms, turnActivityMs[entryTurn] ?? ms);
       }
 
-      const msg = entry.message;
-      const usage = msg?.usage;
       if (usage && typeof usage === 'object') {
-        const messageId = typeof msg?.id === 'string' && msg.id.trim() ? `mid:${msg.id.trim()}` : '';
-        const rawReqId = usage.request_id ?? entry.requestId ?? entry.request_id;
-        const requestId = typeof rawReqId === 'string' && rawReqId.trim() ? `rid:${rawReqId.trim()}` : '';
-        const aliases = [messageId, requestId].filter(Boolean);
         const linked = [...new Set(
           aliases.map(a => usageByAlias.get(a)).filter((v): v is UsageAccumulator => v !== undefined),
         )];
@@ -342,14 +365,14 @@ export function parseQoderInsight(path: string, opts: InsightReaderOptions = {})
         if (model) acc.model = model;
         for (const alias of aliases) usageByAlias.set(alias, acc);
 
-        const point = toContextPoint(currentTurn, acc);
+        const point = toContextPoint(entryTurn, acc);
         if (point) {
           turnContext[point.turnIndex] = { ...(turnContext[point.turnIndex] ?? {}), ...point };
         }
       }
 
       if (entry.isApiErrorMessage !== true && typeof msg?.content === 'string' && msg.content.trim()) {
-        (sayBuf[Math.max(currentTurn, 0)] ??= []).push(msg.content);
+        (sayBuf[entryTurn] ??= []).push(msg.content);
       }
     }
 
@@ -357,7 +380,7 @@ export function parseQoderInsight(path: string, opts: InsightReaderOptions = {})
       if (!block || typeof block !== 'object') continue;
       if (isAssistant && entry.isApiErrorMessage !== true && block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
         // Capture public assistant narration only; never capture `thinking` / private reasoning blocks.
-        (sayBuf[Math.max(currentTurn, 0)] ??= []).push(block.text);
+        (sayBuf[entryTurn] ??= []).push(block.text);
       } else if (block.type === 'tool_use' && typeof block.id === 'string' && block.id.length > 0) {
         const tool = normalizeQoderToolName(block.name);
         const rawInput = block.input ?? block.arguments;
@@ -365,7 +388,7 @@ export function parseQoderInsight(path: string, opts: InsightReaderOptions = {})
         const span: RawInsightSpan = {
           tool,
           phase: phaseForTool(tool),
-          turnIndex: Math.max(currentTurn, 0),
+          turnIndex: entryTurn,
           startMs: ms,
           status: 'running',
           inputSummary: summarizeToolInput(tool, parsedInput),

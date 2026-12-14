@@ -709,6 +709,62 @@ describe('parseQoderInsight & full Qoder CLI Insight pipeline', () => {
     expect(parsed.turnPrompts?.[1]?.text).toBe('Real question two');
   });
 
+  it('pins a streaming assistant message to its starting turn when later chunks land after a queued user prompt', () => {
+    // Pipelined / type-ahead: user B is persisted while assistant message A is
+    // still streaming, so A's later chunks (tool call / final text / usage)
+    // must stay attributed to turn 0 even though currentTurn has advanced to 1.
+    const sid = 'qoder-interleaved-turn-001';
+    writeQoderTranscript(sid, [
+      { type: 'user', timestamp: '2026-12-14T12:00:00.000Z', message: { role: 'user', content: 'Prompt A' } },
+      {
+        type: 'assistant', timestamp: '2026-12-14T12:00:01.000Z',
+        message: { id: 'msg-A', role: 'assistant', model: 'm', content: [{ type: 'text', text: 'A start' }], usage: { input_tokens: 100, output_tokens: 10 } },
+      },
+      { type: 'user', timestamp: '2026-12-14T12:00:02.000Z', message: { role: 'user', content: 'Prompt B (queued)' } },
+      {
+        type: 'assistant', timestamp: '2026-12-14T12:00:03.000Z',
+        message: {
+          id: 'msg-A', role: 'assistant', model: 'm',
+          content: [{ type: 'tool_use', id: 'tu-A-read', name: 'Read', input: { file_path: join(workspaceDir, 'a.ts') } }],
+          usage: { input_tokens: 120, output_tokens: 40 },
+        },
+      },
+      {
+        type: 'user', timestamp: '2026-12-14T12:00:04.000Z',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-A-read', content: 'file body' }] },
+      },
+      {
+        type: 'assistant', timestamp: '2026-12-14T12:00:05.000Z',
+        message: { id: 'msg-A', role: 'assistant', model: 'm', content: [{ type: 'text', text: 'A final' }], usage: { input_tokens: 140, output_tokens: 80 } },
+      },
+      {
+        type: 'assistant', timestamp: '2026-12-14T12:00:06.000Z',
+        message: { id: 'msg-B', role: 'assistant', model: 'm', content: [{ type: 'text', text: 'B answer' }], usage: { input_tokens: 200, output_tokens: 20 } },
+      },
+    ]);
+
+    const parsed = parseQoderInsight(join(qoderConfigDir, 'projects', qoderProjectSlug(workspaceDir), `${sid}.jsonl`));
+
+    const readSpan = parsed.spans.find(s => s.tool === 'Read');
+    expect(readSpan?.turnIndex).toBe(0);
+    expect(readSpan?.durationMs).toBe(1000);
+
+    // A's final merged usage must backfill turn 0 (not stay at the first 100),
+    // and B's usage must own turn 1.
+    expect(parsed.turnContext?.[0]?.inputTokens).toBe(140);
+    expect(parsed.turnContext?.[1]?.inputTokens).toBe(200);
+
+    // Narration stays separated by owning turn.
+    expect(parsed.turnAgentSay?.[0]?.text).toBe('A start\n\nA final');
+    expect(parsed.turnAgentSay?.[1]?.text).toBe('B answer');
+
+    // Activity watermarks follow the pinned turn.
+    const t0 = Date.parse('2026-12-14T12:00:05.000Z');
+    const t1 = Date.parse('2026-12-14T12:00:06.000Z');
+    expect(parsed.turnActivityMs?.[0]).toBe(t0);
+    expect(parsed.turnActivityMs?.[1]).toBe(t1);
+  });
+
   it('handles truncated lines, malformed JSON, missing timestamps, unpaired tool calls, and empty files gracefully', () => {
     // 1. Empty file
     const emptySid = 'qoder-empty-001';
