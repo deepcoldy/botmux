@@ -18,6 +18,7 @@ import {
 import {
   collectClusterOverview,
   formatClusterMetricsPrometheus,
+  summarizeDurableSessions,
 } from '../src/services/durable-cluster-observability.js';
 import {
   durablePrimarySessionProjection,
@@ -536,6 +537,168 @@ describe('durable-session-retention (#2024)', () => {
     });
     expect(wrongOwnerResult.kind).toBe('stale_lease');
     expect(await store.readSession(closed.sessionKey)).toBeDefined();
+
+    store.close();
+  });
+
+  it('fails closed when the authoritative store clock is missing or unreadable instead of deleting on a ahead local clock', async () => {
+    const DAY = 24 * 60 * 60_000;
+    const baseMs = Date.parse('2026-10-01T00:00:00.000Z');
+    // Store clock has advanced only one day (row not eligible by store authority);
+    // the injected local clock is 40 days ahead and would make it eligible.
+    const storeClock = { now: baseMs + DAY };
+    const store = createTempStore(storeClock);
+    const row = makeCanonicalPrimarySession({
+      sessionId: 'clock-authority',
+      status: 'closed',
+      closedAt: new Date(baseMs).toISOString(),
+    });
+    await seedSessionRow(store, row.sessionKey, row.value);
+    const aheadNow = () => baseMs + 40 * DAY;
+
+    // Legacy provider without readStoreTime: real sweep must refuse rather than trust local time.
+    const noStoreTime: DurableCoordinationStore = Object.create(store) as DurableCoordinationStore;
+    (noStoreTime as { readStoreTime?: unknown }).readStoreTime = undefined;
+    const missing = await createDurableSessionRetentionGc({
+      store: noStoreTime,
+      ownerId: 'gc-clock-missing',
+      now: aheadNow,
+    }).sweepOnce();
+    expect(missing.skippedReason).toBe('clock_unavailable');
+    expect(missing.deleted).toBe(0);
+    expect(await store.readSession(row.sessionKey)).toBeDefined();
+
+    // Provider whose readStoreTime rejects transiently: same fail-closed behavior.
+    const throwingStore = Object.assign(Object.create(store), {
+      readStoreTime: async () => { throw new Error('store time rpc unavailable'); },
+    }) as DurableCoordinationStore;
+    const throwing = await createDurableSessionRetentionGc({
+      store: throwingStore,
+      ownerId: 'gc-clock-throw',
+      now: aheadNow,
+    }).sweepOnce();
+    expect(throwing.skippedReason).toBe('clock_unavailable');
+    expect(throwing.deleted).toBe(0);
+    expect(await store.readSession(row.sessionKey)).toBeDefined();
+
+    // Dry-run is non-destructive and may preview using the local clock.
+    const dry = await createDurableSessionRetentionGc({
+      store: noStoreTime,
+      ownerId: 'gc-clock-dry',
+      now: aheadNow,
+    }).sweepOnce({ dryRun: true });
+    expect(dry.dryRun).toBe(true);
+    expect(dry.deleted).toBe(0);
+    expect(await store.readSession(row.sessionKey)).toBeDefined();
+
+    store.close();
+  });
+
+  it('samples the lease clock inside the delete transaction so a lock-wait expiry is honored', async () => {
+    const baseMs = Date.parse('2026-10-01T00:00:00.000Z');
+    const clock = { now: baseMs };
+    const store = createTempStore(clock);
+    const row = makeCanonicalPrimarySession({
+      sessionId: 'lock-wait-clock',
+      status: 'closed',
+      closedAt: new Date(baseMs).toISOString(),
+    });
+    const revision = await seedSessionRow(store, row.sessionKey, row.value);
+    const lease = await store.acquireSessionLease({
+      sessionKey: row.sessionKey,
+      ownerId: 'gc-lockwait',
+      leaseDurationMs: 10_000,
+    });
+    if (lease.kind !== 'acquired') throw new Error('expected lease');
+
+    // Simulate wall-clock passing the 10s lease TTL while BEGIN IMMEDIATE waits
+    // for the write lock (the timestamp must be read after acquiring the lock).
+    const db = (store as unknown as { db: { exec: (sql: string, ...args: unknown[]) => unknown } }).db;
+    const originalExec = db.exec.bind(db);
+    db.exec = (sql: string, ...args: unknown[]) => {
+      if (String(sql).includes('BEGIN IMMEDIATE')) clock.now = baseMs + 11_000;
+      return originalExec(sql, ...args);
+    };
+
+    const result = await store.deleteSession({ lease: lease.lease, expectedRevision: revision });
+    expect(result.kind).toBe('stale_lease');
+    expect(await store.readSession(row.sessionKey)).toBeDefined();
+
+    store.close();
+  });
+
+  it('arms the high-water delete budget on the pass after a dense backlog exhausts the base budget', async () => {
+    const DAY = 24 * 60 * 60_000;
+    const baseMs = Date.parse('2026-10-01T00:00:00.000Z');
+    const clock = { now: baseMs };
+    const store = createTempStore(clock);
+    for (let i = 0; i < 100; i += 1) {
+      const row = makeCanonicalPrimarySession({
+        sessionId: `backlog-${i}`,
+        status: 'closed',
+        closedAt: new Date(baseMs).toISOString(),
+      });
+      await seedSessionRow(store, row.sessionKey, row.value);
+    }
+    clock.now = baseMs + 40 * DAY;
+
+    const opts = { maxDeletesPerPass: 2, highWaterMaxDeletesPerPass: 10 };
+    const pass1 = await createDurableSessionRetentionGc({
+      store, ownerId: 'gc-backlog-1', now: () => clock.now,
+    }).sweepOnce(opts);
+    expect(pass1.deleted).toBe(2);
+    expect(pass1.abortedReason).toBe('budget_exhausted');
+
+    // A fresh GC instance (simulating a later interval) must read the persisted
+    // budget_exhausted signal and arm the high-water budget instead of repeating 2.
+    const pass2 = await createDurableSessionRetentionGc({
+      store, ownerId: 'gc-backlog-2', now: () => clock.now,
+    }).sweepOnce(opts);
+    expect(pass2.deleted).toBe(10);
+    expect(pass2.abortedReason).toBe('budget_exhausted');
+
+    store.close();
+  });
+
+  it('does not report healthy capacity when the session scan is truncated', async () => {
+    const baseMs = Date.parse('2026-10-01T00:00:00.000Z');
+    const clock = { now: baseMs + 40 * 24 * 60 * 60_000 };
+    const store = createTempStore(clock);
+    for (let i = 0; i < 300; i += 1) {
+      const row = makeCanonicalPrimarySession({ sessionId: `trunc-${i}`, status: 'closed' });
+      await seedSessionRow(store, row.sessionKey, row.value);
+    }
+
+    const summary = await summarizeDurableSessions(store, {
+      pageLimit: 50,
+      maxPages: 2,
+      capacityLimit: 10_240,
+    });
+    expect(summary.truncated).toBe(true);
+    expect(summary.capacity?.truncated).toBe(true);
+    expect(summary.capacity?.alertLevel).not.toBe('ok');
+
+    const overview = await collectClusterOverview({
+      coordinationMode: 'primary',
+      localReplicaId: 'pod-a',
+      store,
+      localFallback: {
+        listLocalBots: () => [],
+        listLocalSessions: () => [],
+        sampleHostMetrics: () => ({}),
+      },
+      sessionPageLimit: 50,
+      sessionMaxPages: 2,
+      sessionCapacityLimit: 10_240,
+      now: () => clock.now,
+    });
+    expect(overview.sessions.truncated).toBe(true);
+    expect(overview.sessions.capacity?.alertLevel).toBe('warning');
+    // Prometheus suppresses the partial session/capacity series and instead emits
+    // the generic section-truncated signal, which is the honest alerting path.
+    const prom = formatClusterMetricsPrometheus(overview);
+    expect(prom).toContain('botmux_cluster_section_truncated{section="sessions"} 1');
+    expect(prom).not.toContain('botmux_cluster_durable_sessions_capacity_alert 0');
 
     store.close();
   });

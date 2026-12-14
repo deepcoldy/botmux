@@ -903,11 +903,21 @@ export async function summarizeDurableSessions(
   }
 
   const totalRows = !appFilter ? active + closed + residualShadow + quarantined : undefined;
-  const capacity = totalRows !== undefined
+  let capacity = totalRows !== undefined
     ? evaluateDurableSessionCapacity(totalRows, {
         capacityLimit: options?.capacityLimit ?? DURABLE_SESSION_CAPACITY_DEFAULT_LIMIT,
       })
     : undefined;
+  if (capacity && truncated) {
+    // The scan hit its page budget, so `totalRows` is a lower bound. The true
+    // utilization is >= the reported ratio; never report a healthy `ok` state
+    // when the unseen tail could cross warning/critical. Clamp to at least warning.
+    capacity = {
+      ...capacity,
+      truncated: true,
+      alertLevel: capacity.alertLevel === 'ok' ? 'warning' : capacity.alertLevel,
+    };
+  }
 
   return {
     supported: true,

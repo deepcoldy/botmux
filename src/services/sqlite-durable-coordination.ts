@@ -661,11 +661,14 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
   }
 
   async deleteSession(input: DeleteSessionInput): Promise<DeleteSessionResult> {
-    const now = this.now();
     if (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1) {
       throw new Error('expectedRevision must be a positive safe integer');
     }
     return this.transaction(() => {
+      // Sample the clock AFTER BEGIN IMMEDIATE acquired the write lock: a busy
+      // wait can consume wall-clock time and a lease may expire during it, so a
+      // timestamp captured before the transaction would be stale.
+      const now = this.now();
       if (!this.leaseIsCurrent(input.lease, now)) return { kind: 'stale_lease' as const };
       const row = this.db.prepare(
         'SELECT session_key, revision, value_json, updated_at FROM durable_sessions WHERE session_key = ?',

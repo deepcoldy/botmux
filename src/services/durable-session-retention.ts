@@ -71,6 +71,12 @@ export interface DurableSessionCapacitySnapshot {
   warningRatio: number;
   criticalRatio: number;
   alertLevel: DurableSessionCapacityAlertLevel;
+  /**
+   * True when `totalRows` is only a partial lower bound because the scan hit its
+   * page budget before reaching the last row. `alertLevel` is then clamped away
+   * from `ok` since the unseen tail could cross a threshold.
+   */
+  truncated?: boolean;
 }
 
 export interface DurableSessionCapacitySample {
@@ -115,7 +121,7 @@ export interface DurableSessionGcCheckpointState {
 
 export interface DurableSessionRetentionSweepResult {
   supported: boolean;
-  skippedReason?: 'occupied' | 'unsupported';
+  skippedReason?: 'occupied' | 'unsupported' | 'clock_unavailable';
   dryRun: boolean;
   observedAt: number;
   completedAt: number;
@@ -540,15 +546,29 @@ export function createDurableSessionRetentionGc(
   };
 
   async function authoritativeNow(): Promise<number> {
-    if (typeof input.store.readStoreTime === 'function') {
-      try {
-        const ts = await input.store.readStoreTime();
-        if (Number.isSafeInteger(ts) && ts >= 0) return ts;
-      } catch {
-        // Fall back to local/injected clock if store time read fails transiently.
-      }
-    }
+    const storeTime = await readStoreClock();
+    if (storeTime !== undefined) return storeTime;
+    // Fall back to local/injected clock only for non-destructive timing such as
+    // lease renewal telemetry. Retention eligibility is gated on store time in
+    // sweepOnce() so an ahead local clock can never cause an early delete.
     return Math.floor(fallbackNow());
+  }
+
+  /**
+   * Returns the store-authoritative clock. Rows' `updatedAt` is written with the
+   * store clock, so retention must be judged against that same clock. `undefined`
+   * means the store exposes no readable time (legacy provider) or the read failed;
+   * the caller treats that as "not safe to delete" rather than trusting local time.
+   */
+  async function readStoreClock(): Promise<number | undefined> {
+    if (typeof input.store.readStoreTime !== 'function') return undefined;
+    try {
+      const ts = await input.store.readStoreTime();
+      if (Number.isSafeInteger(ts) && ts >= 0) return ts;
+    } catch {
+      // Transient provider/store time failure: caller fails closed.
+    }
+    return undefined;
   }
 
   async function sweepOnce(
@@ -573,6 +593,33 @@ export function createDurableSessionRetentionGc(
         dryRun,
         observedAt,
         completedAt: observedAt,
+        scannedRows: 0,
+        eligibleRows: 0,
+        deleted: 0,
+        deletedByCategory: { closed: 0, residualShadow: 0, quarantined: 0 },
+        skippedOccupied: 0,
+        skippedRefreshed: 0,
+        skippedConflict: 0,
+        errors: 0,
+        wrapped: false,
+      };
+    }
+
+    // Retention eligibility is a destructive decision and must be judged against
+    // the same store clock that stamped `updatedAt`. If that clock is unreadable
+    // (legacy provider without readStoreTime, or a transient read failure), fail
+    // closed for real sweeps instead of trusting a local clock that may be ahead.
+    // Dry-run is non-destructive and may preview with the local/injected clock.
+    const storeClock = await readStoreClock();
+    const decisionNow = storeClock ?? Math.floor(fallbackNow());
+    if (!dryRun && storeClock === undefined) {
+      input.onWarn?.('durable session GC skipped: store clock unavailable; refusing to delete against a local clock');
+      return {
+        supported: true,
+        skippedReason: 'clock_unavailable',
+        dryRun,
+        observedAt: decisionNow,
+        completedAt: decisionNow,
         scannedRows: 0,
         eligibleRows: 0,
         deleted: 0,
@@ -655,10 +702,16 @@ export function createDurableSessionRetentionGc(
       const startCursor = forceWrap ? null : (existingState?.afterSessionKey ?? null);
       const startedFromBeginning = startCursor === null;
 
-      // Raise delete budget when the previous full observation already crossed warning threshold.
+      // Raise delete budget when the previous full observation crossed warning
+      // threshold, OR the previous pass was stopped by its delete budget: a dense
+      // eligible backlog aborts before a full scan records totalRowsObserved, so
+      // without the budget_exhausted signal the high-water budget would never arm.
       const prevRows = existingState?.lastSweep?.totalRowsObserved ?? 0;
       const prevCap = evaluateDurableSessionCapacity(prevRows, policy);
-      let effectiveMaxDeletes = prevCap.alertLevel !== 'ok' ? highWaterMaxDeletes : baseMaxDeletes;
+      const prevBudgetExhausted = existingState?.lastSweep?.abortedReason === 'budget_exhausted';
+      let effectiveMaxDeletes = (prevCap.alertLevel !== 'ok' || prevBudgetExhausted)
+        ? highWaterMaxDeletes
+        : baseMaxDeletes;
 
       let cursor: string | undefined = startCursor ?? undefined;
       let lastVisitedKey: string | null = startCursor;
@@ -700,7 +753,7 @@ export function createDurableSessionRetentionGc(
             effectiveMaxDeletes = highWaterMaxDeletes;
           }
 
-          const checkTs = await authoritativeNow();
+          const checkTs = decisionNow;
           const initialClass = classifyDurableSessionForRetention(row, checkTs, policy);
           if (!dryRun && initialClass.eligible && deleteAttempts >= effectiveMaxDeletes) {
             abortedReason = 'budget_exhausted';
@@ -747,7 +800,7 @@ export function createDurableSessionRetentionGc(
               skippedRefreshed += 1;
               continue;
             }
-            const verifyTs = await authoritativeNow();
+            const verifyTs = decisionNow;
             const freshClass = classifyDurableSessionForRetention(fresh, verifyTs, policy);
             if (!freshClass.eligible) {
               skippedRefreshed += 1;
