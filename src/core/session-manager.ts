@@ -23,6 +23,7 @@ import { existsSync, statSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { normalizeImageAttachment, imageSequenceHint } from './attachment-image-format.js';
 import { randomUUID } from 'node:crypto';
+import { resolveScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID, privateScheduleExecutionAnchor } from './schedule-result-targets.js';
 import { recordReceiverServiceBirthEvent } from '../services/run-birth-authorization.js';
 import { creatorFactsFromTrustedCaller } from '../services/creator-birth.js';
 import { recordScheduledSessionRun } from './scheduled-send.js';
@@ -1146,7 +1147,8 @@ export function renderProjectGroupModeBlock(
 
 /**
  * 管家群里唯一常驻的一行：只有「开了管家的 bot × 它的管家群」才有，别的 bot、别的群一律空。
- * 规则正文不常驻，由 `botmux board guide` 按需输出。零注入的会话在更早处整体返回，不走到这里。
+ * 规则正文不常驻，由 `botmux board guide` 按需输出。零注入的首轮/续轮虽然在构造块时
+ * 提前整体返回，仍经 {@link buildZeroInjectionPromptText} 保留这一行（零注入的唯一例外）。
  */
 export function renderStewardContextBlock(larkAppId: string | undefined, chatId: string | undefined): string {
   if (!larkAppId || !chatId) return '';
@@ -1157,6 +1159,24 @@ export function renderStewardContextBlock(larkAppId: string | undefined, chatId:
   } catch {
     return '';
   }
+}
+
+/**
+ * 构造零注入输入。零注入契约是「除用户原文/附件外什么都不注入」，唯一放行的是
+ * {@link renderStewardContextBlock} 那一行管家身份指针：仅当它非空（该 bot 开启
+ * steward 且当前会话所在群正是它的管家群）时前置到正文之前；其余所有情形逐字等于
+ * {@link buildZeroPromptInput} 的结果——非管家 bot、管家 bot 在非管家群（普通群/私聊/
+ * 任务群）以及任何未配置 steward 的场景都保持绝对零注入。
+ */
+function buildZeroInjectionPromptText(
+  larkAppId: string | undefined,
+  chatId: string | undefined,
+  content: string,
+  attachments?: LarkAttachment[],
+): string {
+  const zeroInput = buildZeroPromptInput(content, attachments);
+  const stewardHint = renderStewardContextBlock(larkAppId, chatId);
+  return stewardHint ? `${stewardHint}\n\n${zeroInput}` : zeroInput;
 }
 
 export type SuperAgentContextBlockProvider = (input: {
@@ -1777,7 +1797,15 @@ function buildNewTopicBlocks(
   hookMode = false,
 ): Array<{ key: NewTopicBlockKey; text: string }> {
   if (zeroPromptInjectionForBot(opts?.larkAppId, cliId, opts?.promptInjection)) {
-    return [{ key: 'userMessage', text: buildZeroPromptInput([userMessage, ...(followUps ?? [])].join('\n\n'), attachments) }];
+    return [{
+      key: 'userMessage',
+      text: buildZeroInjectionPromptText(
+        opts?.larkAppId,
+        opts?.chatId,
+        [userMessage, ...(followUps ?? [])].join('\n\n'),
+        attachments,
+      ),
+    }];
   }
   const effectiveCliId = cliId === 'dsh' && opts?.larkAppId
     ? (() => { try { return resolveEffectiveCliId(cliId, getBot(opts.larkAppId!).config.dshRuntime); } catch { return cliId; } })()
@@ -2419,7 +2447,10 @@ function buildFollowUpBlocks(
   hookMode = false,
 ): Array<{ key: FollowUpBlockKey; text: string }> {
   if (zeroPromptInjectionForBot(opts?.larkAppId, opts?.cliId, opts?.promptInjection)) {
-    return [{ key: 'userMessage', text: buildZeroPromptInput(content, opts?.attachments) }];
+    return [{
+      key: 'userMessage',
+      text: buildZeroInjectionPromptText(opts?.larkAppId, opts?.chatId, content, opts?.attachments),
+    }];
   }
   const blocks: Array<{ key: FollowUpBlockKey; text: string }> = [];
   const session = sessionStore.getSession(sessionId);
@@ -5987,6 +6018,14 @@ export async function executeScheduledTask(
     ) => boolean | void | Promise<boolean | void>;
   },
 ): Promise<'dispatched' | 'deferred' | void> {
+  const privateDelivery = isSchedulePrivateDelivery(task.resultDelivery);
+  if (privateDelivery) {
+    if (task.executionPosition === 'topic') throw new Error('schedule_private_topic_unsupported');
+    // A private result task runs in its own virtual conversation; it never
+    // borrows any recipient's history or the former execution group's context.
+    task = { ...task, chatId: SCHEDULE_PRIVATE_CHAT_ID, chatIds: undefined,
+      chatType: 'p2p', rootMessageId: undefined, scope: 'chat', followActive: undefined };
+  }
   // Resolve which bot to use — prefer the task's original bot so replies come from
   // the same account the user set up the schedule with.
   const allBots = getAllBots();
@@ -6049,7 +6088,7 @@ export async function executeScheduledTask(
     chatType?: 'group' | 'p2p';
     refusal?: string;
   }> => {
-    if (!assistantMultiUserGroupsOff(larkAppId)
+    if (privateDelivery || !assistantMultiUserGroupsOff(larkAppId)
       || (target.chatType === 'p2p' && target.creatorChatId === target.chatId)) return {};
     try {
       const facts = await larkClient.getChatRoutingFacts(larkAppId, target.chatId);
@@ -6092,6 +6131,8 @@ export async function executeScheduledTask(
   // Every fire gets a stable identity before it enters a worker queue. Besides
   // silent-output suppression, this identifies the exact shared-topic reply target.
   const scheduledTurnId = runtime?.turnId ?? `schedule:${task.id}:${randomUUID()}`;
+  let resultDelivery = await resolveScheduleResultDelivery(task.resultDelivery, larkAppId,
+    larkClient.resolveAllowedUsersWithMap);
   // 成员/路由查询之后、任何可见通知之前的轻量暂停/撤销 fence；完整身份检查仍在实际投递前执行。
   await runtime?.assertExecutionCurrent?.(task, scheduledTurnId);
   // 接收端服务出生事件：每个 fire 用稳定 turn id 记录 scheduler 服务身份，
@@ -6100,8 +6141,10 @@ export async function executeScheduledTask(
 
   // Prefer the explicit three-state position, with scope/deliver fallbacks for
   // schedules persisted by older versions.
-  const executionPosition = resolveScheduledTaskExecutionPosition(task);
-  const scope = resolveScheduledTaskScope(task);
+  const executionPosition = privateDelivery
+    ? task.executionPosition ?? task.resultDelivery?.position ?? 'top-level'
+    : resolveScheduledTaskExecutionPosition(task);
+  const scope = privateDelivery ? 'chat' : resolveScheduledTaskScope(task);
 
   // Silent execution posts no "🕐 task started" banner / creator notice.
   // A silent fresh-topic run receives a durable virtual anchor below; its real
@@ -6256,6 +6299,11 @@ export async function executeScheduledTask(
       })
     : rawTopicTitle;
 
+  if (privateDelivery && resultDelivery) resultDelivery = { ...resultDelivery,
+    position: executionPosition as 'top-level' | 'new-topic' | 'task',
+    ...(topicTitle ? { topicTitle } : {}),
+  };
+
   // Decide where to route the "🕐 task started" notification and where the
   // session conversation lands.
   //
@@ -6276,7 +6324,10 @@ export async function executeScheduledTask(
   let isContinuation = false;
   let sharedTopicRootId: string | undefined;
 
-  if (executionPosition === 'new-topic') {
+  if (privateDelivery) {
+    anchor = privateScheduleExecutionAnchor(task.id, executionPosition, scheduledTurnId);
+    isContinuation = executionPosition !== 'new-topic' && !!activeSessions.get(sessionKey(anchor, larkAppId));
+  } else if (executionPosition === 'new-topic') {
     if (silent) {
       anchor = `schedule-run:${task.id}:${scheduledTurnId.slice(scheduledTurnId.lastIndexOf(':') + 1)}`;
       isContinuation = false;
@@ -6641,7 +6692,7 @@ export async function executeScheduledTask(
         markSessionActivity(existing);
         if (runtime?.runId) {
           recordScheduledSessionRun(existing.session, { taskId: task.id, runId: runtime.runId, turnId: scheduledTurnId,
-            requesterSubjectId: scheduledTrustedCaller?.requestUserOpenId, silent, trigger: runtime.trigger });
+            requesterSubjectId: scheduledTrustedCaller?.requestUserOpenId, silent, resultDelivery, trigger: runtime.trigger });
           sessionStore.updateSession(existing.session);
         }
         ensureSessionWhiteboard(existing);
@@ -6739,9 +6790,9 @@ export async function executeScheduledTask(
     // chatId-as-seed for audit (sessionAnchorId() returns chatId via scope). If a
     // formerly chat-scope task was redirected into a converted topic chat, promote
     // the runtime session to thread-scope so follow-up replies stay in-thread.
-    const deferredFreshTopic = silent
+    const deferredFreshTopic = !privateDelivery && silent
       && (executionPosition === 'new-topic' || executionPosition === 'task');
-    const runtimeScope: 'thread' | 'chat' = deferredFreshTopic
+    const runtimeScope: 'thread' | 'chat' = privateDelivery ? 'chat' : deferredFreshTopic
       ? 'chat'
       : scope === 'chat' && anchor !== task.chatId ? 'thread' : scope;
     // 个人助理模式：定时会话归 chat 的主人（私聊 = 建任务的人），cwd 固定在主人的 work/；
@@ -6751,13 +6802,14 @@ export async function executeScheduledTask(
     if (assistantSpawn.kind === 'unclaimed') {
       throw new Error(`assistant mode: chat ${task.chatId} has no assistant owner; scheduled run refused`);
     }
-    const session = sessionStore.createSession(task.chatId, anchor, `${t('schedule.title_prefix', undefined, localeForBot(larkAppId))} ${task.name}`, task.chatType === 'p2p' ? 'p2p' : 'group', undefined, { source: 'schedule', creatorFacts: { receiverBot: larkAppId, kind: 'connector/service', stableId: 'botmux:scheduler', source: 'service', evidenceId: `schedule:${task.id}:${runtime?.runId ?? scheduledTurnId}` } });
+    const executionChatId = privateDelivery ? anchor : task.chatId;
+    const session = sessionStore.createSession(executionChatId, anchor, `${t('schedule.title_prefix', undefined, localeForBot(larkAppId))} ${task.name}`, task.chatType === 'p2p' ? 'p2p' : 'group', undefined, { source: 'schedule', creatorFacts: { receiverBot: larkAppId, kind: 'connector/service', stableId: 'botmux:scheduler', source: 'service', evidenceId: `schedule:${task.id}:${runtime?.runId ?? scheduledTurnId}` } });
     if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
     const now = Date.now();
     session.larkAppId = larkAppId;
     session.scope = runtimeScope;
     if (runtime?.runId) recordScheduledSessionRun(session, { taskId: task.id, runId: runtime.runId, turnId: scheduledTurnId,
-      requesterSubjectId: scheduledTrustedCaller?.requestUserOpenId, silent, trigger: runtime.trigger });
+      requesterSubjectId: scheduledTrustedCaller?.requestUserOpenId, silent, resultDelivery, trigger: runtime.trigger });
     if (scheduledTrustedCaller) {
       // A fresh scheduled session is owned by the authenticated task creator.
       // Persist both ids so an in-turn `botmux schedule add` can create a child
@@ -6790,7 +6842,7 @@ export async function executeScheduledTask(
       workerPort: null,
       workerToken: null,
       larkAppId,
-      chatId: task.chatId,
+      chatId: executionChatId,
       chatType: task.chatType === 'p2p' ? 'p2p' : 'group',
       scope: runtimeScope,
       spawnedAt: sessionCreatedAtMs(session),
@@ -7465,7 +7517,7 @@ export async function launchInternalTaskSession(input: InternalTaskSessionLaunch
     const dispatchToken = randomUUID();
     if (!sessionStore.claimInternalTaskSessionStart(session.sessionId, dispatchToken, authority)) return { sessionId: session.sessionId, state: 'uncertain', reason: 'internal_dispatch_already_claimed' };
     if (!setActiveSessionIfActive(activeSessions, key, ds)) return { sessionId: session.sessionId, state: 'uncertain', reason: 'internal_active_registration_lost' };
-    const payload: CliTurnPayload = { content: buildZeroPromptInput(input.prompt, input.attachments), attachments: input.attachments,
+    const payload: CliTurnPayload = { content: buildZeroInjectionPromptText(input.larkAppId, input.chatId, input.prompt, input.attachments), attachments: input.attachments,
       trustedCaller: { requestLarkAppId: input.larkAppId, senderType: 'bot' } };
     // Keep the real sender a bot even with same-host authority. The dedicated
     // authority binding, not an invented human sender, is the credential source.

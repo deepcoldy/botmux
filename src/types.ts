@@ -779,6 +779,8 @@ export interface Session {
     turnId: string;
     requesterSubjectId?: string;
     silent?: boolean;
+    /** App-scoped output recipients frozen by the host for this exact run. */
+    resultDelivery?: import('./core/schedule-result-targets.js').ScheduleResultDelivery;
     /** Missing on pre-trigger-ledger rows; dispatch backfills it from the host execution log. */
     trigger?: 'scheduler' | 'dashboard' | 'message';
     /** Host proof that this is an ordinary-recovery continuation, not another automatic tick. */
@@ -786,6 +788,8 @@ export interface Session {
   };
   /** Overlapping runs plus every still-outstanding input binding. Settled history is capped separately. */
   scheduledRuns?: Record<string, NonNullable<Session['scheduledRun']>>;
+  /** Missing old result routes must never downgrade to an unselected group. */
+  scheduledResultRouting?: true;
   /** Turn ids whose exact run binding must survive the settled-history cap until terminal/rejection. */
   scheduledRunOutstanding?: Record<string, true>;
   /** Dedicated VC meeting consumer session identity. These sessions share the
@@ -2187,6 +2191,7 @@ export interface ScheduledTaskDeferredContext {
   model?: string;
   reasoningEffort?: ScheduledTask['reasoningEffort'];
   silent?: boolean;
+  resultDelivery?: import('./core/schedule-result-targets.js').ScheduleResultDelivery;
   deliver?: ScheduledTask['deliver'];
   followActive?: boolean;
 }
@@ -2447,6 +2452,8 @@ export interface ScheduledTask {
    *  and fresh-topic schedules; a silent fresh topic is created lazily by the
    *  first successful `botmux send`. */
   silent?: boolean;
+  /** Explicit result destinations. Absent retains the execution conversation's reply route. */
+  resultDelivery?: import('./core/schedule-result-targets.js').ScheduleResultDelivery;
   /** `--follow-active`: resolve the target topic at fire time instead of
    *  pinning one at creation. `rootMessageId` records the last landing point
    *  (the creation topic until the first fire). Each fire: (1) that topic is

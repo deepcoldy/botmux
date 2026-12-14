@@ -94,6 +94,16 @@ describe.skipIf(process.platform !== 'linux')('registered scheduled identity', (
     h.ds.managedTurnOrigin.turnId = turn; h.ds.managedTurnOrigin.callerOpenId = 'ou_other';
     expect(registerScheduledBackgroundExecution(input())).toBeNull();
   });
+  it.each(['task', 'new-topic'] as const)('registers background identity for the exact personal %s execution', position => {
+    h.store.updateTask(app, 'abcd1234', (task: any) => ({ ...task, chatId: 'schedule-private',
+      executionPosition: position, resultDelivery: { users: ['ou_recipient'], chats: [] } }));
+    const chatId = position === 'new-topic'
+      ? 'schedule-private:abcd1234:12345678-1234-1234-1234-123456789abc' : 'schedule-private:abcd1234';
+    h.ds.chatId = h.session.chatId = chatId;
+    expect(registerScheduledBackgroundExecution(input())).not.toBeNull();
+    h.ds.chatId = h.session.chatId = 'schedule-private:other001';
+    expect(registerScheduledBackgroundExecution(input())).toBeNull();
+  });
   it('refuses persistent engine roots and a process already present before the turn', () => {
     expect(registerScheduledBackgroundExecution({ ...input(), peer: { pid: process.pid,
       procStart: readProcessStartIdentity(process.pid)! } })).toBeNull();

@@ -18,7 +18,7 @@ import type { BytedcliFrozenAuthority } from './bytedcli-executor.js';
 import { isBytedcliWriteLike, applyBytedcliOperationDeclarations, BytedcliOperationPolicyError, type BytedcliOperation } from './bytedcli-operation-policy.js';
 import type { BytedcliExecErrorCode } from '../cli/bytedcli-exec-protocol.js';
 import type { DaemonSession } from './types.js';
-import {effectiveScheduleChatIds} from '../services/schedule-store.js';
+import { scheduledTaskExecutionChatMatches } from './schedule-execution-target.js';
 import {isAutoCompletedSchedule} from '../services/schedule-until-done.js';
 import {isManualScheduledTurn} from './scheduled-turn-provenance.js';
 import type { RequestOwnedIdentityQueryOptions } from '../im/lark/identity-cache.js';
@@ -153,12 +153,12 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
     catch { return false; }
     if(operation.effect==='read' && !needsActor){
       if(!current || current.task.id!==taskId || (current.task.larkAppId && current.task.larkAppId!==ds.larkAppId))return false;
-      try{if(!effectiveScheduleChatIds(current.task).includes(ds.chatId))return false;}catch{return false;}
+      if(!scheduledTaskExecutionChatMatches(current.task,ds.chatId,identityTurn,ds.session))return false;
       if(current.task.enabled===false && !((current.state==='completed'&&isAutoCompletedSchedule(current.task))
         ||(current.state==='paused'&&isManualScheduledTurn(current.task,identityTurn))))return false;
       return true;
     }
-    const admission = authorizeScheduledTurn({turnId:identityTurn, sessionLarkAppId:ds.larkAppId,sessionChatId:ds.chatId,
+    const admission = authorizeScheduledTurn({turnId:identityTurn, sessionLarkAppId:ds.larkAppId,sessionChatId:ds.chatId,executionSession:ds.session,
       loadTask:()=>current?.task,isOwnerAllowed:(_app,id)=>deps.canTalk(ds,id),
       isScheduledTurnLive:()=>currentTurnPeerAttestationStable(proof,input)});
     return !('error' in admission);

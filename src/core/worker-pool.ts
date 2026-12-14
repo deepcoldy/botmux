@@ -164,6 +164,7 @@ import {
   STARTING_CARD_HEALTH_DELAY_MS,
 } from './starting-card-health.js';
 import { privateReplyEnabled } from './private-reply.js';
+import { scheduledResultDeliveryForTurn } from './schedule-result-delivery.js';
 import { GoalStatusCardController, goalStatusCardOrigin } from './goal-status-card.js';
 import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from './task-progress-display.js';
 import { taskProgressDigest } from '../services/session-task-progress.js';
@@ -1999,6 +2000,9 @@ export interface WorkerSessionReplyOptions {
   /** Per-delivery lookup cache, shared only across this send pipeline. */
   topicMessageLookup?: TopicMessageLookup;
   uuid?: string;
+  /** Scheduled fan-out receipts distinguish an actual final from notices/progress.
+   * Daemon replies default to auxiliary; deliverFinalOutput opts in explicitly. */
+  responseKind?: import('../services/turn-send-ledger.js').TurnSendKind;
   quoteMessageId?: string;
   beforeQuoteFallback?: () => void | Promise<void>;
   /** Do not fan meeting-derived content out through user-configured outbound
@@ -3178,7 +3182,7 @@ export function isResumeRecoveryPlaceholder(ds: DaemonSession): boolean {
 export function streamingCardDisabled(ds: DaemonSession, turnId?: string): boolean {
   if (dutyStreamingCardSuppressed(ds, turnId)) return true;
   if (isSilentMessageListenerSession(ds.session)) return true;
-  if (privateReplyEnabled(ds.session)) return true;
+  if (privateReplyEnabled(ds.session, turnId ?? ds.currentTurnId)) return true;
   if (isDocNativeSession(ds) || handoffCardBlocksStreaming(ds, turnId)) return true;
   if (ds.streamingCardForced) return false;
   try {
@@ -7983,6 +7987,7 @@ export function managedAuxUiSuppressedFor(
     return true;
   }
   if (isSilentScheduledTurn(ds, turnId)) return true;
+  if (scheduledResultDeliveryForTurn(ds.session, turnId)) return true;
   if (isMeetingDrivenTurn(ds, turnId, dispatchAttempt)) return true;
   const armedThrough = turnId ? ds.suppressedFinalOutputTurns?.get(turnId) : undefined;
   return dispatchAttempt !== undefined
@@ -9995,6 +10000,7 @@ export async function postTurnStartingCard(
   sessionReply: (rootId: string, content: string, msgType?: string, larkAppId?: string, turnId?: string, opts?: WorkerSessionReplyOptions) => Promise<string>,
   turnId: string,
 ): Promise<boolean> {
+  if (scheduledResultDeliveryForTurn(ds.session, turnId)) return false;
   if (!ds.streamCardPending || ds.streamCardPendingTurnId !== turnId) return false;
   if (remoteRetirementAdmissionPhase(ds)) return false;
   if (ds.session.status !== 'active'
@@ -10638,7 +10644,7 @@ export async function postFreshStreamingCard(
   if (isSessionTransferring(ds)) return false;
   if (isDocNativeSession(ds)) return false;
   if (isSilentMessageListenerSession(ds.session)) return false;
-  if (privateReplyEnabled(ds.session)) return false;
+  if (privateReplyEnabled(ds.session, ds.currentTurnId)) return false;
   if (!workerHasInitialized(ds)) return false;
   if (remoteRetirementAdmissionPhase(ds)) return false;
   if (!retainsLarkStreamingCardTransport(ds)) return false;
@@ -30737,6 +30743,7 @@ function setupWorkerHandlers(
     // → updateMessage would still dial Feishu). Dashboard/web-terminal state is
     // still updated before these guards, so the terminal view is unaffected.
     if (!larkTransportEnabled({ chatId: ds.chatId, apiOnly: getBot(ds.larkAppId).config.apiOnly })) return true;
+    if (!opts?.allowExplicitScheduledFinal && scheduledResultDeliveryForTurn(ds.session, turnId)) return true;
     // An explicit protected final is the receipt-only equivalent of `botmux
     // send`, not automatic terminal UI. Silent fixed-topic/chat runs may deliver
     // it; an unmaterialized deferred topic must never degrade to a top-level post.
@@ -44345,6 +44352,7 @@ function deliverFinalOutput(
     turnId?: string,
     opts?: Omit<WorkerSessionReplyOptions, 'sourceSessionId'>,
   ) => {
+    opts = { ...opts, responseKind: 'final' };
     content = prepareLocalAddressContent(content, msgType ?? 'interactive',
       localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir));
     if (!isStillOwned() || ds.session.status === 'closed') {

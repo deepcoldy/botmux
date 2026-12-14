@@ -9723,6 +9723,53 @@ describe('schedule dedicated task execution position', () => {
 });
 
 describe('POST /api/schedules execution position', () => {
+  describe('personal schedule API', () => {
+    afterEach(() => {
+      vi.mocked(scheduler.addTask).mockRestore();
+      vi.mocked(larkClient.resolveAllowedUsersWithMap).mockRestore();
+    });
+    it('returns personal recipients after creating a task without a group binding', async () => {
+      setLarkAppId('cli_schedule_test');
+      vi.spyOn(larkClient, 'resolveAllowedUsersWithMap').mockResolvedValue({
+        map: new Map([['alice@example.com', 'ou_alice'], ['ou_bob', 'ou_bob']]),
+        resolved: ['ou_alice', 'ou_bob'],
+      } as any);
+      vi.spyOn(scheduler, 'addTask').mockImplementation((params: any) => ({
+        ...params, id: 'abcdef12', parsed: { kind: 'interval', minutes: 30, display: 'every 30m' },
+        enabled: true, createdAt: new Date().toISOString(), deliver: 'origin',
+      }));
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/schedules`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'Personal report', schedule: 'every 30m', prompt: 'Generate report',
+          workingDir: process.cwd(), executionPosition: 'task',
+          resultDelivery: { users: ['alice@example.com', 'ou_bob'], chats: [] } }),
+      });
+      expect(res.status).toBe(200);
+      const created = (await res.json()).task;
+      expect(created).toMatchObject({ chatId: 'schedule-private', executionPosition: 'task',
+        resultDelivery: { users: ['alice@example.com', 'ou_bob'], chats: [] } });
+      expect(created.feishuChatLink).toBeFalsy();
+    });
+
+    it('refuses personal creation before saving when a recipient cannot be resolved by the selected bot', async () => {
+      setLarkAppId('cli_schedule_test');
+      vi.spyOn(larkClient, 'resolveAllowedUsersWithMap').mockResolvedValue({ map: new Map(), resolved: [] } as any);
+      const addSpy = vi.spyOn(scheduler, 'addTask');
+      addSpy.mockClear();
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/schedules`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'Personal report', schedule: 'every 30m', prompt: 'Generate report',
+          workingDir: process.cwd(), resultDelivery: { users: ['ou_unresolved'], chats: [] } }),
+      });
+      expect(res.status).toBe(400);
+      expect((await res.json()).error).toBe('schedule_result_user_unresolved');
+      expect(addSpy).not.toHaveBeenCalled();
+    });
+
+  });
+
   it('returns protected precondition values to management across create, keep, pause, replace, resume, and clear', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-schedule-precondition-'));
     const previousDataDir = config.session.dataDir;
