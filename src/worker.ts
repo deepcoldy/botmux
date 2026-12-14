@@ -17531,7 +17531,7 @@ let publishedAutoModelStateKey: string | undefined;
 const codexBridgeQueue = new CodexBridgeQueue(Date.now, notifyTerminalTurnStarted, recordDroppedCursorHcTurn);
 // Tool calls the Doubao trajectory attributed to each turn, by call id. An
 // export-recovered answer carries one status paragraph per call in front of
-// the final text (#5225); this count is what lets settleDoubaoExportTurn strip
+// the final text (#5225); this count is what lets the export recovery strip
 // exactly those. Memory only: after a worker restart the count is gone and the
 // export answer is forwarded as before.
 const doubaoTurnToolCallIds = new WeakMap<CodexPendingTurn, Set<string>>();
@@ -24395,7 +24395,9 @@ const doubaoExportRecovery = new DoubaoExportRecovery({
     throw error;
   }),
   commitMode: path => commitDoubaoExportMode(config.session.dataDir, path),
-  settle: settleDoubaoExportTurn,
+  // Status lines are removed before the answer reaches the shared settlement.
+  settle: (turn, answer) => settleDoubaoExportTurn(turn, answer === undefined
+    ? undefined : stripDoubaoExportToolStatus(answer, doubaoTurnToolCallIds.get(turn)?.size ?? 0)),
   expire: expireDoubaoExportTurn,
 });
 
@@ -24405,7 +24407,6 @@ function expireDoubaoExportTurn(turn: CodexPendingTurn): boolean {
 }
 
 function settleDoubaoExportTurn(turn: CodexPendingTurn, answer: string | undefined): void {
-  if (answer !== undefined) answer = stripDoubaoExportToolStatus(answer, doubaoTurnToolCallIds.get(turn)?.size ?? 0);
   turn.finalText = answer ?? '';
   if (answer === undefined) {
     turn.terminalStatus = 'ambiguous';
