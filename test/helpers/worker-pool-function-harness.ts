@@ -61,7 +61,9 @@ import {
   maskAntigravityEmail,
   rotateAntigravityAccountOnQuotaLimit,
 } from '../../src/services/antigravity-accounts.js';
-import { isAntigravityBackgroundReply, isAntigravityOrdinaryProgress } from '../../src/services/antigravity-background-reply.js';
+import { isAntigravityBackgroundReply, isAntigravityOrdinaryProgress, shouldEmitAntigravityBackgroundReply } from '../../src/services/antigravity-background-reply.js';
+import { sessionPromptInjection } from '../../src/core/prompt-injection.js';
+import { effectiveReplyDelivery } from '../../src/core/reply-delivery.js';
 import { ANTIGRAVITY_PROVIDER_DEDUP_MS, antigravityBackgroundDeliveryPath, beginAntigravityBackgroundDelivery, completeAntigravityBackgroundDelivery, handoffAntigravityBackgroundDelivery, readAntigravityBackgroundDelivery, skipAntigravityBackgroundDelivery } from '../../src/services/antigravity-background-delivery.js';
 import { bridgePostText } from '../../src/services/bridge-fallback-gate.js';
 
@@ -139,6 +141,9 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // 这里接真实绑定（非 antigravity 夹具自然返回 false，走原历史回复路径）。
   if (key === 'isAntigravityBackgroundReply') return isAntigravityBackgroundReply;
   if (key === 'isAntigravityOrdinaryProgress') return isAntigravityOrdinaryProgress;
+  if (key === 'shouldEmitAntigravityBackgroundReply') return shouldEmitAntigravityBackgroundReply;
+  if (key === 'sessionPromptInjection') return sessionPromptInjection;
+  if (key === 'effectiveReplyDelivery') return effectiveReplyDelivery;
   if (key === 'deliverAntigravityBackgroundCarriers') return scope[key] ??= loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
   if (key === 'ANTIGRAVITY_PROVIDER_DEDUP_MS') return ANTIGRAVITY_PROVIDER_DEDUP_MS;
   if (key === 'handoffAntigravityBackgroundDelivery') return handoffAntigravityBackgroundDelivery;

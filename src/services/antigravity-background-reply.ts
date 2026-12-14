@@ -10,6 +10,7 @@ export class AntigravityBackgroundReplyPreview {
   constructor(private readonly deliveryJournal?: () => string | undefined) {}
   private ownerKey: string | undefined;
   private seen = new Set<string>();
+  private skipped = new Set<string>();
   /** In-flight (unacknowledged) deliveries by uuid, with last send timestamp
    *  and post-render visible text so cross-uuid replays stay throttled only
    *  inside the 5s retry window while preserving recovery if delivery fails. */
@@ -40,8 +41,14 @@ export class AntigravityBackgroundReplyPreview {
     const receipt = readAntigravityBackgroundDelivery(this.deliveryJournal?.(), {
       ...owner, ...delivery, text: bridgePostText(candidate.text, delivery.adoptMode === true),
     });
-    if (receipt && receipt.status !== 'pending') return;
-    if (receipt && Date.now() - receipt.at >= ANTIGRAVITY_PREVIEW_WAIT_MS) return;
+    // A speculative preview may have been skipped after a live policy flip.
+    // Only the transcript's last-chance preservation event may reopen that
+    // skipped receipt; an ordinary preview remains durably suppressed.
+    const preservedFinal = candidate.antigravityBackgroundProgress === true;
+    const retrySkippedPreservedFinal = preservedFinal
+      && (receipt?.status === 'skipped' || this.skipped.has(candidate.uuid));
+    if (receipt && receipt.status !== 'pending' && !retrySkippedPreservedFinal) return;
+    if (receipt?.status === 'pending' && Date.now() - receipt.at >= ANTIGRAVITY_PREVIEW_WAIT_MS) return;
     // A rebind may change the transcript UUID. An unconfirmed POST must retry
     // the original provider key instead of creating a second visible card.
     if (receipt) candidate = { ...candidate, uuid: receipt.replyUuid };
@@ -49,8 +56,14 @@ export class AntigravityBackgroundReplyPreview {
     if (key !== this.ownerKey) {
       this.ownerKey = key;
       this.seen.clear();
+      this.skipped.clear();
       this.pending.clear();
       this.acknowledgedTextAt.clear();
+    }
+    if (retrySkippedPreservedFinal) {
+      this.seen.delete(candidate.uuid);
+      this.skipped.delete(candidate.uuid);
+      this.pending.delete(candidate.uuid);
     }
     if (this.seen.has(candidate.uuid)) return;
     const adoptMode = delivery.adoptMode === true;
@@ -67,13 +80,16 @@ export class AntigravityBackgroundReplyPreview {
     // If an identical visible text was already acknowledged for this owner
     // within the idempotency window, suppress both cross-uuid rebind replays
     // and any stale pre-rebind pending uuid carrying that same text.
-    if (this.acknowledgedTextHas(text, now)) {
+    if (!retrySkippedPreservedFinal && this.acknowledgedTextHas(text, now)) {
       this.pending.delete(candidate.uuid);
       this.seen.add(candidate.uuid);
       return;
     }
     const previous = this.pending.get(candidate.uuid);
-    if (previous !== undefined && now - previous.at < AntigravityBackgroundReplyPreview.RETRY_THROTTLE_MS) return;
+    // The same-uuid retry throttle exists for optional previews. A last-chance
+    // preserved final must still reach the daemon while that exact preview is
+    // pending; the shared UUID/journal/provider key deduplicates the POST.
+    if (!preservedFinal && previous !== undefined && now - previous.at < AntigravityBackgroundReplyPreview.RETRY_THROTTLE_MS) return;
     // Another uuid is currently in flight for the exact same visible text:
     // throttle during the 5s in-flight window to avoid racing a concurrent
     // duplicate card on immediate rebind, but allow recovery under the new
@@ -120,6 +136,7 @@ export class AntigravityBackgroundReplyPreview {
     if (!entry) return;
     this.pending.delete(uuid);
     this.seen.add(uuid);
+    this.skipped.delete(uuid);
     this.acknowledgedTextAt.set(entry.text, Date.now());
     // Retire any sibling unacked uuid carrying the exact same text (e.g. an
     // older pre-rebind uuid whose retry was superseded by this acked uuid).
@@ -127,6 +144,7 @@ export class AntigravityBackgroundReplyPreview {
       if (other.text === entry.text) {
         this.pending.delete(otherUuid);
         this.seen.add(otherUuid);
+        this.skipped.delete(otherUuid);
       }
     }
   }
@@ -135,6 +153,7 @@ export class AntigravityBackgroundReplyPreview {
     if (`${turnId}:${dispatchAttempt ?? 0}` !== this.ownerKey) return;
     this.pending.delete(uuid);
     this.seen.add(uuid);
+    this.skipped.add(uuid);
   }
 
   /** A quiet-final must not race an unacknowledged preview of the same body.
@@ -232,7 +251,31 @@ export function antigravityPreviewSuppressedByFinalSend(input: {
   );
 }
 
-/** Antigravity 后台任务/子代理等待正文：始终自动交付，不依赖 followUpReply 开关。 */
+/**
+ * Antigravity 后台任务/子代理等待正文是否自动发往 IM：
+ * - 转写直发（`replyDelivery === 'transcript'`）、零注入（`zeroPrompt`）或接管
+ *   （`adoptMode`）模式下，终端正文就是主投递通道，始终自动送达、不依赖
+ *   `followUpReply`，避免长任务完成前的完整结论在唤醒后被覆盖丢失（PR #4862/#5026）。
+ * - 显式 `botmux send` 模式（`replyDelivery === 'send'`，非接管、非零注入）下，
+ *   quiet-tick 产生的运行中等待预览归入 `followUpReply` 开关控制，默认关闭不再
+ *   高频发送 `Waiting for ... (task-N)` 占位卡。
+ * - transcript 在唤醒或新输入清除 held `provisionalFinal` 前产生的防吞事件
+ *   （`preservedFinal`）始终投递。否则唤醒后的短附言会成为轮末 final，而此前
+ *   已经生成的完整结论没有任何 IM 投递载体（PR #4862/#5026）。该事件与
+ *   quiet-tick 预览共用 uuid、投递回执和同文去重，同一份正文至多交付一次。
+ */
+export function shouldEmitAntigravityBackgroundReply(opts: {
+  adoptMode?: boolean;
+  zeroPrompt?: boolean;
+  replyDelivery?: 'send' | 'transcript';
+  followUpReply?: boolean;
+  preservedFinal?: boolean;
+}): boolean {
+  if (opts.preservedFinal || opts.adoptMode || opts.zeroPrompt || opts.replyDelivery === 'transcript') return true;
+  return opts.followUpReply === true;
+}
+
+/** Antigravity 后台任务/子代理等待正文消息类型判定。 */
 export function isAntigravityBackgroundReply(cliId: string | undefined, msg: BackgroundReply): boolean {
   return cliId === 'antigravity' && msg.backgroundProgress === true
     && msg.progress === true && msg.source === 'text' && msg.turnReply !== true;

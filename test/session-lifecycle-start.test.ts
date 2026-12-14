@@ -14392,12 +14392,12 @@ describe('folded-turn reply relay', () => {
     expect(sessionReply.mock.calls.some(call => String(call[1]).includes('LATE_PROGRESS'))).toBe(false);
   });
 
-  it('delivers Antigravity background text without followUpReply and retries through a superseded terminal', async () => {
+  it('delivers Antigravity background text without followUpReply in zero-prompt mode and retries through a superseded terminal', async () => {
     vi.useFakeTimers();
     vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', followUpReply: false }));
     const sessionReply = vi.fn(async (..._args: unknown[]) => 'om_reply')
       .mockRejectedValueOnce(new Error('lark transient failure'));
-    const { ds, worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+    const { ds, worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity', promptInjection: 'none' } }, sessionReply);
     worker.emit('message', { ...reply('om_bg', 'Completed report'), progress: true, backgroundProgress: true });
     await vi.advanceTimersByTimeAsync(0);
     expect(sessionReply).toHaveBeenCalledTimes(1);
@@ -14408,6 +14408,47 @@ describe('folded-turn reply relay', () => {
     expect(sessionReply.mock.calls.map(call => (call[5] as { uuid: string }).uuid)[1])
       .toBe((sessionReply.mock.calls[0][5] as { uuid: string }).uuid);
     expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'absorbed_reply_delivered', turnId: 'om_bg' }));
+  });
+
+  it('skips a speculative Antigravity background preview in explicit send mode when followUpReply is off and releases the worker wait', async () => {
+    vi.useFakeTimers();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', replyDelivery: 'send', followUpReply: false }));
+    const sessionReply = vi.fn(async (..._args: unknown[]) => 'om_reply');
+    const { worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+    worker.emit('message', { ...reply('om_bg_send_off', 'Waiting for build (task-193) to finish.'), progress: true, backgroundProgress: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'absorbed_reply_skipped',
+      turnId: 'om_bg_send_off',
+    }));
+  });
+
+  it('delivers an Antigravity preserved final after a pre-intent speculative skip following a live policy flip', async () => {
+    vi.useFakeTimers();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', replyDelivery: 'send', followUpReply: false }));
+    const sessionReply = vi.fn(async (..._args: unknown[]) => 'om_reply');
+    const { worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+    const preview = {
+      ...reply('om_bg_preserved', '完整结论：唤醒前的实质正文不能丢。', 'text', 'preserved-uuid'),
+      progress: true,
+      backgroundProgress: true,
+    } as const;
+    worker.emit('message', preview);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'absorbed_reply_skipped',
+      turnId: 'om_bg_preserved',
+    }));
+
+    worker.emit('message', { ...preview, antigravityPreservedFinal: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'absorbed_reply_delivered',
+      turnId: 'om_bg_preserved',
+    }));
   });
 
   it('delivers the entire long background report as a file and acknowledges only after the file succeeds', async () => {
@@ -14422,7 +14463,7 @@ describe('folded-turn reply relay', () => {
         return 'om_reply';
       });
       let fileFailed = false;
-      const { worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+      const { worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity', promptInjection: 'none' } }, sessionReply);
       const report = `${'完整报告😀'.repeat(2000)}TAIL_OF_FULL_REPORT`;
       worker.emit('message', { ...reply('om_long_bg', report), progress: true, backgroundProgress: true });
       await vi.advanceTimersByTimeAsync(0);

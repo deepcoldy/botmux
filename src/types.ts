@@ -3891,8 +3891,10 @@ export type WorkerToDaemonBase =
    *  steered turn still ends with its own final, so it never sets this.
    *  `progress` (Codex): not an answer to a folded message but what the model
    *  said to this turn mid-work before going back to it; the turn's own
-   *  final still follows. */
-  | { type: 'absorbed_reply'; turnId: string; dispatchAttempt?: number; answer: string; replyUuid: string; source: 'text' | 'thinking'; turnReply?: true; progress?: true; backgroundProgress?: true; antigravityProgress?: true }
+   *  final still follows. `antigravityPreservedFinal` distinguishes the
+   *  transcript's last-chance held-final preservation event from a speculative
+   *  quiet-tick background preview, so daemon policy cannot suppress the former. */
+  | { type: 'absorbed_reply'; turnId: string; dispatchAttempt?: number; answer: string; replyUuid: string; source: 'text' | 'thinking'; turnReply?: true; progress?: true; backgroundProgress?: true; antigravityProgress?: true; antigravityPreservedFinal?: true }
   | { type: 'receiver_reset_ready'; sessionId: string; turnId: string; dispatchAttempt: number }
   /** Runtime lease recovery ACK. Emitted only after the exact durable attempt
    * was either removed from the worker queue or its owned CLI was fenced. */
