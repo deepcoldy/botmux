@@ -1085,7 +1085,6 @@ import { createDispatchLaunchOperationStore } from './core/dispatch-launch-opera
 import { createDispatchLaunchAdmissionStore } from './core/dispatch-launch-admission-store.js';
 import { assertDispatchLaunchWorkerIdentity, isDispatchLaunchWorkerForkAccepted, resolveDispatchLaunchIdentity } from './core/dispatch-launch-identity.js';
 import { createDispatchLaunchTargetCoordinator, type DispatchLaunchTargetCoordinator } from './core/dispatch-launch-target.js';
-import { dispatchLaunchLocalSourceCredential } from './core/dispatch-launch-local-credential.js';
 import { parseDispatchLaunchIpcBody, type DispatchLaunchIpcMutation } from './core/dispatch-launch-ipc-body.js';
 import { handleDispatchLaunchIpcAction } from './core/dispatch-launch-ipc-action.js';
 import {
@@ -1096,6 +1095,7 @@ import {
   signDispatchLaunchIpcResponse,
   verifyDispatchLaunchIpcRequest,
 } from './core/dispatch-launch-ipc-auth.js';
+import { dispatchLaunchSourceSecret } from './core/dispatch-launch-source-secret.js';
 import {
   COLLAB_IPC_ROUTE_PREFIX,
   COLLAB_IPC_PROTOCOL_VERSION,
@@ -10453,7 +10453,7 @@ async function dispatchLaunchIpcRoute(
     resolveSourceCredential: sourceLarkAppId => {
       try {
         const source = loadBotConfigsCached().find(cfg => cfg.larkAppId === sourceLarkAppId && cfg.apiOnly !== true);
-        return source ? dispatchLaunchLocalSourceCredential(source, config.session.dataDir)?.secret : undefined;
+        return dispatchLaunchSourceSecret(config.session.dataDir, source, 'verify');
       } catch {
         return undefined;
       }
