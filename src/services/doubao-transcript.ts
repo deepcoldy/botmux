@@ -493,6 +493,24 @@ const DOUBAO_EXPORT_TOOL_STATUS_RE = new RegExp('^(?:'
   + '|(?:已|正在)阅读内容: [^\\n]{1,300}'
   + ')$', 'u');
 const SENTENCE_END_RE = /[。！？!?]$/u;
+const ASCII_DOT_END_RE = /\.$/u;
+// The file-search shape names a directory after ` in `. The directory may be
+// the current/parent directory (`.`, `..`, `…/.`, `…/..`), whose tail is a
+// dot even though it is a path, not an English sentence terminator.
+const DOUBAO_FILE_SEARCH_TAIL_RE = /^已查找文件 [^\n]{1,300} in ([^\n]{1,300})$/u;
+const DOT_DIRECTORY_TAIL_RE = /(?:^|\/)\.{1,2}$/u;
+
+/** True when a paragraph that otherwise matches a status shape ends like a
+ *  finished sentence and must therefore be kept as answer text. The two broad
+ *  `… in <path>` / `阅读内容: <target>` tails accept any character, so an ASCII
+ *  period is a sentence terminator; only a literal dot-directory file-search
+ *  tail is exempt. */
+function statusParagraphEndsLikeSentence(paragraph: string): boolean {
+  if (SENTENCE_END_RE.test(paragraph)) return true;
+  if (!ASCII_DOT_END_RE.test(paragraph)) return false;
+  const tail = DOUBAO_FILE_SEARCH_TAIL_RE.exec(paragraph)?.[1];
+  return tail === undefined || !DOT_DIRECTORY_TAIL_RE.test(tail);
+}
 
 /** Doubao CLI 2.39/2.40 `--export` joins one status paragraph per tool call of
  *  the turn in front of the final answer, separated by blank lines (#5225).
@@ -507,7 +525,7 @@ export function stripDoubaoExportToolStatus(response: string, toolCalls: number)
   for (let i = 0; i < toolCalls; i++) {
     const cut = rest.indexOf('\n\n');
     const paragraph = rest.slice(0, cut);
-    if (cut < 0 || !DOUBAO_EXPORT_TOOL_STATUS_RE.test(paragraph) || SENTENCE_END_RE.test(paragraph)) return response;
+    if (cut < 0 || !DOUBAO_EXPORT_TOOL_STATUS_RE.test(paragraph) || statusParagraphEndsLikeSentence(paragraph)) return response;
     rest = rest.slice(cut + 2).replace(/^\n+/, '');
   }
   return rest.trim() ? rest : response;

@@ -127,6 +127,19 @@ describe('Doubao export recovery authority', () => {
       .toBe('已阅读内容: https://example.com/a。\n\n真正的回答');
     expect(stripDoubaoExportToolStatus('正在阅读内容: https://example.com/a？\n\n真正的回答', 1))
       .toBe('正在阅读内容: https://example.com/a？\n\n真正的回答');
+    // An ASCII period is also a sentence terminator for the broad tails; a real
+    // answer that happens to match the shape must survive (review P2).
+    expect(stripDoubaoExportToolStatus('已阅读内容: https://example.com/a.\n\n真正的回答', 1))
+      .toBe('已阅读内容: https://example.com/a.\n\n真正的回答');
+    expect(stripDoubaoExportToolStatus('已查找文件 "a.ts" in src.\n\n真正的回答', 1))
+      .toBe('已查找文件 "a.ts" in src.\n\n真正的回答');
+    expect(stripDoubaoExportToolStatus('已查找文件 "a.ts" in foo.\n\n真正的回答', 1))
+      .toBe('已查找文件 "a.ts" in foo.\n\n真正的回答');
+    // Narrow exemption: a file-search status whose directory is `.`/`..` (or
+    // ends in `/.`/`/..`) legitimately ends in a dot and is still stripped.
+    expect(stripDoubaoExportToolStatus('已查找文件 "a.ts" in .\n\n答', 1)).toBe('答');
+    expect(stripDoubaoExportToolStatus('已查找文件 "a.ts" in ..\n\n答', 1)).toBe('答');
+    expect(stripDoubaoExportToolStatus('已查找文件 "a.ts" in /home/u/..\n\n答', 1)).toBe('答');
     // Every observed status shape is recognised.
     expect(stripDoubaoExportToolStatus('已获取精确时间\n\n已查找文件 "a.ts" in src\n\n已阅读内容: https://example.com/b\n\n答', 3)).toBe('答');
     // A multi-line first paragraph is never a status line.
