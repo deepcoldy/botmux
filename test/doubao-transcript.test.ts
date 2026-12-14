@@ -118,6 +118,15 @@ describe('Doubao export recovery authority', () => {
     expect(stripDoubaoExportToolStatus('已使用相关工具\n\n已完成部署。\n\n详情见下文', 2))
       .toBe('已使用相关工具\n\n已完成部署。\n\n详情见下文');
     expect(stripDoubaoExportToolStatus('已完成检查\n\n结论', 1)).toBe('已完成检查\n\n结论');
+    // A shape-matching line that ends with sentence punctuation is a real
+    // sentence, not a status line; the broad `in …` / `阅读内容: …` tails
+    // otherwise accept the trailing punctuation.
+    expect(stripDoubaoExportToolStatus('已查找文件 "a.ts" in src。\n\n真正的回答', 1))
+      .toBe('已查找文件 "a.ts" in src。\n\n真正的回答');
+    expect(stripDoubaoExportToolStatus('已阅读内容: https://example.com/a。\n\n真正的回答', 1))
+      .toBe('已阅读内容: https://example.com/a。\n\n真正的回答');
+    expect(stripDoubaoExportToolStatus('正在阅读内容: https://example.com/a？\n\n真正的回答', 1))
+      .toBe('正在阅读内容: https://example.com/a？\n\n真正的回答');
     // Every observed status shape is recognised.
     expect(stripDoubaoExportToolStatus('已获取精确时间\n\n已查找文件 "a.ts" in src\n\n已阅读内容: https://example.com/b\n\n答', 3)).toBe('答');
     // A multi-line first paragraph is never a status line.
