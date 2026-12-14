@@ -741,6 +741,178 @@ describeBatched('schedule CLI prompt updates', 2, it => {
   }));
 });
 
+// #5259: a normal group chat-scope session freezes its FIRST sender as owner.
+// A non-admin member A may open that session, while the bot administrator B
+// (resolved allowedUsers) is the real caller of later turns and must be able to
+// manage schedules there. The CLI preflight must mirror the daemon route's
+// operator-first rule instead of locking every later caller to the frozen owner.
+describeBatched('schedule chat-scope frozen-owner vs current administrator (#5259)', 2, it => {
+  const ownerA = 'ou_membera';
+  const adminB = 'ou_adminb';
+  const memberC = 'ou_memberc';
+
+  /** Attestation-backed (sandbox/read-isolation) shape: the daemon proof names
+   *  the exact live-turn caller and carries its live allowlist verdict. */
+  async function attestationChatScope(
+    f: Fixture,
+    callerOpenId: string,
+    operatorOk: boolean,
+    observed: Array<Record<string, unknown>>,
+    ownerOpenId = ownerA,
+  ) {
+    await managed(f, proof => {
+      proof.callerOpenId = callerOpenId;
+      proof.scheduleOperator = operatorOk
+        ? { ok: true }
+        : { ok: false, error: 'caller_not_allowed' };
+      proof.scheduleCreator = operatorOk
+        ? { ok: true, ownerUnionId: 'on_admin_b' }
+        : { ok: false, error: 'caller_not_allowed' };
+    }, 'om_live', observed);
+    seedPersistedSessionRows(f.dataDir, app, { [sid]: {
+      sessionId: sid, status: 'active', larkAppId: app, chatId: 'oc_chat', rootMessageId: 'om_root',
+      scope: 'chat', chatType: 'group', workingDir: f.root, cliId: 'codex',
+      quoteTargetId: 'om_live', lastCallerOpenId: callerOpenId,
+      ownerOpenId, ownerUnionId: 'on_a',
+    } });
+    writeFileSync(f.path, JSON.stringify({
+      [f.task.id]: { ...f.task, ownerOpenId: adminB, ownerUnionId: 'on_admin_b' },
+    }));
+  }
+
+  it.each([
+    ['update', ['update', 'aabbccdd', '--prompt', 'B changed it']],
+    ['resume', ['resume', 'aabbccdd']],
+    ['pause', ['pause', 'aabbccdd']],
+    ['remove', ['remove', 'aabbccdd']],
+  ] satisfies ReadonlyArray<[string, string[]]>)('allows current administrator B to %s in a chat session frozen to member A', async (_verb, args) => {
+    await withFixture(async f => {
+      const observed: Array<Record<string, unknown>> = [];
+      await attestationChatScope(f, adminB, true, observed);
+      const result = await f.run(args);
+      expect(result.code, result.output).toBe(0);
+      expect(observed.some(r => r.action === args[0])).toBe(true);
+      if (args[0] === 'update') expect(f.read()[f.task.id].prompt).toBe('B changed it');
+      if (args[0] === 'pause') expect(f.read()[f.task.id].enabled).toBe(false);
+      if (args[0] === 'remove') expect(f.read()[f.task.id]).toBeUndefined();
+    });
+  });
+
+  it('lets administrator B add a task even though the frozen session owner is A', async () => {
+    await withFixture(async f => {
+      const observed: Array<Record<string, unknown>> = [];
+      await attestationChatScope(f, adminB, true, observed);
+      const result = await f.run(['add', '1m', 'remind me', '--id', '11223344']);
+      expect(result.code, result.output).toBe(0);
+      expect(observed.some(r => 'task' in r)).toBe(true);
+      expect(f.read()['11223344']).toBeDefined();
+    });
+  });
+
+  it('refuses non-admin C (neither frozen owner nor operator) locally and never reaches the daemon', async () => {
+    await withFixture(async f => {
+      const observed: Array<Record<string, unknown>> = [];
+      await attestationChatScope(f, memberC, false, observed);
+      const before = readFileSync(f.path, 'utf8');
+      const result = await f.run(['update', f.task.id, '--prompt', 'C must not change B task']);
+      expect(result.code, result.output).not.toBe(0);
+      expect(result.output).toContain('not an allowed bot operator');
+      expect(observed.some(r => r.action === 'update')).toBe(false);
+      expect(readFileSync(f.path, 'utf8')).toBe(before);
+    });
+  });
+
+  it('lets frozen owner A pass the CLI owner match but the daemon refuses A editing B task', async () => {
+    await withFixture(async f => {
+      const observed: Array<Record<string, unknown>> = [];
+      // A is the frozen owner; the live allowlist still does not admit A.
+      await attestationChatScope(f, ownerA, false, observed, ownerA);
+      const before = readFileSync(f.path, 'utf8');
+      const result = await f.run(['update', f.task.id, '--prompt', 'A tries to edit B task']);
+      expect(result.code, result.output).not.toBe(0);
+      // The request reached the authoritative daemon route, which rejects the
+      // non-administrator; the task bytes are untouched.
+      expect(observed.some(r => r.action === 'update')).toBe(true);
+      expect(result.output).toMatch(/not an allowed bot operator|schedule_mutation_current_human_required/);
+      expect(readFileSync(f.path, 'utf8')).toBe(before);
+    });
+  });
+
+  /** Unsandboxed host PTY shape: ancestor marker proves the current turn and
+   *  the CLI reads the host bots.json allowlist (no origin attestation). */
+  async function hostAncestorChatScope(
+    f: Fixture,
+    callerOpenId: string,
+    allowedUsers: string[],
+    observed: Array<Record<string, unknown>>,
+  ) {
+    const markers = join(f.dataDir, '.botmux-cli-pids');
+    mkdirSync(markers, { recursive: true });
+    writeFileSync(join(markers, String(process.pid)), JSON.stringify({
+      sessionId: sid, turnId: 'om_live', procStart: readProcessStartIdentity(process.pid),
+    }));
+    seedPersistedSessionRows(f.dataDir, app, { [sid]: {
+      sessionId: sid, status: 'active', larkAppId: app, chatId: 'oc_chat', rootMessageId: 'om_root',
+      scope: 'chat', chatType: 'group', workingDir: f.root, cliId: 'codex',
+      quoteTargetId: 'om_live', lastCallerOpenId: callerOpenId,
+      ownerOpenId: ownerA, ownerUnionId: 'on_a',
+    } });
+    mkdirSync(join(f.root, '.botmux'), { recursive: true });
+    writeFileSync(join(f.root, '.botmux', 'bots.json'), JSON.stringify([
+      { larkAppId: app, larkAppSecret: 'test-secret', allowedUsers },
+    ]));
+    writeFileSync(f.path, JSON.stringify({
+      [f.task.id]: { ...f.task, ownerOpenId: adminB, ownerUnionId: 'on_admin_b' },
+    }));
+    await hostDaemon(f, observed);
+    f.env.BOTMUX_SESSION_ID = sid;
+  }
+
+  it('authorizes administrator B from the host allowlist when ancestry is visible', async () => {
+    await withFixture(async f => {
+      const observed: Array<Record<string, unknown>> = [];
+      await hostAncestorChatScope(f, adminB, [adminB], observed);
+      const result = await f.run(['update', f.task.id, '--prompt', 'host B update']);
+      expect(result.code, result.output).toBe(0);
+      expect(observed.some(r => r.action === 'update' && r.id === f.task.id)).toBe(true);
+    });
+  });
+
+  it('fails closed for non-admin C against the host allowlist without contacting the daemon', async () => {
+    await withFixture(async f => {
+      const observed: Array<Record<string, unknown>> = [];
+      await hostAncestorChatScope(f, memberC, [adminB], observed);
+      const before = readFileSync(f.path, 'utf8');
+      const result = await f.run(['update', f.task.id, '--prompt', 'host C update']);
+      expect(result.code, result.output).not.toBe(0);
+      expect(result.output).toContain('not an allowed bot operator');
+      expect(observed).toHaveLength(0);
+      expect(readFileSync(f.path, 'utf8')).toBe(before);
+    });
+  });
+
+  // The worker pins the daemon's live registry onto CLI children via
+  // BOTS_CONFIG. The host fallback must read that registry (loadBotConfigs),
+  // not the hard-coded ~/.botmux/bots.json, otherwise a custom-config
+  // deployment falsely denies the administrator even though BOTS_CONFIG admits
+  // them (#5259 custom-registry shape).
+  it('honors BOTS_CONFIG over the default HOME bots.json for the host operator verdict', async () => {
+    await withFixture(async f => {
+      const observed: Array<Record<string, unknown>> = [];
+      // The default HOME registry admits only C — the wrong registry for B.
+      await hostAncestorChatScope(f, adminB, [memberC], observed);
+      const customConfig = join(f.root, 'custom-bots.json');
+      writeFileSync(customConfig, JSON.stringify([
+        { larkAppId: app, larkAppSecret: 'test-secret', allowedUsers: [adminB] },
+      ]));
+      f.env.BOTS_CONFIG = customConfig;
+      const result = await f.run(['update', f.task.id, '--prompt', 'bots-config B update']);
+      expect(result.code, result.output).toBe(0);
+      expect(observed.some(r => r.action === 'update' && r.id === f.task.id)).toBe(true);
+    });
+  });
+});
+
 const STACK_FRAME = /^\s+at /m;
 const rootIgnoresWritePermissionBits = process.geteuid?.() === 0;
 

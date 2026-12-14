@@ -10218,6 +10218,70 @@ async function confinedSessionRow(sid: string): Promise<SessionData | undefined>
   } as unknown as SessionData;
 }
 
+/** The authenticated current-turn tuple this CLI preflight must bind to. */
+interface ScheduleCallerProvenance {
+  sessionId: string;
+  turnId: string;
+  callerOpenId: string;
+  larkAppId: string;
+}
+
+/**
+ * Authorize a current-turn caller who is NOT the persisted session owner for a
+ * schedule control operation. Two trust paths, identical to the ownerless
+ * operate branch:
+ *
+ * - A daemon-written managed-origin proof is bound to the exact live tuple and
+ *   carries the daemon's live allowlist verdict (`scheduleOperator`); an old
+ *   daemon without the verdict fails closed rather than falling back.
+ * - Without any origin capability (unsandboxed host PTY), the CLI reads the
+ *   durable bot registry allowlist + resolution cache of the SAME bot. It must
+ *   go through {@link loadBotConfigs} (BOTS_CONFIG-aware), not the hard-coded
+ *   ~/.botmux/bots.json reader: the worker pins the daemon's live config onto
+ *   CLI children via BOTS_CONFIG, and a custom-registry deployment would
+ *   otherwise authorize against the wrong file and falsely deny the
+ *   administrator (the #5259 custom-config shape).
+ *
+ * The daemon's task route repeats the authorization authoritatively; this is
+ * the CLI-side preflight that keeps a non-operator from reaching IPC at all.
+ */
+async function requireScheduleCallerOperator(input: {
+  dataDir: string;
+  appId: string;
+  provenance: ScheduleCallerProvenance;
+  attested?: ManagedOriginAttestation;
+  attest: () => Promise<ManagedOriginAttestation | undefined>;
+}): Promise<void> {
+  let attested = input.attested;
+  if (!attested) attested = await input.attest();
+  if (attested) {
+    if (attested.sessionId !== input.provenance.sessionId
+      || attested.turnId !== input.provenance.turnId
+      || attested.larkAppId !== input.provenance.larkAppId
+      || attested.callerOpenId !== input.provenance.callerOpenId) {
+      throw new Error('schedule creator provenance changed during authorization');
+    }
+    requireScheduleOperatorAuthorization(attested.scheduleOperator);
+    return;
+  }
+  // A config read failure fails closed as "no bot config", never as an allow.
+  let configuredBot: ReturnType<typeof loadBotConfigs>[number] | undefined;
+  try {
+    configuredBot = loadBotConfigs().find(bot => bot?.larkAppId === input.appId);
+  } catch {
+    // An unreadable/invalid registry fails closed as "no bot config"; the
+    // owning daemon re-checks against its live registry regardless.
+    configuredBot = undefined;
+  }
+  requireScheduleOperatorAuthorization(authorizeScheduleOperator({
+    callerOpenId: input.provenance.callerOpenId,
+    allowedUsers: configuredBot && (Array.isArray(configuredBot.allowedUsers)
+      ? configuredBot.allowedUsers.filter((entry: unknown): entry is string => typeof entry === 'string')
+      : []),
+    resolutionCache: readAllowedUsersResolveCache(input.dataDir, input.appId),
+  }));
+}
+
 /**
  * Resolve the session whose live CLI process is an authenticated ancestor.
  *
@@ -10322,25 +10386,21 @@ async function detectAuthenticatedCurrentSession(purpose: 'create' | 'operate' =
   // resolved allowlist still admits them. Never copy another session owner's
   // union_id onto the caller.
   let ownerUnionId: string | undefined;
-  if (s.ownerOpenId) {
-    if (provenance.callerOpenId !== s.ownerOpenId) {
-      throw new Error('current turn caller does not match the session owner');
-    }
+  const ownerMatches = !!s.ownerOpenId && provenance.callerOpenId === s.ownerOpenId;
+  if (ownerMatches) {
     ownerUnionId = s.ownerUnionId;
-  } else {
-    // macOS can retain host ancestry while denying bots.json, so consult the
-    // managed origin for ownerless sessions even when PID provenance succeeded.
+  } else if (!s.ownerOpenId && purpose === 'create') {
+    // Ownerless creation needs the caller's own union id (the daemon resolves
+    // the same verdict authoritatively). macOS can retain host ancestry while
+    // denying bots.json, so consult the managed origin even when PID
+    // provenance succeeded.
     attested ??= await attestCurrentOrigin();
     if (attested) {
       if (attested.sessionId !== provenance.sessionId || attested.turnId !== provenance.turnId
         || attested.larkAppId !== provenance.larkAppId || attested.callerOpenId !== provenance.callerOpenId) {
         throw new Error('schedule creator provenance changed during authorization');
       }
-      if (purpose === 'create') {
-        ownerUnionId = requireScheduleCreatorUnionId(attested.scheduleCreator);
-      } else {
-        requireScheduleOperatorAuthorization(attested.scheduleOperator);
-      }
+      ownerUnionId = requireScheduleCreatorUnionId(attested.scheduleCreator);
     } else {
       // Standalone host CLI retains its durable allowlist lookup. Managed CLI
       // must never fall back from an unsupported/denied proof to host config.
@@ -10352,12 +10412,26 @@ async function detectAuthenticatedCurrentSession(purpose: 'create' | 'operate' =
           : []),
         resolutionCache: readAllowedUsersResolveCache(dataDir, s.larkAppId),
       };
-      if (purpose === 'create') {
-        ownerUnionId = requireScheduleCreatorUnionId(authorizeOwnerlessScheduleCreator(caller));
-      } else {
-        requireScheduleOperatorAuthorization(authorizeScheduleOperator(caller));
-      }
+      ownerUnionId = requireScheduleCreatorUnionId(authorizeOwnerlessScheduleCreator(caller));
     }
+  } else {
+    // The verified current caller is not the frozen session owner. Two shapes
+    // land here: an ownerless operate call, or — the #5259 shape — a shared
+    // chat-scope group session whose first sender froze ownerOpenId while a
+    // later turn is driven by the Bot administrator. The daemon's task gate
+    // admits resolved operators BEFORE the creator check
+    // (authorizeScheduleTaskManagement / SCHEDULE_MANAGED_MUTATE_ROUTE's
+    // currentHumanAdmin), so the CLI preflight must apply the same rule rather
+    // than locking every later caller to the first sender. A non-operator is
+    // still refused fail-closed, and a frozen-owner mismatch never inherits the
+    // owner's union id. The daemon route remains the authoritative boundary.
+    await requireScheduleCallerOperator({
+      dataDir,
+      appId: s.larkAppId,
+      provenance,
+      attested,
+      attest: attestCurrentOrigin,
+    });
   }
   return {
     sessionId: s.sessionId,
