@@ -8,12 +8,15 @@ import {credentialSourceOf} from '../services/trigger-user-auth.js';
 import {bytecloudBrokerEnabled} from './identity-policy.js';
 
 export interface BytedcliActorAuthorizationDeps {
-  botConfig: () => Pick<BotConfig,'larkAppId'|'triggerUserAuth'>;
+  botConfig: () => Pick<BotConfig,'larkAppId'|'larkTransport'|'triggerUserAuth'>;
   bindingKey: () => string | undefined;
   platformPage: () => string | null;
   local: Pick<ProviderAuthDeps,'bytedcliAuthorized'|'startBytedcliLogin'>;
   deliver: (text:string,command:string,isCurrent:()=>boolean) => Promise<AuthLinkDelivery>;
   askPlatform?: (args:PlatformAuthorizationRequestArgs) => Promise<PlatformAuthorizationRequestResult>;
+  /** Exact hosted speaker turn and frozen inbound position, when this is an
+   * attended hosted-bot request rather than a direct-bot authorization. */
+  authorizationContext?: Pick<PlatformAuthorizationRequestArgs,'sessionId'|'turnId'|'replyAnchor'>;
   platformOutcome?: (asked:Exclude<PlatformAuthorizationRequestResult,{kind:'legacy'}>,isCurrent:()=>boolean) => Promise<{status:ProviderAuthStatus}>;
   locale?: Locale;
   chatId?: string;
@@ -46,7 +49,7 @@ export async function requestBytedcliActorAuthorization(
   const input = {provider:'bytedcli' as const,openId,locale:deps.locale,chatId:deps.chatId};
   const deliver = (text:string,command:string) => deps.deliver(text,command,isCurrent);
   if (source !== 'local' && page) {
-    const asked = await (deps.askPlatform ?? askPlatformToAuthorize)({botConfig:cfg,openId,isCurrent,stillAllowed:isCurrent});
+    const asked = await (deps.askPlatform ?? askPlatformToAuthorize)({botConfig:cfg,openId,...deps.authorizationContext,isCurrent,stillAllowed:isCurrent});
     if (!isCurrent()) return unavailable();
     if (asked.kind === 'legacy') {
       const result = await deliverProviderLink(input,platformAuthLink(page,deps.locale),{deliver});
