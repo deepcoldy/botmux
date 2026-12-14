@@ -769,6 +769,7 @@ export class IdleDetector {
     // inputCycle reset that beginCliWriteCycle() runs before every write. The
     // original owning write's defer keeps deciding whether the predecessor
     // terminal is still ambiguous.
+    let droppedFoldedCarry = false;
     if (!defer) {
       const inherited = this.predecessorHold ?? this.pendingPredecessorInheritance;
       if (inherited) {
@@ -784,6 +785,8 @@ export class IdleDetector {
       }
     } else {
       // A new owning write supersedes any guard carried across the reset.
+      droppedFoldedCarry = !!this.pendingPredecessorInheritance?.folded
+        || !!this.predecessorHold?.folded;
       this.pendingPredecessorInheritance = undefined;
     }
     this.clearPredecessorHoldTimer();
@@ -792,8 +795,37 @@ export class IdleDetector {
       && (this.lastRootReport.state === 'working' || this.lastRootReport.state === 'blocked')
       ? { defer, folded: false, deadlineMonotonic: 0 } : undefined;
     this.predecessorHold = hold;
-    if (hold) this.armPredecessorHoldWatchdog(hold);
+    if (hold) {
+      this.armPredecessorHoldWatchdog(hold);
+    } else if (droppedFoldedCarry) {
+      // The reset preserved the folded root terminal so the carry could publish
+      // it. A defer-bearing write now owns the cycle but cannot arm a fresh
+      // hold (the root is already terminal), so hand that terminal back to the
+      // normal empty-table authority fallback instead of leaving an orphan
+      // terminal record with no release path.
+      this.releaseCarriedFoldedTerminal();
+    }
     this.rootDoneAvailableForWrite = false;
+  }
+
+  /** Drop a folded root terminal a carried guard preserved across reset and
+   *  arm the standard bounded authority fallback when nothing is busy. */
+  private releaseCarriedFoldedTerminal(): void {
+    const root = this.programStatusRecords.get('');
+    if (root && (root.state === 'done' || root.state === 'idle' || root.state === 'error')) {
+      this.programStatusRecords.delete('');
+    }
+    this.programStatusBlockInfo = null;
+    this.programStatusErrorMsg = undefined;
+    this.clearProgramStatusFallback();
+    this.programStatusAuthority = true;
+    if (!this.hasBusyProgramStatus() && this.programStatusRecords.size === 0) {
+      this.programStatusFallbackTimer = setTimeout(() => {
+        this.programStatusFallbackTimer = null;
+        this.exitProgramStatusAuthority();
+      }, PROGRAM_STATUS_FALLBACK_MS);
+      this.programStatusFallbackTimer.unref?.();
+    }
   }
 
   /**

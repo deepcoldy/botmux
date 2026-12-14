@@ -536,6 +536,26 @@ describe('IdleDetector program status', () => {
     detector.dispose();
   });
 
+  // A defer-bearing replacement write that discards a folded carry but cannot
+  // arm a fresh hold (root already terminal) must not leave the preserved root
+  // terminal as an orphan blocking the empty-table authority fallback. The
+  // 15s fallback exits authority and the 2s quiescence then publishes screen idle.
+  it('restores the bounded fallback when a defer-bearing write drops a folded carry', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'done', msg: 'Predecessor A' }); // folded
+    detector.reset({ inputCycle: true }); // preserves folded root; no empty fallback
+    detector.noteClaudePtyWrite(() => true); // new defer drops carry; root terminal
+    detector.feed('prompt redraw ❯');
+    vi.advanceTimersByTime(17_000); // 15s authority fallback + 2s quiescence
+    expect(idle).toHaveBeenCalledExactlyOnceWith('screen');
+    detector.dispose();
+  });
+
   // A root busy report that arrives while a FOLDED guard is sitting in the
   // reset carry (before the next write adopts it) is the successor turn's own
   // start evidence and must invalidate the stale folded carry. Otherwise the
