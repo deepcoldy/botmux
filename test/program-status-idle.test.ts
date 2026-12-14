@@ -556,6 +556,50 @@ describe('IdleDetector program status', () => {
     detector.dispose();
   });
 
+  // A production-faithful defer gate calls reset() (no inputCycle) on each
+  // guarded terminal. On the second folded terminal that reset temporarily
+  // empties the table and arms the 15s authority fallback; the fold must cancel
+  // it so the fallback cannot tear the guard down before the hold watchdog.
+  it('cancels the authority fallback when a terminal is folded under a live hold', () => {
+    vi.stubEnv('BOTMUX_TEST_PREDECESSOR_HOLD_MS', '60000');
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    const defer = vi.fn(() => { detector.reset(); return true; });
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(defer);
+    detector.observeProgramStatus({ state: 'done', msg: 'v1' });
+    detector.observeProgramStatus({ state: 'done', msg: 'v2 revised' }); // folds again
+    vi.advanceTimersByTime(15_000); // would be the authority fallback bound
+    expect(detector.programStatusActive()).toBe(true);
+    detector.observeProgramStatus({ state: 'idle' }); // late predecessor terminal
+    expect(idle).not.toHaveBeenCalledWith('program-status');
+    detector.dispose();
+  });
+
+  // When a defer-bearing replacement drops a folded carry while a busy child
+  // remains, the retained root terminal must survive until the child closes so
+  // the child closure publishes it; deleting the root strands authority.
+  it('keeps the folded root for child closure when a replacement drops the carry', () => {
+    vi.stubEnv('BOTMUX_TEST_PREDECESSOR_HOLD_MS', '1000');
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working', id: 'agent/1' });
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'done', msg: 'predecessor root' }); // fold
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true); // replacement drops carry; child busy
+    detector.observeProgramStatus({ state: 'done', id: 'agent/1' }); // child drains
+    detector.feed('ready ❯');
+    vi.advanceTimersByTime(30_000);
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
   // A root busy report that arrives while a FOLDED guard is sitting in the
   // reset carry (before the next write adopts it) is the successor turn's own
   // start evidence and must invalidate the stale folded carry. Otherwise the

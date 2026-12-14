@@ -611,6 +611,11 @@ export class IdleDetector {
         const activeHold = this.predecessorHold ?? predecessor;
         activeHold.folded = true;
         this.predecessorHold = activeHold;
+        // The folded hold now owns this terminal's bounded release (its own
+        // watchdog). A reset re-entered from defer() may have armed the generic
+        // 15s authority fallback with the root temporarily empty; cancel it so
+        // it cannot tear the guard down before the hold watchdog fires.
+        this.clearProgramStatusFallback();
         return;
       }
       // The owning write no longer defers (submission confirmed, grace
@@ -809,17 +814,22 @@ export class IdleDetector {
   }
 
   /** Drop a folded root terminal a carried guard preserved across reset and
-   *  arm the standard bounded authority fallback when nothing is busy. */
+   *  arm the standard bounded authority fallback when nothing is busy. When
+   *  busy children/evicted ids remain, keep the root terminal so the child
+   *  closure publishes it once the busy set drains; deleting it would strand
+   *  authority with no timer and no terminal. */
   private releaseCarriedFoldedTerminal(): void {
+    const hasBusy = this.hasBusyProgramStatus();
     const root = this.programStatusRecords.get('');
-    if (root && (root.state === 'done' || root.state === 'idle' || root.state === 'error')) {
+    const rootTerminal = !!root && (root.state === 'done' || root.state === 'idle' || root.state === 'error');
+    if (!hasBusy && rootTerminal) {
       this.programStatusRecords.delete('');
     }
     this.programStatusBlockInfo = null;
     this.programStatusErrorMsg = undefined;
     this.clearProgramStatusFallback();
     this.programStatusAuthority = true;
-    if (!this.hasBusyProgramStatus() && this.programStatusRecords.size === 0) {
+    if (!hasBusy && this.programStatusRecords.size === 0) {
       this.programStatusFallbackTimer = setTimeout(() => {
         this.programStatusFallbackTimer = null;
         this.exitProgramStatusAuthority();
