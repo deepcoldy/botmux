@@ -89,6 +89,7 @@ import { executeScheduledTaskForTargets, ScheduleTargetExecutionError } from '..
 import * as scheduleStore from '../src/services/schedule-store.js';
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { config } from '../src/config.js';
+import { isCodexAppCliId } from '../src/adapters/cli/types.js';
 
 const APP = 'cli_bot';
 const ALICE = 'ou_alice';
@@ -735,6 +736,9 @@ describe('target daemon consumes signed message authority', () => {
       streamingCardDisabledFor: () => false,
       // This harness isolates identity; Oncall acceptance has no configured source.
       registerOncallTurn: () => {},
+      // noteTurnReceived records admission time for the Codex family; bind the
+      // real predicate the extracted function references.
+      isCodexAppCliId,
       // refreshTurnCliIdentity's bot-actor owner promotion binds the real helpers.
       resolveConfiguredBotOwnerActor,
       botActorOwnerAuditLine,

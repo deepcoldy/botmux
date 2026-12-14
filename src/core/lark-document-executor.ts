@@ -12,9 +12,11 @@ import { LARK_DOCUMENT_NATIVE_TIMEOUT_MS, waitForLarkDocumentOperation } from '.
 import { validateLarkDocumentRequest } from './lark-document-command.js';
 import type { LarkDocumentRecipient } from './lark-document-recipient.js';
 import type { Brand } from '../im/lark/lark-hosts.js';
+import { startLarkToolProxy, executeHostedLarkToolRequest } from './lark-tool-proxy.js';
 
 export async function executeHostLarkDocument(request: LarkDocumentRequest, input: {
-  appId: string; brand: Brand; token: string; signal?: AbortSignal;
+  appId: string; brand: Brand; token?: string; signal?: AbortSignal;
+  hostedClient?: Client; isCurrent?: () => boolean;
   /** Host-only dependency seam; never read these from the route body. */
   binary?: string; timeoutMs?: number;
 }): Promise<Record<string, unknown>> {
@@ -23,6 +25,7 @@ export async function executeHostLarkDocument(request: LarkDocumentRequest, inpu
   const binary = input.binary ?? findRealToolBinary('lark-cli', process.env.PATH);
   if (!binary) throw new Error('document_delivery_native_cli_unavailable');
   const directory = mkdtempSync(join(tmpdir(), 'botmux-document-'));
+  let hostedProxy: Awaited<ReturnType<typeof startLarkToolProxy>> | undefined;
   try {
     const configDir = join(directory, 'config'); mkdirSync(configDir, { mode: 0o700 });
     writeFileSync(join(configDir, 'config.json'), JSON.stringify({ currentApp: input.appId,
@@ -30,9 +33,19 @@ export async function executeHostLarkDocument(request: LarkDocumentRequest, inpu
     const env = larkToolChildEnv({ ...process.env, HOME: directory }, {
       version: 2, appId: input.appId, brand: input.brand, sessionId: 'host-document', defaultAs: 'bot',
       accessKey: '', realBinary: binary, configDir, dataDir: directory,
-    }, { mode: 'bot', credential: input.token });
+    }, input.hostedClient ? undefined : { mode: 'bot', credential: input.token ?? '' });
     for (const name of Object.keys(env)) {
       if (/^(BOTMUX_|__OWNER_|FEISHU_|LARK_USER_|LARK_TENANT_)/.test(name)) delete env[name];
+    }
+    if (input.hostedClient) {
+      hostedProxy = await startLarkToolProxy({ brand: input.brand, forward: async request => {
+        input.signal?.throwIfAborted();
+        if (input.isCurrent && !input.isCurrent()) throw new Error('document_delivery_policy_changed');
+        const response = await executeHostedLarkToolRequest(input.hostedClient!, request, input.signal);
+        if (input.isCurrent && !input.isCurrent()) throw new Error('document_delivery_policy_changed');
+        return response;
+      } });
+      Object.assign(env, hostedProxy.env);
     }
     const args = request.command.split(' ');
     for (const [key, value] of Object.entries(request.options)) {
@@ -83,7 +96,7 @@ export async function executeHostLarkDocument(request: LarkDocumentRequest, inpu
       });
       if (input.signal?.aborted) abort();
     });
-  } finally { rmSync(directory, { recursive: true, force: true }); }
+  } finally { await hostedProxy?.close(); rmSync(directory, { recursive: true, force: true }); }
 }
 
 export async function transferLarkDocumentOwner(client: Client, documentId: string, recipient: LarkDocumentRecipient, signal?: AbortSignal): Promise<void> {
