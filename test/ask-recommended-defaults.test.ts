@@ -110,12 +110,15 @@ describe('question file and API validation', () => {
   it.each([null, 'a', [1], ['missing'], ['a', 'a'], ['a', 'b']])('rejects invalid single defaults %j', defaults => {
     expect(parseAskQuestions([{ ...question(), defaultSelectedKeys: defaults }])).toBe('bad_defaultSelectedKeys');
   });
-  it('accepts multi defaults, and file mode always requires submit', () => {
+  it('accepts multi defaults and preserves omitted defaultSelectedKeys without coercing to []', () => {
     const qs = [question({ multiSelect: true, defaultSelectedKeys: ['a', 'b'] })];
     expect(parseAskQuestionsFile(JSON.stringify(qs))).toEqual(qs);
     const legacy = { prompt: 'q', options, multiSelect: false };
     expect(parseAskQuestions([legacy])).toEqual([legacy]);
-    expect(parseAskQuestionsFile(JSON.stringify([legacy]))).toEqual([{ ...legacy, defaultSelectedKeys: [] }]);
+    expect(parseAskQuestionsFile(JSON.stringify([legacy]))).toEqual([legacy]);
+    expect(parseAskQuestionsFile(JSON.stringify([legacy]))[0]).not.toHaveProperty('defaultSelectedKeys');
+    const explicitEmpty = { ...legacy, defaultSelectedKeys: [] as string[] };
+    expect(parseAskQuestionsFile(JSON.stringify([explicitEmpty]))).toEqual([explicitEmpty]);
   });
   it.each(['bad json', '[]', '{}', '[null]'])('rejects malformed file %s', raw => {
     expect(() => parseAskQuestionsFile(raw)).toThrow();

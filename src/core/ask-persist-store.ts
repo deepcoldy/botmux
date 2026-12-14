@@ -79,6 +79,10 @@ export interface PersistedAsk {
   chatType?: 'group' | 'p2p';
   /** Optional app-scoped responder lock for host-owned approval asks. */
   answererOpenId?: string;
+  /** Optional sanitized display label for `answererOpenId`, shown in unauthorized-click toasts. */
+  answererLabel?: string;
+  /** Whether free-text thread replies may settle this ask (defaults to true when omitted). */
+  allowTextReply?: boolean;
   /** 显式 ask 要 @ 的人（daemon 已核实），跨重启保留以保证重发卡片仍带通知。 */
   mentionedOpenId?: string;
   deliveryTarget?: CreateAskInput['deliveryTarget'];

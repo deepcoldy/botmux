@@ -72,8 +72,11 @@ export function renderAskFormBody(ask: PendingAsk, locale: Locale, result?: AskR
     ...(extras.mention ? [{ tag: 'markdown', content: extras.mention }] : []),
     askForm(ask, [...blocks, submit]),
     askFooter(deadlineLine(ask, locale), [
-      en ? 'Submit choices and inputs together. A chat reply replaces the whole form; unsent defaults are not answers.'
-        : '选项与输入一起提交。也可在话题里写完整答案替代整张表单；未提交的预选不算回答。',
+      ask.allowTextReply === false
+        ? (en ? 'Submit choices and inputs together; unsent defaults are not answers.'
+          : '选项与输入一起提交；未提交的预选不算回答。')
+        : (en ? 'Submit choices and inputs together. A chat reply replaces the whole form; unsent defaults are not answers.'
+          : '选项与输入一起提交。也可在话题里写完整答案替代整张表单；未提交的预选不算回答。'),
       approvalDisclaimer,
       descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
     ]),

@@ -19,7 +19,8 @@ export class AskArgsError extends Error {
       | 'options_duplicate_key'
       | 'timeout_out_of_range'
       | 'timeout_not_number'
-      | 'mention_not_open_id',
+      | 'mention_not_open_id'
+      | 'answerer_label_invalid',
     message: string,
   ) {
     super(message);
@@ -189,12 +190,40 @@ export function findMissingAskEnv(
   return null;
 }
 
-/** Shared with the daemon validator so file input cannot silently lose defaults. */
+export const ASK_ANSWERER_LABEL_MAX_CHARS = 64;
+
+/** Sanitize and bound a human-readable responder display label for toast copy.
+ *  Replaces CR/LF/TAB with space, strips ASCII/C1 control characters and
+ *  Unicode bidi overrides, collapses whitespace, trims, and caps to 64 code points. */
+export function sanitizeAskAnswererLabel(raw: string): string | undefined {
+  const cleaned = raw
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return undefined;
+  const chars = [...cleaned];
+  return chars.length <= ASK_ANSWERER_LABEL_MAX_CHARS
+    ? cleaned
+    : chars.slice(0, ASK_ANSWERER_LABEL_MAX_CHARS).join('').trim();
+}
+
+/** Parse `--answerer-label <text>` → sanitized bounded display label. */
+export function parseAskAnswererLabel(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const sanitized = sanitizeAskAnswererLabel(raw);
+  if (!sanitized) {
+    throw new AskArgsError('answerer_label_invalid', '--answerer-label 不能为空或仅包含控制字符');
+  }
+  return sanitized;
+}
+
+/** Shared with the daemon validator so file input preserves omitted defaults without coercing to []. */
 export function parseAskQuestionsFile(raw: string) {
   let input: unknown;
   try { input = JSON.parse(raw); }
   catch { throw new AskArgsError('questions_invalid', '--questions-file 必须是有效 JSON 问题数组'); }
   const questions = parseAskQuestions(input);
   if (typeof questions === 'string') throw new AskArgsError('questions_invalid', `--questions-file: ${questions}`);
-  return questions.map(q => q.input || q.inputMode === 'text' ? q : ({ ...q, defaultSelectedKeys: q.defaultSelectedKeys ?? [] }));
+  return questions;
 }
