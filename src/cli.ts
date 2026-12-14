@@ -59,7 +59,13 @@ import { planScheduleFinalCleanup } from './cli/schedule-final-cleanup.js';
 import { execSync, execFileSync, spawnSync, spawn } from 'node:child_process';
 import { constants as fsConstants, existsSync, mkdirSync, copyFileSync, createReadStream, readFileSync, writeFileSync, renameSync, readdirSync, statSync, unlinkSync, rmSync, realpathSync, openSync, fstatSync, readSync, closeSync } from 'node:fs';
 import { underReadIsolation, sendCredFilePath, readSendCredJsonWithRetry } from './adapters/cli/read-isolation.js';
-import { registerSelfFromCredFile, resolveCliHostedTransport } from './cli/self-credential-registration.js';
+import {
+  canUseLiveHostedCredentialWithoutRelay,
+  lookupCliLiveBotConfig,
+  registerSelfFromCredFile,
+  resolveCliHostedTransport,
+  type CliLiveBotLookup,
+} from './cli/self-credential-registration.js';
 import { addPreviewImages, buildPreviewCard, isPreviewImageKey, parsePreviewCardArgs, previewCardHelp, previewCardUsage, type PreviewCardOptions } from './features/preview-card/card.js';
 import { createPreviewCardUpsert, previewCardPath, upsertPreviewCard } from './features/preview-card/store.js';
 import { atomicWriteFileSync } from './utils/atomic-write.js';
@@ -11582,7 +11588,10 @@ async function assertAssistantPeerSessionOrExit(target: SessionData, what: strin
   }
 }
 
-async function resolveSessionAppId(sessionIdArg: string | undefined): Promise<{ sid: string; larkAppId: string; session: SessionData }> {
+async function resolveSessionAppId(
+  sessionIdArg: string | undefined,
+  options?: { protectedLookup?: CliLiveBotLookup },
+): Promise<{ sid: string; larkAppId: string; session: SessionData }> {
   process.env.SESSION_DATA_DIR ??= resolveDataDir();
   const sid = sessionIdArg ?? findAncestorSessionId() ?? process.env.BOTMUX_SESSION_ID;
   if (!sid) {
@@ -11614,10 +11623,23 @@ async function resolveSessionAppId(sessionIdArg: string | undefined): Promise<{ 
     console.error(`session ${sid} 缺少 larkAppId，无法获取消息`);
     process.exit(1);
   }
-  // Ensure bot is registered so getBotClient works
+  // Ensure bot is registered so getBotClient works.
   const { registerBot, loadBotConfigs } = await import('./bot-registry.js');
+  // The history/quoted no-relay bypass already registered the exact lookup it
+  // validated as hosted. Do not let this bulk re-read overwrite that app: a
+  // duplicate app row (hosted then direct) or a concurrent transport switch in
+  // bots.json would otherwise make the last registerBot win and reconstruct a
+  // direct AppSecret client. Every row for the protected appId is skipped; the
+  // validated snapshot stays authoritative. Other apps (e.g. --session-id on a
+  // different bot) still register normally.
+  const protectedAppId = options?.protectedLookup?.status === 'loaded'
+    ? options.protectedLookup.live?.larkAppId
+    : undefined;
   try {
-    for (const cfg of loadBotConfigs()) registerBot(cfg);
+    for (const cfg of loadBotConfigs()) {
+      if (protectedAppId && cfg.larkAppId === protectedAppId) continue;
+      registerBot(cfg);
+    }
   } catch { /* ignore */ }
   return { sid, larkAppId: s.larkAppId, session: s };
 }
@@ -11827,9 +11849,10 @@ async function cmdTopNotice(rest: string[]): Promise<void> {
  * so history / quoted go to the host through the session outbox (see
  * cli/relay-session-tool.ts). `protectedResults` also selects the host reader so
  * exact human grants are rebuilt there; its read-only index remains the direct
- * fail-closed fallback. Returns only for a host re-exec or an unserved relay.
+ * fail-closed fallback. Returns for a host re-exec, an unserved relay, or a
+ * validated non-isolated live hosted registration.
  */
-async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest: string[]): Promise<void> {
+async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest: string[]): Promise<CliLiveBotLookup | undefined> {
   const relayDir = process.env.BOTMUX_SEND_RELAY?.trim();
   if (process.env.BOTMUX_HOST_RELAY_AUTHORIZED === '1') return;
   const appId = process.env.BOTMUX_LARK_APP_ID?.trim();
@@ -11843,9 +11866,21 @@ async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest
     : undefined;
   // Live transport wins over a stale hosted descriptor after a switch back to
   // direct; only an unavailable registry (filesystem isolation) falls back to cred.
-  const hostedCredential = resolveCliHostedTransport(appId, cred);
+  // This lookup is the single snapshot for the transport verdict, the no-relay
+  // gate and — on the verified bypass — the registration below, so a registry
+  // change between the gate and registration cannot resurrect a stale direct
+  // AppSecret.
+  const liveLookup = lookupCliLiveBotConfig(appId);
+  const hostedCredential = resolveCliHostedTransport(appId, cred, liveLookup);
   if (!relayDir) {
-    if (hostedCredential) throw new Error('托管凭据不可用：当前沙箱缺少认证宿主 relay');
+    if (hostedCredential) {
+      // A normal host pane has no sandbox outbox. Let the following self
+      // registration use its live hosted proxy only after the same live-config
+      // and local-credential checks; isolated/unreadable/conflicting states stay
+      // fail-closed and can never fall back to an AppSecret.
+      if (canUseLiveHostedCredentialWithoutRelay(liveLookup)) return liveLookup;
+      throw new Error('托管凭据不可用：当前沙箱缺少认证宿主 relay');
+    }
     return;
   }
   // Only a watcher that serves session tools advertises it. Hosted panes must
@@ -11925,10 +11960,11 @@ async function cmdHistory(rest: string[]): Promise<void> {
   catch (err: any) { console.error(err.message); process.exit(2); }
   // No-transport turn has no Feishu chat history to read — central hard gate.
   assertTurnTransportOrExit('history');
-  await relaySessionToolIfSecretWithheld('history', rest);
+  const historyLiveLookup = await relaySessionToolIfSecretWithheld('history', rest);
   // Read isolation: register this bot from its cred file so the Lark client is
-  // available without reading the denied bots.json (same as cmdSend).
-  await registerSelfFromCredFile();
+  // available without reading the denied bots.json (same as cmdSend). On the
+  // verified no-relay live-hosted bypass, reuse the gate's validated snapshot.
+  await registerSelfFromCredFile(historyLiveLookup);
   // Clamp to a positive count: the underlying list helpers treat pageSize <= 0
   // (and non-finite) as "unlimited / read the whole chat", which is reserved for
   // internal callers. A stray `--limit 0` or a typo like `--limit abc` (→ NaN)
@@ -11937,7 +11973,7 @@ async function cmdHistory(rest: string[]): Promise<void> {
   const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : 50;
   const scopeArg = argValue(rest, '--scope') ?? 'session';
   const sessionIdArg = argValue(rest, '--session-id');
-  const { sid, larkAppId: appId, session: s } = await resolveSessionAppId(sessionIdArg);
+  const { sid, larkAppId: appId, session: s } = await resolveSessionAppId(sessionIdArg, { protectedLookup: historyLiveLookup });
   // Target-aware gate: a --session-id pointing at a virtual/apiOnly session must
   // be refused even from a normal turn (env gate above can't see the argument).
   assertSessionTransportOrExit({ chatId: s.chatId, larkAppId: appId }, 'history');
@@ -12081,9 +12117,9 @@ async function cmdQuoted(rest: string[]): Promise<void> {
     console.error("botmux quoted refused: --remote-runner-session-tool requires the owning worker\'s live turn authority");
     process.exit(2);
   }
-  await relaySessionToolIfSecretWithheld('quoted', rest);
-  await registerSelfFromCredFile();
-  const { sid, larkAppId: appId, session: quotedSession } = await resolveSessionAppId(sessionIdArg);
+  const quotedLiveLookup = await relaySessionToolIfSecretWithheld('quoted', rest);
+  await registerSelfFromCredFile(quotedLiveLookup);
+  const { sid, larkAppId: appId, session: quotedSession } = await resolveSessionAppId(sessionIdArg, { protectedLookup: quotedLiveLookup });
   assertSessionTransportOrExit({ chatId: quotedSession.chatId, larkAppId: appId }, 'quoted');
   await assertAssistantPeerSessionOrExit(quotedSession, 'quoted');
   // 个人助理模式：引用只能引本会话所在群的消息（message_id 是全局的，不限就能读到
