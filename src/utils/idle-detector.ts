@@ -439,13 +439,13 @@ export class IdleDetector {
    *  reach the CLI (or a flush is about to try one); it also ends the startup
    *  phase of `programStatusFollowsInputCycle`. */
   reset(opts: { inputCycle?: boolean } = {}): void {
-    // When a folded guard is carried across this reset, its folded root
-    // terminal record is the evidence the watchdog/defer still has to publish
-    // on release; keep it instead of deleting it with the stale terminals. The
-    // guard may already be in the carry slot (the second same-write reset), so
-    // check both states.
-    const preserveFoldedRootTerminal = opts.inputCycle
-      && (!!this.predecessorHold?.folded || !!this.pendingPredecessorInheritance?.folded);
+    // When a folded guard is live, its folded root terminal is the evidence the
+    // watchdog/defer still has to publish on release; keep it across ANY reset
+    // (the production defer gate calls a plain reset() too), instead of deleting
+    // it and arming the generic 15s fallback that would tear the guard down
+    // early. The guard may be active or already in the carry slot.
+    const preserveFoldedRootTerminal =
+      !!this.predecessorHold?.folded || !!this.pendingPredecessorInheritance?.folded;
     if (opts.inputCycle) {
       this.previousClaudeDone = undefined;
       // The worker issues this reset more than once around one write (flush

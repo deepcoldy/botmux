@@ -615,6 +615,50 @@ describe('IdleDetector program status', () => {
     detector.dispose();
   });
 
+  // A plain reset() (the production defer gate calls reset() with no argument)
+  // after a fold must also preserve the folded root: otherwise the empty table
+  // arms the 15s fallback and publishes screen idle around 17s, before the
+  // longer hold watchdog (20s here) can bound the release.
+  it('does not let a post-fold plain reset release the guard before the watchdog (active)', () => {
+    vi.stubEnv('BOTMUX_TEST_PREDECESSOR_HOLD_MS', '20000');
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'done', msg: 'A' }); // folded, active hold
+    detector.reset(); // plain reset after fold
+    detector.feed('prompt redraw ❯');
+    vi.advanceTimersByTime(17_000);
+    expect(idle).not.toHaveBeenCalled();
+    expect(detector.programStatusActive()).toBe(true);
+    vi.advanceTimersByTime(3_000); // reach the original 20s watchdog bound
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  // Same guarantee when the folded guard is already in the carry slot.
+  it('does not let a post-fold plain reset release the guard before the watchdog (carry)', () => {
+    vi.stubEnv('BOTMUX_TEST_PREDECESSOR_HOLD_MS', '20000');
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'done', msg: 'A' }); // folded
+    detector.reset({ inputCycle: true }); // -> carry
+    detector.reset(); // plain reset while pending
+    detector.feed('prompt redraw ❯');
+    vi.advanceTimersByTime(17_000);
+    expect(idle).not.toHaveBeenCalled();
+    expect(detector.programStatusActive()).toBe(true);
+    vi.advanceTimersByTime(3_000);
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
   // A root busy report that arrives while a FOLDED guard is sitting in the
   // reset carry (before the next write adopts it) is the successor turn's own
   // start evidence and must invalidate the stale folded carry. Otherwise the
