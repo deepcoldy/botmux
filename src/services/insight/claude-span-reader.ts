@@ -148,7 +148,10 @@ function contextPointForUsage(turnIndex: number, msg: any): TurnContextPoint | u
 }
 
 export function parseClaudeInsight(path: string, opts: InsightReaderOptions = {}): InsightParseResult {
-  const read = readCompleteJsonlObjects(path, opts.maxTranscriptBytes);
+  const read = readCompleteJsonlObjects(path, {
+    maxBytes: opts.maxTranscriptBytes,
+    writableTreeRoot: opts.writableTreeRoot,
+  });
   const spans: RawInsightSpan[] = [];
   const pending = new Map<string, RawInsightSpan>();
   let firstEventMs: number | undefined;
@@ -167,7 +170,7 @@ export function parseClaudeInsight(path: string, opts: InsightReaderOptions = {}
     if (isUserPromptEvent(entry)) {
       currentTurn++;
       turnActivityMs[currentTurn] = ms;
-      const preview = safePromptPreview(promptText(entry), opts.promptMax);
+      const preview = safePromptPreview(promptText(entry), opts);
       if (preview) turnPrompts[currentTurn] = preview;
     }
 

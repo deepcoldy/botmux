@@ -26,7 +26,7 @@ import { ipcRoute, startIpcServer, setLarkAppId, setIpcAuthSecret, setBotRenamer
 } from '../src/core/dashboard-ipc-server.js';
 import { rmwBotEntry } from '../src/services/config-store.js';
 import { cliAuthBind, signCliAuth } from '../src/dashboard/auth.js';
-import { dashboardEventBus } from '../src/core/dashboard-events.js';
+import { dashboardEventBus, type DashboardEvent } from '../src/core/dashboard-events.js';
 import * as groupsStore from '../src/services/groups-store.js';
 import * as runAsModule from '../src/core/run-as.js';
 import { invalidateGlobalConfigCache, setGroupOwnerNoticeEnabled } from '../src/global-config.js';
@@ -6300,6 +6300,7 @@ describe('GET /api/sessions', () => {
         .filter(event => event.type === 'session.update' && event.body?.sessionId === row.sessionId)
         .map(event => event.body.patch);
       expect(closePatches.some(patch => patch?.status === 'closed' && patch.restoreFailed === null)).toBe(true);
+      events.length = 0;
 
       const resumeRes = await fetch(`${base}/sessions/${row.sessionId}/resume`, {
         method: 'POST',
@@ -6309,15 +6310,13 @@ describe('GET /api/sessions', () => {
       expect(resumeRes.status).toBe(200);
       expect(await resumeRes.json()).toMatchObject({ ok: true });
 
-      // The resume patches must explicitly drop the client-side marker: the
-      // browser store shallow-merges session.update patches, so omitting the
-      // key would leave restoreFailed:true and the label would reappear once
-      // status flips back to active.
-      const resumePatches = events
-        .filter(event => event.type === 'session.update' && event.body?.sessionId === row.sessionId)
-        .map(event => event.body.patch)
-        .filter(patch => patch?.status === 'active');
-      expect(resumePatches.some(patch => patch.restoreFailed === null)).toBe(true);
+      // Resume upserts the full live row, which replaces the closed row in the
+      // browser store and must not carry the restore-failure marker.
+      const resumeRows = events
+        .filter(event => event.type === 'session.spawned' && event.body?.session?.sessionId === row.sessionId)
+        .map(event => event.body.session);
+      expect(resumeRows).toContainEqual(expect.objectContaining({ status: 'dormant' }));
+      expect(resumeRows.some(resumed => 'restoreFailed' in resumed)).toBe(false);
 
       // After resume the session is registered as a live runtime row and the
       // detail projection carries no failure marker.
@@ -8194,6 +8193,8 @@ describe('POST /api/sessions/:sessionId/resume', () => {
     const prevConfigDataDir = config.session.dataDir;
     const registry = new Map<string, any>();
     const forkSpy = vi.spyOn(workerPool, 'forkWorker').mockImplementation(() => {});
+    const events: DashboardEvent[] = [];
+    const off = dashboardEventBus.subscribe(event => events.push(event));
     try {
       config.session.dataDir = dataDir;
       sessionStore.init('test-app');
@@ -8218,7 +8219,25 @@ describe('POST /api/sessions/:sessionId/resume', () => {
       expect(body).toMatchObject({ ok: true, sessionId: session.sessionId, wake: false });
       expect(registry.get(sessionKey('om_resume', ''))?.session.sessionId).toBe(session.sessionId);
       expect(forkSpy).not.toHaveBeenCalled();
+
+      const detail = await requestJson(handle.port, `/api/sessions/${session.sessionId}`);
+      expect(detail.json?.session).toMatchObject({ status: 'dormant' });
+      // The live row must match the snapshot: no worker means dormant, and the
+      // closed row's closedAt-based lastMessageAt must not survive the upsert.
+      const rows = events.flatMap(event => event.type === 'session.spawned' && event.body.session?.sessionId === session.sessionId
+        ? [event.body.session]
+        : []);
+      expect(rows).toHaveLength(1);
+      expect(detail.json.session.lastMessageAt).toEqual(expect.any(Number));
+      expect(rows[0]).toMatchObject({
+        status: detail.json.session.status,
+        lastMessageAt: detail.json.session.lastMessageAt,
+      });
+      expect(rows[0].closedAt).toBeUndefined();
+      expect(events.some(event => event.type === 'session.update' && event.body.sessionId === session.sessionId
+        && event.body.patch?.status !== undefined)).toBe(false);
     } finally {
+      off();
       forkSpy.mockRestore();
       workerPool.setActiveSessionsRegistry(new Map());
       sessionStore.init('test-app');
@@ -9704,6 +9723,53 @@ describe('schedule dedicated task execution position', () => {
 });
 
 describe('POST /api/schedules execution position', () => {
+  describe('personal schedule API', () => {
+    afterEach(() => {
+      vi.mocked(scheduler.addTask).mockRestore();
+      vi.mocked(larkClient.resolveAllowedUsersWithMap).mockRestore();
+    });
+    it('returns personal recipients after creating a task without a group binding', async () => {
+      setLarkAppId('cli_schedule_test');
+      vi.spyOn(larkClient, 'resolveAllowedUsersWithMap').mockResolvedValue({
+        map: new Map([['alice@example.com', 'ou_alice'], ['ou_bob', 'ou_bob']]),
+        resolved: ['ou_alice', 'ou_bob'],
+      } as any);
+      vi.spyOn(scheduler, 'addTask').mockImplementation((params: any) => ({
+        ...params, id: 'abcdef12', parsed: { kind: 'interval', minutes: 30, display: 'every 30m' },
+        enabled: true, createdAt: new Date().toISOString(), deliver: 'origin',
+      }));
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/schedules`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'Personal report', schedule: 'every 30m', prompt: 'Generate report',
+          workingDir: process.cwd(), executionPosition: 'task',
+          resultDelivery: { users: ['alice@example.com', 'ou_bob'], chats: [] } }),
+      });
+      expect(res.status).toBe(200);
+      const created = (await res.json()).task;
+      expect(created).toMatchObject({ chatId: 'schedule-private', executionPosition: 'task',
+        resultDelivery: { users: ['alice@example.com', 'ou_bob'], chats: [] } });
+      expect(created.feishuChatLink).toBeFalsy();
+    });
+
+    it('refuses personal creation before saving when a recipient cannot be resolved by the selected bot', async () => {
+      setLarkAppId('cli_schedule_test');
+      vi.spyOn(larkClient, 'resolveAllowedUsersWithMap').mockResolvedValue({ map: new Map(), resolved: [] } as any);
+      const addSpy = vi.spyOn(scheduler, 'addTask');
+      addSpy.mockClear();
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/schedules`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'Personal report', schedule: 'every 30m', prompt: 'Generate report',
+          workingDir: process.cwd(), resultDelivery: { users: ['ou_unresolved'], chats: [] } }),
+      });
+      expect(res.status).toBe(400);
+      expect((await res.json()).error).toBe('schedule_result_user_unresolved');
+      expect(addSpy).not.toHaveBeenCalled();
+    });
+
+  });
+
   it('returns protected precondition values to management across create, keep, pause, replace, resume, and clear', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-schedule-precondition-'));
     const previousDataDir = config.session.dataDir;

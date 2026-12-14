@@ -73,6 +73,7 @@ The bot updates its card as it works and posts the result when finished. You can
 
 ## More capabilities and docs
 
+- [TMates Managed Agent](docs/tmates.md) supports multi-turn cloud tasks from Feishu and Lark. The setup guide is in Chinese.
 - **New-user path**: [Documentation home](https://deepcoldy.github.io/botmux/en/) · [Quickstart](https://deepcoldy.github.io/botmux/en/quickstart) · [FAQ](https://deepcoldy.github.io/botmux/en/faq)
 - **More ways to collaborate**: [Parallel topics](https://deepcoldy.github.io/botmux/en/multi-topic) · [Roles and teams](https://deepcoldy.github.io/botmux/en/roles) · [Separate sessions per person](https://deepcoldy.github.io/botmux/en/global-settings#xpi) · [Voice summaries](https://deepcoldy.github.io/botmux/en/voice)
 - **Supported AI tools**: 30+ CLI / agent adapters, including local NCA, AtomCode, CodeBuddy Code, and Qoder CLI. [See the full list and configuration](https://deepcoldy.github.io/botmux/en/adapters).

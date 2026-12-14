@@ -163,9 +163,11 @@ const CONSUMERS: Record<string, Rule> = {
   },
   'core/session-manager.ts::restoreActiveSessionsBeforeCapacityReady::closeSession': {
     category: 'background',
-    why: 'Restore CLI-mismatch and durable prepared-Mojo recovery: a refusal '
-      + 'quarantines the row instead of leaving it active-but-unregistered.',
-    count: 2,
+    why: 'Restore CLI-mismatch, durable prepared-Mojo recovery and interrupted '
+      + 'TMates close-fence recovery: a refusal/throw is logged and the row is '
+      + 'fenced (quarantine marker + retained closingStep) for an explicit /close '
+      + 'retry instead of being counted as closed or falling back to a normal reattach.',
+    count: 3,
   },
   'core/session-manager.ts::resumeSession::closeSession': {
     category: 'user_surface',

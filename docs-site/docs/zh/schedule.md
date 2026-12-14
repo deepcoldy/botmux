@@ -61,6 +61,38 @@ cron 和「每天 9 点」这类写法的触发时间、「明天 9:00」怎么�
 
 例外是直接写日期时间：不带偏移的 `2026-12-01T10:00` 按主机时区理解，不跟这个设置。想固定时区就带上偏移，比如 `2026-12-01T10:00+08:00`。
 
+## 发送对象：群聊或个人
+
+Dashboard 在「绑定群聊」前提供「发送对象」。选择群聊后，继续使用下方四种执行位置；选择个人后，填写接收用户，无需绑定群聊。用户支持多选，用逗号分隔飞书邮箱或当前 Bot 的用户 ID，最多 20 位。每轮任务执行一次，同一结果分别发给所选用户，执行身份仍是任务创建人或已配置的执行者。
+
+<img src="/img/schedule-personal-delivery.png" alt="定时任务选择个人发送，配置多位接收用户，并选择直接发送、新话题或本任务专属话题" />
+
+个人模式支持三种发送方式：
+
+| 发送方式 | 效果 |
+| --- | --- |
+| 直接发送（默认） | 结果直接发到与 Bot 的私聊 |
+| 每次新话题 | 每轮在各用户的私聊中创建独立话题 |
+| 本任务专属话题 | 首次发送时创建话题，后续持续发到该用户的同一话题 |
+
+话题方式支持标题；在私聊话题内回复会继续留在该话题。定时任务使用自己的执行上下文，不读取接收用户的日常私聊历史。群聊和个人不能同时选择；切换对象后只保存当前选择。部分用户发送失败时，已确认成功的目标不会重复发送。
+
+```bash
+# 默认直接私聊，无需 --chat-id
+botmux schedule add "每日9:00" "生成日报" --result-users user-a@example.com,user-b@example.com
+
+# 每轮创建私聊话题
+botmux schedule add "每日9:00" "生成日报" --result-users user-a@example.com --result-position new-topic --topic-title "{{date}} 日报"
+
+# 持续使用每位用户的任务专属话题
+botmux schedule add "every 2h" "巡检服务" --result-users user-a@example.com --result-position task --topic-title "服务巡检"
+
+# 修改个人目标及发送方式
+botmux schedule update <id> --result-users user-a@example.com --result-position task --result-topic-title "服务巡检"
+```
+
+旧群聊任务沿用原行为。若已有任务同时配置了用户和群聊，需在 Dashboard 重新选择一种发送对象并保存后再运行。
+
 ## 结果发到哪：执行位置
 
 **默认在群消息顶层执行**，即使你是在某个话题里建的任务，也不会自动回到这个话题。想换位置，选下面这几种：
@@ -224,6 +256,24 @@ botmux schedule update <id> --no-message-trigger
 - 每个群各自独立调用一次模型，一个群失败不影响其他群；模型调用量会随群数增加。
 - Bash 前置条件每次调度只跑一次，结果对所有群共用。
 - 执行位置选「本任务专属话题」或指定某个已有话题时，只能绑一个群。
+
+## 用 CLI 指定结果群
+
+CLI 还可以用 `--result-chats` 把结果显式投递给一个或多个群，取代执行会话的默认回复：任务仍在 `--chat-id` 指定的会话里执行（上下文与工作目录不变），但结果只发到 `--result-chats` 列出的群。`--result-chats` 与 `--result-users` 互斥，不能同时使用；Dashboard 的「发送对象」同样只在群聊与个人之间二选一，不提供混合目标。
+
+```bash
+# 在 oc_execution 执行，结果只发给 oc_team、oc_reports
+botmux schedule add "0 9 * * *" "生成日报" --chat-id oc_execution \
+  --result-chats oc_team,oc_reports
+
+# update 整体替换结果目标；清除后恢复执行会话的默认投递
+botmux schedule update <task-id> --result-chats oc_team
+botmux schedule update <task-id> --no-result-delivery
+```
+
+群 ID 为 `oc_` 开头，用户可填写飞书邮箱、本 Bot 应用下的 `ou_`，或同租户可解析的 `on_`。每轮执行会先解析并冻结目标身份；查不到用户时该轮记录失败，结果不会转发到未选中的群。`update` 中的结果目标会整体替换，需要保留全部目标时请一并传入。
+
+每轮冻结接收目标与发送方式，任务执行中的配置修改从下一轮生效。投递回执按目标持久化；重试同一结果时跳过已经成功的目标。静默任务仍只在模型调用 `botmux send` 时投递。历史上同时配置了用户和群的旧任务保持可读，但必须在 Dashboard 重新选择一种发送对象后才能执行。
 
 ## 按任务指定模型
 

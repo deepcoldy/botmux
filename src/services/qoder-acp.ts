@@ -974,6 +974,17 @@ function parsePromptQueueingCapability(init: Json): boolean {
   return false;
 }
 
+/** ACP advertises native image prompt blocks via
+ *  `agentCapabilities.promptCapabilities.image === true`. Anything else
+ *  (missing field, older qodercli) must stay on the text+path fallback. */
+function parsePromptImageCapability(init: Json): boolean {
+  const promptCapabilities = isObject(init.agentCapabilities)
+    && isObject(init.agentCapabilities.promptCapabilities)
+    ? init.agentCapabilities.promptCapabilities
+    : undefined;
+  return promptCapabilities?.image === true;
+}
+
 interface PendingRpc {
   method: string;
   resolve: (value: Json) => void;
@@ -1061,11 +1072,13 @@ class QoderAcpConnection {
   private readonly onStderr?: (chunk: string) => void;
   private readonly onStdinWrite?: (chunk: string) => void;
   private readonly onDisconnected?: () => void;
+  private readonly onWarning?: (warning: string) => void;
   private readonly earlyUpdates: Json[] = [];
 
   private sessionId = '';
   private agentCapabilities: Json = {};
   private promptQueueingSupported = false;
+  private promptImageSupported = false;
   private canClose = true;
   private nextId = 1;
   private childExited = false;
@@ -1109,6 +1122,7 @@ class QoderAcpConnection {
     this.onStderr = opts.onStderr;
     this.onStdinWrite = opts.onStdinWrite;
     this.onDisconnected = opts.onDisconnected;
+    this.onWarning = opts.onWarning;
 
     let markExited!: () => void;
     this.exited = new Promise<void>(resolve => {
@@ -1240,6 +1254,7 @@ class QoderAcpConnection {
       }
       conn.agentCapabilities = isObject(init.agentCapabilities) ? init.agentCapabilities : {};
       conn.promptQueueingSupported = parsePromptQueueingCapability(init);
+      conn.promptImageSupported = parsePromptImageCapability(init);
       const sessionCaps = isObject(conn.agentCapabilities.sessionCapabilities)
         ? conn.agentCapabilities.sessionCapabilities
         : undefined;
@@ -1358,6 +1373,10 @@ class QoderAcpConnection {
 
   get supportsPromptQueueing(): boolean {
     return this.promptQueueingSupported;
+  }
+
+  get supportsImagePrompt(): boolean {
+    return this.promptImageSupported;
   }
 
   private headTurn(): ActiveTurnState | undefined {
@@ -1748,7 +1767,22 @@ class QoderAcpConnection {
     if (this.inFlightTurns.some(turn => turn.cancelRequested)) {
       throw new Error('qoder_acp_busy');
     }
-    const promptBlocks = normalizePromptBlocks(turn);
+    let promptBlocks = normalizePromptBlocks(turn);
+    // Authoritative capability gate on the exact connection that sends this
+    // prompt: the negotiated flag belongs to this initialize (so a reconnect
+    // that supports images is not blocked by an earlier failed probe), and it
+    // covers every image source, including the legacy frame.images channel.
+    if (!this.promptImageSupported) {
+      const imageCount = promptBlocks.filter(block => block.type === 'image').length;
+      if (imageCount > 0) {
+        promptBlocks = promptBlocks.filter(block => block.type !== 'image');
+        try {
+          this.onWarning?.(
+            `[qoder-vision] qodercli did not advertise promptCapabilities.image; dropped ${imageCount} image block(s), sending text only`,
+          );
+        } catch { /* diagnostic observer must not block the turn */ }
+      }
+    }
 
     const turnLifetime = new AbortController();
     const signals: AbortSignal[] = [turnLifetime.signal, this.lifetime.signal];
@@ -2568,6 +2602,10 @@ export class QoderAcpSession {
 
   supportsPromptQueueing(): boolean {
     return Boolean(this.connection?.isAlive() && this.connection.supportsPromptQueueing);
+  }
+
+  supportsImagePrompt(): boolean {
+    return Boolean(this.connection?.isAlive() && this.connection.supportsImagePrompt);
   }
 
   isConnected(): boolean {

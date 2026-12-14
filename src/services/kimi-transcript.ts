@@ -34,6 +34,7 @@ import {
   isKimiSessionId,
   kimiHome,
   readKimiSessionIndex,
+  resolveKimiHome,
   sameKimiWorkDir,
   type KimiSessionIndexEntry,
 } from '../adapters/cli/kimi-session.js';
@@ -104,8 +105,8 @@ const INDEX_TAIL_BYTES = 8 * 1024;
  *  (observed in tight test loops and possible on a fast disk), and size still
  *  changes when `lastPrompt` changes. Size alone is not enough — an
  *  equal-length rewrite would be invisible — so both are kept. */
-export function kimiSessionIndexStamp(env: NodeJS.ProcessEnv = process.env): string {
-  const home = kimiHome(env);
+export function kimiSessionIndexStamp(env: NodeJS.ProcessEnv = process.env, workingDir?: string): string {
+  const home = resolveKimiHome(env, workingDir);
   const indexPath = join(home, 'session_index.jsonl');
   let size: number;
   let mtimeMs: number;
@@ -136,9 +137,10 @@ export function kimiSessionIndexStamp(env: NodeJS.ProcessEnv = process.env): str
 export function findKimiWireBySessionId(
   kimiSessionId: string,
   env: NodeJS.ProcessEnv = process.env,
+  workingDir?: string,
 ): string | undefined {
   if (!isKimiSessionId(kimiSessionId)) return undefined;
-  const home = kimiHome(env);
+  const home = resolveKimiHome(env, workingDir);
   const entries = readKimiSessionIndex(home);
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
@@ -242,7 +244,7 @@ export function findKimiWireForBotmuxSession(
   opts: FindKimiWireOptions = {},
 ): string | undefined {
   if (!botmuxSessionId) return undefined;
-  const home = kimiHome(opts.env ?? process.env);
+  const home = resolveKimiHome(opts.env ?? process.env, workingDir);
   const marker = `<session_id>${botmuxSessionId}</session_id>`;
   const entries = readKimiSessionIndex(home);
   for (let i = entries.length - 1; i >= 0; i--) {
@@ -261,10 +263,11 @@ export function findKimiWireForBotmuxSession(
 export function readKimiModelContextWindow(
   modelAlias: string | undefined,
   env: NodeJS.ProcessEnv = process.env,
+  workingDir?: string,
 ): number | undefined {
   if (!modelAlias) return undefined;
   let text: string;
-  try { text = readFileSync(join(kimiHome(env), 'config.toml'), 'utf8'); } catch { return undefined; }
+  try { text = readFileSync(join(resolveKimiHome(env, workingDir), 'config.toml'), 'utf8'); } catch { return undefined; }
   let inSection = false;
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim();

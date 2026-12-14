@@ -1,4 +1,5 @@
 import { INTERNAL_TASK_BLOCK_ROUTE, handleInternalTaskBlock, type InternalTaskBlockCommand } from '../services/internal-task-blocked-runtime.js';
+import { normalizeScheduleResultDelivery, resolveScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID, type ScheduleResultDelivery } from './schedule-result-targets.js';
 import { validateInternalTaskBlockRequest } from '../services/internal-task-blocked-store.js';
 import { assertInternalWorkerImAllowed } from '../services/internal-task-output-policy.js';
 import { registerInternalTaskBlock } from '../services/internal-task-blocked-runtime.js';
@@ -620,6 +621,7 @@ import {
   type HeadlessSessionRecord,
 } from '../services/headless-session-store.js';
 import { isTtadkWrapper, resolveCliSelection, selectionKeyForBot } from '../setup/cli-selection.js';
+import { isTMatesSelection } from '../adapters/tmates/selection.js';
 import { authorizeClaudeModelWrite } from '../services/claude-replace-policy.js';
 import { type CliAvailabilityProbe } from '../setup/cli-availability.js';
 import { agentSaveProbePlan, probeAgentSaveAvailability, resolveAgentSaveSelection, AgentSaveProbeError } from '../dashboard/agent-save-probe.js';
@@ -11534,23 +11536,6 @@ ipcRoute('POST', '/api/sessions/:sessionId/resume', async (req, res, params) => 
   // session is usable right away. Off by default keeps every existing caller's
   // behaviour unchanged.
   const wake = new URL(req.url ?? '/', 'http://localhost').searchParams.get('wake') === '1';
-  // Tell the dashboard the row flipped back to active (mirror of session.update
-  // emitted by closeSession). Use `null` for closedAt — `undefined` would be
-  // dropped by JSON.stringify on the SSE wire and the aggregator's spread
-  // (`{...cur, ...patch}`) would leave the stale closedAt in place.
-  dashboardEventBus.publish({
-    type: 'session.update',
-    body: {
-      sessionId,
-      patch: {
-        status: 'active',
-        closedAt: null,
-        restoreFailed: null,
-        queuedActivationPending: null,
-        queuedActivationTailCount: null,
-      },
-    },
-  });
 
   // Notify the original chat so humans see why the session is alive again.
   // Routing follows session.scope — thread-scope replies into the thread root
@@ -11972,6 +11957,7 @@ export interface ScheduleRow {
   notify?: ScheduledTask['notify'];
   ownerOpenId?: ScheduledTask['ownerOpenId'];
   deliver?: 'origin' | 'local' | 'new-topic';
+  resultDelivery?: ScheduleResultDelivery;
   silent?: boolean;
   followActive?: boolean;
   /** Per-task CLI model / effort; absent means "the bot's configuration". */
@@ -12179,11 +12165,12 @@ function composeScheduleRow(t: ScheduledTask): ScheduleRow {
     ownerOpenId: t.ownerOpenId,
     deliver: t.deliver ?? 'origin',
     silent: t.silent,
+    resultDelivery: t.resultDelivery,
     followActive: t.followActive === true ? true : undefined,
     model: t.model,
     reasoningEffort: t.reasoningEffort,
     ...schedulePreconditionProjection(t),
-    feishuChatLink: feishuChatLink(t.chatId, getBotBrand(t.larkAppId)),
+    feishuChatLink: isSchedulePrivateDelivery(t.resultDelivery) ? '' : feishuChatLink(t.chatId, getBotBrand(t.larkAppId)),
     personalRunAuthorizationTaskKey: schedulePersonalRunAuthorizationTaskKey(t),
     personalRunAuthorizationMode: authorizationMode,
   };
@@ -12617,10 +12604,15 @@ ipcRoute('POST', '/api/schedules', requireBoundBot(async (req, res) => {
   }
   const b = body as Record<string, unknown>;
   // Runtime validation — never trust the TS cast alone.
+  let resultDelivery: ScheduleResultDelivery | undefined;
+  try { resultDelivery = normalizeScheduleResultDelivery(b.resultDelivery); }
+  catch { return jsonRes(res, 400, { ok: false, error: 'invalid_field', field: 'resultDelivery' }); }
   const name = typeof b.name === 'string' ? b.name.trim() : '';
   const schedule = typeof b.schedule === 'string' ? b.schedule.trim() : '';
   const prompt = typeof b.prompt === 'string' ? b.prompt : '';
-  const chatTargets = parseScheduleChatTargets(b, true)!;
+  const chatTargets = isSchedulePrivateDelivery(resultDelivery)
+    ? { ok: true as const, chatId: SCHEDULE_PRIVATE_CHAT_ID, chatIds: [SCHEDULE_PRIVATE_CHAT_ID] }
+    : parseScheduleChatTargets(b, true)!;
   const rootMessageId = typeof b.rootMessageId === 'string' ? b.rootMessageId.trim() : '';
   let calendar: string | undefined;
   try { calendar = normalizeCalendarBinding(b.calendar); }
@@ -12728,6 +12720,10 @@ ipcRoute('POST', '/api/schedules', requireBoundBot(async (req, res) => {
   // a clear lastError, which is the pre-existing behavior for CLI-created
   // tasks. Adding a flaky gate here would block valid creates.
   try {
+    if (isSchedulePrivateDelivery(resultDelivery)) {
+      try { await resolveScheduleResultDelivery(resultDelivery, cachedLarkAppId, resolveAllowedUsersWithMap); }
+      catch { return jsonRes(res, 400, { ok: false, error: 'schedule_result_user_unresolved', field: 'resultDelivery' }); }
+    }
     // Signed in through the platform with Feishu: that person is the creator.
     // Otherwise (token login, or the person cannot operate this bot) keep the
     // historical attribution to the bot owner below.
@@ -12769,6 +12765,7 @@ ipcRoute('POST', '/api/schedules', requireBoundBot(async (req, res) => {
         : { kind: 'ownerless' },
       deliver,
       silent,
+      resultDelivery,
       followActive: followActive || undefined,
       calendar,
       calendarDayType,
@@ -12800,12 +12797,19 @@ ipcRoute('PATCH', '/api/schedules/:id', async (req, res, p) => {
     name?: string; prompt?: string; schedule?: string; calendar?: string | null;
     calendarDayType?: import('../services/work-calendar.js').CalendarDayType | null;
     deliver?: 'origin' | 'new-topic'; silent?: boolean;
+    resultDelivery?: ScheduleResultDelivery | null;
     executionPosition?: ScheduleExecutionPosition; rootMessageId?: string; topicTitle?: string;
     chatId?: string; chatIds?: readonly string[] | null;
     model?: string | null; reasoningEffort?: ScheduleReasoningEffort | null;
     creator?: { openId: string; unionId: string };
   } = {};
-  const chatTargets = parseScheduleChatTargets(b, false);
+  const chatTargets = isSchedulePrivateDelivery(b.resultDelivery as ScheduleResultDelivery)
+    ? { ok: true as const, chatId: SCHEDULE_PRIVATE_CHAT_ID, chatIds: [SCHEDULE_PRIVATE_CHAT_ID] }
+    : parseScheduleChatTargets(b, false);
+  if (b.resultDelivery !== undefined) {
+    try { updates.resultDelivery = normalizeScheduleResultDelivery(b.resultDelivery) ?? null; }
+    catch { return jsonRes(res, 400, { ok: false, error: 'invalid_field', field: 'resultDelivery' }); }
+  }
   if (chatTargets && !chatTargets.ok) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_field', field: chatTargets.field });
   }
@@ -12890,6 +12894,10 @@ ipcRoute('PATCH', '/api/schedules/:id', async (req, res, p) => {
     }
     if (modelWrite.model !== undefined) updates.model = modelWrite.model;
     if (modelWrite.reasoningEffort !== undefined) updates.reasoningEffort = modelWrite.reasoningEffort;
+  }
+  if (isSchedulePrivateDelivery(updates.resultDelivery)) {
+    try { await resolveScheduleResultDelivery(updates.resultDelivery, cachedLarkAppId, resolveAllowedUsersWithMap); }
+    catch { return jsonRes(res, 400, { ok: false, error: 'schedule_result_user_unresolved', field: 'resultDelivery' }); }
   }
   // The chat the creator check runs against comes from the host authority;
   // schedules.json is writable from inside a sandbox.
@@ -16685,6 +16693,13 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       selected = resolveAgentSaveSelection(entry, key, body);
       const backendError = zeroPromptBackendChangeError(entry, selected.cliId, entry.backendType, config.daemon.backendType);
       if (backendError) return { write: false, result: { error: backendError } };
+      // TMates binds one Feishu/Lark human principal. apiOnly entries are local
+      // bots or WeCom-managed bots (WeCom records set apiOnly), which have no
+      // matching Lark caller; reject at the shared write boundary so the Agent
+      // profile sync / direct API cannot bypass the onboarding platform gate.
+      if (isTMatesSelection(selected.cliId, selected.wrapperCli) && entry.apiOnly) {
+        return { write: false, result: { error: 'tmates_requires_lark', message: 'TMates Managed Agent 仅支持飞书/Lark 机器人' } };
+      }
       const nextTraexAutoModel = selected.cliId === 'traex'
         ? (autoFieldPresent ? requestedAuto.config : normalizeTraexAutoModelConfig(entry.traexAutoModel).config)
         : undefined;

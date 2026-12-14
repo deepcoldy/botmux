@@ -78,6 +78,24 @@ describe('authorizeScheduledTurn', () => {
     return join(botHomePath(dirname(dataDir), appId), 'schedules.json');
   }
 
+  it.each(['top-level', 'task', 'new-topic'] as const)('authenticates only the matching personal execution conversation (%s)', position => {
+    writeTask({ chatId: 'schedule-private', executionPosition: position,
+      resultDelivery: { users: ['ou_recipient'], chats: [] } });
+    const anchor = position === 'new-topic' ? `schedule-private:${TASK_ID}:${TURN_UUID}` : `schedule-private:${TASK_ID}`;
+    const input = { dataDir, turnId: TURN_ID, sessionLarkAppId: appId,
+      sessionChatId: anchor, isOwnerAllowed: () => true };
+    expect(authorizeScheduledTurn(input)).toMatchObject({ ownerOpenId: owner });
+    expect(authorizeScheduledTurn({ ...input, sessionChatId: 'schedule-private:other001' }))
+      .toEqual({ error: 'binding_mismatch' });
+    expect(authorizeScheduledTurn({ ...input, sessionChatId: 'schedule-private' }))
+      .toEqual({ error: 'binding_mismatch' });
+    if (position === 'new-topic') {
+      expect(authorizeScheduledTurn({ ...input, sessionChatId: `schedule-private:${TASK_ID}:aaaaaaaa-1234-1234-1234-123456789abc` }))
+        .toEqual({ error: 'binding_mismatch' });
+    }
+    expect(authorizeScheduledTurn({ ...input, isOwnerAllowed: () => false })).toEqual({ error: 'owner_revoked' });
+  });
+
   it('admits only the exact live manually authorized turn of a paused task', () => {
     writeTask({ enabled: false, disabledReason: 'manual', lastRunId: 'manual-run',
       manualRunAuthorization: { runId: 'manual-run', turnIds: [TURN_ID] } });

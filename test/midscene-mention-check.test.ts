@@ -507,18 +507,20 @@ describe('Feishu E2E topic entry pick', () => {
    * Fake page: the entry is listed after `listedAt` ms (or only after a reload
    * when `staleList`); clicks open the topic from the `opensOnClick`-th on.
    */
-  function page(opts: { listedAt?: number; opensOnClick?: number; openBefore?: boolean; staleList?: boolean }) {
+  function page(opts: { listedAt?: number; opensOnClick?: number; openBefore?: boolean; staleList?: boolean; listedAfterScroll?: boolean }) {
     let t = 0;
     const clicks: ScreenBox[] = [];
     const reloads: number[] = [];
+    const scrolls: number[] = [];
     const open = () =>
       opts.openBefore === true || (opts.opensOnClick !== undefined && clicks.length >= opts.opensOnClick);
     return {
       clicks,
       reloads,
+      scrolls,
       deps: {
         tagTexts: async () => {
-          if (t < (opts.listedAt ?? 0) || (opts.staleList && reloads.length === 0)) return [];
+          if (t < (opts.listedAt ?? 0) || (opts.staleList && reloads.length === 0) || (opts.listedAfterScroll && scrolls.length === 0)) return [];
           return open() ? [topicTitle, groupPreview, mainRoot] : [topicTitle, groupPreview];
         },
         headers: async () => (open() ? [{ x: 680, y: 18, width: 34, height: 20 }] : []),
@@ -528,6 +530,10 @@ describe('Feishu E2E topic entry pick', () => {
         reload: async () => {
           reloads.push(t);
           t += 5_000;
+        },
+        scrollToLatest: async () => {
+          scrolls.push(t);
+          t += 500;
         },
         viewport,
         now: () => t,
@@ -545,6 +551,14 @@ describe('Feishu E2E topic entry pick', () => {
     const slow = page({ opensOnClick: 2 });
     await expect(openTopicFromList(slow.deps, 30_000)).resolves.toBe(true);
     expect(slow.clicks).toHaveLength(2);
+  });
+
+  it('scrolls a virtualized list back to its latest entries before reloading it', async () => {
+    const virtual = page({ listedAfterScroll: true, opensOnClick: 1 });
+    await expect(openTopicFromList(virtual.deps, 30_000)).resolves.toBe(true);
+    expect(virtual.scrolls).toHaveLength(1);
+    expect(virtual.clicks).toEqual([topicTitle.box]);
+    expect(virtual.reloads).toEqual([]);
   });
 
   it('reloads a chat list that stopped updating, and only then', async () => {

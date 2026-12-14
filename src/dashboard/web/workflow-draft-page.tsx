@@ -10,6 +10,7 @@ import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SectionHeader } from './dashboard-components.js';
 import { confirm } from './confirm-modal.js';
+import { setLeaveGuard } from './leave-guard.js';
 import { useT } from './react-hooks.js';
 import { DagGraph } from './v3-components.js';
 import { V3_POLL_MS, formatV3Duration } from './v3-model.js';
@@ -1101,11 +1102,54 @@ function SpecPanel(props: {
   const serverText = specEditorText(view);
   const [text, setText] = useState(serverText);
   const [dirty, setDirty] = useState(false);
+  const discardConfirmRef = useRef<AbortController | null>(null);
+  useEffect(() => () => { discardConfirmRef.current?.abort(); }, []);
   useEffect(() => { if (!dirty) setText(serverText); }, [dirty, serverText]);
+  useEffect(() => {
+    if (!dirty) return;
+    const cleanup = setLeaveGuard(() => ({
+      title: tr('workspaceAgents.discardTitle'),
+      message: tr('workspaceAgents.discard'),
+      confirmLabel: tr('workspaceAgents.discardConfirm'),
+    }));
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    const hasWindowEvents = typeof window !== 'undefined' && typeof window.addEventListener === 'function';
+    if (hasWindowEvents) window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      cleanup();
+      if (hasWindowEvents) window.removeEventListener?.('beforeunload', onBeforeUnload);
+    };
+  }, [dirty, tr]);
   const finalized = view.phase !== 'clarifying';
   const preview = finalized && view.spec?.json ? specPreview({ json: view.spec.json }) : specPreview({ markdown: text });
   const problems = props.problems ?? (view.phase === 'clarifying' ? view.problems : undefined);
   const canEdit = props.canWrite && (view.phase === 'clarifying' || view.phase === 'spec_ready') && !props.busy;
+
+  const runWithDiscardGuard = (action: () => void) => {
+    if (!dirty) {
+      action();
+      return;
+    }
+    if (discardConfirmRef.current) return;
+    const controller = new AbortController();
+    discardConfirmRef.current = controller;
+    void confirm({
+      title: tr('workspaceAgents.discardTitle'),
+      message: tr('workspaceAgents.discard'),
+      confirmLabel: tr('workspaceAgents.discardConfirm'),
+      danger: true,
+      signal: controller.signal,
+    }).then((ok) => {
+      if (discardConfirmRef.current === controller) discardConfirmRef.current = null;
+      if (!ok || controller.signal.aborted) return;
+      setDirty(false);
+      setText(serverText);
+      action();
+    });
+  };
 
   return (
     <section className="overview-block wfd-panel wfd-spec" aria-labelledby="wfd-spec-title">
@@ -1124,7 +1168,11 @@ function SpecPanel(props: {
         <summary>{tr('workflow.draft.specEdit')}</summary>
         <label htmlFor="wfd-spec-text" className="wfd-sr-only">{tr('workflow.draft.specEdit')}</label>
         <textarea id="wfd-spec-text" rows={14} value={text} disabled={!canEdit}
-          onChange={(event) => { setText(event.target.value); setDirty(true); }} />
+          onChange={(event) => {
+            const next = event.target.value;
+            setText(next);
+            setDirty(next !== serverText);
+          }} />
         <div className="wfd-actions">
           <button type="button" disabled={!canEdit || !text.trim()} onClick={() => { setDirty(false); props.onValidate(text); }}>
             {props.busy === 'spec' ? tr('workflow.draft.validating') : tr('workflow.draft.revalidate')}
@@ -1134,11 +1182,11 @@ function SpecPanel(props: {
       </details>
       {view.phase === 'spec_ready' ? (
         <div className="wfd-actions wfd-gate">
-          <button type="button" className="primary" disabled={!props.canWrite || !!props.busy} onClick={props.onApprove}
+          <button type="button" className="primary" disabled={!props.canWrite || !!props.busy} onClick={() => runWithDiscardGuard(props.onApprove)}
             title={props.canWrite ? undefined : tr('workflow.draft.onlyInitiator')}>
             {tr('workflow.draft.approveSpec')}
           </button>
-          <button type="button" disabled={!props.canWrite || !!props.busy} onClick={props.onRevise}>{tr('workflow.draft.backToChat')}</button>
+          <button type="button" disabled={!props.canWrite || !!props.busy} onClick={() => runWithDiscardGuard(props.onRevise)}>{tr('workflow.draft.backToChat')}</button>
         </div>
       ) : null}
       {view.specConfirmation ? (

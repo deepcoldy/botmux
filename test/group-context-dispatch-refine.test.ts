@@ -273,6 +273,10 @@ describe('dispatch boundary: attachments and transports', () => {
     // Assembled exactly as the daemon does: bridge prose + Codex App sidecar (chunked), attachments merged with the user's own.
     const payload = {
       content: buildBridgeInputContent('inspect current task', { sharedGroupContext: frozen.body, attachments: [current, attachment] }),
+      // Qoder vision channels: top-level paths plus the attachment records the
+      // localImagesForSession fallback reads. Both must lose the dropped image.
+      localImages: [current.path, attachment.path],
+      attachments: [current, attachment],
       codexAppInput: { additionalContext: {} as Record<string, { kind: 'untrusted' | 'application'; value: string }>, localImages: [{ path: current.path }, { path: attachment.path }] },
     };
     addCodexAppContext(payload.codexAppInput.additionalContext, 'botmux_group_history', frozen.body, 'untrusted');
@@ -293,6 +297,9 @@ describe('dispatch boundary: attachments and transports', () => {
     expect(hint).toContain(current.path);
     expect(hint).not.toContain(attachment.path);
     expect(payload.codexAppInput.localImages).toEqual([{ path: current.path }]);
+    // Qoder top-level path metadata and the attachments fallback are filtered too.
+    expect(payload.localImages).toEqual([current.path]);
+    expect(payload.attachments).toEqual([current]);
     expect(a.seq).toBeGreaterThan(0);
   });
 

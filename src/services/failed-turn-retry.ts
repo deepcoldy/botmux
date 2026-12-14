@@ -48,7 +48,7 @@ export function buildFailedTurnRecord(
     traexPromptCheckpoint?: FailedTurnRecord["traexPromptCheckpoint"];
   },
   sources: { userPrompt?: string; cliInput?: string; isFollowUp?: boolean; hookEnvelope?: string; codexAppInput?: CodexAppTurnInput;
-    attachments?: LarkAttachment[]; trustedCaller?: TrustedCaller; originalTurnId?: string; silent?: boolean },
+    attachments?: LarkAttachment[]; localImages?: string[]; trustedCaller?: TrustedCaller; originalTurnId?: string; silent?: boolean },
   now: Date = new Date(),
 ): FailedTurnRecord | undefined {
   if (!sources.cliInput) return undefined;
@@ -60,6 +60,7 @@ export function buildFailedTurnRecord(
     ...(sources.hookEnvelope ? { hookEnvelope: sources.hookEnvelope } : {}),
     ...(sources.codexAppInput ? { codexAppInput: sources.codexAppInput } : {}),
     ...(sources.attachments?.length ? { attachments: structuredClone(sources.attachments) } : {}),
+    ...(sources.localImages?.length ? { localImages: [...sources.localImages] } : {}),
     failedAt: now.toISOString(),
     ...(terminal.errorCode ? { errorCode: terminal.errorCode } : {}),
     status: terminal.status,

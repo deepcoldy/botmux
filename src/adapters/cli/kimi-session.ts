@@ -23,6 +23,14 @@ export function kimiHome(env: NodeJS.ProcessEnv = process.env): string {
   return env.KIMI_CODE_HOME?.trim() || join(homedir(), '.kimi-code');
 }
 
+/** Resolve a relative home against the session cwd, exactly as the CLI child
+ *  sees it. Never chdir the shared daemon: different sessions may use the same
+ *  relative setting under different working directories. */
+export function resolveKimiHome(env: NodeJS.ProcessEnv = process.env, workingDir?: string): string {
+  const configured = kimiHome(env);
+  return isAbsolute(configured) ? configured : resolve(workingDir ?? process.cwd(), configured);
+}
+
 const KIMI_SESSION_ID_RE = /^session_[A-Za-z0-9._-]+$/;
 
 export function isKimiSessionId(id: string | undefined): id is string {
@@ -76,14 +84,7 @@ export function findKimiSessionForBotmuxSession(
   env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
   if (!botmuxSessionId) return undefined;
-  const homeRaw = kimiHome(env);
-  // A relative KIMI_CODE_HOME is interpreted against the session's effective
-  // working directory — the same cwd the worker probes and spawns the CLI in
-  // (it passes cfg.workingDir here). The daemon serves many sessions from one
-  // process whose cwd is unrelated, so resolving relative paths against
-  // process.cwd() would make the receipt probe disagree with the worker. Never
-  // chdir the shared daemon; the explicit base keeps both paths identical.
-  const home = isAbsolute(homeRaw) ? homeRaw : resolve(workingDir ?? process.cwd(), homeRaw);
+  const home = resolveKimiHome(env, workingDir);
   // Containment is compared on PHYSICAL paths on both sides: the explicit
   // workingDir may be a symlink (lexical cfg.workingDir) while Kimi's index
   // sessionDir / the worker process cwd are physical. A lexical prefix compare

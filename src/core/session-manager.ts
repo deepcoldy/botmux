@@ -1,3 +1,4 @@
+import { isTMatesSelection, remoteRunnerForLaunch, sessionWrapperCli } from '../adapters/tmates/selection.js';
 import { isDutyTurn } from '../utils/duty-turn.js';
 import { cancelTerminalWakeHoldForFork } from './terminal-viewer-presence.js';
 import { sessionCliPathOverride } from './cli-selection-snapshot.js';
@@ -22,6 +23,7 @@ import { existsSync, statSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { normalizeImageAttachment, imageSequenceHint } from './attachment-image-format.js';
 import { randomUUID } from 'node:crypto';
+import { resolveScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID, privateScheduleExecutionAnchor } from './schedule-result-targets.js';
 import { recordReceiverServiceBirthEvent } from '../services/run-birth-authorization.js';
 import { creatorFactsFromTrustedCaller } from '../services/creator-birth.js';
 import { recordScheduledSessionRun } from './scheduled-send.js';
@@ -1145,7 +1147,8 @@ export function renderProjectGroupModeBlock(
 
 /**
  * 管家群里唯一常驻的一行：只有「开了管家的 bot × 它的管家群」才有，别的 bot、别的群一律空。
- * 规则正文不常驻，由 `botmux board guide` 按需输出。零注入的会话在更早处整体返回，不走到这里。
+ * 规则正文不常驻，由 `botmux board guide` 按需输出。零注入的首轮/续轮虽然在构造块时
+ * 提前整体返回，仍经 {@link buildZeroInjectionPromptText} 保留这一行（零注入的唯一例外）。
  */
 export function renderStewardContextBlock(larkAppId: string | undefined, chatId: string | undefined): string {
   if (!larkAppId || !chatId) return '';
@@ -1156,6 +1159,24 @@ export function renderStewardContextBlock(larkAppId: string | undefined, chatId:
   } catch {
     return '';
   }
+}
+
+/**
+ * 构造零注入输入。零注入契约是「除用户原文/附件外什么都不注入」，唯一放行的是
+ * {@link renderStewardContextBlock} 那一行管家身份指针：仅当它非空（该 bot 开启
+ * steward 且当前会话所在群正是它的管家群）时前置到正文之前；其余所有情形逐字等于
+ * {@link buildZeroPromptInput} 的结果——非管家 bot、管家 bot 在非管家群（普通群/私聊/
+ * 任务群）以及任何未配置 steward 的场景都保持绝对零注入。
+ */
+function buildZeroInjectionPromptText(
+  larkAppId: string | undefined,
+  chatId: string | undefined,
+  content: string,
+  attachments?: LarkAttachment[],
+): string {
+  const zeroInput = buildZeroPromptInput(content, attachments);
+  const stewardHint = renderStewardContextBlock(larkAppId, chatId);
+  return stewardHint ? `${stewardHint}\n\n${zeroInput}` : zeroInput;
 }
 
 export type SuperAgentContextBlockProvider = (input: {
@@ -1449,13 +1470,14 @@ function credentialBoundaryForPrompt(
   resume: boolean,
   locale?: Locale,
   speakers?: ReadonlyArray<{ openId: string; name?: string }>,
+  localTools = true,
 ): string {
   if (!larkAppId) return '';
   try {
     const policy = getBot(larkAppId).config.triggerUserAuth;
     return buildManagedLarkToolPromptBlocks(
       policy,
-      managedLarkToolAppIdForPrompt(larkAppId, sessionId, chatId, resume),
+      localTools ? managedLarkToolAppIdForPrompt(larkAppId, sessionId, chatId, resume) : undefined,
       locale,
       sessionIsNoTransport(larkAppId, chatId),
       speakers,
@@ -1507,6 +1529,35 @@ function replyDeliveryFor(
     return effectiveReplyDelivery(larkAppId, cliId, promptInjection,
       sessionSandbox !== undefined ? { sessionSandbox } : undefined);
   } catch { return 'send'; }
+}
+
+// File paths in the local workspace are meaningless on an isolated agent.
+// Preserve the fact that files were attached without telling it to read them.
+function remoteAttachmentNotice(files?: LarkAttachment[]): string {
+  return files?.length ? `<attachments count="${files.length}" available="false" />` : '';
+}
+
+// A durable TMates close fence left by a daemon/worker crash inside the remote
+// stop/exit transaction. The host must complete that close via the normal
+// close-control orchestration before any ordinary reattach. Returns the valid
+// step, or undefined for non-TMates / corrupt / absent fences.
+function tmatesPendingCloseStep(session: Session): 'checking' | 'stop' | 'exit' | undefined {
+  const state = normalizeRemoteRunnerBackendState(session.remoteBackendState);
+  if (state?.provider !== 'tmates') return undefined;
+  const step = (state.providerState as { closingStep?: unknown } | undefined)?.closingStep;
+  return step === 'checking' || step === 'stop' || step === 'exit' ? step : undefined;
+}
+
+// Managed Agents return a final over the runner protocol. They cannot invoke
+// the local botmux CLI. A frozen null wrapper explicitly means no wrapper.
+function isTMatesPrompt(session: Session | undefined, cliId?: string, appId?: string): boolean {
+  if (cliId && cliId !== 'remote-runner') return false;
+  try {
+    const selected = session?.cliLaunchSnapshot?.cliId ?? session?.cliId ?? cliId;
+    const frozen = session?.cliLaunchSnapshot || session?.agentFrozen || session?.wrapperCli;
+    const bot = !frozen && appId ? getBot(appId).config : undefined;
+    return isTMatesSelection(selected ?? bot?.cliId, sessionWrapperCli(session, bot?.wrapperCli));
+  } catch { return false; }
 }
 
 /** 已存活会话续轮用的冻结沙箱（无 session 行 / store poisoned → undefined，
@@ -1746,7 +1797,15 @@ function buildNewTopicBlocks(
   hookMode = false,
 ): Array<{ key: NewTopicBlockKey; text: string }> {
   if (zeroPromptInjectionForBot(opts?.larkAppId, cliId, opts?.promptInjection)) {
-    return [{ key: 'userMessage', text: buildZeroPromptInput([userMessage, ...(followUps ?? [])].join('\n\n'), attachments) }];
+    return [{
+      key: 'userMessage',
+      text: buildZeroInjectionPromptText(
+        opts?.larkAppId,
+        opts?.chatId,
+        [userMessage, ...(followUps ?? [])].join('\n\n'),
+        attachments,
+      ),
+    }];
   }
   const effectiveCliId = cliId === 'dsh' && opts?.larkAppId
     ? (() => { try { return resolveEffectiveCliId(cliId, getBot(opts.larkAppId!).config.dshRuntime); } catch { return cliId; } })()
@@ -1782,8 +1841,9 @@ function buildNewTopicBlocks(
   // replyDelivery=transcript 只在有传输的会话上生效（noTransport 优先）；bare =
   // transcript + solo，首轮同样去壳。
   const noTransport = noTransportOpening;
-  const replyDelivery: ReplyDelivery = noTransport ? 'send' : replyDeliveryFor(opts?.larkAppId, cliId, opts?.promptInjection);
   const session = sessionStore.getSession(sessionId);
+  const tmates = isTMatesPrompt(session, cliId, opts?.larkAppId);
+  const replyDelivery: ReplyDelivery = tmates ? 'transcript' : noTransport ? 'send' : replyDeliveryFor(opts?.larkAppId, cliId, opts?.promptInjection);
   const attentionSupported = attentionSendSupported({
     noTransport,
     coordinationMode: process.env.BOTMUX_COORDINATION_MODE,
@@ -1809,7 +1869,7 @@ function buildNewTopicBlocks(
   const sessionKind: WorkflowSessionKind = opts?.workflowNodeSession ? 'botNode' : 'ordinary';
   // cliId only adds the Cursor background-task note (#1504); every other CLI's
   // hint list is unchanged.
-  const hints = adapter.injectsSessionContext
+  const hints = tmates || adapter.injectsSessionContext
     ? []
     : compactTraexRpcContext
       ? buildCompactTraexRoutingHints(locale, noTransport, replyDelivery, attentionSupported)
@@ -1833,7 +1893,7 @@ function buildNewTopicBlocks(
   // A native gateway's core offers no built-in skills (builtinSkillsOffered):
   // no catalog and no help pointer either.
   let skillBlock = '';
-  const remoteRunnerSkillCatalog = (cliId === 'remote-runner' || opts?.sessionBackendType === 'remote-runner') && !noTransport;
+  const remoteRunnerSkillCatalog = !tmates && (cliId === 'remote-runner' || opts?.sessionBackendType === 'remote-runner') && !noTransport;
   if (!builtinSkillsOffered()) {
     // Only the ask hint, for a CLI that used to learn about `botmux ask` from
     // this catalog / help pointer or from an ask skill file in its plugin or
@@ -1916,7 +1976,7 @@ function buildNewTopicBlocks(
     sessionId,
     senderOpenId: sender?.openId,
   });
-  const whiteboardBlock = renderWhiteboardBlock({
+  const whiteboardBlock = tmates ? '' : renderWhiteboardBlock({
     whiteboardId: opts?.whiteboardId,
     noTransport,
     replyDelivery,
@@ -1925,7 +1985,7 @@ function buildNewTopicBlocks(
     cliId,
     larkAppId: opts?.larkAppId,
   });
-  const summaryMemoryBlock = renderSummaryMemoryBlock(opts?.larkAppId, locale);
+  const summaryMemoryBlock = tmates ? '' : renderSummaryMemoryBlock(opts?.larkAppId, locale);
   // Session-level Feishu formatting rule: injectsSessionContext CLIs declare it
   // once in their system prompt / runner instructions; inline-prompt CLIs get
   // it once here on the opening turn (and on cold refork) instead of repeating
@@ -1956,7 +2016,7 @@ function buildNewTopicBlocks(
   // 理由同 follow-up：会话发现主防线是 collectBotmuxSessionIdentities 按文件名排除，
   // 标题提取有 ?? rawContent 兜底。inline 且非 bare 时保持原样。
   const userBlock = bare
-    ? buildBridgeInputContent(mergedMessage, { attachments, mentions, selfMention: opts?.selfMention, locale })
+    ? buildBridgeInputContent(mergedMessage, { attachments: tmates ? undefined : attachments, mentions, selfMention: opts?.selfMention, locale })
     : hookMode ? mergedMessage : `<user_message>\n${mergedMessage}\n</user_message>`;
   const blocks: Array<{ key: NewTopicBlockKey; text: string }> = [];
 
@@ -1966,7 +2026,7 @@ function buildNewTopicBlocks(
   // context (a tool/usage hint for this round), so it goes before the user's
   // message — same position as in follow-ups — not after it, where it could be
   // misread as part of the user's text.
-  if (!adapter.injectsSessionContext) {
+  if (!adapter.injectsSessionContext && !tmates) {
     if (routingBlock) blocks.push({ key: 'routing', text: routingBlock });
     if (skillBlock) blocks.push({ key: 'skill', text: skillBlock });
     if (identityBlock) blocks.push({ key: 'identity', text: identityBlock });
@@ -1996,7 +2056,7 @@ function buildNewTopicBlocks(
       sessionId,
       opts?.chatId,
       opts?.larkToolResume !== false,
-      locale,
+      locale, undefined, !tmates,
     );
     if (credentialBoundary) blocks.push({ key: 'credentials', text: credentialBoundary });
     blocks.push({ key: 'sessionId', text: `<session_id>${xmlEscape(sessionId)}</session_id>` });
@@ -2022,13 +2082,14 @@ function buildNewTopicBlocks(
   const senderNote = bare ? '' : renderCursorSenderNote(cliId, !!senderBlock, locale);
   if (senderNote) blocks.push({ key: 'senderNote', text: senderNote });
 
-  const attachHint = bare ? '' : formatAttachmentsHint(attachments, locale, cliId);
+  const attachHint = tmates ? remoteAttachmentNotice(attachments)
+    : bare ? '' : formatAttachmentsHint(attachments, locale, cliId);
   if (attachHint) blocks.push({ key: 'attachments', text: attachHint });
 
   // CLIs with injectsSessionContext (Claude Code) get Lark routing/identity
   // and session ID via system prompt, so skip those blocks here.
   if (mentionBlock && !bare) blocks.push({ key: 'mentions', text: mentionBlock });
-  if (botBlock) blocks.push({ key: 'availableBots', text: botBlock });
+  if (!tmates && botBlock) blocks.push({ key: 'availableBots', text: botBlock });
   // The per-session skill catalog block is appended later in the worker-pool
   // fork path (prepareSessionSkillPrompt), which also writes the manifest and
   // resolves delivery — keeping a single injection site avoids double-rendering.
@@ -2386,7 +2447,10 @@ function buildFollowUpBlocks(
   hookMode = false,
 ): Array<{ key: FollowUpBlockKey; text: string }> {
   if (zeroPromptInjectionForBot(opts?.larkAppId, opts?.cliId, opts?.promptInjection)) {
-    return [{ key: 'userMessage', text: buildZeroPromptInput(content, opts?.attachments) }];
+    return [{
+      key: 'userMessage',
+      text: buildZeroInjectionPromptText(opts?.larkAppId, opts?.chatId, content, opts?.attachments),
+    }];
   }
   const blocks: Array<{ key: FollowUpBlockKey; text: string }> = [];
   const session = sessionStore.getSession(sessionId);
@@ -2397,7 +2461,9 @@ function buildFollowUpBlocks(
   // transcript（next-session-only 改动），但这个 worker 仍在 scratch overlay 里、
   // 采集关闭，按 live 改口不 send 会静默（见 replyDeliveryFor 注释）。
   const noTransport = sessionIsNoTransport(opts?.larkAppId, opts?.chatId);
-  const transcript = !noTransport && replyDeliveryFor(opts?.larkAppId, opts?.cliId, opts?.promptInjection, frozenSessionSandbox(sessionId)) === 'transcript';
+  const tmates = isTMatesPrompt(session, opts?.cliId, opts?.larkAppId);
+  const transcript = tmates
+    || (!noTransport && replyDeliveryFor(opts?.larkAppId, opts?.cliId, opts?.promptInjection, frozenSessionSandbox(sessionId)) === 'transcript');
   const bare = transcript && opts?.solo === true && !opts?.traexRpcContext;
   const attentionSupported = resolveFollowUpAttentionSupport(sessionId, opts, noTransport, session);
   const roleBlock = renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId, {
@@ -2406,7 +2472,7 @@ function buildFollowUpBlocks(
     sessionId,
     senderOpenId: opts?.sender?.openId,
   });
-  const whiteboardBlock = renderWhiteboardBlock({
+  const whiteboardBlock = tmates ? '' : renderWhiteboardBlock({
     whiteboardId: opts?.whiteboardId,
     noTransport,
     replyDelivery: transcript ? 'transcript' : 'send',
@@ -2415,7 +2481,7 @@ function buildFollowUpBlocks(
     cliId: opts?.cliId,
     larkAppId: opts?.larkAppId,
   });
-  const summaryMemoryBlock = renderSummaryMemoryBlock(opts?.larkAppId, opts?.locale);
+  const summaryMemoryBlock = tmates ? '' : renderSummaryMemoryBlock(opts?.larkAppId, opts?.locale);
   const effectiveCliId = opts?.cliId === 'dsh' && opts?.larkAppId
     ? (() => { try { return resolveEffectiveCliId(opts.cliId!, getBot(opts.larkAppId!).config.dshRuntime); } catch { return opts.cliId!; } })()
     : opts?.cliId;
@@ -2445,7 +2511,7 @@ function buildFollowUpBlocks(
   {
     const resume = !!session?.cliId || !!session?.lastCliInput || !!session?.backendType;
     const speakers = turnSpeakersForPrompt(opts?.larkAppId, sessionId, opts?.sender);
-    if (noTransport && needsInlineCredentialBoundary && managedLarkToolAppIdForPrompt(opts?.larkAppId, sessionId, opts?.chatId, resume)) {
+    if (!tmates && noTransport && needsInlineCredentialBoundary && managedLarkToolAppIdForPrompt(opts?.larkAppId, sessionId, opts?.chatId, resume)) {
       const credentialBoundary = credentialBoundaryForPrompt(opts?.larkAppId, sessionId, opts?.chatId, resume, opts?.locale, speakers);
       if (credentialBoundary) blocks.push({ key: 'credentials', text: credentialBoundary });
     } else if (speakers) {
@@ -2507,7 +2573,7 @@ function buildFollowUpBlocks(
   // spawn-time gating. Supported turns stay byte-for-byte unchanged; noTransport
   // already has its own no-send contract. Hook mode deliberately keeps this
   // block in PTY text (outside ENVELOPE_KEYS), so it cannot be stripped.
-  if (!noTransport && !attentionSupported) {
+  if (!tmates && !noTransport && !attentionSupported) {
     blocks.push({
       key: 'attentionPolicy',
       text: `<botmux_reminder>${t('ai.followup.attention_unsupported', undefined, opts?.locale)}</botmux_reminder>`,
@@ -2524,7 +2590,7 @@ function buildFollowUpBlocks(
     key: 'userMessage',
     text: bare
       ? buildBridgeInputContent(content, {
-        attachments: opts?.attachments,
+        attachments: tmates ? undefined : opts?.attachments,
         mentions: opts?.mentions,
         selfMention: opts?.selfMention,
         locale: opts?.locale,
@@ -2547,9 +2613,8 @@ function buildFollowUpBlocks(
   const senderNote = bare ? '' : renderCursorSenderNote(opts?.cliId, !!senderBlock, opts?.locale);
   if (senderNote) blocks.push({ key: 'senderNote', text: senderNote });
 
-  const attachHint = !bare && opts?.attachments && opts.attachments.length > 0
-    ? formatAttachmentsHint(opts.attachments, opts.locale, opts.cliId)
-    : '';
+  const attachHint = tmates ? remoteAttachmentNotice(opts?.attachments)
+    : bare ? '' : formatAttachmentsHint(opts?.attachments, opts?.locale, opts?.cliId);
   if (attachHint) blocks.push({ key: 'attachments', text: attachHint });
 
   const mentionBlock = bare ? '' : renderMentionBlock(opts?.mentions);
@@ -2970,6 +3035,22 @@ export function promptHookRunsInCli(target: PromptHookTarget): boolean {
   return !!effectivePath && hasInstalledPromptHookCached(effectivePath);
 }
 
+/** Extract deduplicated absolute file paths of downloaded image attachments
+ *  for CLIs with native vision passthrough (e.g. qodercli ACP image blocks). */
+export function extractLocalImagePaths(attachments?: readonly LarkAttachment[]): string[] | undefined {
+  if (!attachments?.length) return undefined;
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  for (const attachment of attachments) {
+    if (attachment.type !== 'image') continue;
+    const trimmed = attachment.path?.trim();
+    if (!trimmed || !isAbsolute(trimmed) || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    paths.push(trimmed);
+  }
+  return paths.length > 0 ? paths : undefined;
+}
+
 function finalizeCliTurnInput(
   payload: CliTurnPayload,
   userText: string,
@@ -2996,6 +3077,12 @@ function finalizeCliTurnInput(
   // this metadata is not sent as a new worker control field.
   if (opts?.attachments?.length) {
     payload = { ...payload, attachments: opts.attachments.map(attachment => ({ ...attachment })) };
+  }
+  if (opts?.cliId === 'qodercli' && opts.attachments?.length) {
+    const localImages = extractLocalImagePaths(opts.attachments);
+    if (localImages?.length) {
+      payload = { ...payload, localImages };
+    }
   }
   // Builders only describe explicitly model-visible sources. They do not read
   // mutable rollout configuration: the real fork/send boundary freezes that
@@ -3550,6 +3637,11 @@ export function rememberLastCliInput(
   else delete ds.session.lastCodexAppInput;
   if (normalized.attachments?.length) ds.session.lastAttachments = structuredClone(normalized.attachments);
   else delete ds.session.lastAttachments;
+  // localImages-only follow-ups (e.g. bundled raw-input follow-up) carry no
+  // attachments; persist the paths separately so retry_last_task / /retry can
+  // rebuild Qoder image blocks instead of clearing the previous image set.
+  if (normalized.localImages?.length) ds.session.lastLocalImages = [...normalized.localImages];
+  else delete ds.session.lastLocalImages;
   ds.session.replyThreadAliases = ds.replyThreadAliases;
   ds.session.currentReplyTarget = ds.currentReplyTarget;
   sessionStore.updateSession(ds.session);
@@ -4682,6 +4774,53 @@ async function restoreActiveSessionsBeforeCapacityReady(
       }
       continue;
     }
+    // TMates crash recovery: a durable closingStep means the previous daemon died
+    // inside the remote stop/exit transaction. Complete that exact close through
+    // the existing close-control orchestration (forks a close-control worker,
+    // sends cancel/stop/exit, commits the local row and reaps the worker) BEFORE
+    // this session joins the ordinary reattach/fork list. Otherwise a generic
+    // reattach parks the provider in 'closing' and rejects every new turn.
+    const tmatesCloseStep = tmatesPendingCloseStep(session);
+    if (tmatesCloseStep) {
+      let recoveredClose: Awaited<ReturnType<typeof closeSession>> | undefined;
+      try {
+        recoveredClose = await closeSession(session.sessionId);
+      } catch (err) {
+        logger.error(
+          `[${session.sessionId.substring(0, 8)}] TMates close recovery threw during restore: `
+          + `${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (recoveredClose?.ok) {
+        logger.info(
+          `[${session.sessionId.substring(0, 8)}] Recovered interrupted TMates close `
+          + `(step=${tmatesCloseStep}) during restore`,
+        );
+        continue;
+      }
+      // Recovery did not converge. Keep the runtime owner REGISTERED (do not
+      // delete it) so a later explicit /close can resolve the same ds and wake a
+      // close-control worker; deleting it makes closeSession() see only the
+      // stored row and return remote_runner_worker_missing with wakeCalls=0.
+      // Skip the ordinary reattach/fork list (continue before push), persist the
+      // quarantine marker and retain closingStep. Any lazy normal reattach is
+      // rejected by the provider's tmates_close_recovery_required guard, so a new
+      // turn cannot enter the model until an explicit close converges.
+      logger.error(
+        `[${session.sessionId.substring(0, 8)}] TMates close recovery not converged `
+        + `(step=${tmatesCloseStep}, error=${recoveredClose?.error ?? 'unknown'}); keeping registered fence for explicit close retry`,
+      );
+      session.restoreQuarantinedAt ??= new Date().toISOString();
+      try {
+        sessionStore.updateSession(session);
+      } catch (err) {
+        logger.error(
+          `[${session.sessionId.substring(0, 8)}] Could not persist TMates close-recovery fence: `
+          + `${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      continue;
+    }
     restoredByThisInvocation.push(ds);
     announceSessionRow(ds, bulkDashboardRowOptions);
 
@@ -5126,7 +5265,11 @@ function activeCanonicalTakeoverUnsupportedReason(
   }
   let requiredCapabilities: readonly string[] | undefined;
   try {
-    requiredCapabilities = getBot(session.larkAppId).config.remoteRunner?.requiredCapabilities;
+    const bot = getBot(session.larkAppId).config;
+    requiredCapabilities = remoteRunnerForLaunch(
+      session.cliLaunchSnapshot?.cliId ?? session.cliId ?? bot.cliId,
+      sessionWrapperCli(session, bot.wrapperCli), bot.remoteRunner,
+    )?.requiredCapabilities;
   } catch {
     return 'canonical Session application is not configured on this replica';
   }
@@ -5695,27 +5838,13 @@ export async function resumeSession(
   // may bring back an older resident; keep the registry pointing at it so
   // /dismiss sees the live resident. No-op for chats that are not session groups.
   if (scope === 'chat' && isSessionGroup(session.chatId)) touchSessionGroup(session.chatId, sessionId);
-  // Flip connected dashboards back to active for every recovery path (close
-  // card, /resume, /adopt <id>, HTTP, durable control). `null`, not undefined,
-  // so the SSE patch actually clears closedAt. Idempotent with callers that
-  // also publish. The startup restore-failure marker is boot-local diagnostic
-  // state: a successful resume means the row is live again, so clear the
-  // server Set and explicitly null the client field (shallow patch merge would
-  // otherwise retain restoreFailed:true and show the failure on the active row).
-  setDashboardRestoreFailure(sessionId, false);
-  dashboardEventBus.publish({
-    type: 'session.update',
-    body: {
-      sessionId,
-      patch: {
-        status: 'active',
-        closedAt: null,
-        restoreFailed: null,
-        queuedActivationPending: null,
-        queuedActivationTailCount: null,
-      },
-    },
-  });
+  // Upsert the full live row on connected dashboards for every recovery path
+  // (close card, /resume, /adopt <id>, HTTP, durable control). A partial patch
+  // would keep fields from the closed row (closedAt-based lastMessageAt, missing
+  // lastTurn, stale workerPid), and a resume that has not started a worker must
+  // show as dormant like the snapshot instead of busy. announceSessionRow also
+  // clears the boot-local restore-failure marker.
+  announceSessionRow(ds);
   return {
     ok: true,
     ds,
@@ -5889,6 +6018,14 @@ export async function executeScheduledTask(
     ) => boolean | void | Promise<boolean | void>;
   },
 ): Promise<'dispatched' | 'deferred' | void> {
+  const privateDelivery = isSchedulePrivateDelivery(task.resultDelivery);
+  if (privateDelivery) {
+    if (task.executionPosition === 'topic') throw new Error('schedule_private_topic_unsupported');
+    // A private result task runs in its own virtual conversation; it never
+    // borrows any recipient's history or the former execution group's context.
+    task = { ...task, chatId: SCHEDULE_PRIVATE_CHAT_ID, chatIds: undefined,
+      chatType: 'p2p', rootMessageId: undefined, scope: 'chat', followActive: undefined };
+  }
   // Resolve which bot to use — prefer the task's original bot so replies come from
   // the same account the user set up the schedule with.
   const allBots = getAllBots();
@@ -5951,7 +6088,7 @@ export async function executeScheduledTask(
     chatType?: 'group' | 'p2p';
     refusal?: string;
   }> => {
-    if (!assistantMultiUserGroupsOff(larkAppId)
+    if (privateDelivery || !assistantMultiUserGroupsOff(larkAppId)
       || (target.chatType === 'p2p' && target.creatorChatId === target.chatId)) return {};
     try {
       const facts = await larkClient.getChatRoutingFacts(larkAppId, target.chatId);
@@ -5994,6 +6131,8 @@ export async function executeScheduledTask(
   // Every fire gets a stable identity before it enters a worker queue. Besides
   // silent-output suppression, this identifies the exact shared-topic reply target.
   const scheduledTurnId = runtime?.turnId ?? `schedule:${task.id}:${randomUUID()}`;
+  let resultDelivery = await resolveScheduleResultDelivery(task.resultDelivery, larkAppId,
+    larkClient.resolveAllowedUsersWithMap);
   // 成员/路由查询之后、任何可见通知之前的轻量暂停/撤销 fence；完整身份检查仍在实际投递前执行。
   await runtime?.assertExecutionCurrent?.(task, scheduledTurnId);
   // 接收端服务出生事件：每个 fire 用稳定 turn id 记录 scheduler 服务身份，
@@ -6002,8 +6141,10 @@ export async function executeScheduledTask(
 
   // Prefer the explicit three-state position, with scope/deliver fallbacks for
   // schedules persisted by older versions.
-  const executionPosition = resolveScheduledTaskExecutionPosition(task);
-  const scope = resolveScheduledTaskScope(task);
+  const executionPosition = privateDelivery
+    ? task.executionPosition ?? task.resultDelivery?.position ?? 'top-level'
+    : resolveScheduledTaskExecutionPosition(task);
+  const scope = privateDelivery ? 'chat' : resolveScheduledTaskScope(task);
 
   // Silent execution posts no "🕐 task started" banner / creator notice.
   // A silent fresh-topic run receives a durable virtual anchor below; its real
@@ -6158,6 +6299,11 @@ export async function executeScheduledTask(
       })
     : rawTopicTitle;
 
+  if (privateDelivery && resultDelivery) resultDelivery = { ...resultDelivery,
+    position: executionPosition as 'top-level' | 'new-topic' | 'task',
+    ...(topicTitle ? { topicTitle } : {}),
+  };
+
   // Decide where to route the "🕐 task started" notification and where the
   // session conversation lands.
   //
@@ -6178,7 +6324,10 @@ export async function executeScheduledTask(
   let isContinuation = false;
   let sharedTopicRootId: string | undefined;
 
-  if (executionPosition === 'new-topic') {
+  if (privateDelivery) {
+    anchor = privateScheduleExecutionAnchor(task.id, executionPosition, scheduledTurnId);
+    isContinuation = executionPosition !== 'new-topic' && !!activeSessions.get(sessionKey(anchor, larkAppId));
+  } else if (executionPosition === 'new-topic') {
     if (silent) {
       anchor = `schedule-run:${task.id}:${scheduledTurnId.slice(scheduledTurnId.lastIndexOf(':') + 1)}`;
       isContinuation = false;
@@ -6543,7 +6692,7 @@ export async function executeScheduledTask(
         markSessionActivity(existing);
         if (runtime?.runId) {
           recordScheduledSessionRun(existing.session, { taskId: task.id, runId: runtime.runId, turnId: scheduledTurnId,
-            requesterSubjectId: scheduledTrustedCaller?.requestUserOpenId, silent, trigger: runtime.trigger });
+            requesterSubjectId: scheduledTrustedCaller?.requestUserOpenId, silent, resultDelivery, trigger: runtime.trigger });
           sessionStore.updateSession(existing.session);
         }
         ensureSessionWhiteboard(existing);
@@ -6641,9 +6790,9 @@ export async function executeScheduledTask(
     // chatId-as-seed for audit (sessionAnchorId() returns chatId via scope). If a
     // formerly chat-scope task was redirected into a converted topic chat, promote
     // the runtime session to thread-scope so follow-up replies stay in-thread.
-    const deferredFreshTopic = silent
+    const deferredFreshTopic = !privateDelivery && silent
       && (executionPosition === 'new-topic' || executionPosition === 'task');
-    const runtimeScope: 'thread' | 'chat' = deferredFreshTopic
+    const runtimeScope: 'thread' | 'chat' = privateDelivery ? 'chat' : deferredFreshTopic
       ? 'chat'
       : scope === 'chat' && anchor !== task.chatId ? 'thread' : scope;
     // 个人助理模式：定时会话归 chat 的主人（私聊 = 建任务的人），cwd 固定在主人的 work/；
@@ -6653,13 +6802,14 @@ export async function executeScheduledTask(
     if (assistantSpawn.kind === 'unclaimed') {
       throw new Error(`assistant mode: chat ${task.chatId} has no assistant owner; scheduled run refused`);
     }
-    const session = sessionStore.createSession(task.chatId, anchor, `${t('schedule.title_prefix', undefined, localeForBot(larkAppId))} ${task.name}`, task.chatType === 'p2p' ? 'p2p' : 'group', undefined, { source: 'schedule', creatorFacts: { receiverBot: larkAppId, kind: 'connector/service', stableId: 'botmux:scheduler', source: 'service', evidenceId: `schedule:${task.id}:${runtime?.runId ?? scheduledTurnId}` } });
+    const executionChatId = privateDelivery ? anchor : task.chatId;
+    const session = sessionStore.createSession(executionChatId, anchor, `${t('schedule.title_prefix', undefined, localeForBot(larkAppId))} ${task.name}`, task.chatType === 'p2p' ? 'p2p' : 'group', undefined, { source: 'schedule', creatorFacts: { receiverBot: larkAppId, kind: 'connector/service', stableId: 'botmux:scheduler', source: 'service', evidenceId: `schedule:${task.id}:${runtime?.runId ?? scheduledTurnId}` } });
     if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
     const now = Date.now();
     session.larkAppId = larkAppId;
     session.scope = runtimeScope;
     if (runtime?.runId) recordScheduledSessionRun(session, { taskId: task.id, runId: runtime.runId, turnId: scheduledTurnId,
-      requesterSubjectId: scheduledTrustedCaller?.requestUserOpenId, silent, trigger: runtime.trigger });
+      requesterSubjectId: scheduledTrustedCaller?.requestUserOpenId, silent, resultDelivery, trigger: runtime.trigger });
     if (scheduledTrustedCaller) {
       // A fresh scheduled session is owned by the authenticated task creator.
       // Persist both ids so an in-turn `botmux schedule add` can create a child
@@ -6692,7 +6842,7 @@ export async function executeScheduledTask(
       workerPort: null,
       workerToken: null,
       larkAppId,
-      chatId: task.chatId,
+      chatId: executionChatId,
       chatType: task.chatType === 'p2p' ? 'p2p' : 'group',
       scope: runtimeScope,
       spawnedAt: sessionCreatedAtMs(session),
@@ -7367,7 +7517,7 @@ export async function launchInternalTaskSession(input: InternalTaskSessionLaunch
     const dispatchToken = randomUUID();
     if (!sessionStore.claimInternalTaskSessionStart(session.sessionId, dispatchToken, authority)) return { sessionId: session.sessionId, state: 'uncertain', reason: 'internal_dispatch_already_claimed' };
     if (!setActiveSessionIfActive(activeSessions, key, ds)) return { sessionId: session.sessionId, state: 'uncertain', reason: 'internal_active_registration_lost' };
-    const payload: CliTurnPayload = { content: buildZeroPromptInput(input.prompt, input.attachments), attachments: input.attachments,
+    const payload: CliTurnPayload = { content: buildZeroInjectionPromptText(input.larkAppId, input.chatId, input.prompt, input.attachments), attachments: input.attachments,
       trustedCaller: { requestLarkAppId: input.larkAppId, senderType: 'bot' } };
     // Keep the real sender a bot even with same-host authority. The dedicated
     // authority binding, not an invented human sender, is the credential source.

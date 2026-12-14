@@ -49,6 +49,33 @@ export const RUNNER_INPUT_THROTTLE_MS = 20;
  *  bypass this path. */
 export const RUNNER_INPUT_MAX_LINE_BYTES = 4 * 1024 * 1024;
 
+/** Bounded local image path metadata carried in framed runner input so runners
+ *  read & encode images natively without pushing multi-MB base64 over tmux. */
+export const RUNNER_INPUT_MAX_LOCAL_IMAGES = 8;
+export const RUNNER_INPUT_MAX_LOCAL_IMAGE_PATH_LENGTH = 4096;
+
+export function normalizeRunnerLocalImages(localImages?: readonly string[]): string[] | undefined {
+  if (!localImages || localImages.length === 0) return undefined;
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of localImages) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (
+      !trimmed
+      || trimmed.length > RUNNER_INPUT_MAX_LOCAL_IMAGE_PATH_LENGTH
+      || /[\x00-\x1f\x7f]/.test(trimmed)
+      || seen.has(trimmed)
+    ) {
+      continue;
+    }
+    seen.add(trimmed);
+    normalized.push(trimmed);
+    if (normalized.length >= RUNNER_INPUT_MAX_LOCAL_IMAGES) break;
+  }
+  return normalized.length > 0 ? normalized : undefined;
+}
+
 export function encodeRunnerInput(
   content: string,
   codexAppInput?: CodexAppTurnInput,
@@ -56,7 +83,9 @@ export function encodeRunnerInput(
   codexAppSteerable?: boolean,
   trustedCaller?: TrustedCaller,
   replyDispatchAttempt?: number,
+  localImages?: readonly string[],
 ): string {
+  const normalizedLocalImages = normalizeRunnerLocalImages(localImages);
   const payload = {
     type: 'message' as const,
     content,
@@ -65,6 +94,7 @@ export function encodeRunnerInput(
     ...(replyDispatchAttempt !== undefined ? { replyDispatchAttempt } : {}),
     ...(codexAppSteerable ? { codexAppSteerable: true as const } : {}),
     ...(trustedCaller ? { trustedCaller } : {}),
+    ...(normalizedLocalImages ? { localImages: normalizedLocalImages } : {}),
   };
   return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
 }
@@ -110,8 +140,9 @@ export async function writeRunnerInput(
   trustedCaller?: TrustedCaller,
   replyDispatchAttempt?: number,
   maxLineBytes?: number,
+  localImages?: readonly string[],
 ): Promise<{ submitted: boolean; submissionDisposition: RunnerSubmissionDisposition }> {
-  const line = `${markerPrefix}${encodeRunnerInput(content, codexAppInput, replyTurnId, codexAppSteerable, trustedCaller, replyDispatchAttempt)}`;
+  const line = `${markerPrefix}${encodeRunnerInput(content, codexAppInput, replyTurnId, codexAppSteerable, trustedCaller, replyDispatchAttempt, localImages)}`;
 
   // Reject an over-cap frame at the write boundary, where the turn identity is
   // known, before the pre-flush Enter or any chunk reaches the runner. Returning

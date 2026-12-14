@@ -1,3 +1,4 @@
+import { scheduledTaskExecutionChatMatches } from './schedule-execution-target.js';
 import { bytecloudExportBlocked } from './bytedcli-strict-session.js';
 /** Registered scheduled jobs may outlive a turn; a Unix UID is never a job credential. */
 import { randomUUID } from 'node:crypto';
@@ -7,7 +8,6 @@ import type { IdentityRouteTool } from '../services/trigger-user-auth.js';
 import { getBot, type BotConfig } from '../bot-registry.js';
 import { localeForBot } from '../i18n/index.js';
 import { canOperate } from '../im/lark/event-dispatcher.js';
-import * as scheduleStore from '../services/schedule-store.js';
 import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
 import { isAutoCompletedSchedule } from '../services/schedule-until-done.js';
 import * as sessionStore from '../services/session-store.js';
@@ -66,7 +66,7 @@ export function resolveAuthorizedScheduledSession(
   if (!authority || authority.kind !== 'direct'
     || (authority.state !== 'active' && !(authority.state === 'completed' && isAutoCompletedSchedule(authority.task)))) return null;
   if ((authority.task.larkAppId && authority.task.larkAppId !== larkAppId)
-    || !scheduleStore.effectiveScheduleChatIds(authority.task).includes(chatId)) return null;
+    || !scheduledTaskExecutionChatMatches(authority.task, chatId, scheduledTurnId, session)) return null;
   if (ds?.reportedIdentityModel ? identityStorageModelForDaemonSession(ds) !== 'proven'
     : !automaticallyClosed && readIdentityLayout(sessionDataDir, sessionId) !== 'proven') return null;
   return { ds, session, larkAppId, chatId, botConfig, scheduledTurnId, taskId, authority,
