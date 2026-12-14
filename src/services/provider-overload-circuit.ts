@@ -83,10 +83,12 @@ export interface ProviderOverloadCircuitState {
   /** Remembered across `markEpisodeCardUneditable` so fallback replacements suppress `@`-mentions. */
   episodeCardEverPosted?: boolean;
   /**
-   * Monotonic generation of the latest card POST decision. Every `post_new`
-   * (new episode or replacement) bumps it; async post receipts must echo the
-   * generation from the decision they settle so a stale/late receipt from an
-   * older family or card cannot register onto the current episode.
+   * Monotonic session high-water mark for card generations. Every `post_new`
+   * mints `cardGeneration + 1`; the value survives `resetProviderOverloadCircuit`
+   * so a receipt from a pre-reset episode can never be re-accepted as generation
+   * 1 of a new episode. Async post receipts must echo the generation from the
+   * decision they settle so a stale/late receipt from an older family or card
+   * cannot register onto the current episode.
    */
   cardGeneration?: number;
   /** Generation of a card POST currently in flight (receipt not yet recorded). */
@@ -100,10 +102,27 @@ export interface ProviderOverloadCircuitState {
   lastResetAt?: number;
 }
 
+/**
+ * Trusted provenance of a failure, supplied by the caller (which knows which
+ * subsystem produced the terminal error). Free-text reason heuristics are not
+ * allowed to infer this from keywords: the same generic phrase
+ * ("service unavailable", "rate limit exceeded") is used by upstream model
+ * providers AND by local auth / IM / plugin services.
+ *
+ * - `'provider'`: the error is known to come from the upstream model provider.
+ * - `'local'`: the error is known to come from a local / IM / auth / bridge
+ *   subsystem; free-text scanning is skipped entirely.
+ * - omitted: unknown. Structured canonical `errorCode` / numeric `httpStatus`
+ *   still classify; generic reason phrases stay conservative (do not classify).
+ */
+export type ProviderFailureOrigin = 'provider' | 'local';
+
 export interface ProviderFailureClassificationInput {
   errorCode?: string | null;
   reason?: string | null;
   httpStatus?: number | null;
+  /** Trusted failure provenance for the free-text fallback (see type docs). */
+  origin?: ProviderFailureOrigin | null;
 }
 
 export interface ExtractProviderRetryAfterOptions {
@@ -306,28 +325,31 @@ const REASON_QUOTA_STATUS_RE =
 const REASON_OVERLOAD_STATUS_RE =
   /(?:^\s*(?:503|529)\b|\b(?:http(?:\s+status)?\s*(?:503|529)|status(?:\s*code)?\s*[:=]?\s*(?:503|529)|api\s+error:\s*(?:503|529)|error\s+(?:503|529))\b)/i;
 
-// Strong phrases that are specific to upstream model-provider quota/capacity and
-// rarely appear in local auth / IM / bridge subsystems.
+// Strong phrases that are specific to upstream model-provider capacity /
+// billing and rarely appear in local auth / IM / bridge text. These classify
+// from reason alone even without an explicit origin.
 const REASON_QUOTA_STRONG_RE =
-  /\b(?:rate[\s_-]?limit[\s_-]?exceeded|too\s+many\s+requests|quota[\s_-]?(?:exhausted|exceeded|reached)|insufficient[\s_-]?quota|usage[\s_-]?limit(?:ed|\s+(?:exceeded|reached))?)\b/i;
+  /\binsufficient[\s_-]?quota\b/i;
 const REASON_OVERLOAD_STRONG_RE =
   /\b(?:overloaded(?:_error)?|server_overloaded|no\s+eligible\s+upstream\s+account|at\s+capacity|capacity\s+(?:exceeded|exhausted|unavailable|limit)|high\s+demand)\b/i;
 
-// Generic HTTP reason phrases are shared by local authorization, IM, and plugin
-// services ("bytedcli authorization service unavailable", "Feishu API ... rate
-// limited"). They only count when the same text carries a credible upstream
-// provider-origin cue, so a reason-only local failure cannot trip the breaker.
-const REASON_QUOTA_GENERIC_RE = /\brate[\s_-]?limited?\b/i;
-const REASON_OVERLOAD_GENERIC_RE = /\b(?:service\s+unavailable|temporarily\s+unavailable)\b/i;
-
-const PROVIDER_ORIGIN_RE =
-  /\b(?:upstream|provider|gateway|inference|model|api\s+error|anthropic|openai|claude|gemini|google|codex|grok|antigravity|traex|qoder|deepseek|qwen|doubao|kimi|ark|azure|bedrock|vertex)\b/i;
+// Generic HTTP reason phrases are shared by local authorization, IM, plugin,
+// and disk services ("bytedcli ... service unavailable", "Feishu API rate limit
+// exceeded", "disk quota exhausted"). They classify only when the caller vouches
+// for provider provenance via `origin: 'provider'`.
+const REASON_QUOTA_GENERIC_RE =
+  /\b(?:rate[\s_-]?limit(?:ed|[\s_-]?exceeded)?|too\s+many\s+requests|quota[\s_-]?(?:exhausted|exceeded|reached)|usage[\s_-]?limit(?:ed|\s+(?:exceeded|reached))?)\b/i;
+const REASON_OVERLOAD_GENERIC_RE =
+  /\b(?:service\s+unavailable|temporarily\s+unavailable)\b/i;
 
 const RETRY_AFTER_SCALAR_RE =
   /^(-?\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)?$/i;
 
 const RETRY_AFTER_HEADER_IN_TEXT_RE =
   /\bretry[-_ ]after["']?\s*[:=]\s*["']?(-?\d+(?:\.\d+)?)(?!\d|[-:])\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)?\b/gi;
+
+const RETRY_AFTER_DATE_IN_TEXT_RE =
+  /\bretry[-_ ]after["']?\s*[:=]\s*["']?((?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT)/gi;
 
 const VALID_RESET_REASONS: ReadonlySet<string> = new Set([
   'turn_succeeded',
@@ -455,27 +477,31 @@ export function classifyProviderFailureFamily(
   if (status === 529 || status === 503) return 'overload';
 
   if (typeof input.reason === 'string' && input.reason.trim()) {
+    // Caller asserts this text is a local / IM / auth / bridge failure: do not
+    // heuristically scan it for provider wording.
+    if (input.origin === 'local') return null;
     const scanned = input.reason.length > REASON_SCAN_MAX_CHARS
       ? input.reason.slice(0, REASON_SCAN_MAX_CHARS)
       : input.reason;
-    return classifyReasonText(scanned);
+    return classifyReasonText(scanned, input.origin);
   }
 
   return null;
 }
 
 /**
- * Tiered free-text classification. Explicit status numbers and provider-specific
- * phrases are high precision; generic HTTP reason phrases ("service
- * unavailable", "rate limited") require a provider-origin cue so local / IM /
- * auth subsystem wording cannot trip the breaker on its own.
+ * Tiered free-text classification. Explicit status numbers and provider-coined
+ * phrases are high precision. Generic HTTP reason phrases ("service
+ * unavailable", "rate limit exceeded", "quota exhausted") are shared with
+ * local/IM/auth/disk services and only classify when the caller supplies
+ * trusted `origin: 'provider'`.
  */
-function classifyReasonText(scanned: string): ProviderFailureFamily | null {
+function classifyReasonText(scanned: string, origin: ProviderFailureOrigin | null | undefined): ProviderFailureFamily | null {
   if (REASON_QUOTA_STATUS_RE.test(scanned)) return 'quota';
   if (REASON_OVERLOAD_STATUS_RE.test(scanned)) return 'overload';
   if (REASON_QUOTA_STRONG_RE.test(scanned)) return 'quota';
   if (REASON_OVERLOAD_STRONG_RE.test(scanned)) return 'overload';
-  if (PROVIDER_ORIGIN_RE.test(scanned)) {
+  if (origin === 'provider') {
     if (REASON_QUOTA_GENERIC_RE.test(scanned)) return 'quota';
     if (REASON_OVERLOAD_GENERIC_RE.test(scanned)) return 'overload';
   }
@@ -546,6 +572,13 @@ export function extractProviderRetryAfterMs(
       const amount = Number(match[1]);
       if (!Number.isFinite(amount)) continue;
       addCandidate(amount * unitToMs(match[2]));
+    }
+    // HTTP-date headers: the shared parser drops hints beyond its 6h forward
+    // window, but this layer clamps everything to maxCooldownMs anyway, so keep
+    // the raw date candidate here (a 9h-out date becomes the 30m cap).
+    for (const match of scanned.matchAll(RETRY_AFTER_DATE_IN_TEXT_RE)) {
+      const at = Date.parse(match[1]!);
+      if (Number.isFinite(at)) addCandidate(at - now);
     }
   }
 
@@ -666,7 +699,7 @@ export function recordProviderFailure(
 
   const cardMessageId = sameFamily ? prev.cardMessageId : undefined;
   const cardPostedAt = sameFamily ? prev.cardPostedAt : undefined;
-  const episodeCardEverPosted = sameFamily ? (prev.episodeCardEverPosted === true || !!prev.cardMessageId) : false;
+  const confirmedEverPosted = sameFamily ? (prev.episodeCardEverPosted === true || !!prev.cardMessageId) : false;
 
   // Card-post generation fencing. Every `post_new` mints a fresh monotonic
   // generation; async receipts must echo it. While a post is in flight the
@@ -682,6 +715,10 @@ export function recordProviderFailure(
     && (pendingAt === undefined
       || !Number.isFinite(pendingAt)
       || effectiveNow - pendingAt < resolved.cardPostPendingTimeoutMs);
+  // A pending post that aged out is an UNCERTAIN publish: the card may exist
+  // even though its receipt was lost. Its replacement must not re-@ the user.
+  const abandonedPending = pendingGeneration !== undefined && !pendingLive;
+  const episodeCardEverPosted = confirmedEverPosted || abandonedPending;
 
   let cardGeneration = prevCardGeneration;
   let nextPendingGeneration: number | undefined;
@@ -770,10 +807,14 @@ export function recordProviderFailure(
  * same-family failures update it in place.
  *
  * `cardGeneration` is the generation echoed from the `post_new` decision that
- * produced this card. A receipt is accepted only when it settles the current
- * pending generation (or matches the latest settled generation); a delayed
- * receipt from an older family/card returns the state unchanged so it can never
- * attach the old card to the new episode.
+ * produced this card. A receipt settles ONLY a live pending generation:
+ *   - matching the current `pendingCardGeneration` → record the id;
+ *   - any other generation, or no live pending (duplicate after settle, receipt
+ *     after `markEpisodeCardUneditable` / reset / cancel) → state unchanged.
+ * Returning the settled state unchanged for an identical duplicate receipt is
+ * naturally idempotent. The monotonic `cardGeneration` high-water survives
+ * reset, so a pre-reset receipt can never re-attach the old card to a new
+ * episode that happens to reuse a small generation number.
  */
 export function recordEpisodeCardPosted(
   state: ProviderOverloadCircuitState | undefined,
@@ -787,10 +828,10 @@ export function recordEpisodeCardPosted(
     return prev;
   }
   if (!Number.isSafeInteger(cardGeneration) || cardGeneration < 0) return prev;
-
-  if (prev.pendingCardGeneration !== undefined) {
-    if (cardGeneration !== prev.pendingCardGeneration) return prev;
-  } else if (prev.cardGeneration !== undefined && cardGeneration !== prev.cardGeneration) {
+  // A receipt can only settle a post that is currently in flight for this exact
+  // generation. Once settled/withdrawn/reset there is no live pending, so a
+  // late or duplicate receipt is rejected (idempotent duplicates no-op too).
+  if (prev.pendingCardGeneration === undefined || cardGeneration !== prev.pendingCardGeneration) {
     return prev;
   }
 
@@ -811,17 +852,18 @@ export function recordEpisodeCardPosted(
 
 /**
  * Cancel an in-flight card POST after the publish failed (or its caller-side
- * timeout fired). Only clears the pending marker when `cardGeneration` matches
- * the current pending post, so a newer post is never cancelled by a stale
- * failure callback.
+ * timeout fired). `cardGeneration` is REQUIRED and must match the current
+ * pending generation, so a stale/old failure callback can never clear a newer
+ * episode's pending post.
  */
 export function cancelPendingCardPost(
   state: ProviderOverloadCircuitState | undefined,
-  cardGeneration?: number,
+  cardGeneration: number,
 ): ProviderOverloadCircuitState {
   const prev = state ?? createInitialProviderOverloadCircuitState();
   if (prev.pendingCardGeneration === undefined) return prev;
-  if (cardGeneration !== undefined && cardGeneration !== prev.pendingCardGeneration) return prev;
+  if (!Number.isSafeInteger(cardGeneration) || cardGeneration < 0) return prev;
+  if (cardGeneration !== prev.pendingCardGeneration) return prev;
   const {
     pendingCardGeneration: _cancelledPending,
     pendingCardAt: _cancelledPendingAt,
@@ -1015,6 +1057,15 @@ export function resetProviderOverloadCircuit(
 ): ProviderOverloadCircuitState {
   const validReason = VALID_RESET_REASONS.has(reason) ? reason : 'turn_succeeded';
   const resetAt = typeof now === 'number' && Number.isFinite(now) && now >= 0 ? now : undefined;
+  // The card-generation high-water is a monotonic fencing counter, not episode
+  // content: keep it across resets so a receipt from a pre-reset episode can
+  // never be re-accepted as generation 1 of the new episode.
+  const generationHighWater =
+    typeof state?.cardGeneration === 'number'
+    && Number.isSafeInteger(state.cardGeneration)
+    && state.cardGeneration >= 0
+      ? state.cardGeneration
+      : undefined;
   const base: ProviderOverloadCircuitState = {
     version: PROVIDER_OVERLOAD_CIRCUIT_SCHEMA_VERSION,
     status: 'closed',
@@ -1022,6 +1073,7 @@ export function resetProviderOverloadCircuit(
     openCount: 0,
     lastResetReason: validReason,
     ...(resetAt !== undefined ? { lastResetAt: resetAt } : {}),
+    ...(generationHighWater !== undefined ? { cardGeneration: generationHighWater } : {}),
   };
   if (validReason === 'turn_succeeded' && state?.manualPause?.paused === true) {
     return { ...base, manualPause: { ...state.manualPause } };

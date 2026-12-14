@@ -42,8 +42,9 @@ describe('classifyProviderFailureFamily', () => {
       { reason: 'API Error: 529 Overloaded' },
       { reason: 'API Error: 503 no eligible upstream account is currently available' },
       { reason: '503 Service Unavailable: upstream temporarily unavailable' },
-      { reason: 'upstream temporarily unavailable' },
-      { reason: 'upstream stream error: service unavailable' },
+      // Generic phrases need the caller's trusted provider origin.
+      { reason: 'upstream temporarily unavailable', origin: 'provider' },
+      { reason: 'upstream stream error: service unavailable', origin: 'provider' },
       { reason: 'Model is currently at capacity; please retry later' },
     ];
     for (const input of overloadCases) {
@@ -65,10 +66,10 @@ describe('classifyProviderFailureFamily', () => {
       { errorCode: 'usage_limited' },
       { httpStatus: 429 },
       { reason: 'HTTP 429 Too Many Requests' },
-      { reason: 'rate limit exceeded for organization' },
+      { reason: 'rate limit exceeded for organization', origin: 'provider' },
       { reason: 'Insufficient quota remaining for this billing period' },
-      // Generic reason phrase still classifies when a provider origin is present.
-      { reason: 'provider rate limited by gateway' },
+      // Generic reason phrase classifies with a trusted provider origin.
+      { reason: 'provider rate limited by gateway', origin: 'provider' },
     ];
     for (const input of quotaCases) {
       expect(classifyProviderFailureFamily(input), JSON.stringify(input)).toBe('quota');
@@ -109,18 +110,25 @@ describe('classifyProviderFailureFamily', () => {
       { errorCode: 'provider_authentication_failed', reason: '429 rate limit mentioned in doc link' },
       { httpStatus: 401, reason: '529 Overloaded' },
       { httpStatus: 403, reason: 'quota exhausted' },
-      // Generic "temporarily unavailable" phrasing from local/IM/bridge subsystems
-      // must not be treated as an upstream provider outage when no provider
-      // signal (code/status/5xx/upstream qualifier) is present.
+      // Generic HTTP reason phrases are shared with local/IM/auth/disk services;
+      // without a trusted provider origin they must stay null.
       { reason: 'terminal bridge temporarily unavailable' },
       { reason: 'Feishu API temporarily unavailable, please retry later' },
       { reason: 'Feishu API is temporarily unavailable or rate-limited. Please try again later.' },
       { reason: 'a local plugin service is temporarily unavailable' },
-      // Real local auth / IM wording that shares generic HTTP reason phrases.
+      // Real local auth / IM / disk wording that shares generic HTTP phrases.
       { reason: 'bytedcli authorization service unavailable (status)' },
+      { reason: 'bytedcli authorization service unavailable (provider not ready); retry after the service recovers' },
       { reason: 'Meego authorization service unavailable; retry shortly.' },
       { reason: 'Feishu API service unavailable' },
+      { reason: 'Feishu API error: service unavailable' },
+      { reason: 'Feishu API rate limit exceeded' },
       { reason: 'Feishu group history is temporarily unavailable or rate limited.' },
+      { reason: 'disk quota exhausted' },
+      { reason: 'rate limit exceeded for organization' },
+      // Explicit local provenance skips free-text scanning even for provider words.
+      { reason: 'upstream provider overloaded', origin: 'local' },
+      { reason: 'HTTP 503 service unavailable', origin: 'local' },
     ];
     for (const input of ignoredCases) {
       expect(classifyProviderFailureFamily(input), JSON.stringify(input)).toBeNull();
@@ -206,6 +214,25 @@ describe('extractProviderRetryAfterMs', () => {
     expect(
       extractProviderRetryAfterMs({ reason: 'Retry-After: 30; Retry-After: 120', now }),
     ).toBe(120_000);
+  });
+
+  it('clamps a far-future HTTP-date Retry-After found in reason text to the cap', () => {
+    const now = Date.parse('2026-11-13T11:00:00Z');
+    // 9 hours out: the shared parser drops it (>6h window), but the raw date
+    // scan must still contribute it so the cap (30m) applies, not "no hint".
+    expect(
+      extractProviderRetryAfterMs({
+        reason: 'HTTP 429, Retry-After: Fri, 13 Nov 2026 20:00:00 GMT',
+        now,
+      }),
+    ).toBe(DEFAULT_MAX_COOLDOWN_MS);
+    // A near date still yields its real delay.
+    expect(
+      extractProviderRetryAfterMs({
+        reason: 'Retry-After: Fri, 13 Nov 2026 11:03:00 GMT',
+        now,
+      }),
+    ).toBe(180_000);
   });
 });
 
@@ -439,7 +466,7 @@ describe('ProviderOverloadCircuit lifecycle', () => {
   it('ignores non-provider failures completely without mutating streak or tripping breaker', () => {
     let state = createInitialProviderOverloadCircuitState();
     const r1 = recordProviderFailure(state, { errorCode: '529' }, 1_000);
-    state = recordEpisodeCardPosted(r1.state, 'om_card_1', 1_100);
+    state = recordEpisodeCardPosted(r1.state, 'om_card_1', 1_100, r1.cardDecision.cardGeneration!);
 
     const ignored = recordProviderFailure(state, { errorCode: 'cli_exit' }, 2_000);
     expect(ignored.classified).toBe(false);
@@ -665,8 +692,9 @@ describe('card post generation & in-flight coalescing', () => {
     expect(f2.cardDecision).toMatchObject({ action: 'post_new', cardGeneration: 2 });
   });
 
-  it('self-heals a pending post that exceeds the pending timeout', () => {
+  it('self-heals a pending post that exceeds the pending timeout and suppresses re-mention', () => {
     const f1 = recordProviderFailure(createInitialProviderOverloadCircuitState(), { errorCode: '529' }, 1_000);
+    expect(f1.cardDecision.suppressMention).toBe(false);
     const fresh = recordProviderFailure(f1.state, { errorCode: '503' }, 1_000 + DEFAULT_CARD_POST_PENDING_TIMEOUT_MS - 1);
     expect(fresh.cardDecision.action).toBe('coalesce_pending');
     const afterTimeout = recordProviderFailure(
@@ -676,6 +704,69 @@ describe('card post generation & in-flight coalescing', () => {
     );
     expect(afterTimeout.cardDecision.action).toBe('post_new');
     expect(afterTimeout.cardDecision.cardGeneration).toBe(2);
+    // The lost-response first post may exist, so the replacement must not @ again.
+    expect(afterTimeout.cardDecision.suppressMention).toBe(true);
+    expect(afterTimeout.state.episodeCardEverPosted).toBe(true);
+  });
+
+  it('keeps the generation high-water across reset so a pre-reset receipt is rejected', () => {
+    let state = createInitialProviderOverloadCircuitState();
+    const a = recordProviderFailure(state, { errorCode: '529' }, 1_000);
+    expect(a.cardDecision.cardGeneration).toBe(1);
+    state = a.state; // episode A post gen 1 still in flight
+    state = resetProviderOverloadCircuit(state, 'human_reply', 2_000);
+    expect(state.cardGeneration).toBe(1); // high-water retained
+    // New episode B mints generation 2, never reuses 1.
+    const b = recordProviderFailure(state, { errorCode: '429' }, 3_000);
+    expect(b.cardDecision.cardGeneration).toBe(2);
+    state = b.state;
+    // Late episode-A receipt carrying generation 1 must not settle B.
+    const stale = recordEpisodeCardPosted(state, 'om_old_episode', 4_000, 1);
+    expect(stale).toBe(state);
+    expect(stale.cardMessageId).toBeUndefined();
+    // B's post is still live, so another failure coalesces (never targets the old card).
+    const coalesced = recordProviderFailure(stale, { errorCode: '429' }, 5_000);
+    expect(coalesced.cardDecision.action).toBe('coalesce_pending');
+    expect(coalesced.cardDecision.cardMessageId).toBeUndefined();
+    // B's own generation 2 receipt settles correctly.
+    const settled = recordEpisodeCardPosted(state, 'om_episode_b', 4_100, 2);
+    expect(settled.cardMessageId).toBe('om_episode_b');
+    const afterSettle = recordProviderFailure(settled, { errorCode: '429' }, 6_000);
+    expect(afterSettle.cardDecision).toMatchObject({ action: 'update_in_place', cardMessageId: 'om_episode_b' });
+  });
+
+  it('does not revive a withdrawn card from a duplicate same-generation receipt', () => {
+    let state = createInitialProviderOverloadCircuitState();
+    const f1 = recordProviderFailure(state, { errorCode: '529' }, 1_000);
+    state = recordEpisodeCardPosted(f1.state, 'om_withdrawn', 1_100, 1);
+    state = markEpisodeCardUneditable(state, 'om_withdrawn');
+    expect(state.cardMessageId).toBeUndefined();
+    // Duplicate delivery of the original receipt after withdrawal.
+    const revived = recordEpisodeCardPosted(state, 'om_withdrawn', 1_200, 1);
+    expect(revived).toBe(state);
+    expect(revived.cardMessageId).toBeUndefined();
+    // The next failure posts a replacement rather than updating the dead card.
+    const f2 = recordProviderFailure(revived, { errorCode: '529' }, 2_000);
+    expect(f2.cardDecision.action).toBe('post_new');
+    expect(f2.cardDecision.cardMessageId).toBeUndefined();
+    expect(f2.cardDecision.suppressMention).toBe(true);
+  });
+
+  it('cancelPendingCardPost requires the matching generation and cannot clear a newer pending', () => {
+    let state = createInitialProviderOverloadCircuitState();
+    const o = recordProviderFailure(state, { errorCode: '529' }, 1_000);
+    state = o.state; // overload pending gen 1
+    const q = recordProviderFailure(state, { errorCode: '429' }, 2_000);
+    expect(q.cardDecision.cardGeneration).toBe(2);
+    state = q.state; // quota pending gen 2 supersedes
+    // Stale gen-1 cancel must not touch gen-2 pending.
+    expect(cancelPendingCardPost(state, 1)).toBe(state);
+    // An omitted/undefined generation (old callback) must not clear it either.
+    expect(cancelPendingCardPost(state, undefined as unknown as number)).toBe(state);
+    expect(state.pendingCardGeneration).toBe(2);
+    // The correct gen-2 cancel clears only gen 2.
+    const cancelled = cancelPendingCardPost(state, 2);
+    expect(cancelled.pendingCardGeneration).toBeUndefined();
   });
 });
 
@@ -735,6 +826,8 @@ describe('manual pause, resume, and reset transitions', () => {
         openCount: 0,
         lastResetReason: reason,
         lastResetAt: 80_000,
+        // Monotonic fencing high-water survives reset.
+        cardGeneration: 1,
       });
       expect(evaluateAutomatedTriggerAdmission(cleared, 80_001).decision).toBe('allow');
     }
