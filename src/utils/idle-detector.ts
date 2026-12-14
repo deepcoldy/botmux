@@ -193,7 +193,17 @@ export class IdleDetector {
    * terminal, a new input cycle, or the worker's bounded start-grace recheck
    * taking over via fireIdle().
    */
-  private predecessorHold?: { defer: () => boolean; folded: boolean };
+  private predecessorHold?: { defer: () => boolean; folded: boolean; deadlineAt: number };
+  /**
+   * A predecessor guard carried across `reset({ inputCycle: true })`. The
+   * worker runs that reset at the start of every queued write immediately
+   * before the literal-write hook, so without this a defer-less type-ahead
+   * write would find the hold already gone. The carried guard is adopted only
+   * by the next `noteClaudePtyWrite`; `observeProgramStatus` never reads it,
+   * so a terminal arriving before adoption keeps the ordinary publish path
+   * (the existing "a new input cycle clears the hold" semantics).
+   */
+  private pendingPredecessorInheritance?: { defer: () => boolean; folded: boolean; deadlineAt: number };
   private predecessorHoldTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(cli: CliAdapter, private readonly captureStartupScreen?: () => string) {
@@ -417,6 +427,19 @@ export class IdleDetector {
   reset(opts: { inputCycle?: boolean } = {}): void {
     if (opts.inputCycle) {
       this.previousClaudeDone = undefined;
+      // Carry an armed predecessor guard across this per-write cycle reset.
+      // beginCliWriteCycle() calls this immediately before the literal-write
+      // hook; moving the hold aside lets a defer-less type-ahead write inherit
+      // the original defer/watchdog instead of losing all protection. The
+      // watchdog is disarmed here and re-armed with its remaining bound when
+      // the next write adopts the carry. A reset with no active hold drops any
+      // carry a previous reset left unadopted (e.g. a write refused between
+      // its reset and its write hook).
+      if (this.predecessorHold) {
+        this.pendingPredecessorInheritance = this.predecessorHold;
+      } else {
+        this.pendingPredecessorInheritance = undefined;
+      }
       this.predecessorHold = undefined;
       this.clearPredecessorHoldTimer();
       this.inputCycleStarted = true;
@@ -462,7 +485,7 @@ export class IdleDetector {
         this.awaitingCycleBusy = false;
         return;
       }
-      this.dropProgramStatusState();
+      this.dropProgramStatusState({ keepInheritance: true });
       const latest = this.lastRootReport;
       if (opts.inputCycle && (latest?.state === 'working' || latest?.state === 'blocked')) {
         this.awaitingCycleBusy = false;
@@ -566,6 +589,14 @@ export class IdleDetector {
       // expired, or evidence mismatch): release the hold and let this
       // terminal take the ordinary publish path below.
       this.predecessorHold = undefined;
+    }
+    if (event.id === undefined && !predecessor
+      && (event.state === 'done' || event.state === 'idle' || event.state === 'error')
+      && this.pendingPredecessorInheritance) {
+      // A terminal reached the detector after the cycle reset but before the
+      // next write adopted the carried guard. The old cycle settles through
+      // the normal path now; the carry must not survive into a later write.
+      this.pendingPredecessorInheritance = undefined;
     }
     if (event.id === undefined && busyReport && this.predecessorHold?.folded) {
       // A root busy report arriving AFTER a folded predecessor terminal is
@@ -700,20 +731,32 @@ export class IdleDetector {
     this.previousClaudeDone = defer && this.rootDoneAvailableForWrite && this.programStatusAuthority
       && this.lastRootReport?.state === 'done' && !this.hasBusyProgramStatus()
       ? { report: this.lastRootReport, defer } : undefined;
-    // Still working/blocked at the write: the predecessor's own terminal is
-    // yet to come. Arm the persistent pending-predecessor hold; folded stays
-    // false until the first terminal is folded in observeProgramStatus.
-    // A defer-less type-ahead write inherits an already-armed hold rather than
-    // clearing it; the original write's defer still guards the predecessor.
-    if (!defer && this.predecessorHold) {
-      this.rootDoneAvailableForWrite = false;
-      return;
+    // A defer-less (type-ahead / evidence-unmatched) write inherits an armed
+    // predecessor guard rather than clearing it. The guard may still be active
+    // (two writes with no cycle reset between them) or carried across the
+    // inputCycle reset that beginCliWriteCycle() runs before every write. The
+    // original owning write's defer keeps deciding whether the predecessor
+    // terminal is still ambiguous.
+    if (!defer) {
+      const inherited = this.predecessorHold ?? this.pendingPredecessorInheritance;
+      if (inherited) {
+        this.pendingPredecessorInheritance = undefined;
+        if (this.predecessorHold !== inherited) {
+          this.predecessorHold = inherited;
+          this.rearmPredecessorHoldWatchdog(inherited);
+        }
+        this.rootDoneAvailableForWrite = false;
+        return;
+      }
+    } else {
+      // A new owning write supersedes any guard carried across the reset.
+      this.pendingPredecessorInheritance = undefined;
     }
     this.clearPredecessorHoldTimer();
     const hold = defer && this.programStatusAuthority
       && this.lastRootReport !== undefined
       && (this.lastRootReport.state === 'working' || this.lastRootReport.state === 'blocked')
-      ? { defer, folded: false } : undefined;
+      ? { defer, folded: false, deadlineAt: 0 } : undefined;
     this.predecessorHold = hold;
     if (hold) this.armPredecessorHoldWatchdog(hold);
     this.rootDoneAvailableForWrite = false;
@@ -726,10 +769,26 @@ export class IdleDetector {
    */
   releasePredecessorHold(): void {
     this.predecessorHold = undefined;
+    this.pendingPredecessorInheritance = undefined;
     this.clearPredecessorHoldTimer();
   }
 
-  private armPredecessorHoldWatchdog(hold: { defer: () => boolean; folded: boolean }): void {
+  private armPredecessorHoldWatchdog(hold: { defer: () => boolean; folded: boolean; deadlineAt: number }): void {
+    const ms = effectivePredecessorHoldWatchdogMs();
+    // Anchor the outer bound to the first arm so a burst of type-ahead writes
+    // that keep inheriting the hold cannot extend it beyond the original span.
+    hold.deadlineAt = Date.now() + ms;
+    this.schedulePredecessorHoldWatchdog(hold, ms);
+  }
+
+  /** Re-arm a carried guard after its cycle reset disarmed the timer, keeping
+   *  the original deadline (remaining time) rather than a fresh full bound. */
+  private rearmPredecessorHoldWatchdog(hold: { defer: () => boolean; folded: boolean; deadlineAt: number }): void {
+    const remainingMs = Math.max(0, hold.deadlineAt - Date.now());
+    this.schedulePredecessorHoldWatchdog(hold, remainingMs);
+  }
+
+  private schedulePredecessorHoldWatchdog(hold: { defer: () => boolean; folded: boolean; deadlineAt: number }, delayMs: number): void {
     this.predecessorHoldTimer = setTimeout(() => {
       this.predecessorHoldTimer = null;
       // A newer write or an explicit release replaced the hold.
@@ -740,7 +799,7 @@ export class IdleDetector {
       // still refuses while busy).
       this.predecessorHold = undefined;
       this.applyProgramStatus();
-    }, effectivePredecessorHoldWatchdogMs());
+    }, delayMs);
     this.predecessorHoldTimer.unref?.();
   }
 
@@ -888,6 +947,7 @@ export class IdleDetector {
     // designated takeover for an unconfirmed write; the pending-predecessor
     // hold must not withhold it.
     this.predecessorHold = undefined;
+    this.pendingPredecessorInheritance = undefined;
     // Actual transcript completion proves the session initialized, even if
     // its loaded banner was omitted or the operator customized the footer.
     this.markStartupComplete();
@@ -910,6 +970,7 @@ export class IdleDetector {
     // The worker accepted a ready edge on its own evidence; any pending
     // predecessor hold is superseded by this cycle's ready commit.
     this.predecessorHold = undefined;
+    this.pendingPredecessorInheritance = undefined;
     // The next feed() starts a fresh cycle from here (and drops the stale tail).
     this.isIdle = true;
     this.firstIdlePublished = true;
@@ -1024,6 +1085,7 @@ export class IdleDetector {
     this.programStatusErrorMsg = undefined;
     this.rootClearedAwaitingChildren = false;
     this.predecessorHold = undefined;
+    this.pendingPredecessorInheritance = undefined;
     this.idleCallback = null;
     this.busyCallback = null;
     this.busyTransitionArmed = false;
@@ -1344,7 +1406,7 @@ export class IdleDetector {
   }
 
   /** Leave authority with an empty state table; the screen path owns idle. */
-  private dropProgramStatusState(opts: { clearLastRootReport?: boolean } = {}): void {
+  private dropProgramStatusState(opts: { clearLastRootReport?: boolean; keepInheritance?: boolean } = {}): void {
     this.programStatusAuthority = false;
     this.programStatusRecords.clear();
     this.evictedBusyIds.clear();
@@ -1352,6 +1414,7 @@ export class IdleDetector {
     this.programStatusErrorMsg = undefined;
     this.rootClearedAwaitingChildren = false;
     this.predecessorHold = undefined;
+    if (!opts.keepInheritance) this.pendingPredecessorInheritance = undefined;
     this.clearProgramStatusFallback();
     // reset() only rehydrates busy roots. Preserve terminal reports as native
     // readiness evidence: TraeX first-input admission still consumes them.
@@ -1372,6 +1435,7 @@ export class IdleDetector {
     this.programStatusErrorMsg = undefined;
     this.rootClearedAwaitingChildren = false;
     this.predecessorHold = undefined;
+    this.pendingPredecessorInheritance = undefined;
     this.clearProgramStatusFallback();
     if (!wasActive || this.isIdle) return;
     if (this.readyPattern && !this.readySeen) return;

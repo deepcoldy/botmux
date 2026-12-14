@@ -418,6 +418,63 @@ describe('IdleDetector program status', () => {
     detector.dispose();
   });
 
+  // Real worker order for every queued item: beginCliWriteCycle() runs
+  // reset({ inputCycle: true }) immediately before the literal-write hook that
+  // calls noteClaudePtyWrite. The second, defer-less (type-ahead) write must
+  // inherit the guard across that reset rather than find it already cleared.
+  it('inherits the hold across the per-write input-cycle reset before a defer-less write', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true }); // item B: beginCliWriteCycle
+    const defer = vi.fn(() => true);
+    detector.noteClaudePtyWrite(defer);    // B arms the hold
+    detector.reset({ inputCycle: true }); // item C: beginCliWriteCycle clears it
+    detector.noteClaudePtyWrite();        // C is a defer-less type-ahead write
+    detector.observeProgramStatus({ state: 'done', msg: 'Predecessor' });
+    expect(defer).toHaveBeenCalledOnce();
+    expect(idle).not.toHaveBeenCalled();
+    detector.dispose();
+  });
+
+  it('does not carry the hold past a terminal that arrives before the next write adopts it', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    const defer = vi.fn(() => true);
+    detector.noteClaudePtyWrite(defer);
+    detector.reset({ inputCycle: true });
+    // The predecessor terminal settles the old cycle before C's write hook.
+    detector.observeProgramStatus({ state: 'done', msg: 'old predecessor' });
+    expect(defer).not.toHaveBeenCalled();
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    // The stale carry must not be adopted by a later defer-less write.
+    detector.noteClaudePtyWrite();
+    detector.observeProgramStatus({ state: 'done', msg: 'later terminal' });
+    expect(defer).not.toHaveBeenCalled();
+    detector.dispose();
+  });
+
+  it('drops an unadopted carry when the next cycle reset starts without a write', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    const defer = vi.fn(() => true);
+    detector.noteClaudePtyWrite(defer);
+    detector.reset({ inputCycle: true }); // carry pending, but this write is refused
+    detector.reset({ inputCycle: true }); // next cycle starts: stale carry dropped
+    detector.noteClaudePtyWrite();        // a later defer-less write
+    detector.observeProgramStatus({ state: 'done', msg: 'old predecessor' });
+    expect(defer).not.toHaveBeenCalled();
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
   it('keeps the hold when defer re-arms a fresh predecessor guard re-entrantly', () => {
     const detector = new IdleDetector(makeCli());
     const idle = vi.fn();
@@ -537,6 +594,25 @@ describe('IdleDetector program status', () => {
     // Watchdog fires while the child is still busy: no publish, hold released.
     expect(idle).not.toHaveBeenCalled();
     detector.observeProgramStatus({ state: 'done', id: 'agent/1' });
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  it('keeps the original watchdog deadline when the hold is carried across a cycle reset', () => {
+    vi.stubEnv('BOTMUX_TEST_PREDECESSOR_HOLD_MS', '1000');
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    vi.advanceTimersByTime(300);
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(); // adopt the carry with 700ms left
+    detector.observeProgramStatus({ state: 'done', msg: 'A root' });
+    vi.advanceTimersByTime(699); // t=999 from the first arm
+    expect(idle).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1); // t=1000: original bound, not a fresh full window
     expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
     detector.dispose();
   });
