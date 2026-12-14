@@ -32,6 +32,7 @@ import {
 import { maybeReloadBrowserForStaleRouteChunk } from './stale-chunk-reload.js';
 import { buildBotCards, loadGroupsSnapshot } from './overview.js';
 import { BOT_ONBOARDING_COMPLETED_EVENT, BotOnboardingCreateButton, BotOnboardingDialog, OPEN_BOT_ONBOARDING_EVENT, openBotOnboarding } from './bot-onboarding.js';
+import { normalizeRevertDirectLocation } from './revert-direct-model.js';
 import { startWecomRosterSync, type WecomRosterSync } from './wecom-roster-sync.js';
 import { startDingtalkRosterSync } from './dingtalk-roster-sync.js';
 import { requestOpenCreateSession } from './create-session-entry.js';
@@ -2053,7 +2054,18 @@ function renderAuthRequiredPage(host: HTMLElement): void {
     '</section>';
 }
 
+function consumeRevertDirectDeepLink(): void {
+  const normalized = normalizeRevertDirectLocation(location.search, location.hash);
+  if (!normalized) return;
+  history.replaceState(
+    history.state,
+    '',
+    `${location.pathname}${normalized.search}${normalized.hash}`,
+  );
+}
+
 async function route(): Promise<void> {
+  consumeRevertDirectDeepLink();
   const seq = beginDashboardRoute(routeState);
   const hash = location.hash || '#/';
   activeHash = hash;
@@ -2140,6 +2152,9 @@ void (async () => {
   if (canonicalClientShellUrl) {
     window.history.replaceState(window.history.state, '', canonicalClientShellUrl);
   }
+  // Preserve the one-shot target in the hash before auth redirects, whose
+  // return URL deliberately carries the hash rather than arbitrary search flags.
+  consumeRevertDirectDeepLink();
   ui.init();
   applyShellLocaleFromHash();
   const host = document.getElementById('app-root');

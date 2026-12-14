@@ -4379,7 +4379,7 @@ async function cmdRestart(): Promise<void> {
 
 
 export type StartBotLiveResult =
-  | { ok: true; state: 'started' | 'already-online'; processName: string }
+  | { ok: true; state: 'started' | 'already-online'; processName: string; freshIncarnation?: true; generation?: number }
   | { ok: false; reason: 'not_found' | 'not_ready' | 'fleet_down' | 'timeout' | 'supervisor_error' | 'config_dir_not_writable' | 'dependency_missing'; message: string };
 
 export type StopBotLiveResult =
@@ -4486,7 +4486,7 @@ function validateBotActivationGate(appId: string, bot: any): StartBotLiveResult 
 
 async function ensureBotDaemonStarted(
   appId: string,
-  opts: { quiet?: boolean } = {},
+  opts: { quiet?: boolean; requireFreshIncarnation?: boolean } = {},
 ): Promise<StartBotLiveResult> {
   ensureConfigDir();
   try {
@@ -4567,9 +4567,17 @@ async function ensureBotDaemonStarted(
         appId,
         () => randomBytes(8).toString('hex'),
         () => new Date().toISOString(),
+        undefined,
+        { requireFreshIncarnation: opts.requireFreshIncarnation },
       );
       if (r.ok) {
-        return { ok: true, state: r.state, processName: r.name };
+        return {
+          ok: true,
+          state: r.state,
+          processName: r.name,
+          ...(r.freshIncarnation === true ? { freshIncarnation: true as const } : {}),
+          ...(r.generation !== undefined ? { generation: r.generation } : {}),
+        };
       }
       return {
         ok: false,
@@ -4596,6 +4604,7 @@ async function ensureBotDaemonStarted(
  */
 async function cmdStartBot(argv: string[]): Promise<void> {
   const wantsJson = argv.includes('--json');
+  const requireFreshIncarnation = argv.includes('--require-fresh-incarnation');
   const appId = argv.find(a => !a.startsWith('-'));
   if (!appId) {
     const msg = '用法: botmux start-bot <larkAppId> —— 拉起单个新机器人的 daemon（不重启其它 bot）';
@@ -4604,7 +4613,7 @@ async function cmdStartBot(argv: string[]): Promise<void> {
     process.exit(1);
   }
   ensureConfigDir();
-  const r = await ensureBotDaemonStarted(appId, { quiet: wantsJson });
+  const r = await ensureBotDaemonStarted(appId, { quiet: wantsJson, requireFreshIncarnation });
   if (wantsJson) {
     console.log(JSON.stringify(r, null, 2));
     if (!r.ok) process.exitCode = 1;
