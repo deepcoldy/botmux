@@ -100,6 +100,12 @@ const OTHER_NEW_DESCRIPTION = 'Type your answer.';
 /** 0.219 inline Other editor placeholder (the row itself, no trailing dot). */
 const OTHER_INLINE_PLACEHOLDER = /^Type your answer(?: \(optional\))?$/;
 const NOTES_PLACEHOLDER = 'Add notes';
+/** Upstream also draws this hint while no option is selected (codex
+ *  request_user_input notes_placeholder); it is a placeholder, not user text. */
+const NOTES_PLACEHOLDER_ALT = 'Select an option to add notes';
+function isNotesPlaceholder(text: string): boolean {
+  return text === NOTES_PLACEHOLDER || text === NOTES_PLACEHOLDER_ALT;
+}
 
 export interface TraexQuestionOption {
   /** 1-based, the digit that picks it. */
@@ -396,7 +402,7 @@ export function parseTraexQuestionPage(screen: string): TraexQuestionPage | unde
       const first = NOTES_ROW.exec(inner[0]!);
       if (!first || inner.slice(1).some(row => !/^ {2}\S|^ {4}/.test(row) || RULE.test(row))) return undefined;
       const text = [first[1]!, ...inner.slice(1).map(row => row.trim())].join('\n').trim();
-      notesText = text === NOTES_PLACEHOLDER ? '' : text;
+      notesText = isNotesPlaceholder(text) ? '' : text;
     }
   }
 

@@ -378,6 +378,17 @@ describe('parseTraexQuestionPage on real traecli 0.219.0 screens (issue #5253)',
     expect(wrapped.notesText).toBe('this is a fairly long custom answer that wraps across rows in the narrow pane');
   });
 
+  it('normalises the upstream alternate notes placeholder to an empty field', () => {
+    // traecli 0.219 also draws "Select an option to add notes" (codex
+    // notes_placeholder with no selected index); it is chrome, not user text.
+    const notes = fixture('traex-0.219.0-notes-open-160x50.txt');
+    const alt = notes.replace('❯ Add notes', '❯ Select an option to add notes');
+    expect(parseTraexQuestionPage(alt)).toMatchObject({ notesOpen: true, notesText: '' });
+    // A genuine note that happens to contain the words is still kept.
+    const real = notes.replace('❯ Add notes', '❯ Select an option to add notes please');
+    expect(parseTraexQuestionPage(real)?.notesText).toBe('Select an option to add notes please');
+  });
+
   it('keeps the card signature stable across closed / inline-empty / typed Other states', () => {
     const closed = page('traex-0.219.0-single-160x50.txt');
     const inline = page('traex-0.219.0-single-other-inline-160x50.txt');
@@ -468,7 +479,11 @@ describe('parseTraexQuestionPage on real traecli 0.219.0 screens (issue #5253)',
       ['the inline footer on the closed row form',
         single.replace('enter submit answer', 'tab or esc clear answer  |  enter submit answer')],
       ['an inline editor whose pointer is not on Other',
-        inline.replace('  ❯ 3. Type your answer', '    3. Type your answer').replace('  ❯ 1. 1 day', '    1. 1 day')],
+        // Move the pointer to option 1 while the footer still says "clear
+        // answer": highlighted=1 must hit the explicit pointer-on-Other guard
+        // rather than the generic "no pointer" rejection.
+        inline.replace('    1. 1 day', '  ❯ 1. 1 day')
+          .replace('  ❯ 3. Type your answer', '    3. Type your answer')],
     ];
     for (const [what, screen] of strictOnly) {
       expect(parseTraexQuestionPage(screen), what).toBeUndefined();
