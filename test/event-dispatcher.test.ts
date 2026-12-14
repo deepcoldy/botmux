@@ -9575,7 +9575,7 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     ]);
     expect(mockRecordSubstituteRoute.mock.calls.map(([, , row]) => [row.messageId, row.reason, row.ignored])).toEqual([
       ['om_thanks', 'classifier_ignore', true], ['om_question_b', 'classifier_handle', false],
-      ['om_question_c', 'classifier_uncertain', false], ['om_followup', 'quoted_message', false],
+      ['om_question_c', 'classifier_uncertain', false], ['om_followup', 'existing_session', false],
     ]);
     expect(handlers.handleNewTopic.mock.calls.map(([, ctx]) => [ctx.scope, ctx.anchor, ctx.replyRootId]))
       .toEqual([['thread', 'om_question_b', undefined], ['thread', 'om_question_c', undefined]]);
@@ -9608,6 +9608,71 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0]?.[1]).toMatchObject({ scope: 'chat', anchor: 'oc_explicit_route' });
     expect(calls[0]?.[1].substituteTrigger).toBeUndefined();
+  });
+
+  it.each([
+    ['任务已提交，不用跟进', 'classifier_ignore', false],
+    ['任务已提交', 'classifier_uncertain', true],
+    ['任务已提交，一直没启动，帮忙看下', 'classifier_handle', true],
+    ['任务已提交', 'classifier_timeout', true],
+  ] as const)('classifies a new quoted substitute mention: %s (%s)', async (text, decision, dispatch) => {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'always',
+      substituteMode: { enabled: true, targets: [{ openId: 'ou_sub' }] },
+      substituteIntentPlugin: 'intent-fixture', substituteTopicSessions: true,
+    });
+    mockGetChatMode.mockResolvedValue('group');
+    mockClassifySubstituteIntent.mockReset().mockResolvedValue(decision);
+    mockRecordSubstituteRoute.mockClear();
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatId: 'oc_quote', messageId: 'om_quote', rootId: 'om_parent', threadId: null,
+      content: JSON.stringify({ text: '@_sub ' + text }),
+      mentions: [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }],
+    });
+    Object.assign(event.message, { parent_id: 'om_parent' });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(mockClassifySubstituteIntent).toHaveBeenCalledExactlyOnceWith(MY_APP_ID, 'intent-fixture', text, undefined);
+    expect(mockRecordSubstituteRoute.mock.calls.at(-1)?.[2]).toMatchObject({ messageId: 'om_quote', reason: decision, ignored: !dispatch });
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(dispatch ? 1 : 0);
+    if (dispatch) expect(handlers.handleNewTopic.mock.calls[0]?.[1]).toMatchObject({ scope: 'thread', anchor: 'om_quote' });
+  });
+
+  it.each([
+    ['praise', '', '截图不错👍', 'classifier_ignore', false, 'classifier_ignore'],
+    ['ask in title', '哪个服务报警？', '谢谢', 'classifier_handle', false, 'classifier_handle'],
+    ['unclear', '', '这个呢？', 'classifier_uncertain', false, 'classifier_uncertain'],
+    ['timeout', '', '帮忙看图', 'classifier_timeout', false, 'classifier_timeout'],
+    ['bare image', '', '', 'classifier_ignore', false, 'non_text'],
+    ['only emoji', '', '👍', 'classifier_ignore', false, 'non_text'],
+    ['owned thanks', '', '谢谢', 'classifier_ignore', true, 'existing_session'],
+    ['plain post', '', '收到', 'classifier_ignore', false, 'non_text'],
+    ['file with caption', '', '收到', 'classifier_ignore', false, 'non_text'],
+  ] as const)('routes a substitute image post by its caption: %s', async (label, title, text, decision, owned, reason) => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'always',
+      substituteMode: { enabled: true, targets: [{ openId: 'ou_sub' }] },
+      substituteTopicSessions: true, substituteIntentPlugin: 'intent-fixture' });
+    mockGetChatMode.mockResolvedValue('group');
+    handlers.isSessionOwner.mockReturnValue(owned);
+    mockClassifySubstituteIntent.mockReset().mockResolvedValue(decision);
+    mockRecordSubstituteRoute.mockClear();
+    const media = label === 'file with caption' ? { tag: 'file', file_key: 'not-a-caption' } : { tag: 'img', image_key: 'not-a-caption' };
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, messageId: 'om_post', chatId: 'oc_post', rootId: owned ? 'om_parent' : undefined,
+      mentions: [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }],
+      content: JSON.stringify({ zh_cn: { title, content: [
+        [{ tag: 'at', user_id: '@_sub' }], label === 'plain post' ? [] : [media], [{ tag: 'text', text }],
+      ] } }),
+    });
+    event.message.message_type = 'post';
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    if (reason.startsWith('classifier_')) {
+      expect(mockClassifySubstituteIntent).toHaveBeenCalledExactlyOnceWith(MY_APP_ID, 'intent-fixture', [title, text].filter(Boolean).join('\n'), undefined);
+    } else expect(mockClassifySubstituteIntent).not.toHaveBeenCalled();
+    expect(mockRecordSubstituteRoute.mock.calls.at(-1)?.[2]).toMatchObject({ reason, ignored: reason === 'classifier_ignore' });
+    expect([...handlers.handleNewTopic.mock.calls, ...handlers.handleThreadReply.mock.calls]).toHaveLength(reason === 'classifier_ignore' ? 0 : 1);
   });
 
   it('honors a per-chat disable that arrives during classification', async () => {
@@ -9674,7 +9739,8 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     ['uncertain or actionable', 'classifier_uncertain', '这个怎么回事', false, true, false, true, true],
     ['provider unavailable', 'classifier_unavailable', '这个怎么回事', false, true, false, true, true],
     ['explicit bot mention', 'classifier_ignore', '这个怎么回事', true, true, false, false, true],
-    ['quoted follow-up', 'classifier_ignore', '这个怎么回事', false, false, false, false, true],
+    ['unowned quoted question', 'classifier_handle', '这个怎么回事', false, false, false, true, true],
+    ['quoted thanks in existing session', 'classifier_ignore', '谢谢', false, false, true, false, true],
     ['confirmation in existing shared session', 'classifier_ignore', '可以', false, true, true, false, true],
     ['acknowledgement with thanks in existing shared session', 'classifier_ignore', '收到，谢谢', false, true, true, true, false],
     ['standalone thanks in existing shared session', 'classifier_ignore', '谢谢！', false, true, true, true, false],
