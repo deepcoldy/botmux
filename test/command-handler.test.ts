@@ -789,7 +789,8 @@ vi.mock('../src/services/team-bots-store.js', () => ({
   isTeamBot: vi.fn(() => false),
 }));
 
-vi.mock('../src/core/platform-authorization-request.js', () => ({
+vi.mock('../src/core/platform-authorization-request.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/core/platform-authorization-request.js')>(),
   askPlatformToAuthorize: vi.fn(async (): Promise<unknown> => ({ kind: 'legacy' })),
 }));
 

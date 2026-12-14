@@ -4,7 +4,7 @@ import { loadBotConfigs } from '../bot-registry.js';
 import { getBotSpecialties } from '../services/bot-profile-store.js';
 import { getBotUnionId } from '../services/bot-union-ids-store.js';
 import { normalizeBotsInfoRouteEntries } from '../services/bots-info-shape.js';
-import { platformBotTransportInfo, type PlatformBotInfo } from './tunnel-client.js';
+import { platformBotTransportInfo, platformBotTriggerUserAuthInfo, type PlatformBotInfo } from './tunnel-client.js';
 
 /** 读本机 bots-info.json，转成上报给平台的 bot 概要（人→机器→bot + 拉群用）。 */
 export function readPlatformBotsInfo(dataDir: string): PlatformBotInfo[] {
@@ -21,12 +21,14 @@ export function readPlatformBotsInfo(dataDir: string): PlatformBotInfo[] {
       showInTeam?: boolean;
       apiOnly?: boolean;
       larkTransport?: import('../bot-registry.js').BotConfig['larkTransport'];
+      triggerUserAuth?: import('../bot-registry.js').BotConfig['triggerUserAuth'];
     }>();
     let configsLoaded = false;
     try {
       for (const cfg of loadBotConfigs()) {
         cfgByAppId.set(cfg.larkAppId, {
           showInTeam: cfg.showInTeam, apiOnly: cfg.apiOnly, larkTransport: cfg.larkTransport,
+          triggerUserAuth: cfg.triggerUserAuth,
         });
       }
       configsLoaded = true;
@@ -62,6 +64,9 @@ export function readPlatformBotsInfo(dataDir: string): PlatformBotInfo[] {
           specialties: e.larkAppId ? getBotSpecialties(dataDir, e.larkAppId) : [],
           mentionable: cfg?.apiOnly !== true,
           ...platformBotTransportInfo(cfg?.larkTransport),
+          // Unknown while bots.json is unreadable; an explicit false is reserved
+          // for a Bot whose real configuration was loaded successfully.
+          ...(cfg ? platformBotTriggerUserAuthInfo(cfg.triggerUserAuth) : {}),
         };
       })
       .filter((b) => b.appId);

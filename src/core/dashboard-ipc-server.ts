@@ -926,7 +926,7 @@ import { bytedcliSessionWasStrict, markBytedcliStrictSession } from './bytedcli-
 import { resolveVerifiedUserIdentityByUnionId } from '../im/lark/identity-cache.js';
 import { activePlatformCredentialBindingKey, reasonTag, platformAuthorizeUrl } from './platform-credential-source.js';
 import { platformLarkAuthorization, refreshPlatformLarkGrant } from './platform-lark-identity-renewal.js';
-import { askPlatformToAuthorize, type PlatformAuthorizationRequestResult } from './platform-authorization-request.js';
+import { askPlatformToAuthorize, platformAuthorizationReplyAnchorFor, type PlatformAuthorizationRequestResult } from './platform-authorization-request.js';
 import { hasReason, PLATFORM_WILL_NOT_ISSUE_REASONS } from './refusal-reasons.js';
 import { requestUnattendedAuthorization, noticeUnattendedLapse, clearUnattendedLapse, definitelyNotAuthorized, missingAuthorizationEntries, privateNoticeSender, privateCardSender, unattendedTask, unattendedRefusalText, type UnattendedNoticeOutcome, type UnattendedProvider } from './capability-authorization.js';
 import { publishDelegationRefusal, adoptLocalBytedcliAuthorization, refreshExpiredPlatformBytedcli, hasExpiredPlatformBitscliCredential, retryMissingRegionalGrant, retryTransientTurnIdentity, awaitTurnIdentityPublication } from './turn-cli-identity.js';
@@ -7048,8 +7048,11 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   // A follow-up authorization step must name the same person, or its entry goes to the turn's default speaker.
   const asPrefix = body.as !== undefined ? `BOTMUX_AS=${body.as} ` : '';
   const larkPolicy = boundLarkPlatformPolicy(bot);
+  // BOTMUX_AS changes both the person and the exact inbound message that owns
+  // their hosted grant. Never resolve a steered speaker against the principal's proof.
+  const senderTurnId = botActorOwner || ownerFallback ? fallbackTurnId : choice.speaker?.turnId ?? fallbackTurnId;
   const resolved = await resolveBoundLarkUserCredential({
-    bot, openId: sender, sessionId: params.sessionId, turnId, delegated: !!delegated,
+    bot, openId: sender, sessionId: params.sessionId, turnId: senderTurnId, delegated: !!delegated,
     ...(delegated ? { unionId: delegated.unionId } : {}),
     botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId, undefined, bot.openApiBaseUrl),
   });
@@ -7157,7 +7160,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     const tag = resolved.error.match(/\[reason=[a-z_]+\]/)?.[0];
     if (!delegated && ds && definitelyNotAuthorized(resolved.error)) {
       const asked = await askPlatformToAuthorize({ botConfig: bot, openId: sender,
-        sessionId: params.sessionId, turnId, isCurrent: credentialRequestStillCurrent });
+        sessionId: params.sessionId, turnId: senderTurnId,
+        replyAnchor: platformAuthorizationReplyAnchorFor(ds, senderTurnId),
+        isCurrent: credentialRequestStillCurrent });
       if (!credentialRequestStillCurrent()) return refusalIfChanged();
       const result = asked.kind !== 'legacy' ? await platformCardOutcome(ds, asked, credentialRequestStillCurrent)
         : page ? await deliverPlatformAuthorization(ds, bot, sender, page, 'lark-cli', undefined, credentialRequestStillCurrent) : undefined;
@@ -7417,7 +7422,8 @@ async function handleProviderAuthRequest(
       if (renewed !== 'not_authorized' && renewed !== 'consent_missing') return renewalUnavailable(renewed === 'superseded');
       needsRenewalAuthorization = true;
     }
-    const asked = await askPlatformToAuthorize({ botConfig: cfg, openId, sessionId, turnId,
+    const asked = await askPlatformToAuthorize({ botConfig: cfg, openId, sessionId, turnId: publishedTurnId,
+      replyAnchor: platformAuthorizationReplyAnchorFor(ds, publishedTurnId),
       ...(needsRenewalAuthorization ? { stillAllowed: canRequestRenewalAuthorization } : larkAuthorization),
     });
     if (needsRenewalAuthorization && !canRequestRenewalAuthorization()) return renewalUnavailable(true);
@@ -7560,10 +7566,13 @@ async function requestBrokerActorAuthorization(
   const ds = findActiveBySessionId(authority.sessionId);
   const openId = authority.personalAuthOpenId;
   if (!ds || ds.larkAppId !== authority.botAppId || !openId) return {status:'unavailable'};
+  const turnId = authority.identityTurnId ?? authority.turnId;
   return requestBytedcliActorAuthorization(authority,signal,{
     botConfig:()=>getBot(ds.larkAppId).config,
     bindingKey:activePlatformCredentialBindingKey,platformPage:platformAuthorizeUrl,
     locale:localeForBot(ds.larkAppId),chatId:ds.chatId,
+    authorizationContext:{sessionId:authority.sessionId,turnId,
+      replyAnchor:platformAuthorizationReplyAnchorFor(ds,turnId)},
     local:{
       bytedcliAuthorized:async person=>{
         const pending=pendingBytedcliChallenge(person);
@@ -7820,8 +7829,9 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
       && (liveOrigin.identityTurnId ?? liveOrigin.turnId) === ownerFallback.turnId
       && liveOrigin.callerOpenId === ownerFallback.callerOpenId
       && ownerFallbackStillHolds(ds, ownerFallback);
-    const requestingUser = (): string | undefined => {
-      if(internalOrigin)return internalCurrent()&&(body.as===undefined||body.as===internalOrigin.userOpenId)?internalOrigin.userOpenId:undefined;
+    const requestingSpeaker = (): { openId: string; turnId: string } | undefined => {
+      if(internalOrigin)return internalCurrent()&&(body.as===undefined||body.as===internalOrigin.userOpenId)
+        ? {openId:internalOrigin.userOpenId,turnId:origin.identityTurnId??origin.turnId!}:undefined;
       const liveOrigin = ds.managedTurnOrigin;
       if (!liveOrigin?.turnId) return undefined;
       const liveIdentityTurnId = liveOrigin.identityTurnId ?? liveOrigin.turnId;
@@ -7831,23 +7841,29 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
       if (!grant) {
         if (body.as === undefined) {
           const botActorOwner = liveBotActorOwnerForOrigin(ds, liveOrigin);
-          if (botActorOwner) return botActorOwner.openId;
-          if (ownerFallbackLive(liveOrigin)) return ownerFallback!.openId;
+          if (botActorOwner) return {openId:botActorOwner.openId,turnId:liveIdentityTurnId};
+          if (ownerFallbackLive(liveOrigin)) return {openId:ownerFallback!.openId,turnId:ownerFallback!.turnId};
         }
-        // `BOTMUX_AS` names the speaker asked; else the turn principal.
+        // `BOTMUX_AS` names both the speaker and their exact inbound message;
+        // otherwise retain the turn principal and their own source turn.
         const principal = liveOrigin.callerOpenId ? { openId: liveOrigin.callerOpenId, turnId: liveIdentityTurnId } : undefined;
         const speaker = chooseTurnSpeaker(principal, speakersOf(liveOrigin), body.as);
-        const chosen = speaker.ok ? speaker.speaker?.openId : undefined;
-        return body.as === undefined || (chosen && isUsableOpenId(chosen)) ? chosen : undefined;
+        const selected = speaker.ok ? speaker.speaker : undefined;
+        const chosen = selected?.openId;
+        return (body.as === undefined || (chosen && isUsableOpenId(chosen))) && chosen
+          ? {openId:chosen,turnId:selected?.turnId??liveIdentityTurnId}:undefined;
       }
       if (grant.denialReason || !grant.targetOpenId || !grant.tools.includes('lark-cli')
         || !triggerUserAuthApplies(getBot(ds.larkAppId).config.triggerUserAuth, 'lark-cli')) return undefined;
-      return grant.targetOpenId;
+      return {openId:grant.targetOpenId,turnId:liveIdentityTurnId};
     };
+    const requestingUser = (): string | undefined => requestingSpeaker()?.openId;
     const identityTurnId = origin.identityTurnId ?? origin.turnId;
     const delegated = getLarkToolDelegation(config.session.dataDir, params.sessionId, identityTurnId);
     if (!internalOrigin && body.as !== undefined && !speakersOf(origin)) return jsonRes(res, 403, { ok: false, error: 'as_unavailable' });
-    const callerOpenId = requestingUser();
+    const caller = requestingSpeaker();
+    const callerOpenId = caller?.openId;
+    const callerTurnId = caller?.turnId ?? identityTurnId;
     if (!callerOpenId) return denyCurrentActor('caller_unavailable');
     // The owner's authorization for a turn nobody started: its entry always
     // goes to the owner privately, never into the conversation.
@@ -8135,7 +8151,9 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
       let result: ProviderAuthResult | undefined;
       if (!delegated) {
         const asked = await askPlatformToAuthorize({ botConfig: cfg, openId: callerOpenId, scopes,
-          sessionId: params.sessionId, turnId, isCurrent: authorizationOriginStillCurrent });
+          sessionId: params.sessionId, turnId: callerTurnId,
+          replyAnchor: platformAuthorizationReplyAnchorFor(ds, callerTurnId),
+          isCurrent: authorizationOriginStillCurrent });
         if (!authorizationOriginStillCurrent()) return jsonRes(res, 409, { ok: false, error: 'auth_request_expired' });
         const page = platformRedirect.authorizeUrl;
         result = asked.kind !== 'legacy' ? await platformCardOutcome(ds, asked, authorizationOriginStillCurrent)
