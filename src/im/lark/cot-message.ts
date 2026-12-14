@@ -49,7 +49,7 @@ import { boundSubjectForTitle, subjectFromArgsString, type ToolSubject } from '.
 import { fallbackTurnId, frozenReplyContextForTurn } from '../../core/reply-target.js';
 import { isSilentScheduledTurn } from '../../core/silent-schedule-turns.js';
 import { isSilentMessageListenerSession } from '../../core/message-listener-silence.js';
-import { isGroupJoinStatusTurn } from '../../core/group-join-status-card.js';
+import { isGroupJoinStatusTurn } from '../../core/group-join-status-turn.js';
 import { pendingStartingCardPublication } from '../../core/starting-card-publication.js';
 import { TopicSendError } from '../../cli/topic-send-guard.js';
 import { privateReplyEnabled } from '../../core/private-reply.js';

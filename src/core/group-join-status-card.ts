@@ -8,14 +8,9 @@ import { privateReplyEnabled } from './private-reply.js';
 import type { DaemonSession } from './types.js';
 import type { Session } from '../types.js';
 
-export function isGroupJoinStatusTurn(
-  ds: Pick<DaemonSession, 'session' | 'groupJoinStatusCard' | 'currentTurnId' | 'pendingTurnId' | 'lastTurnTerminalTurnId'>,
-  turnId = ds.currentTurnId ?? ds.pendingTurnId ?? ds.lastTurnTerminalTurnId
-    ?? ds.groupJoinStatusCard?.turnId ?? ds.session.pendingGroupJoinStatusCard?.turnId,
-): boolean {
-  return turnId !== undefined
-    && (ds.groupJoinStatusCard?.turnId ?? ds.session.pendingGroupJoinStatusCard?.turnId) === turnId;
-}
+// Re-exported for existing importers (worker-pool, PR tests); the predicate
+// itself lives in the dependency-free group-join-status-turn module.
+export { isGroupJoinStatusTurn } from './group-join-status-turn.js';
 
 export function renderGroupJoinStatus(
   ds: DaemonSession, status: Exclude<Parameters<typeof buildGroupJoinStatusCard>[1], 'working'>,
