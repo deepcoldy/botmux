@@ -1771,6 +1771,7 @@ describe('Worker ready: set_display_mode re-sync', () => {
     const ds = makeDs({
       worker: fakeWorker,
       pendingRawInput: '/goal ship the onboarding flow',
+      pendingRawInputEnqueuedAt: 1_700_000_001_000,
     } as Partial<DaemonSession>);
 
     setupActiveWorkerHandlers(ds, fakeWorker);
@@ -1779,9 +1780,12 @@ describe('Worker ready: set_display_mode re-sync', () => {
 
     expect(fakeWorker.send).toHaveBeenCalledWith({
       type: 'raw_input',
+      queueHandoffId: expect.any(String),
       content: '/goal ship the onboarding flow',
+      enqueuedAt: 1_700_000_001_000,
     });
     expect(ds.pendingRawInput).toBeUndefined();
+    expect(ds.pendingRawInputEnqueuedAt).toBeUndefined();
 
     fakeWorker.send.mockClear();
     fakeWorker.emit('message', { type: 'prompt_ready' });
@@ -1822,6 +1826,7 @@ describe('Worker ready: set_display_mode re-sync', () => {
 
     expect(fakeWorker.send).toHaveBeenCalledWith({
       type: 'raw_input',
+      queueHandoffId: expect.any(String),
       content: '/goal RESTORED_RAW_N',
       queuedActivationToken: 'raw-activation-token',
       turnId: 'turn-raw-n',
@@ -1846,10 +1851,12 @@ describe('Worker ready: set_display_mode re-sync', () => {
     const ds = makeDs({
       worker: fakeWorker,
       pendingRawInput: '/goal ship the onboarding flow',
+      pendingRawInputEnqueuedAt: 1_700_000_001_000,
       pendingRawTurnId: 'om_goal_turn',
       pendingFollowUpInput: {
         userPrompt: '另外帮我顺手看下 CI',
         cliInput: '<user_message>另外帮我顺手看下 CI</user_message>',
+        enqueuedAt: 1_700_000_002_000,
         turnId: 'om_followup_turn',
       },
     } as Partial<DaemonSession>);
@@ -1863,9 +1870,12 @@ describe('Worker ready: set_display_mode re-sync', () => {
     expect(fakeWorker.send).toHaveBeenCalledTimes(1);
     expect(fakeWorker.send).toHaveBeenCalledWith({
       type: 'raw_input',
+      queueHandoffId: expect.any(String),
       content: '/goal ship the onboarding flow',
+      enqueuedAt: 1_700_000_001_000,
       turnId: 'om_goal_turn',
       followUpContent: '<user_message>另外帮我顺手看下 CI</user_message>',
+      followUpEnqueuedAt: 1_700_000_002_000,
       followUpTurnId: 'om_followup_turn',
     });
     expect(ds.pendingRawInput).toBeUndefined();
@@ -1897,6 +1907,7 @@ describe('Worker ready: set_display_mode re-sync', () => {
 
     expect(fakeWorker.send).toHaveBeenCalledWith({
       type: 'raw_input',
+      queueHandoffId: expect.any(String),
       content: '/goal ship',
       followUpContent: '<user_message>legacy</user_message>',
       followUpCodexAppInput: { text: 'clean' },
@@ -1928,6 +1939,7 @@ describe('Worker ready: set_display_mode re-sync', () => {
 
     expect(fakeWorker.send).toHaveBeenCalledWith({
       type: 'raw_input',
+      queueHandoffId: expect.any(String),
       content: '/goal ship',
       followUpContent: '<user_message>legacy</user_message>',
     });

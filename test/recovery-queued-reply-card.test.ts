@@ -263,6 +263,8 @@ it.each([
   expect(firstWorker.kill).toHaveBeenCalledTimes(1);
   expect(session.queuedActivationPending).toBe(true);
   expect(session.queuedActivationTurnId).toBe(recovery.turnId);
+  const enqueuedAt = session.queuedActivationInput?.enqueuedAt;
+  expect(enqueuedAt).toEqual(expect.any(Number));
   expect(currentReplyCardTurnId(ds)).toBe(ORIGINAL_TURN);
 
   const replayMessages: any[] = [];
@@ -281,7 +283,7 @@ it.each([
   }, { reattachLiveBackend: true })).toBe(true);
   await vi.waitFor(() => {
     expect(replayMessages).toEqual(expect.arrayContaining([expect.objectContaining({
-      type: 'init', turnId: recovery.turnId, prompt: 'original wrapped input',
+      type: 'init', turnId: recovery.turnId, prompt: 'original wrapped input', enqueuedAt,
     })]));
   });
   expect(replayMessages.filter(message => message.type === 'init' && message.turnId === recovery.turnId)).toHaveLength(1);

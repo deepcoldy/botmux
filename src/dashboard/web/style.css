@@ -39973,3 +39973,38 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
   font-size: 14px; border: 1px solid var(--border); padding: 12px 14px; border-radius: 9px; color: var(--fg); background: var(--surface);
 }
 .oc-board .oc-prompt-footer [role=status] { color: var(--success); }
+
+/* 路由页错误边界（#5110）：页面渲染/effect 抛错时的可恢复面板，替代白屏。 */
+.page-error {
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 48px 24px;
+}
+.page-error-card {
+  width: 100%;
+  max-width: 720px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 24px;
+  box-sizing: border-box;
+}
+.page-error-title { margin: 0 0 8px; font-size: 18px; color: var(--fg); }
+.page-error-desc { margin: 0 0 16px; color: var(--muted); line-height: 1.6; }
+.page-error-detail {
+  margin: 0 0 16px;
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--fg-2);
+  background: var(--surface-muted);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  padding: 12px;
+}
+.page-error-actions { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }

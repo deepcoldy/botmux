@@ -117,6 +117,8 @@ import { streamCardExecutionLabel } from './stream-card-activity.js';
 import { sessionWaiting, recordMemoryWaiting, clearMemoryWaiting } from './session-waiting.js';
 import { clearWorkerCliInputBacklog, hasReportedCliInputBacklog, recordWorkerCliInputBacklog } from './cli-input-backlog.js';
 export { recordWorkerCliInputBacklog } from './cli-input-backlog.js';
+import { clearWorkerQueueState, recordWorkerQueueState } from './session-queue-state.js';
+export { clearWorkerQueueState, recordWorkerQueueState } from './session-queue-state.js';
 import { sessionWaitingMatchesCardStatus } from './session-wait-state.js';
 import { listPendingAsks } from './ask-broker.js';
 import { isHookPermissionAsk } from './ask-hook/types.js';
@@ -20928,6 +20930,7 @@ function settleWorkerCliInputBacklog(
   options: { notify: boolean; ownedByDeliveryTracker: ReadonlySet<string> },
 ): void {
   const turnId = clearWorkerCliInputBacklog(worker)?.writingTurnId;
+  clearWorkerQueueState(worker);
   const committedTurns = workerCommittedTurnIds.get(worker);
   workerCommittedTurnIds.delete(worker);
   if (!turnId || !options.notify || options.ownedByDeliveryTracker.has(turnId)) return;
@@ -23895,6 +23898,7 @@ function acceptCodexAppDispatch(
   ds: DaemonSession,
   payload: {
     content: string;
+    enqueuedAt?: number;
     codexAppInput?: CodexAppTurnInput;
     replyTurnId?: string;
     replyTarget?: FrozenSessionReplyTarget;
@@ -23941,6 +23945,10 @@ function acceptCodexAppDispatch(
       ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
       ...(payload.linkRefMode ? { linkRefMode: payload.linkRefMode } : {}),
       content: payload.content,
+      ...(typeof payload.enqueuedAt === 'number'
+        && Number.isFinite(payload.enqueuedAt) && payload.enqueuedAt >= 0
+        ? { enqueuedAt: payload.enqueuedAt }
+        : {}),
       ...(payload.codexAppInput ? { codexAppInput: payload.codexAppInput } : {}),
       ...(vcMeetingImTurnOrigin ? { vcMeetingImTurnOrigin } : {}),
     },
@@ -25425,6 +25433,10 @@ function sendWorkerInputUnmetered(
     ds,
     {
       content: normalized.content,
+      ...(typeof normalized.enqueuedAt === 'number'
+        && Number.isFinite(normalized.enqueuedAt) && normalized.enqueuedAt >= 0
+        ? { enqueuedAt: normalized.enqueuedAt }
+        : {}),
       ...(codexAppInput ? { codexAppInput } : {}),
       ...(replyTurnId ? { replyTurnId } : {}),
       replyTarget: replyContext.target,
@@ -25523,6 +25535,11 @@ function sendWorkerInputUnmetered(
     ...(opts.trustedCaller ? { trustedCaller: opts.trustedCaller } : {}),
     ...(trustedController ? { trustedController } : {}),
     ...(normalized.rerouteEnvelope ? { rerouteEnvelope: normalized.rerouteEnvelope } : {}),
+    ...(typeof normalized.enqueuedAt === 'number'
+      && Number.isFinite(normalized.enqueuedAt)
+      && normalized.enqueuedAt >= 0
+      ? { enqueuedAt: normalized.enqueuedAt }
+      : {}),
     // A peer bot may deliver several followed cross-chat replies for
     // different source humans/tasks. Each attested continuation is a
     // separate principal and must reach the worker as an independent turn,
@@ -26063,6 +26080,7 @@ export function promoteQueuedActivationTail(
   }));
   const priorLedger = ds.session.codexAppDispatchLedger?.map(entry => ({ ...entry }));
   const priorPendingPrompt = ds.pendingPrompt;
+  const priorPendingPromptEnqueuedAt = ds.pendingPromptEnqueuedAt;
   const priorInitialStartPending = ds.initialStartPending;
   const priorQueued = ds.session.queued;
   const token = randomUUID();
@@ -26078,6 +26096,12 @@ export function promoteQueuedActivationTail(
   );
   let exactInput: CliTurnPayload = {
     content: head.cliInput.content,
+    // Carry the original enqueue time into the durable queuedActivationInput
+    // journal so a crash/daemon-restart cold fork replays init with the same
+    // timestamp instead of stamping the recovery moment.
+    ...(typeof head.enqueuedAt === 'number' && Number.isFinite(head.enqueuedAt) && head.enqueuedAt >= 0
+      ? { enqueuedAt: head.enqueuedAt }
+      : {}),
     ...(head.cliInput.isFollowUp ? { isFollowUp: true as const } : {}),
     ...(head.cliInput.hookEnvelope ? { hookEnvelope: head.cliInput.hookEnvelope } : {}),
     ...(codexAppInput ? { codexAppInput } : {}),
@@ -26123,6 +26147,7 @@ export function promoteQueuedActivationTail(
     ds.session.queuedActivationTail = undefined;
   }
   ds.pendingPrompt = exactInput.content;
+  ds.pendingPromptEnqueuedAt = head.enqueuedAt;
   ds.initialStartPending = true;
 
   let codexAppDispatchId: string | undefined;
@@ -26131,6 +26156,10 @@ export function promoteQueuedActivationTail(
       ds,
       {
         content: exactInput.content,
+        ...(typeof exactInput.enqueuedAt === 'number'
+          && Number.isFinite(exactInput.enqueuedAt) && exactInput.enqueuedAt >= 0
+          ? { enqueuedAt: exactInput.enqueuedAt }
+          : {}),
         ...(codexAppInput ? { codexAppInput } : {}),
         queuedActivationToken: token,
         replyTarget: replyContext.target,
@@ -26164,6 +26193,7 @@ export function promoteQueuedActivationTail(
     ds.session.queuedActivationTail = priorTail;
     ds.session.codexAppDispatchLedger = priorLedger;
     ds.pendingPrompt = priorPendingPrompt;
+    ds.pendingPromptEnqueuedAt = priorPendingPromptEnqueuedAt;
     ds.initialStartPending = priorInitialStartPending;
     ds.session.queued = priorQueued;
     logger.error(
@@ -26177,6 +26207,9 @@ export function promoteQueuedActivationTail(
   if (head.explicitMention !== undefined) recordTurnExplicitMention(ds, head.turnId, head.explicitMention);
 
   finishPreparedInputTitle(ds, promotedTitleUpdate);
+  const queueHandoffId = opts.send === false ? undefined : randomUUID();
+  if (queueHandoffId) ds.queueHandoff = { id: queueHandoffId, worker: ds.worker! };
+  else ds.queueHandoff = undefined;
   publishQueuedActivationStatePatch(ds);
   if (opts.send === false) return true;
   try {
@@ -26227,6 +26260,10 @@ export function promoteQueuedActivationTail(
         ? { turnCallerOpenId: exactInput.trustedCaller.requestUserOpenId }
         : {}),
       queuedActivationToken: token,
+      ...(queueHandoffId ? { queueHandoffId } : {}),
+      ...(typeof head.enqueuedAt === 'number' && Number.isFinite(head.enqueuedAt) && head.enqueuedAt >= 0
+        ? { enqueuedAt: head.enqueuedAt }
+        : {}),
       ...(vcMeetingImTurnOrigin ? { vcMeetingImTurnOrigin } : {}),
       ...(admittedExecution ? { sessionCommand: { version: 2 as const, execution: admittedExecution } } : {}),
     } as DaemonToWorker);
@@ -26391,6 +26428,9 @@ export function admitQueuedActivationTail(
     id: fifoReservation.id,
     order: fifoReservation.order,
     ...entry,
+    enqueuedAt: typeof entry.enqueuedAt === 'number' && Number.isFinite(entry.enqueuedAt) && entry.enqueuedAt >= 0
+      ? entry.enqueuedAt
+      : Date.now(),
     ...(fifoReservation.ownerRuntime ? { ownerRuntime: fifoReservation.ownerRuntime } : {}),
     cliInput: {
       content: frozenInput.content,
@@ -26690,6 +26730,7 @@ export function settleOfflineReconciledQueuedActivation(
     }
     ds.hasHistory = true;
     ds.pendingRawInput = undefined;
+    ds.pendingRawInputEnqueuedAt = undefined;
     ds.pendingRawTurnId = undefined;
     publishQueuedActivationStatePatch(ds);
     settledAny = true;
@@ -28310,6 +28351,14 @@ function forkWorkerPrepared(
   // Re-read after the group background is committed at the real execution
   // boundary below (after every defer/queue/admission return).
   let prompt = promptPayload.content;
+  // Preserve the original enqueue time across a durable-journal cold fork.
+  // A bare-string prompt (ordinary spawn) has no stamp; the worker falls back
+  // to its own receipt time.
+  const initEnqueuedAt = typeof promptPayload.enqueuedAt === 'number'
+    && Number.isFinite(promptPayload.enqueuedAt)
+    && promptPayload.enqueuedAt >= 0
+    ? promptPayload.enqueuedAt
+    : undefined;
   // R4-B1: the frozen steer authorization rides on the CliTurnPayload (computed
   // once by the daemon at admission, COPIED here). A bare-string promptInput or a
   // system/recovery opening carries no flag ⇒ forced serial. Never re-inferred.
@@ -28760,11 +28809,27 @@ function forkWorkerPrepared(
       const previous = ds.session.queuedActivationTurnId === openingTurnId
         ? ds.session.queuedActivationInput
         : ds.session.queuedActivationTail?.find(entry => entry.turnId === openingTurnId)?.cliInput;
-      if (previous && JSON.stringify(previous) !== JSON.stringify(promptPayload)) {
-        throw new Error('Shared opening turn payload changed');
+      if (previous) {
+        // enqueuedAt is queue telemetry, not opening semantics. Retries may
+        // rebuild it (or omit it), but every content/authority/steer/sidecar
+        // field remains under the strict shared-opening drift guard. Replay
+        // rereads the durable head, so the original wait time stays authoritative.
+        const previousComparable = { ...previous };
+        const promptComparable = { ...promptPayload };
+        delete previousComparable.enqueuedAt;
+        delete promptComparable.enqueuedAt;
+        // Preserve JSON's legacy omission of undefined optional fields, but do
+        // not treat top-level/nested key insertion order as semantic drift.
+        if (!isDeepStrictEqual(
+          JSON.parse(JSON.stringify(previousComparable)),
+          JSON.parse(JSON.stringify(promptComparable)),
+        )) {
+          throw new Error('Shared opening turn payload changed');
+        }
       }
       if (!previous) admitQueuedActivationTail(ds, {
         userPrompt: prompt, cliInput: promptPayload, turnId: openingTurnId,
+        ...(initEnqueuedAt !== undefined ? { enqueuedAt: initEnqueuedAt } : {}),
         ...(initDispatchAttempt !== undefined ? { dispatchAttempt: initDispatchAttempt } : {}),
       }, undefined, { codexAppInputGateFrozen: initCodexAppInputGateFrozen });
     }
@@ -28964,6 +29029,7 @@ function forkWorkerPrepared(
       }
     : undefined;
   const priorPendingRawInput = ds.pendingRawInput;
+  const priorPendingRawInputEnqueuedAt = ds.pendingRawInputEnqueuedAt;
   const priorPendingRawTurnId = ds.pendingRawTurnId;
   const priorInitialStartPending = ds.initialStartPending;
   const priorInitialStartClaimToken = ds.initialStartClaimToken;
@@ -29378,6 +29444,7 @@ function forkWorkerPrepared(
   if (queuedForkSnapshot) {
     ds.session.queuedActivationInput = {
       content: prompt,
+      ...(initEnqueuedAt !== undefined ? { enqueuedAt: initEnqueuedAt } : {}),
       ...(promptCodexAppInput ? { codexAppInput: promptCodexAppInput } : {}),
       ...(promptLocalImages ? { localImages: promptLocalImages } : {}),
       ...(promptPayload.linkRefs ? { linkRefs: promptPayload.linkRefs } : {}),
@@ -29402,6 +29469,7 @@ function forkWorkerPrepared(
         ds,
         {
           content: prompt,
+          ...(initEnqueuedAt !== undefined ? { enqueuedAt: initEnqueuedAt } : {}),
           ...(promptCodexAppInput ? { codexAppInput: promptCodexAppInput } : {}),
           ...(queuedActivationToken ? { queuedActivationToken } : {}),
           ...(initReplyTurnId ? { replyTurnId: initReplyTurnId } : {}),
@@ -29815,6 +29883,7 @@ function forkWorkerPrepared(
     ...(nativeSessionTitle ? { nativeSessionTitle } : {}),
     ...(nativeSessionTitlePrompt ? { nativeSessionTitlePrompt } : {}),
     prompt,
+    ...(initEnqueuedAt !== undefined ? { enqueuedAt: initEnqueuedAt } : {}),
     ...(promptCodexAppInput ? { promptCodexAppInput } : {}),
     ...(promptLocalImages ? { promptLocalImages } : {}),
     ...(ds.session.traexNativeContextReceipt ? { traexNativeContextReceipt: ds.session.traexNativeContextReceipt } : {}),
@@ -30060,6 +30129,7 @@ function forkWorkerPrepared(
   }
   if (reconcileQueuedActivation) {
     ds.pendingRawInput = undefined;
+    ds.pendingRawInputEnqueuedAt = undefined;
     ds.pendingRawTurnId = undefined;
   }
   ds.protectedLoopbackProxyAttestation = protectedLoopbackProxyAttestation;
@@ -30201,6 +30271,7 @@ function forkWorkerPrepared(
       rollbackWorkerForkPreInit(ds, queuedForkSnapshot, acceptedForkDispatch);
       if (!queuedForkSnapshot) {
         ds.pendingRawInput = priorPendingRawInput;
+        ds.pendingRawInputEnqueuedAt = priorPendingRawInputEnqueuedAt;
         ds.pendingRawTurnId = priorPendingRawTurnId;
         if (!ds.worker && !ds.quarantinedActivationTailPromotion && ds.session.queuedActivationPending) {
           ds.initialStartPending = false;
@@ -33266,6 +33337,23 @@ function setupWorkerHandlers(
         if (!msg.pending) queueMicrotask(() => runPendingSuspendIfSettled(ds, ownsWorkerSession));
         break;
       }
+      case 'worker_queue_state': {
+        if (ds.worker === worker) {
+          recordWorkerQueueState(worker, {
+            pendingCount: msg.pendingCount,
+            oldestEnqueuedAt: msg.oldestEnqueuedAt,
+            ...(msg.queueHandoffId ? { queueHandoffId: msg.queueHandoffId } : {}),
+          });
+          if (msg.queueHandoffId && ds.queueHandoff?.worker === worker
+            && ds.queueHandoff.id === msg.queueHandoffId) {
+            // The awaited transfer is now represented by the worker's report.
+            // Do not retain its id: an older async handoff may finish later with
+            // a different id while still reporting the current queue contents.
+            ds.queueHandoff = undefined;
+          }
+        }
+        break;
+      }
       case 'turn_input_received': {
         if (
           ds.worker !== worker
@@ -34996,7 +35084,9 @@ function setupWorkerHandlers(
         // above may clear it. Otherwise prompt_ready merely observes the CLI.
         if (ds.pendingRawInput && ds.worker && !ds.worker.killed) {
           const rawInput = ds.pendingRawInput;
+          const rawEnqueuedAt = ds.pendingRawInputEnqueuedAt;
           ds.pendingRawInput = undefined;
+          ds.pendingRawInputEnqueuedAt = undefined;
           const rawTurnId = ds.pendingRawTurnId;
           ds.pendingRawTurnId = undefined;
           // Input buffered while the repo card was pending rides on the SAME
@@ -35006,6 +35096,8 @@ function setupWorkerHandlers(
           // enqueues followUpContent only after the Enter landed.
           const followUp = ds.pendingFollowUpInput;
           ds.pendingFollowUpInput = undefined;
+          const queueHandoffId = randomUUID();
+          ds.queueHandoff = { id: queueHandoffId, worker };
           const followUpCodexAppInput = followUp?.codexAppInputGateFrozen
             ? followUp.codexAppInput
             : codexAppInputForSession(ds, followUp?.codexAppInput);
@@ -35041,6 +35133,8 @@ function setupWorkerHandlers(
               const sentFollowUp = sendWorkerSessionInput(ds, {
                 type: 'message',
                 content: followUp.cliInput,
+                ...(followUp.enqueuedAt !== undefined ? { enqueuedAt: followUp.enqueuedAt } : {}),
+                queueHandoffId,
                 ...(trustedSessionController(ds)
                   ? { trustedController: trustedSessionController(ds) }
                   : {}),
@@ -35062,6 +35156,7 @@ function setupWorkerHandlers(
                 `[${t}] Skipped already-submitted pending raw input after prompt_ready `
                 + `(turn=${effectiveRawTurnId?.substring(0, 16) ?? '-'}, phase=${rawContract.phase ?? '-'})`,
               );
+              if (!followUp && ds.queueHandoff?.id === queueHandoffId) ds.queueHandoff = undefined;
               if (rawAction === 'reconcile_already_submitted' && ds.session.queuedActivationToken) {
                 // Run bundled followUp inside onAcceptedInput: strictly AFTER the
                 // SQLite journal clear succeeds (never on SQLite error) and
@@ -35083,6 +35178,8 @@ function setupWorkerHandlers(
               const sentRaw = sendWorkerSessionInput(ds, {
                 type: 'raw_input',
                 content: rawInput,
+                ...(rawEnqueuedAt !== undefined ? { enqueuedAt: rawEnqueuedAt } : {}),
+                queueHandoffId,
                 ...(trustedSessionController(ds)
                   ? { trustedController: trustedSessionController(ds) }
                   : {}),
@@ -35092,6 +35189,7 @@ function setupWorkerHandlers(
                 ...(mojoLivePatchForSession(ds) ?? {}),
                 ...(effectiveRawTurnId ? { turnId: effectiveRawTurnId } : {}),
                 followUpContent: followUp?.cliInput,
+                ...(followUp?.enqueuedAt !== undefined ? { followUpEnqueuedAt: followUp.enqueuedAt } : {}),
                 ...(followUp?.turnId ? { followUpTurnId: followUp.turnId } : {}),
                 ...(followUpCodexAppInput ? { followUpCodexAppInput } : {}),
                 ...(followUpLocalImages ? { followUpLocalImages } : {}),
