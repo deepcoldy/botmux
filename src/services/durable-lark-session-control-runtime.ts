@@ -616,7 +616,10 @@ export function createDurableLarkSessionControlRuntime(
     const observed = (
       reconcileResume = false,
     ): { result: DurableJson; evidence: DurableJson } | undefined => {
-      const current = options.getPersistedSession(control.sessionId);
+      const localPersisted = options.getPersistedSession(control.sessionId);
+      const current = control.action === 'close' && canonicalSession.status === 'closed'
+        ? (localPersisted?.status === 'closed' ? localPersisted : canonicalSession)
+        : localPersisted;
       if (!current) return undefined;
       if (control.action === 'toggle_display') {
         const target = record(value)?.target_display_mode;
@@ -632,7 +635,7 @@ export function createDurableLarkSessionControlRuntime(
         return {
           result: result('closed', closeCard),
           evidence: {
-            source: 'session-store',
+            source: localPersisted?.status === 'closed' ? 'session-store' : 'canonical-session',
             status: 'closed',
             ...(current.closedAt ? { closedAt: current.closedAt } : {}),
           },
@@ -930,10 +933,18 @@ export function createDurableLarkSessionControlRuntime(
             throw new Error('durable lifecycle control result is invalid');
           }
           const persisted = options.getPersistedSession(control.sessionId);
-          // A commit-only replay is anchored on the canonical active snapshot;
-          // a takeover replica may not have a local row yet, and an old local
-          // closed row must never be promoted back to active for this purpose.
-          const current = canReplayCompletedResume ? canonicalSession : persisted;
+          // A commit-only replay is anchored on the canonical snapshot:
+          // - completed resume replays anchor on canonical active (takeover
+          //   replicas may not have a local row, and stale local closed rows
+          //   must never be promoted);
+          // - completed close replays after canonical closed commit anchor on
+          //   canonical closed when this replica has no closed local row yet,
+          //   so missing close card/notice outbox writes still complete.
+          const current = canReplayCompletedResume
+            ? canonicalSession
+            : control.action === 'close' && status === 'closed' && canonicalSession.status === 'closed'
+              ? (persisted?.status === 'closed' ? persisted : canonicalSession)
+              : persisted;
           if (!current || current.status !== status) {
             throw new Error('local Session state does not match the completed control result');
           }

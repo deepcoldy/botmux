@@ -2232,4 +2232,203 @@ describe('durable Lark session control runtime', () => {
     await facade.stop();
     await store.close();
   });
+
+  it('replays a completed close commit and enqueues missing card outbox on a fresh replica without a local session row (#4136)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-control-runtime-close-half-commit-'));
+    tempDirs.push(dir);
+    let now = 10;
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => now });
+    const facadeA = createDurableSessionFacade({ store, ownerId: 'owner-a' });
+    const initial = session();
+    let persistedA: Session | undefined = initial;
+    await admitDurableLarkSession({ facade: facadeA, message: message(), session: initial });
+
+    // Replica A closes locally and commits canonical closed, then fails before enqueuing outbox!
+    let failOutboxOnce = true;
+    const crashingOutboxStore = Object.assign(Object.create(store), {
+      enqueueOutbox: async (arg: Parameters<SqliteDurableCoordinationStore['enqueueOutbox']>[0]) => {
+        if (failOutboxOnce) {
+          failOutboxOnce = false;
+          throw new Error('simulated crash before close outbox write');
+        }
+        return store.enqueueOutbox(arg);
+      },
+    }) as SqliteDurableCoordinationStore;
+
+    const closeSessionA = vi.fn(async () => {
+      persistedA = { ...initial, status: 'closed', closedAt: '2026-10-09T00:05:00.000Z' };
+      return { ok: true as const, outcome: 'closed' as const };
+    });
+    const runtimeA = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test',
+      privateCard: false,
+      store: crashingOutboxStore,
+      facade: () => facadeA,
+      listActiveSessions: () => [],
+      findActiveSession: () => persistedA?.status === 'active'
+        ? { session: persistedA, larkAppId: 'cli_test', chatId: 'oc_chat', streamCardId: 'om_card' } as DaemonSession
+        : undefined,
+      listPersistedSessions: () => persistedA ? [persistedA] : [],
+      getPersistedSession: () => persistedA,
+      materializeClosedSession: value => { persistedA = value; return value; },
+      canOperate: () => true,
+      closeSession: closeSessionA,
+      resumeSession: async () => ({ ok: false, error: 'not_closed' }),
+      buildClosedCard: () => JSON.stringify({ card: 'closed-from-a' }),
+      buildActiveCard: () => 'active',
+      closeResidualText: () => 'residual',
+      closeRefusedText: () => 'refused',
+      resumeRefusedText: error => error,
+      now: () => now,
+    });
+    const input = control('close');
+    const dispatchA = createDurableSessionControlDispatch({
+      store: crashingOutboxStore,
+      sessionOwnerId: facadeA.ownerId,
+      resolve: runtimeA.resolve,
+    });
+
+    await expect(dispatchA(input.control, {
+      claim: input.claim,
+      signal: new AbortController().signal,
+    })).rejects.toThrow('simulated crash before close outbox write');
+    expect(closeSessionA).toHaveBeenCalledOnce();
+    const canonicalAfterA = await store.readSession('om_root::cli_test');
+    expect(parseDurablePrimarySessionRecord(canonicalAfterA!).session.status).toBe('closed');
+
+    // Replica A dies (lease expires). Fresh Replica B has NO local persisted Session at all!
+    await facadeA.stop();
+    now = 100_000;
+    const facadeB = createDurableSessionFacade({ store, ownerId: 'owner-b' });
+    const closeSessionB = vi.fn(async () => ({ ok: false as const, error: 'should_not_replay_effect' }));
+    const runtimeB = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test',
+      privateCard: false,
+      store,
+      facade: () => facadeB,
+      listActiveSessions: () => [],
+      findActiveSession: () => undefined,
+      listPersistedSessions: () => [],
+      getPersistedSession: () => undefined,
+      materializeClosedSession: value => value,
+      canOperate: () => true,
+      closeSession: closeSessionB,
+      resumeSession: async () => ({ ok: false, error: 'not_closed' }),
+      buildClosedCard: () => JSON.stringify({ card: 'closed-from-b' }),
+      buildActiveCard: () => 'active',
+      closeResidualText: () => 'residual',
+      closeRefusedText: () => 'refused',
+      resumeRefusedText: error => error,
+      now: () => now,
+    });
+    const dispatchB = createDurableSessionControlDispatch({
+      store,
+      sessionOwnerId: facadeB.ownerId,
+      resolve: runtimeB.resolve,
+    });
+
+    await expect(dispatchB(input.control, {
+      claim: input.claim,
+      signal: new AbortController().signal,
+    })).resolves.toEqual({ kind: 'settled' });
+    expect(closeSessionB).not.toHaveBeenCalled();
+
+    const digest = createHash('sha256').update(input.control.operationId).digest('hex');
+    const cardOutbox = await store.readOutbox(`control_update_${digest}`);
+    expect(cardOutbox).toBeDefined();
+    expect(parseDurableLarkOutboxRecord(cardOutbox!)).toMatchObject({
+      target: { kind: 'update', messageId: 'om_card' },
+      content: JSON.stringify({ card: 'closed-from-a' }),
+    });
+    await facadeB.stop();
+    await store.close();
+  });
+
+  it('reconciles a fenced attempting close from canonical closed state on a fresh replica without a local row (#4136)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-control-runtime-close-attempting-'));
+    tempDirs.push(dir);
+    let now = 10;
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => now });
+    const facadeA = createDurableSessionFacade({ store, ownerId: 'owner-a' });
+    const closedSession = session({ status: 'closed', closedAt: '2026-10-09T00:05:00.000Z' });
+    await admitDurableLarkSession({ facade: facadeA, message: message(), session: closedSession });
+
+    const input = control('close');
+    const facadeB = createDurableSessionFacade({ store, ownerId: 'owner-b' });
+    const closeSessionB = vi.fn(async () => ({ ok: false as const, error: 'should_not_execute' }));
+    const runtimeB = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test',
+      privateCard: false,
+      store,
+      facade: () => facadeB,
+      listActiveSessions: () => [],
+      findActiveSession: () => undefined,
+      listPersistedSessions: () => [],
+      getPersistedSession: () => undefined,
+      materializeClosedSession: value => value,
+      canOperate: () => true,
+      closeSession: closeSessionB,
+      resumeSession: async () => ({ ok: false, error: 'not_closed' }),
+      buildClosedCard: () => JSON.stringify({ card: 'reconciled-closed' }),
+      buildActiveCard: () => 'active',
+      closeResidualText: () => 'residual',
+      closeRefusedText: () => 'refused',
+      resumeRefusedText: error => error,
+      now: () => now,
+    });
+    const resolved = await runtimeB.resolve(input.control);
+    if (resolved.kind !== 'target') throw new Error(`expected target, got ${resolved.kind}`);
+
+    // Simulate owner-a crashed in `attempting@epoch1` while canonical is already closed.
+    const leaseA = await store.acquireSessionLease({
+      sessionKey: 'om_root::cli_test',
+      ownerId: facadeA.ownerId,
+      leaseDurationMs: 1_000,
+    });
+    if (leaseA.kind !== 'acquired') throw new Error('expected lease');
+    await store.enqueueControlOperation({
+      lease: leaseA.lease,
+      operation: {
+        operationId: input.control.operationId,
+        sessionKey: 'om_root::cli_test',
+        payload: resolved.target.operationPayload,
+        createdAt: 1,
+      },
+    });
+    await store.beginControlOperationAttempt({
+      lease: leaseA.lease,
+      operationId: input.control.operationId,
+    });
+    expect(await store.readControlOperation(input.control.operationId)).toMatchObject({
+      state: 'attempting',
+      originEpoch: 1,
+      attempts: 1,
+    });
+    await facadeA.stop();
+
+    // Lease expires; fresh replica B (no local persisted row) acquires epoch 2, fences attempting -> ambiguous,
+    // reconciles closed outcome from canonicalSession, commits control, and writes the closed card outbox!
+    now = 100_000;
+    const dispatchB = createDurableSessionControlDispatch({
+      store,
+      sessionOwnerId: facadeB.ownerId,
+      resolve: runtimeB.resolve,
+    });
+
+    await expect(dispatchB(input.control, {
+      claim: input.claim,
+      signal: new AbortController().signal,
+    })).resolves.toEqual({ kind: 'settled' });
+    expect(closeSessionB).not.toHaveBeenCalled();
+
+    const digest = createHash('sha256').update(input.control.operationId).digest('hex');
+    const cardOutbox = await store.readOutbox(`control_update_${digest}`);
+    expect(cardOutbox).toBeDefined();
+    expect(parseDurableLarkOutboxRecord(cardOutbox!)).toMatchObject({
+      target: { kind: 'update', messageId: 'om_card' },
+      content: JSON.stringify({ card: 'reconciled-closed' }),
+    });
+    await facadeB.stop();
+    await store.close();
+  });
 });

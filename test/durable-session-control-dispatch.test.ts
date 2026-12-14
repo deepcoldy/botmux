@@ -254,4 +254,129 @@ describe('durable session control dispatch', () => {
     });
     await store.close();
   });
+
+  it('fences a crashed prior owner attempting operation into ambiguous and reconciles under the new owner epoch (#4136)', async () => {
+    let now = 10;
+    const store = makeStore(() => now);
+    const oldLease = await store.acquireSessionLease({
+      sessionKey: 'om_root::cli_test',
+      ownerId: 'owner-a',
+      leaseDurationMs: 1_000,
+    });
+    if (oldLease.kind !== 'acquired') throw new Error('expected old lease');
+    const input = controlInput();
+    await store.enqueueControlOperation({
+      lease: oldLease.lease,
+      operation: {
+        operationId: input.control.operationId,
+        sessionKey: 'om_root::cli_test',
+        payload: { action: 'close', sessionId: 'session-1' },
+        createdAt: 1,
+      },
+    });
+    const begun = await store.beginControlOperationAttempt({
+      lease: oldLease.lease,
+      operationId: input.control.operationId,
+    });
+    expect(begun).toMatchObject({ kind: 'applied' });
+    // Old owner crashes; lease expires so owner-b takes epoch 2.
+    now = 2_000;
+
+    const execute = vi.fn();
+    const reconcile = vi.fn(async () => ({
+      kind: 'completed' as const,
+      result: { status: 'closed' },
+      evidence: { source: 'canonical-session', status: 'closed' },
+    }));
+    const commit = vi.fn(async () => undefined);
+    const dispatchB = createDurableSessionControlDispatch({
+      store,
+      sessionOwnerId: 'owner-b',
+      resolve: async () => ({
+        kind: 'target',
+        target: {
+          sessionKey: 'om_root::cli_test',
+          operationPayload: { action: 'close', sessionId: 'session-1' },
+          execute,
+          reconcile,
+          commit,
+        },
+      }),
+    });
+
+    await expect(dispatchB(input.control, input.context)).resolves.toEqual({ kind: 'settled' });
+    expect(execute).not.toHaveBeenCalled();
+    expect(reconcile).toHaveBeenCalledOnce();
+    expect(commit).toHaveBeenCalledWith({ status: 'closed' }, input.context.signal);
+    expect(await store.readControlOperation(input.control.operationId)).toMatchObject({
+      state: 'completed',
+      attempts: 1,
+      result: { status: 'closed' },
+    });
+    await store.close();
+  });
+
+  it('reopens a fenced attempting operation for safe retry when reconciliation proves not-applied (#4136)', async () => {
+    let now = 10;
+    const store = makeStore(() => now);
+    const oldLease = await store.acquireSessionLease({
+      sessionKey: 'om_root::cli_test',
+      ownerId: 'owner-a',
+      leaseDurationMs: 1_000,
+    });
+    if (oldLease.kind !== 'acquired') throw new Error('expected old lease');
+    const input = controlInput();
+    await store.enqueueControlOperation({
+      lease: oldLease.lease,
+      operation: {
+        operationId: input.control.operationId,
+        sessionKey: 'om_root::cli_test',
+        payload: { action: 'close', sessionId: 'session-1' },
+        createdAt: 1,
+      },
+    });
+    await store.beginControlOperationAttempt({
+      lease: oldLease.lease,
+      operationId: input.control.operationId,
+    });
+    now = 2_000;
+
+    const execute = vi.fn(async () => ({ kind: 'completed' as const, result: { status: 'closed' } }));
+    const reconcile = vi.fn(async () => ({
+      kind: 'not_applied' as const,
+      error: 'prior owner crashed before side effect',
+      evidence: { source: 'backend', applied: false },
+    }));
+    const commit = vi.fn(async () => undefined);
+    const dispatchB = createDurableSessionControlDispatch({
+      store,
+      sessionOwnerId: 'owner-b',
+      resolve: async () => ({
+        kind: 'target',
+        target: {
+          sessionKey: 'om_root::cli_test',
+          operationPayload: { action: 'close', sessionId: 'session-1' },
+          execute,
+          reconcile,
+          commit,
+        },
+      }),
+    });
+
+    // First redelivery fences attempting@epoch1 -> ambiguous -> reconciled not_applied -> pending.
+    await expect(dispatchB(input.control, input.context)).rejects.toThrow(/proved not-applied/);
+    expect(reconcile).toHaveBeenCalledOnce();
+    expect(execute).not.toHaveBeenCalled();
+    expect(await store.readControlOperation(input.control.operationId)).toMatchObject({
+      state: 'pending',
+      attempts: 1,
+    });
+
+    // Second redelivery executes cleanly under epoch 2 and settles.
+    now = 2_001;
+    await expect(dispatchB(input.control, input.context)).resolves.toEqual({ kind: 'settled' });
+    expect(execute).toHaveBeenCalledOnce();
+    expect(commit).toHaveBeenCalledOnce();
+    await store.close();
+  });
 });

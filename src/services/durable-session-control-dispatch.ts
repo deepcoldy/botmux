@@ -258,7 +258,11 @@ export function createDurableSessionControlDispatch(
     };
 
     if (record.state === 'ambiguous') record = await reconcile(record);
-    if (record.state === 'pending') {
+    // An `attempting` row left behind by a previous lease owner/epoch must go
+    // through beginControlOperationAttempt so the store can atomically fence
+    // the stale attempt into `ambiguous` for reconciliation, while a still-live
+    // same-owner/same-epoch attempt remains `attempting` and throws below.
+    if (record.state === 'pending' || record.state === 'attempting') {
       const begun = await options.store.beginControlOperationAttempt({
         lease: acquired.lease,
         operationId: control.operationId,
