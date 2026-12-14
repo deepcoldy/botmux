@@ -233,7 +233,8 @@ function isControlCommand(message: any, isExecutedSlashCommand: (text: string) =
 
 /**
  * 判定一个会话容器在窗口内的全部消息（按时间正序、已归一成接收事件）。派发要同时满足：
- * 在窗口内、按 app + message_id 没有去重记录、本 bot 没有直接回复过它。只认本 bot
+ * 在窗口内、群里 @ 了本 bot 或原入口可能免 @ 接收、按 app + message_id 没有去重记录、
+ * 本 bot 没有直接回复过它。只认本 bot
  * `parent_id` 指向原消息的回复，之后任意一条 bot 消息都不算答过。断点右侧余量内、以及
  * 断线期间连上过之后的消息可能已经实时送达，去重记录又过了保留期时无法确认，按未知跳过。
  */
@@ -247,6 +248,11 @@ export function classifyIngressGapMessages(input: {
   isExecutedSlashCommand: (text: string) => boolean;
   /** 去重库从这个时刻起收到的消息一定还有记录。 */
   dedupRetainedSince: number;
+  /**
+   * 群里没 @ 本 bot 的消息，原入口可能免 @ 接收时返回 true（本 bot 仍持有的话题里的续聊）。
+   * 只决定交不交回原入口，是否真的接收仍由原入口判定。
+   */
+  mayContinueWithoutMention?: (message: any) => boolean;
 }): IngressGapVerdict[] {
   const repliedBy = new Map<string, string>();
   for (const event of input.events) {
@@ -267,7 +273,8 @@ export function classifyIngressGapMessages(input: {
     if (message.deleted === true) return verdict('recalled');
     if (sentByBot(event)) return verdict('bot-sender');
     if ((message.message_type ?? message.msg_type) === 'system') return verdict('system');
-    if (message.chat_type !== 'p2p' && !messageMentionsBot(message, input.larkAppId, input.botOpenId)) {
+    if (message.chat_type !== 'p2p' && !messageMentionsBot(message, input.larkAppId, input.botOpenId)
+        && !input.mayContinueWithoutMention?.(message)) {
       return verdict('not-mentioned');
     }
     if (isControlCommand(message, input.isExecutedSlashCommand)) return verdict('control-command');
