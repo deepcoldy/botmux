@@ -41,6 +41,25 @@ function receipt(worker: any, type = 'codex_cli_effort_result') {
   const msg = worker.send.mock.calls.at(-1)[0];
   worker.emit('message', { type, requestId: msg.requestId, status: 'future_only', reason: type === 'codex_cli_effort_result' ? 'cli_next_turn' : undefined });
 }
+it('uses the Antigravity card variant on restart and cold resume without changing the unpinned effort', () => {
+  const { ds, worker } = fixture('antigravity');
+  bot.model = 'gemini-4-neon-medium';
+  ds.session.reasoningEffort = 'medium';
+  const variant = 'gemini-4-neon-high';
+  writeSessionModelPin(ds, { model: variant, source: 'card', setBy: 'owner', setAt: new Date().toISOString() });
+
+  requestSessionRestart(ds, { source: 'card', notify: async () => {} });
+  expect(worker.send.mock.calls.at(-1)?.[0]).toMatchObject({ type: 'restart', model: variant, reasoningEffort: 'high' });
+
+  __testOnly_resetRestartCoordinator();
+  store.init(app);
+  const row = store.getOwnedSession(ds.session.sessionId)!;
+  const restored = { ...ds, worker: null, session: row };
+  expect(__testOnly_sessionAgentConfig(restored, bot)).toMatchObject({ model: variant, reasoningEffort: 'high' });
+  writeSessionModelPin(restored, undefined);
+  expect(__testOnly_sessionAgentConfig(restored, bot).reasoningEffort).toBe('medium');
+});
+
 it('the real suspended-session effort entry commits the later selection and pin in one SQLite write', () => {
   const { ds } = fixture(); ds.worker = null; ds.session.suspendedColdResume = true;
   expect(setSessionReasoningEffort(ds, 'low', { source: 'card', setBy: 'owner' })).toBe('saved');

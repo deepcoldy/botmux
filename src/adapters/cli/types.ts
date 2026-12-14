@@ -1161,6 +1161,16 @@ export interface CliAdapter {
    *  combine with `programStatusSubmitAwaitsBusy`. */
   readonly programStatusFollowsInputCycle?: boolean;
 
+  /** Every input this CLI accepts reports OSC 7501 `working` (or `blocked`)
+   *  within moments, so once the CLI has reported program status this spawn,
+   *  a write followed by no busy report was not taken. The submit-failure
+   *  chain then stops reading plain PTY output (status line refreshes, idle
+   *  repaints, OSC reports themselves) as evidence that the input is still
+   *  being processed. Only set for CLIs verified not to defer the busy report
+   *  past the deferred recheck window (e.g. a cold bootstrap that queues input
+   *  before reporting anything). */
+  readonly programStatusProvesSubmitStart?: boolean;
+
   /** While OSC 7501 reports `blocked` (an approval dialog owns the input),
    *  queued input is not typed ahead into the running turn: Enter would pick
    *  the dialog's default answer. It goes in after the turn's terminal report,

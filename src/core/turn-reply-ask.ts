@@ -44,6 +44,7 @@ export function replyCardAskTarget(
     || input.sessionId !== ds.session.sessionId || input.larkAppId !== ds.larkAppId || input.chatId !== ds.chatId
     || !sameAnchor
     || input.mentionedOpenId
+    || input.questions[0]?.diff !== undefined // only the standalone Ask can display a patch
     || !DRAFTLESS_PRESENTATIONS.has(askPresentation(input))
     || input.questions.reduce((sum, q) => sum + q.options.length, 0) > 16
     || Buffer.byteLength(JSON.stringify(input.questions), 'utf8') > 3000) return undefined;

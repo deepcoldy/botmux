@@ -16,6 +16,7 @@ import { dashboardEventBus } from './dashboard-events.js';
 import { gateHumanDecisionAttempt } from './human-decision-store.js';
 import {
   askKeyFor,
+  askPersistVersionForQuestions,
   dispatchUuidForAsk,
   HANDOFF_RETENTION_MS,
   type AskPersistStore,
@@ -646,6 +647,7 @@ function questionsShape(qs: PendingAsk['questions']): string {
   return JSON.stringify(
     qs.map((q) => ({
       p: q.prompt,
+      diff: q.diff,
       m: !!q.multiSelect,
       d: q.defaultSelectedKeys,
       input: q.inputMode,
@@ -690,7 +692,7 @@ function sendCardForAsk(ask: InternalPending): void {
         if (live.timeoutMs !== 0 && live.timeoutStartsAfterDelivery && live.timeoutStartedAt === undefined) {
           live.deadlineAt = Date.now() + live.timeoutMs;
         }
-        const { messageId } = await dispatcher!.send(snapshot(ask));
+        const { messageId } = await dispatcher!.send(snapshot(ask), () => pending.get(ask.askId) === live && !live.settled);
         const cur = pending.get(ask.askId);
         if (cur) {
           cur.cardMessageId = messageId;
@@ -848,7 +850,7 @@ function persistFromInternal(ask: InternalPending, strict = false): void {
   // until claimed; a settled ask without one has nothing left to resume.
   if (ask.settled && !ask.answeredResult) return;
   const persisted: PersistedAsk = {
-    v: 2,
+    v: askPersistVersionForQuestions(ask.questions),
     askKey: ask.askKey,
     requestId: ask.requestId,
     originKind: ask.originKind,
@@ -1218,6 +1220,12 @@ export function submitCustomReply(args: {
   return submitCustomReplyWith(args, { kind: 'talk', actor: args.actor });
 }
 
+// A patch may still be uploading or fail to reach the recipient. A message
+// in that thread must not count as an answer before the review card arrives.
+function canAcceptTextReply(ask: InternalPending): boolean {
+  return ask.allowTextReply !== false && (ask.questions[0]?.diff === undefined || ask.cardDeliveredAt !== undefined);
+}
+
 function submitCustomReplyWith(
   args: { askId: string; by: string; text: string; actor?: AskAnswerActor },
   authority: AnswerAuthority,
@@ -1226,7 +1234,7 @@ function submitCustomReplyWith(
   const ask = pending.get(args.askId);
   const gate = gateAskDecision(ask, { by: args.by }, authority);
   if (gate !== 'ready') return gate;
-  if (!ask || isUnclaimedHookAsk(ask) || ask.allowTextReply === false) return 'stale';
+  if (!ask || isUnclaimedHookAsk(ask) || !canAcceptTextReply(ask)) return 'stale';
   const text = args.text.trim();
   if (!text) return 'stale';
 
@@ -1269,7 +1277,7 @@ export interface AskMessageAnchor {
 
 export function findPendingAskByAnchor(args: AskMessageAnchor): PendingAsk | undefined {
   for (const ask of pending.values()) {
-    if (!exactAnchorMatches(ask, args) || ask.allowTextReply === false) continue;
+    if (!exactAnchorMatches(ask, args) || !canAcceptTextReply(ask)) continue;
     if (isUnclaimedHookAsk(ask)) {
       logger.info?.(
         `ask-broker: ask ${ask.askId} has no hook attached (dormant) — text is not taken as its answer`,
@@ -1279,7 +1287,7 @@ export function findPendingAskByAnchor(args: AskMessageAnchor): PendingAsk | und
     return snapshot(ask);
   }
   for (const ask of pending.values()) {
-    if (!legacyFallbackMatches(ask, args) || ask.allowTextReply === false) continue;
+    if (!legacyFallbackMatches(ask, args) || !canAcceptTextReply(ask)) continue;
     if (isUnclaimedHookAsk(ask)) {
       logger.info?.(
         `ask-broker: ask ${ask.askId} has no hook attached (dormant) — text is not taken as its answer`,
@@ -1303,7 +1311,7 @@ export function listPendingHostChoicesByAnchor(args: AskMessageAnchor & {
   const matches: PendingAsk[] = [];
   for (const ask of pending.values()) {
     expireAskAtDeadline(ask);
-    if (!hostChoiceFallbackMatches(ask, args) || isUnclaimedHookAsk(ask) || ask.allowTextReply === false) continue;
+    if (!hostChoiceFallbackMatches(ask, args) || isUnclaimedHookAsk(ask) || !canAcceptTextReply(ask)) continue;
     if (args.sessionId !== undefined && ask.sessionId !== args.sessionId) continue;
     if (!isAuthorizedToAnswer(ask, args.by, { kind: 'talk', actor: args.actor })) continue;
     matches.push(snapshot(ask));
@@ -1318,7 +1326,7 @@ export function listPendingAsksByAnchor(args: AskMessageAnchor): PendingAsk[] {
   const exact: PendingAsk[] = [];
   const fallback: PendingAsk[] = [];
   for (const ask of pending.values()) {
-    if (isUnclaimedHookAsk(ask) || ask.allowTextReply === false) continue;
+    if (isUnclaimedHookAsk(ask) || !canAcceptTextReply(ask)) continue;
     if (exactAnchorMatches(ask, args)) exact.push(snapshot(ask));
     else if (legacyFallbackMatches(ask, args)) fallback.push(snapshot(ask));
   }
@@ -1361,7 +1369,7 @@ export function findPendingLegacyAskByCard(args: {
   cardMessageId: string;
 }): PendingAsk | undefined {
   for (const ask of pending.values()) {
-    if (isUnclaimedHookAsk(ask) || ask.allowTextReply === false) continue;
+    if (isUnclaimedHookAsk(ask) || !canAcceptTextReply(ask)) continue;
     if (ask.settled || ask.larkAppId !== args.larkAppId || ask.chatId !== args.chatId
       || ask.cardMessageId !== args.cardMessageId) continue;
     if (ask.legacyUnscopedChatText === true || isRootlessHostChoiceAsk(ask)) return snapshot(ask);
@@ -1443,7 +1451,7 @@ export function submitDocumentAskReply(args: {
   if (args.chatType !== 'p2p' || !args.parentMessageId?.startsWith('om_')
     || !args.text.trim() || args.text.trimStart().startsWith('/')) return false;
   for (const ask of pending.values()) {
-    if (ask.settled || !ask.deliveryTarget || ask.allowTextReply === false || ask.larkAppId !== args.larkAppId
+    if (ask.settled || !ask.deliveryTarget || !canAcceptTextReply(ask) || ask.larkAppId !== args.larkAppId
       || ask.cardMessageId !== args.parentMessageId || ask.deliveryTarget.openId !== args.by) continue;
     return submitCustomReply({ askId: ask.askId, by: args.by, text: args.text }) === 'accepted';
   }
@@ -2113,7 +2121,8 @@ export function submitAskFromDesktop(args: {
   if (!ask) return 'stale';
   if (ask.settled) return 'already_settled';
 
-  if (hasAskForm(ask.questions)) return 'invalid_form';
+  // The desktop selections-only UI does not render a diff.
+  if (ask.questions[0]?.diff !== undefined || hasAskForm(ask.questions)) return 'invalid_form';
   // A per-question custom form may hold answerer text drafts this selections-only
   // API cannot express. Once such a draft exists, desktop must not settle the ask
   // with options and silently drop the typed answers.

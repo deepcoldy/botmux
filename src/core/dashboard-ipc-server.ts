@@ -902,6 +902,7 @@ import {
 } from './detached-scheduled-identity.js';
 import { noteSenderUnionId } from './platform-credential-source.js';
 import { larkToolBindingPath, readLarkToolBinding } from './lark-tool-binding.js';
+import { validateLarkToolProxyRequest, executeHostedLarkToolRequest } from './lark-tool-proxy.js';
 import { larkBotDocumentDeliveryEnabled } from './lark-document-delivery-policy.js';
 import { LarkDocumentDeliveryStore, documentDigest, nativeDocument, type LarkDocumentRequest } from './lark-document-delivery-store.js';
 import { parseScheduledTurnId, assertScheduledAuthorityCurrent } from './scheduled-turn-provenance.js';
@@ -1799,7 +1800,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   if (method === 'POST' && pathname === '/api/claude-compaction-start-v1') return true;
   // All three handleAskRequest spellings (legacy, form and no-deadline), plus
   // cli-resolved, authenticate through that same session-scoped capability.
-  if (method === 'POST' && (pathname === '/api/asks' || pathname === '/api/asks/form-v1' || pathname === '/api/asks/no-deadline-v1' || pathname === '/api/asks/cli-resolved')) return true;
+  if (method === 'POST' && (pathname === '/api/asks' || pathname === '/api/asks/form-v1' || pathname === '/api/asks/no-deadline-v1' || pathname === '/api/asks/diff-v1' || pathname === '/api/asks/cli-resolved')) return true;
   // The dsh-tui wrapper plugin's structured end-of-turn report (`botmux
   // __turn-idle-v2`) runs INSIDE the CLI process, so it cannot read the host
   // secret either. The handler verifies this session's rotating per-turn
@@ -3204,7 +3205,8 @@ ipcRoute('GET', '/api/asks/pending', (req, res) => {
   if (!isTrustedHostIpcRequest(req)) {
     return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
   }
-  const asks = listPendingAsks().map((ask) => ({
+  // Keep review cards on the surface that can display their patch.
+  const asks = listPendingAsks().filter(ask => ask.questions[0]?.diff === undefined).map((ask) => ({
     askId: ask.askId,
     sessionId: ask.sessionId,
     larkAppId: ask.larkAppId,
@@ -6552,13 +6554,14 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     || !boundLarkToolRequest(req, params.sessionId, targetLarkAppId, botConfig)) {
     return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' });
   }
-  if (!body || Object.keys(body).some(key => !['mode', 'as', 'policyOnly', 'machineCredential', 'documentRequest', 'documentId'].includes(key)) || !['bot', 'user'].includes(String(body.mode))
+  if (!body || Object.keys(body).some(key => !['mode', 'as', 'policyOnly', 'machineCredential', 'documentRequest', 'documentId', 'botRequest'].includes(key)) || !['bot', 'user'].includes(String(body.mode))
     || body.policyOnly !== undefined && typeof body.policyOnly !== 'boolean'
     || body.machineCredential !== undefined && (body.machineCredential !== true || body.mode !== 'user' || body.policyOnly === true)
     || (body.as !== undefined && (body.mode !== 'user' || typeof body.as !== 'string'))
     || body.documentId !== undefined && (typeof body.documentId !== 'string' || !larkDocumentId(body.documentId))
     || body.documentRequest !== undefined && (body.policyOnly === true || body.machineCredential === true || body.as !== undefined)
-    || body.documentRequest === undefined && rawBody.length > 4096) {
+    || body.botRequest !== undefined && (body.mode !== 'bot' || body.policyOnly !== undefined || body.documentRequest !== undefined || body.documentId !== undefined || body.machineCredential !== undefined || body.as !== undefined)
+    || body.documentRequest === undefined && body.botRequest === undefined && rawBody.length > 4096) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_lark_tool_request' });
   }
   res.setHeader('cache-control', 'no-store');
@@ -6693,11 +6696,13 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     const deadline = documentDeadline!, controller = deadline.controller;
     const current = documentRequestCurrent;
     try {
-      const token = await deadline.wait(() => getBotClient(bot.larkAppId).tokenManager.getTenantAccessToken());
-      if (!current() || typeof token !== 'string' || !token) throw new Error('document_delivery_policy_changed');
+      const hostedClient = bot.larkTransport?.mode === 'hosted' ? getBotClient(bot.larkAppId) : undefined;
+      const token = hostedClient ? undefined : await deadline.wait(() => getBotClient(bot.larkAppId).tokenManager.getTenantAccessToken());
+      if (!current() || !hostedClient && (typeof token !== 'string' || !token)) throw new Error('document_delivery_policy_changed');
       const execute = (value: LarkDocumentRequest) => {
         if (!current()) throw new Error('document_delivery_policy_changed');
-        return deadline.wait(() => executeHostLarkDocument(value, { appId: bot.larkAppId, brand: normalizeBrand(bot.brand), token, signal: controller.signal }));
+        return deadline.wait(() => executeHostLarkDocument(value, { appId: bot.larkAppId, brand: normalizeBrand(bot.brand), token,
+          ...(hostedClient ? { hostedClient, isCurrent: current } : {}), signal: controller.signal }));
       };
       let result: Record<string, unknown>;
       if (request.options['dry-run'] === true || request.options['dry-run'] === 'true') {
@@ -6828,6 +6833,36 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       || cfg.assistantMode === true;
     if (botSecretWithheld(bot)) {
       return jsonRes(res, 403, { ok: false, error: 'lark_tool_bot_identity_withheld' });
+    }
+    if (body.botRequest !== undefined || bot.larkTransport?.mode === 'hosted') {
+      if (bot.larkTransport?.mode !== 'hosted') return jsonRes(res, 409, { ok: false, error: 'lark_tool_transport_changed' });
+      const current = () => {
+        try {
+          const live = getBot(targetLarkAppId!).config;
+          return live.larkTransport?.mode === 'hosted' && live.apiOnly !== true && !botSecretWithheld(live)
+            && boundLarkToolRequest(req, params.sessionId, live.larkAppId, live)
+            && (ds ? findActiveBySessionId(params.sessionId) === ds && ds.session.status === 'active'
+              && ds.larkAppId === live.larkAppId && (validHeadlessSession || !sessionTransportDisabled(ds))
+              : !!backgroundInput && !!detachedScheduled && backgroundContextStillValid(backgroundInput, detachedScheduled)
+                && !sessionTransportDisabled(detachedScheduled));
+        } catch { return false; }
+      };
+      if (!current()) return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' });
+      let botResponse;
+      if (body.botRequest !== undefined) {
+        try { validateLarkToolProxyRequest(body.botRequest); }
+        catch { return jsonRes(res, 400, { ok: false, error: 'invalid_lark_tool_proxy_request' }); }
+        const controller = new AbortController();
+        const onClose = () => { if (!res.writableEnded) controller.abort(); };
+        res.once('close', onClose);
+        try { botResponse = await executeHostedLarkToolRequest(getBotClient(bot.larkAppId), body.botRequest, controller.signal); }
+        catch { return jsonRes(res, 502, { ok: false, error: 'lark_tool_hosted_request_failed' }); }
+        finally { res.removeListener('close', onClose); }
+        if (!current()) return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' });
+      }
+      return jsonRes(res, 200, { ok: true, appId: bot.larkAppId, mode: 'bot', hosted: true,
+        ...(botResponse ? { botResponse } : {}),
+        ...(larkBotDocumentDeliveryEnabled(bot) ? { documentDelivery: documentCurrent(), documentDeliveryRequired: true } : {}) });
     }
     let token: unknown;
     try {
@@ -10718,7 +10753,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/duty-publication', async (req, res, p
   }
 });
 
-ipcRoute('POST', '/api/sessions/:sessionId/private-guidance', async (req, res, params) => {
+const handleGuidanceIpc: Handler = async (req, res, params) => {
   if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { error: 'trusted_host_required' });
   const session = findOwnedSessionRecord(params.sessionId);
   if (!session || session.larkAppId !== cachedLarkAppId) return jsonRes(res, 404, { error: 'unknown_session' });
@@ -10729,7 +10764,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/private-guidance', async (req, res, p
     const view = await handlePrivateGuidance(session, body, body?.operatorUnionId);
     return jsonRes(res, 200, view);
   } catch (err) { return jsonRes(res, 400, { error: ipcErrorText(err) }); }
-});
+};
+ipcRoute('POST', '/api/sessions/:sessionId/private-guidance', handleGuidanceIpc);
+ipcRoute('POST', '/api/sessions/:sessionId/private-guidance-v2', handleGuidanceIpc);
 
 ipcRoute('GET', '/api/sessions/:sessionId/history', (req, res, params) =>
   handleSessionHistoryGet(req, res, params.sessionId, sessionHistoryRouteDeps),
@@ -15782,6 +15819,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
   const body = await readJsonBodyOrBadJson<{
     replyFooterEnabled?: unknown;
     replyFooterBrand?: unknown;
+    replyFooterConsole?: unknown;
     replyFooterModel?: unknown;
     replyFooterEffortSource?: unknown;
     replyFooterUsage?: unknown;

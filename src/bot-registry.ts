@@ -2556,6 +2556,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   showUsageQuota?: boolean;
   replyFooterEnabled?: boolean;
   replyFooterBrand?: boolean;
+  /** Show the platform Console link beside the brand signature in reply footers. Default on; display only. */
+  replyFooterConsole?: boolean;
   replyFooterModel?: boolean;
   /** Show selected/last-execution qualifiers beside reasoning effort. Default on; display only. */
   replyFooterEffortSource?: boolean;
@@ -3719,6 +3721,35 @@ export function getStrictOwnerOpenId(larkAppId: string): string | undefined {
   const allResolved = entries.length > 0
     && entries.every(e => (bot.rawAllowedUserResolution.get(e) ?? (e.startsWith('ou_') ? e : undefined)) === only);
   return allResolved ? only : undefined;
+}
+
+/**
+ * Whether the configuration positively supports an *anonymous* Dashboard turn
+ * (the ownerless / deliberate multi-operator case).
+ *
+ * This is the inverse fail-closed condition for the owner-actor path. It is
+ * true only when:
+ *   - no owner is explicitly declared (`ownerOpenId` / `ownerUnionId`), AND
+ *   - every `allowedUsers` candidate is cleanly resolved to an app-scoped
+ *     `ou_` open_id. An empty list is the genuinely ownerless case; several
+ *     resolved `ou_` entries are the deliberate multi-operator case.
+ *
+ * Any declared owner (even one currently unresolved) or any email/union
+ * candidate lacking resolution evidence returns false: the caller must keep
+ * `actor:'owner'` so trigger-session fails closed with `owner_unresolved`
+ * rather than guessing an anonymous identity that downstream could attribute
+ * to the historical owner.
+ */
+export function ownerResolutionAllowsAnonymous(larkAppId: string): boolean {
+  const bot = bots.get(larkAppId);
+  if (!bot) return false;
+  if (explicitOwner(bot).declared) return false;
+  const entries = bot.config.allowedUsers ?? [];
+  return entries.every((entry) => {
+    const resolved = bot.rawAllowedUserResolution.get(entry);
+    const openId = resolved ?? (typeof entry === 'string' && entry.startsWith('ou_') ? entry : undefined);
+    return typeof openId === 'string' && openId.startsWith('ou_');
+  });
 }
 
 /**

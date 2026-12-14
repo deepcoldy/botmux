@@ -2978,6 +2978,8 @@ export const messages: Record<string, string> = {
   'card.ask.field.deadline': '截止',
   'card.ask.field.answerable': '可答复',
   'card.ask.question_n': '问题 {n}',
+  'card.ask.diff_summary': '共 {files} 个文件，+{added} / -{removed}。',
+  'card.ask.diff_attachment': '此处仅为预览，完整差异见附件。',
   'card.ask.prompt_truncated': '（问题正文过长，卡片内已截断；完整内容见本话题中的附件文件）',
   'card.ask.descriptions_truncated': '（选项说明过长，卡片内已截断；完整内容见本话题中的附件文件）',
   'card.ask.submit': '提交',

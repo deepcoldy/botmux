@@ -45,12 +45,27 @@ import type { AskQuestion, AskResult, CreateAskInput } from './ask-types.js';
  *  temp override accidentally reaping a real data dir. */
 export const ASK_STORE_SENTINEL = '.botmux-ask-store';
 
+/** Schema versions this build can restore.
+ * - 2: baseline ask record.
+ * - 3: carries `AskQuestion.diff` (the `ask buttons --diff` patch preview).
+ * A build older than the diff feature only accepts `v === 2` and reaps any other
+ * record on restore, so stamping diff reviews at 3 makes a downgraded daemon
+ * drop the record instead of reviving a control-bearing card that omits the
+ * patch (which would let someone approve an unseen diff). Ordinary asks stay 2. */
+export type PersistedAskVersion = 2 | 3;
+export const ASK_PERSIST_VERSION: PersistedAskVersion = 2;
+export const ASK_PERSIST_VERSION_WITH_DIFF: PersistedAskVersion = 3;
+
+export function askPersistVersionForQuestions(questions: ReadonlyArray<AskQuestion>): PersistedAskVersion {
+  return questions.some(q => q.diff !== undefined) ? ASK_PERSIST_VERSION_WITH_DIFF : ASK_PERSIST_VERSION;
+}
+
 /** Persisted shape — everything needed to re-hydrate a dormant ask, re-render or
  *  re-send its card, and hand off an answer that arrived before the hook
  *  reconnected. Excludes runtime-only fields (resolve fn, timers). */
 export interface PersistedAsk {
   /** Schema version so a future field change can migrate/skip cleanly. */
-  v: 2;
+  v: PersistedAskVersion;
   /** Stable cross-restart identity = `${originKind}.${requestId}` (see module doc). */
   askKey: string;
   /** Per-invocation id the hook generates once and reuses across retries. */
@@ -233,7 +248,9 @@ export function createAskPersistStore(dir: string): AskPersistStore {
       const out: PersistedAsk[] = [];
       for (const raw of decisions.list()) {
         const parsed = raw as unknown as PersistedAsk;
-        if (!parsed || parsed.v !== 2 || !parsed.askKey || !parsed.requestId || !Array.isArray(parsed.questions)
+        // 2 = baseline, 3 = diff review (still readable by this build). Any
+        // other version is from a newer/older incompatible format and is reaped.
+        if (!parsed || (parsed.v !== 2 && parsed.v !== 3) || !parsed.askKey || !parsed.requestId || !Array.isArray(parsed.questions)
           || (parsed.permissionRequest !== undefined && typeof parsed.permissionRequest !== 'boolean')) {
           if (parsed?.askKey) decisions.remove(parsed.askKey);
           continue;
