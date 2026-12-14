@@ -654,6 +654,21 @@ export function heldBotInputAllowsTypeAhead(
     && !!next && isHeldBotInput(next);
 }
 
+/** Compare the bounded source human with the candidate using the same
+ * open-id/union-id principal semantics as active-turn authority. The immediate
+ * peer bot is deliberately not part of this comparison. */
+function continuationSourceMatchesUser(
+  source: NonNullable<TrustedCaller['taskContinuation']>,
+  user: TrustedCaller,
+): boolean {
+  return sameTrustedPrincipal({
+    requestLarkAppId: source.appId,
+    requestUserOpenId: source.openId,
+    ...(source.unionId ? { requestUserUnionId: source.unionId } : {}),
+    senderType: 'user',
+  }, user);
+}
+
 /** A serial schedule prefix may wait indefinitely behind an active task.
  * Let its authenticated human controller steer without changing the order of
  * other user messages or crossing a durable/group/continuation boundary.
@@ -689,7 +704,7 @@ export function promoteInteractiveInputPastSchedules(
       const user = input.trustedCaller;
       return user?.senderType === 'user' && mayControlActiveTurn(input)
         && !!mayJoinPastHeldBots && mayJoinPastHeldBots(input)
-        && sources.every(c => c.appId === user.requestLarkAppId && c.openId === user.requestUserOpenId);
+        && sources.every(c => continuationSourceMatchesUser(c, user));
     },
     item => {
       if (isPromotableScheduleItem(item)) {
