@@ -7,6 +7,7 @@ import {
   antigravityPreviewSuppressedByFinalSend,
   isAntigravityBackgroundReply,
   isAntigravityOrdinaryProgress,
+  shouldEmitAntigravityBackgroundReply,
 } from '../src/services/antigravity-background-reply.js';
 import { drainAntigravityTranscript, hasAntigravityPendingTasks } from '../src/services/antigravity-transcript.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
@@ -47,7 +48,7 @@ function rig() {
     antigravityBackgroundReplyPreview: new AntigravityBackgroundReplyPreview(),
     codexBridgeFallbackActive: () => true,
     sessionId: 'sid-background',
-    replyDeliveryMode: () => 'send',
+    replyDeliveryMode: () => 'transcript',
     bridgeMarkerPath: () => markerPath,
     closeRequested: false,
     existsSync, readFileSync,
@@ -185,6 +186,116 @@ describe('Antigravity replies while background work is still running', () => {
       h.tick(); h.tick();
       expect(h.queue.drainEmittable()).toMatchObject([
         { turnId: 'om_foreground', finalText: 'Here is the completed evaluation.' },
+      ]);
+    } finally { h.close(); }
+  });
+
+  it('gates speculative Antigravity background previews on followUpReply while preserving held finals and automatic modes', () => {
+    expect(shouldEmitAntigravityBackgroundReply({ replyDelivery: 'send', followUpReply: false })).toBe(false);
+    expect(shouldEmitAntigravityBackgroundReply({ replyDelivery: 'send', followUpReply: true })).toBe(true);
+    expect(shouldEmitAntigravityBackgroundReply({ replyDelivery: 'transcript', followUpReply: false })).toBe(true);
+    expect(shouldEmitAntigravityBackgroundReply({ replyDelivery: 'send', zeroPrompt: true, followUpReply: false })).toBe(true);
+    expect(shouldEmitAntigravityBackgroundReply({ replyDelivery: 'send', adoptMode: true, followUpReply: false })).toBe(true);
+    expect(shouldEmitAntigravityBackgroundReply({ replyDelivery: 'send', preservedFinal: true, followUpReply: false })).toBe(true);
+
+    vi.useFakeTimers();
+    const h = rig();
+    try {
+      h.scope.replyDeliveryMode = () => 'send';
+      h.queue.mark('om_send_bg', '看看这个变更', Date.now());
+      h.append(
+        user('看看这个变更'),
+        running,
+        answer('Waiting for build:dry-run (task-193) to finish.'),
+      );
+      // Quiet-tick preview must stay suppressed in send mode when followUpReply is off.
+      h.tick();
+      vi.advanceTimersByTime(1000);
+      h.tick();
+      expect(h.scope.send).not.toHaveBeenCalled();
+
+      // The wakeup is the last chance to deliver the held text before the next
+      // planner response replaces it. Preserve it once even when optional
+      // quiet-tick previews are disabled; the final remains independent.
+      h.append(
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
+        answer('代码改动与验证已完成。'),
+      );
+      expect(h.scope.send).toHaveBeenCalledTimes(1);
+      expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+        turnId: 'om_send_bg',
+        answer: 'Waiting for build:dry-run (task-193) to finish.',
+        progress: true,
+        backgroundProgress: true,
+        antigravityPreservedFinal: true,
+      }));
+
+      // Turn-end fallback still delivers the true final if the model never called botmux send.
+      h.scope.screen = '? for shortcuts';
+      h.scope.newTask = false;
+      h.tick();
+      vi.advanceTimersByTime(1000);
+      h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([
+        { turnId: 'om_send_bg', finalText: '代码改动与验证已完成。' },
+      ]);
+
+      // Turning followUpReply on live enables background replies in send mode immediately.
+      h.scope.followUpReplyLive = true;
+      h.scope.screen = '>\n────────\n? for shortcuts · 1 task(s) · /tasks';
+      h.scope.newTask = true;
+      h.queue.mark('om_send_bg_on', '继续跑测试', Date.now());
+      h.append(user('继续跑测试'), running, answer('Waiting for test suite.'));
+      h.tick();
+      vi.advanceTimersByTime(1000);
+      h.tick();
+      expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+        turnId: 'om_send_bg_on',
+        answer: 'Waiting for test suite.',
+        progress: true,
+        backgroundProgress: true,
+      }));
+    } finally { h.close(); }
+  });
+
+  it('preserves a pre-wakeup conclusion when the post-wakeup final is only a cleanup note', () => {
+    vi.useFakeTimers();
+    const h = rig();
+    try {
+      h.scope.replyDeliveryMode = () => 'send';
+      const conclusion = '完整结论：目标群 ID 是 oc_conclusion_5232，所有校验均已通过。';
+      const cleanup = '收尾附言：任务结束了。';
+      h.queue.mark('om_pre_wakeup_conclusion', '核验目标群', Date.now());
+      h.append(user('核验目标群'), running, answer(conclusion));
+
+      // No speculative card while the task is running with followUpReply off.
+      h.tick();
+      vi.advanceTimersByTime(1000);
+      h.tick();
+      expect(h.scope.send).not.toHaveBeenCalled();
+
+      // The wakeup clears the held conclusion before the cleanup note becomes
+      // the trailing final. The preservation event must carry the conclusion.
+      h.append(
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
+        answer(cleanup),
+      );
+      expect(h.scope.send).toHaveBeenCalledTimes(1);
+      expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'absorbed_reply',
+        turnId: 'om_pre_wakeup_conclusion',
+        answer: conclusion,
+        backgroundProgress: true,
+        antigravityPreservedFinal: true,
+      }));
+
+      h.scope.screen = '? for shortcuts';
+      h.scope.newTask = false;
+      h.tick();
+      vi.advanceTimersByTime(1000);
+      h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([
+        { turnId: 'om_pre_wakeup_conclusion', finalText: cleanup },
       ]);
     } finally { h.close(); }
   });
@@ -821,11 +932,13 @@ describe('Antigravity replies while background work is still running', () => {
   });
 
   it('suppresses the quiet-tick preview when the exact turn already sent a final marker', () => {
-    // In default send mode, an explicit final send for
-    // the same turn/thread deduplicates the automatic preview via the shared gate.
+    // In default send mode with followUpReply enabled, an explicit final send for
+    // the same turn/thread deduplicates the preview via the shared gate.
     vi.useFakeTimers();
     const h = rig();
     try {
+      h.scope.replyDeliveryMode = () => 'send';
+      h.scope.lastInitConfig.followUpReply = true;
       h.queue.mark('om_sent_quiet', 'Report?', Date.now());
       h.append(user('Report?'), running, answer('Already explicitly delivered report.'));
       h.markers([
@@ -842,6 +955,8 @@ describe('Antigravity replies while background work is still running', () => {
     // The fast new-input fold entry point must apply the same exact-turn dedup.
     const h = rig();
     try {
+      h.scope.replyDeliveryMode = () => 'send';
+      h.scope.lastInitConfig.followUpReply = true;
       h.queue.mark('om_first', 'Start watcher', Date.now());
       h.queue.mark('om_second', 'Status?', Date.now());
       h.markers([
@@ -1267,9 +1382,10 @@ describe('Antigravity replies while background work is still running', () => {
       codexBridgeQueue: queue,
       rpcTurnsAwaitingActivation: new Map(),
       rpcTranscriptIngestBlockedByAwaitingActivation: () => false,
-      lastInitConfig: { cliId: 'antigravity', adoptMode: false, chatId: 'oc_test', rootMessageId: 'om_root' },
+      lastInitConfig: { cliId: 'antigravity', adoptMode: false, promptInjection: 'none', chatId: 'oc_test', rootMessageId: 'om_root' },
       cliAdapter: { id: 'antigravity', postTerminalPromptFence: false },
-      replyDeliveryMode: () => 'send',
+      replyDeliveryMode: () => 'transcript',
+      foldReplyEnabled: () => false,
       zeroPromptTerminalSync: () => false,
       isExistingAppServerSharedBridge: () => false,
       universalOutputHandoff: false,
@@ -1417,9 +1533,10 @@ describe('Antigravity replies while background work is still running', () => {
       antigravityBackgroundReplyPreview: preview,
       rpcTurnsAwaitingActivation: new Map(),
       rpcTranscriptIngestBlockedByAwaitingActivation: () => false,
-      lastInitConfig: { cliId: 'antigravity', adoptMode: false, chatId: 'oc_test', rootMessageId: 'om_root' },
+      lastInitConfig: { cliId: 'antigravity', adoptMode: false, promptInjection: 'none', chatId: 'oc_test', rootMessageId: 'om_root' },
       cliAdapter: { id: 'antigravity', postTerminalPromptFence: false },
-      replyDeliveryMode: () => 'send',
+      replyDeliveryMode: () => 'transcript',
+      foldReplyEnabled: () => false,
       zeroPromptTerminalSync: () => false,
       isExistingAppServerSharedBridge: () => false,
       universalOutputHandoff: false,
@@ -1544,9 +1661,10 @@ describe('Antigravity replies while background work is still running', () => {
       antigravityBackgroundReplyPreview: preview,
       rpcTurnsAwaitingActivation: new Map(),
       rpcTranscriptIngestBlockedByAwaitingActivation: () => false,
-      lastInitConfig: { cliId: 'antigravity', adoptMode: false, chatId: 'oc_test', rootMessageId: 'om_root' },
+      lastInitConfig: { cliId: 'antigravity', adoptMode: false, promptInjection: 'none', chatId: 'oc_test', rootMessageId: 'om_root' },
       cliAdapter: { id: 'antigravity', postTerminalPromptFence: false },
-      replyDeliveryMode: () => 'send',
+      replyDeliveryMode: () => 'transcript',
+      foldReplyEnabled: () => false,
       zeroPromptTerminalSync: () => false,
       isExistingAppServerSharedBridge: () => false,
       universalOutputHandoff: false,

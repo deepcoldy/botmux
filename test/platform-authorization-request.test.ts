@@ -8,12 +8,14 @@ import { readFileSync } from 'node:fs';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import {
   askPlatformToAuthorize,
+  platformAuthorizationReplyAnchorFor,
   __resetPlatformAuthorizationRequestForTest,
 } from '../src/core/platform-authorization-request.js';
 import { LINK_RESEND_MS } from '../src/core/provider-auth-request.js';
 import type { CredentialRequest, CredentialRequestResult } from '../src/platform/credential-request-client.js';
 import type { TriggerUserAuthCredentialSourceConfig } from '../src/services/trigger-user-auth.js';
 import { hostedTurnProvenance } from '../src/core/hosted-turn-provenance.js';
+import { issueHostedTurnProofForTest } from './helpers/hosted-turn-proof.js';
 
 const turnGolden = JSON.parse(readFileSync(new URL('./fixtures/hosted-turn-proof-golden.json', import.meta.url), 'utf8')) as {
   iat: number;
@@ -39,6 +41,30 @@ function setup(results: CredentialRequestResult[] = [{ ok: true, status: 'sent',
 }
 
 beforeEach(() => __resetPlatformAuthorizationRequestForTest());
+
+describe('platformAuthorizationReplyAnchorFor', () => {
+  it('uses the requested speaker turn, not the mutable latest reply target', () => {
+    const ds = {
+      scope: 'chat', chatId: 'oc_group',
+      currentReplyTarget: { turnId: 'om_a', rootMessageId: 'om_root_a', updatedAt: '2026-01-01T00:00:00Z' },
+      session: {
+        rootMessageId: 'om_seed',
+        currentReplyTarget: { turnId: 'om_a', rootMessageId: 'om_root_a', updatedAt: '2026-01-01T00:00:00Z' },
+        turnReplyContexts: {
+          om_a: { target: { mode: 'plain', chatId: 'oc_group' }, sourceMessageId: 'om_a', inThread: false },
+          om_b: { target: { mode: 'thread', rootMessageId: 'om_root_b' }, sourceMessageId: 'om_b' },
+        },
+      },
+    } as any;
+    expect(platformAuthorizationReplyAnchorFor(ds, 'om_b')).toEqual({
+      replyToMessageId: 'om_b', rootMessageId: 'om_root_b', replyInThread: true,
+    });
+    expect(platformAuthorizationReplyAnchorFor(ds, 'om_a')).toEqual({
+      replyToMessageId: 'om_a', replyInThread: false,
+    });
+    expect(platformAuthorizationReplyAnchorFor(ds, 'trg_synthetic')).toBeUndefined();
+  });
+});
 
 describe('askPlatformToAuthorize', () => {
   it('asks for every platform-backed governed tool, not only the refused one', async () => {
@@ -183,6 +209,19 @@ describe('askPlatformToAuthorize', () => {
     expect(requests).toHaveLength(2);
   });
 
+  it('a sent card does not pin a later authorization retry after the resend window', async () => {
+    const { requests, deps, advance } = setup([
+      { ok: true, status: 'sent', deduped: false },
+      { ok: true, status: 'ready' },
+    ]);
+    const ask = () => askPlatformToAuthorize({ botConfig: bot(['lark-user']), openId: 'ou_a' }, deps);
+    expect(await ask()).toEqual({ kind: 'sent', deduped: false });
+    expect(await ask()).toEqual({ kind: 'sent', deduped: true });
+    advance(LINK_RESEND_MS + 1);
+    expect(await ask()).toEqual({ kind: 'ready' });
+    expect(requests).toHaveLength(2);
+  });
+
   it('keeps separate people and scope sets apart', async () => {
     const { requests, deps } = setup();
     const base = { botConfig: bot(['lark-user']) };
@@ -243,7 +282,7 @@ describe('askPlatformToAuthorize', () => {
     expect(requests).toHaveLength(1);
   });
 
-  it('binds hosted authorization to the current source and preserves its metadata on dedup', async () => {
+  it('revalidates a hosted sent card on retry and preserves its metadata through ready', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(turnGolden.iat * 1000 + 1000);
     const sessionId = 'sess-hosted';
@@ -259,8 +298,14 @@ describe('askPlatformToAuthorize', () => {
         turnGrantId: turnClaims.turnGrantId as string,
         authorizeUrl: 'https://platform.example.test/credentials?hostedTurn=grant-2026-0001', expiresAt: 2_000_000,
       };
-      const { requests, deps } = setup([{ ok: true, status: 'sent', deduped: false,
-        requestId: 'cr_hosted', expiresAt: 1_999_000, turnGrantId: hostedTurn.turnGrantId, hostedTurn }]);
+      const { requests, deps } = setup([
+        { ok: true, status: 'sent', deduped: false,
+          requestId: 'cr_hosted', expiresAt: 1_999_000, turnGrantId: hostedTurn.turnGrantId, hostedTurn },
+        { ok: true, status: 'sent', deduped: true,
+          requestId: 'cr_hosted', expiresAt: 1_999_000, turnGrantId: hostedTurn.turnGrantId, hostedTurn },
+        { ok: true, status: 'ready',
+          requestId: 'cr_hosted', expiresAt: 1_999_000, turnGrantId: hostedTurn.turnGrantId, hostedTurn },
+      ]);
       const config = { ...bot(['lark-user']), larkAppId: 'cli_example', larkTransport: { mode: 'hosted' as const, platformUrl: 'https://platform.example.test' } };
       const args = { botConfig: config, unionId: 'on_alice', sessionId, turnId };
       expect(await askPlatformToAuthorize(args, deps)).toEqual({
@@ -275,10 +320,65 @@ describe('askPlatformToAuthorize', () => {
       expect(await askPlatformToAuthorize(args, deps)).toMatchObject({
         kind: 'sent', deduped: true, requestId: 'cr_hosted', hostedTurn,
       });
-      expect(requests).toHaveLength(1);
+      expect(requests).toHaveLength(2);
+      expect(await askPlatformToAuthorize(args, deps)).toMatchObject({
+        kind: 'ready', requestId: 'cr_hosted', hostedTurn,
+      });
+      expect(requests).toHaveLength(3);
       expect(await askPlatformToAuthorize({ ...args, turnId: 'om_without_source' }, deps))
         .toEqual({ kind: 'unavailable' });
-      expect(requests).toHaveLength(1);
+      expect(requests).toHaveLength(3);
+    } finally {
+      hostedTurnProvenance.clearSession(sessionId);
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a principal and a steered speaker on their own hosted proofs and reply anchors', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(turnGolden.iat * 1000 + 1000);
+    const sessionId = 'sess-hosted-speakers';
+    const principalTurnId = turnClaims.messageId as string;
+    const steerTurnId = 'om_steer_b';
+    const steerGrantId = 'grant-steer-b-0001';
+    const steerProof = issueHostedTurnProofForTest({
+      eventId: 'evt-steer-b-0001', messageId: steerTurnId,
+      turnGrantId: steerGrantId, jti: 'AAAAAAAAAAAAAAAAAAAAAA',
+    });
+    try {
+      const config = { ...bot(['lark-user']), larkAppId: 'cli_example', larkTransport: { mode: 'hosted' as const, platformUrl: 'https://platform.example.test' } };
+      for (const [turnId, turnProof, turnGrantId, eventId] of [
+        [principalTurnId, turnGolden.token, turnClaims.turnGrantId as string, turnClaims.eventId as string],
+        [steerTurnId, steerProof, steerGrantId, 'evt-steer-b-0001'],
+      ] as const) {
+        const sourceRef = hostedTurnProvenance.capture({
+          appId: 'cli_example', eventId, eventType: turnClaims.eventType as string,
+          messageId: turnId, bodySha256: turnClaims.bodySha256 as string,
+          generation: 42, incarnation: 7, turnProof, turnGrantId,
+        });
+        hostedTurnProvenance.bind(sourceRef, { appId: 'cli_example', sessionId, turnId, dispatchAttempt: 1 });
+      }
+      const { requests, deps } = setup();
+      await askPlatformToAuthorize({
+        botConfig: config, unionId: 'on_a', sessionId, turnId: principalTurnId,
+        replyAnchor: { replyToMessageId: principalTurnId, rootMessageId: 'om_root', replyInThread: true },
+      }, deps);
+      await askPlatformToAuthorize({
+        botConfig: config, unionId: 'on_b', sessionId, turnId: steerTurnId,
+        replyAnchor: { replyToMessageId: steerTurnId, rootMessageId: 'om_root', replyInThread: true },
+      }, deps);
+      expect(requests).toHaveLength(2);
+      expect(requests[0]).toMatchObject({
+        unionId: 'on_a', turnId: principalTurnId,
+        hostedTurn: { turnProof: turnGolden.token, turnGrantId: turnClaims.turnGrantId },
+        replyAnchor: { replyToMessageId: principalTurnId },
+      });
+      expect(requests[1]).toMatchObject({
+        unionId: 'on_b', turnId: steerTurnId,
+        hostedTurn: { turnProof: steerProof, turnGrantId: steerGrantId },
+        replyAnchor: { replyToMessageId: steerTurnId },
+      });
+      expect(requests[1]!.hostedTurn?.requestDigest).not.toBe(requests[0]!.hostedTurn?.requestDigest);
     } finally {
       hostedTurnProvenance.clearSession(sessionId);
       vi.useRealTimers();
