@@ -1,0 +1,104 @@
+import React from 'react';
+import { ui } from './ui.js';
+import { createDashboardTranslator } from './i18n.js';
+
+interface PageErrorBoundaryProps {
+  children: React.ReactNode;
+}
+
+interface PageErrorBoundaryState {
+  error: Error | null;
+  resetKey: number;
+  copied: boolean;
+}
+
+const ERROR_DETAIL_LIMIT = 2000;
+
+/**
+ * 路由页统一错误边界。
+ *
+ * 背景：Dashboard 各页面直接经 createRoot().render() 挂载，此前没有任何边界。
+ * 页面在渲染或 effect 期间一旦抛错（桌面端 WKWebView 上偶发的环境差异尤其常见），
+ * React 18 会把整棵页面树卸载成永久白屏；而侧栏是原生 <a href="#/...">，停在
+ * 当前路由再点同一菜单项不会触发 hashchange，壳层不会重新挂载，于是表现为
+ * 「点一下闪一下，再点多少次都不显示」（#5110）。
+ *
+ * 这里把每个页面包进可恢复的边界：抛错时主区域改为错误面板，提供「重试」（就地
+ * 重新挂载页面子树）、「重新加载」和「复制错误信息」，桌面端拿不到控制台时也能
+ * 把根因文本反馈出来，而不是白屏。
+ */
+export class PageErrorBoundary extends React.Component<PageErrorBoundaryProps, PageErrorBoundaryState> {
+  override state: PageErrorBoundaryState = { error: null, resetKey: 0, copied: false };
+
+  static getDerivedStateFromError(error: unknown): Partial<PageErrorBoundaryState> {
+    return {
+      error: error instanceof Error ? error : new Error(typeof error === 'string' ? error : JSON.stringify(error)),
+      copied: false,
+    };
+  }
+
+  override componentDidCatch(error: unknown, info: React.ErrorInfo): void {
+    // 桌面端 WKWebView 默认看不到控制台：保留 console.error，便于经 Safari 开发
+    // 菜单或 BOTMUX_DESKTOP_DEBUG=1 抓到首个抛出点与组件栈。
+    console.error('[dashboard] page render failed:', error, info?.componentStack ?? '');
+  }
+
+  private errorText(): string {
+    const error = this.state.error;
+    if (!error) return '';
+    return `${error.name}: ${error.message}\n${error.stack ?? ''}`.trim().slice(0, ERROR_DETAIL_LIMIT);
+  }
+
+  private handleRetry = (): void => {
+    // 改 key 强制重新挂载页面子树（重跑数据拉取与 effect）；若错误是确定性的，
+    // 会再次被本边界捕获并回到面板，不会无限重试。
+    this.setState(current => ({ error: null, copied: false, resetKey: current.resetKey + 1 }));
+  };
+
+  private handleReload = (): void => {
+    try {
+      window.location.reload();
+    } catch {
+      /* ignore */
+    }
+  };
+
+  private handleCopy = async (): Promise<void> => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') return;
+    try {
+      await navigator.clipboard.writeText(this.errorText());
+      this.setState({ copied: true });
+    } catch {
+      /* 剪贴板被拦截时静默：用户仍可手动选择 <pre> 里的文本。 */
+    }
+  };
+
+  override render(): React.ReactNode {
+    const { error, resetKey, copied } = this.state;
+    if (error) {
+      const t = createDashboardTranslator(ui.locale);
+      return (
+        <section className="page page-error" role="alert">
+          <div className="page-error-card">
+            <h1 className="page-error-title">{t('pageError.title')}</h1>
+            <p className="page-error-desc">{t('pageError.desc')}</p>
+            <pre className="page-error-detail">{this.errorText()}</pre>
+            <div className="page-error-actions">
+              <button type="button" className="btn-link primary" onClick={this.handleRetry}>
+                {t('pageError.retry')}
+              </button>
+              <button type="button" className="btn-link" onClick={this.handleReload}>
+                {t('pageError.reload')}
+              </button>
+              <button type="button" className="btn-link" onClick={() => { void this.handleCopy(); }}>
+                {copied ? t('pageError.copied') : t('pageError.copy')}
+              </button>
+            </div>
+          </div>
+        </section>
+      );
+    }
+    // key 变化时整棵页面子树重新挂载，等价于路由壳层重新 render 了一次该页。
+    return <React.Fragment key={resetKey}>{this.props.children}</React.Fragment>;
+  }
+}

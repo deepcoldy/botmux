@@ -321,9 +321,21 @@ function WorkingRow({ session }: { session: SessionRow }): React.JSX.Element {
   );
 }
 
+function formatScheduleNext(nextRunAt: string, timeZone?: string): string {
+  const date = new Date(nextRunAt);
+  // 守护进程下发的时区名在个别平台（如桌面 WKWebView 较小的 ICU 表）可能不被
+  // 识别：toLocaleString 会抛 RangeError，而这发生在渲染期，会把整个总览打成白屏。
+  // 失败时退回不带时区的本地化时间，绝不因格式化问题让页面崩掉（#5110）。
+  try {
+    return date.toLocaleString(undefined, timeZone ? { timeZone, timeZoneName: 'short' } : undefined);
+  } catch {
+    return date.toLocaleString();
+  }
+}
+
 function ScheduleMini({ schedule, timeZone }: { schedule: ScheduleRow; timeZone?: string }): React.JSX.Element {
   const next = schedule.nextRunAt
-    ? new Date(schedule.nextRunAt).toLocaleString(undefined, timeZone ? { timeZone, timeZoneName: 'short' } : undefined)
+    ? formatScheduleNext(schedule.nextRunAt, timeZone)
     : '-';
   return (
     <OverviewListItem kind="schedule">
