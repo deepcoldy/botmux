@@ -1,4 +1,5 @@
 import type { BotConfig } from '../../bot-registry.js';
+import { fetchTenantAccessToken } from '../../im/lark/lark-auth.js';
 import { larkHosts, normalizeBrand } from '../../im/lark/lark-runtime-hosts.js';
 import {
   createOpenPlatformApiClient, extractOpenPlatformRedirectUrls, extractOpenPlatformScopeEntries,
@@ -78,13 +79,29 @@ export async function oncallAuthorizationDiagnostics(bot: BotConfig, settings: O
   async function readTenantScopes() {
     if (source !== 'local') return;
     try {
-      const token = tenantToken.safeParse(await fetcher(`${hosts.openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
-        method: 'POST', redirect: 'error', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ app_id: bot.larkAppId, app_secret: bot.larkAppSecret }), signal,
-      }).then(r => r.json()));
-      if (!token.success) return;
+      let tenantAccessToken: string | undefined;
+      if (bot.clientAssertion) {
+        const res = await fetchTenantAccessToken({
+          appId: bot.larkAppId,
+          brand,
+          openApiBaseUrl: bot.openApiBaseUrl,
+          clientAssertion: bot.clientAssertion,
+          signal,
+          redirect: 'error',
+          fetchFn: fetcher,
+        });
+        if (!res.ok || !res.token) return;
+        tenantAccessToken = res.token;
+      } else {
+        const token = tenantToken.safeParse(await fetcher(`${hosts.openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
+          method: 'POST', redirect: 'error', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ app_id: bot.larkAppId, app_secret: bot.larkAppSecret }), signal,
+        }).then(r => r.json()));
+        if (!token.success) return;
+        tenantAccessToken = token.data.tenant_access_token;
+      }
       const result = tenantScopes.safeParse(await fetcher(`${hosts.openApi}/open-apis/application/v6/scopes`, {
-        redirect: 'error', headers: { authorization: `Bearer ${token.data.tenant_access_token}` }, signal,
+        redirect: 'error', headers: { authorization: `Bearer ${tenantAccessToken}` }, signal,
       }).then(r => r.json()));
       if (result.success) return result.data.data.scopes;
     } catch { /* Readback is optional; do not infer absence from a failed request. */ }

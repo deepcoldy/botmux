@@ -32,6 +32,14 @@ describe('fleet-state-store', () => {
     expect(back.procs[0]).toMatchObject({ name: 'botmux-0', appId: 'cli_a', pid: 100, status: 'online' });
   });
 
+  it('round-trips the optional start command identity for fresh-incarnation recovery', () => {
+    const p = join(tmp(), 'fleet.json');
+    const initial = state();
+    initial.procs[0].startCommandId = 'start-command-1';
+    writeFleetState(p, initial);
+    expect(readFleetState(p)!.procs[0].startCommandId).toBe('start-command-1');
+  });
+
   it('mutate applies to current and persists', () => {
     const p = join(tmp(), 'fleet.json');
     writeFleetState(p, state());

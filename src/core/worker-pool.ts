@@ -25485,8 +25485,8 @@ function sendWorkerInputUnmetered(
     try { sessionStore.updateSession(ds.session); }
     catch (err) { logger.warn(`[${tag(ds)}] Could not restore idle-compact retry after rejected input: ${err instanceof Error ? err.message : String(err)}`); }
   };
-  // Explicit serial inputs keep their own rules; `foreignBotInput` marks only
-  // an input that the bot→bot Queue rule alone holds behind the running turn.
+  // Preserve the bot queue marker on followed replies. Their continuation
+  // independently forces serial delivery and still excludes bot type-ahead.
   const explicitSerialInput = !!opts.queueAfterActiveTurn
     || !!opts.trustedCaller?.taskContinuation
     || (opts.dispatchAttempt === undefined && opts.trustedCaller?.source === 'schedule_creator');
@@ -25496,7 +25496,8 @@ function sendWorkerInputUnmetered(
     ...(opts.foreignBotSender ? { foreignBotSender: true as const } : {}),
     ...(opts.botSteerRequested ? { botSteerRequested: true as const } : {}),
   });
-  const foreignBotInput = activeTurnQueue && !explicitSerialInput && !isSerialGroupInput(ds, opts.trustedCaller);
+  const foreignBotInput = activeTurnQueue && !opts.queueAfterActiveTurn
+    && opts.trustedCaller?.source !== 'schedule_creator' && !isSerialGroupInput(ds, opts.trustedCaller);
   // The `@steer` that let a foreign bot past the Queue rule also lets it pass
   // bot inputs that rule already holds in the worker (promoteInteractiveInputPastSchedules).
   // Only where that rule applies: not durable delivery, a serial input, or a
@@ -29548,8 +29549,8 @@ function forkWorkerPrepared(
       // session (apiOnly bot or HTTP virtual chat). SEPARATE leak from the
       // init-message larkAppSecret — the spawned CLI env carries it directly from
       // botCfg. Empty it here too so no secret reaches the worker/sandbox.
-      LARK_APP_SECRET: botCfg.larkTransport?.mode === 'hosted' ? undefined : larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
-      ...(botCfg.larkTransport?.mode === 'hosted' ? { BOTMUX_LARK_APP_SECRET: undefined } : {}),
+      LARK_APP_SECRET: (botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? undefined : larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
+      ...((botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? { BOTMUX_LARK_APP_SECRET: undefined } : {}),
     } as NodeJS.ProcessEnv,
   });
   serveProtectedMcpSecrets(worker, protectedMcpProvisioning.secrets);
@@ -29922,8 +29923,11 @@ function forkWorkerPrepared(
     // withholding it removes the capability rather than gating a tamperable flag
     // the sandboxed agent could flip. The worker then physically cannot dial
     // Feishu (uploader/cred-write are also skipped downstream on the same test).
-    larkAppSecret: botCfg.larkTransport?.mode === 'hosted' ? '' : larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
+    larkAppSecret: (botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? '' : larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
     ...(botCfg.larkTransport?.mode === 'hosted' ? { larkHosted: true as const } : {}),
+    ...(botCfg.larkTransport?.mode !== 'hosted' && botCfg.clientAssertion && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly })
+      ? { larkClientAssertion: botCfg.clientAssertion }
+      : {}),
     apiOnly: botCfg.apiOnly,
     headless: ds.session.headless ? { id: ds.session.headless.id, source: ds.session.headless.source } : undefined,
     // replyDelivery=transcript 的冻结值（core/reply-delivery.ts）：worker 只用它给
@@ -46117,8 +46121,8 @@ function forkAdoptWorkerUnmetered(
       LARK_APP_ID: botCfg.larkAppId,
       // Withhold the real secret from the adopt worker's CLI env for a
       // no-transport session — same rationale as forkWorker above.
-      LARK_APP_SECRET: botCfg.larkTransport?.mode === 'hosted' ? undefined : larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
-      ...(botCfg.larkTransport?.mode === 'hosted' ? { BOTMUX_LARK_APP_SECRET: undefined } : {}),
+      LARK_APP_SECRET: (botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? undefined : larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
+      ...((botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? { BOTMUX_LARK_APP_SECRET: undefined } : {}),
     } as NodeJS.ProcessEnv,
   });
   serveProtectedMcpSecrets(worker, protectedMcpProvisioning.secrets);
@@ -46321,8 +46325,11 @@ function forkAdoptWorkerUnmetered(
     // withholding it removes the capability rather than gating a tamperable flag
     // the sandboxed agent could flip. The worker then physically cannot dial
     // Feishu (uploader/cred-write are also skipped downstream on the same test).
-    larkAppSecret: botCfg.larkTransport?.mode === 'hosted' ? '' : larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
+    larkAppSecret: (botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? '' : larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
     ...(botCfg.larkTransport?.mode === 'hosted' ? { larkHosted: true as const } : {}),
+    ...(botCfg.larkTransport?.mode !== 'hosted' && botCfg.clientAssertion && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly })
+      ? { larkClientAssertion: botCfg.clientAssertion }
+      : {}),
     apiOnly: botCfg.apiOnly,
     headless: ds.session.headless ? { id: ds.session.headless.id, source: ds.session.headless.source } : undefined,
     brand: normalizeBrand(botCfg.brand),

@@ -1800,7 +1800,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   if (method === 'POST' && pathname === '/api/claude-compaction-start-v1') return true;
   // All three handleAskRequest spellings (legacy, form and no-deadline), plus
   // cli-resolved, authenticate through that same session-scoped capability.
-  if (method === 'POST' && (pathname === '/api/asks' || pathname === '/api/asks/form-v1' || pathname === '/api/asks/no-deadline-v1' || pathname === '/api/asks/cli-resolved')) return true;
+  if (method === 'POST' && (pathname === '/api/asks' || pathname === '/api/asks/form-v1' || pathname === '/api/asks/no-deadline-v1' || pathname === '/api/asks/diff-v1' || pathname === '/api/asks/cli-resolved')) return true;
   // The dsh-tui wrapper plugin's structured end-of-turn report (`botmux
   // __turn-idle-v2`) runs INSIDE the CLI process, so it cannot read the host
   // secret either. The handler verifies this session's rotating per-turn
@@ -3205,7 +3205,8 @@ ipcRoute('GET', '/api/asks/pending', (req, res) => {
   if (!isTrustedHostIpcRequest(req)) {
     return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
   }
-  const asks = listPendingAsks().map((ask) => ({
+  // Keep review cards on the surface that can display their patch.
+  const asks = listPendingAsks().filter(ask => ask.questions[0]?.diff === undefined).map((ask) => ({
     askId: ask.askId,
     sessionId: ask.sessionId,
     larkAppId: ask.larkAppId,
@@ -8141,6 +8142,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
     const appId = cfg.larkAppId;
     const brand = normalizeBrand(cfg.brand);
     const appSecret = cfg.larkAppSecret;
+    const assertionKey = JSON.stringify(cfg.clientAssertion ?? null);
     const larkPolicy = boundLarkPlatformPolicy(cfg);
     // Config edits replace the policy on the existing config object. Freeze the
     // Lark decision before awaiting OAuth, leaving other capabilities independent.
@@ -8148,7 +8150,9 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
       try {
         const sourceLive = getBot(appId).config;
         const live=internalOrigin?{...sourceLive,triggerUserAuth:internalToolCredentialPolicy(sourceLive,'lark-cli')}:sourceLive;
-        return (!internalOrigin||internalCurrent())&&live.larkAppSecret === appSecret && normalizeBrand(live.brand) === brand
+        return (!internalOrigin||internalCurrent())&&live.larkAppSecret === appSecret
+          && JSON.stringify(live.clientAssertion ?? null) === assertionKey
+          && normalizeBrand(live.brand) === brand
           && !larkUserNative(live.triggerUserAuth)
           && (!!boundTool || triggerUserAuthApplies(live.triggerUserAuth, 'lark-cli'))
           && boundLarkPlatformPolicy(live) === larkPolicy;

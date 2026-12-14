@@ -679,11 +679,13 @@ async function applyConfigFieldInternal(
     // 下次启动会被 registerBot 拒绝、在线热切也只会吞错重试（R15，Kimi R14
     // review 6195803998）。候选值即本次写入的 bot 层基址（null=清除→下层）。
     const candidateBotBase = value === null ? undefined : typeof value === 'string' ? value : undefined;
+    const normalizedAssertion = normalizeLarkClientAssertionConfig(bot.config.clientAssertion);
     try {
       assertEffectiveClientAssertionCombo(
         normalizeBrand(bot.config.brand),
         candidateBotBase,
-        !!normalizeLarkClientAssertionConfig(bot.config.clientAssertion),
+        !!normalizedAssertion,
+        Boolean(normalizedAssertion?.oauthBaseUrl),
       );
     } catch (error) {
       return {
@@ -1373,6 +1375,7 @@ export async function setBotAllowedUsers(
     const unusableOpenIds = await detectUnusableOwnerEntries(
       larkAppId, bot.config.larkAppSecret, bot.config.brand ?? 'feishu', openIdEntries, {
         openApiBaseUrl: bot.config.openApiBaseUrl,
+        clientAssertion: bot.config.clientAssertion,
         larkTransport: bot.config.larkTransport,
       },
     );

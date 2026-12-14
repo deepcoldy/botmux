@@ -2644,7 +2644,7 @@ export async function cmdSetupScripted(
         async (sourceAppId, sourceOwnerOpenId) => {
           usedSourceBotForOwner = true;
           const sourceBot = existing.find(bot => bot?.larkAppId === sourceAppId);
-          if (!sourceBot || (!sourceBot.larkAppSecret && sourceBot.larkTransport?.mode !== 'hosted')) return undefined;
+          if (!sourceBot || (!sourceBot.larkAppSecret && !sourceBot.clientAssertion && sourceBot.larkTransport?.mode !== 'hosted')) return undefined;
           // A deliberate account/platform switch may create under another
           // developer tenant, where the source app's union_id is not stable.
           // Require an explicit target-account identity before creating.
@@ -2658,6 +2658,7 @@ export async function cmdSetupScripted(
             botBrand(sourceBot),
             {
               openApiBaseUrl: sourceBot.openApiBaseUrl,
+              clientAssertion: sourceBot.clientAssertion,
               larkTransport: sourceBot.larkTransport,
             },
           );
@@ -2877,6 +2878,7 @@ export async function cmdSetupScripted(
     const { validateCredentials } = await import('./setup/verify-permissions.js');
     const v = await validateCredentials(bot.larkAppId, bot.larkAppSecret, botBrand(bot), {
       openApiBaseUrl: bot.openApiBaseUrl,
+      clientAssertion: bot.clientAssertion,
       larkTransport: bot.larkTransport,
     });
     if (!v.ok) {
@@ -2903,6 +2905,7 @@ export async function cmdSetupScripted(
       bot.allowedUsers ?? [],
       {
         openApiBaseUrl: bot.openApiBaseUrl,
+        clientAssertion: bot.clientAssertion,
         larkTransport: bot.larkTransport,
       },
     );
@@ -3144,10 +3147,12 @@ export async function cmdSetupScripted(
       failSetupScripted(cmd.json, `AppID ${edited.larkAppId} 已被另一个机器人使用，配置未修改。`);
       return;
     }
-    if ((appIdChanged || edited.larkAppSecret !== original.larkAppSecret) && edited.apiOnly !== true) {
+    const assertionChanged = JSON.stringify(edited.clientAssertion ?? null) !== JSON.stringify(original.clientAssertion ?? null);
+    if ((appIdChanged || edited.larkAppSecret !== original.larkAppSecret || assertionChanged) && edited.apiOnly !== true) {
       const { validateCredentials } = await import('./setup/verify-permissions.js');
       const v = await validateCredentials(edited.larkAppId, edited.larkAppSecret, botBrand(edited), {
         openApiBaseUrl: edited.openApiBaseUrl,
+        clientAssertion: edited.clientAssertion,
         larkTransport: edited.larkTransport,
       });
       if (!v.ok) {
@@ -3420,11 +3425,13 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
         // (cmdRestart 不校验凭证, 只 cmdStart 校验, 所以编辑路径必须自己兜.)
         const appIdChanged = edited.larkAppId !== original.larkAppId;
         const appSecretChanged = edited.larkAppSecret !== original.larkAppSecret;
-        if ((appIdChanged || appSecretChanged) && edited.apiOnly !== true) {
+        const assertionChanged = JSON.stringify(edited.clientAssertion ?? null) !== JSON.stringify(original.clientAssertion ?? null);
+        if ((appIdChanged || appSecretChanged || assertionChanged) && edited.apiOnly !== true) {
           console.log(`\n${t('setup.credentials.validating')}`);
           const { validateCredentials } = await import('./setup/verify-permissions.js');
           const v = await validateCredentials(edited.larkAppId, edited.larkAppSecret, botBrand(edited), {
             openApiBaseUrl: edited.openApiBaseUrl,
+            clientAssertion: edited.clientAssertion,
             larkTransport: edited.larkTransport,
           });
           if (!v.ok) {
@@ -4372,7 +4379,7 @@ async function cmdRestart(): Promise<void> {
 
 
 export type StartBotLiveResult =
-  | { ok: true; state: 'started' | 'already-online'; processName: string }
+  | { ok: true; state: 'started' | 'already-online'; processName: string; freshIncarnation?: true; generation?: number }
   | { ok: false; reason: 'not_found' | 'not_ready' | 'fleet_down' | 'timeout' | 'supervisor_error' | 'config_dir_not_writable' | 'dependency_missing'; message: string };
 
 export type StopBotLiveResult =
@@ -4479,7 +4486,7 @@ function validateBotActivationGate(appId: string, bot: any): StartBotLiveResult 
 
 async function ensureBotDaemonStarted(
   appId: string,
-  opts: { quiet?: boolean } = {},
+  opts: { quiet?: boolean; requireFreshIncarnation?: boolean } = {},
 ): Promise<StartBotLiveResult> {
   ensureConfigDir();
   try {
@@ -4560,9 +4567,17 @@ async function ensureBotDaemonStarted(
         appId,
         () => randomBytes(8).toString('hex'),
         () => new Date().toISOString(),
+        undefined,
+        { requireFreshIncarnation: opts.requireFreshIncarnation },
       );
       if (r.ok) {
-        return { ok: true, state: r.state, processName: r.name };
+        return {
+          ok: true,
+          state: r.state,
+          processName: r.name,
+          ...(r.freshIncarnation === true ? { freshIncarnation: true as const } : {}),
+          ...(r.generation !== undefined ? { generation: r.generation } : {}),
+        };
       }
       return {
         ok: false,
@@ -4589,6 +4604,7 @@ async function ensureBotDaemonStarted(
  */
 async function cmdStartBot(argv: string[]): Promise<void> {
   const wantsJson = argv.includes('--json');
+  const requireFreshIncarnation = argv.includes('--require-fresh-incarnation');
   const appId = argv.find(a => !a.startsWith('-'));
   if (!appId) {
     const msg = '用法: botmux start-bot <larkAppId> —— 拉起单个新机器人的 daemon（不重启其它 bot）';
@@ -4597,7 +4613,7 @@ async function cmdStartBot(argv: string[]): Promise<void> {
     process.exit(1);
   }
   ensureConfigDir();
-  const r = await ensureBotDaemonStarted(appId, { quiet: wantsJson });
+  const r = await ensureBotDaemonStarted(appId, { quiet: wantsJson, requireFreshIncarnation });
   if (wantsJson) {
     console.log(JSON.stringify(r, null, 2));
     if (!r.ok) process.exitCode = 1;
@@ -9784,6 +9800,7 @@ const SEND_HELP_BODY = [
  * 普通 flag 跳过，问题照常发成卡片。
  */
 const ASK_HELP_BODY = [
+  '  ask buttons --diff <file>            在独立确认卡中预览 unified diff（UTF-8，最多 128 KiB）；预览不全时先发送全文附件',
   '  ask buttons --questions-file <file>   多题/文本/数值表单，支持预选；一次提交，返回 answers/inputs JSON',
   '  ask buttons --answerer <ou_id>       指定答题人；有管理权限的任务主人也可答（不授予业务批准权）',
   '  ask buttons --answerer-label <text>  指定答题人的显示名（需配合 --answerer，未授权点击时在 toast 中提示）',
@@ -13180,29 +13197,36 @@ function reportCardRenderDiagnostics(diagnostics: CardRenderDiagnostic[]): void 
 
 type SendDiffInput = { files: DiffFile[]; inputBytes?: number; inputName: string };
 
-function readSendDiffFile(path: string): SendDiffInput {
+function readDiffFile(path: string, command: 'send' | 'ask', maxBytes: number) {
   try {
     const fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
     try {
       const stat = fstatSync(fd);
       if (!stat.isFile()) throw new Error('diff 需要普通 UTF-8 文件');
       // Read one sentinel byte beyond the parse budget, never the full file.
-      const buffer = Buffer.alloc(MAX_DIFF_INPUT_BYTES + 1);
+      const buffer = Buffer.alloc(maxBytes + 1);
       let length = 0;
       while (length < buffer.length) {
         const read = readSync(fd, buffer, length, buffer.length - length, length);
         if (read === 0) break;
         length += read;
       }
-      const partial = stat.size > MAX_DIFF_INPUT_BYTES || length > MAX_DIFF_INPUT_BYTES;
-      const prefix = buffer.subarray(0, Math.min(length, MAX_DIFF_INPUT_BYTES));
+      const partial = stat.size > maxBytes || length > maxBytes;
+      if (partial && command === 'ask') throw new Error(`--diff 文件不能超过 ${maxBytes / 1024} KiB`);
+      const prefix = buffer.subarray(0, Math.min(length, maxBytes));
       const text = new TextDecoder('utf-8', { fatal: true }).decode(prefix, { stream: partial });
-      return { files: parseUnifiedDiff(text, { allowIncomplete: partial }), inputBytes: Math.max(stat.size, length), inputName: basename(path) };
+      const files = parseUnifiedDiff(text, { allowIncomplete: partial });
+      if (command === 'ask' && !files.some(f => f.added || f.removed || f.notes.length)) throw new Error('--diff 文件缺少变更');
+      return { text, files, inputBytes: Math.max(stat.size, length), inputName: basename(path) };
     } finally { closeSync(fd); }
   } catch (error) {
-    console.error(`botmux send: ${error instanceof Error ? error.message : String(error)}`);
+    console.error(`botmux ${command}: ${error instanceof Error ? error.message : String(error)}`);
     process.exit(2);
   }
+}
+
+function readSendDiffFile(path: string): SendDiffInput {
+  return readDiffFile(path, 'send', MAX_DIFF_INPUT_BYTES);
 }
 
 function buildSendDiffCard(input: SendDiffInput, summary: string): DiffCardResult {
@@ -22436,7 +22460,9 @@ async function postAsk(body: Record<string, unknown>): Promise<import('./core/as
   try {
     // Versioned admission prevents an old daemon silently dropping the
     // respondent restriction on a choice-only request. Never downgrade it.
-    const endpoint = body.timeoutMs === 0 ? '/api/asks/no-deadline-v1'
+    // Older daemons must never present approval buttons without their patch.
+    const endpoint = body.diff !== undefined ? '/api/asks/diff-v1'
+      : body.timeoutMs === 0 ? '/api/asks/no-deadline-v1'
       : body.answererOpenId || (body.questions as import('./core/ask-types.js').AskQuestion[] | undefined)?.some(q => q.input)
       ? '/api/asks/form-v1' : '/api/asks';
     // No client-side timeout — the broker owns finite expiry and explicit
@@ -22625,7 +22651,7 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
   const { findMissingAskEnv, parseAskOptions, parseAskQuestionsFile, parseAskTimeoutSeconds, parseAskMention, parseAskRequestId, parseAskAnswererLabel, AskArgsError } =
     await import('./core/ask-args.js');
   type AskJsonOutput = import('./core/ask-types.js').AskJsonOutput;
-  const { toLegacySelected, isCustomReply } = await import('./core/ask-types.js');
+  const { toLegacySelected, isCustomReply, MAX_ASK_DIFF_BYTES } = await import('./core/ask-types.js');
 
   const missing = findMissingAskEnv(process.env);
   if (missing) {
@@ -22636,6 +22662,11 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     process.exit(2);
   }
 
+  const diff = parseDiffFlag(rest);
+  if (diff.error) {
+    console.error(`botmux ask: ${diff.error}`);
+    process.exit(2);
+  }
   const hasQuestionsFile = rest.some(arg => arg === '--questions-file' || arg.startsWith('--questions-file='));
   const questionsFile = argValue(rest, '--questions-file');
   const answererOpenId = argValue(rest, '--answerer');
@@ -22739,6 +22770,7 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
       ? { questions: [{ prompt, options, multiSelect, ...(disableCustom ? { allowCustom: false } : {}) }] }
       : { options, prompt }),
     timeoutMs,
+    ...(diff.path ? { diff: readDiffFile(diff.path, 'ask', MAX_ASK_DIFF_BYTES).text } : {}),
     // Stable invocation identity: reconnect without posting a second card.
     originKind: 'explicit',
     ...(noWait ? { noWait: true } : {}),

@@ -14,7 +14,7 @@ const liveOrigin = {
 
 describe('daemon IPC session-scoped fallback', () => {
   it('keeps every session-capability ask endpoint behind the same exact aperture', () => {
-    const capabilityRoutes = ['/api/asks', '/api/asks/form-v1', '/api/asks/no-deadline-v1', '/api/asks/cli-resolved'];
+    const capabilityRoutes = ['/api/asks', '/api/asks/form-v1', '/api/asks/no-deadline-v1', '/api/asks/diff-v1', '/api/asks/cli-resolved'];
     for (const path of capabilityRoutes) {
       expect(routeHasNarrowUntrustedAuth('POST', path)).toBe(true);
       for (const method of ['GET', 'PUT', 'PATCH', 'DELETE']) {
@@ -23,7 +23,7 @@ describe('daemon IPC session-scoped fallback', () => {
     }
     for (const path of [
       '/api/asks/form-v1/', '/api/asks/form-v1/answer', '/api/asks/form-v10',
-      '/api/asks/no-deadline-v1/', '/api/asks/no-deadline-v10',
+      '/api/asks/no-deadline-v1/', '/api/asks/no-deadline-v10', '/api/asks/diff-v1/', '/api/asks/diff-v10',
       '/api/asks/answer', '/api/asks/pending',
       '/api/protected-tool-confirmation', '/api/protected-tool-confirmation/',
       '/api/asks/managed/describe', '/api/asks/managed/inspect',

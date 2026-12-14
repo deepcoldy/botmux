@@ -396,11 +396,11 @@ async function publishDelegated(tool: TriggerUserAuthTool, args: PublishTurnIden
   } else if (!identity && tool === 'lark-cli') {
     const home = await resolveLarkCliHomeForTurn(user.credentialOpenId);
     if (home) identity = { tool, mode: 'user-home', home };
-    else if (user.targetOpenId && args.botConfig.larkAppId && args.botConfig.larkAppSecret) {
+    else if (user.targetOpenId && args.botConfig.larkAppId && (args.botConfig.larkAppSecret || args.botConfig.clientAssertion)) {
       // Legacy bot-app OAuth is application-bound: only a target-app token is
       // valid here. A source-app OAuth token is never presented as a target one.
       const token = await resolveUserToken(args.botConfig.larkAppId, args.botConfig.larkAppSecret,
-        normalizeBrand(args.botConfig.brand), user.targetOpenId, undefined, args.botConfig.openApiBaseUrl);
+        normalizeBrand(args.botConfig.brand), user.targetOpenId, undefined, args.botConfig.openApiBaseUrl, args.botConfig.clientAssertion);
       if (token) identity = { tool, appId: args.botConfig.larkAppId, userAccessToken: token };
     }
   }
@@ -1590,7 +1590,7 @@ async function resolveIdentityFor(
       return { tool: 'lark-cli', mode: 'user-home', home };
     }
     // Back-compat: a bot-app OAuth user token already stored server-side.
-    if (!botConfig.larkAppId || !botConfig.larkAppSecret) return null;
+    if (!botConfig.larkAppId || (!botConfig.larkAppSecret && !botConfig.clientAssertion)) return null;
     const token = await resolveUserToken(
       botConfig.larkAppId,
       botConfig.larkAppSecret,
@@ -1598,6 +1598,7 @@ async function resolveIdentityFor(
       senderOpenId,
       undefined,
       botConfig.openApiBaseUrl,
+      botConfig.clientAssertion,
     );
     if (!token) return null;
     // The app id travels with the token: lark-cli refuses a token without it

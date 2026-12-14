@@ -162,7 +162,18 @@ describe('botmux ask — CLI boundary', () => {
     }
   });
 
-  it.each([false, true])('no-deadline CLI uses versioned admission and never downgrades on an old daemon (old: %s)', async oldDaemon => {
+  it('rejects --diff with an incomplete hunk before contacting a daemon', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-ask-invalid-diff-'));
+    tempDirs.push(dir);
+    const path = join(dir, 'bad.diff');
+    writeFileSync(path, '--- a/demo\n+++ b/demo\n@@ -1 +1 @@\n-old\n');
+    const result = await runAsk(dir, ['ask', 'buttons', '--diff=' + path, '--options', 'yes,no', 'Review']);
+    expect(result.status).toBe(2);
+  });
+
+  it.each([
+    [false, false], [false, true], [true, false], [true, true],
+  ])('no-deadline CLI uses versioned admission without downgrade (old: %s, diff: %s)', async (oldDaemon, withDiff) => {
     const dataDir = mkdtempSync(join(tmpdir(), 'botmux-ask-no-deadline-'));
     tempDirs.push(dataDir);
     const requests: Array<{ path: string; body: Record<string, unknown> }> = [];
@@ -183,10 +194,19 @@ describe('botmux ask — CLI boundary', () => {
       writeFileSync(join(registryDir, 'cli_test.json'), JSON.stringify({
         larkAppId: 'cli_test', ipcPort: (server.address() as AddressInfo).port, lastHeartbeat: Date.now(),
       }));
-      const result = await runAsk(dataDir, ['ask', 'buttons', '--timeout', '0', '--options', 'yes,no', '请作答']);
+      const patch = '--- a/demo\n+++ b/demo\n@@ -1 +1 @@\n-old\n+new\n';
+      const path = join(dataDir, 'review.diff');
+      if (withDiff) writeFileSync(path, patch);
+      const args = withDiff ? ['--diff', path, '--no-text-reply'] : [];
+      const result = await runAsk(dataDir, ['ask', 'buttons', ...args, '--timeout', '0', '--options', 'yes,no', '请作答']);
       expect(result.status).toBe(oldDaemon ? 3 : 0);
       expect(requests).toHaveLength(oldDaemon ? 1 : 2);
-      expect(requests.every(request => request.path === '/api/asks/no-deadline-v1' && request.body.timeoutMs === 0)).toBe(true);
+      const endpoint = withDiff ? '/api/asks/diff-v1' : '/api/asks/no-deadline-v1';
+      expect(requests.every(request => request.path === endpoint && request.body.timeoutMs === 0)).toBe(true);
+      if (withDiff) for (const { body } of requests) {
+        expect(body).toMatchObject({ diff: patch, prompt: '请作答', allowTextReply: false });
+        expect(JSON.stringify(body)).not.toContain(path);
+      }
       if (!oldDaemon) {
         expect(requests[1]!.body).toMatchObject({ acknowledge: true, requestId: requests[0]!.body.requestId });
         expect(result.stdout).toBe('yes\n');
