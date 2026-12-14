@@ -19,6 +19,7 @@ Webhook 跨副本幂等以及持久化辅助状态统一保留 GC。
 | 只读集群观测、Prometheus 与 `/__ready` | [`2026-12-03-cluster-observability-and-readiness.md`](design/2026-12-03-cluster-observability-and-readiness.md) |
 | 跨副本 Peer 发现与 Trigger 双向签名转发 | [`2026-12-05-durable-peer-trigger-forwarding.md`](design/2026-12-05-durable-peer-trigger-forwarding.md) |
 | Dashboard 跨副本持久会话与集群级撤销 | [`2026-12-05-durable-dashboard-sessions.md`](design/2026-12-05-durable-dashboard-sessions.md) |
+| 跨副本持久化 Scoped API Token | [`2026-12-08-durable-api-tokens.md`](design/2026-12-08-durable-api-tokens.md) |
 | 跨副本持久化 Webhook 幂等 | [`2026-12-05-durable-webhook-idempotency.md`](design/2026-12-05-durable-webhook-idempotency.md) |
 | 持久化辅助状态统一保留 GC | [`2026-12-05-durable-auxiliary-gc.md`](design/2026-12-05-durable-auxiliary-gc.md) |
 
@@ -182,8 +183,11 @@ readinessProbe:
 
 - **定时任务跨副本防重与排空让渡**：同一任务触发窗口（`occurrenceKey`）通过持久租约与 CAS 防重，确保多副本仅单次执行；排空中的副本主动让渡新窗口，崩溃遗留的可接管租约由健康副本接手（见 [`2026-12-02-durable-schedule-coordination.md`](design/2026-12-02-durable-schedule-coordination.md)）。
 - **Dashboard 跨副本持久会话与集群级撤销**：H5 登录会话写入持久辅助存储，任意副本均可冷启动回水校验；登出或撤销写入集群撤销墓碑，由各副本后台轮询并在有界时间内断开活跃 SSE / 终端连接（见 [`2026-12-05-durable-dashboard-sessions.md`](design/2026-12-05-durable-dashboard-sessions.md)）。
+- **跨副本持久化 Scoped API Token（`botmux token` 与设置页）**：在 `BOTMUX_COORDINATION_MODE=primary` 下，Scoped API Bearer Token（`bmx_tok_...`）自动切换至持久辅助存储（每 token 独立键 `auxiliary::api-token::id::<id>`，仅存 SHA-256 哈希，不存明文），跨副本零延迟校验、存储故障 fail-closed 返回 `503`（不回退本机 `.api-tokens.json` 或 cookie）：
+  - **CLI 用法与前提**：在已配置 `BOTMUX_COORDINATION_MODE=primary` 与 `BOTMUX_COORDINATION_PROVIDER_BIN` 的可信宿主 shell 中执行 `botmux token create --name <名称> [--scopes ...] [--ttl ...]` / `list` / `revoke <tokenId>`，直接读写集群持久存储并在 `revoke` 时广播集群撤销墓碑（若仅撤销成功但跨副本广播失败，可幂等重试 `botmux token revoke <tokenId>` 或在设置页点「重试同步」）。
+  - **滚动升级迁移**：首次切入 `primary` 时自动将本机 `.api-tokens.json` 中尚未迁入的 token 迁移至持久存储，并通过永久 `seen` 台账记录历史 ID，避免已吊销/损坏行被 30 天保留 GC 清理后再次重启时复活旧凭据（详见 [`2026-12-08-durable-api-tokens.md`](design/2026-12-08-durable-api-tokens.md)）。
 - **Webhook 跨副本持久化幂等**：携带幂等键的 Webhook 请求在副本间共享 `in_flight / settled / released` 状态，避免重试落到另一副本导致重复触发（见 [`2026-12-05-durable-webhook-idempotency.md`](design/2026-12-05-durable-webhook-idempotency.md)）。
-- **持久化辅助状态统一保留 GC**：后台由集群租约互斥执行，按公平预算与游标续扫清理过期终端路由、Peer 端点、Trigger 会话归属、Dashboard 会话、Webhook 幂等与副本池历史记录；活跃记录严格保留，损坏记录保留 24 小时取证窗口（见 [`2026-12-05-durable-auxiliary-gc.md`](design/2026-12-05-durable-auxiliary-gc.md)）。
+- **持久化辅助状态统一保留 GC**：后台由集群租约互斥执行，按公平预算与游标续扫清理过期终端路由、Peer 端点、Trigger 会话归属、Dashboard 会话、Scoped API Token（吊销或过期记录保留 30 天）、Webhook 幂等与副本池历史记录；活跃记录严格保留，损坏记录（含损坏的 API Token 行）保留 24 小时取证窗口（见 [`2026-12-05-durable-auxiliary-gc.md`](design/2026-12-05-durable-auxiliary-gc.md)）。
 - **端到端混沌与交接回归套件**：仓库内置 `test/durable-cluster-chaos.test.ts`，在单进程内确定性覆盖多副本认领、排空交接、崩溃恢复、定时防重、观测指标与 GC 闭环，可通过 `bun test test/durable-cluster-chaos.test.ts` 或 `bun run vitest run test/durable-cluster-chaos.test.ts` 运行。
 
 ## 跨副本 Trigger 转发（可选）
