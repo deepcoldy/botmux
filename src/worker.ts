@@ -673,7 +673,7 @@ import type { AskQuestion, AskResult } from './core/ask-types.js';
 import { traexQuestionFlowVisible, traexPendingAsyncQuestionCount, traexPendingAsyncQuestionVisible, parseTraexQuestionPage, traexQuestionSignature, traexQuestionState, type TraexQuestionPage } from './utils/traex-question-page.js';
 import { antigravityBlockingPageTail } from './utils/antigravity-blocking-page.js';
 import { cocoEventsPathForSession, drainCocoEvents, findCocoSessionByPid, resolveCocoSpawnTranscript } from './services/coco-transcript.js';
-import { doubaoTrajectoryPathForSession, doubaoLiveUser } from './services/doubao-transcript.js';
+import { doubaoTrajectoryPathForSession, doubaoLiveUser, stripDoubaoExportToolStatus } from './services/doubao-transcript.js';
 import { commitDoubaoExportMode, doubaoExportOwnsTerminals, DoubaoExportRecovery, exportDoubaoSession, type DoubaoRecoveryView } from './services/doubao-export-recovery.js';
 import { currentHermesStateOffset, drainHermesStateDb, resolveHermesStateDbPath, restoreFilteredHermesUserEvents } from './services/hermes-transcript.js';
 import { filterHermesEventsForBotmuxSession } from './services/hermes-session-filter.js';
@@ -17534,7 +17534,21 @@ const codexBridgeQueue = new CodexBridgeQueue(Date.now, notifyTerminalTurnStarte
 // the same thinking channel as Claude's transcript attribution. The observer
 // is inert for bridges without 'cot' events. Local (adopt) turns are skipped for the same reason as
 // Claude's: no Lark turn to anchor the bubble to.
+// Tool calls the Doubao trajectory attributed to each turn, by call id. An
+// export-recovered answer carries one status paragraph per call in front of
+// the final text (#5225); this count is what lets settleDoubaoExportTurn strip
+// exactly those. Memory only: after a worker restart the count is gone and the
+// export answer is forwarded as before.
+const doubaoTurnToolCallIds = new WeakMap<CodexPendingTurn, Set<string>>();
 codexBridgeQueue.setCotObserver((entries, turn) => {
+  if (lastInitConfig?.cliId === 'doubao') {
+    for (const entry of entries) {
+      if (entry?.kind !== 'tool_call' || typeof entry.id !== 'string' || !entry.id) continue;
+      let ids = doubaoTurnToolCallIds.get(turn);
+      if (!ids) doubaoTurnToolCallIds.set(turn, ids = new Set());
+      ids.add(entry.id);
+    }
+  }
   if (turn.isLocal) return;
   observeCotEntries(entries, turn);
 });
@@ -24391,6 +24405,7 @@ function expireDoubaoExportTurn(turn: CodexPendingTurn): boolean {
 }
 
 function settleDoubaoExportTurn(turn: CodexPendingTurn, answer: string | undefined): void {
+  if (answer !== undefined) answer = stripDoubaoExportToolStatus(answer, doubaoTurnToolCallIds.get(turn)?.size ?? 0);
   turn.finalText = answer ?? '';
   if (answer === undefined) {
     turn.terminalStatus = 'ambiguous';

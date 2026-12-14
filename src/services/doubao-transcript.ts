@@ -481,6 +481,29 @@ export function doubaoExportAnswer(frontier: DoubaoExportFrontier, exported: unk
   return typeof response === 'string' && response.trim() ? response : undefined;
 }
 
+/** One status paragraph Doubao writes into an export `response` per tool call
+ *  (`已使用相关工具`, `已阅读内容: …`, `正在阅读内容: …`): a single line that
+ *  opens with 已 or 正在. */
+const DOUBAO_EXPORT_TOOL_STATUS_RE = /^(?:已|正在)[^\n]{1,500}$/u;
+
+/** Doubao CLI 2.39/2.40 `--export` joins one status paragraph per tool call of
+ *  the turn in front of the final answer, separated by blank lines (#5225).
+ *  Remove exactly `toolCalls` leading paragraphs, the number of tool calls the
+ *  trajectory attributed to this turn. Every removed paragraph must look like a
+ *  status line and the answer after them must be non-empty; otherwise the
+ *  response is returned unchanged, so an unknown format or a CLI version that
+ *  no longer writes these lines never loses answer text. */
+export function stripDoubaoExportToolStatus(response: string, toolCalls: number): string {
+  if (!Number.isSafeInteger(toolCalls) || toolCalls <= 0) return response;
+  let rest = response;
+  for (let i = 0; i < toolCalls; i++) {
+    const cut = rest.indexOf('\n\n');
+    if (cut < 0 || !DOUBAO_EXPORT_TOOL_STATUS_RE.test(rest.slice(0, cut))) return response;
+    rest = rest.slice(cut + 2).replace(/^\n+/, '');
+  }
+  return rest.trim() ? rest : response;
+}
+
 /** One parsed trajectory row: a bridge event, or the whitespace-normalised
  *  text of a `role:user` row (a request boundary, never emitted itself). */
 interface ParsedTrajectoryEvent {
