@@ -6,6 +6,7 @@ import type { Session } from '../src/types.js';
 
 vi.mock('../src/im/lark/client.js', () => ({
   sendUserMessage: vi.fn(async () => 'om_private'),
+  sendMessage: vi.fn(async () => 'om_group_result'),
   replyMessage: vi.fn(async () => 'om_notice'),
 }));
 
@@ -124,6 +125,47 @@ describe('private delivery with the existing group session', () => {
 });
 
 describe('durable private output', () => {
+  it('delivers a scheduled result to all selected users without borrowing a human sender', async () => {
+    const s = session();
+    const turnId = 'schedule:abcdef12:00000000-0000-4000-8000-000000000001';
+    s.scheduledRun = { taskId: 'abcdef12', runId: 'run-a', turnId,
+      resultDelivery: { users: ['ou_first', 'ou_second'], chats: [] } } as any;
+    const client = await import('../src/im/lark/client.js');
+    const id = await sendPrivateReply(s, turnId, 'scheduled answer', 'text', 'result-a');
+    expect(id).toBeTruthy();
+    expect(sendUserMessage).toHaveBeenCalledWith(APP, 'ou_first', 'scheduled answer', 'text', expect.any(String), undefined, expect.any(Object));
+    expect(sendUserMessage).toHaveBeenCalledWith(APP, 'ou_second', 'scheduled answer', 'text', expect.any(String), undefined, expect.any(Object));
+    expect((client as any).sendMessage).not.toHaveBeenCalled();
+    expect(replyMessage).not.toHaveBeenCalled();
+    expect(await sendPrivateReply(s, 'turn_a', 'human answer')).toBeUndefined();
+  });
+
+  it('retries only failed scheduled destinations and keeps completed receipts across restart', async () => {
+    const s = session();
+    const turnId = 'schedule:abcdef12:00000000-0000-4000-8000-000000000002';
+    s.scheduledRun = { taskId: 'abcdef12', runId: 'run-b', turnId,
+      resultDelivery: { users: ['ou_first', 'ou_second'], chats: [] } } as any;
+    vi.mocked(sendUserMessage).mockImplementation(async (_app, user) => {
+      if (user === 'ou_second') throw Object.assign(new Error('rejected'), { response: { status: 400, data: { code: 230099 } } });
+      return 'om_first';
+    });
+    await expect(sendPrivateReply(s, turnId, 'answer', 'text', 'result-b')).rejects.toThrow();
+    vi.mocked(sendUserMessage).mockResolvedValue('om_second');
+    expect(await sendPrivateReply(structuredClone(s), turnId, 'answer', 'text', 'result-b')).toBeTruthy();
+    expect(vi.mocked(sendUserMessage).mock.calls.filter(call => call[1] === 'ou_first')).toHaveLength(1);
+    expect(vi.mocked(sendUserMessage).mock.calls.filter(call => call[1] === 'ou_second')).toHaveLength(2);
+  });
+
+  it('never falls back to the source group when scheduled private delivery fails', async () => {
+    const s = session();
+    const turnId = 'schedule:abcdef12:00000000-0000-4000-8000-000000000003';
+    s.scheduledRun = { taskId: 'abcdef12', runId: 'run-c', turnId,
+      resultDelivery: { users: ['ou_target'], chats: [] } } as any;
+    vi.mocked(sendUserMessage).mockRejectedValue(new Error('timeout'));
+    await expect(sendPrivateReply(s, turnId, 'private answer', 'text', 'result-c')).rejects.toThrow();
+    expect(replyMessage).not.toHaveBeenCalled();
+  });
+
   it('uses the original requester even after the per-turn projection is removed', async () => {
     writeRoleReplyPrivately(APP, GROUP, true);
     const s = session(); delete s.replyTargets;

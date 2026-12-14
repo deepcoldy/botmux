@@ -1985,6 +1985,58 @@ describe('/botconfig defaultWorkingDirAutoWorktreeNotify boolean (#4961)', () =>
   });
 });
 
+describe('/botconfig qoderPermissionMode text entry keeps canonical mixed-case values', () => {
+  it('persists acceptEdits/dontAsk and snake aliases instead of lowercasing them away', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-qoder-enum-'));
+    const configPath = join(dir, 'bots.json');
+    process.env.BOTS_CONFIG = configPath;
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: 'app-1',
+      larkAppSecret: 'secret-1',
+      cliId: 'qodercli',
+      allowedUsers: ['ou_sender'],
+    }]));
+    const bot = {
+      botName: 'Qoder',
+      config: {
+        larkAppId: 'app-1',
+        larkAppSecret: 'secret-1',
+        cliId: 'qodercli' as const,
+        allowedUsers: ['ou_sender'],
+      },
+      resolvedAllowedUsers: ['ou_sender'],
+    };
+    vi.mocked(getBot).mockReturnValue(bot as any);
+    const deps = makeDeps();
+    const run = (content: string) => handleCommand(
+      '/botconfig', ROOT_ID, makeLarkMessage(content, { senderId: 'ou_sender' }), deps, 'app-1',
+    );
+    const stored = () => JSON.parse(readFileSync(configPath, 'utf-8'))[0];
+
+    try {
+      await run('/botconfig set qoderPermissionMode acceptEdits');
+      expect(stored().qoderPermissionMode).toBe('acceptEdits');
+      expect(bot.config.qoderPermissionMode).toBe('acceptEdits');
+
+      await run('/botconfig set qoderPermissionMode dontAsk');
+      expect(stored().qoderPermissionMode).toBe('dontAsk');
+
+      // Ergonomic snake_case alias normalizes to the canonical camelCase value.
+      await run('/botconfig set qoderPermissionMode accept_edits');
+      expect(stored().qoderPermissionMode).toBe('acceptEdits');
+
+      // A genuinely invalid value is rejected and leaves the last good value intact.
+      vi.mocked(deps.sessionReply).mockClear();
+      await run('/botconfig set qoderPermissionMode acceptEdit');
+      expect(stored().qoderPermissionMode).toBe('acceptEdits');
+    } finally {
+      delete process.env.BOTS_CONFIG;
+      rmSync(dir, { recursive: true, force: true });
+      vi.mocked(getBot).mockImplementation(defaultGetBot as any);
+    }
+  });
+});
+
 describe('/botconfig canTalkDaemonCommands uses the field parser (not the passthrough one)', () => {
   it('persists daemon commands via the text command path', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-botconfig-ctdc-'));

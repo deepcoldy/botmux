@@ -18,6 +18,7 @@ export interface ScheduleChildOneShotRequest {
   larkAppId?: string;
   executionPosition?: ScheduleExecutionPosition;
   deliver?: 'origin' | 'local' | 'new-topic';
+  resultDelivery?: unknown;
   followActive?: boolean;
   topicTitle?: string;
   calendar?: string | null;
@@ -83,6 +84,9 @@ export function validateScheduleChildOneShot(input: {
     || task.calendarDayType !== undefined
     || task.untilDone !== undefined
     || task.notify !== undefined) {
+    return { ok: false, error: 'schedule_child_one_shot_scope_invalid' };
+  }
+  if (task.resultDelivery !== undefined) {
     return { ok: false, error: 'schedule_child_one_shot_scope_invalid' };
   }
   if (input.parsed.kind !== 'once' || typeof input.parsed.runAt !== 'string') {

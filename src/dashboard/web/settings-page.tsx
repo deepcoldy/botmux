@@ -380,7 +380,7 @@ export function parseSettings(s: any): DashboardSettings {
       ? s.executionConcurrency as import('../../core/execution-capacity-policy.js').ExecutionConcurrencyConfig : null,
     promptCache: readPromptCacheConfig(s?.promptCache) ?? null,
     providerRecovery: readProviderRecoveryConfig(s?.providerRecovery) ?? null,
-    multiTopic: { enabled: s?.multiTopic?.enabled !== false, taskTreeCard: s?.multiTopic?.taskTreeCard === true },
+    multiTopic: { enabled: s?.multiTopic?.enabled === true, taskTreeCard: s?.multiTopic?.taskTreeCard === true },
     taskRouting: {
       ...s?.taskRouting,
       enabled: s?.taskRouting?.enabled === true,

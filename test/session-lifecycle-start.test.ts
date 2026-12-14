@@ -8117,6 +8117,45 @@ describe('Codex App clean-input feature gate', () => {
     }));
   });
 
+  it('derives Qoder images from attachments before staging an attachments-only retry into the activation tail', () => {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'qodercli' }));
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker, initialStartPending: true, hasHistory: true });
+    Object.assign(ds.session, {
+      cliId: 'qodercli',
+      queuedActivationPending: true,
+      queuedActivationToken: 'opening-token-qoder',
+      queuedActivationInput: { content: 'OPENING_Q' },
+      queuedActivationTurnId: 'turn-opening-q',
+    });
+    const image = { type: 'image' as const, path: '/tmp/attach-only.png', name: 'attach-only.png', resourceKey: 'k' };
+
+    // An attachments-only retry (the shape retry_last_task//retry now send)
+    // must derive localImages at staging time so the durable tail keeps them.
+    expect(sendWorkerInput(ds, {
+      content: 'attachments only',
+      attachments: [image],
+    }, 'turn-qoder-tail')).toBe(true);
+    expect(worker.send).not.toHaveBeenCalled();
+    expect(ds.session.queuedActivationTail?.[0]?.cliInput.localImages).toEqual(['/tmp/attach-only.png']);
+
+    // Promote after the opening ACK: the promoted worker IPC must carry the path.
+    Object.assign(ds.session, {
+      queuedActivationPending: undefined,
+      queuedActivationToken: undefined,
+      queuedActivationInput: undefined,
+      queuedActivationTurnId: undefined,
+      queuedActivationDispatchAttempt: undefined,
+      queuedActivationResume: undefined,
+    });
+    expect(promoteQueuedActivationTail(ds)).toBe(true);
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'message',
+      turnId: 'turn-qoder-tail',
+      localImages: ['/tmp/attach-only.png'],
+    }));
+  });
+
   it('retries the exact pre-init activation sidecar after the live gate flips off', () => {
     let cleanInputEnabled = true;
     vi.mocked(getBot).mockImplementation(() => defaultBot({

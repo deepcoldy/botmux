@@ -321,6 +321,15 @@ export async function shutdownPluginSupervisor(): Promise<void> {
       assertComplete();
       return;
     }
+    // The owner state read can observe the exited host's PID cleared after the
+    // birth identity was read. That mismatch is safe to accept only when the
+    // process is gone and durable cleanup has already completed.
+    if (error instanceof Error
+      && error.message === `plugin_supervisor_identity_mismatch:${result.pid}`
+      && supervisorProcessExited(result.pid)
+      && durableStateComplete()) {
+      return;
+    }
     throw error;
   }
   if (!signalAttestedFleetProcess({ pid: result.pid, processStart }, 'SIGTERM')) {

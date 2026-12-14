@@ -61,6 +61,17 @@ If the server and you are in different time zones (say the host is overseas and 
 
 The exception is an explicit date-time: `2026-12-01T10:00` without an offset is read in the host time zone, not this setting. To pin a zone, include the offset, e.g. `2026-12-01T10:00+08:00`.
 
+## Send to group chats or people
+
+In the Dashboard, choose the destination before binding a group chat. Group chats keep their existing placement options. For people, enter up to 20 comma-separated Lark emails or user IDs for the selected bot; no group binding is required. Each occurrence runs once and sends the same result privately to every recipient. Group chats and people are mutually exclusive.
+
+Personal delivery supports a direct message (default), a new private topic per run, or one dedicated task topic per recipient. Topic replies stay in that topic. Execution uses the task’s own context and identity, without reading recipients’ ordinary private conversations. Confirmed deliveries are skipped on retries.
+
+```bash
+botmux schedule add "every 2h" "Check services" --result-users user@example.com --result-position task --topic-title "Service checks"
+botmux schedule update <id> --result-users user@example.com --result-position new-topic --result-topic-title "Daily report"
+```
+
 ## Where results go: execution position
 
 **By default a task runs at the chat's top level**, even if you created it inside a topic. It does not automatically return to that topic. To change that, pick one of these:
@@ -224,6 +235,24 @@ Like the [Bash precondition](#bash-precondition), these two are only available o
 - Each group calls the model independently, and a failure in one group doesn't stop the others; model usage grows with the number of groups.
 - The Bash precondition runs once per schedule, and its result applies to every group.
 - With the execution position set to **Dedicated topic for this task** or to a specific existing topic, only one group can be bound.
+
+## Send results to specific chats via CLI
+
+The CLI also supports `--result-chats` to deliver results to one or more chats instead of the execution conversation's default reply. The task still runs in the chat bound with `--chat-id` (same context and working directory), but the result goes only to the chats listed in `--result-chats`. `--result-chats` and `--result-users` are mutually exclusive. The Dashboard's **Send to** choice is also a strict group/people radio with no mixed targets.
+
+```bash
+# Run in oc_execution; deliver the result only to oc_team and oc_reports
+botmux schedule add "0 9 * * *" "Generate a daily report" --chat-id oc_execution \
+  --result-chats oc_team,oc_reports
+
+# update replaces the whole result selection; clear it to restore default delivery
+botmux schedule update <task-id> --result-chats oc_team
+botmux schedule update <task-id> --no-result-delivery
+```
+
+Chat IDs start with `oc_`. Users may be emails, `ou_` IDs from the task's bot app, or resolvable `on_` IDs. Each run resolves and freezes its destinations; a user that cannot be resolved fails the run instead of being forwarded to an unselected chat. Both flags replace the entire result selection on update, so pass every target you want to keep.
+
+Each run freezes its recipients and placement, so edits affect subsequent runs. Retries skip destinations with durable success receipts. Silent tasks still send only when the model calls `botmux send`. Legacy tasks that stored both users and chats remain readable, but they must be re-saved with one destination type in the Dashboard before they run.
 
 ## Per-task model
 

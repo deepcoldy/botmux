@@ -50,14 +50,15 @@ describe('config-store', () => {
     const dispose = registerAwaySummaryFocusRevocationHandler(appId => { events.push(`notify:${appId}`); });
     try {
       await expect(rmwBotEntry('a1', entry => {
-        delete entry.replyCardRecap;
+        // Default-ON semantics: off persists an explicit false.
+        entry.replyCardRecap = false;
         return { write: true, result: null };
       }, {
         path: cfg,
         onCommitted: () => { events.push('hook'); throw new Error('fixture hook failure'); },
       })).rejects.toThrow('fixture hook failure');
       expect(events).toEqual(['notify:a1', 'hook']);
-      expect((await readRawConfig(cfg))[0]).not.toHaveProperty('replyCardRecap');
+      expect((await readRawConfig(cfg))[0].replyCardRecap).toBe(false);
     } finally { dispose(); }
   });
 

@@ -36,6 +36,9 @@ import {
   qoderResumeTargetExists,
 } from '../../services/qoder-sessions.js';
 import { QoderAcpSession, type QoderAcpObservedState } from '../../services/qoder-acp.js';
+import {
+  resolveQoderPermissionModeForLaunch,
+} from '../../services/qoder-permission-mode.js';
 import type { CliAdapter, CliModelDetectionOptions } from './types.js';
 
 const DEFAULT_QODER_FORK_TIMEOUT_MS = 15_000;
@@ -549,6 +552,8 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
       qoderReasoningEffort,
       reasoningEffortOptional,
       disableCliBypass,
+      qoderPermissionMode,
+      workflowNodeSession,
       turnTimeoutMs,
       forkSession,
       skillPluginDir,
@@ -611,7 +616,12 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
         args.push('--effort', launchEffort);
         if (reasoningEffortOptional === true) args.push('--effort-optional');
       }
-      args.push('--permission-mode', disableCliBypass ? 'default' : 'yolo');
+      const effectivePermissionMode = resolveQoderPermissionModeForLaunch({
+        raw: qoderPermissionMode,
+        disableCliBypass,
+        workflowNodeSession,
+      });
+      args.push('--permission-mode', effectivePermissionMode);
       if (turnTimeoutMs && turnTimeoutMs > 0) args.push('--turn-timeout-ms', String(turnTimeoutMs));
       if (promptInjection !== 'none') {
         const systemPrompt = buildBotmuxSystemPromptText({
@@ -694,6 +704,25 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
         undefined,
         undefined,
         context?.dispatchAttempt,
+        undefined,
+        context?.localImages,
+      );
+    },
+    writeStructuredInput(pty, content, structuredInput, context) {
+      const localImages = context?.localImages?.length
+        ? context.localImages
+        : structuredInput.localImages?.map(image => image.path);
+      return writeRunnerInput(
+        pty,
+        '::botmux-qodercli:',
+        content,
+        undefined,
+        context?.turnId,
+        undefined,
+        undefined,
+        context?.dispatchAttempt,
+        undefined,
+        localImages,
       );
     },
     runnerFramedInput: true,

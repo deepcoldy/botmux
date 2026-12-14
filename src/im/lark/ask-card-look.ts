@@ -207,12 +207,20 @@ export function formatAskDeadline(deadlineAt: number, locale: Locale, createdAt?
   }).format(deadlineAt);
 }
 
-/** Who may answer: plain footer text, or a designated answerer's mention (kept out of the grey font). */
-function answerable(ask: Pick<PendingAsk, 'answererOpenId' | 'ownerAnswererOpenId' | 'originKind'>, locale: Locale): { text: string } | { mention: string } {
+/** Who may answer: plain footer text, or a designated answerer's mention/person tag (kept out of the grey font).
+ *  When `mentionedOpenId === answererOpenId`, the top of the card already holds `<at id=...>`, so the footer
+ *  renders a non-notifying `<person>` tag instead to avoid double-mentioning the same user. */
+function answerable(
+  ask: Pick<PendingAsk, 'answererOpenId' | 'ownerAnswererOpenId' | 'originKind' | 'mentionedOpenId'>,
+  locale: Locale,
+): { text: string } | { mention: string } {
   if (!ask.answererOpenId) return { text: t('card.ask.footer.talk_members', undefined, locale) };
   // XPI can resolve this id from union_id in another app. It is valid for the broker's callback
   // authorization, but embedding it as an at resource can make Lark reject the card with 230099.
   if (ask.originKind?.startsWith('host_cross_principal_')) return { text: t('card.ask.footer.designated', undefined, locale) };
+  if (ask.mentionedOpenId && ask.mentionedOpenId === ask.answererOpenId && /^ou_[A-Za-z0-9_-]+$/.test(ask.answererOpenId)) {
+    return { mention: `<person id='${ask.answererOpenId}' show_name=true show_avatar=false style='normal'></person>` };
+  }
   return { mention: `<at id=${ask.answererOpenId}></at>` };
 }
 
@@ -222,7 +230,7 @@ export function askFooter(first: string, extraLines: string[] = []): El {
 }
 
 /** 「截止 … · 本群可对话成员可答」, or 「截止 … · @someone 可答」 for a designated answerer. */
-export function deadlineLine(ask: Pick<PendingAsk, 'deadlineAt' | 'createdAt' | 'answererOpenId' | 'ownerAnswererOpenId' | 'originKind'>, locale: Locale): string {
+export function deadlineLine(ask: Pick<PendingAsk, 'deadlineAt' | 'createdAt' | 'answererOpenId' | 'ownerAnswererOpenId' | 'originKind' | 'mentionedOpenId'>, locale: Locale): string {
   const who = answerable(ask, locale);
   const line = 'text' in who ? grey(`${deadlineText(ask, locale)} · ${who.text}`)
     : `${grey(`${deadlineText(ask, locale)} · `)}${who.mention}${grey(t('card.ask.footer.may_answer', undefined, locale))}`;
@@ -337,6 +345,7 @@ export function buildAskChoiceBody(ask: PendingAsk, options: AskBodyOptions): { 
 
 /** Footer hint for an unsettled Ask, if it has one: how to answer in text instead of on the card. */
 export function askReplyHint(ask: PendingAsk, locale: Locale): string | undefined {
+  if (ask.allowTextReply === false) return undefined;
   if (ask.deliveryTarget) return t('card.ask.document_reply_hint', undefined, locale);
   if (isNativeAsyncAskOrigin(ask.originKind)) return t('card.ask.async_reply_hint', undefined, locale);
   const presentation = askPresentation(ask);

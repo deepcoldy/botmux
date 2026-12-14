@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { normalizeScheduleResultDelivery, type ScheduleResultDelivery } from '../core/schedule-result-targets.js';
 import { normalizeCalendarBinding, normalizeCalendarDayType } from '../services/work-calendar.js';
 import {
   DEFAULT_MESSAGE_TRIGGER_MAX_PER_HOUR,
@@ -23,6 +24,10 @@ export const SCHEDULE_UPDATE_USAGE = [
   '  --calendar <名称|none>      改绑工作日历；none 解绑',
   '  --calendar-day-type <类型>  workday 仅工作日 / restday 仅休息日',
   '  --silent / --no-silent      开启/关闭静默执行：不发「执行中」提示，模型判断是否 botmux send 报警',
+  '  --result-users ID,EMAIL,... / --result-chats CHAT,...  替换全部结果接收目标，用户与群聊二选一，各自可多选',
+  '  --result-position direct|new-topic|task  私聊直接发送、每次新话题或本任务专属话题（与 --result-users 一起使用）',
+  '  --result-topic-title TITLE  私聊话题标题（与 --result-users 一起使用）',
+  '  --no-result-delivery        清除显式投递；个人任务切回群聊时请在 Dashboard 选择群聊',
   '消息触发（指定机器人在群里 @ 本 Bot 时立即执行一次，按任务创建人的身份运行）:',
   '  --on-message-from <ID,...>  允许触发的机器人：open_id(ou_)、union_id(on_) 或 app_id(cli_)，逗号分隔；重复设置即整体替换',
   '  --trigger-chat-id <CHAT>    监听的群，默认任务所在群（必须是任务自己的群）',
@@ -62,14 +67,15 @@ export interface ScheduleUpdateInput {
   calendar?: string | null;
   calendarDayType?: 'workday' | 'restday';
   silent?: boolean;
+  resultDelivery?: ScheduleResultDelivery | null;
   /** Set (object) or clear (null) the message trigger. */
   messageTrigger?: MessageTriggerInput | null;
 }
 
 const UPDATE_FLAGS = ['--schedule', '--prompt', '--prompt-file', '--lark-app-id', '--calendar', '--calendar-day-type',
-  '--on-message-from', '--trigger-chat-id', '--max-per-hour', '--max-per-day', '--trigger-include', '--trigger-exclude'];
+  '--on-message-from', '--trigger-chat-id', '--max-per-hour', '--max-per-day', '--trigger-include', '--trigger-exclude', '--result-users', '--result-chats', '--result-position', '--result-topic-title'];
 /** Boolean switches: no value, at most one of each, and never both at once. */
-const UPDATE_SWITCHES = ['--silent', '--no-silent', '--no-message-trigger'] as const;
+const UPDATE_SWITCHES = ['--silent', '--no-silent', '--no-message-trigger', '--no-result-delivery'] as const;
 
 export interface MessageTriggerFlagValues {
   onMessageFrom?: string;
@@ -193,8 +199,26 @@ export function readScheduleUpdate(
     messageTriggerFlagValues(flag => values.get(flag)),
     switches.has('--no-message-trigger'),
   );
+  const hasResultDelivery = values.has('--result-users') || values.has('--result-chats');
+  if (hasResultDelivery && switches.has('--no-result-delivery')) throw new ScheduleUpdateUsageError('结果收件人与 --no-result-delivery 不能同时使用');
+  const resultPosition = values.get('--result-position');
+  if ((resultPosition !== undefined || values.has('--result-topic-title')) && !values.has('--result-users')) {
+    throw new ScheduleUpdateUsageError('--result-position / --result-topic-title 需要 --result-users');
+  }
+  if (resultPosition !== undefined && !['direct', 'new-topic', 'task'].includes(resultPosition)) {
+    throw new ScheduleUpdateUsageError('--result-position 只接受 direct、new-topic、task');
+  }
+  let resultDelivery: ScheduleResultDelivery | null | undefined;
+  try {
+    if (hasResultDelivery) resultDelivery = normalizeScheduleResultDelivery({
+      users: values.get('--result-users')?.split(',') ?? [], chats: values.get('--result-chats')?.split(',') ?? [],
+      ...(resultPosition !== undefined ? { position: resultPosition === 'direct' ? 'top-level' : resultPosition } : {}),
+      ...(values.has('--result-topic-title') ? { topicTitle: values.get('--result-topic-title') } : {}),
+    });
+    else if (switches.has('--no-result-delivery')) resultDelivery = null;
+  } catch { throw new ScheduleUpdateUsageError('结果收件人需为飞书邮箱、ou_/on_ 用户 ID 或 oc_ 群 ID'); }
   if (!['--schedule', '--prompt', '--prompt-file', '--calendar', '--calendar-day-type'].some(flag => values.has(flag))
-    && !switches.has('--silent') && !switches.has('--no-silent') && messageTrigger === undefined) {
+    && !switches.has('--silent') && !switches.has('--no-silent') && messageTrigger === undefined && resultDelivery === undefined) {
     throw new ScheduleUpdateUsageError('没有要修改的字段');
   }
   const schedule = values.get('--schedule')?.trim();
@@ -226,6 +250,7 @@ export function readScheduleUpdate(
     ...(calendarDayType ? { calendarDayType } : {}),
     ...(switches.has('--silent') || switches.has('--no-silent') ? { silent: switches.has('--silent') } : {}),
     ...(messageTrigger !== undefined ? { messageTrigger } : {}),
+    ...(resultDelivery !== undefined ? { resultDelivery } : {}),
   };
 }
 

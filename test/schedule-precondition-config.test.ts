@@ -244,6 +244,30 @@ describe('trusted schedule precondition configuration', () => {
     expect(events.filter(event => event.type === 'schedule.updated')).toEqual([]);
   });
 
+  it('restores the whole route-derived cluster when a private resultDelivery update fails rebind', () => {
+    const created = createTaskWithOptionalPrecondition(createParams('route rollback'), APP_ID, 'printf 1');
+    const before = getTask(created.id, APP_ID)!;
+    const path = schedulePreconditionPath(APP_ID, created.id);
+    __setScheduleStoreBeforeRenameTestHook(() => {
+      __setScheduleStoreBeforeRenameTestHook(undefined);
+      rmSync(path, { force: true });
+    });
+    try {
+      expect(() => updateTaskWithOptionalPrecondition(created.id, {
+        resultDelivery: { users: ['ou_new'], chats: [], position: 'task' },
+      }, APP_ID, 'printf 0')).toThrow('staged protected record is missing');
+    } finally {
+      __setScheduleStoreBeforeRenameTestHook(undefined);
+    }
+    const after = getTask(created.id, APP_ID)!;
+    expect(after.chatId).toBe(before.chatId);
+    expect(after.chatIds).toEqual(before.chatIds);
+    expect(after.executionPosition).toBe(before.executionPosition);
+    expect(after.scope).toBe(before.scope);
+    expect(after.topicTitle).toBe(before.topicTitle);
+    expect(after.resultDelivery).toBeUndefined();
+  });
+
   it('creates, rebinds, replaces, and explicitly clears a protected script', () => {
     const created = createTaskWithOptionalPrecondition(
       createParams(),

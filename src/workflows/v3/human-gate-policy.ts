@@ -4,6 +4,7 @@ import { isInboundMessageTurnId } from '../../core/workflow-event-turn.js';
 import { authorizeScheduledTurn, parseScheduledTurnId } from '../../core/scheduled-turn-provenance.js';
 import { isAutoCompletedSchedule } from '../../services/schedule-until-done.js';
 import type { ScheduledTask } from '../../types.js';
+import type { ScheduleExecutionSession } from '../../core/schedule-execution-target.js';
 import type { V3WorkflowGateApproval, V3WorkflowGateOrigin } from './event-contract.js';
 import type { RunChatBinding } from './grill-state.js';
 import type { StoredEvent } from './journal.js';
@@ -34,6 +35,7 @@ export function workflowGateApproval(
 export interface WorkflowGateActorDeps {
   canOperate: (larkAppId: string, chatId: string, ownerOpenId: string) => boolean;
   loadScheduledTask: (larkAppId: string, taskId: string) => ScheduledTask | undefined;
+  loadExecutionSession?: (sessionId: string) => ScheduleExecutionSession | undefined;
 }
 
 /** Production live-authority check for every automatic gate decision. */
@@ -54,6 +56,7 @@ export function authorizeWorkflowGateActor(
     loadTask: () => task,
     sessionLarkAppId: approval.larkAppId,
     sessionChatId: approval.chatId,
+    executionSession: approval.sessionId ? deps.loadExecutionSession?.(approval.sessionId) : undefined,
     // Use the same registry predicate as card/chat authorization. In particular
     // resolvedBlockedUsers must veto before the open-Bot fallback.
     isOwnerAllowed: (appId, owner) => deps.canOperate(appId, approval.chatId, owner),

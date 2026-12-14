@@ -536,6 +536,8 @@ function registerAskInternal(input: CreateAskInput, hostManaged: boolean, signal
       sessionId: input.sessionId,
       chatType: input.chatType,
       answererOpenId: input.answererOpenId,
+      ...(input.answererLabel !== undefined ? { answererLabel: input.answererLabel } : {}),
+      ...(input.allowTextReply !== undefined ? { allowTextReply: input.allowTextReply } : {}),
       mentionedOpenId: input.mentionedOpenId,
       deliveryTarget: input.deliveryTarget ? { ...input.deliveryTarget } : undefined,
       literalPrompt: input.literalPrompt,
@@ -619,6 +621,8 @@ function sameIdentity(ask: InternalPending, input: CreateAskInput): boolean {
     (ask.timeoutMs === 0) === (input.timeoutMs === 0) &&
     ask.literalPrompt === input.literalPrompt &&
     ask.answererOpenId === input.answererOpenId &&
+    ask.answererLabel === input.answererLabel &&
+    (ask.allowTextReply !== false) === (input.allowTextReply !== false) &&
     JSON.stringify(ask.deliveryTarget) === JSON.stringify(input.deliveryTarget) &&
     JSON.stringify(ask.nativeGatewayOrigin) === JSON.stringify(input.nativeGatewayOrigin) &&
     isHookPermissionAsk(ask) === isHookPermissionAsk(input) &&
@@ -726,9 +730,12 @@ function sendCardForAsk(ask: InternalPending): void {
         logger.warn?.(
           `ask-broker: ${ask.askId} card dispatch failed (${retryable ? 'transient, retries exhausted' : 'not retryable'}): ${msg}`,
         );
+        const dispatchCode = err instanceof AskDispatchError && err.code === 'click_only_card_not_interactive'
+          ? 'click_only_card_not_interactive'
+          : 'card_delivery_failed';
         settle(ask.askId, {
           kind: 'invalidated', reason: `card dispatch failed: ${msg}`,
-          failureCode: 'card_delivery_failed',
+          failureCode: dispatchCode,
           selected: null, by: null, comment: null, timedOut: false,
         });
         return;
@@ -856,6 +863,8 @@ function persistFromInternal(ask: InternalPending, strict = false): void {
     sessionId: ask.sessionId,
     chatType: ask.chatType,
     answererOpenId: ask.answererOpenId,
+    ...(ask.answererLabel !== undefined ? { answererLabel: ask.answererLabel } : {}),
+    ...(ask.allowTextReply !== undefined ? { allowTextReply: ask.allowTextReply } : {}),
     mentionedOpenId: ask.mentionedOpenId,
     deliveryTarget: ask.deliveryTarget,
     questions: ask.questions,
@@ -1217,7 +1226,7 @@ function submitCustomReplyWith(
   const ask = pending.get(args.askId);
   const gate = gateAskDecision(ask, { by: args.by }, authority);
   if (gate !== 'ready') return gate;
-  if (!ask || isUnclaimedHookAsk(ask)) return 'stale';
+  if (!ask || isUnclaimedHookAsk(ask) || ask.allowTextReply === false) return 'stale';
   const text = args.text.trim();
   if (!text) return 'stale';
 
@@ -1260,7 +1269,7 @@ export interface AskMessageAnchor {
 
 export function findPendingAskByAnchor(args: AskMessageAnchor): PendingAsk | undefined {
   for (const ask of pending.values()) {
-    if (!exactAnchorMatches(ask, args)) continue;
+    if (!exactAnchorMatches(ask, args) || ask.allowTextReply === false) continue;
     if (isUnclaimedHookAsk(ask)) {
       logger.info?.(
         `ask-broker: ask ${ask.askId} has no hook attached (dormant) — text is not taken as its answer`,
@@ -1270,7 +1279,7 @@ export function findPendingAskByAnchor(args: AskMessageAnchor): PendingAsk | und
     return snapshot(ask);
   }
   for (const ask of pending.values()) {
-    if (!legacyFallbackMatches(ask, args)) continue;
+    if (!legacyFallbackMatches(ask, args) || ask.allowTextReply === false) continue;
     if (isUnclaimedHookAsk(ask)) {
       logger.info?.(
         `ask-broker: ask ${ask.askId} has no hook attached (dormant) — text is not taken as its answer`,
@@ -1294,7 +1303,7 @@ export function listPendingHostChoicesByAnchor(args: AskMessageAnchor & {
   const matches: PendingAsk[] = [];
   for (const ask of pending.values()) {
     expireAskAtDeadline(ask);
-    if (!hostChoiceFallbackMatches(ask, args) || isUnclaimedHookAsk(ask)) continue;
+    if (!hostChoiceFallbackMatches(ask, args) || isUnclaimedHookAsk(ask) || ask.allowTextReply === false) continue;
     if (args.sessionId !== undefined && ask.sessionId !== args.sessionId) continue;
     if (!isAuthorizedToAnswer(ask, args.by, { kind: 'talk', actor: args.actor })) continue;
     matches.push(snapshot(ask));
@@ -1309,7 +1318,7 @@ export function listPendingAsksByAnchor(args: AskMessageAnchor): PendingAsk[] {
   const exact: PendingAsk[] = [];
   const fallback: PendingAsk[] = [];
   for (const ask of pending.values()) {
-    if (isUnclaimedHookAsk(ask)) continue;
+    if (isUnclaimedHookAsk(ask) || ask.allowTextReply === false) continue;
     if (exactAnchorMatches(ask, args)) exact.push(snapshot(ask));
     else if (legacyFallbackMatches(ask, args)) fallback.push(snapshot(ask));
   }
@@ -1352,7 +1361,7 @@ export function findPendingLegacyAskByCard(args: {
   cardMessageId: string;
 }): PendingAsk | undefined {
   for (const ask of pending.values()) {
-    if (isUnclaimedHookAsk(ask)) continue;
+    if (isUnclaimedHookAsk(ask) || ask.allowTextReply === false) continue;
     if (ask.settled || ask.larkAppId !== args.larkAppId || ask.chatId !== args.chatId
       || ask.cardMessageId !== args.cardMessageId) continue;
     if (ask.legacyUnscopedChatText === true || isRootlessHostChoiceAsk(ask)) return snapshot(ask);
@@ -1434,7 +1443,7 @@ export function submitDocumentAskReply(args: {
   if (args.chatType !== 'p2p' || !args.parentMessageId?.startsWith('om_')
     || !args.text.trim() || args.text.trimStart().startsWith('/')) return false;
   for (const ask of pending.values()) {
-    if (ask.settled || !ask.deliveryTarget || ask.larkAppId !== args.larkAppId
+    if (ask.settled || !ask.deliveryTarget || ask.allowTextReply === false || ask.larkAppId !== args.larkAppId
       || ask.cardMessageId !== args.parentMessageId || ask.deliveryTarget.openId !== args.by) continue;
     return submitCustomReply({ askId: ask.askId, by: args.by, text: args.text }) === 'accepted';
   }
@@ -1664,6 +1673,8 @@ export function restorePersistedAsks(now: number = Date.now(), larkAppId?: strin
       sessionId: p.sessionId,
       chatType: p.chatType,
       answererOpenId: p.answererOpenId,
+      ...(p.answererLabel !== undefined ? { answererLabel: p.answererLabel } : {}),
+      ...(p.allowTextReply !== undefined ? { allowTextReply: p.allowTextReply } : {}),
       mentionedOpenId: p.mentionedOpenId,
       deliveryTarget: p.deliveryTarget,
       questions: p.questions,

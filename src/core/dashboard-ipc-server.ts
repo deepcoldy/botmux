@@ -1,4 +1,5 @@
 import { INTERNAL_TASK_BLOCK_ROUTE, handleInternalTaskBlock, type InternalTaskBlockCommand } from '../services/internal-task-blocked-runtime.js';
+import { normalizeScheduleResultDelivery, resolveScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID, type ScheduleResultDelivery } from './schedule-result-targets.js';
 import { validateInternalTaskBlockRequest } from '../services/internal-task-blocked-store.js';
 import { assertInternalWorkerImAllowed } from '../services/internal-task-output-policy.js';
 import { registerInternalTaskBlock } from '../services/internal-task-blocked-runtime.js';
@@ -641,6 +642,12 @@ import {
 import {
   validateCodexAppManagedSendOrigin,
 } from '../utils/codex-app-dispatch-ledger.js';
+import {
+  isQoderPermissionModeAllowed,
+  normalizeQoderPermissionMode,
+  reconcilePersistedQoderPermissionMode,
+  type QoderPermissionMode,
+} from '../services/qoder-permission-mode.js';
 import { tryWithBotTurnMutation, withBotTurnAdmission, withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import {
   SESSION_WAKE_DEADLINE_HEADER,
@@ -11956,6 +11963,7 @@ export interface ScheduleRow {
   notify?: ScheduledTask['notify'];
   ownerOpenId?: ScheduledTask['ownerOpenId'];
   deliver?: 'origin' | 'local' | 'new-topic';
+  resultDelivery?: ScheduleResultDelivery;
   silent?: boolean;
   followActive?: boolean;
   /** Per-task CLI model / effort; absent means "the bot's configuration". */
@@ -12163,11 +12171,12 @@ function composeScheduleRow(t: ScheduledTask): ScheduleRow {
     ownerOpenId: t.ownerOpenId,
     deliver: t.deliver ?? 'origin',
     silent: t.silent,
+    resultDelivery: t.resultDelivery,
     followActive: t.followActive === true ? true : undefined,
     model: t.model,
     reasoningEffort: t.reasoningEffort,
     ...schedulePreconditionProjection(t),
-    feishuChatLink: feishuChatLink(t.chatId, getBotBrand(t.larkAppId)),
+    feishuChatLink: isSchedulePrivateDelivery(t.resultDelivery) ? '' : feishuChatLink(t.chatId, getBotBrand(t.larkAppId)),
     personalRunAuthorizationTaskKey: schedulePersonalRunAuthorizationTaskKey(t),
     personalRunAuthorizationMode: authorizationMode,
   };
@@ -12601,10 +12610,15 @@ ipcRoute('POST', '/api/schedules', requireBoundBot(async (req, res) => {
   }
   const b = body as Record<string, unknown>;
   // Runtime validation — never trust the TS cast alone.
+  let resultDelivery: ScheduleResultDelivery | undefined;
+  try { resultDelivery = normalizeScheduleResultDelivery(b.resultDelivery); }
+  catch { return jsonRes(res, 400, { ok: false, error: 'invalid_field', field: 'resultDelivery' }); }
   const name = typeof b.name === 'string' ? b.name.trim() : '';
   const schedule = typeof b.schedule === 'string' ? b.schedule.trim() : '';
   const prompt = typeof b.prompt === 'string' ? b.prompt : '';
-  const chatTargets = parseScheduleChatTargets(b, true)!;
+  const chatTargets = isSchedulePrivateDelivery(resultDelivery)
+    ? { ok: true as const, chatId: SCHEDULE_PRIVATE_CHAT_ID, chatIds: [SCHEDULE_PRIVATE_CHAT_ID] }
+    : parseScheduleChatTargets(b, true)!;
   const rootMessageId = typeof b.rootMessageId === 'string' ? b.rootMessageId.trim() : '';
   let calendar: string | undefined;
   try { calendar = normalizeCalendarBinding(b.calendar); }
@@ -12712,6 +12726,10 @@ ipcRoute('POST', '/api/schedules', requireBoundBot(async (req, res) => {
   // a clear lastError, which is the pre-existing behavior for CLI-created
   // tasks. Adding a flaky gate here would block valid creates.
   try {
+    if (isSchedulePrivateDelivery(resultDelivery)) {
+      try { await resolveScheduleResultDelivery(resultDelivery, cachedLarkAppId, resolveAllowedUsersWithMap); }
+      catch { return jsonRes(res, 400, { ok: false, error: 'schedule_result_user_unresolved', field: 'resultDelivery' }); }
+    }
     // Signed in through the platform with Feishu: that person is the creator.
     // Otherwise (token login, or the person cannot operate this bot) keep the
     // historical attribution to the bot owner below.
@@ -12753,6 +12771,7 @@ ipcRoute('POST', '/api/schedules', requireBoundBot(async (req, res) => {
         : { kind: 'ownerless' },
       deliver,
       silent,
+      resultDelivery,
       followActive: followActive || undefined,
       calendar,
       calendarDayType,
@@ -12784,12 +12803,19 @@ ipcRoute('PATCH', '/api/schedules/:id', async (req, res, p) => {
     name?: string; prompt?: string; schedule?: string; calendar?: string | null;
     calendarDayType?: import('../services/work-calendar.js').CalendarDayType | null;
     deliver?: 'origin' | 'new-topic'; silent?: boolean;
+    resultDelivery?: ScheduleResultDelivery | null;
     executionPosition?: ScheduleExecutionPosition; rootMessageId?: string; topicTitle?: string;
     chatId?: string; chatIds?: readonly string[] | null;
     model?: string | null; reasoningEffort?: ScheduleReasoningEffort | null;
     creator?: { openId: string; unionId: string };
   } = {};
-  const chatTargets = parseScheduleChatTargets(b, false);
+  const chatTargets = isSchedulePrivateDelivery(b.resultDelivery as ScheduleResultDelivery)
+    ? { ok: true as const, chatId: SCHEDULE_PRIVATE_CHAT_ID, chatIds: [SCHEDULE_PRIVATE_CHAT_ID] }
+    : parseScheduleChatTargets(b, false);
+  if (b.resultDelivery !== undefined) {
+    try { updates.resultDelivery = normalizeScheduleResultDelivery(b.resultDelivery) ?? null; }
+    catch { return jsonRes(res, 400, { ok: false, error: 'invalid_field', field: 'resultDelivery' }); }
+  }
   if (chatTargets && !chatTargets.ok) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_field', field: chatTargets.field });
   }
@@ -12874,6 +12900,10 @@ ipcRoute('PATCH', '/api/schedules/:id', async (req, res, p) => {
     }
     if (modelWrite.model !== undefined) updates.model = modelWrite.model;
     if (modelWrite.reasoningEffort !== undefined) updates.reasoningEffort = modelWrite.reasoningEffort;
+  }
+  if (isSchedulePrivateDelivery(updates.resultDelivery)) {
+    try { await resolveScheduleResultDelivery(updates.resultDelivery, cachedLarkAppId, resolveAllowedUsersWithMap); }
+    catch { return jsonRes(res, 400, { ok: false, error: 'schedule_result_user_unresolved', field: 'resultDelivery' }); }
   }
   // The chat the creator check runs against comes from the host authority;
   // schedules.json is writable from inside a sandbox.
@@ -15162,6 +15192,8 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
   // dsh runtime variant ('official' | 'tui'). Only meaningful for the dsh CLI;
   // exposed so the dashboard can render the dsh 运行时 toggle.
   let dshRuntime: 'official' | 'tui' | null = null;
+  let qoderPermissionMode: QoderPermissionMode | null = null;
+  let disableCliBypass = false;
   let agentSelectionKey = '';
   try {
     const cfg = getBot(cachedLarkAppId).config;
@@ -15195,6 +15227,10 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
       ? cfg.turnTimeoutMs
       : null;
     dshRuntime = cfg.dshRuntime === 'tui' ? 'tui' : null;
+    disableCliBypass = cfg.disableCliBypass === true;
+    qoderPermissionMode = cfg.cliId === 'qodercli'
+      ? normalizeQoderPermissionMode(cfg.qoderPermissionMode) ?? null
+      : null;
     agentSelectionKey = selectionKeyForBot(cliId, wrapperCli ?? undefined, cliLaunchMode ?? undefined);
   } catch { /* no registered bot */ }
   let maxLiveWorkers: number | null = null;
@@ -15338,6 +15374,8 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     traexAutoModelBlockedReason: null,
     turnTimeoutMs,
     dshRuntime,
+    qoderPermissionMode,
+    disableCliBypass,
     agentSelectionKey,
     defaultOncall: defaultOncall ?? { enabled: false, workingDir: '', since: 0 },
     // This is the same validated Bot-level fallback used by schedule creation;
@@ -15488,6 +15526,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     replyCardActions: cardPrefs.replyCardActions,
     replyCardNextStep: cardPrefs.replyCardNextStep,
     replyCardRecap: cardPrefs.replyCardRecap,
+    replyCardRecapDefault: cardPrefs.replyCardRecapDefault,
     taskProgressInCard: cardPrefs.taskProgressInCard,
     taskProgressMinSteps: cardPrefs.taskProgressMinSteps,
     cotEnabled: cardPrefs.cotEnabled,
@@ -16408,6 +16447,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
     cliRuntime?: unknown;
     dshRuntime?: unknown;
     dshProfile?: unknown;
+    qoderPermissionMode?: unknown;
     cliConfigDir?: unknown;
   }>(req, res);
   if (body === BAD_JSON) return;
@@ -16515,6 +16555,23 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       return jsonRes(res, 400, { ok: false, error: 'invalid_dsh_runtime' });
     }
     nextDshRuntime = body.dshRuntime;
+  }
+  // Qoder-only startup permission mode. Same tri-state semantics as dshRuntime:
+  // absent preserves, null/'' clears, valid mode writes (subject to disableCliBypass ceiling),
+  // non-qodercli always drops.
+  const supportsQoderPermissionMode = selected.cliId === 'qodercli';
+  const qoderPermissionModeFieldPresent = Object.prototype.hasOwnProperty.call(body, 'qoderPermissionMode');
+  let nextQoderPermissionMode: QoderPermissionMode | undefined;
+  // Only validate the value for a qoder target. On non-qoder CLIs the field is
+  // always dropped below, so a stray/invalid value must not reject the whole PUT
+  // (e.g. switching away while a stale qoder value is still in the request).
+  if (supportsQoderPermissionMode
+    && qoderPermissionModeFieldPresent && body.qoderPermissionMode !== null && body.qoderPermissionMode !== '') {
+    const normalized = normalizeQoderPermissionMode(body.qoderPermissionMode);
+    if (!normalized) {
+      return jsonRes(res, 400, { ok: false, error: 'invalid_qoder_permission_mode' });
+    }
+    nextQoderPermissionMode = normalized;
   }
   // dsh-only profile name. Empty clears to dsh's default; profile names use
   // the same safe character set as the Dashboard profile-create endpoint.
@@ -16649,6 +16706,11 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
 
     // Resolve and validate against the current disk entry before any mutation.
     let codexBrowserCleared = false;
+    // Authoritative committed values published in onCommitted (commit order),
+    // covering cross-process disk changes to disableCliBypass as well.
+    let committedQoderPermissionMode: QoderPermissionMode | undefined;
+    let committedDisableCliBypass = false;
+    let qoderBypassMemoryPublish = false;
     const r = await rmwBotEntry<{
       error?: string;
       message?: string;
@@ -17007,6 +17069,36 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         if (nextDshRuntime !== undefined) entry.dshRuntime = nextDshRuntime;
         else delete entry.dshRuntime;
       }
+      if (supportsQoderPermissionMode && qoderPermissionModeFieldPresent && nextQoderPermissionMode !== undefined
+          && !isQoderPermissionModeAllowed(nextQoderPermissionMode, entry.disableCliBypass === true)) {
+        return {
+          write: false,
+          result: {
+            error: 'qoder_permission_mode_blocked_by_disable_cli_bypass',
+            message: 'disableCliBypass 已开启，禁止将 Qoder 权限模式设为 yolo。',
+          },
+        };
+      }
+      if (!supportsQoderPermissionMode) {
+        delete entry.qoderPermissionMode;
+      } else if (qoderPermissionModeFieldPresent) {
+        if (nextQoderPermissionMode !== undefined) entry.qoderPermissionMode = nextQoderPermissionMode;
+        else delete entry.qoderPermissionMode;
+      } else {
+        // Field omitted (e.g. a CLI switch to qoder, or a model-only save after
+        // an out-of-process disk change): reconcile the retained value. A
+        // present-but-invalid value becomes `default` (fail closed); blank is
+        // unset. Mirror the exact result (including undefined) to memory below.
+        const reconcile = reconcilePersistedQoderPermissionMode(
+          entry.qoderPermissionMode,
+          entry.disableCliBypass === true,
+        );
+        if (reconcile.kind === 'mode') {
+          entry.qoderPermissionMode = reconcile.mode;
+        } else {
+          delete entry.qoderPermissionMode;
+        }
+      }
       // dsh-only profile: non-dsh always drops it; on dsh, presence controls
       // write/clear while absence preserves older Dashboard clients' value.
       if (!supportsDshProfile) delete entry.dshProfile;
@@ -17030,7 +17122,23 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         // turn）。手动的 pty/tmux/herdr/zellij override 不受影响（它们不是远端后端）。
         delete entry.backendType;
       }
+      // Capture the authoritative committed qoder/bypass state for ordered
+      // memory publication under the lock.
+      committedQoderPermissionMode = normalizeQoderPermissionMode(entry.qoderPermissionMode);
+      committedDisableCliBypass = entry.disableCliBypass === true;
+      qoderBypassMemoryPublish = true;
       return { write: true, result: { nextReasoningEffort, nextServiceTier, nextModelBackendVariant, nextNativeSubagentRuntimeState, nextTraexAutoModel, nextCodexRpcInput, remoteCleared } };
+    }, {
+      onCommitted: () => {
+        if (!qoderBypassMemoryPublish) return;
+        // Publish in commit order so concurrent PUTs cannot apply their
+        // post-lock mirrors out of order; also pick up cross-process edits.
+        // Resolve the live bot here: the handler's `bot` binding is created
+        // only after rmw resolves, so referencing it would hit the TDZ.
+        const committedBot = getBot(larkAppId);
+        committedBot.config.qoderPermissionMode = committedQoderPermissionMode;
+        committedBot.config.disableCliBypass = committedDisableCliBypass;
+      },
     });
     if (!r.ok) return jsonRes(res, 400, { ok: false, error: r.reason });
     if (r.result.error) {
@@ -17082,6 +17190,9 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
     // dsh-only runtime variant: same mirror semantics as turnTimeoutMs.
     if (!supportsDshRuntime) bot.config.dshRuntime = undefined;
     else if (dshRuntimeFieldPresent) bot.config.dshRuntime = nextDshRuntime;
+    // qoderPermissionMode / disableCliBypass memory are published in
+    // onCommitted in commit order (and pick up cross-process disk edits); do
+    // not reassign them here post-lock, which could invert under concurrent PUTs.
     if (!supportsDshProfile) bot.config.dshProfile = undefined;
     else if (dshProfileFieldPresent) bot.config.dshProfile = nextDshProfile;
     // Live sessions keep their frozen profile (Session.cliConfigDir); only new
@@ -17130,6 +17241,8 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       turnTimeoutMs: supportsTurnTimeout ? bot.config.turnTimeoutMs ?? null : null,
       dshRuntime: supportsDshRuntime ? bot.config.dshRuntime ?? null : null,
       dshProfile: supportsDshProfile ? bot.config.dshProfile ?? null : null,
+      qoderPermissionMode: supportsQoderPermissionMode ? bot.config.qoderPermissionMode ?? null : null,
+      disableCliBypass: bot.config.disableCliBypass === true,
       cliConfigDir: supportsCliConfigDir ? bot.config.cliConfigDir ?? null : null,
       selectionKey,
       // Number kept for compatibility with an older dashboard bundle; the residual
