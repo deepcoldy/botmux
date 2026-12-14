@@ -29,6 +29,7 @@ import {
   buildAskCard,
   createLarkAskCardDispatcher,
   renderAskCard,
+  settleNeedsDiffAttachment,
   handleAskCardAction,
   parseFormSelections,
 } from '../src/im/lark/ask-card.js';
@@ -1607,5 +1608,49 @@ describe('ask buttons --diff', () => {
     expect(updateMessage).toHaveBeenCalledTimes(1);
     expect(patched).toBeDefined();
     expect(turnReplyCardRequestBytes(patched!, ask.chatId, ask.dispatchUuid)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+  });
+
+  it('keeps a fully-shown diff full in the settled card instead of dangling an attachment notice', async () => {
+    // Third review P2: a full pending diff sent NO attachment, but a long
+    // retirement reason forced the settled render to shrink the diff and claim
+    // "full diff in attachment". The terminal card must retain the full diff
+    // (bounding only the long reason) so no unsent attachment is referenced.
+    const diffLines: string[] = [];
+    for (let i = 0; i < 20; i++) {
+      diffLines.push(`-old line ${i}`, `+new line ${i}`);
+    }
+    const fullDiff = '--- a/x.ts\n+++ b/x.ts\n@@ -1,20 +1,20 @@\n' + diffLines.join('\n') + '\n';
+    const ask = review(fullDiff);
+    ask.cardMessageId = 'om_card';
+    const pending = renderAskCard(ask);
+    expect(pending.diffTruncated).toBe(false);
+
+    const result: AskResult = {
+      kind: 'invalidated', reason: '退'.repeat(16_000), selected: null, by: null, comment: null, timedOut: false,
+    };
+    const settled = renderAskCard(ask, result);
+    expect(settled.diffTruncated).toBe(false);
+    const wire = turnReplyCardRequestBytes(settled.json, ask.chatId, ask.dispatchUuid);
+    expect(wire).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    expect((settled.json.match(/collapsible_panel/g) || []).length).toBe(1);
+    const attachmentPhrase = tr('card.ask.diff_attachment', undefined, getDefaultLocale());
+    expect(settled.json).not.toContain(attachmentPhrase);
+    expect(askCardBodyHasControls(settled.json)).toBe(false);
+
+    // The real settle PATCH carries exactly that card and needs no attachment
+    // make-up send because no thumbnail/notice is present.
+    const uploadFile = vi.fn(async () => 'file_key');
+    const replyMessage = vi.fn(async () => 'om_file');
+    const updateMessage = vi.fn(async () => ({} as never));
+    await createLarkAskCardDispatcher({ uploadFile, replyMessage, updateMessage }).onSettle(ask, result);
+    expect(updateMessage).toHaveBeenCalledTimes(1);
+    expect(uploadFile).not.toHaveBeenCalled();
+  });
+
+  it('decides when settle must make up a diff attachment', () => {
+    expect(settleNeedsDiffAttachment(false, true)).toBe(true);
+    expect(settleNeedsDiffAttachment(true, true)).toBe(false);
+    expect(settleNeedsDiffAttachment(false, false)).toBe(false);
+    expect(settleNeedsDiffAttachment(undefined, true)).toBe(false);
   });
 });

@@ -119,6 +119,29 @@ export function createLarkAskCardDispatcher(
   // 惰性取用：只有超预算的卡才需要上传附件。
   const upload: typeof uploadFile = (...args) => (deps.uploadFile ?? uploadFile)(...args);
 
+  const resolveReplyRoot = (a: PendingAsk): string | undefined =>
+    typeof a.cardRootMessageId === 'string' && a.cardRootMessageId.startsWith('om_')
+      ? a.cardRootMessageId
+      : typeof a.rootMessageId === 'string' && a.rootMessageId.startsWith('om_')
+        ? a.rootMessageId
+        : undefined;
+
+  // Deliver the full question + diff attachment to the same recipient/thread as
+  // the card. The attachment uuid is derived from the stable dispatchUuid, so a
+  // retry or a settle-time make-up send is idempotent (Feishu dedupes the uuid).
+  const deliverFullAttachment = async (a: PendingAsk, beforeDeliver?: () => void): Promise<void> => {
+    const replyRoot = resolveReplyRoot(a);
+    const canReplyToRoot = !a.deliveryTarget && replyRoot !== undefined;
+    await sendPromptAttachment(a, upload, (content, fileUuid) => {
+      beforeDeliver?.();
+      return canReplyToRoot
+        ? reply(a.larkAppId, replyRoot!, content, 'file', true, fileUuid)
+        : a.deliveryTarget
+          ? sendUser(a.larkAppId, a.deliveryTarget.openId, content, 'file', fileUuid)
+          : send(a.larkAppId, a.chatId, content, 'file', fileUuid);
+    });
+  };
+
   return {
     async send(ask, isLive) {
       if (ask.chatId.startsWith('doc:') && !ask.deliveryTarget) {
@@ -204,12 +227,7 @@ export function createLarkAskCardDispatcher(
       const ensureLiveReview = () => {
         if (review && isLive && !isLive()) throw new AskDispatchError('Review no longer pending', false, { releasedBySettle: true });
       };
-      const sendAttachment = () => sendPromptAttachment(ask, upload, (content, fileUuid) => {
-        ensureLiveReview();
-        return canReplyToRoot
-          ? reply(ask.larkAppId, replyRoot!, content, 'file', true, fileUuid)
-          : sendToRecipient(content, 'file', fileUuid);
-      });
+      const sendAttachment = () => deliverFullAttachment(ask, ensureLiveReview);
       const attachmentFailed = (err: unknown) => logger.warn(`[ask:${ask.askId}] failed to send full-question attachment; sending truncated card only: ${
         err instanceof Error ? err.message : String(err)}`);
       try {
@@ -256,7 +274,23 @@ export function createLarkAskCardDispatcher(
         return;
       }
       try {
-        await update(ask.larkAppId, ask.cardMessageId, buildAskCard(ask, result));
+        const settled = renderAskCard(ask, result);
+        if (ask.questions[0]?.diff !== undefined && settled.diffTruncated) {
+          // The terminal render shrank the diff. If the pending card had shown the
+          // WHOLE patch, the pending send did not attach the full file; deliver it
+          // now before the PATCH so the card's "full diff in attachment" notice is
+          // backed by a real message in the thread (stable uuid → idempotent).
+          let pendingTruncated: boolean | undefined;
+          try { pendingTruncated = askDiffPreview(ask)?.truncated; } catch { pendingTruncated = true; }
+          if (settleNeedsDiffAttachment(pendingTruncated, settled.diffTruncated)) {
+            try { await deliverFullAttachment(ask); }
+            catch (err) {
+              logger.warn(`[ask:${ask.askId}] failed to deliver settle-time diff attachment: ${
+                err instanceof Error ? err.message : String(err)}`);
+            }
+          }
+        }
+        await update(ask.larkAppId, ask.cardMessageId, settled.json);
       } catch (err) {
         logger.warn(
           `[ask:${ask.askId}] failed to patch settled card: ${
@@ -667,6 +701,18 @@ function inlineAskResponse(ask: PendingAsk, result?: AskResult, confirmEmptyArme
  * form、一个「提交」按钮，勾选只在客户端本地生效；单问单选且无自填、无预选的卡保留「点一下即提交」。
  * 已 settle：保留每问的题型、问题与作答（✓ 选项 / 自填内容 / 输入值），审批人仍能回看问了什么、答了什么。
  */
+/** Whether a settle PATCH must make up a diff attachment. The terminal card
+ *  truncated the diff while the pending card had shown the whole patch, so the
+ *  first dispatch never sent the full file and the terminal "see attachment"
+ *  notice would otherwise dangle. When the pending diff was already truncated,
+ *  the pending send already delivered the attachment (stable uuid dedupes). */
+export function settleNeedsDiffAttachment(
+  pendingDiffTruncated: boolean | undefined,
+  settledDiffTruncated: boolean | undefined,
+): boolean {
+  return settledDiffTruncated === true && pendingDiffTruncated === false;
+}
+
 export function buildAskCard(ask: PendingAsk, result?: AskResult, opts?: { confirmEmptyArmed?: boolean }): string {
   return renderAskCard(ask, result, opts).json;
 }
@@ -988,10 +1034,16 @@ function renderAskCardWithCap(
     descriptionsTruncated = body.descriptionsTruncated;
   } else if (result) {
     const permission = permissionAskSettleStatus(ask, result, locale);
+    // A long invalidation reason is terminal text too: bound it by the same
+    // budget-aware cap as the answer so it cannot force the diff preview to shrink.
+    const rawReason = result.kind === 'invalidated' ? (result.reason ?? '') : '';
+    const reasonText = valueCap !== undefined && rawReason.length > valueCap
+      ? escapeMd(capChars(rawReason, valueCap)) + t('card.ask.value_truncated', undefined, locale)
+      : escapeMd(rawReason);
     const detail = permission?.detail ?? (result.kind !== 'invalidated' ? undefined
       : result.failureCode === 'claimant_gone' ? t('card.ask.invalidated_claimant_gone', undefined, locale)
         : result.failureCode === 'answer_undelivered' ? t('card.ask.invalidated_answer_undelivered', undefined, locale)
-          : escapeMd(result.reason));
+          : reasonText);
     const body = buildAskSettledBody(ask, result, { locale, prompt, descriptionCap, detail, density, valueCap });
     header = settledHeader(ask, result, locale, permission?.headline);
     elements.push(...body.elements);
