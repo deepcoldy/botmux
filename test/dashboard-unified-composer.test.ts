@@ -117,6 +117,7 @@ describe('unified history composer', () => {
         sessionId: 'session-one',
         open: true,
         assistantEnabled: true,
+        assistantOwnerActions: true,
         assistantHistory: history,
       }));
     });
@@ -138,6 +139,33 @@ describe('unified history composer', () => {
     expect(renderer!.root.findByProps({ 'data-testid': 'assistant-mode-panel' }).props.hidden).toBe(true);
     expect(renderer!.root.findByProps({ 'data-testid': 'bridge-mode-panel' }).props.hidden).toBe(false);
     expect(renderer!.root.findByProps({ 'data-testid': 'user-bridge-input' })).toBeDefined();
+  });
+
+  it.each([true, false])('lets a co-manager append without owner actions when the user bridge is available=%s', async available => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(available
+      ? statusBody()
+      : { ok: true, available: false, bridges: [] })));
+    const history = assistantHistory(2);
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(UserBridgeComposer, {
+        sessionId: 'co-manager-session',
+        open: true,
+        assistantEnabled: true,
+        assistantOwnerActions: false,
+        assistantHistory: history,
+      }));
+    });
+    await flush();
+
+    expect(renderer!.root.findAllByProps({ 'aria-label': '用排队消息引导当前轮' })).toHaveLength(0);
+    if (available) await act(async () => renderer!.root.findByProps({ 'data-testid': 'mode-assistant' }).props.onClick());
+    expect(renderer!.root.findAllByProps({ className: 'guidance-publish-permission' })).toHaveLength(0);
+    const composer = renderer!.root.findByProps({ id: 'history-assistant-input' });
+    await act(async () => composer.props.onChange({ target: { value: '先确认已有产物' } }));
+    const send = renderer!.root.findAllByType('button').find(button => textOf(button) === '加入队列');
+    expect(send).toBeDefined();
+    await act(async () => send!.props.onClick());
+    expect(history.request).toHaveBeenCalledWith('append', { text: '先确认已有产物', revision: 'rev-1' });
   });
 
   it('falls back to the original assistant composer when no bridge exists or login is incomplete', async () => {
