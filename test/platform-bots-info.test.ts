@@ -76,6 +76,8 @@ describe('readPlatformBotsInfo', () => {
       { showInTeam: true, mentionable: true, transportMode: 'direct' },
       { showInTeam: true, mentionable: true, transportMode: 'direct' },
     ]);
+    expect(result[0]).not.toHaveProperty('triggerUserAuthEnabled');
+    expect(result[1]).not.toHaveProperty('triggerUserAuthEnabled');
   });
 
   it('现存 Bot 的身份、团队可见性、mentionable 与 hosted 字段保持透传', () => {
@@ -87,9 +89,15 @@ describe('readPlatformBotsInfo', () => {
     writeJson('bots.json', [
       {
         larkAppId: 'cli_direct', larkAppSecret: 'secret', cliId: 'claude-code', showInTeam: false,
+        triggerUserAuth: { enabled: false },
       },
       {
         larkAppId: 'cli_hosted', cliId: 'codex', showInTeam: true,
+        triggerUserAuth: {
+          enabled: true, capabilities: ['lark-user', 'bytecloud'],
+          credentialSource: { 'lark-user': 'local', bytecloud: 'platform' },
+          bytecloudExecution: 'read-machine-write-actor',
+        },
         larkTransport: {
           mode: 'hosted', platformUrl: 'https://PLATFORM.example.com:443/', hostedBotId: 'hb_current',
         },
@@ -103,15 +111,19 @@ describe('readPlatformBotsInfo', () => {
         appId: 'cli_direct', openId: 'ou_cli_direct', name: 'name-cli_direct',
         avatar: 'https://cdn.example.com/cli_direct.png', cli: 'claude-code',
         showInTeam: false, mentionable: true, transportMode: 'direct', specialties: [],
+        triggerUserAuthEnabled: false,
       },
       {
         appId: 'cli_hosted', openId: 'ou_cli_hosted', name: 'name-cli_hosted', cli: 'codex',
         showInTeam: true, mentionable: true, transportMode: 'hosted',
         hostedBotId: 'hb_current', hostedPlatformUrl: 'https://platform.example.com', specialties: [],
+        triggerUserAuthEnabled: true, triggerUserAuthMode: 'read-machine-write-actor',
+        triggerUserAuthTools: ['bytedcli'],
       },
       {
         appId: 'local_core', openId: null, name: 'name-local_core', cli: 'codex-app',
         showInTeam: false, mentionable: false, transportMode: 'direct', specialties: [],
+        triggerUserAuthEnabled: false,
       },
     ]);
     expect(result[0]).not.toHaveProperty('hostedBotId');

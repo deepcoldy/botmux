@@ -27,6 +27,8 @@ import { createServer, type Server } from 'node:http';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { __setPlatformCredentialDepsForTest } from '../src/core/platform-credential-source.js';
 import { __resetPlatformAuthorizationRequestForTest } from '../src/core/platform-authorization-request.js';
+import { hostedTurnProvenance } from '../src/core/hosted-turn-provenance.js';
+import { issueHostedTurnProofForTest } from './helpers/hosted-turn-proof.js';
 import { __resetProviderAuthForTest } from '../src/core/provider-auth-request.js';
 import * as credentialRequestClient from '../src/platform/credential-request-client.js';
 import { t } from '../src/i18n/index.js';
@@ -1047,6 +1049,104 @@ describe('platform-issued user credentials in a bound session', () => {
       credential: 'platform-user-token', issuer: 'platform' });
     expect(grants[0]).toMatchObject({ tool: 'lark-cli', unionId: 'on_sender', appId: 'cli_bound', sessionId: 'tool-session', turnId: 'om_turn' });
   });
+  it('uses a selected steered speaker\'s own turn for the platform credential grant', async () => {
+    session.managedTurnOrigin.speakers = [
+      { openId: 'ou_sender', turnId: 'om_turn' },
+      { openId: 'ou_other', turnId: 'om_steer_b' },
+    ];
+    const config = platformBot();
+    (config.triggerUserAuth as any).allowSpeakerSwitch = true;
+    vi.mocked(bots.getBot).mockReturnValue({ config } as any);
+    vi.mocked(identities.resolveVerifiedUserIdentity).mockImplementation(async (_app, openId) => ({ openId, type: 'user' }) as any);
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/lark-tool-identity`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+      body: JSON.stringify({ mode: 'user', as: 'ou_other' }),
+    });
+    expect(response.status).toBe(200);
+    expect(grants).toHaveLength(1);
+    expect(grants[0]).toMatchObject({
+      tool: 'lark-cli', appId: 'cli_bound', sessionId: 'tool-session', turnId: 'om_steer_b',
+    });
+  });
+
+  it('sends independent hosted authorization requests for the principal and a steered speaker', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const proofs = new Map<string, { token: string; grantId: string; eventId: string }>();
+    for (const [turnId, grantId, eventId, jti] of [
+      ['om_turn', 'grant-principal-a', 'evt-principal-a', 'AAAAAAAAAAAAAAAAAAAAAA'],
+      ['om_steer_b', 'grant-steered-b', 'evt-steered-b', 'AAAAAAAAAAAAAAAAAAAAAA'],
+    ] as const) {
+      proofs.set(turnId, {
+        token: issueHostedTurnProofForTest({
+          iat: now - 1, exp: now + 3600, appId: 'cli_bound',
+          messageId: turnId, eventId, turnGrantId: grantId, jti,
+        }),
+        grantId, eventId,
+      });
+    }
+    const base = platformBot('platform');
+    const config = {
+      ...base,
+      larkTransport: { mode: 'hosted' as const, platformUrl: PLATFORM.platformUrl, hostedBotId: 'hb_test' },
+      triggerUserAuth: { ...base.triggerUserAuth, allowSpeakerSwitch: true },
+    };
+    vi.mocked(bots.getBot).mockReturnValue({ config } as any);
+    vi.mocked(identities.resolveVerifiedUserIdentity).mockImplementation(async (_app, openId) => ({ openId, type: 'user' }) as any);
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    session.scope = 'thread';
+    session.session.rootMessageId = 'om_root';
+    session.managedTurnOrigin.speakers = [
+      { openId: 'ou_sender', turnId: 'om_turn' },
+      { openId: 'ou_other', turnId: 'om_steer_b' },
+    ];
+    session.session.turnReplyContexts = {
+      om_turn: { target: { mode: 'thread', rootMessageId: 'om_root' }, sourceMessageId: 'om_turn' },
+      om_steer_b: { target: { mode: 'thread', rootMessageId: 'om_root' }, sourceMessageId: 'om_steer_b' },
+    };
+    vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_notice');
+    try {
+      for (const turnId of ['om_turn', 'om_steer_b'] as const) {
+        const proof = proofs.get(turnId)!;
+        const sourceRef = hostedTurnProvenance.capture({
+          appId: 'cli_bound', eventId: proof.eventId, eventType: 'im.message.receive_v1', messageId: turnId,
+          generation: 42, incarnation: 7, turnProof: proof.token, turnGrantId: proof.grantId,
+        });
+        hostedTurnProvenance.bind(sourceRef, {
+          appId: 'cli_bound', sessionId: 'tool-session', turnId, dispatchAttempt: 1, workerGeneration: 1,
+        });
+      }
+      const post = (as?: string) => fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/auth-request`, {
+        method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+        body: JSON.stringify({ provider: 'lark-cli', ...(as ? { as } : {}) }),
+      });
+      expect((await post()).status).toBe(200);
+      expect((await post('ou_other')).status).toBe(200);
+      const scoped = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/auth-request`, {
+        method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+        body: JSON.stringify({ scopes: ['im:chat:read'], as: 'ou_other' }),
+      });
+      expect(scoped.status).toBe(409);
+      expect(platformRequest).toHaveBeenCalledTimes(3);
+      for (const [index, turnId] of [[0, 'om_turn'], [1, 'om_steer_b']] as const) {
+        const proof = proofs.get(turnId)!;
+        expect(platformRequest.mock.calls[index][0]).toMatchObject({
+          appId: 'cli_bound', sessionId: 'tool-session', turnId,
+          platformUrl: PLATFORM.platformUrl,
+          hostedTurn: { turnProof: proof.token, turnGrantId: proof.grantId },
+          replyAnchor: { replyToMessageId: turnId, rootMessageId: 'om_root', replyInThread: true },
+        });
+      }
+      expect(platformRequest.mock.calls[2][0]).toMatchObject({
+        sessionId: 'tool-session', turnId: 'om_steer_b', scopes: ['im:chat:read'],
+        hostedTurn: { turnProof: proofs.get('om_steer_b')!.token, turnGrantId: 'grant-steered-b' },
+        replyAnchor: { replyToMessageId: 'om_steer_b', rootMessageId: 'om_root', replyInThread: true },
+      });
+    } finally {
+      hostedTurnProvenance.clearSession('tool-session');
+    }
+  });
+
   it('keeps the bot-app grant for a person who has one, without asking the platform', async () => {
     const response = await request('user');
     expect(await response.json()).toEqual({ ok: true, appId: 'cli_bound', mode: 'user', credentialType: 'user_access_token', credential: 'bound-user-token' });
@@ -1134,7 +1234,10 @@ describe('platform-issued user credentials in a bound session', () => {
     expect(JSON.stringify(body)).not.toContain('https://');
     expect(body.error).toContain('[reason=platform_not_authorized]');
     expect(platformRequest).toHaveBeenCalledTimes(1);
-    expect(platformRequest.mock.calls[0][0]).toEqual({ unionId: 'on_sender', appId: 'cli_bound', tools: ['lark-cli'], sessionId: 'tool-session', turnId: 'om_turn' });
+    expect(platformRequest.mock.calls[0][0]).toEqual({
+      unionId: 'on_sender', appId: 'cli_bound', tools: ['lark-cli'], sessionId: 'tool-session', turnId: 'om_turn',
+      replyAnchor: { replyToMessageId: 'om_turn' },
+    });
     expect(dm).not.toHaveBeenCalled();
     expect(reply.mock.calls.map(c => String(c[2])).join('')).not.toContain('https://');
   });

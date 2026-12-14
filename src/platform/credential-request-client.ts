@@ -26,6 +26,14 @@ export const CREDENTIAL_REQUEST_PATH = '/v1/machine/credential-request';
 /** One request only: a retry after a timeout can deliver the card twice. */
 const REQUEST_TIMEOUT_MS = 10_000;
 
+/** Auxiliary delivery hints only. The platform's authenticated HostedTurn
+ * remains authoritative for the chat, sender and permitted delivery location. */
+export interface CredentialRequestReplyAnchor {
+  replyToMessageId?: string;
+  rootMessageId?: string;
+  replyInThread?: boolean;
+}
+
 export interface CredentialRequest {
   /** Tenant-stable id of the person the card is for (resolved by the daemon). */
   unionId: string;
@@ -40,6 +48,8 @@ export interface CredentialRequest {
   turnId?: string;
   platformUrl?: string;
   hostedTurn?: HostedTurnGrantSource;
+  /** Optional inbound-message position for a platform-delivered conversation card. */
+  replyAnchor?: CredentialRequestReplyAnchor;
 }
 
 export interface CredentialRequestMetadata {
@@ -136,6 +146,12 @@ async function requestInner(req: CredentialRequest, opts: CredentialRequestClien
   }
   const http = opts.http ?? { post: postJson };
   const url = `${binding.platformUrl.replace(/\/+$/, '')}${CREDENTIAL_REQUEST_PATH}`;
+  const validMessageId = (value: unknown): value is string =>
+    typeof value === 'string' && /^om_[A-Za-z0-9_-]{1,200}$/.test(value);
+  const replyToMessageId = validMessageId(req.replyAnchor?.replyToMessageId)
+    ? req.replyAnchor.replyToMessageId : undefined;
+  const rootMessageId = validMessageId(req.replyAnchor?.rootMessageId)
+    ? req.replyAnchor.rootMessageId : undefined;
   const body: Record<string, unknown> = {
     unionId: req.unionId,
     appId: req.appId,
@@ -143,6 +159,10 @@ async function requestInner(req: CredentialRequest, opts: CredentialRequestClien
     ...(req.scopes?.length ? { scopes: req.scopes } : {}),
     ...(req.sessionId !== undefined ? { sessionId: req.sessionId } : {}),
     ...(req.turnId !== undefined ? { turnId: req.turnId } : {}),
+    ...(replyToMessageId ? { replyToMessageId } : {}),
+    ...(rootMessageId ? { rootMessageId } : {}),
+    ...((replyToMessageId ?? rootMessageId) && typeof req.replyAnchor?.replyInThread === 'boolean'
+      ? { replyInThread: req.replyAnchor.replyInThread } : {}),
     ...(req.hostedTurn ? {
       ...(req.hostedTurn.turnProof !== undefined ? { turnProof: req.hostedTurn.turnProof } : {}),
       turnGrantId: req.hostedTurn.turnGrantId,
