@@ -545,3 +545,65 @@ describe('TraexQuestionBridge', () => {
     expect(h.asks, h.logs.join('\n')).toHaveLength(2);
   });
 });
+
+/**
+ * Issue #5253 end-to-end on real traecli 0.219.0 captures. The Other row is
+ * now an inline editor: reaching it via Up already opens the editable field, so
+ * the bridge must paste directly — the 0.214 Tab step would clear/exit it.
+ */
+describe('TraexQuestionBridge on traecli 0.219.0 inline Other', () => {
+  const fx = (name: string) => readFileSync(new URL(`./fixtures/traex-question/${name}`, import.meta.url), 'utf8');
+  const SINGLE = fx('traex-0.219.0-single-160x50.txt');
+  const INLINE_EMPTY = fx('traex-0.219.0-single-other-inline-160x50.txt');
+  const INLINE_TYPED = fx('traex-0.219.0-single-other-typed-160x50.txt');
+  const COMPOSER = '❯ \n  Seed-Code-UltraFast · /tmp/repo · Context 99% left';
+
+  function fixtureHarness() {
+    const inputs: string[] = [];
+    const notices: TraexQuestionNoticeKey[] = [];
+    const logs: string[] = [];
+    const asks: Array<{ question: AskQuestion; answer: (r: AskResult) => void }> = [];
+    let screen = SINGLE;
+    const bridge = new TraexQuestionBridge({
+      now: () => Date.now(),
+      setTimer: (fn, ms) => setTimeout(fn, ms),
+      clearTimer: h => clearTimeout(h as ReturnType<typeof setTimeout>),
+      enabled: () => true,
+      lifetime: () => 1,
+      capture: async () => screen,
+      ask: (question, signal) => new Promise<AskResult>((resolve, reject) => {
+        asks.push({ question, answer: resolve });
+        signal.addEventListener('abort', () => reject(new Error('aborted')));
+      }),
+      writeKey: async key => {
+        inputs.push(key);
+        if (key === 'Up') screen = INLINE_EMPTY;
+        else if (key === 'Enter') screen = COMPOSER;
+        return true;
+      },
+      paste: async text => {
+        inputs.push(`paste:${text}`);
+        screen = INLINE_TYPED; // fixture holds exactly "7 days (custom)"
+        return true;
+      },
+      notify: key => notices.push(key),
+      log: message => logs.push(message),
+    });
+    return { bridge, inputs, notices, logs, asks };
+  }
+
+  it('raises the card and enters a custom answer as Up, paste, Enter (no Tab)', async () => {
+    const h = fixtureHarness();
+    h.bridge.kick();
+    await vi.advanceTimersByTimeAsync(TRAEX_QUESTION_STABLE_MS * 2 + 400);
+    expect(h.asks).toHaveLength(1);
+    // TRAE's own Other row is not a card option; the two real options are.
+    expect(h.asks[0]!.question.options.map(o => o.label)).toEqual(['1 day', '3 days']);
+    h.asks[0]!.answer(answered([], { customAnswers: ['7 days (custom)'] }));
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(h.inputs).toEqual(['Up', 'paste:7 days (custom)', 'Enter']);
+    expect(h.notices).toEqual([]);
+    expect(h.bridge.hasOpenCard()).toBe(false);
+    h.bridge.dispose();
+  });
+});

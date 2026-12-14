@@ -15,8 +15,32 @@
  *   tab add notes  |  enter submit answer  |  ←/→ navigate questions  |  esc interrupt
  *
  *  - The last option is always the one TRAE adds itself: "None of the above"
- *    (single choice) or "Other" (multiSelect, rows drawn as `[ ]` / `[✓]`),
- *    described as "Optionally, add details in notes (tab)."
+ *    (single choice, 0.214) or "Other" (multiSelect, and single choice from
+ *    0.219; rows drawn as `[ ]` / `[✓]`). Its description is
+ *    "Optionally, add details in notes (tab)." (0.214) or "Type your answer."
+ *    (0.219).
+ *
+ *  traecli 0.219.0 (real captures, issue #5253) changed the sync panel chrome:
+ *
+ *   ❯ 1. 1 day (Recommended)  Short-lived validity
+ *     2. 3 days               Multi-round testing
+ *     3. Other                Type your answer.
+ *   type to answer  |  tab add notes  |  enter submit answer  |  esc interrupt
+ *
+ *  - The options-focused footer gains the `type to answer` hint (multiSelect
+ *    also keeps `space toggle` first). The classic Tab notes field still exists
+ *    with the same rules, and its footer gains `type to answer` too.
+ *  - Focusing the "Other" row (Up/Down wrap or its digit) turns that row into an
+ *    inline editor: the "Other" title/description disappear and the row reads
+ *    `❯ N. Type your answer` (empty placeholder) or `❯ N. <typed text>`, with
+ *    wrapped continuation lines aligned at the text column. The footer becomes
+ *    `type to answer  |  tab or esc clear answer  |  enter submit answer`.
+ *    Typing/pasting goes straight into this field (no Tab); Tab/Esc clear the
+ *    answer and return to the closed "Other  Type your answer." row form. The
+ *    parser models this as `notesOpen` + `otherInline`, canonicalising the
+ *    option to the same identity as the closed row so the card signature stays
+ *    stable across focus states.
+ *
  *  - Tab opens a notes field under the options (rule, `❯ <text>` or the dim
  *    placeholder `❯ Add notes`, rule) and the footer becomes
  *    `tab or esc clear notes  |  enter submit answer`. Text typed or PASTED
@@ -52,8 +76,10 @@ const MAX_PAGE_ROWS = 50;
 
 const FOOTER_HINTS = new Set([
   'space toggle',
+  'type to answer',
   'tab add notes',
   'tab or esc clear notes',
+  'tab or esc clear answer',
   'enter submit answer',
   'enter submit all',
   '←/→ navigate questions',
@@ -64,8 +90,15 @@ const HEADER = /^ {2}Question ([1-9]\d?)\/([1-9]\d?)(?: \((\d+) unanswered\))?$/
 const OPTION = /^ {2}([❯ ]) (?:\[([ ✓])\] )?([1-9])\. (\S.*)$/;
 const RULE = /^ +─{3,}$/;
 const DESCRIPTION_CONTINUATION = /^ {9,}\S/;
+/** Wrapped line of the 0.219 inline Other input: aligned under the text
+ *  start — column 7 without a checkbox (`  ❯ N. `), column 11 with one. */
+const INLINE_CONTINUATION = /^ {7,}\S/;
 const NOTES_ROW = /^ {2}❯ ?(.*)$/;
-const OTHER_DESCRIPTION = /^Optionally, add details in notes \(tab\)\.?$/;
+const OTHER_DESCRIPTION = /^(?:Optionally, add details in notes \(tab\)\.?|Type your answer\.?)$/;
+/** Canonical description of the 0.219 Other row (the closed-row form). */
+const OTHER_NEW_DESCRIPTION = 'Type your answer.';
+/** 0.219 inline Other editor placeholder (the row itself, no trailing dot). */
+const OTHER_INLINE_PLACEHOLDER = /^Type your answer(?: \(optional\))?$/;
 const NOTES_PLACEHOLDER = 'Add notes';
 
 export interface TraexQuestionOption {
@@ -97,6 +130,11 @@ export interface TraexQuestionPage {
   /** notesOpen only: '' for the empty placeholder, undefined when the row is
    *  not visible (squeezed out on a short pane). */
   notesText?: string;
+  /** 0.219+ sync page: the "Other" row is itself an inline answer editor
+   *  (footer `tab or esc clear answer`). It reuses notesOpen/notesText for
+   *  the editable value, but there are no rules around the field and Tab/Esc
+   *  clear the answer instead of closing a notes box. */
+  otherInline?: boolean;
   /** Enter submits the whole batch (`enter submit all`). */
   submitAll: boolean;
 }
@@ -236,7 +274,12 @@ export function parseTraexQuestionPage(screen: string): TraexQuestionPage | unde
   const submitAll = hints.has('enter submit all');
   if (submitAll === hints.has('enter submit answer')) return undefined;
   const notesOpen = hints.has('tab or esc clear notes');
-  if (notesOpen === hints.has('tab add notes')) return undefined;
+  const inlineOther = hints.has('tab or esc clear answer');
+  const addNotesHint = hints.has('tab add notes');
+  // The classic notes-open and options-focused footers are mutually exclusive.
+  if (notesOpen && addNotesHint) return undefined;
+  // 0.219's inline Other editor carries its own "clear answer" hint.
+  if (inlineOther && (notesOpen || addNotesHint)) return undefined;
 
   let headerAt = -1;
   for (let i = footer.start - 1; i >= 0 && footer.start - i <= MAX_PAGE_ROWS; i--) {
@@ -252,6 +295,7 @@ export function parseTraexQuestionPage(screen: string): TraexQuestionPage | unde
   const options: TraexQuestionOption[] = [];
   let highlighted = 0;
   let checkboxes: boolean | undefined;
+  let lastOptionAt = -1;
   let i = headerAt + 1;
   // Question text: everything up to the first option row.
   for (; i < footer.start; i++) {
@@ -284,6 +328,7 @@ export function parseTraexQuestionPage(screen: string): TraexQuestionPage | unde
         number, label, description, other: false,
         ...(hasBox ? { checked: box === '✓' } : {}),
       });
+      lastOptionAt = i;
       continue;
     }
     if (row === '') continue;
@@ -300,18 +345,49 @@ export function parseTraexQuestionPage(screen: string): TraexQuestionPage | unde
   if (options.length < 2 || !highlighted || promptLines.length === 0) return undefined;
   const other = options[options.length - 1]!;
   const multiSelect = checkboxes === true;
-  if (other.label !== (multiSelect ? 'Other' : 'None of the above') || !OTHER_DESCRIPTION.test(other.description)) {
-    return undefined;
+
+  // 0.219 renders the TRAE-added last row as an inline answer editor while it
+  // is focused: `❯ N. Type your answer` / `❯ N. <typed text>` (the "Other"
+  // title and its description column disappear) with the clear-answer footer.
+  // Reconstruct its full value from the raw rows (the generic label/
+  // description split cannot know about the wrapping) and canonicalize the
+  // option to the same identity the closed "Other  Type your answer." page has,
+  // so the card signature stays stable across pointer/focus states.
+  let inlineText: string | undefined;
+  if (inlineOther) {
+    if (highlighted !== other.number || lastOptionAt < 0) return undefined;
+    const rawLast = OPTION.exec(rows[lastOptionAt]!)!;
+    const parts = [rawLast[4]!];
+    for (let j = lastOptionAt + 1; j < footer.start; j++) {
+      const row = rows[j]!;
+      if (row === '') continue;
+      if (!INLINE_CONTINUATION.test(row)) return undefined;
+      parts.push(row.trim());
+    }
+    inlineText = parts.join(' ').trim();
+    other.label = 'Other';
+    other.description = OTHER_NEW_DESCRIPTION;
+  } else {
+    // 0.214 single choice calls it "None of the above"; 0.219 renamed it to
+    // "Other" for single choice too. Multi-select always used "Other".
+    const labelOk = multiSelect
+      ? other.label === 'Other'
+      : other.label === 'Other' || other.label === 'None of the above';
+    if (!labelOk || !OTHER_DESCRIPTION.test(other.description)) return undefined;
   }
   other.other = true;
-  // The notes footer drops `space toggle`; with the options focused it is
-  // there exactly when the rows carry checkboxes.
-  if (notesOpen ? hints.has('space toggle') : multiSelect !== hints.has('space toggle')) return undefined;
+  // The notes/inline footer drops `space toggle`; with the options focused it
+  // is there exactly when the rows carry checkboxes.
+  const inputOpen = notesOpen || inlineOther;
+  if (inputOpen ? hints.has('space toggle') : multiSelect !== hints.has('space toggle')) return undefined;
 
-  // Below the options: nothing (notes closed) or the notes field.
+  // Below the options: nothing (notes closed / inline editor), or the classic
+  // notes field between two rules.
   const tail = rows.slice(i, footer.start).filter(row => row !== '');
   let notesText: string | undefined;
-  if (!notesOpen) {
+  if (inlineOther) {
+    notesText = OTHER_INLINE_PLACEHOLDER.test(inlineText!) ? '' : inlineText;
+  } else if (!notesOpen) {
     if (tail.length) return undefined;
   } else {
     if (tail.length < 2 || !RULE.test(tail[0]!) || !RULE.test(tail[tail.length - 1]!)) return undefined;
@@ -332,8 +408,9 @@ export function parseTraexQuestionPage(screen: string): TraexQuestionPage | unde
     multiSelect,
     options,
     highlighted,
-    notesOpen,
-    ...(notesOpen && notesText !== undefined ? { notesText } : {}),
+    notesOpen: inputOpen,
+    ...(inputOpen && notesText !== undefined ? { notesText } : {}),
+    ...(inlineOther ? { otherInline: true as const } : {}),
     submitAll,
   };
 }
@@ -371,7 +448,10 @@ function looseQuestionPageVisible(rows: string[]): boolean {
   const set = new Set(hints);
   if (set.size !== hints.length) return false;
   if (set.has('enter submit all') === set.has('enter submit answer')) return false;
-  if (set.has('tab or esc clear notes') === set.has('tab add notes')) return false;
+  // The two tab states are mutually exclusive; neither hint is present on the
+  // 0.219 Other-focused row form (its footer only offers `type to answer`).
+  if (set.has('tab or esc clear notes') && set.has('tab add notes')) return false;
+  if (set.has('tab or esc clear answer') && (set.has('tab or esc clear notes') || set.has('tab add notes'))) return false;
   let headerAt = -1;
   for (let i = footerAt - 1; i >= 0 && footerAt - i <= MAX_PAGE_ROWS; i--) {
     if (LOOSE_HEADER.test(rows[i]!)) { headerAt = i; break; }
@@ -390,7 +470,13 @@ function looseQuestionPageVisible(rows: string[]): boolean {
   if (numbers.length < 2 || numbers.some((number, index) => number !== index + 1)) return false;
   const other = LOOSE_OPTION.exec(body[lastOption]!)![2]!;
   const tail = [other, ...body.slice(lastOption + 1)].join(' ');
-  return /^(?:None of the above|Other) Optionally, add details in notes/.test(tail);
+  // Closed row form: TRAE's own last row carries either the 0.214 notes
+  // description or the 0.219 "Type your answer." description.
+  if (/^(?:None of the above|Other) (?:Optionally, add details in notes|Type your answer)/.test(tail)) return true;
+  // 0.219 inline Other editor: the last numbered row is the placeholder or
+  // the typed value, and the footer offers "clear answer".
+  if (set.has('tab or esc clear answer')) return true;
+  return false;
 }
 
 function looseConfirmPageVisible(rows: string[]): boolean {
@@ -488,6 +574,7 @@ export function traexQuestionAnswerFromAsk(page: TraexQuestionPage, result: AskR
     const text = sanitizeTraexQuestionNote(custom);
     if (!text) return 'empty custom answer';
     if (text === asyncQuestionPlaceholder(page)) return 'answer is indistinguishable from the native placeholder';
+    if (text === syncInlineQuestionPlaceholder(page)) return 'answer is indistinguishable from the native placeholder';
     return { kind: 'custom', text };
   }
   const real = page.options.filter(option => !option.other);
@@ -530,6 +617,16 @@ function asyncQuestionPlaceholder(page: TraexQuestionPage): string | undefined {
   if (page.delivery !== 'async') return undefined;
   if (page.options.every(option => option.other)) return 'Type your answer';
   return page.options.at(-1)?.other ? 'Other' : undefined;
+}
+
+/** 0.219 sync pages describe their own last row as "Type your answer." in the
+ *  closed form; once focused the inline editor shows the same words without
+ *  the dot as its placeholder. A custom answer equal to that is indistinguishable
+ *  from an empty field in a plain capture, so callers must fail closed. */
+function syncInlineQuestionPlaceholder(page: TraexQuestionPage): string | undefined {
+  if (page.delivery === 'async') return undefined;
+  const last = page.options.at(-1);
+  return last?.other && last.description === OTHER_NEW_DESCRIPTION ? 'Type your answer' : undefined;
 }
 
 /**
