@@ -1,4 +1,5 @@
 import { checkAskFormValues, hasAskForm, type AskFormProblem } from '../../core/ask-form.js';
+import { buildDiffCard, parseUnifiedDiff } from './md-card.js';
 import { renderAskFormBody } from './ask-form-elements.js';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -118,7 +119,7 @@ export function createLarkAskCardDispatcher(
   const upload: typeof uploadFile = (...args) => (deps.uploadFile ?? uploadFile)(...args);
 
   return {
-    async send(ask) {
+    async send(ask, isLive) {
       if (ask.chatId.startsWith('doc:') && !ask.deliveryTarget) {
         throw new AskDispatchError('Confirmation card cannot be delivered: document session has no verified recipient', false);
       }
@@ -136,7 +137,7 @@ export function createLarkAskCardDispatcher(
           throw new AskDispatchError(detail, retryable);
         }
       }
-      const { json: cardJson, promptTruncated, descriptionsTruncated, fits } = renderAskCard(ask);
+      const { json: cardJson, promptTruncated, descriptionsTruncated, diffTruncated, fits } = renderAskCard(ask);
       // Authoritative dead-card guard: a click-only ask (thread text is rejected)
       // must ship with real answer controls. At the size limit the renderer falls
       // back to a markdown-only list; sending that would leave a card nobody can
@@ -187,7 +188,9 @@ export function createLarkAskCardDispatcher(
       // re-send after a daemon restart (restart-resume) dedupes server-side and
       // returns the ORIGINAL message_id instead of posting a second card.
       const uuid = ask.dispatchUuid;
-      const truncated = promptTruncated || descriptionsTruncated;
+      const review = ask.questions[0]?.diff !== undefined;
+      const truncated = promptTruncated || descriptionsTruncated || diffTruncated;
+      if (review && !fits) throw new AskDispatchError('Diff confirmation exceeds the card limit', false);
       // 权限确认卡（hook 权限请求与 Codex App native-permission）批准的是真实
       // 操作：审批人看不到完整内容时不能发出「允许」按钮。isPermissionApprovalAsk
       // 是 isHookPermissionAsk 的超集（后者保留 daemon 派生 permissionRequest=false
@@ -197,9 +200,15 @@ export function createLarkAskCardDispatcher(
       if (permissionApproval && truncated && !fits) {
         throw new AskDispatchError('Permission approval card cannot show the full operation', false);
       }
-      const sendAttachment = () => sendPromptAttachment(ask, upload, (content, fileUuid) => canReplyToRoot
-        ? reply(ask.larkAppId, replyRoot!, content, 'file', true, fileUuid)
-        : sendToRecipient(content, 'file', fileUuid));
+      const ensureLiveReview = () => {
+        if (review && isLive && !isLive()) throw new AskDispatchError('Review no longer pending', false, { releasedBySettle: true });
+      };
+      const sendAttachment = () => sendPromptAttachment(ask, upload, (content, fileUuid) => {
+        ensureLiveReview();
+        return canReplyToRoot
+          ? reply(ask.larkAppId, replyRoot!, content, 'file', true, fileUuid)
+          : sendToRecipient(content, 'file', fileUuid);
+      });
       const attachmentFailed = (err: unknown) => logger.warn(`[ask:${ask.askId}] failed to send full-question attachment; sending truncated card only: ${
         err instanceof Error ? err.message : String(err)}`);
       try {
@@ -212,18 +221,21 @@ export function createLarkAskCardDispatcher(
         // 投递失败结束、bridge 回绝操作。
         if (truncated && fits) {
           try { await sendAttachment(); } catch (err) {
-            if (permissionApproval || classifyAskDispatchError(err).retryable) throw err;
+            if (permissionApproval || review || classifyAskDispatchError(err).retryable) throw err;
             attachmentFailed(err);
           }
         }
+        ensureLiveReview();
         const messageId = canReplyToRoot
           ? await reply(ask.larkAppId, replyRoot!, cardJson, 'interactive', true, uuid)
           : await sendToRecipient(cardJson, 'interactive', uuid);
         // 截到最小仍超预算的卡大概率被飞书拒收：附件改在卡片送达后发，避免话题里只留下一个孤立文件；
         // 此时卡片已送达，附件失败只记日志。
         if (truncated && !fits) await sendAttachment().catch(attachmentFailed);
+        if (review && !messageId) throw new AskDispatchError('Missing diff card receipt', false);
         return { messageId };
       } catch (err) {
+        if (err instanceof AskDispatchError) throw err;
         // Re-throw as a typed AskDispatchError so the broker's bounded retry can
         // decide transient-vs-deterministic without importing HTTP types
         // (codex P1-3). The same uuid is reused on retry → server-side dedupe.
@@ -658,6 +670,25 @@ export function buildAskCard(ask: PendingAsk, result?: AskResult, opts?: { confi
   return renderAskCard(ask, result, opts).json;
 }
 
+// Build once, outside the binary search for a fitting prompt. The panel rows
+// share send --diff's escaping, line limits and preview budget.
+function askDiffPreview(ask: PendingAsk) {
+  const diff = ask.questions[0]?.diff;
+  if (diff === undefined) return undefined;
+  try {
+    const files = parseUnifiedDiff(diff);
+    if (!files.some(f => f.added || f.removed || f.notes.length)) throw new Error('Empty diff');
+    const { card, stats, preview } = buildDiffCard(files);
+    const truncated = preview.truncated || files.some(f => f.binary);
+    const locale = localeForBot(ask.larkAppId);
+    const summary = t('card.ask.diff_summary', { files: files.length, added: stats.added!, removed: stats.removed! }, locale);
+    const content = truncated ? summary + ' ' + t('card.ask.diff_attachment', undefined, locale) : summary;
+    return { truncated, elements: [{ tag: 'markdown', content }, ...card.body.elements.slice(1)] };
+  } catch {
+    throw new AskDispatchError('Cannot render this unified diff', false);
+  }
+}
+
 /**
  * 按飞书卡片请求体 30KB 上限（与 turn reply card 同一把尺子）与 Card 2.0 每卡 200 个元素的上限渲染 ask 卡：
  * 先选能放进元素上限的最密排布（每选项一行 → 裸勾选框 → 每问一个下拉框 → 去掉分区与题型小字），
@@ -670,7 +701,8 @@ export function renderAskCard(
   ask: PendingAsk,
   result?: AskResult,
   opts?: { confirmEmptyArmed?: boolean },
-): { json: string; promptTruncated: boolean; descriptionsTruncated: boolean; fits: boolean } {
+) {
+  const preview = askDiffPreview(ask);
   const measureUuid = ask.dispatchUuid ?? ASK_DISPATCH_UUID_WORST_CASE;
   const receiveId = ask.deliveryTarget?.openId ?? ask.chatId;
   const fits = (json: string) => turnReplyCardRequestBytes(json, receiveId, measureUuid) <= TURN_REPLY_CARD_MAX_BYTES;
@@ -680,7 +712,7 @@ export function renderAskCard(
   const withinElements = (json: string) => countCardElements(JSON.parse(json)) <= ASK_CARD_ELEMENT_LIMIT;
   let last: Rendered | undefined;
   for (const density of ASK_DENSITIES) {
-    const render = (promptCap: number, descriptionCap: number) => renderAskCardWithCap(ask, result, opts, promptCap, descriptionCap, density);
+    const render = (promptCap: number, descriptionCap: number) => renderAskCardWithCap(ask, result, opts, promptCap, descriptionCap, density, preview?.elements);
     const fitBytes = (): Rendered => {
       const full = render(Infinity, Infinity);
       if (fits(full.json)) return { json: full.json, promptTruncated: false, descriptionsTruncated: full.descriptionsTruncated, fits: true };
@@ -696,9 +728,9 @@ export function renderAskCard(
     // uncut render over the element limit rules this density out before any byte fitting.
     if (density !== ASK_DENSITIES.at(-1) && !withinElements(render(Infinity, Infinity).json)) continue;
     last = fitBytes();
-    if (density === ASK_DENSITIES.at(-1) || (last.fits && withinElements(last.json))) return last;
+    if (density === ASK_DENSITIES.at(-1) || (last.fits && withinElements(last.json))) break;
   }
-  return last!;
+  return { ...last!, fits: last!.fits && (!preview || withinElements(last!.json)), diffTruncated: !!preview?.truncated };
 }
 
 const ASK_CONTROL_TAGS = new Set([
@@ -777,12 +809,14 @@ function capPrompt(prompt: string, cap: number, locale?: Locale): string {
 export function askPromptAttachmentText(ask: PendingAsk): string {
   const locale = localeForBot(ask.larkAppId);
   const separator = locale === 'en' ? ': ' : '：';
-  return ask.questions.map((q, i) => {
+  const questions = ask.questions.map((q, i) => {
     const lines = [`## ${t('card.ask.question_n', { n: i + 1 }, locale)}`, '', q.prompt];
     if (q.options.length) lines.push('', ...q.options.map(o => o.description
       ? `- ${o.label}${separator}${o.description.replace(/\n/g, '\n  ')}` : `- ${o.label}`));
     return lines.join('\n');
   }).join('\n\n') + '\n';
+  const diff = ask.questions[0]?.diff;
+  return diff === undefined ? questions : questions + '\n## Diff\n\n' + diff;
 }
 
 async function sendPromptAttachment(
@@ -795,10 +829,12 @@ async function sendPromptAttachment(
     const path = join(dir, `ask-${ask.askId.replace(/[^\w-]/g, '_').slice(0, 40)}-question.md`);
     writeFileSync(path, askPromptAttachmentText(ask), { mode: 0o600 });
     const fileKey = await upload(ask.larkAppId, path);
+    if (ask.questions[0]?.diff !== undefined && !fileKey) throw new Error('Missing diff attachment key');
     const uuid = ask.dispatchUuid
       ? `askf_${createHash('sha256').update(ask.dispatchUuid).digest('hex').slice(0, 32)}`
       : undefined;
-    await deliver(JSON.stringify({ file_key: fileKey }), uuid);
+    const receipt = await deliver(JSON.stringify({ file_key: fileKey }), uuid);
+    if (ask.questions[0]?.diff !== undefined && !receipt) throw new Error('Missing diff attachment receipt');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -811,6 +847,7 @@ function renderAskCardWithCap(
   promptCap: number,
   descriptionCap: number,
   density: AskDensity,
+  diffElements?: Record<string, unknown>[],
 ): { json: string; descriptionsTruncated: boolean } {
   const locale = localeForBot(ask.larkAppId);
   const mention = askMention(ask, result);
@@ -824,6 +861,7 @@ function renderAskCardWithCap(
       document: ask.deliveryTarget.fileToken, comment: ask.deliveryTarget.commentId,
     }, locale) });
   }
+  if (diffElements) elements.push(...diffElements);
   let header: Record<string, unknown>;
   let descriptionsTruncated: boolean;
   if (!result && density === 'list') {

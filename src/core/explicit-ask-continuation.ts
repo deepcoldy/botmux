@@ -579,11 +579,15 @@ export function explicitAskRecoveryRequest(receipt: ExplicitAskReceipt, key: str
   if (receipt.input.deliveryTarget || receipt.input.chatId.startsWith('doc:')) {
     throw new Error('Document ask automatic recovery requires a bound document turn; reconnect to the original ask');
   }
+  // Retain revision identity without copying a potentially large patch into
+  // the next model turn. The original receipt remains intact for replay.
+  const questions = receipt.input.questions.map(({ diff, ...question }) => diff === undefined
+    ? question : { ...question, diffSha256: createHash('sha256').update(diff).digest('hex') });
   return {
     source: { type: 'ui', connectorId: 'ask-continuation', requestId: key },
     target: { kind: 'turn', sessionId: receipt.input.sessionId },
     envelope: { format: 'json', sourceName: 'Ask result recovery', trusted: false,
-      payload: { requestId: receipt.input.requestId, questions: receipt.input.questions, result: receipt.result } },
+      payload: { requestId: receipt.input.requestId, questions, result: receipt.result } },
     instruction: 'Recover the result of this existing Ask in the original task and session. Read current task state and verify the question, scope and solution revision before consuming this decision. Do not ask it again, create a new task, or replay completed development, tests or deployment. A timeout or invalidation is not approval. Record the existing decision and continue only already-authorized pending work; if scope no longer matches, retain the evidence and report the conflict.',
     options: { asyncReturnSessionId: true, turnIdempotencyKey: key,
       allowChatMessages: chatType === 'group', suppressFinalOutput: true },

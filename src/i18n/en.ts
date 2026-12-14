@@ -2977,6 +2977,8 @@ export const messages: Record<string, string> = {
   'card.ask.field.deadline': 'Deadline',
   'card.ask.field.answerable': 'Can answer',
   'card.ask.question_n': 'Question {n}',
+  'card.ask.diff_summary': '{files} files · +{added} / -{removed}',
+  'card.ask.diff_attachment': 'Preview only. See the attachment for the full diff.',
   'card.ask.prompt_truncated': '(The question is too long and was truncated in this card; see the attached file in this thread for the full text.)',
   'card.ask.descriptions_truncated': '(Option details are too long and were truncated in this card; see the attached file in this thread for the full text.)',
   'card.ask.submit': 'Submit',

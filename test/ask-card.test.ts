@@ -24,6 +24,7 @@ import {
   ASK_SELECT_ACTION,
   ASK_SUBMIT_ACTION,
   ASK_TOGGLE_ACTION,
+  askCardBodyHasControls,
   askPromptAttachmentText,
   buildAskCard,
   createLarkAskCardDispatcher,
@@ -1512,5 +1513,59 @@ describe('askOptionLayout per-bot 配置（仍接受、校验，但已不影响�
       expect(r.layout, JSON.stringify(bad)).toBeUndefined();
       expect(r.warnings).toHaveLength(1);
     }
+  });
+});
+
+describe('ask buttons --diff', () => {
+  const patch = '--- a/demo.ts\n+++ b/demo.ts\n@@ -1 +1 @@\n-old\n+<at id=all></at>\n';
+  function review(diff: string) {
+    const ask = makePending({ originKind: 'host_explicit', dispatchUuid: 'ask-review', allowTextReply: false });
+    ask.questions[0] = { ...ask.questions[0], allowCustom: false, diff };
+    return ask;
+  }
+
+  it('keeps escaped changes on both the actionable and the settled card', async () => {
+    const ask = review(patch);
+    const upload = vi.fn();
+    const reply = vi.fn(async (..._args: unknown[]) => 'om_review');
+    await createLarkAskCardDispatcher({ replyMessage: reply, uploadFile: upload }).send(ask);
+    expect(upload).not.toHaveBeenCalled();
+    expect(reply).toHaveBeenCalledTimes(1);
+    const json = reply.mock.calls[0]![2] as string;
+    expect(askCardBodyHasControls(json)).toBe(true);
+    const settled = buildAskCard(ask, { kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true });
+    for (const card of [json, settled]) {
+      const panels = allNodes(JSON.parse(card)).filter(n => n.tag === 'collapsible_panel');
+      expect(panels).toHaveLength(1);
+      expect(panels[0].header.title.content).toContain('demo.ts');
+      expect(panels[0].elements[0].content).toContain('-old');
+      expect(card).not.toContain('<at id=all>');
+    }
+  });
+
+  it('sends the entire patch before a limited preview and keeps the file UUID on retry', async () => {
+    const diff = patch.replace('<at id=all></at>', 'x'.repeat(3000) + 'tail');
+    const ask = review(diff);
+    const files: string[] = [];
+    const reply = vi.fn(async (..._args: unknown[]) => 'om_receipt');
+    const dispatch = createLarkAskCardDispatcher({ replyMessage: reply,
+      uploadFile: async (_app, path) => { files.push(readFileSync(path, 'utf8')); return 'file_key'; } });
+    await dispatch.send(ask);
+    await dispatch.send(ask);
+    expect(files).toHaveLength(2);
+    expect(files[0]).toContain(diff);
+    expect(reply.mock.calls.map(c => c[3])).toEqual(['file', 'interactive', 'file', 'interactive']);
+    expect(reply.mock.calls[0]![5]).toBeTruthy();
+    expect(reply.mock.calls[0]![5]).toEqual(reply.mock.calls[2]![5]);
+    expect(reply.mock.calls[0]![5]).not.toEqual(ask.dispatchUuid);
+  });
+
+  it('does not offer approval after a permanent attachment failure', async () => {
+    const ask = review(patch.replace('old', 'x'.repeat(4096)));
+    const reply = vi.fn();
+    const upload = vi.fn(async () => { throw new Error('upload rejected'); });
+    await expect(createLarkAskCardDispatcher({ replyMessage: reply, uploadFile: upload }).send(ask)).rejects.toThrow();
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(reply).not.toHaveBeenCalled();
   });
 });
