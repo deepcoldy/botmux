@@ -4,7 +4,8 @@ import { hasDutyPublishPermission } from '../src/utils/duty-turn.js';
 import type { Session } from '../src/types.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { writeRoleReplyPrivately } from '../src/core/role-resolver.js';
-import { getActiveSessionsRegistry, publishDutyReply, setActiveSessionsRegistry } from '../src/core/worker-pool.js';
+import * as sessionStore from '../src/services/session-store.js';
+import { closeSession, getActiveSessionsRegistry, publishDutyReply, setActiveSessionsRegistry } from '../src/core/worker-pool.js';
 import { decideDashboardAuth } from '../src/dashboard/auth.js';
 import { handlePrivateGuidance } from '../src/services/private-guidance-lark.js';
 import { dutyPublicationUuid } from '../src/services/duty-publication.js';
@@ -84,15 +85,16 @@ it('returns history replies to the operator and publishes exactly the earlier an
   expect(publish.mock.calls).toEqual([[session.sessionId, 'first private answer', expect.stringMatching(/^duty_/), undefined, expect.any(Function)]]);
 });
 
-it('keeps a timed-out history turn running and accepts its late final through the trusted sink', async () => {
+it('keeps an accepted history turn running until its final arrives', async () => {
   const session = { sessionId: randomUUID(), chatType: 'group', chatId: 'oc_group', cliId: 'codex-app',
     larkAppId: 'app', cliSessionId: randomUUID() } as Session;
   const { call, open, dispatch, publish } = fixture(session);
-  dispatch.mockResolvedValue({ ok: false, errorCode: 'wait_timeout', error: 'wait timeout' });
+  dispatch.mockResolvedValue({ ok: true, action: 'queued' });
   await call({ op: 'append', text: 'long private task', revision: (await open()).revision });
   await vi.waitFor(async () => expect((await open()).turns[0]?.state).toBe('running'));
   const running = await open();
   expect(running.busy).toBe(true);
+  expect(dispatch.mock.calls[0]![0].options).not.toHaveProperty('timeoutMs');
   const internal = dispatch.mock.calls[0]![2];
   internal?.onLateFinalOutput?.('answer after the caller stopped waiting');
   const answered = await open();
@@ -102,7 +104,39 @@ it('keeps a timed-out history turn running and accepts its late final through th
   expect(publish).toHaveBeenCalledOnce();
 });
 
-it.each(['timeout-first', 'final-first'] as const)('preserves the frozen target across %s settlement for cross-channel dedup', async order => {
+it('settles a running private turn when the operator closes the session', async () => {
+  const previous = getActiveSessionsRegistry();
+  vi.useFakeTimers();
+  sessionStore.init('app');
+  try {
+    const session = sessionStore.createSession('oc_group', 'om_original', 'example', 'group', 'thread');
+    Object.assign(session, { larkAppId: 'app', cliId: 'codex-app', cliSessionId: randomUUID() });
+    sessionStore.updateSession(session);
+    const { ds, call, open, dispatch } = fixture(session, { scope: 'thread', chatId: session.chatId });
+    setActiveSessionsRegistry(new Map([[session.rootMessageId, ds]]));
+    dispatch.mockResolvedValue({ ok: true, action: 'queued' });
+    await call({ op: 'append', text: 'private task', revision: (await open()).revision });
+    await vi.advanceTimersByTimeAsync(0);
+    const turn = (await open()).turns[0]!;
+    expect(turn.state).toBe('running');
+    const sink = dispatch.mock.calls[0]![2]!;
+    ds.pendingWaitPromises = new Map([[turn.dispatchTurnId!, {
+      started: true, resolve: sink.onLateFinalOutput!, reject: sink.onLateFailure!,
+    }]]);
+
+    await closeSession(session.sessionId, { explicitClose: true, userClosed: true, awaitWorkerExit: false });
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(sessionStore.getSessionFresh(session.sessionId)?.status).toBe('closed');
+    expect((await open()).turns[0]).toMatchObject({ state: 'failed', answeredAt: expect.any(Number) });
+    expect(ds.pendingWaitPromises?.has(turn.dispatchTurnId!)).toBe(false);
+  } finally {
+    setActiveSessionsRegistry(previous);
+    sessionStore.init('app', { owner: false });
+    vi.useRealTimers();
+  }
+});
+
+it.each(['accepted-first', 'final-first'] as const)('preserves the frozen target across %s settlement for cross-channel dedup', async order => {
   const session = { sessionId: randomUUID(), chatType: 'group', chatId: 'oc_group', cliId: 'codex-app',
     larkAppId: 'app', cliSessionId: randomUUID(), scope: 'chat', dutyPrivateTranscript: true } as Session;
   const { call, open, dispatch, publish } = fixture(session, { scope: 'chat', chatId: 'oc_group' });
@@ -119,10 +153,10 @@ it.each(['timeout-first', 'final-first'] as const)('preserves the frozen target 
   const pending = await open();
   expect(pending.turns[0]?.target).toEqual({ mode: 'plain', chatId: 'oc_group' });
   const turn = pending.turns[0]!;
-  const timeout = () => settle({ ok: false, triggerId: turn.dispatchTurnId, errorCode: 'wait_timeout', error: 'timeout' });
+  const accepted = () => settle({ ok: true, triggerId: turn.dispatchTurnId, action: 'queued' });
   const final = () => internal?.onLateFinalOutput?.('public answer');
-  if (order === 'timeout-first') { timeout(); await vi.waitFor(async () => expect((await open()).turns[0]?.state).toBe('running')); final(); }
-  else { final(); timeout(); }
+  if (order === 'accepted-first') { accepted(); await vi.waitFor(async () => expect((await open()).turns[0]?.state).toBe('running')); final(); }
+  else { final(); accepted(); }
   await vi.waitFor(async () => expect((await open()).turns[0]?.answer).toBe('public answer'));
   const answered = await open();
   expect(answered.turns[0]?.target).toEqual({ mode: 'plain', chatId: 'oc_group' });

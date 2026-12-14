@@ -38,7 +38,6 @@ export function privateGuidanceCliId(session: Session): Session['cliId'] {
 
 export const dutyHistoryTurnPrefix = 'trg_duty_history_';
 export const dutyPublishTurnPrefix = dutyHistoryTurnPrefix + 'publish_';
-export const dutyTurnTimeoutMs = 300_000;
 
 /** Persist the dashboard record ↔ worker turn binding before dispatch. New IDs
  * carry no wall-clock expiry: the exact live-turn capability is the authority,
