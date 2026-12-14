@@ -779,4 +779,26 @@ describe('TraexQuestionBridge 0.219 inline Other overlap regressions', () => {
     expect(h.notices).toContain('worker.traex_question.write_failed');
     h.bridge.dispose();
   });
+
+  it('exits an EMPTY pre-existing inline editor after a fail so it cannot stick', async () => {
+    // The human focused Other (opening the inline editor) but typed nothing.
+    // An option-plus-note answer fails closed on the inline surface; exiting
+    // the empty editor with Tab loses no text and leaves the next card's
+    // option answer enterable (a non-empty human value is covered separately
+    // and must be preserved).
+    const tui = new FakeTraex219Multi();
+    tui.pointer = 4;
+    tui.mode = 'inline';
+    tui.inlineText = '';
+    const h = harness219(tui);
+    h.bridge.kick();
+    await vi.advanceTimersByTimeAsync(TRAEX_QUESTION_STABLE_MS * 2 + 400);
+    h.asks[0]!.answer(answered(['1'], { notes: ['only cache'] }));
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(h.tui.submitted).toEqual([]);
+    expect(h.tui.inputs).toContain('Tab');
+    expect(tui.mode).toBe('closed');
+    expect(h.notices).toContain('worker.traex_question.not_written');
+    h.bridge.dispose();
+  });
 });
