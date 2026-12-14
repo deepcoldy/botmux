@@ -1311,7 +1311,8 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
       expect(body).toMatchObject({ ok: true, status: 'delivered', delivery: 'platform_dm' });
       expect(JSON.stringify(body)).not.toMatch(/https?:/);
       expect(platformRequest).toHaveBeenCalledTimes(1);
-      expect(platformRequest.mock.calls[0][0]).toEqual({ unionId: 'on_sender', appId: 'cli_test', tools: ['bytedcli'], sessionId: 'auth-session', turnId: 'om_turn' });
+      expect(platformRequest.mock.calls[0][0]).toEqual({ unionId: 'on_sender', appId: 'cli_test', tools: ['bytedcli'], sessionId: 'auth-session', turnId: 'om_turn',
+        replyAnchor: { replyToMessageId: 'om_turn', rootMessageId: 'om_root', replyInThread: true } });
       expect(dm).not.toHaveBeenCalled();
       expect(ephemeral).not.toHaveBeenCalled();
       expectNoDeviceLogin();
@@ -1349,7 +1350,8 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
         },
       } } as any);
       expect(await (await ask({ provider: 'bytedcli' })).json()).toMatchObject({ ok: true, delivery: 'platform_dm' });
-      expect(platformRequest).toHaveBeenCalledExactlyOnceWith({ unionId: 'on_sender', appId: 'cli_test', tools: ['bytedcli'], sessionId: 'auth-session', turnId: 'om_turn' });
+      expect(platformRequest).toHaveBeenCalledExactlyOnceWith({ unionId: 'on_sender', appId: 'cli_test', tools: ['bytedcli'], sessionId: 'auth-session', turnId: 'om_turn',
+        replyAnchor: { replyToMessageId: 'om_turn', rootMessageId: 'om_root', replyInThread: true } });
       expectNoDeviceLogin();
     });
 
