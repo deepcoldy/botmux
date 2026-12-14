@@ -9,6 +9,11 @@ import {
 } from './control-audit.js';
 import { logger } from '../utils/logger.js';
 import { parseWorkflowSidebarEntryPath } from '../core/workflow-sidebar-link.js';
+import {
+  hostedOAuthAppMarked,
+  hostedOAuthTransportFor,
+  hostedOAuthUnavailableError,
+} from '../utils/hosted-oauth-transport.js';
 
 export const DASHBOARD_SESSION_COOKIE = 'botmux_dashboard_session';
 export const DEFAULT_DASHBOARD_SESSION_TTL_MS = 30 * 60_000;
@@ -62,10 +67,18 @@ export interface DashboardAuthIdentity {
   expiresAt: number;
 }
 
-/** H5 login works only with an app, its secret and an allowlist; the
- *  controller answers 404 / 503 otherwise. */
+/** H5 accepts either direct AppSecret credentials or a fully registered hosted
+ * transport. A hosted-but-unavailable marker never falls back to residual env secrets. */
+function dashboardH5CredentialUsable(config: Pick<DashboardH5AuthConfig, 'appId' | 'appSecret'>): boolean {
+  if (!config.appId) return false;
+  if (hostedOAuthAppMarked(config.appId)) {
+    return typeof hostedOAuthTransportFor(config.appId)?.exchangeH5Code === 'function';
+  }
+  return !!config.appSecret;
+}
+
 export function dashboardH5LoginUsable(config: Pick<DashboardH5AuthConfig, 'enabled' | 'appId' | 'appSecret' | 'allowedOpenIds'>): boolean {
-  return config.enabled && !!config.appId && !!config.appSecret && config.allowedOpenIds.length > 0;
+  return config.enabled && dashboardH5CredentialUsable(config) && config.allowedOpenIds.length > 0;
 }
 
 /** Re-apply the current process policy wherever a persisted session is used.
@@ -452,7 +465,9 @@ export function createFeishuH5CodeExchanger(
   const timeoutMs = opts.timeoutMs ?? DEFAULT_EXCHANGE_TIMEOUT_MS;
   return {
     async exchange(code: string, outerSignal?: AbortSignal): Promise<{ openId: string; unionId?: string }> {
-      if (!config.appId || !config.appSecret) throw new Error('auth_not_configured');
+      const hosted = hostedOAuthAppMarked(config.appId);
+      if (!config.appId || (!hosted && !config.appSecret)) throw new Error('auth_not_configured');
+      if (hosted && !hostedOAuthTransportFor(config.appId)?.exchangeH5Code) throw hostedOAuthUnavailableError();
       // 每次交换都重新解析 effective origin：全局/config/平台基址热切后，
       // 下一次 H5 登录的授权码交换必须走新域，而不是控制器创建时冻结的旧域。
       const base = larkHosts(config.brand).openApi;
@@ -462,6 +477,28 @@ export function createFeishuH5CodeExchanger(
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       timer.unref?.();
       try {
+        if (hosted) {
+          // Re-read the live registration so unbind/credential loss after the
+          // controller was created cannot fall through to direct token exchange.
+          const transport = hostedOAuthTransportFor(config.appId);
+          if (!transport?.exchangeH5Code) throw hostedOAuthUnavailableError();
+          const result = await transport.exchangeH5Code({
+            appId: config.appId,
+            brand: config.brand,
+            code,
+            signal: controller.signal,
+          });
+          if (!result.ok || result.body.error) throw new Error('provider_rejected');
+          const openId = result.body.openId;
+          const unionId = result.body.unionId;
+          if (typeof openId !== 'string' || !validOpenId(openId)) throw new Error('provider_identity_missing');
+          return {
+            openId,
+            ...(typeof unionId === 'string' && /^on_[A-Za-z0-9_-]{6,128}$/.test(unionId)
+              ? { unionId }
+              : {}),
+          };
+        }
         const appResponse = await fetchImpl(`${base}/open-apis/auth/v3/app_access_token/internal`, {
           method: 'POST',
           headers: { 'content-type': 'application/json; charset=utf-8' },
@@ -1020,7 +1057,7 @@ export function createDashboardH5AuthController(opts: DashboardH5AuthControllerO
       json(res, 404, { ok: false, error: 'h5_auth_disabled' });
       return true;
     }
-    if (!config.appId || !config.appSecret || allowed.size === 0) {
+    if (!dashboardH5CredentialUsable(config) || allowed.size === 0) {
       json(res, 503, { ok: false, error: 'h5_auth_not_configured' });
       return true;
     }

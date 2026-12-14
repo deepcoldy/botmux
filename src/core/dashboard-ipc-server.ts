@@ -845,7 +845,8 @@ import {
   parseHostedLarkEnvelope,
 } from '../im/lark/hosted/hosted-delivery.js';
 import { deliverHostedLarkEnvelope } from '../im/lark/transport/hosted-connection.js';
-import { generateAuthUrl, tryHandleCallbackUrl, getFeedGroupAuthStatus, isUsableOpenId, listAuthorizedUsers, FEED_GROUP_OAUTH_SCOPES, requestUserAuthorization, checkUserTokenScopes, type UserAuthorizationPollResult } from '../utils/user-token.js';
+import { generateAuthUrl, tryHandleCallbackUrl, getFeedGroupAuthStatus, isUsableOpenId, listAuthorizedUsers, FEED_GROUP_OAUTH_SCOPES, requestUserAuthorization, checkUserTokenScopes, HostedDeviceFlowUnsupportedError, type UserAuthorizationPollResult } from '../utils/user-token.js';
+import { HOSTED_DEVICE_FLOW_UNSUPPORTED_MESSAGE } from '../utils/hosted-oauth-transport.js';
 import { describeMissingUserScopes, type AppVersionReviewLookup } from '../utils/lark-app-version.js';
 import { queryTriggerUserAuthStatus } from '../services/trigger-user-auth-status.js';
 import { listConfiguredAuthorizationUsers, revokePlatformAuthorizationUser, PlatformAuthorizationError } from '../services/platform-authorization-users.js';
@@ -7215,14 +7216,15 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
 });
 
 /**
- * `auth wait` 的失败详情。目前只有 `authorization_scope_missing` 有：点名缺了哪几项 scope，
- * 查得到应用新版本卡在企业审核时一并说明——光一个错误码会让 agent 猜原因（实测猜成
- * 「默认 scope 里混了应用身份专属权限」）。错误码本身不变，调用方的判定逻辑不受影响。
+ * `auth wait` 的失败详情。`authorization_scope_missing` 点名缺了哪几项 scope，
+ * 查得到应用新版本卡在企业审核时一并说明；托管设备流不支持时明确引导 `/login`
+ * 授权码流程。错误码本身不变，调用方的判定逻辑不受影响。
  */
 export function authorizationFailureDetails(
   result: Extract<UserAuthorizationPollResult, { status: 'failed' }>,
   locale: Locale,
 ): { missingScopes?: string[]; appVersionReview?: { state: AppVersionReviewLookup['state']; version?: string }; message?: string } {
+  if (result.error === 'device_flow_unsupported') return { message: HOSTED_DEVICE_FLOW_UNSUPPORTED_MESSAGE };
   if (!result.missingScopes?.length) return {};
   const review = result.appVersionReview;
   return {
@@ -8141,6 +8143,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
     const appId = cfg.larkAppId;
     const brand = normalizeBrand(cfg.brand);
     const appSecret = cfg.larkAppSecret;
+    const transportIdentity = JSON.stringify(cfg.larkTransport ?? { mode: 'direct' });
     const larkPolicy = boundLarkPlatformPolicy(cfg);
     // Config edits replace the policy on the existing config object. Freeze the
     // Lark decision before awaiting OAuth, leaving other capabilities independent.
@@ -8148,7 +8151,9 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
       try {
         const sourceLive = getBot(appId).config;
         const live=internalOrigin?{...sourceLive,triggerUserAuth:internalToolCredentialPolicy(sourceLive,'lark-cli')}:sourceLive;
-        return (!internalOrigin||internalCurrent())&&live.larkAppSecret === appSecret && normalizeBrand(live.brand) === brand
+        return (!internalOrigin||internalCurrent())&&live.larkAppSecret === appSecret
+          && JSON.stringify(live.larkTransport ?? { mode: 'direct' }) === transportIdentity
+          && normalizeBrand(live.brand) === brand
           && !larkUserNative(live.triggerUserAuth)
           && (!!boundTool || triggerUserAuthApplies(live.triggerUserAuth, 'lark-cli'))
           && boundLarkPlatformPolicy(live) === larkPolicy;
@@ -8251,8 +8256,11 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
       authorization = await requestUserAuthorization(
         appId, appSecret, brand, scopes, callerOpenId, isAuthorizationValid, cfg.openApiBaseUrl,
       );
-    } catch {
+    } catch (error) {
       if (!authorizationPolicyStillCurrent()) return jsonRes(res, 409, { ok: false, error: 'auth_request_expired' });
+      if (error instanceof HostedDeviceFlowUnsupportedError) {
+        return jsonRes(res, 501, { ok: false, error: 'device_flow_unsupported', message: error.message });
+      }
       return jsonRes(res, 502, { ok: false, error: 'authorization_request_failed' });
     }
     if (!authorizationPolicyStillCurrent()) return jsonRes(res, 409, { ok: false, error: 'auth_request_expired' });

@@ -104,7 +104,7 @@ import {
   parseLarkTransportConfig,
   type LarkTransportConfig,
 } from './im/lark/hosted/transport-config.js';
-import { syncHostedOAuthApp } from './utils/hosted-oauth-transport.js';
+import { syncHostedOAuthTransport, __testOnly_resetHostedOAuthClient } from './im/lark/hosted/hosted-oauth-client.js';
 import type { BotSkillPolicy, SkillSelector } from './core/skills/types.js';
 import { normalizeStartupCommandList } from './core/startup-commands.js';
 import { DAEMON_COMMANDS, SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
@@ -3091,6 +3091,7 @@ let parsedNativeSubagentRuntimeStatus = new WeakMap<BotConfig, NativeSubagentRun
 
 export function __testOnly_resetBotRegistry(): void {
   clearCodexInstanceBots();
+  __testOnly_resetHostedOAuthClient();
   bots.clear();
   activeOpenApiBaseUrls.clear();
   larkDomainConnections.clear();
@@ -3325,7 +3326,7 @@ export function registerBot(cfg: BotConfig): BotState {
     cfg.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
   );
   const { client, uploadClient } = createRegisteredLarkClients(cfg, openApiBaseUrl);
-  syncHostedOAuthApp(cfg.larkAppId, cfg.larkTransport?.mode === 'hosted');
+  syncHostedOAuthTransport(cfg);
   const state: BotState = {
     config: cfg,
     nativeSubagentRuntimeState,
@@ -3572,6 +3573,7 @@ export function hotReloadBotConfigSnapshot(
     ? { status: 'valid', policy: current.nativeSubagentRuntime! }
     : { status: nextRuntimeStatus };
   registerCodexInstanceBot(current);
+  syncHostedOAuthTransport(current);
   refreshBotOpenApiTransport(larkAppId);
   if (current.turnResults?.enabled !== true || current.apiOnly || current.readIsolation) {
     getTurnResultRuntime()?.clearBot(current.larkAppId);
