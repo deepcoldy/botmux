@@ -75,6 +75,9 @@ describe('same-host status delivery', () => {
     expect(await tryInternalSignal({...event,executionChatId:'oc_wrong'},{...send,chatId:'oc_wrong'})).toBe(false);
     resolve.mockImplementationOnce(peer).mockImplementationOnce(id=>({appId:id,secret:'rotated'}));
     expect(await tryInternalSignal(event,send)).toBe(false);
+    resolve.mockImplementationOnce(id=>({...peer(id),revision:'hosted-old'}))
+      .mockImplementationOnce(id=>({...peer(id),revision:'hosted-replacement'}));
+    expect(await tryInternalSignal(event,send)).toBe(false);
     expect(persist).not.toHaveBeenCalled();
   });
 });

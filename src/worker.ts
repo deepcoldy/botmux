@@ -753,6 +753,7 @@ import { baselineJsonlCursor, scanJsonlFromOffset, type JsonlCursor } from './se
 import { fileURLToPath } from 'node:url';
 import { createServer as createHttpServer, type IncomingMessage } from 'node:http';
 import { RiffHostTools, RIFF_HOST_TOOLS_ROUTE } from './services/riff-host-tools.js';
+import { createLocalHostedHostToolServer } from './services/local-hosted-host-tools.js';
 import { platformTerminalBaseUrl, publicReverseProxyBaseUrl } from './platform/binding.js';
 import { createServer as createNetServer, type Server as NetServer, type Socket } from 'node:net';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -4792,6 +4793,7 @@ let shutdownDetachRequestId: string | null = null;
 let shutdownDetachPhase: 'preparing' | 'prepared' | null = null;
 let httpServer: ReturnType<typeof createHttpServer> | null = null;
 const riffHostTools = new RiffHostTools();
+let refreshLocalHostedHostTools: (() => void) | undefined;
 let wss: WebSocketServer | null = null;
 let wsHeartbeat: WsHeartbeat | null = null;
 const wsClients = new Set<WebSocket>();
@@ -9730,6 +9732,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         )) {
           throw new Error(`turn authority mismatch before raw CLI write (${msg.turnId ?? '-'})`);
         }
+        refreshHostedHostToolsForActiveTurn();
         // A passthrough is a real CLI turn and can settle with a terminal, so it
         // gets the same write-anchored execution window as a queued message.
         markTurnExecutionStart(msg.turnId, undefined);
@@ -10384,9 +10387,53 @@ let durableTurnInFlight = false;
 let remoteRunnerRecoveredTurnInFlight = false;
 let remoteRunnerRecoveredTurnIdentity: { turnId: string; dispatchAttempt?: number } | undefined;
 const activeTurnAuthority = new ActiveTurnAuthority((previousTurnId, turnId) => {
+  refreshHostedHostToolsForActiveTurn();
   // Ordered IPC reaches the daemon before any output attributed to the steer.
   send({ type: 'active_turn_envelope_changed', previousTurnId, turnId });
 });
+
+/** Serve the reviewed host-tool surface on this session's outbox Unix socket.
+ * This is transport wiring only: RiffHostTools still owns capability checks,
+ * argv/file validation, current-turn fences and durable operation receipts. */
+function localHostedHostToolOptions(
+  cfg: Extract<DaemonToWorker, { type: 'init' }>, outbox: string, baseEnv: NodeJS.ProcessEnv,
+) {
+  if (!cfg.larkHosted) return {};
+  const observedBackend = backend;
+  const observedSessionId = sessionId;
+  const local = createLocalHostedHostToolServer(riffHostTools, {
+    outbox, dataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
+    sessionId: cfg.sessionId, appId: cfg.larkAppId, chatId: cfg.chatId,
+    rootMessageId: cfg.rootMessageId, workingDir: cfg.workingDir, initialTurnId: cfg.turnId,
+    env: baseEnv, authority: () => activeTurnAuthority.identity(),
+    isCurrent: (turnId, attempt) => backend === observedBackend && effectiveBackendType !== 'riff'
+      && !fatalWorkerErrorPending && sessionId === observedSessionId
+      && activeTurnAuthority.identity().turnId === turnId
+      && activeTurnAuthority.identity().dispatchAttempt === attempt,
+  });
+  const refresh = local.refresh;
+  refreshLocalHostedHostTools = refresh;
+  try { refresh(); }
+  catch (error) {
+    if (refreshLocalHostedHostTools === refresh) refreshLocalHostedHostTools = undefined;
+    throw error;
+  }
+  return {
+    hostToolServer: {
+      ...local.hostToolServer,
+      onClose: () => {
+        local.hostToolServer.onClose();
+        if (refreshLocalHostedHostTools === refresh) refreshLocalHostedHostTools = undefined;
+      },
+    },
+  };
+}
+
+function refreshHostedHostToolsForActiveTurn(): void {
+  if (!activeTurnAuthority.identity().turnId) return;
+  try { refreshLocalHostedHostTools?.(); }
+  catch (error) { log(`[hosted-host-tools] capability refresh failed closed: ${(error as Error).message}`); }
+}
 
 function rememberTraexModelLoadSnapshot(snapshot: TraexModelLoadSnapshot | null): void {
   if (!snapshot) return;
@@ -11638,8 +11685,8 @@ function reserveActiveTurn(input: {
   const identity = turnAuthorityIdentity(input);
   if (!identity.turnId) return true;
   const reserved = activeTurnAuthority.reserve(identity);
-  if (reserved) return true;
-  if (adoptActiveTurnWhenIsolationOff(identity)) return true;
+  if (reserved) { refreshHostedHostToolsForActiveTurn(); return true; }
+  if (adoptActiveTurnWhenIsolationOff(identity)) { refreshHostedHostToolsForActiveTurn(); return true; }
   const active = activeTurnAuthority.snapshot();
   log(
     `Rejected turn ${identity.turnId.slice(0, 12)} from this worker while turn `
@@ -11674,12 +11721,14 @@ function markActiveTurnStarted(input: {
     }));
   };
   if (activeTurnAuthority.reserve(identity) && activeTurnAuthority.markStarted(identity)) {
+    refreshHostedHostToolsForActiveTurn();
     syncHold();
     return;
   }
   // Isolation off ⇒ no principal gate to enforce, so a mismatch is a takeover,
   // not an error. Only an enforcing authority may throw here.
   if (adoptActiveTurnWhenIsolationOff(identity) && activeTurnAuthority.markStarted(identity)) {
+    refreshHostedHostToolsForActiveTurn();
     syncHold();
     return;
   }
@@ -12224,6 +12273,7 @@ function adoptInitialActiveTurn(parsed: {
     caller: parsed.trustedCaller,
     controller: parsed.trustedController,
   });
+  refreshHostedHostToolsForActiveTurn();
   if (typeof backgroundAuthorityHold !== 'undefined') {
     const adoptedSnap = activeTurnAuthority.snapshot();
     backgroundAuthorityHold.onForegroundTurnStarted({
@@ -12288,6 +12338,7 @@ function adoptDisplacedActiveTurn(parsed: {
     caller: parsed.trustedCaller,
     controller: parsed.trustedController,
   });
+  refreshHostedHostToolsForActiveTurn();
   if (typeof backgroundAuthorityHold !== 'undefined') {
     const adoptedSnap = activeTurnAuthority.snapshot();
     backgroundAuthorityHold.onForegroundTurnStarted({
@@ -46300,6 +46351,9 @@ async function spawnCliBody(
         const env: NodeJS.ProcessEnv = { ...process.env, BOTMUX_LARK_APP_ID: cfg.larkAppId, BOTMUX_CHAT_ID: cfg.chatId,
           BOTMUX_ROOT_MESSAGE_ID: cfg.rootMessageId, BOTMUX_SESSION_SCOPE: rootIsMessage || silentListener ? 'thread' : 'chat',
           BOTMUX_LINK_REF_TURN_MODE: currentBotmuxLinkRefMode };
+        if (cfg.larkHosted) env.BOTMUX_LARK_HOSTED = '1';
+        else delete env.BOTMUX_LARK_HOSTED;
+        delete env.BOTMUX_LARK_APP_SECRET;
         delete env.BOTMUX_LARK_TOOL_BINDING;
         applyOncallTraceDirEnv(env, cfg.oncallTraceDir);
         if (cfg.larkToolBinding !== false) {
@@ -49064,6 +49118,7 @@ async function spawnCliBody(
   // fails), and a hosted descriptor must not leak into a later direct pane.
   if (cfg.larkHosted) childEnv.BOTMUX_LARK_HOSTED = '1';
   else delete childEnv.BOTMUX_LARK_HOSTED;
+  if (!cfg.larkHosted || !sandboxRequested) refreshLocalHostedHostTools = undefined;
   // Host-owned apiOnly verdict. Needed because a no-transport bot's OWN
   // send-cred.json is denied by fs-policy (the `!larkTransport` branch), so the
   // sandboxed CLI cannot read its apiOnly flag from disk and would otherwise have
@@ -50500,7 +50555,8 @@ async function spawnCliBody(
           outbox,
           childEnv,
           cfg.sessionId,
-          { authorize: authorizeManagedSend, allowRouting: true, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead) },
+          { authorize: authorizeManagedSend, allowRouting: true, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead),
+            ...localHostedHostToolOptions(cfg, outbox, childEnv) },
         );
         publishSandboxRelayCapability({ failClosed: true });
         log(`[file-sandbox] host send relay via outbox=${outbox}`);
@@ -50527,7 +50583,8 @@ async function spawnCliBody(
         att.outbox,
         childEnv,
         cfg.sessionId,
-        { authorize: authorizeManagedSend, allowRouting: true, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead) },
+        { authorize: authorizeManagedSend, allowRouting: true, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead),
+          ...localHostedHostToolOptions(cfg, att.outbox, childEnv) },
       );
       publishSandboxRelayCapability();
       log(`Sandbox REATTACH (${cfg.cliId}): live pane CLI kept, re-wired outbox=${att.outbox}`);
@@ -50624,7 +50681,8 @@ async function spawnCliBody(
         sbx.outbox,
         childEnv,
         cfg.sessionId,
-        { authorize: authorizeManagedSend, allowRouting: true, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead) },
+        { authorize: authorizeManagedSend, allowRouting: true, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead),
+          ...localHostedHostToolOptions(cfg, sbx.outbox, childEnv) },
       );
       publishSandboxRelayCapability();
       log(`Sandbox ON (${cfg.cliId}, fs-policy ${policy.rules.length} rules): outbox=${sbx.outbox}`);
@@ -50771,8 +50829,9 @@ async function spawnCliBody(
           scratchHostHome = att.clonedHome;
           scratchChdirInSandbox = att.chdirInSandbox;
           sandboxStopWatcher = startOutboxWatcher(
-            att.outbox, childEnv, cfg.sessionId,
-            { authorize: authorizeManagedSend, allowRouting: true, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead) },
+            att.outbox, childEnv, cfg.sessionId, { authorize: authorizeManagedSend, allowRouting: true,
+              ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead),
+              ...localHostedHostToolOptions(cfg, att.outbox, childEnv) },
           );
           publishSandboxRelayCapability();
           log(`Scratch(mac) REATTACH (${cfg.cliId}): live pane kept, outbox=${att.outbox}`);
@@ -50795,8 +50854,9 @@ async function spawnCliBody(
         scratchMappings = scratchLinuxMappings(att.mergedHostPath);
         scratchHostHome = scratchHostView(att.mergedHostPath, scratchHome);
         sandboxStopWatcher = startOutboxWatcher(
-          att.outbox, childEnv, cfg.sessionId,
-          { authorize: authorizeManagedSend, allowRouting: true, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead) },
+          att.outbox, childEnv, cfg.sessionId, { authorize: authorizeManagedSend, allowRouting: true,
+            ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead),
+            ...localHostedHostToolOptions(cfg, att.outbox, childEnv) },
         );
         publishSandboxRelayCapability();
         log(`Scratch REATTACH (${cfg.cliId}): live pane kept, outbox=${att.outbox}`);
@@ -50836,8 +50896,9 @@ async function spawnCliBody(
       scratchChdirInSandbox = sbx.chdirInSandbox;
       spawnCwd = sbx.chdirInSandbox;
       sandboxStopWatcher = startOutboxWatcher(
-        sbx.outbox, childEnv, cfg.sessionId,
-        { authorize: authorizeManagedSend, allowRouting: true, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead) },
+        sbx.outbox, childEnv, cfg.sessionId, { authorize: authorizeManagedSend, allowRouting: true,
+          ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead),
+          ...localHostedHostToolOptions(cfg, sbx.outbox, childEnv) },
       );
       publishSandboxRelayCapability();
       log(`Sandbox ON (${cfg.cliId}, scratch APFS clone): home=${sbx.clonedHome} outbox=${sbx.outbox}`);
@@ -50888,8 +50949,9 @@ async function spawnCliBody(
       scratchMappings = scratchLinuxMappings(sbx.mergedHostPath);
       scratchHostHome = scratchHostView(sbx.mergedHostPath, scratchHome);
       sandboxStopWatcher = startOutboxWatcher(
-        sbx.outbox, childEnv, cfg.sessionId,
-        { authorize: authorizeManagedSend, allowRouting: true, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead) },
+        sbx.outbox, childEnv, cfg.sessionId, { authorize: authorizeManagedSend, allowRouting: true,
+          ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead),
+          ...localHostedHostToolOptions(cfg, sbx.outbox, childEnv) },
       );
       publishSandboxRelayCapability();
       log(`Sandbox ON (${cfg.cliId}, scratch full-root COW, ${storage}): merged=${sbx.mergedHostPath} outbox=${sbx.outbox}`);
@@ -51515,7 +51577,8 @@ async function spawnCliBody(
       credentialRelay.outbox,
       childEnv,
       cfg.sessionId,
-      { authorize: authorizeManagedSend, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead) },
+      { authorize: authorizeManagedSend, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead),
+        ...localHostedHostToolOptions(cfg, credentialRelay.outbox, childEnv) },
     );
     // Re-publish so the outbox capability leaf exists too: the earlier
     // credential-only publish ran before an outbox existed and therefore wrote
@@ -51553,7 +51616,8 @@ async function spawnCliBody(
       credentialRelay.outbox,
       childEnv,
       cfg.sessionId,
-      { authorize: authorizeManagedSend, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead) },
+      { authorize: authorizeManagedSend, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead),
+        ...localHostedHostToolOptions(cfg, credentialRelay.outbox, childEnv) },
     );
     publishSandboxRelayCapability();
     log(`[device-credential-isolation] REATTACH (${cfg.cliId}): live pane kept, re-wired relay outbox=${credentialRelay.outbox}`);

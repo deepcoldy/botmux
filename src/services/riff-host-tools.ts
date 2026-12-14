@@ -15,6 +15,8 @@ import { parseQuotedReadOptions } from '../cli/history-read.js';
 
 export const RIFF_HOST_TOOLS_ROUTE = '/api/riff-host-tools';
 export const RIFF_HOST_BINDING_ENV = 'BOTMUX_RIFF_HOST_BINDING';
+export const LOCAL_HOST_TOOLS_BINDING_FILE = 'host-tools-binding.json';
+export const LOCAL_HOST_TOOLS_SOCKET_FILE = 'host-tools.sock';
 export const RIFF_HOST_MAX_BYTES = 48 * 1024 * 1024;
 // 24 MiB of binary data becomes 32 MiB in base64, leaving room for text
 // and JSON metadata within the sandbox client's 48 MiB response limit.
@@ -24,7 +26,7 @@ const RECEIPT_LIMIT = 1000;
 const RECEIPT_TTL_MS = 7 * 24 * 60 * 60_000;
 let cliSha256: string | undefined;
 
-export interface RiffHostBinding { url: string; token: string; sessionId: string; turnId: string; cliSha256?: string }
+export interface RiffHostBinding { url: string; token: string; sessionId: string; turnId: string; cliSha256?: string; socketPath?: string }
 export interface RiffHostUpload { name: string; dataBase64: string }
 export interface RiffHostRequest { operationId: string; argv: string[]; stdin?: string; files?: RiffHostUpload[] }
 export interface RiffHostResult {
@@ -68,6 +70,10 @@ const SPECS: Record<string, { sub?: string[]; values?: string; bools?: string; f
     bools: '--json --handled --receipt --clear-ask --allow-unverified-chat --dismiss-hint',
   },
   workflow: { sub: ['list', 'show', 'run', 'start', 'retry', 'cancel', 'grant'], values: '--param --reason --node', bools: '--json' },
+  report: {
+    values: '--into --dispatch-root --dispatch-kickoff --recipient-root --delivery --publish-to --status --progress --remaining --milestone --shared-run --shared-row --report-id',
+    bools: '--top-level --legacy-dispatch', files: '--content-file --result-file',
+  },
   card: { sub: ['patch'], values: '--message-id --card-json --plugin-card-action', files: '--card-file' },
   'card.stream': { sub: ['open', 'write', 'finish', 'snapshot', 'reanchor'], values: '--message-id --stream-id --element-id --summary --content', files: '--content-file', bools: '--json' },
   whiteboard: { sub: ['status'], bools: '--json' },

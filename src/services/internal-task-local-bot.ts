@@ -77,5 +77,5 @@ export function localSignalPeer(self: BotConfig, appId: string, {
   const peerIdentity = localSignalIdentity(bot, dataDir);
   if (!runningIdentity || !currentIdentity || !peerIdentity
     || runningIdentity.revision !== currentIdentity.revision || runningIdentity.secret !== currentIdentity.secret) return;
-  return { appId, secret: peerIdentity.secret };
+  return { appId, secret: peerIdentity.secret, revision: peerIdentity.revision };
 }
