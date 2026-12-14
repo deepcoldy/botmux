@@ -84,6 +84,7 @@ import { writeRoleComposition, writeRoleFile, writeTeamRoleFile } from '../src/c
 import {
   _allAskIds,
   _resetForTest as resetAskBrokerForTest,
+  listPendingAsks,
   registerAsk,
   setCardDispatcher,
 } from '../src/core/ask-broker.js';
@@ -1582,6 +1583,48 @@ describe('Desktop ask IPC', () => {
     });
     expect(duplicate.status).toBe(409);
     expect(await duplicate.json()).toEqual({ ok: false, error: 'already_settled' });
+  });
+
+  it('hides patch-bearing review asks from the desktop pending surface', async () => {
+    setCardDispatcher({ send: async () => ({ messageId: 'om_dashboard_ask' }) });
+    const baseQuestion = {
+      larkAppId: 'app-one',
+      chatId: 'oc-chat',
+      rootMessageId: 'om-root',
+      sessionId: 'session-one',
+      timeoutMs: 30_000,
+    };
+    void registerAsk({
+      ...baseQuestion,
+      questions: [{ prompt: '普通确认？', options: [{ key: 'yes', label: '继续' }], multiSelect: false }],
+    });
+    void registerAsk({
+      ...baseQuestion,
+      questions: [{
+        prompt: '采纳配置变更？',
+        options: [{ key: 'yes', label: '采纳' }],
+        multiSelect: false,
+        diff: '--- a/config.json\n+++ b/config.json\n@@ -1 +1 @@\n-a\n+b\n',
+      }],
+    });
+    // Let both async dispatches settle their bookkeeping.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const [normalId, diffId] = _allAskIds();
+    expect(normalId).toBeTruthy();
+    expect(diffId).toBeTruthy();
+    expect(listPendingAsks()).toHaveLength(2);
+
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const base = `http://127.0.0.1:${handle.port}`;
+    const pendingPath = '/api/asks/pending';
+    const pending = await fetch(`${base}${pendingPath}`, {
+      headers: trustedHostHeaders('GET', pendingPath, handle.port),
+    });
+    expect(pending.status).toBe(200);
+    const body = await pending.json() as { asks: Array<{ askId: string }> };
+    expect(body.asks.map(ask => ask.askId)).toEqual([normalId]);
+    expect(body.asks.some(ask => ask.askId === diffId)).toBe(false);
   });
 });
 

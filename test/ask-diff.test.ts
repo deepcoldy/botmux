@@ -80,7 +80,12 @@ describe('explicit --diff delivery', () => {
     expect(listPendingAsksByAnchor(anchor)).toEqual([]);
     expect(submitCustomReply(answer)).toBe('stale');
     release('key');
-    await vi.advanceTimersByTimeAsync(0);
+    // The delivery chain spans several awaits. Vitest's advance drains the whole
+    // microtask chain, but Bun's shim only drains one round per call, so yield
+    // until the card is recorded delivered (same assertion on both engines).
+    for (let i = 0; i < 100 && findPendingAskByAnchor(anchor) === undefined; i++) {
+      await Promise.resolve();
+    }
     expect(findPendingAskByAnchor(anchor)?.askId).toBe(askId);
     expect(submitAskFromDesktop({ askId, selections: [['y']] })).not.toBe('accepted');
     expect(submitCustomReply(answer)).toBe('accepted');
