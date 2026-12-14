@@ -4970,6 +4970,8 @@ export async function recoverIngressGapOnce(input: {
   /** 本次断线前几轮已经补完的会话容器，重试时跳过。 */
   doneChats?: Set<string>;
   pacer?: PrimaryRecoveryPacer;
+  /** 与原入口同一个会话归属判定（生产上是 handlers.isSessionOwner）。 */
+  isSessionOwner?: (anchor: string, larkAppId: string) => boolean;
 }): Promise<IngressGapRecoveryResult> {
   const { larkAppId, window } = input;
   const signal = input.signal ?? new AbortController().signal;
@@ -5006,6 +5008,13 @@ export async function recoverIngressGapOnce(input: {
   }
   const isDeduped = (messageId: string) => hasClaimedMessage(larkAppId, messageId, Date.now(), { recoveryWindow24h: true })
     || isMessageTriggerClaimed(larkAppId, messageId);
+  // 群里没 @ 的话题回复落在本 bot 仍持有的话题会话（real-thread 路由的锚点即话题根）时，
+  // 原入口可能免 @ 接收：先交回原入口，由它照常判定 @ 策略、单人群放行、让路和准入；
+  // 其余仍按未 @ 跳过。
+  const mayContinueWithoutMention = (message: any): boolean => {
+    const threadReply = larkThreadReply(message);
+    return !!threadReply && (input.isSessionOwner?.(threadReply.rootMessageId, larkAppId) ?? false);
+  };
   const buffers = new Map<string, any[]>();
   const truncatedChats: string[] = [];
   const verdicts: IngressGapRecoveryResult['verdicts'] = [];
@@ -5078,6 +5087,7 @@ export async function recoverIngressGapOnce(input: {
         isDeduped,
         isExecutedSlashCommand,
         dedupRetainedSince: claimTimes(larkAppId).retainedSince,
+        mayContinueWithoutMention,
       });
       // 历史接口的发送者没有 union_id，长连接事件有；按 union 授权的真人缺了它会被准入误拒。
       // 先给本群全部候选补齐，查询失败整群留到下一轮，不派发半群。
@@ -5131,6 +5141,7 @@ function startIngressGapTracker(input: {
   dispatch: (data: any) => void;
   sessionsReady: Promise<void>;
   listKnownP2pChats?: () => string[];
+  isSessionOwner?: (anchor: string, larkAppId: string) => boolean;
 }): { connected(): void; disconnected(): void; close(): void } {
   const { larkAppId } = input;
   const read = readIngressGapCheckpoint(larkAppId);
@@ -5236,6 +5247,7 @@ function startIngressGapTracker(input: {
           listKnownP2pChats: input.listKnownP2pChats,
           doneChats,
           pacer,
+          isSessionOwner: input.isSessionOwner,
         });
         if (run !== controller) return;
         // 截断群已在 recoverIngressGapOnce 中保持未 done；这里失败关闭并保留断点，
@@ -11466,6 +11478,7 @@ export function createLarkEventDispatcherRuntime(
         },
         sessionsReady,
         listKnownP2pChats: handlers.listKnownP2pChats,
+        isSessionOwner: (anchor, appId) => handlers.isSessionOwner?.(anchor, appId) ?? false,
       });
     }
     const connectionBot = getBot(larkAppId) as BotState | undefined;

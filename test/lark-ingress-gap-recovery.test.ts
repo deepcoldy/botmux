@@ -20,6 +20,8 @@ const net = vi.hoisted(() => ({
   /** 拉某群历史前先等这个门，模拟慢分页。 */
   historyGate: new Map<string, Promise<void>>(),
   historyCalls: [] as Array<{ app: string; chatId: string; startTimeMs?: number; endTimeMs?: number }>,
+  /** 按群覆盖成员人数；默认 3 人 1 bot 的多人群。 */
+  chatInfo: new Map<string, { userCount: number; botCount: number }>(),
   unionLookup: vi.fn(async (_app: string, _openId: string): Promise<any> => ({ status: 'unavailable' })),
   outbound: vi.fn(async (..._args: any[]) => 'om_outbound'),
 }));
@@ -61,7 +63,7 @@ vi.mock('../src/im/lark/client.js', async (importOriginal) => {
     getChatModeStrict: async () => 'group',
     getCachedChatMode: () => 'group',
     getCachedChatModeStrict: () => 'group',
-    getChatInfo: async () => ({ userCount: 3, botCount: 1 }),
+    getChatInfo: async (_app: string, chatId: string) => net.chatInfo.get(chatId) ?? { userCount: 3, botCount: 1 },
     listCurrentChatBotMembers: async () => [],
     isHumanOpenId: async () => true,
     getUserProfile: async () => null,
@@ -87,7 +89,7 @@ import {
   __resetEventClaimsForTest,
   type EventHandlers,
 } from '../src/im/lark/event-dispatcher.js';
-import { readIngressGapCheckpoint, planIngressGapWindow, INGRESS_GAP_MAX_WINDOW_MS, INGRESS_GAP_THRESHOLD_MS, ingressGapApplicationContext } from '../src/im/lark/ingress-gap-recovery.js';
+import { classifyIngressGapMessages, readIngressGapCheckpoint, planIngressGapWindow, INGRESS_GAP_MAX_WINDOW_MS, INGRESS_GAP_THRESHOLD_MS, ingressGapApplicationContext } from '../src/im/lark/ingress-gap-recovery.js';
 import { registerLarkConnectionHealth } from '../src/im/lark/transport/connection-health.js';
 import { _resetCacheForTest as resetSeen, claimMessageOnce, hasClaimedMessage, markListenerPreflightPending } from '../src/services/seen-message-store.js';
 import { _resetCacheForTest as resetTriggered } from '../src/services/triggered-message-store.js';
@@ -166,6 +168,8 @@ const receive = (bot: Bot, data: any) => net.transports.get(bot.appId)!.dispatch
 function row(input: {
   id: string; chatId: string; at: number; text?: string; sender?: string; mentions?: string[];
   bot?: string; parentId?: string; deleted?: boolean; msgType?: string;
+  /** 话题内回复：同时带话题根和话题 ID。 */
+  topic?: { rootId: string; threadId: string };
 }) {
   const mentions = (input.mentions ?? []).map((openId, index) => ({
     key: `@_user_${index + 1}`, id: openId, id_type: 'open_id', name: `bot${index + 1}`,
@@ -180,6 +184,7 @@ function row(input: {
     body: { content: JSON.stringify({ text: `${prefix}${input.text ?? '问题'}` }) },
     mentions,
     ...(input.parentId ? { parent_id: input.parentId, root_id: input.parentId } : {}),
+    ...(input.topic ? { parent_id: input.topic.rootId, root_id: input.topic.rootId, thread_id: input.topic.threadId } : {}),
     ...(input.deleted ? { deleted: true } : {}),
     sender: input.bot
       ? { id: input.bot, id_type: 'app_id', sender_type: 'app' }
@@ -188,7 +193,10 @@ function row(input: {
 }
 
 /** 同一条消息的实时 WS 事件形状。 */
-function wsEvent(input: { id: string; chatId: string; at: number; mentions: string[]; sender?: string; text?: string }) {
+function wsEvent(input: {
+  id: string; chatId: string; at: number; mentions: string[]; sender?: string; text?: string;
+  topic?: { rootId: string; threadId: string };
+}) {
   const mentions = input.mentions.map((openId, index) => ({ key: `@_user_${index + 1}`, id: { open_id: openId }, name: `bot${index + 1}` }));
   return {
     sender: { sender_id: { open_id: input.sender ?? USER }, sender_type: 'user' },
@@ -200,6 +208,7 @@ function wsEvent(input: { id: string; chatId: string; at: number; mentions: stri
       create_time: String(input.at),
       content: JSON.stringify({ text: `${mentions.map(mention => `${mention.key} `).join('')}${input.text ?? '问题'}` }),
       mentions,
+      ...(input.topic ? { parent_id: input.topic.rootId, root_id: input.topic.rootId, thread_id: input.topic.threadId } : {}),
     },
   };
 }
@@ -272,6 +281,7 @@ beforeEach(() => {
   net.historyFailure.clear();
   net.historyGate.clear();
   net.historyCalls.length = 0;
+  net.chatInfo.clear();
   net.unionLookup.mockReset().mockResolvedValue({ status: 'unavailable' });
   net.outbound.mockClear();
   restartProcess();
@@ -1393,6 +1403,113 @@ describe('补收消息的判定口径', () => {
     ]);
     await reconnect(bot, T0 + 7 * HOUR);
     expect(turnIds(bot)).toEqual(['om_gap_tmp', 'om_gap_data', 'om_gap_env', 'om_gap_unknown']);
+  });
+});
+
+describe('话题续聊没 @ 的补收', () => {
+  const TOPIC = { rootId: 'om_gap_topic_root', threadId: 'omt_gap_topic' };
+  const FOREIGN_TOPIC = { rootId: 'om_gap_foreign_root', threadId: 'omt_gap_foreign' };
+  const ownsTopic = (anchor: string) => anchor === TOPIC.rootId;
+
+  it('本 bot 持有的话题里没 @ 的续聊：实时照收，断线窗口内补一次，飞书晚到的重推和同窗口第二遍都不重复', async () => {
+    const bot = newBot({ extraHandlers: { isSessionOwner: ownsTopic } });
+    const chatId = 'oc_gap_solo';
+    // 1 人 1 bot 的群，默认 @ 策略：实时入口按单人群放行持有话题里的免 @ 续聊。
+    net.chatInfo.set(chatId, { userCount: 1, botCount: 1 });
+    net.chats.set(bot.appId, [{ chatId }]);
+    start(bot);
+    bot.link.lastInboundAt = T0;
+    lifecycle(bot).onReady();
+    await drain();
+
+    vi.setSystemTime(T0 + 20_000);
+    await receive(bot, wsEvent({ id: 'om_gap_topic_live', chatId, at: T0 + 20_000, mentions: [], topic: TOPIC }));
+    await drain();
+    expect(turnIds(bot)).toEqual(['om_gap_topic_live']);
+    disconnect(bot, T0 + 40_000);
+
+    const asked = T0 + 3 * HOUR;
+    net.history.set(chatId, [
+      row({ id: 'om_gap_topic_followup', chatId, at: asked, topic: TOPIC, text: '接着上面的再查一下' }),
+      // 不属于任何会话的话题、顶层闲聊：没 @ 仍跳过。
+      row({ id: 'om_gap_foreign_followup', chatId, at: asked + 1_000, topic: FOREIGN_TOPIC, text: '别的话题' }),
+      row({ id: 'om_gap_top_chatter', chatId, at: asked + 2_000, text: '顶层闲聊' }),
+    ]);
+    await reconnect(bot, T0 + 7 * HOUR);
+
+    expect(turnIds(bot)).toEqual(['om_gap_topic_live', 'om_gap_topic_followup']);
+    expect(bot.turns[1]!.kind).toBe('reply');
+    expect(bot.turns[1]!.ctx.ingressGapDelivery).toEqual({ createdAt: asked });
+    expect(checkpoint(bot).lastScan).toMatchObject({ handedToEntry: 1, skipped: { 'not-mentioned': 2 } });
+
+    // 飞书约 1 小时后的实时重推。
+    await receive(bot, wsEvent({ id: 'om_gap_topic_followup', chatId, at: asked, mentions: [], topic: TOPIC }));
+    await drain();
+    const window = planIngressGapWindow(T0 + 40_000, Date.now())!;
+    const again = await recoverIngressGapOnce({
+      larkAppId: bot.appId, window, dispatch: data => receive(bot, data), isSessionOwner: ownsTopic,
+    });
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_gap_topic_live', 'om_gap_topic_followup']);
+    expect(again.audit.handedToEntry).toBe(0);
+    expect(again.audit.skipped).toMatchObject({ deduped: 1, 'not-mentioned': 2 });
+  });
+
+  it('只是交回原入口：多人群默认 @ 策略下持有话题里没 @ 的回复实时不收，补收也不收、不发卡', async () => {
+    const bot = newBot({ extraHandlers: { isSessionOwner: ownsTopic } });
+    const chatId = 'oc_gap_multi';
+    net.chats.set(bot.appId, [{ chatId }]);
+    start(bot);
+    bot.link.lastInboundAt = T0;
+    lifecycle(bot).onReady();
+    await drain();
+
+    vi.setSystemTime(T0 + 20_000);
+    await receive(bot, wsEvent({ id: 'om_gap_multi_live', chatId, at: T0 + 20_000, mentions: [], topic: TOPIC }));
+    await drain();
+    disconnect(bot, T0 + 40_000);
+    net.history.set(chatId, [row({ id: 'om_gap_multi_followup', chatId, at: T0 + HOUR, topic: TOPIC })]);
+    await reconnect(bot, T0 + 7 * HOUR);
+
+    expect(turnIds(bot)).toEqual([]);
+    expect(checkpoint(bot).lastScan).toMatchObject({ handedToEntry: 1 });
+    expect(net.outbound).not.toHaveBeenCalled();
+  });
+
+  it('判定口径：私聊和 @ 本 bot 的群消息不看免 @ 判定，群里没 @ 只在判定为真时交回原入口', () => {
+    const window = { since: T0, until: T0 + HOUR, outageFrom: T0, capped: false };
+    const event = (id: string, extra: Record<string, unknown> = {}) => ({
+      sender: { sender_id: { open_id: USER }, sender_type: 'user' },
+      message: {
+        message_id: id, chat_id: 'oc_gap_unit', chat_type: 'group', message_type: 'text',
+        create_time: String(T0 + 10 * MIN), content: JSON.stringify({ text: '问题' }), mentions: [], ...extra,
+      },
+    });
+    const asked: string[] = [];
+    const classify = (events: any[], answer: boolean) => classifyIngressGapMessages({
+      larkAppId: 'cli_gap_unit',
+      botOpenId: 'ou_gap_unit_bot',
+      window,
+      events,
+      isDeduped: () => false,
+      isExecutedSlashCommand: () => false,
+      dedupRetainedSince: 0,
+      mayContinueWithoutMention: message => { asked.push(message.message_id); return answer; },
+    }).map(verdict => [verdict.messageId, verdict.decision]);
+    const events = [
+      event('om_unit_p2p', { chat_type: 'p2p' }),
+      event('om_unit_at', { mentions: [{ key: '@_user_1', id: { open_id: 'ou_gap_unit_bot' }, name: 'bot' }] }),
+      event('om_unit_plain'),
+    ];
+
+    expect(classify(events, false)).toEqual([
+      ['om_unit_p2p', 'dispatch'], ['om_unit_at', 'dispatch'], ['om_unit_plain', 'not-mentioned'],
+    ]);
+    expect(classify(events, true)).toEqual([
+      ['om_unit_p2p', 'dispatch'], ['om_unit_at', 'dispatch'], ['om_unit_plain', 'dispatch'],
+    ]);
+    expect(asked).toEqual(['om_unit_plain', 'om_unit_plain']);
   });
 });
 
