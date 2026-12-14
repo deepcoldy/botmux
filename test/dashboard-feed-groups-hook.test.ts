@@ -204,6 +204,23 @@ describe('useFeedGroups — 授权', () => {
     h.unmount();
   });
 
+  it('授权链接 / 回调被 Dashboard 登录层拒绝（401 HTML）时给重新登录指引，而不是 HTTP 401', async () => {
+    const onAuthError = vi.fn();
+    handler = call => {
+      if (call.url.startsWith('/api/feed-groups/auth-url')) return dashboardAuthResponse();
+      if (call.url === '/api/feed-groups/oauth-callback') return dashboardAuthResponse();
+      return jsonResponse(listBody([]));
+    };
+    const h = mountHook({ onAuthError });
+    await flush();
+    await act(async () => { await h.feed.openLogin(); });
+    await act(async () => { await h.feed.completeLogin('https://open.feishu.cn/callback?code=x'); });
+    expect(onAuthError).toHaveBeenNthCalledWith(1, 'open', expect.stringContaining('botmux dashboard'));
+    expect(onAuthError).toHaveBeenNthCalledWith(2, 'complete', expect.stringContaining('botmux dashboard'));
+    expect(onAuthError.mock.calls.flat().join(' ')).not.toContain('HTTP 401');
+    h.unmount();
+  });
+
   it('多 bot 混合失败的 user_login_required 携带 loginAppId 时，openLogin 定向到该 bot', async () => {
     // R4 P2-2：聚合 401 只给笼统 user_login_required 时，auth-url 默认选配置
     // 第一的 bot（可能正是应用 scope 错误的那个）；服务端回传真正需 OAuth 的

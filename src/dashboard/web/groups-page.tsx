@@ -39,6 +39,7 @@ import { toast } from './toast.js';
 import { confirm } from './confirm-modal.js';
 import { FeedGroupPicker } from './feed-group-picker.js';
 import { FeedGroupAuthOverlay, FeedGroupAuthPrompt, useFeedGroups } from './feed-groups.js';
+import { dashboardAuthDenialText } from './load-failure.js';
 import { BotMultiSelect } from './bot-multi-select.js';
 import {
   CreateActionButton,
@@ -484,7 +485,9 @@ export function CreateDialog(props: {
           feedGroupAppId: (feed.selectedId || feed.newName) ? feed.appId : undefined,
         }),
       });
-      const respBody = await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));
+      // 鉴权层的 401 是 HTML 页：保留「解析失败」这一事实，交给 dashboardAuthDenialText 分类。
+      const parsed: unknown = await r.json().catch(() => undefined);
+      const respBody: any = parsed && typeof parsed === 'object' ? parsed : { ok: false, error: `HTTP ${r.status}` };
       if (respBody.ok && respBody.chatId) {
         props.onCreated(respBody, ids, name);
         let roleCopy: CopyChatRolesResult | null = null;
@@ -498,7 +501,7 @@ export function CreateDialog(props: {
         }
         setSuccess({ ...respBody, roleCopy });
       } else {
-        setError({ title: '创建失败', reason: respBody.error ?? `HTTP ${r.status}` });
+        setError({ title: '创建失败', reason: dashboardAuthDenialText(r, parsed) ?? respBody.error ?? `HTTP ${r.status}` });
         setSubmitting(false);
       }
     } catch (err) {

@@ -3,6 +3,7 @@ import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 
 import {
+  dashboardAuthDenialText,
   LoadFailureNotice,
   loadFailureText,
   loadJson,
@@ -207,5 +208,34 @@ describe('LoadFailureNotice', () => {
   it('http 失败没有 message 时退到错误码，再退到 HTTP 状态', () => {
     expect(loadFailureText({ kind: 'http', status: 503, code: 'feed_group_api_unavailable' })).toContain('feed_group_api_unavailable');
     expect(loadFailureText({ kind: 'http', status: 503 })).toContain('HTTP 503');
+  });
+});
+
+describe('dashboardAuthDenialText — write / OAuth 401s', () => {
+  // 写操作与授权接口被 Dashboard 自身登录层拒绝时，调用方只拿到「HTTP 401」；
+  // 这里把它翻译成可操作的重新登录指引，飞书业务 401 仍交给调用方原样处理。
+  const res = (status: number, headers: Record<string, string> = {}) => ({ status, headers: new Headers(headers) });
+
+  it('maps the Dashboard login layer 401 (HTML page or unauthorized code) to the re-login hint', () => {
+    const expected = loadFailureText({ kind: 'dashboard-auth' });
+    expect(dashboardAuthDenialText(res(401), undefined)).toBe(expected);
+    expect(dashboardAuthDenialText(res(401), {})).toBe(expected);
+    expect(dashboardAuthDenialText(res(401), { ok: false, error: 'unauthorized' })).toBe(expected);
+  });
+
+  it('tells a Workbench-only identity apart from an expired login', () => {
+    const text = dashboardAuthDenialText(res(401, { 'x-botmux-auth-scope': 'workbench' }), undefined);
+    expect(text).toBeTruthy();
+    expect(text).not.toBe(loadFailureText({ kind: 'dashboard-auth' }));
+    expect(text).toContain('botmux dashboard');
+  });
+
+  it('leaves Feishu label OAuth 401s and non-401 failures to the caller', () => {
+    expect(dashboardAuthDenialText(
+      res(401, { 'x-botmux-auth-scope': 'feishu-user' }),
+      { ok: false, error: 'user_login_required' },
+    )).toBeUndefined();
+    expect(dashboardAuthDenialText(res(403), undefined)).toBeUndefined();
+    expect(dashboardAuthDenialText(res(500), { ok: false, error: 'boom' })).toBeUndefined();
   });
 });

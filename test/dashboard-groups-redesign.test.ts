@@ -787,6 +787,57 @@ describe('CreateDialog — duplicate as new chat', () => {
   });
 });
 
+describe('CreateDialog — Dashboard login denial on submit', () => {
+  async function submitWith(createResponse: any): Promise<string> {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/feed-groups') return json({ ok: true, groups: [], larkAppId: 'cli_a' });
+      if (url === '/api/groups/create') return createResponse;
+      if (url.startsWith('/api/roles/')) return json({ hasRole: false });
+      throw new Error(`unexpected ${url}`);
+    }));
+    vi.stubGlobal('document', { addEventListener() {}, removeEventListener() {}, getElementById() { return null; } });
+    const nativeFormData = globalThis.FormData;
+    (globalThis as any).FormData = class { get(): string { return ''; } };
+    try {
+      let renderer!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        renderer = TestRenderer.create(React.createElement(CreateDialog, {
+          bots: BOTS,
+          template: groupCloneTemplate(chat([member('cli_a')]), BOTS),
+          tr,
+          onClose: vi.fn(),
+          onCreated: vi.fn(),
+          setTimer: () => 0,
+        }));
+      });
+      await act(async () => {
+        renderer.root.findByProps({ id: 'g-createform' }).props.onSubmit({ preventDefault() {}, currentTarget: {} });
+      });
+      await flush();
+      return JSON.stringify(renderer.toJSON());
+    } finally {
+      (globalThis as any).FormData = nativeFormData;
+    }
+  }
+
+  it('shows the re-login hint instead of a bare HTTP 401 when the Dashboard login expired', async () => {
+    const html401 = {
+      ok: false,
+      status: 401,
+      headers: new Headers(),
+      json: async () => { throw new SyntaxError('Unexpected token <'); },
+    };
+    const rendered = await submitWith(html401);
+    expect(rendered).toContain('botmux dashboard');
+    expect(rendered).not.toContain('HTTP 401');
+  });
+
+  it('keeps the server error for ordinary create failures', async () => {
+    const rendered = await submitWith({ ...json({ ok: false, error: 'chat_create_failed' }, 500), headers: new Headers() });
+    expect(rendered).toContain('chat_create_failed');
+  });
+});
+
 describe('GroupsPage — bot avatars', () => {
   it('shows the roster avatar for in-chat bots (memberBots carry no avatar URL)', async () => {
     __testOnly_resetGroupsSnapshotCache();

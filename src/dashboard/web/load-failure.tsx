@@ -100,6 +100,26 @@ export function loadFailureText(failure: LoadFailure): string {
   return t('loadFailure.http', { reason: failure.message ?? failure.code ?? `HTTP ${failure.status}` });
 }
 
+/**
+ * 写操作 / 飞书授权接口回 401 时，判断是不是 Dashboard 自身登录层的拒绝，是则给出
+ * 可操作的重新登录指引，否则返回 undefined 交给调用方展示接口自己的错误：
+ *
+ * - `x-botmux-auth-scope: workbench`：当前身份只有工作台权限，换一个管理登录才行；
+ * - 鉴权层的 HTML「Token expired」页或 `unauthorized` 类错误码：登录缺失或已过期；
+ * - 飞书标签的 `user_login_required` 等业务 401 不在此列，由调用方按原路径处理。
+ *
+ * 否则这些失败只会显示「HTTP 401」，用户不知道该重新登录 Dashboard。
+ */
+export function dashboardAuthDenialText(
+  response: { status: number; headers?: Pick<Headers, 'get'> },
+  body: unknown,
+): string | undefined {
+  if (response.status !== 401) return undefined;
+  if (response.headers?.get('x-botmux-auth-scope') === 'workbench') return t('loadFailure.workbenchOnly');
+  const failure = classifyHttpFailure(response.status, body);
+  return failure.kind === 'dashboard-auth' ? loadFailureText(failure) : undefined;
+}
+
 /** 读取失败的提示行 + 「重试」按钮。`className` 是各页自己的样式钩子。 */
 export function LoadFailureNotice(props: {
   failure: LoadFailure;

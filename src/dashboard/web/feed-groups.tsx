@@ -1,6 +1,6 @@
 import type React from 'react';
 import { useEffect, useState } from 'react';
-import { loadFailureText, loadJson, LoadFailureNotice, type LoadFailure } from './load-failure.js';
+import { dashboardAuthDenialText, loadFailureText, loadJson, LoadFailureNotice, type LoadFailure } from './load-failure.js';
 
 /**
  * 飞书标签（feed group）的读取 + 用户授权状态机，供「新建群聊」（groups 页）与
@@ -117,7 +117,7 @@ export function useFeedGroups(options: UseFeedGroupsOptions) {
     const response = await fetch(`/api/feed-groups/auth-url${query}`);
     const body = await response.json().catch(() => ({}));
     if (!response.ok || !body.authUrl) {
-      options.onAuthError('open', body.error ?? `HTTP ${response.status}`);
+      options.onAuthError('open', dashboardAuthDenialText(response, body) ?? body.error ?? `HTTP ${response.status}`);
       return;
     }
     setAuthUrl(String(body.authUrl));
@@ -133,7 +133,9 @@ export function useFeedGroups(options: UseFeedGroupsOptions) {
         body: JSON.stringify({ callbackUrl: pastedUrl.trim() }),
       });
       const body = await response.json().catch(() => ({}));
-      if (!response.ok || !body.ok) throw new Error(body.message ?? body.error ?? `HTTP ${response.status}`);
+      if (!response.ok || !body.ok) {
+        throw new Error(dashboardAuthDenialText(response, body) ?? body.message ?? body.error ?? `HTTP ${response.status}`);
+      }
       const reloaded = await fetchFeedGroups();
       if (!reloaded.ok) throw new Error(feedGroupFailureText(reloaded.failure));
       applyLoaded(reloaded.loaded);
