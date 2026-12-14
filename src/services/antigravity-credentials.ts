@@ -25,7 +25,7 @@
  */
 import { existsSync, lstatSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 export const ANTIGRAVITY_CONFIG_DIRNAME = '.gemini';
 const ANTIGRAVITY_CLI_DIRNAME = 'antigravity-cli';
@@ -55,6 +55,26 @@ function antigravityCliDir(home: string = homedir()): string {
   return join(home, ANTIGRAVITY_CONFIG_DIRNAME, ANTIGRAVITY_CLI_DIRNAME);
 }
 
+/** Resolve the credential layout for an explicit CLI data directory
+ *  (`~/.gemini/antigravity-cli`, or a topic-isolated `--app_data_dir` root that
+ *  is itself laid out like the CLI dir). */
+export function resolveAntigravityCredentialLayoutFromCliDir(cliDir: string): AntigravityCredentialLayout {
+  const home = dirname(dirname(cliDir));
+  const legacyTokenPath = join(cliDir, ANTIGRAVITY_LEGACY_OAUTH_TOKEN_BASENAME);
+  const unifiedTokenPath = join(cliDir, ANTIGRAVITY_UNIFIED_OAUTH_TOKEN_BASENAME);
+  const unifiedSessionFlagPath = join(cliDir, ANTIGRAVITY_UNIFIED_SESSION_BASENAME);
+  const desktopUnifiedSessionPath = join(home, ANTIGRAVITY_CONFIG_DIRNAME, ANTIGRAVITY_DESKTOP_UNIFIED_SESSION_BASENAME);
+  return {
+    home,
+    cliDir,
+    legacyTokenPath,
+    unifiedTokenPath,
+    unifiedSessionFlagPath,
+    desktopUnifiedSessionPath,
+    fileUnifiedSelected: isRegularFileOrSymlink(unifiedSessionFlagPath),
+  };
+}
+
 export interface AntigravityCredentialLayout {
   home: string;
   cliDir: string;
@@ -82,20 +102,9 @@ function isRegularFileOrSymlink(path: string): boolean {
  * symlinks for writes re-check with lstat themselves.
  */
 export function resolveAntigravityCredentialLayout(home: string = homedir()): AntigravityCredentialLayout {
-  const cliDir = antigravityCliDir(home);
-  const legacyTokenPath = join(cliDir, ANTIGRAVITY_LEGACY_OAUTH_TOKEN_BASENAME);
-  const unifiedTokenPath = join(cliDir, ANTIGRAVITY_UNIFIED_OAUTH_TOKEN_BASENAME);
-  const unifiedSessionFlagPath = join(cliDir, ANTIGRAVITY_UNIFIED_SESSION_BASENAME);
-  const desktopUnifiedSessionPath = join(home, ANTIGRAVITY_CONFIG_DIRNAME, ANTIGRAVITY_DESKTOP_UNIFIED_SESSION_BASENAME);
-  return {
-    home,
-    cliDir,
-    legacyTokenPath,
-    unifiedTokenPath,
-    unifiedSessionFlagPath,
-    desktopUnifiedSessionPath,
-    fileUnifiedSelected: isRegularFileOrSymlink(unifiedSessionFlagPath),
-  };
+  // Keep the caller-provided (possibly lexical/symlinked) home as the canonical
+  // `home` while deriving every path from the standard CLI data dir.
+  return { ...resolveAntigravityCredentialLayoutFromCliDir(antigravityCliDir(home)), home };
 }
 
 /** True for a non-empty regular file (an empty legacy file is the known

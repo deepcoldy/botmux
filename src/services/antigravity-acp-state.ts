@@ -12,6 +12,8 @@ import {
   ANTIGRAVITY_SHARED_OAUTH_BASENAMES,
   ANTIGRAVITY_UNIFIED_OAUTH_TOKEN_BASENAME,
   ANTIGRAVITY_UNIFIED_SESSION_BASENAME,
+  resolveAntigravityCredentialLayoutFromCliDir,
+  selectAntigravityTokenPath,
 } from './antigravity-credentials.js';
 import { openDatabaseSyncOrThrow } from './sqlite-compat.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
@@ -156,15 +158,20 @@ function linkSharedAntigravityFiles(shared: string, root: string, includeTuiCach
     const target = join(root, file);
     if (existsSync(source) && !lstatExists(target)) symlinkSync(join('..', '..', file), target);
   }
-  // The unified token is only selected when its file-backed session flag is
-  // present (and agy >=1.5.30 ignores the unified name without it under some
-  // startup branches). A real login normally writes the flag alongside the
-  // token; if the shared store has the token but the flag is missing (or was
-  // pruned), create an empty 0600 marker INSIDE this botmux-owned store so the
-  // isolated slot is self-consistent. Never touch the shared host file.
+  // The isolated slot must agree with the slot the account service selects on
+  // the host. A real 1.5.30 login normally writes the flag alongside the token;
+  // if the shared store has the unified token but the flag is missing (or was
+  // pruned) AND the host policy adopts unified, create an empty 0600 marker
+  // INSIDE this botmux-owned store so the isolated slot is self-consistent.
+  // When the host policy keeps legacy (both tokens non-empty, no flag), do NOT
+  // synthesize the flag: it would redirect agy to the unified identity while
+  // account switching/rotation keeps writing the legacy token, splitting the
+  // two slots. Never touch the shared host file.
+  const hostLayout = resolveAntigravityCredentialLayoutFromCliDir(shared);
+  const hostSelectsUnified = selectAntigravityTokenPath(hostLayout) === hostLayout.unifiedTokenPath;
   const unifiedTokenTarget = join(root, ANTIGRAVITY_UNIFIED_OAUTH_TOKEN_BASENAME);
   const unifiedFlagTarget = join(root, ANTIGRAVITY_UNIFIED_SESSION_BASENAME);
-  if (lstatExists(unifiedTokenTarget) && !lstatExists(unifiedFlagTarget)) {
+  if (hostSelectsUnified && lstatExists(unifiedTokenTarget) && !lstatExists(unifiedFlagTarget)) {
     atomicWriteFileSync(unifiedFlagTarget, '', { mode: 0o600, durable: true });
   }
   if (!includeTuiCache) return;

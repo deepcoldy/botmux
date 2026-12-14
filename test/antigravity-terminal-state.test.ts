@@ -9,6 +9,10 @@ import {
   prepareAntigravityTerminalState,
   syncAntigravityTerminalSharedLinks,
 } from '../src/services/antigravity-acp-state.js';
+import {
+  resolveAntigravityCredentialLayoutFromCliDir,
+  selectAntigravityTokenPath,
+} from '../src/services/antigravity-credentials.js';
 import { antigravityBridgeSpec, createAntigravityAdapter } from '../src/adapters/cli/antigravity.js';
 import { readLiveCliAutoTitle } from '../src/core/cli-auto-title.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
@@ -337,6 +341,26 @@ describe('Antigravity terminal topic state isolation', () => {
     } else {
       expect(existsSync(flagTarget)).toBe(false);
     }
+  });
+
+  it('keeps the isolated slot consistent with legacy selection when both tokens are non-empty without a flag', () => {
+    // Regression: host policy selects legacy (both tokens non-empty, no host
+    // flag). Synthesizing a unified flag inside the isolated store would make
+    // agy read the other unified identity while account switching writes legacy.
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'legacy@example.test' }));
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ unified: true, id_token_email: 'unified@example.test' }));
+
+    const root = prepareAntigravityTerminalState({ home, sessionId: 'dual-no-flag' });
+
+    const flagTarget = join(root, 'antigravity-oauth-token-unified-session');
+    expect(existsSync(flagTarget)).toBe(false);
+    // Both token flavors are still linked, but the isolated selector chooses
+    // the same legacy slot the account service writes.
+    expect(lstatSync(join(root, 'antigravity-oauth-token')).isSymbolicLink()).toBe(true);
+    expect(lstatSync(join(root, 'antigravity-oauth-token-unified')).isSymbolicLink()).toBe(true);
+    const isolatedLayout = resolveAntigravityCredentialLayoutFromCliDir(root);
+    expect(selectAntigravityTokenPath(isolatedLayout)).toBe(isolatedLayout.legacyTokenPath);
   });
 
   it('creates no credential links for a not-signed-in shared store and stays usable', () => {

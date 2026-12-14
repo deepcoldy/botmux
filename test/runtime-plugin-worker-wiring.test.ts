@@ -223,4 +223,23 @@ describe('runtime plugin persistent-pane wiring', () => {
     // The old runtime-only condition is gone.
     expect(worker).not.toMatch(/capturedSpawnCommand = runtime \|\| cfg\.triggerEnv/);
   });
+
+  // 源码结构护栏(K2)：agy 1.5.30 unified 选槽开关必须在 runtime 插件钩子解析其 env
+  // 基线之前就盖到 childEnv（否则 pass-through 插件拿到的基线没有该键，最终 env 丢键，
+  // Linux 无 Secret Service 主机仍卡登录菜单）；并通过 planChildSpawnEnv 的 requiredEnv
+  // 在 freeze 之后再断言一次，allowlist 缩容插件也剥不掉。判定纯函数本身有行为测试。
+  it('stamps the agy force-file switch before the runtime hook and re-asserts it via requiredEnv', () => {
+    const decide = worker.indexOf('antigravityForceFileToken = shouldForceAntigravityFileTokenStorage(');
+    const hook = worker.indexOf('runtime = await resolveAgentRuntime(');
+    expect(decide).toBeGreaterThan(-1);
+    expect(hook).toBeGreaterThan(-1);
+    expect(decide).toBeLessThan(hook);
+    const stamp = worker.indexOf("if (antigravityForceFileToken) childEnv[ANTIGRAVITY_FORCE_FILE_TOKEN_ENV] = '1';");
+    expect(stamp).toBeGreaterThan(-1);
+    expect(stamp).toBeLessThan(hook);
+    const plan = worker.indexOf('const spawnEnvPlan = planChildSpawnEnv(');
+    const planBlock = worker.slice(plan, plan + 1400);
+    expect(planBlock).toContain('requiredEnv: antigravityForceFileToken');
+    expect(planBlock).toContain('[ANTIGRAVITY_FORCE_FILE_TOKEN_ENV]: \'1\'');
+  });
 });

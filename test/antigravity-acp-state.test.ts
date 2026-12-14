@@ -3,6 +3,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { antigravityAcpStateDir, antigravityAcpStateName, antigravitySessionStateDir, prepareAntigravityAcpState } from '../src/services/antigravity-acp-state.js';
+import { resolveAntigravityCredentialLayoutFromCliDir, selectAntigravityTokenPath } from '../src/services/antigravity-credentials.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 
 const roots: string[] = [];
@@ -65,6 +66,18 @@ describe('Antigravity topic state', () => {
     for (const name of ['antigravity-oauth-token', 'antigravity-oauth-token-unified', 'antigravity-oauth-token-unified-session']) {
       expect(existsSync(join(root, name))).toBe(false);
     }
+  });
+
+  it('does not synthesize a unified flag when both tokens are non-empty without a host flag', () => {
+    // Regression for the slot mismatch: the host/account policy selects legacy,
+    // so the ACP isolated store must not gain a selector that picks unified.
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'legacy@example.test' }));
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ unified: true, id_token_email: 'unified@example.test' }));
+    const root = prepareAntigravityAcpState({ home, sessionId: 'acp-dual-no-flag' });
+    expect(existsSync(join(root, 'antigravity-oauth-token-unified-session'))).toBe(false);
+    const isolatedLayout = resolveAntigravityCredentialLayoutFromCliDir(root);
+    expect(selectAntigravityTokenPath(isolatedLayout)).toBe(isolatedLayout.legacyTokenPath);
   });
 
   it('imports only the exact conversation, including committed WAL data, and preserves subsequent isolated progress', () => {

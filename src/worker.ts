@@ -51699,6 +51699,26 @@ async function spawnCliBody(
       });
       runtimePluginPendingWritten = runtimePlugin !== undefined;
     }
+    // agy >= 1.5.30 unified OAuth: on Linux hosts with a file credential but a
+    // D-Bus bus lacking Secret Service, auto mode can select the desktop marker
+    // branch and ignore the linked `<app_data_dir>/...-unified-session` flag,
+    // stranding the TUI on the sign-in menu. Decide and stamp the force-file
+    // switch BEFORE a runtime plugin hook resolves its env baseline, so a
+    // pass-through plugin forwards it; the spawn planner also re-asserts it via
+    // requiredEnv so an allowlist-shrinking plugin cannot drop it. Keyring-only
+    // / macOS / remote / wrapper setups are left untouched.
+    let antigravityForceFileToken = false;
+    if (
+      cliAdapter?.id === 'antigravity'
+      && process.platform === 'linux'
+      && !isRemoteBackendType(cfg.backendType)
+      && !cfg.wrapperCli?.trim()
+    ) {
+      const agyCredentialHome = antigravityStateHome
+        ?? resolveEffectiveAntigravityHome(cfg, perBotInjectEnv);
+      antigravityForceFileToken = shouldForceAntigravityFileTokenStorage({ home: agyCredentialHome });
+      if (antigravityForceFileToken) childEnv[ANTIGRAVITY_FORCE_FILE_TOKEN_ENV] = '1';
+    }
     // A verified reattach (the runtime-plugin gate above matched the pane's
     // stamp) keeps the pane the hook already wrapped; nothing is launched.
     if (runtimePlugin !== undefined && !willReattachPersistent) {
@@ -51847,25 +51867,6 @@ async function spawnCliBody(
       perBotInjectEnv[key] !== (key === 'PATH' ? expectedLaunchPath : value))) {
       throw new Error('Trigger environment overrides conflict with the harness launch configuration');
     }
-    // agy >= 1.5.30 unified OAuth: on Linux hosts with a file credential but a
-    // D-Bus bus lacking Secret Service, auto mode can select the desktop marker
-    // branch and ignore the linked `<app_data_dir>/...-unified-session` flag,
-    // stranding the TUI on the sign-in menu. Force agy's file storage for the
-    // local isolated spawn when a file credential exists (see helper for the
-    // full rationale). Keyring-only / macOS / remote / wrapper setups are left
-    // untouched.
-    let antigravityForceFileToken = false;
-    if (
-      cliAdapter?.id === 'antigravity'
-      && process.platform === 'linux'
-      && !isRemoteBackendType(cfg.backendType)
-      && !cfg.wrapperCli?.trim()
-    ) {
-      const agyCredentialHome = antigravityStateHome
-        ?? resolveEffectiveAntigravityHome(cfg, perBotInjectEnv);
-      antigravityForceFileToken = shouldForceAntigravityFileTokenStorage({ home: agyCredentialHome });
-      if (antigravityForceFileToken) childEnv[ANTIGRAVITY_FORCE_FILE_TOKEN_ENV] = '1';
-    }
     const protectedSpawnEnvKeys = [
       ...appliedAdapterSpawnEnvKeys,
       ...(isolatedAtomcodeHome ? ['ATOMCODE_HOME'] : []),
@@ -51883,6 +51884,9 @@ async function spawnCliBody(
       // filter and (b) resurrect vars the plugin removed in pre-spawn
       // consumers that merge childEnv + injectEnv.
       runtimeEnv: runtime ? freezeRuntimeHostEnv(runtime.env, childEnv) : undefined,
+      // Re-assert the agy file-storage selector even if an allowlist runtime
+      // plugin shrank the env after the early hook baseline.
+      requiredEnv: antigravityForceFileToken ? { [ANTIGRAVITY_FORCE_FILE_TOKEN_ENV]: '1' } : undefined,
       envUnset: filterAppliedAdapterEnvUnset(cfg.envUnset, protectedSpawnEnvKeys),
       scope: dshTuiResumeScope({
         resume: effectiveResume,
