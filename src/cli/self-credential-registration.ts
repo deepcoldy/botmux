@@ -82,7 +82,9 @@ export function resolveCliHostedTransport(
  *  only their authenticated relay; direct panes reconstruct the direct client.
  *  Non-isolated callers ignore the outliving file and register the live bots.json
  *  entry instead, so a transport/sandbox switch cannot reuse stale authority. */
-export async function registerSelfFromCredFile(): Promise<void> {
+export async function registerSelfFromCredFile(
+  sharedLiveLookup?: CliLiveBotLookup,
+): Promise<void> {
   const appId = process.env.BOTMUX_LARK_APP_ID;
   const sd = process.env.SESSION_DATA_DIR;
   const hosted = process.env.BOTMUX_LARK_HOSTED === '1';
@@ -90,7 +92,12 @@ export async function registerSelfFromCredFile(): Promise<void> {
   // A non-isolated CLI can read the live registry and must never resurrect a
   // direct AppSecret (or refuse a direct bot) because of a stale sandbox file.
   if (!underReadIsolation()) {
-    const liveLookup = lookupCliLiveBotConfig(appId);
+    // The history/quoted relay gate may hand over the exact lookup it already
+    // validated. Reusing that snapshot makes the gate verdict and registration
+    // atomic: if bots.json changes between the two reads (entry removed or made
+    // unreadable), registration must not fall through to a stale direct
+    // send-cred.json and reconstruct an old AppSecret after a hosted verdict.
+    const liveLookup = sharedLiveLookup ?? lookupCliLiveBotConfig(appId);
     const live = liveLookup.status === 'loaded' ? liveLookup.live : undefined;
     const hasCredFile = !!(appId && sd && existsSync(sendCredFilePath(sd, appId)));
     if (live) {
@@ -102,7 +109,11 @@ export async function registerSelfFromCredFile(): Promise<void> {
       // Preserve the old no-op for direct sessions that never had a cred file.
       // Hosted sessions and transition paths need the live registry to win;
       // registration failures must not leave a stale direct client in place.
-      if (hosted || hasCredFile) registerBot(live);
+      // A snapshot the session-tool gate already validated as hosted must be
+      // registered even without the spawn marker or a cred file.
+      const verifiedHostedSnapshot = sharedLiveLookup !== undefined
+        && live.larkTransport?.mode === 'hosted';
+      if (hosted || hasCredFile || verifiedHostedSnapshot) registerBot(live);
       return;
     }
     // Remote hosted sandboxes have neither a live local registry nor a cred file.

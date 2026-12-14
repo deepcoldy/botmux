@@ -64,6 +64,7 @@ import {
   lookupCliLiveBotConfig,
   registerSelfFromCredFile,
   resolveCliHostedTransport,
+  type CliLiveBotLookup,
 } from './cli/self-credential-registration.js';
 import { addPreviewImages, buildPreviewCard, isPreviewImageKey, parsePreviewCardArgs, previewCardHelp, previewCardUsage, type PreviewCardOptions } from './features/preview-card/card.js';
 import { createPreviewCardUpsert, previewCardPath, upsertPreviewCard } from './features/preview-card/store.js';
@@ -11815,7 +11816,7 @@ async function cmdTopNotice(rest: string[]): Promise<void> {
  * fail-closed fallback. Returns for a host re-exec, an unserved relay, or a
  * validated non-isolated live hosted registration.
  */
-async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest: string[]): Promise<void> {
+async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest: string[]): Promise<CliLiveBotLookup | undefined> {
   const relayDir = process.env.BOTMUX_SEND_RELAY?.trim();
   if (process.env.BOTMUX_HOST_RELAY_AUTHORIZED === '1') return;
   const appId = process.env.BOTMUX_LARK_APP_ID?.trim();
@@ -11829,9 +11830,10 @@ async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest
     : undefined;
   // Live transport wins over a stale hosted descriptor after a switch back to
   // direct; only an unavailable registry (filesystem isolation) falls back to cred.
-  // This one lookup feeds both the transport verdict and the no-relay gate below.
-  // registerSelfFromCredFile() re-reads the registry once so registration uses the
-  // freshest config; the two reads only diverge if bots.json changes in between.
+  // This lookup is the single snapshot for the transport verdict, the no-relay
+  // gate and — on the verified bypass — the registration below, so a registry
+  // change between the gate and registration cannot resurrect a stale direct
+  // AppSecret.
   const liveLookup = lookupCliLiveBotConfig(appId);
   const hostedCredential = resolveCliHostedTransport(appId, cred, liveLookup);
   if (!relayDir) {
@@ -11840,7 +11842,7 @@ async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest
       // registration use its live hosted proxy only after the same live-config
       // and local-credential checks; isolated/unreadable/conflicting states stay
       // fail-closed and can never fall back to an AppSecret.
-      if (canUseLiveHostedCredentialWithoutRelay(liveLookup)) return;
+      if (canUseLiveHostedCredentialWithoutRelay(liveLookup)) return liveLookup;
       throw new Error('托管凭据不可用：当前沙箱缺少认证宿主 relay');
     }
     return;
@@ -11922,10 +11924,11 @@ async function cmdHistory(rest: string[]): Promise<void> {
   catch (err: any) { console.error(err.message); process.exit(2); }
   // No-transport turn has no Feishu chat history to read — central hard gate.
   assertTurnTransportOrExit('history');
-  await relaySessionToolIfSecretWithheld('history', rest);
+  const historyLiveLookup = await relaySessionToolIfSecretWithheld('history', rest);
   // Read isolation: register this bot from its cred file so the Lark client is
-  // available without reading the denied bots.json (same as cmdSend).
-  await registerSelfFromCredFile();
+  // available without reading the denied bots.json (same as cmdSend). On the
+  // verified no-relay live-hosted bypass, reuse the gate's validated snapshot.
+  await registerSelfFromCredFile(historyLiveLookup);
   // Clamp to a positive count: the underlying list helpers treat pageSize <= 0
   // (and non-finite) as "unlimited / read the whole chat", which is reserved for
   // internal callers. A stray `--limit 0` or a typo like `--limit abc` (→ NaN)
@@ -12078,8 +12081,8 @@ async function cmdQuoted(rest: string[]): Promise<void> {
     console.error("botmux quoted refused: --remote-runner-session-tool requires the owning worker\'s live turn authority");
     process.exit(2);
   }
-  await relaySessionToolIfSecretWithheld('quoted', rest);
-  await registerSelfFromCredFile();
+  const quotedLiveLookup = await relaySessionToolIfSecretWithheld('quoted', rest);
+  await registerSelfFromCredFile(quotedLiveLookup);
   const { sid, larkAppId: appId, session: quotedSession } = await resolveSessionAppId(sessionIdArg);
   assertSessionTransportOrExit({ chatId: quotedSession.chatId, larkAppId: appId }, 'quoted');
   await assertAssistantPeerSessionOrExit(quotedSession, 'quoted');
