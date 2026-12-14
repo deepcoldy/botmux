@@ -962,3 +962,79 @@ describe('P2 review fixes: redirect hardening, flight deadline, rejection handli
     expect(Number.isFinite(o2.expiresIn)).toBe(true);
   });
 });
+
+describe('round-4 review: replacement-flight deadline guard and assertion lifetime overflow', () => {
+  afterEach(async () => {
+    vi.useRealTimers();
+    spawnMock.mockReset();
+    const { clearClientAssertionCache } = await import('../src/im/lark/client-assertion.js');
+    const { clearClientAssertionRegistry, clearTenantAccessTokenCache } = await import('../src/im/lark/lark-auth.js');
+    clearClientAssertionCache();
+    clearTenantAccessTokenCache();
+    clearClientAssertionRegistry();
+  });
+
+  it('an old flight deadline must not bump/fence a replacement flight that now owns the key', async () => {
+    spawnMock.mockImplementation(() => makeChild(JSON.stringify({ value: 'a', expiresIn: 600 })));
+    const cfg = { command: '/usr/bin/signer', oauthBaseUrl: 'http://127.0.0.1:9' };
+    const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+    const { fetchTenantAccessToken, clearTenantAccessTokenCache } = await import('../src/im/lark/lark-auth.js');
+
+    const neverFetch = () => new Promise<Response>(() => {});
+    const p1 = fetchTenantAccessToken({ appId: 'cli_repl_r4', clientAssertion: cfg, timeoutMs: 20, flightTimeoutMs: 80, fetchFn: neverFetch as unknown as typeof fetch });
+    await p1.catch(() => {});
+
+    // Replace the hung flight via explicit cache clear, then a fresh successful flight.
+    clearTenantAccessTokenCache('cli_repl_r4');
+    let freshCalls = 0;
+    const freshFetch = vi.fn(async () => {
+      freshCalls += 1;
+      return new Response(JSON.stringify({ access_token: 'fresh-after-clear', expires_in: 7200 }), { status: 200 });
+    });
+    const second = await fetchTenantAccessToken({ appId: 'cli_repl_r4', clientAssertion: cfg, timeoutMs: 2000, flightTimeoutMs: 1000, fetchFn: freshFetch as unknown as typeof fetch });
+    expect(second.token).toBe('fresh-after-clear');
+
+    // Let the OLD 80ms deadline fire after the replacement is current.
+    await sleep(170);
+
+    let thirdCalls = 0;
+    const thirdFetch = vi.fn(async () => {
+      thirdCalls += 1;
+      return new Response(JSON.stringify({ access_token: 'unexpected-third-token', expires_in: 7200 }), { status: 200 });
+    });
+    const third = await fetchTenantAccessToken({ appId: 'cli_repl_r4', clientAssertion: cfg, timeoutMs: 2000, fetchFn: thirdFetch as unknown as typeof fetch });
+    expect(third.token).toBe('fresh-after-clear');
+    expect(thirdCalls).toBe(0);
+    expect(freshCalls).toBe(1);
+  });
+
+  it('does not permanently cache an assertion whose JSON expiresIn overflows to Infinity', async () => {
+    spawnMock.mockImplementation(() => makeChild(JSON.stringify({ value: 'big-assertion', expiresIn: 1e308 })));
+    const { createLarkClientAssertionProvider } = await import('../src/im/lark/client-assertion.js');
+    const provider = createLarkClientAssertionProvider({ command: '/usr/bin/signer' });
+    await provider.retrieveToken('aud-overflow-json');
+    await provider.retrieveToken('aud-overflow-json');
+    expect(spawnMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not permanently cache an assertion whose JWT exp overflows to Infinity', async () => {
+    const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+    const payload = Buffer.from(JSON.stringify({ sub: 'u', exp: 1e308 })).toString('base64url');
+    const jwt = `${header}.${payload}.sig`;
+    spawnMock.mockImplementation(() => makeChild(jwt));
+    const { createLarkClientAssertionProvider } = await import('../src/im/lark/client-assertion.js');
+    const provider = createLarkClientAssertionProvider({ command: '/usr/bin/signer' });
+    await provider.retrieveToken('aud-overflow-jwt');
+    await provider.retrieveToken('aud-overflow-jwt');
+    expect(spawnMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('still caches a normal finite assertion lifetime', async () => {
+    spawnMock.mockImplementation(() => makeChild(JSON.stringify({ value: 'ok-assertion', expiresIn: 600 })));
+    const { createLarkClientAssertionProvider } = await import('../src/im/lark/client-assertion.js');
+    const provider = createLarkClientAssertionProvider({ command: '/usr/bin/signer' });
+    await provider.retrieveToken('aud-normal');
+    await provider.retrieveToken('aud-normal');
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+  });
+});

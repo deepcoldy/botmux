@@ -435,6 +435,9 @@ export async function fetchTenantAccessToken(
   let flightTimer: ReturnType<typeof setTimeout> | undefined;
   let flightSignal: AbortSignal | undefined = signal;
   let flightDeadline: Promise<never> | undefined;
+  // The raced flight currently occupying the single-flight slot; the deadline
+  // timer must only fence the generation while THIS flight is still current.
+  let currentFlight: Promise<TenantAccessTokenResult> | undefined;
   if (cacheKey) {
     const flightController = new AbortController();
     const flightTimeoutMs = typeof options.flightTimeoutMs === 'number'
@@ -447,7 +450,12 @@ export async function fetchTenantAccessToken(
     // abandoned execute() cannot populate the cache when it finishes late.
     flightDeadline = new Promise<never>((_resolve, reject) => {
       flightTimer = setTimeout(() => {
-        bumpTatKeyGeneration(cacheKey);
+        // If this flight was already replaced (clear/forceRefresh/re-register),
+        // its stale timer must not bump the NEW generation or delete the NEW
+        // map entry — only settle this flight's own deadline/controller.
+        if (tatInFlight.get(cacheKey) === currentFlight) {
+          bumpTatKeyGeneration(cacheKey);
+        }
         flightController.abort(new Error('tenant token flight deadline exceeded'));
         reject(new Error('tenant token flight deadline exceeded'));
       }, flightTimeoutMs);
@@ -538,6 +546,7 @@ export async function fetchTenantAccessToken(
   // every later caller joins the same forever-pending promise. The orphaned
   // execute() is fenced by the generation bump performed in the deadline timer.
   const flight = flightDeadline ? Promise.race([executePromise, flightDeadline]) : executePromise;
+  currentFlight = flight;
   tatInFlight.set(cacheKey, flight);
   // Attach rejection handlers to BOTH the original flight and the cleanup
   // derived promise: `flight.finally(cleanup)` returns a fresh rejected promise

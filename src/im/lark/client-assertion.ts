@@ -727,7 +727,10 @@ function createCachingProvider(
           && (bucket.generations.get(normalizedAud) ?? 0) === startAudGen;
         if (notInvalidated && expiresAtMs !== undefined) {
           const refreshAtMs = computeProactiveRefreshAtMs(expiresAtMs, issuedAtMs ?? fetchStartMs, commitNowMs);
-          if (refreshAtMs > commitNowMs) {
+          // An overflowed lifetime (e.g. expiresIn/exp "1e308" -> *1000 = Infinity)
+          // must not create an eternal cache entry. Return the token for this call
+          // but leave it uncached so the next call re-fetches.
+          if (Number.isFinite(expiresAtMs) && Number.isFinite(refreshAtMs) && refreshAtMs > commitNowMs) {
             bucket.entries.set(normalizedAud, {
               token: cloneAssertionToken(token),
               expiresAtMs,
