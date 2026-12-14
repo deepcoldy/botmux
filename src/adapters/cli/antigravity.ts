@@ -28,6 +28,8 @@ import {
   antigravityTranscriptPath,
   resolveAntigravityTranscriptPath,
   hashAntigravitySubmittedText,
+  hashAntigravitySubmittedTextWeak,
+  extractBotmuxMessageLocationId,
   normalizeAntigravitySubmittedText,
   type AntigravityTranscriptState,
 } from '../../services/antigravity-transcript.js';
@@ -1486,6 +1488,8 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         ...(transcriptCreatedAfterSubmit && preexistingConversations ? { preexistingConversations } : {}),
       };
       const submittedSha = hashAntigravitySubmittedText(content);
+      const submittedWeakSha = hashAntigravitySubmittedTextWeak(content);
+      const submittedMessageLocationId = extractBotmuxMessageLocationId(content);
       let ledgerEntry: ReturnType<AntigravitySubmitLedger['register']> | undefined;
       // Adopted panes have no process-scoped log; their conversation id comes
       // from a cwd guess that may name a sibling window, so they never prove.
@@ -1607,7 +1611,10 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
 
       // The input may now reach agy: from here on it can own a USER_INPUT, so a
       // later identical submit must not take that record.
-      if (sessionLog) ledgerEntry = submitLedger.register(submittedSha, submitBaseline);
+      if (sessionLog) ledgerEntry = submitLedger.register(submittedSha, submitBaseline, {
+        weakSha: submittedWeakSha,
+        ...(submittedMessageLocationId ? { messageLocationId: submittedMessageLocationId } : {}),
+      });
       const mySeq = ++submitSeq;
       pendingUnconfirmedSubmit = undefined;
 

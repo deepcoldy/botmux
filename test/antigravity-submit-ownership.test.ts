@@ -545,7 +545,7 @@ describe('antigravity writeInput — characters agy leaves out of USER_INPUT', (
     const cid = randomUUID();
     const { adapter, stream, startupLog } = launch();
     startupLog();
-    const content = `${longInputWithSplitCodepoint()}引用里的错误字符 </quote>`;
+    const content = `<message_location message_id="om_private_use" placement="thread" root_message_id="om_root" />\n${longInputWithSplitCodepoint()}引用里的错误字符 </quote>`;
     const result = await adapter.writeInput(makePty(() => {
       appendFileSync(HISTORY, historyLine(truncatedDisplay(content)));
       stream(cid);
@@ -555,6 +555,20 @@ describe('antigravity writeInput — characters agy leaves out of USER_INPUT', (
     expect(plain((result as { recheck: () => unknown }).recheck())).toEqual({
       submitted: true, cliSessionId: cid, ownershipProven: true,
     });
+  });
+
+  it('does not let a Co-only USER_INPUT claim a dropped submit without the same envelope identity', async () => {
+    const cid = randomUUID();
+    const { adapter, stream, startupLog } = launch();
+    startupLog();
+    const dropped = `${longInputWithSplitCodepoint()}正文尾部`;
+    const result = await adapter.writeInput(makePty(() => {}), dropped);
+    expect(result).toMatchObject({ submitted: false });
+    // An external successor without the dropped input's message_location has
+    // the same Co-stripped text. Weak equality alone must never prove owned.
+    stream(cid);
+    userInput(cid, dropped.replace('', ''));
+    expect((result as { recheck: () => unknown }).recheck()).toBe(false);
   });
 
   it('still refuses a USER_INPUT whose visible text differs', async () => {
@@ -569,17 +583,19 @@ describe('antigravity writeInput — characters agy leaves out of USER_INPUT', (
     expect((result as { recheck: () => unknown }).recheck()).toBe(false);
   });
 
-  it('does not collapse semantically distinct format characters (ZWJ emoji sequences)', async () => {
-    const { hashAntigravitySubmittedText } = await import('../src/services/antigravity-transcript.js');
-    // U+200D ZWJ joins a family; removing format chars made the joined and
-    // unjoined sequences hash equal, letting one submit claim another's record.
+  it('keeps raw identity exact and isolates Co stripping to the weak hash', async () => {
+    const { hashAntigravitySubmittedText, hashAntigravitySubmittedTextWeak } = await import('../src/services/antigravity-transcript.js');
+    // U+200D ZWJ joins a family; raw identity preserves all semantic chars.
     const joined = '角色 👨‍👩‍👧 结尾';
     const separate = '角色 👨👩👧 结尾';
     expect(joined).not.toBe(separate);
     expect(hashAntigravitySubmittedText(joined)).not.toBe(hashAntigravitySubmittedText(separate));
-    // The proven agy-dropped private-use citation marker still normalizes.
+    // Co-only differences remain distinct in the raw identity. Only the
+    // explicitly weak comparison may equate them, never the primary hash.
     expect(hashAntigravitySubmittedText('引用结尾'))
-      .toBe(hashAntigravitySubmittedText('引用结尾'));
+      .not.toBe(hashAntigravitySubmittedText('引用结尾'));
+    expect(hashAntigravitySubmittedTextWeak('引用结尾'))
+      .toBe(hashAntigravitySubmittedTextWeak('引用结尾'));
   });
 });
 
