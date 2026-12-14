@@ -273,9 +273,10 @@ export interface WorkflowConcurrencyConfig {
 export type WorkflowNodeExecutorMode = 'ephemeral' | 'bot';
 
 export interface MultiTopicGlobalConfig {
-  /** Machine-wide multi-topic orchestration switch. Missing means enabled for
-   *  backwards compatibility. When disabled, botmux-orchestrate is hidden and
-   *  `botmux dispatch` may only append to an existing topic via `--into`. */
+  /** Machine-wide multi-topic orchestration switch. Missing / enabled !== true
+   *  means disabled (default OFF); set enabled: true to opt in. When disabled,
+   *  botmux-orchestrate is hidden and `botmux dispatch` may only append to an
+   *  existing topic via `--into`. */
   enabled?: boolean;
   /** Dispatch task-tree card. Default OFF (missing !== true): the first
    *  dispatch posts no card, no dispatch-task-tree-cards.json is written, and
@@ -501,8 +502,9 @@ export interface GlobalConfig {
    *  feature OFF; set true to enable it host-wide. The
    *  `BOTMUX_WORKFLOW_ENABLED` env var overrides this when set. */
   workflow?: WorkflowFeatureGlobalConfig;
-  /** Machine-wide multi-topic orchestration switch. Missing / enabled !== false
-   *  preserves legacy behavior. `BOTMUX_MULTI_TOPIC_ENABLED` overrides it. */
+  /** Machine-wide multi-topic orchestration switch. Missing / enabled !== true
+   *  keeps the feature OFF (default closed since 2026-12); explicit
+   *  `enabled: true` opts in. `BOTMUX_MULTI_TOPIC_ENABLED` overrides it. */
   multiTopic?: MultiTopicGlobalConfig;
   /** Machine-wide task routing (`botmux assign`). Missing / enabled !== true keeps
    *  the feature OFF by default. */
@@ -1957,16 +1959,18 @@ export function workflowHandoffIdentityEnabled(): boolean {
   return readGlobalConfig().workflow?.handoffIdentity === true;
 }
 
-/** Machine-wide multi-topic orchestration switch. Defaults ON for backwards
- * compatibility. The env override is also injected into managed CLI sessions
- * so sandboxed commands agree with the host daemon. */
+/** Machine-wide multi-topic orchestration switch. Defaults OFF: a fresh install
+ *  does not expose botmux-orchestrate or new-topic dispatch; explicit
+ *  `multiTopic.enabled: true` opts in (existing configs that already set true
+ *  keep working). The env override is also injected into managed CLI sessions
+ *  so sandboxed commands agree with the host daemon. */
 export function isMultiTopicOrchestrationEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const flag = env.BOTMUX_MULTI_TOPIC_ENABLED;
   if (flag != null && flag !== '') {
     const v = flag.trim().toLowerCase();
     return v === 'true' || v === '1' || v === 'yes' || v === 'on';
   }
-  return readGlobalConfig().multiTopic?.enabled !== false;
+  return readGlobalConfig().multiTopic?.enabled === true;
 }
 
 /** Machine-wide dispatch task-tree card switch. Defaults OFF: a fresh install
@@ -1996,9 +2000,8 @@ export function isDispatchTaskTreeCardEnabled(env: NodeJS.ProcessEnv = process.e
  * allowlist alone only forwards whatever stale value is already present). Pass
  * the resolved env explicitly so tests can stub it instead of process.env.
  * Covers the workflow feature, multi-topic orchestration and dispatch
- * task-tree card switches (the latter two default the opposite way: multiTopic
- * is on unless false, the card is off unless true — the readers already encode
- * that, so this only stringifies their result).
+ * task-tree card switches (all three default off unless explicitly enabled;
+ * the readers already encode that, so this only stringifies their result).
  */
 export function paneSwitchEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
   return {

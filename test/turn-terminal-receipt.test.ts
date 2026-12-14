@@ -1126,7 +1126,8 @@ describe('independent turn terminal receipt', () => {
   });
 
   it.each([true, false])('next-step row on the completed reply card (switch on: %s)', async enabled => {
-    if (enabled) botConfig.replyCardNextStep = true;
+    // Default is ON; the off case must persist an explicit false (absence = on).
+    botConfig.replyCardNextStep = enabled ? true : false;
     const ds = makeDs();
     bindLarkTurn(ds, 'om_turn_next');
     __testOnly_setupWorkerHandlers(ds, ds.worker as any);
@@ -1155,7 +1156,8 @@ describe('independent turn terminal receipt', () => {
   });
 
   it.each([true, false])('recap panel on the completed reply card only once the CLI recaps the turn (switch on: %s)', async enabled => {
-    if (enabled) botConfig.replyCardRecap = true;
+    // Default is ON; the off case must persist an explicit false (absence = on).
+    botConfig.replyCardRecap = enabled ? true : false;
     const ds = makeDs();
     ds.workingDir = '/work/app';
     bindLarkTurn(ds, 'om_turn_recap');

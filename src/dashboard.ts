@@ -1831,7 +1831,7 @@ interface ResolvedDashboardSettings {
     olderThanHours: SessionCleanupHours;
     intervalMinutes: number;
   };
-  /** Machine-wide multi-topic orchestration switch. Default ON; the nested
+  /** Machine-wide multi-topic orchestration switch. Default OFF; the nested
    *  dispatch task-tree card switch is default OFF. */
   multiTopic: { enabled: boolean; taskTreeCard: boolean };
   /** Machine-wide task-routing config, including advanced fields for round-trip preservation. */
@@ -2584,7 +2584,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
     promptCache: global.promptCache ?? null,
     providerRecovery: global.providerRecovery ?? null,
     multiTopic: {
-      enabled: global.multiTopic?.enabled !== false, // default ON
+      enabled: global.multiTopic?.enabled === true, // default OFF
       taskTreeCard: global.multiTopic?.taskTreeCard === true, // default OFF
     },
     taskRouting: {

@@ -2737,9 +2737,10 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   replyCardActions?: boolean;
   /**
-   * Per-bot opt-in for the「下一步」row above the last reply card's footer.
+   * Per-bot switch for the「下一步」row above the last reply card's footer.
    * Claude Code uses its native prompt suggestion. Codex generates a draft
-   * after replying that the user can edit and confirm. Off by default.
+   * after replying that the user can edit and confirm. Default ON (absent =
+   * on); only an explicit false persists and disables the row.
    */
   replyCardNextStep?: boolean;
   /**
@@ -2751,8 +2752,10 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * away summary only then, about 3 minutes after the turn) and reports focus
    * back on the next input, a web terminal opening, or the summary landing —
    * one extra background model call per recapped turn. A turn the CLI does
-   * not recap, and every other CLI, gets no panel. Default (undefined) keeps
-   * reply cards unchanged.
+   * not recap, and every other CLI, gets no panel. Ordinary sessions default
+   * ON (undefined = on); sandboxed / credential-isolated sessions retain the
+   * legacy default OFF and require an explicit true to opt in. Explicit false
+   * disables the panel and persists as false in both cases.
    */
   replyCardRecap?: boolean;
   /** Tri-state override for in-card task & sub-session progress display:
@@ -5772,8 +5775,11 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       foldBackgroundUpdates: entry.foldBackgroundUpdates === true || undefined,
       privateCard: entry.privateCard === true || undefined,
       replyCardActions: entry.replyCardActions === true || undefined,
-      replyCardNextStep: entry.replyCardNextStep === true || undefined,
-      replyCardRecap: entry.replyCardRecap === true || undefined,
+      // Default ON: only an explicit false is meaningful/persisted (undefined = on).
+      replyCardNextStep: entry.replyCardNextStep === false ? false : undefined,
+      // Recap's default depends on isolation: explicit true must survive reload
+      // so a sandboxed / credential-isolated bot's legacy opt-in stays enabled.
+      replyCardRecap: typeof entry.replyCardRecap === 'boolean' ? entry.replyCardRecap : undefined,
       taskProgressInCard: typeof entry.taskProgressInCard === 'boolean' ? entry.taskProgressInCard : undefined,
       taskProgressMinSteps: typeof entry.taskProgressMinSteps === 'number'
         && Number.isFinite(entry.taskProgressMinSteps)

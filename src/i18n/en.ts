@@ -2951,7 +2951,7 @@ export const messages: Record<string, string> = {
   'settings.sectionMaintenance': 'Maintenance',
   'settings.publicReadOnly': 'Public read-only',
   'settings.publicReadOnlyHelp': 'Allow tokenless access to read-only APIs.',
-  'settings.openTerminalInFeishu': 'Open Web Terminal in Feishu',
+  'settings.openTerminalInFeishu': 'Open Web Terminal in the Feishu sidebar',
   'settings.openTerminalInFeishuHelp': 'Terminal links open in the Feishu in-app webview by default.',
   'settings.taskProgressInCard': 'Show task & sub-session progress in cards',
   'settings.taskProgressInCardHelp': 'Off by default. Side-channel reads CLI step plans and child topic/subagent status into streaming and unified reply cards.',

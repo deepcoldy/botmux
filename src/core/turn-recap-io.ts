@@ -1,6 +1,7 @@
 /** Production wiring for core/turn-recap-state.ts. */
 import { getBot } from '../bot-registry.js';
 import { localeForBot } from '../i18n/index.js';
+import { resolveSessionReplyCardRecap } from '../services/reply-card-recap-policy.js';
 import {
   getMessageDetail,
   insertCardElements,
@@ -18,7 +19,15 @@ function botConfig(ds: Parameters<RecapIo['enabled']>[0]) {
 }
 
 export const turnRecapIo: RecapIo = {
-  enabled: ds => botConfig(ds)?.replyCardRecap === true,
+  // Ordinary sessions default ON. Sandboxed / credential-isolated sessions
+  // preserve their legacy opt-in default; an unregistered bot stays off.
+  enabled: ds => {
+    const cfg = botConfig(ds);
+    if (!cfg) return false;
+    // Combine frozen launch and live bot isolation: neither an incomplete old
+    // init message nor a later bot-default edit may reopen an isolated pane.
+    return resolveSessionReplyCardRecap(cfg, ds.initConfig);
+  },
   // The panel switch also gets the recap written, in Claude Code sessions
   // only (the worker checks the rest: version, backend, adopt).
   awaySummaryWanted: ds => ds.initConfig?.cliId === 'claude-code',
