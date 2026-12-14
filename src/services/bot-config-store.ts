@@ -10,6 +10,14 @@ import { normalizeBotTaskRoutingConfig } from '../core/task-routing/model.js';
 import { normalizeIdleSpinSuspendConfig } from '../core/idle-spin-config.js';
 import { formatZcodeModelChoice, resolveZcodeModelReference, zcodeAmbiguousModelIds } from './zcode-models.js';
 import { buildQoderModelChoiceLabels } from './qoder-model-catalog.js';
+import {
+  QODER_PERMISSION_MODES,
+  isQoderPermissionModeAllowed,
+  normalizeQoderPermissionMode,
+  reconcilePersistedQoderPermissionMode,
+  resolveEffectiveQoderPermissionMode,
+  type QoderPermissionMode,
+} from './qoder-permission-mode.js';
 import { parseSandboxNetworkPolicy, networkPolicySupportError } from '../core/sandbox-network-policy.js';
 /**
  * `/config` 远程编辑 bot 运营字段。与 oncall-store / grant-prefs-store / brand-store
@@ -169,6 +177,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'reasoningEffort', configKey: 'reasoningEffort', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], hint: '支持的 CLI 上新会话默认思考强度 low|medium|high|xhigh|max|ultra；unset 回 CLI 默认' },
   { key: 'modelBackendVariant', configKey: 'modelBackendVariant', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['standard', 'max'], hint: '支持的 CLI / Remote Runner 新会话后端档位 standard|max；模型不支持的档位会被拒绝，改模型时自动清掉；unset 跟随默认' },
   { key: 'serviceTier', configKey: 'serviceTier', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['default', 'priority', 'ultrafast'], hint: 'Codex 新会话速度档位 default|priority|ultrafast；default 显式覆盖原生加速配置；unset 回 Codex 原生配置' },
+  { key: 'qoderPermissionMode', configKey: 'qoderPermissionMode', kind: 'enum', effect: 'next-session', clearable: true, enumValues: QODER_PERMISSION_MODES, enumDefault: cfg => resolveEffectiveQoderPermissionMode({ disableCliBypass: cfg.disableCliBypass === true }), hint: 'Qoder CLI 新会话默认权限模式 default|acceptEdits|auto|dontAsk|yolo；disableCliBypass 开启时禁止 yolo，缺省按 disableCliBypass 解析为 default/yolo；unset 回默认' },
   { key: 'cli', configKey: 'cliId', kind: 'cli', effect: 'next-session', clearable: false, hint: 'CLI 适配器（序号 1-16 或 id，如 claude-code）' },
   { key: 'launchShell', configKey: 'launchShell', kind: 'string', effect: 'next-session', clearable: true, hint: '启动 CLI 用的 shell（zsh|bash|fish|sh 或绝对路径），覆盖 $SHELL；用于 .bashrc/.zshrc 里 exec 切到别的 shell 导致会话起不来的场景；fish 用户把 PATH/nvm 放进 ~/.config/fish/config.fish，无需回填 bash/zsh；unset 回 $SHELL' },
   { key: 'lang', configKey: 'lang', kind: 'enum', effect: 'immediate', clearable: true, enumValues: ['zh', 'en'], hint: '机器人 UI 语言 zh|en；unset 回全局默认' },
@@ -445,13 +454,17 @@ export function getConfigSnapshot(
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false }; }
   const cfg = bot.config;
-  const rows: ConfigSnapshotRow[] = CONFIG_FIELDS.map(spec => ({
-    key: spec.key,
-    value: spec.kind === 'cli'
-      ? selectionKeyForBot(cfg.cliId, cfg.wrapperCli, cfg.cliLaunchMode)
-      : formatFieldValue(spec, snapshotFieldValue(spec, cfg, showPath, scrubText), cfg),
-    effect: spec.effect,
-  }));
+  const rows: ConfigSnapshotRow[] = CONFIG_FIELDS
+    // qoderPermissionMode is consumed only by qodercli; listing it for another
+    // CLI would show a misleading effective default (e.g. yolo) that nothing reads.
+    .filter(spec => spec.key !== 'qoderPermissionMode' || cfg.cliId === 'qodercli')
+    .map(spec => ({
+      key: spec.key,
+      value: spec.kind === 'cli'
+        ? selectionKeyForBot(cfg.cliId, cfg.wrapperCli, cfg.cliLaunchMode)
+        : formatFieldValue(spec, snapshotFieldValue(spec, cfg, showPath, scrubText), cfg),
+      effect: spec.effect,
+    }));
   return {
     ok: true,
     rows,
@@ -760,8 +773,17 @@ async function applyConfigFieldInternal(
   }
 
   let clearedRemoteOptions: RemoteRunnerModelOptions = {};
+  // Authoritative committed qoder value captured under the lock; published to
+  // memory in onCommitted so concurrent writes apply in commit order rather than
+  // in the (possibly inverted) order their post-lock continuations run.
+  let committedQoderPermissionMode: QoderPermissionMode | undefined;
+  let committedDisableCliBypass = false;
+  let qoderMemoryPublish = false;
   const r = await rmwBotEntry<string | null>(larkAppId, (entry) => {
     clearedRemoteOptions = {};
+    committedQoderPermissionMode = undefined;
+    committedDisableCliBypass = entry.disableCliBypass === true;
+    qoderMemoryPublish = false;
     // Snapshot for the pane-argv budget check on env / envUnset below (the
     // callback mutates `entry` in place before the generic write branch).
     const prevEnvLayer = spec.configKey === 'env' || spec.configKey === 'envUnset'
@@ -981,6 +1003,24 @@ async function applyConfigFieldInternal(
         && (!nextServiceTier || !isCodexServiceTierCliId(nextCliId))) {
       return { write: false, result: 'service_tier_not_supported' };
     }
+    const currentQoderPermissionMode = normalizeQoderPermissionMode(entry.qoderPermissionMode);
+    const nextQoderPermissionMode = spec.configKey === 'qoderPermissionMode'
+      ? (effective === null ? undefined : normalizeQoderPermissionMode(effective))
+      : currentQoderPermissionMode;
+    const nextDisableCliBypass = spec.configKey === 'disableCliBypass'
+      ? effective === true
+      : entry.disableCliBypass === true;
+    if (spec.configKey === 'qoderPermissionMode' && effective !== null) {
+      if (nextCliId !== 'qodercli') {
+        return { write: false, result: 'qoder_permission_mode_not_supported' };
+      }
+      if (!nextQoderPermissionMode) {
+        return { write: false, result: 'invalid_enum' };
+      }
+      if (!isQoderPermissionModeAllowed(nextQoderPermissionMode, nextDisableCliBypass)) {
+        return { write: false, result: 'qoder_permission_mode_blocked_by_disable_cli_bypass' };
+      }
+    }
     // transcript 依赖 CLI 有转写采集通道；没有的 CLI（或当前沙箱下采集不可用）拒绝
     // 写入，而不是落盘后运行时静默回落 send（会让模型以为不用 send 却没人转发）。
     if (spec.configKey === 'replyDelivery' && effective === 'transcript'
@@ -1045,6 +1085,9 @@ async function applyConfigFieldInternal(
         if (stored.capabilities) delete (stored as Partial<TriggerUserAuthConfig>).tools;
         entry[spec.configKey] = stored as any;
       } else entry[spec.configKey] = effective as any;
+    } else if (spec.configKey === 'qoderPermissionMode') {
+      if (nextQoderPermissionMode) entry.qoderPermissionMode = nextQoderPermissionMode;
+      else delete entry.qoderPermissionMode;
     } else {
       entry[spec.configKey] = effective;
     }
@@ -1072,9 +1115,36 @@ async function applyConfigFieldInternal(
         hideClosedCardResumeCommand: entry.hideClosedCardResumeCommand === true,
       };
     }
+    // Unified Qoder reconciliation for EVERY committed write (not just cliId):
+    // honor CLI scope (non-qoder drops the field like the loader), fail closed
+    // present-invalid values to `default`, and apply the bypass ceiling. This
+    // keeps disk canonical even when an unrelated write observes a stale
+    // out-of-process residual, so onCommitted publishes a safe memory value.
+    if (nextCliId !== 'qodercli') {
+      delete entry.qoderPermissionMode;
+    } else {
+      const qoderReconcile = reconcilePersistedQoderPermissionMode(
+        entry.qoderPermissionMode,
+        entry.disableCliBypass === true,
+      );
+      if (qoderReconcile.kind === 'mode') entry.qoderPermissionMode = qoderReconcile.mode;
+      else delete entry.qoderPermissionMode;
+    }
+    // Capture the exact committed qoder value (canonical or absent) for ordered
+    // memory publication in onCommitted.
+    committedQoderPermissionMode = normalizeQoderPermissionMode(entry.qoderPermissionMode);
+    committedDisableCliBypass = entry.disableCliBypass === true;
+    qoderMemoryPublish = true;
     return { write: true, result: null };
   }, {
     onCommitted: () => {
+      if (qoderMemoryPublish) {
+        const committedBot = getBot(larkAppId);
+        committedBot.config.qoderPermissionMode = committedQoderPermissionMode;
+        // Also publish the authoritative ceiling so a cross-process bypass edit
+        // is reflected in memory even when this write was unrelated (model).
+        committedBot.config.disableCliBypass = committedDisableCliBypass;
+      }
       if (isClosedCardPrivacy) {
         const currentBot = getBot(larkAppId);
         currentBot.config.hideClosedCardWorkingDir = committedClosedCardPrivacy!.hideClosedCardWorkingDir || undefined;
@@ -1108,7 +1178,7 @@ async function applyConfigFieldInternal(
     bot.config.cliLaunchMode = cliSelection.cliLaunchMode;
     // Keep the in-memory config identical to what was persisted above.
     dropConfiguredCliRuntime(bot.config, adapterChanged);
-  } else if (effective === null) {
+  } else if (effective === null && spec.configKey !== 'qoderPermissionMode') {
     (bot.config as any)[spec.configKey] = undefined;
   } else if (spec.kind === 'boolean') {
     (bot.config as any)[spec.configKey] = spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard' || spec.configKey === 'botToBotSerialInput'
@@ -1117,6 +1187,9 @@ async function applyConfigFieldInternal(
       : (effective || undefined);
   } else if (spec.kind === 'json') {
     (bot.config as any)[spec.configKey] = effective;
+  } else if (spec.configKey === 'qoderPermissionMode') {
+    // Memory is published in commit order via onCommitted (see above); assigning
+    // here post-lock could apply an older call after a newer concurrent commit.
   } else {
     (bot.config as any)[spec.configKey] = effective;
   }
@@ -1129,6 +1202,7 @@ async function applyConfigFieldInternal(
   if (spec.configKey === 'cliId' && !isBackendVariantCliId(bot.config.cliId)) {
     bot.config.modelBackendVariant = undefined;
   }
+  // qoderPermissionMode memory is published in onCommitted in commit order.
   if (clearedRemoteOptions.modelBackendVariant) bot.config.modelBackendVariant = undefined;
   if (clearedRemoteOptions.reasoningEffort) bot.config.reasoningEffort = undefined;
   const cleared = formatClearedRemoteRunnerOptions(clearedRemoteOptions) ? clearedRemoteOptions : undefined;
@@ -1604,10 +1678,15 @@ export function coerceConfigValue(spec: ConfigFieldSpec, raw: unknown): CoerceRe
       const arr = (spec.parseList ?? parseCustomPassthroughInput)(s);
       return arr.length ? { ok: true, value: arr } : { ok: false, reason: 'empty' };
     }
-    case 'enum':
+    case 'enum': {
+      if (spec.configKey === 'qoderPermissionMode') {
+        const normalized = normalizeQoderPermissionMode(s);
+        return normalized ? { ok: true, value: normalized } : { ok: false, reason: 'invalid_enum' };
+      }
       return spec.enumValues?.includes(s.toLowerCase())
         ? { ok: true, value: s.toLowerCase() }
         : { ok: false, reason: 'invalid_enum' };
+    }
     case 'cli': {
       try {
         return { ok: true, value: resolveCliSelection(s) };

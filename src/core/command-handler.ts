@@ -1773,6 +1773,12 @@ export function configWriteFailureText(
     if (spec.configKey === 'cliId') return { text: t('cmd.config.cli_effort_incompatible', undefined, loc), actionable: true };
     if (spec.configKey === 'model') return { text: t('cmd.config.model_effort_incompatible', undefined, loc), actionable: true };
   }
+  if (reason === 'qoder_permission_mode_not_supported') {
+    return { text: t('cmd.config.qoder_mode_not_supported', undefined, loc), actionable: true };
+  }
+  if (reason === 'qoder_permission_mode_blocked_by_disable_cli_bypass') {
+    return { text: t('cmd.config.qoder_mode_blocked_by_bypass', undefined, loc), actionable: true };
+  }
   return { text: t('cmd.config.write_failed', { reason }, loc), actionable: false };
 }
 
@@ -2123,9 +2129,12 @@ async function handleConfigCommand(
         break;
       }
       case 'enum': {
-        const v = rawValue.toLowerCase();
-        if (!spec.enumValues?.includes(v)) { await reply(t('cmd.config.invalid_enum', { field: spec.key, values: (spec.enumValues ?? []).join('|') }, loc)); return; }
-        value = v;
+        // 统一走 coerceConfigValue：普通 enum 仍按小写匹配（历史语义不变），
+        // qoderPermissionMode 这类 camelCase 枚举由 spec 专用归一保留规范大小写
+        // （acceptEdits/dontAsk），不能在这里先 toLowerCase 再大小写敏感比较。
+        const coercedEnum = coerceConfigValue(spec, rawValue);
+        if (!coercedEnum.ok) { await reply(t('cmd.config.invalid_enum', { field: spec.key, values: (spec.enumValues ?? []).join('|') }, loc)); return; }
+        value = coercedEnum.value;
         break;
       }
       case 'cli': {
@@ -3667,7 +3676,14 @@ export async function handleCommand(
         const modeArgs = message.content.replace(/^\/mode(?:@\S+)?\s*/i, '').trim().split(/\s+/).filter(Boolean);
         const bypassBlocked = botCfg.disableCliBypass === true || ds.initConfig?.disableCliBypass === true;
         if (modeArgs.length === 0) {
-          const currentMode = ds.activeRuntimeMode ?? ds.session.qoderMode ?? (bypassBlocked ? 'default' : 'yolo');
+          // Prefer the observed runtime mode / explicit /mode choice, then the
+          // fork/respawn startup mode (this PR's configured default), before
+          // the legacy yolo fallback — otherwise a bot configured to `auto`
+          // is misreported as yolo when no runtime mode has been observed yet.
+          const currentMode = ds.activeRuntimeMode
+            ?? ds.session.qoderMode
+            ?? ds.initConfig?.qoderPermissionMode
+            ?? (bypassBlocked ? 'default' : 'yolo');
           await sessionReply(rootId, t(
             bypassBlocked ? 'cmd.mode.current_bypass_blocked' : 'cmd.mode.current',
             { current: currentMode, modes: QODER_PERMISSION_MODES.join(', ') },

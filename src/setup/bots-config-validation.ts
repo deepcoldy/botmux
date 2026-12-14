@@ -23,6 +23,7 @@ import { normalizeNoProgressNotifyPolicy } from '../services/no-progress-notify-
 import { normalizeOncallGroupPolicy } from '../services/oncall-group-policy.js';
 import { parseTriggerUserAuthConfig } from '../services/trigger-user-auth.js';
 import { normalizeVcMeetingListenerPolicy } from '../services/vc-meeting-listener-policy.js';
+import { isQoderPermissionModeAllowed, normalizeQoderPermissionMode } from '../services/qoder-permission-mode.js';
 import { isLocalBotId } from './local-bot.js';
 import { normalizeLarkClientAssertionConfig } from '../im/lark/client-assertion.js';
 import { parseLarkTransportConfig } from '../im/lark/hosted/transport-config.js';
@@ -197,6 +198,23 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
       }
       if (entry.autoApprovePermissionRequests != null && typeof entry.autoApprovePermissionRequests !== 'boolean') {
         throw new Error(`Bot config [${i}]: autoApprovePermissionRequests must be true or false`);
+      }
+      // The loader treats null/blank as unset (legacy default), so validation
+      // must accept the same values or a config the loader accepts would block
+      // restart. The Qoder constraints apply only to qodercli; the loader drops
+      // the field on every non-qoder CLI.
+      const rawQoderMode = entry.qoderPermissionMode;
+      const qoderModeBlank = rawQoderMode === null
+        || rawQoderMode === undefined
+        || (typeof rawQoderMode === 'string' && rawQoderMode.trim() === '');
+      if (entryCliId === 'qodercli' && rawQoderMode !== undefined && !qoderModeBlank) {
+        const normalizedQoderMode = normalizeQoderPermissionMode(rawQoderMode);
+        if (!normalizedQoderMode) {
+          throw new Error(`Bot config [${i}]: invalid qoderPermissionMode`);
+        }
+        if (!isQoderPermissionModeAllowed(normalizedQoderMode, entry.disableCliBypass === true)) {
+          throw new Error(`Bot config [${i}]: qoderPermissionMode "yolo" cannot be combined with disableCliBypass`);
+        }
       }
       if (
         entry.protectedResults === true
