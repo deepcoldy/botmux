@@ -25,6 +25,10 @@ import type { GlobalInstallPlan } from '../utils/global-install.js';
 export interface BotLifecycleSpawnResult {
   ok: boolean;
   message?: string;
+  /** Parsed start/stop-bot state; revert-direct requires a fresh incarnation. */
+  state?: string;
+  freshIncarnation?: true;
+  generation?: number;
 }
 
 /** Kill a lifecycle CLI and any dependency installer it spawned. */
@@ -50,6 +54,7 @@ function spawnBotLifecycleCli(
   timeoutMs: number,
   timeoutLabel: string,
   okMessage: (processName: string) => string,
+  requireFreshIncarnation = false,
 ): Promise<BotLifecycleSpawnResult> {
   return new Promise((resolve) => {
     let out = '';
@@ -57,7 +62,12 @@ function spawnBotLifecycleCli(
     let settled = false;
     const done = (r: BotLifecycleSpawnResult) => { if (!settled) { settled = true; resolve(r); } };
     try {
-      const { command, args } = resolveCliSpawn(botmuxCliEntry(), [verb, appId, '--json']);
+      const { command, args } = resolveCliSpawn(botmuxCliEntry(), [
+        verb,
+        appId,
+        '--json',
+        ...(requireFreshIncarnation ? ['--require-fresh-incarnation'] : []),
+      ]);
       const child = spawn(command, args, {
         stdio: ['ignore', 'pipe', 'pipe'],
         // NOT process.env: this child re-enters the botmux CLI, which invokes
@@ -92,7 +102,13 @@ function spawnBotLifecycleCli(
         let parsed: any;
         try { parsed = JSON.parse(out.trim()); } catch { /* non-JSON → fall through */ }
         if (code === 0) {
-          done({ ok: true, message: parsed?.processName ? okMessage(parsed.processName) : undefined });
+          done({
+            ok: true,
+            message: parsed?.processName ? okMessage(parsed.processName) : undefined,
+            ...(typeof parsed?.state === 'string' ? { state: parsed.state } : {}),
+            ...(parsed?.freshIncarnation === true ? { freshIncarnation: true as const } : {}),
+            ...(typeof parsed?.generation === 'number' ? { generation: parsed.generation } : {}),
+          });
         } else {
           done({ ok: false, message: parsed?.message || err.trim() || `${verb} 退出码 ${code}` });
         }
@@ -103,10 +119,20 @@ function spawnBotLifecycleCli(
   });
 }
 
-export function spawnStartBotLive(appId: string): Promise<BotLifecycleSpawnResult> {
+export function spawnStartBotLive(
+  appId: string,
+  options: { requireFreshIncarnation?: boolean } = {},
+): Promise<BotLifecycleSpawnResult> {
   // 120s budget covers 0->1 cold-machine dependency provisioning (e.g. brew bottle
   // install of tmux capped at 90s) while healthy hosts still return in ~1-2s.
-  return spawnBotLifecycleCli('start-bot', appId, 120_000, 'start-bot 超时（120s）', name => `${name} 已上线`);
+  return spawnBotLifecycleCli(
+    'start-bot',
+    appId,
+    120_000,
+    'start-bot 超时（120s）',
+    name => `${name} 已上线`,
+    options.requireFreshIncarnation === true,
+  );
 }
 
 export function spawnStopBotLive(appId: string): Promise<BotLifecycleSpawnResult> {

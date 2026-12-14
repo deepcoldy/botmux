@@ -499,6 +499,7 @@ export const CLONE_EXCLUDED_KEYS = [
 export const CLONE_IDENTITY_KEYS = [
   'larkAppId',
   'larkAppSecret',
+  'clientAssertion',
   'brand',
   'allowedUsers',
   'ownerOpenId',

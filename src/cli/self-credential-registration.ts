@@ -138,7 +138,12 @@ export async function registerSelfFromCredFile(
   // sendCredFilePath takes SESSION_DATA_DIR and derives BOTMUX_HOME (its parent).
   // A short parse retry covers an in-place update without treating EPERM as transient.
   const cred = readSendCredJsonWithRetry(sendCredFilePath(sd, appId)) as {
-    larkAppSecret?: string; larkHosted?: boolean; brand?: string; apiOnly?: boolean;
+    larkAppSecret?: string;
+    larkHosted?: boolean;
+    clientAssertion?: import('../im/lark/client-assertion.js').LarkClientAssertionConfig;
+    openApiBaseUrl?: string;
+    brand?: string;
+    apiOnly?: boolean;
     feedback?: FeedbackPolicyInput;
   } | undefined;
   if (!cred) return;
@@ -149,13 +154,15 @@ export async function registerSelfFromCredFile(
   // apiOnly bots legitimately have an empty secret — don't bail on that, but DO
   // carry the apiOnly flag through so the reconstructed config keeps the
   // transport boundary (getBotClient throws for apiOnly). A non-apiOnly bot with
-  // no secret is still a no-op (nothing to register).
-  if (!cred.larkAppSecret && cred.apiOnly !== true) return;
+  // no secret and no clientAssertion is still a no-op (nothing to register).
+  if (!cred.larkAppSecret && !cred.clientAssertion && cred.apiOnly !== true) return;
   const hideLocalAddresses = resolveHideLocalAddresses(appId);
   const showUsageQuota = resolveShowUsageQuota(appId);
   registerBot({
     larkAppId: appId,
     larkAppSecret: cred.larkAppSecret ?? '',
+    ...(cred.clientAssertion ? { clientAssertion: cred.clientAssertion } : {}),
+    ...(cred.openApiBaseUrl ? { openApiBaseUrl: cred.openApiBaseUrl } : {}),
     apiOnly: cred.apiOnly === true || undefined,
     cliId: 'claude-code',
     brand: cred.brand as 'feishu' | 'lark' | undefined,
