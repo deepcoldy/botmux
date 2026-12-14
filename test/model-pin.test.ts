@@ -62,6 +62,30 @@ describe('explicit topic launch choice', () => {
     expect(resolveSessionLaunchEffort(ds, sameModelBot, pin.model, 'low')).toBe('low');
     expect(modelPinView(ds.session, sameModelBot, { adopted: true, model: pin.model, effort: 'low' })?.active).toBe(false);
   });
+  it('only replaces inherited effort for the matching Antigravity variant', () => {
+    const agy = { cliId: 'antigravity' as const };
+    const variant = 'gemini-4-neon-low';
+    const modelPin: ModelPin = { ...pin, model: variant, effort: undefined };
+    const ds = { session: { ...agy, modelPin } };
+    expect(resolveSessionLaunchEffort(ds, agy, variant, 'medium')).toBe('low');
+    expect(resolveSessionLaunchEffort(ds, agy, 'gemini-4-neon-high', 'medium')).toBe('medium');
+    expect(resolveSessionLaunchEffort({ ...ds, adoptedFrom: {} }, agy, variant, 'medium')).toBe('medium');
+    modelPin.effort = 'high';
+    expect(resolveSessionLaunchEffort(ds, agy, variant, 'medium')).toBe('high');
+    delete modelPin.effort;
+    modelPin.model = 'gemini-4-neon';
+    expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'medium')).toBe('medium');
+    modelPin.model = 'gemini-4-neon-xhigh';
+    expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'medium')).toBeUndefined();
+    // agy serves the same tier-suffix convention for its Claude models and
+    // Hydrogen variants; a stale effort conflicts there too.
+    modelPin.model = 'claude-opus-5-5-high';
+    expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'medium')).toBe('high');
+    modelPin.model = 'claude-sonnet-5-5-medium';
+    expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'high')).toBe('medium');
+    modelPin.model = 'gemini-4-hydrogen-xhigh';
+    expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'medium')).toBeUndefined();
+  });
   it('applies pin effort only to its matching model and gates levels its verified row refutes', () => {
     const ds = subject();
     expect(resolveSessionLaunchEffort(ds, bot, pin.model, 'low')).toBe('high');
