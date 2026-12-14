@@ -17529,17 +17529,17 @@ let activeRuntimePublished = false;
 let publishedAutoModelVariant: 'standard' | 'max' | null | undefined;
 let publishedAutoModelStateKey: string | undefined;
 const codexBridgeQueue = new CodexBridgeQueue(Date.now, notifyTerminalTurnStarted, recordDroppedCursorHcTurn);
-// Structured rollout CoT: Codex/Pi messages and TraeX history mutations emit
-// rollout reasoning/tool events attributed to the collecting turn, feeding
-// the same thinking channel as Claude's transcript attribution. The observer
-// is inert for bridges without 'cot' events. Local (adopt) turns are skipped for the same reason as
-// Claude's: no Lark turn to anchor the bubble to.
 // Tool calls the Doubao trajectory attributed to each turn, by call id. An
 // export-recovered answer carries one status paragraph per call in front of
 // the final text (#5225); this count is what lets settleDoubaoExportTurn strip
 // exactly those. Memory only: after a worker restart the count is gone and the
 // export answer is forwarded as before.
 const doubaoTurnToolCallIds = new WeakMap<CodexPendingTurn, Set<string>>();
+// Structured rollout CoT: Codex/Pi messages and TraeX history mutations emit
+// rollout reasoning/tool events attributed to the collecting turn, feeding
+// the same thinking channel as Claude's transcript attribution. The observer
+// is inert for bridges without 'cot' events. Local (adopt) turns are skipped for the same reason as
+// Claude's: no Lark turn to anchor the bubble to.
 codexBridgeQueue.setCotObserver((entries, turn) => {
   if (lastInitConfig?.cliId === 'doubao') {
     for (const entry of entries) {

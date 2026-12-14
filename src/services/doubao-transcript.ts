@@ -481,10 +481,18 @@ export function doubaoExportAnswer(frontier: DoubaoExportFrontier, exported: unk
   return typeof response === 'string' && response.trim() ? response : undefined;
 }
 
-/** One status paragraph Doubao writes into an export `response` per tool call
- *  (`已使用相关工具`, `已阅读内容: …`, `正在阅读内容: …`): a single line that
- *  opens with 已 or 正在. */
-const DOUBAO_EXPORT_TOOL_STATUS_RE = /^(?:已|正在)[^\n]{1,500}$/u;
+/** One status paragraph Doubao writes into an export `response` per tool call:
+ *  a single line in one of the shapes observed in 2.39/2.40 (#5225). A bare
+ *  已…/正在… prefix is not enough: answers often open with 已修复… or 已完成…,
+ *  so only these shapes count, and never a line ending like a sentence. */
+const DOUBAO_EXPORT_TOOL_STATUS_RE = new RegExp('^(?:'
+  + '已使用相关工具'
+  + '|已读取 [^\\n]{1,300} 技能'
+  + '|已获取[^\\s。！？.!?]{1,30}'
+  + '|已查找文件 [^\\n]{1,300} in [^\\n]{1,300}'
+  + '|(?:已|正在)阅读内容: [^\\n]{1,300}'
+  + ')$', 'u');
+const SENTENCE_END_RE = /[。！？!?]$/u;
 
 /** Doubao CLI 2.39/2.40 `--export` joins one status paragraph per tool call of
  *  the turn in front of the final answer, separated by blank lines (#5225).
@@ -498,7 +506,8 @@ export function stripDoubaoExportToolStatus(response: string, toolCalls: number)
   let rest = response;
   for (let i = 0; i < toolCalls; i++) {
     const cut = rest.indexOf('\n\n');
-    if (cut < 0 || !DOUBAO_EXPORT_TOOL_STATUS_RE.test(rest.slice(0, cut))) return response;
+    const paragraph = rest.slice(0, cut);
+    if (cut < 0 || !DOUBAO_EXPORT_TOOL_STATUS_RE.test(paragraph) || SENTENCE_END_RE.test(paragraph)) return response;
     rest = rest.slice(cut + 2).replace(/^\n+/, '');
   }
   return rest.trim() ? rest : response;

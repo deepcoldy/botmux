@@ -112,6 +112,14 @@ describe('Doubao export recovery authority', () => {
     expect(stripDoubaoExportToolStatus(exported, 5)).toBe(exported);
     // A CLI that stopped writing status lines: the answer's own first paragraph stays.
     expect(stripDoubaoExportToolStatus(answer, 1)).toBe(answer);
+    // Answers that open with 已… are not status lines, even when the count is too high.
+    expect(stripDoubaoExportToolStatus('已修复登录超时问题。\n\n改动：auth.ts 的超时从 5s 调到 30s。', 1))
+      .toBe('已修复登录超时问题。\n\n改动：auth.ts 的超时从 5s 调到 30s。');
+    expect(stripDoubaoExportToolStatus('已使用相关工具\n\n已完成部署。\n\n详情见下文', 2))
+      .toBe('已使用相关工具\n\n已完成部署。\n\n详情见下文');
+    expect(stripDoubaoExportToolStatus('已完成检查\n\n结论', 1)).toBe('已完成检查\n\n结论');
+    // Every observed status shape is recognised.
+    expect(stripDoubaoExportToolStatus('已获取精确时间\n\n已查找文件 "a.ts" in src\n\n已阅读内容: https://example.com/b\n\n答', 3)).toBe('答');
     // A multi-line first paragraph is never a status line.
     expect(stripDoubaoExportToolStatus('已完成以下改动\n- a\n\n结论', 1)).toBe('已完成以下改动\n- a\n\n结论');
     // Nothing left after the status lines: keep the original rather than send an empty reply.
