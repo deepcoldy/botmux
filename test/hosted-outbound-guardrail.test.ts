@@ -15,7 +15,6 @@ const CLIENT_WHITELIST = new Map<string, string>([
 
 const TENANT_FETCH_WHITELIST = new Map<string, string>([
   ['src/im/lark/hosted/request-executor.ts', 'M3: legacy direct credential exchange; hosted branch never calls it'],
-  ['src/services/oncall-improvement/authorization-diagnostics.ts', 'M4: separate on-call application authorization transport'],
 ]);
 
 interface Violation {
@@ -67,7 +66,7 @@ function sourceFiles(directory: string): string[] {
 // 源码结构护栏(K2)：hosted 下新增 SDK/TAT 旁路会绕过 per-Bot hbt、代理鉴权与 secret 网络围栏；
 // 行为测试无法证明未来新增文件也没有旁路，因此必须用 AST 扫描全部 src，而非钉某个函数文案。
 describe('hosted outbound structural guardrails', () => {
-  it('allows only registered SDK constructors and direct/M4 tenant-token exchanges', () => {
+  it('allows only registered SDK constructors and the direct executor tenant-token exchange', () => {
     const violations = sourceFiles(join(repoRoot, 'src')).flatMap(path => {
       const file = relative(repoRoot, path).split(/[\\/]/).join('/');
       return scanSource(file, readFileSync(path, 'utf8'));

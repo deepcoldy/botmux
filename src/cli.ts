@@ -25089,7 +25089,8 @@ if (command === 'send') {
 // host before any command can accidentally read/write sandbox-local stores.
 if (process.env.BOTMUX_SESSION_ID && !command?.startsWith('__')
   && (command === 'riff-host-bind' || process.env.BOTMUX_RIFF_HOST_TOOLS === '1'
-    || process.env.BOTMUX_RIFF_HOST_BINDING || process.env.BOTMUX_LARK_APP_SECRET)) {
+    || process.env.BOTMUX_RIFF_HOST_BINDING || process.env.BOTMUX_LARK_APP_SECRET
+    || (process.env.BOTMUX_READ_ISOLATION === '1' && process.env.BOTMUX_LARK_HOSTED === '1' && process.env.BOTMUX_SEND_RELAY))) {
   try {
     const { makeRiffStdinReader, maybeRunRiffHostTool } = await import('./cli/riff-host-tools.js');
     const cachedStdin = sendPreflight?.kind === 'plan' ? sendPreflight.plan.stdinContent : undefined;
@@ -25097,11 +25098,13 @@ if (process.env.BOTMUX_SESSION_ID && !command?.startsWith('__')
     if (await maybeRunRiffHostTool(process.argv.slice(2), riffStdin)) process.exit(process.exitCode ?? 0);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    const hostLabel = process.env.BOTMUX_READ_ISOLATION === '1' && process.env.BOTMUX_LARK_HOSTED === '1' && process.env.BOTMUX_SEND_RELAY
+      ? 'botmux hosted sandbox' : 'botmux Riff host';
     if (isDispatchTreeJsonInvocation(command, process.argv.slice(3))) {
       const errorCode = /^(riff_host_[a-z0-9_]+)/.exec(message)?.[1] ?? 'riff_host_unavailable';
-      dispatchTreeFail(true, 1, errorCode, `botmux Riff host: ${message}`);
+      dispatchTreeFail(true, 1, errorCode, `${hostLabel}: ${message}`);
     }
-    console.error(`botmux Riff host: ${message}`);
+    console.error(`${hostLabel}: ${message}`);
     process.exit(1);
   }
 }
