@@ -140,7 +140,20 @@ function filePathsFromInput(input: unknown): string[] | undefined {
 
 function countLines(value: string): number {
   if (!value) return 0;
-  return value.split(/\r\n|\r|\n/).length;
+  // A single trailing line terminator ends the last line; it must not create an
+  // extra empty segment ("x\n" is one line). Remove only that final terminator,
+  // so internal blank lines ("a\n\nb" -> 3) still count.
+  const withoutFinalTerminator = value.replace(/(?:\r\n|\r|\n)$/, '');
+  return withoutFinalTerminator.split(/\r\n|\r|\n/).length;
+}
+
+function assistantMessageAliases(entry: any): string[] {
+  const msg = entry?.message;
+  const messageId = typeof msg?.id === 'string' && msg.id.trim() ? `mid:${msg.id.trim()}` : '';
+  const usage = msg?.usage;
+  const rawReqId = usage?.request_id ?? entry?.requestId ?? entry?.request_id;
+  const requestId = typeof rawReqId === 'string' && rawReqId.trim() ? `rid:${rawReqId.trim()}` : '';
+  return [messageId, requestId].filter(Boolean);
 }
 
 function editLineCountsFromInput(input: unknown): { added: number; removed: number } | undefined {
@@ -258,6 +271,60 @@ function toContextPoint(turnIndex: number, acc: UsageAccumulator): TurnContextPo
   };
 }
 
+// Union-find over assistant-message aliases (mid:/rid:) and the earliest turn
+// each connected message was first observed in. Mirrors the turn boundary
+// counting of the main pass (sidechain rows skipped; only real user prompts
+// advance the turn).
+function resolveAssistantAliasTurns(entries: any[]): Map<string, number> {
+  const parent = new Map<string, string>();
+  const firstTurn = new Map<string, number>();
+  const findRoot = (x: string): string => {
+    let root = x;
+    while (parent.get(root) !== undefined && parent.get(root) !== root) root = parent.get(root)!;
+    let cur = x;
+    while (cur !== root) {
+      const next = parent.get(cur)!;
+      parent.set(cur, root);
+      cur = next;
+    }
+    return root;
+  };
+  const union = (a: string, b: string) => {
+    if (!parent.has(a)) parent.set(a, a);
+    if (!parent.has(b)) parent.set(b, b);
+    const ra = findRoot(a);
+    const rb = findRoot(b);
+    if (ra !== rb) parent.set(rb, ra);
+  };
+
+  let cursor = -1;
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object' || entry.isSidechain === true) continue;
+    if (promptText(entry) !== undefined) cursor++;
+    const isAssistant = entry.type === 'assistant' || entry.message?.role === 'assistant';
+    if (!isAssistant) continue;
+    const aliases = assistantMessageAliases(entry);
+    if (aliases.length === 0) continue;
+    const turn = Math.max(cursor, 0);
+    for (const alias of aliases) {
+      if (!firstTurn.has(alias)) firstTurn.set(alias, turn);
+      else firstTurn.set(alias, Math.min(firstTurn.get(alias)!, turn));
+    }
+    for (let i = 1; i < aliases.length; i++) union(aliases[0]!, aliases[i]!);
+  }
+
+  const componentTurn = new Map<string, number>();
+  for (const [alias, turn] of firstTurn) {
+    const root = findRoot(alias);
+    componentTurn.set(root, Math.min(componentTurn.get(root) ?? Number.POSITIVE_INFINITY, turn));
+  }
+  const resolved = new Map<string, number>();
+  for (const alias of firstTurn.keys()) {
+    resolved.set(alias, componentTurn.get(findRoot(alias))!);
+  }
+  return resolved;
+}
+
 export function parseQoderInsight(path: string, opts: InsightReaderOptions = {}): InsightParseResult {
   const read = readCompleteJsonlObjects(path, {
     maxBytes: opts.maxTranscriptBytes,
@@ -267,12 +334,13 @@ export function parseQoderInsight(path: string, opts: InsightReaderOptions = {})
   const spans: RawInsightSpan[] = [];
   const pending = new Map<string, RawInsightSpan>();
   const usageByAlias = new Map<string, UsageAccumulator>();
-  // Pins each assistant message identity (mid:/rid: alias) to the turn it was
-  // first observed in. Qoder can persist a queued/pipelined user prompt while
-  // an earlier assistant message is still streaming; its later chunks (tool
-  // calls, final text, final usage) must stay on the original turn instead of
-  // inheriting the newest currentTurn.
-  const turnByAlias = new Map<string, number>();
+  // Resolve each assistant-message alias (mid:/rid:) to the turn its message
+  // first appeared in. Aliases can be discovered in any order across streaming
+  // rows (mid-only -> rid-only -> mid+rid is supported by the Qoder usage
+  // parser); a pre-pass unions co-occurring aliases and takes the earliest
+  // turn, so a rid-only fragment that physically lands after a queued user
+  // prompt is still attributed to the message's original turn.
+  const turnForAlias = resolveAssistantAliasTurns(read.entries);
   let firstEventMs: number | undefined;
   let currentTurn = -1;
   let compactions = 0;
@@ -281,16 +349,6 @@ export function parseQoderInsight(path: string, opts: InsightReaderOptions = {})
   const turnActivityMs: Array<number | undefined> = [];
   const turnContext: TurnContextPoint[] = [];
   const sayBuf: string[][] = [];
-
-  const pinOwnTurn = (aliases: string[]): number => {
-    const pinned = aliases
-      .map(a => turnByAlias.get(a))
-      .filter((v): v is number => v !== undefined);
-    // Aliases that merge onto one message must agree on the earliest owning turn.
-    const own = pinned.length ? Math.min(...pinned) : Math.max(currentTurn, 0);
-    for (const a of aliases) turnByAlias.set(a, own);
-    return own;
-  };
 
   for (const entry of read.entries) {
     if (!entry || typeof entry !== 'object') continue;
@@ -321,24 +379,23 @@ export function parseQoderInsight(path: string, opts: InsightReaderOptions = {})
     }
 
     const isAssistant = entry.type === 'assistant' || entry.message?.role === 'assistant';
-    // Turn this entry's blocks are attributed to. Assistant rows pin to the
-    // message's owning turn (see pinOwnTurn); other rows (tool results) fall
-    // back to the latest turn, though tool_result pairing carries the span's
-    // own turnIndex.
+    // Turn this entry's blocks are attributed to. Assistant rows resolve to the
+    // message's earliest owning turn (pre-pass alias union); other rows (tool
+    // results) fall back to the latest turn, though tool_result pairing carries
+    // the span's own turnIndex.
     let entryTurn = Math.max(currentTurn, 0);
     if (isAssistant) {
       const msg = entry.message;
-      const messageId = typeof msg?.id === 'string' && msg.id.trim() ? `mid:${msg.id.trim()}` : '';
-      const usage = msg?.usage;
-      const rawReqId = usage?.request_id ?? entry.requestId ?? entry.request_id;
-      const requestId = typeof rawReqId === 'string' && rawReqId.trim() ? `rid:${rawReqId.trim()}` : '';
-      const aliases = [messageId, requestId].filter(Boolean);
-      entryTurn = pinOwnTurn(aliases);
+      const aliases = assistantMessageAliases(entry);
+      if (aliases.length > 0) {
+        entryTurn = Math.min(...aliases.map(a => turnForAlias.get(a) ?? Math.max(currentTurn, 0)));
+      }
 
       if (ms !== undefined) {
         turnActivityMs[entryTurn] = Math.max(ms, turnActivityMs[entryTurn] ?? ms);
       }
 
+      const usage = msg?.usage;
       if (usage && typeof usage === 'object') {
         const linked = [...new Set(
           aliases.map(a => usageByAlias.get(a)).filter((v): v is UsageAccumulator => v !== undefined),

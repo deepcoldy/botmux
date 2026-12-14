@@ -765,6 +765,81 @@ describe('parseQoderInsight & full Qoder CLI Insight pipeline', () => {
     expect(parsed.turnActivityMs?.[1]).toBe(t1);
   });
 
+  it('resolves a late-discovered request alias to the message earliest turn even after a queued prompt', () => {
+    // Alias discovery order mid-only -> (user B) -> rid-only -> mid+rid is
+    // explicitly supported by qoder-usage. The rid-only fragment of message A
+    // physically lands after user B but must still be attributed to turn 0.
+    const sid = 'qoder-alias-late-001';
+    writeQoderTranscript(sid, [
+      { type: 'user', timestamp: '2026-12-14T13:00:00.000Z', message: { role: 'user', content: 'Prompt A' } },
+      {
+        type: 'assistant', timestamp: '2026-12-14T13:00:01.000Z',
+        message: { id: 'msg-A', role: 'assistant', model: 'm', content: [{ type: 'text', text: 'A start' }], usage: { input_tokens: 100, output_tokens: 10 } },
+      },
+      { type: 'user', timestamp: '2026-12-14T13:00:02.000Z', message: { role: 'user', content: 'Prompt B' } },
+      {
+        type: 'assistant', timestamp: '2026-12-14T13:00:03.000Z',
+        message: { role: 'assistant', model: 'm', content: [{ type: 'text', text: 'A middle' }], usage: { request_id: 'req-A', input_tokens: 120, output_tokens: 30 } },
+      },
+      {
+        type: 'assistant', timestamp: '2026-12-14T13:00:04.000Z',
+        message: { id: 'msg-A', role: 'assistant', model: 'm', content: [{ type: 'text', text: 'A final' }], usage: { request_id: 'req-A', input_tokens: 140, output_tokens: 80 } },
+      },
+      {
+        type: 'assistant', timestamp: '2026-12-14T13:00:05.000Z',
+        message: { id: 'msg-B', role: 'assistant', model: 'm', content: [{ type: 'text', text: 'B answer' }], usage: { input_tokens: 200, output_tokens: 20 } },
+      },
+    ]);
+
+    const parsed = parseQoderInsight(join(qoderConfigDir, 'projects', qoderProjectSlug(workspaceDir), `${sid}.jsonl`));
+
+    // No A content may leak into turn 1.
+    expect(parsed.turnContext?.[1]?.inputTokens).toBe(200);
+    expect(parsed.turnContext?.[0]?.inputTokens).toBe(140);
+    expect(parsed.turnAgentSay?.[0]?.text).toBe('A start\n\nA middle\n\nA final');
+    expect(parsed.turnAgentSay?.[1]?.text).toBe('B answer');
+    expect(parsed.turnActivityMs?.[1]).toBe(Date.parse('2026-12-14T13:00:05.000Z'));
+  });
+
+  it('counts a trailing newline as line termination, not an extra empty line', () => {
+    const sid = 'qoder-trailing-nl-001';
+    writeQoderTranscript(sid, [
+      { type: 'user', timestamp: '2026-12-14T13:30:00.000Z', message: { role: 'user', content: 'Replace one line' } },
+      {
+        type: 'assistant', timestamp: '2026-12-14T13:30:01.000Z',
+        message: {
+          id: 'm-nl', role: 'assistant',
+          content: [{ type: 'tool_use', id: 'tu-nl', name: 'str_replace', input: { path: join(workspaceDir, 'f.ts'), old_str: 'x\n', new_str: 'y\n' } }],
+        },
+      },
+      {
+        type: 'user', timestamp: '2026-12-14T13:30:02.000Z',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-nl', content: 'ok' }] },
+      },
+    ]);
+    const parsed = parseQoderInsight(join(qoderConfigDir, 'projects', qoderProjectSlug(workspaceDir), `${sid}.jsonl`));
+    expect(parsed.spans[0]?.lineCounts).toEqual({ added: 1, removed: 1 });
+
+    // Internal blank lines still count.
+    const sid2 = 'qoder-blank-lines-001';
+    writeQoderTranscript(sid2, [
+      { type: 'user', timestamp: '2026-12-14T13:31:00.000Z', message: { role: 'user', content: 'Blank lines' } },
+      {
+        type: 'assistant', timestamp: '2026-12-14T13:31:01.000Z',
+        message: {
+          id: 'm-blank', role: 'assistant',
+          content: [{ type: 'tool_use', id: 'tu-blank', name: 'Edit', input: { file_path: join(workspaceDir, 'g.ts'), old_string: 'a\n\nb', new_string: 'c\n\nd' } }],
+        },
+      },
+      {
+        type: 'user', timestamp: '2026-12-14T13:31:02.000Z',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-blank', content: 'ok' }] },
+      },
+    ]);
+    const parsed2 = parseQoderInsight(join(qoderConfigDir, 'projects', qoderProjectSlug(workspaceDir), `${sid2}.jsonl`));
+    expect(parsed2.spans[0]?.lineCounts).toEqual({ added: 3, removed: 3 });
+  });
+
   it('handles truncated lines, malformed JSON, missing timestamps, unpaired tool calls, and empty files gracefully', () => {
     // 1. Empty file
     const emptySid = 'qoder-empty-001';
