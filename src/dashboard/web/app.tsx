@@ -59,7 +59,7 @@ import {
 import { dashboardLoginHref } from './auth-login.js';
 import { classifyFetchUnauthorized } from './fetch-auth-guard.js';
 import { ToastStack, toast } from './toast.js';
-import { createHashChangeHandler, navigateToHash } from './leave-guard.js';
+import { createHashChangeHandler, navigateToHash, shouldForceSameRouteRemount } from './leave-guard.js';
 import { ConfirmModalRoot } from './confirm-modal.js';
 import {
   NO_WORKBENCH_CAPABILITIES,
@@ -315,15 +315,16 @@ function renderNavAnchor(item: NavItem): React.JSX.Element {
         // 页面一旦异常空白，重复点击同一导航永远恢复不了（#5110）。这里把同路由
         // 左键点击显式转成一次重挂（仍走过未保存改动的离开确认）。中键/⌘/Ctrl
         // 等保留浏览器「新开标签页」的默认行为。
-        if (
-          event.defaultPrevented
-          || event.button !== 0
-          || event.metaKey
-          || event.ctrlKey
-          || event.shiftKey
-          || event.altKey
-        ) return;
-        if ((location.hash || '#/') === item.href) {
+        if (shouldForceSameRouteRemount({
+          defaultPrevented: event.defaultPrevented,
+          button: event.button,
+          metaKey: event.metaKey,
+          ctrlKey: event.ctrlKey,
+          shiftKey: event.shiftKey,
+          altKey: event.altKey,
+          currentHash: location.hash,
+          href: item.href,
+        })) {
           event.preventDefault();
           navigateToHash(item.href);
         }

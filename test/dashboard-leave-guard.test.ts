@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const confirmMock = vi.fn(async () => true);
 vi.mock('../src/dashboard/web/confirm-modal.js', () => ({ confirm: (...a: any[]) => confirmMock(...a) }));
 
-const { createHashChangeHandler, holdHashNavigation, navigateToHash, pendingLeavePrompt, setLeaveGuard } = await import('../src/dashboard/web/leave-guard.js');
+const { createHashChangeHandler, holdHashNavigation, navigateToHash, pendingLeavePrompt, setLeaveGuard, shouldForceSameRouteRemount } = await import('../src/dashboard/web/leave-guard.js');
 
 const PROMPT = { title: 'Unsaved', message: 'Leave anyway?' };
 
@@ -186,5 +186,42 @@ describe('in-app navigation (⌘K palette)', () => {
     navigateToHash('#/message-listeners');
     await Promise.resolve();
     expect(dispatchEvent).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('shouldForceSameRouteRemount', () => {
+  const base = {
+    defaultPrevented: false,
+    button: 0,
+    metaKey: false,
+    ctrlKey: false,
+    shiftKey: false,
+    altKey: false,
+    currentHash: '#/overview',
+    href: '#/overview',
+  };
+
+  it('forces a remount only for an unmodified left click on the current route', () => {
+    expect(shouldForceSameRouteRemount(base)).toBe(true);
+  });
+
+  it('does nothing for a different route (the browser handles the hash change)', () => {
+    expect(shouldForceSameRouteRemount({ ...base, href: '#/sessions' })).toBe(false);
+  });
+
+  it('treats a missing current hash as the default route', () => {
+    expect(shouldForceSameRouteRemount({ ...base, currentHash: '', href: '#/' })).toBe(true);
+  });
+
+  it.each([
+    ['middle button', { button: 1 }],
+    ['right button', { button: 2 }],
+    ['meta', { metaKey: true }],
+    ['ctrl', { ctrlKey: true }],
+    ['shift', { shiftKey: true }],
+    ['alt', { altKey: true }],
+    ['defaultPrevented', { defaultPrevented: true }],
+  ])('keeps the browser default for %s click', (_label, patch) => {
+    expect(shouldForceSameRouteRemount({ ...base, ...patch })).toBe(false);
   });
 });

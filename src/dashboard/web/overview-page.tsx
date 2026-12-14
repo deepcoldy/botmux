@@ -321,7 +321,7 @@ function WorkingRow({ session }: { session: SessionRow }): React.JSX.Element {
   );
 }
 
-function formatScheduleNext(nextRunAt: string, timeZone?: string): string {
+export function formatScheduleNext(nextRunAt: string, timeZone?: string): string {
   const date = new Date(nextRunAt);
   // 守护进程下发的时区名在个别平台（如桌面 WKWebView 较小的 ICU 表）可能不被
   // 识别：toLocaleString 会抛 RangeError，而这发生在渲染期，会把整个总览打成白屏。
