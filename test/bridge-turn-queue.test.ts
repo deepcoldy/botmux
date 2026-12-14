@@ -2999,6 +2999,27 @@ describe('input held in Claude\'s own queue', () => {
     expect(q.pruneExpired(TTL, markAt + CLI_QUEUE_HOLD_MAX_MS + TTL + 1).map(t => t.turnId)).toEqual(['t1']);
   });
 
+  it('re-anchors a latched future expiry anchor after a clock rollback instead of stalling FIFO', () => {
+    // Fixed wall-clock epochs: T0=10:00, roll back one hour to 09:00.
+    const T0 = 1_793_613_600_000;
+    const HOUR = 3_600_000;
+    const TTL_MS = 120_000;
+    const q = new BridgeTurnQueue();
+    // A future mark restored at T0 with its TTL anchor latched to T0.
+    q.mark('future-head', makeFingerprint(text), T0 + HOUR, text, undefined, { expiryAnchorMs: T0 });
+    expect(q.pruneExpired(TTL_MS, T0)).toEqual([]);
+
+    // Clock rolls back to T0 - 1h; the regular sweep must correct the anchor.
+    const rolledBack = T0 - HOUR;
+    expect(q.pruneExpired(TTL_MS, rolledBack)).toEqual([]);
+
+    // One normal TTL after the rollback sweep: both the read-only preview and
+    // the mutating sweep must now expire the head rather than wait for 10:00.
+    const afterTtl = rolledBack + TTL_MS + 1;
+    expect(q.peekExpired(TTL_MS, afterTtl).map(t => t.turnId)).toEqual(['future-head']);
+    expect(q.pruneExpired(TTL_MS, afterTtl).map(t => t.turnId)).toEqual(['future-head']);
+  });
+
   it('retains unique whole-exact native acceptance across a three-hour wait and deferred write failure', () => {
     const q = marked();
     q.ingest([queueOp('enqueue', 1_000, text)]);
