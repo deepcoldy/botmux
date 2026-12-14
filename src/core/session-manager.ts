@@ -4547,9 +4547,11 @@ async function restoreActiveSessionsBeforeCapacityReady(
       if (session.pendingRepoSetup?.turnId === cancelledHeadTurnId) session.pendingRepoSetup = undefined;
       if (!ds.pendingRawTurnId || ds.pendingRawTurnId === cancelledHeadTurnId) {
         ds.pendingRawInput = undefined;
+        ds.pendingRawInputEnqueuedAt = undefined;
         ds.pendingRawTurnId = undefined;
       }
       ds.pendingPrompt = undefined;
+      ds.pendingPromptEnqueuedAt = undefined;
       ds.initialStartPending = false;
       sessionStore.updateSession(session);
       if ((session.queuedActivationTail?.length ?? 0) > 0) promoteQueuedActivationTail(ds, { send: false });
@@ -4632,6 +4634,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
     restoreQueuedActivationRawInput(ds);
     if (ds.pendingRawInput === undefined && session.queuedActivationPending && session.pendingRepoSetup?.rawInput) {
       ds.pendingRawInput = session.pendingRepoSetup.rawInput;
+      ds.pendingRawInputEnqueuedAt = undefined;
       ds.pendingRawTurnId = session.pendingRepoSetup.turnId ?? session.queuedActivationTurnId;
     }
     if (ds.pendingRawInput !== undefined) {
@@ -4646,6 +4649,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
         const rawContract = readPersistedExecutionContract(ds, rawTurn.turnId, rawTurn.dispatchAttempt);
         if (rawContract.hasContract && isExecutionPhaseConfirmedBeyondSubmitting(rawContract.phase)) {
           ds.pendingRawInput = undefined;
+          ds.pendingRawInputEnqueuedAt = undefined;
           ds.pendingRawTurnId = undefined;
         }
       }
@@ -5988,6 +5992,7 @@ async function releaseStartRefusedForMissingDir(ds: DaemonSession, err: unknown)
   if (!(err instanceof MissingWorkingDirError)) return;
   ds.initialStartPending = false;
   ds.pendingPrompt = undefined;
+  ds.pendingPromptEnqueuedAt = undefined;
 }
 
 export async function executeScheduledTask(
@@ -6276,6 +6281,7 @@ export async function executeScheduledTask(
         }
         staged.initialStartPending = false;
         staged.pendingPrompt = undefined;
+        staged.pendingPromptEnqueuedAt = undefined;
         logger.info(
           `[scheduler] Task "${task.name}" (${task.id}) resumed staged session `
           + `${staged.session.sessionId} after refused admission`,
@@ -6852,6 +6858,7 @@ export async function executeScheduledTask(
       workingDir: assistantSpawn.kind === 'owner' ? assistantSpawn.workDir : task.workingDir,
       initialStartPending: true,
       pendingPrompt: firePrompt,
+      pendingPromptEnqueuedAt: Date.now(),
       // In-memory only, exactly like the trigger API's per-turn model: persisting
       // it would let it outrank the bot's configured model for every later
       // resume of this session (see resolveSessionLaunchModel).
@@ -6923,6 +6930,7 @@ export async function executeScheduledTask(
     }
     ds.initialStartPending = false;
     ds.pendingPrompt = undefined;
+    ds.pendingPromptEnqueuedAt = undefined;
 
     logger.info(`[scheduler] Task "${task.name}" (${task.id}) spawned (session: ${session.sessionId}, scope: ${runtimeScope}, anchor: ${anchor}, continuation: ${isContinuation}${silent ? ', silent' : ''})`);
     settleFollowActiveSession();
@@ -7262,6 +7270,7 @@ export async function deliverOwnerBatchTurn(
       workingDir: input.workingDir ?? effectiveDefaultWorkingDir(bot.config),
       initialStartPending: true,
       pendingPrompt: input.prompt,
+      pendingPromptEnqueuedAt: Date.now(),
     };
     if (sharedTopicRootId) {
       beginReplyTargetTurn(ds, sharedTopicRootId, turnId);
@@ -7307,6 +7316,7 @@ export async function deliverOwnerBatchTurn(
     }
     ds.initialStartPending = false;
     ds.pendingPrompt = undefined;
+    ds.pendingPromptEnqueuedAt = undefined;
     noteSuperAgentTurnAccepted(ds, turnId);
     logger.info(`[decision-board] Batch turn ${turnId} spawned steward session ${session.sessionId} (anchor ${anchor})`);
     return { sessionId: session.sessionId, created: true };
@@ -7426,6 +7436,7 @@ export async function deliverWorkflowNodeTurn(
       workingDir: input.workingDir ?? effectiveDefaultWorkingDir(bot.config),
       initialStartPending: true,
       pendingPrompt: input.prompt,
+      pendingPromptEnqueuedAt: Date.now(),
     };
     if (input.workingDir !== undefined) {
       session.workingDir = input.workingDir;
@@ -7467,6 +7478,7 @@ export async function deliverWorkflowNodeTurn(
     }
     ds.initialStartPending = false;
     ds.pendingPrompt = undefined;
+    ds.pendingPromptEnqueuedAt = undefined;
     logger.info(`[workflow] node turn ${turnId} spawned session ${session.sessionId} (topic ${anchor})`);
     return { sessionId: session.sessionId };
   });
@@ -7565,6 +7577,7 @@ async function showMissingStartDirPicker(
 ): Promise<'pending_repo'> {
   ds.pendingRepo = true;
   ds.pendingPrompt = userContent;
+  ds.pendingPromptEnqueuedAt ??= Date.now();
   try {
     stagePendingRepoSetup(ds, {
       mode: 'picker',
@@ -7620,6 +7633,7 @@ async function forkOrShowRepoCard(
       const baseDir = ds.workingDir;
       ds.pendingRepo = true;         // router buffers concurrent msgs; commit clears it
       ds.pendingPrompt = userContent; // folded into the first turn by commitRepoSelection
+      ds.pendingPromptEnqueuedAt ??= Date.now();
       stagePendingRepoSetup(ds, {
         mode: 'auto_worktree',
         baseDir,
@@ -7681,6 +7695,7 @@ async function forkOrShowRepoCard(
       const { sendMessage } = await import('../im/lark/client.js');
       ds.pendingRepo = true;
       ds.pendingPrompt = userContent;
+      ds.pendingPromptEnqueuedAt ??= Date.now();
       try {
         stagePendingRepoSetup(ds, {
           mode: 'picker',
@@ -7691,6 +7706,7 @@ async function forkOrShowRepoCard(
         // mutation back, so direct fork remains a safe fallback.
         ds.pendingRepo = false;
         ds.pendingPrompt = undefined;
+        ds.pendingPromptEnqueuedAt = undefined;
         ds.repoCardMessageId = undefined;
         logger.warn(`[createSession] repo setup stage failed (${(err as Error)?.message ?? err}); forking with default cwd`);
       }
@@ -7734,6 +7750,10 @@ async function forkOrShowRepoCard(
   ensureSessionWhiteboard(ds);
   const openingTurnId = ds.pendingTurnId ?? `opening-${randomUUID()}`;
   const prompt = buildPrompt(openingTurnId);
+  if (typeof ds.pendingPromptEnqueuedAt === 'number'
+    && Number.isFinite(ds.pendingPromptEnqueuedAt) && ds.pendingPromptEnqueuedAt >= 0) {
+    prompt.enqueuedAt = ds.pendingPromptEnqueuedAt;
+  }
   rememberLastCliInput(ds, userContent, prompt, openingTurnId);
   forkWorker(ds, prompt, { turnId: openingTurnId });
   // forkWorker pre-accept is synchronous. Keep the reservation and all input
@@ -7742,6 +7762,7 @@ async function forkOrShowRepoCard(
   if (!ds.session.queuedActivationPending) {
     ds.initialStartPending = false;
     ds.pendingPrompt = undefined;
+    ds.pendingPromptEnqueuedAt = undefined;
     ds.pendingCodexAppText = undefined;
     ds.pendingAcceptedInput = undefined;
     ds.pendingCodexAppApplicationContext = undefined;
@@ -7925,6 +7946,7 @@ export async function spawnDashboardSession(
       ownerOpenId: session.ownerOpenId,
       currentTurnTitle: resolvedTitle,
       pendingCodexAppText: content,
+      pendingPromptEnqueuedAt: now,
       pendingCodexAppMessageContext: codexAppMessageContext,
       pendingAttachments: args.attachments,
     };
@@ -8162,6 +8184,7 @@ export async function activateQueuedSession(ds: DaemonSession): Promise<{ ok: bo
     // runtime reservation must also be visible throughout every await.
     ds.initialStartPending = true;
     ds.pendingPrompt = content;
+    ds.pendingPromptEnqueuedAt ??= Date.now();
     ds.pendingCodexAppText ??= ds.session.queuedCodexAppText;
     ds.pendingCodexAppMessageContext ??= ds.session.queuedCodexAppMessageContext;
     ds.pendingAttachments ??= ds.session.queuedAttachments;

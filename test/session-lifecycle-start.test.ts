@@ -560,6 +560,93 @@ describe('new topics on the existing shared server', () => {
       existingAppServerEndpoint: 'unix:///tmp/shared-test.sock', resume: true, prompt: 'first' });
   });
 
+  it.each(['top-level', 'nested-authority'] as const)(
+    'accepts enqueue-time-only drift with %s key reordering while keeping the durable timestamp',
+    async order => {
+    const ds = setup();
+    const t0 = 1_700_000_001_000;
+    const t1 = t0 + 10_000;
+    const caller = { requestUserOpenId: 'ou_opening', requestLarkAppId: 'app_test', senderType: 'user' as const };
+    const controller = { requestUserOpenId: 'ou_controller', requestLarkAppId: 'app_test', senderType: 'user' as const };
+    let release!: () => void;
+    sharedOpenMock.mockImplementation(() => new Promise<void>(resolve => {
+      release = () => {
+        ds.session.cliSessionId = 'native-test';
+        ds.session.existingAppServerEndpoint = 'unix:///tmp/shared-test.sock';
+        resolve();
+      };
+    }));
+    const first: any = {
+      content: 'first', codexAppSteerable: true,
+      trustedCaller: caller, trustedController: controller, enqueuedAt: t0,
+    };
+    forkWorker(ds, first, 'first-turn');
+    expect(ds.session.queuedActivationInput).toMatchObject({ content: 'first', enqueuedAt: t0 });
+
+    // Rebuild identical values with a new timestamp and different top-level or
+    // nested-authority key insertion order. Neither is semantic drift.
+    const retry: any = order === 'top-level'
+      ? {
+          trustedController: { ...controller }, enqueuedAt: t1,
+          trustedCaller: { ...caller }, content: 'first', codexAppSteerable: true,
+        }
+      : {
+          content: 'first', codexAppSteerable: true,
+          trustedCaller: {
+            senderType: 'user', requestLarkAppId: 'app_test', requestUserOpenId: 'ou_opening',
+          },
+          trustedController: { ...controller }, enqueuedAt: t1,
+        };
+    expect(() => forkWorker(ds, retry, 'first-turn')).not.toThrow();
+    await vi.waitFor(() => expect(sharedOpenMock).toHaveBeenCalledOnce());
+    expect(ds.session.queuedActivationInput).toMatchObject({
+      content: 'first', enqueuedAt: t0, trustedCaller: caller, trustedController: controller,
+      codexAppSteerable: true,
+    });
+
+    release();
+    await vi.waitFor(() => expect(forkMock).toHaveBeenCalledOnce());
+    expect(ds.initConfig).toMatchObject({ prompt: 'first', enqueuedAt: t0 });
+    await new Promise(resolve => setImmediate(resolve));
+  });
+
+  it.each(['content', 'trustedCaller', 'trustedController', 'codexAppSteerable'] as const)(
+    'rejects shared-opening %s drift even when the enqueue timestamp also differs', async field => {
+      const ds = setup();
+      const t0 = 1_700_000_001_000;
+      const payload = (): any => ({
+        content: 'first',
+        codexAppSteerable: true,
+        trustedCaller: { requestUserOpenId: 'ou_opening', requestLarkAppId: 'app_test', senderType: 'user' },
+        trustedController: { requestUserOpenId: 'ou_controller', requestLarkAppId: 'app_test', senderType: 'user' },
+        enqueuedAt: t0,
+      });
+      sharedOpenMock.mockImplementation(async () => {
+        ds.session.cliSessionId = 'native-test';
+        ds.session.existingAppServerEndpoint = 'unix:///tmp/shared-test.sock';
+        return 'native-test';
+      });
+      const first = payload();
+      forkWorker(ds, first, 'first-turn');
+      const retry = payload();
+      retry.enqueuedAt = t0 + 10_000;
+      if (field === 'content') retry.content = 'changed';
+      if (field === 'trustedCaller') retry.trustedCaller.requestUserOpenId = 'ou_changed';
+      if (field === 'trustedController') retry.trustedController.requestUserOpenId = 'ou_changed';
+      if (field === 'codexAppSteerable') delete retry.codexAppSteerable;
+
+      expect(() => forkWorker(ds, retry, 'first-turn')).toThrow('Shared opening turn payload changed');
+      expect(ds.session.queuedActivationInput).toMatchObject({
+        content: 'first', enqueuedAt: t0,
+        trustedCaller: first.trustedCaller, trustedController: first.trustedController,
+        codexAppSteerable: true,
+      });
+      // Let the first single-flight opener settle before the next fixture starts.
+      await vi.waitFor(() => expect(sharedOpenMock).toHaveBeenCalledOnce());
+      await new Promise(resolve => setImmediate(resolve));
+    },
+  );
+
   it('preserves the opening input when remote creation fails', async () => {
     const ds = setup();
     sharedOpenMock.mockRejectedValue(new Error('connection lost'));

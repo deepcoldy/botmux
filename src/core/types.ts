@@ -183,6 +183,10 @@ export interface DaemonSession {
     /** A held start-up input on its way to the worker; its owner clears it. */
     holding?: true;
   };
+  /** Daemon→worker queue ownership transfer awaiting a correlated worker
+   *  queue report. Until the id matches, cached reports are stale and observe
+   *  must remain unknown. In-memory only; never exposed on observe payloads. */
+  queueHandoff?: { id: string; worker: ChildProcess };
   /** In-turn controls the live Remote Runner provider negotiated, as reported
    * by that worker's `active_turn_controls`. Bound to the worker object so a
    * respawned worker never inherits the previous generation's answer. */
@@ -455,6 +459,9 @@ export interface DaemonSession {
   };
   worktreeCreating?: boolean;    // a worktree-open is in flight — dedups repeated card clicks / `/repo wt`
   pendingPrompt?: string;        // original user message to send after repo is selected
+  /** First admission time of the pending opening/coalesced follow-up batch.
+   *  In-memory only; restored legacy buffers without a stamp report null oldest. */
+  pendingPromptEnqueuedAt?: number;
   /** Exact structured scheduled input (content + trustedCaller/linkRefs) built
    *  for a fresh scheduled fire. A refused durable admission keeps it here so
    *  the same run/turn retry re-sends the ORIGINAL payload instead of only its
@@ -489,6 +496,8 @@ export interface DaemonSession {
    *  botmux-wrapped `<user_message>`. In-memory only to avoid replaying after
    *  daemon restart. */
   pendingRawInput?: string;
+  /** Admission time of the daemon-owned raw input, retained until prompt_ready. */
+  pendingRawInputEnqueuedAt?: number;
   /** Exact accepted turn for pendingRawInput. Kept until prompt_ready delivers
    *  the literal command. Raw cold-start workers deliberately spawn without
    *  human turn authority; the worker rotates this turn immediately before
@@ -503,6 +512,8 @@ export interface DaemonSession {
   pendingFollowUpInput?: {
     userPrompt: string;
     cliInput: string;
+    /** Earliest admission time of the opening/follow-up batch folded here. */
+    enqueuedAt?: number;
     turnId?: string;
     codexAppInput?: CodexAppTurnInput;
     localImages?: string[];

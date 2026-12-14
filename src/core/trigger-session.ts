@@ -2831,6 +2831,7 @@ async function dispatchSessionTurn(
     // synchronously accepted it. This is both the route reservation and the
     // retry payload if a write-ahead hook/fork throws before acceptance.
     newDs.pendingPrompt = prompt;
+    newDs.pendingPromptEnqueuedAt = now;
     newDs.pendingCodexAppText = codexAppText;
     newDs.pendingCodexAppApplicationContext = codexAppApplicationContext || undefined;
     newDs.pendingCodexAppMessageContext = codexAppMessageContext;
@@ -3089,6 +3090,7 @@ async function dispatchSessionTurn(
   // HTTP options.steer on a FRESH turn marks the opening root as steerable
   // (codex canSteer requires the root itself to be positively authorized), so a
   // later follow-up can natively turn/steer into it. No-op for non-codex CLIs.
+  if (newDs.pendingPromptEnqueuedAt !== undefined) promptInput.enqueuedAt = newDs.pendingPromptEnqueuedAt;
   if (steerRequested) promptInput.codexAppSteerable = true;
   try {
     if (runAsPerson) {
@@ -3122,6 +3124,7 @@ async function dispatchSessionTurn(
   const releaseInitialReservation = (): void => {
     newDs.initialStartPending = false;
     newDs.pendingPrompt = undefined;
+    newDs.pendingPromptEnqueuedAt = undefined;
     newDs.pendingCodexAppText = undefined;
     newDs.pendingCodexAppApplicationContext = undefined;
     newDs.pendingCodexAppMessageContext = undefined;

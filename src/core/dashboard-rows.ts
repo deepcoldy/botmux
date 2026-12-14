@@ -50,6 +50,7 @@ import { isActiveTurnSilentSchedule } from './silent-schedule-turns.js';
 import { listPendingAsks } from './ask-broker.js';
 import { isPermissionApprovalAsk } from './ask-hook/types.js';
 import { hasReportedCliInputBacklog } from './cli-input-backlog.js';
+import { composeSessionQueueState, type SessionQueueState } from './session-queue-state.js';
 
 export interface SessionRow extends SessionMessagePreview {
   waiting?: SessionWaiting | null;
@@ -165,6 +166,10 @@ export interface SessionRow extends SessionMessagePreview {
   /** The live worker owns input that its CLI has not accepted yet (for example,
    * behind native /rename). Unlike `queued`, this never means parked/not-running. */
   inputPending?: boolean;
+  /** Per-session pending input queue telemetry from the live worker (plus any
+   *  buffered queued-activation tail entries). Absent when queue telemetry is
+   *  unavailable — consumers must project `unknown`, never `0`. */
+  queueState?: SessionQueueState;
   executionCapacity?: Session['executionCapacity'];
   /** Live or dormant row waiting for its opening / promoted-tail submission ACK
    *  to clear the durable queued-activation gate. Omitted once settled. */
@@ -543,6 +548,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
         ? 'dormant'
         : (ds.lastScreenStatus ?? (ds.workerReady === true ? 'working' : 'starting')));
   const activeTurnSilentSchedule = isActiveTurnSilentSchedule(ds, status);
+  const queueState = composeSessionQueueState(ds);
   return {
     sessionId: ds.session.sessionId,
     larkAppId: ds.larkAppId,
@@ -616,6 +622,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     pendingRepo: !!ds.pendingRepo,
     queued: !!ds.session.queued,
     ...(hasReportedCliInputBacklog(ds) ? { inputPending: true as const } : {}),
+    ...(queueState ? { queueState } : {}),
     executionCapacity: ds.session.executionCapacity,
     ...queuedActivationRowFields(ds.session),
     tuiPromptActive: !!ds.tuiPromptCardId || ds.stuckWarningNonce !== undefined,

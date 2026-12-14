@@ -95,14 +95,43 @@ describe('adopted-pane serial continuation boundary', () => {
       log: vi.fn(),
     };
     const admit = loadWorkerFunction<(item: any) => Promise<void>>('admitAdoptMessage', scope);
-    const item = { content: 'ordinary follow-up', turnId: 'om_human' };
+    const item: any = { content: 'ordinary follow-up', turnId: 'om_human' };
 
     await admit(item);
 
     expect(writeDirect).toHaveBeenCalledOnce();
     expect(writeDirect.mock.calls[0]?.[0]).toBe(item);
+    expect(Number.isFinite(item.enqueuedAt)).toBe(true);
+    expect(item.enqueuedAt).toBeGreaterThanOrEqual(0);
     expect(scope.pendingAdoptMessages).toEqual([]);
     expect(scope.flushPending).not.toHaveBeenCalled();
+  });
+
+  it('preserves an existing enqueue timestamp and object identity on the adopt direct path', async () => {
+    const writeDirect = vi.fn(async () => 'completed');
+    const scope: Record<string, any> = {
+      activeTurnAuthority: new ActiveTurnAuthority(),
+      inputForcesSerialTurn,
+      cliRestartInProgress: false,
+      rawInputRestartGate: false,
+      backend: {},
+      pendingAdoptMessages: [],
+      recoverSessionRenameAfterPersistentReattach: () => false,
+      sessionRenameInFlight: () => false,
+      runAdoptMessageForCapturedGeneration: writeDirect,
+      flushPending: vi.fn(),
+      log: vi.fn(),
+    };
+    const admit = loadWorkerFunction<(item: any) => Promise<void>>('admitAdoptMessage', scope);
+    const item: any = {
+      content: 'already stamped', turnId: 'om_stamped', enqueuedAt: 1_700_000_001_000,
+    };
+
+    await admit(item);
+
+    expect(writeDirect).toHaveBeenCalledOnce();
+    expect(writeDirect.mock.calls[0]?.[0]).toBe(item);
+    expect(item.enqueuedAt).toBe(1_700_000_001_000);
   });
 
   it('carries the serial marker through the adopt queue to the literal write edge', async () => {

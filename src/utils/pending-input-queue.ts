@@ -104,6 +104,45 @@ export interface PendingCliInput {
    *  services/restart-interruption.ts). Lets a replay of this input after a
    *  second restart carry only the newest note. */
   restartNoteOriginalContent?: string;
+  /** Epoch ms when this queued entry first entered the queue. Preserved across
+   *  coalescing (earliest timestamp wins), requeue, promotion, and unsent-input
+   *  persistence. */
+  enqueuedAt?: number;
+}
+
+export function isValidEnqueuedAt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+/** Stamp `enqueuedAt` on a queued entry if it does not already carry a valid
+ *  enqueue timestamp, preserving both object identity and any earlier stamp. */
+export function ensurePendingCliInputEnqueuedAt<T extends { enqueuedAt?: number }>(
+  item: T,
+  nowMs: number = Date.now(),
+): T {
+  if (!isValidEnqueuedAt(item.enqueuedAt) && isValidEnqueuedAt(nowMs)) {
+    item.enqueuedAt = nowMs;
+  }
+  return item;
+}
+
+/** Summarize pending queued entries by entry count (not raw coalesced message
+ *  count) and the earliest valid `enqueuedAt` across all entries (`null` when
+ *  empty or no entry carries a valid timestamp). */
+export function summarizePendingCliInputQueue(
+  entries: ReadonlyArray<{ enqueuedAt?: number }>,
+): { pendingCount: number; oldestEnqueuedAt: number | null } {
+  let oldestEnqueuedAt: number | null = null;
+  for (const entry of entries) {
+    if (!isValidEnqueuedAt(entry.enqueuedAt)) continue;
+    if (oldestEnqueuedAt === null || entry.enqueuedAt < oldestEnqueuedAt) {
+      oldestEnqueuedAt = entry.enqueuedAt;
+    }
+  }
+  return {
+    pendingCount: entries.length,
+    oldestEnqueuedAt,
+  };
 }
 
 /**
@@ -260,6 +299,13 @@ export function mergeQueuedCliInput(
   tail.content = `${tail.content}\n\n${next.content}`;
   if (!isPersonActorTurnId(tail.turnId) || isPersonActorTurnId(next.turnId)) {
     tail.turnId = next.turnId ?? tail.turnId;
+  }
+  const tailEnqueuedAt = isValidEnqueuedAt(tail.enqueuedAt) ? tail.enqueuedAt : undefined;
+  const nextEnqueuedAt = isValidEnqueuedAt(next.enqueuedAt) ? next.enqueuedAt : undefined;
+  if (tailEnqueuedAt !== undefined && nextEnqueuedAt !== undefined) {
+    tail.enqueuedAt = Math.min(tailEnqueuedAt, nextEnqueuedAt);
+  } else if (tailEnqueuedAt === undefined && nextEnqueuedAt !== undefined) {
+    tail.enqueuedAt = nextEnqueuedAt;
   }
   return true;
 }

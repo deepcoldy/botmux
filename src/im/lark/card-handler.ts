@@ -989,6 +989,11 @@ export async function commitRepoSelection(
           )
         : undefined;
       const prompt = pendingRawInput ? '' : (wrappedInput ?? '');
+      const openingInput = !pendingRawInput && wrappedInput
+        && typeof ds.pendingPromptEnqueuedAt === 'number'
+        && Number.isFinite(ds.pendingPromptEnqueuedAt) && ds.pendingPromptEnqueuedAt >= 0
+        ? { ...wrappedInput, enqueuedAt: ds.pendingPromptEnqueuedAt }
+        : prompt;
       // Last-line defence: prompt prep awaited above — if anything replaced
       // OR closed the session in that window, forking now would clobber it
       // (or resurrect a /close'd session).
@@ -1002,6 +1007,10 @@ export async function commitRepoSelection(
             ? [ds.pendingCodexAppText ?? '', ...(ds.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n')
             : pendingPrompt || ds.pendingFollowUps?.join('\n\n') || '',
           cliInput: wrappedInput.content,
+          ...(typeof ds.pendingPromptEnqueuedAt === 'number'
+            && Number.isFinite(ds.pendingPromptEnqueuedAt) && ds.pendingPromptEnqueuedAt >= 0
+            ? { enqueuedAt: ds.pendingPromptEnqueuedAt }
+            : {}),
           ...((ds.pendingFollowUpTurnIds?.at(-1) ?? ds.pendingFollowUpTurnId)
             ? { turnId: ds.pendingFollowUpTurnIds?.at(-1) ?? ds.pendingFollowUpTurnId }
             : {}),
@@ -1030,7 +1039,7 @@ export async function commitRepoSelection(
       }
       const forkAccepted = forkWorker(
         ds,
-        prompt,
+        openingInput,
         !emptyStart && !pendingRawInput && pendingTurnId ? {
           turnId: pendingTurnId,
           ...(ds.pendingTrustedCaller ? { trustedCaller: ds.pendingTrustedCaller } : {}),
@@ -1049,6 +1058,7 @@ export async function commitRepoSelection(
       // so the user's NEXT real message becomes the new-topic first turn.
       if (emptyStart) markInitialUserTurnPending(ds);
       ds.pendingPrompt = undefined;
+      ds.pendingPromptEnqueuedAt = undefined;
       ds.pendingCodexAppText = undefined;
       ds.pendingAcceptedInput = undefined;
       ds.pendingCodexAppApplicationContext = undefined;
