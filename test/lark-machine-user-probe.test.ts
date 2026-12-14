@@ -13,6 +13,14 @@ describe.skipIf(process.platform !== 'linux')('native machine credential probe l
   const children: Array<{ pid: number; start: string }> = [];
   const realSetTimeout = setTimeout;
   const pause = (ms: number) => new Promise<void>(resolve => realSetTimeout(resolve, ms));
+  const readReadyProcessStartIdentity = async (pid: number): Promise<string | undefined> => {
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      const start = readProcessStartIdentity(pid);
+      if (start) return start;
+      await pause(10);
+    }
+    return readProcessStartIdentity(pid);
+  };
   const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
   const running = (child: { pid: number; start: string }): boolean => {
     if (readProcessStartIdentity(child.pid) !== child.start) return false;
@@ -26,7 +34,7 @@ describe.skipIf(process.platform !== 'linux')('native machine credential probe l
     expect(existsSync(nativePidFile)).toBe(true);
     for (const path of [nativePidFile, launcherPidFile]) {
       const pid = Number(readFileSync(path, 'utf8'));
-      const start = readProcessStartIdentity(pid);
+      const start = await readReadyProcessStartIdentity(pid);
       expect(start).toBeDefined();
       children.push({ pid, start: start! });
     }
