@@ -69,23 +69,34 @@ describe('hosted credential leak detector', () => {
     ).toEqual([{ path: '$.jobs[0].bot.hbt', kind: 'credential-key' }]);
   });
 
-  it('exempts the sibling recovery identity paths but not same-named fields elsewhere', () => {
-    const withRecovery = {
+  it('exempts only the exact jobs[*].snapshot.id path, not a bare id field', () => {
+    expect(findHostedCredentialLeaks({ id: COLLISION_ID })).toEqual([
+      { path: '$.id', kind: 'credential-value' },
+    ]);
+    expect(findHostedCredentialLeaks({ jobs: [{ id: COLLISION_ID }] })).toEqual([
+      { path: '$.jobs[0].id', kind: 'credential-value' },
+    ]);
+  });
+
+  it('scans recovery id fields even though they look like job ids', () => {
+    // recoveryOfJobId is copied verbatim from the HTTP-supplied
+    // predecessorJobId (dashboard.ts -> startPermissionRecovery), so it is not
+    // generator-trusted and an hbt value must be caught. previousRecoveryJobId
+    // is generator-derived but is outside the single exempt path.
+    const draft = {
       jobs: [
         {
           snapshot: {
             id: 'bot_1',
-            recoveryOfJobId: 'bot_rechbt9x_1',
+            recoveryOfJobId: 'hbt_live_secret',
             previousRecoveryJobId: 'bot_prev8hbt_2',
           },
         },
       ],
     };
-    expect(findHostedCredentialLeaks(withRecovery)).toEqual([]);
-
-    const elsewhere = { jobs: [{ snapshot: { id: 'bot_1' }, meta: { recoveryOfJobId: 'bot_xhbt_y' } }] };
-    expect(findHostedCredentialLeaks(elsewhere)).toEqual([
-      { path: '$.jobs[0].meta.recoveryOfJobId', kind: 'credential-value' },
+    expect(findHostedCredentialLeaks(draft)).toEqual([
+      { path: '$.jobs[0].snapshot.recoveryOfJobId', kind: 'credential-value' },
+      { path: '$.jobs[0].snapshot.previousRecoveryJobId', kind: 'credential-value' },
     ]);
   });
 
@@ -174,10 +185,5 @@ describe('hosted credential leak detector', () => {
       const id = `bot_${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`;
       expect(findHostedCredentialLeaks(realisticDraft(id))).toEqual([]);
     }
-  });
-
-  it('honors an empty trusted-path list by scanning the id field too', () => {
-    expect(findHostedCredentialLeaks({ jobs: [{ snapshot: { id: COLLISION_ID } }] }, { trustedIdentifierPaths: [] }))
-      .toHaveLength(1);
   });
 });

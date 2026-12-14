@@ -11,14 +11,14 @@
  * literal `hbt` by chance, e.g. `bot_5pq6t1bohbt_mxmfxz9l` (issue #5218).
  *
  * The detector keeps the original broad marker coverage — every key or string
- * value containing `hbt` is a leak — with ONE narrow, path-scoped exception:
- * the snapshot identity fields that are by contract botmux-generated job ids
- * (`jobs[*].snapshot.id` and the sibling recovery id fields). Exemption is
- * bound to the FIELD PATH, never to the value: the same string at any other
- * path (a neutral credential field, an error/message text, `bot.note`, …) is
- * still scanned, because `normalizeHostedCredential` accepts any non-empty
- * whitespace-free token, including one equal to a job id. No identifier shape
- * is inferred from arbitrary strings.
+ * value containing `hbt` is a leak — with exactly ONE narrow, path-scoped
+ * exception: `jobs[*].snapshot.id`, the current job's own id, which is always
+ * produced server-side by the id generators in `BotOnboardingManager`
+ * (`start()` / `startPermissionRecovery()`). Exemption is bound to the FIELD
+ * PATH, never to the value or its shape: the same string at any other path is
+ * scanned. In particular `snapshot.recoveryOfJobId` is NOT exempt — it is copied
+ * verbatim from the HTTP-supplied `predecessorJobId` and can carry arbitrary
+ * text. No identifier shape is inferred from strings.
  */
 
 export interface HostedCredentialLeak {
@@ -27,30 +27,14 @@ export interface HostedCredentialLeak {
   kind: 'credential-key' | 'credential-value';
 }
 
-export interface FindHostedCredentialLeaksOptions {
-  /**
-   * Path patterns whose string values are trusted generated identifiers and
-   * are exempt from the marker scan. `*` matches exactly one path segment
-   * (an object key or an array index), e.g. `$.jobs[*].snapshot.id`.
-   * Defaults to the onboarding pending-store job identity paths. Pass an empty
-   * array to scan every string value.
-   */
-  trustedIdentifierPaths?: readonly string[];
-}
+type Segment = string | number;
 
 /**
- * Snapshot fields that hold botmux-generated `bot_*` / `botperm_*` job ids.
- * These are written only by the onboarding manager's id generator, never from
- * platform/credential input, so their random base36 segments are the sole
- * known source of chance `hbt`.
+ * The sole trusted identity path, as tokens; `*` matches one segment (the job
+ * array index). Kept internal and fixed so a malformed/override pattern can
+ * never fail open.
  */
-const DEFAULT_TRUSTED_IDENTIFIER_PATTERNS = [
-  '$.jobs[*].snapshot.id',
-  '$.jobs[*].snapshot.recoveryOfJobId',
-  '$.jobs[*].snapshot.previousRecoveryJobId',
-] as const;
-
-type Segment = string | number;
+const TRUSTED_ID_PATH_TOKENS = ['jobs', '*', 'snapshot', 'id'] as const;
 
 function formatPath(segments: readonly Segment[]): string {
   let path = '$';
@@ -60,43 +44,21 @@ function formatPath(segments: readonly Segment[]): string {
   return path;
 }
 
-/** Compile `$.jobs[*].snapshot.id` into tokens (`*` is a wildcard). */
-function compilePathPattern(pattern: string): string[] {
-  const body = pattern.startsWith('$') ? pattern.slice(1) : pattern;
-  const tokens: string[] = [];
-  const re = /\.([^.[\]]+)|\[([^\]]+)\]/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(body)) !== null) {
-    tokens.push(match[1] !== undefined ? match[1] : match[2]);
-  }
-  return tokens;
-}
-
-function isTrustedIdentifierPath(
-  segments: readonly Segment[],
-  compiledPatterns: readonly string[][],
-): boolean {
-  const actual = segments.map(segment => String(segment));
-  return compiledPatterns.some(pattern => {
-    if (pattern.length !== actual.length) return false;
-    return pattern.every((token, index) => token === '*' || token === actual[index]);
-  });
-}
-
-export function findHostedCredentialLeaks(
-  value: unknown,
-  options: FindHostedCredentialLeaksOptions = {},
-): HostedCredentialLeak[] {
-  const patterns = (options.trustedIdentifierPaths ?? DEFAULT_TRUSTED_IDENTIFIER_PATTERNS).map(
-    compilePathPattern,
+function isTrustedJobIdPath(segments: readonly Segment[]): boolean {
+  if (segments.length !== TRUSTED_ID_PATH_TOKENS.length) return false;
+  return TRUSTED_ID_PATH_TOKENS.every(
+    (token, index) => token === '*' || token === String(segments[index]),
   );
+}
+
+export function findHostedCredentialLeaks(value: unknown): HostedCredentialLeak[] {
   const leaks: HostedCredentialLeak[] = [];
 
   const walk = (current: unknown, segments: readonly Segment[]): void => {
     const path = formatPath(segments);
 
     if (typeof current === 'string') {
-      if (!isTrustedIdentifierPath(segments, patterns) && current.includes('hbt')) {
+      if (!isTrustedJobIdPath(segments) && current.includes('hbt')) {
         leaks.push({ path, kind: 'credential-value' });
       }
       return;
