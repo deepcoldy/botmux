@@ -780,25 +780,27 @@ describe('TraexQuestionBridge 0.219 inline Other overlap regressions', () => {
     h.bridge.dispose();
   });
 
-  it('exits an EMPTY pre-existing inline editor after a fail so it cannot stick', async () => {
-    // The human focused Other (opening the inline editor) but typed nothing.
-    // An option-plus-note answer fails closed on the inline surface; exiting
-    // the empty editor with Tab loses no text and leaves the next card's
-    // option answer enterable (a non-empty human value is covered separately
-    // and must be preserved).
-    const tui = new FakeTraex219Multi();
-    tui.pointer = 4;
-    tui.mode = 'inline';
-    tui.inlineText = '';
-    const h = harness219(tui);
-    h.bridge.kick();
-    await vi.advanceTimersByTimeAsync(TRAEX_QUESTION_STABLE_MS * 2 + 400);
-    h.asks[0]!.answer(answered(['1'], { notes: ['only cache'] }));
-    await vi.advanceTimersByTimeAsync(3_000);
-    expect(h.tui.submitted).toEqual([]);
-    expect(h.tui.inputs).toContain('Tab');
-    expect(tui.mode).toBe('closed');
-    expect(h.notices).toContain('worker.traex_question.not_written');
-    h.bridge.dispose();
+  it('never auto-Tabs a pre-existing inline that renders like the placeholder', async () => {
+    // Plain captures cannot tell the dim native placeholder from a human who
+    // typed the same words; the parser normalises both to notesText ''. Such an
+    // editor is human-owned (already open at answer start, zero bridge writes),
+    // so a fail-closed option+note must not Tab-clear it. The bridge-owned
+    // navigation case is covered separately and still rolls back.
+    for (const humanText of ['', 'Type your answer', 'Type your answer (optional)']) {
+      const tui = new FakeTraex219Multi();
+      tui.pointer = 4;
+      tui.mode = 'inline';
+      tui.inlineText = humanText;
+      const h = harness219(tui);
+      h.bridge.kick();
+      await vi.advanceTimersByTimeAsync(TRAEX_QUESTION_STABLE_MS * 2 + 400);
+      h.asks[0]!.answer(answered(['1'], { notes: ['only cache'] }));
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(h.tui.submitted).toEqual([]);
+      expect(h.tui.inputs, `humanText=${JSON.stringify(humanText)}`).toEqual([]);
+      expect(tui.mode, `humanText=${JSON.stringify(humanText)}`).toBe('inline');
+      expect(tui.inlineText, `humanText=${JSON.stringify(humanText)}`).toBe(humanText);
+      h.bridge.dispose();
+    }
   });
 });

@@ -413,14 +413,16 @@ export class TraexQuestionBridge {
     // Esc would interrupt the turn once the notes are closed), so the page is
     // left as it was found and the next card's option still works.
     let notesOpenedHere = false;
-    // An inline Other editor was observed during this answer. Rollback may exit
-    // it, but `closeOwnNotes` decides whether its current text is ours to clear:
-    // an empty editor is always safe to leave, while a non-empty value that was
-    // already there (a human's, even if equal to the answer) is never cleared
-    // unless this answer itself pasted it.
-    let inlineSeen = false;
+    // Inline-editor ownership for the destructive rollback Tab. Plain-text
+    // captures cannot tell the native dimmed placeholder ("Type your answer")
+    // from a human who typed those exact words, so an inline editor already open
+    // at the first capture is treated as the human's and never auto-cleared.
+    // Only an editor THIS answer navigated into (closed -> inline) is known to
+    // hold just the native placeholder, so exiting it on failure is safe.
+    let answerStartedInline: boolean | undefined;
+    let inlineOwnedHere = false;
     const stop = async (reason: string, kind: NotWrittenKind): Promise<false> => {
-      if (notesOpenedHere || inlineSeen) await this.closeOwnNotes(card, answer, notesOpenedHere);
+      if (notesOpenedHere || inlineOwnedHere) await this.closeOwnNotes(card, answer, notesOpenedHere);
       this.notWritten(card, reason, kind);
       return false;
     };
@@ -430,7 +432,8 @@ export class TraexQuestionBridge {
     for (let count = 0; count < maxSteps; count++) {
       const page = await this.freshPage(card);
       if (!('index' in page)) return stop(page.reason, page.kind);
-      if (page.otherInline) inlineSeen = true;
+      if (answerStartedInline === undefined) answerStartedInline = page.otherInline === true;
+      if (page.otherInline && answerStartedInline === false) inlineOwnedHere = true;
       const step = nextTraexQuestionStep(page, answer);
       if (step.kind === 'fail') return stop(step.reason, stepFailureKind(step.reason));
       if (!traexQuestionStepAllowed(page, step)) return stop('input not allowed on this page', 'failed');
