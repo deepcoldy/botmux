@@ -39,6 +39,26 @@ export interface HostedScheduleTurn {
   expiresAt: number;
 }
 
+/** Register and revoke are one ordered stream per task. In particular, a
+ * deletion revoke invoked while a card registration is in flight must reach
+ * the platform after that registration, never before it. Turn acquisition is
+ * deliberately outside this queue and remains fail-closed on its own. */
+const mutationChains = new Map<string, Promise<void>>();
+function serializedMutation<T>(
+  req: { appId: string; scheduleId: string },
+  opts: HostedScheduleClientOptions,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const platformUrl = (opts.binding?.platformUrl ?? opts.platformUrl).replace(/\/+$/, '');
+  const key = JSON.stringify([platformUrl, req.appId, req.scheduleId]);
+  const previous = mutationChains.get(key) ?? Promise.resolve();
+  const run = previous.then(fn, fn);
+  const tail = run.then(() => undefined, () => undefined);
+  mutationChains.set(key, tail);
+  void tail.then(() => { if (mutationChains.get(key) === tail) mutationChains.delete(key); });
+  return run;
+}
+
 async function post(
   action: 'register' | 'turn' | 'revoke',
   body: Record<string, unknown>,
@@ -71,14 +91,14 @@ export async function registerHostedSchedule(
   req: { appId: string; scheduleId: string; name?: string; unionId: string; turnProof?: string; turnGrantId: string },
   opts: HostedScheduleClientOptions,
 ): Promise<{ ok: true } | HostedScheduleFailure> {
-  const result = await post('register', {
+  const result = await serializedMutation(req, opts, () => post('register', {
     appId: req.appId,
     scheduleId: req.scheduleId,
     ...(req.name ? { name: Array.from(req.name).slice(0, 200).join('') } : {}),
     unionId: req.unionId,
     ...(req.turnProof !== undefined ? { turnProof: req.turnProof } : {}),
     turnGrantId: req.turnGrantId,
-  }, opts);
+  }, opts));
   if (!result.ok) return result;
   if (result.json.ok !== true || result.json.subjectUnionId !== req.unionId) {
     return { ok: false, reason: 'failed', detail: 'invalid register response' };
@@ -109,6 +129,7 @@ export async function revokeHostedSchedule(
   req: { appId: string; scheduleId: string },
   opts: HostedScheduleClientOptions,
 ): Promise<{ ok: true } | HostedScheduleFailure> {
-  const result = await post('revoke', { appId: req.appId, scheduleId: req.scheduleId }, opts);
+  const result = await serializedMutation(req, opts,
+    () => post('revoke', { appId: req.appId, scheduleId: req.scheduleId }, opts));
   return result.ok ? { ok: true } : result;
 }

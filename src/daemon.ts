@@ -5384,29 +5384,30 @@ async function acquireScheduledHostedTurn(
 }
 
 /** Registers `task` on the platform to run as `unionId`, who must be the person
- *  of the live interaction `sourceRef`. True when nothing needs registering:
- *  the Bot is not hosted, or its platform predates scheduled-task registration. */
+ *  of the live interaction `sourceRef`. `not_required` means a direct Bot or a
+ *  platform that predates scheduled-task registration. */
 async function registerHostedScheduleFor(
   appId: string,
   task: import('./types.js').ScheduledTask,
   unionId: string,
   sourceRef: string | undefined,
   timeoutMs?: number,
-): Promise<boolean> {
+): Promise<'registered' | 'not_required' | 'failed'> {
   const transport = getBot(appId).config.larkTransport;
-  if (transport?.mode !== 'hosted') return true;
+  if (transport?.mode !== 'hosted') return 'not_required';
   const source = sourceRef ? hostedTurnProvenance.sourceGrant(sourceRef) : null;
   if (!source) {
     logger.warn(`[schedule-hosted] task=${task.id} not registered: no platform turn for this interaction`);
-    return false;
+    return 'failed';
   }
   const result = await registerHostedSchedule(
     { appId, scheduleId: task.id, name: task.name, unionId, ...source },
     { platformUrl: transport.platformUrl, ...(timeoutMs ? { timeoutMs } : {}) },
   );
-  if (result.ok || result.reason === 'not_deployed') return true;
+  if (result.ok) return 'registered';
+  if (result.reason === 'not_deployed') return 'not_required';
   logger.warn(`[schedule-hosted] task=${task.id} not registered: ${result.reason === 'failed' ? result.detail : result.reason}`);
-  return false;
+  return 'failed';
 }
 
 function prepareTurnCliIdentity(ds: DaemonSession, turnId: string): Promise<void> | undefined {
@@ -5931,11 +5932,11 @@ const scheduleIdentityClaims = createScheduleIdentityClaims({
   getAuthority: (appId, taskId) => scheduleAuthorityForClaims().getRecord(appId, taskId),
   getCard: (appId, taskId) => scheduleAuthorityForClaims().getClaimCard(appId, taskId),
   putCard: record => scheduleAuthorityForClaims().putClaimCard(record),
-  claimRunAs: (appId, taskId, claim, expectedClaimedAt) =>
-    scheduler.claimTaskRunAs(taskId, appId, claim, expectedClaimedAt),
+  claimRunAs: (appId, taskId, claim, expectedClaimedAt, expectedFingerprint) =>
+    scheduler.claimTaskRunAs(taskId, appId, claim, expectedClaimedAt, expectedFingerprint),
   // Same entry as `/schedule run`. This daemon only receives callbacks for its
   // own app, whose tasks are the ones its scheduler owns.
-  runTaskNow: (_appId, taskId) => scheduler.runTaskNow(taskId),
+  runTaskNow: (_appId, taskId, expectedFingerprint) => scheduler.runTaskNow(taskId, expectedFingerprint),
   // Answers inside the card callback's ACK budget; a slower platform reads as a failed registration.
   registerHostedSchedule: (appId, task, unionId, sourceRef) => registerHostedScheduleFor(appId, task, unionId, sourceRef, 1_500),
   canOperate: (appId, chatId, openId, unionId) => canOperate(appId, chatId, openId, unionId),

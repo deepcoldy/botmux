@@ -68,6 +68,42 @@ describe('hosted schedule client', () => {
     ]);
   });
 
+  it('orders a deletion revoke after a registration already in flight', async () => {
+    const events: string[] = [];
+    let markStarted!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const http: NonNullable<HostedScheduleClientOptions['http']> = {
+      post: async (url, body: any) => {
+        if (url.endsWith('/register')) {
+          events.push('register:begin');
+          markStarted();
+          await gate;
+          events.push('register:commit');
+          return { status: 200, json: { ok: true, subjectUnionId: body.unionId } };
+        }
+        if (url.endsWith('/revoke')) {
+          events.push('revoke:commit');
+          return { status: 200, json: { ok: true } };
+        }
+        throw new Error(`unexpected ${url}`);
+      },
+    };
+    const opts = { platformUrl: PLATFORM, binding: BINDING, http };
+    const registering = registerHostedSchedule({
+      appId: APP, scheduleId: 'a1b2c3d4', unionId: 'on_bob', turnGrantId: 'card-grant-000000001',
+    }, opts);
+    await started;
+    const revoking = revokeHostedSchedule({ appId: APP, scheduleId: 'a1b2c3d4' }, opts);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(events).toEqual(['register:begin']);
+    release();
+    expect(await registering).toEqual({ ok: true });
+    expect(await revoking).toEqual({ ok: true });
+    expect(events).toEqual(['register:begin', 'register:commit', 'revoke:commit']);
+  });
+
   it('names the outcomes the daemon acts on and never throws', async () => {
     const turn = { appId: APP, scheduleId: 'a1b2c3d4', fireId: TURN, unionId: 'on_alice' };
     const run = async (response: { status: number; json: unknown } | Error) =>
@@ -152,22 +188,22 @@ describe('daemon glue for a hosted scheduled fire', () => {
       }),
     });
     const task = { id: 'a1b2c3d4', name: '日报' };
-    expect(await g.registerHostedScheduleFor(APP, task, 'on_alice', cardRef)).toBe(true);
+    expect(await g.registerHostedScheduleFor(APP, task, 'on_alice', cardRef)).toBe('registered');
     expect(g.scope.registerHostedSchedule).toHaveBeenCalledWith({
       appId: APP, scheduleId: 'a1b2c3d4', name: '日报', unionId: 'on_alice',
       turnProof: expect.any(String), turnGrantId: cardGrant,
     }, { platformUrl: PLATFORM });
 
-    expect(await g.registerHostedScheduleFor(APP, task, 'on_alice', undefined)).toBe(false);
+    expect(await g.registerHostedScheduleFor(APP, task, 'on_alice', undefined)).toBe('failed');
     g.scope.registerHostedSchedule.mockResolvedValueOnce({ ok: false, reason: 'not_deployed' });
-    expect(await g.registerHostedScheduleFor(APP, task, 'on_alice', cardRef)).toBe(true);
+    expect(await g.registerHostedScheduleFor(APP, task, 'on_alice', cardRef)).toBe('not_required');
     g.scope.registerHostedSchedule.mockResolvedValueOnce({ ok: false, reason: 'failed', detail: '连接超时（1500ms）' });
-    expect(await g.registerHostedScheduleFor(APP, task, 'on_alice', cardRef, 1_500)).toBe(false);
+    expect(await g.registerHostedScheduleFor(APP, task, 'on_alice', cardRef, 1_500)).toBe('failed');
     expect(g.scope.registerHostedSchedule).toHaveBeenLastCalledWith(expect.anything(), { platformUrl: PLATFORM, timeoutMs: 1_500 });
     expect(g.scope.registerHostedSchedule).toHaveBeenCalledTimes(3);
 
     const direct = daemonGlue({ hosted: false });
-    expect(await direct.registerHostedScheduleFor(APP, task, 'on_alice', undefined)).toBe(true);
+    expect(await direct.registerHostedScheduleFor(APP, task, 'on_alice', undefined)).toBe('not_required');
     expect(direct.scope.registerHostedSchedule).not.toHaveBeenCalled();
   });
 });
