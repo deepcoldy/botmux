@@ -25485,8 +25485,8 @@ function sendWorkerInputUnmetered(
     try { sessionStore.updateSession(ds.session); }
     catch (err) { logger.warn(`[${tag(ds)}] Could not restore idle-compact retry after rejected input: ${err instanceof Error ? err.message : String(err)}`); }
   };
-  // Explicit serial inputs keep their own rules; `foreignBotInput` marks only
-  // an input that the bot→bot Queue rule alone holds behind the running turn.
+  // Preserve the bot queue marker on followed replies. Their continuation
+  // independently forces serial delivery and still excludes bot type-ahead.
   const explicitSerialInput = !!opts.queueAfterActiveTurn
     || !!opts.trustedCaller?.taskContinuation
     || (opts.dispatchAttempt === undefined && opts.trustedCaller?.source === 'schedule_creator');
@@ -25496,7 +25496,8 @@ function sendWorkerInputUnmetered(
     ...(opts.foreignBotSender ? { foreignBotSender: true as const } : {}),
     ...(opts.botSteerRequested ? { botSteerRequested: true as const } : {}),
   });
-  const foreignBotInput = activeTurnQueue && !explicitSerialInput && !isSerialGroupInput(ds, opts.trustedCaller);
+  const foreignBotInput = activeTurnQueue && !opts.queueAfterActiveTurn
+    && opts.trustedCaller?.source !== 'schedule_creator' && !isSerialGroupInput(ds, opts.trustedCaller);
   // The `@steer` that let a foreign bot past the Queue rule also lets it pass
   // bot inputs that rule already holds in the worker (promoteInteractiveInputPastSchedules).
   // Only where that rule applies: not durable delivery, a serial input, or a
