@@ -751,7 +751,7 @@ function summarizeLocalSessions(
 }
 
 export async function summarizeDurableSessions(
-  store: Pick<DurableCoordinationStore, 'listSessions'> & Partial<Pick<DurableCoordinationStore, 'readAuxiliaryState' | 'deleteSession'>>,
+  store: Pick<DurableCoordinationStore, 'listSessions'> & Partial<Pick<DurableCoordinationStore, 'readAuxiliaryState' | 'deleteSession' | 'readStoreTime'>>,
   options?: {
     larkAppId?: string;
     pageLimit?: number;
@@ -886,9 +886,15 @@ export async function summarizeDurableSessions(
         readAuxiliaryState: store.readAuxiliaryState.bind(store),
         listSessions: store.listSessions,
         ...(store.deleteSession ? { deleteSession: store.deleteSession } : {}),
+        ...(store.readStoreTime ? { readStoreTime: store.readStoreTime.bind(store) } : {}),
       }),
       signal,
-    ).catch(() => undefined);
+    ).catch((error) => {
+      // Cancellation must propagate into the degraded/aborted section path; only
+      // genuine status-read failures are tolerated as "no GC telemetry".
+      if (signal?.aborted) throw abortReasonError(signal);
+      return undefined;
+    });
     if (status) {
       retentionGc = {
         supported: status.supported,

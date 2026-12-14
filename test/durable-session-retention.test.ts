@@ -556,7 +556,7 @@ describe('durable-session-retention (#2024)', () => {
     await seedSessionRow(store, row.sessionKey, row.value);
     const aheadNow = () => baseMs + 40 * DAY;
 
-    // Legacy provider without readStoreTime: real sweep must refuse rather than trust local time.
+    // Legacy provider without readStoreTime: permanent capability gap -> unsupported, no delete.
     const noStoreTime: DurableCoordinationStore = Object.create(store) as DurableCoordinationStore;
     (noStoreTime as { readStoreTime?: unknown }).readStoreTime = undefined;
     const missing = await createDurableSessionRetentionGc({
@@ -564,11 +564,20 @@ describe('durable-session-retention (#2024)', () => {
       ownerId: 'gc-clock-missing',
       now: aheadNow,
     }).sweepOnce();
-    expect(missing.skippedReason).toBe('clock_unavailable');
+    expect(missing.supported).toBe(false);
+    expect(missing.skippedReason).toBe('unsupported');
     expect(missing.deleted).toBe(0);
     expect(await store.readSession(row.sessionKey)).toBeDefined();
+    // The capability reader reports the same permanent gap.
+    const statusMissing = await readDurableSessionRetentionStatus({
+      readAuxiliaryState: store.readAuxiliaryState.bind(store),
+      listSessions: store.listSessions.bind(store),
+      deleteSession: store.deleteSession.bind(store),
+    });
+    expect(statusMissing.supported).toBe(false);
 
-    // Provider whose readStoreTime rejects transiently: same fail-closed behavior.
+    // Provider whose readStoreTime exists but rejects transiently: supported capability,
+    // this pass skips with clock_unavailable rather than deleting on local time.
     const throwingStore = Object.assign(Object.create(store), {
       readStoreTime: async () => { throw new Error('store time rpc unavailable'); },
     }) as DurableCoordinationStore;
@@ -577,6 +586,7 @@ describe('durable-session-retention (#2024)', () => {
       ownerId: 'gc-clock-throw',
       now: aheadNow,
     }).sweepOnce();
+    expect(throwing.supported).toBe(true);
     expect(throwing.skippedReason).toBe('clock_unavailable');
     expect(throwing.deleted).toBe(0);
     expect(await store.readSession(row.sessionKey)).toBeDefined();
@@ -700,6 +710,117 @@ describe('durable-session-retention (#2024)', () => {
     expect(prom).toContain('botmux_cluster_section_truncated{section="sessions"} 1');
     expect(prom).not.toContain('botmux_cluster_durable_sessions_capacity_alert 0');
 
+    store.close();
+  });
+
+  it('keeps cluster-lease fencing when the store clock fails mid-scan and a competitor takes over', async () => {
+    const DAY = 24 * 60 * 60_000;
+    const baseMs = Date.parse('2026-10-01T00:00:00.000Z');
+    const t0 = baseMs + 40 * DAY;
+    const clock = { now: baseMs };
+    const store = createTempStore(clock);
+    const keys: string[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const row = makeCanonicalPrimarySession({
+        sessionId: `fence-${i}`,
+        status: 'closed',
+        closedAt: new Date(baseMs).toISOString(),
+      });
+      keys.push(row.sessionKey);
+      await seedSessionRow(store, row.sessionKey, row.value);
+    }
+    clock.now = t0;
+
+    // Calls 1/2 (observedAt + gate) read the clock; call 3 is the first lease
+    // check after this GC acquired the cluster lease. On call 3 expire the lease,
+    // let a competitor steal it, then make the clock read fail.
+    let calls = 0;
+    let tookOver = false;
+    const realAcquire = store.acquireSessionLease.bind(store);
+    const wrapped = Object.create(store) as DurableCoordinationStore;
+    wrapped.readStoreTime = async () => {
+      calls += 1;
+      if (calls === 3 && !tookOver) {
+        clock.now = t0 + 120_000;
+        const takeover = await realAcquire({
+          sessionKey: DURABLE_SESSION_GC_LEASE_KEY,
+          ownerId: 'competitor',
+          leaseDurationMs: 30_000,
+        });
+        if (takeover.kind !== 'acquired') throw new Error('competitor takeover failed');
+        tookOver = true;
+        throw new Error('store clock down');
+      }
+      if (calls > 2) throw new Error('store clock down');
+      return store.readStoreTime();
+    };
+
+    const res = await createDurableSessionRetentionGc({
+      store: wrapped,
+      ownerId: 'old-gc',
+      now: () => t0 + 1_000, // behind the advanced store clock
+      leaseDurationMs: 30_000,
+    }).sweepOnce();
+
+    expect(res.abortedReason).toBe('lease_lost');
+    expect(res.deleted).toBe(0);
+    for (const key of keys) expect(await store.readSession(key)).toBeDefined();
+    store.close();
+  });
+
+  it('contains a throwing per-row lease acquisition so rows behind the bad one are still processed', async () => {
+    const DAY = 24 * 60 * 60_000;
+    const baseMs = Date.parse('2026-10-01T00:00:00.000Z');
+    const clock = { now: baseMs };
+    const store = createTempStore(clock);
+    const keys: string[] = [];
+    for (let i = 0; i < 5; i += 1) {
+      const row = makeCanonicalPrimarySession({
+        sessionId: `tail-${i}`,
+        status: 'closed',
+        closedAt: new Date(baseMs).toISOString(),
+      });
+      keys.push(row.sessionKey);
+      await seedSessionRow(store, row.sessionKey, row.value);
+    }
+    clock.now = baseMs + 40 * DAY;
+    const badKey = keys[2]!;
+    const wrapped = Object.assign(Object.create(store), {
+      acquireSessionLease: async (arg: { sessionKey: string }) => {
+        if (arg.sessionKey === badKey) throw new Error('lease store boom');
+        return store.acquireSessionLease(arg);
+      },
+    }) as DurableCoordinationStore;
+
+    const pass1 = await createDurableSessionRetentionGc({
+      store: wrapped, ownerId: 'g1', now: () => clock.now,
+    }).sweepOnce();
+    expect(pass1.deleted).toBe(4);
+    expect(pass1.errors).toBeGreaterThanOrEqual(1);
+    // Tail rows (after the permanently-failing row) are not starved.
+    expect(await store.readSession(keys[3]!)).toBeUndefined();
+    expect(await store.readSession(keys[4]!)).toBeUndefined();
+    expect(await store.readSession(badKey)).toBeDefined();
+
+    // A second pass must resolve (not reject) and keep the cursor healthy.
+    const pass2 = await createDurableSessionRetentionGc({
+      store: wrapped, ownerId: 'g2', now: () => clock.now,
+    }).sweepOnce();
+    expect(pass2.deleted).toBe(0);
+    expect(pass2.errors).toBeGreaterThanOrEqual(1);
+    store.close();
+  });
+
+  it('propagates abort while reading GC telemetry instead of returning healthy capacity', async () => {
+    const store = createTempStore({ now: 0 });
+    const controller = new AbortController();
+    const pendingStore = Object.assign(Object.create(store), {
+      readAuxiliaryState: () => new Promise(() => { /* never settles until aborted */ }),
+    }) as DurableCoordinationStore;
+
+    const summary = summarizeDurableSessions(pendingStore, { signal: controller.signal });
+    setTimeout(() => controller.abort(), 0);
+    await expect(summary).rejects.toBeTruthy();
     store.close();
   });
 });

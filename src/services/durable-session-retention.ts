@@ -4,6 +4,7 @@ import type {
   DurableJson,
   DurableSessionRecord,
   SessionLease,
+  SessionLeaseAcquisition,
 } from './durable-coordination.js';
 import { parseDurablePrimarySessionRecord } from './durable-session-primary.js';
 
@@ -462,9 +463,14 @@ function parseLastSweep(value: unknown): DurableSessionGcLastSweepSummary | unde
 }
 
 export async function readDurableSessionRetentionStatus(
-  store: Pick<DurableCoordinationStore, 'readAuxiliaryState' | 'deleteSession' | 'listSessions'>,
+  store: Pick<DurableCoordinationStore, 'readAuxiliaryState' | 'deleteSession' | 'listSessions' | 'readStoreTime'>,
 ): Promise<DurableSessionRetentionStatus> {
-  const supported = typeof store.listSessions === 'function' && typeof store.deleteSession === 'function';
+  // A safe GC needs all three capabilities: listing, CAS deletion, and an
+  // authoritative store clock for retention timing. Missing readStoreTime is a
+  // permanent capability gap (distinct from a transient clock read failure).
+  const supported = typeof store.listSessions === 'function'
+    && typeof store.deleteSession === 'function'
+    && typeof store.readStoreTime === 'function';
   let record;
   try {
     record = await store.readAuxiliaryState(DURABLE_SESSION_GC_STATE_KEY);
@@ -610,9 +616,33 @@ export function createDurableSessionRetentionGc(
     // (legacy provider without readStoreTime, or a transient read failure), fail
     // closed for real sweeps instead of trusting a local clock that may be ahead.
     // Dry-run is non-destructive and may preview with the local/injected clock.
+    const hasClockMethod = typeof input.store.readStoreTime === 'function';
     const storeClock = await readStoreClock();
     const decisionNow = storeClock ?? Math.floor(fallbackNow());
     if (!dryRun && storeClock === undefined) {
+      // Permanent capability gap (no readStoreTime at all): this store cannot time
+      // retention authoritatively, so report the GC as unsupported rather than as
+      // a healthy sweep that silently never deletes.
+      if (!hasClockMethod) {
+        return {
+          supported: false,
+          skippedReason: 'unsupported',
+          dryRun,
+          observedAt: decisionNow,
+          completedAt: decisionNow,
+          scannedRows: 0,
+          eligibleRows: 0,
+          deleted: 0,
+          deletedByCategory: { closed: 0, residualShadow: 0, quarantined: 0 },
+          skippedOccupied: 0,
+          skippedRefreshed: 0,
+          skippedConflict: 0,
+          errors: 0,
+          wrapped: false,
+        };
+      }
+      // Method exists but the read failed/returned invalid: transient. Fail closed
+      // for this pass; capability is still advertised and a later pass can run.
       input.onWarn?.('durable session GC skipped: store clock unavailable; refusing to delete against a local clock');
       return {
         supported: true,
@@ -661,8 +691,16 @@ export function createDurableSessionRetentionGc(
 
     async function ensureClusterLeaseValid(): Promise<boolean> {
       if (!clusterLeaseValid) return false;
-      const ts = await authoritativeNow();
-      if (clusterLease.leaseUntil - ts > Math.floor(leaseDurationMs / 2)) {
+      // Only trust the fast-path freshness arithmetic on the authoritative store
+      // clock. If that clock is unreadable, a behind local clock could make an
+      // expired/stolen lease look fresh and skip the server-side renew check; in
+      // that case renew authoritatively (the store fences owner+epoch and returns
+      // stale for a lease a competitor took over).
+      const storeTs = await readStoreClock();
+      if (
+        storeTs !== undefined
+        && clusterLease.leaseUntil - storeTs > Math.floor(leaseDurationMs / 2)
+      ) {
         return true;
       }
       try {
@@ -784,11 +822,20 @@ export function createDurableSessionRetentionGc(
           deleteAttempts += 1;
 
           // Acquire per-session lease before re-reading & deleting so active daemons/workers are never disturbed.
-          const keyLeaseResult = await input.store.acquireSessionLease({
-            sessionKey: row.sessionKey,
-            ownerId,
-            leaseDurationMs: keyLeaseDurationMs,
-          });
+          // A failure here is contained to this row: the cursor has already advanced past it, so a
+          // permanently failing row cannot reject the whole sweep and starve the rows behind it.
+          let keyLeaseResult: SessionLeaseAcquisition;
+          try {
+            keyLeaseResult = await input.store.acquireSessionLease({
+              sessionKey: row.sessionKey,
+              ownerId,
+              leaseDurationMs: keyLeaseDurationMs,
+            });
+          } catch (error) {
+            errors += 1;
+            input.onWarn?.(`durable session GC lease acquire failed for "${row.sessionKey}": ${error instanceof Error ? error.message : String(error)}`);
+            continue;
+          }
           if (keyLeaseResult.kind !== 'acquired') {
             skippedOccupied += 1;
             continue;
