@@ -31,7 +31,7 @@ import { prepareExecutionCapacityObservation, reconcileExecutionCapacityObserver
 import { recordSessionTurnReplies } from '../services/session-turns.js';
 import { recordGuidanceSteerSuccessor, recordLateGuidanceFailure, recordLateGuidanceFinal, recordSteeredGuidanceFailure, recordSteeredGuidanceFinal } from '../services/private-guidance.js';
 import { dutyStreamingCardSuppressed, isDutyOwnerTurn, isDutyTurn } from '../utils/duty-turn.js';
-import { forgetGroupJoinStatusReceipt, isGroupJoinStatusTurn, publishGroupJoinStatus, renderGroupJoinStatus, settleGroupJoinStatus } from './group-join-status-card.js';
+import { forgetGroupJoinStatusReceipt, isGroupJoinStatusTurn, publishGroupJoinStatus, reconcileClosedGroupJoinStatusCards, renderGroupJoinStatus, settleGroupJoinStatus } from './group-join-status-card.js';
 import { linkRecoveryOutcomeContinuation, observeRecoveryStarted } from './recovery-outcome.js';
 import { bridgePostText, finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
 import { canonicalPathNearest } from './cli-identity.js';
@@ -9113,8 +9113,12 @@ function restoredSessionsWithCliGone(sessions: readonly DaemonSession[]): Set<Da
  *  re-renders the card even under suppressRecoveryCard. For the rest the card
  *  header is read back from Lark, and only a card still claiming work is
  *  touched — PATCHed to a non-working status, or withdrawn once Lark's edit
- *  window has closed. No card is posted and nobody is mentioned. */
+ *  window has closed. Durable join intents without a message id may resume only
+ *  their own pre-authorized UUID publication. Nobody is mentioned. */
 export async function reconcileRestoredStreamingCardStatus(larkAppId: string): Promise<void> {
+  // Closed sessions never enter activeSessionsRegistry. Their durable intents
+  // are reconciled independently and retained until the terminal PATCH lands.
+  await reconcileClosedGroupJoinStatusCards(larkAppId);
   if (!activeSessionsRegistry) return;
   const candidates = [...new Set(activeSessionsRegistry.values())].filter(ds =>
     ds.larkAppId === larkAppId
@@ -9125,15 +9129,23 @@ export async function reconcileRestoredStreamingCardStatus(larkAppId: string): P
     && !isSessionTransferring(ds)
     && activeSessionsRegistry?.get(activeSessionKey(ds)) === ds
     && retainsLarkStreamingCardTransport(ds);
-  const ownsStreaming = (ds: DaemonSession, messageId: string): boolean =>
-    ownsWithoutWorker(ds) && ds.streamCardId === messageId && !ds.streamCardPending && !streamingStatusCardSuppressed(ds);
-  const ownsJoin = (ds: DaemonSession, messageId: string): boolean =>
-    ownsWithoutWorker(ds) && !ds.groupJoinStatusCard && !privateReplyEnabled(ds.session)
+  const ownsStreaming = (ds: DaemonSession, messageId: string): boolean => {
+    // Never let the old join receipt supply a DEFAULT turn for an unrelated
+    // regular card. Only an explicit regular-card turn can match the join turn.
+    const turnId = ds.currentTurnId ?? ds.pendingTurnId ?? ds.lastTurnTerminalTurnId
+      ?? ds.session.lastCliInputTurnId ?? ds.session.currentReplyTarget?.turnId;
+    return ownsWithoutWorker(ds) && ds.streamCardId === messageId && !ds.streamCardPending
+      && !(turnId !== undefined && isGroupJoinStatusTurn(ds, turnId))
+      && !streamingCardDisabled(ds, turnId);
+  };
+  const ownsJoin = (ds: DaemonSession, messageId: string | undefined): boolean =>
+    ownsWithoutWorker(ds) && !ds.groupJoinStatusCard
     && ds.session.pendingGroupJoinStatusCard?.messageId === messageId;
   const cliGone = restoredSessionsWithCliGone(candidates.filter(ds => {
     const streamId = ds.streamCardId;
-    const joinId = ds.session.pendingGroupJoinStatusCard?.messageId;
-    return (isRealStreamingCardId(streamId) && ownsStreaming(ds, streamId)) || (!!joinId && ownsJoin(ds, joinId));
+    const join = ds.session.pendingGroupJoinStatusCard;
+    return (isRealStreamingCardId(streamId) && ownsStreaming(ds, streamId))
+      || (!!join && ownsJoin(ds, join.messageId));
   }));
   const reconcileOne = async (ds: DaemonSession): Promise<void> => {
     if (!cliGone.has(ds)) return;
@@ -9141,9 +9153,18 @@ export async function reconcileRestoredStreamingCardStatus(larkAppId: string): P
     if (isRealStreamingCardId(streamId)) {
       await alignRestoredStatusCard(ds, streamId, 'streaming', () => ownsStreaming(ds, streamId));
     }
-    const joinId = ds.session.pendingGroupJoinStatusCard?.messageId;
-    if (joinId) {
-      await alignRestoredStatusCard(ds, joinId, 'join', () => ownsJoin(ds, joinId));
+    const join = ds.session.pendingGroupJoinStatusCard;
+    if (!join) return;
+    if (join.messageId) {
+      await alignRestoredStatusCard(ds, join.messageId, 'join', () => ownsJoin(ds, join.messageId));
+    } else if (ownsJoin(ds, undefined)) {
+      // The POST may have committed before its response was lost. Recover the
+      // original id with the persisted UUID, then apply the settled outcome.
+      const joinCard: NonNullable<DaemonSession['groupJoinStatusCard']> = { turnId: join.turnId };
+      ds.groupJoinStatusCard = joinCard;
+      await settleGroupJoinStatus(ds, join.turnId, join.outcome ?? 'incomplete', () =>
+        ownsWithoutWorker(ds) && ds.groupJoinStatusCard === joinCard
+        && ds.session.pendingGroupJoinStatusCard?.turnId === join.turnId);
     }
   };
   for (let offset = 0; offset < candidates.length; offset += RESTORED_CARD_STATUS_CONCURRENCY) {
@@ -36256,11 +36277,21 @@ function setupWorkerHandlers(
           }
         }
         const restoredJoin = ds.session.pendingGroupJoinStatusCard;
+        const restoredJoinId = restoredJoin?.messageId;
         if (restoredJoin && !ds.groupJoinStatusCard && prevStatus !== 'idle'
           && ds.lastScreenStatus === 'idle' && !ds.backgroundTaskCount && !hasUnsettledAcceptedInput(ds)) {
-          void alignRestoredStatusCard(ds, restoredJoin.messageId, 'join', () => ownsLifecycleMutation()
-            && !ds.groupJoinStatusCard && ds.session.pendingGroupJoinStatusCard?.messageId === restoredJoin.messageId
-            && !privateReplyEnabled(ds.session) && retainsLarkStreamingCardTransport(ds));
+          if (restoredJoinId) {
+            void alignRestoredStatusCard(ds, restoredJoinId, 'join', () => ownsLifecycleMutation()
+              && !ds.groupJoinStatusCard && ds.session.pendingGroupJoinStatusCard?.messageId === restoredJoinId
+              && retainsLarkStreamingCardTransport(ds));
+          } else {
+            // A reattached worker can settle an intent whose POST response was
+            // lost before restart. Recover its id with the persisted UUID too.
+            void settleGroupJoinStatus(ds, restoredJoin.turnId, restoredJoin.outcome ?? 'incomplete',
+              () => ownsLifecycleMutation()
+                && ds.session.pendingGroupJoinStatusCard?.turnId === restoredJoin.turnId
+                && retainsLarkStreamingCardTransport(ds));
+          }
         }
         ds.awaySummaryPending = msg.awaySummaryPending === true;
         // Worker observations, so stale frames carry facts as truly as live ones.
@@ -42868,11 +42899,19 @@ function setupWorkerHandlers(
       if (ds.groupJoinStatusCard) {
         void settleGroupJoinStatus(ds, ds.groupJoinStatusCard.turnId, 'incomplete');
       } else {
-        const joinId = ds.session.pendingGroupJoinStatusCard?.messageId;
-        if (joinId) void alignRestoredStatusCard(ds, joinId, 'join', () => !ds.worker
-          && ds.session.status === 'active' && !isSessionTransferring(ds)
-          && ds.session.pendingGroupJoinStatusCard?.messageId === joinId
-          && !privateReplyEnabled(ds.session) && retainsLarkStreamingCardTransport(ds));
+        const join = ds.session.pendingGroupJoinStatusCard;
+        if (join?.messageId) {
+          const joinId = join.messageId;
+          void alignRestoredStatusCard(ds, joinId, 'join', () => !ds.worker
+            && ds.session.status === 'active' && !isSessionTransferring(ds)
+            && ds.session.pendingGroupJoinStatusCard?.messageId === joinId
+            && retainsLarkStreamingCardTransport(ds));
+        } else if (join) {
+          void settleGroupJoinStatus(ds, join.turnId, join.outcome ?? 'incomplete', () => !ds.worker
+            && ds.session.status === 'active' && !isSessionTransferring(ds)
+            && ds.session.pendingGroupJoinStatusCard?.turnId === join.turnId
+            && retainsLarkStreamingCardTransport(ds));
+        }
       }
       void settleTurnReplyCards(ds).catch(error => logger.warn(`[${t}] reply-card disconnect: ${error.message}`));
       ds.lastThinkingUpdate = undefined;

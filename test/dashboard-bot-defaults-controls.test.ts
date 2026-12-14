@@ -540,6 +540,9 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
       act(() => input().props.onChange({ currentTarget: { value: body } }));
       await act(async () => { save(); });
       expect(putCardPref).toHaveBeenLastCalledWith({ groupJoinStatusCardBody: body });
+      // The inline body action owns this result; the generic prompt action area
+      // must not render a second copy in the non-flat layout.
+      expect(renderer.root.findAllByProps({ 'data-auto-start-status': '' })).toHaveLength(0);
     }
   });
 

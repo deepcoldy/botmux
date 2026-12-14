@@ -45,7 +45,7 @@ import {
   setActiveSessionsRegistry,
   streamingCardDisabled,
 } from '../src/core/worker-pool.js';
-import { publishGroupJoinStatus, settleGroupJoinStatus, settleGroupJoinStatusForTerminal } from '../src/core/group-join-status-card.js';
+import { isGroupJoinStatusTurn, publishGroupJoinStatus, settleGroupJoinStatus, settleGroupJoinStatusForTerminal } from '../src/core/group-join-status-card.js';
 import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { reconcileResumedStreamingCard } from '../src/core/resume-streaming-card.js';
 import { getBot, registerBot } from '../src/bot-registry.js';
@@ -356,7 +356,11 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
   });
 
   afterEach(() => {
-    for (const ds of activeSessionsCreated) ds.session.status = 'closed';
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+    for (const ds of activeSessionsCreated) {
+      clearTimeout(ds.groupJoinStatusCard?.retryTimer);
+      ds.session.status = 'closed';
+    }
     activeSessions.clear();
     setActiveSessionsRegistry(originalRegistry);
     sessionStore.init(APP, { owner: false });
@@ -442,14 +446,26 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
       await vi.waitFor(() => expect(sim.liveMessages()).toHaveLength(1));
     }
     const message = sim.liveMessages()[0];
-    expect(sessionStore.getSessionFresh(ds.session.sessionId)?.pendingGroupJoinStatusCard)
-      .toEqual(message ? { turnId, messageId: message.messageId } : undefined);
+    const pending = sessionStore.getSessionFresh(ds.session.sessionId)?.pendingGroupJoinStatusCard;
+    if (message) {
+      expect(pending).toMatchObject({
+        turnId, messageId: message.messageId, uuid: expect.stringMatching(FEISHU_UUID_PATTERN),
+      });
+    } else {
+      expect(pending).toBeUndefined();
+    }
     if (scenario === 'already completed' || scenario === 'failed update') {
       sim.nextPatchMode = () => scenario === 'failed update' ? '500_fail' : 'ok';
       await settleGroupJoinStatus(ds, turnId, 'completed');
       sim.nextPatchMode = () => 'ok';
-      expect(sessionStore.getSessionFresh(ds.session.sessionId)?.pendingGroupJoinStatusCard)
-        .toEqual(scenario === 'failed update' ? { turnId, messageId: message!.messageId, outcome: 'completed' } : undefined);
+      const afterTerminal = sessionStore.getSessionFresh(ds.session.sessionId)?.pendingGroupJoinStatusCard;
+      if (scenario === 'failed update') {
+        expect(afterTerminal).toMatchObject({
+          turnId, messageId: message!.messageId, outcome: 'completed', uuid: expect.stringMatching(FEISHU_UUID_PATTERN),
+        });
+      } else {
+        expect(afterTerminal).toBeUndefined();
+      }
     }
     const stored = sessionStore.getSessionFresh(ds.session.sessionId)!;
     const restored = { ...ds, session: stored, worker: null, currentTurnId: undefined,
@@ -471,6 +487,181 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     await vi.waitFor(() => expect(sessionStore.getSessionFresh(ds.session.sessionId)?.pendingGroupJoinStatusCard).toBeUndefined());
     expect(sim.wireAttempts).toHaveLength(message ? 1 : 0);
     expect(sim.patches).toEqual(result ? [{ messageId: message!.messageId, content: expect.stringMatching(result) }] : []);
+  });
+
+  it.each(['chat', 'reply'] as const)('persists a stable UUID before the first %s POST and reconciles commit-unknown', async route => {
+    const ds = makeDs(route === 'chat' ? { scope: 'chat', rootMessageId: CHAT } : { scope: 'thread' });
+    const turnId = route === 'chat' ? 'join_commit_unknown' : ROOT;
+    ds.groupJoinStatusCard = { turnId };
+    ds.currentTurnId = turnId;
+    let attempts = 0;
+    sim.nextPostMode = uuid => {
+      // This runs before Feishu commits either attempt: the durable intent must
+      // already exist and name the exact wire UUID being attempted.
+      expect(sessionStore.getSessionFresh(ds.session.sessionId)?.pendingGroupJoinStatusCard)
+        .toMatchObject({ turnId, uuid });
+      attempts += 1;
+      return attempts === 1 ? '500_commit' : 'ok';
+    };
+    publishGroupJoinStatus(ds, turnId);
+    await vi.waitFor(() => expect(sim.liveMessages()).toHaveLength(1));
+    const messageId = sim.liveMessages()[0]!.messageId;
+    await vi.waitFor(() => expect(ds.session.pendingGroupJoinStatusCard?.messageId).toBe(messageId));
+    expect(sim.wireAttempts).toHaveLength(2);
+    expect(sim.wireAttempts.map(attempt => attempt.uuid)).toEqual([
+      sim.wireAttempts[0]!.uuid, sim.wireAttempts[0]!.uuid,
+    ]);
+    expect(sim.wireAttempts.map(attempt => attempt.endpoint)).toEqual([
+      route === 'chat' ? 'create' : 'reply', route === 'chat' ? 'create' : 'reply',
+    ]);
+
+    await settleGroupJoinStatus(ds, turnId, 'completed');
+    expect(sim.patches).toEqual([{ messageId, content: expect.stringMatching(/已完成|Completed/) }]);
+    expect(ds.session.pendingGroupJoinStatusCard).toBeUndefined();
+  });
+
+  it('recovers a fully unresolved commit-unknown after restart with the same UUID and outcome', async () => {
+    const ds = makeDs({ scope: 'thread' });
+    const turnId = ROOT;
+    ds.groupJoinStatusCard = { turnId };
+    ds.currentTurnId = turnId;
+    sim.nextPostMode = () => '500_commit';
+    publishGroupJoinStatus(ds, turnId);
+    const settling = settleGroupJoinStatus(ds, turnId, 'completed');
+    await settling;
+    expect(sim.wireAttempts).toHaveLength(2);
+    const pending = sessionStore.getSessionFresh(ds.session.sessionId)?.pendingGroupJoinStatusCard;
+    expect(pending).toMatchObject({ turnId, outcome: 'completed', uuid: expect.stringMatching(FEISHU_UUID_PATTERN) });
+    expect(pending?.messageId).toBeUndefined();
+    const stableUuid = pending!.uuid!;
+    expect(sim.liveMessages()[0]?.content).toMatch(/进行中|In progress/);
+
+    sim.nextPostMode = () => 'ok';
+    const stored = sessionStore.getSessionFresh(ds.session.sessionId)!;
+    const restored = { ...ds, session: stored, worker: null, currentTurnId: undefined,
+      groupJoinStatusCard: undefined, suppressRecoveryCard: true } as DaemonSession;
+    activeSessions.clear();
+    activeSessions.set(activeSessionKey(restored), restored);
+    await reconcileRestoredStreamingCardStatus(APP);
+
+    expect(sim.wireAttempts).toHaveLength(3);
+    expect(sim.wireAttempts.every(attempt => attempt.uuid === stableUuid)).toBe(true);
+    const messageId = sim.liveMessages()[0]!.messageId;
+    expect(sim.patches).toEqual([{ messageId, content: expect.stringMatching(/已完成|Completed/) }]);
+    expect(sessionStore.getSessionFresh(ds.session.sessionId)?.pendingGroupJoinStatusCard).toBeUndefined();
+  });
+
+  it.each(['idle', 'worker exit'] as const)('recovers a missing messageId after worker reattach via %s', async trigger => {
+    const ds = makeDs({ scope: 'thread' });
+    const turnId = ROOT;
+    ds.groupJoinStatusCard = { turnId };
+    ds.currentTurnId = turnId;
+    sim.nextPostMode = () => '500_commit';
+    publishGroupJoinStatus(ds, turnId);
+    await settleGroupJoinStatus(ds, turnId, 'completed');
+    expect(sim.wireAttempts).toHaveLength(2);
+    const stableUuid = ds.session.pendingGroupJoinStatusCard!.uuid!;
+    expect(ds.session.pendingGroupJoinStatusCard).toMatchObject({ outcome: 'completed' });
+
+    // Simulate a process restart, not two live daemons sharing the same intent.
+    clearTimeout(ds.groupJoinStatusCard?.retryTimer);
+    sim.nextPostMode = () => 'ok';
+    const stored = sessionStore.getSessionFresh(ds.session.sessionId)!;
+    const restored = { ...ds, session: stored, worker: null, currentTurnId: undefined,
+      groupJoinStatusCard: undefined, suppressRecoveryCard: true } as DaemonSession;
+    activeSessions.clear();
+    activeSessions.set(activeSessionKey(restored), restored);
+    const worker = createFakeWorker();
+    restored.worker = worker as any;
+    setupWorkerHandlers(restored, worker as any, undefined, 1);
+    worker.emit('message', { type: 'ready', port: 9120, token: 'tok' });
+    if (trigger === 'idle') {
+      worker.emit('message', { type: 'screen_update', content: 'idle', status: 'idle' });
+    } else {
+      worker.killed = true;
+      worker.emit('exit', 1, null);
+    }
+    await vi.waitFor(() => expect(sim.patches).toHaveLength(1));
+    expect(sim.wireAttempts).toHaveLength(3);
+    expect(sim.wireAttempts.every(attempt => attempt.uuid === stableUuid)).toBe(true);
+    expect(sim.patches[0]).toMatchObject({ content: expect.stringMatching(/已完成|Completed/) });
+    expect(sessionStore.getSessionFresh(ds.session.sessionId)?.pendingGroupJoinStatusCard).toBeUndefined();
+  });
+
+  it('keeps join-turn terminal suppression after restored idle alignment clears the receipt', async () => {
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const turnId = 'join_restored_terminal';
+    ds.groupJoinStatusCard = { turnId };
+    ds.currentTurnId = turnId;
+    beginReplyTargetTurn(ds, undefined, turnId, undefined, { synthetic: true });
+    publishGroupJoinStatus(ds, turnId);
+    await vi.waitFor(() => expect(sim.liveMessages()).toHaveLength(1));
+    sessionStore.updateSession(ds.session);
+
+    const stored = sessionStore.getSessionFresh(ds.session.sessionId)!;
+    const restored = { ...ds, session: stored, worker: null, currentTurnId: undefined,
+      groupJoinStatusCard: undefined, suppressRecoveryCard: true } as DaemonSession;
+    activeSessions.clear();
+    activeSessions.set(activeSessionKey(restored), restored);
+    const worker = createFakeWorker();
+    restored.worker = worker as any;
+    setupWorkerHandlers(restored, worker as any, undefined, 1);
+    worker.emit('message', { type: 'ready', port: 9120, token: 'tok' });
+    worker.emit('message', { type: 'screen_update', content: 'idle', status: 'idle' });
+    await vi.waitFor(() => expect(sim.patches).toHaveLength(1));
+    await vi.waitFor(() => expect(restored.session.pendingGroupJoinStatusCard).toBeUndefined());
+    expect(restored.groupJoinStatusCard).toMatchObject({ turnId, settled: true });
+    expect(isGroupJoinStatusTurn(restored, turnId)).toBe(true);
+
+    worker.emit('message', { type: 'turn_terminal', sessionId: restored.session.sessionId,
+      turnId, status: 'completed' });
+    await flush();
+    expect(sim.wireAttempts).toHaveLength(1);
+  });
+
+  it('restores a later regular streaming card alongside an unresolved old join receipt', async () => {
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const worker = createFakeWorker();
+    ds.worker = worker as any;
+    setupWorkerHandlers(ds, worker as any, undefined, 1);
+    const joinTurn = 'join_old_receipt';
+    ds.groupJoinStatusCard = { turnId: joinTurn };
+    ds.currentTurnId = joinTurn;
+    ds.streamCardPending = true;
+    ds.streamCardPendingTurnId = joinTurn;
+    beginReplyTargetTurn(ds, undefined, joinTurn, undefined, { synthetic: true });
+    publishGroupJoinStatus(ds, joinTurn);
+    await vi.waitFor(() => expect(sim.liveMessages()).toHaveLength(1));
+    const joinMessageId = sim.liveMessages()[0]!.messageId;
+    sim.nextPatchMode = () => '500_fail';
+    await settleGroupJoinStatus(ds, joinTurn, 'completed');
+    sim.nextPatchMode = () => 'ok';
+    expect(ds.session.pendingGroupJoinStatusCard?.outcome).toBe('completed');
+
+    const nextTurn = 'om_regular_after_join';
+    ds.currentTurnId = nextTurn;
+    ds.streamCardPending = true;
+    ds.streamCardPendingTurnId = nextTurn;
+    ds.streamCardTurnGeneration = 2;
+    beginReplyTargetTurn(ds, undefined, nextTurn, undefined, { synthetic: true });
+    expect(await postTurnStartingCard(ds, sessionReply, nextTurn)).toBe(true);
+    const regularMessageId = ds.streamCardId!;
+    expect(regularMessageId).not.toBe(joinMessageId);
+    ds.session.lastCliInputTurnId = nextTurn;
+    sessionStore.updateSession(ds.session);
+
+    const stored = sessionStore.getSessionFresh(ds.session.sessionId)!;
+    expect(stored.lastCliInputTurnId).toBe(nextTurn);
+    const restored = { ...ds, session: stored, worker: null, currentTurnId: undefined,
+      groupJoinStatusCard: undefined, suppressRecoveryCard: true } as DaemonSession;
+    activeSessions.clear();
+    activeSessions.set(activeSessionKey(restored), restored);
+    await reconcileRestoredStreamingCardStatus(APP);
+    expect(sim.patches).toEqual(expect.arrayContaining([
+      { messageId: joinMessageId, content: expect.stringMatching(/已完成|Completed/) },
+      { messageId: regularMessageId, content: expect.stringMatching(/等待输入|Idle/) },
+    ]));
+    expect(sim.patches).toHaveLength(2);
   });
 
   it('updates the restored join card if a new turn arrives during the provider read', async () => {
@@ -511,6 +702,79 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     expect(sim.patches[0].content).toContain('Original welcome message');
     expect(sim.patches[0].content).not.toContain('New welcome message');
     expect(sim.wireAttempts).toHaveLength(1);
+  });
+
+  it.each([false, true])('recovers a closed join card after terminal PATCH failure (late receipt=%s)', async lateReceipt => {
+    vi.useFakeTimers();
+    try {
+      const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+      const worker = createFakeWorker();
+      ds.worker = worker as any;
+      setupWorkerHandlers(ds, worker as any, undefined, 1);
+      const turnId = 'join_close_patch_failure';
+      ds.groupJoinStatusCard = { turnId };
+      ds.currentTurnId = turnId;
+      const { promise, resolve } = Promise.withResolvers<void>();
+      mocks.create.mockImplementationOnce(async req => {
+        const result = await sim.handlePost('create', req.data.receive_id, req.data);
+        if (lateReceipt) await promise;
+        return result;
+      });
+      publishGroupJoinStatus(ds, turnId);
+      await vi.advanceTimersByTimeAsync(0);
+      const messageId = sim.liveMessages()[0]!.messageId;
+      expect(ds.session.pendingGroupJoinStatusCard?.messageId).toBe(lateReceipt ? undefined : messageId);
+
+      sim.nextPatchMode = () => '500_fail';
+      await closeSession(ds.session.sessionId, { explicitClose: true, userClosed: true, awaitWorkerExit: false });
+      worker.killed = true;
+      worker.emit('exit', null, 'SIGTERM');
+      resolve();
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      expect(sim.byId.get(messageId)?.content).toMatch(/进行中|In progress/);
+      expect(sessionStore.getSessionFresh(ds.session.sessionId)).toMatchObject({
+        status: 'closed',
+        pendingGroupJoinStatusCard: { turnId, messageId, outcome: 'incomplete' },
+      });
+
+      // No active-session object is registered for this closed row. Recovery is
+      // driven solely by the durable store after the provider is healthy again.
+      activeSessions.clear();
+      sim.nextPatchMode = () => 'ok';
+      await reconcileRestoredStreamingCardStatus(APP);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sim.patches).toEqual([{ messageId, content: expect.stringMatching(/未完成|Incomplete/) }]);
+      expect(sessionStore.getSessionFresh(ds.session.sessionId)?.pendingGroupJoinStatusCard).toBeUndefined();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([false, true])('settles an already-public join card after switching to private replies (first PATCH fails=%s)', async firstPatchFails => {
+    const ds = makeDs({ scope: 'thread' });
+    const turnId = ROOT;
+    ds.groupJoinStatusCard = { turnId };
+    ds.currentTurnId = turnId;
+    publishGroupJoinStatus(ds, turnId);
+    await vi.waitFor(() => expect(sim.liveMessages()).toHaveLength(1));
+    const messageId = sim.liveMessages()[0]!.messageId;
+    const { writeRoleReplyPrivately } = await import('../src/core/role-resolver.js');
+    writeRoleReplyPrivately(APP, CHAT, true);
+    if (firstPatchFails) sim.nextPatchMode = () => '500_fail';
+
+    await settleGroupJoinStatus(ds, turnId, 'completed');
+    if (firstPatchFails) {
+      expect(mocks.patch).toHaveBeenCalledOnce();
+      expect(sessionStore.getSessionFresh(ds.session.sessionId)?.pendingGroupJoinStatusCard)
+        .toMatchObject({ turnId, messageId, outcome: 'completed' });
+      sim.nextPatchMode = () => 'ok';
+      const stored = sessionStore.getSessionFresh(ds.session.sessionId)!;
+      const restored = { ...ds, session: stored, worker: null, currentTurnId: undefined,
+        groupJoinStatusCard: undefined, suppressRecoveryCard: true } as DaemonSession;
+      activeSessions.clear();
+      activeSessions.set(activeSessionKey(restored), restored);
+      await reconcileRestoredStreamingCardStatus(APP);
+    }
+    expect(sim.patches).toEqual([{ messageId, content: expect.stringMatching(/已完成|Completed/) }]);
+    expect(sessionStore.getSessionFresh(ds.session.sessionId)?.pendingGroupJoinStatusCard).toBeUndefined();
   });
 
   it.each([false, true])('marks the join card incomplete on explicit close (late receipt=%s)', async lateReceipt => {
@@ -572,6 +836,158 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     expect(sim.patches).toEqual([{ messageId: sim.liveMessages()[0].messageId, content: expect.stringMatching(/未完成|Incomplete/) }]);
     await settleGroupJoinStatus(ds, turnId, 'completed');
     expect(sim.patches).toHaveLength(1);
+  });
+
+  it('retains the first in-memory completed outcome when its SQLite write and PATCH fail before worker exit', async () => {
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const turnId = 'join_outcome_write_failure';
+    const worker = createFakeWorker();
+    ds.worker = worker as any;
+    ds.groupJoinStatusCard = { turnId };
+    ds.currentTurnId = turnId;
+    setupWorkerHandlers(ds, worker as any, undefined, 1);
+    worker.emit('message', { type: 'ready', port: 9120, token: 'tok', turnId });
+    publishGroupJoinStatus(ds, turnId);
+    await vi.waitFor(() => expect(ds.session.pendingGroupJoinStatusCard?.messageId).toBe(sim.liveMessages()[0]?.messageId));
+    let injected = 0;
+    sessionStore.__testOnly_setBeforeRowPersist(sessionId => {
+      if (sessionId === ds.session.sessionId && ds.session.pendingGroupJoinStatusCard?.outcome === 'completed' && injected === 0) {
+        injected += 1;
+        throw new Error('injected SQLITE_IOERR on completed outcome');
+      }
+    });
+    sim.nextPatchMode = () => '500_fail';
+
+    await settleGroupJoinStatus(ds, turnId, 'completed');
+    expect(injected).toBe(1);
+    // Without a durable outcome the daemon does not attempt a terminal PATCH.
+    expect(mocks.patch).not.toHaveBeenCalled();
+    worker.killed = true;
+    worker.emit('exit', 1, null);
+    await flush();
+    expect(sessionStore.getSessionFresh(ds.session.sessionId)?.pendingGroupJoinStatusCard)
+      .toMatchObject({ turnId, outcome: 'completed' });
+
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+    sim.nextPatchMode = () => 'ok';
+    const stored = sessionStore.getSessionFresh(ds.session.sessionId)!;
+    const restored = { ...ds, session: stored, worker: null, currentTurnId: undefined,
+      groupJoinStatusCard: undefined, suppressRecoveryCard: true } as DaemonSession;
+    activeSessions.clear();
+    activeSessions.set(activeSessionKey(restored), restored);
+    await reconcileRestoredStreamingCardStatus(APP);
+    expect(sim.patches).toEqual([{
+      messageId: sim.liveMessages()[0]!.messageId, content: expect.stringMatching(/已完成|Completed/),
+    }]);
+  });
+
+  it('does not let worker exit downgrade a persisted completed outcome after PATCH failure', async () => {
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const turnId = 'join_completed_before_exit';
+    const worker = createFakeWorker();
+    ds.worker = worker as any;
+    ds.groupJoinStatusCard = { turnId };
+    ds.currentTurnId = turnId;
+    setupWorkerHandlers(ds, worker as any, undefined, 1);
+    worker.emit('message', { type: 'ready', port: 9120, token: 'tok', turnId });
+    publishGroupJoinStatus(ds, turnId);
+    await vi.waitFor(() => expect(sim.liveMessages()).toHaveLength(1));
+    const messageId = sim.liveMessages()[0]!.messageId;
+
+    sim.nextPatchMode = () => '500_fail';
+    await settleGroupJoinStatus(ds, turnId, 'completed');
+    worker.killed = true;
+    worker.emit('exit', 1, null);
+    await flush();
+    expect(sessionStore.getSessionFresh(ds.session.sessionId)?.pendingGroupJoinStatusCard)
+      .toMatchObject({ turnId, messageId, outcome: 'completed' });
+
+    sim.nextPatchMode = () => 'ok';
+    const stored = sessionStore.getSessionFresh(ds.session.sessionId)!;
+    const restored = { ...ds, session: stored, worker: null, currentTurnId: undefined,
+      groupJoinStatusCard: undefined, suppressRecoveryCard: true } as DaemonSession;
+    activeSessions.clear();
+    activeSessions.set(activeSessionKey(restored), restored);
+    await reconcileRestoredStreamingCardStatus(APP);
+    expect(sim.patches).toEqual([{ messageId, content: expect.stringMatching(/已完成|Completed/) }]);
+  });
+
+  it('clears a confirmed terminal intent even when persisting its messageId failed', async () => {
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const turnId = 'join_message_id_write_failure';
+    ds.groupJoinStatusCard = { turnId };
+    ds.currentTurnId = turnId;
+    publishGroupJoinStatus(ds, turnId);
+    let injected = 0;
+    sessionStore.__testOnly_setBeforeRowPersist(sessionId => {
+      if (sessionId === ds.session.sessionId && ds.session.pendingGroupJoinStatusCard?.messageId && injected === 0) {
+        injected += 1;
+        throw new Error('injected SQLITE_IOERR on messageId');
+      }
+    });
+
+    await settleGroupJoinStatus(ds, turnId, 'completed');
+    expect(injected).toBe(1);
+    expect(sim.wireAttempts).toHaveLength(1);
+    expect(sim.patches).toHaveLength(1);
+    expect(sessionStore.getSessionFresh(ds.session.sessionId)?.pendingGroupJoinStatusCard).toBeUndefined();
+
+    await reconcileRestoredStreamingCardStatus(APP);
+    expect(sim.wireAttempts).toHaveLength(1);
+    expect(sim.patches).toHaveLength(1);
+  });
+
+  it.each(['active', 'closed'] as const)('autonomously retries a transient terminal PATCH for %s sessions', async lifecycle => {
+    vi.useFakeTimers();
+    try {
+      const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+      const turnId = `join_autonomous_${lifecycle}`;
+      ds.groupJoinStatusCard = { turnId };
+      ds.currentTurnId = turnId;
+      publishGroupJoinStatus(ds, turnId);
+      await vi.advanceTimersByTimeAsync(0);
+      const messageId = sim.liveMessages()[0]!.messageId;
+      let patchAttempts = 0;
+      sim.nextPatchMode = () => ++patchAttempts === 1 ? '500_fail' : 'ok';
+
+      if (lifecycle === 'active') {
+        await settleGroupJoinStatus(ds, turnId, 'completed');
+      } else {
+        await closeSession(ds.session.sessionId, { explicitClose: true, userClosed: true, awaitWorkerExit: false });
+      }
+      expect(mocks.patch).toHaveBeenCalledOnce();
+      expect(sessionStore.getSessionFresh(ds.session.sessionId)?.pendingGroupJoinStatusCard).toMatchObject({
+        turnId, messageId, outcome: lifecycle === 'active' ? 'completed' : 'incomplete',
+      });
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(mocks.patch).toHaveBeenCalledTimes(2);
+      expect(sim.patches).toEqual([{
+        messageId, content: expect.stringMatching(lifecycle === 'active' ? /已完成|Completed/ : /未完成|Incomplete/),
+      }]);
+      expect(sessionStore.getSessionFresh(ds.session.sessionId)?.pendingGroupJoinStatusCard).toBeUndefined();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('releases a failed PATCH settlement so a live lifecycle retry can confirm it', async () => {
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const turnId = 'join_live_patch_retry';
+    ds.groupJoinStatusCard = { turnId };
+    ds.currentTurnId = turnId;
+    publishGroupJoinStatus(ds, turnId);
+    await vi.waitFor(() => expect(sim.liveMessages()).toHaveLength(1));
+    const messageId = sim.liveMessages()[0]!.messageId;
+
+    sim.nextPatchMode = () => '500_fail';
+    await settleGroupJoinStatus(ds, turnId, 'completed');
+    expect(ds.groupJoinStatusCard?.settled).toBeUndefined();
+    expect(ds.session.pendingGroupJoinStatusCard).toMatchObject({ messageId, outcome: 'completed' });
+
+    sim.nextPatchMode = () => 'ok';
+    await settleGroupJoinStatus(ds, turnId, 'completed');
+    expect(sim.patches).toEqual([{ messageId, content: expect.stringMatching(/已完成|Completed/) }]);
+    expect(ds.groupJoinStatusCard?.settled).toBe(true);
+    expect(ds.session.pendingGroupJoinStatusCard).toBeUndefined();
   });
 
   it('terminal gate settles the join card only for the current generation and maps non-completed to incomplete', async () => {

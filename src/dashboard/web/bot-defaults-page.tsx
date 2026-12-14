@@ -8566,7 +8566,7 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
           {tr('botDefaults.autoStartJoinSeedReset')}
         </button>
       ) : null}
-      {statusKey === 'excluded' || statusKey?.startsWith('joincmd') || (props.flat && !['prompt', 'seed', 'seedreset'].includes(statusKey ?? '')) ? null : <StatusSpan status={status} attr={{ 'data-auto-start-status': '' }} />}
+      {statusKey === 'joinStatusCardBody' || statusKey === 'excluded' || statusKey?.startsWith('joincmd') || (props.flat && !['prompt', 'seed', 'seedreset'].includes(statusKey ?? '')) ? null : <StatusSpan status={status} attr={{ 'data-auto-start-status': '' }} />}
     </div>
   </>;
   const command = <>

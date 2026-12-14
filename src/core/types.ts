@@ -489,7 +489,16 @@ export interface DaemonSession {
   pendingGroupJoinContext?: GroupJoinContext;
   groupJoinStatusCard?: {
     turnId: string;
+    /** Durable intent identity, used to fence retries and receipt cleanup. */
+    uuid?: string;
+    /** First observed terminal outcome; retained even if its SQLite write fails. */
+    outcome?: 'completed' | 'incomplete';
     delivery?: Promise<string | undefined>;
+    /** The terminal PATCH is currently in flight; a failure releases this. */
+    settlement?: Promise<void>;
+    retryTimer?: ReturnType<typeof setTimeout>;
+    retryAttempts?: number;
+    /** Set only after a confirmed terminal write, or to veto pre-publication. */
     settled?: true;
   };
   /** Exact host-signed caller paired with pendingGroupJoinContext while repo or
