@@ -272,6 +272,7 @@ Claude Code 会话的实时卡上可以加最多 4 个按钮，每个按钮点�
 |------|------|------|
 | `replyFooterEnabled` | 页脚总开关；关掉时整个页脚隐藏，子项设置保留 | 开 |
 | `replyFooterBrand` | 品牌签名（文案可用 `brandLabel` 自定义） | 开 |
+| `replyFooterConsole` | 平台控制台链接；仅宿主机开启远程访问并绑定中心平台、且显示品牌签名时出现，关闭后只隐藏该链接 | 开 |
 | `replyFooterModel` | 模型名、思考强度、后端规格 | 开 |
 | `replyFooterUsage` | 用量信息 | 开 |
 | `replyFooterRecipients` | 收件人及 @ 通知；关掉后页脚不再 @，正文里显式写的 @ 不受影响 | 开 |

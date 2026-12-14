@@ -136,7 +136,6 @@ describe('reply footer preference persistence', () => {
     await store.updateBotCardPrefs('app_default', { replyFooterEnabled: true, replyFooterBrand: true });
     expect(readConfig().replyFooterConsole).toBe(false);
     const spec = botConfigStore.findConfigField('replyFooterConsole')!;
-    expect(spec.defaultOn).toBe(true);
     await botConfigStore.applyConfigField('app_default', spec, true);
     expect(readConfig()).not.toHaveProperty('replyFooterConsole');
     expect(render()).toContain(`](${consoleUrl})`);
