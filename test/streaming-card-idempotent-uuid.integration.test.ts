@@ -969,6 +969,33 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     } finally { vi.useRealTimers(); }
   });
 
+  it('startup closed-session scan recovers a lingering join receipt whose close PATCH never confirmed', async () => {
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const turnId = 'join_closed_scan_probe';
+    ds.groupJoinStatusCard = { turnId };
+    ds.currentTurnId = turnId;
+    publishGroupJoinStatus(ds, turnId);
+    await vi.waitFor(() => expect(sim.liveMessages()).toHaveLength(1));
+    const messageId = sim.liveMessages()[0]!.messageId;
+    // Close-time terminal PATCH failed: persist a closed session + receipt and
+    // drop the in-memory card. Closed sessions are absent from the active
+    // registry, so only reconcileClosedGroupJoinStatusCards can recover them.
+    ds.session.status = 'closed';
+    ds.session.closedAt = new Date().toISOString();
+    ds.session.pendingGroupJoinStatusCard = {
+      turnId, messageId, uuid: ds.groupJoinStatusCard!.uuid, outcome: 'incomplete',
+    };
+    sessionStore.updateSession(ds.session);
+    ds.groupJoinStatusCard = undefined;
+    activeSessions.clear();
+
+    await reconcileRestoredStreamingCardStatus(APP);
+    await vi.waitFor(() => expect(sim.patches).toEqual([
+      { messageId, content: expect.stringMatching(/未完成|Incomplete/) },
+    ]));
+    expect(sessionStore.getSessionFresh(ds.session.sessionId)?.pendingGroupJoinStatusCard).toBeUndefined();
+  });
+
   it('releases a failed PATCH settlement so a live lifecycle retry can confirm it', async () => {
     const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
     const turnId = 'join_live_patch_retry';
