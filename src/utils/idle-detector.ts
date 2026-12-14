@@ -703,6 +703,12 @@ export class IdleDetector {
     // Still working/blocked at the write: the predecessor's own terminal is
     // yet to come. Arm the persistent pending-predecessor hold; folded stays
     // false until the first terminal is folded in observeProgramStatus.
+    // A defer-less type-ahead write inherits an already-armed hold rather than
+    // clearing it; the original write's defer still guards the predecessor.
+    if (!defer && this.predecessorHold) {
+      this.rootDoneAvailableForWrite = false;
+      return;
+    }
     this.clearPredecessorHoldTimer();
     const hold = defer && this.programStatusAuthority
       && this.lastRootReport !== undefined

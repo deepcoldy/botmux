@@ -28,7 +28,7 @@ function makeCli(): CliAdapter {
 
 describe('IdleDetector program status', () => {
   beforeEach(() => { vi.useFakeTimers(); });
-  afterEach(() => { vi.useRealTimers(); });
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); });
 
   it('keeps heuristics until the first accepted report', () => {
     const detector = new IdleDetector(makeCli());
@@ -403,6 +403,21 @@ describe('IdleDetector program status', () => {
     detector.dispose();
   });
 
+  it('keeps the armed hold when a later defer-less write follows', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    const defer = vi.fn(() => true);
+    detector.noteClaudePtyWrite(defer);
+    detector.noteClaudePtyWrite();
+    detector.observeProgramStatus({ state: 'done', msg: 'Predecessor' });
+    expect(defer).toHaveBeenCalledOnce();
+    expect(idle).not.toHaveBeenCalled();
+    detector.dispose();
+  });
+
   it('keeps the hold when defer re-arms a fresh predecessor guard re-entrantly', () => {
     const detector = new IdleDetector(makeCli());
     const idle = vi.fn();
@@ -493,6 +508,7 @@ describe('IdleDetector program status', () => {
   });
 
   it('watchdog releases a folded hold and re-drives the terminal after the bound', () => {
+    vi.stubEnv('BOTMUX_TEST_PREDECESSOR_HOLD_MS', '1000');
     const detector = new IdleDetector(makeCli());
     const idle = vi.fn();
     detector.onIdle(idle);
@@ -501,12 +517,13 @@ describe('IdleDetector program status', () => {
     detector.noteClaudePtyWrite(() => true);
     detector.observeProgramStatus({ state: 'done', msg: 'A' });
     expect(idle).not.toHaveBeenCalled();
-    vi.advanceTimersByTime(60_000);
+    vi.advanceTimersByTime(1000);
     expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
     detector.dispose();
   });
 
   it('watchdog clears the hold while busy so a later child closure publishes', () => {
+    vi.stubEnv('BOTMUX_TEST_PREDECESSOR_HOLD_MS', '1000');
     const detector = new IdleDetector(makeCli());
     const idle = vi.fn();
     detector.onIdle(idle);
@@ -516,7 +533,7 @@ describe('IdleDetector program status', () => {
     detector.observeProgramStatus({ state: 'working', id: 'agent/1' });
     detector.observeProgramStatus({ state: 'done', msg: 'A root' });
     expect(idle).not.toHaveBeenCalled();
-    vi.advanceTimersByTime(60_000);
+    vi.advanceTimersByTime(1000);
     // Watchdog fires while the child is still busy: no publish, hold released.
     expect(idle).not.toHaveBeenCalled();
     detector.observeProgramStatus({ state: 'done', id: 'agent/1' });
