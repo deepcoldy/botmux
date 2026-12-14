@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import type {
   DeleteSessionResult,
   DurableCoordinationStore,
@@ -33,12 +34,27 @@ export const DURABLE_SESSION_GC_MAX_DELETES_DEFAULT = 128;
 export const DURABLE_SESSION_GC_HIGH_WATER_MAX_DELETES_DEFAULT = 512;
 export const DURABLE_SESSION_GC_PAGE_LIMIT_DEFAULT = 250;
 export const DURABLE_SESSION_GC_MAX_PAGES_DEFAULT = 64;
-export const DURABLE_SESSION_GC_MAX_ADVANCING_PASSES = 4;
 export const DURABLE_SESSION_GC_STOP_DRAIN_MS = 5_000;
 
 const MAX_CAPACITY_SAMPLES = 12;
 const MIN_GROWTH_WINDOW_MS = 60_000;
-const DAY_MS = 24 * 60 * 60_000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Builds the cluster-lease owner identity for one Dashboard boot.
+ *
+ * `replicaId` + `pid` are NOT enough: on container restart the same replica id and
+ * PID 1 can recur, and the lease store reuses the epoch for an identical ownerId
+ * while the old lease is still valid, so two overlapping boots would share a
+ * fencing epoch. A fresh random nonce per process makes every boot a distinct
+ * owner; an overlapping boot then observes `occupied` until the old lease expires.
+ */
+export function createDurableSessionRetentionOwnerId(
+  replicaId: string,
+  pid: number | string = process.pid,
+): string {
+  return `session-retention-dashboard:${replicaId}:${pid}:${randomBytes(12).toString('hex')}`;
+}
 
 export type DurableSessionRowCategory = 'active' | 'closed' | 'residual_shadow' | 'quarantined';
 export type DurableSessionCapacityAlertLevel = 'ok' | 'warning' | 'critical';
@@ -114,7 +130,6 @@ export interface DurableSessionGcCheckpointState {
   version: typeof DURABLE_SESSION_GC_STATE_VERSION;
   type: typeof DURABLE_SESSION_GC_STATE_TYPE;
   afterSessionKey: string | null;
-  nonWrapPasses: number;
   updatedAt: number;
   lastSweep?: DurableSessionGcLastSweepSummary;
   samples: DurableSessionCapacitySample[];
@@ -377,7 +392,6 @@ function parseCheckpointState(value: unknown): DurableSessionGcCheckpointState |
     : typeof raw.afterSessionKey === 'string' && raw.afterSessionKey.length > 0
       ? raw.afterSessionKey
       : null;
-  const nonWrapPasses = safeNonNegativeInt(raw.nonWrapPasses) ?? 0;
   const updatedAt = safeNonNegativeInt(raw.updatedAt) ?? 0;
   const samples: DurableSessionCapacitySample[] = [];
   if (Array.isArray(raw.samples)) {
@@ -396,7 +410,6 @@ function parseCheckpointState(value: unknown): DurableSessionGcCheckpointState |
     version: DURABLE_SESSION_GC_STATE_VERSION,
     type: DURABLE_SESSION_GC_STATE_TYPE,
     afterSessionKey,
-    nonWrapPasses,
     updatedAt,
     ...(lastSweep ? { lastSweep } : {}),
     samples: samples.slice(-MAX_CAPACITY_SAMPLES),
@@ -515,7 +528,6 @@ export interface CreateDurableSessionRetentionGcInput {
   criticalRatio?: number;
   leaseDurationMs?: number;
   keyLeaseDurationMs?: number;
-  maxAdvancingPasses?: number;
   onWarn?: (message: string) => void;
 }
 
@@ -541,7 +553,6 @@ export function createDurableSessionRetentionGc(
   const fallbackNow = input.now ?? Date.now;
   const leaseDurationMs = input.leaseDurationMs ?? DURABLE_SESSION_GC_LEASE_DURATION_DEFAULT_MS;
   const keyLeaseDurationMs = input.keyLeaseDurationMs ?? DURABLE_SESSION_GC_KEY_LEASE_DURATION_DEFAULT_MS;
-  const maxAdvancingPasses = input.maxAdvancingPasses ?? DURABLE_SESSION_GC_MAX_ADVANCING_PASSES;
   const policy: DurableSessionRetentionPolicy = {
     closedRetentionMs: input.closedRetentionMs ?? DURABLE_SESSION_CLOSED_RETENTION_DEFAULT_MS,
     shadowRetentionMs: input.shadowRetentionMs ?? DURABLE_SESSION_SHADOW_RETENTION_DEFAULT_MS,
@@ -736,8 +747,12 @@ export function createDurableSessionRetentionGc(
     try {
       const existingCheckpointRow = await input.store.readAuxiliaryState(DURABLE_SESSION_GC_STATE_KEY);
       const existingState = parseCheckpointState(existingCheckpointRow?.value);
-      const forceWrap = (existingState?.nonWrapPasses ?? 0) >= maxAdvancingPasses;
-      const startCursor = forceWrap ? null : (existingState?.afterSessionKey ?? null);
+      // Resume strictly after the last visited key. The cursor advances to the end
+      // across passes and only resets to null on a natural full wrap, so every row
+      // (including a far tail in a very large table) is eventually reached. An
+      // artificial time-based wrap here would reset progress before the tail and
+      // leave rows beyond the advancing window permanently unreachable.
+      const startCursor = existingState?.afterSessionKey ?? null;
       const startedFromBeginning = startCursor === null;
 
       // Raise delete budget when the previous full observation crossed warning
@@ -916,7 +931,6 @@ export function createDurableSessionRetentionGc(
       // Persist checkpoint cursor & telemetry using the active cluster lease (fenced!).
       if (abortedReason !== 'lease_lost' && await ensureClusterLeaseValid()) {
         const nextCursor = wrapped ? null : lastVisitedKey;
-        const nextNonWrapPasses = wrapped ? 0 : (forceWrap ? 1 : (existingState?.nonWrapPasses ?? 0) + 1);
         const lastSweep: DurableSessionGcLastSweepSummary = {
           observedAt,
           completedAt,
@@ -941,7 +955,6 @@ export function createDurableSessionRetentionGc(
           version: DURABLE_SESSION_GC_STATE_VERSION,
           type: DURABLE_SESSION_GC_STATE_TYPE,
           afterSessionKey: nextCursor,
-          nonWrapPasses: nextNonWrapPasses,
           updatedAt: completedAt,
           lastSweep,
           samples: updatedSamples,

@@ -10,6 +10,7 @@ import {
   classifyDurableSessionForRetention,
   computeGrowthRowsPerHour,
   createDurableSessionRetentionGc,
+  createDurableSessionRetentionOwnerId,
   evaluateDurableSessionCapacity,
   readDurableSessionRetentionStatus,
   resolveDurableSessionRetentionConfig,
@@ -821,6 +822,57 @@ describe('durable-session-retention (#2024)', () => {
     const summary = summarizeDurableSessions(pendingStore, { signal: controller.signal });
     setTimeout(() => controller.abort(), 0);
     await expect(summary).rejects.toBeTruthy();
+    store.close();
+  });
+
+  it('reaches a far expired tail across many small advancing passes instead of force-wrapping into a head window', async () => {
+    const DAY = 24 * 60 * 60_000;
+    const baseMs = Date.parse('2026-10-01T00:00:00.000Z');
+    const clock = { now: baseMs };
+    const store = createTempStore(clock);
+    // Several active head rows (never deleted) then one expired tail with the greatest key.
+    for (let i = 0; i < 4; i += 1) {
+      const active = makeCanonicalPrimarySession({ sessionId: `head-active-${i}`, status: 'active' });
+      await seedSessionRow(store, active.sessionKey, active.value);
+    }
+    const tail = makeCanonicalPrimarySession({
+      sessionId: 'zz-expired-tail',
+      status: 'closed',
+      closedAt: new Date(baseMs - 40 * DAY).toISOString(),
+    });
+    await seedSessionRow(store, tail.sessionKey, tail.value);
+    clock.now = baseMs + 40 * DAY;
+
+    let deleted = false;
+    for (let pass = 0; pass < 12; pass += 1) {
+      const gc = createDurableSessionRetentionGc({
+        store, ownerId: `tail-gc-${pass}`, now: () => clock.now,
+      });
+      await gc.sweepOnce({ pageLimit: 1, maxPages: 1, maxDeletesPerPass: 100 });
+      if (!(await store.readSession(tail.sessionKey))) { deleted = true; break; }
+    }
+    expect(deleted).toBe(true);
+    store.close();
+  });
+
+  it('mints a distinct cluster-lease owner per boot so overlapping restarts do not share an epoch', async () => {
+    const id1 = createDurableSessionRetentionOwnerId('replica-7', 1);
+    const id2 = createDurableSessionRetentionOwnerId('replica-7', 1);
+    expect(id1).not.toBe(id2);
+    expect(id1.startsWith('session-retention-dashboard:replica-7:1:')).toBe(true);
+    // The bounded-text owner validation accepts the generated identity.
+    expect(() => createDurableSessionRetentionGc({ store: {} as DurableCoordinationStore, ownerId: id1 })).not.toThrow();
+
+    // Two distinct boots against one store: the second is occupied while the first lease is live.
+    const store = createTempStore({ now: 0 });
+    const a = await store.acquireSessionLease({
+      sessionKey: DURABLE_SESSION_GC_LEASE_KEY, ownerId: id1, leaseDurationMs: 60_000,
+    });
+    const b = await store.acquireSessionLease({
+      sessionKey: DURABLE_SESSION_GC_LEASE_KEY, ownerId: id2, leaseDurationMs: 60_000,
+    });
+    expect(a.kind).toBe('acquired');
+    expect(b.kind).toBe('occupied');
     store.close();
   });
 });

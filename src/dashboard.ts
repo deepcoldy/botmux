@@ -541,6 +541,7 @@ import {
 } from './services/durable-dashboard-session.js';
 import { startDurableAuxiliaryGcRuntime } from './services/durable-auxiliary-gc.js';
 import {
+  createDurableSessionRetentionOwnerId,
   resolveDurableSessionRetentionConfig,
   startDurableSessionRetentionRuntime,
 } from './services/durable-session-retention.js';
@@ -1333,7 +1334,7 @@ for (const warning of sessionRetentionConfig.warnings) {
 const sessionRetentionRuntime = dashboardCoordinationRuntime?.mode === 'primary' && sessionRetentionConfig.enabled
   ? startDurableSessionRetentionRuntime({
       store: dashboardCoordinationRuntime.store,
-      ownerId: `session-retention-dashboard:${replicaPoolConfig.replicaId}:${process.pid}`,
+      ownerId: createDurableSessionRetentionOwnerId(replicaPoolConfig.replicaId),
       closedRetentionMs: sessionRetentionConfig.closedRetentionMs,
       shadowRetentionMs: sessionRetentionConfig.shadowRetentionMs,
       corruptRetentionMs: sessionRetentionConfig.corruptRetentionMs,
