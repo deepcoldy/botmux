@@ -549,6 +549,63 @@ describe('Background preview overlap probes', () => {
     } finally { h.close(); }
   });
 
+  it('forwards a preserved final before a delayed hot-off skip inside the preview retry window', async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const h = rig();
+    try {
+      const terminals = enableRealFinalEmitter(h);
+      h.scope.replyDeliveryMode = () => 'send';
+      h.scope.lastInitConfig.followUpReply = true;
+      const daemon = daemonRig(h);
+      const conclusion = 'PRE_WAKEUP_CONCLUSION_5232: all checks and evidence are complete.';
+      const cleanup = 'Short cleanup note.';
+      h.queue.mark('om_reverse_skip_race', 'Question', Date.now());
+      h.append(user('Question'), running, answer(conclusion));
+      h.tick();
+      vi.advanceTimersByTime(1000);
+      h.tick();
+      const speculative = h.scope.send.mock.calls.map(([m]: any[]) => m)
+        .find((m: any) => m.type === 'absorbed_reply');
+      expect(speculative).toMatchObject({ answer: conclusion, backgroundProgress: true });
+      expect(speculative.antigravityPreservedFinal).toBeUndefined();
+
+      // The daemon has not processed the speculative IPC yet. The live switch
+      // turns off and the last-chance wakeup event arrives within 5s. It must
+      // not be swallowed by the optional preview's pending retry throttle.
+      h.scope.followUpReplyLive = false;
+      daemon.scope.getBot = () => ({ config: { cliId: 'antigravity', replyDelivery: 'send', followUpReply: false } });
+      h.append(
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
+        answer(cleanup),
+      );
+      const frames = h.scope.send.mock.calls.map(([m]: any[]) => m)
+        .filter((m: any) => m.type === 'absorbed_reply');
+      expect(frames).toHaveLength(2);
+      expect(frames[1]).toMatchObject({
+        answer: conclusion,
+        replyUuid: speculative.replyUuid,
+        antigravityPreservedFinal: true,
+      });
+
+      await daemon.handle(speculative);
+      await daemon.handle(frames[1]);
+      expect(daemon.receipts.map((m: any) => m.type)).toEqual([
+        'absorbed_reply_skipped', 'absorbed_reply_delivered',
+      ]);
+      expect(daemon.scope.scopedReply).toHaveBeenCalledTimes(1);
+      expect(daemon.provider.size).toBe(1);
+
+      h.scope.screen = '? for shortcuts';
+      h.scope.newTask = false;
+      for (let n = 0; n < 4; n++) { vi.advanceTimersByTime(1000); h.tick(); }
+      h.scope.emitReadyCodexTurns();
+      const finalFrames = h.scope.send.mock.calls.map(([m]: any[]) => m)
+        .filter((m: any) => m.type === 'final_output');
+      expect(finalFrames).toMatchObject([{ content: cleanup }]);
+      expect(terminals).toContainEqual({ turnId: 'om_reverse_skip_race', status: 'completed' });
+    } finally { h.close(); }
+  });
+
   it('does not duplicate acknowledged footer preview for a Lark-originated adopt turn', () => {
     vi.useFakeTimers();
     const h = rig();

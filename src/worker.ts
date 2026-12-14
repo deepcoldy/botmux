@@ -17575,11 +17575,16 @@ function publishAntigravityBackgroundReply(turn: CodexPendingTurn, candidate: Co
   if (!codexBridgeFallbackActive()) return;
   const adoptMode = lastInitConfig?.adoptMode === true;
   const deliveryMode = replyDeliveryMode();
+  // Quiet-tick previews are optional progress. Transcript-generated background
+  // events instead preserve a held final immediately before a wakeup or folded
+  // input clears it; that loss-prevention carrier must survive followUpReply=off.
+  const preservedFinal = candidate.antigravityBackgroundProgress === true;
   if (!candidate.antigravityProgress && !shouldEmitAntigravityBackgroundReply({
     adoptMode,
     zeroPrompt: lastInitConfig?.promptInjection === 'none',
     replyDelivery: deliveryMode,
     followUpReply: foldReplyEnabled(),
+    preservedFinal,
   })) return;
   const pending = codexBridgeQueue.peek();
   const index = pending.indexOf(turn);
@@ -17591,16 +17596,16 @@ function publishAntigravityBackgroundReply(turn: CodexPendingTurn, candidate: Co
     sessionId, chatId: lastInitConfig?.chatId, rootMessageId: lastInitConfig?.rootMessageId,
     adoptMode, replyDelivery: deliveryMode, markers: adoptMode ? [] : readSendMarkers(), nextBoundaryMs,
   });
-  if (preview) send(preview);
+  if (preview) send(preservedFinal ? { ...preview, antigravityPreservedFinal: true } : preview);
 }
 
 function observeCodexMidTurnReply(ev: CodexBridgeEvent, turn: CodexPendingTurn): void {
   if (structuredBridgeIs('antigravity')
     && (ev.antigravityBackgroundProgress || ev.antigravityProgress) && ev.assistantMessage) {
-    // Ordinary tool-call narration follows the bot's live followUpReply switch
-    // (off by default); background waiting replies also follow it in explicit
-    // `botmux send` mode (see shouldEmitAntigravityBackgroundReply) while
-    // remaining automatic in transcript / zero-prompt / adopt modes.
+    // Ordinary tool-call narration and speculative quiet-tick background
+    // previews follow the bot's live followUpReply switch in explicit send mode.
+    // Transcript-generated held-final preservation stays automatic so a short
+    // post-wakeup note cannot erase the substantive answer from every IM carrier.
     if (ev.antigravityProgress && !foldReplyEnabled()) return;
     // A restored pending turn may replay its earlier planner records. Only
     // new ordinary progress is useful; background replies retain their own

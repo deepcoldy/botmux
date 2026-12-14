@@ -14373,7 +14373,7 @@ describe('folded-turn reply relay', () => {
     expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'absorbed_reply_delivered', turnId: 'om_bg' }));
   });
 
-  it('skips Antigravity background text in explicit send mode when followUpReply is off and releases the worker wait', async () => {
+  it('skips a speculative Antigravity background preview in explicit send mode when followUpReply is off and releases the worker wait', async () => {
     vi.useFakeTimers();
     vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', replyDelivery: 'send', followUpReply: false }));
     const sessionReply = vi.fn(async (..._args: unknown[]) => 'om_reply');
@@ -14384,6 +14384,33 @@ describe('folded-turn reply relay', () => {
     expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
       type: 'absorbed_reply_skipped',
       turnId: 'om_bg_send_off',
+    }));
+  });
+
+  it('delivers an Antigravity preserved final after a pre-intent speculative skip following a live policy flip', async () => {
+    vi.useFakeTimers();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', replyDelivery: 'send', followUpReply: false }));
+    const sessionReply = vi.fn(async (..._args: unknown[]) => 'om_reply');
+    const { worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+    const preview = {
+      ...reply('om_bg_preserved', '完整结论：唤醒前的实质正文不能丢。', 'text', 'preserved-uuid'),
+      progress: true,
+      backgroundProgress: true,
+    } as const;
+    worker.emit('message', preview);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'absorbed_reply_skipped',
+      turnId: 'om_bg_preserved',
+    }));
+
+    worker.emit('message', { ...preview, antigravityPreservedFinal: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'absorbed_reply_delivered',
+      turnId: 'om_bg_preserved',
     }));
   });
 

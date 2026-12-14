@@ -169,6 +169,17 @@ const extraTurns = {
       { step_index: 87, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '并行多工具批处理中的后台任务仍在运行。' },
     ],
   },
+  HELD_CONCLUSION_TURN_MARKER: {
+    body: '收尾附言：任务结束了。',
+    records: [
+      { step_index: 90, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\\nHELD_CONCLUSION_TURN_MARKER\\n</USER_REQUEST>' },
+      { step_index: 91, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'sleep 100' } }] },
+      { step_index: 92, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: ' + nativeId + '/task-held-conclusion\\nTask Description: sleep 100\\n' },
+      { step_index: 93, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '完整结论 HELD_CONCLUSION_5232：目标群 ID 与全部校验证据均已确认。' },
+      { step_index: 94, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] sender=' + nativeId + '/task-held-conclusion content=Task id "' + nativeId + '/task-held-conclusion" finished with result: code 0\\n</SYSTEM_MESSAGE>' },
+      { step_index: 95, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '收尾附言：任务结束了。' },
+    ],
+  },
   TIMER_FIRED_FIRST_TURN_MARKER: {
     body: '定时器先到期，真实后台命令仍在运行。',
     records: [
@@ -403,12 +414,51 @@ setInterval(() => {}, 1_000);
     );
     expect(messages.slice(messageStartIndex).filter(m => m.type === 'final_output' && m.turnId === turnId))
       .toMatchObject([{ content: 'BOE 与 PPE 升级均已成功。' }]);
+    if (promptInjection === 'default') {
+      // The optional quiet preview stayed off, but the wakeup must still deliver
+      // the held text once before the final planner response replaces it.
+      expect(messages.slice(messageStartIndex).filter(m => m.type === 'absorbed_reply' && m.turnId === turnId))
+        .toMatchObject([{
+          answer: '等待 BOE 与 PPE 升级工单下发返回结果。',
+          backgroundProgress: true,
+          antigravityPreservedFinal: true,
+        }]);
+    }
     await waitFor(() => messages.some(m => m.type === 'final_output' && m.turnId === queuedTurnId), logs);
     const firstFinal = messages.findIndex(m => m.type === 'final_output' && m.turnId === turnId);
     const successorOrigin = messages.findIndex(m => m.type === 'managed_turn_origin' && m.turnId === queuedTurnId);
     expect(successorOrigin).toBeGreaterThan(firstFinal);
     expect(messages.filter(m => m.type === 'final_output' && m.turnId === queuedTurnId))
       .toMatchObject([{ content: '排队的下一轮已完成。' }]);
+
+    // Reverse order regression: the substantive conclusion precedes the wakeup,
+    // and the post-wakeup planner emits only a short cleanup note. It must reach
+    // an actual reply carrier rather than surviving only in screen/thinking IPC.
+    const heldConclusionTurnId = 'om_held_conclusion_before_wakeup';
+    const heldConclusionStart = messages.length;
+    child.send({
+      type: 'message',
+      content: 'HELD_CONCLUSION_TURN_MARKER',
+      turnId: heldConclusionTurnId,
+      caller: {
+        requestUserOpenId: 'ou_tester',
+        requestLarkAppId: 'app_test',
+        senderType: 'user',
+      },
+    } satisfies DaemonToWorker);
+    await waitFor(
+      () => messages.slice(heldConclusionStart).some(m => m.type === 'final_output' && m.turnId === heldConclusionTurnId),
+      logs,
+    );
+    const heldConclusionMessages = messages.slice(heldConclusionStart);
+    expect(heldConclusionMessages.filter(m => m.type === 'absorbed_reply' && m.turnId === heldConclusionTurnId))
+      .toMatchObject([{
+        answer: '完整结论 HELD_CONCLUSION_5232：目标群 ID 与全部校验证据均已确认。',
+        backgroundProgress: true,
+        antigravityPreservedFinal: true,
+      }]);
+    expect(heldConclusionMessages.filter(m => m.type === 'final_output' && m.turnId === heldConclusionTurnId))
+      .toMatchObject([{ content: '收尾附言：任务结束了。' }]);
 
     // A second live turn exercises the mixed-batch collision in the same real
     // worker. The ordinary sibling remains RUNNING: no authority release,

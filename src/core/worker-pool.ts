@@ -41644,19 +41644,20 @@ function setupWorkerHandlers(
           chatId: ds.chatId, rootMessageId: sessionAnchorId(ds),
           text: bridgePostText(msg.answer, ds.adoptedFrom != null),
         };
-        const skipBackgroundDelivery = () => {
+        const skipBackgroundDelivery = (createIfMissing = true) => {
           if (!backgroundProgress) return;
-          skipAntigravityBackgroundDelivery(backgroundPath, backgroundIdentity, msg.replyUuid);
+          skipAntigravityBackgroundDelivery(backgroundPath, backgroundIdentity, msg.replyUuid, createIfMissing);
           if (!worker.killed) worker.send({
             type: 'absorbed_reply_skipped', turnId: msg.turnId,
             ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
             replyUuid: msg.replyUuid,
           });
         };
-        // Opt-in per bot, read live: turning it off stops posting at once.
-        // Antigravity background waiting replies remain automatic in transcript /
-        // zero-prompt / adopt modes, and follow followUpReply in explicit send
-        // mode; ordinary pre-tool progress always follows followUpReply.
+        // Opt-in per bot, read live: turning it off stops posting speculative
+        // quiet-tick previews at once. A transcript-generated preservedFinal is
+        // the loss-prevention carrier for a held answer about to be cleared, so
+        // it remains automatic even in explicit send mode with followUpReply off.
+        // Ordinary pre-tool progress always follows followUpReply.
         let followUpReply = false;
         try { followUpReply = getBot(ds.larkAppId).config.followUpReply === true; } catch { /* bot gone */ }
         const backgroundPromptInjection = backgroundProgress ? sessionPromptInjection(ds) : undefined;
@@ -41667,9 +41668,13 @@ function setupWorkerHandlers(
             sessionSandbox: ds.session.sandbox,
           }),
           followUpReply,
+          preservedFinal: msg.antigravityPreservedFinal === true,
         });
         if (backgroundProgress ? !backgroundReplyAllowed : !followUpReply) {
-          skipBackgroundDelivery();
+          // No POST intent exists on this policy-gated path. Avoid creating a
+          // durable tombstone that could block a much later preserved final;
+          // an existing pending intent is still skipped to release its barrier.
+          skipBackgroundDelivery(false);
           logger.info(`[${t}] Follow-up reply not posted: followUpReply is off`);
           break;
         }
@@ -41719,7 +41724,7 @@ function setupWorkerHandlers(
           ? undefined
           : frozenReplyContextForTurn(ds, fallbackTurnId(ds, msg.turnId)).target;
         const backgroundReceipt = backgroundProgress
-          ? beginAntigravityBackgroundDelivery(backgroundPath, backgroundIdentity, msg.replyUuid) : undefined;
+          ? beginAntigravityBackgroundDelivery(backgroundPath, backgroundIdentity, msg.replyUuid, msg.antigravityPreservedFinal === true) : undefined;
         const uuid = absorbedReplyUuid(ds.session.sessionId, msg.turnId, backgroundReceipt?.replyUuid ?? msg.replyUuid);
         if (msg.progress && !backgroundProgress) {
           // Progress is best effort: the turn's final does not wait for it,

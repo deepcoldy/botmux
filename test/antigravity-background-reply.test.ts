@@ -190,12 +190,13 @@ describe('Antigravity replies while background work is still running', () => {
     } finally { h.close(); }
   });
 
-  it('gates Antigravity background replies on followUpReply in send mode while keeping transcript, zero-prompt and adopt automatic', () => {
+  it('gates speculative Antigravity background previews on followUpReply while preserving held finals and automatic modes', () => {
     expect(shouldEmitAntigravityBackgroundReply({ replyDelivery: 'send', followUpReply: false })).toBe(false);
     expect(shouldEmitAntigravityBackgroundReply({ replyDelivery: 'send', followUpReply: true })).toBe(true);
     expect(shouldEmitAntigravityBackgroundReply({ replyDelivery: 'transcript', followUpReply: false })).toBe(true);
     expect(shouldEmitAntigravityBackgroundReply({ replyDelivery: 'send', zeroPrompt: true, followUpReply: false })).toBe(true);
     expect(shouldEmitAntigravityBackgroundReply({ replyDelivery: 'send', adoptMode: true, followUpReply: false })).toBe(true);
+    expect(shouldEmitAntigravityBackgroundReply({ replyDelivery: 'send', preservedFinal: true, followUpReply: false })).toBe(true);
 
     vi.useFakeTimers();
     const h = rig();
@@ -213,12 +214,21 @@ describe('Antigravity replies while background work is still running', () => {
       h.tick();
       expect(h.scope.send).not.toHaveBeenCalled();
 
-      // SYSTEM_MESSAGE wakeup preservation must also stay suppressed in send mode when followUpReply is off.
+      // The wakeup is the last chance to deliver the held text before the next
+      // planner response replaces it. Preserve it once even when optional
+      // quiet-tick previews are disabled; the final remains independent.
       h.append(
         { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
         answer('代码改动与验证已完成。'),
       );
-      expect(h.scope.send).not.toHaveBeenCalled();
+      expect(h.scope.send).toHaveBeenCalledTimes(1);
+      expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+        turnId: 'om_send_bg',
+        answer: 'Waiting for build:dry-run (task-193) to finish.',
+        progress: true,
+        backgroundProgress: true,
+        antigravityPreservedFinal: true,
+      }));
 
       // Turn-end fallback still delivers the true final if the model never called botmux send.
       h.scope.screen = '? for shortcuts';
@@ -245,6 +255,48 @@ describe('Antigravity replies while background work is still running', () => {
         progress: true,
         backgroundProgress: true,
       }));
+    } finally { h.close(); }
+  });
+
+  it('preserves a pre-wakeup conclusion when the post-wakeup final is only a cleanup note', () => {
+    vi.useFakeTimers();
+    const h = rig();
+    try {
+      h.scope.replyDeliveryMode = () => 'send';
+      const conclusion = '完整结论：目标群 ID 是 oc_conclusion_5232，所有校验均已通过。';
+      const cleanup = '收尾附言：任务结束了。';
+      h.queue.mark('om_pre_wakeup_conclusion', '核验目标群', Date.now());
+      h.append(user('核验目标群'), running, answer(conclusion));
+
+      // No speculative card while the task is running with followUpReply off.
+      h.tick();
+      vi.advanceTimersByTime(1000);
+      h.tick();
+      expect(h.scope.send).not.toHaveBeenCalled();
+
+      // The wakeup clears the held conclusion before the cleanup note becomes
+      // the trailing final. The preservation event must carry the conclusion.
+      h.append(
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
+        answer(cleanup),
+      );
+      expect(h.scope.send).toHaveBeenCalledTimes(1);
+      expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'absorbed_reply',
+        turnId: 'om_pre_wakeup_conclusion',
+        answer: conclusion,
+        backgroundProgress: true,
+        antigravityPreservedFinal: true,
+      }));
+
+      h.scope.screen = '? for shortcuts';
+      h.scope.newTask = false;
+      h.tick();
+      vi.advanceTimersByTime(1000);
+      h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([
+        { turnId: 'om_pre_wakeup_conclusion', finalText: cleanup },
+      ]);
     } finally { h.close(); }
   });
 
