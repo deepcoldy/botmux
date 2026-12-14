@@ -482,4 +482,61 @@ describe('durable-session-retention (#2024)', () => {
       { closedRetentionMs: 1000, shadowRetentionMs: 1000, corruptRetentionMs: 50 },
     )).toEqual({ category: 'quarantined', eligible: true, anchorTimestamp: 0 });
   });
+
+  it('pins the inclusive retention boundary and rejects deleteSession with an expired or wrong-owner lease', async () => {
+    const DAY = 24 * 60 * 60_000;
+    const baseMs = Date.parse('2026-11-01T00:00:00.000Z');
+    const clock = { now: baseMs };
+    const store = createTempStore(clock);
+    const policy = {
+      closedRetentionMs: 30 * DAY,
+      shadowRetentionMs: 7 * DAY,
+      corruptRetentionMs: 7 * DAY,
+    };
+
+    const closed = makeCanonicalPrimarySession({
+      sessionId: 'boundary',
+      status: 'closed',
+      closedAt: new Date(baseMs).toISOString(),
+    });
+    const revision = await seedSessionRow(store, closed.sessionKey, closed.value);
+    const record = await store.readSession(closed.sessionKey);
+    if (!record) throw new Error('seeded row missing');
+
+    // Eligibility is inclusive at anchor + retention; one millisecond before is not eligible.
+    expect(classifyDurableSessionForRetention(record, baseMs + 30 * DAY, policy).eligible).toBe(true);
+    expect(classifyDurableSessionForRetention(record, baseMs + 30 * DAY - 1, policy).eligible).toBe(false);
+
+    // An expired lease must not authorize the CAS delete even with the right revision.
+    const expiredLease = await store.acquireSessionLease({
+      sessionKey: closed.sessionKey,
+      ownerId: 'gc-boundary',
+      leaseDurationMs: 10_000,
+    });
+    if (expiredLease.kind !== 'acquired') throw new Error('expected lease');
+    clock.now = baseMs + 30 * DAY + 120_000;
+    const expiredResult = await store.deleteSession({
+      lease: expiredLease.lease,
+      expectedRevision: revision,
+    });
+    expect(expiredResult.kind).toBe('stale_lease');
+    expect(await store.readSession(closed.sessionKey)).toBeDefined();
+
+    // A current lease held by another owner is likewise rejected.
+    clock.now = baseMs + 30 * DAY;
+    const ownLease = await store.acquireSessionLease({
+      sessionKey: closed.sessionKey,
+      ownerId: 'gc-owner',
+      leaseDurationMs: 60_000,
+    });
+    if (ownLease.kind !== 'acquired') throw new Error('expected own lease');
+    const wrongOwnerResult = await store.deleteSession({
+      lease: { ...ownLease.lease, ownerId: 'intruder' },
+      expectedRevision: revision,
+    });
+    expect(wrongOwnerResult.kind).toBe('stale_lease');
+    expect(await store.readSession(closed.sessionKey)).toBeDefined();
+
+    store.close();
+  });
 });
