@@ -205,9 +205,6 @@ export function createLarkRequestExecutor(
           timeoutMs: options.timeoutMs ?? (clientAssertion ? 10_000 : undefined),
           redirect: options.redirect,
         });
-        if (!result.ok && credentialFlight === flight) {
-          credentialFlight = undefined;
-        }
         return {
           body: result.body,
           token: result.ok ? result.token : undefined,
@@ -215,9 +212,16 @@ export function createLarkRequestExecutor(
         };
       })();
       credentialFlight = flight;
-      void flight.catch(() => {
-        if (credentialFlight === flight) credentialFlight = undefined;
-      });
+      // A failed credential fetch must not stay memoized: clear the flight on
+      // both rejection and resolved-but-no-token so the next prepare retries.
+      void flight.then(
+        credential => {
+          if (!credential.token && credentialFlight === flight) credentialFlight = undefined;
+        },
+        () => {
+          if (credentialFlight === flight) credentialFlight = undefined;
+        },
+      );
     }
     return credentialFlight;
   };

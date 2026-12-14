@@ -530,6 +530,12 @@ describe('fetchTenantAccessToken & buildOAuthClientAuth', () => {
       .toThrow(/start with \//);
     expect(() => buildAssertionProxyUrl({ targetService: 'https://proxy.example.com', targetPrefix: '/a/../b' }, '/oauth/v3/token'))
       .toThrow(/traversal/);
+    // Backslash/authority confusion must be caught by the final origin re-check:
+    // WHATWG URL treats `\` as `/` for https, so `/\evil.com` resolves to evil.com.
+    expect(() => buildAssertionProxyUrl({ targetService: 'https://proxy.example.com', targetPrefix: '/\\evil.com' }, '/oauth/v3/token'))
+      .toThrow(/proxy origin/);
+    expect(() => buildAssertionProxyUrl({ targetService: 'https://proxy.example.com', targetPrefix: '/\\@evil.com' }, '/oauth/v3/token'))
+      .toThrow(/proxy origin/);
     expect(buildAssertionProxyUrl({ targetService: 'https://proxy.example.com', targetPrefix: '/p/' }, '/oauth/v3/token'))
       .toBe('https://proxy.example.com/p/oauth/v3/token');
   });
