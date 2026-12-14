@@ -505,6 +505,9 @@ describe('dashboard replica pool panel', () => {
       });
       // Mount poll applied the good overview (durable sessions 9/42).
       expect(textContent(renderer.root)).toContain('9/42');
+      // gcEligibleClaims=0 must not render the GC-eligible pill (negative control
+      // for the >0-only guard; the positive case is asserted in the overview test).
+      expect(renderer.root.findAllByProps({ 'data-cluster-schedule-gc-eligible': '' })).toHaveLength(0);
 
       const panel = renderer.root.findAllByType(ReplicaPoolPanel)[0]!;
       await act(async () => {

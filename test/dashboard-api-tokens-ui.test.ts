@@ -2,7 +2,13 @@ import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as confirmModal from '../src/dashboard/web/confirm-modal.js';
-import { ApiTokensSection, apiTokenCurlExample, type UiApiTokenRecord } from '../src/dashboard/web/api-tokens-section.js';
+import * as ui from '../src/dashboard/web/ui.js';
+import {
+  ApiTokensSection,
+  apiTokenCurlExample,
+  formatApiTokenError,
+  type UiApiTokenRecord,
+} from '../src/dashboard/web/api-tokens-section.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -166,6 +172,8 @@ describe('ApiTokensSection UI', () => {
   });
 
   it('maps 503 token_store_unavailable and revocation_sync_unavailable to localized guidance and supports retry sync', async () => {
+    // 断言翻译键而不是中英文案：文案可随时改，键选择才是本测试要钉的行为。
+    vi.spyOn(ui, 't').mockImplementation((key: string) => key);
     vi.stubGlobal('document', {
       querySelector: (selector: string) =>
         selector === 'meta[name="botmux-csrf"]'
@@ -212,10 +220,10 @@ describe('ApiTokensSection UI', () => {
     const renderer = mount(React.createElement(ApiTokensSection));
     await flushMicrotasks();
 
-    // 503 token_store_unavailable on initial GET renders friendly localized copy instead of raw error code.
+    // 503 token_store_unavailable on initial GET selects the store-guidance key,
+    // never the raw error code or the upstream provider message.
     const loadErr = renderer.root.findByProps({ 'data-api-tokens-error': '' });
-    expect(loadErr.children.join('')).not.toBe('token_store_unavailable');
-    expect(loadErr.children.join('')).toContain('重试');
+    expect(loadErr.children.join('')).toBe('apiTokens.error.storeUnavailable');
 
     // Refresh succeeds and renders token row.
     listOutage = false;
@@ -237,8 +245,7 @@ describe('ApiTokensSection UI', () => {
     });
     expect(confirmSpy).toHaveBeenCalledTimes(1);
     const syncErr = renderer.root.findByProps({ 'data-api-tokens-error': '' });
-    expect(syncErr.children.join('')).not.toBe('revocation_sync_unavailable');
-    expect(syncErr.children.join('')).toContain('重试同步');
+    expect(syncErr.children.join('')).toBe('apiTokens.error.revocationSyncUnavailable');
 
     // Clicking "Retry sync" retries DELETE without re-prompting confirmation modal and clears pending state.
     const retryBtn = renderer.root.findByProps({ 'data-action': 'retry-revoke-sync' });
@@ -253,5 +260,35 @@ describe('ApiTokensSection UI', () => {
     expect(deleteAttempts).toBe(2);
     expect(renderer.root.findAllByProps({ 'data-action': 'retry-revoke-sync' })).toHaveLength(0);
     expect(renderer.root.findAllByProps({ 'data-api-tokens-error': '' })).toHaveLength(0);
+  });
+});
+
+describe('formatApiTokenError', () => {
+  // 恒等 tr：只钉选中的翻译键，不钉任何语言的具体文案。
+  const tr = (key: string) => key;
+
+  it('maps revocation_sync_unavailable to the revocation key regardless of status code', () => {
+    expect(formatApiTokenError({ error: 'revocation_sync_unavailable' }, 503, tr))
+      .toBe('apiTokens.error.revocationSyncUnavailable');
+  });
+
+  it('maps the store code to the store key', () => {
+    expect(formatApiTokenError({ error: 'token_store_unavailable', message: 'boom' }, 503, tr))
+      .toBe('apiTokens.error.storeUnavailable');
+  });
+
+  it('maps any generic HTTP 503 (including an unrecognized code or no body) to the store key', () => {
+    // 后端鉴权门在存储故障时也可能以别的 error code 返 503；status 兜底必须覆盖。
+    expect(formatApiTokenError({ error: 'api_token_store_unavailable' }, 503, tr))
+      .toBe('apiTokens.error.storeUnavailable');
+    expect(formatApiTokenError({ error: 'upstream_failure', message: 'timeout' }, 503, tr))
+      .toBe('apiTokens.error.storeUnavailable');
+    expect(formatApiTokenError(undefined, 503, tr)).toBe('apiTokens.error.storeUnavailable');
+  });
+
+  it('falls back to message, then error code, then HTTP status for non-503 responses', () => {
+    expect(formatApiTokenError({ message: 'name required' }, 400, tr)).toBe('name required');
+    expect(formatApiTokenError({ error: 'invalid_token_request' }, 400, tr)).toBe('invalid_token_request');
+    expect(formatApiTokenError(undefined, 500, tr)).toBe('HTTP 500');
   });
 });
