@@ -515,6 +515,7 @@ import {
   larkRequestIdentityFromBot,
 } from './im/lark/hosted/request-executor.js';
 import { syncHostedOAuthTransport } from './im/lark/hosted/hosted-oauth-client.js';
+import { reconcileDashboardH5OAuthAuthority } from './dashboard/h5-oauth-authority.js';
 import { buildResourceMonitorDaemonSeeds, createResourceMonitorService, handleResourceMonitorApi, toResourceMonitorSessionSeed } from './dashboard/resource-monitor-service.js';
 import { handleReplicaPoolApi } from './dashboard/replica-pool-api.js';
 import {
@@ -655,13 +656,13 @@ const SECRET = loadOrCreateSecret();
 const dashboardControlAudit = new FileControlAuditSink();
 const dashboardH5AuthConfig = resolveDashboardH5AuthConfig();
 // H5 login runs in the Dashboard process, not in the selected bot daemon.
-// Assemble its hosted transport from the same current bots.json before the
-// controller decides whether an empty AppSecret is a usable configuration.
+// Seed its process-local registry and persistent hosted tombstone through the
+// same authority path used by every route/exchange.
 if (dashboardH5AuthConfig.appId) {
-  try {
-    const bot = loadBotConfigs().find(candidate => candidate.larkAppId === dashboardH5AuthConfig.appId);
-    if (bot) syncHostedOAuthTransport(bot);
-  } catch { /* the H5 controller keeps its fail-closed unavailable response */ }
+  reconcileDashboardH5OAuthAuthority({
+    appId: dashboardH5AuthConfig.appId,
+    loadConfigs: loadBotConfigs,
+  });
 }
 const dashboardSessions = new DashboardSessionStore({
   ttlMs: dashboardH5AuthConfig.sessionTtlMs,
@@ -674,6 +675,7 @@ const dashboardH5Auth = createDashboardH5AuthController({
   sessions: dashboardSessions,
   audit: dashboardControlAudit,
   sessionSync: () => durableDashboardSessionSync,
+  loadConfigs: loadBotConfigs,
 });
 const pluginResultArtifacts = new PluginResultArtifactStore({ dataDir: resolveBotmuxDataDir() });
 const workflowSidebarMembership = new WorkflowSidebarMembershipCache();

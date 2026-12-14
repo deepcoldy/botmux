@@ -8,6 +8,7 @@ import {
   syncHostedOAuthTransport,
   syncHostedOAuthTransports,
   __testOnly_resetHostedOAuthClient,
+  type HostedOAuthConfig,
 } from '../src/im/lark/hosted/hosted-oauth-client.js';
 import {
   hostedOAuthAppMarked,
@@ -22,6 +23,8 @@ import {
 } from '../src/utils/user-token.js';
 import { createFeishuH5CodeExchanger, dashboardH5LoginUsable } from '../src/dashboard/h5-auth.js';
 import { consumeDashboardOAuthCallback } from '../src/dashboard/oauth-callback-consumer.js';
+import { resolveHostedRequestIdentity } from '../src/im/lark/hosted/hosted-credential.js';
+import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import {
   HOSTED_APP_ID,
   HOSTED_BOT_ID,
@@ -82,6 +85,27 @@ function client() {
     allowLoopbackHttp: true,
   });
 }
+
+describe('hosted OAuth request identity', () => {
+  it('rejects a configured botId that disagrees with the credential snapshot', async () => {
+    await expect(resolveHostedRequestIdentity({
+      hostedBotId: HOSTED_BOT_ID,
+      credentialProvider: async () => ({
+        hbt: HOSTED_HBT, hostedBotId: 'hb_different_bot',
+        generation: HOSTED_GENERATION, incarnation: HOSTED_INCARNATION,
+      }),
+    })).rejects.toThrow();
+  });
+
+  it('rejects a credential snapshot and config that both omit botId', async () => {
+    await expect(resolveHostedRequestIdentity({
+      credentialProvider: async () => ({
+        hbt: HOSTED_HBT,
+        generation: HOSTED_GENERATION, incarnation: HOSTED_INCARNATION,
+      }),
+    })).rejects.toThrow();
+  });
+});
 
 function oauthRequests() {
   return stack!.requests.filter(request => request.role === 'machine->edge' && request.path.includes('/lark-oauth/'));
@@ -222,6 +246,111 @@ describe('hosted OAuth platform client', () => {
     expect(stack!.requests.filter(request => request.role === 'edge->upstream'
       && request.path.includes('app_access_token'))).toHaveLength(0);
   });
+
+  it('reloads H5 authority per exchange and never falls back to a residual secret after removal or read failure', async () => {
+    const hosted: HostedOAuthConfig = {
+      larkAppId: HOSTED_APP_ID,
+      larkTransport: {
+        mode: 'hosted', platformUrl: stack!.edgeBase,
+        credentialRef: credentialFile(), hostedBotId: HOSTED_BOT_ID,
+      },
+    };
+    let currentConfigs: readonly HostedOAuthConfig[] = [hosted];
+    let unreadable = false;
+    const directFetch = vi.fn(async (input: string | URL | Request) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input : input.url);
+      if (url.pathname === '/open-apis/auth/v3/app_access_token/internal') {
+        return Response.json({ code: 0, app_access_token: 'direct-app-token' });
+      }
+      if (url.pathname === '/open-apis/authen/v1/access_token') {
+        return Response.json({ code: 0, data: { open_id: 'ou_direct_after_explicit_transition' } });
+      }
+      throw new Error(`unexpected direct request: ${url.pathname}`);
+    });
+    const exchanger = createFeishuH5CodeExchanger({
+      brand: 'feishu', appId: HOSTED_APP_ID, appSecret: MACHINE_SECRET_CANARY,
+    }, {
+      fetchImpl: directFetch as typeof fetch,
+      authorityDataDir: root,
+      loadConfigs: () => {
+        if (unreadable) throw new Error('bots.json unreadable');
+        return currentConfigs;
+      },
+    });
+    syncHostedOAuthTransports(currentConfigs);
+
+    await expect(exchanger.exchange('initial-hosted')).resolves.toMatchObject({ openId: 'ou_hosted_h5' });
+    expect(oauthRequests()).toHaveLength(1);
+
+    currentConfigs = [];
+    await expect(exchanger.exchange('removed-hosted')).rejects.toThrow('托管凭据不可用');
+    expect(hostedOAuthAppMarked(HOSTED_APP_ID)).toBe(true);
+    expect(hostedOAuthTransportFor(HOSTED_APP_ID)).toBeNull();
+    expect(oauthRequests()).toHaveLength(1);
+    expect(directFetch).not.toHaveBeenCalled();
+
+    currentConfigs = [hosted];
+    unreadable = true;
+    await expect(exchanger.exchange('unreadable-hosted')).rejects.toThrow('托管凭据不可用');
+    expect(oauthRequests()).toHaveLength(1);
+    expect(directFetch).not.toHaveBeenCalled();
+
+    unreadable = false;
+    await expect(exchanger.exchange('recovered-hosted')).resolves.toMatchObject({ openId: 'ou_hosted_h5' });
+    expect(oauthRequests()).toHaveLength(2);
+
+    currentConfigs = [{ larkAppId: HOSTED_APP_ID, larkTransport: { mode: 'direct' } }];
+    await expect(exchanger.exchange('explicit-direct')).resolves.toEqual({
+      openId: 'ou_direct_after_explicit_transition',
+    });
+    expect(hostedOAuthAppMarked(HOSTED_APP_ID)).toBe(false);
+    expect(directFetch).toHaveBeenCalledTimes(2);
+    expect(oauthRequests()).toHaveLength(2);
+
+    // A direct-only H5 keeps its legacy availability when bots.json itself is
+    // temporarily unreadable and no hosted tombstone exists.
+    unreadable = true;
+    await expect(exchanger.exchange('direct-during-config-read-failure')).resolves.toEqual({
+      openId: 'ou_direct_after_explicit_transition',
+    });
+    expect(directFetch).toHaveBeenCalledTimes(4);
+    expect(oauthRequests()).toHaveLength(2);
+  });
+
+  it('rejects duplicate appId authority rows in either order before any H5 credential request', async () => {
+    const hosted: HostedOAuthConfig = {
+      larkAppId: HOSTED_APP_ID,
+      larkTransport: {
+        mode: 'hosted', platformUrl: stack!.edgeBase,
+        credentialRef: credentialFile(), hostedBotId: HOSTED_BOT_ID,
+      },
+    };
+    const direct: HostedOAuthConfig = { larkAppId: HOSTED_APP_ID, larkTransport: { mode: 'direct' } };
+    let currentConfigs: readonly HostedOAuthConfig[] = [];
+    const directFetch = vi.fn(async (input: string | URL | Request) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input : input.url);
+      if (url.pathname === '/open-apis/auth/v3/app_access_token/internal') {
+        return Response.json({ code: 0, app_access_token: 'direct-app-token' });
+      }
+      return Response.json({ code: 0, data: { open_id: 'ou_duplicate_direct' } });
+    });
+    const exchanger = createFeishuH5CodeExchanger({
+      brand: 'feishu', appId: HOSTED_APP_ID, appSecret: MACHINE_SECRET_CANARY,
+    }, {
+      fetchImpl: directFetch as typeof fetch,
+      authorityDataDir: root,
+      loadConfigs: () => currentConfigs,
+    });
+
+    for (const configs of [[hosted, direct], [direct, hosted]] as const) {
+      currentConfigs = configs;
+      await expect(exchanger.exchange('duplicate-authority')).rejects.toThrow('托管凭据不可用');
+      expect(hostedOAuthAppMarked(HOSTED_APP_ID)).toBe(true);
+      expect(hostedOAuthTransportFor(HOSTED_APP_ID)).toBeNull();
+      expect(directFetch).not.toHaveBeenCalled();
+      expect(oauthRequests()).toHaveLength(0);
+    }
+  });
 });
 
 describe('hosted OAuth registration lifecycle', () => {
@@ -251,7 +380,7 @@ describe('hosted OAuth registration lifecycle', () => {
     expect(state).toMatch(/^[a-f0-9]{64}$/);
   });
 
-  it('clears hosted state on direct transition and on removal from a Dashboard config batch', () => {
+  it('clears hosted state on direct transition but keeps a removed app hosted-but-unavailable', () => {
     const hosted = {
       larkAppId: HOSTED_APP_ID,
       larkTransport: {
@@ -267,7 +396,74 @@ describe('hosted OAuth registration lifecycle', () => {
     syncHostedOAuthTransports([hosted]);
     expect(hostedOAuthTransportFor(HOSTED_APP_ID)).not.toBeNull();
     syncHostedOAuthTransports([]);
-    expect(hostedOAuthAppMarked(HOSTED_APP_ID)).toBe(false);
+    expect(hostedOAuthAppMarked(HOSTED_APP_ID)).toBe(true);
+    expect(hostedOAuthTransportFor(HOSTED_APP_ID)).toBeNull();
+  });
+
+  it('keeps a removed hosted app closed across real Dashboard process restarts until explicit direct', () => {
+    const credentialRef = credentialFile();
+    const hosted: HostedOAuthConfig = {
+      larkAppId: HOSTED_APP_ID,
+      larkTransport: {
+        mode: 'hosted', platformUrl: 'https://platform.example.test',
+        credentialRef, hostedBotId: HOSTED_BOT_ID,
+      },
+    };
+    const runChild = (source: string) => {
+      const child = spawnSyncTsEvalWithRepoImports(source, {
+        cwd: process.cwd(),
+        env: { ...process.env, NODE_ENV: 'test' },
+        encoding: 'utf8',
+      });
+      expect(child.status, child.stderr).toBe(0);
+      return JSON.parse(child.stdout.trim().split('\n').at(-1)!);
+    };
+
+    const seeded = runChild(`
+      import { reconcileDashboardH5OAuthAuthority } from './src/dashboard/h5-oauth-authority.js';
+      import { hostedOAuthAppMarked, hostedOAuthTransportFor } from './src/utils/hosted-oauth-transport.js';
+      const configs = ${JSON.stringify([hosted])};
+      const authority = reconcileDashboardH5OAuthAuthority({
+        appId: ${JSON.stringify(HOSTED_APP_ID)}, dataDir: ${JSON.stringify(root)}, loadConfigs: () => configs,
+      });
+      console.log(JSON.stringify({ authority, marked: hostedOAuthAppMarked(${JSON.stringify(HOSTED_APP_ID)}),
+        ready: !!hostedOAuthTransportFor(${JSON.stringify(HOSTED_APP_ID)}) }));
+    `);
+    expect(seeded.authority.ok).toBe(true);
+    expect(seeded.marked).toBe(true);
+    expect(seeded.ready).toBe(true);
+
+    const exchangeSource = (configs: readonly HostedOAuthConfig[]) => `
+      import { createFeishuH5CodeExchanger } from './src/dashboard/h5-auth.js';
+      import { hostedOAuthAppMarked, hostedOAuthTransportFor } from './src/utils/hosted-oauth-transport.js';
+      const calls = [];
+      const fetchImpl = async (input, init) => {
+        const url = new URL(String(input));
+        calls.push({ path: url.pathname, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+        if (url.pathname.endsWith('/app_access_token/internal')) {
+          return Response.json({ code: 0, app_access_token: 'direct-app-token' });
+        }
+        return Response.json({ code: 0, data: { open_id: 'ou_after_restart_direct' } });
+      };
+      const exchanger = createFeishuH5CodeExchanger({
+        brand: 'feishu', appId: ${JSON.stringify(HOSTED_APP_ID)}, appSecret: ${JSON.stringify(MACHINE_SECRET_CANARY)},
+      }, { authorityDataDir: ${JSON.stringify(root)}, loadConfigs: () => ${JSON.stringify(configs)}, fetchImpl });
+      let outcome = 'resolved';
+      try { await exchanger.exchange('restart-code'); } catch { outcome = 'rejected'; }
+      console.log(JSON.stringify({ outcome, calls, marked: hostedOAuthAppMarked(${JSON.stringify(HOSTED_APP_ID)}),
+        transportNull: hostedOAuthTransportFor(${JSON.stringify(HOSTED_APP_ID)}) === null }));
+    `;
+
+    const removed = runChild(exchangeSource([]));
+    expect(removed.outcome).toBe('rejected');
+    expect(removed.calls).toHaveLength(0);
+    expect(removed.marked).toBe(true);
+    expect(removed.transportNull).toBe(true);
+
+    const direct = runChild(exchangeSource([{ larkAppId: HOSTED_APP_ID, larkTransport: { mode: 'direct' } }]));
+    expect(direct.outcome).toBe('resolved');
+    expect(direct.calls).toHaveLength(2);
+    expect(direct.marked).toBe(false);
   });
 
   it('revokes a single-route registration on later batch removal or direct transition before callback exchange', async () => {

@@ -147,6 +147,12 @@ export function __testOnly_resetHostedOAuthClient(): void {
   __testOnly_resetHostedOAuthTransports();
 }
 
+export function retainHostedOAuthAppUnavailable(appId: string): void {
+  configManagedApps.add(appId);
+  syncHostedOAuthApp(appId, true);
+  setHostedOAuthTransport(appId, null);
+}
+
 /** A configuration read failure must not leave an older hosted authority able
  * to complete a callback. Keep the hosted marker, but make its transport null. */
 export function invalidateHostedOAuthTransportConfigs(): void {
@@ -184,10 +190,21 @@ export function syncHostedOAuthTransport(config: HostedOAuthConfig): HostedOAuth
   }
 }
 
-/** Reconcile Dashboard's independently loaded bots.json snapshot. Removed bots
- * and hosted→direct transitions clear every config-managed app, regardless of
- * whether its last registration came from a single route or an earlier batch. */
+export function assertHostedOAuthConfigsUnique(configs: readonly HostedOAuthConfig[]): void {
+  const seen = new Set<string>();
+  for (const config of configs) {
+    if (seen.has(config.larkAppId)) throw new Error('Duplicate hosted OAuth app id in bot configuration');
+    seen.add(config.larkAppId);
+  }
+}
+
+/** Reconcile Dashboard's independently loaded bots.json snapshot. An explicit
+ * hosted→direct transition clears the marker in syncHostedOAuthTransport. A
+ * removed bot instead retains ownership with a null transport: its former
+ * hosted authority must not turn a residual AppSecret into direct OAuth. */
 export function syncHostedOAuthTransports(configs: readonly HostedOAuthConfig[]): void {
+  // Reject ambiguous authority before changing any process-local registration.
+  assertHostedOAuthConfigsUnique(configs);
   const next = new Set<string>();
   for (const config of configs) {
     if (config.larkTransport?.mode === 'hosted') next.add(config.larkAppId);
@@ -195,7 +212,8 @@ export function syncHostedOAuthTransports(configs: readonly HostedOAuthConfig[])
   }
   for (const appId of [...configManagedApps]) {
     if (next.has(appId)) continue;
-    configManagedApps.delete(appId);
-    syncHostedOAuthApp(appId, false);
+    // Direct configs have already cleared both ownership and marker above.
+    // Anything still owned here disappeared from the config batch entirely.
+    retainHostedOAuthAppUnavailable(appId);
   }
 }
