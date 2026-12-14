@@ -57,6 +57,7 @@ import { handleTmuxUpgradeCardAction, isTmuxUpgradeAction } from '../../core/tmu
 import { updateMessage, deleteMessage, replyMessage, sendMessage, sendUserMessage, sendEphemeralCard, deleteEphemeralCard, getMessageDetail, getChatModeStrict, getCachedChatModeStrict, isHumanOpenId, resolveUserUnionId as defaultResolveUserUnionId } from './client.js';
 import { buildSessionCard, buildStreamingCard, buildTuiPromptCard, buildTuiPromptProcessingCard, buildGrantResultCard, buildGrantRequesterNoticeCard, getCliDisplayName, truncateContent, buildConfigCard, buildConfigQuotaCard, buildConfigTextCard, CONFIG_UNSET, buildRepoSelectCard, frozenIdleLabel, STREAMING_CARD_PATCH_VERSION } from './card-builder.js';
 import type { GrantCardDelivery } from './card-builder.js';
+import { streamingCardSession } from '../../core/session-history-link.js';
 import { codexServiceTierBadge } from '../../services/codex-service-tier.js';
 import {
   findConfigField,
@@ -5140,7 +5141,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           { autoTitle: getBot(ds.larkAppId).config.streamingCardAutoTitle === true },
         );
         cardJson = buildStreamingCard(
-          ds.session.sessionId,
+          streamingCardSession(ds),
           sessionAnchorId(ds),
           readUrl,
           cardTitle,
@@ -5922,7 +5923,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         const unavailable = mode === 'screenshot' && !imageKey && !opts.canReceiveFreshFrame;
         const status = cachedStreamingCardStatus(ds);
         const cardJson = buildStreamingCard(
-          ds.session.sessionId,
+          streamingCardSession(ds),
           sessionAnchorId(ds),
           readUrl,
           turnTitle,
@@ -6203,7 +6204,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         // its Web Terminal port, so the status cannot assume a running CLI.
         const status = cachedStreamingCardStatus(ds);
         const cardJson = buildStreamingCard(
-          ds.session.sessionId,
+          streamingCardSession(ds),
           sessionAnchorId(ds),
           readUrl,
           turnTitle,
@@ -6322,7 +6323,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           { autoTitle: getBot(ds.larkAppId).config.streamingCardAutoTitle === true },
         );
         const cardJson = buildStreamingCard(
-          ds.session.sessionId,
+          streamingCardSession(ds),
           sessionAnchorId(ds),
           readUrl,
           turnTitle,
@@ -6758,7 +6759,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         // its Web Terminal port, so the status cannot assume a running CLI.
         const status = cachedStreamingCardStatus(ds);
         const cardJson = buildStreamingCard(
-          ds.session.sessionId,
+          streamingCardSession(ds),
           sessionAnchorId(ds),
           readUrl,
           turnTitle,

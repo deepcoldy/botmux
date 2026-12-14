@@ -891,6 +891,7 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     codexBrowser: body.codexBrowser,
     codexBrowserAutoApproveOrigins: body.codexBrowserAutoApproveOrigins,
     writableTerminalLinkInCard: body.writableTerminalLinkInCard,
+    sessionHistoryLinkInCard: body.sessionHistoryLinkInCard ?? bot.sessionHistoryLinkInCard,
     goalStatusCard: body.goalStatusCard,
     followUpReply: body.followUpReply,
     foldBackgroundUpdates: body.foldBackgroundUpdates,
@@ -11215,6 +11216,14 @@ export function CardBehaviorSection(props: {
                 void savePatch({ writableTerminalLinkInCard: checked }, 'writable', () => setWritableLink(previous));
               }}
             />
+            {providerOf(bot) === 'lark' && <ToggleRow
+              checked={bot.sessionHistoryLinkInCard === true}
+              disabled={busy !== null}
+              dataAction="toggle-session-history-link"
+              title={tr('botDefaults.sessionHistoryLink')}
+              help={tr('botDefaults.sessionHistoryLinkHelp')}
+              onChange={checked => void savePatch({ sessionHistoryLinkInCard: checked }, 'session-history-link')}
+            />}
             <ToggleRow
               checked={replyActions}
               disabled={busy !== null}
