@@ -60,6 +60,7 @@ import { dashboardLoginHref } from './auth-login.js';
 import { classifyFetchUnauthorized } from './fetch-auth-guard.js';
 import { ToastStack, toast } from './toast.js';
 import { createHashChangeHandler, navigateToHash, shouldForceSameRouteRemount } from './leave-guard.js';
+import { isPageErrorActive } from './page-error-state.js';
 import { ConfirmModalRoot } from './confirm-modal.js';
 import {
   NO_WORKBENCH_CAPABILITIES,
@@ -324,6 +325,7 @@ function renderNavAnchor(item: NavItem): React.JSX.Element {
           altKey: event.altKey,
           currentHash: location.hash,
           href: item.href,
+          pageErrorActive: isPageErrorActive(),
         })) {
           event.preventDefault();
           navigateToHash(item.href);

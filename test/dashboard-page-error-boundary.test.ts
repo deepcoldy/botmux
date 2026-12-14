@@ -2,6 +2,7 @@ import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PageErrorBoundary } from '../src/dashboard/web/page-error-boundary.js';
+import { isPageErrorActive, resetPageErrorActiveForTests } from '../src/dashboard/web/page-error-state.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -43,11 +44,18 @@ function CircularBoom(): React.ReactElement {
   throw cyclic;
 }
 
-function mount(): TestRenderer.ReactTestRenderer {
+// 抛出任意指定值，用于覆盖 undefined / 非标准 Error 等归一化路径。
+function ThrowValue({ value }: { value: unknown }): React.ReactElement {
+  throw value;
+}
+
+const renderers: TestRenderer.ReactTestRenderer[] = [];
+function mount(node: React.ReactElement = h(Boom)): TestRenderer.ReactTestRenderer {
   let renderer!: TestRenderer.ReactTestRenderer;
   act(() => {
-    renderer = TestRenderer.create(h(PageErrorBoundary, null, h(Boom)));
+    renderer = TestRenderer.create(h(PageErrorBoundary, null, node));
   });
+  renderers.push(renderer);
   return renderer;
 }
 
@@ -57,20 +65,27 @@ describe('PageErrorBoundary', () => {
   beforeEach(() => {
     shouldThrow = false;
     renderCount = 0;
+    resetPageErrorActiveForTests();
     consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
   });
 
   afterEach(() => {
+    // 卸载会触发 componentWillUnmount 清信号；再兜底重置，避免跨用例泄漏。
+    for (const renderer of renderers.splice(0)) {
+      try { act(() => { renderer.unmount(); }); } catch { /* 用例内已卸载 */ }
+    }
+    resetPageErrorActiveForTests();
     consoleError.mockRestore();
   });
 
-  it('正常渲染子页面', () => {
+  it('正常渲染子页面且不置错误信号', () => {
     const root = mount();
     expect(byClass(root, 'ok-marker')).toHaveLength(1);
     expect(byClass(root, 'page-error')).toHaveLength(0);
+    expect(isPageErrorActive()).toBe(false);
   });
 
-  it('子页面抛错时显示可恢复错误面板，而不是白屏', () => {
+  it('子页面抛错时显示可恢复错误面板，而不是白屏，并置错误信号', () => {
     shouldThrow = true;
     const root = mount();
     expect(byClass(root, 'ok-marker')).toHaveLength(0);
@@ -78,6 +93,7 @@ describe('PageErrorBoundary', () => {
     expect(panel).toHaveLength(1);
     // 错误文本透出，桌面端拿不到控制台时可复制反馈。
     expect(text(panel[0])).toContain('boom-from-page');
+    expect(isPageErrorActive()).toBe(true);
   });
 
   it('抛出循环引用等不可序列化的值时仍显示面板，不被边界自身打回白屏', () => {
@@ -87,7 +103,25 @@ describe('PageErrorBoundary', () => {
         root = TestRenderer.create(h(PageErrorBoundary, null, h(CircularBoom)));
       });
     }).not.toThrow();
+    renderers.push(root);
     expect(byClass(root, 'page-error-card')).toHaveLength(1);
+    expect(isPageErrorActive()).toBe(true);
+  });
+
+  it('抛出 undefined 时仍回收得到原始抛出信息，不丢失诊断文本', () => {
+    const root = mount(h(ThrowValue, { value: undefined }));
+    const panel = byClass(root, 'page-error-card');
+    expect(panel).toHaveLength(1);
+    expect(text(panel[0])).toContain('undefined');
+  });
+
+  it('error.stack 被改写成非字符串时格式化不抛错，仍显示面板', () => {
+    const weird = new Error('bad-stack');
+    (weird as unknown as { stack: number }).stack = 42;
+    const root = mount(h(ThrowValue, { value: weird }));
+    const panel = byClass(root, 'page-error-card');
+    expect(panel).toHaveLength(1);
+    expect(text(panel[0])).toContain('bad-stack');
   });
 
   it('错误文本不重复表头：stack 首行已含 name/message 时只保留一份', () => {
@@ -101,11 +135,12 @@ describe('PageErrorBoundary', () => {
     expect(full.indexOf('Error: boom-from-page')).toBe(full.lastIndexOf('Error: boom-from-page'));
   });
 
-  it('点击重试会重新挂载页面子树；错误消失后恢复内容', () => {
+  it('点击重试会重新挂载页面子树；错误消失后恢复内容并清信号', () => {
     shouldThrow = true;
     const root = mount();
     const before = renderCount;
     expect(byClass(root, 'page-error-card')).toHaveLength(1);
+    expect(isPageErrorActive()).toBe(true);
 
     shouldThrow = false;
     const retry = root.root.findAllByType('button')[0];
@@ -114,14 +149,24 @@ describe('PageErrorBoundary', () => {
     expect(byClass(root, 'ok-marker')).toHaveLength(1);
     expect(byClass(root, 'page-error-card')).toHaveLength(0);
     expect(renderCount).toBeGreaterThan(before);
+    expect(isPageErrorActive()).toBe(false);
   });
 
-  it('错误为确定性时重试不会无限循环，仍停留在错误面板', () => {
+  it('错误为确定性时重试不会无限循环，仍停留在错误面板且信号保持', () => {
     shouldThrow = true;
     const root = mount();
     act(() => { root.root.findAllByType('button')[0].props.onClick(); });
     act(() => { root.root.findAllByType('button')[0].props.onClick(); });
     expect(byClass(root, 'page-error-card')).toHaveLength(1);
     expect(byClass(root, 'ok-marker')).toHaveLength(0);
+    expect(isPageErrorActive()).toBe(true);
+  });
+
+  it('卸载仍处于错误面板的边界时清除信号', () => {
+    shouldThrow = true;
+    const root = mount();
+    expect(isPageErrorActive()).toBe(true);
+    act(() => { root.unmount(); });
+    expect(isPageErrorActive()).toBe(false);
   });
 });

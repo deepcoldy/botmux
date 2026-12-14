@@ -56,6 +56,10 @@ export function holdHashNavigation(from: string, to: string): boolean {
  * and a page left on the error panel could not recover by clicking its own
  * menu item (#5110).
  *
+ * This is deliberately gated on `pageErrorActive`: on a healthy page the native
+ * same-hash no-op must be preserved, because force-remounting would destroy
+ * unsaved local drafts of pages that do not register a leave guard.
+ *
  * Only an unmodified primary-button left click qualifies: middle-click and
  * modifier+click must keep the browser's "open in new tab/window" default.
  * Accepts a structural event shape so it stays unit-testable without a DOM.
@@ -69,6 +73,7 @@ export function shouldForceSameRouteRemount(input: {
   altKey: boolean;
   currentHash: string;
   href: string;
+  pageErrorActive: boolean;
 }): boolean {
   if (
     input.defaultPrevented
@@ -80,7 +85,8 @@ export function shouldForceSameRouteRemount(input: {
   ) {
     return false;
   }
-  return (input.currentHash || '#/') === input.href;
+  if ((input.currentHash || '#/') !== input.href) return false;
+  return input.pageErrorActive;
 }
 
 /**

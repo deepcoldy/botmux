@@ -4,7 +4,6 @@ const confirmMock = vi.fn(async () => true);
 vi.mock('../src/dashboard/web/confirm-modal.js', () => ({ confirm: (...a: any[]) => confirmMock(...a) }));
 
 const { createHashChangeHandler, holdHashNavigation, navigateToHash, pendingLeavePrompt, setLeaveGuard, shouldForceSameRouteRemount } = await import('../src/dashboard/web/leave-guard.js');
-
 const PROMPT = { title: 'Unsaved', message: 'Leave anyway?' };
 
 describe('leave guard', () => {
@@ -199,10 +198,15 @@ describe('shouldForceSameRouteRemount', () => {
     altKey: false,
     currentHash: '#/overview',
     href: '#/overview',
+    pageErrorActive: true,
   };
 
-  it('forces a remount only for an unmodified left click on the current route', () => {
+  it('forces a remount only for an unmodified left click on the current route while the error panel is up', () => {
     expect(shouldForceSameRouteRemount(base)).toBe(true);
+  });
+
+  it('keeps the native same-hash no-op on a healthy page so local drafts are not discarded', () => {
+    expect(shouldForceSameRouteRemount({ ...base, pageErrorActive: false })).toBe(false);
   });
 
   it('does nothing for a different route (the browser handles the hash change)', () => {

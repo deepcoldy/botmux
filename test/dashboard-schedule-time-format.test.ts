@@ -9,13 +9,14 @@ describe('formatScheduleNext', () => {
   it('formats with a valid time zone', () => {
     const out = formatScheduleNext(when, 'Asia/Shanghai');
     expect(out).toContain('2026');
+    expect(out).not.toBe(when);
   });
 
-  it('falls back to the default locale format when the time zone is unknown', () => {
+  it('falls back to the unambiguous ISO string when the time zone is unknown', () => {
     // 完整 ICU 的 Node 也会对非法时区抛 RangeError，可稳定复现 WKWebView 的失败。
-    const out = formatScheduleNext(when, 'Not/AZone');
-    expect(typeof out).toBe('string');
-    expect(out.length).toBeGreaterThan(0);
+    // 不能退回浏览器本地时区：那会把同一绝对时刻显示成另一个时区的墙钟时间
+    // （04:00Z 在上海应是 12:00，静默换时区会误导排程判断）。
+    expect(formatScheduleNext(when, 'Not/AZone')).toBe(when);
   });
 
   it('works without a time zone', () => {

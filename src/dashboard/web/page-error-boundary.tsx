@@ -1,6 +1,8 @@
 import React from 'react';
 import { ui } from './ui.js';
 import { createDashboardTranslator } from './i18n.js';
+import { copyText } from './clipboard.js';
+import { setPageErrorActive } from './page-error-state.js';
 
 interface PageErrorBoundaryProps {
   children: React.ReactNode;
@@ -16,15 +18,19 @@ const ERROR_DETAIL_LIMIT = 2000;
 
 function toErrorMessage(error: unknown): string {
   if (typeof error === 'string') return error;
-  // JSON.stringify 对循环引用 / BigInt 会抛；边界自身绝不能再抛，否则依旧白屏。
+  // JSON.stringify 对循环引用 / BigInt 会抛，对 undefined / function / symbol 会
+  // 合法地返回 undefined；两种情况都要回退到 String，边界自身绝不能再抛，否则依旧白屏。
+  let serialized: string | undefined;
   try {
-    return JSON.stringify(error);
+    serialized = JSON.stringify(error) as string | undefined;
   } catch {
-    try {
-      return String(error);
-    } catch {
-      return 'Unserializable error';
-    }
+    serialized = undefined;
+  }
+  if (typeof serialized === 'string') return serialized;
+  try {
+    return String(error);
+  } catch {
+    return 'Unserializable error';
   }
 }
 
@@ -52,20 +58,30 @@ export class PageErrorBoundary extends React.Component<PageErrorBoundaryProps, P
   }
 
   override componentDidCatch(error: unknown, info: React.ErrorInfo): void {
+    setPageErrorActive(true);
     // 桌面端 WKWebView 默认看不到控制台：保留 console.error，便于经 Safari 开发
     // 菜单或 BOTMUX_DESKTOP_DEBUG=1 抓到首个抛出点与组件栈。
     console.error('[dashboard] page render failed:', error, info?.componentStack ?? '');
   }
 
+  override componentWillUnmount(): void {
+    // 路由切换会 dispose 旧 root 并卸载本边界；若仍在错误面板，也要清掉信号。
+    if (this.state.error) setPageErrorActive(false);
+  }
+
   private errorText(): string {
     const error = this.state.error;
     if (!error) return '';
-    const header = `${error.name}: ${error.message}`;
-    const stack = (error.stack ?? '').trim();
+    // 抛出值可能把 name/message/stack 改写成非字符串（如 e.stack = 42），
+    // 这里逐字段归一化，保证格式化本身不会再向边界外抛错。
+    const name = typeof error.name === 'string' && error.name ? error.name : 'Error';
+    const message = typeof error.message === 'string' ? error.message : String(error.message);
+    const header = `${name}: ${message}`;
+    const stack = typeof error.stack === 'string' ? error.stack.trim() : '';
     if (!stack) return header.slice(0, ERROR_DETAIL_LIMIT);
     // V8 系 stack 首行通常就是 `name: message`，JSC 部分版本首行只有 message；
     // 都不要再拼一次表头，避免重复占用 2000 字预算、挤掉真正的栈帧。
-    if (stack.startsWith(header) || stack.startsWith(error.message)) {
+    if (stack.startsWith(header) || (message && stack.startsWith(message))) {
       return stack.slice(0, ERROR_DETAIL_LIMIT);
     }
     return `${header}\n${stack}`.slice(0, ERROR_DETAIL_LIMIT);
@@ -74,6 +90,7 @@ export class PageErrorBoundary extends React.Component<PageErrorBoundaryProps, P
   private handleRetry = (): void => {
     // 改 key 强制重新挂载页面子树（重跑数据拉取与 effect）；若错误是确定性的，
     // 会再次被本边界捕获并回到面板，不会无限重试。
+    setPageErrorActive(false);
     this.setState(current => ({ error: null, copied: false, resetKey: current.resetKey + 1 }));
   };
 
@@ -86,13 +103,10 @@ export class PageErrorBoundary extends React.Component<PageErrorBoundaryProps, P
   };
 
   private handleCopy = async (): Promise<void> => {
-    if (typeof navigator === 'undefined' || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') return;
-    try {
-      await navigator.clipboard.writeText(this.errorText());
-      this.setState({ copied: true });
-    } catch {
-      /* 剪贴板被拦截时静默：用户仍可手动选择 <pre> 里的文本。 */
-    }
+    // 复用全站复制助手：async clipboard 不可用/被拒时回退 execCommand，
+    // 仍失败则返回 false（<pre> 文本可手动选择）。只在确认真正复制成功后置「已复制」。
+    const ok = await copyText(this.errorText());
+    if (ok) this.setState({ copied: true });
   };
 
   override render(): React.ReactNode {
