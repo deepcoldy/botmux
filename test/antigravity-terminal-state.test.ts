@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
@@ -410,6 +410,61 @@ describe('Antigravity terminal topic state isolation', () => {
     prepareAntigravityTerminalState({ home, sessionId: 'dangling' });
     expect(existsSync(flagTarget)).toBe(false);
     expect(() => lstatSync(flagTarget)).toThrow();
+  });
+
+  it('preserves a foreign absolute symlink at the flag name during legacy migration', () => {
+    // P2 ownership: only the exact Botmux mirror (`../../<flag>`) may be
+    // removed; an absolute symlink to native state is user/agy-owned.
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'l@example.test' }));
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ unified: true }));
+    const root = prepareAntigravityTerminalState({ home, sessionId: 'foreign-link' });
+    const flagTarget = join(root, 'antigravity-oauth-token-unified-session');
+    const nativeState = join(home, 'native-state');
+    writeFileSync(nativeState, 'native-state');
+    rmSync(flagTarget, { force: true });
+    symlinkSync(nativeState, flagTarget);
+
+    prepareAntigravityTerminalState({ home, sessionId: 'foreign-link' });
+
+    expect(lstatSync(flagTarget).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(flagTarget)).toBe(nativeState);
+    expect(readFileSync(nativeState, 'utf8')).toBe('native-state');
+  });
+
+  it('repairs a dangling Botmux mirror into a concrete marker while host still selects unified', () => {
+    // Host flag existed at first prepare (canonical mirror linked), then the
+    // host flag is removed while the unified token remains and no legacy is
+    // present: host policy stays unified, so the dangling mirror must be
+    // replaced by a real empty marker the consumer can stat.
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ unified: true }));
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified-session'), '');
+    const root = prepareAntigravityTerminalState({ home, sessionId: 'repair-dangling' });
+    const flagTarget = join(root, 'antigravity-oauth-token-unified-session');
+    expect(lstatSync(flagTarget).isSymbolicLink()).toBe(true);
+
+    rmSync(join(shared, 'antigravity-oauth-token-unified-session'));
+    prepareAntigravityTerminalState({ home, sessionId: 'repair-dangling' });
+
+    expect(existsSync(flagTarget)).toBe(true);
+    expect(lstatSync(flagTarget).isSymbolicLink()).toBe(false);
+    expect(readFileSync(flagTarget, 'utf8')).toBe('');
+    const isolatedLayout = resolveAntigravityCredentialLayoutFromCliDir(root);
+    expect(selectAntigravityTokenPath(isolatedLayout)).toBe(isolatedLayout.unifiedTokenPath);
+  });
+
+  it('leaves a dangling foreign symlink untouched while host selects unified', () => {
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ unified: true }));
+    const root = prepareAntigravityTerminalState({ home, sessionId: 'foreign-dangling' });
+    const flagTarget = join(root, 'antigravity-oauth-token-unified-session');
+    rmSync(flagTarget, { force: true });
+    symlinkSync(join(home, 'does-not-exist'), flagTarget);
+
+    prepareAntigravityTerminalState({ home, sessionId: 'foreign-dangling' });
+
+    expect(lstatSync(flagTarget).isSymbolicLink()).toBe(true);
   });
 
   it('creates no credential links for a not-signed-in shared store and stays usable', () => {
