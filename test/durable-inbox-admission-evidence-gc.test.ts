@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { DurableCoordinationStore, DurableJson } from '../src/services/durable-coordination.js';
+import type { DurableAuxiliaryStateRecord, DurableCoordinationStore, DurableJson } from '../src/services/durable-coordination.js';
 import {
   createDefaultAuxiliaryGcNamespaces,
   createDurableAuxiliaryGc,
@@ -13,6 +13,7 @@ import {
 } from '../src/services/durable-auxiliary-gc.js';
 import {
   durableInboxAdmissionEvidenceStateKey,
+  parseDurableInboxAdmissionEvidence,
   readDurableInboxWorkerAccepted,
   recordDurableInboxDispatchStarted,
   recordDurableInboxWorkerAccepted,
@@ -508,5 +509,79 @@ describe('durable inbox admission evidence 7-day TTL GC (#4070)', () => {
       .toThrow(/non-negative finite/);
     expect(() => createDefaultAuxiliaryGcNamespaces({ inboxAdmissionEvidenceRetentionMs: Number.POSITIVE_INFINITY }))
       .toThrow(/non-negative finite/);
+  });
+});
+
+describe('parseDurableInboxAdmissionEvidence fail-closed envelope validation', () => {
+  const eventId = 'im.message.receive_v1:cli_test:om_parser';
+  const key = durableInboxAdmissionEvidenceStateKey(eventId);
+
+  function record(value: unknown, overrides: Partial<DurableAuxiliaryStateRecord> = {}): DurableAuxiliaryStateRecord {
+    return {
+      stateKey: key,
+      revision: 1,
+      value: value as DurableJson,
+      updatedAt: 1_700_000_000_000,
+      ...overrides,
+    };
+  }
+
+  const acceptedValue = { version: 1, type: 'botmux.inbox.worker-accepted', eventId, acceptedAt: 123 };
+  const startedValue = { version: 1, type: 'botmux.inbox.dispatch-started', eventId, startedAt: 456 };
+
+  it('accepts both canonical envelopes and reports the payload timestamp', () => {
+    expect(parseDurableInboxAdmissionEvidence(record(acceptedValue))).toEqual({
+      type: 'botmux.inbox.worker-accepted',
+      eventId,
+      timestamp: 123,
+    });
+    expect(parseDurableInboxAdmissionEvidence(record(startedValue))).toEqual({
+      type: 'botmux.inbox.dispatch-started',
+      eventId,
+      timestamp: 456,
+    });
+  });
+
+  it.each([
+    ['missing version', { type: 'botmux.inbox.worker-accepted', eventId, acceptedAt: 1 }],
+    ['version 0', { version: 0, type: 'botmux.inbox.worker-accepted', eventId, acceptedAt: 1 }],
+    ['version 2', { version: 2, type: 'botmux.inbox.worker-accepted', eventId, acceptedAt: 1 }],
+    ['string version', { version: '1', type: 'botmux.inbox.worker-accepted', eventId, acceptedAt: 1 }],
+    ['unknown type', { version: 1, type: 'botmux.inbox.unknown', eventId, acceptedAt: 1 }],
+    ['missing eventId', { version: 1, type: 'botmux.inbox.worker-accepted', acceptedAt: 1 }],
+    ['empty eventId', { version: 1, type: 'botmux.inbox.worker-accepted', eventId: '', acceptedAt: 1 }],
+    ['whitespace eventId', { version: 1, type: 'botmux.inbox.worker-accepted', eventId: '   ', acceptedAt: 1 }],
+    ['numeric eventId', { version: 1, type: 'botmux.inbox.worker-accepted', eventId: 42, acceptedAt: 1 }],
+    ['worker missing acceptedAt', { version: 1, type: 'botmux.inbox.worker-accepted', eventId }],
+    ['worker negative acceptedAt', { version: 1, type: 'botmux.inbox.worker-accepted', eventId, acceptedAt: -1 }],
+    ['worker fractional acceptedAt', { version: 1, type: 'botmux.inbox.worker-accepted', eventId, acceptedAt: 1.5 }],
+    ['worker string acceptedAt', { version: 1, type: 'botmux.inbox.worker-accepted', eventId, acceptedAt: '123' }],
+    ['dispatch missing startedAt', { version: 1, type: 'botmux.inbox.dispatch-started', eventId }],
+    ['dispatch negative startedAt', { version: 1, type: 'botmux.inbox.dispatch-started', eventId, startedAt: -1 }],
+    ['dispatch fractional startedAt', { version: 1, type: 'botmux.inbox.dispatch-started', eventId, startedAt: 1.5 }],
+    ['dispatch string startedAt', { version: 1, type: 'botmux.inbox.dispatch-started', eventId, startedAt: '456' }],
+  ])('rejects %s', (_label, value) => {
+    expect(parseDurableInboxAdmissionEvidence(record(value))).toBeUndefined();
+  });
+
+  it('rejects non-object envelopes and invalid row timestamps', () => {
+    for (const value of [null, undefined, 'nope', 42, true, ['array']]) {
+      expect(parseDurableInboxAdmissionEvidence(record(value))).toBeUndefined();
+    }
+    for (const updatedAt of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '1700000000000']) {
+      expect(parseDurableInboxAdmissionEvidence(record(acceptedValue, { updatedAt: updatedAt as number })))
+        .toBeUndefined();
+    }
+  });
+
+  it('rejects records outside the prefix or with a key/eventId mismatch', () => {
+    expect(parseDurableInboxAdmissionEvidence(record(acceptedValue, {
+      stateKey: `auxiliary::other-prefix::${'a'.repeat(64)}`,
+    }))).toBeUndefined();
+    expect(parseDurableInboxAdmissionEvidence(record(acceptedValue, {
+      stateKey: `${INBOX_ADMISSION_EVIDENCE_GC_PREFIX}${'a'.repeat(64)}`,
+    }))).toBeUndefined();
+    expect(parseDurableInboxAdmissionEvidence(record({ ...acceptedValue, eventId: 'other-event' })))
+      .toBeUndefined();
   });
 });
