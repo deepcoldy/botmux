@@ -1136,7 +1136,7 @@ export function buildReplyCardFooter(opts: {
   const brandSeg = !policy.brand ? null : brandFooterSegment(opts.brand);
   if (brandSeg) parts.push(brandSeg);
   const consoleUrl = normalizeReplyConsoleUrl(opts.presentation?.consoleUrl);
-  if (brandSeg && consoleUrl && !brandSegmentHasConsoleEntry(brandSeg, consoleUrl)) {
+  if (brandSeg && policy.console && consoleUrl && !brandSegmentHasConsoleEntry(brandSeg, consoleUrl)) {
     parts.push(`[${t('card.reply_console', undefined, opts.locale)}](${consoleUrl})`);
   }
   let hasUsage = false;

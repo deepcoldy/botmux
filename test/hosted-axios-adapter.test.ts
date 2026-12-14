@@ -408,6 +408,7 @@ describe('Hosted Axios adapter with the real Lark SDK', () => {
     }
 
     const forbiddenPaths = [
+      '/oauth/v3/token',
       '/open-apis/auth/v3/app_access_token/internal',
       '/open-apis/auth/v3/app_access_token',
       '/open-apis/auth/v3/tenant_access_token/internal',
@@ -418,7 +419,21 @@ describe('Hosted Axios adapter with the real Lark SDK', () => {
       '/open-apis/authen/v1/oidc/refresh_access_token',
       '/open-apis/authen/v2/oauth/token',
     ];
-    for (const url of forbiddenPaths) {
+    // Exercise every forbidden endpoint with an encoded unreserved character,
+    // not just the original tenant-token example.
+    const encodedForbiddenPaths = forbiddenPaths.map(path => path.replace(/[a-z]/,
+      char => `%${char.charCodeAt(0).toString(16)}`));
+    const ambiguousPaths = [
+      '/open-apis/auth/v3/tenant_access_token%5finternal',
+      '/open-apis/auth/v3/tenant_access_token%5Finternal',
+      '/open-apis/auth/v3/%74enant_access_token/internal',
+      '/open-apis/auth/v3/tenant_access_token%255finternal',
+      '/open-apis/auth/v3/tenant_access_token%zzinternal',
+      '/open-apis/auth/v3/tenant_access_token%c0%afinternal',
+      '/open-apis/im%2fv1/chats',
+      '/open-apis/im%5cv1/chats',
+    ];
+    for (const url of [...forbiddenPaths, ...encodedForbiddenPaths, ...ambiguousPaths]) {
       await expect(client.request({
         method: 'POST', url, data: { app_id: HOSTED_APP_ID, app_secret: MACHINE_SECRET_CANARY },
       })).rejects.toMatchObject({ code: 'ERR_HOSTED_TRANSPORT' });
