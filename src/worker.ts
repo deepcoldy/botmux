@@ -9732,7 +9732,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         )) {
           throw new Error(`turn authority mismatch before raw CLI write (${msg.turnId ?? '-'})`);
         }
-        refreshHostedHostToolsForActiveTurn();
+        if (typeof refreshHostedHostToolsForActiveTurn === 'function') refreshHostedHostToolsForActiveTurn();
         // A passthrough is a real CLI turn and can settle with a terminal, so it
         // gets the same write-anchored execution window as a queued message.
         markTurnExecutionStart(msg.turnId, undefined);
@@ -10387,7 +10387,7 @@ let durableTurnInFlight = false;
 let remoteRunnerRecoveredTurnInFlight = false;
 let remoteRunnerRecoveredTurnIdentity: { turnId: string; dispatchAttempt?: number } | undefined;
 const activeTurnAuthority = new ActiveTurnAuthority((previousTurnId, turnId) => {
-  refreshHostedHostToolsForActiveTurn();
+  if (typeof refreshHostedHostToolsForActiveTurn === 'function') refreshHostedHostToolsForActiveTurn();
   // Ordered IPC reaches the daemon before any output attributed to the steer.
   send({ type: 'active_turn_envelope_changed', previousTurnId, turnId });
 });
@@ -11685,8 +11685,8 @@ function reserveActiveTurn(input: {
   const identity = turnAuthorityIdentity(input);
   if (!identity.turnId) return true;
   const reserved = activeTurnAuthority.reserve(identity);
-  if (reserved) { refreshHostedHostToolsForActiveTurn(); return true; }
-  if (adoptActiveTurnWhenIsolationOff(identity)) { refreshHostedHostToolsForActiveTurn(); return true; }
+  if (reserved) { if (typeof refreshHostedHostToolsForActiveTurn === 'function') refreshHostedHostToolsForActiveTurn(); return true; }
+  if (adoptActiveTurnWhenIsolationOff(identity)) { if (typeof refreshHostedHostToolsForActiveTurn === 'function') refreshHostedHostToolsForActiveTurn(); return true; }
   const active = activeTurnAuthority.snapshot();
   log(
     `Rejected turn ${identity.turnId.slice(0, 12)} from this worker while turn `
@@ -11721,14 +11721,14 @@ function markActiveTurnStarted(input: {
     }));
   };
   if (activeTurnAuthority.reserve(identity) && activeTurnAuthority.markStarted(identity)) {
-    refreshHostedHostToolsForActiveTurn();
+    if (typeof refreshHostedHostToolsForActiveTurn === 'function') refreshHostedHostToolsForActiveTurn();
     syncHold();
     return;
   }
   // Isolation off ⇒ no principal gate to enforce, so a mismatch is a takeover,
   // not an error. Only an enforcing authority may throw here.
   if (adoptActiveTurnWhenIsolationOff(identity) && activeTurnAuthority.markStarted(identity)) {
-    refreshHostedHostToolsForActiveTurn();
+    if (typeof refreshHostedHostToolsForActiveTurn === 'function') refreshHostedHostToolsForActiveTurn();
     syncHold();
     return;
   }
@@ -12273,7 +12273,7 @@ function adoptInitialActiveTurn(parsed: {
     caller: parsed.trustedCaller,
     controller: parsed.trustedController,
   });
-  refreshHostedHostToolsForActiveTurn();
+  if (typeof refreshHostedHostToolsForActiveTurn === 'function') refreshHostedHostToolsForActiveTurn();
   if (typeof backgroundAuthorityHold !== 'undefined') {
     const adoptedSnap = activeTurnAuthority.snapshot();
     backgroundAuthorityHold.onForegroundTurnStarted({
@@ -12338,7 +12338,7 @@ function adoptDisplacedActiveTurn(parsed: {
     caller: parsed.trustedCaller,
     controller: parsed.trustedController,
   });
-  refreshHostedHostToolsForActiveTurn();
+  if (typeof refreshHostedHostToolsForActiveTurn === 'function') refreshHostedHostToolsForActiveTurn();
   if (typeof backgroundAuthorityHold !== 'undefined') {
     const adoptedSnap = activeTurnAuthority.snapshot();
     backgroundAuthorityHold.onForegroundTurnStarted({
