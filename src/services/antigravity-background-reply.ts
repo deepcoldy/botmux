@@ -232,7 +232,28 @@ export function antigravityPreviewSuppressedByFinalSend(input: {
   );
 }
 
-/** Antigravity 后台任务/子代理等待正文：始终自动交付，不依赖 followUpReply 开关。 */
+/**
+ * Antigravity 后台任务/子代理等待正文是否自动发往 IM：
+ * - 转写直发（`replyDelivery === 'transcript'`）、零注入（`zeroPrompt`）或接管
+ *   （`adoptMode`）模式下，终端正文就是主投递通道，始终自动送达、不依赖
+ *   `followUpReply`，避免长任务完成前的完整结论在唤醒后被覆盖丢失（PR #4862/#5026）。
+ * - 显式 `botmux send` 模式（`replyDelivery === 'send'`，非接管、非零注入）下，
+ *   `<botmux_routing>` 已告知模型用户看不到终端输出且须用 `botmux send` 回复；
+ *   模型等待后台命令时在终端随手写的占位句（如 `Waiting for ... (task-N)`）
+ *   归入 `followUpReply` 开关控制，默认关闭不再刷屏泄漏；轮次真正结束时的
+ *   `final_output` 兜底不受影响。
+ */
+export function shouldEmitAntigravityBackgroundReply(opts: {
+  adoptMode?: boolean;
+  zeroPrompt?: boolean;
+  replyDelivery?: 'send' | 'transcript';
+  followUpReply?: boolean;
+}): boolean {
+  if (opts.adoptMode || opts.zeroPrompt || opts.replyDelivery === 'transcript') return true;
+  return opts.followUpReply === true;
+}
+
+/** Antigravity 后台任务/子代理等待正文消息类型判定。 */
 export function isAntigravityBackgroundReply(cliId: string | undefined, msg: BackgroundReply): boolean {
   return cliId === 'antigravity' && msg.backgroundProgress === true
     && msg.progress === true && msg.source === 'text' && msg.turnReply !== true;

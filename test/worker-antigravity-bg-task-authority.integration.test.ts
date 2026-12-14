@@ -363,11 +363,17 @@ setInterval(() => {}, 1_000);
       .filter(m => m.type === 'screen_update' && m.status === 'idle');
     expect(idleUpdatesAfterTurnStarted, `Unexpected idle screen_updates after turn started:\n${JSON.stringify(postTurnMessages, null, 2)}\nLogs:\n${logTextWhileRunning}`).toEqual([]);
 
-    // 正文先送达，但仍在等待的任务不能被当作成功终态。
-    await waitFor(() => messages.some(m => m.type === 'absorbed_reply' && m.turnId === turnId), logs);
-    expect(messages.filter(m => m.type === 'absorbed_reply' && m.turnId === turnId)).toMatchObject([
-      { answer: '等待 BOE 与 PPE 升级工单下发返回结果。', progress: true, backgroundProgress: true },
-    ]);
+    // 零注入模式正文先送达，默认 send 模式在 followUpReply 关闭时不泄露中途等待占位文本；
+    // 两种模式下仍在等待的任务都不能被当作成功终态。
+    if (promptInjection === 'none') {
+      await waitFor(() => messages.some(m => m.type === 'absorbed_reply' && m.turnId === turnId), logs);
+      expect(messages.filter(m => m.type === 'absorbed_reply' && m.turnId === turnId)).toMatchObject([
+        { answer: '等待 BOE 与 PPE 升级工单下发返回结果。', progress: true, backgroundProgress: true },
+      ]);
+    } else {
+      await new Promise(resolveSleep => setTimeout(resolveSleep, 250));
+      expect(messages.filter(m => m.type === 'absorbed_reply' && m.turnId === turnId)).toEqual([]);
+    }
     expect(messages.some(m => m.type === 'final_output' && m.turnId === turnId)).toBe(false);
 
     // Reproduce an IM Queue arrival while the old command is still RUNNING.
@@ -641,6 +647,7 @@ setInterval(() => {}, 1_000);
       cliPathOverride: fakeCli,
       backendType: 'pty',
       sandbox: false,
+      promptInjection: 'none',
       prompt: '',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',

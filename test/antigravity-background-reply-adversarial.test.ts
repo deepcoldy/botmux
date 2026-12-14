@@ -53,7 +53,7 @@ function rig(sharedRoot?: string) {
     antigravityBackgroundReplyPreview: new AntigravityBackgroundReplyPreview(() => receiptPath),
     codexBridgeFallbackActive: () => true,
     sessionId: 'sid-background',
-    replyDeliveryMode: () => 'send',
+    replyDeliveryMode: () => 'transcript',
     bridgeMarkerPath: () => markerPath,
     closeRequested: false,
     existsSync, readFileSync,
@@ -394,13 +394,14 @@ describe('Background preview overlap probes', () => {
       const receipts: any[] = [];
       const daemonScope: Record<string, any> = {
         ownsLifecycleMutation: () => true,
-        ds: { session: { sessionId: 'sid-background', rootMessageId: 'om_root' }, larkAppId: 'api_bot', chatId: 'oc_test' },
+        ds: { session: { sessionId: 'sid-background', rootMessageId: 'om_root', promptInjection: 'none' }, larkAppId: 'api_bot', chatId: 'oc_test' },
         config: { session: { dataDir: h.root } }, antigravityBackgroundDeliveryPath, skipAntigravityBackgroundDelivery, bridgePostText,
         getBot: () => ({ config: { apiOnly: true, followUpReply: false } }),
         effectiveCliId: 'antigravity',
         isAntigravityBackgroundReply, isAntigravityOrdinaryProgress,
         isDutyTurn: () => false, isDutyOwnerTurn: () => false,
         isSilentMessageListenerSession: () => false, larkTransportEnabled,
+        logger: { debug: () => {}, warn: () => {}, error: () => {}, info: () => {} }, t: 'api-test',
         worker: { killed: false, send: (m: any) => receipts.push(m) },
       };
       daemonScope.managedAuxUiSuppressed = loadWorkerPoolClosure('managedAuxUiSuppressed', daemonScope);

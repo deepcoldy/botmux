@@ -6,7 +6,7 @@ import { resolveCliSpawn } from './core/self-spawn.js';
 import { InternalParentParkControl, type InternalParkControlRequest } from './core/internal-parent-park-control.js';
 import { resolveCurrentInternalTaskAuthority, type CurrentInternalTaskAuthorityDocument } from './cli/current-execution.js';
 import { INTERNAL_TASK_AUTHORITY_SCHEMA } from './services/internal-task-authority.js';
-import { AntigravityBackgroundReplyPreview } from './services/antigravity-background-reply.js';
+import { AntigravityBackgroundReplyPreview, shouldEmitAntigravityBackgroundReply } from './services/antigravity-background-reply.js';
 import { antigravityBackgroundDeliveryPath } from './services/antigravity-background-delivery.js';
 import { hasDutyPublishPermission, isDutyTurn } from './utils/duty-turn.js';
 import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedModel, type ModelRemovalInterruptReceipt } from './core/model-removal-interrupt.js';
@@ -17574,6 +17574,13 @@ const codexMidTurnReplyCollectors = new WeakMap<CodexPendingTurn, CodexMidTurnRe
 function publishAntigravityBackgroundReply(turn: CodexPendingTurn, candidate: CodexBridgeEvent): void {
   if (!codexBridgeFallbackActive()) return;
   const adoptMode = lastInitConfig?.adoptMode === true;
+  const deliveryMode = replyDeliveryMode();
+  if (!candidate.antigravityProgress && !shouldEmitAntigravityBackgroundReply({
+    adoptMode,
+    zeroPrompt: lastInitConfig?.promptInjection === 'none',
+    replyDelivery: deliveryMode,
+    followUpReply: foldReplyEnabled(),
+  })) return;
   const pending = codexBridgeQueue.peek();
   const index = pending.indexOf(turn);
   // 未开始的 type-ahead 输入不能截断当前轮次的显式发送归因窗口。
@@ -17582,7 +17589,7 @@ function publishAntigravityBackgroundReply(turn: CodexPendingTurn, candidate: Co
     : undefined;
   const preview = antigravityBackgroundReplyPreview.take(turn, candidate, {
     sessionId, chatId: lastInitConfig?.chatId, rootMessageId: lastInitConfig?.rootMessageId,
-    adoptMode, replyDelivery: replyDeliveryMode(), markers: adoptMode ? [] : readSendMarkers(), nextBoundaryMs,
+    adoptMode, replyDelivery: deliveryMode, markers: adoptMode ? [] : readSendMarkers(), nextBoundaryMs,
   });
   if (preview) send(preview);
 }
@@ -17591,7 +17598,9 @@ function observeCodexMidTurnReply(ev: CodexBridgeEvent, turn: CodexPendingTurn):
   if (structuredBridgeIs('antigravity')
     && (ev.antigravityBackgroundProgress || ev.antigravityProgress) && ev.assistantMessage) {
     // Ordinary tool-call narration follows the bot's live followUpReply switch
-    // (off by default); background waiting replies remain automatic.
+    // (off by default); background waiting replies also follow it in explicit
+    // `botmux send` mode (see shouldEmitAntigravityBackgroundReply) while
+    // remaining automatic in transcript / zero-prompt / adopt modes.
     if (ev.antigravityProgress && !foldReplyEnabled()) return;
     // A restored pending turn may replay its earlier planner records. Only
     // new ordinary progress is useful; background replies retain their own

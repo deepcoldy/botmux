@@ -34,7 +34,7 @@ import { dutyStreamingCardSuppressed, isDutyOwnerTurn, isDutyTurn } from '../uti
 import { linkRecoveryOutcomeContinuation, observeRecoveryStarted } from './recovery-outcome.js';
 import { bridgePostText, finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
 import { canonicalPathNearest } from './cli-identity.js';
-import { isAntigravityBackgroundReply, isAntigravityOrdinaryProgress } from '../services/antigravity-background-reply.js';
+import { isAntigravityBackgroundReply, isAntigravityOrdinaryProgress, shouldEmitAntigravityBackgroundReply } from '../services/antigravity-background-reply.js';
 import { ANTIGRAVITY_PROVIDER_DEDUP_MS, antigravityBackgroundDeliveryPath, beginAntigravityBackgroundDelivery, completeAntigravityBackgroundDelivery, handoffAntigravityBackgroundDelivery, readAntigravityBackgroundDelivery, skipAntigravityBackgroundDelivery, type AntigravityBackgroundDeliveryIdentity } from '../services/antigravity-background-delivery.js';
 import { freezeBytedcliHostLayout } from './bytedcli-host-layout.js';
 import { bytecloudExportBlocked, persistBytedcliStrictSession, bytedcliStrictMarkerRoot } from './bytedcli-strict-session.js';
@@ -41633,16 +41633,6 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Ignored absorbed_reply from a session that cannot fold input`);
           break;
         }
-        // Opt-in per bot, read live: turning it off stops posting at once.
-        // Antigravity background waiting replies remain automatic because the
-        // turn pauses for background work; ordinary pre-tool progress follows
-        // the same followUpReply switch as Codex.
-        let followUpReply = false;
-        try { followUpReply = getBot(ds.larkAppId).config.followUpReply === true; } catch { /* bot gone */ }
-        if (!backgroundProgress && !followUpReply) {
-          logger.info(`[${t}] Follow-up reply not posted: followUpReply is off`);
-          break;
-        }
         const backgroundPath = backgroundProgress
           ? antigravityBackgroundDeliveryPath(config.session.dataDir, ds.session.sessionId) : undefined;
         const backgroundIdentity = {
@@ -41654,13 +41644,37 @@ function setupWorkerHandlers(
           chatId: ds.chatId, rootMessageId: sessionAnchorId(ds),
           text: bridgePostText(msg.answer, ds.adoptedFrom != null),
         };
-        if (managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) {
-          if (backgroundProgress) skipAntigravityBackgroundDelivery(backgroundPath, backgroundIdentity, msg.replyUuid);
-          if (backgroundProgress && !worker.killed) worker.send({
+        const skipBackgroundDelivery = () => {
+          if (!backgroundProgress) return;
+          skipAntigravityBackgroundDelivery(backgroundPath, backgroundIdentity, msg.replyUuid);
+          if (!worker.killed) worker.send({
             type: 'absorbed_reply_skipped', turnId: msg.turnId,
             ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
             replyUuid: msg.replyUuid,
           });
+        };
+        // Opt-in per bot, read live: turning it off stops posting at once.
+        // Antigravity background waiting replies remain automatic in transcript /
+        // zero-prompt / adopt modes, and follow followUpReply in explicit send
+        // mode; ordinary pre-tool progress always follows followUpReply.
+        let followUpReply = false;
+        try { followUpReply = getBot(ds.larkAppId).config.followUpReply === true; } catch { /* bot gone */ }
+        const backgroundPromptInjection = backgroundProgress ? sessionPromptInjection(ds) : undefined;
+        const backgroundReplyAllowed = backgroundProgress && shouldEmitAntigravityBackgroundReply({
+          adoptMode: ds.adoptedFrom != null || ds.session.adoptedFrom != null,
+          zeroPrompt: backgroundPromptInjection === 'none',
+          replyDelivery: effectiveReplyDelivery(ds.larkAppId, effectiveCliId, backgroundPromptInjection, {
+            sessionSandbox: ds.session.sandbox,
+          }),
+          followUpReply,
+        });
+        if (backgroundProgress ? !backgroundReplyAllowed : !followUpReply) {
+          skipBackgroundDelivery();
+          logger.info(`[${t}] Follow-up reply not posted: followUpReply is off`);
+          break;
+        }
+        if (managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) {
+          skipBackgroundDelivery();
           break;
         }
         if (!msg.answer.trim()) break;
