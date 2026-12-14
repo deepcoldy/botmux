@@ -825,8 +825,10 @@ export class IdleDetector {
     if (!hasBusy && rootTerminal) {
       this.programStatusRecords.delete('');
     }
-    this.programStatusBlockInfo = null;
-    this.programStatusErrorMsg = undefined;
+    // Recompute cached block/error DTOs from the surviving records: with busy
+    // children retained (ADV2) a blocked child must keep its block info rather
+    // than being wiped by an unconditional clear.
+    this.refreshProgramStatusInfo();
     this.clearProgramStatusFallback();
     this.programStatusAuthority = true;
     if (!hasBusy && this.programStatusRecords.size === 0) {

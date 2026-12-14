@@ -600,6 +600,21 @@ describe('IdleDetector program status', () => {
     detector.dispose();
   });
 
+  // Retaining a busy blocked child for later drain must keep its cached block
+  // DTO; releasing the carry must recompute info rather than wipe it.
+  it('keeps the blocked child DTO when a replacement drops the carry', () => {
+    const detector = new IdleDetector(makeCli());
+    detector.observeProgramStatus({ state: 'blocked', id: 'q/1', kind: 'question', msg: 'Which?' });
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'done' }); // fold with blocked child busy
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true); // replacement drops carry
+    expect(detector.programStatusBlock()).toEqual({ kind: 'question', msg: 'Which?' });
+    detector.dispose();
+  });
+
   // A root busy report that arrives while a FOLDED guard is sitting in the
   // reset carry (before the next write adopts it) is the successor turn's own
   // start evidence and must invalidate the stale folded carry. Otherwise the
