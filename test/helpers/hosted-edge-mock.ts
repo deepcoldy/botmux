@@ -86,6 +86,8 @@ export interface MockStackControls {
     headers?: Record<string, string>;
     body: unknown;
   };
+  /** Optional message read fixtures for real CLI history/quoted proxy tests. */
+  messageItems?: Array<Record<string, unknown>>;
 }
 
 export interface MockStack {
@@ -294,6 +296,23 @@ export async function startMockStack(): Promise<MockStack> {
         rec.bodyText = bodyText;
         res.writeHead(fault.status, { 'content-type': 'application/json; charset=utf-8', ...(fault.headers ?? {}) });
         res.end(bodyText);
+        return;
+      }
+
+      // Optional message.read fixtures. Kept opt-in so existing unknown-route
+      // probes retain their original 404 behaviour.
+      if (stack.controls.messageItems && req.method === 'GET' && url.pathname === '/open-apis/im/v1/messages') {
+        sendJson(res, 200, {
+          code: 0, msg: 'success',
+          data: { items: stack.controls.messageItems, has_more: false },
+        });
+        return;
+      }
+      const messageDetailMatch = /^\/open-apis\/im\/v1\/messages\/([^/]+)$/.exec(url.pathname);
+      if (stack.controls.messageItems && req.method === 'GET' && messageDetailMatch) {
+        const messageId = decodeURIComponent(messageDetailMatch[1]!);
+        const items = stack.controls.messageItems.filter(item => item.message_id === messageId);
+        sendJson(res, 200, { code: 0, msg: 'success', data: { items, has_more: false } });
         return;
       }
 

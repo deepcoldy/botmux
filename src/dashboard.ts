@@ -58,6 +58,8 @@ import {
   platformAuthSessionsToRevoke,
   resolveDashboardIdentity,
   resolveDashboardRequestGate,
+  isDashboardCoManager,
+  isPlatformDashboardOwner,
   resolvePlatformRequestBinding,
   type DashboardRequestIdentity,
 } from './dashboard/request-identity.js';
@@ -5374,6 +5376,12 @@ const server = createServer(async (req, res) => {
     // `legacyAuthed` directly, so a co-manager can help maintain settings /
     // schedules / groups without being able to run arbitrary commands.
     const authed = canManageHost;
+    const coManager = isDashboardCoManager(requestIdentity);
+    // Broad platform-owner class (includes actorless machine grants): used
+    // for owner-only prohibitions such as proxy-publish. The narrow
+    // `coManager` above additionally requires an attributable person union and
+    // gates the new append/read surface.
+    const platformOwner = isPlatformDashboardOwner(requestIdentity);
     // The session board is the one surface where `!authed` must NOT mean
     // "anonymous". `/api/sessions` and `/events` are exactly the two paths
     // workbenchH5Capability grants as `workbench.view`, and the same identity
@@ -5514,6 +5522,7 @@ const server = createServer(async (req, res) => {
       return jsonRes(res, 200, {
         ok: true,
         capabilities: { ...projectWorkbenchOperationCapabilities(requestIdentity),
+          ...(allowOwnerActor || coManager ? { canAppendPrivateHistory: true } : {}),
           ...(requestIdentity?.kind === 'feishu-h5' && requestIdentity.principalUnionId ? { canRequestGuidance: true } : {}),
         },
       });
@@ -8183,15 +8192,30 @@ const server = createServer(async (req, res) => {
 
     if (req.method === 'POST' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/private-guidance$/))) {
       const operatorUnionId = requestIdentity?.kind === 'feishu-h5' ? requestIdentity.principalUnionId : undefined;
-      if (!requestIdentity || (!authed && !operatorUnionId)) return jsonRes(res, 403, { error: '值班管理身份才能访问' });
+      if (!requestIdentity || (!authed && !coManager && !operatorUnionId)) return jsonRes(res, 403, { error: '值班管理身份才能访问' });
       if (!enforceControlCsrf(req, res, requestIdentity)) return;
       const sid = decodeURIComponent(m[1]);
       const owner = aggregator.ownerOf(sid);
       if (!owner) return jsonRes(res, 404, { error: 'unknown_session' });
-      const { op, text, images, attachments, revision, turnId, target, allowPublish } = (await readJsonBody(req, allowOwnerActor ? DASHBOARD_IMAGE_JSON_LIMIT : 48_000) ?? {}) as Record<string, unknown>;
-      if ((op === 'append' || op === 'guide' || op === 'publish-answer') && !allowOwnerActor) return jsonRes(res, 403, { error: '需要后台管理员身份' });
-      const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/private-guidance`, {
-        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op, text, images, attachments, revision, turnId, target, allowPublish, ...(authed ? {} : { operatorUnionId }) }),
+      const { op, text, images, attachments, revision, turnId, target, allowPublish } = (await readJsonBody(req, allowOwnerActor || coManager ? DASHBOARD_IMAGE_JSON_LIMIT : 48_000) ?? {}) as Record<string, unknown>;
+      const privateAppend = coManager && op === 'append' && allowPublish !== true;
+      if (!allowOwnerActor && !privateAppend && (op === 'append' || op === 'guide' || op === 'publish-answer')) {
+        return jsonRes(res, 403, { error: '需要后台管理员身份' });
+      }
+      // Proxy-publish stays owner-only for EVERY platform owner-role identity,
+      // including an actorless dashboard:manage machine grant: such an identity
+      // is not the legacy machine owner and must not reach the daemon publish
+      // path. The positive append/read narrow surface is separately gated by
+      // the attributable `coManager` predicate.
+      if (platformOwner && op === 'publish') return jsonRes(res, 403, { error: '需要后台管理员身份' });
+      // Low-privilege attributable co-managers may only open or append-as-self.
+      if (coManager && !authed && op !== 'open' && !privateAppend) return jsonRes(res, 403, { error: '需要后台管理员身份' });
+      const guidanceRoute = privateAppend ? 'private-guidance-v2' : 'private-guidance';
+      const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/${guidanceRoute}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op, text, images, attachments, revision, turnId, target, allowPublish,
+          ...(authed ? {} : { operatorUnionId }),
+          ...(coManager ? { coManager: { unionId: requestIdentity.principalUnionId } } : {}),
+        }),
       });
       res.writeHead(upstream.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       res.end(await upstream.text());
@@ -8237,12 +8261,12 @@ const server = createServer(async (req, res) => {
       const sid = decodeURIComponent(m[1]);
       const mid = decodeURIComponent(m[2]);
       const rkey = decodeURIComponent(m[3]);
-      if (mid.startsWith('duty-image-') && !allowOwnerActor) return jsonRes(res, 403, { error: '需要后台管理员身份' });
+      if (mid.startsWith('duty-image-') && !allowOwnerActor && !coManager) return jsonRes(res, 403, { error: '需要后台管理员身份' });
       const owner = aggregator.ownerOf(sid);
       if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
       const upstream = await proxyToDaemon(
         owner,
-        `/api/sessions/${encodeURIComponent(sid)}/media/${encodeURIComponent(mid)}/${encodeURIComponent(rkey)}${url.search ?? ''}`,
+        `/api/sessions/${encodeURIComponent(sid)}/media/${encodeURIComponent(mid)}/${encodeURIComponent(rkey)}${url.search}`,
         { method: 'GET' },
       );
       const body = Buffer.from(await upstream.arrayBuffer());

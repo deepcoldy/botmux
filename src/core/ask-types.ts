@@ -46,10 +46,15 @@ export interface AskInputField {
   max?: number;
 }
 
+// The full patch is persisted with the request and replayed on reconnect.
+export const MAX_ASK_DIFF_BYTES = 128 * 1024;
+
 /** 多问多选模型中一个问题的描述。`key` 是问题的稳定标识符（可选，默认用序号），
  *  `label` 是人类可读的标题（暂保留向后兼容），`prompt` 是问题正文，
  *  `options` 是该问题的选项列表，`multiSelect` 表示是否允许多选。 */
 export interface AskQuestion {
+  /** One unified diff for the whole explicit Ask, carried by its first question. */
+  diff?: string;
   /** Opt-in Card 2.0 form input; legacy inputMode=text remains a chat reply. */
   input?: AskInputField;
   /** Disable free-form answers for constrained/native permission choices. */
@@ -417,7 +422,8 @@ export function isCustomReply(result: AskResult): boolean {
 /** Card dispatcher contract. The im/lark side registers a dispatcher via
  *  `setCardDispatcher`; the broker is otherwise IM-agnostic. */
 export interface AskCardDispatcher {
-  send(ask: PendingAsk): Promise<{ messageId: string }>;
+  /** Multi-step dispatchers can recheck after each await before sending more messages. */
+  send(ask: PendingAsk, isLive?: () => boolean): Promise<{ messageId: string }>;
   /** Called when an ask settles (answered / timedOut / invalidated). Card
    *  builder uses this to PATCH the card into a terminal state. Best-effort —
    *  the broker does not block on it. */

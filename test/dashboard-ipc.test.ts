@@ -84,6 +84,7 @@ import { writeRoleComposition, writeRoleFile, writeTeamRoleFile } from '../src/c
 import {
   _allAskIds,
   _resetForTest as resetAskBrokerForTest,
+  listPendingAsks,
   registerAsk,
   setCardDispatcher,
 } from '../src/core/ask-broker.js';
@@ -1582,6 +1583,48 @@ describe('Desktop ask IPC', () => {
     });
     expect(duplicate.status).toBe(409);
     expect(await duplicate.json()).toEqual({ ok: false, error: 'already_settled' });
+  });
+
+  it('hides patch-bearing review asks from the desktop pending surface', async () => {
+    setCardDispatcher({ send: async () => ({ messageId: 'om_dashboard_ask' }) });
+    const baseQuestion = {
+      larkAppId: 'app-one',
+      chatId: 'oc-chat',
+      rootMessageId: 'om-root',
+      sessionId: 'session-one',
+      timeoutMs: 30_000,
+    };
+    void registerAsk({
+      ...baseQuestion,
+      questions: [{ prompt: '普通确认？', options: [{ key: 'yes', label: '继续' }], multiSelect: false }],
+    });
+    void registerAsk({
+      ...baseQuestion,
+      questions: [{
+        prompt: '采纳配置变更？',
+        options: [{ key: 'yes', label: '采纳' }],
+        multiSelect: false,
+        diff: '--- a/config.json\n+++ b/config.json\n@@ -1 +1 @@\n-a\n+b\n',
+      }],
+    });
+    // Let both async dispatches settle their bookkeeping.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const [normalId, diffId] = _allAskIds();
+    expect(normalId).toBeTruthy();
+    expect(diffId).toBeTruthy();
+    expect(listPendingAsks()).toHaveLength(2);
+
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const base = `http://127.0.0.1:${handle.port}`;
+    const pendingPath = '/api/asks/pending';
+    const pending = await fetch(`${base}${pendingPath}`, {
+      headers: trustedHostHeaders('GET', pendingPath, handle.port),
+    });
+    expect(pending.status).toBe(200);
+    const body = await pending.json() as { asks: Array<{ askId: string }> };
+    expect(body.asks.map(ask => ask.askId)).toEqual([normalId]);
+    expect(body.asks.some(ask => ask.askId === diffId)).toBe(false);
   });
 });
 
@@ -16195,18 +16238,21 @@ describe('PUT /api/bot-card-prefs — reply footer master and blocks', () => {
       handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
       const base = `http://127.0.0.1:${handle.port}`;
       const save = (body: unknown) => fetch(`${base}/api/bot-card-prefs`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-      const disabled = await save({ replyFooterEnabled: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
+      const disabled = await save({ replyFooterEnabled: false, replyFooterConsole: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
       expect(disabled.status).toBe(200);
-      expect(await disabled.json()).toMatchObject({ ok: true, replyFooterEnabled: false, replyFooterModel: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
+      expect(await disabled.json()).toMatchObject({ ok: true, replyFooterEnabled: false, replyFooterConsole: false, replyFooterModel: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
+      expect((await save({ replyFooterConsole: 'false' })).status).toBe(400);
       expect((await save({ replyFooterEffortSource: 'false' })).status).toBe(400);
       const invalid = await save({ replyFooterEnabled: 'true', replyFooterModel: true });
       expect(invalid.status).toBe(400);
-      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({ replyFooterEnabled: false, replyFooterModel: false });
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({ replyFooterEnabled: false, replyFooterConsole: false, replyFooterModel: false });
       const enabled = await save({ replyFooterEnabled: true });
       expect(enabled.status).toBe(200);
       const readback = await (await fetch(`${base}/api/bot-default-oncall`)).json();
-      expect(readback).toMatchObject({ replyFooterModel: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
-      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({ replyFooterModel: false, replyFooterUsage: false, brandLabel: 'KEEP' });
+      expect(readback).toMatchObject({ replyFooterConsole: false, replyFooterModel: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({ replyFooterConsole: false, replyFooterModel: false, replyFooterUsage: false, brandLabel: 'KEEP' });
+      expect((await save({ replyFooterConsole: true })).status).toBe(200);
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).not.toHaveProperty('replyFooterConsole');
       expect((await save({ replyFooterEffortSource: true })).status).toBe(200);
       expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).not.toHaveProperty('replyFooterEffortSource');
     } finally {

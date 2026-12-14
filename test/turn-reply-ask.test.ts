@@ -398,6 +398,7 @@ describe('Ask inside the running reply card', () => {
       session: { sessionId: 'sid', rootMessageId: 'om_root' } } as DaemonSession;
     const origin = { originTurnId: 'om_turn' };
     expect(replyCardAskTarget(ds, input, origin)).toEqual(input.replyCardTarget);
+    expect(replyCardAskTarget(ds, { ...input, questions: [{ ...input.questions[0]!, diff: '--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b' }] }, origin)).toBeUndefined();
     expect(replyCardAskTarget(ds, input, { originTurnId: 'om_other' })).toBeUndefined();
     expect(replyCardAskTarget(ds, { ...input, chatId: 'oc_other' }, origin)).toBeUndefined();
     expect(replyCardAskTarget(ds, input, { ...origin, originDispatchAttempt: 2 })).toBeUndefined();

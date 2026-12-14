@@ -1155,7 +1155,7 @@ import {
   shouldAllowTypeAheadOnReattach,
   shouldPrepareInitialPromptArg,
 } from './services/queued-activation-reconcile.js';
-import { claudeComposerHoldsInput, decideSessionStartGatedSubmitWarning, diagnoseBackendSubmitFailure, diagnoseSubmitFailure, shouldWaitThroughBusyTurn, SUBMIT_POST_SESSION_START_GRACE_MS as DEFAULT_SUBMIT_POST_SESSION_START_GRACE_MS, type SubmitFailureDiagnosisReason } from './services/submit-failure-diagnosis.js';
+import { claudeComposerHoldsInput, decideSessionStartGatedSubmitWarning, diagnoseBackendSubmitFailure, diagnoseSubmitFailure, programStatusRulesOutPtyActivity, shouldWaitThroughBusyTurn, SUBMIT_POST_SESSION_START_GRACE_MS as DEFAULT_SUBMIT_POST_SESSION_START_GRACE_MS, type SubmitFailureDiagnosisReason } from './services/submit-failure-diagnosis.js';
 import {
   runAdoptQueuedWriteSequence,
   runAdoptRawInputSequence,
@@ -5732,6 +5732,22 @@ let startupCommandsInProgress = false;
  *  command still parked in the composer even if the idle report arrived while
  *  runStartupCommands was still inside its initial wait loop. */
 let lastProgramStatusIdleAtMs = 0;
+/** Latest working/blocked OSC 7501 report this spawn (0 = none) and whether
+ *  any report was accepted this spawn. See programStatusRulesOutPtyActivity. */
+let lastProgramStatusBusyAtMs = 0;
+let programStatusReportedThisSpawn = false;
+
+/** Whether program status proves a write at `sinceMs` was never taken, so PTY
+ *  repaints are not evidence that it is still being processed. */
+function submitPtyActivityRuledOut(sinceMs: number): boolean {
+  return programStatusRulesOutPtyActivity({
+    provesSubmitStart: cliAdapter?.programStatusProvesSubmitStart === true,
+    reportedThisSpawn: programStatusReportedThisSpawn,
+    heldBusyNow: idleDetector?.programStatusHeldBusy() === true,
+    lastBusyAtMs: lastProgramStatusBusyAtMs,
+    sinceMs,
+  });
+}
 
 let startupCommandAckHold: {
   cmd: string;
@@ -19014,7 +19030,11 @@ function submitActivityEvidenceSince(
     ...(retained ? { retainedReceipt: retained } : {}),
     // Session-global structured activity cannot prove which turn advanced.
     // Keep it weak/bounded, together with PTY output.
-    ptyActive: lastPtyActivityAtMs > sinceMs || lastStructuredBridgeActivityAtMs > sinceMs,
+    // Program status that shows the write was never taken also voids the
+    // session-global structured activity: right after a turn ends, its late
+    // transcript tail is consumed after the next write and is not this input's.
+    ptyActive: (lastPtyActivityAtMs > sinceMs || lastStructuredBridgeActivityAtMs > sinceMs)
+      && !(typeof submitPtyActivityRuledOut === 'function' && submitPtyActivityRuledOut(sinceMs)),
     structuredTurns: [...claudeTurns, ...structuredBridgeTurns],
     sendMarkers: typeof readSendMarkers === 'function' ? readSendMarkers() : [],
   });
@@ -36316,6 +36336,8 @@ function onPtyData(data: string, isLiveStream = true): void {
       const wasPromptReady = isPromptReady;
       const wasAuthoritative = idleDetector?.programStatusActive() ?? false;
       idleDetector?.observeProgramStatus(statusEvent);
+      programStatusReportedThisSpawn = true;
+      if (statusEvent.state === 'working' || statusEvent.state === 'blocked') lastProgramStatusBusyAtMs = Date.now();
       if (wasAuthoritative && !idleDetector?.programStatusActive() && statusEvent.state === 'clear' && rawEvent.state !== 'clear') {
         log(`[program-status] normalized non-modal ${rawEvent.state} (${rawEvent.msg ?? rawEvent.kind ?? 'unknown'}) to clear; handing idle back to screen/transcript`);
       }
@@ -38774,7 +38796,8 @@ function scheduleSubmitFailureNotify(
       capturedScreenText: submitDiagnosisScreen,
       cliId: lastInitConfig?.cliId,
       submittedInput: msg,
-      lastActivityAtMs: lastPtyActivityAtMs,
+      lastActivityAtMs: typeof submitPtyActivityRuledOut === 'function' && submitPtyActivityRuledOut(activityBaselineMs)
+        ? 0 : lastPtyActivityAtMs,
     });
     // A retained (quarantined) draft can stop being submittable without any
     // receipt: the user cleared it in the Web terminal, or typed and sent
@@ -39814,28 +39837,69 @@ function traexPersistentReattachSteeringFence(item?: PendingCliInput):
 /**
  * Descriptor for the most recent flush-start promotion of an interactive input
  * (a human follow-up or an authorized foreign-bot `@steer`) past a held
- * bot/schedule prefix, plus the prefix length it crossed. The reorder is only
- * valid while the turn it targets is still alive: flushPending awaits several
- * async admission checks (settleInputBox, the TraeX question page, scheduled
- * admission) after promoting, and a turn terminal can land inside that window.
- * The pre-dequeue re-validation rolls a STALE BOT @steer reorder back so the
+ * bot/schedule prefix. Keep the exact moved item and every crossed prefix item
+ * by object identity: a recovery/control item may temporarily prepend a new
+ * head during async admission, and that must not silently discard the stale
+ * rollback. The reorder is only valid while the turn it targets is still alive.
+ *
+ * The pre-dequeue re-validation rolls a stale turn-bound reorder back so the
  * earlier held bot inputs keep FIFO order instead of the late steer opening
- * its own turn out of order (PR #4771 R2 P2). Human/schedule promotions keep
+ * its own turn out of order (PR #4771 R2 P2). Ordinary human/schedule promotions keep
  * their existing boundary semantics and are recorded but never rolled back by
  * this guard. Module state in production; the worker-function harness resolves
  * this free variable through its scope proxy.
  */
 let pendingInterruptionPromotion: {
   targetTurnId?: string;
-  movedTurnId?: string;
-  prefixLength: number;
-  /** Only the new foreign-bot @steer crossing gets the stale-reorder rollback;
-   *  human/schedule promotions keep their existing boundary semantics. */
-  steeredBot: boolean;
+  movedItem: PendingCliInput;
+  crossedPrefix: PendingCliInput[];
+  /** A bot steer or a human passing a followed reply targets this turn only. */
+  turnBound: boolean;
 } | null = null;
+
+/** Restore a stale turn-bound reorder before its moved item can be dequeued.
+ * A different recovery/control head is retained, not treated as proof that the
+ * promoted item vanished. Returns true only when a surviving FIFO prefix was
+ * actually restored; descriptors with no moved item or no surviving prefix are
+ * settled without recreating queue entries. */
+function restoreStalePendingInterruptionPromotion(): boolean {
+  const promotion = pendingInterruptionPromotion;
+  if (!promotion) return false;
+  if (!pendingMessages.includes(promotion.movedItem)) {
+    pendingInterruptionPromotion = null;
+    return false;
+  }
+  if (!promotion.turnBound
+    || activeTurnAuthority.snapshot()?.turnId === promotion.targetTurnId) return false;
+  const movedIndex = pendingMessages.indexOf(promotion.movedItem);
+  pendingMessages.splice(movedIndex, 1);
+  let restoreAfter = -1;
+  for (const prefixItem of promotion.crossedPrefix) {
+    restoreAfter = Math.max(restoreAfter, pendingMessages.indexOf(prefixItem));
+  }
+  pendingInterruptionPromotion = null;
+  if (restoreAfter < 0) {
+    // Every crossed prefix item was independently retired. Keep the moved item
+    // where it is; there is no surviving FIFO prefix to restore behind.
+    pendingMessages.splice(Math.min(movedIndex, pendingMessages.length), 0, promotion.movedItem);
+    return false;
+  }
+  // A prepended recovery/control owner stays before every older item, while the
+  // promoted interactive input returns behind the exact prefix it crossed.
+  pendingMessages.splice(restoreAfter + 1, 0, promotion.movedItem);
+  return true;
+}
 
 /** Reorder only an authorized interactive steer, never settle its host turn. */
 function promotePendingHumanInterruption(): boolean {
+  const outstanding = pendingInterruptionPromotion;
+  if (outstanding && !pendingMessages.includes(outstanding.movedItem)) {
+    pendingInterruptionPromotion = null;
+  } else if (outstanding?.turnBound) {
+    // A recovery/control head does not settle the older reorder. Keep its exact
+    // identity until the pre-dequeue check restores it or admits the moved item.
+    return false;
+  }
   if (!backend || !cliAdapter || cliRestartInProgress || currentInputDeliveryQuarantine()) return false;
   if (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isWakeActive()) return false;
   const runtimeSupportsTypeAhead = runtimePtyInputPolicy().supportsTypeAhead;
@@ -39888,14 +39952,16 @@ function promotePendingHumanInterruption(): boolean {
       !activeTurnAuthority.blocks(turnAuthorityIdentity(input)),
     input => !activeTurnBlocks(input), !codexRpcEngine,
     info => {
+      // The pure function has already unshifted the moved item to the head.
+      const movedItem = pendingMessages[0]!;
       pendingInterruptionPromotion = {
         targetTurnId: promotionTarget?.turnId,
-        // The pure function has already unshifted the moved item to the head.
-        movedTurnId: pendingMessages[0]?.turnId,
-        prefixLength: info.prefixLength,
-        steeredBot: pendingMessages[0]?.steeredBotInput === true,
+        movedItem,
+        crossedPrefix: pendingMessages.slice(1, info.prefixLength + 1),
+        turnBound: info.crossedReply === true || movedItem.steeredBotInput === true,
       };
-    });
+    }, lastInitConfig?.cliId === 'codex' && promotionTarget?.turnId && !codexRpcEngine
+      ? lastInitConfig.sessionId : undefined);
   }
   return false;
 }
@@ -40193,6 +40259,11 @@ async function flushPending(): Promise<void> {
     return;
   }
   promotePendingHumanInterruption();
+  // A descriptor can outlive the previous drain behind recovery/control input.
+  // Restore it before beginCliWriteCycle clears this flush's entry readiness;
+  // doing that only at the later dequeue check would strand the restored serial
+  // head on the synthetic not-ready state instead of the real prompt boundary.
+  restoreStalePendingInterruptionPromotion();
   const effectiveSupportsTypeAhead = typeof shouldAllowTypeAheadOnReattach === 'function'
     ? shouldAllowTypeAheadOnReattach(
         typeof reattachOpenTurnGate === 'boolean' && reattachOpenTurnGate && !isCodexAppCliId(lastInitConfig?.cliId),
@@ -40806,16 +40877,7 @@ async function flushPending(): Promise<void> {
       // restored FIFO head with fresh authority and visible-turn state. Falling
       // through to takeNormal here would dequeue the restored held bot through
       // gates already evaluated for the old promoted head (R3 P2).
-      const stalePromotion = pendingInterruptionPromotion;
-      pendingInterruptionPromotion = null;
-      if (stalePromotion
-        && stalePromotion.steeredBot
-        && stalePromotion.prefixLength > 0
-        && pendingMessages[0]?.turnId === stalePromotion.movedTurnId
-        && activeTurnAuthority.snapshot()?.turnId !== stalePromotion.targetTurnId) {
-        const promotedHead = pendingMessages.shift()!;
-        const restoreAt = Math.min(stalePromotion.prefixLength, pendingMessages.length);
-        pendingMessages.splice(restoreAt, 0, promotedHead);
+      if (restoreStalePendingInterruptionPromotion()) {
         // The captured boundary state was computed against the promoted steer
         // head (not a held bot); recompute it for the restored FIFO head so the
         // re-entered serial/type-ahead gate judges the current terminal /
@@ -40827,6 +40889,13 @@ async function flushPending(): Promise<void> {
         // ready restored held head drains in this same flush.
         promptReadyAtFlushStart = isPromptReady;
         continue;
+      }
+      const admittedPromotion = pendingInterruptionPromotion;
+      if (admittedPromotion
+        && (!admittedPromotion.turnBound || pendingMessages[0] === admittedPromotion.movedItem)) {
+        // A valid promoted item reaching its own dequeue settles the descriptor.
+        // With any other head, retain a live turn-bound reorder for a later edge.
+        pendingInterruptionPromotion = null;
       }
       const item = freshnessInputQueue.takeNormal();
       if (!item) break;
@@ -47787,6 +47856,8 @@ async function spawnCliBody(
   startupCommandCursor = 0;
   startupCommandsInProgress = false;
   lastProgramStatusIdleAtMs = 0;
+  lastProgramStatusBusyAtMs = 0;
+  programStatusReportedThisSpawn = false;
   clearStartupCommandAckHold();
   resetFirstWriteLiveness(
     willReattachPersistent

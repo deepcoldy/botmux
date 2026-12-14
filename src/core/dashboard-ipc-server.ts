@@ -1801,7 +1801,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   if (method === 'POST' && pathname === '/api/claude-compaction-start-v1') return true;
   // All three handleAskRequest spellings (legacy, form and no-deadline), plus
   // cli-resolved, authenticate through that same session-scoped capability.
-  if (method === 'POST' && (pathname === '/api/asks' || pathname === '/api/asks/form-v1' || pathname === '/api/asks/no-deadline-v1' || pathname === '/api/asks/cli-resolved')) return true;
+  if (method === 'POST' && (pathname === '/api/asks' || pathname === '/api/asks/form-v1' || pathname === '/api/asks/no-deadline-v1' || pathname === '/api/asks/diff-v1' || pathname === '/api/asks/cli-resolved')) return true;
   // The dsh-tui wrapper plugin's structured end-of-turn report (`botmux
   // __turn-idle-v2`) runs INSIDE the CLI process, so it cannot read the host
   // secret either. The handler verifies this session's rotating per-turn
@@ -3206,7 +3206,8 @@ ipcRoute('GET', '/api/asks/pending', (req, res) => {
   if (!isTrustedHostIpcRequest(req)) {
     return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
   }
-  const asks = listPendingAsks().map((ask) => ({
+  // Keep review cards on the surface that can display their patch.
+  const asks = listPendingAsks().filter(ask => ask.questions[0]?.diff === undefined).map((ask) => ({
     askId: ask.askId,
     sessionId: ask.sessionId,
     larkAppId: ask.larkAppId,
@@ -10760,7 +10761,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/duty-publication', async (req, res, p
   }
 });
 
-ipcRoute('POST', '/api/sessions/:sessionId/private-guidance', async (req, res, params) => {
+const handleGuidanceIpc: Handler = async (req, res, params) => {
   if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { error: 'trusted_host_required' });
   const session = findOwnedSessionRecord(params.sessionId);
   if (!session || session.larkAppId !== cachedLarkAppId) return jsonRes(res, 404, { error: 'unknown_session' });
@@ -10771,7 +10772,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/private-guidance', async (req, res, p
     const view = await handlePrivateGuidance(session, body, body?.operatorUnionId);
     return jsonRes(res, 200, view);
   } catch (err) { return jsonRes(res, 400, { error: ipcErrorText(err) }); }
-});
+};
+ipcRoute('POST', '/api/sessions/:sessionId/private-guidance', handleGuidanceIpc);
+ipcRoute('POST', '/api/sessions/:sessionId/private-guidance-v2', handleGuidanceIpc);
 
 ipcRoute('GET', '/api/sessions/:sessionId/history', (req, res, params) =>
   handleSessionHistoryGet(req, res, params.sessionId, sessionHistoryRouteDeps),
@@ -15824,6 +15827,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
   const body = await readJsonBodyOrBadJson<{
     replyFooterEnabled?: unknown;
     replyFooterBrand?: unknown;
+    replyFooterConsole?: unknown;
     replyFooterModel?: unknown;
     replyFooterEffortSource?: unknown;
     replyFooterUsage?: unknown;
