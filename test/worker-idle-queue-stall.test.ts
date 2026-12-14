@@ -1516,9 +1516,14 @@ describe('held bot→bot input at the real worker drain', () => {
     expect(h.pendingMessages).toEqual([human]);
   });
 
-  it.each(['owner', 'other', 'callerless', 'serial', 'durable', 'wrong-app', 'wrong-source', 'wrong-session', 'other-cli', 'other-callerless', 'bot-steer'])(
+  it.each(['owner', 'other', 'callerless', 'serial', 'durable', 'wrong-app', 'wrong-source', 'wrong-session', 'other-cli', 'other-callerless', 'noncodex-callerless', 'rpc', 'bot-steer'])(
     'Codex: only the active controller may pass a waiting cross-chat reply (%s)', async scenario => {
-      const h = harness(scenario === 'other-cli' ? 'claude-code' : 'codex');
+      const h = harness(scenario === 'other-cli' || scenario === 'noncodex-callerless' ? 'claude-code' : 'codex');
+      h.lastInitConfig.sessionId = 'source';
+      if (scenario === 'rpc') {
+        h.codexRpcEngine = {};
+        h.hybridRpcTurnBlocksAdministrativeInput = () => false;
+      }
       h.lastInitConfig.sessionId = 'source';
       const human = h.pendingMessages[1];
       if (scenario === 'other' || scenario === 'other-callerless') human.trustedCaller = { ...human.trustedCaller, requestUserOpenId: 'other' };

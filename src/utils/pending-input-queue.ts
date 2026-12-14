@@ -711,6 +711,11 @@ export function promoteInteractiveInputPastSchedules(
           || c.appId !== bot.requestLarkAppId) return false;
         sources.push(c);
       }
+      // A callerless reply pushes no source, so the candidate `sources.every`
+      // check is vacuous: that case is safe only because the sole production
+      // caller still requires the authenticated active-turn principal gate
+      // (`mayControlActiveTurn`). A future permissive caller must add an explicit
+      // callerless authorization instead of relying on this vacuous truth.
       crossedReply = true;
       return 'followed-reply';
     },
