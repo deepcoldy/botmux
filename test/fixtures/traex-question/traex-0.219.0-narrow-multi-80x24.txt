@@ -1,0 +1,17 @@
+
+  ▄▄▄▄▄▄▄
+  █ ◆ ◆ █  TRAE CLI (v0.219.0)
+   ▀▀▀▀▀▀
+  /tmp/repo
+
+  Question 1/1 (1 unanswered)
+  Which deployment regions should receive the canary?
+
+  ❯ [ ] 1. us-east-1       US East primary
+    [ ] 2. eu-west-1       EU West
+    [ ] 3. ap-southeast-1  Singapore
+    [ ] 4. Other           Type your answer.
+
+  space toggle  |  type to answer  |  tab add notes  |  enter submit answer
+  esc interrupt
+
