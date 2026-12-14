@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isDashboardCoManager, resolveDashboardRequestGate, type DashboardRequestIdentity } from '../src/dashboard/request-identity.js';
+import { isDashboardCoManager, isPlatformDashboardOwner, resolveDashboardRequestGate, type DashboardRequestIdentity } from '../src/dashboard/request-identity.js';
 
 const TOK = 'active-management-token';
 
@@ -47,6 +47,21 @@ describe('isDashboardCoManager', () => {
     expect(isDashboardCoManager({ kind: 'legacy-dashboard' } as DashboardRequestIdentity)).toBe(false);
     expect(isDashboardCoManager({ kind: 'feishu-h5' } as DashboardRequestIdentity)).toBe(false);
     expect(isDashboardCoManager(null)).toBe(false);
+  });
+});
+
+describe('isPlatformDashboardOwner (broad prohibition predicate)', () => {
+  it('includes the actorless platform owner (machine grant) even without a union', () => {
+    expect(isPlatformDashboardOwner(platformIdentity({ principalUnionId: undefined }))).toBe(true);
+  });
+  it('includes an attributable co-manager', () => {
+    expect(isPlatformDashboardOwner(platformIdentity())).toBe(true);
+  });
+  it('excludes guest/readonly and legacy/H5 identities', () => {
+    expect(isPlatformDashboardOwner(platformIdentity({ terminalCapability: 'readonly', previewCapability: 'readonly' }))).toBe(false);
+    expect(isPlatformDashboardOwner({ kind: 'legacy-dashboard' } as DashboardRequestIdentity)).toBe(false);
+    expect(isPlatformDashboardOwner({ kind: 'feishu-h5' } as DashboardRequestIdentity)).toBe(false);
+    expect(isPlatformDashboardOwner(null)).toBe(false);
   });
 });
 

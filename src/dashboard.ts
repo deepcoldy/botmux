@@ -59,6 +59,7 @@ import {
   resolveDashboardIdentity,
   resolveDashboardRequestGate,
   isDashboardCoManager,
+  isPlatformDashboardOwner,
   resolvePlatformRequestBinding,
   type DashboardRequestIdentity,
 } from './dashboard/request-identity.js';
@@ -5340,6 +5341,11 @@ const server = createServer(async (req, res) => {
     // schedules / groups without being able to run arbitrary commands.
     const authed = canManageHost;
     const coManager = isDashboardCoManager(requestIdentity);
+    // Broad platform-owner class (includes actorless machine grants): used
+    // for owner-only prohibitions such as proxy-publish. The narrow
+    // `coManager` above additionally requires an attributable person union and
+    // gates the new append/read surface.
+    const platformOwner = isPlatformDashboardOwner(requestIdentity);
     // The session board is the one surface where `!authed` must NOT mean
     // "anonymous". `/api/sessions` and `/events` are exactly the two paths
     // workbenchH5Capability grants as `workbench.view`, and the same identity
@@ -8159,7 +8165,14 @@ const server = createServer(async (req, res) => {
       if (!allowOwnerActor && !privateAppend && (op === 'append' || op === 'guide' || op === 'publish-answer')) {
         return jsonRes(res, 403, { error: '需要后台管理员身份' });
       }
-      if (coManager && (op === 'publish' || (!authed && op !== 'open' && !privateAppend))) return jsonRes(res, 403, { error: '需要后台管理员身份' });
+      // Proxy-publish stays owner-only for EVERY platform owner-role identity,
+      // including an actorless dashboard:manage machine grant: such an identity
+      // is not the legacy machine owner and must not reach the daemon publish
+      // path. The positive append/read narrow surface is separately gated by
+      // the attributable `coManager` predicate.
+      if (platformOwner && op === 'publish') return jsonRes(res, 403, { error: '需要后台管理员身份' });
+      // Low-privilege attributable co-managers may only open or append-as-self.
+      if (coManager && !authed && op !== 'open' && !privateAppend) return jsonRes(res, 403, { error: '需要后台管理员身份' });
       const guidanceRoute = privateAppend ? 'private-guidance-v2' : 'private-guidance';
       const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/${guidanceRoute}`, {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op, text, images, attachments, revision, turnId, target, allowPublish,

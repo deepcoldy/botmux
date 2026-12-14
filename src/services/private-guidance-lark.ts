@@ -3,7 +3,7 @@ import { materializeDashboardImages } from '../core/dashboard-images.js';
 import { randomUUID } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { getBot, getBotBrand, getStrictOwnerOpenId, hasDeclaredOwner } from '../bot-registry.js';
+import { getBot, getBotBrand, getStrictOwnerOpenId, ownerResolutionAllowsAnonymous } from '../bot-registry.js';
 import { stripBotmuxEnvelopeBlocks } from '../utils/prompt-display-strip.js';
 import { config } from '../config.js';
 import { withBotSteerDirective } from '../core/bot-steer-directive.js';
@@ -37,7 +37,7 @@ import { resolveSessionTranscriptPath } from './transcript-resolver.js';
 
 const guidanceDependencies = {
   getBotConfig: (app: string) => getBot(app).config,
-  getStrictOwnerOpenId, hasDeclaredOwner, resolveVerifiedUserIdentityByUnionId, resolveDashboardAdminOpenIds, resolveUserUnionId, getMessageDetail,
+  getStrictOwnerOpenId, ownerResolutionAllowsAnonymous, resolveVerifiedUserIdentityByUnionId, resolveDashboardAdminOpenIds, resolveUserUnionId, getMessageDetail,
   findActiveBySessionId, getActiveSessionsRegistry, guideCodexAppQueue, publishDutyReply, triggerSessionTurn,
 };
 type GuidanceDependencies = typeof guidanceDependencies;
@@ -154,15 +154,16 @@ async function dispatchOperatorInput(
       if (!coManager.unionId || !sender) throw new Error('无法验证协管者身份，请稍后重试或联系管理员');
       dashboardOperator = { sender };
     } else if (!strictOwnerOpenId) {
-      // No resolvable strict owner. If an owner was explicitly declared but is
-      // removed/unresolved, leave dashboardOperator unset so the actor:'owner'
-      // path still runs and trigger fails closed with owner_unresolved. Only a
-      // genuinely ownerless/multi-user bot runs an explicit anonymous turn,
-      // which is flagged so Super-Agent never inherits the persisted owner.
-      if (deps.hasDeclaredOwner?.(ds.larkAppId)) {
-        dashboardOperator = undefined;
-      } else {
+      // No resolvable strict owner. Only a positively clean ownerless /
+      // multi-operator configuration runs an explicit anonymous turn (flagged
+      // so Super-Agent never inherits the persisted owner). Any declared owner
+      // or unresolved email/union candidate leaves dashboardOperator unset so
+      // the actor:'owner' path runs and trigger fails closed with
+      // owner_unresolved instead of guessing an identity.
+      if (deps.ownerResolutionAllowsAnonymous?.(ds.larkAppId)) {
         dashboardOperator = { sender: undefined, anonymous: true };
+      } else {
+        dashboardOperator = undefined;
       }
     }
   }

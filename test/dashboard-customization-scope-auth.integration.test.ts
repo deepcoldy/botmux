@@ -237,6 +237,17 @@ it('accepts private chat from a Dashboard co-manager without granting owner-only
       { route: path, body: { op: 'open', coManager: { unionId: 'on_manager' } } },
     ]);
     expect(mediaRequests).toEqual([media]);
+    // Actorless platform owner WITH dashboard:manage is authed but is not the
+    // legacy machine owner: CSRF/open work, yet proxy-publish must be blocked
+    // by the broad platform-owner prohibition (not the narrow coManager one).
+    const actorlessAdmin = { cookie, 'x-botmux-role': 'owner', 'x-botmux-scopes': 'terminal:control,dashboard:manage' };
+    const actorlessAdminHeaders = { ...actorlessAdmin, origin: base, 'x-botmux-csrf': await csrfFor(base, actorlessAdmin) };
+    expect((await send(base, 'POST', path, actorlessAdminHeaders, { op: 'open' })).status).toBe(200);
+    const actorlessPublish = await send(base, 'POST', path, actorlessAdminHeaders, { op: 'publish' });
+    expect(actorlessPublish.status).toBe(403);
+    expect(actorlessPublish.body.error).toBe('需要后台管理员身份');
+    const actorlessGuide = await send(base, 'POST', path, actorlessAdminHeaders, { op: 'guide' });
+    expect(actorlessGuide.status).toBe(403);
   } finally {
     daemon.closeAllConnections();
     await new Promise<void>(done => daemon.close(() => done()));
