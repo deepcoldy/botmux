@@ -1,5 +1,7 @@
 import './helpers/require-fenced-data-dir.js';
 import { EventEmitter } from 'node:events';
+import { createServer } from 'node:http';
+import type { Server } from 'node:http';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -772,5 +774,159 @@ describe('fetchTenantAccessToken & buildOAuthClientAuth', () => {
     } finally {
       fetchMock.mockRestore();
     }
+  });
+});
+
+describe('P2 review fixes: redirect hardening, flight deadline, rejection handling, expiry parsing', () => {
+  afterEach(async () => {
+    vi.useRealTimers();
+    spawnMock.mockReset();
+    const { clearClientAssertionCache } = await import('../src/im/lark/client-assertion.js');
+    const { clearClientAssertionRegistry, clearTenantAccessTokenCache } = await import('../src/im/lark/lark-auth.js');
+    clearClientAssertionCache();
+    clearTenantAccessTokenCache();
+    clearClientAssertionRegistry();
+  });
+
+  function listen(server: Server): Promise<number> {
+    return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve((server.address() as { port: number }).port)));
+  }
+
+  it('does not replay the client_assertion across a 307 redirect to another origin', async () => {
+    let bodyAtTarget = '';
+    const target = createServer((req, res) => {
+      let raw = '';
+      req.on('data', chunk => { raw += chunk; });
+      req.on('end', () => {
+        bodyAtTarget = raw;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ access_token: 'tat', expires_in: 7200 }));
+      });
+    });
+    const targetPort = await listen(target);
+    const redirector = createServer((_req, res) => {
+      res.writeHead(307, { location: `http://127.0.0.1:${targetPort}/token` });
+      res.end();
+    });
+    const redirectPort = await listen(redirector);
+    spawnMock.mockImplementationOnce(() => makeChild(JSON.stringify({ value: 'redirect-secret-assertion', expiresIn: 600 })));
+
+    try {
+      const { fetchTenantAccessToken } = await import('../src/im/lark/lark-auth.js');
+      await expect(fetchTenantAccessToken({
+        appId: 'cli_redirect_p2',
+        clientAssertion: { command: '/usr/bin/signer', oauthBaseUrl: `http://127.0.0.1:${redirectPort}` },
+      })).rejects.toThrow();
+      await new Promise(resolve => setTimeout(resolve, 30));
+      expect(bodyAtTarget).not.toContain('redirect-secret-assertion');
+    } finally {
+      await new Promise(resolve => target.close(resolve));
+      await new Promise(resolve => redirector.close(resolve));
+    }
+  });
+
+  it('forces redirect:error on assertion UAT POSTs while leaving secret mode default', async () => {
+    spawnMock.mockImplementationOnce(() => makeChild(JSON.stringify({ value: 'uat-assertion', expiresIn: 600 })));
+    const fetchFn = vi.fn(async () => new Response(JSON.stringify({ access_token: 'uat' }), { status: 200 }));
+    const { postOAuthWithClientAuth } = await import('../src/im/lark/lark-auth.js');
+    await postOAuthWithClientAuth({
+      auth: { appId: 'cli_uat_redir', clientAssertion: { command: '/usr/bin/signer', oauthBaseUrl: 'https://oauth.example.com' } },
+      body: { grant_type: 'refresh_token', refresh_token: 'rt' },
+      fetchFn: fetchFn as unknown as typeof fetch,
+    });
+    expect(fetchFn.mock.calls[0]?.[1]?.redirect).toBe('error');
+
+    const secretFetch = vi.fn(async () => new Response(JSON.stringify({ access_token: 's' }), { status: 200 }));
+    await postOAuthWithClientAuth({
+      auth: { appId: 'cli_secret_redir', appSecret: 'sec' },
+      body: { grant_type: 'refresh_token', refresh_token: 'rt' },
+      fetchFn: secretFetch as unknown as typeof fetch,
+    });
+    expect(secretFetch.mock.calls[0]?.[1]?.redirect).toBeUndefined();
+  });
+
+  it('releases a hung shared flight via its own deadline so a later call recovers', async () => {
+    spawnMock.mockImplementation(() => makeChild(JSON.stringify({ value: 'hung-assertion', expiresIn: 600 })));
+    const cfg = { command: '/usr/bin/signer', oauthBaseUrl: 'http://127.0.0.1:9' };
+    let recoveryCalls = 0;
+    // Mirrors real fetch: aborting the signal rejects the pending request.
+    const hungFetch = (_url: string, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+    });
+    const okFetch = vi.fn(async () => {
+      recoveryCalls += 1;
+      return new Response(JSON.stringify({ access_token: 'recovered-tat', expires_in: 7200 }), { status: 200 });
+    });
+    const { fetchTenantAccessToken } = await import('../src/im/lark/lark-auth.js');
+
+    const p1 = fetchTenantAccessToken({ appId: 'cli_hung_p2', clientAssertion: cfg, timeoutMs: 30, flightTimeoutMs: 50, fetchFn: hungFetch as unknown as typeof fetch });
+    const p2 = fetchTenantAccessToken({ appId: 'cli_hung_p2', clientAssertion: cfg, timeoutMs: 30, flightTimeoutMs: 50, fetchFn: hungFetch as unknown as typeof fetch });
+    await expect(p1).rejects.toThrow();
+    await expect(p2).rejects.toThrow();
+
+    // Wait for the flight deadline to settle and the single-flight key to clear.
+    await new Promise(resolve => setTimeout(resolve, 140));
+    const recovered = await fetchTenantAccessToken({
+      appId: 'cli_hung_p2', clientAssertion: cfg, timeoutMs: 2000, fetchFn: okFetch as unknown as typeof fetch,
+    });
+    expect(recovered.ok).toBe(true);
+    expect(recovered.token).toBe('recovered-tat');
+    expect(recoveryCalls).toBe(1);
+  });
+
+  it('does not emit unhandledRejection when the shared flight rejects', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    spawnMock.mockImplementationOnce(() => makeChild(JSON.stringify({ value: 'a', expiresIn: 600 })));
+    const failingFetch = vi.fn(async () => { throw new Error('controlled-token-network-failure'); });
+    try {
+      const { fetchTenantAccessToken } = await import('../src/im/lark/lark-auth.js');
+      await expect(fetchTenantAccessToken({
+        appId: 'cli_unhandled_p2',
+        clientAssertion: { command: '/usr/bin/signer', oauthBaseUrl: 'https://oauth.example.com' },
+        fetchFn: failingFetch as unknown as typeof fetch,
+      })).rejects.toThrow('controlled-token-network-failure');
+      await new Promise(resolve => setTimeout(resolve, 30));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.removeListener('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('generateAuthUrl honors an explicit assertion with no registry sync (fresh standalone Dashboard)', async () => {
+    const { generateAuthUrl } = await import('../src/utils/user-token.js');
+    const assertion = { command: '/usr/bin/signer', oauthBaseUrl: 'https://oauth.example.com' };
+    const { authUrl } = generateAuthUrl('cli_fresh_standalone_p2', '', 'feishu', [], undefined, undefined, assertion);
+    expect(authUrl.startsWith('https://oauth.example.com/open-apis/authen/v1/authorize?')).toBe(true);
+  });
+
+  it('accepts numeric-string expires_in and never caches invalid/zero lifetimes as 2h', async () => {
+    let nowMs = 1_700_000_000_000;
+    spawnMock.mockImplementation(() => makeChild(JSON.stringify({ value: 'exp-assertion', expiresIn: 600 })));
+    const cfg = { command: '/usr/bin/signer', oauthBaseUrl: 'https://oauth.example.com' };
+
+    let stringCalls = 0;
+    const stringFetch = vi.fn(async () => {
+      stringCalls += 1;
+      return new Response(JSON.stringify({ access_token: 'short-string-token', expires_in: '60' }), { status: 200 });
+    });
+    const { fetchTenantAccessToken } = await import('../src/im/lark/lark-auth.js');
+    const first = await fetchTenantAccessToken({ appId: 'cli_exp_str_p2', clientAssertion: cfg, now: () => nowMs, fetchFn: stringFetch as unknown as typeof fetch });
+    expect(first.expiresIn).toBe(60);
+    nowMs += 61_000;
+    const second = await fetchTenantAccessToken({ appId: 'cli_exp_str_p2', clientAssertion: cfg, now: () => nowMs, fetchFn: stringFetch as unknown as typeof fetch });
+    expect(second.token).toBe('short-string-token');
+    expect(stringCalls).toBe(2);
+
+    let zeroCalls = 0;
+    const zeroFetch = vi.fn(async () => {
+      zeroCalls += 1;
+      return new Response(JSON.stringify({ access_token: 'zero-token', expires_in: 0 }), { status: 200 });
+    });
+    const z1 = await fetchTenantAccessToken({ appId: 'cli_exp_zero_p2', clientAssertion: cfg, now: () => nowMs, fetchFn: zeroFetch as unknown as typeof fetch });
+    expect(z1.expiresIn).toBe(0);
+    await fetchTenantAccessToken({ appId: 'cli_exp_zero_p2', clientAssertion: cfg, now: () => nowMs, fetchFn: zeroFetch as unknown as typeof fetch });
+    expect(zeroCalls).toBe(2);
   });
 });

@@ -134,7 +134,7 @@ async function readFeedGroupEnvelope(response: Response): Promise<ApiEnvelope> {
 }
 
 async function userApi(
-  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'ownerOpenId'>,
+  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'ownerOpenId' | 'clientAssertion'>,
   path: string,
   init: RequestInit,
   fetchImpl: typeof fetch = fetch,
@@ -147,7 +147,14 @@ async function userApi(
   // 存，owner 解析不出来就等于用一个空 key 去查——查不到，界面显示「未授权」，
   // 而那个人明明刚授权过。
   const ownerOpenId = getOwnerOpenId(bot.larkAppId) ?? bot.ownerOpenId;
-  const token = await resolveOwnerUserToken(bot.larkAppId, bot.larkAppSecret, brand, ownerOpenId, bot.openApiBaseUrl);
+  const token = await resolveOwnerUserToken(
+    bot.larkAppId,
+    bot.larkAppSecret,
+    brand,
+    ownerOpenId,
+    bot.openApiBaseUrl,
+    bot.clientAssertion,
+  );
   if (!token) throw new FeedGroupApiError('尚未获得飞书标签权限，请点击「立即授权」按钮进行授权。', 'user_login_required', 401);
   const response = await fetchImpl(`${larkHosts(brand, bot.openApiBaseUrl).openApi}${path}`, {
     ...init,
@@ -195,7 +202,7 @@ function parseFeedGroupPage(data: Record<string, unknown>): FeedGroup[] {
 
 /** List all live native Feishu/Lark conversation labels for the authorized user. */
 export async function listFeedGroups(
-  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl'>,
+  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'clientAssertion'>,
   fetchImpl: typeof fetch = fetch,
 ): Promise<FeedGroup[]> {
   const groups: FeedGroup[] = [];
@@ -211,7 +218,7 @@ export async function listFeedGroups(
 }
 
 export async function createFeedGroup(
-  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl'>,
+  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'clientAssertion'>,
   name: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<string> {
@@ -226,7 +233,7 @@ export async function createFeedGroup(
 }
 
 export async function addChatToFeedGroup(
-  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl'>,
+  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'clientAssertion'>,
   feedGroupId: string,
   chatId: string,
   fetchImpl: typeof fetch = fetch,

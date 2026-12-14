@@ -210,6 +210,13 @@ const tatKeyGenerations = new Map<string, number>();
 const tatAppGenerations = new Map<string, number>();
 let tatGlobalGeneration = 0;
 
+/**
+ * Upper bound for one shared tenant-token flight. The assertion provider has
+ * its own subprocess timeout (10–15s); this covers the OAuth POST and guarantees
+ * the single-flight entry is always released even if the transport never settles.
+ */
+const TAT_SHARED_FLIGHT_TIMEOUT_MS = 30_000;
+
 function tatCacheKey(appId: string, oauthBaseUrl: string, config: LarkClientAssertionConfig | undefined): string {
   return `${appId}::${oauthBaseUrl}::${JSON.stringify(config ?? null)}`;
 }
@@ -262,6 +269,14 @@ export interface FetchTenantAccessTokenOptions {
   forceRefresh?: boolean;
   fetchFn?: typeof fetch;
   now?: () => number;
+  /**
+   * Independent deadline for the shared TAT flight in the cached path. Unlike
+   * per-caller `timeoutMs`, aborting the first caller's race never cancels the
+   * shared flight; this bound guarantees a hung upstream still settles and lets
+   * a later caller start a recovery exchange. Defaults to
+   * {@link TAT_SHARED_FLIGHT_TIMEOUT_MS}. Test-only injection.
+   */
+  flightTimeoutMs?: number;
 }
 
 export interface TenantAccessTokenResult {
@@ -272,6 +287,22 @@ export interface TenantAccessTokenResult {
   httpStatus?: number;
 }
 
+/**
+ * Parse OAuth `expires_in` per the RFC (seconds). The Lark SDK coerces with
+ * `Number(...)`, so numeric strings are accepted; non-numeric / zero / negative
+ * values are returned as `undefined` so callers must not cache a fabricated TTL.
+ */
+function parseOAuthExpiresInSeconds(value: unknown): number | undefined {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value > 0 ? value : undefined;
+  }
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value.trim());
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  }
+  return undefined;
+}
+
 async function exchangeTenantTokenByAssertionOnce(params: {
   appId: string;
   oauthBaseUrl: string;
@@ -279,9 +310,8 @@ async function exchangeTenantTokenByAssertionOnce(params: {
   provider: CachingClientAssertionProvider;
   forceRefresh: boolean;
   signal?: AbortSignal;
-  redirect?: RequestRedirect;
   fetchFn: typeof fetch;
-}): Promise<{ ok: boolean; status: number; body: any; token?: string; expiresIn: number }> {
+}): Promise<{ ok: boolean; status: number; body: any; token?: string; expiresIn?: number }> {
   const assertion = await raceAbortSignal(
     params.provider.retrieveToken(params.aud, {
       forceRefresh: params.forceRefresh,
@@ -300,6 +330,11 @@ async function exchangeTenantTokenByAssertionOnce(params: {
   const response = await params.fetchFn(url, {
     method: 'POST',
     headers,
+    // The body carries the client assertion; a 307/308 would preserve the
+    // method and body and replay the credential to the redirect target. Token
+    // endpoints never legitimately redirect, so fail closed instead of
+    // following a cross-origin redirect.
+    redirect: 'error',
     body: JSON.stringify({
       grant_type: GRANT_TYPE_JWT_BEARER,
       client_assertion_type: CLIENT_ASSERTION_TYPE_JWT_BEARER,
@@ -307,13 +342,10 @@ async function exchangeTenantTokenByAssertionOnce(params: {
       client_id: params.appId,
     }),
     ...(params.signal ? { signal: params.signal } : {}),
-    ...(params.redirect ? { redirect: params.redirect } : {}),
   });
   const body = await readJsonResponse(response);
   const accessToken = typeof body?.access_token === 'string' && body.access_token ? body.access_token : undefined;
-  const expiresIn = typeof body?.expires_in === 'number' && Number.isFinite(body.expires_in) && body.expires_in > 0
-    ? body.expires_in
-    : 7200;
+  const expiresIn = parseOAuthExpiresInSeconds(body?.expires_in);
   return {
     ok: response.ok && Boolean(accessToken),
     status: response.status,
@@ -397,8 +429,21 @@ export async function fetchTenantAccessToken(
   const startKeyGen = cacheKey ? (tatKeyGenerations.get(cacheKey) ?? 0) : 0;
   // Shared cache flights must not bind to Caller 1's AbortSignal (a short-lived
   // caller aborting must not poison concurrent waiters); each waiter races its
-  // own `signal` against the shared promise below.
-  const flightSignal = cacheKey ? undefined : signal;
+  // own `signal` against the shared promise below. The cached flight instead gets
+  // its own bounded deadline so a hung upstream always settles and releases the
+  // single-flight key for a later recovery exchange.
+  let flightTimer: ReturnType<typeof setTimeout> | undefined;
+  let flightSignal: AbortSignal | undefined = signal;
+  if (cacheKey) {
+    const flightController = new AbortController();
+    const flightTimeoutMs = typeof options.flightTimeoutMs === 'number'
+      && Number.isFinite(options.flightTimeoutMs) && options.flightTimeoutMs > 0
+      ? Math.floor(options.flightTimeoutMs)
+      : TAT_SHARED_FLIGHT_TIMEOUT_MS;
+    flightTimer = setTimeout(() => flightController.abort(new Error('tenant token flight deadline exceeded')), flightTimeoutMs);
+    flightTimer.unref?.();
+    flightSignal = flightController.signal;
+  }
 
   const execute = async (): Promise<TenantAccessTokenResult> => {
     let fetchStartedAt = now();
@@ -409,7 +454,6 @@ export async function fetchTenantAccessToken(
       provider,
       forceRefresh: options.forceRefresh === true,
       signal: flightSignal,
-      redirect: options.redirect,
       fetchFn,
     });
 
@@ -424,7 +468,6 @@ export async function fetchTenantAccessToken(
         provider,
         forceRefresh: true,
         signal: flightSignal,
-        redirect: options.redirect,
         fetchFn,
       });
     }
@@ -434,7 +477,9 @@ export async function fetchTenantAccessToken(
       const notInvalidated = tatGlobalGeneration === startGlobalGen
         && (tatAppGenerations.get(options.appId) ?? 0) === startAppGen
         && (!cacheKey || (tatKeyGenerations.get(cacheKey) ?? 0) === startKeyGen);
-      if (cacheKey && notInvalidated) {
+      // Only cache when the endpoint gave a trustworthy positive lifetime; an
+      // invalid/zero/missing expires_in must not be fabricated into a 2h entry.
+      if (cacheKey && notInvalidated && typeof attempt.expiresIn === 'number') {
         const expiresAtMs = fetchStartedAt + attempt.expiresIn * 1000;
         const commitNow = now();
         const refreshAtMs = computeProactiveRefreshAtMs(expiresAtMs, fetchStartedAt, commitNow);
@@ -452,7 +497,7 @@ export async function fetchTenantAccessToken(
       return {
         ok: true,
         token: attempt.token,
-        expiresIn: attempt.expiresIn,
+        expiresIn: attempt.expiresIn ?? 0,
         body: normalizedBody,
         httpStatus: attempt.status,
       };
@@ -477,11 +522,17 @@ export async function fetchTenantAccessToken(
   trackTatKey(options.appId, cacheKey);
   const flight = execute();
   tatInFlight.set(cacheKey, flight);
-  void flight.finally(() => {
+  // Attach rejection handlers to BOTH the original flight and the cleanup
+  // derived promise: `flight.finally(cleanup)` returns a fresh rejected promise
+  // when the flight rejects, and `void` does not handle it (unhandledRejection).
+  // `then(cleanup, cleanup)` makes the derived promise resolve on either settle.
+  const cleanup = () => {
+    if (flightTimer !== undefined) clearTimeout(flightTimer);
     if (tatInFlight.get(cacheKey) === flight) {
       tatInFlight.delete(cacheKey);
     }
-  });
+  };
+  void flight.then(cleanup, cleanup);
   return raceAbortSignal(flight, signal);
 }
 
@@ -615,6 +666,9 @@ export async function postOAuthWithClientAuth<T = any>(params: {
       method: 'POST',
       headers,
       body: encoding === 'form' ? new URLSearchParams(mergedBody) : JSON.stringify(mergedBody),
+      // Assertion/UAT bodies carry credentials; never replay them across a
+      // 307/308 redirect to another origin. Secret mode keeps legacy follow.
+      ...(clientAuth.mode === 'client_assertion' ? { redirect: 'error' as const } : {}),
       ...(params.signal ? { signal: params.signal } : {}),
     });
     const body = await readJsonResponse(response) as T;
