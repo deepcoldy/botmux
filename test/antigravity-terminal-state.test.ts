@@ -363,6 +363,55 @@ describe('Antigravity terminal topic state isolation', () => {
     expect(selectAntigravityTokenPath(isolatedLayout)).toBe(isolatedLayout.legacyTokenPath);
   });
 
+  it('migrates a stale synthesized unified flag away when the host flips back to legacy', () => {
+    // Persistent-store migration: unified-only first prepare synthesizes an
+    // empty regular flag; a later non-empty legacy token makes host policy
+    // select legacy; re-preparing the SAME dir must remove the stale marker.
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ unified: true, id_token_email: 'u@example.test' }));
+    const root = prepareAntigravityTerminalState({ home, sessionId: 'migrate' });
+    const flagTarget = join(root, 'antigravity-oauth-token-unified-session');
+    expect(existsSync(flagTarget)).toBe(true);
+
+    writeFileSync(join(shared, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'l@example.test' }));
+    prepareAntigravityTerminalState({ home, sessionId: 'migrate' });
+
+    expect(existsSync(flagTarget)).toBe(false);
+    const isolatedLayout = resolveAntigravityCredentialLayoutFromCliDir(root);
+    expect(selectAntigravityTokenPath(isolatedLayout)).toBe(isolatedLayout.legacyTokenPath);
+  });
+
+  it('does not delete a non-empty regular unified marker it did not create', () => {
+    // Ownership boundary: a real agy/user-written marker with content inside the
+    // isolated store must survive a host policy flip to legacy.
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ unified: true }));
+    writeFileSync(join(shared, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'l@example.test' }));
+    const root = prepareAntigravityTerminalState({ home, sessionId: 'foreign-flag' });
+    const flagTarget = join(root, 'antigravity-oauth-token-unified-session');
+    // Simulate a foreign, content-bearing regular marker.
+    writeFileSync(flagTarget, 'real-session-marker', { mode: 0o600 });
+    prepareAntigravityTerminalState({ home, sessionId: 'foreign-flag' });
+    expect(existsSync(flagTarget)).toBe(true);
+    expect(readFileSync(flagTarget, 'utf8')).toBe('real-session-marker');
+  });
+
+  it('removes a stale dangling host-mirror flag symlink when host policy is legacy', () => {
+    const { home, shared } = fixture();
+    // Host flag present at first prepare -> botmux links it as a symlink.
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ unified: true }));
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified-session'), '');
+    const root = prepareAntigravityTerminalState({ home, sessionId: 'dangling' });
+    const flagTarget = join(root, 'antigravity-oauth-token-unified-session');
+    expect(lstatSync(flagTarget).isSymbolicLink()).toBe(true);
+    // Host migrates to legacy and removes its flag; the isolated link dangles.
+    rmSync(join(shared, 'antigravity-oauth-token-unified-session'));
+    writeFileSync(join(shared, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'l@example.test' }));
+    prepareAntigravityTerminalState({ home, sessionId: 'dangling' });
+    expect(existsSync(flagTarget)).toBe(false);
+    expect(() => lstatSync(flagTarget)).toThrow();
+  });
+
   it('creates no credential links for a not-signed-in shared store and stays usable', () => {
     const { home, shared } = fixture();
     writeFileSync(join(shared, 'settings.json'), '{}');

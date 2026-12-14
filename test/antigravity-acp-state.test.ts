@@ -80,6 +80,30 @@ describe('Antigravity topic state', () => {
     expect(selectAntigravityTokenPath(isolatedLayout)).toBe(isolatedLayout.legacyTokenPath);
   });
 
+  it('migrates a stale synthesized unified flag away after the host flips to legacy', () => {
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ unified: true }));
+    const root = prepareAntigravityAcpState({ home, sessionId: 'acp-migrate' });
+    const flag = join(root, 'antigravity-oauth-token-unified-session');
+    expect(existsSync(flag)).toBe(true);
+    writeFileSync(join(shared, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'l@example.test' }));
+    prepareAntigravityAcpState({ home, sessionId: 'acp-migrate' });
+    expect(existsSync(flag)).toBe(false);
+    const layout = resolveAntigravityCredentialLayoutFromCliDir(root);
+    expect(selectAntigravityTokenPath(layout)).toBe(layout.legacyTokenPath);
+  });
+
+  it('preserves a non-empty regular unified marker it did not create during migration', () => {
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ unified: true }));
+    writeFileSync(join(shared, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'l@example.test' }));
+    const root = prepareAntigravityAcpState({ home, sessionId: 'acp-foreign-flag' });
+    const flag = join(root, 'antigravity-oauth-token-unified-session');
+    writeFileSync(flag, 'real-session-marker');
+    prepareAntigravityAcpState({ home, sessionId: 'acp-foreign-flag' });
+    expect(readFileSync(flag, 'utf8')).toBe('real-session-marker');
+  });
+
   it('imports only the exact conversation, including committed WAL data, and preserves subsequent isolated progress', () => {
     const { home, shared } = fixture();
     const source = createConversation(join(shared, 'conversations', 'native-a.db'));

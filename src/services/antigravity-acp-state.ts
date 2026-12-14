@@ -5,7 +5,7 @@
  * topic store. */
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -146,6 +146,60 @@ function lstatExists(path: string): boolean {
   }
 }
 
+/**
+ * Converge the isolated unified selector flag with the host's selected slot.
+ *
+ * A persistent topic store is prepared/synced repeatedly as the host layout
+ * changes. An earlier prepare may have synthesized an EMPTY regular flag while
+ * the host was unified-only; if the host later gains a non-empty legacy token
+ * (policy flips back to legacy), that stale flag would keep agy on the unified
+ * identity while account switching/rotation writes legacy. Reconcile removes
+ * the stale selector in that direction.
+ *
+ * Ownership boundary (never touch host state — every path is inside `root`):
+ *  - a symlink at the flag name was created by the host-link loop; remove the
+ *    link only (the host target is untouched), including a now-dangling one;
+ *  - a regular file is removed only when empty, which is exactly the marker
+ *    shape Botmux synthesizes; a non-empty regular marker is real marker/session
+ *    state agy or the user wrote inside the isolated store and is preserved.
+ */
+function reconcileUnifiedSessionFlag(root: string, hostSelectsUnified: boolean): void {
+  const flagTarget = join(root, ANTIGRAVITY_UNIFIED_SESSION_BASENAME);
+  let st: ReturnType<typeof lstatSync> | undefined;
+  try {
+    st = lstatSync(flagTarget);
+  } catch {
+    st = undefined;
+  }
+
+  if (hostSelectsUnified) {
+    // A host link, an existing marker, or a foreign regular file already
+    // selects unified; never overwrite it. Synthesize only when absent and the
+    // unified token is present (the link loop above links it when the host has
+    // it).
+    if (st) return;
+    const tokenTarget = join(root, ANTIGRAVITY_UNIFIED_OAUTH_TOKEN_BASENAME);
+    if (lstatExists(tokenTarget)) {
+      atomicWriteFileSync(flagTarget, '', { mode: 0o600, durable: true });
+    }
+    return;
+  }
+
+  if (!st) return;
+  if (st.isSymbolicLink()) {
+    unlinkSync(flagTarget);
+    return;
+  }
+  if (st.isFile()) {
+    try {
+      if (statSync(flagTarget).size === 0) unlinkSync(flagTarget);
+    } catch {
+      // Uncertain (e.g. raced replacement): leave the marker rather than risk
+      // deleting a foreign file. The next reconcile retries.
+    }
+  }
+}
+
 function linkSharedAntigravityFiles(shared: string, root: string, includeTuiCache: boolean): void {
   // The CLI's file-fallback OAuth identity (legacy single file and the agy
   // >=1.5.30 unified pair), MCP OAuth tokens and user settings remain shared;
@@ -158,22 +212,13 @@ function linkSharedAntigravityFiles(shared: string, root: string, includeTuiCach
     const target = join(root, file);
     if (existsSync(source) && !lstatExists(target)) symlinkSync(join('..', '..', file), target);
   }
-  // The isolated slot must agree with the slot the account service selects on
-  // the host. A real 1.5.30 login normally writes the flag alongside the token;
-  // if the shared store has the unified token but the flag is missing (or was
-  // pruned) AND the host policy adopts unified, create an empty 0600 marker
-  // INSIDE this botmux-owned store so the isolated slot is self-consistent.
-  // When the host policy keeps legacy (both tokens non-empty, no flag), do NOT
-  // synthesize the flag: it would redirect agy to the unified identity while
-  // account switching/rotation keeps writing the legacy token, splitting the
-  // two slots. Never touch the shared host file.
+  // Keep the isolated selector aligned with the host's selected slot across
+  // repeated prepares/syncs, including migrating a stale synthesized flag away
+  // when the host layout flips back to legacy. See reconcileUnifiedSessionFlag
+  // for the ownership boundary. Never touch the shared host file.
   const hostLayout = resolveAntigravityCredentialLayoutFromCliDir(shared);
   const hostSelectsUnified = selectAntigravityTokenPath(hostLayout) === hostLayout.unifiedTokenPath;
-  const unifiedTokenTarget = join(root, ANTIGRAVITY_UNIFIED_OAUTH_TOKEN_BASENAME);
-  const unifiedFlagTarget = join(root, ANTIGRAVITY_UNIFIED_SESSION_BASENAME);
-  if (hostSelectsUnified && lstatExists(unifiedTokenTarget) && !lstatExists(unifiedFlagTarget)) {
-    atomicWriteFileSync(unifiedFlagTarget, '', { mode: 0o600, durable: true });
-  }
+  reconcileUnifiedSessionFlag(root, hostSelectsUnified);
   if (!includeTuiCache) return;
   // Native TUI checks cache/onboarding.json on startup; without it every fresh
   // isolated topic blocks on the interactive onboarding / Terms wizard.
