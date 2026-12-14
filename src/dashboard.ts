@@ -540,6 +540,10 @@ import {
   type DurableDashboardSessionSync,
 } from './services/durable-dashboard-session.js';
 import { startDurableAuxiliaryGcRuntime } from './services/durable-auxiliary-gc.js';
+import {
+  resolveDurableSessionRetentionConfig,
+  startDurableSessionRetentionRuntime,
+} from './services/durable-session-retention.js';
 import { createDurableWebhookIdempotency } from './services/durable-webhook-idempotency.js';
 import {
   createDurableApiTokenStore,
@@ -1320,6 +1324,24 @@ const auxiliaryGcRuntime = dashboardCoordinationRuntime?.mode === 'primary'
       store: dashboardCoordinationRuntime.store,
       ownerId: `auxiliary-gc-dashboard:${replicaPoolConfig.replicaId}:${process.pid}`,
       onWarn: message => logger.warn(`[auxiliary-gc] ${message}`),
+    })
+  : undefined;
+const sessionRetentionConfig = resolveDurableSessionRetentionConfig(process.env);
+for (const warning of sessionRetentionConfig.warnings) {
+  logger.warn(`[session-retention] ${warning}`);
+}
+const sessionRetentionRuntime = dashboardCoordinationRuntime?.mode === 'primary' && sessionRetentionConfig.enabled
+  ? startDurableSessionRetentionRuntime({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: `session-retention-dashboard:${replicaPoolConfig.replicaId}:${process.pid}`,
+      closedRetentionMs: sessionRetentionConfig.closedRetentionMs,
+      shadowRetentionMs: sessionRetentionConfig.shadowRetentionMs,
+      corruptRetentionMs: sessionRetentionConfig.corruptRetentionMs,
+      capacityLimit: sessionRetentionConfig.capacityLimit,
+      warningRatio: sessionRetentionConfig.warningRatio,
+      criticalRatio: sessionRetentionConfig.criticalRatio,
+      intervalMs: sessionRetentionConfig.intervalMs,
+      onWarn: message => logger.warn(`[session-retention] ${message}`),
     })
   : undefined;
 const durableWebhookIdempotency = dashboardCoordinationRuntime?.mode === 'primary'
@@ -5874,6 +5896,7 @@ const server = createServer(async (req, res) => {
     if (await handleClusterObservabilityApi(req, res, url, {
       coordinationMode: dashboardCoordinationRuntime?.mode ?? 'disabled',
       localReplicaId: replicaPoolConfig.replicaId,
+      sessionCapacityLimit: sessionRetentionConfig.capacityLimit,
       ...(dashboardCoordinationRuntime?.mode === 'primary'
         ? { store: dashboardCoordinationRuntime.store }
         : {}),
@@ -10468,6 +10491,7 @@ async function shutdown(): Promise<void> {
   durableDashboardSessionSync?.stop();
   durableApiTokenStore?.stop();
   await auxiliaryGcRuntime?.stop();
+  await sessionRetentionRuntime?.stop();
   codexNotifierAbort.abort();
   stopAutoCleanup();
   for (const sub of subs.values()) sub.off();

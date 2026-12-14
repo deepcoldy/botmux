@@ -1,0 +1,61 @@
+# Durable Sessions Retention & Capacity Governance (#2024)
+
+## Problem
+
+Under `BOTMUX_COORDINATION_MODE=primary`, external durable coordination providers enforce a hard row cap (10,240 rows by default) on `durable_sessions`. Without retention cleanup and capacity observability, closed sessions, pre-migration residual shadow rows, and corrupt/quarantined rows accumulate indefinitely until new durable sessions fail to write.
+
+## Retention Policy Matrix
+
+Every row in `durable_sessions` is classified by `classifyDurableSessionForRetention()` in `src/services/durable-session-retention.ts`:
+
+| Row category | Classification criteria | Deletion condition | Default retention | Env knob |
+| --- | --- | --- | --- | --- |
+| `active` | Valid `botmux.session.primary` with `session.status === 'active'` | **Never deleted** | Infinite | — |
+| `closed` | Valid `botmux.session.primary` with `session.status === 'closed'` | `max(closedAt, row.updatedAt) + retention <= now` | 30 days | `BOTMUX_DURABLE_SESSION_CLOSED_RETENTION_DAYS` (`1..3650`) |
+| `residual_shadow` | `raw.type === 'botmux.session.shadow'` left from shadow mode | `row.updatedAt + retention <= now` | 7 days | `BOTMUX_DURABLE_SESSION_SHADOW_RETENTION_DAYS` (`1..365`) |
+| `quarantined` | Corrupt / non-object / invalid primary envelope | `row.updatedAt + retention <= now` (never trusts payload timestamps) | 7 days | `BOTMUX_DURABLE_SESSION_CORRUPT_RETENTION_DAYS` (`1..365`) |
+
+## Safe Deletion Contract (`deleteSession`)
+
+Mirrors `#4316`'s `deleteAuxiliaryState` contract:
+
+- **Store contract** (`src/services/durable-coordination.ts`): optional `deleteSession({ lease, expectedRevision })` returning `'deleted' | 'not_found' | 'conflict' | 'stale_lease'`.
+- **ABA prevention**: Providers implementing `deleteSession` must preserve a monotonic revision floor (`durable_session_revision_floor` in SQLite) so a deleted `sessionKey` recreated later always receives a strictly higher revision than any deleted incarnation.
+- **External provider negotiation** (`src/services/durable-coordination-provider-protocol.ts`, `src/services/external-durable-coordination-store.ts`): External providers advertise `'deleteSession'` in `hello.capabilities`. Providers without `'deleteSession'` remain 100% compatible; retention GC skips cleanly with `supported: false` while capacity observability still works.
+
+## Concurrency, Crash-Safety & Capacity Governance
+
+1. **Cluster-wide mutual exclusion**: One replica acquires `auxiliary::session-gc::lease` (`30s` lease, renewed midway through long passes). Loss of the cluster lease aborts the sweep before any further deletes or checkpoint writes.
+2. **Per-session key lease + re-read + CAS delete**: Before deleting any eligible row, GC acquires the row's own `sessionKey` lease (`10s`), re-reads `store.readSession(sessionKey)`, re-classifies (skipping if concurrently resumed to `active` or refreshed), and deletes with `expectedRevision: fresh.revision`. Active daemons/workers holding a session lease are never interrupted.
+3. **Reentrant cursor + periodic wrap**: Progress (`afterSessionKey`, `nonWrapPasses`, `lastSweep`, and a 12-sample rolling capacity ring) is persisted under `auxiliary::session-gc::lease` fenced by the active cluster lease. If budget is exhausted mid-page, the cursor stops *before* the unprocessed eligible row so the next pass resumes without skipping it. After 4 advancing passes, the scan wraps to retry any previously occupied head rows.
+4. **High-water capacity acceleration**: Against `BOTMUX_DURABLE_SESSION_CAPACITY_LIMIT` (default `10240`), crossing `80%` (`warning`) or `90%` (`critical`) logs structured warnings, updates alert metrics, and expands per-pass delete budget from `128` to `512` (without ever relaxing retention windows or touching active sessions).
+
+## Observability & Alerts
+
+`GET /api/cluster/overview` and `GET /api/cluster/metrics?format=prometheus` expose (for unfiltered cluster scans):
+
+- `sessions.totalRows`, `sessions.residualShadow`, `sessions.oldestUpdatedAt`, `sessions.oldestClosedAt`
+- `sessions.capacity`: `{ totalRows, limit, utilizationRatio, warningRatio, criticalRatio, alertLevel }`
+- `sessions.retentionGc`: `{ supported, lastSweepAt, lastDeleted, lastErrors, growthRowsPerHour }`
+- Prometheus gauges:
+  - `botmux_cluster_durable_sessions{status="active|closed|residual_shadow|quarantined"}`
+  - `botmux_cluster_durable_sessions_rows`
+  - `botmux_cluster_durable_sessions_capacity_limit`
+  - `botmux_cluster_durable_sessions_capacity_ratio`
+  - `botmux_cluster_durable_sessions_capacity_alert` (`0=ok`, `1=warning`, `2=critical`)
+  - `botmux_cluster_durable_sessions_oldest_age_seconds`
+  - `botmux_cluster_durable_sessions_growth_rows_per_hour`
+  - `botmux_cluster_durable_session_gc_last_deleted`
+  - `botmux_cluster_durable_session_gc_last_sweep_timestamp_seconds`
+
+## Migration & Rollback for Existing Deployments
+
+### Migration
+1. **Upgrade Botmux replicas first**: Older external providers that do not advertise `deleteSession` continue working seamlessly; `/api/cluster/overview` and Prometheus immediately start reporting row counts, oldest row age, and capacity alert signals (`retentionGc.supported: false`).
+2. **Deploy external provider with `deleteSession` capability**: Implement transactional lease-fenced CAS delete + monotonic revision floor and advertise `"deleteSession"` in `hello.capabilities`.
+3. **Optional dry-run / conservative rollout**: Start with a wider retention window (e.g. `BOTMUX_DURABLE_SESSION_CLOSED_RETENTION_DAYS=90`) or inspect `botmux_cluster_durable_sessions_capacity_ratio` before tightening to 30 days.
+
+### Rollback
+- **Immediate kill switch (no binary rollback required)**: Set `BOTMUX_DURABLE_SESSION_GC_ENABLED=false` in Dashboard env and restart Dashboard replicas. Background sweeps stop immediately; capacity observability metrics remain active.
+- **Provider capability rollback**: Remove `"deleteSession"` from the external provider's `hello.capabilities`; Dashboard replicas automatically treat GC as unsupported without errors.
+- **SQLite schema compatibility**: `durable_session_revision_floor` is purely additive (`CREATE TABLE IF NOT EXISTS`); older Botmux binaries ignore the table cleanly.
