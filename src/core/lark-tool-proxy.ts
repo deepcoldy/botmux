@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer as createNetServer, createConnection, type Socket } from 'node:net';
 import type { Client } from '@larksuiteoapi/node-sdk';
+import { canonicalHostedLarkOpenApiPathname } from '../im/lark/hosted/hosted-path.js';
 
 const LIMIT = 8 * 1024 * 1024;
 const REQUEST_HEADERS = new Set(['content-type', 'accept', 'range', 'if-match', 'if-none-match', 'user-agent']);
@@ -16,8 +17,11 @@ export interface LarkToolProxyRequest { method: string; path: string; headers: R
 export interface LarkToolProxyResponse { status: number; headers: Record<string, string>; body: string }
 
 function safePath(path: string): boolean {
-  return path.startsWith('/open-apis/') && !/[\\\x00-\x20#]/.test(path) && !/%2f|%5c/i.test(path)
-    && new URL(path, 'https://open.feishu.cn').pathname.startsWith('/open-apis/');
+  if (!path.startsWith('/open-apis/') || /[\\\x00-\x20#]/.test(path) || /%2f|%5c/i.test(path)) return false;
+  try {
+    const parsed = new URL(path, 'https://open.feishu.cn');
+    return canonicalHostedLarkOpenApiPathname(parsed.pathname) !== undefined;
+  } catch { return false; }
 }
 export function validateLarkToolProxyRequest(value: unknown): asserts value is LarkToolProxyRequest {
   const v = value as LarkToolProxyRequest;
