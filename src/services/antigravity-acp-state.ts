@@ -8,6 +8,11 @@ import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import {
+  ANTIGRAVITY_SHARED_OAUTH_BASENAMES,
+  ANTIGRAVITY_UNIFIED_OAUTH_TOKEN_BASENAME,
+  ANTIGRAVITY_UNIFIED_SESSION_BASENAME,
+} from './antigravity-credentials.js';
 import { openDatabaseSyncOrThrow } from './sqlite-compat.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { FileLockTimeoutError, withFileLock } from '../utils/file-lock.js';
@@ -140,13 +145,27 @@ function lstatExists(path: string): boolean {
 }
 
 function linkSharedAntigravityFiles(shared: string, root: string, includeTuiCache: boolean): void {
-  // The CLI's file-fallback OAuth identity, MCP OAuth tokens and user settings remain shared;
+  // The CLI's file-fallback OAuth identity (legacy single file and the agy
+  // >=1.5.30 unified pair), MCP OAuth tokens and user settings remain shared;
   // never link conversations, summaries, presence locks, history or the brain tree.
   // Relative targets keep links valid across symlinked homes and sandbox overlays.
-  for (const file of ['antigravity-oauth-token', 'mcp_oauth_tokens.json', 'settings.json', 'installation_id']) {
+  // Each basename is linked only when present, so old/new layouts and coexistence
+  // are all handled without failing on a missing flavor.
+  for (const file of [...ANTIGRAVITY_SHARED_OAUTH_BASENAMES, 'mcp_oauth_tokens.json', 'settings.json', 'installation_id']) {
     const source = join(shared, file);
     const target = join(root, file);
     if (existsSync(source) && !lstatExists(target)) symlinkSync(join('..', '..', file), target);
+  }
+  // The unified token is only selected when its file-backed session flag is
+  // present (and agy >=1.5.30 ignores the unified name without it under some
+  // startup branches). A real login normally writes the flag alongside the
+  // token; if the shared store has the token but the flag is missing (or was
+  // pruned), create an empty 0600 marker INSIDE this botmux-owned store so the
+  // isolated slot is self-consistent. Never touch the shared host file.
+  const unifiedTokenTarget = join(root, ANTIGRAVITY_UNIFIED_OAUTH_TOKEN_BASENAME);
+  const unifiedFlagTarget = join(root, ANTIGRAVITY_UNIFIED_SESSION_BASENAME);
+  if (lstatExists(unifiedTokenTarget) && !lstatExists(unifiedFlagTarget)) {
+    atomicWriteFileSync(unifiedFlagTarget, '', { mode: 0o600, durable: true });
   }
   if (!includeTuiCache) return;
   // Native TUI checks cache/onboarding.json on startup; without it every fresh

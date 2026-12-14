@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { antigravityAcpStateDir, antigravityAcpStateName, antigravitySessionStateDir, prepareAntigravityAcpState } from '../src/services/antigravity-acp-state.js';
@@ -38,6 +38,33 @@ describe('Antigravity topic state', () => {
     writeFileSync(join(shared, 'mcp_oauth_tokens.json'), '{"https://mcp.figma.com/mcp":{"token":"v2"}}');
     expect(readFileSync(join(b, 'mcp_oauth_tokens.json'), 'utf8')).toContain('"token":"v2"');
     expect(readFileSync(join(shared, 'conversation_summaries.db'), 'utf8')).toBe('foreign active tasks');
+  });
+
+  it.each([
+    ['legacy', ['antigravity-oauth-token']],
+    ['unified', ['antigravity-oauth-token-unified', 'antigravity-oauth-token-unified-session']],
+    ['coexistence', [
+      'antigravity-oauth-token',
+      'antigravity-oauth-token-unified',
+      'antigravity-oauth-token-unified-session',
+    ]],
+  ])('ACP store links %s credential layout', (_label, files) => {
+    const { home, shared } = fixture();
+    for (const name of files) writeFileSync(join(shared, name), `secret-${name}`);
+    const root = prepareAntigravityAcpState({ home, sessionId: `acp-matrix-${files.length}` });
+    for (const name of files) {
+      const target = join(root, name);
+      expect(lstatSync(target).isSymbolicLink()).toBe(true);
+      expect(readFileSync(target, 'utf8')).toBe(`secret-${name}`);
+    }
+  });
+
+  it('ACP store links no credential file when not signed in', () => {
+    const { home } = fixture();
+    const root = prepareAntigravityAcpState({ home, sessionId: 'acp-signed-out' });
+    for (const name of ['antigravity-oauth-token', 'antigravity-oauth-token-unified', 'antigravity-oauth-token-unified-session']) {
+      expect(existsSync(join(root, name))).toBe(false);
+    }
   });
 
   it('imports only the exact conversation, including committed WAL data, and preserves subsequent isolated progress', () => {

@@ -717,6 +717,10 @@ import {
   type AntigravityAccountStoreOptions,
   type ReconcileAntigravityTokenResult,
 } from './services/antigravity-accounts.js';
+import {
+  ANTIGRAVITY_FORCE_FILE_TOKEN_ENV,
+  shouldForceAntigravityFileTokenStorage,
+} from './services/antigravity-credentials.js';
 import { hasAntigravitySideQuestionComposer, isAntigravityIdleComposerScreen, isAntigravityInterruptedScreen, isAntigravityReadyComposerScreen, isAntigravityWorkingScreen, parseAntigravityFooterBackgroundTasks, parseAntigravityFooterCounts, parseAntigravityFooterEvidence, parseAntigravityFooterSubagents, supportsAntigravityReadyFooterQuota } from './adapters/cli/antigravity.js';
 import {
   ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE,
@@ -51843,10 +51847,30 @@ async function spawnCliBody(
       perBotInjectEnv[key] !== (key === 'PATH' ? expectedLaunchPath : value))) {
       throw new Error('Trigger environment overrides conflict with the harness launch configuration');
     }
+    // agy >= 1.5.30 unified OAuth: on Linux hosts with a file credential but a
+    // D-Bus bus lacking Secret Service, auto mode can select the desktop marker
+    // branch and ignore the linked `<app_data_dir>/...-unified-session` flag,
+    // stranding the TUI on the sign-in menu. Force agy's file storage for the
+    // local isolated spawn when a file credential exists (see helper for the
+    // full rationale). Keyring-only / macOS / remote / wrapper setups are left
+    // untouched.
+    let antigravityForceFileToken = false;
+    if (
+      cliAdapter?.id === 'antigravity'
+      && process.platform === 'linux'
+      && !isRemoteBackendType(cfg.backendType)
+      && !cfg.wrapperCli?.trim()
+    ) {
+      const agyCredentialHome = antigravityStateHome
+        ?? resolveEffectiveAntigravityHome(cfg, perBotInjectEnv);
+      antigravityForceFileToken = shouldForceAntigravityFileTokenStorage({ home: agyCredentialHome });
+      if (antigravityForceFileToken) childEnv[ANTIGRAVITY_FORCE_FILE_TOKEN_ENV] = '1';
+    }
     const protectedSpawnEnvKeys = [
       ...appliedAdapterSpawnEnvKeys,
       ...(isolatedAtomcodeHome ? ['ATOMCODE_HOME'] : []),
       ...(isolatedQoderHome ? ['QODER_CONFIG_DIR'] : []),
+      ...(antigravityForceFileToken ? [ANTIGRAVITY_FORCE_FILE_TOKEN_ENV] : []),
     ];
     const spawnEnvPlan = planChildSpawnEnv({
       baseEnv: childEnv,
