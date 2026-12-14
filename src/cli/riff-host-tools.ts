@@ -8,7 +8,7 @@ import { resolveBotmuxDataDir } from '../core/data-dir.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { writeAndFlush } from './stdout-flush.js';
 import {
-  RIFF_HOST_BINDING_ENV, RIFF_HOST_MAX_BYTES, LOCAL_HOST_TOOLS_BINDING_FILE, LOCAL_HOST_TOOLS_SOCKET_FILE,
+  RIFF_HOST_BINDING_ENV, RIFF_HOST_MAX_BYTES, LOCAL_HOST_TOOLS_BINDING_FILE, LOCAL_HOST_TOOLS_SOCKET_PREFIX,
   riffHostFileArguments,
   type RiffHostBinding, type RiffHostRequest, type RiffHostResult,
 } from '../services/riff-host-tools.js';
@@ -285,10 +285,13 @@ export async function maybeRunRiffHostTool(argv: string[], readStdin: () => Prom
   if (b.sessionId !== env.BOTMUX_SESSION_ID) throw new Error('riff_host_session_mismatch');
   if (localHosted) {
     const endpoint = new URL(b.url);
+    const socketName = basename(b.socketPath ?? '');
     if (!b.turnId || !/^[A-Za-z0-9_-]{43}$/.test(b.token)
       || endpoint.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(endpoint.hostname)
       || endpoint.username || endpoint.password || endpoint.search || endpoint.hash
-      || resolve(b.socketPath ?? '') !== resolve(join(env.BOTMUX_SEND_RELAY!, LOCAL_HOST_TOOLS_SOCKET_FILE))) {
+      || !socketName.startsWith(LOCAL_HOST_TOOLS_SOCKET_PREFIX)
+      || !/^[A-Za-z0-9_-]{8}\.sock$/.test(socketName.slice(LOCAL_HOST_TOOLS_SOCKET_PREFIX.length))
+      || resolve(b.socketPath ?? '') !== resolve(join(env.BOTMUX_SEND_RELAY!, socketName))) {
       throw new Error('riff_host_binding_invalid');
     }
   }

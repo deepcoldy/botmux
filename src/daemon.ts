@@ -1591,6 +1591,9 @@ import {
   sendMeetingTextMessageAsBotHosted,
 } from './vc-agent/polling-source.js';
 import {
+  invalidateVcMeetingRestoreCatchUpFlight, scheduleVcMeetingRestoreCatchUpFlight,
+} from './vc-agent/restore-catchup-flight.js';
+import {
   buildVcMeetingConfirmCard,
   buildVcMeetingConsumerCard,
   buildVcMeetingConsumerRecoveryCard,
@@ -21677,36 +21680,39 @@ type VcMeetingRestorePreloaded = {
   transportRevision: string;
   polled: ReturnType<typeof fetchMeetingEventsAsBot>;
 };
-const vcMeetingHostedRestoreCatchUpFlights = new WeakMap<VcMeetingDaemonSession, Promise<void>>();
-
 function scheduleHostedVcMeetingRestoreCatchUp(
   session: VcMeetingDaemonSession, cfg: VcMeetingAgentConfig,
   bot: BotConfig, startMs: number,
 ): false {
-  if (vcMeetingHostedRestoreCatchUpFlights.has(session)) return false;
   const meetingId = session.state.meeting.id;
   const transportRevision = JSON.stringify(bot.larkTransport);
-  const work = (async () => {
-    try {
-      const polled = await fetchMeetingEventsAsBotHosted(bot, {
-        meetingId, profile: cfg.larkCliProfile, start: new Date(startMs).toISOString(),
-        pageAll: true, timeoutMs: VC_MEETING_RESTORE_CATCH_UP_TIMEOUT_MS,
-      });
-      const ready = catchUpVcMeetingConsumerForRestore(session, cfg, { meetingId, transportRevision, polled });
-      session.consumerRestoreCatchUpRequired = !ready;
-    } catch (err) {
+  const key = vcMeetingSessionKey(session.larkAppId, meetingId);
+  return scheduleVcMeetingRestoreCatchUpFlight(session, {
+    meetingId, transportRevision,
+    isCurrent: () => {
+      if (session.state.meeting.id !== meetingId) return false;
+      if (vcMeetingSessions.get(key) !== session && vcMeetingClosingConsumerSessions.get(key)?.session !== session) return false;
+      try {
+        const current = vcMeetingLocalBotConfig(session.larkAppId) ?? vcMeetingConfiguredBotConfig(session.larkAppId);
+        return current?.larkTransport?.mode === 'hosted' && JSON.stringify(current.larkTransport) === transportRevision;
+      } catch { return false; }
+    },
+    fetch: () => fetchMeetingEventsAsBotHosted(bot, {
+      meetingId, profile: cfg.larkCliProfile, start: new Date(startMs).toISOString(),
+      pageAll: true, timeoutMs: VC_MEETING_RESTORE_CATCH_UP_TIMEOUT_MS,
+    }),
+    apply: polled => catchUpVcMeetingConsumerForRestore(session, cfg, { meetingId, transportRevision, polled }),
+    complete: ready => { session.consumerRestoreCatchUpRequired = !ready; },
+    fail: error => {
       session.consumerRestoreCatchUpRequired = true;
       notifyVcMeetingRecoveryGap(session, '事件回补暂不可用');
-      logger.warn(`[vc-agent] hosted restore catch-up failed meeting=${meetingId}: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      vcMeetingHostedRestoreCatchUpFlights.delete(session);
-      const key = vcMeetingSessionKey(session.larkAppId, session.state.meeting.id);
+      logger.warn(`[vc-agent] hosted restore catch-up failed meeting=${meetingId}: ${error instanceof Error ? error.message : String(error)}`);
+    },
+    schedule: () => {
       if (vcMeetingClosingConsumerSessions.has(key)) scheduleVcMeetingConsumerClosePump(key);
       else scheduleVcMeetingConsumerInjection(key, cfg);
-    }
-  })();
-  vcMeetingHostedRestoreCatchUpFlights.set(session, work);
-  return false;
+    },
+  });
 }
 
 /** Rehydrate meeting bodies without persisting them. The feed journal supplies
@@ -21767,6 +21773,10 @@ function catchUpVcMeetingConsumerForRestore(
         || session.state.meeting.id !== preloaded.meetingId) throw new Error('hosted restore catch-up became stale');
     } else if (bot?.larkTransport?.mode === 'hosted') {
       return scheduleHostedVcMeetingRestoreCatchUp(session, cfg, bot, startMs);
+    } else {
+      // A direct recovery now owns the session. Any older hosted completion is
+      // stale even if a later direct fetch succeeds and clears the gate first.
+      invalidateVcMeetingRestoreCatchUpFlight(session);
     }
     const polled = preloaded?.polled ?? fetchMeetingEventsAsBot({
       meetingId: session.state.meeting.id,

@@ -16,7 +16,7 @@ import { parseQuotedReadOptions } from '../cli/history-read.js';
 export const RIFF_HOST_TOOLS_ROUTE = '/api/riff-host-tools';
 export const RIFF_HOST_BINDING_ENV = 'BOTMUX_RIFF_HOST_BINDING';
 export const LOCAL_HOST_TOOLS_BINDING_FILE = 'host-tools-binding.json';
-export const LOCAL_HOST_TOOLS_SOCKET_FILE = 'host-tools.sock';
+export const LOCAL_HOST_TOOLS_SOCKET_PREFIX = 'host-tools-';
 export const RIFF_HOST_MAX_BYTES = 48 * 1024 * 1024;
 // 24 MiB of binary data becomes 32 MiB in base64, leaving room for text
 // and JSON metadata within the sandbox client's 48 MiB response limit.

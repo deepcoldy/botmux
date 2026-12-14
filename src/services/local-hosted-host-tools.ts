@@ -1,9 +1,10 @@
+import { randomBytes } from 'node:crypto';
 import { readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import {
-  LOCAL_HOST_TOOLS_BINDING_FILE, LOCAL_HOST_TOOLS_SOCKET_FILE, RIFF_HOST_TOOLS_ROUTE,
+  LOCAL_HOST_TOOLS_BINDING_FILE, LOCAL_HOST_TOOLS_SOCKET_PREFIX, RIFF_HOST_TOOLS_ROUTE,
   type RiffHostBinding, type RiffHostTools,
 } from './riff-host-tools.js';
 
@@ -25,7 +26,9 @@ export interface LocalHostedHostToolServerOptions {
  * Transport wiring stays here; RiffHostTools remains the authorization,
  * argv/file-validation and durable-receipt boundary. */
 export function createLocalHostedHostToolServer(tools: RiffHostTools, options: LocalHostedHostToolServerOptions) {
-  const socketPath = join(options.outbox, LOCAL_HOST_TOOLS_SOCKET_FILE);
+  // Bun closes a Unix server by unlinking its original path. A fresh name per
+  // watcher generation prevents stale close() from removing a successor's socket.
+  const socketPath = join(options.outbox, `${LOCAL_HOST_TOOLS_SOCKET_PREFIX}${randomBytes(6).toString('base64url')}.sock`);
   const bindingPath = join(options.outbox, LOCAL_HOST_TOOLS_BINDING_FILE);
   let serving = true;
   let boundKey: string | undefined;

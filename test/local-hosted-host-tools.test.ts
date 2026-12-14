@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { startOutboxWatcher } from '../src/adapters/backend/sandbox.js';
 import { createLocalHostedHostToolServer } from '../src/services/local-hosted-host-tools.js';
 import {
-  LOCAL_HOST_TOOLS_BINDING_FILE, LOCAL_HOST_TOOLS_SOCKET_FILE, RiffHostTools,
+  LOCAL_HOST_TOOLS_BINDING_FILE, RiffHostTools,
   riffHostFileArguments, type RiffHostBinding,
 } from '../src/services/riff-host-tools.js';
 import {
@@ -79,7 +79,6 @@ describe('local hosted Unix-socket transport', () => {
   it('uses durable receipts across replay and rejects an old-turn capability', async () => {
     const root = mkdtempSync(join(tmpdir(), 'local-hosted-tools-'));
     const outbox = join(root, 'outbox'), dataDir = join(root, 'data');
-    const socketPath = join(outbox, LOCAL_HOST_TOOLS_SOCKET_FILE);
     const bindingPath = join(outbox, LOCAL_HOST_TOOLS_BINDING_FILE);
     mkdirSync(outbox, { recursive: true, mode: 0o700 });
     cleanups.push(() => rmSync(root, { recursive: true, force: true }));
@@ -94,6 +93,7 @@ describe('local hosted Unix-socket transport', () => {
       env: {}, authority: () => ({ turnId }), isCurrent: expected => turnId === expected,
     });
     local.refresh();
+    const socketPath = local.hostToolServer.socketPath;
     const readBinding = (): RiffHostBinding => JSON.parse(readFileSync(bindingPath, 'utf8'));
     let binding = readBinding();
     const initialToken = binding.token;
@@ -125,6 +125,37 @@ describe('local hosted Unix-socket transport', () => {
     stop();
     expect(existsSync(socketPath)).toBe(false);
     expect(existsSync(bindingPath)).toBe(false);
+  });
+
+  it('keeps a successor socket usable when an old watcher closes during overlap', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'local-hosted-handover-'));
+    const outbox = join(root, 'outbox');
+    mkdirSync(outbox, { recursive: true, mode: 0o700 });
+    const stops: Array<() => void> = [];
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    cleanups.push(() => { for (const stop of stops.reverse()) stop(); });
+    const tools = new RiffHostTools(async () => ({ exitCode: 0, stdout: 'host-ok', stderr: '' }));
+    const open = () => {
+      const local = createLocalHostedHostToolServer(tools, {
+        outbox, dataDir: root, sessionId: 'session-local', appId: 'cli_hosted', chatId: 'oc_session', workingDir: root,
+        env: {}, authority: () => ({ turnId: 'turn-current' }), isCurrent: () => true,
+      });
+      local.refresh();
+      const stop = startOutboxWatcher(outbox, {}, 'session-local', { hostToolServer: local.hostToolServer });
+      stops.push(stop);
+      return local;
+    };
+    const previous = open();
+    for (let i = 0; i < 100 && !existsSync(previous.hostToolServer.socketPath); i++) await new Promise(resolve => setTimeout(resolve, 10));
+    const successor = open();
+    for (let i = 0; i < 100 && !existsSync(successor.hostToolServer.socketPath); i++) await new Promise(resolve => setTimeout(resolve, 10));
+    expect(successor.hostToolServer.socketPath).not.toBe(previous.hostToolServer.socketPath);
+    const binding = JSON.parse(readFileSync(join(outbox, LOCAL_HOST_TOOLS_BINDING_FILE), 'utf8')) as RiffHostBinding;
+    expect(binding.socketPath).toBe(successor.hostToolServer.socketPath);
+    stops.shift()!(); // old owner closes after the successor is already serving
+    expect(existsSync(successor.hostToolServer.socketPath)).toBe(true);
+    expect(await callRiffHostTool(binding, { operationId: 'handover-operation', argv: ['tabs', 'list'] }))
+      .toMatchObject({ exitCode: 0, stdout: 'host-ok' });
   });
 
   it('does not let stale cleanup remove a successor binding', () => {
