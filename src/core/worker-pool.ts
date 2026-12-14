@@ -205,7 +205,7 @@ import { fileURLToPath } from 'node:url';
 import { ensureSkills, ensureAskSkill, ensurePluginSkills, ensureWhiteboardSkill, ensureChatManagerSkill, removeWorkflowSkills, removeGlobalBotmuxSkills } from '../skills/installer.js';
 import { builtinSkillsOffered, shouldInstallGlobalSkills } from '../skills/injection-mode.js';
 import { whiteboardEnabled } from '../services/whiteboard-store.js';
-import { cliSupportsNativeUsage, resolveSessionTranscriptPath, sessionTraexHome } from '../services/transcript-resolver.js';
+import { cliSupportsNativeUsage, resolveSessionTranscriptPath, sessionTraexHome, traexHomeFromSpawn } from '../services/transcript-resolver.js';
 import { effectiveCodexInstanceBinding, resolveSessionFrozenCodexHome } from '../services/codex-instance-pool.js';
 import { confirmCodexModelLaunch, confirmCodexModelPinApplication, readCodexModelLaunchReceipt, readCodexModelSettingsCursor, refreshCodexModelSelection, recordCodexModelLaunch, resetCodexModelSelection, supportsCodexModelSelection } from '../services/codex-model-selection.js';
 import {
@@ -568,6 +568,24 @@ const topicEffortRestartReadiness = new Map<string, { attemptId: string; worker:
  * the synchronous start-failure catch.
  */
 const untouchedRestartReadiness = new Map<string, { workerReady: boolean; cliReady: boolean }>();
+const pendingRestartTraeHome = new Map<string, {
+  worker: ChildProcess;
+  workerGeneration: number | undefined;
+  requestedTraeHome: string | undefined;
+}>();
+
+function isAdoptedActiveSession(ds: DaemonSession): boolean {
+  return Boolean(ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig?.adoptMode === true);
+}
+
+function isTraexActiveSession(ds: DaemonSession): boolean {
+  const cliId = ds.session.adoptedFrom?.cliId
+    ?? ds.adoptedFrom?.cliId
+    ?? ds.session.cliLaunchSnapshot?.cliId
+    ?? ds.session.cliId
+    ?? ds.initConfig?.cliId;
+  return cliId === 'traex';
+}
 const traexModelLoadCache = new TraexModelLoadCache();
 
 /** The worker emits a successful pin receipt once. A transient checkpoint write
@@ -12798,6 +12816,7 @@ export function requestSessionRestart(
           && restartCoordinator.activeAttemptId(ds.session.sessionId) === attemptId;
         if (!joinableUncertainTimeout) {
           untouchedRestartReadiness.delete(attemptId);
+          pendingRestartTraeHome.delete(attemptId);
         }
         if (opts.topicEffort
           && topicEffortRestartReadiness.get(ds.session.sessionId)?.attemptId === settingAttempt) {
@@ -12860,11 +12879,50 @@ export function requestSessionRestart(
           // their environment, cache-key fingerprint and cwd from ds.initConfig.
           // Do this only after send succeeds; undefined keeps the old snapshot,
           // while null explicitly clears it just as it does in the Worker.
+          // Freeze the pre-restart running TraeX home before optimistically
+          // mirroring the requested patch into ds.initConfig: if the restart
+          // fails or stays in flight, Active projection must keep the still-
+          // running generation's root instead of switching to the unconfirmed
+          // patch. Adopted sessions never apply bot-env overlays (pinWorkerTraeHome
+          // is a no-op for adoptMode:true).
+          const adoptedSession = isAdoptedActiveSession(ds);
+          const traexSession = isTraexActiveSession(ds);
+          if (
+            !adoptedSession
+            && traexSession
+            && ds.confirmedTraeHome === undefined
+            && !ds.persistentReattachUnconfirmedTraeHome
+            && ds.initConfig
+            && (ds.initConfig.env || ds.initConfig.envUnset || ds.initConfig.envPolicy)
+          ) {
+            ds.confirmedTraeHome = traexHomeFromSpawn({
+              env: ds.initConfig.env,
+              envUnset: ds.initConfig.envUnset,
+              envPolicy: ds.initConfig.envPolicy,
+              cwd: ds.workingDir ?? ds.session.workingDir,
+            });
+          }
           if (ds.initConfig && (restartEnv?.env !== undefined || cwdMove.updateWorkingDir)) {
             applyRespawnConfigPatch(ds.initConfig, {
               ...restartEnv, workingDir: cwdMove.updateWorkingDir,
             });
           }
+          const requestedTraeHome = !adoptedSession
+            && traexSession
+            && ds.initConfig
+            && (ds.initConfig.env || ds.initConfig.envUnset || ds.initConfig.envPolicy)
+            ? traexHomeFromSpawn({
+                env: ds.initConfig.env,
+                envUnset: ds.initConfig.envUnset,
+                envPolicy: ds.initConfig.envPolicy,
+                cwd: cwdMove.updateWorkingDir ?? ds.workingDir ?? ds.session.workingDir,
+              })
+            : undefined;
+          pendingRestartTraeHome.set(attemptId, {
+            worker: ds.worker,
+            workerGeneration: ds.workerGeneration,
+            requestedTraeHome,
+          });
           ds.cliStartupFailureReason = undefined;
         } catch (sendError) {
           // IPC send failed before the worker was told to respawn: roll back
@@ -12920,6 +12978,7 @@ export function requestSessionRestart(
         ds.cliReady = priorReadiness.cliReady;
       }
       untouchedRestartReadiness.delete(attemptId);
+      pendingRestartTraeHome.delete(attemptId);
       // The restart-begin hold was opened before the attempt failed to start
       // (persistence/send/fork error): let the daemon roll it back and re-arm
       // the still-healthy old CLI instead of holding until the TTL.
@@ -12958,6 +13017,7 @@ export function requestSessionRestart(
 export function __testOnly_resetRestartCoordinator(): void {
   topicEffortRestartReadiness.clear();
   untouchedRestartReadiness.clear();
+  pendingRestartTraeHome.clear();
   for (const timer of codexModelPinCheckpointRetryTimers.values()) clearTimeout(timer);
   codexModelPinCheckpointRetryTimers.clear();
   restartCoordinator.reset();
@@ -27354,6 +27414,7 @@ function rollbackResumeImportWithoutCallback(ds: DaemonSession): 'restored' | 'f
   const imported = {
     workingDir: ds.session.workingDir,
     cliSessionId: ds.session.cliSessionId,
+    adoptedFrom: ds.session.adoptedFrom ? structuredClone(ds.session.adoptedFrom) : undefined,
     title: ds.session.title,
     projectRouteRevision: ds.session.projectRouteRevision,
     projectImportSource: ds.session.projectImportSource,
@@ -27364,19 +27425,28 @@ function rollbackResumeImportWithoutCallback(ds: DaemonSession): 'restored' | 'f
     projectImportPending: ds.session.projectImportPending,
     hasHistory: ds.hasHistory,
     daemonWorkingDir: ds.workingDir,
+    daemonAdoptedFrom: ds.adoptedFrom ? structuredClone(ds.adoptedFrom) : undefined,
+    confirmedTraeHome: ds.confirmedTraeHome,
   };
   const restoreImported = (): void => {
-    const { daemonWorkingDir, hasHistory, ...importedSession } = imported;
+    const { daemonWorkingDir, daemonAdoptedFrom, confirmedTraeHome, hasHistory, ...importedSession } = imported;
     ds.workingDir = daemonWorkingDir;
+    ds.adoptedFrom = daemonAdoptedFrom ? structuredClone(daemonAdoptedFrom) : undefined;
+    ds.confirmedTraeHome = confirmedTraeHome;
     ds.hasHistory = hasHistory;
     Object.assign(ds.session, importedSession);
   };
   const { hasHistory: previousHasHistory, ...previousSession } = previous;
   ds.workingDir = previous.workingDir;
+  ds.adoptedFrom = previous.adoptedFrom
+    ? structuredClone(previous.adoptedFrom) as DaemonSession['adoptedFrom']
+    : undefined;
+  ds.confirmedTraeHome = undefined;
   ds.hasHistory = previousHasHistory;
   Object.assign(ds.session, previousSession);
   // Optional fields absent in the old snapshot must clear the imported value.
   ds.session.cliSessionId = previous.cliSessionId;
+  ds.session.adoptedFrom = previous.adoptedFrom ? structuredClone(previous.adoptedFrom) : undefined;
   ds.session.projectRouteRevision = previous.projectRouteRevision;
   ds.session.projectImportSource = previous.projectImportSource;
   ds.session.pendingSharedResumeImport = previous.pendingSharedResumeImport;
@@ -33516,6 +33586,39 @@ function setupWorkerHandlers(
         // 绝不落盘（含凭证）；warm reattach 时 worker 不重算，故为空——这是有意的
         // （reattach 不代表本次新算命令真的执行了）。worker 每次 ready 会重报。
         ds.spawnCommand = msg.spawnCommand;
+        const reportedReadyTraeHome = typeof msg.traeHome === 'string' && msg.traeHome.trim().length > 0
+          ? msg.traeHome.trim()
+          : undefined;
+        if (msg.persistentReattach) {
+          if (reportedReadyTraeHome) {
+            ds.confirmedTraeHome = reportedReadyTraeHome;
+            ds.persistentReattachUnconfirmedTraeHome = false;
+          } else {
+            // Warm persistent reattach keeps the surviving CLI's previously
+            // confirmed home (if any) and must not treat the replacement
+            // worker's requested initConfig as proof of the live pane's env.
+            ds.persistentReattachUnconfirmedTraeHome = ds.confirmedTraeHome === undefined;
+          }
+        } else {
+          ds.persistentReattachUnconfirmedTraeHome = false;
+          if (reportedReadyTraeHome) {
+            ds.confirmedTraeHome = reportedReadyTraeHome;
+          } else if (
+            !isAdoptedActiveSession(ds)
+            && isTraexActiveSession(ds)
+            && ds.initConfig
+            && (ds.initConfig.env || ds.initConfig.envUnset || ds.initConfig.envPolicy)
+          ) {
+            ds.confirmedTraeHome = traexHomeFromSpawn({
+              env: ds.initConfig.env,
+              envUnset: ds.initConfig.envUnset,
+              envPolicy: ds.initConfig.envPolicy,
+              cwd: ds.workingDir ?? ds.session.workingDir,
+            });
+          } else {
+            ds.confirmedTraeHome = undefined;
+          }
+        }
         const sharedImportClear = sharedResumeImportReceiptAuthorized(ds, workerGeneration)
           ? clearSharedResumeImportIntent(ds)
           : undefined;
@@ -34567,7 +34670,29 @@ function setupWorkerHandlers(
           && !persistCodexModelPinCheckpoint(ds, msg.appliedModelPin)) {
           scheduleCodexModelPinCheckpointRetry(ds, msg.appliedModelPin);
         }
+        const pendingTraeHome = pendingRestartTraeHome.get(msg.attemptId);
+        if (restartSettled || pendingTraeHome?.worker === worker) {
+          pendingRestartTraeHome.delete(msg.attemptId);
+        }
         if (restartSettled && validSettingReceipt && msg.status === 'succeeded') {
+          const reportedRestartTraeHome = typeof msg.traeHome === 'string' && msg.traeHome.trim().length > 0
+            ? msg.traeHome.trim()
+            : undefined;
+          if (reportedRestartTraeHome) {
+            ds.confirmedTraeHome = reportedRestartTraeHome;
+            ds.persistentReattachUnconfirmedTraeHome = false;
+          } else if (
+            !msg.persistentReattach
+            && !isAdoptedActiveSession(ds)
+            && pendingTraeHome?.worker === worker
+            && pendingTraeHome.workerGeneration === workerGeneration
+            && pendingTraeHome.requestedTraeHome
+          ) {
+            ds.confirmedTraeHome = pendingTraeHome.requestedTraeHome;
+            ds.persistentReattachUnconfirmedTraeHome = false;
+          } else if (msg.persistentReattach && ds.confirmedTraeHome === undefined) {
+            ds.persistentReattachUnconfirmedTraeHome = true;
+          }
           // The worker reports the adapter that actually reached the prompt.
           // Bind it to this generation: an in-place respawn keeps it, while a
           // refork invalidates the report without any rollback/cleanup path.
@@ -45518,6 +45643,8 @@ function forkAdoptWorkerUnmetered(
 
   // init is now accepted by the child. Everything below is projection only and
   // must not turn this prompt back into a retryable delivery.
+  ds.confirmedTraeHome = undefined;
+  ds.persistentReattachUnconfirmedTraeHome = false;
   const adoptedCliIdTyped = adoptedCliId as CliId;
   if (ds.session.cliId !== adoptedCliIdTyped) {
     ds.session.cliId = adoptedCliIdTyped;

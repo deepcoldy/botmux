@@ -1474,6 +1474,7 @@ export interface Session {
   pendingSharedResumeImportPrevious?: {
     workingDir: string;
     cliSessionId?: string;
+    adoptedFrom?: Session['adoptedFrom'];
     title: string;
     projectRouteRevision?: number;
     projectImportSource?: 'relay' | 'bind' | 'adopt' | 'resume_import' | 'fork';
@@ -3238,6 +3239,10 @@ export type WorkerToDaemonBase =
       /** The worker reattached an already-running persistent CLI. Ready carries
        *  the same evidence as screen frames so maintenance cannot start first. */
       persistentReattach?: true;
+      /** Actual TraeX home attested by the worker after a fresh spawn or adopt
+       *  attach (omitted on warm persistent reattach, where the surviving CLI's
+       *  environment was not set by this init). */
+      traeHome?: string;
       spawnCommand?: string;
       replyAlreadySent?: boolean;
       turnId?: string;
@@ -3567,6 +3572,10 @@ export type WorkerToDaemonBase =
       /** Actual adapter capability at the prompt-ready edge that settles this
        *  attempt. The daemon must not infer it from the pre-restart init snapshot. */
       reliableTurnTerminal?: boolean;
+      /** Actual TraeX home attested by the worker when a TraeX restart succeeded
+       *  (fresh spawn or adopted attach; omitted on warm persistent reattach). */
+      traeHome?: string;
+      persistentReattach?: true;
       appliedModelPin?: import('./services/codex-model-selection.js').CodexModelPinApplied;
       topicEffort?: { model: string; effort: import('./services/codex-reasoning-effort.js').CodexReasoningEffort; variant: 'standard' | 'max' };
       attemptId: string;

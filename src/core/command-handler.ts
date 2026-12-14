@@ -9837,6 +9837,41 @@ export async function startAdoptSession(
     if (hasProtectedSessionMutationOwnership(current)) {
       return { status: 'pending' as const, anchor: sessionAnchorId(current) };
     }
+    const previousAdoptLineage = {
+      workingDir: current.workingDir,
+      adoptedFrom: current.adoptedFrom ? structuredClone(current.adoptedFrom) : undefined,
+      confirmedTraeHome: current.confirmedTraeHome,
+      persistentReattachUnconfirmedTraeHome: current.persistentReattachUnconfirmedTraeHome,
+      session: {
+        workingDir: current.session.workingDir,
+        title: current.session.title,
+        serviceTier: current.session.serviceTier,
+        adoptedFrom: current.session.adoptedFrom ? structuredClone(current.session.adoptedFrom) : undefined,
+        cliSessionId: current.session.cliSessionId,
+        projectRouteRevision: current.session.projectRouteRevision,
+        projectImportSource: current.session.projectImportSource,
+        projectImportPending: current.session.projectImportPending,
+      },
+    };
+    const restorePreviousAdoptLineage = (): void => {
+      current.workingDir = previousAdoptLineage.workingDir;
+      current.adoptedFrom = previousAdoptLineage.adoptedFrom
+        ? structuredClone(previousAdoptLineage.adoptedFrom)
+        : undefined;
+      current.confirmedTraeHome = previousAdoptLineage.confirmedTraeHome;
+      current.persistentReattachUnconfirmedTraeHome = previousAdoptLineage.persistentReattachUnconfirmedTraeHome;
+      Object.assign(current.session, {
+        ...previousAdoptLineage.session,
+        adoptedFrom: previousAdoptLineage.session.adoptedFrom
+          ? structuredClone(previousAdoptLineage.session.adoptedFrom)
+          : undefined,
+      });
+      try {
+        sessionStore.updateSession(current.session);
+      } catch (err) {
+        logger.warn(`[adopt] Failed to restore previous lineage after rejected adopt: ${String(err)}`);
+      }
+    };
     current.workingDir = target.cwd;
     current.session.workingDir = target.cwd;
     current.session.title = `Adopt: ${project}`;
@@ -9851,10 +9886,15 @@ export async function startAdoptSession(
     current.session.projectImportSource = 'adopt';
     markProjectImportPending(current.session);
     sessionStore.updateSession(current.session);
-    const admission = forkAdoptWorker(current);
+    let admission: 'accepted' | 'rejected';
+    try {
+      admission = forkAdoptWorker(current);
+    } catch (err) {
+      restorePreviousAdoptLineage();
+      throw err;
+    }
     if (admission !== 'accepted') {
-      current.session.projectImportPending = false;
-      sessionStore.updateSession(current.session);
+      restorePreviousAdoptLineage();
       return { status: 'rejected' as const, anchor: sessionAnchorId(current) };
     }
     noteProjectAssociationChanged(current.session);
@@ -9943,11 +9983,15 @@ export async function discoverResumableSessionsForBot(
 
 interface ResumeImportLineage {
   workingDir: DaemonSession['workingDir'];
+  adoptedFrom: DaemonSession['adoptedFrom'];
+  confirmedTraeHome: DaemonSession['confirmedTraeHome'];
+  persistentReattachUnconfirmedTraeHome: DaemonSession['persistentReattachUnconfirmedTraeHome'];
   hasHistory: boolean;
   initForkSession?: boolean;
   session: Pick<DaemonSession['session'],
     | 'workingDir'
     | 'cliSessionId'
+    | 'adoptedFrom'
     | 'title'
     | 'projectRouteRevision'
     | 'projectImportSource'
@@ -9961,11 +10005,15 @@ interface ResumeImportLineage {
 function captureResumeImportLineage(ds: DaemonSession): ResumeImportLineage {
   return {
     workingDir: ds.workingDir,
+    adoptedFrom: ds.adoptedFrom ? structuredClone(ds.adoptedFrom) : undefined,
+    confirmedTraeHome: ds.confirmedTraeHome,
+    persistentReattachUnconfirmedTraeHome: ds.persistentReattachUnconfirmedTraeHome,
     hasHistory: ds.hasHistory,
     initForkSession: ds.initConfig?.forkSession,
     session: {
       workingDir: ds.session.workingDir,
       cliSessionId: ds.session.cliSessionId,
+      adoptedFrom: ds.session.adoptedFrom ? structuredClone(ds.session.adoptedFrom) : undefined,
       title: ds.session.title,
       projectRouteRevision: ds.session.projectRouteRevision,
       projectImportSource: ds.session.projectImportSource,
@@ -9982,9 +10030,15 @@ function captureResumeImportLineage(ds: DaemonSession): ResumeImportLineage {
 
 function applyResumeImportLineage(ds: DaemonSession, lineage: ResumeImportLineage): void {
   ds.workingDir = lineage.workingDir;
+  ds.adoptedFrom = lineage.adoptedFrom ? structuredClone(lineage.adoptedFrom) : undefined;
+  ds.confirmedTraeHome = lineage.confirmedTraeHome;
+  ds.persistentReattachUnconfirmedTraeHome = lineage.persistentReattachUnconfirmedTraeHome;
   ds.hasHistory = lineage.hasHistory;
   if (ds.initConfig) ds.initConfig.forkSession = lineage.initForkSession;
-  Object.assign(ds.session, lineage.session);
+  Object.assign(ds.session, {
+    ...lineage.session,
+    adoptedFrom: lineage.session.adoptedFrom ? structuredClone(lineage.session.adoptedFrom) : undefined,
+  });
 }
 
 /** Import (resume) a stored session into the current topic: re-spawn the bot's
@@ -10044,7 +10098,14 @@ export async function startResumeImportSession(
       hasHistory: previousLineage.hasHistory,
     };
     current.workingDir = target.cwd;
+    // Managed resume-import owns the CLI directly (not observe-adopt), so clear
+    // any prior adoption metadata; previousLineage + pendingSharedResumeImportPrevious
+    // restore it atomically if admission is rejected or fails.
+    current.adoptedFrom = undefined;
+    current.confirmedTraeHome = undefined;
+    current.persistentReattachUnconfirmedTraeHome = false;
     current.session.workingDir = target.cwd;
+    current.session.adoptedFrom = undefined;
     current.session.cliSessionId = target.cliSessionId;
     current.session.title = target.title || `Import: ${project}`;
     current.session.projectRouteRevision = (current.session.projectRouteRevision ?? 1) + 1;

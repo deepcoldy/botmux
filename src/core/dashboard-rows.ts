@@ -451,12 +451,30 @@ function sessionRuntimeFields(s: Session): Pick<SessionRow, 'runtimeId' | 'runti
   return {};
 }
 
+/** Authoritative native CLI session id for IPC row projection.
+ *
+ *  An adopted session's external target id beats any stale managed id, EXCEPT
+ *  when a managed resume-import is active or pending (the worker owns the CLI
+ *  rather than observing an external adopt target). */
+function effectiveNativeSessionId(
+  session: Session,
+  liveAdoptedFrom?: DaemonSession['adoptedFrom'],
+): string | undefined {
+  if (session.pendingSharedResumeImport || session.projectImportSource === 'resume_import') {
+    return session.cliSessionId ?? session.pendingSharedResumeImport;
+  }
+  return session.adoptedFrom?.sessionId ?? liveAdoptedFrom?.sessionId ?? session.cliSessionId;
+}
+
 /** Authoritative TraeX home for the compact IPC row.
  *
- *  For a LIVE daemon session, `spawnInit` is `ds.initConfig`: the spawn/restart
- *  env snapshot the worker actually pinned (mirrored on live /restart), so a
- *  later bot-config edit cannot redirect the row to a new empty root. For
- *  dormant/persisted/closed rows there is no live generation; resolve from the
+ *  For a LIVE daemon session, prefer `confirmedTraeHome` (updated only on
+ *  confirmed spawn `ready` or correlated `restart_result: succeeded`, never
+ *  optimistically on restart IPC send). Adopted sessions bypass `spawnInit`'s
+ *  bot-env overlay because `pinWorkerTraeHome` is a no-op for `adoptMode:true`.
+ *  Warm persistent reattach without a prior confirmed home also refuses to
+ *  treat the reattaching request's `initConfig` as proof of the surviving CLI.
+ *  For dormant/persisted/closed rows there is no live generation; resolve from
  *  persisted launch facts + current bot config (same best-effort as the other
  *  usage producers). Never throws: a failure omits the field and the CLI falls
  *  back to its local resolution. */
@@ -464,23 +482,35 @@ function traexHomeRowField(input: {
   cliId?: string;
   session: Session;
   cwd?: string;
+  adopted?: boolean;
+  confirmedTraeHome?: string;
   spawnInit?: DaemonSession['initConfig'];
+  allowSpawnInitFallback?: boolean;
 }): Pick<SessionRow, 'traeHome'> | Record<string, never> {
   if (input.cliId !== 'traex') return {};
   try {
-    const init = input.spawnInit;
-    if (init && (init.env || init.envUnset || init.envPolicy)) {
-      return {
-        traeHome: traexHomeFromSpawn({
-          env: init.env,
-          envUnset: init.envUnset,
-          envPolicy: init.envPolicy,
-          cwd: input.cwd,
-        }),
-      };
+    if (input.confirmedTraeHome) {
+      return { traeHome: input.confirmedTraeHome };
+    }
+    const isAdopted = input.adopted === true
+      || Boolean(input.session.adoptedFrom)
+      || input.spawnInit?.adoptMode === true;
+    if (!isAdopted && input.allowSpawnInitFallback !== false) {
+      const init = input.spawnInit;
+      if (init && (init.env || init.envUnset || init.envPolicy)) {
+        return {
+          traeHome: traexHomeFromSpawn({
+            env: init.env,
+            envUnset: init.envUnset,
+            envPolicy: init.envPolicy,
+            cwd: input.cwd,
+          }),
+        };
+      }
     }
     return {
       traeHome: sessionTraexHome(input.session.sessionId, input.session.larkAppId, input.cwd, {
+        adopted: isAdopted || undefined,
         session: input.session,
       }),
     };
@@ -607,10 +637,10 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     } : {}),
     cliInstanceId: ds.session.cliInstanceBinding?.instanceId ?? undefined,
     cliInstanceSource: ds.session.cliInstanceBinding?.source,
-    // For an adopted session the adopted target's native id is authoritative;
-    // a stale managed `cliSessionId` from before the switch must not win.
-    ...((ds.session.adoptedFrom?.sessionId ?? ds.adoptedFrom?.sessionId ?? ds.session.cliSessionId)
-      ? { cliSessionId: ds.session.adoptedFrom?.sessionId ?? ds.adoptedFrom?.sessionId ?? ds.session.cliSessionId }
+    // For an adopted session the adopted target's native id is authoritative,
+    // except while a managed resume-import supersedes it.
+    ...(effectiveNativeSessionId(ds.session, ds.adoptedFrom)
+      ? { cliSessionId: effectiveNativeSessionId(ds.session, ds.adoptedFrom) }
       : {}),
     creationSource: ds.session.creationSource,
     entryAgent: ds.session.entryAgentHit?.agent ?? ds.session.cliLaunchSnapshot?.entryAgent,
@@ -640,7 +670,10 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
             ?? ds.session.cliId,
           session: ds.session,
           cwd: ds.workingDir ?? ds.session.workingDir ?? ds.session.adoptedFrom?.cwd ?? ds.adoptedFrom?.cwd,
+          adopted: Boolean(ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig?.adoptMode),
+          confirmedTraeHome: ds.confirmedTraeHome,
           spawnInit: ds.initConfig,
+          allowSpawnInitFallback: !ds.persistentReattachUnconfirmedTraeHome && !ds.inPlaceRestartTurnTerminalPending,
         })
       : {}),
     spawnedAt: sessionCreatedAtMs(ds.session) || ds.spawnedAt,
@@ -731,9 +764,10 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
     } : {}),
     cliInstanceId: s.cliInstanceBinding?.instanceId ?? undefined,
     cliInstanceSource: s.cliInstanceBinding?.source,
-    // Adopted target id wins over a stale pre-adopt managed cliSessionId.
-    ...((s.adoptedFrom?.sessionId ?? s.cliSessionId)
-      ? { cliSessionId: s.adoptedFrom?.sessionId ?? s.cliSessionId }
+    // Adopted target id wins over a stale pre-adopt managed cliSessionId,
+    // except when a managed resume-import supersedes it.
+    ...(effectiveNativeSessionId(s)
+      ? { cliSessionId: effectiveNativeSessionId(s) }
       : {}),
     creationSource: s.creationSource,
     entryAgent: s.entryAgentHit?.agent ?? s.cliLaunchSnapshot?.entryAgent,
@@ -810,9 +844,10 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     } : {}),
     cliInstanceId: s.cliInstanceBinding?.instanceId ?? undefined,
     cliInstanceSource: s.cliInstanceBinding?.source,
-    // Adopted target id wins over a stale pre-adopt managed cliSessionId.
-    ...((s.adoptedFrom?.sessionId ?? s.cliSessionId)
-      ? { cliSessionId: s.adoptedFrom?.sessionId ?? s.cliSessionId }
+    // Adopted target id wins over a stale pre-adopt managed cliSessionId,
+    // except when a managed resume-import supersedes it.
+    ...(effectiveNativeSessionId(s)
+      ? { cliSessionId: effectiveNativeSessionId(s) }
       : {}),
     creationSource: s.creationSource,
     entryAgent: s.entryAgentHit?.agent ?? s.cliLaunchSnapshot?.entryAgent,

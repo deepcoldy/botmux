@@ -1,7 +1,9 @@
+import { EventEmitter } from 'node:events';
+import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
 import { readCardStreamUsageSnapshot } from '../src/cli/card-stream-usage.js';
@@ -9,6 +11,12 @@ import { config } from '../src/config.js';
 import { __resetSessionUsageCachesForTest } from '../src/core/cost-calculator.js';
 import { composeRowFromActive, composeRowFromClosed, composeRowFromPersistedActive } from '../src/core/dashboard-rows.js';
 import type { DaemonSession } from '../src/core/types.js';
+import {
+  __testOnly_resetRestartCoordinator,
+  __testOnly_setupWorkerHandlers,
+  initWorkerPool,
+  requestSessionRestart,
+} from '../src/core/worker-pool.js';
 import { createSession, init as initSessionStore, updateSession } from '../src/services/session-store.js';
 import { traexHomeFromSpawn } from '../src/services/transcript-resolver.js';
 import type { Session } from '../src/types.js';
@@ -631,6 +639,235 @@ describe('readCardStreamUsageSnapshot', () => {
       expect(reader.mock.calls[0][0].cliId).toBe('codex');
       expect(reader.mock.calls[0][0].traeHome).toBeUndefined();
     });
+
+    it('keeps the previous running home across in-flight and failed live restarts, updating only on succeeded receipt (R6 P2-1)', async () => {
+      const oldHome = join(root, 'r6-restart-old');
+      const newHome = join(root, 'r6-restart-new');
+      mkdirSync(oldHome, { recursive: true });
+      mkdirSync(newHome, { recursive: true });
+      process.env.TRAE_HOME = join(root, 'r6-daemon-unused');
+
+      const cliSid = randomUUID();
+      writeTraexRollout(oldHome, cliSid, { inputTokens: 900, cachedInputTokens: 300, outputTokens: 60 }); // 960
+      writeTraexRollout(newHome, cliSid, { inputTokens: 1, cachedInputTokens: 0, outputTokens: 1 }); // 2
+
+      const larkAppId = 'cli_card_stream_r6_restart_fail';
+      registerBot({
+        larkAppId, larkAppSecret: '', apiOnly: true, cliId: 'traex', allowedUsers: [],
+        env: { TRAE_HOME: newHome },
+      });
+      initSessionStore(larkAppId, { owner: true });
+      __testOnly_resetRestartCoordinator();
+      initWorkerPool({
+        sessionReply: async () => 'om_reply',
+        getSessionWorkingDir: () => root,
+        getActiveCount: () => 1,
+        closeSession: () => {},
+      });
+
+      const session = createSession('oc_r6_rf', 'om_r6_rf', 'r6-restart-fail', 'group', 'thread');
+      session.larkAppId = larkAppId;
+      session.cliId = 'traex';
+      session.cliSessionId = cliSid;
+      session.workingDir = root;
+      session.workerGeneration = 1;
+      updateSession(session);
+
+      const sent: Array<Record<string, unknown>> = [];
+      const worker = Object.assign(new EventEmitter(), {
+        pid: 4242,
+        killed: false,
+        connected: true,
+        send: vi.fn((msg: Record<string, unknown>) => { sent.push(msg); return true; }),
+        kill: vi.fn(),
+      }) as unknown as ChildProcess;
+
+      const ds = {
+        session, larkAppId, chatId: session.chatId, chatType: 'group', scope: 'thread',
+        workingDir: root, worker, workerGeneration: 1, workerReady: true, cliReady: true,
+        workerPort: null, workerToken: null, hasHistory: true, lastScreenStatus: 'idle',
+        spawnedAt: 1, lastMessageAt: 2,
+        initConfig: { type: 'init', cliId: 'traex', env: { TRAE_HOME: oldHome }, workingDir: root },
+      } as unknown as DaemonSession;
+
+      __testOnly_setupWorkerHandlers(ds, worker, { ready: true, failureNotified: false }, 1);
+      expect(composeRowFromActive(ds).traeHome).toBe(oldHome);
+
+      const statuses: string[] = [];
+      const req = requestSessionRestart(ds, {
+        source: 'user_command',
+        notify: async (status) => { statuses.push(status); },
+      });
+      expect(req).toBeDefined();
+      const restartMsg = sent.find(m => m.type === 'restart');
+      expect(restartMsg?.attemptId).toBeTypeOf('string');
+      // Optimistic patch already mutated initConfig.env to newHome, yet Active
+      // projection must stay on oldHome until the restart actually succeeds.
+      expect(ds.initConfig?.env?.TRAE_HOME).toBe(newHome);
+      expect(composeRowFromActive(ds).traeHome).toBe(oldHome);
+
+      // Correlated failed receipt: old CLI is still running oldHome.
+      worker.emit('message', {
+        type: 'restart_result',
+        attemptId: restartMsg!.attemptId,
+        status: 'failed',
+        category: 'spawn_failed',
+      });
+      await Promise.resolve();
+      const afterFailedRow = composeRowFromActive(ds);
+      expect(afterFailedRow.traeHome).toBe(oldHome);
+      expect(readCardStreamUsageSnapshot(afterFailedRow as unknown as Parameters<typeof readCardStreamUsageSnapshot>[0], larkAppId)?.totalTokens).toBe(960);
+
+      // A subsequent restart that succeeds updates the confirmed running home.
+      const req2 = requestSessionRestart(ds, {
+        source: 'user_command',
+        notify: async (status) => { statuses.push(status); },
+      });
+      expect(req2).toBeDefined();
+      const restartMsg2 = sent.filter(m => m.type === 'restart')[1];
+      worker.emit('message', {
+        type: 'restart_result',
+        attemptId: restartMsg2!.attemptId,
+        status: 'succeeded',
+        category: 'prompt_ready',
+        traeHome: newHome,
+      });
+      await Promise.resolve();
+      const afterSuccessRow = composeRowFromActive(ds);
+      expect(afterSuccessRow.traeHome).toBe(newHome);
+      expect(readCardStreamUsageSnapshot(afterSuccessRow as unknown as Parameters<typeof readCardStreamUsageSnapshot>[0], larkAppId)?.totalTokens).toBe(2);
+    });
+
+    it('preserves the surviving home on persistent reattach instead of trusting the new initConfig (R6 P2-1)', () => {
+      const oldHome = join(root, 'r6-reattach-old');
+      const newHome = join(root, 'r6-reattach-new');
+      mkdirSync(oldHome, { recursive: true });
+      mkdirSync(newHome, { recursive: true });
+
+      const larkAppId = 'cli_card_stream_r6_reattach';
+      registerBot({
+        larkAppId, larkAppSecret: '', apiOnly: true, cliId: 'traex', allowedUsers: [],
+        env: { TRAE_HOME: newHome },
+      });
+      initSessionStore(larkAppId, { owner: true });
+      initWorkerPool({
+        sessionReply: async () => 'om_reply',
+        getSessionWorkingDir: () => root,
+        getActiveCount: () => 1,
+        closeSession: () => {},
+      });
+
+      const session = createSession('oc_r6_ra', 'om_r6_ra', 'r6-reattach', 'group', 'thread');
+      session.larkAppId = larkAppId;
+      session.cliId = 'traex';
+      session.workingDir = root;
+      session.workerGeneration = 1;
+      updateSession(session);
+
+      const worker1 = Object.assign(new EventEmitter(), {
+        pid: 5101, killed: false, connected: true, send: vi.fn(() => true), kill: vi.fn(),
+      }) as unknown as ChildProcess;
+      const ds = {
+        session, larkAppId, chatId: session.chatId, chatType: 'group', scope: 'thread',
+        workingDir: root, worker: worker1, workerGeneration: 1, workerReady: false, cliReady: false,
+        workerPort: null, workerToken: null, hasHistory: true, lastScreenStatus: 'idle',
+        spawnedAt: 1, lastMessageAt: 2,
+        initConfig: { type: 'init', cliId: 'traex', env: { TRAE_HOME: oldHome }, workingDir: root },
+      } as unknown as DaemonSession;
+
+      __testOnly_setupWorkerHandlers(ds, worker1, { ready: false, failureNotified: false }, 1);
+      worker1.emit('message', { type: 'ready', port: 0, token: 'tok1', traeHome: oldHome });
+      expect(composeRowFromActive(ds).traeHome).toBe(oldHome);
+
+      // Worker 2 replaces worker 1 after bot config drifted to newHome, but
+      // reattaches to the surviving persistent CLI pane (no fresh spawn).
+      const worker2 = Object.assign(new EventEmitter(), {
+        pid: 5102, killed: false, connected: true, send: vi.fn(() => true), kill: vi.fn(),
+      }) as unknown as ChildProcess;
+      ds.worker = worker2;
+      ds.workerGeneration = 2;
+      ds.session.workerGeneration = 2;
+      ds.initConfig = { type: 'init', cliId: 'traex', env: { TRAE_HOME: newHome }, workingDir: root } as unknown as DaemonSession['initConfig'];
+      __testOnly_setupWorkerHandlers(ds, worker2, { ready: false, failureNotified: false }, 2);
+      worker2.emit('message', { type: 'ready', port: 0, token: 'tok2', persistentReattach: true });
+
+      expect(composeRowFromActive(ds).traeHome).toBe(oldHome);
+    });
+
+    it('keeps adopted sessions on the inherited daemon home even after restart merges bot env into initConfig (R6 P2-2)', async () => {
+      const daemonHome = join(root, 'r6-adopt-daemon');
+      const botChildHome = join(root, 'r6-adopt-bot-child');
+      mkdirSync(daemonHome, { recursive: true });
+      mkdirSync(botChildHome, { recursive: true });
+      process.env.TRAE_HOME = daemonHome;
+
+      const adoptedSid = randomUUID();
+      writeTraexRollout(daemonHome, adoptedSid, { inputTokens: 900, cachedInputTokens: 300, outputTokens: 60 }); // 960
+      writeTraexRollout(botChildHome, adoptedSid, { inputTokens: 1, cachedInputTokens: 0, outputTokens: 1 }); // 2
+
+      const larkAppId = 'cli_card_stream_r6_adopt_restart';
+      registerBot({
+        larkAppId, larkAppSecret: '', apiOnly: true, cliId: 'traex', allowedUsers: [],
+        env: { TRAE_HOME: botChildHome },
+      });
+      initSessionStore(larkAppId, { owner: true });
+      __testOnly_resetRestartCoordinator();
+      initWorkerPool({
+        sessionReply: async () => 'om_reply',
+        getSessionWorkingDir: () => root,
+        getActiveCount: () => 1,
+        closeSession: () => {},
+      });
+
+      const session = createSession('oc_r6_ar', 'om_r6_ar', 'r6-adopt-restart', 'group', 'thread');
+      session.larkAppId = larkAppId;
+      session.cliId = 'traex';
+      session.cliSessionId = adoptedSid;
+      session.workingDir = root;
+      session.workerGeneration = 1;
+      session.adoptedFrom = {
+        source: 'tmux', tmuxTarget: 'ext:0.0', originalCliPid: 77, cliId: 'traex', sessionId: adoptedSid, cwd: root,
+      };
+      updateSession(session);
+
+      const sent: Array<Record<string, unknown>> = [];
+      const worker = Object.assign(new EventEmitter(), {
+        pid: 4343, killed: false, connected: true,
+        send: vi.fn((msg: Record<string, unknown>) => { sent.push(msg); return true; }),
+        kill: vi.fn(),
+      }) as unknown as ChildProcess;
+
+      const ds = {
+        session, larkAppId, chatId: session.chatId, chatType: 'group', scope: 'thread',
+        workingDir: root, worker, workerGeneration: 1, workerReady: true, cliReady: true,
+        workerPort: null, workerToken: null, hasHistory: true, lastScreenStatus: 'idle',
+        spawnedAt: 1, lastMessageAt: 2,
+        adoptedFrom: { ...session.adoptedFrom },
+        initConfig: { type: 'init', cliId: 'traex', adoptMode: true, env: {}, workingDir: root },
+      } as unknown as DaemonSession;
+
+      __testOnly_setupWorkerHandlers(ds, worker, { ready: true, failureNotified: false }, 1);
+      expect(composeRowFromActive(ds).traeHome).toBe(daemonHome);
+
+      requestSessionRestart(ds, { source: 'user_command', notify: async () => {} });
+      const restartMsg = sent.find(m => m.type === 'restart');
+      expect(restartMsg?.attemptId).toBeTypeOf('string');
+      // Even though restart merged botChildHome into initConfig.env, pinWorkerTraeHome
+      // is a no-op for adoptMode:true, so the live adopted projection must stay on daemonHome.
+      expect(ds.initConfig?.env?.TRAE_HOME).toBe(botChildHome);
+      expect(composeRowFromActive(ds).traeHome).toBe(daemonHome);
+
+      worker.emit('message', {
+        type: 'restart_result',
+        attemptId: restartMsg!.attemptId,
+        status: 'succeeded',
+        category: 'prompt_ready',
+      });
+      await Promise.resolve();
+      const afterRow = composeRowFromActive(ds);
+      expect(afterRow.traeHome).toBe(daemonHome);
+      expect(readCardStreamUsageSnapshot(afterRow as unknown as Parameters<typeof readCardStreamUsageSnapshot>[0], larkAppId)?.totalTokens).toBe(960);
+    });
   });
 });
 
@@ -644,7 +881,7 @@ describe('traexHomeFromSpawn', () => {
   it('uses the spawn env override and absolutizes relative paths against cwd', () => {
     process.env.TRAE_HOME = '/daemon/inherited';
     expect(traexHomeFromSpawn({ env: { TRAE_HOME: '/bot/child' }, cwd: '/work' })).toBe('/bot/child');
-    expect(traexHomeFromSpawn({ env: { TRAE_HOME: './local-trae' }, cwd: '/work' })).toBe('/work/local-trae');
+    expect(traexHomeFromSpawn({ env: { TRAE_HOME: './local-trae' }, cwd: '/work' })).toBe(resolve('/work', './local-trae'));
   });
 
   it('honors envUnset for an inherited key the bot does not re-set', () => {

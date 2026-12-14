@@ -103,10 +103,10 @@ export function sessionTraexHome(
   workingDir?: string,
   opts?: { adopted?: boolean; session?: SessionCliEnvFacts },
 ): string {
-  const baseEnv = opts?.session
-    ? sessionCliEnv(sessionId, larkAppId, opts.session)
-    : opts?.adopted
-      ? process.env
+  const baseEnv = opts?.adopted
+    ? process.env
+    : opts?.session
+      ? sessionCliEnv(sessionId, larkAppId, opts.session)
       : sessionCliEnv(sessionId, larkAppId);
   const home = resolveTraexChildHome({ baseEnv });
   return isAbsolute(home) ? home : resolve(workingDir ?? process.cwd(), home);
