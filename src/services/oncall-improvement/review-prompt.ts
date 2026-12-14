@@ -25,6 +25,7 @@ const reviewContract = (maxEvidence: number, maxRationale: number) =>
   + 'Return one JSON object with only an edits array. '
   + 'Return at most one edit per target, for a single substantive improvement that can be verified independently against the cited evidence. '
   + 'Keep the complete operation together with its scope, prerequisites and follow-up conditions. Do not bundle unrelated operations. '
+  + 'Prefer one complete substantive change against the original text. Leave existing wording and formatting intact; omit optional policy clarifications instead of combining them with the operation. '
   + 'Copy existing prohibitions, approval and authorization requirements, scope limits, prerequisites, follow-up conditions, and unrelated paragraphs verbatim. '
   + 'If no independently verifiable improvement remains with all of those constraints intact, omit the target. '
   + `Each edit has targetId, content (complete proposed text), rationale (at most ${maxRationale} characters) and evidenceIds `
