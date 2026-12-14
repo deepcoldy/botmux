@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { config } from '../src/config.js';
+import * as atomicWrite from '../src/utils/atomic-write.js';
 import {
   __resetP2pForceTopicRootsForTest,
   isP2pForceTopicRoot,
@@ -39,7 +40,7 @@ describe('p2p-force-topic-store', () => {
   });
 
   it('fails open for routing when persistence is unavailable but keeps the in-memory marker', () => {
-    vi.spyOn(JSON, 'stringify').mockImplementationOnce(() => { throw new Error('disk unavailable'); });
+    vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementationOnce(() => { throw new Error('disk unavailable'); });
 
     recordP2pForceTopicRoot('app-a', 'om-memory-root', 'oc-chat');
 

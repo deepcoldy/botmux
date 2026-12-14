@@ -19,6 +19,12 @@ export interface GroupContextDispatchPayload {
   content: string;
   /** Claude per-turn envelope paired with content when a sidecar is in use. */
   hookEnvelope?: string;
+  /** Qoder native-vision path metadata; must follow the same source drop as
+   *  the text hints and the Codex sidecar. */
+  localImages?: string[];
+  /** Full attachment records; `localImagesForSession` falls back to these, so
+   *  dropped background images must be removed here too. */
+  attachments?: Array<{ path: string; type?: string }>;
   codexAppInput?: {
     additionalContext?: Record<string, { kind: 'untrusted' | 'application'; value: string }>;
     localImages?: Array<{ path: string }>;
@@ -143,6 +149,16 @@ export function commitGroupContextDispatchIntoPayload(payload: GroupContextDispa
       }
       if (dropped.length && payload.codexAppInput?.localImages) {
         payload.codexAppInput.localImages = payload.codexAppInput.localImages.filter(image => !dropped.includes(image.path));
+      }
+      // Qoder vision carries top-level path metadata and the attachment records
+      // that localImagesForSession falls back to. Drop the same background
+      // paths from both so a replaced/deduped group history cannot reintroduce
+      // old images through either channel.
+      if (dropped.length && payload.localImages?.length) {
+        payload.localImages = payload.localImages.filter(path => !dropped.includes(path));
+      }
+      if (dropped.length && payload.attachments?.length) {
+        payload.attachments = payload.attachments.filter(attachment => !dropped.includes(attachment.path));
       }
       return replaced;
     };

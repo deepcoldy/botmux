@@ -616,6 +616,29 @@ describe('Codex App clean prompt sidecar', () => {
     expect(ds.session.lastCliInput).toBe('wrapped untracked');
   });
 
+  it('persists localImages-only Qoder input for retry and clears stale image carriers', () => {
+    registerBot({ larkAppId: 'qoder-local-images-persist', larkAppSecret: 's', cliId: 'qodercli' });
+    const ds: any = {
+      larkAppId: 'qoder-local-images-persist',
+      session: { sessionId: 'sid-qoder-img', cliId: 'qodercli' },
+    };
+    rememberLastCliInput(ds, 'img turn', {
+      content: 'c1',
+      attachments: [{ type: 'image', path: '/tmp/a.png' }],
+    } as any, 'om_1');
+    expect(ds.session.lastAttachments).toEqual([{ type: 'image', path: '/tmp/a.png' }]);
+
+    // Production localImages-only bundled follow-up has no attachments; it must
+    // persist localImages rather than wipe the previous image carrier.
+    rememberLastCliInput(ds, 'follow', { content: 'c2', localImages: ['/tmp/b.png'] }, 'om_2');
+    expect(ds.session.lastAttachments).toBeUndefined();
+    expect(ds.session.lastLocalImages).toEqual(['/tmp/b.png']);
+
+    rememberLastCliInput(ds, 'text', { content: 'c3' }, 'om_3');
+    expect(ds.session.lastLocalImages).toBeUndefined();
+    expect(ds.session.lastAttachments).toBeUndefined();
+  });
+
   it('strips the one-shot async steer target when persisting the sidecar for replay', () => {
     registerBot({
       larkAppId: 'clean-persist-steer',

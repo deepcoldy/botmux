@@ -202,6 +202,9 @@ rl.on('line', (line) => {
         agentInfo: { name: 'qodercli', version: '1.1.103' },
         agentCapabilities: {
           loadSession: true,
+          // Positive multimodal fixtures exercise image blocks; the capability
+          // gate drops images on agents that do not advertise this.
+          promptCapabilities: { image: true },
           sessionCapabilities: {
             resume: {},
             fork: {},

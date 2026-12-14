@@ -85,6 +85,7 @@ import { WorkspaceAgentsDialogHost, WorkspaceAgentsEditor } from './workspace-ag
 import { ModalDialog } from './modal-dialog.js';
 import { normalizeLauncherCommand, supportsLocalLauncher } from '../../core/cli-launcher-command.js';
 import { resolvePromptCachePolicy, type PromptCacheConfig } from '../../services/prompt-cache-policy.js';
+import { normalizeQoderPermissionMode, type QoderPermissionMode } from '../../services/qoder-permission-mode.js';
 import { ProviderRecoveryEditor } from './provider-recovery-editor.js';
 import { ExecutionConcurrencyEditor } from './execution-concurrency-editor.js';
 import type { ExecutionConcurrencyConfig } from '../../core/execution-capacity-policy.js';
@@ -106,6 +107,7 @@ import {
   fallbackCliOptionsState,
   fetchBotDefaults,
   fetchCliOptions,
+  qoderPermissionModeChoices,
   fetchCardBrandLabelEnabled,
   fetchGlobalPromptCache,
   fetchGlobalProviderRecovery,
@@ -5073,6 +5075,13 @@ export function BotAgentSection(props: {
   // headless runner. `touched` gates whether a save sends the field at all.
   const [dshRuntime, setDshRuntime] = useState<'official' | 'tui'>(bot.dshRuntime === 'tui' ? 'tui' : 'official');
   const [dshRuntimeTouched, setDshRuntimeTouched] = useState(false);
+  const [qoderPermissionMode, setQoderPermissionMode] = useState<'' | QoderPermissionMode>(
+    normalizeQoderPermissionMode(bot.qoderPermissionMode) ?? '',
+  );
+  const [qoderPermissionModeTouched, setQoderPermissionModeTouched] = useState(false);
+  // Set to the bot key while a Qoder save is unconfirmed by an older daemon.
+  // The parent resync effect must not clear the local draft/dirty in that window.
+  const qoderUnconfirmedAppRef = useRef<string | null>(null);
   const [dshProfile, setDshProfile] = useState(bot.dshProfile ?? '');
   const [dshProfileTouched, setDshProfileTouched] = useState(false);
   const [cliConfigDir, setCliConfigDir] = useState(bot.cliConfigDir ?? '');
@@ -5125,6 +5134,13 @@ export function BotAgentSection(props: {
     setTurnTimeoutError(null);
     setDshRuntime(bot.dshRuntime === 'tui' ? 'tui' : 'official');
     setDshRuntimeTouched(false);
+    // Preserve an unconfirmed Qoder draft across the parent resync triggered by
+    // syncSavedBot (model/cliId patch). A different bot clears the marker.
+    if (qoderUnconfirmedAppRef.current !== providerBotKey(bot)) {
+      qoderUnconfirmedAppRef.current = null;
+      setQoderPermissionMode(normalizeQoderPermissionMode(bot.qoderPermissionMode) ?? '');
+      setQoderPermissionModeTouched(false);
+    }
     setDshProfile(bot.dshProfile ?? '');
     setDshProfileTouched(false);
     setCliConfigDir(bot.cliConfigDir ?? '');
@@ -5148,6 +5164,8 @@ export function BotAgentSection(props: {
     bot.nativeSubagentRuntime,
     bot.turnTimeoutMs,
     bot.dshRuntime,
+    bot.qoderPermissionMode,
+    bot.disableCliBypass,
     bot.cliConfigDir,
     runtimeConfigKey,
     bot.wrapperCli,
@@ -5466,6 +5484,9 @@ export function BotAgentSection(props: {
               ? { reasoningEffort: { mode: 'custom' as const, value: nativeEffort } }
               : {}),
           };
+      // Whether this save explicitly sent the Qoder mode; used to detect an
+      // older daemon whose PUT response omits the field (unconfirmed save).
+      const qoderFieldSent = saveCliId === 'qodercli' && qoderPermissionModeTouched;
       const body = {
         cliId: cliKey,
         ...(codexProfileTouched ? { codexProfile: codexProfile || null } : {}),
@@ -5486,13 +5507,21 @@ export function BotAgentSection(props: {
         // turnTimeoutMs. 'official' clears a stored 'tui' selection.
         ...(cliKey === 'dsh' && dshRuntimeTouched ? { dshRuntime } : {}),
         ...(cliKey === 'dsh' && dshProfileTouched ? { dshProfile: dshProfile || null } : {}),
-        // Config profile: only when edited (absent = daemon preserves); '' clears.
+        ...(saveCliId === 'qodercli' && qoderPermissionModeTouched
+          ? { qoderPermissionMode: qoderPermissionMode || null }
+          : {}),
         ...(cliSupportsConfigDir(saveCliId) && cliConfigDirTouched ? { cliConfigDir: cliConfigDir.trim() || null } : {}),
         ...(runtimeTouched ? { cliRuntime } : {}),
         ...(saveCliId === 'traex' && nativePolicyTouched ? { nativeSubagentRuntime } : {}),
       };
       const res = await sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(bot))}/agent`, body);
       if (currentAgentAppId.current !== providerBotKey(bot)) return;
+      // A daemon that predates qoderPermissionMode accepts the PUT but omits the
+      // field from its response. Treat that as unconfirmed: keep the draft/dirty
+      // and warn instead of showing a successful save that never persisted.
+      const qoderUnconfirmed = qoderFieldSent
+        && res.ok && res.body && !Object.prototype.hasOwnProperty.call(res.body, 'qoderPermissionMode');
+      qoderUnconfirmedAppRef.current = qoderUnconfirmed ? providerBotKey(bot) : null;
       const syncSavedBot = () => patchBot(providerBotKey(bot), {
           cliId: res.body.cliId,
           cliRuntime: res.body.cliRuntime === undefined
@@ -5519,6 +5548,12 @@ export function BotAgentSection(props: {
           turnTimeoutMs: typeof res.body.turnTimeoutMs === 'number' ? res.body.turnTimeoutMs : undefined,
           dshRuntime: typeof res.body.dshRuntime === 'string' ? res.body.dshRuntime : bot.dshRuntime ?? null,
           dshProfile: typeof res.body.dshProfile === 'string' ? res.body.dshProfile : bot.dshProfile ?? null,
+          qoderPermissionMode: res.body.qoderPermissionMode === undefined
+            ? bot.qoderPermissionMode ?? null
+            : (normalizeQoderPermissionMode(res.body.qoderPermissionMode) ?? null),
+          disableCliBypass: typeof res.body.disableCliBypass === 'boolean'
+            ? res.body.disableCliBypass
+            : bot.disableCliBypass,
           cliConfigDir: typeof res.body.cliConfigDir === 'string' ? res.body.cliConfigDir : null,
           agentSelectionKey: res.body.selectionKey ?? cliKey,
           readIsolation: res.body.readIsolation === true,
@@ -5573,11 +5608,13 @@ export function BotAgentSection(props: {
           // actionable. Malformed/blank entries render as `unknown` rather than
           // silently disappearing.
           residualIdText(summary, tr),
+          // Older daemon accepted the PUT but never persisted the Qoder mode.
+          qoderUnconfirmed ? tr('botDefaults.qoderPermissionModeUnsupportedDaemon') : '',
         ].filter(Boolean);
         const closedText = notes.join(' · ');
         // `hasResidual` (count OR ids), not the count alone — a payload carrying
         // only ids must still lose the green tick.
-        const hadProblem = summary.hasResidual || failedCount > 0;
+        const hadProblem = summary.hasResidual || failedCount > 0 || qoderUnconfirmed;
         setAgentStatus(res.body.availabilityWarning
           ? { text: `⚠️ ${res.body.availabilityWarning}${closedText ? ` · ${closedText}` : ''}` }
           : hadProblem
@@ -5599,6 +5636,18 @@ export function BotAgentSection(props: {
         setModelBackendVariantTouched(false);
         setTurnTimeoutError(null);
         setDshRuntimeTouched(false);
+        // Re-sync the Qoder draft from the authoritative saved value and clear its
+        // dirty flag; otherwise a second unrelated save keeps sending the mode and
+        // can clobber a change made through /botconfig in between. Only overwrite
+        // the draft when the response explicitly carries the key: an older daemon
+        // omits it, and an unedited draft must not be reset to empty. If we sent
+        // the field but it was omitted, qoderUnconfirmed keeps draft + dirty.
+        if (Object.prototype.hasOwnProperty.call(res.body, 'qoderPermissionMode')) {
+          setQoderPermissionMode(normalizeQoderPermissionMode(res.body.qoderPermissionMode) ?? '');
+          setQoderPermissionModeTouched(false);
+        } else if (qoderFieldSent) {
+          // Unconfirmed save: keep the draft and dirty flag (warning shown).
+        }
         setRuntimeTouched(false);
         setCliSelectionTouched(false);
         const savedWrapperCli = res.body.wrapperCli === undefined
@@ -5769,6 +5818,11 @@ export function BotAgentSection(props: {
   const isCodexSelection = selectedCliId === 'codex' || selectedCliId === 'codex-app';
   const isReasoningSelection = cliSupportsReasoningEffort(cliKey);
   const isDsh = selectedCliId === 'dsh';
+  const isQoder = selectedCliId === 'qodercli';
+  const qoderBypassDisabled = bot.disableCliBypass === true;
+  const effectiveQoderPermissionModeValue = qoderBypassDisabled && qoderPermissionMode === 'yolo'
+    ? ''
+    : qoderPermissionMode;
   const supportsTurnTimeout = isDsh || selectedCliId === 'minimax' || selectedCliId === 'atomcode' || selectedCliId === 'qodercli';
   const reasoningEffortOptions = useMemo(
     () => {
@@ -6265,6 +6319,46 @@ export function BotAgentSection(props: {
             <p className="bd-runtime-note">
               {tr(dshRuntime === 'tui' ? 'botDefaults.dshRuntimeTuiNote' : 'botDefaults.dshRuntimeOfficialNote')}
             </p>
+          </div>
+        </div>
+      )}
+      {isQoder && (
+        <div className="bd-row">
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.qoderPermissionModeHelp')}>{tr('botDefaults.qoderPermissionModeTitle')}</FieldTitle>
+            <DropdownField
+              dataInput="agentQoderPermissionMode"
+              ariaLabel={tr('botDefaults.qoderPermissionModeTitle')}
+              value={effectiveQoderPermissionModeValue}
+              disabled={agentBusy}
+              options={[
+                {
+                  value: '',
+                  label: tr(qoderBypassDisabled
+                    ? 'botDefaults.qoderPermissionModeDefaultSafe'
+                    : 'botDefaults.qoderPermissionModeDefaultYolo'),
+                },
+                ...qoderPermissionModeChoices(qoderBypassDisabled).map(mode => ({
+                  value: mode,
+                  label: tr(
+                    mode === 'default' ? 'botDefaults.qoderPermissionModeOptionDefault'
+                    : mode === 'acceptEdits' ? 'botDefaults.qoderPermissionModeOptionAcceptEdits'
+                    : mode === 'auto' ? 'botDefaults.qoderPermissionModeOptionAuto'
+                    : mode === 'dontAsk' ? 'botDefaults.qoderPermissionModeOptionDontAsk'
+                    : 'botDefaults.qoderPermissionModeOptionYolo',
+                  ),
+                })),
+              ]}
+              onChange={next => {
+                setQoderPermissionMode((normalizeQoderPermissionMode(next) ?? '') as '' | QoderPermissionMode);
+                setQoderPermissionModeTouched(true);
+              }}
+            />
+            {qoderBypassDisabled && (
+              <p className="bd-runtime-note">
+                {tr('botDefaults.qoderPermissionModeBypassDisabledNote')}
+              </p>
+            )}
           </div>
         </div>
       )}

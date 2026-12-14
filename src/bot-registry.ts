@@ -1,5 +1,10 @@
 import { tracePromptOverrides, type TracePrompts } from './utils/oncall-trace-prompts.js';
 import { validInternalTaskHostConfig } from './services/internal-agent-registry.js';
+import {
+  isQoderPermissionModeAllowed,
+  normalizeQoderPermissionMode,
+  type QoderPermissionMode,
+} from './services/qoder-permission-mode.js';
 import { parseAgentAliases, type AgentAlias } from './core/agent-template-selector.js';
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
 import { normalizeBotLoopBreakerConfig, type BotLoopBreakerConfig } from './core/bot-loop-breaker-config.js';
@@ -1778,6 +1783,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * toggle; the worker resolves the effective adapter at spawn time.
    */
   dshRuntime?: 'official' | 'tui';
+  /**
+   * Qoder CLI startup permission mode (`default` | `acceptEdits` | `auto` | `dontAsk` | `yolo`).
+   * Only meaningful when `cliId === 'qodercli'`; non-`qodercli` bots drop it on load.
+   * Subject to `disableCliBypass` as a hard security ceiling (`yolo` is forbidden when
+   * `disableCliBypass === true`). Unset preserves legacy behavior (`disableCliBypass ? 'default' : 'yolo'`).
+   */
+  qoderPermissionMode?: QoderPermissionMode;
   /** Default reasoning effort for newly created sessions on CLIs that support it. */
   reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
   /** Named Codex config layer. Frozen with its home when a session is created. */
@@ -5442,6 +5454,26 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       turnTimeoutMs: normalizeTurnTimeoutMs(entry.turnTimeoutMs),
       // dsh-only runtime variant; non-dsh CLIs drop it (same pattern as turnTimeoutMs).
       dshRuntime: entryCliId === 'dsh' ? normalizeDshRuntime(entry.dshRuntime) : undefined,
+      // Qoder-only startup permission mode; non-qodercli bots drop it and disableCliBypass caps 'yolo'.
+      qoderPermissionMode: (() => {
+        if (entryCliId !== 'qodercli') return undefined;
+        const raw = entry.qoderPermissionMode;
+        const normalized = normalizeQoderPermissionMode(raw);
+        if (normalized) {
+          return isQoderPermissionModeAllowed(normalized, entry.disableCliBypass === true)
+            ? normalized
+            // A valid yolo under disableCliBypass is dropped; the launch resolver caps it to default.
+            : undefined;
+        }
+        // Absent/empty means "unset" and keeps the legacy default (yolo unless bypass is on).
+        if (raw === undefined || raw === null || (typeof raw === 'string' && raw.trim() === '')) {
+          return undefined;
+        }
+        // Present but unrecognized (e.g. a typo "acceptEdit") must fail closed to the
+        // safest non-bypass mode, not be conflated with unset and escalate to legacy yolo.
+        logger.warn(`bot ${entry.larkAppId ?? entry.botName ?? '?'}: ignoring unrecognized qoderPermissionMode ${JSON.stringify(raw)}; falling back to "default"`);
+        return 'default';
+      })(),
       // dsh profile names match the Dashboard profile-create contract.
       dshProfile: entryCliId === 'dsh' ? normalizeDshProfile(entry.dshProfile) : undefined,
       reasoningEffort: isConfigurableReasoningCliId(entryCliId)
