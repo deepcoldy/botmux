@@ -16,6 +16,7 @@ import { dashboardEventBus } from './dashboard-events.js';
 import { gateHumanDecisionAttempt } from './human-decision-store.js';
 import {
   askKeyFor,
+  askPersistVersionForQuestions,
   dispatchUuidForAsk,
   HANDOFF_RETENTION_MS,
   type AskPersistStore,
@@ -849,7 +850,7 @@ function persistFromInternal(ask: InternalPending, strict = false): void {
   // until claimed; a settled ask without one has nothing left to resume.
   if (ask.settled && !ask.answeredResult) return;
   const persisted: PersistedAsk = {
-    v: 2,
+    v: askPersistVersionForQuestions(ask.questions),
     askKey: ask.askKey,
     requestId: ask.requestId,
     originKind: ask.originKind,

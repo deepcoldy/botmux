@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -104,5 +104,32 @@ describe('explicit --diff delivery', () => {
     release('receipt');
     await vi.advanceTimersByTimeAsync(0);
     expect(reply.mock.calls.map(c => c[3])).toEqual(stage === 'upload' ? [] : ['file']);
+  });
+
+  it('stamps diff records at schema v3 so an older build restores them as unreadable', async () => {
+    const waitingDiff = registerHostAsk(input);
+    const plain = {
+      ...input, requestId: 'plain-1',
+      questions: [{ prompt: 'plain?', multiSelect: false, options: input.options }],
+    };
+    const waitingPlain = registerHostAsk(plain);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(0);
+    const records = readdirSync(dir)
+      .filter(name => name.endsWith('.json'))
+      .map(name => JSON.parse(readFileSync(join(dir, name), 'utf8')) as { requestId: string; v: number });
+    const diffRecord = records.find(r => r.requestId === 'review-1');
+    const plainRecord = records.find(r => r.requestId === 'plain-1');
+    expect(diffRecord?.v).toBe(3);
+    expect(plainRecord?.v).toBe(2);
+    // The pre-diff build's restore gate accepts exactly v === 2: a v3 diff
+    // record is reaped rather than revived as a patch-less approval card.
+    expect(diffRecord?.v === 2).toBe(false);
+    expect(plainRecord?.v === 2).toBe(true);
+    // This build still restores both versions.
+    expect(createAskPersistStore(dir).list()).toHaveLength(2);
+    invalidateExplicitAsk(input, 'withdrawn');
+    invalidateExplicitAsk(plain, 'withdrawn');
+    await Promise.allSettled([waitingDiff, waitingPlain]);
   });
 });
