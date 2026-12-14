@@ -36,6 +36,7 @@ import {
 import { lookupCliSelection } from '../../setup/cli-selection.js';
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
 import { BackendTypeField, BdTabGrid, SandboxModeFields, WorkingDirModeFields } from './bot-defaults-page.js';
+import { CONFIG_INVARIANT_TEXT_KEYS } from './bot-defaults-save.js';
 import { reasoningEffortsForCliModel } from '../../services/codex-reasoning-effort.js';
 import {
   AGENT_SANDBOX_MODES,
@@ -189,6 +190,15 @@ function linkStatusText(tr: Translate, status: AgentLinkStatus): string {
   return tr('agents.stateSynced');
 }
 
+const SYNC_FAILURE_TEXT_KEYS: Readonly<Record<string, string>> = {
+  ...CONFIG_INVARIANT_TEXT_KEYS,
+  offline: 'agents.stateOffline',
+  zero_prompt_unsupported: 'agents.syncZeroPromptUnsupported',
+  sandbox_network_policy_requires_local_pty_oncall: 'agents.syncNetworkPolicyBlocksChange',
+  invalid_sandbox_network_policy: 'agents.syncNetworkPolicyStoredInvalid',
+  auto_worktree_notify_unconfirmed: 'botDefaults.autoWorktreeNotifyUnconfirmed',
+};
+
 export function summarizeSync(tr: Translate, results: readonly BotSyncResult[], bots: readonly BotDefaultsRow[]): { text: string; ok: boolean } {
   const failed = results.filter(result => result.failures.length > 0);
   const closed = results.reduce((sum, result) => sum + result.closedSessions, 0);
@@ -199,11 +209,9 @@ export function summarizeSync(tr: Translate, results: readonly BotSyncResult[], 
     const first = failed[0]!;
     const name = botName(bots.find(bot => bot.larkAppId === first.larkAppId), first.larkAppId);
     const error = first.failures[0]!.error;
-    const reason = error === 'offline' ? tr('agents.stateOffline')
-      : error === 'zero_prompt_unsupported' ? tr('agents.syncZeroPromptUnsupported')
-        : error === 'reply_delivery_unsupported' ? tr('botDefaults.replyDeliverySaveUnsupported')
-          : error === 'auto_worktree_notify_unconfirmed' ? tr('botDefaults.autoWorktreeNotifyUnconfirmed')
-          : error;
+    const reason = Object.hasOwn(SYNC_FAILURE_TEXT_KEYS, error)
+      ? tr(SYNC_FAILURE_TEXT_KEYS[error]!)
+      : error;
     parts.push(tr('agents.syncSomeFailed', { failed: failed.length, total: results.length, name, reason }));
   }
   if (closed > 0) parts.push(tr('botDefaults.agentClosedCount', { count: closed }));
