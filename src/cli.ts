@@ -8783,15 +8783,16 @@ async function readCardUsageSnapshotForSend(
   }
 
   try {
-    const cliSessionId = session.cliSessionId ?? session.adoptedFrom?.sessionId;
+    const cliSessionId = session.adoptedFrom?.sessionId ?? session.cliSessionId;
     const cwd = session.workingDir ?? session.adoptedFrom?.cwd;
     const resolvedLarkAppId = larkAppId ?? session.larkAppId;
     // The IPC projection's daemon-resolved traeHome is authoritative; the compact
     // row omits adoptedFrom/cliLaunchSnapshot that a local re-derivation needs.
+    // Infer traex only when the CLI is unknown; never override an explicit id
+    // (e.g. a TraeX→Codex switch that left a stale home behind).
     const projectedTraeHome = session.traeHome || undefined;
-    const effectiveCliId = (projectedTraeHome
-      ? 'traex'
-      : (session.cliId ?? session.adoptedFrom?.cliId ?? 'unknown')) as CliId | 'unknown';
+    const baseCliId = (session.cliId ?? session.adoptedFrom?.cliId ?? 'unknown') as CliId | 'unknown';
+    const effectiveCliId = projectedTraeHome && baseCliId === 'unknown' ? 'traex' : baseCliId;
     const snapshot = getSessionUsageSnapshot({
       cliId: effectiveCliId,
       sessionId: session.sessionId,

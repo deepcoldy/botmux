@@ -112,20 +112,12 @@ export function sessionTraexHome(
   return isAbsolute(home) ? home : resolve(workingDir ?? process.cwd(), home);
 }
 
-/** TraeX root resolved from the process inherited environment only, with no
- *  current bot-config overlay. Used when no generation-frozen home is recorded
- *  and the bot config may have changed after spawn: re-reading mutable config
- *  could point readers at a new empty root while the running child still writes
- *  the inherited one. This is the conservative "old root" fallback. */
-export function inheritedTraexHome(workingDir?: string): string {
-  const home = resolveTraexChildHome({ baseEnv: process.env });
-  return isAbsolute(home) ? home : resolve(workingDir ?? process.cwd(), home);
-}
-
-/** TraeX root for a worker generation from its SPAWN-time env pieces (the
+/** TraeX root for a worker generation from its spawn/restart env pieces (the
  *  init message's composed `env`/`envUnset` + policy), composed exactly like
- *  the worker pins the CLI child. Used to freeze `Session.traeHome` at fork so
- *  later bot-config edits cannot redirect readers of that generation. */
+ *  the worker pins the CLI child. The live daemon session holds this snapshot
+ *  in `ds.initConfig` (mirrored on live /restart), so the Active composer can
+ *  resolve the generation's home without re-reading mutable current bot
+ *  config and without a durable pre-spawn write. */
 export function traexHomeFromSpawn(input: {
   env?: Record<string, string>;
   envUnset?: readonly string[];

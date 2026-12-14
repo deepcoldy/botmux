@@ -9843,6 +9843,10 @@ export async function startAdoptSession(
     current.session.serviceTier = 'inherit';
     current.adoptedFrom = adoptedFromForTarget(target);
     current.session.adoptedFrom = { ...current.adoptedFrom };
+    // The adopted target's native session id is authoritative; drop any stale
+    // managed-generation cliSessionId so usage/transcript readers do not keep
+    // reading the previous CLI's rollout after the switch.
+    current.session.cliSessionId = current.adoptedFrom.sessionId || undefined;
     current.session.projectRouteRevision = (current.session.projectRouteRevision ?? 1) + 1;
     current.session.projectImportSource = 'adopt';
     markProjectImportPending(current.session);

@@ -31,7 +31,7 @@ import {
 } from '../services/qoder-live-notifications.js';
 import type { ObserveContext } from '../services/session-observe.js';
 import { readStatuslineSnapshot } from '../services/statusline-snapshot.js';
-import { inheritedTraexHome, sessionTraexHome } from '../services/transcript-resolver.js';
+import { sessionTraexHome, traexHomeFromSpawn } from '../services/transcript-resolver.js';
 import { config } from '../config.js';
 import { readSessionOpenTodos } from '../services/todo-state.js';
 import { normalizeRemoteRunnerTurnTodos } from '../adapters/backend/remote-runner-protocol.js';
@@ -371,7 +371,7 @@ function readSessionRowUsage(s: Session, workingDir?: string, opts?: DashboardRo
     cliSessionId: s.cliSessionId,
     cwd: workingDir ?? s.workingDir,
     larkAppId: s.larkAppId,
-    ...(cliId === 'traex' ? { traeHome: s.traeHome ?? sessionTraexHome(s.sessionId, s.larkAppId, workingDir ?? s.workingDir) } : {}),
+    ...(cliId === 'traex' ? { traeHome: sessionTraexHome(s.sessionId, s.larkAppId, workingDir ?? s.workingDir) } : {}),
     ...(opts?.fresh !== undefined ? { fresh: opts.fresh } : {}),
   });
   // A Remote Runner transcript lives behind the provider boundary; the
@@ -451,23 +451,39 @@ function sessionRuntimeFields(s: Session): Pick<SessionRow, 'runtimeId' | 'runti
   return {};
 }
 
-/** Authoritative TraeX home for the compact IPC row. Prefer the home frozen
- *  at the worker generation's spawn (durable on the session); without that
- *  proof use the conservative inherited root rather than re-reading mutable
- *  current bot config, which may have drifted after spawn. Computed in the
- *  daemon process; never throws (a failure omits the field and the CLI falls
- *  back to its local resolution). */
+/** Authoritative TraeX home for the compact IPC row.
+ *
+ *  For a LIVE daemon session, `spawnInit` is `ds.initConfig`: the spawn/restart
+ *  env snapshot the worker actually pinned (mirrored on live /restart), so a
+ *  later bot-config edit cannot redirect the row to a new empty root. For
+ *  dormant/persisted/closed rows there is no live generation; resolve from the
+ *  persisted launch facts + current bot config (same best-effort as the other
+ *  usage producers). Never throws: a failure omits the field and the CLI falls
+ *  back to its local resolution. */
 function traexHomeRowField(input: {
   cliId?: string;
   session: Session;
   cwd?: string;
+  spawnInit?: DaemonSession['initConfig'];
 }): Pick<SessionRow, 'traeHome'> | Record<string, never> {
   if (input.cliId !== 'traex') return {};
   try {
-    if (typeof input.session.traeHome === 'string' && input.session.traeHome) {
-      return { traeHome: input.session.traeHome };
+    const init = input.spawnInit;
+    if (init && (init.env || init.envUnset || init.envPolicy)) {
+      return {
+        traeHome: traexHomeFromSpawn({
+          env: init.env,
+          envUnset: init.envUnset,
+          envPolicy: init.envPolicy,
+          cwd: input.cwd,
+        }),
+      };
     }
-    return { traeHome: inheritedTraexHome(input.cwd ?? input.session.workingDir) };
+    return {
+      traeHome: sessionTraexHome(input.session.sessionId, input.session.larkAppId, input.cwd, {
+        session: input.session,
+      }),
+    };
   } catch {
     return {};
   }
@@ -591,8 +607,10 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     } : {}),
     cliInstanceId: ds.session.cliInstanceBinding?.instanceId ?? undefined,
     cliInstanceSource: ds.session.cliInstanceBinding?.source,
-    ...((ds.session.cliSessionId ?? ds.session.adoptedFrom?.sessionId ?? ds.adoptedFrom?.sessionId)
-      ? { cliSessionId: ds.session.cliSessionId ?? ds.session.adoptedFrom?.sessionId ?? ds.adoptedFrom?.sessionId }
+    // For an adopted session the adopted target's native id is authoritative;
+    // a stale managed `cliSessionId` from before the switch must not win.
+    ...((ds.session.adoptedFrom?.sessionId ?? ds.adoptedFrom?.sessionId ?? ds.session.cliSessionId)
+      ? { cliSessionId: ds.session.adoptedFrom?.sessionId ?? ds.adoptedFrom?.sessionId ?? ds.session.cliSessionId }
       : {}),
     creationSource: ds.session.creationSource,
     entryAgent: ds.session.entryAgentHit?.agent ?? ds.session.cliLaunchSnapshot?.entryAgent,
@@ -616,12 +634,13 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     // includeTokenUsage:false and must not pay one config read per row.
     ...(opts?.includeTokenUsage !== false
       ? traexHomeRowField({
-          cliId: ds.session.cliLaunchSnapshot?.cliId
-            ?? ds.session.cliId
-            ?? ds.session.adoptedFrom?.cliId
-            ?? ds.adoptedFrom?.cliId,
+          cliId: ds.session.adoptedFrom?.cliId
+            ?? ds.adoptedFrom?.cliId
+            ?? ds.session.cliLaunchSnapshot?.cliId
+            ?? ds.session.cliId,
           session: ds.session,
           cwd: ds.workingDir ?? ds.session.workingDir ?? ds.session.adoptedFrom?.cwd ?? ds.adoptedFrom?.cwd,
+          spawnInit: ds.initConfig,
         })
       : {}),
     spawnedAt: sessionCreatedAtMs(ds.session) || ds.spawnedAt,
@@ -712,8 +731,9 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
     } : {}),
     cliInstanceId: s.cliInstanceBinding?.instanceId ?? undefined,
     cliInstanceSource: s.cliInstanceBinding?.source,
-    ...((s.cliSessionId ?? s.adoptedFrom?.sessionId)
-      ? { cliSessionId: s.cliSessionId ?? s.adoptedFrom?.sessionId }
+    // Adopted target id wins over a stale pre-adopt managed cliSessionId.
+    ...((s.adoptedFrom?.sessionId ?? s.cliSessionId)
+      ? { cliSessionId: s.adoptedFrom?.sessionId ?? s.cliSessionId }
       : {}),
     creationSource: s.creationSource,
     entryAgent: s.entryAgentHit?.agent ?? s.cliLaunchSnapshot?.entryAgent,
@@ -726,7 +746,7 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
     adopt: !!s.adoptedFrom,
     ...(opts?.includeTokenUsage !== false
       ? traexHomeRowField({
-          cliId: s.cliLaunchSnapshot?.cliId ?? s.cliId ?? s.adoptedFrom?.cliId,
+          cliId: s.adoptedFrom?.cliId ?? s.cliLaunchSnapshot?.cliId ?? s.cliId,
           session: s,
           cwd: s.workingDir ?? s.adoptedFrom?.cwd,
         })
@@ -790,8 +810,9 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     } : {}),
     cliInstanceId: s.cliInstanceBinding?.instanceId ?? undefined,
     cliInstanceSource: s.cliInstanceBinding?.source,
-    ...((s.cliSessionId ?? s.adoptedFrom?.sessionId)
-      ? { cliSessionId: s.cliSessionId ?? s.adoptedFrom?.sessionId }
+    // Adopted target id wins over a stale pre-adopt managed cliSessionId.
+    ...((s.adoptedFrom?.sessionId ?? s.cliSessionId)
+      ? { cliSessionId: s.adoptedFrom?.sessionId ?? s.cliSessionId }
       : {}),
     creationSource: s.creationSource,
     entryAgent: s.entryAgentHit?.agent ?? s.cliLaunchSnapshot?.entryAgent,
@@ -802,7 +823,7 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     adopt: !!s.adoptedFrom,
     ...(opts?.includeTokenUsage !== false
       ? traexHomeRowField({
-          cliId: s.cliLaunchSnapshot?.cliId ?? s.cliId ?? s.adoptedFrom?.cliId,
+          cliId: s.adoptedFrom?.cliId ?? s.cliLaunchSnapshot?.cliId ?? s.cliId,
           session: s,
           cwd: s.workingDir ?? s.adoptedFrom?.cwd,
         })

@@ -47,13 +47,15 @@ export function readCardStreamUsageSnapshot(
   // The daemon projection resolves the TraeX root with its authoritative
   // adoption/launch facts. Prefer it: the compact IPC row omits those facts, so
   // re-deriving here can miss and pick the wrong bot child home. Its presence
-  // also proves the effective CLI is TraeX even if the row's cliId is unknown.
+  // can infer TraeX only when the row left the CLI unknown; an explicit
+  // non-TraeX id (e.g. after a TraeX→Codex switch) must never be overridden.
   const projectedTraeHome = session.traeHome || undefined;
-  const effectiveCliId: CliId | 'unknown' = projectedTraeHome ? 'traex' : cliId;
+  const effectiveCliId: CliId | 'unknown' = projectedTraeHome && cliId === 'unknown' ? 'traex' : cliId;
   const snapshot = reader({
     cliId: effectiveCliId,
     sessionId: session.sessionId,
-    cliSessionId: session.cliSessionId ?? session.adoptedFrom?.sessionId,
+    // An adopted target id is authoritative over a stale pre-adopt managed id.
+    cliSessionId: session.adoptedFrom?.sessionId ?? session.cliSessionId,
     cwd,
     larkAppId,
     ...(effectiveCliId === 'traex'

@@ -520,22 +520,24 @@ describe('readCardStreamUsageSnapshot', () => {
       } as unknown as DaemonSession;
       expect(composeRowFromActive(ds, bulkOpts).traeHome).toBeUndefined();
 
-      // The single-session (no opts) path still projects a home. Without a
-      // generation freeze it is the conservative inherited root, not a
-      // possibly-drifted current bot config.
-      expect(composeRowFromPersistedActive(session).traeHome).toBe(daemonHome);
+      // Single-session (no opts) persisted row resolves the bot child home from
+      // launch facts + current config (the same best-effort as the other readers).
+      expect(composeRowFromPersistedActive(session).traeHome).toBe(childHome);
 
-      // A generation-frozen home wins and survives later bot-config drift.
-      const frozen = { ...session, traeHome: childHome } as unknown as Session;
-      expect(composeRowFromPersistedActive(frozen).traeHome).toBe(childHome);
-      expect(composeRowFromActive({ ...ds, session: frozen } as unknown as DaemonSession).traeHome).toBe(childHome);
+      // A live Active session with a spawn initConfig resolves from that
+      // generation snapshot, not current bot config.
+      const liveDs = {
+        session, larkAppId, chatId: 'oc_b', chatType: 'group', workingDir: root,
+        worker: { pid: 1 }, lastScreenStatus: 'working', spawnedAt: 1, lastMessageAt: 2,
+        initConfig: { cliId: 'traex', env: { TRAE_HOME: childHome } },
+      } as unknown as DaemonSession;
+      expect(composeRowFromActive(liveDs).traeHome).toBe(childHome);
     });
 
-    it('keeps the running generation home after bot config drifts (R4)', () => {
-      // A session started with no TRAE_HOME writes rollouts under the inherited
-      // root. Editing env.TRAE_HOME afterwards must not redirect the projection
-      // to the new empty child root. A spawn-frozen home is authoritative; an
-      // unfrozen row falls back to the conservative inherited root.
+    it('uses the live generation initConfig home and tracks restart env (R4/R5-2)', () => {
+      // Running session started with no TRAE_HOME: its spawn initConfig carries
+      // no override, so the generation root is the inherited old home even
+      // after current bot config drifts to a new empty child.
       const oldHome = join(root, 'drift-old-home');
       const newChildHome = join(root, 'drift-new-child');
       mkdirSync(oldHome, { recursive: true });
@@ -543,50 +545,91 @@ describe('readCardStreamUsageSnapshot', () => {
       process.env.TRAE_HOME = oldHome;
 
       const cliSid = randomUUID();
-      writeTraexRollout(oldHome, cliSid, {
-        inputTokens: 900,
-        cachedInputTokens: 300,
-        outputTokens: 60,
-      });
+      writeTraexRollout(oldHome, cliSid, { inputTokens: 900, cachedInputTokens: 300, outputTokens: 60 });
+      writeTraexRollout(newChildHome, cliSid, { inputTokens: 1, cachedInputTokens: 0, outputTokens: 1 });
 
       const larkAppId = 'cli_card_stream_drift';
-      registerBot({
-        larkAppId,
-        larkAppSecret: '',
-        apiOnly: true,
-        cliId: 'traex',
-        allowedUsers: [],
-      });
+      registerBot({ larkAppId, larkAppSecret: '', apiOnly: true, cliId: 'traex', allowedUsers: [] });
 
       const session = {
-        sessionId: 'sid_drift',
-        chatId: 'oc_d', rootMessageId: 'om_d', chatType: 'group', scope: 'thread',
+        sessionId: 'sid_drift', chatId: 'oc_d', rootMessageId: 'om_d', chatType: 'group', scope: 'thread',
         status: 'active', createdAt: new Date().toISOString(), title: 't',
         larkAppId, cliId: 'traex', cliSessionId: cliSid, workingDir: root,
       } as unknown as Session;
 
-      // Config drift after spawn: bot now points at an empty new child home.
+      const ds = {
+        session, larkAppId, chatId: 'oc_d', chatType: 'group', workingDir: root,
+        worker: { pid: 1 }, lastScreenStatus: 'working', spawnedAt: 1, lastMessageAt: 2,
+        // Spawn snapshot: no bot TRAE_HOME override.
+        initConfig: { cliId: 'traex', env: {} },
+      } as unknown as DaemonSession;
+
+      // Config drift after spawn.
       __testOnly_resetBotRegistry();
       registerBot({
-        larkAppId,
-        larkAppSecret: '',
-        apiOnly: true,
-        cliId: 'traex',
-        allowedUsers: [],
+        larkAppId, larkAppSecret: '', apiOnly: true, cliId: 'traex', allowedUsers: [],
         env: { TRAE_HOME: newChildHome },
       });
 
-      // Unfrozen row: conservative inherited root (the home the generation had).
-      const driftRow = composeRowFromPersistedActive(session);
+      const driftRow = composeRowFromActive(ds);
       expect(driftRow.traeHome).toBe(oldHome);
       expect(readCardStreamUsageSnapshot(driftRow as unknown as Parameters<typeof readCardStreamUsageSnapshot>[0], larkAppId)?.totalTokens).toBe(960);
 
-      // Frozen row (what new spawns persist) stays on the generation home even
-      // though current config now points elsewhere.
-      const frozenSession = { ...session, traeHome: oldHome } as unknown as Session;
-      const frozenRow = composeRowFromPersistedActive(frozenSession);
-      expect(frozenRow.traeHome).toBe(oldHome);
-      expect(readCardStreamUsageSnapshot(frozenRow as unknown as Parameters<typeof readCardStreamUsageSnapshot>[0], larkAppId)?.totalTokens).toBe(960);
+      // A live /restart mirrors the new env into initConfig: projection tracks
+      // the new generation root (no stale durable value).
+      (ds as { initConfig: unknown }).initConfig = { cliId: 'traex', env: { TRAE_HOME: newChildHome } };
+      const restartRow = composeRowFromActive(ds);
+      expect(restartRow.traeHome).toBe(newChildHome);
+      expect(readCardStreamUsageSnapshot(restartRow as unknown as Parameters<typeof readCardStreamUsageSnapshot>[0], larkAppId)?.totalTokens).toBe(2);
+    });
+
+    it('prefers the adopted target id/home over a stale managed generation (R5-4)', () => {
+      // Managed generation A wrote rollout 960 under the bot child home; the
+      // session is then adopted onto external target B (220) but the stale
+      // managed cliSessionId must not win.
+      const daemonHome = join(root, 'adopt-switch-daemon');
+      const childHome = join(root, 'adopt-switch-child');
+      mkdirSync(daemonHome, { recursive: true });
+      mkdirSync(childHome, { recursive: true });
+      process.env.TRAE_HOME = daemonHome;
+
+      const managedSid = randomUUID();
+      const adoptedSid = randomUUID();
+      writeTraexRollout(childHome, managedSid, { inputTokens: 900, cachedInputTokens: 300, outputTokens: 60 }); // 960
+      writeTraexRollout(daemonHome, adoptedSid, { inputTokens: 200, cachedInputTokens: 10, outputTokens: 20 }); // 220
+
+      const larkAppId = 'cli_card_stream_adopt_switch';
+      registerBot({
+        larkAppId, larkAppSecret: '', apiOnly: true, cliId: 'traex', allowedUsers: [],
+        env: { TRAE_HOME: childHome },
+      });
+
+      const session = {
+        sessionId: 'sid_adopt_switch', chatId: 'oc_as', rootMessageId: 'om_as', chatType: 'group', scope: 'thread',
+        status: 'active', createdAt: new Date().toISOString(), title: 't',
+        larkAppId, cliId: 'traex',
+        cliSessionId: managedSid, // stale pre-adopt managed id
+        workingDir: root,
+        adoptedFrom: { source: 'tmux', tmuxTarget: 'ext:0.0', originalCliPid: 9, cliId: 'traex', sessionId: adoptedSid, cwd: root },
+      } as unknown as Session;
+
+      const row = composeRowFromPersistedActive(session);
+      expect(row.cliSessionId).toBe(adoptedSid);
+      // Adopted resolution uses the inherited daemon home, not the bot child.
+      expect(row.traeHome).toBe(daemonHome);
+      const usage = readCardStreamUsageSnapshot(row as unknown as Parameters<typeof readCardStreamUsageSnapshot>[0], larkAppId);
+      expect(usage?.totalTokens).toBe(220);
+    });
+
+    it('never forces TraeX for an explicit non-TraeX cliId even with a stale home (R5-4)', () => {
+      const reader = vi.fn(() => ({ tokens: null }));
+      readCardStreamUsageSnapshot({
+        sessionId: 'sid_codex',
+        cliId: 'codex',
+        traeHome: '/some/stale/trae',
+      }, 'cli_app', reader);
+      expect(reader.mock.calls[0][0].cliId).toBe('codex');
+      expect(reader.mock.calls[0][0].traeHome).toBeUndefined();
     });
   });
 });
