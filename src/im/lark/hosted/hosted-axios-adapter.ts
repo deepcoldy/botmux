@@ -19,6 +19,7 @@ import {
   type HostedGenerationProvider,
   type HostedGenerationState,
 } from './hosted-credential.js';
+import { canonicalHostedLarkOpenApiPathname } from './hosted-path.js';
 
 export const HOSTED_SYNTHETIC_OAUTH_BASE = 'https://hosted.local-only.invalid';
 export const HOSTED_SYNTHETIC_ASSERTION = 'hosted-local-only-assertion';
@@ -26,20 +27,6 @@ export const HOSTED_PROXY_ERROR_HEADER = 'x-botmux-proxy-error';
 
 const TENANT_JWT_BEARER_GRANT = 'urn:ietf:params:oauth:grant-type:jwt-bearer';
 const CLIENT_ASSERTION_TYPE_JWT_BEARER = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer';
-
-/** Every credential/token exchange route exposed by the pinned SDK or the
- * existing user-token client. Hosted business proxying must never forward them. */
-const CREDENTIAL_EXCHANGE_PATHS = new Set([
-  '/open-apis/auth/v3/tenant_access_token/internal',
-  '/open-apis/auth/v3/tenant_access_token',
-  '/open-apis/auth/v3/app_access_token/internal',
-  '/open-apis/auth/v3/app_access_token',
-  '/open-apis/authen/v1/access_token',
-  '/open-apis/authen/v1/refresh_access_token',
-  '/open-apis/authen/v1/oidc/access_token',
-  '/open-apis/authen/v1/oidc/refresh_access_token',
-  '/open-apis/authen/v2/oauth/token',
-]);
 
 export interface TokenTermination {
   id: number;
@@ -196,18 +183,11 @@ function isExactSyntheticTenantAssertion(
     && payload.client_assertion === HOSTED_SYNTHETIC_ASSERTION;
 }
 
-function assertNotTokenExchange(parsed: URL): void {
-  if (parsed.pathname === '/oauth/v3/token' || CREDENTIAL_EXCHANGE_PATHS.has(parsed.pathname)) {
-    throw localProtocolError('Hosted transport refuses to forward token exchange requests');
-  }
-}
-
 function assertOpenApiPath(parsed: URL): void {
-  if (!parsed.pathname.startsWith('/open-apis/')) {
-    throw localProtocolError('Hosted proxy accepts only /open-apis/ request paths');
-  }
-  if (parsed.pathname.includes('\\') || /%2f|%5c/i.test(parsed.pathname)) {
-    throw localProtocolError('Hosted proxy rejects ambiguous path separators');
+  // Canonicalization is only a security decision. The original parsed URL remains
+  // untouched and is what the edge request below forwards.
+  if (canonicalHostedLarkOpenApiPathname(parsed.pathname) === undefined) {
+    throw localProtocolError('Hosted proxy rejects malformed, ambiguous, non-OpenAPI and credential exchange paths');
   }
 }
 
@@ -294,7 +274,6 @@ export function createHostedAxiosAdapter(deps: HostedAdapterDeps): AxiosAdapter 
       };
     }
 
-    assertNotTokenExchange(parsed);
     assertOpenApiPath(parsed);
 
     const { credential, generation, hostedBotId } = await credentialSnapshot();
@@ -367,7 +346,8 @@ export function createHostedHttpInstance(
   const instance = axios.create({ adapter, timeout: options.timeoutMs ?? 30_000 });
   instance.interceptors.response.use((response: AxiosResponse) => {
     if ((response.config as any)?.['$return_headers']) {
-      return { data: response.data, headers: response.headers };
+      return { data: response.data, headers: response.headers,
+        ...((response.config as any)?.['$return_status'] ? { status: response.status } : {}) };
     }
     return response.data;
   });

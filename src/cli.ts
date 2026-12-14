@@ -5717,6 +5717,12 @@ interface SessionData {
   previewTarget?: import('./core/session-preview.js').SessionPreviewTarget;
   lastCliInput?: string;
   adoptedFrom?: AdoptedFromData;
+  projectImportSource?: 'relay' | 'bind' | 'adopt' | 'resume_import' | 'fork';
+  /** Daemon-resolved TraeX home from the compact IPC projection (authoritative
+   *  over a local re-derivation that may miss the store row). */
+  traeHome?: string;
+  /** Legacy projection adoption boolean (older daemons omit adoptedFrom). */
+  adopt?: boolean;
   /** Deliberately suspended by the resident-session cap. No process/backing
    * session is expected until the next message cold-resumes the CLI. */
   suspendedColdResume?: boolean;
@@ -8781,19 +8787,33 @@ async function readCardUsageSnapshotForSend(
   }
 
   try {
-    const cliSessionId = session.cliSessionId ?? session.adoptedFrom?.sessionId;
+    const isManagedResumeImport = session.projectImportSource === 'resume_import';
+    const cliSessionId = isManagedResumeImport
+      ? session.cliSessionId
+      : session.adoptedFrom?.sessionId ?? session.cliSessionId;
     const cwd = session.workingDir ?? session.adoptedFrom?.cwd;
     const resolvedLarkAppId = larkAppId ?? session.larkAppId;
+    // The IPC projection's daemon-resolved traeHome is authoritative; the compact
+    // row omits adoptedFrom/cliLaunchSnapshot that a local re-derivation needs.
+    // Infer traex only when the CLI is unknown; never override an explicit id
+    // (e.g. a TraeX→Codex switch that left a stale home behind).
+    const projectedTraeHome = session.traeHome || undefined;
+    const baseCliId = (session.cliId ?? session.adoptedFrom?.cliId ?? 'unknown') as CliId | 'unknown';
+    const effectiveCliId = projectedTraeHome && baseCliId === 'unknown' ? 'traex' : baseCliId;
     const snapshot = getSessionUsageSnapshot({
-      cliId: (session.cliId ?? session.adoptedFrom?.cliId ?? 'unknown') as CliId | 'unknown',
+      cliId: effectiveCliId,
       sessionId: session.sessionId,
       cliSessionId,
       cwd,
       // BOT_HOME transcript fallback for CLI-data-redirected / sandboxed bots
       // (parity with the daemon reader and the ledger/dashboard consumers).
       larkAppId: resolvedLarkAppId,
-      ...((session.cliId ?? session.adoptedFrom?.cliId) === 'traex'
-        ? { traeHome: sessionTraexHome(session.sessionId, resolvedLarkAppId, cwd) }
+      ...(effectiveCliId === 'traex'
+        ? {
+            traeHome: projectedTraeHome ?? sessionTraexHome(session.sessionId, resolvedLarkAppId, cwd, {
+              adopted: !isManagedResumeImport && Boolean(session.adoptedFrom || session.adopt),
+            }),
+          }
         : {}),
       fresh: true,
       // 定价覆盖：从 bot 配置解析，未配置时 undefined（costCny 缺省）。
@@ -11803,8 +11823,8 @@ async function cmdTopNotice(rest: string[]): Promise<void> {
 }
 
 /**
- * `sandboxWithholdBotSecret`: the sandbox cannot read this bot's send-cred, so
- * history / quoted go to the host through the session outbox (see
+ * Hosted panes and `sandboxWithholdBotSecret` cannot use a direct bot credential,
+ * so history / quoted go to the host through the session outbox (see
  * cli/relay-session-tool.ts). `protectedResults` also selects the host reader so
  * exact human grants are rebuilt there; its read-only index remains the direct
  * fail-closed fallback. Returns only for a host re-exec or an unserved relay.
@@ -11828,8 +11848,8 @@ async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest
     if (hostedCredential) throw new Error('托管凭据不可用：当前沙箱缺少认证宿主 relay');
     return;
   }
-  // Only a watcher that serves session tools advertises it (credential-only
-  // relays and bots without the flag never do).
+  // Only a watcher that serves session tools advertises it. Hosted panes must
+  // use that reader; ordinary direct panes keep their existing credential path.
   if (!existsSync(join(relayDir, RELAY_SESSION_TOOLS_MARKER))) {
     if (hostedCredential) throw new Error('托管凭据不可用：当前宿主 relay 不支持 history/quoted');
     return;

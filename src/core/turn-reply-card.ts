@@ -338,6 +338,7 @@ export async function updateTurnReplyCard(
         cliSessionId: ds.session.cliSessionId,
         cwd: ds.workingDir ?? ds.session.workingDir,
         fresh: event.kind === 'final' || event.kind === 'terminal',
+        codexTurnReceivedAtMs: ds.turnReceivedAtMs?.get(turnId),
       });
       const raw = buildTurnReplyCard(record, {
         ...presentation, locale: localeForBot(ds.larkAppId), workingDir: ds.workingDir,
