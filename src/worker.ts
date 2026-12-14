@@ -39803,9 +39803,9 @@ function traexPersistentReattachSteeringFence(item?: PendingCliInput):
  * valid while the turn it targets is still alive: flushPending awaits several
  * async admission checks (settleInputBox, the TraeX question page, scheduled
  * admission) after promoting, and a turn terminal can land inside that window.
- * The pre-dequeue re-validation rolls a STALE BOT @steer reorder back so the
+ * The pre-dequeue re-validation rolls a stale turn-bound reorder back so the
  * earlier held bot inputs keep FIFO order instead of the late steer opening
- * its own turn out of order (PR #4771 R2 P2). Human/schedule promotions keep
+ * its own turn out of order (PR #4771 R2 P2). Ordinary human/schedule promotions keep
  * their existing boundary semantics and are recorded but never rolled back by
  * this guard. Module state in production; the worker-function harness resolves
  * this free variable through its scope proxy.
@@ -39814,9 +39814,8 @@ let pendingInterruptionPromotion: {
   targetTurnId?: string;
   movedTurnId?: string;
   prefixLength: number;
-  /** Only the new foreign-bot @steer crossing gets the stale-reorder rollback;
-   *  human/schedule promotions keep their existing boundary semantics. */
-  steeredBot: boolean;
+  /** A bot steer or a human passing a followed reply targets this turn only. */
+  turnBound: boolean;
 } | null = null;
 
 /** Reorder only an authorized interactive steer, never settle its host turn. */
@@ -39878,9 +39877,10 @@ function promotePendingHumanInterruption(): boolean {
         // The pure function has already unshifted the moved item to the head.
         movedTurnId: pendingMessages[0]?.turnId,
         prefixLength: info.prefixLength,
-        steeredBot: pendingMessages[0]?.steeredBotInput === true,
+        turnBound: info.crossedReply === true || pendingMessages[0]?.steeredBotInput === true,
       };
-    });
+    }, lastInitConfig?.cliId === 'codex' && promotionTarget?.turnId && !codexRpcEngine
+      ? lastInitConfig.sessionId : undefined);
   }
   return false;
 }
@@ -40794,7 +40794,7 @@ async function flushPending(): Promise<void> {
       const stalePromotion = pendingInterruptionPromotion;
       pendingInterruptionPromotion = null;
       if (stalePromotion
-        && stalePromotion.steeredBot
+        && stalePromotion.turnBound
         && stalePromotion.prefixLength > 0
         && pendingMessages[0]?.turnId === stalePromotion.movedTurnId
         && activeTurnAuthority.snapshot()?.turnId !== stalePromotion.targetTurnId) {

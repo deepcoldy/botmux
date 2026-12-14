@@ -1494,6 +1494,56 @@ describe('held bot→bot input at the real worker drain', () => {
     }
   });
 
+  it('restores the followed reply if the target Codex turn ends during admission', async () => {
+    const h = harness('codex');
+    h.lastInitConfig.sessionId = 'source';
+    const human = h.pendingMessages[1];
+    const reply = { ...heldBot(), trustedCaller: { ...peerBot, taskContinuation: {
+      appId: 'app', openId: 'owner', sourceSessionId: 'source', sourceTurnId: 'om_source',
+    } } };
+    h.isPromptReady = false;
+    h.pendingMessages = [reply, human];
+    const settle = controllableSettle(h);
+    const dequeued = recordDequeueBoundary(h);
+    const flush = h.flushPending();
+    await vi.waitFor(() => expect(settle.mock).toHaveBeenCalledOnce());
+    expect(h.pendingMessages[0]).toBe(human);
+    h.activeTurnAuthority.clear();
+    h.isPromptReady = true;
+    settle.resolve();
+    await flush;
+    expect(dequeued).toEqual(['om_bot']);
+    expect(h.pendingMessages).toEqual([human]);
+  });
+
+  it.each(['owner', 'other', 'callerless', 'serial', 'durable', 'wrong-app', 'wrong-source', 'wrong-session', 'other-cli', 'other-callerless', 'bot-steer'])(
+    'Codex: only the active controller may pass a waiting cross-chat reply (%s)', async scenario => {
+      const h = harness(scenario === 'other-cli' ? 'claude-code' : 'codex');
+      h.lastInitConfig.sessionId = 'source';
+      const human = h.pendingMessages[1];
+      if (scenario === 'other' || scenario === 'other-callerless') human.trustedCaller = { ...human.trustedCaller, requestUserOpenId: 'other' };
+      const reply = {
+        ...heldBot(),
+        foreignBotInput: scenario === 'serial' ? undefined : true,
+        durablePrimaryInbox: scenario === 'durable' ? true : undefined,
+        trustedCaller: scenario.endsWith('callerless') ? undefined : {
+          ...peerBot, taskContinuation: {
+            appId: scenario === 'wrong-app' ? 'other-app' : 'app',
+            openId: scenario === 'wrong-source' ? 'other' : 'owner',
+            sourceSessionId: scenario === 'wrong-session' ? 'other' : 'source', sourceTurnId: 'om_source',
+          },
+        },
+      };
+      h.isPromptReady = false;
+      if (scenario === 'bot-steer') Object.assign(human, steeredBot());
+      h.pendingMessages = [reply, human];
+      h.freshnessInputQueue = takeHead(h);
+      await h.flushPending();
+      const passes = scenario === 'owner' || scenario === 'callerless';
+      expect(h.pendingMessages).toEqual(passes ? [reply] : [reply, human]);
+      expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledTimes(passes ? 1 : 0);
+    });
+
   it('uses the schedule gate for any prefix holding a schedule and the bot gate for a bot-only prefix', () => {
     const h = harness();
     const [schedule, human] = h.pendingMessages;

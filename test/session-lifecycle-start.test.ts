@@ -9066,6 +9066,20 @@ describe('bot→bot queue marker', () => {
     }));
   });
 
+  it('preserves both bot queue provenance and the bounded source identity for followed replies', () => {
+    const { ds, worker } = claudeSession();
+    const taskContinuation = {
+      appId: 'app_test', openId: 'owner', sourceSessionId: ds.session.sessionId, sourceTurnId: 'om_source',
+    };
+    expect(sendWorkerInput(ds, 'result', 'om_reply', {
+      trustedCaller: { ...peerBot, taskContinuation }, foreignBotSender: true,
+    })).toBe(true);
+    expect(worker.send.mock.calls.at(-1)?.[0]).toMatchObject({
+      turnId: 'om_reply', queueAfterActiveTurn: true, foreignBotInput: true,
+      trustedCaller: { senderType: 'bot', taskContinuation },
+    });
+  });
+
   it('keeps a workflow main-topic handoff on its own serial rule', () => {
     const { ds, worker } = claudeSession();
     expect(sendWorkerInput(ds, 'node handoff', 'om_handoff', {
