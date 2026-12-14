@@ -23,6 +23,8 @@ import type {
   DurableCoordinationStore,
   DurableControlOperationRecord,
   DurableInboxEvent,
+  DurableInboxState,
+  DurableInboxStatus,
   DurableInsertResult,
   DurableJson,
   DurableOutboxRecord,
@@ -1004,6 +1006,26 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
          FROM durable_inbox WHERE event_id = ?`,
     ).get(eventId) as { ordering_key: string | null } | undefined;
     return row ? { orderingKey: typeof row.ordering_key === 'string' ? row.ordering_key : null } : undefined;
+  }
+
+  async readInboxStatus(eventId: string): Promise<DurableInboxStatus | undefined> {
+    nonempty(eventId, 'eventId');
+    const row = this.db.prepare(
+      `SELECT event_id, state, updated_at, completed_at
+         FROM durable_inbox WHERE event_id = ?`,
+    ).get(eventId) as {
+      event_id: string;
+      state: DurableInboxState;
+      updated_at: number;
+      completed_at: number | null;
+    } | undefined;
+    if (!row) return undefined;
+    return {
+      eventId: row.event_id,
+      state: row.state,
+      updatedAt: row.updated_at,
+      ...(row.completed_at !== null ? { completedAt: row.completed_at } : {}),
+    };
   }
 
   async enqueueOutbox(
