@@ -34,7 +34,7 @@ import { FinalOutputHandoffHost, FinalOutputRejectedError } from '../src/service
 import * as asyncTriggerStore from '../src/services/async-trigger-store.js';
 import { resolveAsyncTriggerState } from '../src/services/async-trigger-state.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
-import { privateGuidance, recordLateGuidanceFailure, type GuidanceIo } from '../src/services/private-guidance.js';
+import { privateGuidance, recordLateGuidanceFailure, recordLateGuidanceFinal, type GuidanceIo } from '../src/services/private-guidance.js';
 import { productionFunction } from './helpers/codex-async-answer-function-harness.js';
 import {
   decideFailureDispatcherMention,
@@ -425,6 +425,48 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     const saved = (await call({ op: 'open' })).turns[0];
     expect(saved).toMatchObject(outcome === 'final' ? { answer: msg.content, answeredAt: expect.any(Number) }
       : { state: 'failed', answer: '', answeredAt: expect.any(Number) });
+  });
+
+  it('keeps a live private success waiter retryable when the record write fails', async () => {
+    // The background-history waiter installs a retained sink whose resolve
+    // persists the guidance record. A failed durable write must surface as
+    // onComplete(false) (never escape the delivery contract) and keep the
+    // exact waiter so a redelivered final can persist the body.
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.larkAppId = 'app_test';
+    ds.session.sessionId = 'sid-duty-live-success-write';
+    const io: GuidanceIo = {
+      context: async () => ({ question: 'question' }), conversation: async () => [],
+      generate: async () => ({ answer: '', draft: '', waiting: true }), publish: vi.fn(),
+    };
+    const call = (input: object) => privateGuidance(config.session.dataDir, ds.session, input, io);
+    const opened = await call({ op: 'open' });
+    await call({ op: 'append', revision: opened.revision, text: 'long task' });
+    const turn = (await call({ op: 'open' })).turns[0]!;
+    const id = turn.dispatchTurnId!;
+    ds.pendingWaitPromises = new Map([[id, {
+      resolve: (text: string) => {
+        if (!recordLateGuidanceFinal(config.session.dataDir, ds.session, id, text)) {
+          throw new Error('missing private record');
+        }
+        ds.pendingWaitPromises?.delete(id); // retained sink's drop()
+      },
+      reject: vi.fn(),
+    }]]);
+    initWorkerPool({ sessionReply: vi.fn(async () => 'om_noop'), getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const complete = vi.fn();
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    const msg = { ...finalOutputMsg(), turnId: id, content: 'live answer' };
+    const folder = join(config.session.dataDir, 'duty-sessions');
+    renameSync(folder, folder + '-offline');
+    expect(() => deliver(ds, msg, 'tag', 0, complete)).not.toThrow();
+    expect(complete).toHaveBeenLastCalledWith(false);
+    expect(ds.pendingWaitPromises?.has(id)).toBe(true);
+    renameSync(folder + '-offline', folder);
+    deliver(ds, msg, 'tag', 0, complete);
+    expect(complete).toHaveBeenLastCalledWith(true);
+    expect((await call({ op: 'open' })).turns[0]).toMatchObject({ answer: 'live answer' });
   });
 
   it.each(['native', 'handoff'] as const)('restores a private answer without a live waiter through %s', async transport => {

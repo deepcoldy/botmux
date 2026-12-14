@@ -33309,7 +33309,8 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Ignored turn_input_rejected from stale worker generation`);
           break;
         }
-        rejectDutyWaiter(ds, msg.turnId, new Error(`Duty input rejected: ${msg.reason}`));
+        try { rejectDutyWaiter(ds, msg.turnId, new Error(`Duty input rejected: ${msg.reason}`)); }
+        catch (error) { logger.error(`[${t}] Failed to persist rejected private input: ${String(error)}`); }
         settleScheduledRunBinding(ds, msg.turnId, msg.dispatchAttempt);
         // A pre-admission rejection never ran: release the accepted-input guard
         // for the exact admission attempt it names. Without an attempt it can
@@ -33371,7 +33372,8 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Ignored turn_input_superseded from stale worker generation`);
           break;
         }
-        rejectDutyWaiter(ds, msg.turnId, new Error(`Duty input superseded: ${msg.reason}`));
+        try { rejectDutyWaiter(ds, msg.turnId, new Error(`Duty input superseded: ${msg.reason}`)); }
+        catch (error) { logger.error(`[${t}] Failed to persist superseded private input: ${String(error)}`); }
         // Internal settlement for a previously committed/submitted turn whose
         // bridge attribution was dropped or retired without emitting a
         // turn_terminal (e.g. head-of-line drop, expired unstarted mark,
@@ -44359,7 +44361,18 @@ function deliverFinalOutput(
     return;
   }
   if (waitPromise) {
-    waitPromise.resolve(msg.content);
+    try {
+      waitPromise.resolve(msg.content);
+    } catch (writeError) {
+      // A background history waiter's retained sink persists the private
+      // guidance record before settling. A durable write failure must signal
+      // non-ownership (ack false / retry) and keep the exact waiter so a
+      // redelivered final can persist; never throw past the delivery contract.
+      if (!isHistoryInput(finalOutputPolicyTurnId(msg))) throw writeError;
+      logger.error(`[${t}] Failed to persist private guidance final: ${String(writeError)}`);
+      onComplete?.(false);
+      return;
+    }
     ds.lastBridgeEmittedUuid = finalOutputDedupeKey(ds, msg);
     logger.info(`[${t}] Intercepted final_output for Wait Mode HTTP request (turn ${msg.turnId.substring(0, 8)})`);
     confirmLinkRefDraft();
