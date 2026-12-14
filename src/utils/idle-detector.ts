@@ -441,9 +441,11 @@ export class IdleDetector {
   reset(opts: { inputCycle?: boolean } = {}): void {
     // When a folded guard is carried across this reset, its folded root
     // terminal record is the evidence the watchdog/defer still has to publish
-    // on release; keep it instead of deleting it with the stale terminals.
+    // on release; keep it instead of deleting it with the stale terminals. The
+    // guard may already be in the carry slot (the second same-write reset), so
+    // check both states.
     const preserveFoldedRootTerminal = opts.inputCycle
-      && !!this.predecessorHold?.folded;
+      && (!!this.predecessorHold?.folded || !!this.pendingPredecessorInheritance?.folded);
     if (opts.inputCycle) {
       this.previousClaudeDone = undefined;
       // The worker issues this reset more than once around one write (flush
@@ -457,12 +459,14 @@ export class IdleDetector {
       // release, or a new defer-bearing write drops the carry instead.
       if (this.predecessorHold) {
         this.pendingPredecessorInheritance = this.predecessorHold;
+        const hold = this.predecessorHold;
         this.predecessorHold = undefined;
-        // Disarm the relative timer while the guard is only a carry; the
-        // deadline stays on the hold and the next write re-arms the remaining
-        // monotonic span. A second same-write reset finds no active hold and
-        // leaves the carry untouched.
-        this.clearPredecessorHoldTimer();
+        // Keep the fail-open watchdog live while the guard is only a carry: if
+        // the next write is refused before its note, nothing else re-arms it.
+        // Re-arm for the remaining monotonic span; schedule() replaces any
+        // prior timer. A second same-write reset finds no active hold and
+        // leaves this pending watchdog running.
+        this.rearmPredecessorHoldWatchdog(hold);
       }
       this.inputCycleStarted = true;
       this.transcriptTerminalObservedAtMs = undefined;
@@ -820,6 +824,7 @@ export class IdleDetector {
   }
 
   private schedulePredecessorHoldWatchdog(hold: PredecessorHold, delayMs: number): void {
+    this.clearPredecessorHoldTimer();
     this.predecessorHoldTimer = setTimeout(() => {
       this.predecessorHoldTimer = null;
       // A newer write or an explicit release replaced the hold; it may live in

@@ -498,6 +498,44 @@ describe('IdleDetector program status', () => {
     detector.dispose();
   });
 
+  // A folded terminal that exists before the two production resets must keep
+  // its root record through BOTH resets (the second sees the guard in the
+  // carry slot), so the watchdog release still has a terminal to publish.
+  it('keeps the folded root record across both resets and publishes at the watchdog bound', () => {
+    vi.stubEnv('BOTMUX_TEST_PREDECESSOR_HOLD_MS', '1000');
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'done', msg: 'Predecessor A' }); // folded
+    detector.reset({ inputCycle: true }); // C flush entry
+    detector.reset({ inputCycle: true }); // C per-item
+    detector.noteClaudePtyWrite(); // C adopts the carry
+    vi.advanceTimersByTime(1000);
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  // If the write is refused before its note and no new OSC arrives, the
+  // carried guard still has to fail open at the original monotonic deadline;
+  // the pending state must keep a live watchdog instead of suppressing forever.
+  it('fail-opens an unadopted pending carry at the watchdog bound', () => {
+    vi.stubEnv('BOTMUX_TEST_PREDECESSOR_HOLD_MS', '1000');
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'done', msg: 'Predecessor A' }); // folded
+    detector.reset({ inputCycle: true }); // write refused before note
+    vi.advanceTimersByTime(1000);
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
   // A root busy report that arrives while a FOLDED guard is sitting in the
   // reset carry (before the next write adopts it) is the successor turn's own
   // start evidence and must invalidate the stale folded carry. Otherwise the
