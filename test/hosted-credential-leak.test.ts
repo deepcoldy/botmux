@@ -1,39 +1,38 @@
 import { describe, expect, it } from 'vitest';
 import { findHostedCredentialLeaks } from './helpers/hosted-credential-leak.js';
 
-// The exact CI collision id from issue #5218; in the real test this is the
-// value returned by the trusted job handle (`job.id`).
+// The exact CI collision id from issue #5218.
 const COLLISION_ID = 'bot_5pq6t1bohbt_mxmfxz9l';
-const allowJobId = { allowedIdentifiers: [COLLISION_ID] } as const;
+
+function realisticDraft(id: string, extraBot: Record<string, unknown> = {}) {
+  return {
+    version: 1,
+    jobs: [
+      {
+        snapshot: {
+          id,
+          status: 'needs_hosted_enrollment',
+          appId: 'cli_tspunbound',
+          error: 'platform_not_bound',
+        },
+        bot: {
+          larkAppId: 'cli_tspunbound',
+          larkAppSecret: '',
+          allowedUsers: ['creator@corp.com'],
+          ...extraBot,
+        },
+      },
+    ],
+  };
+}
 
 describe('hosted credential leak detector', () => {
   it('the issue #5218 collision id really contains hbt', () => {
-    // 正对照：这个 ID 正是 CI 误报里的随机 job id，旧整文本断言在它上面必挂。
     expect(COLLISION_ID).toContain('hbt');
-    // 没有可信 ID 白名单时，检测器按裸标记把它报为泄漏——证明检测确实看得到。
-    expect(findHostedCredentialLeaks({ id: COLLISION_ID })).toHaveLength(1);
   });
 
-  it('allows the concrete trusted job id in a realistic draft shape', () => {
-    const draft = {
-      version: 1,
-      jobs: [
-        {
-          snapshot: {
-            id: COLLISION_ID,
-            status: 'needs_hosted_enrollment',
-            appId: 'cli_tspunbound',
-            error: 'platform_not_bound',
-          },
-          bot: {
-            larkAppId: 'cli_tspunbound',
-            larkAppSecret: '',
-            allowedUsers: ['creator@corp.com'],
-          },
-        },
-      ],
-    };
-    expect(findHostedCredentialLeaks(draft, allowJobId)).toEqual([]);
+  it('exempts the collision id only at the trusted snapshot.id path', () => {
+    expect(findHostedCredentialLeaks(realisticDraft(COLLISION_ID))).toEqual([]);
   });
 
   it.each([
@@ -42,45 +41,67 @@ describe('hosted credential leak detector', () => {
     'bot_abc9hbt2_mxmfxz9l', // hbt 夹在随机段中间
     'bot_mxmfxz9l_hbt3k9x2a7q', // hbt 落在时间段
     'botperm_7hbt4k2p_q8x',
-  ])('tolerates hbt in the exact trusted id %s only when that id is allowed', id => {
-    const allow = { allowedIdentifiers: [id] };
-    expect(findHostedCredentialLeaks({ id }, allow)).toEqual([]);
-    expect(findHostedCredentialLeaks([{ snapshot: { id } }], allow)).toEqual([]);
-    // 同一个字符串若未被确认为可信 ID，仍是标记泄漏（不能靠形状豁免）。
-    expect(findHostedCredentialLeaks({ id })).toHaveLength(1);
+  ])('tolerates hbt in the generated id %s at snapshot.id', id => {
+    expect(findHostedCredentialLeaks(realisticDraft(id))).toEqual([]);
   });
 
-  it('catches id-shaped credential values that are not the trusted id', () => {
-    // normalizeHostedCredential 不禁止 bot_ 前缀；这些值即使长得像 ID，
-    // 只要不是调用方从可信 ID 字段取出的实际 job id，就必须拦截。
-    expect(findHostedCredentialLeaks({ note: 'bot_hbt_x' }, allowJobId)).toEqual([
+  it('still scans the same id when it appears in a non-identity field', () => {
+    // Kimi P2：按值全局豁免会让「泄漏值恰好等于 job.id」的凭证/错误文本漏报。
+    const draft = realisticDraft(COLLISION_ID, { note: COLLISION_ID });
+    expect(findHostedCredentialLeaks(draft)).toEqual([
+      { path: '$.jobs[0].bot.note', kind: 'credential-value' },
+    ]);
+  });
+
+  it('catches the id embedded inside error/message text even with the same value', () => {
+    const draft = realisticDraft(COLLISION_ID);
+    (draft.jobs[0].snapshot as Record<string, unknown>).error = `prefix ${COLLISION_ID} suffix`;
+    const leaks = findHostedCredentialLeaks(draft);
+    expect(leaks).toEqual([
+      { path: '$.jobs[0].snapshot.error', kind: 'credential-value' },
+    ]);
+  });
+
+  it('catches a credential equal to the trusted id under a neutral key', () => {
+    // 生产 normalizeHostedCredential 接受任意非空无空白 token，包括这个 id 本身。
+    expect(
+      findHostedCredentialLeaks({ jobs: [{ snapshot: { id: COLLISION_ID }, bot: { hbt: COLLISION_ID } }] }),
+    ).toEqual([{ path: '$.jobs[0].bot.hbt', kind: 'credential-key' }]);
+  });
+
+  it('exempts the sibling recovery identity paths but not same-named fields elsewhere', () => {
+    const withRecovery = {
+      jobs: [
+        {
+          snapshot: {
+            id: 'bot_1',
+            recoveryOfJobId: 'bot_rechbt9x_1',
+            previousRecoveryJobId: 'bot_prev8hbt_2',
+          },
+        },
+      ],
+    };
+    expect(findHostedCredentialLeaks(withRecovery)).toEqual([]);
+
+    const elsewhere = { jobs: [{ snapshot: { id: 'bot_1' }, meta: { recoveryOfJobId: 'bot_xhbt_y' } }] };
+    expect(findHostedCredentialLeaks(elsewhere)).toEqual([
+      { path: '$.jobs[0].meta.recoveryOfJobId', kind: 'credential-value' },
+    ]);
+  });
+
+  it('does not exempt id-shaped credential values at non-identity paths', () => {
+    expect(findHostedCredentialLeaks({ note: 'bot_hbt_x' })).toEqual([
       { path: '$.note', kind: 'credential-value' },
     ]);
-    expect(findHostedCredentialLeaks({ message: 'bot_x_yhbt' }, allowJobId)).toEqual([
+    expect(findHostedCredentialLeaks({ message: 'bot_x_yhbt' })).toEqual([
       { path: '$.message', kind: 'credential-value' },
     ]);
   });
 
   it('catches hbt markers inside key names, not only the exact hbt key', () => {
-    expect(findHostedCredentialLeaks({ hbtToken: 'opaque-secret' }, allowJobId)).toEqual([
+    expect(findHostedCredentialLeaks({ hbtToken: 'opaque-secret' })).toEqual([
       { path: '$.hbtToken', kind: 'credential-key' },
     ]);
-  });
-
-  it('masks only exact occurrences of the trusted id, even embedded in text', () => {
-    const message = `job ${COLLISION_ID} finished`;
-    expect(findHostedCredentialLeaks({ message }, allowJobId)).toEqual([]);
-    // 与可信 ID 不同、但同样含 hbt 的拼接串不被中和。
-    expect(findHostedCredentialLeaks({ message: 'bot_x_y' + 'hbt' }, allowJobId)).toHaveLength(1);
-  });
-
-  it('does not let masking bridge surrounding letters into a new hbt marker', () => {
-    // 用一个本身不含 hbt 的可信 id：空串删除会把边界的 h / bt 拼成原本不存在
-    // 的 `hbt`；占位符替换保留分隔，不应误报。
-    const benignId = 'bot_abc123_xyz';
-    const bridged = `h${benignId}bt`;
-    expect(bridged).not.toContain('hbt');
-    expect(findHostedCredentialLeaks({ note: bridged }, { allowedIdentifiers: [benignId] })).toEqual([]);
   });
 
   it('never flags non-secret hosted identity or credentialRef path fields', () => {
@@ -90,29 +111,20 @@ describe('hosted credential leak detector', () => {
       hostedPlatformUrl: 'https://platform.example.com',
       credentialRef: '/private/hosted-creds/cli_tsp.json',
     };
-    expect(findHostedCredentialLeaks(projection, allowJobId)).toEqual([]);
+    expect(findHostedCredentialLeaks(projection)).toEqual([]);
   });
 
   it('catches the canonical hbt credential field at any nesting depth', () => {
     const realisticToken = `hbt_hosted_contract_${'a'.repeat(40)}`;
-    const leaks = findHostedCredentialLeaks(
-      {
-        version: 1,
-        jobs: [
-          {
-            snapshot: { id: 'bot_1' },
-            bot: {
-              larkTransport: {
-                mode: 'hosted',
-                hostedBotId: 'hb_dashboard',
-                hbt: realisticToken,
-              },
-            },
-          },
-        ],
-      },
-      allowJobId,
-    );
+    const leaks = findHostedCredentialLeaks({
+      version: 1,
+      jobs: [
+        {
+          snapshot: { id: 'bot_1' },
+          bot: { larkTransport: { mode: 'hosted', hostedBotId: 'hb_dashboard', hbt: realisticToken } },
+        },
+      ],
+    });
     expect(leaks).toHaveLength(1);
     expect(leaks[0]).toMatchObject({ kind: 'credential-key' });
     expect(leaks[0]?.path).toContain('hbt');
@@ -120,14 +132,15 @@ describe('hosted credential leak detector', () => {
 
   it('catches an hbt-prefixed token value even when stored under a neutral key', () => {
     const token = `hbt_hosted_contract_${'a'.repeat(40)}`;
-    const leaks = findHostedCredentialLeaks({ nested: { note: token } }, allowJobId);
-    expect(leaks).toEqual([{ path: '$.nested.note', kind: 'credential-value' }]);
+    expect(findHostedCredentialLeaks({ nested: { note: token } })).toEqual([
+      { path: '$.nested.note', kind: 'credential-value' },
+    ]);
   });
 
   it.each(['hbt-dashboard', 'hbt-canary', 'hbt-runtime-canary', 'hbt_cli_canary', 'hbt'])(
     'catches the suite canary token value %s as a standalone value',
     canary => {
-      expect(findHostedCredentialLeaks({ token: canary }, allowJobId)).toEqual([
+      expect(findHostedCredentialLeaks({ token: canary })).toEqual([
         { path: '$.token', kind: 'credential-value' },
       ]);
     },
@@ -138,16 +151,14 @@ describe('hosted credential leak detector', () => {
     ['short hyphen token', 'hbt-old'],
     ['bare marker', 'hbt'],
   ])('catches the short token %s even without the long contract suffix', (_label, token) => {
-    // normalizeHostedCredential only requires a non-empty whitespace-free value;
-    // the old raw substring assertion caught these too.
-    expect(findHostedCredentialLeaks({ note: token }, allowJobId)).toEqual([
+    expect(findHostedCredentialLeaks({ note: token })).toEqual([
       { path: '$.note', kind: 'credential-value' },
     ]);
   });
 
   it('catches an hbt token embedded inside surrounding error/debug text', () => {
     const text = `prefix hbt_hosted_contract_${'a'.repeat(40)} suffix`;
-    expect(findHostedCredentialLeaks({ error: text }, allowJobId)).toEqual([
+    expect(findHostedCredentialLeaks({ error: text })).toEqual([
       { path: '$.error', kind: 'credential-value' },
     ]);
   });
@@ -158,12 +169,15 @@ describe('hosted credential leak detector', () => {
     ]);
   });
 
-  it('stays clean across many ids generated with the production id shape when each is trusted', () => {
-    // 生产 ID 形如 `bot_${base36 随机段}_${base36 时间段}`（bot-onboarding.ts）。
-    // 调用方把当前 job 的真实 id 作为可信 ID 传入后，无论随机段是否含 hbt 都放行。
+  it('stays clean across many production-shaped ids placed at snapshot.id', () => {
     for (let i = 0; i < 2000; i += 1) {
       const id = `bot_${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`;
-      expect(findHostedCredentialLeaks({ id }, { allowedIdentifiers: [id] })).toEqual([]);
+      expect(findHostedCredentialLeaks(realisticDraft(id))).toEqual([]);
     }
+  });
+
+  it('honors an empty trusted-path list by scanning the id field too', () => {
+    expect(findHostedCredentialLeaks({ jobs: [{ snapshot: { id: COLLISION_ID } }] }, { trustedIdentifierPaths: [] }))
+      .toHaveLength(1);
   });
 });
