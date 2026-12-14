@@ -11803,8 +11803,8 @@ async function cmdTopNotice(rest: string[]): Promise<void> {
 }
 
 /**
- * `sandboxWithholdBotSecret`: the sandbox cannot read this bot's send-cred, so
- * history / quoted go to the host through the session outbox (see
+ * Hosted panes and `sandboxWithholdBotSecret` cannot use a direct bot credential,
+ * so history / quoted go to the host through the session outbox (see
  * cli/relay-session-tool.ts). `protectedResults` also selects the host reader so
  * exact human grants are rebuilt there; its read-only index remains the direct
  * fail-closed fallback. Returns only for a host re-exec or an unserved relay.
@@ -11828,8 +11828,8 @@ async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest
     if (hostedCredential) throw new Error('托管凭据不可用：当前沙箱缺少认证宿主 relay');
     return;
   }
-  // Only a watcher that serves session tools advertises it (credential-only
-  // relays and bots without the flag never do).
+  // Only a watcher that serves session tools advertises it. Hosted panes must
+  // use that reader; ordinary direct panes keep their existing credential path.
   if (!existsSync(join(relayDir, RELAY_SESSION_TOOLS_MARKER))) {
     if (hostedCredential) throw new Error('托管凭据不可用：当前宿主 relay 不支持 history/quoted');
     return;
