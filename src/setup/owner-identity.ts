@@ -14,6 +14,7 @@
  * same lockout while every existing onboarding regression test remains green.
  */
 import { type Brand } from '../im/lark/lark-runtime-hosts.js';
+import type { LarkClientAssertionConfig } from '../im/lark/client-assertion.js';
 import {
   createLarkRequestExecutor,
   type LarkRequestTransportOptions,
@@ -53,6 +54,7 @@ function larkErrorCode(err: unknown): number | undefined {
 
 export interface OwnerIdentityRequestOptions extends LarkRequestTransportOptions {
   openApiBaseUrl?: string;
+  clientAssertion?: LarkClientAssertionConfig;
 }
 
 function ownerRequestOptions(
@@ -127,7 +129,7 @@ export async function detectUnusableOwnerEntries(
   openApiBaseUrlOrOptions?: string | OwnerIdentityRequestOptions,
 ): Promise<string[]> {
   const options = ownerRequestOptions(openApiBaseUrlOrOptions);
-  if (!appSecret && options.larkTransport?.mode !== 'hosted') return [];
+  if (!appSecret && !options.clientAssertion && options.larkTransport?.mode !== 'hosted') return [];
   let client: any;
   try {
     const executor = createLarkRequestExecutor({ appId, appSecret, brand, ...options });

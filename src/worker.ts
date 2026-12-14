@@ -548,6 +548,7 @@ import {
 } from './bot-registry.js';
 import { resolveBoundLarkUserCredential } from './core/lark-tool-platform-credential.js';
 import { resolveUserToken } from './utils/user-token.js';
+import { syncClientAssertionApp } from './im/lark/lark-auth.js';
 import { normalizeBrand } from './im/lark/lark-hosts.js';
 import { protectedSessionToolRelayOptions } from './services/protected-session-tool-read.js';
 import { HIDE_LOCAL_ADDRESSES_ENV, hideLocalAddressesEnvValue } from './im/lark/local-address-switch.js';
@@ -31185,6 +31186,7 @@ let screenshotDisplayGeneration = 0;
 let larkAppIdForUpload = '';
 let larkAppSecretForUpload = '';
 let larkHostedForUpload = false;
+let larkClientAssertionForUpload: import('./im/lark/client-assertion.js').LarkClientAssertionConfig | undefined;
 let larkBrandForUpload: 'feishu' | 'lark' = 'feishu';
 let larkOpenApiBaseUrlForUpload: string | undefined;
 let apiOnlyForUpload = false;
@@ -31274,7 +31276,8 @@ async function captureAndUpload(): Promise<void> {
   if (displayMode !== 'screenshot') { logScreenshotSkip(`displayMode=${displayMode}`); return; }
   if (awaitingFirstPrompt)          { logScreenshotSkip('awaitingFirstPrompt'); return; }
   if (apiOnlyForUpload)             { logScreenshotSkip('no Feishu transport (apiOnly bot or HTTP virtual session)'); return; }
-  if (!larkAppIdForUpload || (!larkHostedForUpload && !larkAppSecretForUpload)) { logScreenshotSkip('lark credentials missing'); return; }
+  const assertionForUpload = typeof larkClientAssertionForUpload !== 'undefined' ? larkClientAssertionForUpload : undefined;
+  if (!larkAppIdForUpload || (!larkHostedForUpload && !larkAppSecretForUpload && !assertionForUpload)) { logScreenshotSkip('lark credentials missing'); return; }
   if (screenshotCaptureInFlight)    { logScreenshotSkip('capture/upload already in flight'); return; }
 
   // Bind the frame's FULL identity before the first await: capture revision,
@@ -31375,7 +31378,9 @@ async function captureAndUpload(): Promise<void> {
 
     let imageKey: string;
     try {
-      imageKey = await uploadImageBuffer(larkAppIdForUpload, larkAppSecretForUpload, png, larkBrandForUpload, larkOpenApiBaseUrlForUpload, larkHostedForUpload);
+      imageKey = assertionForUpload
+        ? await uploadImageBuffer(larkAppIdForUpload, larkAppSecretForUpload, png, larkBrandForUpload, larkOpenApiBaseUrlForUpload, larkHostedForUpload, assertionForUpload)
+        : await uploadImageBuffer(larkAppIdForUpload, larkAppSecretForUpload, png, larkBrandForUpload, larkOpenApiBaseUrlForUpload, larkHostedForUpload);
     } catch (err: any) {
       // Restore only our own key so the next regular tick retries this
       // unchanged frame; a newer reset/identity stands.
@@ -48360,6 +48365,8 @@ async function spawnCliBody(
       // running Linux mask and leave a readable temp sibling in BOT_HOME.
       writeWorkerSendCred(process.env.SESSION_DATA_DIR, {
         larkAppId: cfg.larkAppId, larkAppSecret: cfg.larkAppSecret, larkHosted: cfg.larkHosted,
+        ...(cfg.larkClientAssertion ? { clientAssertion: cfg.larkClientAssertion } : {}),
+        ...(cfg.openApiBaseUrl ? { openApiBaseUrl: cfg.openApiBaseUrl } : {}),
         brand: cfg.brand, apiOnly: cfg.apiOnly, feedback: cfg.feedback,
       });
     } catch (e) {
@@ -61245,7 +61252,9 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       // Capture credentials for direct image upload from worker
       larkAppIdForUpload = msg.larkAppId;
       larkHostedForUpload = msg.larkHosted === true;
-      larkAppSecretForUpload = larkHostedForUpload ? '' : msg.larkAppSecret;
+      larkClientAssertionForUpload = larkHostedForUpload ? undefined : msg.larkClientAssertion;
+      larkAppSecretForUpload = (larkHostedForUpload || larkClientAssertionForUpload) ? '' : msg.larkAppSecret;
+      syncClientAssertionApp(msg.larkAppId, larkClientAssertionForUpload);
       // Core-only (apiOnly) bots have no Feishu transport — the worker uploads
       // screenshots via its OWN client (utils/lark-upload), bypassing the daemon's
       // bot-level assertLarkTransport gate, so the capability must ride the init

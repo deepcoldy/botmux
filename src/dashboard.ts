@@ -9732,6 +9732,9 @@ const server = createServer(async (req, res) => {
         // 标签属于 owner 个人的收件箱，授权归属写明本人。
         bot.ownerOpenId,
         bot.openApiBaseUrl,
+        // Standalone Dashboard has no startup bot registry sync; pass the
+        // keyless assertion explicitly so empty appSecret is not misread as hosted.
+        bot.clientAssertion,
       );
       return jsonRes(res, 200, { ok: true, larkAppId: bot.larkAppId, authUrl });
     }
