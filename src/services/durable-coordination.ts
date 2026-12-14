@@ -72,6 +72,19 @@ export type WriteSessionResult =
   | { kind: 'conflict'; current?: DurableSessionRecord }
   | { kind: 'stale_lease' };
 
+export interface DeleteSessionInput {
+  /** lease.sessionKey 必须与目标 sessionKey 相同。 */
+  lease: SessionLease;
+  /** 仅当存储当前 revision 精确匹配时才删除，防止误删并发恢复/复活的新记录。 */
+  expectedRevision: number;
+}
+
+export type DeleteSessionResult =
+  | { kind: 'deleted' }
+  | { kind: 'not_found' }
+  | { kind: 'conflict'; current?: DurableSessionRecord }
+  | { kind: 'stale_lease' };
+
 /**
  * 与 canonical Session 分表保存的内部共享状态。
  *
@@ -411,6 +424,12 @@ export interface DurableSessionStateStore {
     nextSessionKey?: string;
   }>;
   writeSession(input: WriteSessionInput): Promise<WriteSessionResult>;
+  /**
+   * 按租约与 revision CAS 安全删除 canonical Session 记录；可选以兼容旧 provider。
+   * 实现必须保证同一 sessionKey 删除后重建时不会复用历史 revision（revision 单调递增），
+   * 以防止过期 GC 持有旧 expectedRevision 误删新 incarnation（ABA）。
+   */
+  deleteSession?(input: DeleteSessionInput): Promise<DeleteSessionResult>;
 }
 
 /**

@@ -476,17 +476,23 @@ describe('durable cluster observability and readiness probe', () => {
       totalMemoryLimitBytes: 1_024_000_000,
       memoryUtilizationRatio: 0.5,
     });
-    expect(overview.sessions).toEqual({
+    expect(overview.sessions).toMatchObject({
       supported: true,
       total: 3,
       active: 2,
       closed: 1,
       quarantined: 1,
+      totalRows: 4,
       byApp: [
         { larkAppId: 'cli_app_a', total: 2, active: 1, closed: 1 },
         { larkAppId: 'cli_app_b', total: 1, active: 1, closed: 0 },
       ],
       truncated: false,
+      capacity: {
+        totalRows: 4,
+        limit: 10_240,
+        alertLevel: 'ok',
+      },
     });
     expect(overview.schedules).toMatchObject({
       supported: true,
@@ -778,14 +784,21 @@ describe('durable cluster observability and readiness probe', () => {
     await writeRawSession(store, 'wrong-routing-key', validProj.value);
 
     const summary = await summarizeDurableSessions(store);
-    expect(summary).toEqual({
+    expect(summary).toMatchObject({
       supported: true,
       total: 0,
       active: 0,
       closed: 0,
-      quarantined: 2, // forged primary + key-mismatched primary; shadow skipped cleanly!
+      quarantined: 2, // forged primary + key-mismatched primary; shadow counted separately as residualShadow!
+      residualShadow: 1,
+      totalRows: 3,
       byApp: [],
       truncated: false,
+      capacity: {
+        totalRows: 3,
+        limit: 10_240,
+        alertLevel: 'ok',
+      },
     });
     await store.close();
   });

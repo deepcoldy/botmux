@@ -13,6 +13,7 @@ export const DURABLE_COORDINATION_PROVIDER_METHODS = [
   'readSession',
   'listSessions',
   'writeSession',
+  'deleteSession',
   'readAuxiliaryState',
   'listAuxiliaryStates',
   'writeAuxiliaryState',
@@ -279,6 +280,13 @@ export function validateDurableCoordinationProviderResult(
         : item.kind === 'conflict'
           ? item.current === undefined || sessionRecord(item.current)
           : true);
+      break;
+    }
+    case 'deleteSession': {
+      const item = oneOfKinds(value, ['deleted', 'not_found', 'conflict', 'stale_lease']);
+      valid = !!item && (item.kind === 'conflict'
+        ? item.current === undefined || sessionRecord(item.current)
+        : true);
       break;
     }
     case 'readAuxiliaryState':
