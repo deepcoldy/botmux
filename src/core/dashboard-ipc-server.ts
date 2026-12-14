@@ -10752,7 +10752,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/duty-publication', async (req, res, p
   }
 });
 
-ipcRoute('POST', '/api/sessions/:sessionId/private-guidance', async (req, res, params) => {
+const handleGuidanceIpc: Handler = async (req, res, params) => {
   if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { error: 'trusted_host_required' });
   const session = findOwnedSessionRecord(params.sessionId);
   if (!session || session.larkAppId !== cachedLarkAppId) return jsonRes(res, 404, { error: 'unknown_session' });
@@ -10763,7 +10763,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/private-guidance', async (req, res, p
     const view = await handlePrivateGuidance(session, body, body?.operatorUnionId);
     return jsonRes(res, 200, view);
   } catch (err) { return jsonRes(res, 400, { error: ipcErrorText(err) }); }
-});
+};
+ipcRoute('POST', '/api/sessions/:sessionId/private-guidance', handleGuidanceIpc);
+ipcRoute('POST', '/api/sessions/:sessionId/private-guidance-v2', handleGuidanceIpc);
 
 ipcRoute('GET', '/api/sessions/:sessionId/history', (req, res, params) =>
   handleSessionHistoryGet(req, res, params.sessionId, sessionHistoryRouteDeps),
