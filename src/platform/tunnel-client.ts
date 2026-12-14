@@ -384,6 +384,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
       webhookIdentityV1: true,
       webhookToolCredentialV1: true,
       hostedLarkV1: true,
+      turnProofV1: true,
       name: opts.binding.name || hostname(),
       botmuxVersion: opts.getVersion(),
       dashboardToken: opts.getDashboardToken() || '',
