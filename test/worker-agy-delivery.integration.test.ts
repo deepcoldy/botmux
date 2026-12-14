@@ -373,10 +373,10 @@ describe('worker delayed activation and interrupted Antigravity delivery', () =>
   it('settles a cold first input whose history display is truncated above 8 KiB without submit_unconfirmed', async () => {
     const worker = startWorker('truncated-long');
     await waitFor(() => consumedReceipts(worker.messages).some(m => m.turnId === 'om_initial'), worker.logs, 30_000);
-    await waitFor(() => worker.logs.join('').includes('Deferred recheck found submit'), worker.logs, 20_000);
-    // The ordinary warning chain must consume the adapter's owned deferred
-    // proof, not a queued-activation observer's independent transcript proof.
-    await new Promise(resolve => setTimeout(resolve, 100));
+    // The pane-private history's truncated head (8 KiB + `…`) confirms the
+    // write in-band: no deferred warning chain is armed at all.
+    await new Promise(resolve => setTimeout(resolve, 500));
+    expect(worker.logs.join('')).not.toContain('submit not confirmed after retries');
     expect(worker.messages.filter(m => m.type === 'user_notify')).toEqual([]);
     expect(worker.input().match(/ACTIVATION_UNIQUE_MARKER/g)).toHaveLength(1);
     const history = readFileSync(worker.historyPath, 'utf8');

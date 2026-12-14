@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { AntigravitySubmitLedger, type AntigravitySubmitBaseline } from '../src/services/antigravity-submit-ledger.js';
+import { hashAntigravitySubmittedTextWeak } from '../src/services/antigravity-transcript.js';
 
 let brain: string;
 beforeEach(() => { brain = mkdtempSync(join(tmpdir(), 'agy-ledger-')); });
@@ -25,6 +26,15 @@ function seed(path: string, body: string): void {
 
 function baselineOf(cid: string, path: string): AntigravitySubmitBaseline {
   return { conversationId: cid, transcriptPath: path, transcriptSize: statSync(path).size, transcriptCreatedAfter: false };
+}
+
+function applySettledCapacityPressure(ledger: AntigravitySubmitLedger, cid: string): void {
+  // Comfortably exceed the bounded ledger without coupling the assertion to a
+  // particular capacity value. Every unrelated entry is safely settleable.
+  for (let i = 0; i < 600; i++) {
+    const entry = ledger.register(sha(`unrelated-${i}`), baselineOf(cid, fullPath(cid)));
+    ledger.settle(entry);
+  }
 }
 
 describe('Antigravity submit ledger', () => {
@@ -95,5 +105,101 @@ describe('Antigravity submit ledger', () => {
     expect(ledger.tryClaim(entry, cid)).toBe(false);
     appendFileSync(fullPath(cid), line.slice(20));
     expect(ledger.tryClaim(entry, cid)).toBe(true);
+  });
+
+  it('uses Co-weak evidence only with the exact envelope identity', () => {
+    const cid = randomUUID();
+    seed(fullPath(cid), record(1, 'old'));
+    const ledger = new AntigravitySubmitLedger(brain);
+    const envelope = (id: string, payload: string) => `<message_location message_id="${id}" placement="thread" />\n${payload}`;
+    const submitted = envelope('om_A', '正文');
+    const entry = ledger.register(sha(submitted), baselineOf(cid, fullPath(cid)), {
+      weakSha: hashAntigravitySubmittedTextWeak(submitted), messageLocationId: 'om_A',
+    });
+    appendFileSync(fullPath(cid), record(2, envelope('om_B', '正文')));
+    expect(ledger.tryClaim(entry, cid)).toBe(false);
+    appendFileSync(fullPath(cid), record(3, envelope('om_A', '正文')));
+    expect(ledger.tryClaim(entry, cid)).toBe(true);
+    expect(entry.claim?.kind).toBe('weak');
+  });
+
+  it('fails closed when multiple live candidates share a weak identity', () => {
+    const cid = randomUUID();
+    seed(fullPath(cid), record(1, 'old'));
+    const ledger = new AntigravitySubmitLedger(brain);
+    const envelope = (id: string, payload: string) => `<message_location message_id="${id}" placement="thread" />\n${payload}`;
+    const a = envelope('om_A', '正文');
+    const b = envelope('om_A', '正文');
+    const first = ledger.register(sha(a), baselineOf(cid, fullPath(cid)), {
+      weakSha: hashAntigravitySubmittedTextWeak(a), messageLocationId: 'om_A',
+    });
+    const second = ledger.register(sha(b), baselineOf(cid, fullPath(cid)), {
+      weakSha: hashAntigravitySubmittedTextWeak(b), messageLocationId: 'om_A',
+    });
+    expect(first.weakSha).toBe(second.weakSha);
+    appendFileSync(fullPath(cid), record(2, envelope('om_A', '正文')));
+    expect(ledger.tryClaim(first, cid)).toBe(false);
+    expect(ledger.tryClaim(second, cid)).toBe(false);
+  });
+
+  it('reserves a raw-exact record for its raw candidate before weak claims', () => {
+    const cid = randomUUID();
+    seed(fullPath(cid), record(1, 'old'));
+    const ledger = new AntigravitySubmitLedger(brain);
+    const envelope = (payload: string) => `<message_location message_id="om_same" placement="thread" />\n${payload}`;
+    const a = envelope('正文');
+    const b = envelope('正文');
+    const weak = ledger.register(sha(a), baselineOf(cid, fullPath(cid)), {
+      weakSha: hashAntigravitySubmittedTextWeak(a), messageLocationId: 'om_same',
+    });
+    const raw = ledger.register(sha(b), baselineOf(cid, fullPath(cid)), {
+      weakSha: hashAntigravitySubmittedTextWeak(b), messageLocationId: 'om_same',
+    });
+    appendFileSync(fullPath(cid), record(2, b));
+    expect(ledger.tryClaim(weak, cid)).toBe(false);
+    expect(ledger.tryClaim(raw, cid)).toBe(true);
+    expect(raw.claim?.kind).toBe('raw');
+    expect(ledger.tryClaim(weak, cid)).toBe(false);
+  });
+
+  it('retains a settled raw competitor when capacity pressure prunes the ledger', () => {
+    const cid = randomUUID();
+    seed(fullPath(cid), record(1, 'old'));
+    const ledger = new AntigravitySubmitLedger(brain);
+    const envelope = (payload: string) => `<message_location message_id="om_same" placement="thread" />\n${payload}`;
+    const a = envelope('正文');
+    const b = envelope('正文');
+    const weak = ledger.register(sha(a), baselineOf(cid, fullPath(cid)), {
+      weakSha: hashAntigravitySubmittedTextWeak(a), messageLocationId: 'om_same',
+    });
+    const raw = ledger.register(sha(b), baselineOf(cid, fullPath(cid)), {
+      weakSha: hashAntigravitySubmittedTextWeak(b), messageLocationId: 'om_same',
+    });
+    appendFileSync(fullPath(cid), record(2, b));
+    expect(ledger.tryClaim(weak, cid)).toBe(false);
+    ledger.settle(raw);
+    applySettledCapacityPressure(ledger, cid);
+    expect(ledger.tryClaim(weak, cid)).toBe(false);
+  });
+
+  it('retains a settled weak competitor when capacity pressure prunes the ledger', () => {
+    const cid = randomUUID();
+    seed(fullPath(cid), record(1, 'old'));
+    const ledger = new AntigravitySubmitLedger(brain);
+    const envelope = (payload: string) => `<message_location message_id="om_same" placement="thread" />\n${payload}`;
+    const a = envelope('正文');
+    const b = envelope('正文');
+    const first = ledger.register(sha(a), baselineOf(cid, fullPath(cid)), {
+      weakSha: hashAntigravitySubmittedTextWeak(a), messageLocationId: 'om_same',
+    });
+    const second = ledger.register(sha(b), baselineOf(cid, fullPath(cid)), {
+      weakSha: hashAntigravitySubmittedTextWeak(b), messageLocationId: 'om_same',
+    });
+    expect(first.weakSha).toBe(second.weakSha);
+    appendFileSync(fullPath(cid), record(2, envelope('正文')));
+    expect(ledger.tryClaim(first, cid)).toBe(false);
+    ledger.settle(second);
+    applySettledCapacityPressure(ledger, cid);
+    expect(ledger.tryClaim(first, cid)).toBe(false);
   });
 });

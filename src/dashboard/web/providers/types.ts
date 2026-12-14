@@ -40,7 +40,7 @@ export interface ProviderDeploymentCapabilities {
 export type CardBehaviorField =
   | 'replyCardMode' | 'disableStreamingCard' | 'silentTurnReactions' | 'receivedReactionEmoji' | 'doneReactionEmoji' | 'suppressResumeSuccessNotice' | 'hideClosedCardWorkingDir' | 'hideClosedCardResumeCommand' | 'goalStatusCard'
   | 'cotEnabled' | 'replyCardShowTools' | 'replyCardNativeCot' | 'pinStreamingCard'
-  | 'replyFooterEnabled' | 'replyFooterBrand' | 'replyFooterModel' | 'replyFooterEffortSource' | 'replyFooterUsage'
+  | 'replyFooterEnabled' | 'replyFooterBrand' | 'replyFooterConsole' | 'replyFooterModel' | 'replyFooterEffortSource' | 'replyFooterUsage'
   | 'replyFooterRecipients' | 'replyFooterVoice' | 'showReplyTiming' | 'usageDisplay'
   | 'writableTerminalLinkInCard' | 'replyCardActions' | 'privateCard' | 'taskProgressInCard';
 
