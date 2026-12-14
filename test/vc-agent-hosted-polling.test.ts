@@ -88,4 +88,3 @@ it('passes numeric seconds through and converts millisecond values', () => {
   expect(normalizeVcEventsTimeSeconds('1700000000000')).toBe('1700000000');
   expect(() => normalizeVcEventsTimeSeconds('not-a-time')).toThrow(/invalid VC events time/);
 });
-

@@ -9,7 +9,7 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { writeAndFlush } from './stdout-flush.js';
 import {
   RIFF_HOST_BINDING_ENV, RIFF_HOST_MAX_BYTES, LOCAL_HOST_TOOLS_BINDING_FILE, LOCAL_HOST_TOOLS_SOCKET_PREFIX,
-  riffHostFileArguments,
+  allowsLocalHostedHostToolRelay, riffHostFileArguments,
   type RiffHostBinding, type RiffHostRequest, type RiffHostResult,
 } from '../services/riff-host-tools.js';
 import { RIFF_HOST_UNREACHABLE_HINT } from '../services/riff-host-hint.js';
@@ -28,11 +28,8 @@ export function localHostedHostToolDisposition(argv: string[], env: NodeJS.Proce
   if (!isLocalHostedHostTools(env)) return 'local';
   const command = argv[0] ?? '';
   if (['send', 'dispatch', 'history', 'quoted'].includes(command)) return 'local';
-  if (['tabs', 'top-notice', 'card', 'report'].includes(command)) return 'relay';
-  if (command === 'bots') return argv[1] === 'list' ? 'relay' : 'reject';
-  if (command === 'chat') return ['create', 'members'].includes(argv[1] ?? '') ? 'relay' : 'reject';
-  if (command === 'workflow') return ['list', 'show', 'run'].includes(argv[1] ?? '') ? 'relay' : 'reject';
-  if (command === 'create-group' || command === 'riff-host-bind') return 'reject';
+  if (allowsLocalHostedHostToolRelay(argv)) return 'relay';
+  if (['bots', 'chat', 'workflow', 'create-group', 'riff-host-bind'].includes(command)) return 'reject';
   if (command === 'vc-agent') return ['speak', 'tat-gate', 'poll'].includes(argv[1] ?? '') ? 'reject' : 'local';
   return 'local';
 }

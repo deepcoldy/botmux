@@ -37,7 +37,10 @@ export function createLocalHostedHostToolServer(tools: RiffHostTools, options: L
     if (!serving) return;
     const authority = options.authority();
     const turnId = authority.turnId ?? options.initialTurnId;
-    if (!turnId) throw new Error('riff_host_turn_unavailable');
+    // Empty topics and idle restores have no active turn yet. Keep the send
+    // relay/socket lifecycle independent; the existing turn-admission hooks
+    // call refresh again before the first hosted host-tool invocation.
+    if (!turnId) return;
     const attempt = authority.dispatchAttempt;
     const key = `${turnId}\0${attempt ?? ''}`;
     if (boundKey === key) return;
@@ -53,7 +56,7 @@ export function createLocalHostedHostToolServer(tools: RiffHostTools, options: L
     const binding: RiffHostBinding = {
       ...tools.bind(`http://127.0.0.1${RIFF_HOST_TOOLS_ROUTE}`, {
         sessionId: options.sessionId, turnId, ...(attempt !== undefined ? { dispatchAttempt: attempt } : {}),
-        dataDir: options.dataDir, env, workingDir: options.workingDir,
+        dataDir: options.dataDir, env, workingDir: options.workingDir, surface: 'local-hosted',
         isCurrent: () => serving && options.isCurrent(turnId, attempt),
       }),
       socketPath,

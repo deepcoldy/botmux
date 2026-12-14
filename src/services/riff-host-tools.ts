@@ -36,6 +36,9 @@ export interface RiffHostResult {
 export interface RiffHostContext {
   sessionId: string; turnId: string; dispatchAttempt?: number;
   dataDir: string; env: NodeJS.ProcessEnv; cliPath?: string; workingDir?: string;
+  /** A local hosted sandbox gets only the explicitly reviewed relay subset,
+   * even when it bypasses the CLI and talks to the Unix socket directly. */
+  surface?: 'local-hosted';
   isCurrent: () => boolean;
 }
 
@@ -83,6 +86,17 @@ const SPECS: Record<string, { sub?: string[]; values?: string; bools?: string; f
 
 function words(value?: string): Set<string> { return new Set(value?.split(' ') ?? []); }
 
+/** Positive allowlist shared by the sandbox CLI and the host socket. Keep this
+ * separate from SPECS: SPECS is the much wider Riff capability surface. */
+export function allowsLocalHostedHostToolRelay(argv: string[]): boolean {
+  const command = argv[0] ?? '';
+  if (['tabs', 'top-notice', 'card', 'report'].includes(command)) return true;
+  if (command === 'bots') return argv[1] === 'list';
+  if (command === 'chat') return ['create', 'members'].includes(argv[1] ?? '');
+  if (command === 'workflow') return ['list', 'show', 'run'].includes(argv[1] ?? '');
+  return false;
+}
+
 /** Validate both before upload on the client and again at the host boundary. */
 export function riffHostFileArguments(argv: string[]): number[] {
   const nested = argv[0] === 'card' && argv[1] === 'stream';
@@ -115,7 +129,7 @@ export function riffHostFileArguments(argv: string[]): number[] {
   return paths;
 }
 
-export function parseRiffHostRequest(raw: unknown): RiffHostRequest {
+export function parseRiffHostRequest(raw: unknown, surface?: RiffHostContext['surface']): RiffHostRequest {
   const r = raw as RiffHostRequest;
   if (!r || typeof r !== 'object' || typeof r.operationId !== 'string' || !/^[a-zA-Z0-9_-]{8,100}$/.test(r.operationId)
     || !Array.isArray(r.argv) || r.argv.length > 150 || !r.argv.every(v => typeof v === 'string' && v.length < OUTPUT_LIMIT && !v.includes('\0'))
@@ -134,6 +148,9 @@ export function parseRiffHostRequest(raw: unknown): RiffHostRequest {
     used.add(index);
   }
   if (used.size !== (r.files?.length ?? 0)) throw new Error('riff_host_upload_unreferenced');
+  if (surface === 'local-hosted' && !allowsLocalHostedHostToolRelay(r.argv)) {
+    throw new Error(`hosted_sandbox_command_unsupported:${r.argv.slice(0, 2).join(' ')}`);
+  }
   return { operationId: r.operationId, argv: r.argv, stdin: r.stdin, files: r.files };
 }
 
@@ -145,7 +162,7 @@ function validateRiffHostSendRequest(request: RiffHostRequest): string | null {
 }
 
 export async function executeRiffHostTool(request: RiffHostRequest, ctx: RiffHostContext): Promise<RiffHostResult> {
-  parseRiffHostRequest(request);
+  parseRiffHostRequest(request, ctx.surface);
   const sendError = validateRiffHostSendRequest(request);
   if (sendError) throw new Error(sendError);
   if (!ctx.isCurrent()) throw new Error('riff_host_turn_stale');
@@ -306,7 +323,7 @@ export class RiffHostTools {
         req.setTimeout(15_000, () => req.destroy());
         let length = 0; const chunks: Buffer[] = [];
         for await (const chunk of req) { length += chunk.length; if (length > RIFF_HOST_MAX_BYTES) throw new Error('riff_host_request_too_large'); chunks.push(chunk); }
-        request = parseRiffHostRequest(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        request = parseRiffHostRequest(JSON.parse(Buffer.concat(chunks).toString('utf8')), ctx.surface);
         const sendError = validateRiffHostSendRequest(request);
         if (sendError) { json(400, { error: sendError }); return; }
         req.setTimeout(0);

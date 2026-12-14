@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startOutboxWatcher } from '../src/adapters/backend/sandbox.js';
+import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 import { createLocalHostedHostToolServer } from '../src/services/local-hosted-host-tools.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import {
   LOCAL_HOST_TOOLS_BINDING_FILE, RiffHostTools,
   riffHostFileArguments, type RiffHostBinding,
@@ -178,5 +180,105 @@ describe('local hosted Unix-socket transport', () => {
     expect(JSON.parse(readFileSync(bindingPath, 'utf8')).token).toBe(successorToken);
     successor.hostToolServer.onClose();
     expect(existsSync(bindingPath)).toBe(false);
+  });
+
+  it('enforces the relay-only surface on raw socket requests before execution or receipts', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'local-hosted-surface-'));
+    const outbox = join(root, 'outbox'), dataDir = join(root, 'data');
+    mkdirSync(outbox, { recursive: true, mode: 0o700 });
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    let executions = 0;
+    const tools = new RiffHostTools(async request => {
+      executions++;
+      return { exitCode: 0, stdout: JSON.stringify(request.argv), stderr: '' };
+    });
+    const local = createLocalHostedHostToolServer(tools, {
+      outbox, dataDir, sessionId: 'session-local', appId: 'cli_hosted', chatId: 'oc_session', workingDir: root,
+      env: {}, authority: () => ({ turnId: 'turn-current' }), isCurrent: () => true,
+    });
+    local.refresh();
+    const binding = JSON.parse(readFileSync(join(outbox, LOCAL_HOST_TOOLS_BINDING_FILE), 'utf8')) as RiffHostBinding;
+    const stop = startOutboxWatcher(outbox, {}, 'session-local', { hostToolServer: local.hostToolServer });
+    cleanups.push(stop);
+    for (let i = 0; i < 100 && !existsSync(local.hostToolServer.socketPath); i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+
+    const denied: string[][] = [
+      ['send', 'hello'], ['history'], ['quoted', 'om_message'],
+      ['schedule', 'add', 'every 1h', 'prompt'], ['schedule', 'list'],
+      ['auth', 'request', '--scope', 'im:message'], ['workflow', 'grant', 'example'],
+      ['workflow', 'start', 'example'], ['project', 'update'], ['board', 'list'],
+    ];
+    for (const [index, argv] of denied.entries()) {
+      await expect(callRiffHostTool(binding, { operationId: `denied-operation-${index}`, argv }))
+        .rejects.toThrow(`hosted_sandbox_command_unsupported:${argv.slice(0, 2).join(' ')}`);
+    }
+    expect(executions).toBe(0);
+    expect(readdirSync(join(dataDir, 'sessions', 'session-local', 'riff-host-operations'))).toEqual([]);
+
+    const allowed: string[][] = [
+      ['tabs', 'list'], ['top-notice', 'set'],
+      ['card', 'patch', '--message-id', 'om_card', '--card-json', '{}'],
+      ['card', 'stream', 'open', '--message-id', 'om_card', '--stream-id', 'cs_stream', '--element-id', 'progress'],
+      ['report', '--status', 'done'], ['bots', 'list'], ['chat', 'create'], ['chat', 'members'],
+      ['workflow', 'list'], ['workflow', 'show', 'example'], ['workflow', 'run', 'example'],
+    ];
+    for (const [index, argv] of allowed.entries()) {
+      const result = await callRiffHostTool(binding, { operationId: `allowed-operation-${index}`, argv });
+      expect(JSON.parse(result.stdout)).toEqual(argv);
+    }
+    expect(executions).toBe(allowed.length);
+  });
+
+  it('starts worker hosting without a turn and binds after the first adopted turn', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'local-hosted-idle-restore-'));
+    const outbox = join(root, 'outbox'), dataDir = join(root, 'data');
+    const bindingPath = join(outbox, LOCAL_HOST_TOOLS_BINDING_FILE);
+    mkdirSync(outbox, { recursive: true, mode: 0o700 });
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const tools = new RiffHostTools(async (_request, ctx) => ({
+      exitCode: 0, stdout: ctx.turnId, stderr: '',
+    }));
+    const backend = {};
+    const scope: Record<string, any> = {
+      backend, sessionId: 'session-local', effectiveBackendType: 'tmux', fatalWorkerErrorPending: false,
+      activeTurnAuthority: new ActiveTurnAuthority(), riffHostTools: tools, createLocalHostedHostToolServer,
+      config: { session: { dataDir } }, process: { env: { SESSION_DATA_DIR: dataDir } }, log: () => {},
+    };
+    const assemble = loadWorkerFunction<(
+      cfg: Record<string, unknown>, outbox: string, env: NodeJS.ProcessEnv,
+    ) => { hostToolServer?: ReturnType<typeof createLocalHostedHostToolServer>['hostToolServer'] }>(
+      'localHostedHostToolOptions', scope,
+    );
+
+    let hosted: ReturnType<typeof assemble> | undefined;
+    expect(() => {
+      hosted = assemble({
+        larkHosted: true, sessionId: 'session-local', larkAppId: 'cli_hosted', chatId: 'oc_session', workingDir: root,
+      }, outbox, {});
+    }).not.toThrow();
+    const stop = startOutboxWatcher(outbox, {}, 'session-local', { hostToolServer: hosted!.hostToolServer! });
+    cleanups.push(stop);
+    for (let i = 0; i < 100 && !existsSync(hosted!.hostToolServer!.socketPath); i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    expect(existsSync(hosted!.hostToolServer!.socketPath)).toBe(true);
+    expect(existsSync(bindingPath)).toBe(false);
+
+    scope.setCaptureIdentity = (turnId: string, attempt?: number) => {
+      scope.currentBotmuxTurnId = turnId;
+      scope.currentBotmuxDispatchAttempt = attempt;
+    };
+    scope.markerIdentityTurnId = () => undefined;
+    scope.refreshHostedHostToolsForActiveTurn = loadWorkerFunction('refreshHostedHostToolsForActiveTurn', scope);
+    const adopt = loadWorkerFunction<(parsed: { turnId: string; dispatchAttempt?: number }) => void>(
+      'adoptInitialActiveTurn', scope,
+    );
+    adopt({ turnId: 'turn-after-idle-restore', dispatchAttempt: 1 });
+
+    const binding = JSON.parse(readFileSync(bindingPath, 'utf8')) as RiffHostBinding;
+    const result = await callRiffHostTool(binding, { operationId: 'first-turn-operation', argv: ['tabs', 'list'] });
+    expect(result.stdout).toBe('turn-after-idle-restore');
   });
 });
