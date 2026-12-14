@@ -429,6 +429,13 @@ describe('parseTraexQuestionPage on real traecli 0.219.0 screens (issue #5253)',
       .toEqual({ kind: 'custom', text: '7 days' });
     expect(typeof traexQuestionAnswerFromAsk(single, answered([], { customAnswers: ['Type your answer'] })))
       .toBe('string');
+    // The "(optional)" placeholder variant the inline parser normalizes to an
+    // empty field must be refused at mapping time too, not after a paste.
+    expect(typeof traexQuestionAnswerFromAsk(single, answered([], { customAnswers: ['Type your answer (optional)'] })))
+      .toBe('string');
+    // A real answer that merely starts like the placeholder is still accepted.
+    expect(traexQuestionAnswerFromAsk(single, answered([], { customAnswers: ['Type your answer please'] })))
+      .toEqual({ kind: 'custom', text: 'Type your answer please' });
   });
 
   it('holds input on normalized display snapshots but reads cards only from exact screens', async () => {

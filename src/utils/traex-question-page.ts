@@ -574,7 +574,7 @@ export function traexQuestionAnswerFromAsk(page: TraexQuestionPage, result: AskR
     const text = sanitizeTraexQuestionNote(custom);
     if (!text) return 'empty custom answer';
     if (text === asyncQuestionPlaceholder(page)) return 'answer is indistinguishable from the native placeholder';
-    if (text === syncInlineQuestionPlaceholder(page)) return 'answer is indistinguishable from the native placeholder';
+    if (isSyncInlinePlaceholder(page, text)) return 'answer is indistinguishable from the native placeholder';
     return { kind: 'custom', text };
   }
   const real = page.options.filter(option => !option.other);
@@ -621,12 +621,14 @@ function asyncQuestionPlaceholder(page: TraexQuestionPage): string | undefined {
 
 /** 0.219 sync pages describe their own last row as "Type your answer." in the
  *  closed form; once focused the inline editor shows the same words without
- *  the dot as its placeholder. A custom answer equal to that is indistinguishable
- *  from an empty field in a plain capture, so callers must fail closed. */
-function syncInlineQuestionPlaceholder(page: TraexQuestionPage): string | undefined {
-  if (page.delivery === 'async') return undefined;
+ *  the dot as its placeholder, and some layouts add an "(optional)" suffix.
+ *  A custom answer equal to either placeholder is indistinguishable from an
+ *  empty field in a plain capture, so callers must fail closed. */
+function isSyncInlinePlaceholder(page: TraexQuestionPage, text: string): boolean {
+  if (page.delivery === 'async') return false;
   const last = page.options.at(-1);
-  return last?.other && last.description === OTHER_NEW_DESCRIPTION ? 'Type your answer' : undefined;
+  return !!last?.other && last.description === OTHER_NEW_DESCRIPTION
+    && OTHER_INLINE_PLACEHOLDER.test(text);
 }
 
 /**
