@@ -280,14 +280,23 @@ interface HistoryMatchScope {
   allowTruncatedHead?: boolean;
 }
 
-function historyDeltaContains(path: string, fromByte: number, content: string, scope: HistoryMatchScope = {}): boolean {
+/** `exact`: the full normalized display equals the submitted text.
+ *  `truncated`: only the 8 KiB head matches an agy-truncated display; that head
+ *  is not a unique fingerprint (two distinct long prompts can share it), so
+ *  callers must not treat it as sole attribution evidence outside the
+ *  serialization-safe in-band poll. */
+type HistoryDeltaMatch = 'exact' | 'truncated';
+
+function historyDeltaContains(
+  path: string, fromByte: number, content: string, scope: HistoryMatchScope = {},
+): HistoryDeltaMatch | null {
   const { conversationId } = scope;
   let size: number;
   try {
-    if (!existsSync(path)) return false;
+    if (!existsSync(path)) return null;
     size = statSync(path).size;
-  } catch { return false; }
-  if (size <= fromByte) return false;
+  } catch { return null; }
+  if (size <= fromByte) return null;
   const len = size - fromByte;
   const buf = Buffer.alloc(len);
   let fd: number | undefined;
@@ -300,7 +309,7 @@ function historyDeltaContains(path: string, fromByte: number, content: string, s
     fd = openSync(path, 'r');
     readSync(fd, buf, 0, len, fromByte);
   } catch {
-    return false;
+    return null;
   } finally {
     if (fd !== undefined) {
       try { closeSync(fd); } catch { /* fd already closed */ }
@@ -311,19 +320,20 @@ function historyDeltaContains(path: string, fromByte: number, content: string, s
   const truncatedHead = scope.allowTruncatedHead && Buffer.byteLength(trimmed, 'utf8') > HISTORY_DISPLAY_LIMIT_BYTES
     ? normalizeAntigravitySubmittedText(utf8PrefixWithin(trimmed, HISTORY_TRUNCATED_PREFIX_BYTES))
     : undefined;
+  let truncatedHit = false;
   for (const line of buf.toString('utf8').split('\n')) {
     if (!line.includes('"display"')) continue;
     let rec: any;
     try { rec = JSON.parse(line); } catch { continue; }
     if (typeof rec?.display !== 'string') continue;
     const display: string = rec.display;
-    if (historyMarker(display) === exact) return true;
+    if (historyMarker(display) === exact) return 'exact';
     if (truncatedHead === undefined || !isTruncatedHistoryDisplay(display)) continue;
     if (conversationId && typeof rec.conversationId === 'string' && rec.conversationId
       && rec.conversationId.toLowerCase() !== conversationId.toLowerCase()) continue;
-    if (normalizeAntigravitySubmittedText(display).startsWith(truncatedHead)) return true;
+    if (normalizeAntigravitySubmittedText(display).startsWith(truncatedHead)) truncatedHit = true;
   }
-  return false;
+  return truncatedHit ? 'truncated' : null;
 }
 
 /** A display agy cut at its byte limit: 8192 raw bytes (the last 1–3 of which
@@ -347,10 +357,10 @@ async function waitForHistoryAppend(
   // waits as the unscaled timeout.
   const polls = Math.max(1, Math.round(timeoutMs / HISTORY_POLL_MS));
   for (let i = 0; i < polls; i++) {
-    if (historyDeltaContains(path, fromByte, marker, scope)) return true;
+    if (historyDeltaContains(path, fromByte, marker, scope) !== null) return true;
     await delay(HISTORY_POLL_MS);
   }
-  return historyDeltaContains(path, fromByte, marker, scope);
+  return historyDeltaContains(path, fromByte, marker, scope) !== null;
 }
 
 /** Only the four native permission placeholders prove an empty composer.
@@ -1628,36 +1638,50 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           }
           return confirmedResult(proof.cliSessionId, true)!;
         }
-        let historyMatched = false;
+        let historyMatch: HistoryDeltaMatch | null = null;
         try {
-          historyMatched = historyDeltaContains(historyPath, baseByte, marker, historyScope);
+          historyMatch = historyDeltaContains(historyPath, baseByte, marker, historyScope);
         } catch {
           // An unreadable/replaced history file is not positive confirmation
           // evidence; the bounded busy grace keeps turn authority until a
           // later probe or recheck resolves it.
-          historyMatched = false;
+          historyMatch = null;
         }
-        if (!historyMatched) return false;
-        // Unattributed same-text history is NOT enough to lift the fragment
-        // fence: the shared history can hold a foreign window's record while
-        // THIS pane's composer still holds the fragment. The fence is lifted
-        // only by owned proof below (or by the fresh authoritative empty-
-        // composer screen at the top of the next writeInput).
-        if (pendingUnconfirmedSubmit?.seq === mySeq) pendingUnconfirmedSubmit = undefined;
-        // Do not re-arm the 10s post-confirm grace if isSessionBusy() already
-        // promoted this exact submit (the turn may have already finished) or if
-        // a newer submit/respawn superseded it.
-        const cliSessionId = mySeq === submitSeq && confirmedSubmitSeq !== mySeq
-          ? (confirmedSubmitSeq = mySeq, recordConfirmedSubmit(pty, livePreSize, transcriptCreatedAfterSubmit, undefined, livePrePath, lateLogBaseline))
-          : activeSessionId(pty);
-        if (cliSessionId) knownCliSessionId = cliSessionId;
-        const proofCid = cliSessionId ?? knownCliSessionId;
+        if (!historyMatch) return false;
+        const observedCid = activeSessionId(pty) ?? knownCliSessionId;
+        if (observedCid) knownCliSessionId = observedCid;
+        const proofCid = observedCid;
         if (proveOwned(proofCid)) {
           // Owned consumption proof for this write: clear its fence only when
           // the current fence still belongs to this write.
+          if (pendingUnconfirmedSubmit?.seq === mySeq) pendingUnconfirmedSubmit = undefined;
+          if (mySeq === submitSeq && confirmedSubmitSeq !== mySeq) {
+            confirmedSubmitSeq = mySeq;
+            recordConfirmedSubmit(pty, livePreSize, transcriptCreatedAfterSubmit, proofCid, livePrePath, lateLogBaseline);
+          }
           if (fragmentFenceWriteId === writeId) fragmentFenceWriteId = undefined;
           return confirmedResult(proofCid, true)!;
         }
+        // An 8 KiB truncated head is not a unique fingerprint: a later distinct
+        // input in the same private conversation can share it (large stable
+        // group-context/envelope prefix). Without this submit's own full-text
+        // USER_INPUT claim, a truncated-only hit must not acknowledge the
+        // write or suppress the unconfirmed warning — that would silently lose
+        // the swallowed message. Fail closed and leave the pending grace intact.
+        if (historyMatch === 'truncated') return false;
+        // Exact full-content match below keeps the legacy unattributed receipt
+        // behaviour. Do not re-arm the 10s post-confirm grace if isSessionBusy()
+        // already promoted this exact submit or a newer submit superseded it.
+        const cliSessionId = mySeq === submitSeq && confirmedSubmitSeq !== mySeq
+          ? (confirmedSubmitSeq = mySeq, recordConfirmedSubmit(pty, livePreSize, transcriptCreatedAfterSubmit, undefined, livePrePath, lateLogBaseline))
+          : observedCid;
+        if (cliSessionId) knownCliSessionId = cliSessionId;
+        // Unattributed exact history is NOT enough to lift the fragment fence:
+        // the shared history can hold a foreign window's record while THIS
+        // pane's composer still holds the fragment. The fence is lifted only by
+        // owned proof above (or by the fresh authoritative empty-composer
+        // screen at the top of the next writeInput).
+        if (pendingUnconfirmedSubmit?.seq === mySeq) pendingUnconfirmedSubmit = undefined;
         return confirmedResult(cliSessionId, false) ?? true;
       };
       // An unconfirmed Enter may have left the whole input in the composer.

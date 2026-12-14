@@ -583,7 +583,7 @@ describe('antigravity writeInput — truncated display in a pane-private history
     } as any);
     const history = join(stateDir, 'history.jsonl');
     writeFileSync(history, '');
-    return { adapter, history };
+    return { adapter, history, stateDir };
   }
 
   it('confirms a long input in-band from its truncated head', async () => {
@@ -633,5 +633,39 @@ describe('antigravity writeInput — truncated display in a pane-private history
       appendFileSync(history, historyLine(`${content.slice(0, 4_000)}…`));
     }), content);
     expect(result).toMatchObject({ submitted: false });
+  });
+
+  it('does not let a later same-conversation input sharing the 8 KiB head claim a dropped submit', async () => {
+    // Two distinct long prompts in ONE private history can share the first
+    // 8 KiB (large stable group-context/envelope prefix). A swallowed first
+    // submit must not be acknowledged from the successor's truncated line, or
+    // the unconfirmed warning is suppressed and the message is lost.
+    const { adapter, history, stateDir } = launchPrivate();
+    const cid = randomUUID();
+    adapter.isSessionBusy?.({ cliSessionId: cid } as any);
+    const sharedPrefix = `<botmux_routing>same large group context</botmux_routing>\n${'共同上下文内容'.repeat(400)}`;
+    const dropped = `${sharedPrefix}\n第一个独有问题：评估方案甲的风险AAA`;
+    const successor = `${sharedPrefix}\n第二个独有问题：评估方案乙的收益BBB`;
+    expect(Buffer.byteLength(dropped, 'utf8')).toBeGreaterThan(HISTORY_DISPLAY_BYTES);
+    expect(Buffer.from(dropped, 'utf8').subarray(0, HISTORY_DISPLAY_BYTES - 4))
+      .toEqual(Buffer.from(successor, 'utf8').subarray(0, HISTORY_DISPLAY_BYTES - 4));
+
+    // A's Enter is swallowed: its own line is never appended.
+    const a = await adapter.writeInput(makePty(() => {}), dropped);
+    expect(a).toMatchObject({ submitted: false });
+    // Later distinct input B is accepted in the same conversation.
+    appendFileSync(history, historyLine(truncatedDisplay(successor), cid));
+    expect((a as { recheck: () => unknown }).recheck()).toBe(false);
+
+    // Positive control: A's own full-text USER_INPUT proves A regardless of B's line.
+    const brainTranscript = join(stateDir, 'brain', cid, '.system_generated', 'logs', 'transcript_full.jsonl');
+    mkdirSync(join(brainTranscript, '..'), { recursive: true });
+    appendFileSync(brainTranscript, JSON.stringify({
+      type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE',
+      content: `<USER_REQUEST>\n${dropped}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>`,
+    }) + '\n');
+    expect(plain((a as { recheck: () => unknown }).recheck())).toEqual({
+      submitted: true, cliSessionId: cid, ownershipProven: true,
+    });
   });
 });
