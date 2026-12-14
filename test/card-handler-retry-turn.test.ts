@@ -110,6 +110,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
   withActiveSessionKeyLock: vi.fn(async (_m: any, _k: string, action: () => any) => action()),
   buildStreamingCardJson: vi.fn(),
   substituteCardControlFor: vi.fn(() => undefined),
+  streamingCardPresentationImageKey: vi.fn(() => undefined),
   silentIdleCardFlag: vi.fn(() => false),
   idleCardLabel: vi.fn(() => undefined),
   streamCardLabel: vi.fn(() => undefined),
@@ -435,6 +436,45 @@ describe('retry_turn — happy path', () => {
     } as any);
     await handleCardAction(actionData(TURN, null, 'retry_last_task'), depsWith(ds), LARK_APP_ID);
     expect(forkWorkerMock.mock.calls[0][1]).toMatchObject({ isFollowUp: true });
+  });
+
+  it('retry_last_task rebuilds Qoder image metadata from persisted lastAttachments on replay', async () => {
+    const image = { type: 'image' as const, path: '/tmp/retry-shot.png', name: 'retry-shot.png', resourceKey: 'img_retry' };
+    const ds = makeDs({
+      worker: null,
+      streamCardId: undefined,
+      lastCliInput: 'inspect this image',
+      lastUserPrompt: 'inspect this image',
+      lastCliInputTurnId: 'om_last',
+      usageLimit: { retryReady: true, retryAtMs: 0 },
+      sessionOverrides: { lastAttachments: [image] },
+    } as any);
+    await handleCardAction(actionData(TURN, null, 'retry_last_task'), depsWith(ds), LARK_APP_ID);
+    // The shared retryInput is handed to forkManualTurn (cold) / sendWorkerInput (live);
+    // attachments are the canonical source localImagesForSession falls back to.
+    expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+    const payload = forkWorkerMock.mock.calls[0][1] as any;
+    expect(payload.attachments).toEqual([image]);
+  });
+
+  it('retry_last_task preserves localImages-only follow-up paths when no attachments are stored', async () => {
+    // Production bundled raw-input follow-ups call rememberLastCliInput with
+    // only { content, localImages } and no attachments; the persisted
+    // lastLocalImages must survive and be replayed (the R2 P2 regression).
+    const ds = makeDs({
+      worker: null,
+      streamCardId: undefined,
+      lastCliInput: 'follow-up with image',
+      lastUserPrompt: 'follow-up with image',
+      lastCliInputTurnId: 'om_last',
+      usageLimit: { retryReady: true, retryAtMs: 0 },
+      sessionOverrides: { lastLocalImages: ['/tmp/local-only.png'] },
+    } as any);
+    await handleCardAction(actionData(TURN, null, 'retry_last_task'), depsWith(ds), LARK_APP_ID);
+    expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+    const payload = forkWorkerMock.mock.calls[0][1] as any;
+    expect(payload.localImages).toEqual(['/tmp/local-only.png']);
+    expect(payload.attachments).toBeUndefined();
   });
 
   it('strips clientUserMessageId so a resend cannot be deduped away', async () => {

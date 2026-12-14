@@ -3,6 +3,8 @@ import type { WorkerToDaemon } from '../src/types.js';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
 import { createKimiAdapter } from '../src/adapters/cli/kimi.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
+import { BridgeTurnQueue, CLI_QUEUE_HOLD_MAX_MS, makeFingerprint } from '../src/services/bridge-turn-queue.js';
+import type { TranscriptEvent } from '../src/services/claude-transcript.js';
 import { InputDeliveryEvidenceTracker } from '../src/services/input-delivery-evidence.js';
 import { createSubmitFailureChainController } from '../src/services/submit-failure-chain.js';
 import { combineSubmitCurrentFences, settleDeferredSubmitConfirmation } from '../src/services/submit-confirmation.js';
@@ -232,5 +234,79 @@ describe('worker submit confirmation with native program status', () => {
     expect(h.warnings()).toEqual([]);
     expect(h.recheck).not.toHaveBeenCalled();
     expect(h.chain.size()).toBe(0);
+  });
+});
+
+describe('Claude submit warning keeps type-ahead attribution', () => {
+  const prior = 'Run the first slow request';
+  const pending = 'status please';
+  const nativeUser = (uuid: string, content: string): TranscriptEvent => ({
+    type: 'user', uuid, timestamp: new Date(Date.now()).toISOString(), message: { role: 'user', content },
+  });
+  const nativeFinal = (uuid: string, text: string): TranscriptEvent => ({
+    type: 'assistant', uuid, message: { role: 'assistant', content: [{ type: 'text', text }], stop_reason: 'end_turn' },
+  });
+  const duration = (uuid: string): TranscriptEvent => ({ type: 'system', subtype: 'turn_duration', uuid });
+
+  function retainedInput() {
+    const h = harness();
+    const q = new BridgeTurnQueue();
+    q.mark('predecessor', makeFingerprint(prior), 0, prior);
+    q.ingest([nativeUser('prior-user', prior)]);
+    q.mark('delivery', makeFingerprint(pending), 0, pending);
+    Object.assign(h.scope, {
+      bridgeQueue: q,
+      structuredTurnsWithSubmitNotice: new Set(),
+      bridgeFingerprintScanLastMs: new Map(),
+      bridgeFingerprintLastFullScanMs: new Map(),
+      bridgeFingerprintLastAbstain: new Map(),
+      journalBridgeTurnClear: vi.fn(),
+    });
+    h.scope.dropFailedBridgeMark = vi.fn(loadWorkerFunction('dropFailedBridgeMark', h.scope));
+    h.detector.observeProgramStatus({ state: 'working' });
+    return { ...h, q };
+  }
+
+  it('warns once after the busy window, then attributes a late exact native reply to the original input', async () => {
+    const h = retainedInput();
+    await vi.advanceTimersByTimeAsync(20_000 * (SUBMIT_BUSY_TURN_MAX_WAITS + 3));
+    expect(h.warnings()).toHaveLength(1);
+    expect(h.chain.size()).toBe(0);
+    expect(h.q.peek().find(t => t.turnId === 'delivery')).toMatchObject({ started: false });
+    expect(h.scope.journalBridgeTurnClear).not.toHaveBeenCalled();
+    expect(h.scope.send.mock.calls.some(([message]: [WorkerToDaemon]) => message.type === 'turn_input_superseded')).toBe(false);
+    expect(h.q.pruneExpired(120_000, Date.now())).toEqual([]);
+    h.q.ingest([nativeFinal('prior-answer', 'first done'), duration('prior-duration')]);
+    expect(h.q.drainEmittable({ explicitTerminalOnly: true }).map(t => t.turnId)).toEqual(['predecessor']);
+    h.q.ingest([nativeUser('late-user', pending), nativeFinal('late-answer', 'second done'), duration('late-duration')]);
+    expect(h.q.drainEmittable({ explicitTerminalOnly: true }).map(t => ({ id: t.turnId, uuids: t.assistantUuids })))
+      .toEqual([{ id: 'delivery', uuids: ['late-answer'] }]);
+    expect(h.q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
+    expect(h.backend.write).not.toHaveBeenCalled();
+    expect(h.backend.sendText).not.toHaveBeenCalled();
+    expect(h.backend.sendSpecialKeys).not.toHaveBeenCalled();
+  });
+
+  it('retains the existing bounded expiry after the busy predecessor, without extending the hold forever', async () => {
+    const h = retainedInput();
+    await vi.advanceTimersByTimeAsync(20_000 * (SUBMIT_BUSY_TURN_MAX_WAITS + 3));
+    expect(h.q.peek().some(t => t.turnId === 'delivery')).toBe(true);
+    expect(h.q.pruneExpired(120_000, Date.now())).toEqual([]);
+    h.q.ingest([nativeFinal('prior-answer', 'done'), duration('prior-duration')]);
+    expect(h.q.pruneExpired(120_000, Date.now() + 120_000)).toEqual([]);
+    expect(h.q.pruneExpired(120_000, Date.now() + CLI_QUEUE_HOLD_MAX_MS + 1).map(t => t.turnId)).toEqual(['delivery']);
+    expect(h.warnings()).toHaveLength(1);
+  });
+
+  it('preserves the grace period after the predecessor ends just before the warning', async () => {
+    const h = retainedInput();
+    await vi.advanceTimersByTimeAsync(200_000);
+    expect(h.q.pruneExpired(120_000, Date.now())).toEqual([]);
+    h.q.ingest([nativeFinal('prior-answer', 'done'), duration('prior-duration')]);
+    h.detector.observeProgramStatus({ state: 'idle' });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.warnings()).toHaveLength(1);
+    expect(h.q.peek().some(t => t.turnId === 'delivery')).toBe(true);
+    expect(h.q.pruneExpired(120_000, Date.now())).toEqual([]);
   });
 });

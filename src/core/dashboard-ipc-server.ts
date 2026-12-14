@@ -1,4 +1,5 @@
 import { INTERNAL_TASK_BLOCK_ROUTE, handleInternalTaskBlock, type InternalTaskBlockCommand } from '../services/internal-task-blocked-runtime.js';
+import { normalizeScheduleResultDelivery, resolveScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID, type ScheduleResultDelivery } from './schedule-result-targets.js';
 import { validateInternalTaskBlockRequest } from '../services/internal-task-blocked-store.js';
 import { assertInternalWorkerImAllowed } from '../services/internal-task-output-policy.js';
 import { registerInternalTaskBlock } from '../services/internal-task-blocked-runtime.js';
@@ -447,7 +448,9 @@ import {
   updateTaskWithOptionalPrecondition,
   type SchedulePreconditionMutation,
 } from './schedule-precondition-config.js';
-import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, clearPromptInjectionResumeForExternalSuspend, killWorker, requestSessionRestart, isSessionRestartInFlight, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, refreshStreamingCardUsage, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, hasUnacceptedCliInput, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession } from './worker-pool.js';
+import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, clearPromptInjectionResumeForExternalSuspend, killWorker, requestSessionRestart, isSessionRestartInFlight, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, refreshStreamingCardUsage, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, hasUnacceptedCliInput, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession, isQoderBypassBlocked, updateQoderMode } from './worker-pool.js';
+import { isSharedAdoptSession } from './shared-adopt.js';
+import { QODER_PERMISSION_MODES, normalizeQoderModeInput } from '../services/qoder-live-notifications.js';
 import { dismissSessionGroup, type DismissResult } from './dismiss-command.js';
 import { cleanupDismissWorktrees } from './worktree-cleanup-run.js';
 import { absorbedHostForTurn, sameMergedTurnGroup } from './turn-absorption-state.js';
@@ -618,6 +621,7 @@ import {
   type HeadlessSessionRecord,
 } from '../services/headless-session-store.js';
 import { isTtadkWrapper, resolveCliSelection, selectionKeyForBot } from '../setup/cli-selection.js';
+import { isTMatesSelection } from '../adapters/tmates/selection.js';
 import { authorizeClaudeModelWrite } from '../services/claude-replace-policy.js';
 import { type CliAvailabilityProbe } from '../setup/cli-availability.js';
 import { agentSaveProbePlan, probeAgentSaveAvailability, resolveAgentSaveSelection, AgentSaveProbeError } from '../dashboard/agent-save-probe.js';
@@ -5068,6 +5072,136 @@ ipcRoute('DELETE', '/api/sessions/:sessionId/model-pin', async (req, res, params
       const body = modelPinClearError(error);
       return jsonRes(res, body.error === 'session_not_found' ? 404 : 409, body);
     }
+  });
+});
+
+ipcRoute('POST', '/api/sessions/:sessionId/mode', async (req, res, params) => {
+  if (!ipcHmacAuthorized(req)) return jsonRes(res, 403, { ok: false, error: 'host_management_required' });
+  const body = await readJsonBodyOrBadJson<{ mode?: unknown }>(req, res, 4096);
+  if (body === undefined) return;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return jsonRes(res, 400, { ok: false, error: 'bad_json' });
+  }
+  const targetMode = normalizeQoderModeInput(body.mode);
+  if (!targetMode) {
+    return jsonRes(res, 400, {
+      ok: false,
+      error: 'invalid_mode',
+      choices: [...QODER_PERMISSION_MODES],
+    });
+  }
+  const ds = findActiveBySessionId(params.sessionId);
+  if (!ds) {
+    const persisted = sessionStore.getOwnedSession(params.sessionId);
+    if (persisted?.status === 'closed') {
+      return jsonRes(res, 409, { ok: false, error: 'session_closed' });
+    }
+    return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
+  }
+  if (ds.session.status !== 'active') {
+    return jsonRes(res, 409, { ok: false, error: 'session_not_active' });
+  }
+  let botCfg: { cliId?: string; disableCliBypass?: boolean } | undefined;
+  try { botCfg = getBot(ds.larkAppId).config; } catch { /* orphan */ }
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg?.cliId;
+  if (cliId !== 'qodercli') {
+    return jsonRes(res, 400, { ok: false, error: 'qoder_only' });
+  }
+  if (ds.adoptedFrom || ds.initConfig?.adoptMode || isSharedAdoptSession(ds)) {
+    return jsonRes(res, 409, { ok: false, error: 'shared_adopt_unsupported' });
+  }
+  if (isRemoteBackendSession(ds)) {
+    return jsonRes(res, 409, { ok: false, error: 'remote_backend_unsupported' });
+  }
+  // Hard security ceiling: never permit switching into `yolo` when `disableCliBypass`
+  // is active on the bot config or the session's initConfig.
+  const bypassBlocked = botCfg?.disableCliBypass === true
+    || ds.initConfig?.disableCliBypass === true
+    || isQoderBypassBlocked(ds, botCfg);
+  if (targetMode === 'yolo' && bypassBlocked) {
+    return jsonRes(res, 403, { ok: false, error: 'disable_cli_bypass' });
+  }
+
+  const hotWorker = ds.worker;
+  const hotGeneration = ds.workerGeneration;
+  const hotNativeId = ds.session.cliSessionId;
+  const previousObservedMode = ds.activeRuntimeMode ?? ds.session.qoderMode ?? null;
+  const stillAuthorized = () => findActiveBySessionId(params.sessionId) === ds
+    && ds.worker === hotWorker
+    && ds.workerGeneration === hotGeneration
+    && (hotNativeId === undefined || ds.session.cliSessionId === hotNativeId)
+    && ds.session.status === 'active'
+    && !(targetMode === 'yolo' && isQoderBypassBlocked(ds));
+
+  // A busy switch is acknowledged `future_only` and settles later. The runtimeMode
+  // SSE patch covers the applied case; publish a terminal patch for every other
+  // outcome (superseded/error/worker invalidation) so the Dashboard control does
+  // not keep showing a stale pending mode forever.
+  const publishDeferredTerminal = (deferred: import('../types.js').QoderModeResult): void => {
+    try {
+      dashboardEventBus.publish({
+        type: 'session.update',
+        body: {
+          sessionId: params.sessionId,
+          patch: {
+            qoderModeTerminal: {
+              requestId: deferred.requestId,
+              status: deferred.status,
+              ...(deferred.mode ? { mode: deferred.mode } : {}),
+              ...(deferred.observedMode ? { observedMode: deferred.observedMode } : {}),
+            },
+          },
+        },
+      });
+    } catch { /* best-effort live convergence; the row refresh still reconciles */ }
+  };
+
+  const result = await updateQoderMode(ds, targetMode, undefined, stillAuthorized, publishDeferredTerminal);
+  const currentMode = ds.activeRuntimeMode ?? previousObservedMode;
+  if (result.status === 'applied' || result.status === 'future_only') {
+    const mode = result.mode ?? targetMode;
+    return jsonRes(res, 200, {
+      ok: true,
+      status: result.status,
+      mode,
+      // Only the deferred acknowledgement needs correlation with its terminal SSE patch.
+      ...(result.status === 'future_only' && result.requestId ? { requestId: result.requestId } : {}),
+      currentMode: result.status === 'applied' ? (result.observedMode ?? mode) : currentMode,
+    });
+  }
+  if (result.status === 'invalid') {
+    if (result.reason === 'disable_cli_bypass') {
+      return jsonRes(res, 403, { ok: false, error: 'disable_cli_bypass', currentMode });
+    }
+    return jsonRes(res, 400, {
+      ok: false,
+      error: 'invalid_mode',
+      ...(result.choices ? { choices: result.choices } : {}),
+      ...(result.reason ? { message: result.reason } : {}),
+      currentMode: result.observedMode ?? currentMode,
+      ...(result.rollback ? { rollback: result.rollback } : {}),
+    });
+  }
+  if (result.status === 'unavailable') {
+    const error = result.reason === 'shared_adopt'
+      ? 'shared_adopt_unsupported'
+      : result.reason === 'remote_backend'
+        ? 'remote_backend_unsupported'
+        : 'qoder_unavailable';
+    return jsonRes(res, 409, { ok: false, error, currentMode });
+  }
+  if (result.status === 'superseded') {
+    return jsonRes(res, 409, {
+      ok: false,
+      error: 'mode_superseded',
+      currentMode: result.observedMode ?? currentMode,
+    });
+  }
+  return jsonRes(res, 502, {
+    ok: false,
+    error: result.reason ?? 'mode_switch_failed',
+    currentMode: result.observedMode ?? currentMode,
+    ...(result.rollback ? { rollback: result.rollback } : {}),
   });
 });
 
@@ -11402,23 +11536,6 @@ ipcRoute('POST', '/api/sessions/:sessionId/resume', async (req, res, params) => 
   // session is usable right away. Off by default keeps every existing caller's
   // behaviour unchanged.
   const wake = new URL(req.url ?? '/', 'http://localhost').searchParams.get('wake') === '1';
-  // Tell the dashboard the row flipped back to active (mirror of session.update
-  // emitted by closeSession). Use `null` for closedAt — `undefined` would be
-  // dropped by JSON.stringify on the SSE wire and the aggregator's spread
-  // (`{...cur, ...patch}`) would leave the stale closedAt in place.
-  dashboardEventBus.publish({
-    type: 'session.update',
-    body: {
-      sessionId,
-      patch: {
-        status: 'active',
-        closedAt: null,
-        restoreFailed: null,
-        queuedActivationPending: null,
-        queuedActivationTailCount: null,
-      },
-    },
-  });
 
   // Notify the original chat so humans see why the session is alive again.
   // Routing follows session.scope — thread-scope replies into the thread root
@@ -11840,6 +11957,7 @@ export interface ScheduleRow {
   notify?: ScheduledTask['notify'];
   ownerOpenId?: ScheduledTask['ownerOpenId'];
   deliver?: 'origin' | 'local' | 'new-topic';
+  resultDelivery?: ScheduleResultDelivery;
   silent?: boolean;
   followActive?: boolean;
   /** Per-task CLI model / effort; absent means "the bot's configuration". */
@@ -12047,11 +12165,12 @@ function composeScheduleRow(t: ScheduledTask): ScheduleRow {
     ownerOpenId: t.ownerOpenId,
     deliver: t.deliver ?? 'origin',
     silent: t.silent,
+    resultDelivery: t.resultDelivery,
     followActive: t.followActive === true ? true : undefined,
     model: t.model,
     reasoningEffort: t.reasoningEffort,
     ...schedulePreconditionProjection(t),
-    feishuChatLink: feishuChatLink(t.chatId, getBotBrand(t.larkAppId)),
+    feishuChatLink: isSchedulePrivateDelivery(t.resultDelivery) ? '' : feishuChatLink(t.chatId, getBotBrand(t.larkAppId)),
     personalRunAuthorizationTaskKey: schedulePersonalRunAuthorizationTaskKey(t),
     personalRunAuthorizationMode: authorizationMode,
   };
@@ -12485,10 +12604,15 @@ ipcRoute('POST', '/api/schedules', requireBoundBot(async (req, res) => {
   }
   const b = body as Record<string, unknown>;
   // Runtime validation — never trust the TS cast alone.
+  let resultDelivery: ScheduleResultDelivery | undefined;
+  try { resultDelivery = normalizeScheduleResultDelivery(b.resultDelivery); }
+  catch { return jsonRes(res, 400, { ok: false, error: 'invalid_field', field: 'resultDelivery' }); }
   const name = typeof b.name === 'string' ? b.name.trim() : '';
   const schedule = typeof b.schedule === 'string' ? b.schedule.trim() : '';
   const prompt = typeof b.prompt === 'string' ? b.prompt : '';
-  const chatTargets = parseScheduleChatTargets(b, true)!;
+  const chatTargets = isSchedulePrivateDelivery(resultDelivery)
+    ? { ok: true as const, chatId: SCHEDULE_PRIVATE_CHAT_ID, chatIds: [SCHEDULE_PRIVATE_CHAT_ID] }
+    : parseScheduleChatTargets(b, true)!;
   const rootMessageId = typeof b.rootMessageId === 'string' ? b.rootMessageId.trim() : '';
   let calendar: string | undefined;
   try { calendar = normalizeCalendarBinding(b.calendar); }
@@ -12596,6 +12720,10 @@ ipcRoute('POST', '/api/schedules', requireBoundBot(async (req, res) => {
   // a clear lastError, which is the pre-existing behavior for CLI-created
   // tasks. Adding a flaky gate here would block valid creates.
   try {
+    if (isSchedulePrivateDelivery(resultDelivery)) {
+      try { await resolveScheduleResultDelivery(resultDelivery, cachedLarkAppId, resolveAllowedUsersWithMap); }
+      catch { return jsonRes(res, 400, { ok: false, error: 'schedule_result_user_unresolved', field: 'resultDelivery' }); }
+    }
     // Signed in through the platform with Feishu: that person is the creator.
     // Otherwise (token login, or the person cannot operate this bot) keep the
     // historical attribution to the bot owner below.
@@ -12637,6 +12765,7 @@ ipcRoute('POST', '/api/schedules', requireBoundBot(async (req, res) => {
         : { kind: 'ownerless' },
       deliver,
       silent,
+      resultDelivery,
       followActive: followActive || undefined,
       calendar,
       calendarDayType,
@@ -12668,12 +12797,19 @@ ipcRoute('PATCH', '/api/schedules/:id', async (req, res, p) => {
     name?: string; prompt?: string; schedule?: string; calendar?: string | null;
     calendarDayType?: import('../services/work-calendar.js').CalendarDayType | null;
     deliver?: 'origin' | 'new-topic'; silent?: boolean;
+    resultDelivery?: ScheduleResultDelivery | null;
     executionPosition?: ScheduleExecutionPosition; rootMessageId?: string; topicTitle?: string;
     chatId?: string; chatIds?: readonly string[] | null;
     model?: string | null; reasoningEffort?: ScheduleReasoningEffort | null;
     creator?: { openId: string; unionId: string };
   } = {};
-  const chatTargets = parseScheduleChatTargets(b, false);
+  const chatTargets = isSchedulePrivateDelivery(b.resultDelivery as ScheduleResultDelivery)
+    ? { ok: true as const, chatId: SCHEDULE_PRIVATE_CHAT_ID, chatIds: [SCHEDULE_PRIVATE_CHAT_ID] }
+    : parseScheduleChatTargets(b, false);
+  if (b.resultDelivery !== undefined) {
+    try { updates.resultDelivery = normalizeScheduleResultDelivery(b.resultDelivery) ?? null; }
+    catch { return jsonRes(res, 400, { ok: false, error: 'invalid_field', field: 'resultDelivery' }); }
+  }
   if (chatTargets && !chatTargets.ok) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_field', field: chatTargets.field });
   }
@@ -12758,6 +12894,10 @@ ipcRoute('PATCH', '/api/schedules/:id', async (req, res, p) => {
     }
     if (modelWrite.model !== undefined) updates.model = modelWrite.model;
     if (modelWrite.reasoningEffort !== undefined) updates.reasoningEffort = modelWrite.reasoningEffort;
+  }
+  if (isSchedulePrivateDelivery(updates.resultDelivery)) {
+    try { await resolveScheduleResultDelivery(updates.resultDelivery, cachedLarkAppId, resolveAllowedUsersWithMap); }
+    catch { return jsonRes(res, 400, { ok: false, error: 'schedule_result_user_unresolved', field: 'resultDelivery' }); }
   }
   // The chat the creator check runs against comes from the host authority;
   // schedules.json is writable from inside a sandbox.
@@ -16553,6 +16693,13 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       selected = resolveAgentSaveSelection(entry, key, body);
       const backendError = zeroPromptBackendChangeError(entry, selected.cliId, entry.backendType, config.daemon.backendType);
       if (backendError) return { write: false, result: { error: backendError } };
+      // TMates binds one Feishu/Lark human principal. apiOnly entries are local
+      // bots or WeCom-managed bots (WeCom records set apiOnly), which have no
+      // matching Lark caller; reject at the shared write boundary so the Agent
+      // profile sync / direct API cannot bypass the onboarding platform gate.
+      if (isTMatesSelection(selected.cliId, selected.wrapperCli) && entry.apiOnly) {
+        return { write: false, result: { error: 'tmates_requires_lark', message: 'TMates Managed Agent 仅支持飞书/Lark 机器人' } };
+      }
       const nextTraexAutoModel = selected.cliId === 'traex'
         ? (autoFieldPresent ? requestedAuto.config : normalizeTraexAutoModelConfig(entry.traexAutoModel).config)
         : undefined;

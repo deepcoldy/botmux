@@ -29,6 +29,7 @@ import { recordSubstituteRouteReply } from '../../src/services/substitute-route-
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from '../../src/core/session-mutation-guard.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSessionRun } from '../../src/core/scheduled-send.js';
+import { scheduledResultDeliveryForTurn } from '../../src/core/schedule-result-delivery.js';
 import { hasPendingSessionTurns } from '../../src/core/session-turn-queue.js';
 import { findScheduleRunTrigger } from '../../src/services/schedule-run-log-store.js';
 import { notifySessionClose } from '../../src/features/preview-card/lifecycle-hook.js';
@@ -115,6 +116,9 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'activeSessionKey') return activeSessionKey;
   if (key === 'parseScheduledTurnId') return parseScheduledTurnId;
   if (key === 'scheduledSessionRun') return scheduledSessionRun;
+  // PR #5164: managedAuxUiSuppressedFor consults the result-route seam; sliced
+  // closures erase the import, so wire the real binding (no route → undefined).
+  if (key === 'scheduledResultDeliveryForTurn') return scheduledResultDeliveryForTurn;
   if (key === 'runtimeStartRefusal') return runtimeStartRefusal;
   if (key === 'cotMessageFinishStatus') return cotMessageFinishStatus;
   if (key === 'hasCotMessageForTurn') return () => false;
@@ -194,6 +198,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'workerCommittedTurnIds') return scope.workerCommittedTurnIds ??= new WeakMap();
   // PR #4408 capacity observation queue (module-scope Map in worker-pool.ts).
   if (key === 'executionCapacityObservations') return scope.executionCapacityObservations ??= new Map();
+  if (key === 'executionCapacityPendingObservers') return scope.executionCapacityPendingObservers ??= new Map();
   // PR #4650 R19 untouched-restart readiness snapshots (module-scope Map in
   // worker-pool.ts); sliced requestSessionRestart references it, so the AST
   // closure needs a fresh per-scope Map instead of a globalThis miss.
@@ -227,6 +232,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
     'hasInstallChangeMutationOwnership', 'hasInstallChangeSuspendGuard',
     'canSafelyReplaceIdleWorker',
     'scheduledRunForWorker', 'scheduledRunsForWorker', 'scheduledRunTriggerForWorker', 'settleScheduledRunBinding', 'observeCapacity', 'flushCapacityObservations', 'rejectDutyWaiter',
+    'publishExecutionCapacityProjection',
     // PR #4884: the cli_session_id / worker-reset / fresh-spawn clauses call this
     // module-local lifecycle clearer; sliced legacy handlers erase the module
     // scope, so resolve the real extracted function (its dashboardEventBus

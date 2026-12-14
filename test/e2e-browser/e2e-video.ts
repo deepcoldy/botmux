@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import type { Page } from 'playwright';
+import type { Page, Video } from 'playwright';
 
 const PROJECT_ROOT = path.resolve(import.meta.dirname, '../..');
 
@@ -36,6 +36,18 @@ export function runWithE2EVideoLabel<T>(
 let manifestQueue: Promise<void> = Promise.resolve();
 
 /**
+ * Save a stable copy and then remove Playwright's original artifact. Unlike
+ * video.path(), saveAs works for both launch() and launchServer()+connect().
+ */
+export async function savePageVideoArtifact(
+  video: Pick<Video, 'saveAs' | 'delete'>,
+  target: string,
+): Promise<void> {
+  await video.saveAs(target);
+  await video.delete();
+}
+
+/**
  * After `context.close()`, move Playwright's random WebM to a stable name and
  * record the case name in `manifest.json` so the Pages index can embed it.
  */
@@ -46,13 +58,9 @@ export async function publishPageVideo(
 ): Promise<void> {
   const video = page.video();
   if (!video) return;
-  const recorded = await video.path();
   await mkdir(E2E_VIDEO_DIR, { recursive: true });
   const target = path.join(E2E_VIDEO_DIR, `${fileStem}.webm`);
-  if (path.resolve(recorded) !== path.resolve(target)) {
-    await copyFile(recorded, target);
-    await rm(recorded, { force: true });
-  }
+  await savePageVideoArtifact(video, target);
   const update = manifestQueue.then(async () => {
     const manifestPath = path.join(E2E_VIDEO_DIR, MANIFEST);
     let manifest: Record<string, string> = {};

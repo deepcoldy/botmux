@@ -183,7 +183,7 @@ it.skipIf(process.env.BOTMUX_AVAILABILITY_BROWSER !== '1')('uses real browser co
           cliState={{options:[{id:'traex',label:'TraeX',availabilityStatus:'unknown'},{id:'reasonix',label:'Reasonix',availabilityStatus:'unknown'}],ttadkModelDefault:'',ttadkModelSuggestions:[]}}
           patchBot={(_,patch)=>setBot({...bot,...patch})} /></main>; }
       createRoot(document.getElementById('root')).render(<App/>);`, resolveDir: process.cwd(), loader: 'tsx' },
-    bundle: true, write: false, platform: 'browser', format: 'esm', minify: true,
+    bundle: true, write: false, platform: 'browser', format: 'esm', minify: true, loader: { '.css': 'empty' },
   });
   let probes = 0;
   const cache = createCliAvailabilityCache();

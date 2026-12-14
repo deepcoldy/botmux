@@ -265,7 +265,11 @@ describe('resolveSessionTranscriptPath — sandboxed-bot BOT_HOME fallback', () 
     const resolved = resolveSessionTranscriptPath({
       cliId: 'aiden', sessionId: 'sb-6', cwd, larkAppId: APP_ID,
     });
-    expect(resolved).toEqual({ path: expected, kind: 'claude' });
+    expect(resolved).toEqual({
+      path: expected,
+      kind: 'claude',
+      writableTreeRoot: join(base, '.botmux', 'bots'),
+    });
   });
 
   it('resolves a Codex rollout under the sandboxed bot CODEX_HOME', () => {
@@ -281,7 +285,11 @@ describe('resolveSessionTranscriptPath — sandboxed-bot BOT_HOME fallback', () 
       cliSessionId: sid,
       larkAppId: APP_ID,
       fresh: true,
-    })).toEqual({ path: expected, kind: 'codex' });
+    })).toEqual({
+      path: expected,
+      kind: 'codex',
+      writableTreeRoot: join(base, '.botmux', 'bots'),
+    });
   });
 
   it('maps a botmux session through sandboxed Codex history when cliSessionId is absent', () => {
@@ -296,7 +304,11 @@ describe('resolveSessionTranscriptPath — sandboxed-bot BOT_HOME fallback', () 
       sessionId: botmuxSid,
       larkAppId: APP_ID,
       fresh: true,
-    })).toEqual({ path: expected, kind: 'codex' });
+    })).toEqual({
+      path: expected,
+      kind: 'codex',
+      writableTreeRoot: join(base, '.botmux', 'bots'),
+    });
   });
 
   it('picks the newer Codex rollout when a session straddles a sandbox flip', () => {

@@ -14,6 +14,8 @@ import {
 } from './core/reply-message.js';
 import { assertMessageTopicAvailable, assertSendTopicsAvailable, createTopicMessageLookupCache, TopicSendError, type TopicMessageLookup } from './cli/topic-send-guard.js';
 import { privateReplyEnabled, sendPrivateReply } from './core/private-reply.js';
+import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID } from './core/schedule-result-targets.js';
+import { scheduledResultDeliveryForTurn } from './core/schedule-result-delivery.js';
 import { isMessageListenerTaskAnchor, isSilentMessageListenerSession, messageListenerSendBlocked } from './core/message-listener-silence.js';
 import { buildReplyConsoleUrl } from './core/dashboard-url.js';
 /**
@@ -116,6 +118,7 @@ import {
   disableAutostart,
   autostartStatus,
   refreshAutostart,
+  readAutostartLaunchTargetEpoch,
   resolveLoginShellPath,
   autostartHookFileExists,
   clearWatchdogStopped,
@@ -3654,6 +3657,13 @@ function applyCompanionOptions(argv: string[]): void {
 let watchdogStart = false;
 
 async function cmdStart(): Promise<void> {
+  // Snapshot the macOS autostart launch-target epoch at the earliest possible
+  // point. The preflight below (deployment verification, dependency install,
+  // credential probes) can run for seconds/minutes; a newer process may advance
+  // the epoch in that window. The claim must predate that advancement, or the
+  // stale-epoch guard reads the already-new epoch and cannot tell this in-flight
+  // start apart from the newer writer (same-version/dev overlap regression).
+  const autostartClaimEpoch = readAutostartLaunchTargetEpoch(CONFIG_DIR);
   // FIRST STATEMENT, before any await or dependency probe: those run as child
   // processes and would inherit the marker. See consumeAutostartUnitMarker.
   const bootHookStart = consumeAutostartUnitMarker();
@@ -3715,7 +3725,8 @@ async function cmdStart(): Promise<void> {
   // The boot hook marks itself so purely presentational waiting can be skipped
   // there (see startConfiguredFleet).
   await startConfiguredFleet(botsForCheck, { bootHookStart, watchdogStart, allowEmpty,
-    assertDeploymentCurrent: deploymentPermit?.assertCurrent });
+    assertDeploymentCurrent: deploymentPermit?.assertCurrent,
+    autostartClaimEpoch });
   // Explicit, non-blocking request to name the backend bugfix bot. Interactive
   // starts only: boot/watchdog starts have no reader for stdout.
   if (!bootHookStart && !watchdogStart && process.stdout.isTTY) {
@@ -3771,7 +3782,7 @@ async function preflightConfiguredBotCredentials() {
 
 async function startConfiguredFleet(
   botsForCheck: ReturnType<typeof loadBotsJson>,
-  options: { bootHookStart?: boolean; watchdogStart?: boolean; allowEmpty?: boolean; assertDeploymentCurrent?: () => void } = {},
+  options: { bootHookStart?: boolean; watchdogStart?: boolean; allowEmpty?: boolean; assertDeploymentCurrent?: () => void; autostartClaimEpoch?: number } = {},
 ): Promise<void> {
   let skippedForIntentionalStop = false;
   let startedSupervisor = false;
@@ -3781,6 +3792,10 @@ async function startConfiguredFleet(
   // interactive shell or autostart unit without stalling concurrent lock waiters.
   const { resolveFleetLoginShellPath } = await import('./core/fleet-runtime.js');
   const startLoginShellPath = resolveFleetLoginShellPath();
+  // Use the epoch snapshotted at cmdStart entry (before preflight awaits).
+  // The fallback keeps direct callers correct if they did not snapshot early.
+  const startAutostartEpoch = options.autostartClaimEpoch
+    ?? readAutostartLaunchTargetEpoch(CONFIG_DIR);
 
   await withFileLock(PM2_FLEET_MUTATION_LOCK_TARGET, async () => {
     await withFileLock(BOTS_JSON_FILE, async () => {
@@ -3877,6 +3892,8 @@ async function startConfiguredFleet(
         pkgRoot: PKG_ROOT,
         configDir: CONFIG_DIR,
         logDir: LOG_DIR,
+        version: getVersion(),
+        claimEpoch: startAutostartEpoch,
         // The boot hook's PATH must reflect the user's LOGIN shell, not the
         // environment of whoever happens to run this command — a CLI session's
         // PATH is narrower than the user's shell and would strip tool dirs
@@ -4168,6 +4185,11 @@ async function cmdStop(): Promise<void> {
 }
 
 async function cmdRestart(): Promise<void> {
+  // Snapshot the autostart launch-target epoch BEFORE any await: deployment
+  // verification and the restart/health-gate below can outlast a newer
+  // upgrade+refresh. A late read would observe the advanced epoch and disable
+  // the stale-epoch guard for this in-flight same-version/dev restart.
+  const restartAutostartEpoch = readAutostartLaunchTargetEpoch(CONFIG_DIR);
   const allowEmpty = process.argv.includes('--allow-empty');
   applyCompanionOptions(process.argv.slice(3));
   const { refreshPersistedEnv, readFailureFallback } = prepareRestartDriverContext();
@@ -4318,6 +4340,8 @@ async function cmdRestart(): Promise<void> {
       pkgRoot: PKG_ROOT,
       configDir: CONFIG_DIR,
       logDir: LOG_DIR,
+      version: getVersion(),
+      claimEpoch: restartAutostartEpoch,
       // Same reason as the start path: the unit's PATH must come from the
       // user's login shell, not from this process's (possibly narrowed) PATH.
       // Probed above, outside this lock.
@@ -4378,8 +4402,10 @@ async function ensureBotDaemonStopped(
       if (r.ok) {
         return { ok: true, state: r.state, processName: r.name };
       }
-      // fleet_down maps to already-stopped for a single bot: if no supervisor is
-      // running, that bot isn't running either — the stop intent is satisfied.
+      // fleet_down maps to already-stopped for a single bot: no live supervisor
+      // owns the fleet, and stopBotViaSupervisor() already persisted durable
+      // stop-bot intent before returning fleet_down so any supervisor still in
+      // its pre-claim bootstrap window will honor it instead of spawning (#5004).
       if (r.reason === 'fleet_down') {
         return { ok: true, state: 'already-stopped', processName: r.name ?? appId };
       }
@@ -5601,6 +5627,7 @@ interface SessionData {
   deferredScheduleRun?: DeferredScheduleRunData;
   scheduledRun?: import('./types.js').Session['scheduledRun'];
   scheduledRuns?: import('./types.js').Session['scheduledRuns'];
+  scheduledResultRouting?: true;
   vcMeetingReceiver?: {
     listenerAppId: string;
     meetingId: string;
@@ -8765,6 +8792,9 @@ async function readCardUsageSnapshotForSend(
       // BOT_HOME transcript fallback for CLI-data-redirected / sandboxed bots
       // (parity with the daemon reader and the ledger/dashboard consumers).
       larkAppId: resolvedLarkAppId,
+      ...((session.cliId ?? session.adoptedFrom?.cliId) === 'traex'
+        ? { traeHome: sessionTraexHome(session.sessionId, resolvedLarkAppId, cwd) }
+        : {}),
       fresh: true,
       // 定价覆盖：从 bot 配置解析，未配置时 undefined（costCny 缺省）。
       pricing: larkAppId ? resolvePricingForCli(larkAppId) : undefined,
@@ -10882,6 +10912,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
       }
       console.log(`   prompt: ${prompt.length > 60 ? prompt.slice(0, 60) + '…' : prompt}`);
       console.log(`   chat: ${chatId.slice(0, 12)}…   thread: ${rootId.slice(0, 16)}…`);
+      if (t.resultDelivery) console.log(`   结果目标: ${[...t.resultDelivery.users, ...t.resultDelivery.chats].join(', ')}`);
       if (t.calendar !== undefined) {
         const { previewTaskCalendar } = await import('./services/work-calendar.js');
         console.log(`   calendar: ${t.calendar} ${JSON.stringify(previewTaskCalendar(t, t.larkAppId ?? scheduleStore.getScheduleScope() ?? undefined))}`);
@@ -10944,7 +10975,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
       console.error('--id 只接受 8 位小写十六进制任务 ID。');
       process.exit(1);
     }
-    const chatId = trustedRemoteRunnerRelay ? cur?.chatId : argValue(rest, '--chat-id') ?? cur?.chatId;
+    let chatId = trustedRemoteRunnerRelay ? cur?.chatId : argValue(rest, '--chat-id') ?? cur?.chatId;
     const explicitRootMessageId = trustedRemoteRunnerRelay ? undefined : argValue(rest, '--root-msg-id');
     const rootMessageId = explicitRootMessageId
       ?? (chatId && chatId === cur?.chatId
@@ -10982,6 +11013,28 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
     // --silent: fires post no "执行中" banner; the spawned turn stays quiet and
     // the model only `botmux send`s when the alert condition in the prompt is met.
     const silent = rest.includes('--silent');
+    const resultUsers = argValue(rest, '--result-users');
+    const resultChats = argValue(rest, '--result-chats');
+    if (flagPresentButValueMissing(rest, '--result-users') || flagPresentButValueMissing(rest, '--result-chats')) {
+      throw new Error('--result-users / --result-chats 需要逗号分隔的收件人');
+    }
+    const resultPosition = argValue(rest, '--result-position');
+    if (flagPresentButValueMissing(rest, '--result-position') || resultPosition !== undefined
+      && (!resultUsers || !['direct', 'new-topic', 'task'].includes(resultPosition))) {
+      throw new Error('--result-position 只接受 direct、new-topic、task，并需要 --result-users');
+    }
+    const resultDelivery = resultUsers !== undefined || resultChats !== undefined
+      ? normalizeScheduleResultDelivery({ users: resultUsers?.split(',') ?? [], chats: resultChats?.split(',') ?? [],
+        ...(resultPosition !== undefined ? { position: resultPosition === 'direct' ? 'top-level' : resultPosition } : {}),
+      }) : undefined;
+    const privateDelivery = isSchedulePrivateDelivery(resultDelivery);
+    if (privateDelivery) {
+      if (wantsTopic || wantsFollowActive) throw new Error('个人任务不支持指定已有话题或跟随群聊话题');
+      if (resultPosition && ((wantsNewTopic && resultPosition !== 'new-topic') || (wantsTopLevel && resultPosition !== 'direct'))) {
+        throw new Error('--result-position 与执行位置参数冲突');
+      }
+      chatId = SCHEDULE_PRIVATE_CHAT_ID;
+    }
     // Per-task model / effort. Only shape is checked here: whether the bot's CLI
     // takes an override, and whether the model offers that effort level, depends
     // on bot config this process may not be able to read (a sandboxed session
@@ -11037,7 +11090,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
       followActive: wantsFollowActive, untilDone: rest.includes('--until-done'),
       chatId, currentChatId: cur?.chatId, currentChatType: cur?.chatType, currentScope: cur?.scope, rootMessageId,
     });
-    const executionPosition = placement.position;
+    const executionPosition = privateDelivery ? resultDelivery?.position ?? (wantsNewTopic ? 'new-topic' : 'top-level') : placement.position;
     const scope: 'thread' | 'chat' = executionPosition === 'topic' ? 'thread' : 'chat';
     if (scope === 'thread' && !rootMessageId) {
       console.error(wantsFollowActive
@@ -11046,7 +11099,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
       process.exit(1);
     }
     const topicTitle = argValue(rest, '--topic-title');
-    if (topicTitle && executionPosition !== 'new-topic') {
+    if (topicTitle && executionPosition !== 'new-topic' && !(privateDelivery && executionPosition === 'task')) {
       console.error('--topic-title 仅可与 --new-topic 一起使用。');
       process.exit(1);
     }
@@ -11146,6 +11199,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
               larkAppId,
               deliver,
               silent,
+              resultDelivery,
               model,
               reasoningEffort,
               ...scheduleCalendarFields,
@@ -11191,6 +11245,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
             rootMessageId: executionPosition === 'topic' ? rootMessageId : undefined,
             executionPosition, larkAppId, silent, model, reasoningEffort,
             deliver,
+            resultDelivery,
             ...scheduleCalendarFields,
             ...(wantsFollowActive ? { followActive: true } : {}),
             ...(topicTitle ? { topicTitle } : {}),
@@ -11223,6 +11278,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
     console.log(`   规则: ${parsed.display}`);
     if (calendar) console.log(`   自定义工作日历: ${calendar}（${normalizedDayType === 'restday' ? '仅休息日' : '仅工作日'}，手动执行绕过）`);
     console.log(`   下次执行: ${next}`);
+    if (task.resultDelivery) console.log(`   结果目标: ${[...task.resultDelivery.users, ...task.resultDelivery.chats].join(', ')}`);
     console.log(`   工作目录: ${workingDir}`);
     console.log(`   执行位置: ${executionPosition === 'new-topic' ? '每次新话题' : executionPosition === 'top-level' ? '群消息顶层' : '话题下'}`);
     if (executionPosition === 'new-topic' && topicTitle?.trim()) console.log(`   新话题标题: ${topicTitle.trim()}`);
@@ -11377,6 +11433,9 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
         console.error('⚠️ 当前 Bot daemon 版本过旧，未修改消息触发；请先重启/升级 daemon 再设置。');
         process.exit(1);
       }
+      if (updates.resultDelivery !== undefined && (!task || !('resultDelivery' in task))) {
+        throw new Error('当前 Bot daemon 版本过旧，未修改结果投递目标；请先重启/升级 daemon。');
+      }
       console.log(`✅ 已更新任务 ${id} 的配置；后续执行生效，未触发补跑。`);
       if (task) {
         const fmt = (iso: string) => new Date(iso).toLocaleString('zh-CN', { timeZone: scheduleTimeZone() });
@@ -11395,6 +11454,8 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
         if (updates.silent !== undefined) {
           console.log(`   静默执行: ${task.silent ? '已开启' : '已关闭'}`);
         }
+        if (updates.resultDelivery !== undefined) console.log(`   结果目标: ${task.resultDelivery
+          ? [...task.resultDelivery.users, ...task.resultDelivery.chats].join(', ') : '执行会话（默认）'}`);
         if (updates.messageTrigger !== undefined) {
           for (const line of messageTriggerReceiptLines(task.messageTrigger, task.enabled)) console.log(`   ${line}`);
         }
@@ -12232,7 +12293,7 @@ import {
   toCardQuota,
   type StatuslineClaudeSessionIdentity,
 } from './services/statusline-snapshot.js';
-import { resolveSessionTranscriptPath } from './services/transcript-resolver.js';
+import { resolveSessionTranscriptPath, sessionTraexHome } from './services/transcript-resolver.js';
 import {
   resolveQuoteTarget,
   shouldSuppressImplicitReplyTarget,
@@ -13579,6 +13640,8 @@ async function cmdSend(
   const scheduledOrigin = authoritativeOriginTurnCtx?.sessionId === originSession?.sessionId
     ? originSession : undefined;
   const scheduledOriginRun = scheduledSessionRun(scheduledOrigin, authoritativeOriginTurnCtx?.turnId);
+  const scheduledResultTargets = scheduledOrigin
+    ? scheduledResultDeliveryForTurn(scheduledOrigin, authoritativeOriginTurnCtx?.turnId) : undefined;
   const scheduledSendAttempt = authoritativeOriginTurnCtx?.turnId && scheduledOrigin
     && scheduledOriginRun
     ? new ScheduleSendAttempt(resolveDataDir(), scheduledOrigin, authoritativeOriginTurnCtx.turnId)
@@ -14079,7 +14142,7 @@ async function cmdSend(
   }
   const dutyPublish = dutyTurn && hasDutyPublishPermission(originTurnId)
     && originSession?.status === 'active' && originSessionId === sid
-    && !privateReplyEnabled(s) && responseKind === 'auxiliary'
+    && !privateReplyEnabled(s, currentTurnId) && responseKind === 'auxiliary'
     && !sendTopLevel && !overrideChatId && !sendInto && explicitQuote === undefined && explicitReplyTo === undefined
     && !asVoice && !isSlashSend && !customCardRequested && !preview && !diff.requested
     && !attention.requested && !urgent.requested && mentionArgs.length === 0 && !mentionBack
@@ -14330,8 +14393,10 @@ async function cmdSend(
   }
   const turnReplyTarget = pickTurnReplyTarget(s, replyMessageId);
   const replyContextForQuote = s.turnReplyContexts?.[replyMessageId ?? ''];
-  if (privateReplyEnabled(s) && (sendInto || overrideChatId)) {
-    console.error('当前群角色已启用私聊回复，请移除 --into / --chat-id 后发送给本轮提问人。');
+  if ((privateReplyEnabled(s, currentTurnId) || scheduledResultTargets) && (sendInto || overrideChatId || sid !== originSessionId)) {
+    console.error(scheduledResultTargets
+      ? '本轮已配置定时结果目标，请移除 --into / --chat-id / --session-id 覆盖，按任务选中的目标发送。'
+      : '当前群角色已启用私聊回复，请移除 --into / --chat-id 后发送给本轮提问人。');
     process.exit(2);
   }
   // Sandbox-relayed routing: the flags are the sandbox's wish. Before any
@@ -15298,6 +15363,7 @@ async function cmdSend(
           chatId: overrideChatId ?? s.chatId,
           sessionRootMessageId: s.rootMessageId,
           sessionScope: s.scope,
+          resultDelivery: scheduledResultTargets,
           topLevel: sendTopLevel,
           into: sendInto,
           explicitQuote,
@@ -16088,7 +16154,7 @@ async function cmdSend(
           const privateDeliveryTargetOpenId = pickTurnReplyTarget(s, currentTurnId)?.senderOpenId;
           const privateMessageId = !sendInto && !overrideChatId
             ? await sendPrivateReply(s, currentTurnId, canonicalOutput.content, canonicalOutput.msgType, deliveryUuid,
-                { beforeWrite: fenceScheduledProviderWrite })
+                { beforeWrite: fenceScheduledProviderWrite, responseKind: effectiveResponseKind })
             : undefined;
           if (privateMessageId !== undefined) {
             privateReplyDeliveredRecipient = privateDeliveryTargetOpenId ?? '';
@@ -16817,7 +16883,7 @@ async function cmdSend(
     if (!sendInto && !overrideChatId) {
       const privateDeliveryTargetOpenId = pickTurnReplyTarget(s, currentTurnId)?.senderOpenId;
       const privateMessageId = await sendPrivateReply(s, currentTurnId, content, msgType, uuid,
-        { beforeWrite: fenceScheduledProviderWrite });
+        { beforeWrite: fenceScheduledProviderWrite, responseKind: effectiveResponseKind });
       if (privateMessageId !== undefined) {
         privateReplyDeliveredRecipient = privateDeliveryTargetOpenId ?? '';
         return privateMessageId;
@@ -17405,11 +17471,15 @@ async function cmdSend(
       && !sendInto && !sendTopLevel && !overrideChatId
       ? resolveDispatchDispatcherAppId({ dataDir, dispatchRoot: dispatchTopicRoot, selfAppId: appId })
       : undefined;
+    const confirmedHumanOpenIds = new Set<string>();
+    if (replyTargetSenderOpenId && replyTargetSenderIsBot === false) {
+      confirmedHumanOpenIds.add(replyTargetSenderOpenId);
+    }
     // Explicit --mention targets whose bot-ness is not proven by the local
     // cross-ref or by confirmed-human reply evidence.
     const unprovenExplicit = [...explicitMentionOpenIds].filter(openId =>
       !knownBotOpenIds.has(openId)
-      && !(openId === replyTargetSenderOpenId && replyTargetSenderIsBot === false));
+      && !confirmedHumanOpenIds.has(openId));
     // The live group bot-membership snapshot is fetched AT MOST once and only
     // when a decision or the coordinator mention filter actually needs it:
     //   1. an explicit --mention target lacks cross-ref/human-reply proof (the
@@ -17451,26 +17521,52 @@ async function cmdSend(
         // liveBotMembershipFailed / liveBotMembershipError are set in ensure.
       }
       if (dispatchDispatcherAppId || (coordinator && liveBotMembershipFailed)) {
-        // Live membership proves only that the target is SOME bot, never that it is
-        // NOT the dispatcher named by the signed binding. In a verified dispatch
-        // topic an unproven explicit target therefore fails before sending. The
-        // same rule protects coordinator topics when their live snapshot is absent.
-        const reason = liveBotMembershipFailed
-          ? ` 实时成员名单错误：${liveBotMembershipError instanceof Error ? liveBotMembershipError.message : String(liveBotMembershipError)}`
-          : '';
-        console.error(
-          `botmux send: 当前已验证派单/协调话题无法确认显式 --mention 目标不是派单 Bot 或真人`
-          + `（${unprovenExplicit.join('、')}）。为避免错误唤醒或误 @，本次未发送。`
-          + `请先让目标身份进入当前 App 的 cross-ref，再原样重试。${reason}`,
-        );
-        process.exit(1);
+        // 仅对未被实时 Bot 名单认出的显式目标，通过群真人成员列表 (/members，不含 Bot)
+        // 做一次权威核验：确认为本群真人时，不可能是派单 Bot，放行正常 @ 真人；
+        // 仍未确认者（未进 cross-ref 的 Bot 或成员名单拉取失败）继续 fail closed。
+        const humanCandidates = unprovenExplicit.filter(openId => !bodyBotOpenIds.has(openId));
+        let humanLookupError: unknown;
+        if (humanCandidates.length > 0) {
+          try {
+            const { findCurrentChatUserMembers } = await import('./im/lark/client.js');
+            const humanMembers = await findCurrentChatUserMembers(appId, targetChatId, humanCandidates);
+            for (const openId of humanMembers) confirmedHumanOpenIds.add(openId);
+          } catch (error) {
+            humanLookupError = error;
+          }
+        }
+        const remainingUnproven = unprovenExplicit.filter(openId => !confirmedHumanOpenIds.has(openId));
+        if (remainingUnproven.length > 0) {
+          // Live membership proves only that the target is SOME bot, never that it is
+          // NOT the dispatcher named by the signed binding. In a verified dispatch
+          // topic an unproven explicit target therefore fails before sending. The
+          // same rule protects coordinator topics when their live snapshot is absent.
+          const errors = [
+            liveBotMembershipFailed
+              ? `实时 Bot 名单错误：${liveBotMembershipError instanceof Error ? liveBotMembershipError.message : String(liveBotMembershipError)}`
+              : '',
+            humanLookupError
+              ? `实时群成员名单错误：${humanLookupError instanceof Error ? humanLookupError.message : String(humanLookupError)}`
+              : '',
+          ].filter(Boolean);
+          const reason = errors.length > 0 ? ` ${errors.join('；')}` : '';
+          console.error(
+            `botmux send: 当前已验证派单/协调话题无法确认显式 --mention 目标不是派单 Bot 或真人`
+            + `（${remainingUnproven.join('、')}）。为避免错误唤醒或误 @，本次未发送。`
+            + `请先让目标身份进入当前 App 的 cross-ref，再原样重试。${reason}`,
+          );
+          process.exit(1);
+        }
       }
     }
     if (liveBotMembershipFailed) {
       // Outside coordinator/verified-dispatch topics an explicit target is
       // intentional even when bot-ness is unknown. Keep it executable in the
       // body rather than emitting a footer-only card the receiver suppresses.
-      for (const openId of unprovenExplicit) bodyBotOpenIds.add(openId);
+      // Targets positively confirmed as human members stay on the human path.
+      for (const openId of unprovenExplicit) {
+        if (!confirmedHumanOpenIds.has(openId)) bodyBotOpenIds.add(openId);
+      }
     }
     const allowedHumanOpenIds = new Set<string>();
     if (topicRoot && coordinator && !noMention) {
@@ -17523,7 +17619,7 @@ async function cmdSend(
         // The current reply target is per-turn identity evidence independent of
         // the learned cross-ref. Unless explicitly human, do not promote that
         // possible dispatcher into a body @ inside the verified dispatch topic.
-        openId !== replyTargetSenderOpenId || replyTargetSenderIsBot === false);
+        openId !== replyTargetSenderOpenId || confirmedHumanOpenIds.has(openId));
       // 派单 Bot 在本话题里已有会话时照常寻址：@ 落到这个现有会话，不会另起无上下文会话。
       // 只在这条消息确实 @ 了派单 Bot 时才读会话，且读此刻的状态而不是前段的 allSessions
       // （那份快照读在图片上传等等待之前）
@@ -17934,7 +18030,7 @@ async function cmdSend(
       const replyCardSandboxed = s.sandbox === true || s.sandbox === 'oncall' || s.sandbox === 'scratch' || process.env.BOTMUX_READ_ISOLATION === '1'
         || sandboxEnabled();
       const canUseReplyCard = replyKey && !durableCoordinationPrimary
-        && !privateReplyEnabled(s) && !replyCardSandboxed && !sendTopLevel && !overrideChatId && !sendInto
+        && !privateReplyEnabled(s, currentTurnId) && !replyCardSandboxed && !sendTopLevel && !overrideChatId && !sendInto
         && !vcMeetingManagedSendOrigin && !attention.requested && !explicitQuote && !noQuote
         && effectiveResponseKind !== 'auxiliary' && onlyRequesterMentions && !containsLarkAtTag(text)
         && !containsLarkAtTag(customCardPayload)
@@ -24831,6 +24927,11 @@ function getVersion(): string {
 }
 
 const command = process.argv[2];
+if (command === 'tmates-runner') {
+  logger.setSilent(true);
+  await (await import('./tmates-runner.js')).runTMates();
+  process.exit(0);
+}
 
 let sendPreflight: SendPreflight | undefined;
 if (command === 'send') {
@@ -26973,6 +27074,7 @@ switch (command) {
       pkgRoot: PKG_ROOT,
       configDir: CONFIG_DIR,
       logDir: LOG_DIR,
+      version: getVersion(),
       // The boot hook must carry the user's LOGIN-shell PATH — the CLI's own
       // PATH may be narrower (a session), and a narrower PATH would delete
       // the user's tool dirs from the unit.

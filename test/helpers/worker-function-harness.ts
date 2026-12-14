@@ -1,5 +1,7 @@
 import { hasDutyPublishPermission, isDutyTurn } from '../../src/utils/duty-turn.js';
+import { readClaudeCapacityObservationPrefix, readClaudeCapacityObservationAppend, selectClaudeCapacityObservationReplay } from '../../src/services/claude-capacity-observation.js';
 import { ActiveTurnAuthority } from '../../src/core/active-turn-authority.js';
+import { assertExecutionCapacityObservationInit, assertExecutionCapacityObservationIdentity, assertExecutionCapacityObservationMutationAllowed } from '../../src/core/execution-capacity-observation-gate.js';
 import { PiSubmitReadyGate, isPiSubmitReadyEvent, shouldArmPiSubmitReadyGate } from '../../src/adapters/cli/pi-submit-ready.js';
 import { PurgeContinuationLease } from '../../src/services/image-purge-recovery.js';
 import { claudeAdvisorRejectedModel, isExplicitClaudeAdvisorRejection } from '../../src/services/claude-advisor-session.js';
@@ -69,6 +71,8 @@ import { clearStatuslineSnapshot } from '../../src/services/statusline-snapshot.
 import { contractTerminalStatus, executionObserverSupported } from '../../src/services/session-contract.js';
 import * as runtimeReservation from '../../src/services/runtime-reservation.js';
 import { isRemoteBackendType } from '../../src/core/persistent-backend.js';
+import { locateOnPath } from '../../src/adapters/cli/registry.js';
+import { buildReproduceCommand, selectReproduceLaunch, shouldCaptureSpawnReproduceCommand } from '../../src/adapters/backend/reproduce-command.js';
 import { TmuxPipeBackend } from '../../src/adapters/backend/tmux-pipe-backend.js';
 import { migrateLegacySandboxFields } from '../../src/adapters/cli/fs-policy.js';
 import { envSandboxMode } from '../../src/adapters/cli/sandbox-mode.js';
@@ -87,6 +91,29 @@ import { readGrokRuntimeObservation } from '../../src/services/grok-runtime-obse
 import { ClaudeEffortObserver } from '../../src/services/claude-effort-observer.js';
 import { TerminalEffortChoiceTracker } from '../../src/services/terminal-effort-choice.js';
 import { shouldSkipScratchResumeProbe } from '../../src/services/atomcode-sessions.js';
+import { runtimePluginSandboxConflict } from '../../src/core/runtime-plugin-setting.js';
+import {
+  clearRuntimePluginRetirementTombstone,
+  composeRuntimeHookEnv,
+  createRuntimePluginLaunchGeneration,
+  freezeRuntimeHostEnv,
+  markRuntimePluginStampPending,
+  readRuntimePluginRetirementRecord,
+  readRuntimePluginRetirementTombstone,
+  readRuntimePluginStamp,
+  resolveAgentRuntime,
+  retireRuntimePluginFreshPane,
+  runtimePluginFingerprint,
+  runtimePluginRequiresColdStart,
+  runtimePluginRetirementGenerationToClear,
+  runtimePluginTargetKey,
+  runtimePluginWithheldEnvKeys,
+  settleRuntimePluginLaunchFailure,
+  writeRuntimePluginRetirementTombstone,
+  writeRuntimePluginStamp,
+} from '../../src/core/agent-runtime.js';
+import { deferredPiPromptChannelWithheld } from '../../src/adapters/cli/pi-initial-prompt.js';
+import { PI_INITIAL_PROMPT_FILE_ENV } from '../../src/adapters/cli/pi-initial-prompt-extension.js';
 import {
   ATOMCODE_MCP_SERVERS_ENV,
   buildAtomcodeDynamicMcpServersEnv,
@@ -307,6 +334,17 @@ function transpiledWorkerFunction(name: string): string {
  * `undefined` for keys this does not own so callers keep their own fallbacks.
  */
 function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | symbol): unknown {
+  if (key === 'readClaudeCapacityObservationPrefix') return readClaudeCapacityObservationPrefix;
+  if (key === 'readClaudeCapacityObservationAppend') return readClaudeCapacityObservationAppend;
+  if (key === 'selectClaudeCapacityObservationReplay') return selectClaudeCapacityObservationReplay;
+  if (key === 'assertExecutionCapacityObservationInit') return assertExecutionCapacityObservationInit;
+  if (key === 'assertExecutionCapacityObservationIdentity') return assertExecutionCapacityObservationIdentity;
+  if (key === 'assertExecutionCapacityObservationMutationAllowed') return assertExecutionCapacityObservationMutationAllowed;
+  if (key === 'observationAttachmentAttempted') return (scope.observationAttachmentAttempted ??= false);
+  if (key === 'verifyExecutionCapacityObservationAttachment') return loadWorkerFunction(key, scope);
+  if (key === 'bridgeNativeAttributionScope' || key === 'reportUnconsumedBridgeAttribution') return loadWorkerFunction(key, scope);
+  if (key === 'tryRestoreCapacityObservationInputs') return loadWorkerFunction(key, scope);
+  if (key === 'authorizeExecutionCapacityObservationTermination') return loadWorkerFunction(key, scope);
   if (key === 'antigravityQuietFooterTaskHolds') return (scope[key] ??= new WeakMap());
   // The recovery's own tests inject its real controller. Older isolated
   // function fixtures have no backend lifecycle and must not start one.
@@ -627,6 +665,35 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // pure helpers for both Node/vitest and Bun harness paths.
     if (key === 'envSandboxMode') return envSandboxMode;
     if (key === 'validateCodexConfigHome') return validateCodexConfigHome;
+    // Runtime-plugin lifecycle predicates/helpers are module imports invisible to
+    // the AST-extracted spawnCliBody; wire the real pure implementations (and
+    // the stamp primitives) so Bun harness shards resolve them. The plugin-gated
+    // calls only run when a caller supplies runtimePlugin.
+    if (key === 'runtimePluginSandboxConflict') return runtimePluginSandboxConflict;
+    if (key === 'runtimePluginWithheldEnvKeys') return runtimePluginWithheldEnvKeys;
+    if (key === 'deferredPiPromptChannelWithheld') return deferredPiPromptChannelWithheld;
+    if (key === 'PI_INITIAL_PROMPT_FILE_ENV') return PI_INITIAL_PROMPT_FILE_ENV;
+    if (key === 'freezeRuntimeHostEnv') return freezeRuntimeHostEnv;
+    if (key === 'composeRuntimeHookEnv') return composeRuntimeHookEnv;
+    if (key === 'createRuntimePluginLaunchGeneration') return createRuntimePluginLaunchGeneration;
+    if (key === 'resolveAgentRuntime') return resolveAgentRuntime;
+    if (key === 'retireRuntimePluginFreshPane') return retireRuntimePluginFreshPane;
+    if (key === 'settleRuntimePluginLaunchFailure') return settleRuntimePluginLaunchFailure;
+    if (key === 'readRuntimePluginStamp') return readRuntimePluginStamp;
+    if (key === 'runtimePluginRequiresColdStart') return runtimePluginRequiresColdStart;
+    if (key === 'runtimePluginFingerprint') return runtimePluginFingerprint;
+    if (key === 'runtimePluginRetirementGenerationToClear') return runtimePluginRetirementGenerationToClear;
+    if (key === 'runtimePluginTargetKey') return runtimePluginTargetKey;
+    if (key === 'writeRuntimePluginStamp') return writeRuntimePluginStamp;
+    if (key === 'markRuntimePluginStampPending') return markRuntimePluginStampPending;
+    if (key === 'writeRuntimePluginRetirementTombstone') return writeRuntimePluginRetirementTombstone;
+    if (key === 'readRuntimePluginRetirementRecord') return readRuntimePluginRetirementRecord;
+    if (key === 'readRuntimePluginRetirementTombstone') return readRuntimePluginRetirementTombstone;
+    if (key === 'clearRuntimePluginRetirementTombstone') return clearRuntimePluginRetirementTombstone;
+    if (key === 'shouldCaptureSpawnReproduceCommand') return shouldCaptureSpawnReproduceCommand;
+    if (key === 'selectReproduceLaunch') return selectReproduceLaunch;
+    if (key === 'buildReproduceCommand') return buildReproduceCommand;
+    if (key === 'locateOnPath') return locateOnPath;
     // sessionTmpRoot is pinned in the init handler; the AST-extracted function
     // cannot see worker.ts's module import, so wire the real setter (Bun shard
     // worker-absorbed-reply / queued-activation-reattach exercise init).

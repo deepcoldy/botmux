@@ -4,7 +4,7 @@ import type { Session } from '../../types.js';
 import { isNativeTopicId } from '../../core/native-topic-id.js';
 import { chatAppLink, threadAppLink } from '../../im/lark/lark-hosts.js';
 import { docSchema, entryKindSchema, kindPriority, timeMs, type TopicDocument } from './documents.js';
-import { openTopicIndex, TopicIndexError, normalizeTopicTagPath, topicTagPrefixes } from './index-store.js';
+import { collectDocumentRelatedSessionIds, hydrateDocumentRelations, openTopicIndex, TopicIndexError, normalizeTopicTagPath, topicTagPrefixes } from './index-store.js';
 import { readTopicSessions, sessionQueueAnchor } from './sources.js';
 import type { DatabaseSyncLike } from '../sqlite-compat.js';
 
@@ -132,10 +132,11 @@ function missingHitSession(hit: Pick<TopicDocument, 'kind' | 'session_id'>, sess
     && (hit.session_id === null || !sessions.ids.has(hit.session_id));
 }
 function summary(db: DatabaseSyncLike, anchor: string, sessionIndex: SessionIndex, bots: readonly BotDisplay[], hitNotes: HitNotes,
-  documents: readonly TopicDocument[], preferredTag?: { tag: string; exact: boolean }): TopicSummary {
+  documents: readonly TopicDocument[], preferredTag?: { tag: string; exact: boolean },
+  relatedSessionIds?: ReadonlySet<string>): TopicSummary {
   const sessions = sessionIndex.byAnchor.get(anchor) ?? [];
   const physicalIds = new Set(sessions.map(session => session.sessionId));
-  const relatedIds = new Set(documents.flatMap(doc => doc.related_session_ids ?? []));
+  const relatedIds = relatedSessionIds ?? new Set(documents.flatMap(doc => doc.related_session_ids ?? []));
   const relatedSessions = [...relatedIds].map(id => sessionIndex.byId.get(id)).filter((session): session is Session => !!session)
     .filter(session => !physicalIds.has(session.sessionId))
     .sort((a,b) => (timeMs(b.lastMessageAt ?? b.createdAt) ?? 0)-(timeMs(a.lastMessageAt ?? a.createdAt) ?? 0) || a.sessionId.localeCompare(b.sessionId));
@@ -258,8 +259,12 @@ export function searchTopics(dataDir: string, input: SearchRequest, providedBots
       const visibleIds = JSON.stringify([...visibleSessionIds]);
       const related = db.prepare(`SELECT DISTINCT anchor FROM entries
         WHERE session_id IN (SELECT value FROM json_each(?))
-        OR EXISTS (SELECT 1 FROM json_each(entries.related_session_ids)
-          WHERE value IN (SELECT value FROM json_each(?)))`).all(visibleIds,visibleIds);
+        UNION
+        SELECT DISTINCT anchor FROM entries
+        WHERE kind='inbound' AND source_path IN (
+          SELECT DISTINCT source_path FROM source_sessions
+          WHERE session_id IN (SELECT value FROM json_each(?))
+        )`).all(visibleIds,visibleIds);
       for (const row of related) effectiveAnchors!.add(z.object({ anchor: z.string() }).parse(row).anchor);
     }
     if (request.tag) {
@@ -334,17 +339,19 @@ export function searchTopics(dataDir: string, input: SearchRequest, providedBots
       || b.lastActiveAt-a.lastActiveAt || a.anchor.localeCompare(b.anchor));
     const selected = ranked.slice(0,request.limit);
     const ids = selected.flatMap(topic => topic.docs.slice(0,request.hits).map(doc => doc.id));
+    const fullDocs = ids.length
+      ? db.prepare('SELECT * FROM docs WHERE id IN (SELECT value FROM json_each(?))').all(JSON.stringify(ids)).map(raw => docSchema.parse(raw))
+      : [];
     const fullByAnchor = new Map<string, TopicDocument[]>();
-    if (ids.length) {
-      for (const raw of db.prepare('SELECT * FROM docs WHERE id IN (SELECT value FROM json_each(?))').all(JSON.stringify(ids))) {
-        const doc = docSchema.parse(raw);
-        const group = fullByAnchor.get(doc.anchor);
-        if (group) group.push(doc); else fullByAnchor.set(doc.anchor, [doc]);
-      }
+    for (const doc of fullDocs) {
+      const group = fullByAnchor.get(doc.anchor);
+      if (group) group.push(doc); else fullByAnchor.set(doc.anchor, [doc]);
     }
+    const relatedByAnchor = collectDocumentRelatedSessionIds(db, fullDocs);
     const results: TopicResult[] = selected.map(({ anchor, docs, notes }) => {
       const topic = summary(db,anchor,sessions,bots,notes,fullByAnchor.get(anchor) ?? [],
-        request.tag ? { tag: request.tag, exact: request.exactTag } : undefined);
+        request.tag ? { tag: request.tag, exact: request.exactTag } : undefined,
+        relatedByAnchor.get(anchor) ?? new Set());
       const hits = (fullByAnchor.get(anchor) ?? []).sort(compareHits);
       return { ...topic,hits: { count: docs.length,items: hits.map(doc => ({
         kind: doc.kind,messageId: doc.message_id ?? undefined,senderType: doc.sender_type ?? undefined,time: doc.time_ms,
@@ -374,9 +381,9 @@ export function showTopic(dataDir: string, target: string, limit = 200, provided
     const found = direct ?? db.prepare('SELECT anchor FROM docs WHERE message_id=? ORDER BY anchor LIMIT 1').get(target);
     if (!found) return undefined;
     const anchor = z.object({ anchor: z.string() }).parse(found).anchor;
-    const rows = db.prepare(`SELECT * FROM docs WHERE anchor=? ORDER BY time_ms,
+    const rows = hydrateDocumentRelations(db, db.prepare(`SELECT * FROM docs WHERE anchor=? ORDER BY time_ms,
       CASE kind WHEN 'final' THEN 0 WHEN 'group' THEN 1 WHEN 'inbound' THEN 2 WHEN 'reply' THEN 3 ELSE 4 END,id LIMIT ?`)
-      .all(anchor,limit+1).map(raw => docSchema.parse(raw));
+      .all(anchor,limit+1).map(raw => docSchema.parse(raw)));
     const sessions = indexSessions(readTopicSessions(dataDir).sessions);
     const notes = {
       metaMissing: rows.some(doc => missingHitSession(doc, sessions)),

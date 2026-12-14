@@ -478,6 +478,63 @@ describe('SettingsBody switches, nav order, and SettingsPage task-routing reconc
     return { settings, onSave, renderer };
   }
 
+  function renderOverloadThresholds(enterMemUsedFrac: number) {
+    const view = renderBody({ hostOverloadAlert: { enterMemUsedFrac, enterLoadRatio: 1.55 } });
+    const [loadInput, memInput] = view.renderer.root.findByProps({ id: 'settings-overload' })
+      .findAllByType('input').filter(input => input.props.type === 'number');
+    return { loadInput, memInput, onSave: view.onSave };
+  }
+
+  it('shows saved memory thresholds as percentages without rounding or float noise', () => {
+    expect(renderOverloadThresholds(0.925).memInput.props.value).toBe('92.5');
+    expect(renderOverloadThresholds(0.923).memInput.props.value).toBe('92.3');
+    expect(renderOverloadThresholds(0.92).memInput.props.value).toBe('92');
+    expect(renderOverloadThresholds(0.9229999999999999).memInput.props.value).toBe('92.3');
+  });
+
+  it('does not save unedited overload thresholds on blur', () => {
+    const { loadInput, memInput, onSave } = renderOverloadThresholds(0.925);
+    act(() => loadInput.props.onBlur());
+    expect(onSave).not.toHaveBeenCalled();
+    act(() => memInput.props.onBlur());
+    expect(onSave).not.toHaveBeenCalled();
+    const noisy = renderOverloadThresholds(0.9229999999999999);
+    act(() => noisy.memInput.props.onBlur());
+    expect(noisy.onSave).not.toHaveBeenCalled();
+  });
+
+  it('saves a decimal memory percentage as a fraction on blur', () => {
+    const { memInput, onSave } = renderOverloadThresholds(0.92);
+    act(() => memInput.props.onChange({ currentTarget: { value: '92.3' } }));
+    expect(onSave).not.toHaveBeenCalled();
+    act(() => memInput.props.onBlur());
+    expect(onSave).toHaveBeenCalledWith('hostOverloadAlert', { hostOverloadAlert: { enterMemUsedFrac: 0.923 } }, expect.any(Function));
+  });
+
+  it('keeps extra memory threshold decimals instead of rounding them away', () => {
+    const { memInput, onSave } = renderOverloadThresholds(0.925);
+    act(() => memInput.props.onChange({ currentTarget: { value: '92.50001' } }));
+    act(() => memInput.props.onBlur());
+    expect(onSave).toHaveBeenCalledWith('hostOverloadAlert', { hostOverloadAlert: { enterMemUsedFrac: 0.9250001 } }, expect.any(Function));
+    expect(renderOverloadThresholds(0.9250001).memInput.props.value).toBe('92.50001');
+  });
+
+  it('does not truncate genuinely precise memory thresholds near 100%', () => {
+    // A fixed toPrecision cap rounded 99.9999999999999 down to 100, silently
+    // turning a just-below-100% line into exactly 100% on save.
+    expect(renderOverloadThresholds(0.999999999999999).memInput.props.value).toBe('99.9999999999999');
+    const { memInput, onSave } = renderOverloadThresholds(0.92);
+    act(() => memInput.props.onChange({ currentTarget: { value: '99.9999999999999' } }));
+    act(() => memInput.props.onBlur());
+    expect(onSave).toHaveBeenCalledWith('hostOverloadAlert', { hostOverloadAlert: { enterMemUsedFrac: 0.999999999999999 } }, expect.any(Function));
+  });
+
+  it('does not rewrite a precise memory threshold on an unedited blur', () => {
+    const { memInput, onSave } = renderOverloadThresholds(0.999999999999999);
+    act(() => memInput.props.onBlur());
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
   it('reads brand-scoped OpenAPI origins, clears them, and blocks invalid input', () => {
     const view = renderBody({ larkOpenApiBaseUrls: {
       feishu: 'https://open-api.example.com', lark: 'https://open-api.example.com:8443',

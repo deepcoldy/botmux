@@ -128,6 +128,15 @@ Dashboard settings are stored in `bots.json`, which you can also edit directly:
 
 For other fields see [bots.json configuration](/en/bots-json).
 
+## Execution Traces & Self-Improvement
+
+<video src="../img/video-oncall-self-improve.mp4" controls preload="metadata" style="width:100%;border-radius:8px"></video>
+
+The demo shows the Dashboard in Chinese.
+
+- **Execution traces.** In the Dashboard, open **Bot Config → Oncall → Traces** to enable recording and set the storage directory and retention period. Filter by group or time range, then browse the list with 10, 20, or 50 rows per page. Open a trace to see the original trigger, summary and findings, and a snapshot of the Git repository and Skill versions at session start.
+- **Self-improvement.** Schedule reviews or select **Run review**. BotMux uses recent Oncall sessions and group chat context to propose Skill or role changes. The owner reviews and applies selected changes and can roll them back from a snapshot. To publish approved Skill changes back to their source registry, follow the next section.
+
 ## Publish reviewed Skills to a source registry
 
 In **Bot Config → Oncall → Self-improvement → Advanced → Skill source registries**, enter a JSON map keyed by registry name. In `bots.json`, the same map goes in the bot's `oncallSelfImprovement.skillRegistries` field. A blank field or empty map keeps publication disabled.

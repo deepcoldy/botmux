@@ -12,6 +12,7 @@ import { getBot } from '../bot-registry.js';
 import { cotMessageCarriesTurn, handleCotThinkingUpdate, finalizeCotMessage, hasCotMessageForTurn, prepareCotMessageBeforeReply } from '../im/lark/cot-message.js';
 import { normalizeUsageDisplay } from '../bot-registry.js';
 import { getSessionUsageSnapshot } from './cost-calculator.js';
+import { sessionTraexHome } from '../services/transcript-resolver.js';
 import { withCardRuntimeIdentity } from './card-runtime-identity.js';
 import { controllerForSession } from './session-controller.js';
 import { resolvePricingConfig } from '../services/model-pricing.js';
@@ -43,9 +44,14 @@ import {
   resolveSettledReplyCardProcess, settledReplyCardProcessAction, settledReplyCardProcessDelayFor, SETTLED_REPLY_CARD_PROCESS_CATCH_UP_MS,
   type SettledReplyCardProcessAction,
 } from '../services/settled-reply-card-process.js';
-import { isSubstituteTurn } from './reply-target.js';
+import { isSubstituteTurn, resolveReplyCardTargetMessageId } from './reply-target.js';
 import { isSilentScheduledTurn } from './silent-schedule-turns.js';
 import { privateReplyEnabled } from './private-reply.js';
+import { isHumanReplyCardTriggerTurn } from './turn-origin.js';
+import { isDutyOwnerTurn, isDutyTurn } from '../utils/duty-turn.js';
+import { isWebhookCredentialTurn } from './workflow-event-turn.js';
+import { isTriggerFinalSuppressed } from './trigger-final-suppression.js';
+import { hasPendingTriggerStreamingCard } from './trigger-streaming-card.js';
 import type { TurnResult, TurnDeliveryReceipt } from '../services/turn-result.js';
 import { isDocNativeSession, larkTransportEnabled, sessionAnchorId, type DaemonSession } from './types.js';
 
@@ -80,6 +86,40 @@ export function replyCardSandboxBlocked(ds: DaemonSession): boolean {
     || sandboxEnabled();
 }
 
+function isRecoveryContinuationTurn(ds: DaemonSession, turnId: string): boolean {
+  const s = ds.session;
+  const ordinary = s.ordinaryTurnRecovery;
+  if (ordinary && ordinary.currentTurnId === turnId && ordinary.logicalTurnId !== turnId) return true;
+  if (s.failedTurnRecovery?.turnId === turnId) return true;
+  const readonly = s.readonlyTaskContinuation;
+  if (readonly && readonly.currentTurnId === turnId && readonly.logicalTurnId !== turnId) return true;
+  return false;
+}
+
+/** Whether a non-`om_` `trg_` turn is eligible for the unified dynamic reply card:
+ *  - genuinely human-triggered (registered by `trigger-session` for a non-internal
+ *    `ui` request, or already holding a persisted unified card record across restart);
+ *  - not a duty, webhook-credential, internal-parent, HTTP wait/async, suppressed,
+ *    handoff-live-card, message-listener, workflow-node, or recovery turn;
+ *  - anchored to a real Feishu `om_…` reply target so every Lark reply/thread
+ *    API call uses a real message_id and never passes `trg_…`. */
+export function isEligibleHumanTriggerReplyCardTurn(
+  ds: DaemonSession,
+  turnId: string,
+  hasPersistedUnifiedRecord = false,
+): boolean {
+  if (!turnId.startsWith('trg_')) return false;
+  if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return false;
+  if (turnId.startsWith('trg_runas_internal_') || isWebhookCredentialTurn(turnId)) return false;
+  if (ds.pendingWaitPromises?.has(turnId) || ds.asyncTriggerResults?.has(turnId)) return false;
+  if (isTriggerFinalSuppressed(ds, turnId) || ds.suppressedFinalOutputTurns?.has(turnId)) return false;
+  if (hasPendingTriggerStreamingCard(ds, turnId) || ds.session.handoffLiveCard?.turnId === turnId) return false;
+  if (ds.session.messageListenerRun || ds.session.workflowNode) return false;
+  if (isRecoveryContinuationTurn(ds, turnId)) return false;
+  if (!hasPersistedUnifiedRecord && !isHumanReplyCardTriggerTurn(turnId)) return false;
+  return resolveReplyCardTargetMessageId(ds, turnId) !== undefined;
+}
+
 /** Freeze display mode per accepted turn. Unsupported entry points keep their
  * established delivery contract, including sandbox, API-only, v3, adoption and VC. */
 export function replyCardModeFor(ds: DaemonSession, turnId = ds.currentTurnId): TurnReplyCardMode {
@@ -93,7 +133,9 @@ export function replyCardModeFor(ds: DaemonSession, turnId = ds.currentTurnId): 
   const cli = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? cfg.cliId;
   const existing = new TurnReplyCardStore(config.session.dataDir).read(replyCardKey(ds, turnId));
   let mode: TurnReplyCardMode = existing?.mode ?? normalizeReplyCardMode(cfg.replyCardMode);
-  if (!turnId.startsWith('om_') || !ds.chatId.startsWith('oc_') || !supportsUnifiedReplyCardCli(cli)
+  const turnEligible = turnId.startsWith('om_')
+    || isEligibleHumanTriggerReplyCardTurn(ds, turnId, existing !== undefined);
+  if (!turnEligible || !ds.chatId.startsWith('oc_') || !supportsUnifiedReplyCardCli(cli)
     || !larkTransportEnabled({ chatId: ds.chatId, apiOnly: cfg.apiOnly })
     || isDocNativeSession(ds) || ds.session.vcMeetingReceiver || ds.session.deferredScheduleRun
     || ds.adoptedFrom || ds.session.adoptedFrom || ds.session.headless
@@ -250,6 +292,9 @@ export async function updateTurnReplyCard(
         cliId: ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? cfg.cliId, sessionId: ds.session.sessionId,
         cliSessionId: ds.session.cliSessionId, cwd: ds.workingDir ?? ds.session.workingDir,
         larkAppId: ds.larkAppId, fresh: event.kind === 'final' || event.kind === 'terminal',
+        ...((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? cfg.cliId) === 'traex'
+          ? { traeHome: sessionTraexHome(ds.session.sessionId, ds.larkAppId, ds.workingDir ?? ds.session.workingDir) }
+          : {}),
         pricing: resolvePricingConfig(cfg.pricing),
       });
     } catch { /* missing native usage is omitted */ }
@@ -687,7 +732,7 @@ async function settleDisconnectedReplyCard(store: TurnReplyCardStore, record: im
       const fileKey = await uploadFile(record.larkAppId, file);
       beforeEffect();
       const content = JSON.stringify({ file_key: fileKey });
-      return record.rootId && record.rootId !== record.chatId
+      return record.rootId?.startsWith('om_') && record.rootId !== record.chatId
         ? replyMessage(record.larkAppId, record.rootId, content, 'file', true, uuid, undefined, { beforeWrite: beforeEffect })
         : sendMessage(record.larkAppId, record.chatId, content, 'file', uuid, undefined, { beforeWrite: beforeEffect });
     },

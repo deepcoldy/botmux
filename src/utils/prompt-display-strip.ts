@@ -1,4 +1,27 @@
 /**
+ * The narrow title/preview cleaner's tag set. Kept deliberately small — it is
+ * the mirror of blocks that can lead an envelope-less prompt, not the full
+ * envelope set (see {@link BOTMUX_ENVELOPE_TAGS}).
+ *
+ * `attrs:false` mirrors the legacy literal opener (`<botmux_formatting>` with
+ * no attributes); `attrs:true` mirrors the legacy `<tag\b[^>]*>` opener (a
+ * word boundary after the name, then any characters up to `>`).
+ */
+type DisplayTagSpec = { tag: string; attrs: boolean; form: 'paired' | 'self' };
+const DISPLAY_TAG_SPECS: readonly DisplayTagSpec[] = [
+  { tag: 'botmux_formatting', attrs: false, form: 'paired' },
+  { tag: 'botmux_response_style', attrs: false, form: 'paired' },
+  { tag: 'botmux_steward', attrs: true, form: 'paired' },
+  // Order is load-bearing and must match the legacy regex chain:
+  // message_location runs BEFORE cross_chat_reply_hint. Removing an inner
+  // self-closing <message_location/> first changes where the outer
+  // cross_chat opener's first '>' falls; reversing the order over-strips
+  // nested malformed overlaps.
+  { tag: 'message_location', attrs: true, form: 'self' },
+  { tag: 'cross_chat_reply_hint', attrs: true, form: 'paired' },
+];
+
+/**
  * Strip botmux-internal prompt blocks from text that is shown back to a human
  * as the user's own words (/adopt titles, /rewind previews, card excerpts).
  *
@@ -9,19 +32,61 @@
  * strip removes the angle brackets but leaves the block's body in the visible
  * text, so the whole element (tags + body) must go.
  *
- * Scope is deliberately limited to `<botmux_formatting>`: other leading blocks
- * (e.g. `<session_id>` on envelope-less codex shapes) pre-date this feature on
- * the same unreachable-in-practice picker path and changing their handling here
- * would mix an unrelated behavior change into the feature.
+ * Linear O(N) per-pattern removers chained in the SAME order as the legacy
+ * regex chain, preserving its opening boundaries (literal `<tag>` for
+ * formatting/response_style; `<tag\b[^>]*>` for the attribute-bearing tags)
+ * and element forms. The legacy lazy regexes were O(N²) on repeated UNCLOSED
+ * opens (each opener rescanned the tail for a close); here every search region
+ * is consumed by advancing the cursor, and a paired tag with no close anywhere
+ * ends that pass immediately. Malformed input only — every block botmux itself
+ * renders is well-formed.
  */
 export function stripBotmuxDisplayBlocks(text: string): string {
-  return text
-    .replace(/<botmux_formatting>[\s\S]*?<\/botmux_formatting>/g, ' ')
-    // response-style rides the same appended-after-user shape in bare
-    // (transcript + solo) turns, so title/picker mirrors must drop it too.
-    .replace(/<botmux_response_style>[\s\S]*?<\/botmux_response_style>/g, ' ')
-    .replace(/<message_location\b[^>]*\/>/g, ' ')
-    .replace(/<cross_chat_reply_hint\b[^>]*>[\s\S]*?<\/cross_chat_reply_hint>/g, ' ');
+  return DISPLAY_TAG_SPECS.reduce((acc, spec) => removeDisplayPattern(acc, spec), text);
+}
+
+function isWordChar(ch: string | undefined): boolean {
+  return ch !== undefined && /[A-Za-z0-9_]/.test(ch);
+}
+
+function removeDisplayPattern(text: string, spec: DisplayTagSpec): string {
+  const literal = `<${spec.tag}`;
+  const closeTag = `</${spec.tag}>`;
+  const n = text.length;
+  const out: string[] = [];
+  let cursor = 0; // start of the unprocessed tail
+  while (cursor < n) {
+    const openIdx = text.indexOf(literal, cursor);
+    if (openIdx === -1) { out.push(text.slice(cursor)); break; }
+    out.push(text.slice(cursor, openIdx)); // verbatim gap before this opener
+    const afterName = openIdx + literal.length; // char right after the tag name
+    if (!spec.attrs) {
+      // Legacy exact opener `<tag>` (no attributes).
+      if (text[afterName] !== '>') { out.push('<'); cursor = openIdx + 1; continue; }
+    } else if (isWordChar(text[afterName])) {
+      // Legacy `\b` boundary: `<tagX>` is not `<tag\b…>`.
+      out.push('<'); cursor = openIdx + 1; continue;
+    }
+    const gt = text.indexOf('>', afterName);
+    if (gt === -1) { out.push(text.slice(openIdx)); break; }
+    if (spec.form === 'self') {
+      // message_location matches only the self-closing `<tag … />` form.
+      if (text[gt - 1] === '/') { out.push(' '); cursor = gt + 1; }
+      else { out.push(text.slice(openIdx, gt + 1)); cursor = gt + 1; }
+      continue;
+    }
+    const closeIdx = text.indexOf(closeTag, gt + 1);
+    if (closeIdx === -1) {
+      // No close after this opener, so no later opener can match either; emit
+      // the rest verbatim in one shot (avoids repeated tail scans).
+      out.push(text.slice(openIdx));
+      cursor = n;
+      break;
+    }
+    out.push(' ');
+    cursor = closeIdx + closeTag.length;
+  }
+  return out.join('');
 }
 
 /**

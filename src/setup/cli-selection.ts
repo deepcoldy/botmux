@@ -21,6 +21,7 @@
  *   - 展示：`CLI_SELECT_OPTIONS`（扁平，web 下拉 + 非 TTY 回退）/ `CLI_SELECT_TREE`（级联，终端 TUI）
  *   - 解析：`resolveCliSelection(key)` → `{ cliId, wrapperCli? }`（纯映射，无副作用）
  */
+import { TMATES_WRAPPER } from '../adapters/tmates/selection.js';
 import { CLI_ID_CHOICES, CLI_OPTIONS } from './bot-config-editor.js';
 import type { CliId } from '../adapters/cli/types.js';
 import type { CliLaunchMode } from '../core/cli-launch-mode.js';
@@ -171,6 +172,10 @@ const TTADK_VARIANTS: ReadonlyArray<CliSelectOption> = [
   TTADK_X_CLAUDE, TTADK_X_CODEX, TTADK_X_OPENCODE, TTADK_X_COCO, TTADK_X_CURSOR,
 ];
 
+const TMATES: CliSelectOption = {
+  key: 'tmates', label: 'TMates Managed Agent', cliId: 'remote-runner', wrapperCli: TMATES_WRAPPER,
+};
+
 /** 顶层 CLI 之外、纯 wrapperCli 网关分组（不对应任何原生 cliId），追加到树/列表末尾。 */
 const EXTRA_GATEWAY_GROUPS: ReadonlyArray<CliSelectGroup> = [
   { key: 'cjadk', label: 'CJADK', children: CJADK_VARIANTS },
@@ -212,6 +217,7 @@ export const CLI_SELECT_TREE: ReadonlyArray<CliSelectGroup> = [
     return [{ key: o.id, label: o.label, option: { key: o.id, label: o.label, cliId: o.id } }];
   }),
   ...EXTRA_GATEWAY_GROUPS,
+  { key: TMATES.key, label: TMATES.label, option: TMATES },
 ];
 
 /**
@@ -235,6 +241,7 @@ export const CLI_SELECT_OPTIONS: ReadonlyArray<CliSelectOption> = [
   }),
   ...CJADK_VARIANTS,
   ...TTADK_VARIANTS,
+  TMATES,
 ];
 
 const OPTION_BY_KEY: ReadonlyMap<string, CliSelectOption> = new Map(
@@ -263,7 +270,7 @@ export function selectionKeyForBot(cliId: string, wrapperCli?: string, cliLaunch
     if (match) return match.key;
   }
   if (wrapperCli && wrapperCli.trim()) {
-    const match = CLI_SELECT_OPTIONS.find((o) => o.wrapperCli === wrapperCli.trim());
+    const match = CLI_SELECT_OPTIONS.find((o) => o.wrapperCli === wrapperCli.trim() && (o !== TMATES || o.cliId === cliId));
     if (match) return match.key;
   }
   return cliId;

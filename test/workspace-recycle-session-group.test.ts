@@ -155,14 +155,8 @@ it('/resume evicts a live codex-pool command placeholder at the anchor, restores
   expect(store.getOwnedSession(placeholder.sessionId)?.status).toBe('closed');
   expect(getSessionGroup(CHAT)?.lastSessionId).toBe(real.sessionId);
   await vi.waitFor(() => expect(publish).toHaveBeenCalledWith({
-    type: 'session.update',
-    body: {
-      sessionId: real.sessionId,
-      patch: {
-        status: 'active', closedAt: null, restoreFailed: null,
-        queuedActivationPending: null, queuedActivationTailCount: null,
-      },
-    },
+    type: 'session.spawned',
+    body: { session: expect.objectContaining({ sessionId: real.sessionId, status: 'dormant' }) },
   }));
   publish.mockRestore();
 });

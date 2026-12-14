@@ -140,6 +140,8 @@ rl.on('line', async (line) => {
         agentInfo: { name: 'qodercli', version: '1.1.103' },
         agentCapabilities: {
           loadSession: true,
+          // Positive multimodal frame test expects images to pass the gate.
+          promptCapabilities: { image: true },
           sessionCapabilities: { resume: {}, close: {}, fork: {}, list: {}, delete: {} },
         },
       },
