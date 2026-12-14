@@ -13,9 +13,11 @@
  * replaced (so the shell carries the CSRF meta), everything else is the real
  * Dashboard.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import type { ChildProcess } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -37,7 +39,7 @@ afterEach(async () => {
   await releaseWecomCorePorts();
 });
 
-async function startDashboard() {
+async function startDashboard(sessionDaemonPort?: number) {
   const root = mkdtempSync(join(tmpdir(), 'customization-scope-auth-'));
   roots.push(root);
   const home = join(root, 'home');
@@ -45,7 +47,14 @@ async function startDashboard() {
   const data = join(configDir, 'data');
   mkdirSync(data, { recursive: true });
   const bots = join(configDir, 'bots.json');
-  writeFileSync(bots, '[]');
+  const appId = 'cli-test-guidance';
+  writeFileSync(bots, JSON.stringify(sessionDaemonPort ? [{ larkAppId: appId, larkAppSecret: 'fixture', cliId: 'codex-app' }] : []));
+  if (sessionDaemonPort) {
+    const dir = join(data, 'dashboard-daemons');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, appId + '.json'), JSON.stringify({ larkAppId: appId, botName: 'test', botIndex: 0,
+      ipcPort: sessionDaemonPort, pid: process.pid, startedAt: Date.now(), lastHeartbeat: Date.now() }));
+  }
   writeFileSync(join(configDir, '.env'), '');
   writeFileSync(join(configDir, '.dashboard-secret'), 'customization-scope-auth-secret', { mode: 0o600 });
   const token = loadOrCreatePersistedToken(join(configDir, '.dashboard-token'));
@@ -77,7 +86,7 @@ async function startDashboard() {
         if ((await fetch(`${base}/api/settings`, { headers: { cookie } })).ok) {
           // A bound platform with an unreachable URL: identities its proxy injects are accepted.
           writeFileSync(join(configDir, 'platform.json'), JSON.stringify({ platformUrl: 'http://127.0.0.1:1', machineId: 'isolated-machine', machineToken: 'isolated-token' }), { mode: 0o600 });
-          return { base, cookie, data };
+          return { base, cookie, data, configDir };
         }
       }
     } catch { /* still starting */ }
@@ -148,3 +157,99 @@ describe('Dashboard: the customization API\'s WeCom scope', () => {
     expect((await send(base, 'PUT', '/api/customization/prompt', { ...hostAdmin, origin: base }, { locale: 'zh', key: 'ai.routing.intro', value: 'ADMIN' })).status).toBe(200);
   }, 60_000);
 });
+it('accepts private chat from a Dashboard co-manager without granting owner-only actions', async () => {
+  const path = '/api/sessions/test-guidance/private-guidance';
+  const media = '/api/sessions/test-guidance/media/duty-image-fixture/0';
+  const guidanceV2 = `${path}-v2`;
+  let upgraded = false;
+  const received: unknown[] = [];
+  const mediaRequests: string[] = [];
+  const daemon = createServer(async (request, response) => {
+    if (request.url === '/api/events') {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write(': ready\n\n');
+      return;
+    }
+    response.setHeader('content-type', 'application/json');
+    if (request.url === '/api/sessions') {
+      response.end(JSON.stringify({ sessions: [{ sessionId: 'test-guidance', status: 'active', cliId: 'codex-app' }] }));
+    } else if (request.url === guidanceV2 && !upgraded) {
+      response.writeHead(404).end('{"error":"unknown_route"}');
+    } else if ((request.url === path || request.url === guidanceV2) && request.method === 'POST') {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(chunk);
+      received.push({ route: request.url, body: JSON.parse(Buffer.concat(chunks).toString()) });
+      response.end('{"ok":true}');
+    } else if (request.url === media) {
+      mediaRequests.push(request.url);
+      response.end('{"ok":true}');
+    } else {
+      response.end('{"schedules":[]}');
+    }
+  });
+  daemon.listen(0, '127.0.0.1');
+  await once(daemon, 'listening');
+  try {
+    const { base, cookie } = await startDashboard((daemon.address() as AddressInfo).port);
+    const manager = { cookie, 'x-botmux-actor': 'on_manager', 'x-botmux-role': 'owner', 'x-botmux-scopes': 'terminal:control' };
+    const headers = { ...manager, origin: base, 'x-botmux-csrf': await csrfFor(base, manager) };
+    await vi.waitFor(async () => {
+      const list = await send(base, 'GET', '/api/sessions', manager);
+      expect(list.body.sessions).toEqual(expect.arrayContaining([expect.objectContaining({ sessionId: 'test-guidance' })]));
+    }, { timeout: 8000 });
+    const caps = '/api/workbench/capabilities';
+    const history = '/api/sessions/test-guidance/history';
+    expect((await send(base, 'GET', caps, manager)).body.capabilities.canAppendPrivateHistory).toBe(true);
+    expect((await send(base, 'GET', history, manager)).status).toBe(200);
+    expect((await send(base, 'GET', '/api/sessions/test-guidance/turns', manager)).status).toBe(401);
+    const input = { op: 'append', text: 'test' };
+    expect((await send(base, 'POST', path, headers, { op: 'open' })).status).toBe(200);
+    expect((await send(base, 'POST', path, headers, input)).status).toBe(404);
+    expect((await send(base, 'GET', media, manager)).status).toBe(200);
+    upgraded = true;
+    expect((await send(base, 'POST', path, headers, { ...input, coManager: { unionId: 'on_other' } })).status).toBe(200);
+    expect((await send(base, 'POST', path, headers, { ...input, allowPublish: true })).status).toBe(403);
+    for (const op of ['guide', 'publish-answer', 'ask', 'publish', 'inspect']) {
+      expect((await send(base, 'POST', path, headers, { op })).status).toBe(403);
+    }
+    expect((await send(base, 'POST', path, { ...manager, origin: base }, { op: 'append' })).status).toBe(403);
+    const viewer = { cookie, 'x-botmux-role': 'guest', 'x-botmux-actor': 'on_reader' };
+    expect((await send(base, 'GET', caps, viewer)).body.capabilities.canAppendPrivateHistory).not.toBe(true);
+    expect((await send(base, 'GET', history, viewer)).status).toBe(401);
+    expect((await send(base, 'GET', media, viewer)).status).toBe(401);
+    expect((await send(base, 'POST', path, { ...viewer, origin: base, 'x-botmux-csrf': await csrfFor(base, viewer) }, input)).status).toBe(403);
+    expect((await send(base, 'POST', path, {}, { op: 'append' })).status).toBe(401);
+    // A platform `owner` role without an actor union id is a machine grant, not
+    // a person: it must not enter the self-identity append surface.
+    const actorlessOwner = { cookie, 'x-botmux-role': 'owner' };
+    expect((await send(base, 'GET', caps, actorlessOwner)).body.capabilities.canAppendPrivateHistory).not.toBe(true);
+    expect((await send(base, 'GET', history, actorlessOwner)).status).not.toBe(200);
+    expect((await send(base, 'POST', path, { ...actorlessOwner, origin: base }, input)).status).toBe(403);
+    const admin = { ...manager, 'x-botmux-scopes': 'terminal:control,dashboard:manage' };
+    const adminHeaders = { ...admin, origin: base, 'x-botmux-csrf': await csrfFor(base, admin) };
+    expect((await send(base, 'POST', path, adminHeaders, { op: 'open' })).status).toBe(200);
+    for (const op of ['guide', 'publish-answer', 'publish']) {
+      expect((await send(base, 'POST', path, adminHeaders, { op })).status).toBe(403);
+    }
+    expect(received).toEqual([
+      { route: path, body: { op: 'open', coManager: { unionId: 'on_manager' } } },
+      { route: guidanceV2, body: { ...input, coManager: { unionId: 'on_manager' } } },
+      { route: path, body: { op: 'open', coManager: { unionId: 'on_manager' } } },
+    ]);
+    expect(mediaRequests).toEqual([media]);
+    // Actorless platform owner WITH dashboard:manage is authed but is not the
+    // legacy machine owner: CSRF/open work, yet proxy-publish must be blocked
+    // by the broad platform-owner prohibition (not the narrow coManager one).
+    const actorlessAdmin = { cookie, 'x-botmux-role': 'owner', 'x-botmux-scopes': 'terminal:control,dashboard:manage' };
+    const actorlessAdminHeaders = { ...actorlessAdmin, origin: base, 'x-botmux-csrf': await csrfFor(base, actorlessAdmin) };
+    expect((await send(base, 'POST', path, actorlessAdminHeaders, { op: 'open' })).status).toBe(200);
+    const actorlessPublish = await send(base, 'POST', path, actorlessAdminHeaders, { op: 'publish' });
+    expect(actorlessPublish.status).toBe(403);
+    expect(actorlessPublish.body.error).toBe('需要后台管理员身份');
+    const actorlessGuide = await send(base, 'POST', path, actorlessAdminHeaders, { op: 'guide' });
+    expect(actorlessGuide.status).toBe(403);
+  } finally {
+    daemon.closeAllConnections();
+    await new Promise<void>(done => daemon.close(() => done()));
+  }
+}, 25_000);

@@ -4,6 +4,7 @@ import { useClosedHistorySearch } from './closed-history-search.js';
 import { controlCsrfHeaders } from './control-csrf.js';
 import { supportsPrivateGuidance } from '../../utils/duty-turn.js';
 import { PrivateGuidancePanel } from './private-guidance-panel.js';
+import { ui } from './ui.js';
 
 function DutySessionRow({ row, open, updated }: { row: WorkbenchSessionRow; open(): void; updated: number }) {
   const [question, setQuestion] = useState('');
@@ -43,6 +44,7 @@ export function DutySessionsPage({ sessions }: { sessions: WorkbenchSessionRow[]
     {rows.length > limit && <button onClick={() => setLimit(n => n + 15)}>显示更多会话</button>}
     {rows.length === 0 && <p role="status">{search ? '没有找到匹配的会话' : '暂无可用的飞书群会话'}</p>}
     {selected && <PrivateGuidancePanel sessionId={selected.sessionId} group={selected.chatDisplayName || selected.chatId || ''}
+      canPublish={ui.hostTerminal === true || ui.workbenchCapabilities.canRequestGuidance === true}
       close={() => setSelected(undefined)} />}
   </main>;
 }

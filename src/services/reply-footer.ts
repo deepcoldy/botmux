@@ -1,6 +1,6 @@
 /** Reply-footer display policy. Missing values preserve existing behavior. */
 export const REPLY_FOOTER_KEYS = [
-  'replyFooterEnabled', 'replyFooterBrand', 'replyFooterModel', 'replyFooterEffortSource',
+  'replyFooterEnabled', 'replyFooterBrand', 'replyFooterConsole', 'replyFooterModel', 'replyFooterEffortSource',
   'replyFooterUsage', 'replyFooterRecipients', 'replyFooterVoice',
 ] as const;
 export type ReplyFooterKey = typeof REPLY_FOOTER_KEYS[number];
@@ -26,6 +26,7 @@ export function resolveReplyFooterPolicy(preferences: ReplyFooterPreferences = {
   return {
     enabled,
     brand: enabled && preferences.replyFooterBrand !== false,
+    console: enabled && preferences.replyFooterConsole !== false,
     model: enabled && preferences.replyFooterModel !== false,
     // Also applies to model identity in the live status card, independently of footer visibility.
     effortSource: preferences.replyFooterEffortSource !== false,
