@@ -2637,7 +2637,7 @@ export async function cmdSetupScripted(
         async (sourceAppId, sourceOwnerOpenId) => {
           usedSourceBotForOwner = true;
           const sourceBot = existing.find(bot => bot?.larkAppId === sourceAppId);
-          if (!sourceBot || (!sourceBot.larkAppSecret && sourceBot.larkTransport?.mode !== 'hosted')) return undefined;
+          if (!sourceBot || (!sourceBot.larkAppSecret && !sourceBot.clientAssertion && sourceBot.larkTransport?.mode !== 'hosted')) return undefined;
           // A deliberate account/platform switch may create under another
           // developer tenant, where the source app's union_id is not stable.
           // Require an explicit target-account identity before creating.
@@ -2651,6 +2651,7 @@ export async function cmdSetupScripted(
             botBrand(sourceBot),
             {
               openApiBaseUrl: sourceBot.openApiBaseUrl,
+              clientAssertion: sourceBot.clientAssertion,
               larkTransport: sourceBot.larkTransport,
             },
           );
@@ -2870,6 +2871,7 @@ export async function cmdSetupScripted(
     const { validateCredentials } = await import('./setup/verify-permissions.js');
     const v = await validateCredentials(bot.larkAppId, bot.larkAppSecret, botBrand(bot), {
       openApiBaseUrl: bot.openApiBaseUrl,
+      clientAssertion: bot.clientAssertion,
       larkTransport: bot.larkTransport,
     });
     if (!v.ok) {
@@ -2896,6 +2898,7 @@ export async function cmdSetupScripted(
       bot.allowedUsers ?? [],
       {
         openApiBaseUrl: bot.openApiBaseUrl,
+        clientAssertion: bot.clientAssertion,
         larkTransport: bot.larkTransport,
       },
     );
@@ -3137,10 +3140,12 @@ export async function cmdSetupScripted(
       failSetupScripted(cmd.json, `AppID ${edited.larkAppId} 已被另一个机器人使用，配置未修改。`);
       return;
     }
-    if ((appIdChanged || edited.larkAppSecret !== original.larkAppSecret) && edited.apiOnly !== true) {
+    const assertionChanged = JSON.stringify(edited.clientAssertion ?? null) !== JSON.stringify(original.clientAssertion ?? null);
+    if ((appIdChanged || edited.larkAppSecret !== original.larkAppSecret || assertionChanged) && edited.apiOnly !== true) {
       const { validateCredentials } = await import('./setup/verify-permissions.js');
       const v = await validateCredentials(edited.larkAppId, edited.larkAppSecret, botBrand(edited), {
         openApiBaseUrl: edited.openApiBaseUrl,
+        clientAssertion: edited.clientAssertion,
         larkTransport: edited.larkTransport,
       });
       if (!v.ok) {
@@ -3413,11 +3418,13 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
         // (cmdRestart 不校验凭证, 只 cmdStart 校验, 所以编辑路径必须自己兜.)
         const appIdChanged = edited.larkAppId !== original.larkAppId;
         const appSecretChanged = edited.larkAppSecret !== original.larkAppSecret;
-        if ((appIdChanged || appSecretChanged) && edited.apiOnly !== true) {
+        const assertionChanged = JSON.stringify(edited.clientAssertion ?? null) !== JSON.stringify(original.clientAssertion ?? null);
+        if ((appIdChanged || appSecretChanged || assertionChanged) && edited.apiOnly !== true) {
           console.log(`\n${t('setup.credentials.validating')}`);
           const { validateCredentials } = await import('./setup/verify-permissions.js');
           const v = await validateCredentials(edited.larkAppId, edited.larkAppSecret, botBrand(edited), {
             openApiBaseUrl: edited.openApiBaseUrl,
+            clientAssertion: edited.clientAssertion,
             larkTransport: edited.larkTransport,
           });
           if (!v.ok) {

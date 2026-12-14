@@ -202,7 +202,7 @@ export async function findInvalidFleetCredentials(
         normalizeBrand(opts.brandOf(bot)),
         typeof bot.openApiBaseUrl === 'string' ? bot.openApiBaseUrl : undefined,
       ).openApi;
-      if (isUnsupportedClientAssertionBaseCombo(!!assertionConfig, effectiveOpenApiOrigin)) {
+      if (isUnsupportedClientAssertionBaseCombo(!!assertionConfig, effectiveOpenApiOrigin, Boolean(assertionConfig?.oauthBaseUrl))) {
         invalid.push({ appId: rawAppId.trim(), reason: CLIENT_ASSERTION_CUSTOM_BASE_UNSUPPORTED_MESSAGE });
         continue;
       }

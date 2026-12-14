@@ -92,7 +92,8 @@ import { parseTriggerUserAuthConfig } from './services/trigger-user-auth.js';
 import { parseExternalActorAuthorizationConfig } from './services/external-actor-authorizer.js';
 import { parseBudgetConfig } from './services/budget-tracker.js';
 import { type Brand, normalizeBrand, assertEffectiveClientAssertionCombo } from './im/lark/lark-runtime-hosts.js';
-import { assertLarkClientAssertionConfig, normalizeLarkClientAssertionConfig, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
+import { assertLarkClientAssertionConfig, clearClientAssertionCache, normalizeLarkClientAssertionConfig, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
+import { clearClientAssertionRegistry, clearTenantAccessTokenCache, syncClientAssertionApp } from './im/lark/lark-auth.js';
 import {
   createDirectLarkClient,
   createHostedLarkClient,
@@ -3094,6 +3095,9 @@ export function __testOnly_resetBotRegistry(): void {
   bots.clear();
   activeOpenApiBaseUrls.clear();
   larkDomainConnections.clear();
+  clearClientAssertionCache();
+  clearTenantAccessTokenCache();
+  clearClientAssertionRegistry();
   parsedNativeSubagentRuntimeStatus = new WeakMap();
   loadedConfigPath = undefined;
   loadedConfigProvenance = undefined;
@@ -3298,7 +3302,7 @@ function createRegisteredLarkClients(cfg: BotConfig, domain: string): { client: 
   const clientParams = {
     appId: cfg.larkAppId,
     appSecret: cfg.larkAppSecret,
-    clientAssertion: cfg.clientAssertion,
+    clientAssertion: normalizeLarkClientAssertionConfig(cfg.clientAssertion),
     domain,
     logger: larkLogger,
   };
@@ -3319,13 +3323,20 @@ export function registerBot(cfg: BotConfig): BotState {
   const nativeSubagentRuntimeState = settleNativeSubagentRuntimeState(cfg);
   // 按五层有效域拒绝 clientAssertion + 私有网关组合（env/user/platform 也算），
   // 守卫先于 SDK Client/WS 构造；返回的有效域直接用于 transport。
+  const normalizedAssertion = cfg.larkTransport?.mode === 'hosted'
+    ? undefined
+    : normalizeLarkClientAssertionConfig(cfg.clientAssertion);
   const openApiBaseUrl = assertEffectiveClientAssertionCombo(
     normalizeBrand(cfg.brand),
     cfg.openApiBaseUrl,
-    cfg.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
+    !!normalizedAssertion,
+    Boolean(normalizedAssertion?.oauthBaseUrl),
   );
+  clearClientAssertionCache(cfg.larkAppId);
+  clearTenantAccessTokenCache(cfg.larkAppId);
   const { client, uploadClient } = createRegisteredLarkClients(cfg, openApiBaseUrl);
   syncHostedOAuthApp(cfg.larkAppId, cfg.larkTransport?.mode === 'hosted');
+  syncClientAssertionApp(cfg.larkAppId, normalizedAssertion);
   const state: BotState = {
     config: cfg,
     nativeSubagentRuntimeState,
@@ -3470,10 +3481,14 @@ export function refreshBotOpenApiTransport(larkAppId: string): boolean {
   if (!state) return false;
   // 热切目标按五层有效域做组合守卫：不支持的组合在替换 Client/WS 之前抛出，
   // 旧 transport/active 域保持不变，错误经 IPC 回到调用方。
+  const normalizedAssertion = state.config.larkTransport?.mode === 'hosted'
+    ? undefined
+    : normalizeLarkClientAssertionConfig(state.config.clientAssertion);
   const nextDomain = assertEffectiveClientAssertionCombo(
     normalizeBrand(state.config.brand),
     state.config.openApiBaseUrl,
-    state.config.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(state.config.clientAssertion),
+    !!normalizedAssertion,
+    Boolean(normalizedAssertion?.oauthBaseUrl),
   );
   const previousDomain = activeOpenApiBaseUrls.get(larkAppId) ?? nextDomain;
   if (previousDomain === nextDomain) {
@@ -3506,10 +3521,14 @@ export function refreshBotOpenApiTransport(larkAppId: string): boolean {
 export function reloadBotOpenApiBaseUrl(larkAppId: string, openApiBaseUrl: string | undefined): boolean {
   const state = getBot(larkAppId);
   // 先按候选值（含 env/user/platform 层）校验；拒绝时不改动 config、不替换 transport。
+  const normalizedAssertion = state.config.larkTransport?.mode === 'hosted'
+    ? undefined
+    : normalizeLarkClientAssertionConfig(state.config.clientAssertion);
   assertEffectiveClientAssertionCombo(
     normalizeBrand(state.config.brand),
     openApiBaseUrl,
-    state.config.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(state.config.clientAssertion),
+    !!normalizedAssertion,
+    Boolean(normalizedAssertion?.oauthBaseUrl),
   );
   state.config.openApiBaseUrl = openApiBaseUrl;
   return refreshBotOpenApiTransport(larkAppId);
@@ -3619,10 +3638,14 @@ export function createDetachedLarkClient(
   cfg: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'clientAssertion' | 'openApiBaseUrl' | 'larkTransport'>,
   transport?: HostedLarkTransport,
 ): LarkClient {
+  const normalizedAssertion = cfg.larkTransport?.mode === 'hosted'
+    ? undefined
+    : normalizeLarkClientAssertionConfig(cfg.clientAssertion);
   const domain = assertEffectiveClientAssertionCombo(
     normalizeBrand(cfg.brand),
     cfg.openApiBaseUrl,
-    cfg.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
+    !!normalizedAssertion,
+    Boolean(normalizedAssertion?.oauthBaseUrl),
   );
   if (cfg.larkTransport?.mode === 'hosted') {
     return createHostedLarkClientForConfig(cfg, domain, 'probe', detachedLarkLogger, transport);
@@ -3630,7 +3653,7 @@ export function createDetachedLarkClient(
   const client = createDirectLarkClient({
     appId: cfg.larkAppId,
     appSecret: cfg.larkAppSecret,
-    clientAssertion: cfg.clientAssertion,
+    clientAssertion: normalizedAssertion,
     domain,
     logger: detachedLarkLogger,
   });

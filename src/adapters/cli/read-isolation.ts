@@ -145,9 +145,16 @@ export function writeSendCredFile(path: string, json: string, lockTarget?: strin
  *  transport session of the same bot still sends with. Such a worker's sandbox
  *  is denied this file anyway. */
 export function writeWorkerSendCred(sessionDataDir: string, cred: {
-  larkAppId: string; larkAppSecret?: string; larkHosted?: boolean; brand?: string; apiOnly?: boolean; feedback?: unknown;
+  larkAppId: string;
+  larkAppSecret?: string;
+  larkHosted?: boolean;
+  clientAssertion?: import('../../im/lark/client-assertion.js').LarkClientAssertionConfig;
+  openApiBaseUrl?: string;
+  brand?: string;
+  apiOnly?: boolean;
+  feedback?: unknown;
 }): void {
-  if (!cred.larkHosted && !cred.larkAppSecret?.trim()) return;
+  if (!cred.larkHosted && !cred.clientAssertion && !cred.larkAppSecret?.trim()) return;
   const credPath = sendCredFilePath(sessionDataDir, cred.larkAppId);
   mkdirSync(dirname(credPath), { recursive: true });
   // Hosted BOT_HOME carries only a host-relay descriptor. In particular, never
