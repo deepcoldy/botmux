@@ -181,6 +181,7 @@ import { handleWebhookRoute } from './dashboard/webhook-routes.js';
 import { handleHostedLarkRoute } from './dashboard/hosted-lark-route.js';
 import {
   handleLocalHostedEnrollmentRoute,
+  handleLocalHostedRevertDirectRoute,
   handlePlatformHostedEnrollmentRoute,
 } from './dashboard/hosted-enrollment-route.js';
 import {
@@ -3956,6 +3957,17 @@ function configuredBrands(): Map<string, string | undefined> {
   return brandMapByAppId(loadBotConfigs);
 }
 
+function configuredTransportModes(): Map<string, 'direct' | 'hosted'> {
+  try {
+    return new Map(loadBotConfigs().map(bot => [
+      bot.larkAppId,
+      bot.larkTransport?.mode === 'hosted' ? 'hosted' : 'direct',
+    ]));
+  } catch {
+    return new Map();
+  }
+}
+
 function configuredBotAgentFields(): Map<string, ConfiguredBotAgentFields> {
   try {
     return new Map(loadBotConfigs().map(b => [b.larkAppId, {
@@ -4040,6 +4052,7 @@ async function configuredBotDefaultsRecoveryRows(
           cliId: bot.cliId,
           apiOnly: bot.apiOnly,
           brand: bot.brand,
+          transportMode: bot.larkTransport?.mode === 'hosted' ? 'hosted' : 'direct',
           cliRuntime: bot.cliRuntime,
           cliPathOverride: bot.cliRuntime ? undefined : bot.cliPathOverride,
           wrapperCli: bot.wrapperCli,
@@ -7456,6 +7469,12 @@ const server = createServer(async (req, res) => {
       apply: request => hostedEnrollment.apply(request),
     })) return;
 
+    if (await handleLocalHostedRevertDirectRoute(req, res, url, {
+      hostAdmin: legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
+      csrfValid: () => Boolean(requestIdentity && enforceControlCsrf(req, res, requestIdentity)),
+      revert: request => hostedEnrollment.revertToDirect(request),
+    })) return;
+
     // CLI 下拉选项 (id=选择键 + 展示名), 单一事实源在 cli-selection.CLI_SELECT_OPTIONS,
     // 含 aiden×claude / aiden×codex 网关项——前端打开"添加机器人"表单时拉取填充下拉.
     // id 既可能是普通 cliId, 也可能是 'aiden-x-claude' 这类选择键, 由 resolveCliSelection 解析.
@@ -9496,9 +9515,14 @@ const server = createServer(async (req, res) => {
       // 从 configuredBrands（失败安全,返空 Map）按 appId 补进每个 descriptor,
       // 供前端派生飞书后台深链 host;缺配置时前端 normalizeBrand 兜底 feishu。
       const brandByAppId = configuredBrands();
+      const transportModeByAppId = configuredTransportModes();
       const onlineBots = [...registry.list()]
         .map(b => withConfiguredCliId(b, agentFields))
-        .map(b => ({ ...b, brand: brandByAppId.get(b.larkAppId) }))
+        .map(b => ({
+          ...b,
+          brand: brandByAppId.get(b.larkAppId),
+          transportMode: transportModeByAppId.get(b.larkAppId),
+        }))
         .sort((a, b) => a.botIndex - b.botIndex);
       const onlineOut = await Promise.all(onlineBots.map(async d => {
         try {

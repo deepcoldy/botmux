@@ -19,6 +19,7 @@ import {
 import { runDurableConfigMutation } from '../../../services/durable-config-mutation.js';
 import { mutateBotsJsonAtomic } from '../../../setup/bots-store.js';
 import { assertUniqueBotProcessNames, hasOwnerEntry } from '../../../setup/bot-config-editor.js';
+import { validateCredentials } from '../../../setup/verify-permissions.js';
 import { parseBotConfigsFromText } from '../../../bot-registry.js';
 import { normalizeOpenApiBaseUrl } from '../open-api-base-url.js';
 import {
@@ -91,7 +92,11 @@ export type HostedEnrollmentErrorCode =
   | 'previous_platform_not_bound'
   | 'previous_platform_unbind_unsupported'
   | 'previous_platform_unbind_failed'
-  | 'cross_platform_handoff_incomplete';
+  | 'cross_platform_handoff_incomplete'
+  | 'bot_not_hosted'
+  | 'revert_invalid_app_secret'
+  | 'revert_secret_validation_failed'
+  | 'revert_platform_unbind_failed';
 
 export class HostedEnrollmentError extends Error {
   constructor(
@@ -130,6 +135,48 @@ export interface HostedBotEnrollmentResult {
   restarted: boolean;
 }
 
+export interface HostedBotRevertDirectRequest {
+  appId: string;
+  appSecret: string;
+  /** Continue locally when the old platform cannot confirm machine-unbind. */
+  forceLocal?: boolean;
+}
+
+export interface HostedBotRevertDirectResult {
+  ok: true;
+  appId: string;
+  transportMode: 'direct';
+  restarted: boolean;
+  /** False only for an explicit forceLocal continuation; the UI must tell the user to unbind manually. */
+  platformUnbindConfirmed: boolean;
+}
+
+export function parseHostedBotRevertDirectRequest(raw: unknown): HostedBotRevertDirectRequest {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new HostedEnrollmentError('invalid_enrollment_request', '切回直连请求必须是 JSON 对象');
+  }
+  const value = raw as Record<string, unknown>;
+  if (Object.keys(value).some(key => key !== 'appId' && key !== 'appSecret' && key !== 'forceLocal')) {
+    throw new HostedEnrollmentError('invalid_enrollment_request', '切回直连请求包含未知字段');
+  }
+  if (value.forceLocal !== undefined && typeof value.forceLocal !== 'boolean') {
+    throw new HostedEnrollmentError('invalid_enrollment_request', 'forceLocal 必须是布尔值');
+  }
+  const appId = token(value.appId, 'appId', 80);
+  if (!/^cli_[A-Za-z0-9]{1,64}$/.test(appId)) {
+    throw new HostedEnrollmentError('invalid_enrollment_request', 'appId 格式无效');
+  }
+  const appSecret = typeof value.appSecret === 'string' ? value.appSecret.trim() : '';
+  if (!appSecret || appSecret.length > 256 || /[\x00-\x1f\x7f]/.test(appSecret)) {
+    throw new HostedEnrollmentError('invalid_enrollment_request', 'App Secret 不能为空或包含控制字符');
+  }
+  return {
+    appId,
+    appSecret,
+    ...(value.forceLocal !== undefined ? { forceLocal: value.forceLocal as boolean } : {}),
+  };
+}
+
 export interface HostedEnrollmentLocalOptions {
   createBot?: Record<string, unknown>;
   beforeCommit?: () => void;
@@ -155,6 +202,7 @@ export interface HostedEnrollmentServiceOptions {
   botsJsonPath: string;
   readBinding?: (platformUrl: string) => PlatformBinding | null;
   exchange?: (binding: PlatformBinding, request: HostedBotEnrollmentRequest) => Promise<ExchangeResult>;
+  validateDirectCredentials?: typeof validateCredentials;
   unbindPost?: typeof postJson;
   log?: (message: string, extra?: Record<string, unknown>) => void;
   runConfigMutation?: <T>(mutation: () => Promise<T>) => Promise<T>;
@@ -477,8 +525,48 @@ function crossPlatformOperationId(
   return `hosted-cross-platform-${digest}`;
 }
 
+function revertDirectOperationId(
+  appId: string,
+  hosted: ExistingHostedPlatform & { hostedBotId: string },
+  credentialSnapshot: string | null,
+): string {
+  // Include the current credential incarnation so a later re-enrollment of the
+  // same hostedBotId cannot be mistaken for an already-completed old release.
+  // Only the SHA-256 digest leaves this process; raw credential material is
+  // never put on the wire or into logs.
+  const digest = createHash('sha256').update(JSON.stringify([
+    hosted.platformUrl, appId, hosted.hostedBotId, credentialSnapshot,
+  ])).digest('base64url');
+  return `hosted-revert-direct-${digest}`;
+}
+
+function hasActivationConflict(row: Record<string, unknown>): boolean {
+  return row.activationPending === true || Boolean(
+    row.activationStarting || row.activationDeactivating || row.activationCommitted,
+  );
+}
+
+const REVERT_DIRECT_OWNED_FIELDS = new Set(['larkTransport', 'larkAppSecret', 'clientAssertion']);
+
+/** Preserve unrelated same-row edits observed after a lost direct-commit ACK. */
+function mergeRevertRollbackRow(
+  previous: Record<string, unknown>,
+  committed: Record<string, unknown>,
+  latest: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged = { ...previous };
+  const keys = new Set([...Object.keys(committed), ...Object.keys(latest)]);
+  for (const key of keys) {
+    if (REVERT_DIRECT_OWNED_FIELDS.has(key)) continue;
+    if (samePersistedSnapshot({ value: committed[key] }, { value: latest[key] })) continue;
+    if (Object.prototype.hasOwnProperty.call(latest, key)) merged[key] = latest[key];
+    else delete merged[key];
+  }
+  return merged;
+}
+
 export class HostedEnrollmentService {
-  private readonly inFlight = new Map<string, Promise<HostedBotEnrollmentResult>>();
+  private readonly inFlight = new Map<string, Promise<unknown>>();
   private readonly readBinding: (platformUrl: string) => PlatformBinding | null;
   private readonly exchange: (binding: PlatformBinding, request: HostedBotEnrollmentRequest) => Promise<ExchangeResult>;
   private readonly runConfigMutation: <T>(mutation: () => Promise<T>) => Promise<T>;
@@ -496,11 +584,20 @@ export class HostedEnrollmentService {
 
   apply(raw: unknown, local: HostedEnrollmentLocalOptions = {}): Promise<HostedBotEnrollmentResult> {
     const request = parseHostedBotEnrollmentRequest(raw);
-    const previous: Promise<unknown> = this.inFlight.get(request.appId) ?? Promise.resolve();
-    const flight = previous.catch(() => undefined).then(() => this.applySerialized(request, local));
-    this.inFlight.set(request.appId, flight);
+    return this.serialize(request.appId, () => this.applySerialized(request, local));
+  }
+
+  revertToDirect(raw: unknown): Promise<HostedBotRevertDirectResult> {
+    const request = parseHostedBotRevertDirectRequest(raw);
+    return this.serialize(request.appId, () => this.revertToDirectSerialized(request));
+  }
+
+  private serialize<T>(appId: string, operation: () => Promise<T>): Promise<T> {
+    const previous: Promise<unknown> = this.inFlight.get(appId) ?? Promise.resolve();
+    const flight = previous.catch(() => undefined).then(operation);
+    this.inFlight.set(appId, flight);
     return flight.finally(() => {
-      if (this.inFlight.get(request.appId) === flight) this.inFlight.delete(request.appId);
+      if (this.inFlight.get(appId) === flight) this.inFlight.delete(appId);
     });
   }
 
@@ -814,6 +911,357 @@ export class HostedEnrollmentService {
     };
   }
 
+  private async revertToDirectSerialized(
+    request: HostedBotRevertDirectRequest,
+  ): Promise<HostedBotRevertDirectResult> {
+    const { appId, appSecret } = request;
+    const initialRow = this.currentRow(appId);
+    if (!initialRow) {
+      throw new HostedEnrollmentError('bot_not_found', '目标 Bot 不存在，未修改本机配置', 404);
+    }
+    const initialTransport = initialRow.larkTransport;
+    if (!initialTransport || typeof initialTransport !== 'object' || Array.isArray(initialTransport)
+      || (initialTransport as Record<string, unknown>).mode !== 'hosted') {
+      throw new HostedEnrollmentError('bot_not_hosted', '目标 Bot 当前不是平台托管模式，未修改本机配置', 409);
+    }
+    const initialHosted = existingHostedPlatform(initialRow);
+    if (!initialHosted) {
+      throw new HostedEnrollmentError('bot_not_hosted', '目标 Bot 的托管配置无效，未修改本机配置', 409);
+    }
+    if (hasActivationConflict(initialRow)) {
+      throw new HostedEnrollmentError('enrollment_conflict', '目标 Bot 正在进行其它激活变更，请完成后重试', 409);
+    }
+
+    // Only this managed leaf is ever removed. A custom credentialRef in a
+    // hand-edited row may help identify the remote hostedBotId, but is never a
+    // deletion target for this operation.
+    const managedCredentialRef = credentialPath(this.options.botsJsonPath, appId);
+    const previousCredential = this.readRevertCredential(managedCredentialRef);
+    const wasRunning = this.options.isRunning(appId);
+    const brand = initialRow.brand === 'lark' ? 'lark' : 'feishu';
+    const openApiBaseUrl = typeof initialRow.openApiBaseUrl === 'string'
+      ? initialRow.openApiBaseUrl : undefined;
+
+    // Validate directly against Lark before either the remote release or any
+    // local write. Do not propagate upstream messages: a fixed public mapping
+    // keeps even a malformed/malicious upstream response from reflecting the
+    // submitted secret into an API error or log.
+    let validation: Awaited<ReturnType<typeof validateCredentials>>;
+    try {
+      validation = await (this.options.validateDirectCredentials ?? validateCredentials)(
+        appId,
+        appSecret,
+        brand,
+        { openApiBaseUrl, budgetMs: 10_000 },
+      );
+    } catch {
+      throw new HostedEnrollmentError(
+        'revert_secret_validation_failed',
+        'App Secret 校验请求未确认成功，请稍后重试；原托管配置未修改',
+        502,
+      );
+    }
+    if (!validation.ok) {
+      if (validation.error === 'invalid_credentials') {
+        throw new HostedEnrollmentError(
+          'revert_invalid_app_secret',
+          'App Secret 校验未通过，请从对应的飞书 / Lark 开放平台复制后重试；原托管配置未修改',
+          400,
+        );
+      }
+      throw new HostedEnrollmentError(
+        'revert_secret_validation_failed',
+        validation.error === 'network'
+          ? '暂时无法连接飞书开放平台校验 App Secret，请稍后重试；原托管配置未修改'
+          : '飞书开放平台未确认 App Secret 有效，请核对应用状态后重试；原托管配置未修改',
+        validation.error === 'network' ? 502 : 400,
+      );
+    }
+
+    // Validation is a network wait. Recheck both the hosted generation and the
+    // credential snapshot before the irreversible remote release.
+    this.assertRevertSourceUnchanged(initialTransport, this.currentRow(appId));
+    if (this.readRevertCredential(managedCredentialRef) !== previousCredential) {
+      throw new HostedEnrollmentError('enrollment_conflict', '目标 Bot 的托管凭据在操作期间已变化，请重试', 409);
+    }
+    const hostedBeforeRelease = existingHostedPlatform(this.currentRow(appId)) ?? initialHosted;
+    const platformUnbindConfirmed = await this.releaseHostedForRevert(
+      request,
+      hostedBeforeRelease,
+      previousCredential,
+    );
+
+    let previousRecord: Record<string, unknown> | undefined;
+    let committedRecord: Record<string, unknown> | undefined;
+    const mutate = async () => this.runConfigMutation(async () => {
+      const result = mutateBotsJsonAtomic(this.options.botsJsonPath, rows => {
+        const index = rows.findIndex(entry => entry?.larkAppId === appId);
+        const existing = index >= 0 ? rows[index] as Record<string, unknown> : undefined;
+        this.assertRevertSourceUnchanged(initialTransport, existing);
+        previousRecord = { ...existing! };
+        const nextRecord: Record<string, unknown> = {
+          ...existing!,
+          larkAppId: appId,
+          larkAppSecret: appSecret,
+        };
+        delete nextRecord.larkTransport;
+        // This flow explicitly returns to App Secret authentication. Leaving a
+        // hand-edited clientAssertion behind would silently take precedence.
+        delete nextRecord.clientAssertion;
+        const next = [...rows];
+        next[index] = nextRecord;
+        assertUniqueBotProcessNames(next);
+        parseBotConfigsFromText(JSON.stringify(next));
+        committedRecord = nextRecord;
+        return { bots: next, result: undefined };
+      });
+      return result;
+    });
+
+    try {
+      await mutate();
+    } catch (error) {
+      // As with hosted enrollment, a durable coordinator can lose the ACK after
+      // the rename. Continue for the exact row, or for a row that still carries
+      // this request's direct fields plus only unrelated concurrent edits. The
+      // latter also updates both rollback snapshots so those edits survive.
+      if (!committedRecord) throw publicError(error);
+      const committed = this.currentRow(appId);
+      if (!samePersistedSnapshot(committedRecord, committed)) {
+        const reconciled = this.reconcileDriftedRevertCommit(
+          appId,
+          appSecret,
+          previousRecord!,
+          committedRecord,
+        );
+        if (!reconciled) throw publicError(error);
+        committedRecord = reconciled.committed;
+        previousRecord = reconciled.previous;
+      }
+    }
+
+    try {
+      unlinkSecureHostFileSync(managedCredentialRef);
+    } catch {
+      const restored = await this.restoreRevertedHostedState(
+        appId,
+        committedRecord!,
+        previousRecord!,
+        managedCredentialRef,
+        previousCredential,
+      );
+      const rollbackFailed = !restored.ok;
+      throw new HostedEnrollmentError(
+        rollbackFailed ? 'rollback_failed' : 'credential_write_failed',
+        rollbackFailed
+          ? '托管凭据清理失败且原配置恢复未完全确认，请检查该 Bot 配置与凭据'
+          : '托管凭据清理失败，已恢复原托管配置，请稍后重试',
+        500,
+      );
+    }
+
+    try {
+      if (wasRunning) {
+        const stopped = await this.options.stopBot(appId);
+        if (!stopped.ok) throw new Error('stop failed');
+      }
+      const started = await this.options.startBot(appId);
+      if (!started.ok) throw new Error('start failed');
+    } catch {
+      let rollbackFailed = false;
+      // Stop an uncertain partial direct start before restoring the hosted row
+      // and its exact previous 0600 credential snapshot.
+      try {
+        const stopped = await this.options.stopBot(appId);
+        if (!stopped.ok) rollbackFailed = true;
+      } catch { rollbackFailed = true; }
+      const restored = await this.restoreRevertedHostedState(
+        appId,
+        committedRecord!,
+        previousRecord!,
+        managedCredentialRef,
+        previousCredential,
+      );
+      rollbackFailed = !restored.ok || rollbackFailed;
+      // Never pull up the hosted daemon while either its exact config row or
+      // its credential snapshot is still unconfirmed.
+      if (wasRunning && restored.ok) {
+        try {
+          const restoredStart = await this.options.startBot(appId);
+          if (!restoredStart.ok) rollbackFailed = true;
+        } catch { rollbackFailed = true; }
+      }
+      throw new HostedEnrollmentError(
+        rollbackFailed ? 'rollback_failed' : 'lifecycle_failed',
+        rollbackFailed
+          ? '直连启动失败且自动回滚未完全确认，请检查该 Bot 配置与进程状态'
+          : '直连启动失败，已恢复原托管配置与凭据',
+        500,
+      );
+    }
+
+    return {
+      ok: true,
+      appId,
+      transportMode: 'direct',
+      restarted: wasRunning,
+      platformUnbindConfirmed,
+    };
+  }
+
+  private reconcileDriftedRevertCommit(
+    appId: string,
+    appSecret: string,
+    previous: Record<string, unknown>,
+    committed: Record<string, unknown>,
+  ): { committed: Record<string, unknown>; previous: Record<string, unknown> } | null {
+    const latest = this.currentRow(appId);
+    if (!latest || latest.larkTransport !== undefined || latest.clientAssertion !== undefined
+      || latest.larkAppSecret !== appSecret) return null;
+    if (hasActivationConflict(latest)) {
+      throw new HostedEnrollmentError(
+        'enrollment_conflict',
+        '直连配置已落盘，但目标 Bot 同时进入其它激活变更；已保留最新配置与托管凭据，请完成该变更后核对状态',
+        409,
+      );
+    }
+    return {
+      committed: { ...latest },
+      previous: mergeRevertRollbackRow(previous, committed, latest),
+    };
+  }
+
+  private async restoreRevertedHostedState(
+    appId: string,
+    expectedDirect: Record<string, unknown>,
+    previousHosted: Record<string, unknown>,
+    credentialRef: string,
+    previousCredential: string | null,
+  ): Promise<{ ok: boolean; configRestored: boolean; credentialRestored: boolean }> {
+    let configRestored = false;
+    try {
+      await this.rollbackConfig(appId, expectedDirect, previousHosted, false);
+      configRestored = true;
+    } catch {
+      // A durable coordinator can reject after the rollback rename. Reconcile
+      // the exact hosted row instead of coupling credential restoration to the
+      // lost ACK, and never overwrite a genuinely drifted row.
+      try {
+        configRestored = samePersistedSnapshot(previousHosted, this.currentRow(appId));
+      } catch { configRestored = false; }
+    }
+
+    // Attempt this independently even when config rollback failed. The secure
+    // readback also covers a write/remove that completed before reporting an
+    // error, and verifies the regular-file/0600 authority contract again.
+    try { restoreCredential(credentialRef, previousCredential); } catch { /* read back below */ }
+    let credentialRestored = false;
+    try { credentialRestored = readSecureHostFileSync(credentialRef) === previousCredential; } catch {
+      credentialRestored = false;
+    }
+    return {
+      ok: configRestored && credentialRestored,
+      configRestored,
+      credentialRestored,
+    };
+  }
+
+  private readRevertCredential(path: string): string | null {
+    try {
+      return readSecureHostFileSync(path);
+    } catch {
+      throw new HostedEnrollmentError(
+        'credential_write_failed',
+        '现有托管凭据文件不安全，已拒绝切回直连',
+        500,
+      );
+    }
+  }
+
+  private assertRevertSourceUnchanged(
+    initialTransport: unknown,
+    currentRow: Record<string, unknown> | undefined,
+  ): void {
+    if (!currentRow || !samePersistedSnapshot(initialTransport, currentRow.larkTransport)) {
+      throw new HostedEnrollmentError(
+        'enrollment_conflict',
+        '目标 Bot 的托管配置在操作期间已变化，本次操作已中止；请按最新状态重试',
+        409,
+      );
+    }
+    if (hasActivationConflict(currentRow)) {
+      throw new HostedEnrollmentError(
+        'enrollment_conflict',
+        '目标 Bot 在操作期间开始了其它激活变更，本次操作已中止',
+        409,
+      );
+    }
+  }
+
+  private async releaseHostedForRevert(
+    request: HostedBotRevertDirectRequest,
+    hosted: ExistingHostedPlatform,
+    credentialSnapshot: string | null,
+  ): Promise<boolean> {
+    const fail = (reason: string, message: string, statusCode: 409 | 502): false => {
+      if (request.forceLocal !== true) {
+        throw new HostedEnrollmentError(
+          'revert_platform_unbind_failed',
+          `${message}；原托管配置未修改。请稍后重试，或显式勾选强制仅在本地切回直连`,
+          statusCode,
+          hosted.platformUrl,
+        );
+      }
+      // Never include an upstream response/error object: it can reflect bearer
+      // tokens, hosted credentials or the newly submitted direct secret.
+      this.log('[hosted-enrollment] 平台解绑未确认，按 forceLocal 继续切回本地直连', {
+        appId: request.appId,
+        platformUrl: hosted.platformUrl,
+        reason,
+      });
+      return false;
+    };
+
+    const binding = this.readBinding(hosted.platformUrl);
+    if (!binding || binding.platformUrl !== hosted.platformUrl) {
+      return fail('platform_not_bound', '本机未绑定原托管平台，无法确认解绑', 409);
+    }
+    const hostedBotId = this.previousHostedBotId(request.appId, hosted);
+    if (!hostedBotId) {
+      return fail('hosted_bot_id_unavailable', '无法从本机托管配置与凭据确认 hostedBotId', 409);
+    }
+    const identity = { ...hosted, hostedBotId };
+
+    let response: PostJsonResult;
+    try {
+      response = await (this.options.unbindPost ?? postJson)(
+        `${hosted.platformUrl}${HOSTED_BOT_MACHINE_UNBIND_PATH}`,
+        {
+          appId: request.appId,
+          hostedBotId,
+          operationId: revertDirectOperationId(request.appId, identity, credentialSnapshot),
+        },
+        {
+          headers: { authorization: `Bearer ${binding.machineToken}` },
+          timeoutMs: 10_000,
+          freshConnection: true,
+        },
+      );
+    } catch {
+      return fail('network', '原托管平台解绑请求失败或超时', 502);
+    }
+    if (response.status >= 200 && response.status < 300) return true;
+    // A missing record is already released for revert-direct (unlike the old
+    // cross-platform path, where 404 can mean the endpoint is unsupported).
+    if (response.status === 404 || response.status === 410) return true;
+    const payload = responseRecord(response.json);
+    const code = typeof payload.error === 'string' ? payload.error : payload.code;
+    if (typeof code === 'string' && [
+      'hosted_bot_not_found', 'already_unbound', 'machine_not_bound',
+    ].includes(code)) return true;
+    return fail(`http_${response.status || 'unknown'}`, '原托管平台未确认解绑成功', 502);
+  }
+
   private assertEnrollmentTransportUnchanged(
     initialTransport: unknown,
     currentRow: Record<string, unknown> | undefined,
@@ -875,11 +1323,11 @@ export class HostedEnrollmentService {
   }
 
   private previousHostedBotId(
-    request: HostedBotEnrollmentRequest,
+    appId: string,
     previous: ExistingHostedPlatform,
   ): string | undefined {
     if (previous.hostedBotId) return previous.hostedBotId;
-    const path = previous.credentialRef ?? credentialPath(this.options.botsJsonPath, request.appId);
+    const path = previous.credentialRef ?? credentialPath(this.options.botsJsonPath, appId);
     try {
       const raw = readSecureHostFileSync(path);
       if (raw === null) return undefined;
@@ -922,7 +1370,7 @@ export class HostedEnrollmentService {
       return false;
     }
 
-    const hostedBotId = this.previousHostedBotId(request, previous);
+    const hostedBotId = this.previousHostedBotId(request.appId, previous);
     if (!hostedBotId) {
       this.previousPlatformUnbindFailed(
         request,

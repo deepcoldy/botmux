@@ -613,6 +613,8 @@ export type BotDefaultsRow = {
   /** 租户品牌，决定飞书后台深链的 host（feishu.cn vs larksuite.com）。
    *  缺省（旧 payload / 未注册）→ larkConsoleUrl 内 normalizeBrand 兜底 feishu。 */
   brand?: string;
+  /** Hosted rows expose the local recovery action; no credentialRef or platform credential is sent. */
+  transportMode?: 'direct' | 'hosted';
   /** Absent/null is the built-in runtime. Older dashboard payloads omit it. */
   cliRuntime?: CliRuntimeConfig | null;
   /** Legacy path-only executable override, returned only by private Bot Defaults APIs. */

@@ -796,6 +796,14 @@ describe('dashboard bot payload helpers', () => {
       .not.toHaveProperty('brand');
   });
 
+  it('emits only the non-secret transport mode needed by hosted recovery actions', () => {
+    expect(botDefaultsPayload({ larkAppId: 'cli_hosted', transportMode: 'hosted' }, {}))
+      .toMatchObject({ transportMode: 'hosted' });
+    expect(botDefaultsPayload({ larkAppId: 'cli_hosted', transportMode: 'hosted' }, undefined, 'offline'))
+      .toMatchObject({ transportMode: 'hosted', error: 'offline' });
+    expect(botDefaultsPayload({ larkAppId: 'cli_direct' }, {})).not.toHaveProperty('transportMode');
+  });
+
   it('brandMapByAppId maps appId→brand and fails safe to an empty map when config is unreadable', () => {
     // 正常：按 appId 建 brand 映射（feishu bot 的 brand 为 undefined，仍入表）。
     const map = brandMapByAppId(() => [
