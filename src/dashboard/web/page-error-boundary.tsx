@@ -14,6 +14,20 @@ interface PageErrorBoundaryState {
 
 const ERROR_DETAIL_LIMIT = 2000;
 
+function toErrorMessage(error: unknown): string {
+  if (typeof error === 'string') return error;
+  // JSON.stringify 对循环引用 / BigInt 会抛；边界自身绝不能再抛，否则依旧白屏。
+  try {
+    return JSON.stringify(error);
+  } catch {
+    try {
+      return String(error);
+    } catch {
+      return 'Unserializable error';
+    }
+  }
+}
+
 /**
  * 路由页统一错误边界。
  *
@@ -32,7 +46,7 @@ export class PageErrorBoundary extends React.Component<PageErrorBoundaryProps, P
 
   static getDerivedStateFromError(error: unknown): Partial<PageErrorBoundaryState> {
     return {
-      error: error instanceof Error ? error : new Error(typeof error === 'string' ? error : JSON.stringify(error)),
+      error: error instanceof Error ? error : new Error(toErrorMessage(error)),
       copied: false,
     };
   }

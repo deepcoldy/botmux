@@ -35,6 +35,14 @@ function Boom(): React.ReactElement {
   return h('div', { className: 'ok-marker' }, 'OK');
 }
 
+// 抛出不可 JSON 序列化的值（循环引用）：边界的 getDerivedStateFromError
+// 自身也不能因此再抛，否则会退回白屏。
+function CircularBoom(): React.ReactElement {
+  const cyclic: Record<string, unknown> = { kind: 'cyclic' };
+  cyclic.self = cyclic;
+  throw cyclic;
+}
+
 function mount(): TestRenderer.ReactTestRenderer {
   let renderer!: TestRenderer.ReactTestRenderer;
   act(() => {
@@ -70,6 +78,16 @@ describe('PageErrorBoundary', () => {
     expect(panel).toHaveLength(1);
     // 错误文本透出，桌面端拿不到控制台时可复制反馈。
     expect(text(panel[0])).toContain('boom-from-page');
+  });
+
+  it('抛出循环引用等不可序列化的值时仍显示面板，不被边界自身打回白屏', () => {
+    let root!: TestRenderer.ReactTestRenderer;
+    expect(() => {
+      act(() => {
+        root = TestRenderer.create(h(PageErrorBoundary, null, h(CircularBoom)));
+      });
+    }).not.toThrow();
+    expect(byClass(root, 'page-error-card')).toHaveLength(1);
   });
 
   it('错误文本不重复表头：stack 首行已含 name/message 时只保留一份', () => {
