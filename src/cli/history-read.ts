@@ -4,6 +4,7 @@ import {
   type MessageResource,
 } from '../im/lark/message-parser.js';
 import type { ExpandMergeForwardFn, ResolveMergedCardFn } from './quoted-render.js';
+import type { GuidanceTurn } from '../services/private-guidance.js';
 
 export const HISTORY_READ_USAGE = 'botmux history [--limit N] [--scope session|thread|chat|ambient] [--view full|index] [--query text] [--type text,interactive] [--since ISO] [--until ISO] [--with-card-json] [--session-id id]';
 export const QUOTED_READ_USAGE = 'botmux quoted <message_id> [<id> ...] [--raw] [--no-download] [--session-id id] (at most 20 ids)';
@@ -27,6 +28,61 @@ export async function mapHistoryReads<T, U>(items: readonly T[], work: (item: T)
 }
 
 type HistoryMessage = LarkMessage & { resources?: MessageResource[]; cardJson?: unknown; queryMatch?: 'deferred' };
+
+interface DashboardHistoryMessage {
+  source: 'dashboard';
+  visibility: 'private';
+  turnId: string;
+  role: 'user' | 'assistant';
+  createTime: string;
+  msgType: 'text';
+  content: string;
+  attachments?: GuidanceTurn['attachments'];
+}
+
+export function dashboardHistoryMessages(turns: readonly GuidanceTurn[]): DashboardHistoryMessage[] {
+  const messages: DashboardHistoryMessage[] = [];
+  for (const turn of turns) {
+    if (turn.askedAt === undefined || turn.answeredAt === undefined || (turn.state && turn.state !== 'guided')) continue;
+    const source = { source: 'dashboard', visibility: 'private', turnId: turn.id, msgType: 'text' } as const;
+    const attachments = turn.attachments ?? turn.images;
+    if (turn.input || attachments?.length) messages.push({
+      ...source, role: 'user', createTime: String(turn.askedAt), content: turn.input,
+      ...(attachments?.length ? { attachments } : {}),
+    });
+    if (turn.answer) messages.push({ ...source, role: 'assistant', createTime: String(turn.answeredAt), content: turn.answer });
+  }
+  return messages;
+}
+
+export function selectSessionHistoryWindow<T extends { create_time?: string }>(feishu: T[], dashboard: DashboardHistoryMessage[], limit: number) {
+  const window = [
+    ...feishu.map(message => ({ source: 'feishu' as const, message, time: Number(message.create_time) || 0 })),
+    ...dashboard.map(message => ({ source: 'dashboard' as const, message, time: Number(message.createTime) })),
+  ].sort((a, b) => a.time - b.time).slice(-limit);
+  return {
+    feishu: window.flatMap(item => item.source === 'feishu' ? [item.message] : []),
+    dashboard: window.flatMap(item => item.source === 'dashboard' ? [item.message] : []),
+    countLimitReached: window.length === limit,
+  };
+}
+
+export function filterDashboardHistory(messages: DashboardHistoryMessage[], options: HistoryReadOptions) {
+  const query = options.query?.toLowerCase();
+  return messages.filter(message => {
+    const time = Number(message.createTime);
+    return (options.since === undefined || time >= options.since)
+      && (options.until === undefined || time < options.until)
+      && (!options.types.length || options.types.includes(message.msgType))
+      && (!query || [message.content, ...(message.attachments ?? []).map(file => file.name)].join('\n').toLowerCase().includes(query));
+  }).map(message => {
+    if (options.view === 'full') return message;
+    const { content, attachments, ...metadata } = message;
+    const chars = Array.from(content.replace(/\s+/g, ' ').trim());
+    return { ...metadata, preview: chars.slice(0, 240).join(''), previewTruncated: chars.length > 240,
+      resourceCount: attachments?.length ?? 0, detailsDeferred: false };
+  });
+}
 
 /** Filters apply inside the fetched --limit window, never imply a whole-chat search. */
 export async function readHistoryMessages(
