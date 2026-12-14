@@ -1585,6 +1585,47 @@ describe('restoreActiveSessions — persistent-backend zombie-close decision', (
     expect(call![3]?.reattachLiveBackend).toBeUndefined();
   });
 
+  it('restores a deferred managed B import without re-attaching retained adopt A', async () => {
+    probe.result = 'exists';
+    const s = makeActivePersistentSession('om_deferred_import_restore');
+    s.title = 'Adopt: A';
+    s.cliSessionId = 'native-b';
+    s.workerGeneration = 4;
+    s.adoptedFrom = {
+      source: 'tmux', tmuxTarget: 'old:0.0', originalCliPid: 111,
+      cliId: 'traex', sessionId: 'native-a', cwd: '/tmp/proj',
+    } as any;
+    s.projectImportSource = 'resume_import';
+    s.pendingSharedResumeImport = 'native-b';
+    s.pendingSharedResumeImportPrevious = {
+      workingDir: '/tmp/proj', cliSessionId: 'native-a', adoptedFrom: s.adoptedFrom,
+      title: 'Adopt: A', hasHistory: true,
+    };
+    sessionStore.updateSession(s);
+    vi.mocked(forkWorker).mockReturnValue(true);
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+
+    await restoreActiveSessions(map);
+
+    expect(forkAdoptWorker).not.toHaveBeenCalled();
+    expect(forkWorker).toHaveBeenCalledWith(
+      expect.objectContaining({
+        session: expect.objectContaining({ sessionId: s.sessionId, cliSessionId: 'native-b' }),
+      }),
+      '',
+      true,
+      expect.objectContaining({ memoryNoticeAudience: 'owner-only' }),
+    );
+    expect(vi.mocked(forkWorker).mock.calls[0]![3]?.reattachLiveBackend).not.toBe(true);
+    const persisted = sessionStore.getSession(s.sessionId)!;
+    expect(vi.mocked(forkWorker).mock.calls[0]![0].adoptedFrom).toBeUndefined();
+    expect(persisted.pendingSharedResumeImport).toBe('native-b');
+    expect(persisted.pendingSharedResumeImportPrevious).toBeDefined();
+    expect(persisted.adoptedFrom?.sessionId).toBe('native-a');
+    expect(map.get(sessionKey('om_deferred_import_restore', 'app_test'))).toBeDefined();
+  });
+
   it('migrates a live legacy Zellij adopt pid to the current root and re-attaches', async () => {
     probe.result = 'exists';
     zellijRestore.resolution = {
