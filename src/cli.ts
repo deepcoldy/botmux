@@ -11829,7 +11829,9 @@ async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest
     : undefined;
   // Live transport wins over a stale hosted descriptor after a switch back to
   // direct; only an unavailable registry (filesystem isolation) falls back to cred.
-  // Reuse this exact lookup in registerSelfFromCredFile below.
+  // This one lookup feeds both the transport verdict and the no-relay gate below.
+  // registerSelfFromCredFile() re-reads the registry once so registration uses the
+  // freshest config; the two reads only diverge if bots.json changes in between.
   const liveLookup = lookupCliLiveBotConfig(appId);
   const hostedCredential = resolveCliHostedTransport(appId, cred, liveLookup);
   if (!relayDir) {
