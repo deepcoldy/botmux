@@ -3,7 +3,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskOriginIsLive, explicitAskRetirementBound, waitForExplicitAskResult, type ExplicitAskReceipt } from '../src/core/explicit-ask-continuation.js';
+import { createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskOriginIsLive, explicitAskRetirementBound, readExplicitAskReceipt, waitForExplicitAskResult, type ExplicitAskReceipt } from '../src/core/explicit-ask-continuation.js';
 import { createManagedAskControl, managedAskOriginKey } from '../src/core/managed-ask-control.js';
 import { registerHostAsk, setCardDispatcher, setAskPersistStore, setCanTalkChecker,
   restorePersistedAsks, tryResolveAsk, getAskSnapshot, releaseExplicitAskHandoff, invalidateExplicitAsk,
@@ -51,6 +51,30 @@ function brokerFixture(dir: string) {
     restart: () => { _resetForTest(); wire(); restorePersistedAsks(Date.now(), 'app'); } };
 }
 describe('explicit Ask durable continuation', () => {
+  it('versions diff receipts at 2 so an older sweep cannot re-register the patch-less ask', async () => {
+    const fixture = setup();
+    const diffInput = {
+      ...input, requestId: 'diff-receipt',
+      questions: [{ ...input.questions[0]!, diff: '--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n' }],
+    };
+    const manager = createExplicitAskContinuation(fixture.deps);
+    await manager.wait(diffInput);
+    await manager.wait(input);
+    const receipts = readdirSync(fixture.deps.dir)
+      .filter(name => /^[a-f0-9]{64}\.json$/.test(name))
+      .map(name => JSON.parse(readFileSync(join(fixture.deps.dir, name), 'utf8')) as ExplicitAskReceipt);
+    const diffReceipt = receipts.find(r => r.input.requestId === 'diff-receipt');
+    const plainReceipt = receipts.find(r => r.input.requestId === 'request');
+    expect(diffReceipt?.version).toBe(2);
+    expect(plainReceipt?.version).toBe(1);
+    // The pre-diff sweep gate skips anything except version === 1: a v2 receipt
+    // never reaches wait()/re-register on a downgraded daemon.
+    expect(diffReceipt?.version !== 1).toBe(true);
+    // This build still reads both versions through the strict identity reader.
+    expect(readExplicitAskReceipt(fixture.deps.dir, diffInput)?.version).toBe(2);
+    expect(readExplicitAskReceipt(fixture.deps.dir, input)?.version).toBe(1);
+  });
+
   it('recovers the first answer after strict retirement failure and a lost original caller', async () => {
     const fixture = setup();
     const store = createAskPersistStore(join(fixture.deps.dir, 'broker'));

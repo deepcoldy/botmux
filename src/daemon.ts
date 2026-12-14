@@ -14259,6 +14259,9 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
         && askSession.asyncTriggerResults?.get(askSession.managedTurnOrigin.turnId)?.nativeGatewayShowsAsks === true,
     })
     : undefined;
+  if (askRoute?.kind === 'native_gateway' && boundAsk.questions[0]?.diff !== undefined) {
+    return jsonRes(res, 400, { ok: false, error: 'diff_native_gateway_unsupported', detail: '--diff requires a Feishu Ask card' });
+  }
   if (askRoute?.kind === 'unsupported') {
     return jsonRes(res, 400, {
       ok: false,
@@ -14726,6 +14729,7 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
 ipcRoute('POST', '/api/asks', handleAskRequest);
 ipcRoute('POST', '/api/asks/form-v1', handleAskRequest);
 ipcRoute('POST', '/api/asks/no-deadline-v1', handleAskRequest);
+ipcRoute('POST', '/api/asks/diff-v1', handleAskRequest);
 
 // 受管自续跑（self-continue）：会话里的 agent 在**自己的活动轮次**里，为同一个
 // 会话排入下一条指令，例如已获授权后补一句「继续发布」。它不走 Lark 自消息（那条

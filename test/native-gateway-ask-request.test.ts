@@ -339,6 +339,17 @@ describe('an explicit ask answered before a restart', () => {
   });
 });
 
+it('rejects --diff when the native gateway cannot show the patch', async () => {
+  boot(directories(), gatewaySession({ turnId: 'turn-a', dispatchAttempt: 1 }));
+  const { done, responses } = post(hookAsk({
+    originKind: 'explicit', requestId: 'diff-gw', originTurnId: 'turn-a', originDispatchAttempt: 1,
+    diff: '--- a/demo\n+++ b/demo\n@@ -1 +1 @@\n-old\n+new\n',
+  }));
+  await done;
+  expect(responses).toEqual([{ status: 400, payload: expect.objectContaining({ error: 'diff_native_gateway_unsupported' }) }]);
+  expect(listPendingAsks()).toEqual([]);
+});
+
 describe('--no-wait on delivery modes without a sweep consumer', () => {
   it('rejects no-wait on a native-gateway core instead of losing the answer', async () => {
     const shared = directories();
