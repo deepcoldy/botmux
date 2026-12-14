@@ -59,7 +59,7 @@ import { beginLarkCliLogin, completeLarkCliLogin, pendingLarkCliChallenge, hasLa
 import { sessionLarkToolBound } from './lark-tool-binding.js';
 import { deliverAuthLink } from './auth-link-delivery.js';
 import { outOfRangeEscalation } from './auth-link-escalation.js';
-import { askPlatformToAuthorize } from './platform-authorization-request.js';
+import { askPlatformToAuthorize, platformAuthorizationReplyAnchorFor } from './platform-authorization-request.js';
 import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
 import { readGlobalConfig, repoPickerScanOptions, isWorkflowFeatureEnabled } from '../global-config.js';
 import { pluginCommandGateway, renderPluginCommandHelp } from './plugins/commands/runtime.js';
@@ -6597,6 +6597,11 @@ export async function handleCommand(
               && (!includePlatformBytedcli || loginSourceStillCurrent('bytecloud'));
             const asked = await askPlatformToAuthorize({
               botConfig: botCfg2,
+              ...(ds ? {
+                sessionId: ds.session.sessionId,
+                replyAnchor: platformAuthorizationReplyAnchorFor(ds, message.messageId),
+              } : {}),
+              turnId: message.messageId,
               ...(isUsableOpenId(loginOpenId) ? { openId: loginOpenId } : {}),
               ...(message.senderUnionId ? { unionId: message.senderUnionId } : {}),
               isCurrent: platformLoginCurrent,

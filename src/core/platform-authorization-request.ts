@@ -12,6 +12,7 @@ import {
   requestCredentialAuthorization,
   type CredentialRequest,
   type CredentialRequestMetadata,
+  type CredentialRequestReplyAnchor,
   type CredentialRequestResult,
 } from '../platform/credential-request-client.js';
 import { withHardTimeout } from '../platform/credential-grant-client.js';
@@ -22,6 +23,7 @@ import { hostedTurnGrantSourceFor, platformUnionIdFor } from './platform-credent
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
 import { activePlatformCredentialBindingKey } from './platform-credential-source.js';
 import { LINK_RESEND_MS } from './provider-auth-request.js';
+import { frozenReplyContextForTurn } from './reply-target.js';
 
 export interface PlatformAuthorizationReadyReceipt {
  appId:string;openId?:string;unionId:string;tools:readonly TriggerUserAuthTool[];scopes:readonly string[];
@@ -54,6 +56,9 @@ export interface PlatformAuthorizationRequestArgs {
   /** Hosted source binding; direct callers may omit both. */
   sessionId?: string;
   turnId?: string;
+  /** Daemon-frozen inbound reply position. This is a delivery hint, never a
+   * substitute for the platform's authoritative HostedTurn record. */
+  replyAnchor?: CredentialRequestReplyAnchor;
   /** The person's open_id for this bot's app; its union_id is looked up unless given. */
   openId?: string;
   unionId?: string;
@@ -66,6 +71,33 @@ export interface PlatformAuthorizationRequestArgs {
   stillAllowed?: () => boolean;
   /** Recheck the caller and its authorization policy after resolving union_id. */
   isCurrent?: () => boolean;
+}
+
+/** Project only the exact turn's daemon-frozen Lark position into optional
+ * credential-request wire hints. Synthetic turns without a Lark anchor omit it. */
+export function platformAuthorizationReplyAnchorFor(
+  ds: Parameters<typeof frozenReplyContextForTurn>[0],
+  turnId: string | undefined,
+): CredentialRequestReplyAnchor | undefined {
+  if (!turnId) return undefined;
+  const context = frozenReplyContextForTurn(ds, turnId);
+  const validMessageId = (value: unknown): value is string =>
+    typeof value === 'string' && /^om_[A-Za-z0-9_-]{1,200}$/.test(value);
+  const target = context.target;
+  const rootMessageId = target.mode !== 'plain' && validMessageId(target.rootMessageId)
+    ? target.rootMessageId : undefined;
+  const replyToMessageId = validMessageId(context.sourceMessageId) ? context.sourceMessageId
+    : validMessageId(turnId) ? turnId : rootMessageId;
+  if (!replyToMessageId && !rootMessageId) return undefined;
+  const replyInThread = target.mode === 'thread'
+    ? (rootMessageId ? true : undefined)
+    : target.mode === 'quote' ? false
+      : context.inThread ?? (ds.scope === 'chat' ? false : undefined);
+  return {
+    ...(replyToMessageId ? { replyToMessageId } : {}),
+    ...(rootMessageId ? { rootMessageId } : {}),
+    ...(replyInThread !== undefined ? { replyInThread } : {}),
+  };
 }
 
 interface Deps {
@@ -153,7 +185,12 @@ export async function askPlatformToAuthorize(
     try { result = await pending; } finally {
       if (inFlight.get(key) === pending) inFlight.delete(key);
     }
-    if (result.kind === 'sent' || result.kind === 'undeliverable' || result.kind === 'request_cap'
+    // A hosted `sent` answer is deliberately not cached locally. The next
+    // explicit retry must let the platform observe that the person completed
+    // authorization and answer `ready`; the platform already dedupes the card
+    // by turnGrantId. Keep the local resend window for direct bots and for
+    // failures whose write outcome is unknown.
+    if ((result.kind === 'sent' && !hostedSource) || result.kind === 'undeliverable' || result.kind === 'request_cap'
       || (result.kind === 'unavailable' && result.writeOutcomeUnknown)) recent.set(key, { at: d.now(), answer: result as Remembered });
     return result;
   }
@@ -179,6 +216,7 @@ async function ask(
     ...(scopes.length ? { scopes } : {}),
     ...(args.sessionId ? { sessionId: args.sessionId } : {}),
     ...(args.turnId ? { turnId: args.turnId } : {}),
+    ...(args.replyAnchor ? { replyAnchor: args.replyAnchor } : {}),
     ...(args.botConfig.larkTransport?.mode === 'hosted' ? { platformUrl: args.botConfig.larkTransport.platformUrl } : {}),
     ...(hostedSource ? { hostedTurn: hostedSource } : {}),
   });

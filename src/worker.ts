@@ -6,7 +6,7 @@ import { resolveCliSpawn } from './core/self-spawn.js';
 import { InternalParentParkControl, type InternalParkControlRequest } from './core/internal-parent-park-control.js';
 import { resolveCurrentInternalTaskAuthority, type CurrentInternalTaskAuthorityDocument } from './cli/current-execution.js';
 import { INTERNAL_TASK_AUTHORITY_SCHEMA } from './services/internal-task-authority.js';
-import { AntigravityBackgroundReplyPreview } from './services/antigravity-background-reply.js';
+import { AntigravityBackgroundReplyPreview, shouldEmitAntigravityBackgroundReply } from './services/antigravity-background-reply.js';
 import { antigravityBackgroundDeliveryPath } from './services/antigravity-background-delivery.js';
 import { hasDutyPublishPermission, isDutyTurn } from './utils/duty-turn.js';
 import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedModel, type ModelRemovalInterruptReceipt } from './core/model-removal-interrupt.js';
@@ -673,7 +673,7 @@ import type { AskQuestion, AskResult } from './core/ask-types.js';
 import { traexQuestionFlowVisible, traexPendingAsyncQuestionCount, traexPendingAsyncQuestionVisible, parseTraexQuestionPage, traexQuestionSignature, traexQuestionState, type TraexQuestionPage } from './utils/traex-question-page.js';
 import { antigravityBlockingPageTail } from './utils/antigravity-blocking-page.js';
 import { cocoEventsPathForSession, drainCocoEvents, findCocoSessionByPid, resolveCocoSpawnTranscript } from './services/coco-transcript.js';
-import { doubaoTrajectoryPathForSession, doubaoLiveUser } from './services/doubao-transcript.js';
+import { doubaoTrajectoryPathForSession, doubaoLiveUser, stripDoubaoExportToolStatus } from './services/doubao-transcript.js';
 import { commitDoubaoExportMode, doubaoExportOwnsTerminals, DoubaoExportRecovery, exportDoubaoSession, type DoubaoRecoveryView } from './services/doubao-export-recovery.js';
 import { currentHermesStateOffset, drainHermesStateDb, resolveHermesStateDbPath, restoreFilteredHermesUserEvents } from './services/hermes-transcript.js';
 import { filterHermesEventsForBotmuxSession } from './services/hermes-session-filter.js';
@@ -17542,12 +17542,26 @@ let activeRuntimePublished = false;
 let publishedAutoModelVariant: 'standard' | 'max' | null | undefined;
 let publishedAutoModelStateKey: string | undefined;
 const codexBridgeQueue = new CodexBridgeQueue(Date.now, notifyTerminalTurnStarted, recordDroppedCursorHcTurn);
+// Tool calls the Doubao trajectory attributed to each turn, by call id. An
+// export-recovered answer carries one status paragraph per call in front of
+// the final text (#5225); this count is what lets the export recovery strip
+// exactly those. Memory only: after a worker restart the count is gone and the
+// export answer is forwarded as before.
+const doubaoTurnToolCallIds = new WeakMap<CodexPendingTurn, Set<string>>();
 // Structured rollout CoT: Codex/Pi messages and TraeX history mutations emit
 // rollout reasoning/tool events attributed to the collecting turn, feeding
 // the same thinking channel as Claude's transcript attribution. The observer
 // is inert for bridges without 'cot' events. Local (adopt) turns are skipped for the same reason as
 // Claude's: no Lark turn to anchor the bubble to.
 codexBridgeQueue.setCotObserver((entries, turn) => {
+  if (lastInitConfig?.cliId === 'doubao') {
+    for (const entry of entries) {
+      if (entry?.kind !== 'tool_call' || typeof entry.id !== 'string' || !entry.id) continue;
+      let ids = doubaoTurnToolCallIds.get(turn);
+      if (!ids) doubaoTurnToolCallIds.set(turn, ids = new Set());
+      ids.add(entry.id);
+    }
+  }
   if (turn.isLocal) return;
   observeCotEntries(entries, turn);
 });
@@ -17574,6 +17588,18 @@ const codexMidTurnReplyCollectors = new WeakMap<CodexPendingTurn, CodexMidTurnRe
 function publishAntigravityBackgroundReply(turn: CodexPendingTurn, candidate: CodexBridgeEvent): void {
   if (!codexBridgeFallbackActive()) return;
   const adoptMode = lastInitConfig?.adoptMode === true;
+  const deliveryMode = replyDeliveryMode();
+  // Quiet-tick previews are optional progress. Transcript-generated background
+  // events instead preserve a held final immediately before a wakeup or folded
+  // input clears it; that loss-prevention carrier must survive followUpReply=off.
+  const preservedFinal = candidate.antigravityBackgroundProgress === true;
+  if (!candidate.antigravityProgress && !shouldEmitAntigravityBackgroundReply({
+    adoptMode,
+    zeroPrompt: lastInitConfig?.promptInjection === 'none',
+    replyDelivery: deliveryMode,
+    followUpReply: foldReplyEnabled(),
+    preservedFinal,
+  })) return;
   const pending = codexBridgeQueue.peek();
   const index = pending.indexOf(turn);
   // 未开始的 type-ahead 输入不能截断当前轮次的显式发送归因窗口。
@@ -17582,16 +17608,18 @@ function publishAntigravityBackgroundReply(turn: CodexPendingTurn, candidate: Co
     : undefined;
   const preview = antigravityBackgroundReplyPreview.take(turn, candidate, {
     sessionId, chatId: lastInitConfig?.chatId, rootMessageId: lastInitConfig?.rootMessageId,
-    adoptMode, replyDelivery: replyDeliveryMode(), markers: adoptMode ? [] : readSendMarkers(), nextBoundaryMs,
+    adoptMode, replyDelivery: deliveryMode, markers: adoptMode ? [] : readSendMarkers(), nextBoundaryMs,
   });
-  if (preview) send(preview);
+  if (preview) send(preservedFinal ? { ...preview, antigravityPreservedFinal: true } : preview);
 }
 
 function observeCodexMidTurnReply(ev: CodexBridgeEvent, turn: CodexPendingTurn): void {
   if (structuredBridgeIs('antigravity')
     && (ev.antigravityBackgroundProgress || ev.antigravityProgress) && ev.assistantMessage) {
-    // Ordinary tool-call narration follows the bot's live followUpReply switch
-    // (off by default); background waiting replies remain automatic.
+    // Ordinary tool-call narration and speculative quiet-tick background
+    // previews follow the bot's live followUpReply switch in explicit send mode.
+    // Transcript-generated held-final preservation stays automatic so a short
+    // post-wakeup note cannot erase the substantive answer from every IM carrier.
     if (ev.antigravityProgress && !foldReplyEnabled()) return;
     // A restored pending turn may replay its earlier planner records. Only
     // new ordinary progress is useful; background replies retain their own
@@ -24394,7 +24422,9 @@ const doubaoExportRecovery = new DoubaoExportRecovery({
     throw error;
   }),
   commitMode: path => commitDoubaoExportMode(config.session.dataDir, path),
-  settle: settleDoubaoExportTurn,
+  // Status lines are removed before the answer reaches the shared settlement.
+  settle: (turn, answer) => settleDoubaoExportTurn(turn, answer === undefined
+    ? undefined : stripDoubaoExportToolStatus(answer, doubaoTurnToolCallIds.get(turn)?.size ?? 0)),
   expire: expireDoubaoExportTurn,
 });
 

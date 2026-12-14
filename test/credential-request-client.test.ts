@@ -60,11 +60,13 @@ describe('requestCredentialAuthorization', () => {
       sessionId: 'sess-hosted',
       turnId: 'om_hosted',
       hostedTurn: { turnProof: 'proof.jwt.value', turnGrantId: hostedTurn.turnGrantId, requestDigest: 'digest-hosted-0001' },
+      replyAnchor: { replyToMessageId: 'om_hosted', rootMessageId: 'om_topic_root', replyInThread: true },
     }, { binding: BINDING, http });
     expect(calls[0]!.body).toEqual({
       unionId: 'on_alice', appId: 'cli_bot', tools: ['lark-cli', 'bytedcli'], machineId: 'm-1',
       sessionId: 'sess-hosted', turnId: 'om_hosted', turnProof: 'proof.jwt.value',
       turnGrantId: hostedTurn.turnGrantId, requestDigest: 'digest-hosted-0001',
+      replyToMessageId: 'om_hosted', rootMessageId: 'om_topic_root', replyInThread: true,
     });
     expect(result).toEqual({
       ok: true, status: 'sent', deduped: false, requestId: 'cr_hosted', expiresAt: 1_999_000,
@@ -97,6 +99,15 @@ describe('requestCredentialAuthorization', () => {
       ...REQ, hostedTurn: { turnGrantId: hostedTurn.turnGrantId, requestDigest: 'digest-hosted-0001' },
     }, { binding: BINDING, http }))
       .toMatchObject({ ok: false, reason: 'failed', detail: 'invalid response metadata' });
+  });
+
+  it('drops malformed auxiliary anchors instead of forwarding arbitrary values', async () => {
+    const { calls, http } = fakeHttp([{ status: 200, json: { ok: true, status: 'ready' } }]);
+    await requestCredentialAuthorization({
+      ...REQ,
+      replyAnchor: { replyToMessageId: '/private/path', rootMessageId: 'secret', replyInThread: true },
+    }, { binding: BINDING, http });
+    expect(calls[0]!.body).toEqual({ unionId: 'on_alice', appId: 'cli_bot', tools: ['lark-cli', 'bytedcli'], machineId: 'm-1' });
   });
 
   it('omits scopes when none are given', async () => {

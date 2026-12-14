@@ -42,6 +42,16 @@ it('uses the bound platform for auto without beginning any local login',async()=
   expect(f.request).toHaveBeenCalledOnce();expect(f.request.mock.calls[0][0]).toMatchObject({unionId:'on_A',appId:'cli_auth',tools:['bytedcli']});
   expect(f.local.bytedcliAuthorized).not.toHaveBeenCalled();expect(f.deliveries).toHaveLength(0);
 });
+it('forwards the exact hosted speaker turn and reply anchor in mixed actor mode',async()=>{
+  const f=fixture('auto'),seen:any[]=[];
+  f.deps.askPlatform=async args=>{seen.push(args);return{kind:'sent' as const,deduped:false};};
+  Object.assign(f.deps,{authorizationContext:{sessionId:'sess_hosted',turnId:'om_steer_b',
+    replyAnchor:{replyToMessageId:'om_steer_b',rootMessageId:'om_root',replyInThread:true}}});
+  expect(await f.ask()).toEqual({status:'delivered'});
+  expect(seen).toHaveLength(1);
+  expect(seen[0]).toMatchObject({openId:'ou_A',sessionId:'sess_hosted',turnId:'om_steer_b',
+    replyAnchor:{replyToMessageId:'om_steer_b',rootMessageId:'om_root',replyInThread:true}});
+});
 it.each(['turn','policy','binding','abort'])('does not send after %s changes during the provider wait',async kind=>{
   const f=fixture();let release!:(value:boolean)=>void;
   f.local.bytedcliAuthorized.mockImplementationOnce(()=>new Promise(resolve=>{release=resolve;}));
