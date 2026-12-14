@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
 import { ANALYZER_TIMEOUT_MS, analyzeImprovement, analyzerFor, httpAnalyzer, prepareImprovementTargets, selectImprovementChats, SensitiveTargetContentError, validateImprovementOutput } from '../src/services/oncall-improvement/analyzer.js';
+import { MAX_ROLE_BYTES } from '../src/core/role-resolver.js';
 import type { BotConfig } from '../src/bot-registry.js';
 import { collectImprovementEvidence, evidenceText, type Evidence, type ReadLark } from '../src/services/oncall-improvement/collector.js';
 import { IMPROVEMENT_ANALYZER_INPUT_LIMIT, REVIEW_ENVELOPE_BYTES, improvementEvidenceJson } from '../src/services/oncall-improvement/input-budget.js';
@@ -541,6 +542,33 @@ describe('Oncall analyzer boundary', () => {
     expect(edits[0]?.diff).toContain('+' + operation);
     expect(edits[0]?.diff).not.toContain('就结束');
     expect(dropped).toEqual([]);
+  });
+
+  it('rejects a restored proposal past the role cap even when compact model text fits', () => {
+    // The model may write the same bullets with a one-byte ASCII stop instead of
+    // the original three-byte Chinese stop, so its raw text is shorter than the
+    // restored original prefix. The size check must run after restoration.
+    const title = '## 值班规则';
+    const items: string[] = [];
+    let before = title;
+    let index = 0;
+    while (Buffer.byteLength(before) < MAX_ROLE_BYTES - 2600) {
+      items.push(`- 规则条目编号 ${index}：操作必须经过核对并记录结果。`);
+      before = `${title}\n\n${items.join('\n')}`;
+      index += 1;
+    }
+    const compact = `${title}\n\n${items.map(line => line.replace(/。$/, '.')).join('\n')}`;
+    let tail = '仅在审批完成后执行核对并保留完整条件。';
+    while (Buffer.byteLength(`${compact}\n\n${tail}`) < MAX_ROLE_BYTES - 120) {
+      tail += '补充核对步骤并记录前次状态。';
+    }
+    const compactBytes = Buffer.byteLength(`${compact}\n\n${tail}`);
+    const restoredBytes = Buffer.byteLength(`${before}\n\n${tail}`);
+    expect(compactBytes).toBeLessThanOrEqual(MAX_ROLE_BYTES);
+    expect(restoredBytes).toBeGreaterThan(MAX_ROLE_BYTES);
+    const oversized = { ...target, content: before };
+    expect(() => validateImprovementOutput(makeSettings(`${compact}\n\n${tail}`), [oversized], evidence))
+      .toThrow('proposal_too_large');
   });
 
   it('accepts a stronger silence instruction with the same scope', async () => {
