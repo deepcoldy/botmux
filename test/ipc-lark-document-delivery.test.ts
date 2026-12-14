@@ -41,6 +41,17 @@ const request = (body: any) => fetch(`http://127.0.0.1:${ipc.port}/api/sessions/
 });
 const create = () => request({ mode: 'bot', documentRequest: { command: 'docs +create', options: { title: 'Report' } } });
 describe('attested managed document delivery IPC', () => {
+  it('executes hosted document commands with the host client instead of exporting an SDK-local token', async () => {
+    bot.larkTransport = { mode: 'hosted' };
+    const getToken = vi.fn().mockRejectedValue(new Error('hosted tenant token must stay local'));
+    const client = { tokenManager: { getTenantAccessToken: getToken } } as unknown as Client;
+    vi.mocked(bots.getBotClient).mockReturnValue(client);
+    const response = await create();
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ result: { document_delivery: { status: 'verified' } } });
+    expect(executor.executeHostLarkDocument).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ hostedClient: client }));
+    expect(getToken).not.toHaveBeenCalled();
+  });
   it('advertises default-disabled effective policy without credentials', async () => {
     delete bot.larkBotDocumentDelivery;
     const result = await request({ mode: 'bot', policyOnly: true });

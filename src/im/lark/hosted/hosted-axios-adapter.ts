@@ -367,7 +367,8 @@ export function createHostedHttpInstance(
   const instance = axios.create({ adapter, timeout: options.timeoutMs ?? 30_000 });
   instance.interceptors.response.use((response: AxiosResponse) => {
     if ((response.config as any)?.['$return_headers']) {
-      return { data: response.data, headers: response.headers };
+      return { data: response.data, headers: response.headers,
+        ...((response.config as any)?.['$return_status'] ? { status: response.status } : {}) };
     }
     return response.data;
   });
