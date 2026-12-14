@@ -184,10 +184,12 @@ export function resolveDirectOriginThread(
 
 /**
  * 批量解析事项的原话题映射（支持沿 `parentSeq` 无环继承）：
- * - 当事项已有 `explicit` 或 `steward_link` 原话题时直接采用；
- * - 当事项缺少管家群原话题（仅挂了派发执行话题或未挂话题）且配置了 `stewardChatId` 时，
- *   沿父链向上查找首个 `explicit` / `steward_link` 祖先并继承，保证子任务与父任务归入同一原话题；
- * - 当事项完全没有话题链接时，沿父链继承首个有原话题的祖先。
+ * - 当事项自身已有 `explicit` 或 `steward_link` 原话题时直接采用，不被祖先覆盖；
+ * - 否则沿父链向上查找：若存在 `explicit` / `steward_link` 祖先，优先继承最近的该类祖先
+ *   （即使中间隔着 `first_thread_link`）；
+ * - 若父链上没有 `explicit` / `steward_link` 祖先，则继承最近的有原话题的祖先（包含非管家群的
+ *   `first_thread_link`），即使子任务自身挂着派发执行话题（`first_thread_link`）也不拆成新原话题；
+ * - 没有任何祖先原话题时才回退到自身话题；父链环路由 `effectiveParents` 打断。
  */
 export function resolveOriginThreadMap<T extends OriginThreadItemInput>(
   items: readonly T[],
@@ -215,7 +217,7 @@ export function resolveOriginThreadMap<T extends OriginThreadItemInput>(
         inherited = { ...ancestor, source: 'inherited' };
         break;
       }
-      if (!own && !inherited) {
+      if (!inherited) {
         inherited = { ...ancestor, source: 'inherited' };
       }
     }

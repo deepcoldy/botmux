@@ -1435,6 +1435,66 @@ describe('task board card groupBy originThread', () => {
     }
   });
 
+  it('groups non-steward first_thread_link parent with dispatch-thread children into one origin topic and folds subtasks when collapseSubtasks is true', () => {
+    const items = [
+      entryWith(117, {
+        title: '来源群大任务',
+        state: 'active',
+        itemUrl: 'https://dash.example/board/cli_s/117',
+        links: [
+          { kind: 'chat', ref: 'oc_source' },
+          { kind: 'thread', ref: 'oc_source/omt_source117', label: '来源话题' },
+        ],
+      }),
+      entryWith(314, {
+        parentSeq: 117,
+        title: '派发子任务 4C-1',
+        state: 'active',
+        itemUrl: 'https://dash.example/board/cli_s/314',
+        links: [{ kind: 'thread', ref: 'oc_exec/omt_exec314', label: 'GameRestart执行话题' }],
+      }),
+      entryWith(315, {
+        parentSeq: 117,
+        title: '派发子任务 4C-2',
+        state: 'done',
+        itemUrl: 'https://dash.example/board/cli_s/315',
+        links: [{ kind: 'thread', ref: 'oc_exec/omt_exec315', label: 'GameRestart执行话题' }],
+      }),
+    ];
+    const pos = vi.fn((id: string) => ({ omt_source117: 11, omt_exec314: 21 }[id]));
+
+    const result = table(items, { groupBy: 'stateAndOriginThread', collapseSubtasks: true, collapsedStates: [] }, { threadPosition: pos });
+    const json = JSON.stringify(result);
+    expect(json).toContain('1 个原话题');
+    expect(hasNestedCollapsiblePanel(result)).toBe(false);
+    expect(taskCallbacks(result)).toEqual([
+      expect.objectContaining({ kind: 'task_done', seq: 117, cascade: true }),
+    ]);
+    expect(groupDoneCallbacks(result)).toEqual([
+      expect.objectContaining({ kind: 'task_done_group', seqs: [117, 314] }),
+    ]);
+    const panels = result.body.elements.filter((el: any) => el.tag === 'collapsible_panel');
+    expect(panels).toHaveLength(1);
+    expect(panels[0].header.title.content).toBe('展开 1 个子任务');
+    expect(panels[0].elements[0].content).toContain('open_thread_id=omt_exec314');
+    expect(panels[0].elements[0].content).not.toContain('omt_exec315');
+    expect(new Set(taskBoardThreadIds(result))).toEqual(new Set(['omt_source117', 'omt_exec314']));
+
+    const compact = card(items, {
+      stewardChatId: 'oc_steward',
+      boardCard: { layout: 'compact', groupBy: 'originThread', collapseSubtasks: true, threadJumpMode: 'latest' },
+      threadPosition: pos,
+    });
+    const compactJson = JSON.stringify(compact);
+    expect(compactJson).toContain('open_thread_id=omt_source117');
+    expect(compactJson).toContain('展开 1 个子任务');
+    expect(compactJson).not.toContain('omt_exec315');
+    const compactOriginHeaders = groupHeaderTexts(compact.body.elements)
+      .filter((content: string) => content.includes('来源群大任务') && content.includes('· 2'));
+    expect(compactOriginHeaders).toHaveLength(1);
+    expect(compactOriginHeaders[0]).toContain('open_thread_id=omt_source117');
+  });
+
   it('hides dispatch thread links belonging only to done/closed descendants across all layouts & grouping modes without hiding origin, shared active, or unrelated threads', () => {
     const items = [
       // Parent #9: has origin omt_root9 + done child #15 dispatch (omt_done15) + closed grandchild #16 dispatch (omt_closed16) + shared dispatch (omt_shared_active)

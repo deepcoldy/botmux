@@ -135,6 +135,115 @@ describe('decision-board origin-thread shared contract', () => {
     expect(map.get(91)?.ref).toBe('oc_cop/omt_cyc');
   });
 
+  it('inherits non-steward first_thread_link ancestor origin even when child has its own dispatch thread', () => {
+    const parent = makeItem(117, {
+      title: '来源群大任务',
+      links: [{ kind: 'thread', ref: 'oc_source/omt_source117', label: '来源话题' }],
+    });
+    const child = makeItem(314, {
+      parentSeq: 117,
+      title: '派发子任务',
+      links: [{ kind: 'thread', ref: 'oc_exec/omt_exec314', label: 'GameRestart执行话题' }],
+    });
+    const doneChild = makeItem(315, {
+      parentSeq: 117,
+      title: '另一子任务',
+      state: 'done',
+      links: [{ kind: 'thread', ref: 'oc_exec/omt_exec315', label: 'GameRestart执行话题' }],
+    });
+
+    const map = resolveOriginThreadMap([parent, child, doneChild], { stewardChatId: 'oc_cop' });
+    expect(map.get(117)).toMatchObject({
+      ref: 'oc_source/omt_source117',
+      source: 'first_thread_link',
+      isStewardChat: false,
+    });
+    expect(map.get(314)).toMatchObject({
+      ref: 'oc_source/omt_source117',
+      source: 'inherited',
+      isStewardChat: false,
+    });
+    expect(map.get(315)).toMatchObject({
+      ref: 'oc_source/omt_source117',
+      source: 'inherited',
+      isStewardChat: false,
+    });
+
+    const groups = groupItemsByOriginThread([parent, child, doneChild], {
+      stewardChatId: 'oc_cop',
+      locale: 'zh',
+    });
+    expect(groups).toHaveLength(1);
+    expect(groups[0]).toMatchObject({ key: 'oc_source/omt_source117', unbound: false, title: '来源群大任务' });
+    expect(groups[0]!.items.map(i => i.seq)).toEqual([117, 314, 315]);
+  });
+
+  it('prefers higher-priority explicit/steward_link ancestor across first_thread_link middle parents', () => {
+    // Grandparent has explicit origin, middle parent and child only carry non-steward dispatch threads.
+    const explicitGrandparent = makeItem(1, {
+      title: '显式原话题大任务',
+      originThread: 'oc_owner/omt_explicit1',
+    });
+    const middle = makeItem(2, {
+      parentSeq: 1,
+      title: '中间派发任务',
+      links: [{ kind: 'thread', ref: 'oc_mid/omt_mid2', label: '中间任务话题' }],
+    });
+    const leaf = makeItem(3, {
+      parentSeq: 2,
+      title: '叶子执行任务',
+      links: [{ kind: 'thread', ref: 'oc_exec/omt_exec3', label: '叶子执行话题' }],
+    });
+    const explicitMap = resolveOriginThreadMap([explicitGrandparent, middle, leaf], { stewardChatId: 'oc_cop' });
+    expect(explicitMap.get(2)).toMatchObject({ ref: 'oc_owner/omt_explicit1', source: 'inherited' });
+    expect(explicitMap.get(3)).toMatchObject({ ref: 'oc_owner/omt_explicit1', source: 'inherited' });
+
+    // Grandparent has steward_link origin; middle parent has a non-steward first_thread_link.
+    const stewardGrandparent = makeItem(11, {
+      title: '管家群原话题大任务',
+      links: [{ kind: 'thread', ref: 'oc_cop/omt_steward11', label: '管家群对话' }],
+    });
+    const middle2 = makeItem(12, {
+      parentSeq: 11,
+      title: '中间非管家话题',
+      links: [{ kind: 'thread', ref: 'oc_other/omt_other12', label: '业务来源话题' }],
+    });
+    const leaf2 = makeItem(13, {
+      parentSeq: 12,
+      title: '叶子派发任务',
+      links: [{ kind: 'thread', ref: 'oc_exec/omt_exec13', label: '派发执行话题' }],
+    });
+    const stewardMap = resolveOriginThreadMap([stewardGrandparent, middle2, leaf2], { stewardChatId: 'oc_cop' });
+    expect(stewardMap.get(12)).toMatchObject({ ref: 'oc_cop/omt_steward11', source: 'inherited', isStewardChat: true });
+    expect(stewardMap.get(13)).toMatchObject({ ref: 'oc_cop/omt_steward11', source: 'inherited', isStewardChat: true });
+  });
+
+  it('keeps child own explicit or steward_link origin instead of overriding from ancestors', () => {
+    const parent = makeItem(1, {
+      title: '父任务',
+      originThread: 'oc_parent/omt_parent1',
+    });
+    const childExplicit = makeItem(2, {
+      parentSeq: 1,
+      title: '显式子任务',
+      originThread: 'oc_child/omt_explicit2',
+      links: [{ kind: 'thread', ref: 'oc_exec/omt_exec2', label: '执行话题' }],
+    });
+    const childStewardLink = makeItem(3, {
+      parentSeq: 1,
+      title: '管家群链接子任务',
+      links: [
+        { kind: 'thread', ref: 'oc_exec/omt_exec3', label: '执行话题' },
+        { kind: 'thread', ref: 'oc_cop/omt_steward3', label: '管家群对话' },
+      ],
+    });
+
+    const map = resolveOriginThreadMap([parent, childExplicit, childStewardLink], { stewardChatId: 'oc_cop' });
+    expect(map.get(1)).toMatchObject({ ref: 'oc_parent/omt_parent1', source: 'explicit' });
+    expect(map.get(2)).toMatchObject({ ref: 'oc_child/omt_explicit2', source: 'explicit' });
+    expect(map.get(3)).toMatchObject({ ref: 'oc_cop/omt_steward3', source: 'steward_link', isStewardChat: true });
+  });
+
   it('derives distinct group titles even when all links are labeled 管家群对话', () => {
     const items = [
       makeItem(1, {
