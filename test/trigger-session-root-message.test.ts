@@ -396,6 +396,30 @@ describe('triggerSessionTurn rootMessageId target', () => {
     expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 
+  it('rejects a named co-manager turn during queued activation instead of tailing it', async () => {
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: APP, larkAppSecret: 'fixture', cliId: 'codex-app', allowedUsers: ['ou_staff_a', 'ou_staff_b'],
+    }]))[0]!);
+    const worker = { send: vi.fn() };
+    const ds = existingDs({ worker: worker as any, initialStartPending: true });
+    ds.session.cliId = 'codex-app';
+    Object.assign(ds.session, { queuedActivationPending: true, queuedActivationToken: 'tok', queuedActivationInput: { content: 'OPENING' } });
+    const req: TriggerRequest = {
+      source: { type: 'ui', connectorId: 'duty-sessions' },
+      target: { kind: 'turn', botId: APP, sessionId: ds.session.sessionId },
+      envelope: { format: 'text', sourceName: '值班人员', trusted: false },
+      instruction: 'co-manager clue',
+      presentation: { topicMessage: null, thinking: 'hidden' },
+    };
+    const result = await triggerSessionTurn(req, {
+      larkAppId: APP, activeSessions: new Map([[sessionKey(ROOT, APP), ds]]),
+    }, { stableTurnId: 'trg_duty_history_comanager_gate', dashboardOperator: { sender: { openId: 'ou_staff_b', type: 'user' } } });
+    expect(result).toMatchObject({ ok: false, errorCode: 'session_not_runnable' });
+    expect(worker.send).not.toHaveBeenCalled();
+    expect(mockQueuedTailAdmission).not.toHaveBeenCalled();
+    expect(ds.session.queuedActivationTail).toBeUndefined();
+  });
+
   describe('owner identified by union_id', () => {
     const OWNER = 'ou_fixture_owner';
     const OWNER_UNION = 'on_fixture_owner';

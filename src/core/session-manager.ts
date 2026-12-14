@@ -1200,11 +1200,24 @@ export function renderSuperAgentContextBlock(
   chatId: string | undefined,
   sessionId?: string,
   senderOpenId?: string,
+  options?: {
+    /**
+     * When the turn is an explicitly anonymous Dashboard/host instruction
+     * (no verified person), do NOT inherit the session's historical
+     * `lastCallerOpenId` / `ownerOpenId`. Otherwise an unresolved co-manager
+     * turn would be rendered and authorized as the persisted owner on a
+     * Global-Router owner-gated surface. Defaults to the legacy fallback for
+     * ordinary inbound turns.
+     */
+    allowPersistedSenderFallback?: boolean;
+  },
 ): string {
   if (!larkAppId || !chatId || !superAgentContextBlockProvider) return '';
   try {
     const persisted = sessionId ? sessionStore.getSession(sessionId) : undefined;
-    const effectiveSender = senderOpenId ?? persisted?.lastCallerOpenId ?? persisted?.ownerOpenId;
+    const allowFallback = options?.allowPersistedSenderFallback !== false;
+    const effectiveSender = senderOpenId
+      ?? (allowFallback ? persisted?.lastCallerOpenId ?? persisted?.ownerOpenId : undefined);
     return superAgentContextBlockProvider({
       larkAppId,
       chatId,
@@ -1221,13 +1234,14 @@ export function renderSuperAgentContextBlock(
 function renderApplicationRoleBlock(
   larkAppId: string | undefined,
   chatId: string | undefined,
-  opts?: { followUp?: boolean; escapeTagLikeContent?: boolean; sessionId?: string; senderOpenId?: string },
+  opts?: { followUp?: boolean; escapeTagLikeContent?: boolean; sessionId?: string; senderOpenId?: string; suppressPersistedSenderFallback?: boolean },
 ): string {
   return [
     renderRoleContextBlock(larkAppId, chatId, opts),
     renderProjectGroupModeBlock(larkAppId, chatId),
     renderStewardContextBlock(larkAppId, chatId),
-    renderSuperAgentContextBlock(larkAppId, chatId, opts?.sessionId, opts?.senderOpenId),
+    renderSuperAgentContextBlock(larkAppId, chatId, opts?.sessionId, opts?.senderOpenId,
+      opts?.suppressPersistedSenderFallback ? { allowPersistedSenderFallback: false } : undefined),
   ].filter(Boolean).join('\n\n');
 }
 
@@ -2369,6 +2383,12 @@ type FollowUpOpts = {
    *  <user_message> 壳与 sender/attachments/mentions 块，裸文本 + `[附件]`/`[@提及]`
    *  行（buildBridgeInputContent）。send 模式下忽略。 */
   solo?: boolean;
+  /**
+   * Explicitly anonymous Dashboard/host turn (no verified person): keep the
+   * Super-Agent owner-gated context from inheriting the session's persisted
+   * last caller/owner. Named senders pass their openId and are unaffected.
+   */
+  suppressPersistedSenderFallback?: boolean;
   /** solo 裸文本时剥掉开头的自 @（同 buildBridgeInputContent）。 */
   selfMention?: { name?: string | null; openId?: string | null };
   /** 不注入 <botmux_reminder>（「至少回应一次」）：群秘书这类默认静默的回合用，
@@ -2471,6 +2491,7 @@ function buildFollowUpBlocks(
     escapeTagLikeContent: !!opts?.traexRpcContext,
     sessionId,
     senderOpenId: opts?.sender?.openId,
+    suppressPersistedSenderFallback: opts?.suppressPersistedSenderFallback,
   });
   const whiteboardBlock = tmates ? '' : renderWhiteboardBlock({
     whiteboardId: opts?.whiteboardId,
@@ -3194,6 +3215,7 @@ function buildFollowUpCliInputUnmarked(
     followUp: true,
     sessionId,
     senderOpenId: opts.sender?.openId,
+    suppressPersistedSenderFallback: opts.suppressPersistedSenderFallback,
   });
   const formattingBlock = followUpFormattingBlock(opts, {
     noTransport: sessionIsNoTransport(opts.larkAppId, opts.chatId),

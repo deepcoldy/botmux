@@ -3722,6 +3722,21 @@ export function getStrictOwnerOpenId(larkAppId: string): string | undefined {
 }
 
 /**
+ * Whether the bot configuration explicitly names an owner (`ownerOpenId` /
+ * `ownerUnionId`), even when that identity currently cannot be resolved to an
+ * app-scoped open_id (removed from the allowlist, resolution incomplete).
+ *
+ * This distinguishes a *declared-but-unresolved* owner — which must keep the
+ * owner-actor path and fail closed with `owner_unresolved` — from a genuinely
+ * ownerless / multi-user configuration where an anonymous dashboard turn is
+ * an intended, weaker identity.
+ */
+export function hasDeclaredOwner(larkAppId: string): boolean {
+  const bot = bots.get(larkAppId);
+  return bot ? explicitOwner(bot).declared : false;
+}
+
+/**
  * Whether `unionId` names `ownerOpenId` ({@link getStrictOwnerOpenId}) as far
  * as this bot's configuration can tell: an `on_` allowlist entry or an
  * explicit `ownerUnionId` answers directly. `lookup` means only the owner's

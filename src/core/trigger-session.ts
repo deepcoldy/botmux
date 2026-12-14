@@ -115,7 +115,7 @@ export interface TriggerSessionInternalOptions {
   creatorBirthAlarm?: string;
   /** Text entered by the authenticated operator, delivered as native user input. */
   operatorMessage?: string;
-  dashboardOperator?: { sender?: ResolvedSender };
+  dashboardOperator?: { sender?: ResolvedSender; /** Verified ownerless/anonymous Dashboard turn: must not inherit persisted owner identity. */ anonymous?: boolean };
   operatorAttachments?: LarkAttachment[];
   operatorCorrection?: true;
   /** Reject a host-only event before reserving its at-most-once turn lease. */
@@ -1251,6 +1251,9 @@ function buildExistingSessionContent(
     promptInjection: sessionPromptInjection(ds),
     turnId,
     ...(owner || dashboardOperator ? { sender: owner ?? dashboardOperator?.sender, messageLocation: { rootMessageId } } : {}),
+    // An explicitly ownerless Dashboard turn has no verified person; stop the
+    // Super-Agent context builder from inheriting the persisted owner.
+    ...(dashboardOperator?.anonymous ? { suppressPersistedSenderFallback: true as const } : {}),
     ...(owner ? {
       trustedCaller: { requestLarkAppId: larkAppId, requestUserOpenId: owner.openId, senderType: 'user' },
     } : {}),
@@ -2047,7 +2050,13 @@ async function dispatchSessionTurn(
         };
       }
       const live = !!target.worker && !target.worker.killed;
-      if (owner && hasQueuedActivationAdmissionGate(target)) {
+      // A named co-manager turn is a named-person input too: it must hit the
+      // same pre-dispatch rejection while activation is pending instead of
+      // being durably admitted into the activation tail (which would later
+      // deliver it with the wrong opening context). The explicitly anonymous
+      // ownerless case keeps the legacy tail behavior.
+      const namedDashboardOperatorOpenId = dashboardOperator?.sender?.openId;
+      if ((owner || namedDashboardOperatorOpenId) && hasQueuedActivationAdmissionGate(target)) {
         return { ok: false, triggerId, errorCode: 'session_not_runnable', error: 'wait for the session activation to complete before sending as a named person' };
       }
       if (!live && (target.pendingRepo || target.initialStartPending

@@ -2851,7 +2851,12 @@ export function SessionsPage(): React.JSX.Element {
     [rows, tableLimit],
   );
   const historyRow = historyState && rowsById.get(historyState.sessionId);
-  const assistantSession = ui.workbenchCapabilities.canAppendPrivateHistory && historyRow && supportsPrivateGuidance(historyRow) ? historyRow.sessionId : undefined;
+  // hostTerminal (legacy owner) is an authoritative fallback: if the
+  // /api/workbench/capabilities probe transiently fails and leaves the parsed
+  // capabilities all-false, the owner must not lose the private composer until
+  // a reload. Platform co-managers still rely on canAppendPrivateHistory.
+  const canAppendPrivateHistory = ui.hostTerminal === true || ui.workbenchCapabilities.canAppendPrivateHistory === true;
+  const assistantSession = canAppendPrivateHistory && historyRow && supportsPrivateGuidance(historyRow) ? historyRow.sessionId : undefined;
   const assistantNotes = useAssistantNotes(ui.hostTerminal ? assistantSession : undefined, refreshHistoryModal);
   const privateHistory = usePrivateHistory(assistantSession);
   const historyNotes = [...(assistantNotes?.notes ?? []), ...privateHistory.notes];

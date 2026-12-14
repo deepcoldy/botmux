@@ -357,7 +357,17 @@ export interface DashboardRequestGate {
 }
 
 export function isDashboardCoManager(identity: DashboardRequestIdentity | null): boolean {
-  return identity?.kind === 'platform-dashboard' && identity.terminalCapability === 'owner';
+  // A co-manager acts as a *person*. The platform role `owner` alone only
+  // proves a machine-level grant; without the validated actor union_id (the
+  // proxy injects `X-Botmux-Actor`, accepted only when it is an `on_` id)
+  // there is no person to attribute the turn to, so the narrow self-identity
+  // append surface must stay closed rather than silently becoming an
+  // actorless host instruction that downstream could re-attribute to the
+  // persisted owner.
+  return identity?.kind === 'platform-dashboard'
+    && identity.terminalCapability === 'owner'
+    && typeof identity.principalUnionId === 'string'
+    && identity.principalUnionId.startsWith('on_');
 }
 
 export function resolveDashboardRequestGate(input: {

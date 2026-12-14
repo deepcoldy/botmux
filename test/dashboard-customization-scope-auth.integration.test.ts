@@ -219,6 +219,12 @@ it('accepts private chat from a Dashboard co-manager without granting owner-only
     expect((await send(base, 'GET', media, viewer)).status).toBe(401);
     expect((await send(base, 'POST', path, { ...viewer, origin: base, 'x-botmux-csrf': await csrfFor(base, viewer) }, input)).status).toBe(403);
     expect((await send(base, 'POST', path, {}, { op: 'append' })).status).toBe(401);
+    // A platform `owner` role without an actor union id is a machine grant, not
+    // a person: it must not enter the self-identity append surface.
+    const actorlessOwner = { cookie, 'x-botmux-role': 'owner' };
+    expect((await send(base, 'GET', caps, actorlessOwner)).body.capabilities.canAppendPrivateHistory).not.toBe(true);
+    expect((await send(base, 'GET', history, actorlessOwner)).status).not.toBe(200);
+    expect((await send(base, 'POST', path, { ...actorlessOwner, origin: base }, input)).status).toBe(403);
     const admin = { ...manager, 'x-botmux-scopes': 'terminal:control,dashboard:manage' };
     const adminHeaders = { ...admin, origin: base, 'x-botmux-csrf': await csrfFor(base, admin) };
     expect((await send(base, 'POST', path, adminHeaders, { op: 'open' })).status).toBe(200);

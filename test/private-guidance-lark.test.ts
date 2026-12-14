@@ -25,7 +25,8 @@ function fixture(session: Session, runtime: Partial<DaemonSession> = {}) {
     getBotConfig: () => ({ larkAppId: 'app', larkAppSecret: 'fixture', cliId: 'codex-app' as const,
       workingDir: '/tmp', groupSerialInput: { [serialChat]: true as const } }),
     getStrictOwnerOpenId: (): string | undefined => 'ou_owner',
-    resolveVerifiedUserIdentityByUnionId: async () => undefined,
+    hasDeclaredOwner: (): boolean => true,
+    resolveVerifiedUserIdentityByUnionId: async () => ({ openId: 'ou_manager', unionId: 'on_manager', type: 'user' as const }),
     resolveDashboardAdminOpenIds: () => ['ou_staff'],
     resolveUserUnionId: async () => ({ unionId: 'on_staff' }),
     getMessageDetail: readQuestion,
@@ -87,7 +88,7 @@ it('preserves existing guidance records when a co-manager opens or appends to pr
   expect((await open()).turns.map(turn => turn.draft)).toEqual(['unpublished draft', '']);
   const [request, , options] = dispatch.mock.lastCall!;
   expect(request.actor).toBeUndefined();
-  expect(options?.dashboardOperator).toEqual({ sender: undefined });
+  expect(options?.dashboardOperator).toEqual({ sender: { openId: 'ou_manager', unionId: 'on_manager', type: 'user' } });
   expect(publish).not.toHaveBeenCalled();
 });
 
@@ -255,7 +256,11 @@ it.each(['co-manager', 'no bot owner'])('delivers a private reply for %s without
   const session = { sessionId: randomUUID(), chatType: 'group', chatId: 'oc_group', cliId: 'codex-app',
     larkAppId: 'app', cliSessionId: randomUUID() } as Session;
   const { call, open, dispatch, deps } = fixture(session);
-  if (role === 'no bot owner') deps.getStrictOwnerOpenId = () => undefined;
+  if (role === 'no bot owner') {
+    // Genuinely ownerless/multi-user configuration: no owner was declared.
+    deps.getStrictOwnerOpenId = () => undefined;
+    deps.hasDeclaredOwner = () => false;
+  }
   dispatch.mockResolvedValue({ ok: true, output: { content: 'private answer' } });
   await call({ op: 'append', text: 'private question', revision: (await open()).revision,
     ...(role === 'co-manager' ? { coManager: { unionId: 'on_staff' } } : {}) });
@@ -263,4 +268,31 @@ it.each(['co-manager', 'no bot owner'])('delivers a private reply for %s without
   const [request, , options] = dispatch.mock.calls[0]!;
   expect(request.actor).toBeUndefined();
   expect(options?.dashboardOperator).toBeDefined();
+  if (role === 'no bot owner') expect(options?.dashboardOperator).toMatchObject({ anonymous: true, sender: undefined });
+});
+
+it('fails closed before dispatch when a co-manager union cannot be resolved', async () => {
+  const session = { sessionId: randomUUID(), chatType: 'group', chatId: 'oc_group', cliId: 'codex-app',
+    larkAppId: 'app', cliSessionId: randomUUID() } as Session;
+  const { call, open, dispatch, deps } = fixture(session);
+  deps.resolveVerifiedUserIdentityByUnionId = async () => undefined;
+  const revision = (await open()).revision;
+  await expect(call({ op: 'append', text: 'q', revision, coManager: { unionId: 'on_ghost' } }))
+    .rejects.toThrow('无法验证协管者身份');
+  expect(dispatch).not.toHaveBeenCalled();
+});
+
+it('keeps the owner-actor fail-closed path when an owner was declared but is unresolved', async () => {
+  const session = { sessionId: randomUUID(), chatType: 'group', chatId: 'oc_group', cliId: 'codex-app',
+    larkAppId: 'app', cliSessionId: randomUUID() } as Session;
+  const { call, open, dispatch, deps } = fixture(session);
+  deps.getStrictOwnerOpenId = () => undefined;
+  deps.hasDeclaredOwner = () => true;
+  dispatch.mockResolvedValue({ ok: false, errorCode: 'owner_unresolved', error: 'owner_unresolved' });
+  await call({ op: 'append', text: 'q', revision: (await open()).revision });
+  // The service still routes through actor:'owner'; trigger-session owns the
+  // owner_unresolved rejection (covered by trigger-session-root-message).
+  await vi.waitFor(() => expect(dispatch).toHaveBeenCalled());
+  const [request] = dispatch.mock.calls[0]!;
+  expect(request.actor).toBe('owner');
 });
