@@ -1,6 +1,14 @@
 import type React from 'react';
 import { useEffect, useState } from 'react';
-import { loadFailureText, loadJson, LoadFailureNotice, type LoadFailure } from './load-failure.js';
+import {
+  dashboardAuthDenialText,
+  loadFailureText,
+  loadJson,
+  readJsonBody,
+  workbenchScopeDenialText,
+  LoadFailureNotice,
+  type LoadFailure,
+} from './load-failure.js';
 
 /**
  * 飞书标签（feed group）的读取 + 用户授权状态机，供「新建群聊」（groups 页）与
@@ -115,9 +123,16 @@ export function useFeedGroups(options: UseFeedGroupsOptions) {
     const targetAppId = failureAppId || appId || '';
     const query = targetAppId ? `?larkAppId=${encodeURIComponent(targetAppId)}` : '';
     const response = await fetch(`/api/feed-groups/auth-url${query}`);
-    const body = await response.json().catch(() => ({}));
+    const read = await readJsonBody(response);
+    // body 流中断：未标记 scope 的 401 按网络失败处理；workbench scope 由响应头
+    // 权威标识，仍给工作台权限指引（全局守卫对该 scope 是 ignore，这是唯一提示）。
+    if ('streamFailure' in read) {
+      options.onAuthError('open', workbenchScopeDenialText(response) ?? loadFailureText({ kind: 'network' }));
+      return;
+    }
+    const body: any = read.body ?? {};
     if (!response.ok || !body.authUrl) {
-      options.onAuthError('open', body.error ?? `HTTP ${response.status}`);
+      options.onAuthError('open', dashboardAuthDenialText(response, read.body) ?? body.error ?? `HTTP ${response.status}`);
       return;
     }
     setAuthUrl(String(body.authUrl));
@@ -132,8 +147,14 @@ export function useFeedGroups(options: UseFeedGroupsOptions) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ callbackUrl: pastedUrl.trim() }),
       });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok || !body.ok) throw new Error(body.message ?? body.error ?? `HTTP ${response.status}`);
+      const read = await readJsonBody(response);
+      if ('streamFailure' in read) {
+        throw new Error(workbenchScopeDenialText(response) ?? loadFailureText({ kind: 'network' }));
+      }
+      const body: any = read.body ?? {};
+      if (!response.ok || !body.ok) {
+        throw new Error(dashboardAuthDenialText(response, read.body) ?? body.message ?? body.error ?? `HTTP ${response.status}`);
+      }
       const reloaded = await fetchFeedGroups();
       if (!reloaded.ok) throw new Error(feedGroupFailureText(reloaded.failure));
       applyLoaded(reloaded.loaded);
