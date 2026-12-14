@@ -35,10 +35,17 @@ export interface FindHostedCredentialLeaksOptions {
   allowedIdentifiers?: readonly string[];
 }
 
+/**
+ * Replace each trusted id with a placeholder rather than the empty string:
+ * deleting outright could join surrounding characters (`h` + id + `bt`) into a
+ * marker that was not in the original text. The placeholder contains no `hbt`.
+ */
+const ID_PLACEHOLDER = '<allowed-id>';
+
 function maskAllowedIdentifiers(value: string, allowedIdentifiers: readonly string[]): string {
   let masked = value;
   for (const id of allowedIdentifiers) {
-    if (id) masked = masked.split(id).join('');
+    if (id) masked = masked.split(id).join(ID_PLACEHOLDER);
   }
   return masked;
 }

@@ -74,6 +74,15 @@ describe('hosted credential leak detector', () => {
     expect(findHostedCredentialLeaks({ message: 'bot_x_y' + 'hbt' }, allowJobId)).toHaveLength(1);
   });
 
+  it('does not let masking bridge surrounding letters into a new hbt marker', () => {
+    // 用一个本身不含 hbt 的可信 id：空串删除会把边界的 h / bt 拼成原本不存在
+    // 的 `hbt`；占位符替换保留分隔，不应误报。
+    const benignId = 'bot_abc123_xyz';
+    const bridged = `h${benignId}bt`;
+    expect(bridged).not.toContain('hbt');
+    expect(findHostedCredentialLeaks({ note: bridged }, { allowedIdentifiers: [benignId] })).toEqual([]);
+  });
+
   it('never flags non-secret hosted identity or credentialRef path fields', () => {
     const projection = {
       transportMode: 'hosted',
