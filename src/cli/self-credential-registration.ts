@@ -14,7 +14,43 @@ import {
   underReadIsolation,
 } from '../adapters/cli/read-isolation.js';
 import type { FeedbackPolicyInput } from '../services/feedback-policy.js';
+import { assertHostedCredentialFileReady } from '../im/lark/hosted/hosted-credential.js';
 import { existsSync } from 'node:fs';
+
+export type CliLiveBotLookup =
+  | { status: 'loaded'; live: BotConfig | undefined }
+  | { status: 'unavailable' };
+
+/** The one live-registry lookup shared by transport selection, self registration
+ * and the history/quoted host bypass. An unreadable registry is never treated as
+ * proof that a hosted credential may be used locally. */
+export function lookupCliLiveBotConfig(appId: string | undefined): CliLiveBotLookup {
+  if (!appId) return { status: 'unavailable' };
+  try {
+    return {
+      status: 'loaded',
+      live: loadBotConfigs().find(candidate => candidate.larkAppId === appId),
+    };
+  } catch {
+    return { status: 'unavailable' };
+  }
+}
+
+/** A normal (non-read-isolated) host pane has no sandbox outbox, but it can use
+ * the same live hosted registration as `botmux send`. Require both the live
+ * hosted entry and its exact local credential-file checks; every other state
+ * remains on the authenticated relay / fail-closed path. */
+export function canUseLiveHostedCredentialWithoutRelay(lookup: CliLiveBotLookup): boolean {
+  if (underReadIsolation() || lookup.status !== 'loaded') return false;
+  const transport = lookup.live?.larkTransport;
+  if (transport?.mode !== 'hosted' || !transport.credentialRef) return false;
+  try {
+    assertHostedCredentialFileReady(transport.credentialRef);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Effective hosted verdict for a CLI invocation that must decide between the
@@ -31,13 +67,12 @@ import { existsSync } from 'node:fs';
 export function resolveCliHostedTransport(
   appId: string | undefined,
   cred: { larkHosted?: boolean } | undefined,
+  liveLookup?: CliLiveBotLookup,
 ): boolean {
   if (process.env.BOTMUX_LARK_HOSTED === '1') return true;
-  if (appId) {
-    try {
-      const live = loadBotConfigs().find(candidate => candidate.larkAppId === appId);
-      if (live) return live.larkTransport?.mode === 'hosted';
-    } catch { /* bots.json denied/unreadable => isolated spawn */ }
+  const resolvedLive = liveLookup ?? lookupCliLiveBotConfig(appId);
+  if (resolvedLive.status === 'loaded' && resolvedLive.live) {
+    return resolvedLive.live.larkTransport?.mode === 'hosted';
   }
   return cred?.larkHosted === true;
 }
@@ -55,13 +90,9 @@ export async function registerSelfFromCredFile(): Promise<void> {
   // A non-isolated CLI can read the live registry and must never resurrect a
   // direct AppSecret (or refuse a direct bot) because of a stale sandbox file.
   if (!underReadIsolation()) {
-    let live: BotConfig | undefined;
+    const liveLookup = lookupCliLiveBotConfig(appId);
+    const live = liveLookup.status === 'loaded' ? liveLookup.live : undefined;
     const hasCredFile = !!(appId && sd && existsSync(sendCredFilePath(sd, appId)));
-    if (appId) {
-      try {
-        live = loadBotConfigs().find(candidate => candidate.larkAppId === appId);
-      } catch { /* the normal command path reports an unreadable live registry */ }
-    }
     if (live) {
       // A hosted marker paired with a direct live entry is a stale/remote
       // configuration conflict, never permission to reconstruct a direct client.

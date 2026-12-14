@@ -59,7 +59,12 @@ import { planScheduleFinalCleanup } from './cli/schedule-final-cleanup.js';
 import { execSync, execFileSync, spawnSync, spawn } from 'node:child_process';
 import { constants as fsConstants, existsSync, mkdirSync, copyFileSync, createReadStream, readFileSync, writeFileSync, renameSync, readdirSync, statSync, unlinkSync, rmSync, realpathSync, openSync, fstatSync, readSync, closeSync } from 'node:fs';
 import { underReadIsolation, sendCredFilePath, readSendCredJsonWithRetry } from './adapters/cli/read-isolation.js';
-import { registerSelfFromCredFile, resolveCliHostedTransport } from './cli/self-credential-registration.js';
+import {
+  canUseLiveHostedCredentialWithoutRelay,
+  lookupCliLiveBotConfig,
+  registerSelfFromCredFile,
+  resolveCliHostedTransport,
+} from './cli/self-credential-registration.js';
 import { addPreviewImages, buildPreviewCard, isPreviewImageKey, parsePreviewCardArgs, previewCardHelp, previewCardUsage, type PreviewCardOptions } from './features/preview-card/card.js';
 import { createPreviewCardUpsert, previewCardPath, upsertPreviewCard } from './features/preview-card/store.js';
 import { atomicWriteFileSync } from './utils/atomic-write.js';
@@ -11807,7 +11812,8 @@ async function cmdTopNotice(rest: string[]): Promise<void> {
  * history / quoted go to the host through the session outbox (see
  * cli/relay-session-tool.ts). `protectedResults` also selects the host reader so
  * exact human grants are rebuilt there; its read-only index remains the direct
- * fail-closed fallback. Returns only for a host re-exec or an unserved relay.
+ * fail-closed fallback. Returns for a host re-exec, an unserved relay, or a
+ * validated non-isolated live hosted registration.
  */
 async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest: string[]): Promise<void> {
   const relayDir = process.env.BOTMUX_SEND_RELAY?.trim();
@@ -11823,9 +11829,18 @@ async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest
     : undefined;
   // Live transport wins over a stale hosted descriptor after a switch back to
   // direct; only an unavailable registry (filesystem isolation) falls back to cred.
-  const hostedCredential = resolveCliHostedTransport(appId, cred);
+  // Reuse this exact lookup in registerSelfFromCredFile below.
+  const liveLookup = lookupCliLiveBotConfig(appId);
+  const hostedCredential = resolveCliHostedTransport(appId, cred, liveLookup);
   if (!relayDir) {
-    if (hostedCredential) throw new Error('托管凭据不可用：当前沙箱缺少认证宿主 relay');
+    if (hostedCredential) {
+      // A normal host pane has no sandbox outbox. Let the following self
+      // registration use its live hosted proxy only after the same live-config
+      // and local-credential checks; isolated/unreadable/conflicting states stay
+      // fail-closed and can never fall back to an AppSecret.
+      if (canUseLiveHostedCredentialWithoutRelay(liveLookup)) return;
+      throw new Error('托管凭据不可用：当前沙箱缺少认证宿主 relay');
+    }
     return;
   }
   // Only a watcher that serves session tools advertises it (credential-only
