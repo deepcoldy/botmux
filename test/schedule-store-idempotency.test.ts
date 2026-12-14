@@ -24,6 +24,7 @@ vi.mock('../src/utils/logger.js', () => ({
 }));
 
 import * as scheduleStore from '../src/services/schedule-store.js';
+import { readScheduleUpdate } from '../src/cli/schedule-update.js';
 
 const BASE_PARAMS = {
   name: 'Daily build',
@@ -54,6 +55,11 @@ afterEach(() => {
 });
 
 describe('createTask — no id (legacy path)', () => {
+  it('parses replacement output destinations and an explicit return to the original conversation', () => {
+    expect(readScheduleUpdate(['abcdef12', '--result-users', 'ou_b,ou_a']))
+      .toEqual({ resultDelivery: { users: ['ou_a', 'ou_b'], chats: [] } });
+    expect(readScheduleUpdate(['abcdef12', '--no-result-delivery'])).toEqual({ resultDelivery: null });
+  });
   it('assigns randomUUID 8-char id when id omitted', async () => {
     const { createTask } = await freshImport();
     const t = createTask(BASE_PARAMS);
@@ -63,6 +69,15 @@ describe('createTask — no id (legacy path)', () => {
 });
 
 describe('createTask — id provided, task absent', () => {
+  it('persists multiple result destinations and rejects a retry with changed destinations', async () => {
+    const { createTask } = await freshImport();
+    const input = { ...BASE_PARAMS, id: 'result_destinations',
+      resultDelivery: { users: ['a@example.com', 'ou_a'], chats: [] } };
+    createTask(input);
+    const reload = await freshImport();
+    expect(reload.getTask(input.id)?.resultDelivery).toEqual(input.resultDelivery);
+    expect(() => reload.createTask({ ...input, resultDelivery: { users: ['ou_b'], chats: [] } })).toThrow(scheduleStore.IdempotencyConflictError);
+  });
   it('creates with the supplied id', async () => {
     const { createTask, getTask } = await freshImport();
     const t = createTask({ ...BASE_PARAMS, id: 'wf_abc12345' });

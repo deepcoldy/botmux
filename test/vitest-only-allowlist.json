@@ -367,6 +367,7 @@
   "test/schedule-hidden-run-undelivered-report.test.ts",
   "test/schedule-missing-workdir-recovery.test.ts",
   "test/schedule-repair-adversarial-review.test.ts",
+  "test/schedule-result-auto-delivery.test.ts",
   "test/schedule-store-cross-instance.test.ts",
   "test/schedule-store-dashboard-sync.test.ts",
   "test/scheduler-execution-context.test.ts",

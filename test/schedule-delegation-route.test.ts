@@ -1,4 +1,5 @@
 import { configuredCliExecutionMode, delegatedCliExecutionAllowed } from '../src/core/cli-execution-mode.js';
+import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID } from '../src/core/schedule-result-targets.js';
 import { matchingScheduleBotGrant } from '../src/core/schedule-bot-grant.js';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -81,6 +82,8 @@ function harness(overrides: Record<string, unknown> = {}) {
     ok: true, replay: false,
     task: { ...body.task, enabled: true, createdAt: '2026-09-28T00:00:00.000Z' } }));
   const scope: any = {
+    normalizeScheduleResultDelivery,
+    isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID,
     readJsonBody: async () => body,
     realpathSync, existsSync,
     validateRoleLibraryPath: vi.fn((): { ok: boolean; resolvedPath?: string } => ({ ok: false })),
@@ -750,6 +753,31 @@ function directHumanHarness() {
   delete h.body.task.rootMessageId;
   return h;
 }
+
+describe('personal target creation from authenticated CLI sessions', () => {
+  it.each([false, true])('authorizes the source conversation for a personal task (remote=%s)', async remote => {
+    const h = directHumanHarness();
+    if (remote) h.body.remoteRunnerSessionTool = true;
+    h.body.task.chatId = 'schedule-private';
+    h.body.task.resultDelivery = { users: ['ou_recipient'], chats: [] };
+    h.scope.listChatMemberOpenIds = vi.fn(async (_app: string, chat: string) => chat === 'oc_chat' ? ['ou_user_target'] : []);
+    expect(await h.run()).toMatchObject({ status: 201 });
+    expect(h.scope.listChatMemberOpenIds).toHaveBeenCalledWith('cli_target', 'oc_chat');
+    expect(h.scope.scheduler.addTask).toHaveBeenCalledWith(expect.objectContaining({
+      creatorChatId: 'oc_chat', owner: { kind: 'human', openId: 'ou_user_target', unionId: 'on_user' },
+      resultDelivery: { users: ['ou_recipient'], chats: [] },
+    }), expect.anything());
+  });
+
+  it('does not let a personal destination bypass the source membership check', async () => {
+    const h = directHumanHarness();
+    h.body.task.chatId = 'schedule-private';
+    h.body.task.resultDelivery = { users: ['ou_recipient'], chats: [] };
+    h.scope.listChatMemberOpenIds = vi.fn(async () => []);
+    expect(await h.run()).toMatchObject({ status: 403 });
+    expect(h.scope.scheduler.addTask).not.toHaveBeenCalled();
+  });
+});
 
 describe('default personal authorization on direct human creation',()=>{
   const mixed={enabled:true,tools:['bytedcli'],capabilities:['bytecloud'],bytecloudExecution:'read-machine-write-actor'};
@@ -1507,6 +1535,8 @@ describe('talker schedule creation (scheduleCreateByTalkers)', () => {
     ['a topic title', { topicTitle: 'mine' }],
     ['until-done', { untilDone: { deadline: '2099-01-01T00:00:00Z' } }],
     ['notify', { notify: ['failing'] }],
+    ['private result recipients', { resultDelivery: { users: ['ou_other'], chats: [] } }],
+    ['extra result chats', { resultDelivery: { users: [], chats: ['oc_other'] } }],
   ])('refuses a talker task that widens the scope: %s', async (_label, patch) => {
     const h = talkerHarness();
     Object.assign(h.body.task, patch);

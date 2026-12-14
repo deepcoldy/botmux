@@ -1,8 +1,12 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs';
 import type { Session } from '../types.js';
+import { config } from '../config.js';
+import { recordScheduleResultRoute, readScheduleResultRoute } from '../services/schedule-result-route-store.js';
+import { scheduleResultTargetKeyPrefix } from './schedule-result-ledger-key.js';
+import type { ScheduleResultTarget } from './schedule-result-targets.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { FileLockTimeoutError, withFileLockSync } from '../utils/file-lock.js';
-import { TurnSendLedger } from '../services/turn-send-ledger.js';
+import { TurnSendLedger, type TurnSendLedgerKey } from '../services/turn-send-ledger.js';
 import { ProtectedResultStore } from '../services/protected-result-store.js';
 import { isManualScheduledTurn, parseScheduledTurnId } from './scheduled-turn-provenance.js';
 import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
@@ -45,6 +49,24 @@ function pruneScheduledSessionRuns(session: Session): void {
 }
 
 export function recordScheduledSessionRun(session: Session, run: NonNullable<Session['scheduledRun']>): void {
+  if (run.resultDelivery || session.scheduledResultRouting) {
+    if (!session.larkAppId || parseScheduledTurnId(run.turnId) !== run.taskId) throw new Error('schedule_result_identity_missing');
+    recordScheduleResultRoute(config.session.dataDir, { sessionId: session.sessionId,
+      larkAppId: session.larkAppId, turnId: run.turnId }, run.resultDelivery ?? null);
+    if (run.resultDelivery && !session.scheduledResultRouting) {
+      // Existing ordinary runs keep their original reply route after their
+      // bounded metadata is evicted, rather than inheriting a private-run fence.
+      const previous = { ...session.scheduledRuns };
+      if (session.scheduledRun) previous[session.scheduledRun.turnId] = session.scheduledRun;
+      for (const prior of Object.values(previous)) {
+        if (!prior.resultDelivery && parseScheduledTurnId(prior.turnId) === prior.taskId) {
+          recordScheduleResultRoute(config.session.dataDir, { sessionId: session.sessionId,
+            larkAppId: session.larkAppId, turnId: prior.turnId }, null);
+        }
+      }
+      session.scheduledResultRouting = true;
+    }
+  }
   // Upgrade migration: retain the previous bounded cache as legacy outstanding
   // work so an old unwritten dashboard turn cannot be evicted by new ticks. It is
   // still bounded by the old 100-entry limit; new growth is limited to unsettled turns.
@@ -225,6 +247,57 @@ export function scheduledSendInFlightRecheckMs(checks: number): number {
   return Math.min(15_000, 500 * 2 ** Math.min(checks, 5));
 }
 
+/**
+ * A private result turn fans out to one durable ledger receipt per destination
+ * under stable `schedule-result:<target>` keys. Only an actual-final receipt
+ * counts: progress/auxiliary keys live in another logical dimension. Every
+ * frozen target must confirm final before the turn is delivered. An unfinished
+ * final publication is commit-unknown even though the real turn key carries no
+ * ordinary receipt (the raw final_output path does not write one). Undefined
+ * leaves rejection/silence classification to the caller's other evidence.
+ */
+function settlePrivateResultDelivery(
+  dataDir: string,
+  key: TurnSendLedgerKey,
+  ledger: TurnSendLedger,
+  unknown: (error: string) => ScheduledSendSettlement,
+): ScheduledSendSettlement | undefined {
+  let route: ReturnType<typeof readScheduleResultRoute>;
+  try {
+    route = readScheduleResultRoute(dataDir, key);
+  } catch {
+    return undefined;
+  }
+  if (!route || (!route.users.length && !route.chats.length)) return undefined;
+  const targets: ScheduleResultTarget[] = [
+    ...route.users.map(id => ({ kind: 'user' as const, id })),
+    ...route.chats.map(id => ({ kind: 'chat' as const, id })),
+  ];
+  let inspections: ReturnType<TurnSendLedger['inspect']>;
+  try {
+    inspections = ledger.inspect({ larkAppId: key.larkAppId, sessionId: key.sessionId });
+  } catch {
+    return undefined;
+  }
+  let messageId: string | undefined;
+  let missingFinal = false;
+  for (const target of targets) {
+    const prefix = scheduleResultTargetKeyPrefix(key.turnId, target, 'final');
+    const targetRecords = inspections.filter(record => typeof record.turnId === 'string'
+      && record.turnId.startsWith(`${prefix}:`));
+    if (targetRecords.some(record => record.state === 'in_flight' || record.state === 'incomplete')) {
+      return unknown(`scheduled result delivery for ${target.kind}:${target.id} has an unconfirmed final publication`);
+    }
+    const completed = targetRecords.find(record => record.state === 'completed');
+    if (completed?.state === 'completed') {
+      messageId ??= completed.messageId;
+      continue;
+    }
+    missingFinal = true;
+  }
+  return missingFinal ? undefined : { state: 'delivered', messageId: messageId! };
+}
+
 export interface ScheduledSendInFlight {
   /** The daemon is still running its own final delivery for this turn. */
   daemonDelivering?: boolean;
@@ -247,6 +320,13 @@ export function settleScheduledSend(
   const unknown = (error: string): ScheduledSendSettlement => ({ state: 'failed', taskId: run.taskId,
     runId: run.runId, errorCode: 'schedule_send_unknown', error });
   const readProtectedFinal = (): { completed: string[] | undefined; completedChatId?: string; uncertain: boolean } => {
+    // Private result tasks execute in a synthetic virtual chat
+    // (`schedule-private:<taskId>`) that the protected-output index does not
+    // track (its key only accepts real oc_ chats); their receipts live in the
+    // per-target schedule-result ledger. Absence there is not uncertainty.
+    if (!/^oc_[A-Za-z0-9_-]{1,128}$/.test(session.chatId)) {
+      return { completed: undefined, uncertain: false };
+    }
     try {
       return new ProtectedResultStore(dataDir)
         .finalDeliveryStatus(key.larkAppId, key.sessionId, turnId, session.chatId,
@@ -272,15 +352,19 @@ export function settleScheduledSend(
   const whileDelivering = (): ScheduledSendSettlement => {
     const receipt = ledger.read(key);
     if (receipt?.final) return { state: 'delivered', messageId: receipt.final.messageId };
+    const privateReceipt = settlePrivateResultDelivery(dataDir, key, ledger, unknown);
+    if (privateReceipt?.state === 'delivered') return privateReceipt;
     const protectedFinal = readProtectedFinal();
     if (protectedFinal.completed?.length) return protectedDelivered({ ...protectedFinal, completed: protectedFinal.completed });
     return inFlight.expired
-      ? unknown('scheduled final delivery was still in flight when settlement stopped waiting')
+      ? privateReceipt ?? unknown('scheduled final delivery was still in flight when settlement stopped waiting')
       : { state: 'in_flight' };
   };
   const settle = (): ScheduledSendSettlement => {
     const receipt = ledger.read(key);
     if (receipt?.final) return { state: 'delivered', messageId: receipt.final.messageId };
+    const privateReceipt = settlePrivateResultDelivery(dataDir, key, ledger, unknown);
+    if (privateReceipt) return privateReceipt;
     // Protected host delivery has its own receipt store and deliberately writes
     // neither the ordinary final ledger nor a ScheduleSendAttempt sidecar. A
     // confirmed primary receipt outranks older ordinary failures/publication;
