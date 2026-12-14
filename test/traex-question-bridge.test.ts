@@ -723,19 +723,47 @@ function harness219(tui: FakeTraex219Multi) {
 }
 
 describe('TraexQuestionBridge 0.219 inline Other overlap regressions', () => {
-  it('custom multi answer unticks stray options before submitting the inline Other text', async () => {
+  it('fails closed on a pre-existing ambiguous inline with stray ticks (no Tab clear)', async () => {
+    // The inline editor was already open when the card was answered, holding a
+    // normalized-empty value that is indistinguishable from a human typing the
+    // placeholder words. The planner must not run its Tab recovery (which would
+    // delete that text); the bridge sends nothing and reports the page changed.
+    for (const humanText of ['', 'Type your answer', 'Type your answer (optional)']) {
+      const tui = new FakeTraex219Multi();
+      tui.ticks.add(1);
+      tui.pointer = 4;
+      tui.mode = 'inline';
+      tui.inlineText = humanText;
+      const h = harness219(tui);
+      h.bridge.kick();
+      await vi.advanceTimersByTimeAsync(TRAEX_QUESTION_STABLE_MS * 2 + 400);
+      expect(h.asks).toHaveLength(1);
+      h.asks[0]!.answer(answered([], { customAnswers: ['Audit log'] }));
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(h.tui.submitted, `text=${JSON.stringify(humanText)}`).toEqual([]);
+      expect(h.tui.inputs, `text=${JSON.stringify(humanText)}`).toEqual([]);
+      expect(h.tui.mode, `text=${JSON.stringify(humanText)}`).toBe('inline');
+      expect(h.tui.inlineText, `text=${JSON.stringify(humanText)}`).toBe(humanText);
+      expect(h.notices).toContain('worker.traex_question.not_written');
+      h.bridge.dispose();
+    }
+  });
+
+  it('unticks stray options then navigates into a bridge-owned inline and submits', async () => {
+    // The safe equivalent starts CLOSED with Caching ticked: the bridge itself
+    // unticks (digit 1), opens Other (digit 4 -> bridge-owned empty inline),
+    // pastes and enters. This is the only path allowed to run the recovery.
     const tui = new FakeTraex219Multi();
     tui.ticks.add(1);
-    tui.pointer = 4;
-    tui.mode = 'inline'; // human ticked Caching then opened Other
+    tui.pointer = 1;
+    tui.mode = 'closed';
     const h = harness219(tui);
     h.bridge.kick();
     await vi.advanceTimersByTimeAsync(TRAEX_QUESTION_STABLE_MS * 2 + 400);
     expect(h.asks).toHaveLength(1);
     h.asks[0]!.answer(answered([], { customAnswers: ['Audit log'] }));
     await vi.advanceTimersByTimeAsync(6_000);
-    // Exit inline -> untick Caching (digit 1) -> reopen Other inline (4) -> paste -> Enter.
-    expect(h.tui.inputs).toEqual(['Tab', '1', '4', 'paste:Audit log', 'Enter']);
+    expect(h.tui.inputs).toEqual(['1', '4', 'paste:Audit log', 'Enter']);
     expect(h.tui.submitted).toEqual([{ kind: 'custom', text: 'Audit log', ticks: [] }]);
     expect(h.notices).toEqual([]);
     h.bridge.dispose();

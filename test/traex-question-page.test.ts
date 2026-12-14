@@ -408,9 +408,15 @@ describe('parseTraexQuestionPage on real traecli 0.219.0 screens (issue #5253)',
     // Pointer on 1 of 3: Up wraps straight into the inline editor (real probe).
     expect(nextTraexQuestionStep(page('traex-0.219.0-single-160x50.txt'), answer))
       .toEqual({ kind: 'key', key: 'Up', final: false });
-    // The inline editor is already open: paste, no Tab to open a notes box.
-    expect(nextTraexQuestionStep(page('traex-0.219.0-single-other-inline-160x50.txt'), answer))
+    // The inline editor is already open (reached by this answer's Up): paste,
+    // no Tab to open a notes box. Ownership context marks the empty placeholder
+    // as native rather than a human typing the same words.
+    expect(nextTraexQuestionStep(page('traex-0.219.0-single-other-inline-160x50.txt'), answer, { inlineOwned: true }))
       .toEqual({ kind: 'paste', text: '7 days (custom)' });
+    // A pre-existing inline whose normalized-empty value is ambiguous must not
+    // be pasted into without ownership proof.
+    expect(nextTraexQuestionStep(page('traex-0.219.0-single-other-inline-160x50.txt'), answer).kind)
+      .toBe('fail');
     expect(nextTraexQuestionStep(page('traex-0.219.0-single-other-typed-160x50.txt'), answer))
       .toEqual({ kind: 'key', key: 'Enter', final: true });
     // A field holding other text is never overwritten.
@@ -426,22 +432,32 @@ describe('parseTraexQuestionPage on real traecli 0.219.0 screens (issue #5253)',
     const answer = { kind: 'custom' as const, text: 'Audit log' };
     const closed = page('traex-0.219.0-multiselect-160x50.txt');
     expect(nextTraexQuestionStep(closed, answer)).toEqual({ kind: 'key', key: '4', final: false });
-    expect(nextTraexQuestionStep(page('traex-0.219.0-multiselect-other-inline-160x50.txt'), answer))
+    expect(nextTraexQuestionStep(page('traex-0.219.0-multiselect-other-inline-160x50.txt'), answer, { inlineOwned: true }))
       .toEqual({ kind: 'paste', text: 'Audit log' });
+    // Without ownership the normalized-empty inline is ambiguous: fail, no paste.
+    expect(nextTraexQuestionStep(page('traex-0.219.0-multiselect-other-inline-160x50.txt'), answer).kind)
+      .toBe('fail');
     // A plain option is still picked with its digit (select + submit on single).
     expect(nextTraexQuestionStep(page('traex-0.219.0-single-160x50.txt'), { kind: 'options', numbers: [2] }))
       .toEqual({ kind: 'key', key: '2', final: true });
   });
 
   it('does not submit stray ticks with a custom answer when the inline Other is open', () => {
-    // Human ticked Caching and focused Other, opening the empty inline editor.
+    // Caching ticked and the empty inline editor open. Whether the normalized
+    // empty is the native placeholder or a human typed the placeholder words is
+    // indistinguishable in a plain capture, so the bridge must prove it opened
+    // the editor itself before any destructive Tab recovery.
     const inline = fixture('traex-0.219.0-multiselect-other-inline-160x50.txt')
       .replace('[ ] 1. Caching', '[✓] 1. Caching');
     const overlap = parseTraexQuestionPage(inline)!;
     expect(overlap).toMatchObject({ otherInline: true, notesOpen: true });
     const custom = { kind: 'custom' as const, text: 'Audit log' };
-    // First leave the inline editor (digits would type into it).
-    expect(nextTraexQuestionStep(overlap, custom)).toEqual({ kind: 'key', key: 'Tab', final: false });
+    // Pre-existing inline (no ownership context): fail closed, never Tab-clear.
+    expect(nextTraexQuestionStep(overlap, custom).kind).toBe('fail');
+    // This answer navigated into the editor (bridge-owned): Tab exits the empty
+    // editor first so the closed-form reconcile can untick the option.
+    expect(nextTraexQuestionStep(overlap, custom, { inlineOwned: true }))
+      .toEqual({ kind: 'key', key: 'Tab', final: false });
     expect(traexQuestionStepAllowed(overlap, { kind: 'key', key: 'Tab', final: false })).toBe(true);
     // Back on the closed Other row with Caching still ticked: untick it.
     const dClosed = parseTraexQuestionPage(

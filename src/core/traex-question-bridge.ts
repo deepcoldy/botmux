@@ -434,7 +434,9 @@ export class TraexQuestionBridge {
       if (!('index' in page)) return stop(page.reason, page.kind);
       if (answerStartedInline === undefined) answerStartedInline = page.otherInline === true;
       if (page.otherInline && answerStartedInline === false) inlineOwnedHere = true;
-      const step = nextTraexQuestionStep(page, answer);
+      const step = nextTraexQuestionStep(page, answer, {
+        inlineOwned: page.otherInline === true && inlineOwnedHere,
+      });
       if (step.kind === 'fail') return stop(step.reason, stepFailureKind(step.reason));
       if (!traexQuestionStepAllowed(page, step)) return stop('input not allowed on this page', 'failed');
       // The capture above was the last await: nothing may have replaced the

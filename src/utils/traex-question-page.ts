@@ -642,7 +642,17 @@ function isSyncInlinePlaceholder(page: TraexQuestionPage, text: string): boolean
  * page as it is on screen now (the caller re-captures before every step).
  * Never touches notes someone else typed, never clears anything.
  */
-export function nextTraexQuestionStep(page: TraexQuestionPage, answer: TraexQuestionAnswer): TraexQuestionStep {
+export function nextTraexQuestionStep(
+  page: TraexQuestionPage,
+  answer: TraexQuestionAnswer,
+  context: {
+    /** The inline Other editor was opened by THIS answer's own navigation
+     *  (closed -> inline), so a normalized-empty value is the native
+     *  placeholder. When false/unknown an inline that normalizes to '' may be
+     *  a human who typed the placeholder words and must not be cleared/pasted. */
+    inlineOwned?: boolean;
+  } = {},
+): TraexQuestionStep {
   const other = page.options[page.options.length - 1]!.number;
   if (page.delivery === 'async') {
     if (answer.kind === 'options') {
@@ -676,6 +686,13 @@ export function nextTraexQuestionStep(page: TraexQuestionPage, answer: TraexQues
   }
   // Custom answer: "None of the above" / "Other" with the text as its note.
   const strayChecked = page.multiSelect && page.options.some(option => !option.other && option.checked === true);
+  // An inline value normalized to '' is ambiguous in a plain capture: it is the
+  // native dimmed placeholder OR a human who typed "Type your answer". Unless
+  // this answer itself navigated into the editor (so it knows the field was
+  // empty), do not Tab-clear it for the stray-tick recovery nor paste into it.
+  if (page.otherInline && page.notesText === '' && context.inlineOwned !== true) {
+    return { kind: 'fail', reason: 'the inline Other field may contain text typed by the user' };
+  }
   if (page.otherInline) {
     // The inline Other editor is open. A custom-only answer must not also carry
     // ticks left on real options, and digits would type into this field rather
