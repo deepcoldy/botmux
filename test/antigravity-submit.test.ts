@@ -711,6 +711,34 @@ describe('antigravity writeInput — single-Enter submit', () => {
       ].join('\n'))).toBe(false);
     });
 
+    it('detects the survey when a background task/subagent status strip sits above the footer', () => {
+      // Native layout with an empty composer AND the bounded `● 1 task(s)` strip.
+      const withComposerAndStrip = [
+        "How's the CLI experience so far? Help us improve:",
+        '',
+        '[1] Good  [2] Fine  [3] Bad  [0] Skip',
+        '',
+        '>',
+        '────────────────────────────────────────────────────────────',
+        '● 1 task(s)',
+        '────────────────────────────────────────────────────────────',
+        '? for shortcuts',
+      ].join('\n');
+      expect(isAntigravityProactiveFeedbackScreen(withComposerAndStrip)).toBe(true);
+      // 1.5.12 survey layout (no composer) plus a task/subagent status row.
+      const stripNoComposer = [
+        "How's the CLI experience so far? Help us improve:",
+        '',
+        '[1] Good  [2] Fine  [3] Bad  [0] Skip',
+        '',
+        '● 1 task(s) · 2 subagent(s)',
+        '? for shortcuts',
+      ].join('\n');
+      expect(isAntigravityProactiveFeedbackScreen(stripNoComposer)).toBe(true);
+      // The busy footer still vetoes regardless of the strip.
+      expect(isAntigravityProactiveFeedbackScreen(withComposerAndStrip.replace('? for shortcuts', 'esc to cancel'))).toBe(false);
+    });
+
     it('presses Escape before pasting over the live 1.5.12 survey', async () => {
       resetHistory();
       const events: string[] = [];

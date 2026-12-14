@@ -3586,22 +3586,31 @@ export interface AntigravityCompletedTurnCandidate {
   skipPriorMatches?: number;
 }
 
-/** Private-use, format and control characters (other than `\n` / `\t`).
- *  agy drops at least some of them from a submitted prompt before recording
- *  it: on 2026-12-14 a quoted message carried a U+E201 citation marker that
- *  was in the typed text and history.jsonl but missing from USER_INPUT, so
+/** Private-use characters agy drops from a submitted prompt before recording
+ *  USER_INPUT: on 2026-12-14 a quoted message carried a U+E201 citation marker
+ *  that was in the typed text and history.jsonl but missing from USER_INPUT, so
  *  the exact hash never matched and a running turn was reported as an
- *  unconfirmed submit. They carry no meaning for attribution; both sides drop
- *  them before comparing. */
-const ANTIGRAVITY_UNRECORDED_CHARS_RE = /(?![\n\t])[\p{Co}\p{Cf}\p{Cc}]/gu;
+ *  unconfirmed submit. Only the `Co` category is removed: `Cf` format chars
+ *  carry real meaning (ZWJ U+200D joins emoji families, variation selectors
+ *  change presentation) and `Cc` controls are not proven to be stripped —
+ *  deleting whole categories made distinct prompts hash equal and let one
+ *  submit claim another's USER_INPUT. Both comparison sides apply this. */
+const ANTIGRAVITY_PRIVATE_USE_CHARS_RE = /\p{Co}/gu;
 
 /** Submitted text in the form used to compare it with agy's own records. */
 export function normalizeAntigravitySubmittedText(text: string): string {
-  return text.replace(/\r\n?/g, '\n').replace(ANTIGRAVITY_UNRECORDED_CHARS_RE, '');
+  return text.replace(/\r\n?/g, '\n').replace(ANTIGRAVITY_PRIVATE_USE_CHARS_RE, '');
 }
 
 export function hashAntigravitySubmittedText(text: string): string {
   return createHash('sha256').update(normalizeAntigravitySubmittedText(text)).digest('hex');
+}
+
+/** Pre-2026-12-14 identity hash: CRLF normalization only, no character class
+ *  stripping. Persisted reconcile markers written by older workers store this
+ *  exact digest, so transcript scans must accept it as a compatibility key. */
+export function hashAntigravitySubmittedTextLegacyRaw(text: string): string {
+  return createHash('sha256').update(text.replace(/\r\n?/g, '\n')).digest('hex');
 }
 
 /** 将采样文件坐标系下的字节下界换算到当前读取的 transcriptPath；
@@ -4472,7 +4481,10 @@ function evaluateCompletedTurnsInSnapshot(
         matched.push(locId);
       }
       if (hashToCandidates.size > 0) {
-        const byHash = hashToCandidates.get(hashAntigravitySubmittedText(unwrapped));
+        // Accept both the current private-use-normalized digest and the legacy
+        // CRLF-only digest persisted by older workers' reconcile markers.
+        const byHash = hashToCandidates.get(hashAntigravitySubmittedText(unwrapped))
+          ?? hashToCandidates.get(hashAntigravitySubmittedTextLegacyRaw(unwrapped));
         if (byHash) {
           let claimedThisOccurrence = false;
           for (const entry of byHash) {
@@ -4619,7 +4631,7 @@ export function findCompletedAntigravityTurnIdsPaired(
               const locId = extractBotmuxMessageLocationId(unwrapped);
               if (
                 (locId && candidateIds.has(locId))
-                || (candidateHashes.size > 0 && (hasTruncatedContent(r.rec) || candidateHashes.has(hashAntigravitySubmittedText(unwrapped))))
+                || (candidateHashes.size > 0 && (hasTruncatedContent(r.rec) || candidateHashes.has(hashAntigravitySubmittedText(unwrapped)) || candidateHashes.has(hashAntigravitySubmittedTextLegacyRaw(unwrapped))))
               ) {
                 return false;
               }
@@ -4642,6 +4654,10 @@ export function findCompletedAntigravityTurnIdsPaired(
             if (candidateHashes.size > 0) {
               const h = hashAntigravitySubmittedText(unwrapped);
               if (candidateHashes.has(h)) seenHashes.add(h);
+              else {
+                const legacy = hashAntigravitySubmittedTextLegacyRaw(unwrapped);
+                if (candidateHashes.has(legacy)) seenHashes.add(legacy);
+              }
             }
           }
           if (seenIds.size + seenHashes.size < candidateIds.size) return false;

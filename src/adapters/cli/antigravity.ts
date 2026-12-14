@@ -347,9 +347,17 @@ function isTruncatedHistoryDisplay(display: string): boolean {
 
 const HISTORY_POLL_MS = 100;
 
+/** Result of the in-band history poll. `ownedCid` is set when a truncated-head
+ *  hit was corroborated by this submit's own full-text USER_INPUT claim. */
+interface HistoryPollResult {
+  kind: HistoryDeltaMatch;
+  ownedCid?: string;
+}
+
 async function waitForHistoryAppend(
   path: string, fromByte: number, marker: string, timeoutMs: number, scope: HistoryMatchScope = {},
-): Promise<boolean> {
+  onTruncatedOwned?: () => string | undefined,
+): Promise<HistoryPollResult | null> {
   // Count poll attempts, don't use Date.now()+budget. Under load the event
   // loop slips; a wall deadline expires while `delay()` callbacks are still
   // queued, so a history line that landed in-budget is missed and the
@@ -357,10 +365,23 @@ async function waitForHistoryAppend(
   // waits as the unscaled timeout.
   const polls = Math.max(1, Math.round(timeoutMs / HISTORY_POLL_MS));
   for (let i = 0; i < polls; i++) {
-    if (historyDeltaContains(path, fromByte, marker, scope) !== null) return true;
+    const kind = historyDeltaContains(path, fromByte, marker, scope);
+    if (kind === 'exact') return { kind };
+    if (kind === 'truncated') {
+      // A truncated head is not a unique fingerprint; keep polling for this
+      // submit's own consumption proof before accepting it in-band.
+      const ownedCid = onTruncatedOwned?.();
+      if (ownedCid) return { kind, ownedCid };
+    }
     await delay(HISTORY_POLL_MS);
   }
-  return historyDeltaContains(path, fromByte, marker, scope) !== null;
+  const kind = historyDeltaContains(path, fromByte, marker, scope);
+  if (kind === 'exact') return { kind };
+  if (kind === 'truncated') {
+    const ownedCid = onTruncatedOwned?.();
+    return ownedCid ? { kind, ownedCid } : { kind };
+  }
+  return null;
 }
 
 /** Only the four native permission placeholders prove an empty composer.
@@ -420,9 +441,14 @@ export function isAntigravityProactiveFeedbackScreen(screen: string): boolean {
   while (end > 0 && rows[end - 1] === '') end--;
   if (end === 0 || !/^\? for shortcuts(?:\s|$)/.test(rows[end - 1]!)) return false;
   let sawOptions = false;
-  for (let i = end - 2, visited = 0; i >= 0 && visited < 10; i--, visited++) {
+  for (let i = end - 2, visited = 0; i >= 0 && visited < 12; i--, visited++) {
     const row = rows[i]!;
     if (row === '' || /^[─━]+$/.test(row)) continue;
+    // Layouts with a background task/subagent strip place a bounded `● …`
+    // status row (and its wrapped continuations) between the composer/survey
+    // and the footer. Skip only that native strip; arbitrary model output
+    // still has to satisfy the strict header/options adjacency below.
+    if (isAntigravityFooterStatusRow(row)) continue;
     if (sawOptions) return PROACTIVE_FEEDBACK_HEADER_RE.test(row);
     if (PROACTIVE_FEEDBACK_OPTIONS_RE.test(row)) {
       sawOptions = true;
@@ -432,6 +458,15 @@ export function isAntigravityProactiveFeedbackScreen(screen: string): boolean {
     return false;
   }
   return false;
+}
+
+/** A native footer status-strip row: the `●` task/subagent line or a wrapped
+ *  continuation carrying only counts / mode tokens. Kept narrow so quoted
+ *  survey text in model output is not swallowed. */
+function isAntigravityFooterStatusRow(row: string): boolean {
+  if (/^●\s+\S/.test(row)) return true;
+  return ANTIGRAVITY_FOOTER_WRAP_CONT_RE.test(row) || ANTIGRAVITY_FOOTER_TASKS_RE.test(row)
+    || ANTIGRAVITY_FOOTER_SUBAGENTS_RE.test(row);
 }
 
 const ANTIGRAVITY_FOOTER_START_RE = /^(?:\? for shortcuts|esc to cancel)(?:\s|$)/i;
@@ -1583,7 +1618,18 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       // multiple times. Poll history once for the full in-band budget; a
       // genuinely dropped Enter is recovered by the worker's deferred
       // recheck, not by a second Enter (same pattern as the grok adapter).
-      if (await waitForHistoryAppend(historyPath, baseByte, marker, 3_200, historyScope)) {
+      // A truncated 8 KiB head is a non-unique prefix: accept it in-band only
+      // once this submit's own USER_INPUT ownership claim is available (the
+      // poll keeps checking for it), otherwise fall through to the deferred
+      // chain whose recheck applies the same ownership gate.
+      const historyProof = await waitForHistoryAppend(
+        historyPath, baseByte, marker, 3_200, historyScope,
+        () => proveConsumed()?.cliSessionId,
+      );
+      if (historyProof?.ownedCid) {
+        return confirmedResult(historyProof.ownedCid, true);
+      }
+      if (historyProof?.kind === 'exact') {
         const cliSessionId = mySeq === submitSeq
           ? (confirmedSubmitSeq = mySeq, recordConfirmedSubmit(pty, preSize, transcriptCreatedAfterSubmit, undefined, initialBusyTranscriptPath, lateLogBaseline))
           : activeSessionId(pty);

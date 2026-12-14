@@ -6,6 +6,7 @@ import {
   countAntigravityUserInputMatches,
   findCompletedAntigravityTurnIdsPaired,
   hashAntigravitySubmittedText,
+  hashAntigravitySubmittedTextLegacyRaw,
   resolveAntigravityCandidateMinByteOffset,
   resolveAntigravityTranscriptPath,
 } from '../src/services/antigravity-transcript.js';
@@ -276,6 +277,26 @@ describe('findCompletedAntigravityTurnIdsPaired', () => {
           { turnId: 'schedule:check:2', submittedText: staticPrompt, minByteOffset: offsetBeforeSecondSubmit },
         ]).completed,
       ]).toEqual(['schedule:check:2']);
+    });
+  });
+
+  it('matches a persisted pre-normalization raw reconcile hash after the hash algorithm changes', () => {
+    withTempWorkspace(dir => {
+      // Private-use citation marker (U+E201) and a semantic ZWJ emoji family.
+      const legacyText = '带引用标记的长消息 👨‍👩‍👧 收尾';
+      // The new digest strips Co; the persisted marker stores the old raw digest.
+      expect(hashAntigravitySubmittedText(legacyText))
+        .not.toBe(hashAntigravitySubmittedTextLegacyRaw(legacyText));
+      const transcript = writePairedTranscript(dir, [
+        userInputRecord(1, legacyText),
+        plannerDoneRecord(2),
+      ].join('\n') + '\n');
+
+      const legacyHash = hashAntigravitySubmittedTextLegacyRaw(legacyText);
+      const completed = findCompletedAntigravityTurnIdsPaired(transcript, [
+        { turnId: 'om_legacy', submittedTextSha256: legacyHash },
+      ]).completed;
+      expect([...completed]).toEqual(['om_legacy']);
     });
   });
 
