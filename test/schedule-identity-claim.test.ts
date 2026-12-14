@@ -81,6 +81,7 @@ function harness(options: { tools?: string[] } = {}) {
     putCard: record => store.putClaimCard(record),
     claimRunAs: (appId, taskId, claim, expected) => scheduler.claimTaskRunAs(taskId, appId, claim, expected),
     runTaskNow: vi.fn((_appId: string, taskId: string) => scheduler.runTaskNow(taskId)),
+    registerHostedSchedule: vi.fn(async (): Promise<boolean> => true),
     canOperate: vi.fn((_appId: string, _chatId: string, openId: string) => allowed.has(openId)),
     // Production passes resolveCardOperatorUnionId; what matters here is that
     // only `operator` is ever consulted.
@@ -131,14 +132,14 @@ function harness(options: { tools?: string[] } = {}) {
       return { identity, turnId };
     },
     click(action: string, card: any, who: { open: string; union?: string } | undefined, messageId: string,
-      extraValue: Record<string, string> = {}) {
+      extraValue: Record<string, string> = {}, sourceRef?: string) {
       const value = buttons(card).find(b => b.value.action === action)?.value;
       if (!value) throw new Error(`card has no ${action} button`);
       return claims.handleCardAction({
         ...(who ? { operator: { open_id: who.open, ...(who.union ? { union_id: who.union } : {}) } } : {}),
         action: { value: { ...value, ...extraValue } },
         context: { open_message_id: messageId, open_chat_id: CHAT },
-      }, APP);
+      }, APP, sourceRef);
     },
   };
 }
@@ -824,5 +825,92 @@ describe('claim card for a one-shot task', () => {
     addTask();
     await h.fire();
     expect(h.sent).toHaveLength(1);
+  });
+});
+
+describe('claim card for a task the hosting platform has no registration for', () => {
+  async function unregisteredFire(h: ReturnType<typeof harness>) {
+    addTask({ owner: ALICE_OWNER });
+    await h.claims.noteIdentityGap({
+      appId: APP, task: authorityTask(), turnId: 'schedule:a1b2c3d4:00000001-0000-4000-8000-000000000000',
+      fireChatId: CHAT, location: { kind: 'chat', chatId: CHAT },
+      gap: { ok: false, reason: 'hosted_unregistered', lapsedOpenId: ALICE.open },
+    });
+    return h.sent.at(-1)!;
+  }
+
+  it('says the platform has no registration for the person the task runs as', async () => {
+    const h = harness();
+    const card = await unregisteredFire(h);
+    expect(text(card.card)).toContain(`平台上没有这个任务以 <at id=${ALICE.open}></at> 身份运行的登记`);
+    expect(store.getClaimCard(APP, 'a1b2c3d4')).toMatchObject({ status: 'pending', reason: 'hosted_unregistered' });
+  });
+
+  it('registers the creator from their own click, and keeps the card when the platform refuses', async () => {
+    const h = harness();
+    const card = await unregisteredFire(h);
+    const register = vi.mocked(h.deps.registerHostedSchedule);
+    register.mockResolvedValueOnce(false);
+    const refused = await h.click('schedule_identity_claim', card.card, ALICE, card.messageId, {}, 'src_alice');
+    expect(refused).toEqual({ toast: { type: 'error', content: '平台登记失败，请稍后重试' } });
+    expect(store.getClaimCard(APP, 'a1b2c3d4')?.status).toBe('pending');
+
+    const result = await h.click('schedule_identity_claim', card.card, ALICE, card.messageId, {}, 'src_alice');
+    expect(register).toHaveBeenLastCalledWith(APP, expect.objectContaining({ id: 'a1b2c3d4' }), ALICE.union, 'src_alice');
+    expect(result.toast.type).toBe('success');
+    expect(text(result.card.data)).toContain(`按创建人 <at id=${ALICE.open}></at> 的身份执行`);
+    expect(store.getClaimCard(APP, 'a1b2c3d4')?.status).toBe('resolved');
+    expect(authorityTask().runAsClaim).toBeUndefined();
+    // A fire that finds the registration in place leaves the card alone.
+    h.tick();
+    await h.fire();
+    expect(h.updates).toEqual([]);
+  });
+
+  it('lets another operator take the task only once the platform has registered them', async () => {
+    const h = harness();
+    const card = await unregisteredFire(h);
+    const register = vi.mocked(h.deps.registerHostedSchedule);
+    register.mockResolvedValueOnce(false);
+    const refused = await h.click('schedule_identity_claim', card.card, BOB, card.messageId, {}, 'src_bob');
+    expect(refused.toast.type).toBe('error');
+    expect(authorityTask().runAsClaim).toBeUndefined();
+
+    const result = await h.click('schedule_identity_claim', card.card, BOB, card.messageId, {}, 'src_bob');
+    expect(register).toHaveBeenLastCalledWith(APP, expect.objectContaining({ id: 'a1b2c3d4' }), BOB.union, 'src_bob');
+    expect(result.toast.type).toBe('success');
+    expect(authorityTask().runAsClaim).toMatchObject({ openId: BOB.open, unionId: BOB.union });
+    expect(store.getClaimCard(APP, 'a1b2c3d4')?.status).toBe('claimed');
+  });
+
+  it('refreshes an out-of-date card without registering anyone', async () => {
+    const h = harness();
+    const card = await unregisteredFire(h);
+    const stale = await h.click('schedule_identity_claim', card.card, ALICE, card.messageId,
+      { claim_rev: '2026-10-25T00:00:00.000Z' }, 'src_alice');
+    expect(stale.toast.content).toContain('已刷新');
+    expect(text(stale.card.data)).toContain('平台上没有这个任务以');
+    expect(h.deps.registerHostedSchedule).not.toHaveBeenCalled();
+  });
+
+  it('refuses to queue a rerun while the platform registration is missing', async () => {
+    const h = harness();
+    // A claimed task whose claimed card carries a working rerun button.
+    addTask();
+    await h.fire();
+    const first = h.sent.at(-1)!;
+    const claimed = (await h.click('schedule_identity_claim', first.card, ALICE, first.messageId)).card.data;
+    expect(buttons(claimed).map(b => b.value.action)).toContain('schedule_identity_rerun');
+    // The platform registration is revoked: a new pending card is posted and the
+    // old claimed card stays in the chat with its rerun button.
+    await h.claims.noteIdentityGap({
+      appId: APP, task: authorityTask(), turnId: 'schedule:a1b2c3d4:00000009-0000-4000-8000-000000000000',
+      fireChatId: CHAT, location: { kind: 'chat', chatId: CHAT },
+      gap: { ok: false, reason: 'hosted_unregistered', lapsedOpenId: ALICE.open },
+    });
+    const result = await h.click('schedule_identity_rerun', claimed, ALICE, h.sent[0]!.messageId);
+    expect(result.toast).toMatchObject({ type: 'error', content: expect.stringContaining('请先在卡片上完成登记') });
+    expect(h.deps.runTaskNow).not.toHaveBeenCalled();
+    expect(h.logs.some(l => l.includes('action=schedule_identity_rerun outcome=hosted_unregistered'))).toBe(true);
   });
 });

@@ -134,6 +134,9 @@ export interface ScheduleIdentityClaimDeps {
   claimRunAs(appId: string, taskId: string, claim: ScheduleRunAsClaim, expectedClaimedAt: string | null): ClaimTaskRunAsResult;
   /** Same entry as `/schedule run`; false when the task is already running. */
   runTaskNow(appId: string, taskId: string): boolean;
+  /** Lets the task run as `unionId` on a platform-hosted Bot, proven by the
+   *  clicker's own card interaction `sourceRef`; true when the Bot needs none. */
+  registerHostedSchedule(appId: string, task: ScheduledTask, unionId: string, sourceRef: string | undefined): Promise<boolean>;
   canOperate(appId: string, chatId: string, openId: string, unionId: string): boolean;
   /** Lark-verified operator of a card callback (`resolveCardOperatorUnionId`). */
   resolveOperator(data: CardActionData, appId: string): Promise<{ openId?: string; unionId?: string }>;
@@ -224,6 +227,13 @@ export function createScheduleIdentityClaims(deps: ScheduleIdentityClaimDeps) {
       (openId, unionId) => deps.canOperate(appId, chatId, openId, unionId));
   }
 
+  /** The last fire found the task's person unregistered on the hosting
+   *  platform. Only a later fire or a registration from the card settles it. */
+  function hostedUnregistered(appId: string, taskId: string): boolean {
+    const record = deps.getCard(appId, taskId);
+    return record?.status === 'pending' && record.reason === 'hosted_unregistered';
+  }
+
   /** The card as it should look for the task's current state, and the card
    *  record status that goes with it. A task whose claimant or creator can act
    *  again is never rendered as asking for a claim. */
@@ -232,7 +242,10 @@ export function createScheduleIdentityClaims(deps: ScheduleIdentityClaimDeps) {
     status: ScheduleClaimCardRecord['status'];
     reason?: ScheduleIdentityGapReason;
   } {
-    const identity = identityOf(appId, chatId, task);
+    let identity = identityOf(appId, chatId, task);
+    if (identity.ok && hostedUnregistered(appId, task.id)) {
+      identity = { ok: false, reason: 'hosted_unregistered', lapsedOpenId: identity.openId };
+    }
     if (identity.ok) {
       const claim = parseScheduleRunAsClaim(task.runAsClaim);
       if (identity.source === 'claim' && claim) return { card: claimedCard(appId, task, claim), status: 'claimed' };
@@ -364,7 +377,7 @@ export function createScheduleIdentityClaims(deps: ScheduleIdentityClaimDeps) {
     });
   }
 
-  async function handleCardAction(data: CardActionData, appId: string): Promise<any> {
+  async function handleCardAction(data: CardActionData, appId: string, sourceRef?: string): Promise<any> {
     const value = data.action?.value ?? {};
     const action = value.action;
     const taskId = typeof value.task_id === 'string' && TASK_ID.test(value.task_id) ? value.task_id : undefined;
@@ -380,7 +393,8 @@ export function createScheduleIdentityClaims(deps: ScheduleIdentityClaimDeps) {
       return { toast: toast(appId, 'error', 'scheduler.claim.toast_identity_unverified') };
     }
     const { openId, unionId } = operator;
-    return serialized(`${appId}:${taskId}`, () => applyCardAction(data, appId, action, taskId, expectedClaimedAt, openId, unionId))
+    return serialized(`${appId}:${taskId}`,
+      () => applyCardAction(data, appId, action, taskId, expectedClaimedAt, openId, unionId, sourceRef))
       .catch(error => {
         deps.log.warn(`[schedule-claim] action=${action} task=${taskId} failed: ${errorText(error)}`);
         return { toast: toast(appId, 'error', 'scheduler.claim.toast_failed', { reason: errorText(error) }) };
@@ -395,6 +409,7 @@ export function createScheduleIdentityClaims(deps: ScheduleIdentityClaimDeps) {
     expectedClaimedAt: string | null,
     openId: string,
     unionId: string,
+    sourceRef: string | undefined,
   ): Promise<any> {
     const authority = deps.getAuthority(appId, taskId);
     if (!authority || authority.state === 'revoked') return goneResponse(appId, taskId);
@@ -421,13 +436,20 @@ export function createScheduleIdentityClaims(deps: ScheduleIdentityClaimDeps) {
       return refreshed('scheduler.claim.toast_stale');
     }
     const identity = identityOf(appId, chatId, task);
+    const hostedGap = identity.ok && hostedUnregistered(appId, taskId);
+    const registerFailed = () => {
+      audit('register_failed');
+      return { toast: toast(appId, 'error', 'scheduler.claim.toast_register_failed') };
+    };
 
     if (action === SCHEDULE_IDENTITY_RERUN_ACTION) {
       if (!task.enabled) return { toast: toast(appId, 'error', 'scheduler.claim.toast_rerun_disabled') };
       // A run now would go out without anyone's identity and be refused.
-      if (!identity.ok) {
-        audit('no_identity');
-        const result = refreshed('scheduler.claim.toast_rerun_no_identity');
+      if (!identity.ok || hostedGap) {
+        audit(identity.ok ? 'hosted_unregistered' : 'no_identity');
+        const result = refreshed(identity.ok
+          ? 'scheduler.claim.toast_rerun_hosted_unregistered'
+          : 'scheduler.claim.toast_rerun_no_identity');
         return { ...result, toast: { ...result.toast, type: 'error' } };
       }
       const queued = deps.runTaskNow(appId, taskId);
@@ -435,15 +457,25 @@ export function createScheduleIdentityClaims(deps: ScheduleIdentityClaimDeps) {
       return { toast: queued ? toast(appId, 'success', 'scheduler.claim.toast_rerun_ok') : toast(appId, 'info', 'scheduler.claim.toast_rerun_busy') };
     }
 
+    // The person the task already runs as only needs the platform to record it.
+    if (hostedGap && identity.ok && identity.openId === openId) {
+      if (!await deps.registerHostedSchedule(appId, task, unionId, sourceRef)) return registerFailed();
+      audit('registered');
+      const record = deps.getCard(appId, taskId);
+      if (record) deps.putCard({ ...recordFields(record), status: identity.source === 'claim' ? 'claimed' : 'resolved' });
+      const result = refreshed('scheduler.claim.toast_claimed');
+      return { ...result, toast: { ...result.toast, type: 'success' } };
+    }
     // "Claim" answers a card that said the task has nobody to run as. If the
     // creator or the claimant can act again, that card is out of date: handing
     // the task to the clicker would silently move a working identity. Taking
     // over is what "claim it for me instead" on a claimed card is for (and
     // that button only exists while there is a claim).
-    if ((action === SCHEDULE_IDENTITY_CLAIM_ACTION || !current) && identity.ok) {
+    if ((action === SCHEDULE_IDENTITY_CLAIM_ACTION || !current) && identity.ok && !hostedGap) {
       audit('not_needed');
       return refreshed('scheduler.claim.toast_not_needed');
     }
+    if (!await deps.registerHostedSchedule(appId, task, unionId, sourceRef)) return registerFailed();
     const claim: ScheduleRunAsClaim = { openId, unionId, larkAppId: appId, claimedAt: deps.now().toISOString() };
     const result = deps.claimRunAs(appId, taskId, claim, expectedClaimedAt);
     if (!result.ok) {

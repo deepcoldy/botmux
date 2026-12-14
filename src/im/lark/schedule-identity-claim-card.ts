@@ -137,7 +137,9 @@ export function buildScheduleIdentityClaimCard(input: ScheduleClaimCardInput): R
       ? t('scheduler.claim.reason_creator_revoked', { who: mention(input.lapsedOpenId) }, loc)
       : input.reason === 'claimant_revoked'
         ? t('scheduler.claim.reason_claimant_revoked', { who: mention(input.lapsedOpenId) }, loc)
-        : t('scheduler.claim.reason_no_creator', undefined, loc);
+        : input.reason === 'hosted_unregistered'
+          ? t('scheduler.claim.reason_hosted_unregistered', { who: mention(input.lapsedOpenId) }, loc)
+          : t('scheduler.claim.reason_no_creator', undefined, loc);
     return card(t('scheduler.claim.title_pending', undefined, loc), 'orange', [
       {
         tag: 'markdown',

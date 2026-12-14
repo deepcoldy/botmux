@@ -914,9 +914,19 @@ function cleanupRemovedTaskRunLogs(task: ScheduledTask): void {
   }
 }
 
+let removedObserver: ((task: ScheduledTask) => void) | undefined;
+
+/** Registers the one observer told about every removed task, including tasks a finished run removed. */
+export function setScheduleRemovedObserver(observer: typeof removedObserver): void { removedObserver = observer; }
+
 function cleanupRemovedTaskSidecars(task: ScheduledTask): void {
   cleanupRemovedTaskPrecondition(task);
   cleanupRemovedTaskRunLogs(task);
+  try {
+    removedObserver?.(task);
+  } catch (error) {
+    logger.warn(`[scheduler] removal observer failed for task ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 function cleanupIfTaskWasAutoRemoved(task: ScheduledTask): void {

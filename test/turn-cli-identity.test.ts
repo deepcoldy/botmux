@@ -746,6 +746,7 @@ describe('target daemon consumes signed message authority', () => {
       hasConfiguredBotOwnerAttestation,
       // Direct-mode identity fixtures have no hosted turn source to bind.
       bindHostedTurnSource: () => {},
+      acquireScheduledHostedTurn: vi.fn(async (): Promise<string | undefined> => undefined),
     };
     const handlers = new Function('scope', 'with (scope) { ' + code
       + '; return { refreshTurnCliIdentity, prepareTurnCliIdentity, handleIdentityDecisionFlip, noteTurnReceived, talkerScheduleRuntimeDeps }; }')(scopeValues);
@@ -999,6 +1000,19 @@ describe('target daemon consumes signed message authority', () => {
     // A card still asking for a claimant from an earlier fire gets settled.
     expect(h.scopeValues.noteScheduledIdentityRestored).toHaveBeenCalledWith(h.ds, expect.objectContaining({ id: 'a1b2c3d4' }),
       firstScheduledTurn, { ok: true, openId: ALICE, unionId: 'on_alice', source: 'creator' });
+  });
+
+  it.each([
+    ['unregistered', 'gap'], ['bound', 'restored'], ['failed', 'neither'],
+  ] as const)('a hosted platform answering %s for the fire leads to %s', async (hosted, outcome) => {
+    const h = await targetHarness();
+    const { task } = directSchedule(h);
+    h.scopeValues.acquireScheduledHostedTurn.mockResolvedValue(hosted);
+    await h.run(firstScheduledTurn);
+    expect(h.scopeValues.acquireScheduledHostedTurn).toHaveBeenCalledWith(h.ds, 'a1b2c3d4', firstScheduledTurn, 'on_alice');
+    expect(h.scopeValues.noteScheduledIdentityGap.mock.calls).toEqual(outcome === 'gap'
+      ? [[h.ds, task, firstScheduledTurn, { ok: false, reason: 'hosted_unregistered', lapsedOpenId: ALICE }]] : []);
+    expect(h.scopeValues.noteScheduledIdentityRestored).toHaveBeenCalledTimes(outcome === 'restored' ? 1 : 0);
   });
 
   it('publishes a denial when the scheduled creator has not authorized the tool', async () => {

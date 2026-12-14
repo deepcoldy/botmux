@@ -3161,6 +3161,7 @@ export const messages: Record<string, string> = {
   'scheduler.claim.reason_no_creator': '这个任务没有记录可用的创建人身份。',
   'scheduler.claim.reason_creator_revoked': '创建人 {who} 已无权操作本 Bot。',
   'scheduler.claim.reason_claimant_revoked': '认领人 {who} 已无权操作本 Bot。',
+  'scheduler.claim.reason_hosted_unregistered': '平台上没有这个任务以 {who} 身份运行的登记（任务创建时没有登记成功，或 TA 在平台凭据页撤销了）。',
   'scheduler.claim.why': '**为什么需要认领**：{reason}本 Bot 开启了身份鉴权，任务没有可用身份时，{tools} 会被拒绝执行。',
   'scheduler.claim.last_fired': '**最近一次到点**：{time}，本次以无身份执行。',
   'scheduler.claim.effect_pending': '**认领后会以你的身份执行**：之后每次到点（以及点「重新执行」时），这个任务都以认领人的飞书身份运行下面这段提示词，其中调用的 {tools} 使用认领人的凭据。',
@@ -3184,10 +3185,12 @@ export const messages: Record<string, string> = {
   'scheduler.claim.toast_gone': '任务已被删除',
   'scheduler.claim.toast_unsupported': '这个任务不支持认领',
   'scheduler.claim.toast_failed': '操作失败：{reason}',
+  'scheduler.claim.toast_register_failed': '平台登记失败，请稍后重试',
   'scheduler.claim.title_resolved': '定时任务已不需要认领',
   'scheduler.claim.resolved_body': '这个任务现在按创建人 {who} 的身份执行，无需认领。',
   'scheduler.claim.toast_not_needed': '这个任务现在已有可用身份，无需认领；卡片已刷新',
   'scheduler.claim.toast_rerun_no_identity': '认领人已无权操作本 Bot，任务现在没有可用身份；请先重新认领',
+  'scheduler.claim.toast_rerun_hosted_unregistered': '平台上没有这个任务的运行登记，直接执行会被拒绝；请先在卡片上完成登记再重新执行',
 
   // External event trigger seed
   'trigger.external_event': '外部事件触发：{source}',
