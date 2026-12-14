@@ -1627,6 +1627,13 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         () => proveConsumed()?.cliSessionId,
       );
       if (historyProof?.ownedCid) {
+        // The ownership callback already claimed the record and cleared the
+        // fence; promote the confirmed-submit baselines/grace like the exact
+        // path does so post-submit busy authority is not dropped early.
+        if (mySeq === submitSeq && confirmedSubmitSeq !== mySeq) {
+          confirmedSubmitSeq = mySeq;
+          recordConfirmedSubmit(pty, preSize, transcriptCreatedAfterSubmit, historyProof.ownedCid, initialBusyTranscriptPath, lateLogBaseline);
+        }
         return confirmedResult(historyProof.ownedCid, true);
       }
       if (historyProof?.kind === 'exact') {
