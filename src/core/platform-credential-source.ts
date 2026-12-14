@@ -75,8 +75,8 @@ function platformBindingKey(binding: NonNullable<ReturnType<Deps['readBinding']>
   return JSON.stringify([binding.platformUrl.replace(/\/+$/, ''), binding.machineId]);
 }
 
-export function activePlatformCredentialBindingKey(): string | undefined {
-  const binding = deps.readBinding();
+export function activePlatformCredentialBindingKey(platformUrl?: string): string | undefined {
+  const binding = deps.readBinding(platformUrl);
   return binding ? platformBindingKey(binding) : undefined;
 }
 

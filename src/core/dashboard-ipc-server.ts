@@ -19576,6 +19576,7 @@ export function startIpcServer(opts: {
     : undefined;
   const bytedcliBroker = opts.bytedcliBroker ?? createProductionBytedcliBroker({
     daemonBootId: getDaemonBootId(), dataDir: config.session.dataDir, findSession: findActiveBySessionId,
+    botConfig: appId => getBot(appId).config,
     policy: ds => getBot(ds.larkAppId).config.triggerUserAuth,
     internalAuthority: executor => {
       const ds = findActiveBySessionId(executor.sessionId);

@@ -77,7 +77,8 @@ function setup(authSource = 'request_jwt') {
       currentJwt = `e30.${Buffer.from(JSON.stringify({ ...account, region: 'cn', exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url')}.signature`;
       accounts.set(currentJwt, account);
     },
-    options: { machineHome: root, machineProfile: 'shared', privateRoot: join(root, 'private'), trustedCli, run } };
+    options: { machineHome: root, machineProfile: 'shared', privateRoot: join(root, 'private'), trustedCli, run,
+      botConfig: (larkAppId: string) => ({ larkAppId }) } };
 }
 function cacheFileFor(s: any, kind: 'machine' | 'actor'): string {
   const home = kind === 'machine' ? s.root : bytedcliHomeFor(s.request.actor.credentialOpenId);
