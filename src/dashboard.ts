@@ -198,7 +198,6 @@ import { getFeedbackStorage, closeFeedbackStorage } from './services/feedback-st
 import { handleFederationApi } from './dashboard/federation-api.js';
 import { buildFederatedRoster } from './services/federation-roster.js';
 import { resolveLiveBotTransport } from './services/team-roster.js';
-import { normalizeBotsInfoRouteEntries } from './services/bots-info-shape.js';
 import { createBotDisplayNameLookup, readPersistedBotNameMap } from './services/bot-display-name.js';
 import { handleFederationSpokeApi, syncAllMemberships, autoBindOwnerIfUnambiguous, type TeamSessionRowLike } from './dashboard/federation-spoke-api.js';
 import type { TeamGroupCreateResult, TeamGroupOwnerTransferResult } from './dashboard/federated-group-core.js';
@@ -473,7 +472,8 @@ import {
   removePlatformBinding,
   type PlatformBinding,
 } from './platform/binding.js';
-import { startPlatformTunnelClient, platformBotTransportInfo, type PlatformBotInfo, type PlatformTeamSyncMessage } from './platform/tunnel-client.js';
+import { startPlatformTunnelClient, type PlatformTeamSyncMessage } from './platform/tunnel-client.js';
+import { readPlatformBotsInfo } from './platform/bots-info.js';
 import { PlatformTunnelSupervisor } from './platform/tunnel-supervisor.js';
 import { platformTunnelIdentityForPeer } from './platform/tunnel-peers.js';
 import { onPlatformClientDefaultsChange } from './platform/client-defaults.js';
@@ -489,8 +489,6 @@ import {
   getPlatformTeamSyncOwner,
   getPlatformTeamSyncRev,
 } from './services/platform-team-store.js';
-import { getBotUnionId } from './services/bot-union-ids-store.js';
-import { getBotSpecialties } from './services/bot-profile-store.js';
 import { cleanupIdleSessions, parseIdleCleanupHours } from './dashboard/session-cleanup.js';
 import { startAutoCleanup, stopAutoCleanup, resolveCleanupHours, resolveCleanupIntervalMs } from './dashboard/auto-cleanup.js';
 import {
@@ -10407,7 +10405,7 @@ const platformTunnels = new PlatformTunnelSupervisor({
       getDashboardPort: () => boundDashboardPort,
       getDashboardToken: currentDashboardToken,
       getVersion: () => version,
-      getBots: () => readPlatformBotsInfo(),
+      getBots: () => readPlatformBotsInfo(config.session.dataDir),
       getTeamSyncRev: () => primary ? getPlatformTeamSyncRev(config.session.dataDir, teamSyncOwner) : secondaryTeamSyncRev,
       onTeamSync: payload => {
         // The legacy team-trust snapshot is primary-owned. Secondary tunnels ack
@@ -10436,60 +10434,6 @@ function readBotmuxVersion(): string {
     return 'unknown';
   }
 }
-/** 读本机 bots-info.json，转成上报给平台的 bot 概要（人→机器→bot + 拉群用）。 */
-function readPlatformBotsInfo(): PlatformBotInfo[] {
-  try {
-    const fp = join(config.session.dataDir, 'bots-info.json');
-    if (!existsSync(fp)) return [];
-    const entries = normalizeBotsInfoRouteEntries(JSON.parse(readFileSync(fp, 'utf8')));
-    // Merge per-bot team-visibility config (showInTeam) from bots.json by
-    // larkAppId so the platform team page can hide bots. Default: showInTeam =
-    // true (shown). bots.json may be unreadable from the dashboard process →
-    // fall back to the default. apiOnly is read from the same config to derive
-    // `mentionable` (a core-only bot has no Feishu transport → can't be @-ed).
-    const cfgByAppId = new Map<string, {
-      showInTeam?: boolean;
-      apiOnly?: boolean;
-      larkTransport?: import('./bot-registry.js').BotConfig['larkTransport'];
-    }>();
-    try {
-      for (const cfg of loadBotConfigs()) {
-        cfgByAppId.set(cfg.larkAppId, {
-          showInTeam: cfg.showInTeam, apiOnly: cfg.apiOnly, larkTransport: cfg.larkTransport,
-        });
-      }
-    } catch {
-      /* defaults below */
-    }
-    return entries
-      .map((e) => {
-        const cfg = cfgByAppId.get(e.larkAppId);
-        return {
-          appId: e.larkAppId,
-          openId: e.botOpenId,
-          name: e.botName || e.larkAppId || 'bot',
-          avatar: e.botAvatarUrl || undefined,
-          cli: e.cliId ?? undefined,
-          showInTeam: cfg?.showInTeam !== false, // default true
-          // 自家消息回声学到的租户稳定 union_id（可能尚未学到 → undefined）。
-          // 平台聚合团队 roster 用，见 bot-union-ids-store / platform-team-store。
-          unionId: e.larkAppId ? getBotUnionId(config.session.dataDir, e.larkAppId) : undefined,
-          // 团队维度 Agent 互查（additive，交接契约 §端点2 / register|heartbeat）：
-          //  · specialties：owner 预配的专长标签（bot-profiles），发现/拉群匹配依据，仅展示不可信。
-          //  · mentionable：是否有飞书传输身份能被 @（core-only/apiOnly → false）。cfg 读不到
-          //    时保守按可传输(true)，与 team-bot-directory「undefined 按可传输」同源
-          //    （fail-open 仅在本机自报、无跨部署放大风险；真正的 no-transport 由 apiOnly 明示）。
-          specialties: e.larkAppId ? getBotSpecialties(config.session.dataDir, e.larkAppId) : [],
-          mentionable: cfg?.apiOnly !== true,
-          ...platformBotTransportInfo(cfg?.larkTransport),
-        };
-      })
-      .filter((b) => b.appId);
-  } catch {
-    return [];
-  }
-}
-
 function startPlatformTunnelIfBound(): void {
   try {
     platformTunnels.reconcile();
