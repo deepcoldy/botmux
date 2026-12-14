@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import type { BotConfig } from '../src/bot-registry.js';
 import {
-  fetchMeetingEventsAsBotHosted, joinMeetingAsBotHosted, sendMeetingTextMessageAsBotHosted,
+  fetchMeetingEventsAsBotHosted, joinMeetingAsBotHosted, normalizeVcEventsTimeSeconds, sendMeetingTextMessageAsBotHosted,
 } from '../src/vc-agent/polling-source.js';
 
 const bot = {
@@ -68,3 +68,24 @@ it('sends hosted meeting text with the native idempotency key and no AppSecret p
     data: { meeting_id: '123456789012345', msg_type: 'text', content: 'hello meeting', uuid: 'operation-fixture' },
   }]);
 });
+
+it('normalizes production ISO/date time bounds to 10-digit Unix seconds on the wire', async () => {
+  // Callers (daemon restore catch-up, vc-agent poll fallback) pass toISOString().
+  const iso = '2026-12-14T10:00:00.000Z';
+  const executor = executorStub(() => ({ code: 0, data: { events: [], has_more: false } }));
+  await fetchMeetingEventsAsBotHosted(bot, {
+    meetingId: '123', start: iso, end: '2026-12-14', pageAll: false,
+  }, executor.createExecutor);
+  const params = executor.requests[0]!.params as Record<string, string>;
+  expect(params.start_time).toBe(String(Math.floor(Date.parse(iso) / 1000)));
+  expect(params.start_time).toMatch(/^\d{10}$/);
+  expect(params.end_time).toMatch(/^\d{10}$/);
+  expect(params.start_time).not.toContain('T');
+});
+
+it('passes numeric seconds through and converts millisecond values', () => {
+  expect(normalizeVcEventsTimeSeconds('1700000000')).toBe('1700000000');
+  expect(normalizeVcEventsTimeSeconds('1700000000000')).toBe('1700000000');
+  expect(() => normalizeVcEventsTimeSeconds('not-a-time')).toThrow(/invalid VC events time/);
+});
+

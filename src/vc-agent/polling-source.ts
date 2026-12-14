@@ -447,6 +447,23 @@ function mergeMeetingEventPages(pages: unknown[]): unknown {
   };
 }
 
+/**
+ * The Bot events OpenAPI expects start_time/end_time as 10-digit Unix-second
+ * strings. Native callers pass ISO 8601 (or YYYY-MM-DD) via lark-cli `--start`,
+ * which normalizes before the raw request; the direct hosted executor bypasses
+ * lark-cli, so it must normalize the same way instead of forwarding ISO verbatim.
+ * Numeric input is treated as seconds; 13-digit values are milliseconds.
+ */
+export function normalizeVcEventsTimeSeconds(value: string): string {
+  const trimmed = value.trim();
+  if (/^\d+$/.test(trimmed)) {
+    return trimmed.length > 11 ? String(Math.floor(Number(trimmed) / 1000)) : trimmed;
+  }
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) throw new Error(`invalid VC events time: ${value}`);
+  return String(Math.floor(ms / 1000));
+}
+
 export async function fetchMeetingEventsAsBotHosted(
   bot: VcRequestIdentity, opts: FetchMeetingEventsOptions, createExecutor: VcExecutorFactory = createLarkRequestExecutor,
 ): Promise<{ raw: unknown; batch: NormalizedVcMeetingBatch }> {
@@ -460,8 +477,8 @@ export async function fetchMeetingEventsAsBotHosted(
       params: {
         meeting_id: opts.meetingId, page_size: opts.pageSize ?? 100,
         ...(pageToken ? { page_token: pageToken } : {}),
-        ...(opts.start ? { start_time: opts.start } : {}),
-        ...(opts.end ? { end_time: opts.end } : {}),
+        ...(opts.start ? { start_time: normalizeVcEventsTimeSeconds(opts.start) } : {}),
+        ...(opts.end ? { end_time: normalizeVcEventsTimeSeconds(opts.end) } : {}),
       },
       ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
     });
