@@ -628,6 +628,182 @@ export function sanitizeLocalAddressNode<T>(node: T, context: LocalAddressContex
   return scrubNode(node, undefined, contextFor(context)) as T;
 }
 
+function isPrivateOrLocalIpv4(host: string): boolean {
+  const parts = host.split('.');
+  if (parts.length !== 4) return false;
+  const nums = parts.map(Number);
+  if (nums.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = nums as [number, number, number, number];
+  return a === 0
+    || a === 10
+    || a === 127
+    || (a === 100 && b >= 64 && b <= 127)
+    || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168);
+}
+
+function isPrivateOrLocalHostname(rawHost: string): boolean {
+  const host = normalizedHost(rawHost);
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost')
+    || host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.lan')
+    // RFC 8375 special-use home network domain (and its subdomains).
+    || host === 'home.arpa' || host.endsWith('.home.arpa')
+    || host === '0.0.0.0' || host === '::' || host === '::1') {
+    return true;
+  }
+  if (isPrivateOrLocalIpv4(host)) return true;
+  const mappedDotted = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(host);
+  if (mappedDotted && isPrivateOrLocalIpv4(mappedDotted[1]!)) return true;
+  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(host);
+  if (mappedHex) {
+    const hi = parseInt(mappedHex[1]!, 16);
+    const lo = parseInt(mappedHex[2]!, 16);
+    const ipv4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+    if (isPrivateOrLocalIpv4(ipv4)) return true;
+  }
+  if (/^f[cd][0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host)) return true;
+  // Bare single-label hostname (e.g. `http://devbox:8800/...`) has no public DNS suffix.
+  if (!host.includes('.') && !host.includes(':')) return true;
+  return false;
+}
+
+/**
+ * Whether `value` targets a local/private/loopback/this-host address (without
+ * host-capability-link exemption). Used when `BotConfig.hideLocalAddresses` is
+ * enabled to keep local terminal URLs and local addresses off public failure /
+ * recovery cards.
+ */
+export function isLocalAddressUrl(value: string, localHosts?: readonly string[]): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  const ctx = contextFor(localHosts?.length ? { localHosts } : {});
+  if (localDestination(trimmed, ctx)) return true;
+  const wrapped = larkWebUrlTarget(trimmed);
+  if (wrapped !== undefined) return isLocalAddressUrl(wrapped, localHosts);
+  try {
+    const parsed = new URL(trimmed.startsWith('//') ? `https:${trimmed}` : trimmed);
+    if (isPrivateOrLocalHostname(parsed.hostname)) return true;
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+// One combined pass. The URL-like alternative is tried first and consumes the
+// whole span, so the bare-endpoint alternative can never re-carve a public URL's
+// path (e.g. `https://example.com/home.arpa`). It covers both `scheme://…` and
+// protocol-relative `//…`. The URL class keeps bracket IPv6 authorities
+// (`http://[fd00::1]:8800/…`), dotted-mapped IPv6 (`[::ffff:192.168.1.1]`) and
+// parentheses/brackets in a path or query (`/s/(x)?viewToken=…`) in one match.
+const ENDPOINT_URL_PART = '(?<![\\w.])(?:[a-z][a-z0-9+.-]*:)?//[^\\s<>"\'`，。、；！？]+';
+const ENDPOINT_BARE_PART = [
+  // A host authority never starts right after `/` (that is a path segment, and
+  // URL-like spans are already consumed by the alternative above).
+  '(?<![\\w./])',
+  '(?:',
+  // bracketed IPv6, including dotted mapped form and optional zone
+  '\\[[0-9a-fA-F:.]+(?:%[\\w.-]+)?\\]',
+  // plain IPv4, optionally with the root trailing dot (`192.168.1.1.`). The
+  // trailing boundary rejects `10.0.0.2.evil.com` (the dot starts another
+  // label) while still allowing `10.0.0.2.:80` / `10.0.0.2.` at an end.
+  '|(?:\\d{1,3}\\.){3}\\d{1,3}(?!\\d)\\.?(?![A-Za-z0-9.-])',
+  // localhost / home.arpa as bare names, or a host under a definitive local
+  // suffix. The optional root dot (`localhost.`, `build.localhost.`) is consumed;
+  // the boundary stops `local` matching inside `localhost` and `home.arpa`
+  // matching the prefix of `home.arpa.evil.com`.
+  '|(?:localhost|home\\.arpa)\\.?(?![A-Za-z0-9.-])',
+  '|(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+(?:localhost|local|internal|lan|home\\.arpa)\\.?(?![A-Za-z0-9.-])',
+  ')',
+  // shared optional port + path/query, so host:port/token is one span
+  '(?::\\d{1,5})?(?:[/?#][^\\s<>"\'`，。、；！？]*)?',
+].join('');
+const ENDPOINT_RE = new RegExp(`(?:${ENDPOINT_URL_PART})|(?:${ENDPOINT_BARE_PART})`, 'gi');
+const ENDPOINT_PROSE_PUNCT = new Set([...'.,;:!?。，；：！？\'"]}）】']);
+
+type BracketCounts = { '[': number; ']': number; '(': number; ')': number; '{': number; '}': number };
+
+function countBrackets(value: string): BracketCounts {
+  const c: BracketCounts = { '[': 0, ']': 0, '(': 0, ')': 0, '{': 0, '}': 0 };
+  for (const ch of value) {
+    if (ch === '[' || ch === ']' || ch === '(' || ch === ')' || ch === '{' || ch === '}') c[ch]++;
+  }
+  return c;
+}
+
+/**
+ * Peel trailing sentence punctuation that belongs to the surrounding prose,
+ * keeping bracket closers that structurally close an IPv6 literal / parenthesised
+ * URL. Linear in the span length: bracket counts are computed once and updated
+ * as the suffix is peeled (the previous per-char full rescans were O(n²) on a
+ * long run of unmatched `)`). Returns the endpoint core to classify and the
+ * tail to preserve.
+ */
+function splitTrailingProse(whole: string): { core: string; tail: string } {
+  let end = whole.length;
+  let tail = '';
+  const counts = countBrackets(whole);
+  while (end > 0) {
+    const ch = whole[end - 1]!;
+    if (ch === ']' || ch === ')' || ch === '}') {
+      const opener = ch === ']' ? '[' : ch === ')' ? '(' : '{';
+      // The closer is structural when the prefix before it has an unmatched
+      // opener. With counts describing whole[0..end) (which includes ch), this
+      // is `openCount >= closeCount` (closeCount includes ch).
+      if (counts[opener] >= counts[ch]) break;
+      counts[ch]--;
+      tail = ch + tail;
+      end--;
+    } else if (ENDPOINT_PROSE_PUNCT.has(ch)) {
+      tail = ch + tail;
+      end--;
+    } else {
+      break;
+    }
+  }
+  return { core: whole.slice(0, end), tail };
+}
+
+/** Classify a scheme-less endpoint core (host[:port][/path…]). */
+function bareEndpointIsLocal(core: string): boolean {
+  const authority = core.split(/[/?#]/)[0] ?? '';
+  if (authority.startsWith('[')) {
+    // Canonicalise through WHATWG so dotted-mapped (`::ffff:192.168.1.1`) and
+    // non-compressed loopback (`0:0:0:0:0:0:0:1`) resolve to a normal form.
+    try {
+      const parsed = new URL(`http://${authority}`);
+      return isPrivateOrLocalHostname(normalizedHost(parsed.hostname));
+    } catch {
+      // Malformed bracketed literal: fail closed for a privacy redaction.
+      return true;
+    }
+  }
+  const portColon = authority.lastIndexOf(':');
+  const host = portColon >= 0 && /^\d{1,5}$/.test(authority.slice(portColon + 1))
+    ? authority.slice(0, portColon)
+    : authority;
+  return isPrivateOrLocalHostname(host);
+}
+
+/**
+ * Replace every local/private endpoint span in free prose with `replacement`.
+ * Covers any `scheme://` URL (http/https/ssh/…) including bracketed IPv6 and
+ * parenthesized paths/queries, plus scheme-less private IP endpoints and
+ * definitive local-suffix hosts. Public endpoints are left untouched. Used by
+ * card prose scrubbing when `hideLocalAddresses` is enabled.
+ */
+export function redactLocalEndpointSpans(text: string, replacement: string): string {
+  if (!text) return text;
+  return text.replace(ENDPOINT_RE, whole => {
+    const { core, tail } = splitTrailingProse(whole);
+    if (!core) return whole;
+    const isUrl = /^[a-z][a-z0-9+.-]*:\/\//i.test(core) || core.startsWith('//');
+    const local = isUrl ? isLocalAddressUrl(core) : bareEndpointIsLocal(core);
+    return local ? `${replacement}${tail}` : whole;
+  });
+}
+
 /** Card link fields of a body that point at this machine. A body the host
  * vetted before persisting it for replay trusts these when it is sent again. */
 export function localJumpTargets(content: string, msgType: string, context: LocalAddressContext = {}): string[] {
