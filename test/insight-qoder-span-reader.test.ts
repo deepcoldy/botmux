@@ -638,6 +638,77 @@ describe('parseQoderInsight & full Qoder CLI Insight pipeline', () => {
     );
   });
 
+  it('canonicalizes Qoder native edit_file with old_str/new_str params (incl. nested edits)', () => {
+    const sid = 'qoder-native-edit-001';
+    writeQoderTranscript(sid, [
+      { type: 'user', timestamp: '2026-12-14T11:30:00.000Z', message: { role: 'user', content: 'Edit via native tool' } },
+      {
+        type: 'assistant',
+        timestamp: '2026-12-14T11:30:01.000Z',
+        message: {
+          id: 'm-native',
+          role: 'assistant',
+          content: [
+            {
+              type: 'tool_use',
+              id: 'e-native',
+              name: 'edit_file',
+              input: { file_path: join(workspaceDir, 'c.ts'), old_str: 'one', new_str: 'two\nthree' },
+            },
+            {
+              type: 'tool_use',
+              id: 'e-native-multi',
+              name: 'MultiEdit',
+              input: {
+                path: join(workspaceDir, 'd.ts'),
+                edits: [{ old_str: 'a', new_str: 'b\nc' }],
+              },
+            },
+          ],
+        },
+      },
+      {
+        type: 'user',
+        timestamp: '2026-12-14T11:30:02.000Z',
+        message: {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'e-native', content: 'ok' },
+            { type: 'tool_result', tool_use_id: 'e-native-multi', content: 'ok' },
+          ],
+        },
+      },
+    ]);
+
+    const parsed = parseQoderInsight(join(qoderConfigDir, 'projects', qoderProjectSlug(workspaceDir), `${sid}.jsonl`));
+    expect(parsed.spans).toHaveLength(2);
+    const native = parsed.spans[0]!;
+    const multi = parsed.spans[1]!;
+    expect(native.tool).toBe('Edit');
+    expect(native.phase).toBe('edit');
+    expect(native.lineCounts).toEqual({ added: 2, removed: 1 });
+    expect(multi.tool).toBe('MultiEdit');
+    expect(multi.phase).toBe('edit');
+    expect(multi.lineCounts).toEqual({ added: 2, removed: 1 });
+  });
+
+  it('does not count background task notifications as a turn boundary', () => {
+    const sid = 'qoder-task-notif-001';
+    writeQoderTranscript(sid, [
+      { type: 'user', timestamp: '2026-12-14T11:40:00.000Z', message: { role: 'user', content: 'Real question one' } },
+      {
+        type: 'user',
+        timestamp: '2026-12-14T11:40:01.000Z',
+        message: { role: 'user', content: '<task-notification><task-id>t1</task-id><status>completed</status></task-notification>' },
+      },
+      { type: 'user', timestamp: '2026-12-14T11:40:02.000Z', message: { role: 'user', content: 'Real question two' } },
+    ]);
+    const parsed = parseQoderInsight(join(qoderConfigDir, 'projects', qoderProjectSlug(workspaceDir), `${sid}.jsonl`));
+    expect(parsed.turnPrompts).toHaveLength(2);
+    expect(parsed.turnPrompts?.[0]?.text).toBe('Real question one');
+    expect(parsed.turnPrompts?.[1]?.text).toBe('Real question two');
+  });
+
   it('handles truncated lines, malformed JSON, missing timestamps, unpaired tool calls, and empty files gracefully', () => {
     // 1. Empty file
     const emptySid = 'qoder-empty-001';

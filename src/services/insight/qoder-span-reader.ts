@@ -16,6 +16,9 @@ const LOCAL_COMMAND_PREFIXES = [
   '<local-command-caveat>',
   '<local-command-stdout>',
   '<local-command-stderr>',
+  // Aligned with the shared Claude synthetic-prefix list (also used by the Qoder
+  // usage parser): background-task notifications are transport noise, not turns.
+  '<task-notification>',
 ];
 
 function tsMs(value: unknown): number | undefined {
@@ -95,7 +98,10 @@ function inputObject(input: unknown): Record<string, unknown> | undefined {
 function normalizeQoderToolName(value: unknown): string {
   const normalized = normalizeToolName(value);
   const lower = normalized.toLowerCase();
-  if (lower === 'str_replace' || lower === 'str_replace_editor') return 'Edit';
+  // Qoder's native edit tool is `edit_file` (also seen on the ACP surface with
+  // `old_str`/`new_str`); `str_replace` / `str_replace_editor` are the legacy
+  // editor-style names. Canonicalize all of them to the shared Edit label.
+  if (lower === 'str_replace' || lower === 'str_replace_editor' || lower === 'edit_file') return 'Edit';
   return normalized;
 }
 
@@ -152,10 +158,12 @@ function editLineCountsFromInput(input: unknown): { added: number; removed: numb
     }
     return added > 0 || removed > 0 ? { added, removed } : undefined;
   }
-  const oldValue = ['old_string', 'oldStr', 'oldText', 'before', 'search']
+  // `old_str`/`new_str` are Qoder's native edit_file parameter names (see the
+  // Qoder runner fixtures); the rest cover Claude-style and editor variants.
+  const oldValue = ['old_string', 'old_str', 'oldStr', 'oldText', 'before', 'search']
     .map(key => obj[key])
     .find((v): v is string => typeof v === 'string');
-  const newValue = ['new_string', 'newStr', 'newText', 'replacement', 'replace', 'after', 'content']
+  const newValue = ['new_string', 'new_str', 'newStr', 'newText', 'replacement', 'replace', 'after', 'content']
     .map(key => obj[key])
     .find((v): v is string => typeof v === 'string');
   if (oldValue === undefined && newValue === undefined) return undefined;
