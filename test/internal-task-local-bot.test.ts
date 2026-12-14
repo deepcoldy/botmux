@@ -18,6 +18,9 @@ describe('host inventory in one-daemon-per-bot deployments', () => {
     const resolve = () => localSignalPeer(running,'child');
     inventory.mockReturnValue([parent, child]);
     expect(resolve()?.appId).toBe('child');
+    parent.larkAppSecret = 'rotated-parent';
+    expect(resolve()).toBeUndefined();
+    parent.larkAppSecret = 'test-parent';
     parent.internalTaskExecution.agents[0].enabled = false;
     expect(resolve()).toBeUndefined();
     parent.internalTaskExecution.agents[0].enabled = true;
