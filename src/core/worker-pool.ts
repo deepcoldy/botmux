@@ -1602,6 +1602,7 @@ import { settlePrincipalLaneOutboundProvenance } from './principal-lane-outbound
 import { hasPendingSessionTurns } from './session-turn-queue.js';
 import { DONE_REACTION_EMOJI_TYPE } from './pending-response.js';
 import { buildTerminalUrl, getTerminalProxyPort } from './terminal-url.js';
+import { isLocalAddressUrl } from '../im/lark/local-address-policy.js';
 import { prependBotmuxBin, resolveBotmuxWrapperBinDir } from './botmux-wrapper.js';
 import { snapshotProcessIdentities } from './current-actor-attestation.js';
 import { sameTrustedPrincipal } from './active-turn-authority.js';
@@ -4591,6 +4592,17 @@ function ordinaryTurnRecoveryWarning(
   return tr('worker.ordinary_recovery_non_retryable', { cliName }, locale);
 }
 
+/** Terminal URL for turn-failed / ordinary-recovery notice cards:
+ *  respects `hiddenStreamingCardButtons` (`'terminal'`) and omits local/private
+ *  terminal URLs when `hideLocalAddresses` is enabled (#4893). */
+function failureCardTerminalUrlFor(ds: DaemonSession, botCfg: BotConfig): string | undefined {
+  if (resolveHiddenStreamingCardButtons(botCfg).includes('terminal')) return undefined;
+  const url = readableTerminalUrlFor(ds);
+  if (!url) return undefined;
+  if (botCfg.hideLocalAddresses === true && isLocalAddressUrl(url)) return undefined;
+  return url;
+}
+
 /** 构造一张通用失败卡。两条通知路径（recovery warn / claude 终态兜底）共用它，
  *  以免同一件事在两处长得不一样。
  *
@@ -4598,7 +4610,7 @@ function ordinaryTurnRecoveryWarning(
  *  一次性凭据（handler 用 turnId 逐字比对），没有它就只剩「去看 Web 终端」。
  *  记录缺失是正常情况——turn 在 prompt 被 wrap 前就死掉时 buildFailedTurnRecord
  *  返回 undefined。 */
-function buildSessionTurnFailedCard(
+export function buildSessionTurnFailedCard(
   ds: DaemonSession,
   opts: {
     status: 'failed' | 'ambiguous';
@@ -4627,6 +4639,10 @@ function buildSessionTurnFailedCard(
   // 绝不 @ bot——那会触发对方新一轮）。
   const mentionOpenId = daemonCardFooterRecipientOpenId(ds)
     ?? failureNoticeFallbackMentionOpenId(ds);
+  const hiddenButtons = resolveHiddenStreamingCardButtons(botCfg);
+  const hideLocalAddresses = botCfg.hideLocalAddresses === true;
+  const terminalUrl = failureCardTerminalUrlFor(ds, botCfg);
+  const workingDir = ds.workingDir ?? ds.session.workingDir;
   const card = buildTurnFailedCard({
     rootId: sessionAnchorId(ds),
     sessionId: ds.session.sessionId,
@@ -4644,7 +4660,9 @@ function buildSessionTurnFailedCard(
     ...(directFailure ? { directFailure: true } : {}),
     ...(failedTurn ? { retryTurnId: failedTurn.turnId } : {}),
     ...(mentionOpenId ? { mentionOpenId } : {}),
-    terminalUrl: readableTerminalUrlFor(ds),
+    ...(terminalUrl ? { terminalUrl } : {}),
+    ...(hiddenButtons.length > 0 ? { hiddenButtons } : {}),
+    ...(hideLocalAddresses ? { hideLocalAddresses: true, ...(workingDir ? { workingDir } : {}) } : {}),
     locale: localeForBot(ds.larkAppId),
   });
   return appendFailedPromptActions(card, {
@@ -5112,6 +5130,10 @@ export function buildOrdinaryRecoveryNoticeCard(
     ?? daemonCardFooterRecipientOpenId(ds)
     ?? failureNoticeFallbackMentionOpenId(ds);
   const retried = record.retried?.state === 'accepted' ? record.retried : undefined;
+  const hiddenButtons = resolveHiddenStreamingCardButtons(botCfg);
+  const hideLocalAddresses = botCfg.hideLocalAddresses === true;
+  const terminalUrl = failureCardTerminalUrlFor(ds, botCfg);
+  const workingDir = ds.workingDir ?? ds.session.workingDir;
   return buildRecoveryFailedCard({
     rootId: sessionAnchorId(ds),
     sessionId: ds.session.sessionId,
@@ -5161,7 +5183,9 @@ export function buildOrdinaryRecoveryNoticeCard(
               ? 'scheduled'
               : cliId === 'claude-code' ? 'no_input' : 'unsupported',
           },
-    terminalUrl: readableTerminalUrlFor(ds),
+    ...(terminalUrl ? { terminalUrl } : {}),
+    ...(hiddenButtons.length > 0 ? { hiddenButtons } : {}),
+    ...(hideLocalAddresses ? { hideLocalAddresses: true, ...(workingDir ? { workingDir } : {}) } : {}),
     locale: localeForBot(ds.larkAppId),
   });
 }
