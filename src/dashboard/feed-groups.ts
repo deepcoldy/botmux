@@ -135,7 +135,7 @@ async function readFeedGroupEnvelope(response: Response): Promise<ApiEnvelope> {
 }
 
 async function userApi(
-  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'larkTransport' | 'brand' | 'openApiBaseUrl' | 'ownerOpenId'>,
+  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'larkTransport' | 'brand' | 'openApiBaseUrl' | 'ownerOpenId' | 'clientAssertion'>,
   path: string,
   init: RequestInit,
   fetchImpl: typeof fetch = fetch,
@@ -151,7 +151,14 @@ async function userApi(
   // Dashboard is a separate process from every bot daemon. Reconcile the
   // current config before resolving an expired owner token in this process.
   syncHostedOAuthTransport(bot);
-  const token = await resolveOwnerUserToken(bot.larkAppId, bot.larkAppSecret, brand, ownerOpenId, bot.openApiBaseUrl);
+  const token = await resolveOwnerUserToken(
+    bot.larkAppId,
+    bot.larkAppSecret,
+    brand,
+    ownerOpenId,
+    bot.openApiBaseUrl,
+    bot.clientAssertion,
+  );
   if (!token) throw new FeedGroupApiError('尚未获得飞书标签权限，请点击「立即授权」按钮进行授权。', 'user_login_required', 401);
   const response = await fetchImpl(`${larkHosts(brand, bot.openApiBaseUrl).openApi}${path}`, {
     ...init,
@@ -199,7 +206,7 @@ function parseFeedGroupPage(data: Record<string, unknown>): FeedGroup[] {
 
 /** List all live native Feishu/Lark conversation labels for the authorized user. */
 export async function listFeedGroups(
-  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'larkTransport' | 'brand' | 'openApiBaseUrl'>,
+  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'larkTransport' | 'brand' | 'openApiBaseUrl' | 'clientAssertion'>,
   fetchImpl: typeof fetch = fetch,
 ): Promise<FeedGroup[]> {
   const groups: FeedGroup[] = [];
@@ -215,7 +222,7 @@ export async function listFeedGroups(
 }
 
 export async function createFeedGroup(
-  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'larkTransport' | 'brand' | 'openApiBaseUrl'>,
+  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'larkTransport' | 'brand' | 'openApiBaseUrl' | 'clientAssertion'>,
   name: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<string> {
@@ -230,7 +237,7 @@ export async function createFeedGroup(
 }
 
 export async function addChatToFeedGroup(
-  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'larkTransport' | 'brand' | 'openApiBaseUrl'>,
+  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'larkTransport' | 'brand' | 'openApiBaseUrl' | 'clientAssertion'>,
   feedGroupId: string,
   chatId: string,
   fetchImpl: typeof fetch = fetch,

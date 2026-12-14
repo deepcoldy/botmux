@@ -397,11 +397,11 @@ async function publishDelegated(tool: TriggerUserAuthTool, args: PublishTurnIden
     const home = await resolveLarkCliHomeForTurn(user.credentialOpenId);
     if (home) identity = { tool, mode: 'user-home', home };
     else if (user.targetOpenId && args.botConfig.larkAppId
-      && (args.botConfig.larkAppSecret || args.botConfig.larkTransport?.mode === 'hosted')) {
+      && (args.botConfig.larkAppSecret || args.botConfig.clientAssertion || args.botConfig.larkTransport?.mode === 'hosted')) {
       // Legacy bot-app OAuth is application-bound: only a target-app token is
       // valid here. A source-app OAuth token is never presented as a target one.
       const token = await resolveUserToken(args.botConfig.larkAppId, args.botConfig.larkAppSecret,
-        normalizeBrand(args.botConfig.brand), user.targetOpenId, undefined, args.botConfig.openApiBaseUrl);
+        normalizeBrand(args.botConfig.brand), user.targetOpenId, undefined, args.botConfig.openApiBaseUrl, args.botConfig.clientAssertion);
       if (token) identity = { tool, appId: args.botConfig.larkAppId, userAccessToken: token };
     }
   }
@@ -1593,7 +1593,8 @@ async function resolveIdentityFor(
     // Back-compat: a bot-app OAuth user token already stored server-side.
     // Hosted bots have no AppSecret by design; resolveUserToken selects the
     // registered platform transport and keeps the legacy token application-bound.
-    if (!botConfig.larkAppId || (!botConfig.larkAppSecret && botConfig.larkTransport?.mode !== 'hosted')) return null;
+    // clientAssertion bots may also omit the static secret.
+    if (!botConfig.larkAppId || (!botConfig.larkAppSecret && !botConfig.clientAssertion && botConfig.larkTransport?.mode !== 'hosted')) return null;
     const token = await resolveUserToken(
       botConfig.larkAppId,
       botConfig.larkAppSecret,
@@ -1601,6 +1602,7 @@ async function resolveIdentityFor(
       senderOpenId,
       undefined,
       botConfig.openApiBaseUrl,
+      botConfig.clientAssertion,
     );
     if (!token) return null;
     // The app id travels with the token: lark-cli refuses a token without it

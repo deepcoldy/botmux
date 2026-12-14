@@ -42,6 +42,8 @@ import {
   isHostedDeviceFlowUnsupported,
   type HostedOAuthDevicePayload,
 } from './hosted-oauth-transport.js';
+import type { LarkClientAssertionConfig } from '../im/lark/client-assertion.js';
+import { postOAuthWithClientAuth, registeredClientAssertionFor } from '../im/lark/lark-auth.js';
 
 export class HostedDeviceFlowUnsupportedError extends Error {
   constructor() {
@@ -177,6 +179,8 @@ interface PendingLogin {
   appSecret: string;
   /** Hosted pending files deliberately persist no client secret. */
   hosted?: true;
+  /** Keyless clientAssertion config frozen for callback code exchange. */
+  clientAssertion?: LarkClientAssertionConfig;
   brand: Brand;
   /** Origin frozen for this authorization's token/user-info calls. */
   openApiBaseUrl?: string;
@@ -638,8 +642,22 @@ export function revokeLegacyUserTokenForKnownOwner(
   }, { maxWaitMs: 30_000 });
 }
 
-function hostedOAuthRequired(appId: string, appSecret: string): boolean {
-  return appSecret === '' || hostedOAuthAppMarked(appId);
+function effectiveClientAssertion(
+  appId: string,
+  explicit?: LarkClientAssertionConfig,
+): LarkClientAssertionConfig | undefined {
+  if (hostedOAuthAppMarked(appId)) return undefined;
+  return explicit ?? registeredClientAssertionFor(appId);
+}
+
+function hostedOAuthRequired(
+  appId: string,
+  appSecret: string,
+  clientAssertion?: LarkClientAssertionConfig,
+): boolean {
+  if (hostedOAuthAppMarked(appId)) return true;
+  if (effectiveClientAssertion(appId, clientAssertion)) return false;
+  return appSecret === '';
 }
 
 function requireHostedOAuthTransport(appId: string) {
@@ -657,11 +675,14 @@ async function refreshToken(
   brand: Brand = 'feishu',
   signal?: AbortSignal,
   openApiBaseUrl?: string,
+  clientAssertion?: LarkClientAssertionConfig,
 ): Promise<TokenStore | null> {
   const authEpoch = isUsableOpenId(token.openId) ? readUserTokenEpoch(appId, token.openId) : undefined;
   // Configuration/transport absence is a deterministic hosted boundary error;
   // keep it outside the legacy network catch so it remains diagnosable.
-  const hostedTransport = hostedOAuthRequired(appId, appSecret) ? requireHostedOAuthTransport(appId) : undefined;
+  const assertionConfig = effectiveClientAssertion(appId, clientAssertion);
+  const hostedTransport = hostedOAuthRequired(appId, appSecret, assertionConfig)
+    ? requireHostedOAuthTransport(appId) : undefined;
   try {
     let responseOK: boolean;
     let data: TokenResponse;
@@ -669,6 +690,19 @@ async function refreshToken(
       const result = await hostedTransport.refresh({
         appId, brand, refreshToken: token.refresh_token,
         ...(openApiBaseUrl ? { openApiBaseUrl } : {}), ...(signal ? { signal } : {}),
+      });
+      responseOK = result.ok;
+      data = result.body;
+    } else if (assertionConfig) {
+      const result = await postOAuthWithClientAuth<TokenResponse>({
+        auth: { appId, brand, openApiBaseUrl, clientAssertion: assertionConfig },
+        body: {
+          grant_type: 'refresh_token',
+          refresh_token: token.refresh_token,
+          client_id: appId,
+        },
+        encoding: 'json',
+        signal,
       });
       responseOK = result.ok;
       data = result.body;
@@ -769,8 +803,9 @@ export async function resolveOwnerUserToken(
   brand: Brand = 'feishu',
   ownerOpenId?: string,
   openApiBaseUrl?: string,
+  clientAssertion?: LarkClientAssertionConfig,
 ): Promise<string | null> {
-  return resolveTokenFrom(loadTokenForApp(appId, brand, ownerOpenId, true), appId, appSecret, brand, undefined, openApiBaseUrl);
+  return resolveTokenFrom(loadTokenForApp(appId, brand, ownerOpenId, true), appId, appSecret, brand, undefined, openApiBaseUrl, clientAssertion);
 }
 
 /** {@link resolveUserToken} / {@link resolveOwnerUserToken} 共用的过期与刷新处理。 */
@@ -781,6 +816,7 @@ async function resolveTokenStoreFrom(
   brand: Brand,
   signal?: AbortSignal,
   openApiBaseUrl?: string,
+  clientAssertion?: LarkClientAssertionConfig,
 ): Promise<TokenStore | null> {
   signal?.throwIfAborted();
   if (!loaded) return null;
@@ -790,7 +826,7 @@ async function resolveTokenStoreFrom(
 
   // access_token expired — try refresh
   if (isValid(token.refresh_expires_at) || (!token.refresh_expires_at && token.refresh_token)) {
-    const refreshed = await refreshToken(token, appId, appSecret, brand, signal, openApiBaseUrl);
+    const refreshed = await refreshToken(token, appId, appSecret, brand, signal, openApiBaseUrl, clientAssertion);
     signal?.throwIfAborted();
     if (refreshed) return refreshed;
   }
@@ -806,8 +842,9 @@ async function resolveTokenFrom(
   brand: Brand,
   signal?: AbortSignal,
   openApiBaseUrl?: string,
+  clientAssertion?: LarkClientAssertionConfig,
 ): Promise<string | null> {
-  return (await resolveTokenStoreFrom(loaded, appId, appSecret, brand, signal, openApiBaseUrl))?.access_token ?? null;
+  return (await resolveTokenStoreFrom(loaded, appId, appSecret, brand, signal, openApiBaseUrl, clientAssertion))?.access_token ?? null;
 }
 
 export interface UserTokenSnapshot {
@@ -827,8 +864,9 @@ export async function resolveUserTokenWithScopes(
   openId?: string,
   signal?: AbortSignal,
   openApiBaseUrl?: string,
+  clientAssertion?: LarkClientAssertionConfig,
 ): Promise<UserTokenSnapshot | null> {
-  const resolved = await resolveTokenStoreFrom(loadTokenForApp(appId, brand, openId), appId, appSecret, brand, signal, openApiBaseUrl);
+  const resolved = await resolveTokenStoreFrom(loadTokenForApp(appId, brand, openId), appId, appSecret, brand, signal, openApiBaseUrl, clientAssertion);
   if (!resolved) return null;
   const scopes = splitScopes(resolved.scope);
   return { accessToken: resolved.access_token, ...(scopes.length > 0 ? { scopes } : {}) };
@@ -850,11 +888,12 @@ export async function resolveUserToken(
   openId?: string,
   signal?: AbortSignal,
   openApiBaseUrl?: string,
+  clientAssertion?: LarkClientAssertionConfig,
 ): Promise<string | null> {
   // 按 (app, 人) 取盘上的 token。不匹配 / 别人的 → null，调用方提示 /login。
   // 这里刻意没有 env 覆盖：一个全局 FEISHU_USER_ACCESS_TOKEN 会绕过整个按人隔离
   // 边界，而且绕过时没有任何痕迹。
-  return (await resolveUserTokenWithScopes(appId, appSecret, brand, openId, signal, openApiBaseUrl))?.accessToken ?? null;
+  return (await resolveUserTokenWithScopes(appId, appSecret, brand, openId, signal, openApiBaseUrl, clientAssertion))?.accessToken ?? null;
 }
 
 // ─── Public API: OAuth login flow ─────────────────────────────────────────────
@@ -930,6 +969,7 @@ export async function requestUserAuthorization(
   openId: string,
   isCurrent: () => boolean,
   openApiBaseUrl?: string,
+  clientAssertion?: LarkClientAssertionConfig,
 ): Promise<{
   authUrl: string;
   expiresIn: number;
@@ -940,7 +980,9 @@ export async function requestUserAuthorization(
   const authEpoch = readUserTokenEpoch(appId, openId);
   const authorizationStartedAt = Date.now();
   const scopes = authorizationScopes(appId, brand, extraScopes, openId);
-  const hostedTransport = hostedOAuthRequired(appId, appSecret) ? requireHostedOAuthTransport(appId) : undefined;
+  const assertionConfig = effectiveClientAssertion(appId, clientAssertion);
+  const hostedTransport = hostedOAuthRequired(appId, appSecret, assertionConfig)
+    ? requireHostedOAuthTransport(appId) : undefined;
   let responseOK: boolean;
   let device: HostedOAuthDevicePayload;
   if (hostedTransport) {
@@ -949,6 +991,19 @@ export async function requestUserAuthorization(
       signal: AbortSignal.timeout(8_000),
     });
     if (isHostedDeviceFlowUnsupported(result)) throw new HostedDeviceFlowUnsupportedError();
+    responseOK = result.ok;
+    device = result.body;
+  } else if (assertionConfig) {
+    const result = await postOAuthWithClientAuth<HostedOAuthDevicePayload>({
+      auth: {
+        appId, brand, openApiBaseUrl,
+        clientAssertion: assertionConfig,
+        apiPath: '/oauth/v1/device_authorization',
+      },
+      body: { client_id: appId, scope: scopes.join(' ') },
+      encoding: 'form',
+      signal: AbortSignal.timeout(8_000),
+    });
     responseOK = result.ok;
     device = result.body;
   } else {
@@ -993,6 +1048,19 @@ export async function requestUserAuthorization(
         }
         tokenResponseOK = result.ok;
         data = result.body;
+      } else if (assertionConfig) {
+        const result = await postOAuthWithClientAuth<TokenResponse>({
+          auth: { appId, brand, openApiBaseUrl, clientAssertion: assertionConfig },
+          body: {
+            grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+            device_code: deviceCode,
+            client_id: appId,
+          },
+          encoding: 'form',
+          signal,
+        });
+        tokenResponseOK = result.ok;
+        data = result.body;
       } else {
         const tokenResponse = await fetch(`${larkHosts(brand, openApiBaseUrl).openApi}/open-apis/authen/v2/oauth/token`, {
           method: 'POST',
@@ -1032,7 +1100,7 @@ export async function requestUserAuthorization(
         // 只读的 best-effort：查不到（无权限 / 网络 / 超时）只少一句说明，不改结论。
         const appVersionReview: AppVersionReviewLookup = hostedTransport
           ? { state: 'unknown', reason: 'hosted OAuth transport has no app-version review capability' }
-          : await lookupAppVersionReview(appId, appSecret, brand, { signal, openApiBaseUrl });
+          : await lookupAppVersionReview(appId, appSecret, brand, { signal, openApiBaseUrl, clientAssertion: assertionConfig });
         logger.info(
           `[user-token] authorization for ${appId} is missing scopes: ${missingScopes.join(' ')}`
           + ` (app version review: ${appVersionReview.state === 'in_review'
@@ -1152,8 +1220,10 @@ export function generateAuthUrl(
   extraScopes: string[] = [],
   openId?: string,
   openApiBaseUrl?: string,
+  clientAssertion?: LarkClientAssertionConfig,
 ): { authUrl: string; state: string } {
-  const hosted = hostedOAuthRequired(appId, appSecret);
+  const assertionConfig = effectiveClientAssertion(appId, clientAssertion);
+  const hosted = hostedOAuthRequired(appId, appSecret, assertionConfig);
   if (hosted) requireHostedOAuthTransport(appId);
   const state = randomBytes(32).toString('hex');
   const redirectUri = resolveOAuthRedirectUri();
@@ -1172,16 +1242,18 @@ export function generateAuthUrl(
     scope,
   });
 
-  // authorize 走 accounts host（feishu: accounts.feishu.cn / lark: accounts.larksuite.com）
-  const authUrl = `${larkHosts(brand).accounts}/open-apis/authen/v1/authorize?${params.toString()}`;
+  // authorize 默认走 accounts host；显式配置了 clientAssertion.oauthBaseUrl 时优先对齐该 OAuth 基址。
+  const authorizeBase = assertionConfig?.oauthBaseUrl ?? larkHosts(brand).accounts;
+  const authUrl = `${authorizeBase}/open-apis/authen/v1/authorize?${params.toString()}`;
 
   // Store pending state for verification (expires in 5 minutes)
   pendingLogins.set(state, {
     state,
     redirectUri,
     appId,
-    appSecret: hosted ? '' : appSecret,
+    appSecret: hosted || assertionConfig ? '' : appSecret,
     ...(hosted ? { hosted: true as const } : {}),
+    ...(assertionConfig ? { clientAssertion: assertionConfig } : {}),
     brand,
     ...(openApiBaseUrl !== undefined ? { openApiBaseUrl } : {}),
     ...(isUsableOpenId(openId) ? { openId, authEpoch: readUserTokenEpoch(appId, openId) } : {}),
@@ -1355,7 +1427,10 @@ async function describeCallbackMissingScopes(pending: PendingLogin, grantedScope
   if (missing.length === 0) return undefined;
   const review = pending.hosted
     ? { state: 'unknown' as const, reason: 'hosted OAuth transport has no app-version review capability' }
-    : await lookupAppVersionReview(pending.appId, pending.appSecret, pending.brand, { openApiBaseUrl: pending.openApiBaseUrl });
+    : await lookupAppVersionReview(pending.appId, pending.appSecret, pending.brand, {
+      openApiBaseUrl: pending.openApiBaseUrl,
+      clientAssertion: effectiveClientAssertion(pending.appId, pending.clientAssertion),
+    });
   logger.warn(
     `[user-token] OAuth login for ${pending.appId} saved without requested scopes: ${missing.join(' ')}`
     + ` (app version review: ${review.state}${review.state === 'in_review' && review.version ? ` ${review.version}` : ''})`,
@@ -1398,7 +1473,8 @@ export async function handleCallbackUrlDetailed(
 
   // Exchange code for token
   try {
-    const hostedTransport = hostedOAuthRequired(pending.appId, pending.appSecret)
+    const assertionConfig = effectiveClientAssertion(pending.appId, pending.clientAssertion);
+    const hostedTransport = hostedOAuthRequired(pending.appId, pending.appSecret, assertionConfig)
       ? requireHostedOAuthTransport(pending.appId) : undefined;
     let responseOK: boolean;
     let responseStatus: number;
@@ -1407,6 +1483,25 @@ export async function handleCallbackUrlDetailed(
       const result = await hostedTransport.exchangeCode({
         appId: pending.appId, brand: pending.brand, code, redirectUri: pending.redirectUri,
         ...(pending.openApiBaseUrl ? { openApiBaseUrl: pending.openApiBaseUrl } : {}),
+      });
+      responseOK = result.ok;
+      responseStatus = result.status;
+      data = result.body;
+    } else if (assertionConfig) {
+      const result = await postOAuthWithClientAuth<TokenResponse>({
+        auth: {
+          appId: pending.appId,
+          brand: pending.brand,
+          openApiBaseUrl: pending.openApiBaseUrl,
+          clientAssertion: assertionConfig,
+        },
+        body: {
+          grant_type: 'authorization_code',
+          code,
+          client_id: pending.appId,
+          redirect_uri: pending.redirectUri,
+        },
+        encoding: 'json',
       });
       responseOK = result.ok;
       responseStatus = result.status;

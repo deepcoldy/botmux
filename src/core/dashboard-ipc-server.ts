@@ -8145,6 +8145,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
     const brand = normalizeBrand(cfg.brand);
     const appSecret = cfg.larkAppSecret;
     const transportIdentity = JSON.stringify(cfg.larkTransport ?? { mode: 'direct' });
+    const assertionKey = JSON.stringify(cfg.clientAssertion ?? null);
     const larkPolicy = boundLarkPlatformPolicy(cfg);
     // Config edits replace the policy on the existing config object. Freeze the
     // Lark decision before awaiting OAuth, leaving other capabilities independent.
@@ -8154,6 +8155,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
         const live=internalOrigin?{...sourceLive,triggerUserAuth:internalToolCredentialPolicy(sourceLive,'lark-cli')}:sourceLive;
         return (!internalOrigin||internalCurrent())&&live.larkAppSecret === appSecret
           && JSON.stringify(live.larkTransport ?? { mode: 'direct' }) === transportIdentity
+          && JSON.stringify(live.clientAssertion ?? null) === assertionKey
           && normalizeBrand(live.brand) === brand
           && !larkUserNative(live.triggerUserAuth)
           && (!!boundTool || triggerUserAuthApplies(live.triggerUserAuth, 'lark-cli'))

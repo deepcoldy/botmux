@@ -18,6 +18,7 @@
  * - 网络/接口错误一律返回结构化结果, 不抛
  */
 import { type Brand, larkHosts } from '../im/lark/lark-runtime-hosts.js';
+import type { LarkClientAssertionConfig } from '../im/lark/client-assertion.js';
 import {
   classifyLarkRequestError,
   createLarkRequestExecutor,
@@ -323,13 +324,14 @@ export async function validateCredentials(
   appId: string,
   appSecret: string,
   brand: Brand = 'feishu',
-  opts: { budgetMs?: number; signal?: AbortSignal; openApiBaseUrl?: string } & LarkRequestTransportOptions = {},
+  opts: { budgetMs?: number; signal?: AbortSignal; openApiBaseUrl?: string; clientAssertion?: LarkClientAssertionConfig } & LarkRequestTransportOptions = {},
 ): Promise<CredentialValidation> {
   const budgetMs = opts.budgetMs ?? 10_000;
   const hosted = opts.larkTransport?.mode === 'hosted';
   const executor = createLarkRequestExecutor({
     appId, appSecret, brand,
     openApiBaseUrl: opts.openApiBaseUrl,
+    clientAssertion: opts.clientAssertion,
     larkTransport: opts.larkTransport,
     hostedTransport: opts.hostedTransport,
   });
@@ -398,8 +400,19 @@ export async function validateCredentials(
   // 10003 / 10012: app_id or app_secret invalid
   // 10014: 应用未发布
   // 99991663: app_secret invalid
-  if (body?.code === 10003 || body?.code === 10012 || body?.code === 99991663) {
-    return { ok: false, error: 'invalid_credentials', message: `凭证无效 (code=${body.code}): ${body.msg ?? ''}` };
+  // OAuth client_assertion 鉴权失败: invalid_client / unauthorized_client / 401 / 403
+  if (
+    body?.code === 10003
+    || body?.code === 10012
+    || body?.code === 99991663
+    || (opts.clientAssertion && (
+      body?.code === 401
+      || body?.code === 403
+      || body?.error === 'invalid_client'
+      || body?.error === 'unauthorized_client'
+    ))
+  ) {
+    return { ok: false, error: 'invalid_credentials', message: `凭证无效 (code=${body?.code ?? '?'}): ${body?.msg ?? body?.error_description ?? body?.error ?? ''}` };
   }
 
   return { ok: false, error: 'unknown', message: `code=${body?.code ?? '?'} msg=${body?.msg ?? ''}` };
@@ -415,11 +428,12 @@ export async function readCriticalScopesFromApplicationInfo(
   appId: string,
   appSecret: string,
   brand: Brand = 'feishu',
-  opts: { budgetMs?: number; openApiBaseUrl?: string } & LarkRequestTransportOptions = {},
+  opts: { budgetMs?: number; openApiBaseUrl?: string; clientAssertion?: LarkClientAssertionConfig } & LarkRequestTransportOptions = {},
 ): Promise<CriticalScopeReadbackResult> {
   const executor = createLarkRequestExecutor({
     appId, appSecret, brand,
     openApiBaseUrl: opts.openApiBaseUrl,
+    clientAssertion: opts.clientAssertion,
     larkTransport: opts.larkTransport,
     hostedTransport: opts.hostedTransport,
   });

@@ -22,6 +22,9 @@ const preferredAppId = 'cli_preferred_feed_owner';
 const preferredOwnerId = 'ou_preferred_owner';
 const unresolvedAppId = 'cli_unresolved_feed_owner';
 const fallbackOwnerId = 'ou_fallback_owner';
+const assertAppId = 'cli_assert_keyless';
+const assertOwnerId = 'ou_assert_owner';
+const assertOauthBaseUrl = 'https://oauth-assert.example.com';
 const fallbackCases = [
   { appId: 'cli_offline_feed_owner', scenario: 'the daemon descriptor is missing', allowedUsers: ['on_shared_union'] },
   { appId: 'cli_empty_feed_owner', scenario: 'the daemon could not resolve any administrators', allowedUsers: ['on_shared_union'], resolvedAllowedUsers: [] },
@@ -69,6 +72,12 @@ beforeAll(async () => {
   }, {
     larkAppId: unresolvedAppId, larkAppSecret: 'test-secret', cliId: 'codex',
     allowedUsers: ['on_shared_union'],
+  }, {
+    // Keyless clientAssertion bot: the standalone Dashboard has no registerBot
+    // sync, so the auth-url route must pass bot.clientAssertion explicitly.
+    larkAppId: assertAppId, larkAppSecret: '', cliId: 'claude-code',
+    clientAssertion: { command: '/usr/bin/signer', oauthBaseUrl: assertOauthBaseUrl },
+    allowedUsers: [assertOwnerId], ownerOpenId: assertOwnerId,
   });
   const fallbackBots = fallbackCases.map(fixture => ({
     larkAppId: fixture.appId, larkAppSecret: 'test-secret', cliId: 'claude-code',
@@ -106,6 +115,14 @@ beforeAll(async () => {
   writeToken(secondAppId, 'ou_removed_owner', 'removed');
   // A valid legacy token must not let an unidentified owner bypass the guard.
   writeToken(unresolvedAppId, undefined, 'legacy');
+  writeFileSync(join(registryDir, `${assertAppId}.json`), JSON.stringify({
+    larkAppId: assertAppId, botName: assertAppId, botIndex: bots.length - 1, ipcPort: 9, pid: process.pid,
+    startedAt: Date.now(), lastHeartbeat: Date.now(), resolvedAllowedUsers: [assertOwnerId],
+  }));
+  // A present owner token keeps this fixture out of the missing-token
+  // user_login_required branch during whole-config aggregation tests; the
+  // auth-url route itself does not need it.
+  writeToken(assertAppId, assertOwnerId, 'assert-token');
   for (const [index, fixture] of fallbackCases.entries()) {
     if (fixture.resolvedAllowedUsers) {
       writeFileSync(join(registryDir, `${fixture.appId}.json`), JSON.stringify({
@@ -340,6 +357,20 @@ describe('Dashboard feed groups with per-person OAuth tokens', () => {
     const state = new URL(body.authUrl).searchParams.get('state')!;
     const pending = JSON.parse(readFileSync(join(dataDir, 'oauth-pending', `${state}.json`), 'utf8'));
     expect({ appId: pending.appId, openId: pending.openId }).toEqual({ appId: fixture.appId, openId: fixture.owner });
+  });
+
+  it('passes clientAssertion through the real auth-url route for a keyless standalone bot', async () => {
+    // Regression for the route-level wiring: deleting the explicit
+    // bot.clientAssertion argument in src/dashboard.ts makes the fresh Dashboard
+    // treat the empty secret as hosted and fail to build the OAuth URL.
+    const response = await request(`/api/feed-groups/auth-url?larkAppId=${assertAppId}`);
+    const body = await response.json();
+    expect(response.status).toBe(200);
+    expect(body.authUrl).toContain(`${assertOauthBaseUrl}/open-apis/authen/v1/authorize`);
+    const state = new URL(body.authUrl).searchParams.get('state')!;
+    const pending = JSON.parse(readFileSync(join(dataDir, 'oauth-pending', `${state}.json`), 'utf8'));
+    expect(pending.appId).toBe(assertAppId);
+    expect(pending.clientAssertion?.oauthBaseUrl).toBe(assertOauthBaseUrl);
   });
 
   const markerPath = join(botmuxDir, 'feishu-mock-mode');

@@ -6461,7 +6461,7 @@ export async function handleCommand(
         const subCmd = message.content.replace(/^\/login\s*/, '').trim();
         // 先定位本 bot 配置——token 状态与 OAuth URL 都按 per-bot appId/brand 走。
         const botCfg2 = ds ? getBot(ds.larkAppId).config : (larkAppId ? getBot(larkAppId).config : getAllBots()[0]?.config);
-        if (!botCfg2?.larkAppId || (!botCfg2.larkAppSecret && botCfg2.larkTransport?.mode !== 'hosted')) {
+        if (!botCfg2?.larkAppId || (!botCfg2.larkAppSecret && !botCfg2?.clientAssertion && botCfg2.larkTransport?.mode !== 'hosted')) {
           await sessionReply(rootId, t('cmd.login.no_credentials', undefined, loc));
           break;
         }
