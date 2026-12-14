@@ -5627,6 +5627,58 @@ input.row-select,
   width: min(520px, calc(100vw - 32px));
 }
 
+.bd-hosted-transport {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin: 16px 20px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  background: var(--surface-muted);
+}
+
+.bd-hosted-transport > div {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.bd-hosted-transport small {
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.bd-hosted-transport > button {
+  flex: 0 0 auto;
+}
+
+.revert-direct-console-link {
+  width: fit-content;
+}
+
+.revert-direct-force {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--warning);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.revert-direct-force input {
+  flex: 0 0 auto;
+  margin-top: 3px;
+}
+
+@media (max-width: 560px) {
+  .bd-hosted-transport {
+    align-items: stretch;
+    flex-direction: column;
+  }
+}
+
 .onboarding-card {
   display: grid;
   gap: 12px;

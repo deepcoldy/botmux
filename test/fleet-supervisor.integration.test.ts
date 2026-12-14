@@ -1017,13 +1017,14 @@ ${STAY}`;
 
     // Queue: start botmux-1, then stop botmux-0.
     await sup.drainCommands([
-      { id: 'a', op: 'start-bot', name: 'botmux-1', appId: 'cli_b', botIndex: 1, at: 'T' },
+      { id: 'a', op: 'start-bot', name: 'botmux-1', appId: 'cli_b', botIndex: 1, at: 'T', startCommandId: 'a' },
       { id: 'b', op: 'stop-bot', name: 'botmux-0', appId: 'cli_a', botIndex: 0, at: 'T' },
     ]);
     await waitFor(() => readFleetState(statePath)?.procs.find((p) => p.name === 'botmux-1')?.status === 'online');
     await waitFor(() => readFleetState(statePath)?.procs.find((p) => p.name === 'botmux-0')?.status === 'stopped');
     const s = readFleetState(statePath)!;
     expect(s.procs.find((p) => p.name === 'botmux-1')!.status).toBe('online');
+    expect(s.procs.find((p) => p.name === 'botmux-1')!.startCommandId).toBe('a');
     expect(s.procs.find((p) => p.name === 'botmux-0')!.status).toBe('stopped');
     await sup.stopAll();
   });

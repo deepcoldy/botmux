@@ -308,17 +308,21 @@ describe('hosted enrollment service', () => {
       return { hbt: 'hbt-platform-b' };
     });
     const first = service({ exchange: exchangeB, isRunning: false });
-    const second = service({
-      exchange: async () => ({ hbt: 'hbt-platform-a' }),
-      isRunning: false,
-    });
 
     const applyingB = first.instance.apply(request(testCase.override));
     await exchangeEntered;
-    await expect(second.instance.apply(request({
-      platformUrl: PREVIOUS_PLATFORM_URL,
-      hostedBotId: 'hb_platform_a',
-    }))).resolves.toMatchObject({ ok: true, transportMode: 'hosted' });
+    // A non-cooperating writer does not take the new per-app operation lock;
+    // the durable config callback must still reject its hosted ownership drift.
+    mkdirSync(join(root, 'hosted-creds'), { recursive: true, mode: 0o700 });
+    writeFileSync(botsJsonPath, JSON.stringify([{
+      larkAppId: APP_ID, cliId: 'claude-code', workingDir: '~', allowedUsers: ['owner@example.com'],
+      larkTransport: {
+        mode: 'hosted', platformUrl: PREVIOUS_PLATFORM_URL, hostedBotId: 'hb_platform_a', credentialRef,
+      },
+    }]), { mode: 0o600 });
+    writeFileSync(credentialRef, JSON.stringify({
+      hbt: 'hbt-platform-a', hostedBotId: 'hb_platform_a', generation: 7, incarnation: 3,
+    }), { mode: 0o600 });
     const committedByA = readFileSync(botsJsonPath, 'utf8');
     const credentialA = readFileSync(credentialRef, 'utf8');
     releaseExchange();
@@ -777,6 +781,80 @@ describe('hosted enrollment service', () => {
     expect(thrown).toMatchObject({ code: 'rollback_failed' });
     expect(JSON.stringify(thrown)).not.toContain('hbt-new-canary');
     expect(JSON.parse(readFileSync(botsJsonPath, 'utf8'))[0].larkTransport.hostedBotId).toBe('hb_enrollment');
+  });
+
+  it('preserves a newer credential generation instead of restoring over it after a config failure', async () => {
+    mkdirSync(join(root, 'hosted-creds'), { mode: 0o700 });
+    writeFileSync(credentialRef, JSON.stringify({
+      hbt: 'hbt-old', hostedBotId: 'hb_enrollment', generation: 1, incarnation: 1,
+    }), { mode: 0o600 });
+    writeFileSync(botsJsonPath, JSON.stringify([{
+      larkAppId: APP_ID, cliId: 'claude-code', workingDir: '~', allowedUsers: ['owner@example.com'],
+      larkTransport: { mode: 'hosted', platformUrl: PLATFORM_URL, hostedBotId: 'hb_enrollment', credentialRef },
+    }]), { mode: 0o600 });
+    const instance = new HostedEnrollmentService({
+      botsJsonPath,
+      readBinding: () => binding,
+      exchange: async () => ({ hbt: 'hbt-this-operation' }),
+      runConfigMutation: async () => {
+        // The staged write has finished. Another generation wins before the
+        // config coordinator reports failure; rollback must not overwrite it.
+        writeFileSync(credentialRef, JSON.stringify({
+          hbt: 'hbt-newer-other-operation', hostedBotId: 'hb_enrollment', generation: 99, incarnation: 1,
+        }), { mode: 0o600 });
+        throw new Error('simulated coordinator failure');
+      },
+      isRunning: () => true,
+      stopBot: vi.fn(async () => ({ ok: true })),
+      startBot: vi.fn(async () => ({ ok: true })),
+    });
+
+    let thrown: unknown;
+    await instance.apply(request({ generation: 2 })).catch(error => { thrown = error; });
+    expect(JSON.parse(readFileSync(credentialRef, 'utf8'))).toMatchObject({
+      hbt: 'hbt-newer-other-operation', generation: 99, incarnation: 1,
+    });
+    expect(thrown).toMatchObject({ code: 'rollback_failed', statusCode: 500 });
+    expect(lstatSync(credentialRef).mode & 0o777).toBe(0o600);
+  });
+
+  it('keeps the credential committed by a successful duplicate apply when its peer fails', async () => {
+    writeExistingHosted({
+      platformUrl: PLATFORM_URL, hostedBotId: 'hb_enrollment', generation: 1, incarnation: 1,
+    });
+    let firstAtConfig!: () => void;
+    const atConfig = new Promise<void>(resolve => { firstAtConfig = resolve; });
+    const first = new HostedEnrollmentService({
+      botsJsonPath,
+      readBinding: () => binding,
+      exchange: async () => ({ hbt: 'hbt-duplicate-generation' }),
+      runConfigMutation: async () => {
+        firstAtConfig();
+        // Give the competing instance a deterministic opportunity to run when
+        // the outer transaction lock is removed by mutation testing.
+        await new Promise(resolve => setTimeout(resolve, 25));
+        throw new Error('first coordinator failed');
+      },
+      isRunning: () => false,
+      stopBot: vi.fn(async () => ({ ok: true })),
+      startBot: vi.fn(async () => ({ ok: true })),
+    });
+    const second = service({
+      exchange: async () => ({ hbt: 'hbt-duplicate-generation' }),
+      isRunning: false,
+    });
+
+    const firstResultPromise = first.apply(request({ generation: 2 })).then(() => null, error => error);
+    await atConfig;
+    const secondResultPromise = second.instance.apply(request({ generation: 2 }));
+    const [firstResult, secondResult] = await Promise.all([firstResultPromise, secondResultPromise]);
+
+    expect(firstResult).toMatchObject({ code: 'config_write_failed' });
+    expect(secondResult).toMatchObject({ ok: true, transportMode: 'hosted' });
+    expect(JSON.parse(readFileSync(botsJsonPath, 'utf8'))[0].larkTransport.mode).toBe('hosted');
+    expect(JSON.parse(readFileSync(credentialRef, 'utf8'))).toMatchObject({
+      hbt: 'hbt-duplicate-generation', generation: 2, incarnation: 3,
+    });
   });
 
   it('rolls back bots.json and the new credential when lifecycle startup fails', async () => {
