@@ -433,6 +433,45 @@ describe('parseTraexQuestionPage on real traecli 0.219.0 screens (issue #5253)',
       .toEqual({ kind: 'key', key: '2', final: true });
   });
 
+  it('does not submit stray ticks with a custom answer when the inline Other is open', () => {
+    // Human ticked Caching and focused Other, opening the empty inline editor.
+    const inline = fixture('traex-0.219.0-multiselect-other-inline-160x50.txt')
+      .replace('[ ] 1. Caching', '[✓] 1. Caching');
+    const overlap = parseTraexQuestionPage(inline)!;
+    expect(overlap).toMatchObject({ otherInline: true, notesOpen: true });
+    const custom = { kind: 'custom' as const, text: 'Audit log' };
+    // First leave the inline editor (digits would type into it).
+    expect(nextTraexQuestionStep(overlap, custom)).toEqual({ kind: 'key', key: 'Tab', final: false });
+    expect(traexQuestionStepAllowed(overlap, { kind: 'key', key: 'Tab', final: false })).toBe(true);
+    // Back on the closed Other row with Caching still ticked: untick it.
+    const dClosed = parseTraexQuestionPage(
+      fixture('traex-0.219.0-multiselect-160x50.txt')
+        .replace('  ❯ [ ] 1. Caching', '    [✓] 1. Caching')
+        .replace('    [ ] 4. Other', '  ❯ [ ] 4. Other'),
+    )!;
+    expect(dClosed).toMatchObject({ notesOpen: false, highlighted: 4 });
+    expect(nextTraexQuestionStep(dClosed, custom)).toEqual({ kind: 'key', key: '1', final: false });
+  });
+
+  it('fails closed for an option-plus-note while the inline Other editor is open', () => {
+    const inline = fixture('traex-0.219.0-multiselect-other-inline-160x50.txt')
+      .replace('[ ] 1. Caching', '[✓] 1. Caching');
+    const overlap = parseTraexQuestionPage(inline)!;
+    const answer = { kind: 'options' as const, numbers: [1], note: 'only cache' };
+    // The inline Other field is not the option's note box and Tab would just
+    // toggle the editor; never paste the note into it (would submit a second
+    // Other answer).
+    expect(nextTraexQuestionStep(overlap, answer).kind).toBe('fail');
+    // The normal closed-form multi flow still opens the classic notes with Tab
+    // once the ticks already match the wanted option.
+    const dClosed = parseTraexQuestionPage(
+      fixture('traex-0.219.0-multiselect-160x50.txt')
+        .replace('  ❯ [ ] 1. Caching', '    [✓] 1. Caching')
+        .replace('    [ ] 4. Other', '  ❯ [ ] 4. Other'),
+    )!;
+    expect(nextTraexQuestionStep(dClosed, answer)).toEqual({ kind: 'key', key: 'Tab', final: false });
+  });
+
   it('maps card results and refuses the inline placeholder as a custom answer', () => {
     const single = page('traex-0.219.0-single-160x50.txt');
     expect(traexQuestionAnswerFromAsk(single, answered(['2']))).toEqual({ kind: 'options', numbers: [2] });

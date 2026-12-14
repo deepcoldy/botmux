@@ -413,8 +413,13 @@ export class TraexQuestionBridge {
     // Esc would interrupt the turn once the notes are closed), so the page is
     // left as it was found and the next card's option still works.
     let notesOpenedHere = false;
+    // 0.219 opens the inline Other editor with the navigation key that reaches
+    // its row (Up/Down/digit), so a later paste can be refused (write returned
+    // false) before `notesOpenedHere` is set. Remember that this answer drove
+    // the page into that editor so the failure rollback can exit it.
+    let inlineSeenHere = false;
     const stop = async (reason: string, kind: NotWrittenKind): Promise<false> => {
-      if (notesOpenedHere) await this.closeOwnNotes(card, answer);
+      if (notesOpenedHere || inlineSeenHere) await this.closeOwnNotes(card, answer);
       this.notWritten(card, reason, kind);
       return false;
     };
@@ -424,6 +429,7 @@ export class TraexQuestionBridge {
     for (let count = 0; count < maxSteps; count++) {
       const page = await this.freshPage(card);
       if (!('index' in page)) return stop(page.reason, page.kind);
+      if (page.otherInline) inlineSeenHere = true;
       const step = nextTraexQuestionStep(page, answer);
       if (step.kind === 'fail') return stop(step.reason, stepFailureKind(step.reason));
       if (!traexQuestionStepAllowed(page, step)) return stop('input not allowed on this page', 'failed');

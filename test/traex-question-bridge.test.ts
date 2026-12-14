@@ -607,3 +607,169 @@ describe('TraexQuestionBridge on traecli 0.219.0 inline Other', () => {
     h.bridge.dispose();
   });
 });
+
+/**
+ * Minimal faithful 0.219 sync-question state machine for the inline Other
+ * editor: digits/arrows that reach Other open the inline field; Tab on a real
+ * option opens the classic notes field, while Tab/Esc in the inline field
+ * clears it back to the closed Other row. Renders parser-valid screens.
+ */
+class FakeTraex219Multi {
+  inputs: string[] = [];
+  ticks = new Set<number>();
+  pointer = 1;
+  mode: 'closed' | 'inline' | 'notes' = 'closed';
+  inlineText = '';
+  notesText = '';
+  notesFor = 1;
+  submitted: Array<{ kind: 'custom' | 'options'; text?: string; note?: string; ticks: number[] }> = [];
+  refusePaste = false;
+  gone = false;
+  private readonly labels = ['Caching', 'Metrics', 'Tracing'];
+
+  screen(): string {
+    if (this.gone) return '❯ \n  Seed-Code · /tmp/repo · Context 99% left';
+    const rows = ['  Question 1/1 (1 unanswered)', '  Which features do you want to enable?', ''];
+    for (let i = 0; i < 3; i++) {
+      const n = i + 1;
+      const ptr = this.pointer === n ? '❯' : ' ';
+      const box = this.ticks.has(n) ? '✓' : ' ';
+      rows.push(`  ${ptr} [${box}] ${n}. ${this.labels[i]}`);
+    }
+    if (this.mode === 'inline') {
+      rows.push(`  ❯ [ ] 4. ${this.inlineText || 'Type your answer'}`);
+      rows.push('');
+      rows.push('  type to answer  |  tab or esc clear answer  |  enter submit answer');
+      return rows.join('\n');
+    }
+    const otherPtr = this.pointer === 4 ? '❯' : ' ';
+    rows.push(`  ${otherPtr} [ ] 4. Other    Type your answer.`);
+    if (this.mode === 'notes') {
+      rows.push('  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────');
+      rows.push(`  ❯ ${this.notesText || 'Add notes'}`);
+      rows.push('  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────');
+      rows.push('  type to answer  |  tab or esc clear notes  |  enter submit answer');
+      return rows.join('\n');
+    }
+    rows.push('');
+    rows.push('  space toggle  |  type to answer  |  tab add notes  |  enter submit answer  |  esc interrupt');
+    return rows.join('\n');
+  }
+
+  key(key: string): void {
+    this.inputs.push(key);
+    if (this.gone) return;
+    if (this.mode === 'inline') {
+      if (key === 'Tab' || key === 'Escape') { this.mode = 'closed'; this.inlineText = ''; this.pointer = 4; return; }
+      if (key === 'Enter') {
+        this.submitted.push({ kind: 'custom', text: this.inlineText, ticks: [...this.ticks].sort() });
+        this.gone = true;
+        return;
+      }
+      if (key.length === 1) this.inlineText += key;
+      return;
+    }
+    if (this.mode === 'notes') {
+      if (key === 'Tab' || key === 'Escape') { this.mode = 'closed'; this.notesText = ''; return; }
+      if (key === 'Enter') {
+        this.submitted.push({ kind: 'options', note: this.notesText, ticks: [...this.ticks].sort() });
+        this.gone = true;
+        return;
+      }
+      if (key.length === 1) this.notesText += key;
+      return;
+    }
+    if (/^[1-9]$/.test(key)) {
+      const n = Number(key);
+      this.pointer = n;
+      if (n === 4) { this.mode = 'inline'; this.inlineText = ''; return; }
+      if (this.ticks.has(n)) this.ticks.delete(n); else this.ticks.add(n);
+      return;
+    }
+    if (key === 'Up') { this.pointer = this.pointer === 1 ? 4 : this.pointer - 1; if (this.pointer === 4) { this.mode = 'inline'; this.inlineText = ''; } return; }
+    if (key === 'Down') { this.pointer = this.pointer === 4 ? 1 : this.pointer + 1; return; }
+    if (key === 'Tab') { this.mode = 'notes'; this.notesFor = this.pointer; this.notesText = ''; return; }
+    if (key === 'Enter') { this.submitted.push({ kind: 'options', ticks: [...this.ticks].sort() }); this.gone = true; }
+  }
+
+  paste(text: string): void {
+    this.inputs.push(`paste:${text}`);
+    if (this.mode === 'inline') this.inlineText = text;
+    else if (this.mode === 'notes') this.notesText = text;
+  }
+}
+
+function harness219(tui: FakeTraex219Multi) {
+  const asks: Harness['asks'] = [];
+  const notices: TraexQuestionNoticeKey[] = [];
+  const logs: string[] = [];
+  const bridge = new TraexQuestionBridge({
+    now: () => Date.now(),
+    setTimer: (fn, ms) => setTimeout(fn, ms),
+    clearTimer: h => clearTimeout(h as ReturnType<typeof setTimeout>),
+    enabled: () => true,
+    lifetime: () => 1,
+    capture: async () => tui.screen(),
+    ask: (question, signal) => new Promise<AskResult>((resolve, reject) => {
+      asks.push({ question, signal, answer: resolve, fail: reject });
+      signal.addEventListener('abort', () => reject(new Error('aborted')));
+    }),
+    writeKey: async key => { tui.key(key); return true; },
+    paste: async text => { if (tui.refusePaste) return false; tui.paste(text); return true; },
+    notify: key => notices.push(key),
+    log: m => logs.push(m),
+  });
+  return { bridge, tui, asks, notices, logs };
+}
+
+describe('TraexQuestionBridge 0.219 inline Other overlap regressions', () => {
+  it('custom multi answer unticks stray options before submitting the inline Other text', async () => {
+    const tui = new FakeTraex219Multi();
+    tui.ticks.add(1);
+    tui.pointer = 4;
+    tui.mode = 'inline'; // human ticked Caching then opened Other
+    const h = harness219(tui);
+    h.bridge.kick();
+    await vi.advanceTimersByTimeAsync(TRAEX_QUESTION_STABLE_MS * 2 + 400);
+    expect(h.asks).toHaveLength(1);
+    h.asks[0]!.answer(answered([], { customAnswers: ['Audit log'] }));
+    await vi.advanceTimersByTimeAsync(6_000);
+    // Exit inline -> untick Caching (digit 1) -> reopen Other inline (4) -> paste -> Enter.
+    expect(h.tui.inputs).toEqual(['Tab', '1', '4', 'paste:Audit log', 'Enter']);
+    expect(h.tui.submitted).toEqual([{ kind: 'custom', text: 'Audit log', ticks: [] }]);
+    expect(h.notices).toEqual([]);
+    h.bridge.dispose();
+  });
+
+  it('fails closed (no wrong Other submit) for option-plus-note while inline Other is open', async () => {
+    const tui = new FakeTraex219Multi();
+    tui.ticks.add(1);
+    tui.pointer = 4;
+    tui.mode = 'inline';
+    const h = harness219(tui);
+    h.bridge.kick();
+    await vi.advanceTimersByTimeAsync(TRAEX_QUESTION_STABLE_MS * 2 + 400);
+    h.asks[0]!.answer(answered(['1'], { notes: ['only cache'] }));
+    await vi.advanceTimersByTimeAsync(3_000);
+    // The planner refuses; rollback exits the empty inline editor with Tab.
+    expect(h.tui.submitted).toEqual([]);
+    expect(h.tui.inputs).toContain('Tab');
+    expect(h.notices).toContain('worker.traex_question.not_written');
+    h.bridge.dispose();
+  });
+
+  it('rolls the inline editor back with Tab when the paste write is refused after navigation', async () => {
+    const tui = new FakeTraex219Multi(); // closed, pointer 1
+    tui.refusePaste = true;
+    const h = harness219(tui);
+    h.bridge.kick();
+    await vi.advanceTimersByTimeAsync(TRAEX_QUESTION_STABLE_MS * 2 + 400);
+    h.asks[0]!.answer(answered([], { customAnswers: ['7 days'] }));
+    await vi.advanceTimersByTimeAsync(4_000);
+    // Up opens the inline editor; paste is refused; cleanup Tab exits it.
+    expect(h.tui.inputs).toEqual(['4', 'Tab']);
+    expect(h.tui.mode).toBe('closed');
+    expect(h.notices).toContain('worker.traex_question.write_failed');
+    h.bridge.dispose();
+  });
+});

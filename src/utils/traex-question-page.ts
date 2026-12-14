@@ -675,7 +675,18 @@ export function nextTraexQuestionStep(page: TraexQuestionPage, answer: TraexQues
     return { kind: 'key', key: 'Enter', final: true };
   }
   // Custom answer: "None of the above" / "Other" with the text as its note.
-  if (page.multiSelect && !page.notesOpen) {
+  const strayChecked = page.multiSelect && page.options.some(option => !option.other && option.checked === true);
+  if (page.otherInline) {
+    // The inline Other editor is open. A custom-only answer must not also carry
+    // ticks left on real options, and digits would type into this field rather
+    // than untick them. Exit an empty editor first; the closed-form reconcile
+    // below unticks the options. Never clear a non-empty field that may hold
+    // someone else's text.
+    if (strayChecked) {
+      if (page.notesText !== '') return { kind: 'fail', reason: 'the inline Other field already holds other text' };
+      return { kind: 'key', key: 'Tab', final: false };
+    }
+  } else if (page.multiSelect && !page.notesOpen) {
     for (const option of page.options) {
       if (!option.other && option.checked) return { kind: 'key', key: String(option.number), final: false };
     }
@@ -696,6 +707,15 @@ export function nextTraexQuestionStep(page: TraexQuestionPage, answer: TraexQues
  *  Up/Down, since its digit would submit at once; boxes are toggled by digit), open the notes
  *  field with Tab, paste the note, then Enter submits the option(s) together with the note. */
 function optionsWithNoteStep(page: TraexQuestionPage, numbers: number[], note: string, other: number): TraexQuestionStep {
+  // 0.219's inline Other editor reuses notesOpen but is NOT the classic notes
+  // field for a real option: pasting here would turn the note into a second
+  // Other answer. Recovering would require leaving the editor (Tab toggles it
+  // back to the closed Other row) and then moving to a real option before
+  // opening classic notes; that is a fragile, human-intervened overlap, so fail
+  // closed and let the bridge report the page changed instead of guessing.
+  if (page.otherInline) {
+    return { kind: 'fail', reason: 'the inline Other editor is open; answer the option note from the option row' };
+  }
   if (!page.notesOpen) {
     if (!page.multiSelect) {
       const [number] = numbers;
@@ -739,7 +759,12 @@ export function traexQuestionStepAllowed(page: TraexQuestionPage, step: TraexQue
     return (key === 'Up' || key === 'Down') && !page.notesText;
   }
   if (key === 'Enter') return true;
-  if (page.notesOpen) return false;
+  if (page.notesOpen) {
+    // In the 0.219 inline Other editor Tab exits/clears the field (the planner
+    // uses it to leave an empty editor before reconciling ticks / opening the
+    // classic notes field). Classic notes keep Tab blocked here.
+    return page.otherInline === true && key === 'Tab';
+  }
   if (key === 'Up' || key === 'Down' || key === 'Tab') return true;
   return /^[1-9]$/.test(key) && Number(key) <= page.options.length;
 }
