@@ -234,11 +234,14 @@ export function resolveSessionLaunchEffort(
   if (!sameModel) return prior;
   if (!pin.effort) {
     if (cliId !== 'antigravity' || !prior) return prior;
-    // agy lets --effort override the Gemini variant in --model. A model-only
-    // pin must not inherit a different level from the previous session model.
-    const variant = /^gemini-.+-(low|medium|high|xhigh|max)$/.exec(pin.model.toLowerCase())?.[1];
+    // Antigravity tier models encode the level in the final id segment
+    // (`gemini-4-neon-high`, `claude-opus-5-5-medium`, …); agy rejects or
+    // overrides a stale --effort that disagrees with that variant. A model-only
+    // pin must derive the level from the id instead of inheriting the previous
+    // session model's. Levels without a supported --effort value (xhigh/max in
+    // the verified table) resolve to undefined so --model selects the tier.
+    const variant = /-(low|medium|high|xhigh|max)$/.exec(pin.model.trim().toLowerCase())?.[1];
     if (!variant) return prior;
-    // For variants without a supported flag (e.g. xhigh), let --model decide.
     return reasoningEffortsForCliModel(cliId, model).find(level => level === variant);
   }
   // Same keep-rule as config load: a pinned Codex level the table cannot refute

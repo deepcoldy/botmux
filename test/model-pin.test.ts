@@ -77,6 +77,14 @@ describe('explicit topic launch choice', () => {
     expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'medium')).toBe('medium');
     modelPin.model = 'gemini-4-neon-xhigh';
     expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'medium')).toBeUndefined();
+    // agy serves the same tier-suffix convention for its Claude models and
+    // Hydrogen variants; a stale effort conflicts there too.
+    modelPin.model = 'claude-opus-5-5-high';
+    expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'medium')).toBe('high');
+    modelPin.model = 'claude-sonnet-5-5-medium';
+    expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'high')).toBe('medium');
+    modelPin.model = 'gemini-4-hydrogen-xhigh';
+    expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'medium')).toBeUndefined();
   });
   it('applies pin effort only to its matching model and gates levels its verified row refutes', () => {
     const ds = subject();
