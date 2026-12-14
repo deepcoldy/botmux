@@ -3586,8 +3586,22 @@ export interface AntigravityCompletedTurnCandidate {
   skipPriorMatches?: number;
 }
 
+/** Private-use, format and control characters (other than `\n` / `\t`).
+ *  agy drops at least some of them from a submitted prompt before recording
+ *  it: on 2026-12-14 a quoted message carried a U+E201 citation marker that
+ *  was in the typed text and history.jsonl but missing from USER_INPUT, so
+ *  the exact hash never matched and a running turn was reported as an
+ *  unconfirmed submit. They carry no meaning for attribution; both sides drop
+ *  them before comparing. */
+const ANTIGRAVITY_UNRECORDED_CHARS_RE = /(?![\n\t])[\p{Co}\p{Cf}\p{Cc}]/gu;
+
+/** Submitted text in the form used to compare it with agy's own records. */
+export function normalizeAntigravitySubmittedText(text: string): string {
+  return text.replace(/\r\n?/g, '\n').replace(ANTIGRAVITY_UNRECORDED_CHARS_RE, '');
+}
+
 export function hashAntigravitySubmittedText(text: string): string {
-  return createHash('sha256').update(text.replace(/\r\n?/g, '\n')).digest('hex');
+  return createHash('sha256').update(normalizeAntigravitySubmittedText(text)).digest('hex');
 }
 
 /** 将采样文件坐标系下的字节下界换算到当前读取的 transcriptPath；

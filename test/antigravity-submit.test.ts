@@ -683,6 +683,56 @@ describe('antigravity writeInput — single-Enter submit', () => {
       expect(isAntigravityProactiveFeedbackScreen('>\n? for shortcuts\n')).toBe(false);
     });
 
+    // agy 1.5.12 as captured live on 2026-12-14: the survey REPLACES the `>`
+    // composer, so header + options sit directly above the idle footer.
+    const liveSurvey = [
+      '  BOTMUX_NOTHING_TO_SEND',
+      '',
+      '────────────────────────────────────────────────────────────',
+      "How's the CLI experience so far? Help us improve:",
+      '',
+      '[1] Good  [2] Fine  [3] Bad  [0] Skip',
+      '',
+      '? for shortcuts                                         Gemini 4 Neon · high',
+    ].join('\n');
+
+    it('detects the live 1.5.12 survey that replaces the composer', () => {
+      expect(isAntigravityProactiveFeedbackScreen(liveSurvey)).toBe(true);
+      expect(isAntigravityProactiveFeedbackScreen(liveSurvey.replace('? for shortcuts', 'esc to cancel'))).toBe(false);
+      // Survey text quoted in output above an ordinary empty composer is not the widget.
+      expect(isAntigravityProactiveFeedbackScreen([
+        "How's the CLI experience so far? Help us improve:",
+        '[1] Good  [2] Fine  [3] Bad  [0] Skip',
+        'that is what the widget looks like',
+        '────────────────────────────────────────────────────────────',
+        '>',
+        '────────────────────────────────────────────────────────────',
+        '? for shortcuts',
+      ].join('\n'))).toBe(false);
+    });
+
+    it('presses Escape before pasting over the live 1.5.12 survey', async () => {
+      resetHistory();
+      const events: string[] = [];
+      const selected = adapterForVersion('1.5.12');
+      let screen = liveSurvey;
+      const fake = makePty();
+      fake.pty.captureCurrentScreen = () => screen;
+      fake.pty.sendSpecialKeys = (...keys: string[]) => {
+        events.push(`key:${keys.join('+')}`);
+        if (keys[0] === 'Escape') screen = '>\n? for shortcuts';
+        return true;
+      };
+      fake.pty.submitBracketedPaste = text => {
+        events.push(`paste:${text}`);
+        appendHistory(text);
+        return true;
+      };
+
+      await selected.writeInput(fake.pty, '有没有什么sim卡可以让用户自定义apn?');
+      expect(events).toEqual(['key:Escape', 'paste:有没有什么sim卡可以让用户自定义apn?']);
+    });
+
     it('dismisses a visible proactive feedback banner with Escape before bracketed paste', async () => {
       resetHistory();
       const events: string[] = [];

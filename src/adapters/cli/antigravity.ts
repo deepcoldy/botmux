@@ -28,6 +28,7 @@ import {
   antigravityTranscriptPath,
   resolveAntigravityTranscriptPath,
   hashAntigravitySubmittedText,
+  normalizeAntigravitySubmittedText,
   type AntigravityTranscriptState,
 } from '../../services/antigravity-transcript.js';
 import {
@@ -231,41 +232,56 @@ function antigravityTranscriptExistenceUnknown(conversationId: string, brainDir?
   return false;
 }
 
-/** Build a JSON-escaped full-content marker for substring-matching against
- *  history.jsonl's raw bytes. Three things to keep aligned with agy's
- *  on-disk encoding:
- *
- *    1. Literal `\n` in user content becomes the two-char escape `\n`
- *       (handled by JSON.stringify already).
- *    2. agy is Go and its writer uses encoding/json's default
- *       SetEscapeHTML(true), so `<` / `>` / `&` land as `\u003c` /
- *       `\u003e` / `\u0026` on disk — JS's JSON.stringify does NOT
- *       emit those escapes, so we patch them in manually. Go also always
- *       escapes U+2028/U+2029, including when SetEscapeHTML is false. Without
- *       these patches,
- *       botmux prompts (which always wrap user text in `<user_message>`
- *       and `<botmux_routing>` tags) would NEVER match and the worker
- *       would always show a spurious "submit not confirmed" warning,
- *       even though the model did receive the prompt.
- *    3. The needle matches the FULL encoded display value including the
- *       closing quote. Concurrent sessions share identical leading
- *       `<botmux_reminder>` / `<role>` boilerplate, so a 40-char prefix
- *       could confirm a sibling session's freshly appended line.
- */
+/** agy's `(*History).Append` (1.5.12): `display = strings.TrimSpace(input)`;
+ *  over 8192 bytes it keeps the first 8192 raw bytes plus `…`, and the JSON
+ *  encoder turns the 1–3 bytes of a character cut at the boundary into U+FFFD
+ *  (3 bytes each). A truncated display is therefore 8195..8201 UTF-8 bytes
+ *  ending in `…` — 5 of 6 botmux writes in one 2026-12-14 session, every one of
+ *  them reported "submit not confirmed" because only an exact match counted. */
+const HISTORY_DISPLAY_LIMIT_BYTES = 8192;
+const HISTORY_TRUNCATION_MARK = '…';
+/** Bytes of the input compared against a truncated display: clear of the
+ *  boundary where a split character became U+FFFD. */
+const HISTORY_TRUNCATED_PREFIX_BYTES = HISTORY_DISPLAY_LIMIT_BYTES - 4;
+
+/** The submitted content as history.jsonl's `display` records it, normalized
+ *  the way submit attribution compares agy's records. */
 function historyMarker(content: string): string {
-  // Match the full encoded display string (not a 40-char prefix) so concurrent
-  // sessions whose follow-ups start with identical `<botmux_reminder>` or
-  // `<role>` boilerplate never falsely confirm each other's submit.
-  return JSON.stringify(content)
-    .slice(1, -1)
-    .replace(/</g, '\\u003c')
-    .replace(/>/g, '\\u003e')
-    .replace(/&/g, '\\u0026')
-    .replaceAll(String.fromCodePoint(0x2028), '\\u2028')
-    .replaceAll(String.fromCodePoint(0x2029), '\\u2029');
+  return normalizeAntigravitySubmittedText(content.trim());
 }
 
-function historyDeltaContains(path: string, fromByte: number, marker: string): boolean {
+/** The longest prefix of `text` that fits in `maxBytes` UTF-8 bytes without
+ *  splitting a character. */
+function utf8PrefixWithin(text: string, maxBytes: number): string {
+  let bytes = 0;
+  let end = 0;
+  for (const char of text) {
+    const size = Buffer.byteLength(char, 'utf8');
+    if (bytes + size > maxBytes) break;
+    bytes += size;
+    end += char.length;
+  }
+  return text.slice(0, end);
+}
+
+/** Whether history.jsonl gained a line, after `fromByte`, recording `content`.
+ *  Lines are parsed rather than substring-matched, so the encoder's escaping
+ *  (`\u003c`, U+FFFD replacement) cannot defeat the comparison. A line naming
+ *  a conversation other than `conversationId` (when both are known) never
+ *  matches a truncated head.
+ *
+ *  A truncated head is only accepted from a pane-private history file
+ *  (`allowTruncatedHead`, agy launched with its own `--app_data_dir`): in the
+ *  shared global history, concurrent panes' inputs routinely share their first
+ *  8 KiB of botmux boilerplate and chat context, so a sibling's line could
+ *  confirm this write. */
+interface HistoryMatchScope {
+  conversationId?: string;
+  allowTruncatedHead?: boolean;
+}
+
+function historyDeltaContains(path: string, fromByte: number, content: string, scope: HistoryMatchScope = {}): boolean {
+  const { conversationId } = scope;
   let size: number;
   try {
     if (!existsSync(path)) return false;
@@ -290,22 +306,39 @@ function historyDeltaContains(path: string, fromByte: number, marker: string): b
       try { closeSync(fd); } catch { /* fd already closed */ }
     }
   }
-  const delta = buf.toString('utf8');
-  // Each line is a self-contained JSON object; match the full encoded display
-  // value so concurrent sessions sharing a leading boilerplate tag never
-  // collide.
-  const needle = `"display":"${marker}"`;
-  for (const line of delta.split('\n')) {
-    if (!line.includes(needle)) continue;
-    return true;
+  const exact = historyMarker(content);
+  const trimmed = content.trim();
+  const truncatedHead = scope.allowTruncatedHead && Buffer.byteLength(trimmed, 'utf8') > HISTORY_DISPLAY_LIMIT_BYTES
+    ? normalizeAntigravitySubmittedText(utf8PrefixWithin(trimmed, HISTORY_TRUNCATED_PREFIX_BYTES))
+    : undefined;
+  for (const line of buf.toString('utf8').split('\n')) {
+    if (!line.includes('"display"')) continue;
+    let rec: any;
+    try { rec = JSON.parse(line); } catch { continue; }
+    if (typeof rec?.display !== 'string') continue;
+    const display: string = rec.display;
+    if (historyMarker(display) === exact) return true;
+    if (truncatedHead === undefined || !isTruncatedHistoryDisplay(display)) continue;
+    if (conversationId && typeof rec.conversationId === 'string' && rec.conversationId
+      && rec.conversationId.toLowerCase() !== conversationId.toLowerCase()) continue;
+    if (normalizeAntigravitySubmittedText(display).startsWith(truncatedHead)) return true;
   }
   return false;
+}
+
+/** A display agy cut at its byte limit: 8192 raw bytes (the last 1–3 of which
+ *  may each have become a 3-byte U+FFFD) plus `…`. */
+function isTruncatedHistoryDisplay(display: string): boolean {
+  if (!display.endsWith(HISTORY_TRUNCATION_MARK)) return false;
+  const bytes = Buffer.byteLength(display, 'utf8') - Buffer.byteLength(HISTORY_TRUNCATION_MARK, 'utf8');
+  // A cut 4-byte character leaves 3 bytes → three U+FFFD = 9 bytes, +6 over.
+  return bytes >= HISTORY_DISPLAY_LIMIT_BYTES && bytes <= HISTORY_DISPLAY_LIMIT_BYTES + 6;
 }
 
 const HISTORY_POLL_MS = 100;
 
 async function waitForHistoryAppend(
-  path: string, fromByte: number, marker: string, timeoutMs: number,
+  path: string, fromByte: number, marker: string, timeoutMs: number, scope: HistoryMatchScope = {},
 ): Promise<boolean> {
   // Count poll attempts, don't use Date.now()+budget. Under load the event
   // loop slips; a wall deadline expires while `delay()` callbacks are still
@@ -314,10 +347,10 @@ async function waitForHistoryAppend(
   // waits as the unscaled timeout.
   const polls = Math.max(1, Math.round(timeoutMs / HISTORY_POLL_MS));
   for (let i = 0; i < polls; i++) {
-    if (historyDeltaContains(path, fromByte, marker)) return true;
+    if (historyDeltaContains(path, fromByte, marker, scope)) return true;
     await delay(HISTORY_POLL_MS);
   }
-  return historyDeltaContains(path, fromByte, marker);
+  return historyDeltaContains(path, fromByte, marker, scope);
 }
 
 /** Only the four native permission placeholders prove an empty composer.
@@ -355,35 +388,40 @@ const PROACTIVE_FEEDBACK_OPTIONS_RE = /\[1\]\s+\S+.*\[2\]\s+\S+.*\[3\]\s+\S+.*\[
 /** Detect agy's inline ProactiveFeedbackModel survey ("How's the CLI experience
  *  so far? Help us improve:" + `[1] ... [2] ... [3] ... [0] ...`) at the tail
  *  of the viewport. While active, agy silently drops tea.PasteMsg and consumes
- *  the trailing Enter only to dismiss itself. Inspects only the trailing rows
- *  so quoted conversation text above cannot false-positive.
+ *  the trailing Enter only to dismiss itself.
  *
- *  The native widget is an idle-composer overlay: its viewport tail ends in an
- *  empty composer plus `? for shortcuts`. A running turn ends in
- *  `esc to cancel`, so survey-shaped text quoted by model output while busy
- *  must not read as the live widget — writeInput would otherwise press Escape
- *  and cancel the active turn when a type-ahead follow-up arrives. The footer
- *  check is tail-anchored on purpose: an `esc to cancel` phrase lingering in
- *  upper scrollback at idle must not suppress dismissal of a real survey. */
+ *  Tail-anchored on the idle footer: the last row must be `? for shortcuts`,
+ *  and walking up from it (over blank rows, separators and, for layouts that
+ *  keep it, one empty composer row) the next content rows must be the options
+ *  row and then the header. agy 1.5.12 replaces the `>` composer with the
+ *  survey, so the header/options sit directly above the footer; requiring an
+ *  empty composer there made this guard never fire on the real widget
+ *  (2026-12-14). A running turn ends in `esc to cancel`, so survey-shaped text
+ *  quoted by model output while busy never reads as the live widget (Escape
+ *  there would cancel the turn), and survey text in upper scrollback above
+ *  other output does not either. */
 export function isAntigravityProactiveFeedbackScreen(screen: string): boolean {
   if (!screen) return false;
-  const plain = stripAnsiScreenText(screen).replace(/\r\n?/g, '\n');
-  const rows = plain
+  const rows = stripAnsiScreenText(screen)
+    .replace(/\r\n?/g, '\n')
     .split('\n')
-    .map(row => row.trim())
-    .filter(row => row.length > 0);
-  const tail = rows.slice(-12);
-  let surveyTextVisible = false;
-  for (let i = 0; i < tail.length; i++) {
-    if (!PROACTIVE_FEEDBACK_HEADER_RE.test(tail[i]!)) continue;
-    const lookahead = tail.slice(i + 1, i + 4);
-    if (lookahead.some(row => PROACTIVE_FEEDBACK_OPTIONS_RE.test(row))) {
-      surveyTextVisible = true;
-      break;
+    .map(row => row.trim());
+  let end = rows.length;
+  while (end > 0 && rows[end - 1] === '') end--;
+  if (end === 0 || !/^\? for shortcuts(?:\s|$)/.test(rows[end - 1]!)) return false;
+  let sawOptions = false;
+  for (let i = end - 2, visited = 0; i >= 0 && visited < 10; i--, visited++) {
+    const row = rows[i]!;
+    if (row === '' || /^[─━]+$/.test(row)) continue;
+    if (sawOptions) return PROACTIVE_FEEDBACK_HEADER_RE.test(row);
+    if (PROACTIVE_FEEDBACK_OPTIONS_RE.test(row)) {
+      sawOptions = true;
+      continue;
     }
+    if (isEmptyComposerRow(row)) continue;
+    return false;
   }
-  if (!surveyTextVisible) return false;
-  return readyComposerRowAbove(plain) !== undefined;
+  return false;
 }
 
 const ANTIGRAVITY_FOOTER_START_RE = /^(?:\? for shortcuts|esc to cancel)(?:\s|$)/i;
@@ -986,10 +1024,11 @@ export function supportsAntigravityReadyFooterQuota(version: string | undefined)
 }
 
 /** Verified release baseline supporting `showFeedbackSurvey: false` inside
- *  ephemeral `--settings` JSON (verified on agy 1.5.16+; older builds reject
- *  unknown `--settings` keys at startup with exit code 1). */
+ *  ephemeral `--settings` JSON. agy 1.5.12 already ships the survey and
+ *  accepts the key (verified live 2026-12-14: starts normally, while an unknown
+ *  key exits 1 with `unknown setting`); its survey swallowed a botmux paste. */
 export function supportsAntigravityFeedbackSurveySetting(version: string | undefined): boolean {
-  return antigravityVersionAtLeast(version, 1, 5, 16);
+  return antigravityVersionAtLeast(version, 1, 5, 12);
 }
 
 /** 找回被进程级 `--settings` 遮蔽的用户 Antigravity statusLine 命令。
@@ -1332,7 +1371,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       try {
         const screen = pty.captureCurrentScreen?.();
         if (screen && isAntigravityProactiveFeedbackScreen(screen)) {
-          // agy >= 1.5.16's ProactiveFeedbackModel silently drops tea.PasteMsg
+          // agy's ProactiveFeedbackModel (seen on 1.5.12+) silently drops tea.PasteMsg
           // while active and dismisses itself on the trailing Enter, losing
           // the pasted payload. Dismiss with Escape first so the composer
           // receives the upcoming submit.
@@ -1348,7 +1387,9 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       const historyPath = stateHistoryPath();
       const brainDir = stateBrainDir();
       const baseByte = currentFileSize(historyPath);
-      const marker = historyMarker(content);
+      // Raw submitted text: the history comparison normalizes it itself and
+      // needs the raw bytes to locate agy's truncation boundary.
+      const marker = content;
       // Snapshot the pre-write viewport so a stale cancel/error screen from
       // the previous generation cannot cancel this submit's grace.
       try {
@@ -1361,6 +1402,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         }
       } catch { /* no baseline: probe-side cancel evidence still applies */ }
       const initialCid = activeSessionId(pty) ?? knownCliSessionId;
+      const historyScope: HistoryMatchScope = { conversationId: initialCid, allowTruncatedHead: !!stateDir };
       const initialTranscriptPath = initialCid ? resolveAntigravityTranscriptPath(initialCid, brainDir ? { brainDir } : {}) : null;
       const baselineSize = initialTranscriptPath ? measuredFileSize(initialTranscriptPath) : undefined;
       // Measure the same transcript file that isSessionBusy() inspects so
@@ -1531,7 +1573,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       // multiple times. Poll history once for the full in-band budget; a
       // genuinely dropped Enter is recovered by the worker's deferred
       // recheck, not by a second Enter (same pattern as the grok adapter).
-      if (await waitForHistoryAppend(historyPath, baseByte, marker, 3_200)) {
+      if (await waitForHistoryAppend(historyPath, baseByte, marker, 3_200, historyScope)) {
         const cliSessionId = mySeq === submitSeq
           ? (confirmedSubmitSeq = mySeq, recordConfirmedSubmit(pty, preSize, transcriptCreatedAfterSubmit, undefined, initialBusyTranscriptPath, lateLogBaseline))
           : activeSessionId(pty);
@@ -1588,7 +1630,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         }
         let historyMatched = false;
         try {
-          historyMatched = historyDeltaContains(historyPath, baseByte, marker);
+          historyMatched = historyDeltaContains(historyPath, baseByte, marker, historyScope);
         } catch {
           // An unreadable/replaced history file is not positive confirmation
           // evidence; the bounded busy grace keeps turn authority until a
@@ -1667,7 +1709,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       };
       if (pendingUnconfirmedSubmit) {
         const pending = pendingUnconfirmedSubmit;
-        if (historyDeltaContains(stateHistoryPath(), pending.baseByte, pending.marker)) {
+        if (historyDeltaContains(stateHistoryPath(), pending.baseByte, pending.marker, { conversationId: effectiveCid, allowTruncatedHead: !!stateDir })) {
           pendingUnconfirmedSubmit = undefined;
           if (pending.seq === submitSeq && confirmedSubmitSeq !== pending.seq) {
             confirmedSubmitSeq = pending.seq;
@@ -1808,6 +1850,9 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     supportsProgramStatus: true,
     programStatusMinVersion: ANTIGRAVITY_PROGRAM_STATUS_MIN_VERSION,
     programStatusFollowsInputCycle: true,
+    // Verified on agy 1.5.12: an accepted paste+Enter reports `working` within
+    // ~200ms; a paste dropped by the feedback survey reports only `idle`.
+    programStatusProvesSubmitStart: true,
     programStatusYieldsToTranscriptTerminal: true,
     programStatusBlockedHoldsInput: true,
     normalizeProgramStatusEvent: normalizeAntigravityProgramStatusEvent,

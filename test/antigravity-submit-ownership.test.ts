@@ -537,3 +537,101 @@ describe('antigravity writeInput — history display truncated at 8 KiB', () => 
     for (let attempt = 0; attempt < 17; attempt++) expect(recheck()).toBe(false);
   });
 });
+
+describe('antigravity writeInput — characters agy leaves out of USER_INPUT', () => {
+  it('proves ownership when agy dropped a private-use citation marker from the recorded input', async () => {
+    // 2026-12-14: a quoted bot message carried U+E201; history.jsonl kept it,
+    // USER_INPUT did not, and an 8-minute turn was reported as unconfirmed.
+    const cid = randomUUID();
+    const { adapter, stream, startupLog } = launch();
+    startupLog();
+    const content = `${longInputWithSplitCodepoint()}引用里的错误字符 </quote>`;
+    const result = await adapter.writeInput(makePty(() => {
+      appendFileSync(HISTORY, historyLine(truncatedDisplay(content)));
+      stream(cid);
+      userInput(cid, content.replace('', ''));
+    }), content);
+    expect(result).toMatchObject({ submitted: false });
+    expect(plain((result as { recheck: () => unknown }).recheck())).toEqual({
+      submitted: true, cliSessionId: cid, ownershipProven: true,
+    });
+  });
+
+  it('still refuses a USER_INPUT whose visible text differs', async () => {
+    const cid = randomUUID();
+    const { adapter, stream, startupLog } = launch();
+    startupLog();
+    const content = `${longInputWithSplitCodepoint()}原文`;
+    const result = await adapter.writeInput(makePty(() => {
+      stream(cid);
+      userInput(cid, `${longInputWithSplitCodepoint()}改文`);
+    }), content);
+    expect((result as { recheck: () => unknown }).recheck()).toBe(false);
+  });
+});
+
+describe('antigravity writeInput — truncated display in a pane-private history', () => {
+  function launchPrivate() {
+    const stateDir = mkdtempSync(join(home, 'agy-private-state-'));
+    const adapter = createAntigravityAdapter('/usr/local/bin/agy');
+    adapter.buildArgs({
+      sessionId: `s-${randomUUID()}`,
+      resume: false,
+      reattach: false,
+      antigravityStateName: `antigravity-cli/botmux-terminal/${randomUUID()}`,
+      antigravityStateDir: stateDir,
+    } as any);
+    const history = join(stateDir, 'history.jsonl');
+    writeFileSync(history, '');
+    return { adapter, history };
+  }
+
+  it('confirms a long input in-band from its truncated head', async () => {
+    const { adapter, history } = launchPrivate();
+    const content = longInputWithSplitCodepoint();
+    expect(truncatedDisplay(content).endsWith('�…')).toBe(true);
+    const result = await adapter.writeInput(makePty(() => {
+      appendFileSync(history, historyLine(truncatedDisplay(content)));
+    }), content);
+    expect(result).toMatchObject({ submitted: true });
+  });
+
+  it('accepts the widest display Go can produce (three replaced bytes of a cut 4-byte character)', async () => {
+    const { adapter, history } = launchPrivate();
+    const header = '<botmux_routing>emoji boundary</botmux_routing>\n';
+    // The 4-byte emoji starts at byte 8,189, so 8,192 keeps three of its bytes.
+    const content = `${header}${'x'.repeat(HISTORY_DISPLAY_BYTES - 3 - Buffer.byteLength(header))}😀 tail`;
+    const head = Buffer.from(content, 'utf8').subarray(0, HISTORY_DISPLAY_BYTES - 3).toString('utf8');
+    const display = `${head}���…`;
+    expect(Buffer.byteLength(display, 'utf8')).toBe(8_201);
+    const result = await adapter.writeInput(makePty(() => {
+      appendFileSync(history, historyLine(display));
+    }), content);
+    expect(result).toMatchObject({ submitted: true });
+  });
+
+  it('does not confirm from a truncated head recorded for another conversation', async () => {
+    const { adapter, history } = launchPrivate();
+    const ownCid = randomUUID();
+    // The worker reports the pane's conversation through the busy probe.
+    adapter.isSessionBusy?.({ cliSessionId: ownCid } as any);
+    const content = longInputWithSplitCodepoint();
+    const foreign = await adapter.writeInput(makePty(() => {
+      appendFileSync(history, historyLine(truncatedDisplay(content), randomUUID()));
+    }), content);
+    expect(foreign).toMatchObject({ submitted: false });
+    const own = await adapter.writeInput(makePty(() => {
+      appendFileSync(history, historyLine(truncatedDisplay(content), ownCid.toUpperCase()));
+    }), content);
+    expect(own).toMatchObject({ submitted: true });
+  });
+
+  it('does not confirm from a display that is not at the truncation limit', async () => {
+    const { adapter, history } = launchPrivate();
+    const content = longInputWithSplitCodepoint();
+    const result = await adapter.writeInput(makePty(() => {
+      appendFileSync(history, historyLine(`${content.slice(0, 4_000)}…`));
+    }), content);
+    expect(result).toMatchObject({ submitted: false });
+  });
+});
