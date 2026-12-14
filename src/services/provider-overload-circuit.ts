@@ -851,14 +851,30 @@ export function recordEpisodeCardPosted(
 }
 
 /**
- * Cancel an in-flight card POST after the publish failed (or its caller-side
- * timeout fired). `cardGeneration` is REQUIRED and must match the current
- * pending generation, so a stale/old failure callback can never clear a newer
- * episode's pending post.
+ * Outcome of cancelling an in-flight card POST.
+ * - `'failed'`: the publish definitely did not create a card (e.g. a clear
+ *   error response / rejected request); the next attempt is the first alert and
+ *   may mention the user.
+ * - `'unknown'`: the request may have reached Feishu and created a card even
+ *   though the result was lost (caller-side timeout / abort / ambiguous network
+ *   error); the next replacement suppresses the mention to avoid duplicate @.
+ */
+export type ProviderCardPostCancelOutcome = 'failed' | 'unknown';
+
+/**
+ * Cancel an in-flight card POST. `cardGeneration` is REQUIRED and must match the
+ * current pending generation, so a stale/old failure callback can never clear a
+ * newer episode's pending post.
+ *
+ * Pass `outcome: 'unknown'` for a caller-side timeout where the card may
+ * already exist; this remembers the uncertain attempt so the next replacement
+ * card suppresses its mention. Defaults to `'failed'` (a definite publish
+ * failure), which leaves mention enabled for the first real alert.
  */
 export function cancelPendingCardPost(
   state: ProviderOverloadCircuitState | undefined,
   cardGeneration: number,
+  outcome: ProviderCardPostCancelOutcome = 'failed',
 ): ProviderOverloadCircuitState {
   const prev = state ?? createInitialProviderOverloadCircuitState();
   if (prev.pendingCardGeneration === undefined) return prev;
@@ -869,7 +885,10 @@ export function cancelPendingCardPost(
     pendingCardAt: _cancelledPendingAt,
     ...rest
   } = prev;
-  return rest;
+  return {
+    ...rest,
+    ...(outcome === 'unknown' ? { episodeCardEverPosted: true } : {}),
+  };
 }
 
 /**

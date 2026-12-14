@@ -692,6 +692,25 @@ describe('card post generation & in-flight coalescing', () => {
     expect(f2.cardDecision).toMatchObject({ action: 'post_new', cardGeneration: 2 });
   });
 
+  it('suppresses re-mention after an uncertain (timeout) cancel but not after a definite failure', () => {
+    // Caller-side timeout / unknown outcome: the card may exist.
+    const timedOut = recordProviderFailure(createInitialProviderOverloadCircuitState(), { errorCode: '529' }, 1_000);
+    const cancelledUnknown = cancelPendingCardPost(timedOut.state, 1, 'unknown');
+    expect(cancelledUnknown.pendingCardGeneration).toBeUndefined();
+    expect(cancelledUnknown.episodeCardEverPosted).toBe(true);
+    const replacement = recordProviderFailure(cancelledUnknown, { errorCode: '503' }, 2_000);
+    expect(replacement.cardDecision.action).toBe('post_new');
+    expect(replacement.cardDecision.suppressMention).toBe(true);
+
+    // Definite publish failure (default outcome): no card was created, so the
+    // next attempt is still the first alert and may mention.
+    const failed = recordProviderFailure(createInitialProviderOverloadCircuitState(), { errorCode: '529' }, 1_000);
+    const cancelledFailed = cancelPendingCardPost(failed.state, 1, 'failed');
+    expect(cancelledFailed.episodeCardEverPosted).toBeUndefined();
+    const retry = recordProviderFailure(cancelledFailed, { errorCode: '503' }, 2_000);
+    expect(retry.cardDecision).toMatchObject({ action: 'post_new', suppressMention: false });
+  });
+
   it('self-heals a pending post that exceeds the pending timeout and suppresses re-mention', () => {
     const f1 = recordProviderFailure(createInitialProviderOverloadCircuitState(), { errorCode: '529' }, 1_000);
     expect(f1.cardDecision.suppressMention).toBe(false);
