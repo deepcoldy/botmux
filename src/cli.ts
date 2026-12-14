@@ -11568,7 +11568,10 @@ async function assertAssistantPeerSessionOrExit(target: SessionData, what: strin
   }
 }
 
-async function resolveSessionAppId(sessionIdArg: string | undefined): Promise<{ sid: string; larkAppId: string; session: SessionData }> {
+async function resolveSessionAppId(
+  sessionIdArg: string | undefined,
+  options?: { protectedLookup?: CliLiveBotLookup },
+): Promise<{ sid: string; larkAppId: string; session: SessionData }> {
   process.env.SESSION_DATA_DIR ??= resolveDataDir();
   const sid = sessionIdArg ?? findAncestorSessionId() ?? process.env.BOTMUX_SESSION_ID;
   if (!sid) {
@@ -11600,10 +11603,23 @@ async function resolveSessionAppId(sessionIdArg: string | undefined): Promise<{ 
     console.error(`session ${sid} 缺少 larkAppId，无法获取消息`);
     process.exit(1);
   }
-  // Ensure bot is registered so getBotClient works
+  // Ensure bot is registered so getBotClient works.
   const { registerBot, loadBotConfigs } = await import('./bot-registry.js');
+  // The history/quoted no-relay bypass already registered the exact lookup it
+  // validated as hosted. Do not let this bulk re-read overwrite that app: a
+  // duplicate app row (hosted then direct) or a concurrent transport switch in
+  // bots.json would otherwise make the last registerBot win and reconstruct a
+  // direct AppSecret client. Every row for the protected appId is skipped; the
+  // validated snapshot stays authoritative. Other apps (e.g. --session-id on a
+  // different bot) still register normally.
+  const protectedAppId = options?.protectedLookup?.status === 'loaded'
+    ? options.protectedLookup.live?.larkAppId
+    : undefined;
   try {
-    for (const cfg of loadBotConfigs()) registerBot(cfg);
+    for (const cfg of loadBotConfigs()) {
+      if (protectedAppId && cfg.larkAppId === protectedAppId) continue;
+      registerBot(cfg);
+    }
   } catch { /* ignore */ }
   return { sid, larkAppId: s.larkAppId, session: s };
 }
@@ -11937,7 +11953,7 @@ async function cmdHistory(rest: string[]): Promise<void> {
   const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : 50;
   const scopeArg = argValue(rest, '--scope') ?? 'session';
   const sessionIdArg = argValue(rest, '--session-id');
-  const { sid, larkAppId: appId, session: s } = await resolveSessionAppId(sessionIdArg);
+  const { sid, larkAppId: appId, session: s } = await resolveSessionAppId(sessionIdArg, { protectedLookup: historyLiveLookup });
   // Target-aware gate: a --session-id pointing at a virtual/apiOnly session must
   // be refused even from a normal turn (env gate above can't see the argument).
   assertSessionTransportOrExit({ chatId: s.chatId, larkAppId: appId }, 'history');
@@ -12083,7 +12099,7 @@ async function cmdQuoted(rest: string[]): Promise<void> {
   }
   const quotedLiveLookup = await relaySessionToolIfSecretWithheld('quoted', rest);
   await registerSelfFromCredFile(quotedLiveLookup);
-  const { sid, larkAppId: appId, session: quotedSession } = await resolveSessionAppId(sessionIdArg);
+  const { sid, larkAppId: appId, session: quotedSession } = await resolveSessionAppId(sessionIdArg, { protectedLookup: quotedLiveLookup });
   assertSessionTransportOrExit({ chatId: quotedSession.chatId, larkAppId: appId }, 'quoted');
   await assertAssistantPeerSessionOrExit(quotedSession, 'quoted');
   // 个人助理模式：引用只能引本会话所在群的消息（message_id 是全局的，不限就能读到

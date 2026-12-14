@@ -124,12 +124,17 @@ describe('cli.ts gate wiring', () => {
   // lookup 没有传给注册、注册二次读回退旧 direct AppSecret」。纯注册单测直接传
   // snapshot 无法证明真实 caller 传了，删接线时全套行为测试仍绿，故钉死两处
   // 「gate 返回值 → registerSelfFromCredFile」的接线与旁路 return liveLookup。
-  it('threads the validated lookup into registration at both history and quoted sites', () => {
+  it('threads the validated lookup into registration and session resolution at both sites', () => {
     const source = readFileSync(new URL('../src/cli.ts', import.meta.url), 'utf8');
     expect(source).toContain("const historyLiveLookup = await relaySessionToolIfSecretWithheld('history', rest);");
     expect(source).toContain('await registerSelfFromCredFile(historyLiveLookup);');
+    expect(source).toContain("resolveSessionAppId(sessionIdArg, { protectedLookup: historyLiveLookup })");
     expect(source).toContain("const quotedLiveLookup = await relaySessionToolIfSecretWithheld('quoted', rest);");
     expect(source).toContain('await registerSelfFromCredFile(quotedLiveLookup);');
+    expect(source).toContain("resolveSessionAppId(sessionIdArg, { protectedLookup: quotedLiveLookup })");
     expect(source).toContain('if (canUseLiveHostedCredentialWithoutRelay(liveLookup)) return liveLookup;');
+    // The bulk re-register in resolveSessionAppId must skip the pinned app so a
+    // duplicate/late direct row cannot be last-write-wins.
+    expect(source).toContain('if (protectedAppId && cfg.larkAppId === protectedAppId) continue;');
   });
 });
