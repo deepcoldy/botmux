@@ -5232,11 +5232,12 @@ export async function noteTurnReceived(
   const bot = getBot(ds.larkAppId).config;
   registerOncallTurn(ds, _turnId ?? triggerMessageId);
   observeAdmittedSubstituteTurn(ds, _turnId ?? triggerMessageId);
-  if (bot.showReplyTiming === true) {
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? bot.cliId;
+  if (bot.showReplyTiming === true || cliId === 'codex' || isCodexAppCliId(cliId)) {
     const turnId = _turnId ?? triggerMessageId;
     const received = ds.turnReceivedAtMs ??= new Map();
     if (!received.has(turnId)) received.set(turnId, Date.now());
-    // Keep recent timestamps for delivery retries; unknown/evicted turns omit waiting time.
+    // Keep recent timestamps for card delivery and retries.
     if (received.size > 512) received.delete(received.keys().next().value!);
   }
   // Replaces the old 「处理中」 placeholder card. That card existed only to be

@@ -208,7 +208,7 @@ import { fileURLToPath } from 'node:url';
 import { ensureSkills, ensureAskSkill, ensurePluginSkills, ensureWhiteboardSkill, ensureChatManagerSkill, removeWorkflowSkills, removeGlobalBotmuxSkills } from '../skills/installer.js';
 import { builtinSkillsOffered, shouldInstallGlobalSkills } from '../skills/injection-mode.js';
 import { whiteboardEnabled } from '../services/whiteboard-store.js';
-import { cliSupportsNativeUsage, resolveSessionTranscriptPath, sessionTraexHome } from '../services/transcript-resolver.js';
+import { cliSupportsNativeUsage, resolveSessionTranscriptPath, sessionTraexHome, traexHomeFromSpawn } from '../services/transcript-resolver.js';
 import { effectiveCodexInstanceBinding, resolveSessionFrozenCodexHome } from '../services/codex-instance-pool.js';
 import { confirmCodexModelLaunch, confirmCodexModelPinApplication, readCodexModelLaunchReceipt, readCodexModelSettingsCursor, refreshCodexModelSelection, recordCodexModelLaunch, resetCodexModelSelection, supportsCodexModelSelection } from '../services/codex-model-selection.js';
 import {
@@ -573,6 +573,24 @@ const topicEffortRestartReadiness = new Map<string, { attemptId: string; worker:
  * the synchronous start-failure catch.
  */
 const untouchedRestartReadiness = new Map<string, { workerReady: boolean; cliReady: boolean }>();
+const pendingRestartTraeHome = new Map<string, {
+  worker: ChildProcess;
+  workerGeneration: number | undefined;
+  requestedTraeHome: string | undefined;
+}>();
+
+function isAdoptedActiveSession(ds: DaemonSession): boolean {
+  return Boolean(ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig?.adoptMode === true);
+}
+
+function isTraexActiveSession(ds: DaemonSession): boolean {
+  const cliId = ds.session.adoptedFrom?.cliId
+    ?? ds.adoptedFrom?.cliId
+    ?? ds.session.cliLaunchSnapshot?.cliId
+    ?? ds.session.cliId
+    ?? ds.initConfig?.cliId;
+  return cliId === 'traex';
+}
 const traexModelLoadCache = new TraexModelLoadCache();
 
 /** The worker emits a successful pin receipt once. A transient checkpoint write
@@ -1216,6 +1234,7 @@ export function getDaemonStreamingCardUsageSnapshot(
     cliSessionId: ds.session.cliSessionId,
     cwd: ds.workingDir ?? ds.session.workingDir,
     fresh: opts?.fresh,
+    codexTurnReceivedAtMs: ds.currentTurnId ? ds.turnReceivedAtMs?.get(ds.currentTurnId) : undefined,
   });
   return {
     ...withDaemonModelDisplayName(ds, withCardRuntimeIdentity(ds, snapshot, effectiveCliId)),
@@ -2968,7 +2987,7 @@ function provenStructurallyPossible(ds: DaemonSession): boolean {
     chatId: ds.chatId,
     apiOnly: bot.apiOnly,
     headless: ds.session.headless,
-    adoptMode: !!ds.session.adoptedFrom,
+    adoptMode: !!ds.session.adoptedFrom && ds.session.projectImportSource !== 'resume_import',
     existingAppServerEndpoint: ds.session.existingAppServerEndpoint,
     backendType: ds.session.backendType ?? bot.backendType ?? config.daemon.backendType,
     larkToolBinding: true,
@@ -13116,6 +13135,7 @@ export function requestSessionRestart(
           && restartCoordinator.activeAttemptId(ds.session.sessionId) === attemptId;
         if (!joinableUncertainTimeout) {
           untouchedRestartReadiness.delete(attemptId);
+          pendingRestartTraeHome.delete(attemptId);
         }
         if (opts.topicEffort
           && topicEffortRestartReadiness.get(ds.session.sessionId)?.attemptId === settingAttempt) {
@@ -13213,6 +13233,28 @@ export function requestSessionRestart(
           // Post-send snapshot mirror + ledger confirmation. Runs only once the
           // restart IPC has actually been handed to the ordered transport.
           const settleRestartDispatch = (): void => {
+            const adoptedRestartSession = isAdoptedActiveSession(ds);
+            const traexRestartSession = isTraexActiveSession(ds);
+            // Preserve the still-running generation's home BEFORE the optimistic
+            // initConfig patch: if the restart fails or stays in flight, Active
+            // projection must keep the old root rather than the unconfirmed one.
+            // Adopted sessions never apply bot-env overlays (pinWorkerTraeHome is
+            // a no-op for adoptMode:true), so they are excluded.
+            if (
+              !adoptedRestartSession
+              && traexRestartSession
+              && ds.confirmedTraeHome === undefined
+              && !ds.persistentReattachUnconfirmedTraeHome
+              && ds.initConfig
+              && (ds.initConfig.env || ds.initConfig.envUnset || ds.initConfig.envPolicy)
+            ) {
+              ds.confirmedTraeHome = traexHomeFromSpawn({
+                env: ds.initConfig.env,
+                envUnset: ds.initConfig.envUnset,
+                envPolicy: ds.initConfig.envPolicy,
+                cwd: ds.workingDir ?? ds.session.workingDir,
+              });
+            }
             // The Worker folds this tri-state patch into lastInitConfig before
             // respawning. Mirror exactly the fields actually sent into the Daemon
             // snapshot too: host-side TraeX catalog readers derive env/cache/cwd.
@@ -13240,6 +13282,25 @@ export function requestSessionRestart(
               confirmAdoptedQoderStartupMode(ds, restartQoderPatch.qoderPermissionMode ?? null, restartQoderSeq);
             }
             ds.cliStartupFailureReason = undefined;
+            // The requested home is computed from the PATCHED initConfig and held
+            // until the correlated restart_result confirms it; a failed receipt
+            // leaves ds.confirmedTraeHome on the preserved previous value.
+            const requestedTraeHome = !adoptedRestartSession
+              && traexRestartSession
+              && ds.initConfig
+              && (ds.initConfig.env || ds.initConfig.envUnset || ds.initConfig.envPolicy)
+              ? traexHomeFromSpawn({
+                  env: ds.initConfig.env,
+                  envUnset: ds.initConfig.envUnset,
+                  envPolicy: ds.initConfig.envPolicy,
+                  cwd: cwdMove.updateWorkingDir ?? ds.workingDir ?? ds.session.workingDir,
+                })
+              : undefined;
+            pendingRestartTraeHome.set(attemptId, {
+              worker: restartTarget,
+              workerGeneration: ds.workerGeneration,
+              requestedTraeHome,
+            });
             // Fence late writes only once the restart IPC actually dispatched.
             // For a bootstrap-queued restart this runs at flush success; a queued
             // send failure must not advance the generation (else stale quota/
@@ -13346,6 +13407,7 @@ export function requestSessionRestart(
       });
     } catch (error) {
       handleRestartStartFailure(error);
+      pendingRestartTraeHome.delete(attemptId);
       // Rethrow: the coordinator settles this fresh attempt as `failed`.
       throw error;
     }
@@ -13359,6 +13421,7 @@ export function requestSessionRestart(
 export function __testOnly_resetRestartCoordinator(): void {
   topicEffortRestartReadiness.clear();
   untouchedRestartReadiness.clear();
+  pendingRestartTraeHome.clear();
   for (const timer of codexModelPinCheckpointRetryTimers.values()) clearTimeout(timer);
   codexModelPinCheckpointRetryTimers.clear();
   restartCoordinator.reset();
@@ -25044,7 +25107,7 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
             }
           }
           if (!accepted) failExecutionCapacityStart(appId, selected.sessionId, selected.token, 'capacity_input_rejected', selected.ownerEpoch);
-        } else if (ds.adoptedFrom) {
+        } else if (ds.adoptedFrom && ds.session.projectImportSource !== 'resume_import') {
           const options = executionCapacityAdoptWaiters.get(`${ds.session.sessionId}:${request.id}`) ?? request.adoptOptions ?? {};
           executionCapacityAdoptWaiters.delete(`${ds.session.sessionId}:${request.id}`);
           startCapacityAdopt(ds, { ...options, payload: request.payload, turnId: request.turnId,
@@ -25158,7 +25221,8 @@ export function sendWorkerInput(
     request.inputOptions = { ...opts };
     const admission = capacityAdmissionFor(ds, request);
     if (admission?.kind === 'rejected') return false;
-    if (admission?.kind === 'dispatch' && ds.adoptedFrom) return startCapacityAdopt(ds, {
+    if (admission?.kind === 'dispatch' && ds.adoptedFrom
+      && ds.session.projectImportSource !== 'resume_import') return startCapacityAdopt(ds, {
       payload: request.payload, turnId: request.turnId, atMostOnce: opts.atMostOnce,
       trustedCaller: opts.trustedCaller,
     }, { token: admission.token, requestId: request.id, ownerEpoch: admission.ownerEpoch }) === 'accepted';
@@ -27859,6 +27923,8 @@ function rollbackResumeImportWithoutCallback(ds: DaemonSession): 'restored' | 'f
   const imported = {
     workingDir: ds.session.workingDir,
     cliSessionId: ds.session.cliSessionId,
+    cliConfigDir: ds.session.cliConfigDir,
+    adoptedFrom: ds.session.adoptedFrom ? structuredClone(ds.session.adoptedFrom) : undefined,
     title: ds.session.title,
     projectRouteRevision: ds.session.projectRouteRevision,
     projectImportSource: ds.session.projectImportSource,
@@ -27869,19 +27935,29 @@ function rollbackResumeImportWithoutCallback(ds: DaemonSession): 'restored' | 'f
     projectImportPending: ds.session.projectImportPending,
     hasHistory: ds.hasHistory,
     daemonWorkingDir: ds.workingDir,
+    daemonAdoptedFrom: ds.adoptedFrom ? structuredClone(ds.adoptedFrom) : undefined,
+    confirmedTraeHome: ds.confirmedTraeHome,
   };
   const restoreImported = (): void => {
-    const { daemonWorkingDir, hasHistory, ...importedSession } = imported;
+    const { daemonWorkingDir, daemonAdoptedFrom, confirmedTraeHome, hasHistory, ...importedSession } = imported;
     ds.workingDir = daemonWorkingDir;
+    ds.adoptedFrom = daemonAdoptedFrom ? structuredClone(daemonAdoptedFrom) : undefined;
+    ds.confirmedTraeHome = confirmedTraeHome;
     ds.hasHistory = hasHistory;
     Object.assign(ds.session, importedSession);
   };
   const { hasHistory: previousHasHistory, ...previousSession } = previous;
   ds.workingDir = previous.workingDir;
+  ds.adoptedFrom = previous.adoptedFrom
+    ? structuredClone(previous.adoptedFrom) as DaemonSession['adoptedFrom']
+    : undefined;
+  ds.confirmedTraeHome = undefined;
   ds.hasHistory = previousHasHistory;
   Object.assign(ds.session, previousSession);
   // Optional fields absent in the old snapshot must clear the imported value.
   ds.session.cliSessionId = previous.cliSessionId;
+  ds.session.cliConfigDir = previous.cliConfigDir;
+  ds.session.adoptedFrom = previous.adoptedFrom ? structuredClone(previous.adoptedFrom) : undefined;
   ds.session.projectRouteRevision = previous.projectRouteRevision;
   ds.session.projectImportSource = previous.projectImportSource;
   ds.session.pendingSharedResumeImport = previous.pendingSharedResumeImport;
@@ -27963,7 +28039,20 @@ function resolveSharedResumeImportGeneration(
   const previousImportPrevious = ds.session.pendingSharedResumeImportPrevious;
   const previousFork = ds.session.pendingForkSession;
   const previousInitFork = ds.initConfig?.forkSession;
+  const previousRuntimeAdoptedFrom = ds.adoptedFrom;
+  const previousSessionAdoptedFrom = ds.session.adoptedFrom;
+  const previousInitAdoptMode = ds.initConfig?.adoptMode;
+  const previousConfirmedTraeHome = ds.confirmedTraeHome;
+  const previousPersistentReattachUnconfirmed = ds.persistentReattachUnconfirmedTraeHome;
   if (bind) {
+    // Reservation invalidates the old worker and is the atomic A→B routing
+    // handoff. All subsequent launch-config, retry, card and native-id paths
+    // must see a managed B generation, never the retained external A route.
+    ds.adoptedFrom = undefined;
+    ds.session.adoptedFrom = undefined;
+    if (ds.initConfig) ds.initConfig.adoptMode = false;
+    ds.confirmedTraeHome = undefined;
+    ds.persistentReattachUnconfirmedTraeHome = false;
     ds.session.pendingSharedResumeImportGeneration = workerGeneration;
     // An explicit external import replaces a still-pending native fork. Never
     // launch with both one-shot capabilities: their receipt ids have different
@@ -27983,6 +28072,11 @@ function resolveSharedResumeImportGeneration(
     ds.session.pendingSharedResumeImportPrevious = previousImportPrevious;
     ds.session.pendingForkSession = previousFork;
     if (ds.initConfig) ds.initConfig.forkSession = previousInitFork;
+    ds.adoptedFrom = previousRuntimeAdoptedFrom;
+    ds.session.adoptedFrom = previousSessionAdoptedFrom;
+    if (ds.initConfig) ds.initConfig.adoptMode = previousInitAdoptMode;
+    ds.confirmedTraeHome = previousConfirmedTraeHome;
+    ds.persistentReattachUnconfirmedTraeHome = previousPersistentReattachUnconfirmed;
     throw error;
   }
 }
@@ -32194,7 +32288,9 @@ function setupWorkerHandlers(
 
   // Adopt mode flags — computed once, used in all buildStreamingCard calls.
   // Bridge mode (the v3 default for /adopt) hides the legacy takeover button.
-  const isAdopt = isSharedAdoptSession(ds);
+  // Resume-import handoff can clear retained adoption after this handler was
+  // installed (notably an upgraded in-flight row). Resolve at every card build.
+  const isAdopt = () => isSharedAdoptSession(ds);
   const showTakeover = false;
 
   const processFinalOutput = async (msg: Extract<WorkerToDaemon, { type: 'final_output' }>, outputControl?: OutputDeliveryControl): Promise<OutputReceipt | undefined> => {
@@ -34142,12 +34238,77 @@ function setupWorkerHandlers(
         // 绝不落盘（含凭证）；warm reattach 时 worker 不重算，故为空——这是有意的
         // （reattach 不代表本次新算命令真的执行了）。worker 每次 ready 会重报。
         ds.spawnCommand = msg.spawnCommand;
-        const sharedImportClear = sharedResumeImportReceiptAuthorized(ds, workerGeneration)
+        const reportedReadyTraeHome = typeof msg.traeHome === 'string' && msg.traeHome.trim().length > 0
+          ? msg.traeHome.trim()
+          : undefined;
+        if (msg.persistentReattach) {
+          if (reportedReadyTraeHome) {
+            ds.confirmedTraeHome = reportedReadyTraeHome;
+            ds.persistentReattachUnconfirmedTraeHome = false;
+          } else {
+            // Warm persistent reattach keeps the surviving CLI's previously
+            // confirmed home (if any) and must not treat the replacement
+            // worker's requested initConfig as proof of the live pane's env.
+            ds.persistentReattachUnconfirmedTraeHome = ds.confirmedTraeHome === undefined;
+          }
+        } else {
+          ds.persistentReattachUnconfirmedTraeHome = false;
+          if (reportedReadyTraeHome) {
+            ds.confirmedTraeHome = reportedReadyTraeHome;
+          } else if (
+            !isAdoptedActiveSession(ds)
+            && isTraexActiveSession(ds)
+            && ds.initConfig
+            && (ds.initConfig.env || ds.initConfig.envUnset || ds.initConfig.envPolicy)
+          ) {
+            ds.confirmedTraeHome = traexHomeFromSpawn({
+              env: ds.initConfig.env,
+              envUnset: ds.initConfig.envUnset,
+              envPolicy: ds.initConfig.envPolicy,
+              cwd: ds.workingDir ?? ds.session.workingDir,
+            });
+          } else {
+            ds.confirmedTraeHome = undefined;
+          }
+        }
+        const sharedImportClear = !msg.persistentReattach
+          && sharedResumeImportReceiptAuthorized(ds, workerGeneration)
           ? clearSharedResumeImportIntent(ds)
           : undefined;
+        // A deferred import leaves the old adopted worker current. Clear its
+        // routing identity only for the authorized managed replacement. The
+        // native-id receipt may consume the pending intent before ready, so use
+        // the frozen managed init and exact native target as the durable proof.
+        const managedImportReplacementReady = ds.worker === worker
+          && ds.workerGeneration === workerGeneration
+          && ds.session.workerGeneration === workerGeneration
+          && !msg.persistentReattach
+          && ds.session.projectImportSource === 'resume_import'
+          && ds.initConfig !== undefined
+          && ds.initConfig.adoptMode !== true
+          && ds.initConfig.cliId === ds.session.cliId
+          && ds.initConfig.cliSessionId === ds.session.cliSessionId;
+        const managedImportAdoptionClear = managedImportReplacementReady
+          && (ds.adoptedFrom || ds.session.adoptedFrom)
+          ? {
+              runtime: ds.adoptedFrom,
+              persisted: ds.session.adoptedFrom,
+              initAdoptMode: ds.initConfig?.adoptMode,
+            }
+          : undefined;
+        if (managedImportAdoptionClear) {
+          ds.adoptedFrom = undefined;
+          ds.session.adoptedFrom = undefined;
+          if (ds.initConfig) ds.initConfig.adoptMode = false;
+        }
         try {
           sessionStore.updateSession(ds.session);
         } catch (error) {
+          if (managedImportAdoptionClear) {
+            ds.adoptedFrom = managedImportAdoptionClear.runtime;
+            ds.session.adoptedFrom = managedImportAdoptionClear.persisted;
+            if (ds.initConfig) ds.initConfig.adoptMode = managedImportAdoptionClear.initAdoptMode;
+          }
           // Keep the exact receipt retryable: durable pending state and the
           // in-memory one-shot capability must roll back together.
           if (sharedImportClear) restoreSharedResumeImportIntent(ds, sharedImportClear);
@@ -34283,7 +34444,7 @@ function setupWorkerHandlers(
               ds.displayMode ?? 'hidden',
               ds.streamCardNonce,
               streamingCardPresentationImageKey(ds),
-              isAdopt,
+              isAdopt(),
               showTakeover,
               loc,
               initStatus === 'limited' ? ds.usageLimit : undefined,
@@ -34511,7 +34672,7 @@ function setupWorkerHandlers(
             ds.displayMode ?? 'hidden',
             ds.streamCardNonce,
             streamingCardPresentationImageKey(ds),
-            isAdopt,
+            isAdopt(),
             showTakeover,
             loc,
             initStatus === 'limited' ? ds.usageLimit : undefined,
@@ -35212,7 +35373,29 @@ function setupWorkerHandlers(
           && !persistCodexModelPinCheckpoint(ds, msg.appliedModelPin)) {
           scheduleCodexModelPinCheckpointRetry(ds, msg.appliedModelPin);
         }
+        const pendingTraeHome = pendingRestartTraeHome.get(msg.attemptId);
+        if (restartSettled || pendingTraeHome?.worker === worker) {
+          pendingRestartTraeHome.delete(msg.attemptId);
+        }
         if (restartSettled && validSettingReceipt && msg.status === 'succeeded') {
+          const reportedRestartTraeHome = typeof msg.traeHome === 'string' && msg.traeHome.trim().length > 0
+            ? msg.traeHome.trim()
+            : undefined;
+          if (reportedRestartTraeHome) {
+            ds.confirmedTraeHome = reportedRestartTraeHome;
+            ds.persistentReattachUnconfirmedTraeHome = false;
+          } else if (
+            !msg.persistentReattach
+            && !isAdoptedActiveSession(ds)
+            && pendingTraeHome?.worker === worker
+            && pendingTraeHome.workerGeneration === workerGeneration
+            && pendingTraeHome.requestedTraeHome
+          ) {
+            ds.confirmedTraeHome = pendingTraeHome.requestedTraeHome;
+            ds.persistentReattachUnconfirmedTraeHome = false;
+          } else if (msg.persistentReattach && ds.confirmedTraeHome === undefined) {
+            ds.persistentReattachUnconfirmedTraeHome = true;
+          }
           // The worker reports the adapter that actually reached the prompt.
           // Bind it to this generation: an in-place respawn keeps it, while a
           // refork invalidates the report without any rollback/cleanup path.
@@ -35391,11 +35574,35 @@ function setupWorkerHandlers(
             && sharedResumeImportReceiptAuthorized(ds, workerGeneration, msg.cliSessionId)
             ? clearSharedResumeImportIntent(ds)
             : undefined;
-          if (ds.adoptedFrom) ds.adoptedFrom.sessionId = msg.cliSessionId;
-          if (ds.session.adoptedFrom) ds.session.adoptedFrom.sessionId = msg.cliSessionId;
+          const managedImportNativeHandoff = sharedImportClear
+            && ds.session.projectImportSource === 'resume_import'
+            && (ds.adoptedFrom || ds.session.adoptedFrom)
+            ? {
+                runtime: ds.adoptedFrom,
+                persisted: ds.session.adoptedFrom,
+                initAdoptMode: ds.initConfig?.adoptMode,
+              }
+            : undefined;
+          if (managedImportNativeHandoff) {
+            ds.adoptedFrom = undefined;
+            ds.session.adoptedFrom = undefined;
+            if (ds.initConfig) ds.initConfig.adoptMode = false;
+          }
+          // A managed B receipt must never rewrite retained A's external
+          // target lineage. Normal post-reservation launches already cleared
+          // A; this guard also protects an upgraded in-flight legacy row.
+          if (ds.session.projectImportSource !== 'resume_import') {
+            if (ds.adoptedFrom) ds.adoptedFrom.sessionId = msg.cliSessionId;
+            if (ds.session.adoptedFrom) ds.session.adoptedFrom.sessionId = msg.cliSessionId;
+          }
           try {
             sessionStore.updateSession(ds.session);
           } catch (error) {
+            if (managedImportNativeHandoff) {
+              ds.adoptedFrom = managedImportNativeHandoff.runtime;
+              ds.session.adoptedFrom = managedImportNativeHandoff.persisted;
+              if (ds.initConfig) ds.initConfig.adoptMode = managedImportNativeHandoff.initAdoptMode;
+            }
             if (sharedImportClear) restoreSharedResumeImportIntent(ds, sharedImportClear);
             throw error;
           }
@@ -35980,6 +36187,7 @@ function setupWorkerHandlers(
             cliSessionId: ds.session.cliSessionId,
             cwd: ds.workingDir ?? ds.session.workingDir,
             fresh: true,
+            codexTurnReceivedAtMs: ds.currentTurnId ? ds.turnReceivedAtMs?.get(ds.currentTurnId) : undefined,
           }) ?? null;
           const digest = taskProgressDigest(nextProg);
           if ((ds as any).lastTaskProgressDigest !== digest) {
@@ -36648,7 +36856,7 @@ function setupWorkerHandlers(
             mode,
             ds.streamCardNonce,
             streamingCardPresentationImageKey(ds),
-            isAdopt,
+            isAdopt(),
             showTakeover,
             loc,
             cardUsageLimit(ds),
@@ -36862,7 +37070,7 @@ function setupWorkerHandlers(
             mode,
             ds.streamCardNonce,
             streamingCardPresentationImageKey(ds),
-            isAdopt,
+            isAdopt(),
             showTakeover,
             loc,
             cardUsageLimit(ds),
@@ -37175,7 +37383,7 @@ function setupWorkerHandlers(
           mode,
           ds.streamCardNonce,
           streamingCardPresentationImageKey(ds),
-          isAdopt,
+          isAdopt(),
           showTakeover,
           loc,
           cardUsageLimit(ds),
@@ -37839,7 +38047,7 @@ function setupWorkerHandlers(
               streamingCardSession(ds), sessionAnchorId(ds), readUrl, turnTitle,
               ds.lastScreenContent ?? '', 'idle', effectiveCliId,
               ds.displayMode ?? 'hidden', ds.streamCardNonce, ds.currentImageKey,
-              isAdopt, showTakeover, loc, undefined, writableTerminalLinkFor(ds),
+              isAdopt(), showTakeover, loc, undefined, writableTerminalLinkFor(ds),
               isLocalCliOpenReady(ds, { cliId: effectiveCliId }),
               getDaemonStreamingCardUsageSnapshot(ds, effectiveCliId, { fresh: true }),
               sessionRuntimeDisplayName(ds, botCfg),
@@ -38075,7 +38283,7 @@ function setupWorkerHandlers(
               streamingCardSession(ds), sessionAnchorId(ds), readUrl, turnTitle,
               ds.lastScreenContent ?? '', 'idle', effectiveCliId,
               ds.displayMode ?? 'hidden', ds.streamCardNonce, ds.currentImageKey,
-              isAdopt, showTakeover, loc, undefined, writableTerminalLinkFor(ds),
+              isAdopt(), showTakeover, loc, undefined, writableTerminalLinkFor(ds),
               isLocalCliOpenReady(ds, { cliId: effectiveCliId }),
               getDaemonStreamingCardUsageSnapshot(ds, effectiveCliId, { fresh: true }),
               sessionRuntimeDisplayName(ds, botCfg),
@@ -46237,6 +46445,8 @@ function forkAdoptWorkerUnmetered(
 
   // init is now accepted by the child. Everything below is projection only and
   // must not turn this prompt back into a retryable delivery.
+  ds.confirmedTraeHome = undefined;
+  ds.persistentReattachUnconfirmedTraeHome = false;
   const adoptedCliIdTyped = adoptedCliId as CliId;
   if (ds.session.cliId !== adoptedCliIdTyped) {
     ds.session.cliId = adoptedCliIdTyped;

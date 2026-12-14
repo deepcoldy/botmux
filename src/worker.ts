@@ -663,7 +663,7 @@ import {
 } from './services/cli-install-identity.js';
 import { captureTraexPromptCheckpoint, inspectTraexFailedPrompt, withTraexFailedPrompt, type TraexPromptCheckpoint } from './services/traex-prompt-checkpoint.js';
 import { purgeTraexToolImages, resolveTraexImagePurgeTarget, TRAEX_TOOL_IMAGE_UPLOAD_ERROR_CODE } from './services/traex-tool-image-recovery.js';
-import { pinWorkerTraeHome, traeSessionsRoot } from './services/traex-paths.js';
+import { pinWorkerTraeHome, resolveTraexChildHome, traeSessionsRoot } from './services/traex-paths.js';
 import { TRAEX_CAPACITY_ERROR_CODE, drainTraexRollout, traexResumeTargetLeftInDefaultHome, resolveTraexResumeSessionId, findTraexRolloutBySessionId, findTraexRolloutByPid, findTraexRolloutSetByPid, readLatestTraexRuntime, traexHistorySidIsOwned, traexSessionIdFromRolloutPath, traexProcessFileSource, type TraexDrainResult, type TraexRuntimeSnapshot } from './services/traex-transcript.js';
 import { sanitizeQoderRuntimeMode, validateQoderAvailableCommandsPayload } from './services/qoder-live-notifications.js';
 import { bridgeCodexUserInput, postCodexAsk } from './services/codex-user-input.js';
@@ -4590,6 +4590,15 @@ function sandboxNamespaceDiagnosis(text: string | undefined): BwrapNamespaceFail
 let sandboxWrapperAwaitingFirstPrompt: { wrapperCli: string; mode: 'fs-policy' | 'scratch' } | undefined;
 // TRAE_HOME the worker inherited (before any per-bot pin, see followBotTraeHome).
 const workerBootTraeHome = process.env.TRAE_HOME?.trim() || undefined;
+/** Last TraeX home attested by an actually-launched CLI or adopted attach in
+ *  this worker. Warm persistent reattach deliberately leaves it untouched so
+ *  reattach never claims the replacement init's env as the surviving CLI's. */
+let confirmedSpawnTraeHome: string | undefined;
+
+function resolveWorkerTraeHome(env: NodeJS.ProcessEnv, cwd: string): string {
+  const home = resolveTraexChildHome({ baseEnv: env });
+  return isAbsolute(home) ? home : resolve(cwd, home);
+}
 
 /** Point the worker's own TRAE readers at the TRAE_HOME this bot's CLI runs
  *  with. Called at both entry points that read TRAE files: RPC engagement
@@ -37192,6 +37201,8 @@ function settleRestartAttemptOnReady(
       status: 'succeeded',
       category: 'prompt_ready',
       reliableTurnTerminal: cliAdapter?.reliableTurnTerminal === true,
+      ...(lastSpawnPersistentReattach ? { persistentReattach: true as const } : {}),
+      ...(confirmedSpawnTraeHome && !lastSpawnPersistentReattach ? { traeHome: confirmedSpawnTraeHome } : {}),
       ...(appliedCodexModelPin ? { appliedModelPin: appliedCodexModelPin } : {}),
       ...(topicEffort ? { topicEffort } : {}),
     });
@@ -45478,6 +45489,9 @@ async function spawnCliBody(
     }));
     awaitingFirstPrompt = false;
     renderer?.markNewTurn();
+    confirmedSpawnTraeHome = cfg.cliId === 'traex'
+      ? resolveWorkerTraeHome(process.env, cfg.adoptCwd ?? cfg.workingDir)
+      : undefined;
     publishLocalProcessAttestation(cfg.adoptCliPid);
     log(`Adopt mode (orca): observing ${cfg.adoptOrcaIdentity.terminalHandle}`);
     return {
@@ -45547,6 +45561,9 @@ async function spawnCliBody(
 
     awaitingFirstPrompt = false;
     renderer?.markNewTurn();
+    confirmedSpawnTraeHome = cfg.cliId === 'traex'
+      ? resolveWorkerTraeHome(process.env, herdrAdoptCwd)
+      : undefined;
     publishLocalProcessAttestation(cfg.adoptCliPid);
     log(`Adopt mode (herdr): observing ${cfg.adoptHerdrSessionName}:${target} (${cols}x${rows})`);
     return {
@@ -45616,6 +45633,9 @@ async function spawnCliBody(
     awaitingFirstPrompt = false;
     renderer?.markNewTurn();
     const target = cfg.adoptZellijPaneId ? `${cfg.adoptZellijSession}/${cfg.adoptZellijPaneId}` : cfg.adoptTmuxTarget;
+    confirmedSpawnTraeHome = cfg.cliId === 'traex'
+      ? resolveWorkerTraeHome(process.env, cfg.adoptCwd ?? cfg.workingDir)
+      : undefined;
     publishLocalProcessAttestation(cfg.adoptCliPid);
     log(`Adopt mode (${effectiveBackendType}): observing ${target} (${cols}x${rows})`);
     return {
@@ -51623,6 +51643,7 @@ async function spawnCliBody(
   let scopePayloadLauncherActive = false;
   let runtimePluginPendingWritten = false;
   let runtimePluginFinalized = false;
+  let plannedSpawnTraeHome: string | undefined;
   try {
     let runtime: Awaited<ReturnType<typeof resolveAgentRuntime>> | undefined;
     // Taken before the hook runs, so the stamp describes the module this launch
@@ -51909,6 +51930,13 @@ async function spawnCliBody(
     } catch (err: any) {
       capturedSpawnCommand = null;
       log(`Failed to capture reproduce command: ${err?.message ?? err}`);
+    }
+    if (cfg.cliId === 'traex' && !cfg.adoptMode) {
+      const effectiveTraeChildEnv: NodeJS.ProcessEnv = { ...spawnEnvPlan.childEnv, ...spawnEnvPlan.injectEnv };
+      for (const key of spawnEnvPlan.unsetEnv ?? []) {
+        if (!(key in (spawnEnvPlan.injectEnv ?? {}))) delete effectiveTraeChildEnv[key];
+      }
+      plannedSpawnTraeHome = resolveWorkerTraeHome(effectiveTraeChildEnv, spawnCwd);
     }
     const spawnBackend = backend;
     const spawnCliBin = cliAdapter.resolvedBin;
@@ -52233,6 +52261,11 @@ async function spawnCliBody(
     }
   }
   lastSpawnPersistentReattach = actuallyReattachedPersistent;
+  if (cfg.cliId !== 'traex') {
+    confirmedSpawnTraeHome = undefined;
+  } else if (!actuallyReattachedPersistent && plannedSpawnTraeHome) {
+    confirmedSpawnTraeHome = plannedSpawnTraeHome;
+  }
   // The live card shows a pending Advisor choice until a new process carries
   // it. A reattach keeps the report of the process that is still running.
   if (!actuallyReattachedPersistent && !cfg.adoptMode && cliAdapter.id === 'claude-code') {
@@ -61829,6 +61862,8 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           token: writeToken,
           viewToken,
           cardViewToken,
+          ...(lastSpawnPersistentReattach ? { persistentReattach: true as const } : {}),
+          ...(confirmedSpawnTraeHome && !lastSpawnPersistentReattach ? { traeHome: confirmedSpawnTraeHome } : {}),
           ...(capturedSpawnCommand ? { spawnCommand: capturedSpawnCommand } : {}),
           // A fast initial turn can complete via `botmux send` before Herdr
           // reports idle and this ready IPC is emitted. Tell the daemon not to

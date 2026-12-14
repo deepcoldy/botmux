@@ -12344,6 +12344,72 @@ describe('handleCommand', () => {
       }
     });
 
+    it('keeps the durable post-bind managed image when rollback persistence fails', async () => {
+      const adoptedFrom = {
+        source: 'tmux' as const, tmuxTarget: 'old-adopt:0.0', cliId: 'traex' as const,
+        sessionId: 'native-a', cwd: '/repo',
+      };
+      const ds = makeDaemonSession({
+        adoptedFrom,
+        confirmedTraeHome: '/old/trae',
+        initConfig: { cliId: 'traex', cliSessionId: 'native-a', adoptMode: true } as any,
+        session: makeSession({ cliSessionId: 'native-a', cliId: 'traex', adoptedFrom }),
+      });
+      const deps = makeDeps(ds);
+      const durableWrites: any[] = [];
+      vi.mocked(sessionStore.updateSession).mockImplementation(session => {
+        if (session.title === 'Test Session') throw new Error('rollback disk full');
+        durableWrites.push(structuredClone(session));
+      });
+      onTestFinished(() => vi.mocked(sessionStore.updateSession).mockImplementation(() => undefined));
+      vi.mocked(forkWorker).mockImplementationOnce((current, _prompt, _resume, opts) => {
+        // Model the real durable generation handoff before a later launch refusal.
+        current.adoptedFrom = undefined;
+        current.session.adoptedFrom = undefined;
+        current.confirmedTraeHome = undefined;
+        current.session.pendingSharedResumeImportGeneration = 9;
+        sessionStore.updateSession(current.session);
+        opts?.onAdmission?.('rejected');
+        return false;
+      });
+
+      await startResumeImportSession({
+        cliSessionId: 'native-b', cwd: '/repo', title: 'Imported B', lastActivityAt: 1,
+      }, ds, deps, LARK_APP_ID);
+
+      const durable = durableWrites.at(-1);
+      expect(durable.adoptedFrom).toBeUndefined();
+      expect(durable.pendingSharedResumeImportGeneration).toBe(9);
+      expect(ds.session.adoptedFrom).toBe(durable.adoptedFrom);
+      expect(ds.adoptedFrom).toBeUndefined();
+      expect(ds.confirmedTraeHome).toBeUndefined();
+      expect(ds.session.pendingSharedResumeImportGeneration).toBe(durable.pendingSharedResumeImportGeneration);
+      expect(ds.session.cliSessionId).toBe(durable.cliSessionId);
+    });
+
+    it('preserves an earlier undelivered import notification across rejected adopt', async () => {
+      const ds = makeDaemonSession({
+        session: makeSession({
+          projectImportPending: true,
+          projectImportSource: 'resume_import',
+          pendingSharedResumeImport: 'native-previous',
+          cliSessionId: 'native-previous',
+        }),
+      });
+      const deps = makeDeps(ds);
+      vi.mocked(forkAdoptWorker).mockReturnValueOnce('rejected');
+
+      await startAdoptSession({
+        source: 'tmux', tmuxTarget: 'rejected-pane:0.0', cliPid: 4242,
+        sessionId: 'external-native', cliId: 'traex', cwd: '/repo', paneCols: 80, paneRows: 24,
+      }, ds, deps, LARK_APP_ID);
+
+      expect(ds.session.projectImportPending).toBe(true);
+      expect(ds.session.projectImportSource).toBe('resume_import');
+      expect(ds.session.pendingSharedResumeImport).toBe('native-previous');
+      expect(vi.mocked(sessionStore.updateSession).mock.calls.at(-1)?.[0].projectImportPending).toBe(true);
+    });
+
     it('should refuse re-adopt and prompt 断开 when ds.adoptedFrom is already set', async () => {
       const ds = makeDaemonSession({
         adoptedFrom: {

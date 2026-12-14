@@ -2,6 +2,7 @@ import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import type { CliId } from '../adapters/cli/types.js';
+import type { BackendType } from '../adapters/backend/types.js';
 import { botHomePath } from '../adapters/cli/read-isolation.js';
 import { assistantUserHome, isValidAssistantOpenId } from '../core/assistant-mode.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
@@ -42,22 +43,39 @@ import { botInjectedEnv, buildSessionChildEnv } from '../core/env-policy.js';
 /** Kimi path hits are re-validated after this long (see the `kimi` case). */
 const KIMI_PATH_HIT_TTL_MS = 30_000;
 
+/** The subset of a persisted session `sessionCliEnv` needs. Callers that already
+ *  hold the authoritative row (the daemon composing an IPC projection) pass it
+ *  instead of forcing a second store lookup that can miss in another process. */
+export interface SessionCliEnvFacts {
+  adoptedFrom?: unknown;
+  cliLaunchSnapshot?: unknown;
+  cliInstanceBinding?: unknown;
+  backendType?: BackendType;
+  projectImportSource?: string;
+}
+
 /** The env a session's CLI launch uses to resolve its data/config dir
  *  (AtomCode `--data-dir`, Qoder `QODER_CONFIG_DIR`). A `/cli` selection (or
  *  native instance binding) skips the bot's env.set, while removals still
  *  apply. With no persisted launch facts, retain the bot-level one-shot
  *  fallback used by model probes and orphaned/legacy session lookups. */
-export function sessionCliEnv(sessionId: string, larkAppId?: string): NodeJS.ProcessEnv {
+export function sessionCliEnv(
+  sessionId: string,
+  larkAppId?: string,
+  preloaded?: SessionCliEnvFacts,
+): NodeJS.ProcessEnv {
   if (!larkAppId) return process.env;
   try {
     const bot = getBot(larkAppId).config;
-    let session;
-    try { session = getSession(sessionId); } catch { return botOneShotEnv(process.env, bot); }
+    let session: SessionCliEnvFacts | undefined = preloaded;
+    if (!session) {
+      try { session = getSession(sessionId); } catch { return botOneShotEnv(process.env, bot); }
+    }
     if (!session) return botOneShotEnv(process.env, bot);
     // Adopted processes were not launched with this bot/global overlay. Use the
     // daemon's inherited profile as the conservative fallback, never a profile
     // configured for a different, bot-managed child.
-    if (session.adoptedFrom) return process.env;
+    if (session.adoptedFrom && session.projectImportSource !== 'resume_import') return process.env;
     const resolved = resolveSessionEnv({
       bot,
       backendType: session.backendType ?? bot.backendType ?? 'pty',
@@ -72,10 +90,47 @@ export function sessionCliEnv(sessionId: string, larkAppId?: string): NodeJS.Pro
 
 /** The TRAE root used by this session's CLI child. Compose the same launch-
  *  aware environment as the other native transcript readers, then preserve its
- *  HOME fallback as well as an explicit TRAE_HOME override. */
-export function sessionTraexHome(sessionId: string, larkAppId?: string, workingDir?: string): string {
-  const home = resolveTraexChildHome({ baseEnv: sessionCliEnv(sessionId, larkAppId) });
+ *  HOME fallback as well as an explicit TRAE_HOME override.
+ *
+ *  Callers that already hold authoritative session facts can pass them via
+ *  `session` (daemon IPC projection) or at least `adopted` (a structural
+ *  adoptedFrom flag). An adopted process was not launched with this bot's child
+ *  overlay, and re-deriving adoption/skipBotSet from a second `getSession`
+ *  lookup can miss (sandboxed/non-owning CLI, unreadable store) and then wrongly
+ *  fall back to the bot one-shot env. */
+export function sessionTraexHome(
+  sessionId: string,
+  larkAppId?: string,
+  workingDir?: string,
+  opts?: { adopted?: boolean; session?: SessionCliEnvFacts },
+): string {
+  const baseEnv = opts?.adopted
+    ? process.env
+    : opts?.session
+      ? sessionCliEnv(sessionId, larkAppId, opts.session)
+      : sessionCliEnv(sessionId, larkAppId);
+  const home = resolveTraexChildHome({ baseEnv });
   return isAbsolute(home) ? home : resolve(workingDir ?? process.cwd(), home);
+}
+
+/** TraeX root for a worker generation from its spawn/restart env pieces (the
+ *  init message's composed `env`/`envUnset` + policy), composed exactly like
+ *  the worker pins the CLI child. The live daemon session holds this snapshot
+ *  in `ds.initConfig` (mirrored on live /restart), so the Active composer can
+ *  resolve the generation's home without re-reading mutable current bot
+ *  config and without a durable pre-spawn write. */
+export function traexHomeFromSpawn(input: {
+  env?: Record<string, string>;
+  envUnset?: readonly string[];
+  envPolicy?: import('../core/env-policy.js').EnvPolicy;
+  cwd?: string;
+}): string {
+  const spawnChildEnv = {
+    ...buildSessionChildEnv(process.env, input.envPolicy, input.envUnset),
+    ...botInjectedEnv(input.env ?? {}, input.envPolicy),
+  };
+  const home = resolveTraexChildHome({ baseEnv: spawnChildEnv });
+  return isAbsolute(home) ? home : resolve(input.cwd ?? process.cwd(), home);
 }
 
 export type TranscriptKind = 'claude' | 'codex' | 'coco' | 'cursor' | 'traex' | 'pi' | 'grok' | 'kimi' | 'antigravity' | 'minimax' | 'atomcode' | 'qoder-jsonl';

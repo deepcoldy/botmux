@@ -326,6 +326,14 @@ export interface DaemonSession {
    *  across parked prompt_ready recovery; only an untouched receipt may restore
    *  the previous state. A worker exit/refork makes this generation stale. */
   inPlaceRestartTurnTerminalPending?: { workerGeneration: number | undefined; attemptId: string };
+  /** Last confirmed TraeX home of the running CLI generation (memory-only,
+   *  never persisted). Updated only on confirmed spawn (`ready`) or correlated
+   *  `restart_result: succeeded`, never optimistically on restart IPC send. */
+  confirmedTraeHome?: string;
+  /** True when this live worker reattached to a pre-existing persistent CLI
+   *  without a prior confirmed home or worker attestation, so optimistic
+   *  `initConfig` env must not be projected as the surviving CLI's TRAE_HOME. */
+  persistentReattachUnconfirmedTraeHome?: boolean;
   /**
    * Unprovable launcher-env keys this worker generation was ever HANDED, kept as
    * a monotonically growing set for the life of the generation.
@@ -683,7 +691,7 @@ export interface DaemonSession {
   lastThinkingUpdate?: { entries: CotEntry[]; turnId: string; dispatchAttempt?: number; workerGeneration?: number };
   /** Ephemeral native gateway projection; never promotes an old worker/turn snapshot. */
   lastNativeGatewayGoal?: { goal: import('../services/native-goal-state.js').NativeGoalState | null; turnId: string; dispatchAttempt?: number; workerGeneration: number };
-  /** Bounded per-turn admission times for optional reply timing; not restored or guessed. */
+  /** Bounded per-turn admission times for reply timing and Codex task progress. */
   turnReceivedAtMs?: Map<string, number>;
   /** Native write observations, scoped to the worker generation and exact attempt. */
   replyExecutionStarts?: Map<string, {
