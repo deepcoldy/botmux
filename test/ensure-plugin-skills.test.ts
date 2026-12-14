@@ -21,13 +21,20 @@ describe('ensurePluginSkills', () => {
   });
 
   it('每个内置 skill 写到 skills/<name>/SKILL.md，send 使用稳定会话加载器', () => {
-    ensurePluginSkills('claude-code', dir);
-    for (const skill of BUILTIN_SKILLS) {
-      const skillFile = join(dir, 'skills', skill.name, 'SKILL.md');
-      expect(existsSync(skillFile)).toBe(true);
-      expect(readFileSync(skillFile, 'utf-8')).toBe(
-        skill.name === 'botmux-send' ? SEND_SKILL_SESSION_LOADER : skill.content,
-      );
+    // botmux-orchestrate is multi-topic gated and now defaults off; this test
+    // pins the full builtin set, so opt the feature in for the fixture.
+    process.env.BOTMUX_MULTI_TOPIC_ENABLED = 'true';
+    try {
+      ensurePluginSkills('claude-code', dir);
+      for (const skill of BUILTIN_SKILLS) {
+        const skillFile = join(dir, 'skills', skill.name, 'SKILL.md');
+        expect(existsSync(skillFile)).toBe(true);
+        expect(readFileSync(skillFile, 'utf-8')).toBe(
+          skill.name === 'botmux-send' ? SEND_SKILL_SESSION_LOADER : skill.content,
+        );
+      }
+    } finally {
+      delete process.env.BOTMUX_MULTI_TOPIC_ENABLED;
     }
   });
 
@@ -52,10 +59,15 @@ describe('ensurePluginSkills', () => {
   });
 
   it('supports pi cliId and installs builtin skills into skills/<name>/SKILL.md', () => {
-    ensurePluginSkills('pi', dir);
-    for (const skill of BUILTIN_SKILLS) {
-      const skillFile = join(dir, 'skills', skill.name, 'SKILL.md');
-      expect(existsSync(skillFile)).toBe(true);
+    process.env.BOTMUX_MULTI_TOPIC_ENABLED = 'true';
+    try {
+      ensurePluginSkills('pi', dir);
+      for (const skill of BUILTIN_SKILLS) {
+        const skillFile = join(dir, 'skills', skill.name, 'SKILL.md');
+        expect(existsSync(skillFile)).toBe(true);
+      }
+    } finally {
+      delete process.env.BOTMUX_MULTI_TOPIC_ENABLED;
     }
   });
 });

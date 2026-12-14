@@ -87,7 +87,7 @@ function labelFragmentFor(field: string): string {
   switch (field) {
     case 'modelQueueNotify': return t('settings.modelQueueNotify', undefined, 'zh');
     case 'publicReadOnly': return '公开只读模式';
-    case 'openTerminalInFeishu': return '飞书内打开 Web 终端';
+    case 'openTerminalInFeishu': return t('settings.openTerminalInFeishu', undefined, 'zh');
     case 'enableLocalCliOpen': return '启用本机 CLI 直开';
     case 'autoUpdate': return '每日自动更新';
     case 'autoRestart': return '更新后自动重启';
