@@ -90,6 +90,31 @@ describe('hosted credential leak detector', () => {
     },
   );
 
+  it.each([
+    ['short underscore token', 'hbt_x'],
+    ['short hyphen token', 'hbt-old'],
+    ['bare marker', 'hbt'],
+  ])('catches the short token %s even without the long contract suffix', (_label, token) => {
+    // normalizeHostedCredential only requires a non-empty whitespace-free value;
+    // the old raw substring assertion caught these too. The detector must not
+    // regress to a minimum-length / anchored token shape.
+    expect(findHostedCredentialLeaks({ note: token })).toEqual([
+      { path: '$.note', kind: 'credential-value' },
+    ]);
+  });
+
+  it('catches an hbt token embedded inside surrounding error/debug text', () => {
+    const text = `prefix hbt_hosted_contract_${'a'.repeat(40)} suffix`;
+    expect(findHostedCredentialLeaks({ error: text })).toEqual([
+      { path: '$.error', kind: 'credential-value' },
+    ]);
+  });
+
+  it('still tolerates a collision id embedded inside an ordinary message', () => {
+    const message = 'job bot_5pq6t1bohbt_mxmfxz9l finished';
+    expect(findHostedCredentialLeaks({ message })).toEqual([]);
+  });
+
   it('reports array indices in leak paths without duplicating the key value', () => {
     expect(findHostedCredentialLeaks([{ ok: true }, { hbt: 'hbt_x' }])).toEqual([
       { path: '$[1].hbt', kind: 'credential-key' },
@@ -98,7 +123,7 @@ describe('hosted credential leak detector', () => {
 
   it('stays clean across many ids generated with the production id shape', () => {
     // 生产 ID 形如 `bot_${base36 随机段}_${base36 时间段}`（bot-onboarding.ts）。
-    // 无论随机段是否恰好含 hbt，锚定整值的检测都不应误伤完整 ID。
+    // 无论随机段是否恰好含 hbt，形状豁免都不应误伤完整 ID。
     for (let i = 0; i < 2000; i += 1) {
       const id = `bot_${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`;
       expect(findHostedCredentialLeaks({ id })).toEqual([]);

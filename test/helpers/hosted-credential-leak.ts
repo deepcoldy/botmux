@@ -6,10 +6,17 @@
  * the private `*.onboarding-pending.json` recovery draft.
  *
  * A raw `JSON.stringify(value).not.toContain('hbt')` assertion is unsound here:
- * job ids are random base36 strings (`bot_<rand>_<time>`) and can contain the
- * literal `hbt` by chance, e.g. `bot_5pq6t1bohbt_mxmfxz9l` (issue #5218).
- * Walking the parsed structure separates the credential field/value from random
- * identifiers.
+ * job ids are random base36 strings (`bot_<rand>_<time>`, and the permission
+ * recovery variant `botperm_<rand>_<time>`) and can contain the literal `hbt`
+ * by chance, e.g. `bot_5pq6t1bohbt_mxmfxz9l` (issue #5218). Walking the parsed
+ * structure separates the credential field/value from random identifiers.
+ *
+ * Detection deliberately keeps the original broad marker coverage for values:
+ * a hosted token may be short (`hbt_x`), hyphenated (`hbt-old`) or embedded
+ * inside error/debug text, and `normalizeHostedCredential` imposes no length or
+ * anchor constraint beyond non-empty and whitespace-free. The only strings
+ * allowed to carry the marker without being a leak are the exact generated job
+ * id shapes, whose random segments are the sole known source of chance `hbt`.
  */
 
 export interface HostedCredentialLeak {
@@ -22,21 +29,25 @@ export interface HostedCredentialLeak {
 const HOSTED_CREDENTIAL_KEYS = new Set(['hbt']);
 
 /**
- * Standalone hosted token values use the platform/contract convention
- * `hbt_…` (e.g. `hbt_hosted_contract_…`) or fixture canaries such as
- * `hbt-dashboard`. The value must be anchored so a whole random bot id
- * (`bot_5pq6t1bohbt_mxmfxz9l`) never matches — those start with `bot_`.
- * A separator plus at least four body characters keeps this from matching a
- * bare three-letter identifier while still catching every `hbt-*` / `hbt_*`
- * canary used by the suite.
+ * Exact shapes of the generated onboarding identifiers, mirrored from the
+ * producers:
+ * - `bot_<base36 random>_<base36 clock>` in `BotOnboardingManager.start()`
+ * - `botperm_<base36 random>_<base36 clock>` in permission recovery start
+ *
+ * Global so the marker can be neutralized even when an id is embedded inside
+ * a longer message string. A real hosted token never starts with `bot`/`botperm`.
  */
-const HOSTED_TOKEN_VALUE_RE = /^hbt(?:[-_][A-Za-z0-9][A-Za-z0-9_-]{3,})?$/;
+const RANDOM_JOB_ID_RE = /bot(?:perm)?_[0-9a-z]+_[0-9a-z]+/g;
+
+function containsHostedMarker(value: string): boolean {
+  return value.replace(RANDOM_JOB_ID_RE, '').includes('hbt');
+}
 
 export function findHostedCredentialLeaks(value: unknown, path = '$'): HostedCredentialLeak[] {
   const leaks: HostedCredentialLeak[] = [];
 
   if (typeof value === 'string') {
-    if (HOSTED_TOKEN_VALUE_RE.test(value)) {
+    if (containsHostedMarker(value)) {
       leaks.push({ path, kind: 'credential-value' });
     }
     return leaks;
