@@ -38,7 +38,7 @@ import { InternalTaskInboxStore } from './core/internal-task-inbox-store.js';
 import { installCredentialRecovery } from './core/credential-recovery.js';
 import { computeCodexAppSteerable } from './utils/codex-app-steerable.js';
 import { dutyStreamingCardSuppressed, isDutyTurn } from './utils/duty-turn.js';
-import { settleGroupJoinStatus } from './core/group-join-status-card.js';
+import { settleGroupJoinStatusForTerminal } from './core/group-join-status-card.js';
 import { recentRepoChoices } from './core/recent-repo-choices.js';
 import { freezeBytedcliHostLayout } from './core/bytedcli-host-layout.js';
 import { resolveAskDeliveryRoute } from './core/native-gateway-ask-dispatch.js';
@@ -40594,9 +40594,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       workflowMainWake.onInputAccepted(ds.session.sessionId, turnId);
     },
     async onTurnTerminal(ds, terminal, context) {
-      if (ds.session.workerGeneration === context.workerGeneration) {
-        void settleGroupJoinStatus(ds, terminal.turnId, terminal.status === 'completed' ? 'completed' : 'incomplete');
-      }
+      settleGroupJoinStatusForTerminal(ds, terminal.turnId, terminal.status, context.workerGeneration);
       workflowMainWake.onTurnEnded(ds.session.sessionId, terminal.turnId);
       if((ds.session as sessionStore.InternalTaskSession).internalTask && ds.workerGeneration===context.workerGeneration&&isInternalWorkerNativeStopProof(terminal))notifyInternalWorkerSlotStopped(ds.larkAppId,ds.session.sessionId,terminal.turnId,context.workerGeneration,'native_terminal');
       const internalParentDeliveryPending = new InternalParentWaitStore(config.session.dataDir).ownsDelivery({

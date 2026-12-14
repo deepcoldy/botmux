@@ -62,6 +62,17 @@ export function publishGroupJoinStatus(ds: DaemonSession, turnId: string | undef
   });
 }
 
+export function settleGroupJoinStatusForTerminal(
+  ds: DaemonSession,
+  turnId: string | undefined,
+  terminalStatus: string | undefined,
+  workerGeneration: number | undefined,
+): void {
+  // A stale generation's terminal must not downgrade a newer worker's card.
+  if (ds.session.workerGeneration !== workerGeneration) return;
+  void settleGroupJoinStatus(ds, turnId, terminalStatus === 'completed' ? 'completed' : 'incomplete');
+}
+
 export async function settleGroupJoinStatus(
   ds: DaemonSession,
   turnId: string | undefined,

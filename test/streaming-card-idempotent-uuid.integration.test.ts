@@ -45,7 +45,7 @@ import {
   setActiveSessionsRegistry,
   streamingCardDisabled,
 } from '../src/core/worker-pool.js';
-import { publishGroupJoinStatus, settleGroupJoinStatus } from '../src/core/group-join-status-card.js';
+import { publishGroupJoinStatus, settleGroupJoinStatus, settleGroupJoinStatusForTerminal } from '../src/core/group-join-status-card.js';
 import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { reconcileResumedStreamingCard } from '../src/core/resume-streaming-card.js';
 import { getBot, registerBot } from '../src/bot-registry.js';
@@ -572,6 +572,38 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     expect(sim.patches).toEqual([{ messageId: sim.liveMessages()[0].messageId, content: expect.stringMatching(/未完成|Incomplete/) }]);
     await settleGroupJoinStatus(ds, turnId, 'completed');
     expect(sim.patches).toHaveLength(1);
+  });
+
+  it('terminal gate settles the join card only for the current generation and maps non-completed to incomplete', async () => {
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const turnId = 'join_terminal_gate';
+    ds.session.workerGeneration = 1;
+    ds.groupJoinStatusCard = { turnId };
+    publishGroupJoinStatus(ds, turnId);
+    await vi.waitFor(() => expect(sim.liveMessages()).toHaveLength(1));
+    const messageId = sim.liveMessages()[0]!.messageId;
+
+    // A stale worker generation must not settle the card.
+    settleGroupJoinStatusForTerminal(ds, turnId, 'completed', 0);
+    await flush(4);
+    expect(sim.patches).toHaveLength(0);
+
+    // Current generation + completed -> green completion patch.
+    settleGroupJoinStatusForTerminal(ds, turnId, 'completed', 1);
+    await vi.waitFor(() => expect(sim.patches).toHaveLength(1));
+    expect(sim.patches[0]).toMatchObject({ messageId, content: expect.stringMatching(/已完成|Completed/) });
+
+    // A fresh unsettled card on the current generation maps failure to grey.
+    const ds2 = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const turnId2 = 'join_terminal_gate_failed';
+    ds2.session.workerGeneration = 3;
+    ds2.groupJoinStatusCard = { turnId: turnId2 };
+    publishGroupJoinStatus(ds2, turnId2);
+    await vi.waitFor(() => expect(sim.liveMessages()).toHaveLength(2));
+    const messageId2 = sim.liveMessages()[1]!.messageId;
+    settleGroupJoinStatusForTerminal(ds2, turnId2, 'failed', 3);
+    await vi.waitFor(() => expect(sim.patches).toHaveLength(2));
+    expect(sim.patches[1]).toMatchObject({ messageId: messageId2, content: expect.stringMatching(/未完成|Incomplete/) });
   });
 
   it('reuses one per-turn uuid and card_nonce across postTurnStartingCard and 3 screen_update retries under HTTP 500 code=2200, reconciles stale body via PATCH, and rotates/recalls on next turn', async () => {
