@@ -434,15 +434,25 @@ export async function fetchTenantAccessToken(
   // single-flight key for a later recovery exchange.
   let flightTimer: ReturnType<typeof setTimeout> | undefined;
   let flightSignal: AbortSignal | undefined = signal;
+  let flightDeadline: Promise<never> | undefined;
   if (cacheKey) {
     const flightController = new AbortController();
     const flightTimeoutMs = typeof options.flightTimeoutMs === 'number'
       && Number.isFinite(options.flightTimeoutMs) && options.flightTimeoutMs > 0
       ? Math.floor(options.flightTimeoutMs)
       : TAT_SHARED_FLIGHT_TIMEOUT_MS;
-    flightTimer = setTimeout(() => flightController.abort(new Error('tenant token flight deadline exceeded')), flightTimeoutMs);
-    flightTimer.unref?.();
     flightSignal = flightController.signal;
+    // The deadline must settle the SHARED flight even when the underlying work
+    // ignores AbortSignal and never settles. It also fences the generation so the
+    // abandoned execute() cannot populate the cache when it finishes late.
+    flightDeadline = new Promise<never>((_resolve, reject) => {
+      flightTimer = setTimeout(() => {
+        bumpTatKeyGeneration(cacheKey);
+        flightController.abort(new Error('tenant token flight deadline exceeded'));
+        reject(new Error('tenant token flight deadline exceeded'));
+      }, flightTimeoutMs);
+      flightTimer.unref?.();
+    });
   }
 
   const execute = async (): Promise<TenantAccessTokenResult> => {
@@ -479,11 +489,13 @@ export async function fetchTenantAccessToken(
         && (!cacheKey || (tatKeyGenerations.get(cacheKey) ?? 0) === startKeyGen);
       // Only cache when the endpoint gave a trustworthy positive lifetime; an
       // invalid/zero/missing expires_in must not be fabricated into a 2h entry.
-      if (cacheKey && notInvalidated && typeof attempt.expiresIn === 'number') {
+      if (cacheKey && notInvalidated && typeof attempt.expiresIn === 'number' && Number.isFinite(attempt.expiresIn)) {
         const expiresAtMs = fetchStartedAt + attempt.expiresIn * 1000;
         const commitNow = now();
         const refreshAtMs = computeProactiveRefreshAtMs(expiresAtMs, fetchStartedAt, commitNow);
-        if (refreshAtMs > commitNow) {
+        // A huge seconds value (e.g. "1e308") makes the *1000 conversion Infinity;
+        // such a lifetime is not representable and must never create an eternal cache.
+        if (Number.isFinite(expiresAtMs) && Number.isFinite(refreshAtMs) && refreshAtMs > commitNow) {
           tatCache.set(cacheKey, {
             token: attempt.token,
             expiresIn: attempt.expiresIn,
@@ -520,7 +532,12 @@ export async function fetchTenantAccessToken(
   if (!cacheKey) return execute();
 
   trackTatKey(options.appId, cacheKey);
-  const flight = execute();
+  const executePromise = execute();
+  // The stored single-flight must settle at the deadline even if execute() hangs
+  // on a transport that ignores AbortSignal; otherwise the key stays occupied and
+  // every later caller joins the same forever-pending promise. The orphaned
+  // execute() is fenced by the generation bump performed in the deadline timer.
+  const flight = flightDeadline ? Promise.race([executePromise, flightDeadline]) : executePromise;
   tatInFlight.set(cacheKey, flight);
   // Attach rejection handlers to BOTH the original flight and the cleanup
   // derived promise: `flight.finally(cleanup)` returns a fresh rejected promise

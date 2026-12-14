@@ -845,32 +845,50 @@ describe('P2 review fixes: redirect hardening, flight deadline, rejection handli
     expect(secretFetch.mock.calls[0]?.[1]?.redirect).toBeUndefined();
   });
 
-  it('releases a hung shared flight via its own deadline so a later call recovers', async () => {
+  it('releases a hung shared flight at its deadline even when fetch ignores abort, and fences late writes', async () => {
     spawnMock.mockImplementation(() => makeChild(JSON.stringify({ value: 'hung-assertion', expiresIn: 600 })));
     const cfg = { command: '/usr/bin/signer', oauthBaseUrl: 'http://127.0.0.1:9' };
     let recoveryCalls = 0;
-    // Mirrors real fetch: aborting the signal rejects the pending request.
-    const hungFetch = (_url: string, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
-      init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
-    });
+    // The original defect shape: a transport that never settles and ignores the
+    // AbortSignal entirely. Only racing the stored flight with the deadline can
+    // release the single-flight key in this case.
+    let resolveHung!: (response: Response) => void;
+    const hungFetch = vi.fn(() => new Promise<Response>(resolve => { resolveHung = resolve; }));
     const okFetch = vi.fn(async () => {
       recoveryCalls += 1;
       return new Response(JSON.stringify({ access_token: 'recovered-tat', expires_in: 7200 }), { status: 200 });
     });
     const { fetchTenantAccessToken } = await import('../src/im/lark/lark-auth.js');
 
-    const p1 = fetchTenantAccessToken({ appId: 'cli_hung_p2', clientAssertion: cfg, timeoutMs: 30, flightTimeoutMs: 50, fetchFn: hungFetch as unknown as typeof fetch });
-    const p2 = fetchTenantAccessToken({ appId: 'cli_hung_p2', clientAssertion: cfg, timeoutMs: 30, flightTimeoutMs: 50, fetchFn: hungFetch as unknown as typeof fetch });
+    const p1 = fetchTenantAccessToken({ appId: 'cli_hung_p2', clientAssertion: cfg, timeoutMs: 20, flightTimeoutMs: 50, fetchFn: hungFetch as unknown as typeof fetch });
+    const p2 = fetchTenantAccessToken({ appId: 'cli_hung_p2', clientAssertion: cfg, timeoutMs: 20, flightTimeoutMs: 50, fetchFn: hungFetch as unknown as typeof fetch });
+    // A waiter that joined the shared flight with a LONG caller timeout must be
+    // released by the flight deadline itself, not wait for its own 5s timeout.
+    const longWaiterStartedAt = Date.now();
+    const p3 = fetchTenantAccessToken({ appId: 'cli_hung_p2', clientAssertion: cfg, timeoutMs: 5_000, flightTimeoutMs: 50, fetchFn: hungFetch as unknown as typeof fetch });
     await expect(p1).rejects.toThrow();
     await expect(p2).rejects.toThrow();
+    const longWaiterError = await p3.catch((error: unknown) => error);
+    expect(Date.now() - longWaiterStartedAt).toBeLessThan(1_000);
+    expect((longWaiterError as Error)?.message).toMatch(/deadline|aborted|timeout/i);
 
-    // Wait for the flight deadline to settle and the single-flight key to clear.
-    await new Promise(resolve => setTimeout(resolve, 140));
+    // Wait for the flight deadline to race-settle and clear the key.
+    await new Promise(resolve => setTimeout(resolve, 130));
     const recovered = await fetchTenantAccessToken({
       appId: 'cli_hung_p2', clientAssertion: cfg, timeoutMs: 2000, fetchFn: okFetch as unknown as typeof fetch,
     });
     expect(recovered.ok).toBe(true);
     expect(recovered.token).toBe('recovered-tat');
+    expect(recoveryCalls).toBe(1);
+
+    // The abandoned work finally settles late with a stale token; the deadline
+    // generation fence must prevent it from overwriting the recovered cache.
+    resolveHung(new Response(JSON.stringify({ access_token: 'stale-late-tat', expires_in: 7200 }), { status: 200 }));
+    await new Promise(resolve => setTimeout(resolve, 40));
+    const again = await fetchTenantAccessToken({
+      appId: 'cli_hung_p2', clientAssertion: cfg, timeoutMs: 2000, fetchFn: okFetch as unknown as typeof fetch,
+    });
+    expect(again.token).toBe('recovered-tat');
     expect(recoveryCalls).toBe(1);
   });
 
@@ -928,5 +946,19 @@ describe('P2 review fixes: redirect hardening, flight deadline, rejection handli
     expect(z1.expiresIn).toBe(0);
     await fetchTenantAccessToken({ appId: 'cli_exp_zero_p2', clientAssertion: cfg, now: () => nowMs, fetchFn: zeroFetch as unknown as typeof fetch });
     expect(zeroCalls).toBe(2);
+
+    // A finite-but-astronomical seconds value overflows *1000 to Infinity and
+    // must not create an eternal cache entry.
+    let overflowCalls = 0;
+    const overflowFetch = vi.fn(async () => {
+      overflowCalls += 1;
+      return new Response(JSON.stringify({ access_token: 'huge-token', expires_in: '1e308' }), { status: 200 });
+    });
+    const o1 = await fetchTenantAccessToken({ appId: 'cli_exp_overflow_p2', clientAssertion: cfg, now: () => nowMs, fetchFn: overflowFetch as unknown as typeof fetch });
+    expect(Number.isFinite(o1.expiresIn)).toBe(true);
+    const o2 = await fetchTenantAccessToken({ appId: 'cli_exp_overflow_p2', clientAssertion: cfg, now: () => nowMs, fetchFn: overflowFetch as unknown as typeof fetch });
+    expect(o2.token).toBe('huge-token');
+    expect(overflowCalls).toBe(2);
+    expect(Number.isFinite(o2.expiresIn)).toBe(true);
   });
 });
