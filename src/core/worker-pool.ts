@@ -25,7 +25,7 @@ import {
   claimExecutionCapacityQueueNotice, finishExecutionCapacityQueueNotice, executionCapacityTrustedCaller, type CapacityRequest,
   executionCapacityRecoveryReceipt, refreshExecutionCapacityCloseReceipt, beginExecutionCapacityRecovery, bindExecutionCapacityWorker, assertExecutionCapacityDispatch, type ExecutionCapacityRecoveryReceipt,
 } from '../services/execution-capacity.js';
-import { guidanceQueueSnapshot } from '../utils/duty-steering.js';
+import { guidanceQueueSnapshot, isHistoryInput } from '../utils/duty-steering.js';
 import { prepareExecutionCapacityObservation, reconcileExecutionCapacityObserverWorkerLoss, assertExecutionCapacityObservation, confirmExecutionCapacityObservation, commitExecutionCapacityObservationAliases,
   type ExecutionCapacityObservationReceipt } from '../services/execution-capacity-observer.js';
 import { recordSessionTurnReplies } from '../services/session-turns.js';
@@ -19251,6 +19251,11 @@ async function closeSessionBody(
     // those continuations from re-forking the closed session after its await.
     ds.session.status = 'closed';
     ds.session.closedAt ??= new Date().toISOString();
+    for (const turnId of ds.pendingWaitPromises?.keys() ?? []) {
+      if (!isHistoryInput(turnId)) continue;
+      try { rejectDutyWaiter(ds, turnId, new Error('Session closed')); }
+      catch (error) { logger.error(`[${tag(ds)}] Failed to settle private input on close: ${String(error)}`); }
+    }
     try { callbacks?.onSessionRetired?.(ds); }
     catch (error) { logger.warn(`[${tag(ds)}] retired-session callback failed: ${String(error)}`); }
     ds.session.crossPrincipalInterruptions = undefined;
@@ -23827,7 +23832,7 @@ function codexAppDeliveryMustFailClosed(
       : virtualDeliverySinkForChatId(ds.chatId) ?? 'lark');
   if (sink === 'suppressed') return true;
   if (sink === 'doc_comment') return !ds.docCommentTurns?.has(entry.turnId);
-  if (sink === 'http_wait') return !ds.pendingWaitPromises?.has(entry.turnId);
+  if (sink === 'http_wait') return !isHistoryInput(entry.turnId) && !ds.pendingWaitPromises?.has(entry.turnId);
   if (sink === 'http_async') return !ds.asyncTriggerResults?.has(entry.turnId);
   return false;
 }
@@ -32655,7 +32660,10 @@ function setupWorkerHandlers(
         const sink = record.sink;
         if (sink.kind === 'im') assertFrozenImDeliveryAllowed(ds, sink);
         if (sink.kind === 'http') {
-          if (sink.mode === 'wait' && !ds.pendingWaitPromises?.has(record.output.turnId) && !record.output.codexAppSettlement) return { status: 'captured', owner: 'expired_http_wait' };
+          if (sink.mode === 'wait' && !isHistoryInput(finalOutputPolicyTurnId(record.output))
+            && !ds.pendingWaitPromises?.has(record.output.turnId) && !record.output.codexAppSettlement) {
+            return { status: 'captured', owner: 'expired_http_wait' };
+          }
           if (sink.mode === 'async' && !ds.asyncTriggerResults?.has(record.output.turnId)) {
             const saved = asyncTriggerStore.lookupStrict(ds.session.sessionId, record.output.turnId);
             if ((!saved || saved.ownerLarkAppId !== ds.larkAppId) && !record.output.codexAppSettlement) throw new OutputDeliveryTerminalError('output_http_owner_unavailable');
@@ -39965,10 +39973,10 @@ function setupWorkerHandlers(
           const waitPromise = ds.pendingWaitPromises?.get(msg.turnId);
           if (waitPromise) {
             nonLarkFailureHandled = true;
-            rememberHttpTerminal(ds, msg.turnId);
             const failure = new Error(`${isClaudeProviderFailure ? 'Claude' : 'Worker'} turn failed: ${failureCode}`);
             if (waitPromise.reject) waitPromise.reject(failure);
             else waitPromise.resolve(`ERROR: ${failure.message}`);
+            rememberHttpTerminal(ds, msg.turnId);
             ds.pendingWaitPromises?.delete(msg.turnId);
             logger.info(
               `[${t}] Settled Wait Mode HTTP turn ${msg.turnId.substring(0, 8)} `
@@ -40167,9 +40175,9 @@ function setupWorkerHandlers(
           const waitPromise = ds.pendingWaitPromises?.get(msg.turnId);
           if (waitPromise) {
             nonLarkFailureHandled = true;
+            waitPromise.resolve('');
             rememberHttpTerminal(ds, msg.turnId);
             ds.pendingWaitPromises?.delete(msg.turnId);
-            waitPromise.resolve('');
             logger.info(
               `[${t}] Settled Wait Mode HTTP turn ${msg.turnId.substring(0, 8)} `
               + 'completed-empty (explicit final delivered over IM)',
@@ -40264,11 +40272,11 @@ function setupWorkerHandlers(
           const waitPromise = ds.pendingWaitPromises?.get(msg.turnId);
           if (waitPromise) {
             nonLarkFailureHandled = true;
-            rememberHttpTerminal(ds, msg.turnId);
-            ds.pendingWaitPromises?.delete(msg.turnId);
             const failure = new Error(`Worker turn failed: ${TURN_ENDED_UNOBSERVED}`);
             if (waitPromise.reject) waitPromise.reject(failure);
             else waitPromise.resolve(`ERROR: ${failure.message}`);
+            rememberHttpTerminal(ds, msg.turnId);
+            ds.pendingWaitPromises?.delete(msg.turnId);
             logger.info(
               `[${t}] Settled Wait Mode HTTP turn ${msg.turnId.substring(0, 8)} `
               + `failed (${TURN_ENDED_UNOBSERVED})`,
@@ -40418,9 +40426,9 @@ function setupWorkerHandlers(
           // request would hang to its timeout.
           const pendingWait = ds.pendingWaitPromises?.get(msg.turnId);
           if (pendingWait) {
-            ds.pendingWaitPromises?.delete(msg.turnId);
-            rememberHttpTerminal(ds, msg.turnId);
             pendingWait.resolve('');
+            rememberHttpTerminal(ds, msg.turnId);
+            ds.pendingWaitPromises?.delete(msg.turnId);
             logger.info(`[${t}] Settled Wait Mode HTTP turn ${msg.turnId.substring(0, 8)} completed-empty (nothing-to-send)`);
           }
           const pendingAsync = ds.asyncTriggerResults?.get(msg.turnId);
@@ -44263,10 +44271,17 @@ function deliverFinalOutput(
     if (failedWait || failedAsync) {
       let completedAlready = false;
       if (failedWait) {
-        ds.pendingWaitPromises?.delete(msg.turnId);
         const error = new Error(`Worker turn failed: ${failureCode}`);
-        if (failedWait.reject) failedWait.reject(error);
-        else failedWait.resolve(`ERROR: ${error.message}`);
+        try {
+          if (failedWait.reject) failedWait.reject(error);
+          else failedWait.resolve(`ERROR: ${error.message}`);
+        } catch (writeError) {
+          if (!isHistoryInput(msg.turnId)) throw writeError;
+          logger.error(`[${t}] Failed to persist private guidance failure: ${String(writeError)}`);
+          onComplete?.(false);
+          return;
+        }
+        ds.pendingWaitPromises?.delete(msg.turnId);
       }
       if (failedAsync) {
         const failedAt = Date.now();
@@ -44327,7 +44342,14 @@ function deliverFinalOutput(
     // input is still in the CLI queue. Rebind by the durable dispatchTurnId;
     // never turn this private final into an IM fallback.
     try {
-      recordLateGuidanceFinal(config.session.dataDir, ds.session, finalOutputPolicyTurnId(msg), msg.content);
+      const id = finalOutputPolicyTurnId(msg);
+      const persisted = msg.turnFailed && isHistoryInput(id)
+        ? recordLateGuidanceFailure(config.session.dataDir, ds.session, id)
+        : recordLateGuidanceFinal(config.session.dataDir, ds.session, id, msg.content);
+      if (isHistoryInput(id) && !persisted) {
+        onComplete?.(false);
+        return;
+      }
     } catch (error) {
       logger.error(`[${t}] Failed to persist late private guidance output: ${error instanceof Error ? error.message : String(error)}`);
       onComplete?.(false);
