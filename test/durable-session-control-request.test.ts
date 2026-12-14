@@ -308,4 +308,48 @@ describe('trusted-host durable Session control request', () => {
       wait: async () => undefined,
     })).rejects.toThrow();
   });
+
+  it('scans pages and rescues a canonical primary when the explicit key holds a residual shadow', async () => {
+    const shadowRecord: DurableSessionRecord = {
+      sessionKey: 'om_root::cli_test',
+      revision: 2,
+      updatedAt: 50,
+      value: {
+        version: 1,
+        type: 'botmux.session.shadow',
+        sessionId: 'session-1',
+        larkAppId: 'cli_test',
+        anchorId: 'om_root',
+        scope: 'thread',
+        status: 'active',
+      },
+    };
+    const canonicalClosed = record('closed', 9);
+    let reads = 0;
+    const listSessions = vi.fn(async () => ({
+      records: [canonicalClosed],
+      nextSessionKey: undefined,
+    }));
+    const enqueueInbox = vi.fn();
+    const store = {
+      readSession: vi.fn(async () => {
+        reads += 1;
+        return reads === 1 ? shadowRecord : canonicalClosed;
+      }),
+      listSessions,
+      enqueueInbox,
+    } as unknown as DurableCoordinationStore;
+
+    await expect(requestDurableSessionControl({
+      store,
+      request: {
+        larkAppId: 'cli_test',
+        sessionKey: 'om_root::cli_test',
+        sessionId: 'session-1',
+        action: 'close',
+      },
+    })).resolves.toEqual({ ok: true, outcome: 'closed', alreadyClosed: true });
+    expect(listSessions).toHaveBeenCalledOnce();
+    expect(enqueueInbox).not.toHaveBeenCalled();
+  });
 });
