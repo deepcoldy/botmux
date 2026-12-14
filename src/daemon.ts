@@ -1018,6 +1018,9 @@ import { releaseActiveIdentityTurn } from './core/active-identity-turns.js';
 import { noteInboundSenderUnionId, noteSenderUnionId } from './core/platform-credential-source.js';
 import { hostedTurnProvenance, rememberHostedTurnSource } from './core/hosted-turn-provenance.js';
 import { hostedIngressTurnSourceRef } from './im/lark/transport/hosted-connection.js';
+import { inspectHostedTurnProof } from './im/lark/hosted/turn-proof.js';
+import { acquireHostedScheduleTurn, HOSTED_SCHEDULE_FIRE_EVENT_TYPE, registerHostedSchedule, revokeHostedSchedule } from './platform/hosted-schedule-client.js';
+import { scheduledTaskRunAs } from './core/schedule-run-as.js';
 import { validateRoleLibraryPath } from './core/role-library.js';
 import { assertDispatchTaskApproved, confirmDispatchTask, deliverApprovedDispatchTask, deliverStickyDispatchWithUser, readTaskBinding, restoreDispatchTaskOwner } from './im/lark/dispatch-task-consent.js';
 import { dispatchConsentCardAvailable } from './im/lark/client.js';
@@ -5360,6 +5363,75 @@ function bindHostedTurnSource(ds: DaemonSession, turnId: string, sourceRef?: str
   }
 }
 
+/** A hosted Bot's scheduled run has no inbound event to carry the platform
+ *  TurnAuth. Each fire asks the platform for one from the task's registration
+ *  and binds it as the turn's source. `undefined`: the Bot is not hosted, or
+ *  its platform predates scheduled-task registration. */
+async function acquireScheduledHostedTurn(
+  ds: DaemonSession,
+  taskId: string,
+  turnId: string,
+  unionId: string,
+): Promise<'bound' | 'unregistered' | 'failed' | undefined> {
+  const transport = getBot(ds.larkAppId).config.larkTransport;
+  if (transport?.mode !== 'hosted') return undefined;
+  if (hostedTurnProvenance.boundSourceRefForTurn(ds.larkAppId, ds.session.sessionId, turnId)) return 'bound';
+  const result = await acquireHostedScheduleTurn(
+    { appId: ds.larkAppId, scheduleId: taskId, fireId: turnId, unionId },
+    { platformUrl: transport.platformUrl },
+  );
+  if (!result.ok) {
+    if (result.reason === 'not_deployed') return undefined;
+    if (result.reason === 'unregistered') return 'unregistered';
+    logger.warn(`[schedule-hosted] task=${taskId} turn source unavailable: ${result.reason === 'failed' ? result.detail : result.reason}`);
+    return 'failed';
+  }
+  try {
+    const sourceRef = hostedTurnProvenance.capture({
+      appId: ds.larkAppId,
+      eventId: turnId,
+      eventType: HOSTED_SCHEDULE_FIRE_EVENT_TYPE,
+      generation: inspectHostedTurnProof(result.turnProof).claims.hostedGeneration,
+      turnProof: result.turnProof,
+      turnGrantId: result.turnGrantId,
+      grantExpiresAtMs: result.expiresAt,
+    });
+    bindHostedTurnSource(ds, turnId, sourceRef);
+    if (hostedTurnProvenance.boundSourceRefForTurn(ds.larkAppId, ds.session.sessionId, turnId) === sourceRef) return 'bound';
+    logger.warn(`[schedule-hosted] task=${taskId} turn source could not be bound`);
+  } catch (error) {
+    logger.warn(`[schedule-hosted] task=${taskId} turn source rejected: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return 'failed';
+}
+
+/** Registers `task` on the platform to run as `unionId`, who must be the person
+ *  of the live interaction `sourceRef`. `not_required` means a direct Bot or a
+ *  platform that predates scheduled-task registration. */
+async function registerHostedScheduleFor(
+  appId: string,
+  task: import('./types.js').ScheduledTask,
+  unionId: string,
+  sourceRef: string | undefined,
+  timeoutMs?: number,
+): Promise<'registered' | 'not_required' | 'failed'> {
+  const transport = getBot(appId).config.larkTransport;
+  if (transport?.mode !== 'hosted') return 'not_required';
+  const source = sourceRef ? hostedTurnProvenance.sourceGrant(sourceRef) : null;
+  if (!source) {
+    logger.warn(`[schedule-hosted] task=${task.id} not registered: no platform turn for this interaction`);
+    return 'failed';
+  }
+  const result = await registerHostedSchedule(
+    { appId, scheduleId: task.id, name: task.name, unionId, ...source },
+    { platformUrl: transport.platformUrl, ...(timeoutMs ? { timeoutMs } : {}) },
+  );
+  if (result.ok) return 'registered';
+  if (result.reason === 'not_deployed') return 'not_required';
+  logger.warn(`[schedule-hosted] task=${task.id} not registered: ${result.reason === 'failed' ? result.detail : result.reason}`);
+  return 'failed';
+}
+
 function prepareTurnCliIdentity(ds: DaemonSession, turnId: string): Promise<void> | undefined {
   if (parseScheduledTurnId(turnId)) {
     prepareScheduledRecoveryRun(ds.session, turnId, {
@@ -5807,7 +5879,10 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
   // authority recorded it with the creator or the claim.
   if (identity.ok) {
     noteSenderUnionId(ds.larkAppId, identity.openId, identity.unionId);
-    noteScheduledIdentityRestored(ds, task, turnId, identity);
+    const hosted = await acquireScheduledHostedTurn(ds, taskId, turnId, identity.unionId);
+    if (hosted === 'unregistered' && !isTalkerScheduledTask(task)) {
+      noteScheduledIdentityGap(ds, task, turnId, { ok: false, reason: 'hosted_unregistered', lapsedOpenId: identity.openId });
+    } else if (hosted !== 'failed') noteScheduledIdentityRestored(ds, task, turnId, identity);
   } else noteScheduledIdentityGap(ds, task, turnId, identity);
   const outcomes = await publishTurnCliIdentity({
     currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
@@ -5879,11 +5954,13 @@ const scheduleIdentityClaims = createScheduleIdentityClaims({
   getAuthority: (appId, taskId) => scheduleAuthorityForClaims().getRecord(appId, taskId),
   getCard: (appId, taskId) => scheduleAuthorityForClaims().getClaimCard(appId, taskId),
   putCard: record => scheduleAuthorityForClaims().putClaimCard(record),
-  claimRunAs: (appId, taskId, claim, expectedClaimedAt) =>
-    scheduler.claimTaskRunAs(taskId, appId, claim, expectedClaimedAt),
+  claimRunAs: (appId, taskId, claim, expectedClaimedAt, expectedFingerprint) =>
+    scheduler.claimTaskRunAs(taskId, appId, claim, expectedClaimedAt, expectedFingerprint),
   // Same entry as `/schedule run`. This daemon only receives callbacks for its
   // own app, whose tasks are the ones its scheduler owns.
-  runTaskNow: (_appId, taskId) => scheduler.runTaskNow(taskId),
+  runTaskNow: (_appId, taskId, expectedFingerprint) => scheduler.runTaskNow(taskId, expectedFingerprint),
+  // Answers inside the card callback's ACK budget; a slower platform reads as a failed registration.
+  registerHostedSchedule: (appId, task, unionId, sourceRef) => registerHostedScheduleFor(appId, task, unionId, sourceRef, 1_500),
   canOperate: (appId, chatId, openId, unionId) => canOperate(appId, chatId, openId, unionId),
   resolveOperator: (data, appId) => resolveCardOperatorUnionId(data, appId),
   sendCard: (appId, chatId, card) => sendMessage(appId, chatId, card, 'interactive'),
@@ -10151,7 +10228,8 @@ const cardDeps: CardHandlerDeps = {
   lastRepoScan,
   vcMeetingCardAction: (data, appId) => handleVcMeetingCardAction(data, appId),
   codexNotifierCardAction: (data, appId) => handleCodexNotifierCardAction(data, appId),
-  scheduleIdentityClaimCardAction: (data, appId) => scheduleIdentityClaims.handleCardAction(data, appId),
+  scheduleIdentityClaimCardAction: (data, appId) =>
+    scheduleIdentityClaims.handleCardAction(data, appId, hostedIngressTurnSourceRef()),
   completionProposalDeps: {
     store: completionProposalStore,
     loadBaseCard: (messageId, larkAppId) => readCompletionProposalBaseCard(messageId, larkAppId),
@@ -43996,6 +44074,12 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // When the creating route holds the live turn of that same person, what the turn published says what they lack.
   scheduler.setScheduleCreatedObserver((task, creatingTurn) => {
     const appId = task.larkAppId ?? task.creatorLarkAppId;
+    const runAs = appId ? scheduledTaskRunAs(task, appId) : undefined;
+    if (appId && runAs && creatingTurn) {
+      void registerHostedScheduleFor(appId, task, runAs.unionId,
+        hostedTurnProvenance.boundSourceRefForTurn(appId, creatingTurn.sessionId, creatingTurn.turnId))
+        .catch(error => logger.warn(`[schedule-hosted] task=${task.id} not registered: ${error instanceof Error ? error.message : String(error)}`));
+    }
     const runnerOpenId = task.ownerOpenId;
     if (!runnerOpenId || !appId) return;
     const ds = creatingTurn ? findActiveBySessionId(creatingTurn.sessionId) : undefined;
@@ -44007,6 +44091,17 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       botConfig: getBot(appId).config, openId: runnerOpenId,
       locale: localeForBot(appId), sendDirect: privateNoticeSender(appId, task), sendCard: privateCardSender(appId, task),
       ...(sameTurn ? { published: tool => recallProvenIdentityContent(config.session.dataDir, creatingTurn!.sessionId, identityTurnId!, tool) } : {}),
+    });
+  });
+
+  scheduler.setScheduleRemovedObserver(task => {
+    const appId = task.larkAppId ?? task.creatorLarkAppId;
+    const transport = appId ? getBot(appId).config.larkTransport : undefined;
+    if (!appId || transport?.mode !== 'hosted') return;
+    void revokeHostedSchedule({ appId, scheduleId: task.id }, { platformUrl: transport.platformUrl }).then(result => {
+      if (!result.ok && result.reason !== 'not_deployed') {
+        logger.warn(`[schedule-hosted] task=${task.id} registration not revoked: ${result.reason === 'failed' ? result.detail : result.reason}`);
+      }
     });
   });
 

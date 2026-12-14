@@ -22,6 +22,10 @@ import {
   type ScheduleIdentityClaimDeps,
 } from '../src/core/schedule-identity-claim.js';
 import { assertScheduledAuthorityCurrent, trustedCallerForScheduledTask } from '../src/core/scheduled-turn-provenance.js';
+import {
+  scheduleTaskAuthorizationFingerprint,
+  scheduleTaskAuthorizationRevision,
+} from '../src/core/schedule-task-generation.js';
 import type { ScheduledTask } from '../src/types.js';
 
 const APP = 'cli_claim';
@@ -79,8 +83,11 @@ function harness(options: { tools?: string[] } = {}) {
     getAuthority: (appId, taskId) => store.getRecord(appId, taskId),
     getCard: (appId, taskId) => store.getClaimCard(appId, taskId),
     putCard: record => store.putClaimCard(record),
-    claimRunAs: (appId, taskId, claim, expected) => scheduler.claimTaskRunAs(taskId, appId, claim, expected),
-    runTaskNow: vi.fn((_appId: string, taskId: string) => scheduler.runTaskNow(taskId)),
+    claimRunAs: (appId, taskId, claim, expected, expectedFingerprint) =>
+      scheduler.claimTaskRunAs(taskId, appId, claim, expected, expectedFingerprint),
+    runTaskNow: vi.fn((_appId: string, taskId: string, expectedFingerprint: string) =>
+      scheduler.runTaskNow(taskId, expectedFingerprint)),
+    registerHostedSchedule: vi.fn(async (): Promise<'registered' | 'not_required' | 'failed'> => 'not_required'),
     canOperate: vi.fn((_appId: string, _chatId: string, openId: string) => allowed.has(openId)),
     // Production passes resolveCardOperatorUnionId; what matters here is that
     // only `operator` is ever consulted.
@@ -131,14 +138,14 @@ function harness(options: { tools?: string[] } = {}) {
       return { identity, turnId };
     },
     click(action: string, card: any, who: { open: string; union?: string } | undefined, messageId: string,
-      extraValue: Record<string, string> = {}) {
+      extraValue: Record<string, string> = {}, sourceRef?: string) {
       const value = buttons(card).find(b => b.value.action === action)?.value;
       if (!value) throw new Error(`card has no ${action} button`);
       return claims.handleCardAction({
         ...(who ? { operator: { open_id: who.open, ...(who.union ? { union_id: who.union } : {}) } } : {}),
         action: { value: { ...value, ...extraValue } },
         context: { open_message_id: messageId, open_chat_id: CHAT },
-      }, APP);
+      }, APP, sourceRef);
     },
   };
 }
@@ -230,6 +237,20 @@ describe('claimTaskRunAs', () => {
     expect(scheduler.claimTaskRunAs('missing1', APP, claim(BOB, T2), null)).toEqual({ ok: false, error: 'not_found' });
     expect(authorityTask().runAsClaim).toEqual(claim(BOB, T2));
   });
+
+  it('rejects a changed creator inside the authority write even when claimedAt stays null', () => {
+    addTask({ owner: ALICE_OWNER });
+    const expectedFingerprint = scheduleTaskAuthorizationFingerprint(authorityTask());
+    expect(scheduler.updateTask('a1b2c3d4', {
+      prompt: 'edited before the old claim landed', creator: { openId: BOB.open, unionId: BOB.union },
+    }).ok).toBe(true);
+    const result = scheduler.claimTaskRunAs('a1b2c3d4', APP, {
+      openId: CAROL.open, unionId: CAROL.union, larkAppId: APP, claimedAt: '2026-10-26T04:00:00.000Z',
+    }, null, expectedFingerprint);
+    expect(result).toEqual({ ok: false, error: 'stale' });
+    expect(authorityTask()).toMatchObject({ ownerOpenId: BOB.open, ownerUnionId: BOB.union });
+    expect(authorityTask().runAsClaim).toBeUndefined();
+  });
 });
 
 describe('claim card on a fire without identity', () => {
@@ -248,7 +269,10 @@ describe('claim card on a fire without identity', () => {
     expect(body).toContain('每天早上汇总昨天的线上告警');
     expect(buttons(card)).toEqual([{
       label: '认领，以我的身份执行',
-      value: { action: 'schedule_identity_claim', task_id: 'a1b2c3d4', claim_rev: '' },
+      value: {
+        action: 'schedule_identity_claim', task_id: 'a1b2c3d4', claim_rev: '',
+        auth_rev: expect.any(String),
+      },
     }]);
     expect(store.getClaimCard(APP, 'a1b2c3d4')).toMatchObject({ messageId: 'om_card_1', status: 'pending', reason: 'no_creator' });
   });
@@ -455,7 +479,8 @@ describe('claim card buttons', () => {
     h.tick();
     const queued = await h.click('schedule_identity_rerun', claimed, BOB, card.messageId);
     expect(queued).toEqual({ toast: { type: 'success', content: expect.stringContaining('立即执行') } });
-    expect(h.deps.runTaskNow).toHaveBeenCalledWith(APP, 'a1b2c3d4');
+    expect(h.deps.runTaskNow).toHaveBeenCalledWith(
+      APP, 'a1b2c3d4', scheduleTaskAuthorizationFingerprint(authorityTask()));
     expect(Date.parse(authorityTask().nextRunAt!)).toBeLessThan(Date.parse(before!));
     expect(h.logs.some(l => l.includes('action=schedule_identity_rerun outcome=queued')
       && l.includes('operator_union=on_bob') && l.includes('run_as_union=on_alice'))).toBe(true);
@@ -616,12 +641,31 @@ describe('claim card buttons', () => {
     expect(store.getClaimCard(APP, 'a1b2c3d4')?.status).toBe('claimed');
   });
 
+  it('refreshes a pre-auth_rev card before registering or claiming anyone', async () => {
+    const h = harness();
+    const card = await pending(h);
+    const result = await h.claims.handleCardAction({
+      operator: { open_id: ALICE.open, union_id: ALICE.union },
+      action: { value: { action: 'schedule_identity_claim', task_id: 'a1b2c3d4', claim_rev: '' } },
+      context: { open_message_id: card.messageId, open_chat_id: CHAT },
+    }, APP);
+    expect(result.toast.content).toContain('已刷新');
+    expect(h.deps.registerHostedSchedule).not.toHaveBeenCalled();
+    expect(authorityTask().runAsClaim).toBeUndefined();
+    expect(buttons(result.card.data)[0]?.value.auth_rev).toEqual(expect.any(String));
+  });
+
   it('a hand-made "take over" click cannot claim a task that still has its creator', async () => {
     const h = harness();
     addTask({ owner: ALICE_OWNER });
     const result = await h.claims.handleCardAction({
       operator: { open_id: BOB.open, union_id: BOB.union },
-      action: { value: { action: 'schedule_identity_reclaim', task_id: 'a1b2c3d4', claim_rev: '' } },
+      action: {
+        value: {
+          action: 'schedule_identity_reclaim', task_id: 'a1b2c3d4', claim_rev: '',
+          auth_rev: scheduleTaskAuthorizationRevision(authorityTask()),
+        },
+      },
       context: { open_message_id: 'om_any', open_chat_id: CHAT },
     }, APP);
     expect(result.toast.content).toContain('无需认领');
@@ -824,5 +868,301 @@ describe('claim card for a one-shot task', () => {
     addTask();
     await h.fire();
     expect(h.sent).toHaveLength(1);
+  });
+});
+
+describe('claim card for a task the hosting platform has no registration for', () => {
+  async function unregisteredFire(h: ReturnType<typeof harness>) {
+    vi.mocked(h.deps.registerHostedSchedule).mockResolvedValue('registered');
+    addTask({ owner: ALICE_OWNER });
+    await h.claims.noteIdentityGap({
+      appId: APP, task: authorityTask(), turnId: 'schedule:a1b2c3d4:00000001-0000-4000-8000-000000000000',
+      fireChatId: CHAT, location: { kind: 'chat', chatId: CHAT },
+      gap: { ok: false, reason: 'hosted_unregistered', lapsedOpenId: ALICE.open },
+    });
+    return h.sent.at(-1)!;
+  }
+
+  function holdNextRegistration(h: ReturnType<typeof harness>) {
+    let markStarted!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const registered: string[] = [];
+    vi.mocked(h.deps.registerHostedSchedule).mockImplementationOnce(async (_appId, _task, unionId) => {
+      registered.push(unionId);
+      markStarted();
+      await gate;
+      return 'registered';
+    });
+    return { started, release, registered };
+  }
+
+  it('says the platform has no registration for the person the task runs as', async () => {
+    const h = harness();
+    const card = await unregisteredFire(h);
+    expect(text(card.card)).toContain(`平台上没有这个任务以 <at id=${ALICE.open}></at> 身份运行的登记`);
+    expect(store.getClaimCard(APP, 'a1b2c3d4')).toMatchObject({ status: 'pending', reason: 'hosted_unregistered' });
+  });
+
+  it('registers the creator from their own click, and keeps the card when the platform refuses', async () => {
+    const h = harness();
+    const card = await unregisteredFire(h);
+    const register = vi.mocked(h.deps.registerHostedSchedule);
+    register.mockResolvedValueOnce('failed');
+    const refused = await h.click('schedule_identity_claim', card.card, ALICE, card.messageId, {}, 'src_alice');
+    expect(refused).toEqual({ toast: { type: 'error', content: '平台登记失败，请稍后重试' } });
+    expect(store.getClaimCard(APP, 'a1b2c3d4')?.status).toBe('pending');
+
+    const result = await h.click('schedule_identity_claim', card.card, ALICE, card.messageId, {}, 'src_alice');
+    expect(register).toHaveBeenLastCalledWith(APP, expect.objectContaining({ id: 'a1b2c3d4' }), ALICE.union, 'src_alice');
+    expect(result.toast.type).toBe('success');
+    expect(text(result.card.data)).toContain(`按创建人 <at id=${ALICE.open}></at> 的身份执行`);
+    expect(store.getClaimCard(APP, 'a1b2c3d4')?.status).toBe('resolved');
+    expect(authorityTask().runAsClaim).toBeUndefined();
+    // A fire that finds the registration in place leaves the card alone.
+    h.tick();
+    await h.fire();
+    expect(h.updates).toEqual([]);
+  });
+
+  it('lets another operator take the task only once the platform has registered them', async () => {
+    const h = harness();
+    const card = await unregisteredFire(h);
+    const register = vi.mocked(h.deps.registerHostedSchedule);
+    register.mockResolvedValueOnce('failed');
+    const refused = await h.click('schedule_identity_claim', card.card, BOB, card.messageId, {}, 'src_bob');
+    expect(refused.toast.type).toBe('error');
+    expect(authorityTask().runAsClaim).toBeUndefined();
+
+    const result = await h.click('schedule_identity_claim', card.card, BOB, card.messageId, {}, 'src_bob');
+    expect(register).toHaveBeenLastCalledWith(APP, expect.objectContaining({ id: 'a1b2c3d4' }), BOB.union, 'src_bob');
+    expect(result.toast.type).toBe('success');
+    expect(authorityTask().runAsClaim).toMatchObject({ openId: BOB.open, unionId: BOB.union });
+    expect(store.getClaimCard(APP, 'a1b2c3d4')?.status).toBe('claimed');
+  });
+
+  it('refreshes an out-of-date card without registering anyone', async () => {
+    const h = harness();
+    const card = await unregisteredFire(h);
+    const stale = await h.click('schedule_identity_claim', card.card, ALICE, card.messageId,
+      { claim_rev: '2026-10-25T00:00:00.000Z' }, 'src_alice');
+    expect(stale.toast.content).toContain('已刷新');
+    expect(text(stale.card.data)).toContain('平台上没有这个任务以');
+    expect(h.deps.registerHostedSchedule).not.toHaveBeenCalled();
+  });
+
+  it('refuses to queue a rerun while the platform registration is missing', async () => {
+    const h = harness();
+    // A claimed task whose claimed card carries a working rerun button.
+    addTask();
+    await h.fire();
+    const first = h.sent.at(-1)!;
+    const claimed = (await h.click('schedule_identity_claim', first.card, ALICE, first.messageId)).card.data;
+    expect(buttons(claimed).map(b => b.value.action)).toContain('schedule_identity_rerun');
+    // The platform registration is revoked: a new pending card is posted and the
+    // old claimed card stays in the chat with its rerun button.
+    await h.claims.noteIdentityGap({
+      appId: APP, task: authorityTask(), turnId: 'schedule:a1b2c3d4:00000009-0000-4000-8000-000000000000',
+      fireChatId: CHAT, location: { kind: 'chat', chatId: CHAT },
+      gap: { ok: false, reason: 'hosted_unregistered', lapsedOpenId: ALICE.open },
+    });
+    const result = await h.click('schedule_identity_rerun', claimed, ALICE, h.sent[0]!.messageId);
+    expect(result.toast).toMatchObject({ type: 'error', content: expect.stringContaining('请先在卡片上完成登记') });
+    expect(h.deps.runTaskNow).not.toHaveBeenCalled();
+    expect(h.logs.some(l => l.includes('action=schedule_identity_rerun outcome=hosted_unregistered'))).toBe(true);
+  });
+
+  it('does not let a registration in flight overwrite a later Dashboard creator edit', async () => {
+    const h = harness();
+    const card = await unregisteredFire(h);
+    const oldRevision = buttons(card.card)[0]!.value.auth_rev;
+    const held = holdNextRegistration(h);
+    const click = h.click('schedule_identity_claim', card.card, BOB, card.messageId, {}, 'src_bob');
+    await held.started;
+
+    h.allowed.add(CAROL.open);
+    const edit = scheduler.updateTask('a1b2c3d4', {
+      prompt: 'edited while the old card registration was pending',
+      creator: { openId: CAROL.open, unionId: CAROL.union },
+    });
+    expect(edit).toMatchObject({ ok: true, previousRunAs: { ownerUnionId: ALICE.union } });
+    expect(authorityTask()).toMatchObject({ ownerOpenId: CAROL.open, ownerUnionId: CAROL.union });
+    expect(authorityTask().runAsClaim).toBeUndefined();
+    held.release();
+    const result = await click;
+
+    expect(held.registered).toEqual([BOB.union]);
+    expect(result.toast.content).toContain('已刷新');
+    expect(authorityTask()).toMatchObject({ ownerOpenId: CAROL.open, ownerUnionId: CAROL.union });
+    expect(authorityTask().runAsClaim).toBeUndefined();
+    expect(store.getClaimCard(APP, 'a1b2c3d4')).toMatchObject({ status: 'pending', reason: 'hosted_unregistered' });
+    expect(text(result.card.data)).toContain(`平台上没有这个任务以 <at id=${CAROL.open}></at> 身份运行的登记`);
+    const retry = buttons(result.card.data)[0]!;
+    expect(retry.value.auth_rev).toEqual(expect.any(String));
+    expect(retry.value.auth_rev).not.toBe(oldRevision);
+  });
+
+  it('does not let a queued stale fire overwrite post-registration reconciliation', async () => {
+    const h = harness();
+    const card = await unregisteredFire(h);
+    const oldTask = authorityTask();
+    const held = holdNextRegistration(h);
+    const click = h.click('schedule_identity_claim', card.card, BOB, card.messageId, {}, 'src_bob');
+    await held.started;
+    const staleFire = h.claims.noteIdentityRestored({
+      appId: APP, task: oldTask, turnId: 'schedule:a1b2c3d4:00000002-0000-4000-8000-000000000000',
+      identity: { ok: true, openId: ALICE.open, unionId: ALICE.union, source: 'creator' },
+    });
+    h.allowed.add(CAROL.open);
+    expect(scheduler.updateTask('a1b2c3d4', {
+      creator: { openId: CAROL.open, unionId: CAROL.union },
+    }).ok).toBe(true);
+    held.release();
+    await click;
+    await staleFire;
+
+    expect(store.getClaimCard(APP, 'a1b2c3d4')).toMatchObject({ status: 'pending', reason: 'hosted_unregistered' });
+    expect(h.updates).toEqual([]);
+    const currentTask = authorityTask();
+    await h.claims.noteIdentityRestored({
+      appId: APP, task: currentTask, turnId: 'schedule:a1b2c3d4:00000003-0000-4000-8000-000000000000',
+      identity: { ok: true, openId: CAROL.open, unionId: CAROL.union, source: 'creator' },
+    });
+    expect(h.updates).toHaveLength(1);
+    expect(text(h.updates[0]!.card)).toContain(CAROL.open);
+    expect(text(h.updates[0]!.card)).not.toContain(`<at id=${ALICE.open}></at>`);
+    expect(store.getClaimCard(APP, 'a1b2c3d4')?.status).toBe('resolved');
+  });
+
+  it('revalidates a restored fire after the card network update resolves', async () => {
+    const h = harness();
+    await unregisteredFire(h);
+    const oldTask = authorityTask();
+    let markStarted!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    vi.mocked(h.deps.updateCard).mockImplementationOnce(async (_appId, messageId, card) => {
+      markStarted();
+      await gate;
+      h.updates.push({ messageId, card: JSON.parse(card) });
+    });
+    const restored = h.claims.noteIdentityRestored({
+      appId: APP, task: oldTask, turnId: 'schedule:a1b2c3d4:00000005-0000-4000-8000-000000000000',
+      identity: { ok: true, openId: ALICE.open, unionId: ALICE.union, source: 'creator' },
+    });
+    await started;
+    h.allowed.add(CAROL.open);
+    expect(scheduler.updateTask('a1b2c3d4', {
+      creator: { openId: CAROL.open, unionId: CAROL.union },
+    }).ok).toBe(true);
+    release();
+    await restored;
+
+    expect(store.getClaimCard(APP, 'a1b2c3d4')).toMatchObject({ status: 'pending', reason: 'hosted_unregistered' });
+    const currentTask = authorityTask();
+    await h.claims.noteIdentityRestored({
+      appId: APP, task: currentTask, turnId: 'schedule:a1b2c3d4:00000006-0000-4000-8000-000000000000',
+      identity: { ok: true, openId: CAROL.open, unionId: CAROL.union, source: 'creator' },
+    });
+    expect(store.getClaimCard(APP, 'a1b2c3d4')?.status).toBe('resolved');
+    expect(text(h.updates.at(-1)!.card)).toContain(`<at id=${CAROL.open}></at>`);
+  });
+
+  it('does not let a queued stale gap reopen a card after a successful claim', async () => {
+    const h = harness();
+    addTask();
+    await h.fire();
+    const oldTask = authorityTask();
+    const card = h.sent.at(-1)!;
+    const held = holdNextRegistration(h);
+    const click = h.click('schedule_identity_claim', card.card, ALICE, card.messageId, {}, 'src_alice');
+    await held.started;
+    const staleGap = h.claims.noteIdentityGap({
+      appId: APP, task: oldTask, turnId: 'schedule:a1b2c3d4:00000004-0000-4000-8000-000000000000',
+      fireChatId: CHAT, location: { kind: 'chat', chatId: CHAT }, gap: { ok: false, reason: 'no_creator' },
+    });
+    held.release();
+    await click;
+    await staleGap;
+
+    expect(authorityTask().runAsClaim).toMatchObject({ openId: ALICE.open, unionId: ALICE.union });
+    expect(store.getClaimCard(APP, 'a1b2c3d4')?.status).toBe('claimed');
+    expect(h.sent).toHaveLength(1);
+    expect(h.updates).toEqual([]);
+  });
+
+  it('revalidates the creator self-registration branch after the platform wait', async () => {
+    const h = harness();
+    const card = await unregisteredFire(h);
+    const held = holdNextRegistration(h);
+    const click = h.click('schedule_identity_claim', card.card, ALICE, card.messageId, {}, 'src_alice');
+    await held.started;
+    h.allowed.add(CAROL.open);
+    expect(scheduler.updateTask('a1b2c3d4', {
+      creator: { openId: CAROL.open, unionId: CAROL.union },
+    }).ok).toBe(true);
+    held.release();
+    const result = await click;
+
+    expect(result.toast.content).toContain('已刷新');
+    expect(authorityTask()).toMatchObject({ ownerOpenId: CAROL.open, ownerUnionId: CAROL.union });
+    expect(authorityTask().runAsClaim).toBeUndefined();
+    expect(store.getClaimCard(APP, 'a1b2c3d4')).toMatchObject({ status: 'pending', reason: 'hosted_unregistered' });
+    expect(text(result.card.data)).toContain(`<at id=${CAROL.open}></at>`);
+  });
+
+  it('rechecks the self-registration generation even when the person is unchanged', async () => {
+    const h = harness();
+    const card = await unregisteredFire(h);
+    const held = holdNextRegistration(h);
+    const click = h.click('schedule_identity_claim', card.card, ALICE, card.messageId, {}, 'src_alice');
+    await held.started;
+    store.updateTask(APP, 'a1b2c3d4', current => ({ ...current, ownerAccess: 'talk' as const }));
+    held.release();
+    const result = await click;
+
+    expect(result.toast.content).toContain('已刷新');
+    expect(authorityTask()).toMatchObject({ ownerOpenId: ALICE.open, ownerUnionId: ALICE.union, ownerAccess: 'talk' });
+    expect(store.getClaimCard(APP, 'a1b2c3d4')).toMatchObject({ status: 'pending', reason: 'hosted_unregistered' });
+  });
+
+  it('rechecks live access when the creator recovers during platform registration', async () => {
+    const h = harness();
+    addTask({ owner: ALICE_OWNER });
+    h.allowed.delete(ALICE.open);
+    await h.fire();
+    const card = h.sent.at(-1)!;
+    const held = holdNextRegistration(h);
+    const click = h.click('schedule_identity_claim', card.card, BOB, card.messageId, {}, 'src_bob');
+    await held.started;
+    h.allowed.add(ALICE.open);
+    held.release();
+    const result = await click;
+
+    expect(result.toast.content).toContain('已刷新');
+    expect(authorityTask()).toMatchObject({ ownerOpenId: ALICE.open, ownerUnionId: ALICE.union });
+    expect(authorityTask().runAsClaim).toBeUndefined();
+    expect(store.getClaimCard(APP, 'a1b2c3d4')).toMatchObject({ status: 'pending', reason: 'hosted_unregistered' });
+    expect(text(result.card.data)).toContain(`平台上没有这个任务以 <at id=${ALICE.open}></at> 身份运行的登记`);
+  });
+
+  it('does not queue a rerun from a card rendered before a creator edit', async () => {
+    const h = harness();
+    addTask();
+    await h.fire();
+    const pendingCard = h.sent.at(-1)!;
+    const claimed = (await h.click('schedule_identity_claim', pendingCard.card, ALICE, pendingCard.messageId)).card.data;
+    h.allowed.add(CAROL.open);
+    expect(scheduler.updateTask('a1b2c3d4', {
+      creator: { openId: CAROL.open, unionId: CAROL.union },
+    }).ok).toBe(true);
+
+    const result = await h.click('schedule_identity_rerun', claimed, ALICE, pendingCard.messageId);
+    expect(result.toast.content).toContain('已刷新');
+    expect(h.deps.runTaskNow).not.toHaveBeenCalled();
+    expect(buttons(result.card.data)).toEqual([]);
+    expect(authorityTask()).toMatchObject({ ownerOpenId: CAROL.open, ownerUnionId: CAROL.union });
   });
 });

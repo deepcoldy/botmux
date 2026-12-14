@@ -3159,6 +3159,7 @@ export const messages: Record<string, string> = {
   'scheduler.claim.reason_no_creator': 'This task has no usable creator identity on record. ',
   'scheduler.claim.reason_creator_revoked': 'Its creator {who} can no longer operate this bot. ',
   'scheduler.claim.reason_claimant_revoked': 'Its claimant {who} can no longer operate this bot. ',
+  'scheduler.claim.reason_hosted_unregistered': 'The platform has no record that this task may run as {who} (it was not registered when created, or they withdrew it on the platform credentials page). ',
   'scheduler.claim.why': '**Why a claim is needed**: {reason}This bot runs identity-bound tools as a person; without one, {tools} are refused.',
   'scheduler.claim.last_fired': '**Last run**: {time}, ran without an identity.',
   'scheduler.claim.effect_pending': '**What runs as you once you claim it**: every later run (and every “Run again”) runs the prompt below as the claimant, and the {tools} calls it makes use the claimant’s credentials.',
@@ -3182,10 +3183,12 @@ export const messages: Record<string, string> = {
   'scheduler.claim.toast_gone': 'The task was removed',
   'scheduler.claim.toast_unsupported': 'This task cannot be claimed',
   'scheduler.claim.toast_failed': 'Failed: {reason}',
+  'scheduler.claim.toast_register_failed': 'The platform could not record this; try again later',
   'scheduler.claim.title_resolved': 'Scheduled task no longer needs a claim',
   'scheduler.claim.resolved_body': 'This task now runs as its creator {who}, so no claim is needed.',
   'scheduler.claim.toast_not_needed': 'This task has a usable identity now, so no claim is needed; the card was refreshed',
   'scheduler.claim.toast_rerun_no_identity': 'The claimant can no longer operate this bot, so the task has no usable identity; claim it first',
+  'scheduler.claim.toast_rerun_hosted_unregistered': 'The platform has no run registration for this task, so a run now would be refused; register it on the card before running again',
 
   // External event trigger seed
   'trigger.external_event': 'External event: {source}',
