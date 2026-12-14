@@ -741,24 +741,31 @@ describe('TraexQuestionBridge 0.219 inline Other overlap regressions', () => {
     h.bridge.dispose();
   });
 
-  it('fails closed (no wrong Other submit) for option-plus-note while inline Other is open', async () => {
+  it('preserves a human-opened inline editor when option-plus-note fails closed', async () => {
+    // The human already opened Other inline and typed text that happens to equal
+    // the card note. The planner refuses (the note belongs to option 1, not
+    // Other); the bridge must NOT claim ownership via text equality and Tab-
+    // clear the human's text.
     const tui = new FakeTraex219Multi();
     tui.ticks.add(1);
     tui.pointer = 4;
     tui.mode = 'inline';
+    tui.inlineText = 'only cache';
     const h = harness219(tui);
     h.bridge.kick();
     await vi.advanceTimersByTimeAsync(TRAEX_QUESTION_STABLE_MS * 2 + 400);
     h.asks[0]!.answer(answered(['1'], { notes: ['only cache'] }));
     await vi.advanceTimersByTimeAsync(3_000);
-    // The planner refuses; rollback exits the empty inline editor with Tab.
     expect(h.tui.submitted).toEqual([]);
-    expect(h.tui.inputs).toContain('Tab');
+    // Zero writes: no paste/Enter, and no ownership-based cleanup Tab.
+    expect(h.tui.inputs).toEqual([]);
+    expect(tui.inlineText).toBe('only cache');
+    expect(tui.mode).toBe('inline');
     expect(h.notices).toContain('worker.traex_question.not_written');
     h.bridge.dispose();
   });
 
-  it('rolls the inline editor back with Tab when the paste write is refused after navigation', async () => {
+  it('still rolls back an inline editor this answer navigated into when paste is refused', async () => {
     const tui = new FakeTraex219Multi(); // closed, pointer 1
     tui.refusePaste = true;
     const h = harness219(tui);
@@ -766,7 +773,7 @@ describe('TraexQuestionBridge 0.219 inline Other overlap regressions', () => {
     await vi.advanceTimersByTimeAsync(TRAEX_QUESTION_STABLE_MS * 2 + 400);
     h.asks[0]!.answer(answered([], { customAnswers: ['7 days'] }));
     await vi.advanceTimersByTimeAsync(4_000);
-    // Up opens the inline editor; paste is refused; cleanup Tab exits it.
+    // Digit 4 opens the inline editor; paste is refused; cleanup Tab exits it.
     expect(h.tui.inputs).toEqual(['4', 'Tab']);
     expect(h.tui.mode).toBe('closed');
     expect(h.notices).toContain('worker.traex_question.write_failed');

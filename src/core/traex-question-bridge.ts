@@ -415,11 +415,14 @@ export class TraexQuestionBridge {
     let notesOpenedHere = false;
     // 0.219 opens the inline Other editor with the navigation key that reaches
     // its row (Up/Down/digit), so a later paste can be refused (write returned
-    // false) before `notesOpenedHere` is set. Remember that this answer drove
-    // the page into that editor so the failure rollback can exit it.
-    let inlineSeenHere = false;
+    // false) before `notesOpenedHere` is set. Only claim rollback ownership for
+    // an inline editor THIS answer navigated into: one already open at the first
+    // capture may be the human's (even if its text equals the answer), and must
+    // not be Tab-cleared on a fail-closed stop.
+    let answerStartedInline: boolean | undefined;
+    let inlineOwnedHere = false;
     const stop = async (reason: string, kind: NotWrittenKind): Promise<false> => {
-      if (notesOpenedHere || inlineSeenHere) await this.closeOwnNotes(card, answer);
+      if (notesOpenedHere || inlineOwnedHere) await this.closeOwnNotes(card, answer);
       this.notWritten(card, reason, kind);
       return false;
     };
@@ -429,7 +432,8 @@ export class TraexQuestionBridge {
     for (let count = 0; count < maxSteps; count++) {
       const page = await this.freshPage(card);
       if (!('index' in page)) return stop(page.reason, page.kind);
-      if (page.otherInline) inlineSeenHere = true;
+      if (answerStartedInline === undefined) answerStartedInline = page.otherInline === true;
+      if (page.otherInline && answerStartedInline === false) inlineOwnedHere = true;
       const step = nextTraexQuestionStep(page, answer);
       if (step.kind === 'fail') return stop(step.reason, stepFailureKind(step.reason));
       if (!traexQuestionStepAllowed(page, step)) return stop('input not allowed on this page', 'failed');
