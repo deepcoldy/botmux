@@ -18,6 +18,7 @@ import {
 } from '../src/dashboard/web/groups.js';
 import { toast } from '../src/dashboard/web/toast.js';
 import { confirm } from '../src/dashboard/web/confirm-modal.js';
+import { loadFailureText } from '../src/dashboard/web/load-failure.js';
 import { summarizeBotSettings } from '../src/dashboard/web/group-settings-summary.js';
 import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 
@@ -835,6 +836,20 @@ describe('CreateDialog — Dashboard login denial on submit', () => {
   it('keeps the server error for ordinary create failures', async () => {
     const rendered = await submitWith({ ...json({ ok: false, error: 'chat_create_failed' }, 500), headers: new Headers() });
     expect(rendered).toContain('chat_create_failed');
+  });
+
+  it('reports a network failure, not re-login, when the 401 body stream truncates', async () => {
+    // 真实 ReadableStream：响应头/状态是 401，但 body 吐半截 JSON 后以 TypeError 断流。
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"ok":false,"error":"unauthor'));
+        controller.error(new TypeError('terminated'));
+      },
+    });
+    const truncated = new Response(stream, { status: 401, headers: { 'content-type': 'application/json' } });
+    const rendered = await submitWith(truncated);
+    expect(rendered).toContain(loadFailureText({ kind: 'network' }));
+    expect(rendered).not.toContain(loadFailureText({ kind: 'dashboard-auth' }));
   });
 });
 

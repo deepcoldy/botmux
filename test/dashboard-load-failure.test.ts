@@ -7,6 +7,7 @@ import {
   LoadFailureNotice,
   loadFailureText,
   loadJson,
+  readJsonBody,
   type LoadFailure,
 } from '../src/dashboard/web/load-failure.js';
 import { fetchPickerBots } from '../src/dashboard/web/sessions.js';
@@ -237,5 +238,26 @@ describe('dashboardAuthDenialText — write / OAuth 401s', () => {
     )).toBeUndefined();
     expect(dashboardAuthDenialText(res(403), undefined)).toBeUndefined();
     expect(dashboardAuthDenialText(res(500), { ok: false, error: 'boom' })).toBeUndefined();
+  });
+});
+
+describe('readJsonBody — 区分完整非 JSON 与 body 断流', () => {
+  it('完整但非 JSON（鉴权层 HTML 页）给 body=undefined，不算断流', async () => {
+    const response = new Response('<h1>Token expired</h1>', {
+      status: 401,
+      headers: { 'content-type': 'text/html' },
+    });
+    await expect(readJsonBody(response)).resolves.toEqual({ body: undefined });
+  });
+
+  it('body 下载中途报错归为 streamFailure，而不是 SyntaxError', async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"ok":false'));
+        controller.error(new TypeError('terminated'));
+      },
+    });
+    const response = new Response(stream, { status: 401, headers: { 'content-type': 'application/json' } });
+    await expect(readJsonBody(response)).resolves.toEqual({ streamFailure: true });
   });
 });

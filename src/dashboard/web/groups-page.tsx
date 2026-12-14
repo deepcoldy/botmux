@@ -39,7 +39,7 @@ import { toast } from './toast.js';
 import { confirm } from './confirm-modal.js';
 import { FeedGroupPicker } from './feed-group-picker.js';
 import { FeedGroupAuthOverlay, FeedGroupAuthPrompt, useFeedGroups } from './feed-groups.js';
-import { dashboardAuthDenialText } from './load-failure.js';
+import { dashboardAuthDenialText, loadFailureText, readJsonBody } from './load-failure.js';
 import { BotMultiSelect } from './bot-multi-select.js';
 import {
   CreateActionButton,
@@ -485,8 +485,15 @@ export function CreateDialog(props: {
           feedGroupAppId: (feed.selectedId || feed.newName) ? feed.appId : undefined,
         }),
       });
-      // 鉴权层的 401 是 HTML 页：保留「解析失败」这一事实，交给 dashboardAuthDenialText 分类。
-      const parsed: unknown = await r.json().catch(() => undefined);
+      // 鉴权层的 401 是 HTML 页：SyntaxError 时保留 parsed=undefined 交给分类；
+      // body 流中途断开是网络失败，不能折叠成空 body 误报成登录失效。
+      const read = await readJsonBody(r);
+      if ('streamFailure' in read) {
+        setError({ title: '网络错误', reason: loadFailureText({ kind: 'network' }) });
+        setSubmitting(false);
+        return;
+      }
+      const parsed: unknown = read.body;
       const respBody: any = parsed && typeof parsed === 'object' ? parsed : { ok: false, error: `HTTP ${r.status}` };
       if (respBody.ok && respBody.chatId) {
         props.onCreated(respBody, ids, name);

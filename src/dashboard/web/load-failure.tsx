@@ -59,9 +59,9 @@ export function classifyHttpFailure(status: number, body: unknown): LoadFailure 
  * - 其它异常（典型是 body 流在下载途中断开，如 undici 的 `TypeError: terminated`）：
  *   连接在响应体传输中死掉，属于网络失败 → 返回 `{ streamFailure: true }`。
  * 不能用一个 `.catch(() => undefined)` 把两者合并，否则流中断会被误报成
- * 「服务返回非法响应」，引导用户去查一个不存在的格式问题。
+ * 「服务返回非法响应」或「Dashboard 登录失效」，引导用户去做错误的补救。
  */
-async function readJsonBody(response: Response): Promise<{ body: unknown } | { streamFailure: true }> {
+export async function readJsonBody(response: Response): Promise<{ body: unknown } | { streamFailure: true }> {
   try {
     return { body: await response.json() };
   } catch (error) {
