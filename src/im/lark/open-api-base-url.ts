@@ -87,17 +87,22 @@ export function isOfficialOpenApiOrigin(origin: string): boolean {
  * token-domain/scope-domain mismatch.
  */
 export const CLIENT_ASSERTION_CUSTOM_BASE_UNSUPPORTED_MESSAGE =
-  'clientAssertion（无密钥客户端断言）暂不支持与自定义 OpenAPI 基址组合：' +
-  '断言令牌的 OAuth 基址（oauthBaseUrl）与 audience 链路目前仅适配官方域名（open.feishu.cn / open.larksuite.com），' +
-  '私有网关需另行适配。请改用 larkAppId/larkAppSecret 凭证，或移除该 Bot 的自定义 OpenAPI 基址。';
+  'clientAssertion（无密钥客户端断言）与自定义 OpenAPI 基址组合时必须显式配置 clientAssertion.oauthBaseUrl：' +
+  '未配置 oauthBaseUrl 时仅支持官方域名（open.feishu.cn / open.larksuite.com）。' +
+  '请补充 clientAssertion.oauthBaseUrl、改用 larkAppId/larkAppSecret 凭证，或移除该 Bot 的自定义 OpenAPI 基址。';
 
 /**
  * Whether a bot using an active clientAssertion credential is pointed at a
- * non-official OpenAPI origin (private gateway / loopback proxy). Invalid
- * base strings are left to the strict OpenAPI base validation to reject.
+ * non-official OpenAPI origin (private gateway / loopback proxy) without an
+ * explicit `oauthBaseUrl`. Invalid base strings are left to the strict OpenAPI
+ * base validation to reject.
  */
-export function isUnsupportedClientAssertionBaseCombo(clientAssertionActive: boolean, openApiBaseUrl?: unknown): boolean {
-  if (!clientAssertionActive) return false;
+export function isUnsupportedClientAssertionBaseCombo(
+  clientAssertionActive: boolean,
+  openApiBaseUrl?: unknown,
+  hasOauthBaseUrl = false,
+): boolean {
+  if (!clientAssertionActive || hasOauthBaseUrl) return false;
   if (typeof openApiBaseUrl !== 'string' || !openApiBaseUrl.trim()) return false;
   try {
     return !isOfficialOpenApiOrigin(normalizeOpenApiBaseUrl(openApiBaseUrl));
@@ -107,8 +112,16 @@ export function isUnsupportedClientAssertionBaseCombo(clientAssertionActive: boo
 }
 
 /** Throws {@link CLIENT_ASSERTION_CUSTOM_BASE_UNSUPPORTED_MESSAGE} for the unsupported combo. */
-export function assertClientAssertionCustomBaseSupported(input: { clientAssertionActive: boolean; openApiBaseUrl?: unknown }): void {
-  if (isUnsupportedClientAssertionBaseCombo(input.clientAssertionActive, input.openApiBaseUrl)) {
+export function assertClientAssertionCustomBaseSupported(input: {
+  clientAssertionActive: boolean;
+  openApiBaseUrl?: unknown;
+  hasOauthBaseUrl?: boolean;
+}): void {
+  if (isUnsupportedClientAssertionBaseCombo(
+    input.clientAssertionActive,
+    input.openApiBaseUrl,
+    input.hasOauthBaseUrl === true,
+  )) {
     throw new Error(CLIENT_ASSERTION_CUSTOM_BASE_UNSUPPORTED_MESSAGE);
   }
 }

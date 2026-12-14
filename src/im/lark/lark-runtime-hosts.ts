@@ -69,8 +69,13 @@ export function assertEffectiveClientAssertionCombo(
   brand: Brand = 'feishu',
   botOpenApiBaseUrl: string | undefined,
   clientAssertionActive: boolean,
+  hasOauthBaseUrl = false,
 ): string {
   const effective = larkHosts(brand, botOpenApiBaseUrl).openApi;
-  assertClientAssertionCustomBaseSupported({ clientAssertionActive, openApiBaseUrl: effective });
+  assertClientAssertionCustomBaseSupported({
+    clientAssertionActive,
+    openApiBaseUrl: effective,
+    hasOauthBaseUrl,
+  });
   return effective;
 }

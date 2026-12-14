@@ -764,7 +764,10 @@ export interface WaitFleetOnlineResult {
   pending: string[];
 }
 
-function matchesFleetMember(member: string | FleetBotSpec, row: FleetStatusRow): boolean {
+function matchesFleetMember(
+  member: string | FleetBotSpec,
+  row: Pick<FleetStatusRow, 'name' | 'appId'>,
+): boolean {
   if (typeof member === 'string') return row.name === member;
   return !member.external && (member.entry ?? 'daemon') === 'daemon' && member.appId
     ? row.appId === member.appId
@@ -833,7 +836,7 @@ export function resolveFleetBotByAppId(appId: string): FleetBotSpec | null {
 }
 
 export type StartBotSupervisorResult =
-  | { ok: true; state: 'started' | 'already-online'; name: string }
+  | { ok: true; state: 'started' | 'already-online'; name: string; freshIncarnation?: true; generation?: number }
   | { ok: false; reason: 'not_found' | 'fleet_down' | 'timeout'; message: string; name?: string };
 
 export type StopBotSupervisorResult =
@@ -856,6 +859,7 @@ export function startBotViaSupervisor(
   idFactory: () => string,
   nowIso: () => string,
   timeoutMs = 30_000,
+  options: { requireFreshIncarnation?: boolean } = {},
 ): StartBotSupervisorResult {
   const spec = resolveFleetBotByAppId(appId);
   if (!spec) return { ok: false, reason: 'not_found', message: `appId ${appId} 不在 bots.json 中` };
@@ -868,8 +872,22 @@ export function startBotViaSupervisor(
   if (existing && existing.status === 'online' && existing.alive) {
     return { ok: true, state: 'already-online', name: existing.name };
   }
+  const commandId = idFactory();
+  const previousGenerations = options.requireFreshIncarnation
+    ? new Map(
+      (readFleetState(fleetStatePath())?.procs ?? [])
+        .filter(row => matchesFleetMember(spec, row))
+        .map(row => [row.name, row.generation] as const),
+    )
+    : new Map();
   enqueueFleetCommand(fleetCommandPath(), {
-    id: idFactory(), op: 'start-bot', name: spec.name, appId: spec.appId, botIndex: spec.botIndex, at: nowIso(),
+    id: commandId,
+    op: 'start-bot',
+    name: spec.name,
+    appId: spec.appId,
+    botIndex: spec.botIndex,
+    at: nowIso(),
+    ...(options.requireFreshIncarnation ? { startCommandId: commandId } : {}),
   });
   if (!signalAttestedFleetProcess(supervisorTarget, 'SIGHUP')) {
     return { ok: false, reason: 'fleet_down', message: 'supervisor 已不在运行', name: spec.name };
@@ -880,7 +898,21 @@ export function startBotViaSupervisor(
   for (;;) {
     const status = readFleetStatus();
     const online = status.supervisorAlive && status.rows.find(r => matchesFleetMember(spec, r) && r.status === 'online' && r.alive);
-    if (online) return { ok: true, state: 'started', name: online.name };
+    if (online) {
+      if (!options.requireFreshIncarnation) return { ok: true, state: 'started', name: online.name };
+      const recorded = readFleetState(fleetStatePath())?.procs
+        .find(row => row.name === online.name && row.pid === online.pid);
+      if (recorded && recorded.generation > (previousGenerations.get(recorded.name) ?? 0)
+        && recorded.startCommandId === commandId) {
+        return {
+          ok: true,
+          state: 'started',
+          name: online.name,
+          freshIncarnation: true,
+          generation: recorded.generation,
+        };
+      }
+    }
     if (Date.now() >= deadline) return { ok: false, reason: 'timeout', message: `${spec.name} 未在超时时间内上线`, name: spec.name };
     sleepSyncMs(250);
   }

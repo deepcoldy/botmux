@@ -56,6 +56,8 @@ export interface FleetProcState {
   lastExitCode: number | null;
   /** ISO timestamp of the last (re)spawn. */
   startedAt: string | null;
+  /** Opt-in start-bot command that caused this exact fresh incarnation. */
+  startCommandId?: string;
   /**
    * For an EXTERNAL member (a plugin service): a hash of the configuration this
    * process was actually started from. Absent for bot daemons and the dashboard,
