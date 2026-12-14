@@ -29,13 +29,6 @@ export interface HostedCredentialLeak {
 
 type Segment = string | number;
 
-/**
- * The sole trusted identity path, as tokens; `*` matches one segment (the job
- * array index). Kept internal and fixed so a malformed/override pattern can
- * never fail open.
- */
-const TRUSTED_ID_PATH_TOKENS = ['jobs', '*', 'snapshot', 'id'] as const;
-
 function formatPath(segments: readonly Segment[]): string {
   let path = '$';
   for (const segment of segments) {
@@ -44,10 +37,19 @@ function formatPath(segments: readonly Segment[]): string {
   return path;
 }
 
+/**
+ * Whether the path is exactly `jobs[<array index>].snapshot.id`. The wildcard
+ * segment MUST be a numeric index: array traversal pushes a number while object
+ * traversal pushes the key string, so `jobs.child...` or `jobs["0"]...`
+ * (object keyed by "0") are not mistaken for the array path and stay scanned.
+ */
 function isTrustedJobIdPath(segments: readonly Segment[]): boolean {
-  if (segments.length !== TRUSTED_ID_PATH_TOKENS.length) return false;
-  return TRUSTED_ID_PATH_TOKENS.every(
-    (token, index) => token === '*' || token === String(segments[index]),
+  return (
+    segments.length === 4
+    && segments[0] === 'jobs'
+    && typeof segments[1] === 'number'
+    && segments[2] === 'snapshot'
+    && segments[3] === 'id'
   );
 }
 

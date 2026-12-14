@@ -78,6 +78,18 @@ describe('hosted credential leak detector', () => {
     ]);
   });
 
+  it('does not treat object-keyed jobs as the array id path', () => {
+    // The wildcard must be a numeric array index; object keys "child" / "0"
+    // are strings and must stay scanned even though the rendered shape looks alike.
+    const secret = 'hbt_live_secret';
+    expect(findHostedCredentialLeaks({ jobs: { child: { snapshot: { id: secret } } } })).toEqual([
+      { path: '$.jobs.child.snapshot.id', kind: 'credential-value' },
+    ]);
+    expect(findHostedCredentialLeaks({ jobs: { '0': { snapshot: { id: secret } } } })).toEqual([
+      { path: '$.jobs.0.snapshot.id', kind: 'credential-value' },
+    ]);
+  });
+
   it('scans recovery id fields even though they look like job ids', () => {
     // recoveryOfJobId is copied verbatim from the HTTP-supplied
     // predecessorJobId (dashboard.ts -> startPermissionRecovery), so it is not
