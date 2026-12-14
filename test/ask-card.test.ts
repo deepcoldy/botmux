@@ -1568,4 +1568,44 @@ describe('ask buttons --diff', () => {
     expect(upload).toHaveBeenCalledTimes(1);
     expect(reply).not.toHaveBeenCalled();
   });
+
+  it('keeps the settled card within the wire limit when a large diff meets a long answer', async () => {
+    // A diff preview close to its budget plus a long free-text answer would push
+    // the terminal card past Feishu's 30 KiB PATCH limit; the answer is already
+    // accepted, so the settled card must degrade instead of staying actionable.
+    const padOld = 'old-content-padding-'.repeat(12);
+    const padNew = 'new-content-padding-'.repeat(12);
+    const lines: string[] = [];
+    for (let i = 0; i < 30; i++) {
+      lines.push(`-old line number ${i} ${padOld}`);
+      lines.push(`+new line number ${i} ${padNew}`);
+    }
+    const largeDiff = '--- a/config.ts\n+++ b/config.ts\n@@ -1,30 +1,30 @@\n' + lines.join('\n') + '\n';
+    const ask = review(largeDiff);
+    ask.cardMessageId = 'om_card';
+    const result: AskResult = {
+      kind: 'answered', answers: [['y']], by: 'ou_test', comment: 'a'.repeat(20_000),
+      customAnswers: null, inputs: null, notes: null, timedOut: false,
+    };
+
+    const json = buildAskCard(ask, result);
+    const wire = turnReplyCardRequestBytes(json, ask.chatId, ask.dispatchUuid);
+    expect(wire).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    expect(askCardBodyHasControls(json)).toBe(false);
+
+    // The real settle PATCH path must deliver a fitting card to Feishu; a mock
+    // that enforces the limit (like Feishu) rejects an oversize payload.
+    let patched: string | undefined;
+    const updateMessage = vi.fn(async (_app: string, _messageId: string, cardJson: string) => {
+      if (turnReplyCardRequestBytes(cardJson, ask.chatId, ask.dispatchUuid) > TURN_REPLY_CARD_MAX_BYTES) {
+        throw new Error('card too large');
+      }
+      patched = cardJson;
+      return {} as never;
+    });
+    await createLarkAskCardDispatcher({ updateMessage }).onSettle(ask, result);
+    expect(updateMessage).toHaveBeenCalledTimes(1);
+    expect(patched).toBeDefined();
+    expect(turnReplyCardRequestBytes(patched!, ask.chatId, ask.dispatchUuid)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+  });
 });

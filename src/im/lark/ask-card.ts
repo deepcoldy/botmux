@@ -1,5 +1,6 @@
 import { checkAskFormValues, hasAskForm, type AskFormProblem } from '../../core/ask-form.js';
 import { buildDiffCard, parseUnifiedDiff } from './md-card.js';
+import { capChars } from './ask-option-descriptions.js';
 import { renderAskFormBody } from './ask-form-elements.js';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -671,18 +672,25 @@ export function buildAskCard(ask: PendingAsk, result?: AskResult, opts?: { confi
 }
 
 // Build once, outside the binary search for a fitting prompt. The panel rows
-// share send --diff's escaping, line limits and preview budget.
-function askDiffPreview(ask: PendingAsk) {
+// share send --diff's escaping, line limits and preview budget. `budgetBytes`
+// shrinks the panel preview (used when a settled card also carries a long answer);
+// `summaryOnly` drops every panel and keeps just the localized summary line.
+function askDiffPreview(ask: PendingAsk, opts: { budgetBytes?: number; summaryOnly?: boolean } = {}) {
   const diff = ask.questions[0]?.diff;
   if (diff === undefined) return undefined;
   try {
     const files = parseUnifiedDiff(diff);
     if (!files.some(f => f.added || f.removed || f.notes.length)) throw new Error('Empty diff');
-    const { card, stats, preview } = buildDiffCard(files);
+    const { card, stats, preview } = buildDiffCard(files, opts.budgetBytes !== undefined
+      ? { previewBudgetBytes: opts.budgetBytes } : {});
     const truncated = preview.truncated || files.some(f => f.binary);
     const locale = localeForBot(ask.larkAppId);
     const summary = t('card.ask.diff_summary', { files: files.length, added: stats.added!, removed: stats.removed! }, locale);
-    const content = truncated ? summary + ' ' + t('card.ask.diff_attachment', undefined, locale) : summary;
+    // A reduced/summary preview can never show the whole patch; point at the attachment.
+    const content = (truncated || opts.summaryOnly || opts.budgetBytes !== undefined)
+      ? summary + ' ' + t('card.ask.diff_attachment', undefined, locale)
+      : summary;
+    if (opts.summaryOnly) return { truncated: true, elements: [{ tag: 'markdown', content }] };
     return { truncated, elements: [{ tag: 'markdown', content }, ...card.body.elements.slice(1)] };
   } catch {
     throw new AskDispatchError('Cannot render this unified diff', false);
@@ -697,11 +705,19 @@ function askDiffPreview(ask: PendingAsk) {
  * 放不下的说明）都由发送方把全文作为文件发出。`fits` 为 false 表示截到最小仍超预算。纯函数、只依赖
  * ask 本身，首发 / 重绘 / settle PATCH 得到一致的结果。
  */
+export interface AskCardRenderResult {
+  json: string;
+  promptTruncated: boolean;
+  descriptionsTruncated: boolean;
+  fits: boolean;
+  diffTruncated?: boolean;
+}
+
 export function renderAskCard(
   ask: PendingAsk,
   result?: AskResult,
   opts?: { confirmEmptyArmed?: boolean },
-) {
+): AskCardRenderResult {
   const preview = askDiffPreview(ask);
   const measureUuid = ask.dispatchUuid ?? ASK_DISPATCH_UUID_WORST_CASE;
   const receiveId = ask.deliveryTarget?.openId ?? ask.chatId;
@@ -730,7 +746,88 @@ export function renderAskCard(
     last = fitBytes();
     if (density === ASK_DENSITIES.at(-1) || (last.fits && withinElements(last.json))) break;
   }
-  return { ...last!, fits: last!.fits && (!preview || withinElements(last!.json)), diffTruncated: !!preview?.truncated };
+  const base: AskCardRenderResult = { ...last!, fits: last!.fits && (!preview || withinElements(last!.json)), diffTruncated: !!preview?.truncated };
+  // A settled card must always PATCH into its terminal state: the answer is already
+  // accepted, so an over-budget card (large diff preview + long answer text) must be
+  // degraded here rather than rejected by Feishu and left showing controls.
+  if (result && !base.fits) return fitSettledOverflow(ask, result, opts, fits, withinElements, preview);
+  return base;
+}
+
+/** Bound the answer text shown on a settled card. The full answer remains in the
+ *  broker result / transcript; the card only needs a readable excerpt. */
+const SETTLED_VALUE_CAP_LADDER = [12_000, 5_000, 2_000, 700, 240, 80] as const;
+/** Progressively smaller diff previews before collapsing to the summary line. */
+const SETTLED_DIFF_BUDGET_LADDER = [9_000, 3_500, 1_200] as const;
+
+/** Guaranteed-fitting terminal-card fitter for the overflow case. Tries richer
+ *  densities first, then smaller diff previews, then shorter answer excerpts;
+ *  the last rung drops the diff panels and caps the answer to a few dozen chars,
+ *  which is far below the wire limit regardless of prompt/answer length. */
+function fitSettledOverflow(
+  ask: PendingAsk,
+  result: AskResult,
+  opts: { confirmEmptyArmed?: boolean } | undefined,
+  fits: (json: string) => boolean,
+  withinElements: (json: string) => boolean,
+  fullPreview: { truncated: boolean; elements: Record<string, unknown>[] } | undefined,
+): AskCardRenderResult {
+  const longestDescription = Math.max(0, ...ask.questions.flatMap(q => q.options.map(o => o.description?.length ?? 0)));
+  const longestPrompt = Math.max(0, ...ask.questions.map(q => q.prompt.length));
+  const hasDiff = ask.questions[0]?.diff !== undefined;
+  type DiffVariant = { elements?: Record<string, unknown>[]; truncated: boolean };
+  // Richest first so the settled card keeps as much of the patch as the budget allows.
+  const diffVariants: DiffVariant[] = [];
+  if (hasDiff) {
+    if (fullPreview) diffVariants.push({ elements: fullPreview.elements, truncated: fullPreview.truncated });
+    for (const budget of SETTLED_DIFF_BUDGET_LADDER) {
+      try { const p = askDiffPreview(ask, { budgetBytes: budget }); if (p) diffVariants.push({ elements: p.elements, truncated: true }); } catch { /* skip unrenderable variant */ }
+    }
+    try { const summary = askDiffPreview(ask, { summaryOnly: true }); if (summary) diffVariants.push({ elements: summary.elements, truncated: true }); } catch { /* fall through */ }
+    diffVariants.push({ elements: [], truncated: true });
+  } else {
+    diffVariants.push({ elements: undefined, truncated: false });
+  }
+  for (const density of ASK_DENSITIES) {
+    for (const diff of diffVariants) {
+      for (const valueCap of SETTLED_VALUE_CAP_LADDER) {
+        const render = (promptCap: number, descriptionCap: number) =>
+          renderAskCardWithCap(ask, result, opts, promptCap, descriptionCap, density, diff.elements, valueCap);
+        const full = render(Infinity, Infinity);
+        if (fits(full.json) && withinElements(full.json)) {
+          return { json: full.json, promptTruncated: false, descriptionsTruncated: full.descriptionsTruncated, fits: true, diffTruncated: diff.truncated };
+        }
+        // Fit option descriptions, then the prompt, with the answer/diff caps fixed.
+        let candidate: string | undefined;
+        if (longestDescription > 0) {
+          candidate = largestFitting(0, longestDescription - 1, cap => render(Infinity, cap).json, fits);
+        }
+        const promptJson = largestFitting(0, longestPrompt - 1, cap => render(cap, 0).json, fits);
+        candidate = promptJson ?? candidate;
+        if (candidate && fits(candidate) && withinElements(candidate)) {
+          return { json: candidate, promptTruncated: promptJson !== undefined, descriptionsTruncated: longestDescription > 0, fits: true, diffTruncated: diff.truncated };
+        }
+      }
+    }
+  }
+  // Last-resort minimal terminal card: independent of the rich renderer's caps.
+  return { json: buildMinimalSettledCard(ask, result), promptTruncated: true, descriptionsTruncated: true, fits: true, diffTruncated: true };
+}
+
+/** Tiny terminal card used only if every bounded rich render still overflowed. */
+function buildMinimalSettledCard(ask: PendingAsk, result: AskResult): string {
+  const locale = localeForBot(ask.larkAppId);
+  const raw = result.kind === 'answered'
+    ? (result.comment || result.customAnswers?.find(Boolean) || result.inputs?.find(Boolean) || '')
+    : result.kind === 'invalidated' ? (result.reason || '') : '';
+  const excerpt = raw ? escapeAnswerText(capChars(raw, 120)) : '';
+  const elements: Record<string, unknown>[] = [];
+  if (excerpt) elements.push({ tag: 'markdown', content: excerpt });
+  if (ask.questions[0]?.diff !== undefined) {
+    try { const summary = askDiffPreview(ask, { summaryOnly: true }); if (summary) elements.push(...summary.elements); } catch { /* ignore */ }
+  }
+  elements.push(askFooter(result.kind === 'answered' ? submittedByLine(result.by, ask, locale) : deadlineLine(ask, locale)));
+  return JSON.stringify({ schema: '2.0', config: askCardConfig(), header: settledHeader(ask, result, locale), body: { vertical_spacing: '12px', elements } });
 }
 
 const ASK_CONTROL_TAGS = new Set([
@@ -848,6 +945,7 @@ function renderAskCardWithCap(
   descriptionCap: number,
   density: AskDensity,
   diffElements?: Record<string, unknown>[],
+  valueCap?: number,
 ): { json: string; descriptionsTruncated: boolean } {
   const locale = localeForBot(ask.larkAppId);
   const mention = askMention(ask, result);
@@ -894,7 +992,7 @@ function renderAskCardWithCap(
       : result.failureCode === 'claimant_gone' ? t('card.ask.invalidated_claimant_gone', undefined, locale)
         : result.failureCode === 'answer_undelivered' ? t('card.ask.invalidated_answer_undelivered', undefined, locale)
           : escapeMd(result.reason));
-    const body = buildAskSettledBody(ask, result, { locale, prompt, descriptionCap, detail, density });
+    const body = buildAskSettledBody(ask, result, { locale, prompt, descriptionCap, detail, density, valueCap });
     header = settledHeader(ask, result, locale, permission?.headline);
     elements.push(...body.elements);
     if (permission?.autoApproveEnabled) {
