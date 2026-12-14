@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
 import { formatAntigravityCooldown } from '../core/antigravity-rotation.js';
+import { resolveAntigravityCredentialLayout, selectAntigravityTokenPath } from '../services/antigravity-credentials.js';
 import {
   clearAntigravityAccountCooldown,
   inspectAntigravityAccounts,
@@ -42,7 +43,7 @@ const USAGE = [
   '',
   '子命令：',
   '  list [--json]                     列出已托管的 Antigravity 账号与冷却状态',
-  '  save <别名> [--force] [--activate] 纳管当前 ~/.gemini/antigravity-cli/antigravity-oauth-token',
+  '  save <别名> [--force] [--activate] 纳管当前 agy 登录凭据（旧版 antigravity-oauth-token 或 1.5.30+ 的 antigravity-oauth-token-unified）',
   '  login <别名> [--force] [--activate] 在临时隔离 HOME 启动 agy 登录新账号并导入托管库（不影响现网会话）',
   '  use <别名> [--allow-disabled]     切换活跃账号',
   '  next [--include-cooldown]         轮换到下一个可用账号',
@@ -205,7 +206,9 @@ export async function runAntigravityAccountsCommand(
       if (process.platform !== 'win32') {
         try { chmodSync(tempHome, 0o700); } catch { /* best-effort */ }
       }
-      const tempTokenPath = join(tempHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+      // Resolve the temp credential AFTER the login process exits: agy >= 1.5.30
+      // writes the unified slot (+ session flag), older builds write the legacy
+      // single token. The path is selected from what the login actually produced.
       out(`正在隔离目录启动 agy 登录账号 "${id}"（不会影响当前已登录账号与在线会话）。`);
       out('完成 Google OAuth 登录后，在 agy 界面输入 /exit 退出即可自动导入托管库。');
       let imported = false;
@@ -216,6 +219,8 @@ export async function runAntigravityAccountsCommand(
         if (exitCode !== 0) {
           throw new Error(`agy 登录进程未正常退出（退出码 ${exitCode ?? '未知/信号'}），未导入临时凭据`);
         }
+        const tempLayout = resolveAntigravityCredentialLayout(tempHome);
+        const tempTokenPath = selectAntigravityTokenPath(tempLayout);
         const res = saveAntigravityAccount(id, {
           ...storeOpts,
           sourceTokenPath: tempTokenPath,
@@ -229,7 +234,11 @@ export async function runAntigravityAccountsCommand(
           + `${res.activated ? '（已设为当前活跃账号）' : ''}`,
         );
       } finally {
-        if (!imported && existsSync(tempTokenPath)) {
+        // Re-check after the login run: the credential only exists once agy exits.
+        const tempLayout = resolveAntigravityCredentialLayout(tempHome);
+        const tempCredentialPresent = existsSync(tempLayout.legacyTokenPath)
+          || existsSync(tempLayout.unifiedTokenPath);
+        if (!imported && tempCredentialPresent) {
           // The CLI must not destroy the only remaining copy when OAuth itself
           // succeeded but validation/import failed (including mid-flight state
           // corruption). A durable vault recovery copy may also exist.

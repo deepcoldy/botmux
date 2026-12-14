@@ -5,9 +5,16 @@
  * topic store. */
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import {
+  ANTIGRAVITY_SHARED_OAUTH_BASENAMES,
+  ANTIGRAVITY_UNIFIED_OAUTH_TOKEN_BASENAME,
+  ANTIGRAVITY_UNIFIED_SESSION_BASENAME,
+  resolveAntigravityCredentialLayoutFromCliDir,
+  selectAntigravityTokenPath,
+} from './antigravity-credentials.js';
 import { openDatabaseSyncOrThrow } from './sqlite-compat.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { FileLockTimeoutError, withFileLock } from '../utils/file-lock.js';
@@ -139,15 +146,113 @@ function lstatExists(path: string): boolean {
   }
 }
 
+/**
+ * Exact relative link text the host-link loop writes for the unified selector
+ * (`<root>` is `…/antigravity-cli/botmux-{terminal,acp}/<id>`, so two levels up
+ * is the shared CLI dir). A symlink at the flag name is only considered
+ * Botmux-owned when its readlink text is this exact mirror; a foreign absolute
+ * or differently-targeted symlink is agy/user state and must never be removed.
+ */
+function botmuxUnifiedFlagMirrorTarget(): string {
+  return join('..', '..', ANTIGRAVITY_UNIFIED_SESSION_BASENAME);
+}
+
+function isBotmuxUnifiedFlagMirror(flagTarget: string, st: Stats): boolean {
+  if (!st.isSymbolicLink()) return false;
+  try {
+    return readlinkSync(flagTarget) === botmuxUnifiedFlagMirrorTarget();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Converge the isolated unified selector flag with the host's selected slot.
+ *
+ * A persistent topic store is prepared/synced repeatedly as the host layout
+ * changes. An earlier prepare may have synthesized an EMPTY regular flag while
+ * the host was unified-only; if the host later gains a non-empty legacy token
+ * (policy flips back to legacy), that stale flag would keep agy on the unified
+ * identity while account switching/rotation writes legacy. Reconcile removes
+ * the stale selector in that direction.
+ *
+ * Ownership boundary (never touch host state — every path is inside `root`):
+ *  - only a symlink whose readlink is the exact Botmux mirror (`../../<flag>`)
+ *    is removed/repaired; a foreign symlink (absolute path or other target) is
+ *    preserved even when it dangles;
+ *  - a regular file is removed only when empty, which is exactly the marker
+ *    shape Botmux synthesizes; a non-empty regular marker is real marker/session
+ *    state agy or the user wrote inside the isolated store and is preserved.
+ */
+function reconcileUnifiedSessionFlag(root: string, hostSelectsUnified: boolean): void {
+  const flagTarget = join(root, ANTIGRAVITY_UNIFIED_SESSION_BASENAME);
+  let st: Stats | undefined;
+  try {
+    st = lstatSync(flagTarget);
+  } catch {
+    st = undefined;
+  }
+  const isMirror = st ? isBotmuxUnifiedFlagMirror(flagTarget, st) : false;
+
+  if (hostSelectsUnified) {
+    if (st) {
+      // A dangling BOTMUX mirror means the host flag it mirrored is gone; a
+      // consumer that stats the link sees ENOENT and would not select unified
+      // even with the force env. Replace only our own dangling mirror with a
+      // concrete empty marker. A valid mirror and any foreign link are kept.
+      if (isMirror && !existsSync(flagTarget)) {
+        try { unlinkSync(flagTarget); } catch { /* raced; re-check below */ }
+        if (!lstatExists(flagTarget)) {
+          atomicWriteFileSync(flagTarget, '', { mode: 0o600, durable: true });
+        }
+      }
+      return;
+    }
+    // Absent: synthesize an empty marker when the unified token is present (the
+    // link loop above links it when the host has it).
+    const tokenTarget = join(root, ANTIGRAVITY_UNIFIED_OAUTH_TOKEN_BASENAME);
+    if (lstatExists(tokenTarget)) {
+      atomicWriteFileSync(flagTarget, '', { mode: 0o600, durable: true });
+    }
+    return;
+  }
+
+  if (!st) return;
+  if (st.isSymbolicLink()) {
+    // Remove only the canonical Botmux mirror (in this branch it is necessarily
+    // dangling, since a live host flag would select unified). Foreign links stay.
+    if (isMirror) unlinkSync(flagTarget);
+    return;
+  }
+  if (st.isFile()) {
+    try {
+      if (statSync(flagTarget).size === 0) unlinkSync(flagTarget);
+    } catch {
+      // Uncertain (e.g. raced replacement): leave the marker rather than risk
+      // deleting a foreign file. The next reconcile retries.
+    }
+  }
+}
+
 function linkSharedAntigravityFiles(shared: string, root: string, includeTuiCache: boolean): void {
-  // The CLI's file-fallback OAuth identity, MCP OAuth tokens and user settings remain shared;
+  // The CLI's file-fallback OAuth identity (legacy single file and the agy
+  // >=1.5.30 unified pair), MCP OAuth tokens and user settings remain shared;
   // never link conversations, summaries, presence locks, history or the brain tree.
   // Relative targets keep links valid across symlinked homes and sandbox overlays.
-  for (const file of ['antigravity-oauth-token', 'mcp_oauth_tokens.json', 'settings.json', 'installation_id']) {
+  // Each basename is linked only when present, so old/new layouts and coexistence
+  // are all handled without failing on a missing flavor.
+  for (const file of [...ANTIGRAVITY_SHARED_OAUTH_BASENAMES, 'mcp_oauth_tokens.json', 'settings.json', 'installation_id']) {
     const source = join(shared, file);
     const target = join(root, file);
     if (existsSync(source) && !lstatExists(target)) symlinkSync(join('..', '..', file), target);
   }
+  // Keep the isolated selector aligned with the host's selected slot across
+  // repeated prepares/syncs, including migrating a stale synthesized flag away
+  // when the host layout flips back to legacy. See reconcileUnifiedSessionFlag
+  // for the ownership boundary. Never touch the shared host file.
+  const hostLayout = resolveAntigravityCredentialLayoutFromCliDir(shared);
+  const hostSelectsUnified = selectAntigravityTokenPath(hostLayout) === hostLayout.unifiedTokenPath;
+  reconcileUnifiedSessionFlag(root, hostSelectsUnified);
   if (!includeTuiCache) return;
   // Native TUI checks cache/onboarding.json on startup; without it every fresh
   // isolated topic blocks on the interactive onboarding / Terms wizard.

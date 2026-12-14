@@ -111,6 +111,24 @@ describe('hosted user OAuth credential boundary', () => {
     expect(JSON.stringify(vi.mocked(transport.exchangeCode).mock.calls)).not.toContain(SECRET);
   });
 
+  it('retains the existing refresh token when a hosted refresh omits offline credential material', async () => {
+    const app = appId('refresh_without_rotation');
+    expiredToken(app);
+    const transport: HostedOAuthTransport = {
+      refresh: vi.fn(async () => ({ ok: true, status: 200, body: {
+        access_token: 'refreshed-without-rotation', refresh_token: '', token_type: 'Bearer',
+        expires_in: 3600, refresh_token_expires_in: 0, scope: 'im:message',
+      } })),
+      exchangeCode: vi.fn(),
+      beginDevice: vi.fn(),
+      pollDevice: vi.fn(),
+    };
+    setHostedOAuthTransport(app, transport);
+    await expect(resolveUserToken(app, SECRET, 'feishu', USER)).resolves.toBe('refreshed-without-rotation');
+    const stored = JSON.parse(readFileSync(join(homedir(), '.botmux', 'data', `user-token-${app}-${USER}.json`), 'utf8'));
+    expect(stored.refresh_token).toBe('refresh-token-canary');
+  });
+
   it('uses the proxy for device begin and poll without any client secret field', async () => {
     const app = appId('device');
     const transport: HostedOAuthTransport = {
@@ -140,6 +158,31 @@ describe('hosted user OAuth credential boundary', () => {
         vi.mocked(transport.beginDevice).mock.calls,
         vi.mocked(transport.pollDevice).mock.calls,
       ])).not.toContain(SECRET);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops device polling with the explicit unsupported error instead of a generic token failure', async () => {
+    const app = appId('device_poll_unsupported');
+    const transport: HostedOAuthTransport = {
+      refresh: vi.fn(),
+      exchangeCode: vi.fn(),
+      beginDevice: vi.fn(async () => ({ ok: true, status: 200, body: {
+        device_code: 'device-hosted', verification_uri_complete: 'https://accounts.example.test/activate',
+        expires_in: 300, interval: 1,
+      } })),
+      pollDevice: vi.fn(async () => ({ ok: false, status: 501, body: {
+        access_token: '', refresh_token: '', token_type: 'Bearer', expires_in: 0,
+        refresh_token_expires_in: 0, scope: '', error: 'device_flow_unsupported',
+      } })),
+    };
+    setHostedOAuthTransport(app, transport);
+    vi.useFakeTimers();
+    try {
+      const authorization = await requestUserAuthorization(app, SECRET, 'feishu', [], USER, () => true);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await authorization.poll()).toEqual({ status: 'failed', error: 'device_flow_unsupported' });
     } finally {
       vi.useRealTimers();
     }

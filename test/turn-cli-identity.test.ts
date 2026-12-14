@@ -446,6 +446,18 @@ describe('publishTurnCliIdentity — failures fail closed', () => {
     expect(identityBody('lark-cli')).not.toContain('tok-alice');
   });
 
+  it('uses a hosted bot legacy user token without requiring an AppSecret', async () => {
+    tokens.set(`${APP}|${ALICE}`, 'hosted-legacy-token');
+    const outcomes = await publish({
+      ...botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'local' }),
+      larkAppSecret: '',
+      larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.test', credentialRef: '/private/hosted.json' },
+    }, ALICE);
+    expect(outcomes.find(o => o.tool === 'lark-cli')?.state).toBe('user');
+    expect(identityBody('lark-cli')).toContain('hosted-legacy-token');
+    expect(identityBody('lark-cli')).not.toContain("BOTMUX_IDENTITY_MODE='denied'");
+  });
+
   // Without app credentials there is no bot identity to fall back to either —
   // running as the bot needs the very app id and secret that are missing. So
   // this degrades to a refusal, not to "run it and see".
@@ -499,6 +511,21 @@ describe('verified cross-bot delegation', () => {
     await delegated();
     expect(identityBody('lark-cli', 'om_delegated')).toContain('target-oauth');
   });
+  it('uses target-app legacy OAuth for a hosted receiver without an AppSecret', async () => {
+    tokens.set(`${APP}|ou_alice_target`, 'hosted-target-oauth');
+    const out = await publishTurnCliIdentity({
+      botConfig: {
+        ...botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'local' }),
+        larkAppSecret: '',
+        larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.test', credentialRef: '/private/hosted.json' },
+      },
+      sessionDataDir: dir, sessionId: SESSION, senderOpenId: 'ou_source_bot', turnId: 'om_hosted_delegated', storageModel: 'proven',
+      delegatedIdentity: { ...delegatedIdentity, tools: ['lark-cli'] },
+    });
+    expect(out.find(outcome => outcome.tool === 'lark-cli')?.state).toBe('user');
+    expect(identityBody('lark-cli', 'om_hosted_delegated')).toContain('hosted-target-oauth');
+  });
+
   it('target cannot widen delegated tool permissions', async () => {
     bytedcliJwts.set(ALICE, { cloudJwt: 'alice-cloud' });
     larkHomes.set(ALICE, '/isolated/alice');

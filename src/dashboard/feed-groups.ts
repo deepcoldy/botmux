@@ -2,6 +2,7 @@ import type { BotConfig } from '../bot-registry.js';
 import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 import { resolveOwnerUserToken } from '../utils/user-token.js';
 import { getOwnerOpenId } from '../bot-registry.js';
+import { syncHostedOAuthTransport } from '../im/lark/hosted/hosted-oauth-client.js';
 
 export const FEED_GROUP_SCOPES = ['im:feed_group_v1:read', 'im:feed_group_v1:write'] as const;
 
@@ -134,7 +135,7 @@ async function readFeedGroupEnvelope(response: Response): Promise<ApiEnvelope> {
 }
 
 async function userApi(
-  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'ownerOpenId' | 'clientAssertion'>,
+  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'larkTransport' | 'brand' | 'openApiBaseUrl' | 'ownerOpenId' | 'clientAssertion'>,
   path: string,
   init: RequestInit,
   fetchImpl: typeof fetch = fetch,
@@ -147,6 +148,9 @@ async function userApi(
   // 存，owner 解析不出来就等于用一个空 key 去查——查不到，界面显示「未授权」，
   // 而那个人明明刚授权过。
   const ownerOpenId = getOwnerOpenId(bot.larkAppId) ?? bot.ownerOpenId;
+  // Dashboard is a separate process from every bot daemon. Reconcile the
+  // current config before resolving an expired owner token in this process.
+  syncHostedOAuthTransport(bot);
   const token = await resolveOwnerUserToken(
     bot.larkAppId,
     bot.larkAppSecret,
@@ -202,7 +206,7 @@ function parseFeedGroupPage(data: Record<string, unknown>): FeedGroup[] {
 
 /** List all live native Feishu/Lark conversation labels for the authorized user. */
 export async function listFeedGroups(
-  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'clientAssertion'>,
+  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'larkTransport' | 'brand' | 'openApiBaseUrl' | 'clientAssertion'>,
   fetchImpl: typeof fetch = fetch,
 ): Promise<FeedGroup[]> {
   const groups: FeedGroup[] = [];
@@ -218,7 +222,7 @@ export async function listFeedGroups(
 }
 
 export async function createFeedGroup(
-  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'clientAssertion'>,
+  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'larkTransport' | 'brand' | 'openApiBaseUrl' | 'clientAssertion'>,
   name: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<string> {
@@ -233,7 +237,7 @@ export async function createFeedGroup(
 }
 
 export async function addChatToFeedGroup(
-  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'clientAssertion'>,
+  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'larkTransport' | 'brand' | 'openApiBaseUrl' | 'clientAssertion'>,
   feedGroupId: string,
   chatId: string,
   fetchImpl: typeof fetch = fetch,

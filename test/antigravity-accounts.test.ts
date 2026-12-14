@@ -907,3 +907,172 @@ describe('antigravity-accounts vault & rotation', () => {
     expect(existsSync(liveTokenPath)).toBe(false);
   });
 });
+
+describe('antigravity accounts agy 1.5.30 unified credential slot', () => {
+  let root: string;
+  let botmuxDir: string;
+  let homeDir: string;
+  let cliDir: string;
+  let storeOpts: AntigravityAccountStoreOptions;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'botmux-agy-unified-'));
+    botmuxDir = join(root, '.botmux');
+    homeDir = join(root, 'home');
+    cliDir = join(homeDir, '.gemini', 'antigravity-cli');
+    mkdirSync(cliDir, { recursive: true, mode: 0o700 });
+    storeOpts = {
+      botmuxConfigDir: botmuxDir,
+      homeDir,
+      now: () => Date.parse('2026-12-15T12:00:00Z'),
+      platform: 'linux',
+      env: {},
+    };
+  });
+
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  const unifiedTokenPath = () => join(cliDir, 'antigravity-oauth-token-unified');
+  const unifiedFlagPath = () => join(cliDir, 'antigravity-oauth-token-unified-session');
+  const legacyTokenPath = () => join(cliDir, 'antigravity-oauth-token');
+
+  function writeUnified(email: string, extra: Record<string, unknown> = {}): void {
+    writeToken(unifiedTokenPath(), JSON.stringify({
+      unified: true,
+      auth_method: 'consumer',
+      id_token_email: email,
+      token: {
+        access_token: `access-${email}`,
+        refresh_token: `refresh-${email}`,
+        expiry: '2099-01-01T00:00:00Z',
+        token_type: 'Bearer',
+      },
+      ...extra,
+    }));
+    writeFileSync(unifiedFlagPath(), '', { mode: 0o600 });
+  }
+
+  it('detects a unified login (token + file-backed flag) for list and keyring risk', () => {
+    writeUnified('uni@example.com');
+    const info = inspectAntigravityAccounts(storeOpts);
+    expect(info.liveTokenPresent).toBe(true);
+    expect(info.liveEmail).toBe('uni@example.com');
+    expect(info.liveMaskedEmail).toContain('@example.com');
+    expect(info.keyringRisk.status).toBe('file-storage-active');
+  });
+
+  it('still detects the unified login when the legacy file is a 0-byte leftover', () => {
+    writeUnified('empty-legacy@example.com');
+    writeFileSync(legacyTokenPath(), '', { mode: 0o600 });
+    const info = inspectAntigravityAccounts(storeOpts);
+    expect(info.liveTokenPresent).toBe(true);
+    expect(info.liveEmail).toBe('empty-legacy@example.com');
+  });
+
+  it('reports not signed in when no credential flavor exists', () => {
+    const info = inspectAntigravityAccounts(storeOpts);
+    expect(info.liveTokenPresent).toBe(false);
+    expect(info.liveEmail).toBeUndefined();
+    expect(detectAntigravityKeyringRisk(storeOpts).status).toBe('no-live-token');
+  });
+
+  it('saves from the unified slot and switches accounts by writing the unified token + flag', () => {
+    writeUnified('alice@example.com');
+    const first = saveAntigravityAccount('alice', storeOpts);
+    expect(first.email).toBe('alice@example.com');
+
+    const bobSource = join(root, 'bob.json');
+    writeToken(bobSource, makeTokenJson({ email: 'bob@example.com', refreshToken: 'refresh-bob' }));
+    saveAntigravityAccount('bob', { ...storeOpts, sourceTokenPath: bobSource });
+
+    const switched = useAntigravityAccount('bob', storeOpts);
+    expect(switched.toId).toBe('bob');
+
+    // The selector-chosen unified file receives Bob's credential (stamped with
+    // the 1.5.30 discriminator even though the vault snapshot is legacy-shaped)
+    // and the flag stays.
+    const written = JSON.parse(readFileSync(unifiedTokenPath(), 'utf8')) as { id_token_email: string; unified?: boolean };
+    expect(written.id_token_email).toBe('bob@example.com');
+    expect(written.unified).toBe(true);
+    expect(existsSync(unifiedFlagPath())).toBe(true);
+    // The legacy file is not the switch target on a unified-selected host.
+    expect(existsSync(legacyTokenPath())).toBe(false);
+
+    const info = inspectAntigravityAccounts(storeOpts);
+    expect(info.liveTokenMatchesActive).toBe(true);
+    expect(info.activeId).toBe('bob');
+  });
+
+  it('reconciles a missing unified token by restoring the active vault account into the unified slot', () => {
+    writeUnified('alice@example.com');
+    saveAntigravityAccount('alice', storeOpts);
+    rmSync(unifiedTokenPath());
+    expect(existsSync(unifiedTokenPath())).toBe(false);
+    // The selector flag remains, so reconciliation must restore the unified path.
+    const res = reconcileActiveAntigravityToken(storeOpts);
+    expect(res.managed).toBe(true);
+    expect(res.restored).toBe(true);
+    const restored = JSON.parse(readFileSync(unifiedTokenPath(), 'utf8')) as { id_token_email: string };
+    expect(restored.id_token_email).toBe('alice@example.com');
+    expect(existsSync(unifiedFlagPath())).toBe(true);
+  });
+
+  it('does not leak unified token secrets into inspection or state', () => {
+    const secret = 'ya29.unified-secret-xyz';
+    writeUnified('secret@example.com', { token: { access_token: secret, refresh_token: 'r-unified', expiry: '2099-01-01T00:00:00Z' } });
+    saveAntigravityAccount('sec', storeOpts);
+    const json = JSON.stringify(inspectAntigravityAccounts(storeOpts));
+    expect(json).not.toContain(secret);
+    expect(readFileSync(join(botmuxDir, 'antigravity-accounts', 'state.json'), 'utf8')).not.toContain(secret);
+  });
+
+  it('CLI login imports the unified credential produced in the isolated temp HOME', async () => {
+    const out: string[] = [];
+    await runAntigravityAccountsCommand(['login', 'newacct'], {
+      storeOptions: storeOpts,
+      agyBin: '/fake/agy',
+      writeOut: l => out.push(l),
+      writeErr: () => undefined,
+      runLoginProcess: async ({ tempHome }) => {
+        const cli = join(tempHome, '.gemini', 'antigravity-cli');
+        mkdirSync(cli, { recursive: true });
+        writeToken(join(cli, 'antigravity-oauth-token-unified'), makeTokenJson({ email: 'fresh@example.com' }));
+        writeFileSync(join(cli, 'antigravity-oauth-token-unified-session'), '', { mode: 0o600 });
+        return 0;
+      },
+    });
+    const info = inspectAntigravityAccounts(storeOpts);
+    expect(info.accounts.map(a => a.id)).toContain('newacct');
+    expect(info.accounts.find(a => a.id === 'newacct')?.email).toBe('fresh@example.com');
+    expect(out.some(l => l.includes('登录并导入账号 newacct'))).toBe(true);
+  });
+
+  it('creates the file-backed unified selector flag when adopting a flag-less unified token on switch', () => {
+    // Unified token exists but the selector flag is missing and legacy is absent,
+    // so path selection adopts the unified slot. Switching must repair the flag.
+    writeToken(unifiedTokenPath(), makeTokenJson({ email: 'adopt@example.com' }));
+    expect(existsSync(unifiedFlagPath())).toBe(false);
+    saveAntigravityAccount('adopt', storeOpts);
+    useAntigravityAccount('adopt', storeOpts);
+    expect(existsSync(unifiedFlagPath())).toBe(true);
+    expect(readFileSync(unifiedTokenPath(), 'utf8')).toContain('adopt@example.com');
+  });
+
+  it('refuses to overwrite through a symlink at the unified live token path', () => {
+    writeUnified('alice@example.com');
+    saveAntigravityAccount('alice', storeOpts);
+    const bobSource = join(root, 'bob.json');
+    writeToken(bobSource, makeTokenJson({ email: 'bob@example.com' }));
+    saveAntigravityAccount('bob', { ...storeOpts, sourceTokenPath: bobSource });
+
+    const decoy = join(root, 'unified-decoy.json');
+    writeToken(decoy, makeTokenJson({ email: 'alice@example.com' }));
+    rmSync(unifiedTokenPath());
+    symlinkSync(decoy, unifiedTokenPath());
+
+    const rot = rotateAntigravityAccountOnQuotaLimit({ failedAccountId: 'alice' }, storeOpts);
+    expect(rot.outcome).toBe('write_failed');
+    // The decoy behind the symlink must not have been modified.
+    expect(JSON.parse(readFileSync(decoy, 'utf8')).id_token_email).toBe('alice@example.com');
+  });
+});
