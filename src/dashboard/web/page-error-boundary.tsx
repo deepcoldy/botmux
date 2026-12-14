@@ -46,7 +46,15 @@ export class PageErrorBoundary extends React.Component<PageErrorBoundaryProps, P
   private errorText(): string {
     const error = this.state.error;
     if (!error) return '';
-    return `${error.name}: ${error.message}\n${error.stack ?? ''}`.trim().slice(0, ERROR_DETAIL_LIMIT);
+    const header = `${error.name}: ${error.message}`;
+    const stack = (error.stack ?? '').trim();
+    if (!stack) return header.slice(0, ERROR_DETAIL_LIMIT);
+    // V8 系 stack 首行通常就是 `name: message`，JSC 部分版本首行只有 message；
+    // 都不要再拼一次表头，避免重复占用 2000 字预算、挤掉真正的栈帧。
+    if (stack.startsWith(header) || stack.startsWith(error.message)) {
+      return stack.slice(0, ERROR_DETAIL_LIMIT);
+    }
+    return `${header}\n${stack}`.slice(0, ERROR_DETAIL_LIMIT);
   }
 
   private handleRetry = (): void => {

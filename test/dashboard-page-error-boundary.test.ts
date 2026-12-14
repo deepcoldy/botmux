@@ -72,6 +72,17 @@ describe('PageErrorBoundary', () => {
     expect(text(panel[0])).toContain('boom-from-page');
   });
 
+  it('错误文本不重复表头：stack 首行已含 name/message 时只保留一份', () => {
+    shouldThrow = true;
+    const root = mount();
+    const detail = byClass(root, 'page-error-detail')[0];
+    const full = text(detail);
+    // Node(V8) 的 stack 首行是 `Error: boom-from-page`；修复前表头又拼了一次，
+    // 同一行会出现两遍。
+    expect(full.match(/boom-from-page/g)?.length ?? 0).toBeGreaterThanOrEqual(1);
+    expect(full.indexOf('Error: boom-from-page')).toBe(full.lastIndexOf('Error: boom-from-page'));
+  });
+
   it('点击重试会重新挂载页面子树；错误消失后恢复内容', () => {
     shouldThrow = true;
     const root = mount();
