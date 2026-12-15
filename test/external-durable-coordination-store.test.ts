@@ -149,6 +149,11 @@ describe('external durable coordination provider', () => {
     ['listSessions', { records: [{ revision: 'wrong' }] }],
     ['readAuxiliaryState', { revision: 'wrong' }],
     ['writeAuxiliaryState', { kind: 'written', record: { revision: 'wrong' } }],
+    ['readInboxStatus', { eventId: '', state: 'completed', updatedAt: 100, completedAt: 100 }],
+    ['readInboxStatus', { eventId: 'evt', state: 'unknown', updatedAt: 100 }],
+    ['readInboxStatus', { eventId: 'evt', state: 'completed', updatedAt: 1.5, completedAt: 100 }],
+    ['readInboxStatus', { eventId: 'evt', state: 'queued', updatedAt: 100, completedAt: 100 }],
+    ['readInboxStatus', { eventId: 'evt', state: 'completed', updatedAt: 100, completedAt: -1 }],
   ] satisfies Array<[DurableCoordinationProviderMethod, DurableJson]>)(
     'fails closed on a malformed %s result',
     (method, result) => {

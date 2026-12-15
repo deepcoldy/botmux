@@ -549,8 +549,6 @@ describe('parseDurableInboxAdmissionEvidence fail-closed envelope validation', (
     ['string version', { version: '1', type: 'botmux.inbox.worker-accepted', eventId, acceptedAt: 1 }],
     ['unknown type', { version: 1, type: 'botmux.inbox.unknown', eventId, acceptedAt: 1 }],
     ['missing eventId', { version: 1, type: 'botmux.inbox.worker-accepted', acceptedAt: 1 }],
-    ['empty eventId', { version: 1, type: 'botmux.inbox.worker-accepted', eventId: '', acceptedAt: 1 }],
-    ['whitespace eventId', { version: 1, type: 'botmux.inbox.worker-accepted', eventId: '   ', acceptedAt: 1 }],
     ['numeric eventId', { version: 1, type: 'botmux.inbox.worker-accepted', eventId: 42, acceptedAt: 1 }],
     ['worker missing acceptedAt', { version: 1, type: 'botmux.inbox.worker-accepted', eventId }],
     ['worker negative acceptedAt', { version: 1, type: 'botmux.inbox.worker-accepted', eventId, acceptedAt: -1 }],
@@ -562,6 +560,16 @@ describe('parseDurableInboxAdmissionEvidence fail-closed envelope validation', (
     ['dispatch string startedAt', { version: 1, type: 'botmux.inbox.dispatch-started', eventId, startedAt: '456' }],
   ])('rejects %s', (_label, value) => {
     expect(parseDurableInboxAdmissionEvidence(record(value))).toBeUndefined();
+  });
+
+  it.each([
+    ['empty', ''],
+    ['whitespace', '   '],
+  ])('rejects %s eventId with a matching key hash', (_label, invalidEventId) => {
+    expect(parseDurableInboxAdmissionEvidence(record(
+      { ...acceptedValue, eventId: invalidEventId },
+      { stateKey: durableInboxAdmissionEvidenceStateKey(invalidEventId) },
+    ))).toBeUndefined();
   });
 
   it('rejects non-object envelopes and invalid row timestamps', () => {
