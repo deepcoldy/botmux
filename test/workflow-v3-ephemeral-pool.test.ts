@@ -6,7 +6,7 @@ import { WorkerSessionEventScope } from '../src/services/session-event-scope.js'
 import type { RuntimeIdentity } from '../src/services/session-contract.js';
 import { chmodSync, existsSync, mkdtempSync, truncateSync, statSync, rmSync, writeFileSync, mkdirSync, readFileSync, realpathSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -18,6 +18,10 @@ import { readV3AttemptWorkerFence } from '../src/workflows/v3/worker-fence.js';
 import { botToSnapshot, parseFrozenBotSnapshots } from '../src/workflows/v3/bot-resolve.js';
 import { getBot, loadBotConfigsCached, registerBot, __testOnly_resetBotRegistry, type BotConfig } from '../src/bot-registry.js';
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
+import { findV3EphemeralLarkIdentity } from '../src/workflows/v3/ephemeral-lark-identity.js';
+import { prepareLarkToolEnv } from '../src/core/lark-tool-binding.js';
+import { sessionIdentityBinDir } from '../src/core/cli-identity.js';
+import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 
 // The default factory delegates to self-spawn's spawnWorker, which is the only
@@ -2229,6 +2233,167 @@ describe('workflow node failure detail', () => {
   });
 });
 
+describe('v3 ephemeral daemon-managed lark identity', () => {
+  function managedPool(worker: ScriptedWorker, daemonManagedLarkIdentity = true, secret: string | undefined = 'secret') {
+    return createEphemeralPool({
+      factory: factoryFor(worker), workerPath: '/tmp/worker.js', quiesceMs: 1,
+      resolveLarkAppSecret: () => secret, daemonManagedLarkIdentity,
+    });
+  }
+
+  it('passes live lark facts and the frozen initiator, then revokes a crashed attempt and its files', async () => {
+    vi.stubEnv('BOTMUX_DAEMON_IPC_PORT', '7950');
+    writeFileSync(join(dir, 'bots.json'), JSON.stringify([{
+      larkAppId: 'cli_app', larkAppSecret: 'test-only', cliId: 'traex',
+      brand: 'lark', openApiBaseUrl: 'https://open.larksuite.example',
+      triggerUserAuth: { enabled: true, tools: ['lark-cli'] },
+      clientAssertion: { command: '/bin/true' },
+      env: { ZDOTDIR: '/forged-zdotdir', BASH_ENV: '/forged-bash-env' },
+    }]));
+    const worker = new ScriptedWorker();
+    const running = managedPool(worker, true, undefined).runNode({
+      ...request(),
+      botSnapshot: { larkAppId: 'cli_app', cliId: 'traex', workingDir: '/work/repo' },
+      chatBinding: {
+        larkAppId: 'cli_app', chatId: 'oc_chat', chatType: 'group', rootMessageId: 'om_root', ownerOpenId: 'ou_initiator',
+      },
+    });
+    await worker.waitForInit();
+    expect(worker.init).toMatchObject({
+      cliId: 'traex', v3EphemeralLarkIdentity: true, larkToolBinding: true,
+      ownerOpenId: 'ou_initiator',
+      brand: 'lark', openApiBaseUrl: 'https://open.larksuite.example', larkAppSecret: '',
+      larkToolTriggerUserAuth: { enabled: true, tools: ['lark-cli'] },
+      larkClientAssertion: { command: '/bin/true' },
+    });
+    // Only lark is managed in an ephemeral attempt. Other trigger-user tools
+    // and the shell lock must not drift away from the worker's spawn decision.
+    expect(worker.init.triggerUserAuth).toBeUndefined();
+    expect(worker.init.env?.ZDOTDIR).toBeUndefined();
+    expect(worker.init.env?.BASH_ENV).toBeUndefined();
+
+    const sid = worker.init.sessionId as string;
+    worker.emitMessage({ type: 'ready', port: 3001, token: 'tok' });
+    worker.emitMessage({ type: 'prompt_ready' });
+    const procStart = readProcessStartIdentity(process.pid)!;
+    worker.emitMessage({
+      type: 'local_process_attestation', backendType: 'pty', credentialIsolated: false,
+      cliPid: process.pid, cliProcStart: procStart, cliSpawnGeneration: 1,
+    });
+    worker.emitMessage({ type: 'managed_turn_origin', sessionId: sid, turnId: 'research/attempts/001', capability: 'worker-cap' });
+    const origin = findV3EphemeralLarkIdentity(sid)?.managedTurnOrigin;
+    expect(origin).toMatchObject({ turnId: 'research/attempts/001', callerOpenId: 'ou_initiator' });
+    expect(origin?.preexistingProcessIdentities).toContain(`${process.pid}:${procStart}`);
+
+    prepareLarkToolEnv({ env: { PATH: '/usr/bin:/bin' }, dataDir: config.session.dataDir, sessionId: sid, appId: 'cli_app' });
+    const identityDir = sessionIdentityBinDir(config.session.dataDir, sid);
+    expect(existsSync(identityDir)).toBe(true);
+    // No claude_exit: this is an outer worker crash, not a normal node result.
+    worker.emitExit(1);
+    await expect(running).resolves.toMatchObject({ status: 'fail' });
+    expect(findV3EphemeralLarkIdentity(sid)).toBeUndefined();
+    expect(existsSync(identityDir)).toBe(false);
+  });
+
+  it('pins the resolved data dir into the worker env when the daemon lacks SESSION_DATA_DIR', async () => {
+    // A daemon launched without SESSION_DATA_DIR still resolves config.session.dataDir
+    // via its fallback getter, but the worker's workflowLarkBindingMode gate reads the
+    // literal env var. The pool must export the resolved root so both gates agree and
+    // the wrapper installs.
+    vi.stubEnv('BOTMUX_DAEMON_IPC_PORT', '7950');
+    const previous = process.env.SESSION_DATA_DIR;
+    delete process.env.SESSION_DATA_DIR;
+    try {
+      const expectedDataDir = config.session.dataDir;
+      expect(isAbsolute(expectedDataDir)).toBe(true);
+      const worker = new ScriptedWorker();
+      const factory = factoryFor(worker);
+      const pool = createEphemeralPool({
+        factory, workerPath: '/tmp/worker.js', quiesceMs: 1,
+        resolveLarkAppSecret: () => 'secret', daemonManagedLarkIdentity: true,
+      });
+      const running = pool.runNode({ ...request() });
+      await worker.waitForInit();
+      expect(factory.lastOpts?.env?.SESSION_DATA_DIR).toBe(expectedDataDir);
+      worker.emitExit(0);
+      await running;
+    } finally {
+      if (previous === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = previous;
+    }
+  });
+
+  it('does not propagate a source app owner into a different node app', async () => {
+    vi.stubEnv('BOTMUX_DAEMON_IPC_PORT', '7950');
+    const worker = new ScriptedWorker();
+    const running = managedPool(worker).runNode({
+      ...request(),
+      chatBinding: {
+        larkAppId: 'cli_source', chatId: 'oc_chat', chatType: 'group', rootMessageId: 'om_root', ownerOpenId: 'ou_source_human',
+      },
+    });
+    await worker.waitForInit();
+    expect(worker.init.ownerOpenId).toBeUndefined();
+    const sid = worker.init.sessionId as string;
+    worker.emitMessage({ type: 'ready', port: 3001, token: 'tok' });
+    worker.emitMessage({ type: 'prompt_ready' });
+    const procStart = readProcessStartIdentity(process.pid)!;
+    worker.emitMessage({
+      type: 'local_process_attestation', backendType: 'pty', credentialIsolated: false,
+      cliPid: process.pid, cliProcStart: procStart, cliSpawnGeneration: 1,
+    });
+    worker.emitMessage({ type: 'managed_turn_origin', sessionId: sid, turnId: 'research/attempts/001', capability: 'worker-cap' });
+    const origin = findV3EphemeralLarkIdentity(sid)?.managedTurnOrigin;
+    expect(origin?.callerOpenId).toBeUndefined();
+    expect(origin?.provenanceIncomplete).toBe(true);
+    worker.emitExit(0);
+    await running;
+  });
+
+  it.each(['completed', 'cancelled'] as const)('revokes identity and files on %s teardown', async outcome => {
+    vi.stubEnv('BOTMUX_DAEMON_IPC_PORT', '7950');
+    const worker = new ScriptedWorker();
+    const cancel = new AbortController();
+    const running = managedPool(worker).runNode({ ...request(), cancelSignal: cancel.signal });
+    await worker.waitForInit();
+    const sid = worker.init.sessionId as string;
+    prepareLarkToolEnv({ env: { PATH: '/usr/bin:/bin' }, dataDir: config.session.dataDir, sessionId: sid, appId: 'cli_app' });
+    const identityDir = sessionIdentityBinDir(config.session.dataDir, sid);
+
+    if (outcome === 'completed') {
+      worker.emitMessage({ type: 'claude_exit', code: 0, signal: null });
+      await waitFor(() => !findV3EphemeralLarkIdentity(sid));
+      worker.emitExit(0);
+    } else {
+      cancel.abort('operator');
+      await waitFor(() => !findV3EphemeralLarkIdentity(sid));
+      worker.emitExit(130);
+    }
+    await expect(running).resolves.toMatchObject({ status: outcome === 'completed' ? 'ok' : 'cancelled' });
+    expect(findV3EphemeralLarkIdentity(sid)).toBeUndefined();
+    expect(existsSync(identityDir)).toBe(false);
+  });
+
+  it.each([
+    { name: 'standalone without daemon opt-in', managed: false, bot: {} },
+    { name: 'larkToolBinding=false', managed: true, bot: { larkToolBinding: false } },
+    { name: 'apiOnly', managed: true, bot: { apiOnly: true } },
+  ])('keeps $name unwrapped with no registration', async ({ managed, bot }) => {
+    vi.stubEnv('BOTMUX_DAEMON_IPC_PORT', '7950');
+    writeFileSync(join(dir, 'bots.json'), JSON.stringify([{
+      larkAppId: 'cli_app', larkAppSecret: 'test-only', cliId: 'claude-code', ...bot,
+    }]));
+    const worker = new ScriptedWorker();
+    const running = managedPool(worker, managed).runNode(request());
+    await worker.waitForInit();
+    expect(worker.init.v3EphemeralLarkIdentity).toBeUndefined();
+    expect(worker.init.larkToolTriggerUserAuth).toBeUndefined();
+    expect(findV3EphemeralLarkIdentity(worker.init.sessionId)).toBeUndefined();
+    worker.emitExit(0);
+    await running;
+  });
+});
+
 function request(): RunNodeRequest {
   const attemptDir = join(dir, 'research', 'attempts', '001');
   return {
@@ -2279,6 +2444,7 @@ class ScriptedWorker extends EventEmitter implements WorkerHandle {
   readonly pid = process.pid;
   readonly kills: string[] = [];
   readonly rawInputs: string[] = [];
+  private lastRawInput: any;
   readonly autoReadyAfterInit: boolean;
   private readonly initialRuntimeIdentity: RuntimeIdentity;
   closeRequests = 0;
@@ -2316,6 +2482,7 @@ class ScriptedWorker extends EventEmitter implements WorkerHandle {
     }
     if ((msg as any)?.type === 'runtime_contract_assigned') this.contractScope?.assign((msg as any).bindingId, (msg as any).runtime);
     if ((msg as any)?.type === 'raw_input') {
+      this.lastRawInput = msg;
       this.rawInputs.push((msg as any).content);
     }
   }
@@ -2330,8 +2497,11 @@ class ScriptedWorker extends EventEmitter implements WorkerHandle {
 
   emitMessage(msg: unknown): void {
     const binding = this.contractScope?.currentBinding();
-    // Startup timers capture the execution supplied with init, just as spawnCli does.
-    const execution = (msg as any).type === 'prompt_ready' ? this.init?.sessionCommand?.execution : undefined;
+    // Origin publication belongs to the goal execution admitted at init, just
+    // like prompt_ready; contract-managed workers must carry that exact scope.
+    const execution = ['managed_turn_origin', 'managed_turn_origin_revoked'].includes((msg as any).type)
+      ? this.lastRawInput?.sessionCommand?.execution
+      : (msg as any).type === 'prompt_ready' ? this.init?.sessionCommand?.execution : undefined;
     const origin = binding && { bindingId: binding.bindingId, runtime: binding.runtime, execution };
     this.emit('message', this.contractScope && origin ? { ...(msg as any), sessionContract: this.contractScope.envelope(origin) } : msg);
   }

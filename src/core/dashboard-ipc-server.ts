@@ -156,6 +156,7 @@ import { WORKFLOW_DAEMON_IPC_ROUTE_PREFIX } from '../workflows/v3/daemon-ipc-aut
 import { DISPATCH_LAUNCH_IPC_ROUTE_PREFIX } from './dispatch-launch-ipc-auth.js';
 import { COLLAB_IPC_ROUTE_PREFIX } from './collab-preflight-ipc.js';
 import { V3_SESSION_RUN_MUTATION_ROUTE_PREFIX } from '../workflows/v3/session-relay.js';
+import { findV3EphemeralLarkIdentity } from '../workflows/v3/ephemeral-lark-identity.js';
 import { REPORT_SESSION_RELAY_ROUTE } from './report-session-relay.js';
 import { WORKFLOW_NODE_REPORT_ROUTE } from './workflow-node-report.js';
 import { DISPATCH_USER_DELIVERY_ROUTE, DISPATCH_USER_MENTION_PREPARE_ROUTE, DISPATCH_USER_MENTION_BIND_ROUTE, SCHEDULE_DELEGATED_ADD_ROUTE, SCHEDULE_MANAGED_MUTATE_ROUTE } from './dispatch-user-delegation.js';
@@ -835,7 +836,7 @@ import { projectRememberedSessionUsage } from './dashboard-usage-patch.js';
 import { attachSessionTaskStatus, includesSessionTaskStatus } from '../dashboard/session-task-status-include.js';
 import { resolveCleanupHours } from '../dashboard/auto-cleanup.js';
 import { isDormantCleanupCandidate, isIdleCleanupCandidate } from '../dashboard/session-cleanup.js';
-import { getBotBrand, getBot, getBotClient, getBotUploadClient, getBotOpenId, getOwnerOpenId, getLoadedConfigProvenance, loadBotConfigs, findOncallChat, listOncallChats, effectiveDefaultWorkingDir, readBotSkillPolicy, getBotTuiSlashAllow, reloadBotOpenApiBaseUrl, updateBotNativeSubagentRuntime, MAX_TURN_TIMEOUT_MS, normalizeDshProfile, LarkTransportDisabledError, type BotConfig, type NativeSubagentRuntimeConfigState, type UsageDisplayMode, type MessageListenerConfig } from '../bot-registry.js';
+import { getBotBrand, getBot, getBotClient, getBotUploadClient, getBotOpenId, getOwnerOpenId, getLoadedConfigProvenance, loadBotConfigs, loadBotConfigsCached, createDetachedLarkClient, findOncallChat, listOncallChats, effectiveDefaultWorkingDir, readBotSkillPolicy, getBotTuiSlashAllow, reloadBotOpenApiBaseUrl, updateBotNativeSubagentRuntime, MAX_TURN_TIMEOUT_MS, normalizeDshProfile, LarkTransportDisabledError, type BotConfig, type NativeSubagentRuntimeConfigState, type UsageDisplayMode, type MessageListenerConfig } from '../bot-registry.js';
 import {
   HOSTED_LARK_CARD_EVENT_TYPE,
   HOSTED_LARK_DELIVERY_IPC_PATH,
@@ -6416,8 +6417,10 @@ function boundLarkToolRequest(req: IncomingMessage, sessionId: string, appId?: s
   if (cfg?.larkToolBinding === false) return false;
   try {
     const binding = readLarkToolBinding(larkToolBindingPath(config.session.dataDir, sessionId));
-    return binding.appId === appId && binding.sessionId === sessionId
-      && req.headers['x-botmux-lark-session'] === binding.accessKey;
+    const supplied = req.headers['x-botmux-lark-session'];
+    if (binding.appId !== appId || binding.sessionId !== sessionId
+      || typeof supplied !== 'string' || !/^[a-f0-9]{64}$/.test(supplied)) return false;
+    return timingSafeEqual(Buffer.from(binding.accessKey, 'hex'), Buffer.from(supplied, 'hex'));
   } catch { return false; }
 }
 
@@ -6504,7 +6507,34 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     rawBody = parsed.raw;
   }
   catch { return jsonRes(res, 400, { ok: false, error: 'invalid_lark_tool_request' }); }
-  const ds = findActiveBySessionId(params.sessionId);
+  const ordinarySession = findActiveBySessionId(params.sessionId);
+  const ephemeralWorkflow = ordinarySession ? undefined : findV3EphemeralLarkIdentity(params.sessionId);
+  const ds = ordinarySession ?? ephemeralWorkflow;
+  // All post-await stability checks in this route must accept the exact same
+  // registered ephemeral object as the initial admission, never a chat-store row.
+  const findSession = (sessionId: string): DaemonSession | undefined =>
+    findActiveBySessionId(sessionId) ?? findV3EphemeralLarkIdentity(sessionId);
+  // A v3 node may target another bot from the controlled bots.json even when
+  // this daemon did not register it. Only an already-registered ephemeral may
+  // use that fallback; ordinary/unknown session ids can never select a bot.
+  const larkToolBotConfig = (appId: string): BotConfig => {
+    try { return getBot(appId).config; }
+    catch (error) {
+      if (!ephemeralWorkflow) throw error;
+      const configured = loadBotConfigsCached({ strictRead: true }).find(bot => bot.larkAppId === appId);
+      if (!configured) throw error;
+      return configured;
+    }
+  };
+  const larkToolClient = (config: BotConfig): ReturnType<typeof getBotClient> => {
+    try { return getBotClient(config.larkAppId); }
+    catch (error) {
+      if (!ephemeralWorkflow) throw error;
+      // Detached is in-memory only: no registry mutation and no source-bot
+      // credential fallback. apiOnly was already rejected during admission.
+      return createDetachedLarkClient(config);
+    }
+  };
   const proxyToken = req.headers[PROTECTED_LOOPBACK_ATTESTATION_HEADER];
   let proxyPeer: ReturnType<typeof verifyProtectedLoopbackProxyAttestation> = null;
   if (proxyToken !== undefined) {
@@ -6561,7 +6591,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     && isHeadlessId(ds.session.headless.id)
     && headlessChatId(ds.session.headless.id) === ds.chatId;
   let botConfig: { larkToolBinding?: boolean; apiOnly?: boolean } | undefined;
-  try { botConfig = targetLarkAppId ? getBot(targetLarkAppId).config : undefined; } catch { /* bot missing */ }
+  try { botConfig = targetLarkAppId ? larkToolBotConfig(targetLarkAppId) : undefined; } catch { /* bot missing */ }
   if ((!ds && !detachedScheduled)
     || (ds && ds.session.status !== 'active')
     || (isHeadlessSessionChatId(targetChatId) && !validHeadlessSession)
@@ -6583,11 +6613,11 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   }
   res.setHeader('cache-control', 'no-store');
   let bot: ReturnType<typeof getBot>['config'];
-  try { bot = getBot(targetLarkAppId!).config; }
+  try { bot = larkToolBotConfig(targetLarkAppId!); }
   catch { return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' }); }
-  if (ds && (sessionStore.hasInternalTaskSessionBinding(ds.session) || ds.initConfig?.internalTaskExecution === true
+  if (!ephemeralWorkflow && ds && (sessionStore.hasInternalTaskSessionBinding(ds.session) || ds.initConfig?.internalTaskExecution === true
     || ds.managedTurnOrigin?.turnId?.startsWith('trg_runas_internal_'))) {
-    const live = peer?.ok ? resolveDaemonCurrentExecution({ sessionId: params.sessionId, peer: peer.peer, findSession: findActiveBySessionId }) : undefined;
+    const live = peer?.ok ? resolveDaemonCurrentExecution({ sessionId: params.sessionId, peer: peer.peer, findSession }) : undefined;
     if (!live) return jsonRes(res, 403, { ok: false, error: 'internal_identity_unverified' });
     const executor = { appId: ds.larkAppId, sessionId: params.sessionId, turnId: live.turnId, workerGeneration: live.workerGeneration };
     const authority = resolveRegisteredInternalTaskAuthority(executor);
@@ -6595,7 +6625,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     if (authority.status === 'verified' && body.mode === 'user' && body.policyOnly !== true) {
       if (body.machineCredential || body.documentRequest) return jsonRes(res, 403, { ok: false, error: 'internal_machine_identity_forbidden' });
       const current = () => {
-        const currentExecution = peer?.ok ? resolveDaemonCurrentExecution({ sessionId: params.sessionId, peer: peer.peer, findSession: findActiveBySessionId }) : undefined;
+        const currentExecution = peer?.ok ? resolveDaemonCurrentExecution({ sessionId: params.sessionId, peer: peer.peer, findSession }) : undefined;
         const proof = resolveRegisteredInternalTaskAuthority(executor);
         return currentExecution?.turnId === executor.turnId && currentExecution.workerGeneration === executor.workerGeneration
           && proof?.status === 'verified' && proof.authorityId === authority.authorityId;
@@ -6617,7 +6647,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   // target person or post-create object id is accepted as creation evidence.
   const documentPolicyEnabled = larkBotDocumentDeliveryEnabled(bot);
   const documentExecutionInput = documentPolicyEnabled && ds && peer?.ok
-    ? { sessionId: params.sessionId, peer: peer.peer, findSession: findActiveBySessionId, allowScheduledToolActor: true }
+    ? { sessionId: params.sessionId, peer: peer.peer, findSession, allowScheduledToolActor: true }
     : undefined;
   const documentExecution = documentExecutionInput ? attestCurrentExecutionLoopbackPeer(documentExecutionInput) : null;
   const documentTurn = ds?.managedTurnOrigin?.identityTurnId ?? documentExecution?.turnId ?? detachedScheduled?.scheduledTurnId;
@@ -6637,7 +6667,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   const documentSchedulePerson = documentTaskId ? scheduledTaskPersonOf(documentSchedule) : undefined;
   const documentCurrent = (): boolean => {
     try {
-      const liveBot = getBot(targetLarkAppId!).config;
+      const liveBot = larkToolBotConfig(targetLarkAppId!);
       if (documentTaskId) {
         if (!documentSchedule || documentSchedulePerson === 'unknown' || documentSchedulePerson === 'person' && !documentPerson) return false;
         const candidate = scheduledTaskRunAs(documentSchedule.task, bot.larkAppId);
@@ -6652,7 +6682,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
         && ds?.session.sandboxWithholdBotSecret !== true && detachedScheduled?.session.sandboxWithholdBotSecret !== true
         && !!documentTurn && process.platform === 'linux'
         && boundLarkToolRequest(req, params.sessionId, targetLarkAppId, liveBot)
-        && (ds ? findActiveBySessionId(params.sessionId) === ds && ds.session.status === 'active'
+        && (ds ? findSession(params.sessionId) === ds && ds.session.status === 'active'
           && ds.larkAppId === targetLarkAppId && ds.chatId === targetChatId
           && ds.session.chatId === targetSessionChatId && ds.managedTurnOrigin === documentOrigin
           && (ds.managedTurnOrigin?.identityTurnId ?? ds.managedTurnOrigin?.turnId) === documentTurn
@@ -6713,8 +6743,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     const deadline = documentDeadline!, controller = deadline.controller;
     const current = documentRequestCurrent;
     try {
-      const hostedClient = bot.larkTransport?.mode === 'hosted' ? getBotClient(bot.larkAppId) : undefined;
-      const token = hostedClient ? undefined : await deadline.wait(() => getBotClient(bot.larkAppId).tokenManager.getTenantAccessToken());
+      const hostedClient = bot.larkTransport?.mode === 'hosted' ? larkToolClient(bot) : undefined;
+      const token = hostedClient ? undefined : await deadline.wait(() => larkToolClient(bot).tokenManager.getTenantAccessToken());
       if (!current() || !hostedClient && (typeof token !== 'string' || !token)) throw new Error('document_delivery_policy_changed');
       const execute = (value: LarkDocumentRequest) => {
         if (!current()) throw new Error('document_delivery_policy_changed');
@@ -6728,8 +6758,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
         result = await deliverLarkDocument(request, { appId: bot.larkAppId, sessionId: params.sessionId, identityTurnId: documentTurn!, isCurrent: current, signal: deadline.signal }, documentStore, {
           resolveRecipient: () => deadline.wait(() => resolveLarkDocumentRecipient({ appId: bot.larkAppId, brand: normalizeBrand(bot.brand), personOpenId: documentPerson, signal: controller.signal })),
           execute,
-          verifyOwner: (id, recipient) => deadline.wait(() => verifyLarkDocumentOwner(getBotClient(bot.larkAppId), id, recipient, deadline.signal)),
-          transfer: (id, recipient) => deadline.wait(() => transferLarkDocumentOwner(getBotClient(bot.larkAppId), id, recipient, deadline.signal)),
+          verifyOwner: (id, recipient) => deadline.wait(() => verifyLarkDocumentOwner(larkToolClient(bot), id, recipient, deadline.signal)),
+          transfer: (id, recipient) => deadline.wait(() => transferLarkDocumentOwner(larkToolClient(bot), id, recipient, deadline.signal)),
         });
       } else {
         const target = larkDocumentId(request.options.doc ?? request.options['doc-id'] ?? request.options['parent-node']);
@@ -6743,8 +6773,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
           ...(request.options['doc-id'] !== undefined ? { 'doc-id': record.documentId } : {}) } };
         const operationContext = { appId: bot.larkAppId, sessionId: params.sessionId, identityTurnId: documentTurn!, isCurrent: current, signal: deadline.signal };
         const finalized = await finalizeLarkDocumentDelivery(record, operationContext, documentStore, {
-          verifyOwner: (id, recipient) => deadline.wait(() => verifyLarkDocumentOwner(getBotClient(bot.larkAppId), id, recipient, deadline.signal)),
-          transfer: (id, recipient) => deadline.wait(() => transferLarkDocumentOwner(getBotClient(bot.larkAppId), id, recipient, deadline.signal)),
+          verifyOwner: (id, recipient) => deadline.wait(() => verifyLarkDocumentOwner(larkToolClient(bot), id, recipient, deadline.signal)),
+          transfer: (id, recipient) => deadline.wait(() => transferLarkDocumentOwner(larkToolClient(bot), id, recipient, deadline.signal)),
         });
         if ((finalized.document_delivery as { status?: string }).status !== 'verified') return jsonRes(res, 200, { ok: true, result: finalized });
         if (request.command === 'docs +media-upload' && !record.resources.includes(String(request.options['parent-node']))) throw new Error('document_delivery_untracked_parent_node');
@@ -6770,11 +6800,19 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   }
   // Per-person auth is on but lark-user is not among its capabilities: the machine's own lark-cli login serves `--as user`.
   if (body.mode === 'user' && larkUserNative(bot.triggerUserAuth)) {
+    // An ephemeral workflow never exports the host login. This branch precedes
+    // both native:true and machineCredential, including the second request the
+    // Linux runner makes automatically after a native response.
+    if (ephemeralWorkflow) {
+      return jsonRes(res, 403, { ok: false, error: 'lark_tool_machine_identity_forbidden',
+        code: 'lark_tool_machine_identity_forbidden',
+        message: 'v3 ephemeral nodes cannot use the host machine lark-cli login. Enable lark-user with a daemon-authenticated run initiator, or use --as bot.' });
+    }
     if (body.as !== undefined) return jsonRes(res, 403, { ok: false, error: AS_UNAVAILABLE_NATIVE });
     if (body.machineCredential === true) {
       let machineProofRefusal: string | undefined;
       const machineExecutionInput = ds && peer?.ok
-        ? { sessionId: params.sessionId, peer: peer.peer, findSession: findActiveBySessionId,
+        ? { sessionId: params.sessionId, peer: peer.peer, findSession,
           allowScheduledToolActor: true, onRefusal: (reason: string) => { machineProofRefusal = reason; } }
         : undefined;
       const machineExecution = machineExecutionInput ? attestCurrentExecutionLoopbackPeer(machineExecutionInput) : null;
@@ -6805,7 +6843,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       finally { res.removeListener('close', onClose); }
       // A refresh can await across an operator edit, session stop or transport change.
       try {
-        const live = getBot(targetLarkAppId!).config;
+        const live = larkToolBotConfig(targetLarkAppId!);
         // Stored sessions are read as new objects. Reacquire the complete target,
         // rather than validating a job id and then using its earlier session.
         const liveBackground = !ds && backgroundInput ? resolveRegisteredBackgroundContext(backgroundInput) : null;
@@ -6814,7 +6852,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
           && candidate.session.sessionId === params.sessionId && candidate.session.chatId === machineTargetSessionChatId;
         if (machineWithheld(live, liveBackground)) return jsonRes(res, 403, { ok: false, error: 'lark_tool_machine_identity_withheld' });
         const targetStillValid = ds
-          ? findActiveBySessionId(params.sessionId) === ds && ds.session.status === 'active'
+          ? findSession(params.sessionId) === ds && ds.session.status === 'active'
             && !!machineExecution && !!machineExecutionInput && currentTurnPeerAttestationStable(machineExecution, machineExecutionInput)
             && ds.managedTurnOrigin?.identityTurnId === identityTurnId
             && JSON.stringify(ds.session.headless) === headlessShape
@@ -6855,10 +6893,10 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       if (bot.larkTransport?.mode !== 'hosted') return jsonRes(res, 409, { ok: false, error: 'lark_tool_transport_changed' });
       const current = () => {
         try {
-          const live = getBot(targetLarkAppId!).config;
+          const live = larkToolBotConfig(targetLarkAppId!);
           return live.larkTransport?.mode === 'hosted' && live.apiOnly !== true && !botSecretWithheld(live)
             && boundLarkToolRequest(req, params.sessionId, live.larkAppId, live)
-            && (ds ? findActiveBySessionId(params.sessionId) === ds && ds.session.status === 'active'
+            && (ds ? findSession(params.sessionId) === ds && ds.session.status === 'active'
               && ds.larkAppId === live.larkAppId && (validHeadlessSession || !sessionTransportDisabled(ds))
               : !!backgroundInput && !!detachedScheduled && backgroundContextStillValid(backgroundInput, detachedScheduled)
                 && !sessionTransportDisabled(detachedScheduled));
@@ -6872,7 +6910,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
         const controller = new AbortController();
         const onClose = () => { if (!res.writableEnded) controller.abort(); };
         res.once('close', onClose);
-        try { botResponse = await executeHostedLarkToolRequest(getBotClient(bot.larkAppId), body.botRequest, controller.signal); }
+        try { botResponse = await executeHostedLarkToolRequest(larkToolClient(bot), body.botRequest, controller.signal); }
         catch { return jsonRes(res, 502, { ok: false, error: 'lark_tool_hosted_request_failed' }); }
         finally { res.removeListener('close', onClose); }
         if (!current()) return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' });
@@ -6886,8 +6924,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       // The app-bound SDK caches TATs and refreshes them before expiry. Resolve
       // on every invocation, rather than freezing a token for the session.
       token = documentDeadline
-        ? await documentDeadline.wait(() => getBotClient(bot.larkAppId).tokenManager.getTenantAccessToken())
-        : await getBotClient(bot.larkAppId).tokenManager.getTenantAccessToken();
+        ? await documentDeadline.wait(() => larkToolClient(bot).tokenManager.getTenantAccessToken())
+        : await larkToolClient(bot).tokenManager.getTenantAccessToken();
     } catch {
       return jsonRes(res, documentDeadline?.expired ? 409 : 502, { ok: false, error: documentDeadline?.expired ? 'document_delivery_timed_out' : 'lark_tool_bot_token_unavailable' });
     }
@@ -6897,7 +6935,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     // Token lookup may await across an assistantMode transition. The config and
     // session flags captured above are stale now: repeat the complete withholding
     // decision against the live bot before any credential enters the response.
-    try { bot = getBot(targetLarkAppId!).config; }
+    try { bot = larkToolBotConfig(targetLarkAppId!); }
     catch { return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' }); }
     if (botSecretWithheld(bot)) {
       return jsonRes(res, 403, { ok: false, error: 'lark_tool_bot_identity_withheld' });
@@ -6907,7 +6945,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       && isHeadlessId(ds.session.headless.id)
       && headlessChatId(ds.session.headless.id) === ds.chatId;
     const stillValidSession = ds
-      ? (findActiveBySessionId(params.sessionId) === ds && ds.session.status === 'active'
+      ? (findSession(params.sessionId) === ds && ds.session.status === 'active'
         && (validHeadlessSessionAfterToken || !sessionTransportDisabled(ds))
         && ds.larkAppId === bot.larkAppId)
       : (!!backgroundInput && !!detachedScheduled && backgroundContextStillValid(backgroundInput, detachedScheduled)
@@ -6923,7 +6961,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   }
   let peerProofRefusal: string | undefined;
   const executionInput = (ds && peer?.ok)
-    ? { sessionId: params.sessionId, peer: peer.peer, findSession: findActiveBySessionId,
+    ? { sessionId: params.sessionId, peer: peer.peer, findSession,
       // This route is the narrow consumer of an ownerless schedule child's
       // exact-turn tool actor. Workflow/current-execution callers do not set
       // this option and therefore remain callerless.
@@ -6954,7 +6992,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     && scheduledToolActor !== undefined;
   const turnId = liveOrigin?.turnId ?? detachedForUser?.scheduledTurnId;
   if (!turnId) {
-    const peerUnverified = process.platform === 'linux' && !!ds?.managedTurnOrigin?.turnId && !execution;
+    const peerUnverified = process.platform === 'linux' && (!!ds?.managedTurnOrigin?.turnId || !!ephemeralWorkflow) && !execution;
     if (typeof logOriginAuthRefusal === 'function') {
       if (peerUnverified) {
         const diag = describeLoopbackPeerRefusal({ peer, peerResolveDetail, proofRefusal: peerProofRefusal });
@@ -6974,12 +7012,15 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   // Under the owner fallback an owner-actor trigger is one more turn nobody
   // started: it acts as the owner it names (core/lark-user-owner-fallback).
   const ownerOpenId = getOwnerOpenId(bot.larkAppId);
-  const ownerActorFallback = !!liveOrigin && ownerActorTurnFallsBack({
+  // A v3 node id is an opaque DAG identifier, not an ordinary daemon turn
+  // namespace. Its daemon-frozen initiator is authoritative; never reclassify
+  // it as internal, runAs, owner-actor or unattended from a user-chosen prefix.
+  const ownerActorFallback = !ephemeralWorkflow && !!liveOrigin && ownerActorTurnFallsBack({
     bot, session: ds?.session, ownerOpenId, turnId: identityTurnId ?? turnId,
     principalOpenId: turnCaller, speakers: liveOrigin.speakers,
     provenanceIncomplete: liveOrigin.provenanceIncomplete,
   });
-  if (!allowsPersonalIdentityForTurn(identityTurnId ?? turnId, bot.triggerUserAuth) && !ownerActorFallback) {
+  if (!ephemeralWorkflow && !allowsPersonalIdentityForTurn(identityTurnId ?? turnId, bot.triggerUserAuth) && !ownerActorFallback) {
     return jsonRes(res, 403, { ok: false, error: 'unattended_turn' });
   }
   if (process.platform === 'linux' && !execution && !detachedForUser) {
@@ -7056,7 +7097,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     if (typeof logOriginAuthRefusal === 'function') {
       logOriginAuthRefusal(params.sessionId, 'lark_tool_user', 'no_sender', ds);
     }
-    return jsonRes(res, 403, { ok: false, error: 'No current requesting user; --as user requires their authorization' });
+    return jsonRes(res, 403, { ok: false, error: ephemeralWorkflow
+      ? 'This workflow run has no daemon-authenticated initiator, so --as user is unavailable. Use a chat-bound run whose initiator completed /login; no bot-owner or host login is used as a fallback.'
+      : 'No current requesting user; --as user requires their authorization' });
   }
   const cached = delegated ? undefined : getIdentity(bot.larkAppId, sender);
   const user = delegated ? { type: 'user' as const, openId: sender }
@@ -7069,8 +7112,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   // lark-cli bypasses publishTurnCliIdentity, so enforce that turn's live
   // permission fence here as well. Owner actors deliberately keep their old
   // static-owner semantics and never take this extra contact/allowlist path.
-  const requestedRunAsTurn = isRunAsTurnId(turnId);
-  const runAsTurn = requestedRunAsTurn || isRunAsTurnId(identityTurnId);
+  const requestedRunAsTurn = !ephemeralWorkflow && isRunAsTurnId(turnId);
+  const runAsTurn = !ephemeralWorkflow && (requestedRunAsTurn || isRunAsTurnId(identityTurnId));
   // A runAs envelope adopted over another active turn preserves that turn's
   // caller. It is not the person named by this runAs request; never authenticate
   // such an inherited principal as a successful runAs execution.
@@ -7108,7 +7151,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId, undefined, bot.openApiBaseUrl),
   });
   const stableAfterAwait = () => liveOrigin?.turnId
-    ? (!!ds && findActiveBySessionId(params.sessionId) === ds && ds.session.status === 'active'
+    ? (!!ds && findSession(params.sessionId) === ds && ds.session.status === 'active'
       && (!execution || currentTurnPeerAttestationStable(execution, executionInput!))
       && ds.managedTurnOrigin?.turnId === turnId
       && (usesBoundScheduledToolActor
@@ -7127,7 +7170,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   // headless session, including one created while the provider was awaited.
   const userTargetStillValid = () => {
     try {
-      const liveBot = getBot(targetLarkAppId!).config;
+      const liveBot = larkToolBotConfig(targetLarkAppId!);
       const targetMatches = (candidate: Pick<DaemonSession, 'session' | 'larkAppId' | 'chatId'>): boolean =>
         candidate.larkAppId === targetLarkAppId && candidate.chatId === targetChatId
         && candidate.session.sessionId === params.sessionId
@@ -7136,7 +7179,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
           // Older active sessions can lack the stored chat field. Its absence is
           // not contradictory evidence; a present, different chat still refuses.
           : candidate.session.chatId === undefined || candidate.session.chatId === targetChatId);
-      const liveDs = detachedForUser ? undefined : findActiveBySessionId(params.sessionId);
+      const liveDs = detachedForUser ? undefined : findSession(params.sessionId);
       const liveDetached = detachedForUser && backgroundInput
         ? resolveRegisteredBackgroundContext(backgroundInput) : null;
       return liveBot.larkAppId === targetLarkAppId && liveBot.apiOnly !== true
@@ -7186,7 +7229,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   // or instruction to request scopes (when the platform could not send its card, it names
   // the generic platform credentials page), and the person gets the private notice.
   // A credential that resolves again ends the lapse, so the next one is a new notice.
-  if (isUnattendedIdentityTurnId(identityTurnId ?? turnId) && triggerUserAuthApplies(bot.triggerUserAuth, 'lark-cli')) {
+  if (!ephemeralWorkflow && isUnattendedIdentityTurnId(identityTurnId ?? turnId) && triggerUserAuthApplies(bot.triggerUserAuth, 'lark-cli')) {
     const locale = localeForBot(bot.larkAppId);
     const task = unattendedTask(bot.larkAppId, params.sessionId, identityTurnId ?? turnId, locale);
     if (resolved.ok) {
@@ -7209,7 +7252,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   if (!resolved.ok && resolved.reason === 'platform') {
     const page = resolved.authorizeUrl;
     const tag = resolved.error.match(/\[reason=[a-z_]+\]/)?.[0];
-    if (!delegated && ds && definitelyNotAuthorized(resolved.error)) {
+    if (!delegated && ds && !ephemeralWorkflow && definitelyNotAuthorized(resolved.error)) {
       const asked = await askPlatformToAuthorize({ botConfig: bot, openId: sender,
         sessionId: params.sessionId, turnId: senderTurnId,
         replyAnchor: platformAuthorizationReplyAnchorFor(ds, senderTurnId),
@@ -7221,6 +7264,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     }
     return jsonRes(res, 403, { ok: false, error: resolved.error });
   }
+  if (!resolved.ok && ephemeralWorkflow) return jsonRes(res, 403, { ok: false,
+    error: `Application ${bot.larkAppId} needs the run initiator's authorization or additional scopes. In the original Feishu conversation, run /login and complete the requested authorization, then retry this workflow node with --as user.` });
   if (!resolved.ok) return jsonRes(res, 403, { ok: false, error: delegated
     ? `The original user's authorization for ${bot.larkAppId} is missing. Run botmux auth request --scope "<required scopes>" --json and send the link to that human, then retry with --as user. Do not ask the dispatch bot to authorize.`
     : `Application ${bot.larkAppId} needs this user's authorization. Run ${asPrefix}botmux auth request --scope "<required scopes>" --json${asPrefix ? ` and ${asPrefix}botmux auth wait` : ', or send /login in this conversation'}, then retry with --as user.` });
