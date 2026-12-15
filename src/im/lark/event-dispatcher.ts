@@ -58,7 +58,7 @@ import { isTopicHeader, parseTopicHeader } from '../../core/topic-header.js';
 import { commandTriggerArgs, matchCommandTrigger, type CommandTriggerMatch } from '../../services/command-trigger.js';
 import { shouldAutoStartOnNewTopic } from '../../core/auto-start.js';
 import { observeSecretaryV2OwnerMessage, tryHandleSecretaryV2Command } from '../../secretary-v2/command.js';
-import { stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, extractResources, messageMentionsBot, isFooterOnlyBotCardMention, resolveNonsupportMessage, hasResolvedCardText, daemonCommandLanePreview, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, type MentionIdentity } from './message-parser.js';
+import { extractPostListenerText, resolvePostBody, stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, extractResources, messageMentionsBot, isFooterOnlyBotCardMention, resolveNonsupportMessage, hasResolvedCardText, daemonCommandLanePreview, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, type MentionIdentity } from './message-parser.js';
 import { reportMentionDrop, type MentionDropReason } from './mention-drop-telemetry.js';
 import { matchesSubstituteKeywords } from '../../services/substitute-keywords.js';
 import { classifySubstituteIntent } from '../../core/plugins/substitute-intent/gateway.js';
@@ -6367,6 +6367,20 @@ export function externalAuthorizationCommandExempt(text: string): boolean {
   return DAEMON_COMMANDS.has(invocation.cmd);
 }
 
+// Only classify captions we can read in full. Other rich nodes may contain the request.
+export function substitutePostCaption(raw: string): string | undefined {
+  try {
+    const body = resolvePostBody(JSON.parse(raw));
+    if (typeof body.title !== 'string' || !body.content.every(row => Array.isArray(row) && row.every(node =>
+      node?.tag === 'at' || node?.tag === 'img' || (node?.tag === 'text' && typeof node.text === 'string'),
+    ))) return undefined;
+    if (!body.content.some(row => row.some((node: { tag: string }) => node.tag === 'img'))) return undefined;
+    const caption = extractPostListenerText(body);
+    if (/[\p{L}\p{N}]/u.test(caption) && !caption.startsWith('/')) return caption;
+  } catch { /* Unreadable post: keep normal routing. */ }
+  return undefined;
+}
+
 export function extractMessageTextForRouting(message: any): string | null {
   if (!message?.content) return null;
   try {
@@ -9994,13 +10008,15 @@ export function createLarkEventDispatcherRuntime(
       // Existing conversations can use short acknowledgements as instructions.
       // Only a standalone thank-you is safe to classify there without context.
       if (intentPlugin && isAllowed && sender?.sender_type === 'user') {
+        const intentText = inboundMessageType === 'text' ? substituteStripped
+          : inboundMessageType === 'post' ? substitutePostCaption(message.content) : undefined;
         if (explicitlyMentionedThisBot) auditSubstituteRoute('direct_mention');
         else if (!substituteTrigger || isControlCommand || summaryCommandTriggered || commandTrigger || messageListener || pairedForwardSeed) {
           auditSubstituteRoute('other_route');
-        } else if (inboundMessageType !== 'text') auditSubstituteRoute('non_text');
-        else if (message.root_id || message.parent_id || message.upper_message_id) auditSubstituteRoute('quoted_message');
+        } else if (intentText === undefined) auditSubstituteRoute('non_text');
         else {
-          const standaloneThanks = /^(?:(?:收到|已收到)[，,]\s*)?(?:谢谢(?:你|啦|了)?|多谢|感谢(?:你|啦)?|辛苦(?:你|啦|了)?|thanks|thank you)[。.!！\s]*$/iu.test(substituteStripped);
+          const quoted = !!(message.root_id || message.parent_id || message.upper_message_id);
+          const standaloneThanks = inboundMessageType === 'text' && !quoted && /^(?:(?:收到|已收到)[，,]\s*)?(?:谢谢(?:你|啦|了)?|多谢|感谢(?:你|啦)?|辛苦(?:你|啦|了)?|thanks|thank you)[。.!！\s]*$/iu.test(substituteStripped);
           const mayIgnore = () => standaloneThanks || (!ownsSession && !handlers.isSessionOwner?.(routing.anchor, larkAppId));
           if (!mayIgnore()) auditSubstituteRoute('existing_session');
           else {
@@ -10020,7 +10036,7 @@ export function createLarkEventDispatcherRuntime(
             };
             if (!senderCanStillTalk()) return { kind: 'ignored', reason: 'sender lost talk access before classification' };
             if (!currentSubstituteTrigger()) return substituteWasDisabled();
-            const reason = await classifySubstituteIntent(larkAppId, intentPlugin, substituteStripped, primary?.context.signal);
+            const reason = await classifySubstituteIntent(larkAppId, intentPlugin, intentText, primary?.context.signal);
             if (!senderCanStillTalk()) return { kind: 'ignored', reason: 'sender lost talk access during classification' };
             const currentTrigger = currentSubstituteTrigger();
             if (!currentTrigger) return substituteWasDisabled();
