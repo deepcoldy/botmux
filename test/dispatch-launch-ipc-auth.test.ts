@@ -1,7 +1,12 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { dispatchLaunchSourceSecret } from '../src/core/dispatch-launch-source-secret.js';
+import { existsSync } from 'node:fs';
+import {
+  createDaemonDispatchSourceCredentialResolver,
+  dispatchLaunchSourceSecret,
+  resolveCliDispatchSourceCredential,
+} from '../src/core/dispatch-launch-source-secret.js';
 import type { IncomingMessage } from 'node:http';
 import { Readable } from 'node:stream';
 
@@ -263,5 +268,101 @@ describe('dispatch launch IPC request verifier', () => {
     await expect(verify(makeRequest({
       headers: { [DISPATCH_LAUNCH_IPC_HEADERS.timestamp]: String(NOW - 60_001) },
     }))).resolves.toEqual({ ok: false, reason: 'timestamp_out_of_window', httpStatus: 401 });
+  });
+});
+
+describe('CLI and daemon dispatch source credential wiring (#5272)', () => {
+  it('verifies hosted topic-start with a generated per-app key, omits proof on ordinary hosted dispatch, and uses AppSecret for direct', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-dispatch-wiring-'));
+    const hostedSource = {
+      larkAppId: 'cli_hostedsource1',
+      larkAppSecret: 'hosted-app-secret-should-not-be-used',
+      larkTransport: { mode: 'hosted' as const },
+    };
+    const directSource = {
+      larkAppId: 'cli_directsource1',
+      larkAppSecret: 'direct-app-secret',
+      larkTransport: { mode: 'direct' as const },
+    };
+    const nonceStore = createDispatchLaunchIpcNonceStore(clock);
+    const resolveSourceCredential = createDaemonDispatchSourceCredentialResolver(
+      dataDir,
+      () => [hostedSource, directSource],
+    );
+
+    const makeSignedReq = (nonce: string, body: string, sourceAppId: string, sourceSecret?: string) => {
+      const bytes = Buffer.from(body);
+      const sig = signDispatchLaunchIpcRequest({ ...request, nonce, body: bytes, target });
+      const headers: Record<string, string> = {
+        [DISPATCH_LAUNCH_IPC_HEADERS.timestamp]: request.timestamp,
+        [DISPATCH_LAUNCH_IPC_HEADERS.nonce]: nonce,
+        [DISPATCH_LAUNCH_IPC_HEADERS.signature]: sig,
+      };
+      if (sourceSecret) {
+        headers[DISPATCH_LAUNCH_IPC_HEADERS.sourceAppId] = sourceAppId;
+        headers[DISPATCH_LAUNCH_IPC_HEADERS.sourceSignature] = signDispatchLaunchIpcSourceProof({
+          secret: sourceSecret,
+          sourceLarkAppId: sourceAppId,
+          timestamp: request.timestamp,
+          nonce,
+          method: request.method,
+          pathWithQuery: request.pathWithQuery,
+          body: bytes,
+          target,
+        });
+      }
+      return Object.assign(Readable.from([bytes]), {
+        method: request.method,
+        url: request.pathWithQuery,
+        headers,
+        socket: { remoteAddress: '127.0.0.1', localPort: target.ipcPort },
+      }) as unknown as IncomingMessage;
+    };
+
+    try {
+      // 1. Ordinary hosted dispatch omits source proof and verify-mode resolver stays read-only
+      expect(resolveCliDispatchSourceCredential(dataDir, hostedSource, false)).toBeUndefined();
+      expect(resolveSourceCredential(hostedSource.larkAppId)).toBeUndefined();
+      expect(existsSync(join(dataDir, '.dashboard-secret.dispatch-launch-keys', `${hostedSource.larkAppId}.json`))).toBe(false);
+
+      // 2. Hosted topic-start generates a per-app key (not AppSecret) and verifies via daemon resolver
+      const hostedSecret = resolveCliDispatchSourceCredential(dataDir, hostedSource, true);
+      expect(hostedSecret).toBeTruthy();
+      expect(hostedSecret).not.toBe(hostedSource.larkAppSecret);
+      expect(existsSync(join(dataDir, '.dashboard-secret.dispatch-launch-keys', `${hostedSource.larkAppId}.json`))).toBe(true);
+
+      const hostedReq = makeSignedReq(
+        'D'.repeat(43),
+        JSON.stringify({ dispatchId: 'dl_hosted', source: { larkAppId: hostedSource.larkAppId } }),
+        hostedSource.larkAppId,
+        hostedSecret,
+      );
+      await expect(verifyDispatchLaunchIpcRequest(hostedReq, {
+        secret: request.secret,
+        target: { larkAppId: target.larkAppId, bootInstanceId: target.bootInstanceId },
+        nonceStore,
+        clock,
+        resolveSourceCredential,
+      })).resolves.toMatchObject({ ok: true, sourceLarkAppId: hostedSource.larkAppId });
+
+      // 3. Direct mode still uses AppSecret
+      const directSecret = resolveCliDispatchSourceCredential(dataDir, directSource, false);
+      expect(directSecret).toBe(directSource.larkAppSecret);
+      const directReq = makeSignedReq(
+        'E'.repeat(43),
+        JSON.stringify({ dispatchId: 'dl_direct', source: { larkAppId: directSource.larkAppId } }),
+        directSource.larkAppId,
+        directSecret,
+      );
+      await expect(verifyDispatchLaunchIpcRequest(directReq, {
+        secret: request.secret,
+        target: { larkAppId: target.larkAppId, bootInstanceId: target.bootInstanceId },
+        nonceStore,
+        clock,
+        resolveSourceCredential,
+      })).resolves.toMatchObject({ ok: true, sourceLarkAppId: directSource.larkAppId });
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 });

@@ -231,7 +231,7 @@ import {
   type DispatchLaunchPrepareRequestV1,
 } from './core/dispatch-launch-contract.js';
 import { createDispatchLaunchOperationStore } from './core/dispatch-launch-operation-store.js';
-import { dispatchLaunchSourceSecret } from './core/dispatch-launch-source-secret.js';
+import { resolveCliDispatchSourceCredential } from './core/dispatch-launch-source-secret.js';
 import { createDispatchLaunchSourceCoordinator } from './core/dispatch-launch-source.js';
 import { isColdResumeDormant, isPruneProtectedSession, isRealManagedSession, sessionListDisposition } from './cli/session-list-liveness.js';
 import { deferredSuspendNote, DRY_RUN_DEFER_NOTE } from './cli/suspend-output.js';
@@ -20497,9 +20497,11 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     };
     const sourceConfig = botConfigs.find(cfg => cfg.larkAppId === appId);
     // Older targets accept ordinary hosted launches without the optional proof.
-    const sourceAppCredential = startTopic || sourceConfig?.larkTransport?.mode !== 'hosted'
-      ? dispatchLaunchSourceSecret(resolveDataDir(), sourceConfig, 'sign')
-      : undefined;
+    const sourceAppCredential = resolveCliDispatchSourceCredential(
+      resolveDataDir(),
+      sourceConfig,
+      startTopic,
+    );
     const coordinator = createDispatchLaunchSourceCoordinator({
       sourceLarkAppId: appId,
       ...(sourceAppCredential ? { sourceCredential: { larkAppId: appId, secret: sourceAppCredential } } : {}),
