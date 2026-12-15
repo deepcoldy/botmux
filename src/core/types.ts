@@ -393,6 +393,14 @@ export interface DaemonSession {
   codexCapacityOverride?: { model: string; previousSpawnModelOverride?: string };
   /** Formerly pinned workers must also clear their effort launch snapshot. */
   modelPinCleared?: boolean;
+  /** In-memory only. Set when a respawn patch explicitly cleared the worker's
+   *  Antigravity effort because the final model was a `-thinking` id that rejects
+   *  --effort. The next patch for a model that supports effort again must
+   *  re-assert the durable row value once instead of returning the usual empty
+   *  patch (which would retain the cleared worker snapshot). Cleared on that
+   *  re-assertion. Antigravity has no terminal effort writeback, so the row is
+   *  the canonical value. */
+  antigravityEffortClearedForRespawn?: boolean;
   /** True while this session's worker sits in the crash-loop park state: its CLI
    *  is dead, a diagnostic shell is parked, and the NEXT message makes the worker
    *  respawn the CLI itself from its own `lastInitConfig` snapshot — a launch with

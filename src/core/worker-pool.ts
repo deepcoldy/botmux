@@ -12510,11 +12510,28 @@ export function latestPinEffortForRespawn(ds: DaemonSession, launchModel?: strin
       qoderEffort = resolveQoderEffortIntent(ds, cfg, launchModel ?? resolveSessionLaunchModel(ds, cfg));
     } catch { return {}; }
   }
-  if (!ds.session.modelPin && !ds.modelPinCleared && !((claude || qoder) && fallback)
-    && !(qoder && ds.session.qoderEffortIntent)) return {};
   try {
     const cfg = getBot(ds.larkAppId).config;
     const model = launchModel ?? resolveSessionLaunchModel(ds, cfg);
+    // A never-pinned session normally returns an empty patch: the worker keeps
+    // its lastInitConfig effort, which is correct while the model supports it.
+    // But an Antigravity `-thinking` final model rejects --effort outright and
+    // the worker snapshot may still carry a stale level, so the patch must not
+    // be omitted — emit the explicit null tri-state to clear it on respawn.
+    const antigravityEffortRejected = (ds.session.cliId ?? cfg.cliId) === 'antigravity'
+      && reasoningEffortsForCliModel('antigravity', model).length === 0;
+    // The null above clears the worker snapshot. Once the final model can take
+    // effort again, the usual empty patch would retain that cleared snapshot and
+    // silently drop the durable row's level; re-assert it exactly once, then
+    // return to the steady-state empty patch. Antigravity has no terminal
+    // effort writeback, so the row is the canonical value.
+    const reassertClearedAntigravityEffort = ds.antigravityEffortClearedForRespawn === true
+      && !antigravityEffortRejected;
+    if (antigravityEffortRejected) ds.antigravityEffortClearedForRespawn = true;
+    else if (reassertClearedAntigravityEffort) ds.antigravityEffortClearedForRespawn = false;
+    if (!ds.session.modelPin && !ds.modelPinCleared && !((claude || qoder) && fallback)
+      && !(qoder && ds.session.qoderEffortIntent) && !antigravityEffortRejected
+      && !reassertClearedAntigravityEffort) return {};
     const effort = resolveSessionLaunchEffort(ds, cfg, model, fallback);
     return {
       reasoningEffort: qoderEffort ? null : effort ?? null,
