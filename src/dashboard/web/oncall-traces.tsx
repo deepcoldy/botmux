@@ -163,11 +163,14 @@ function useFollowupForm(raw: FollowupSettings | undefined) {
   const [enabled, setEnabled] = useState(raw?.enabled === true);
   const [delay, setDelay] = useState(String(raw?.delayHours ?? 24));
   const [messages, setMessages] = useState(String(raw?.maxMessages ?? 50));
-  const [kib, setKib] = useState(String(Math.round((raw?.maxBytes ?? 128 * 1024) / 1024)));
+  // Hand-edited byte limits need not be whole KiB. Keep the exact value
+  // when saving another field, even within the same follow-up settings.
+  const initialKib = (raw?.maxBytes ?? 128 * 1024) / 1024;
+  const [kib, setKib] = useState(String(initialKib));
   const dirty = enabled !== (raw?.enabled === true)
     || (enabled && (Number(delay) !== (raw?.delayHours ?? 24)
       || Number(messages) !== (raw?.maxMessages ?? 50)
-      || Number(kib) * 1024 !== (raw?.maxBytes ?? 128 * 1024)));
+      || Number(kib) !== initialKib));
   function payload(): FollowupSettings | { enabled: false } | undefined | 'invalid' {
     if (!dirty) return undefined;
     if (!enabled) return { enabled: false };
@@ -176,10 +179,11 @@ function useFollowupForm(raw: FollowupSettings | undefined) {
     const maxKib = Number(kib);
     if (!Number.isInteger(delayHours) || delayHours < 1 || delayHours > 72
       || !Number.isInteger(maxMessages) || maxMessages < 1 || maxMessages > 200
-      || !Number.isInteger(maxKib) || maxKib < 1 || maxKib > 1024) return 'invalid';
+      || (maxKib !== initialKib && !Number.isInteger(maxKib)) || maxKib < 1 || maxKib > 1024) return 'invalid';
     return { enabled: true, delayHours, maxMessages, maxBytes: maxKib * 1024 };
   }
-  return { enabled, setEnabled, delay, setDelay, messages, setMessages, kib, setKib, dirty, payload };
+  const kibStep = Number(kib) === initialKib && !Number.isInteger(initialKib) ? 'any' : 1;
+  return { enabled, setEnabled, delay, setDelay, messages, setMessages, kib, setKib, kibStep, dirty, payload };
 }
 
 type FollowupForm = ReturnType<typeof useFollowupForm>;
@@ -204,7 +208,7 @@ function FollowupBlock({ prefix, titleKey, helpKey, form, busy }: {
         <input type="number" data-input={`${prefix}Messages`} min={1} max={200} step={1} value={form.messages}
           disabled={busy} onChange={event => form.setMessages(event.target.value)} /></label>
       <label><span>{tr('ocTrace.followup.bytes')}</span>
-        <input type="number" data-input={`${prefix}Kib`} min={1} max={1024} step={1} value={form.kib}
+        <input type="number" data-input={`${prefix}Kib`} min={1} max={1024} step={form.kibStep} value={form.kib}
           disabled={busy} onChange={event => form.setKib(event.target.value)} /></label>
     </div>}
   </>;

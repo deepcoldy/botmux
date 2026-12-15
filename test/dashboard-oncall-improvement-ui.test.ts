@@ -220,6 +220,36 @@ it('saves the thread follow-up opt-in as the normalized object and omits it when
   expect(saved).toHaveBeenCalled();
 });
 
+it('preserves byte limits from hand-edited settings until the KiB field itself changes', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const settings = { enabled: true, workingDir: '/repo', traceDir: '/custom',
+    traceThreadFollowup: { enabled: true, delayHours: 24, maxMessages: 50, maxBytes: 1500 },
+    traceChatFollowup: { enabled: true, delayHours: 24, maxMessages: 50, maxBytes: 1900 } };
+  const writes: Partial<typeof settings>[] = [];
+  vi.stubGlobal('fetch', async (_url: string, init?: RequestInit) => {
+    if (init?.method === 'PUT') writes.push(JSON.parse(String(init.body)));
+    return Response.json({ ok: true, defaultOncall: settings });
+  });
+  await act(async () => { mounted = TestRenderer.create(createElement(TraceSettings, {
+    bot: { ...bot, defaultOncall: settings }, saved: vi.fn(),
+  })); });
+  const root = mounted!.root;
+  expect(root.findAllByProps({ 'data-action': 'save-traces' })).toHaveLength(0);
+  const change = (name: string, value: string) => act(async () =>
+    root.findByProps({ 'data-input': name }).props.onChange({ target: { value } }));
+  const save = () => act(async () => root.findByProps({ 'data-action': 'save-traces' }).props.onClick());
+  await change('traceChatFollowupDelay', '12');
+  await save();
+  expect(writes[0].traceThreadFollowup).toBeUndefined();
+  expect(writes[0].traceChatFollowup).toEqual({ ...settings.traceChatFollowup, delayHours: 12 });
+  await change('traceThreadFollowupKib', '1.5');
+  await save();
+  expect(writes).toHaveLength(1);
+  await change('traceThreadFollowupKib', '1');
+  await save();
+  expect(writes[1].traceThreadFollowup?.maxBytes).toBe(1024);
+});
+
 it('validates follow-up ranges before saving and sends enabled:false to turn a persisted opt-in off', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const settings = { enabled: true, workingDir: '/repo', traceDir: '/custom',
