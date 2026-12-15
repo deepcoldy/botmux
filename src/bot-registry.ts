@@ -2618,6 +2618,10 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * {@link noCotChats} (`/cot off`).
   */
   cotEnabled?: boolean;
+  /** Whether CoT messages and unified reply card activity include internal
+   *  `thinking` blocks. Default ON (absent/undefined = show); explicit false
+   *  hides `thinking` while keeping mid-turn `text` narration and tool calls. */
+  cotShowThinking?: boolean;
   /** Legacy tool-output preference; false still suppresses result bodies. */
   thinkingCardToolResult?: boolean;
   /** Show tool-call nodes in unified reply cards. Default on; false keeps thinking text. */
@@ -5754,6 +5758,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       pinStreamingCard: entry.pinStreamingCard === true || undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
       cotEnabled: normalizeCotEnabled(entry) ? undefined : false,
+      cotShowThinking: entry.cotShowThinking === false ? false : undefined,
       // Default ON, same convention as cotEnabled: an absent key means the
       // <sender> tag is injected, so existing prompts are unchanged.
       senderTag: entry.senderTag === false ? false : undefined,

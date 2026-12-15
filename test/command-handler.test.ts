@@ -836,6 +836,10 @@ vi.mock('../src/services/cot-mode-store.js', () => ({
   setCotMode: vi.fn(async () => ({ ok: true })),
 }));
 
+vi.mock('../src/services/card-prefs-store.js', () => ({
+  updateBotCardPrefs: vi.fn(async () => ({ ok: true })),
+}));
+
 vi.mock('../src/im/lark/cot-message.js', () => ({
   handleCotThinkingUpdate: vi.fn(() => true),
   prepareCotMessageBeforeReply: vi.fn(async () => {}),
@@ -852,6 +856,7 @@ import { qoderProjectSlug } from '../src/services/qoder-sessions.js';
 import { assistantUserHome, assistantWorkDir } from '../src/core/assistant-mode.js';
 import { setChatStreamingCardPin } from '../src/services/pin-streaming-card-mode-store.js';
 import { setCotMode } from '../src/services/cot-mode-store.js';
+import { updateBotCardPrefs } from '../src/services/card-prefs-store.js';
 import { handleCotThinkingUpdate } from '../src/im/lark/cot-message.js';
 import { writeRoleFile, deleteRoleFile, writeTeamRoleFile, deleteTeamRoleFile, resolveRole, resolveRoleFile, readRoleFileStrict, writeRoleComposition, MAX_ROLE_BYTES } from '../src/core/role-resolver.js';
 import { setBotCapability, clearBotCapability } from '../src/services/bot-profile-store.js';
@@ -16044,9 +16049,10 @@ describe('/card — operator / canOperate gate', () => {
 
 describe('/cot — thinking-process message switch (operator / canOperate)', () => {
   const CHAT_ID = 'oc_chat_1';
-  const botWith = (config: Record<string, unknown>) =>
+  const botWith = (config: Record<string, unknown>, resolvedAllowedUsers: string[] = ['ou_owner']) =>
     vi.mocked(getBot).mockImplementation(((id: string = 'app-1') => ({
       botName: 'Claude',
+      resolvedAllowedUsers,
       config: { larkAppId: id, larkAppSecret: 's', cliId: 'claude-code' as const, ...config },
     })) as any);
 
@@ -16210,6 +16216,57 @@ describe('/cot — thinking-process message switch (operator / canOperate)', () 
       restore.forEach(reset => reset());
       realFs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('/cot thinking off|on updates cotShowThinking for bot admins and /cot thinking reports status', async () => {
+    vi.mocked(updateBotCardPrefs).mockResolvedValue({ ok: true } as any);
+    const deps = makeDeps();
+
+    await handleCotCommand(ROOT_ID, LARK_APP_ID, CHAT_ID, 'ou_owner', '/cot thinking off', deps);
+    expect(updateBotCardPrefs).toHaveBeenLastCalledWith(LARK_APP_ID, { cotShowThinking: false });
+    expect((deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1]).toContain('全群生效');
+
+    await handleCotCommand(ROOT_ID, LARK_APP_ID, CHAT_ID, 'ou_owner', '/cot thinking\ton', deps);
+    expect(updateBotCardPrefs).toHaveBeenLastCalledWith(LARK_APP_ID, { cotShowThinking: true });
+    expect((deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[1][1]).toContain('显示');
+
+    botWith({ cotEnabled: true, cotShowThinking: false });
+    await handleCotCommand(ROOT_ID, LARK_APP_ID, CHAT_ID, 'ou_owner', '/cot thinking', deps);
+    expect((deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[2][1]).toContain('已隐藏');
+
+    // /cot status appends a hint when internal thinking is hidden.
+    await handleCotCommand(ROOT_ID, LARK_APP_ID, CHAT_ID, 'ou_owner', '/cot status', deps);
+    expect((deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[3][1]).toContain('隐藏');
+  });
+
+  it('/cot thinking on|off enforces the bot-admin gate (rejects non-admins and open-mode bots)', async () => {
+    const deps = makeDeps();
+    // Non-operator rejected before subcommand.
+    vi.mocked(canOperate).mockReturnValue(false);
+    await handleCotCommand(ROOT_ID, LARK_APP_ID, CHAT_ID, 'ou_random', '/cot thinking off', deps);
+    expect((deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1]).toContain('仅授权用户');
+    expect(updateBotCardPrefs).not.toHaveBeenCalled();
+
+    // Operator who is not in resolvedAllowedUsers (e.g. open-mode bot or peer bot) is rejected on write.
+    vi.mocked(canOperate).mockReturnValue(true);
+    botWith({ cotEnabled: true }, []);
+    await handleCotCommand(ROOT_ID, LARK_APP_ID, CHAT_ID, 'ou_owner', '/cot thinking off', deps);
+    expect(updateBotCardPrefs).not.toHaveBeenCalled();
+
+    botWith({ cotEnabled: true }, ['ou_other_admin']);
+    await handleCotCommand(ROOT_ID, LARK_APP_ID, CHAT_ID, 'ou_owner', '/cot thinking off', deps);
+    expect(updateBotCardPrefs).not.toHaveBeenCalled();
+  });
+
+  it('/cot show in legacy mode reports show_armed when handleCotThinkingUpdate suppresses a thinking-only cache', async () => {
+    botWith({ cotEnabled: true, cotShowThinking: false });
+    vi.mocked(handleCotThinkingUpdate).mockReturnValueOnce(false);
+    const ds = makeDaemonSession();
+    ds.lastThinkingUpdate = { entries: [{ kind: 'thinking', text: 'hidden' }], turnId: 'om_turn9' };
+    const deps = makeDeps(ds);
+    vi.mocked(existsSync).mockReturnValueOnce(false);
+    await handleCotCommand(ROOT_ID, LARK_APP_ID, CHAT_ID, 'ou_owner', '/cot show', deps);
+    expect((deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1]).toContain('下个 turn');
   });
 });
 

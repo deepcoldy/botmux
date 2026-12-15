@@ -15661,6 +15661,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     taskProgressInCard: cardPrefs.taskProgressInCard,
     taskProgressMinSteps: cardPrefs.taskProgressMinSteps,
     cotEnabled: cardPrefs.cotEnabled,
+    cotShowThinking: cardPrefs.cotShowThinking,
     replyCardShowTools: cardPrefs.replyCardShowTools,
     replyCardNativeCot: cardPrefs.replyCardNativeCot,
     senderTag: cardPrefs.senderTag,
@@ -15903,6 +15904,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     replyFooterVoice?: unknown;
     showReplyTiming?: unknown;
     thinkingCardToolResult?: unknown;
+    cotShowThinking?: unknown;
     replyCardShowTools?: unknown;
     replyCardNativeCot?: unknown;
     usageDisplay?: unknown;
@@ -15928,6 +15930,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
   const patch: ReplyFooterPreferences & {
     showReplyTiming?: boolean;
     thinkingCardToolResult?: boolean;
+    cotShowThinking?: boolean;
     replyCardShowTools?: boolean;
     replyCardNativeCot?: boolean;
     usageDisplay?: UsageDisplayMode;
@@ -16033,6 +16036,10 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     patch.codexBrowserAutoApproveOrigins = body.codexBrowserAutoApproveOrigins;
   }
   if (typeof body.thinkingCardToolResult === 'boolean') patch.thinkingCardToolResult = body.thinkingCardToolResult;
+  if (body.cotShowThinking !== undefined) {
+    if (typeof body.cotShowThinking !== 'boolean') return jsonRes(res, 400, { ok: false, error: 'cotShowThinking must be boolean' });
+    patch.cotShowThinking = body.cotShowThinking;
+  }
   if (body.replyCardNativeCot !== undefined) {
     if (typeof body.replyCardNativeCot !== 'boolean') return jsonRes(res, 400, { ok: false, error: 'replyCardNativeCot must be boolean' });
     patch.replyCardNativeCot = body.replyCardNativeCot;

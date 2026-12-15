@@ -517,7 +517,13 @@ export async function flushTurnReplyTools(ds: DaemonSession, turnId: string, dis
       && ds.cotHeldForBackground.dispatchAttempt === dispatchAttempt);
   const work = updateTurnReplyCard(ds, turnId, {
     kind: 'tools', tools: visible ? publicReplyCardTools(next.msg.entries, cfg.thinkingCardToolResult !== false) : [],
-    activity: visible ? publicReplyCardActivity(next.msg.entries) : [],
+    activity: visible
+      ? publicReplyCardActivity(
+          next.msg.entries,
+          cfg.cotShowThinking !== false,
+          !ds.session.adoptedFrom && !ds.initConfig?.adoptMode,
+        )
+      : [],
     ...(allowWhileTerminal ? { allowWhileTerminal: true } : {}),
   }, next.send, { dispatchAttempt, owns: next.owns }).then(() => undefined);
   let running = toolFlushes.get(ds);

@@ -364,6 +364,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     // env + built-in default); the editor shows this when the bot has no override.
     botLoopBreakerDefault: resolveBotLoopBreaker({ global: readGlobalConfig().botLoopBreaker }),
     cotEnabled: normalizeCotEnabled(j),
+    cotShowThinking: j?.cotShowThinking !== false,
     replyCardShowTools: j?.replyCardShowTools !== false,
     replyCardNativeCot: j?.replyCardNativeCot === true,
     senderTag: j?.senderTag !== false,
@@ -521,6 +522,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   replyCardRecapDefault: boolean;
   streamingCardFoldedLayout: boolean | undefined;
   streamingCardAutoTitle: boolean | undefined;
+  cotShowThinking: boolean | undefined;
   foldBackgroundUpdates: boolean | undefined;
   suppressResumeSuccessNotice: boolean | undefined;
   receivedReactionEmoji: string | null;
@@ -567,6 +569,8 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
       ? rawEntry.streamingCardFoldedLayout : undefined,
     streamingCardAutoTitle: typeof rawEntry?.streamingCardAutoTitle === 'boolean'
       ? rawEntry.streamingCardAutoTitle : undefined,
+    cotShowThinking: typeof rawEntry?.cotShowThinking === 'boolean'
+      ? rawEntry.cotShowThinking : undefined,
     foldBackgroundUpdates: typeof rawEntry?.foldBackgroundUpdates === 'boolean'
       ? rawEntry.foldBackgroundUpdates : undefined,
     // 静默恢复回执是默认关的 opt-in 布尔：离线稀疏聚合必须原样带回，否则已保存的 true
