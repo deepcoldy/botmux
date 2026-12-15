@@ -1273,6 +1273,22 @@ export async function fetchDetectedModels(
 }
 
 /**
+ * A saved Bot profile is only a valid probe context while its persisted CLI
+ * selection is still the option being edited.  When a user switches the CLI
+ * in the Dashboard before saving, passing that Bot id would deliberately make
+ * the server reject the probe (it must not use, for example, a TraeX profile
+ * to discover Oh My Pi models).  In that draft state, query the host runtime
+ * instead so a locally installed CLI can populate its picker.
+ */
+export function modelCatalogBotIdForSelection(
+  selectedKey: string,
+  persistedKey: string,
+  appId: string | undefined,
+): string | undefined {
+  return selectedKey === persistedKey ? appId : undefined;
+}
+
+/**
  * Fetch the list of available DSH profiles from the daemon.
  * Returns an empty array on any error.
  */
