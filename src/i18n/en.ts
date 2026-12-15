@@ -1271,6 +1271,7 @@ export const messages: Record<string, string> = {
   'cmd.resume.none': '⚠️ There is no closed session to resume here.',
   'cmd.resume.lane_unsupported': 'ℹ️ That session is a parallel-lane shadow and cannot be resumed with /resume. Continue in the original session.',
   'cmd.resume.primary_unsupported': 'ℹ️ This deployment runs durable coordination (primary); /resume is not supported yet. Click "Resume session" on the original session\'s close card instead.',
+  'cmd.close.admission_busy': 'The bot is busy. This close request did not run. Please try again shortly.',
   'cmd.close.primary_unsupported': 'ℹ️ This deployment runs durable coordination (primary). This request did not enter the durable close path, so local close was refused. Send a plain `/close` in the topic again; `/close wt` and card-confirmed worktree deletion are not supported yet.',
   'cmd.remote_runner.no_binding': 'ℹ️ No provider session is bound; the provider was not started.',
   'help.remote_runner_adopt': '/adopt [target]     - Ask the remote provider to list, select or bind an existing agent session',
