@@ -79,13 +79,18 @@ async function readChat(appId: string, chatId: string, since: number, through: n
   return { messages };
 }
 
+// Older rows in the per-app store may not carry an explicit app ID.
+function sessionsForApp(appId: string): Session[] {
+  return listSessionsStrict().filter(row => !row.larkAppId || row.larkAppId === appId);
+}
+
 // Bound a chat sample by the next session in this bot's group, even if it
 // has already closed, was protected or never acquired a trace directory.
-function chatBoundary(session: Session, until: number, sample?: { messages: any[]; limit: number }) {
+function chatBoundary(appId: string, session: Session, until: number, sample?: { messages: any[]; limit: number }) {
   const created = Date.parse(session.createdAt);
   const roots = new Set<string>();
   let nextRoot: string | undefined;
-  for (const row of listSessionsStrict()) {
+  for (const row of sessionsForApp(appId)) {
     if (row.sessionId === session.sessionId || row.chatId !== session.chatId) continue;
     const start = Date.parse(row.createdAt);
     if (!Number.isFinite(start)) throw new Error('invalid_chat_session_start');
@@ -147,7 +152,7 @@ export async function collectOncallTraceFollowup(
       const reply = (chat ? session.lastTurn?.deliveredAt : undefined) ?? session.lastTurn?.at;
       const start = chat ? reply! : closed;
       const deadline = Math.min(cursor.until, start + settings.delayHours * 3600_000);
-      const until = chat ? chatBoundary(session, deadline).until : deadline;
+      const until = chat ? chatBoundary(appId, session, deadline).until : deadline;
       const due = cursor.phase === 'final' && cursor.failures ? cursor.nextAt : Math.min(cursor.nextAt, until);
       if (due > now()) return due;
       const since = Math.max(Date.parse(session.createdAt), reply ?? 0, Date.parse(meta.followupAfter ?? '') || 0,
@@ -170,7 +175,7 @@ export async function collectOncallTraceFollowup(
       if (!current() || meta.status !== 'closed' || meta.closedAt !== plan.closedAt
         || JSON.stringify(meta[field]) !== JSON.stringify(plan.cursor)) return;
       const at = now();
-      const boundary = chat ? chatBoundary(session, plan.until,
+      const boundary = chat ? chatBoundary(appId, session, plan.until,
         read && { messages: read.messages, limit: settings.maxMessages }) : undefined;
       const until = boundary?.until ?? plan.until;
       const cursor = advanceFollowup({ ...plan.cursor, until }, plan.final, !read, at);
@@ -216,7 +221,7 @@ export function createOncallTraceFollowupSweeper(appId: string, deps: FollowupDe
       const now = deps.now ?? Date.now;
       // At most 72h of collection plus one day for retries and restart recovery.
       const cutoff = now() - 4 * 86400_000;
-      const sessions = listSessionsStrict();
+      const sessions = sessionsForApp(appId);
       // A new session ends the previous chat window before the timer fires.
       const latest = new Map<string, number>();
       if (chat?.enabled) for (const row of sessions) {

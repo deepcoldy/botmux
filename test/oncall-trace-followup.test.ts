@@ -10,7 +10,7 @@ import type { DaemonSession } from '../src/core/types.js';
 import { handleSkillFeedbackCardAction, buildFeedbackElement } from '../src/im/lark/skill-feedback-card.js';
 import * as cards from '../src/im/lark/card-handler.js';
 import { normalizeFeedbackPolicy } from '../src/services/feedback-policy.js';
-import { ensureSessionOncallTraceDir, recordOncallTraceClosed, recordOncallTraceTurn } from '../src/services/oncall-trace.js';
+import { ensureSessionOncallTraceDir, recordOncallTraceClosed, recordOncallTraceTurn, withOncallTraceSupplement } from '../src/services/oncall-trace.js';
 import { collectOncallTraceFollowup, createOncallTraceFollowupSweeper, recordOncallTraceFeedback } from '../src/services/oncall-trace-runtime.js';
 import { expireOncallTraces } from '../src/services/oncall-trace-view.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
@@ -468,6 +468,39 @@ it('ends the flat window on the next same-group session even while cached or aft
   time += 24 * hour;
   await createOncallTraceFollowupSweeper(app, { now, readChat })();
   expect(readChat).toHaveBeenCalledTimes(2);
+});
+
+it('keeps the group window open across another app’s session in the same chat', async () => {
+  flatSession();
+  bot.defaultOncall!.traceChatFollowup = parseTraceFollowup({ enabled: true });
+  await close();
+  const other = sessions.createSession(chat, 'other-root', 'Other', 'group', 'chat');
+  other.larkAppId = 'cli_other';
+  other.createdAt = new Date(time + hour).toISOString();
+  sessions.updateSession(other);
+  time += 2 * hour;
+  const readChat = vi.fn(async () => ({ messages: [flatMessage('later', time - 1)] }));
+  await createOncallTraceFollowupSweeper(app, { now, readChat })();
+  expect(readChat).toHaveBeenCalledWith(app, chat, session.lastTurn!.at, time, expect.any(Number));
+  expect(events().at(-1)).toMatchObject({ type: 'chat_followup', count: 1, final: false });
+});
+
+it('discards an in-flight batch when another writer schedules a retry in the same phase', async () => {
+  flatSession();
+  bot.defaultOncall!.traceChatFollowup = parseTraceFollowup({ enabled: true });
+  await close();
+  const retry = { ...meta().chatFollowup, failures: 1, nextAt: time + 5 * 60_000 };
+  const readChat = vi.fn(async () => {
+    await withOncallTraceSupplement({ bot, session, protection, fresh: () => sessions.getSessionFresh(session.sessionId) },
+      (_, writer) => writer.save(retry));
+    return { messages: [flatMessage('stale', time - 1)] };
+  });
+  await collectOncallTraceFollowup(app, session.sessionId, { now, readChat });
+  expect(meta().chatFollowup).toEqual(retry);
+  expect(events().map(row => row.type)).toEqual(['session_closed']);
+  expect(existsSync(join(path, 'followups'))).toBe(false);
+  await createOncallTraceFollowupSweeper(app, { now, readChat })();
+  expect(readChat).toHaveBeenCalledTimes(1);
 });
 
 it('rechecks the group cutoff and opt-in after a slow read', async () => {
