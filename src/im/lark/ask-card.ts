@@ -12,7 +12,7 @@ import type {
   AskResult,
   PendingAsk,
 } from '../../core/ask-types.js';
-import { AskDispatchError, isNativeAsyncAskOrigin } from '../../core/ask-types.js';
+import { AskDispatchError, hasAskCardShell, isNativeAsyncAskOrigin } from '../../core/ask-types.js';
 import { applyAskForm, getAskSnapshot, isPermissionAskOriginCurrent, submitAsk, submitAskChoices, submitAskForm, toggleAsk, tryResolveAsk } from '../../core/ask-broker.js';
 import { sanitizeAskAnswererLabel } from '../../core/ask-args.js';
 import { askChoiceProblem } from '../../core/ask-choice.js';
@@ -21,7 +21,7 @@ import { t, localeForBot, type Locale } from '../../i18n/index.js';
 import {
   ASK_CARD_ELEMENT_LIMIT, ASK_DENSITIES, askCardConfig, askFooter, askPresentation, askReplyHint, buildAskChoiceBody, buildAskListBody,
   buildAskSettledBody, countCardElements, deadlineLine, escapeAnswerText, escapeMd, escapeQuestion, pendingHeader, settledHeader, submittedByLine,
-  askActorName, askActorText, askRowLayoutApplies, timeoutDefaultDetail, timeoutDefaultNote,
+  askActorName, askActorText, askRowLayoutApplies, shellPendingFooterLine, shellSettledFooterLine,
   type AskDensity,
 } from './ask-card-look.js';
 import { formValueTypes, parseAskChoiceFormValue } from './ask-choice-form.js';
@@ -988,11 +988,16 @@ function renderAskCardWithCap(
   // Caller Markdown (`--body-file`) above the question; mentions were removed on admission.
   // It is never shortened: the byte fitter cuts option descriptions and the question first.
   if (ask.bodyMarkdown) elements.push({ tag: 'markdown', content: ask.bodyMarkdown });
+  const afterBody = elements.length;
+  // Any card shell field switches to the shell look: compact footers, a status tag next to a
+  // caller title, plain-language endings. Without one the card is exactly what it always was.
+  const shell = hasAskCardShell(ask);
+  const boldQuestion = ask.bodyMarkdown !== undefined;
   let header: Record<string, unknown>;
   let descriptionsTruncated: boolean;
   if (!result && density === 'list') {
     // Too large for any control within the element limit: list it, answer by chat reply.
-    const body = buildAskListBody(ask, { locale, prompt, descriptionCap });
+    const body = buildAskListBody(ask, { locale, prompt, descriptionCap, boldQuestion });
     header = pendingHeader(ask, locale, 'text_reply');
     if (mention) elements.push({ tag: 'markdown', content: mention });
     // A click-only ask that reached the list fallback has no controls and text
@@ -1003,10 +1008,14 @@ function renderAskCardWithCap(
       : ask.deliveryTarget || isNativeAsyncAskOrigin(ask.originKind)
         ? askReplyHint(ask, locale) ?? ''
         : t('card.ask.list_reply_hint', undefined, locale);
-    elements.push(...body.elements, askFooter(deadlineLine(ask, locale) + timeoutDefaultNote(ask, locale), [
-      listHint,
-      body.descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
-    ]));
+    elements.push(...body.elements, shell
+      ? askFooter(shellPendingFooterLine(ask, locale, listHint), [
+        body.descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
+      ])
+      : askFooter(deadlineLine(ask, locale), [
+        listHint,
+        body.descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
+      ]));
     descriptionsTruncated = body.descriptionsTruncated;
   } else if (presentation === 'input_form') {
     const capped = { ...ask, questions: ask.questions.map(q => ({ ...q, prompt: capPrompt(q.prompt, promptCap, locale) })) };
@@ -1022,31 +1031,43 @@ function renderAskCardWithCap(
     const reasonText = valueCap !== undefined && rawReason.length > valueCap
       ? escapeMd(capChars(rawReason, valueCap)) + t('card.ask.value_truncated', undefined, locale)
       : escapeMd(rawReason);
-    const detail = permission?.detail ?? timeoutDefaultDetail(ask, result, locale) ?? (result.kind !== 'invalidated' ? undefined
+    // A shell card says how it ended in its footer (see shellSettledFooterLine), not in the body.
+    const detail = permission?.detail ?? (shell || result.kind !== 'invalidated' ? undefined
       : result.failureCode === 'claimant_gone' ? t('card.ask.invalidated_claimant_gone', undefined, locale)
         : result.failureCode === 'answer_undelivered' ? t('card.ask.invalidated_answer_undelivered', undefined, locale)
           : reasonText);
     // A button-row card settles flat (question, then 「✓ option」) like it was drawn.
     const settledDensity = askRowLayoutApplies(ask) && (density === 'rows' || density === 'compact') ? 'bare' : density;
-    const body = buildAskSettledBody(ask, result, { locale, prompt, descriptionCap, detail, density: settledDensity, valueCap });
+    const body = buildAskSettledBody(ask, result, { locale, prompt, descriptionCap, detail, density: settledDensity, valueCap, boldQuestion });
     header = settledHeader(ask, result, locale, permission?.headline);
     elements.push(...body.elements);
     if (permission?.autoApproveEnabled) {
       elements.push(buildDisablePermissionAutoApproveElement(ask.larkAppId, locale));
     }
-    elements.push(askFooter(result.kind === 'answered'
+    elements.push(askFooter(shell ? shellSettledFooterLine(ask, result, locale) : result.kind === 'answered'
       ? submittedByLine(result.by, ask, locale) : deadlineLine(ask, locale)));
     descriptionsTruncated = body.descriptionsTruncated;
   } else {
     const confirmEmptyArmed = !!opts?.confirmEmptyArmed;
-    const body = buildAskChoiceBody(ask, { locale, density, prompt, descriptionCap, confirmEmptyArmed });
+    const body = buildAskChoiceBody(ask, { locale, density, prompt, descriptionCap, confirmEmptyArmed, boldQuestion });
     header = pendingHeader(ask, locale, presentation);
     if (mention) elements.push({ tag: 'markdown', content: mention });
-    elements.push(...body.elements, askFooter(deadlineLine(ask, locale) + timeoutDefaultNote(ask, locale), [
-      askReplyHint(ask, locale) ?? '',
-      body.descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
-    ]));
+    elements.push(...body.elements, shell
+      ? askFooter(shellPendingFooterLine(ask, locale, askReplyHint(ask, locale)), [
+        body.descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
+      ])
+      : askFooter(deadlineLine(ask, locale), [
+        askReplyHint(ask, locale) ?? '',
+        body.descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
+      ]));
     descriptionsTruncated = body.descriptionsTruncated;
+  }
+  // A rule between the caller Markdown and a question drawn without its grey block (a question
+  // in a grey block is already set apart).
+  if (ask.bodyMarkdown) {
+    const next = elements.slice(afterBody).find(e => !(e.tag === 'markdown' && e.content === mention));
+    const first = next?.tag === 'form' ? (next.elements as Array<Record<string, unknown>> | undefined)?.[0] : next;
+    if (!(first?.tag === 'column_set' && first.background_style === 'qblock')) elements.splice(afterBody, 0, { tag: 'hr' });
   }
   return { descriptionsTruncated, json: JSON.stringify({
     schema: '2.0', config: askCardConfig(), header, body: { vertical_spacing: '12px', elements },

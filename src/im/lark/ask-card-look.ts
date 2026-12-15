@@ -51,7 +51,7 @@ export const ASK_DENSITIES: readonly AskDensity[] = ['rows', 'compact', 'dropdow
  * Last-resort body for an Ask too large for any control: one Markdown block listing each
  * question and its options (with descriptions); the footer asks for a chat reply instead.
  */
-export function buildAskListBody(ask: PendingAsk, options: { locale: Locale; prompt: (text: string) => string; descriptionCap: number }):
+export function buildAskListBody(ask: PendingAsk, options: { locale: Locale; prompt: (text: string) => string; descriptionCap: number; boldQuestion?: boolean }):
   { elements: El[]; descriptionsTruncated: boolean } {
   let descriptionsTruncated = false;
   const blocks = ask.questions.map((q, i) => {
@@ -61,7 +61,8 @@ export function buildAskListBody(ask: PendingAsk, options: { locale: Locale; pro
       return `• ${text.content.replace(/\n/g, '\n   ')}`;
     });
     const [first = '', ...rest] = options.prompt(q.prompt).trim().split('\n');
-    return [`${ask.questions.length > 1 ? `${i + 1}\\. ` : ''}${first.trim()}`, ...rest, ...lines].join('\n');
+    const line = first.trim();
+    return [`${ask.questions.length > 1 ? `${i + 1}\\. ` : ''}${options.boldQuestion && line ? `**${line}**` : line}`, ...rest, ...lines].join('\n');
   });
   return { descriptionsTruncated, elements: [{ tag: 'markdown', content: blocks.join('\n\n') }] };
 }
@@ -132,12 +133,14 @@ export function askEyebrow(q: AskQuestion, locale: Locale, how?: string): El {
     content: `<font color='${color}'>**${how ? `${text} · ${t(how, undefined, locale)}` : text}**</font>` };
 }
 
-/** The question in heading size without bold, numbered when the Ask has several; lines after the first stay normal size. */
-export function questionHeading(prompt: string, index: number, total: number): El[] {
+/** The question in heading size, numbered when the Ask has several; lines after the first stay normal size.
+ *  Not bold, except on a card with caller Markdown (`--body-file`), where it sets the question apart from the body. */
+export function questionHeading(prompt: string, index: number, total: number, bold = false): El[] {
   const [first = '', ...rest] = prompt.trim().split('\n');
+  const line = first.trim();
   // Keep the visible number literal now that it is no longer inside a bold span.
   const heading: El = { tag: 'markdown', text_size: 'heading', margin: '0px 0px -2px 0px',
-    content: `${total > 1 ? `${index + 1}\\. ` : ''}${first.trim()}` };
+    content: `${total > 1 ? `${index + 1}\\. ` : ''}${bold && line ? `**${line}**` : line}` };
   const more = rest.join('\n').trim();
   return more ? [heading, { tag: 'markdown', text_size: 'normal', content: more }] : [heading];
 }
@@ -213,12 +216,13 @@ export function askRowLayoutApplies(ask: Pick<PendingAsk, 'layout' | 'originKind
     && options.every(o => !o.description && [...rowLabel(o)].length <= ASK_ROW_MAX_LABEL_CHARS);
 }
 
-/** One row of buttons, each answering with the same `ask_select` callback as a quick row. The
- *  recommended option (a 「（推荐）」 label or the `--timeout-default` key) is the filled one. */
-export function askButtonRow(ask: Pick<PendingAsk, 'askId' | 'nonce' | 'timeoutDefaultKey'>, q: AskQuestion): El {
+/** One row of buttons, each answering with the same `ask_select` callback as a quick row. Only a
+ *  recommended option (a 「（推荐）」 label) is filled; the `--timeout-default` option is named in
+ *  the footer instead, so it does not read as a recommendation. */
+export function askButtonRow(ask: Pick<PendingAsk, 'askId' | 'nonce'>, q: AskQuestion): El {
   return { tag: 'column_set', flex_mode: 'flow', horizontal_spacing: '8px', columns: q.options.map(o => ({
     tag: 'column', width: 'auto', elements: [{
-      tag: 'button', type: isRecommended(q, o) || o.key === ask.timeoutDefaultKey ? 'primary_filled' : 'default',
+      tag: 'button', type: isRecommended(q, o) ? 'primary_filled' : 'default',
       text: plain(rowLabel(o)),
       behaviors: [{ type: 'callback', value: { action: 'ask_select', ask_id: ask.askId, nonce: ask.nonce, key: o.key } }],
     }],
@@ -283,12 +287,16 @@ export function settledHeader(ask: PendingAsk, result: AskResult, locale: Locale
     return permissionAnswerAllows(result) ? askHeader(t('card.ask.header.permission_allowed', undefined, locale), 'green')
       : askHeader(t('card.ask.header.permission_denied', undefined, locale), 'grey');
   }
-  // A caller title stays after settlement; only the colour (and a status suffix when
-  // nobody answered) changes.
+  // A caller title stays after settlement as it was; the colour changes and the status is a
+  // tag next to it.
   if (ask.title !== undefined) {
-    if (result.kind === 'answered') return askHeader(ask.title, 'green');
-    const status = t(result.kind === 'timedOut' ? 'card.ask.header.timed_out' : 'card.ask.header.invalidated', undefined, locale);
-    return askHeader(t('card.ask.header.titled_status', { title: ask.title, status }, locale), 'grey');
+    // text_tag has no 'grey' (an unknown colour renders blue); 'neutral' is the grey tag.
+    const [status, color] = result.kind === 'answered' ? ['card.ask.header.tag_answered', 'green']
+      : result.kind === 'timedOut' ? result.defaultApplied === true ? ['card.ask.header.tag_timed_out_default', 'neutral']
+        : ['card.ask.header.timed_out', 'neutral']
+        : ['card.ask.header.invalidated', 'neutral'];
+    return askHeader(ask.title, result.kind === 'answered' ? 'green' : 'grey', undefined,
+      [{ tag: 'text_tag', text: plain(t(status, undefined, locale)), color }]);
   }
   const title = result.kind === 'answered' ? t('card.ask.header.answered', undefined, locale)
     : permissionHeadline ?? t(result.kind === 'timedOut' ? 'card.ask.header.timed_out' : 'card.ask.header.invalidated', undefined, locale);
@@ -304,8 +312,9 @@ export function pendingHeader(ask: PendingAsk, locale: Locale, presentation: Ask
   return askHeader(title, ask.template ?? 'blue', subtitle);
 }
 
-function askHeader(title: string, template: string, subtitle?: string): El {
-  return { title: plain(title), ...(subtitle ? { subtitle: plain(subtitle) } : {}), template, padding: '12px 12px 12px 12px' };
+function askHeader(title: string, template: string, subtitle?: string, tags?: El[]): El {
+  return { title: plain(title), ...(subtitle ? { subtitle: plain(subtitle) } : {}), ...(tags ? { text_tag_list: tags } : {}),
+    template, padding: '12px 12px 12px 12px' };
 }
 
 export interface AskBodyOptions {
@@ -315,6 +324,8 @@ export interface AskBodyOptions {
   prompt: (text: string) => string;
   descriptionCap: number;
   confirmEmptyArmed?: boolean;
+  /** Bold question line (a card with `--body-file`). */
+  boldQuestion?: boolean;
   /** Tags each leaf with its role (the reply card gives them element IDs for the shared-context projection). */
   stamp?: (role: AskElementRole, element: El) => El;
 }
@@ -335,7 +346,7 @@ export function buildAskChoiceBody(ask: PendingAsk, options: AskBodyOptions): { 
   const wrap = (children: El[]) => density === 'bare' ? children : [questionBlock(children)];
   const head = (q: AskQuestion, i: number, how?: string) => [
     ...(density === 'bare' ? [] : [stamp('control', askEyebrow(q, locale, how))]),
-    ...questionHeading(options.prompt(q.prompt), i, total).map(element => stamp('question', element)),
+    ...questionHeading(options.prompt(q.prompt), i, total, options.boldQuestion).map(element => stamp('question', element)),
   ];
 
   if (presentation === 'text_reply') {
@@ -350,7 +361,7 @@ export function buildAskChoiceBody(ask: PendingAsk, options: AskBodyOptions): { 
   if (presentation === 'quick' && (density === 'rows' || density === 'compact') && askRowLayoutApplies(ask)) {
     const q = ask.questions[0]!;
     return { descriptionsTruncated: false, elements: [
-      ...questionHeading(options.prompt(q.prompt), 0, 1).map(element => stamp('question', element)),
+      ...questionHeading(options.prompt(q.prompt), 0, 1, options.boldQuestion).map(element => stamp('question', element)),
       stamp('options', askButtonRow(ask, q)),
     ] };
   }
@@ -415,7 +426,7 @@ export function askReplyHint(ask: PendingAsk, locale: Locale): string | undefine
  */
 export function buildAskSettledBody(ask: PendingAsk, result: AskResult, options: {
   locale: Locale; prompt: (text: string) => string; descriptionCap: number; valueCap?: number; detail?: string;
-  density?: AskDensity;
+  density?: AskDensity; boldQuestion?: boolean;
 }): { elements: El[]; descriptionsTruncated: boolean } {
   const flat = options.density === 'bare' || options.density === 'list';
   const { locale } = options;
@@ -427,7 +438,7 @@ export function buildAskSettledBody(ask: PendingAsk, result: AskResult, options:
     return `${escapeAnswerText(capChars(text, cap))}${t('card.ask.value_truncated', undefined, locale)}`;
   };
   const blocks: El[][] = ask.questions.map((q, i) => {
-    const children: El[] = [...(flat ? [] : [askEyebrow(q, locale)]), ...questionHeading(options.prompt(q.prompt), i, total)];
+    const children: El[] = [...(flat ? [] : [askEyebrow(q, locale)]), ...questionHeading(options.prompt(q.prompt), i, total, options.boldQuestion)];
     if (result.kind === 'answered') {
       const custom = result.customAnswers?.[i] ?? result.inputs?.[i];
       let lines: string[];
@@ -445,6 +456,13 @@ export function buildAskSettledBody(ask: PendingAsk, result: AskResult, options:
       // A note written next to the ticked options follows them.
       const note = result.notes?.[i];
       if (note && !custom) lines.push(t('card.ask.note_line', { note: value(note) }, locale));
+      if (lines.length) children.push({ tag: 'markdown', content: lines.join('\n') });
+    } else if (result.kind === 'timedOut' && result.defaultApplied === true) {
+      // The preset option, where an answer would be, marked as applied on timeout (the footer says nobody chose it).
+      const lines = (result.answers?.[i] ?? []).map(key => {
+        const option = q.options.find(o => o.key === key);
+        return `⏱ ${option ? optionContent(q, option, locale, options.descriptionCap, { withDescription: false }).content : escapeAnswerText(key)}`;
+      });
       if (lines.length) children.push({ tag: 'markdown', content: lines.join('\n') });
     }
     return children;
@@ -493,8 +511,8 @@ function askPersonTag(by: string): string {
 }
 
 /** Split a `{by}` footer template around the placeholder so its static parts can be greyed. */
-function splitByTemplate(key: string, locale: Locale): [string, string] {
-  const [before = '', after = ''] = t(key, { by: '\u0000' }, locale).split('\u0000');
+function splitByTemplate(key: string, locale: Locale, params: Record<string, string> = {}): [string, string] {
+  const [before = '', after = ''] = t(key, { ...params, by: '\u0000' }, locale).split('\u0000');
   return [before, after];
 }
 
@@ -530,23 +548,86 @@ export function submittedByLine(
   return grey(`${t('card.ask.footer.submitted_by', { by: askActorText(by) }, locale)} · ${deadline}`);
 }
 
-/** 「 · 超时按「…」处理」 after the deadline on an unsettled Ask with `--timeout-default`. */
-export function timeoutDefaultNote(ask: Pick<PendingAsk, 'timeoutDefaultKey' | 'questions'>, locale: Locale): string {
-  const option = timeoutDefaultOption(ask);
-  return option ? grey(` · ${t('card.ask.footer.timeout_default', { option: escapeOptionText(rowLabel(option)) }, locale)}`) : '';
-}
-
-/** The settled-card line for a deadline that applied `--timeout-default`. */
-export function timeoutDefaultDetail(ask: Pick<PendingAsk, 'timeoutDefaultKey' | 'questions'>, result: AskResult, locale: Locale): string | undefined {
-  if (result.kind !== 'timedOut' || result.defaultApplied !== true) return undefined;
-  const key = result.answers?.[0]?.[0];
-  const option = ask.questions[0]?.options.find(o => o.key === key);
-  return t('card.ask.timed_out_default', { option: option ? escapeOptionText(rowLabel(option)) : escapeAnswerText(key ?? '') }, locale);
-}
-
 function timeoutDefaultOption(ask: Pick<PendingAsk, 'timeoutDefaultKey' | 'questions'>): AskOption | undefined {
   return ask.timeoutDefaultKey === undefined || ask.questions.length !== 1 ? undefined
-    : ask.questions[0]!.options.find(o => o.key === ask.timeoutDefaultKey);
+    : (Array.isArray(ask.questions[0]?.options) ? ask.questions[0]!.options : []).find(o => o.key === ask.timeoutDefaultKey);
+}
+
+/** 「15:20」 for a time on the same day as `now`, else the full 「12月16日 15:20」. */
+export function askClockText(at: number, locale: Locale, now = Date.now()): string {
+  const day = (ms: number) => new Date(ms).toDateString();
+  if (day(at) !== day(now)) return formatAskDeadline(at, locale, now);
+  return new Intl.DateTimeFormat(locale === 'en' ? 'en-US' : 'zh-CN', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(at);
+}
+
+function shellDeadlineText(ask: Pick<PendingAsk, 'deadlineAt'>, locale: Locale, now?: number): string {
+  return ask.deadlineAt === 0 ? formatAskDeadline(0, locale)
+    : t('card.ask.footer.deadline', { deadline: askClockText(ask.deadlineAt, locale, now) }, locale);
+}
+
+/**
+ * The one footer line of an unsettled Ask that set a card shell field:
+ * 「超时按「X」处理 · 截止 15:20 · 都不合适可直接在话题里回复」. Who may answer is left out
+ * when it is the usual 「本群可对话成员可答」; a designated answerer is still named.
+ * `hint` is the reply hint the card would otherwise show on its own line.
+ */
+export function shellPendingFooterLine(
+  ask: Pick<PendingAsk, 'deadlineAt' | 'timeoutDefaultKey' | 'questions' | 'answererOpenId' | 'ownerAnswererOpenId' | 'originKind' | 'mentionedOpenId'>,
+  locale: Locale, hint: string | undefined, now?: number,
+): string {
+  const option = timeoutDefaultOption(ask);
+  const parts = [
+    option ? t('card.ask.footer.timeout_default', { option: escapeOptionText(rowLabel(option)) }, locale) : '',
+    shellDeadlineText(ask, locale, now),
+  ].filter(Boolean);
+  let line = grey(parts.join(' · '));
+  if (ask.answererOpenId) {
+    const who = answerable(ask, locale);
+    line += 'text' in who ? grey(` · ${who.text}`)
+      : `${grey(' · ')}${who.mention}${grey(t('card.ask.footer.may_answer', undefined, locale))}`;
+    if (ask.ownerAnswererOpenId && ask.ownerAnswererOpenId !== ask.answererOpenId) line += grey(t('card.ask.footer.owner_also', undefined, locale));
+  }
+  const shortHint = hint === t('card.ask.custom_reply_hint', undefined, locale)
+    ? t('card.ask.footer.reply_in_topic', undefined, locale)
+    : hint?.replace(/^💬\s*/u, '');
+  return shortHint ? `${line}${grey(` · ${shortHint}`)}` : line;
+}
+
+/** Plain-language reason on an invalidated shell card; internal failure codes are never shown. */
+export function shellInvalidatedText(result: Extract<AskResult, { kind: 'invalidated' }>, locale: Locale): string {
+  const code = result.failureCode ?? result.reason;
+  if (code === 'claimant_gone' || code === 'execution_ended') return t('card.ask.shell.invalidated_claimant_gone', undefined, locale);
+  if (code === 'answer_undelivered') return t('card.ask.shell.invalidated_answer_undelivered', undefined, locale);
+  return t('card.ask.shell.invalidated', undefined, locale);
+}
+
+/**
+ * The footer of a settled Ask that set a card shell field, without who may answer:
+ * answered 「张三 · 15:20 作答」 (just the time when no name is known); a deadline that applied
+ * `--timeout-default` says nobody chose it; a plain timeout keeps the deadline; an invalidated
+ * Ask shows only its reason in plain words.
+ */
+export function shellSettledFooterLine(
+  ask: Pick<PendingAsk, 'deadlineAt'> & Partial<Pick<PendingAsk, 'larkAppId' | 'answererOpenId' | 'answererLabel'>>,
+  result: AskResult, locale: Locale, now = Date.now(), lookup?: Parameters<typeof askActorName>[2],
+): string {
+  if (result.kind === 'answered') {
+    const time = askClockText(now, locale, now);
+    const isOpenId = /^ou_[A-Za-z0-9_-]+$/.test(result.by);
+    const name = isOpenId ? askActorName(result.by, ask, lookup) : result.by;
+    if (name) return grey(t('card.ask.footer.answered_by_at', { by: askActorText(name), time }, locale));
+    if (isOpenId) {
+      // No local name: let Feishu resolve a current-app id itself, as the submitted-by footer does.
+      const [before, after] = splitByTemplate('card.ask.footer.answered_by_at', locale, { time });
+      return `${before ? grey(before) : ''}${askPersonTag(result.by)}${after ? grey(after) : ''}`;
+    }
+    return grey(t('card.ask.footer.answered_at', { time }, locale));
+  }
+  if (result.kind === 'timedOut') {
+    return grey(result.defaultApplied === true ? t('card.ask.shell.timed_out_default', undefined, locale)
+      : shellDeadlineText(ask, locale, now));
+  }
+  return grey(shellInvalidatedText(result, locale));
 }
 
 /** Keep labelled web links usable without enabling arbitrary question markup. */

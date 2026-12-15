@@ -20,7 +20,7 @@ import {
 import { createAskPersistStore } from '../src/core/ask-persist-store.js';
 import { isAskResult, type AskQuestion, type AskResult, type CreateAskInput, type PendingAsk } from '../src/core/ask-types.js';
 import { askCardBodyHasControls, buildAskCard, buildPermissionAutoApproveDisabledCard, handleAskCardAction } from '../src/im/lark/ask-card.js';
-import { quickRow, submittedByLine } from '../src/im/lark/ask-card-look.js';
+import { quickRow, shellSettledFooterLine, submittedByLine } from '../src/im/lark/ask-card-look.js';
 import { setDefaultLocale, t } from '../src/i18n/index.js';
 
 const all = (value: unknown): any[] => value && typeof value === 'object' ? [value, ...Object.values(value).flatMap(all)] : [];
@@ -141,7 +141,7 @@ describe('card shell rendering', () => {
     const card = render(ask({ title: '[待确认] 双列大卡', template: 'wathet', bodyMarkdown: '**方案**\n- 第一条' }));
     expect(card.header).toMatchObject({ title: { tag: 'plain_text', content: '[待确认] 双列大卡' }, template: 'wathet' });
     const body = card.body.elements.findIndex((e: any) => e.content === '**方案**\n- 第一条');
-    const prompt = all(card).findIndex(n => n.content === '按哪个范围跑？');
+    const prompt = all(card).findIndex(n => n.content === '**按哪个范围跑？**');
     const bodyNode = all(card).indexOf(card.body.elements[body]);
     expect(body).toBe(0);
     expect(prompt).toBeGreaterThan(bodyNode);
@@ -166,10 +166,39 @@ describe('card shell rendering', () => {
     expect(card.body.elements.at(-2)).toBe(row);
   });
 
-  it('the --timeout-default option is the filled button and the footer says what happens on timeout', () => {
+  it('the --timeout-default option is not filled; only the footer says what happens on timeout', () => {
     const card = render(ask({ layout: 'row', timeoutDefaultKey: 'b', deadlineAt: 0 }));
-    expect(buttons(card).map(b => b.type)).toEqual(['primary_filled', 'primary_filled', 'default']);
+    expect(buttons(card).map(b => b.type)).toEqual(['primary_filled', 'default', 'default']);
     expect(card.body.elements.at(-1).content).toContain(t('card.ask.footer.timeout_default', { option: '平销7天+查配置' }));
+  });
+
+  it('a shell card has one footer line: default, short deadline, reply hint; no 💬 and no 「本群可对话成员可答」', () => {
+    vi.useFakeTimers({ now: new Date(2026, 11, 15, 14, 0).getTime() });
+    const deadlineAt = new Date(2026, 11, 15, 14, 30).getTime();
+    const footer = render(ask({ layout: 'row', timeoutDefaultKey: 'b', deadlineAt, createdAt: Date.now() })).body.elements.at(-1);
+    expect(footer.text_size).toBe('notation');
+    expect(footer.content).toBe(`<font color='grey'>${[
+      t('card.ask.footer.timeout_default', { option: '平销7天+查配置' }),
+      t('card.ask.footer.deadline', { deadline: '14:30' }),
+    ].join(' · ')}</font><font color='grey'> · ${t('card.ask.footer.reply_in_topic')}</font>`);
+    expect(footer.content).not.toContain('💬');
+    expect(footer.content).not.toContain(t('card.ask.footer.talk_members'));
+    // Without a default the line starts at the deadline; a deadline on another day keeps its date.
+    const tomorrow = render(ask({ title: '题', deadlineAt: deadlineAt + 86_400_000, createdAt: Date.now() })).body.elements.at(-1).content as string;
+    expect(tomorrow.startsWith(`<font color='grey'>${t('card.ask.footer.deadline', { deadline: '' })}12月16日`)).toBe(true);
+    expect(tomorrow.split('\n')).toHaveLength(1);
+  });
+
+  it('--body-file: the question is bold, and a rule separates the body from a question outside a grey block', () => {
+    const row = render(ask({ bodyMarkdown: '正文', layout: 'row' }));
+    expect(row.body.elements.slice(0, 3).map((e: any) => e.tag)).toEqual(['markdown', 'hr', 'markdown']);
+    expect(row.body.elements[2].content).toBe('**按哪个范围跑？**');
+    const vertical = render(ask({ bodyMarkdown: '正文' }));
+    expect(vertical.body.elements[1]).toMatchObject({ tag: 'column_set', background_style: 'qblock' });
+    expect(all(vertical).some(n => n.tag === 'hr')).toBe(false);
+    expect(all(vertical).some(n => n.content === '**按哪个范围跑？**')).toBe(true);
+    // Without --body-file the question stays regular weight.
+    expect(all(render(ask({ title: '题' }))).some(n => n.content === '按哪个范围跑？')).toBe(true);
   });
 
   it.each([
@@ -180,7 +209,10 @@ describe('card shell rendering', () => {
   ])('falls back to the vertical layout for %s', (_name, q) => {
     const card = render(ask({ layout: 'row', questions: [q] }));
     expect(all(card).some(n => n.tag === 'column_set' && n.flex_mode === 'flow')).toBe(false);
-    expect(buildAskCard(ask({ layout: 'row', questions: [q] }))).toBe(buildAskCard(ask({ questions: [q] })));
+    // Same card as without --layout, except the one-line shell footer.
+    const plainCard = render(ask({ questions: [q] }));
+    expect({ ...card, body: { ...card.body, elements: card.body.elements.slice(0, -1) } })
+      .toEqual({ ...plainCard, body: { ...plainCard.body, elements: plainCard.body.elements.slice(0, -1) } });
   });
 
   it('a click on a row button answers and returns the settled card synchronously', async () => {
@@ -202,24 +234,69 @@ describe('settled card shell', () => {
   const defaulted: AskResult = { kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true, defaultApplied: true, answers: [['a']] };
   const plainTimeout: AskResult = { kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true };
 
-  it('answered: the title stays, the colour turns green and the buttons become 「✓ option」', () => {
+  const tag = (text: string, color: string) => [{ tag: 'text_tag', text: { tag: 'plain_text', content: text }, color }];
+  const invalidated = (reason: string, failureCode?: any): AskResult =>
+    ({ kind: 'invalidated', reason, ...(failureCode ? { failureCode } : {}), selected: null, by: null, comment: null, timedOut: false });
+
+  it('answered: the title stays, green with an 「已答」 tag, and the buttons become 「✓ option」', () => {
     const card = render(ask({ title: '[待确认] 范围', template: 'orange', layout: 'row' }), answered);
-    expect(card.header).toMatchObject({ template: 'green', title: { content: '[待确认] 范围' } });
+    expect(card.header).toMatchObject({ template: 'green', title: { content: '[待确认] 范围' },
+      text_tag_list: tag(t('card.ask.header.tag_answered'), 'green') });
     expect(buttons(card)).toHaveLength(0);
     expect(all(card).some(n => n.tag === 'markdown' && n.content === '✓ 平销7天+查配置')).toBe(true);
   });
 
-  it('timeout with the default applied: grey, 「· 已超时」 after the title, and the default named as not chosen', () => {
+  it('answered footer: who and when, no deadline and no 「可答」 wording', () => {
+    vi.useFakeTimers({ now: new Date(2026, 11, 15, 9, 5).getTime() });
+    const footer = render(ask({ title: '题', deadlineAt: Date.now() + 60_000 }), answered).body.elements.at(-1).content as string;
+    expect(footer).toBe(`<font color='grey'>${t('card.ask.footer.answered_by_at', { by: 'desktop', time: '09:05' })}</font>`);
+    expect(footer).not.toContain(t('card.ask.footer.deadline', { deadline: '' }));
+    const cache = (_appId: string, openId: string) => openId === 'ou_cached' ? '李四' : undefined;
+    const now = new Date(2026, 11, 15, 9, 5).getTime();
+    expect(shellSettledFooterLine(ask(), { ...answered, by: 'ou_cached' }, 'zh', now, cache)).toContain(t('card.ask.footer.answered_by_at', { by: '李四', time: '09:05' }));
+    // No local name: the native <person> tag lets Feishu name a current-app id (as the submitted-by footer).
+    const unknown = shellSettledFooterLine(ask(), { ...answered, by: 'ou_nobody' }, 'zh', now, cache);
+    expect(unknown).toContain("<person id='ou_nobody'");
+    expect(unknown).toContain('09:05');
+    expect(shellSettledFooterLine(ask(), { ...answered, by: '' }, 'zh', now, cache)).toBe(`<font color='grey'>${t('card.ask.footer.answered_at', { time: '09:05' })}</font>`);
+  });
+
+  it('timeout with the default applied: title unchanged, neutral tag, 「⏱ option」 where an answer goes, then the not-chosen note', () => {
     const card = render(ask({ title: '[待确认] 范围', layout: 'row', timeoutDefaultKey: 'a' }), defaulted);
-    expect(card.header).toMatchObject({ template: 'grey',
-      title: { content: t('card.ask.header.titled_status', { title: '[待确认] 范围', status: t('card.ask.header.timed_out') }) } });
-    expect(JSON.stringify(card)).toContain(t('card.ask.timed_out_default', { option: '最近7天+查配置' }));
+    expect(card.header).toMatchObject({ template: 'grey', title: { content: '[待确认] 范围' },
+      text_tag_list: tag(t('card.ask.header.tag_timed_out_default'), 'neutral') });
+    const els = card.body.elements;
+    expect(els.at(-2)).toEqual({ tag: 'markdown', content: `⏱ 最近7天+查配置 <text_tag color='green'>${t('card.ask.recommended')}</text_tag>` });
+    expect(els.at(-1)).toMatchObject({ text_size: 'notation', content: `<font color='grey'>${t('card.ask.shell.timed_out_default')}</font>` });
     expect(buttons(card)).toHaveLength(0);
   });
 
-  it('a plain timeout keeps today\'s wording when no title was set', () => {
+  it('a plain timeout: grey 「已超时」 tag with a title, today\'s wording without one', () => {
+    expect(render(ask({ title: '题' }), plainTimeout).header).toMatchObject({ title: { content: '题' },
+      text_tag_list: tag(t('card.ask.header.timed_out'), 'neutral') });
     expect(render(ask(), plainTimeout).header.title.content).toBe(t('card.ask.header.timed_out'));
-    expect(JSON.stringify(render(ask({ timeoutDefaultKey: 'a' }), plainTimeout))).not.toContain(t('card.ask.timed_out_default', { option: '最近7天+查配置' }));
+    expect(render(ask(), plainTimeout).header).not.toHaveProperty('text_tag_list');
+    expect(render(ask({ timeoutDefaultKey: 'a' }), plainTimeout).body.elements.at(-1).content).not.toContain(t('card.ask.footer.talk_members'));
+  });
+
+  it.each([
+    ['claimant_gone as the reason', invalidated('claimant_gone'), 'card.ask.shell.invalidated_claimant_gone'],
+    ['claimant_gone as the failure code', invalidated('hook gone', 'claimant_gone'), 'card.ask.shell.invalidated_claimant_gone'],
+    ['any other reason', invalidated('internal: dispatcher reset 0x1f'), 'card.ask.shell.invalidated'],
+  ])('invalidated (%s): grey 「已失效」 tag, no result line, only the reason in plain words', (_name, result, key) => {
+    const card = render(ask({ title: '题', layout: 'row' }), result);
+    expect(card.header).toMatchObject({ title: { content: '题' }, text_tag_list: tag(t('card.ask.header.invalidated'), 'neutral') });
+    const json = JSON.stringify(card);
+    expect(json).not.toContain('claimant_gone');
+    expect(json).not.toContain('0x1f');
+    expect(card.body.elements.at(-1).content).toBe(`<font color='grey'>${t(key)}</font>`);
+    expect(card.body.elements.filter((e: any) => e.tag === 'markdown' && /^[✓⏱]/.test(e.content))).toHaveLength(0);
+  });
+
+  it('a card without any shell field keeps the internal reason wording and the permission footer', () => {
+    const json = buildAskCard(ask(), invalidated('hook gone', 'claimant_gone'));
+    expect(json).toContain(t('card.ask.invalidated_claimant_gone').slice(0, 10));
+    expect(json).toContain(t('card.ask.footer.talk_members'));
   });
 });
 
