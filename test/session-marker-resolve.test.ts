@@ -14,6 +14,7 @@ import {
   managedOriginCapabilityPath,
   replaceManagedOriginCapabilityFile,
 } from '../src/core/managed-origin-capability.js';
+import { formatDarwinProcessLstart } from '../src/utils/darwin-libproc.js';
 import {
   findCompletedAntigravityTurnIdsPaired,
   hashAntigravitySubmittedText,
@@ -463,5 +464,37 @@ describe('markerBelongsToLiveProcess()', () => {
 
   it('rejects an unstamped marker when the live birth time is unreadable too', () => {
     expect(markerBelongsToLiveProcess(marker({}), { sessionId: 'sid', procStart: undefined })).toBe(false);
+  });
+});
+
+describe('Darwin libproc lstart formatting and ancestor walk (#5290)', () => {
+  it('formats XNU startTvsec to match POSIX LANG=C ps -o lstart= layout', () => {
+    // 2026-12-08T07:27:50Z (single-digit day must be space-padded)
+    expect(formatDarwinProcessLstart(BigInt(Date.UTC(2026, 11, 8, 7, 27, 50) / 1000), 'UTC0'))
+      .toBe('Tue Dec  8 07:27:50 2026');
+    // 2026-11-27T19:32:34Z (double-digit day)
+    expect(formatDarwinProcessLstart(BigInt(Date.UTC(2026, 10, 27, 19, 32, 34) / 1000), 'UTC0'))
+      .toBe('Fri Nov 27 19:32:34 2026');
+  });
+
+  it('walks up to parent process marker using libproc without setuid /bin/ps', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-marker-ppid-'));
+    try {
+      const ppid = process.ppid;
+      const parentStart = readProcessStartIdentity(ppid);
+      if (process.platform === 'darwin' && ppid > 1 && parentStart) {
+        const markersDir = join(dir, '.botmux-cli-pids');
+        mkdirSync(markersDir, { recursive: true });
+        writeFileSync(join(markersDir, String(ppid)), JSON.stringify({
+          sessionId: 'parent-sid',
+          turnId: 'turn-parent',
+          procStart: parentStart,
+        }));
+        const ctx = findAncestorSessionMarkerContext(dir, process.pid, 'parent-sid');
+        expect(ctx).toMatchObject({ sessionId: 'parent-sid', turnId: 'turn-parent', markerPid: ppid });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

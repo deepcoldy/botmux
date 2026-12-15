@@ -203,6 +203,29 @@ export function collectDarwinUserExecutableImages(
  * Canonical microsecond process-birth identity on Darwin derived directly from
  * XNU `proc_bsdinfo` `(pbi_start_tvsec, pbi_start_tvusec)`.
  */
+const LSTART_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
+const LSTART_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+
+/**
+ * Format XNU `proc_bsdinfo.pbi_start_tvsec` to match POSIX `LANG=C ps -o lstart=`
+ * (`ctime(3)` layout: `Day Mon DD HH:MM:SS YYYY`, space-padding single-digit days).
+ */
+export function formatDarwinProcessLstart(
+  startTvsec: bigint,
+  timeZone?: 'UTC0',
+): string {
+  const date = new Date(Number(startTvsec) * 1000);
+  const utc = timeZone === 'UTC0';
+  const dow = LSTART_DAYS[utc ? date.getUTCDay() : date.getDay()];
+  const mon = LSTART_MONTHS[utc ? date.getUTCMonth() : date.getMonth()];
+  const day = String(utc ? date.getUTCDate() : date.getDate()).padStart(2, ' ');
+  const hh = String(utc ? date.getUTCHours() : date.getHours()).padStart(2, '0');
+  const mm = String(utc ? date.getUTCMinutes() : date.getMinutes()).padStart(2, '0');
+  const ss = String(utc ? date.getUTCSeconds() : date.getSeconds()).padStart(2, '0');
+  const year = utc ? date.getUTCFullYear() : date.getFullYear();
+  return `${dow} ${mon} ${day} ${hh}:${mm}:${ss} ${year}`;
+}
+
 export function formatDarwinProcessStartIdentity(
   info: Pick<DarwinProcessBsdInfo, 'startTvsec' | 'startTvusec'>,
 ): string {
@@ -1048,13 +1071,17 @@ export function __setForceNodeBunBridgeForTest(force: boolean): void {
 }
 
 /** Read non-zombie BSD process metadata on Darwin via `proc_pidinfo(PROC_PIDTBSDINFO)`. */
-export function darwinReadLiveProcessBsdInfo(pid: number): DarwinProcessBsdInfo | undefined {
+export function darwinReadLiveProcessBsdInfo(
+  pid: number,
+  options?: { allowNodeBridge?: boolean },
+): DarwinProcessBsdInfo | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
   const provider = getInProcessDarwinProvider();
   if (provider) {
     const info = provider.readProcessBsdInfo(pid);
     return info && info.status !== DARWIN_SZOMB ? info : undefined;
   }
+  if (options?.allowNodeBridge === false) return undefined;
   const raw = runNodeBunBridgeSync(['bsd', String(pid)]) as {
     pid: number;
     ppid: number;
@@ -1311,6 +1338,34 @@ export function darwinReadProcessStartIdentity(pid: number): string | undefined 
   if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
   const info = darwinReadLiveProcessBsdInfo(pid);
   return info ? formatDarwinProcessStartIdentity(info) : undefined;
+}
+
+/**
+ * Return the `ps -o lstart=` compatible birth timestamp on Darwin via
+ * `proc_pidinfo(PROC_PIDTBSDINFO)` without spawning setuid `/bin/ps`
+ * (which fails with EPERM inside macOS `sandbox-exec`).
+ */
+export function darwinReadProcessLstart(
+  pid: number,
+  timeZone?: 'UTC0',
+  options?: { allowNodeBridge?: boolean },
+): string | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
+  const info = darwinReadLiveProcessBsdInfo(pid, options);
+  return info ? formatDarwinProcessLstart(info.startTvsec, timeZone) : undefined;
+}
+
+/**
+ * Return the parent PID on Darwin via `proc_pidinfo(PROC_PIDTBSDINFO)`
+ * without spawning setuid `/bin/ps`.
+ */
+export function darwinReadParentPid(
+  pid: number,
+  options?: { allowNodeBridge?: boolean },
+): number | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
+  const info = darwinReadLiveProcessBsdInfo(pid, options);
+  return info && Number.isSafeInteger(info.ppid) && info.ppid > 0 ? info.ppid : undefined;
 }
 
 export interface DarwinPeerHolderCandidate {
