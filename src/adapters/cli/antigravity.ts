@@ -22,6 +22,7 @@ import { discoverAntigravitySessions } from '../../services/resumable-session-di
 import { findAntigravityConversationId, findAntigravityConversationIdByPid } from '../../services/antigravity-discovery.js';
 import { antigravityLiveBinaryIsOnDiskReady } from '../../services/antigravity-live-binary.js';
 import { AntigravitySessionLog, forkAntigravitySession } from '../../services/antigravity-session-fork.js';
+import { isAntigravityThinkingModel } from '../../services/codex-reasoning-effort.js';
 import {
   drainAntigravityTranscript,
   antigravityFullTranscriptPath,
@@ -1286,7 +1287,12 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       if (model && typeof model === 'string' && model.trim()) {
         args.push('--model', model.trim());
       }
-      if (reasoningEffort && (reasoningEffort === 'low' || reasoningEffort === 'medium' || reasoningEffort === 'high')) {
+      // Final wire guard: the launch resolver normally strips effort for
+      // -thinking ids, but a stale worker snapshot from an older daemon could
+      // still carry one. agy hard-rejects the flag for these model ids, so never
+      // emit it here regardless of the caller's effort value.
+      if (reasoningEffort && (reasoningEffort === 'low' || reasoningEffort === 'medium' || reasoningEffort === 'high')
+          && !isAntigravityThinkingModel(model)) {
         args.push('--effort', reasoningEffort);
       }
       // statusLine（agy >= 1.5.8）：通过进程级 --settings 临时注入，不修改用户

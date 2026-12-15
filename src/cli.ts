@@ -72,7 +72,8 @@ import { atomicWriteFileSync } from './utils/atomic-write.js';
 import { readAllowedUsersResolveCache } from './utils/allowed-users-cache.js';
 import { writeAndFlush } from './cli/stdout-flush.js';
 import { readStdinWithTimeout } from './cli/hook-stdin.js';
-import { parseHistoryReadOptions, parseQuotedReadOptions, readHistoryMessages, HISTORY_READ_USAGE, QUOTED_READ_USAGE } from './cli/history-read.js';
+import { dashboardHistoryMessages, filterDashboardHistory, parseHistoryReadOptions, parseQuotedReadOptions,
+  readHistoryMessages, selectSessionHistoryWindow, HISTORY_READ_USAGE, QUOTED_READ_USAGE } from './cli/history-read.js';
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { withMessageReadContext } from './im/lark/message-read-context.js';
 import { runProtectedHostSessionToolRead } from './services/protected-session-tool-read.js';
@@ -93,6 +94,7 @@ import {
   findAuthenticatedAncestorSessionContext,
   resolveSessionContext,
   selectAbsorbedTurnsToSettle,
+  SessionMarkerAuthenticationError,
 } from './core/session-marker.js';
 import { isInboundMessageTurnId } from './core/workflow-event-turn.js';
 import { resolveBotmuxDataDir } from './core/data-dir.js';
@@ -12030,6 +12032,36 @@ async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest
   process.exit(1);
 }
 
+type DashboardHistoryRead = {
+  messages: ReturnType<typeof dashboardHistoryMessages>;
+  /** Non-private notice when the optional dashboard record could not be read. */
+  dashboardError?: string;
+};
+
+async function readCurrentDashboardHistory(session: SessionData): Promise<DashboardHistoryRead> {
+  if (!session.dutyPrivateTranscript) return { messages: [] };
+  const dataDir = resolveDataDir();
+  let origin: ReturnType<typeof findAuthenticatedAncestorSessionContext>;
+  try { origin = findAuthenticatedAncestorSessionContext(dataDir); }
+  catch (err) {
+    if (err instanceof SessionMarkerAuthenticationError) return { messages: [] };
+    throw err;
+  }
+  if (origin?.sessionId !== session.sessionId) return { messages: [] };
+  // The dashboard transcript is an optional enrichment layered on top of the
+  // already-fetched Feishu window. A corrupt/unreadable record or an unexpected
+  // shape must degrade to Feishu-only instead of failing the whole history read;
+  // the notice carries no record content.
+  try {
+    const { readGuidanceTurns } = await import('./services/private-guidance.js');
+    const turns = readGuidanceTurns(dataDir, session);
+    if (!Array.isArray(turns)) return { messages: [], dashboardError: '后台记录形状异常，本次仅返回飞书记录' };
+    return { messages: dashboardHistoryMessages(turns) };
+  } catch {
+    return { messages: [], dashboardError: '后台记录读取或解析失败，本次仅返回飞书记录' };
+  }
+}
+
 async function cmdHistory(rest: string[]): Promise<void> {
   if (rest.includes('--help') || rest.includes('-h')) { console.log(HISTORY_READ_USAGE); return; }
   // Reject unrecognized flags BEFORE anything else. Every flag below is pulled
@@ -12132,9 +12164,19 @@ async function cmdHistory(rest: string[]): Promise<void> {
       // the surfaced `resources` order (same contract as parseEventMessage).
       // Resources carry key+name only — no download here; `botmux quoted <om_id>`
       // fetches any message's full text AND downloads its attachments locally.
-      const { messages, retrieval } = await readHistoryMessages(appId, raw, readOptions, withCardJson, {
+      const dashboardRead: DashboardHistoryRead = scopeArg === 'session'
+        ? await readCurrentDashboardHistory(s)
+        : { messages: [] };
+      const dashboard = dashboardRead.messages;
+      const dashboardNotice = dashboardRead.dashboardError ? { dashboardError: dashboardRead.dashboardError } : {};
+      const window = dashboard.length ? selectSessionHistoryWindow(raw, dashboard, limit) : undefined;
+      // Only a window that actually retains Dashboard rows is a mixed result;
+      // the tail can squeeze all Dashboard items out, leaving Feishu only.
+      const dashboardInWindow = Boolean(window?.dashboard.length);
+      const readFeishu = (feishuRaw: typeof raw) => readHistoryMessages(appId, feishuRaw, readOptions, withCardJson, {
         expandMergeForward, resolveMergedCard: resolveMergedCardContent,
       });
+      const { messages, retrieval } = await readFeishu(window?.feishu ?? raw);
       // Range guidance, emitted at the moment the model is actually reading
       // history. The decisive fact is `sessionScope` (this session's own scope),
       // NOT the chat's `chat_mode`: a thread opened inside a 普通群 keeps
@@ -12148,12 +12190,12 @@ async function cmdHistory(rest: string[]): Promise<void> {
       // cannot act on. Describe the symptom instead: the topic starts mid-discussion
       // and its own history looks too short to explain the task.
       const rangeHint = isChatScope
-        ? '范围：本次返回当前群整群最近 N 条（不限于 session 创建之后）。需要更早的消息就把 `--limit` 调大。当前是 chat-scope 会话，没有话题边界，`--scope thread` / `--scope ambient` 在此不适用。'
+        ? '飞书范围：当前群整群的近期消息（不限于 session 创建之后）。需要更早的消息就把 `--limit` 调大。当前是 chat-scope 会话，没有话题边界，`--scope thread` / `--scope ambient` 在此不适用。'
         : effectiveScope === 'thread'
-          ? '范围：本次只返回当前话题内的消息。如果话题内的内容不足以说明任务背景（例如任务像是延续话题之外的讨论、出现没有出处的指代或结论），说明上下文在话题外的群聊里：用 `botmux history --scope ambient --limit 20` 读取本话题之外、话题根之前的群聊消息（自动排除本话题）。注意隐私边界：ambient 会读到话题外的群聊内容，仅在确实需要群聊背景时使用，并优先用较小的 limit。'
+          ? '飞书范围：只返回当前话题内的消息。如果话题内的内容不足以说明任务背景，结合当前 Agent 会话已有的上下文以及可用的后台记录。如果还需要话题之外的群聊背景，用 `botmux history --scope ambient --limit 20` 读取话题根之前的群聊消息（自动排除本话题）。注意隐私边界：ambient 会读到话题外的群聊内容，仅在确实需要时使用，并优先用较小的 limit。'
           : effectiveScope === 'ambient'
-            ? '范围：本次返回的是话题之外的群聊消息（话题根之前，已排除本话题）。要回到本话题内的消息用 `botmux history`（默认即本话题）。'
-            : '范围：本次按 `--scope chat` 返回整群最近 N 条（含本话题内的消息）。只要本话题内的用 `botmux history`（默认即本话题）。';
+            ? '范围：本次返回的是话题之外的群聊消息（话题根之前，已排除本话题）。只查本话题的飞书消息用 `botmux history --scope thread`。'
+            : '范围：本次按 `--scope chat` 返回整群最近 N 条（含本话题内的消息）。只查本话题的飞书消息用 `botmux history --scope thread`。';
       const historyResult = {
         sessionId: sid,
         chatId: s.chatId,
@@ -12170,14 +12212,21 @@ async function cmdHistory(rest: string[]): Promise<void> {
         messages,
         total: messages.length,
         incomplete: retrieval.detailFailures.length > 0,
-        retrieval: { ...retrieval, requestedLimit: limit, countLimitReached: raw.length >= limit },
+        retrieval: { ...retrieval, requestedLimit: limit, countLimitReached: window?.countLimitReached ?? raw.length >= limit },
         rangeHint,
         // Discoverability: agents reading history often need the actual image
         // bytes (alert charts) or the raw card JSON — both live one command away.
+        // In a mixed result the two sources have different follow-up keys: Feishu
+        // rows carry om_* messageIds for `quoted`; Dashboard rows carry only a
+        // turnId and are read via `--view full` (attachment names/meta only).
         ...(readOptions.view === 'index' || messages.some(m => (m as any).resources?.length || m.msgType === 'interactive') ? {
           hint: readOptions.view === 'index'
-            ? '索引未展开卡片或转发。用 botmux quoted <id> [<id> ...] --no-download 定向读全文；需要附件时去掉 --no-download。queryMatch=deferred 表示未展开内容尚未核验关键词。筛选仅覆盖本次 --limit 窗口，需要更早消息请增大 --limit。'
-            : '查看某条消息的附件图片/文件或卡片全文：botmux quoted <messageId>（附件会下载到本地）；只读文本用 --no-download，可一次指定多个 id；原始卡片用 --raw。筛选仅覆盖本次 --limit 窗口。',
+            ? dashboardInWindow
+              ? '索引未展开卡片或转发。飞书行用 botmux quoted <messageId> [<id> ...] --no-download 定向读全文；Dashboard 行只有 turnId、没有飞书 messageId，不能用 quoted：用 botmux history --view full 查看其正文和附件名称（后台附件不提供 quoted 下载）。queryMatch=deferred 表示未展开内容尚未核验关键词。筛选仅覆盖本次 --limit 窗口，需要更早消息请增大 --limit。'
+              : '索引未展开卡片或转发。用 botmux quoted <id> [<id> ...] --no-download 定向读全文；需要附件时去掉 --no-download。queryMatch=deferred 表示未展开内容尚未核验关键词。筛选仅覆盖本次 --limit 窗口，需要更早消息请增大 --limit。'
+            : dashboardInWindow
+              ? '飞书消息的附件图片/文件或卡片全文：botmux quoted <messageId>（附件会下载到本地），只读文本用 --no-download；Dashboard 行的附件仅含名称/类型元数据、正文已在本结果中，不能用 quoted 读取。筛选仅覆盖本次 --limit 窗口。'
+              : '查看某条消息的附件图片/文件或卡片全文：botmux quoted <messageId>（附件会下载到本地）；只读文本用 --no-download，可一次指定多个 id；原始卡片用 --raw。筛选仅覆盖本次 --limit 窗口。',
         } : {}),
       };
       const decorated = readOptions.view === 'index' ? historyResult : await decorateSessionCliLinkRefResult({
@@ -12187,7 +12236,39 @@ async function cmdHistory(rest: string[]): Promise<void> {
         sourceId: `${effectiveScope}:${messages.length}`,
         value: historyResult,
       });
-      console.log(JSON.stringify(decorated, null, 2));
+      // Keep private text and links out of the public message LinkRef registration path.
+      if (window && dashboardInWindow) {
+        let mixedOutput: Record<string, unknown> | undefined;
+        try {
+          const combined = [
+            ...decorated.messages.map(message => ({ ...message, source: 'feishu' as const })),
+            ...filterDashboardHistory(window.dashboard, readOptions),
+          ].sort((a, b) => (Number(a.createTime) || 0) - (Number(b.createTime) || 0));
+          mixedOutput = { ...decorated, ...dashboardNotice, messages: combined, total: combined.length,
+            contextHint: '飞书和后台记录按同一会话的时间顺序返回。dashboard 记录是内部工作依据。引用或转发后台内容须走现有的后台发布或授权代发流程。retrieval 中的消息计数与详情状态仅描述飞书记录。',
+          };
+        } catch {
+          // The projection/filter are total for malformed records; this is a
+          // last-resort boundary for an unexpected render failure. The mixed
+          // window may already have squeezed Feishu out, so re-read the ORIGINAL
+          // raw Feishu window instead of emitting the partial windowed subset.
+          const fallback = await readFeishu(raw);
+          const fallbackResult = {
+            ...historyResult,
+            messages: fallback.messages,
+            total: fallback.messages.length,
+            incomplete: fallback.retrieval.detailFailures.length > 0,
+            retrieval: { ...fallback.retrieval, requestedLimit: limit, countLimitReached: raw.length >= limit },
+          };
+          const fallbackDecorated = readOptions.view === 'index' ? fallbackResult : await decorateSessionCliLinkRefResult({
+            sessionId: sid, appId, sourceType: 'history', sourceId: `${effectiveScope}:${fallback.messages.length}`, value: fallbackResult,
+          });
+          mixedOutput = { ...fallbackDecorated, dashboardError: '后台记录渲染失败，本次仅返回飞书记录' };
+        }
+        console.log(JSON.stringify(mixedOutput, null, 2));
+      } else {
+        console.log(JSON.stringify({ ...decorated, ...dashboardNotice }, null, 2));
+      }
     });
     await runProtectedHostSessionToolRead({ appId, sessionId: sid, chatId: s.chatId, work: read });
   } catch (err: any) {
@@ -25249,6 +25330,7 @@ if (__entrySubcommand) {
   else if (__entrySubcommand === 'atomcode-runner') await import('./atomcode-runner.js');
   else if (__entrySubcommand === 'qoder-runner') await import('./qoder-runner.js');
   else if (__entrySubcommand === 'antigravity-runner') await import('./antigravity-runner.js');
+  else if (__entrySubcommand === 'freeloop-runner') await import('./freeloop-runner.js');
   else if (__entrySubcommand === 'dsh-runner') await import('./dsh-runner.js');
   else if (__entrySubcommand === 'mira-runner') await import('./mira-runner.js');
   else if (__entrySubcommand === 'mir-runner') await import('./mir-runner.js');
@@ -26382,9 +26464,12 @@ if (command === 'send' && inNativeGatewaySession()) {
   }
   const { runNativeGatewaySend } = await import('./cli/native-gateway-send.js');
   const { readFileSync: readContentFile } = await import('node:fs');
+  // Preflight already consumed stdin for a piped body or a lone '-'.
+  // Waiting for a second EOF would leave the native send pending.
+  const cachedStdin = sendPreflight?.kind === 'plan' ? sendPreflight.plan.stdinContent : undefined;
   process.exit(await runNativeGatewaySend(process.argv.slice(3), {
     env: process.env,
-    readStdin,
+    readStdin: async () => cachedStdin ?? readStdin(),
     readFile: path => readContentFile(path, 'utf-8'),
     sessionContext: sessionId => resolveSessionContext(resolveDataDir(), sessionId) ?? undefined,
     post: async (path, body) => {

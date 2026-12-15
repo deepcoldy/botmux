@@ -114,7 +114,7 @@ function GroupAgentDefaults(props: Props & { cliId: GroupModelCliId }) {
 
   const id = `group-${props.appId}`;
   return <form onSubmit={save} className="group-default-models-row">
-    <small className="group-default-models-cli">CLI：{props.cliId === 'antigravity' ? 'Antigravity' : props.cliId === 'codex' ? 'Codex' : 'Claude'}（跟随 Agent 配置）</small>
+    <small className="group-default-models-cli">CLI：{props.cliId === 'antigravity' ? 'Antigravity' : props.cliId === 'codex' ? 'Codex' : props.cliId === 'freeloop' ? 'FreeLoop' : 'Claude'}（跟随 Agent 配置）</small>
     <div className="group-default-models-field"><span>模型</span>
       <ModelPickerField value={settings.model ?? ''} onChange={changeModel} options={options}
         disabled={props.disabled || saving} busy={detecting} dataInput={`${id}-model`}

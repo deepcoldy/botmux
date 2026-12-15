@@ -285,6 +285,7 @@ export function buildDocCommentTurnInput(args: {
   }
 
   const cleanContext = {
+    displayText: promptInput.question,
     codexAppText: promptInput.question,
     codexAppApplicationContext: buildDocCommentApplicationContext(promptInput),
     codexAppMessageContext: buildDocCommentMessageContext(promptInput),

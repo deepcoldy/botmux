@@ -18,6 +18,7 @@ import { WECOM_DEFAULT_TALK_COMMANDS } from '../../config/native-core-config.js'
 import {
   nativeRequestGrant,
   nativeApproveRequest,
+  nativeCapability,
   nativeCanApprove,
   nativeScope,
   nativeGrant,
@@ -933,41 +934,56 @@ const INBOUND_COMMANDS: readonly InboundCommand[] = [
 
 async function grantCommand(this: WecomBridge, ctx: InboundContext, operation: string, args: string): Promise<void> {
   const { message } = ctx;
-  try {
-    if (operation === 'grant-approve') {
-      if (!nativeApproveRequest(this.state.native!, this.policy(), args.trim(), message.userId, Date.now())) {
-        throw new Error();
-      }
-    } else {
-      const [userId, rights = 'talk'] = args.trim().split(/\s+/);
-      if (!userId
-        || !['talk', 'operate'].includes(rights)
-        || !nativeCanApprove(this.policy(), message.userId)) {
-        throw new Error();
-      }
-      if (operation === 'grant') {
-        nativeGrant(
-          this.state.native!,
-          this.policy(),
-          message.userId,
-          userId,
-          nativeScope(message),
-          rights as 'talk' | 'operate',
-          Date.now(),
-        );
-      } else {
-        const g = this.state.native!.grants[nativeGrantKey(userId, nativeScope(message))];
-        if (g) {
-          g.revoked = true;
-          g.revision++;
-          this.state.native!.epoch++;
-        }
-      }
-    }
-    await saveThenReply.call(this, ctx, '权限变更已保存。');
-  } catch {
-    await saveThenReply.call(this, ctx, '权限变更被拒绝或申请已过期。');
+  const policy = this.policy();
+  const state = this.state.native!;
+  if (!nativeCanApprove(policy, message.userId)) {
+    return saveThenReply.call(this, ctx, '只有机器人的允许用户可以变更权限。');
   }
+  if (operation === 'grant-approve') {
+    const approved = nativeApproveRequest(state, policy, args.trim(), message.userId, Date.now());
+    return saveThenReply.call(this, ctx, approved ? '权限变更已保存。' : '申请不存在、已处理或已过期。');
+  }
+
+  // Only an empty argument or the exact "all" alias targets a group.
+  // A userid with an explicit right (including "all operate") stays personal.
+  const target = args.trim();
+  const scope = nativeScope(message);
+  if (message.chatType === 'group' && message.conversationId && (!target || target.toLowerCase() === 'all')) {
+    const groups = state.openGroups ??= {};
+    if (operation === 'grant') {
+      groups[scope] ??= state.epoch;
+      return saveThenReply.call(this, ctx, [
+        '✅ Botmux 已开放本群对话，不限时、不限次数。',
+        '⚠️ 群成员还需在企微机器人的「可使用的成员」名单中。',
+        '发送 /revoke 可关闭本群授权。',
+      ].join('\n'));
+    }
+    if (Object.hasOwn(groups, scope)) {
+      delete groups[scope];
+      state.epoch++;
+    }
+    return saveThenReply.call(this, ctx, '已关闭本群对话授权，单独授予的权限不变。');
+  }
+  const [userId, rights = 'talk', extra] = target.split(/\s+/);
+  if (!userId) {
+    return saveThenReply.call(this, ctx, `仅群聊可省略成员 ID。请使用 /${operation} <userid>。`);
+  }
+  if (extra || (rights !== 'talk' && rights !== 'operate')) {
+    return saveThenReply.call(this, ctx, '请使用 /grant <userid> [talk|operate] 或 /revoke <userid>。');
+  }
+  if (operation === 'grant') {
+    nativeGrant(state, policy, message.userId, userId, scope, rights, Date.now());
+  } else {
+    const grant = state.grants[nativeGrantKey(userId, scope)];
+    if (grant) {
+      grant.revoked = true;
+      grant.revision++;
+      state.epoch++;
+    }
+  }
+  // A failed save or reply is not a refusal. Do not send a contradictory
+  // second response for a change that may already have been persisted.
+  return saveThenReply.call(this, ctx, '成员权限变更已保存。');
 }
 
 async function repoCommand(this: WecomBridge, ctx: InboundContext): Promise<void> {
@@ -1219,7 +1235,17 @@ async function admitTask(
     await saveThenReply.call(this, ctx, repository.refusal);
     return;
   }
-  if (!nativeReserve(this.state.native!, policy, message, key, Date.now())) {
+  // Do not use a stale ACL or silently downgrade an operator's request to
+  // group talk after waiting for a peer directory lookup.
+  const currentPolicy = this.policy();
+  const now = Date.now();
+  const current = nativeCapability(this.state.native!, currentPolicy, message, now, false);
+  if (current === 'denied' || (ctx.capability === 'operate' && current !== 'operate')) {
+    if (attachments?.length) discardWecomAttachments(attachments);
+    await saveThenReply.call(this, ctx, '对话权限已变化，请重新确认权限。');
+    return;
+  }
+  if (!nativeReserve(this.state.native!, currentPolicy, message, key, now)) {
     if (attachments?.length) discardWecomAttachments(attachments);
     await saveThenReply.call(this, ctx, '当前对话额度已用完。');
     return;
