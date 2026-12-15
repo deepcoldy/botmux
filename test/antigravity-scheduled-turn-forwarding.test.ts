@@ -466,6 +466,32 @@ describe('Antigravity native scheduled turn forwarding', () => {
     expect(accounted(2, { allowScheduledOwnerCredit: true })).toBe(2);
   });
 
+  it('keeps the autonomous scheduled-owner all-daemon credit on reattach, while explicit turns credit only crons', () => {
+    // The reattach branch credits transcript-live crons for every turn, but the
+    // #4967 autonomous scheduled-owner path still credits every live daemon
+    // (including a non-schedule dev server). The max() composition must keep
+    // that arm alive even when a mixed cron+command footer is present.
+    const cronId = 'aaaaaaaa-1111-2222-3333-444444444444/task-cron';
+    const devId = 'aaaaaaaa-1111-2222-3333-444444444444/task-dev';
+    const state: AntigravityTranscriptState = {
+      activeDaemonTaskIds: [cronId, devId],
+      scheduleDaemonTaskIds: [cronId],
+    };
+    const scope: Record<string, any> = {
+      backend: { isReattach: true },
+      antigravityFooterTurnBaseline: undefined,
+      antigravityBridgeState: () => state,
+    };
+    const accounted = loadWorkerFunction('accountedAntigravityFooterDaemons', scope);
+
+    scope.activeTurnAuthority = { snapshot: () => ({ started: false }) };
+    expect(accounted(2, { allowScheduledOwnerCredit: true })).toBe(2);
+
+    // A started explicit turn loses the all-daemon arm: only the cron is credited.
+    scope.activeTurnAuthority = { snapshot: () => ({ started: true }) };
+    expect(accounted(2)).toBe(1);
+  });
+
   it('restores an unanchored cron on attach, but leaves daemon-free sessions and unanchored failures quiet', () => {
     const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-unanchored-reconcile-'));
     dirs.push(dir);
