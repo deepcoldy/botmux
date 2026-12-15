@@ -37,6 +37,10 @@ function usePromptInjectionProgress() {
   const request = useRef(0);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const pollErrors = useRef(0);
+  // Ids still being polled and ids the server reported as permanently gone. A
+  // deleted bot returns bot_not_configured; it is terminal, not a transient read.
+  const pollIds = useRef<string[]>([]);
+  const ghostIds = useRef<Set<string>>(new Set());
 
   const clearTimer = useCallback(() => { if (timer.current) clearTimeout(timer.current); }, []);
   const cancel = useCallback(() => { request.current += 1; clearTimer(); }, [clearTimer]);
@@ -44,6 +48,8 @@ function usePromptInjectionProgress() {
     request.current += 1;
     clearTimer();
     visibleResults.current = [];
+    pollIds.current = [];
+    ghostIds.current = new Set();
     setResults([]); setSubmitError(''); setPollError(false); setBusy(false);
   }, [clearTimer]);
 
@@ -59,19 +65,43 @@ function usePromptInjectionProgress() {
       if (!response.ok) { setSubmitError(response.body.error ?? `http_${response.status}`); return; }
       const first = response.body.results as Result[];
       const statusBotIds = first.filter(result => result.ok).map(result => result.botId);
+      pollIds.current = statusBotIds;
+      ghostIds.current = new Set();
       visibleResults.current = first;
       setResults(first);
       const poll = async () => {
         try {
-          const response = await sendJson('GET', `/api/session-prompt-injection?botIds=${encodeURIComponent(statusBotIds.join(','))}`);
+          const response = await sendJson('GET', `/api/session-prompt-injection?botIds=${encodeURIComponent(pollIds.current.join(','))}`);
           if (generation !== request.current) return;
           if (!response.ok) throw new Error(`http_${response.status}`);
           const pollResults = response.body.results as Result[];
+          const transientFailures: Result[] = [];
           const next = first.map(submitted => {
             if (!submitted.ok) return submitted;
             const result = pollResults.find(result => result.botId === submitted.botId);
-            if (!result) throw new Error('missing_bot_status');
-            if (!result.ok) return { ...(visibleResults.current.find(prior => prior.botId === result.botId) ?? submitted), ok: false, error: result.error };
+            if (!result) {
+              // A previously confirmed ghost is no longer queried; keep its terminal view.
+              if (ghostIds.current.has(submitted.botId)) {
+                return visibleResults.current.find(prior => prior.botId === submitted.botId) ?? submitted;
+              }
+              throw new Error('missing_bot_status');
+            }
+            const prior = visibleResults.current.find(item => item.botId === result.botId) ?? submitted;
+            if (!result.ok) {
+              if (result.error === 'bot_not_configured') {
+                // Permanent removal: terminalize any stale active items and stop querying it.
+                ghostIds.current.add(result.botId);
+                pollIds.current = pollIds.current.filter(id => id !== result.botId);
+                return {
+                  ...prior, ok: false, error: result.error,
+                  items: (prior.items ?? []).map(item => ACTIVE_STATUSES.has(item.status)
+                    ? { ...item, status: 'failed', error: 'bot_removed' }
+                    : item),
+                };
+              }
+              transientFailures.push(result);
+              return { ...prior, ok: false, error: result.error };
+            }
             return { ...result, items: [...(submitted?.items?.filter(item => item.status === 'unsupported') ?? []),
               ...(result.items?.filter(item => item.mode === mode) ?? [])] };
           });
@@ -83,7 +113,7 @@ function usePromptInjectionProgress() {
           // global failure on an already-finished update. The per-bot error stays.
           if (!stillActive) { pollErrors.current = 0; return; }
           // Preserve healthy progress before retrying unavailable daemon reads.
-          if (pollResults.some(result => result.ok === false)) throw new Error('fanout_unavailable');
+          if (transientFailures.length) throw new Error('fanout_unavailable');
           pollErrors.current = 0;
           timer.current = setTimeout(() => void poll(), 1500);
         } catch {
@@ -233,12 +263,17 @@ export function SessionPromptInjectionFleet({ bots }: SessionPromptInjectionFlee
 
   async function apply() {
     if (!ui.authed || confirmation.current || !effectiveIds.length) return;
+    // Pin the confirmed snapshot before the modal: a roster change while the
+    // dialog is open must not add/remove bots from the actual update. The server
+    // still accepts the legacy bare {mode} for old callers; the new UI sends ids.
+    const confirmedIds = [...effectiveIds];
+    const confirmedAll = all;
     const controller = new AbortController();
     confirmation.current = controller;
     setConfirming(true);
-    const scopeText = all
-      ? tr('sessionInjection.confirmFleetAll', { count: bots.length })
-      : tr('sessionInjection.confirmFleetSelected', { count: selected.length });
+    const scopeText = confirmedAll
+      ? tr('sessionInjection.confirmFleetAll', { count: confirmedIds.length })
+      : tr('sessionInjection.confirmFleetSelected', { count: confirmedIds.length });
     const accepted = await confirm({
       title: tr('sessionInjection.confirmTitle'),
       message: tr('sessionInjection.confirmMessage', {
@@ -253,9 +288,9 @@ export function SessionPromptInjectionFleet({ bots }: SessionPromptInjectionFlee
     if (confirmation.current === controller) confirmation.current = null;
     setConfirming(false);
     if (!accepted || controller.signal.aborted) return;
-    // Legacy contract: bare {mode} means every configured bot; a subset carries botIds.
-    const postBody = all ? { mode } : { mode, botIds: selected };
-    await progress.run(postBody, mode);
+    // Send the pinned snapshot explicitly. The server still accepts bare {mode}
+    // (every configured bot) for older Dashboard callers.
+    await progress.run({ mode, botIds: confirmedIds }, mode);
   }
 
   const blocked = progress.updating && !progress.submitError && !progress.pollError;

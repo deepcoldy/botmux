@@ -173,6 +173,29 @@ describe('scoped existing-session mode control', () => {
     expect(alerts.some(text => text.includes('提交失败'))).toBe(true);
     expect(alerts.some(text => text.includes('请重试查询状态'))).toBe(false);
   });
+
+  it('treats a deleted bot ghost as terminal and stops polling it', async () => {
+    // P2 R3: a bot removed after POST returns permanent bot_not_configured. Its
+    // stale pending items must not keep it active or trigger retries to the cap.
+    fetchWith(async call => {
+      if (call.method === 'POST') return response([
+        { botId: 'a', ok: true, items: [{ sessionId: 'a1', title: 'A', mode: 'none', status: 'pending' }] },
+        { botId: 'b', ok: true, items: [{ sessionId: 'b1', title: 'B', mode: 'none', status: 'pending' }] },
+      ]);
+      return response([
+        { botId: 'a', ok: true, items: [{ sessionId: 'a1', title: 'A', mode: 'none', status: 'applied' }] },
+        { botId: 'b', ok: false, error: 'bot_not_configured' },
+      ]);
+    });
+    await render(); await click();
+    await act(async () => { await vi.advanceTimersByTimeAsync(30000); });
+    const gets = calls.filter(call => call.method === 'GET');
+    expect(gets).toHaveLength(1);
+    expect(calls).toHaveLength(2);
+    const alerts = renderer.root.findAllByProps({ role: 'alert' }).map(node => node.children.join(''));
+    expect(alerts.some(text => text.includes('bot_not_configured'))).toBe(true);
+    expect(alerts.some(text => text.includes('请重试查询状态'))).toBe(false);
+  });
 });
 
 describe('fleet multi-bot entry', () => {
@@ -180,13 +203,12 @@ describe('fleet multi-bot entry', () => {
     await act(async () => { renderer = TestRenderer.create(createElement(SessionPromptInjectionFleet, { bots })); });
   }
   async function clickFleet() { await act(async () => { renderer.root.findByType('button').props.onClick(); }); }
-  it('defaults to all bots and sends the legacy bare mode body', async () => {
+  it('pins all confirmed ids even in the all-bots case', async () => {
     fetchWith(async () => response([]));
     await renderFleet();
     expect(renderer.root.findAllByType('select')).toHaveLength(1);
     await clickFleet();
-    expect(calls[0]).toMatchObject({ method: 'POST', body: { mode: 'none' } });
-    expect(calls[0].body).not.toHaveProperty('botIds');
+    expect(calls[0]).toMatchObject({ method: 'POST', body: { mode: 'none', botIds: ['a', 'b'] } });
   });
   it('submits an explicit subset and the chosen temporary mode', async () => {
     fetchWith(async () => response([]));
@@ -199,6 +221,20 @@ describe('fleet multi-bot entry', () => {
     await act(async () => { renderer.root.findByType('select').props.onChange({ target: { value: 'default' } }); });
     await clickFleet();
     expect(calls[0].body).toEqual({ mode: 'default', botIds: ['a', 'b'] });
+  });
+  it('pins the confirmed fleet ids so bots added while confirming are not included', async () => {
+    // P2 R3: opening "all" with A/B, then the roster grows to A/B/C before the
+    // user accepts; the POST must target the confirmed A/B snapshot, not bare {mode}.
+    let accept!: (value: boolean) => void;
+    vi.mocked(confirm).mockImplementationOnce(() => new Promise<boolean>(resolve => { accept = resolve; }));
+    fetchWith(async () => response([]));
+    await renderFleet();
+    await clickFleet();
+    await act(async () => {
+      renderer.update(createElement(SessionPromptInjectionFleet, { bots: [...bots, { larkAppId: 'c', botName: 'C' }] }));
+    });
+    await act(async () => { accept(true); await Promise.resolve(); });
+    expect(calls[0].body).toEqual({ mode: 'none', botIds: ['a', 'b'] });
   });
   it('does not dispatch when the confirmation is cancelled', async () => {
     vi.mocked(confirm).mockResolvedValue(false);

@@ -184,7 +184,7 @@ describe('existing-session updates inside prompt injection settings', () => {
     expect(await dialog.innerText()).toContain('临时模式');
     await screenshot('fleet-confirmation');
     await dialog.locator('.btn-primary').click();
-    await expect.poll(() => calls).toEqual([{ mode: 'none' }]);
+    await expect.poll(() => calls).toEqual([{ mode: 'none', botIds: ['bot-alpha', 'bot-beta', 'bot-gamma'] }]);
     await expect.poll(() => fleet().locator('.session-injection-result').count()).toBe(3);
     await screenshot('fleet-all-updated');
   });
