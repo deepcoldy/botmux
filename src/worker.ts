@@ -15548,7 +15548,9 @@ function accountedAntigravityFooterDaemons(
     // Crediting those keeps one scheduled cron from holding every turn of a
     // reattached worker as working; any footer slot beyond them still holds.
     const scheduleDaemons = new Set(bridgeState?.scheduleDaemonTaskIds ?? []);
-    const liveCrons = new Set(currentBridgeDaemons.filter(id => scheduleDaemons.has(id)));
+    // A kill awaiting confirmation may already have dropped the cron's slot.
+    const killing = new Set((bridgeState?.pendingDaemonKills ?? []).map(entry => entry.taskId));
+    const liveCrons = new Set(currentBridgeDaemons.filter(id => scheduleDaemons.has(id) && !killing.has(id)));
     const scheduledLive = scheduledOwnerLiveDaemonIds();
     return Math.min(rawFooterTasks, Math.max(liveCrons.size, scheduledLive?.size ?? 0));
   }
@@ -18438,25 +18440,34 @@ function reconcileAntigravityDaemonStateAfterAttach(rolloutPath: string): void {
   const anchored = codexBridgeQueue.scheduledTaskIds().size > 0;
   try {
     const baseline = codexBridgeOffset;
+    // Stop at the committed baseline: the live drain resumes there, so every
+    // later record (a kill confirmation, a RUNNING, a wake) is folded exactly
+    // once, on top of the state as it stood at the baseline.
     const reconciled = reconcileAntigravityDaemonHistory(
-      rolloutPath, codexBridgeQueue.scheduledTaskIds(),
+      rolloutPath, codexBridgeQueue.scheduledTaskIds(), { endOffset: baseline },
     );
-    // Nothing to restore: leave a daemon-free session's bridge state untouched.
-    if (!anchored && !reconciled.state.activeDaemonTaskIds?.length) return;
-    // The scan can observe appends after the committed baseline. Absorb ONLY
-    // the older prefix: post-baseline UUIDs must remain unseen so the normal
-    // live drain can still open and deliver their scheduled turns.
+    const scanned = reconciled.state;
+    // A kill awaiting its GENERIC DONE, or a daemon launch whose RUNNING has
+    // not landed, straddles the baseline: carry them so the live drain can
+    // settle them. Without either and without a live daemon, nothing to restore.
+    if (!anchored && !scanned.activeDaemonTaskIds?.length && !scanned.pendingDaemonKills?.length
+      && !scanned.pendingDaemonHints) return;
     const historical = reconciled.events.filter(event => {
       const offset = codexBridgeEventRolloutOffset(event);
       return offset !== undefined && offset < baseline;
     });
     codexBridgeQueue.absorb(historical);
-    const current = (structuredBridgeDriverState as AntigravityTranscriptState | undefined) ?? {};
+    const { pendingDaemonKills: _staleKills, ...current } =
+      (structuredBridgeDriverState as AntigravityTranscriptState | undefined) ?? {};
+    const pendingDaemonHints = current.pendingDaemonHints ?? scanned.pendingDaemonHints;
     structuredBridgeDriverState = {
       ...current,
-      activeDaemonTaskIds: [...(reconciled.state.activeDaemonTaskIds ?? [])],
-      scheduleDaemonTaskIds: [...(reconciled.state.scheduleDaemonTaskIds ?? [])],
-      ignoredDaemonTaskIds: [...(reconciled.state.ignoredDaemonTaskIds ?? [])],
+      activeDaemonTaskIds: [...(scanned.activeDaemonTaskIds ?? [])],
+      scheduleDaemonTaskIds: [...(scanned.scheduleDaemonTaskIds ?? [])],
+      ignoredDaemonTaskIds: [...(scanned.ignoredDaemonTaskIds ?? [])],
+      ...(scanned.pendingDaemonKills?.length
+        ? { pendingDaemonKills: scanned.pendingDaemonKills.map(entry => ({ ...entry })) } : {}),
+      ...(pendingDaemonHints ? { pendingDaemonHints } : {}),
     };
     log(`Antigravity daemon reconciliation restored ${reconciled.state.activeDaemonTaskIds?.length ?? 0} live daemon(s)`);
   } catch (error) {
