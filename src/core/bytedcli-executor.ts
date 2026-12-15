@@ -60,6 +60,9 @@ export function redactBytedcliOutput(buffer: Buffer, activeSecrets: readonly str
     }
   }
   text = maskCredentialShapes(text)
+    // Unanchored JWS redaction first: a prefix glued to the header segment
+    // (e.g. `ERR_eyJ….….…`) otherwise defeats the segment-boundary scan below.
+    .replace(/eyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+/g, '[REDACTED]')
     .replace(/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*){2,}/g, run => {
       // Dotted Duty names, PSMs and account names are also base64url-shaped.
       // Scan every segment so a dotted prefix cannot hide a token. JWS uses

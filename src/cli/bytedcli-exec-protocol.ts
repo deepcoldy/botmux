@@ -81,6 +81,10 @@ function text(value: unknown, field: string, pattern?: RegExp): string {
 }
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const INPUT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+/** JWS compact tokens carry an `eyJ`-prefixed base64url header plus at least one
+ * more segment. The match is unanchored because upstream codes can prefix the
+ * token (e.g. `ERR_eyJ…`); such a value must never reach the wire or audit. */
+const JWT_SHAPE = /eyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?/;
 
 export function parseBytedcliUpstreamDiagnostics(raw: unknown): BytedcliUpstreamDiagnostics {
   const rec = record(raw, ['httpStatus', 'businessCode', 'logId'], 'upstream diagnostics');
@@ -88,8 +92,9 @@ export function parseBytedcliUpstreamDiagnostics(raw: unknown): BytedcliUpstream
     || (rec.httpStatus as number) > 599)) fail('upstream HTTP status');
   const businessCode = rec.businessCode === undefined ? undefined
     : text(rec.businessCode, 'upstream business code', /^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$/);
-  if (businessCode && /^eyJ[A-Za-z0-9_-]*\./.test(businessCode)) fail('upstream business code');
+  if (businessCode && JWT_SHAPE.test(businessCode)) fail('upstream business code');
   const logId = rec.logId === undefined ? undefined : text(rec.logId, 'upstream logId', /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/);
+  if (logId && JWT_SHAPE.test(logId)) fail('upstream logId');
   return Object.freeze({ ...(rec.httpStatus !== undefined ? { httpStatus: rec.httpStatus as number } : {}),
     ...(businessCode !== undefined ? { businessCode } : {}), ...(logId !== undefined ? { logId } : {}) });
 }

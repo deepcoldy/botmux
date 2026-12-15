@@ -16,6 +16,9 @@ describe('ByteCloud broker wire validation', () => {
       .toEqual({ businessCode: 'Invalid.Parameter' });
     for (const upstream of [{ httpStatus: 99 }, { httpStatus: 600 }, { httpStatus: '200' }, { businessCode: 'x'.repeat(129) },
       { businessCode: 'Bearer secret' }, { businessCode: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdef' },
+      { businessCode: `ERR_eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJwcm9iZSJ9.c2ln` },
+      { businessCode: 'prefix-eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.sig' },
+      { logId: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.sig' },
       { logId: 'https://unsafe.invalid' }, { logId: 'bad\nheader' },
       { httpStatus: 200, message: 'secret' }, { httpStatus: 200, headers: { cookie: 'secret' } }]) {
       expect(() => protocol.parseBytedcliExecResponse({ ...failed, upstream })).toThrow();

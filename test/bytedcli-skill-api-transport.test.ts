@@ -3,10 +3,12 @@ import { createServer, request as httpRequest } from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BytedcliExecutor } from '../src/core/bytedcli-executor.js';
-import { createBytedcliHostApiRunner } from '../src/core/bytedcli-skill-api-transport.js';
+import { BytedcliExecutor, redactBytedcliOutput } from '../src/core/bytedcli-executor.js';
+import { createBytedcliHostApiRunner, BYTEDCLI_ERROR_BODY_TIMEOUT_MS } from '../src/core/bytedcli-skill-api-transport.js';
+import { BytedcliBrokerError } from '../src/core/bytedcli-broker-process.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
 import { parseBytedcliExecResponse } from '../src/cli/bytedcli-exec-protocol.js';
+const PREFIXED_JWT = 'ERR_eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJwcm9iZSJ9.c2ln';
 const roots: string[] = [];
 afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })); });
 it.each(['success', 'redirect', 'too-large', 'stale'])('fixed HTTP fake traverses actual executor boundaries: %s', async mode => {
@@ -75,6 +77,9 @@ it.each([
  { name: 'untrusted metadata shapes', status: 503, body: { error: { code: 'ACCESS_DENIED\nBearer hidden' } }, logId: 'https://unsafe.invalid/token', want: { httpStatus: 503 } },
  { name: 'read operation failure', status: 403, body: { error: { code: 'ACCESS_DENIED' } }, logId: 'read-request', want: { httpStatus: 403, businessCode: 'ACCESS_DENIED', logId: 'read-request' }, read: true },
  { name: 'error status with success-shaped body stays failed', status: 500, body: { ok: true, data: { ticketId: '123' } }, logId: 'status-success-shape', want: { httpStatus: 500, logId: 'status-success-shape' } },
+ { name: 'top-level error_code business failure on HTTP 200', status: 200, body: { error_code: 600013, message: 'upstream denied' }, logId: 'error-code-log', want: { httpStatus: 200, businessCode: '600013', logId: 'error-code-log' } },
+ { name: 'numeric-string code business failure on HTTP 200', status: 200, body: { code: '600013' }, logId: 'string-code-log', want: { httpStatus: 200, businessCode: '600013', logId: 'string-code-log' } },
+ { name: 'prefixed JWT business code is stripped', status: 200, body: { success: false, error: { code: PREFIXED_JWT } }, logId: 'prefix-jwt-log', want: { httpStatus: 200, logId: 'prefix-jwt-log' } },
 ])('retains safe upstream diagnostics through executor and audit: $name', async fixture => {
  let calls = 0;
  const audits: any[] = [];
@@ -119,9 +124,76 @@ it.each([
   expect(JSON.stringify([result, audits])).not.toContain('lease-secret');
   expect(JSON.stringify([result, audits])).not.toContain('hidden');
   expect(JSON.stringify([result, audits])).not.toContain('unsafe.invalid');
+  expect(JSON.stringify([result, audits])).not.toContain(PREFIXED_JWT);
   expect(await executor.execute(request)).toEqual(result);
   expect(calls).toBe(1);
  } finally {
   await executor.close(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()));
  }
+});
+
+it('fails a stalled non-2xx error body fast with header diagnostics', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  let gotByte: () => void = () => {};
+  const byteReceived = new Promise<void>(resolve => { gotByte = resolve; });
+  const server = createServer((_req, res) => {
+    res.writeHead(502, { 'x-tt-logid': 'stalled-logid' });
+    res.write(Buffer.from('x'));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as any).port;
+  const transport: any = (_url: string, options: any, callback: any) => httpRequest({
+    hostname: '127.0.0.1', port, path: '/api', method: options.method, headers: options.headers, signal: options.signal,
+  }, response => { callback(response); response.once('data', () => gotByte()); });
+  const root = mkdtempSync(join(tmpdir(), 'skill-stall-')); roots.push(root);
+  const audits: any[] = [];
+  const lease: any = { jwt: 'lease-secret', kind: 'actor', region: 'cn', source: 'local', accountFingerprint: 'sha256:actor', expiresAt: Date.now() + 120000, stillCurrent: async () => undefined };
+  const executor = new BytedcliExecutor({ privateRoot: root, trustedCli: async () => { throw new Error('native forbidden'); },
+    leases: { actor: async () => lease, machine: async () => lease }, audit: { append: async row => { audits.push(row); } },
+    hostApi: createBytedcliHostApiRunner({}, () => true, transport) });
+  const operation = { ...parseBytedcliOperation(['--json', 'skill-api', 'bits.release.owner.update', '--request', '{"ticketId":"123","version":"1","releaseApprovers":["alice"]}']), outputLimitBytes: 4096, timeoutMs: 120000 };
+  const request: any = { requestId: 'stall-request', operation, authority: { daemonBootId: 'b', botAppId: 'a', sessionId: 's', turnId: 't', workerGeneration: 1, dispatchAttempt: 1, policyFingerprint: 'p', actor: { verifiedEmail: 'a@fake.test', credentialOpenId: 'ou_a', source: 'local' }, recheck: async () => undefined } };
+  try {
+    const pending = executor.execute(request);
+    await byteReceived;
+    await vi.advanceTimersByTimeAsync(BYTEDCLI_ERROR_BODY_TIMEOUT_MS + 1);
+    const result = parseBytedcliExecResponse(await pending);
+    expect(result).toMatchObject({ outcome: 'write_outcome_unknown', errorCode: 'write_outcome_unknown', failureCode: 'upstream_failed', upstream: { httpStatus: 502, logId: 'stalled-logid' }, exitCode: 77 });
+    expect(audits.at(-1)).toMatchObject({ phase: 'result', outcome: 'write_outcome_unknown', failureCode: 'upstream_failed', upstream: { httpStatus: 502, logId: 'stalled-logid' } });
+  } finally {
+    vi.useRealTimers();
+    await executor.close(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+it('strips lease-secret-shaped metadata at the executor redaction layer even past the transport', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'skill-redact-')); roots.push(root);
+  const audits: any[] = [];
+  const lease: any = { jwt: 'lease-secret', kind: 'actor', region: 'cn', source: 'local', accountFingerprint: 'sha256:actor', expiresAt: Date.now() + 120000, stillCurrent: async () => undefined };
+  const hostApi: any = async (input: any) => { input.onDispatch(); throw new BytedcliBrokerError('upstream_failed', { httpStatus: 500, businessCode: 'prefix-lease-secret' }); };
+  const executor = new BytedcliExecutor({ privateRoot: root, trustedCli: async () => { throw new Error('native forbidden'); },
+    leases: { actor: async () => lease, machine: async () => lease }, audit: { append: async row => { audits.push(row); } }, hostApi });
+  const operation = parseBytedcliOperation(['--json', 'skill-api', 'bits.release.owner.update', '--request', '{"ticketId":"123","version":"1","releaseApprovers":["alice"]}']);
+  const request: any = { requestId: 'redact-request', operation, authority: { daemonBootId: 'b', botAppId: 'a', sessionId: 's', turnId: 't', workerGeneration: 1, dispatchAttempt: 1, policyFingerprint: 'p', actor: { verifiedEmail: 'a@fake.test', credentialOpenId: 'ou_a', source: 'local' }, recheck: async () => undefined } };
+  try {
+    const result = parseBytedcliExecResponse(await executor.execute(request));
+    expect(result.failureCode).toBe('upstream_failed');
+    expect(JSON.stringify([result, audits])).not.toContain('lease-secret');
+  } finally {
+    await executor.close();
+  }
+});
+
+it('redacts a JWT even when a prefix is glued to the header segment', () => {
+  const token = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJwcm9iZSJ9.c2ln';
+  // Underscore is a word character, so the `\b` in maskCredentialShapes does
+  // not fire on `ERR_<jwt>`; the unanchored JWS pass must catch it.
+  const underscore = redactBytedcliOutput(Buffer.from(`ERR_${token}`), []).toString('utf8');
+  expect(underscore).not.toContain(token);
+  expect(underscore).toContain('[REDACTED]');
+  for (const text of [`prefix-${token}`, token]) {
+    const out = redactBytedcliOutput(Buffer.from(text), []).toString('utf8');
+    expect(out).not.toContain(token);
+    expect(out).toMatch(/\[REDACTED\]|‹hidden›/);
+  }
 });

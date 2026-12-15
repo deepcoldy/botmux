@@ -31,6 +31,23 @@ function upstreamDiagnostics(status: number | undefined, headers: IncomingHttpHe
   add('businessCode', typeof code === 'number' && Number.isSafeInteger(code) ? String(code) : code);
   return Object.keys(metadata).length ? parseBytedcliUpstreamDiagnostics(metadata) : undefined;
 }
+/** Platform business codes are numeric or numeric strings; 0/200 are the
+ * closed success set. Non-numeric top-level `code` is not a status signal —
+ * enum failures arrive under `error.code` and are caught by `data.error`. */
+function isNonSuccessBusinessCode(code: unknown): boolean {
+  if (typeof code === 'number') return Number.isSafeInteger(code) && code !== 0 && code !== 200;
+  if (typeof code === 'string' && /^\d+$/.test(code.trim())) return code.trim() !== '0' && code.trim() !== '200';
+  return false;
+}
+function isNonZeroErrorCode(code: unknown): boolean {
+  if (typeof code === 'number') return Number.isSafeInteger(code) && code !== 0;
+  if (typeof code === 'string' && /^\d+$/.test(code.trim())) return code.trim() !== '0';
+  return false;
+}
+/** Error bodies are bounded metadata JSON normally delivered with the headers.
+ * A stalled/partial non-2xx drain must not hold a broker slot until the full
+ * operation deadline; after this grace we fail with the header diagnostics. */
+export const BYTEDCLI_ERROR_BODY_TIMEOUT_MS = 5000;
 /** Frozen daemon networking only. Never consult Agent/process env at dispatch.
  * Node HTTPS does not follow redirects. A fresh agent prevents shared cookies. */
 export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>, stillCurrent: () => boolean, requestTransport: typeof httpsRequest = httpsRequest): BytedcliHostApiRunner {
@@ -72,6 +89,8 @@ export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>
           const chunks: Buffer[] = []; let size = 0;
           const sse = httpOk && api.id === 'skill-api.mindai.tasks.events';
           let sseTimer: ReturnType<typeof setTimeout> | undefined;
+          let errorBodyTimer: ReturnType<typeof setTimeout> | undefined;
+          const clearErrorBodyTimer = () => { if (errorBodyTimer) { clearTimeout(errorBodyTimer); errorBodyTimer = undefined; } };
           const finishSse = (continued = false) => {
             if (!sse) return;
             if (sseTimer) clearTimeout(sseTimer);
@@ -82,7 +101,15 @@ export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>
             response.destroy(); resolve({stdout:Buffer.from(JSON.stringify({status:'success',data:{events,continued}})+'\n'),stderr:Buffer.alloc(0),exitCode:0});
           };
           if (sse) sseTimer = setTimeout(()=>finishSse(true), 15000);
-          response.once('close',()=>{if(sseTimer)clearTimeout(sseTimer);});
+          // Non-2xx is already a failure at headers. Give the small JSON error
+          // body a bounded chance to add a business code, then fail fast with
+          // the safe header diagnostics instead of waiting for the deadline.
+          if (!httpOk) errorBodyTimer = setTimeout(() => {
+            clearErrorBodyTimer();
+            fail(new BytedcliBrokerError('upstream_failed'));
+            response.destroy();
+          }, BYTEDCLI_ERROR_BODY_TIMEOUT_MS);
+          response.once('close',()=>{if(sseTimer)clearTimeout(sseTimer);clearErrorBodyTimer();});
           response.on('data', (chunk: Buffer) => {
             size += chunk.length;
             if (size > input.outputLimitBytes || !input.reserveOutput(chunk.length)) {
@@ -93,6 +120,7 @@ export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>
           });
           response.once('error', fail);
           response.once('end', () => {
+            clearErrorBodyTimer();
             if (sse) {finishSse();return;}
             try {
               if (!stillCurrent()) throw new BytedcliBrokerError('executor_unavailable');
@@ -111,7 +139,8 @@ export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>
                 try { plan = safeDutyPlan(data, api.dutyPlan.name); } catch { resolve(dutyFailure('DUTY_API_INVALID_RESPONSE')); return; }
                 data = api.dutyPlan.format === 'native' ? { name: plan.name, host: new URL(api.url).origin, action_user: lease.accountUsername, plan }
                   : { results: [plan], count: 1 };
-              } else if (data?.success === false || data?.error || typeof data?.code === 'number' && ![0, 200].includes(data.code)) throw new BytedcliBrokerError('upstream_failed');
+              } else if (data?.success === false || data?.error
+                || isNonSuccessBusinessCode(data?.code) || isNonZeroErrorCode(data?.error_code)) throw new BytedcliBrokerError('upstream_failed');
               resolve({ stdout: Buffer.from(JSON.stringify({ status: 'success', data }) + '\n'), stderr: Buffer.alloc(0), exitCode: 0 });
             } catch (error) { fail(error); }
           });

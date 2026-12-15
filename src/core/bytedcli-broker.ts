@@ -7,7 +7,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { BYTEDCLI_EXEC_LIMITS, BYTEDCLI_EXEC_SCHEMA, BYTEDCLI_EXEC_ERROR_CODES, parseBytedcliExecRequest,
-  type BytedcliExecErrorCode, type BytedcliExecResponse, type BytedcliEffectiveIdentity } from '../cli/bytedcli-exec-protocol.js';
+  type BytedcliExecErrorCode, type BytedcliExecResponse, type BytedcliEffectiveIdentity, type BytedcliUpstreamDiagnostics } from '../cli/bytedcli-exec-protocol.js';
 import { parseBytedcliOperation, applyBytedcliOperationDeclarations, isBytedcliWriteLike, BytedcliOperationPolicyError } from './bytedcli-operation-policy.js';
 import {bytedcliCustomCommandMatches} from './bytedcli-custom-commands.js';
 import {bytedcliCommandFlagArity,type BytedcliCustomCommandRule} from './bytedcli-command-declaration.js';
@@ -140,9 +140,16 @@ export class BytedcliBroker {
     let operationEffect: BytedcliOperation['effect'] | undefined;
     let commandDeclarations: readonly BytedcliCustomCommandRule[] | undefined;
     const unsafeWrite=()=>submitted&&write&&executorOutcome!=='rejected';
-    const failed=(code:BytedcliExecErrorCode):BytedcliExecResponse=>{
-      const rejected={...refusal(code,requestId,operationId),...(operationEffect?{operationEffect}:{}),...(commandDeclarations?{commandDeclarations}:{})};
-      return unsafeWrite()?{...rejected,effectiveIdentity,outcome:'write_outcome_unknown',errorCode:'write_outcome_unknown'}:rejected;
+    const failed=(code:BytedcliExecErrorCode, upstream?:BytedcliUpstreamDiagnostics):BytedcliExecResponse=>{
+      const rejected={...refusal(code,requestId,operationId),...(operationEffect?{operationEffect}:{}),...(commandDeclarations?{commandDeclarations}:{}),
+        ...(upstream?{upstream}:{})};
+      if(unsafeWrite()){
+        // Preserve the code before the uncertain-write override, mirroring the
+        // executor, so a broker deadline/recheck conversion stays diagnosable.
+        return {...rejected,effectiveIdentity,outcome:'write_outcome_unknown',errorCode:'write_outcome_unknown',
+          ...((BYTEDCLI_EXEC_ERROR_CODES as readonly unknown[]).includes(code)?{failureCode:code}:{})};
+      }
+      return rejected;
     };
     const abort=()=>controller.abort();
     const responseClosed=()=>{if(!res.writableFinished)abort();};
@@ -196,7 +203,7 @@ export class BytedcliBroker {
       // successful results still require the frozen result-authority check.
       const refused = response.outcome === 'rejected' || response.outcome === 'write_outcome_unknown';
       const after=refused && result.authority.current ? result.authority.current() : await result.authority.recheck();
-      if(after||controller.signal.aborted)return answer(res,403,failed(after??(deadline?'timeout':'cancelled')));
+      if(after||controller.signal.aborted)return answer(res,403,failed((after??(deadline?'timeout':'cancelled')) as BytedcliExecErrorCode, response.upstream));
       if (!safe && response.outcome === 'rejected' && response.errorCode === 'actor_auth_required'
         && result.authority.executionIdentity === 'actor' && result.authority.personalAuthOpenId
         && this.deps.requestActorAuthorization) {
@@ -208,7 +215,7 @@ export class BytedcliBroker {
           try { status = (await this.deps.requestActorAuthorization(execution)).status; } catch { /* Keep the business refusal. */ }
         }
         const stale = result.authority.current?.();
-        if (stale || controller.signal.aborted) return answer(res,403,failed(stale??(deadline?'timeout':'cancelled')));
+        if (stale || controller.signal.aborted) return answer(res,403,failed((stale??(deadline?'timeout':'cancelled')) as BytedcliExecErrorCode, response.upstream));
         // A status only: never relay provider messages, URLs or exception text.
         if (!['ready','delivered','pending','undeliverable','unavailable'].includes(status)) status = 'unavailable';
         response = {...response, stderrBase64: Buffer.from(`botmux: authorization=${status}; retry the command after authorization\n`).toString('base64')};

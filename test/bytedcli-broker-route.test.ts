@@ -111,13 +111,27 @@ it('hard deadline cancels provider work and marks an in-flight write unknown',as
   const f=fixture({wait:true});ipc=await startIpcServer({port:0,host:'127.0.0.1',authRequired:true,bytedcliBroker:f.broker});
   const pending=post({...body,argv:['codebase','mr','create','--repo','ns/repo','--head','x','--base','master','--title','demo']});
   await f.entered;const response=await pending;
-  expect(await response.json()).toMatchObject({outcome:'write_outcome_unknown',errorCode:'write_outcome_unknown'});expect(f.aborted()).toBe(true);
+  expect(await response.json()).toMatchObject({outcome:'write_outcome_unknown',errorCode:'write_outcome_unknown',failureCode:'timeout'});expect(f.aborted()).toBe(true);
 });
 it('unknown hard deadline projects unknown effect and actor identity over the real HTTP route',async()=>{
   const f=fixture({wait:true});ipc=await startIpcServer({port:0,host:'127.0.0.1',authRequired:true,bytedcliBroker:f.broker});
   const pending=post({...body,argv:['unreviewed','mutate','--force']});await f.entered;
   expect(await (await pending).json()).toMatchObject({operationEffect:'unknown',effectiveIdentity:{kind:'actor'},outcome:'write_outcome_unknown',errorCode:'write_outcome_unknown'});
   expect(f.calls()).toBe(1);expect(f.aborted()).toBe(true);
+});
+it('post-result authority recheck keeps the pre-override code and verified upstream diagnostics',async()=>{
+  let rechecks=0;
+  const authority:any={daemonBootId:'boot',botAppId:'cli_broker',sessionId:'s-broker',turnId:'turn-A',workerGeneration:1,dispatchAttempt:0,policyFingerprint:'frozen',
+    executionIdentity:'actor',actor:{verifiedEmail:'a@example.com',credentialOpenId:'ou_A',source:'local'},
+    recheck:async()=>{rechecks++;return rechecks>=2?'binding_changed':undefined;}};
+  const upstream={httpStatus:403,businessCode:'ACCESS_DENIED',logId:'post-result-log'};
+  const broker=new BytedcliBroker({authority:async()=>({ok:true,authority}),
+    executor:{execute:async(request:any)=>({schema:BYTEDCLI_EXEC_SCHEMA,requestId:request.requestId,operationId:request.operation.id,
+      effectiveIdentity:{kind:'actor'},outcome:'write_outcome_unknown',stdoutBase64:'',stderrBase64:'',exitCode:77,
+      errorCode:'write_outcome_unknown',failureCode:'upstream_failed',upstream}),retireSession:async()=>{},close:async()=>{}}} as any);
+  ipc=await startIpcServer({port:0,host:'127.0.0.1',authRequired:true,bytedcliBroker:broker});
+  const response=await post({...body,argv:['codebase','mr','create','--repo','ns/repo','--head','x','--base','master','--title','demo']});
+  expect(await response.json()).toMatchObject({outcome:'write_outcome_unknown',errorCode:'write_outcome_unknown',failureCode:'binding_changed',upstream});
 });
 it('session retirement aborts a request waiting inside the executor',async()=>{
   const f=fixture({wait:true});ipc=await startIpcServer({port:0,host:'127.0.0.1',authRequired:true,bytedcliBroker:f.broker});
