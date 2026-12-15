@@ -33,6 +33,7 @@ import type { VoiceConfig } from './services/voice/types.js';
 import { parseVolcengineConfig } from './services/voice/volcengine-config.js';
 import type { VcMeetingConsumerProfileConfig } from './types.js';
 import { normalizePluginIdList } from './core/plugins/ids.js';
+import { normalizeCompiledWikiConfig, type CompiledWikiConfig } from './core/wiki/index.js';
 import { assertDurableConfigMutationAllowed } from './services/durable-config-mutation.js';
 import { withFileLockSync } from './utils/file-lock.js';
 import { normalizeCodexAppTitlePrefix } from './utils/codex-app-title-prefix.js';
@@ -527,6 +528,9 @@ export interface GlobalConfig {
   /** Machine-wide user skill registry policy. Skill package storage itself lives under
    *  ~/.botmux/skills and is managed by services/skill-registry-store.ts. */
   skills?: GlobalSkillConfig;
+  /** Machine-wide Compiled Wiki fallback configuration. Per-bot `compiledWiki`
+   *  in `bots.json` overrides this when configured. */
+  compiledWiki?: CompiledWikiConfig;
   /** Plugin ids enabled for every bot. Per-bot plugin ids are additive. */
   plugins?: string[];
   /** Operator-owned bindings for optional protected local MCP capabilities. */
@@ -1548,6 +1552,8 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   if (raw.oauthRedirectBaseSource === 'platform_auto') out.oauthRedirectBaseSource = 'platform_auto';
   const skills = readGlobalSkills(raw.skills);
   if (skills) out.skills = skills;
+  const compiledWiki = normalizeCompiledWikiConfig(raw.compiledWiki);
+  if (compiledWiki) out.compiledWiki = compiledWiki;
   const plugins = normalizePluginIdList(raw.plugins);
   if (plugins) out.plugins = plugins;
   const protectedMcpCapabilities = normalizeProtectedMcpCapabilities(raw.protectedMcpCapabilities);

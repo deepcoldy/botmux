@@ -172,6 +172,12 @@ export interface FsPolicyContext {
    *  sessionDataDir, with a segment equal to this session's id). Never put
    *  user-configured paths here — those belong in userPaths. */
   sessionOwnedReadonlyRoots?: readonly string[];
+  /** User-configured Compiled Wiki read-only roots. Gated against every covering
+   *  or covered deny boundary (baseline, botmux home/data, authority roots,
+   *  host-only roots, assistant-protected roots, lark-cli keystores, host
+   *  bytedcli masks, mandatory/user denies, and deny regexes) and emitted as
+   *  readOnly with source 'user' (never 'internal' / sessionOwnedReadonlyRoots). */
+  wikiReadonlyRoots?: readonly string[];
   /** The botmux install/checkout root (dir containing dist/ + node_modules).
    *  Exposed readOnly so the agent's `botmux` CLI and the claude hooks (which
    *  exec `node <checkout>/dist/cli.js …`) can load — without this a sandboxed
@@ -1609,6 +1615,48 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     return assistantProtectedRoots.some(root => coversPath(root, p) || coversPath(p, root))
       || assistantProtectedFiles.some(file => coversPath(file, p) || coversPath(p, file));
   };
+  // User-configured Compiled Wiki read-only roots. Never route these through
+  // sessionOwnedReadonlyRoots (rank 'internal'): reject any candidate covered
+  // by OR ancestor of ANY deny boundary, then emit remaining safe roots strictly
+  // as readOnly at source 'user' so a wiki root can never re-open or outrank
+  // any deny rule.
+  const normalizedHomeForWiki = normalizeFsPath(ctx.homeDir);
+  const wikiDenyRoots = [
+    ...baseline.filter(r => r.access === 'deny').map(r => r.path),
+    ...botmuxRoots,
+    ...narrowedBotmuxDenies,
+    ...(configuredIsHome && configuredHome ? [configuredHome] : []),
+    ...(defaultHome ? [defaultHome] : []),
+    normalizeFsPath(ctx.sessionDataDir),
+    `${ctx.sessionDataDir}/schedule-result-routes`,
+    ...authorityRoots,
+    ...hostOnlyRoots,
+    ...assistantProtectedRoots,
+    ...assistantProtectedFiles,
+    ...withheldLarkStores,
+    ...(ctx.platform === 'linux'
+      ? [...linuxLarkCliStores(ctx)]
+      : [`${ctx.homeDir}/Library/Application Support/lark-cli`]),
+    `${ctx.homeDir}/.lark-cli-bots`,
+    ...maskedHostBytedcliRoots,
+    ...(ctx.mandatoryDenyPaths ?? []),
+    ...(resolvedUserPaths?.deny ?? []),
+    ...(ctx.protectedDenyPaths ?? []),
+    ...(ctx.loadedBotsConfigPath ? [ctx.loadedBotsConfigPath] : []),
+    ...(ctx.botmuxInstallRootMaskPaths ?? []),
+  ]
+    .map(d => (d ? normalizeFsPath(d) : null))
+    .filter((d): d is string => d !== null);
+  const safeWikiReadonlyRoots = (ctx.wikiReadonlyRoots ?? []).filter(raw => {
+    const p = normalizeFsPath(raw);
+    if (!p || p === '/' || (normalizedHomeForWiki && p === normalizedHomeForWiki)) return false;
+    if (wikiDenyRoots.some(d => coversPath(d, p) || coversPath(p, d))) return false;
+    for (const rx of ctx.mandatoryDenyRegexes ?? []) {
+      try { if (new RegExp(rx).test(p)) return false; } catch { /* unusable regex */ }
+    }
+    return true;
+  });
+  push(safeWikiReadonlyRoots, 'readOnly', 'user');
   const finalReadOnlyPaths = [...new Set([
     ...serviceCredentialReadOnlyPaths,
     ...(ctx.protectedResults === true ? [`${ctx.sessionDataDir}/protected-results-v1`] : []),
@@ -1731,10 +1779,27 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     ? effectiveRouteRenamePinPaths.filter(path => !candidatePaths.has(path))
       .map(path => ({ path, access: 'readWrite' as const, source: 'internal' as const }))
     : [];
-  const rules = mergeFsRules([...transformedCandidateRules, ...routeMountPins]).filter(rule =>
+  const mergedRules = mergeFsRules([...transformedCandidateRules, ...routeMountPins]).filter(rule =>
     rule.access === 'deny'
     || ![...withheldLarkStores, ...hostOnlyRoots, ...maskedHostBytedcliRoots].some(root =>
       coversPath(root, rule.path) && !nativeHostBytedcliPathSet.has(rule.path)));
+  // Compiled Wiki roots are a read-only CEILING for managed sessions: a deeper
+  // readWrite grant (auto workingDir, explicit sandboxPaths.readWrite) that
+  // happens to land inside a wiki root must not make curated formal pages
+  // writable. Deepest-prefix precedence would otherwise let that child RW rule
+  // beat the shallower wiki readOnly rule (and the bwrap shallow->deep emit would
+  // bind the RW child last). Downgrade such grants to readOnly; the host
+  // compiler/writer remains the sole writer. This only affects sessions that
+  // configured compiledWiki, so default policies are unchanged.
+  const rules = mergedRules.map((rule) => {
+    if (
+      rule.access === 'readWrite'
+      && safeWikiReadonlyRoots.some((wikiRoot) => coversPath(wikiRoot, rule.path))
+    ) {
+      return { ...rule, access: 'readOnly' as FsAccess };
+    }
+    return rule;
+  });
 
   // Post-merge self-check for the loaded bots-config (codex P1). Being inside a
   // frozen authority root is necessary but NOT sufficient: this is a white-in-black
@@ -1767,8 +1832,26 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     }
   }
 
+  // On Seatbelt there are no bind-mount points, so a sandbox that can write a
+  // wiki root's ANCESTOR can rename that ancestor/root and swap in a writable
+  // directory (pinning only the root is insufficient). Pin the wiki root and
+  // every lexical ancestor up to (not including) '/' against literal unlink/
+  // rename; `literal` pins only the dir itself, not child-file writes.
+  const wikiRenameAncestorPins: string[] = [];
+  if (ctx.platform === 'darwin') {
+    for (const wikiRoot of safeWikiReadonlyRoots) {
+      let cur = normalizeFsPath(wikiRoot) ?? wikiRoot;
+      while (cur && cur !== '/') {
+        wikiRenameAncestorPins.push(cur);
+        const parent = cur.slice(0, cur.lastIndexOf('/')) || '/';
+        if (parent === cur) break;
+        cur = parent;
+      }
+    }
+  }
   const pinnedDirs = [...new Set([
     ...(ctx.platform === 'darwin' ? effectiveRouteRenamePinPaths : []),
+    ...wikiRenameAncestorPins,
     ...(ctx.withholdSendCredential ? [ctx.botHome, ...(ctx.outbox ? [ctx.outbox] : [])] : []),
   ])].map(path => normalizeFsPath(path)).filter((path): path is string => !!path);
 

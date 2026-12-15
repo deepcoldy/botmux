@@ -108,6 +108,7 @@ import {
 } from './im/lark/hosted/transport-config.js';
 import { syncHostedOAuthTransport, __testOnly_resetHostedOAuthClient } from './im/lark/hosted/hosted-oauth-client.js';
 import type { BotSkillPolicy, SkillSelector } from './core/skills/types.js';
+import { normalizeCompiledWikiConfig, type CompiledWikiConfig } from './core/wiki/index.js';
 import { normalizeStartupCommandList } from './core/startup-commands.js';
 import { DAEMON_COMMANDS, SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
 import { droppedReservedPerBotEnvKeys, sanitizePerBotEnv } from './core/per-bot-env.js';
@@ -2514,6 +2515,11 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * the underlying CLI's native skill discovery or spawn arguments.
    */
   skills?: BotSkillPolicy;
+  /**
+   * Optional per-bot Compiled Wiki configuration (L1 index pointer + read-only
+   * sandbox root). Missing inherits machine-wide `compiledWiki` in config.json.
+   */
+  compiledWiki?: CompiledWikiConfig;
   /**
    * Custom footer brand label for cards this bot sends. Three states:
    *   • `undefined` (unset)  → default `[botmux](github)` link
@@ -5241,6 +5247,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     }
 
     const skills = readBotSkillPolicy(entry.skills);
+    const compiledWiki = normalizeCompiledWikiConfig(entry.compiledWiki);
     // Presence is semantic for plugins: [] is an exact "none" override, while
     // an absent field inherits the machine defaults.
     const plugins = Array.isArray(entry.plugins)
@@ -5723,6 +5730,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       pluginRuntime: pluginRuntime && Object.keys(pluginRuntime).length > 0 ? pluginRuntime : undefined,
       envPolicy,
       skills,
+      compiledWiki,
       plugins,
       turnResults: entry.turnResults && typeof entry.turnResults === 'object' && entry.turnResults.enabled === true
         ? { enabled: true } : undefined,
