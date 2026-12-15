@@ -296,7 +296,8 @@ import {
   setDurableConfigCoordinator,
 } from './services/durable-config-mutation.js';
 import { sessionWriteOriginAllowed } from './dashboard/session-write-origin.js';
-import { handleSessionPromptInjectionBulkRoute } from './dashboard/session-prompt-injection.js';
+import { defaultAgentProfilesPath, readAgentProfiles } from './dashboard/agent-profiles-store.js';
+import { resolveSessionPromptScope, handleSessionPromptInjectionBulkRoute } from './dashboard/session-prompt-injection.js';
 import { parseCloseResidual, type ParsedCloseResidual } from './core/close-residual.js';
 import { dashboardSecretPath } from './core/dashboard-secret.js';
 import type { WorkspaceMetadata } from './core/workspace-metadata.js';
@@ -5990,6 +5991,7 @@ const server = createServer(async (req, res) => {
         headers: req.headers, authSessionId: requestIdentity.authSessionId, tokens: controlCsrfTokens,
       }).ok),
       bots: () => loadBotConfigs().map(bot => bot.larkAppId),
+      resolveScope: async body => resolveSessionPromptScope(body, loadBotConfigs(), await readAgentProfiles(defaultAgentProfilesPath())),
       readBody: readJsonBody,
       proxy: proxyToDaemon,
       respond: jsonRes,

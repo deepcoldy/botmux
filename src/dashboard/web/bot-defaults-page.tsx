@@ -1726,7 +1726,6 @@ export function BotDefaultsPage() {
       </div>
       <div className="bd-page-utilities">
         {dingtalk.error ? <p role="alert" className="hint-warn">{dingtalkErrorText(dingtalk.error, tr)}</p> : null}
-        {ui.authed ? <SessionPromptInjectionBulk bots={bots} /> : null}
       </div>
       <div className="bd-layout">
         <aside id="bd-roster" className="bd-roster">
@@ -11637,6 +11636,13 @@ export function PromptInjectionSection(props: { bot: BotDefaultsRow; patchBot: P
         <small className="bd-section-note" data-zero-prompt-unsupported={unsupportedReason ?? undefined}>
           {unsupportedReason === null ? tr('botDefaults.promptInjectionNote') : tr(ZERO_PROMPT_UNSUPPORTED_COPY[unsupportedReason])}
         </small>
+        {providerOf(props.bot) === 'lark' && <SessionPromptInjectionBulk
+          bots={[{ larkAppId: props.bot.larkAppId, botName: props.bot.botName }]}
+          scope={{ botId: props.bot.larkAppId }}
+          scopeName={props.bot.botName ?? props.bot.larkAppId}
+          mode={props.bot.promptInjection === 'none' ? 'none' : 'default'}
+          disabled={busy || !!props.lock?.sections.includes('promptInjection') || (!supported && props.bot.promptInjection === 'none')}
+        />}
       </AgentManagedLock>
       <div className="actions">
         <StatusSpan status={status} attr={{ 'data-prompt-injection-status': '' }} />
