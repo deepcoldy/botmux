@@ -36,6 +36,7 @@ import {
 import { withCodexAppContext } from '../src/utils/codex-app-context.js';
 import { resolveInitEffectivePrompt } from '../src/utils/pending-input-queue.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { protectedMcpHomePaths } from '../src/core/protected-mcp-capabilities.js';
 
 describe('Compiled Wiki SessionStart injection and runtime integration', () => {
   let home: string;
@@ -536,15 +537,19 @@ describe('Compiled Wiki SessionStart injection and runtime integration', () => {
       dirname,
       realpathSync,
       join,
+      protectedMcpHomePaths,
     });
 
     const cfg = {
       sandboxPaths: { deny: [secretSubdir] },
       readDenyExtraPaths: [],
       bytedcliContainment: { credentialRoots: [] },
+      protectedMcpPolicy: { protectedHomePaths: ['deny-wiki/mcp-secret.txt'] },
     };
+    writeFileSync(join(wikiDir, 'mcp-secret.txt'), 'MCP_SECRET_VALUE', 'utf8');
     const roots = resolveDenyRoots(dataDir, undefined, home, cfg);
     expect(roots.some((r) => r === secretSubdir)).toBe(true);
+    expect(roots.some((r) => r === join(home, 'deny-wiki', 'mcp-secret.txt'))).toBe(true);
 
     const pointer = prepareSessionWikiPointer({ config: { root: wikiDir }, homeDir: home, extraDenyRoots: roots });
     expect(pointer.pointer).toBeNull();
@@ -569,7 +574,11 @@ describe('Compiled Wiki SessionStart injection and runtime integration', () => {
       larkTransportEnabled: true,
       wikiReadonlyRoots: [realpathSync(wikiDir)],
     } as FsPolicyContext);
-    expect(policy.pinnedDirs ?? []).toContain(realpathSync(wikiDir));
+    const pinned = policy.pinnedDirs ?? [];
+    expect(pinned).toContain(realpathSync(wikiDir));
+    // The full lexical ancestor chain is pinned so renaming a writable parent
+    // cannot swap the read-only wiki root.
+    expect(pinned).toContain(realHome);
   });
 
   it('validates and clamps CompiledWikiConfig across normalizeCompiledWikiConfig, GlobalConfig, BotConfig, and keeps it off remote bot-config-store', () => {

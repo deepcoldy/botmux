@@ -571,27 +571,16 @@ export function writeWikiInboxNote(
           continue;
         }
         if (code === 'EXDEV' || code === 'EPERM' || code === 'ENOSYS') {
-          // Fallback for filesystems without hard-link support. The temp note is
-          // already fully written and closed in the SAME directory, so publish it
-          // with an atomic rename instead of O_EXCL-creating the final name and
-          // writing it in place (which exposed a 0-byte window to concurrent
-          // linter/readers). The collision suffix makes an overwrite negligible;
-          // the outer finally best-effort-removes the now-renamed temp.
-          try {
-            renameSync(tmpPath, candidatePath);
-          } catch (renameErr) {
-            if ((renameErr as NodeJS.ErrnoException)?.code === 'EEXIST') {
-              lastError = renameErr;
-              continue;
-            }
-            throw renameErr;
-          }
-          return {
-            path: candidatePath,
-            filename,
-            lineCount,
-            truncated,
-          };
+          // Atomic no-replace publication is required: a plain rename would
+          // overwrite a pre-existing deterministic inbox note (forced EPERM on
+          // link() is indistinguishable from "target exists" on some FS), and
+          // O_EXCL + in-place write exposes a 0-byte window. Fail closed rather
+          // than risk overwriting another note; the fully-written temp stays
+          // hidden under its .tmp- name and is removed by the outer finally.
+          throw new Error(
+            `Unable to atomically publish inbox note via hard link (${code}); `
+            + 'the wiki inbox filesystem must support hard links for safe zero-conflict writes',
+          );
         }
         throw err;
       }

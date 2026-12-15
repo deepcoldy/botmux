@@ -1832,12 +1832,26 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     }
   }
 
+  // On Seatbelt there are no bind-mount points, so a sandbox that can write a
+  // wiki root's ANCESTOR can rename that ancestor/root and swap in a writable
+  // directory (pinning only the root is insufficient). Pin the wiki root and
+  // every lexical ancestor up to (not including) '/' against literal unlink/
+  // rename; `literal` pins only the dir itself, not child-file writes.
+  const wikiRenameAncestorPins: string[] = [];
+  if (ctx.platform === 'darwin') {
+    for (const wikiRoot of safeWikiReadonlyRoots) {
+      let cur = normalizeFsPath(wikiRoot) ?? wikiRoot;
+      while (cur && cur !== '/') {
+        wikiRenameAncestorPins.push(cur);
+        const parent = cur.slice(0, cur.lastIndexOf('/')) || '/';
+        if (parent === cur) break;
+        cur = parent;
+      }
+    }
+  }
   const pinnedDirs = [...new Set([
     ...(ctx.platform === 'darwin' ? effectiveRouteRenamePinPaths : []),
-    // A read-only wiki root must not be rename-swapped via a writable parent on
-    // Seatbelt (which has no bind-mount point protection like bwrap). Pin the
-    // root itself against unlink/rename; the ceiling downgrade handles writes.
-    ...(ctx.platform === 'darwin' ? safeWikiReadonlyRoots : []),
+    ...wikiRenameAncestorPins,
     ...(ctx.withholdSendCredential ? [ctx.botHome, ...(ctx.outbox ? [ctx.outbox] : [])] : []),
   ])].map(path => normalizeFsPath(path)).filter((path): path is string => !!path);
 

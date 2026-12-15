@@ -3842,7 +3842,7 @@ function resolveWorkerWikiExtraDenyRoots(
   homeDir: string = homedir(),
   sessionCfg?: Pick<
     Extract<DaemonToWorker, { type: 'init' }>,
-    'sandboxPaths' | 'readDenyExtraPaths' | 'bytedcliContainment'
+    'sandboxPaths' | 'readDenyExtraPaths' | 'bytedcliContainment' | 'protectedMcpPolicy'
   >,
 ): string[] {
   const norm = (p: string): string => {
@@ -3882,10 +3882,18 @@ function resolveWorkerWikiExtraDenyRoots(
   // bytedcli credential roots) must gate the pointer exactly as they gate
   // buildFsPolicy; otherwise a wiki root overlapping one could still inject its
   // index.md even though the sandbox mount fails closed.
+  // Protected MCP file-backed secret paths (each capability secret.path is
+  // normalized into protectedHomePaths). A secret file may legally live under a
+  // wiki root; the pointer must not host-read it into the prompt even though the
+  // sandbox denies the same file.
+  const protectedMcpRoots = sessionCfg?.protectedMcpPolicy
+    ? protectedMcpHomePaths(homeDir, sessionCfg.protectedMcpPolicy)
+    : [];
   for (const denyRoot of [
     ...(sessionCfg?.sandboxPaths?.deny ?? []),
     ...(sessionCfg?.readDenyExtraPaths ?? []),
     ...(sessionCfg?.bytedcliContainment?.credentialRoots ?? []),
+    ...protectedMcpRoots,
   ]) {
     if (typeof denyRoot === 'string' && denyRoot.trim().length > 0) roots.add(denyRoot.trim());
   }
@@ -3909,7 +3917,7 @@ function resolveWorkerDarwinWikiReadonlyRoots(
   cfg: Pick<
     Extract<DaemonToWorker, { type: 'init' }>,
     'larkAppId' | 'pluginBindings' | 'skillPolicy' | 'compiledWiki' | 'promptInjection' | 'wikiReadonlyRoots' | 'loadedBotsConfigPath'
-      | 'sandboxPaths' | 'readDenyExtraPaths' | 'bytedcliContainment'
+      | 'sandboxPaths' | 'readDenyExtraPaths' | 'bytedcliContainment' | 'protectedMcpPolicy'
   >,
   dataDir: string | undefined,
   pluginGenerationPrepared = false,
@@ -3943,7 +3951,7 @@ function resolveWorkerDarwinWikiReadonlyRoots(
 function buildWorkerDarwinIsolationPolicyDigest(opts: {
   cfg: Pick<
     Extract<DaemonToWorker, { type: 'init' }>,
-    'larkAppId' | 'pluginBindings' | 'skillPolicy' | 'compiledWiki' | 'promptInjection' | 'wikiReadonlyRoots' | 'loadedBotsConfigPath' | 'readDenyExtraPaths' | 'sandboxPaths' | 'bytedcliContainment' | 'workingDir' | 'cliId'
+    'larkAppId' | 'pluginBindings' | 'skillPolicy' | 'compiledWiki' | 'promptInjection' | 'wikiReadonlyRoots' | 'loadedBotsConfigPath' | 'readDenyExtraPaths' | 'sandboxPaths' | 'bytedcliContainment' | 'protectedMcpPolicy' | 'workingDir' | 'cliId'
   >;
   dataDir: string | undefined;
   pluginGenerationPrepared?: boolean;
