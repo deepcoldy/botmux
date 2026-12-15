@@ -22114,7 +22114,15 @@ export function updateOnlyLoopsEffort(
       if (!current()) return finish({ status: 'error' });
       if (msg.status === 'applied' || msg.status === 'future_only') {
         const selected = normalized as NonNullable<Session['reasoningEffort']>;
-        try { persistEffortSelection(ds, selected, currentEffortModel(ds), actor); }
+        // Bind the pin write to the effective launch model, the same source the
+        // cold path and card control use. After a future_only model switch the
+        // runtime activeModel can still name the model on the current turn;
+        // keying the pin update off activeModel would miss the pin and leave its
+        // stale effort, contradicting the ACP-confirmed selection.
+        let persistModel: string | undefined;
+        try { persistModel = resolveSessionLaunchModel(ds, getBot(ds.larkAppId).config); }
+        catch { persistModel = currentEffortModel(ds); }
+        try { persistEffortSelection(ds, selected, persistModel, actor); }
         catch { return finish({ status: 'error' }); }
         if (ds.initConfig) ds.initConfig.reasoningEffort = selected;
         scheduleActiveRuntimePatch(ds);

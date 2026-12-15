@@ -215,6 +215,29 @@ it('offers only native OnlyLoops levels, persists a confirmed next-turn change a
   expect(sessionReasoningControl(ds)).toBeUndefined();
 });
 
+it('binds a live OnlyLoops effort receipt to the effective launch model when activeModel drifted', async () => {
+  // Regression: after a future_only model apply the runtime activeModel can name
+  // the model still running the current turn while the pin/launch target is N.
+  // The ACP effort receipt must persist onto the pin keyed by the launch model,
+  // not currentEffortModel() which prefers activeModel and would miss the pin.
+  const { ds, worker } = fixture('onlyloops');
+  ds.initConfig.backendType = 'pty';
+  const launchModel = ds.session.modelPin.model;
+  ds.activeModel = 'group/runtime-still-on-old-turn';
+  ds.initConfig.model = launchModel;
+  const update = updateOnlyLoopsEffort(ds, 'medium', undefined, () => true, { source: 'card', setBy: 'owner' });
+  receipt(worker, 'onlyloops_effort_result');
+  expect((await update).status).toBe('future_only');
+  expect(ds.session.modelPin).toMatchObject({ model: launchModel, effort: 'medium' });
+  store.init(app);
+  expect(store.getOwnedSession(ds.session.sessionId)).toMatchObject({
+    reasoningEffort: 'medium',
+    modelPin: { model: launchModel, effort: 'medium' },
+  });
+  // The effective card selection now resolves the new level from the matching pin.
+  expect(sessionReasoningControl(ds)?.selected).toBe('medium');
+});
+
 it('the real suspended-session effort entry commits the later selection and pin in one SQLite write', () => {
   const { ds } = fixture(); ds.worker = null; ds.session.suspendedColdResume = true;
   expect(setSessionReasoningEffort(ds, 'low', { source: 'card', setBy: 'owner' })).toBe('saved');
