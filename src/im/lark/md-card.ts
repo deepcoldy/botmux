@@ -442,6 +442,7 @@ export interface CardUsageSnapshot {
     choices: readonly import('../../services/codex-reasoning-effort.js').CodexReasoningEffort[];
     selected?: string;
     pending: boolean;
+    onlyloops?: { modelPicker: boolean; launchModel?: string; currentModel?: string; models?: readonly string[] };
     /** Claude's session-only setting is applied by the next CLI launch;
      *  `applyNow` reloads the idle session in place right after a pick. */
     claude?: { model: string; disabledBy?: 'env' | 'startup'; applyNow?: true };

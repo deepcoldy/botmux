@@ -19,8 +19,8 @@ async function waitFor(check: () => boolean, timeoutMs = 15_000, intervalMs = 10
  *  verifies OSC 7501 Program Status eliminates the 2-3.2s IdleDetector
  *  quiescence/spinner-guard wait after every turn while strictly preserving
  *  `final_output` + `turn_terminal` before `prompt_ready` / `screen_update:idle`. */
-describe.each(['atomcode', 'freeloop'] as const)('%s worker OSC 7501 fast idle transitions', cliId => {
-  const display = cliId === 'freeloop' ? 'FreeLoop' : 'AtomCode';
+describe.each(['atomcode', 'onlyloops'] as const)('%s worker OSC 7501 fast idle transitions', cliId => {
+  const display = cliId === 'onlyloops' ? 'OnlyLoops' : 'AtomCode';
   const homeKey = `${cliId.toUpperCase()}_HOME`;
   const runnerKey = `BOTMUX_TEST_${cliId.toUpperCase()}_RUNNER_PATH`;
   it('transitions to idle immediately via source=program-status strictly after final_output and turn_terminal', async () => {

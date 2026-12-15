@@ -9180,8 +9180,8 @@ describe('handleCommand', () => {
         pendingFollowUps: ['对了顺手看下 CI', '别忘了更新 changelog'],
       });
       const deps = makeDeps(ds);
-      // The real builder attaches displayText for freeloop from the joined raw
-      // texts (covered behaviourally in freeloop-display.test.ts); simulate that
+      // The real builder attaches displayText for onlyloops from the joined raw
+      // texts (covered behaviourally in onlyloops-display.test.ts); simulate that
       // payload here so the staging copy into pendingFollowUpInput is pinned.
       vi.mocked(buildNewTopicCliInput).mockReturnValueOnce({
         content: 'WRAPPED:',

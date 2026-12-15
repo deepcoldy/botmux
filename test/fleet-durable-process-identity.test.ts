@@ -26,22 +26,27 @@ import {
   readPosixFleetProcessSnapshot,
   readProcessStartIdentity,
 } from '../src/utils/process-identity.js';
+import { __setDarwinLibprocProviderForTest } from '../src/utils/darwin-libproc.js';
 
 const raw = 'Fri Nov 27 19:32:34 2026';
 
 afterEach(() => {
   vi.restoreAllMocks();
   vi.mocked(execFileSync).mockClear();
+  __setDarwinLibprocProviderForTest(null);
 });
 
 describe('fleet durable POSIX process identity', () => {
   it('versions fresh fleet identities and pins only their ps rendering to UTC', () => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    const readProcessBsdInfo = vi.fn(() => { throw new Error('libproc must remain the ps fallback'); });
+    __setDarwinLibprocProviderForTest({ readProcessBsdInfo } as any);
 
     expect(readProcessStartIdentity(61)).toBe(raw);
     expect(readDurableProcessIdentity(61)).toBe(raw);
     expect(readFleetDurableProcessIdentity(61)).toBe(`${FLEET_LSTART_UTC_V1_PREFIX}${raw}`);
 
+    expect(readProcessBsdInfo).not.toHaveBeenCalled();
     const calls = vi.mocked(execFileSync).mock.calls;
     expect(calls).toHaveLength(3);
     expect(calls[0][2]?.env).toEqual({ PATH: '/usr/bin:/bin', LANG: 'C' });

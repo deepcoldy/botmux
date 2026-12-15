@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { encodeRunnerInput } from '../src/adapters/cli/runner-input.js';
 import { RunnerControlDecoder } from '../src/adapters/cli/runner-control-channel.js';
-import { FreeLoopAcpSession } from '../src/services/freeloop-acp.js';
+import { OnlyLoopsAcpSession } from '../src/services/onlyloops-acp.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -15,8 +15,8 @@ afterEach(() => {
   while (tempDirs.length) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
-function makeFakeFreeLoop(dir: string, supportsFork = true): string {
-  const bin = join(dir, 'fake-freeloop.mjs');
+function makeFakeOnlyLoops(dir: string, supportsFork = true): string {
+  const bin = join(dir, 'fake-onlyloops.mjs');
   writeFileSync(bin, `#!/usr/bin/env node
 import readline from 'node:readline';
 import { appendFileSync } from 'node:fs';
@@ -58,15 +58,15 @@ rl.on('line', line => {
   return bin;
 }
 
-describe('FreeLoop ACP session/fork support', () => {
+describe('OnlyLoops ACP session/fork support', () => {
   it('calls session/fork once on startup, adopts child sessionId, and resumes child via session/load after crash', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-fl-fork-'));
     tempDirs.push(dir);
     const logPath = join(dir, 'rpc.jsonl');
-    const bin = makeFakeFreeLoop(dir, true);
+    const bin = makeFakeOnlyLoops(dir, true);
     const seenSessions: string[] = [];
 
-    const session = new FreeLoopAcpSession({
+    const session = new OnlyLoopsAcpSession({
       executable: bin,
       cwd: dir,
       env: { ...process.env, FAKE_LOG: logPath, CRASH_AFTER_FIRST: '1' },
@@ -93,12 +93,12 @@ describe('FreeLoop ACP session/fork support', () => {
     expect(loadCalls[0]?.params.sessionId).toBe('fl_child_fork_1');
   });
 
-  it('fails closed when FreeLoop ACP does not advertise session/fork capability', async () => {
+  it('fails closed when OnlyLoops ACP does not advertise session/fork capability', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-fl-nofork-'));
     tempDirs.push(dir);
     const logPath = join(dir, 'rpc.jsonl');
-    const bin = makeFakeFreeLoop(dir, false);
-    const session = new FreeLoopAcpSession({
+    const bin = makeFakeOnlyLoops(dir, false);
+    const session = new OnlyLoopsAcpSession({
       executable: bin,
       cwd: dir,
       env: { ...process.env, FAKE_LOG: logPath },
@@ -108,11 +108,11 @@ describe('FreeLoop ACP session/fork support', () => {
     await session.close();
   });
 
-  it('passes --fork-from from freeloop-runner CLI into session/fork as the first control RPC', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'botmux-freeloop-runner-fork-'));
+  it('passes --fork-from from onlyloops-runner CLI into session/fork as the first control RPC', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-onlyloops-runner-fork-'));
     tempDirs.push(dir);
     const rpcLogPath = join(dir, 'rpcs.jsonl');
-    const bin = join(dir, 'fake-runner-freeloop.mjs');
+    const bin = join(dir, 'fake-runner-onlyloops.mjs');
     writeFileSync(bin, '#!/usr/bin/env node\n' + `
       import { appendFileSync } from 'node:fs';
       import readline from 'node:readline';
@@ -145,8 +145,8 @@ describe('FreeLoop ACP session/fork support', () => {
     ` + '\n', 'utf8');
     chmodSync(bin, 0o755);
 
-    const runnerEntry = resolve(REPO_ROOT, 'src', 'freeloop-runner.ts');
-    const child = spawnTsScript(runnerEntry, ['--freeloop-bin', bin, '--fork-from', 'fl_parent_cli_1'], {
+    const runnerEntry = resolve(REPO_ROOT, 'src', 'onlyloops-runner.ts');
+    const child = spawnTsScript(runnerEntry, ['--onlyloops-bin', bin, '--fork-from', 'fl_parent_cli_1'], {
       cwd: REPO_ROOT,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -169,8 +169,8 @@ describe('FreeLoop ACP session/fork support', () => {
     });
 
     try {
-      child.stdin.write(`::botmux-freeloop:${encodeRunnerInput('turn1', undefined, 'om_t1', undefined, undefined, 0)}\n`);
-      child.stdin.write(`::botmux-freeloop:${encodeRunnerInput('turn2', undefined, 'om_t2', undefined, undefined, 0)}\n`);
+      child.stdin.write(`::botmux-onlyloops:${encodeRunnerInput('turn1', undefined, 'om_t1', undefined, undefined, 0)}\n`);
+      child.stdin.write(`::botmux-onlyloops:${encodeRunnerInput('turn2', undefined, 'om_t2', undefined, undefined, 0)}\n`);
       await Promise.race([
         twoFinals,
         new Promise((_, reject) => setTimeout(() => reject(new Error('runner fork test timeout')), 10_000)),
