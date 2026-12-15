@@ -87,6 +87,8 @@ it.each([
  { name: 'negative numeric-string error_code fails', status: 200, body: { error_code: '-1' }, logId: 'neg-ec-log', want: { httpStatus: 200, businessCode: '-1', logId: 'neg-ec-log' } },
  { name: 'exponent numeric-string code fails', status: 200, body: { code: '2e3' }, logId: 'exp-code-log', want: { httpStatus: 200, businessCode: '2e3', logId: 'exp-code-log' } },
  { name: 'exponent numeric-string error_code fails', status: 200, body: { error_code: '2e3' }, logId: 'exp-ec-log', want: { httpStatus: 200, businessCode: '2e3', logId: 'exp-ec-log' } },
+ { name: 'leading-dot nonzero string code fails', status: 200, body: { code: '.5' }, logId: 'dot5-code-log', want: { httpStatus: 200, logId: 'dot5-code-log' } },
+ { name: 'leading-dot nonzero string error_code fails', status: 200, body: { error_code: '.5' }, logId: 'dot5-ec-log', want: { httpStatus: 200, logId: 'dot5-ec-log' } },
  { name: 'nonzero error_code wins over success code 0', status: 200, body: { code: 0, error_code: 600013 }, logId: 'mixed-code-log', want: { httpStatus: 200, businessCode: '600013', logId: 'mixed-code-log' } },
  { name: 'nonzero error_code wins over nested success code 0', status: 200, body: { error: { code: 0 }, error_code: 600013 }, logId: 'mixed-nested-log', want: { httpStatus: 200, businessCode: '600013', logId: 'mixed-nested-log' } },
  { name: 'long decimal just above 200 is not success', status: 200, body: { code: '200.0000000000000000001' }, logId: 'dec200p1-log', want: { httpStatus: 200, businessCode: '200.0000000000000000001', logId: 'dec200p1-log' } },
