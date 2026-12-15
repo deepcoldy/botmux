@@ -44,6 +44,7 @@ export const DURABLE_COORDINATION_PROVIDER_METHODS = [
   'reconcileControlOperation',
   'readControlOperation',
   'commitControlOperationCanonical',
+  'readCoordinationQueueStats',
   'close',
 ] as const;
 
@@ -413,6 +414,35 @@ export function validateDurableCoordinationProviderResult(
           : item.kind === 'outbox_conflict'
             ? nonempty(item.messageId)
             : true);
+      break;
+    }
+    case 'readCoordinationQueueStats': {
+      const item = record(value);
+      const inbox = record(item?.inbox);
+      const outbox = record(item?.outbox);
+      const controlOps = record(item?.controlOperations);
+      valid = !!item
+        && integer(item.sampledAt)
+        && !!inbox
+        && integer(inbox.queued)
+        && integer(inbox.claimed)
+        && integer(inbox.expiredClaims)
+        && integer(inbox.completed)
+        && (inbox.oldestQueuedAt === undefined || integer(inbox.oldestQueuedAt))
+        && !!outbox
+        && integer(outbox.pending)
+        && integer(outbox.reserved)
+        && integer(outbox.attempting)
+        && integer(outbox.ambiguous)
+        && integer(outbox.delivered)
+        && (outbox.oldestPendingAt === undefined || integer(outbox.oldestPendingAt))
+        && (outbox.oldestAmbiguousAt === undefined || integer(outbox.oldestAmbiguousAt))
+        && !!controlOps
+        && integer(controlOps.pending)
+        && integer(controlOps.attempting)
+        && integer(controlOps.ambiguous)
+        && integer(controlOps.completed)
+        && (controlOps.oldestAmbiguousAt === undefined || integer(controlOps.oldestAmbiguousAt));
       break;
     }
     case 'close':

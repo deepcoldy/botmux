@@ -158,8 +158,8 @@ Dashboard 监控页（`#/monitoring`）的「多副本资源池」面板与本�
   - `draining` / `shutting_down` / `unavailable` 返回 `503`（不泄露 `replicaId`、主机名或存储报错细节）。
   - 配合 `botmux replicas drain --wait`，滚动发布时负载均衡会自动摘除正在排空的副本，再等待在途任务清零。
 - **鉴权只读集群聚合接口**（要求 Dashboard 已鉴权会话）：
-  - `GET /api/cluster/overview[?larkAppId=<appId>]`：聚合副本池、集群资源、持久会话统计、定时任务认领状态与 `degradedSections`。
-  - `GET /api/cluster/metrics[?format=prometheus|json]`：输出 Prometheus 0.0.4 文本指标（`botmux_cluster_replicas`、`botmux_cluster_active_sessions`、`botmux_cluster_active_turns`、`botmux_cluster_schedule_claims` 等）或 JSON 摘要。
+  - `GET /api/cluster/overview[?larkAppId=<appId>]`：聚合副本池、集群资源、持久会话统计、定时任务认领状态、持久协调队列健康（`queues`：Inbox 排队/认领/过期认领、Outbox 待投/投递中/模糊、控制操作待办/模糊与告警级别 `ok|warning|critical`，需 provider 支持 `readCoordinationQueueStats`）与 `degradedSections`。
+  - `GET /api/cluster/metrics[?format=prometheus|json]`：输出 Prometheus 0.0.4 文本指标（`botmux_cluster_replicas`、`botmux_cluster_active_sessions`、`botmux_cluster_active_turns`、`botmux_cluster_schedule_claims`、`botmux_cluster_durable_inbox_rows`、`botmux_cluster_durable_outbox_rows`、`botmux_cluster_durable_control_operations_rows`、`botmux_cluster_durable_queues_alert` 等）或 JSON 摘要。
   - `GET /api/cluster/schedule-claims[?larkAppId=<appId>&state=live_fence|reclaimable|settled_retained|gc_eligible|all]`：按生命周期状态分页检索定时任务认领记录。
 
 Kubernetes `readinessProbe` 最小示例。`httpGet.port` 必须填 Dashboard 容器内实际监听的

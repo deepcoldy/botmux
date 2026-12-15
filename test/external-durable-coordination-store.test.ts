@@ -354,6 +354,24 @@ describe('external durable coordination provider', () => {
       .rejects.toThrow(/mismatched inbox status/);
     await modern.close();
   });
+
+  it('exposes readCoordinationQueueStats only when advertised by provider hello capabilities', async () => {
+    const legacy = await ExternalDurableCoordinationStore.connect(providerCommand());
+    expect(legacy.readCoordinationQueueStats).toBeUndefined();
+    await legacy.close();
+
+    const modern = await ExternalDurableCoordinationStore.connect(
+      providerCommand(['--read-queue-stats-capability']),
+    );
+    expect(typeof modern.readCoordinationQueueStats).toBe('function');
+    await expect(modern.readCoordinationQueueStats!()).resolves.toEqual({
+      sampledAt: 100_000,
+      inbox: { queued: 2, claimed: 1, expiredClaims: 0, completed: 10, oldestQueuedAt: 95_000 },
+      outbox: { pending: 1, reserved: 0, attempting: 1, ambiguous: 1, delivered: 20, oldestPendingAt: 98_000, oldestAmbiguousAt: 90_000 },
+      controlOperations: { pending: 0, attempting: 0, ambiguous: 0, completed: 5 },
+    });
+    await modern.close();
+  });
 });
 
 describe('durable coordination runtime configuration', () => {

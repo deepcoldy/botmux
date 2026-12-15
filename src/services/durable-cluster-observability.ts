@@ -1,5 +1,6 @@
 import type {
   DurableAuxiliaryStateRecord,
+  DurableCoordinationQueueStats,
   DurableCoordinationStore,
   DurableSessionRecord,
 } from './durable-coordination.js';
@@ -40,6 +41,10 @@ export const CLUSTER_SCHEDULES_PAGE_LIMIT_DEFAULT = 250;
 export const CLUSTER_SCHEDULES_MAX_PAGES_DEFAULT = 32;
 export const CLUSTER_RECENT_SCHEDULE_CLAIMS_DEFAULT = 20;
 export const CLUSTER_PROMETHEUS_MAX_SERIES_PER_FAMILY = 200;
+export const CLUSTER_QUEUES_WARNING_LAG_MS = 60_000;
+export const CLUSTER_QUEUES_CRITICAL_LAG_MS = 300_000;
+export const CLUSTER_QUEUES_CRITICAL_OUTBOX_AMBIGUOUS = 10;
+export const CLUSTER_QUEUES_CRITICAL_CONTROL_AMBIGUOUS = 5;
 
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/;
 
@@ -160,8 +165,43 @@ export interface ClusterScheduleClaimsSummary {
   truncated: boolean;
 }
 
+export type ClusterQueuesAlertLevel = 'ok' | 'warning' | 'critical';
+
+export interface ClusterDurableQueuesSummary {
+  supported: boolean;
+  sampledAt?: number;
+  alertLevel: ClusterQueuesAlertLevel;
+  inbox: {
+    queued: number;
+    claimed: number;
+    expiredClaims: number;
+    completed: number;
+    oldestQueuedAt?: number;
+    oldestQueuedAgeMs?: number;
+  };
+  outbox: {
+    pending: number;
+    reserved: number;
+    attempting: number;
+    ambiguous: number;
+    delivered: number;
+    oldestPendingAt?: number;
+    oldestPendingAgeMs?: number;
+    oldestAmbiguousAt?: number;
+    oldestAmbiguousAgeMs?: number;
+  };
+  controlOperations: {
+    pending: number;
+    attempting: number;
+    ambiguous: number;
+    completed: number;
+    oldestAmbiguousAt?: number;
+    oldestAmbiguousAgeMs?: number;
+  };
+}
+
 export interface ClusterDegradedSection {
-  section: 'replicas' | 'sessions' | 'schedules';
+  section: 'replicas' | 'sessions' | 'schedules' | 'queues';
   error: string;
   reason?: 'failed' | 'truncated';
 }
@@ -181,6 +221,8 @@ export interface ClusterObservabilityOverview {
   resources: ClusterAggregateResources | null;
   sessions: ClusterDurableSessionsSummary;
   schedules: ClusterScheduleClaimsSummary;
+  /** Cluster-wide inbox/outbox/control-operation backlog and ambiguity summary (unfiltered cluster scans). */
+  queues?: ClusterDurableQueuesSummary;
   degradedSections: ClusterDegradedSection[];
 }
 
@@ -1259,7 +1301,120 @@ function wrapStoreWithAbort(
           },
         }
       : {}),
+    ...(store.readCoordinationQueueStats
+      ? {
+          readCoordinationQueueStats: () => {
+            if (signal.aborted) return Promise.reject(abortReasonError(signal));
+            return raceWithSignal(store.readCoordinationQueueStats!(), signal);
+          },
+        }
+      : {}),
   });
+}
+
+function emptyQueuesSummary(): ClusterDurableQueuesSummary {
+  return {
+    supported: false,
+    alertLevel: 'ok',
+    inbox: { queued: 0, claimed: 0, expiredClaims: 0, completed: 0 },
+    outbox: { pending: 0, reserved: 0, attempting: 0, ambiguous: 0, delivered: 0 },
+    controlOperations: { pending: 0, attempting: 0, ambiguous: 0, completed: 0 },
+  };
+}
+
+export function evaluateClusterQueuesAlertLevel(input: {
+  inboxExpiredClaims: number;
+  inboxOldestQueuedAgeMs?: number;
+  outboxAmbiguous: number;
+  outboxOldestPendingAgeMs?: number;
+  controlAmbiguous: number;
+}): ClusterQueuesAlertLevel {
+  if (
+    input.outboxAmbiguous >= CLUSTER_QUEUES_CRITICAL_OUTBOX_AMBIGUOUS
+    || input.controlAmbiguous >= CLUSTER_QUEUES_CRITICAL_CONTROL_AMBIGUOUS
+    || (input.inboxOldestQueuedAgeMs ?? 0) >= CLUSTER_QUEUES_CRITICAL_LAG_MS
+    || (input.outboxOldestPendingAgeMs ?? 0) >= CLUSTER_QUEUES_CRITICAL_LAG_MS
+  ) {
+    return 'critical';
+  }
+  if (
+    input.outboxAmbiguous > 0
+    || input.controlAmbiguous > 0
+    || input.inboxExpiredClaims > 0
+    || (input.inboxOldestQueuedAgeMs ?? 0) >= CLUSTER_QUEUES_WARNING_LAG_MS
+    || (input.outboxOldestPendingAgeMs ?? 0) >= CLUSTER_QUEUES_WARNING_LAG_MS
+  ) {
+    return 'warning';
+  }
+  return 'ok';
+}
+
+export function buildClusterQueuesSummary(
+  stats: DurableCoordinationQueueStats,
+): ClusterDurableQueuesSummary {
+  const ageOf = (ts: number | undefined): number | undefined => (
+    ts !== undefined ? Math.max(0, stats.sampledAt - ts) : undefined
+  );
+  const inboxOldestQueuedAgeMs = ageOf(stats.inbox.oldestQueuedAt);
+  const outboxOldestPendingAgeMs = ageOf(stats.outbox.oldestPendingAt);
+  const outboxOldestAmbiguousAgeMs = ageOf(stats.outbox.oldestAmbiguousAt);
+  const controlOldestAmbiguousAgeMs = ageOf(stats.controlOperations.oldestAmbiguousAt);
+  const alertLevel = evaluateClusterQueuesAlertLevel({
+    inboxExpiredClaims: stats.inbox.expiredClaims,
+    ...(inboxOldestQueuedAgeMs !== undefined ? { inboxOldestQueuedAgeMs } : {}),
+    outboxAmbiguous: stats.outbox.ambiguous,
+    ...(outboxOldestPendingAgeMs !== undefined ? { outboxOldestPendingAgeMs } : {}),
+    controlAmbiguous: stats.controlOperations.ambiguous,
+  });
+  return {
+    supported: true,
+    sampledAt: stats.sampledAt,
+    alertLevel,
+    inbox: {
+      queued: stats.inbox.queued,
+      claimed: stats.inbox.claimed,
+      expiredClaims: stats.inbox.expiredClaims,
+      completed: stats.inbox.completed,
+      ...(stats.inbox.oldestQueuedAt !== undefined
+        ? { oldestQueuedAt: stats.inbox.oldestQueuedAt, oldestQueuedAgeMs: inboxOldestQueuedAgeMs }
+        : {}),
+    },
+    outbox: {
+      pending: stats.outbox.pending,
+      reserved: stats.outbox.reserved,
+      attempting: stats.outbox.attempting,
+      ambiguous: stats.outbox.ambiguous,
+      delivered: stats.outbox.delivered,
+      ...(stats.outbox.oldestPendingAt !== undefined
+        ? { oldestPendingAt: stats.outbox.oldestPendingAt, oldestPendingAgeMs: outboxOldestPendingAgeMs }
+        : {}),
+      ...(stats.outbox.oldestAmbiguousAt !== undefined
+        ? { oldestAmbiguousAt: stats.outbox.oldestAmbiguousAt, oldestAmbiguousAgeMs: outboxOldestAmbiguousAgeMs }
+        : {}),
+    },
+    controlOperations: {
+      pending: stats.controlOperations.pending,
+      attempting: stats.controlOperations.attempting,
+      ambiguous: stats.controlOperations.ambiguous,
+      completed: stats.controlOperations.completed,
+      ...(stats.controlOperations.oldestAmbiguousAt !== undefined
+        ? { oldestAmbiguousAt: stats.controlOperations.oldestAmbiguousAt, oldestAmbiguousAgeMs: controlOldestAmbiguousAgeMs }
+        : {}),
+    },
+  };
+}
+
+export async function summarizeDurableCoordinationQueues(
+  store: Pick<DurableCoordinationStore, 'readCoordinationQueueStats'>,
+  options?: { signal?: AbortSignal },
+): Promise<ClusterDurableQueuesSummary> {
+  if (typeof store.readCoordinationQueueStats !== 'function') {
+    return emptyQueuesSummary();
+  }
+  if (options?.signal?.aborted) throw abortReasonError(options.signal);
+  const stats = await store.readCoordinationQueueStats();
+  if (options?.signal?.aborted) throw abortReasonError(options.signal);
+  return buildClusterQueuesSummary(stats);
 }
 
 export async function collectClusterOverview(input: {
@@ -1309,6 +1464,7 @@ export async function collectClusterOverview(input: {
         recentClaims: [],
         truncated: false,
       },
+      queues: emptyQueuesSummary(),
       degradedSections: [],
     };
   }
@@ -1327,7 +1483,7 @@ export async function collectClusterOverview(input: {
       now: () => ts,
     });
 
-    const [replicasRes, sessionsRes, schedulesRes] = await Promise.all([
+    const [replicasRes, sessionsRes, schedulesRes, queuesRes] = await Promise.all([
       registry.listClusterSnapshot({
         ...(appFilter ? { botAppIdFilter: appFilter } : {}),
         onQuarantine: (stateKey, error) => {
@@ -1361,6 +1517,12 @@ export async function collectClusterOverview(input: {
         value => ({ ok: true as const, value }),
         error => ({ ok: false as const, error }),
       ),
+      appFilter
+        ? Promise.resolve({ ok: true as const, value: emptyQueuesSummary() })
+        : summarizeDurableCoordinationQueues(store, { signal: abortScope.signal }).then(
+            value => ({ ok: true as const, value }),
+            error => ({ ok: false as const, error }),
+          ),
     ]);
 
     let replicas: DurableReplicaClusterSnapshot | null;
@@ -1426,6 +1588,18 @@ export async function collectClusterOverview(input: {
       };
     }
 
+    let queues: ClusterDurableQueuesSummary;
+    if (queuesRes.ok) {
+      queues = queuesRes.value;
+    } else {
+      degradedSections.push({
+        section: 'queues',
+        error: sanitizeSectionError(queuesRes.error, 'durable_queues_unavailable'),
+        reason: 'failed',
+      });
+      queues = emptyQueuesSummary();
+    }
+
     const resources = replicas ? aggregateClusterResources(replicas.replicas) : null;
     return {
       observedAt: ts,
@@ -1436,6 +1610,7 @@ export async function collectClusterOverview(input: {
       resources,
       sessions,
       schedules,
+      queues,
       degradedSections,
     };
   } finally {
@@ -1495,6 +1670,7 @@ export function formatClusterMetricsPrometheus(
   const replicasDegraded = degradedBySection.has('replicas');
   const sessionsDegraded = degradedBySection.has('sessions') || overview.sessions.truncated;
   const schedulesDegraded = degradedBySection.has('schedules') || overview.schedules.truncated;
+  const queuesDegraded = degradedBySection.has('queues');
 
   const infoLabels: Record<string, string> = {
     coordination_mode: overview.coordinationMode,
@@ -1513,6 +1689,7 @@ export function formatClusterMetricsPrometheus(
     { labels: { section: 'replicas' }, value: replicasDegraded ? 1 : 0 },
     { labels: { section: 'sessions' }, value: sessionsDegraded ? 1 : 0 },
     { labels: { section: 'schedules' }, value: schedulesDegraded ? 1 : 0 },
+    { labels: { section: 'queues' }, value: queuesDegraded ? 1 : 0 },
   ]);
   pushMetric('botmux_cluster_section_truncated', 'Whether an observability section hit its pagination cap (1) or completed (0).', 'gauge', [
     { labels: { section: 'sessions' }, value: overview.sessions.truncated ? 1 : 0 },
@@ -1666,6 +1843,72 @@ export function formatClusterMetricsPrometheus(
         labels: { replica_id: r.replicaId },
         value: r.liveFenceClaims,
       })),
+    );
+  }
+
+  if (overview.queues?.supported && !queuesDegraded) {
+    const q = overview.queues;
+    pushMetric('botmux_cluster_durable_inbox_rows', 'Durable inbox row counts by lifecycle state.', 'gauge', [
+      { labels: { state: 'queued' }, value: q.inbox.queued },
+      { labels: { state: 'claimed' }, value: q.inbox.claimed },
+      { labels: { state: 'expired_claims' }, value: q.inbox.expiredClaims },
+      { labels: { state: 'completed' }, value: q.inbox.completed },
+    ]);
+    if (q.inbox.oldestQueuedAgeMs !== undefined) {
+      pushMetric(
+        'botmux_cluster_durable_inbox_oldest_queued_age_seconds',
+        'Age in seconds of the oldest ready-to-claim durable inbox row.',
+        'gauge',
+        [{ labels: {}, value: Math.max(0, Math.floor(q.inbox.oldestQueuedAgeMs / 1000)) }],
+      );
+    }
+    pushMetric('botmux_cluster_durable_outbox_rows', 'Durable outbox row counts by delivery state.', 'gauge', [
+      { labels: { state: 'pending' }, value: q.outbox.pending },
+      { labels: { state: 'reserved' }, value: q.outbox.reserved },
+      { labels: { state: 'attempting' }, value: q.outbox.attempting },
+      { labels: { state: 'ambiguous' }, value: q.outbox.ambiguous },
+      { labels: { state: 'delivered' }, value: q.outbox.delivered },
+    ]);
+    if (q.outbox.oldestPendingAgeMs !== undefined) {
+      pushMetric(
+        'botmux_cluster_durable_outbox_oldest_pending_age_seconds',
+        'Age in seconds of the oldest ready-to-deliver durable outbox row.',
+        'gauge',
+        [{ labels: {}, value: Math.max(0, Math.floor(q.outbox.oldestPendingAgeMs / 1000)) }],
+      );
+    }
+    if (q.outbox.oldestAmbiguousAgeMs !== undefined) {
+      pushMetric(
+        'botmux_cluster_durable_outbox_oldest_ambiguous_age_seconds',
+        'Age in seconds of the oldest ambiguous durable outbox row.',
+        'gauge',
+        [{ labels: {}, value: Math.max(0, Math.floor(q.outbox.oldestAmbiguousAgeMs / 1000)) }],
+      );
+    }
+    pushMetric(
+      'botmux_cluster_durable_control_operations_rows',
+      'Durable session control operation row counts by state.',
+      'gauge',
+      [
+        { labels: { state: 'pending' }, value: q.controlOperations.pending },
+        { labels: { state: 'attempting' }, value: q.controlOperations.attempting },
+        { labels: { state: 'ambiguous' }, value: q.controlOperations.ambiguous },
+        { labels: { state: 'completed' }, value: q.controlOperations.completed },
+      ],
+    );
+    if (q.controlOperations.oldestAmbiguousAgeMs !== undefined) {
+      pushMetric(
+        'botmux_cluster_durable_control_operations_oldest_ambiguous_age_seconds',
+        'Age in seconds of the oldest ambiguous durable control operation.',
+        'gauge',
+        [{ labels: {}, value: Math.max(0, Math.floor(q.controlOperations.oldestAmbiguousAgeMs / 1000)) }],
+      );
+    }
+    pushMetric(
+      'botmux_cluster_durable_queues_alert',
+      'Overall durable coordination queue health alert level (0=ok, 1=warning, 2=critical).',
+      'gauge',
+      [{ labels: {}, value: q.alertLevel === 'critical' ? 2 : q.alertLevel === 'warning' ? 1 : 0 }],
     );
   }
 

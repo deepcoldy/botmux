@@ -578,6 +578,38 @@ export interface DurableControlOperationStore {
   ): Promise<CommitControlOperationCanonicalResult>;
 }
 
+export interface DurableCoordinationQueueStats {
+  /** Authoritative store timestamp (Unix ms) when this snapshot was sampled. */
+  sampledAt: number;
+  inbox: {
+    queued: number;
+    claimed: number;
+    expiredClaims: number;
+    completed: number;
+    /** Oldest `visibleAt` (Unix ms) among currently claimable (`queued` with visibleAt<=now or expired claim) rows. */
+    oldestQueuedAt?: number;
+  };
+  outbox: {
+    pending: number;
+    reserved: number;
+    attempting: number;
+    ambiguous: number;
+    delivered: number;
+    /** Oldest `visibleAt` (Unix ms) among `pending` rows with visibleAt<=now. */
+    oldestPendingAt?: number;
+    /** Oldest `updatedAt` (Unix ms) among `ambiguous` rows. */
+    oldestAmbiguousAt?: number;
+  };
+  controlOperations: {
+    pending: number;
+    attempting: number;
+    ambiguous: number;
+    completed: number;
+    /** Oldest `updatedAt` (Unix ms) among `ambiguous` rows. */
+    oldestAmbiguousAt?: number;
+  };
+}
+
 export interface DurableCoordinationStore
   extends DurableSessionLeaseStore,
     DurableSessionStateStore,
@@ -585,5 +617,11 @@ export interface DurableCoordinationStore
     DurableFencedInboxStore,
     DurableOutboxStore,
     DurableControlOperationStore {
+  /**
+   * Optional read-only aggregate backlog & health counts across durable_inbox,
+   * durable_outbox, and durable_control_operations for cluster observability
+   * and Prometheus alerting. Negotiated via external provider `hello.capabilities`.
+   */
+  readCoordinationQueueStats?(): Promise<DurableCoordinationQueueStats>;
   close(): Promise<void>;
 }
