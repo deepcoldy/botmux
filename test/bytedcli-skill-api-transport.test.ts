@@ -260,4 +260,37 @@ it('structurally redacts prefix/empty-signature/JWE runs without matching identi
   expect(jweOut).toBe('[REDACTED]');
   const identifier = 'surveyJson.schema.v1';
   expect(redactBytedcliOutput(Buffer.from(identifier), []).toString('utf8')).toBe(identifier);
+  // Prefix length mod 4 shifts base64 grouping; every non-aligned prefix must
+  // still be redacted (0/1/2/3 alignment offsets).
+  const hdr = Buffer.from(JSON.stringify({ alg: 'HS256' })).toString('base64url');
+  const pay = Buffer.from(JSON.stringify({ sub: 'x' })).toString('base64url');
+  const standard = `${hdr}.${pay}.sig`;
+  for (const prefix of ['X', 'XX', 'XXX', 'XXXX', 'XXXXX', 'prefix-']) {
+    const out = redactBytedcliOutput(Buffer.from(prefix + standard), []).toString('utf8');
+    expect(out).not.toContain(standard);
+  }
+});
+
+it('fails closed on extreme raw JSON number lexemes despite parse rounding', async () => {
+  for (const rawBody of ['{"code":1e-999}', '{"code":200.0000000000000000001}', '{"error_code":1e-999}']) {
+    const server = createServer((_req, res) => { res.writeHead(200); res.end(rawBody); });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as any).port;
+    const transport: any = (_url: string, options: any, callback: any) => httpRequest({
+      hostname: '127.0.0.1', port, path: '/api', method: options.method, headers: options.headers, signal: options.signal,
+    }, callback);
+    const root = mkdtempSync(join(tmpdir(), 'skill-raw-num-')); roots.push(root);
+    const lease: any = { jwt: 'lease-secret', kind: 'actor', region: 'cn', source: 'local', accountFingerprint: 'sha256:actor', expiresAt: Date.now() + 120000, stillCurrent: async () => undefined };
+    const executor = new BytedcliExecutor({ privateRoot: root, trustedCli: async () => { throw new Error('native forbidden'); },
+      leases: { actor: async () => lease, machine: async () => lease }, audit: { append: async () => {} },
+      hostApi: createBytedcliHostApiRunner({}, () => true, transport) });
+    const operation = parseBytedcliOperation(['--json', 'skill-api', 'bits.release.owner.update', '--request', '{"ticketId":"123","version":"1","releaseApprovers":["alice"]}']);
+    const request: any = { requestId: `raw-${rawBody.length}`, operation, authority: { daemonBootId: 'b', botAppId: 'a', sessionId: 's', turnId: 't', workerGeneration: 1, dispatchAttempt: 1, policyFingerprint: 'p', actor: { verifiedEmail: 'a@fake.test', credentialOpenId: 'ou_a', source: 'local' }, recheck: async () => undefined } };
+    try {
+      const result = parseBytedcliExecResponse(await executor.execute(request));
+      expect(result.outcome).toBe('write_outcome_unknown');
+    } finally {
+      await executor.close(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }
 });

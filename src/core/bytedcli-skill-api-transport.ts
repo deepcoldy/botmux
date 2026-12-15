@@ -84,6 +84,67 @@ function selectBusinessCode(data: any): unknown {
   // Nothing failing: report the most specific present code for diagnostics.
   return nested ?? topCode ?? errorCode;
 }
+
+/** Expand a JSON number lexeme (including exponent) into an exact decimal
+ * string so extreme values (`1e-999`, `200.000…001`) keep their true value
+ * instead of being rounded by JSON.parse to IEEE-754 0/200. */
+function expandNumericLexeme(lexeme: string): string {
+  const m = /^([+-]?)(\d+)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(lexeme);
+  if (!m) return lexeme;
+  const sign = m[1] === '-' ? '-' : '';
+  const intDigits = m[2] ?? '0';
+  const fracDigits = m[3] ?? '';
+  const exponent = m[4] === undefined ? 0 : Number(m[4]);
+  // Value = digits with the decimal point after intDigits, shifted by exponent.
+  let digits = intDigits + fracDigits;
+  let point = intDigits.length + exponent; // position of decimal point from left of digits
+  if (point <= 0) digits = '0'.repeat(-point + 1) + digits;
+  if (point > digits.length) digits = digits + '0'.repeat(point - digits.length);
+  if (point <= 0) {
+    // point at/before start: value 0.000…digits
+    return sign + '0.' + '0'.repeat(-point) + digits;
+  }
+  if (point >= digits.length) return sign + digits + '0'.repeat(point - digits.length);
+  return sign + digits.slice(0, point) + '.' + digits.slice(point);
+}
+
+/** Scan the raw response body for `"code"`/`"error_code"` JSON number
+ * lexemes whose exact value is not a success code. This closes the JSON.parse
+ * precision loss for extreme numbers. O(body) linear. */
+function rawNumericCodeFailure(text: string): boolean {
+  const re = /(?<!\\)"((?:error_)?code)"\s*:\s*(-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const key = match[1];
+    const exact = expandNumericLexeme(match[2]!);
+    const isZero = exactDecimalEqualsInteger(exact, 0);
+    if (key === 'error_code') {
+      if (!isZero) return true;
+    } else if (!isZero && !exactDecimalEqualsInteger(exact, 200)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Duty responses fail closed on any present code/error_code that is not an
+ * exact success representation (including null, enum strings and exponent
+ * strings), matching the legacy predicate's strictness. */
+function dutyCodeFailure(data: any): boolean {
+  if (data?.code !== undefined) {
+    const ok = typeof data.code === 'number' ? (data.code === 0 || data.code === 200)
+      : typeof data.code === 'string' ? (exactDecimalEqualsInteger(data.code, 0) || exactDecimalEqualsInteger(data.code, 200))
+      : false; // null / object / boolean present is not a success code
+    if (!ok) return true;
+  }
+  if (data?.error_code !== undefined) {
+    const ok = typeof data.error_code === 'number' ? data.error_code === 0
+      : typeof data.error_code === 'string' ? exactDecimalEqualsInteger(data.error_code, 0)
+      : false;
+    if (!ok) return true;
+  }
+  return false;
+}
 /** Error bodies are bounded metadata JSON normally delivered with the headers.
  * A stalled/partial non-2xx drain must not hold a broker slot until the full
  * operation deadline; after this grace we fail with the header diagnostics. */
@@ -172,15 +233,18 @@ export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>
               }
               upstream = upstreamDiagnostics(response.statusCode, response.headers, data, lease.jwt);
               if (!httpOk) throw new BytedcliBrokerError('upstream_failed');
+              // Raw lexeme scan keeps extreme JSON numbers exact despite parse loss.
+              const rawCodeFailure = rawNumericCodeFailure(text);
               if (api.dutyPlan) {
                 if (data?.success === false || data?.error
-                  || isNonSuccessBusinessCode(data?.code) || isNonZeroErrorCode(data?.error_code)) { resolve(dutyFailure('DUTY_API_ERROR')); return; }
+                  || dutyCodeFailure(data) || rawCodeFailure) { resolve(dutyFailure('DUTY_API_ERROR')); return; }
                 let plan: Record<string, any>;
                 try { plan = safeDutyPlan(data, api.dutyPlan.name); } catch { resolve(dutyFailure('DUTY_API_INVALID_RESPONSE')); return; }
                 data = api.dutyPlan.format === 'native' ? { name: plan.name, host: new URL(api.url).origin, action_user: lease.accountUsername, plan }
                   : { results: [plan], count: 1 };
               } else if (data?.success === false || data?.error
-                || isNonSuccessBusinessCode(data?.code) || isNonZeroErrorCode(data?.error_code)) throw new BytedcliBrokerError('upstream_failed');
+                || isNonSuccessBusinessCode(data?.code) || isNonZeroErrorCode(data?.error_code)
+                || rawCodeFailure) throw new BytedcliBrokerError('upstream_failed');
               resolve({ stdout: Buffer.from(JSON.stringify({ status: 'success', data }) + '\n'), stderr: Buffer.alloc(0), exitCode: 0 });
             } catch (error) { fail(error); }
           });

@@ -72,16 +72,24 @@ function isJwtHeader(header: Record<string, unknown> | undefined): boolean {
 }
 
 /** Alignment-tolerant header recognition for a segment with a glued prefix
- * (e.g. `ERR_<header>`). A misaligned prefix only corrupts the first base64
- * group, so the decoded bytes still contain the `"alg"`/`"enc"` key. One
- * decode, no suffix enumeration. */
+ * (e.g. `ERR_<header>`). A prefix whose length is not a multiple of 4 shifts
+ * every base64 group, so a single decode misses the `"alg"` key. Base64
+ * alignment depends only on the prefix length mod 4; trying the four shifts
+ * (strip 0..3 leading chars) aligns the remaining prefix to a group boundary
+ * and decodes the header cleanly. Constant work per run, still linear. */
 function headerMarkerPresent(segment: string): boolean {
-  try {
-    const decoded = Buffer.from(segment, 'base64url').toString('utf8');
-    return /["']?(?:alg|enc)["']?\s*:/.test(decoded);
-  } catch {
-    return false;
+  for (let shift = 0; shift < 4; shift++) {
+    const candidate = segment.slice(shift);
+    if (!candidate) continue;
+    if (isJwtHeader(decodeHeader(candidate))) return true;
+    try {
+      const decoded = Buffer.from(candidate, 'base64url').toString('utf8');
+      if (/["']?(?:alg|enc)["']?\s*:/.test(decoded)) return true;
+    } catch {
+      /* try next alignment */
+    }
   }
+  return false;
 }
 
 /** Whether a dot-run is a compact JWS (3 parts, signature may be empty) or

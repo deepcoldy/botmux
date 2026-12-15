@@ -113,6 +113,11 @@ it.each([{ ...detail(), code: '0200' }, { ...detail(), error_code: '0' }, { ...d
   expect(s.result).toMatchObject({ outcome: 'completed' });
   expect(JSON.parse(s.output)).toMatchObject({ status: 'success' });
 });
+it.each([{ ...detail(), code: 'INTERNAL_ERROR' }, { ...detail(), code: null }, { ...detail(), error_code: '2e3' }])('fails closed on unrecognized present duty code %#', async payload => {
+  const s = await execute(false, payload);
+  expect(s.result).toMatchObject({ outcome: 'failed', exitCode: 1 });
+  expect(JSON.parse(s.output)).toMatchObject({ status: 'error', error: { code: 'DUTY_API_ERROR' } });
+});
 it('does not claim a successful lookup on HTTP 403', async () => {
   const s = await execute(false, { token: 'plan-secret' }, 'machine', 403);
   expect(s.result.outcome).toBe('rejected');
