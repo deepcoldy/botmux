@@ -664,6 +664,44 @@ describe('tryHandleGrantCommand bot-as-target (@operator /grant @thisBot)', () =
     expect(getBot('btb').config.allowedChatGroups ?? []).toEqual([]);
   });
 
+  it('post placeholder: dual open_id+app_id target → grant card carries the open_id (appId ignored by grant)', async () => {
+    const msg = {
+      message_id: 'om_ppdual', chat_id: 'oc_1',
+      content: JSON.stringify({ title: '', content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Codex' },
+        { tag: 'text', text: ' /grant ' },
+        { tag: 'at', user_id: '@_user_2', user_name: 'Codex' },
+      ]] }),
+      mentions: [
+        { key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Codex' },
+        { key: '@_user_2', id: { open_id: 'ou_scoped', app_id: 'cli_real' }, name: 'Codex' },
+      ],
+    };
+    expect(await tryHandleGrantCommand('btb', msg, 'ou_owner')).toBe(true);
+    const [, , content, msgType] = replyMock.mock.calls.at(-1)!;
+    expect(msgType).toBe('interactive');
+    expect(findCardCallbackValue(JSON.parse(content), 'grant_chat').target_open_ids).toEqual(['ou_scoped']);
+  });
+
+  it('post placeholder: normalized top-level openId mention resolves to card (not false unresolved)', async () => {
+    const msg = {
+      message_id: 'om_pptop', chat_id: 'oc_1',
+      content: JSON.stringify({ title: '', content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Codex' },
+        { tag: 'text', text: ' /grant ' },
+        { tag: 'at', user_id: '@_user_2', user_name: '张三' },
+      ]] }),
+      mentions: [
+        { key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Codex' },
+        { key: '@_user_2', openId: 'ou_top', name: '张三' },
+      ],
+    };
+    expect(await tryHandleGrantCommand('btb', msg, 'ou_owner')).toBe(true);
+    const [, , content, msgType] = replyMock.mock.calls.at(-1)!;
+    expect(msgType).toBe('interactive');
+    expect(findCardCallbackValue(JSON.parse(content), 'grant_chat').target_open_ids).toEqual(['ou_top']);
+  });
+
   it('still pops a card when this bot IS the leading operator (regression guard)', async () => {
     // @ThisBot /grant @someone → ou_bot is the operator, ou_z is the human target.
     const opMsg = {

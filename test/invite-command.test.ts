@@ -834,6 +834,64 @@ describe('tryHandleInviteCommand — post 占位 key 映射不到时 fail closed
     expect(addBotMock).not.toHaveBeenCalled();
     expect(replyMock).toHaveBeenCalled();
   });
+
+  it('dual open_id+app_id mention keeps the authoritative appId → invites cli_real, never the same-name directory bot', async () => {
+    // 同一 mention 同时带 open_id 与 app_id：post 解析不能用 openId||appId 丢掉 appId，
+    // 否则 /invite 退化为按显示名查目录，可能拉到同名的另一个 bot（cli_wrong）。
+    writeBotsInfo([{ larkAppId: 'cli_wrong', botName: 'Codex' }]);
+    const msg = {
+      message_id: 'om_inv_dual', chat_id: 'oc_1',
+      content: JSON.stringify({ title: '', content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Claude' },
+        { tag: 'text', text: ' /invite ' },
+        { tag: 'at', user_id: '@_user_2', user_name: 'Codex' },
+      ]] }),
+      mentions: [
+        { key: '@_user_1', id: { open_id: ME }, name: 'Claude' },
+        { key: '@_user_2', id: { open_id: 'ou_scoped', app_id: 'cli_real' }, name: 'Codex' },
+      ],
+    };
+    expect(await tryHandleInviteCommand('b1', msg, OWNER)).toBe(true);
+    expect(addBotMock).toHaveBeenCalledWith('b1', 'oc_1', ['cli_real']);
+    expect(addBotMock).not.toHaveBeenCalledWith('b1', 'oc_1', ['cli_wrong']);
+  });
+
+  it('normalized top-level appId/app_id mention is a real target → invites it directly (not unresolved)', async () => {
+    // parseEventMessage 归一化后的 mention 是顶层 { key, appId } / { key, app_id }，没有 id 对象；
+    // 共享 @ 门认这些形态，post 占位解析也必须认，否则有效目标被误判 unresolved 回 usage。
+    writeBotsInfo([{ larkAppId: 'cli_codex', botName: 'Codex' }]);
+    const msg = {
+      message_id: 'om_inv_topapp', chat_id: 'oc_1',
+      content: JSON.stringify({ title: '', content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Claude' },
+        { tag: 'text', text: ' /invite ' },
+        { tag: 'at', user_id: '@_user_2', user_name: 'Codex' },
+      ]] }),
+      mentions: [
+        { key: '@_user_1', id: { open_id: ME }, name: 'Claude' },
+        { key: '@_user_2', appId: 'cli_codex', name: 'Codex' },
+      ],
+    };
+    expect(await tryHandleInviteCommand('b1', msg, OWNER)).toBe(true);
+    expect(addBotMock).toHaveBeenCalledWith('b1', 'oc_1', ['cli_codex']);
+  });
+
+  it('normalized top-level app_id (snake_case) mention also resolves', async () => {
+    const msg = {
+      message_id: 'om_inv_topsnake', chat_id: 'oc_1',
+      content: JSON.stringify({ title: '', content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Claude' },
+        { tag: 'text', text: ' /invite ' },
+        { tag: 'at', user_id: '@_user_2', user_name: 'Codex' },
+      ]] }),
+      mentions: [
+        { key: '@_user_1', id: { open_id: ME }, name: 'Claude' },
+        { key: '@_user_2', app_id: 'cli_snake', name: 'Codex' },
+      ],
+    };
+    expect(await tryHandleInviteCommand('b1', msg, OWNER)).toBe(true);
+    expect(addBotMock).toHaveBeenCalledWith('b1', 'oc_1', ['cli_snake']);
+  });
 });
 
 describe('tryHandleInviteCommand — 团队目录兜底解析（跨部署「同团队」bot）', () => {

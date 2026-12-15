@@ -13,7 +13,7 @@
  * 从 grant-command.ts 提炼泛化（2026-07 /invite 落地时）；grant 的对外导出
  * （parseGrantTargets / isGrantTargetOnly / stripAllMentions）保持原样委托到这里。
  */
-import { mentionIdentity } from './message-parser.js';
+import { mentionIdentity, mentionAppId } from './message-parser.js';
 
 /** 命令正则必须带 `\b` 边界、不带 g 标志（exec/index 语义依赖）。 */
 export type CommandPattern = RegExp;
@@ -54,11 +54,11 @@ export function parseTargetsAfterCommand(
   const seen = new Set<string>();
   const out: MentionTarget[] = [];
   for (const x of (message?.mentions ?? [])) {
-    const { openId: oid, appId } = mentionIdentity(x);
+    const { openId: oid, appId } = resolveMentionIdentity(x);
     const dedup = oid || appId;                 // app_id 形态无 open_id，用 appId 去重
     if (!dedup || oid === botOpenId || appId === botOpenId || seen.has(dedup)) continue;
     seen.add(dedup);
-    out.push({ openId: oid ?? '', name: x.name ?? oid ?? appId ?? '', appId });
+    out.push({ openId: oid ?? '', name: x.name ?? oid ?? appId ?? '', ...(appId ? { appId } : {}) });
   }
   return out;
 }
@@ -73,7 +73,7 @@ function parseTextTargetsAfterCommand(
   const seen = new Set<string>();
   const out: MentionTarget[] = [];
   for (const m of mentions) {
-    const { openId: oid, appId } = mentionIdentity(m);
+    const { openId: oid, appId } = resolveMentionIdentity(m);
     const dedup = oid || appId;                 // app_id 形态（群外 bot）无 open_id，用 appId 去重
     if (!dedup || oid === botOpenId || appId === botOpenId || seen.has(dedup)) continue;
     const key = m?.key;
@@ -82,18 +82,38 @@ function parseTextTargetsAfterCommand(
       if (km && km.index <= cmdIdx) continue;   // 命令词之前 = 操作 bot 点名，剔除
     }
     seen.add(dedup);
-    out.push({ openId: oid ?? '', name: m.name ?? oid ?? appId ?? '', appId });
+    out.push({ openId: oid ?? '', name: m.name ?? oid ?? appId ?? '', ...(appId ? { appId } : {}) });
   }
   return out;
 }
 
-/** post `at` 节点 user_id → 真实 open_id / app_id：占位 key 经 mentions 按 key 精确映射。 */
-function resolvePostAtId(userId: string, mentions: any[] | undefined): string | undefined {
-  if (!userId.startsWith('@_')) return userId;
+/**
+ * 归一化一条 mention 的权威身份，覆盖飞书各链路的多种形态：
+ *  - WS 原始：id 为对象 `{open_id, app_id}` 或字符串 + id_type；
+ *  - parseEventMessage 归一化 / substitute-app-mentions：顶层 `openId` / `appId` / `app_id`。
+ * 识别范围与共享 @ 门 messageMentionsBot / mentionAppId 对齐，避免有效身份被误判 unresolved。
+ * openId 与 appId 可能同时存在（同一 bot 既有本 app 视角的 open_id，又有 cli_ app_id），
+ * 必须同时保留：/grant 只用 openId，/invite 优先用 appId 直接拉人、绝不按名字兜底。
+ */
+function resolveMentionIdentity(m: any): { openId?: string; appId?: string } {
+  const id = mentionIdentity(m);
+  const openId = id.openId || (typeof m?.openId === 'string' ? m.openId : undefined);
+  const appId = id.appId || mentionAppId(m);
+  return { openId: openId || undefined, appId: appId || undefined };
+}
+
+/** post `at` 节点 user_id → 真实身份（openId/appId 可同时有）。
+ *  非占位真实 id：cli_ 归 appId、其余归 openId（历史行为）；占位 key 经 mentions 按 key 精确映射。
+ *  找不到对应 mention 条目返回 undefined；有条目但无身份时返回两个空字段（调用方判 unresolved）。 */
+function resolvePostAtIdentity(
+  userId: string, mentions: any[] | undefined,
+): { openId?: string; appId?: string } | undefined {
+  if (!userId.startsWith('@_')) {
+    return /^cli_/.test(userId) ? { appId: userId } : { openId: userId };
+  }
   const m = (mentions ?? []).find(x => x?.key === userId);
   if (!m) return undefined;
-  const { openId, appId } = mentionIdentity(m);
-  return openId || appId || undefined;
+  return resolveMentionIdentity(m);
 }
 
 /** 从 post inline `at` 节点取非本 bot 的目标（user_name 兜 name），按 user_id 去重、保持顺序。
@@ -107,31 +127,33 @@ function parsePostAtMentions(message: any, botOpenId: string | undefined, cmdPat
   if (!Array.isArray(inner?.content)) return out;
   // 先定位命令词文本节点的序号，再只收其后的 at 节点。
   let seq = 0, cmdSeq = -1;
-  const ats: Array<{ id: string; raw: string; name: string; seq: number }> = [];
+  const ats: Array<{ openId: string; appId: string; raw: string; name: string; seq: number }> = [];
   for (const para of inner.content) {
     if (!Array.isArray(para)) continue;
     for (const node of para) {
       if (cmdSeq < 0 && node?.tag === 'text' && cmdPattern.test(node.text ?? '')) cmdSeq = seq;
       if (node?.tag === 'at' && node.user_id) {
         // post 的 at.user_id 常是 mention 占位 key（@_user_N），真实身份在 message.mentions 里；
-        // 查不到对应 mention 时不给身份（openId 为空），绝不把占位 key 当身份写入授权。
-        // 映射不到时保留为「未解析目标」（id 为空），让 /grant 走 fail-closed usage，而不是退化成整群授权。
-        const id = resolvePostAtId(node.user_id, message?.mentions) ?? '';
-        ats.push({ id, raw: node.user_id, name: node.user_name ?? (id || node.user_id), seq });
+        // 查不到对应 mention 或条目无身份时不给身份（openId/appId 皆空），绝不把占位 key 当身份写入授权。
+        // 完整保留 openId + appId（同一目标可二者并存）：/grant 取 openId，/invite 优先按 appId 直邀。
+        const ident = resolvePostAtIdentity(node.user_id, message?.mentions);
+        const openId = ident?.openId ?? '';
+        const appId = ident?.appId ?? '';
+        ats.push({
+          openId, appId, raw: node.user_id,
+          name: node.user_name ?? (openId || appId || node.user_id), seq,
+        });
       }
       seq++;
     }
   }
   for (const a of ats) {
-    const dedup = a.id || a.raw;
-    if ((a.id && a.id === botOpenId) || seen.has(dedup)) continue;
+    const dedup = a.openId || a.appId || a.raw;
+    if ((a.openId && a.openId === botOpenId) || seen.has(dedup)) continue;
     if (cmdSeq >= 0 && a.seq <= cmdSeq) continue;   // 命令词之前 = 操作 bot 点名，剔除
     seen.add(dedup);
-    if (!a.id) { out.push({ openId: '', name: a.name, unresolved: true }); continue; }
-    // 群外 bot 的 at 节点 user_id 是 `cli_` 前缀 app_id（open_id 恒为 `ou_`，不冲突）→
-    // 归到 appId 让 /invite 直接拿去拉人；否则按 open_id（/grant、群内 bot）。
-    const isAppId = /^cli_/.test(a.id);
-    out.push(isAppId ? { openId: '', name: a.name, appId: a.id } : { openId: a.id, name: a.name });
+    if (!a.openId && !a.appId) { out.push({ openId: '', name: a.name, unresolved: true }); continue; }
+    out.push({ openId: a.openId, name: a.name, ...(a.appId ? { appId: a.appId } : {}) });
   }
   return out;
 }
@@ -198,9 +220,9 @@ export function isCommandTargetOnly(
   message: any, botOpenId: string | undefined, cmdPattern: CommandPattern, botAppId?: string,
 ): boolean {
   if (!botOpenId && !botAppId) return false;
-  /** 该 mention 是否指向本 bot（open_id 或 app_id 任一命中）。 */
+  /** 该 mention 是否指向本 bot（open_id 或 app_id 任一命中；含归一化顶层形态）。 */
   const isMe = (m: any): boolean => {
-    const { openId, appId } = mentionIdentity(m);
+    const { openId, appId } = resolveMentionIdentity(m);
     return (!!botOpenId && openId === botOpenId) || (!!botAppId && appId === botAppId);
   };
   let content: any;
@@ -222,10 +244,14 @@ export function isCommandTargetOnly(
       if (!Array.isArray(para)) continue;
       for (const node of para) {
         if (cmdSeq < 0 && node?.tag === 'text' && cmdPattern.test(node.text ?? '')) cmdSeq = seq;
-        // post at 节点：user_id 可能是本 bot 的 open_id（群内）或 app_id（cli_ 前缀，群外形态）。
+        // post at 节点：user_id 可能是本 bot 的 open_id（群内）或 app_id（cli_ 前缀，群外形态），
+        // 也可能是占位 key（@_user_N）经 mentions 映射；同一 mention 可同时带两种身份，分别比较。
         if (mySeq < 0 && node?.tag === 'at' && node.user_id) {
-          const id = resolvePostAtId(node.user_id, message?.mentions);
-          if (id && (id === botOpenId || id === botAppId)) mySeq = seq;
+          const ident = resolvePostAtIdentity(node.user_id, message?.mentions);
+          if (ident && ((!!ident.openId && ident.openId === botOpenId)
+              || (!!ident.appId && ident.appId === botAppId))) {
+            mySeq = seq;
+          }
         }
         seq++;
       }
