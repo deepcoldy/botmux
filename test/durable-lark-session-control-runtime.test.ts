@@ -30,6 +30,7 @@ import {
   canonicalPrimarySession,
   commitDurableLarkSessionControl,
   commitDurableLarkSessionControlAtomic,
+  commitDurableLarkRemoteSnapshot,
   parseDurablePrimarySessionRecord,
 } from '../src/services/durable-session-primary.js';
 import { durableSessionShadowProjection } from '../src/services/durable-session-shadow.js';
@@ -2789,6 +2790,99 @@ describe('durable Lark session control runtime', () => {
       expect(await store.readSession('om_root::cli_test')).toEqual(beforeReplayRecord);
       expect(await store.readControlOperation(first.control.operationId)).toEqual(beforeReplayOperation);
       expect(trimmed.controls.some(entry => entry.operationId === second.control.operationId)).toBe(true);
+    } finally {
+      await facade.stop();
+      await store.close();
+    }
+  });
+
+  it('commits a completed close after a benign canonical lineage write', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-control-benign-lineage-'));
+    tempDirs.push(dir);
+    let now = 1_000;
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => now });
+    const facade = createDurableSessionFacade({ store, ownerId: 'session-owner' });
+    const initial = session({
+      title: 'active-v1',
+      remoteBackendState: { version: 1, provider: 'test-runner', generation: 1, remoteSessionId: 'compute-1' },
+    });
+    let persisted: Session | undefined = structuredClone(initial);
+    let active: DaemonSession | undefined = {
+      session: initial, larkAppId: 'cli_test', chatId: 'oc_chat', streamCardId: 'om_card',
+    } as DaemonSession;
+    const closeSession = vi.fn();
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test', privateCard: false, store, facade: () => facade,
+      listActiveSessions: () => active ? [active] : [], findActiveSession: () => active,
+      listPersistedSessions: () => persisted ? [persisted] : [], getPersistedSession: () => persisted,
+      materializeClosedSession: value => value,
+      canOperate: () => true, closeSession,
+      resumeSession: async () => ({ ok: false, error: 'not_closed' }),
+      buildClosedCard: () => 'closed-card', buildActiveCard: () => 'active-card',
+      closeResidualText: () => 'residual', closeRefusedText: () => 'refused', resumeRefusedText: error => error,
+      now: () => now,
+    });
+    const input = directControl('lark-command', 'close', 'om_root', undefined, true);
+    const dispatch = createDurableSessionControlDispatch({
+      store, sessionOwnerId: facade.ownerId, resolve: runtime.resolve,
+    });
+    try {
+      await admitDurableLarkSession({ facade, message: message(), session: initial });
+      const resolved = await runtime.resolve(input.control, {
+        claim: input.claim, signal: new AbortController().signal,
+      });
+      if (resolved.kind !== 'target') throw new Error('expected close target');
+      const acquired = await store.acquireSessionLease({
+        sessionKey: 'om_root::cli_test', ownerId: facade.ownerId, leaseDurationMs: 60_000,
+      });
+      if (acquired.kind !== 'acquired') throw new Error('expected close lease');
+      await store.enqueueControlOperation({
+        lease: acquired.lease,
+        operation: {
+          operationId: input.control.operationId,
+          sessionKey: 'om_root::cli_test',
+          payload: resolved.target.operationPayload,
+          createdAt: 1,
+        },
+      });
+      const begun = await store.beginControlOperationAttempt({
+        lease: acquired.lease, operationId: input.control.operationId,
+      });
+      if (begun.kind !== 'applied') throw new Error('expected close attempt');
+      const result = {
+        version: 1, type: 'botmux.lark.session-control-result', action: 'close', sessionId: 'session-1',
+        status: 'closed', cardJson: 'closed-card', noticeText: 'closed-notice',
+      } as const;
+      await store.completeControlOperationAttempt({ attempt: begun.attempt, result });
+
+      now = 2_000;
+      const lineage = {
+        ...initial,
+        remoteBackendState: { version: 1, provider: 'test-runner', generation: 2, remoteSessionId: 'compute-2' },
+      } as Session;
+      expect((await commitDurableLarkRemoteSnapshot({ facade, session: lineage })).kind).toBe('committed');
+      const before = parseDurablePrimarySessionRecord((await store.readSession('om_root::cli_test'))!);
+      expect(before.session.status).toBe('active');
+      expect(before.controls).toHaveLength(0);
+      expect((await store.readSession('om_root::cli_test'))!.updatedAt)
+        .toBeGreaterThan((await store.readControlOperation(input.control.operationId))!.updatedAt);
+      persisted = { ...lineage, status: 'closed', title: 'closed-v1', closedAt: '2026-10-09T00:05:00.000Z' };
+      active = undefined;
+
+      await expect(dispatch(input.control, {
+        claim: input.claim, signal: new AbortController().signal,
+      })).resolves.toEqual({ kind: 'settled' });
+      expect(closeSession).not.toHaveBeenCalled();
+      const final = parseDurablePrimarySessionRecord((await store.readSession('om_root::cli_test'))!);
+      expect(final.session).toMatchObject({
+        status: 'closed', title: 'closed-v1',
+        remoteBackendState: { generation: 2, remoteSessionId: 'compute-2' },
+      });
+      expect(final.controls.map(entry => entry.operationId)).toContain(input.control.operationId);
+      const digest = createHash('sha256').update(input.control.operationId, 'utf8').digest('hex');
+      expect(await store.readOutbox(`control_notice_${digest}`)).toBeDefined();
+      expect(await store.readOutbox(`control_update_${digest}`)).toBeDefined();
+      expect(await store.readSessionLease('om_root::cli_test')).toBeUndefined();
     } finally {
       await facade.stop();
       await store.close();

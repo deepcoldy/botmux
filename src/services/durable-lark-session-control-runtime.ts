@@ -164,8 +164,7 @@ function closeHasUnprovenActiveOutcome(
   // A full control history with no matching close may already have trimmed the
   // only legacy ordering evidence. This is independent of wall-clock precision.
   const { controls } = parseDurablePrimarySessionRecord(canonical);
-  return controls.length >= DURABLE_PRIMARY_CONTROL_LIMIT
-    || canonical.updatedAt > operation.updatedAt;
+  return controls.length >= DURABLE_PRIMARY_CONTROL_LIMIT;
 }
 
 function presentationCardJson(value: unknown): string | undefined {
