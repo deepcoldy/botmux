@@ -17,6 +17,7 @@ import * as sessionStore from '../src/services/session-store.js';
 import * as docSubsStore from '../src/services/doc-subs-store.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import { handleCommand } from '../src/core/command-handler.js';
+import { withBotTurnAdmission } from '../src/core/bot-turn-mutation-gate.js';
 import { activeSessionKey, sessionAnchorId, type DaemonSession } from '../src/core/types.js';
 
 let dataDir: string;
@@ -72,6 +73,32 @@ function fixture(options: {
 }
 
 describe('/close card delivery through the real session lifecycle', () => {
+  it('preserves the active session when another topic is preparing an attachment', async () => {
+    const f = fixture();
+    const file = Promise.withResolvers<void>();
+    const preparing = withBotTurnAdmission(f.ds.larkAppId, () => file.promise);
+    vi.useFakeTimers();
+    const finished = vi.fn();
+    const closing = withBotTurnAdmission(f.ds.larkAppId, f.close).then(finished);
+    try {
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(finished).toHaveBeenCalledOnce();
+      expect(f.reply).toHaveBeenCalledOnce();
+      expect(sessionStore.getSession(f.ds.session.sessionId)?.status).toBe('active');
+      const nextTopic = vi.fn();
+      await withBotTurnAdmission(f.ds.larkAppId, nextTopic);
+      expect(nextTopic).toHaveBeenCalledOnce();
+    } finally {
+      file.resolve();
+      await preparing;
+      vi.useRealTimers();
+      await closing;
+    }
+    expect(sessionStore.getSession(f.ds.session.sessionId)?.status).toBe('active');
+    await withBotTurnAdmission(f.ds.larkAppId, f.close);
+    expect(sessionStore.getSession(f.ds.session.sessionId)?.status).toBe('closed');
+  });
+
   it.each([true, false])('awaited close freezes its bot policy while native release waits (%s)', async enabled => {
     const f = fixture({ archiveCodex: enabled });
     Object.assign(f.ds.session, { cliId: 'codex', backendType: 'pty', cliSessionId: 'mock-native',

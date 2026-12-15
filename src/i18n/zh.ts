@@ -1268,6 +1268,7 @@ export const messages: Record<string, string> = {
   'cmd.resume.none': '⚠️ 这里没有可恢复的已关闭会话。',
   'cmd.resume.lane_unsupported': 'ℹ️ 该会话是并行车道的分身，不能用 /resume 恢复。请在原会话上继续。',
   'cmd.resume.primary_unsupported': 'ℹ️ 当前部署启用了持久协调（primary），暂不支持用 /resume 恢复。请点击原会话关闭卡上的「恢复会话」按钮。',
+  'cmd.close.admission_busy': '机器人正忙，本次关闭未执行。请稍后重试。',
   'cmd.close.primary_unsupported': 'ℹ️ 当前部署启用了持久协调（primary），本次请求未进入持久关闭通道，已拒绝本地关闭。请在话题中重新发送不带参数的 `/close`；暂不支持 `/close wt` 或卡片确认删除 worktree。',
   'cmd.remote_runner.no_binding': 'ℹ️ 当前没有 provider 会话绑定；本次未启动 provider。',
   'help.remote_runner_adopt': '/adopt [target]     - 由远端 provider 列出、选择或绑定已有 Agent 会话',

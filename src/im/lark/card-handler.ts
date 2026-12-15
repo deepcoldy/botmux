@@ -201,7 +201,7 @@ import {
 } from '../../services/local-cli-opener.js';
 import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership } from '../../core/session-mutation-guard.js';
 import { persistPendingRepoCardMessageId } from '../../core/pending-repo-journal.js';
-import { runDetachedBotTurnAdmission, withBotTurnMutation, tryWithBotTurnMutation } from '../../core/bot-turn-mutation-gate.js';
+import { runDetachedBotTurnAdmission, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, withBotTurnMutation, tryWithBotTurnMutation } from '../../core/bot-turn-mutation-gate.js';
 import { setSubstituteEnabledForChat } from '../../services/substitute-chat-toggle-store.js';
 import { isSharedAdoptSession } from '../../core/shared-adopt.js';
 import { cancelQueuedWorkerTurn } from '../../core/worker-pool.js';
@@ -4755,7 +4755,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // conversation; treat it as "disconnect BotMux" just like /close does.
       if (isSharedAdoptSession(ds)) {
         const targetSessionId = ds.session.sessionId;
-        const disconnected = await withBotTurnMutation(ds.larkAppId, async () => {
+        const mutation = await tryWithBotTurnMutation(ds.larkAppId, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, async () => {
           const current = [...activeSessions.values()].find(
             candidate => candidate.session.sessionId === targetSessionId,
           );
@@ -4769,6 +4769,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           }
         });
         const locDs = localeForBot(ds.larkAppId);
+        if (!mutation.acquired) return { toast: { type: 'warning', content: t('cmd.close.admission_busy', undefined, localeForBot(larkAppId)) } };
+        const disconnected = mutation.value;
         if (disconnected === 'missing') {
           return { toast: { type: 'warning', content: t('card.action.session_gone', undefined, localeForBot(larkAppId)) } };
         }
@@ -4794,7 +4796,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         return;
       }
       const targetSessionId = ds.session.sessionId;
-      const closed = await withBotTurnMutation(ds.larkAppId, async () => {
+      const mutation = await tryWithBotTurnMutation(ds.larkAppId, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, async () => {
         // Card payload roots survive transfers. Re-resolve by immutable session
         // id after draining admissions, then let the pool remove the target's
         // CURRENT activeSessionKey. Never delete the stale payload root, which
@@ -4852,6 +4854,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         }
         return { status: 'closed' as const, current, botCfg, card, patchClickedCardInPlace };
       });
+      if (!mutation.acquired) return { toast: { type: 'warning', content: t('cmd.close.admission_busy', undefined, localeForBot(larkAppId)) } };
+      const closed = mutation.value;
       if (!closed) {
         return { toast: { type: 'warning', content: t('card.action.session_gone', undefined, localeForBot(larkAppId)) } };
       }
