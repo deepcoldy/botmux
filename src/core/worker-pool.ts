@@ -30341,6 +30341,7 @@ function forkWorkerPrepared(
     protectedHttpEgressPolicy,
     protectedLoopbackProxyAttestation,
     skillPolicy: botCfg.skills,
+    ...(botCfg.compiledWiki ? { compiledWiki: botCfg.compiledWiki } : {}),
     ...(runtimeIdentity.status === 'known'
       ? { runnerBuildId: runtimeIdentity.id }
       : {}),

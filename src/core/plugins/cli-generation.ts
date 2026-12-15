@@ -19,6 +19,7 @@ import { refreshSessionMcpRuntimeManifest } from './mcp/session-runtime.js';
 import { resolvePluginSkillPackages } from './skills.js';
 import { assertNoGlobalBotmuxSkills } from '../../skills/zero-injection.js';
 import { rekeyPromptContextWithFallback } from '../../services/prompt-context-store.js';
+import { prepareSessionWikiPointer } from '../wiki/index.js';
 
 export interface CliPluginGenerationResult {
   pluginManifest: SessionPluginManifest;
@@ -32,6 +33,15 @@ export interface CliPluginGenerationResult {
   skillPluginDir?: string;
   skillReadonlyRoots?: string[];
   deferredSkillCatalog?: string;
+  /** Rendered `<botmux_wiki_index>...</botmux_wiki_index>` block delivered on this generation.
+   * Omitted when unchanged on resume or when Compiled Wiki is not configured. */
+  wikiIndex?: string;
+  wikiIndexFingerprint?: string;
+  /** Canonical Compiled Wiki root for read-only sandbox mount (kept even when prompt re-injection is skipped on unchanged resume). */
+  wikiReadonlyRoots?: string[];
+  wikiRoot?: string;
+  wikiIndexPath?: string;
+  deferredWikiIndex?: string;
   diagnostics: string[];
   unavailableSkills?: UnavailableSkillEntry[];
   userWarnings?: string[];
@@ -51,8 +61,8 @@ function renderReplacementCatalog(catalog: string): string {
 /** Prepare the shared Skills/MCP snapshot immediately before a real CLI spawn. */
 export function prepareCliPluginGeneration(opts: {
   sessionId: string;
-  bot: Pick<BotConfig, 'larkAppId' | 'name' | 'plugins' | 'skills' | 'pluginRuntime'>;
-  global?: Pick<GlobalConfig, 'plugins' | 'mcpGatewayMaxToolTimeoutMs'>;
+  bot: Pick<BotConfig, 'larkAppId' | 'name' | 'plugins' | 'skills' | 'pluginRuntime' | 'compiledWiki'>;
+  global?: Pick<GlobalConfig, 'plugins' | 'mcpGatewayMaxToolTimeoutMs' | 'compiledWiki'>;
   dataDir?: string;
   cliId: CliId;
   adapter: CliAdapter;
@@ -71,6 +81,9 @@ export function prepareCliPluginGeneration(opts: {
   deferCatalogToContextManager?: boolean;
   /** Only the host's admitted Auto resume passes its last delivered catalog. */
   previousSkillCatalogFingerprint?: string;
+  previousWikiIndexFingerprint?: string;
+  /** Host-owned roots (e.g. botmux home / loaded bots config dir) denied to Compiled Wiki. */
+  wikiExtraDenyRoots?: readonly string[];
   locale?: 'zh' | 'en';
   now?: () => string;
 }): CliPluginGenerationResult {
@@ -174,6 +187,39 @@ export function prepareCliPluginGeneration(opts: {
   if (catalog && (opts.deferCatalogToContextManager || prompt.trim().length === 0)) {
     deferredSkillCatalog = catalog;
   }
+  const effectiveWikiConfig = opts.bot.compiledWiki ?? opts.global?.compiledWiki;
+  const wikiResult = prepareSessionWikiPointer({
+    config: effectiveWikiConfig,
+    promptInjection: opts.promptInjection,
+    extraDenyRoots: opts.wikiExtraDenyRoots,
+  });
+  const wikiPointer = wikiResult.pointer;
+  const wikiDiagnostics = [...new Set([
+    ...wikiResult.diagnostics,
+    ...(wikiPointer?.diagnostics ?? []),
+  ])];
+  let wikiIndex: string | undefined;
+  let deferredWikiIndex: string | undefined;
+  let wikiIndexFingerprint: string | undefined;
+  let wikiReadonlyRoots: string[] | undefined;
+  let wikiRoot: string | undefined;
+  let wikiIndexPath: string | undefined;
+  if (wikiPointer) {
+    wikiIndexFingerprint = wikiPointer.fingerprint;
+    wikiReadonlyRoots = [wikiPointer.readonlyRoot];
+    wikiRoot = wikiPointer.canonicalRoot;
+    wikiIndexPath = wikiPointer.canonicalIndexPath;
+    const wikiUnchanged = opts.replacesPriorGeneration
+      && opts.previousWikiIndexFingerprint === wikiPointer.fingerprint;
+    if (!wikiUnchanged && wikiPointer.promptBlock) {
+      wikiIndex = wikiPointer.promptBlock;
+      if (opts.deferCatalogToContextManager || prompt.trim().length === 0) {
+        deferredWikiIndex = wikiPointer.promptBlock;
+      } else {
+        prompt = `${prompt}\n\n${wikiPointer.promptBlock}`;
+      }
+    }
+  }
   if (!delivery.fatal && opts.turnId && prompt !== opts.prompt) {
     prompt = rekeyPromptContextWithFallback({
       sessionId: opts.sessionId,
@@ -203,11 +249,18 @@ export function prepareCliPluginGeneration(opts: {
     skillPluginDir: delivery.pluginDir,
     skillReadonlyRoots: effectiveReadonlyRoots.length > 0 ? effectiveReadonlyRoots : undefined,
     deferredSkillCatalog,
+    ...(wikiIndex ? { wikiIndex } : {}),
+    ...(wikiIndexFingerprint ? { wikiIndexFingerprint } : {}),
+    ...(wikiReadonlyRoots ? { wikiReadonlyRoots } : {}),
+    ...(wikiRoot ? { wikiRoot } : {}),
+    ...(wikiIndexPath ? { wikiIndexPath } : {}),
+    ...(deferredWikiIndex ? { deferredWikiIndex } : {}),
     diagnostics: [
       ...pluginSkills.diagnostics.map(value => `plugin_skill:${value}`),
       ...(preparedSkills.sourceDiagnostics ?? []).map(value => `skill_source:${value}`),
       ...(preparedSkills.snapshotDiagnostics ?? []).map(value => `skill_snapshot:${value}`),
       ...delivery.diagnostics.map(value => `skill_delivery:${value}`),
+      ...wikiDiagnostics.map(value => `wiki_pointer:${value}`),
     ],
     ...(unavailableSkills.length > 0 ? { unavailableSkills } : {}),
     ...(unavailableWarning ? { userWarnings: [unavailableWarning] } : {}),
