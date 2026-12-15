@@ -17,6 +17,7 @@ import * as sessionStore from '../src/services/session-store.js';
 import * as docSubsStore from '../src/services/doc-subs-store.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import { handleCommand } from '../src/core/command-handler.js';
+import { withBotTurnAdmission } from '../src/core/bot-turn-mutation-gate.js';
 import { activeSessionKey, sessionAnchorId, type DaemonSession } from '../src/core/types.js';
 
 let dataDir: string;
@@ -72,6 +73,66 @@ function fixture(options: {
 }
 
 describe('/close card delivery through the real session lifecycle', () => {
+  it('preserves the active session when another topic is preparing an attachment', async () => {
+    const f = fixture();
+    const file = Promise.withResolvers<void>();
+    const preparing = withBotTurnAdmission(f.ds.larkAppId, () => file.promise);
+    vi.useFakeTimers();
+    const finished = vi.fn();
+    const closing = withBotTurnAdmission(f.ds.larkAppId, f.close).then(finished);
+    try {
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(finished).toHaveBeenCalledOnce();
+      expect(f.reply).toHaveBeenCalledOnce();
+      expect(sessionStore.getSession(f.ds.session.sessionId)?.status).toBe('active');
+      const nextTopic = vi.fn();
+      await withBotTurnAdmission(f.ds.larkAppId, nextTopic);
+      expect(nextTopic).toHaveBeenCalledOnce();
+    } finally {
+      file.resolve();
+      await preparing;
+      vi.useRealTimers();
+      await closing;
+    }
+    expect(sessionStore.getSession(f.ds.session.sessionId)?.status).toBe('active');
+    await withBotTurnAdmission(f.ds.larkAppId, f.close);
+    expect(sessionStore.getSession(f.ds.session.sessionId)?.status).toBe('closed');
+  });
+
+  it('bounds the text /detach disconnect command while another topic prepares an attachment', async () => {
+    const f = fixture();
+    (f.ds as DaemonSession & { adoptedFrom?: string }).adoptedFrom = 'tmux:botmux-src';
+    const detach = () => handleCommand('/detach', sessionAnchorId(f.ds), {
+      messageId: 'om_detach', rootId: sessionAnchorId(f.ds), senderId: 'ou_operator',
+      senderType: 'user', msgType: 'text', content: '/detach', createTime: String(Date.now()),
+    }, {
+      activeSessions: new Map([[activeSessionKey(f.ds), f.ds]]), sessionReply: f.reply,
+      getActiveCount: () => 1, lastRepoScan: new Map(),
+    }, f.ds.larkAppId);
+    const file = Promise.withResolvers<void>();
+    const preparing = withBotTurnAdmission(f.ds.larkAppId, () => file.promise);
+    vi.useFakeTimers();
+    const finished = vi.fn();
+    const detaching = withBotTurnAdmission(f.ds.larkAppId, detach).then(finished);
+    try {
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(finished).toHaveBeenCalledOnce();
+      expect(f.reply).toHaveBeenCalledOnce();
+      expect(sessionStore.getSession(f.ds.session.sessionId)?.status).toBe('active');
+      const nextTopic = vi.fn();
+      await withBotTurnAdmission(f.ds.larkAppId, nextTopic);
+      expect(nextTopic).toHaveBeenCalledOnce();
+    } finally {
+      file.resolve();
+      await preparing;
+      vi.useRealTimers();
+      await detaching;
+    }
+    expect(sessionStore.getSession(f.ds.session.sessionId)?.status).toBe('active');
+    await withBotTurnAdmission(f.ds.larkAppId, detach);
+    expect(sessionStore.getSession(f.ds.session.sessionId)?.status).toBe('closed');
+  });
+
   it.each([true, false])('awaited close freezes its bot policy while native release waits (%s)', async enabled => {
     const f = fixture({ archiveCodex: enabled });
     Object.assign(f.ds.session, { cliId: 'codex', backendType: 'pty', cliSessionId: 'mock-native',

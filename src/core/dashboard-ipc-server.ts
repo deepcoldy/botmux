@@ -649,7 +649,7 @@ import {
   reconcilePersistedQoderPermissionMode,
   type QoderPermissionMode,
 } from '../services/qoder-permission-mode.js';
-import { tryWithBotTurnMutation, withBotTurnAdmission, withBotTurnMutation } from './bot-turn-mutation-gate.js';
+import { SESSION_CLOSE_ADMISSION_TIMEOUT_MS, tryWithBotTurnMutation, withBotTurnAdmission, withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import {
   SESSION_WAKE_DEADLINE_HEADER,
   sessionWakeAcquireTimeoutMs,
@@ -4197,8 +4197,10 @@ ipcRoute('POST', '/api/sessions/:sessionId/close', async (req, res, params) => {
   const ds = findActiveBySessionId(params.sessionId);
   const auth = sessionCliIpcAuth(req, ds, params.sessionId, body);
   if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
-  const scheduledIdleCleanup = isTrustedHostIpcRequest(req)
+  const trustedHost = isTrustedHostIpcRequest(req);
+  const scheduledIdleCleanup = trustedHost
     && body.idleCleanup === true && body.idleCleanupSource === 'scheduled';
+  const dashboardClose = trustedHost && body.closeSource === 'dashboard';
   if (body.executionCapacityRecovery !== undefined) {
     if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, {ok:false, error:'host_control_required'});
     const recovery = body.executionCapacityRecovery as {token?: unknown} | null;
@@ -4346,13 +4348,18 @@ ipcRoute('POST', '/api/sessions/:sessionId/close', async (req, res, params) => {
     const archiveError = r.ok ? await cleanupArchive() : undefined;
     jsonRes(res, r.ok ? 200 : 502, { ...r, ...(archiveError ? { archiveError } : {}) });
   };
-  if (!scheduledIdleCleanup) return withBotTurnMutation(larkAppId, closeAfterDrain);
-  // A long-running admission must not block new turns while a background sweep waits.
-  const mutation = await tryWithBotTurnMutation(larkAppId, 1_000, () => {
+  // The dashboard can ask an operator to retry. Keep waiting for callers such
+  // as group leave/disband, which already completed their external action.
+  if (!scheduledIdleCleanup && !dashboardClose) return withBotTurnMutation(larkAppId, closeAfterDrain);
+  // Attachment preparation can hold an admission for minutes. Keep the close
+  // fence, but release it promptly when existing admissions cannot drain.
+  const mutation = await tryWithBotTurnMutation(larkAppId, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, () => {
     if (!req.aborted && !res.destroyed) return closeAfterDrain();
   });
   if (!mutation.acquired && !res.destroyed) {
-    return jsonRes(res, 409, { ok: false, error: 'idle_cleanup_admission_busy' });
+    return jsonRes(res, 409, scheduledIdleCleanup
+      ? { ok: false, error: 'idle_cleanup_admission_busy' }
+      : { ok: false, error: 'close_admission_busy', message: t('cmd.close.admission_busy', undefined, localeForBot(larkAppId)) });
   }
 });
 

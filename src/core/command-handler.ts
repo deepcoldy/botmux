@@ -211,7 +211,7 @@ import { updateSessionTitle } from './session-title.js';
 import { markProjectImportPending, noteProjectAssociationChanged } from './project-session-association-events.js';
 import { requestAgentSessionRename, resolveAgentSessionAutoRename } from './session-rename.js';
 import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
-import { withBotTurnMutation, tryWithBotTurnMutation, runDetachedBotTurnAdmission, withBotTurnAdmission } from './bot-turn-mutation-gate.js';
+import { SESSION_CLOSE_ADMISSION_TIMEOUT_MS, withBotTurnMutation, tryWithBotTurnMutation, runDetachedBotTurnAdmission, withBotTurnAdmission } from './bot-turn-mutation-gate.js';
 import { REWIND_CHECKPOINT_LIMIT, findCheckpoint, scanClaudeTranscriptCheckpoints, waitForTranscriptQuiet, withOpenTranscript, type RewindCheckpoint, type RewindResult } from './context-rewind.js';
 import { REWIND_BACKUP_RETENTION, pruneRewindBackupsBeside, registerRewindBackup, rewindBackupDirForSession } from './rewind-backup-retention.js';
 import { trackProcessExited, waitAllWithin } from './producer-quiescence.js';
@@ -4208,7 +4208,7 @@ export async function handleCommand(
           // deleting it would be unsafe.
           if (isSharedAdoptSession(ds)) {
             const targetSessionId = ds.session.sessionId;
-            const detached = await withBotTurnMutation(ds.larkAppId, async () => {
+            const mutation = await tryWithBotTurnMutation(ds.larkAppId, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, async () => {
               const current = [...activeSessions.values()].find(
                 candidate => candidate.session.sessionId === targetSessionId,
               );
@@ -4221,6 +4221,11 @@ export async function handleCommand(
                 return 'refused' as const;
               }
             });
+            if (!mutation.acquired) {
+              await sessionReply(rootId, t('cmd.close.admission_busy', undefined, loc));
+              break;
+            }
+            const detached = mutation.value;
             if (detached === 'missing') {
               await replyNoSession(replyHere, loc);
               break;
@@ -4318,7 +4323,7 @@ export async function handleCommand(
           }
           const targetSessionId = ds.session.sessionId;
           let closedCardReceipt: Promise<boolean> | undefined;
-          const closed = await withBotTurnMutation(ds.larkAppId, async () => {
+          const mutation = await tryWithBotTurnMutation(ds.larkAppId, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, async () => {
             // Re-resolve the exact session after all peer admissions drain. A
             // relay may have moved it to another key while this command was
             // admitted; closeSession removes its current identity, never the
@@ -4373,6 +4378,11 @@ export async function handleCommand(
             }
             return { status: 'closed' as const, current, card, privateCard };
           });
+          if (!mutation.acquired) {
+            await sessionReply(rootId, t('cmd.close.admission_busy', undefined, loc));
+            break;
+          }
+          const closed = mutation.value;
           if (!closed) {
             await replyNoSession(replyHere, loc);
             break;
@@ -4650,7 +4660,7 @@ export async function handleCommand(
           break;
         }
         const closedSessionId = ds.session.sessionId;
-        const detached = await withBotTurnMutation(ds.larkAppId, async () => {
+        const detachMutation = await tryWithBotTurnMutation(ds.larkAppId, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, async () => {
           const current = [...activeSessions.values()].find(
             candidate => candidate.session.sessionId === closedSessionId,
           );
@@ -4663,6 +4673,11 @@ export async function handleCommand(
             return 'refused' as const;
           }
         });
+        if (!detachMutation.acquired) {
+          await sessionReply(rootId, t('cmd.close.admission_busy', undefined, loc));
+          break;
+        }
+        const detached = detachMutation.value;
         if (detached === 'missing') {
           await replyNoSession(replyHere, loc);
           break;
