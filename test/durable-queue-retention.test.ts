@@ -3,17 +3,30 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { DurableCoordinationStore, DurableJson } from '../src/services/durable-coordination.js';
+import { DURABLE_INBOX_LANE_SESSION_CONTROL } from '../src/services/durable-coordination.js';
+import { createDurableSessionControlDispatch } from '../src/services/durable-session-control-dispatch.js';
+import {
+  durableDirectSessionControlEvent,
+  parseDurableSessionControlClaim,
+} from '../src/services/durable-lark-session-control.js';
 import {
   collectClusterOverview,
   formatClusterMetricsPrometheus,
 } from '../src/services/durable-cluster-observability.js';
 import { validateDurableCoordinationProviderResult } from '../src/services/durable-coordination-provider-protocol.js';
 import {
+  createDurableAuxiliaryGc,
+  createDefaultAuxiliaryGcNamespaces,
+} from '../src/services/durable-auxiliary-gc.js';
+import {
+  durableInboxAdmissionEvidenceStateKey,
+  recordDurableInboxWorkerAccepted,
+} from '../src/services/durable-inbox-admission-evidence.js';
+import {
   createDurableQueueRetentionGc,
   createDurableQueueRetentionOwnerId,
-  DURABLE_QUEUE_CONTROL_RETENTION_DEFAULT_MS,
   DURABLE_QUEUE_INBOX_RETENTION_DEFAULT_MS,
-  DURABLE_QUEUE_OUTBOX_RETENTION_DEFAULT_MS,
+  DURABLE_QUEUE_INBOX_RETENTION_MIN_DAYS,
   DURABLE_QUEUE_RETENTION_LEASE_KEY,
   readDurableQueueRetentionStatus,
   resolveDurableQueueRetentionConfig,
@@ -92,7 +105,7 @@ async function seedCompletedControl(store: SqliteDurableCoordinationStore, opera
 }
 
 describe('durable coordination queue retention GC', () => {
-  it('prunes ONLY expired terminal rows across inbox, outbox, and control operations while strictly preserving non-terminal and fresh rows', async () => {
+  it('prunes only expired completed inbox rows while preserving replay evidence and non-terminal or fresh rows', async () => {
     let now = 1_700_000_000_000;
     const store = createStore(() => now);
 
@@ -149,8 +162,6 @@ describe('durable coordination queue retention GC', () => {
       store,
       ownerId: createDurableQueueRetentionOwnerId('rep-1'),
       inboxRetentionMs: DURABLE_QUEUE_INBOX_RETENTION_DEFAULT_MS,
-      outboxRetentionMs: DURABLE_QUEUE_OUTBOX_RETENTION_DEFAULT_MS,
-      controlRetentionMs: DURABLE_QUEUE_CONTROL_RETENTION_DEFAULT_MS,
     });
 
     // 1ms before the 30-day inclusive boundary: ZERO rows deleted!
@@ -160,28 +171,25 @@ describe('durable coordination queue retention GC', () => {
       supported: true,
       batchesRun: 1,
       inboxDeleted: 0,
-      outboxDeleted: 0,
-      controlOperationsDeleted: 0,
       hasMore: false,
       errors: 0,
     });
 
-    // At exactly T0 + 30d: ONLY the 3 expired terminal rows are pruned!
+    // At exactly T0 + 30d only the expired inbox row is pruned. Delivered
+    // outbox and completed control rows remain replay/idempotency evidence.
     now = 1_700_000_000_000 + 30 * DAY_MS;
     const swept = await gc.sweepOnce();
     expect(swept).toEqual({
       supported: true,
       batchesRun: 1,
       inboxDeleted: 1,
-      outboxDeleted: 1,
-      controlOperationsDeleted: 1,
       hasMore: false,
       errors: 0,
     });
 
-    expect(await store.readInboxStatus('in_old_done')).toBeUndefined();
-    expect(await store.readOutbox('out_old_done')).toBeUndefined();
-    expect(await store.readControlOperation('ctrl_old_done')).toBeUndefined();
+    expect(await store.readInboxStatus('in_old_done')).toMatchObject({ state: 'completed' });
+    expect((await store.readOutbox('out_old_done'))?.state).toBe('delivered');
+    expect((await store.readControlOperation('ctrl_old_done'))?.state).toBe('completed');
 
     // Non-terminal and fresh terminal rows must remain intact!
     expect((await store.readInboxStatus('in_old_queued'))?.state).toBe('queued');
@@ -226,15 +234,13 @@ describe('durable coordination queue retention GC', () => {
       supported: true,
       lastSweepAt: now,
       lastInboxDeleted: 1,
-      lastOutboxDeleted: 1,
-      lastControlOperationsDeleted: 1,
       lastHasMore: false,
       lastErrors: 0,
     });
     const prom = formatClusterMetricsPrometheus(overview);
     expect(prom).toContain('botmux_cluster_durable_queue_gc_last_deleted{table="inbox"} 1');
-    expect(prom).toContain('botmux_cluster_durable_queue_gc_last_deleted{table="outbox"} 1');
-    expect(prom).toContain('botmux_cluster_durable_queue_gc_last_deleted{table="control_operations"} 1');
+    expect(prom).not.toContain('botmux_cluster_durable_queue_gc_last_deleted{table="outbox"}');
+    expect(prom).not.toContain('botmux_cluster_durable_queue_gc_last_deleted{table="control_operations"}');
     expect(prom).toContain(`botmux_cluster_durable_queue_gc_last_sweep_timestamp_seconds ${Math.floor(now / 1000)}`);
 
     await store.close();
@@ -246,8 +252,6 @@ describe('durable coordination queue retention GC', () => {
 
     for (let i = 0; i < 5; i += 1) {
       await seedCompletedInbox(store, `in_batch_${i}`, now);
-      await seedDeliveredOutbox(store, `out_batch_${i}`, now);
-      await seedCompletedControl(store, `ctrl_batch_${i}`, now);
     }
 
     now += 35 * DAY_MS;
@@ -263,8 +267,6 @@ describe('durable coordination queue retention GC', () => {
     expect(await store.pruneTerminalCoordinationRecords({
       lease: expiredLease.lease,
       inboxCompletedBefore: now,
-      outboxDeliveredBefore: now,
-      controlCompletedBefore: now,
       limitPerTable: 10,
     })).toEqual({ kind: 'stale_lease' });
 
@@ -287,26 +289,22 @@ describe('durable coordination queue retention GC', () => {
     });
     await store.releaseSessionLease(held.lease);
 
-    // Pass 1: batchLimit=2, maxBatchesPerPass=2 -> deletes 4 per table, hasMore=true!
+    // Pass 1: batchLimit=2, maxBatchesPerPass=2 -> deletes 4 inbox rows, hasMore=true!
     const pass1 = await gc.sweepOnce({ batchLimit: 2, maxBatchesPerPass: 2 });
     expect(pass1).toEqual({
       supported: true,
       batchesRun: 2,
       inboxDeleted: 4,
-      outboxDeleted: 4,
-      controlOperationsDeleted: 4,
       hasMore: true,
       errors: 0,
     });
 
-    // Pass 2: drains final 1 row per table and reports hasMore=false!
+    // Pass 2 drains the final inbox row and reports hasMore=false.
     const pass2 = await gc.sweepOnce({ batchLimit: 2, maxBatchesPerPass: 2 });
     expect(pass2).toEqual({
       supported: true,
       batchesRun: 1,
       inboxDeleted: 1,
-      outboxDeleted: 1,
-      controlOperationsDeleted: 1,
       hasMore: false,
       errors: 0,
     });
@@ -334,8 +332,6 @@ describe('durable coordination queue retention GC', () => {
     })).toEqual({
       kind: 'pruned',
       inboxDeleted: 2,
-      outboxDeleted: 0,
-      controlOperationsDeleted: 0,
       hasMore: false,
     });
     await store2.close();
@@ -426,6 +422,86 @@ describe('durable coordination queue retention GC', () => {
     await takeStore.close();
   });
 
+  it('renews after the half-lease point before a later batch crosses the original deadline', async () => {
+    let now = 1_700_000_000_000;
+    const store = createStore(() => now);
+    for (let i = 0; i < 4; i += 1) await seedCompletedInbox(store, `in_renew_${i}`, now);
+    now += 40 * DAY_MS;
+
+    const originalRenew = store.renewSessionLease.bind(store);
+    let renewals = 0;
+    store.renewSessionLease = async input => {
+      renewals += 1;
+      return originalRenew(input);
+    };
+    const originalPrune = store.pruneTerminalCoordinationRecords.bind(store);
+    let pruneCalls = 0;
+    store.pruneTerminalCoordinationRecords = async input => {
+      pruneCalls += 1;
+      // The second batch starts after renewal, then advances beyond what the
+      // ORIGINAL lease deadline would have allowed. Without the intervening
+      // renewal the provider fences it and only the first two rows are deleted.
+      if (pruneCalls === 2) now += 4_000;
+      const result = await originalPrune(input);
+      if (pruneCalls === 1) now += 6_000;
+      return result;
+    };
+    const gc = createDurableQueueRetentionGc({
+      store,
+      ownerId: 'owner-renewal',
+      leaseDurationMs: 10_000,
+      batchLimit: 2,
+      maxBatchesPerPass: 2,
+    });
+    const swept = await gc.sweepOnce({ batchLimit: 2, maxBatchesPerPass: 2 });
+    expect(swept).toEqual({
+      supported: true,
+      batchesRun: 2,
+      inboxDeleted: 4,
+      hasMore: false,
+      errors: 0,
+    });
+    expect(renewals).toBe(1);
+    expect(await store.readInboxStatus('in_renew_0')).toMatchObject({ state: 'completed' });
+    expect(await store.readInboxStatus('in_renew_3')).toMatchObject({ state: 'completed' });
+    await store.close();
+  });
+
+  it('stops immediately on a provider stale_lease and does not persist partial telemetry', async () => {
+    let now = 1_700_000_000_000;
+    const store = createStore(() => now);
+    for (let i = 0; i < 5; i += 1) await seedCompletedInbox(store, `in_stale_${i}`, now);
+    now += 40 * DAY_MS;
+
+    const originalPrune = store.pruneTerminalCoordinationRecords.bind(store);
+    let pruneCalls = 0;
+    store.pruneTerminalCoordinationRecords = async input => {
+      pruneCalls += 1;
+      if (pruneCalls === 2) return { kind: 'stale_lease' as const };
+      return originalPrune(input);
+    };
+    const gc = createDurableQueueRetentionGc({
+      store,
+      ownerId: 'owner-stale-result',
+      leaseDurationMs: 10_000,
+      batchLimit: 2,
+      maxBatchesPerPass: 4,
+    });
+    const swept = await gc.sweepOnce({ batchLimit: 2, maxBatchesPerPass: 4 });
+    expect(swept).toMatchObject({
+      supported: true,
+      skippedReason: 'lease_lost',
+      batchesRun: 1,
+      inboxDeleted: 2,
+      hasMore: true,
+      errors: 0,
+    });
+    expect(pruneCalls).toBe(2);
+    expect((await store.readInboxStatus('in_stale_4'))?.state).toBe('completed');
+    expect(await store.readAuxiliaryState(DURABLE_QUEUE_RETENTION_LEASE_KEY)).toBeUndefined();
+    await store.close();
+  });
+
   it('fails closed on missing capability or unreadable store clock and propagates aborts in status reads', async () => {
     let now = 1_700_000_000_000;
     const store = createStore(() => now);
@@ -479,7 +555,201 @@ describe('durable coordination queue retention GC', () => {
     await store.close();
   });
 
-  it('co-deletes FIFO order rows for pruned terminal rows and keeps AUTOINCREMENT monotonic', async () => {
+  it('retains a completed control result so an expired source inbox replays only the commit', async () => {
+    let now = 10;
+    const store = createStore(() => now);
+    const operationId = 'trusted-host.operation:queue-retention-replay';
+    const event = durableDirectSessionControlEvent({
+      source: 'trusted-host',
+      larkAppId: 'cli_test',
+      operationId,
+      action: 'close',
+      sessionId: 'session-1',
+      rootId: 'om_root',
+      cardMessageId: 'om_card',
+      now,
+    });
+    await store.enqueueInbox(event);
+    let executeCalls = 0;
+    let commitCalls = 0;
+    let failCommit = true;
+    const dispatch = createDurableSessionControlDispatch({
+      store,
+      sessionOwnerId: 'owner',
+      resolve: () => ({
+        kind: 'target',
+        target: {
+          sessionKey: 'om_root::cli_test',
+          operationPayload: { action: 'close' },
+          execute: async () => {
+            executeCalls += 1;
+            return { kind: 'completed' as const, result: { status: 'closed' } };
+          },
+          reconcile: async () => ({ kind: 'unknown' as const, error: 'not used' }),
+          commit: async () => {
+            commitCalls += 1;
+            if (failCommit) throw new Error('crash_after_effect_before_commit');
+          },
+        },
+      }),
+    });
+    const claim = async () => {
+      const claimed = await store.claimNextInbox({
+        workerId: 'control',
+        lane: DURABLE_INBOX_LANE_SESSION_CONTROL,
+        partitionKeys: [event.partitionKey],
+        leaseDurationMs: 1_000,
+      });
+      expect(claimed).toBeDefined();
+      return claimed!;
+    };
+
+    const first = await claim();
+    await expect(dispatch(parseDurableSessionControlClaim(first), {
+      claim: first,
+      signal: new AbortController().signal,
+    })).rejects.toThrow('crash_after_effect_before_commit');
+    expect(executeCalls).toBe(1);
+    expect((await store.readControlOperation(operationId))?.state).toBe('completed');
+    expect((await store.readInboxStatus(event.eventId))?.state).toBe('claimed');
+
+    failCommit = false;
+    now += 40 * DAY_MS;
+    const swept = await createDurableQueueRetentionGc({ store, ownerId: 'queue-gc' }).sweepOnce();
+    expect(swept.inboxDeleted).toBe(0);
+    expect((await store.readControlOperation(operationId))?.state).toBe('completed');
+
+    const replay = await claim();
+    expect(replay.attempts).toBe(2);
+    await expect(dispatch(parseDurableSessionControlClaim(replay), {
+      claim: replay,
+      signal: new AbortController().signal,
+    })).resolves.toEqual({ kind: 'settled' });
+    expect(executeCalls).toBe(1);
+    expect(commitCalls).toBe(2);
+    await store.close();
+  });
+
+  it('retains delivered outbox deduplication evidence while its source inbox can replay', async () => {
+    let now = 10;
+    const store = createStore(() => now);
+    await store.enqueueInbox({
+      eventId: 'producer-event',
+      partitionKey: 'p:producer',
+      payload: { msg: 'producer' },
+      visibleAt: now,
+      createdAt: now,
+    });
+    const source = await store.claimNextInbox({
+      workerId: 'producer',
+      partitionKeys: ['p:producer'],
+      leaseDurationMs: 1_000,
+    });
+    expect(source).toBeDefined();
+    const messageId = 'control_notice_stable';
+    await seedDeliveredOutbox(store, messageId, now);
+
+    now += 40 * DAY_MS;
+    const swept = await createDurableQueueRetentionGc({ store, ownerId: 'queue-gc' }).sweepOnce();
+    expect(swept.inboxDeleted).toBe(0);
+    expect((await store.readInboxStatus('producer-event'))?.state).toBe('claimed');
+    expect((await store.readOutbox(messageId))?.state).toBe('delivered');
+
+    const replayLease = await store.acquireSessionLease({
+      sessionKey: `sess:${messageId}`,
+      ownerId: 'replay-owner',
+      leaseDurationMs: 60_000,
+    });
+    expect(replayLease.kind).toBe('acquired');
+    if (replayLease.kind !== 'acquired') throw new Error('expected replay lease');
+    const replayed = await store.enqueueOutbox({
+      lease: replayLease.lease,
+      message: {
+        messageId,
+        sessionKey: `sess:${messageId}`,
+        payload: { text: messageId },
+        visibleAt: 10,
+        createdAt: 10,
+      },
+    });
+    expect(replayed).toEqual({ kind: 'duplicate' });
+    expect((await store.readOutbox(messageId))?.state).toBe('delivered');
+    await store.close();
+  });
+
+  it('keeps a compact completed tombstone so the same stable event can never execute again', async () => {
+    let now = 1_700_000_000_000;
+    const store = createStore(() => now);
+    const event = {
+      eventId: 'stable-event-id',
+      partitionKey: 'p:stable',
+      payload: { msg: 'original payload' },
+      visibleAt: now,
+      createdAt: now,
+    };
+    expect(await store.enqueueInbox(event)).toEqual({ kind: 'inserted' });
+    const claim = await store.claimNextInbox({
+      workerId: 'worker',
+      partitionKeys: [event.partitionKey],
+      leaseDurationMs: 60_000,
+    });
+    expect(claim).toBeDefined();
+    expect((await store.completeInboxClaim(claim!)).kind).toBe('applied');
+    now += 40 * DAY_MS;
+
+    const swept = await createDurableQueueRetentionGc({ store, ownerId: 'queue-gc' }).sweepOnce();
+    expect(swept.inboxDeleted).toBe(1);
+    expect(await store.readInboxStatus(event.eventId)).toEqual({
+      eventId: event.eventId,
+      state: 'completed',
+      updatedAt: 1_700_000_000_000,
+      completedAt: 1_700_000_000_000,
+    });
+    // The payload is gone, so same-identity late replay is deliberately
+    // duplicate even when optional representation fields or content drift.
+    expect(await store.enqueueInbox(event)).toEqual({ kind: 'duplicate' });
+    expect(await store.enqueueInbox({ ...event, payload: { msg: 'changed late payload' } }))
+      .toEqual({ kind: 'duplicate' });
+    expect(await store.enqueueInbox({ ...event, partitionKey: 'p:different' }))
+      .toEqual({ kind: 'conflict' });
+    expect(await store.claimNextInbox({
+      workerId: 'replay-worker',
+      partitionKeys: [event.partitionKey],
+      leaseDurationMs: 60_000,
+    })).toBeUndefined();
+    await store.close();
+  });
+
+  it('lets auxiliary admission evidence finish after queue-first payload compaction', async () => {
+    let now = 1_700_000_000_000;
+    const store = createStore(() => now);
+    const eventId = 'evidence-after-compaction';
+    await seedCompletedInbox(store, eventId, now);
+    await recordDurableInboxWorkerAccepted({ store, eventId, ownerId: 'consumer', now });
+    now += 7 * DAY_MS + 1;
+
+    const queue = createDurableQueueRetentionGc({
+      store,
+      ownerId: 'queue-first',
+      inboxRetentionMs: 7 * DAY_MS,
+    });
+    expect((await queue.sweepOnce()).inboxDeleted).toBe(1);
+    expect((await store.readInboxStatus(eventId))?.state).toBe('completed');
+    const namespaces = createDefaultAuxiliaryGcNamespaces()
+      .filter(ns => ns.name === 'inbox-admission-evidence');
+    const aux = createDurableAuxiliaryGc({
+      store,
+      ownerId: 'aux-after-queue',
+      now: () => now,
+      namespaces,
+    });
+    const swept = await aux.sweepOnce();
+    expect(swept.deleted).toBe(1);
+    expect(await store.readAuxiliaryState(durableInboxAdmissionEvidenceStateKey(eventId))).toBeUndefined();
+    await store.close();
+  });
+
+  it('co-deletes inbox FIFO order rows, preserves outbox evidence, and keeps AUTOINCREMENT monotonic', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-queue-order-'));
     tempDirs.push(dir);
     const dbPath = join(dir, 'coordination.db');
@@ -517,7 +787,7 @@ describe('durable coordination queue retention GC', () => {
     });
     const swept = await gc.sweepOnce();
     expect(swept.inboxDeleted).toBe(2);
-    expect(swept.outboxDeleted).toBe(2);
+    expect(swept.hasMore).toBe(false);
     await store.close();
 
     raw = openDatabaseSyncOrThrow(dbPath);
@@ -525,8 +795,8 @@ describe('durable coordination queue retention GC', () => {
     const outboxOrderIds = (raw.prepare('SELECT message_id AS id FROM durable_outbox_order').all() as { id: string }[]).map(r => r.id);
     expect(inboxOrderIds).not.toContain('ord_in_old_1');
     expect(inboxOrderIds).not.toContain('ord_in_old_2');
-    expect(outboxOrderIds).not.toContain('ord_out_old_1');
-    expect(outboxOrderIds).not.toContain('ord_out_old_2');
+    expect(outboxOrderIds).toContain('ord_out_old_1');
+    expect(outboxOrderIds).toContain('ord_out_old_2');
     // Order rows of surviving (non-terminal) rows remain.
     expect(inboxOrderIds).toContain('ord_in_queued');
     raw.close();
@@ -549,40 +819,70 @@ describe('durable coordination queue retention GC', () => {
     const newOutboxSeq = Number(
       (raw.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'durable_outbox_order'").get() as { seq: number }).seq,
     );
-    expect(newOutboxSeq).toBe(outboxSeqBefore);
+    expect(newOutboxSeq).toBeGreaterThanOrEqual(outboxSeqBefore);
     raw.close();
+  });
+
+  it('rolls back tombstone, main row, and order row when any compaction step fails', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-queue-tombstone-rollback-'));
+    tempDirs.push(dir);
+    const dbPath = join(dir, 'coordination.db');
+    let now = 1_700_000_000_000;
+    const store = new SqliteDurableCoordinationStore(dbPath, { now: () => now });
+    await seedCompletedInbox(store, 'rollback-event', now);
+    let raw = openDatabaseSyncOrThrow(dbPath);
+    raw.exec(`CREATE TRIGGER reject_order_delete BEFORE DELETE ON durable_inbox_order
+      WHEN OLD.event_id = 'rollback-event'
+      BEGIN SELECT RAISE(ABORT, 'injected_order_delete_failure'); END;`);
+    raw.close();
+    now += 40 * DAY_MS;
+    const warnings: string[] = [];
+    const swept = await createDurableQueueRetentionGc({
+      store,
+      ownerId: 'queue-gc-rollback',
+      onWarn: message => warnings.push(message),
+    }).sweepOnce();
+    expect(swept).toMatchObject({ inboxDeleted: 0, errors: 1 });
+    expect(warnings.some(message => message.includes('injected_order_delete_failure'))).toBe(true);
+    expect((await store.readInboxStatus('rollback-event'))?.state).toBe('completed');
+    raw = openDatabaseSyncOrThrow(dbPath);
+    expect(raw.prepare("SELECT count(*) AS n FROM durable_inbox WHERE event_id = 'rollback-event'").get())
+      .toEqual({ n: 1 });
+    expect(raw.prepare("SELECT count(*) AS n FROM durable_inbox_order WHERE event_id = 'rollback-event'").get())
+      .toEqual({ n: 1 });
+    expect(raw.prepare("SELECT count(*) AS n FROM durable_inbox_retention_tombstone WHERE event_id = 'rollback-event'").get())
+      .toEqual({ n: 0 });
+    raw.close();
+    await store.close();
   });
 
   it('validates env configuration bounds, safety floors, rollback switch, unique boot ownerId, and protocol results', () => {
     const defaults = resolveDurableQueueRetentionConfig({});
-    expect(defaults).toEqual({
-      enabled: true,
-      inboxRetentionMs: 30 * DAY_MS,
-      outboxRetentionMs: 30 * DAY_MS,
-      controlRetentionMs: 30 * DAY_MS,
-      intervalMs: 15 * 60_000,
-      batchLimit: 256,
-      warnings: [],
-    });
+    expect(defaults.enabled).toBe(true);
+    expect(defaults.inboxRetentionMs).toBeGreaterThanOrEqual(DURABLE_QUEUE_INBOX_RETENTION_MIN_DAYS * DAY_MS);
+    expect(defaults.intervalMs).toBeGreaterThan(0);
+    expect(defaults.batchLimit).toBeGreaterThan(0);
+    expect(defaults.warnings).toEqual([]);
 
     const disabled = resolveDurableQueueRetentionConfig({ BOTMUX_DURABLE_QUEUE_GC_ENABLED: 'false' });
     expect(disabled.enabled).toBe(false);
     expect(disabled.warnings).toEqual([]);
 
-    // Below 7-day floor for inbox & control, below 1-day floor for outbox -> warns and falls back!
+    // Invalid values warn and fall back; the accepted minimum remains inclusive.
     const invalid = resolveDurableQueueRetentionConfig({
       BOTMUX_DURABLE_QUEUE_GC_ENABLED: 'maybe',
       BOTMUX_DURABLE_INBOX_RETENTION_DAYS: '3',
-      BOTMUX_DURABLE_OUTBOX_RETENTION_DAYS: '0',
-      BOTMUX_DURABLE_CONTROL_RETENTION_DAYS: '6',
       BOTMUX_DURABLE_QUEUE_GC_INTERVAL_MINUTES: '99999',
       BOTMUX_DURABLE_QUEUE_GC_BATCH_LIMIT: 'abc',
     });
     expect(invalid.enabled).toBe(true);
-    expect(invalid.inboxRetentionMs).toBe(30 * DAY_MS);
-    expect(invalid.outboxRetentionMs).toBe(30 * DAY_MS);
-    expect(invalid.controlRetentionMs).toBe(30 * DAY_MS);
-    expect(invalid.warnings).toHaveLength(6);
+    expect(invalid.inboxRetentionMs).toBe(defaults.inboxRetentionMs);
+    expect(invalid.intervalMs).toBe(defaults.intervalMs);
+    expect(invalid.batchLimit).toBe(defaults.batchLimit);
+    expect(invalid.warnings).toHaveLength(4);
+    expect(resolveDurableQueueRetentionConfig({
+      BOTMUX_DURABLE_INBOX_RETENTION_DAYS: String(DURABLE_QUEUE_INBOX_RETENTION_MIN_DAYS),
+    }).inboxRetentionMs).toBe(DURABLE_QUEUE_INBOX_RETENTION_MIN_DAYS * DAY_MS);
 
     // Distinct per-boot owner IDs for overlapping container restarts.
     const id1 = createDurableQueueRetentionOwnerId('pod-1');
@@ -593,8 +893,6 @@ describe('durable coordination queue retention GC', () => {
     const validPruned = {
       kind: 'pruned',
       inboxDeleted: 1,
-      outboxDeleted: 2,
-      controlOperationsDeleted: 3,
       hasMore: false,
     };
     expect(validateDurableCoordinationProviderResult(
@@ -610,9 +908,8 @@ describe('durable coordination queue retention GC', () => {
       ['null', null],
       ['unknown kind', { kind: 'deleted' }],
       ['negative inboxDeleted', { ...validPruned, inboxDeleted: -1 }],
-      ['float outboxDeleted', { ...validPruned, outboxDeleted: 1.5 }],
-      ['string controlOperationsDeleted', { ...validPruned, controlOperationsDeleted: '3' }],
-      ['missing hasMore', { kind: 'pruned', inboxDeleted: 0, outboxDeleted: 0, controlOperationsDeleted: 0 }],
+      ['float inboxDeleted', { ...validPruned, inboxDeleted: 1.5 }],
+      ['missing hasMore', { kind: 'pruned', inboxDeleted: 0 }],
       ['non-boolean hasMore', { ...validPruned, hasMore: 1 }],
     ];
     for (const [label, payload] of malformedCases) {

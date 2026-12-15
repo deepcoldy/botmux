@@ -1965,24 +1965,12 @@ export function formatClusterMetricsPrometheus(
       'gauge',
       [{ labels: {}, value: q.alertLevel === 'critical' ? 2 : q.alertLevel === 'warning' ? 1 : 0 }],
     );
-    if (q.retentionGc?.lastInboxDeleted !== undefined
-        || q.retentionGc?.lastOutboxDeleted !== undefined
-        || q.retentionGc?.lastControlOperationsDeleted !== undefined) {
+    if (q.retentionGc?.lastInboxDeleted !== undefined) {
       pushMetric(
         'botmux_cluster_durable_queue_gc_last_deleted',
-        'Terminal rows deleted in the most recent durable queue retention GC pass by table.',
+        'Completed inbox rows deleted in the most recent durable queue retention GC pass.',
         'gauge',
-        [
-          ...(q.retentionGc.lastInboxDeleted !== undefined
-            ? [{ labels: { table: 'inbox' }, value: q.retentionGc.lastInboxDeleted }]
-            : []),
-          ...(q.retentionGc.lastOutboxDeleted !== undefined
-            ? [{ labels: { table: 'outbox' }, value: q.retentionGc.lastOutboxDeleted }]
-            : []),
-          ...(q.retentionGc.lastControlOperationsDeleted !== undefined
-            ? [{ labels: { table: 'control_operations' }, value: q.retentionGc.lastControlOperationsDeleted }]
-            : []),
-        ],
+        [{ labels: { table: 'inbox' }, value: q.retentionGc.lastInboxDeleted }],
       );
     }
     if (q.retentionGc?.lastSweepAt !== undefined) {

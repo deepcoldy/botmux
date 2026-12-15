@@ -656,11 +656,7 @@ export interface PruneTerminalCoordinationRecordsInput {
   lease: SessionLease;
   /** Delete `durable_inbox` rows in `completed` state whose `completed_at` and `updated_at` are `<= cutoff`. */
   inboxCompletedBefore?: number;
-  /** Delete `durable_outbox` rows in `delivered` state whose `updated_at` is `<= cutoff`. */
-  outboxDeliveredBefore?: number;
-  /** Delete `durable_control_operations` rows in `completed` state whose `updated_at` is `<= cutoff`. */
-  controlCompletedBefore?: number;
-  /** Bounded maximum deletions per table per call (1..5000). */
+  /** Bounded maximum candidate deletions per call (1..5000). */
   limitPerTable: number;
 }
 
@@ -668,8 +664,6 @@ export type PruneTerminalCoordinationRecordsResult =
   | {
       kind: 'pruned';
       inboxDeleted: number;
-      outboxDeleted: number;
-      controlOperationsDeleted: number;
       hasMore: boolean;
     }
   | { kind: 'stale_lease' };
@@ -688,10 +682,19 @@ export interface DurableCoordinationStore
    */
   readCoordinationQueueStats?(): Promise<DurableCoordinationQueueStats>;
   /**
-   * Optional lease-fenced bounded retention compaction for terminal rows in
-   * `durable_inbox` (`completed` + order row), `durable_outbox` (`delivered` +
-   * order row), and `durable_control_operations` (`completed`). Negotiated via
-   * external provider `hello.capabilities`.
+   * Optional lease-fenced bounded retention compaction for completed rows in
+   * `durable_inbox` (plus their order rows). Negotiated via external provider
+   * `hello.capabilities`.
+   *
+   * Implementations MUST atomically retain compact permanent event-ID seen /
+   * tombstone evidence when removing a payload row. A later enqueue of that
+   * event ID must never return `inserted`; when `readInboxStatus` is supported,
+   * the compacted event remains `completed` so auxiliary evidence GC can finish.
+   * Payloads may be dropped, but stable event identity cannot be reused.
+   *
+   * Delivered outbox and completed control rows are intentionally excluded:
+   * they remain authoritative idempotency/recovery evidence while any source
+   * inbox producer can still replay.
    */
   pruneTerminalCoordinationRecords?(
     input: PruneTerminalCoordinationRecordsInput,

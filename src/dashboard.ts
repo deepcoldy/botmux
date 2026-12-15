@@ -1376,8 +1376,6 @@ const queueRetentionRuntime = dashboardCoordinationRuntime?.mode === 'primary' &
       store: dashboardCoordinationRuntime.store,
       ownerId: createDurableQueueRetentionOwnerId(replicaPoolConfig.replicaId),
       inboxRetentionMs: queueRetentionConfig.inboxRetentionMs,
-      outboxRetentionMs: queueRetentionConfig.outboxRetentionMs,
-      controlRetentionMs: queueRetentionConfig.controlRetentionMs,
       intervalMs: queueRetentionConfig.intervalMs,
       batchLimit: queueRetentionConfig.batchLimit,
       onWarn: message => logger.warn(`[queue-retention] ${message}`),

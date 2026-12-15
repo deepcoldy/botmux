@@ -400,16 +400,12 @@ describe('external durable coordination provider', () => {
       .resolves.toEqual({
         kind: 'pruned',
         inboxDeleted: 3,
-        outboxDeleted: 5,
-        controlOperationsDeleted: 2,
         hasMore: true,
       });
-    await expect(modern.pruneTerminalCoordinationRecords!({ lease, outboxDeliveredBefore: 100, limitPerTable: 10 }))
+    await expect(modern.pruneTerminalCoordinationRecords!({ lease, inboxCompletedBefore: 100, limitPerTable: 10 }))
       .resolves.toEqual({
         kind: 'pruned',
         inboxDeleted: 3,
-        outboxDeleted: 5,
-        controlOperationsDeleted: 2,
         hasMore: false,
       });
     await modern.close();

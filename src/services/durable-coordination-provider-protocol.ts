@@ -459,8 +459,6 @@ export function validateDurableCoordinationProviderResult(
       const item = oneOfKinds(value, ['pruned', 'stale_lease']);
       valid = !!item && (item.kind === 'stale_lease'
         || (integer(item.inboxDeleted)
-          && integer(item.outboxDeleted)
-          && integer(item.controlOperationsDeleted)
           && typeof item.hasMore === 'boolean'));
       break;
     }

@@ -182,8 +182,6 @@ lines.on('line', line => {
         : {
             kind: 'pruned',
             inboxDeleted: 3,
-            outboxDeleted: 5,
-            controlOperationsDeleted: 2,
             hasMore: limit === 2,
           },
     });
