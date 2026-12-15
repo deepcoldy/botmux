@@ -149,11 +149,15 @@ export function projectOverallProgress(project: ProjectGroupState): number {
   return Math.round(total / visible.length);
 }
 
+export const PROJECT_TITLE_MAX_LENGTH = 80;
 const TASK_TITLE_MARKER_RE = /\s*\[task:[a-f0-9]{32}\]\s*$/i;
 
-/** The title as shown in the group: without the trailing `[task:<32 hex>]` id
- *  some coordinators append. The stored title keeps it. */
+/** 仅对群内展示隐藏任务标记。只有达到存储上限时，尾部未闭合的编号才可能由截断产生。 */
 export function projectTitleWithoutTaskMarker(title: string): string {
+  if (title.length === PROJECT_TITLE_MAX_LENGTH) {
+    const fragment = /\[task:[a-f0-9]{1,32}$/i.exec(title);
+    if (fragment) return title.slice(0, fragment.index).trim();
+  }
   return title.replace(TASK_TITLE_MARKER_RE, '').trim();
 }
 
