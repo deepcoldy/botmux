@@ -17,6 +17,7 @@ import { extractLarkBusinessCode, LARK_CODE_APP_SCOPE_MISSING, LARK_CODE_CHAT_RA
   LARK_CODE_FREQUENCY_LIMITED, LARK_CODE_USER_OUT_OF_AVAILABILITY, LARK_CODE_USER_SCOPE_MISSING,
   LARK_CODE_BOT_NOT_IN_CHAT, structuredLarkCode } from '../../im/lark/lark-errors.js';
 import { sendUserMessage, updateMessage } from '../../im/lark/client.js';
+import { syncHostedOAuthTransport } from '../../im/lark/hosted/hosted-oauth-client.js';
 import { localeForBot } from '../../i18n/index.js';
 import { buildOncallImprovementCard, buildOncallImprovementStartedCard, buildOncallImprovementFailureCard, buildOncallImprovementEmptyCard, buildSkillPublicationCard, ONCALL_IMPROVEMENT_PAIR_ACTION } from '../../im/lark/oncall-improvement-card.js';
 import { generateAuthUrl, handleCallbackUrlDetailed, isCallbackUrl, resolveUserTokenWithScopes } from '../../utils/user-token.js';
@@ -993,6 +994,10 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     const scopes = authorizationScopes(settings, bot.ownerGroupFollow);
     if (auth.readiness.source === 'local') {
       const brand = normalizeBrand(bot.brand);
+      // Reconcile the hosted proxy transport before minting the direct OAuth
+      // URL: generateAuthUrl requires it for a hosted app and this retries a
+      // transport that was unavailable at startup.
+      syncHostedOAuthTransport(bot);
       return { readiness: auth.readiness, diagnostics, canAuthorize,
         authUrl: generateAuthUrl(appId, bot.larkAppSecret, brand, scopes, owner, bot.openApiBaseUrl,
           bot.clientAssertion, { includeDefaultScopes: false }).authUrl };

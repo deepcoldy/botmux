@@ -15,7 +15,7 @@ import {
   type CredentialRequestReplyAnchor,
   type CredentialRequestResult,
 } from '../platform/credential-request-client.js';
-import { withHardTimeout } from '../platform/credential-grant-client.js';
+import { withHardTimeout, type HostedTurnGrantSource } from '../platform/credential-grant-client.js';
 import { TRIGGER_USER_AUTH_TOOLS, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { logger } from '../utils/logger.js';
 import { capabilityOfTool, policyFromConfig } from './identity-policy.js';
@@ -66,6 +66,14 @@ export interface PlatformAuthorizationRequestArgs {
   scopes?: readonly string[];
   /** Request only the tools this caller needs. */
   tools?: readonly TriggerUserAuthTool[];
+  /**
+   * Explicit hosted turn material resolved from the current inbound message's
+   * ALS-carried source for commands that run before dispatch binding (`/login`
+   * in a fresh topic/DM). `undefined` keeps the ordinary bound-turn lookup;
+   * `null` means a hosted bot but no valid matching ingress source, which must
+   * fail closed. The material itself is already app/message/digest validated.
+   */
+  hostedTurn?: HostedTurnGrantSource | null;
   /** Check this caller before reusing an answer and again after resolving the
    * person, before sending a card. */
   stillAllowed?: () => boolean;
@@ -156,7 +164,12 @@ export async function askPlatformToAuthorize(
     const tools = platformTools(args.botConfig).filter(tool => !args.tools || args.tools.includes(tool));
     if (!tools.length) return { kind: 'unavailable' };
     const scopes = tools.includes('lark-cli') ? [...new Set(args.scopes ?? [])].sort() : [];
-    const hostedSource = hostedTurnGrantSourceFor(args.botConfig, args.sessionId, args.turnId);
+    // Sessionless/intercepted commands supply material resolved directly from
+    // the current inbound ingress ref; every other caller keeps the strict
+    // dispatch-binding gate (resolveTurn never auto-claims an unbound capture).
+    const hostedSource = args.hostedTurn === undefined
+      ? hostedTurnGrantSourceFor(args.botConfig, args.sessionId, args.turnId)
+      : args.hostedTurn;
     if (hostedSource === null) return unavailable('hosted turn source unavailable');
     const key = JSON.stringify([args.botConfig.larkAppId, who, tools, scopes, hostedSource?.turnGrantId ?? null]);
     const now = d.now();
