@@ -1,3 +1,5 @@
+import { detectModelsViaExec } from './model-catalog-json.js';
+import { parseDshModels } from '../../dsh-runner-config.js';
 import { mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -121,5 +123,14 @@ export function createDshAdapter(pathOverride?: string): CliAdapter {
     injectsSessionContext: true,
     altScreen: false,
     modelChoices: CLI_MODEL_CHOICES['dsh'],
+    detectModels(options) {
+      const env = options?.env ?? process.env;
+      const home = env.DSH_HOME?.trim() || (env.HOME && join(env.HOME, '.dsh'));
+      if (!home) return Promise.resolve(null);
+      const profile = options?.dshProfile?.trim() || 'botmux';
+      // Only expose IDs. The composed profile may also contain credentials.
+      return detectModelsViaExec(rawDshBin, ['--profile', profile, '--dump-config'],
+        stdout => parseDshModels(stdout, home), env);
+    },
   };
 }

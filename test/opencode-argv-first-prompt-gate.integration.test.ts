@@ -151,7 +151,7 @@ setInterval(() => {
 `;
 
 describe('OpenCode argv-baked first prompt start gate', () => {
-  it('holds the cold-start false idle and the submit warning until the --prompt user row lands', async () => {
+  it.each([1, undefined])('recovers the stored --prompt reply with dispatchAttempt=%s', async dispatchAttempt => {
     const root = mkdtempSync(join(tmpdir(), 'opencode-argv-gate-'));
     tempDirs.add(root);
     const dataDir = join(root, 'session');
@@ -202,7 +202,7 @@ describe('OpenCode argv-baked first prompt start gate', () => {
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
       turnId: 'om_turn',
-      dispatchAttempt: 1,
+      dispatchAttempt,
       cliVersion: '1.19.3',
     } satisfies DaemonToWorker);
 
@@ -210,18 +210,20 @@ describe('OpenCode argv-baked first prompt start gate', () => {
     await waitForLog(logs, child, 'Spawning fresh CLI', BOOT_TIMEOUT_MS);
     writeFileSync(phaseFile, 'startup');
 
-    // The startup-window quiescence idle must be caught by the start gate.
-    await waitForLog(logs, child, 'Argv-baked first prompt has not visibly started', 25_000);
+    if (dispatchAttempt !== undefined) {
+      // The startup-window quiescence idle must be caught by the start gate.
+      await waitForLog(logs, child, 'Argv-baked first prompt has not visibly started', 25_000);
 
-    // Across several fast deferred rechecks the worker must NOT settle the turn
-    // or emit the false submit_unconfirmed terminal while the row is absent.
-    await delay(1_200);
-    expect(messages.some((m) => m.type === 'prompt_ready'), JSON.stringify(messages)).toBe(false);
-    expect(
-      messages.some((m) => m.type === 'turn_terminal' && (m as { errorCode?: string }).errorCode === 'submit_unconfirmed'),
-      JSON.stringify(messages),
-    ).toBe(false);
-    expect(logs.join('').includes('Deferred recheck still missing — notifying user')).toBe(false);
+      // Across several fast deferred rechecks the worker must NOT settle the turn
+      // or emit the false submit_unconfirmed terminal while the row is absent.
+      await delay(1_200);
+      expect(messages.some((m) => m.type === 'prompt_ready'), JSON.stringify(messages)).toBe(false);
+      expect(
+        messages.some((m) => m.type === 'turn_terminal' && (m as { errorCode?: string }).errorCode === 'submit_unconfirmed'),
+        JSON.stringify(messages),
+      ).toBe(false);
+      expect(logs.join('').includes('Deferred recheck still missing — notifying user')).toBe(false);
+    }
 
     // OpenCode finally consumes --prompt: the user row + session exist, and the
     // TUI redraws into the running frame.
@@ -238,6 +240,19 @@ describe('OpenCode argv-baked first prompt start gate', () => {
     }
     expect(messages.some((m) => m.type === 'prompt_ready'), JSON.stringify(messages)).toBe(true);
     await waitForLog(logs, child, 'Argv-baked first prompt completed', EVENT_TIMEOUT_MS);
+    // No further PTY output. The database alone must deliver the response.
+    const db = openDatabaseSyncNow(dbPath)!;
+    try {
+      const now = Date.now();
+      db.prepare('INSERT INTO message VALUES (?, ?, ?, ?)').run('msg-2', 'ses_test_opencode_1', now,
+        JSON.stringify({ role: 'assistant', parentID: 'msg-1', time: { completed: now }, finish: 'stop' }));
+      db.prepare('INSERT INTO part VALUES (?, ?, ?, ?, ?)').run('part-2', 'msg-2', 'ses_test_opencode_1', now,
+        JSON.stringify({ type: 'text', text: 'stored reply' }));
+    } finally {
+      db.close();
+    }
+    await expect.poll(() => messages.filter(m => m.type === 'final_output'), { timeout: 8_000 })
+      .toMatchObject([{ turnId: 'om_turn', content: 'stored reply' }]);
 
     // The confirmation chain must have found the row and cancelled silently
     // (no user-facing terminal for this attempt).

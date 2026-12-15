@@ -103,7 +103,7 @@ describe('supportsTranscriptReplyDelivery', () => {
     ['cursor', true],
     ['atomcode', true],
     ['codex-app', false],
-    ['opencode', false],
+    ['opencode', true],
     [undefined, false],
     ['', false],
   ];
@@ -194,7 +194,7 @@ describe('effectiveReplyDelivery', () => {
     expect(effectiveReplyDelivery('app_a', 'atomcode')).toBe('transcript');
   });
 
-  it('未配置 + 不支持自动转发的 CLI → send（antigravity / opencode / relay / codex-app）', () => {
+  it('未配置时默认 → send（antigravity / opencode / relay / codex-app）', () => {
     for (const cliId of ['antigravity', 'opencode', 'relay', 'codex-app']) {
       expect(effectiveReplyDelivery('app_a', cliId)).toBe('send');
     }
@@ -305,7 +305,7 @@ describe('effectiveReplyDelivery', () => {
     }
     // 其余转写 CLI 按真实 HOME 找文件，读不到 overlay 里的写入：scratch 下回落 send。
     // 除 hermes 外，这些适配器也声明了 oncall 的宿主状态目录 bind。
-    for (const cliId of ['grok', 'pi', 'oh-my-pi', 'ebsd', 'coco', 'mtr', 'cursor', 'doubao', 'opencode2']) {
+    for (const cliId of ['grok', 'pi', 'oh-my-pi', 'ebsd', 'coco', 'mtr', 'cursor', 'doubao', 'opencode', 'opencode2']) {
       expect(supportsTranscriptReplyDeliveryForBot(cliId, { sandbox: 'scratch' })).toBe(false);
       expect(supportsTranscriptReplyDeliveryForBot(cliId, { sandbox: 'oncall' })).toBe(true);
       expect(supportsTranscriptReplyDeliveryForBot(cliId)).toBe(true);

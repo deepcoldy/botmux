@@ -156,7 +156,7 @@ export function supportsTranscriptReplyDeliveryForBot(
  * into the sandbox's private tmpfs. An allowlist makes a newly added transcript
  * CLI without host-state mounts fall back to `send` by default. */
 export const ONCALL_HOST_VIEW_TRANSCRIPT_CLI_IDS: ReadonlySet<string> = new Set([
-  'claude-code', 'atomcode', 'codex', 'traex', 'coco', 'mtr', 'pi', 'oh-my-pi', 'ebsd', 'grok', 'cursor', 'doubao', 'nca', 'codebuddy', 'qodercli', 'opencode2',
+  'claude-code', 'atomcode', 'codex', 'traex', 'coco', 'mtr', 'pi', 'oh-my-pi', 'ebsd', 'grok', 'cursor', 'doubao', 'nca', 'codebuddy', 'qodercli', 'opencode', 'opencode2',
 ]);
 
 /** Zero-injection has one extra transcript-capable CLI: antigravity only
