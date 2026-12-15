@@ -9,6 +9,8 @@ import {
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { procStatFieldsAfterComm } from '../utils/proc-stat.js';
+import { darwinReadParentPid } from '../utils/darwin-libproc.js';
+import { logger } from '../utils/logger.js';
 import type { TrustedCaller } from '../types.js';
 import type { LinkRefMode } from '../services/link-ref-types.js';
 
@@ -108,16 +110,27 @@ function readParentPid(pid: number): number | undefined {
       return Number.isSafeInteger(parent) && parent > 0 ? parent : undefined;
     } catch { return undefined; }
   }
+  if (process.platform === 'darwin') {
+    const parent = darwinReadParentPid(pid, { allowNodeBridge: false });
+    if (parent !== undefined) return parent;
+  }
   const ps = systemPsBin();
-  if (!ps) return undefined;
-  try {
-    const out = execFileSync(ps, ['-o', 'ppid=', '-p', String(pid)], {
-      encoding: 'utf-8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'],
-      env: { PATH: '/usr/bin:/bin', LANG: 'C' },
-    }).trim();
-    const parent = Number(out);
-    return Number.isSafeInteger(parent) && parent > 0 ? parent : undefined;
-  } catch { return undefined; }
+  if (ps) {
+    try {
+      const out = execFileSync(ps, ['-o', 'ppid=', '-p', String(pid)], {
+        encoding: 'utf-8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'],
+        env: { PATH: '/usr/bin:/bin', LANG: 'C' },
+      }).trim();
+      const parent = Number(out);
+      if (Number.isSafeInteger(parent) && parent > 0) return parent;
+    } catch {
+      // Fall through to Darwin libproc bridge when setuid /bin/ps fails (e.g. sandbox-exec EPERM).
+    }
+  }
+  if (process.platform === 'darwin') {
+    return darwinReadParentPid(pid, { allowNodeBridge: true });
+  }
+  return undefined;
 }
 
 function parseDispatchAttempt(value: unknown): number | undefined {
@@ -412,7 +425,14 @@ function isTrustworthyAncestorMarker(
   marker: IdentityBoundSessionMarker,
   envSessionId: string | undefined,
 ): boolean {
-  if (marker.procStart && readProcessStartIdentity(pid) !== marker.procStart) return false;
+  if (marker.procStart) {
+    const liveStart = readProcessStartIdentity(pid);
+    if (!liveStart) {
+      logger.warn(`[session-marker] failed to read start identity for pid=${pid}; skipping ancestor marker`);
+      return false;
+    }
+    if (liveStart !== marker.procStart) return false;
+  }
   if (envSessionId && marker.sessionId !== envSessionId) return false;
   return true;
 }
@@ -475,7 +495,10 @@ export function findAncestorSessionMarkerContext(
       // Marker present but not ours: keep climbing (see doc comment above).
     }
     const parent = readParentPid(pid);
-    if (!parent) break;
+    if (!parent) {
+      logger.warn(`[session-marker] failed to read parent pid for pid=${pid}; stopping ancestor marker walk`);
+      break;
+    }
     pid = parent;
   }
   return null;
