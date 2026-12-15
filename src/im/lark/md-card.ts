@@ -337,9 +337,10 @@ function renderDiffRow(row: DiffRow): string {
   return `<font color='${color}'>${prefix}${content}</font>`;
 }
 
-export function buildDiffCard(files: DiffFile[], {summary = '', maxLines = 60, inputBytes, inputName}: { summary?: string; maxLines?: number; inputBytes?: number; inputName?: string } = {}): DiffCardResult {
+export function buildDiffCard(files: DiffFile[], {summary = '', maxLines = 60, inputBytes, inputName, previewBudgetBytes = DIFF_PREVIEW_BUDGET_BYTES}: { summary?: string; maxLines?: number; inputBytes?: number; inputName?: string; previewBudgetBytes?: number } = {}): DiffCardResult {
   if (Buffer.byteLength(summary, 'utf8') > 4_000) throw new Error('摘要过长');
   if (!Number.isInteger(maxLines) || maxLines < 1 || maxLines > 200) throw new Error('max-lines 需要为 1–200');
+  if (!Number.isInteger(previewBudgetBytes) || previewBudgetBytes < 200) throw new Error('previewBudgetBytes 非法');
   // The custom final validator reserves botmux_* IDs for host sections.
   // Preserve the shared heading presentation without carrying those IDs.
   const summaryElements = summary
@@ -388,12 +389,12 @@ export function buildDiffCard(files: DiffFile[], {summary = '', maxLines = 60, i
     return {card, bytes: Buffer.byteLength(JSON.stringify(card), 'utf8'), statsScope: partial ? 'preview' : 'full', stats: partial ? previewStats : stats, preview: {files: count, rows: shownRows, truncated, omittedFiles: partial ? null : files.length - count, ...(partial ? { reason: 'input_too_large' as const, inputBytes } : {})}};
   }
   let result = assemble();
-  while (result.bytes > DIFF_PREVIEW_BUDGET_BYTES && (limit > 1 || count > 0)) {
+  while (result.bytes > previewBudgetBytes && (limit > 1 || count > 0)) {
     if (limit > 1) limit = Math.max(1, Math.floor(limit / 2));
     else count = Math.floor(count / 2);
     result = assemble();
   }
-  if (result.bytes > DIFF_PREVIEW_BUDGET_BYTES) throw new Error('卡片摘要超过预览预算');
+  if (result.bytes > previewBudgetBytes) throw new Error('卡片摘要超过预览预算');
   return result;
 }
 
@@ -1136,7 +1137,7 @@ export function buildReplyCardFooter(opts: {
   const brandSeg = !policy.brand ? null : brandFooterSegment(opts.brand);
   if (brandSeg) parts.push(brandSeg);
   const consoleUrl = normalizeReplyConsoleUrl(opts.presentation?.consoleUrl);
-  if (brandSeg && consoleUrl && !brandSegmentHasConsoleEntry(brandSeg, consoleUrl)) {
+  if (brandSeg && policy.console && consoleUrl && !brandSegmentHasConsoleEntry(brandSeg, consoleUrl)) {
     parts.push(`[${t('card.reply_console', undefined, opts.locale)}](${consoleUrl})`);
   }
   let hasUsage = false;

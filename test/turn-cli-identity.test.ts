@@ -89,6 +89,7 @@ import { executeScheduledTaskForTargets, ScheduleTargetExecutionError } from '..
 import * as scheduleStore from '../src/services/schedule-store.js';
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { config } from '../src/config.js';
+import { isCodexAppCliId } from '../src/adapters/cli/types.js';
 
 const APP = 'cli_bot';
 const ALICE = 'ou_alice';
@@ -445,6 +446,18 @@ describe('publishTurnCliIdentity — failures fail closed', () => {
     expect(identityBody('lark-cli')).not.toContain('tok-alice');
   });
 
+  it('uses a hosted bot legacy user token without requiring an AppSecret', async () => {
+    tokens.set(`${APP}|${ALICE}`, 'hosted-legacy-token');
+    const outcomes = await publish({
+      ...botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'local' }),
+      larkAppSecret: '',
+      larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.test', credentialRef: '/private/hosted.json' },
+    }, ALICE);
+    expect(outcomes.find(o => o.tool === 'lark-cli')?.state).toBe('user');
+    expect(identityBody('lark-cli')).toContain('hosted-legacy-token');
+    expect(identityBody('lark-cli')).not.toContain("BOTMUX_IDENTITY_MODE='denied'");
+  });
+
   // Without app credentials there is no bot identity to fall back to either —
   // running as the bot needs the very app id and secret that are missing. So
   // this degrades to a refusal, not to "run it and see".
@@ -498,6 +511,21 @@ describe('verified cross-bot delegation', () => {
     await delegated();
     expect(identityBody('lark-cli', 'om_delegated')).toContain('target-oauth');
   });
+  it('uses target-app legacy OAuth for a hosted receiver without an AppSecret', async () => {
+    tokens.set(`${APP}|ou_alice_target`, 'hosted-target-oauth');
+    const out = await publishTurnCliIdentity({
+      botConfig: {
+        ...botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'local' }),
+        larkAppSecret: '',
+        larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.test', credentialRef: '/private/hosted.json' },
+      },
+      sessionDataDir: dir, sessionId: SESSION, senderOpenId: 'ou_source_bot', turnId: 'om_hosted_delegated', storageModel: 'proven',
+      delegatedIdentity: { ...delegatedIdentity, tools: ['lark-cli'] },
+    });
+    expect(out.find(outcome => outcome.tool === 'lark-cli')?.state).toBe('user');
+    expect(identityBody('lark-cli', 'om_hosted_delegated')).toContain('hosted-target-oauth');
+  });
+
   it('target cannot widen delegated tool permissions', async () => {
     bytedcliJwts.set(ALICE, { cloudJwt: 'alice-cloud' });
     larkHomes.set(ALICE, '/isolated/alice');
@@ -735,6 +763,9 @@ describe('target daemon consumes signed message authority', () => {
       streamingCardDisabledFor: () => false,
       // This harness isolates identity; Oncall acceptance has no configured source.
       registerOncallTurn: () => {},
+      // noteTurnReceived records admission time for the Codex family; bind the
+      // real predicate the extracted function references.
+      isCodexAppCliId,
       // refreshTurnCliIdentity's bot-actor owner promotion binds the real helpers.
       resolveConfiguredBotOwnerActor,
       botActorOwnerAuditLine,
@@ -742,6 +773,7 @@ describe('target daemon consumes signed message authority', () => {
       hasConfiguredBotOwnerAttestation,
       // Direct-mode identity fixtures have no hosted turn source to bind.
       bindHostedTurnSource: () => {},
+      acquireScheduledHostedTurn: vi.fn(async (): Promise<string | undefined> => undefined),
     };
     const handlers = new Function('scope', 'with (scope) { ' + code
       + '; return { refreshTurnCliIdentity, prepareTurnCliIdentity, handleIdentityDecisionFlip, noteTurnReceived, talkerScheduleRuntimeDeps }; }')(scopeValues);
@@ -995,6 +1027,19 @@ describe('target daemon consumes signed message authority', () => {
     // A card still asking for a claimant from an earlier fire gets settled.
     expect(h.scopeValues.noteScheduledIdentityRestored).toHaveBeenCalledWith(h.ds, expect.objectContaining({ id: 'a1b2c3d4' }),
       firstScheduledTurn, { ok: true, openId: ALICE, unionId: 'on_alice', source: 'creator' });
+  });
+
+  it.each([
+    ['unregistered', 'gap'], ['bound', 'restored'], ['failed', 'neither'],
+  ] as const)('a hosted platform answering %s for the fire leads to %s', async (hosted, outcome) => {
+    const h = await targetHarness();
+    const { task } = directSchedule(h);
+    h.scopeValues.acquireScheduledHostedTurn.mockResolvedValue(hosted);
+    await h.run(firstScheduledTurn);
+    expect(h.scopeValues.acquireScheduledHostedTurn).toHaveBeenCalledWith(h.ds, 'a1b2c3d4', firstScheduledTurn, 'on_alice');
+    expect(h.scopeValues.noteScheduledIdentityGap.mock.calls).toEqual(outcome === 'gap'
+      ? [[h.ds, task, firstScheduledTurn, { ok: false, reason: 'hosted_unregistered', lapsedOpenId: ALICE }]] : []);
+    expect(h.scopeValues.noteScheduledIdentityRestored).toHaveBeenCalledTimes(outcome === 'restored' ? 1 : 0);
   });
 
   it('publishes a denial when the scheduled creator has not authorized the tool', async () => {

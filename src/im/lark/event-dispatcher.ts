@@ -58,7 +58,7 @@ import { isTopicHeader, parseTopicHeader } from '../../core/topic-header.js';
 import { commandTriggerArgs, matchCommandTrigger, type CommandTriggerMatch } from '../../services/command-trigger.js';
 import { shouldAutoStartOnNewTopic } from '../../core/auto-start.js';
 import { observeSecretaryV2OwnerMessage, tryHandleSecretaryV2Command } from '../../secretary-v2/command.js';
-import { stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, extractResources, messageMentionsBot, isFooterOnlyBotCardMention, resolveNonsupportMessage, hasResolvedCardText, daemonCommandLanePreview, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, type MentionIdentity } from './message-parser.js';
+import { extractPostListenerText, resolvePostBody, stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, extractResources, messageMentionsBot, isFooterOnlyBotCardMention, resolveNonsupportMessage, hasResolvedCardText, daemonCommandLanePreview, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, type MentionIdentity } from './message-parser.js';
 import { reportMentionDrop, type MentionDropReason } from './mention-drop-telemetry.js';
 import { matchesSubstituteKeywords } from '../../services/substitute-keywords.js';
 import { classifySubstituteIntent } from '../../core/plugins/substitute-intent/gateway.js';
@@ -4970,6 +4970,8 @@ export async function recoverIngressGapOnce(input: {
   /** 本次断线前几轮已经补完的会话容器，重试时跳过。 */
   doneChats?: Set<string>;
   pacer?: PrimaryRecoveryPacer;
+  /** 与原入口同一个会话归属判定（生产上是 handlers.isSessionOwner）。 */
+  isSessionOwner?: (anchor: string, larkAppId: string) => boolean;
 }): Promise<IngressGapRecoveryResult> {
   const { larkAppId, window } = input;
   const signal = input.signal ?? new AbortController().signal;
@@ -5006,6 +5008,13 @@ export async function recoverIngressGapOnce(input: {
   }
   const isDeduped = (messageId: string) => hasClaimedMessage(larkAppId, messageId, Date.now(), { recoveryWindow24h: true })
     || isMessageTriggerClaimed(larkAppId, messageId);
+  // 群里没 @ 的话题回复落在本 bot 仍持有的话题会话（real-thread 路由的锚点即话题根）时，
+  // 原入口可能免 @ 接收：先交回原入口，由它照常判定 @ 策略、单人群放行、让路和准入；
+  // 其余仍按未 @ 跳过。
+  const mayContinueWithoutMention = (message: any): boolean => {
+    const threadReply = larkThreadReply(message);
+    return !!threadReply && (input.isSessionOwner?.(threadReply.rootMessageId, larkAppId) ?? false);
+  };
   const buffers = new Map<string, any[]>();
   const truncatedChats: string[] = [];
   const verdicts: IngressGapRecoveryResult['verdicts'] = [];
@@ -5078,6 +5087,7 @@ export async function recoverIngressGapOnce(input: {
         isDeduped,
         isExecutedSlashCommand,
         dedupRetainedSince: claimTimes(larkAppId).retainedSince,
+        mayContinueWithoutMention,
       });
       // 历史接口的发送者没有 union_id，长连接事件有；按 union 授权的真人缺了它会被准入误拒。
       // 先给本群全部候选补齐，查询失败整群留到下一轮，不派发半群。
@@ -5131,6 +5141,7 @@ function startIngressGapTracker(input: {
   dispatch: (data: any) => void;
   sessionsReady: Promise<void>;
   listKnownP2pChats?: () => string[];
+  isSessionOwner?: (anchor: string, larkAppId: string) => boolean;
 }): { connected(): void; disconnected(): void; close(): void } {
   const { larkAppId } = input;
   const read = readIngressGapCheckpoint(larkAppId);
@@ -5236,6 +5247,7 @@ function startIngressGapTracker(input: {
           listKnownP2pChats: input.listKnownP2pChats,
           doneChats,
           pacer,
+          isSessionOwner: input.isSessionOwner,
         });
         if (run !== controller) return;
         // 截断群已在 recoverIngressGapOnce 中保持未 done；这里失败关闭并保留断点，
@@ -6353,6 +6365,20 @@ export function externalAuthorizationCommandExempt(text: string): boolean {
   // may enter a CLI under a different live phase. They are not blanket-exempt.
   if (!spec || spec.cliId || spec.claimWithoutSessionOnly) return false;
   return DAEMON_COMMANDS.has(invocation.cmd);
+}
+
+// Only classify captions we can read in full. Other rich nodes may contain the request.
+export function substitutePostCaption(raw: string): string | undefined {
+  try {
+    const body = resolvePostBody(JSON.parse(raw));
+    if (typeof body.title !== 'string' || !body.content.every(row => Array.isArray(row) && row.every(node =>
+      node?.tag === 'at' || node?.tag === 'img' || (node?.tag === 'text' && typeof node.text === 'string'),
+    ))) return undefined;
+    if (!body.content.some(row => row.some((node: { tag: string }) => node.tag === 'img'))) return undefined;
+    const caption = extractPostListenerText(body);
+    if (/[\p{L}\p{N}]/u.test(caption) && !caption.startsWith('/')) return caption;
+  } catch { /* Unreadable post: keep normal routing. */ }
+  return undefined;
 }
 
 export function extractMessageTextForRouting(message: any): string | null {
@@ -9982,13 +10008,15 @@ export function createLarkEventDispatcherRuntime(
       // Existing conversations can use short acknowledgements as instructions.
       // Only a standalone thank-you is safe to classify there without context.
       if (intentPlugin && isAllowed && sender?.sender_type === 'user') {
+        const intentText = inboundMessageType === 'text' ? substituteStripped
+          : inboundMessageType === 'post' ? substitutePostCaption(message.content) : undefined;
         if (explicitlyMentionedThisBot) auditSubstituteRoute('direct_mention');
         else if (!substituteTrigger || isControlCommand || summaryCommandTriggered || commandTrigger || messageListener || pairedForwardSeed) {
           auditSubstituteRoute('other_route');
-        } else if (inboundMessageType !== 'text') auditSubstituteRoute('non_text');
-        else if (message.root_id || message.parent_id || message.upper_message_id) auditSubstituteRoute('quoted_message');
+        } else if (intentText === undefined) auditSubstituteRoute('non_text');
         else {
-          const standaloneThanks = /^(?:(?:收到|已收到)[，,]\s*)?(?:谢谢(?:你|啦|了)?|多谢|感谢(?:你|啦)?|辛苦(?:你|啦|了)?|thanks|thank you)[。.!！\s]*$/iu.test(substituteStripped);
+          const quoted = !!(message.root_id || message.parent_id || message.upper_message_id);
+          const standaloneThanks = inboundMessageType === 'text' && !quoted && /^(?:(?:收到|已收到)[，,]\s*)?(?:谢谢(?:你|啦|了)?|多谢|感谢(?:你|啦)?|辛苦(?:你|啦|了)?|thanks|thank you)[。.!！\s]*$/iu.test(substituteStripped);
           const mayIgnore = () => standaloneThanks || (!ownsSession && !handlers.isSessionOwner?.(routing.anchor, larkAppId));
           if (!mayIgnore()) auditSubstituteRoute('existing_session');
           else {
@@ -10008,7 +10036,7 @@ export function createLarkEventDispatcherRuntime(
             };
             if (!senderCanStillTalk()) return { kind: 'ignored', reason: 'sender lost talk access before classification' };
             if (!currentSubstituteTrigger()) return substituteWasDisabled();
-            const reason = await classifySubstituteIntent(larkAppId, intentPlugin, substituteStripped, primary?.context.signal);
+            const reason = await classifySubstituteIntent(larkAppId, intentPlugin, intentText, primary?.context.signal);
             if (!senderCanStillTalk()) return { kind: 'ignored', reason: 'sender lost talk access during classification' };
             const currentTrigger = currentSubstituteTrigger();
             if (!currentTrigger) return substituteWasDisabled();
@@ -11466,6 +11494,7 @@ export function createLarkEventDispatcherRuntime(
         },
         sessionsReady,
         listKnownP2pChats: handlers.listKnownP2pChats,
+        isSessionOwner: (anchor, appId) => handlers.isSessionOwner?.(anchor, appId) ?? false,
       });
     }
     const connectionBot = getBot(larkAppId) as BotState | undefined;

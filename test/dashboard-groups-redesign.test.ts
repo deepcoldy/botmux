@@ -18,6 +18,7 @@ import {
 } from '../src/dashboard/web/groups.js';
 import { toast } from '../src/dashboard/web/toast.js';
 import { confirm } from '../src/dashboard/web/confirm-modal.js';
+import { dashboardAuthDenialText, loadFailureText } from '../src/dashboard/web/load-failure.js';
 import { summarizeBotSettings } from '../src/dashboard/web/group-settings-summary.js';
 import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 
@@ -784,6 +785,92 @@ describe('CreateDialog — duplicate as new chat', () => {
     } finally {
       (globalThis as any).FormData = nativeFormData;
     }
+  });
+});
+
+describe('CreateDialog — Dashboard login denial on submit', () => {
+  async function submitWith(createResponse: any): Promise<string> {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/feed-groups') return json({ ok: true, groups: [], larkAppId: 'cli_a' });
+      if (url === '/api/groups/create') return createResponse;
+      if (url.startsWith('/api/roles/')) return json({ hasRole: false });
+      throw new Error(`unexpected ${url}`);
+    }));
+    vi.stubGlobal('document', { addEventListener() {}, removeEventListener() {}, getElementById() { return null; } });
+    const nativeFormData = globalThis.FormData;
+    (globalThis as any).FormData = class { get(): string { return ''; } };
+    try {
+      let renderer!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        renderer = TestRenderer.create(React.createElement(CreateDialog, {
+          bots: BOTS,
+          template: groupCloneTemplate(chat([member('cli_a')]), BOTS),
+          tr,
+          onClose: vi.fn(),
+          onCreated: vi.fn(),
+          setTimer: () => 0,
+        }));
+      });
+      await act(async () => {
+        renderer.root.findByProps({ id: 'g-createform' }).props.onSubmit({ preventDefault() {}, currentTarget: {} });
+      });
+      await flush();
+      return JSON.stringify(renderer.toJSON());
+    } finally {
+      (globalThis as any).FormData = nativeFormData;
+    }
+  }
+
+  it('shows the re-login hint instead of a bare HTTP 401 when the Dashboard login expired', async () => {
+    const html401 = {
+      ok: false,
+      status: 401,
+      headers: new Headers(),
+      json: async () => { throw new SyntaxError('Unexpected token <'); },
+    };
+    const rendered = await submitWith(html401);
+    expect(rendered).toContain('botmux dashboard');
+    expect(rendered).not.toContain('HTTP 401');
+  });
+
+  it('keeps the server error for ordinary create failures', async () => {
+    const rendered = await submitWith({ ...json({ ok: false, error: 'chat_create_failed' }, 500), headers: new Headers() });
+    expect(rendered).toContain('chat_create_failed');
+  });
+
+  it('reports a network failure, not re-login, when the 401 body stream truncates', async () => {
+    // 真实 ReadableStream：响应头/状态是 401，但 body 吐半截 JSON 后以 TypeError 断流。
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"ok":false,"error":"unauthor'));
+        controller.error(new TypeError('terminated'));
+      },
+    });
+    const truncated = new Response(stream, { status: 401, headers: { 'content-type': 'application/json' } });
+    const rendered = await submitWith(truncated);
+    expect(rendered).toContain(loadFailureText({ kind: 'network' }));
+    expect(rendered).not.toContain(loadFailureText({ kind: 'dashboard-auth' }));
+  });
+
+  it('keeps the Workbench-only guidance when a workbench-scope 401 body truncates', async () => {
+    // 响应头带 workbench scope：该分类由头决定，body 断流不能退化成网络错误。
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('<html>partial'));
+        controller.error(new TypeError('terminated'));
+      },
+    });
+    const truncated = new Response(stream, {
+      status: 401,
+      headers: { 'content-type': 'text/html', 'x-botmux-auth-scope': 'workbench' },
+    });
+    const rendered = await submitWith(truncated);
+    const workbenchText = dashboardAuthDenialText(
+      { status: 401, headers: new Headers({ 'x-botmux-auth-scope': 'workbench' }) },
+      undefined,
+    );
+    expect(rendered).toContain(workbenchText);
+    expect(rendered).not.toContain(loadFailureText({ kind: 'network' }));
   });
 });
 

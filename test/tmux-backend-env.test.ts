@@ -253,6 +253,17 @@ describe('buildBotmuxEnvAssignments() — CA bundle', () => {
   });
 });
 
+describe('buildBotmuxEnvAssignments() — agy 1.5.30 unified file storage', () => {
+  it('forwards AGY_CLI_FORCE_FILE_TOKEN_STORAGE per pane when the worker sets it', () => {
+    const out = buildBotmuxEnvAssignments({ AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1' });
+    expect(out).toContain('AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1');
+  });
+
+  it('omits AGY_CLI_FORCE_FILE_TOKEN_STORAGE when the worker did not set it', () => {
+    expect(buildBotmuxEnvAssignments({ BOTMUX: '1' }).some(a => a.startsWith('AGY_CLI_FORCE_FILE_TOKEN_STORAGE='))).toBe(false);
+  });
+});
+
 describe('buildBotmuxEnvAssignments()', () => {
   it('forwards only the daemon-side keys; bare LARK_APP_* are NOT forwarded', () => {
     const out = buildBotmuxEnvAssignments({

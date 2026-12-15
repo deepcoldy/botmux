@@ -33,7 +33,7 @@ import type {
 } from '../types.js';
 import { parseChineseCronStep } from './schedule-cron-step.js';
 import { parseScheduleRunAsClaim } from './schedule-run-as.js';
-import { assertScheduleTaskGeneration } from './schedule-task-generation.js';
+import { assertScheduleTaskGeneration, scheduleTaskAuthorizationFingerprint } from './schedule-task-generation.js';
 import {
   completeUntilDone,
   isUntilDoneClosed,
@@ -914,9 +914,19 @@ function cleanupRemovedTaskRunLogs(task: ScheduledTask): void {
   }
 }
 
+let removedObserver: ((task: ScheduledTask) => void) | undefined;
+
+/** Registers the one observer told about every removed task, including tasks a finished run removed. */
+export function setScheduleRemovedObserver(observer: typeof removedObserver): void { removedObserver = observer; }
+
 function cleanupRemovedTaskSidecars(task: ScheduledTask): void {
   cleanupRemovedTaskPrecondition(task);
   cleanupRemovedTaskRunLogs(task);
+  try {
+    removedObserver?.(task);
+  } catch (error) {
+    logger.warn(`[scheduler] removal observer failed for task ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 function cleanupIfTaskWasAutoRemoved(task: ScheduledTask): void {
@@ -3382,23 +3392,25 @@ export type ClaimTaskRunAsResult =
 
 /**
  * Record `claim` as the task's run-as identity (claim card). Compare-and-set
- * on the claim the clicked card was rendered for — `expectedClaimedAt` is that
- * claim's time, or null for a card that showed no claim — evaluated inside the
- * authority write transaction, so of two near-simultaneous clicks only the
- * first lands and a stale card can never overwrite a newer claim.
+ * on both the authorization generation and claim the clicked card was rendered
+ * for, evaluated inside the authority write transaction. A Dashboard creator
+ * edit can clear a claim without changing `null` into another claimedAt; the
+ * fingerprint keeps that edit from being overwritten after a platform wait.
  */
 export function claimTaskRunAs(
   id: string,
   appId: string,
   claim: ScheduleRunAsClaim,
   expectedClaimedAt: string | null,
+  expectedFingerprint?: string,
 ): ClaimTaskRunAsResult {
   assertScheduleAuthorityAvailable();
   let refusal: Extract<ClaimTaskRunAsResult, { ok: false }> | undefined;
   let previous: ScheduleRunAsClaim | undefined;
   const task = mutateRuntimeTask(id, current => {
     const existing = parseScheduleRunAsClaim(current.runAsClaim);
-    if ((existing?.claimedAt ?? null) !== expectedClaimedAt) {
+    if ((expectedFingerprint !== undefined && scheduleTaskAuthorizationFingerprint(current) !== expectedFingerprint)
+      || (existing?.claimedAt ?? null) !== expectedClaimedAt) {
       refusal = { ok: false, error: 'stale', ...(existing ? { current: existing } : {}) };
       return undefined;
     }

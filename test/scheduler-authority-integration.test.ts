@@ -89,6 +89,31 @@ describe('creation observer', () => {
   });
 });
 
+describe('removal observer', () => {
+  afterEach(() => scheduler.setScheduleRemovedObserver(undefined));
+
+  it('hears explicit removal once and is not called for a failed/unknown removal', () => {
+    const removed: string[] = [];
+    scheduler.setScheduleRemovedObserver(task => { removed.push(task.id); });
+    scheduler.addTask({ id: 'rm01', name: 'r', schedule: 'every 30m', prompt: 'p', workingDir: '/repo',
+      chatId: 'oc_chat', larkAppId: APP, owner: { kind: 'human', openId: 'ou_owner' } });
+    expect(scheduler.removeTask('rm01')).toBe(true);
+    expect(removed).toEqual(['rm01']);
+    expect(scheduler.removeTask('rm01')).toBe(false);
+    expect(removed).toEqual(['rm01']);
+  });
+
+  it('contains an observer throw so task removal still succeeds', () => {
+    const warn = vi.spyOn(logger, 'warn');
+    scheduler.setScheduleRemovedObserver(() => { throw new Error('observer down'); });
+    scheduler.addTask({ id: 'rm02', name: 'r', schedule: 'every 30m', prompt: 'p', workingDir: '/repo',
+      chatId: 'oc_chat', larkAppId: APP, owner: { kind: 'human', openId: 'ou_owner' } });
+    expect(() => scheduler.removeTask('rm02')).not.toThrow();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('removal observer failed'));
+    warn.mockRestore();
+  });
+});
+
 describe('scheduler host authority integration', () => {
   const params = {
     id: 'direct01', name: 'poll', schedule: 'every 30m', prompt: 'check',

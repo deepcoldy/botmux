@@ -9,7 +9,8 @@
  */
 import type { Client as LarkClient } from '@larksuiteoapi/node-sdk';
 import { createDetachedLarkClient, getBot, type BotConfig } from '../../../bot-registry.js';
-import { raceDeadline, type LarkClientAssertionConfig } from '../client-assertion.js';
+import type { LarkClientAssertionConfig } from '../client-assertion.js';
+import { fetchTenantAccessToken } from '../lark-auth.js';
 import { getHostedProxyError } from './hosted-axios-adapter.js';
 import type { HostedLarkTransport } from './hosted-client-factory.js';
 import { larkHosts, normalizeBrand, type Brand } from '../lark-runtime-hosts.js';
@@ -149,15 +150,10 @@ async function readDirectJson(response: Response): Promise<any> {
   }
 }
 
-function selectedTransport(identity: LarkRequestIdentity): BotConfig['larkTransport'] {
-  if (identity.larkTransport !== undefined) return identity.larkTransport;
-  // Only the legacy app-version path opts into this lookup. Setup/direct
-  // rollback and registration must keep their caller-selected transport: an
-  // implicit hosted switch would make their direct branch disagree with the
-  // executor and could bypass the intended credential-validation sequence.
+function selectedRegisteredBot(identity: LarkRequestIdentity): Pick<BotConfig, 'larkTransport' | 'clientAssertion'> | undefined {
   try {
     const registered = getBot(identity.appId).config;
-    if (registered.larkAppId === identity.appId) return registered.larkTransport;
+    if (registered.larkAppId === identity.appId) return registered;
   } catch { /* setup-time identities are not registered yet */ }
   return undefined;
 }
@@ -166,10 +162,16 @@ export function createLarkRequestExecutor(
   identity: LarkRequestIdentity,
   options: { inheritRegisteredTransport?: boolean } = {},
 ) {
-  const transport = options.inheritRegisteredTransport === true
-    ? selectedTransport(identity)
-    : identity.larkTransport;
+  const registered = options.inheritRegisteredTransport === true
+    ? selectedRegisteredBot(identity)
+    : undefined;
+  const transport = identity.larkTransport !== undefined
+    ? identity.larkTransport
+    : registered?.larkTransport;
   const hosted = transport?.mode === 'hosted';
+  const clientAssertion = hosted
+    ? undefined
+    : identity.clientAssertion ?? (!identity.appSecret ? registered?.clientAssertion : undefined);
   let client: LarkClient | undefined;
   let credentialFlight: Promise<DirectTenantCredential> | undefined;
 
@@ -179,7 +181,7 @@ export function createLarkRequestExecutor(
       larkAppSecret: identity.appSecret ?? '',
       brand: normalizeBrand(identity.brand),
       openApiBaseUrl: identity.openApiBaseUrl,
-      clientAssertion: identity.clientAssertion,
+      clientAssertion,
       larkTransport: transport,
     }, identity.hostedTransport);
     return operation(client);
@@ -191,32 +193,36 @@ export function createLarkRequestExecutor(
     if (hosted) {
       return Promise.reject(new Error('Hosted identity has no direct tenant credential'));
     }
-    credentialFlight ??= (async (): Promise<DirectTenantCredential> => {
-      if (identity.clientAssertion) {
-        const token = await raceDeadline(
-          withClient(async current => await (current as any).tokenManager.getTenantAccessToken() as string),
-          options.timeoutMs ?? 10_000,
-          'client assertion token',
-        );
-        return { body: { code: 0 }, token, tokenExpiresIn: 7200 };
-      }
-      const openApi = larkHosts(normalizeBrand(identity.brand), identity.openApiBaseUrl).openApi;
-      const response = await fetch(`${openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ app_id: identity.appId, app_secret: identity.appSecret ?? '' }),
-        signal: effectiveSignal(options),
-        ...(options.redirect ? { redirect: options.redirect } : {}),
-      });
-      const body = await readDirectJson(response);
-      return {
-        body,
-        token: body?.code === 0 && typeof body?.tenant_access_token === 'string'
-          ? body.tenant_access_token
-          : undefined,
-        tokenExpiresIn: body?.expire ?? 7200,
-      };
-    })();
+    if (!credentialFlight) {
+      const flight = (async (): Promise<DirectTenantCredential> => {
+        const result = await fetchTenantAccessToken({
+          appId: identity.appId,
+          appSecret: identity.appSecret ?? '',
+          brand: normalizeBrand(identity.brand),
+          openApiBaseUrl: identity.openApiBaseUrl,
+          clientAssertion,
+          signal: options.signal,
+          timeoutMs: options.timeoutMs ?? (clientAssertion ? 10_000 : undefined),
+          redirect: options.redirect,
+        });
+        return {
+          body: result.body,
+          token: result.ok ? result.token : undefined,
+          tokenExpiresIn: result.expiresIn,
+        };
+      })();
+      credentialFlight = flight;
+      // A failed credential fetch must not stay memoized: clear the flight on
+      // both rejection and resolved-but-no-token so the next prepare retries.
+      void flight.then(
+        credential => {
+          if (!credential.token && credentialFlight === flight) credentialFlight = undefined;
+        },
+        () => {
+          if (credentialFlight === flight) credentialFlight = undefined;
+        },
+      );
+    }
     return credentialFlight;
   };
 

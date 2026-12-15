@@ -59,7 +59,7 @@ import { beginLarkCliLogin, completeLarkCliLogin, pendingLarkCliChallenge, hasLa
 import { sessionLarkToolBound } from './lark-tool-binding.js';
 import { deliverAuthLink } from './auth-link-delivery.js';
 import { outOfRangeEscalation } from './auth-link-escalation.js';
-import { askPlatformToAuthorize } from './platform-authorization-request.js';
+import { askPlatformToAuthorize, platformAuthorizationReplyAnchorFor } from './platform-authorization-request.js';
 import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
 import { readGlobalConfig, repoPickerScanOptions, isWorkflowFeatureEnabled } from '../global-config.js';
 import { pluginCommandGateway, renderPluginCommandHelp } from './plugins/commands/runtime.js';
@@ -6461,7 +6461,7 @@ export async function handleCommand(
         const subCmd = message.content.replace(/^\/login\s*/, '').trim();
         // 先定位本 bot 配置——token 状态与 OAuth URL 都按 per-bot appId/brand 走。
         const botCfg2 = ds ? getBot(ds.larkAppId).config : (larkAppId ? getBot(larkAppId).config : getAllBots()[0]?.config);
-        if (!botCfg2?.larkAppId || !botCfg2?.larkAppSecret) {
+        if (!botCfg2?.larkAppId || (!botCfg2.larkAppSecret && !botCfg2?.clientAssertion && botCfg2.larkTransport?.mode !== 'hosted')) {
           await sessionReply(rootId, t('cmd.login.no_credentials', undefined, loc));
           break;
         }
@@ -6597,6 +6597,11 @@ export async function handleCommand(
               && (!includePlatformBytedcli || loginSourceStillCurrent('bytecloud'));
             const asked = await askPlatformToAuthorize({
               botConfig: botCfg2,
+              ...(ds ? {
+                sessionId: ds.session.sessionId,
+                replyAnchor: platformAuthorizationReplyAnchorFor(ds, message.messageId),
+              } : {}),
+              turnId: message.messageId,
               ...(isUsableOpenId(loginOpenId) ? { openId: loginOpenId } : {}),
               ...(message.senderUnionId ? { unionId: message.senderUnionId } : {}),
               isCurrent: platformLoginCurrent,
@@ -9873,20 +9878,67 @@ export async function startAdoptSession(
     if (hasProtectedSessionMutationOwnership(current)) {
       return { status: 'pending' as const, anchor: sessionAnchorId(current) };
     }
+    const previousAdoptLineage = {
+      workingDir: current.workingDir,
+      adoptedFrom: current.adoptedFrom ? structuredClone(current.adoptedFrom) : undefined,
+      confirmedTraeHome: current.confirmedTraeHome,
+      persistentReattachUnconfirmedTraeHome: current.persistentReattachUnconfirmedTraeHome,
+      session: {
+        workingDir: current.session.workingDir,
+        title: current.session.title,
+        serviceTier: current.session.serviceTier,
+        adoptedFrom: current.session.adoptedFrom ? structuredClone(current.session.adoptedFrom) : undefined,
+        cliSessionId: current.session.cliSessionId,
+        projectRouteRevision: current.session.projectRouteRevision,
+        projectImportSource: current.session.projectImportSource,
+        projectImportPending: current.session.projectImportPending,
+      },
+    };
+    const restorePreviousAdoptLineage = (): void => {
+      current.workingDir = previousAdoptLineage.workingDir;
+      current.adoptedFrom = previousAdoptLineage.adoptedFrom
+        ? structuredClone(previousAdoptLineage.adoptedFrom)
+        : undefined;
+      current.confirmedTraeHome = previousAdoptLineage.confirmedTraeHome;
+      current.persistentReattachUnconfirmedTraeHome = previousAdoptLineage.persistentReattachUnconfirmedTraeHome;
+      Object.assign(current.session, {
+        ...previousAdoptLineage.session,
+        adoptedFrom: previousAdoptLineage.session.adoptedFrom
+          ? structuredClone(previousAdoptLineage.session.adoptedFrom)
+          : undefined,
+      });
+      // An absent old marker is a durable cleared notification. Preserve an
+      // already-pending notification from an earlier import instead of losing it.
+      current.session.projectImportPending = previousAdoptLineage.session.projectImportPending ?? false;
+      try {
+        sessionStore.updateSession(current.session);
+      } catch (err) {
+        logger.warn(`[adopt] Failed to restore previous lineage after rejected adopt: ${String(err)}`);
+      }
+    };
     current.workingDir = target.cwd;
     current.session.workingDir = target.cwd;
     current.session.title = `Adopt: ${project}`;
     current.session.serviceTier = 'inherit';
     current.adoptedFrom = adoptedFromForTarget(target);
     current.session.adoptedFrom = { ...current.adoptedFrom };
+    // The adopted target's native session id is authoritative; drop any stale
+    // managed-generation cliSessionId so usage/transcript readers do not keep
+    // reading the previous CLI's rollout after the switch.
+    current.session.cliSessionId = current.adoptedFrom.sessionId || undefined;
     current.session.projectRouteRevision = (current.session.projectRouteRevision ?? 1) + 1;
     current.session.projectImportSource = 'adopt';
     markProjectImportPending(current.session);
     sessionStore.updateSession(current.session);
-    const admission = forkAdoptWorker(current);
+    let admission: 'accepted' | 'rejected';
+    try {
+      admission = forkAdoptWorker(current);
+    } catch (err) {
+      restorePreviousAdoptLineage();
+      throw err;
+    }
     if (admission !== 'accepted') {
-      current.session.projectImportPending = false;
-      sessionStore.updateSession(current.session);
+      restorePreviousAdoptLineage();
       return { status: 'rejected' as const, anchor: sessionAnchorId(current) };
     }
     noteProjectAssociationChanged(current.session);
@@ -9975,11 +10027,16 @@ export async function discoverResumableSessionsForBot(
 
 interface ResumeImportLineage {
   workingDir: DaemonSession['workingDir'];
+  adoptedFrom: DaemonSession['adoptedFrom'];
+  confirmedTraeHome: DaemonSession['confirmedTraeHome'];
+  persistentReattachUnconfirmedTraeHome: DaemonSession['persistentReattachUnconfirmedTraeHome'];
   hasHistory: boolean;
   initForkSession?: boolean;
   session: Pick<DaemonSession['session'],
     | 'workingDir'
     | 'cliSessionId'
+    | 'cliConfigDir'
+    | 'adoptedFrom'
     | 'title'
     | 'projectRouteRevision'
     | 'projectImportSource'
@@ -9993,11 +10050,16 @@ interface ResumeImportLineage {
 function captureResumeImportLineage(ds: DaemonSession): ResumeImportLineage {
   return {
     workingDir: ds.workingDir,
+    adoptedFrom: ds.adoptedFrom ? structuredClone(ds.adoptedFrom) : undefined,
+    confirmedTraeHome: ds.confirmedTraeHome,
+    persistentReattachUnconfirmedTraeHome: ds.persistentReattachUnconfirmedTraeHome,
     hasHistory: ds.hasHistory,
     initForkSession: ds.initConfig?.forkSession,
     session: {
       workingDir: ds.session.workingDir,
       cliSessionId: ds.session.cliSessionId,
+      cliConfigDir: ds.session.cliConfigDir,
+      adoptedFrom: ds.session.adoptedFrom ? structuredClone(ds.session.adoptedFrom) : undefined,
       title: ds.session.title,
       projectRouteRevision: ds.session.projectRouteRevision,
       projectImportSource: ds.session.projectImportSource,
@@ -10014,9 +10076,15 @@ function captureResumeImportLineage(ds: DaemonSession): ResumeImportLineage {
 
 function applyResumeImportLineage(ds: DaemonSession, lineage: ResumeImportLineage): void {
   ds.workingDir = lineage.workingDir;
+  ds.adoptedFrom = lineage.adoptedFrom ? structuredClone(lineage.adoptedFrom) : undefined;
+  ds.confirmedTraeHome = lineage.confirmedTraeHome;
+  ds.persistentReattachUnconfirmedTraeHome = lineage.persistentReattachUnconfirmedTraeHome;
   ds.hasHistory = lineage.hasHistory;
   if (ds.initConfig) ds.initConfig.forkSession = lineage.initForkSession;
-  Object.assign(ds.session, lineage.session);
+  Object.assign(ds.session, {
+    ...lineage.session,
+    adoptedFrom: lineage.session.adoptedFrom ? structuredClone(lineage.session.adoptedFrom) : undefined,
+  });
 }
 
 /** Import (resume) a stored session into the current topic: re-spawn the bot's
@@ -10076,6 +10144,9 @@ export async function startResumeImportSession(
       hasHistory: previousLineage.hasHistory,
     };
     current.workingDir = target.cwd;
+    // Deferred admission leaves the old adopted worker current. Keep its routing
+    // identity and confirmed home until the authorized managed replacement is
+    // ready; projectImportSource lets usage address the newly selected target.
     current.session.workingDir = target.cwd;
     current.session.cliSessionId = target.cliSessionId;
     current.session.title = target.title || `Import: ${project}`;
@@ -10095,7 +10166,7 @@ export async function startResumeImportSession(
     current.hasHistory = true;
     sessionStore.updateSession(current.session);
 
-    const importedLineage = captureResumeImportLineage(current);
+    let importedLineage = captureResumeImportLineage(current);
     const importedRevision = current.session.projectRouteRevision;
     const replies: Promise<void>[] = [];
     const queueReply = (content: string): void => {
@@ -10139,6 +10210,12 @@ export async function startResumeImportSession(
     const reject = (): void => {
       if (terminal) return;
       terminal = true;
+      // Generation reservation durably commits managed B after the initial
+      // import write. If a later launch refusal cannot persist its compensating
+      // rollback, memory must restore that latest bound image, not pre-fork A.
+      if (current.session.pendingSharedResumeImportGeneration !== undefined) {
+        importedLineage = captureResumeImportLineage(current);
+      }
       const outcome = rollback();
       if (outcome === 'stale') return;
       queueReply(t(outcome === 'failed'

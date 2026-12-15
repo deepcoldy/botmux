@@ -87,7 +87,7 @@ function createIsolatedAgySandbox(queuedMessages: 'queue' | 'send-immediately' =
   const isoAgyDir = join(homeDir, '.gemini', 'antigravity-cli');
   const isoCacheDir = join(isoAgyDir, 'cache');
   mkdirSync(isoCacheDir, { recursive: true });
-  for (const name of ['antigravity-oauth-token', 'installation_id', 'jetski_state.pbtxt']) {
+  for (const name of ['antigravity-oauth-token', 'antigravity-oauth-token-unified', 'antigravity-oauth-token-unified-session', 'installation_id', 'jetski_state.pbtxt']) {
     const src = join(realAgyDir, name);
     if (existsSync(src)) copyFileSync(src, join(isoAgyDir, name));
   }

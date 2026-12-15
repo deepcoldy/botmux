@@ -1407,6 +1407,16 @@ export const ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS = [
   'AGY_CLI_OSC7501_MESSAGES',
 ] as const;
 
+/**
+ * agy 1.5.30 unified OAuth file-storage force switch. Worker sets it per
+ * isolated Linux session when a file credential is staged; forwarded per pane
+ * (same boundary as the OSC keys) so it reaches tmux/tmux-pipe/zellij panes
+ * without seeding a shared tmux server global or deleting a user's own export.
+ */
+export const ANTIGRAVITY_FILE_TOKEN_TRANSPORT_ENV_KEYS = [
+  'AGY_CLI_FORCE_FILE_TOKEN_STORAGE',
+] as const;
+
 /** AtomCode data-root pointer. Excluded from BOTMUX_INJECTED_ENV_KEYS so
  *  scrubTmuxServerGlobalEnv() and PANE_ENV_UNSET_CLAUSE never delete a user's
  *  own tmux-server or rcfile ATOMCODE_HOME export. Stripped from the tmux
@@ -1449,6 +1459,8 @@ const TMUX_CLIENT_STRIP_KEYS: ReadonlySet<string> = new Set([
   // Keep botmux's per-pane Antigravity OSC 7501 settings out of a shared tmux
   // server's global env without scrubbing user-owned server or rcfile values.
   ...ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS,
+  // Same per-pane boundary for the agy 1.5.30 unified file-storage switch.
+  ...ANTIGRAVITY_FILE_TOKEN_TRANSPORT_ENV_KEYS,
   // Keep per-bot isolated ATOMCODE_HOME out of a shared tmux server's global
   // env without scrubbing user-owned server or rcfile values.
   ...ATOMCODE_HOME_TRANSPORT_ENV_KEYS,

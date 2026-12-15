@@ -1,6 +1,9 @@
 import type { BotConfig } from '../../bot-registry.js';
 import { larkHosts, normalizeBrand } from '../../im/lark/lark-runtime-hosts.js';
 import {
+  createLarkRequestExecutor, larkRequestIdentityFromBot,
+} from '../../im/lark/hosted/request-executor.js';
+import {
   createOpenPlatformApiClient, extractOpenPlatformRedirectUrls, extractOpenPlatformScopeEntries,
   prepareFeishuWebSession, type OpenPlatformScopeEntry,
 } from '../../setup/open-platform-automation.js';
@@ -27,7 +30,6 @@ export interface AuthorizationDiagnostics {
 }
 
 const consoleVersions = z.object({ code: z.literal(0), data: z.object({ versions: z.array(z.object({ versionStatus: z.number() })) }) });
-const tenantToken = z.object({ code: z.literal(0), tenant_access_token: z.string().min(1) });
 const tenantScopes = z.object({ code: z.literal(0), data: z.object({ scopes: z.array(z.object({
   scope_name: z.string(), scope_type: z.enum(['user', 'tenant']).optional(), grant_status: z.number(),
 })) }) });
@@ -67,8 +69,9 @@ function consoleUserScopeStatus(entries: OpenPlatformScopeEntry[] | undefined, s
 
 /** Read-only tenant authorization status; an unavailable or ambiguous response never means missing. */
 export async function oncallAuthorizationDiagnostics(bot: BotConfig, settings: OncallSelfImprovementConfig,
-  source: 'local' | 'platform' | undefined, { fetcher = fetch, readConsole = readConsoleSnapshot,
-    signal = AbortSignal.timeout(8000) }: { fetcher?: typeof fetch; readConsole?: typeof readConsoleSnapshot; signal?: AbortSignal } = {},
+  source: 'local' | 'platform' | undefined, { readConsole = readConsoleSnapshot,
+    signal = AbortSignal.timeout(8000), createExecutor = createLarkRequestExecutor,
+  }: { readConsole?: typeof readConsoleSnapshot; signal?: AbortSignal; createExecutor?: typeof createLarkRequestExecutor } = {},
 ): Promise<AuthorizationDiagnostics> {
   const brand = normalizeBrand(bot.brand);
   const hosts = larkHosts(brand, bot.openApiBaseUrl);
@@ -78,14 +81,12 @@ export async function oncallAuthorizationDiagnostics(bot: BotConfig, settings: O
   async function readTenantScopes() {
     if (source !== 'local') return;
     try {
-      const token = tenantToken.safeParse(await fetcher(`${hosts.openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
-        method: 'POST', redirect: 'error', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ app_id: bot.larkAppId, app_secret: bot.larkAppSecret }), signal,
-      }).then(r => r.json()));
-      if (!token.success) return;
-      const result = tenantScopes.safeParse(await fetcher(`${hosts.openApi}/open-apis/application/v6/scopes`, {
-        redirect: 'error', headers: { authorization: `Bearer ${token.data.tenant_access_token}` }, signal,
-      }).then(r => r.json()));
+      const executor = createExecutor(larkRequestIdentityFromBot(bot));
+      const prepared = await executor.prepare({ signal, redirect: 'error' });
+      if (!prepared.ok) return;
+      const result = tenantScopes.safeParse(await executor.requestJson({
+        path: '/open-apis/application/v6/scopes', redirect: 'error', signal,
+      }));
       if (result.success) return result.data.data.scopes;
     } catch { /* Readback is optional; do not infer absence from a failed request. */ }
   }

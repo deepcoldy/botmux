@@ -24,6 +24,7 @@ import {
   ASK_SELECT_ACTION,
   ASK_SUBMIT_ACTION,
   ASK_TOGGLE_ACTION,
+  askCardBodyHasControls,
   askPromptAttachmentText,
   buildAskCard,
   createLarkAskCardDispatcher,
@@ -1512,5 +1513,175 @@ describe('askOptionLayout per-bot 配置（仍接受、校验，但已不影响�
       expect(r.layout, JSON.stringify(bad)).toBeUndefined();
       expect(r.warnings).toHaveLength(1);
     }
+  });
+});
+
+describe('ask buttons --diff', () => {
+  const patch = '--- a/demo.ts\n+++ b/demo.ts\n@@ -1 +1 @@\n-old\n+<at id=all></at>\n';
+  function review(diff: string) {
+    const ask = makePending({ originKind: 'host_explicit', dispatchUuid: 'ask-review', allowTextReply: false });
+    ask.questions[0] = { ...ask.questions[0], allowCustom: false, diff };
+    return ask;
+  }
+
+  it('always ships the full patch attachment and keeps escaped changes on both cards', async () => {
+    const ask = review(patch);
+    const upload = vi.fn(async () => 'file_key');
+    const reply = vi.fn(async (..._args: unknown[]) => 'om_review');
+    await createLarkAskCardDispatcher({ replyMessage: reply, uploadFile: upload }).send(ask);
+    // Diff reviews always deliver the full question+diff file at first send so a
+    // later settled-card truncation of prompt/description/diff stays backed.
+    expect(upload).toHaveBeenCalledTimes(1);
+    const cardCalls = reply.mock.calls.filter(call => call[3] === 'interactive');
+    expect(cardCalls).toHaveLength(1);
+    const json = cardCalls[0]![2] as string;
+    expect(askCardBodyHasControls(json)).toBe(true);
+    const settled = buildAskCard(ask, { kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true });
+    for (const card of [json, settled]) {
+      const panels = allNodes(JSON.parse(card)).filter(n => n.tag === 'collapsible_panel');
+      expect(panels).toHaveLength(1);
+      expect(panels[0].header.title.content).toContain('demo.ts');
+      expect(panels[0].elements[0].content).toContain('-old');
+      expect(card).not.toContain('<at id=all>');
+    }
+  });
+
+  it('sends the entire patch before a limited preview and keeps the file UUID on retry', async () => {
+    const diff = patch.replace('<at id=all></at>', 'x'.repeat(3000) + 'tail');
+    const ask = review(diff);
+    const files: string[] = [];
+    const reply = vi.fn(async (..._args: unknown[]) => 'om_receipt');
+    const dispatch = createLarkAskCardDispatcher({ replyMessage: reply,
+      uploadFile: async (_app, path) => { files.push(readFileSync(path, 'utf8')); return 'file_key'; } });
+    await dispatch.send(ask);
+    await dispatch.send(ask);
+    expect(files).toHaveLength(2);
+    expect(files[0]).toContain(diff);
+    expect(reply.mock.calls.map(c => c[3])).toEqual(['file', 'interactive', 'file', 'interactive']);
+    expect(reply.mock.calls[0]![5]).toBeTruthy();
+    expect(reply.mock.calls[0]![5]).toEqual(reply.mock.calls[2]![5]);
+    expect(reply.mock.calls[0]![5]).not.toEqual(ask.dispatchUuid);
+  });
+
+  it('does not offer approval after a permanent attachment failure', async () => {
+    const ask = review(patch.replace('old', 'x'.repeat(4096)));
+    const reply = vi.fn();
+    const upload = vi.fn(async () => { throw new Error('upload rejected'); });
+    await expect(createLarkAskCardDispatcher({ replyMessage: reply, uploadFile: upload }).send(ask)).rejects.toThrow();
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(reply).not.toHaveBeenCalled();
+  });
+
+  it('keeps the settled card within the wire limit when a large diff meets a long answer', async () => {
+    // A diff preview close to its budget plus a long free-text answer would push
+    // the terminal card past Feishu's 30 KiB PATCH limit; the answer is already
+    // accepted, so the settled card must degrade instead of staying actionable.
+    const padOld = 'old-content-padding-'.repeat(12);
+    const padNew = 'new-content-padding-'.repeat(12);
+    const lines: string[] = [];
+    for (let i = 0; i < 30; i++) {
+      lines.push(`-old line number ${i} ${padOld}`);
+      lines.push(`+new line number ${i} ${padNew}`);
+    }
+    const largeDiff = '--- a/config.ts\n+++ b/config.ts\n@@ -1,30 +1,30 @@\n' + lines.join('\n') + '\n';
+    const ask = review(largeDiff);
+    ask.cardMessageId = 'om_card';
+    const result: AskResult = {
+      kind: 'answered', answers: [['y']], by: 'ou_test', comment: 'a'.repeat(20_000),
+      customAnswers: null, inputs: null, notes: null, timedOut: false,
+    };
+
+    const json = buildAskCard(ask, result);
+    const wire = turnReplyCardRequestBytes(json, ask.chatId, ask.dispatchUuid);
+    expect(wire).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    expect(askCardBodyHasControls(json)).toBe(false);
+
+    // The real settle PATCH path must deliver a fitting card to Feishu; a mock
+    // that enforces the limit (like Feishu) rejects an oversize payload.
+    let patched: string | undefined;
+    const updateMessage = vi.fn(async (_app: string, _messageId: string, cardJson: string) => {
+      if (turnReplyCardRequestBytes(cardJson, ask.chatId, ask.dispatchUuid) > TURN_REPLY_CARD_MAX_BYTES) {
+        throw new Error('card too large');
+      }
+      patched = cardJson;
+      return {} as never;
+    });
+    await createLarkAskCardDispatcher({ updateMessage }).onSettle(ask, result);
+    expect(updateMessage).toHaveBeenCalledTimes(1);
+    expect(patched).toBeDefined();
+    expect(turnReplyCardRequestBytes(patched!, ask.chatId, ask.dispatchUuid)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+  });
+
+  it('keeps a fully-shown diff full in the settled card instead of dangling an attachment notice', async () => {
+    // Third review P2: a full pending diff sent NO attachment, but a long
+    // retirement reason forced the settled render to shrink the diff and claim
+    // "full diff in attachment". The terminal card must retain the full diff
+    // (bounding only the long reason) so no unsent attachment is referenced.
+    const diffLines: string[] = [];
+    for (let i = 0; i < 20; i++) {
+      diffLines.push(`-old line ${i}`, `+new line ${i}`);
+    }
+    const fullDiff = '--- a/x.ts\n+++ b/x.ts\n@@ -1,20 +1,20 @@\n' + diffLines.join('\n') + '\n';
+    const ask = review(fullDiff);
+    ask.cardMessageId = 'om_card';
+    const pending = renderAskCard(ask);
+    expect(pending.diffTruncated).toBe(false);
+
+    const result: AskResult = {
+      kind: 'invalidated', reason: '退'.repeat(16_000), selected: null, by: null, comment: null, timedOut: false,
+    };
+    const settled = renderAskCard(ask, result);
+    expect(settled.diffTruncated).toBe(false);
+    const wire = turnReplyCardRequestBytes(settled.json, ask.chatId, ask.dispatchUuid);
+    expect(wire).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    expect((settled.json.match(/collapsible_panel/g) || []).length).toBe(1);
+    const attachmentPhrase = tr('card.ask.diff_attachment', undefined, getDefaultLocale());
+    expect(settled.json).not.toContain(attachmentPhrase);
+    expect(askCardBodyHasControls(settled.json)).toBe(false);
+
+    // The real settle PATCH carries exactly that card and needs no attachment
+    // make-up send because no thumbnail/notice is present.
+    const uploadFile = vi.fn(async () => 'file_key');
+    const replyMessage = vi.fn(async () => 'om_file');
+    const updateMessage = vi.fn(async () => ({} as never));
+    await createLarkAskCardDispatcher({ uploadFile, replyMessage, updateMessage }).onSettle(ask, result);
+    expect(updateMessage).toHaveBeenCalledTimes(1);
+    expect(uploadFile).not.toHaveBeenCalled();
+  });
+
+  it('ships one full-text attachment at first send that backs later prompt/desc truncation', async () => {
+    // Fourth review P2: a long answer can force the SETTLED card to truncate the
+    // prompt/option descriptions even though the pending card showed them whole.
+    // The uniform first-send attachment (full prompt + options + diff) backs any
+    // such later notice and is delivered before the card.
+    const ask = review('--- a/demo.ts\n+++ b/demo.ts\n@@ -1 +1 @@\n-old\n+new\n');
+    ask.questions[0]!.prompt = '字'.repeat(704);
+    ask.questions[0]!.options = [
+      { key: 'y', label: '采纳', description: '描'.repeat(400) },
+      { key: 'n', label: '拒绝', description: '述'.repeat(400) },
+    ];
+    ask.questions[0]!.allowCustom = false;
+    const files: string[] = [];
+    const upload = vi.fn(async (_app: string, path: string) => { files.push(readFileSync(path, 'utf8')); return 'file_key'; });
+    const reply = vi.fn(async (..._args: unknown[]) => 'om_review');
+    await createLarkAskCardDispatcher({ replyMessage: reply, uploadFile: upload }).send(ask);
+    expect(upload).toHaveBeenCalledTimes(1);
+    // The single attachment carries the complete prompt, descriptions and diff.
+    expect(files[0]).toContain('字'.repeat(704));
+    expect(files[0]).toContain('描'.repeat(400));
+    expect(files[0]).toContain('述'.repeat(400));
+    expect(files[0]).toContain('-old');
+    const fileIndex = reply.mock.calls.findIndex(call => call[3] === 'file');
+    const cardIndex = reply.mock.calls.findIndex(call => call[3] === 'interactive');
+    expect(fileIndex).toBeGreaterThanOrEqual(0);
+    expect(cardIndex).toBeGreaterThan(fileIndex);
+
+    const result: AskResult = {
+      kind: 'answered', answers: [['y']], by: 'ou_test', comment: 'a'.repeat(20_000),
+      customAnswers: null, inputs: null, notes: null, timedOut: false,
+    };
+    const settled = buildAskCard(ask, result);
+    expect(turnReplyCardRequestBytes(settled, ask.chatId, ask.dispatchUuid)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    expect(askCardBodyHasControls(settled)).toBe(false);
   });
 });

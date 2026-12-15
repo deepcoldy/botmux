@@ -92,7 +92,7 @@ describe('unified history composer in Chromium', () => {
               </section>
               {optimistic && <section className="browser-message" data-testid="optimistic-message">{optimistic.content}</section>}
               <div className="history-modal-footer"><UserBridgeComposer
-                sessionId={sessionId} open assistantEnabled assistantHistory={history}
+                sessionId={sessionId} open assistantEnabled assistantOwnerActions assistantHistory={history}
                 replyTo={replyTo} onReplyTargetChange={setReplyTo}
                 onMessageSent={setOptimistic} refreshDelaysMs={[5000]}
               /></div>

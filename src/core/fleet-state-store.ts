@@ -35,13 +35,11 @@ export function parseFleetState(raw: unknown): FleetState | null {
       restarts: Number.isSafeInteger(q.restarts) ? (q.restarts as number) : 0,
       lastExitCode: typeof q.lastExitCode === 'number' ? q.lastExitCode : null,
       startedAt: typeof q.startedAt === 'string' ? q.startedAt : null,
-      // Optional, external members only. This normalizer is a WHITELIST — any
-      // field not copied here is silently dropped on the next read, so a new
-      // FleetProcState field has to be added in both places or it never
-      // round-trips. Kept absent (rather than `undefined`) when missing so bot
-      // and dashboard entries serialize byte-identically to before.
+      // Optional fields are a WHITELIST — every new FleetProcState field must
+      // round-trip here or it disappears on the next read.
       ...(typeof q.configHash === 'string' ? { configHash: q.configHash } : {}),
       ...(typeof q.processStart === 'string' ? { processStart: q.processStart } : {}),
+      ...(typeof q.startCommandId === 'string' ? { startCommandId: q.startCommandId } : {}),
     });
   }
   return {

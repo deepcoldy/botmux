@@ -97,9 +97,11 @@ export function createDirectLarkClient(options: CreateDirectLarkClientOptions): 
   return new Client({
     appId: options.appId,
     ...larkCredentialParams({
+      appId: options.appId,
       larkAppSecret: options.appSecret,
       clientAssertion: options.clientAssertion,
     }),
+    ...(options.clientAssertion?.oauthBaseUrl ? { oauthBaseUrl: options.clientAssertion.oauthBaseUrl } : {}),
     domain: options.domain ?? larkSdk().Domain.Feishu,
     ...(options.logger ? { logger: options.logger } : {}),
     ...(options.httpInstance ? { httpInstance: options.httpInstance } : {}),

@@ -486,6 +486,16 @@ describe('agent authorization', () => {
     expect(await response.json()).toEqual({ ok: false, error: 'authorization_request_failed' });
   });
 
+  it('returns an actionable authorization-code fallback when hosted device flow is unsupported', async () => {
+    vi.mocked(tokens.requestUserAuthorization).mockRejectedValue(new tokens.HostedDeviceFlowUnsupportedError());
+    const response = await post();
+    expect(response.status).toBe(501);
+    const body = await response.json();
+    expect(body).toMatchObject({ ok: false, error: 'device_flow_unsupported' });
+    expect(body.message).toContain('设备授权');
+    expect(body.message).toContain('/login');
+  });
+
   it('rejects a turn change while creating the device grant', async () => {
     vi.mocked(tokens.requestUserAuthorization).mockImplementation(async () => {
       session.managedTurnOrigin.turnId = 'om_next';
@@ -505,6 +515,27 @@ describe('agent authorization', () => {
     vi.mocked(tokens.requestUserAuthorization).mockImplementation(async (...args) => {
       expect(args[5]()).toBe(true);
       source['lark-user'] = 'platform';
+      expect(args[5]()).toBe(false);
+      return { authUrl: AUTH_URL, scopes: [], expiresIn: 600, poll };
+    });
+    const response = await post();
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ ok: false, error: 'auth_request_expired' });
+  });
+
+  it('expires an in-flight hosted authorization when its credential binding changes', async () => {
+    const botConfig = {
+      larkAppId: 'cli_test', larkAppSecret: '',
+      larkTransport: {
+        mode: 'hosted' as const, platformUrl: 'https://platform.example.test',
+        credentialRef: '/private/hosted-old.json', hostedBotId: 'hb_test',
+      },
+      triggerUserAuth: { enabled: true, tools: ['lark-cli'] },
+    };
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: botConfig } as any);
+    vi.mocked(tokens.requestUserAuthorization).mockImplementation(async (...args) => {
+      expect(args[5]()).toBe(true);
+      botConfig.larkTransport = { ...botConfig.larkTransport, credentialRef: '/private/hosted-new.json' };
       expect(args[5]()).toBe(false);
       return { authUrl: AUTH_URL, scopes: [], expiresIn: 600, poll };
     });
@@ -537,6 +568,17 @@ describe('agent authorization', () => {
     expect(response.status).toBe(400);
     expect(await response.json()).toEqual({ ok: false, status: 'failed', error: 'authorization_user_mismatch' });
     expect(cliIdentity.refreshSessionIdentity).not.toHaveBeenCalled();
+  });
+
+  it('includes the /login fallback when an established device flow becomes unsupported', async () => {
+    requestId = (await (await post()).json()).requestId;
+    poll.mockResolvedValue({ status: 'failed', error: 'device_flow_unsupported' });
+    const response = await post('auth-status', { requestId });
+    expect(response.status).toBe(400);
+    const body = await response.json();
+    expect(body).toMatchObject({ ok: false, status: 'failed', error: 'device_flow_unsupported' });
+    expect(body.message).toContain('设备授权');
+    expect(body.message).toContain('/login');
   });
 
   it('tells the agent which scopes the grant left out and that the app version awaits enterprise review', async () => {
@@ -1311,7 +1353,8 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
       expect(body).toMatchObject({ ok: true, status: 'delivered', delivery: 'platform_dm' });
       expect(JSON.stringify(body)).not.toMatch(/https?:/);
       expect(platformRequest).toHaveBeenCalledTimes(1);
-      expect(platformRequest.mock.calls[0][0]).toEqual({ unionId: 'on_sender', appId: 'cli_test', tools: ['bytedcli'], sessionId: 'auth-session', turnId: 'om_turn' });
+      expect(platformRequest.mock.calls[0][0]).toEqual({ unionId: 'on_sender', appId: 'cli_test', tools: ['bytedcli'], sessionId: 'auth-session', turnId: 'om_turn',
+        replyAnchor: { replyToMessageId: 'om_turn', rootMessageId: 'om_root', replyInThread: true } });
       expect(dm).not.toHaveBeenCalled();
       expect(ephemeral).not.toHaveBeenCalled();
       expectNoDeviceLogin();
@@ -1349,7 +1392,8 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
         },
       } } as any);
       expect(await (await ask({ provider: 'bytedcli' })).json()).toMatchObject({ ok: true, delivery: 'platform_dm' });
-      expect(platformRequest).toHaveBeenCalledExactlyOnceWith({ unionId: 'on_sender', appId: 'cli_test', tools: ['bytedcli'], sessionId: 'auth-session', turnId: 'om_turn' });
+      expect(platformRequest).toHaveBeenCalledExactlyOnceWith({ unionId: 'on_sender', appId: 'cli_test', tools: ['bytedcli'], sessionId: 'auth-session', turnId: 'om_turn',
+        replyAnchor: { replyToMessageId: 'om_turn', rootMessageId: 'om_root', replyInThread: true } });
       expectNoDeviceLogin();
     });
 

@@ -65,6 +65,7 @@ import {
   findCompletedAntigravityTurnIdsPaired,
 } from '../../src/services/antigravity-transcript.js';
 import { shouldAcceptAntigravityDiscoveredSessionId } from '../../src/services/antigravity-bridge-decision.js';
+import { shouldEmitAntigravityBackgroundReply } from '../../src/services/antigravity-background-reply.js';
 import { minimaxCompactQueueSuppressesPromptReady } from '../../src/core/inject-queue-policy.js';
 import { inputForcesSerialTurn, resolveInitEffectivePrompt } from '../../src/utils/pending-input-queue.js';
 import { clearStatuslineSnapshot } from '../../src/services/statusline-snapshot.js';
@@ -78,6 +79,7 @@ import { migrateLegacySandboxFields } from '../../src/adapters/cli/fs-policy.js'
 import { envSandboxMode } from '../../src/adapters/cli/sandbox-mode.js';
 import { validateCodexConfigHome } from '../../src/services/codex-config-home.js';
 import { setWorkerSessionTempRoot } from '../../src/core/session-temp.js';
+import { syncClientAssertionApp } from '../../src/im/lark/lark-auth.js';
 import { traexQuestionFlowVisible } from '../../src/utils/traex-question-page.js';
 import { TraexTurnCompletionTracker } from '../../src/services/traex-turn-completion.js';
 import {
@@ -564,6 +566,10 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
   const resolve = (key: string | symbol): unknown => {
     if (key in scope) return scope[key as string];
     if (key === 'activeTurnAuthority') return scope.activeTurnAuthority ??= new ActiveTurnAuthority();
+    if (key === 'restoreStalePendingInterruptionPromotion') {
+      if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
+      return dependencies.get(key);
+    }
     // Non-startup fixtures retain a real, unarmed per-spawn Pi gate.
     if (key === 'piSubmitReadyGate') return scope.piSubmitReadyGate ??= new PiSubmitReadyGate();
     if (key === 'PiSubmitReadyGate') return PiSubmitReadyGate;
@@ -809,6 +815,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'resolveAntigravitySpawnStoreOptions') return resolveAntigravitySpawnStoreOptions;
     if (key === 'drainAntigravityTranscript') return drainAntigravityTranscript;
     if (key === 'shouldAcceptAntigravityDiscoveredSessionId') return shouldAcceptAntigravityDiscoveredSessionId;
+    if (key === 'shouldEmitAntigravityBackgroundReply') return shouldEmitAntigravityBackgroundReply;
     if (key === 'findCompletedAntigravityTurnIdsPaired') return findCompletedAntigravityTurnIdsPaired;
     if (key === 'antigravityTurnFailedWithoutOutput') return antigravityTurnFailedWithoutOutput;
     if (key === 'antigravityTurnAnsweredInTranscript') return antigravityTurnAnsweredInTranscript;
@@ -972,6 +979,10 @@ export function loadWorkerMessageHandler(name: string, scope: Record<string, unk
     // cannot see worker.ts's module import, so wire the real setter (Bun shard
     // worker-absorbed-reply / queued-activation-reattach exercise init).
     if (key === 'setWorkerSessionTempRoot') return setWorkerSessionTempRoot;
+    // PR #5256 wires syncClientAssertionApp into the init IPC case; the
+    // AST-extracted handler cannot see worker.ts's static module import, so
+    // resolve the real registry sync here (Bun worker init/recovery shards).
+    if (key === 'syncClientAssertionApp') return syncClientAssertionApp;
       return (globalThis as any)[key];
     },
     set: (target, key, value) => { target[key as string] = value; return true; },

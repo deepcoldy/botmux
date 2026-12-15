@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { ScheduledTask } from '../types.js';
 
 /**
@@ -27,6 +28,13 @@ export function scheduleTaskAuthorizationFingerprint(task: ScheduledTask): strin
     task.ownerAccess ?? '',
     claim ? [claim.larkAppId, claim.openId, claim.unionId] : null,
   ]);
+}
+
+/** Opaque, fixed-size card revision. The raw fingerprint contains user and chat
+ * identifiers and must not be copied into a callback value. This digest is a
+ * concurrency token, never a substitute for the operator permission check. */
+export function scheduleTaskAuthorizationRevision(task: ScheduledTask): string {
+  return createHash('sha256').update(scheduleTaskAuthorizationFingerprint(task)).digest('base64url');
 }
 
 /** Thrown by a management mutator when the live task generation no longer

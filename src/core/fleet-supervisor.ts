@@ -878,7 +878,7 @@ export class FleetSupervisor {
    *  `botmux start-bot`. Idempotent: a no-op if that bot is already online+alive.
    *  Registers the spec so a later exit is handled with the right identity, and
    *  clears any explicit-stop mark (an explicit start overrides a prior stop). */
-  startOneBot(spec: FleetBotSpec): void {
+  startOneBot(spec: FleetBotSpec, startCommandId?: string): void {
     if (this.stopping) return;
     spec = this.resolveDaemonSpec(spec);
     const occupant = this.knownSpecs.get(spec.name);
@@ -912,7 +912,7 @@ export class FleetSupervisor {
       this.log(`start-bot ${spec.name}: already online (pid ${proc.pid})`);
       return;
     }
-    this.spawnBot(spec, /* isRestart */ false, error => { throw error; });
+    this.spawnBot(spec, /* isRestart */ false, error => { throw error; }, startCommandId);
   }
 
   /** Replace one external definition only after its previous child has exited.
@@ -1075,7 +1075,7 @@ export class FleetSupervisor {
       const spec: FleetBotSpec = known?.appId === cmd.appId ? known : { name: cmd.name, appId: cmd.appId, botIndex: cmd.botIndex };
       if (cmd.op === 'start-bot') {
         try {
-          this.startOneBot(spec);
+          this.startOneBot(spec, cmd.startCommandId);
         } catch (error) {
           this.log(`start-bot ${spec.name} failed: ${error instanceof Error ? error.message : error}`);
         }
@@ -1328,6 +1328,7 @@ export class FleetSupervisor {
   private spawnBot(
     spec: FleetBotSpec, isRestart: boolean,
     rejectAdmission: (error: unknown) => void = error => this.log(`scheduled start of ${spec.name} failed: ${error}`),
+    startCommandId?: string,
   ): void {
     if (this.stopping) return;
     // A full reconcile may remove/reassign this member while retirement waits.
@@ -1354,7 +1355,7 @@ export class FleetSupervisor {
         // The same cancellable start slot covers recovery and crash backoff.
         const timer = setTimeout(() => {
           this.restartTimers.delete(spec.name);
-          this.spawnBot(spec, isRestart);
+          this.spawnBot(spec, isRestart, undefined, startCommandId);
         }, 100);
         this.restartTimers.set(spec.name, timer);
       } else {
@@ -1391,7 +1392,7 @@ export class FleetSupervisor {
       // restartTimers, so a requested shutdown still drains normally.
       const timer = setTimeout(() => {
         this.restartTimers.delete(spec.name);
-        this.spawnBot(spec, isRestart);
+        this.spawnBot(spec, isRestart, undefined, startCommandId);
       }, 1000);
       this.restartTimers.set(spec.name, timer);
       return;
@@ -1515,9 +1516,13 @@ export class FleetSupervisor {
         // "running and current". Only external members have one.
         if (spec.external?.configHash !== undefined) existing.configHash = spec.external.configHash;
         else delete existing.configHash;
+        if (startCommandId) existing.startCommandId = startCommandId;
+        else delete existing.startCommandId;
         if (child.pid) existing.processStart = readFleetDurableProcessIdentity(child.pid);
       } else {
-        cur.procs.push({ ...freshProc(spec.name, spec.appId, child.pid ?? 0, now, spec.external?.configHash) });
+        const fresh = freshProc(spec.name, spec.appId, child.pid ?? 0, now, spec.external?.configHash);
+        if (startCommandId) fresh.startCommandId = startCommandId;
+        cur.procs.push(fresh);
         if (child.pid) cur.procs[cur.procs.length - 1].processStart = readFleetDurableProcessIdentity(child.pid);
       }
       generation = existing?.generation ?? cur.procs[cur.procs.length - 1].generation;

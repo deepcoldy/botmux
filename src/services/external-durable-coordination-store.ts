@@ -13,6 +13,8 @@ import type {
   ControlOperationMutationResult,
   DeleteAuxiliaryStateInput,
   DeleteAuxiliaryStateResult,
+  DeleteSessionInput,
+  DeleteSessionResult,
   DurableAuxiliaryStateRecord,
   DurableCoordinationStore,
   DurableControlOperationRecord,
@@ -312,6 +314,9 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
             return lease;
           }
         : undefined;
+      this.deleteSession = response.capabilities?.includes('deleteSession')
+        ? async input => await this.call('deleteSession', input) as unknown as DeleteSessionResult
+        : undefined;
       this.deleteAuxiliaryState = response.capabilities?.includes('deleteAuxiliaryState')
         ? async input => await this.call('deleteAuxiliaryState', input) as unknown as DeleteAuxiliaryStateResult
         : undefined;
@@ -552,6 +557,8 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
   async writeSession(input: WriteSessionInput): Promise<WriteSessionResult> {
     return await this.call('writeSession', input) as unknown as WriteSessionResult;
   }
+
+  deleteSession?: (input: DeleteSessionInput) => Promise<DeleteSessionResult>;
 
   async readAuxiliaryState(stateKey: string): Promise<DurableAuxiliaryStateRecord | undefined> {
     const result = await this.call('readAuxiliaryState', stateKey);

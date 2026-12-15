@@ -88,6 +88,36 @@ describe('Antigravity background delivery recovery', () => {
     expect(readAntigravityBackgroundDelivery(path, identity)?.status).toBe('pending');
   });
 
+  it('does not create a durable tombstone for a policy skip before any POST intent', () => {
+    vi.useFakeTimers({ now: 1000 });
+    const path = fixture();
+    skipAntigravityBackgroundDelivery(path, identity, candidate.uuid, false);
+    expect(readAntigravityBackgroundDelivery(path, identity)).toBeUndefined();
+    vi.advanceTimersByTime(2 * 60 * 60_000);
+    expect(beginAntigravityBackgroundDelivery(path, identity, candidate.uuid, true))
+      .toMatchObject({ status: 'pending', at: Date.now(), replyUuid: candidate.uuid });
+  });
+
+  it('reopens a skipped preview only for a preserved final with the original provider identity', () => {
+    vi.useFakeTimers({ now: 1000 });
+    const path = fixture();
+    beginAntigravityBackgroundDelivery(path, identity, candidate.uuid);
+    const preview = new AntigravityBackgroundReplyPreview(() => path);
+    preview.take(owner, candidate, scope)!;
+    skipAntigravityBackgroundDelivery(path, identity, candidate.uuid);
+    preview.skip(owner.turnId, owner.dispatchAttempt, candidate.uuid);
+
+    expect(preview.take(owner, candidate, scope)).toBeUndefined();
+    expect(beginAntigravityBackgroundDelivery(path, identity, candidate.uuid)?.status).toBe('skipped');
+
+    const preserved = preview.take(owner, { ...candidate, antigravityBackgroundProgress: true }, scope);
+    expect(preserved).toMatchObject({ replyUuid: candidate.uuid, answer: identity.text });
+    const reopened = beginAntigravityBackgroundDelivery(path, identity, preserved!.replyUuid, true);
+    expect(reopened).toMatchObject({ replyUuid: candidate.uuid, status: 'pending', at: 1000 });
+    completeAntigravityBackgroundDelivery(path, identity, 'om_preserved');
+    expect(preview.hasAcknowledgedText(owner, identity.text, Date.now(), scope)).toBe(true);
+  });
+
   it('a durable skip survives worker restart and a late successful POST/ACK', () => {
     const path = fixture();
     beginAntigravityBackgroundDelivery(path, identity, candidate.uuid);
@@ -103,6 +133,16 @@ describe('Antigravity background delivery recovery', () => {
     expect(restarted.hasAcknowledgedText(owner, identity.text, Date.now(), scope)).toBe(false);
   });
 
+  it('does not erase a delivered receipt with a late speculative-preview skip', () => {
+    const path = fixture();
+    beginAntigravityBackgroundDelivery(path, identity, candidate.uuid);
+    completeAntigravityBackgroundDelivery(path, identity, 'om_delivered');
+    skipAntigravityBackgroundDelivery(path, identity, candidate.uuid);
+    expect(readAntigravityBackgroundDelivery(path, identity)).toMatchObject({
+      status: 'delivered', messageId: 'om_delivered', replyUuid: candidate.uuid,
+    });
+  });
+
   it('a skipped auxiliary card unblocks completion without claiming the answer was delivered', () => {
     const preview = new AntigravityBackgroundReplyPreview();
     const sent = preview.take(owner, candidate, scope)!;
@@ -113,6 +153,15 @@ describe('Antigravity background delivery recovery', () => {
     expect(preview.hasUnacknowledgedText(owner, identity.text)).toBe(false);
     expect(preview.hasAcknowledgedText(owner, identity.text)).toBe(false);
     expect(preview.take(owner, candidate, scope)).toBeUndefined();
+  });
+
+  it('does not let an in-memory preview skip suppress the later preservation event', () => {
+    const preview = new AntigravityBackgroundReplyPreview();
+    preview.take(owner, candidate, scope)!;
+    preview.skip(owner.turnId, owner.dispatchAttempt, candidate.uuid);
+    expect(preview.take(owner, candidate, scope)).toBeUndefined();
+    expect(preview.take(owner, { ...candidate, antigravityBackgroundProgress: true }, scope))
+      .toMatchObject({ replyUuid: candidate.uuid, answer: identity.text });
   });
 
   it('preserves literal adopt-mode sentinel text in durable receipts', () => {

@@ -32,6 +32,7 @@ import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
+import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { accessForPath, canonicalizeUserAllowRules, compileToBwrap, mergeFsRules, relocateSymlinkedBaselineRules, type FsPolicy, type FsRule } from '../cli/fs-policy.js';
 import { bwrapExecutable, bwrapSupportsDisableUserns, bwrapNamespaceDocUrl, classifyBwrapNamespaceFailure, type BwrapNamespaceFailure } from '../../core/system-bwrap.js';
 import { CA_BUNDLE_ENV_KEYS, PROXY_ENV_KEYS } from '../../utils/child-env.js';
@@ -2352,6 +2353,14 @@ export function startOutboxWatcher(
   baseEnv: NodeJS.ProcessEnv,
   sessionId: string,
   opts: {
+    /** Optional per-session host-tool HTTP handler on an outbox Unix socket.
+     * The watcher owns its lifetime across restore/transfer; authentication,
+     * argv validation and durable receipts remain in the supplied handler. */
+    hostToolServer?: {
+      socketPath: string;
+      handle: (req: IncomingMessage, res: ServerResponse) => void;
+      onClose?: () => void;
+    };
     /** Host-side authorization for a relay's claimed origin capability. When
      *  absent the relay still runs, but carries NO durable origin — a missing
      *  hook must never let the sandbox promote its own origin fields. */
@@ -2405,6 +2414,26 @@ export function startOutboxWatcher(
     try { const st = lstatSync(outbox); return st.isDirectory() && !st.isSymbolicLink() && st.dev === outboxIdentity.dev && st.ino === outboxIdentity.ino; }
     catch { return false; }
   };
+
+  const hostToolServer = opts.hostToolServer ? createHttpServer((req, res) => {
+    try { opts.hostToolServer!.handle(req, res); }
+    catch {
+      if (!res.headersSent) res.writeHead(500, { 'content-type': 'application/json' });
+      res.end('{"error":"riff_host_unavailable"}');
+    }
+  }) : undefined;
+  let hostToolSocketIdentity: { dev: number; ino: number } | undefined;
+  if (hostToolServer && opts.hostToolServer) {
+    const { socketPath } = opts.hostToolServer;
+    try { if (outboxIntact()) rmSync(socketPath, { force: true }); } catch { /* listen fails closed below */ }
+    hostToolServer.on('error', () => { /* the client keeps its explicit transport-unknown failure */ });
+    hostToolServer.on('listening', () => {
+      try { const stat = lstatSync(socketPath); hostToolSocketIdentity = { dev: stat.dev, ino: stat.ino }; }
+      catch { /* no owned endpoint to clean up */ }
+    });
+    hostToolServer.listen(socketPath);
+    hostToolServer.unref();
+  }
 
   const finish = (id: string, reqPath: string, name: string, staged: string[], code: number, stdout: string, stderr: string, extra?: Record<string, unknown>) => {
     // 先消费请求、再发布响应：任何人看到 res.json 时，req.json 都已不在。
@@ -2636,7 +2665,19 @@ export function startOutboxWatcher(
 
   const timer = setInterval(tick, 200);
   timer.unref?.();
-  return () => clearInterval(timer);
+  return () => {
+    clearInterval(timer);
+    if (hostToolServer && opts.hostToolServer) {
+      hostToolServer.close();
+      try {
+        const current = lstatSync(opts.hostToolServer.socketPath);
+        if (hostToolSocketIdentity && current.dev === hostToolSocketIdentity.dev && current.ino === hostToolSocketIdentity.ino) {
+          rmSync(opts.hostToolServer.socketPath, { force: true });
+        }
+      } catch { /* already absent */ }
+      opts.hostToolServer.onClose?.();
+    }
+  };
 }
 
 // Single definition, re-exported for the callers that historically imported it

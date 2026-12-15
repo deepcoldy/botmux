@@ -50,6 +50,24 @@ describe('dashboard native Feishu feed groups', () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 
+  it('threads clientAssertion through owner token resolution for keyless standalone Dashboard bots', async () => {
+    // Standalone Dashboard does not run the daemon's registerBot sync, so the
+    // assertion config must travel explicitly through the feed-group Pick types
+    // into resolveOwnerUserToken (auth-url route passes it to generateAuthUrl).
+    const clientAssertion = { command: '/usr/bin/signer', oauthBaseUrl: 'https://oauth.example.com' };
+    const keylessBot = { ...bot, larkAppSecret: '', clientAssertion };
+    const fetcher = vi.fn().mockResolvedValue(response({ code: 0, data: { groups: [] } }));
+    await listFeedGroups(keylessBot as any, fetcher);
+    expect(resolveOwnerUserToken).toHaveBeenCalledWith(
+      'cli_test',
+      '',
+      'feishu',
+      undefined,
+      undefined,
+      clientAssertion,
+    );
+  });
+
   it('surfaces partial add failures', async () => {
     const fetcher = vi.fn().mockResolvedValue(response({
       code: 0,

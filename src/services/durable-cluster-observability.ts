@@ -16,6 +16,12 @@ import {
 } from './durable-replica-pool.js';
 import { parseDurablePrimarySessionRecord } from './durable-session-primary.js';
 import {
+  DURABLE_SESSION_CAPACITY_DEFAULT_LIMIT,
+  evaluateDurableSessionCapacity,
+  readDurableSessionRetentionStatus,
+  type DurableSessionCapacitySnapshot,
+} from './durable-session-retention.js';
+import {
   DURABLE_SCHEDULE_FIRE_GC_LEASE_KEY,
   DURABLE_SCHEDULE_FIRE_PREFIX,
   DURABLE_SCHEDULE_UNADMITTED_TIMEOUT_DEFAULT_MS,
@@ -77,6 +83,24 @@ export interface ClusterDurableSessionsSummary {
   quarantined: number;
   byApp: ClusterAppSessionCount[];
   truncated: boolean;
+  /** Physical row count across active + closed + residualShadow + quarantined (cluster-wide unfiltered scans). */
+  totalRows?: number;
+  /** Residual `botmux.session.shadow` rows still present in `durable_sessions`. */
+  residualShadow?: number;
+  /** Oldest row `updatedAt` (Unix ms) observed in `durable_sessions`. */
+  oldestUpdatedAt?: number;
+  /** Oldest closed canonical session `closedAt` (Unix ms) observed. */
+  oldestClosedAt?: number;
+  /** Capacity utilization and high-water alert against the provider row limit (unfiltered cluster scans). */
+  capacity?: DurableSessionCapacitySnapshot;
+  /** Persisted telemetry from the latest cluster-wide durable_sessions retention GC sweep. */
+  retentionGc?: {
+    supported: boolean;
+    lastSweepAt?: number;
+    lastDeleted?: number;
+    lastErrors?: number;
+    growthRowsPerHour?: number;
+  };
 }
 
 /**
@@ -727,11 +751,12 @@ function summarizeLocalSessions(
 }
 
 export async function summarizeDurableSessions(
-  store: Pick<DurableCoordinationStore, 'listSessions'>,
+  store: Pick<DurableCoordinationStore, 'listSessions'> & Partial<Pick<DurableCoordinationStore, 'readAuxiliaryState' | 'deleteSession' | 'readStoreTime'>>,
   options?: {
     larkAppId?: string;
     pageLimit?: number;
     maxPages?: number;
+    capacityLimit?: number;
     signal?: AbortSignal;
   },
 ): Promise<ClusterDurableSessionsSummary> {
@@ -752,7 +777,10 @@ export async function summarizeDurableSessions(
   let total = 0;
   let active = 0;
   let closed = 0;
+  let residualShadow = 0;
   let quarantined = 0;
+  let oldestUpdatedAt: number | undefined;
+  let oldestClosedAt: number | undefined;
   let truncated = false;
   const byApp = new Map<string, ClusterAppSessionCount>();
   let afterSessionKey: string | undefined;
@@ -773,6 +801,15 @@ export async function summarizeDurableSessions(
       throw new Error('durable_session_cursor_not_advancing');
     }
     for (const rec of listed.records as DurableSessionRecord[]) {
+      if (
+        !appFilter
+        && typeof rec.updatedAt === 'number'
+        && Number.isSafeInteger(rec.updatedAt)
+        && rec.updatedAt >= 0
+        && (oldestUpdatedAt === undefined || rec.updatedAt < oldestUpdatedAt)
+      ) {
+        oldestUpdatedAt = rec.updatedAt;
+      }
       const rawVal = rec.value && typeof rec.value === 'object' && !Array.isArray(rec.value)
         ? rec.value as Record<string, unknown>
         : undefined;
@@ -781,8 +818,10 @@ export async function summarizeDurableSessions(
         continue;
       }
       // Shadow projections left at the same key before switching to primary mode
-      // count as no canonical primary session per durable-session-primary contract.
+      // count as no canonical primary session per durable-session-primary contract,
+      // but still occupy physical rows toward the provider row cap.
       if (rawVal.type === 'botmux.session.shadow') {
+        residualShadow += 1;
         continue;
       }
       if (rawVal.type !== 'botmux.session.primary') {
@@ -806,8 +845,20 @@ export async function summarizeDurableSessions(
       if (appFilter && larkAppId !== appFilter) continue;
 
       total += 1;
-      if (status === 'closed') closed += 1;
-      else active += 1;
+      if (status === 'closed') {
+        closed += 1;
+        if (typeof session.closedAt === 'string' && session.closedAt.trim()) {
+          const parsedClosedAt = Date.parse(session.closedAt);
+          if (Number.isFinite(parsedClosedAt) && parsedClosedAt >= 0) {
+            const ms = Math.floor(parsedClosedAt);
+            if (oldestClosedAt === undefined || ms < oldestClosedAt) {
+              oldestClosedAt = ms;
+            }
+          }
+        }
+      } else {
+        active += 1;
+      }
       let bucket = byApp.get(larkAppId);
       if (!bucket) {
         bucket = { larkAppId, total: 0, active: 0, closed: 0 };
@@ -828,6 +879,52 @@ export async function summarizeDurableSessions(
     }
   }
 
+  let retentionGc: ClusterDurableSessionsSummary['retentionGc'];
+  if (!appFilter && typeof store.readAuxiliaryState === 'function') {
+    const status = await raceWithSignal(
+      readDurableSessionRetentionStatus({
+        readAuxiliaryState: store.readAuxiliaryState.bind(store),
+        listSessions: store.listSessions,
+        ...(store.deleteSession ? { deleteSession: store.deleteSession } : {}),
+        ...(store.readStoreTime ? { readStoreTime: store.readStoreTime.bind(store) } : {}),
+      }),
+      signal,
+    ).catch((error) => {
+      // Cancellation must propagate into the degraded/aborted section path; only
+      // genuine status-read failures are tolerated as "no GC telemetry".
+      if (signal?.aborted) throw abortReasonError(signal);
+      return undefined;
+    });
+    if (status) {
+      retentionGc = {
+        supported: status.supported,
+        ...(status.lastSweep ? {
+          lastSweepAt: status.lastSweep.completedAt,
+          lastDeleted: status.lastSweep.deleted,
+          lastErrors: status.lastSweep.errors,
+        } : {}),
+        ...(status.growthRowsPerHour !== undefined ? { growthRowsPerHour: status.growthRowsPerHour } : {}),
+      };
+    }
+  }
+
+  const totalRows = !appFilter ? active + closed + residualShadow + quarantined : undefined;
+  let capacity = totalRows !== undefined
+    ? evaluateDurableSessionCapacity(totalRows, {
+        capacityLimit: options?.capacityLimit ?? DURABLE_SESSION_CAPACITY_DEFAULT_LIMIT,
+      })
+    : undefined;
+  if (capacity && truncated) {
+    // The scan hit its page budget, so `totalRows` is a lower bound. The true
+    // utilization is >= the reported ratio; never report a healthy `ok` state
+    // when the unseen tail could cross warning/critical. Clamp to at least warning.
+    capacity = {
+      ...capacity,
+      truncated: true,
+      alertLevel: capacity.alertLevel === 'ok' ? 'warning' : capacity.alertLevel,
+    };
+  }
+
   return {
     supported: true,
     total,
@@ -836,6 +933,12 @@ export async function summarizeDurableSessions(
     quarantined,
     byApp: [...byApp.values()].sort((a, b) => a.larkAppId.localeCompare(b.larkAppId)),
     truncated,
+    ...(totalRows !== undefined ? { totalRows } : {}),
+    ...(residualShadow > 0 ? { residualShadow } : {}),
+    ...(oldestUpdatedAt !== undefined ? { oldestUpdatedAt } : {}),
+    ...(oldestClosedAt !== undefined ? { oldestClosedAt } : {}),
+    ...(capacity ? { capacity } : {}),
+    ...(retentionGc ? { retentionGc } : {}),
   };
 }
 
@@ -1132,6 +1235,14 @@ function wrapStoreWithAbort(
   signal: AbortSignal,
 ): DurableCoordinationStore {
   return Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+    ...(store.readAuxiliaryState
+      ? {
+          readAuxiliaryState: (key: string) => {
+            if (signal.aborted) return Promise.reject(abortReasonError(signal));
+            return raceWithSignal(store.readAuxiliaryState(key), signal);
+          },
+        }
+      : {}),
     ...(store.listAuxiliaryStates
       ? {
           listAuxiliaryStates: (arg: Parameters<NonNullable<DurableCoordinationStore['listAuxiliaryStates']>>[0]) => {
@@ -1161,6 +1272,7 @@ export async function collectClusterOverview(input: {
   recentScheduleClaimsLimit?: number;
   sessionPageLimit?: number;
   sessionMaxPages?: number;
+  sessionCapacityLimit?: number;
   schedulePageLimit?: number;
   scheduleMaxPages?: number;
   unadmittedTimeoutMs?: number;
@@ -1231,6 +1343,7 @@ export async function collectClusterOverview(input: {
         ...(appFilter ? { larkAppId: appFilter } : {}),
         ...(input.sessionPageLimit !== undefined ? { pageLimit: input.sessionPageLimit } : {}),
         ...(input.sessionMaxPages !== undefined ? { maxPages: input.sessionMaxPages } : {}),
+        ...(input.sessionCapacityLimit !== undefined ? { capacityLimit: input.sessionCapacityLimit } : {}),
         signal: abortScope.signal,
       }).then(
         value => ({ ok: true as const, value }),
@@ -1479,7 +1592,52 @@ export function formatClusterMetricsPrometheus(
     pushMetric('botmux_cluster_durable_sessions', 'Canonical session counts in shared coordination store.', 'gauge', [
       { labels: { status: 'active' }, value: overview.sessions.active },
       { labels: { status: 'closed' }, value: overview.sessions.closed },
+      ...(overview.sessions.residualShadow !== undefined
+        ? [{ labels: { status: 'residual_shadow' }, value: overview.sessions.residualShadow }]
+        : []),
+      ...(overview.sessions.quarantined > 0
+        ? [{ labels: { status: 'quarantined' }, value: overview.sessions.quarantined }]
+        : []),
     ]);
+    if (overview.sessions.capacity) {
+      const cap = overview.sessions.capacity;
+      pushMetric('botmux_cluster_durable_sessions_rows', 'Physical row count in durable_sessions table.', 'gauge', [
+        { labels: {}, value: cap.totalRows },
+      ]);
+      pushMetric('botmux_cluster_durable_sessions_capacity_limit', 'Configured row capacity ceiling for durable_sessions.', 'gauge', [
+        { labels: {}, value: cap.limit },
+      ]);
+      pushMetric('botmux_cluster_durable_sessions_capacity_ratio', 'Utilization ratio of durable_sessions rows against capacity limit.', 'gauge', [
+        { labels: {}, value: cap.utilizationRatio },
+      ]);
+      pushMetric('botmux_cluster_durable_sessions_capacity_alert', 'Capacity alert level for durable_sessions (0=ok, 1=warning, 2=critical).', 'gauge', [
+        { labels: {}, value: cap.alertLevel === 'critical' ? 2 : cap.alertLevel === 'warning' ? 1 : 0 },
+      ]);
+    }
+    if (overview.sessions.oldestUpdatedAt !== undefined) {
+      const ageSeconds = Math.max(0, Math.floor((overview.observedAt - overview.sessions.oldestUpdatedAt) / 1000));
+      pushMetric('botmux_cluster_durable_sessions_oldest_age_seconds', 'Age in seconds of the oldest durable_sessions row.', 'gauge', [
+        { labels: {}, value: ageSeconds },
+      ]);
+    }
+    if (overview.sessions.retentionGc?.growthRowsPerHour !== undefined) {
+      pushMetric('botmux_cluster_durable_sessions_growth_rows_per_hour', 'Estimated net durable_sessions row growth rate per hour.', 'gauge', [
+        { labels: {}, value: overview.sessions.retentionGc.growthRowsPerHour },
+      ]);
+    }
+    if (overview.sessions.retentionGc?.lastDeleted !== undefined) {
+      pushMetric('botmux_cluster_durable_session_gc_last_deleted', 'Rows deleted in the most recent durable_sessions retention GC pass.', 'gauge', [
+        { labels: {}, value: overview.sessions.retentionGc.lastDeleted },
+      ]);
+    }
+    if (overview.sessions.retentionGc?.lastSweepAt !== undefined) {
+      pushMetric(
+        'botmux_cluster_durable_session_gc_last_sweep_timestamp_seconds',
+        'Unix timestamp in seconds of the most recent durable_sessions retention GC pass.',
+        'gauge',
+        [{ labels: {}, value: Math.floor(overview.sessions.retentionGc.lastSweepAt / 1000) }],
+      );
+    }
     const perAppSamples: Array<{ labels: Record<string, string>; value: number }> = [];
     for (const app of overview.sessions.byApp.slice(0, Math.floor(maxSeries / 2))) {
       perAppSamples.push({ labels: { lark_app_id: app.larkAppId, status: 'active' }, value: app.active });

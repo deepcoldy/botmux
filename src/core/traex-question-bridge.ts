@@ -37,9 +37,11 @@ import {
   traexQuestionSignature,
   traexQuestionState,
   traexQuestionStepAllowed,
+  stepOpensInlineOther,
   traexPendingAsyncQuestionCount,
   type TraexQuestionAnswer,
   type TraexQuestionPage,
+  type TraexQuestionStep,
 } from '../utils/traex-question-page.js';
 
 /** Debounce for kicks from PTY chunks / OSC reports / screen ticks. */
@@ -413,8 +415,17 @@ export class TraexQuestionBridge {
     // Esc would interrupt the turn once the notes are closed), so the page is
     // left as it was found and the next card's option still works.
     let notesOpenedHere = false;
+    // Causal inline ownership for the destructive rollback Tab. A plain capture
+    // cannot tell the native dimmed placeholder from a human who typed the same
+    // words, so ownership is derived per transition: an inline observed after a
+    // closed page is ours only if the immediately preceding key targeted the
+    // Other row. An inline already present on the first capture is the human's;
+    // a human opening Other after an unrelated option digit stays unowned.
+    let prevPage: TraexQuestionPage | undefined;
+    let lastStep: TraexQuestionStep | undefined;
+    let inlineOwnedHere = false;
     const stop = async (reason: string, kind: NotWrittenKind): Promise<false> => {
-      if (notesOpenedHere) await this.closeOwnNotes(card, answer);
+      if (notesOpenedHere || inlineOwnedHere) await this.closeOwnNotes(card, answer, notesOpenedHere);
       this.notWritten(card, reason, kind);
       return false;
     };
@@ -424,7 +435,17 @@ export class TraexQuestionBridge {
     for (let count = 0; count < maxSteps; count++) {
       const page = await this.freshPage(card);
       if (!('index' in page)) return stop(page.reason, page.kind);
-      const step = nextTraexQuestionStep(page, answer);
+      const isInline = page.otherInline === true;
+      if (!isInline) {
+        inlineOwnedHere = false;
+      } else if (prevPage === undefined) {
+        inlineOwnedHere = false;
+      } else if (!prevPage.otherInline) {
+        inlineOwnedHere = lastStep ? stepOpensInlineOther(lastStep, prevPage) : false;
+      }
+      const step = nextTraexQuestionStep(page, answer, {
+        inlineOwned: isInline && inlineOwnedHere,
+      });
       if (step.kind === 'fail') return stop(step.reason, stepFailureKind(step.reason));
       if (!traexQuestionStepAllowed(page, step)) return stop('input not allowed on this page', 'failed');
       // The capture above was the last await: nothing may have replaced the
@@ -437,6 +458,9 @@ export class TraexQuestionBridge {
       const written = step.kind === 'paste' ? await this.deps.paste(step.text, page) : await this.deps.writeKey(step.key, page);
       if (!written) return stop('the terminal did not take the input', 'failed');
       if (step.kind === 'paste' || (step.kind === 'key' && step.key === 'Tab')) notesOpenedHere = true;
+      // This (page, step) is the transition pair the next capture reflects.
+      prevPage = page;
+      lastStep = step;
       this.deps.log(`TraeX question ${page.index}/${page.total}: entered ${step.kind === 'paste' ? 'note text' : `key ${step.key}`}`);
       const outcome = await this.settle(card, traexQuestionState(page), final);
       if (outcome === 'advanced') {
@@ -461,8 +485,10 @@ export class TraexQuestionBridge {
 
   /** Close the notes field this answer opened — only when it still holds
    *  nothing but this answer's text (or cannot be seen), on this question. A
-   *  slow Tab may only now take effect: give it the step timeout to show. */
-  private async closeOwnNotes(card: OpenCard, answer: TraexQuestionAnswer): Promise<void> {
+   *  slow Tab may only now take effect: give it the step timeout to show.
+   *  `weWrote` is true only when this answer itself sent the opening Tab or a
+   *  paste; a merely observed inline editor may hold a human's text. */
+  private async closeOwnNotes(card: OpenCard, answer: TraexQuestionAnswer, weWrote = false): Promise<void> {
     // 异步 Other 的 Tab 会提交答案，不能用于同步页的失败回滚。
     if (card.page.delivery === 'async') {
       const page = await this.freshPage(card);
@@ -485,8 +511,13 @@ export class TraexQuestionBridge {
     const text = answer.kind === 'custom' ? answer.text : answer.note;
     const anchor = answer.kind === 'options' && answer.note
       ? (page.multiSelect ? page.highlighted : answer.numbers[0]) : other;
-    const ours = page.notesText === undefined || page.notesText === ''
-      || (text !== undefined && page.notesText.replace(/\s+/g, '') === text.replace(/\s+/g, ''));
+    const empty = page.notesText === undefined || page.notesText === '';
+    const sameText = page.notesText !== undefined && text !== undefined
+      && page.notesText.replace(/\s+/g, '') === text.replace(/\s+/g, '');
+    // An empty editor is always safe to exit. A non-empty value is only ours to
+    // clear when this answer wrote it; a pre-existing inline value that happens
+    // to equal the answer is still the human's input and must be preserved.
+    const ours = empty || (weWrote && sameText);
     if (page.highlighted !== anchor || !ours) return;
     if (!this.deps.enabled() || this.deps.lifetime() !== card.lifetime) return;
     if (await this.deps.writeKey('Tab', page)) this.deps.log(`TraeX question ${page.index}/${page.total}: closed the notes field this answer opened`);

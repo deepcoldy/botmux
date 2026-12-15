@@ -1,5 +1,7 @@
 // A closed diagnostic category selects host-owned text. Upstream text, SQL,
-// identifiers and engine names never contribute words to this message.
+// identifiers and engine names never contribute words to this message. The only
+// names exposed are in the separate sql_identifiers field: analysis-time errors,
+// and only names the host saw in the SQL it forwarded.
 const SUMMARIES: Readonly<Record<string, string>> = Object.freeze({
   sql_error: 'SQL expression is invalid',
   parse_error: 'SQL syntax is invalid',
@@ -11,10 +13,69 @@ const SUMMARIES: Readonly<Record<string, string>> = Object.freeze({
   internal_error: 'Validation service internal error',
 });
 const FIELDS = new Set([
-  'status', 'issue_codes', 'ck_error_name', 'ck_error_code', 'retryable', 'masked_message',
+  'status', 'issue_codes', 'ck_error_name', 'ck_error_code', 'retryable', 'masked_message', 'sql_identifiers',
 ]);
+// Engine errors decided while analysing the submitted text, before any row is
+// read. Only for these may the model learn which of its own names failed.
+const ANALYSIS_ERROR_NAMES = new Set([
+  'UNKNOWN_IDENTIFIER', 'UNKNOWN_FUNCTION', 'UNKNOWN_AGGREGATE_FUNCTION', 'UNKNOWN_TABLE',
+  'UNKNOWN_DATABASE', 'NO_SUCH_COLUMN_IN_TABLE', 'MISSING_COLUMNS', 'AMBIGUOUS_COLUMN_NAME',
+]);
+const MAX_SQL_IDENTIFIERS = 3;
+const SQL_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}(?:\.[A-Za-z_][A-Za-z0-9_]{0,127})?$/;
 
-export function projectProtectedValidationFailure(value: Record<string, unknown>): Record<string, unknown> {
+/** Names written in the SQL itself: bare words and quoted identifiers, never
+ * string literals or comments. The host derives this from the request it sent,
+ * so a downstream reply cannot introduce a word the model did not write. */
+export function submittedSqlNames(sql: string): Set<string> {
+  const names = new Set<string>();
+  let index = 0;
+  while (index < sql.length) {
+    const char = sql[index]!;
+    if (sql.startsWith('--', index) || char === '#') {
+      const end = sql.indexOf('\n', index + 1);
+      index = end < 0 ? sql.length : end + 1;
+    } else if (sql.startsWith('/*', index)) {
+      let depth = 1; index += 2;
+      while (index < sql.length && depth) {
+        if (sql.startsWith('/*', index)) { depth += 1; index += 2; } else if (sql.startsWith('*/', index)) { depth -= 1; index += 2; } else index += 1;
+      }
+    } else if (char === "'" || char === '"' || char === '`') {
+      let text = ''; index += 1;
+      while (index < sql.length) {
+        if (sql[index] === '\\') { index += 2; continue; }
+        if (sql[index] === char) {
+          if (sql[index + 1] === char) { text += char; index += 2; continue; }
+          index += 1; break;
+        }
+        text += sql[index]; index += 1;
+      }
+      if (char !== "'" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(text)) names.add(text);
+    } else if (/[A-Za-z_]/.test(char)) {
+      const start = index;
+      while (index < sql.length && /[A-Za-z0-9_]/.test(sql[index]!)) index += 1;
+      names.add(sql.slice(start, index));
+    } else if (/[0-9]/.test(char)) {
+      while (index < sql.length && /[A-Za-z0-9_.]/.test(sql[index]!)) index += 1;
+    } else index += 1;
+  }
+  return names;
+}
+
+function projectSqlIdentifiers(value: Record<string, unknown>, sql: string | undefined): string[] | undefined {
+  if (!Object.hasOwn(value, 'sql_identifiers') || typeof sql !== 'string'
+    || typeof value.ck_error_name !== 'string' || !ANALYSIS_ERROR_NAMES.has(value.ck_error_name)
+    || !Array.isArray(value.sql_identifiers)) return undefined;
+  const names = submittedSqlNames(sql);
+  const kept = [...new Set(value.sql_identifiers.filter((name): name is string => typeof name === 'string'
+    && SQL_NAME.test(name) && name.split('.').every(part => names.has(part))))].slice(0, MAX_SQL_IDENTIFIERS);
+  return kept.length ? kept : undefined;
+}
+
+export function projectProtectedValidationFailure(
+  value: Record<string, unknown>,
+  submittedSql?: string,
+): Record<string, unknown> {
   const invalid = () => { throw new Error('invalid_protected_validation_status'); };
   if (Object.keys(value).some(key => !FIELDS.has(key)) || value.status !== 'validation_error'
     || !Array.isArray(value.issue_codes) || !value.issue_codes.length || value.issue_codes.length > 32
@@ -27,12 +88,14 @@ export function projectProtectedValidationFailure(value: Record<string, unknown>
     || value.masked_message.length > 300)) invalid();
   const codes = [...new Set(value.issue_codes as string[])].sort();
   const summary = codes.length === 1 ? SUMMARIES[codes[0]] : 'Validation failed with multiple issue classes';
+  const sqlIdentifiers = projectSqlIdentifiers(value, submittedSql);
   return {
     status: 'validation_error',
     issue_codes: codes,
     ...(Object.hasOwn(value, 'ck_error_name') ? { ck_error_name: value.ck_error_name } : {}),
     ...(Object.hasOwn(value, 'ck_error_code') ? { ck_error_code: value.ck_error_code } : {}),
     retryable: value.retryable,
+    ...(sqlIdentifiers ? { sql_identifiers: sqlIdentifiers } : {}),
     masked_message: summary,
   };
 }

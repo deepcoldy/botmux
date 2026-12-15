@@ -14,10 +14,8 @@ import type { LinkRefMode } from '../services/link-ref-types.js';
 export interface PendingCliInput {
   scheduledRun?: Session['scheduledRun'];
   queueAfterActiveTurn?: true;
-  /** Set by the daemon only when the bot→bot Queue rule alone made this input
-   *  `queueAfterActiveTurn` (a foreign bot's message without `@steer`; never a
-   *  group serial input or workflow handoff): it waits for the visible turn
-   *  boundary rather than for the CLI to go idle (isHeldBotInput). */
+  /** Bot queue provenance. Followed replies still carry their own serial
+   * constraint and remain excluded from isHeldBotInput. */
   foreignBotInput?: true;
   /** Set by the daemon only for a foreign bot's message that opened with
    *  `@steer`, so the bot→bot Queue rule let it into the running turn: like a
@@ -562,7 +560,7 @@ function isTransparentBoardHint(item: PendingCliInput): boolean {
 function promoteInteractiveInputPastPrefix(
   pending: PendingCliInput[],
   mayControlActiveTurn: (input: PendingCliInput) => boolean,
-  isBlockedSchedule: (item: PendingCliInput) => boolean,
+  isBlockedSchedule: (item: PendingCliInput) => boolean | 'followed-reply',
   requireSerialSchedule = true,
   admitsSteeredBot: () => boolean = () => false,
   onPromoted?: (info: { fromIndex: number; prefixLength: number }) => void,
@@ -574,8 +572,12 @@ function promoteInteractiveInputPastPrefix(
   let crossedTransparentHint = false;
   while (index < pending.length) {
     const item = pending[index]!;
-    if (isBlockedSchedule(item)) {
-      if ((requireSerialSchedule && !item.queueAfterActiveTurn) || hasHardPromotionBarrier(item)) break;
+    const blocked = isBlockedSchedule(item);
+    if (blocked) {
+      // Only the authenticated source human may pass this caller continuation.
+      // Keep every other delivery barrier, including item.taskContinuation.
+      const barrier = blocked === 'followed-reply' ? { ...item, trustedCaller: undefined } : item;
+      if ((requireSerialSchedule && !item.queueAfterActiveTurn) || hasHardPromotionBarrier(barrier)) break;
       index++;
       continue;
     }
@@ -652,6 +654,21 @@ export function heldBotInputAllowsTypeAhead(
     && !!next && isHeldBotInput(next);
 }
 
+/** Compare the bounded source human with the candidate using the same
+ * open-id/union-id principal semantics as active-turn authority. The immediate
+ * peer bot is deliberately not part of this comparison. */
+function continuationSourceMatchesUser(
+  source: NonNullable<TrustedCaller['taskContinuation']>,
+  user: TrustedCaller,
+): boolean {
+  return sameTrustedPrincipal({
+    requestLarkAppId: source.appId,
+    requestUserOpenId: source.openId,
+    ...(source.unionId ? { requestUserUnionId: source.unionId } : {}),
+    senderType: 'user',
+  }, user);
+}
+
 /** A serial schedule prefix may wait indefinitely behind an active task.
  * Let its authenticated human controller steer without changing the order of
  * other user messages or crossing a durable/group/continuation boundary.
@@ -674,21 +691,52 @@ export function promoteInteractiveInputPastSchedules(
   mayControlActiveTurn: (input: PendingCliInput) => boolean,
   mayJoinPastHeldBots?: (input: PendingCliInput) => boolean,
   steeredBotsMayJoin = false,
-  onPromoted?: (info: { fromIndex: number; prefixLength: number }) => void,
+  onPromoted?: (info: { fromIndex: number; prefixLength: number; crossedReply?: boolean }) => void,
+  activeCodexSessionId?: string,
 ): boolean {
+  let crossedReply = false;
+  const sources: NonNullable<TrustedCaller['taskContinuation']>[] = [];
   let prefixHasSchedule = false;
   return promoteInteractiveInputPastPrefix(pending,
-    input => (prefixHasSchedule || !mayJoinPastHeldBots ? mayControlActiveTurn : mayJoinPastHeldBots)(input),
+    input => {
+      if (!crossedReply) return (prefixHasSchedule || !mayJoinPastHeldBots
+        ? mayControlActiveTurn : mayJoinPastHeldBots)(input);
+      const user = input.trustedCaller;
+      return user?.senderType === 'user' && mayControlActiveTurn(input)
+        && !!mayJoinPastHeldBots && mayJoinPastHeldBots(input)
+        && sources.every(c => continuationSourceMatchesUser(c, user));
+    },
     item => {
       if (isPromotableScheduleItem(item)) {
         prefixHasSchedule = true;
         return true;
       }
-      return !!mayJoinPastHeldBots && isHeldBotInput(item);
+      if (!mayJoinPastHeldBots) return false;
+      if (isHeldBotInput(item)) return true;
+      // A followed cross-chat reply keeps its own turn. Only move the human,
+      // never grant the bot permission to join the ongoing turn.
+      if (!activeCodexSessionId || !item.foreignBotInput || !item.turnId
+        || parseScheduledTurnId(item.turnId) || parseHintTurnId(item.turnId)
+        || item.scheduledRun || item.mojoLivePatch || item.steeredBotInput) return false;
+      const bot = item.trustedCaller;
+      if (bot) {
+        const c = bot.taskContinuation;
+        if (bot.senderType !== 'bot' || bot.source !== undefined || !c
+          || !c.openId || !c.sourceTurnId || c.sourceSessionId !== activeCodexSessionId
+          || c.appId !== bot.requestLarkAppId) return false;
+        sources.push(c);
+      }
+      // A callerless reply pushes no source, so the candidate `sources.every`
+      // check is vacuous: that case is safe only because the sole production
+      // caller still requires the authenticated active-turn principal gate
+      // (`mayControlActiveTurn`). A future permissive caller must add an explicit
+      // callerless authorization instead of relying on this vacuous truth.
+      crossedReply = true;
+      return 'followed-reply';
     },
     true,
-    () => steeredBotsMayJoin && !!mayJoinPastHeldBots && !prefixHasSchedule,
-    onPromoted);
+    () => steeredBotsMayJoin && !!mayJoinPastHeldBots && !prefixHasSchedule && !crossedReply,
+    info => onPromoted?.(crossedReply ? { ...info, crossedReply } : info));
 }
 
 /** A quota hold applies only to automatic ticks, not to an owner's urgent input.

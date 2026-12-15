@@ -1018,6 +1018,9 @@ import { releaseActiveIdentityTurn } from './core/active-identity-turns.js';
 import { noteInboundSenderUnionId, noteSenderUnionId } from './core/platform-credential-source.js';
 import { hostedTurnProvenance, rememberHostedTurnSource } from './core/hosted-turn-provenance.js';
 import { hostedIngressTurnSourceRef } from './im/lark/transport/hosted-connection.js';
+import { inspectHostedTurnProof } from './im/lark/hosted/turn-proof.js';
+import { acquireHostedScheduleTurn, HOSTED_SCHEDULE_FIRE_EVENT_TYPE, registerHostedSchedule, revokeHostedSchedule } from './platform/hosted-schedule-client.js';
+import { scheduledTaskRunAs } from './core/schedule-run-as.js';
 import { validateRoleLibraryPath } from './core/role-library.js';
 import { assertDispatchTaskApproved, confirmDispatchTask, deliverApprovedDispatchTask, deliverStickyDispatchWithUser, readTaskBinding, restoreDispatchTaskOwner } from './im/lark/dispatch-task-consent.js';
 import { dispatchConsentCardAvailable } from './im/lark/client.js';
@@ -1095,6 +1098,7 @@ import {
   signDispatchLaunchIpcResponse,
   verifyDispatchLaunchIpcRequest,
 } from './core/dispatch-launch-ipc-auth.js';
+import { dispatchLaunchSourceSecret } from './core/dispatch-launch-source-secret.js';
 import {
   COLLAB_IPC_ROUTE_PREFIX,
   COLLAB_IPC_PROTOCOL_VERSION,
@@ -1583,9 +1587,15 @@ import {
 import {
   ensureLarkCliBotProfile,
   fetchMeetingEventsAsBot,
+  fetchMeetingEventsAsBotHosted,
   joinMeetingAsBot,
+  joinMeetingAsBotHosted,
   sendMeetingTextMessageAsBot,
+  sendMeetingTextMessageAsBotHosted,
 } from './vc-agent/polling-source.js';
+import {
+  invalidateVcMeetingRestoreCatchUpFlight, scheduleVcMeetingRestoreCatchUpFlight,
+} from './vc-agent/restore-catchup-flight.js';
 import {
   buildVcMeetingConfirmCard,
   buildVcMeetingConsumerCard,
@@ -3614,6 +3624,11 @@ function ensureVcMeetingJoinProfile(
     return { ok: false, reason: 'no_profile', error: '缺少 vcMeetingAgent.larkCliProfile' };
   }
   const botCfg = vcMeetingLocalBotConfig(larkAppId) ?? vcMeetingConfiguredBotConfig(larkAppId);
+  if (botCfg?.larkTransport?.mode === 'hosted') {
+    // Hosted joins use the Bot OpenAPI proxy directly; no native profile or
+    // residual AppSecret is provisioned on the host.
+    return { ok: true, profile, created: false };
+  }
   const result = ensureLarkCliBotProfile({
     profileName: profile,
     appId: larkAppId,
@@ -3627,6 +3642,17 @@ function ensureVcMeetingJoinProfile(
     return { ok: true, profile, created: result.created };
   }
   return { ok: false, reason: result.reason, profile, error: result.error };
+}
+
+async function joinVcMeetingAsBot(larkAppId: string, opts: Parameters<typeof joinMeetingAsBot>[0]) {
+  const bot = vcMeetingLocalBotConfig(larkAppId) ?? vcMeetingConfiguredBotConfig(larkAppId);
+  return bot?.larkTransport?.mode === 'hosted' ? joinMeetingAsBotHosted(bot, opts) : joinMeetingAsBot(opts);
+}
+
+async function sendVcMeetingTextMessageAsBot(larkAppId: string, opts: Parameters<typeof sendMeetingTextMessageAsBot>[0]) {
+  const bot = vcMeetingLocalBotConfig(larkAppId) ?? vcMeetingConfiguredBotConfig(larkAppId);
+  return bot?.larkTransport?.mode === 'hosted'
+    ? sendMeetingTextMessageAsBotHosted(bot, opts) : sendMeetingTextMessageAsBot(opts);
 }
 
 /** Actionable, operator-facing text for a failed join-profile provision. */
@@ -5231,11 +5257,12 @@ export async function noteTurnReceived(
   const bot = getBot(ds.larkAppId).config;
   registerOncallTurn(ds, _turnId ?? triggerMessageId);
   observeAdmittedSubstituteTurn(ds, _turnId ?? triggerMessageId);
-  if (bot.showReplyTiming === true) {
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? bot.cliId;
+  if (bot.showReplyTiming === true || cliId === 'codex' || isCodexAppCliId(cliId)) {
     const turnId = _turnId ?? triggerMessageId;
     const received = ds.turnReceivedAtMs ??= new Map();
     if (!received.has(turnId)) received.set(turnId, Date.now());
-    // Keep recent timestamps for delivery retries; unknown/evicted turns omit waiting time.
+    // Keep recent timestamps for card delivery and retries.
     if (received.size > 512) received.delete(received.keys().next().value!);
   }
   // Replaces the old 「处理中」 placeholder card. That card existed only to be
@@ -5334,6 +5361,75 @@ function bindHostedTurnSource(ds: DaemonSession, turnId: string, sourceRef?: str
     // A conflicting source stays without credential authority; ordinary direct
     // routing and hosted UI handling must not be taken down by provenance GC.
   }
+}
+
+/** A hosted Bot's scheduled run has no inbound event to carry the platform
+ *  TurnAuth. Each fire asks the platform for one from the task's registration
+ *  and binds it as the turn's source. `undefined`: the Bot is not hosted, or
+ *  its platform predates scheduled-task registration. */
+async function acquireScheduledHostedTurn(
+  ds: DaemonSession,
+  taskId: string,
+  turnId: string,
+  unionId: string,
+): Promise<'bound' | 'unregistered' | 'failed' | undefined> {
+  const transport = getBot(ds.larkAppId).config.larkTransport;
+  if (transport?.mode !== 'hosted') return undefined;
+  if (hostedTurnProvenance.boundSourceRefForTurn(ds.larkAppId, ds.session.sessionId, turnId)) return 'bound';
+  const result = await acquireHostedScheduleTurn(
+    { appId: ds.larkAppId, scheduleId: taskId, fireId: turnId, unionId },
+    { platformUrl: transport.platformUrl },
+  );
+  if (!result.ok) {
+    if (result.reason === 'not_deployed') return undefined;
+    if (result.reason === 'unregistered') return 'unregistered';
+    logger.warn(`[schedule-hosted] task=${taskId} turn source unavailable: ${result.reason === 'failed' ? result.detail : result.reason}`);
+    return 'failed';
+  }
+  try {
+    const sourceRef = hostedTurnProvenance.capture({
+      appId: ds.larkAppId,
+      eventId: turnId,
+      eventType: HOSTED_SCHEDULE_FIRE_EVENT_TYPE,
+      generation: inspectHostedTurnProof(result.turnProof).claims.hostedGeneration,
+      turnProof: result.turnProof,
+      turnGrantId: result.turnGrantId,
+      grantExpiresAtMs: result.expiresAt,
+    });
+    bindHostedTurnSource(ds, turnId, sourceRef);
+    if (hostedTurnProvenance.boundSourceRefForTurn(ds.larkAppId, ds.session.sessionId, turnId) === sourceRef) return 'bound';
+    logger.warn(`[schedule-hosted] task=${taskId} turn source could not be bound`);
+  } catch (error) {
+    logger.warn(`[schedule-hosted] task=${taskId} turn source rejected: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return 'failed';
+}
+
+/** Registers `task` on the platform to run as `unionId`, who must be the person
+ *  of the live interaction `sourceRef`. `not_required` means a direct Bot or a
+ *  platform that predates scheduled-task registration. */
+async function registerHostedScheduleFor(
+  appId: string,
+  task: import('./types.js').ScheduledTask,
+  unionId: string,
+  sourceRef: string | undefined,
+  timeoutMs?: number,
+): Promise<'registered' | 'not_required' | 'failed'> {
+  const transport = getBot(appId).config.larkTransport;
+  if (transport?.mode !== 'hosted') return 'not_required';
+  const source = sourceRef ? hostedTurnProvenance.sourceGrant(sourceRef) : null;
+  if (!source) {
+    logger.warn(`[schedule-hosted] task=${task.id} not registered: no platform turn for this interaction`);
+    return 'failed';
+  }
+  const result = await registerHostedSchedule(
+    { appId, scheduleId: task.id, name: task.name, unionId, ...source },
+    { platformUrl: transport.platformUrl, ...(timeoutMs ? { timeoutMs } : {}) },
+  );
+  if (result.ok) return 'registered';
+  if (result.reason === 'not_deployed') return 'not_required';
+  logger.warn(`[schedule-hosted] task=${task.id} not registered: ${result.reason === 'failed' ? result.detail : result.reason}`);
+  return 'failed';
 }
 
 function prepareTurnCliIdentity(ds: DaemonSession, turnId: string): Promise<void> | undefined {
@@ -5783,7 +5879,10 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
   // authority recorded it with the creator or the claim.
   if (identity.ok) {
     noteSenderUnionId(ds.larkAppId, identity.openId, identity.unionId);
-    noteScheduledIdentityRestored(ds, task, turnId, identity);
+    const hosted = await acquireScheduledHostedTurn(ds, taskId, turnId, identity.unionId);
+    if (hosted === 'unregistered' && !isTalkerScheduledTask(task)) {
+      noteScheduledIdentityGap(ds, task, turnId, { ok: false, reason: 'hosted_unregistered', lapsedOpenId: identity.openId });
+    } else if (hosted !== 'failed') noteScheduledIdentityRestored(ds, task, turnId, identity);
   } else noteScheduledIdentityGap(ds, task, turnId, identity);
   const outcomes = await publishTurnCliIdentity({
     currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
@@ -5855,11 +5954,13 @@ const scheduleIdentityClaims = createScheduleIdentityClaims({
   getAuthority: (appId, taskId) => scheduleAuthorityForClaims().getRecord(appId, taskId),
   getCard: (appId, taskId) => scheduleAuthorityForClaims().getClaimCard(appId, taskId),
   putCard: record => scheduleAuthorityForClaims().putClaimCard(record),
-  claimRunAs: (appId, taskId, claim, expectedClaimedAt) =>
-    scheduler.claimTaskRunAs(taskId, appId, claim, expectedClaimedAt),
+  claimRunAs: (appId, taskId, claim, expectedClaimedAt, expectedFingerprint) =>
+    scheduler.claimTaskRunAs(taskId, appId, claim, expectedClaimedAt, expectedFingerprint),
   // Same entry as `/schedule run`. This daemon only receives callbacks for its
   // own app, whose tasks are the ones its scheduler owns.
-  runTaskNow: (_appId, taskId) => scheduler.runTaskNow(taskId),
+  runTaskNow: (_appId, taskId, expectedFingerprint) => scheduler.runTaskNow(taskId, expectedFingerprint),
+  // Answers inside the card callback's ACK budget; a slower platform reads as a failed registration.
+  registerHostedSchedule: (appId, task, unionId, sourceRef) => registerHostedScheduleFor(appId, task, unionId, sourceRef, 1_500),
   canOperate: (appId, chatId, openId, unionId) => canOperate(appId, chatId, openId, unionId),
   resolveOperator: (data, appId) => resolveCardOperatorUnionId(data, appId),
   sendCard: (appId, chatId, card) => sendMessage(appId, chatId, card, 'interactive'),
@@ -10127,7 +10228,8 @@ const cardDeps: CardHandlerDeps = {
   lastRepoScan,
   vcMeetingCardAction: (data, appId) => handleVcMeetingCardAction(data, appId),
   codexNotifierCardAction: (data, appId) => handleCodexNotifierCardAction(data, appId),
-  scheduleIdentityClaimCardAction: (data, appId) => scheduleIdentityClaims.handleCardAction(data, appId),
+  scheduleIdentityClaimCardAction: (data, appId) =>
+    scheduleIdentityClaims.handleCardAction(data, appId, hostedIngressTurnSourceRef()),
   completionProposalDeps: {
     store: completionProposalStore,
     loadBaseCard: (messageId, larkAppId) => readCompletionProposalBaseCard(messageId, larkAppId),
@@ -10429,7 +10531,7 @@ async function dispatchLaunchIpcRoute(
     resolveSourceCredential: sourceLarkAppId => {
       try {
         const source = loadBotConfigsCached().find(cfg => cfg.larkAppId === sourceLarkAppId && cfg.apiOnly !== true);
-        return source?.larkAppSecret || undefined;
+        return dispatchLaunchSourceSecret(config.session.dataDir, source, 'verify');
       } catch {
         return undefined;
       }
@@ -14257,6 +14359,9 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
         && askSession.asyncTriggerResults?.get(askSession.managedTurnOrigin.turnId)?.nativeGatewayShowsAsks === true,
     })
     : undefined;
+  if (askRoute?.kind === 'native_gateway' && boundAsk.questions[0]?.diff !== undefined) {
+    return jsonRes(res, 400, { ok: false, error: 'diff_native_gateway_unsupported', detail: '--diff requires a Feishu Ask card' });
+  }
   if (askRoute?.kind === 'unsupported') {
     return jsonRes(res, 400, {
       ok: false,
@@ -14724,6 +14829,7 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
 ipcRoute('POST', '/api/asks', handleAskRequest);
 ipcRoute('POST', '/api/asks/form-v1', handleAskRequest);
 ipcRoute('POST', '/api/asks/no-deadline-v1', handleAskRequest);
+ipcRoute('POST', '/api/asks/diff-v1', handleAskRequest);
 
 // 受管自续跑（self-continue）：会话里的 agent 在**自己的活动轮次**里，为同一个
 // 会话排入下一条指令，例如已获授权后补一句「继续发布」。它不走 Lark 自消息（那条
@@ -18398,12 +18504,12 @@ async function sendVcMeetingOutputText(session: VcMeetingDaemonSession, cfg: VcM
   }
   if (!vcMeetingTextOutputAvailable()) throw new Error(VC_MEETING_TEXT_OUTPUT_UNAVAILABLE);
   if (!cfg.larkCliProfile) throw new Error('larkCliProfile is required to send meeting text output');
-  await Promise.resolve(sendMeetingTextMessageAsBot({
+  await sendVcMeetingTextMessageAsBot(session.larkAppId, {
     meetingId: session.state.meeting.id,
     text,
     uuid: req.id,
     profile: cfg.larkCliProfile,
-  }));
+  });
 }
 
 async function speakVcMeetingOutput(session: VcMeetingDaemonSession, cfg: VcMeetingAgentConfig, req: VcMeetingPendingOutputRequest): Promise<void> {
@@ -21651,12 +21757,53 @@ async function sendVcMeetingRecoveryTerminalNotice(
   );
 }
 
+type VcMeetingRestorePreloaded = {
+  meetingId: string;
+  transportRevision: string;
+  polled: ReturnType<typeof fetchMeetingEventsAsBot>;
+};
+function scheduleHostedVcMeetingRestoreCatchUp(
+  session: VcMeetingDaemonSession, cfg: VcMeetingAgentConfig,
+  bot: BotConfig, startMs: number,
+): false {
+  const meetingId = session.state.meeting.id;
+  const transportRevision = JSON.stringify(bot.larkTransport);
+  const key = vcMeetingSessionKey(session.larkAppId, meetingId);
+  return scheduleVcMeetingRestoreCatchUpFlight(session, {
+    meetingId, transportRevision,
+    isCurrent: () => {
+      if (session.state.meeting.id !== meetingId) return false;
+      if (vcMeetingSessions.get(key) !== session && vcMeetingClosingConsumerSessions.get(key)?.session !== session) return false;
+      try {
+        const current = vcMeetingLocalBotConfig(session.larkAppId) ?? vcMeetingConfiguredBotConfig(session.larkAppId);
+        return current?.larkTransport?.mode === 'hosted' && JSON.stringify(current.larkTransport) === transportRevision;
+      } catch { return false; }
+    },
+    fetch: () => fetchMeetingEventsAsBotHosted(bot, {
+      meetingId, profile: cfg.larkCliProfile, start: new Date(startMs).toISOString(),
+      pageAll: true, timeoutMs: VC_MEETING_RESTORE_CATCH_UP_TIMEOUT_MS,
+    }),
+    apply: polled => catchUpVcMeetingConsumerForRestore(session, cfg, { meetingId, transportRevision, polled }),
+    complete: ready => { session.consumerRestoreCatchUpRequired = !ready; },
+    fail: error => {
+      session.consumerRestoreCatchUpRequired = true;
+      notifyVcMeetingRecoveryGap(session, '事件回补暂不可用');
+      logger.warn(`[vc-agent] hosted restore catch-up failed meeting=${meetingId}: ${error instanceof Error ? error.message : String(error)}`);
+    },
+    schedule: () => {
+      if (vcMeetingClosingConsumerSessions.has(key)) scheduleVcMeetingConsumerClosePump(key);
+      else scheduleVcMeetingConsumerInjection(key, cfg);
+    },
+  });
+}
+
 /** Rehydrate meeting bodies without persisting them. The feed journal supplies
  * authoritative identities; polling only supplies content needed to prove and
  * rebuild the already-frozen envelope. */
 function catchUpVcMeetingConsumerForRestore(
   session: VcMeetingDaemonSession,
   cfg: VcMeetingAgentConfig,
+  preloaded?: VcMeetingRestorePreloaded,
 ): boolean {
   if (!cfg.larkCliProfile) {
     notifyVcMeetingRecoveryGap(session, '缺少 larkCliProfile');
@@ -21699,7 +21846,21 @@ function catchUpVcMeetingConsumerForRestore(
       return min === undefined ? timestamp : Math.min(min, timestamp);
     }, undefined);
     const startMs = Math.max(0, (oldest ?? Date.now() - 30 * 60_000) - 60_000);
-    const polled = fetchMeetingEventsAsBot({
+    let bot = vcMeetingConfiguredBotConfig(session.larkAppId);
+    try { bot = vcMeetingLocalBotConfig(session.larkAppId) ?? bot; }
+    catch (error) { if (preloaded) throw error; /* direct legacy polling remains independent of registry reloads */ }
+    if (preloaded) {
+      const currentTransport = bot?.larkTransport;
+      if (currentTransport?.mode !== 'hosted' || JSON.stringify(currentTransport) !== preloaded.transportRevision
+        || session.state.meeting.id !== preloaded.meetingId) throw new Error('hosted restore catch-up became stale');
+    } else if (bot?.larkTransport?.mode === 'hosted') {
+      return scheduleHostedVcMeetingRestoreCatchUp(session, cfg, bot, startMs);
+    } else {
+      // A direct recovery now owns the session. Any older hosted completion is
+      // stale even if a later direct fetch succeeds and clears the gate first.
+      invalidateVcMeetingRestoreCatchUpFlight(session);
+    }
+    const polled = preloaded?.polled ?? fetchMeetingEventsAsBot({
       meetingId: session.state.meeting.id,
       profile: cfg.larkCliProfile,
       start: new Date(startMs).toISOString(),
@@ -23619,7 +23780,7 @@ async function startVcMeetingMonitoring(input: {
         if (!meeting.meetingNo) {
           throw new Error('会议事件没有 meeting_no，无法执行 BotJoinMeeting');
         }
-        const joined = joinMeetingAsBot({ meetingNumber: meeting.meetingNo, profile: provisioned.profile });
+        const joined = await joinVcMeetingAsBot(input.larkAppId, { meetingNumber: meeting.meetingNo, profile: provisioned.profile });
         if (joined.meetingId && joined.meetingId !== meeting.id) {
           if (input.forceJoin || session.listenerPresenceStale) {
             throw new Error(
@@ -25161,7 +25322,7 @@ async function handleVcMeetingPush(ctx: VcMeetingPushContext): Promise<void> {
         // `&& cfg.larkCliProfile` guard) and died silently; surface it instead.
         const provisioned = ensureVcMeetingJoinProfile(ctx.larkAppId, cfg);
         if (!provisioned.ok) throw new Error(vcMeetingJoinProfileErrorText(ctx.larkAppId, provisioned));
-        const joined = joinMeetingAsBot({ meetingNumber: eagerNo, profile: provisioned.profile });
+        const joined = await joinVcMeetingAsBot(ctx.larkAppId, { meetingNumber: eagerNo, profile: provisioned.profile });
         meeting = { ...meeting, id: joined.meetingId };
         joinedByInvite = true;
         // Success → clear any prior failure tombstone so a later real failure
@@ -43913,6 +44074,12 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // When the creating route holds the live turn of that same person, what the turn published says what they lack.
   scheduler.setScheduleCreatedObserver((task, creatingTurn) => {
     const appId = task.larkAppId ?? task.creatorLarkAppId;
+    const runAs = appId ? scheduledTaskRunAs(task, appId) : undefined;
+    if (appId && runAs && creatingTurn) {
+      void registerHostedScheduleFor(appId, task, runAs.unionId,
+        hostedTurnProvenance.boundSourceRefForTurn(appId, creatingTurn.sessionId, creatingTurn.turnId))
+        .catch(error => logger.warn(`[schedule-hosted] task=${task.id} not registered: ${error instanceof Error ? error.message : String(error)}`));
+    }
     const runnerOpenId = task.ownerOpenId;
     if (!runnerOpenId || !appId) return;
     const ds = creatingTurn ? findActiveBySessionId(creatingTurn.sessionId) : undefined;
@@ -43924,6 +44091,17 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       botConfig: getBot(appId).config, openId: runnerOpenId,
       locale: localeForBot(appId), sendDirect: privateNoticeSender(appId, task), sendCard: privateCardSender(appId, task),
       ...(sameTurn ? { published: tool => recallProvenIdentityContent(config.session.dataDir, creatingTurn!.sessionId, identityTurnId!, tool) } : {}),
+    });
+  });
+
+  scheduler.setScheduleRemovedObserver(task => {
+    const appId = task.larkAppId ?? task.creatorLarkAppId;
+    const transport = appId ? getBot(appId).config.larkTransport : undefined;
+    if (!appId || transport?.mode !== 'hosted') return;
+    void revokeHostedSchedule({ appId, scheduleId: task.id }, { platformUrl: transport.platformUrl }).then(result => {
+      if (!result.ok && result.reason !== 'not_deployed') {
+        logger.warn(`[schedule-hosted] task=${task.id} registration not revoked: ${result.reason === 'failed' ? result.detail : result.reason}`);
+      }
     });
   });
 

@@ -16,6 +16,7 @@ import {
   type BotConfig,
 } from '../src/bot-registry.js';
 import { larkCredentialParams } from '../src/im/lark/client-assertion.js';
+import { hostedOAuthAppMarked, hostedOAuthTransportFor } from '../src/utils/hosted-oauth-transport.js';
 import {
   HOSTED_APP_ID,
   HOSTED_BOT_ID,
@@ -222,6 +223,8 @@ describe('hosted registry and detached client selection', () => {
       },
     }));
     const state = registerBot(config);
+    expect(hostedOAuthTransportFor(HOSTED_APP_ID)).not.toBeNull();
+    expect(hostedOAuthTransportFor(HOSTED_APP_ID)).not.toBeUndefined();
     const client = getBotClient(HOSTED_APP_ID);
     const uploadClient = getBotUploadClient(HOSTED_APP_ID);
     expect(client).not.toBe(uploadClient);
@@ -306,9 +309,17 @@ describe('hosted registry and detached client selection', () => {
       },
     }));
     registerBot(hosted);
+    expect(hostedOAuthTransportFor(HOSTED_APP_ID)).not.toBeNull();
     expect(() => hotReloadBotConfigSnapshot(HOSTED_APP_ID, {
       ...hosted,
       larkTransport: { mode: 'direct' },
     })).toThrow('bot_config_reload_identity_changed');
+    expect(hostedOAuthAppMarked(HOSTED_APP_ID)).toBe(true);
+
+    hotReloadBotConfigSnapshot(HOSTED_APP_ID, { ...hosted, workingDir: '/new-working-dir' });
+    expect(hostedOAuthTransportFor(HOSTED_APP_ID)).not.toBeNull();
+    registerBot(direct);
+    expect(hostedOAuthAppMarked(HOSTED_APP_ID)).toBe(false);
+    expect(hostedOAuthTransportFor(HOSTED_APP_ID)).toBeUndefined();
   });
 });

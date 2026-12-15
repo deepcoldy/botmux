@@ -228,10 +228,22 @@ export function resolveSessionLaunchEffort(
   const prior = resolveTopicReasoningEffort(ds.session, cliId, model, compatible);
   const pin = ds.session.modelPin;
   if (pin && ds.session.dispatchLaunchSpec) return ds.session.dispatchLaunchSpec.effective.reasoningEffort;
-  if (!pin?.effort || !modelPinMatchesCli(ds.session, botCfg) || isPinSuspendedForAdopt(ds)) return prior;
+  if (!pin || !modelPinMatchesCli(ds.session, botCfg) || isPinSuspendedForAdopt(ds)) return prior;
   // Claude gateways can assign different capabilities to case-distinct IDs.
   const sameModel = cliId === 'claude-code' ? pin.model === model : pin.model.toLowerCase() === model?.toLowerCase();
   if (!sameModel) return prior;
+  if (!pin.effort) {
+    if (cliId !== 'antigravity' || !prior) return prior;
+    // Antigravity tier models encode the level in the final id segment
+    // (`gemini-4-neon-high`, `claude-opus-5-5-medium`, …); agy rejects or
+    // overrides a stale --effort that disagrees with that variant. A model-only
+    // pin must derive the level from the id instead of inheriting the previous
+    // session model's. Levels without a supported --effort value (xhigh/max in
+    // the verified table) resolve to undefined so --model selects the tier.
+    const variant = /-(low|medium|high|xhigh|max)$/.exec(pin.model.trim().toLowerCase())?.[1];
+    if (!variant) return prior;
+    return reasoningEffortsForCliModel(cliId, model).find(level => level === variant);
+  }
   // Same keep-rule as config load: a pinned Codex level the table cannot refute
   // was catalogue-verified by /modelpin; the worker's launch check decides.
   return cliModelMayKeepReasoningEffort(cliId, model, pin.effort) ? pin.effort

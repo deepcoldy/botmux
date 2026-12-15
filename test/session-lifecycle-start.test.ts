@@ -9066,6 +9066,20 @@ describe('bot→bot queue marker', () => {
     }));
   });
 
+  it('preserves both bot queue provenance and the bounded source identity for followed replies', () => {
+    const { ds, worker } = claudeSession();
+    const taskContinuation = {
+      appId: 'app_test', openId: 'owner', sourceSessionId: ds.session.sessionId, sourceTurnId: 'om_source',
+    };
+    expect(sendWorkerInput(ds, 'result', 'om_reply', {
+      trustedCaller: { ...peerBot, taskContinuation }, foreignBotSender: true,
+    })).toBe(true);
+    expect(worker.send.mock.calls.at(-1)?.[0]).toMatchObject({
+      turnId: 'om_reply', queueAfterActiveTurn: true, foreignBotInput: true,
+      trustedCaller: { senderType: 'bot', taskContinuation },
+    });
+  });
+
   it('keeps a workflow main-topic handoff on its own serial rule', () => {
     const { ds, worker } = claudeSession();
     expect(sendWorkerInput(ds, 'node handoff', 'om_handoff', {
@@ -11697,6 +11711,43 @@ describe('worker startup failure delivery', () => {
       expect(ds.initConfig?.cliSessionId).toBe('original-cli-session');
     }
     expect(ds.adoptedFrom).toEqual(adopted);
+  });
+
+  it('retries managed B before ready instead of returning to retained adopt A', async () => {
+    vi.useFakeTimers();
+    const adoptedFrom = {
+      source: 'tmux' as const, tmuxTarget: 'original:0.0', originalCliPid: 4242,
+      sessionId: 'native-a', cliId: 'codex' as const, cwd: REPO,
+    };
+    const ds = makeDs({ adoptedFrom, hasHistory: true });
+    ds.session.adoptedFrom = adoptedFrom;
+    ds.session.cliId = 'codex';
+    ds.session.cliSessionId = 'native-b';
+    ds.session.projectImportSource = 'resume_import';
+    ds.session.pendingSharedResumeImport = 'native-b';
+    ds.session.pendingSharedResumeImportPrevious = {
+      workingDir: REPO, cliSessionId: 'native-a', adoptedFrom, title: 'A', hasHistory: true,
+    };
+
+    forkWorker(ds, '', true);
+    const first = ds.worker as any;
+    const firstInit = first.send.mock.calls.map(([msg]: any[]) => msg).find((msg: any) => msg.type === 'init');
+    expect(firstInit).toMatchObject({ cliSessionId: 'native-b', resume: true });
+    expect(firstInit.adoptMode).not.toBe(true);
+    expect(ds.adoptedFrom).toBeUndefined();
+    first.emit('message', { type: 'error', message: 'spawnSync tmux ETIMEDOUT' });
+    await vi.advanceTimersByTimeAsync(0);
+    first.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    const replacement = ds.worker as any;
+    expect(replacement).not.toBe(first);
+    const retryInit = replacement.send.mock.calls.map(([msg]: any[]) => msg).find((msg: any) => msg.type === 'init');
+    expect(retryInit).toMatchObject({ cliSessionId: 'native-b', resume: true });
+    expect(retryInit.adoptMode).not.toBe(true);
+    expect(retryInit.adoptTmuxTarget).toBeUndefined();
+    expect(ds.session.pendingSharedResumeImport).toBe('native-b');
+    expect(ds.session.adoptedFrom).toBeUndefined();
   });
 
   it('keeps an adopted startup retry bounded without launching a managed CLI', async () => {
@@ -14355,12 +14406,12 @@ describe('folded-turn reply relay', () => {
     expect(sessionReply.mock.calls.some(call => String(call[1]).includes('LATE_PROGRESS'))).toBe(false);
   });
 
-  it('delivers Antigravity background text without followUpReply and retries through a superseded terminal', async () => {
+  it('delivers Antigravity background text without followUpReply in zero-prompt mode and retries through a superseded terminal', async () => {
     vi.useFakeTimers();
     vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', followUpReply: false }));
     const sessionReply = vi.fn(async (..._args: unknown[]) => 'om_reply')
       .mockRejectedValueOnce(new Error('lark transient failure'));
-    const { ds, worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+    const { ds, worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity', promptInjection: 'none' } }, sessionReply);
     worker.emit('message', { ...reply('om_bg', 'Completed report'), progress: true, backgroundProgress: true });
     await vi.advanceTimersByTimeAsync(0);
     expect(sessionReply).toHaveBeenCalledTimes(1);
@@ -14371,6 +14422,47 @@ describe('folded-turn reply relay', () => {
     expect(sessionReply.mock.calls.map(call => (call[5] as { uuid: string }).uuid)[1])
       .toBe((sessionReply.mock.calls[0][5] as { uuid: string }).uuid);
     expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'absorbed_reply_delivered', turnId: 'om_bg' }));
+  });
+
+  it('skips a speculative Antigravity background preview in explicit send mode when followUpReply is off and releases the worker wait', async () => {
+    vi.useFakeTimers();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', replyDelivery: 'send', followUpReply: false }));
+    const sessionReply = vi.fn(async (..._args: unknown[]) => 'om_reply');
+    const { worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+    worker.emit('message', { ...reply('om_bg_send_off', 'Waiting for build (task-193) to finish.'), progress: true, backgroundProgress: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'absorbed_reply_skipped',
+      turnId: 'om_bg_send_off',
+    }));
+  });
+
+  it('delivers an Antigravity preserved final after a pre-intent speculative skip following a live policy flip', async () => {
+    vi.useFakeTimers();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', replyDelivery: 'send', followUpReply: false }));
+    const sessionReply = vi.fn(async (..._args: unknown[]) => 'om_reply');
+    const { worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+    const preview = {
+      ...reply('om_bg_preserved', '完整结论：唤醒前的实质正文不能丢。', 'text', 'preserved-uuid'),
+      progress: true,
+      backgroundProgress: true,
+    } as const;
+    worker.emit('message', preview);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'absorbed_reply_skipped',
+      turnId: 'om_bg_preserved',
+    }));
+
+    worker.emit('message', { ...preview, antigravityPreservedFinal: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'absorbed_reply_delivered',
+      turnId: 'om_bg_preserved',
+    }));
   });
 
   it('delivers the entire long background report as a file and acknowledges only after the file succeeds', async () => {
@@ -14385,7 +14477,7 @@ describe('folded-turn reply relay', () => {
         return 'om_reply';
       });
       let fileFailed = false;
-      const { worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+      const { worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity', promptInjection: 'none' } }, sessionReply);
       const report = `${'完整报告😀'.repeat(2000)}TAIL_OF_FULL_REPORT`;
       worker.emit('message', { ...reply('om_long_bg', report), progress: true, backgroundProgress: true });
       await vi.advanceTimersByTimeAsync(0);

@@ -188,6 +188,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'brandLabel', configKey: 'brandLabel', kind: 'string', effect: 'immediate', clearable: true, hint: '卡片页脚品牌文案；unset 回默认 botmux 链接' },
   { key: 'replyFooterEnabled', configKey: 'replyFooterEnabled', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚总开关 on|off（默认 on）；总开关关闭时保留各信息块配置' },
   { key: 'replyFooterBrand', configKey: 'replyFooterBrand', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚品牌签名 on|off（默认 on）；总开关关闭时保留各信息块配置' },
+  { key: 'replyFooterConsole', configKey: 'replyFooterConsole', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚控制台链接 on|off（默认 on）；off 隐藏平台控制台入口，保留品牌签名与远程访问终端能力' },
   { key: 'replyFooterModel', configKey: 'replyFooterModel', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚模型信息 on|off（默认 on）；总开关关闭时保留各信息块配置' },
   { key: 'replyFooterEffortSource', configKey: 'replyFooterEffortSource', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚与流式卡推理强度来源后缀 on|off（默认 on）；off 隐藏已选/最近执行，保留模型名、推理强度与后台来源数据' },
   { key: 'replyFooterUsage', configKey: 'replyFooterUsage', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚用量信息 on|off（默认 on）；总开关关闭时保留各信息块配置' },
@@ -678,11 +679,13 @@ async function applyConfigFieldInternal(
     // 下次启动会被 registerBot 拒绝、在线热切也只会吞错重试（R15，Kimi R14
     // review 6195803998）。候选值即本次写入的 bot 层基址（null=清除→下层）。
     const candidateBotBase = value === null ? undefined : typeof value === 'string' ? value : undefined;
+    const normalizedAssertion = normalizeLarkClientAssertionConfig(bot.config.clientAssertion);
     try {
       assertEffectiveClientAssertionCombo(
         normalizeBrand(bot.config.brand),
         candidateBotBase,
-        !!normalizeLarkClientAssertionConfig(bot.config.clientAssertion),
+        !!normalizedAssertion,
+        Boolean(normalizedAssertion?.oauthBaseUrl),
       );
     } catch (error) {
       return {
@@ -1372,6 +1375,7 @@ export async function setBotAllowedUsers(
     const unusableOpenIds = await detectUnusableOwnerEntries(
       larkAppId, bot.config.larkAppSecret, bot.config.brand ?? 'feishu', openIdEntries, {
         openApiBaseUrl: bot.config.openApiBaseUrl,
+        clientAssertion: bot.config.clientAssertion,
         larkTransport: bot.config.larkTransport,
       },
     );

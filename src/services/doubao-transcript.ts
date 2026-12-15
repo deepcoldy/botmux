@@ -481,6 +481,56 @@ export function doubaoExportAnswer(frontier: DoubaoExportFrontier, exported: unk
   return typeof response === 'string' && response.trim() ? response : undefined;
 }
 
+/** One status paragraph Doubao writes into an export `response` per tool call:
+ *  a single line in one of the shapes observed in 2.39/2.40 (#5225). A bare
+ *  已…/正在… prefix is not enough: answers often open with 已修复… or 已完成…,
+ *  so only these shapes count, and never a line ending like a sentence. */
+const DOUBAO_EXPORT_TOOL_STATUS_RE = new RegExp('^(?:'
+  + '已使用相关工具'
+  + '|已读取 [^\\n]{1,300} 技能'
+  + '|已获取[^\\s。！？.!?]{1,30}'
+  + '|已查找文件 [^\\n]{1,300} in [^\\n]{1,300}'
+  + '|(?:已|正在)阅读内容: [^\\n]{1,300}'
+  + ')$', 'u');
+const SENTENCE_END_RE = /[。！？!?]$/u;
+const ASCII_DOT_END_RE = /\.$/u;
+// The file-search shape names a directory after ` in `. The directory may be
+// the current/parent directory (`.`, `..`, `…/.`, `…/..`), whose tail is a
+// dot even though it is a path, not an English sentence terminator.
+const DOUBAO_FILE_SEARCH_TAIL_RE = /^已查找文件 [^\n]{1,300} in ([^\n]{1,300})$/u;
+const DOT_DIRECTORY_TAIL_RE = /(?:^|\/)\.{1,2}$/u;
+
+/** True when a paragraph that otherwise matches a status shape ends like a
+ *  finished sentence and must therefore be kept as answer text. The two broad
+ *  `… in <path>` / `阅读内容: <target>` tails accept any character, so an ASCII
+ *  period is a sentence terminator; only a literal dot-directory file-search
+ *  tail is exempt. */
+function statusParagraphEndsLikeSentence(paragraph: string): boolean {
+  if (SENTENCE_END_RE.test(paragraph)) return true;
+  if (!ASCII_DOT_END_RE.test(paragraph)) return false;
+  const tail = DOUBAO_FILE_SEARCH_TAIL_RE.exec(paragraph)?.[1];
+  return tail === undefined || !DOT_DIRECTORY_TAIL_RE.test(tail);
+}
+
+/** Doubao CLI 2.39/2.40 `--export` joins one status paragraph per tool call of
+ *  the turn in front of the final answer, separated by blank lines (#5225).
+ *  Remove exactly `toolCalls` leading paragraphs, the number of tool calls the
+ *  trajectory attributed to this turn. Every removed paragraph must look like a
+ *  status line and the answer after them must be non-empty; otherwise the
+ *  response is returned unchanged, so an unknown format or a CLI version that
+ *  no longer writes these lines never loses answer text. */
+export function stripDoubaoExportToolStatus(response: string, toolCalls: number): string {
+  if (!Number.isSafeInteger(toolCalls) || toolCalls <= 0) return response;
+  let rest = response;
+  for (let i = 0; i < toolCalls; i++) {
+    const cut = rest.indexOf('\n\n');
+    const paragraph = rest.slice(0, cut);
+    if (cut < 0 || !DOUBAO_EXPORT_TOOL_STATUS_RE.test(paragraph) || statusParagraphEndsLikeSentence(paragraph)) return response;
+    rest = rest.slice(cut + 2).replace(/^\n+/, '');
+  }
+  return rest.trim() ? rest : response;
+}
+
 /** One parsed trajectory row: a bridge event, or the whitespace-normalised
  *  text of a `role:user` row (a request boundary, never emitted itself). */
 interface ParsedTrajectoryEvent {
