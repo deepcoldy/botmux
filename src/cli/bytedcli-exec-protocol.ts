@@ -160,7 +160,7 @@ export function parseBytedcliExecResponse(raw: unknown): BytedcliExecResponse {
   decodeBytedcliBase64(rec.stderrBase64, BYTEDCLI_EXEC_LIMITS.outputBytes - stdout.length, 'stderr');
   let commandDeclarations: readonly BytedcliCustomCommandRule[] | undefined;
   if (rec.commandDeclarations !== undefined) {
-    if (!/^unknown\.[a-f0-9]{64}$/.test(rec.operationId as string)
+    if (rec.operationId === 'unparsed'
       || !['read','write','unknown'].includes(rec.operationEffect as string)
       || JSON.stringify(rec.commandDeclarations).length > BYTEDCLI_EXEC_LIMITS.responseMetadataBytes - 4096) fail('command declarations');
     try { commandDeclarations = Object.freeze(bytedcliPolicyArray(rec.commandDeclarations,256).map(parseBytedcliCommandDeclaration)); }

@@ -23,9 +23,11 @@ export function projectBytedcliCustomCommands(policy?: BytedcliFrozenOperationPo
 
 /** Credential-free effective catalog; trusted status callers can reuse it. */
 export function projectBytedcliSafeCatalog(policy?: BytedcliFrozenOperationPolicy) {
-  return Object.freeze(BYTEDCLI_OPERATION_CATALOG.map(entry => {
+  const manualPaths = [...policy?.globalPolicy?.customCommands ?? [], ...policy?.botPolicy?.customCommands ?? []].map(row => row.path);
+  return Object.freeze(BYTEDCLI_OPERATION_CATALOG.filter(entry => !manualPaths.some(path => [entry.path, ...entry.aliases]
+    .some(registered => registered.length === path.length && registered.every((word,i) => word === path[i])))).map(entry => {
     if (entry.effect !== 'read' && entry.effect !== 'write') return entry;
-    const rule = resolveBytedcliOperationRule(entry.id, policy?.globalPolicy, policy?.botPolicy);
+    const rule = resolveBytedcliOperationRule(entry.id, policy?.globalPolicy, policy?.botPolicy, ['--site','cn',...entry.path]);
     return Object.freeze({ ...entry, enabled: rule.enabled, executionIdentity: rule.identity });
   }));
 }

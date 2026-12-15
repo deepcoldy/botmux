@@ -15,7 +15,7 @@ import type { AvailableBytedcliOperationPreset, PluginBytedcliOperationPresetsSn
 import { BYTEDCLI_OPERATION_CATALOG, BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG_VERSION } from '../../core/bytedcli-operation-catalog.js';
 import { BYTEDCLI_OPERATION_POLICY_SCHEMA, BYTEDCLI_OPERATION_POLICY_STATUS_SCHEMA, parseBytedcliOperationPolicy, resolveBytedcliOperationRule, resolveBytedcliCustomCommandRule,
   type BytedcliCustomCommandRule, type BytedcliOperationPolicyStatus } from '../../core/bytedcli-operation-policy-config.js';
-import { bytedcliCustomCommandMatches } from '../../core/bytedcli-custom-commands.js';
+import { bytedcliCustomCommandMatches, isBytedcliConfigurableCommandPath } from '../../core/bytedcli-custom-commands.js';
 import {bytedcliDeclaredEffectSummary} from '../../core/bytedcli-command-declaration.js';
 import { bytecloudBrokerEnabled } from '../../core/identity-policy.js';
 import { buildBotLoopBreakerPatch } from '../../core/bot-loop-breaker-config.js';
@@ -8764,7 +8764,9 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
     ...customPaths.map(path => ({kind: 'custom' as const, id: `custom.${path.join('.')}`, path,
       effect: bytedcliDeclaredEffectSummary([...globalPolicy?.customCommands??[],...customCommands]
         .filter(row=>bytedcliCustomCommandMatches(row.path,['--site','cn',...path]))), condition: undefined})),
-    ...BYTEDCLI_OPERATION_CATALOG.filter(row => row.effect === 'read' || row.effect === 'write').map(row => ({...row, kind: 'builtin' as const})),
+    ...BYTEDCLI_OPERATION_CATALOG.filter(row => (row.effect === 'read' || row.effect === 'write')
+      && !customPaths.some(path => [row.path, ...row.aliases].some(registered => registered.length === path.length
+        && registered.every((word,i) => word === path[i])))).map(row => ({...row, kind: 'builtin' as const})),
   ];
   const botRuleFor = (row: typeof operationRows[number]) => row.kind === 'custom'
     ? customCommands.find(command => command.path.join(' ') === row.path.join(' '))?.rule
@@ -9066,7 +9068,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
               const custom = row.kind === 'custom', argv = ['--site', 'cn', ...row.path];
               const effective = policyState === 'ready' ? custom
                 ? resolveBytedcliCustomCommandRule(argv, globalPolicy, policy?.bytedcliOperationPolicy ?? undefined)
-                : resolveBytedcliOperationRule(row.id, globalPolicy, policy?.bytedcliOperationPolicy ?? undefined) : undefined;
+                : resolveBytedcliOperationRule(row.id, globalPolicy, policy?.bytedcliOperationPolicy ?? undefined, argv) : undefined;
               const globalCustom = custom && globalPolicy ? resolveBytedcliCustomCommandRule(argv, globalPolicy) : undefined;
               const globalMatches = custom && globalPolicy?.customCommands?.some(command => bytedcliCustomCommandMatches(command.path, argv));
               const globalRule = custom ? globalMatches && globalCustom ? globalCustom.enabled ? globalCustom.identity : 'deny' : 'inherit'
@@ -9097,6 +9099,10 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
                     <code style={{ display: 'block', whiteSpace: 'normal' }}>{row.id}</code>
                     <span style={{ display: 'block', marginTop: '4px' }}>{row.path.join(' ')}</span>
                     {row.condition ? <small id={conditionId} style={{ display: 'block', marginTop: '4px', lineHeight: 1.5 }}>{row.condition}</small> : null}
+                    {hostPolicy?.builtinCommandDeclarationsSupported && isBytedcliConfigurableCommandPath(row.path) ?
+                      <button type="button" disabled={customActions.disabled} data-action={`bytedcli-builtin-edit-${row.id}`}
+                        aria-label={`${tr('botDefaults.bytedcliRuleEdit')}: ${row.path.join(' ')}`}
+                        onClick={() => customActions.edit(row.path)}>{tr('botDefaults.bytedcliRuleEdit')}</button> : null}
                   </>}
                 </td>
                 <td data-action={`bytedcli-effect-${row.id}`} data-effect={row.effect}>{tr(`botDefaults.bytedcliPolicyEffect.${row.effect}`)}</td>

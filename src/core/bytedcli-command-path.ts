@@ -27,6 +27,10 @@ export function bytedcliPolicyArray(raw: unknown, max: number): readonly unknown
 
 export function parseBytedcliCommandPath(raw: unknown): readonly string[] {
   const words = bytedcliPolicyArray(raw, 8);
+  if (words.length === 2 && words[0] === 'skill-api' && typeof words[1] === 'string'
+    && /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*){1,7}$/.test(words[1]) && words[1].length <= 128) {
+    return Object.freeze([...words]) as readonly string[];
+  }
   if (!words.length || words.some(word => typeof word !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(word)
     || isBytedcliControlWord(word) || word === 'bytedcli') || words[0] === 'config') throw new Error('invalid_custom_command');
   const path = words as readonly string[];

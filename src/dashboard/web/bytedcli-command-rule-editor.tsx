@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import { parseBytedcliCustomCommandPath } from '../../core/bytedcli-custom-commands.js';
+import { parseBytedcliCustomCommandPath, isBytedcliConfigurableCommandPath } from '../../core/bytedcli-custom-commands.js';
 import { resolveBytedcliCustomCommandRule, type BytedcliCustomCommandRule, type BytedcliOperationPolicy,
   type BytedcliOperationRule } from '../../core/bytedcli-operation-policy-config.js';
 import { BotFieldTitle } from './bot-profile-ui.js';
@@ -8,6 +8,7 @@ import { afterNextPaint } from './deferred-task.js';
 import {BytedcliCommandDeclarationEditor,type BytedcliDeclarationFields} from './bytedcli-command-declaration-editor.js';
 import {bytedcliDeclaredEffectSummary} from '../../core/bytedcli-command-declaration.js';
 import {BYTEDCLI_COMMAND_DISCOVERY_SCHEMA, type BytedcliCommandDiscovery} from '../../core/bytedcli-command-discovery-protocol.js';
+import {BYTEDCLI_OPERATION_CATALOG} from '../../core/bytedcli-operation-catalog.js';
 
 /** Custom paths are persisted through the same validated policy save path. */
 export function BytedcliCommandRuleEditor(props: {
@@ -101,7 +102,11 @@ export function BytedcliCommandRuleEditor(props: {
     if (locked || open) return;
     setDraft(path?.join(' ') ?? ''); setPreviousPath(path);
     const command=commands.find(row => row.path.join(' ') === path?.join(' '))
-      ??props.globalPolicy?.customCommands?.find(row=>row.path.join(' ')===path?.join(' '));
+      ??props.globalPolicy?.customCommands?.find(row=>row.path.join(' ')===path?.join(' '))
+      ??(path && isBytedcliConfigurableCommandPath(path) ? {path,rule:'actor' as const,
+        parameters:{flags:BYTEDCLI_OPERATION_CATALOG.find(entry => entry.execution === 'host-api' && entry.path.join(' ') === path.join(' '))
+          ?.allowedFlags.filter(name => !['--json','--site','--no-auto-upgrade'].includes(name)).map(name => ({name,type:'string' as const})) ?? [],
+          positionals:[]},effect:'unknown' as const}:undefined);
     setRule(command?.rule ?? 'actor');setInitialCommand(command);
     setDeclaration({...(command?.parameters?{parameters:command.parameters}:{}),...(command?.effect!==undefined?{effect:command.effect}:{})});
     lastValidPathKey.current = path?.join(' ');

@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { BYTEDCLI_EXEC_LIMITS, BYTEDCLI_EXEC_ROUTE, BYTEDCLI_EXEC_SCHEMA,
   decodeBytedcliBase64, parseBytedcliExecRequest, parseBytedcliExecResponse,
   type BytedcliExecInputs } from './bytedcli-exec-protocol.js';
-import { parseBytedcliOperation, isBytedcliWriteLike, BytedcliOperationPolicyError } from '../core/bytedcli-operation-policy.js';
+import { parseBytedcliOperation, parseBytedcliOperationForRequest, isBytedcliWriteLike, BytedcliOperationPolicyError } from '../core/bytedcli-operation-policy.js';
 import {bytedcliCustomCommandMatches,parseBytedcliCustomCommandPath} from '../core/bytedcli-custom-commands.js';
 import {bytedcliCommandFlagArity} from '../core/bytedcli-command-declaration.js';
 export interface BytedcliExecClientOptions {
@@ -83,16 +83,26 @@ export async function runBytedcliExecClient(options:BytedcliExecClientOptions):P
   try{
     if(!Number.isSafeInteger(options.port)||options.port<1||options.port>65535)throw new Error('invalid_request');
     const snapshot=options.inputs ? { argv: options.argv, inputs: options.inputs } : await snapshotInputs(options.argv,options.stdin,controller.signal);
-    const operation=parseBytedcliOperation(snapshot.argv,snapshot.inputs);effect=operation.effect;
+    const operation=parseBytedcliOperationForRequest(snapshot.argv,snapshot.inputs);
+    // Business declarations may change a read into a write. Until the host sends
+    // its frozen policy proof, a lost response must remain outcome-unknown.
+    effect=['read','write','unknown'].includes(operation.effect)?'unknown':operation.effect;
     const request=parseBytedcliExecRequest({schema:BYTEDCLI_EXEC_SCHEMA,sessionId:options.sessionId,requestId,argv:snapshot.argv,...(snapshot.inputs?{inputs:snapshot.inputs}:{})});
     const body=JSON.stringify(request);if(Buffer.byteLength(body)>BYTEDCLI_EXEC_LIMITS.httpBodyBytes)throw new Error('input_limit');
     submitted=true;
     const response=parseBytedcliExecResponse(await send(options.port,body,controller.signal));
-    if(response.requestId!==requestId||(response.operationId!==operation.id&&response.operationId!=='unparsed'))throw new Error('response_unverified');
-    if (response.commandDeclarations?.some(c=>!bytedcliCustomCommandMatches(c.path,operation.argv,bytedcliCommandFlagArity(c)))) throw new Error('response_unverified');
+    if(response.requestId!==requestId)throw new Error('response_unverified');
+    const canonical=operation.argv;
+    if (response.commandDeclarations?.some(c=>!bytedcliCustomCommandMatches(c.path,canonical,bytedcliCommandFlagArity(c)))) throw new Error('response_unverified');
     response.commandDeclarations?.forEach(c=>parseBytedcliCustomCommandPath(c.path));
-    const verified = response.commandDeclarations ? parseBytedcliOperation(snapshot.argv,snapshot.inputs,response.commandDeclarations) : operation;
-    if(verified.id !== operation.id || response.operationEffect!==undefined&&response.operationEffect!==verified.effect)throw new Error('response_unverified');
+    const preflightRefusal=response.outcome==='rejected'&&!!response.errorCode&&!response.commandDeclarations
+      &&response.operationId===operation.id;
+    if(response.operationId==='unparsed'){
+      if(response.outcome!=='rejected'||!response.errorCode||response.commandDeclarations)throw new Error('response_unverified');
+    }else if(!preflightRefusal){
+      const verified = parseBytedcliOperation(snapshot.argv,snapshot.inputs,response.commandDeclarations);
+      if(response.operationId!==verified.id||response.operationEffect!==undefined&&response.operationEffect!==verified.effect)throw new Error('response_unverified');
+    }
     if (operation.execution === 'host-git' && response.outcome !== 'rejected' && response.effectiveIdentity.kind !== 'actor') throw new Error('response_unverified');
     options.stdout(decodeBytedcliBase64(response.stdoutBase64,BYTEDCLI_EXEC_LIMITS.outputBytes));
     options.stderr(decodeBytedcliBase64(response.stderrBase64,BYTEDCLI_EXEC_LIMITS.outputBytes));

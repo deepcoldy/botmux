@@ -10,6 +10,49 @@ let server:Server|undefined;const roots:string[]=[];
 afterEach(async()=>{server?.closeAllConnections();await new Promise<void>(resolve=>server?server.close(()=>resolve()):resolve());server=undefined;for(const dir of roots.splice(0))rmSync(dir,{recursive:true,force:true});});
 async function host(handler:Parameters<typeof createServer>[0]){server=createServer(handler as any);await new Promise<void>(r=>server!.listen(0,'127.0.0.1',r));return (server.address() as any).port;}
 describe('sandbox broker client',()=>{
+  it.each([true,false])('verifies configured Skill API classification with its host declaration: %s',async proof=>{
+    const argv=['skill-api','selfdo.auth.me','--request','{"view":"draft"}'];
+    const declarations=[{path:['skill-api','selfdo.auth.me'],rule:'machine',parameters:{flags:[{name:'--request',type:'string',required:true}],positionals:[]},effect:'write'}];
+    const operation=parseBytedcliOperation(argv,undefined,declarations as any);
+    const port=await host((req:any,res:any)=>{let body='';req.on('data',(b:Buffer)=>body+=b);req.on('end',()=>{
+      const request=JSON.parse(body);res.end(JSON.stringify({schema:'botmux.bytedcli-exec.v1',requestId:request.requestId,
+        operationId:operation.id,operationEffect:'write',...(proof?{commandDeclarations:declarations}:{}),
+        effectiveIdentity:{kind:'machine'},outcome:'completed',stdoutBase64:'b2s=',stderrBase64:'',exitCode:0}));
+    });});
+    let stdout='';expect(await runBytedcliExecClient({sessionId:'s',port,argv,stdout:b=>stdout+=b,stderr:()=>{}})).toBe(proof?0:75);
+    expect(stdout).toBe(proof?'ok':'');
+  });
+  it('marks lost configured API responses outcome-unknown before receiving the host policy proof',async()=>{
+    const port=await host((req:any)=>req.socket.destroy());let stderr='';
+    expect(await runBytedcliExecClient({sessionId:'s',port,argv:['skill-api','selfdo.auth.me','--request','{"view":"draft"}'],
+      stdout:()=>{},stderr:b=>stderr+=b})).toBe(75);
+    expect(stderr).toContain('write_outcome_unknown');
+  });
+  it.each([true,false])('accepts configured native parameters only with a matching host declaration: %s',async proof=>{
+    const argv=['codebase','repo','list','--include-archived'];
+    const declarations=[{path:['codebase','repo','list'],rule:'machine',parameters:{flags:[{name:'--include-archived',type:'boolean'}],positionals:[]},effect:'read'}];
+    const operation=parseBytedcliOperation(argv,undefined,declarations as any);
+    let calls=0,stdout='';
+    const port=await host((req:any,res:any)=>{let body='';req.on('data',(b:Buffer)=>body+=b);req.on('end',()=>{
+      calls++;const request=JSON.parse(body);res.end(JSON.stringify({schema:'botmux.bytedcli-exec.v1',requestId:request.requestId,
+        operationId:operation.id,operationEffect:'read',...(proof?{commandDeclarations:declarations}:{}),
+        effectiveIdentity:{kind:'machine'},outcome:'completed',stdoutBase64:'b2s=',stderrBase64:'',exitCode:0}));
+    });});
+    const code=await runBytedcliExecClient({sessionId:'s',port,argv,stdout:b=>stdout+=b,stderr:()=>{}});
+    expect(calls).toBe(1);expect(code).toBe(proof?0:75);expect(stdout).toBe(proof?'ok':'');
+  });
+  it('verifies a configured native effect and ID even when the original command also parsed',async()=>{
+    const argv=['codebase','repo','list'];
+    const declarations=[{path:['codebase','repo','list'],rule:'actor',parameters:{flags:[],positionals:[]},effect:'write'}];
+    const operation=parseBytedcliOperation(argv,undefined,declarations as any);
+    const port=await host((req:any,res:any)=>{let body='';req.on('data',(b:Buffer)=>body+=b);req.on('end',()=>{
+      const request=JSON.parse(body);res.end(JSON.stringify({schema:'botmux.bytedcli-exec.v1',requestId:request.requestId,
+        operationId:operation.id,operationEffect:'write',commandDeclarations:declarations,
+        effectiveIdentity:{kind:'actor'},outcome:'completed',stdoutBase64:'b2s=',stderrBase64:'',exitCode:0}));
+    });});
+    let stdout='';expect(await runBytedcliExecClient({sessionId:'s',port,argv,stdout:b=>stdout+=b,stderr:()=>{}})).toBe(0);
+    expect(stdout).toBe('ok');
+  });
   it.each([
     ['codebase', 'repo', 'branch', 'create', '--help'],
     ['codebase', 'repo', 'branch', 'get', '--help'],
