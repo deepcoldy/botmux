@@ -9,6 +9,7 @@ import { setLarkAppId, startIpcServer, type IpcServerHandle } from '../src/core/
 import {
   fetchDetectedModels,
   mergeModelCandidates,
+  modelCatalogBotIdForSelection,
   modelSuggestionsForOption,
   type BotDefaultsRow,
   type CliOptionsState,
@@ -27,6 +28,16 @@ const cliState: CliOptionsState = {
   ttadkModelDefault: 'glm-5.1',
   ttadkModelSuggestions: ['ttadk-a', 'ttadk-b'],
 };
+
+describe('model catalog probe context for unsaved CLI switches', () => {
+  it('uses the host catalog when the draft CLI no longer matches the saved Bot', () => {
+    expect(modelCatalogBotIdForSelection('oh-my-pi', 'traex', 'cli_saved_traex')).toBeUndefined();
+  });
+
+  it('keeps the Bot-specific catalog for its persisted CLI selection', () => {
+    expect(modelCatalogBotIdForSelection('oh-my-pi', 'oh-my-pi', 'cli_saved_omp')).toBe('cli_saved_omp');
+  });
+});
 
 describe('bot-onboarding 的 import 边界', () => {
   // 源码结构护栏(K1)：onboarding 被 app.tsx 静态引入，若它从 bot-defaults-page 取控件，

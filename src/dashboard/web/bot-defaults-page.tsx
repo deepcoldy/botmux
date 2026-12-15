@@ -115,6 +115,7 @@ import {
   fetchGlobalProviderRecovery,
   fetchGlobalExecutionConcurrency,
   fetchDetectedModels,
+  modelCatalogBotIdForSelection,
   liveCodexReasoningEfforts,
   fetchDshProfiles,
   createDshProfile,
@@ -5221,6 +5222,10 @@ export function BotAgentSection(props: {
   const availabilityStatus = useCliAvailability(cliKey, option, isWecomSource(bot)?undefined:bot.larkAppId, cliAvailabilityRevision(bot),undefined,isWecomSource(bot)&&bot.providerBotId?{provider:'wecom',id:bot.providerBotId}:undefined);
   const suggestions = modelSuggestionsForOption(option, cliState);
   const modelDisabledByCli = option?.gateway === 'ttadk' && option.acceptsModel === false;
+  const persistedCliKey = agentSelectionKey(bot, props.sessionFallback);
+  const modelCatalogBotId = isWecomSource(bot)
+    ? undefined
+    : modelCatalogBotIdForSelection(cliKey, persistedCliKey, bot.larkAppId);
   // live 探测当前支持模型选择的 CLI。
   const [detectedModels, setDetectedModels] = useState<Awaited<ReturnType<typeof fetchDetectedModels>>>(null);
   const [detectingModels, setDetectingModels] = useState(false);
@@ -5269,7 +5274,7 @@ export function BotAgentSection(props: {
     setModelCatalogSettled(false);
     const currentGeneration = generation;
     const cancel = afterNextPaint(() => {
-      void fetchDetectedModels(cliKey, isWecomSource(bot)?undefined:bot.larkAppId,isWecomSource(bot)&&bot.providerBotId?{provider:'wecom',id:bot.providerBotId}:undefined)
+      void fetchDetectedModels(cliKey, modelCatalogBotId,isWecomSource(bot)&&bot.providerBotId?{provider:'wecom',id:bot.providerBotId}:undefined)
         .then(result => {
           if (stale || catalogGenerationRef.current !== currentGeneration) return;
           setDetectedModels(result);
@@ -5294,7 +5299,7 @@ export function BotAgentSection(props: {
     return () => { stale = true; cancel(); };
     // Runtime/path/env-policy/env edits save into the bot row first. A new row
     // identity is the probe revision; env values themselves stay write-only.
-  }, [cliKey, bot, customLauncherMode, modelDisabledByCli]);
+  }, [cliKey, bot, customLauncherMode, modelDisabledByCli, modelCatalogBotId]);
   // Fetch DSH profile list when dsh is selected.
   useEffect(() => {
     if (cliKey !== 'dsh') return;
