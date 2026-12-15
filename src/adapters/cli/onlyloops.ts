@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
-import { FREELOOP_REASONING_EFFORTS, type CodexReasoningEffort } from '../../services/codex-reasoning-effort.js';
+import { ONLYLOOPS_REASONING_EFFORTS, type CodexReasoningEffort } from '../../services/codex-reasoning-effort.js';
 import { detectModelsViaExec } from './model-catalog-json.js';
 import { resolveCommandReal } from './registry.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
@@ -11,17 +11,17 @@ import { resolveRunnerPath } from './runner-path.js';
 import { locateExecutable } from '../../utils/executable.js';
 import type { CliAdapter } from './types.js';
 
-import { freeloopDataDir, freeloopDefaultDataDir } from '../../services/freeloop-usage.js';
-export { freeloopDataDir };
+import { onlyloopsDataDir, onlyloopsDefaultDataDir } from '../../services/onlyloops-usage.js';
+export { onlyloopsDataDir };
 
-/** Find the enclosing `@freeloop-ai/cli` package root for read-only sandbox binding. */
-function freeloopPackageRoot(bin: string): string | undefined {
+/** Find the enclosing `onlyloops` package root for read-only sandbox binding. */
+function onlyloopsPackageRoot(bin: string): string | undefined {
   if (!isAbsolute(bin)) return undefined;
   for (let dir = dirname(bin); ; dir = dirname(dir)) {
     const manifest = join(dir, 'package.json');
     if (existsSync(manifest)) {
       try {
-        return JSON.parse(readFileSync(manifest, 'utf8')).name === '@freeloop-ai/cli' ? dir : undefined;
+        return JSON.parse(readFileSync(manifest, 'utf8')).name === 'onlyloops' ? dir : undefined;
       } catch {
         return undefined;
       }
@@ -30,8 +30,8 @@ function freeloopPackageRoot(bin: string): string | undefined {
   }
 }
 
-/** Parse `freeloop providers --json` into unique model slugs (credentialed providers first). */
-export function parseFreeLoopProvidersModels(stdout: string): string[] {
+/** Parse `onlyloops providers --json` into unique model slugs (credentialed providers first). */
+export function parseOnlyLoopsProvidersModels(stdout: string): string[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(stdout);
@@ -70,24 +70,24 @@ export function parseFreeLoopProvidersModels(stdout: string): string[] {
 }
 
 /**
- * Built-in FreeLoop adapter driven over a persistent FreeLoop ACP v1 stdio server (`freeloop acp`).
- * Keeps FreeLoop completely host-agnostic while giving botmux deterministic turn termination,
+ * Built-in OnlyLoops adapter driven over a persistent OnlyLoops ACP v1 stdio server (`onlyloops acp`).
+ * Keeps OnlyLoops completely host-agnostic while giving botmux deterministic turn termination,
  * exact session resume (`session/load`), persistent MCP connections, and 4-bucket token usage reporting.
  */
-export function createFreeLoopAdapter(pathOverride?: string): CliAdapter {
-  const rawBin = pathOverride ?? 'freeloop';
+export function createOnlyLoopsAdapter(pathOverride?: string): CliAdapter {
+  const rawBin = pathOverride ?? 'onlyloops';
   let cachedBin: string | undefined;
-  let dataDir = freeloopDataDir();
+  let dataDir = onlyloopsDataDir();
   let nodeBin: string | undefined;
   const nativeBin = (): string => (cachedBin ??= resolveCommandReal(rawBin));
 
   return {
-    id: 'freeloop',
+    id: 'onlyloops',
     mcpGateway: {
       get configPath(): string {
         return join(dataDir, 'mcp.json');
       },
-      format: 'freeloop-json',
+      format: 'onlyloops-json',
     },
     resolvedBin: process.execPath,
     get authPaths() {
@@ -98,31 +98,31 @@ export function createFreeLoopAdapter(pathOverride?: string): CliAdapter {
       return [nativeBin(), ...(nodeBin ? [nodeBin] : [])];
     },
     sandboxReadonlyPaths() {
-      const pkgRoot = freeloopPackageRoot(nativeBin());
+      const pkgRoot = onlyloopsPackageRoot(nativeBin());
       return pkgRoot ? [pkgRoot] : [];
     },
     buildArgs({ resume, resumeSessionId, workingDir, model, reasoningEffort, turnTimeoutMs, forkSession, env }) {
       if (forkSession && (!resume || !resumeSessionId)) {
-        throw new Error('FreeLoop ACP session fork requires an existing native session ID.');
+        throw new Error('OnlyLoops ACP session fork requires an existing native session ID.');
       }
       const nativeEnv = { ...process.env, ...env };
-      dataDir = freeloopDataDir(nativeEnv);
+      dataDir = onlyloopsDataDir(nativeEnv);
       const sessionsDir = join(dataDir, 'sessions');
       mkdirSync(sessionsDir, { recursive: true });
 
       nodeBin = undefined;
-      if (freeloopPackageRoot(nativeBin())) {
+      if (onlyloopsPackageRoot(nativeBin())) {
         const node = locateExecutable('node', nativeEnv);
-        if (!node) throw new Error('FreeLoop requires node on PATH.');
+        if (!node) throw new Error('OnlyLoops requires node on PATH.');
         nodeBin = realpathSync(node);
       }
 
       const args = [
-        runnerArgv0('freeloop-runner', resolveRunnerPath('freeloop-runner.js', {
-          testOverrideEnv: 'BOTMUX_TEST_FREELOOP_RUNNER_PATH',
+        runnerArgv0('onlyloops-runner', resolveRunnerPath('onlyloops-runner.js', {
+          testOverrideEnv: 'BOTMUX_TEST_ONLYLOOPS_RUNNER_PATH',
           fallback: 'dist',
         })),
-        '--freeloop-bin', nativeBin(),
+        '--onlyloops-bin', nativeBin(),
         '--sessions-dir', sessionsDir,
       ];
       if (nodeBin) args.push('--node-bin', nodeBin);
@@ -135,22 +135,22 @@ export function createFreeLoopAdapter(pathOverride?: string): CliAdapter {
         args.push('--model', selectedModel);
       }
       const selectedEffort = reasoningEffort?.trim().toLowerCase();
-      if (selectedEffort && FREELOOP_REASONING_EFFORTS.includes(selectedEffort as CodexReasoningEffort)) {
+      if (selectedEffort && ONLYLOOPS_REASONING_EFFORTS.includes(selectedEffort as CodexReasoningEffort)) {
         args.push('--reasoning-effort', selectedEffort);
       }
       if (turnTimeoutMs && turnTimeoutMs > 0) {
         args.push('--turn-timeout-ms', String(turnTimeoutMs));
       }
-      const explicitMcpConfig = nativeEnv.FREELOOP_MCP_CONFIG?.trim();
+      const explicitMcpConfig = nativeEnv.ONLYLOOPS_MCP_CONFIG?.trim();
       const defaultMcpConfig = join(dataDir, 'mcp.json');
       if (explicitMcpConfig) {
         args.push('--mcp-config', resolve(explicitMcpConfig));
-      } else if (dataDir !== freeloopDefaultDataDir(nativeEnv) && existsSync(defaultMcpConfig)) {
-        // Only pin --mcp-config when FREELOOP_HOME diverges from ~/.freeloop,
-        // preserving FreeLoop's default user + project (.freeloop/mcp.json) merge otherwise.
+      } else if (dataDir !== onlyloopsDefaultDataDir(nativeEnv) && existsSync(defaultMcpConfig)) {
+        // Only pin --mcp-config when ONLYLOOPS_HOME diverges from ~/.onlyloops,
+        // preserving OnlyLoops's default user + project (.onlyloops/mcp.json) merge otherwise.
         args.push('--mcp-config', defaultMcpConfig);
       }
-      const explicitMcpOAuth = nativeEnv.FREELOOP_MCP_OAUTH_TOKENS?.trim();
+      const explicitMcpOAuth = nativeEnv.ONLYLOOPS_MCP_OAUTH_TOKENS?.trim();
       if (explicitMcpOAuth) {
         args.push('--mcp-oauth-tokens', resolve(explicitMcpOAuth));
       }
@@ -158,17 +158,17 @@ export function createFreeLoopAdapter(pathOverride?: string): CliAdapter {
     },
     buildSessionRenameFrame(title, sessionId, requestId) {
       const payload = JSON.stringify({ type: 'rename', requestId, sessionId, title });
-      return `::botmux-freeloop:${Buffer.from(payload).toString('base64')}\n`;
+      return `::botmux-onlyloops:${Buffer.from(payload).toString('base64')}\n`;
     },
     resumeRequiresCliSessionId: true,
     buildResumeCommand({ cliSessionId }) {
       if (!cliSessionId) return null;
-      return `freeloop --session '${cliSessionId.replace(/'/g, "'\\''")}'`;
+      return `onlyloops --session '${cliSessionId.replace(/'/g, "'\\''")}'`;
     },
     writeInput(pty, content, context) {
       return writeRunnerInput(
         pty,
-        '::botmux-freeloop:',
+        '::botmux-onlyloops:',
         content,
         undefined,
         context?.turnId,
@@ -183,20 +183,20 @@ export function createFreeLoopAdapter(pathOverride?: string): CliAdapter {
     runnerFramedInput: true,
     reliableTurnTerminal: true,
     supportsProgramStatus: true,
-    // FreeLoop ACP supports mid-turn `session/steer` (with sequential queue fallback).
+    // OnlyLoops ACP supports mid-turn `session/steer` (with sequential queue fallback).
     supportsTypeAhead: true,
     readyPattern: /^›\r?$/m,
-    staticBusyPattern: /\[FreeLoop\] running…/,
+    staticBusyPattern: /\[OnlyLoops\] running…/,
     staticBusyClearPattern: /^›\r?$/m,
     deferFirstPromptTimeoutUntilReady: true,
     systemHints: BOTMUX_SHELL_HINTS,
     altScreen: false,
-    modelChoices: CLI_MODEL_CHOICES.freeloop,
+    modelChoices: CLI_MODEL_CHOICES.onlyloops,
     async detectModels(options) {
       return detectModelsViaExec(
         nativeBin(),
         ['providers', '--json'],
-        parseFreeLoopProvidersModels,
+        parseOnlyLoopsProvidersModels,
         options?.env ?? process.env,
       );
     },

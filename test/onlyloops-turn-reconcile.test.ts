@@ -5,7 +5,7 @@ import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 import { TurnTerminalDeduper } from '../src/services/turn-terminal-deduper.js';
 import { resolveCodexAppFinalTurnIdentity } from '../src/adapters/cli/codex-app-turn.js';
 import { runnerFinalOutcome } from '../src/services/runner-final-outcome.js';
-import { normalizeFreeLoopCotMarker } from '../src/services/freeloop-cot.js';
+import { normalizeOnlyLoopsCotMarker } from '../src/services/onlyloops-cot.js';
 import { decideQueuedReadyTransition } from '../src/core/queued-ready-transition.js';
 import { terminalReleasesDurableTurn } from '../src/utils/pending-input-queue.js';
 import { turnFailureDiagnostics } from '../src/services/turn-failure-diagnostics.js';
@@ -16,14 +16,14 @@ function createControlHarness() {
   const logs: string[] = [];
   const observedCot: Array<{ entries: any[]; turn: any }> = [];
   const scope: Record<string, any> = {
-    sessionId: 'sid-freeloop',
-    lastInitConfig: { cliId: 'freeloop' },
+    sessionId: 'sid-onlyloops',
+    lastInitConfig: { cliId: 'onlyloops' },
     cliAdapter: { runnerFramedInput: true },
-    cliName: () => 'FreeLoop',
+    cliName: () => 'OnlyLoops',
     isCodexAppCliId: () => false,
     resolveCodexAppFinalTurnIdentity,
     runnerFinalOutcome,
-    normalizeFreeLoopCotMarker,
+    normalizeOnlyLoopsCotMarker,
     normalizeFinalUsage: () => undefined,
     bridgePostText: (text: string) => text,
     appRunnerSilenceDisposition: () => undefined,
@@ -48,7 +48,7 @@ function createControlHarness() {
     currentVcMeetingImTurnOrigin: undefined,
     currentTurnSteerPromoted: false,
     currentPromotedAbsorbedTurn: false,
-    freeloopRunnerState: {},
+    onlyloopsRunnerState: {},
     queuedTypeAheadTurns: [],
     retiredTurnIds: new Set<string>(),
     activeTurnAuthority: new ActiveTurnAuthority(),
@@ -125,7 +125,7 @@ function createControlHarness() {
     'scheduleConsumedQueuedTurnAdvance',
     'advanceQueuedTypeAheadTurn',
     'acknowledgeNativeInputConsumed',
-    'promoteFreeLoopQueuedTurn',
+    'promoteOnlyLoopsQueuedTurn',
     'emitTurnTerminal',
     'handleTrustedCodexAppMarker',
     'decodeCodexAppPayload',
@@ -148,8 +148,8 @@ function createMarkPromptReadyHarness() {
   const advanceQueued = vi.fn(() => false);
   const flushPending = vi.fn();
   const scope: Record<string, any> = {
-    sessionId: 'sid-freeloop',
-    lastInitConfig: { cliId: 'freeloop', apiOnly: false, adoptMode: false },
+    sessionId: 'sid-onlyloops',
+    lastInitConfig: { cliId: 'onlyloops', apiOnly: false, adoptMode: false },
     cliAdapter: { runnerFramedInput: true, reliableTurnTerminal: true },
     backend: { getChildPid: () => 1234 },
     renderer: {},
@@ -181,7 +181,7 @@ function createMarkPromptReadyHarness() {
     minimaxCompactQueueSuppressesPromptReady: () => false,
     queuedTypeAheadTurns: [],
     retiredTurnIds: new Set<string>(),
-    freeloopRunnerState: { activeTurn: { turnId: 'om_stale_host' } },
+    onlyloopsRunnerState: { activeTurn: { turnId: 'om_stale_host' } },
     currentBotmuxTurnId: 'om_stale_promoted',
     currentBotmuxDispatchAttempt: undefined,
     queuedTurnAdvanceConsumedForPrompt: { outputGeneration: 42 },
@@ -270,7 +270,7 @@ function createMarkPromptReadyHarness() {
   return { scope, sent, logs, syncFromDisk, advanceQueued, flushPending };
 }
 
-describe('FreeLoop turn identity reconciliation and idle-prompt recovery', () => {
+describe('OnlyLoops turn identity reconciliation and idle-prompt recovery', () => {
   it('advances active turn on turn_started for a queued turn so cot and final settle cleanly', async () => {
     const { scope, sent, observedCot } = createControlHarness();
     scope.setCaptureIdentity('om_host_a');
@@ -289,10 +289,10 @@ describe('FreeLoop turn identity reconciliation and idle-prompt recovery', () =>
     const receipts = () => sent.filter(m => m.type === 'native_input_consumed');
     expect(receipts()).toHaveLength(0);
     for (const stale of [{ dispatchAttempt: 2 }, { nativeSessionId: 'old' }, { turnId: 'old' }]) {
-      expect(await scope.handleTrustedCodexAppMarker('freeloop_consumed', { ...proof, ...stale })).toBe(false);
+      expect(await scope.handleTrustedCodexAppMarker('onlyloops_consumed', { ...proof, ...stale })).toBe(false);
     }
-    expect(await scope.handleTrustedCodexAppMarker('freeloop_consumed', proof)).toBe(true);
-    expect(await scope.handleTrustedCodexAppMarker('freeloop_consumed', proof)).toBe(false);
+    expect(await scope.handleTrustedCodexAppMarker('onlyloops_consumed', proof)).toBe(true);
+    expect(await scope.handleTrustedCodexAppMarker('onlyloops_consumed', proof)).toBe(false);
     expect(receipts()).toHaveLength(1);
     expect(scope.currentBotmuxTurnId).toBe('om_queued_b');
     expect(scope.activeTurnAuthority.snapshot()?.turnId).toBe('om_queued_b');
@@ -327,7 +327,7 @@ describe('FreeLoop turn identity reconciliation and idle-prompt recovery', () =>
     })).toBe(true);
 
     // Mid-turn `botmux send --response-kind final` promoted PID marker A -> B
-    // while freeloop-runner is still executing A; C then arrives and is steered into A.
+    // while onlyloops-runner is still executing A; C then arrives and is steered into A.
     scope.setCaptureIdentity('om_steered_b');
     scope.markActiveTurnStarted({ turnId: 'om_steered_b' });
     scope.queuedTypeAheadTurns.push({ turnId: 'om_steered_c' });
@@ -383,7 +383,7 @@ describe('FreeLoop turn identity reconciliation and idle-prompt recovery', () =>
     scope.markActiveTurnStarted({ turnId: 'om_host_a', dispatchAttempt: 1 });
     // A reattached/replayed runner state can outlive the worker's current turn.
     // It must not prevent the OSC owner gate from finding the exact queued final.
-    scope.freeloopRunnerState.activeTurn = {
+    scope.onlyloopsRunnerState.activeTurn = {
       turnId: 'om_stale_host', dispatchAttempt: 1, nativeSessionId: 'fl_sess_stale',
     };
     scope.queuedTypeAheadTurns.push(
@@ -412,7 +412,7 @@ describe('FreeLoop turn identity reconciliation and idle-prompt recovery', () =>
     // alone must not tombstone a turn whose final can still arrive.
     expect(scope.queuedTypeAheadTurns.map((q: any) => q.turnId)).toEqual(['om_live_1', 'om_live_2']);
     expect(sent.filter(m => m.type === 'type_ahead_turn_dropped')).toEqual([]);
-    expect(scope.freeloopRunnerState.activeTurn).toEqual({ turnId: 'om_stale_host' });
+    expect(scope.onlyloopsRunnerState.activeTurn).toEqual({ turnId: 'om_stale_host' });
     expect(scope.isPromptReady).toBe(true);
     expect(syncFromDisk).not.toHaveBeenCalled();
     expect(advanceQueued).not.toHaveBeenCalled();
@@ -448,7 +448,7 @@ describe('FreeLoop turn identity reconciliation and idle-prompt recovery', () =>
 
     expect(scope.activeTurnAuthority.snapshot()).toBeUndefined();
     expect(scope.queuedTypeAheadTurns).toEqual([]);
-    expect(scope.freeloopRunnerState.activeTurn).toBeUndefined();
+    expect(scope.onlyloopsRunnerState.activeTurn).toBeUndefined();
     expect(scope.isPromptReady).toBe(true);
     expect(syncFromDisk).not.toHaveBeenCalled();
     expect(advanceQueued).not.toHaveBeenCalled();

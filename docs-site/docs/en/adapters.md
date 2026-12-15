@@ -57,7 +57,7 @@ The table lists the built-in adapters. "Default command" is the executable botmu
 | `nca` | NCA | `nca` | local process | ✅ |
 | `atomcode` | AtomCode (via long-lived `atomcode acp` runner) | `atomcode` | local process | ✅ |
 | `codebuddy` | CodeBuddy Code (npm `@tencent-ai/codebuddy-code`) | `codebuddy` | local process | ✅ |
-| `freeloop` | [FreeLoop](https://github.com/freeloop-ai/freeloop) | `freeloop` | local process (ACP v1) | ✅ |
+| `onlyloops` | [OnlyLoops](https://github.com/onlyloops/onlyloops) | `onlyloops` | local process (ACP v1) | ✅ |
 | `pi` | Pi | `pi` | local process | ✅ |
 | `oh-my-pi` | Oh My Pi (Pi fork) | `omp` | local process | ✅ |
 | `aiden` | Aiden (native agent) | `aiden` | local process | |
@@ -341,9 +341,9 @@ Grok Build, Reasonix, OpenCode 2, DeepSeek Harness (dsh / dsh-tui), MiniMax Code
 | NCA | `nca` | `nca` |
 | AtomCode | `atomcode` | `atomcode` |
 | CodeBuddy Code | `codebuddy` | `codebuddy` |
-| FreeLoop | `freeloop` | `freeloop` |
+| OnlyLoops | `onlyloops` | `onlyloops` |
 
-Install FreeLoop with `npm install -g @freeloop-ai/cli`. The executable remains `freeloop`. Run `freeloop init` before starting a session.
+Install OnlyLoops with `npm install -g onlyloops`. Run `onlyloops init` before starting a session.
 
 **Grok Build**: the Dashboard reads visible models from the local `models_cache.json` under the probe environment's `GROK_HOME` (default `~/.grok`). If the `grok` executable cannot be found or the cache is unavailable, the picker falls back to built-in choices, including `grok-4.7` and `grok-4.7-build-fast`.
 

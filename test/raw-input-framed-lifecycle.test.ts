@@ -116,7 +116,7 @@ describe('deliverRawInput — framed dirty submit fences before any further disp
   it('forwards followUpDisplayText to sendToPty on the normal raw-input delivery path', async () => {
     // The bundled follow-up rides the raw_input IPC; after the raw command's
     // fence accepts, its own write must carry the original display text so
-    // FreeLoop can echo [user] instead of the assembled prompt.
+    // OnlyLoops can echo [user] instead of the assembled prompt.
     const sendToPty = vi.fn(() => true);
     const finalizeRawCommandDelivery = vi.fn((opts: { onFollowUp?: () => void }) => {
       opts.onFollowUp?.();
@@ -125,7 +125,7 @@ describe('deliverRawInput — framed dirty submit fences before any further disp
     const scope: Record<string, unknown> = {
       effectiveBackendType: 'pty',
       backend: { id: 'pane' },
-      lastInitConfig: { cliId: 'freeloop', adoptMode: false },
+      lastInitConfig: { cliId: 'onlyloops', adoptMode: false },
       sendToPty,
       finalizeRawCommandDelivery,
       sendRawCommandLineWithRecoveryFence: vi.fn(async () => {}),
@@ -143,7 +143,7 @@ describe('deliverRawInput — framed dirty submit fences before any further disp
       send: vi.fn(),
       emitTurnTerminal: vi.fn(),
       t: (key: string) => key,
-      cliName: () => 'freeloop',
+      cliName: () => 'onlyloops',
       idleDetector: { reset: vi.fn() },
       revokePromptReadiness: vi.fn(),
       armLocalPassthroughTurn: vi.fn(),

@@ -3110,7 +3110,7 @@ function finalizeCliTurnInput(
 ): CliTurnPayload {
   // Only opt in when ingress retained the original question. A model prompt
   // can include report context, document excerpts, or generated instructions.
-  if (opts?.cliId === 'freeloop' && opts.displayText?.trim()) {
+  if (opts?.cliId === 'onlyloops' && opts.displayText?.trim()) {
     payload = { ...payload, displayText: opts.displayText };
   }
   // Host-accepted structured input owns its exact content and caller. Keep the
@@ -3127,7 +3127,7 @@ function finalizeCliTurnInput(
   if (opts?.attachments?.length) {
     payload = { ...payload, attachments: opts.attachments.map(attachment => ({ ...attachment })) };
   }
-  if ((opts?.cliId === 'qodercli' || opts?.cliId === 'freeloop') && opts.attachments?.length) {
+  if ((opts?.cliId === 'qodercli' || opts?.cliId === 'onlyloops') && opts.attachments?.length) {
     const localImages = extractLocalImagePaths(opts.attachments);
     if (localImages?.length) {
       payload = { ...payload, localImages };

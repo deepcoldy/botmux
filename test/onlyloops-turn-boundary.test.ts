@@ -6,7 +6,7 @@ import { MinimaxFinalReceiver } from '../src/services/minimax-final-control.js';
 function liveTurn() {
   const { scope: s, flush } = workerSubmitHarness();
   Object.assign(s, {
-    lastInitConfig: { cliId: 'freeloop' }, isPromptReady: false,
+    lastInitConfig: { cliId: 'onlyloops' }, isPromptReady: false,
     currentBotmuxTurnId: 'host', currentBotmuxDispatchAttempt: 1,
     codexBridgeFallbackActive: () => false,
     currentTurnHasFinalEvidence: () => true,
@@ -17,12 +17,12 @@ function liveTurn() {
       s.currentBotmuxDispatchAttempt = attempt;
     },
   });
-  s.cliAdapter.id = 'freeloop';
+  s.cliAdapter.id = 'onlyloops';
   s.cliAdapter.writeInput.mockResolvedValue({ submitted: true });
   return { s, flush };
 }
 
-it('keeps the FreeLoop host until ACP final even after IM final delivery', async () => {
+it('keeps the OnlyLoops host until ACP final even after IM final delivery', async () => {
   const { s, flush } = liveTurn();
   const first = s.pendingMessages[0];
   const second = { turnId: 'next', content: 'another follow-up' };
@@ -49,7 +49,7 @@ it('keeps the FreeLoop host until ACP final even after IM final delivery', async
   expect(deliver).toHaveBeenCalledOnce();
 });
 
-it('still allows a live FreeLoop steer before IM final', async () => {
+it('still allows a live OnlyLoops steer before IM final', async () => {
   const { s, flush } = liveTurn();
   s.currentTurnHasFinalEvidence = () => false;
   await flush();
@@ -124,7 +124,7 @@ it('holds C when the PID marker advances to an unacknowledged steer B before A f
   expect(s.currentBotmuxTurnId).toBe('delivery');
 });
 
-it('holds the 17th pending FreeLoop turn in the worker until the runner drains', async () => {
+it('holds the 17th pending OnlyLoops turn in the worker until the runner drains', async () => {
   const { s, flush } = liveTurn();
   s.currentTurnHasFinalEvidence = () => false;
   const head = s.pendingMessages[0];

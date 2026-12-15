@@ -1,4 +1,4 @@
-import { readFreeLoopCardUsage } from '../services/freeloop-usage.js';
+import { readOnlyLoopsCardUsage } from '../services/onlyloops-usage.js';
 /**
  * Session cost calculator — computes token usage from JSONL logs.
  */
@@ -1996,7 +1996,7 @@ export function getSessionTokenUsage(q: SessionTokenUsageQuery, includeCheckpoin
         }
       : snapshot.tokens;
   }
-  if (q.cliId === 'freeloop') return readFreeLoopCardUsage(q.cliSessionId, resolveUsageEnv(q.larkAppId), true).tokens;
+  if (q.cliId === 'onlyloops') return readOnlyLoopsCardUsage(q.cliSessionId, resolveUsageEnv(q.larkAppId), true).tokens;
   if (q.cliId === 'minimax' || q.cliId === 'cursor') return getSessionUsageSnapshot(q).tokens;
   const read = readSessionUsage(q);
   if (!read?.result) return null;
@@ -2148,7 +2148,7 @@ function readQoderSessionUsage(q: SessionTokenUsageQuery): {
 }
 
 export function getSessionUsageSnapshot(q: SessionTokenUsageQuery): SessionUsageSnapshot {
-  if (q.cliId === 'freeloop') return readFreeLoopCardUsage(q.cliSessionId, resolveUsageEnv(q.larkAppId));
+  if (q.cliId === 'onlyloops') return readOnlyLoopsCardUsage(q.cliSessionId, resolveUsageEnv(q.larkAppId));
   if (q.cliId === 'cursor') {
     return readCursorUsage(cursorConfigDirForBot(q.larkAppId), config.session.dataDir,
       q.sessionId, q.cliSessionId || q.sessionId, q.fresh, q.pricing);
@@ -2206,7 +2206,7 @@ export function getSessionUsageWithContext(q: SessionTokenUsageQuery): {
     }
     return { snapshot, ...(contextObservation ? { contextObservation } : {}) };
   }
-  if (q.cliId === 'freeloop' || q.cliId === 'cursor') return { snapshot: getSessionUsageSnapshot(q) };
+  if (q.cliId === 'onlyloops' || q.cliId === 'cursor') return { snapshot: getSessionUsageSnapshot(q) };
   const read = readSessionUsage(q);
   const contextObservation = read ? observeContext(q, read) : undefined;
   return {
