@@ -185,6 +185,65 @@ it('edits recording in the trace list without resubmitting the bot working direc
   expect(saved).toHaveBeenCalledWith(expect.objectContaining({ traceDir: '/repo-oncall-trace' }));
 });
 
+it('saves the thread follow-up opt-in as the normalized object and omits it when untouched', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const settings = { enabled: true, workingDir: '/repo', traceDir: '/custom' };
+  const value = { ...bot, defaultOncall: settings };
+  const saved = vi.fn();
+  const fetcher = vi.fn(async (_url: string, init: RequestInit) => Response.json(init.method === 'PUT'
+    ? { ok: true, defaultOncall: { ...settings, traceThreadFollowup: JSON.parse(String(init.body)).traceThreadFollowup } }
+    : { ok: true, rows: [], bytes: 0 }));
+  vi.stubGlobal('fetch', fetcher);
+  await act(async () => { mounted = TestRenderer.create(createElement(TraceViewer, {
+    bot: value, active: true, expand: false, setup: vi.fn(),
+    children: () => createElement(TraceSettings, { bot: value, saved }),
+  })); });
+  const root = mounted!.root;
+  await act(async () => root.findByProps({ 'aria-controls': 'oc-record-settings' }).props.onClick());
+  await act(async () => root.findByProps({ 'data-action': 'suggest-oncall-trace-dir' }).props.onClick());
+  // Untouched opt-in must not add the field to the request body.
+  await act(async () => root.findByProps({ 'data-action': 'save-traces' }).props.onClick());
+  let put = fetcher.mock.calls.find(([, init]) => init?.method === 'PUT')!;
+  expect(JSON.parse(String(put[1].body)).traceThreadFollowup).toBeUndefined();
+  await act(async () => root.findByProps({ 'data-input': 'traceThreadFollowupEnabled' }).props.onChange({ currentTarget: { checked: true } }));
+  await act(async () => root.findByProps({ 'data-input': 'traceThreadFollowupDelay' }).props.onChange({ target: { value: '12' } }));
+  await act(async () => root.findByProps({ 'data-action': 'save-traces' }).props.onClick());
+  put = fetcher.mock.calls.filter(([, init]) => init?.method === 'PUT').at(-1)!;
+  expect(JSON.parse(String(put[1].body)).traceThreadFollowup)
+    .toEqual({ enabled: true, delayHours: 12, maxMessages: 50, maxBytes: 131072 });
+  await act(async () => root.findByProps({ 'data-input': 'traceChatFollowupEnabled' }).props.onChange({ currentTarget: { checked: true } }));
+  await act(async () => root.findByProps({ 'data-action': 'save-traces' }).props.onClick());
+  put = fetcher.mock.calls.filter(([, init]) => init?.method === 'PUT').at(-1)!;
+  const body = JSON.parse(String(put[1].body));
+  expect(body.traceChatFollowup).toEqual({ enabled: true, delayHours: 24, maxMessages: 50, maxBytes: 131072 });
+  expect(body.traceThreadFollowup).toEqual({ enabled: true, delayHours: 12, maxMessages: 50, maxBytes: 131072 });
+  expect(saved).toHaveBeenCalled();
+});
+
+it('validates follow-up ranges before saving and sends enabled:false to turn a persisted opt-in off', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const settings = { enabled: true, workingDir: '/repo', traceDir: '/custom',
+    traceThreadFollowup: { enabled: true, delayHours: 24, maxMessages: 50, maxBytes: 131072 } };
+  const value = { ...bot, defaultOncall: settings };
+  const fetcher = vi.fn(async (_url: string, init: RequestInit) => Response.json(init.method === 'PUT'
+    ? { ok: true, defaultOncall: settings } : { ok: true, rows: [], bytes: 0 }));
+  vi.stubGlobal('fetch', fetcher);
+  await act(async () => { mounted = TestRenderer.create(createElement(TraceViewer, {
+    bot: value, active: true, expand: false, setup: vi.fn(),
+    children: () => createElement(TraceSettings, { bot: value, saved: vi.fn() }),
+  })); });
+  const root = mounted!.root;
+  await act(async () => root.findByProps({ 'aria-controls': 'oc-record-settings' }).props.onClick());
+  await act(async () => root.findByProps({ 'data-input': 'traceThreadFollowupDelay' }).props.onChange({ target: { value: '99' } }));
+  await act(async () => root.findByProps({ 'data-action': 'save-traces' }).props.onClick());
+  expect(root.findByProps({ role: 'alert' }).children.join('')).toContain(t('ocTrace.followup.invalid'));
+  expect(fetcher.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
+  await act(async () => root.findByProps({ 'data-input': 'traceThreadFollowupEnabled' }).props.onChange({ currentTarget: { checked: false } }));
+  await act(async () => root.findByProps({ 'data-action': 'save-traces' }).props.onClick());
+  const put = fetcher.mock.calls.find(([, init]) => init?.method === 'PUT')!;
+  expect(JSON.parse(String(put[1].body)).traceThreadFollowup).toEqual({ enabled: false });
+});
+
 async function mountTraceList(rows: TraceRow[], options?: Parameters<typeof TestRenderer.create>[1]) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const props = {
