@@ -44,6 +44,18 @@ describe('dashboard bot payload helpers', () => {
       .toMatchObject({ commandTriggersConfigured: false, blockedUsersConfigured: false });
   });
 
+  it('keeps the saved prompt-injection mode on offline recovery rows and lets the daemon value win online', () => {
+    // Offline rows have no daemon oncall payload (`j`): the saved bots.json mode
+    // must survive instead of being projected as default, otherwise the Agent
+    // sync gate falsely locks the apply action for every linked Bot.
+    expect(botDefaultsPayload({ larkAppId: 'offline-none', promptInjection: 'none' }, {}).promptInjection).toBe('none');
+    expect(botDefaultsPayload({ larkAppId: 'offline-default', promptInjection: 'default' }, {}).promptInjection).toBe('default');
+    expect(botDefaultsPayload({ larkAppId: 'offline-unset' }, {}).promptInjection).toBe('default');
+    // Online rows: an explicit daemon value is authoritative even if the descriptor differs.
+    expect(botDefaultsPayload({ larkAppId: 'online', promptInjection: 'default' }, { promptInjection: 'none' }).promptInjection).toBe('none');
+    expect(botDefaultsPayload({ larkAppId: 'online', promptInjection: 'none' }, { promptInjection: 'default' }).promptInjection).toBe('default');
+  });
+
   it('keeps absent reaction settings distinct from explicit defaults and preserves offline values', () => {
     const bot = { larkAppId: 'app' };
     const wire = (row: ReturnType<typeof botDefaultsPayload>) => JSON.parse(JSON.stringify(row));

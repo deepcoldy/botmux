@@ -4099,6 +4099,7 @@ async function configuredBotDefaultsRecoveryRows(
           qoderPermissionMode: bot.qoderPermissionMode,
           disableCliBypass: bot.disableCliBypass,
           cliConfigDir: bot.cliConfigDir,
+          promptInjection: bot.promptInjection,
         }, {
           displayName: bot.displayName ?? null,
           larkBotName: persistedNames.get(bot.larkAppId) ?? null,

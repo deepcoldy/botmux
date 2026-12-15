@@ -3,6 +3,11 @@ import { build } from 'esbuild';
 import { chromium, type Browser, type Page } from 'playwright';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { scopedInjectionFixture } from './fixtures/scoped-injection-browser-api.js';
+import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
+
+// Derive the expected mode label from the same dictionary the page renders, so
+// the assertion checks that the chosen mode is shown without pinning wording.
+const zhTranslate = createDashboardTranslator('zh');
 
 // 非文本断言：生产 CSS 和页面作为浏览器夹具，断言渲染后的入口归属与真实交互请求。
 const css = ['design-tokens.css', 'style.css'].map(name => readFileSync(`src/dashboard/web/${name}`, 'utf8')).join('\n');
@@ -70,7 +75,7 @@ async function confirmUpdate(name: string) {
   await dialog.waitFor();
   expect(calls).toHaveLength(0);
   expect(await dialog.innerText()).toContain(name);
-  expect(await dialog.innerText()).toContain(scenario === 'default' ? '默认注入' : '零注入');
+  expect(await dialog.innerText()).toContain(zhTranslate(scenario === 'default' ? 'sessionInjection.default' : 'sessionInjection.none'));
   await screenshot('研发 Agent' === name ? 'agent-confirmation' : 'bot-confirmation');
   await dialog.locator('.btn-primary').click();
 }

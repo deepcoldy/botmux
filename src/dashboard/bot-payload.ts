@@ -84,6 +84,9 @@ export interface DashboardBotDescriptor {
   dshProfile?: string | null;
   /** CLI config profile dir (claude-code: CLAUDE_CONFIG_DIR). */
   cliConfigDir?: string | null;
+  /** Saved zero-injection mode from bots.json; offline recovery rows rely on it
+   *  because the daemon oncall payload (`j`) is unavailable. */
+  promptInjection?: 'none' | 'default';
 }
 
 /**
@@ -441,7 +444,11 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     envelopeInjection: 'auto',
     topicUnavailablePolicy: j?.topicUnavailablePolicy === 'stop' ? 'stop' : 'legacy',
     replyDelivery: j?.replyDelivery === 'transcript' ? 'transcript' : 'send',
-    promptInjection: j?.promptInjection === 'none' ? 'none' : 'default',
+    // Daemon oncall value wins when present; offline recovery rows have no `j`,
+    // so fall back to the saved bots.json mode instead of silently reporting default.
+    promptInjection: j?.promptInjection === 'none' || j?.promptInjection === 'default'
+      ? j.promptInjection
+      : bot.promptInjection === 'none' ? 'none' : 'default',
     replyDeliveryDefault: j?.replyDeliveryDefault === 'transcript' ? 'transcript' : 'send',
     replyDeliverySupported: j?.replyDeliverySupported === true,
     codexAuthSync: j?.codexAuthSync === 'isolated' ? 'isolated' : 'shared',
