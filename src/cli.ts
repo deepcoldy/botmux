@@ -20581,7 +20581,8 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     const sourceAppCredential = resolveCliDispatchSourceCredential(
       resolveDataDir(),
       sourceConfig,
-      startTopic,
+      // startTopic 是话题头对象（或 undefined）；helper 只区分是否为 topic-start。
+      Boolean(startTopic),
     );
     const coordinator = createDispatchLaunchSourceCoordinator({
       sourceLarkAppId: appId,
