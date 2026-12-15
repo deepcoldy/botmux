@@ -47,7 +47,8 @@ describe('MiniMax final marker downstream settlement', () => {
       type: 'final_output', turnId: 'om_current', dispatchAttempt: 2,
       content: 'native diagnostic', turnFailed: true, turnFailureCode: errorCode,
     }));
-    expect(worker.terminal).toHaveBeenCalledWith('om_current', 'failed', errorCode, 2, undefined, undefined, expect.any(Number));
+    expect(worker.terminal).toHaveBeenCalledWith('om_current', 'failed', errorCode, 2, undefined, undefined, expect.any(Number),
+      undefined, undefined, undefined, undefined, undefined);
     // Recovery is a new turn: no error state leaks into its successful final.
     worker.scope.currentBotmuxTurnId = 'om_next';
     await worker.final('final', { content: 'recovered', turnId: 'om_next' });

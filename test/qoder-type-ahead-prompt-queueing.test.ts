@@ -950,8 +950,8 @@ describe('worker synchronous runner_final_advance promotion, chunked finals, /st
       writeCliPidMarker: vi.fn(),
       publishSandboxRelayCapability: vi.fn(),
       cancelAntigravityFoldedReconcilePending: vi.fn(),
-      clearAtomcodeRunnerIdleRecovery: vi.fn(() => { idleRecoveryCalls.push({ op: 'clear' }); }),
-      armAtomcodeRunnerIdleRecovery: vi.fn((payload: Record<string, unknown>) => {
+      clearRunnerIdleRecovery: vi.fn(() => { idleRecoveryCalls.push({ op: 'clear' }); }),
+      armRunnerIdleRecovery: vi.fn((payload: Record<string, unknown>) => {
         idleRecoveryCalls.push({ op: 'arm', turnId: typeof payload.turnId === 'string' ? payload.turnId : undefined });
       }),
       emitTurnTerminal: vi.fn((turnId: string, status: string, errorCode?: string, dispatchAttempt?: number) => {
@@ -974,7 +974,7 @@ describe('worker synchronous runner_final_advance promotion, chunked finals, /st
           && payload.turnId === scope.currentBotmuxTurnId;
         if (!qoderHandoffDeferred
           && (typeof payload.turnId !== 'string' || payload.turnId === scope.currentBotmuxTurnId)) {
-          scope.armAtomcodeRunnerIdleRecovery(payload);
+          scope.armRunnerIdleRecovery(payload);
         }
       },
       msg => scope.log(`Qoder CLI ${msg}`),
