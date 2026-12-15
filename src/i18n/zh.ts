@@ -3087,8 +3087,6 @@ export const messages: Record<string, string> = {
   'card.ask.footer.owner_also': '；有管理权限的任务主人也可答',
   'card.ask.footer.may_answer': ' 可答',
   'card.ask.footer.submitted_by': '由 {by} 提交',
-  'card.ask.footer.submitted': '已提交',
-  'card.ask.footer.disabled': '已关闭',
   'card.ask.footer.timeout_default': '超时按「{option}」处理',
   'card.ask.note_line': '备注：{note}',
   'card.ask.toast.too_many': '第 {n} 题是单选，只能勾一项',

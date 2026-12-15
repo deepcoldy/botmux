@@ -349,7 +349,8 @@ function expireAskAtDeadline(ask: InternalPending | undefined): void {
 function timedOutResult(ask: Pick<PendingAsk, 'timeoutDefaultKey' | 'questions'>): AskResult {
   const key = ask.timeoutDefaultKey;
   const [only] = ask.questions;
-  if (key !== undefined && ask.questions.length === 1 && !only!.multiSelect && only!.options.some(option => option.key === key)) {
+  if (key !== undefined && ask.questions.length === 1 && !only!.multiSelect
+    && Array.isArray(only?.options) && only!.options.some(option => option.key === key)) {
     return { kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true, defaultApplied: true, answers: [[key]] };
   }
   return { kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true };

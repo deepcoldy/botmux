@@ -1349,13 +1349,16 @@ function buildDisablePermissionAutoApproveElement(larkAppId: string, locale: Loc
   };
 }
 
-/** 「由 <who> 关闭」, by name like `submittedByLine` (no `<person>` tag); 「已关闭」 when the
- *  Feishu user's name is not known locally. */
+/** 「由 <who> 关闭」: a known name as text; an unknown `ou_` keeps the native `<person>`
+ *  tag (the historical behaviour) so a cold local cache never hides the admin's name. */
 function disabledByLine(by: string, locale: Locale, larkAppId?: string): string {
   const grey = (text: string) => `<font color='grey'>${text}</font>`;
   if (/^ou_[A-Za-z0-9_-]+$/.test(by)) {
     const name = askActorName(by, { larkAppId });
-    return grey(name ? t('card.ask.footer.disabled_by', { by: askActorText(name) }, locale) : t('card.ask.footer.disabled', undefined, locale));
+    if (name) return grey(t('card.ask.footer.disabled_by', { by: askActorText(name) }, locale));
+    const [before = '', after = ''] = t('card.ask.footer.disabled_by', { by: '\u0000' }, locale).split('\u0000');
+    const person = `<person id='${by}' show_name=true show_avatar=false style='normal'></person>`;
+    return `${before ? grey(before) : ''}${person}${after ? grey(after) : ''}`;
   }
   return grey(t('card.ask.footer.disabled_by', { by: askActorText(by) }, locale));
 }

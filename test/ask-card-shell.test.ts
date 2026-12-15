@@ -4,7 +4,7 @@
  * rendering (pending and settled), the submitted-by footer, and the broker's timeout default
  * (including persistence across a restart). Everything is stubbed: no daemon, no Feishu.
  */
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -223,38 +223,47 @@ describe('settled card shell', () => {
   });
 });
 
-describe('submitted-by and disabled-by footers never emit <person>', () => {
+describe('submitted-by and disabled-by footers name the actor', () => {
   // Stands in for the bot's local identity cache (it knows one person).
   const cache = (_appId: string, openId: string) => openId === 'ou_cached' ? '李四' : undefined;
   const footer = (by: string, over: Partial<PendingAsk> = {}) => submittedByLine(by, ask(over), 'zh', cache);
+  const personTag = (by: string) => `<person id='${by}' show_name=true show_avatar=false style='normal'></person>`;
 
   it.each([
     ['the --answerer-label of the designated answerer', 'ou_answerer', { answererOpenId: 'ou_answerer', answererLabel: '张三' }, '张三'],
     ['a name from the local identity cache', 'ou_cached', {}, '李四'],
-    ['nobody knows the id', 'ou_unknown', {}, undefined],
   ])('%s', (_name, by, over, name) => {
     const line = footer(by, over);
     expect(line).not.toContain('<person');
     expect(line).not.toContain('由  提交');
     expect(line).not.toContain(by);
-    expect(line).toContain(name ? t('card.ask.footer.submitted_by', { by: name }) : t('card.ask.footer.submitted'));
+    expect(line).toContain(t('card.ask.footer.submitted_by', { by: name }));
   });
 
-  it('the real footer path falls back to 「已提交」 for an id the cache does not know', () => {
-    const card = render(ask(), { kind: 'answered', answers: [['a']], by: 'ou_nobody_knows', comment: null, timedOut: false });
-    const content = card.body.elements.at(-1).content as string;
-    expect(content).toContain(t('card.ask.footer.submitted'));
-    expect(content).not.toContain('<person');
+  it('an unknown ou_ keeps the native <person> tag so a current-app id still renders its name', () => {
+    const by = 'ou_unknown';
+    const line = footer(by);
+    expect(line).toContain(personTag(by));
+    expect(line).not.toContain('由  提交');
+  });
+
+  it('the real footer path uses <person> for an id the cache does not know', () => {
+    const content = JSON.parse(buildAskCard(ask(), { kind: 'answered', answers: [['a']], by: 'ou_nobody_knows', comment: null, timedOut: false })).body.elements.at(-1).content as string;
+    expect(content).toContain(personTag('ou_nobody_knows'));
   });
 
   it.each([
-    ['ou_unknown', t('card.ask.footer.disabled')],
-    ['desktop', t('card.ask.footer.disabled_by', { by: 'desktop' })],
-  ])('disabled by %s', (by, text) => {
+    ['ou_unknown', 'person'],
+    ['desktop', 'text'],
+  ])('disabled by %s', (by, kind) => {
     const content = JSON.parse(buildPermissionAutoApproveDisabledCard('zh', by, 'cli_shell')).body.elements.at(-1).content as string;
-    expect(content).toContain(text);
-    expect(content).not.toContain('<person');
-    expect(content).not.toContain('由  关闭');
+    if (kind === 'person') {
+      expect(content).toContain(personTag(by));
+      expect(content).not.toContain('由  关闭');
+    } else {
+      expect(content).toContain(t('card.ask.footer.disabled_by', { by }));
+      expect(content).not.toContain('<person');
+    }
   });
 });
 
@@ -334,5 +343,31 @@ describe('broker: --timeout-default', () => {
     await vi.advanceTimersByTimeAsync(10);
     expect(getAskSnapshot(askId)?.result).toEqual({ kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true,
       defaultApplied: true, answers: [['b']] });
+  });
+
+  it('a persisted record whose question lost its options falls back to a plain timeout instead of throwing', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ask-shell-corrupt-')); dirs.push(dir);
+    const store = createAskPersistStore(dir);
+    setAskPersistStore(store);
+    void registerHostAsk(input({ originKind: 'host_explicit', requestId: 'corrupt-1', timeoutMs: 60_000, timeoutDefaultKey: 'b' }));
+    await vi.waitFor(() => expect(store.list()[0]).toBeDefined());
+    // Simulate a hand-edited / partially written record: the top-level questions array is
+    // present (so list() accepts it) but the sole question no longer carries options.
+    const file = readdirSync(dir).find(name => /^[0-9a-f]{64}\.json$/.test(name));
+    expect(file).toBeTruthy();
+    const recordPath = join(dir, file!);
+    const record = JSON.parse(readFileSync(recordPath, 'utf8'));
+    delete record.questions[0]!.options;
+    writeFileSync(recordPath, JSON.stringify(record));
+
+    _resetForTest();
+    setAskPersistStore(store);
+    vi.useFakeTimers({ now: record.deadlineAt - 10 });
+    expect(restorePersistedAsks(Date.now(), 'cli_shell')).toBe(1);
+    const askId = store.list()[0]!.askId;
+    // Advancing fires the deadline timer; with the guard it must not throw (an uncaught timer
+    // throw can crash-loop the daemon on restart) and the ask settles as a plain timeout.
+    await vi.advanceTimersByTimeAsync(10);
+    expect(getAskSnapshot(askId)?.result).toEqual({ kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true });
   });
 });

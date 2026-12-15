@@ -3083,8 +3083,6 @@ export const messages: Record<string, string> = {
   'card.ask.footer.owner_also': '; the task owner with management access may also answer',
   'card.ask.footer.may_answer': ' may answer',
   'card.ask.footer.submitted_by': 'Submitted by {by}',
-  'card.ask.footer.submitted': 'Submitted',
-  'card.ask.footer.disabled': 'Disabled',
   'card.ask.footer.timeout_default': 'defaults to "{option}" on timeout',
   'card.ask.note_line': 'Note: {note}',
   'card.ask.toast.too_many': 'Question {n} takes one answer: keep only one option ticked',

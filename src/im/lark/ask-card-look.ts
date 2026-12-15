@@ -484,10 +484,33 @@ export function askActorText(name: string): string {
   return escapeAnswerText(name.length > 28 ? `${name.slice(0, 28)}…` : name);
 }
 
+/** The display-only Feishu person tag (never notifies, unlike `<at>`). Kept as the fallback
+ *  when we have no local name: Feishu resolves a current-app `ou_` to the person's name at
+ *  render time, so a same-app card clicker is never downgraded to a generic label just because
+ *  the local identity cache is cold. The id is already regex-validated by the caller. */
+function askPersonTag(by: string): string {
+  return `<person id='${by}' show_name=true show_avatar=false style='normal'></person>`;
+}
+
+/** Split a `{by}` footer template around the placeholder so its static parts can be greyed. */
+function splitByTemplate(key: string, locale: Locale): [string, string] {
+  const [before = '', after = ''] = t(key, { by: '\u0000' }, locale).split('\u0000');
+  return [before, after];
+}
+
+/** Legacy footer for an `ou_` actor whose name we do not know: the native `<person>` tag,
+ *  byte-for-byte the pre-shell rendering, with the deadline appended after the template. */
+function personSubmittedByLine(by: string, deadline: string, locale: Locale): string {
+  const [before, after] = splitByTemplate('card.ask.footer.submitted_by', locale);
+  return `${before ? grey(before) : ''}${askPersonTag(by)}${grey(`${after} · ${deadline}`)}`;
+}
+
 /**
- * 「由 <who> 提交 · 截止 …」. A Feishu user id is shown by name (see `askActorName`); when no
- * name is known the line is just 「已提交 · 截止 …」. No `<person>` tag: an id from another app
- * or tenant (hosted / cross-principal answers) renders as an empty name, 「由  提交」.
+ * 「由 <who> 提交 · 截止 …」. A Feishu user id is shown by name when we know it
+ * (the caller's `--answerer-label` or the local identity cache); otherwise the native
+ * `<person>` tag lets Feishu resolve a current-app id itself (the historical behaviour).
+ * An id from another app/tenant that neither we nor Feishu can name is the pre-existing
+ * empty-person edge; callers that know such an actor should pass `--answerer-label`.
  * Any other actor (Dashboard answers, …) is shown as plain text.
  */
 export function submittedByLine(
@@ -499,8 +522,10 @@ export function submittedByLine(
   const deadline = deadlineText(ask, locale);
   if (/^ou_[A-Za-z0-9_-]+$/.test(by)) {
     const name = askActorName(by, ask, lookup);
-    return grey(`${name ? t('card.ask.footer.submitted_by', { by: askActorText(name) }, locale)
-      : t('card.ask.footer.submitted', undefined, locale)} · ${deadline}`);
+    if (name) {
+      return grey(`${t('card.ask.footer.submitted_by', { by: askActorText(name) }, locale)} · ${deadline}`);
+    }
+    return personSubmittedByLine(by, deadline, locale);
   }
   return grey(`${t('card.ask.footer.submitted_by', { by: askActorText(by) }, locale)} · ${deadline}`);
 }
