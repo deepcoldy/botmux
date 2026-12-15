@@ -205,7 +205,7 @@ describe('hosted OAuth platform client', () => {
     expect(oauthRequests()).toHaveLength(before);
   });
 
-  it('turns the 501 device-flow boundary into an actionable /login error', async () => {
+  it('falls back to authorization_code when the hosted boundary rejects device flow', async () => {
     const transport = client();
     setHostedOAuthTransport(HOSTED_APP_ID, transport);
     stack!.controls.oauthResponder = () => ({
@@ -213,17 +213,17 @@ describe('hosted OAuth platform client', () => {
       headers: { 'x-botmux-proxy-error': 'device_flow_unsupported' },
       body: { error: 'device_flow_unsupported', error_description: 'use authorization_code' },
     });
-    const failure = await requestUserAuthorization(
+    const authorization = await requestUserAuthorization(
       HOSTED_APP_ID, MACHINE_SECRET_CANARY, 'feishu', [], 'ou_hosted_oauth', () => true,
-    ).catch(error => error);
-    expect(failure).toBeInstanceOf(HostedDeviceFlowUnsupportedError);
-    expect(failure.message).toContain('设备授权');
-    expect(failure.message).toContain('/login');
-    expect(failure.message).not.toContain(MACHINE_SECRET_CANARY);
+    );
+    expect(authorization.flow).toBe('authorization_code');
+    expect(new URL(authorization.authUrl).searchParams.get('response_type')).toBe('code');
+    expect(authorization.state).toMatch(/^[a-f0-9]{64}$/);
     expect(oauthRequests()).toHaveLength(1);
     expect(JSON.parse(oauthRequests()[0]!.bodyText!)).toEqual({
       scopes: ['im:message:readonly', 'offline_access'],
     });
+    expect(JSON.stringify(oauthRequests())).not.toContain(MACHINE_SECRET_CANARY);
   });
 
   it('exchanges H5 identity through hosted OAuth despite a residual secret, then fails closed on unbind', async () => {

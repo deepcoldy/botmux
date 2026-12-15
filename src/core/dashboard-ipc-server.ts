@@ -469,6 +469,7 @@ import { isWithinScratchPruneGrace, sessionListDisposition } from '../cli/sessio
 import { isRemoteBackendType, isRemoteCliId, isSuspendableBackendType } from './persistent-backend.js';
 import { updateMessage, sendUserMessage, sendEphemeralCard, isCurrentBotInChat, lookupMessageChatId } from '../im/lark/client.js';
 import { deliverAuthLink, authLinkCard, AuthLinkWriteCancelledError, type AuthLinkDelivery } from './auth-link-delivery.js';
+import { deliverUserAuthorizationCard } from './user-authorization-card.js';
 import { outOfRangeEscalation } from './auth-link-escalation.js';
 import { requestBytedcliActorAuthorization } from './bytedcli-actor-authorization.js';
 import { AUTH_PROVIDERS, PROVIDER_LABEL, deliverProviderLink, meegoLoginCommand, platformAuthLink, requestProviderAuth, type AuthProvider, type ProviderAuthResult } from './provider-auth-request.js';
@@ -7262,17 +7263,23 @@ function trackSessionAuthorization(
   entry: Omit<NonNullable<ReturnType<typeof sessionAuthRequests.get>>, 'status' | 'expiresAt' | 'poll' | 'dispose'>,
 ): void {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let expiry: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
   const request = {
     ...entry,
     status: 'pending' as 'pending' | 'ready' | 'failed',
     expiresAt: Date.now() + entry.authorization.expiresIn * 1_000,
     poll: async () => {
-      const result = await entry.authorization.poll();
+      const authorization = request.authorization;
+      const result = await authorization.poll();
+      // A loopback reissue may replace the authorization while an old poll is
+      // in flight. Its late result must not fail or complete the new state.
+      if (request.authorization !== authorization) return { status: 'pending' as const };
       request.status = result.status;
       return result;
     },
     dispose: () => { disposed = true; clearTimeout(timer); clearTimeout(expiry); },
+    refreshExpiry: () => armExpiry(),
   };
   const tick = async () => {
     if (disposed) return;
@@ -7285,10 +7292,15 @@ function trackSessionAuthorization(
     catch { request.status = 'failed'; }
     if (!disposed && request.status === 'pending') timer = setTimeout(tick, 2_000).unref();
   };
-  const expiry = setTimeout(() => {
-    request.dispose();
-    sessionAuthRequests.delete(requestId);
-  }, entry.authorization.expiresIn * 1_000).unref();
+  const armExpiry = () => {
+    if (disposed) return;
+    clearTimeout(expiry);
+    expiry = setTimeout(() => {
+      request.dispose();
+      sessionAuthRequests.delete(requestId);
+    }, Math.max(0, request.expiresAt - Date.now())).unref();
+  };
+  armExpiry();
   sessionAuthRequests.set(requestId, request);
   timer = setTimeout(tick, 2_000).unref();
 }
@@ -7744,17 +7756,17 @@ async function deliverPlatformAuthorization(
 }
 
 /** A plain text line where this session's replies go. */
-async function replyInSession(ds: DaemonSession, text: string, isCurrent?: () => boolean): Promise<unknown> {
+async function replyInSession(ds: DaemonSession, text: string, isCurrent?: () => boolean, msgType = 'text'): Promise<string> {
   if (ds.scope === 'chat' && ds.chatId) {
     const mode = await getChatMode(ds.larkAppId, ds.chatId, { forceRefresh: true });
     if (isCurrent?.() === false) throw new Error('authorization context changed');
     return mode === 'topic' && ds.session.rootMessageId
-      ? replyMessage(ds.larkAppId, ds.session.rootMessageId, text, 'text', true)
-      : sendMessage(ds.larkAppId, ds.chatId, text, 'text');
+      ? replyMessage(ds.larkAppId, ds.session.rootMessageId, text, msgType, true)
+      : sendMessage(ds.larkAppId, ds.chatId, text, msgType);
   }
   if (isCurrent?.() === false) throw new Error('authorization context changed');
   if (!ds.session.rootMessageId) throw new Error('session has no reply anchor');
-  return replyMessage(ds.larkAppId, ds.session.rootMessageId, text, 'text', true);
+  return replyMessage(ds.larkAppId, ds.session.rootMessageId, text, msgType, true);
 }
 
 for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
@@ -8226,12 +8238,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
     // session until its own deadline. A different speaker cannot claim it.
     const requestId = randomBytes(32).toString('hex');
     let accepted = false;
-    const isAuthorizationValid = () => {
-      if (!authorizationPolicyStillCurrent()) return false;
-      // During issuance the originating turn must still be the live one.
-      if (!accepted) return isCurrent();
-      const tracked = sessionAuthRequests.get(requestId);
-      if (!tracked || tracked.expiresAt <= Date.now()) return false;
+    const authorizationSessionStillValid = () => {
       const live = findActiveBySessionId(params.sessionId);
       if (live !== ds || ds.session.status !== 'active' || !ds.worker || ds.worker.killed
         || ds.larkAppId !== appId || sessionTransportDisabled(ds)) return false;
@@ -8243,6 +8250,23 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
       const liveCaller = requestingUser();
       return liveCaller === undefined || liveCaller === callerOpenId;
     };
+    const trackedAuthorizationStillValid = (trackedRequestId: string) => {
+      if (!authorizationPolicyStillCurrent()) return false;
+      const tracked = sessionAuthRequests.get(trackedRequestId);
+      if (!tracked || tracked.expiresAt <= Date.now()) return false;
+      return authorizationSessionStillValid();
+    };
+    const isAuthorizationValid = () => {
+      // During issuance the originating turn must still be the live one.
+      if (!accepted) return authorizationPolicyStillCurrent() && isCurrent();
+      return trackedAuthorizationStillValid(requestId);
+    };
+    // A terminal card may be clicked after the original request's TTL deleted
+    // it. Retry is a NEW grant whose liveness comes from the live session/app,
+    // unchanged policy and the same frozen human — never from the expired
+    // requestId. The card action itself still checks operator/app/message.
+    const restartAuthorizationStillValid = () => accepted
+      && authorizationPolicyStillCurrent() && authorizationSessionStillValid();
     // Authorization links reach only the initiator. In anything but the 1:1
     // chat with the bot, botmux DMs the link itself and the agent never sees it:
     // a link posted to a group lets any member authorize as themselves.
@@ -8250,8 +8274,9 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
     const loc = localeForBot(ds.larkAppId);
     const agentDeliveryKey = (delivery: string | undefined) => actingAsOwner
       ? (delivery === 'ephemeral' ? 'auth_link.owner_fallback_ephemeral_agent' : 'auth_link.owner_fallback_dm_agent')
-      : (delivery === 'ephemeral' ? 'auth_link.request_ephemeral_agent'
-        : delivery === 'platform_dm' ? 'auth_link.request_platform_agent' : 'auth_link.request_dm_agent');
+      : (delivery === 'inline' ? 'auth_link.request_inline_agent'
+        : delivery === 'ephemeral' ? 'auth_link.request_ephemeral_agent'
+          : delivery === 'platform_dm' ? 'auth_link.request_platform_agent' : 'auth_link.request_dm_agent');
     for (const [requestId, request] of sessionAuthRequests.entries()) {
       if (request.sessionId === params.sessionId && request.appId === cfg.larkAppId
         && request.callerOpenId === callerOpenId && request.status === 'pending' && request.isValid()
@@ -8259,15 +8284,11 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
         && scopes.every(scope => request.authorization.scopes.includes(scope))) {
         if (unattendedTurn) return unattendedRefused();
         const remaining = Math.max(1, Math.ceil((request.expiresAt - Date.now()) / 1_000));
-        // Outside a 1:1 chat the link already went to the person privately when
-        // this request was created; never hand it to the agent to post.
-        if (!privateChat) {
-          if (!request.delivery) return jsonRes(res, 409, { ok: false, requestId, error: 'auth_link_delivery_pending' });
-          return jsonRes(res, 200, { ok: true, requestId, delivery: request.delivery,
-            message: t(agentDeliveryKey(request.delivery), undefined, loc),
-            scopes: request.authorization.scopes, expiresIn: remaining, autoCallback: true });
-        }
-        return jsonRes(res, 200, { ok: true, requestId, authUrl: request.authorization.authUrl,
+        // The original card is already in the requester's private conversation;
+        // repeated CLI calls never need to expose or repost its URL.
+        if (!request.delivery) return jsonRes(res, 409, { ok: false, requestId, error: 'auth_link_delivery_pending' });
+        return jsonRes(res, 200, { ok: true, requestId, delivery: request.delivery,
+          message: t(agentDeliveryKey(request.delivery), undefined, loc),
           scopes: request.authorization.scopes, expiresIn: remaining, autoCallback: true });
       }
     }
@@ -8296,57 +8317,85 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
       }
       return unattendedRefused(outcome);
     }
-    if (!privateChat) {
-      const delivery = await deliverAuthLink({
-        privateChat: false,
-        openId: callerOpenId,
-        text: [
-          t(actingAsOwner ? 'auth_link.owner_fallback_dm_title' : 'auth_link.request_dm_title', undefined, loc),
-          authorization.authUrl,
-          t('auth_link.request_dm_footer', {
-            scopes: authorization.scopes.join(' '),
-            minutes: Math.max(1, Math.round(authorization.expiresIn / 60)),
-          }, loc),
-        ].join('\n'),
-        locale: loc,
-        // The IPC caller presents the link-free result; do not send a second
-        // public notice or make successful private delivery depend on it.
-        replyInPlace: async () => undefined,
-        sendDirect: async (to, text) => {
-          if (!isAuthorizationValid()) throw new Error('auth_request_expired');
-          return sendUserMessage(appId, to, text);
-        },
-        sendEphemeral: async (to, card) => {
-          // DM may have taken long enough for cancellation, policy changes or
-          // expiry to retire this grant. Do not start another delivery then.
-          if (!isAuthorizationValid()) throw new Error('auth_request_expired');
-          return sendEphemeralCard(cfg.larkAppId, ds.chatId, to, card);
-        },
-        ...(actingAsOwner ? {} : { outOfRange: () => outOfRangeEscalation(cfg.larkAppId, callerOpenId, isAuthorizationValid) }),
-      });
-      const tracked = sessionAuthRequests.get(requestId);
-      if (!isAuthorizationValid()) {
-        tracked?.dispose();
-        sessionAuthRequests.delete(requestId);
-        return jsonRes(res, 409, { ok: false, error: 'auth_request_expired' });
-      }
-      if (delivery !== 'dm' && delivery !== 'ephemeral' && delivery !== 'platform_dm') {
-        tracked?.dispose();
-        sessionAuthRequests.delete(requestId);
-        return jsonRes(res, 409, { ok: false, error: 'auth_link_private_delivery_failed',
-          message: t(actingAsOwner ? 'auth_link.owner_fallback_dm_failed_agent'
-            : delivery === 'out_of_range' ? 'auth_link.request_out_of_range_agent' : 'auth_link.request_dm_failed_agent',
-            { bot: effectiveBotDisplayName(getBot(ds.larkAppId)) }, loc) });
-      }
-      if (tracked) tracked.delivery = delivery;
-      return jsonRes(res, 200, {
-        ok: true, requestId, delivery,
-        message: t(agentDeliveryKey(delivery), undefined, loc),
-        scopes: authorization.scopes, expiresIn: authorization.expiresIn, autoCallback: true,
-      });
+    const { delivery } = await deliverUserAuthorizationCard({
+      appId,
+      botName: effectiveBotDisplayName(getBot(ds.larkAppId)),
+      openId: callerOpenId,
+      locale: loc,
+      privateChat,
+      authorization,
+      chatId: ds.chatId,
+      replyText: content => replyInSession(ds, content, isAuthorizationValid),
+      replyCard: card => replyInSession(ds, card, isAuthorizationValid, 'interactive'),
+      ...(actingAsOwner ? {} : { outOfRange: () => outOfRangeEscalation(cfg.larkAppId, callerOpenId, isAuthorizationValid) }),
+      isCurrent: isAuthorizationValid,
+      restart: async (previous, previousDelivery) => {
+        const restartedRequestId = randomBytes(32).toString('hex');
+        const restartGeneration = sessionAuthRequests.lifecycleGeneration;
+        let registered = false;
+        const replacementStillValid = () => {
+          if (sessionAuthRequests.lifecycleGeneration !== restartGeneration) return false;
+          // Before registration there is no tracker to consult yet. Afterwards
+          // the provider and the card watcher share the new requestId's exact
+          // lifetime: TTL, replacement and IPC close all revoke it.
+          return registered
+            ? trackedAuthorizationStillValid(restartedRequestId)
+            : restartAuthorizationStillValid();
+        };
+        if (!replacementStillValid()) throw new Error('auth_request_expired');
+        const replacement = await requestUserAuthorization(
+          appId, appSecret, brand, scopes, callerOpenId, replacementStillValid, cfg.openApiBaseUrl,
+        );
+        if (!replacementStillValid()) throw new Error('auth_request_expired');
+        if (!replacement.state) throw new Error('authorization request has no state');
+        // Retire only the exact card generation being replaced. A newer card
+        // or an unrelated request for the same person must survive.
+        if (previous.state) {
+          for (const [id, request] of sessionAuthRequests.entries()) {
+            if (request.sessionId === params.sessionId && request.appId === appId
+              && request.callerOpenId === callerOpenId && request.authorization.state === previous.state) {
+              request.dispose();
+              sessionAuthRequests.delete(id);
+            }
+          }
+        }
+        registered = true;
+        try {
+          trackSessionAuthorization(restartedRequestId, {
+            sessionId: params.sessionId, appId, callerOpenId, identityTurnId,
+            authorization: replacement, isCurrent, isValid: replacementStillValid,
+          });
+        } catch (error) {
+          sessionAuthRequests.get(restartedRequestId)?.dispose();
+          sessionAuthRequests.delete(restartedRequestId);
+          throw error;
+        }
+        const trackedRestart = sessionAuthRequests.get(restartedRequestId);
+        if (trackedRestart && (previousDelivery === 'inline' || previousDelivery === 'dm'
+          || previousDelivery === 'ephemeral' || previousDelivery === 'platform_dm')) {
+          trackedRestart.delivery = previousDelivery;
+        }
+        return replacement;
+      },
+    });
+    const tracked = sessionAuthRequests.get(requestId);
+    if (!isAuthorizationValid()) {
+      tracked?.dispose();
+      sessionAuthRequests.delete(requestId);
+      return jsonRes(res, 409, { ok: false, error: 'auth_request_expired' });
     }
+    if (delivery !== 'inline' && delivery !== 'dm' && delivery !== 'ephemeral' && delivery !== 'platform_dm') {
+      tracked?.dispose();
+      sessionAuthRequests.delete(requestId);
+      return jsonRes(res, 409, { ok: false, error: 'auth_link_private_delivery_failed',
+        message: t(actingAsOwner ? 'auth_link.owner_fallback_dm_failed_agent'
+          : delivery === 'out_of_range' ? 'auth_link.request_out_of_range_agent' : 'auth_link.request_dm_failed_agent',
+          { bot: effectiveBotDisplayName(getBot(ds.larkAppId)) }, loc) });
+    }
+    if (tracked) tracked.delivery = delivery;
     return jsonRes(res, 200, {
-      ok: true, authUrl: authorization.authUrl, requestId,
+      ok: true, requestId, delivery,
+      message: t(agentDeliveryKey(delivery), undefined, loc),
       scopes: authorization.scopes, expiresIn: authorization.expiresIn, autoCallback: true,
     });
   });

@@ -46,7 +46,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join, resolve, basename } from 'node:path';
 import { config } from '../config.js';
 import { buildTerminalUrl } from './terminal-url.js';
-import { getBot, getAllBots, getBotOpenId, getOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir, loadBotConfigs, type BotConfig } from '../bot-registry.js';
+import { getBot, getAllBots, getBotOpenId, getOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir, effectiveBotDisplayName, loadBotConfigs, type BotConfig } from '../bot-registry.js';
 import { resolveAtomcodeAdoptEnv } from './session-env-resolve.js';
 import { triggerUserAuthApplies, credentialSourceOf, capabilityOn, type TriggerUserAuthCredentialSourceCapability } from '../services/trigger-user-auth.js';
 import { platformCredentialsUrl } from '../platform/credential-grant-client.js';
@@ -135,7 +135,8 @@ import { validateZellijAdoptTarget } from './zellij-adopt-discovery.js';
 import { validateOrcaAdoptTarget } from './orca-adopt-discovery.js';
 import { adoptedFromForTarget, isOrcaAdoptTarget, isZellijAdoptTarget, type LiveAdoptTarget } from './adopt-target.js';
 import { listCodexAppThreads, type CodexAppThreadSummary } from '../services/codex-app-threads.js';
-import { generateAuthUrl, getTokenStatus, resolveUserToken, listAuthorizedUsers, resolveOAuthRedirectUri, DOC_COMMENT_OAUTH_SCOPES, FEED_GROUP_OAUTH_SCOPES, isUsableOpenId } from '../utils/user-token.js';
+import { generateAuthUrl, trackAuthorizationCodeRequest, getTokenStatus, resolveUserToken, listAuthorizedUsers, resolveOAuthRedirectUri, DOC_COMMENT_OAUTH_SCOPES, FEED_GROUP_OAUTH_SCOPES, isUsableOpenId } from '../utils/user-token.js';
+import { deliverUserAuthorizationCard } from './user-authorization-card.js';
 import { revokeAllTriggerUserAuth, revokeTriggerUserAuth } from '../services/revoke-trigger-user-auth.js';
 import { platformUnionIdFor, hostedTurnGrantSourceFromIngressRef } from './platform-credential-source.js';
 import { bytecloudBrokerEnabled } from './identity-policy.js';
@@ -6510,6 +6511,51 @@ export async function handleCommand(
           locale: loc,
           privateCommand,
         });
+        const localOAuthCardReply = async (
+          authUrl: string,
+          state: string,
+          requested: string[],
+          titleKey: 'cmd.login.title' | 'cmd.login.scope_title' | 'cmd.login.tags_title' = 'cmd.login.title',
+        ) => {
+          // Without a verified sender there is no safe interactive-card owner.
+          // Keep the legacy per-app flow and its existing paste-back instructions.
+          if (!isUsableOpenId(loginOpenId)) {
+            await authLinkReply(loginPromptLines(authUrl, loc, titleKey).join('\n'));
+            return;
+          }
+          const openId = loginOpenId;
+          const track = (url: string, oauthState: string) => trackAuthorizationCodeRequest({
+            appId: botCfg2.larkAppId,
+            appSecret: botCfg2.larkAppSecret,
+            brand: normalizeBrand(botCfg2.brand),
+            openId,
+            state: oauthState,
+            authUrl: url,
+            isCurrent: () => loginSourceStillCurrent('lark-user'),
+            ...(botCfg2.openApiBaseUrl ? { openApiBaseUrl: botCfg2.openApiBaseUrl } : {}),
+            ...(botCfg2.clientAssertion ? { clientAssertion: botCfg2.clientAssertion } : {}),
+          });
+          await deliverUserAuthorizationCard({
+            appId: botCfg2.larkAppId,
+            botName: effectiveBotDisplayName(getBot(botCfg2.larkAppId)),
+            openId,
+            locale: loc,
+            privateChat: (ds?.chatType ?? message.chatType) === 'p2p',
+            authorization: track(authUrl, state),
+            ...(loginChatId ? { chatId: loginChatId } : {}),
+            replyText: content => sessionReply(rootId, content),
+            replyCard: card => sessionReply(rootId, card, 'interactive'),
+            outOfRange: () => outOfRangeEscalation(botCfg2.larkAppId, openId),
+            isCurrent: () => loginSourceStillCurrent('lark-user'),
+            restart: async () => {
+              const next = generateAuthUrl(
+                botCfg2.larkAppId, botCfg2.larkAppSecret, normalizeBrand(botCfg2.brand),
+                requested, openId, botCfg2.openApiBaseUrl, botCfg2.clientAssertion,
+              );
+              return track(next.authUrl, next.state);
+            },
+          });
+        };
         // Sessions on the managed lark-cli binding authorize the receiving app;
         // legacy sessions keep the original login flow below. Decided from
         // configuration, so a new topic's first /login (no worker yet) gets the
@@ -6684,9 +6730,9 @@ export async function handleCommand(
 
         if (larkBound && ((subCmd === '' && !localBytedcliAlongsidePlatform) || subCmd === 'lark')) {
           if (!loginSourceStillCurrent('lark-user')) { await replyPolicyChanged(); break; }
-          const { authUrl } = generateAuthUrl(botCfg2.larkAppId, botCfg2.larkAppSecret,
+          const { authUrl, state } = generateAuthUrl(botCfg2.larkAppId, botCfg2.larkAppSecret,
             normalizeBrand(botCfg2.brand), [], loginOpenId, botCfg2.openApiBaseUrl);
-          await authLinkReply(loginPromptLines(authUrl, loc).join('\n'));
+          await localOAuthCardReply(authUrl, state, []);
           break;
         }
 
@@ -6825,7 +6871,7 @@ export async function handleCommand(
             await sessionReply(rootId, t('cmd.login.scope_unknown', { scopes: unknown.join(' ') }, loc));
             break;
           }
-          const { authUrl: scopedUrl } = generateAuthUrl(
+          const { authUrl: scopedUrl, state: scopedState } = generateAuthUrl(
             botCfg2.larkAppId,
             botCfg2.larkAppSecret,
             normalizeBrand(botCfg2.brand),
@@ -6833,11 +6879,7 @@ export async function handleCommand(
             loginOpenId,
             botCfg2.openApiBaseUrl,
           );
-          await authLinkReply([
-            ...loginPromptLines(scopedUrl, loc, 'cmd.login.scope_title'),
-            '',
-            t('cmd.login.scope_footer', { scopes: requested.join(' ') }, loc),
-          ].join('\n'));
+          await localOAuthCardReply(scopedUrl, scopedState, requested, 'cmd.login.scope_title');
           break;
         }
 
@@ -6900,7 +6942,7 @@ export async function handleCommand(
         // im:feed_group_v1 scope（与 /subscribe-lark-doc 的专项 scope 同款模式，
         // 不污染通用 /login）。授权完成后 feed-group 标签模式全自动挂载。
         if (subCmd === 'tags' || subCmd === 'tag' || subCmd === '标签') {
-          const { authUrl: tagAuthUrl } = generateAuthUrl(
+          const { authUrl: tagAuthUrl, state: tagAuthState } = generateAuthUrl(
             botCfg2.larkAppId,
             botCfg2.larkAppSecret,
             normalizeBrand(botCfg2.brand),
@@ -6908,18 +6950,14 @@ export async function handleCommand(
             loginOpenId,
             botCfg2.openApiBaseUrl,
           );
-          await authLinkReply([
-            ...loginPromptLines(tagAuthUrl, loc, 'cmd.login.tags_title'),
-            '',
-            t('cmd.login.tags_footer', undefined, loc),
-          ].join('\n'));
+          await localOAuthCardReply(tagAuthUrl, tagAuthState, FEED_GROUP_OAUTH_SCOPES, 'cmd.login.tags_title');
           break;
         }
         if (larkPlatformOnly) {
           await sessionReply(rootId, t('cmd.login.provider_usage', undefined, loc));
           break;
         }
-        const { authUrl } = generateAuthUrl(
+        const { authUrl, state } = generateAuthUrl(
           botCfg2.larkAppId,
           botCfg2.larkAppSecret,
           normalizeBrand(botCfg2.brand),
@@ -6927,12 +6965,7 @@ export async function handleCommand(
           loginOpenId,
           botCfg2.openApiBaseUrl,
         );
-        await authLinkReply([
-          ...loginPromptLines(authUrl, loc),
-          '',
-          t('cmd.login.footer', undefined, loc),
-          t('cmd.login.status_hint', undefined, loc),
-        ].join('\n'));
+        await localOAuthCardReply(authUrl, state, []);
         break;
       }
 
