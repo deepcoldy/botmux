@@ -20,6 +20,7 @@ import {
   startDurableQueueRetentionRuntime,
 } from '../src/services/durable-queue-retention.js';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 
 const tempDirs: string[] = [];
 const DAY_MS = 24 * 60 * 60_000;
@@ -392,6 +393,80 @@ describe('durable coordination queue retention GC', () => {
     await runtime.stop();
 
     await store.close();
+  });
+
+  it('co-deletes FIFO order rows for pruned terminal rows and keeps AUTOINCREMENT monotonic', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-queue-order-'));
+    tempDirs.push(dir);
+    const dbPath = join(dir, 'coordination.db');
+    let now = 1_700_000_000_000;
+    const store = new SqliteDurableCoordinationStore(dbPath, { now: () => now });
+
+    await seedCompletedInbox(store, 'ord_in_old_1', now);
+    await seedCompletedInbox(store, 'ord_in_old_2', now);
+    await seedDeliveredOutbox(store, 'ord_out_old_1', now);
+    await seedDeliveredOutbox(store, 'ord_out_old_2', now);
+    // A non-terminal row must keep BOTH its main and its order row.
+    await store.enqueueInbox({
+      eventId: 'ord_in_queued',
+      partitionKey: 'p:q',
+      payload: { msg: 'queued' },
+      visibleAt: now,
+      createdAt: now,
+    });
+
+    let raw = openDatabaseSyncOrThrow(dbPath);
+    const inboxSeqBefore = Number(
+      (raw.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'durable_inbox_order'").get() as { seq?: number } | undefined)?.seq ?? 0,
+    );
+    const outboxSeqBefore = Number(
+      (raw.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'durable_outbox_order'").get() as { seq?: number } | undefined)?.seq ?? 0,
+    );
+    expect(inboxSeqBefore).toBeGreaterThan(0);
+    expect(outboxSeqBefore).toBeGreaterThan(0);
+    raw.close();
+
+    now += 30 * DAY_MS;
+    const gc = createDurableQueueRetentionGc({
+      store,
+      ownerId: createDurableQueueRetentionOwnerId('rep-order'),
+    });
+    const swept = await gc.sweepOnce();
+    expect(swept.inboxDeleted).toBe(2);
+    expect(swept.outboxDeleted).toBe(2);
+    await store.close();
+
+    raw = openDatabaseSyncOrThrow(dbPath);
+    const inboxOrderIds = (raw.prepare('SELECT event_id AS id FROM durable_inbox_order').all() as { id: string }[]).map(r => r.id);
+    const outboxOrderIds = (raw.prepare('SELECT message_id AS id FROM durable_outbox_order').all() as { id: string }[]).map(r => r.id);
+    expect(inboxOrderIds).not.toContain('ord_in_old_1');
+    expect(inboxOrderIds).not.toContain('ord_in_old_2');
+    expect(outboxOrderIds).not.toContain('ord_out_old_1');
+    expect(outboxOrderIds).not.toContain('ord_out_old_2');
+    // Order rows of surviving (non-terminal) rows remain.
+    expect(inboxOrderIds).toContain('ord_in_queued');
+    raw.close();
+
+    // AUTOINCREMENT must never reuse a sequence after the rows are gone.
+    const store2 = new SqliteDurableCoordinationStore(dbPath, { now: () => now });
+    await store2.enqueueInbox({
+      eventId: 'ord_in_new',
+      partitionKey: 'p:new',
+      payload: { msg: 'new' },
+      visibleAt: now,
+      createdAt: now,
+    });
+    await store2.close();
+    raw = openDatabaseSyncOrThrow(dbPath);
+    const newInboxSeq = Number(
+      (raw.prepare("SELECT sequence AS seq FROM durable_inbox_order WHERE event_id = 'ord_in_new'").get() as { seq: number }).seq,
+    );
+    expect(newInboxSeq).toBeGreaterThan(inboxSeqBefore);
+    const newOutboxSeq = Number(
+      (raw.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'durable_outbox_order'").get() as { seq: number }).seq,
+    );
+    expect(newOutboxSeq).toBe(outboxSeqBefore);
+    raw.close();
   });
 
   it('validates env configuration bounds, safety floors, rollback switch, unique boot ownerId, and protocol results', () => {
