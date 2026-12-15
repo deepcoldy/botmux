@@ -6,7 +6,13 @@ import { resolveCliSpawn } from './core/self-spawn.js';
 import { InternalParentParkControl, type InternalParkControlRequest } from './core/internal-parent-park-control.js';
 import { resolveCurrentInternalTaskAuthority, type CurrentInternalTaskAuthorityDocument } from './cli/current-execution.js';
 import { INTERNAL_TASK_AUTHORITY_SCHEMA } from './services/internal-task-authority.js';
-import { AntigravityBackgroundReplyPreview, shouldEmitAntigravityBackgroundReply } from './services/antigravity-background-reply.js';
+import {
+  AntigravityBackgroundReplyPreview,
+  antigravityDeferredPreservedFinalSuppressed,
+  antigravityPreviewSuppressedByFinalSend,
+  shouldDeferAntigravityPreservedFinal,
+  shouldEmitAntigravityBackgroundReply,
+} from './services/antigravity-background-reply.js';
 import { antigravityBackgroundDeliveryPath } from './services/antigravity-background-delivery.js';
 import { hasDutyPublishPermission, isDutyTurn } from './utils/duty-turn.js';
 import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedModel, type ModelRemovalInterruptReceipt } from './core/model-removal-interrupt.js';
@@ -17384,6 +17390,22 @@ function absorbedReplyDeliveryKey(turnId: string, dispatchAttempt: number | unde
 function setFollowUpReplyLive(enabled: boolean): void {
   followUpReplyLive = enabled;
   log(`followUpReply → ${enabled ? 'on' : 'off'}`);
+  if (enabled
+    && typeof structuredBridgeIs === 'function' && structuredBridgeIs('antigravity')
+    && typeof codexBridgeQueue !== 'undefined'
+    && typeof antigravityBackgroundReplyPreview !== 'undefined'
+    && typeof publishAntigravityBackgroundReply === 'function') {
+    for (const turn of codexBridgeQueue.peek()) {
+      const deferred = [...(antigravityBackgroundReplyPreview?.peekDeferredPreservedFinals?.(turn) ?? [])];
+      for (const candidate of deferred) {
+        // Hot-on is another settlement path: recover expired carriers and never
+        // clear before a successful IPC handoff or positive suppression proof.
+        if (publishAntigravityBackgroundReply(turn, candidate, true)) {
+          antigravityBackgroundReplyPreview.clearDeferredPreservedFinal?.(turn, candidate.uuid);
+        }
+      }
+    }
+  }
 }
 
 /** A fresh accepted init is the config baseline. In particular, a live value
@@ -17393,6 +17415,9 @@ function resetFollowUpReplyStateForInit(): void {
   pendingAbsorbedReplyDeliveries.clear();
   for (const deferred of deferredAbsorbedReplyFinals.values()) clearTimeout(deferred.timer);
   deferredAbsorbedReplyFinals.clear();
+  if (typeof antigravityBackgroundReplyPreview !== 'undefined') {
+    antigravityBackgroundReplyPreview?.clearAllDeferredPreservedFinals?.();
+  }
 }
 
 /** followUpReply for Claude Code adopt folds, which follows the switch while
@@ -17687,32 +17712,76 @@ codexBridgeQueue.setScheduledTaskAnchorObserver(
 // steer first the answer to the steered message. The final answer still comes
 // with the turn's own reply.
 const codexMidTurnReplyCollectors = new WeakMap<CodexPendingTurn, CodexMidTurnReplyCollector>();
-function publishAntigravityBackgroundReply(turn: CodexPendingTurn, candidate: CodexBridgeEvent): void {
-  if (!codexBridgeFallbackActive()) return;
+function publishAntigravityBackgroundReply(
+  turn: CodexPendingTurn,
+  candidate: CodexBridgeEvent,
+  recoverExpiredPreservedFinal = false,
+): boolean {
+  if (!codexBridgeFallbackActive()) return false;
   const adoptMode = lastInitConfig?.adoptMode === true;
   const deliveryMode = replyDeliveryMode();
+  const zeroPrompt = lastInitConfig?.promptInjection === 'none';
+  const followUpReply = foldReplyEnabled();
   // Quiet-tick previews are optional progress. Transcript-generated background
   // events instead preserve a held final immediately before a wakeup or folded
-  // input clears it; that loss-prevention carrier must survive followUpReply=off.
+  // input clears it; in explicit send mode with followUpReply=off, hold that
+  // candidate until turn settlement decides whether `botmux send` delivered a
+  // final answer so intermediate `Waiting for task-N` placeholders never leak.
   const preservedFinal = candidate.antigravityBackgroundProgress === true;
   if (!candidate.antigravityProgress && !shouldEmitAntigravityBackgroundReply({
     adoptMode,
-    zeroPrompt: lastInitConfig?.promptInjection === 'none',
+    zeroPrompt,
     replyDelivery: deliveryMode,
-    followUpReply: foldReplyEnabled(),
+    followUpReply,
     preservedFinal,
-  })) return;
+  })) return false;
   const pending = codexBridgeQueue.peek();
   const index = pending.indexOf(turn);
   // 未开始的 type-ahead 输入不能截断当前轮次的显式发送归因窗口。
   const nextBoundaryMs = index >= 0
     ? pending.slice(index + 1).find(next => next.started)?.markTimeMs
     : undefined;
-  const preview = antigravityBackgroundReplyPreview.take(turn, candidate, {
-    sessionId, chatId: lastInitConfig?.chatId, rootMessageId: lastInitConfig?.rootMessageId,
-    adoptMode, replyDelivery: deliveryMode, markers: adoptMode ? [] : readSendMarkers(), nextBoundaryMs,
+  const markers = adoptMode ? [] : readSendMarkers();
+  const deliveryScope = { chatId: lastInitConfig?.chatId, rootMessageId: lastInitConfig?.rootMessageId };
+  const suppressedByFinalSend = () => antigravityPreviewSuppressedByFinalSend({
+    ...turn,
+    text: candidate.text,
+    markers,
+    nextBoundaryMs,
+    adoptMode,
+    replyDelivery: deliveryMode,
+    sessionId,
+    ...deliveryScope,
   });
-  if (preview) send(preservedFinal ? { ...preview, antigravityPreservedFinal: true } : preview);
+  if (!candidate.antigravityProgress && shouldDeferAntigravityPreservedFinal({
+    adoptMode,
+    zeroPrompt,
+    replyDelivery: deliveryMode,
+    followUpReply,
+    preservedFinal,
+  })) {
+    if (suppressedByFinalSend()) return true;
+    antigravityBackgroundReplyPreview.deferPreservedFinal?.(turn, candidate);
+    return false;
+  }
+  const preview = antigravityBackgroundReplyPreview.take(turn, candidate, {
+    sessionId,
+    ...deliveryScope,
+    adoptMode,
+    replyDelivery: deliveryMode,
+    markers,
+    nextBoundaryMs,
+    recoverExpiredPreservedFinal,
+  });
+  if (preview) {
+    send(preservedFinal ? { ...preview, antigravityPreservedFinal: true } : preview);
+    return true;
+  }
+  if (!recoverExpiredPreservedFinal) return false;
+  const visibleText = bridgePostText(candidate.text, adoptMode);
+  return suppressedByFinalSend()
+    || antigravityBackgroundReplyPreview.hasAcknowledgedText?.(turn, visibleText, Date.now(), deliveryScope) === true
+    || antigravityBackgroundReplyPreview.hasFinalHandoffText?.(turn, visibleText, deliveryScope) === true;
 }
 
 function observeCodexMidTurnReply(ev: CodexBridgeEvent, turn: CodexPendingTurn): void {
@@ -23589,6 +23658,9 @@ function rebindAntigravityBridgeTurn(nextPath: string): boolean {
     ? Math.min(...committed.map(match => match.offset))
     : pendingHead ? pendingMatches[0].offset : undefined;
   for (const match of committed) codexBridgeQueue.rebindStartedTurnToUser(match.turnId, match.event);
+  if (typeof antigravityBackgroundReplyPreview !== 'undefined') {
+    for (const turn of started) antigravityBackgroundReplyPreview?.clearDeferredPreservedFinals?.(turn);
+  }
   // These started users already belong to their mapped owners. Suppress only
   // their replay: an id-less managed user must not start a same-text successor.
   // The unstarted head's own record is deliberately NOT absorbed below.
@@ -28695,6 +28767,76 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       if (!observedExplicitMarkers.includes(marker)) observedExplicitMarkers.push(marker);
     }
     notifyExplicitRepliesObserved(turn.turnId, observedExplicitMarkers, turn.dispatchAttempt);
+    const sameTextDeferredPreservedFinals: CodexBridgeEvent[] = [];
+    if (lastInitConfig?.cliId === 'antigravity'
+      && !turn.isLocal
+      && typeof antigravityBackgroundReplyPreview !== 'undefined') {
+      // Per-candidate settlement mutates the stored list; iterate over a copy.
+      const deferredPreservedFinals = [...(antigravityBackgroundReplyPreview?.peekDeferredPreservedFinals?.(turn) ?? [])];
+      if (deferredPreservedFinals.length > 0) {
+        const deliveryMode = replyDeliveryMode();
+        const fallbackSuppressed = !durableAnswer && shouldSuppressStructuredFallback(
+          fallbackKind, gateInput, nextBoundaryMs, markers, adoptMode, deliveryMode, deliveredFinalFailureNoticeSuppressed(),
+        );
+        const candidateFinalPostContent = content
+          && foldedHostFinalMarkers.length === 0
+          && !(fallbackKind === 'empty_completed' && requiresReply)
+          && !fallbackSuppressed
+          ? bridgePostText(content, adoptMode)
+          : '';
+        const willEmitFinalPostContent = (adoptMode ? content.length > 0 : candidateFinalPostContent.trim().length > 0)
+          ? candidateFinalPostContent
+          : undefined;
+        const deliveryScope = { chatId: lastInitConfig?.chatId, rootMessageId: lastInitConfig?.rootMessageId };
+        for (const deferredCandidate of deferredPreservedFinals) {
+          if (antigravityDeferredPreservedFinalSuppressed({
+            ...turn,
+            candidateText: deferredCandidate.text,
+            turnFinalText: turn.finalText,
+            foldedHostFinalDelivered: foldedHostFinalMarkers.length > 0,
+            supersededFinalDelivered: supersededFinalMarkers.length > 0,
+            markers,
+            nextBoundaryMs,
+            adoptMode,
+            replyDelivery: deliveryMode,
+            sessionId,
+            ...deliveryScope,
+          })) {
+            antigravityBackgroundReplyPreview.clearDeferredPreservedFinal?.(turn, deferredCandidate.uuid);
+            continue;
+          }
+          const deferredVisibleText = bridgePostText(deferredCandidate.text, adoptMode);
+          if (willEmitFinalPostContent !== undefined && deferredVisibleText === willEmitFinalPostContent) {
+            // Do not clear before the authoritative final's IPC succeeds below.
+            sameTextDeferredPreservedFinals.push(deferredCandidate);
+            continue;
+          }
+          const preview = antigravityBackgroundReplyPreview.take(turn, deferredCandidate, {
+            sessionId,
+            ...deliveryScope,
+            adoptMode,
+            replyDelivery: deliveryMode,
+            markers,
+            nextBoundaryMs,
+            recoverExpiredPreservedFinal: true,
+          });
+          if (preview) {
+            // A successful IPC handoff is positive settlement. If send throws,
+            // retain the candidate so the restored turn can retry it.
+            send({ ...preview, antigravityPreservedFinal: true });
+            antigravityBackgroundReplyPreview.clearDeferredPreservedFinal?.(turn, deferredCandidate.uuid);
+            continue;
+          }
+          // Undefined take is not delivery evidence. Retire only an acknowledged
+          // delivery or an existing authoritative-final handoff; otherwise leave
+          // the candidate recoverable instead of silently dropping its last copy.
+          if (antigravityBackgroundReplyPreview.hasAcknowledgedText?.(turn, deferredVisibleText, Date.now(), deliveryScope)
+            || antigravityBackgroundReplyPreview.hasFinalHandoffText?.(turn, deferredVisibleText, deliveryScope)) {
+            antigravityBackgroundReplyPreview.clearDeferredPreservedFinal?.(turn, deferredCandidate.uuid);
+          }
+        }
+      }
+    }
     if (!content || foldedHostFinalMarkers.length > 0 || shouldSuppressStructuredFallback(fallbackKind, gateInput, nextBoundaryMs, markers, adoptMode, replyDeliveryMode(), deliveredFinalFailureNoticeSuppressed())) {
       usageLimitTracker.noteTurnCompleted(turnOutcome);
     }
@@ -28740,6 +28882,9 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         Date.now(),
         { chatId: lastInitConfig?.chatId, rootMessageId: lastInitConfig?.rootMessageId },
       )) {
+      for (const deferredCandidate of sameTextDeferredPreservedFinals) {
+        antigravityBackgroundReplyPreview.clearDeferredPreservedFinal?.(turn, deferredCandidate.uuid);
+      }
       log(`Antigravity final for turn ${turn.turnId.substring(0, 8)} duplicates an acknowledged wakeup preview; skipping duplicate final send`);
       usageLimitTracker.noteTurnCompleted(turnOutcome);
       continue;
@@ -28798,6 +28943,9 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       } : {}),
       ...(fallbackKind === 'empty_completed' ? { emptyCompletedNotice: true } : {}),
     });
+    for (const deferredCandidate of sameTextDeferredPreservedFinals) {
+      antigravityBackgroundReplyPreview.clearDeferredPreservedFinal?.(turn, deferredCandidate.uuid);
+    }
   }
   } catch (error) {
     codexBridgeQueue.restoreDrained(ready.slice(emitIndex));
@@ -28937,6 +29085,9 @@ function stopCodexBridge(): void {
   structuredMissingFinalWatchdog?.observe(undefined);
   codexBridgeQueue.clearPending();
   codexBridgeQueue.setLocalTurns(false);
+  if (typeof antigravityBackgroundReplyPreview !== 'undefined') {
+    antigravityBackgroundReplyPreview?.clearAllDeferredPreservedFinals?.();
+  }
   resetThinkingChannel();
   stopAllCursorCot();
   cursorCotReaderChatId = undefined;
