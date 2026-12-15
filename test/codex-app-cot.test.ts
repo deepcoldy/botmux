@@ -36,18 +36,18 @@ describe('CodexAppCotCollector', () => {
     const collector = new CodexAppCotCollector();
     collector.observe('item/started', { item: { id: 'm1', type: 'agentMessage', phase: 'commentary', text: '' } });
     expect(collector.observe('item/agentMessage/delta', { itemId: 'm1', delta: '正在读取。后续' })).toEqual([
-      { kind: 'thinking', text: '正在读取。' },
+      { kind: 'text', text: '正在读取。' },
     ]);
     expect(collector.observe('item/completed', {
       item: { id: 'm1', type: 'agentMessage', phase: 'commentary', text: '正在读取。后续处理' },
-    })).toEqual([{ kind: 'thinking', text: '后续处理' }]);
+    })).toEqual([{ kind: 'text', text: '后续处理' }]);
   });
 
   it('maps commentary and tool lifecycle notifications in display order', () => {
     const collector = new CodexAppCotCollector();
     expect(collector.observe('item/completed', {
       item: { id: 'm1', type: 'agentMessage', phase: 'commentary', text: '我先读取入口文件。' },
-    })).toEqual([{ kind: 'thinking', text: '我先读取入口文件。' }]);
+    })).toEqual([{ kind: 'text', text: '我先读取入口文件。' }]);
     expect(collector.observe('item/started', {
       item: { id: 'c1', type: 'commandExecution', command: 'rg --files' },
     })).toEqual([{ kind: 'tool_call', id: 'c1', name: 'shell', args: '{"command":"rg --files"}' }]);
@@ -181,7 +181,7 @@ describe('CodexAppCotCollector', () => {
   it.each([
     ['missing questions', 'absent'],
     ['null questions', 'null'],
-  ] as const)('publishes a plain async notice as thinking when questions is %s', (_label, shape) => {
+  ] as const)('publishes a plain async notice as text when questions is %s', (_label, shape) => {
     const collector = new CodexAppCotCollector();
     const notice: Record<string, unknown> = {
       id: 'n1',
@@ -194,20 +194,46 @@ describe('CodexAppCotCollector', () => {
     expect(collector.observe('item/started', { item: notice })).toEqual([]);
     expect(collector.observe('item/agentMessage/delta', { itemId: 'n1', delta: notice.text })).toEqual([]);
     expect(collector.observe('item/completed', { item: notice })).toEqual([
-      { kind: 'thinking', text: notice.text },
+      { kind: 'text', text: notice.text },
     ]);
   });
 });
 
 describe('normalizeCodexAppCotMarker', () => {
-  it('accepts a bounded signed marker and rejects extra fields', () => {
+  it('accepts bounded thinking and text markers and rejects extra fields', () => {
     expect(normalizeCodexAppCotMarker({
       turnId: 'om_1',
-      entries: [{ kind: 'thinking', text: '正在检查' }],
-    })).toEqual({ turnId: 'om_1', entries: [{ kind: 'thinking', text: '正在检查' }] });
+      entries: [
+        { kind: 'thinking', text: '正在检查' },
+        { kind: 'text', text: '我先读取配置文件。' },
+      ],
+    })).toEqual({
+      turnId: 'om_1',
+      entries: [
+        { kind: 'thinking', text: '正在检查' },
+        { kind: 'text', text: '我先读取配置文件。' },
+      ],
+    });
     expect(normalizeCodexAppCotMarker({
       turnId: 'om_1',
       entries: [{ kind: 'thinking', text: '正在检查', injected: true }],
     })).toBeUndefined();
+    expect(normalizeCodexAppCotMarker({
+      turnId: 'om_1',
+      entries: [{ kind: 'text', text: '旁白', injected: true }],
+    })).toBeUndefined();
+  });
+
+  it('fits oversized commentary text entries into the signed control-line byte limit', () => {
+    const collector = new CodexAppCotCollector();
+    const entries = collector.observe('item/completed', {
+      item: { id: 'm1', type: 'agentMessage', phase: 'commentary', text: '旁白"\\'.repeat(800) },
+    });
+    const marker = prepareCodexAppCotMarker(`om_${'x'.repeat(32)}`, entries);
+    expect(marker).toBeDefined();
+    expect(marker!.entries[0].kind).toBe('text');
+    expect(Buffer.byteLength(JSON.stringify(marker), 'utf8'))
+      .toBeLessThanOrEqual(CODEX_APP_CONTROL_COT_PAYLOAD_MAX_BYTES);
+    expect(normalizeCodexAppCotMarker(marker)).toEqual(marker);
   });
 });

@@ -171,6 +171,7 @@ import { setCardMode } from '../services/card-mode-store.js';
 import { clearChatReplyMode, pinCreatedRelayChatMode, resolveRegularGroupMode, setChatReplyMode } from '../services/chat-reply-mode-store.js';
 import { setChatStreamingCardPin } from '../services/pin-streaming-card-mode-store.js';
 import { setCotMode } from '../services/cot-mode-store.js';
+import { updateBotCardPrefs } from '../services/card-prefs-store.js';
 import { handleCotThinkingUpdate } from '../im/lark/cot-message.js';
 import { canOperate, canOperateBotSender, canTalk, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver } from '../im/lark/event-dispatcher.js';
 import { hostedIngressTurnSourceRef } from '../im/lark/transport/hosted-connection.js';
@@ -2361,6 +2362,35 @@ export async function handleCotCommand(
     await reply(masterOn ? t('cmd.cot.on_ok', undefined, loc) : t('cmd.cot.on_master_off', undefined, loc));
     return;
   }
+  if (/^thinking(?:\s|$)/.test(sub)) {
+    const arg = sub.slice('thinking'.length).trim();
+    if (arg === 'off' || arg === 'on') {
+      // Bot-wide config write: apply the same strict admin gate as /botconfig
+      // (reject open-mode bots and non-allowlisted callers).
+      let bot;
+      try { bot = getBot(larkAppId); } catch { await reply(t('cmd.config.no_bot', undefined, loc)); return; }
+      const admins = bot.resolvedAllowedUsers ?? [];
+      if (admins.length === 0) { await reply(t('cmd.config.no_owner', undefined, loc)); return; }
+      if (!senderOpenId || !admins.includes(senderOpenId)) { await reply(t('cmd.config.not_admin', undefined, loc)); return; }
+      const show = arg === 'on';
+      const r = await updateBotCardPrefs(larkAppId, { cotShowThinking: show });
+      if (!r.ok) {
+        await reply(t('cmd.cot.fail', { reason: r.reason }, loc));
+        return;
+      }
+      await reply(t(show ? 'cmd.cot.thinking_on_ok' : 'cmd.cot.thinking_off_ok', undefined, loc));
+      return;
+    }
+    if (arg === '' || arg === 'status') {
+      const showThinking = (() => {
+        try { return getBot(larkAppId).config.cotShowThinking !== false; } catch { return true; }
+      })();
+      await reply(t(showThinking ? 'cmd.cot.thinking_status_on' : 'cmd.cot.thinking_status_off', undefined, loc));
+      return;
+    }
+    await reply(t('cmd.cot.usage', undefined, loc));
+    return;
+  }
   if (sub === 'show') {
     const ds = deps.activeSessions.get(sessionKey(rootId, larkAppId));
     if (!ds) {
@@ -2371,9 +2401,14 @@ export async function handleCotCommand(
     if (ds.lastThinkingUpdate) {
       if (replyCardModeFor(ds, ds.lastThinkingUpdate.turnId) !== 'legacy') {
         const update = ds.lastThinkingUpdate;
+        const cfg = getBot(larkAppId).config;
         await updateTurnReplyCard(ds, update.turnId, {
-          kind: 'tools', tools: publicReplyCardTools(update.entries, getBot(larkAppId).config.thinkingCardToolResult !== false),
-          activity: publicReplyCardActivity(update.entries),
+          kind: 'tools', tools: publicReplyCardTools(update.entries, cfg.thinkingCardToolResult !== false),
+          activity: publicReplyCardActivity(
+            update.entries,
+            cfg.cotShowThinking !== false,
+            !ds.session.adoptedFrom && !ds.initConfig?.adoptMode,
+          ),
         }, (body, type, uuid, beforeWrite) => deps.sessionReply(rootId, body, type, larkAppId, update.turnId, { uuid, beforeWrite }),
         { dispatchAttempt: update.dispatchAttempt, forceVisible: true });
         updateReplyCardNativeThinking(ds, update);
@@ -2382,23 +2417,28 @@ export async function handleCotCommand(
       // Turn in flight with thinking already accumulated — render right away
       // (the worker only emits on NEW entries, so waiting could miss a turn
       // whose thinking phase is over).
-      handleCotThinkingUpdate(ds, { type: 'thinking_update', ...ds.lastThinkingUpdate });
-      await reply(t('cmd.cot.show_now', undefined, loc));
+      const shown = handleCotThinkingUpdate(ds, { type: 'thinking_update', ...ds.lastThinkingUpdate });
+      await reply(t(shown ? 'cmd.cot.show_now' : 'cmd.cot.show_armed', undefined, loc));
     } else {
       await reply(t('cmd.cot.show_armed', undefined, loc));
     }
     return;
   }
   if (sub === '' || sub === 'status') {
-    const chatOff = (() => {
-      try { return !!getBot(larkAppId).config.noCotChats?.includes(chatId); } catch { return false; }
+    const { chatOff, showThinking } = (() => {
+      try {
+        const cfg = getBot(larkAppId).config;
+        return { chatOff: !!cfg.noCotChats?.includes(chatId), showThinking: cfg.cotShowThinking !== false };
+      } catch {
+        return { chatOff: false, showThinking: true };
+      }
     })();
     const status = !masterOn
       ? t('cmd.cot.status_master_off', undefined, loc)
       : chatOff
         ? t('cmd.cot.status_chat_off', undefined, loc)
         : t('cmd.cot.status_on', undefined, loc);
-    await reply(status);
+    await reply(showThinking ? status : `${status}${t('cmd.cot.status_thinking_hidden_suffix', undefined, loc)}`);
     return;
   }
 

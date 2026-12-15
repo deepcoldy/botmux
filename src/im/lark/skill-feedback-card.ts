@@ -346,8 +346,15 @@ export async function handleSkillFeedbackCardAction(input: unknown, larkAppId: s
     if (delivery.requesterSubjectId && delivery.requesterSubjectId !== operatorSubjectId && delivery.requesterSubjectId !== operatorOpenId) return { toast: { type: 'error', content: '仅本次提问者可反馈' } };
   }
 
+  const traceRevision = (feedback: Awaited<ReturnType<CompatibleFeedbackStore['recordFeedback']>>['feedback'], duplicate: boolean) => {
+    if (!delivery.sessionId) return;
+    void import('../../services/oncall-trace-runtime.js')
+      .then(({ recordOncallTraceFeedback }) => recordOncallTraceFeedback(larkAppId, delivery, feedback, duplicate))
+      .catch(() => logger.warn('[oncall-trace] WARN record card feedback'));
+  };
   const previous = await deps.store.getLatestFeedback(delivery.deliveryId, operatorSubjectId);
   if (previous && !delivery.policy.allowReselect && action === 'feedback_submit') {
+    traceRevision(previous, true);
     return { card: { type: 'raw', data: deps.renderCard?.(delivery.policy, previous) ?? renderFeedbackCard(baseCard, delivery.policy, previous) } };
   }
   let result: string;
@@ -400,6 +407,7 @@ export async function handleSkillFeedbackCardAction(input: unknown, larkAppId: s
     }
     throw error;
   }
+  if (recorded.status !== 'stale') traceRevision(recorded.feedback, recorded.status === 'duplicate');
   const renderedCard = deps.renderCard?.(delivery.policy, recorded.feedback) ?? renderFeedbackCard(baseCard, delivery.policy, recorded.feedback);
   const toast = recorded.status === 'stale'
     ? { type: 'warning', content: '反馈状态已更新，请基于最新卡片重试' }
