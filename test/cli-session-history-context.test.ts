@@ -130,12 +130,12 @@ it.each(['chat', 'thread'] as const)('recovers alternating Feishu and Dashboard 
     expect(indexed.messages).toEqual([
       expect.objectContaining({ source: 'dashboard', preview: operatorDecision, resourceCount: 1 }),
     ]);
-    // P3: pin the source distinction to the Dashboard clause itself, not the
-    // whole hint (a wrong hint could still mention quoted for Feishu). Split on
-    // Chinese sentence separators and isolate the clause naming Dashboard+turnId:
-    // it must route to --view full and must NOT advertise `botmux quoted`.
+    // P3: pin the source distinction to the Dashboard sentence itself, not the
+    // whole hint (a wrong hint could still mention quoted for Feishu). Capture
+    // from "Dashboard" to the next Chinese full stop; do NOT split on ； because
+    // an equivalent wording may use a semicolon inside the same sentence.
     const hint = String(indexed.hint);
-    const dashboardHint = hint.split(/[。；]/).find(part => part.includes('Dashboard') && part.includes('turnId'));
+    const dashboardHint = hint.match(/Dashboard[^。]*(?:。|$)/)?.[0];
     expect(dashboardHint).toBeDefined();
     expect(dashboardHint).toContain('--view full');
     expect(dashboardHint).not.toContain('botmux quoted');
