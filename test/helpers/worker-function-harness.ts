@@ -566,7 +566,11 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
   const resolve = (key: string | symbol): unknown => {
     if (key in scope) return scope[key as string];
     if (key === 'activeTurnAuthority') return scope.activeTurnAuthority ??= new ActiveTurnAuthority();
-    if (key === 'restoreStalePendingInterruptionPromotion') {
+    // Fixtures without a journal path use the worker's normal no-path guards.
+    if (key === 'bridgeTurnJournalFilePath') return () => undefined;
+    if (key === 'dropStructuredPendingTurn' || key === 'checkpointCodexAdoptRecovery'
+      || key === 'checkpointStructuredBridgeRecovery' || key === 'structuredBridgeJournalPath'
+      || key === 'codexAdoptJournalPath' || key === 'restoreStalePendingInterruptionPromotion') {
       if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
       return dependencies.get(key);
     }

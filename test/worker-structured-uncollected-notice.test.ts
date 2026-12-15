@@ -4,9 +4,16 @@
  * which expired pre-start heads get the "reply cannot be collected" notice in
  * the thread, and which are already covered by something else.
  */
-import { describe, expect, it, vi } from 'vitest';
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { planBridgeTurnRecovery, readBridgeTurnJournal, selectRestorableBridgeTurns } from '../src/services/bridge-turn-journal.js';
+import { checkpointCodexAdoptTurns, restoreCodexAdoptTurns } from '../src/services/codex-adopt-recovery.js';
+import { baselineJsonlCursor } from '../src/services/jsonl-cursor.js';
+import { shouldSynthesizeJournalInterruption } from '../src/services/restart-interruption.js';
 import { createCursorAdapter } from '../src/adapters/cli/cursor.js';
-import { CodexBridgeQueue, preStartAttributionLeaseRemainingMs, pruneExpiredPreStartHeadsAndEmit, STRUCTURED_SUBMIT_START_GRACE_MS, type CodexPendingTurn } from '../src/services/codex-bridge-queue.js';
+import { CodexBridgeQueue, preStartAttributionLeaseRemainingMs, pruneExpiredPreStartHeadsAndEmit, selectStaleRestoredJournalTurns, STRUCTURED_SUBMIT_START_GRACE_MS, type CodexPendingTurn } from '../src/services/codex-bridge-queue.js';
 import { uncollectedTurnsNeedingNotice } from '../src/services/structured-uncollected-notice.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { InputDeliveryEvidenceTracker } from '../src/services/input-delivery-evidence.js';
@@ -110,6 +117,133 @@ function harness(
   const prune = loadWorkerFunction<(source: string) => boolean>('pruneExpiredStructuredHeadsAndEmit', scope);
   return { scope, prune };
 }
+
+describe('structured journal retirement with output handoff v2', () => {
+  let dir: string;
+  let now: number;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'structured-expiry-'));
+    writeFileSync(join(dir, 'transcript.jsonl'), '');
+    now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function attach(cliId = 'antigravity') {
+    const adoptMode = cliId === 'codex';
+    const base = join(dir, 'session.json');
+    const journal = base + (adoptMode ? '.codex-adopt' : '.structured');
+    const persisted = () => readBridgeTurnJournal(journal).map(entry => entry.turnId);
+    const notices: Array<{ turnId: string; pending: string[] }> = [];
+    const queue = new CodexBridgeQueue(() => now);
+    const { scope, prune } = harness([], undefined, {
+      codexBridgeQueue: queue, pruneExpiredPreStartHeadsAndEmit,
+      lastInitConfig: { cliId, adoptMode, finalOutputHandoff: { version: 2 } },
+      universalOutputHandoff: {}, structuredBridgeIs: (id: string) => id === cliId,
+      bridgeTurnJournalFilePath: () => base, codexBridgeFallbackActive: () => true,
+      structuredBridgeRecoveryCursorAtMark: () => undefined,
+      checkpointCodexAdoptTurns, restoreCodexAdoptTurns, selectRestorableBridgeTurns,
+      readBridgeTurnJournal, planBridgeTurnRecovery, baselineJsonlCursor, shouldSynthesizeJournalInterruption,
+      selectStaleRestoredJournalTurns, codexBridgeIngest: vi.fn(),
+      existsSync, statSync, fsWatch: vi.fn(), codexBridgeStartTimer: vi.fn(),
+      nativeSessionForkPending: () => false, scanRestartInterruption: vi.fn(),
+      antigravityRecoveryAttachPath: (path: string) => path, antigravityScheduledEntriesForAttach: () => [],
+      reconcileAntigravityDaemonStateAfterAttach: vi.fn(),
+      structuredBridgeIngestPath: () => ({ events: [], newOffset: 0, pendingTail: '' }),
+      codexSubagentLimitTracker: { clear: vi.fn(), observe: vi.fn(), poll: vi.fn() },
+      codexServiceTierTracker: { bind: vi.fn(), observe: vi.fn() }, OrcaBackend: class {},
+      maybeEmitCodexAdoptPreamble: vi.fn(), maybeEmitCodexStructuredRateLimit: vi.fn(), publishActiveRuntime: vi.fn(),
+      bridgeQueue: { dropPendingTurn: () => null },
+      send: (message: { type: string; kind?: string; turnId: string }) => {
+        if (message.type === 'user_notify' && message.kind === 'structured_turn_not_collected') {
+          notices.push({ turnId: message.turnId, pending: persisted() });
+        }
+      },
+    });
+    scope.pruneExpiredStructuredHeadsAndEmit = prune;
+    scope.emitReadyCodexTurns = loadWorkerFunction('emitReadyCodexTurns', scope);
+    loadWorkerFunction('codexBridgeAttach', scope)(join(dir, 'transcript.jsonl'), adoptMode ? 'split-live' : 'baseline-existing');
+    const mark = loadWorkerFunction('codexBridgeMarkPendingTurn', scope);
+    return { queue, prune, scope, notices, persisted, mark: (id: string) => mark('question ' + id, id) };
+  }
+
+  it('persists each expiry before notifying and restores no expired marks on a fresh baseline', () => {
+    const worker = attach();
+    worker.mark('om_T1');
+    worker.queue.confirmPendingTurn('om_T1', now);
+    now += 1_000;
+    worker.mark('om_T2');
+    worker.queue.confirmPendingTurn('om_T2', now);
+    expect(worker.persisted()).toEqual(['om_T1', 'om_T2']);
+    now += STRUCTURED_SUBMIT_START_GRACE_MS;
+    worker.prune('tick');
+    expect(worker.persisted()).toEqual(['om_T2']);
+    now += 1_000;
+    worker.prune('tick');
+    expect(worker.queue.peek()).toEqual([]);
+    expect(worker.persisted()).toEqual([]);
+    expect(worker.notices).toEqual([{ turnId: 'om_T1', pending: ['om_T2'] }, { turnId: 'om_T2', pending: [] }]);
+    const restarted = attach();
+    expect(restarted.queue.peek()).toEqual([]);
+    expect(restarted.prune('restart')).toBe(false);
+    expect(restarted.notices).toEqual([]);
+  });
+
+  it.each(['antigravity', 'codex'])('expires restored %s marks once, after reading the previous journal', cliId => {
+    const worker = attach(cliId);
+    worker.mark('om_prior');
+    expect(worker.persisted()).toEqual(['om_prior']);
+    now += 60_000;
+    const restored = attach(cliId);
+    restored.prune('first tick');
+    expect(restored.notices).toEqual([{ turnId: 'om_prior', pending: [] }]);
+    expect(restored.persisted()).toEqual([]);
+    const restarted = attach(cliId);
+    expect(restarted.queue.peek()).toEqual([]);
+    expect(restarted.notices).toEqual([]);
+  });
+
+  it('removes a failed submit even without a successor to emit', () => {
+    const worker = attach();
+    worker.mark('om_failed');
+    expect(worker.persisted()).toEqual(['om_failed']);
+    loadWorkerFunction('dropFailedBridgeMark', worker.scope)('om_failed');
+    expect(worker.persisted()).toEqual([]);
+    expect(attach().queue.peek()).toEqual([]);
+  });
+
+  it('retires an interrupted Doubao turn while busy and preserves the queued successor', () => {
+    const worker = attach('doubao');
+    worker.scope.isPromptReady = false;
+    worker.mark('om_stop');
+    worker.mark('om_next');
+    expect(worker.persisted()).toEqual(['om_stop', 'om_next']);
+    expect(loadWorkerFunction('retireDoubaoBridgeTurnOnInterrupt', worker.scope)('om_stop')).toBe(true);
+    expect(worker.persisted()).toEqual(['om_next']);
+  });
+
+  it('persists expiry even if successor replay is interrupted before the drain', () => {
+    const worker = attach();
+    worker.mark('om_old');
+    now += 60_000;
+    worker.mark('om_next');
+    worker.scope.emitReadyCodexTurns = () => { throw new Error('replay interrupted'); };
+    expect(() => worker.prune('tick')).toThrow('replay interrupted');
+    expect(attach().queue.peek().map(turn => turn.turnId)).toEqual(['om_next']);
+  });
+
+  it('checkpoints an empty drain after a queue-only removal', () => {
+    const worker = attach();
+    worker.mark('om_removed');
+    expect(worker.persisted()).toEqual(['om_removed']);
+    worker.queue.dropPendingTurn('om_removed');
+    worker.scope.emitReadyCodexTurns();
+    expect(worker.persisted()).toEqual([]);
+  });
+});
 
 describe('worker: live submit write versus pre-start expiry', () => {
   it('keeps the exact write alive through its quarantine handoff, then expires normally after release', () => {
