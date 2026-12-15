@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { handleSessionPromptInjectionBulkRoute, resolveSessionPromptScope } from '../src/dashboard/session-prompt-injection.js';
+import { handleSessionPromptInjectionBulkRoute, resolveSessionPromptScope, SessionPromptScopeError } from '../src/dashboard/session-prompt-injection.js';
 
 function fixture(body: unknown, allowed = true) {
   if (body && typeof body === 'object' && !Array.isArray(body) && ('agentId' in body || 'botId' in body)) {
@@ -69,5 +69,32 @@ describe('saved Bot and Agent prompt injection scope', () => {
   it('reads status using GET without changing mode', async () => {
     const f = fixture(undefined); await f.invoke('GET', '?botIds=one');
     expect(f.proxy).toHaveBeenCalledWith('one', '/api/session-prompt-injection', { method: 'GET' });
+  });
+});
+
+describe('resolveSessionPromptScope malformed confirmation snapshots', () => {
+  const bots = [{ larkAppId: 'one', promptInjection: 'none' as const }];
+  const agents = { version: 1 as const, agents: [{ id: 'agent', name: 'Agent', description: '', promptInjection: { mode: 'none' as const }, createdAt: 1, updatedAt: 1 }], links: { one: 'agent' } };
+  const expect400 = (body: Record<string, unknown>) => {
+    try {
+      resolveSessionPromptScope(body, bots, agents);
+      throw new Error('should have thrown');
+    } catch (error) {
+      expect(error).toBeInstanceOf(SessionPromptScopeError);
+      expect((error as SessionPromptScopeError).status).toBe(400);
+    }
+  };
+  it.each([
+    ['missing expected', { botId: 'one' }],
+    ['expected null', { botId: 'one', expected: null }],
+    ['expected array', { botId: 'one', expected: [] }],
+    ['invalid mode', { botId: 'one', expected: { mode: 'bogus', botIds: ['one'] } }],
+    ['botIds not an array', { botId: 'one', expected: { mode: 'none', botIds: 'one' } }],
+    ['empty botIds', { botId: 'one', expected: { mode: 'none', botIds: [] } }],
+    ['non-string id', { botId: 'one', expected: { mode: 'none', botIds: [1] } }],
+    ['duplicate ids', { botId: 'one', expected: { mode: 'none', botIds: ['one', 'one'] } }],
+  ])('rejects %s with HTTP 400', (_label, body) => expect400(body));
+  it('rejects more than 1000 confirmed ids with HTTP 400', () => {
+    expect400({ agentId: 'agent', expected: { mode: 'none', botIds: Array.from({ length: 1001 }, (_, i) => `b${i}`) } });
   });
 });
