@@ -9,7 +9,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
-  allocateOnlyLoopsbackPort,
+  allocateFreeLoopbackPort,
   FENCED_RUN_IPC_HEADROOM_PORTS,
   fencedRunEnv,
 } from '../scripts/fenced-run.js';
@@ -168,7 +168,7 @@ describe.skipIf(!bun)('fenced-run', () => {
   });
 });
 
-describe('allocateOnlyLoopsbackPort', () => {
+describe('allocateFreeLoopbackPort', () => {
   it('reserves enough room for the largest known bot index and the IPC probe span', () => {
     // The shared fleet that motivated this fix has bot indices 0 through 54.
     expect(FENCED_RUN_IPC_HEADROOM_PORTS).toBeGreaterThanOrEqual(54 + DEFAULT_PROBE_SPAN);
@@ -180,14 +180,14 @@ describe('allocateOnlyLoopsbackPort', () => {
       65_536 - FENCED_RUN_IPC_HEADROOM_PORTS, // One past the highest safe base.
       39_123,
     ];
-    const base = await allocateOnlyLoopsbackPort(async () => offered.shift() ?? 39_123);
+    const base = await allocateFreeLoopbackPort(async () => offered.shift() ?? 39_123);
     expect(base).toBe(39_123);
     expect(offered).toHaveLength(0);
     expect(base + FENCED_RUN_IPC_HEADROOM_PORTS).toBeLessThanOrEqual(65_535);
   });
 
   it('fails closed instead of returning a base without fleet headroom', async () => {
-    await expect(allocateOnlyLoopsbackPort(async () => 65_535)).rejects.toThrow(/headroom/);
+    await expect(allocateFreeLoopbackPort(async () => 65_535)).rejects.toThrow(/headroom/);
   });
 });
 
