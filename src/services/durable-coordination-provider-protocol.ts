@@ -437,9 +437,15 @@ export function validateDurableCoordinationProviderResult(
         && integer(outbox.delivered)
         && (outbox.oldestPendingAt === undefined || integer(outbox.oldestPendingAt))
         && (outbox.oldestAmbiguousAt === undefined || integer(outbox.oldestAmbiguousAt))
-        && (outbox.expiredReserved === undefined || integer(outbox.expiredReserved))
-        && (outbox.expiredAttempting === undefined || integer(outbox.expiredAttempting))
+        // The expired derivations are mandatory for this capability so an
+        // old-shape provider cannot be projected as a healthy zero.
+        && integer(outbox.expiredReserved)
+        && integer(outbox.expiredAttempting)
         && (outbox.oldestExpiredAttemptingAt === undefined || integer(outbox.oldestExpiredAttemptingAt))
+        // Expired counts are subsets of the raw state counts; an impossible
+        // shape must fail closed rather than fabricate a critical alert.
+        && outbox.expiredReserved <= outbox.reserved
+        && outbox.expiredAttempting <= outbox.attempting
         && !!controlOps
         && integer(controlOps.pending)
         && integer(controlOps.attempting)

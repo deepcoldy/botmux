@@ -372,6 +372,17 @@ describe('external durable coordination provider', () => {
     });
     await modern.close();
   });
+
+  it('rejects a queue-stats provider that advertises the capability but returns the old partial shape', async () => {
+    // Fail closed: missing mandatory expired derivations must not be projected
+    // as healthy zeros by the summary path.
+    const oldShape = await ExternalDurableCoordinationStore.connect(
+      providerCommand(['--read-queue-stats-capability', '--read-queue-stats-old-shape']),
+    );
+    expect(typeof oldShape.readCoordinationQueueStats).toBe('function');
+    await expect(oldShape.readCoordinationQueueStats!()).rejects.toThrow(/invalid readCoordinationQueueStats result/);
+    await oldShape.close();
+  });
 });
 
 describe('durable coordination runtime configuration', () => {

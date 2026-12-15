@@ -320,7 +320,7 @@ describe('durable coordination queue health observability', () => {
     const criticalSummary = buildClusterQueuesSummary({
       sampledAt: 500_000,
       inbox: { queued: 1, claimed: 0, expiredClaims: 0, completed: 0, oldestQueuedAt: 100_000 },
-      outbox: { pending: 0, reserved: 0, attempting: 0, ambiguous: 0, delivered: 0 },
+      outbox: { pending: 0, reserved: 0, attempting: 0, ambiguous: 0, delivered: 0, expiredReserved: 0, expiredAttempting: 0 },
       controlOperations: { pending: 0, attempting: 0, ambiguous: 0, completed: 0 },
     });
     expect(criticalSummary.alertLevel).toBe('critical');
@@ -339,6 +339,21 @@ describe('durable coordination queue health observability', () => {
     expect(evaluateClusterQueuesAlertLevel({
       inboxExpiredClaims: 0, outboxAmbiguous: 0, outboxExpiredAttempting: 0, outboxExpiredReserved: 0, controlAmbiguous: 0,
     })).toBe('ok');
+
+    // Critical threshold applies to ambiguous + expired-attempting SUM, so the
+    // severity does not jump when the reserve reaper reclassifies the same row.
+    expect(evaluateClusterQueuesAlertLevel({
+      inboxExpiredClaims: 0, outboxAmbiguous: CLUSTER_QUEUES_CRITICAL_OUTBOX_AMBIGUOUS - 1,
+      outboxExpiredAttempting: 1, controlAmbiguous: 0,
+    })).toBe('critical');
+    expect(evaluateClusterQueuesAlertLevel({
+      inboxExpiredClaims: 0, outboxAmbiguous: CLUSTER_QUEUES_CRITICAL_OUTBOX_AMBIGUOUS - 1,
+      outboxExpiredAttempting: 0, controlAmbiguous: 0,
+    })).toBe('warning');
+    expect(evaluateClusterQueuesAlertLevel({
+      inboxExpiredClaims: 0, outboxAmbiguous: CLUSTER_QUEUES_CRITICAL_OUTBOX_AMBIGUOUS,
+      outboxExpiredAttempting: 0, controlAmbiguous: 0,
+    })).toBe('critical');
   });
 
   it('degrades queues independently without breaking core sections or emitting fake zero Prometheus series', async () => {
@@ -395,7 +410,7 @@ describe('durable coordination queue health observability', () => {
     const validStats = {
       sampledAt: 100_000,
       inbox: { queued: 1, claimed: 2, expiredClaims: 0, completed: 5, oldestQueuedAt: 95_000 },
-      outbox: { pending: 1, reserved: 0, attempting: 0, ambiguous: 1, delivered: 10, oldestPendingAt: 99_000, oldestAmbiguousAt: 90_000, expiredReserved: 0, expiredAttempting: 1, oldestExpiredAttemptingAt: 88_000 },
+      outbox: { pending: 1, reserved: 0, attempting: 1, ambiguous: 1, delivered: 10, oldestPendingAt: 99_000, oldestAmbiguousAt: 90_000, expiredReserved: 0, expiredAttempting: 1, oldestExpiredAttemptingAt: 88_000 },
       controlOperations: { pending: 0, attempting: 0, ambiguous: 1, completed: 3, oldestAmbiguousAt: 85_000 },
     };
     expect(validateDurableCoordinationProviderResult('readCoordinationQueueStats', validStats as unknown as DurableJson)).toEqual(validStats);
@@ -412,6 +427,10 @@ describe('durable coordination queue health observability', () => {
       ['negative outbox.ambiguous', { ...validStats, outbox: { ...validStats.outbox, ambiguous: -1 } }],
       ['negative outbox.expiredAttempting', { ...validStats, outbox: { ...validStats.outbox, expiredAttempting: -1 } }],
       ['float outbox.expiredReserved', { ...validStats, outbox: { ...validStats.outbox, expiredReserved: 1.5 } }],
+      ['missing outbox.expiredReserved', { ...validStats, outbox: { ...validStats.outbox, expiredReserved: undefined } }],
+      ['missing outbox.expiredAttempting', { ...validStats, outbox: { ...validStats.outbox, expiredAttempting: undefined } }],
+      ['expiredReserved exceeds reserved', { ...validStats, outbox: { ...validStats.outbox, reserved: 0, expiredReserved: 1 } }],
+      ['expiredAttempting exceeds attempting', { ...validStats, outbox: { ...validStats.outbox, attempting: 0, expiredAttempting: 1 } }],
       ['invalid outbox.oldestExpiredAttemptingAt', { ...validStats, outbox: { ...validStats.outbox, oldestExpiredAttemptingAt: '88000' } }],
       ['invalid outbox.oldestPendingAt', { ...validStats, outbox: { ...validStats.outbox, oldestPendingAt: -5 } }],
       ['invalid outbox.oldestAmbiguousAt', { ...validStats, outbox: { ...validStats.outbox, oldestAmbiguousAt: '90000' } }],
@@ -546,6 +565,52 @@ describe('durable coordination queue health observability', () => {
     expect(next).toBeUndefined();
     const reaped = await store.readCoordinationQueueStats();
     expect(reaped.outbox).toMatchObject({ attempting: 0, ambiguous: 1, expiredAttempting: 0 });
+    await store.close();
+  });
+
+  it('keeps critical severity stable across the reaper for a mixed ambiguous/expired set', async () => {
+    // 9 already-ambiguous rows + 1 lease-expired attempting row = 10 unresolved.
+    // The reaper only reclassifies the same row; the alert level must not jump.
+    let now = 1_000_000;
+    const store = createStore(() => now);
+    const seedAmbiguous = async (i: number) => {
+      const sessionKey = `s-amb-${i}`;
+      const lease = await store.acquireSessionLease({ sessionKey, ownerId: 'owner-1', leaseDurationMs: 60_000 });
+      if (lease.kind !== 'acquired') throw new Error('expected lease');
+      await store.enqueueOutbox({
+        lease: lease.lease,
+        message: { messageId: `m-amb-${i}`, sessionKey, payload: {}, visibleAt: 1_000_000, createdAt: 1_000_000 },
+      });
+      const reservation = await store.reserveNextOutbox({ workerId: 'w', leaseDurationMs: 60_000 });
+      const begin = await store.beginOutboxAttempt({ reservation: reservation! });
+      if (begin.kind !== 'applied') throw new Error('begin failed');
+      await store.markOutboxAmbiguous({ attempt: begin.attempt, error: 'timeout' });
+    };
+    for (let i = 0; i < 9; i += 1) await seedAmbiguous(i);
+
+    // One expired attempting row on its own session.
+    const attLease = await store.acquireSessionLease({ sessionKey: 's-att', ownerId: 'owner-1', leaseDurationMs: 60_000 });
+    if (attLease.kind !== 'acquired') throw new Error('expected lease');
+    await store.enqueueOutbox({
+      lease: attLease.lease,
+      message: { messageId: 'm-att', sessionKey: 's-att', payload: {}, visibleAt: 1_000_000, createdAt: 1_000_000 },
+    });
+    const attRes = await store.reserveNextOutbox({ workerId: 'w', leaseDurationMs: 1_000 });
+    const attBegin = await store.beginOutboxAttempt({ reservation: attRes! });
+    if (attBegin.kind !== 'applied') throw new Error('begin att failed');
+
+    now = 1_400_000;
+    const before = await store.readCoordinationQueueStats();
+    expect(before.outbox).toMatchObject({ ambiguous: 9, attempting: 1, expiredAttempting: 1 });
+    const beforeSummary = buildClusterQueuesSummary(before);
+    expect(beforeSummary.alertLevel).toBe('critical');
+
+    // One reserve runs the reaper across all expired attempting rows.
+    await store.reserveNextOutbox({ workerId: 'w2', leaseDurationMs: 1_000 });
+    const after = await store.readCoordinationQueueStats();
+    expect(after.outbox).toMatchObject({ ambiguous: 10, attempting: 0, expiredAttempting: 0 });
+    const afterSummary = buildClusterQueuesSummary(after);
+    expect(afterSummary.alertLevel).toBe('critical');
     await store.close();
   });
 

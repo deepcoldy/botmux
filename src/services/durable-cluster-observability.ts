@@ -1336,9 +1336,12 @@ export function evaluateClusterQueuesAlertLevel(input: {
   controlAmbiguous: number;
 }): ClusterQueuesAlertLevel {
   const outboxExpiredAttempting = input.outboxExpiredAttempting ?? 0;
+  // Expired `attempting` rows are the same unresolved delivery risk as
+  // `ambiguous`; the reserve reaper only reclassifies the same row, so the
+  // critical threshold must apply to their sum and not jump at reaper time.
+  const outboxUnresolvedAmbiguous = input.outboxAmbiguous + outboxExpiredAttempting;
   if (
-    input.outboxAmbiguous >= CLUSTER_QUEUES_CRITICAL_OUTBOX_AMBIGUOUS
-    || outboxExpiredAttempting >= CLUSTER_QUEUES_CRITICAL_OUTBOX_AMBIGUOUS
+    outboxUnresolvedAmbiguous >= CLUSTER_QUEUES_CRITICAL_OUTBOX_AMBIGUOUS
     || input.controlAmbiguous >= CLUSTER_QUEUES_CRITICAL_CONTROL_AMBIGUOUS
     || (input.inboxOldestQueuedAgeMs ?? 0) >= CLUSTER_QUEUES_CRITICAL_LAG_MS
     || (input.outboxOldestPendingAgeMs ?? 0) >= CLUSTER_QUEUES_CRITICAL_LAG_MS
@@ -1346,8 +1349,7 @@ export function evaluateClusterQueuesAlertLevel(input: {
     return 'critical';
   }
   if (
-    input.outboxAmbiguous > 0
-    || outboxExpiredAttempting > 0
+    outboxUnresolvedAmbiguous > 0
     || (input.outboxExpiredReserved ?? 0) > 0
     || input.controlAmbiguous > 0
     || input.inboxExpiredClaims > 0
@@ -1398,8 +1400,8 @@ export function buildClusterQueuesSummary(
       attempting: stats.outbox.attempting,
       ambiguous: stats.outbox.ambiguous,
       delivered: stats.outbox.delivered,
-      expiredReserved: stats.outbox.expiredReserved ?? 0,
-      expiredAttempting: stats.outbox.expiredAttempting ?? 0,
+      expiredReserved: stats.outbox.expiredReserved,
+      expiredAttempting: stats.outbox.expiredAttempting,
       ...(stats.outbox.oldestPendingAt !== undefined
         ? { oldestPendingAt: stats.outbox.oldestPendingAt, oldestPendingAgeMs: outboxOldestPendingAgeMs }
         : {}),

@@ -13,6 +13,7 @@ const deleteSessionCapability = process.argv.includes('--delete-session-capabili
 const deleteAuxiliaryCapability = process.argv.includes('--delete-auxiliary-capability');
 const readInboxStatusCapability = process.argv.includes('--read-inbox-status-capability');
 const readQueueStatsCapability = process.argv.includes('--read-queue-stats-capability');
+const readQueueStatsOldShape = process.argv.includes('--read-queue-stats-old-shape');
 const storeTimeCapability = process.argv.includes('--store-time-capability');
 const atomicControlCapability = process.argv.includes('--atomic-control-capability');
 const emitStderr = process.argv.includes('--emit-stderr');
@@ -154,13 +155,16 @@ lines.on('line', line => {
     return;
   }
   if (request.method === 'readCoordinationQueueStats') {
+    const outbox = readQueueStatsOldShape
+      ? { pending: 1, reserved: 0, attempting: 1, ambiguous: 1, delivered: 20, oldestPendingAt: 98_000, oldestAmbiguousAt: 90_000 }
+      : { pending: 1, reserved: 0, attempting: 1, ambiguous: 1, delivered: 20, oldestPendingAt: 98_000, oldestAmbiguousAt: 90_000, expiredReserved: 0, expiredAttempting: 0 };
     send({
       ...base,
       type: 'result',
       result: {
         sampledAt: 100_000,
         inbox: { queued: 2, claimed: 1, expiredClaims: 0, completed: 10, oldestQueuedAt: 95_000 },
-        outbox: { pending: 1, reserved: 0, attempting: 1, ambiguous: 1, delivered: 20, oldestPendingAt: 98_000, oldestAmbiguousAt: 90_000, expiredReserved: 0, expiredAttempting: 0 },
+        outbox,
         controlOperations: { pending: 0, attempting: 0, ambiguous: 0, completed: 5 },
       },
     });
