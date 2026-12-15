@@ -124,6 +124,20 @@ describe('GET /api/cli-options/models — 200 响应 shape', () => {
     expect(body.models).toContain('opencode-live');
   });
 
+  it('Oh My Pi exposes its authenticated native catalog as model picker options', async () => {
+    const body = await buildModelChoicesResponse('oh-my-pi', {
+      now: () => 1_700_000_000_003,
+      adapterFactory: () => ({
+        detectModels: async () => ['openai/gpt-6.1-sol', 'anthropic/claude-opus-5'],
+      } as any),
+    });
+    expect(body).toEqual({
+      models: ['openai/gpt-6.1-sol', 'anthropic/claude-opus-5'],
+      source: 'live',
+      detectedAt: 1_700_000_000_003,
+    });
+  });
+
   it('未知 key 的响应构造也是 fail-soft（空 models + static），400 由路由在更外层拦截', async () => {
     // 注意：真实路由先经 isKnownSelectionKey 拦截返回 400，不会走到这里；
     // 这里验证 helper 自身对未知 key 不抛异常。

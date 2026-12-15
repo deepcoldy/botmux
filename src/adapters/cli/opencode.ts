@@ -1,4 +1,5 @@
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { openDatabaseSyncNow } from '../../services/sqlite-compat.js';
 import { resolveCommand } from './registry.js';
@@ -72,6 +73,15 @@ export function isOpenCodeSessionId(value: string | undefined): value is string 
 
 function normaliseText(text: string): string {
   return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
+// Prompt-only discovery needs a per-spawn capability, not just user text: a
+// delayed previous CLI generation can write the same <session_id> + user body.
+// The marker is appended to argv by this adapter and is never copied into a
+// deferred/queued prompt (resolveInitialPromptDelivery returns the original).
+const OPENCODE_OPENING_ATTEMPT_RE = /<botmux_opening_attempt>[0-9a-f]{32}<\/botmux_opening_attempt>$/;
+function createOpenCodeOpeningAttemptPrompt(initialPrompt: string): string {
+  return `${initialPrompt}\n\n<botmux_opening_attempt>${randomBytes(16).toString('hex')}</botmux_opening_attempt>`;
 }
 
 function textMatches(actual: string, expected: string): boolean {
@@ -172,6 +182,41 @@ function detectNewSubmit(
     }
     return { found: false };
   }, dbPath) ?? { found: false, unreadable: true };
+}
+
+// Unlike a submit recheck, --prompt starts a new root session. Require both
+// this worker's logical session and this physical spawn's unique attempt marker;
+// otherwise a same-text session from an earlier generation is indistinguishable
+// until after an incorrect first-attach-wins binding has already happened.
+export function findOpenCodeOpeningSession(
+  baseline: number,
+  content: string,
+  workingDir: string,
+  botmuxSessionId: string,
+): string | undefined {
+  const prompt = normaliseText(content);
+  const sessionMarker = `<session_id>${botmuxSessionId}</session_id>`;
+  if (!prompt.split('\n').includes(sessionMarker) || !OPENCODE_OPENING_ATTEMPT_RE.test(prompt)) return undefined;
+  return withDb(db => {
+    const rows = db.prepare(`
+      SELECT s.id AS sid, json_extract(p.data, '$.text') AS text
+      FROM session s JOIN part p ON p.session_id = s.id
+      WHERE s.time_created > ? AND s.parent_id IS NULL AND s.directory IN (?, ?)
+        AND p.message_id = (
+          SELECT m.id FROM message m WHERE m.session_id = s.id
+            AND json_extract(m.data, '$.role') = 'user' ORDER BY m.id LIMIT 1
+        )
+        AND json_extract(p.data, '$.type') = 'text'
+    `).all(baseline, workingDir, realpathSync(workingDir)) as { sid: string; text: string }[];
+    const matches = rows.filter(row => {
+      const text = normaliseText(row.text);
+      return text === prompt || (text.startsWith('[Directory Context: ') && text.endsWith('\n' + prompt));
+    });
+    // Count distinct sessions, not rows: one opening user message can carry
+    // several matching text parts, which must not look like two candidates.
+    const sids = new Set(matches.map(row => row.sid));
+    return sids.size === 1 ? [...sids][0] : undefined;
+  }) ?? undefined;
 }
 
 /** 提交验证轮询（writeInput 共用实现，opencode2 复用）：基线已由调用方采样，
@@ -594,6 +639,11 @@ export function createOpenCodeLikeAdapter(pathOverride: string | undefined, runt
 
     launchNotice: () => launchNotice,
     launchResolution: () => launchResolution,
+    ...(runtime.id === 'opencode' ? {
+      prepareInitialPromptArg({ initialPrompt }: { initialPrompt: string }) {
+        return { initialPrompt: createOpenCodeOpeningAttemptPrompt(initialPrompt) };
+      },
+    } : {}),
     buildArgs({ sessionId, resume, resumeSessionId, initialPrompt, model, disableCliBypass, cliVersion }) {
       launchNotice = undefined;
       launchResolution = undefined;

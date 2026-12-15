@@ -115,6 +115,7 @@ import {
   fetchGlobalProviderRecovery,
   fetchGlobalExecutionConcurrency,
   fetchDetectedModels,
+  modelCatalogBotIdForSelection,
   liveCodexReasoningEfforts,
   fetchDshProfiles,
   createDshProfile,
@@ -905,6 +906,7 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     taskProgressMinSteps: body.taskProgressMinSteps,
     botToBotSerialInput: body.botToBotSerialInput,
     cotEnabled: body.cotEnabled,
+    cotShowThinking: body.cotShowThinking,
     replyCardShowTools: body.replyCardShowTools,
     replyCardNativeCot: body.replyCardNativeCot,
     senderTag: body.senderTag,
@@ -5221,6 +5223,10 @@ export function BotAgentSection(props: {
   const availabilityStatus = useCliAvailability(cliKey, option, isWecomSource(bot)?undefined:bot.larkAppId, cliAvailabilityRevision(bot),undefined,isWecomSource(bot)&&bot.providerBotId?{provider:'wecom',id:bot.providerBotId}:undefined);
   const suggestions = modelSuggestionsForOption(option, cliState);
   const modelDisabledByCli = option?.gateway === 'ttadk' && option.acceptsModel === false;
+  const persistedCliKey = agentSelectionKey(bot, props.sessionFallback);
+  const modelCatalogBotId = isWecomSource(bot)
+    ? undefined
+    : modelCatalogBotIdForSelection(cliKey, persistedCliKey, bot.larkAppId);
   // live 探测当前支持模型选择的 CLI。
   const [detectedModels, setDetectedModels] = useState<Awaited<ReturnType<typeof fetchDetectedModels>>>(null);
   const [detectingModels, setDetectingModels] = useState(false);
@@ -5269,7 +5275,7 @@ export function BotAgentSection(props: {
     setModelCatalogSettled(false);
     const currentGeneration = generation;
     const cancel = afterNextPaint(() => {
-      void fetchDetectedModels(cliKey, isWecomSource(bot)?undefined:bot.larkAppId,isWecomSource(bot)&&bot.providerBotId?{provider:'wecom',id:bot.providerBotId}:undefined)
+      void fetchDetectedModels(cliKey, modelCatalogBotId,isWecomSource(bot)&&bot.providerBotId?{provider:'wecom',id:bot.providerBotId}:undefined)
         .then(result => {
           if (stale || catalogGenerationRef.current !== currentGeneration) return;
           setDetectedModels(result);
@@ -5294,7 +5300,7 @@ export function BotAgentSection(props: {
     return () => { stale = true; cancel(); };
     // Runtime/path/env-policy/env edits save into the bot row first. A new row
     // identity is the probe revision; env values themselves stay write-only.
-  }, [cliKey, bot, customLauncherMode, modelDisabledByCli]);
+  }, [cliKey, bot, customLauncherMode, modelDisabledByCli, modelCatalogBotId]);
   // Fetch DSH profile list when dsh is selected.
   useEffect(() => {
     if (cliKey !== 'dsh') return;
@@ -10723,6 +10729,7 @@ export function CardBehaviorSection(props: {
   const [taskProgressChoice, setTaskProgressChoice] = useState<'inherit' | 'on' | 'off'>(() => toTaskProgressChoice(bot.taskProgressInCard));
   const [taskProgressMinStepsChoice, setTaskProgressMinStepsChoice] = useState<string>(() => toMinStepsChoice(bot.taskProgressMinSteps));
   const [cotEnabled, setCotEnabled] = useState(bot.cotEnabled !== false);
+  const [cotShowThinking, setCotShowThinking] = useState(bot.cotShowThinking !== false);
   const [showTools, setShowTools] = useState(bot.replyCardShowTools !== false);
   const [nativeCot, setNativeCot] = useState(bot.replyCardNativeCot === true);
   const [status, setStatus] = useState<StatusMessage>(null);
@@ -10753,9 +10760,10 @@ export function CardBehaviorSection(props: {
     setTaskProgressChoice(toTaskProgressChoice(bot.taskProgressInCard));
     setTaskProgressMinStepsChoice(toMinStepsChoice(bot.taskProgressMinSteps));
     setCotEnabled(bot.cotEnabled !== false);
+    setCotShowThinking(bot.cotShowThinking !== false);
     setShowTools(bot.replyCardShowTools !== false);
     setNativeCot(bot.replyCardNativeCot === true);
-  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
+  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
 
   async function savePatch(patch: CardPrefPatch, key: string, rollback?: () => void): Promise<void> {
     if (props.saveCardVisibility && CARD_VISIBILITY_FIELDS.some(field => Object.hasOwn(patch, field))) {
@@ -11021,6 +11029,19 @@ export function CardBehaviorSection(props: {
               const previous = cotEnabled;
               setCotEnabled(checked);
               void savePatch({ cotEnabled: checked }, 'cot', () => setCotEnabled(previous));
+            }}
+          />
+          <ToggleRow
+            checked={cotShowThinking}
+            disabled={busy !== null}
+            supported={supports('cotShowThinking')} dataAction="toggle-cot-show-thinking"
+            title={tr('botDefaults.cotShowThinking')}
+            description={tr('botDefaults.cotShowThinkingDescription')}
+            help={tr('botDefaults.cotShowThinkingHelp')}
+            onChange={checked => {
+              const previous = cotShowThinking;
+              setCotShowThinking(checked);
+              void savePatch({ cotShowThinking: checked }, 'cot-show-thinking', () => setCotShowThinking(previous));
             }}
           />
           <ToggleRow

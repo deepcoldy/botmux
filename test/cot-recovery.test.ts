@@ -527,4 +527,90 @@ describe.each(['antigravity', 'codex'])('surviving %s thinking stream', cliId =>
     update(ds, 'before'); await flush(); await settleCotMessageForShutdown(ds);
     expect(entities.get('cot1')!.status).toBe('error');
   });
+
+  it('preserves text parentMessageId and closed reasoning span across daemon restart', async () => {
+    const before = makeDs();
+    handleCotThinkingUpdate(before, {
+      type: 'thinking_update',
+      turnId: 'om_turn',
+      entries: [
+        { kind: 'thinking', text: '先查一下' },
+        { kind: 'text', text: '准备执行测试' },
+      ],
+    });
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'TEXT_MESSAGE_START') === true);
+    await settleCotMessageForShutdown(before);
+    expect(entities.get('cot1')!.status).toBe('open');
+
+    // Simulate a fresh DaemonSession after daemon restart resuming the marker.
+    const after = makeDs();
+    handleCotThinkingUpdate(after, {
+      type: 'thinking_update',
+      turnId: 'om_turn',
+      entries: [
+        { kind: 'tool_call', id: 'tc_after', name: 'Bash', args: '{"command":"bun test"}' },
+      ],
+    });
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'TOOL_CALL_START') === true);
+    finalizeCotMessage(after, 'om_turn', 'completed');
+    await settled(() => entities.get('cot1')?.status === 'done');
+
+    const events = entities.get('cot1')!.events;
+    const textStart = events.find(e => e.type === 'TEXT_MESSAGE_START')!;
+    const toolStart = events.find(e => e.type === 'TOOL_CALL_START')!;
+    expect(toolStart.content.parentMessageId).toBe(textStart.content.messageId);
+    // REASONING_START and REASONING_END must stay balanced across restart.
+    const reasoningStarts = events.filter(e => e.type === 'REASONING_START');
+    const reasoningEnds = events.filter(e => e.type === 'REASONING_END');
+    expect(reasoningStarts).toHaveLength(1);
+    expect(reasoningEnds).toHaveLength(1);
+    expect(events.at(-1)?.type).toBe('RUN_FINISHED');
+  });
+
+  it('recovers legacy v2 markers missing reasoningOpenId and emits balanced REASONING_START/END on orphan sweep with closed reasoning span', async () => {
+    const { writeFileSync } = await import('node:fs');
+    const orphanDir = join(dataDir, 'cot-orphans');
+    mkdirSync(orphanDir, { recursive: true });
+    // 1. Legacy v2 marker (pre-change) with prologueStarted: true and no reasoningOpenId field:
+    entities.set('cot_legacy', { status: 'open', events: [] });
+    writeFileSync(join(orphanDir, 'cot_legacy.json'), JSON.stringify({
+      version: 2,
+      larkAppId: 'app1',
+      cotId: 'cot_legacy',
+      messageId: 'om_cot_legacy',
+      sessionId: 'session1',
+      chatId: 'oc_chat',
+      turnId: 'om_turn',
+      turnKey: 'om_turn|',
+      nextNodeIndex: 2,
+      resumable: true,
+      nativeSessionId: 'native1',
+      targetKey: JSON.stringify(['bmx-session1', '']),
+      prologueStarted: true,
+      lastReasoningId: 'reasoning-om_turn-1',
+    }));
+    const ds = makeDs();
+    expect(resumeCotMessage(ds, { turnId: 'om_turn' })).toBe(true);
+    finalizeCotMessage(ds, 'om_turn', 'completed');
+    await settled(() => entities.get('cot_legacy')?.status === 'done');
+    expect(entities.get('cot_legacy')!.events.map(e => e.type)).toEqual(['REASONING_END', 'RUN_FINISHED']);
+
+    // 2. Orphan marker with reasoningOpenId: null (e.g. cotShowThinking: false or last entry was text):
+    // sweepOrphanCotMessages must wrap interruptedNoticeEvents in REASONING_START / REASONING_END.
+    entities.set('cot_closed_span', { status: 'open', events: [] });
+    writeFileSync(join(orphanDir, 'cot_closed_span.json'), JSON.stringify({
+      version: 2,
+      larkAppId: 'app1',
+      cotId: 'cot_closed_span',
+      messageId: 'om_cot_closed_span',
+      prologueStarted: true,
+      reasoningOpenId: null,
+    }));
+    await sweepOrphanCotMessages('app1');
+    expect(entities.get('cot_closed_span')!.status).toBe('error');
+    const types = entities.get('cot_closed_span')!.events.map(e => e.type);
+    expect(types[0]).toBe('REASONING_START');
+    expect(types.at(-1)).toBe('REASONING_END');
+    expect(types).toContain('REASONING_MESSAGE_CONTENT');
+  });
 });

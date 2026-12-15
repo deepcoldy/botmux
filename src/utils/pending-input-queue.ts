@@ -422,27 +422,31 @@ export interface SpawnEffectiveInitialPrompt<TCodexAppInput = unknown> {
   effectiveInitialPrompt: string;
   effectivePromptCodexAppInput?: TCodexAppInput;
   effectiveInitialSkillCatalogFingerprint?: string;
+  effectiveInitialWikiIndexFingerprint?: string;
 }
 
 /** Resolve the authoritative opening-turn prompt, structured input, and
- * embedded skill-catalog fingerprint consumed by the worker `init` handler
- * after `spawnCli` completes. Prefers the explicit `spawnCli` return value,
- * then the module-level last-spawn state, falling back to the incoming `init`
- * payload only when neither was produced (e.g. legacy test stubs). */
+ * embedded skill-catalog/wiki-index fingerprints consumed by the worker `init`
+ * handler after `spawnCli` completes. Prefers the explicit `spawnCli` return
+ * value, then the module-level last-spawn state, falling back to the incoming
+ * `init` payload only when neither was produced (e.g. legacy test stubs). */
 export function resolveInitEffectivePrompt<TCodexAppInput = unknown>(opts: {
   spawnResult?: SpawnEffectiveInitialPrompt<TCodexAppInput>;
   lastSpawnEffectiveInitialPrompt?: string;
   lastSpawnEffectivePromptCodexAppInput?: TCodexAppInput;
   lastSpawnInitialSkillCatalogFingerprint?: string;
+  lastSpawnInitialWikiIndexFingerprint?: string;
   fallbackPrompt: string;
   fallbackPromptCodexAppInput?: TCodexAppInput;
   fallbackPendingSkillCatalogFingerprint?: string;
+  fallbackPendingWikiIndexFingerprint?: string;
 }): SpawnEffectiveInitialPrompt<TCodexAppInput> {
   if (opts.spawnResult) {
     return {
       effectiveInitialPrompt: opts.spawnResult.effectiveInitialPrompt,
       effectivePromptCodexAppInput: opts.spawnResult.effectivePromptCodexAppInput,
       effectiveInitialSkillCatalogFingerprint: opts.spawnResult.effectiveInitialSkillCatalogFingerprint,
+      effectiveInitialWikiIndexFingerprint: opts.spawnResult.effectiveInitialWikiIndexFingerprint,
     };
   }
   return {
@@ -450,6 +454,8 @@ export function resolveInitEffectivePrompt<TCodexAppInput = unknown>(opts: {
     effectivePromptCodexAppInput: opts.lastSpawnEffectivePromptCodexAppInput ?? opts.fallbackPromptCodexAppInput,
     effectiveInitialSkillCatalogFingerprint: opts.lastSpawnInitialSkillCatalogFingerprint
       ?? opts.fallbackPendingSkillCatalogFingerprint,
+    effectiveInitialWikiIndexFingerprint: opts.lastSpawnInitialWikiIndexFingerprint
+      ?? opts.fallbackPendingWikiIndexFingerprint,
   };
 }
 

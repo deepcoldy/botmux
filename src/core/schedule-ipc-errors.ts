@@ -70,6 +70,8 @@ const SCHEDULE_IPC_ERROR_TEXT: Record<string, string> = {
     '顶层执行的定时任务不能再指定话题根消息。定时任务未创建。',
   schedule_talker_operator_denied:
     '发起人当前不能在目标群对话或已不是群成员，不能创建定时任务。定时任务未创建。',
+  schedule_talker_manage_denied:
+    '发起人当前不能在目标群对话或已不是群成员，不能管理这个定时任务；如需继续管理，请先恢复在该群的对话权限或重新入群。',
   schedule_talker_task_limit:
     '你在本 bot 的定时任务已达上限（启用或暂停中的都算）；请先删除不再需要的任务。定时任务未创建。',
   schedule_assistant_owner_only:

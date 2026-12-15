@@ -74,6 +74,7 @@ import { isLocale, setBotLookup, type Locale } from './i18n/index.js';
 import { HIDE_LOCAL_ADDRESSES_ENV, setHideLocalAddressesResolver } from './im/lark/local-address-switch.js';
 import type { VoiceConfig } from './services/voice/types.js';
 import { parseVolcengineConfig } from './services/voice/volcengine-config.js';
+import { normalizeTraceFollowup, type TraceFollowupSettings } from './core/oncall-trace-followup.js';
 import { normalizeGroupIdleClose, type GroupIdleCloseSettings } from './core/group-idle-close.js';
 import { normalizeIdleSpinSuspendConfig } from './core/idle-spin-config.js';
 import { normalizeGroupSerialInput } from './core/group-serial-input.js';
@@ -107,6 +108,7 @@ import {
 } from './im/lark/hosted/transport-config.js';
 import { syncHostedOAuthTransport, __testOnly_resetHostedOAuthClient } from './im/lark/hosted/hosted-oauth-client.js';
 import type { BotSkillPolicy, SkillSelector } from './core/skills/types.js';
+import { normalizeCompiledWikiConfig, type CompiledWikiConfig } from './core/wiki/index.js';
 import { normalizeStartupCommandList } from './core/startup-commands.js';
 import { DAEMON_COMMANDS, SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
 import { droppedReservedPerBotEnvKeys, sanitizePerBotEnv } from './core/per-bot-env.js';
@@ -1398,6 +1400,8 @@ export interface BotDefaultOncall {
   traceDir?: string;
   traceRetentionDays?: number;
   traceBytedcli?: true;
+  traceThreadFollowup?: TraceFollowupSettings;
+  traceChatFollowup?: TraceFollowupSettings;
 }
 
 export interface SubstituteTarget {
@@ -2512,6 +2516,11 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   skills?: BotSkillPolicy;
   /**
+   * Optional per-bot Compiled Wiki configuration (L1 index pointer + read-only
+   * sandbox root). Missing inherits machine-wide `compiledWiki` in config.json.
+   */
+  compiledWiki?: CompiledWikiConfig;
+  /**
    * Custom footer brand label for cards this bot sends. Three states:
    *   • `undefined` (unset)  → default `[botmux](github)` link
    *   • `''` (empty)         → brand suppressed (footer shows only 发送给 if any)
@@ -2618,6 +2627,10 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * {@link noCotChats} (`/cot off`).
   */
   cotEnabled?: boolean;
+  /** Whether CoT messages and unified reply card activity include internal
+   *  `thinking` blocks. Default ON (absent/undefined = show); explicit false
+   *  hides `thinking` while keeping mid-turn `text` narration and tool calls. */
+  cotShowThinking?: boolean;
   /** Legacy tool-output preference; false still suppresses result bodies. */
   thinkingCardToolResult?: boolean;
   /** Show tool-call nodes in unified reply cards. Default on; false keeps thinking text. */
@@ -5007,9 +5020,13 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         : 0;
       const traceDir = typeof rawDefault.traceDir === 'string' ? rawDefault.traceDir.trim() : '';
       const days = rawDefault.traceRetentionDays;
+      const traceThreadFollowup = normalizeTraceFollowup(rawDefault.traceThreadFollowup);
+      const traceChatFollowup = normalizeTraceFollowup(rawDefault.traceChatFollowup);
       defaultOncall = {
         enabled: enabled && !!workingDir, workingDir, since, ...(traceDir ? { traceDir } : {}),
         ...(traceDir && [7, 30, 90].includes(days) ? { traceRetentionDays: days } : {}),
+        ...(traceThreadFollowup ? { traceThreadFollowup } : {}),
+        ...(traceChatFollowup ? { traceChatFollowup } : {}),
         ...(rawDefault.traceBytedcli === true ? { traceBytedcli: true } : {}),
       };
     }
@@ -5230,6 +5247,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     }
 
     const skills = readBotSkillPolicy(entry.skills);
+    const compiledWiki = normalizeCompiledWikiConfig(entry.compiledWiki);
     // Presence is semantic for plugins: [] is an exact "none" override, while
     // an absent field inherits the machine defaults.
     const plugins = Array.isArray(entry.plugins)
@@ -5712,6 +5730,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       pluginRuntime: pluginRuntime && Object.keys(pluginRuntime).length > 0 ? pluginRuntime : undefined,
       envPolicy,
       skills,
+      compiledWiki,
       plugins,
       turnResults: entry.turnResults && typeof entry.turnResults === 'object' && entry.turnResults.enabled === true
         ? { enabled: true } : undefined,
@@ -5754,6 +5773,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       pinStreamingCard: entry.pinStreamingCard === true || undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
       cotEnabled: normalizeCotEnabled(entry) ? undefined : false,
+      cotShowThinking: entry.cotShowThinking === false ? false : undefined,
       // Default ON, same convention as cotEnabled: an absent key means the
       // <sender> tag is injected, so existing prompts are unchanged.
       senderTag: entry.senderTag === false ? false : undefined,

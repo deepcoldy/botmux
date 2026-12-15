@@ -147,6 +147,16 @@ describe('dashboard bot payload helpers', () => {
       .toMatchObject({ replyCardMode: 'legacy', disableStreamingCard: false });
   });
 
+  it('shows cotShowThinking as on unless explicitly false and preserves explicit false in offline sparse recovery', () => {
+    expect(botDefaultsPayload({ larkAppId: 'app' }, {}).cotShowThinking).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { cotShowThinking: true }).cotShowThinking).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { cotShowThinking: false }).cotShowThinking).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { cotShowThinking: 'false' as unknown as boolean }).cotShowThinking).toBe(true);
+    expect(sparseOverridesFromRawBotConfig({ cotShowThinking: false }).cotShowThinking).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, sparseOverridesFromRawBotConfig({ cotShowThinking: false })).cotShowThinking).toBe(false);
+    expect(sparseOverridesFromRawBotConfig({}).cotShowThinking).toBeUndefined();
+  });
+
   it('shows unified-card tool visibility as on unless the raw config explicitly hides it', () => {
     expect(botDefaultsPayload({ larkAppId: 'app' }, {}).replyCardShowTools).toBe(true);
     expect(botDefaultsPayload({ larkAppId: 'app' }, { replyCardShowTools: true }).replyCardShowTools).toBe(true);
@@ -179,7 +189,7 @@ describe('dashboard bot payload helpers', () => {
       'usageDisplay', 'showUsageQuota', 'usageSupported',
       'disableStreamingCard', 'hiddenStreamingCardButtons', 'pinStreamingCard', 'silentTurnReactions',
       'codexAppCleanInput', 'codexBrowser', 'codexBrowserAutoApproveOrigins', 'writableTerminalLinkInCard', 'goalStatusCard', 'followUpReply', 'foldBackgroundUpdates', 'privateCard',
-      'cotEnabled', 'replyCardShowTools', 'senderTag', 'senderTagHideEmail', 'overloadAlert', 'botToBotSameDir', 'autoInviteOwnerOnGroupAdd', 'quotaFallbackBot',
+      'cotEnabled', 'cotShowThinking', 'replyCardShowTools', 'senderTag', 'senderTagHideEmail', 'overloadAlert', 'botToBotSameDir', 'autoInviteOwnerOnGroupAdd', 'quotaFallbackBot',
       'autoStartOnGroupJoin', 'autoStartOnGroupJoinPrompt', 'autoStartOnGroupJoinSeed', 'autoStartOnGroupJoinSeedDefault',
       'groupJoinCommandEnabled', 'groupJoinCommand',
       'autoStartOnNewTopic',

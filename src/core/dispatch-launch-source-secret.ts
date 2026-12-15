@@ -14,3 +14,29 @@ export function dispatchLaunchSourceSecret(
   const key = use === 'sign' ? loadOrCreateSigningKey(path) : readSigningKey(path);
   return key?.toString('base64url');
 }
+
+type DispatchSourceConfig = Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'larkTransport'>;
+
+export function resolveCliDispatchSourceCredential(
+  dataDir: string,
+  source: DispatchSourceConfig | undefined,
+  startTopic: boolean,
+): string | undefined {
+  return startTopic || source?.larkTransport?.mode !== 'hosted'
+    ? dispatchLaunchSourceSecret(dataDir, source, 'sign')
+    : undefined;
+}
+
+export function createDaemonDispatchSourceCredentialResolver(
+  dataDir: string,
+  loadBotConfigs: () => readonly (DispatchSourceConfig & { apiOnly?: boolean })[],
+): (sourceLarkAppId: string) => string | undefined {
+  return sourceLarkAppId => {
+    try {
+      const source = loadBotConfigs().find(cfg => cfg.larkAppId === sourceLarkAppId && cfg.apiOnly !== true);
+      return dispatchLaunchSourceSecret(dataDir, source, 'verify');
+    } catch {
+      return undefined;
+    }
+  };
+}

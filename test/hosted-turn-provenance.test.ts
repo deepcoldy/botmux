@@ -7,6 +7,7 @@ import {
   type HostedTurnSourceBinding,
   type HostedTurnSourceCapture,
 } from '../src/core/hosted-turn-provenance.js';
+import { hostedCredentialRequestDigest, type HostedTurnProofClaims } from '../src/im/lark/hosted/turn-proof.js';
 
 const golden = JSON.parse(readFileSync(new URL('./fixtures/hosted-turn-proof-golden.json', import.meta.url), 'utf8')) as {
   iat: number;
@@ -204,5 +205,127 @@ describe('hosted turn provenance memory boundary', () => {
     store.bind(second, binding);
     now.value += 2 * 60 * 60 * 1000;
     expect(store.resolve(second, binding)).toBeNull();
+  });
+});
+
+describe('sourceRequestGrant (sessionless /login ingress path)', () => {
+  function loginFixture(clock: { value: number }) {
+    let seq = 0;
+    const store = new HostedTurnProvenanceStore({
+      now: () => clock.value,
+      newSourceRef: () => `login_ref_${String(++seq).padStart(8, '0')}`,
+    });
+    const messageId = 'om_login_message_1';
+    const eventId = 'evt-login-1';
+    const turnGrantId = 'grant-login-1';
+    const proof = issueHostedTurnProofForTest({
+      appId: 'app-login',
+      eventId,
+      eventType: 'im.message.receive_v1',
+      messageId,
+      turnGrantId,
+      hostedGeneration: 7,
+      hostedIncarnation: 2,
+      iat: Math.floor(clock.value / 1000) - 1,
+      exp: Math.floor(clock.value / 1000) + 59,
+      jti: createHash('sha256').update(eventId).digest().subarray(0, 16).toString('base64url'),
+    });
+    const ref = store.capture({
+      appId: 'app-login',
+      eventId,
+      eventType: 'im.message.receive_v1',
+      messageId,
+      generation: 7,
+      incarnation: 2,
+      turnProof: proof,
+      turnGrantId,
+    });
+    return { store, ref, proof, messageId, turnGrantId };
+  }
+
+  function claimsOf(token: string): HostedTurnProofClaims {
+    return JSON.parse(Buffer.from(token.split('.')[1]!, 'base64url').toString()) as HostedTurnProofClaims;
+  }
+
+  it('builds digest material over the exact wire session/turn ids without binding a turn', () => {
+    const clock = { value: Date.now() };
+    const { store, ref, proof, messageId, turnGrantId } = loginFixture(clock);
+    const sessionId = 'sess-real-uuid';
+    const turnId = messageId;
+    const material = store.sourceRequestGrant(ref, {
+      appId: 'app-login', messageId, sessionId, turnId,
+    });
+    expect(material).not.toBeNull();
+    expect(material).toEqual({
+      turnProof: proof,
+      turnGrantId,
+      requestDigest: hostedCredentialRequestDigest(claimsOf(proof), sessionId, turnId),
+    });
+    // The unbound capture must not silently establish a dispatch turn.
+    expect(store.resolveTurn('app-login', sessionId, turnId)).toBeNull();
+  });
+
+  it('digest changes with the session id so a sessionless fallback is bound to its own ids', () => {
+    const clock = { value: Date.now() };
+    const { store, ref, messageId, proof } = loginFixture(clock);
+    const first = store.sourceRequestGrant(ref, {
+      appId: 'app-login', messageId, sessionId: 'sess-real-uuid', turnId: messageId,
+    });
+    const second = store.sourceRequestGrant(ref, {
+      appId: 'app-login', messageId, sessionId: messageId, turnId: messageId,
+    });
+    expect(first?.requestDigest).not.toBe(second?.requestDigest);
+    expect(second?.requestDigest).toBe(hostedCredentialRequestDigest(claimsOf(proof), messageId, messageId));
+  });
+
+  it.each([
+    ['another app', { appId: 'app-other' }],
+    ['another message', { messageId: 'om_login_message_2' }],
+  ])('fails closed on %s', (_label, override) => {
+    const clock = { value: Date.now() };
+    const { store, ref, messageId } = loginFixture(clock);
+    expect(store.sourceRequestGrant(ref, {
+      appId: 'app-login', messageId, sessionId: 'sess-1', turnId: messageId, ...override,
+    })).toBeNull();
+  });
+
+  it('returns null for an unknown ref or a retained entry past its retention window', () => {
+    const clock = { value: 1_000_000 };
+    const { store, ref, messageId } = loginFixture(clock);
+    expect(store.sourceRequestGrant('ref-does-not-exist', {
+      appId: 'app-login', messageId, sessionId: 'sess-1', turnId: messageId,
+    })).toBeNull();
+    expect(store.sourceRequestGrant(ref, {
+      appId: 'app-login', messageId, sessionId: 'sess-1', turnId: messageId,
+    })).not.toBeNull();
+    clock.value += 2 * 60 * 60 * 1000 + 1;
+    expect(store.sourceRequestGrant(ref, {
+      appId: 'app-login', messageId, sessionId: 'sess-1', turnId: messageId,
+    })).toBeNull();
+  });
+
+  it('drops the short proof but keeps grant+digest after the proof claims expire', () => {
+    const nowMs = Date.now();
+    const clock = { value: nowMs };
+    const store = new HostedTurnProvenanceStore({ now: () => clock.value });
+    const messageId = 'om_login_exp';
+    const eventId = 'evt-exp';
+    const proof = issueHostedTurnProofForTest({
+      appId: 'app-login', eventId, eventType: 'im.message.receive_v1', messageId,
+      turnGrantId: 'grant-exp', hostedGeneration: 1, hostedIncarnation: 1,
+      iat: Math.floor(nowMs / 1000) - 120,
+      exp: Math.floor(nowMs / 1000) - 60,
+      jti: createHash('sha256').update(eventId).digest().subarray(0, 16).toString('base64url'),
+    });
+    const ref = store.capture({
+      appId: 'app-login', eventId, eventType: 'im.message.receive_v1', messageId,
+      generation: 1, incarnation: 1, turnProof: proof, turnGrantId: 'grant-exp',
+    });
+    const material = store.sourceRequestGrant(ref, {
+      appId: 'app-login', messageId, sessionId: 'sess-x', turnId: messageId,
+    });
+    expect(material?.turnProof).toBeUndefined();
+    expect(material?.turnGrantId).toBe('grant-exp');
+    expect(material?.requestDigest).toMatch(/^[0-9a-f]{64}$/);
   });
 });

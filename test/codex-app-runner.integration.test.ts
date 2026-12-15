@@ -1317,8 +1317,10 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
           // following final-answer output in the terminal.
           expect(harness.stdout).not.toContain(`${text}Independent work completed`);
           expect(harness.stdout).toContain(`${text}\nIndependent work completed`);
+          // Mid-turn Codex App commentary/notices are exposed narration
+          // (`text`), not folded internal `thinking` (see codex-app-cot).
           expect(control.markers.filter(m => m.kind === 'thinking').map(m => m.payload)).toEqual([
-            { turnId: 'om_async_input', entries: [{ kind: 'thinking', text }] },
+            { turnId: 'om_async_input', entries: [{ kind: 'text', text }] },
           ]);
           expect(control.finals[0].content).toBe('Independent work completed');
         } else if (outcome === 'limit') {

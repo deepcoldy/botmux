@@ -3688,6 +3688,17 @@ describe('PUT /api/bot-reply-delivery — 最终回复投递方式', () => {
     }, { sandbox: 'oncall' });
   });
 
+  it.each(['opencode', 'opencode2'])('%s + oncall + custom XDG_DATA_HOME：GET 回 send/unsupported，PUT transcript 不落盘', async cliId => {
+    await withBot(cliId, async (base, configPath) => {
+      const initial = await (await fetch(`${base}/api/bot-default-oncall`)).json();
+      expect(initial).toMatchObject({ replyDelivery: 'send', replyDeliveryDefault: 'send', replyDeliverySupported: false });
+      const rejected = await put(base, 'transcript');
+      expect(rejected.status).toBe(400);
+      expect(await rejected.json()).toMatchObject({ ok: false, error: 'reply_delivery_unsupported' });
+      expect('replyDelivery' in persisted(configPath)).toBe(false);
+    }, { sandbox: 'oncall', env: { XDG_DATA_HOME: '/custom/data' } });
+  });
+
   it('antigravity（无转写采集）: GET 缺省 send、开关 unsupported', async () => {
     await withBot('antigravity', async (base, configPath) => {
       const initial = await (await fetch(`${base}/api/bot-default-oncall`)).json();
@@ -16180,6 +16191,24 @@ describe('PUT /api/bot-card-prefs — unified card tool visibility', () => {
         body: JSON.stringify({ replyCardNativeCot: 'true' }),
       });
       expect(invalidNative.status).toBe(400);
+
+      for (const showThinking of [false, true]) {
+        const saved = await fetch(url, {
+          method: 'PUT', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ cotShowThinking: showThinking }),
+        });
+        expect(saved.status).toBe(200);
+        expect(await saved.json()).toMatchObject({ ok: true, cotShowThinking: showThinking });
+        expect(getBot(appId).config.cotShowThinking !== false).toBe(showThinking);
+        const stored = loadBotConfigs()[0];
+        if (!showThinking) expect(stored.cotShowThinking).toBe(false);
+        else expect(stored.cotShowThinking).toBeUndefined();
+      }
+      const invalidShowThinking = await fetch(url, {
+        method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ cotShowThinking: 'false' }),
+      });
+      expect(invalidShowThinking.status).toBe(400);
     } finally {
       if (handle) await handle.close();
       handle = null;

@@ -233,7 +233,7 @@ import {
   type DispatchLaunchPrepareRequestV1,
 } from './core/dispatch-launch-contract.js';
 import { createDispatchLaunchOperationStore } from './core/dispatch-launch-operation-store.js';
-import { dispatchLaunchSourceSecret } from './core/dispatch-launch-source-secret.js';
+import { resolveCliDispatchSourceCredential } from './core/dispatch-launch-source-secret.js';
 import { createDispatchLaunchSourceCoordinator } from './core/dispatch-launch-source.js';
 import { isColdResumeDormant, isPruneProtectedSession, isRealManagedSession, sessionListDisposition } from './cli/session-list-liveness.js';
 import { deferredSuspendNote, DRY_RUN_DEFER_NOTE } from './cli/suspend-output.js';
@@ -9870,6 +9870,7 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
               显式轮换 token，并打印新的登录 URL
   token create|list|revoke
               管理可吊销的细粒度 API Bearer Token（仅宿主终端；AI CLI 会话/沙箱内拒绝）
+  wiki init|inbox|lint|index  管理 Compiled Wiki 知识库（初始化、便签写入、Lint 与 L1 索引；会话/沙箱内仅允许只读）
   device enroll|status|logout
               在宿主终端注册、查看或清除 desktop device 凭证（AI CLI 会话内拒绝）
   agy-accounts list|save|login|use|next|enable|disable|remove|clear-cooldown|auto-rotate|sync
@@ -10303,7 +10304,7 @@ async function requireScheduleCallerOperator(input: {
  * marker-only so changing BOTMUX_SESSION_ID cannot borrow another session's
  * open_id/union_id.
  */
-async function detectAuthenticatedCurrentSession(purpose: 'create' | 'operate' = 'create'): Promise<CurrentSession | null> {
+async function detectAuthenticatedCurrentSession(purpose: 'create' | 'operate' = 'create', targetTaskId?: string): Promise<CurrentSession | null> {
   const dataDir = resolveDataDir();
   let attested: ManagedOriginAttestation | undefined;
   const attestCurrentOrigin = () => attestCurrentManagedOrigin(dataDir);
@@ -10427,23 +10428,68 @@ async function detectAuthenticatedCurrentSession(purpose: 'create' | 'operate' =
       ownerUnionId = requireScheduleCreatorUnionId(authorizeOwnerlessScheduleCreator(caller));
     }
   } else {
-    // The verified current caller is not the frozen session owner. Two shapes
-    // land here: an ownerless operate call, or — the #5259 shape — a shared
-    // chat-scope group session whose first sender froze ownerOpenId while a
-    // later turn is driven by the Bot administrator. The daemon's task gate
-    // admits resolved operators BEFORE the creator check
-    // (authorizeScheduleTaskManagement / SCHEDULE_MANAGED_MUTATE_ROUTE's
-    // currentHumanAdmin), so the CLI preflight must apply the same rule rather
-    // than locking every later caller to the first sender. A non-operator is
-    // still refused fail-closed, and a frozen-owner mismatch never inherits the
-    // owner's union id. The daemon route remains the authoritative boundary.
-    await requireScheduleCallerOperator({
-      dataDir,
-      appId: s.larkAppId,
-      provenance,
-      attested,
-      attest: attestCurrentOrigin,
-    });
+    attested ??= await attestCurrentOrigin();
+    try {
+      await requireScheduleCallerOperator({
+        dataDir,
+        appId: s.larkAppId,
+        provenance,
+        attested,
+        attest: attestCurrentOrigin,
+      });
+    } catch (operatorErr) {
+      // The check above is the administrator allowlist verdict. A talker task
+      // creator is not an administrator, but the daemon route already authorizes
+      // the complete talker predicate against the host authority record (live
+      // switch, personal-assistant exception, union, chat, membership). Mirroring
+      // that predicate here cannot work in a Lark fs sandbox: the registry that
+      // carries scheduleCreateByTalkers is masked from this CLI, and the
+      // schedules.json projection is CLI-writable rather than the authority
+      // record. This preflight therefore applies only the cheap identity/chat
+      // filter and defers the rest to the daemon; a caller that does not match
+      // a readable task keeps the local fail-closed refusal.
+      let talkerCandidate = false;
+      let projectionReadable = false;
+      if (purpose === 'operate' && targetTaskId) {
+        try {
+          const scheduleStore = await import('./services/schedule-store.js');
+          const { isTalkerScheduledTask } = await import('./core/schedule-talker.js');
+          const task = scheduleStore.getTask(targetTaskId, s.larkAppId);
+          // getTask() collapses an unreadable/masked projection to undefined.
+          // Probe the file itself so a sandbox mask is not mistaken for "this
+          // task is not the caller's".
+          try {
+            readFileSync(scheduleStore.scheduleFilePathFor(s.larkAppId), 'utf-8');
+            projectionReadable = true;
+          } catch {
+            projectionReadable = false;
+          }
+          talkerCandidate = !!task
+            && isTalkerScheduledTask(task)
+            && task.ownerOpenId === provenance.callerOpenId
+            && !!task.ownerUnionId
+            && task.chatId === s.chatId;
+        } catch {
+          projectionReadable = false;
+          talkerCandidate = false;
+        }
+      }
+      const proofBound = !!attested
+        && attested.sessionId === provenance.sessionId
+        && attested.turnId === provenance.turnId
+        && attested.larkAppId === provenance.larkAppId
+        && attested.callerOpenId === provenance.callerOpenId;
+      // Personal-assistant confinement redirects BOT_HOME to the owner's user
+      // home and denies the bot-level session store + schedules projection; the
+      // session row is absent and `s` is built from the verified proof location.
+      // In that shape (or whenever the projection is masked) the CLI cannot
+      // evaluate the predicate, so defer to the authoritative daemon route.
+      const proofOnlyConfined = !stored && !!attested?.session;
+      const deferToDaemon = !talkerCandidate
+        && proofBound
+        && (proofOnlyConfined || !projectionReadable);
+      if (!talkerCandidate && !deferToDaemon) throw operatorErr;
+    }
   }
   return {
     sessionId: s.sessionId,
@@ -11485,7 +11531,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
     && (pauseOrRemove || sub === 'done');
   if (!trustedRemoteRunnerRelay
       && sub !== 'update' && mutationSession && !scheduledSelfManageCandidate && !pauseOrRemove) {
-    await detectAuthenticatedCurrentSession('operate');
+    await detectAuthenticatedCurrentSession('operate', id);
   }
   const managedMutation = async (
     action: 'update' | 'remove' | 'pause' | 'resume' | 'run' | 'done',
@@ -11544,7 +11590,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
       // the rest through the Dashboard's compound edit, which rebinds a
       // protected precondition host-side.
       const updates = scheduleUpdate!;
-      if (!trustedRemoteRunnerRelay) await detectAuthenticatedCurrentSession('operate');
+      if (!trustedRemoteRunnerRelay) await detectAuthenticatedCurrentSession('operate', id);
       const { task } = await managedMutation('update', { ...updates });
       if (updates.schedule !== undefined && task?.schedule !== updates.schedule) {
         // A daemon from before frequency edits ignores the field it does not
@@ -20588,9 +20634,12 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     };
     const sourceConfig = botConfigs.find(cfg => cfg.larkAppId === appId);
     // Older targets accept ordinary hosted launches without the optional proof.
-    const sourceAppCredential = startTopic || sourceConfig?.larkTransport?.mode !== 'hosted'
-      ? dispatchLaunchSourceSecret(resolveDataDir(), sourceConfig, 'sign')
-      : undefined;
+    const sourceAppCredential = resolveCliDispatchSourceCredential(
+      resolveDataDir(),
+      sourceConfig,
+      // startTopic 是话题头对象（或 undefined）；helper 只区分是否为 topic-start。
+      Boolean(startTopic),
+    );
     const coordinator = createDispatchLaunchSourceCoordinator({
       sourceLarkAppId: appId,
       ...(sourceAppCredential ? { sourceCredential: { larkAppId: appId, secret: sourceAppCredential } } : {}),
@@ -26824,6 +26873,18 @@ switch (command) {
       });
     } catch (error) {
       console.error(`botmux replicas: ${error instanceof Error ? error.message : String(error)}`);
+      process.exitCode = 2;
+    }
+    break;
+  }
+  case 'wiki': {
+    try {
+      const { runWikiCommand } = await import('./cli/wiki-command.js');
+      process.exitCode = await runWikiCommand(process.argv.slice(3), {
+        isBlockedInSession: isolatedCliProcess() || isSessionScopedCliProcess(),
+      });
+    } catch (error) {
+      console.error(`botmux wiki: ${error instanceof Error ? error.message : String(error)}`);
       process.exitCode = 2;
     }
     break;
