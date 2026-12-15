@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BytedcliExecutor, redactBytedcliOutput } from '../src/core/bytedcli-executor.js';
-import { createBytedcliHostApiRunner, BYTEDCLI_ERROR_BODY_TIMEOUT_MS } from '../src/core/bytedcli-skill-api-transport.js';
+import { createBytedcliHostApiRunner, BYTEDCLI_ERROR_BODY_TIMEOUT_MS, extractExactCodeSignals } from '../src/core/bytedcli-skill-api-transport.js';
 import { BytedcliBrokerError } from '../src/core/bytedcli-broker-process.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
 import { parseBytedcliExecResponse } from '../src/cli/bytedcli-exec-protocol.js';
@@ -85,6 +85,8 @@ it.each([
  { name: 'negative numeric-string code fails', status: 200, body: { code: '-1' }, logId: 'neg-code-log', want: { httpStatus: 200, businessCode: '-1', logId: 'neg-code-log' } },
  { name: 'decimal numeric-string code fails', status: 200, body: { code: '1.5' }, logId: 'dec-code-log', want: { httpStatus: 200, businessCode: '1.5', logId: 'dec-code-log' } },
  { name: 'negative numeric-string error_code fails', status: 200, body: { error_code: '-1' }, logId: 'neg-ec-log', want: { httpStatus: 200, businessCode: '-1', logId: 'neg-ec-log' } },
+ { name: 'exponent numeric-string code fails', status: 200, body: { code: '2e3' }, logId: 'exp-code-log', want: { httpStatus: 200, businessCode: '2e3', logId: 'exp-code-log' } },
+ { name: 'exponent numeric-string error_code fails', status: 200, body: { error_code: '2e3' }, logId: 'exp-ec-log', want: { httpStatus: 200, businessCode: '2e3', logId: 'exp-ec-log' } },
  { name: 'nonzero error_code wins over success code 0', status: 200, body: { code: 0, error_code: 600013 }, logId: 'mixed-code-log', want: { httpStatus: 200, businessCode: '600013', logId: 'mixed-code-log' } },
  { name: 'nonzero error_code wins over nested success code 0', status: 200, body: { error: { code: 0 }, error_code: 600013 }, logId: 'mixed-nested-log', want: { httpStatus: 200, businessCode: '600013', logId: 'mixed-nested-log' } },
  { name: 'long decimal just above 200 is not success', status: 200, body: { code: '200.0000000000000000001' }, logId: 'dec200p1-log', want: { httpStatus: 200, businessCode: '200.0000000000000000001', logId: 'dec200p1-log' } },
@@ -269,6 +271,25 @@ it('structurally redacts prefix/empty-signature/JWE runs without matching identi
     const out = redactBytedcliOutput(Buffer.from(prefix + standard), []).toString('utf8');
     expect(out).not.toContain(standard);
   }
+  // A trailing sentence dot is absorbed into the run but must not defeat JWS.
+  const trailing = redactBytedcliOutput(Buffer.from(`ERR_${standard}.`), []).toString('utf8');
+  expect(trailing).not.toContain(hdr);
+  expect(trailing).toContain('[REDACTED]');
+});
+
+it('extracts exact root/error code signals with path and unicode-key awareness', async () => {
+  const unicodeKey = extractExactCodeSignals('{"\\u0063ode":200.0000000000000000001}');
+  expect(unicodeKey.code?.numeric).toBe(true);
+  expect(unicodeKey.code?.exact).toContain('200.0000000000000000001');
+  const nested = extractExactCodeSignals('{"code":0,"metadata":{"code":600013}}');
+  expect(nested.code?.exact).toBe('0');
+  expect(nested.errorCode).toBeUndefined();
+  const exponent = extractExactCodeSignals('{"error_code":1e-999}');
+  expect(exponent.errorCode?.numeric).toBe(true);
+  expect(exponent.errorCode?.exact).not.toBe('0');
+  const errorNested = extractExactCodeSignals('{"error":{"code":"ACCESS_DENIED"},"error_code":600013}');
+  expect(errorNested.errorNestedCode?.exact).toBe('ACCESS_DENIED');
+  expect(errorNested.errorCode?.exact).toBe('600013');
 });
 
 it('fails closed on extreme raw JSON number lexemes despite parse rounding', async () => {

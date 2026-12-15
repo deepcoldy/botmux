@@ -96,7 +96,10 @@ function headerMarkerPresent(segment: string): boolean {
  * JWE (5 parts). Recognition is structural (header decode), so ordinary
  * dotted identifiers such as `surveyJson.schema.v1` are not matched. */
 export function isJwtRun(run: string): boolean {
-  const parts = run.split('.');
+  let parts = run.split('.');
+  // A trailing sentence dot is absorbed into the run; tolerate one empty tail
+  // segment so `JWS.` still counts as a 3-part JWS.
+  if (parts[parts.length - 1] === '' && (parts.length === 4 || parts.length === 6)) parts = parts.slice(0, -1);
   if (parts.length !== 3 && parts.length !== 5) return false;
   const head = parts[0] ?? '';
   if (isJwtHeader(decodeHeader(head))) return true;
