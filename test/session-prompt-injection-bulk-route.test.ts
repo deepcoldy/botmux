@@ -47,6 +47,14 @@ describe('saved Bot and Agent prompt injection scope', () => {
     expect(f.proxy.mock.calls.map(call => call[0])).toEqual(['two', 'one']);
     expect(f.proxy.mock.calls[0][2].body).toBe(JSON.stringify({ mode: 'default' }));
   });
+  it('keeps fleet working when the agent doc is unavailable but fails closed for scoped updates', () => {
+    const bots = ['one', 'two'].map(larkAppId => ({ larkAppId, promptInjection: 'none' as const }));
+    expect(resolveSessionPromptScope({ mode: 'none' }, bots, null)).toMatchObject({ kind: 'fleet', botIds: ['one', 'two'] });
+    expect(() => resolveSessionPromptScope({ botId: 'one', expected: { mode: 'none', botIds: ['one'] } }, bots, null))
+      .toThrow('configuration_unavailable');
+    expect(() => resolveSessionPromptScope({ agentId: 'agent', expected: { mode: 'none', botIds: ['one'] } }, bots, null))
+      .toThrow('configuration_unavailable');
+  });
   it('rejects an unauthorized fleet-wide mutation', async () => {
     const f = fixture({ agentId: 'agent' }, false); await f.invoke(); expect(f.proxy).not.toHaveBeenCalled(); expect(f.respond.mock.calls[0][1]).toBe(403);
   });

@@ -43,13 +43,12 @@ export function resolveSessionPromptScope(
   if (typeof body.botId === 'string') {
     if (Object.keys(body).length !== 2) throw new SessionPromptScopeError(400, 'invalid_update_scope');
     const expected = parseExpectedSnapshot(body);
+    if (!agents) throw new SessionPromptScopeError(503, 'configuration_unavailable');
     const expectedIds = new Set(expected.botIds);
     const bot = bots.find(bot => bot.larkAppId === body.botId);
     if (!bot) throw new SessionPromptScopeError(400, 'invalid_bot_scope');
-    if (agents) {
-      const agent = agents.agents.find(agent => agent.id === agents.links[bot.larkAppId]);
-      if (agent?.promptInjection) throw new SessionPromptScopeError(409, 'agent_managed_prompt_injection');
-    }
+    const agent = agents.agents.find(agent => agent.id === agents.links[bot.larkAppId]);
+    if (agent?.promptInjection) throw new SessionPromptScopeError(409, 'agent_managed_prompt_injection');
     const scope: ResolvedPromptScope = { kind: 'bot', botIds: [bot.larkAppId], mode: bot.promptInjection ?? 'default' };
     if (scope.mode !== expected.mode || scope.botIds.length !== expectedIds.size || scope.botIds.some(id => !expectedIds.has(id))) {
       throw new SessionPromptScopeError(409, 'prompt_injection_scope_changed');
