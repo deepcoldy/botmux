@@ -10291,7 +10291,7 @@ async function requireScheduleCallerOperator(input: {
  * marker-only so changing BOTMUX_SESSION_ID cannot borrow another session's
  * open_id/union_id.
  */
-async function detectAuthenticatedCurrentSession(purpose: 'create' | 'operate' = 'create'): Promise<CurrentSession | null> {
+async function detectAuthenticatedCurrentSession(purpose: 'create' | 'operate' = 'create', targetTaskId?: string): Promise<CurrentSession | null> {
   const dataDir = resolveDataDir();
   let attested: ManagedOriginAttestation | undefined;
   const attestCurrentOrigin = () => attestCurrentManagedOrigin(dataDir);
@@ -10425,13 +10425,35 @@ async function detectAuthenticatedCurrentSession(purpose: 'create' | 'operate' =
     // than locking every later caller to the first sender. A non-operator is
     // still refused fail-closed, and a frozen-owner mismatch never inherits the
     // owner's union id. The daemon route remains the authoritative boundary.
-    await requireScheduleCallerOperator({
-      dataDir,
-      appId: s.larkAppId,
-      provenance,
-      attested,
-      attest: attestCurrentOrigin,
-    });
+    try {
+      await requireScheduleCallerOperator({
+        dataDir,
+        appId: s.larkAppId,
+        provenance,
+        attested,
+        attest: attestCurrentOrigin,
+      });
+    } catch (operatorErr) {
+      let talkerCreator = false;
+      if (purpose === 'operate' && targetTaskId) {
+        try {
+          const scheduleStore = await import('./services/schedule-store.js');
+          const { isTalkerScheduledTask, talkerSchedulePolicy } = await import('./core/schedule-talker.js');
+          const task = scheduleStore.getTask(targetTaskId, s.larkAppId);
+          const configuredBot = loadBotsJson().find(bot => bot?.larkAppId === s.larkAppId);
+          talkerCreator = !!task
+            && isTalkerScheduledTask(task)
+            && task.ownerOpenId === provenance.callerOpenId
+            && !!task.ownerUnionId
+            && task.chatId === s.chatId
+            && !!configuredBot
+            && talkerSchedulePolicy(configuredBot).enabled;
+        } catch {
+          talkerCreator = false;
+        }
+      }
+      if (!talkerCreator) throw operatorErr;
+    }
   }
   return {
     sessionId: s.sessionId,
@@ -11473,7 +11495,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
     && (pauseOrRemove || sub === 'done');
   if (!trustedRemoteRunnerRelay
       && sub !== 'update' && mutationSession && !scheduledSelfManageCandidate && !pauseOrRemove) {
-    await detectAuthenticatedCurrentSession('operate');
+    await detectAuthenticatedCurrentSession('operate', id);
   }
   const managedMutation = async (
     action: 'update' | 'remove' | 'pause' | 'resume' | 'run' | 'done',
@@ -11532,7 +11554,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
       // the rest through the Dashboard's compound edit, which rebinds a
       // protected precondition host-side.
       const updates = scheduleUpdate!;
-      if (!trustedRemoteRunnerRelay) await detectAuthenticatedCurrentSession('operate');
+      if (!trustedRemoteRunnerRelay) await detectAuthenticatedCurrentSession('operate', id);
       const { task } = await managedMutation('update', { ...updates });
       if (updates.schedule !== undefined && task?.schedule !== updates.schedule) {
         // A daemon from before frequency edits ignores the field it does not

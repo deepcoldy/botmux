@@ -798,6 +798,32 @@ describeBatched('schedule chat-scope frozen-owner vs current administrator (#525
     });
   });
 
+  it('allows talker creator to update/resume/run in a chat-scope session frozen to another owner (#5281)', async () => {
+    await withFixture(async f => {
+      const observed: Array<Record<string, unknown>> = [];
+      const talkerOpenId = 'ou_talkerc';
+      await attestationChatScope(f, talkerOpenId, false, observed);
+      const defaultBotsPath = join(f.root, '.botmux', 'bots.json');
+      mkdirSync(join(f.root, '.botmux'), { recursive: true });
+      writeFileSync(defaultBotsPath, JSON.stringify([{ larkAppId: app, larkAppSecret: 'test-secret', scheduleCreateByTalkers: true }]));
+      writeFileSync(f.path, JSON.stringify({
+        [f.task.id]: {
+          ...f.task,
+          chatId: 'oc_chat',
+          ownerOpenId: talkerOpenId,
+          ownerUnionId: 'on_talkerc',
+          ownerAccess: 'talk',
+        },
+      }));
+      const upd = await f.run(['update', f.task.id, '--prompt', 'talker update']);
+      expect(observed.some(r => r.action === 'update'), upd.output).toBe(true);
+      const res = await f.run(['resume', f.task.id]);
+      expect(observed.some(r => r.action === 'resume'), res.output).toBe(true);
+      const run = await f.run(['run', f.task.id]);
+      expect(observed.some(r => r.action === 'run'), run.output).toBe(true);
+    });
+  });
+
   it('lets administrator B add a task even though the frozen session owner is A', async () => {
     await withFixture(async f => {
       const observed: Array<Record<string, unknown>> = [];
@@ -1229,4 +1255,5 @@ describeBatched('work calendar CLI configuration and persisted manual intent', 2
     expect(result.output).toContain('先恢复');
     expect(f.read()[f.task.id]).toEqual(paused);
   }));
+
 });
