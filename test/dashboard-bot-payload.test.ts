@@ -44,6 +44,32 @@ describe('dashboard bot payload helpers', () => {
       .toMatchObject({ commandTriggersConfigured: false, blockedUsersConfigured: false });
   });
 
+  it('keeps the saved prompt-injection mode on offline recovery rows and lets the daemon value win online', () => {
+    // Offline rows have no daemon oncall payload (`j`): the saved bots.json mode
+    // must survive instead of being projected as default, otherwise the Agent
+    // sync gate falsely locks the apply action for every linked Bot.
+    expect(botDefaultsPayload({ larkAppId: 'offline-none', promptInjection: 'none' }, {}).promptInjection).toBe('none');
+    expect(botDefaultsPayload({ larkAppId: 'offline-default', promptInjection: 'default' }, {}).promptInjection).toBe('default');
+    expect(botDefaultsPayload({ larkAppId: 'offline-unset' }, {}).promptInjection).toBe('default');
+    // Online rows: an explicit daemon value is authoritative even if the descriptor differs.
+    expect(botDefaultsPayload({ larkAppId: 'online', promptInjection: 'default' }, { promptInjection: 'none' }).promptInjection).toBe('none');
+    expect(botDefaultsPayload({ larkAppId: 'online', promptInjection: 'none' }, { promptInjection: 'default' }).promptInjection).toBe('default');
+  });
+
+  it('keeps the saved mode on the early error rows used when the daemon IPC is unreachable', () => {
+    // The /api/bots handler returns botDefaultsPayload(d, undefined, error) both
+    // for a non-2xx oncall response (`http_<status>`) and a thrown IPC fetch.
+    // The error early-return must still carry the saved bots.json mode; otherwise
+    // the Agent sync gate treats the row as default and locks the whole scope.
+    for (const error of ['http_503', 'fetch failed']) {
+      const row = botDefaultsPayload({ larkAppId: 'ipc-down', promptInjection: 'none' }, undefined, error);
+      expect(row).toMatchObject({ online: true, error });
+      expect(row.promptInjection).toBe('none');
+    }
+    // A descriptor without a saved mode still projects to default on error rows.
+    expect(botDefaultsPayload({ larkAppId: 'ipc-down-default' }, undefined, 'http_500').promptInjection).toBe('default');
+  });
+
   it('keeps absent reaction settings distinct from explicit defaults and preserves offline values', () => {
     const bot = { larkAppId: 'app' };
     const wire = (row: ReturnType<typeof botDefaultsPayload>) => JSON.parse(JSON.stringify(row));

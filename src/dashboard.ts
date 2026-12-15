@@ -297,7 +297,9 @@ import {
   setDurableConfigCoordinator,
 } from './services/durable-config-mutation.js';
 import { sessionWriteOriginAllowed } from './dashboard/session-write-origin.js';
-import { handleSessionPromptInjectionBulkRoute } from './dashboard/session-prompt-injection.js';
+import { defaultAgentProfilesPath, readAgentProfiles } from './dashboard/agent-profiles-store.js';
+import type { AgentProfilesDoc } from './dashboard/agent-profiles-model.js';
+import { resolveSessionPromptScope, handleSessionPromptInjectionBulkRoute } from './dashboard/session-prompt-injection.js';
 import { parseCloseResidual, type ParsedCloseResidual } from './core/close-residual.js';
 import { dashboardSecretPath } from './core/dashboard-secret.js';
 import type { WorkspaceMetadata } from './core/workspace-metadata.js';
@@ -4107,6 +4109,7 @@ async function configuredBotDefaultsRecoveryRows(
           qoderPermissionMode: bot.qoderPermissionMode,
           disableCliBypass: bot.disableCliBypass,
           cliConfigDir: bot.cliConfigDir,
+          promptInjection: bot.promptInjection,
         }, {
           displayName: bot.displayName ?? null,
           larkBotName: persistedNames.get(bot.larkAppId) ?? null,
@@ -5999,6 +6002,14 @@ const server = createServer(async (req, res) => {
         headers: req.headers, authSessionId: requestIdentity.authSessionId, tokens: controlCsrfTokens,
       }).ok),
       bots: () => loadBotConfigs().map(bot => bot.larkAppId),
+      resolveScope: async body => {
+        // Fleet/multi-bot requests do not need the agent doc; a corrupt agent
+        // profiles file must not break the published fleet contract. Bot/Agent
+        // scopes fail closed inside the resolver when agents is null.
+        let agents: AgentProfilesDoc | null = null;
+        try { agents = await readAgentProfiles(defaultAgentProfilesPath()); } catch { agents = null; }
+        return resolveSessionPromptScope(body, loadBotConfigs(), agents);
+      },
       readBody: readJsonBody,
       proxy: proxyToDaemon,
       respond: jsonRes,
@@ -9575,6 +9586,17 @@ const server = createServer(async (req, res) => {
       const brandByAppId = configuredBrands();
       const transportModeByAppId = configuredTransportModes();
       const revertDirectPending = configuredRevertDirectPending();
+      // 保存的零注入模式也要带进在线描述符：当某个 Bot 的 oncall IPC 非 2xx/抛异常时，
+      // 错误行走 botDefaultsPayload(d, undefined, error)，只能从 d 回退到磁盘值，
+      // 否则前端把缺失值当 default，会把「已同步」误锁成「未同步」。
+      const promptInjectionByAppId = new Map<string, 'none' | 'default'>();
+      try {
+        for (const cfg of loadBotConfigs()) {
+          if (cfg.promptInjection === 'none' || cfg.promptInjection === 'default') {
+            promptInjectionByAppId.set(cfg.larkAppId, cfg.promptInjection);
+          }
+        }
+      } catch { /* 配置不可读时退化为 default，与历史行为一致 */ }
       const onlineBots = [...registry.list()]
         .map(b => withConfiguredCliId(b, agentFields))
         .map(b => ({
@@ -9582,6 +9604,7 @@ const server = createServer(async (req, res) => {
           brand: brandByAppId.get(b.larkAppId),
           transportMode: transportModeByAppId.get(b.larkAppId),
           revertDirectPending: revertDirectPending.has(b.larkAppId),
+          promptInjection: promptInjectionByAppId.get(b.larkAppId),
         }))
         .sort((a, b) => a.botIndex - b.botIndex);
       const onlineOut = await Promise.all(onlineBots.map(async d => {
